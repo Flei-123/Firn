@@ -30,6 +30,7 @@
 // allocation in the middle of painting.
 import html.mem
 import font.raster
+import font.covruns
 
 export {
     Canvas,
@@ -38,7 +39,7 @@ export {
     canvas_new, canvas_init, canvas_free, canvas_ok,
     canvas_width, canvas_height, canvas_pixels,
     canvas_clear, canvas_get, canvas_set_raw,
-    canvas_blend, canvas_fill_rect, canvas_fill_raster, canvas_fill_raster_row,
+    canvas_blend, canvas_fill_rect, canvas_fill_raster, canvas_fill_raster_row, canvas_fill_runs,
     clip_push_rect, clip_push_mask, clip_pop, clip_depth,
     clip_x0, clip_y0, clip_x1, clip_y1, clip_factor,
     color_a, color_r, color_g, color_b, color_of,
@@ -1307,5 +1308,127 @@ fn fill_raster_rows(c: *mut Canvas, r: *mut raster.Raster,
             }
             y = y + 1
         }
+    }
+}
+
+#[no_gc]
+#[no_inline]
+fn fill_run_solid(q: u64, row: u64, n: usize, col: u32, word: u32) {
+    let sr: f64 = (color_r(col) as f64) / 255.0
+    let sg: f64 = (color_g(col) as f64) / 255.0
+    let sb: f64 = (color_b(col) as f64) / 255.0
+    let tb: u64 = inv255_base()
+    var x: usize = 0
+    while x < n {
+        let v: f64 = *((row + (x * 8) as u64) as *mut f64)
+        if v >= 0.999999 {
+            *((q + (x * 4) as u64) as *mut u32) = word
+        } else if v > 0.0 {
+            blend_solid(q + (x * 4) as u64, sr, sg, sb, v, tb)
+        }
+        x = x + 1
+    }
+}
+
+#[no_gc]
+fn fill_runs_slow(c: *mut Canvas, vals: u64, ox: usize, cy: usize, x: usize, n: usize, col: u32) {
+    var i: usize = 0
+    while i < n {
+        let v: f64 = *((vals + (i * 8) as u64) as *mut f64)
+        if v > 0.0 && ox + x + i < (*c).w {
+            canvas_blend(c, ox + x + i, cy, col, v)
+        }
+        i = i + 1
+    }
+}
+
+#[no_gc]
+fn canvas_fill_runs(c: *mut Canvas, blk: u64, bw: usize, bh: usize,
+    ox: usize, oy: usize, col: u32) {
+    if (*c).ok == 0 {
+        return
+    }
+    if (*c).gh != 0 {
+        G_STRAY = G_STRAY + 1
+        return
+    }
+    let d: usize = (*c).depth
+    var ix0: usize = 0
+    var ix1: usize = 0
+    var iy0: usize = 0
+    var iy1: usize = 0
+    if (*c).cmask[d] == 0 {
+        ix0 = ihi((*c).cx0[d], (*c).w)
+        ix1 = ilo((*c).cx1[d], (*c).w)
+        iy0 = ihi((*c).cy0[d], (*c).h)
+        iy1 = ilo((*c).cy1[d], (*c).h)
+    }
+    let solid: bool = (col >> 24) == 255 as u32 && (*c).mode == BLEND_NORMAL
+    let word: u32 = ((col >> 16) & 255 as u32) | (((col >> 8) & 255 as u32) << 8) |
+    ((col & 255 as u32) << 16) | 4278190080 as u32
+    var xa: i64 = 0
+    if (ix0 as i64) - (ox as i64) > xa {
+        xa = (ix0 as i64) - (ox as i64)
+    }
+    var xb: i64 = bw as i64
+    if (ix1 as i64) - (ox as i64) < xb {
+        xb = (ix1 as i64) - (ox as i64)
+    }
+    if xb < xa {
+        xb = xa
+    }
+    if xa > bw as i64 {
+        xa = bw as i64
+        xb = xa
+    }
+    let tab: u64 = covruns.runs_table(blk, bh)
+    var vals: u64 = covruns.runs_values(blk, bh)
+    var y: usize = 0
+    while y < bh {
+        let cy: usize = oy + y
+        let r0: usize = (*((blk + (y * 4) as u64) as *mut u32)) as usize
+        let r1: usize = (*((blk + (y * 4) as u64 + 4) as *mut u32)) as usize
+        let fast: bool = cy < (*c).h && cy >= iy0 && cy < iy1
+        let prow: u64 = (*c).px as u64 + (cy * (*c).w * 4) as u64
+        var r: usize = r0
+        while r < r1 {
+            let x: usize = (*((tab + (r * 8) as u64) as *mut u32)) as usize
+            let n: usize = (*((tab + (r * 8) as u64 + 4) as *mut u32)) as usize
+            if cy < (*c).h {
+                if fast {
+                    let e: usize = x + n
+                    let la: usize = xa as usize
+                    let lb: usize = xb as usize
+                    var le: usize = la
+                    if le > e { le = e }
+                    if le > x {
+                        fill_runs_slow(c, vals, ox, cy, x, le - x, col)
+                    }
+                    var ms: usize = x
+                    if ms < la { ms = la }
+                    var me: usize = e
+                    if me > lb { me = lb }
+                    if me > ms {
+                        if solid {
+                            fill_run_solid(prow + ((ox + ms) * 4) as u64,
+                                vals + ((ms - x) * 8) as u64, me - ms, col, word)
+                        } else {
+                            fill_span(c, prow + ((ox + ms) * 4) as u64,
+                                vals + ((ms - x) * 8) as u64, 0, me - ms, col, word, solid, 0.0)
+                        }
+                    }
+                    var rs: usize = x
+                    if rs < lb { rs = lb }
+                    if e > rs {
+                        fill_runs_slow(c, vals + ((rs - x) * 8) as u64, ox, cy, rs, e - rs, col)
+                    }
+                } else {
+                    fill_runs_slow(c, vals, ox, cy, x, n, col)
+                }
+            }
+            vals = vals + (n * 8) as u64
+            r = r + 1
+        }
+        y = y + 1
     }
 }

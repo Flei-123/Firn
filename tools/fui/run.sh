@@ -519,6 +519,8 @@ echo "== 18j. fUi TEMPO: DER DECKUNGS-CACHE UND DER CLIP AENDERN KEIN OKTETT =="
 # repainted under a clip -- every time the same octets.
 "$FIRNC" --opt-level=release-fast -o "$W/tempo" tools/fui/tempo_main.fi
 "$W/tempo" 1240 5
+build covruns
+"$W/covruns"
 
 echo
 echo "== 18j2. fUi PERFORMANCE: PARTIAL REPAINT = SAME PIXELS, AND THE GATE =="
