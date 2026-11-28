@@ -913,6 +913,29 @@ pub(crate) fn emit_checked_idx_v(e: &mut Emitter, msg: &str, site: &mut SiteCoun
     e.raw(&format!("{}:", ok));
 }
 
+pub(crate) fn emit_checked_idx_cold(
+    e: &mut Emitter,
+    idx: &str,
+    len: &str,
+    msg: &str,
+    site: &mut SiteCounter,
+    restore: &dyn Fn(&mut Emitter),
+) {
+    note_index_site();
+    let label = intern(msg);
+    let site_label = format!(".Lchksite{}", site.next());
+    e.line(&format!("cmp {}, {}", idx, len));
+    e.line(&format!("jae {}", site_label));
+    e.cold_raw(&format!("{}:", site_label));
+    e.cold_loc_here();
+    let mut tmp = Emitter::default();
+    restore(&mut tmp);
+    e.cold.push_str(&tmp.out);
+    let mut arm = Emitter::default();
+    emit_trampoline_jump_to(&mut arm, TRAMPOLINE_INDEX, PANIC_INDEX, &label, msg, "rdx", "rcx", true);
+    e.cold.push_str(&arm.out);
+}
+
 /// Like [`emit_trampoline_jump`], but into a NAMED entry point — round 89
 /// gave the trampoline a second one so that a bounds panic can say
 /// `index=`/`len=` instead of `a=`/`b=`.

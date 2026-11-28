@@ -7629,12 +7629,18 @@ fn emit_inst(
         // length decides both ends at once.
         Op::CheckedIdx { idx, len, msg } => {
             let d = i.dst.ok_or("internal error: checked index without target")?;
+            if checked_idx_direct(e, ra, *idx, IdxLen::Const(*len), d, msg, site) {
+                return Ok(());
+            }
             ra.load_ext(e, "rax", *idx, ty, 64);
             crate::panic_rt::emit_checked_idx(e, *len, msg, site);
             ra.store_dst(e, d, "rax");
         }
         Op::CheckedIdxV { idx, len, msg } => {
             let d = i.dst.ok_or("internal error: checked index without target")?;
+            if checked_idx_direct(e, ra, *idx, IdxLen::Val(*len), d, msg, site) {
+                return Ok(());
+            }
             ra.load_ext(e, "rax", *idx, ty, 64);
             ra.load_ext(e, "rcx", *len, FTy::U64, 64);
             crate::panic_rt::emit_checked_idx_v(e, msg, site);
@@ -9004,6 +9010,64 @@ fn emit_bin_mem(
         }
     }
     Ok(())
+}
+
+const IMM32_LIMIT: i64 = 0x8000_0000;
+
+fn is_plain_word(t: FTy) -> bool {
+    matches!(t, FTy::U64 | FTy::I64)
+}
+
+enum IdxLen {
+    Const(u64),
+    Val(Val),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn checked_idx_direct(
+    e: &mut Emitter,
+    ra: &Ra,
+    idx: Val,
+    len: IdxLen,
+    d: Val,
+    msg: &str,
+    site: &mut crate::panic_rt::SiteCounter,
+) -> bool {
+    if std::env::var_os("FIRN_NO_CHECKED_IDX_DIRECT").is_some() {
+        return false;
+    }
+    let dr = match ra.a.loc(d) {
+        Loc::Reg(r) => r,
+        Loc::Slot(_) => return false,
+    };
+    if ra.a.imm(idx).is_some() || !is_plain_word(ra.f.val_ty(idx)) {
+        return false;
+    }
+    let len_opnd = match &len {
+        IdxLen::Const(n) if *n < IMM32_LIMIT as u64 => n.to_string(),
+        IdxLen::Const(_) => return false,
+        IdxLen::Val(v) => match ra.a.imm(*v) {
+            Some(k) if !(0..IMM32_LIMIT).contains(&k) => return false,
+            _ if !is_plain_word(ra.f.val_ty(*v)) => return false,
+            _ => ra.opnd_w(*v, 64),
+        },
+    };
+    let idx_opnd = ra.opnd_w(idx, 64);
+    if idx_opnd.contains('[') && len_opnd.contains('[') {
+        return false;
+    }
+    crate::panic_rt::emit_checked_idx_cold(e, &idx_opnd, &len_opnd, msg, site, &|e: &mut Emitter| {
+        match &len {
+            IdxLen::Const(n) => e.line(&format!("mov rcx, {}", n)),
+            IdxLen::Val(v) => ra.load_ext(e, "rcx", *v, FTy::U64, 64),
+        }
+        ra.load_ext(e, "rdx", idx, FTy::U64, 64);
+    });
+    let dst_opnd = rn(dr, 64);
+    if dst_opnd != idx_opnd {
+        e.line(&format!("mov {}, {}", dst_opnd, idx_opnd));
+    }
+    true
 }
 
 /// **ROUND 90, STAGE 2d** — a checked `+` or `-` computed IN THE TARGET
