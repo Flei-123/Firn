@@ -6657,6 +6657,12 @@ fn emit_block(
                 // checked calculations) and changes nothing but its target
                 // (no writing, no call).
                 if let Some(tb) = f.blocks.iter().find(|x| x.id == *t) {
+                    let sunk = if std::env::var_os("FIRN_NO_ROTATE_SINK").is_none() {
+                        cmp_behind_copies(ra, tb)
+                    } else {
+                        None
+                    };
+                    let tb = sunk.as_ref().unwrap_or(tb);
                     let costly = tb
                         .insts
                         .iter()
