@@ -144,7 +144,7 @@ struct Class {
     done: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Registry {
     classes: Vec<Class>,
 }
@@ -176,6 +176,14 @@ pub(crate) fn class_shape(name: &str) -> Option<Vec<(String, TypeExpr)>> {
 /// Is there any `gc class` at all in this compilation?
 pub(crate) fn has_classes() -> bool {
     REG.with(|r| !r.borrow().classes.is_empty())
+}
+
+/// Runs `f` and puts the registry back as it was (a probe type check must not leave traces).
+pub(crate) fn preserved<R>(f: impl FnOnce() -> R) -> R {
+    let saved = REG.with(|r| r.borrow().clone());
+    let out = f();
+    REG.with(|r| *r.borrow_mut() = saved);
+    out
 }
 
 /// Resets the registry (one per compilation, `parser::reset_hooks`).

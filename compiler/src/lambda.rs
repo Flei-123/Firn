@@ -161,6 +161,7 @@ struct Cx<'a> {
     coll_failed: HashSet<String>,
     /// r751: element type per `Vec` instance created by an inferred comprehension
     new_elems: HashMap<String, TypeExpr>,
+    resolved: Option<&'a HashMap<ExprId, String>>,
     dg: &'a mut Diags,
 }
 
@@ -476,10 +477,11 @@ fn ty_key(t: &TypeExpr) -> String {
 }
 
 pub fn apply(prog: &mut Program, dg: &mut Diags) {
+    let resolved = crate::fmtstr::has_method_builder_arg(prog).then(|| probe_method_targets(prog));
     let mut start = 0usize;
     loop {
         let before = prog.funcs.len();
-        let pending = round(prog, dg, start);
+        let pending = round(prog, dg, start, resolved.as_ref());
         if !pending || dg.has_errors() {
             break;
         }
@@ -493,7 +495,16 @@ pub fn apply(prog: &mut Program, dg: &mut Diags) {
     }
 }
 
-fn round(prog: &mut Program, dg: &mut Diags, start: usize) -> bool {
+fn probe_method_targets(prog: &Program) -> HashMap<ExprId, String> {
+    let mut scratch = Diags::new("<probe>", "");
+    crate::impls::log_begin();
+    crate::gc::preserved(|| {
+        let _ = crate::sema::check(prog, &mut scratch);
+    });
+    crate::impls::log_take().into_iter().collect()
+}
+
+fn round(prog: &mut Program, dg: &mut Diags, start: usize, resolved: Option<&HashMap<ExprId, String>>) -> bool {
     let mut sigs: HashMap<String, Vec<TypeExpr>> = HashMap::default();
     let mut msigs: HashMap<String, Vec<Vec<TypeExpr>>> = HashMap::default();
     let mut methods: HashSet<String> = HashSet::default();
@@ -542,6 +553,7 @@ fn round(prog: &mut Program, dg: &mut Diags, start: usize) -> bool {
         coll_res: HashMap::default(),
         coll_failed: HashSet::default(),
         new_elems: HashMap::default(),
+        resolved,
         dg,
     };
     for f in prog.funcs.iter_mut().skip(start) {
@@ -902,7 +914,8 @@ fn walk(cx: &mut Cx, e: &mut Expr) {
             if inferred.is_none() {
                 infer_enum_ctor(cx, e.id, e.span, name, args);
             }
-            let tys: Option<Vec<TypeExpr>> = if inferred.is_some() { inferred } else { match crate::impls::method_name(name) {
+            let target_sig = method_target_sig(cx, name, args);
+            let tys: Option<Vec<TypeExpr>> = if inferred.is_some() { inferred } else if target_sig.is_some() { target_sig } else { match crate::impls::method_name(name) {
                 Some(m) => cx.msigs.get(m).and_then(|v| {
                     let c: Vec<&Vec<TypeExpr>> = v.iter().filter(|s| s.len() == args.len()).collect();
                     let first = c.first()?;
@@ -925,4 +938,10 @@ fn walk(cx: &mut Cx, e: &mut Expr) {
             }
         }
     }
+}
+
+fn method_target_sig(cx: &Cx, name: &str, args: &[Expr]) -> Option<Vec<TypeExpr>> {
+    crate::impls::method_name(name)?;
+    let receiver = args.first()?;
+    cx.sigs.get(cx.resolved?.get(&receiver.id)?.as_str()).cloned()
 }

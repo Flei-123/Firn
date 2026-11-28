@@ -43,7 +43,7 @@ pub fn classify(ty: &TypeExpr) -> (bool, bool) {
         TypeExpr::Named(n, _) => {
             let canon = crate::types::canon_name(n);
             let seq = canon == "str" || canon == "Vec" || canon.starts_with("Vec__") || canon.starts_with("Span__");
-            let scalar = crate::sema::prim_type(canon).is_some();
+            let scalar = crate::sema::prim_type(canon).is_some() || canon == "str";
             (seq, scalar)
         }
         _ => (false, false),
@@ -523,7 +523,7 @@ use crate::sema::Checker;
 /// Calls `f(expr, names)` on every expression of `b` (closures included).
 /// `names` are the reference parameters in scope: those of the enclosing
 /// function plus those of the closures around the expression.
-fn visit_block(b: &Block, own: &mut Vec<String>, f: &mut dyn FnMut(&Expr, &[String])) {
+pub(crate) fn visit_block(b: &Block, own: &mut Vec<String>, f: &mut dyn FnMut(&Expr, &[String])) {
     for s in &b.stmts {
         visit_stmt(s, own, f);
     }
