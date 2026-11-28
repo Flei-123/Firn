@@ -177,3 +177,21 @@ On this benchmark release-safe is now as fast as release-fast: about 85 % of the
 mispredict recovery, which the extra checks (well predicted, never taken) do not lengthen. The gap
 to C (1.12 - 1.16x) is the same for both and is the load latency after a mispredicted exit
 described above, not the number of instructions.
+
+### Confirming the cause in C (compiler barrier)
+
+`qs.c` with gcc -O2 and an empty `asm volatile("" ::: "memory")` between the i loop and the j loop
+(V1: the first `a[j]` load can no longer be issued before the i loop) and a second one after the j
+loop (V2: the swap must reload `a[i]` and `a[j]`, as Firn does). Median of 11, alternating, load 13.8:
+
+| binary | ms | x vs C |
+|---|---:|---:|
+| C gcc -O2 as is | 110.2 | 1.000 |
+| C, barrier V1 (late first `a[j]` load) | 122.5 | 1.111 |
+| C, barrier V1 + V2 (late load, reload in the swap) | 123.4 | 1.120 |
+| Firn release-fast | 129.2 | 1.172 |
+| Firn release-safe | 125.4 | 1.137 |
+
+The placement of the two loads alone costs gcc's own code 11-12 %, about two thirds of the gap of
+release-fast and most of the gap of release-safe. The roadmap item (r1696) is therefore the load
+hoist plus forwarding into the swap, not the sign test.
