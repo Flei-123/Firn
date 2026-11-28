@@ -162,13 +162,18 @@ values into the swap.
 
 ### Wall time of release-safe after round 2
 
-Median of 9, runs alternating over all binaries in one session, load 37-41 (NOT below 10, noise
-about +-5 %; the two release-fast rows are the same machine code):
+Median of 9, runs alternating over all binaries in one session. Run A at load 10-12 (nearly quiet),
+run B at load 37-41 (noise about +-5 %). The two release-fast rows are the same machine code.
 
-| binary | ms | x vs C |
-|---|---:|---:|
-| C gcc -O2 | 139.0 | 1.000 |
-| Firn release-fast | 148.5 / 154.0 | 1.07 / 1.11 |
-| Firn release-safe round 1 | 165.3 | 1.19 |
-| Firn release-safe round 2a | 144.9 | 1.04 |
-| Firn release-safe round 2a+2b | 152.9 | 1.10 |
+| binary | ms (load 10-12) | x vs C | ms (load 37-41) | x vs C |
+|---|---:|---:|---:|---:|
+| C gcc -O2 | 109.8 | 1.00 | 139.0 | 1.00 |
+| Firn release-fast | 127.2 / 126.3 | 1.16 / 1.15 | 148.5 / 154.0 | 1.07 / 1.11 |
+| Firn release-safe round 1 | 128.3 | 1.17 | 165.3 | 1.19 |
+| Firn release-safe round 2a | 123.9 | 1.13 | 144.9 | 1.04 |
+| Firn release-safe round 2a+2b | 123.4 | 1.12 | 152.9 | 1.10 |
+
+On this benchmark release-safe is now as fast as release-fast: about 85 % of the time is
+mispredict recovery, which the extra checks (well predicted, never taken) do not lengthen. The gap
+to C (1.12 - 1.16x) is the same for both and is the load latency after a mispredicted exit
+described above, not the number of instructions.
