@@ -225,6 +225,7 @@ struct Parser {
     rp_name: Vec[u32],
     rp_flag: Vec[u32],
     rp_mark: Vec[u32],
+    rp_keep: bool,
     // r664: 1 while the parameter list of a PLAIN function is parsed
     // (`x: T = <const-expr>` is allowed there and nowhere else).
     defaults_ok: u32,
@@ -388,7 +389,7 @@ fn par_new(lx: u64) -> Parser {
         module_to: vec_new[u32](),
         scratch: rt.buf_new(),
         parens: 0, qual_tpl: NONE, no_slit: 0, err: 0, pend: report.pend_new(), dmsg: rt.buf_new(), not_core: false, not_core_tok: 4294967295,
-        rp_name: vec_new[u32](), rp_flag: vec_new[u32](), rp_mark: vec_new[u32](),
+        rp_name: vec_new[u32](), rp_flag: vec_new[u32](), rp_mark: vec_new[u32](), rp_keep: false,
         defaults_ok: 0,
         cur_ret: 0,
         qpend: vec_new[u32](), qpre: vec_new[u32](), no_q: 0, loop_depth: 0, stmt_depth: 0,
@@ -1030,6 +1031,78 @@ fn rp_base(p: *mut Parser, e: u32, indexing: bool) -> u32 {
     }
     let fl: u32 = vec_at[u32](&(*p).rp_flag, i as usize)
     if indexing && (fl & 2) == 0 {
+        return e
+    }
+    let d: u32 = ast.expr_new(b, ast.E_UN, U_DEREF, e, 0, 0)
+    ast.expr_pos_set(b, d, ast.expr_pos(b, e))
+    return d
+}
+
+fn rp_name_in(it: *mut intern.Interner, nr: u32, tab: u64, tab_len: usize) -> bool {
+    let n: usize = intern.intern_length(it, nr)
+    let q: u64 = intern.intern_ptr(it, nr)
+    var start: usize = 0
+    var idx: usize = 0
+    while idx <= tab_len {
+        if idx == tab_len || rt.ld8(tab, idx) == 124 {
+            if idx - start == n && same_bytes(tab + start as u64, q, n) {
+                return true
+            }
+            start = idx + 1
+        }
+        idx = idx + 1
+    }
+    return false
+}
+
+fn rp_prefixed(it: *mut intern.Interner, nr: u32, prefix: u64, n: usize) -> bool {
+    return intern.intern_length(it, nr) > n && same_bytes(intern.intern_ptr(it, nr), prefix, n)
+}
+
+// Flag bits of a reference parameter's target type: 2 = indexing derefs
+// (array, Vec, str, Span), 4 = a bare name derefs (primitive scalar).
+fn rp_class(p: *mut Parser, t: u32) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    let k: u32 = ast.t_kind(b, t)
+    if k == ast.T_ARR {
+        return 2
+    }
+    if k != ast.T_NAME {
+        return 0
+    }
+    let it: *mut intern.Interner = lexer.lex_names(lx(p))
+    let nr: u32 = ast.t_a(b, t)
+    var seq: [u8; 14] = "str|string|Vec"
+    var vp: [u8; 5] = "Vec__"
+    var sp: [u8; 6] = "Span__"
+    if rp_name_in(it, nr, (&seq[0]) as u64, 14) || rp_prefixed(it, nr, (&vp[0]) as u64, 5) || rp_prefixed(it, nr, (&sp[0]) as u64, 6) {
+        return 2
+    }
+    var prim: [u8; 116] = "i8|i16|i32|i64|u8|u16|u32|u64|usize|isize|bool|f32|f64|char|int|long|short|sbyte|byte|ushort|uint|ulong|float|double"
+    if rp_name_in(it, nr, (&prim[0]) as u64, 116) {
+        return 4
+    }
+    return 0
+}
+
+fn rp_keep_if_name(p: *mut Parser) {
+    if actual(p, A_IDENT) {
+        (*p).rp_keep = true
+    }
+}
+
+fn rp_value(p: *mut Parser, e: u32) -> u32 {
+    let keep: bool = (*p).rp_keep
+    (*p).rp_keep = false
+    if keep || vec_len[u32](&(*p).rp_name) == 0 {
+        return e
+    }
+    let b: *mut ast.Tree = par_tree(p)
+    if ast.e_kind(b, e) != ast.E_ID {
+        return e
+    }
+    let i: i64 = rp_find(p, ast.e_a(b, e))
+    if i < 0 || (vec_at[u32](&(*p).rp_flag, i as usize) & 4) == 0 {
         return e
     }
     let d: u32 = ast.expr_new(b, ast.E_UN, U_DEREF, e, 0, 0)
@@ -2179,6 +2252,7 @@ fn un_expr_inner(p: *mut Parser) -> u32 {
     // ROUND REF: `inout x` as an argument is the address of `x`.
     if at_inout(p) && next_starts_type(p) {
         next_bump(p)
+        rp_keep_if_name(p)
         let io: u32 = un_expr(p)
         let ib: *mut ast.Tree = par_tree(p)
         if ast.e_kind(ib, io) == ast.E_ID {
@@ -2200,9 +2274,12 @@ fn un_expr_inner(p: *mut Parser) -> u32 {
     else if a == A_STAR { op = U_DEREF as i32 }
     else if a == A_TILDE { op = U_BITNOT as i32 }
     if op < 0 {
-        return after_expr(p)
+        return rp_value(p, after_expr(p))
     }
     next_bump(p)
+    if op == U_ADDR as i32 || op == U_DEREF as i32 {
+        rp_keep_if_name(p)
+    }
     let inner: u32 = un_expr(p)
     // ROUND REF: `&p` on a reference parameter passes the reference on.
     if op == U_ADDR as i32 && ast.e_kind(par_tree(p), inner) == ast.E_ID {
@@ -2251,6 +2328,9 @@ fn call_args_in(p: *mut Parser, tmp: *mut Vec[u32]) {
             e = ast.expr_new(par_tree(p), ast.E_NAMED, nm, v, 0, 0)
             ast.expr_pos_set(par_tree(p), e, npos)
         } else {
+            if actual(p, A_IDENT) && (near(p, 1) == A_COMMA || near(p, 1) == A_RPAREN) {
+                (*p).rp_keep = true
+            }
             e = inner_expr(p)
         }
         vec_push[u32](tmp, e)
@@ -6472,9 +6552,7 @@ fn param_list(p: *mut Parser) -> u32 {
                 fl = 1
                 pm = 1
             }
-            if ast.t_kind(par_tree(p), t) == ast.T_ARR {
-                fl = fl | 2
-            }
+            fl = fl | rp_class(p, t)
             vec_push[u32](&(*p).rp_name, name)
             vec_push[u32](&(*p).rp_flag, fl)
             t = ast.ty_new(par_tree(p), ast.T_PTR, t, pm)

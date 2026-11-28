@@ -471,6 +471,7 @@ fn self_param(p: &mut Parser, ty: &str, tsp: Span) -> Option<Param> {
             name: "self".to_string(),
             inout: io,
             array: false,
+            scalar: false,
         });
         return Some(Param {
             name: "self".to_string(),

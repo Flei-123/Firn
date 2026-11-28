@@ -1678,7 +1678,7 @@ BORROW1, r193):** inside the body a reference parameter may only be used as
 `p.f` / `p[i]`, as `*p`, and as an argument of a call (as it is, as `&p` or as
 `inout p`); copying it into a variable, a field or an array, returning it,
 casting it or doing arithmetic on it is an error ("cannot be copied, stored or
-returned"). **`--borrow=on` (default, B1-B3) and opt-in `--borrow=strict` (B4, r1559)** closes the rest of the borrow checker
+returned"). **r1688 (automatic dereference):** `p[i]` also dereferences a reference parameter whose target is a `Vec`, `str` or `Span`, and a reference parameter whose target is a primitive scalar (`n: inout i64`, `x: &f64`) dereferences as an operand: in arithmetic, comparisons, conditions, `+=`/`++`/`=` targets, index and f-string positions. A bare name as a whole value (`let y = n`, `return n`, `n as u64`) stays an error: write `*n`. **`--borrow=on` (default, B1-B3) and opt-in `--borrow=strict` (B4, r1559)** closes the rest of the borrow checker
 (ROADMAP r193): (a) a raw pointer taken with `&a` and used after `inout a` went to a call, also across
 loop iterations, and `f(inout a, p)` with `p = &a`; (b) `&c.f` / `&c[i]` / `&*c` of the target of a
 reference parameter `c`, unless handed directly to a reference parameter; (c) the address of a local

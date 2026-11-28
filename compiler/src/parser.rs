@@ -2403,11 +2403,12 @@ compute it",
             let ty = match ref_kind {
                 None => ty,
                 Some(inout) => {
-                    let array = matches!(ty, TypeExpr::Array { .. });
+                    let (array, scalar) = crate::refparam::classify(&ty);
                     self.ref_params.push(crate::refparam::RefParam {
                         name: name.clone(),
                         inout,
                         array,
+                        scalar,
                     });
                     let span = ty.span();
                     TypeExpr::Ptr { mutable: inout, inner: Box::new(ty), span }

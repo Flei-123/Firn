@@ -34,6 +34,20 @@ pub struct RefParam {
     pub name: String,
     pub inout: bool,
     pub array: bool,
+    pub scalar: bool,
+}
+
+pub fn classify(ty: &TypeExpr) -> (bool, bool) {
+    match ty {
+        TypeExpr::Array { .. } => (true, false),
+        TypeExpr::Named(n, _) => {
+            let canon = crate::types::canon_name(n);
+            let seq = canon == "str" || canon == "Vec" || canon.starts_with("Vec__") || canon.starts_with("Span__");
+            let scalar = crate::sema::prim_type(canon).is_some();
+            (seq, scalar)
+        }
+        _ => (false, false),
+    }
 }
 
 struct Ctx<'a> {
@@ -117,6 +131,20 @@ fn is_ref_name(cx: &Ctx, e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Ident(n) if find(cx, n).is_some())
 }
 
+fn is_scalar_ref_name(cx: &Ctx, e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Ident(n) if find(cx, n).map(|r| r.scalar).unwrap_or(false))
+}
+
+fn operand(cx: &mut Ctx, e: &mut Expr) {
+    if !is_scalar_ref_name(cx, e) {
+        expr(cx, e);
+        return;
+    }
+    let span = e.span;
+    let inner = std::mem::replace(e, Expr { id: 0, span, kind: ExprKind::Int(0) });
+    *e = deref_of(cx, inner);
+}
+
 /// ROUND BORROW1: the bare name of a reference parameter used as a VALUE.
 fn escape_error(cx: &mut Ctx, e: &Expr) {
     if let ExprKind::Ident(n) = &e.kind {
@@ -145,28 +173,35 @@ fn stmt(cx: &mut Ctx, s: &mut Stmt) {
             shadow_check(cx, name, *span);
             expr(cx, init);
         }
-        Stmt::AssignOp { target, value, .. } | Stmt::Assign { target, value, .. } => {
+        Stmt::AssignOp { target, value, .. } => {
+            if !is_ref_name(cx, target) || is_scalar_ref_name(cx, target) {
+                operand(cx, target);
+            }
+            operand(cx, value);
+            write_check(cx, target);
+        }
+        Stmt::Assign { target, value, .. } => {
             // `p = ...` on the bare name is the business of the ordinary
             // "parameters cannot be modified" check.
-            if !is_ref_name(cx, target) {
-                expr(cx, target);
+            if !is_ref_name(cx, target) || is_scalar_ref_name(cx, target) {
+                operand(cx, target);
             }
             expr(cx, value);
             write_check(cx, target);
         }
         Stmt::Step { target, .. } => {
-            expr(cx, target);
+            operand(cx, target);
             write_check(cx, target);
         }
         Stmt::If { cond, then, els, .. } => {
-            expr(cx, cond);
+            operand(cx, cond);
             block(cx, then);
             if let Some(e) = els {
                 stmt(cx, e);
             }
         }
         Stmt::While { cond, body, .. } => {
-            expr(cx, cond);
+            operand(cx, cond);
             block(cx, body);
         }
         Stmt::Return { value, .. } => {
@@ -212,7 +247,7 @@ fn expr(cx: &mut Ctx, e: &mut Expr) {
             // behind a reference parameter, not only an array.
             let hidden = matches!(&i.kind, ExprKind::Ident(n) if n.starts_with(crate::foreach::HIDDEN));
             auto_deref_base(cx, b, !hidden);
-            expr(cx, i);
+            operand(cx, i);
         }
         ExprKind::Named(_, v, _) => expr(cx, v),
         ExprKind::IfElse(c, a, b) => {
@@ -221,7 +256,7 @@ fn expr(cx: &mut Ctx, e: &mut Expr) {
             expr(cx, b);
         }
         ExprKind::Lambda(d) => block(cx, &mut d.body),
-        ExprKind::Text(_, inner) => expr(cx, inner),
+        ExprKind::Text(_, inner) => operand(cx, inner),
         ExprKind::Call(_, args, _) => {
             for a in args {
                 arg(cx, a);
@@ -253,8 +288,13 @@ fn expr(cx: &mut Ctx, e: &mut Expr) {
             }
             e.kind = ExprKind::Ident(n);
         }
-        ExprKind::Unary(_, a) | ExprKind::Cast(a, _) => expr(cx, a),
-        ExprKind::Binary(_, a, b) | ExprKind::ArrayRepeat(a, b) => {
+        ExprKind::Cast(a, _) => expr(cx, a),
+        ExprKind::Unary(_, a) => operand(cx, a),
+        ExprKind::Binary(_, a, b) => {
+            operand(cx, a);
+            operand(cx, b);
+        }
+        ExprKind::ArrayRepeat(a, b) => {
             expr(cx, a);
             expr(cx, b);
         }
