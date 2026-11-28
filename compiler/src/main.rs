@@ -195,6 +195,7 @@ mod flagreuse;
 mod noalias;
 mod nonneg;
 mod signver;
+mod loadhoist;
 mod charlit;
 mod strings;
 mod strtype;

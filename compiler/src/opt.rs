@@ -291,6 +291,12 @@ pub const PASSES: &[PassInfo] = &[
         what: "versions a function on the sign of its signed parameters: a guarded copy where Vec/str index wraps are provably dead (FIRN_NO_SIGNVER=1 switches it off); runs once at the end of the fixpoint",
     },
     PassInfo {
+        name: "loadhoist",
+        scope: Scope::Func,
+        debug_preserving: false,
+        what: "a load (with its address chain and index check) at the top of a join block moves up to the dominator when every path between them is a store-free loop, so the load issues before the loop instead of after its mispredicted exit (FIRN_NO_LOADHOIST=1 switches it off, FIRN_NO_LOADHOIST_CHECKED=1 keeps index checks in place); runs once at the end of the fixpoint, x86-64 only",
+    },
+    PassInfo {
         name: "scalephi",
         scope: Scope::Func,
         debug_preserving: false,
@@ -1090,6 +1096,7 @@ fn optimize_func_inner(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &m
     let mut round = 0;
     let mut tailrec_done = false;
     let mut signver_done = false;
+    let mut loadhoist_done = false;
     let mut fx = Fix::new();
     loop {
         round += 1;
@@ -1298,6 +1305,20 @@ fn optimize_func_inner(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &m
                     let c = crate::signver::run(f);
                     clk.add2("signver", t, c);
                     phi_check(f, "signver");
+                    if c {
+                        *unsettled = true;
+                        fx.version += 1;
+                        continue;
+                    }
+                }
+            }
+            if !loadhoist_done {
+                loadhoist_done = true;
+                if cfg.runs("loadhoist") {
+                    let t = std::time::Instant::now();
+                    let c = crate::loadhoist::run(f);
+                    clk.add2("loadhoist", t, c);
+                    phi_check(f, "loadhoist");
                     if c {
                         *unsettled = true;
                         fx.version += 1;
