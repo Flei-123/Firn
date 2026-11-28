@@ -10,6 +10,7 @@ per file right after `derive` and before the lexer.
 |---|---|
 | `x.to_str()` | module `std.tostr` is loaded (methods on numbers and `bool`) |
 | `parse.to_i32(s) catch 0` | `import std.parse` |
+| `int.parse(s)`, `i64.parse(s)`, `f64.try_parse(s, &x)` (any of `int long uint ulong float double i32 i64 u32 u64 f32 f64 bool` before `.parse(`, `.parse_checked(`, `.try_parse(`) | `import std.parse` |
 | `format.format2(..)` | `import std.format` |
 | `chars.count(s)` | `import std.chars` |
 | `format("{0} and {1}", x, y)` | `import std.format`, `import std.io`, each argument after the template goes through a file-local generic `__fmt_show[T]` (f-string formatting, so numbers, `bool`, `str` work directly) and the call becomes `format.format2(..)`; up to 8 arguments |
@@ -131,12 +132,51 @@ Rules:
 * An unknown PascalCase name keeps its spelling in the error. `did you mean` also tries the
   snake_case form of a PascalCase name (`DoubleIt` suggests `double_it`).
 * Implicit module loading (`to_str`, `strmethods`, `nummethods`) sees the renamed code.
-* Not covered: static C# receivers (`Console.WriteLine`, `Math.Sqrt`, `File.ReadAllText`), `Set.Add`
-  (the Set method is `add`), `int.Parse`.
+* `Set.Add` works: `Set` has `push` next to `add`.
 * `--no-prelude` and `profile kernel` switch it off.
+
+## Parsing numbers
+
+`T.parse(s)` loads `std.parse` by itself and works like C# `int.Parse`: it returns the number, and
+invalid text ends the program with exit code 101 and a message on stderr
+(`invalid integer: 'abc'`, `invalid number: ..`, `invalid boolean: ..`).
+
+| You write | Result |
+|---|---|
+| `int.parse(readln())` | `i32`, panics on bad input |
+| `int.parse_checked(s)` | `ParseError!i32` (`Empty`, `Invalid`, `Overflow`) |
+| `int.parse(s) catch 0`, `try int.parse(s)` | the checked form: the parser turns `T.parse` directly under `catch`/`try` into `T.parse_checked` |
+| `int.try_parse(s, &n)` | `bool`, `n` stays unchanged on failure |
+| `parse.to_i32(s)` | the module form of `parse_checked` |
+
+Types: `i32 i64 u32 u64 f32 f64 bool` and the aliases `int long uint ulong float double`.
+A `T.parse(..)` anywhere else (`let r: ParseError!i32 = int.parse(s)`, `return int.parse(s)` in a function
+that returns an error union) is the plain form; write `parse_checked` there. Code: `compiler/src/parse_checked.rs`,
+`lib/firnc1/parse_checked.fi`.
+
+## C# static classes
+
+`Receiver.Member(..)` is rewritten to the Firn name by the alias pass (table `tools/csalias/statics.txt`,
+generated into `compiler/src/csalias_statics.rs` and `lib/firnc1/csalias_statics.fi` by `sh tools/csalias/gen.sh`).
+The same rules as for the other aliases: a file that declares or otherwise uses the class name
+(`struct Math`, `Math.PI`) keeps it untouched, a file that imports a user module is not touched.
+
+| C# | Firn |
+|---|---|
+| `Console.WriteLine(s)`, `Console.Write(s)`, `Console.ReadLine()` | `println`, `print`, `readln` (text only: use `f"{x}"`) |
+| `Math.Sqrt Pow Floor Ceiling Round Sin Cos Tan Atan Atan2 Exp Log` | `math.sqrt powf floor ceil round sin cos tan atan atan2 exp ln` (`f64`) |
+| `Math.Abs Min Max` | `math.abs min max` (integers; use `math.fabs fmin fmax` for `f64`) |
+| `File.ReadAllText`, `WriteAllText`, `AppendAllText`, `Exists` | `fs.read_text`, `write_text`, `append_text` (error unions: `catch`/`try`), `exists` |
+| `Convert.ToInt32 ToInt64 ToDouble ToBoolean` | `int.parse long.parse f64.parse bool.parse` |
+| `Int32/Int64/UInt32/UInt64/Double/Single/Boolean.Parse` and `.TryParse` | `T.parse`, `T.try_parse` |
+| `Thread.Sleep(ms)` | `time.sleep_ms` |
+
+Not mapped, because no matching Firn function exists with the same argument order: `string.Join`,
+`string.IsNullOrEmpty`, `Convert.ToString`.
 
 ## Tests
 
 `tests/6820_prelude_basic.fi`, `tests/6821_prelude_own_names.fi`,
 `tests/6822_prelude_method_to_str_own_impl.fi`, `tests/6825_prelude_format_call.fi`, `tests/6826_prelude_own_format_wins.fi`, `tests/6830_std_auto_import.fi`, `tests/6831_std_auto_import_own_names.fi`, `tests/6832_std_auto_import_fstring.fi`, `tests/6833_fstring_as_str.fi`, `tests/neg/6830_std_auto_import_unknown_name.fi`, `tests/neg/6831_std_auto_import_shadowed.fi`.
 `tests/6880_csharp_aliases.fi`, `tests/6881_csharp_aliases_own_names.fi`, `tests/neg/6882_csharp_alias_hint_function.fi`, `tests/neg/6883_csharp_alias_unknown_method.fi`.
+`tests/6900_int_parse_without_import.fi`, `tests/6901_int_parse_invalid_exits.fi`, `tests/6902_csharp_static_names.fi`, `tests/6903_csharp_static_own_names.fi`, `tests/6904_csharp_file_roundtrip.fi`, `tests/neg/6905_type_function_did_you_mean.fi`, `tests/diff/k21_*.fi`; stdin cases (piped input, exit 101): `bash tools/csalias/run.sh`.

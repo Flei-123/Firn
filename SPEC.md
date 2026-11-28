@@ -1415,8 +1415,10 @@ brackets a line break has never ended anything and still does not. Proof:
   `int.twice(4)` all work, so do the built-in names and aliases
   (`int`, `i64`, `f64`, `bool`, `long`, ...). A name that is a local, `const`,
   `static` or function wins over a type name. `std.parse` declares
-  `parse` and `try_parse` on `i32 i64 u32 u64 f32 f64 bool`:
-  `int.parse(s) catch 0`, `f64.parse(s)`, `int.try_parse(s, &n)`.
+  `parse`, `parse_checked` and `try_parse` on `i32 i64 u32 u64 f32 f64 bool` and is loaded by the first
+  `T.parse(` of a file: `int.parse(s)` is the number (invalid text ends the program with exit code 101),
+  `int.parse(s) catch 0` and `try int.parse(s)` use `int.parse_checked(s)` (`ParseError!i32`) and
+  `int.try_parse(s, &n)` returns `bool`.
   `#[derive(Default)]` adds `T.default()` next to `default_T()`.
   Both rules only accept text that was an error before (docs/STABILITY.md).
   **ROUND 88: `string` closes the family.** The list is the one of C#, and

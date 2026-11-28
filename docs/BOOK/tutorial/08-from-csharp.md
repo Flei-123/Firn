@@ -8,7 +8,7 @@ Firn takes the C# names where they are free of traps: `int`, `long`, `byte`, `do
 |---|---|
 | `int x = 5;` | `let x: int = 5` |
 | `x.ToString()` | `x.to_str()` |
-| `int.Parse(s)` | `int.parse(s) catch 0` |
+| `int.Parse(s)` | `int.parse(s)` (ends the program on bad text, like the exception; `int.parse(s) catch 0` for a fallback) |
 | `int.TryParse(s, out n)` | `int.try_parse(s, &n)` |
 | `new List<int>()` | `Vec[int].new()` (no import) |
 | `list.Add(1)` | `v.push(1)` |
@@ -95,7 +95,7 @@ fn main() {
 
 - `ParseError` has `Empty`, `Invalid` and `Overflow`.
 - The whole text must be the number: `" 4"` and `"4 "` fail; call `s.trim()` first.
-- `int.parse(s)` is the function `i32__parse` that `impl i32` in `std.parse` declares; `parse.to_i32(s)` is the same call in module form.
+- `int.parse(s)` needs no import and returns the number; bad text ends the program with exit code 101. `int.parse_checked(s)` is the error union; `catch` and `try` right behind `int.parse(..)` use it automatically. `parse.to_i32(s)` is the same call in module form.
 
 ## params
 

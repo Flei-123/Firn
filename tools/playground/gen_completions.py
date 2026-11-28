@@ -163,8 +163,46 @@ def prelude_functions():
     return wrappers
 
 
+PARSE_TYPES = ["int", "long", "uint", "ulong", "float", "double", "i32", "i64", "u32", "u64", "f32", "f64", "bool"]
+CANON = {"int": "i32", "long": "i64", "uint": "u32", "ulong": "u64", "float": "f32", "double": "f64"}
+
+
+def type_functions():
+    result = {}
+    for name in PARSE_TYPES:
+        canon = CANON.get(name, name)
+        result[name] = [
+            {"name": "parse", "kind": "function", "sig": f"fn parse(s: str) -> {canon}"},
+            {"name": "parse_checked", "kind": "function", "sig": f"fn parse_checked(s: str) -> ParseError!{canon}"},
+            {"name": "try_parse", "kind": "function", "sig": f"fn try_parse(s: str, out: *mut {canon}) -> bool"},
+        ]
+    return result
+
+
+def csharp_classes():
+    result = {}
+    with open(os.path.join(ROOT, "tools", "csalias", "statics.txt"), encoding="utf-8") as handle:
+        for line in handle.read().splitlines():
+            receiver, member, target = line.split()
+            result.setdefault(receiver, []).append({"name": member, "kind": "function", "sig": f"alias of {target}"})
+    return result
+
+
+def csharp_aliases():
+    result = []
+    with open(os.path.join(ROOT, "tools", "csalias", "table.txt"), encoding="utf-8") as handle:
+        for line in handle.read().splitlines():
+            fields = line.split()
+            prefix = fields[3] + "." if len(fields) > 3 and fields[2] == "bare" else ""
+            result.append({"name": fields[0], "kind": "method", "sig": f"alias of {prefix}{fields[1]}"})
+    return sorted(result, key=lambda entry: entry["name"])
+
+
 def build():
     return {
+        "aliases": csharp_aliases(),
+        "classes": csharp_classes(),
+        "typeFunctions": type_functions(),
         "keywords": keywords(),
         "prelude": prelude_functions(),
         "modules": std_modules(),

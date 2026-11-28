@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+use crate::csalias_statics::{RECEIVERS, STATICS};
 use crate::csalias_table::ALIASES;
 use crate::prelude::{is_disabled, is_ident_byte, next_non_space, skip_block, skip_line, skip_quoted};
 
@@ -11,12 +12,14 @@ enum Form {
     DottedCall,
     BareCall,
     Property,
+    StaticCall,
 }
 
 struct Site {
     start: usize,
     end: usize,
     alias: usize,
+    owner: usize,
     form: Form,
 }
 
@@ -25,6 +28,27 @@ struct Scan {
     sites: Vec<Site>,
     owned: Vec<bool>,
     user_import: bool,
+}
+
+fn owner_slots() -> usize {
+    ALIASES.len() + RECEIVERS.len()
+}
+
+fn static_index(receiver: &[u8], member: &[u8]) -> Option<usize> {
+    let recv = RECEIVERS.iter().position(|r| r.as_bytes() == receiver)?;
+    STATICS.iter().position(|s| s.0 == recv && s.1.as_bytes() == member)
+}
+
+fn static_member_at(b: &[u8], dot: usize) -> Option<(usize, usize)> {
+    if b.get(dot) != Some(&b'.') {
+        return None;
+    }
+    let start = dot + 1;
+    let mut end = start;
+    while end < b.len() && is_ident_byte(b[end]) {
+        end += 1;
+    }
+    (end > start && next_non_space(b, end) == Some(b'(')).then_some((start, end))
 }
 
 pub(crate) fn alias_index(name: &str) -> Option<usize> {
@@ -45,11 +69,12 @@ struct Walk {
     last_ident: bool,
     last_type_like: bool,
     receiver_is_type: bool,
+    skip_member: usize,
 }
 
 impl Walk {
     fn new() -> Walk {
-        Walk { prev_dot: false, prev_fn: false, last_ident: false, last_type_like: false, receiver_is_type: false }
+        Walk { prev_dot: false, prev_fn: false, last_ident: false, last_type_like: false, receiver_is_type: false, skip_member: usize::MAX }
     }
 
     fn reset_after_literal(&mut self) {
@@ -59,9 +84,28 @@ impl Walk {
     }
 }
 
-fn note_identifier(scan: &mut Scan, w: &Walk, b: &[u8], start: usize, end: usize, next: Option<u8>) {
+fn note_static_receiver(scan: &mut Scan, w: &mut Walk, b: &[u8], start: usize, end: usize) -> bool {
+    let Some(recv) = RECEIVERS.iter().position(|r| r.as_bytes() == &b[start..end]) else {
+        return false;
+    };
+    let owner = ALIASES.len() + recv;
+    let site = static_member_at(b, end).and_then(|(ms, me)| static_index(&b[start..end], &b[ms..me]).map(|i| (ms, me, i)));
+    match site {
+        Some((ms, me, alias)) if !w.prev_dot && !w.prev_fn => {
+            scan.sites.push(Site { start, end: me, alias, owner, form: Form::StaticCall });
+            w.skip_member = ms;
+        }
+        _ => scan.owned[owner] = true,
+    }
+    true
+}
+
+fn note_identifier(scan: &mut Scan, w: &mut Walk, b: &[u8], start: usize, end: usize, next: Option<u8>) {
     let name = &b[start..end];
-    if !name[0].is_ascii_uppercase() {
+    if !name[0].is_ascii_uppercase() || start == w.skip_member {
+        return;
+    }
+    if note_static_receiver(scan, w, b, start, end) {
         return;
     }
     let Some(alias) = std::str::from_utf8(name).ok().and_then(alias_index) else {
@@ -78,7 +122,7 @@ fn note_identifier(scan: &mut Scan, w: &Walk, b: &[u8], start: usize, end: usize
         None
     };
     match form {
-        Some(form) => scan.sites.push(Site { start, end, alias, form }),
+        Some(form) => scan.sites.push(Site { start, end, alias, owner: alias, form }),
         None => scan.owned[alias] = true,
     }
 }
@@ -178,7 +222,7 @@ fn scan_range(scan: &mut Scan, b: &[u8], from: usize, end: usize) {
             if &b[start..i] == b"import" {
                 note_import(scan, b, i);
             }
-            note_identifier(scan, &w, b, start, i, next_non_space(b, i));
+            note_identifier(scan, &mut w, b, start, i, next_non_space(b, i));
             w.prev_fn = &b[start..i] == b"fn";
             w.last_type_like = b[start].is_ascii_uppercase() && !w.prev_dot;
             w.prev_dot = false;
@@ -194,8 +238,9 @@ fn scan_range(scan: &mut Scan, b: &[u8], from: usize, end: usize) {
 }
 
 fn replacement(site: &Site) -> String {
-    let (_, target, prefix, _) = ALIASES[site.alias];
+    let (_, target, prefix, _) = ALIASES.get(site.alias).copied().unwrap_or(("", "", "", 0));
     let mut text = match site.form {
+        Form::StaticCall => STATICS[site.alias].2.to_string(),
         Form::BareCall => format!("{prefix}{target}"),
         Form::DottedCall => target.to_string(),
         Form::Property => format!("{target}()"),
@@ -212,12 +257,12 @@ pub fn expand(src: &str) -> Option<String> {
         return None;
     }
     let b = src.as_bytes();
-    let mut scan = Scan { sites: Vec::new(), owned: vec![false; ALIASES.len()], user_import: false };
+    let mut scan = Scan { sites: Vec::new(), owned: vec![false; owner_slots()], user_import: false };
     scan_range(&mut scan, b, 0, b.len());
     if scan.user_import {
         return None;
     }
-    let sites: Vec<&Site> = scan.sites.iter().filter(|s| !scan.owned[s.alias]).collect();
+    let sites: Vec<&Site> = scan.sites.iter().filter(|s| !scan.owned[s.owner]).collect();
     if sites.is_empty() {
         return None;
     }

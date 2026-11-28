@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+use crate::csalias_statics::{RECEIVERS, STATICS};
 use crate::csalias_table::ALIASES;
 
 const FLAG_BARE: u8 = 1;
@@ -13,10 +14,19 @@ fn describe(entry: &(&'static str, &'static str, &'static str, u8)) -> String {
 }
 
 pub(crate) fn global_items() -> Vec<AliasItem> {
-    ALIASES
+    let bare = ALIASES.iter().filter(|e| e.3 & FLAG_BARE != 0).map(|e| AliasItem { label: e.0, detail: describe(e) });
+    let classes = RECEIVERS.iter().map(|r| AliasItem { label: r, detail: "C#-style static class".to_string() });
+    bare.chain(classes).collect()
+}
+
+pub(crate) fn static_member_items(receiver: &str) -> Vec<AliasItem> {
+    let Some(recv) = RECEIVERS.iter().position(|r| *r == receiver) else {
+        return Vec::new();
+    };
+    STATICS
         .iter()
-        .filter(|e| e.3 & FLAG_BARE != 0)
-        .map(|e| AliasItem { label: e.0, detail: describe(e) })
+        .filter(|s| s.0 == recv)
+        .map(|s| AliasItem { label: s.1, detail: format!("C#-style alias of {}", s.2) })
         .collect()
 }
 
@@ -30,7 +40,10 @@ pub(crate) fn member_items<'a>(members: impl Iterator<Item = &'a str>) -> Vec<Al
 }
 
 pub(crate) fn hover_text(name: &str) -> Option<String> {
-    ALIASES.iter().find(|e| e.0 == name).map(describe)
+    let alias = ALIASES.iter().find(|e| e.0 == name).map(describe);
+    let class = RECEIVERS.iter().any(|r| *r == name).then(|| "C#-style static class".to_string());
+    let member = STATICS.iter().find(|s| s.1 == name).map(|s| format!("C#-style alias of {}", s.2));
+    alias.or(class).or(member)
 }
 
 #[cfg(test)]
@@ -50,6 +63,15 @@ mod tests {
         let labels: Vec<&str> = items.iter().map(|i| i.label).collect();
         assert!(labels.contains(&"ToUpper") && labels.contains(&"Trim"));
         assert!(!labels.contains(&"ToLower"));
+    }
+
+    #[test]
+    fn static_classes_are_offered_and_hovered() {
+        let labels: Vec<&str> = global_items().iter().map(|i| i.label).collect();
+        assert!(labels.contains(&"Console") && labels.contains(&"Math"));
+        let members: Vec<&str> = static_member_items("Console").iter().map(|i| i.label).collect();
+        assert_eq!(members, vec!["WriteLine", "Write", "ReadLine"]);
+        assert_eq!(hover_text("WriteLine").as_deref(), Some("C#-style alias of println"));
     }
 
     #[test]

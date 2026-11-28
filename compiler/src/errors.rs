@@ -416,7 +416,7 @@ pub(crate) fn hook_primary(p: &mut Parser) -> Option<Expr> {
         return None;
     }
     let start = p.bump();
-    let inner = p.unary();
+    let inner = crate::parse_checked::route_checked(p.unary());
     let span = Parser::join(start, inner.span);
     Some(p.mk(span, ExprKind::Call(TRY_NAME.to_string(), vec![inner], span)))
 }
@@ -441,7 +441,7 @@ pub(crate) fn hook_catch(p: &mut Parser, mut lhs: Expr) -> Expr {
         let rhs = p.or_expr();
         let span = Parser::join(lhs.span, rhs.span);
         let _ = kw;
-        let e = p.mk(span, ExprKind::Call(CATCH_NAME.to_string(), vec![lhs, rhs], span));
+        let e = p.mk(span, ExprKind::Call(CATCH_NAME.to_string(), vec![crate::parse_checked::route_checked(lhs), rhs], span));
         if let Some(n) = bind {
             REG.with(|r| r.borrow_mut().catch_bind.insert(e.id, n));
         }

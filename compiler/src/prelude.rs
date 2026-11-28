@@ -295,6 +295,7 @@ pub fn needs_tostr<'a>(sources: impl Iterator<Item = &'a str>) -> bool {
 
 pub fn needed_method_modules<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
     let mut wanted = vec![false; METHOD_MODULES.len()];
+    let mut wants_parse = false;
     if DISABLED.load(Ordering::Relaxed) {
         return Vec::new();
     }
@@ -303,9 +304,15 @@ pub fn needed_method_modules<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<
             continue;
         }
         let aliased = crate::csalias::expand(src);
-        mark_method_calls(aliased.as_deref().unwrap_or(src).as_bytes(), &mut wanted);
+        let bytes = aliased.as_deref().unwrap_or(src).as_bytes();
+        mark_method_calls(bytes, &mut wanted);
+        wants_parse |= crate::parse_checked::calls_type_parse(bytes);
     }
-    METHOD_MODULES.iter().zip(wanted).filter(|(_, w)| *w).map(|((m, _), _)| *m).collect()
+    let mut modules: Vec<&'static str> = METHOD_MODULES.iter().zip(wanted).filter(|(_, w)| *w).map(|((m, _), _)| *m).collect();
+    if wants_parse {
+        modules.push(crate::parse_checked::PARSE_MODULE);
+    }
+    modules
 }
 
 fn mark_method_calls(b: &[u8], wanted: &mut [bool]) {

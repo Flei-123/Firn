@@ -139,8 +139,9 @@ function methodItems(context, data, symbols) {
   if (owned) return [...owned.values()];
   if (group && data.methods[group]) return data.methods[group].map((entry) => entryItem(entry, "method"));
   const own = [...symbols.members.values()].flatMap((members) => [...members.values()]);
+  const aliases = (data.aliases || []).map((entry) => entryItem(entry, "method"));
   const merged = Object.entries(data.methods).flatMap(([name, entries]) => entries.map((entry) => ({ ...entryItem(entry, "method"), detail: `${name}: ${entry.sig}` })));
-  return [...own, ...merged];
+  return [...own, ...merged, ...aliases];
 }
 
 function memberItems(context, data, symbols) {
@@ -148,6 +149,10 @@ function memberItems(context, data, symbols) {
   if (context.receiver && !local && data.modules[context.receiver]) {
     return data.modules[context.receiver].map((entry) => entryItem(entry));
   }
+  const classes = context.receiver && !local && data.classes && data.classes[context.receiver];
+  if (classes) return classes.map((entry) => entryItem(entry));
+  const typeFunctions = context.receiver && !local && data.typeFunctions && data.typeFunctions[context.receiver];
+  if (typeFunctions) return typeFunctions.map((entry) => entryItem(entry));
   return methodItems(context, data, symbols);
 }
 
@@ -155,7 +160,9 @@ function scopeItems(data, symbols) {
   const keywords = data.keywords.map((word) => ({ label: word, kind: "keyword", detail: "keyword" }));
   const prelude = data.prelude.map((entry) => entryItem(entry));
   const modules = Object.keys(data.modules).map((name) => ({ label: name, kind: "module", detail: `std.${name}` }));
-  return [...symbols.names.values(), ...prelude, ...modules, ...keywords];
+  const classes = Object.keys(data.classes || {}).map((name) => ({ label: name, kind: "type", detail: "C#-style static class" }));
+  const aliasFunctions = (data.aliases || []).filter((entry) => entry.sig.startsWith("alias of") && /^(Println|Print|ReadLine|ReadLn|Sleep|Millis)$/.test(entry.name)).map((entry) => entryItem(entry, "function"));
+  return [...symbols.names.values(), ...prelude, ...modules, ...classes, ...aliasFunctions, ...keywords];
 }
 
 export function suggest(context, data, symbols, explicit) {

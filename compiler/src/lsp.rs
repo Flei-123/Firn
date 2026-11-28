@@ -951,6 +951,14 @@ impl Server {
     fn qualified_completion(&self, uri: &str, src: &str, a: &Analysis, line: u32, ch: u32) -> Option<Json> {
         let line_text = src.lines().nth(line as usize)?;
         let alias = crate::lsp_modules::qualifier_before(line_text, ch as usize)?;
+        let statics = crate::lsp_alias::static_member_items(&alias);
+        if !statics.is_empty() {
+            let items = statics
+                .iter()
+                .map(|i| obj(vec![("label", text(i.label)), ("kind", num(3)), ("detail", text(&i.detail))]))
+                .collect();
+            return Some(obj(vec![("isIncomplete", Json::Bool(false)), ("items", Json::Arr(items))]));
+        }
         let (_, members) = crate::lsp_modules::members_for_alias(&uri_to_path(uri), &a.symbols, &alias)?;
         let mut items: Vec<Json> = members
             .iter()

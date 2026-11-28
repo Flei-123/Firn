@@ -5,8 +5,10 @@ import vec
 import derive_decl
 import prelude
 import csalias_table
+import csalias_statics
 
 const MAX_ALIASES: usize = 128
+const FORM_STATIC: u32 = 3
 const FORM_DOTTED: u32 = 0
 const FORM_BARE: u32 = 1
 const FORM_PROP: u32 = 2
@@ -18,12 +20,14 @@ struct CsScan {
     ends: Vec[usize],
     aliases: Vec[usize],
     forms: Vec[u32],
-    owned: [u32; 128],
+    owned: [u32; 160],
+    owners: Vec[usize],
+    skip_member: usize,
     user_import: bool,
 }
 
 fn cs_scan_new() -> CsScan {
-    return CsScan { starts: vec_new[usize](), ends: vec_new[usize](), aliases: vec_new[usize](), forms: vec_new[u32](), owned: [0 as u32; 128], user_import: false }
+    return CsScan { starts: vec_new[usize](), ends: vec_new[usize](), aliases: vec_new[usize](), forms: vec_new[u32](), owned: [0 as u32; 160], owners: vec_new[usize](), skip_member: 0, user_import: false }
 }
 
 fn cs_scan_free(sc: *mut CsScan) {
@@ -31,6 +35,7 @@ fn cs_scan_free(sc: *mut CsScan) {
     vec_free[usize](&(*sc).ends)
     vec_free[usize](&(*sc).aliases)
     vec_free[u32](&(*sc).forms)
+    vec_free[usize](&(*sc).owners)
 }
 
 fn is_upper(c: u8) -> bool {
@@ -49,8 +54,40 @@ fn classify(prev_dot: bool, prev_fn: bool, receiver_is_type: bool, flags: u32, n
     return 0 - 1
 }
 
+fn static_member_end(src: u64, n: usize, dot: usize) -> usize {
+    if dot >= n || prelude.at(src, dot) != 46 { return 0 }
+    var e: usize = dot + 1
+    while e < n && prelude.is_ident_byte(prelude.at(src, e)) { e = e + 1 }
+    if e == dot + 1 || prelude.next_non_space(src, n, e) != 40 { return 0 }
+    return e
+}
+
+fn note_static_receiver(sc: *mut CsScan, src: u64, s: usize, e: usize, n: usize, prev_dot: bool, prev_fn: bool) -> bool {
+    let recv: i32 = csalias_statics.st_receiver(src, s, e)
+    if recv < 0 { return false }
+    let owner: usize = MAX_ALIASES + recv as usize
+    let me: usize = static_member_end(src, n, e)
+    if me == 0 || prev_dot || prev_fn {
+        (*sc).owned[owner] = 1
+        return true
+    }
+    let entry: i32 = csalias_statics.st_find(recv, src, e + 1, me)
+    if entry < 0 {
+        (*sc).owned[owner] = 1
+        return true
+    }
+    vec_push[usize](&(*sc).starts, s)
+    vec_push[usize](&(*sc).ends, me)
+    vec_push[usize](&(*sc).aliases, entry as usize)
+    vec_push[u32](&(*sc).forms, FORM_STATIC)
+    vec_push[usize](&(*sc).owners, owner)
+    (*sc).skip_member = e + 1
+    return true
+}
+
 fn note_identifier(sc: *mut CsScan, src: u64, s: usize, e: usize, n: usize, prev_dot: bool, prev_fn: bool, receiver_is_type: bool) {
-    if !is_upper(prelude.at(src, s)) { return }
+    if !is_upper(prelude.at(src, s)) || s == (*sc).skip_member { return }
+    if note_static_receiver(sc, src, s, e, n, prev_dot, prev_fn) { return }
     let alias: i32 = csalias_table.cs_index(src, s, e)
     if alias < 0 { return }
     let next: u8 = prelude.next_non_space(src, n, e)
@@ -64,6 +101,7 @@ fn note_identifier(sc: *mut CsScan, src: u64, s: usize, e: usize, n: usize, prev
     vec_push[usize](&(*sc).ends, e)
     vec_push[usize](&(*sc).aliases, alias as usize)
     vec_push[u32](&(*sc).forms, form as u32)
+    vec_push[usize](&(*sc).owners, alias as usize)
 }
 
 fn expression_end(src: u64, n: usize, open: usize, end: usize) -> usize {
@@ -180,6 +218,16 @@ fn scan_range(sc: *mut CsScan, src: u64, n: usize, from: usize, end: usize) {
 
 fn put_replacement(out: *mut rt.Buf, alias: i32, form: u32, width: usize) {
     var written: usize = 0
+    if form == FORM_STATIC {
+        let text: str = csalias_statics.st_target(alias)
+        prelude.put(out, text)
+        written = text.n
+        while written < width {
+            prelude.put(out, " ")
+            written = written + 1
+        }
+        return
+    }
     if form == FORM_BARE {
         let prefix: str = csalias_table.cs_prefix(alias)
         prelude.put(out, prefix)
@@ -210,7 +258,7 @@ fn cs_run(src: u64, n: usize, out: *mut rt.Buf) -> bool {
     var k: usize = 0
     while k < vec_len[usize](&sc.starts) {
         let alias: usize = vec_at[usize](&sc.aliases, k)
-        if sc.owned[alias] == 0 {
+        if sc.owned[vec_at[usize](&sc.owners, k)] == 0 {
             let s: usize = vec_at[usize](&sc.starts, k)
             let e: usize = vec_at[usize](&sc.ends, k)
             unsafe { rt.buf_push_bytes(out, src +% last as u64, s - last) }
