@@ -291,6 +291,12 @@ pub const PASSES: &[PassInfo] = &[
         what: "versions a function on the sign of its signed parameters: a guarded copy where Vec/str index wraps are provably dead (FIRN_NO_SIGNVER=1 switches it off); runs once at the end of the fixpoint",
     },
     PassInfo {
+        name: "wrapbr",
+        scope: Scope::Func,
+        debug_preserving: false,
+        what: "inside loops, the branch-free negative index wrap becomes a sign test and a cold block: the hot path keeps `test; js` and no mask arithmetic (FIRN_NO_WRAPBR=1 switches it off); runs once per function, as a late pass on x86-64",
+    },
+    PassInfo {
         name: "tailrec",
         scope: Scope::Func,
         debug_preserving: false,
@@ -896,6 +902,18 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
             n += k;
         }
         clk.add2("bswapload", t, n > 0);
+    }
+    if cfg.runs("wrapbr") && crate::target::active() == crate::target::Target::X86_64 {
+        let t = std::time::Instant::now();
+        let mut n = 0usize;
+        for f in m.funcs.iter_mut() {
+            if crate::wrapbr::run(f) {
+                remove_dead_insts(f, &mut st);
+                phi_check(f, "wrapbr");
+                n += 1;
+            }
+        }
+        clk.add2("wrapbr", t, n > 0);
     }
     // r806: the very last step, once per function. Earlier it would hide the checks from `bce`
     // and the range analysis, and from the inliner's size heuristic.
