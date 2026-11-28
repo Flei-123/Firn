@@ -97,6 +97,14 @@ fn range_div_enabled() -> bool {
     std::env::var_os("FIRN_NO_RANGEDIV").is_none()
 }
 
+const MAX_OBJECT_LEN: i128 = 1 << 62;
+
+fn checked_index_facts_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FIRN_NO_CHECKED_INDEX_FACTS").is_none())
+}
+
 pub(crate) fn len_getters_get() -> HashMap<String, i128> {
     LEN_GETTERS.with(|g| g.borrow().clone())
 }
@@ -354,7 +362,36 @@ impl<'a> Ana<'a> {
                 }
             }
         }
-        Ana { f, site, cmps, facts: facts_per_block(f, &preds), preds, dom, chk }
+        let mut ana = Ana { f, site, cmps, facts: facts_per_block(f, &preds), preds, dom, chk };
+        ana.note_checked_indices();
+        ana
+    }
+
+    fn note_checked_indices(&mut self) {
+        if !checked_index_facts_enabled() {
+            return;
+        }
+        let f = self.f;
+        let mut found: Vec<(Val, usize, Range)> = Vec::new();
+        for (bi, b) in f.blocks.iter().enumerate() {
+            for inst in b.insts.iter() {
+                let (idx, len) = match &inst.op {
+                    Op::CheckedIdxV { idx, len, .. }
+                        if !f.is_secret(*idx) && matches!(f.val_ty(*idx), FTy::I64 | FTy::U64) =>
+                    {
+                        (*idx, *len)
+                    }
+                    _ => continue,
+                };
+                found.push((idx, bi, (0, MAX_OBJECT_LEN)));
+                if let Some(base) = self.signed_index_base(idx, len) {
+                    found.push((base, bi, (-MAX_OBJECT_LEN, MAX_OBJECT_LEN)));
+                }
+            }
+        }
+        for (val, bi, range) in found {
+            self.chk.entry(val).or_default().push((bi, range));
+        }
     }
 
     pub(crate) fn op_of(&self, v: Val) -> Option<&'a Op> {
@@ -543,7 +580,13 @@ impl<'a> Ana<'a> {
                 _ => None,
             };
             let _ = use_facts;
-            let r = self.range_x(val, pb, depth, true, ex)?;
+            let mut r = self.range_x(val, pb, depth, true, ex)?;
+            if let Some(list) = self.chk.get(&val) {
+                for &(cb, cr) in list.iter().filter(|(cb, _)| *cb == pb) {
+                    let _ = cb;
+                    r = meet(r, cr);
+                }
+            }
             acc = Some(match acc {
                 None => r,
                 Some(a) => (a.0.min(r.0), a.1.max(r.1)),

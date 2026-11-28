@@ -26,6 +26,13 @@ struct Site {
     chain: Vec<Inst>,
     tail: Option<Tail>,
     lead: Option<Lead>,
+    check_at: Option<usize>,
+}
+
+fn checked_form_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FIRN_NO_WRAPBR_CHECKED").is_none())
 }
 
 pub(crate) fn run(f: &mut Func) -> bool {
@@ -86,10 +93,11 @@ fn predecessors(f: &Func) -> Vec<Vec<usize>> {
 
 fn under_sign_test(f: &Func, defs: &Defs, preds: &[usize], bi: usize, sign: Val) -> bool {
     preds.iter().any(|&p| match &f.blocks[p].term {
-        Term::BrCond { cond, then_bb, .. } if *then_bb as usize == bi => matches!(
-            def_inst(f, defs, *cond).map(|i| &i.op),
-            Some(Op::Cmp { op: CmpOp::Lt, a, .. }) if *a == sign
-        ),
+        Term::BrCond { cond, then_bb, .. } if *then_bb as usize == bi => match def_inst(f, defs, *cond).map(|i| &i.op) {
+            Some(Op::Cmp { op: CmpOp::Lt, a, .. }) => *a == sign,
+            Some(Op::Cmp { op: CmpOp::Ge, ty: FTy::U64, a, .. }) => *a == sign,
+            _ => false,
+        },
         _ => false,
     })
 }
@@ -150,7 +158,19 @@ fn match_site(f: &Func, defs: &Defs, uses: &[u32], bi: usize, k: usize) -> Optio
         t
     });
     let lead = find_lead(f, defs, uses, bi, k, [masked, mask, len]);
-    Some(Site { block: bi, add_at: k, sign, chain, tail, lead })
+    let check_at = find_check(f, uses, bi, k, sum, len);
+    Some(Site { block: bi, add_at: k, sign, chain, tail, lead, check_at })
+}
+
+fn find_check(f: &Func, uses: &[u32], bi: usize, k: usize, sum: Val, len: Val) -> Option<usize> {
+    if !checked_form_enabled() || uses.get(sum as usize).copied() != Some(1) {
+        return None;
+    }
+    let next = f.blocks[bi].insts.get(k + 1)?;
+    match (&next.op, next.dst) {
+        (Op::CheckedIdxV { idx, len: checked_len, .. }, Some(_)) if *idx == sum && *checked_len == len => Some(k + 1),
+        _ => None,
+    }
 }
 
 fn find_lead(f: &Func, defs: &Defs, uses: &[u32], bi: usize, k: usize, vals: [Val; 3]) -> Option<Lead> {
@@ -230,7 +250,64 @@ fn retarget_phis(f: &mut Func, succs: &[BlockId], from: BlockId, to: BlockId) {
     }
 }
 
+struct Split {
+    bid: BlockId,
+    head: Vec<Inst>,
+    cond: Val,
+    cont_insts: Vec<Inst>,
+    cold_insts: Vec<Inst>,
+    term: Term,
+}
+
+fn fresh_ids(f: &Func) -> (BlockId, BlockId) {
+    let cont_id = f.blocks.len() as BlockId;
+    (cont_id, cont_id + 1)
+}
+
+fn split(f: &mut Func, parts: Split, order: &mut Vec<BlockId>, cold: &mut HashSet<BlockId>) {
+    let Split { bid, head, cond, cont_insts, cold_insts, term } = parts;
+    let (cont_id, cold_id) = fresh_ids(f);
+    let succs = term.successors();
+    f.blocks[bid as usize] = Block { id: bid, insts: head, term: Term::BrCond { cond, then_bb: cold_id, else_bb: cont_id } };
+    f.blocks.push(Block { id: cont_id, insts: cont_insts, term });
+    f.blocks.push(Block { id: cold_id, insts: cold_insts, term: Term::Br(cont_id) });
+    retarget_phis(f, &succs, bid, cont_id);
+    let at = order.iter().position(|&b| b == bid).unwrap_or(order.len() - 1);
+    order.insert(at + 1, cont_id);
+    order.push(cold_id);
+    cold.insert(cold_id);
+}
+
+fn apply_checked(f: &mut Func, site: &Site, check_at: usize, order: &mut Vec<BlockId>, cold: &mut HashSet<BlockId>) {
+    let bid = site.block as BlockId;
+    let old = std::mem::take(&mut f.blocks[site.block].insts);
+    let term = f.blocks[site.block].term.clone();
+    let check = old[check_at].clone();
+    let result = check.dst.expect("wrapbr check result");
+    let len = match &check.op {
+        Op::CheckedIdxV { len, .. } => *len,
+        _ => unreachable!("wrapbr check site"),
+    };
+    let mut chain = site.chain.clone();
+    chain.push(check.clone());
+    let mut map: HashMap<Val, Val> = HashMap::default();
+    let cold_insts = clone_chain(f, &chain, &mut map);
+    let mut head: Vec<Inst> = old[..site.add_at].to_vec();
+    let out_of_range = f.new_val_pub(FTy::Bool);
+    let compare = Op::Cmp { op: CmpOp::Ge, ty: FTy::U64, a: site.sign, b: len };
+    head.push(Inst::like(Some(out_of_range), FTy::Bool, compare, check.loc));
+    let (_, cold_id) = fresh_ids(f);
+    let incoming = vec![(bid, site.sign), (cold_id, map[&result])];
+    let mut cont_insts = vec![Inst::like(Some(result), check.ty, Op::Phi { incoming }, check.loc)];
+    cont_insts.extend(old.into_iter().skip(check_at + 1));
+    let parts = Split { bid, head, cond: out_of_range, cont_insts, cold_insts, term };
+    split(f, parts, order, cold);
+}
+
 fn apply(f: &mut Func, site: &Site, order: &mut Vec<BlockId>, cold: &mut HashSet<BlockId>) {
+    if let Some(check_at) = site.check_at {
+        return apply_checked(f, site, check_at, order, cold);
+    }
     let bi = site.block;
     let bid = bi as BlockId;
     let old = std::mem::take(&mut f.blocks[bi].insts);
@@ -269,8 +346,7 @@ fn apply(f: &mut Func, site: &Site, order: &mut Vec<BlockId>, cold: &mut HashSet
         Op::Cmp { op: CmpOp::Lt, ty: FTy::I64, a: site.sign, b: zero },
         loc,
     ));
-    let cont_id = f.blocks.len() as BlockId;
-    let cold_id = cont_id + 1;
+    let (_, cold_id) = fresh_ids(f);
     let phi = Inst::like(
         Some(result),
         result_ty,
@@ -284,13 +360,5 @@ fn apply(f: &mut Func, site: &Site, order: &mut Vec<BlockId>, cold: &mut HashSet
             .filter(|(i, _)| *i > site.add_at && !removed.contains(i))
             .map(|(_, inst)| inst),
     );
-    let succs = term.successors();
-    f.blocks[bi] = Block { id: bid, insts: head, term: Term::BrCond { cond: negative, then_bb: cold_id, else_bb: cont_id } };
-    f.blocks.push(Block { id: cont_id, insts: cont_insts, term });
-    f.blocks.push(Block { id: cold_id, insts: cold_insts, term: Term::Br(cont_id) });
-    retarget_phis(f, &succs, bid, cont_id);
-    let at = order.iter().position(|&b| b == bid).unwrap_or(order.len() - 1);
-    order.insert(at + 1, cont_id);
-    order.push(cold_id);
-    cold.insert(cold_id);
+    split(f, Split { bid, head, cond: negative, cont_insts, cold_insts, term }, order, cold);
 }

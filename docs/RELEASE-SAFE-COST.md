@@ -1,33 +1,39 @@
 # What release-safe costs, and where the instructions go
 
-State: 28.11.2026, `firnc` at origin/main `283bc860c`. Measured with
-`valgrind --tool=callgrind --dump-instr=yes` on the quicksort benchmark
+State: 28.11.2026, `firnc` at origin/main `283bc860c` plus the two rounds of this document.
+Measured with `valgrind --tool=callgrind --dump-instr=yes` on the quicksort benchmark
 (`qs2.fi`, 1 000 000 `i64`, natural form `(*a)[i]`, 4 937 412 swaps),
 self cost of the sort function only (both recursion entries added).
 
-## Why release-safe has about twice the instructions
+## Short answer
 
-`release-fast` emits no checks. `release-safe` keeps two kinds of checks
-that fire in a quicksort inner loop on EVERY element access or step:
+`release-fast` emits no checks. `release-safe` keeps three kinds of checks that fire in a
+quicksort inner loop on EVERY element access or step:
 
-1. **Bounds check** on every `Vec`/`str`/array index: `idx < len`
-   (unsigned compare, so a negative index that stays negative after the
-   Python style wrap `idx + (len & (idx >> 63))` is caught as well).
-2. **Overflow check** on every `+ - *` (`jo` / `jc` after the operation).
+1. **Bounds check** on every `Vec`/`str`/array index: `idx < len` (one unsigned compare).
+2. **Negative-index test**: a negative index means "from the end" (`idx + len`), so a signed
+   index needs a sign test before the bounds check.
+3. **Overflow check** on every `+ - *` (`jo` after the operation).
 
-Not present in this program: division checks (no `/` in the loops except the
-pivot `/ 2`, a constant divisor, so both division checks are dead) and
-narrowing-cast checks (no narrowing `as`).
+The checks themselves are cheap (`cmp` + `jae`, `add` + `jo`). The old emitter spelled them in
+a way that tripled their cost: operand copies around the compare, a result copy after it, a
+TAKEN branch over the inline panic arm, the sign test as a separate compare, and an overflow
+check on counters that a bounds check had already bounded.
 
-The checks themselves are cheap (`cmp` + `jae`, `add` + `jo`). The cost was
-in how the old emitter spelled them.
+| state | release-safe | vs release-fast | vs gcc -O2 (235.17 M) |
+|---|---:|---:|---:|
+| origin/main `283bc860c` | 466.86 M | 2.126x | 1.985x |
+| round 1: direct bounds checks, counter kept in a register | 378.94 M | 1.725x | 1.611x |
+| round 2: unsigned pre-test of the wrapped index | 331.59 M | 1.510x | 1.410x |
+| round 2: + range facts from checked indices (no `jo` on bounded counters) | **304.08 M** | **1.384x** | **1.293x** |
+| release-fast (same compiler) | 219.64 M | 1.000x | 0.934x |
 
-### Before: where the 247.5 M extra instructions came from
+## Where the 247.5 M extra instructions of the original came from
 
 | part | executed | instructions | share of the extra |
 |---|---:|---:|---:|
 | release-fast total (reference) | | 219.40 M | |
-| release-safe total | | 466.86 M (2.128x) | |
+| release-safe total | | 466.86 M | |
 | bounds checks: `cmp rax,rcx` + `jb` | 33.77 M checks | 67.55 M | 27 % |
 | bounds checks: operand copies `mov rax,idx` / `mov rcx,len` | 33.77 M | 67.55 M | 27 % |
 | bounds checks: result copy `mov d,rax` after the check | 33.77 M | 33.77 M | 14 % |
@@ -35,37 +41,40 @@ in how the old emitter spelled them.
 | rest: copies around the checked ops, lost `add [mem],1` fusion of `*swaps += 1`, `lea` turned into `add`+`mov` | | 45.3 M | 18 % |
 | **sum of the extra** | | **247.46 M** | 100 % |
 
-So the bounds check alone cost **5 instructions** (`mov`, `mov`, `cmp`,
-`jb`, `mov`) instead of the necessary 2, and the `jb` was a TAKEN branch over
-the inline panic arm on every check (33.8 M taken jumps, which a front end
-pays for in fetch bubbles).
+The bounds check alone cost **5 instructions** (`mov`, `mov`, `cmp`, `jb`, `mov`) instead of the
+necessary 2, and the `jb` was a TAKEN branch over the inline panic arm on every check.
+
+## Executed instruction mix of the sort function
+
+| instruction | round 1 | round 2 | release-fast |
+|---|---:|---:|---:|
+| `jo` (overflow checks) | 33.31 M | 5.80 M | 0 |
+| `jae` (bounds checks, `cmp` before each) | 33.77 M | 33.77 M | 0 |
+| `jl` | 24.53 M | 8.74 M | 14.78 M |
+| `js` (sign test after `sub`) | 0 | 0 | 9.75 M |
+| `mov` | 102.85 M | 87.06 M | 53.29 M |
+| `cmp` | 91.31 M | 75.53 M | 47.79 M |
+| total | 378.94 M | 304.08 M | 219.64 M |
+
+What is left over release-fast is the bounds check itself (`cmp` + `jae` = 67.5 M, 22 % of the
+safe count), the `jo` of the `*swaps += 1` counter (4.9 M, nothing bounds it) and 33 M of `mov`
+(the check returns its argument; the allocator keeps a copy because the unchecked value is
+still live for the loop exit).
 
 Per iteration of the hot loops (instructions):
 
-| loop | release-fast | release-safe before | release-safe after |
-|---|---:|---:|---:|
-| i loop (`while a[i] < p { i += 1 }`) | 3 | 9 | 7 |
-| j loop (`while a[j] > p { j -= 1 }`) | 5 | 13 | 11 |
-| swap block | 10 | 22 | 15 |
+| loop | release-fast | release-safe original | round 1 | round 2 |
+|---|---:|---:|---:|---:|
+| i loop (`while a[i] < p { i += 1 }`) | 3 | 9 | 7 | 6 |
+| j loop (`while a[j] > p { j -= 1 }`) | 5 | 13 | 11 | 7 |
+| swap block | 10 | 22 | 15 | 13 |
 
-### What the optimizer already removes, and what it cannot
+## What changed
 
-- `bce` / `rangecheck.rs` removes every check whose range it can prove from
-  loop bounds or from an earlier identical check (same index, same length is
-  one check, see `Key::CIdxV`). Nothing is provable here: the loop exits are
-  decided by the DATA (`a[i] < pivot`), not by `i < len`.
-- The sign test of the wrap (`cmp j,0 / jl`) stays in the j loop for the same
-  reason (`j` is decremented, so `j >= 0` is not an invariant). It was
-  measured NOT to matter for wall time (see below).
-- Overflow of `i += 1` / `j -= 1` is impossible once the access `a[i]`
-  passed its bounds check (`i < len <= 2^62`), but the optimizer does not
-  model that fact, so the `jo` stays. This is the next candidate: about
-  27.5 M `jo` instructions in this program.
+### Round 1: direct check emission, exclusive `inout` cells in registers
 
-## What changed (this round)
-
-`Op::CheckedIdx` / `Op::CheckedIdxV` are now emitted in the DIRECT form,
-the same way round 90 did it for `+ - *` (`checked_direct`):
+`Op::CheckedIdx` / `Op::CheckedIdxV` are emitted in the DIRECT form, the same way round 90 did
+it for `+ - *` (`checked_direct`):
 
 ```
 cmp  idx, len          ; operands where the allocator put them
@@ -73,48 +82,65 @@ jae  .LchksiteN        ; not taken; the panic arm is at the end of the function
 mov  d, idx            ; only if d got another register than idx
 ```
 
-- The panic arm (`mov rcx,len` / `mov rdx,idx` / `lea rdi,msg` / `jmp trampoline`)
-  moved into the cold half behind the function (`Emitter::cold`), so there is
-  no taken branch on the hot path any more.
-- The message and the values the trampoline prints (`index=` / `len=`) are
-  unchanged; the arm reloads both from where they live.
-- Switch: `FIRN_NO_CHECKED_IDX_DIRECT=1` restores the old emission.
-- Cases that keep the old path: `d` lives in a stack slot, index and length
-  are both memory operands, the index is a constant, a length that does not
-  fit `imm32`.
+The panic arm (`mov rcx,len` / `mov rdx,idx` / `lea rdi,msg` / `jmp trampoline`) sits in the cold
+half behind the function (`Emitter::cold`); message and printed values are unchanged.
+Switch: `FIRN_NO_CHECKED_IDX_DIRECT=1`.
 
-### After (direct bounds checks + the `*swaps` cell kept in a register)
+`promote.rs`: a cell behind an `inout` parameter (`*swaps += 1`) stays in a register, loaded in
+front of the loop and written back on the exits (an `inout` reference is exclusive for the whole
+call). x86-64 only. Switch: `FIRN_NO_PROMOTE_EXCLUSIVE=1`. Removes 20.4 M instructions from
+release-safe; release-fast asm of all benchmark programs is identical.
 
-| part | instructions |
-|---|---:|
-| release-safe before | 466.86 M (2.128x release-fast, 1.985x gcc) |
-| after the direct bounds checks only | 399.31 M (-14.5 %) |
-| after both changes | **378.94 M** (1.725x release-fast, 1.611x gcc), -18.8 % |
-| of which bounds checks: `cmp` + `jae` (33.77 M checks) | 67.55 M |
-| of which overflow checks: `jo` | 33.31 M |
-| rest (index copies `mov d,idx`, the work itself) | 278.08 M |
-| release-fast with the same compiler | 219.64 M (was 219.40 M, +0.11 %: the promoted counter is loaded and stored once per loop entry) |
+### Round 2a: unsigned pre-test of the wrapped index (`wrapbr.rs`)
 
-The second change is in `promote.rs`: a cell behind an `inout` parameter
-(`*swaps += 1`) used to stay in memory because the update sits in a branch
-that does not dominate every loop exit. An `inout` reference is valid and
-exclusive for the whole call, so loading it in front of the loop and writing
-it back on the exits is always allowed. x86-64 only (the exclusivity facts
-exist only there); switch `FIRN_NO_PROMOTE_EXCLUSIVE=1`. It removes 20.4 M
-instructions from release-safe (the counter update was `load ptr`, `load`,
-`add`, `jo`, `load ptr`, `store`) and changes nothing in any of the 39
-benchmark programs in release-fast (asm identical).
+A signed index `j` needs `j >= 0` (plain) or `j + len` (from the end) before the bounds check.
+The old shape in a loop was `cmp j,0; jl cold` and then `cmp wrapped,len; jae panic`. Now the
+hot path is ONE unsigned compare:
 
-Not included, measured: merging the checked index result with the index
-register in the register allocator when the index dies at the check gives
-363.16 M (-15.8 M more). A wider variant (also when the index stays live)
-made the i loop one instruction longer (376.4 M) and was dropped. The copy
-`mov d,idx` is the next thing to remove, by using `idx` itself as the address
-operand (the check returns its argument unchanged).
+```
+head:  out = cmp.ge.u64 j, len ; brcond out, cold, cont      ; cmp j,len ; jae cold
+cold:  wrapped = j + (len & (j >> 63)) ; checked_idxv wrapped, len ; br cont
+cont:  idx = phi [head: j, cold: checked wrapped] ; ...
+```
+
+`j` in `[0, len)` takes the hot path with the original value; everything else (negative from the
+end, `j >= len`, `j < -len`) runs the ORIGINAL chain in the cold block, including the original
+`checked_idxv`, so the panic message and the printed index/length are identical.
+Sites are only rewritten when the wrap chain is followed directly by the check against the same
+length and nothing else reads the unchecked sum. x86-64 only (`wrapbr` runs there only).
+Switch: `FIRN_NO_WRAPBR_CHECKED=1`. Saves 47.4 M instructions in the sort (`cmp j,0; jl` and the
+copies around it, 14.9 M executions).
+
+### Round 2b: range facts from checked indices (`rangecheck.rs`)
+
+After `checked_idxv x, len` has passed, `x` is in `[0, 2^62]` in every block the check block
+dominates, and at the end of the check block itself when `x` is read as a phi operand. For the
+wrapped index the base value `s` of `s + (len & (s >> 63))` is in `[-2^62, 2^62]` (`-len <= s < len`).
+The bound is the size of an object: no `Vec`/`str` has more than `2^62` elements. With these
+facts the range analysis proves `i + 1` and `j - 1` of the loops cannot overflow, because the
+loop phi only carries values that were bounds-checked on the edge they arrive on. The `jo`
+after such a counter disappears (27.5 M executions in this program).
+Switch: `FIRN_NO_CHECKED_INDEX_FACTS=1`. The pass is target independent, so aarch64 and WASM
+`release-safe` code loses the same overflow checks.
+
+Tests: 6894/6895 (round 1), 6896 (signed index loops hit the plain, the wrap and the
+boundary values; result must be exact), 6897/6898 (panic below `-len` and at `len`, exit 101),
+6899 (a counter whose index check does NOT dominate keeps its overflow check, exit 101).
+
+## What the optimizer already removes, and what it cannot
+
+- `bce` / `rangecheck.rs` removes every check whose range it can prove from loop bounds or from
+  an earlier identical check (same index, same length is one check, see `Key::CIdxV`). Nothing is
+  provable in this quicksort: the loop exits are decided by the DATA (`a[i] < pivot`), not by
+  `i < len`, so the two compares per access stay. That is the price of memory safety here.
+- Overflow of the `*swaps += 1` counter is not bounded by anything, the `jo` stays.
+- The copy `mov d,idx` after a check is the next small thing: the check returns its argument,
+  so the address could use `idx` itself. A narrow register-allocator merge measured 363 M before
+  round 2; a wider variant made the i loop longer and was dropped.
 
 ## The wall time gap of release-fast (1.13 - 1.17x gcc with 0.93x the instructions)
 
-Measured with the sort function extracted from the asm and linked into a C
+Measured by the previous round with the sort function extracted from the asm and linked into a C
 harness (same memory, same data, same timer; `as --64` + `gcc -no-pie`):
 
 | experiment | wall time vs gcc |
@@ -125,13 +151,24 @@ harness (same memory, same data, same timer; `as --64` + `gcc -no-pie`):
 | 8 alignments of the function start | 1.12 - 1.15 (alignment noise +-1.5 %) |
 | `*swaps += 1` kept in a register (promote of the `inout` cell), 4 alignments each | 1.128 -> 1.112 (-1.4 %, not significant under load) |
 
-Conclusion: the per-iteration sign test (hypothesis of r1695) is NOT the
-cause. About 85 % of the run time is branch mispredicts (9.7 M of them, equal
-in both). What differs is the latency between a mispredicted exit and the
-next mispredicted branch: gcc keeps `a[i]` and `a[j]` in registers
-(speculatively loaded BEFORE the i loop, reused by the swap), so after the i
-loop the first j test is a register compare. Firn loads `a[j]` after the i
-loop, 4-5 cycles later on the critical path of every second mispredict, and
-reloads both elements for the swap. Next step: hoist the first load of the j
-loop above the i loop (the i loop has no stores) and forward the loaded
+The per-iteration sign test (hypothesis of r1695) is NOT the cause. About 85 % of the run time is
+branch mispredicts (9.7 M of them, equal in both). What differs is the latency between a
+mispredicted exit and the next mispredicted branch: gcc keeps `a[i]` and `a[j]` in registers
+(speculatively loaded BEFORE the i loop, reused by the swap), so after the i loop the first j
+test is a register compare. Firn loads `a[j]` after the i loop, 4-5 cycles later on the critical
+path of every second mispredict, and reloads both elements for the swap. Next step: hoist the
+first load of the j loop above the i loop (the i loop has no stores) and forward the loaded
 values into the swap.
+
+### Wall time of release-safe after round 2
+
+Median of 9, runs alternating over all binaries in one session, load 37-41 (NOT below 10, noise
+about +-5 %; the two release-fast rows are the same machine code):
+
+| binary | ms | x vs C |
+|---|---:|---:|
+| C gcc -O2 | 139.0 | 1.000 |
+| Firn release-fast | 148.5 / 154.0 | 1.07 / 1.11 |
+| Firn release-safe round 1 | 165.3 | 1.19 |
+| Firn release-safe round 2a | 144.9 | 1.04 |
+| Firn release-safe round 2a+2b | 152.9 | 1.10 |
