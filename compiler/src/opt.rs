@@ -291,6 +291,12 @@ pub const PASSES: &[PassInfo] = &[
         what: "versions a function on the sign of its signed parameters: a guarded copy where Vec/str index wraps are provably dead (FIRN_NO_SIGNVER=1 switches it off); runs once at the end of the fixpoint",
     },
     PassInfo {
+        name: "scalephi",
+        scope: Scope::Func,
+        debug_preserving: false,
+        what: "a phi of scaled indices (x * 8 per incoming edge) next to the phi of the plain indices is replaced by a scale at each address use, so the loop no longer carries the product (FIRN_NO_SCALEPHI=1 switches it off); late pass on x86-64",
+    },
+    PassInfo {
         name: "wrapbr",
         scope: Scope::Func,
         debug_preserving: false,
@@ -914,6 +920,18 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
             }
         }
         clk.add2("wrapbr", t, n > 0);
+    }
+    if cfg.runs("scalephi") && crate::target::active() == crate::target::Target::X86_64 {
+        let t = std::time::Instant::now();
+        let mut n = 0usize;
+        for f in m.funcs.iter_mut() {
+            if crate::scalephi::run(f) {
+                remove_dead_insts(f, &mut st);
+                phi_check(f, "scalephi");
+                n += 1;
+            }
+        }
+        clk.add2("scalephi", t, n > 0);
     }
     // r806: the very last step, once per function. Earlier it would hide the checks from `bce`
     // and the range analysis, and from the inliner's size heuristic.

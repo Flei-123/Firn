@@ -31,6 +31,7 @@ mod constcheck;
 mod operators;
 mod typecall;
 mod ptrarith;
+mod scalephi;
 mod wrapbr;
 mod wrapcast;
 mod include;
