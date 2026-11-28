@@ -188,25 +188,34 @@ def csharp_classes():
     return result
 
 
-def csharp_aliases():
+def alias_types(target, grouped):
+    return sorted(group for group, entries in grouped.items() if any(entry["name"] == target for entry in entries))
+
+
+def csharp_aliases(grouped):
     result = []
     with open(os.path.join(ROOT, "tools", "csalias", "table.txt"), encoding="utf-8") as handle:
         for line in handle.read().splitlines():
             fields = line.split()
             prefix = fields[3] + "." if len(fields) > 3 and fields[2] == "bare" else ""
-            result.append({"name": fields[0], "kind": "method", "sig": f"alias of {prefix}{fields[1]}"})
+            kind = "property" if len(fields) > 2 and fields[2] == "prop" else "method"
+            entry = {"name": fields[0], "kind": kind, "sig": f"alias of {prefix}{fields[1]}"}
+            if not prefix:
+                entry["types"] = alias_types(fields[1], grouped)
+            result.append(entry)
     return sorted(result, key=lambda entry: entry["name"])
 
 
 def build():
+    grouped = methods()
     return {
-        "aliases": csharp_aliases(),
+        "aliases": csharp_aliases(grouped),
         "classes": csharp_classes(),
         "typeFunctions": type_functions(),
         "keywords": keywords(),
         "prelude": prelude_functions(),
         "modules": std_modules(),
-        "methods": methods(),
+        "methods": grouped,
     }
 
 

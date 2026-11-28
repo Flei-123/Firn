@@ -137,9 +137,12 @@ function methodItems(context, data, symbols) {
   const group = context.literal || TYPE_GROUPS[type] || "";
   const owned = symbols.members.get(type);
   if (owned) return [...owned.values()];
-  if (group && data.methods[group]) return data.methods[group].map((entry) => entryItem(entry, "method"));
+  const aliases = (data.aliases || []).filter((entry) => !group || !entry.types || entry.types.includes(group)).map((entry) => entryItem(entry));
+  if (group && data.methods[group]) {
+    const methods = data.methods[group].map((entry) => entryItem(entry, "method"));
+    return /^[A-Z]/.test(context.prefix) ? [...aliases, ...methods] : [...methods, ...aliases];
+  }
   const own = [...symbols.members.values()].flatMap((members) => [...members.values()]);
-  const aliases = (data.aliases || []).map((entry) => entryItem(entry, "method"));
   const merged = Object.entries(data.methods).flatMap(([name, entries]) => entries.map((entry) => ({ ...entryItem(entry, "method"), detail: `${name}: ${entry.sig}` })));
   return [...own, ...merged, ...aliases];
 }
