@@ -2760,6 +2760,9 @@ fn lower_fn(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Func> {
                 let slot = lo.alloca(ft.bytes().max(1), ft.bytes().max(1));
                 let pv = lo.f.param_val(next);
                 next += 1;
+                if p.refk == 2 && ft == FTy::Ptr {
+                    lo.f.noalias.insert(pv);
+                }
                 lo.store(ft, slot, pv);
                 lo.declare_ty(&p.name, slot, ty.clone());
             }

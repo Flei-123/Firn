@@ -54,6 +54,8 @@ use crate::codegen_x86::{block_label, label, size_word, Emitter, Frame, ARG_REGS
 use crate::fir::{BinOp, Block, BlockId, CmpOp, FTy, Func, Inst, Op, Term, UnOp, Val};
 use crate::fx::HashMap;
 
+mod rmw;
+
 /// Place of a value after the allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Loc {
@@ -4712,7 +4714,7 @@ fn emit_variant(f: &Func) -> Result<String, String> {
     tmp.flush_cold();
     // ROUND TK2: the value slots are 8..=value_slots*8 (compact_frame)
     let text = expand_save_markers(&tmp.out, a);
-    Ok(crate::superopt::run(&crate::phisink::strip_marks(&crate::fpomit::run(&crate::retsink::run(&crate::phisink::run(&crate::zextflow::run(&drop_redundant_zext(&descriptor_peephole(&text, a.value_slots)))))))))
+    Ok(crate::flagreuse::run(&crate::superopt::run(&crate::phisink::strip_marks(&crate::fpomit::run(&crate::retsink::run(&crate::phisink::run(&crate::zextflow::run(&drop_redundant_zext(&descriptor_peephole(&text, a.value_slots))))))))))
 }
 
 // ------------------------------------------------- Register descriptor ---
@@ -6552,9 +6554,22 @@ fn emit_block(
     let n = if mergeable { b.insts.len() - 1 } else { b.insts.len() };
     let load_fold_at = cmp_load_fold(ra, b).map(|fold| fold.load_at);
     let mut folded_load = false;
+    let mut rmw_skip = 0usize;
     for (ii, i) in b.insts[..n].iter().enumerate() {
         if load_fold_at == Some(ii) {
             continue;
+        }
+        if rmw_skip > 0 {
+            rmw_skip -= 1;
+            continue;
+        }
+        if ii + 2 < n {
+            if let Some(fold) = rmw::rmw_fold(ra, b, ii) {
+                e.loc_at(i.loc);
+                rmw::emit_rmw(e, ra, &fold);
+                rmw_skip = 2;
+                continue;
+            }
         }
         if folded_load {
             // the arithmetic instruction after a folded load: already emitted with the memory operand

@@ -889,6 +889,7 @@ pub struct Func {
     /// Empty in every function that comes from the front end; only the
     /// allocator fills it, and only for its own second version.
     pub no_coalesce: crate::fx::HashSet<Val>,
+    pub noalias: crate::fx::HashSet<Val>,
 }
 
 impl Func {
@@ -908,6 +909,7 @@ impl Func {
             inline_hint: None,
             loc_stamp: Loc::NONE,
             no_coalesce: crate::fx::HashSet::default(),
+            noalias: crate::fx::HashSet::default(),
         }
     }
 

@@ -826,6 +826,7 @@ struct Ctx<'a> {
     f: &'a Func,
     def: Vec<Option<(usize, usize)>>,
     private: HashSet<Val>,
+    noalias: crate::noalias::NoAlias,
     nounmap: &'a HashSet<String>,
     /// per instruction: its effect, and for a load/store the decomposed
     /// address (computed once -- the analysis asks for every cell)
@@ -846,7 +847,8 @@ impl<'a> Ctx<'a> {
             }
         }
         let private = private_slots(f);
-        let mut cx = Ctx { f, def, private, nounmap, effs: Vec::new(), addrs: Vec::new() };
+        let noalias = crate::noalias::analyse(f);
+        let mut cx = Ctx { f, def, private, noalias, nounmap, effs: Vec::new(), addrs: Vec::new() };
         let mut effs = Vec::with_capacity(f.blocks.len());
         let mut addrs = Vec::with_capacity(f.blocks.len());
         for b in &f.blocks {
@@ -1070,7 +1072,7 @@ impl<'a> Ctx<'a> {
         if self.private.contains(&a.root) || self.private.contains(&k.root) {
             return false;
         }
-        true
+        !self.noalias.disjoint(a.root, k.root)
     }
     /// Some(false) = exact load of `k`, Some(true) = exact store
     fn is_exact(&self, b: usize, ii: usize, k: &Cell) -> Option<bool> {

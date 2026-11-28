@@ -64,6 +64,7 @@ pub(crate) struct Facts {
     loc: HashMap<Val, Loc>,
     escaping: HashSet<Val>,
     taken: Option<crate::gtaken::Taken>,
+    noalias: crate::noalias::NoAlias,
 }
 
 fn size_of(ty: FTy) -> u64 {
@@ -179,7 +180,7 @@ pub(crate) fn analyse(f: &Func) -> Facts {
             _ => {}
         }
     }
-    Facts { loc, escaping, taken: crate::gtaken::get() }
+    Facts { loc, escaping, taken: crate::gtaken::get(), noalias: crate::noalias::analyse(f) }
 }
 
 fn is_defined_by_ptr_op(f: &Func, v: Val) -> bool {
@@ -218,6 +219,7 @@ impl Facts {
             (Root::Alloca(x), _) | (_, Root::Alloca(x)) => self.escaping.contains(x),
             (Root::Global(x), Root::Global(y)) => x == y,
             (Root::Global(g), Root::Sym(_)) | (Root::Sym(_), Root::Global(g)) => self.is_taken(g),
+            (Root::Sym(x), Root::Sym(y)) => !self.noalias.disjoint(*x, *y),
             _ => true,
         }
     }

@@ -190,6 +190,8 @@ mod usecount;
 mod promote;
 mod rangecheck;
 mod negidx;
+mod flagreuse;
+mod noalias;
 mod nonneg;
 mod signver;
 mod charlit;
