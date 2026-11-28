@@ -285,6 +285,12 @@ pub const PASSES: &[PassInfo] = &[
         what: "strength reduction of induction variables: a * iv + b becomes its own phi stepped by a * c (round TEMPO 15)",
     },
     PassInfo {
+        name: "signver",
+        scope: Scope::Func,
+        debug_preserving: false,
+        what: "versions a function on the sign of its signed parameters: a guarded copy where Vec/str index wraps are provably dead (FIRN_NO_SIGNVER=1 switches it off); runs once at the end of the fixpoint",
+    },
+    PassInfo {
         name: "tailrec",
         scope: Scope::Func,
         debug_preserving: false,
@@ -1047,6 +1053,7 @@ fn optimize_func(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &mut Pas
 fn optimize_func_inner(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &mut PassClock, unsettled: &mut bool) {
     let mut round = 0;
     let mut tailrec_done = false;
+    let mut signver_done = false;
     let mut fx = Fix::new();
     loop {
         round += 1;
@@ -1241,6 +1248,20 @@ fn optimize_func_inner(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &m
                     let c = crate::tailrec::run(f);
                     clk.add2("tailrec", t, c);
                     phi_check(f, "tailrec");
+                    if c {
+                        *unsettled = true;
+                        fx.version += 1;
+                        continue;
+                    }
+                }
+            }
+            if !signver_done {
+                signver_done = true;
+                if cfg.runs("signver") {
+                    let t = std::time::Instant::now();
+                    let c = crate::signver::run(f);
+                    clk.add2("signver", t, c);
+                    phi_check(f, "signver");
                     if c {
                         *unsettled = true;
                         fx.version += 1;

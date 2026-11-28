@@ -189,6 +189,8 @@ mod usecount;
 mod promote;
 mod rangecheck;
 mod negidx;
+mod nonneg;
+mod signver;
 mod charlit;
 mod strings;
 mod strtype;

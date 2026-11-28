@@ -188,7 +188,7 @@ pub(crate) fn len_getter_offset(f: &Func) -> Option<i128> {
 }
 
 /// Inclusive interval of the mathematical value.
-type Range = (i128, i128);
+pub(crate) type Range = (i128, i128);
 
 /// The full range of an integer type — `None` for everything this pass does
 /// not reason about (floating point, `bool`, `ptr`, `void`, vectors).
@@ -217,7 +217,7 @@ fn meet(a: Range, b: Range) -> Range {
     (a.0.max(b.0), a.1.min(b.1))
 }
 
-fn invert(op: CmpOp) -> CmpOp {
+pub(crate) fn invert(op: CmpOp) -> CmpOp {
     match op {
         CmpOp::Eq => CmpOp::Ne,
         CmpOp::Ne => CmpOp::Eq,
@@ -229,14 +229,14 @@ fn invert(op: CmpOp) -> CmpOp {
 }
 
 /// Everything the analysis reads. Built once per function, read only.
-struct Ana<'a> {
-    f: &'a Func,
+pub(crate) struct Ana<'a> {
+    pub(crate) f: &'a Func,
     /// where each value is defined
-    site: HashMap<Val, (usize, usize)>,
+    pub(crate) site: HashMap<Val, (usize, usize)>,
     /// every comparison by the bool value it produces
-    cmps: HashMap<Val, (CmpOp, FTy, Val, Val)>,
+    pub(crate) cmps: HashMap<Val, (CmpOp, FTy, Val, Val)>,
     /// per block: the conditions that hold on every way in, with their truth
-    facts: Vec<Vec<(Val, bool)>>,
+    pub(crate) facts: Vec<Vec<(Val, bool)>>,
     /// predecessors per block (for the memory-clean chain walk)
     preds: Vec<Vec<usize>>,
     /// r797: `dom[b][a]` = block `a` dominates block `b` (empty when the function is too big)
@@ -296,7 +296,7 @@ fn facts_per_block(f: &Func, preds: &[Vec<usize>]) -> Vec<Vec<(Val, bool)>> {
 }
 
 impl<'a> Ana<'a> {
-    fn new(f: &'a Func) -> Ana<'a> {
+    pub(crate) fn new(f: &'a Func) -> Ana<'a> {
         let mut site = HashMap::default();
         let mut cmps = HashMap::default();
         for (bi, b) in f.blocks.iter().enumerate() {
@@ -357,7 +357,7 @@ impl<'a> Ana<'a> {
         Ana { f, site, cmps, facts: facts_per_block(f, &preds), preds, dom, chk }
     }
 
-    fn op_of(&self, v: Val) -> Option<&'a Op> {
+    pub(crate) fn op_of(&self, v: Val) -> Option<&'a Op> {
         let (b, i) = self.site.get(&v)?;
         Some(&self.f.blocks[*b].insts[*i].op)
     }
@@ -366,7 +366,7 @@ impl<'a> Ana<'a> {
     ///
     /// `depth` bounds the recursion; `0` means "the type and the facts, but
     /// do not look at how the value was computed".
-    fn range(&self, v: Val, at: usize, depth: u32) -> Option<Range> {
+    pub(crate) fn range(&self, v: Val, at: usize, depth: u32) -> Option<Range> {
         self.range_x(v, at, depth, true, None)
     }
 
@@ -1322,7 +1322,7 @@ fn combine(op: BinOp, a: Range, b: Range) -> Option<Range> {
 /// How deep the interval search follows the definitions. Four is enough for
 /// `a * n + k` with a bounded `a` and `k`, and it keeps the pass linear in
 /// practice.
-const DEPTH: u32 = 4;
+pub(crate) const DEPTH: u32 = 4;
 
 pub(crate) fn nonneg_at(f: &Func, queries: &[(usize, Val)]) -> Vec<bool> {
     if f.blocks.len() > 512 || f.blocks.iter().enumerate().any(|(i, b)| b.id as usize != i) {
@@ -1364,7 +1364,8 @@ pub(crate) fn nonneg_signed_index_masks(f: &Func) -> Vec<(usize, usize, Val)> {
                 None => continue,
             };
             let proven = ana.range(s, bi, DEPTH).map_or(false, |r| r.0 >= 0)
-                || ana.sless(sv, len, bi, None, DEPTH, &mut Vec::new());
+                || ana.sless(sv, len, bi, None, DEPTH, &mut Vec::new())
+                || ana.nonneg_induct(s, bi);
             if proven {
                 out.push((bi, ii, s));
             }
