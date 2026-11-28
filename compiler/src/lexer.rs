@@ -100,6 +100,7 @@ pub enum TokKind {
     /// `~` — the bitwise complement (round 68).
     Tilde,   // ~
     Question, // ? (checked downcast `x.as?[T]`)
+    QuestionQuestion, // ??
     Hash,    // # (attributes)
     EqEq,
     NotEq,
@@ -200,6 +201,7 @@ impl TokKind {
             TokKind::Caret => "^".into(),
             TokKind::Hash => "#".into(),
             TokKind::Question => "?".into(),
+            TokKind::QuestionQuestion => "??".into(),
             TokKind::Shl => "<<".into(),
             TokKind::Shr => ">>".into(),
             TokKind::AndAnd => "&&".into(),
@@ -708,6 +710,7 @@ impl<'a> Lexer<'a> {
             ('!', Some('=')) => (TokKind::NotEq, 2),
             ('<', Some('=')) => (TokKind::Le, 2),
             ('>', Some('=')) => (TokKind::Ge, 2),
+            ('?', Some('?')) => (TokKind::QuestionQuestion, 2),
             ('(', _) => (TokKind::LParen, 1),
             (')', _) => (TokKind::RParen, 1),
             ('{', _) => (TokKind::LBrace, 1),

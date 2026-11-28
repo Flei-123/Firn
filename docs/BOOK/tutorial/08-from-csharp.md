@@ -393,3 +393,10 @@ fn find(s: str) -> Option[i32] {
 
 `let s = null` is rejected with the hint *Firn has no null; use Option[T] or an empty value (see std.option)*.
 `c ? a : b` does not exist either (`?` after an expression propagates an `Option`); write `if c { a } else { b }`.
+
+`??` works like C#: `let n: i32 = find("b") ?? 5` is the value, or `5` when empty; the right side runs only when needed, and `a ?? b ?? c` chains from the right.
+
+```firn
+let nick: str = person.nick ?? "unknown"
+let first: i32 = find("x") ?? find("y") ?? 0
+```

@@ -51,4 +51,8 @@ check("control keywords", marked("if x { return } for i in v { break }").filter(
 check("var is control colored", marked("var n = 1"), ["ctl:var", "var:n", "op:=", "num:1"]);
 check("declaration keywords", marked("let a = 1").slice(0, 1), ["kw:let"]);
 check("struct name is type", marked("struct Game {"), ["kw:struct", "type:Game"]);
+check("coalesce operator is one op token", marked("let n = opt_none[i32]() ?? 5"), ["kw:let", "var:n", "op:=", "call:opt_none", "type:i32", "op:??", "num:5"]);
+check("coalesce assign operator is one op token", marked("n ??= 5"), ["var:n", "op:??=", "num:5"]);
+check("optional chain keeps the member word", marked('a?.name ?? "unknown"'), ["var:a", "op:?", "var:name", "op:??", 'str:"unknown"']);
+check("optional chain method call", marked("a?.len()"), ["var:a", "op:?", "call:len"]);
 finish();

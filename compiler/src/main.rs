@@ -72,6 +72,7 @@ mod lsp;
 mod lsp_alias;
 mod lsp_check;
 mod lsp_modules;
+mod coalesce;
 mod errors;
 mod extfn;
 mod threading;

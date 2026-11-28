@@ -60,7 +60,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) tup_seq: u32,
     /// r725 -- `e?` on an Option: hidden `let __q#L_C = e` + early `return opt_none[U]()`
     /// statements, hoisted in front of the statement that contains the `?`.
-    pub(crate) qpend: Vec<(String, Expr, Expr)>,
+    pub(crate) qpend: Vec<(String, Expr, Option<Expr>)>,
     /// r725 -- prelude of the statement just parsed (`block` drains it BEFORE the statement).
     pub(crate) pre: Vec<Stmt>,
     /// r725 -- > 0: a `?` here would run unconditionally although the source says
@@ -135,6 +135,7 @@ fn continues_line(k: &TokKind) -> bool {
             | TokKind::Shr
             | TokKind::AndAnd
             | TokKind::OrOr
+            | TokKind::QuestionQuestion
             | TokKind::EqEq
             | TokKind::NotEq
             | TokKind::Lt
@@ -606,7 +607,7 @@ impl<'a> Parser<'a> {
             return self.broken_expr(sp);
         }
         self.depth += 1;
-        let e = self.or_expr();
+        let e = self.coalesce_expr();
         // HOOK fehlerunionen: `expression catch alternative` (errors.rs)
         let e = crate::errors::hook_catch(self, e);
         self.depth -= 1;
@@ -681,6 +682,10 @@ impl<'a> Parser<'a> {
         self.paren_depth -= 1;
         self.no_struct_lit = saved;
         e
+    }
+
+    fn coalesce_expr(&mut self) -> Expr {
+        crate::coalesce::parse(self)
     }
 
     pub(crate) fn or_expr(&mut self) -> Expr {
@@ -909,7 +914,7 @@ impl<'a> Parser<'a> {
         };
         let tmp = format!("__q#{}_{}", q.line, q.col);
         let span = Parser::join(e.span, q);
-        self.qpend.push((tmp.clone(), e, none_call));
+        self.qpend.push((tmp.clone(), e, Some(none_call)));
         let base = self.mk(span, ExprKind::Ident(tmp));
         self.mk(span, ExprKind::Field(Box::new(base), "val".to_string(), q))
     }
@@ -1496,9 +1501,11 @@ impl<'a> Parser<'a> {
             let sp = inner.span;
             let has = self.opt_has(&tmp, sp);
             let not = self.mk(sp, ExprKind::Unary(UnOp::Not, Box::new(has)));
-            let ret = Block { stmts: vec![Stmt::Return { value: Some(none_call), span: sp }], span: sp, end: sp };
             self.pre.push(Stmt::Let { name: tmp, mutable: false, ty: None, init: inner, span: sp });
-            self.pre.push(Stmt::If { cond: not, then: ret, els: None, span: sp });
+            if let Some(none_call) = none_call {
+                let ret = Block { stmts: vec![Stmt::Return { value: Some(none_call), span: sp }], span: sp, end: sp };
+                self.pre.push(Stmt::If { cond: not, then: ret, els: None, span: sp });
+            }
         }
         s
     }

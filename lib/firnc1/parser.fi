@@ -148,6 +148,7 @@ const A_MINUSPIPE: u32 = 88
 const A_STARPIPE: u32 = 89
 // ROUND 89 (SPEC 14.1.statics) -- see lexer.fi for why 90 and not 34.
 const A_KWSTATIC: u32 = 90
+const A_QUESTIONQUESTION: u32 = 91
 
 // binary operators -- in the same order as `ast::BinOp`.
 const B_ADD: u32 = 0
@@ -743,7 +744,7 @@ fn continues_line(a: u32) -> bool {
     if a == A_AMP || a == A_PIPE || a == A_CARET || a == A_SHL || a == A_SHR {
         return true
     }
-    if a == A_ANDAND || a == A_OROR {
+    if a == A_ANDAND || a == A_OROR || a == A_QUESTIONQUESTION {
         return true
     }
     if a == A_EQEQ || a == A_NOTEQ || a == A_LT || a == A_LE || a == A_GT || a == A_GE {
@@ -2008,7 +2009,7 @@ fn ty_inner(p: *mut Parser) -> u32 {
 // -------------------------------------------------------------- expressions
 
 fn expr(p: *mut Parser) -> u32 {
-    var e: u32 = or_expr(p)
+    var e: u32 = coalesce_expr(p)
     // `expr catch fallback` or `expr catch |f| fallback` -- binds more
     // WEAKLY than any operator and is left associative; the fallback is
     // an or expression (errors.rs::hook_catch). The tree holds a call
@@ -2078,6 +2079,99 @@ fn inner_expr(p: *mut Parser) -> u32 {
     (*p).parens = (*p).parens - 1
     (*p).no_slit = remembered
     return e
+}
+
+fn coalesce_expr(p: *mut Parser) -> u32 {
+    let first: u32 = or_expr(p)
+    if !(actual(p, A_QUESTIONQUESTION) && next(p)) {
+        return first
+    }
+    var items: Vec[u32] = vec_new[u32]()
+    var ops: Vec[u64] = vec_new[u64]()
+    vec_push[u32](&items, first)
+    while actual(p, A_QUESTIONQUESTION) && next(p) {
+        vec_push[u64](&ops, at_pos(p, 0))
+        next_bump(p)
+        (*p).no_q = (*p).no_q + 1
+        let rhs: u32 = or_expr(p)
+        (*p).no_q = (*p).no_q - 1
+        vec_push[u32](&items, rhs)
+    }
+    var i: usize = vec_len[u32](&items) - 1
+    var acc: u32 = vec_at[u32](&items, i)
+    while i > 0 {
+        i = i - 1
+        acc = coalesce_build(p, vec_at[u32](&items, i), acc)
+    }
+    vec_free[u32](&items)
+    vec_free[u64](&ops)
+    return acc
+}
+
+fn coalesce_path(b: *mut ast.Tree, e: u32) -> bool {
+    let k: u32 = ast.e_kind(b, e)
+    if k == ast.E_ID {
+        return true
+    }
+    if k == ast.E_FIELD {
+        return coalesce_path(b, ast.e_a(b, e))
+    }
+    return false
+}
+
+fn coalesce_field(p: *mut Parser, base: u32, is_has: bool, pos: u64) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    var hs: [u8; 3] = "has"
+    var vs: [u8; 3] = "val"
+    var nr: u32 = 0
+    if is_has {
+        nr = intern.intern_number(lexer.lex_names(lx(p)), (&hs[0]) as u64, 3) as u32
+    } else {
+        nr = intern.intern_number(lexer.lex_names(lx(p)), (&vs[0]) as u64, 3) as u32
+    }
+    let e: u32 = ast.expr_new(b, ast.E_FIELD, base, nr, 0, 0)
+    ast.expr_pos_set(b, e, pos)
+    return e
+}
+
+fn coalesce_temp(p: *mut Parser, lhs: u32, pos: u64) -> u32 {
+    rt.buf_clear(&(*p).scratch)
+    var cw: [u8; 4] = "__c#"
+    rt.buf_push_bytes(&(*p).scratch, (&cw[0]) as u64, 4)
+    rt.buf_push_dec_u64(&(*p).scratch, ast.pos_line(pos) as u64)
+    rt.buf_push(&(*p).scratch, 95 as u8)
+    rt.buf_push_dec_u64(&(*p).scratch, ast.pos_col(pos) as u64)
+    return intern.intern_number(lexer.lex_names(lx(p)), rt.buf_ptr(&(*p).scratch),
+        rt.buf_len(&(*p).scratch)) as u32
+}
+
+fn coalesce_build(p: *mut Parser, lhs: u32, rhs: u32) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    let pos: u64 = ast.expr_pos(b, lhs)
+    var has_base: u32 = lhs
+    var val_base: u32 = 0
+    if coalesce_path(b, lhs) {
+        val_base = fe_clone(p, lhs)
+    } else {
+        if (*p).stmt_depth == 0 || (*p).no_q > 0 {
+            complain(p)
+            return rhs
+        }
+        let tmp: u32 = coalesce_temp(p, lhs, pos)
+        vec_push[u32](&(*p).qpend, tmp)
+        vec_push[u32](&(*p).qpend, lhs)
+        vec_push[u32](&(*p).qpend, 0 as u32)
+        vec_push[u32](&(*p).qpend, 0 as u32)
+        has_base = ast.expr_new(b, ast.E_ID, tmp, 0, 0, 0)
+        ast.expr_pos_set(b, has_base, pos)
+        val_base = ast.expr_new(b, ast.E_ID, tmp, 0, 0, 0)
+        ast.expr_pos_set(b, val_base, pos)
+    }
+    let has: u32 = coalesce_field(p, has_base, true, pos)
+    let val: u32 = coalesce_field(p, val_base, false, pos)
+    let node: u32 = ast.expr_new(b, ast.E_IFEX, has, val, rhs, 0)
+    ast.expr_pos_set(b, node, pos)
+    return node
 }
 
 fn or_expr(p: *mut Parser) -> u32 {
@@ -5967,18 +6061,20 @@ fn stmt(p: *mut Parser) -> u32 {
         let inner: u32 = vec_at[u32](&(*p).qpend, qi + 1)
         let nonec: u32 = vec_at[u32](&(*p).qpend, qi + 2)
         let hid: u32 = ast.stmt_new(b, ast.S_LET, tmp, ast.NOTHING, inner, 0)
-        let has: u32 = opt_field(p, tmp, true, at)
-        let not: u32 = ast.expr_new(b, ast.E_UN, U_NOT, has, 0, 0)
-        pos_default(p, not, at)
-        let rs: u32 = ast.stmt_new(b, ast.S_RET, nonec, 0, 0, 0)
-        ast.s_b_set(b, rs, (*p).cur_ret)
-        let roff: u32 = vec_len[u32](&(*b).slist) as u32
-        vec_push[u32](&(*b).slist, rs)
-        let rblk: u32 = ast.block_new(b, roff, 1)
-        ast.block_end_set(b, rblk, at)
-        let ifs: u32 = ast.stmt_new(b, ast.S_IF, not, rblk, ast.NOTHING, 0)
         vec_push[u32](&(*p).qpre, hid)
-        vec_push[u32](&(*p).qpre, ifs)
+        if nonec != 0 {
+            let has: u32 = opt_field(p, tmp, true, at)
+            let not: u32 = ast.expr_new(b, ast.E_UN, U_NOT, has, 0, 0)
+            pos_default(p, not, at)
+            let rs: u32 = ast.stmt_new(b, ast.S_RET, nonec, 0, 0, 0)
+            ast.s_b_set(b, rs, (*p).cur_ret)
+            let roff: u32 = vec_len[u32](&(*b).slist) as u32
+            vec_push[u32](&(*b).slist, rs)
+            let rblk: u32 = ast.block_new(b, roff, 1)
+            ast.block_end_set(b, rblk, at)
+            let ifs: u32 = ast.stmt_new(b, ast.S_IF, not, rblk, ast.NOTHING, 0)
+            vec_push[u32](&(*p).qpre, ifs)
+        }
         qi = qi + 4
     }
     vec_shorten[u32](&(*p).qpend, qbase)

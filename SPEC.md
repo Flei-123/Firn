@@ -1299,7 +1299,8 @@ if_stmt     = "if" expr block [ "else" ( block | if_stmt ) ] ;
 while_stmt  = "while" expr block ;
 return_stmt = "return" [ expr ] ;
 
-expr        = or_expr ;
+expr        = coalesce_expr ;
+coalesce_expr = or_expr [ "??" coalesce_expr ] ;  (* right associative, below "||" *)
 or_expr     = and_expr { "||" and_expr } ;
 and_expr    = cmp_expr { "&&" cmp_expr } ;
 cmp_expr    = add_expr [ ( "=="|"!="|"<"|"<="|">"|">=" ) add_expr ] ;
@@ -2002,6 +2003,8 @@ above is the following:
 
 T0. **`if` is an expression** (round IFEXPR, extended in k26): `if c { a } else { b }` and `else if` chains stand wherever an expression stands (`let`, assignment, `return`, argument, operand of `+`; not inside an `f"{..}"` hole, whose expression may not contain braces: bind the `if` to a `let` first). `else` is mandatory, each branch is exactly one expression (no statements before it yet), both branches have the same type; scalars, `str`, structs and tuples are allowed, an f-string branch becomes a `str`. An `if` at the start of a statement is always the statement. There is no `c ? a : b`: `?` is the `Option` propagation postfix and `cond ? a : b` is rejected with a hint to the `if` expression.
 T0b. **There is no `null`.** A `str` is never missing, `Option[T]` (std.option, implicitly imported) models absence; `string.IsNullOrEmpty(s)` / `string.IsNullOrWhiteSpace(s)` are C# spellings of `s.is_empty()` / `s.is_blank()`.
+
+T0c. **`a ?? b` (null-coalescing for `Option[T]`)**: `a` is an `Option[T]`, `b` a `T`; the result is `a.val` when `a.has`, else `b`. `b` is evaluated only when `a` is empty. Right associative, binds weaker than `||` (`a ?? b ?? c` is `a ?? (b ?? c)`; the last operand has type `T`). It is sugar for `if a.has { a.val } else { b }`: a plain variable or field path is used twice, any other left operand (a call) is evaluated once into a hidden `let` in front of the statement (the same hoisting as the postfix `?`), so such an operand is rejected where a statement prefix is not allowed (right side of `&&` / `||`, `while` condition, lambda, `'??' is not allowed here`). The branch rule of the `if` expression applies: `b` must have type `T` (an `Option[T]` on the right is not yet accepted; use `opt_or`). `?.` (optional chain) and `??=` are not implemented yet; the postfix `?` (Option propagation) is unchanged and `x?.f` still means `(x?).f`.
 T1. **`match` is a statement, not an expression.** `let x = match e { .. }` is
     not supported; every case has a block as its body. The reason: the result
     value of a pattern match demands a merging of values (phi) in lowering,
