@@ -40,7 +40,9 @@ Firn takes the C# names where they are free of traps: `int`, `long`, `byte`, `do
 | `s.IndexOf(p)` | `s.index_of(p)`, -1 when missing |
 | `s.PadLeft(8)` / `s.PadRight(8)` | `s.pad_left(8)` / `s.pad_right(8)` |
 | `s.Length` | `s.length()` counts bytes, `s.char_count()` counts characters |
-| `string.IsNullOrEmpty(s)` | `s.is_empty()` |
+| `string.IsNullOrEmpty(s)` | `string.IsNullOrEmpty(s)` or `s.is_empty()` (a `str` is never null) |
+| `string.IsNullOrWhiteSpace(s)` | `string.IsNullOrWhiteSpace(s)` or `s.is_blank()` |
+| `c ? a : b` | `if c { a } else { b }` |
 | `Math.Abs(x)`, `Math.Min(a, b)`, `Math.Max(a, b)`, `Math.Clamp(x, lo, hi)` | `x.abs()`, `a.min(b)`, `a.max(b)`, `x.clamp(lo, hi)` |
 | `Math.Sqrt(x)`, `Math.Floor(x)`, `Math.Round(x)` | `x.sqrt()`, `x.floor()`, `x.round()` |
 | `File.ReadAllText(p)` | `fs.read_text(p) catch ""` |
@@ -376,3 +378,18 @@ abs = 12, clamp = 0
 - `length()` counts bytes, `char_count()` counts code points. `substring` and `index_of` use byte offsets.
 - The methods live in `std.strmethods` and `std.nummethods`; using `.name(` loads them. See `docs/PRELUDE.md`.
 - Files: `fs.read_text(path) catch ""`, `fs.write_text(path, s)`, `fs.append_text(path, s)`, `fs.read_bytes(path)`. A complete program: `examples/measure_rms.fi`.
+
+## No null
+
+Firn has no `null`. A `str` is never missing: the empty string is `""`, and `s.is_empty()` or `s == ""` tests for it.
+A value that may be absent has the type `Option[T]` (`Option` needs no import):
+
+```firn
+fn find(s: str) -> Option[i32] {
+    if s == "a" { return opt_some[i32](7) }
+    return opt_none[i32]()
+}
+```
+
+`let s = null` is rejected with the hint *Firn has no null; use Option[T] or an empty value (see std.option)*.
+`c ? a : b` does not exist either (`?` after an expression propagates an `Option`); write `if c { a } else { b }`.

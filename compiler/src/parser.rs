@@ -872,6 +872,19 @@ impl<'a> Parser<'a> {
     /// in front of the statement; `!__q#L_C.has` returns `opt_none[U]()` from the
     /// enclosing function (which must return `Option[U]`); the value is `__q#L_C.val`.
     fn question_op(&mut self, e: Expr, q: Span) -> Expr {
+        if self.span().line == q.line
+            && matches!(
+                self.kind(),
+                TokKind::Int(_) | TokKind::Float(..) | TokKind::FloatF32(_) | TokKind::Ident(_) | TokKind::Str(..) | TokKind::FStr(_) | TokKind::KwTrue | TokKind::KwFalse
+            )
+        {
+            self.dg.error_note(
+                q,
+                "'?' is not a conditional operator",
+                "write 'if cond { a } else { b }' instead of 'cond ? a : b'",
+            );
+            return e;
+        }
         if self.stmt_depth == 0 || self.no_q > 0 {
             self.dg.error_note(
                 q,

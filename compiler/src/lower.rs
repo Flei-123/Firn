@@ -672,6 +672,7 @@ impl<'a> Lower<'a> {
             ExprKind::Call(name, args, _) if crate::lower_match::is_ctor(name) => {
                 crate::lower_match::lower_ctor_addr(self, e, name, args)
             }
+            ExprKind::IfElse(c, a, b) => crate::lower_ifexpr::lower_addr(self, e, c, a, b),
             // A call that yields an aggregate writes into a scratch slot;
             // its address is the result (see abi.rs).
             ExprKind::Call(name, args, span) => {
@@ -729,6 +730,9 @@ impl<'a> Lower<'a> {
             // captured values into it (fnval.rs, round 58).
             ExprKind::Lambda(d) if crate::errors::union_of(&t).is_some() => {
                 crate::fnval::lower_closure(self, addr, d, &t, e.span)
+            }
+            ExprKind::IfElse(c, a, b) if scalar_fty(&t).is_none() => {
+                crate::lower_ifexpr::write_into(self, addr, c, a, b)
             }
             // HOOK str: THE text literal (strtype.rs, round 70).
             //
@@ -974,11 +978,8 @@ impl<'a> Lower<'a> {
                 let ft = match scalar_fty(&t) {
                     Some(f) => f,
                     None => {
-                        return self.err(
-                            e.span,
-                            "an 'if' expression only produces scalar values so far; \
-                             use the 'if' statement with an assignment",
-                        )
+                        let slot = crate::lower_ifexpr::lower_addr(self, e, c, a, b)?;
+                        return Some(slot);
                     }
                 };
                 let (size, align) = self.size_align(&t);

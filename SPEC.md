@@ -2000,6 +2000,8 @@ case = an error with line/column and the name of the variant), jump tables in
 the code generator and monomorphization. Deliberately narrower than the text
 above is the following:
 
+T0. **`if` is an expression** (round IFEXPR, extended in k26): `if c { a } else { b }` and `else if` chains stand wherever an expression stands (`let`, assignment, `return`, argument, operand of `+`; not inside an `f"{..}"` hole, whose expression may not contain braces: bind the `if` to a `let` first). `else` is mandatory, each branch is exactly one expression (no statements before it yet), both branches have the same type; scalars, `str`, structs and tuples are allowed, an f-string branch becomes a `str`. An `if` at the start of a statement is always the statement. There is no `c ? a : b`: `?` is the `Option` propagation postfix and `cond ? a : b` is rejected with a hint to the `if` expression.
+T0b. **There is no `null`.** A `str` is never missing, `Option[T]` (std.option, implicitly imported) models absence; `string.IsNullOrEmpty(s)` / `string.IsNullOrWhiteSpace(s)` are C# spellings of `s.is_empty()` / `s.is_blank()`.
 T1. **`match` is a statement, not an expression.** `let x = match e { .. }` is
     not supported; every case has a block as its body. The reason: the result
     value of a pattern match demands a merging of values (phi) in lowering,

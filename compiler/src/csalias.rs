@@ -30,6 +30,8 @@ struct Scan {
     user_import: bool,
 }
 
+const LOWERCASE_RECEIVER: &[u8] = b"string";
+
 fn owner_slots() -> usize {
     ALIASES.len() + RECEIVERS.len()
 }
@@ -102,7 +104,7 @@ fn note_static_receiver(scan: &mut Scan, w: &mut Walk, b: &[u8], start: usize, e
 
 fn note_identifier(scan: &mut Scan, w: &mut Walk, b: &[u8], start: usize, end: usize, next: Option<u8>) {
     let name = &b[start..end];
-    if !name[0].is_ascii_uppercase() || start == w.skip_member {
+    if !(name[0].is_ascii_uppercase() || name == LOWERCASE_RECEIVER) || start == w.skip_member {
         return;
     }
     if note_static_receiver(scan, w, b, start, end) {

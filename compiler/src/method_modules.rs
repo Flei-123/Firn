@@ -23,6 +23,7 @@ pub(crate) const METHOD_MODULES: [(&str, &[&str]); 2] = [
         "ends_with",
         "find",
         "index_of",
+        "is_blank",
         "is_empty",
         "join",
         "last_index_of",

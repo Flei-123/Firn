@@ -4,7 +4,7 @@ use crate::std_modules::STD_MODULES;
 
 const KERNEL_MARK: &str = "profile kernel";
 const MODULE_COUNT: usize = STD_MODULES.len();
-const TYPE_MODULES: [(&str, &str); 3] = [("Vec", "vec"), ("Map", "map"), ("Set", "map")];
+const TYPE_MODULES: [(&str, &str); 4] = [("Vec", "vec"), ("Map", "map"), ("Set", "map"), ("Option", "option")];
 
 #[derive(Clone, Copy, Default)]
 struct Usage {

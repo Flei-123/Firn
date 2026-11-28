@@ -49,3 +49,11 @@ pub(crate) fn coerce_operands(rets: &HashMap<String, TypeExpr>, next: &mut u32, 
         }
     }
 }
+
+pub(crate) fn coerce_branches(rets: &HashMap<String, TypeExpr>, next: &mut u32, a: &mut Expr, b: &mut Expr) {
+    for branch in [a, b] {
+        if is_builder(rets, branch) {
+            wrap(next, branch);
+        }
+    }
+}

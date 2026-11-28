@@ -104,6 +104,7 @@ mod phi_exit;
 mod lower;
 mod own;
 mod lower_errors;
+mod lower_ifexpr;
 mod lower_match;
 mod modules;
 mod mono;

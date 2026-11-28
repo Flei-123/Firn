@@ -10,7 +10,12 @@ const NUMERIC: &[&str] = &[
     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "f32", "f64",
 ];
 
+pub const NULL_HINT: &str = "Firn has no null; use Option[T] or an empty value (see std.option)";
+
 pub fn import_hint(name: &str) -> Option<String> {
+    if name == "null" {
+        return Some(NULL_HINT.to_string());
+    }
     if STD_MODULES.contains(&name) {
         Some(format!("add 'import std.{}' at the top of the file", name))
     } else {

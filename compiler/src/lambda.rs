@@ -848,6 +848,7 @@ fn walk(cx: &mut Cx, e: &mut Expr) {
             want(cx, c, None);
             want(cx, a, None);
             want(cx, b, None);
+            crate::fmtstr::coerce_branches(cx.rets, &mut cx.next, a, b);
         }
         ExprKind::Syscall(xs) | ExprKind::ArrayLit(xs) => {
             for x in xs.iter_mut() {
