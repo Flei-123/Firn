@@ -3418,6 +3418,7 @@ struct Ra<'a> {
     /// EXACTLY ONCE (namely by the terminator) may the `setcc` be left
     /// out.
     read: Vec<u32>,
+    foreign_reads: Vec<u32>,
     /// Addresses whose only use is the memory access following IMMEDIATELY —
     /// they move entirely into its operand.
     offset: HashMap<Val, Address>,
@@ -4150,6 +4151,33 @@ fn count_reads(f: &Func) -> Vec<u32> {
                 }
             }
             _ => {}
+        }
+    }
+    n
+}
+
+fn count_foreign_reads(f: &Func) -> Vec<u32> {
+    let mut n = vec![0u32; f.val_types.len()];
+    let mut defined_in = vec![usize::MAX; f.val_types.len()];
+    let mut buf = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for i in &b.insts {
+            buf.clear();
+            i.op.uses(&mut buf);
+            let phi = matches!(i.op, Op::Phi { .. });
+            for v in buf.iter() {
+                if let Some(c) = n.get_mut(*v as usize).filter(|_| phi || defined_in[*v as usize] != bi) {
+                    *c += 1;
+                }
+            }
+            if let Some(slot) = i.dst.and_then(|d| defined_in.get_mut(d as usize)) {
+                *slot = bi;
+            }
+        }
+        if let Term::Ret(Some(v)) | Term::BrCond { cond: v, .. } | Term::Switch { val: v, .. } = &b.term {
+            if let Some(c) = n.get_mut(*v as usize).filter(|_| defined_in[*v as usize] != bi) {
+                *c += 1;
+            }
         }
     }
     n
@@ -5556,9 +5584,10 @@ fn fp_handover(
 
 fn emit_with(e: &mut Emitter, f: &Func, a: &Alloc) -> Result<(), String> {
     let read = count_reads(f);
+    let foreign_reads = count_foreign_reads(f);
     let (offset, skipped, preloader, scale) = foldable_addresses(f, a, &read);
     let fp_hand = fp_handover(f, a, &read);
-    let ra = Ra { f, a, read, offset, skipped, preloader, fp_hand, scale };
+    let ra = Ra { f, a, read, foreign_reads, offset, skipped, preloader, fp_hand, scale };
     // ROUND 72: one label counter per function (panic_rt.rs::SiteCounter).
     let mut site = crate::panic_rt::SiteCounter::new(&f.name);
     e.raw("");
@@ -6521,8 +6550,12 @@ fn emit_block(
     }
     let mergeable = cmp_br_mergeable(ra, b);
     let n = if mergeable { b.insts.len() - 1 } else { b.insts.len() };
+    let load_fold_at = cmp_load_fold(ra, b).map(|fold| fold.load_at);
     let mut folded_load = false;
     for (ii, i) in b.insts[..n].iter().enumerate() {
+        if load_fold_at == Some(ii) {
+            continue;
+        }
         if folded_load {
             // the arithmetic instruction after a folded load: already emitted with the memory operand
             folded_load = false;
@@ -6634,7 +6667,11 @@ fn emit_block(
                         && std::env::var_os("FIRN_NO_ROTATE").is_none()
                         && !crate::pgo::instrument::enabled()
                     {
-                        for i in &tb.insts[..tb.insts.len() - 1] {
+                        let load_fold_at = cmp_load_fold(ra, tb).map(|fold| fold.load_at);
+                        for (ii, i) in tb.insts[..tb.insts.len() - 1].iter().enumerate() {
+                            if load_fold_at == Some(ii) {
+                                continue;
+                            }
                             e.loc_at(i.loc);
                             emit_inst(e, ra, i, site)?;
                         }
@@ -6731,6 +6768,79 @@ fn emit_block(
 
 /// `cmp` and conditional jump in one: the comparison of the last instruction
 /// of the block sets the flags, the terminator reads them immediately.
+struct CmpLoadFold {
+    load_at: usize,
+    value: Val,
+    addr: Val,
+    loc: crate::fir::Loc,
+}
+
+fn address_registers(ra: &Ra, addr: Val) -> Option<Vec<&'static str>> {
+    if let Some(a) = ra.offset.get(&addr) {
+        return Some(std::iter::once(a.base).chain(a.index.map(|(r, _)| r)).collect());
+    }
+    if ra.a.frame_addr.contains_key(&addr) {
+        return Some(Vec::new());
+    }
+    match ra.a.place(addr) {
+        Loc::Reg(r) => Some(vec![r]),
+        Loc::Slot(_) => None,
+    }
+}
+
+fn uses_value(op: &Op, v: Val) -> bool {
+    let mut buf = Vec::new();
+    op.uses(&mut buf);
+    buf.contains(&v)
+}
+
+fn cmp_load_fold(ra: &Ra, b: &Block) -> Option<CmpLoadFold> {
+    if !cmp_br_mergeable(ra, b) || std::env::var_os("FIRN_NO_CMPLOAD").is_some() {
+        return None;
+    }
+    let cmp_at = b.insts.len() - 1;
+    let (ty, x, y) = match &b.insts[cmp_at].op {
+        Op::Cmp { ty, a, b, .. } => (*ty, *a, *b),
+        _ => return None,
+    };
+    let load_at = b.insts[..cmp_at].iter().rposition(|i| !matches!(i.op, Op::Copy { .. }))?;
+    let load = &b.insts[load_at];
+    let (addr, value) = match (&load.op, load.dst) {
+        (Op::Load { addr }, Some(d)) => (*addr, d),
+        _ => return None,
+    };
+    let other = match (x == value, y == value) {
+        (true, false) => y,
+        (false, true) => x,
+        _ => return None,
+    };
+    if load.ty != ty || ty.is_float() || !matches!(ty.bits(), 32 | 64) {
+        return None;
+    }
+    let other_ready = ra.a.imm(other).is_some() || (matches!(ra.a.place(other), Loc::Reg(_)) && ra.a.cell(other).is_none());
+    let plain_addr = ra.a.imm(addr).is_none() && ra.a.cell(addr).is_none() && !ra.a.alias.contains_key(&addr);
+    let reads_here = b.insts[load_at + 1..].iter().filter(|i| uses_value(&i.op, value)).count();
+    let redefined = b.insts[load_at + 1..].iter().any(|i| i.dst == Some(value));
+    let block_local = ra.foreign_reads.get(value as usize).copied() == Some(0);
+    let single_reader = ra.read.get(value as usize).copied() == Some(1) || (block_local && reads_here == 1 && !redefined);
+    let plain_value = single_reader
+        && !ra.f.is_secret(value)
+        && !ra.a.alias.contains_key(&value)
+        && (load_at..=cmp_at).all(|ii| !ra.a.call_saves.contains_key(&(b.id as usize, ii)));
+    if !other_ready || !plain_addr || !plain_value {
+        return None;
+    }
+    let regs = address_registers(ra, addr)?;
+    let copies_clear = b.insts[load_at + 1..cmp_at].iter().all(|c| match (&c.op, c.dst) {
+        (Op::Copy { src }, Some(d)) if ra.a.imm(*src).is_none() && ra.a.cell(*src).is_none() && ra.a.loc(*src) == ra.a.loc(d) => true,
+        (_, Some(d)) if !ra.a.alias.contains_key(&d) && ra.a.cell(d).is_none() => {
+            !matches!(ra.a.place(d), Loc::Reg(r) if regs.contains(&r))
+        }
+        _ => false,
+    });
+    copies_clear.then_some(CmpLoadFold { load_at, value, addr, loc: load.loc })
+}
+
 fn emit_cmp_br(e: &mut Emitter, ra: &Ra, b: &Block, next: Option<BlockId>) -> Result<(), String> {
     let f = ra.f;
     let last = b.insts.last().ok_or("internal error: empty block at cmp+jcc")?;
@@ -6768,8 +6878,16 @@ fn emit_cmp_br(e: &mut Emitter, ra: &Ra, b: &Block, next: Option<BlockId>) -> Re
         return Ok(());
     }
     let bits = oty.bits().max(8);
-    let oa = ra.opnd_w(a, bits);
-    let ob = ra.opnd_w(bb, bits);
+    let folded = cmp_load_fold(ra, b).map(|fold| {
+        e.loc_at(fold.loc);
+        (fold.value, format!("{} {}", size_word(bits), ra.addr_mem(e, fold.addr)))
+    });
+    let operand = |v: Val| match &folded {
+        Some((d, mem)) if *d == v => mem.clone(),
+        _ => ra.opnd_w(v, bits),
+    };
+    let oa = operand(a);
+    let ob = operand(bb);
     let mut op = op;
     if imm_left_swappable(ra, a, bb, &ob) {
         op = swap_cmp(op);

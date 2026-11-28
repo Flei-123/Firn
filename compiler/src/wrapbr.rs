@@ -12,12 +12,20 @@ struct Tail {
     ptr_at: usize,
 }
 
+struct Lead {
+    load_at: usize,
+    mask_at: usize,
+    and_at: usize,
+    load: Inst,
+}
+
 struct Site {
     block: usize,
     add_at: usize,
     sign: Val,
     chain: Vec<Inst>,
     tail: Option<Tail>,
+    lead: Option<Lead>,
 }
 
 pub(crate) fn run(f: &mut Func) -> bool {
@@ -131,9 +139,9 @@ fn match_site(f: &Func, defs: &Defs, uses: &[u32], bi: usize, k: usize) -> Optio
         return None;
     }
     let and = def_inst(f, defs, masked)?;
-    let mask = match &and.op {
-        Op::Bin(BinOp::And, _, b) if is_sign_shift(f, defs, *b, sign) => *b,
-        Op::Bin(BinOp::And, a, _) if is_sign_shift(f, defs, *a, sign) => *a,
+    let (mask, len) = match &and.op {
+        Op::Bin(BinOp::And, a, b) if is_sign_shift(f, defs, *b, sign) => (*b, *a),
+        Op::Bin(BinOp::And, a, b) if is_sign_shift(f, defs, *a, sign) => (*a, *b),
         _ => return None,
     };
     let mut chain = vec![def_inst(f, defs, mask)?.clone(), and.clone(), add.clone()];
@@ -141,7 +149,26 @@ fn match_site(f: &Func, defs: &Defs, uses: &[u32], bi: usize, k: usize) -> Optio
         chain.extend(extra);
         t
     });
-    Some(Site { block: bi, add_at: k, sign, chain, tail })
+    let lead = find_lead(f, defs, uses, bi, k, [masked, mask, len]);
+    Some(Site { block: bi, add_at: k, sign, chain, tail, lead })
+}
+
+fn find_lead(f: &Func, defs: &Defs, uses: &[u32], bi: usize, k: usize, vals: [Val; 3]) -> Option<Lead> {
+    let [masked, mask, len] = vals;
+    let mut at = [0usize; 3];
+    for (slot, v) in at.iter_mut().zip(vals) {
+        let (b, i) = (*defs.get(v as usize)?)?;
+        if b != bi || i >= k || uses.get(v as usize).copied() != Some(1) {
+            return None;
+        }
+        *slot = i;
+    }
+    let [and_at, mask_at, load_at] = at;
+    let insts = &f.blocks[bi].insts;
+    if !matches!(insts[load_at].op, Op::Load { .. }) || insts[load_at + 1..k].iter().any(|i| crate::opt::writes_memory(&i.op)) {
+        return None;
+    }
+    Some(Lead { load_at, mask_at, and_at, load: insts[load_at].clone() })
 }
 
 fn find_tail(f: &Func, uses: &[u32], bi: usize, k: usize, sum: Val) -> Option<(Tail, Vec<Inst>)> {
@@ -215,7 +242,12 @@ fn apply(f: &mut Func, site: &Site, order: &mut Vec<BlockId>, cold: &mut HashSet
     let result = old[result_at].dst.expect("wrapbr result");
     let (result_ty, loc) = (old[result_at].ty, old[result_at].loc);
     let sum = old[site.add_at].dst.expect("wrapbr sum");
-    let mut head: Vec<Inst> = old[..site.add_at].to_vec();
+    let mut head: Vec<Inst> = old[..site.add_at]
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| site.lead.as_ref().map_or(true, |l| ![l.load_at, l.mask_at, l.and_at].contains(i)))
+        .map(|(_, inst)| inst.clone())
+        .collect();
     let hot = if site.tail.is_some() {
         let mut hot_map: HashMap<Val, Val> = HashMap::default();
         hot_map.insert(sum, site.sign);
@@ -225,7 +257,9 @@ fn apply(f: &mut Func, site: &Site, order: &mut Vec<BlockId>, cold: &mut HashSet
         site.sign
     };
     let mut cold_map: HashMap<Val, Val> = HashMap::default();
-    let cold_insts = clone_chain(f, &site.chain, &mut cold_map);
+    let mut cold_chain: Vec<Inst> = site.lead.iter().map(|l| l.load.clone()).collect();
+    cold_chain.extend(site.chain.iter().cloned());
+    let cold_insts = clone_chain(f, &cold_chain, &mut cold_map);
     let zero = f.new_val_pub(FTy::I64);
     head.push(Inst::like(Some(zero), FTy::I64, Op::Const(0), loc));
     let negative = f.new_val_pub(FTy::Bool);
