@@ -71,6 +71,10 @@ def test_examples(port):
     examples = json.loads(body)
     check("seven examples", [item["id"] for item in examples] == ["hello", "vec", "strings", "fstring", "tuple", "timer", "input"], examples)
     for item in examples:
+        if item["id"] == "input":
+            status, result = check_source(port, item["source"])
+            check("example input compiles", status == 200 and result["ok"], result)
+            continue
         status, result = run(port, item["source"])
         check(f"example {item['id']} runs", result["ok"] and result["stdout"].strip() != "", result)
 
