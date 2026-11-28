@@ -45,7 +45,7 @@ Per iteration of the hot loops (instructions):
 | loop | release-fast | release-safe before | release-safe after |
 |---|---:|---:|---:|
 | i loop (`while a[i] < p { i += 1 }`) | 3 | 9 | 7 |
-| j loop (`while a[j] > p { j -= 1 }`) | 5 | 13 | 10 |
+| j loop (`while a[j] > p { j -= 1 }`) | 5 | 13 | 11 |
 | swap block | 10 | 22 | 15 |
 
 ### What the optimizer already removes, and what it cannot
@@ -83,21 +83,34 @@ mov  d, idx            ; only if d got another register than idx
   are both memory operands, the index is a constant, a length that does not
   fit `imm32`.
 
-### After (includes the `*swaps` cell kept in a register, see below)
+### After (direct bounds checks + the `*swaps` cell kept in a register)
 
 | part | instructions |
 |---|---:|
 | release-safe before | 466.86 M (2.128x release-fast, 1.985x gcc) |
-| release-safe after | **363.16 M** (1.655x release-fast, 1.544x gcc), -22.2 % |
-| bounds checks: `cmp` + `jae` (33.77 M checks) | 67.55 M |
-| overflow checks: `jo` | 33.31 M |
-| rest (index copies `mov d,idx` where the loop variable stays live, `*swaps` update) | 262.30 M |
+| after the direct bounds checks only | 399.31 M (-14.5 %) |
+| after both changes | **378.94 M** (1.725x release-fast, 1.611x gcc), -18.8 % |
+| of which bounds checks: `cmp` + `jae` (33.77 M checks) | 67.55 M |
+| of which overflow checks: `jo` | 33.31 M |
+| rest (index copies `mov d,idx`, the work itself) | 278.08 M |
+| release-fast with the same compiler | 219.64 M (was 219.40 M, +0.11 %: the promoted counter is loaded and stored once per loop entry) |
 
-Not kept: coalescing `d` with `idx` in the register allocator. It removes
-the copy only where `idx` dies at the check; in the loops (`i` stays live)
-it merged the wrong values and made the i loop one instruction longer
-(376.4 M). The copy is the next thing to remove, by using `idx` itself as the
-address operand (the check returns its argument unchanged).
+The second change is in `promote.rs`: a cell behind an `inout` parameter
+(`*swaps += 1`) used to stay in memory because the update sits in a branch
+that does not dominate every loop exit. An `inout` reference is valid and
+exclusive for the whole call, so loading it in front of the loop and writing
+it back on the exits is always allowed. x86-64 only (the exclusivity facts
+exist only there); switch `FIRN_NO_PROMOTE_EXCLUSIVE=1`. It removes 20.4 M
+instructions from release-safe (the counter update was `load ptr`, `load`,
+`add`, `jo`, `load ptr`, `store`) and changes nothing in any of the 39
+benchmark programs in release-fast (asm identical).
+
+Not included, measured: merging the checked index result with the index
+register in the register allocator when the index dies at the check gives
+363.16 M (-15.8 M more). A wider variant (also when the index stays live)
+made the i loop one instruction longer (376.4 M) and was dropped. The copy
+`mov d,idx` is the next thing to remove, by using `idx` itself as the address
+operand (the check returns its argument unchanged).
 
 ## The wall time gap of release-fast (1.13 - 1.17x gcc with 0.93x the instructions)
 
@@ -110,7 +123,7 @@ harness (same memory, same data, same timer; `as --64` + `gcc -no-pie`):
 | all sign tests (`js`, `cmp j,0; jl`) deleted from the hot version | 1.13 (no change) |
 | redundant second `cmp i,j; jg` after `cmp i,j; jle` deleted | 1.14 (no change) |
 | 8 alignments of the function start | 1.12 - 1.15 (alignment noise +-1.5 %) |
-| `*swaps += 1` kept in a register (promote of the `inout` cell) | 1.11 (-1.4 %) |
+| `*swaps += 1` kept in a register (promote of the `inout` cell), 4 alignments each | 1.128 -> 1.112 (-1.4 %, not significant under load) |
 
 Conclusion: the per-iteration sign test (hypothesis of r1695) is NOT the
 cause. About 85 % of the run time is branch mispredicts (9.7 M of them, equal
