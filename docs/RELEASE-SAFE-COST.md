@@ -193,8 +193,8 @@ loop (V2: the swap must reload `a[i]` and `a[j]`, as Firn does). Median of 11, a
 | Firn release-safe | 125.4 | 1.137 |
 
 The placement of the two loads alone costs gcc's own code 11-12 %, about two thirds of the gap of
-release-fast and most of the gap of release-safe. The roadmap item (r1696) is therefore the load
-hoist plus forwarding into the swap, not the sign test.
+release-fast and most of the gap of release-safe. Round r1696 below tested the load hoist and the
+forwarding in Firn's own code: that part of the conclusion does not hold there (the sign test stays refuted).
 
 ## Round r1696: load hoisting, load forwarding and block layout do not close the gap
 
@@ -218,7 +218,7 @@ Panic order: the hoisted index check can fire before a check inside the loop (on
 
 | variant (release-fast, mean of 4 alignments, x vs gcc -O2) | ratio |
 |---|---:|
-| origin/main | 1.111 - 1.126 (three sessions) |
+| origin/main | 1.111 - 1.126 (four sessions) |
 | + `loadhoist` (first `a[j]` load before the i loop) | 1.111 - 1.112 |
 | + hand-edited asm: `a[i]`, `a[j]` kept in registers into the swap (gcc structure) | 1.117 |
 | + hoist + hot blocks laid out as one fall-through chain (hand-edited) | 1.087 - 1.093 |
