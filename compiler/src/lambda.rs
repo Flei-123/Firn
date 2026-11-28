@@ -613,8 +613,11 @@ fn stmt(cx: &mut Cx, s: &mut Stmt) {
             let known = t.or_else(|| expr_ty(cx, init));
             declare(cx, name, known);
         }
-        Stmt::AssignOp { target, value, .. } => {
+        Stmt::AssignOp { target, op, value, .. } => {
             want(cx, target, None);
+            if matches!(op, BinOp::Add) && crate::fmtstr::is_builder(cx.rets, value) {
+                crate::fmtstr::wrap(&mut cx.next, value);
+            }
             want(cx, value, None);
         }
         Stmt::Assign { target, value, .. } => {
