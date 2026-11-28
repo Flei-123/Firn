@@ -12,7 +12,7 @@
 //! `tailrec` made a loop, in the loop header, where the header phis are
 //! replaced by the values flowing in from `bb0`.
 
-use crate::fir::{FTy, Func, Inst, Module, Op, Term, Val};
+use crate::fir::{Block, BlockId, FTy, Func, Inst, Module, Op, Term, Val};
 use crate::fx::{HashMap, HashSet};
 
 const MAX_GUARD_INSTS: usize = 12;
@@ -24,13 +24,13 @@ struct Guard {
     phis: Vec<(Val, Val)>,
     cond: Val,
     ret_on_then: bool,
-    ret_val: Val,
+    ret_val: Option<Val>,
 }
 
 fn simple(op: &Op) -> bool {
     matches!(
         op,
-        Op::Const(_) | Op::Bin(..) | Op::BinWrapSat { .. } | Op::Cmp { .. } | Op::Un(..) | Op::Cast { .. }
+        Op::Const(_) | Op::Bin(..) | Op::BinWrapSat { .. } | Op::Cmp { .. } | Op::Un(..) | Op::Cast { .. } | Op::PtrAdd { .. }
     )
 }
 
@@ -46,28 +46,51 @@ fn find_guard(f: &Func) -> Option<Guard> {
     if b0.insts.iter().any(|i| !simple(&i.op)) {
         return None;
     }
-    let mut insts: Vec<Inst> = b0.insts.clone();
-    let b0_len = insts.len();
-    let mut phis: Vec<(Val, Val)> = Vec::new();
-    let (gblock, gid) = match &b0.term {
-        Term::BrCond { .. } => (b0, 0u32),
-        Term::Br(h) if *h != 0 => {
-            let hb = f.blocks.get(*h as usize)?;
-            let np = hb.phi_count();
-            for i in &hb.insts[..np] {
-                if let (Some(d), Op::Phi { incoming }) = (i.dst, &i.op) {
-                    let (_, v) = incoming.iter().find(|(p, _)| *p == 0)?;
-                    phis.push((d, *v));
-                }
-            }
-            if hb.insts[np..].iter().any(|i| !simple(&i.op)) {
+    let insts: Vec<Inst> = b0.insts.clone();
+    let guard = match &b0.term {
+        Term::BrCond { then_bb, else_bb, .. } => guard_in(f, insts.clone(), insts.len(), Vec::new(), b0, 0).or_else(|| {
+            if !x86_64() {
                 return None;
             }
-            insts.extend(hb.insts[np..].iter().cloned());
-            (hb, *h)
-        }
-        _ => return None,
+            [*else_bb, *then_bb].into_iter().find_map(|via| guard_behind_dispatch(f, insts.clone(), via))
+        }),
+        Term::Br(h) if *h != 0 => guard_in_header(f, insts, 0, *h),
+        _ => None,
     };
+    guard.filter(|g| g.ret_val.is_some() || x86_64())
+}
+
+fn x86_64() -> bool {
+    crate::target::active() == crate::target::Target::X86_64
+}
+
+fn guard_behind_dispatch(f: &Func, insts: Vec<Inst>, via: BlockId) -> Option<Guard> {
+    let hop = f.blocks.get(via as usize)?;
+    match &hop.term {
+        Term::Br(h) if hop.insts.is_empty() && *h != 0 && *h != via => guard_in_header(f, insts, via, *h),
+        _ => None,
+    }
+}
+
+fn guard_in_header(f: &Func, mut insts: Vec<Inst>, pred: BlockId, h: BlockId) -> Option<Guard> {
+    let b0_len = insts.len();
+    let hb = f.blocks.get(h as usize)?;
+    let np = hb.phi_count();
+    let mut phis: Vec<(Val, Val)> = Vec::new();
+    for i in &hb.insts[..np] {
+        if let (Some(d), Op::Phi { incoming }) = (i.dst, &i.op) {
+            let (_, v) = incoming.iter().find(|(p, _)| *p == pred)?;
+            phis.push((d, *v));
+        }
+    }
+    if hb.insts[np..].iter().any(|i| !simple(&i.op)) {
+        return None;
+    }
+    insts.extend(hb.insts[np..].iter().cloned());
+    guard_in(f, insts, b0_len, phis, hb, h)
+}
+
+fn guard_in(f: &Func, insts: Vec<Inst>, b0_len: usize, phis: Vec<(Val, Val)>, gblock: &Block, gid: BlockId) -> Option<Guard> {
     let (cond, then_bb, else_bb) = match &gblock.term {
         Term::BrCond { cond, then_bb, else_bb } => (*cond, *then_bb, *else_bb),
         _ => return None,
@@ -81,10 +104,11 @@ fn find_guard(f: &Func) -> Option<Guard> {
             None => continue,
         };
         let rv = match &r.term {
-            Term::Ret(Some(v)) => *v,
+            Term::Ret(v) => *v,
             _ => continue,
         };
-        if r.phi_count() > 0 || r.insts.iter().any(|i| !simple(&i.op)) || preds_of(f, rb) != 1 {
+        let empty_void = rv.is_none() && r.insts.is_empty();
+        if r.phi_count() > 0 || r.insts.iter().any(|i| !simple(&i.op)) || (preds_of(f, rb) != 1 && !empty_void) {
             continue;
         }
         let mut all = insts.clone();
@@ -97,9 +121,9 @@ fn find_guard(f: &Func) -> Option<Guard> {
     None
 }
 
-fn expand_site(f: &mut Func, g: &Guard, bi: usize, ii: usize) -> Val {
+fn expand_site(f: &mut Func, g: &Guard, bi: usize, ii: usize) -> (BlockId, Option<Val>) {
     let (args, dst, ty, loc, name) = match &f.blocks[bi].insts[ii] {
-        Inst { dst: Some(d), ty, op: Op::Call { args, name }, loc } => (args.clone(), *d, *ty, *loc, name.clone()),
+        Inst { dst, ty, op: Op::Call { args, name }, loc } => (args.clone(), *dst, *ty, *loc, name.clone()),
         _ => unreachable!(),
     };
     let mut map: HashMap<Val, Val> = HashMap::default();
@@ -135,7 +159,7 @@ fn expand_site(f: &mut Func, g: &Guard, bi: usize, ii: usize) -> Val {
     }
     let mv = |v: Val| *map.get(&v).unwrap_or(&v);
     let cond = mv(g.cond);
-    let fast_val = mv(g.ret_val);
+    let fast_val = g.ret_val.map(mv);
 
     let slow_b = f.add_block();
     let join = f.add_block();
@@ -150,11 +174,17 @@ fn expand_site(f: &mut Func, g: &Guard, bi: usize, ii: usize) -> Val {
     f.blocks[bi].insts.extend(copies);
     let (t, e) = if g.ret_on_then { (join, slow_b) } else { (slow_b, join) };
     f.blocks[bi].term = Term::BrCond { cond, then_bb: t, else_bb: e };
-    let slow_dst = f.val_types.len() as Val;
-    f.val_types.push(ty);
-    f.blocks[slow_b as usize].insts.push(Inst { dst: Some(slow_dst), ty, op: Op::Call { name, args }, loc });
+    let slow_dst = dst.map(|_| {
+        let v = f.val_types.len() as Val;
+        f.val_types.push(ty);
+        v
+    });
+    f.blocks[slow_b as usize].insts.push(Inst { dst: slow_dst, ty, op: Op::Call { name, args }, loc });
     f.blocks[slow_b as usize].term = Term::Br(join);
-    let mut jinsts = vec![Inst { dst: Some(dst), ty, op: Op::Phi { incoming: vec![(bi as u32, fast_val), (slow_b, slow_dst)] }, loc }];
+    let mut jinsts = Vec::new();
+    if let (Some(d), Some(fv), Some(sv)) = (dst, fast_val, slow_dst) {
+        jinsts.push(Inst { dst: Some(d), ty, op: Op::Phi { incoming: vec![(bi as u32, fv), (slow_b, sv)] }, loc });
+    }
     jinsts.extend(tail);
     f.blocks[join as usize].insts = jinsts;
     f.blocks[join as usize].term = old_term.clone();
@@ -175,7 +205,7 @@ fn expand_site(f: &mut Func, g: &Guard, bi: usize, ii: usize) -> Val {
             }
         }
     }
-    slow_dst
+    (slow_b, slow_dst)
 }
 
 fn remap(op: &mut Op, mv: &dyn Fn(Val) -> Val) {
@@ -194,6 +224,10 @@ fn remap(op: &mut Op, mv: &dyn Fn(Val) -> Val) {
         }
         Op::Un(_, a) => *a = mv(*a),
         Op::Cast { src, .. } => *src = mv(*src),
+        Op::PtrAdd { base, off } => {
+            *base = mv(*base);
+            *off = mv(*off);
+        }
         _ => {}
     }
 }
@@ -205,13 +239,18 @@ fn run_func(f: &mut Func) -> usize {
     };
     let me = f.name.clone();
     let mut done: HashSet<Val> = HashSet::default();
+    let mut slow_blocks: HashSet<BlockId> = HashSet::default();
     let mut n = 0;
     while n < MAX_SITES_PER_FUNC {
         let mut site = None;
         'scan: for (bi, b) in f.blocks.iter().enumerate() {
+            if slow_blocks.contains(&(bi as BlockId)) {
+                continue;
+            }
             for (ii, i) in b.insts.iter().enumerate() {
-                if let (Some(d), Op::Call { name, args }) = (i.dst, &i.op) {
-                    if *name == me && args.len() == f.params.len() && !done.contains(&d) && i.ty != FTy::Void {
+                if let Op::Call { name, args } = &i.op {
+                    let fresh = i.dst.map_or(true, |d| !done.contains(&d));
+                    if *name == me && args.len() == f.params.len() && fresh && (i.ty != FTy::Void) == g.ret_val.is_some() {
                         site = Some((bi, ii));
                         break 'scan;
                     }
@@ -222,8 +261,11 @@ fn run_func(f: &mut Func) -> usize {
             Some(s) => s,
             None => break,
         };
-        let d = expand_site(f, &g, bi, ii);
-        done.insert(d);
+        let (slow_b, slow_dst) = expand_site(f, &g, bi, ii);
+        slow_blocks.insert(slow_b);
+        if let Some(d) = slow_dst {
+            done.insert(d);
+        }
         n += 1;
     }
     n
