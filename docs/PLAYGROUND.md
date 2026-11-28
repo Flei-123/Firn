@@ -62,3 +62,9 @@ Covers sessions (prompt visible before input, two-line dialog, EOF, stop, idle t
 - `server.py` HTTP endpoints, `session*.py` interactive sessions, `sandbox.py` compile and run, `runtime.py` staged compiler copy, `diagnostics.py` error parser, `config.py` limits
 - `static/` page: `index.html`, `style.css`, `app.js` (wiring), `tokenizer.js`, `highlight.js`, `editing.js`, `textedit.js`, `completion.js`, `popup.js`, `problems.js`, `statusbar.js`, `tooltip.js`, `metrics.js`, `livecheck.js`, `terminal.js`, `session.js`, `completions.json` (generated)
 - `examples/*.fi` dropdown examples (served by `/api/examples`)
+
+## Saving
+
+- Ctrl/Cmd+S is intercepted (no browser "Save page" dialog): source goes to localStorage key `firn-playground:v1:source`, status bar shows "Saved" for 1.5 s. Auto-save runs 1 s after the last edit and on pagehide; the page restores the saved source on load.
+- Ctrl/Cmd+Shift+S or the "Download .fi" button downloads `main.fi`; "Open .fi" loads a file into the editor.
+- Switching examples asks for confirmation when the editor differs from the loaded example.

@@ -271,6 +271,42 @@ def test_run_shortcut(page):
     check("ctrl enter runs", ok, page.browser.evaluate("document.getElementById('output').textContent"))
 
 
+SPY_JS = """(() => { window.spy = { prevented: null, downloads: [] };
+  window.addEventListener('keydown', (e) => { if (e.key.toLowerCase() === 's') window.spy.prevented = e.defaultPrevented; });
+  HTMLAnchorElement.prototype.click = function () { const url = this.href, name = this.download;
+    fetch(url).then((r) => r.text()).then((text) => window.spy.downloads.push({ name, text })); }; })()"""
+SAVE_SOURCE = "fn main() {\n    println(\"saved\")\n}\n"
+STORED_JS = "localStorage.getItem('firn-playground:v1:source')"
+
+
+def test_save_shortcuts(page):
+    page.fresh()
+    page.browser.evaluate(SPY_JS)
+    page.load(SAVE_SOURCE + "|")
+    page.press("s", MOD_CTRL)
+    check("ctrl s prevents default", page.browser.evaluate("window.spy.prevented") is True)
+    check("ctrl s stores source", page.browser.evaluate(STORED_JS) == SAVE_SOURCE)
+    check("ctrl s shows saved", page.browser.evaluate("document.getElementById('status').textContent") == "Saved")
+    check("saved message clears", page.browser.wait_for("document.getElementById('status').textContent === ''", 4))
+    check("ctrl s makes no download", page.browser.evaluate("window.spy.downloads.length") == 0)
+    page.press("s", MOD_CTRL | MOD_SHIFT)
+    check("ctrl shift s downloads main.fi", page.browser.wait_for("window.spy.downloads.length === 1", 4))
+    download = page.browser.evaluate("window.spy.downloads[0]") or {}
+    check("download name", download.get("name") == "main.fi", download)
+    check("download content", download.get("text") == SAVE_SOURCE, download)
+    page.browser.goto(page.base + "/")
+    page.browser.wait_for("document.getElementById('source').value.length > 0")
+    check("reload restores source", page.value() == SAVE_SOURCE, page.value())
+    page.browser.evaluate("document.getElementById('source').focus()")
+    page.press("a", MOD_CTRL)
+    page.type("x")
+    time.sleep(1.4)
+    check("auto save after idle", page.browser.evaluate(STORED_JS) == "x", page.browser.evaluate(STORED_JS))
+    page.press("z", MOD_CTRL)
+    check("undo works after restore", page.value() == SAVE_SOURCE, page.value())
+    check("download button present", page.browser.evaluate("!!document.getElementById('download') && !!document.getElementById('open-input')"))
+
+
 def main():
     if Browser is None or find_browser() is None:
         print("SKIP browser tests: chromium or the websockets module is missing")
@@ -281,7 +317,7 @@ def main():
     browser = Browser(find_browser())
     try:
         page = Page(browser, f"http://127.0.0.1:{port}")
-        for step in (test_auto_close, test_blocks, test_undo, test_completion, test_highlight, test_live_check, test_run_shortcut):
+        for step in (test_auto_close, test_blocks, test_undo, test_completion, test_highlight, test_live_check, test_run_shortcut, test_save_shortcuts):
             step(page)
         terminal_browser_test.run_all(page, check)
         shot = os.environ.get("PLAYGROUND_SHOT")

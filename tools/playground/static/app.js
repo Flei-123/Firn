@@ -10,6 +10,7 @@ import { createStatusBar } from "/statusbar.js";
 import { createTooltip } from "/tooltip.js";
 import { createTerminal } from "/terminal.js";
 import { startSession } from "/session.js";
+import { loadSaved, saveNow, createAutoSave, shortcutOf, downloadSource, readFile } from "/filestore.js";
 import { normalize, shiftProblems, problemAt, errorLineSet } from "/problems.js";
 
 const sourceBox = document.getElementById("source");
@@ -22,7 +23,15 @@ const runLabel = document.getElementById("run-label");
 const statusBox = document.getElementById("status");
 const metaBox = document.getElementById("meta");
 const examplesBox = document.getElementById("examples");
-const STORAGE_KEY = "firn-playground-source";
+const downloadButton = document.getElementById("download");
+const openButton = document.getElementById("open");
+const openInput = document.getElementById("open-input");
+const SAVED_FLASH_MS = 1500;
+const CONFIRM_REPLACE = "Replace your edited code with this example?";
+let baseline = "";
+let baselineId = "";
+let savedTimer = 0;
+const autoSave = createAutoSave(() => sourceBox.value);
 const SILENT_KINDS = new Set(["comment", "str", "esc", "spec", "attr"]);
 const CLOSE_POPUP_KEYS = new Set(["ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
 const LINE_HEIGHT = 20;
@@ -68,7 +77,7 @@ function setSource(text) {
   if (sourceBox.value === "") sourceBox.value = text;
   else replaceAll(sourceBox, text);
   render();
-  localStorage.setItem(STORAGE_KEY, sourceBox.value);
+  saveNow(sourceBox.value);
   liveCheck.schedule();
 }
 
@@ -108,6 +117,33 @@ function handlePopupKey(event) {
   return true;
 }
 
+function flashSaved() {
+  clearTimeout(savedTimer);
+  statusBox.textContent = "Saved";
+  savedTimer = setTimeout(() => { if (statusBox.textContent === "Saved") statusBox.textContent = ""; }, SAVED_FLASH_MS);
+}
+
+function onFileShortcut(event) {
+  if (event.isComposing) return;
+  const action = shortcutOf(keyInfo(event));
+  if (!action) return;
+  event.preventDefault();
+  if (action === "download") {
+    downloadSource(sourceBox.value);
+    return;
+  }
+  autoSave.flush();
+  flashSaved();
+}
+
+async function openSelectedFile() {
+  const file = openInput.files[0];
+  openInput.value = "";
+  if (!file) return;
+  setSource(await readFile(file));
+  baseline = sourceBox.value;
+}
+
 function onKeyDown(event) {
   if (event.isComposing) return;
   const info = keyInfo(event);
@@ -134,7 +170,7 @@ function onInput(event) {
   problems = shiftProblems(problems, renderedText, sourceBox.value);
   tooltip.hide();
   render();
-  localStorage.setItem(STORAGE_KEY, sourceBox.value);
+  autoSave.schedule();
   liveCheck.schedule();
   const type = (event && event.inputType) || "";
   if (suppressCompletion || type.startsWith("history") || type === "insertFromPaste") popup.hide();
@@ -303,10 +339,19 @@ async function loadExamples() {
   }
   examplesBox.addEventListener("change", () => {
     const chosen = examples.find((example) => example.id === examplesBox.value);
-    if (chosen) setSource(chosen.source);
+    if (!chosen) return;
+    if (sourceBox.value !== baseline && !confirm(CONFIRM_REPLACE)) {
+      examplesBox.value = baselineId;
+      return;
+    }
+    baselineId = chosen.id;
+    baseline = chosen.source;
+    setSource(chosen.source);
   });
-  const saved = localStorage.getItem(STORAGE_KEY);
-  setSource(saved !== null ? saved : examples[0].source);
+  const saved = loadSaved();
+  baselineId = examples[0].id;
+  baseline = examples[0].source;
+  setSource(saved !== null ? saved : baseline);
 }
 
 sourceBox.addEventListener("input", onInput);
@@ -318,6 +363,11 @@ sourceBox.addEventListener("mousemove", onMouseMove);
 sourceBox.addEventListener("mouseleave", () => tooltip.hide());
 document.addEventListener("selectionchange", () => { if (document.activeElement === sourceBox) onCaretMoved(); });
 runButton.addEventListener("click", onRunClick);
+downloadButton.addEventListener("click", () => downloadSource(sourceBox.value));
+openButton.addEventListener("click", () => openInput.click());
+openInput.addEventListener("change", openSelectedFile);
+document.addEventListener("keydown", onFileShortcut, true);
+window.addEventListener("pagehide", () => autoSave.flush());
 document.addEventListener("keydown", (event) => {
   if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && event.target !== sourceBox) {
     event.preventDefault();
