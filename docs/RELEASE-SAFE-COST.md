@@ -195,3 +195,53 @@ loop (V2: the swap must reload `a[i]` and `a[j]`, as Firn does). Median of 11, a
 The placement of the two loads alone costs gcc's own code 11-12 %, about two thirds of the gap of
 release-fast and most of the gap of release-safe. The roadmap item (r1696) is therefore the load
 hoist plus forwarding into the swap, not the sign test.
+
+## Round r1696: load hoisting, load forwarding and block layout do not close the gap
+
+Question: is the wall time gap of `qs2.fi` (release-fast, 0.93x the instructions of gcc, 1.12-1.16x the
+wall time) caused by the placement of the loads of `a[i]` / `a[j]`?
+
+Answer, measured: only a few percent. Everything below was measured with `tools/walltime/wall.py`
+(pinned to the quietest core whose SMT sibling is idle, `nice -20`, runs alternating in one session,
+per-round ratio against the C binary of the same round, 31-40 rounds) and each variant at four
+function alignments (`tools/walltime/align.sh`: function start shifted by 0/16/32/48 bytes).
+The same binary moves by up to 3 % with alignment alone, so only the mean over the four alignments is
+quoted and nothing below 3 % is a finding.
+
+What was built (branch `staff/firn-mx0y2cxr`, commit `c4d65197e`, NOT in main): pass `loadhoist`
+(`FIRN_NO_LOADHOIST=1`, `FIRN_NO_LOADHOIST_CHECKED=1`), runs once after `signver`. A join block `x` whose
+immediate dominator `h` reaches it only through a store-free loop (the loop must advance, so spin waits are
+excluded) gets its leading loads, their address chains and their index checks moved to the end of `h`
+(placed after the last store or check of `h`, so a compare with a memory operand stays fused). In the sort the
+first `a[j]` load now sits in the loop head before the i loop, and the first j test is a register compare.
+Panic order: the hoisted index check can fire before a check inside the loop (only visible when both fail).
+
+| variant (release-fast, mean of 4 alignments, x vs gcc -O2) | ratio |
+|---|---:|
+| origin/main | 1.111 - 1.126 (three sessions) |
+| + `loadhoist` (first `a[j]` load before the i loop) | 1.111 - 1.112 |
+| + hand-edited asm: `a[i]`, `a[j]` kept in registers into the swap (gcc structure) | 1.117 |
+| + hoist + hot blocks laid out as one fall-through chain (hand-edited) | 1.087 - 1.093 |
+| + hoist + forwarding + layout | 1.079 |
+| release-safe origin/main / + `loadhoist` | 1.141 / 1.122 |
+
+Instructions (callgrind, sort function): `loadhoist` fast 219.64 M -> 224.81 M, safe 304.08 M -> 309.25 M
+(+1 per swap round: the `a[j]` load is no longer fused into the compare). That breaks the "safe <= 304 M" rule
+for a gain that is inside the alignment noise, so the pass was not merged.
+
+Other causes ruled out:
+
+| experiment | result |
+|---|---|
+| early return before the prologue (emulated shrink wrapping) | no change (guardsplit already evaluates the guard at the call sites) |
+| depth limit of the recursion, Firn / C at depth 4, 8, 12, 16, 64 | 1.064, 1.047, 1.056, 1.062, 1.079: the gap is already there in the big partitions, so it is not call or small-partition overhead |
+| gcc with a barrier between the loops (V1) / after the j loop (V2), same session | 1.091 / 1.106, origin/main Firn 1.099: the barrier variants have Firn's structure, they say gcc's whole code is faster, not that the load placement is the cause |
+
+The scan loops have an expected run length of about 2 on random data, so every level of the recursion
+pays about two mispredicts per swap round. The remaining 8 % are not explained by load placement. The one
+lead with a measured effect is the block order of the hot path: laying `bb5, bb6, bb42, bb8, bb9, bb10, bb43,
+bb11, bb12, bb13, bb14, bb15` out as a fall-through chain removes two jumps and the duplicate `cmp i,j` per swap round
+and was 2-3 % faster at every alignment. That is a layout pass, not a load pass (roadmap r1698).
+
+Tools: `tools/walltime/wall.py` (alternating wall time), `align.sh` (alignment sweep of one function in an asm
+file), `ir.sh` (callgrind instructions of the hottest function).
