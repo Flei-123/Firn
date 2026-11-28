@@ -241,7 +241,7 @@ The scan loops have an expected run length of about 2 on random data, so every l
 pays about two mispredicts per swap round. The remaining 8 % are not explained by load placement. The one
 lead with a measured effect is the block order of the hot path: laying `bb5, bb6, bb42, bb8, bb9, bb10, bb43,
 bb11, bb12, bb13, bb14, bb15` out as a fall-through chain removes two jumps and the duplicate `cmp i,j` per swap round
-and was 2-3 % faster at every alignment. That is a layout pass, not a load pass (roadmap r1698).
+and was on average 2-3 % faster than the same code in the original order (hoist + layout against hoist only: better at three of four alignments; layout without the hoist was not measured). That is a layout pass, not a load pass (roadmap r1698).
 
 Tools: `tools/walltime/wall.py` (alternating wall time), `align.sh` (alignment sweep of one function in an asm
 file), `ir.sh` (callgrind instructions of the hottest function).
