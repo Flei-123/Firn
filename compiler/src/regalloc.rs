@@ -5587,11 +5587,11 @@ fn fp_handover(
 
 fn emit_with(e: &mut Emitter, f: &Func, a: &Alloc) -> Result<(), String> {
     let threaded = crate::blockorder::thread_empty_blocks(f, &|i| nocode::emits_no_code(a, i));
-    let f = threaded.as_ref().map_or(f, |t| &t.func);
     let read = count_reads(f);
     let foreign_reads = count_foreign_reads(f);
     let (offset, skipped, preloader, scale) = foldable_addresses(f, a, &read);
     let fp_hand = fp_handover(f, a, &read);
+    let f = threaded.as_ref().map_or(f, |t| &t.func);
     let ra = Ra { f, a, read, foreign_reads, offset, skipped, preloader, fp_hand, scale };
     // ROUND 72: one label counter per function (panic_rt.rs::SiteCounter).
     let mut site = crate::panic_rt::SiteCounter::new(&f.name);
