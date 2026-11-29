@@ -240,8 +240,10 @@ fn nargs(args: Gc[GcVec]) -> u64 {
 }
 
 fn thrown(r: Gc[Realm]) -> bool {
-    let c: *mut interp.Ctx = interp.ctx_of(r)
-    return (*c).comp != interp.C_NORMAL
+    unsafe {
+        let c: *mut interp.Ctx = interp.ctx_of(r)
+        return (*c).comp != interp.C_NORMAL
+    }
 }
 
 fn type_err(r: Gc[Realm], m: *mut u8, n: usize) -> AllocError!Gc[JsVal] {
@@ -252,51 +254,59 @@ fn type_err(r: Gc[Realm], m: *mut u8, n: usize) -> AllocError!Gc[JsVal] {
 // takes the dense storage, everything else goes through `length` and the
 // index properties.
 fn alen(r: Gc[Realm], o: Gc[JsVal]) -> AllocError!u64 {
-    let ob: Gc[JsObj] = val.as_obj(o)
-    if (ob as *mut u8 as u64) != 0 && ob.cls == val.CLS_ARRAY {
-        return ob.len
+    unsafe {
+        let ob: Gc[JsObj] = val.as_obj(o)
+        if (ob as *mut u8 as u64) != 0 && ob.cls == val.CLS_ARRAY {
+            return ob.len
+        }
+        let k: u64 = try val.key_for_name(r, lex.N_LENGTH)
+        let lv: Gc[JsVal] = try interp.get_prop(r, o, k)
+        return interp.to_length(r, lv)
     }
-    let k: u64 = try val.key_for_name(r, lex.N_LENGTH)
-    let lv: Gc[JsVal] = try interp.get_prop(r, o, k)
-    return interp.to_length(r, lv)
 }
 
 fn aget(r: Gc[Realm], o: Gc[JsVal], i: u64) -> AllocError!Gc[JsVal] {
-    let ob: Gc[JsObj] = val.as_obj(o)
-    // Above the dense storage the element lies in the property table.
-    if (ob as *mut u8 as u64) != 0 && ob.cls == val.CLS_ARRAY && i < ob.len && i < val.elems_len(ob) {
-        let e: Gc[JsVal] = val.elems_get(r, ob, i)
-        if val.is_gap(e) {
-            return val.realm_undefined(r)
+    unsafe {
+        let ob: Gc[JsObj] = val.as_obj(o)
+        // Above the dense storage the element lies in the property table.
+        if (ob as *mut u8 as u64) != 0 && ob.cls == val.CLS_ARRAY && i < ob.len && i < val.elems_len(ob) {
+            let e: Gc[JsVal] = val.elems_get(r, ob, i)
+            if val.is_gap(e) {
+                return val.realm_undefined(r)
+            }
+            return e
         }
-        return e
+        let k: u64 = try val.key_for_index(r, i)
+        return interp.get_prop(r, o, k)
     }
-    let k: u64 = try val.key_for_index(r, i)
-    return interp.get_prop(r, o, k)
 }
 
 fn ahas(r: Gc[Realm], o: Gc[JsVal], i: u64) -> AllocError!bool {
-    let ob: Gc[JsObj] = val.as_obj(o)
-    if (ob as *mut u8 as u64) != 0 && ob.cls == val.CLS_ARRAY && i < ob.len && i < val.elems_len(ob) {
-        return !val.is_gap(val.elems_get(r, ob, i))
+    unsafe {
+        let ob: Gc[JsObj] = val.as_obj(o)
+        if (ob as *mut u8 as u64) != 0 && ob.cls == val.CLS_ARRAY && i < ob.len && i < val.elems_len(ob) {
+            return !val.is_gap(val.elems_get(r, ob, i))
+        }
+        let k: u64 = try val.key_for_index(r, i)
+        return interp.has_prop(r, o, k)
     }
-    let k: u64 = try val.key_for_index(r, i)
-    return interp.has_prop(r, o, k)
 }
 
 fn aset(r: Gc[Realm], o: Gc[JsVal], i: u64, v: Gc[JsVal]) -> AllocError!bool {
-    let ob: Gc[JsObj] = val.as_obj(o)
-    // Above the dense limit the element does NOT vanish: it goes into the
-    // property table like every other key (round 66).
-    if (ob as *mut u8 as u64) != 0 && ob.cls == val.CLS_ARRAY && val.elems_dense_ok(i) {
-        let ok: bool = try val.elems_set(r, ob, i, v)
-        if i >= ob.len {
-            ob.len = i + 1
+    unsafe {
+        let ob: Gc[JsObj] = val.as_obj(o)
+        // Above the dense limit the element does NOT vanish: it goes into the
+        // property table like every other key (round 66).
+        if (ob as *mut u8 as u64) != 0 && ob.cls == val.CLS_ARRAY && val.elems_dense_ok(i) {
+            let ok: bool = try val.elems_set(r, ob, i, v)
+            if i >= ob.len {
+                ob.len = i + 1
+            }
+            return true
         }
-        return true
+        let k: u64 = try val.key_for_index(r, i)
+        return interp.set_prop(r, o, k, v, true)
     }
-    let k: u64 = try val.key_for_index(r, i)
-    return interp.set_prop(r, o, k, v, true)
 }
 
 fn new_array_from(r: Gc[Realm], items: Gc[GcVec]) -> AllocError!Gc[JsVal] {
@@ -314,79 +324,83 @@ fn new_array_from(r: Gc[Realm], items: Gc[GcVec]) -> AllocError!Gc[JsVal] {
 // The `this` of a String/Number/Boolean method: the primitive itself or the
 // boxed one.
 fn this_prim(r: Gc[Realm], this: Gc[JsVal], want: u64) -> Gc[JsVal] {
-    if val.val_tag(this) == want {
-        return this
-    }
-    let o: Gc[JsObj] = val.as_obj(this)
-    if (o as *mut u8 as u64) != 0 {
-        let p: Gc[JsVal] = o.prim
-        if val.val_tag(p) == want {
-            return p
+    unsafe {
+        if val.val_tag(this) == want {
+            return this
         }
+        let o: Gc[JsObj] = val.as_obj(this)
+        if (o as *mut u8 as u64) != 0 {
+            let p: Gc[JsVal] = o.prim
+            if val.val_tag(p) == want {
+                return p
+            }
+        }
+        return gc_null[JsVal]()
     }
-    return gc_null[JsVal]()
 }
 
 // ========================================================== The dispatcher
 
 fn native_dispatch(r: Gc[Realm], id: u64, this: Gc[JsVal], args: Gc[GcVec],
     nt: Gc[JsObj]) -> AllocError!Gc[JsVal] {
-    // Round 66 lives in lib/js/gen.fi and is reached through the same
-    // function value construction as this table itself.
-    // Round 74: the second table.
-    if id >= builtin2.B2_BASE && id < builtin2.B2_END {
-        return builtin2.dispatch2(r, id, this, args, nt)
+    unsafe {
+        // Round 66 lives in lib/js/gen.fi and is reached through the same
+        // function value construction as this table itself.
+        // Round 74: the second table.
+        if id >= builtin2.B2_BASE && id < builtin2.B2_END {
+            return builtin2.dispatch2(r, id, this, args, nt)
+        }
+        if id >= 30000 {
+            let c: *mut interp.Ctx = interp.ctx_of(r)
+            let h: fn(Gc[Realm], u64, Gc[JsVal], Gc[GcVec], Gc[JsObj]) -> AllocError!Gc[JsVal] = (*c).gen_native
+            return h(r, id, this, args, nt)
+        }
+        if id >= B_MATH_BASE && id < B_MATH_BASE + M_COUNT {
+            return math_fn(r, id - B_MATH_BASE, args)
+        }
+        if id >= B_ERROR_BASE && id < B_ERROR_BASE + 7 {
+            return error_ctor(r, id - B_ERROR_BASE, this, args, nt)
+        }
+        if id < 20 {
+            return global_fn(r, id, args)
+        }
+        if id < 50 {
+            return object_fn(r, id, this, args, nt)
+        }
+        if id < 60 {
+            return function_fn(r, id, this, args)
+        }
+        if id < 100 {
+            return array_fn(r, id, this, args, nt)
+        }
+        if id < 140 {
+            return string_fn(r, id, this, args, nt)
+        }
+        if id < 160 {
+            return number_fn(r, id, this, args, nt)
+        }
+        if id < 180 {
+            return boolean_fn(r, id, this, args, nt)
+        }
+        if id == B_JSON_STRINGIFY || id == B_JSON_PARSE {
+            return json_fn(r, id, args)
+        }
+        if id == B_EP_TOSTRING {
+            return error_to_string(r, this)
+        }
+        if id >= B_SYMBOL_CTOR && id < B_MAP_CTOR {
+            return symbol_fn(r, id, this, args, nt)
+        }
+        if id >= B_MAP_CTOR && id < B_CLASS_CTOR {
+            return collection_fn(r, id, this, args, nt)
+        }
+        if id == B_CLASS_CTOR {
+            // The implicit constructor of a class without one (15.7.14).
+            return val.realm_undefined(r)
+        }
+        var m: [u8; 24] = "native not implemented  "
+        return type_err(r, &m[0], 22)
     }
-    if id >= 30000 {
-        let c: *mut interp.Ctx = interp.ctx_of(r)
-        let h: fn(Gc[Realm], u64, Gc[JsVal], Gc[GcVec], Gc[JsObj]) -> AllocError!Gc[JsVal] = (*c).gen_native
-        return h(r, id, this, args, nt)
-    }
-    if id >= B_MATH_BASE && id < B_MATH_BASE + M_COUNT {
-        return math_fn(r, id - B_MATH_BASE, args)
-    }
-    if id >= B_ERROR_BASE && id < B_ERROR_BASE + 7 {
-        return error_ctor(r, id - B_ERROR_BASE, this, args, nt)
-    }
-    if id < 20 {
-        return global_fn(r, id, args)
-    }
-    if id < 50 {
-        return object_fn(r, id, this, args, nt)
-    }
-    if id < 60 {
-        return function_fn(r, id, this, args)
-    }
-    if id < 100 {
-        return array_fn(r, id, this, args, nt)
-    }
-    if id < 140 {
-        return string_fn(r, id, this, args, nt)
-    }
-    if id < 160 {
-        return number_fn(r, id, this, args, nt)
-    }
-    if id < 180 {
-        return boolean_fn(r, id, this, args, nt)
-    }
-    if id == B_JSON_STRINGIFY || id == B_JSON_PARSE {
-        return json_fn(r, id, args)
-    }
-    if id == B_EP_TOSTRING {
-        return error_to_string(r, this)
-    }
-    if id >= B_SYMBOL_CTOR && id < B_MAP_CTOR {
-        return symbol_fn(r, id, this, args, nt)
-    }
-    if id >= B_MAP_CTOR && id < B_CLASS_CTOR {
-        return collection_fn(r, id, this, args, nt)
-    }
-    if id == B_CLASS_CTOR {
-        // The implicit constructor of a class without one (15.7.14).
-        return val.realm_undefined(r)
-    }
-    var m: [u8; 24] = "native not implemented  "
-    return type_err(r, &m[0], 22)
 }
 
 fn global_fn(r: Gc[Realm], id: u64, args: Gc[GcVec]) -> AllocError!Gc[JsVal] {
@@ -775,395 +789,399 @@ fn math_fn(r: Gc[Realm], which: u64, args: Gc[GcVec]) -> AllocError!Gc[JsVal] {
 
 fn object_fn(r: Gc[Realm], id: u64, this: Gc[JsVal], args: Gc[GcVec],
     nt: Gc[JsObj]) -> AllocError!Gc[JsVal] {
-    if id == B_OBJECT_CTOR {
-        let v: Gc[JsVal] = arg(r, args, 0)
-        if val.is_nullish(v) {
-            let o: Gc[JsObj] = try val.obj_new(r)
+    unsafe {
+        if id == B_OBJECT_CTOR {
+            let v: Gc[JsVal] = arg(r, args, 0)
+            if val.is_nullish(v) {
+                let o: Gc[JsObj] = try val.obj_new(r)
+                let ov: Gc[JsVal] = o
+                return ov
+            }
+            let o: Gc[JsObj] = try interp.to_object(r, v)
             let ov: Gc[JsVal] = o
             return ov
         }
-        let o: Gc[JsObj] = try interp.to_object(r, v)
-        let ov: Gc[JsVal] = o
-        return ov
-    }
-    if id == B_OP_TOSTRING {
-        return object_to_string(r, this)
-    }
-    if id == B_OP_TOLOCALE {
-        return interp.call_method(r, this, lex.N_TOSTRING, try interp.args_new(r))
-    }
-    if id == B_OP_VALUEOF {
-        let o: Gc[JsObj] = try interp.to_object(r, this)
-        let ov: Gc[JsVal] = o
-        return ov
-    }
-    if id == B_OP_HASOWN {
-        let k: u64 = try interp.to_property_key(r, arg(r, args, 0))
-        if thrown(r) {
-            return val.realm_undefined(r)
+        if id == B_OP_TOSTRING {
+            return object_to_string(r, this)
         }
-        let o: Gc[JsObj] = try interp.to_object(r, this)
-        if thrown(r) {
-            return val.realm_undefined(r)
+        if id == B_OP_TOLOCALE {
+            return interp.call_method(r, this, lex.N_TOSTRING, try interp.args_new(r))
         }
-        if val.obj_has_own(o, k) {
-            return val.realm_bool(r, true)
-        }
-        if o.cls == val.CLS_ARRAY || o.cls == val.CLS_ARGUMENTS || o.cls == val.CLS_STRING {
-            let i: i64 = val.index_of_key(r, k)
-            if i >= 0 {
-                if o.cls == val.CLS_STRING {
-                    return val.realm_bool(r, (i as u64) < val.str_len(o.prim))
-                }
-                if (i as u64) < val.elems_len(o) {
-                    return val.realm_bool(r,
-                        !val.is_gap(val.elems_get(r, o, i as u64)))
-                }
-            }
-            if o.cls == val.CLS_ARRAY {
-                let lk: u64 = try val.key_for_name(r, lex.N_LENGTH)
-                if k == lk {
-                    return val.realm_bool(r, true)
-                }
-            }
-        }
-        return val.realm_bool(r, false)
-    }
-    if id == B_OP_ISPROTOOF {
-        let v: Gc[JsVal] = arg(r, args, 0)
-        if val.val_tag(v) != val.TAG_OBJ {
-            return val.realm_bool(r, false)
-        }
-        let me: Gc[JsObj] = try interp.to_object(r, this)
-        var o: Gc[JsObj] = val.obj_proto(val.as_obj(v))
-        while (o as *mut u8 as u64) != 0 {
-            if (o as *mut u8 as u64) == (me as *mut u8 as u64) {
-                return val.realm_bool(r, true)
-            }
-            o = val.obj_proto(o)
-        }
-        return val.realm_bool(r, false)
-    }
-    if id == B_OP_PROPENUM {
-        let k: u64 = try interp.to_property_key(r, arg(r, args, 0))
-        let o: Gc[JsObj] = try interp.to_object(r, this)
-        let p: Gc[Prop] = val.obj_get_own(o, k)
-        if (p as *mut u8 as u64) == 0 {
-            if o.cls == val.CLS_ARRAY {
-                let i: i64 = val.index_of_key(r, k)
-                if i >= 0 && (i as u64) < val.elems_len(o) {
-                    return val.realm_bool(r,
-                        !val.is_gap(val.elems_get(r, o, i as u64)))
-                }
-            }
-            return val.realm_bool(r, false)
-        }
-        return val.realm_bool(r, val.prop_attrs(p) & val.A_ENUMERABLE != 0)
-    }
-    if id == B_OBJ_KEYS || id == B_OBJ_VALUES || id == B_OBJ_ENTRIES {
-        let o: Gc[JsObj] = try interp.to_object(r, arg(r, args, 0))
-        if thrown(r) {
-            return val.realm_undefined(r)
-        }
-        let ov: Gc[JsVal] = o
-        let keys: Gc[GcVec] = try val.obj_own_string_keys(r, o)
-        let out: Gc[GcVec] = try interp.args_new(r)
-        var i: u64 = 0
-        while i < gcvec_length(keys) {
-            let k: u64 = gcvec_read_raw(keys, i)
-            var enumerable: bool = true
-            let p: Gc[Prop] = val.obj_get_own(o, k)
-            if (p as *mut u8 as u64) != 0 {
-                enumerable = val.prop_attrs(p) & val.A_ENUMERABLE != 0
-            }
-            if enumerable {
-                if id == B_OBJ_KEYS {
-                    let ok: bool = try gcvec_append[JsVal](out,
-                        val.key_name_str(r, k))
-                } else {
-                    let pv: Gc[JsVal] = try interp.get_prop(r, ov, k)
-                    if thrown(r) {
-                        return val.realm_undefined(r)
-                    }
-                    if id == B_OBJ_VALUES {
-                        let ok: bool = try gcvec_append[JsVal](out, pv)
-                    } else {
-                        let pair: Gc[JsObj] = try val.array_new(r)
-                        let ok1: bool = try val.elems_push(r, pair,
-                            val.key_name_str(r, k))
-                        let ok2: bool = try val.elems_push(r, pair, pv)
-                        pair.len = 2
-                        let pvv: Gc[JsVal] = pair
-                        let ok3: bool = try gcvec_append[JsVal](out, pvv)
-                    }
-                }
-            }
-            i = i + 1
-        }
-        return new_array_from(r, out)
-    }
-    if id == B_OBJ_GOPN {
-        let o: Gc[JsObj] = try interp.to_object(r, arg(r, args, 0))
-        let keys: Gc[GcVec] = try val.obj_own_string_keys(r, o)
-        let out: Gc[GcVec] = try interp.args_new(r)
-        var i: u64 = 0
-        while i < gcvec_length(keys) {
-            let ok: bool = try gcvec_append[JsVal](out,
-                val.key_name_str(r, gcvec_read_raw(keys, i)))
-            i = i + 1
-        }
-        if o.cls == val.CLS_ARRAY {
-            var ln: [u8; 6] = "length"
-            let lv: Gc[JsVal] = try val.str_from_ascii(r, &ln[0], 6)
-            let ok: bool = try gcvec_append[JsVal](out, lv)
-        }
-        return new_array_from(r, out)
-    }
-    if id == B_OBJ_GET_PROTO {
-        let o: Gc[JsObj] = try interp.to_object(r, arg(r, args, 0))
-        if thrown(r) {
-            return val.realm_undefined(r)
-        }
-        let p: Gc[JsObj] = val.obj_proto(o)
-        if (p as *mut u8 as u64) == 0 {
-            return val.realm_null(r)
-        }
-        let pv: Gc[JsVal] = p
-        return pv
-    }
-    if id == B_OBJ_SET_PROTO {
-        let v: Gc[JsVal] = arg(r, args, 0)
-        let pv: Gc[JsVal] = arg(r, args, 1)
-        let o: Gc[JsObj] = val.as_obj(v)
-        if (o as *mut u8 as u64) != 0 {
-            if val.is_null(pv) {
-                val.obj_set_proto(o, gc_null[JsObj]())
-            } else if val.val_tag(pv) == val.TAG_OBJ {
-                val.obj_set_proto(o, val.as_obj(pv))
-            }
-        }
-        return v
-    }
-    if id == B_OBJ_CREATE {
-        let pv: Gc[JsVal] = arg(r, args, 0)
-        if !val.is_null(pv) && val.val_tag(pv) != val.TAG_OBJ {
-            var m: [u8; 33] = "Object prototype may only be an o"
-            return type_err(r, &m[0], 33)
-        }
-        var proto: Gc[JsObj] = gc_null[JsObj]()
-        if val.val_tag(pv) == val.TAG_OBJ {
-            proto = val.as_obj(pv)
-        }
-        let o: Gc[JsObj] = try val.obj_new_proto(r, proto)
-        let ov: Gc[JsVal] = o
-        if val.val_tag(arg(r, args, 1)) == val.TAG_OBJ {
-            let ok: bool = try define_many(r, o, arg(r, args, 1))
-        }
-        return ov
-    }
-    if id == B_OBJ_DEFINE {
-        let ov: Gc[JsVal] = arg(r, args, 0)
-        if val.val_tag(ov) != val.TAG_OBJ {
-            var m: [u8; 32] = "Object.defineProperty on a non o"
-            return type_err(r, &m[0], 32)
-        }
-        let k: u64 = try interp.to_property_key(r, arg(r, args, 1))
-        if thrown(r) {
-            return val.realm_undefined(r)
-        }
-        let ok: bool = try apply_descriptor(r, val.as_obj(ov), k, arg(r, args, 2))
-        return ov
-    }
-    if id == B_OBJ_DEFINE_MANY {
-        let ov: Gc[JsVal] = arg(r, args, 0)
-        if val.val_tag(ov) != val.TAG_OBJ {
-            var m: [u8; 34] = "Object.defineProperties on a non o"
-            return type_err(r, &m[0], 34)
-        }
-        let ok: bool = try define_many(r, val.as_obj(ov), arg(r, args, 1))
-        return ov
-    }
-    if id == B_OBJ_GOPD {
-        let ov: Gc[JsVal] = arg(r, args, 0)
-        let o: Gc[JsObj] = try interp.to_object(r, ov)
-        if thrown(r) {
-            return val.realm_undefined(r)
-        }
-        let k: u64 = try interp.to_property_key(r, arg(r, args, 1))
-        let p: Gc[Prop] = val.obj_get_own(o, k)
-        if (p as *mut u8 as u64) == 0 {
-            return val.realm_undefined(r)
-        }
-        return describe(r, p)
-    }
-    if id == B_OBJ_ASSIGN {
-        let target: Gc[JsObj] = try interp.to_object(r, arg(r, args, 0))
-        if thrown(r) {
-            return val.realm_undefined(r)
-        }
-        let tv: Gc[JsVal] = target
-        var i: u64 = 1
-        while i < nargs(args) {
-            let sv: Gc[JsVal] = arg(r, args, i)
-            if !val.is_nullish(sv) {
-                let src: Gc[JsObj] = try interp.to_object(r, sv)
-                let keys: Gc[GcVec] = try val.obj_own_string_keys(r, src)
-                var j: u64 = 0
-                while j < gcvec_length(keys) {
-                    let k: u64 = gcvec_read_raw(keys, j)
-                    var enumerable: bool = true
-                    let p: Gc[Prop] = val.obj_get_own(src, k)
-                    if (p as *mut u8 as u64) != 0 {
-                        enumerable = val.prop_attrs(p) & val.A_ENUMERABLE != 0
-                    }
-                    if enumerable {
-                        let pv: Gc[JsVal] = try interp.get_prop(r, sv, k)
-                        if thrown(r) {
-                            return val.realm_undefined(r)
-                        }
-                        let ok: bool = try interp.set_prop(r, tv, k, pv, true)
-                        if thrown(r) {
-                            return val.realm_undefined(r)
-                        }
-                    }
-                    j = j + 1
-                }
-            }
-            i = i + 1
-        }
-        return tv
-    }
-    if id == B_OBJ_FREEZE || id == B_OBJ_SEAL || id == B_OBJ_PREVENT {
-        let ov: Gc[JsVal] = arg(r, args, 0)
-        let o: Gc[JsObj] = val.as_obj(ov)
-        if (o as *mut u8 as u64) == 0 {
+        if id == B_OP_VALUEOF {
+            let o: Gc[JsObj] = try interp.to_object(r, this)
+            let ov: Gc[JsVal] = o
             return ov
         }
-        o.flags = o.flags & (0xFFFFFFFFFFFFFFFF - val.F_EXTENSIBLE)
-        if id != B_OBJ_PREVENT {
+        if id == B_OP_HASOWN {
+            let k: u64 = try interp.to_property_key(r, arg(r, args, 0))
+            if thrown(r) {
+                return val.realm_undefined(r)
+            }
+            let o: Gc[JsObj] = try interp.to_object(r, this)
+            if thrown(r) {
+                return val.realm_undefined(r)
+            }
+            if val.obj_has_own(o, k) {
+                return val.realm_bool(r, true)
+            }
+            if o.cls == val.CLS_ARRAY || o.cls == val.CLS_ARGUMENTS || o.cls == val.CLS_STRING {
+                let i: i64 = val.index_of_key(r, k)
+                if i >= 0 {
+                    if o.cls == val.CLS_STRING {
+                        return val.realm_bool(r, (i as u64) < val.str_len(o.prim))
+                    }
+                    if (i as u64) < val.elems_len(o) {
+                        return val.realm_bool(r,
+                            !val.is_gap(val.elems_get(r, o, i as u64)))
+                    }
+                }
+                if o.cls == val.CLS_ARRAY {
+                    let lk: u64 = try val.key_for_name(r, lex.N_LENGTH)
+                    if k == lk {
+                        return val.realm_bool(r, true)
+                    }
+                }
+            }
+            return val.realm_bool(r, false)
+        }
+        if id == B_OP_ISPROTOOF {
+            let v: Gc[JsVal] = arg(r, args, 0)
+            if val.val_tag(v) != val.TAG_OBJ {
+                return val.realm_bool(r, false)
+            }
+            let me: Gc[JsObj] = try interp.to_object(r, this)
+            var o: Gc[JsObj] = val.obj_proto(val.as_obj(v))
+            while (o as *mut u8 as u64) != 0 {
+                if (o as *mut u8 as u64) == (me as *mut u8 as u64) {
+                    return val.realm_bool(r, true)
+                }
+                o = val.obj_proto(o)
+            }
+            return val.realm_bool(r, false)
+        }
+        if id == B_OP_PROPENUM {
+            let k: u64 = try interp.to_property_key(r, arg(r, args, 0))
+            let o: Gc[JsObj] = try interp.to_object(r, this)
+            let p: Gc[Prop] = val.obj_get_own(o, k)
+            if (p as *mut u8 as u64) == 0 {
+                if o.cls == val.CLS_ARRAY {
+                    let i: i64 = val.index_of_key(r, k)
+                    if i >= 0 && (i as u64) < val.elems_len(o) {
+                        return val.realm_bool(r,
+                            !val.is_gap(val.elems_get(r, o, i as u64)))
+                    }
+                }
+                return val.realm_bool(r, false)
+            }
+            return val.realm_bool(r, val.prop_attrs(p) & val.A_ENUMERABLE != 0)
+        }
+        if id == B_OBJ_KEYS || id == B_OBJ_VALUES || id == B_OBJ_ENTRIES {
+            let o: Gc[JsObj] = try interp.to_object(r, arg(r, args, 0))
+            if thrown(r) {
+                return val.realm_undefined(r)
+            }
+            let ov: Gc[JsVal] = o
+            let keys: Gc[GcVec] = try val.obj_own_string_keys(r, o)
+            let out: Gc[GcVec] = try interp.args_new(r)
+            var i: u64 = 0
+            while i < gcvec_length(keys) {
+                let k: u64 = gcvec_read_raw(keys, i)
+                var enumerable: bool = true
+                let p: Gc[Prop] = val.obj_get_own(o, k)
+                if (p as *mut u8 as u64) != 0 {
+                    enumerable = val.prop_attrs(p) & val.A_ENUMERABLE != 0
+                }
+                if enumerable {
+                    if id == B_OBJ_KEYS {
+                        let ok: bool = try gcvec_append[JsVal](out,
+                            val.key_name_str(r, k))
+                    } else {
+                        let pv: Gc[JsVal] = try interp.get_prop(r, ov, k)
+                        if thrown(r) {
+                            return val.realm_undefined(r)
+                        }
+                        if id == B_OBJ_VALUES {
+                            let ok: bool = try gcvec_append[JsVal](out, pv)
+                        } else {
+                            let pair: Gc[JsObj] = try val.array_new(r)
+                            let ok1: bool = try val.elems_push(r, pair,
+                                val.key_name_str(r, k))
+                            let ok2: bool = try val.elems_push(r, pair, pv)
+                            pair.len = 2
+                            let pvv: Gc[JsVal] = pair
+                            let ok3: bool = try gcvec_append[JsVal](out, pvv)
+                        }
+                    }
+                }
+                i = i + 1
+            }
+            return new_array_from(r, out)
+        }
+        if id == B_OBJ_GOPN {
+            let o: Gc[JsObj] = try interp.to_object(r, arg(r, args, 0))
+            let keys: Gc[GcVec] = try val.obj_own_string_keys(r, o)
+            let out: Gc[GcVec] = try interp.args_new(r)
+            var i: u64 = 0
+            while i < gcvec_length(keys) {
+                let ok: bool = try gcvec_append[JsVal](out,
+                    val.key_name_str(r, gcvec_read_raw(keys, i)))
+                i = i + 1
+            }
+            if o.cls == val.CLS_ARRAY {
+                var ln: [u8; 6] = "length"
+                let lv: Gc[JsVal] = try val.str_from_ascii(r, &ln[0], 6)
+                let ok: bool = try gcvec_append[JsVal](out, lv)
+            }
+            return new_array_from(r, out)
+        }
+        if id == B_OBJ_GET_PROTO {
+            let o: Gc[JsObj] = try interp.to_object(r, arg(r, args, 0))
+            if thrown(r) {
+                return val.realm_undefined(r)
+            }
+            let p: Gc[JsObj] = val.obj_proto(o)
+            if (p as *mut u8 as u64) == 0 {
+                return val.realm_null(r)
+            }
+            let pv: Gc[JsVal] = p
+            return pv
+        }
+        if id == B_OBJ_SET_PROTO {
+            let v: Gc[JsVal] = arg(r, args, 0)
+            let pv: Gc[JsVal] = arg(r, args, 1)
+            let o: Gc[JsObj] = val.as_obj(v)
+            if (o as *mut u8 as u64) != 0 {
+                if val.is_null(pv) {
+                    val.obj_set_proto(o, gc_null[JsObj]())
+                } else if val.val_tag(pv) == val.TAG_OBJ {
+                    val.obj_set_proto(o, val.as_obj(pv))
+                }
+            }
+            return v
+        }
+        if id == B_OBJ_CREATE {
+            let pv: Gc[JsVal] = arg(r, args, 0)
+            if !val.is_null(pv) && val.val_tag(pv) != val.TAG_OBJ {
+                var m: [u8; 33] = "Object prototype may only be an o"
+                return type_err(r, &m[0], 33)
+            }
+            var proto: Gc[JsObj] = gc_null[JsObj]()
+            if val.val_tag(pv) == val.TAG_OBJ {
+                proto = val.as_obj(pv)
+            }
+            let o: Gc[JsObj] = try val.obj_new_proto(r, proto)
+            let ov: Gc[JsVal] = o
+            if val.val_tag(arg(r, args, 1)) == val.TAG_OBJ {
+                let ok: bool = try define_many(r, o, arg(r, args, 1))
+            }
+            return ov
+        }
+        if id == B_OBJ_DEFINE {
+            let ov: Gc[JsVal] = arg(r, args, 0)
+            if val.val_tag(ov) != val.TAG_OBJ {
+                var m: [u8; 32] = "Object.defineProperty on a non o"
+                return type_err(r, &m[0], 32)
+            }
+            let k: u64 = try interp.to_property_key(r, arg(r, args, 1))
+            if thrown(r) {
+                return val.realm_undefined(r)
+            }
+            let ok: bool = try apply_descriptor(r, val.as_obj(ov), k, arg(r, args, 2))
+            return ov
+        }
+        if id == B_OBJ_DEFINE_MANY {
+            let ov: Gc[JsVal] = arg(r, args, 0)
+            if val.val_tag(ov) != val.TAG_OBJ {
+                var m: [u8; 34] = "Object.defineProperties on a non o"
+                return type_err(r, &m[0], 34)
+            }
+            let ok: bool = try define_many(r, val.as_obj(ov), arg(r, args, 1))
+            return ov
+        }
+        if id == B_OBJ_GOPD {
+            let ov: Gc[JsVal] = arg(r, args, 0)
+            let o: Gc[JsObj] = try interp.to_object(r, ov)
+            if thrown(r) {
+                return val.realm_undefined(r)
+            }
+            let k: u64 = try interp.to_property_key(r, arg(r, args, 1))
+            let p: Gc[Prop] = val.obj_get_own(o, k)
+            if (p as *mut u8 as u64) == 0 {
+                return val.realm_undefined(r)
+            }
+            return describe(r, p)
+        }
+        if id == B_OBJ_ASSIGN {
+            let target: Gc[JsObj] = try interp.to_object(r, arg(r, args, 0))
+            if thrown(r) {
+                return val.realm_undefined(r)
+            }
+            let tv: Gc[JsVal] = target
+            var i: u64 = 1
+            while i < nargs(args) {
+                let sv: Gc[JsVal] = arg(r, args, i)
+                if !val.is_nullish(sv) {
+                    let src: Gc[JsObj] = try interp.to_object(r, sv)
+                    let keys: Gc[GcVec] = try val.obj_own_string_keys(r, src)
+                    var j: u64 = 0
+                    while j < gcvec_length(keys) {
+                        let k: u64 = gcvec_read_raw(keys, j)
+                        var enumerable: bool = true
+                        let p: Gc[Prop] = val.obj_get_own(src, k)
+                        if (p as *mut u8 as u64) != 0 {
+                            enumerable = val.prop_attrs(p) & val.A_ENUMERABLE != 0
+                        }
+                        if enumerable {
+                            let pv: Gc[JsVal] = try interp.get_prop(r, sv, k)
+                            if thrown(r) {
+                                return val.realm_undefined(r)
+                            }
+                            let ok: bool = try interp.set_prop(r, tv, k, pv, true)
+                            if thrown(r) {
+                                return val.realm_undefined(r)
+                            }
+                        }
+                        j = j + 1
+                    }
+                }
+                i = i + 1
+            }
+            return tv
+        }
+        if id == B_OBJ_FREEZE || id == B_OBJ_SEAL || id == B_OBJ_PREVENT {
+            let ov: Gc[JsVal] = arg(r, args, 0)
+            let o: Gc[JsObj] = val.as_obj(ov)
+            if (o as *mut u8 as u64) == 0 {
+                return ov
+            }
+            o.flags = o.flags & (0xFFFFFFFFFFFFFFFF - val.F_EXTENSIBLE)
+            if id != B_OBJ_PREVENT {
+                var i: u64 = 0
+                while i < val.obj_key_count(o) {
+                    let p: Gc[Prop] = val.obj_get_own(o, val.obj_key_at(o, i))
+                    if (p as *mut u8 as u64) != 0 {
+                        var a: u64 = val.prop_attrs(p)
+                        a = a & (0xFFFFFFFFFFFFFFFF - val.A_CONFIGURABLE)
+                        if id == B_OBJ_FREEZE && a & val.A_ACCESSOR == 0 {
+                            a = a & (0xFFFFFFFFFFFFFFFF - val.A_WRITABLE)
+                        }
+                        val.prop_set_attrs(p, a)
+                    }
+                    i = i + 1
+                }
+            }
+            return ov
+        }
+        if id == B_OBJ_IS_FROZEN || id == B_OBJ_IS_SEALED {
+            let o: Gc[JsObj] = val.as_obj(arg(r, args, 0))
+            if (o as *mut u8 as u64) == 0 {
+                return val.realm_bool(r, true)
+            }
+            if o.flags & val.F_EXTENSIBLE != 0 {
+                return val.realm_bool(r, false)
+            }
             var i: u64 = 0
             while i < val.obj_key_count(o) {
                 let p: Gc[Prop] = val.obj_get_own(o, val.obj_key_at(o, i))
                 if (p as *mut u8 as u64) != 0 {
-                    var a: u64 = val.prop_attrs(p)
-                    a = a & (0xFFFFFFFFFFFFFFFF - val.A_CONFIGURABLE)
-                    if id == B_OBJ_FREEZE && a & val.A_ACCESSOR == 0 {
-                        a = a & (0xFFFFFFFFFFFFFFFF - val.A_WRITABLE)
+                    let a: u64 = val.prop_attrs(p)
+                    if a & val.A_CONFIGURABLE != 0 {
+                        return val.realm_bool(r, false)
                     }
-                    val.prop_set_attrs(p, a)
+                    if id == B_OBJ_IS_FROZEN && a & val.A_ACCESSOR == 0 && a & val.A_WRITABLE != 0 {
+                        return val.realm_bool(r, false)
+                    }
                 }
                 i = i + 1
             }
-        }
-        return ov
-    }
-    if id == B_OBJ_IS_FROZEN || id == B_OBJ_IS_SEALED {
-        let o: Gc[JsObj] = val.as_obj(arg(r, args, 0))
-        if (o as *mut u8 as u64) == 0 {
             return val.realm_bool(r, true)
         }
-        if o.flags & val.F_EXTENSIBLE != 0 {
-            return val.realm_bool(r, false)
-        }
-        var i: u64 = 0
-        while i < val.obj_key_count(o) {
-            let p: Gc[Prop] = val.obj_get_own(o, val.obj_key_at(o, i))
-            if (p as *mut u8 as u64) != 0 {
-                let a: u64 = val.prop_attrs(p)
-                if a & val.A_CONFIGURABLE != 0 {
-                    return val.realm_bool(r, false)
-                }
-                if id == B_OBJ_IS_FROZEN && a & val.A_ACCESSOR == 0 && a & val.A_WRITABLE != 0 {
-                    return val.realm_bool(r, false)
-                }
+        if id == B_OBJ_IS_EXT {
+            let o: Gc[JsObj] = val.as_obj(arg(r, args, 0))
+            if (o as *mut u8 as u64) == 0 {
+                return val.realm_bool(r, false)
             }
-            i = i + 1
+            return val.realm_bool(r, o.flags & val.F_EXTENSIBLE != 0)
         }
-        return val.realm_bool(r, true)
-    }
-    if id == B_OBJ_IS_EXT {
-        let o: Gc[JsObj] = val.as_obj(arg(r, args, 0))
-        if (o as *mut u8 as u64) == 0 {
-            return val.realm_bool(r, false)
+        if id == B_OBJ_IS {
+            return val.realm_bool(r,
+                interp.same_value(r, arg(r, args, 0), arg(r, args, 1)))
         }
-        return val.realm_bool(r, o.flags & val.F_EXTENSIBLE != 0)
+        return val.realm_undefined(r)
     }
-    if id == B_OBJ_IS {
-        return val.realm_bool(r,
-            interp.same_value(r, arg(r, args, 0), arg(r, args, 1)))
-    }
-    return val.realm_undefined(r)
 }
 
 fn object_to_string(r: Gc[Realm], this: Gc[JsVal]) -> AllocError!Gc[JsVal] {
-    let t: u64 = val.val_tag(this)
-    if t == val.TAG_UNDEF {
-        var m: [u8; 18] = "[object Undefined]"
-        return val.str_from_ascii(r, &m[0], 18)
-    }
-    if t == val.TAG_NULL {
-        var m: [u8; 13] = "[object Null]"
-        return val.str_from_ascii(r, &m[0], 13)
-    }
-    let o: Gc[JsObj] = try interp.to_object(r, this)
-    var tag: [u8; 6] = "Object"
-    let n: usize = 6
-    // Round 74: `Symbol.toStringTag` wins over the built in name (20.1.3.6
-    // step 15), and it is only taken when it really is a text.
-    let wk: Gc[JsVal] = val.realm_well_known(r, val.WELL_KNOWN_TOSTRINGTAG)
-    if (wk as *mut u8 as u64) != 0 {
-        let ov: Gc[JsVal] = o
-        let tv: Gc[JsVal] = try interp.get_prop(r, ov, val.key_for_symbol(wk))
-        if thrown(r) {
-            return val.str_empty(r)
+    unsafe {
+        let t: u64 = val.val_tag(this)
+        if t == val.TAG_UNDEF {
+            var m: [u8; 18] = "[object Undefined]"
+            return val.str_from_ascii(r, &m[0], 18)
         }
-        if val.val_tag(tv) == val.TAG_STR {
-            let head: Gc[JsVal] = try val.str_from_ascii(r, &tag[0], 0)
-            var pre: [u8; 8] = "[object "
-            var post: [u8; 1] = "]"
-            let a: Gc[JsVal] = try val.str_from_ascii(r, &pre[0], 8)
-            let b: Gc[JsVal] = try val.str_concat(r, a, tv)
-            let c: Gc[JsVal] = try val.str_from_ascii(r, &post[0], 1)
-            return val.str_concat(r, b, c)
+        if t == val.TAG_NULL {
+            var m: [u8; 13] = "[object Null]"
+            return val.str_from_ascii(r, &m[0], 13)
         }
+        let o: Gc[JsObj] = try interp.to_object(r, this)
+        var tag: [u8; 6] = "Object"
+        let n: usize = 6
+        // Round 74: `Symbol.toStringTag` wins over the built in name (20.1.3.6
+        // step 15), and it is only taken when it really is a text.
+        let wk: Gc[JsVal] = val.realm_well_known(r, val.WELL_KNOWN_TOSTRINGTAG)
+        if (wk as *mut u8 as u64) != 0 {
+            let ov: Gc[JsVal] = o
+            let tv: Gc[JsVal] = try interp.get_prop(r, ov, val.key_for_symbol(wk))
+            if thrown(r) {
+                return val.str_empty(r)
+            }
+            if val.val_tag(tv) == val.TAG_STR {
+                let head: Gc[JsVal] = try val.str_from_ascii(r, &tag[0], 0)
+                var pre: [u8; 8] = "[object "
+                var post: [u8; 1] = "]"
+                let a: Gc[JsVal] = try val.str_from_ascii(r, &pre[0], 8)
+                let b: Gc[JsVal] = try val.str_concat(r, a, tv)
+                let c: Gc[JsVal] = try val.str_from_ascii(r, &post[0], 1)
+                return val.str_concat(r, b, c)
+            }
+        }
+        if o.cls == val.CLS_ARRAY {
+            var t2: [u8; 5] = "Array"
+            return wrap_tag(r, &t2[0], 5)
+        }
+        if o.cls == val.CLS_FUNCTION || o.cls == val.CLS_NATIVE || o.cls == val.CLS_BOUND {
+            var t3: [u8; 8] = "Function"
+            return wrap_tag(r, &t3[0], 8)
+        }
+        if o.cls == val.CLS_ERROR {
+            var t4: [u8; 5] = "Error"
+            return wrap_tag(r, &t4[0], 5)
+        }
+        if o.cls == val.CLS_STRING {
+            var t5: [u8; 6] = "String"
+            return wrap_tag(r, &t5[0], 6)
+        }
+        if o.cls == val.CLS_NUMBER {
+            var t6: [u8; 6] = "Number"
+            return wrap_tag(r, &t6[0], 6)
+        }
+        if o.cls == val.CLS_BOOLEAN {
+            var t7: [u8; 7] = "Boolean"
+            return wrap_tag(r, &t7[0], 7)
+        }
+        if o.cls == val.CLS_ARGUMENTS {
+            var t8: [u8; 9] = "Arguments"
+            return wrap_tag(r, &t8[0], 9)
+        }
+        if o.cls == val.CLS_DATE {
+            var t9: [u8; 4] = "Date"
+            return wrap_tag(r, &t9[0], 4)
+        }
+        if o.cls == val.CLS_REGEXP {
+            var t10: [u8; 6] = "RegExp"
+            return wrap_tag(r, &t10[0], 6)
+        }
+        return wrap_tag(r, &tag[0], n)
     }
-    if o.cls == val.CLS_ARRAY {
-        var t2: [u8; 5] = "Array"
-        return wrap_tag(r, &t2[0], 5)
-    }
-    if o.cls == val.CLS_FUNCTION || o.cls == val.CLS_NATIVE || o.cls == val.CLS_BOUND {
-        var t3: [u8; 8] = "Function"
-        return wrap_tag(r, &t3[0], 8)
-    }
-    if o.cls == val.CLS_ERROR {
-        var t4: [u8; 5] = "Error"
-        return wrap_tag(r, &t4[0], 5)
-    }
-    if o.cls == val.CLS_STRING {
-        var t5: [u8; 6] = "String"
-        return wrap_tag(r, &t5[0], 6)
-    }
-    if o.cls == val.CLS_NUMBER {
-        var t6: [u8; 6] = "Number"
-        return wrap_tag(r, &t6[0], 6)
-    }
-    if o.cls == val.CLS_BOOLEAN {
-        var t7: [u8; 7] = "Boolean"
-        return wrap_tag(r, &t7[0], 7)
-    }
-    if o.cls == val.CLS_ARGUMENTS {
-        var t8: [u8; 9] = "Arguments"
-        return wrap_tag(r, &t8[0], 9)
-    }
-    if o.cls == val.CLS_DATE {
-        var t9: [u8; 4] = "Date"
-        return wrap_tag(r, &t9[0], 4)
-    }
-    if o.cls == val.CLS_REGEXP {
-        var t10: [u8; 6] = "RegExp"
-        return wrap_tag(r, &t10[0], 6)
-    }
-    return wrap_tag(r, &tag[0], n)
 }
 
 fn wrap_tag(r: Gc[Realm], p: *mut u8, n: usize) -> AllocError!Gc[JsVal] {
@@ -1343,40 +1361,42 @@ fn function_fn(r: Gc[Realm], id: u64, this: Gc[JsVal],
 
 fn error_ctor(r: Gc[Realm], which: u64, this: Gc[JsVal], args: Gc[GcVec],
     nt: Gc[JsObj]) -> AllocError!Gc[JsVal] {
-    var proto: u64 = val.PROTO_ERROR
-    if which == 1 { proto = val.PROTO_TYPE_ERROR }
-    if which == 2 { proto = val.PROTO_RANGE_ERROR }
-    if which == 3 { proto = val.PROTO_SYNTAX_ERROR }
-    if which == 4 { proto = val.PROTO_REFERENCE_ERROR }
-    if which == 5 { proto = val.PROTO_EVAL_ERROR }
-    if which == 6 { proto = val.PROTO_URI_ERROR }
-    var use: Gc[JsObj] = val.realm_proto(r, proto)
-    if (nt as *mut u8 as u64) != 0 {
-        let pk: u64 = try val.key_for_name(r, lex.N_PROTOTYPE)
-        let pv: Gc[JsVal] = try interp.get_prop(r, nt, pk)
-        if val.val_tag(pv) == val.TAG_OBJ {
-            use = val.as_obj(pv)
+    unsafe {
+        var proto: u64 = val.PROTO_ERROR
+        if which == 1 { proto = val.PROTO_TYPE_ERROR }
+        if which == 2 { proto = val.PROTO_RANGE_ERROR }
+        if which == 3 { proto = val.PROTO_SYNTAX_ERROR }
+        if which == 4 { proto = val.PROTO_REFERENCE_ERROR }
+        if which == 5 { proto = val.PROTO_EVAL_ERROR }
+        if which == 6 { proto = val.PROTO_URI_ERROR }
+        var use: Gc[JsObj] = val.realm_proto(r, proto)
+        if (nt as *mut u8 as u64) != 0 {
+            let pk: u64 = try val.key_for_name(r, lex.N_PROTOTYPE)
+            let pv: Gc[JsVal] = try interp.get_prop(r, nt, pk)
+            if val.val_tag(pv) == val.TAG_OBJ {
+                use = val.as_obj(pv)
+            }
         }
-    }
-    let o: Gc[JsObj] = try val.obj_new_proto(r, use)
-    o.cls = val.CLS_ERROR
-    let mv: Gc[JsVal] = arg(r, args, 0)
-    if !val.is_undefined(mv) {
-        let s: Gc[JsVal] = try interp.to_string(r, mv)
+        let o: Gc[JsObj] = try val.obj_new_proto(r, use)
+        o.cls = val.CLS_ERROR
+        let mv: Gc[JsVal] = arg(r, args, 0)
+        if !val.is_undefined(mv) {
+            let s: Gc[JsVal] = try interp.to_string(r, mv)
+            if thrown(r) {
+                return val.realm_undefined(r)
+            }
+            let k: u64 = try val.key_for_name(r, lex.N_MESSAGE)
+            let ok: bool = try interp.define_value(r, o, k, s,
+                val.A_WRITABLE | val.A_CONFIGURABLE)
+        }
+        // Round 74: the `cause` option of ES2022 (20.5.8.1).
+        let okc: bool = try builtin2.install_cause(r, o, arg(r, args, 1))
         if thrown(r) {
             return val.realm_undefined(r)
         }
-        let k: u64 = try val.key_for_name(r, lex.N_MESSAGE)
-        let ok: bool = try interp.define_value(r, o, k, s,
-            val.A_WRITABLE | val.A_CONFIGURABLE)
+        let ov: Gc[JsVal] = o
+        return ov
     }
-    // Round 74: the `cause` option of ES2022 (20.5.8.1).
-    let okc: bool = try builtin2.install_cause(r, o, arg(r, args, 1))
-    if thrown(r) {
-        return val.realm_undefined(r)
-    }
-    let ov: Gc[JsVal] = o
-    return ov
 }
 
 fn error_to_string(r: Gc[Realm], this: Gc[JsVal]) -> AllocError!Gc[JsVal] {
@@ -1415,465 +1435,469 @@ fn error_to_string(r: Gc[Realm], this: Gc[JsVal]) -> AllocError!Gc[JsVal] {
 
 fn symbol_fn(r: Gc[Realm], id: u64, this: Gc[JsVal], args: Gc[GcVec],
     nt: Gc[JsObj]) -> AllocError!Gc[JsVal] {
-    if id == B_SYMBOL_CTOR {
-        if (nt as *mut u8 as u64) != 0 {
-            var m: [u8; 30] = "Symbol is not a constructor   "
-            return type_err(r, &m[0], 27)
+    unsafe {
+        if id == B_SYMBOL_CTOR {
+            if (nt as *mut u8 as u64) != 0 {
+                var m: [u8; 30] = "Symbol is not a constructor   "
+                return type_err(r, &m[0], 27)
+            }
+            var d: Gc[JsVal] = val.realm_undefined(r)
+            if !val.is_undefined(arg(r, args, 0)) {
+                d = try interp.to_string(r, arg(r, args, 0))
+            }
+            return val.sym_new(r, d)
         }
-        var d: Gc[JsVal] = val.realm_undefined(r)
-        if !val.is_undefined(arg(r, args, 0)) {
-            d = try interp.to_string(r, arg(r, args, 0))
+        let s: Gc[JsVal] = this_prim(r, this, val.TAG_SYM)
+        if (s as *mut u8 as u64) == 0 {
+            var m: [u8; 27] = "not a Symbol               "
+            return type_err(r, &m[0], 12)
         }
-        return val.sym_new(r, d)
+        if id == B_SYP_VALUEOF {
+            return s
+        }
+        var head: [u8; 7] = "Symbol("
+        var tail: [u8; 1] = ")"
+        let h: Gc[JsVal] = try val.str_from_ascii(r, &head[0], 7)
+        let t: Gc[JsVal] = try val.str_from_ascii(r, &tail[0], 1)
+        var d: Gc[JsVal] = val.sym_desc(s)
+        if val.val_tag(d) != val.TAG_STR {
+            d = val.str_empty(r)
+        }
+        let a: Gc[JsVal] = try val.str_concat(r, h, d)
+        return val.str_concat(r, a, t)
     }
-    let s: Gc[JsVal] = this_prim(r, this, val.TAG_SYM)
-    if (s as *mut u8 as u64) == 0 {
-        var m: [u8; 27] = "not a Symbol               "
-        return type_err(r, &m[0], 12)
-    }
-    if id == B_SYP_VALUEOF {
-        return s
-    }
-    var head: [u8; 7] = "Symbol("
-    var tail: [u8; 1] = ")"
-    let h: Gc[JsVal] = try val.str_from_ascii(r, &head[0], 7)
-    let t: Gc[JsVal] = try val.str_from_ascii(r, &tail[0], 1)
-    var d: Gc[JsVal] = val.sym_desc(s)
-    if val.val_tag(d) != val.TAG_STR {
-        d = val.str_empty(r)
-    }
-    let a: Gc[JsVal] = try val.str_concat(r, h, d)
-    return val.str_concat(r, a, t)
 }
 
 // ---------------------------------------------------------------- Array
 
 fn array_fn(r: Gc[Realm], id: u64, this: Gc[JsVal], args: Gc[GcVec],
     nt: Gc[JsObj]) -> AllocError!Gc[JsVal] {
-    if id == B_ARRAY_CTOR {
-        let a: Gc[JsObj] = try val.array_new(r)
-        if nargs(args) == 1 && val.val_tag(arg(r, args, 0)) == val.TAG_NUM {
-            let x: f64 = val.num_value(arg(r, args, 0))
-            let n: u64 = x as u64
-            if (n as f64) != x || x < 0.0 || x > 4294967295.0 {
-                var m: [u8; 20] = "Invalid array length"
-                return interp.throw_error(r, interp.ERR_RANGE, &m[0], 20)
+    unsafe {
+        if id == B_ARRAY_CTOR {
+            let a: Gc[JsObj] = try val.array_new(r)
+            if nargs(args) == 1 && val.val_tag(arg(r, args, 0)) == val.TAG_NUM {
+                let x: f64 = val.num_value(arg(r, args, 0))
+                let n: u64 = x as u64
+                if (n as f64) != x || x < 0.0 || x > 4294967295.0 {
+                    var m: [u8; 20] = "Invalid array length"
+                    return interp.throw_error(r, interp.ERR_RANGE, &m[0], 20)
+                }
+                let ok: bool = try val.array_set_length(r, a, n)
+            } else {
+                var i: u64 = 0
+                while i < nargs(args) {
+                    let ok: bool = try val.elems_push(r, a, arg(r, args, i))
+                    a.len = a.len + 1
+                    i = i + 1
+                }
             }
-            let ok: bool = try val.array_set_length(r, a, n)
-        } else {
-            var i: u64 = 0
-            while i < nargs(args) {
-                let ok: bool = try val.elems_push(r, a, arg(r, args, i))
-                a.len = a.len + 1
-                i = i + 1
-            }
+            let av: Gc[JsVal] = a
+            return av
         }
-        let av: Gc[JsVal] = a
-        return av
-    }
-    if id == B_ARR_ISARRAY {
-        return val.realm_bool(r, interp.is_array(arg(r, args, 0)))
-    }
-    if id == B_ARR_OF {
-        return new_array_from(r, args)
-    }
-    if id == B_ARR_FROM {
-        let src: Gc[JsVal] = arg(r, args, 0)
-        let f: Gc[JsVal] = arg(r, args, 1)
-        var items: Gc[GcVec] = gc_null[GcVec]()
-        let o: Gc[JsObj] = val.as_obj(src)
-        if val.val_tag(src) == val.TAG_STR || ((o as *mut u8 as u64) != 0 && o.cls == val.CLS_ARRAY) {
-            items = try interp.iterate_values(r, src)
-        } else {
-            items = try interp.args_new(r)
-            let n: u64 = try alen(r, src)
-            var i: u64 = 0
-            while i < n {
-                let e: Gc[JsVal] = try aget(r, src, i)
-                let ok: bool = try gcvec_append[JsVal](items, e)
-                i = i + 1
-            }
+        if id == B_ARR_ISARRAY {
+            return val.realm_bool(r, interp.is_array(arg(r, args, 0)))
         }
+        if id == B_ARR_OF {
+            return new_array_from(r, args)
+        }
+        if id == B_ARR_FROM {
+            let src: Gc[JsVal] = arg(r, args, 0)
+            let f: Gc[JsVal] = arg(r, args, 1)
+            var items: Gc[GcVec] = gc_null[GcVec]()
+            let o: Gc[JsObj] = val.as_obj(src)
+            if val.val_tag(src) == val.TAG_STR || ((o as *mut u8 as u64) != 0 && o.cls == val.CLS_ARRAY) {
+                items = try interp.iterate_values(r, src)
+            } else {
+                items = try interp.args_new(r)
+                let n: u64 = try alen(r, src)
+                var i: u64 = 0
+                while i < n {
+                    let e: Gc[JsVal] = try aget(r, src, i)
+                    let ok: bool = try gcvec_append[JsVal](items, e)
+                    i = i + 1
+                }
+            }
+            if thrown(r) {
+                return val.realm_undefined(r)
+            }
+            if val.is_callable(f) {
+                let out: Gc[GcVec] = try interp.args_new(r)
+                var i: u64 = 0
+                while i < gcvec_length(items) {
+                    let ca: Gc[GcVec] = try interp.args_new(r)
+                    let ok1: bool = try gcvec_append[JsVal](ca,
+                        gcvec_read[JsVal](items, i))
+                    let iv: Gc[JsVal] = try val.realm_num(r, i as f64)
+                    let ok2: bool = try gcvec_append[JsVal](ca, iv)
+                    let v: Gc[JsVal] = try interp.call_function(r, f,
+                        arg(r, args, 2), ca)
+                    if thrown(r) {
+                        return val.realm_undefined(r)
+                    }
+                    let ok3: bool = try gcvec_append[JsVal](out, v)
+                    i = i + 1
+                }
+                return new_array_from(r, out)
+            }
+            return new_array_from(r, items)
+        }
+        // From here on `this` is the array like receiver.
+        if val.is_nullish(this) {
+            var m: [u8; 35] = "Array.prototype method on undefined"
+            return type_err(r, &m[0], 34)
+        }
+        let n: u64 = try alen(r, this)
         if thrown(r) {
             return val.realm_undefined(r)
         }
-        if val.is_callable(f) {
-            let out: Gc[GcVec] = try interp.args_new(r)
+        let self: Gc[JsObj] = val.as_obj(this)
+        if id == B_AP_PUSH {
             var i: u64 = 0
-            while i < gcvec_length(items) {
-                let ca: Gc[GcVec] = try interp.args_new(r)
-                let ok1: bool = try gcvec_append[JsVal](ca,
-                    gcvec_read[JsVal](items, i))
-                let iv: Gc[JsVal] = try val.realm_num(r, i as f64)
-                let ok2: bool = try gcvec_append[JsVal](ca, iv)
-                let v: Gc[JsVal] = try interp.call_function(r, f,
-                    arg(r, args, 2), ca)
-                if thrown(r) {
-                    return val.realm_undefined(r)
-                }
-                let ok3: bool = try gcvec_append[JsVal](out, v)
+            while i < nargs(args) {
+                let ok: bool = try aset(r, this, n + i, arg(r, args, i))
+                i = i + 1
+            }
+            let nn: u64 = n + nargs(args)
+            if (self as *mut u8 as u64) != 0 && self.cls != val.CLS_ARRAY {
+                let lk: u64 = try val.key_for_name(r, lex.N_LENGTH)
+                let lv: Gc[JsVal] = try val.realm_num(r, nn as f64)
+                let ok: bool = try interp.set_prop(r, this, lk, lv, true)
+            }
+            return val.realm_num(r, nn as f64)
+        }
+        if id == B_AP_POP {
+            if n == 0 {
+                return val.realm_undefined(r)
+            }
+            let v: Gc[JsVal] = try aget(r, this, n - 1)
+            if (self as *mut u8 as u64) != 0 && self.cls == val.CLS_ARRAY {
+                let ok: bool = try val.array_set_length(r, self, n - 1)
+            }
+            return v
+        }
+        if id == B_AP_SHIFT {
+            if n == 0 {
+                return val.realm_undefined(r)
+            }
+            let v: Gc[JsVal] = try aget(r, this, 0)
+            var i: u64 = 1
+            while i < n {
+                let e: Gc[JsVal] = try aget(r, this, i)
+                let ok: bool = try aset(r, this, i - 1, e)
+                i = i + 1
+            }
+            if (self as *mut u8 as u64) != 0 && self.cls == val.CLS_ARRAY {
+                let ok: bool = try val.array_set_length(r, self, n - 1)
+            }
+            return v
+        }
+        if id == B_AP_UNSHIFT {
+            let add: u64 = nargs(args)
+            var i: u64 = n
+            while i > 0 {
+                let e: Gc[JsVal] = try aget(r, this, i - 1)
+                let ok: bool = try aset(r, this, i - 1 + add, e)
+                i = i - 1
+            }
+            i = 0
+            while i < add {
+                let ok: bool = try aset(r, this, i, arg(r, args, i))
+                i = i + 1
+            }
+            return val.realm_num(r, (n + add) as f64)
+        }
+        if id == B_AP_SLICE {
+            let from: u64 = try rel_index(r, arg(r, args, 0), n, 0)
+            var to: u64 = n
+            if !val.is_undefined(arg(r, args, 1)) {
+                to = try rel_index(r, arg(r, args, 1), n, n)
+            }
+            let out: Gc[GcVec] = try interp.args_new(r)
+            var i: u64 = from
+            while i < to {
+                let e: Gc[JsVal] = try aget(r, this, i)
+                let ok: bool = try gcvec_append[JsVal](out, e)
                 i = i + 1
             }
             return new_array_from(r, out)
         }
-        return new_array_from(r, items)
-    }
-    // From here on `this` is the array like receiver.
-    if val.is_nullish(this) {
-        var m: [u8; 35] = "Array.prototype method on undefined"
-        return type_err(r, &m[0], 34)
-    }
-    let n: u64 = try alen(r, this)
-    if thrown(r) {
-        return val.realm_undefined(r)
-    }
-    let self: Gc[JsObj] = val.as_obj(this)
-    if id == B_AP_PUSH {
-        var i: u64 = 0
-        while i < nargs(args) {
-            let ok: bool = try aset(r, this, n + i, arg(r, args, i))
-            i = i + 1
-        }
-        let nn: u64 = n + nargs(args)
-        if (self as *mut u8 as u64) != 0 && self.cls != val.CLS_ARRAY {
-            let lk: u64 = try val.key_for_name(r, lex.N_LENGTH)
-            let lv: Gc[JsVal] = try val.realm_num(r, nn as f64)
-            let ok: bool = try interp.set_prop(r, this, lk, lv, true)
-        }
-        return val.realm_num(r, nn as f64)
-    }
-    if id == B_AP_POP {
-        if n == 0 {
-            return val.realm_undefined(r)
-        }
-        let v: Gc[JsVal] = try aget(r, this, n - 1)
-        if (self as *mut u8 as u64) != 0 && self.cls == val.CLS_ARRAY {
-            let ok: bool = try val.array_set_length(r, self, n - 1)
-        }
-        return v
-    }
-    if id == B_AP_SHIFT {
-        if n == 0 {
-            return val.realm_undefined(r)
-        }
-        let v: Gc[JsVal] = try aget(r, this, 0)
-        var i: u64 = 1
-        while i < n {
-            let e: Gc[JsVal] = try aget(r, this, i)
-            let ok: bool = try aset(r, this, i - 1, e)
-            i = i + 1
-        }
-        if (self as *mut u8 as u64) != 0 && self.cls == val.CLS_ARRAY {
-            let ok: bool = try val.array_set_length(r, self, n - 1)
-        }
-        return v
-    }
-    if id == B_AP_UNSHIFT {
-        let add: u64 = nargs(args)
-        var i: u64 = n
-        while i > 0 {
-            let e: Gc[JsVal] = try aget(r, this, i - 1)
-            let ok: bool = try aset(r, this, i - 1 + add, e)
-            i = i - 1
-        }
-        i = 0
-        while i < add {
-            let ok: bool = try aset(r, this, i, arg(r, args, i))
-            i = i + 1
-        }
-        return val.realm_num(r, (n + add) as f64)
-    }
-    if id == B_AP_SLICE {
-        let from: u64 = try rel_index(r, arg(r, args, 0), n, 0)
-        var to: u64 = n
-        if !val.is_undefined(arg(r, args, 1)) {
-            to = try rel_index(r, arg(r, args, 1), n, n)
-        }
-        let out: Gc[GcVec] = try interp.args_new(r)
-        var i: u64 = from
-        while i < to {
-            let e: Gc[JsVal] = try aget(r, this, i)
-            let ok: bool = try gcvec_append[JsVal](out, e)
-            i = i + 1
-        }
-        return new_array_from(r, out)
-    }
-    if id == B_AP_SPLICE {
-        let start: u64 = try rel_index(r, arg(r, args, 0), n, 0)
-        var del: u64 = n - start
-        if nargs(args) >= 2 {
-            let d: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 1)))
-            if d < 0.0 {
+        if id == B_AP_SPLICE {
+            let start: u64 = try rel_index(r, arg(r, args, 0), n, 0)
+            var del: u64 = n - start
+            if nargs(args) >= 2 {
+                let d: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 1)))
+                if d < 0.0 {
+                    del = 0
+                } else if (d as u64) < n - start {
+                    del = d as u64
+                }
+            }
+            if nargs(args) == 0 {
                 del = 0
-            } else if (d as u64) < n - start {
-                del = d as u64
             }
-        }
-        if nargs(args) == 0 {
-            del = 0
-        }
-        let removed: Gc[GcVec] = try interp.args_new(r)
-        var i: u64 = 0
-        while i < del {
-            let e: Gc[JsVal] = try aget(r, this, start + i)
-            let ok: bool = try gcvec_append[JsVal](removed, e)
-            i = i + 1
-        }
-        let rest: Gc[GcVec] = try interp.args_new(r)
-        i = start + del
-        while i < n {
-            let e: Gc[JsVal] = try aget(r, this, i)
-            let ok: bool = try gcvec_append[JsVal](rest, e)
-            i = i + 1
-        }
-        var w: u64 = start
-        i = 2
-        while i < nargs(args) {
-            let ok: bool = try aset(r, this, w, arg(r, args, i))
-            w = w + 1
-            i = i + 1
-        }
-        i = 0
-        while i < gcvec_length(rest) {
-            let ok: bool = try aset(r, this, w, gcvec_read[JsVal](rest, i))
-            w = w + 1
-            i = i + 1
-        }
-        if (self as *mut u8 as u64) != 0 && self.cls == val.CLS_ARRAY {
-            let ok: bool = try val.array_set_length(r, self, w)
-        }
-        return new_array_from(r, removed)
-    }
-    if id == B_AP_CONCAT {
-        let out: Gc[GcVec] = try interp.args_new(r)
-        var i: u64 = 0
-        while i < n {
-            let e: Gc[JsVal] = try aget(r, this, i)
-            let ok: bool = try gcvec_append[JsVal](out, e)
-            i = i + 1
-        }
-        i = 0
-        while i < nargs(args) {
-            let v: Gc[JsVal] = arg(r, args, i)
-            if interp.is_array(v) {
-                let m: u64 = try alen(r, v)
-                var j: u64 = 0
-                while j < m {
-                    let e: Gc[JsVal] = try aget(r, v, j)
-                    let ok: bool = try gcvec_append[JsVal](out, e)
-                    j = j + 1
-                }
-            } else {
-                let ok: bool = try gcvec_append[JsVal](out, v)
+            let removed: Gc[GcVec] = try interp.args_new(r)
+            var i: u64 = 0
+            while i < del {
+                let e: Gc[JsVal] = try aget(r, this, start + i)
+                let ok: bool = try gcvec_append[JsVal](removed, e)
+                i = i + 1
             }
-            i = i + 1
-        }
-        return new_array_from(r, out)
-    }
-    if id == B_AP_JOIN || id == B_AP_TOSTRING {
-        var sep: Gc[JsVal] = val.str_empty(r)
-        var cm: [u8; 1] = ","
-        sep = try val.str_from_ascii(r, &cm[0], 1)
-        if id == B_AP_JOIN && !val.is_undefined(arg(r, args, 0)) {
-            sep = try interp.to_string(r, arg(r, args, 0))
-        }
-        var out: Gc[JsVal] = val.str_empty(r)
-        var i: u64 = 0
-        while i < n {
-            if i > 0 {
-                out = try val.str_concat(r, out, sep)
-            }
-            let e: Gc[JsVal] = try aget(r, this, i)
-            if !val.is_nullish(e) {
-                let s: Gc[JsVal] = try interp.to_string(r, e)
-                if thrown(r) {
-                    return val.realm_undefined(r)
-                }
-                out = try val.str_concat(r, out, s)
-            }
-            i = i + 1
-        }
-        return out
-    }
-    if id == B_AP_INDEXOF || id == B_AP_LASTINDEXOF || id == B_AP_INCLUDES {
-        let want: Gc[JsVal] = arg(r, args, 0)
-        if id == B_AP_LASTINDEXOF {
-            var i: u64 = n
-            while i > 0 {
-                let e: Gc[JsVal] = try aget(r, this, i - 1)
-                if interp.strict_equals(r, e, want) {
-                    return val.realm_num(r, (i - 1) as f64)
-                }
-                i = i - 1
-            }
-            return val.realm_num(r, 0.0 - 1.0)
-        }
-        var start: u64 = 0
-        if nargs(args) >= 2 {
-            start = try rel_index(r, arg(r, args, 1), n, 0)
-        }
-        var i: u64 = start
-        while i < n {
-            let e: Gc[JsVal] = try aget(r, this, i)
-            var hit: bool = false
-            if id == B_AP_INCLUDES {
-                hit = interp.same_value_zero(r, e, want)
-            } else {
-                hit = interp.strict_equals(r, e, want)
-            }
-            if hit {
-                if id == B_AP_INCLUDES {
-                    return val.realm_bool(r, true)
-                }
-                return val.realm_num(r, i as f64)
-            }
-            i = i + 1
-        }
-        if id == B_AP_INCLUDES {
-            return val.realm_bool(r, false)
-        }
-        return val.realm_num(r, 0.0 - 1.0)
-    }
-    if id == B_AP_REVERSE {
-        var i: u64 = 0
-        while i * 2 + 1 < n {
-            let a: Gc[JsVal] = try aget(r, this, i)
-            let b: Gc[JsVal] = try aget(r, this, n - 1 - i)
-            let ok1: bool = try aset(r, this, i, b)
-            let ok2: bool = try aset(r, this, n - 1 - i, a)
-            i = i + 1
-        }
-        return this
-    }
-    if id == B_AP_FILL {
-        let v: Gc[JsVal] = arg(r, args, 0)
-        var from: u64 = 0
-        var to: u64 = n
-        if nargs(args) >= 2 {
-            from = try rel_index(r, arg(r, args, 1), n, 0)
-        }
-        if nargs(args) >= 3 && !val.is_undefined(arg(r, args, 2)) {
-            to = try rel_index(r, arg(r, args, 2), n, n)
-        }
-        var i: u64 = from
-        while i < to {
-            let ok: bool = try aset(r, this, i, v)
-            i = i + 1
-        }
-        return this
-    }
-    if id == B_AP_SORT {
-        return array_sort(r, this, n, arg(r, args, 0))
-    }
-    if id == B_AP_REDUCE || id == B_AP_REDUCERIGHT {
-        let f: Gc[JsVal] = arg(r, args, 0)
-        if !val.is_callable(f) {
-            var m: [u8; 24] = "reducer is not a functio"
-            return type_err(r, &m[0], 24)
-        }
-        var acc: Gc[JsVal] = val.realm_undefined(r)
-        var started: bool = false
-        if nargs(args) >= 2 {
-            acc = arg(r, args, 1)
-            started = true
-        }
-        var step: u64 = 0
-        while step < n {
-            var i: u64 = step
-            if id == B_AP_REDUCERIGHT {
-                i = n - 1 - step
-            }
-            let has: bool = try ahas(r, this, i)
-            if has {
+            let rest: Gc[GcVec] = try interp.args_new(r)
+            i = start + del
+            while i < n {
                 let e: Gc[JsVal] = try aget(r, this, i)
-                if !started {
-                    acc = e
-                    started = true
+                let ok: bool = try gcvec_append[JsVal](rest, e)
+                i = i + 1
+            }
+            var w: u64 = start
+            i = 2
+            while i < nargs(args) {
+                let ok: bool = try aset(r, this, w, arg(r, args, i))
+                w = w + 1
+                i = i + 1
+            }
+            i = 0
+            while i < gcvec_length(rest) {
+                let ok: bool = try aset(r, this, w, gcvec_read[JsVal](rest, i))
+                w = w + 1
+                i = i + 1
+            }
+            if (self as *mut u8 as u64) != 0 && self.cls == val.CLS_ARRAY {
+                let ok: bool = try val.array_set_length(r, self, w)
+            }
+            return new_array_from(r, removed)
+        }
+        if id == B_AP_CONCAT {
+            let out: Gc[GcVec] = try interp.args_new(r)
+            var i: u64 = 0
+            while i < n {
+                let e: Gc[JsVal] = try aget(r, this, i)
+                let ok: bool = try gcvec_append[JsVal](out, e)
+                i = i + 1
+            }
+            i = 0
+            while i < nargs(args) {
+                let v: Gc[JsVal] = arg(r, args, i)
+                if interp.is_array(v) {
+                    let m: u64 = try alen(r, v)
+                    var j: u64 = 0
+                    while j < m {
+                        let e: Gc[JsVal] = try aget(r, v, j)
+                        let ok: bool = try gcvec_append[JsVal](out, e)
+                        j = j + 1
+                    }
                 } else {
-                    let ca: Gc[GcVec] = try interp.args_new(r)
-                    let ok1: bool = try gcvec_append[JsVal](ca, acc)
-                    let ok2: bool = try gcvec_append[JsVal](ca, e)
-                    let iv: Gc[JsVal] = try val.realm_num(r, i as f64)
-                    let ok3: bool = try gcvec_append[JsVal](ca, iv)
-                    let ok4: bool = try gcvec_append[JsVal](ca, this)
-                    acc = try interp.call_function(r, f,
-                        val.realm_undefined(r), ca)
+                    let ok: bool = try gcvec_append[JsVal](out, v)
+                }
+                i = i + 1
+            }
+            return new_array_from(r, out)
+        }
+        if id == B_AP_JOIN || id == B_AP_TOSTRING {
+            var sep: Gc[JsVal] = val.str_empty(r)
+            var cm: [u8; 1] = ","
+            sep = try val.str_from_ascii(r, &cm[0], 1)
+            if id == B_AP_JOIN && !val.is_undefined(arg(r, args, 0)) {
+                sep = try interp.to_string(r, arg(r, args, 0))
+            }
+            var out: Gc[JsVal] = val.str_empty(r)
+            var i: u64 = 0
+            while i < n {
+                if i > 0 {
+                    out = try val.str_concat(r, out, sep)
+                }
+                let e: Gc[JsVal] = try aget(r, this, i)
+                if !val.is_nullish(e) {
+                    let s: Gc[JsVal] = try interp.to_string(r, e)
                     if thrown(r) {
                         return val.realm_undefined(r)
                     }
+                    out = try val.str_concat(r, out, s)
                 }
+                i = i + 1
             }
-            step = step + 1
+            return out
         }
-        if !started {
-            var m: [u8; 33] = "Reduce of an empty array with no "
-            return type_err(r, &m[0], 32)
-        }
-        return acc
-    }
-    // The callback family.
-    let f: Gc[JsVal] = arg(r, args, 0)
-    if !val.is_callable(f) {
-        var m: [u8; 25] = "callback is not a functio"
-        return type_err(r, &m[0], 25)
-    }
-    let thisarg: Gc[JsVal] = arg(r, args, 1)
-    let out: Gc[GcVec] = try interp.args_new(r)
-    var i: u64 = 0
-    while i < n {
-        let has: bool = try ahas(r, this, i)
-        if !has && (id == B_AP_FOREACH || id == B_AP_FILTER || id == B_AP_SOME || id == B_AP_EVERY) {
-            i = i + 1
-            continue
-        }
-        let e: Gc[JsVal] = try aget(r, this, i)
-        let ca: Gc[GcVec] = try interp.args_new(r)
-        let ok1: bool = try gcvec_append[JsVal](ca, e)
-        let iv: Gc[JsVal] = try val.realm_num(r, i as f64)
-        let ok2: bool = try gcvec_append[JsVal](ca, iv)
-        let ok3: bool = try gcvec_append[JsVal](ca, this)
-        let res: Gc[JsVal] = try interp.call_function(r, f, thisarg, ca)
-        if thrown(r) {
-            return val.realm_undefined(r)
-        }
-        if id == B_AP_MAP {
-            let ok: bool = try gcvec_append[JsVal](out, res)
-        } else if id == B_AP_FILTER {
-            if interp.to_boolean(r, res) {
-                let ok: bool = try gcvec_append[JsVal](out, e)
+        if id == B_AP_INDEXOF || id == B_AP_LASTINDEXOF || id == B_AP_INCLUDES {
+            let want: Gc[JsVal] = arg(r, args, 0)
+            if id == B_AP_LASTINDEXOF {
+                var i: u64 = n
+                while i > 0 {
+                    let e: Gc[JsVal] = try aget(r, this, i - 1)
+                    if interp.strict_equals(r, e, want) {
+                        return val.realm_num(r, (i - 1) as f64)
+                    }
+                    i = i - 1
+                }
+                return val.realm_num(r, 0.0 - 1.0)
             }
-        } else if id == B_AP_SOME {
-            if interp.to_boolean(r, res) {
-                return val.realm_bool(r, true)
+            var start: u64 = 0
+            if nargs(args) >= 2 {
+                start = try rel_index(r, arg(r, args, 1), n, 0)
             }
-        } else if id == B_AP_EVERY {
-            if !interp.to_boolean(r, res) {
+            var i: u64 = start
+            while i < n {
+                let e: Gc[JsVal] = try aget(r, this, i)
+                var hit: bool = false
+                if id == B_AP_INCLUDES {
+                    hit = interp.same_value_zero(r, e, want)
+                } else {
+                    hit = interp.strict_equals(r, e, want)
+                }
+                if hit {
+                    if id == B_AP_INCLUDES {
+                        return val.realm_bool(r, true)
+                    }
+                    return val.realm_num(r, i as f64)
+                }
+                i = i + 1
+            }
+            if id == B_AP_INCLUDES {
                 return val.realm_bool(r, false)
             }
-        } else if id == B_AP_FIND {
-            if interp.to_boolean(r, res) {
-                return e
-            }
-        } else if id == B_AP_FINDINDEX {
-            if interp.to_boolean(r, res) {
-                return val.realm_num(r, i as f64)
-            }
+            return val.realm_num(r, 0.0 - 1.0)
         }
-        i = i + 1
+        if id == B_AP_REVERSE {
+            var i: u64 = 0
+            while i * 2 + 1 < n {
+                let a: Gc[JsVal] = try aget(r, this, i)
+                let b: Gc[JsVal] = try aget(r, this, n - 1 - i)
+                let ok1: bool = try aset(r, this, i, b)
+                let ok2: bool = try aset(r, this, n - 1 - i, a)
+                i = i + 1
+            }
+            return this
+        }
+        if id == B_AP_FILL {
+            let v: Gc[JsVal] = arg(r, args, 0)
+            var from: u64 = 0
+            var to: u64 = n
+            if nargs(args) >= 2 {
+                from = try rel_index(r, arg(r, args, 1), n, 0)
+            }
+            if nargs(args) >= 3 && !val.is_undefined(arg(r, args, 2)) {
+                to = try rel_index(r, arg(r, args, 2), n, n)
+            }
+            var i: u64 = from
+            while i < to {
+                let ok: bool = try aset(r, this, i, v)
+                i = i + 1
+            }
+            return this
+        }
+        if id == B_AP_SORT {
+            return array_sort(r, this, n, arg(r, args, 0))
+        }
+        if id == B_AP_REDUCE || id == B_AP_REDUCERIGHT {
+            let f: Gc[JsVal] = arg(r, args, 0)
+            if !val.is_callable(f) {
+                var m: [u8; 24] = "reducer is not a functio"
+                return type_err(r, &m[0], 24)
+            }
+            var acc: Gc[JsVal] = val.realm_undefined(r)
+            var started: bool = false
+            if nargs(args) >= 2 {
+                acc = arg(r, args, 1)
+                started = true
+            }
+            var step: u64 = 0
+            while step < n {
+                var i: u64 = step
+                if id == B_AP_REDUCERIGHT {
+                    i = n - 1 - step
+                }
+                let has: bool = try ahas(r, this, i)
+                if has {
+                    let e: Gc[JsVal] = try aget(r, this, i)
+                    if !started {
+                        acc = e
+                        started = true
+                    } else {
+                        let ca: Gc[GcVec] = try interp.args_new(r)
+                        let ok1: bool = try gcvec_append[JsVal](ca, acc)
+                        let ok2: bool = try gcvec_append[JsVal](ca, e)
+                        let iv: Gc[JsVal] = try val.realm_num(r, i as f64)
+                        let ok3: bool = try gcvec_append[JsVal](ca, iv)
+                        let ok4: bool = try gcvec_append[JsVal](ca, this)
+                        acc = try interp.call_function(r, f,
+                            val.realm_undefined(r), ca)
+                        if thrown(r) {
+                            return val.realm_undefined(r)
+                        }
+                    }
+                }
+                step = step + 1
+            }
+            if !started {
+                var m: [u8; 33] = "Reduce of an empty array with no "
+                return type_err(r, &m[0], 32)
+            }
+            return acc
+        }
+        // The callback family.
+        let f: Gc[JsVal] = arg(r, args, 0)
+        if !val.is_callable(f) {
+            var m: [u8; 25] = "callback is not a functio"
+            return type_err(r, &m[0], 25)
+        }
+        let thisarg: Gc[JsVal] = arg(r, args, 1)
+        let out: Gc[GcVec] = try interp.args_new(r)
+        var i: u64 = 0
+        while i < n {
+            let has: bool = try ahas(r, this, i)
+            if !has && (id == B_AP_FOREACH || id == B_AP_FILTER || id == B_AP_SOME || id == B_AP_EVERY) {
+                i = i + 1
+                continue
+            }
+            let e: Gc[JsVal] = try aget(r, this, i)
+            let ca: Gc[GcVec] = try interp.args_new(r)
+            let ok1: bool = try gcvec_append[JsVal](ca, e)
+            let iv: Gc[JsVal] = try val.realm_num(r, i as f64)
+            let ok2: bool = try gcvec_append[JsVal](ca, iv)
+            let ok3: bool = try gcvec_append[JsVal](ca, this)
+            let res: Gc[JsVal] = try interp.call_function(r, f, thisarg, ca)
+            if thrown(r) {
+                return val.realm_undefined(r)
+            }
+            if id == B_AP_MAP {
+                let ok: bool = try gcvec_append[JsVal](out, res)
+            } else if id == B_AP_FILTER {
+                if interp.to_boolean(r, res) {
+                    let ok: bool = try gcvec_append[JsVal](out, e)
+                }
+            } else if id == B_AP_SOME {
+                if interp.to_boolean(r, res) {
+                    return val.realm_bool(r, true)
+                }
+            } else if id == B_AP_EVERY {
+                if !interp.to_boolean(r, res) {
+                    return val.realm_bool(r, false)
+                }
+            } else if id == B_AP_FIND {
+                if interp.to_boolean(r, res) {
+                    return e
+                }
+            } else if id == B_AP_FINDINDEX {
+                if interp.to_boolean(r, res) {
+                    return val.realm_num(r, i as f64)
+                }
+            }
+            i = i + 1
+        }
+        if id == B_AP_MAP || id == B_AP_FILTER {
+            return new_array_from(r, out)
+        }
+        if id == B_AP_SOME {
+            return val.realm_bool(r, false)
+        }
+        if id == B_AP_EVERY {
+            return val.realm_bool(r, true)
+        }
+        if id == B_AP_FINDINDEX {
+            return val.realm_num(r, 0.0 - 1.0)
+        }
+        return val.realm_undefined(r)
     }
-    if id == B_AP_MAP || id == B_AP_FILTER {
-        return new_array_from(r, out)
-    }
-    if id == B_AP_SOME {
-        return val.realm_bool(r, false)
-    }
-    if id == B_AP_EVERY {
-        return val.realm_bool(r, true)
-    }
-    if id == B_AP_FINDINDEX {
-        return val.realm_num(r, 0.0 - 1.0)
-    }
-    return val.realm_undefined(r)
 }
 
 // A relative index (a negative one counts from the end).
@@ -1990,480 +2014,484 @@ fn sort_compare(r: Gc[Realm], a: Gc[JsVal], b: Gc[JsVal],
 
 fn string_fn(r: Gc[Realm], id: u64, this: Gc[JsVal], args: Gc[GcVec],
     nt: Gc[JsObj]) -> AllocError!Gc[JsVal] {
-    if id == B_STRING_CTOR {
-        var s: Gc[JsVal] = val.str_empty(r)
-        if nargs(args) > 0 {
-            if val.val_tag(arg(r, args, 0)) == val.TAG_SYM && (nt as *mut u8 as u64) == 0 {
-                return symbol_fn(r, B_SYP_TOSTRING, arg(r, args, 0), args,
-                    gc_null[JsObj]())
-            }
-            s = try interp.to_string(r, arg(r, args, 0))
-            if thrown(r) {
-                return val.realm_undefined(r)
-            }
-        }
-        if (nt as *mut u8 as u64) == 0 {
-            return s
-        }
-        let o: Gc[JsObj] = try interp.to_object(r, s)
-        let ov: Gc[JsVal] = o
-        return ov
-    }
-    if id == B_STR_FROMCHARCODE {
-        let out: Gc[JsStr] = try val.str_new(r)
-        var i: u64 = 0
-        while i < nargs(args) {
-            let x: f64 = math.math_f64(try interp.to_number(r, arg(r, args, i)))
-            if thrown(r) {
-                return val.realm_undefined(r)
-            }
-            let u: u32 = (interp.f64_to_uint16(x)) as u32
-            let ok: bool = try val.str_push(out, u)
-            i = i + 1
-        }
-        let ov: Gc[JsVal] = out
-        return ov
-    }
-    if val.is_nullish(this) {
-        var m: [u8; 36] = "String.prototype method on undefined"
-        return type_err(r, &m[0], 35)
-    }
-    // `toString` and `valueOf` must NOT go through ToString first -- that
-    // calls them again over ToPrimitive and recurses until the stack ends.
-    if id == B_SP_TOSTRING || id == B_SP_VALUEOF {
-        let p0: Gc[JsVal] = this_prim(r, this, val.TAG_STR)
-        if (p0 as *mut u8 as u64) == 0 {
-            var m0: [u8; 12] = "not a String"
-            return type_err(r, &m0[0], 12)
-        }
-        return p0
-    }
-    let s: Gc[JsVal] = try interp.to_string(r, this)
-    if thrown(r) {
-        return val.realm_undefined(r)
-    }
-    let n: u64 = val.str_len(s)
-    if id == B_SP_TOSTRING || id == B_SP_VALUEOF {
-        let p: Gc[JsVal] = this_prim(r, this, val.TAG_STR)
-        if (p as *mut u8 as u64) == 0 {
-            var m: [u8; 26] = "not a String              "
-            return type_err(r, &m[0], 12)
-        }
-        return p
-    }
-    if id == B_SP_CHARAT || id == B_SP_AT {
-        var x: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 0)))
-        if id == B_SP_AT && x < 0.0 {
-            x = (n as f64) + x
-        }
-        if x < 0.0 || x >= (n as f64) {
-            if id == B_SP_AT {
-                return val.realm_undefined(r)
-            }
-            return val.str_empty(r)
-        }
-        return val.str_slice(r, s, x as u64, (x as u64) + 1)
-    }
-    if id == B_SP_CHARCODEAT || id == B_SP_CODEPOINTAT {
-        let x: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 0)))
-        if x < 0.0 || x >= (n as f64) {
-            return val.realm_num(r, math.math_f64(0x7FF8000000000000))
-        }
-        let i: u64 = x as u64
-        var c: u32 = val.str_at(s, i)
-        if id == B_SP_CODEPOINTAT {
-            if c >= 0xD800 as u32 && c <= 0xDBFF as u32 && i + 1 < n {
-                let c2: u32 = val.str_at(s, i + 1)
-                if c2 >= 0xDC00 as u32 && c2 <= 0xDFFF as u32 {
-                    c = 0x10000 as u32 + ((c - 0xD800 as u32) << 10) + (c2 - 0xDC00 as u32)
+    unsafe {
+        if id == B_STRING_CTOR {
+            var s: Gc[JsVal] = val.str_empty(r)
+            if nargs(args) > 0 {
+                if val.val_tag(arg(r, args, 0)) == val.TAG_SYM && (nt as *mut u8 as u64) == 0 {
+                    return symbol_fn(r, B_SYP_TOSTRING, arg(r, args, 0), args,
+                        gc_null[JsObj]())
+                }
+                s = try interp.to_string(r, arg(r, args, 0))
+                if thrown(r) {
+                    return val.realm_undefined(r)
                 }
             }
+            if (nt as *mut u8 as u64) == 0 {
+                return s
+            }
+            let o: Gc[JsObj] = try interp.to_object(r, s)
+            let ov: Gc[JsVal] = o
+            return ov
         }
-        return val.realm_num(r, c as f64)
-    }
-    if id == B_SP_INDEXOF || id == B_SP_LASTINDEXOF || id == B_SP_INCLUDES {
-        let needle: Gc[JsVal] = try interp.to_string(r, arg(r, args, 0))
+        if id == B_STR_FROMCHARCODE {
+            let out: Gc[JsStr] = try val.str_new(r)
+            var i: u64 = 0
+            while i < nargs(args) {
+                let x: f64 = math.math_f64(try interp.to_number(r, arg(r, args, i)))
+                if thrown(r) {
+                    return val.realm_undefined(r)
+                }
+                let u: u32 = (interp.f64_to_uint16(x)) as u32
+                let ok: bool = try val.str_push(out, u)
+                i = i + 1
+            }
+            let ov: Gc[JsVal] = out
+            return ov
+        }
+        if val.is_nullish(this) {
+            var m: [u8; 36] = "String.prototype method on undefined"
+            return type_err(r, &m[0], 35)
+        }
+        // `toString` and `valueOf` must NOT go through ToString first -- that
+        // calls them again over ToPrimitive and recurses until the stack ends.
+        if id == B_SP_TOSTRING || id == B_SP_VALUEOF {
+            let p0: Gc[JsVal] = this_prim(r, this, val.TAG_STR)
+            if (p0 as *mut u8 as u64) == 0 {
+                var m0: [u8; 12] = "not a String"
+                return type_err(r, &m0[0], 12)
+            }
+            return p0
+        }
+        let s: Gc[JsVal] = try interp.to_string(r, this)
         if thrown(r) {
             return val.realm_undefined(r)
         }
-        if id == B_SP_LASTINDEXOF {
-            var best: i64 = -1
-            var i: u64 = 0
-            while i <= n {
-                let at: i64 = val.str_index_of(s, needle, i)
-                if at < 0 {
-                    break
+        let n: u64 = val.str_len(s)
+        if id == B_SP_TOSTRING || id == B_SP_VALUEOF {
+            let p: Gc[JsVal] = this_prim(r, this, val.TAG_STR)
+            if (p as *mut u8 as u64) == 0 {
+                var m: [u8; 26] = "not a String              "
+                return type_err(r, &m[0], 12)
+            }
+            return p
+        }
+        if id == B_SP_CHARAT || id == B_SP_AT {
+            var x: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 0)))
+            if id == B_SP_AT && x < 0.0 {
+                x = (n as f64) + x
+            }
+            if x < 0.0 || x >= (n as f64) {
+                if id == B_SP_AT {
+                    return val.realm_undefined(r)
                 }
-                best = at
-                i = (at as u64) + 1
+                return val.str_empty(r)
             }
-            return val.realm_num(r, best as f64)
+            return val.str_slice(r, s, x as u64, (x as u64) + 1)
         }
-        var from: u64 = 0
-        if nargs(args) >= 2 && !val.is_undefined(arg(r, args, 1)) {
-            let x: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 1)))
-            if x > 0.0 {
-                from = x as u64
+        if id == B_SP_CHARCODEAT || id == B_SP_CODEPOINTAT {
+            let x: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 0)))
+            if x < 0.0 || x >= (n as f64) {
+                return val.realm_num(r, math.math_f64(0x7FF8000000000000))
             }
-        }
-        let at: i64 = val.str_index_of(s, needle, from)
-        if id == B_SP_INCLUDES {
-            return val.realm_bool(r, at >= 0)
-        }
-        return val.realm_num(r, at as f64)
-    }
-    if id == B_SP_STARTSWITH || id == B_SP_ENDSWITH {
-        let needle: Gc[JsVal] = try interp.to_string(r, arg(r, args, 0))
-        let m: u64 = val.str_len(needle)
-        var start: u64 = 0
-        if id == B_SP_ENDSWITH {
-            var end: u64 = n
-            if nargs(args) >= 2 && !val.is_undefined(arg(r, args, 1)) {
-                let x: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 1)))
-                if x < 0.0 {
-                    end = 0
-                } else if (x as u64) < n {
-                    end = x as u64
+            let i: u64 = x as u64
+            var c: u32 = val.str_at(s, i)
+            if id == B_SP_CODEPOINTAT {
+                if c >= 0xD800 as u32 && c <= 0xDBFF as u32 && i + 1 < n {
+                    let c2: u32 = val.str_at(s, i + 1)
+                    if c2 >= 0xDC00 as u32 && c2 <= 0xDFFF as u32 {
+                        c = 0x10000 as u32 + ((c - 0xD800 as u32) << 10) + (c2 - 0xDC00 as u32)
+                    }
                 }
             }
-            if m > end {
-                return val.realm_bool(r, false)
+            return val.realm_num(r, c as f64)
+        }
+        if id == B_SP_INDEXOF || id == B_SP_LASTINDEXOF || id == B_SP_INCLUDES {
+            let needle: Gc[JsVal] = try interp.to_string(r, arg(r, args, 0))
+            if thrown(r) {
+                return val.realm_undefined(r)
             }
-            start = end - m
-        } else {
+            if id == B_SP_LASTINDEXOF {
+                var best: i64 = -1
+                var i: u64 = 0
+                while i <= n {
+                    let at: i64 = val.str_index_of(s, needle, i)
+                    if at < 0 {
+                        break
+                    }
+                    best = at
+                    i = (at as u64) + 1
+                }
+                return val.realm_num(r, best as f64)
+            }
+            var from: u64 = 0
             if nargs(args) >= 2 && !val.is_undefined(arg(r, args, 1)) {
                 let x: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 1)))
                 if x > 0.0 {
-                    start = x as u64
+                    from = x as u64
                 }
             }
-            if start + m > n {
-                return val.realm_bool(r, false)
+            let at: i64 = val.str_index_of(s, needle, from)
+            if id == B_SP_INCLUDES {
+                return val.realm_bool(r, at >= 0)
             }
+            return val.realm_num(r, at as f64)
         }
-        var i: u64 = 0
-        while i < m {
-            if val.str_at(s, start + i) != val.str_at(needle, i) {
-                return val.realm_bool(r, false)
-            }
-            i = i + 1
-        }
-        return val.realm_bool(r, true)
-    }
-    if id == B_SP_SLICE {
-        let from: u64 = try rel_index(r, arg(r, args, 0), n, 0)
-        var to: u64 = n
-        if !val.is_undefined(arg(r, args, 1)) {
-            to = try rel_index(r, arg(r, args, 1), n, n)
-        }
-        if to < from {
-            to = from
-        }
-        return val.str_slice(r, s, from, to)
-    }
-    if id == B_SP_SUBSTRING {
-        var a: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 0)))
-        var b: f64 = n as f64
-        if !val.is_undefined(arg(r, args, 1)) {
-            b = math.math_f64(try interp.to_integer(r, arg(r, args, 1)))
-        }
-        if a < 0.0 { a = 0.0 }
-        if b < 0.0 { b = 0.0 }
-        if a > (n as f64) { a = n as f64 }
-        if b > (n as f64) { b = n as f64 }
-        var from: u64 = a as u64
-        var to: u64 = b as u64
-        if from > to {
-            let t: u64 = from
-            from = to
-            to = t
-        }
-        return val.str_slice(r, s, from, to)
-    }
-    if id == B_SP_SUBSTR {
-        let from: u64 = try rel_index(r, arg(r, args, 0), n, 0)
-        var len: u64 = n - from
-        if !val.is_undefined(arg(r, args, 1)) {
-            let x: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 1)))
-            if x < 0.0 {
-                len = 0
-            } else if (x as u64) < len {
-                len = x as u64
-            }
-        }
-        return val.str_slice(r, s, from, from + len)
-    }
-    if id == B_SP_TOUPPER || id == B_SP_TOLOWER {
-        let out: Gc[JsStr] = try val.str_new(r)
-        var i: u64 = 0
-        while i < n {
-            // Round 95: the simple case mappings of the UCD out of the
-            // generated table. Until round 94 this was ASCII plus Latin-1.
-            // What is still missing is SpecialCasing.txt, where one code
-            // point becomes several ("STRASSE"); UnicodeData leaves the
-            // field empty for those, so they stay as they are instead of
-            // becoming something wrong.
-            // Round 95: a code POINT, not a code unit -- a surrogate pair
-            // is put together, mapped and written out again. Without that
-            // the Deseret block (U+10400) came out unchanged.
-            var c: u32 = val.str_at(s, i)
-            var step: u64 = 1
-            if c >= 0xD800 as u32 && c <= 0xDBFF as u32 && i + 1 < n {
-                let lo: u32 = val.str_at(s, i + 1)
-                if lo >= 0xDC00 as u32 && lo <= 0xDFFF as u32 {
-                    let top: u32 = (c - 0xD800 as u32) * 1024 as u32
-                    c = 0x10000 as u32 + top + (lo - 0xDC00 as u32)
-                    step = 2
+        if id == B_SP_STARTSWITH || id == B_SP_ENDSWITH {
+            let needle: Gc[JsVal] = try interp.to_string(r, arg(r, args, 0))
+            let m: u64 = val.str_len(needle)
+            var start: u64 = 0
+            if id == B_SP_ENDSWITH {
+                var end: u64 = n
+                if nargs(args) >= 2 && !val.is_undefined(arg(r, args, 1)) {
+                    let x: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 1)))
+                    if x < 0.0 {
+                        end = 0
+                    } else if (x as u64) < n {
+                        end = x as u64
+                    }
+                }
+                if m > end {
+                    return val.realm_bool(r, false)
+                }
+                start = end - m
+            } else {
+                if nargs(args) >= 2 && !val.is_undefined(arg(r, args, 1)) {
+                    let x: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 1)))
+                    if x > 0.0 {
+                        start = x as u64
+                    }
+                }
+                if start + m > n {
+                    return val.realm_bool(r, false)
                 }
             }
-            var m: u32 = c
-            if id == B_SP_TOUPPER {
-                m = ucd.ucd_to_upper(r.ucdtab, c)
-            } else {
-                m = ucd.ucd_to_lower(r.ucdtab, c)
+            var i: u64 = 0
+            while i < m {
+                if val.str_at(s, start + i) != val.str_at(needle, i) {
+                    return val.realm_bool(r, false)
+                }
+                i = i + 1
             }
-            if m >= 0x10000 as u32 {
-                let hi: u32 = 0xD800 as u32 + (m - 0x10000 as u32) / 1024 as u32
-                let lo2: u32 = 0xDC00 as u32 + (m - 0x10000 as u32) % 1024 as u32
-                let o1: bool = try val.str_push(out, hi)
-                let o2: bool = try val.str_push(out, lo2)
-            } else {
-                let ok: bool = try val.str_push(out, m)
+            return val.realm_bool(r, true)
+        }
+        if id == B_SP_SLICE {
+            let from: u64 = try rel_index(r, arg(r, args, 0), n, 0)
+            var to: u64 = n
+            if !val.is_undefined(arg(r, args, 1)) {
+                to = try rel_index(r, arg(r, args, 1), n, n)
             }
-            i = i + step
+            if to < from {
+                to = from
+            }
+            return val.str_slice(r, s, from, to)
         }
-        let ov: Gc[JsVal] = out
-        return ov
-    }
-    if id == B_SP_TRIM {
-        var a: u64 = 0
-        var b: u64 = n
-        while a < b && is_ws(r.ucdtab, val.str_at(s, a)) {
-            a = a + 1
+        if id == B_SP_SUBSTRING {
+            var a: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 0)))
+            var b: f64 = n as f64
+            if !val.is_undefined(arg(r, args, 1)) {
+                b = math.math_f64(try interp.to_integer(r, arg(r, args, 1)))
+            }
+            if a < 0.0 { a = 0.0 }
+            if b < 0.0 { b = 0.0 }
+            if a > (n as f64) { a = n as f64 }
+            if b > (n as f64) { b = n as f64 }
+            var from: u64 = a as u64
+            var to: u64 = b as u64
+            if from > to {
+                let t: u64 = from
+                from = to
+                to = t
+            }
+            return val.str_slice(r, s, from, to)
         }
-        while b > a && is_ws(r.ucdtab, val.str_at(s, b - 1)) {
-            b = b - 1
+        if id == B_SP_SUBSTR {
+            let from: u64 = try rel_index(r, arg(r, args, 0), n, 0)
+            var len: u64 = n - from
+            if !val.is_undefined(arg(r, args, 1)) {
+                let x: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 1)))
+                if x < 0.0 {
+                    len = 0
+                } else if (x as u64) < len {
+                    len = x as u64
+                }
+            }
+            return val.str_slice(r, s, from, from + len)
         }
-        return val.str_slice(r, s, a, b)
-    }
-    if id == B_SP_CONCAT {
-        var out: Gc[JsVal] = s
-        var i: u64 = 0
-        while i < nargs(args) {
-            let e: Gc[JsVal] = try interp.to_string(r, arg(r, args, i))
+        if id == B_SP_TOUPPER || id == B_SP_TOLOWER {
+            let out: Gc[JsStr] = try val.str_new(r)
+            var i: u64 = 0
+            while i < n {
+                // Round 95: the simple case mappings of the UCD out of the
+                // generated table. Until round 94 this was ASCII plus Latin-1.
+                // What is still missing is SpecialCasing.txt, where one code
+                // point becomes several ("STRASSE"); UnicodeData leaves the
+                // field empty for those, so they stay as they are instead of
+                // becoming something wrong.
+                // Round 95: a code POINT, not a code unit -- a surrogate pair
+                // is put together, mapped and written out again. Without that
+                // the Deseret block (U+10400) came out unchanged.
+                var c: u32 = val.str_at(s, i)
+                var step: u64 = 1
+                if c >= 0xD800 as u32 && c <= 0xDBFF as u32 && i + 1 < n {
+                    let lo: u32 = val.str_at(s, i + 1)
+                    if lo >= 0xDC00 as u32 && lo <= 0xDFFF as u32 {
+                        let top: u32 = (c - 0xD800 as u32) * 1024 as u32
+                        c = 0x10000 as u32 + top + (lo - 0xDC00 as u32)
+                        step = 2
+                    }
+                }
+                var m: u32 = c
+                if id == B_SP_TOUPPER {
+                    m = ucd.ucd_to_upper(r.ucdtab, c)
+                } else {
+                    m = ucd.ucd_to_lower(r.ucdtab, c)
+                }
+                if m >= 0x10000 as u32 {
+                    let hi: u32 = 0xD800 as u32 + (m - 0x10000 as u32) / 1024 as u32
+                    let lo2: u32 = 0xDC00 as u32 + (m - 0x10000 as u32) % 1024 as u32
+                    let o1: bool = try val.str_push(out, hi)
+                    let o2: bool = try val.str_push(out, lo2)
+                } else {
+                    let ok: bool = try val.str_push(out, m)
+                }
+                i = i + step
+            }
+            let ov: Gc[JsVal] = out
+            return ov
+        }
+        if id == B_SP_TRIM {
+            var a: u64 = 0
+            var b: u64 = n
+            while a < b && is_ws(r.ucdtab, val.str_at(s, a)) {
+                a = a + 1
+            }
+            while b > a && is_ws(r.ucdtab, val.str_at(s, b - 1)) {
+                b = b - 1
+            }
+            return val.str_slice(r, s, a, b)
+        }
+        if id == B_SP_CONCAT {
+            var out: Gc[JsVal] = s
+            var i: u64 = 0
+            while i < nargs(args) {
+                let e: Gc[JsVal] = try interp.to_string(r, arg(r, args, i))
+                if thrown(r) {
+                    return val.realm_undefined(r)
+                }
+                out = try val.str_concat(r, out, e)
+                i = i + 1
+            }
+            return out
+        }
+        if id == B_SP_REPEAT {
+            let x: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 0)))
+            if x < 0.0 || math.is_infinite(x) {
+                var m: [u8; 22] = "Invalid count value   "
+                return interp.throw_error(r, interp.ERR_RANGE, &m[0], 19)
+            }
+            let out: Gc[JsStr] = try val.str_new(r)
+            var k: u64 = 0
+            while k < (x as u64) {
+                var i: u64 = 0
+                while i < n {
+                    let ok: bool = try val.str_push(out, val.str_at(s, i))
+                    i = i + 1
+                }
+                k = k + 1
+            }
+            let ov: Gc[JsVal] = out
+            return ov
+        }
+        if id == B_SP_PADSTART || id == B_SP_PADEND {
+            let tlen: u64 = try interp.to_length(r, arg(r, args, 0))
+            let target: f64 = tlen as f64
+            if (target as u64) <= n {
+                return s
+            }
+            var filler: Gc[JsVal] = val.str_empty(r)
+            var sp: [u8; 1] = " "
+            filler = try val.str_from_ascii(r, &sp[0], 1)
+            if !val.is_undefined(arg(r, args, 1)) {
+                filler = try interp.to_string(r, arg(r, args, 1))
+            }
+            if val.str_len(filler) == 0 {
+                return s
+            }
+            let need: u64 = (target as u64) - n
+            let pad: Gc[JsStr] = try val.str_new(r)
+            var i: u64 = 0
+            while i < need {
+                let ok: bool = try val.str_push(pad,
+                    val.str_at(filler, i % val.str_len(filler)))
+                i = i + 1
+            }
+            let pv: Gc[JsVal] = pad
+            if id == B_SP_PADSTART {
+                return val.str_concat(r, pv, s)
+            }
+            return val.str_concat(r, s, pv)
+        }
+        if id == B_SP_SPLIT {
+            let out: Gc[GcVec] = try interp.args_new(r)
+            let sepv: Gc[JsVal] = arg(r, args, 0)
+            if val.is_undefined(sepv) {
+                let ok: bool = try gcvec_append[JsVal](out, s)
+                return new_array_from(r, out)
+            }
+            let sep: Gc[JsVal] = try interp.to_string(r, sepv)
             if thrown(r) {
                 return val.realm_undefined(r)
             }
-            out = try val.str_concat(r, out, e)
-            i = i + 1
-        }
-        return out
-    }
-    if id == B_SP_REPEAT {
-        let x: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 0)))
-        if x < 0.0 || math.is_infinite(x) {
-            var m: [u8; 22] = "Invalid count value   "
-            return interp.throw_error(r, interp.ERR_RANGE, &m[0], 19)
-        }
-        let out: Gc[JsStr] = try val.str_new(r)
-        var k: u64 = 0
-        while k < (x as u64) {
-            var i: u64 = 0
-            while i < n {
-                let ok: bool = try val.str_push(out, val.str_at(s, i))
-                i = i + 1
+            let m: u64 = val.str_len(sep)
+            if m == 0 {
+                var i: u64 = 0
+                while i < n {
+                    let piece: Gc[JsVal] = try val.str_slice(r, s, i, i + 1)
+                    let ok: bool = try gcvec_append[JsVal](out, piece)
+                    i = i + 1
+                }
+                return new_array_from(r, out)
             }
-            k = k + 1
-        }
-        let ov: Gc[JsVal] = out
-        return ov
-    }
-    if id == B_SP_PADSTART || id == B_SP_PADEND {
-        let tlen: u64 = try interp.to_length(r, arg(r, args, 0))
-        let target: f64 = tlen as f64
-        if (target as u64) <= n {
-            return s
-        }
-        var filler: Gc[JsVal] = val.str_empty(r)
-        var sp: [u8; 1] = " "
-        filler = try val.str_from_ascii(r, &sp[0], 1)
-        if !val.is_undefined(arg(r, args, 1)) {
-            filler = try interp.to_string(r, arg(r, args, 1))
-        }
-        if val.str_len(filler) == 0 {
-            return s
-        }
-        let need: u64 = (target as u64) - n
-        let pad: Gc[JsStr] = try val.str_new(r)
-        var i: u64 = 0
-        while i < need {
-            let ok: bool = try val.str_push(pad,
-                val.str_at(filler, i % val.str_len(filler)))
-            i = i + 1
-        }
-        let pv: Gc[JsVal] = pad
-        if id == B_SP_PADSTART {
-            return val.str_concat(r, pv, s)
-        }
-        return val.str_concat(r, s, pv)
-    }
-    if id == B_SP_SPLIT {
-        let out: Gc[GcVec] = try interp.args_new(r)
-        let sepv: Gc[JsVal] = arg(r, args, 0)
-        if val.is_undefined(sepv) {
-            let ok: bool = try gcvec_append[JsVal](out, s)
-            return new_array_from(r, out)
-        }
-        let sep: Gc[JsVal] = try interp.to_string(r, sepv)
-        if thrown(r) {
-            return val.realm_undefined(r)
-        }
-        let m: u64 = val.str_len(sep)
-        if m == 0 {
-            var i: u64 = 0
-            while i < n {
-                let piece: Gc[JsVal] = try val.str_slice(r, s, i, i + 1)
+            var from: u64 = 0
+            while true {
+                let at: i64 = val.str_index_of(s, sep, from)
+                if at < 0 {
+                    let piece: Gc[JsVal] = try val.str_slice(r, s, from, n)
+                    let ok: bool = try gcvec_append[JsVal](out, piece)
+                    break
+                }
+                let piece: Gc[JsVal] = try val.str_slice(r, s, from, at as u64)
                 let ok: bool = try gcvec_append[JsVal](out, piece)
-                i = i + 1
+                from = (at as u64) + m
             }
             return new_array_from(r, out)
         }
-        var from: u64 = 0
-        while true {
-            let at: i64 = val.str_index_of(s, sep, from)
+        if id == B_SP_REPLACE {
+            let pat: Gc[JsVal] = try interp.to_string(r, arg(r, args, 0))
+            if thrown(r) {
+                return val.realm_undefined(r)
+            }
+            let at: i64 = val.str_index_of(s, pat, 0)
             if at < 0 {
-                let piece: Gc[JsVal] = try val.str_slice(r, s, from, n)
-                let ok: bool = try gcvec_append[JsVal](out, piece)
-                break
+                return s
             }
-            let piece: Gc[JsVal] = try val.str_slice(r, s, from, at as u64)
-            let ok: bool = try gcvec_append[JsVal](out, piece)
-            from = (at as u64) + m
-        }
-        return new_array_from(r, out)
-    }
-    if id == B_SP_REPLACE {
-        let pat: Gc[JsVal] = try interp.to_string(r, arg(r, args, 0))
-        if thrown(r) {
-            return val.realm_undefined(r)
-        }
-        let at: i64 = val.str_index_of(s, pat, 0)
-        if at < 0 {
-            return s
-        }
-        var rep: Gc[JsVal] = val.str_empty(r)
-        if val.is_callable(arg(r, args, 1)) {
-            let ca: Gc[GcVec] = try interp.args_new(r)
-            let ok1: bool = try gcvec_append[JsVal](ca, pat)
-            let iv: Gc[JsVal] = try val.realm_num(r, at as f64)
-            let ok2: bool = try gcvec_append[JsVal](ca, iv)
-            let ok3: bool = try gcvec_append[JsVal](ca, s)
-            let res: Gc[JsVal] = try interp.call_function(r, arg(r, args, 1),
-                val.realm_undefined(r), ca)
+            var rep: Gc[JsVal] = val.str_empty(r)
+            if val.is_callable(arg(r, args, 1)) {
+                let ca: Gc[GcVec] = try interp.args_new(r)
+                let ok1: bool = try gcvec_append[JsVal](ca, pat)
+                let iv: Gc[JsVal] = try val.realm_num(r, at as f64)
+                let ok2: bool = try gcvec_append[JsVal](ca, iv)
+                let ok3: bool = try gcvec_append[JsVal](ca, s)
+                let res: Gc[JsVal] = try interp.call_function(r, arg(r, args, 1),
+                    val.realm_undefined(r), ca)
+                if thrown(r) {
+                    return val.realm_undefined(r)
+                }
+                rep = try interp.to_string(r, res)
+            } else {
+                rep = try interp.to_string(r, arg(r, args, 1))
+            }
             if thrown(r) {
                 return val.realm_undefined(r)
             }
-            rep = try interp.to_string(r, res)
-        } else {
-            rep = try interp.to_string(r, arg(r, args, 1))
+            let head: Gc[JsVal] = try val.str_slice(r, s, 0, at as u64)
+            let tail: Gc[JsVal] = try val.str_slice(r, s,
+                (at as u64) + val.str_len(pat), n)
+            let a: Gc[JsVal] = try val.str_concat(r, head, rep)
+            return val.str_concat(r, a, tail)
         }
-        if thrown(r) {
-            return val.realm_undefined(r)
-        }
-        let head: Gc[JsVal] = try val.str_slice(r, s, 0, at as u64)
-        let tail: Gc[JsVal] = try val.str_slice(r, s,
-            (at as u64) + val.str_len(pat), n)
-        let a: Gc[JsVal] = try val.str_concat(r, head, rep)
-        return val.str_concat(r, a, tail)
+        return val.realm_undefined(r)
     }
-    return val.realm_undefined(r)
 }
 
 // -------------------------------------------------------------- Number
 
 fn number_fn(r: Gc[Realm], id: u64, this: Gc[JsVal], args: Gc[GcVec],
     nt: Gc[JsObj]) -> AllocError!Gc[JsVal] {
-    if id == B_NUMBER_CTOR {
-        var x: f64 = 0.0
-        if nargs(args) > 0 {
-            // 21.1.1.1: `Number(aBigInt)` is allowed and gives the nearest
-            // double -- only the IMPLICIT conversion is a TypeError.
-            let a0: Gc[JsVal] = arg(r, args, 0)
-            let prim: Gc[JsVal] = try interp.to_primitive_pub(r, a0, 1)
-            if thrown(r) {
-                return val.realm_undefined(r)
-            }
-            if val.is_bigint(prim) {
-                let bv: Gc[JsVal] = try val.realm_num(r, bigint.bi_to_f64(prim))
-                if (nt as *mut u8 as u64) == 0 {
-                    return bv
+    unsafe {
+        if id == B_NUMBER_CTOR {
+            var x: f64 = 0.0
+            if nargs(args) > 0 {
+                // 21.1.1.1: `Number(aBigInt)` is allowed and gives the nearest
+                // double -- only the IMPLICIT conversion is a TypeError.
+                let a0: Gc[JsVal] = arg(r, args, 0)
+                let prim: Gc[JsVal] = try interp.to_primitive_pub(r, a0, 1)
+                if thrown(r) {
+                    return val.realm_undefined(r)
                 }
-                let bo: Gc[JsObj] = try interp.to_object(r, bv)
-                let bov: Gc[JsVal] = bo
-                return bov
+                if val.is_bigint(prim) {
+                    let bv: Gc[JsVal] = try val.realm_num(r, bigint.bi_to_f64(prim))
+                    if (nt as *mut u8 as u64) == 0 {
+                        return bv
+                    }
+                    let bo: Gc[JsObj] = try interp.to_object(r, bv)
+                    let bov: Gc[JsVal] = bo
+                    return bov
+                }
+                x = math.math_f64(try interp.to_number(r, prim))
+                if thrown(r) {
+                    return val.realm_undefined(r)
+                }
             }
-            x = math.math_f64(try interp.to_number(r, prim))
-            if thrown(r) {
-                return val.realm_undefined(r)
+            let v: Gc[JsVal] = try val.realm_num(r, x)
+            if (nt as *mut u8 as u64) == 0 {
+                return v
+            }
+            let o: Gc[JsObj] = try interp.to_object(r, v)
+            let ov: Gc[JsVal] = o
+            return ov
+        }
+        if id == B_NUM_ISNAN || id == B_NUM_ISFINITE || id == B_NUM_ISINTEGER || id == B_NUM_ISSAFE {
+            let v: Gc[JsVal] = arg(r, args, 0)
+            if val.val_tag(v) != val.TAG_NUM {
+                return val.realm_bool(r, false)
+            }
+            let x: f64 = val.num_value(v)
+            if id == B_NUM_ISNAN {
+                return val.realm_bool(r, math.is_nan(x))
+            }
+            if id == B_NUM_ISFINITE {
+                return val.realm_bool(r, math.is_finite(x))
+            }
+            if !math.is_finite(x) || math.trunc(x) != x {
+                return val.realm_bool(r, false)
+            }
+            if id == B_NUM_ISSAFE {
+                return val.realm_bool(r, math.fabs(x) <= max_safe_integer())
+            }
+            return val.realm_bool(r, true)
+        }
+        let p: Gc[JsVal] = this_prim(r, this, val.TAG_NUM)
+        if (p as *mut u8 as u64) == 0 {
+            var m: [u8; 25] = "not a Number             "
+            return type_err(r, &m[0], 12)
+        }
+        let x: f64 = val.num_value(p)
+        if id == B_NP_VALUEOF {
+            return p
+        }
+        if id == B_NP_TOFIXED {
+            let d: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 0)))
+            if d < 0.0 || d > 100.0 {
+                var m: [u8; 30] = "toFixed digits out of range   "
+                return interp.throw_error(r, interp.ERR_RANGE, &m[0], 27)
+            }
+            return to_fixed(r, x, d as u64)
+        }
+        // toString with a radix.
+        if nargs(args) > 0 && !val.is_undefined(arg(r, args, 0)) {
+            let rx: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 0)))
+            if rx < 2.0 || rx > 36.0 {
+                var m: [u8; 27] = "toString radix out of range"
+                return interp.throw_error(r, interp.ERR_RANGE, &m[0], 27)
+            }
+            if rx != 10.0 {
+                return radix_string(r, x, rx as u32)
             }
         }
-        let v: Gc[JsVal] = try val.realm_num(r, x)
-        if (nt as *mut u8 as u64) == 0 {
-            return v
-        }
-        let o: Gc[JsObj] = try interp.to_object(r, v)
-        let ov: Gc[JsVal] = o
-        return ov
+        return interp.number_to_string(r, x)
     }
-    if id == B_NUM_ISNAN || id == B_NUM_ISFINITE || id == B_NUM_ISINTEGER || id == B_NUM_ISSAFE {
-        let v: Gc[JsVal] = arg(r, args, 0)
-        if val.val_tag(v) != val.TAG_NUM {
-            return val.realm_bool(r, false)
-        }
-        let x: f64 = val.num_value(v)
-        if id == B_NUM_ISNAN {
-            return val.realm_bool(r, math.is_nan(x))
-        }
-        if id == B_NUM_ISFINITE {
-            return val.realm_bool(r, math.is_finite(x))
-        }
-        if !math.is_finite(x) || math.trunc(x) != x {
-            return val.realm_bool(r, false)
-        }
-        if id == B_NUM_ISSAFE {
-            return val.realm_bool(r, math.fabs(x) <= max_safe_integer())
-        }
-        return val.realm_bool(r, true)
-    }
-    let p: Gc[JsVal] = this_prim(r, this, val.TAG_NUM)
-    if (p as *mut u8 as u64) == 0 {
-        var m: [u8; 25] = "not a Number             "
-        return type_err(r, &m[0], 12)
-    }
-    let x: f64 = val.num_value(p)
-    if id == B_NP_VALUEOF {
-        return p
-    }
-    if id == B_NP_TOFIXED {
-        let d: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 0)))
-        if d < 0.0 || d > 100.0 {
-            var m: [u8; 30] = "toFixed digits out of range   "
-            return interp.throw_error(r, interp.ERR_RANGE, &m[0], 27)
-        }
-        return to_fixed(r, x, d as u64)
-    }
-    // toString with a radix.
-    if nargs(args) > 0 && !val.is_undefined(arg(r, args, 0)) {
-        let rx: f64 = math.math_f64(try interp.to_integer(r, arg(r, args, 0)))
-        if rx < 2.0 || rx > 36.0 {
-            var m: [u8; 27] = "toString radix out of range"
-            return interp.throw_error(r, interp.ERR_RANGE, &m[0], 27)
-        }
-        if rx != 10.0 {
-            return radix_string(r, x, rx as u32)
-        }
-    }
-    return interp.number_to_string(r, x)
 }
 
 // A number in a radix other than ten -- the integer part exactly, the
@@ -2570,25 +2598,27 @@ fn to_fixed(r: Gc[Realm], x: f64, d: u64) -> AllocError!Gc[JsVal] {
 
 fn boolean_fn(r: Gc[Realm], id: u64, this: Gc[JsVal], args: Gc[GcVec],
     nt: Gc[JsObj]) -> AllocError!Gc[JsVal] {
-    if id == B_BOOLEAN_CTOR {
-        let b: bool = interp.to_boolean(r, arg(r, args, 0))
-        let v: Gc[JsVal] = val.realm_bool(r, b)
-        if (nt as *mut u8 as u64) == 0 {
-            return v
+    unsafe {
+        if id == B_BOOLEAN_CTOR {
+            let b: bool = interp.to_boolean(r, arg(r, args, 0))
+            let v: Gc[JsVal] = val.realm_bool(r, b)
+            if (nt as *mut u8 as u64) == 0 {
+                return v
+            }
+            let o: Gc[JsObj] = try interp.to_object(r, v)
+            let ov: Gc[JsVal] = o
+            return ov
         }
-        let o: Gc[JsObj] = try interp.to_object(r, v)
-        let ov: Gc[JsVal] = o
-        return ov
+        let p: Gc[JsVal] = this_prim(r, this, val.TAG_BOOL)
+        if (p as *mut u8 as u64) == 0 {
+            var m: [u8; 26] = "not a Boolean             "
+            return type_err(r, &m[0], 13)
+        }
+        if id == B_BP_VALUEOF {
+            return p
+        }
+        return interp.to_string(r, p)
     }
-    let p: Gc[JsVal] = this_prim(r, this, val.TAG_BOOL)
-    if (p as *mut u8 as u64) == 0 {
-        var m: [u8; 26] = "not a Boolean             "
-        return type_err(r, &m[0], 13)
-    }
-    if id == B_BP_VALUEOF {
-        return p
-    }
-    return interp.to_string(r, p)
 }
 
 // ------------------------------------------------------------ Map / Set
@@ -2601,123 +2631,125 @@ fn boolean_fn(r: Gc[Realm], id: u64, this: Gc[JsVal], args: Gc[GcVec],
 
 fn collection_fn(r: Gc[Realm], id: u64, this: Gc[JsVal], args: Gc[GcVec],
     nt: Gc[JsObj]) -> AllocError!Gc[JsVal] {
-    if id == B_MAP_CTOR || id == B_SET_CTOR {
-        if (nt as *mut u8 as u64) == 0 {
-            var m: [u8; 34] = "Constructor requires 'new'        "
-            return type_err(r, &m[0], 28)
-        }
-        var which: u64 = val.PROTO_MAP
-        var cls: u64 = val.CLS_MAP
-        if id == B_SET_CTOR {
-            which = val.PROTO_SET
-            cls = val.CLS_SET
-        }
-        let o: Gc[JsObj] = try val.obj_new_proto(r, val.realm_proto(r, which))
-        o.cls = cls
-        o.elems = try gcvec_new()
-        o.len = 0
-        let ov: Gc[JsVal] = o
-        let init: Gc[JsVal] = arg(r, args, 0)
-        if !val.is_nullish(init) {
-            let items: Gc[GcVec] = try interp.iterate_values(r, init)
-            if thrown(r) {
-                return val.realm_undefined(r)
+    unsafe {
+        if id == B_MAP_CTOR || id == B_SET_CTOR {
+            if (nt as *mut u8 as u64) == 0 {
+                var m: [u8; 34] = "Constructor requires 'new'        "
+                return type_err(r, &m[0], 28)
             }
-            var i: u64 = 0
-            while i < gcvec_length(items) {
-                let e: Gc[JsVal] = gcvec_read[JsVal](items, i)
-                if id == B_SET_CTOR {
-                    let ok: bool = try coll_add(r, o, e, e, false)
-                } else {
-                    let k: Gc[JsVal] = try aget(r, e, 0)
-                    let v: Gc[JsVal] = try aget(r, e, 1)
-                    let ok: bool = try coll_add(r, o, k, v, true)
+            var which: u64 = val.PROTO_MAP
+            var cls: u64 = val.CLS_MAP
+            if id == B_SET_CTOR {
+                which = val.PROTO_SET
+                cls = val.CLS_SET
+            }
+            let o: Gc[JsObj] = try val.obj_new_proto(r, val.realm_proto(r, which))
+            o.cls = cls
+            o.elems = try gcvec_new()
+            o.len = 0
+            let ov: Gc[JsVal] = o
+            let init: Gc[JsVal] = arg(r, args, 0)
+            if !val.is_nullish(init) {
+                let items: Gc[GcVec] = try interp.iterate_values(r, init)
+                if thrown(r) {
+                    return val.realm_undefined(r)
                 }
-                i = i + 1
+                var i: u64 = 0
+                while i < gcvec_length(items) {
+                    let e: Gc[JsVal] = gcvec_read[JsVal](items, i)
+                    if id == B_SET_CTOR {
+                        let ok: bool = try coll_add(r, o, e, e, false)
+                    } else {
+                        let k: Gc[JsVal] = try aget(r, e, 0)
+                        let v: Gc[JsVal] = try aget(r, e, 1)
+                        let ok: bool = try coll_add(r, o, k, v, true)
+                    }
+                    i = i + 1
+                }
             }
+            return ov
         }
-        return ov
-    }
-    let o: Gc[JsObj] = val.as_obj(this)
-    if (o as *mut u8 as u64) == 0 || (o.cls != val.CLS_MAP && o.cls != val.CLS_SET) {
-        var m: [u8; 30] = "not a Map or Set              "
-        return type_err(r, &m[0], 17)
-    }
-    let paired: bool = o.cls == val.CLS_MAP
-    var step: u64 = 1
-    if paired {
-        step = 2
-    }
-    if id == B_COLL_SIZE {
-        return val.realm_num(r, (val.elems_len(o) / step) as f64)
-    }
-    if id == B_MP_CLEAR || id == B_SP_CLEAR {
-        o.elems = try gcvec_new()
-        return val.realm_undefined(r)
-    }
-    if id == B_MP_FOREACH || id == B_SP_FOREACH {
-        let f: Gc[JsVal] = arg(r, args, 0)
-        if !val.is_callable(f) {
-            var m: [u8; 25] = "callback is not a functio"
-            return type_err(r, &m[0], 25)
+        let o: Gc[JsObj] = val.as_obj(this)
+        if (o as *mut u8 as u64) == 0 || (o.cls != val.CLS_MAP && o.cls != val.CLS_SET) {
+            var m: [u8; 30] = "not a Map or Set              "
+            return type_err(r, &m[0], 17)
         }
-        var i: u64 = 0
-        while i < val.elems_len(o) {
-            let k: Gc[JsVal] = val.elems_get(r, o, i)
-            var v: Gc[JsVal] = k
-            if paired {
-                v = val.elems_get(r, o, i + 1)
-            }
-            let ca: Gc[GcVec] = try interp.args_new(r)
-            let ok1: bool = try gcvec_append[JsVal](ca, v)
-            let ok2: bool = try gcvec_append[JsVal](ca, k)
-            let ok3: bool = try gcvec_append[JsVal](ca, this)
-            let res: Gc[JsVal] = try interp.call_function(r, f,
-                arg(r, args, 1), ca)
-            if thrown(r) {
-                return val.realm_undefined(r)
-            }
-            i = i + step
+        let paired: bool = o.cls == val.CLS_MAP
+        var step: u64 = 1
+        if paired {
+            step = 2
         }
-        return val.realm_undefined(r)
-    }
-    let key: Gc[JsVal] = arg(r, args, 0)
-    let at: i64 = coll_find(r, o, key, step)
-    if id == B_MP_HAS || id == B_SP_HAS {
-        return val.realm_bool(r, at >= 0)
-    }
-    if id == B_MP_GET {
-        if at < 0 {
+        if id == B_COLL_SIZE {
+            return val.realm_num(r, (val.elems_len(o) / step) as f64)
+        }
+        if id == B_MP_CLEAR || id == B_SP_CLEAR {
+            o.elems = try gcvec_new()
             return val.realm_undefined(r)
         }
-        return val.elems_get(r, o, (at as u64) + 1)
-    }
-    if id == B_MP_DELETE || id == B_SP_DELETE {
-        if at < 0 {
-            return val.realm_bool(r, false)
+        if id == B_MP_FOREACH || id == B_SP_FOREACH {
+            let f: Gc[JsVal] = arg(r, args, 0)
+            if !val.is_callable(f) {
+                var m: [u8; 25] = "callback is not a functio"
+                return type_err(r, &m[0], 25)
+            }
+            var i: u64 = 0
+            while i < val.elems_len(o) {
+                let k: Gc[JsVal] = val.elems_get(r, o, i)
+                var v: Gc[JsVal] = k
+                if paired {
+                    v = val.elems_get(r, o, i + 1)
+                }
+                let ca: Gc[GcVec] = try interp.args_new(r)
+                let ok1: bool = try gcvec_append[JsVal](ca, v)
+                let ok2: bool = try gcvec_append[JsVal](ca, k)
+                let ok3: bool = try gcvec_append[JsVal](ca, this)
+                let res: Gc[JsVal] = try interp.call_function(r, f,
+                    arg(r, args, 1), ca)
+                if thrown(r) {
+                    return val.realm_undefined(r)
+                }
+                i = i + step
+            }
+            return val.realm_undefined(r)
         }
-        var i: u64 = at as u64
-        while i + step < val.elems_len(o) {
-            let ok: bool = try val.elems_set(r, o, i,
-                val.elems_get(r, o, i + step))
-            i = i + 1
+        let key: Gc[JsVal] = arg(r, args, 0)
+        let at: i64 = coll_find(r, o, key, step)
+        if id == B_MP_HAS || id == B_SP_HAS {
+            return val.realm_bool(r, at >= 0)
         }
-        var k: u64 = 0
-        while k < step {
-            let ok: bool = gcvec_remove(o.elems, val.elems_len(o) - 1)
-            k = k + 1
+        if id == B_MP_GET {
+            if at < 0 {
+                return val.realm_undefined(r)
+            }
+            return val.elems_get(r, o, (at as u64) + 1)
         }
-        return val.realm_bool(r, true)
+        if id == B_MP_DELETE || id == B_SP_DELETE {
+            if at < 0 {
+                return val.realm_bool(r, false)
+            }
+            var i: u64 = at as u64
+            while i + step < val.elems_len(o) {
+                let ok: bool = try val.elems_set(r, o, i,
+                    val.elems_get(r, o, i + step))
+                i = i + 1
+            }
+            var k: u64 = 0
+            while k < step {
+                let ok: bool = gcvec_remove(o.elems, val.elems_len(o) - 1)
+                k = k + 1
+            }
+            return val.realm_bool(r, true)
+        }
+        if id == B_MP_SET {
+            let ok: bool = try coll_add(r, o, key, arg(r, args, 1), true)
+            return this
+        }
+        if id == B_SP_ADD {
+            let ok: bool = try coll_add(r, o, key, key, false)
+            return this
+        }
+        return val.realm_undefined(r)
     }
-    if id == B_MP_SET {
-        let ok: bool = try coll_add(r, o, key, arg(r, args, 1), true)
-        return this
-    }
-    if id == B_SP_ADD {
-        let ok: bool = try coll_add(r, o, key, key, false)
-        return this
-    }
-    return val.realm_undefined(r)
 }
 
 fn coll_find(r: Gc[Realm], o: Gc[JsObj], key: Gc[JsVal], step: u64) -> i64 {
@@ -2801,12 +2833,14 @@ fn json_fn(r: Gc[Realm], id: u64, args: Gc[GcVec]) -> AllocError!Gc[JsVal] {
 }
 
 fn json_push_ascii(out: Gc[JsStr], p: *mut u8, n: usize) -> AllocError!bool {
-    var i: usize = 0
-    while i < n {
-        let ok: bool = try val.str_push(out, (*((p as usize + i) as *mut u8)) as u32)
-        i = i + 1
+    unsafe {
+        var i: usize = 0
+        while i < n {
+            let ok: bool = try val.str_push(out, (*((p as usize + i) as *mut u8)) as u32)
+            i = i + 1
+        }
+        return true
     }
-    return true
 }
 
 fn json_nl(r: Gc[Realm], out: Gc[JsStr], indent: u64,
@@ -2868,159 +2902,163 @@ fn json_quote(r: Gc[Realm], out: Gc[JsStr], s: Gc[JsVal]) -> AllocError!bool {
 // all -- `undefined` and a function produce NOTHING, not "undefined".
 fn json_write(r: Gc[Realm], out: Gc[JsStr], v0: Gc[JsVal], indent: u64,
     depth: u64, wrote: *mut bool) -> AllocError!bool {
-    *wrote = false
-    var v: Gc[JsVal] = v0
-    // toJSON is honoured (25.5.2 step 2).
-    if val.val_tag(v) == val.TAG_OBJ {
-        var tj: [u8; 6] = "toJSON"
-        let k: u64 = try key_ascii(r, &tj[0], 6)
-        let f: Gc[JsVal] = try interp.get_prop(r, v, k)
-        if val.is_callable(f) {
-            let ca: Gc[GcVec] = try interp.args_new(r)
-            v = try interp.call_function(r, f, v, ca)
-            if thrown(r) {
-                return false
+    unsafe {
+        *wrote = false
+        var v: Gc[JsVal] = v0
+        // toJSON is honoured (25.5.2 step 2).
+        if val.val_tag(v) == val.TAG_OBJ {
+            var tj: [u8; 6] = "toJSON"
+            let k: u64 = try key_ascii(r, &tj[0], 6)
+            let f: Gc[JsVal] = try interp.get_prop(r, v, k)
+            if val.is_callable(f) {
+                let ca: Gc[GcVec] = try interp.args_new(r)
+                v = try interp.call_function(r, f, v, ca)
+                if thrown(r) {
+                    return false
+                }
             }
         }
-    }
-    let t: u64 = val.val_tag(v)
-    if t == val.TAG_NULL {
-        var m: [u8; 4] = "null"
-        let ok: bool = try json_push_ascii(out, &m[0], 4)
-        *wrote = true
-        return true
-    }
-    if t == val.TAG_BOOL {
-        if val.bool_value(v) {
-            var m: [u8; 4] = "true"
-            let ok: bool = try json_push_ascii(out, &m[0], 4)
-        } else {
-            var m2: [u8; 5] = "false"
-            let ok: bool = try json_push_ascii(out, &m2[0], 5)
-        }
-        *wrote = true
-        return true
-    }
-    if t == val.TAG_NUM {
-        let x: f64 = val.num_value(v)
-        if !math.is_finite(x) {
+        let t: u64 = val.val_tag(v)
+        if t == val.TAG_NULL {
             var m: [u8; 4] = "null"
             let ok: bool = try json_push_ascii(out, &m[0], 4)
-        } else {
-            let s: Gc[JsVal] = try interp.number_to_string(r, x)
+            *wrote = true
+            return true
+        }
+        if t == val.TAG_BOOL {
+            if val.bool_value(v) {
+                var m: [u8; 4] = "true"
+                let ok: bool = try json_push_ascii(out, &m[0], 4)
+            } else {
+                var m2: [u8; 5] = "false"
+                let ok: bool = try json_push_ascii(out, &m2[0], 5)
+            }
+            *wrote = true
+            return true
+        }
+        if t == val.TAG_NUM {
+            let x: f64 = val.num_value(v)
+            if !math.is_finite(x) {
+                var m: [u8; 4] = "null"
+                let ok: bool = try json_push_ascii(out, &m[0], 4)
+            } else {
+                let s: Gc[JsVal] = try interp.number_to_string(r, x)
+                var i: u64 = 0
+                while i < val.str_len(s) {
+                    let ok: bool = try val.str_push(out, val.str_at(s, i))
+                    i = i + 1
+                }
+            }
+            *wrote = true
+            return true
+        }
+        if t == val.TAG_STR {
+            let ok: bool = try json_quote(r, out, v)
+            *wrote = true
+            return true
+        }
+        if t != val.TAG_OBJ {
+            return true
+        }
+        if val.is_callable(v) {
+            return true
+        }
+        let o: Gc[JsObj] = val.as_obj(v)
+        // A boxed primitive is serialized as the primitive.
+        if o.cls == val.CLS_NUMBER || o.cls == val.CLS_STRING || o.cls == val.CLS_BOOLEAN {
+            return json_write(r, out, o.prim, indent, depth, wrote)
+        }
+        if o.cls == val.CLS_ARRAY {
+            let ok0: bool = try val.str_push(out, 91 as u32)
             var i: u64 = 0
-            while i < val.str_len(s) {
-                let ok: bool = try val.str_push(out, val.str_at(s, i))
+            while i < o.len {
+                if i > 0 {
+                    let ok: bool = try val.str_push(out, 44 as u32)
+                }
+                let ok1: bool = try json_nl(r, out, indent, depth + 1)
+                let e: Gc[JsVal] = try aget(r, v, i)
+                if thrown(r) {
+                    return false
+                }
+                var w: bool = false
+                let ok2: bool = try json_write(r, out, e, indent, depth + 1, &w)
+                if thrown(r) {
+                    return false
+                }
+                if !w {
+                    var m: [u8; 4] = "null"
+                    let ok3: bool = try json_push_ascii(out, &m[0], 4)
+                }
                 i = i + 1
             }
+            if o.len > 0 {
+                let ok: bool = try json_nl(r, out, indent, depth)
+            }
+            let ok4: bool = try val.str_push(out, 93 as u32)
+            *wrote = true
+            return true
         }
-        *wrote = true
-        return true
-    }
-    if t == val.TAG_STR {
-        let ok: bool = try json_quote(r, out, v)
-        *wrote = true
-        return true
-    }
-    if t != val.TAG_OBJ {
-        return true
-    }
-    if val.is_callable(v) {
-        return true
-    }
-    let o: Gc[JsObj] = val.as_obj(v)
-    // A boxed primitive is serialized as the primitive.
-    if o.cls == val.CLS_NUMBER || o.cls == val.CLS_STRING || o.cls == val.CLS_BOOLEAN {
-        return json_write(r, out, o.prim, indent, depth, wrote)
-    }
-    if o.cls == val.CLS_ARRAY {
-        let ok0: bool = try val.str_push(out, 91 as u32)
+        let ok0: bool = try val.str_push(out, 123 as u32)
+        let keys: Gc[GcVec] = try val.obj_own_string_keys(r, o)
+        var first: bool = true
         var i: u64 = 0
-        while i < o.len {
-            if i > 0 {
-                let ok: bool = try val.str_push(out, 44 as u32)
+        while i < gcvec_length(keys) {
+            let k: u64 = gcvec_read_raw(keys, i)
+            var enumerable: bool = true
+            let p: Gc[Prop] = val.obj_get_own(o, k)
+            if (p as *mut u8 as u64) != 0 {
+                enumerable = val.prop_attrs(p) & val.A_ENUMERABLE != 0
             }
-            let ok1: bool = try json_nl(r, out, indent, depth + 1)
-            let e: Gc[JsVal] = try aget(r, v, i)
-            if thrown(r) {
-                return false
-            }
-            var w: bool = false
-            let ok2: bool = try json_write(r, out, e, indent, depth + 1, &w)
-            if thrown(r) {
-                return false
-            }
-            if !w {
-                var m: [u8; 4] = "null"
-                let ok3: bool = try json_push_ascii(out, &m[0], 4)
+            if enumerable {
+                let pv: Gc[JsVal] = try interp.get_prop(r, v, k)
+                if thrown(r) {
+                    return false
+                }
+                // Look ahead: a value that writes nothing drops the key too.
+                let probe: Gc[JsStr] = try val.str_new(r)
+                var w: bool = false
+                let okp: bool = try json_write(r, probe, pv, indent, depth + 1, &w)
+                if thrown(r) {
+                    return false
+                }
+                if w {
+                    if !first {
+                        let ok: bool = try val.str_push(out, 44 as u32)
+                    }
+                    first = false
+                    let ok1: bool = try json_nl(r, out, indent, depth + 1)
+                    let ok2: bool = try json_quote(r, out, val.key_name_str(r, k))
+                    let ok3: bool = try val.str_push(out, 58 as u32)
+                    if indent > 0 {
+                        let ok4: bool = try val.str_push(out, 32 as u32)
+                    }
+                    var j: u64 = 0
+                    while j < val.str_len(probe) {
+                        let ok5: bool = try val.str_push(out, val.str_at(probe, j))
+                        j = j + 1
+                    }
+                }
             }
             i = i + 1
         }
-        if o.len > 0 {
+        if !first {
             let ok: bool = try json_nl(r, out, indent, depth)
         }
-        let ok4: bool = try val.str_push(out, 93 as u32)
+        let ok5: bool = try val.str_push(out, 125 as u32)
         *wrote = true
         return true
     }
-    let ok0: bool = try val.str_push(out, 123 as u32)
-    let keys: Gc[GcVec] = try val.obj_own_string_keys(r, o)
-    var first: bool = true
-    var i: u64 = 0
-    while i < gcvec_length(keys) {
-        let k: u64 = gcvec_read_raw(keys, i)
-        var enumerable: bool = true
-        let p: Gc[Prop] = val.obj_get_own(o, k)
-        if (p as *mut u8 as u64) != 0 {
-            enumerable = val.prop_attrs(p) & val.A_ENUMERABLE != 0
-        }
-        if enumerable {
-            let pv: Gc[JsVal] = try interp.get_prop(r, v, k)
-            if thrown(r) {
-                return false
-            }
-            // Look ahead: a value that writes nothing drops the key too.
-            let probe: Gc[JsStr] = try val.str_new(r)
-            var w: bool = false
-            let okp: bool = try json_write(r, probe, pv, indent, depth + 1, &w)
-            if thrown(r) {
-                return false
-            }
-            if w {
-                if !first {
-                    let ok: bool = try val.str_push(out, 44 as u32)
-                }
-                first = false
-                let ok1: bool = try json_nl(r, out, indent, depth + 1)
-                let ok2: bool = try json_quote(r, out, val.key_name_str(r, k))
-                let ok3: bool = try val.str_push(out, 58 as u32)
-                if indent > 0 {
-                    let ok4: bool = try val.str_push(out, 32 as u32)
-                }
-                var j: u64 = 0
-                while j < val.str_len(probe) {
-                    let ok5: bool = try val.str_push(out, val.str_at(probe, j))
-                    j = j + 1
-                }
-            }
-        }
-        i = i + 1
-    }
-    if !first {
-        let ok: bool = try json_nl(r, out, indent, depth)
-    }
-    let ok5: bool = try val.str_push(out, 125 as u32)
-    *wrote = true
-    return true
 }
 
 fn json_skip_ws(s: Gc[JsVal], pos: *mut u64) {
-    while *pos < val.str_len(s) {
-        let c: u32 = val.str_at(s, *pos)
-        if c != 32 as u32 && c != 9 as u32 && c != 10 as u32 && c != 13 as u32 {
-            return
+    unsafe {
+        while *pos < val.str_len(s) {
+            let c: u32 = val.str_at(s, *pos)
+            if c != 32 as u32 && c != 9 as u32 && c != 10 as u32 && c != 13 as u32 {
+                return
+            }
+            *pos = *pos + 1
         }
-        *pos = *pos + 1
     }
 }
 
@@ -3030,203 +3068,209 @@ fn json_syntax(r: Gc[Realm]) -> AllocError!Gc[JsVal] {
 }
 
 fn json_read(r: Gc[Realm], s: Gc[JsVal], pos: *mut u64) -> AllocError!Gc[JsVal] {
-    json_skip_ws(s, pos)
-    if *pos >= val.str_len(s) {
-        return json_syntax(r)
-    }
-    let c: u32 = val.str_at(s, *pos)
-    if c == 123 as u32 {
-        *pos = *pos + 1
-        let o: Gc[JsObj] = try val.obj_new(r)
-        let ov: Gc[JsVal] = o
+    unsafe {
         json_skip_ws(s, pos)
-        if *pos < val.str_len(s) && val.str_at(s, *pos) == 125 as u32 {
-            *pos = *pos + 1
-            return ov
-        }
-        while true {
-            json_skip_ws(s, pos)
-            if *pos >= val.str_len(s) || val.str_at(s, *pos) != 34 as u32 {
-                return json_syntax(r)
-            }
-            let key: Gc[JsVal] = try json_string(r, s, pos)
-            if thrown(r) {
-                return val.realm_undefined(r)
-            }
-            json_skip_ws(s, pos)
-            if *pos >= val.str_len(s) || val.str_at(s, *pos) != 58 as u32 {
-                return json_syntax(r)
-            }
-            *pos = *pos + 1
-            let v: Gc[JsVal] = try json_read(r, s, pos)
-            if thrown(r) {
-                return val.realm_undefined(r)
-            }
-            let k: u64 = try val.key_for_str(r, key)
-            let ok: bool = try interp.define_value(r, o, k, v, val.A_DEFAULT)
-            json_skip_ws(s, pos)
-            if *pos < val.str_len(s) && val.str_at(s, *pos) == 44 as u32 {
-                *pos = *pos + 1
-                continue
-            }
-            if *pos < val.str_len(s) && val.str_at(s, *pos) == 125 as u32 {
-                *pos = *pos + 1
-                return ov
-            }
-            return json_syntax(r)
-        }
-    }
-    if c == 91 as u32 {
-        *pos = *pos + 1
-        let a: Gc[JsObj] = try val.array_new(r)
-        let av: Gc[JsVal] = a
-        json_skip_ws(s, pos)
-        if *pos < val.str_len(s) && val.str_at(s, *pos) == 93 as u32 {
-            *pos = *pos + 1
-            return av
-        }
-        while true {
-            let v: Gc[JsVal] = try json_read(r, s, pos)
-            if thrown(r) {
-                return val.realm_undefined(r)
-            }
-            let ok: bool = try val.elems_push(r, a, v)
-            a.len = a.len + 1
-            json_skip_ws(s, pos)
-            if *pos < val.str_len(s) && val.str_at(s, *pos) == 44 as u32 {
-                *pos = *pos + 1
-                continue
-            }
-            if *pos < val.str_len(s) && val.str_at(s, *pos) == 93 as u32 {
-                *pos = *pos + 1
-                return av
-            }
-            return json_syntax(r)
-        }
-    }
-    if c == 34 as u32 {
-        return json_string(r, s, pos)
-    }
-    if c == 116 as u32 {
-        let ok: bool = try json_word(r, s, pos, 4)
-        if !ok {
-            return json_syntax(r)
-        }
-        return val.realm_bool(r, true)
-    }
-    if c == 102 as u32 {
-        let ok: bool = try json_word(r, s, pos, 5)
-        if !ok {
-            return json_syntax(r)
-        }
-        return val.realm_bool(r, false)
-    }
-    if c == 110 as u32 {
-        let ok: bool = try json_word(r, s, pos, 4)
-        if !ok {
-            return json_syntax(r)
-        }
-        return val.realm_null(r)
-    }
-    // A number.
-    var buf: mem.Buf = mem.buf_new()
-    mem.buf_init(&buf)
-    if val.str_at(s, *pos) == 45 as u32 {
-        mem.buf_push(&buf, 45 as u8)
-        *pos = *pos + 1
-    }
-    while *pos < val.str_len(s) {
-        let d: u32 = val.str_at(s, *pos)
-        if (d >= 48 as u32 && d <= 57 as u32) || d == 46 as u32 || d == 101 as u32 || d == 69 as u32 || d == 43 as u32 || d == 45 as u32 {
-            mem.buf_push(&buf, d as u8)
-            *pos = *pos + 1
-        } else {
-            break
-        }
-    }
-    if mem.buf_len(&buf) == 0 {
-        mem.buf_free(&buf)
-        return json_syntax(r)
-    }
-    var bits: u64 = 0
-    let ok2: bool = num.text_to_f64_bits(mem.buf_ptr(&buf), mem.buf_len(&buf), &bits)
-    mem.buf_free(&buf)
-    if !ok2 {
-        return json_syntax(r)
-    }
-    return val.realm_num(r, math.math_f64(bits))
-}
-
-fn json_word(r: Gc[Realm], s: Gc[JsVal], pos: *mut u64,
-    n: u64) -> AllocError!bool {
-    if *pos + n > val.str_len(s) {
-        return false
-    }
-    *pos = *pos + n
-    return true
-}
-
-fn json_string(r: Gc[Realm], s: Gc[JsVal], pos: *mut u64) -> AllocError!Gc[JsVal] {
-    *pos = *pos + 1
-    let out: Gc[JsStr] = try val.str_new(r)
-    while true {
         if *pos >= val.str_len(s) {
             return json_syntax(r)
         }
         let c: u32 = val.str_at(s, *pos)
-        if c == 34 as u32 {
+        if c == 123 as u32 {
             *pos = *pos + 1
-            let ov: Gc[JsVal] = out
-            return ov
+            let o: Gc[JsObj] = try val.obj_new(r)
+            let ov: Gc[JsVal] = o
+            json_skip_ws(s, pos)
+            if *pos < val.str_len(s) && val.str_at(s, *pos) == 125 as u32 {
+                *pos = *pos + 1
+                return ov
+            }
+            while true {
+                json_skip_ws(s, pos)
+                if *pos >= val.str_len(s) || val.str_at(s, *pos) != 34 as u32 {
+                    return json_syntax(r)
+                }
+                let key: Gc[JsVal] = try json_string(r, s, pos)
+                if thrown(r) {
+                    return val.realm_undefined(r)
+                }
+                json_skip_ws(s, pos)
+                if *pos >= val.str_len(s) || val.str_at(s, *pos) != 58 as u32 {
+                    return json_syntax(r)
+                }
+                *pos = *pos + 1
+                let v: Gc[JsVal] = try json_read(r, s, pos)
+                if thrown(r) {
+                    return val.realm_undefined(r)
+                }
+                let k: u64 = try val.key_for_str(r, key)
+                let ok: bool = try interp.define_value(r, o, k, v, val.A_DEFAULT)
+                json_skip_ws(s, pos)
+                if *pos < val.str_len(s) && val.str_at(s, *pos) == 44 as u32 {
+                    *pos = *pos + 1
+                    continue
+                }
+                if *pos < val.str_len(s) && val.str_at(s, *pos) == 125 as u32 {
+                    *pos = *pos + 1
+                    return ov
+                }
+                return json_syntax(r)
+            }
         }
-        if c < 32 as u32 {
+        if c == 91 as u32 {
+            *pos = *pos + 1
+            let a: Gc[JsObj] = try val.array_new(r)
+            let av: Gc[JsVal] = a
+            json_skip_ws(s, pos)
+            if *pos < val.str_len(s) && val.str_at(s, *pos) == 93 as u32 {
+                *pos = *pos + 1
+                return av
+            }
+            while true {
+                let v: Gc[JsVal] = try json_read(r, s, pos)
+                if thrown(r) {
+                    return val.realm_undefined(r)
+                }
+                let ok: bool = try val.elems_push(r, a, v)
+                a.len = a.len + 1
+                json_skip_ws(s, pos)
+                if *pos < val.str_len(s) && val.str_at(s, *pos) == 44 as u32 {
+                    *pos = *pos + 1
+                    continue
+                }
+                if *pos < val.str_len(s) && val.str_at(s, *pos) == 93 as u32 {
+                    *pos = *pos + 1
+                    return av
+                }
+                return json_syntax(r)
+            }
+        }
+        if c == 34 as u32 {
+            return json_string(r, s, pos)
+        }
+        if c == 116 as u32 {
+            let ok: bool = try json_word(r, s, pos, 4)
+            if !ok {
+                return json_syntax(r)
+            }
+            return val.realm_bool(r, true)
+        }
+        if c == 102 as u32 {
+            let ok: bool = try json_word(r, s, pos, 5)
+            if !ok {
+                return json_syntax(r)
+            }
+            return val.realm_bool(r, false)
+        }
+        if c == 110 as u32 {
+            let ok: bool = try json_word(r, s, pos, 4)
+            if !ok {
+                return json_syntax(r)
+            }
+            return val.realm_null(r)
+        }
+        // A number.
+        var buf: mem.Buf = mem.buf_new()
+        mem.buf_init(&buf)
+        if val.str_at(s, *pos) == 45 as u32 {
+            mem.buf_push(&buf, 45 as u8)
+            *pos = *pos + 1
+        }
+        while *pos < val.str_len(s) {
+            let d: u32 = val.str_at(s, *pos)
+            if (d >= 48 as u32 && d <= 57 as u32) || d == 46 as u32 || d == 101 as u32 || d == 69 as u32 || d == 43 as u32 || d == 45 as u32 {
+                mem.buf_push(&buf, d as u8)
+                *pos = *pos + 1
+            } else {
+                break
+            }
+        }
+        if mem.buf_len(&buf) == 0 {
+            mem.buf_free(&buf)
             return json_syntax(r)
         }
-        if c == 92 as u32 {
-            *pos = *pos + 1
+        var bits: u64 = 0
+        let ok2: bool = num.text_to_f64_bits(mem.buf_ptr(&buf), mem.buf_len(&buf), &bits)
+        mem.buf_free(&buf)
+        if !ok2 {
+            return json_syntax(r)
+        }
+        return val.realm_num(r, math.math_f64(bits))
+    }
+}
+
+fn json_word(r: Gc[Realm], s: Gc[JsVal], pos: *mut u64,
+    n: u64) -> AllocError!bool {
+    unsafe {
+        if *pos + n > val.str_len(s) {
+            return false
+        }
+        *pos = *pos + n
+        return true
+    }
+}
+
+fn json_string(r: Gc[Realm], s: Gc[JsVal], pos: *mut u64) -> AllocError!Gc[JsVal] {
+    unsafe {
+        *pos = *pos + 1
+        let out: Gc[JsStr] = try val.str_new(r)
+        while true {
             if *pos >= val.str_len(s) {
                 return json_syntax(r)
             }
-            let e: u32 = val.str_at(s, *pos)
-            *pos = *pos + 1
-            if e == 110 as u32 {
-                let ok: bool = try val.str_push(out, 10 as u32)
-            } else if e == 116 as u32 {
-                let ok: bool = try val.str_push(out, 9 as u32)
-            } else if e == 114 as u32 {
-                let ok: bool = try val.str_push(out, 13 as u32)
-            } else if e == 98 as u32 {
-                let ok: bool = try val.str_push(out, 8 as u32)
-            } else if e == 102 as u32 {
-                let ok: bool = try val.str_push(out, 12 as u32)
-            } else if e == 117 as u32 {
-                var v: u32 = 0
-                var k: u64 = 0
-                while k < 4 {
-                    if *pos >= val.str_len(s) {
-                        return json_syntax(r)
-                    }
-                    let d: u32 = dig(val.str_at(s, *pos))
-                    if d > 15 as u32 {
-                        return json_syntax(r)
-                    }
-                    v = v * 16 as u32 + d
-                    *pos = *pos + 1
-                    k = k + 1
-                }
-                let ok: bool = try val.str_push(out, v)
-            } else if e == 34 as u32 || e == 92 as u32 || e == 47 as u32 {
-                let ok: bool = try val.str_push(out, e)
-            } else {
+            let c: u32 = val.str_at(s, *pos)
+            if c == 34 as u32 {
+                *pos = *pos + 1
+                let ov: Gc[JsVal] = out
+                return ov
+            }
+            if c < 32 as u32 {
                 return json_syntax(r)
             }
-            continue
+            if c == 92 as u32 {
+                *pos = *pos + 1
+                if *pos >= val.str_len(s) {
+                    return json_syntax(r)
+                }
+                let e: u32 = val.str_at(s, *pos)
+                *pos = *pos + 1
+                if e == 110 as u32 {
+                    let ok: bool = try val.str_push(out, 10 as u32)
+                } else if e == 116 as u32 {
+                    let ok: bool = try val.str_push(out, 9 as u32)
+                } else if e == 114 as u32 {
+                    let ok: bool = try val.str_push(out, 13 as u32)
+                } else if e == 98 as u32 {
+                    let ok: bool = try val.str_push(out, 8 as u32)
+                } else if e == 102 as u32 {
+                    let ok: bool = try val.str_push(out, 12 as u32)
+                } else if e == 117 as u32 {
+                    var v: u32 = 0
+                    var k: u64 = 0
+                    while k < 4 {
+                        if *pos >= val.str_len(s) {
+                            return json_syntax(r)
+                        }
+                        let d: u32 = dig(val.str_at(s, *pos))
+                        if d > 15 as u32 {
+                            return json_syntax(r)
+                        }
+                        v = v * 16 as u32 + d
+                        *pos = *pos + 1
+                        k = k + 1
+                    }
+                    let ok: bool = try val.str_push(out, v)
+                } else if e == 34 as u32 || e == 92 as u32 || e == 47 as u32 {
+                    let ok: bool = try val.str_push(out, e)
+                } else {
+                    return json_syntax(r)
+                }
+                continue
+            }
+            let ok: bool = try val.str_push(out, c)
+            *pos = *pos + 1
         }
-        let ok: bool = try val.str_push(out, c)
-        *pos = *pos + 1
+        let ov: Gc[JsVal] = out
+        return ov
     }
-    let ov: Gc[JsVal] = out
-    return ov
 }
 
 // ========================================================= The installation
@@ -3235,63 +3279,65 @@ fn json_string(r: Gc[Realm], s: Gc[JsVal], pos: *mut u64) -> AllocError!Gc[JsVal
 // Function.prototype (every function object needs it), only then the rest.
 
 fn install(r: Gc[Realm]) -> AllocError!Gc[JsObj] {
-    let op: Gc[JsObj] = try val.obj_new_proto(r, gc_null[JsObj]())
-    val.realm_set_proto(r, val.PROTO_OBJECT, op)
-    let fp: Gc[JsObj] = try val.obj_new_proto(r, op)
-    fp.cls = val.CLS_NATIVE
-    fp.native = 9001
-    val.realm_set_proto(r, val.PROTO_FUNCTION, fp)
-    var i: u64 = 0
-    while i < val.PROTO_COUNT {
-        if i != val.PROTO_OBJECT && i != val.PROTO_FUNCTION {
-            var base: Gc[JsObj] = op
-            if i == val.PROTO_TYPE_ERROR || i == val.PROTO_RANGE_ERROR || i == val.PROTO_SYNTAX_ERROR || i == val.PROTO_REFERENCE_ERROR || i == val.PROTO_EVAL_ERROR || i == val.PROTO_URI_ERROR {
-                base = val.realm_proto(r, val.PROTO_ERROR)
-                if (base as *mut u8 as u64) == 0 {
-                    base = op
+    unsafe {
+        let op: Gc[JsObj] = try val.obj_new_proto(r, gc_null[JsObj]())
+        val.realm_set_proto(r, val.PROTO_OBJECT, op)
+        let fp: Gc[JsObj] = try val.obj_new_proto(r, op)
+        fp.cls = val.CLS_NATIVE
+        fp.native = 9001
+        val.realm_set_proto(r, val.PROTO_FUNCTION, fp)
+        var i: u64 = 0
+        while i < val.PROTO_COUNT {
+            if i != val.PROTO_OBJECT && i != val.PROTO_FUNCTION {
+                var base: Gc[JsObj] = op
+                if i == val.PROTO_TYPE_ERROR || i == val.PROTO_RANGE_ERROR || i == val.PROTO_SYNTAX_ERROR || i == val.PROTO_REFERENCE_ERROR || i == val.PROTO_EVAL_ERROR || i == val.PROTO_URI_ERROR {
+                    base = val.realm_proto(r, val.PROTO_ERROR)
+                    if (base as *mut u8 as u64) == 0 {
+                        base = op
+                    }
                 }
+                let p: Gc[JsObj] = try val.obj_new_proto(r, base)
+                val.realm_set_proto(r, i, p)
             }
-            let p: Gc[JsObj] = try val.obj_new_proto(r, base)
-            val.realm_set_proto(r, i, p)
+            i = i + 1
         }
-        i = i + 1
-    }
-    // The error prototypes have to come after PROTO_ERROR exists.
-    i = val.PROTO_TYPE_ERROR
-    while i <= val.PROTO_URI_ERROR {
-        val.obj_set_proto(val.realm_proto(r, i), val.realm_proto(r, val.PROTO_ERROR))
-        i = i + 1
-    }
-    let g: Gc[JsObj] = try val.obj_new_proto(r, op)
-    let gv: Gc[JsVal] = g
-    let genv: Gc[Env] = try val.env_new(r, gc_null[Env](), val.ENV_GLOBAL)
-    genv.obj = g
-    val.env_set_this(genv, gv, gc_null[JsObj]())
-    val.realm_set_global(r, g, genv)
+        // The error prototypes have to come after PROTO_ERROR exists.
+        i = val.PROTO_TYPE_ERROR
+        while i <= val.PROTO_URI_ERROR {
+            val.obj_set_proto(val.realm_proto(r, i), val.realm_proto(r, val.PROTO_ERROR))
+            i = i + 1
+        }
+        let g: Gc[JsObj] = try val.obj_new_proto(r, op)
+        let gv: Gc[JsVal] = g
+        let genv: Gc[Env] = try val.env_new(r, gc_null[Env](), val.ENV_GLOBAL)
+        genv.obj = g
+        val.env_set_this(genv, gv, gc_null[JsObj]())
+        val.realm_set_global(r, g, genv)
 
-    // The well known symbols.
-    var si: [u8; 15] = "Symbol.iterator"
-    let sid: Gc[JsVal] = try val.str_from_ascii(r, &si[0], 15)
-    let symi: Gc[JsVal] = try val.sym_new(r, sid)
-    val.realm_set_well_known(r, val.WELL_KNOWN_ITERATOR, symi)
-    var sp2: [u8; 18] = "Symbol.toPrimitive"
-    let spd: Gc[JsVal] = try val.str_from_ascii(r, &sp2[0], 18)
-    let symp: Gc[JsVal] = try val.sym_new(r, spd)
-    val.realm_set_well_known(r, val.WELL_KNOWN_TOPRIMITIVE, symp)
+        // The well known symbols.
+        var si: [u8; 15] = "Symbol.iterator"
+        let sid: Gc[JsVal] = try val.str_from_ascii(r, &si[0], 15)
+        let symi: Gc[JsVal] = try val.sym_new(r, sid)
+        val.realm_set_well_known(r, val.WELL_KNOWN_ITERATOR, symi)
+        var sp2: [u8; 18] = "Symbol.toPrimitive"
+        let spd: Gc[JsVal] = try val.str_from_ascii(r, &sp2[0], 18)
+        let symp: Gc[JsVal] = try val.sym_new(r, spd)
+        val.realm_set_well_known(r, val.WELL_KNOWN_TOPRIMITIVE, symp)
 
-    let ok1: bool = try install_object(r, g, op)
-    let ok2: bool = try install_function(r, g, fp)
-    let ok3: bool = try install_array(r, g)
-    let ok4: bool = try install_string(r, g)
-    let ok5: bool = try install_number(r, g)
-    let ok6: bool = try install_misc(r, g)
-    let ok7: bool = try install_errors(r, g)
-    let ok8: bool = try install_collections(r, g)
-    // Round 74: the second table -- the well known symbols and their
-    // protocols, the iterators, Reflect, the weak collections, the URI
-    // functions and the long tail of Object/Math/Number/String/Array.
-    let ok9: bool = try builtin2.install2(r)
-    return g
+        let ok1: bool = try install_object(r, g, op)
+        let ok2: bool = try install_function(r, g, fp)
+        let ok3: bool = try install_array(r, g)
+        let ok4: bool = try install_string(r, g)
+        let ok5: bool = try install_number(r, g)
+        let ok6: bool = try install_misc(r, g)
+        let ok7: bool = try install_errors(r, g)
+        let ok8: bool = try install_collections(r, g)
+        // Round 74: the second table -- the well known symbols and their
+        // protocols, the iterators, Reflect, the weak collections, the URI
+        // functions and the long tail of Object/Math/Number/String/Array.
+        let ok9: bool = try builtin2.install2(r)
+        return g
+    }
 }
 
 // A constructor with its prototype, wired both ways.

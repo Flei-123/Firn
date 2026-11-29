@@ -63,50 +63,52 @@ fn ctl(fd: i64, req: i64, arg: i64) -> bool {
 // Creates the virtual device once. False (and `error_text`) when the
 // system does not allow it.
 fn open() -> bool {
-    if UI_FD >= 0 { return true }
-    var path: [u8; 12] = "/dev/uinput\0"
-    let fd: i64 = syscall(SYS_OPEN, (&path[0]) as i64, 1 | 2048 | 524288, 0, 0, 0, 0) // O_WRONLY|O_NONBLOCK|O_CLOEXEC
-    if fd < 0 {
-        UI_ERR = 0 - fd
-        return false
+    unsafe {
+        if UI_FD >= 0 { return true }
+        var path: [u8; 12] = "/dev/uinput\0"
+        let fd: i64 = syscall(SYS_OPEN, (&path[0]) as i64, 1 | 2048 | 524288, 0, 0, 0, 0) // O_WRONLY|O_NONBLOCK|O_CLOEXEC
+        if fd < 0 {
+            UI_ERR = 0 - fd
+            return false
+        }
+        var ok: bool = ctl(fd, UI_SET_EVBIT, EV_SYN as i64) && ctl(fd, UI_SET_EVBIT, EV_KEY as i64)
+        && ctl(fd, UI_SET_EVBIT, EV_REL as i64)
+        ok = ok && ctl(fd, UI_SET_RELBIT, 0) && ctl(fd, UI_SET_RELBIT, 1) // REL_X, REL_Y
+        && ctl(fd, UI_SET_RELBIT, 6) && ctl(fd, UI_SET_RELBIT, 8) // REL_HWHEEL, REL_WHEEL
+        var k: i64 = 272 // BTN_LEFT, BTN_RIGHT, BTN_MIDDLE
+        while ok && k <= 274 {
+            ok = ctl(fd, UI_SET_KEYBIT, k)
+            k = k + 1
+        }
+        k = 1 // KEY_ESC .. 248: the keyboard, media keys included
+        while ok && k <= 248 {
+            ok = ctl(fd, UI_SET_KEYBIT, k)
+            k = k + 1
+        }
+        // struct uinput_setup { struct input_id { u16 bustype, vendor, product,
+        // version }; char name[80]; u32 ff_effects_max; } -- 92 octets
+        var setup: [u8; 92] = [0; 92]
+        setup[0] = 6 as u8 // BUS_VIRTUAL
+        setup[2] = 9 as u8 // vendor 0x1209 (pid.codes, the open source vendor id)
+        setup[3] = 18 as u8
+        setup[4] = 1 as u8 // product 0x0001
+        setup[6] = 1 as u8 // version 1
+        let nm: str = DEVICE_NAME
+        var i: usize = 0
+        while i < nm.n && i < 79 {
+            setup[8 + i] = *(nm.p + i)
+            i = i + 1
+        }
+        ok = ok && ctl(fd, UI_DEV_SETUP, (&setup[0]) as i64) && ctl(fd, UI_DEV_CREATE, 0)
+        if !ok {
+            UI_ERR = 5
+            syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+            return false
+        }
+        UI_FD = fd
+        UI_ERR = 0
+        return true
     }
-    var ok: bool = ctl(fd, UI_SET_EVBIT, EV_SYN as i64) && ctl(fd, UI_SET_EVBIT, EV_KEY as i64)
-    && ctl(fd, UI_SET_EVBIT, EV_REL as i64)
-    ok = ok && ctl(fd, UI_SET_RELBIT, 0) && ctl(fd, UI_SET_RELBIT, 1) // REL_X, REL_Y
-    && ctl(fd, UI_SET_RELBIT, 6) && ctl(fd, UI_SET_RELBIT, 8) // REL_HWHEEL, REL_WHEEL
-    var k: i64 = 272 // BTN_LEFT, BTN_RIGHT, BTN_MIDDLE
-    while ok && k <= 274 {
-        ok = ctl(fd, UI_SET_KEYBIT, k)
-        k = k + 1
-    }
-    k = 1 // KEY_ESC .. 248: the keyboard, media keys included
-    while ok && k <= 248 {
-        ok = ctl(fd, UI_SET_KEYBIT, k)
-        k = k + 1
-    }
-    // struct uinput_setup { struct input_id { u16 bustype, vendor, product,
-    // version }; char name[80]; u32 ff_effects_max; } -- 92 octets
-    var setup: [u8; 92] = [0; 92]
-    setup[0] = 6 as u8 // BUS_VIRTUAL
-    setup[2] = 9 as u8 // vendor 0x1209 (pid.codes, the open source vendor id)
-    setup[3] = 18 as u8
-    setup[4] = 1 as u8 // product 0x0001
-    setup[6] = 1 as u8 // version 1
-    let nm: str = DEVICE_NAME
-    var i: usize = 0
-    while i < nm.n && i < 79 {
-        setup[8 + i] = *(nm.p + i)
-        i = i + 1
-    }
-    ok = ok && ctl(fd, UI_DEV_SETUP, (&setup[0]) as i64) && ctl(fd, UI_DEV_CREATE, 0)
-    if !ok {
-        UI_ERR = 5
-        syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
-        return false
-    }
-    UI_FD = fd
-    UI_ERR = 0
-    return true
 }
 
 fn close() {
@@ -118,25 +120,29 @@ fn close() {
 }
 
 fn put(b: *mut rt.Buf, t: u32, code: u32, value: i32) {
-    var e: [u8; 24] = [0; 24]
-    e[16] = (t & 255) as u8
-    e[17] = ((t >> 8) & 255) as u8
-    e[18] = (code & 255) as u8
-    e[19] = ((code >> 8) & 255) as u8
-    let v: u32 = ((value as i64) & 4294967295) as u32 // the two's complement bits
-    e[20] = (v & 255) as u8
-    e[21] = ((v >> 8) & 255) as u8
-    e[22] = ((v >> 16) & 255) as u8
-    e[23] = ((v >> 24) & 255) as u8
-    rt.buf_push_bytes(b, (&e[0]) as u64, 24)
+    unsafe {
+        var e: [u8; 24] = [0; 24]
+        e[16] = (t & 255) as u8
+        e[17] = ((t >> 8) & 255) as u8
+        e[18] = (code & 255) as u8
+        e[19] = ((code >> 8) & 255) as u8
+        let v: u32 = ((value as i64) & 4294967295) as u32 // the two's complement bits
+        e[20] = (v & 255) as u8
+        e[21] = ((v >> 8) & 255) as u8
+        e[22] = ((v >> 16) & 255) as u8
+        e[23] = ((v >> 24) & 255) as u8
+        rt.buf_push_bytes(b, (&e[0]) as u64, 24)
+    }
 }
 
 fn send(b: *mut rt.Buf) -> bool {
-    put(b, EV_SYN, 0, 0) // SYN_REPORT
-    let len: i64 = (*b).len as i64
-    let n: i64 = syscall(SYS_WRITE, UI_FD, (*b).ptr as i64, len, 0, 0, 0)
-    rt.buf_free(b)
-    return n == len
+    unsafe {
+        put(b, EV_SYN, 0, 0) // SYN_REPORT
+        let len: i64 = (*b).len as i64
+        let n: i64 = syscall(SYS_WRITE, UI_FD, (*b).ptr as i64, len, 0, 0, 0)
+        rt.buf_free(b)
+        return n == len
+    }
 }
 
 // Relative motion and wheels in one report. Zero axes are left out.

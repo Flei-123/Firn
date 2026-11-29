@@ -152,7 +152,9 @@ struct Jobs {
 }
 
 fn lock_of(blk: u64) -> *mut u64 {
-    return (blk + (P_LOCK * 8) as u64) as *mut u64
+    unsafe {
+        return (blk + (P_LOCK * 8) as u64) as *mut u64
+    }
 }
 
 fn word_addr(base: u64, w: usize) -> u64 {
@@ -170,7 +172,9 @@ fn create_lf(workers: u64) -> Jobs {
 }
 
 fn lockfree(j: *mut Jobs) -> bool {
-    return (*j).blk != 0 && rt.ld64((*j).blk, P_RING) != 0
+    unsafe {
+        return (*j).blk != 0 && rt.ld64((*j).blk, P_RING) != 0
+    }
 }
 
 fn create_with(workers: u64, lf: bool) -> Jobs {
@@ -211,30 +215,38 @@ fn create_with(workers: u64, lf: bool) -> Jobs {
 }
 
 fn worker_count(j: *mut Jobs) -> u64 {
-    if (*j).blk == 0 {
-        return 0
+    unsafe {
+        if (*j).blk == 0 {
+            return 0
+        }
+        return rt.ld64((*j).blk, P_WORKERS)
     }
-    return rt.ld64((*j).blk, P_WORKERS)
 }
 
 fn executed_by_workers(j: *mut Jobs) -> u64 {
-    if (*j).blk == 0 {
-        return 0
+    unsafe {
+        if (*j).blk == 0 {
+            return 0
+        }
+        return rt.ld64((*j).blk, P_EXEC_W)
     }
-    return rt.ld64((*j).blk, P_EXEC_W)
 }
 
 fn executed_by_callers(j: *mut Jobs) -> u64 {
-    if (*j).blk == 0 {
-        return 0
+    unsafe {
+        if (*j).blk == 0 {
+            return 0
+        }
+        return rt.ld64((*j).blk, P_EXEC_C)
     }
-    return rt.ld64((*j).blk, P_EXEC_C)
 }
 
 // ---------------------------------------------------------------- lock-free ring (J8)
 // Acquire load: a locked add of 0 is a full barrier on x86-64 and aarch64.
 fn aload(p: u64) -> u64 {
-    return __atomic_add(p as *mut u64, 0)
+    unsafe {
+        return __atomic_add(p as *mut u64, 0)
+    }
 }
 
 fn slot_addr(ring: u64, pos: u64) -> u64 {
@@ -243,127 +255,135 @@ fn slot_addr(ring: u64, pos: u64) -> u64 {
 
 // Queues one chunk descriptor. false = the ring is full.
 fn ring_push(ring: u64, f: u64, ctx: u64, lo: u64, hi: u64, g: u64, kind: u64) -> bool {
-    let enq: u64 = word_addr(ring, R_ENQ)
-    var pos: u64 = rt.ld64(ring, R_ENQ)
-    while true {
-        let slot: u64 = slot_addr(ring, pos)
-        let seq: u64 = aload(slot)
-        if seq == pos {
-            // free: claim the position
-            if __atomic_swap(enq as *mut u64, pos, pos + 1) == pos {
-                break
+    unsafe {
+        let enq: u64 = word_addr(ring, R_ENQ)
+        var pos: u64 = rt.ld64(ring, R_ENQ)
+        while true {
+            let slot: u64 = slot_addr(ring, pos)
+            let seq: u64 = aload(slot)
+            if seq == pos {
+                // free: claim the position
+                if __atomic_swap(enq as *mut u64, pos, pos + 1) == pos {
+                    break
+                }
+                pos = rt.ld64(ring, R_ENQ)
+            } else if seq < pos {
+                return false // the slot still holds an entry of the previous lap: full
+            } else {
+                pos = rt.ld64(ring, R_ENQ) // somebody else took this position
             }
-            pos = rt.ld64(ring, R_ENQ)
-        } else if seq < pos {
-            return false // the slot still holds an entry of the previous lap: full
-        } else {
-            pos = rt.ld64(ring, R_ENQ) // somebody else took this position
         }
+        let slot: u64 = slot_addr(ring, pos)
+        rt.st64(slot, S_FN, f)
+        rt.st64(slot, S_CTX, ctx)
+        rt.st64(slot, S_LO, lo)
+        rt.st64(slot, S_HI, hi)
+        rt.st64(slot, S_GROUP, g)
+        rt.st64(slot, S_KIND, kind)
+        __atomic_add(slot as *mut u64, 1) // seq: pos -> pos + 1 = filled (the locked add publishes the fields)
+        return true
     }
-    let slot: u64 = slot_addr(ring, pos)
-    rt.st64(slot, S_FN, f)
-    rt.st64(slot, S_CTX, ctx)
-    rt.st64(slot, S_LO, lo)
-    rt.st64(slot, S_HI, hi)
-    rt.st64(slot, S_GROUP, g)
-    rt.st64(slot, S_KIND, kind)
-    __atomic_add(slot as *mut u64, 1) // seq: pos -> pos + 1 = filled (the locked add publishes the fields)
-    return true
 }
 
 // Takes one descriptor; false = empty. Fields come back in `out` (6 words: fn, ctx, lo, hi, group, kind).
 fn ring_pop(ring: u64, out: u64) -> bool {
-    let deq: u64 = word_addr(ring, R_DEQ)
-    var pos: u64 = rt.ld64(ring, R_DEQ)
-    while true {
-        let slot: u64 = slot_addr(ring, pos)
-        let seq: u64 = aload(slot)
-        if seq == pos + 1 {
-            if __atomic_swap(deq as *mut u64, pos, pos + 1) == pos {
-                break
+    unsafe {
+        let deq: u64 = word_addr(ring, R_DEQ)
+        var pos: u64 = rt.ld64(ring, R_DEQ)
+        while true {
+            let slot: u64 = slot_addr(ring, pos)
+            let seq: u64 = aload(slot)
+            if seq == pos + 1 {
+                if __atomic_swap(deq as *mut u64, pos, pos + 1) == pos {
+                    break
+                }
+                pos = rt.ld64(ring, R_DEQ)
+            } else if seq < pos + 1 {
+                return false // not filled yet: empty
+            } else {
+                pos = rt.ld64(ring, R_DEQ)
             }
-            pos = rt.ld64(ring, R_DEQ)
-        } else if seq < pos + 1 {
-            return false // not filled yet: empty
-        } else {
-            pos = rt.ld64(ring, R_DEQ)
         }
+        let slot: u64 = slot_addr(ring, pos)
+        rt.st64(out, 0, rt.ld64(slot, S_FN))
+        rt.st64(out, 1, rt.ld64(slot, S_CTX))
+        rt.st64(out, 2, rt.ld64(slot, S_LO))
+        rt.st64(out, 3, rt.ld64(slot, S_HI))
+        rt.st64(out, 4, rt.ld64(slot, S_GROUP))
+        rt.st64(out, 5, rt.ld64(slot, S_KIND))
+        __atomic_add(slot as *mut u64, RING_SLOTS - 1) // seq: pos + 1 -> pos + RING_SLOTS = free for the next lap
+        return true
     }
-    let slot: u64 = slot_addr(ring, pos)
-    rt.st64(out, 0, rt.ld64(slot, S_FN))
-    rt.st64(out, 1, rt.ld64(slot, S_CTX))
-    rt.st64(out, 2, rt.ld64(slot, S_LO))
-    rt.st64(out, 3, rt.ld64(slot, S_HI))
-    rt.st64(out, 4, rt.ld64(slot, S_GROUP))
-    rt.st64(out, 5, rt.ld64(slot, S_KIND))
-    __atomic_add(slot as *mut u64, RING_SLOTS - 1) // seq: pos + 1 -> pos + RING_SLOTS = free for the next lap
-    return true
 }
 
 // Runs one chunk and counts its items into the group.
 fn run_chunk(blk: u64, counter: usize, f: u64, ctx: u64, g: u64, kind: u64, lo: u64, hi: u64) {
-    __atomic_add(word_addr(blk, counter) as *mut u64, 1)
-    if kind == 0 {
-        let body: fn(u64, u64, u64) = f as fn(u64, u64, u64)
-        body(ctx, lo, hi)
-    } else {
-        let fr: fn(u64) -> u64 = f as fn(u64) -> u64
-        rt.st64(g, G_RESULT, fr(ctx))
-    }
-    // count the items; the locked add orders the body's writes before it
-    let n: u64 = hi - lo
-    let old: u64 = __atomic_add(word_addr(g, G_PENDING) as *mut u64, MINUS1 - n + 1)
-    if old == n {
-        __thread_futex_wake(word_addr(g, G_PENDING), 1024)
+    unsafe {
+        __atomic_add(word_addr(blk, counter) as *mut u64, 1)
+        if kind == 0 {
+            let body: fn(u64, u64, u64) = f as fn(u64, u64, u64)
+            body(ctx, lo, hi)
+        } else {
+            let fr: fn(u64) -> u64 = f as fn(u64) -> u64
+            rt.st64(g, G_RESULT, fr(ctx))
+        }
+        // count the items; the locked add orders the body's writes before it
+        let n: u64 = hi - lo
+        let old: u64 = __atomic_add(word_addr(g, G_PENDING) as *mut u64, MINUS1 - n + 1)
+        if old == n {
+            __thread_futex_wake(word_addr(g, G_PENDING), 1024)
+        }
     }
 }
 
 // Takes the next chunk of the front batch (after the ring, J8) and runs it. False when the queue
 // is empty. `counter` is P_EXEC_W or P_EXEC_C.
 fn run_one(blk: u64, counter: usize) -> bool {
-    let ring: u64 = rt.ld64(blk, P_RING)
-    if ring != 0 {
-        var d: [u64; 6] = [0; 6]
-        if ring_pop(ring, (&d[0]) as u64) {
-            run_chunk(blk, counter, d[0], d[1], d[4], d[5], d[2], d[3])
-            return true
+    unsafe {
+        let ring: u64 = rt.ld64(blk, P_RING)
+        if ring != 0 {
+            var d: [u64; 6] = [0; 6]
+            if ring_pop(ring, (&d[0]) as u64) {
+                run_chunk(blk, counter, d[0], d[1], d[4], d[5], d[2], d[3])
+                return true
+            }
         }
-    }
-    let lock: *mut u64 = lock_of(blk)
-    thread_lock(lock)
-    let b: u64 = rt.ld64(blk, P_HEAD)
-    if b == 0 {
+        let lock: *mut u64 = lock_of(blk)
+        thread_lock(lock)
+        let b: u64 = rt.ld64(blk, P_HEAD)
+        if b == 0 {
+            thread_unlock(lock)
+            return false
+        }
+        let lo: u64 = rt.ld64(b, B_NEXT_LO)
+        let end: u64 = rt.ld64(b, B_END)
+        let chunk: u64 = rt.ld64(b, B_CHUNK)
+        var hi: u64 = lo + chunk
+        if hi > end {
+            hi = end
+        }
+        rt.st64(b, B_NEXT_LO, hi)
+        let f: u64 = rt.ld64(b, B_FN)
+        let ctx: u64 = rt.ld64(b, B_CTX)
+        let g: u64 = rt.ld64(b, B_GROUP)
+        let kind: u64 = rt.ld64(b, B_KIND)
+        var gone: bool = false
+        if hi >= end {
+            // last chunk taken: the batch leaves the queue
+            let nx: u64 = rt.ld64(b, B_LINK)
+            rt.st64(blk, P_HEAD, nx)
+            if nx == 0 {
+                rt.st64(blk, P_TAIL, 0)
+            }
+            gone = true
+        }
         thread_unlock(lock)
-        return false
-    }
-    let lo: u64 = rt.ld64(b, B_NEXT_LO)
-    let end: u64 = rt.ld64(b, B_END)
-    let chunk: u64 = rt.ld64(b, B_CHUNK)
-    var hi: u64 = lo + chunk
-    if hi > end {
-        hi = end
-    }
-    rt.st64(b, B_NEXT_LO, hi)
-    let f: u64 = rt.ld64(b, B_FN)
-    let ctx: u64 = rt.ld64(b, B_CTX)
-    let g: u64 = rt.ld64(b, B_GROUP)
-    let kind: u64 = rt.ld64(b, B_KIND)
-    var gone: bool = false
-    if hi >= end {
-        // last chunk taken: the batch leaves the queue
-        let nx: u64 = rt.ld64(b, B_LINK)
-        rt.st64(blk, P_HEAD, nx)
-        if nx == 0 {
-            rt.st64(blk, P_TAIL, 0)
+        if gone {
+            rt.heap_free(b, BATCH_WORDS * 8)
         }
-        gone = true
+        run_chunk(blk, counter, f, ctx, g, kind, lo, hi)
+        return true
     }
-    thread_unlock(lock)
-    if gone {
-        rt.heap_free(b, BATCH_WORDS * 8)
-    }
-    run_chunk(blk, counter, f, ctx, g, kind, lo, hi)
-    return true
 }
 
 // What the dispatcher calls for WORKER_KIND (see the head of this file).
@@ -387,26 +407,30 @@ fn worker_main(blk: u64) -> u64 {
 
 // Announces new work to sleeping workers (the ring path: no lock).
 fn announce(blk: u64, wake: u64) {
-    __atomic_add(word_addr(blk, P_SEQ) as *mut u64, 1)
-    __thread_futex_wake(word_addr(blk, P_SEQ), wake)
+    unsafe {
+        __atomic_add(word_addr(blk, P_SEQ) as *mut u64, 1)
+        __thread_futex_wake(word_addr(blk, P_SEQ), wake)
+    }
 }
 
 fn push_batch(blk: u64, b: u64, wake: u64) {
-    let lock: *mut u64 = lock_of(blk)
-    thread_lock(lock)
-    rt.st64(b, B_LINK, 0)
-    let t: u64 = rt.ld64(blk, P_TAIL)
-    if t == 0 {
-        rt.st64(blk, P_HEAD, b)
-    } else {
-        rt.st64(t, B_LINK, b)
+    unsafe {
+        let lock: *mut u64 = lock_of(blk)
+        thread_lock(lock)
+        rt.st64(b, B_LINK, 0)
+        let t: u64 = rt.ld64(blk, P_TAIL)
+        if t == 0 {
+            rt.st64(blk, P_HEAD, b)
+        } else {
+            rt.st64(t, B_LINK, b)
+        }
+        rt.st64(blk, P_TAIL, b)
+        // atomic, not load + store: `announce` bumps the same word from the lock-free path without the lock (a plain
+        // store here could overwrite that bump and lose the wake-up of a worker that is about to sleep)
+        __atomic_add(word_addr(blk, P_SEQ) as *mut u64, 1)
+        thread_unlock(lock)
+        __thread_futex_wake(word_addr(blk, P_SEQ), wake)
     }
-    rt.st64(blk, P_TAIL, b)
-    // atomic, not load + store: `announce` bumps the same word from the lock-free path without the lock (a plain
-    // store here could overwrite that bump and lose the wake-up of a worker that is about to sleep)
-    __atomic_add(word_addr(blk, P_SEQ) as *mut u64, 1)
-    thread_unlock(lock)
-    __thread_futex_wake(word_addr(blk, P_SEQ), wake)
 }
 
 // A group counts items; `group_wait` returns when all items added with
@@ -432,114 +456,122 @@ fn group_pending(g: u64) -> u64 {
 
 // Counts `n` finished items into the group (wakes the waiter when it was the last).
 fn finish_items(g: u64, n: u64) {
-    let old: u64 = __atomic_add(word_addr(g, G_PENDING) as *mut u64, MINUS1 - n + 1)
-    if old == n {
-        __thread_futex_wake(word_addr(g, G_PENDING), 1024)
+    unsafe {
+        let old: u64 = __atomic_add(word_addr(g, G_PENDING) as *mut u64, MINUS1 - n + 1)
+        if old == n {
+            __thread_futex_wake(word_addr(g, G_PENDING), 1024)
+        }
     }
 }
 
 // group_go through the lock-free ring (J8): one descriptor per chunk; what does not fit goes to the locked queue.
 fn group_go_ring(blk: u64, ring: u64, g: u64, begin: u64, end: u64, c: u64, body: fn(u64, u64, u64), ctx: u64) -> bool {
-    __atomic_add(word_addr(g, G_PENDING) as *mut u64, end - begin)
-    var lo: u64 = begin
-    var chunks: u64 = 0
-    while lo < end {
-        var hi: u64 = lo + c
-        if hi > end {
-            hi = end
+    unsafe {
+        __atomic_add(word_addr(g, G_PENDING) as *mut u64, end - begin)
+        var lo: u64 = begin
+        var chunks: u64 = 0
+        while lo < end {
+            var hi: u64 = lo + c
+            if hi > end {
+                hi = end
+            }
+            if !ring_push(ring, body as u64, ctx, lo, hi, g, 0) {
+                break
+            }
+            chunks = chunks + 1
+            lo = hi
         }
-        if !ring_push(ring, body as u64, ctx, lo, hi, g, 0) {
-            break
+        if lo < end {
+            // the ring is full: the rest as one batch in the locked queue
+            let b: u64 = rt.heap_alloc(BATCH_WORDS * 8)
+            if b == 0 {
+                run_inline(lo, end, c, body, ctx)
+                finish_items(g, end - lo)
+            } else {
+                rt.st64(b, B_FN, body as u64)
+                rt.st64(b, B_CTX, ctx)
+                rt.st64(b, B_NEXT_LO, lo)
+                rt.st64(b, B_END, end)
+                rt.st64(b, B_CHUNK, c)
+                rt.st64(b, B_GROUP, g)
+                rt.st64(b, B_KIND, 0)
+                push_batch(blk, b, rt.ld64(blk, P_WORKERS))
+            }
         }
-        chunks = chunks + 1
-        lo = hi
-    }
-    if lo < end {
-        // the ring is full: the rest as one batch in the locked queue
-        let b: u64 = rt.heap_alloc(BATCH_WORDS * 8)
-        if b == 0 {
-            run_inline(lo, end, c, body, ctx)
-            finish_items(g, end - lo)
-        } else {
-            rt.st64(b, B_FN, body as u64)
-            rt.st64(b, B_CTX, ctx)
-            rt.st64(b, B_NEXT_LO, lo)
-            rt.st64(b, B_END, end)
-            rt.st64(b, B_CHUNK, c)
-            rt.st64(b, B_GROUP, g)
-            rt.st64(b, B_KIND, 0)
-            push_batch(blk, b, rt.ld64(blk, P_WORKERS))
+        var wake: u64 = chunks
+        let nw: u64 = rt.ld64(blk, P_WORKERS)
+        if wake > nw {
+            wake = nw
         }
+        if wake > 0 {
+            announce(blk, wake)
+        }
+        return true
     }
-    var wake: u64 = chunks
-    let nw: u64 = rt.ld64(blk, P_WORKERS)
-    if wake > nw {
-        wake = nw
-    }
-    if wake > 0 {
-        announce(blk, wake)
-    }
-    return true
 }
 
 // Adds the loop [begin, end) in chunks of `chunk` items to the group and
 // returns at once. Result false: out of memory (nothing was queued).
 fn group_go(j: *mut Jobs, g: u64, begin: u64, end: u64, chunk: u64, body: fn(u64, u64, u64), ctx: u64) -> bool {
-    let blk: u64 = (*j).blk
-    if blk == 0 || g == 0 {
-        return false
-    }
-    if end <= begin {
+    unsafe {
+        let blk: u64 = (*j).blk
+        if blk == 0 || g == 0 {
+            return false
+        }
+        if end <= begin {
+            return true
+        }
+        var c: u64 = chunk
+        if c < 1 {
+            c = 1
+        }
+        let ring: u64 = rt.ld64(blk, P_RING)
+        if ring != 0 && (end - begin + c - 1) / c <= RING_SLOTS / 2 {
+            return group_go_ring(blk, ring, g, begin, end, c, body, ctx)
+        }
+        let b: u64 = rt.heap_alloc(BATCH_WORDS * 8)
+        if b == 0 {
+            return false
+        }
+        rt.st64(b, B_FN, body as u64)
+        rt.st64(b, B_CTX, ctx)
+        rt.st64(b, B_NEXT_LO, begin)
+        rt.st64(b, B_END, end)
+        rt.st64(b, B_CHUNK, c)
+        rt.st64(b, B_GROUP, g)
+        rt.st64(b, B_KIND, 0)
+        __atomic_add(word_addr(g, G_PENDING) as *mut u64, end - begin)
+        let chunks: u64 = (end - begin + c - 1) / c
+        var wake: u64 = chunks
+        let nw: u64 = rt.ld64(blk, P_WORKERS)
+        if wake > nw {
+            wake = nw
+        }
+        push_batch(blk, b, wake)
         return true
     }
-    var c: u64 = chunk
-    if c < 1 {
-        c = 1
-    }
-    let ring: u64 = rt.ld64(blk, P_RING)
-    if ring != 0 && (end - begin + c - 1) / c <= RING_SLOTS / 2 {
-        return group_go_ring(blk, ring, g, begin, end, c, body, ctx)
-    }
-    let b: u64 = rt.heap_alloc(BATCH_WORDS * 8)
-    if b == 0 {
-        return false
-    }
-    rt.st64(b, B_FN, body as u64)
-    rt.st64(b, B_CTX, ctx)
-    rt.st64(b, B_NEXT_LO, begin)
-    rt.st64(b, B_END, end)
-    rt.st64(b, B_CHUNK, c)
-    rt.st64(b, B_GROUP, g)
-    rt.st64(b, B_KIND, 0)
-    __atomic_add(word_addr(g, G_PENDING) as *mut u64, end - begin)
-    let chunks: u64 = (end - begin + c - 1) / c
-    var wake: u64 = chunks
-    let nw: u64 = rt.ld64(blk, P_WORKERS)
-    if wake > nw {
-        wake = nw
-    }
-    push_batch(blk, b, wake)
-    return true
 }
 
 // Waits until the group is empty. The caller runs chunks of ANY batch while
 // it waits (so a job may wait for other jobs and `create(0)` works).
 fn group_wait(j: *mut Jobs, g: u64) {
-    let blk: u64 = (*j).blk
-    if blk == 0 || g == 0 {
-        return
-    }
-    while true {
-        let p: u64 = rt.ld64(g, G_PENDING)
-        if p == 0 {
-            break
+    unsafe {
+        let blk: u64 = (*j).blk
+        if blk == 0 || g == 0 {
+            return
         }
-        if run_one(blk, P_EXEC_C) {
-            continue
+        while true {
+            let p: u64 = rt.ld64(g, G_PENDING)
+            if p == 0 {
+                break
+            }
+            if run_one(blk, P_EXEC_C) {
+                continue
+            }
+            __thread_blocked_an()
+            __thread_futex_wait(word_addr(g, G_PENDING), p)
+            __thread_blocked_out()
         }
-        __thread_blocked_an()
-        __thread_futex_wait(word_addr(g, G_PENDING), p)
-        __thread_blocked_out()
     }
 }
 
@@ -560,32 +592,34 @@ fn run_inline(begin: u64, end: u64, c: u64, body: fn(u64, u64, u64), ctx: u64) {
 // done. Chunks are disjoint, together exactly the range. Result false: could
 // not be queued (the range was then run on the caller, so it IS complete).
 fn parallel_for(j: *mut Jobs, begin: u64, end: u64, chunk: u64, body: fn(u64, u64, u64), ctx: u64) -> bool {
-    if end <= begin {
-        return true
-    }
-    var c: u64 = chunk
-    if c < 1 {
-        c = 1
-    }
-    if (*j).blk == 0 || rt.ld64((*j).blk, P_WORKERS) == 0 || end - begin <= c {
-        // nobody to share with: the same chunks, in order, right here
-        run_inline(begin, end, c, body, ctx)
-        return true
-    }
-    let g: u64 = group_new(j)
-    if g == 0 {
-        run_inline(begin, end, c, body, ctx)
-        return false
-    }
-    let ok: bool = group_go(j, g, begin, end, c, body, ctx)
-    if !ok {
-        run_inline(begin, end, c, body, ctx)
+    unsafe {
+        if end <= begin {
+            return true
+        }
+        var c: u64 = chunk
+        if c < 1 {
+            c = 1
+        }
+        if (*j).blk == 0 || rt.ld64((*j).blk, P_WORKERS) == 0 || end - begin <= c {
+            // nobody to share with: the same chunks, in order, right here
+            run_inline(begin, end, c, body, ctx)
+            return true
+        }
+        let g: u64 = group_new(j)
+        if g == 0 {
+            run_inline(begin, end, c, body, ctx)
+            return false
+        }
+        let ok: bool = group_go(j, g, begin, end, c, body, ctx)
+        if !ok {
+            run_inline(begin, end, c, body, ctx)
+            group_free(j, g)
+            return false
+        }
+        group_wait(j, g)
         group_free(j, g)
-        return false
+        return true
     }
-    group_wait(j, g)
-    group_free(j, g)
-    return true
 }
 
 // One item per chunk: body(ctx, i, i + 1) for i in 0..n. For heavy items
@@ -597,38 +631,40 @@ fn parallel_each(j: *mut Jobs, n: u64, body: fn(u64, u64, u64), ctx: u64) -> boo
 // A future: runs `f(arg)` on the pool. The result is the handle (0 = out of
 // memory); `join` gives the result and frees it. `task_done` does not block.
 fn spawn(j: *mut Jobs, f: fn(u64) -> u64, arg: u64) -> u64 {
-    let blk: u64 = (*j).blk
-    if blk == 0 {
-        return 0
-    }
-    let g: u64 = group_new(j)
-    if g == 0 {
-        return 0
-    }
-    let ring: u64 = rt.ld64(blk, P_RING)
-    if ring != 0 {
-        __atomic_add(word_addr(g, G_PENDING) as *mut u64, 1)
-        if ring_push(ring, f as u64, arg, 0, 1, g, 1) {
-            announce(blk, 1)
-            return g
+    unsafe {
+        let blk: u64 = (*j).blk
+        if blk == 0 {
+            return 0
         }
-        __atomic_add(word_addr(g, G_PENDING) as *mut u64, MINUS1) // ring full: the locked queue below
+        let g: u64 = group_new(j)
+        if g == 0 {
+            return 0
+        }
+        let ring: u64 = rt.ld64(blk, P_RING)
+        if ring != 0 {
+            __atomic_add(word_addr(g, G_PENDING) as *mut u64, 1)
+            if ring_push(ring, f as u64, arg, 0, 1, g, 1) {
+                announce(blk, 1)
+                return g
+            }
+            __atomic_add(word_addr(g, G_PENDING) as *mut u64, MINUS1) // ring full: the locked queue below
+        }
+        let b: u64 = rt.heap_alloc(BATCH_WORDS * 8)
+        if b == 0 {
+            group_free(j, g)
+            return 0
+        }
+        rt.st64(b, B_FN, f as u64)
+        rt.st64(b, B_CTX, arg)
+        rt.st64(b, B_NEXT_LO, 0)
+        rt.st64(b, B_END, 1)
+        rt.st64(b, B_CHUNK, 1)
+        rt.st64(b, B_GROUP, g)
+        rt.st64(b, B_KIND, 1)
+        __atomic_add(word_addr(g, G_PENDING) as *mut u64, 1)
+        push_batch(blk, b, 1)
+        return g
     }
-    let b: u64 = rt.heap_alloc(BATCH_WORDS * 8)
-    if b == 0 {
-        group_free(j, g)
-        return 0
-    }
-    rt.st64(b, B_FN, f as u64)
-    rt.st64(b, B_CTX, arg)
-    rt.st64(b, B_NEXT_LO, 0)
-    rt.st64(b, B_END, 1)
-    rt.st64(b, B_CHUNK, 1)
-    rt.st64(b, B_GROUP, g)
-    rt.st64(b, B_KIND, 1)
-    __atomic_add(word_addr(g, G_PENDING) as *mut u64, 1)
-    push_batch(blk, b, 1)
-    return g
 }
 
 fn task_done(t: u64) -> bool {
@@ -651,35 +687,37 @@ fn join(j: *mut Jobs, t: u64) -> u64 {
 // Ends the workers (after the queue is empty) and frees everything. The
 // caller has waited for all groups and tasks (J7).
 fn destroy(j: *mut Jobs) {
-    let blk: u64 = (*j).blk
-    if blk == 0 {
-        return
+    unsafe {
+        let blk: u64 = (*j).blk
+        if blk == 0 {
+            return
+        }
+        rt.st64(blk, P_STOP, 1)
+        let lock: *mut u64 = lock_of(blk)
+        thread_lock(lock)
+        __atomic_add(word_addr(blk, P_SEQ) as *mut u64, 1)
+        thread_unlock(lock)
+        __thread_futex_wake(word_addr(blk, P_SEQ), 1024)
+        let n: u64 = rt.ld64(blk, P_WORKERS)
+        var i: u64 = 0
+        while i < n {
+            thread_wait(rt.ld64(blk, P_HANDLES + i as usize))
+            i = i + 1
+        }
+        // batches nobody took (a caller that never waited): give the memory back
+        var b: u64 = rt.ld64(blk, P_HEAD)
+        while b != 0 {
+            let nx: u64 = rt.ld64(b, B_LINK)
+            rt.heap_free(b, BATCH_WORDS * 8)
+            b = nx
+        }
+        let ring: u64 = rt.ld64(blk, P_RING)
+        if ring != 0 {
+            rt.heap_free(ring, RING_WORDS * 8)
+        }
+        rt.heap_free(blk, P_WORDS * 8)
+        (*j).blk = 0
     }
-    rt.st64(blk, P_STOP, 1)
-    let lock: *mut u64 = lock_of(blk)
-    thread_lock(lock)
-    __atomic_add(word_addr(blk, P_SEQ) as *mut u64, 1)
-    thread_unlock(lock)
-    __thread_futex_wake(word_addr(blk, P_SEQ), 1024)
-    let n: u64 = rt.ld64(blk, P_WORKERS)
-    var i: u64 = 0
-    while i < n {
-        thread_wait(rt.ld64(blk, P_HANDLES + i as usize))
-        i = i + 1
-    }
-    // batches nobody took (a caller that never waited): give the memory back
-    var b: u64 = rt.ld64(blk, P_HEAD)
-    while b != 0 {
-        let nx: u64 = rt.ld64(b, B_LINK)
-        rt.heap_free(b, BATCH_WORDS * 8)
-        b = nx
-    }
-    let ring: u64 = rt.ld64(blk, P_RING)
-    if ring != 0 {
-        rt.heap_free(ring, RING_WORDS * 8)
-    }
-    rt.heap_free(blk, P_WORDS * 8)
-    (*j).blk = 0
 }
 
 // ------------------------------------------------------------ parallel map
@@ -702,26 +740,28 @@ fn destroy(j: *mut Jobs) {
 
 // The context is 5 words on the heap: f, base, size, kind, items.
 fn jobs_map_body(ctx: u64, lo: u64, hi: u64) {
-    let f: u64 = rt.ld64(ctx, 0)
-    let base: u64 = rt.ld64(ctx, 1)
-    let size: u64 = rt.ld64(ctx, 2)
-    let kind: u64 = rt.ld64(ctx, 3)
-    let items: u64 = rt.ld64(ctx, 4)
-    var i: u64 = lo
-    while i < hi {
-        let slot: u64 = base + i * size
-        if kind == 0 {
-            let g: fn(u64) -> u64 = f as fn(u64) -> u64
-            let r: u64 = g(i)
-            rt.mem_copy(slot, (&r) as u64, size as usize)
-        } else if kind == 1 {
-            let g: fn(u64, u64) = f as fn(u64, u64)
-            g(i, slot)
-        } else {
-            let g: fn(u64, u64) = f as fn(u64, u64)
-            g(items + i * 16, slot)
+    unsafe {
+        let f: u64 = rt.ld64(ctx, 0)
+        let base: u64 = rt.ld64(ctx, 1)
+        let size: u64 = rt.ld64(ctx, 2)
+        let kind: u64 = rt.ld64(ctx, 3)
+        let items: u64 = rt.ld64(ctx, 4)
+        var i: u64 = lo
+        while i < hi {
+            let slot: u64 = base + i * size
+            if kind == 0 {
+                let g: fn(u64) -> u64 = f as fn(u64) -> u64
+                let r: u64 = g(i)
+                rt.mem_copy(slot, (&r) as u64, size as usize)
+            } else if kind == 1 {
+                let g: fn(u64, u64) = f as fn(u64, u64)
+                g(i, slot)
+            } else {
+                let g: fn(u64, u64) = f as fn(u64, u64)
+                g(items + i * 16, slot)
+            }
+            i = i + 1
         }
-        i = i + 1
     }
 }
 
