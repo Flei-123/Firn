@@ -135,7 +135,7 @@ Why `--send-check=on` and `--borrow=on` became the default (measured 20.11.2026,
 - Kernel W^X (page tables + PHDRS + `noexecstack`).
 - Stack guarantee for Windows threads created outside `thread_start` (N3 remainder).
 - Use after `heap_free` (reads of cached blocks return 0, no detection) and double free of uncached blocks (N5, N6, N8, N9).
-- Make `Buf` non-trivial (N7, N11 are closed for `Vec[T]`): `Buf` is still a trivial type.
+- Link a `str` view from `rt.buf_str` to its owning `Buf` (N8): a view stays a plain `str`, so reads after `buf_free` or growth are not rejected (roadmap r1715).
 - Add `unsafe { }` and enforce it for raw pointer dereference (N16); the whole library has to be marked first (`rawptr_audit.sh` measures the size).
 - Roots for `Gc[T]` stored in raw memory or behind `as *mut u8 as u64`: documented only (N13).
 - Debug heap (`rt.heap_debug_enable()`) is opt-in and x86-64 Linux; making the checks the default for N5/N6/N8/N9 costs one `mmap` per free and 1 page per block, so it stays a switch.
@@ -149,7 +149,7 @@ Cheapest first. None of the remaining N items can be closed by a one-line compil
 | 1 | N3 (foreign Windows threads) | a hook that calls `SetThreadStackGuarantee` in threads created outside `thread_start` (a DLL-style thread-attach callback) | medium | Windows only, needs the PE loader callback table in the linker output |
 | 2 | N13 | reject `Gc[T] as <int>` outside `lib/gc` and add an explicit opt-in cast for identity use (hashing, printing) | medium | breaks existing library code that uses the address as an identity; needs a migration of every use first |
 | 3 | N5, N6, N8, N9 | debug allocator mode: quarantine of freed blocks with `mprotect(PROT_NONE)`, generation tags on `Vec` / `Buf` views | medium to large | costs memory and speed, must be opt-in; the safe fix is ownership of `Vec` / `Buf` (item 4) |
-| 4 | N7, N11 | `Buf` as a move type with a checked `drop` | medium | `Vec[T]` is done (O1 is the default); `Buf` still copies |
+| 4 | N8 (view to owner link) | a borrow rule that ties `rt.buf_str(&b)` to `b` until the next move, free or growth (B1-style) | medium | N7 and N11 are closed (`Vec` 20.11.2026, `Buf` 29.11.2026); the view is a plain `str` with no owner link |
 | 5 | N10, N18 | exclusivity analysis across statements and through callees (SPEC 1560, ROADMAP r193) | large | a borrow checker; "where the analysis cannot decide, it allows" (N19) stays until then |
 | 6 | N4, N16 | `unsafe { }` block, enforced for raw pointer deref and pointer casts | large | `rawptr_audit.sh`: 1928 files / 7505 casts in `lib/` have to be marked first |
 | 7 | N17 | `Send` / `Sync` style check for values handed to threads | medium | O2 is the default (`--send-check=on`) for 10 entry points; open: pointee check, more APIs, `Sync` |
