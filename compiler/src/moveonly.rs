@@ -2,6 +2,7 @@ use crate::types::{Type, TypeCtx};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MOVE_ONLY_PREFIXES: &[&str] = &["Vec__"];
+const MOVE_ONLY_NAMES: &[&str] = &["rt__Buf"];
 
 pub(crate) const ALLOWED: &str = "off, vec";
 
@@ -31,6 +32,7 @@ pub(crate) fn is_move_only(tcx: &TypeCtx, t: &Type, depth: u32) -> bool {
         Type::Struct(i) => match tcx.structs.get(*i) {
             Some(s) => {
                 MOVE_ONLY_PREFIXES.iter().any(|p| s.name.starts_with(p))
+                    || MOVE_ONLY_NAMES.contains(&s.name.as_str())
                     || s.fields.iter().any(|f| is_move_only(tcx, &f.ty, depth + 1))
             }
             None => false,

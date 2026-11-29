@@ -613,7 +613,7 @@ impl<'a> Walk<'a> {
                         match recv {
                             Some(t) => crate::impls::target_of(self.tcx, self.fns, m, t)
                                 .map(|(_, addr)| addr)
-                                .unwrap_or(false),
+                                .unwrap_or_else(|| crate::impls::field_fn(self.tcx, t, m).is_some()),
                             None => false,
                         }
                     }
