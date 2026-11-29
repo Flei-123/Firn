@@ -199,8 +199,6 @@ struct Json {
     src: u64,
     n: usize,
     at: usize,
-    line: usize,
-    col: usize,
     err: usize,
     err_line: usize,
     err_col: usize,
@@ -237,7 +235,7 @@ fn node_size() -> usize {
 
 fn json_new() -> Json {
     return Json { nodes: 0, nsize: node_size(), count: 0, cap: 0, blob: 0, blob_len: 0,
-        blob_cap: 0, root: JSON_NONE, src: 0, n: 0, at: 0, line: 1, col: 1,
+        blob_cap: 0, root: JSON_NONE, src: 0, n: 0, at: 0,
         err: E_NONE, err_line: 0, err_col: 0, depth: 0,
         cur_parent: JSON_NONE, cur_k: 0, cur_node: JSON_NONE }
 }
@@ -293,28 +291,44 @@ fn nodes_reserve(d: *mut Json) -> bool {
     }
 }
 
-fn node_new(d: *mut Json, kind: u8) -> u32 {
+#[inline]
+fn node_init(d: *mut Json, i: usize, kind: u8) {
     unsafe {
-        if (*d).count >= (*d).cap && !nodes_reserve(d) {
+        let p: u64 = (*d).nodes +% (i as u64) *% (*d).nsize as u64
+        *(p as *mut u64) = kind as u64
+        *((p +% 8) as *mut u64) = 0
+        *((p +% 16) as *mut u64) = ALL_ONES
+        *((p +% 24) as *mut u64) = 0xFFFFFFFF as u64
+        *((p +% 32) as *mut u64) = 0
+        *((p +% 40) as *mut u64) = 0
+        *((p +% 48) as *mut u64) = 0
+        *((p +% 56) as *mut u64) = 0
+        (*d).count = i + 1
+    }
+}
+
+#[no_inline]
+fn node_new_grow(d: *mut Json, kind: u8) -> u32 {
+    unsafe {
+        if !nodes_reserve(d) {
             (*d).err = E_MEMORY
             return JSON_NONE
         }
-        let i: u32 = (*d).count as u32
-        let nd: *mut Node = node_at(d, i)
-        (*nd).kind = kind
-        (*nd).is_int = false
-        (*nd).klen = 0
-        (*nd).slen = 0
-        (*nd).nchild = 0
-        (*nd).first = JSON_NONE
-        (*nd).last = JSON_NONE
-        (*nd).next = JSON_NONE
-        (*nd).koff = 0
-        (*nd).soff = 0
-        (*nd).num = 0.0
-        (*nd).inum = 0
-        (*d).count = (*d).count + 1
-        return i
+        let i: usize = (*d).count
+        node_init(d, i, kind)
+        return i as u32
+    }
+}
+
+#[inline]
+fn node_new(d: *mut Json, kind: u8) -> u32 {
+    unsafe {
+        let i: usize = (*d).count
+        if i >= (*d).cap {
+            return node_new_grow(d, kind)
+        }
+        node_init(d, i, kind)
+        return i as u32
     }
 }
 
@@ -372,17 +386,12 @@ fn peek(d: *mut Json) -> i32 {
 
 fn advance(d: *mut Json) -> i32 {
     unsafe {
-        if (*d).at >= (*d).n {
+        let at: usize = (*d).at
+        if at >= (*d).n {
             return -1
         }
-        let c: u8 = *(((*d).src +% (*d).at as u64) as *mut u8)
-        (*d).at = (*d).at + 1
-        if c == 10 as u8 {
-            (*d).line = (*d).line + 1
-            (*d).col = 1
-        } else {
-            (*d).col = (*d).col + 1
-        }
+        let c: u8 = *(((*d).src +% at as u64) as *mut u8)
+        (*d).at = at + 1
         return c as i32
     }
 }
@@ -391,8 +400,20 @@ fn fail(d: *mut Json, code: usize) {
     unsafe {
         if (*d).err == E_NONE {
             (*d).err = code
-            (*d).err_line = (*d).line
-            (*d).err_col = (*d).col
+            let at: usize = (*d).at
+            let src: u64 = (*d).src
+            var line: usize = 1
+            var line_start: usize = 0
+            var i: usize = 0
+            while i < at {
+                if *((src +% i as u64) as *mut u8) == 10 as u8 {
+                    line = line + 1
+                    line_start = i + 1
+                }
+                i = i + 1
+            }
+            (*d).err_line = line
+            (*d).err_col = at - line_start + 1
         }
     }
 }
@@ -416,31 +437,22 @@ fn skip_ws_run(d: *mut Json) {
         let src: u64 = (*d).src
         let n: usize = (*d).n
         var at: usize = (*d).at
-        var line: usize = (*d).line
-        var col: usize = (*d).col
         while at < n {
             let c: u8 = *((src +% at as u64) as *mut u8)
             if c == 32 as u8 {
                 at = at +% 1
-                col = col +% 1
             } else if c == 10 as u8 {
                 at = at +% 1
-                line = line +% 1
-                col = 1
                 while at +% 8 <= n && *((src +% at as u64) as *mut u64) == 0x2020202020202020 as u64 {
                     at = at +% 8
-                    col = col +% 8
                 }
             } else if c == 9 as u8 || c == 13 as u8 {
                 at = at +% 1
-                col = col +% 1
             } else {
                 break
             }
         }
         (*d).at = at
-        (*d).line = line
-        (*d).col = col
     }
 }
 
@@ -511,23 +523,6 @@ fn blob_push_cp(d: *mut Json, cp0: u32) -> bool {
 }
 
 #[inline]
-fn first_set_byte(m: u64) -> usize {
-    var k: usize = 0
-    var v: u64 = m
-    if (v & 0xFFFFFFFF as u64) == 0 as u64 {
-        k = 4
-        v = v >> 32
-    }
-    if (v & 0xFFFF as u64) == 0 as u64 {
-        k = k + 2
-        v = v >> 16
-    }
-    if (v & 0xFF as u64) == 0 as u64 {
-        k = k + 1
-    }
-    return k
-}
-
 #[inline]
 fn blob_copy(dst: u64, src: u64, n: usize) {
     unsafe {
@@ -562,6 +557,58 @@ fn blob_copy(dst: u64, src: u64, n: usize) {
 // The opening quote has already been consumed.
 fn parse_string_raw(d: *mut Json, off: *mut u64, len: *mut u32) -> bool {
     unsafe {
+        let at0: usize = (*d).at
+        let lim: usize = (*d).n - at0
+        let src0: u64 = (*d).src +% at0 as u64
+        var run: usize = 0
+        var found: bool = false
+        while run + 8 <= lim {
+            let w: u64 = *((src0 +% run as u64) as *mut u64)
+            let q: u64 = w ^ 0x2222222222222222 as u64
+            let r: u64 = w ^ 0x5C5C5C5C5C5C5C5C as u64
+            let lo: u64 = (w -% 0x2020202020202020 as u64) & (w ^ ALL_ONES)
+            let qz: u64 = (q -% 0x0101010101010101 as u64) & (q ^ ALL_ONES)
+            let rz: u64 = (r -% 0x0101010101010101 as u64) & (r ^ ALL_ONES)
+            let hit: u64 = (lo | qz | rz) & 0x8080808080808080 as u64
+            if hit != 0 as u64 {
+                run = run + lowest_flagged_byte(hit)
+                found = true
+                break
+            }
+            run = run + 8
+        }
+        if !found {
+            while run < lim {
+                let b: u8 = *((src0 +% run as u64) as *mut u8)
+                if b < 32 as u8 || b == 34 as u8 || b == 92 as u8 {
+                    break
+                }
+                run = run + 1
+            }
+        }
+        if run < lim && *((src0 +% run as u64) as *mut u8) == 34 as u8 {
+            let start: usize = (*d).blob_len
+            if run > 0 {
+                if start + run > (*d).blob_cap {
+                    if !blob_reserve(d, run) {
+                        fail(d, E_MEMORY)
+                        return false
+                    }
+                }
+                blob_copy((*d).blob +% start as u64, src0, run)
+                (*d).blob_len = start + run
+            }
+            (*d).at = at0 + run + 1
+            *off = start as u64
+            *len = run as u32
+            return true
+        }
+        return parse_string_slow(d, off, len)
+    }
+}
+
+fn parse_string_slow(d: *mut Json, off: *mut u64, len: *mut u32) -> bool {
+    unsafe {
         let start: usize = (*d).blob_len
         while true {
             // A run of plain octets (not a quote, a backslash or a control
@@ -582,7 +629,7 @@ fn parse_string_raw(d: *mut Json, off: *mut u64, len: *mut u32) -> bool {
                 let rz: u64 = (r -% 0x0101010101010101 as u64) & (r ^ ALL_ONES)
                 let hit: u64 = (lo | qz | rz) & 0x8080808080808080 as u64
                 if hit != 0 as u64 {
-                    run = run + first_set_byte(hit)
+                    run = run + lowest_flagged_byte(hit)
                     found = true
                     break
                 }
@@ -607,7 +654,6 @@ fn parse_string_raw(d: *mut Json, off: *mut u64, len: *mut u32) -> bool {
                 blob_copy((*d).blob +% (*d).blob_len as u64, src0, run)
                 (*d).blob_len = (*d).blob_len + run
                 (*d).at = at0 + run
-                (*d).col = (*d).col + run
             }
             let c: i32 = advance(d)
             if c < 0 {
@@ -654,8 +700,6 @@ fn parse_string_raw(d: *mut Json, off: *mut u64, len: *mut u32) -> bool {
                         if peek(d) == 92 && (*d).at + 1 < (*d).n
                         && rt.ld8((*d).src, (*d).at + 1) == 117 as u8 {
                             let save: usize = (*d).at
-                            let sl: usize = (*d).line
-                            let sc: usize = (*d).col
                             advance(d)
                             advance(d)
                             var lo: u32 = 0
@@ -669,8 +713,6 @@ fn parse_string_raw(d: *mut Json, off: *mut u64, len: *mut u32) -> bool {
                             } else {
                                 // not a partner -- both stay alone (J3)
                                 (*d).at = save
-                                (*d).line = sl
-                                (*d).col = sc
                             }
                         }
                     }
@@ -702,18 +744,32 @@ fn parse_string_raw(d: *mut Json, off: *mut u64, len: *mut u32) -> bool {
 // `.5`, `nan` and hexadecimal -- correct for a programming language, wrong
 // for JSON. So the SHAPE is checked here and only the value is handed over.
 const EIGHT_DIGITS_ASCII: u64 = 0x3030303030303030
-const EIGHT_DIGITS_NIBBLES: u64 = 0xF0F0F0F0F0F0F0F0
-const EIGHT_DIGITS_EXPECT: u64 = 0x3333333333333333
-const EIGHT_DIGITS_BIAS: u64 = 0x0606060606060606
 const EIGHT_DIGITS_MASK: u64 = 0x000000FF000000FF
 const EIGHT_DIGITS_MUL_HI: u64 = 0x000F424000000064
 const EIGHT_DIGITS_MUL_LO: u64 = 0x0000271000000001
 const NUMBER_CHUNK_SIG_LIMIT: usize = 11
+const DIGIT_CHECK_BIAS: u64 = 0x7676767676767676
+const BYTE_HIGH_BITS: u64 = 0x8080808080808080
+const BYTE_LOW_BITS: u64 = 0x0101010101010101
+
+static POW10_SMALL: [u64; 8] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000]
 
 #[inline]
-fn is_eight_digits(word: u64) -> bool {
-    return ((word & EIGHT_DIGITS_NIBBLES) | (((word +% EIGHT_DIGITS_BIAS) & EIGHT_DIGITS_NIBBLES) >> 4))
-    == EIGHT_DIGITS_EXPECT
+fn non_digit_mask(word: u64) -> u64 {
+    let t: u64 = word ^ EIGHT_DIGITS_ASCII
+    return ((t +% DIGIT_CHECK_BIAS) | t) & BYTE_HIGH_BITS
+}
+
+#[inline]
+fn lowest_flagged_byte(mask: u64) -> usize {
+    let low: u64 = mask & ((0 as u64) -% mask)
+    return ((((low -% (1 as u64)) & BYTE_LOW_BITS) *% BYTE_LOW_BITS) >> 56) as usize - 1
+}
+
+#[inline]
+fn partial_digits_value(word: u64, k: usize) -> u64 {
+    let shift: u64 = ((8 - k) * 8) as u64
+    return eight_digits_value((word << shift) | (EIGHT_DIGITS_ASCII & (((1 as u64) << shift) -% (1 as u64))))
 }
 
 #[inline]
@@ -728,8 +784,7 @@ fn parse_number_fast(d: *mut Json, into: u32) -> bool {
     unsafe {
         let src: u64 = (*d).src
         let n: usize = (*d).n
-        let start: usize = (*d).at
-        var at: usize = start
+        var at: usize = (*d).at
         var neg: bool = false
         if at < n && *((src +% at as u64) as *mut u8) == 45 as u8 {
             neg = true
@@ -748,16 +803,26 @@ fn parse_number_fast(d: *mut Json, into: u32) -> bool {
                 return false
             }
         } else if c >= 49 as u8 && c <= 57 as u8 {
+            var ended: bool = false
             while at + 8 <= n && sig <= NUMBER_CHUNK_SIG_LIMIT {
                 let word: u64 = *((src +% at as u64) as *mut u64)
-                if !is_eight_digits(word) {
+                let mask: u64 = non_digit_mask(word)
+                if mask == 0 as u64 {
+                    w = w * 100000000 + eight_digits_value(word)
+                    sig = sig + 8
+                    at = at + 8
+                } else {
+                    let k: usize = lowest_flagged_byte(mask)
+                    if k > 0 {
+                        w = w * POW10_SMALL[k] + partial_digits_value(word, k)
+                        sig = sig + k
+                        at = at + k
+                    }
+                    ended = true
                     break
                 }
-                w = w * 100000000 + eight_digits_value(word)
-                sig = sig + 8
-                at = at + 8
             }
-            while at < n {
+            while !ended && at < n {
                 c = *((src +% at as u64) as *mut u8)
                 if c < 48 as u8 || c > 57 as u8 {
                     break
@@ -789,16 +854,26 @@ fn parse_number_fast(d: *mut Json, into: u32) -> bool {
                 }
                 at = at + 1
             }
+            var frac_ended: bool = false
             while w != 0 as u64 && at + 8 <= n && sig <= NUMBER_CHUNK_SIG_LIMIT {
                 let word: u64 = *((src +% at as u64) as *mut u64)
-                if !is_eight_digits(word) {
+                let mask: u64 = non_digit_mask(word)
+                if mask == 0 as u64 {
+                    w = w * 100000000 + eight_digits_value(word)
+                    sig = sig + 8
+                    at = at + 8
+                } else {
+                    let k: usize = lowest_flagged_byte(mask)
+                    if k > 0 {
+                        w = w * POW10_SMALL[k] + partial_digits_value(word, k)
+                        sig = sig + k
+                        at = at + k
+                    }
+                    frac_ended = true
                     break
                 }
-                w = w * 100000000 + eight_digits_value(word)
-                sig = sig + 8
-                at = at + 8
             }
-            while at < n {
+            while !frac_ended && at < n {
                 c = *((src +% at as u64) as *mut u8)
                 if c < 48 as u8 || c > 57 as u8 {
                     break
@@ -875,7 +950,6 @@ fn parse_number_fast(d: *mut Json, into: u32) -> bool {
             (*nd).inum = v
             (*nd).num = v as f64
         }
-        (*d).col = (*d).col + (at - start)
         (*d).at = at
         return true
     }
@@ -977,181 +1051,208 @@ fn parse_number(d: *mut Json, into: u32) -> bool {
     }
 }
 
-fn literal_is(d: *mut Json, lit: u64, n: usize) -> bool {
+#[no_inline]
+fn parse_literal_value(d: *mut Json, c: u8) -> u32 {
     unsafe {
-        if (*d).at + n > (*d).n {
-            return false
+        let at: usize = (*d).at
+        let p: u64 = (*d).src +% at as u64
+        if c == 116 as u8 {
+            if at + 4 <= (*d).n && *(p as *mut u32) == 0x65757274 as u32 {
+                (*d).at = at + 4
+                return node_new(d, JSON_TRUE)
+            }
+        } else if c == 102 as u8 {
+            if at + 5 <= (*d).n && *((p +% 1) as *mut u32) == 0x65736C61 as u32 {
+                (*d).at = at + 5
+                return node_new(d, JSON_FALSE)
+            }
+        } else if c == 110 as u8 {
+            if at + 4 <= (*d).n && *(p as *mut u32) == 0x6C6C756E as u32 {
+                (*d).at = at + 4
+                return node_new(d, JSON_NULL)
+            }
+        } else {
+            fail(d, E_EXPECT_VALUE)
+            return JSON_NONE
         }
-        if !rt.mem_eq((*d).src + (*d).at as u64, lit, n) {
-            return false
+        fail(d, E_LITERAL)
+        return JSON_NONE
+    }
+}
+
+fn parse_number_value(d: *mut Json) -> u32 {
+    let out: u32 = node_new(d, JSON_NUMBER)
+    if out == JSON_NONE {
+        return JSON_NONE
+    }
+    if !parse_number_fast(d, out) && !parse_number(d, out) {
+        return JSON_NONE
+    }
+    return out
+}
+
+fn parse_string_value(d: *mut Json) -> u32 {
+    unsafe {
+        let out: u32 = node_new(d, JSON_STRING)
+        if out == JSON_NONE {
+            return JSON_NONE
         }
-        var i: usize = 0
-        while i < n {
+        var soff: u64 = 0
+        var slen: u32 = 0
+        if !parse_string_raw(d, &soff, &slen) {
+            return JSON_NONE
+        }
+        let nd: *mut Node = node_at(d, out)
+        (*nd).soff = soff
+        (*nd).slen = slen
+        return out
+    }
+}
+
+#[no_inline]
+fn parse_object(d: *mut Json, out: u32) -> bool {
+    unsafe {
+        skip_ws(d)
+        if peek(d) == 125 {
             advance(d)
-            i = i + 1
+            return true
         }
+        var prev: u32 = JSON_NONE
+        var count: u32 = 0
+        while true {
+            skip_ws(d)
+            if peek(d) != 34 {
+                fail(d, E_KEY)
+                return false
+            }
+            advance(d)
+            var koff: u64 = 0
+            var klen: u32 = 0
+            if !parse_string_raw(d, &koff, &klen) {
+                return false
+            }
+            skip_ws(d)
+            if peek(d) != 58 {
+                fail(d, E_COLON)
+                return false
+            }
+            advance(d)
+            let v: u32 = parse_value(d)
+            if v == JSON_NONE {
+                return false
+            }
+            let vn: *mut Node = node_at(d, v)
+            (*vn).koff = koff
+            (*vn).klen = klen
+            if prev == JSON_NONE {
+                (*node_at(d, out)).first = v
+            } else {
+                (*node_at(d, prev)).next = v
+            }
+            prev = v
+            count = count + 1 as u32
+            skip_ws(d)
+            let sep: i32 = peek(d)
+            if sep == 44 {
+                advance(d)
+            } else if sep == 125 {
+                advance(d)
+                break
+            } else {
+                fail(d, E_COMMA)
+                return false
+            }
+        }
+        let p: *mut Node = node_at(d, out)
+        (*p).last = prev
+        (*p).nchild = count
         return true
     }
 }
 
-fn append_child(d: *mut Json, parent: u32, child: u32) {
+#[no_inline]
+fn parse_array(d: *mut Json, out: u32) -> bool {
     unsafe {
-        let p: *mut Node = node_at(d, parent)
-        if (*p).first == JSON_NONE {
-            (*p).first = child
-        } else {
-            let l: *mut Node = node_at(d, (*p).last)
-            (*l).next = child
+        skip_ws(d)
+        if peek(d) == 93 {
+            advance(d)
+            return true
         }
-        (*p).last = child
-        (*p).nchild = (*p).nchild + 1 as u32
+        var prev: u32 = JSON_NONE
+        var count: u32 = 0
+        while true {
+            let v: u32 = parse_value(d)
+            if v == JSON_NONE {
+                return false
+            }
+            if prev == JSON_NONE {
+                (*node_at(d, out)).first = v
+            } else {
+                (*node_at(d, prev)).next = v
+            }
+            prev = v
+            count = count + 1 as u32
+            skip_ws(d)
+            let sep: i32 = peek(d)
+            if sep == 44 {
+                advance(d)
+            } else if sep == 93 {
+                advance(d)
+                break
+            } else {
+                fail(d, E_COMMA)
+                return false
+            }
+        }
+        let p: *mut Node = node_at(d, out)
+        (*p).last = prev
+        (*p).nchild = count
+        return true
     }
 }
 
 fn parse_value(d: *mut Json) -> u32 {
     unsafe {
-        if (*d).err != E_NONE {
-            return JSON_NONE
-        }
-        (*d).depth = (*d).depth + 1
-        if (*d).depth > JSON_MAX_DEPTH {
+        let depth: usize = (*d).depth
+        if depth >= JSON_MAX_DEPTH {
             fail(d, E_DEPTH)
-            (*d).depth = (*d).depth - 1
             return JSON_NONE
         }
         skip_ws(d)
-        let c: i32 = peek(d)
+        let at: usize = (*d).at
         var out: u32 = JSON_NONE
-
-        if c < 0 {
+        if at >= (*d).n {
             fail(d, E_EOF)
-        } else if c == 123 { // {
-            advance(d)
-            out = node_new(d, JSON_OBJECT)
-            if out == JSON_NONE {
-                (*d).depth = (*d).depth - 1
-                return JSON_NONE
-            }
-            skip_ws(d)
-            if peek(d) == 125 {
-                advance(d)
-            } else {
-                while true {
-                    skip_ws(d)
-                    if peek(d) != 34 {
-                        fail(d, E_KEY)
-                        break
-                    }
-                    advance(d)
-                    var koff: u64 = 0
-                    var klen: u32 = 0
-                    if !parse_string_raw(d, &koff, &klen) {
-                        break
-                    }
-                    skip_ws(d)
-                    if peek(d) != 58 {
-                        fail(d, E_COLON)
-                        break
-                    }
-                    advance(d)
-                    let v: u32 = parse_value(d)
-                    if v == JSON_NONE {
-                        break
-                    }
-                    let vn: *mut Node = node_at(d, v)
-                    (*vn).koff = koff
-                    (*vn).klen = klen
-                    append_child(d, out, v)
-                    skip_ws(d)
-                    let sep: i32 = peek(d)
-                    if sep == 44 {
-                        advance(d)
-                    } else if sep == 125 {
-                        advance(d)
-                        break
-                    } else {
-                        fail(d, E_COMMA)
-                        break
-                    }
-                }
-            }
-        } else if c == 91 { // [
-            advance(d)
-            out = node_new(d, JSON_ARRAY)
-            if out == JSON_NONE {
-                (*d).depth = (*d).depth - 1
-                return JSON_NONE
-            }
-            skip_ws(d)
-            if peek(d) == 93 {
-                advance(d)
-            } else {
-                while true {
-                    let v: u32 = parse_value(d)
-                    if v == JSON_NONE {
-                        break
-                    }
-                    append_child(d, out, v)
-                    skip_ws(d)
-                    let sep: i32 = peek(d)
-                    if sep == 44 {
-                        advance(d)
-                    } else if sep == 93 {
-                        advance(d)
-                        break
-                    } else {
-                        fail(d, E_COMMA)
-                        break
-                    }
-                }
-            }
-        } else if c == 34 { // "
-            advance(d)
-            out = node_new(d, JSON_STRING)
-            if out != JSON_NONE {
-                var soff: u64 = 0
-                var slen: u32 = 0
-                if parse_string_raw(d, &soff, &slen) {
-                    let nd: *mut Node = node_at(d, out)
-                    (*nd).soff = soff
-                    (*nd).slen = slen
-                }
-            }
-        } else if c == 116 { // true
-            var lit: [u8; 5] = "true\0"
-            if literal_is(d, (&lit[0]) as u64, 4) {
-                out = node_new(d, JSON_TRUE)
-            } else {
-                fail(d, E_LITERAL)
-            }
-        } else if c == 102 { // false
-            var lit: [u8; 6] = "false\0"
-            if literal_is(d, (&lit[0]) as u64, 5) {
-                out = node_new(d, JSON_FALSE)
-            } else {
-                fail(d, E_LITERAL)
-            }
-        } else if c == 110 { // null
-            var lit: [u8; 5] = "null\0"
-            if literal_is(d, (&lit[0]) as u64, 4) {
-                out = node_new(d, JSON_NULL)
-            } else {
-                fail(d, E_LITERAL)
-            }
-        } else if c == 45 || (c >= 48 && c <= 57) {
-            out = node_new(d, JSON_NUMBER)
-            if out != JSON_NONE {
-                if !parse_number_fast(d, out) && !parse_number(d, out) {
-                    out = JSON_NONE
-                }
-            }
         } else {
-            fail(d, E_EXPECT_VALUE)
-        }
-
-        (*d).depth = (*d).depth - 1
-        if (*d).err != E_NONE {
-            return JSON_NONE
+            let c: u8 = *(((*d).src +% at as u64) as *mut u8)
+            if c == 34 as u8 {
+                (*d).at = at + 1
+                out = parse_string_value(d)
+            } else if c == 45 as u8 || (c >= 48 as u8 && c <= 57 as u8) {
+                out = parse_number_value(d)
+            } else if c == 123 as u8 {
+                (*d).at = at + 1
+                out = node_new(d, JSON_OBJECT)
+                if out != JSON_NONE {
+                    (*d).depth = depth + 1
+                    if !parse_object(d, out) {
+                        out = JSON_NONE
+                    }
+                    (*d).depth = depth
+                }
+            } else if c == 91 as u8 {
+                (*d).at = at + 1
+                out = node_new(d, JSON_ARRAY)
+                if out != JSON_NONE {
+                    (*d).depth = depth + 1
+                    if !parse_array(d, out) {
+                        out = JSON_NONE
+                    }
+                    (*d).depth = depth
+                }
+            } else {
+                out = parse_literal_value(d, c)
+            }
         }
         return out
     }
@@ -1162,8 +1263,6 @@ fn json_parse(d: *mut Json, p: u64, n: usize) -> JsonError!bool {
         (*d).src = p
         (*d).n = n
         (*d).at = 0
-        (*d).line = 1
-        (*d).col = 1
         (*d).err = E_NONE
         (*d).depth = 0
         (*d).root = JSON_NONE
