@@ -68,6 +68,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) no_q: u32,
     /// r725 -- > 0: inside a statement (a `?` needs one to hoist in front of).
     pub(crate) stmt_depth: u32,
+    pub(crate) arm_depth: u32,
     /// r725 -- declared result type of the function being parsed (None: no/unknown).
     pub(crate) cur_ret: Option<TypeExpr>,
     /// > 0: an interpolation is already running — nesting does not exist yet.
@@ -1460,6 +1461,9 @@ impl<'a> Parser<'a> {
         if got || self.at(&TokKind::RBrace) || self.at_eof() || self.at_line_start() {
             return;
         }
+        if self.arm_depth == self.depth && self.at(&TokKind::Comma) {
+            return;
+        }
         // ROUND 70: `let y = x++`. The statement is over, and a `++` follows
         // - that is the postfix form inside an expression, and it does not
         // exist here. The message says so instead of only complaining about
@@ -1484,7 +1488,7 @@ impl<'a> Parser<'a> {
         self.sync_stmt();
     }
 
-    fn stmt(&mut self) -> Stmt {
+    pub(crate) fn stmt(&mut self) -> Stmt {
         let start = self.span();
         if self.too_deep() {
             return Stmt::Error(start);
@@ -3374,6 +3378,7 @@ fn in_expr(
         pre: Vec::new(),
         no_q: 0,
         stmt_depth: 0,
+        arm_depth: 0,
         cur_ret: None,
         interp_depth: 1,
         allow_ref_params: false,
@@ -3440,6 +3445,7 @@ pub fn parse_module(toks: &[Token], dg: &mut Diags, file: u32, base_id: u32) -> 
         pre: Vec::new(),
         no_q: 0,
         stmt_depth: 0,
+        arm_depth: 0,
         cur_ret: None,
         interp_depth: 0,
         allow_ref_params: false,

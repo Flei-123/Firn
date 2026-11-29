@@ -30,10 +30,8 @@
 //! * **`else` is mandatory.** Without it the expression would have no value
 //!   in one of the two cases. That is not an oversight but the difference
 //!   from the statement.
-//! * **Exactly ONE expression per branch**, not a block with statements.
-//!   That keeps the stance of the language that no control flow with side
-//!   effects hides inside an expression. Whoever needs statements keeps
-//!   using the `if` statement.
+//! * A branch is one expression or a block `{ statements; value }` (see
+//!   `matchexpr.rs`): a branch with statements becomes a block value.
 //! * Both branches have to produce the same type (checked in `sema.rs`).
 
 use crate::ast::{Expr, ExprKind};
@@ -54,13 +52,10 @@ fn parse_if(p: &mut Parser) -> Expr {
     let start = p.bump(); // 'if'
     let cond = p.cond_expr();
 
-    if !p.expect(TokKind::LBrace, "after the condition of an 'if' expression") {
-        return p.broken_expr(start);
-    }
-    let then_v = p.expr();
-    if !p.expect(TokKind::RBrace, "after the value of the 'if' branch") {
-        return p.broken_expr(start);
-    }
+    let then_v = match crate::matchexpr::branch(p, "after the condition of an 'if' expression") {
+        Some(v) => v,
+        None => return p.broken_expr(start),
+    };
 
     if !p.at(&TokKind::KwElse) {
         p.dg.error_note(
@@ -78,14 +73,10 @@ fn parse_if(p: &mut Parser) -> Expr {
     let else_v = if p.at(&TokKind::KwIf) {
         parse_if(p)
     } else {
-        if !p.expect(TokKind::LBrace, "after 'else' in an 'if' expression") {
-            return p.broken_expr(start);
+        match crate::matchexpr::branch(p, "after 'else' in an 'if' expression") {
+            Some(v) => v,
+            None => return p.broken_expr(start),
         }
-        let e = p.expr();
-        if !p.expect(TokKind::RBrace, "after the value of the 'else' branch") {
-            return p.broken_expr(start);
-        }
-        e
     };
 
     let span = Parser::join(start, else_v.span);

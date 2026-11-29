@@ -841,6 +841,36 @@ fn resolve(cx: &mut Cx, d: &mut LambdaDecl, t: Option<&TypeExpr>, sp: Span) {
     cx.ret = saved;
 }
 
+fn match_arms(cx: &mut Cx, name: &str) {
+    use crate::sema_match::{match_index_of, put_match, take_match, MatchKind};
+    let idx = match match_index_of(name) {
+        Some(idx) => idx,
+        None => return,
+    };
+    let mut info = match take_match(idx) {
+        Some(info) => info,
+        None => return,
+    };
+    let kind = info.kind;
+    want(cx, &mut info.subject, None);
+    for arm in info.arms.iter_mut() {
+        let mut names = Vec::new();
+        crate::moves::pattern_names(&arm.pat, &mut names);
+        cx.scopes.push(HashMap::default());
+        for n in &names {
+            declare(cx, n, None);
+        }
+        block(cx, &mut arm.body);
+        cx.scopes.pop();
+        if kind != MatchKind::Stmt {
+            if let Some(Stmt::Expr(tail)) = arm.body.stmts.last_mut() {
+                crate::fmtstr::coerce_value(cx.rets, &mut cx.next, tail);
+            }
+        }
+    }
+    put_match(idx, info);
+}
+
 fn walk(cx: &mut Cx, e: &mut Expr) {
     match &mut e.kind {
         ExprKind::Float(..) | ExprKind::FloatF32(_) | ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Ident(_) => {}
@@ -878,6 +908,10 @@ fn walk(cx: &mut Cx, e: &mut Expr) {
         ExprKind::Lambda(d) => {
             let sp = e.span;
             resolve(cx, d, None, sp);
+        }
+        ExprKind::Call(name, _, _) if crate::sema_match::match_index_of(name).is_some() => {
+            let name = name.clone();
+            match_arms(cx, &name);
         }
         ExprKind::Call(name, args, _) if name.starts_with(crate::collsugar::COLL_ADD) => {
             for a in args.iter_mut() {

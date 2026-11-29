@@ -1509,7 +1509,7 @@ constants declared before it, and '+ - * /'"
         }
     }
 
-    fn check_stmt(&mut self, s: &Stmt) {
+    pub(crate) fn check_stmt(&mut self, s: &Stmt) {
         match s {
             Stmt::Error(_) => {}
             // `defer <statement>` (SPEC §5.1). The body is checked entirely
@@ -2301,6 +2301,11 @@ constants declared before it, and '+ - * /'"
             // different type depending on a value known only at run time.
             ExprKind::IfElse(c, a, b) => {
                 self.check_cond(c, "if");
+                if crate::sema_matchexpr::diverges(a) || crate::sema_matchexpr::diverges(b) {
+                    let at = self.expr(a, hint);
+                    let bt = self.expr(b, hint);
+                    return if crate::sema_matchexpr::diverges(a) { bt } else { at };
+                }
                 let at = self.expr(a, hint);
                 // The second branch gets the type of the first as its
                 // wish: that way an untyped literal adapts (`if c { 1 }
@@ -4077,7 +4082,7 @@ fn assignable(got: &Type, want: &Type) -> bool {
     compatible(got, want)
 }
 
-fn compatible(a: &Type, b: &Type) -> bool {
+pub(crate) fn compatible(a: &Type, b: &Type) -> bool {
     if a.is_error() || b.is_error() {
         return true;
     }

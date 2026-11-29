@@ -672,6 +672,9 @@ impl<'a> Lower<'a> {
             ExprKind::Call(name, args, _) if crate::lower_match::is_ctor(name) => {
                 crate::lower_match::lower_ctor_addr(self, e, name, args)
             }
+            ExprKind::Call(name, _, _) if crate::lower_matchexpr::is_value_match(name) => {
+                crate::lower_matchexpr::lower_addr(self, e, name)
+            }
             ExprKind::IfElse(c, a, b) => crate::lower_ifexpr::lower_addr(self, e, c, a, b),
             // A call that yields an aggregate writes into a scratch slot;
             // its address is the result (see abi.rs).
@@ -730,6 +733,9 @@ impl<'a> Lower<'a> {
             // captured values into it (fnval.rs, round 58).
             ExprKind::Lambda(d) if crate::errors::union_of(&t).is_some() => {
                 crate::fnval::lower_closure(self, addr, d, &t, e.span)
+            }
+            ExprKind::Call(name, _, _) if scalar_fty(&t).is_none() && crate::lower_matchexpr::is_value_match(name) => {
+                crate::lower_matchexpr::write_into(self, e, name, addr)
             }
             ExprKind::IfElse(c, a, b) if scalar_fty(&t).is_none() => {
                 crate::lower_ifexpr::write_into(self, addr, c, a, b)
@@ -1011,6 +1017,9 @@ impl<'a> Lower<'a> {
                 let addr = self.lower_addr(e)?;
                 let ft = self.fty_of(e)?;
                 Some(self.load(ft, addr))
+            }
+            ExprKind::Call(name, _, _) if crate::lower_matchexpr::is_value_match(name) => {
+                crate::lower_matchexpr::lower_value(self, e, name)
             }
             // HOOK types: enum values are aggregates, no call (lower_match.rs)
             ExprKind::Call(name, _, span) if crate::lower_match::is_types_call(name) => {
@@ -1921,6 +1930,10 @@ impl<'a> Lower<'a> {
     // ---- statements ----------------------------------------------------
 
     pub(crate) fn lower_block(&mut self, b: &ast::Block) -> Option<()> {
+        self.lower_block_with_value(b, None)
+    }
+
+    pub(crate) fn lower_block_with_value(&mut self, b: &ast::Block, value_into: Option<Val>) -> Option<()> {
         if self.depth > MAX_DEPTH {
             return self.err(b.span, "block nested too deeply");
         }
@@ -1928,11 +1941,18 @@ impl<'a> Lower<'a> {
         self.enter();
         self.defers.push(Vec::new());
         let mut r = Some(());
-        for s in &b.stmts {
+        let last = b.stmts.len().wrapping_sub(1);
+        for (i, s) in b.stmts.iter().enumerate() {
             if r.is_none() {
                 break;
             }
-            r = self.lower_stmt(s);
+            r = match (value_into, s) {
+                (Some(addr), Stmt::Expr(e)) if i == last => {
+                    self.begin_stmt(s);
+                    self.write_into(addr, e)
+                }
+                _ => self.lower_stmt(s),
+            };
         }
         // Deferred statements of this level, backwards. They run BEFORE
         // `leave()`, so that the names of the block are still visible.
@@ -2142,7 +2162,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn lower_stmt(&mut self, s: &Stmt) -> Option<()> {
+    fn begin_stmt(&mut self, s: &Stmt) {
         self.apply_moves(s);
         let sp = s.span();
         if !sp.is_none() {
@@ -2152,6 +2172,10 @@ impl<'a> Lower<'a> {
             self.set_loc(sp);
             self.decl_line = Some((sp.file, sp.line));
         }
+    }
+
+    fn lower_stmt(&mut self, s: &Stmt) -> Option<()> {
+        self.begin_stmt(s);
         match s {
             Stmt::Error(_) => Some(()),
             Stmt::Let { name, init, span, .. } => {

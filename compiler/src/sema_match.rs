@@ -154,6 +154,14 @@ pub(crate) struct MatchInfo {
     pub(crate) subject: Expr,
     pub(crate) arms: Vec<Arm>,
     pub(crate) span: Span,
+    pub(crate) kind: MatchKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MatchKind {
+    Stmt,
+    Value,
+    Block,
 }
 
 /// What the pattern match examines — basis of the exhaustiveness check.
@@ -431,6 +439,14 @@ impl<'a> Parser<'a> {
 
     /// `match subject { pattern => { .. } .. }` as a statement.
     fn types_match_stmt(&mut self) -> Stmt {
+        let start = self.span();
+        match self.types_match(MatchKind::Stmt) {
+            Some(e) => Stmt::Expr(e),
+            None => Stmt::Error(start),
+        }
+    }
+
+    pub(crate) fn types_match(&mut self, kind: MatchKind) -> Option<Expr> {
         let start = self.bump(); // 'match'
         let saved = self.no_struct_lit;
         self.no_struct_lit = true;
@@ -438,8 +454,10 @@ impl<'a> Parser<'a> {
         self.no_struct_lit = saved;
         if !self.expect(TokKind::LBrace, "after the expression of 'match'") {
             self.recovering = false;
-            self.sync_item();
-            return Stmt::Error(start);
+            if kind == MatchKind::Stmt {
+                self.sync_item();
+            }
+            return None;
         }
         let mut arms: Vec<Arm> = Vec::new();
         loop {
@@ -483,15 +501,7 @@ impl<'a> Parser<'a> {
             }
             self.bump();
             self.bump();
-            if !self.at(&TokKind::LBrace) {
-                self.error_here(format!(
-                    "expected '{{' after '=>' (the body of an arm is a block), found '{}'",
-                    self.kind().text()
-                ));
-                self.recovering = false;
-                break;
-            }
-            let body = self.block("at the start of a match arm");
+            let body = crate::matchexpr::arm_block(self, kind != MatchKind::Stmt);
             self.recovering = false;
             let span = Parser::join(pat.span(), body.span);
             arms.push(Arm { pat, body, span });
@@ -505,16 +515,20 @@ impl<'a> Parser<'a> {
         let span = Parser::join(start, end);
         if arms.is_empty() {
             self.dg.error(span, "'match' needs at least one arm");
-            return Stmt::Error(span);
+            return None;
         }
+        Some(self.types_match_call(MatchInfo { subject, arms, span, kind }))
+    }
+
+    pub(crate) fn types_match_call(&mut self, info: MatchInfo) -> Expr {
+        let span = info.span;
         let idx = REG.with(|r| {
             let mut reg = r.borrow_mut();
-            reg.matches.push(MatchInfo { subject, arms, span });
+            reg.matches.push(info);
             reg.matches.len() - 1
         });
         let name = format!("{}{}", MATCH_PREFIX, idx);
-        let e = self.mk(span, ExprKind::Call(name, Vec::new(), span));
-        Stmt::Expr(e)
+        self.mk(span, ExprKind::Call(name, Vec::new(), span))
     }
 
     fn types_pattern(&mut self, depth: u32) -> Option<Pattern> {
@@ -645,8 +659,15 @@ pub(crate) fn hook_stmt(p: &mut Parser) -> Option<Stmt> {
     None
 }
 
-/// `// HOOK types` in `parser.rs::primary` — `Enum::Variant(..)`.
+/// `// HOOK types` in `parser.rs::primary` — `Enum::Variant(..)` and `match` as a value.
 pub(crate) fn hook_primary(p: &mut Parser) -> Option<Expr> {
+    if matches!(p.kind(), TokKind::KwMatch) {
+        let start = p.span();
+        return Some(match p.types_match(MatchKind::Value) {
+            Some(e) => e,
+            None => p.broken_expr(start),
+        });
+    }
     if let TokKind::Ident(name) = p.kind().clone() {
         if p.types_at_colon2(1) && matches!(p.tk(3), TokKind::Ident(_)) {
             let sp = p.bump();
@@ -928,8 +949,8 @@ pub(crate) fn hook_call(
     espan: Span,
 ) -> Option<Type> {
     if let Some(idx) = match_index_of(name) {
-        check_match(ck, idx, espan);
-        return Some(Type::Void);
+        let hint = crate::generic_enum::take_hint();
+        return Some(check_match(ck, idx, espan, hint));
     }
     if let Some((ename, vname)) = name.split_once("::") {
         let hint = crate::generic_enum::take_hint();
@@ -1050,13 +1071,13 @@ fn assignable(got: &Type, want: &Type) -> bool {
     }
 }
 
-fn check_match(ck: &mut Checker, idx: usize, espan: Span) {
+fn check_match(ck: &mut Checker, idx: usize, espan: Span, hint: Option<Type>) -> Type {
     let mi = match match_info(idx) {
         Some(m) => m,
         None => {
             ck.dg
                 .error(espan, "internal error: unknown pattern match");
-            return;
+            return Type::Error;
         }
     };
     let sty = ck.expr(&mi.subject, None);
@@ -1074,10 +1095,15 @@ fn check_match(ck: &mut Checker, idx: usize, espan: Span) {
     }
 
     // 1. check patterns, create bindings, check the body
+    let mut arm_types = crate::sema_matchexpr::ArmTypes::new(mi.kind, hint);
     for arm in &mi.arms {
         ck.scopes.push(HashMap::default());
         check_pattern(ck, &arm.pat, &subject_type(&subject, &sty), &subject, true);
-        ck.check_block(&arm.body, true);
+        if mi.kind == MatchKind::Stmt {
+            ck.check_block(&arm.body, true);
+        } else {
+            arm_types.add(ck, arm);
+        }
         ck.scopes.pop();
     }
 
@@ -1106,6 +1132,11 @@ fn check_match(ck: &mut Checker, idx: usize, espan: Span) {
             Some(note) => ck.dg.error_note(d.span, d.msg, note),
             None => ck.dg.error(d.span, d.msg),
         }
+    }
+    if mi.kind == MatchKind::Stmt {
+        Type::Void
+    } else {
+        arm_types.result()
     }
 }
 

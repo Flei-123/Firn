@@ -14,7 +14,7 @@ use crate::ast::Expr;
 use crate::diag::Span;
 use crate::fir::{BlockId, CmpOp, FTy, Op, Term, Val};
 use crate::lower::Lower;
-use crate::sema_match::{enum_by_struct, match_info, EnumDef, MatchInfo, Pattern, MATCH_PREFIX};
+use crate::sema_match::{enum_by_struct, match_info, EnumDef, MatchInfo, MatchKind, Pattern, MATCH_PREFIX};
 use crate::types::Type;
 
 /// Range patterns up to this width are resolved into separate jump labels;
@@ -110,7 +110,7 @@ pub(crate) fn lower_types_stmt(
     args: &[Expr],
 ) -> Option<()> {
     if let Some(idx) = name.strip_prefix(MATCH_PREFIX).and_then(|s| s.parse::<usize>().ok()) {
-        return lower_match(lo, idx, e.span);
+        return lower_match_into(lo, idx, e.span, None);
     }
     lower_ctor_addr(lo, e, name, args).map(|_| ())
 }
@@ -184,11 +184,15 @@ fn plan_arm(pat: &Pattern, subject_enum: Option<&EnumDef>) -> ArmPlan {
     }
 }
 
-fn lower_match(lo: &mut Lower, idx: usize, span: Span) -> Option<()> {
+pub(crate) fn lower_match_into(lo: &mut Lower, idx: usize, span: Span, value_into: Option<Val>) -> Option<()> {
     let mi: MatchInfo = match match_info(idx) {
         Some(m) => m,
         None => return lo.ice(span, "unknown pattern match"),
     };
+    if mi.kind == MatchKind::Block {
+        let body = mi.arms.first().map(|a| &a.body)?;
+        return lo.lower_block_with_value(body, value_into);
+    }
     let sty = lo.ty_of(&mi.subject);
     let def = match &sty {
         Type::Struct(i) => enum_by_struct(*i),
@@ -254,7 +258,7 @@ fn lower_match(lo: &mut Lower, idx: usize, span: Span) -> Option<()> {
         lo.cur = arm_body[i];
         lo.enter();
         bind_pattern(lo, base_addr, &arm.pat, &sty, def.as_ref());
-        let r = lo.lower_block(&arm.body);
+        let r = lo.lower_block_with_value(&arm.body, value_into);
         lo.leave();
         r?;
         if !lo.terminated() {

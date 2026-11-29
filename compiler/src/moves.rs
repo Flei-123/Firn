@@ -243,6 +243,21 @@ impl<'a> Walk<'a> {
         leaves
     }
 
+    /// A block whose last expression is its value: the value is handed over.
+    fn block_value(&mut self, b: &Block) -> bool {
+        let mark = self.vars.len();
+        let mut leaves = false;
+        let last = b.stmts.len().wrapping_sub(1);
+        for (i, s) in b.stmts.iter().enumerate() {
+            match s {
+                Stmt::Expr(e) if i == last => self.consume(e),
+                _ => leaves |= self.stmt(s),
+            }
+        }
+        self.vars.truncate(mark);
+        leaves
+    }
+
     fn states(&self, n: usize) -> Vec<St> {
         self.vars.iter().take(n).map(|v| v.state).collect()
     }
@@ -595,7 +610,11 @@ impl<'a> Walk<'a> {
                     for n in &names {
                         self.declare(n, false);
                     }
-                    self.block(&arm.body);
+                    if info.kind == crate::sema_match::MatchKind::Stmt {
+                        self.block(&arm.body);
+                    } else {
+                        self.block_value(&arm.body);
+                    }
                     self.vars.drain(mark..);
                 }
                 self.cond_depth -= 1;
@@ -690,7 +709,7 @@ impl<'a> Walk<'a> {
 }
 
 /// The names a pattern binds (r197).
-fn pattern_names(p: &crate::sema_match::Pattern, out: &mut Vec<String>) {
+pub(crate) fn pattern_names(p: &crate::sema_match::Pattern, out: &mut Vec<String>) {
     use crate::sema_match::Pattern;
     match p {
         Pattern::Bind(n, _) => out.push(n.clone()),
