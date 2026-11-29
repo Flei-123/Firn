@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use super::chains::bucket;
 use super::{order, thread_empty_blocks};
 use crate::fir::{BlockId, CmpOp, FTy, Func, Op, Term, Val};
 
@@ -241,4 +242,17 @@ fn switch_targets_are_threaded() {
     f.set_term(land, Term::Ret(Some(x)));
     let t = thread_empty_blocks(&f, &never_nothing).expect("threaded");
     assert_eq!(t.func.blocks[0].term.successors(), vec![2, 2, 2]);
+}
+
+#[test]
+fn buckets_follow_the_rounded_quarter_octave() {
+    let mut x = 1e-20f64;
+    while x < 1e12 {
+        assert_eq!(bucket(x), (x.log2() * 4.0).round() as i32, "x = {x}");
+        x *= 1.0173;
+    }
+    assert_eq!(bucket(1.0), 0);
+    assert_eq!(bucket(0.5), -4);
+    assert_eq!(bucket(0.0), i32::MIN);
+    assert_eq!(bucket(f64::NAN), i32::MIN);
 }

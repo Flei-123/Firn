@@ -12,12 +12,16 @@ pub(crate) fn thread_empty_blocks(f: &Func, emits_nothing: &dyn Fn(&Inst) -> boo
         return None;
     }
     let n = f.blocks.len();
-    if f.blocks.iter().enumerate().any(|(i, b)| b.id as usize != i) {
+    if n == 0 || f.blocks.iter().enumerate().any(|(i, b)| b.id as usize != i) {
         return None;
     }
     let forwarders: Vec<bool> = (0..n).map(|b| is_forwarder(f, b, emits_nothing)).collect();
     let forward = final_targets(f, &forwarders);
-    if !f.blocks.iter().any(|b| b.term.successors().iter().any(|&s| forward[s as usize] != s as usize)) {
+    let mut skips_something = false;
+    for block in &f.blocks {
+        block.term.for_each_succ(|s| skips_something |= forward[s as usize] != s as usize);
+    }
+    if !skips_something {
         return None;
     }
     let mut func = f.clone();

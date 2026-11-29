@@ -3,7 +3,10 @@
 use super::flow::{Flow, Kind};
 use std::cmp::Reverse;
 
-const BUCKETS_PER_OCTAVE: f64 = 4.0;
+const BUCKETS_PER_OCTAVE: i32 = 4;
+const MANTISSA_MASK: u64 = 0x000f_ffff_ffff_ffff;
+const ONE_EXPONENT: u64 = 1023u64 << 52;
+const ROUNDING_STEPS: [f64; 4] = [1.0905077326652577, 1.2968395546510096, 1.5422108254079407, 1.8340080864093424];
 const NEGLIGIBLE: f64 = 1e-30;
 
 struct Candidate {
@@ -48,11 +51,13 @@ impl Links {
 }
 
 pub(super) fn bucket(x: f64) -> i32 {
-    if x > NEGLIGIBLE {
-        (x.log2() * BUCKETS_PER_OCTAVE).round() as i32
-    } else {
-        i32::MIN
+    if !(x > NEGLIGIBLE) {
+        return i32::MIN;
     }
+    let bits = x.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mantissa = f64::from_bits((bits & MANTISSA_MASK) | ONE_EXPONENT);
+    exponent * BUCKETS_PER_OCTAVE + ROUNDING_STEPS.iter().filter(|&&step| mantissa >= step).count() as i32
 }
 
 fn rank(kind: Kind) -> u8 {
