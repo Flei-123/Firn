@@ -42,7 +42,7 @@ positive
 ## `if` as an expression
 
 `if` produces a value wherever an expression stands: after `let` or `=`, behind `return`, as an argument, inside `+`. An `f"{...}"` hole may not contain braces, so bind the `if` to a `let` first.
-`else` is required, each branch is one expression, and both branches have the same type (`str`, numbers, structs, tuples).
+`else` is required, each branch is one expression or a block whose last line is the value, and both branches have the same type (`str`, numbers, structs, tuples).
 The `if` statement is unchanged; an `if` at the start of a line is always the statement.
 
 ```firn
@@ -54,4 +54,40 @@ let label = if n > 100 { "big" } else if n > 10 { "mid" } else { "small" }
 let text = if ok { f"done {n}" } else { "failed" }
 ```
 
-There is no `c ? a : b`. `match` is still a statement (SPEC 14.1.types T1).
+```firn
+let t = if n > 0 {
+    let doubled = n * 2
+    doubled + 1
+} else {
+    0
+}
+```
+
+There is no `c ? a : b`.
+
+## `match` as an expression
+
+`match` produces a value too. Every arm is one expression or a block; all arms have the same type and the arms must cover every case.
+
+```firn
+enum Shape { Dot, Sq(i32), Rect(i32, i32) }
+
+fn area(s: Shape) -> i32 {
+    return match s {
+        Shape::Dot => 0,
+        Shape::Sq(w) => w * w,
+        Shape::Rect(w, h) => {
+            let a = w * h
+            a
+        }
+    }
+}
+
+let name = match n {
+    0 => "zero",
+    _ => f"n = {n}",
+}
+```
+
+An arm may leave instead of yielding a value: `let v = match opt { Some(x) => x, None => return -1 }`.
+A `match` at the start of a line is still the statement (SPEC 14.1.types T1).

@@ -2001,14 +2001,24 @@ case = an error with line/column and the name of the variant), jump tables in
 the code generator and monomorphization. Deliberately narrower than the text
 above is the following:
 
-T0. **`if` is an expression** (round IFEXPR, extended in k26): `if c { a } else { b }` and `else if` chains stand wherever an expression stands (`let`, assignment, `return`, argument, operand of `+`; not inside an `f"{..}"` hole, whose expression may not contain braces: bind the `if` to a `let` first). `else` is mandatory, each branch is exactly one expression (no statements before it yet), both branches have the same type; scalars, `str`, structs and tuples are allowed, an f-string branch becomes a `str`. An `if` at the start of a statement is always the statement. There is no `c ? a : b`: `?` is the `Option` propagation postfix and `cond ? a : b` is rejected with a hint to the `if` expression.
+T0. **`if` is an expression** (round IFEXPR, extended in k26): `if c { a } else { b }` and `else if` chains stand wherever an expression stands (`let`, assignment, `return`, argument, operand of `+`; not inside an `f"{..}"` hole, whose expression may not contain braces: bind the `if` to a `let` first). `else` is mandatory, each branch is one expression or a block `{ statements; value }` (T1), both branches have the same type; scalars, `str`, structs and tuples are allowed, an f-string branch becomes a `str`. An `if` at the start of a statement is always the statement. There is no `c ? a : b`: `?` is the `Option` propagation postfix and `cond ? a : b` is rejected with a hint to the `if` expression.
 T0b. **There is no `null`.** A `str` is never missing, `Option[T]` (std.option, implicitly imported) models absence; `string.IsNullOrEmpty(s)` / `string.IsNullOrWhiteSpace(s)` are C# spellings of `s.is_empty()` / `s.is_blank()`.
 
 T0c. **`a ?? b` (null-coalescing for `Option[T]`)**: `a` is an `Option[T]`, `b` a `T`; the result is `a.val` when `a.has`, else `b`. `b` is evaluated only when `a` is empty. Right associative, binds weaker than `||` (`a ?? b ?? c` is `a ?? (b ?? c)`; the last operand has type `T`). It is sugar for `if a.has { a.val } else { b }`: a plain variable or field path is used twice, any other left operand (a call) is evaluated once into a hidden `let` in front of the statement (the same hoisting as the postfix `?`), so such an operand is rejected where a statement prefix is not allowed (right side of `&&` / `||`, `while` condition, lambda, `'??' is not allowed here`). The branch rule of the `if` expression applies: `b` must have type `T` (an `Option[T]` on the right is not yet accepted; use `opt_or`). `?.` (optional chain) and `??=` are not implemented yet; the postfix `?` (Option propagation) is unchanged and `x?.f` still means `(x?).f`.
-T1. **`match` is a statement, not an expression.** `let x = match e { .. }` is
-    not supported; every case has a block as its body. The reason: the result
-    value of a pattern match demands a merging of values (phi) in lowering,
-    which stage 0 does not have. Assignment in the body is the substitute.
+T1. ~~**`match` is a statement, not an expression.**~~ **`match` is an expression too, and a block
+    can yield a value** (round L1). `let t = match e { A => 1, B(v) => v * 2, _ => 0 }` stands
+    wherever an expression stands (`let`, assignment, `return`, argument, operand). The arms are
+    separated by `,` or a line break; an arm body is one expression or a block `{ statements; value }`.
+    The value of a block is its last expression; a block that ends in `return`, `break` or `continue`
+    leaves instead (`let v = match o { Some(x) => x, None => return -1 }`). All arms have the same type,
+    an f-string arm becomes a `str`, exhaustiveness is checked as for the statement. The same block
+    form is allowed in the branches of the `if` expression (`if c { let x = f(); x * 2 } else { 0 }`),
+    and a trailing `if`/`else` or `match` inside such a block is its value. Moves follow the statement
+    rules: an outer owner cannot be moved inside an arm, a value created in an arm can be handed out.
+    A `match` at the start of a statement is still the statement (arms may now be single statements
+    without braces). The lowering writes every arm into one result slot (like the `if` expression;
+    `mem2reg` makes the phi); in the type checker a block is a `match` over a dummy subject with one
+    `_` arm (`MatchKind::Block`). A `match` in an f-string hole stays impossible (no braces there).
 T2. **An enumeration may not lie by value inside a `struct`.**
     `struct S { a: E }` reports an error with a note about `*mut E`. The reason:
     the struct layout is fixed before the enumerations are laid out.
