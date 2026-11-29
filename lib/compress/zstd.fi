@@ -68,6 +68,8 @@ const ZSTD_SKIP_LO: u32 = 0x184D2A50
 const ZSTD_SKIP_HI: u32 = 0x184D2A5F
 const SEQ_FAST_BITS: usize = 96
 const HUF_FAST_BITS: u64 = 57
+const RESERVE_RATIO: u64 = 16
+const RESERVE_SLACK: u64 = 1048576
 const LITS_BYTES: usize = ZSTD_BLOCK_MAX + 64
 const SEQ_TABLE_BYTES: usize = 4096
 const SEQ_CELLS_LL: usize = 0
@@ -139,8 +141,23 @@ fn fse_predef_norm(kind: usize, i: usize) -> i32 {
 fn highbit32(v: u32) -> u32 {
     var r: u32 = 0
     var x: u32 = v
-    while x > 1 {
-        x = x >> 1
+    if x >= 65536 {
+        x = x >> 16
+        r = 16
+    }
+    if x >= 256 {
+        x = x >> 8
+        r = r + 8
+    }
+    if x >= 16 {
+        x = x >> 4
+        r = r + 4
+    }
+    if x >= 4 {
+        x = x >> 2
+        r = r + 2
+    }
+    if x >= 2 {
         r = r + 1
     }
     return r
@@ -187,56 +204,62 @@ fn bits_at(p: u64, start: usize, k: usize) -> u64 {
 
 // false when the stream is empty or its last octet is 0 (no sentinel)
 fn br_init(b: *mut BitR, p: u64, n: usize) -> bool {
-    if n == 0 {
-        return false
+    unsafe {
+        if n == 0 {
+            return false
+        }
+        let last: u32 = rt.ld8(p, n - 1) as u32
+        if last == 0 {
+            return false
+        }
+        (*b).p = p
+        (*b).n = n
+        (*b).pos = (n - 1) * 8 + (highbit32(last) as usize)
+        (*b).hi = 0
+        if n >= 8 {
+            (*b).hi = (n - 7) * 8
+        }
+        (*b).over = false
+        return true
     }
-    let last: u32 = rt.ld8(p, n - 1) as u32
-    if last == 0 {
-        return false
-    }
-    (*b).p = p
-    (*b).n = n
-    (*b).pos = (n - 1) * 8 + (highbit32(last) as usize)
-    (*b).hi = 0
-    if n >= 8 {
-        (*b).hi = (n - 7) * 8
-    }
-    (*b).over = false
-    return true
 }
 
 // The next `k` (0..32) bits; past the start of the stream the missing low
 // bits are zeros and `over` is set.
 #[inline]
 fn br_get(b: *mut BitR, k: usize) -> u64 {
-    if k == 0 {
-        return 0
-    }
-    if (*b).pos < k {
-        let avail: usize = (*b).pos
-        var v: u64 = 0
-        if avail > 0 {
-            v = load_bits((*b).p, (*b).n, 0, avail) << ((k - avail) as u64)
+    unsafe {
+        if k == 0 {
+            return 0
         }
-        (*b).pos = 0
-        (*b).over = true
-        return v
+        if (*b).pos < k {
+            let avail: usize = (*b).pos
+            var v: u64 = 0
+            if avail > 0 {
+                v = load_bits((*b).p, (*b).n, 0, avail) << ((k - avail) as u64)
+            }
+            (*b).pos = 0
+            (*b).over = true
+            return v
+        }
+        let start: usize = (*b).pos - k
+        (*b).pos = start
+        return load_bits((*b).p, (*b).n, start, k)
     }
-    let start: usize = (*b).pos - k
-    (*b).pos = start
-    return load_bits((*b).p, (*b).n, start, k)
 }
 
 // The next `k` bits without consuming them (zero filled past the start).
 #[inline]
 fn br_peek(b: *mut BitR, k: usize) -> u64 {
-    if (*b).pos >= k {
-        return load_bits((*b).p, (*b).n, (*b).pos - k, k)
+    unsafe {
+        if (*b).pos >= k {
+            return load_bits((*b).p, (*b).n, (*b).pos - k, k)
+        }
+        if (*b).pos == 0 {
+            return 0
+        }
+        return load_bits((*b).p, (*b).n, 0, (*b).pos) << ((k - (*b).pos) as u64)
     }
-    if (*b).pos == 0 {
-        return 0
-    }
-    return load_bits((*b).p, (*b).n, 0, (*b).pos) << ((k - (*b).pos) as u64)
 }
 
 // ====================================================================
@@ -267,62 +290,64 @@ fn nc_new() -> NCount {
 
 // Builds the decoding table from a distribution.
 fn fse_build(t: *mut FseTab, nc: *mut NCount) -> bool {
-    let log: u32 = (*nc).log
-    if log > 9 {
-        return false
-    }
-    let size: usize = (1 as usize) << (log as usize)
-    var next: [u32; 256] = [0; 256]
-    var high: usize = size - 1
-    var s: usize = 0
-    while s < (*nc).nsym {
-        let c: i32 = (*nc).norm[s]
-        if c == -1 {
-            (*t).sym[high] = s as u8
-            if high > 0 {
-                high = high - 1
-            }
-            next[s] = 1
-        } else {
-            next[s] = c as u32
+    unsafe {
+        let log: u32 = (*nc).log
+        if log > 9 {
+            return false
         }
-        s = s + 1
-    }
-    // the symbols with "less than one" took the top cells; the rest is
-    // spread with a step that visits every cell
-    let step: usize = (size >> 1) + (size >> 3) + 3
-    let mask: usize = size - 1
-    var pos: usize = 0
-    s = 0
-    while s < (*nc).nsym {
-        let c: i32 = (*nc).norm[s]
-        var i: i32 = 0
-        while i < c {
-            (*t).sym[pos] = s as u8
-            pos = (pos + step) & mask
-            while pos > high {
+        let size: usize = (1 as usize) << (log as usize)
+        var next: [u32; 256] = [0; 256]
+        var high: usize = size - 1
+        var s: usize = 0
+        while s < (*nc).nsym {
+            let c: i32 = (*nc).norm[s]
+            if c == -1 {
+                (*t).sym[high] = s as u8
+                if high > 0 {
+                    high = high - 1
+                }
+                next[s] = 1
+            } else {
+                next[s] = c as u32
+            }
+            s = s + 1
+        }
+        // the symbols with "less than one" took the top cells; the rest is
+        // spread with a step that visits every cell
+        let step: usize = (size >> 1) + (size >> 3) + 3
+        let mask: usize = size - 1
+        var pos: usize = 0
+        s = 0
+        while s < (*nc).nsym {
+            let c: i32 = (*nc).norm[s]
+            var i: i32 = 0
+            while i < c {
+                (*t).sym[pos] = s as u8
                 pos = (pos + step) & mask
+                while pos > high {
+                    pos = (pos + step) & mask
+                }
+                i = i + 1
             }
-            i = i + 1
+            s = s + 1
         }
-        s = s + 1
+        if pos != 0 {
+            return false // the distribution did not fill the table exactly
+        }
+        var u: usize = 0
+        while u < size {
+            let sy: usize = (*t).sym[u] as usize
+            let ns: u32 = next[sy]
+            next[sy] = ns + 1
+            let nb: u32 = log - highbit32(ns)
+            (*t).nb[u] = nb as u8
+            (*t).base[u] = ((ns << nb) - (size as u32)) as u16
+            u = u + 1
+        }
+        (*t).log = log
+        (*t).valid = true
+        return true
     }
-    if pos != 0 {
-        return false // the distribution did not fill the table exactly
-    }
-    var u: usize = 0
-    while u < size {
-        let sy: usize = (*t).sym[u] as usize
-        let ns: u32 = next[sy]
-        next[sy] = ns + 1
-        let nb: u32 = log - highbit32(ns)
-        (*t).nb[u] = nb as u8
-        (*t).base[u] = ((ns << nb) - (size as u32)) as u16
-        u = u + 1
-    }
-    (*t).log = log
-    (*t).valid = true
-    return true
 }
 
 // kind as in fse_predef_norm
@@ -347,100 +372,104 @@ fn fse_build_predef(t: *mut FseTab, kind: usize) -> bool {
 
 // A table of one symbol (RLE mode): zero bits per step.
 fn fse_build_rle(t: *mut FseTab, sym: u8) {
-    (*t).sym[0] = sym
-    (*t).nb[0] = 0 as u8
-    (*t).base[0] = 0 as u16
-    (*t).log = 0
-    (*t).valid = true
+    unsafe {
+        (*t).sym[0] = sym
+        (*t).nb[0] = 0 as u8
+        (*t).base[0] = 0 as u16
+        (*t).log = 0
+        (*t).valid = true
+    }
 }
 
 // Reads a table description (RFC 8878 4.1.1) from p[0..n). `maxsym` is the
 // highest symbol value, `maxlog` the largest accuracy log. Returns the
 // number of octets used.
 fn fse_read_ncount(nc: *mut NCount, p: u64, n: usize, maxsym: usize, maxlog: u32) -> CompressError!usize {
-    if n == 0 {
-        return CompressError::Truncated
-    }
-    var bitpos: usize = 0
-    let log: u32 = (load_bits(p, n, 0, 4) as u32) + 5
-    if log > maxlog || log > 9 {
-        return CompressError::Data
-    }
-    bitpos = 4
-    var remaining: i32 = ((1 as i32) << (log as i32)) + 1
-    var threshold: i32 = (1 as i32) << (log as i32)
-    var nbbits: usize = (log as usize) + 1
-    var sym: usize = 0
-    var prev0: bool = false
-    var i: usize = 0
-    while i < 256 {
-        (*nc).norm[i] = 0
-        i = i + 1
-    }
-    while remaining > 1 && sym <= maxsym {
+    unsafe {
+        if n == 0 {
+            return CompressError::Truncated
+        }
+        var bitpos: usize = 0
+        let log: u32 = (load_bits(p, n, 0, 4) as u32) + 5
+        if log > maxlog || log > 9 {
+            return CompressError::Data
+        }
+        bitpos = 4
+        var remaining: i32 = ((1 as i32) << (log as i32)) + 1
+        var threshold: i32 = (1 as i32) << (log as i32)
+        var nbbits: usize = (log as usize) + 1
+        var sym: usize = 0
+        var prev0: bool = false
+        var i: usize = 0
+        while i < 256 {
+            (*nc).norm[i] = 0
+            i = i + 1
+        }
+        while remaining > 1 && sym <= maxsym {
+            if bitpos > n * 8 {
+                return CompressError::Truncated
+            }
+            if prev0 {
+                // a run of zero-probability symbols: 2-bit repeat counts, a 3 means "more"
+                while true {
+                    let r: usize = load_bits(p, n, bitpos, 2) as usize
+                    bitpos = bitpos + 2
+                    sym = sym + r
+                    if r != 3 {
+                        break
+                    }
+                    if bitpos > n * 8 {
+                        return CompressError::Truncated
+                    }
+                }
+                if sym > maxsym + 1 {
+                    return CompressError::Data
+                }
+                prev0 = false
+                if sym > maxsym {
+                    break
+                }
+            }
+            let maxv: i32 = (2 * threshold - 1) - remaining
+            var count: i32 = 0
+            let low: i32 = (load_bits(p, n, bitpos, nbbits) as i32) & (threshold - 1)
+            if low < maxv {
+                count = low
+                bitpos = bitpos + nbbits - 1
+            } else {
+                count = (load_bits(p, n, bitpos, nbbits) as i32) & (2 * threshold - 1)
+                if count >= threshold {
+                    count = count - maxv
+                }
+                bitpos = bitpos + nbbits
+            }
+            count = count - 1
+            if count < 0 {
+                remaining = remaining + count // -1 costs one
+            } else {
+                remaining = remaining - count
+            }
+            if remaining < 1 {
+                return CompressError::Data
+            }
+            (*nc).norm[sym] = count
+            sym = sym + 1
+            prev0 = count == 0
+            while remaining < threshold {
+                nbbits = nbbits - 1
+                threshold = threshold / 2
+            }
+        }
+        if remaining != 1 {
+            return CompressError::Data
+        }
         if bitpos > n * 8 {
             return CompressError::Truncated
         }
-        if prev0 {
-            // a run of zero-probability symbols: 2-bit repeat counts, a 3 means "more"
-            while true {
-                let r: usize = load_bits(p, n, bitpos, 2) as usize
-                bitpos = bitpos + 2
-                sym = sym + r
-                if r != 3 {
-                    break
-                }
-                if bitpos > n * 8 {
-                    return CompressError::Truncated
-                }
-            }
-            if sym > maxsym + 1 {
-                return CompressError::Data
-            }
-            prev0 = false
-            if sym > maxsym {
-                break
-            }
-        }
-        let maxv: i32 = (2 * threshold - 1) - remaining
-        var count: i32 = 0
-        let low: i32 = (load_bits(p, n, bitpos, nbbits) as i32) & (threshold - 1)
-        if low < maxv {
-            count = low
-            bitpos = bitpos + nbbits - 1
-        } else {
-            count = (load_bits(p, n, bitpos, nbbits) as i32) & (2 * threshold - 1)
-            if count >= threshold {
-                count = count - maxv
-            }
-            bitpos = bitpos + nbbits
-        }
-        count = count - 1
-        if count < 0 {
-            remaining = remaining + count // -1 costs one
-        } else {
-            remaining = remaining - count
-        }
-        if remaining < 1 {
-            return CompressError::Data
-        }
-        (*nc).norm[sym] = count
-        sym = sym + 1
-        prev0 = count == 0
-        while remaining < threshold {
-            nbbits = nbbits - 1
-            threshold = threshold / 2
-        }
+        (*nc).nsym = sym
+        (*nc).log = log
+        return (bitpos + 7) / 8
     }
-    if remaining != 1 {
-        return CompressError::Data
-    }
-    if bitpos > n * 8 {
-        return CompressError::Truncated
-    }
-    (*nc).nsym = sym
-    (*nc).log = log
-    return (bitpos + 7) / 8
 }
 
 // ====================================================================
@@ -504,29 +533,35 @@ fn zstd_dec_open_fd(fd: i64) -> ZstdDec {
 }
 
 fn zstd_dec_close(d: *mut ZstdDec) {
-    common.src_free(&(*d).src)
-    rt.buf_free(&(*d).out)
-    if (*d).lits != 0 {
-        rt.heap_free((*d).lits, SCRATCH_BYTES)
-        (*d).lits = 0
+    unsafe {
+        common.src_free(&(*d).src)
+        rt.buf_free(&(*d).out)
+        if (*d).lits != 0 {
+            rt.heap_free((*d).lits, SCRATCH_BYTES)
+            (*d).lits = 0
+        }
     }
 }
 
 // The largest window the decoder accepts (octets; default 128 MiB).
 fn zstd_dec_set_window_max(d: *mut ZstdDec, w: u64) {
-    (*d).wmax = w
+    unsafe {
+        (*d).wmax = w
+    }
 }
 
 // A dictionary (the bytes stay the caller's): a zstd dictionary (magic
 // 0xEC30A437) or raw content.
 fn zstd_dec_set_dict(d: *mut ZstdDec, p: u64, n: usize) {
-    (*d).dict = p
-    (*d).dictlen = n
-    (*d).dict_id = 0
-    (*d).dict_content = p
-    (*d).dict_clen = n
-    if n >= 8 && common.ld32le(p, 0) == ZSTD_DICT_MAGIC {
-        (*d).dict_id = common.ld32le(p, 4)
+    unsafe {
+        (*d).dict = p
+        (*d).dictlen = n
+        (*d).dict_id = 0
+        (*d).dict_content = p
+        (*d).dict_clen = n
+        if n >= 8 && common.ld32le(p, 0) == ZSTD_DICT_MAGIC {
+            (*d).dict_id = common.ld32le(p, 4)
+        }
     }
 }
 
@@ -537,144 +572,146 @@ fn zstd_dec_set_dict(d: *mut ZstdDec, p: u64, n: usize) {
 // Reads a Huffman tree description from p[0..n) into the decoder's table.
 // Returns the number of octets it used.
 fn huf_read_table(d: *mut ZstdDec, p: u64, n: usize) -> CompressError!usize {
-    if n < 1 {
-        return CompressError::Truncated
-    }
-    var w: [u8; 256] = [0; 256]
-    var nw: usize = 0
-    var used: usize = 0
-    let hdr: usize = rt.ld8(p, 0) as usize
-    if hdr >= 128 {
-        nw = hdr - 127
-        let nbytes: usize = (nw + 1) / 2
-        if 1 + nbytes > n {
+    unsafe {
+        if n < 1 {
             return CompressError::Truncated
         }
+        var w: [u8; 256] = [0; 256]
+        var nw: usize = 0
+        var used: usize = 0
+        let hdr: usize = rt.ld8(p, 0) as usize
+        if hdr >= 128 {
+            nw = hdr - 127
+            let nbytes: usize = (nw + 1) / 2
+            if 1 + nbytes > n {
+                return CompressError::Truncated
+            }
+            var i: usize = 0
+            while i < nw {
+                let b: u8 = rt.ld8(p, 1 + i / 2)
+                if i % 2 == 0 {
+                    w[i] = b >> 4
+                } else {
+                    w[i] = b & 15
+                }
+                i = i + 1
+            }
+            used = 1 + nbytes
+        } else {
+            let csize: usize = hdr
+            if csize == 0 || 1 + csize > n {
+                return CompressError::Truncated
+            }
+            var nc: NCount = nc_new()
+            let used_nc: usize = try fse_read_ncount(&nc, p + 1, csize, 255, 6)
+            var t: FseTab = fse_new()
+            if !fse_build(&t, &nc) {
+                return CompressError::Data
+            }
+            if used_nc >= csize {
+                return CompressError::Data
+            }
+            var br: BitR = BitR { p: 0, n: 0, pos: 0, hi: 0, over: false }
+            if !br_init(&br, p + 1 + used_nc as u64, csize - used_nc) {
+                return CompressError::Data
+            }
+            var s1: usize = br_get(&br, t.log as usize) as usize
+            var s2: usize = br_get(&br, t.log as usize) as usize
+            if br.over {
+                return CompressError::Data
+            }
+            while true {
+                if nw >= 254 {
+                    return CompressError::Data
+                }
+                w[nw] = t.sym[s1]
+                nw = nw + 1
+                s1 = (t.base[s1] as usize) + (br_get(&br, t.nb[s1] as usize) as usize)
+                if br.over {
+                    w[nw] = t.sym[s2]
+                    nw = nw + 1
+                    break
+                }
+                w[nw] = t.sym[s2]
+                nw = nw + 1
+                s2 = (t.base[s2] as usize) + (br_get(&br, t.nb[s2] as usize) as usize)
+                if br.over {
+                    w[nw] = t.sym[s1]
+                    nw = nw + 1
+                    break
+                }
+            }
+            used = 1 + csize
+        }
+        if nw == 0 || nw > 255 {
+            return CompressError::Data
+        }
+        // the last weight is implied: the weights must add up to a power of two
+        var total: u32 = 0
         var i: usize = 0
         while i < nw {
-            let b: u8 = rt.ld8(p, 1 + i / 2)
-            if i % 2 == 0 {
-                w[i] = b >> 4
-            } else {
-                w[i] = b & 15
+            if w[i] > 11 {
+                return CompressError::Data
+            }
+            if w[i] > 0 {
+                total = total + ((1 as u32) << ((w[i] - 1) as u32))
             }
             i = i + 1
         }
-        used = 1 + nbytes
-    } else {
-        let csize: usize = hdr
-        if csize == 0 || 1 + csize > n {
-            return CompressError::Truncated
-        }
-        var nc: NCount = nc_new()
-        let used_nc: usize = try fse_read_ncount(&nc, p + 1, csize, 255, 6)
-        var t: FseTab = fse_new()
-        if !fse_build(&t, &nc) {
+        if total == 0 {
             return CompressError::Data
         }
-        if used_nc >= csize {
+        let maxbits: u32 = highbit32(total) + 1
+        if maxbits > 11 {
             return CompressError::Data
         }
-        var br: BitR = BitR { p: 0, n: 0, pos: 0, hi: 0, over: false }
-        if !br_init(&br, p + 1 + used_nc as u64, csize - used_nc) {
+        let rest: u32 = ((1 as u32) << maxbits) - total
+        if rest == 0 || (rest & (rest - 1)) != 0 {
             return CompressError::Data
         }
-        var s1: usize = br_get(&br, t.log as usize) as usize
-        var s2: usize = br_get(&br, t.log as usize) as usize
-        if br.over {
+        w[nw] = (highbit32(rest) + 1) as u8
+        nw = nw + 1
+        // the table: lowest weight first, symbols in order; a weight-w symbol
+        // owns 2^(w-1) cells and a code of maxbits+1-w bits
+        var start: [u32; 14] = [0; 14]
+        var acc: u32 = 0
+        var wt: usize = 1
+        while wt <= 11 {
+            start[wt] = acc
+            var cnt: u32 = 0
+            var k: usize = 0
+            while k < nw {
+                if w[k] as usize == wt {
+                    cnt = cnt + 1
+                }
+                k = k + 1
+            }
+            acc = acc + (cnt << ((wt - 1) as u32))
+            wt = wt + 1
+        }
+        if acc != ((1 as u32) << maxbits) {
             return CompressError::Data
         }
-        while true {
-            if nw >= 254 {
-                return CompressError::Data
+        i = 0
+        while i < nw {
+            let wi: usize = w[i] as usize
+            if wi > 0 {
+                let cells: usize = (1 as usize) << ((wi - 1) as usize)
+                let at: usize = start[wi] as usize
+                let nb: u8 = (maxbits + 1 - (wi as u32)) as u8
+                var c: usize = 0
+                while c < cells {
+                    (*d).huf_e[at + c] = (i as u16) | ((nb as u16) << 8)
+                    c = c + 1
+                }
+                start[wi] = start[wi] + (cells as u32)
             }
-            w[nw] = t.sym[s1]
-            nw = nw + 1
-            s1 = (t.base[s1] as usize) + (br_get(&br, t.nb[s1] as usize) as usize)
-            if br.over {
-                w[nw] = t.sym[s2]
-                nw = nw + 1
-                break
-            }
-            w[nw] = t.sym[s2]
-            nw = nw + 1
-            s2 = (t.base[s2] as usize) + (br_get(&br, t.nb[s2] as usize) as usize)
-            if br.over {
-                w[nw] = t.sym[s1]
-                nw = nw + 1
-                break
-            }
+            i = i + 1
         }
-        used = 1 + csize
+        (*d).huf_bits = maxbits
+        (*d).huf_ok = true
+        return used
     }
-    if nw == 0 || nw > 255 {
-        return CompressError::Data
-    }
-    // the last weight is implied: the weights must add up to a power of two
-    var total: u32 = 0
-    var i: usize = 0
-    while i < nw {
-        if w[i] > 11 {
-            return CompressError::Data
-        }
-        if w[i] > 0 {
-            total = total + ((1 as u32) << ((w[i] - 1) as u32))
-        }
-        i = i + 1
-    }
-    if total == 0 {
-        return CompressError::Data
-    }
-    let maxbits: u32 = highbit32(total) + 1
-    if maxbits > 11 {
-        return CompressError::Data
-    }
-    let rest: u32 = ((1 as u32) << maxbits) - total
-    if rest == 0 || (rest & (rest - 1)) != 0 {
-        return CompressError::Data
-    }
-    w[nw] = (highbit32(rest) + 1) as u8
-    nw = nw + 1
-    // the table: lowest weight first, symbols in order; a weight-w symbol
-    // owns 2^(w-1) cells and a code of maxbits+1-w bits
-    var start: [u32; 14] = [0; 14]
-    var acc: u32 = 0
-    var wt: usize = 1
-    while wt <= 11 {
-        start[wt] = acc
-        var cnt: u32 = 0
-        var k: usize = 0
-        while k < nw {
-            if w[k] as usize == wt {
-                cnt = cnt + 1
-            }
-            k = k + 1
-        }
-        acc = acc + (cnt << ((wt - 1) as u32))
-        wt = wt + 1
-    }
-    if acc != ((1 as u32) << maxbits) {
-        return CompressError::Data
-    }
-    i = 0
-    while i < nw {
-        let wi: usize = w[i] as usize
-        if wi > 0 {
-            let cells: usize = (1 as usize) << ((wi - 1) as usize)
-            let at: usize = start[wi] as usize
-            let nb: u8 = (maxbits + 1 - (wi as u32)) as u8
-            var c: usize = 0
-            while c < cells {
-                (*d).huf_e[at + c] = (i as u16) | ((nb as u16) << 8)
-                c = c + 1
-            }
-            start[wi] = start[wi] + (cells as u32)
-        }
-        i = i + 1
-    }
-    (*d).huf_bits = maxbits
-    (*d).huf_ok = true
-    return used
 }
 
 // The symbols from..count of one Huffman stream, `pos` bits still unread; false
@@ -800,9 +837,9 @@ fn huf_four(d: *mut ZstdDec, base: u64, s1: usize, s2: usize, s3: usize, s4: usi
         }
         let k: usize = huf_fast4(d, &b1, &b2, &b3, &b4, dst, seg, last / 4)
         return huf_tail(d, base, s1, dst, k, seg, b1.pos)
-            && huf_tail(d, q2, s2, dst + (seg as u64), k, seg, b2.pos)
-            && huf_tail(d, q3, s3, dst + ((2 * seg) as u64), k, seg, b3.pos)
-            && huf_tail(d, q4, s4, dst + ((3 * seg) as u64), k, last, b4.pos)
+        && huf_tail(d, q2, s2, dst + (seg as u64), k, seg, b2.pos)
+        && huf_tail(d, q3, s3, dst + ((2 * seg) as u64), k, seg, b3.pos)
+        && huf_tail(d, q4, s4, dst + ((3 * seg) as u64), k, last, b4.pos)
     }
 }
 
@@ -813,132 +850,134 @@ fn huf_four(d: *mut ZstdDec, base: u64, s1: usize, s2: usize, s3: usize, s4: usi
 // Parses the literals section at bp[0..bn); leaves the literals at
 // (*d).litp/litn and returns the number of block octets it used.
 fn read_literals(d: *mut ZstdDec, bp: u64, bn: usize) -> CompressError!usize {
-    if bn < 1 {
-        return CompressError::Truncated
-    }
-    let b0: u32 = rt.ld8(bp, 0) as u32
-    let typ: u32 = b0 & 3
-    let sf: u32 = (b0 >> 2) & 3
-    if typ <= 1 {
-        // raw or RLE
-        var regen: usize = 0
-        var hl: usize = 0
-        if sf == 0 || sf == 2 {
-            regen = (b0 >> 3) as usize
-            hl = 1
-        } else if sf == 1 {
-            if bn < 2 {
+    unsafe {
+        if bn < 1 {
+            return CompressError::Truncated
+        }
+        let b0: u32 = rt.ld8(bp, 0) as u32
+        let typ: u32 = b0 & 3
+        let sf: u32 = (b0 >> 2) & 3
+        if typ <= 1 {
+            // raw or RLE
+            var regen: usize = 0
+            var hl: usize = 0
+            if sf == 0 || sf == 2 {
+                regen = (b0 >> 3) as usize
+                hl = 1
+            } else if sf == 1 {
+                if bn < 2 {
+                    return CompressError::Truncated
+                }
+                regen = ((b0 >> 4) as usize) + ((rt.ld8(bp, 1) as usize) << 4)
+                hl = 2
+            } else {
+                if bn < 3 {
+                    return CompressError::Truncated
+                }
+                regen = ((b0 >> 4) as usize) + ((rt.ld8(bp, 1) as usize) << 4) + ((rt.ld8(bp, 2) as usize) << 12)
+                hl = 3
+            }
+            if regen > (*d).bmax {
+                return CompressError::Data
+            }
+            if typ == 0 {
+                if hl + regen > bn {
+                    return CompressError::Truncated
+                }
+                (*d).litp = bp + hl as u64
+                (*d).litn = regen
+                return hl + regen
+            }
+            if hl + 1 > bn {
                 return CompressError::Truncated
             }
-            regen = ((b0 >> 4) as usize) + ((rt.ld8(bp, 1) as usize) << 4)
-            hl = 2
-        } else {
+            rt.mem_set((*d).lits, rt.ld8(bp, hl), regen)
+            (*d).litp = (*d).lits
+            (*d).litn = regen
+            return hl + 1
+        }
+        // Huffman coded (2) or "treeless" (3): reuses the previous table
+        var regen: usize = 0
+        var csize: usize = 0
+        var hl: usize = 0
+        var streams: usize = 4
+        if sf == 0 || sf == 1 {
             if bn < 3 {
                 return CompressError::Truncated
             }
-            regen = ((b0 >> 4) as usize) + ((rt.ld8(bp, 1) as usize) << 4) + ((rt.ld8(bp, 2) as usize) << 12)
+            let v: u32 = b0 | ((rt.ld8(bp, 1) as u32) << 8) | ((rt.ld8(bp, 2) as u32) << 16)
+            regen = ((v >> 4) & 1023) as usize
+            csize = ((v >> 14) & 1023) as usize
             hl = 3
-        }
-        if regen > (*d).bmax {
-            return CompressError::Data
-        }
-        if typ == 0 {
-            if hl + regen > bn {
+            if sf == 0 {
+                streams = 1
+            }
+        } else if sf == 2 {
+            if bn < 4 {
                 return CompressError::Truncated
             }
-            (*d).litp = bp + hl as u64
-            (*d).litn = regen
-            return hl + regen
+            let v: u32 = b0 | ((rt.ld8(bp, 1) as u32) << 8) | ((rt.ld8(bp, 2) as u32) << 16)
+            | ((rt.ld8(bp, 3) as u32) << 24)
+            regen = ((v >> 4) & 16383) as usize
+            csize = ((v >> 18) & 16383) as usize
+            hl = 4
+        } else {
+            if bn < 5 {
+                return CompressError::Truncated
+            }
+            let v: u64 = (b0 as u64) | ((rt.ld8(bp, 1) as u64) << 8) | ((rt.ld8(bp, 2) as u64) << 16)
+            | ((rt.ld8(bp, 3) as u64) << 24) | ((rt.ld8(bp, 4) as u64) << 32)
+            regen = ((v >> 4) & 262143) as usize
+            csize = ((v >> 22) & 262143) as usize
+            hl = 5
         }
-        if hl + 1 > bn {
+        if regen > (*d).bmax || regen > ZSTD_BLOCK_MAX {
+            return CompressError::Data
+        }
+        if hl + csize > bn {
             return CompressError::Truncated
         }
-        rt.mem_set((*d).lits, rt.ld8(bp, hl), regen)
-        (*d).litp = (*d).lits
+        var at: usize = hl
+        var left: usize = csize
+        if typ == 2 {
+            let used: usize = try huf_read_table(d, bp + at as u64, left)
+            at = at + used
+            left = left - used
+        } else if !(*d).huf_ok {
+            return CompressError::Data
+        }
+        if regen == 0 {
+            return CompressError::Data // a compressed literals section is never empty
+        }
+        let dst: u64 = (*d).lits
+        if streams == 1 {
+            if !huf_stream(d, bp + at as u64, left, dst, regen) {
+                return CompressError::Data
+            }
+        } else {
+            if left < 6 + 3 {
+                return CompressError::Data
+            }
+            let s1: usize = common.ld16le(bp + at as u64, 0) as usize
+            let s2: usize = common.ld16le(bp + at as u64, 2) as usize
+            let s3: usize = common.ld16le(bp + at as u64, 4) as usize
+            if 6 + s1 + s2 + s3 >= left {
+                return CompressError::Data
+            }
+            let s4: usize = left - 6 - s1 - s2 - s3
+            let seg: usize = (regen + 3) / 4
+            if 3 * seg > regen {
+                return CompressError::Data
+            }
+            let base: u64 = bp + (at + 6) as u64
+            if !huf_four(d, base, s1, s2, s3, s4, dst, seg, regen - 3 * seg) {
+                return CompressError::Data
+            }
+        }
+        (*d).litp = dst
         (*d).litn = regen
-        return hl + 1
+        return hl + csize
     }
-    // Huffman coded (2) or "treeless" (3): reuses the previous table
-    var regen: usize = 0
-    var csize: usize = 0
-    var hl: usize = 0
-    var streams: usize = 4
-    if sf == 0 || sf == 1 {
-        if bn < 3 {
-            return CompressError::Truncated
-        }
-        let v: u32 = b0 | ((rt.ld8(bp, 1) as u32) << 8) | ((rt.ld8(bp, 2) as u32) << 16)
-        regen = ((v >> 4) & 1023) as usize
-        csize = ((v >> 14) & 1023) as usize
-        hl = 3
-        if sf == 0 {
-            streams = 1
-        }
-    } else if sf == 2 {
-        if bn < 4 {
-            return CompressError::Truncated
-        }
-        let v: u32 = b0 | ((rt.ld8(bp, 1) as u32) << 8) | ((rt.ld8(bp, 2) as u32) << 16)
-        | ((rt.ld8(bp, 3) as u32) << 24)
-        regen = ((v >> 4) & 16383) as usize
-        csize = ((v >> 18) & 16383) as usize
-        hl = 4
-    } else {
-        if bn < 5 {
-            return CompressError::Truncated
-        }
-        let v: u64 = (b0 as u64) | ((rt.ld8(bp, 1) as u64) << 8) | ((rt.ld8(bp, 2) as u64) << 16)
-        | ((rt.ld8(bp, 3) as u64) << 24) | ((rt.ld8(bp, 4) as u64) << 32)
-        regen = ((v >> 4) & 262143) as usize
-        csize = ((v >> 22) & 262143) as usize
-        hl = 5
-    }
-    if regen > (*d).bmax || regen > ZSTD_BLOCK_MAX {
-        return CompressError::Data
-    }
-    if hl + csize > bn {
-        return CompressError::Truncated
-    }
-    var at: usize = hl
-    var left: usize = csize
-    if typ == 2 {
-        let used: usize = try huf_read_table(d, bp + at as u64, left)
-        at = at + used
-        left = left - used
-    } else if !(*d).huf_ok {
-        return CompressError::Data
-    }
-    if regen == 0 {
-        return CompressError::Data // a compressed literals section is never empty
-    }
-    let dst: u64 = (*d).lits
-    if streams == 1 {
-        if !huf_stream(d, bp + at as u64, left, dst, regen) {
-            return CompressError::Data
-        }
-    } else {
-        if left < 6 + 3 {
-            return CompressError::Data
-        }
-        let s1: usize = common.ld16le(bp + at as u64, 0) as usize
-        let s2: usize = common.ld16le(bp + at as u64, 2) as usize
-        let s3: usize = common.ld16le(bp + at as u64, 4) as usize
-        if 6 + s1 + s2 + s3 >= left {
-            return CompressError::Data
-        }
-        let s4: usize = left - 6 - s1 - s2 - s3
-        let seg: usize = (regen + 3) / 4
-        if 3 * seg > regen {
-            return CompressError::Data
-        }
-        let base: u64 = bp + (at + 6) as u64
-        if !huf_four(d, base, s1, s2, s3, s4, dst, seg, regen - 3 * seg) {
-            return CompressError::Data
-        }
-    }
-    (*d).litp = dst
-    (*d).litn = regen
-    return hl + csize
 }
 
 // ====================================================================
@@ -949,35 +988,37 @@ fn read_literals(d: *mut ZstdDec, bp: u64, bn: usize) -> CompressError!usize {
 // previous one. Returns the octets used.
 fn read_seq_table(mode: u32, t: *mut FseTab, kind: usize, maxsym: usize, maxlog: u32,
     p: u64, avail: usize) -> CompressError!usize {
-    if mode == 0 {
-        if !fse_build_predef(t, kind) {
+    unsafe {
+        if mode == 0 {
+            if !fse_build_predef(t, kind) {
+                return CompressError::Data
+            }
+            return 0
+        }
+        if mode == 1 {
+            if avail < 1 {
+                return CompressError::Truncated
+            }
+            let s: usize = rt.ld8(p, 0) as usize
+            if s > maxsym {
+                return CompressError::Data
+            }
+            fse_build_rle(t, s as u8)
+            return 1
+        }
+        if mode == 3 {
+            if !(*t).valid {
+                return CompressError::Data
+            }
+            return 0
+        }
+        var nc: NCount = nc_new()
+        let used: usize = try fse_read_ncount(&nc, p, avail, maxsym, maxlog)
+        if !fse_build(t, &nc) {
             return CompressError::Data
         }
-        return 0
+        return used
     }
-    if mode == 1 {
-        if avail < 1 {
-            return CompressError::Truncated
-        }
-        let s: usize = rt.ld8(p, 0) as usize
-        if s > maxsym {
-            return CompressError::Data
-        }
-        fse_build_rle(t, s as u8)
-        return 1
-    }
-    if mode == 3 {
-        if !(*t).valid {
-            return CompressError::Data
-        }
-        return 0
-    }
-    var nc: NCount = nc_new()
-    let used: usize = try fse_read_ncount(&nc, p, avail, maxsym, maxlog)
-    if !fse_build(t, &nc) {
-        return CompressError::Data
-    }
-    return used
 }
 
 const SEQ_DONE: u32 = 0
@@ -1302,95 +1343,97 @@ fn run_sequences(d: *mut ZstdDec, dst: u64, blk0: usize, room: usize, limited: b
 // caller's limit and not the block size).
 fn block_compressed(d: *mut ZstdDec, out: *mut rt.Buf, bp: u64, bn: usize, room: usize,
     limited: bool) -> CompressError!bool {
-    var at: usize = try read_literals(d, bp, bn)
-    if at >= bn {
-        return CompressError::Truncated
-    }
-    // the number of sequences
-    var nseq: usize = rt.ld8(bp, at) as usize
-    at = at + 1
-    if nseq >= 128 {
-        if nseq < 255 {
-            if at >= bn {
-                return CompressError::Truncated
-            }
-            nseq = ((nseq - 128) << 8) + (rt.ld8(bp, at) as usize)
-            at = at + 1
-        } else {
-            if at + 2 > bn {
-                return CompressError::Truncated
-            }
-            nseq = (rt.ld8(bp, at) as usize) + ((rt.ld8(bp, at + 1) as usize) << 8) + 32512
-            at = at + 2
+    unsafe {
+        var at: usize = try read_literals(d, bp, bn)
+        if at >= bn {
+            return CompressError::Truncated
         }
-    }
-    let blk0: usize = (*out).len
-    if !common.buf_ensure(out, blk0 + room + 32) {
-        return CompressError::OutOfMemory
-    }
-    let dst: u64 = (*out).ptr
-    if nseq == 0 {
-        let op: usize = blk0
-        if (*d).litn > room {
-            if limited {
+        // the number of sequences
+        var nseq: usize = rt.ld8(bp, at) as usize
+        at = at + 1
+        if nseq >= 128 {
+            if nseq < 255 {
+                if at >= bn {
+                    return CompressError::Truncated
+                }
+                nseq = ((nseq - 128) << 8) + (rt.ld8(bp, at) as usize)
+                at = at + 1
+            } else {
+                if at + 2 > bn {
+                    return CompressError::Truncated
+                }
+                nseq = (rt.ld8(bp, at) as usize) + ((rt.ld8(bp, at + 1) as usize) << 8) + 32512
+                at = at + 2
+            }
+        }
+        let blk0: usize = (*out).len
+        if !common.buf_ensure(out, blk0 + room + 32) {
+            return CompressError::OutOfMemory
+        }
+        let dst: u64 = (*out).ptr
+        if nseq == 0 {
+            let op: usize = blk0
+            if (*d).litn > room {
+                if limited {
+                    return CompressError::TooLarge
+                }
+                return CompressError::Data
+            }
+            rt.mem_copy(dst + op as u64, (*d).litp, (*d).litn)
+            (*out).len = op + (*d).litn
+            return true
+        }
+        if at >= bn {
+            return CompressError::Truncated
+        }
+        let modes: u32 = rt.ld8(bp, at) as u32
+        at = at + 1
+        if (modes & 3) != 0 {
+            return CompressError::Data // reserved bits
+        }
+        var used: usize = try read_seq_table(modes >> 6, &(*d).ll, 0, LL_MAXSYM, 9, bp + at as u64, bn - at)
+        at = at + used
+        used = try read_seq_table((modes >> 4) & 3, &(*d).of, 1, OF_MAXSYM, 8, bp + at as u64, bn - at)
+        at = at + used
+        used = try read_seq_table((modes >> 2) & 3, &(*d).ml, 2, ML_MAXSYM, 9, bp + at as u64, bn - at)
+        at = at + used
+        if at >= bn {
+            return CompressError::Truncated
+        }
+        var br: BitR = BitR { p: 0, n: 0, pos: 0, hi: 0, over: false }
+        if !br_init(&br, bp + at as u64, bn - at) {
+            return CompressError::Data
+        }
+        let lls0: usize = br_get(&br, (*d).ll.log as usize) as usize
+        let ofs0: usize = br_get(&br, (*d).of.log as usize) as usize
+        let mls0: usize = br_get(&br, (*d).ml.log as usize) as usize
+        if br.over {
+            return CompressError::Data
+        }
+        let cells: u64 = (*d).lits + (LITS_BYTES as u64)
+        seq_cells_build(cells + (SEQ_CELLS_LL as u64), &(*d).ll, SEQ_KIND_LL)
+        seq_cells_build(cells + (SEQ_CELLS_OF as u64), &(*d).of, SEQ_KIND_OF)
+        seq_cells_build(cells + (SEQ_CELLS_ML as u64), &(*d).ml, SEQ_KIND_ML)
+        var st: SeqState = SeqState { i: 0, op: blk0, litpos: 0, bpos: br.pos, ll: lls0, of: ofs0, ml: mls0,
+            rep1: (*d).rep1, rep2: (*d).rep2, rep3: (*d).rep3, pend: false, pov: 0, pml: 0, pll: 0, poff: 0, pcur: 0 }
+        try run_sequences(d, dst, blk0, room, limited, nseq, &br, &st)
+        var op: usize = st.op
+        let litpos: usize = st.litpos
+        let lits: u64 = (*d).litp
+        let litn: usize = (*d).litn
+        // the literals after the last sequence
+        let tail: usize = litn - litpos
+        if tail > room - (op - blk0) {
+            if limited && (room < (*d).bmax) {
                 return CompressError::TooLarge
             }
             return CompressError::Data
         }
-        rt.mem_copy(dst + op as u64, (*d).litp, (*d).litn)
-        (*out).len = op + (*d).litn
+        rt.mem_copy(dst + op as u64, lits + litpos as u64, tail)
+        op = op + tail
+        (*out).len = op
         return true
     }
-    if at >= bn {
-        return CompressError::Truncated
-    }
-    let modes: u32 = rt.ld8(bp, at) as u32
-    at = at + 1
-    if (modes & 3) != 0 {
-        return CompressError::Data // reserved bits
-    }
-    var used: usize = try read_seq_table(modes >> 6, &(*d).ll, 0, LL_MAXSYM, 9, bp + at as u64, bn - at)
-    at = at + used
-    used = try read_seq_table((modes >> 4) & 3, &(*d).of, 1, OF_MAXSYM, 8, bp + at as u64, bn - at)
-    at = at + used
-    used = try read_seq_table((modes >> 2) & 3, &(*d).ml, 2, ML_MAXSYM, 9, bp + at as u64, bn - at)
-    at = at + used
-    if at >= bn {
-        return CompressError::Truncated
-    }
-    var br: BitR = BitR { p: 0, n: 0, pos: 0, hi: 0, over: false }
-    if !br_init(&br, bp + at as u64, bn - at) {
-        return CompressError::Data
-    }
-    let lls0: usize = br_get(&br, (*d).ll.log as usize) as usize
-    let ofs0: usize = br_get(&br, (*d).of.log as usize) as usize
-    let mls0: usize = br_get(&br, (*d).ml.log as usize) as usize
-    if br.over {
-        return CompressError::Data
-    }
-    let cells: u64 = (*d).lits + (LITS_BYTES as u64)
-    seq_cells_build(cells + (SEQ_CELLS_LL as u64), &(*d).ll, SEQ_KIND_LL)
-    seq_cells_build(cells + (SEQ_CELLS_OF as u64), &(*d).of, SEQ_KIND_OF)
-    seq_cells_build(cells + (SEQ_CELLS_ML as u64), &(*d).ml, SEQ_KIND_ML)
-    var st: SeqState = SeqState { i: 0, op: blk0, litpos: 0, bpos: br.pos, ll: lls0, of: ofs0, ml: mls0,
-        rep1: (*d).rep1, rep2: (*d).rep2, rep3: (*d).rep3, pend: false, pov: 0, pml: 0, pll: 0, poff: 0, pcur: 0 }
-    try run_sequences(d, dst, blk0, room, limited, nseq, &br, &st)
-    var op: usize = st.op
-    let litpos: usize = st.litpos
-    let lits: u64 = (*d).litp
-    let litn: usize = (*d).litn
-    // the literals after the last sequence
-    let tail: usize = litn - litpos
-    if tail > room - (op - blk0) {
-        if limited && (room < (*d).bmax) {
-            return CompressError::TooLarge
-        }
-        return CompressError::Data
-    }
-    rt.mem_copy(dst + op as u64, lits + litpos as u64, tail)
-    op = op + tail
-    (*out).len = op
-    return true
 }
 
 // ====================================================================
@@ -1489,47 +1532,51 @@ fn zstd_frame_content_size(p: u64, n: usize) -> i64 {
 
 // Loads the entropy tables, repeat offsets and content of a zstd dictionary.
 fn dict_entropy(d: *mut ZstdDec) -> CompressError!bool {
-    let p: u64 = (*d).dict
-    let n: usize = (*d).dictlen
-    var at: usize = 8
-    let used: usize = try huf_read_table(d, p + at as u64, n - at)
-    at = at + used
-    var u: usize = try read_seq_table(2, &(*d).of, 1, OF_MAXSYM, 8, p + at as u64, n - at)
-    at = at + u
-    u = try read_seq_table(2, &(*d).ml, 2, ML_MAXSYM, 9, p + at as u64, n - at)
-    at = at + u
-    u = try read_seq_table(2, &(*d).ll, 0, LL_MAXSYM, 9, p + at as u64, n - at)
-    at = at + u
-    if at + 12 > n {
-        return CompressError::Truncated
+    unsafe {
+        let p: u64 = (*d).dict
+        let n: usize = (*d).dictlen
+        var at: usize = 8
+        let used: usize = try huf_read_table(d, p + at as u64, n - at)
+        at = at + used
+        var u: usize = try read_seq_table(2, &(*d).of, 1, OF_MAXSYM, 8, p + at as u64, n - at)
+        at = at + u
+        u = try read_seq_table(2, &(*d).ml, 2, ML_MAXSYM, 9, p + at as u64, n - at)
+        at = at + u
+        u = try read_seq_table(2, &(*d).ll, 0, LL_MAXSYM, 9, p + at as u64, n - at)
+        at = at + u
+        if at + 12 > n {
+            return CompressError::Truncated
+        }
+        let r1: u64 = common.ld32le(p, at) as u64
+        let r2: u64 = common.ld32le(p, at + 4) as u64
+        let r3: u64 = common.ld32le(p, at + 8) as u64
+        at = at + 12
+        let clen: u64 = (n - at) as u64
+        if r1 == 0 || r2 == 0 || r3 == 0 || r1 > clen || r2 > clen || r3 > clen {
+            return CompressError::Data
+        }
+        (*d).rep1 = r1
+        (*d).rep2 = r2
+        (*d).rep3 = r3
+        (*d).dict_content = p + at as u64
+        (*d).dict_clen = n - at
+        return true
     }
-    let r1: u64 = common.ld32le(p, at) as u64
-    let r2: u64 = common.ld32le(p, at + 4) as u64
-    let r3: u64 = common.ld32le(p, at + 8) as u64
-    at = at + 12
-    let clen: u64 = (n - at) as u64
-    if r1 == 0 || r2 == 0 || r3 == 0 || r1 > clen || r2 > clen || r3 > clen {
-        return CompressError::Data
-    }
-    (*d).rep1 = r1
-    (*d).rep2 = r2
-    (*d).rep3 = r3
-    (*d).dict_content = p + at as u64
-    (*d).dict_clen = n - at
-    return true
 }
 
 // Where the content of the dictionary set on `d` starts (0 = not a valid
 // zstd dictionary): the entropy tables and repeat offsets come first.
 fn zstd_dict_content_offset(d: *mut ZstdDec) -> usize {
-    if (*d).dictlen < 8 || common.ld32le((*d).dict, 0) != ZSTD_DICT_MAGIC {
-        return 0
+    unsafe {
+        if (*d).dictlen < 8 || common.ld32le((*d).dict, 0) != ZSTD_DICT_MAGIC {
+            return 0
+        }
+        let ok: bool = dict_entropy(d) catch false
+        if !ok {
+            return 0
+        }
+        return ((*d).dict_content - (*d).dict) as usize
     }
-    let ok: bool = dict_entropy(d) catch false
-    if !ok {
-        return 0
-    }
-    return ((*d).dict_content - (*d).dict) as usize
 }
 
 // The same for a dictionary given as octets.
@@ -1543,260 +1590,266 @@ fn zstd_dict_content_offset_of(p: u64, n: usize) -> usize {
 
 // Reads a frame header (after the magic) and prepares the state.
 fn read_frame_header(d: *mut ZstdDec) -> CompressError!bool {
-    let fb: i32 = common.src_byte(&(*d).src)
-    if fb < 0 {
-        return CompressError::Truncated
-    }
-    let fhd: u32 = fb as u32
-    if (fhd & 8) != 0 {
-        return CompressError::Format // the reserved bit
-    }
-    let single: bool = (fhd & 32) != 0
-    var wd: u32 = 0
-    if !single {
-        let w: i32 = common.src_byte(&(*d).src)
-        if w < 0 {
+    unsafe {
+        let fb: i32 = common.src_byte(&(*d).src)
+        if fb < 0 {
             return CompressError::Truncated
         }
-        wd = w as u32
-    }
-    let df: u32 = fhd & 3
-    var dsz: usize = 0
-    if df == 1 {
-        dsz = 1
-    } else if df == 2 {
-        dsz = 2
-    } else if df == 3 {
-        dsz = 4
-    }
-    var did: u32 = 0
-    if dsz > 0 {
-        let q: u64 = common.src_take(&(*d).src, dsz)
-        if q == 0 {
-            return CompressError::Truncated
+        let fhd: u32 = fb as u32
+        if (fhd & 8) != 0 {
+            return CompressError::Format // the reserved bit
         }
-        var i: usize = 0
-        while i < dsz {
-            did = did | ((rt.ld8(q, i) as u32) << ((i * 8) as u32))
-            i = i + 1
+        let single: bool = (fhd & 32) != 0
+        var wd: u32 = 0
+        if !single {
+            let w: i32 = common.src_byte(&(*d).src)
+            if w < 0 {
+                return CompressError::Truncated
+            }
+            wd = w as u32
         }
-    }
-    let fcsf: u32 = fhd >> 6
-    var fsz: usize = 0
-    if fcsf == 1 {
-        fsz = 2
-    } else if fcsf == 2 {
-        fsz = 4
-    } else if fcsf == 3 {
-        fsz = 8
-    } else if single {
-        fsz = 1
-    }
-    var fcs: u64 = 0
-    if fsz > 0 {
-        let q: u64 = common.src_take(&(*d).src, fsz)
-        if q == 0 {
-            return CompressError::Truncated
+        let df: u32 = fhd & 3
+        var dsz: usize = 0
+        if df == 1 {
+            dsz = 1
+        } else if df == 2 {
+            dsz = 2
+        } else if df == 3 {
+            dsz = 4
         }
-        var i: usize = 0
-        while i < fsz {
-            fcs = fcs | ((rt.ld8(q, i) as u64) << ((i * 8) as u64))
-            i = i + 1
-        }
-        if fcsf == 1 {
-            fcs = fcs + 256
-        }
-    }
-    var wsize: u64 = fcs
-    if !single {
-        let wlog: u32 = (wd >> 3) + 10
-        let wbase: u64 = (1 as u64) << (wlog as u64)
-        wsize = wbase + (wbase >> 3) * ((wd & 7) as u64)
-    }
-    if wsize > (*d).wmax {
-        return CompressError::Unsupported
-    }
-    if wsize == 0 && single {
-        wsize = 1 // an empty single segment frame has no window to speak of
-    }
-    (*d).wsize = wsize
-    (*d).has_fcs = fsz > 0
-    (*d).fcs = fcs
-    (*d).has_chk = (fhd & 4) != 0
-    (*d).fdict = did
-    (*d).ftotal = 0
-    var bm: u64 = wsize
-    if bm > (ZSTD_BLOCK_MAX as u64) {
-        bm = ZSTD_BLOCK_MAX as u64
-    }
-    (*d).bmax = bm as usize
-    (*d).xxh = common.xxh64_new(0)
-    // entropy tables start empty, or from the dictionary
-    (*d).huf_ok = false
-    (*d).ll.valid = false
-    (*d).of.valid = false
-    (*d).ml.valid = false
-    (*d).rep1 = 1
-    (*d).rep2 = 4
-    (*d).rep3 = 8
-    (*d).dict_content = (*d).dict
-    (*d).dict_clen = (*d).dictlen
-    if did != 0 && (*d).dictlen == 0 {
-        return CompressError::Dictionary
-    }
-    if (*d).dictlen > 0 {
-        if did != 0 && did != (*d).dict_id {
-            return CompressError::Dictionary
-        }
-        if (*d).dictlen >= 8 && common.ld32le((*d).dict, 0) == ZSTD_DICT_MAGIC {
-            let ok: bool = dict_entropy(d) catch false
-            if !ok {
-                return CompressError::Dictionary
+        var did: u32 = 0
+        if dsz > 0 {
+            let q: u64 = common.src_take(&(*d).src, dsz)
+            if q == 0 {
+                return CompressError::Truncated
+            }
+            var i: usize = 0
+            while i < dsz {
+                did = did | ((rt.ld8(q, i) as u32) << ((i * 8) as u32))
+                i = i + 1
             }
         }
+        let fcsf: u32 = fhd >> 6
+        var fsz: usize = 0
+        if fcsf == 1 {
+            fsz = 2
+        } else if fcsf == 2 {
+            fsz = 4
+        } else if fcsf == 3 {
+            fsz = 8
+        } else if single {
+            fsz = 1
+        }
+        var fcs: u64 = 0
+        if fsz > 0 {
+            let q: u64 = common.src_take(&(*d).src, fsz)
+            if q == 0 {
+                return CompressError::Truncated
+            }
+            var i: usize = 0
+            while i < fsz {
+                fcs = fcs | ((rt.ld8(q, i) as u64) << ((i * 8) as u64))
+                i = i + 1
+            }
+            if fcsf == 1 {
+                fcs = fcs + 256
+            }
+        }
+        var wsize: u64 = fcs
+        if !single {
+            let wlog: u32 = (wd >> 3) + 10
+            let wbase: u64 = (1 as u64) << (wlog as u64)
+            wsize = wbase + (wbase >> 3) * ((wd & 7) as u64)
+        }
+        if wsize > (*d).wmax {
+            return CompressError::Unsupported
+        }
+        if wsize == 0 && single {
+            wsize = 1 // an empty single segment frame has no window to speak of
+        }
+        (*d).wsize = wsize
+        (*d).has_fcs = fsz > 0
+        (*d).fcs = fcs
+        (*d).has_chk = (fhd & 4) != 0
+        (*d).fdict = did
+        (*d).ftotal = 0
+        var bm: u64 = wsize
+        if bm > (ZSTD_BLOCK_MAX as u64) {
+            bm = ZSTD_BLOCK_MAX as u64
+        }
+        (*d).bmax = bm as usize
+        (*d).xxh = common.xxh64_new(0)
+        // entropy tables start empty, or from the dictionary
+        (*d).huf_ok = false
+        (*d).ll.valid = false
+        (*d).of.valid = false
+        (*d).ml.valid = false
+        (*d).rep1 = 1
+        (*d).rep2 = 4
+        (*d).rep3 = 8
+        (*d).dict_content = (*d).dict
+        (*d).dict_clen = (*d).dictlen
+        if did != 0 && (*d).dictlen == 0 {
+            return CompressError::Dictionary
+        }
+        if (*d).dictlen > 0 {
+            if did != 0 && did != (*d).dict_id {
+                return CompressError::Dictionary
+            }
+            if (*d).dictlen >= 8 && common.ld32le((*d).dict, 0) == ZSTD_DICT_MAGIC {
+                let ok: bool = dict_entropy(d) catch false
+                if !ok {
+                    return CompressError::Dictionary
+                }
+            }
+        }
+        if (*d).has_fcs && (*d).max > 0 && fcs > ((*d).max - (*d).produced) as u64 {
+            return CompressError::TooLarge
+        }
+        return true
     }
-    if (*d).has_fcs && (*d).max > 0 && fcs > ((*d).max - (*d).produced) as u64 {
-        return CompressError::TooLarge
-    }
-    return true
 }
 
 fn bad_input(d: *mut ZstdDec) -> CompressError {
-    if common.src_failed(&(*d).src) {
-        return CompressError::Io
+    unsafe {
+        if common.src_failed(&(*d).src) {
+            return CompressError::Io
+        }
+        return CompressError::Truncated
     }
-    return CompressError::Truncated
 }
 
 // One step: a frame header, or one block. false = the input is finished.
 fn zstd_step(d: *mut ZstdDec, out: *mut rt.Buf) -> CompressError!bool {
-    if (*d).state == 9 {
-        return false
-    }
-    if (*d).state == 0 {
-        if common.src_at_end(&(*d).src) {
-            if common.src_failed(&(*d).src) {
-                return CompressError::Io
-            }
-            if (*d).frames == 0 {
-                return CompressError::Truncated
-            }
-            (*d).state = 9
+    unsafe {
+        if (*d).state == 9 {
             return false
         }
-        let mp: u64 = common.src_take(&(*d).src, 4)
-        if mp == 0 {
-            return bad_input(d)
-        }
-        let magic: u32 = common.ld32le(mp, 0)
-        if magic >= ZSTD_SKIP_LO && magic <= ZSTD_SKIP_HI {
-            let sp: u64 = common.src_take(&(*d).src, 4)
-            if sp == 0 {
+        if (*d).state == 0 {
+            if common.src_at_end(&(*d).src) {
+                if common.src_failed(&(*d).src) {
+                    return CompressError::Io
+                }
+                if (*d).frames == 0 {
+                    return CompressError::Truncated
+                }
+                (*d).state = 9
+                return false
+            }
+            let mp: u64 = common.src_take(&(*d).src, 4)
+            if mp == 0 {
                 return bad_input(d)
             }
-            let sz: u32 = common.ld32le(sp, 0)
-            if common.src_skip(&(*d).src, sz as usize) < (sz as usize) {
-                return bad_input(d)
+            let magic: u32 = common.ld32le(mp, 0)
+            if magic >= ZSTD_SKIP_LO && magic <= ZSTD_SKIP_HI {
+                let sp: u64 = common.src_take(&(*d).src, 4)
+                if sp == 0 {
+                    return bad_input(d)
+                }
+                let sz: u32 = common.ld32le(sp, 0)
+                if common.src_skip(&(*d).src, sz as usize) < (sz as usize) {
+                    return bad_input(d)
+                }
+                (*d).frames = (*d).frames + 1
+                return true
             }
+            if magic != ZSTD_MAGIC {
+                return CompressError::Format
+            }
+            try read_frame_header(d)
             (*d).frames = (*d).frames + 1
+            (*d).state = 1
             return true
         }
-        if magic != ZSTD_MAGIC {
-            return CompressError::Format
-        }
-        try read_frame_header(d)
-        (*d).frames = (*d).frames + 1
-        (*d).state = 1
-        return true
-    }
-    // inside a frame: one block
-    let hp: u64 = common.src_take(&(*d).src, 3)
-    if hp == 0 {
-        return bad_input(d)
-    }
-    let h: u32 = (rt.ld8(hp, 0) as u32) | ((rt.ld8(hp, 1) as u32) << 8) | ((rt.ld8(hp, 2) as u32) << 16)
-    let last: bool = (h & 1) != 0
-    let typ: u32 = (h >> 1) & 3
-    let size: usize = (h >> 3) as usize
-    if typ == 3 {
-        return CompressError::Data
-    }
-    var room: usize = (*d).bmax
-    var limited: bool = false
-    if (*d).max > 0 {
-        let left: usize = (*d).max - (*d).produced
-        if left < room {
-            room = left
-            limited = true
-        }
-    }
-    let start: usize = (*out).len
-    if typ == 1 {
-        // a run of one octet
-        let bp: u64 = common.src_take(&(*d).src, 1)
-        if bp == 0 {
+        // inside a frame: one block
+        let hp: u64 = common.src_take(&(*d).src, 3)
+        if hp == 0 {
             return bad_input(d)
         }
-        if size > (*d).bmax {
+        let h: u32 = (rt.ld8(hp, 0) as u32) | ((rt.ld8(hp, 1) as u32) << 8) | ((rt.ld8(hp, 2) as u32) << 16)
+        let last: bool = (h & 1) != 0
+        let typ: u32 = (h >> 1) & 3
+        let size: usize = (h >> 3) as usize
+        if typ == 3 {
             return CompressError::Data
         }
-        if size > room {
-            if limited {
-                return CompressError::TooLarge
+        var room: usize = (*d).bmax
+        var limited: bool = false
+        if (*d).max > 0 {
+            let left: usize = (*d).max - (*d).produced
+            if left < room {
+                room = left
+                limited = true
             }
-            return CompressError::Data
         }
-        if !common.buf_ensure(out, start + size) {
-            return CompressError::OutOfMemory
-        }
-        rt.mem_set((*out).ptr + start as u64, rt.ld8(bp, 0), size)
-        (*out).len = start + size
-    } else {
-        if size > (*d).bmax {
-            return CompressError::Data
-        }
-        let bp: u64 = common.src_take(&(*d).src, size)
-        if bp == 0 {
-            return bad_input(d)
-        }
-        if typ == 0 {
+        let start: usize = (*out).len
+        if typ == 1 {
+            // a run of one octet
+            let bp: u64 = common.src_take(&(*d).src, 1)
+            if bp == 0 {
+                return bad_input(d)
+            }
+            if size > (*d).bmax {
+                return CompressError::Data
+            }
             if size > room {
                 if limited {
                     return CompressError::TooLarge
                 }
                 return CompressError::Data
             }
-            if !common.buf_append_bytes(out, bp, size) {
+            if !common.buf_ensure(out, start + size) {
                 return CompressError::OutOfMemory
             }
+            rt.mem_set((*out).ptr + start as u64, rt.ld8(bp, 0), size)
+            (*out).len = start + size
         } else {
-            try block_compressed(d, out, bp, size, room, limited)
-        }
-    }
-    let got: usize = (*out).len - start
-    (*d).ftotal = (*d).ftotal + (got as u64)
-    (*d).produced = (*d).produced + got
-    if (*d).has_chk {
-        common.xxh64_update(&(*d).xxh, (*out).ptr + start as u64, got)
-    }
-    if last {
-        if (*d).has_fcs && (*d).ftotal != (*d).fcs {
-            return CompressError::Data
-        }
-        if (*d).has_chk {
-            let cp: u64 = common.src_take(&(*d).src, 4)
-            if cp == 0 {
+            if size > (*d).bmax {
+                return CompressError::Data
+            }
+            let bp: u64 = common.src_take(&(*d).src, size)
+            if bp == 0 {
                 return bad_input(d)
             }
-            let want: u32 = common.ld32le(cp, 0)
-            let have: u32 = (common.xxh64_final(&(*d).xxh) & 0xFFFFFFFF) as u32
-            if want != have {
-                return CompressError::Checksum
+            if typ == 0 {
+                if size > room {
+                    if limited {
+                        return CompressError::TooLarge
+                    }
+                    return CompressError::Data
+                }
+                if !common.buf_append_bytes(out, bp, size) {
+                    return CompressError::OutOfMemory
+                }
+            } else {
+                try block_compressed(d, out, bp, size, room, limited)
             }
         }
-        (*d).state = 0
+        let got: usize = (*out).len - start
+        (*d).ftotal = (*d).ftotal + (got as u64)
+        (*d).produced = (*d).produced + got
+        if (*d).has_chk {
+            common.xxh64_update(&(*d).xxh, (*out).ptr + start as u64, got)
+        }
+        if last {
+            if (*d).has_fcs && (*d).ftotal != (*d).fcs {
+                return CompressError::Data
+            }
+            if (*d).has_chk {
+                let cp: u64 = common.src_take(&(*d).src, 4)
+                if cp == 0 {
+                    return bad_input(d)
+                }
+                let want: u32 = common.ld32le(cp, 0)
+                let have: u32 = (common.xxh64_final(&(*d).xxh) & 0xFFFFFFFF) as u32
+                if want != have {
+                    return CompressError::Checksum
+                }
+            }
+            (*d).state = 0
+        }
+        return true
     }
-    return true
 }
 
 // ---------------------------------------------------------- whole buffer
@@ -1809,55 +1862,78 @@ fn zstd_decompress_limited(src: u64, n: usize, max: usize, out: *mut rt.Buf) -> 
     return try zstd_decompress_dict(src, n, max, 0, 0, out)
 }
 
+fn reserve_content(d: *mut ZstdDec, out: *mut rt.Buf, input_len: usize) {
+    unsafe {
+        var want: u64 = (*d).fcs
+        let bound: u64 = (input_len as u64) * RESERVE_RATIO + RESERVE_SLACK
+        if want > bound {
+            want = bound
+        }
+        if (*d).max > 0 && want > ((*d).max as u64) {
+            want = (*d).max as u64
+        }
+        common.buf_ensure(out, (*out).len + (want as usize) + 64)
+    }
+}
+
 fn zstd_decompress_dict(src: u64, n: usize, max: usize, dict: u64, dictlen: usize,
     out: *mut rt.Buf) -> CompressError!usize {
-    var d: ZstdDec = zstd_dec_open_mem(src, n)
-    defer zstd_dec_close(&d)
-    if d.lits == 0 {
-        return CompressError::OutOfMemory
-    }
-    d.max = max
-    if dictlen > 0 {
-        zstd_dec_set_dict(&d, dict, dictlen)
-    }
-    let before: usize = (*out).len
-    while true {
-        let more: bool = try zstd_step(&d, out)
-        if !more {
-            break
+    unsafe {
+        var d: ZstdDec = zstd_dec_open_mem(src, n)
+        defer zstd_dec_close(&d)
+        if d.lits == 0 {
+            return CompressError::OutOfMemory
         }
+        d.max = max
+        if dictlen > 0 {
+            zstd_dec_set_dict(&d, dict, dictlen)
+        }
+        let before: usize = (*out).len
+        var reserved: bool = false
+        while true {
+            let more: bool = try zstd_step(&d, out)
+            if !more {
+                break
+            }
+            if !reserved && d.state == 1 && d.has_fcs {
+                reserved = true
+                reserve_content(&d, out, n)
+            }
+        }
+        return (*out).len - before
     }
-    return (*out).len - before
 }
 
 // ---------------------------------------------------------------- streaming
 
 // Up to `n` decoded octets into `dst`; 0 = end of the stream.
 fn zstd_dec_read(d: *mut ZstdDec, dst: u64, n: usize) -> CompressError!usize {
-    if (*d).lits == 0 {
-        return CompressError::OutOfMemory
-    }
-    while (*d).drained >= (*d).out.len && (*d).state != 9 {
-        var keep: usize = 0
-        if (*d).state == 1 {
-            keep = (*d).wsize as usize
+    unsafe {
+        if (*d).lits == 0 {
+            return CompressError::OutOfMemory
         }
-        let cut: usize = common.buf_compact(&(*d).out, (*d).drained, keep)
-        (*d).drained = (*d).drained - cut
-        let more: bool = try zstd_step(d, &(*d).out)
-        if !more {
-            break
+        while (*d).drained >= (*d).out.len && (*d).state != 9 {
+            var keep: usize = 0
+            if (*d).state == 1 {
+                keep = (*d).wsize as usize
+            }
+            let cut: usize = common.buf_compact(&(*d).out, (*d).drained, keep)
+            (*d).drained = (*d).drained - cut
+            let more: bool = try zstd_step(d, &(*d).out)
+            if !more {
+                break
+            }
         }
+        var k: usize = (*d).out.len - (*d).drained
+        if k > n {
+            k = n
+        }
+        if k > 0 {
+            rt.mem_copy(dst, (*d).out.ptr + (*d).drained as u64, k)
+            (*d).drained = (*d).drained + k
+        }
+        return k
     }
-    var k: usize = (*d).out.len - (*d).drained
-    if k > n {
-        k = n
-    }
-    if k > 0 {
-        rt.mem_copy(dst, (*d).out.ptr + (*d).drained as u64, k)
-        (*d).drained = (*d).drained + k
-    }
-    return k
 }
 
 fn zstd_dec_open_source(s: common.Source) -> ZstdDec {
@@ -1871,9 +1947,11 @@ struct ZstdDecPair {
 
 // The size of a decoder in octets (the step between two of them in a pair).
 fn zstd_dec_size() -> usize {
-    var p: ZstdDecPair = ZstdDecPair { a: dec_new(common.src_mem(0, 0)), b: dec_new(common.src_mem(0, 0)) }
-    let sz: usize = ((&p.b) as usize) - ((&p.a) as usize)
-    zstd_dec_close(&p.a)
-    zstd_dec_close(&p.b)
-    return sz
+    unsafe {
+        var p: ZstdDecPair = ZstdDecPair { a: dec_new(common.src_mem(0, 0)), b: dec_new(common.src_mem(0, 0)) }
+        let sz: usize = ((&p.b) as usize) - ((&p.a) as usize)
+        zstd_dec_close(&p.a)
+        zstd_dec_close(&p.b)
+        return sz
+    }
 }
