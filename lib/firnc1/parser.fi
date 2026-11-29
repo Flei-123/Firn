@@ -30,6 +30,7 @@ import diag
 import ast
 import mono
 import pattern
+import valueblock
 import err
 import gc
 import iface
@@ -241,6 +242,7 @@ struct Parser {
     no_q: u32,
     loop_depth: u32,
     stmt_depth: u32,
+    arm_depth: u32,
     // r704: 1 inside `impl T {..}` (methods take defaults), 0 in `impl I for T`.
     meth_defaults: u32,
     // ROUND REF4: a statement the NEXT `block` puts in front of its own (the
@@ -394,7 +396,7 @@ fn par_new(lx: u64) -> Parser {
         rp_name: vec_new[u32](), rp_flag: vec_new[u32](), rp_mark: vec_new[u32](), rp_keep: false,
         defaults_ok: 0,
         cur_ret: 0,
-        qpend: vec_new[u32](), qpre: vec_new[u32](), no_q: 0, loop_depth: 0, stmt_depth: 0,
+        qpend: vec_new[u32](), qpre: vec_new[u32](), no_q: 0, loop_depth: 0, stmt_depth: 0, arm_depth: 0,
         meth_defaults: 0,
         pre_stmt: ast.NOTHING,
         pre_stmt2: ast.NOTHING,
@@ -4544,6 +4546,9 @@ fn basic_expr_at(p: *mut Parser) -> u32 {
     if a == A_KWIF {
         return if_expr(p)
     }
+    if a == A_KWMATCH && has_mu(p) {
+        return match_expr(p)
+    }
     // `try expr` -- the operand is a UNARY expression, and the call is
     // named `__try#` (errors.rs::hook_primary, TRY_NAME).
     if a == A_KWTRY && has_fe(p) {
@@ -4633,6 +4638,9 @@ fn end_stmt(p: *mut Parser) {
     if had || actual(p, A_RBRACE) || at_end(p) || line_start(p) {
         return
     }
+    if (*p).arm_depth == (*p).stmt_depth && actual(p, A_COMMA) {
+        return
+    }
     var es1: [u8; 50] = "expected ';' or an end of line after the statement"
     complain_found(p, (&es1[0]) as u64, 50)
 }
@@ -4643,7 +4651,12 @@ fn block(p: *mut Parser) -> u32 {
 }
 
 fn block_in(p: *mut Parser, ctx: u64, ctx_n: usize) -> u32 {
-    if !expect_in(p, A_LBRACE, ctx, ctx_n) {
+    return block_core(p, ctx, ctx_n, false)
+}
+
+// `single`: the body of a match arm without braces -- exactly one statement.
+fn block_core(p: *mut Parser, ctx: u64, ctx_n: usize, single: bool) -> u32 {
+    if !single && !expect_in(p, A_LBRACE, ctx, ctx_n) {
         return ast.block_new(par_tree(p), 0, 0)
     }
     loc_on(p)
@@ -4673,8 +4686,9 @@ fn block_in(p: *mut Parser, ctx: u64, ctx_n: usize) -> u32 {
         oh = oh + 1
     }
     vec_clear[u32](&(*p).hoist)
+    var taken: bool = false
     while true {
-        if actual(p, A_RBRACE) {
+        if actual(p, A_RBRACE) || (single && taken) {
             break
         }
         if at_end(p) {
@@ -4690,6 +4704,7 @@ fn block_in(p: *mut Parser, ctx: u64, ctx_n: usize) -> u32 {
         }
         let before: usize = (*p).pos
         let s: u32 = stmt(p)
+        taken = true
         // The hidden text segments of an interpolation go BEFORE the
         // statement that contains it (round 39).
         var hi: usize = 0
@@ -4720,7 +4735,9 @@ fn block_in(p: *mut Parser, ctx: u64, ctx_n: usize) -> u32 {
     // ROUND 79: the closing brace is where the frame of this block dies --
     // the escape analysis has to name that place.
     let closing: u64 = at_pos(p, 0)
-    eat(p, A_RBRACE)
+    if !single {
+        eat(p, A_RBRACE)
+    }
     let off: u32 = vec_len[u32](&(*par_tree(p)).slist) as u32
     var i: usize = 0
     while i < vec_len[u32](&own) {
@@ -5004,11 +5021,8 @@ fn literal_length(p: *mut Parser, e: u32) -> u64 {
 fn if_expr(p: *mut Parser) -> u32 {
     next_bump(p)
     let cond: u32 = cond_expr(p)
-    if !expect(p, A_LBRACE) {
-        return ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, 0)
-    }
-    let then_v: u32 = expr(p)
-    if !expect(p, A_RBRACE) {
+    let then_v: u32 = branch(p)
+    if then_v == ast.NOTHING {
         return ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, 0)
     }
     // Without `else` the expression would have no value in one of the two
@@ -5022,15 +5036,57 @@ fn if_expr(p: *mut Parser) -> u32 {
     if actual(p, A_KWIF) {
         else_v = if_expr(p)
     } else {
-        if !expect(p, A_LBRACE) {
-            return ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, 0)
-        }
-        else_v = expr(p)
-        if !expect(p, A_RBRACE) {
+        else_v = branch(p)
+        if else_v == ast.NOTHING {
             return ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, 0)
         }
     }
     return ast.expr_new(par_tree(p), ast.E_IFEX, cond, then_v, else_v, 0)
+}
+
+// One branch of an `if` expression: an expression, or a block with statements
+// in front of its value (valueblock.fi).
+fn branch(p: *mut Parser) -> u32 {
+    if !actual(p, A_LBRACE) {
+        expect(p, A_LBRACE)
+        return ast.NOTHING
+    }
+    let at: u64 = at_pos(p, 0)
+    let bi: u32 = block(p)
+    var vc: valueblock.VbCtx = value_ctx(p)
+    let e: u32 = valueblock.vb_block_expr(&vc, bi, at)
+    value_report(p, &vc)
+    return e
+}
+
+fn value_ctx(p: *mut Parser) -> valueblock.VbCtx {
+    return valueblock.vb_new(par_tree(p), mn(p), lexer.lex_names(lx(p)), &(*p).scratch)
+}
+
+fn value_report(p: *mut Parser, vc: *mut valueblock.VbCtx) {
+    if (*vc).bad > 0 {
+        complain(p)
+    }
+}
+
+// The body of a match arm: a block, or one statement without braces.
+fn arm_body(p: *mut Parser, value: bool) -> u32 {
+    var bi: u32 = 0
+    if actual(p, A_LBRACE) {
+        bi = block(p)
+    } else {
+        let saved: u32 = (*p).arm_depth
+        (*p).arm_depth = (*p).stmt_depth + 1
+        var ax: [u8; 21] = "after '=>' in a match"
+        bi = block_core(p, (&ax[0]) as u64, 21, true)
+        (*p).arm_depth = saved
+    }
+    if value {
+        var vc: valueblock.VbCtx = value_ctx(p)
+        valueblock.vb_finish(&vc, bi)
+        value_report(p, &vc)
+    }
+    return bi
 }
 
 // r719 (parser.rs::let_some_head) -- `let Some(<pat>) = <expr>` after `if` / `while`. Returns the
@@ -7569,15 +7625,35 @@ fn variants_pattern(p: *mut Parser, ename: u32, depth: u32) -> u32 {
 // `match subject { pattern => { .. } .. }` as a statement. It becomes the
 // call `__match#<number>` without arguments; the arms live in the registry.
 fn match_stmt(p: *mut Parser) -> u32 {
+    let e: u32 = match_any(p, pattern.MK_STMT)
+    if e == ast.NOTHING {
+        return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
+    }
+    return ast.stmt_new(par_tree(p), ast.S_EXPR, e, 0, 0, 0)
+}
+
+// `match` as a value: every arm yields the value of its last expression.
+fn match_expr(p: *mut Parser) -> u32 {
+    let e: u32 = match_any(p, pattern.MK_VALUE)
+    if e == ast.NOTHING {
+        return ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, 0)
+    }
+    return e
+}
+
+fn match_any(p: *mut Parser, kind: u32) -> u32 {
     let match_pos: u64 = at_pos(p, 0)
     next_bump(p)
     // The subject may not contain a struct literal at the top level --
     // otherwise `match X { .. }` could not be told from the block.
     let subj: u32 = cond_expr(p)
     if !expect(p, A_LBRACE) {
-        return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
+        return ast.NOTHING
     }
-    let mi: u32 = pattern.pat_match_add(mn(p), subj)
+    // The arms are collected first and entered into the registry in one go:
+    // a `match` inside an arm would otherwise cut into the arm list.
+    var apats: Vec[u32] = vec_new[u32]()
+    var ablocks: Vec[u32] = vec_new[u32]()
     while true {
         while eat(p, A_COMMA) || eat(p, A_SEMI) {}
         if actual(p, A_RBRACE) || at_end(p) {
@@ -7609,22 +7685,27 @@ fn match_stmt(p: *mut Parser) -> u32 {
         }
         next_bump(p)
         next_bump(p)
-        if !actual(p, A_LBRACE) {
-            complain(p)
-            loc_off(p)
-            break
-        }
-        let body: u32 = block(p)
+        let body: u32 = arm_body(p, kind != pattern.MK_STMT)
         loc_off(p)
-        pattern.pat_arm_add(mn(p), mi, pat, body)
+        vec_push[u32](&apats, pat)
+        vec_push[u32](&ablocks, body)
         if (*p).pos == before {
             next_bump(p)
         }
     }
     expect(p, A_RBRACE)
-    if pattern.pat_m_alen(mn(p), mi) == 0 {
+    if vec_len[u32](&apats) == 0 {
         complain(p)
     }
+    let mi: u32 = pattern.pat_match_add(mn(p), subj)
+    var ai: usize = 0
+    while ai < vec_len[u32](&apats) {
+        pattern.pat_arm_add(mn(p), mi, vec_at[u32](&apats, ai), vec_at[u32](&ablocks, ai))
+        ai = ai + 1
+    }
+    vec_free[u32](&apats)
+    vec_free[u32](&ablocks)
+    pattern.pat_m_kind_set(mn(p), mi, kind)
     // The callee name carries the number: `__match#<mi>`.
     let it: *mut intern.Interner = lexer.lex_names(lx(p))
     rt.buf_clear(&(*p).scratch)
@@ -7635,7 +7716,7 @@ fn match_stmt(p: *mut Parser) -> u32 {
         rt.buf_len(&(*p).scratch)) as u32
     let e: u32 = ast.expr_new(par_tree(p), ast.E_CALL, name, 0, 0, 0)
     ast.expr_pos_set(par_tree(p), e, match_pos)
-    return ast.stmt_new(par_tree(p), ast.S_EXPR, e, 0, 0, 0)
+    return e
 }
 
 // Prescan: collect all `import` aliases so that `module.x` is recognised

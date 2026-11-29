@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/valueblock.fi -- BLOCKS THAT YIELD A VALUE.
+//
+// Twin of compiler/src/matchexpr.rs. A block `{ statements; value }` in an
+// `if` branch or a `match` arm is a registry entry of kind MK_BLOCK (an arm
+// `_ => { .. }` over a dummy subject); the last statement of the block is its
+// value. A trailing `if`/`else` statement or `match` statement becomes a
+// value as well.
+
+import rt
+import vec
+import intern
+import ast
+import pattern
+
+export { VbCtx, vb_new, vb_finish, vb_block_expr }
+
+struct VbCtx {
+    b: *mut ast.Tree,
+    m: *mut pattern.Pat,
+    it: *mut intern.Interner,
+    scratch: *mut rt.Buf,
+    bad: u32,
+}
+
+fn vb_new(b: *mut ast.Tree, m: *mut pattern.Pat, it: *mut intern.Interner, scratch: *mut rt.Buf) -> VbCtx {
+    return VbCtx { b: b, m: m, it: it, scratch: scratch, bad: 0 }
+}
+
+fn match_call(c: *mut VbCtx, mi: u32, pos: u64) -> u32 {
+    rt.buf_clear((*c).scratch)
+    var pfx: [u8; 8] = "__match#"
+    rt.buf_push_bytes((*c).scratch, (&pfx[0]) as u64, 8)
+    rt.buf_push_dec_u64((*c).scratch, mi as u64)
+    let name: u32 = intern.intern_number((*c).it, rt.buf_ptr((*c).scratch), rt.buf_len((*c).scratch)) as u32
+    let e: u32 = ast.expr_new((*c).b, ast.E_CALL, name, 0, 0, 0)
+    ast.expr_pos_set((*c).b, e, pos)
+    return e
+}
+
+fn block_call(c: *mut VbCtx, bi: u32, pos: u64) -> u32 {
+    let b: *mut ast.Tree = (*c).b
+    let m: *mut pattern.Pat = (*c).m
+    let subject: u32 = ast.expr_new(b, ast.E_INT, 0, 0, 0, 0)
+    ast.expr_pos_set(b, subject, pos)
+    let wild: u32 = pattern.pat_mu_add(m, pattern.MU_WILD, 0, 0, 0, 0, 0, 0)
+    pattern.pat_mu_pos_set(m, wild, pos)
+    let mi: u32 = pattern.pat_match_add(m, subject)
+    pattern.pat_arm_add(m, mi, wild, bi)
+    pattern.pat_m_kind_set(m, mi, pattern.MK_BLOCK)
+    return match_call(c, mi, pos)
+}
+
+fn promote_match(c: *mut VbCtx, e: u32) {
+    let b: *mut ast.Tree = (*c).b
+    if ast.e_kind(b, e) != ast.E_CALL {
+        return
+    }
+    if !pattern.pat_is_matchname((*c).it, ast.e_a(b, e)) {
+        return
+    }
+    let m: *mut pattern.Pat = (*c).m
+    let mi: u32 = pattern.pat_match_number((*c).it, ast.e_a(b, e))
+    if pattern.pat_m_kind(m, mi) != pattern.MK_STMT {
+        return
+    }
+    pattern.pat_m_kind_set(m, mi, pattern.MK_VALUE)
+    let aoff: u32 = pattern.pat_m_aoff(m, mi)
+    let alen: u32 = pattern.pat_m_alen(m, mi)
+    var k: u32 = 0
+    while k < alen {
+        vb_finish(c, pattern.pat_a_block(m, aoff + k))
+        k = k + 1
+    }
+}
+
+fn if_value(c: *mut VbCtx, st: u32) -> u32 {
+    let b: *mut ast.Tree = (*c).b
+    let pos: u64 = ast.stmt_pos(b, st)
+    let then_v: u32 = vb_block_expr(c, ast.s_b(b, st), pos)
+    let els: u32 = ast.s_c(b, st)
+    var else_v: u32 = ast.NOTHING
+    if ast.s_kind(b, els) == ast.S_BLOCK {
+        else_v = vb_block_expr(c, ast.s_a(b, els), pos)
+    } else if ast.s_kind(b, els) == ast.S_IF && ast.s_c(b, els) != ast.NOTHING {
+        else_v = if_value(c, els)
+    }
+    if else_v == ast.NOTHING {
+        return ast.NOTHING
+    }
+    let e: u32 = ast.expr_new(b, ast.E_IFEX, ast.s_a(b, st), then_v, else_v, 0)
+    ast.expr_pos_set(b, e, pos)
+    return e
+}
+
+fn vb_finish(c: *mut VbCtx, bi: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let n: u32 = ast.b_len(b, bi)
+    if n == 0 {
+        return
+    }
+    let at: u32 = ast.b_off(b, bi) + n - 1
+    let st: u32 = ast.slist_at(b, at)
+    let kind: u32 = ast.s_kind(b, st)
+    if kind == ast.S_EXPR {
+        promote_match(c, ast.s_a(b, st))
+        return
+    }
+    if kind != ast.S_IF || ast.s_c(b, st) == ast.NOTHING {
+        return
+    }
+    let e: u32 = if_value(c, st)
+    if e == ast.NOTHING {
+        (*c).bad = (*c).bad + 1
+        return
+    }
+    let fresh: u32 = ast.stmt_new(b, ast.S_EXPR, e, 0, 0, 0)
+    ast.stmt_pos_set(b, fresh, ast.stmt_pos(b, st))
+    vec_set[u32](&(*b).slist, at as usize, fresh)
+}
+
+fn vb_block_expr(c: *mut VbCtx, bi: u32, pos: u64) -> u32 {
+    vb_finish(c, bi)
+    let b: *mut ast.Tree = (*c).b
+    if ast.b_len(b, bi) == 1 {
+        let st: u32 = ast.slist_at(b, ast.b_off(b, bi))
+        if ast.s_kind(b, st) == ast.S_EXPR {
+            return ast.s_a(b, st)
+        }
+    }
+    return block_call(c, bi, pos)
+}

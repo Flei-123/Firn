@@ -1226,6 +1226,13 @@ fn address_inner(l: *mut Lower, e: u32) -> u32 {
                 return ctor_address(l, e, cc as u64)
             }
         }
+        let vmi: u32 = value_match(l, e)
+        if vmi != NONE {
+            let vt: u32 = sema.sema_ty(sm(l), e)
+            let vslot: u32 = alloca(l, q_size(l, vt), q_align(l, vt))
+            match_lower(l, vmi, vslot)
+            return vslot
+        }
         // HOOK enum (lower_match.rs): the constructor creates the value itself.
         if has_mu(l) && ast.e_number(b, e) == 0 {
             if pattern.pat_is_ctorname(names(l), ast.e_a(b, e)) {
@@ -1461,6 +1468,13 @@ fn write_after(l: *mut Lower, addr: u32, e: u32) {
     if a == ast.E_LAMBDA && is_aggregate(l, t) {
         closure_lower(l, e, addr)
         return
+    }
+    if a == ast.E_CALL && (is_aggregate(l, t) || types.ty_kind(tf(l), t) == types.K_VOID) {
+        let wmi: u32 = value_match(l, e)
+        if wmi != NONE {
+            match_lower(l, wmi, addr)
+            return
+        }
     }
     if a == ast.E_CALL && has_mu(l) && ast.e_number(b, e) == 0 {
         // HOOK enum (lower_match.rs): the constructor writes into the target directly.
@@ -1731,6 +1745,12 @@ fn value_inner(l: *mut Lower, e: u32) -> u32 {
         return load(l, ft, addr)
     }
     if a == ast.E_CALL {
+        let vmi: u32 = value_match(l, e)
+        if vmi != NONE {
+            let vslot: u32 = alloca(l, q_size(l, t), q_align(l, t))
+            match_lower(l, vmi, vslot)
+            return load(l, ft, vslot)
+        }
         // HOOK error unions (lower_errors.rs::hook_value): the SCALAR
         // result of `try`/`catch` (aggregates go through `address`).
         if has_fe(l) && ast.e_number(b, e) == 0 {
@@ -3807,7 +3827,7 @@ fn stmt(l: *mut Lower, i: u32) {
             // HOOK enum/match (lower_match.rs::lower_types_stmt).
             let nm: u32 = ast.e_a(b, e)
             if pattern.pat_is_matchname(names(l), nm) {
-                match_lower(l, pattern.pat_match_number(names(l), nm))
+                match_lower(l, pattern.pat_match_number(names(l), nm), NONE)
                 return
             }
             if pattern.pat_is_ctorname(names(l), nm) {
@@ -4086,6 +4106,52 @@ fn block(l: *mut Lower, bi: u32) {
     // so that the names of the block are still visible.
     defer_level_off(l)
     range_off(l)
+}
+
+// A block whose last expression is its value, written to `addr`.
+fn block_value(l: *mut Lower, bi: u32, addr: u32) {
+    let b: *mut ast.Tree = tree(l)
+    range_on(l)
+    defer_level_on(l)
+    let n: u32 = ast.b_len(b, bi)
+    var k: u32 = 0
+    while k < n {
+        let st: u32 = ast.slist_at(b, ast.b_off(b, bi) + k)
+        if k + 1 == n && ast.s_kind(b, st) == ast.S_EXPR {
+            apply_moves(l, st)
+            write_after(l, addr, ast.s_a(b, st))
+        } else {
+            stmt(l, st)
+        }
+        k = k + 1
+    }
+    defer_level_off(l)
+    range_off(l)
+}
+
+// The registry number when `e` is a `match` that yields a value (or a block
+// branch of an `if` expression), else NONE.
+fn value_match(l: *mut Lower, e: u32) -> u32 {
+    let b: *mut ast.Tree = tree(l)
+    if !has_mu(l) || ast.e_kind(b, e) != ast.E_CALL || ast.e_number(b, e) != 0 {
+        return NONE
+    }
+    if !pattern.pat_is_matchname(names(l), ast.e_a(b, e)) {
+        return NONE
+    }
+    let mi: u32 = pattern.pat_match_number(names(l), ast.e_a(b, e))
+    if pattern.pat_m_kind(mul(l), mi) == pattern.MK_STMT {
+        return NONE
+    }
+    return mi
+}
+
+fn arm_block(l: *mut Lower, bi: u32, target: u32) {
+    if target == NONE {
+        block(l, bi)
+        return
+    }
+    block_value(l, bi, target)
 }
 
 // ------------------------------------------- enum/match (lower_match.rs)
@@ -4456,11 +4522,15 @@ fn pattern_bind(l: *mut Lower, addr: u32, pat: u32, ty: u32, sj_ei: u32) {
 }
 
 // Lower the `match` with the number `mi` (lower_match in lower_match.rs).
-fn match_lower(l: *mut Lower, mi: u32) {
+fn match_lower(l: *mut Lower, mi: u32, target: u32) {
     let m: *mut pattern.Pat = mul(l)
     let b: *mut ast.Tree = tree(l)
     if mi as usize >= pattern.pat_match_count(m) {
         (*l).err = (*l).err + 1
+        return
+    }
+    if pattern.pat_m_kind(m, mi) == pattern.MK_BLOCK {
+        arm_block(l, pattern.pat_a_block(m, pattern.pat_m_aoff(m, mi)), target)
         return
     }
     let subj: u32 = pattern.pat_m_subj(m, mi)
@@ -4590,7 +4660,7 @@ fn match_lower(l: *mut Lower, mi: u32) {
         (*l).cur = vec_at[u32](&body, ai as usize)
         range_on(l)
         pattern_bind(l, base, pattern.pat_a_pat(m, aoff + ai), sty, sj_ei)
-        block(l, pattern.pat_a_block(m, aoff + ai))
+        arm_block(l, pattern.pat_a_block(m, aoff + ai), target)
         range_off(l)
         if !terminated(l) {
             term(l, fir.TERM_BR, join, 0, 0)

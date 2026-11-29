@@ -129,6 +129,7 @@ struct Sema {
     t_i32: u32,
     ret: u32, // return type of the current function
     ctor_hint: u32, // expected type of the call being checked (NONE = none)
+    mres: u32, // type of the `match` that was checked last (void for a statement)
     mu: u64, // registry of enumerations/pattern matches (0 = none)
     feh: u64, // registry of error sets/unions (0 = none)
     gc: u64, // registry of the gc classes (round 34; 0 = none)
@@ -189,7 +190,7 @@ fn sema_new(b: u64, it: u64) -> Sema {
         t_bool: 0, t_i64: 0, t_usize: 0, t_void: 0, t_error: 0, t_f64: 0,
         t_f32: 0,
         t_i32: 0,
-        ret: 0, ctor_hint: 4294967295, mu: 0, feh: 0, gc: 0, ifr: 0, mc_fname: vec_new[u32](), mc_si: vec_new[u32](),
+        ret: 0, ctor_hint: 4294967295, mres: 0, mu: 0, feh: 0, gc: 0, ifr: 0, mc_fname: vec_new[u32](), mc_si: vec_new[u32](),
         err: 0, addr_depth: 0, kernel: false,
         cl_name: vec_new[u32](), cl_tid: vec_new[u64](), cl_size: vec_new[u64](),
         cl_coff: vec_new[u32](), cl_clen: vec_new[u32](),
@@ -4822,8 +4823,9 @@ fn call(s: *mut Sema, e: u32) -> u32 {
     // function list.
     if has_mu(s) {
         if pattern.pat_is_matchname(names(s), name) {
-            match_check(s, pattern.pat_match_number(names(s), name), e)
-            return (*s).t_void
+            let mhint: u32 = (*s).ctor_hint
+            match_check(s, pattern.pat_match_number(names(s), name), e, mhint)
+            return (*s).mres
         }
         if pattern.pat_is_ctorname(names(s), name) {
             return ctor_check(s, name, e)
@@ -5587,6 +5589,12 @@ static EI_MM1035: [u8; 48] = "integer literal %i does not fit into the type %t"
 static EI_MM1036: [u8; 69] = "a truth value of type bool is expected here, found an integer literal"
 static EI_MM1037: [u8; 50] = "the type of the integer literal cannot be inferred"
 static EI_MM1038: [u8; 17] = "unknown name '%n'"
+static MX_ARMS: [u8; 70] = "the arms of the 'match' expression have different types: '%t' and '%t'"
+static MX_NOVAL_BLOCK: [u8; 57] = "a block that yields a value has to end with an expression"
+static MX_NOVAL_EXPR: [u8; 28] = "this expression has no value"
+const MX_ARMS_LEN: usize = 70
+const MX_NOVAL_BLOCK_LEN: usize = 57
+const MX_NOVAL_EXPR_LEN: usize = 28
 static EI_MM2001: [u8; 75] = "the two branches of the 'if' expression have different types: '%t' and '%t'"
 static EI_MM2002: [u8; 44] = "'syscall' does not exist in profile 'kernel'"
 static EI_MM2003: [u8; 72] = "'syscall' expects 1 to 7 arguments (number and up to 6 values), found %d"
@@ -5696,6 +5704,18 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
     // first as its wish, so an untyped literal adapts.
     if a == ast.E_IFEX {
         cond(s, ast.e_a(b, e))
+        let leaves_a: bool = value_leaves(s, ast.e_b(b, e))
+        let leaves_b: bool = value_leaves(s, ast.e_c(b, e))
+        if leaves_a || leaves_b {
+            var la: u32 = expr(s, ast.e_b(b, e), note)
+            la = fmt_operand(s, ast.e_b(b, e), la)
+            var lb: u32 = expr(s, ast.e_c(b, e), note)
+            lb = fmt_operand(s, ast.e_c(b, e), lb)
+            if leaves_a {
+                return lb
+            }
+            return la
+        }
         var at: u32 = expr(s, ast.e_b(b, e), note)
         at = fmt_operand(s, ast.e_b(b, e), at)
         var want: u32 = at
@@ -6167,9 +6187,87 @@ fn pattern_check(s: *mut Sema, pat: u32, ty: u32, sj_kind: u32, sj_ei: u32,
     }
 }
 
-// Check the `match` with the number `mi` (check_match in sema_match.rs).
-fn match_check(s: *mut Sema, mi: u32, me: u32) {
+
+// ----------------------------------------------------- blocks that yield a value
+//
+// Twin of sema_matchexpr.rs: the last statement of a match arm / `if` branch
+// block is its value; `return`, `break` and `continue` leave instead.
+
+// The expression that is the value of the block (NONE when the block ends in
+// something else).
+fn value_tail(s: *mut Sema, bi: u32) -> u32 {
+    let b: *mut ast.Tree = tree(s)
+    let n: u32 = ast.b_len(b, bi)
+    if n == 0 {
+        return NONE
+    }
+    let last: u32 = ast.slist_at(b, ast.b_off(b, bi) + n - 1)
+    if ast.s_kind(b, last) != ast.S_EXPR {
+        return NONE
+    }
+    return ast.s_a(b, last)
+}
+
+// The type of the value of the block; NONE when the block leaves.
+fn value_arm(s: *mut Sema, bi: u32, want: u32) -> u32 {
+    let b: *mut ast.Tree = tree(s)
+    let n: u32 = ast.b_len(b, bi)
+    if n == 0 {
+        say(s, ast.block_end(b, bi), 1, (&MX_NOVAL_BLOCK[0]) as u64, MX_NOVAL_BLOCK_LEN, 0, 0, 0, 0)
+        return (*s).t_error
+    }
+    var k: u32 = 0
+    while k + 1 < n {
+        stmt(s, ast.slist_at(b, ast.b_off(b, bi) + k))
+        k = k + 1
+    }
+    let last: u32 = ast.slist_at(b, ast.b_off(b, bi) + n - 1)
+    let kind: u32 = ast.s_kind(b, last)
+    if kind == ast.S_EXPR {
+        let e: u32 = ast.s_a(b, last)
+        var t: u32 = expr(s, e, want)
+        t = fmt_operand(s, e, t)
+        if !is_error(s, t) && types.ty_kind(table(s), t) == types.K_VOID {
+            say(s, ast.expr_pos(b, e), elen(s, e), (&MX_NOVAL_EXPR[0]) as u64, MX_NOVAL_EXPR_LEN, 0, 0, 0, 0)
+            return (*s).t_error
+        }
+        return t
+    }
+    stmt(s, last)
+    if kind == ast.S_RET || kind == ast.S_BREAK || kind == ast.S_CONT {
+        return NONE
+    }
+    say(s, ast.stmt_pos(b, last), 1, (&MX_NOVAL_BLOCK[0]) as u64, MX_NOVAL_BLOCK_LEN, 0, 0, 0, 0)
+    return (*s).t_error
+}
+
+// Is `e` a block branch that always leaves (`if c { return 1 } else { 2 }`)?
+fn value_leaves(s: *mut Sema, e: u32) -> bool {
+    let b: *mut ast.Tree = tree(s)
+    if ast.e_kind(b, e) != ast.E_CALL || !has_mu(s) {
+        return false
+    }
+    if !pattern.pat_is_matchname(names(s), ast.e_a(b, e)) {
+        return false
+    }
     let m: *mut pattern.Pat = mu(s)
+    let mi: u32 = pattern.pat_match_number(names(s), ast.e_a(b, e))
+    if pattern.pat_m_kind(m, mi) != pattern.MK_BLOCK {
+        return false
+    }
+    let bi: u32 = pattern.pat_a_block(m, pattern.pat_m_aoff(m, mi))
+    let n: u32 = ast.b_len(b, bi)
+    if n == 0 {
+        return false
+    }
+    let kind: u32 = ast.s_kind(b, ast.slist_at(b, ast.b_off(b, bi) + n - 1))
+    return kind == ast.S_RET || kind == ast.S_BREAK || kind == ast.S_CONT
+}
+
+// Check the `match` with the number `mi` (check_match in sema_match.rs).
+fn match_check(s: *mut Sema, mi: u32, me: u32, hint: u32) {
+    let m: *mut pattern.Pat = mu(s)
+    (*s).mres = (*s).t_void
     if mi as usize >= pattern.pat_match_count(m) {
         complain(s)
         return
@@ -6211,12 +6309,42 @@ fn match_check(s: *mut Sema, mi: u32, me: u32) {
     let aoff: u32 = pattern.pat_m_aoff(m, mi)
     let alen: u32 = pattern.pat_m_alen(m, mi)
     var ai: u32 = 0
+    let mkind: u32 = pattern.pat_m_kind(m, mi)
+    var arm_ty: u32 = NONE
+    var arm_failed: bool = false
     while ai < alen {
         range_on(s)
         pattern_check(s, pattern.pat_a_pat(m, aoff + ai), mty, sj_kind, sj_ei, true)
-        block(s, pattern.pat_a_block(m, aoff + ai), true)
+        if mkind == pattern.MK_STMT {
+            block(s, pattern.pat_a_block(m, aoff + ai), true)
+        } else {
+            var want: u32 = hint
+            if arm_ty != NONE {
+                want = arm_ty
+            }
+            let at: u32 = value_arm(s, pattern.pat_a_block(m, aoff + ai), want)
+            if at != NONE {
+                if is_error(s, at) {
+                    arm_failed = true
+                } else if arm_ty == NONE {
+                    arm_ty = at
+                } else if !types.compatible(table(s), arm_ty, at) {
+                    let tail: u32 = value_tail(s, pattern.pat_a_block(m, aoff + ai))
+                    say(s, ast.expr_pos(tree(s), tail), elen(s, tail), (&MX_ARMS[0]) as u64, MX_ARMS_LEN, arm_ty as u64, at as u64, 0, 0)
+                    arm_failed = true
+                }
+            }
+        }
         range_off(s)
         ai = ai + 1
+    }
+    (*s).mres = (*s).t_void
+    if mkind != pattern.MK_STMT {
+        if arm_failed {
+            (*s).mres = (*s).t_error
+        } else if arm_ty != NONE {
+            (*s).mres = arm_ty
+        }
     }
     // 2. Reachability: nothing may follow an arm that always matches.
     var has_catch: bool = false
