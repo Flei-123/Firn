@@ -67,6 +67,16 @@ const ZSTD_MAGIC: u32 = 0xFD2FB528
 const ZSTD_SKIP_LO: u32 = 0x184D2A50
 const ZSTD_SKIP_HI: u32 = 0x184D2A5F
 const SEQ_FAST_BITS: usize = 96
+const HUF_FAST_BITS: u64 = 57
+const LITS_BYTES: usize = ZSTD_BLOCK_MAX + 64
+const SEQ_TABLE_BYTES: usize = 4096
+const SEQ_CELLS_LL: usize = 0
+const SEQ_CELLS_OF: usize = 4096
+const SEQ_CELLS_ML: usize = 8192
+const SCRATCH_BYTES: usize = ZSTD_BLOCK_MAX + 64 + 12288
+const SEQ_KIND_LL: usize = 0
+const SEQ_KIND_OF: usize = 1
+const SEQ_KIND_ML: usize = 2
 const ZSTD_DICT_MAGIC: u32 = 0xEC30A437
 const ZSTD_BLOCK_MAX: usize = 131072
 const WMAX_DEFAULT: u64 = 134217728 // windowLog 27, libzstd's default cap
@@ -453,8 +463,7 @@ struct ZstdDec {
     bmax: usize,
     xxh: common.Xxh64,
     // entropy state that lives on from block to block
-    huf_sym: [u8; 2048],
-    huf_nb: [u8; 2048],
+    huf_e: [u16; 2048],
     huf_bits: u32,
     huf_ok: bool,
     ll: FseTab,
@@ -480,9 +489,9 @@ struct ZstdDec {
 fn dec_new(s: common.Source) -> ZstdDec {
     return ZstdDec { src: s, out: rt.buf_new(), drained: 0, state: 0, frames: 0, wsize: 0, fcs: 0,
         has_fcs: false, has_chk: false, fdict: 0, ftotal: 0, bmax: 0, xxh: common.xxh64_new(0),
-        huf_sym: [0; 2048], huf_nb: [0; 2048], huf_bits: 0, huf_ok: false,
+        huf_e: [0; 2048], huf_bits: 0, huf_ok: false,
         ll: fse_new(), of: fse_new(), ml: fse_new(), rep1: 1, rep2: 4, rep3: 8,
-        lits: rt.heap_alloc(ZSTD_BLOCK_MAX + 64), litp: 0, litn: 0, wmax: WMAX_DEFAULT, max: 0,
+        lits: rt.heap_alloc(SCRATCH_BYTES), litp: 0, litn: 0, wmax: WMAX_DEFAULT, max: 0,
         produced: 0, dict: 0, dictlen: 0, dict_id: 0, dict_content: 0, dict_clen: 0 }
 }
 
@@ -498,7 +507,7 @@ fn zstd_dec_close(d: *mut ZstdDec) {
     common.src_free(&(*d).src)
     rt.buf_free(&(*d).out)
     if (*d).lits != 0 {
-        rt.heap_free((*d).lits, ZSTD_BLOCK_MAX + 64)
+        rt.heap_free((*d).lits, SCRATCH_BYTES)
         (*d).lits = 0
     }
 }
@@ -656,8 +665,7 @@ fn huf_read_table(d: *mut ZstdDec, p: u64, n: usize) -> CompressError!usize {
             let nb: u8 = (maxbits + 1 - (wi as u32)) as u8
             var c: usize = 0
             while c < cells {
-                (*d).huf_sym[at + c] = i as u8
-                (*d).huf_nb[at + c] = nb
+                (*d).huf_e[at + c] = (i as u16) | ((nb as u16) << 8)
                 c = c + 1
             }
             start[wi] = start[wi] + (cells as u32)
@@ -669,25 +677,133 @@ fn huf_read_table(d: *mut ZstdDec, p: u64, n: usize) -> CompressError!usize {
     return used
 }
 
+// The symbols from..count of one Huffman stream, `pos` bits still unread; false
+// on any inconsistency, true when the stream ends exactly after `count`.
+fn huf_tail(d: *mut ZstdDec, p: u64, n: usize, dst: u64, from: usize, count: usize, pos: usize) -> bool {
+    unsafe {
+        var br: BitR = BitR { p: p, n: n, pos: pos, hi: 0, over: false }
+        let mb: usize = (*d).huf_bits as usize
+        var i: usize = from
+        while i < count {
+            let v: usize = br_peek(&br, mb) as usize
+            let e: u32 = (*d).huf_e[v] as u32
+            let nb: usize = (e >> 8) as usize
+            rt.st8(dst, i, (e & 255) as u8)
+            if nb > br.pos {
+                return false
+            }
+            br.pos = br.pos - nb
+            i = i + 1
+        }
+        return br.pos == 0
+    }
+}
+
 // One Huffman stream of `count` symbols; false on any inconsistency.
 fn huf_stream(d: *mut ZstdDec, p: u64, n: usize, dst: u64, count: usize) -> bool {
-    var br: BitR = BitR { p: 0, n: 0, pos: 0, hi: 0, over: false }
-    if !br_init(&br, p, n) {
-        return false
-    }
-    let mb: usize = (*d).huf_bits as usize
-    var i: usize = 0
-    while i < count {
-        let v: usize = br_peek(&br, mb) as usize
-        let nb: usize = (*d).huf_nb[v] as usize
-        rt.st8(dst, i, (*d).huf_sym[v])
-        if nb > br.pos {
+    unsafe {
+        var br: BitR = BitR { p: 0, n: 0, pos: 0, hi: 0, over: false }
+        if !br_init(&br, p, n) {
             return false
         }
-        br.pos = br.pos - nb
-        i = i + 1
+        return huf_tail(d, p, n, dst, 0, count, br.pos)
     }
-    return br.pos == 0
+}
+
+// Four symbols of each of the four streams per round, while every stream
+// still has a full 64-bit window below its read position; returns the number
+// of symbols done per stream and leaves the unread bit counts in the BitRs.
+#[no_inline]
+fn huf_fast4(d: *mut ZstdDec, b1: *mut BitR, b2: *mut BitR, b3: *mut BitR, b4: *mut BitR,
+    dst: u64, seg: usize, groups: usize) -> usize {
+    unsafe {
+        let tab: u64 = (&(*d).huf_e) as u64
+        let sh: u64 = 64 - ((*d).huf_bits as u64)
+        let p1: u64 = (*b1).p
+        let p2: u64 = (*b2).p
+        let p3: u64 = (*b3).p
+        let p4: u64 = (*b4).p
+        var q1: u64 = (*b1).pos as u64
+        var q2: u64 = (*b2).pos as u64
+        var q3: u64 = (*b3).pos as u64
+        var q4: u64 = (*b4).pos as u64
+        let o1: u64 = dst
+        let o2: u64 = dst + (seg as u64)
+        let o3: u64 = dst + ((2 * seg) as u64)
+        let o4: u64 = dst + ((3 * seg) as u64)
+        var k: usize = 0
+        var g: usize = 0
+        while g < groups && q1 >= HUF_FAST_BITS && q2 >= HUF_FAST_BITS && q3 >= HUF_FAST_BITS && q4 >= HUF_FAST_BITS {
+            let n1: u64 = (q1 + 7) >> 3
+            let n2: u64 = (q2 + 7) >> 3
+            let n3: u64 = (q3 + 7) >> 3
+            let n4: u64 = (q4 + 7) >> 3
+            var c1: u64 = common.ld64le(p1, (n1 - 8) as usize) << ((n1 << 3) - q1)
+            var c2: u64 = common.ld64le(p2, (n2 - 8) as usize) << ((n2 << 3) - q2)
+            var c3: u64 = common.ld64le(p3, (n3 - 8) as usize) << ((n3 << 3) - q3)
+            var c4: u64 = common.ld64le(p4, (n4 - 8) as usize) << ((n4 << 3) - q4)
+            var t1: u64 = 0
+            var t2: u64 = 0
+            var t3: u64 = 0
+            var t4: u64 = 0
+            var j: usize = 0
+            while j < 4 {
+                let e1: u32 = rt.ld16(tab, (c1 >> sh) as usize) as u32
+                let e2: u32 = rt.ld16(tab, (c2 >> sh) as usize) as u32
+                let e3: u32 = rt.ld16(tab, (c3 >> sh) as usize) as u32
+                let e4: u32 = rt.ld16(tab, (c4 >> sh) as usize) as u32
+                rt.st8(o1, k + j, (e1 & 255) as u8)
+                rt.st8(o2, k + j, (e2 & 255) as u8)
+                rt.st8(o3, k + j, (e3 & 255) as u8)
+                rt.st8(o4, k + j, (e4 & 255) as u8)
+                let m1: u64 = (e1 >> 8) as u64
+                let m2: u64 = (e2 >> 8) as u64
+                let m3: u64 = (e3 >> 8) as u64
+                let m4: u64 = (e4 >> 8) as u64
+                c1 = c1 << m1
+                c2 = c2 << m2
+                c3 = c3 << m3
+                c4 = c4 << m4
+                t1 = t1 + m1
+                t2 = t2 + m2
+                t3 = t3 + m3
+                t4 = t4 + m4
+                j = j + 1
+            }
+            q1 = q1 - t1
+            q2 = q2 - t2
+            q3 = q3 - t3
+            q4 = q4 - t4
+            k = k + 4
+            g = g + 1
+        }
+        (*b1).pos = q1 as usize
+        (*b2).pos = q2 as usize
+        (*b3).pos = q3 as usize
+        (*b4).pos = q4 as usize
+        return k
+    }
+}
+
+fn huf_four(d: *mut ZstdDec, base: u64, s1: usize, s2: usize, s3: usize, s4: usize, dst: u64, seg: usize,
+    last: usize) -> bool {
+    unsafe {
+        var b1: BitR = BitR { p: 0, n: 0, pos: 0, hi: 0, over: false }
+        var b2: BitR = BitR { p: 0, n: 0, pos: 0, hi: 0, over: false }
+        var b3: BitR = BitR { p: 0, n: 0, pos: 0, hi: 0, over: false }
+        var b4: BitR = BitR { p: 0, n: 0, pos: 0, hi: 0, over: false }
+        let q2: u64 = base + (s1 as u64)
+        let q3: u64 = q2 + (s2 as u64)
+        let q4: u64 = q3 + (s3 as u64)
+        if !br_init(&b1, base, s1) || !br_init(&b2, q2, s2) || !br_init(&b3, q3, s3) || !br_init(&b4, q4, s4) {
+            return false
+        }
+        let k: usize = huf_fast4(d, &b1, &b2, &b3, &b4, dst, seg, last / 4)
+        return huf_tail(d, base, s1, dst, k, seg, b1.pos)
+            && huf_tail(d, q2, s2, dst + (seg as u64), k, seg, b2.pos)
+            && huf_tail(d, q3, s3, dst + ((2 * seg) as u64), k, seg, b3.pos)
+            && huf_tail(d, q4, s4, dst + ((3 * seg) as u64), k, last, b4.pos)
+    }
 }
 
 // ====================================================================
@@ -816,16 +932,7 @@ fn read_literals(d: *mut ZstdDec, bp: u64, bn: usize) -> CompressError!usize {
             return CompressError::Data
         }
         let base: u64 = bp + (at + 6) as u64
-        if !huf_stream(d, base, s1, dst, seg) {
-            return CompressError::Data
-        }
-        if !huf_stream(d, base + s1 as u64, s2, dst + seg as u64, seg) {
-            return CompressError::Data
-        }
-        if !huf_stream(d, base + (s1 + s2) as u64, s3, dst + (2 * seg) as u64, seg) {
-            return CompressError::Data
-        }
-        if !huf_stream(d, base + (s1 + s2 + s3) as u64, s4, dst + (3 * seg) as u64, regen - 3 * seg) {
+        if !huf_four(d, base, s1, s2, s3, s4, dst, seg, regen - 3 * seg) {
             return CompressError::Data
         }
     }
@@ -899,269 +1006,295 @@ struct SeqState {
     pcur: u64,
 }
 
-#[no_inline]
-fn seq_read_slow(br: *mut BitR, st: *mut SeqState, ofc: usize, mlc: usize, llc: usize) {
-    (*br).pos = (*st).bpos
-    (*st).pov = ((1 as u64) << (ofc as u64)) + br_get(br, ofc)
-    (*st).pml = (ML_BASE[mlc] as usize) + (br_get(br, ML_BITS[mlc] as usize) as usize)
-    (*st).pll = (LL_BASE[llc] as usize) + (br_get(br, LL_BITS[llc] as usize) as usize)
-    (*st).bpos = (*br).pos
-    (*st).pend = true
+fn seq_cells_build(cells: u64, t: *mut FseTab, kind: usize) {
+    unsafe {
+        let size: usize = (1 as usize) << ((*t).log as usize)
+        var i: usize = 0
+        while i < size {
+            let sym: usize = (*t).sym[i] as usize
+            var extra: u64 = 0
+            var base: u64 = 0
+            if kind == SEQ_KIND_LL {
+                extra = LL_BITS[sym] as u64
+                base = LL_BASE[sym] as u64
+            } else if kind == SEQ_KIND_OF {
+                extra = sym as u64
+                base = (1 as u64) << (sym as u64)
+            } else {
+                extra = ML_BITS[sym] as u64
+                base = ML_BASE[sym] as u64
+            }
+            let cell: u64 = ((*t).base[i] as u64) | (((*t).nb[i] as u64) << 16) | (extra << 24) | (base << 32)
+            rt.st64(cells, i, cell)
+            i = i + 1
+        }
+    }
 }
 
 #[no_inline]
-fn seq_update_slow(d: *mut ZstdDec, br: *mut BitR, st: *mut SeqState) {
-    (*br).pos = (*st).bpos
-    (*st).ll = ((*d).ll.base[(*st).ll] as usize) + (br_get(br, (*d).ll.nb[(*st).ll] as usize) as usize)
-    (*st).ml = ((*d).ml.base[(*st).ml] as usize) + (br_get(br, (*d).ml.nb[(*st).ml] as usize) as usize)
-    (*st).of = ((*d).of.base[(*st).of] as usize) + (br_get(br, (*d).of.nb[(*st).of] as usize) as usize)
-    (*st).bpos = (*br).pos
+fn seq_read_slow(d: *mut ZstdDec, br: *mut BitR, st: *mut SeqState, nseq: usize) {
+    unsafe {
+        let ofc: usize = (*d).of.sym[(*st).of] as usize
+        let mlc: usize = (*d).ml.sym[(*st).ml] as usize
+        let llc: usize = (*d).ll.sym[(*st).ll] as usize
+        (*br).pos = (*st).bpos
+        (*st).pov = ((1 as u64) << (ofc as u64)) + br_get(br, ofc)
+        (*st).pml = (ML_BASE[mlc] as usize) + (br_get(br, ML_BITS[mlc] as usize) as usize)
+        (*st).pll = (LL_BASE[llc] as usize) + (br_get(br, LL_BITS[llc] as usize) as usize)
+        if (*st).i + 1 < nseq {
+            (*st).ll = ((*d).ll.base[(*st).ll] as usize) + (br_get(br, (*d).ll.nb[(*st).ll] as usize) as usize)
+            (*st).ml = ((*d).ml.base[(*st).ml] as usize) + (br_get(br, (*d).ml.nb[(*st).ml] as usize) as usize)
+            (*st).of = ((*d).of.base[(*st).of] as usize) + (br_get(br, (*d).of.nb[(*st).of] as usize) as usize)
+        }
+        (*st).bpos = (*br).pos
+        (*st).pend = true
+    }
 }
 
 #[no_inline]
 fn seq_copy_from_dict(d: *mut ZstdDec, dst: u64, st: *mut SeqState) -> bool {
-    let need: u64 = (*st).poff - (*st).pcur
-    let dictn: usize = (*d).dict_clen
-    if need > (dictn as u64) {
-        return false
+    unsafe {
+        let need: u64 = (*st).poff - (*st).pcur
+        let dictn: usize = (*d).dict_clen
+        if need > (dictn as u64) {
+            return false
+        }
+        let op: usize = (*st).op
+        let ml: usize = (*st).pml
+        let o: usize = (*st).poff as usize
+        var dp: usize = dictn - (need as usize)
+        var k: usize = 0
+        while k < ml && dp < dictn {
+            rt.st8(dst, op + k, rt.ld8((*d).dict_content, dp))
+            dp = dp + 1
+            k = k + 1
+        }
+        while k < ml {
+            rt.st8(dst, op + k, rt.ld8(dst, op + k - o))
+            k = k + 1
+        }
+        return true
     }
-    let op: usize = (*st).op
-    let ml: usize = (*st).pml
-    let o: usize = (*st).poff as usize
-    var dp: usize = dictn - (need as usize)
-    var k: usize = 0
-    while k < ml && dp < dictn {
-        rt.st8(dst, op + k, rt.ld8((*d).dict_content, dp))
-        dp = dp + 1
-        k = k + 1
-    }
-    while k < ml {
-        rt.st8(dst, op + k, rt.ld8(dst, op + k - o))
-        k = k + 1
-    }
-    return true
 }
 
 #[no_inline]
 fn seq_fast(d: *mut ZstdDec, dst: u64, blk0: usize, room: usize, nseq: usize, bp0: u64, bspan: usize,
     st: *mut SeqState) -> u32 {
-    let cur_base: u64 = (*d).ftotal -% (blk0 as u64) -% dst
-    let lits: u64 = (*d).litp
-    let litend: u64 = lits + ((*d).litn as u64)
-    let dend: u64 = dst + ((room + blk0) as u64)
-    let wsize: u64 = (*d).wsize
-    var left: usize = nseq - (*st).i
-    var dp: u64 = dst + ((*st).op as u64)
-    var lp: u64 = lits + ((*st).litpos as u64)
-    var bpos: usize = (*st).bpos
-    var lls: usize = (*st).ll
-    var ofs: usize = (*st).of
-    var mls: usize = (*st).ml
-    var rep1: u64 = (*st).rep1
-    var rep2: u64 = (*st).rep2
-    var rep3: u64 = (*st).rep3
-    var pending: bool = (*st).pend
-    (*st).pend = false
-    var status: u32 = SEQ_DONE
-    while left > 0 {
-        let llc: usize = (*d).ll.sym[lls] as usize
-        let ofc: usize = (*d).of.sym[ofs] as usize
-        let mlc: usize = (*d).ml.sym[mls] as usize
-        var fast: bool = (bpos -% SEQ_FAST_BITS) < bspan
-        var ov: u64 = 0
-        var ml: usize = 0
-        var ll: usize = 0
-        if pending {
-            ov = (*st).pov
-            ml = (*st).pml
-            ll = (*st).pll
-            pending = false
-            fast = (bpos -% SEQ_FAST_BITS) < bspan
-        } else if fast {
-            let mb: usize = ML_BITS[mlc] as usize
-            let lb: usize = LL_BITS[llc] as usize
-            let q0: usize = bpos - ofc
-            let q1: usize = q0 - mb
-            let q2: usize = q1 - lb
-            ov = ((1 as u64) << (ofc as u64)) + bits_at(bp0, q0, ofc)
-            ml = (ML_BASE[mlc] as usize) + (bits_at(bp0, q1, mb) as usize)
-            ll = (LL_BASE[llc] as usize) + (bits_at(bp0, q2, lb) as usize)
-            bpos = q2
-        } else {
-            status = SEQ_READ
-            break
-        }
-        var off: u64 = 0
-        if ov > 3 {
-            off = ov - 3
-            rep3 = rep2
-            rep2 = rep1
-            rep1 = off
-        } else {
-            var idx: u64 = ov
-            if ll == 0 {
-                idx = idx + 1
-            }
-            if idx == 1 {
-                off = rep1
-            } else if idx == 2 {
-                off = rep2
-                rep2 = rep1
-                rep1 = off
-            } else if idx == 3 {
-                off = rep3
-                rep3 = rep2
-                rep2 = rep1
-                rep1 = off
-            } else {
-                off = rep1 - 1
-                if off == 0 {
-                    status = SEQ_ERR_DATA
+    unsafe {
+        let cur_base: u64 = (*d).ftotal -% (blk0 as u64) -% dst
+        let lits: u64 = (*d).litp
+        let litend: u64 = lits + ((*d).litn as u64)
+        let dend: u64 = dst + ((room + blk0) as u64)
+        let wsize: u64 = (*d).wsize
+        let bp7: u64 = bp0 - 7
+        let llt: u64 = (*d).lits + (LITS_BYTES + SEQ_CELLS_LL) as u64
+        let oft: u64 = (*d).lits + (LITS_BYTES + SEQ_CELLS_OF) as u64
+        let mlt: u64 = (*d).lits + (LITS_BYTES + SEQ_CELLS_ML) as u64
+        var left: usize = nseq - (*st).i
+        var dp: u64 = dst + ((*st).op as u64)
+        var lp: u64 = lits + ((*st).litpos as u64)
+        var bpos: u64 = (*st).bpos as u64
+        var lls: u64 = (*st).ll as u64
+        var ofs: u64 = (*st).of as u64
+        var mls: u64 = (*st).ml as u64
+        var rep1: u64 = (*st).rep1
+        var rep2: u64 = (*st).rep2
+        var rep3: u64 = (*st).rep3
+        var pending: bool = (*st).pend
+        (*st).pend = false
+        var status: u32 = SEQ_DONE
+        while left > 0 {
+            var ov: u64 = 0
+            var ml: u64 = 0
+            var ll: u64 = 0
+            if pending {
+                ov = (*st).pov
+                ml = (*st).pml as u64
+                ll = (*st).pll as u64
+                pending = false
+            } else if (bpos -% (SEQ_FAST_BITS as u64)) < (bspan as u64) {
+                let lc: u64 = llt + (lls << 3)
+                let mc: u64 = mlt + (mls << 3)
+                let oc: u64 = oft + (ofs << 3)
+                let ob: u64 = rt.ld8(oc, 3) as u64
+                let mb: u64 = rt.ld8(mc, 3) as u64
+                let lb: u64 = rt.ld8(lc, 3) as u64
+                let tb: u64 = ob + mb + lb
+                if tb > 30 {
+                    status = SEQ_READ
                     break
                 }
+                let w: u64 = common.ld64le(bp7, (bpos >> 3) as usize)
+                var sh: u64 = 56 + (bpos & 7)
+                sh = sh - ob
+                ov = (common.ld32le(oc, 4) as u64) + ((w >> sh) & (LOW_MASK[ob as usize] as u64))
+                sh = sh - mb
+                ml = (common.ld32le(mc, 4) as u64) + ((w >> sh) & (LOW_MASK[mb as usize] as u64))
+                sh = sh - lb
+                ll = (common.ld32le(lc, 4) as u64) + ((w >> sh) & (LOW_MASK[lb as usize] as u64))
+                if left > 1 {
+                    let nl: u64 = rt.ld8(lc, 2) as u64
+                    let nm: u64 = rt.ld8(mc, 2) as u64
+                    let no: u64 = rt.ld8(oc, 2) as u64
+                    sh = sh - nl
+                    lls = (common.ld32le(lc, 0) as u64 & 0xFFFF) + ((w >> sh) & (LOW_MASK[nl as usize] as u64))
+                    sh = sh - nm
+                    mls = (common.ld32le(mc, 0) as u64 & 0xFFFF) + ((w >> sh) & (LOW_MASK[nm as usize] as u64))
+                    sh = sh - no
+                    ofs = (common.ld32le(oc, 0) as u64 & 0xFFFF) + ((w >> sh) & (LOW_MASK[no as usize] as u64))
+                }
+                bpos = ((bpos >> 3) << 3) + sh - 56
+            } else {
+                status = SEQ_READ
+                break
+            }
+            var off: u64 = 0
+            if ov > 3 {
+                off = ov - 3
                 rep3 = rep2
                 rep2 = rep1
                 rep1 = off
-            }
-        }
-        let rem: usize = (litend - lp) as usize
-        if ll > rem {
-            status = SEQ_ERR_DATA
-            break
-        }
-        if ll + ml > ((dend - dp) as usize) {
-            status = SEQ_ERR_ROOM
-            break
-        }
-        if ll <= 16 && rem >= 16 {
-            common.st64le(dp, 0, common.ld64le(lp, 0))
-            common.st64le(dp, 8, common.ld64le(lp, 8))
-        } else if rem >= ll + 8 {
-            var k: usize = 0
-            while k < ll {
-                common.st64le(dp, k, common.ld64le(lp, k))
-                k = k + 8
-            }
-        } else {
-            var k: usize = 0
-            while k < ll {
-                rt.st8(dp, k, rt.ld8(lp, k))
-                k = k + 1
-            }
-        }
-        lp = lp + (ll as u64)
-        dp = dp + (ll as u64)
-        let cur: u64 = cur_base +% dp
-        if off > wsize {
-            status = SEQ_ERR_DATA
-            break
-        }
-        if off > cur {
-            (*st).pml = ml
-            (*st).poff = off
-            (*st).pcur = cur
-            status = SEQ_DICT
-            break
-        }
-        let src: u64 = dp - off
-        if off >= 8 {
-            var k: usize = 0
-            while k < ml {
-                common.st64le(dp, k, common.ld64le(src, k))
-                k = k + 8
-            }
-        } else {
-            var k: usize = 0
-            while k < ml {
-                rt.st8(dp, k, rt.ld8(src, k))
-                k = k + 1
-            }
-        }
-        dp = dp + (ml as u64)
-        left = left - 1
-        if left > 0 {
-            if fast {
-                let n0: usize = (*d).ll.nb[lls] as usize
-                let n1: usize = (*d).ml.nb[mls] as usize
-                let n2: usize = (*d).of.nb[ofs] as usize
-                let q0: usize = bpos - n0
-                let q1: usize = q0 - n1
-                let q2: usize = q1 - n2
-                lls = ((*d).ll.base[lls] as usize) + (bits_at(bp0, q0, n0) as usize)
-                mls = ((*d).ml.base[mls] as usize) + (bits_at(bp0, q1, n1) as usize)
-                ofs = ((*d).of.base[ofs] as usize) + (bits_at(bp0, q2, n2) as usize)
-                bpos = q2
             } else {
-                status = SEQ_UPDATE
+                var idx: u64 = ov
+                if ll == 0 {
+                    idx = idx + 1
+                }
+                if idx == 1 {
+                    off = rep1
+                } else if idx == 2 {
+                    off = rep2
+                    rep2 = rep1
+                    rep1 = off
+                } else if idx == 3 {
+                    off = rep3
+                    rep3 = rep2
+                    rep2 = rep1
+                    rep1 = off
+                } else {
+                    off = rep1 - 1
+                    if off == 0 {
+                        status = SEQ_ERR_DATA
+                        break
+                    }
+                    rep3 = rep2
+                    rep2 = rep1
+                    rep1 = off
+                }
+            }
+            let rem: u64 = litend - lp
+            if ll > rem {
+                status = SEQ_ERR_DATA
                 break
             }
+            if ll + ml > (dend - dp) {
+                status = SEQ_ERR_ROOM
+                break
+            }
+            if ll <= 16 && rem >= 16 {
+                common.st64le(dp, 0, common.ld64le(lp, 0))
+                common.st64le(dp, 8, common.ld64le(lp, 8))
+            } else if rem >= ll + 8 {
+                var k: u64 = 0
+                while k < ll {
+                    common.st64le(dp, k as usize, common.ld64le(lp, k as usize))
+                    k = k + 8
+                }
+            } else {
+                var k: u64 = 0
+                while k < ll {
+                    rt.st8(dp, k as usize, rt.ld8(lp, k as usize))
+                    k = k + 1
+                }
+            }
+            lp = lp + ll
+            dp = dp + ll
+            let cur: u64 = cur_base +% dp
+            if off > wsize {
+                status = SEQ_ERR_DATA
+                break
+            }
+            if off > cur {
+                (*st).pml = ml as usize
+                (*st).poff = off
+                (*st).pcur = cur
+                status = SEQ_DICT
+                break
+            }
+            let src: u64 = dp - off
+            if off >= 8 {
+                common.st64le(dp, 0, common.ld64le(src, 0))
+                common.st64le(dp, 8, common.ld64le(src, 8))
+                var k: u64 = 16
+                while k < ml {
+                    common.st64le(dp, k as usize, common.ld64le(src, k as usize))
+                    k = k + 8
+                }
+            } else {
+                var k: u64 = 0
+                while k < ml {
+                    rt.st8(dp, k as usize, rt.ld8(src, k as usize))
+                    k = k + 1
+                }
+            }
+            dp = dp + ml
+            left = left - 1
         }
+        (*st).i = nseq - left
+        (*st).op = (dp - dst) as usize
+        (*st).litpos = (lp - lits) as usize
+        (*st).bpos = bpos as usize
+        (*st).ll = lls as usize
+        (*st).of = ofs as usize
+        (*st).ml = mls as usize
+        (*st).rep1 = rep1
+        (*st).rep2 = rep2
+        (*st).rep3 = rep3
+        return status
     }
-    (*st).i = nseq - left
-    (*st).op = (dp - dst) as usize
-    (*st).litpos = (lp - lits) as usize
-    (*st).bpos = bpos
-    (*st).ll = lls
-    (*st).of = ofs
-    (*st).ml = mls
-    (*st).rep1 = rep1
-    (*st).rep2 = rep2
-    (*st).rep3 = rep3
-    return status
 }
 
 fn run_sequences(d: *mut ZstdDec, dst: u64, blk0: usize, room: usize, limited: bool, nseq: usize,
     br: *mut BitR, st: *mut SeqState) -> CompressError!bool {
-    var bspan: usize = 0
-    if (*br).hi > SEQ_FAST_BITS {
-        bspan = (*br).hi - SEQ_FAST_BITS
-    }
-    while true {
-        let status: u32 = seq_fast(d, dst, blk0, room, nseq, (*br).p, bspan, st)
-        if status == SEQ_DONE {
-            break
+    unsafe {
+        var bspan: usize = 0
+        if (*br).hi > SEQ_FAST_BITS {
+            bspan = (*br).hi - SEQ_FAST_BITS
         }
-        if status == SEQ_ERR_ROOM {
-            if limited && room < (*d).bmax {
-                return CompressError::TooLarge
+        while true {
+            let status: u32 = seq_fast(d, dst, blk0, room, nseq, (*br).p, bspan, st)
+            if status == SEQ_DONE {
+                break
             }
-            return CompressError::Data
-        }
-        if status == SEQ_ERR_DATA {
-            return CompressError::Data
-        }
-        if status == SEQ_READ {
-            seq_read_slow(br, st, (*d).of.sym[(*st).of] as usize, (*d).ml.sym[(*st).ml] as usize,
-                (*d).ll.sym[(*st).ll] as usize)
-            if (*br).over {
+            if status == SEQ_ERR_ROOM {
+                if limited && room < (*d).bmax {
+                    return CompressError::TooLarge
+                }
                 return CompressError::Data
             }
-        } else if status == SEQ_UPDATE {
-            seq_update_slow(d, br, st)
-            if (*br).over {
+            if status == SEQ_ERR_DATA {
                 return CompressError::Data
             }
-        } else {
-            if !seq_copy_from_dict(d, dst, st) {
-                return CompressError::Data
-            }
-            (*st).op = (*st).op + (*st).pml
-            (*st).i = (*st).i + 1
-            if (*st).i < nseq {
-                seq_update_slow(d, br, st)
+            if status == SEQ_READ {
+                seq_read_slow(d, br, st, nseq)
                 if (*br).over {
                     return CompressError::Data
                 }
+            } else {
+                if !seq_copy_from_dict(d, dst, st) {
+                    return CompressError::Data
+                }
+                (*st).op = (*st).op + (*st).pml
+                (*st).i = (*st).i + 1
             }
         }
+        if (*st).bpos != 0 {
+            return CompressError::Data
+        }
+        (*d).rep1 = (*st).rep1
+        (*d).rep2 = (*st).rep2
+        (*d).rep3 = (*st).rep3
+        return true
     }
-    if (*st).bpos != 0 {
-        return CompressError::Data
-    }
-    (*d).rep1 = (*st).rep1
-    (*d).rep2 = (*st).rep2
-    (*d).rep3 = (*st).rep3
-    return true
 }
 
 // Decodes a compressed block of `bn` octets at `bp` and appends its output
@@ -1235,6 +1368,10 @@ fn block_compressed(d: *mut ZstdDec, out: *mut rt.Buf, bp: u64, bn: usize, room:
     if br.over {
         return CompressError::Data
     }
+    let cells: u64 = (*d).lits + (LITS_BYTES as u64)
+    seq_cells_build(cells + (SEQ_CELLS_LL as u64), &(*d).ll, SEQ_KIND_LL)
+    seq_cells_build(cells + (SEQ_CELLS_OF as u64), &(*d).of, SEQ_KIND_OF)
+    seq_cells_build(cells + (SEQ_CELLS_ML as u64), &(*d).ml, SEQ_KIND_ML)
     var st: SeqState = SeqState { i: 0, op: blk0, litpos: 0, bpos: br.pos, ll: lls0, of: ofs0, ml: mls0,
         rep1: (*d).rep1, rep2: (*d).rep2, rep3: (*d).rep3, pend: false, pov: 0, pml: 0, pll: 0, poff: 0, pcur: 0 }
     try run_sequences(d, dst, blk0, room, limited, nseq, &br, &st)
