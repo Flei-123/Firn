@@ -25,6 +25,10 @@ const D_INF_BITS: u64 = 0x7FF0000000000000
 const D_SIGN_BIT: u64 = 0x8000000000000000
 const D_TWO52: u64 = 4503599627370496
 const D_TWO53: u64 = 9007199254740992
+const EL_Q_MIN: i64 = -342
+const EL_Q_MAX: i64 = 308
+const EL_AMBIGUOUS_MASK: u64 = 255
+//#include lib/num/strtod_table.fi
 const D_MAXDIG: usize = 780 // significant digits, a sticky bit after them
 const STRTOD_WS_BYTES: usize = 6 * 512 * 4
 
@@ -40,11 +44,31 @@ fn strtod_digit(c: u8) -> bool {
 fn u64_bitlen(v: u64) -> usize {
     var x: u64 = v
     var n: usize = 0
-    while x != 0 {
+    if x >= 4294967296 {
+        x = x >> 32
+        n = 32
+    }
+    if x >= 65536 {
+        x = x >> 16
+        n = n + 16
+    }
+    if x >= 256 {
+        x = x >> 8
+        n = n + 8
+    }
+    if x >= 16 {
+        x = x >> 4
+        n = n + 4
+    }
+    if x >= 4 {
+        x = x >> 2
+        n = n + 2
+    }
+    if x >= 2 {
         x = x >> 1
         n = n + 1
     }
-    return n
+    return n + x as usize
 }
 
 // The quotient of 2^s * num0 / den0; the remainder stays in `numw`, the
@@ -317,6 +341,57 @@ fn strtod_pack(hi: u64, lo: u64, e2in: i64, sticky: bool, odd: bool, ok: *mut bo
     }
 }
 
+// Eisel-Lemire (D. Lemire, "Number parsing at a gigabyte per second", 2021):
+// w * 10^q10 with one 64 x 128 bit product against the table of powers of
+// five. Round to nearest only; `ok` stays false when the result is not a
+// normal double or the product cannot decide -- the exact path answers then.
+fn strtod_lemire(w0: u64, q10: i64, ok: *mut bool) -> u64 {
+    unsafe {
+        *ok = false
+        if w0 == 0 || q10 < EL_Q_MIN || q10 > EL_Q_MAX {
+            return 0
+        }
+        let lz: usize = 64 - u64_bitlen(w0)
+        let w: u64 = w0 << lz
+        let at: usize = ((q10 - EL_Q_MIN) * 2) as usize
+        var hi: u64 = 0
+        var lo: u64 = mul64(w, EL_T[at], &hi)
+        if (hi & EL_AMBIGUOUS_MASK) == EL_AMBIGUOUS_MASK {
+            var shi: u64 = 0
+            let slo: u64 = mul64(w, EL_T[at + 1], &shi)
+            lo = lo +% shi
+            if shi > lo {
+                hi = hi + 1
+            }
+            if lo == 18446744073709551615 && (hi & EL_AMBIGUOUS_MASK) == EL_AMBIGUOUS_MASK && slo +% w < slo {
+                return 0
+            }
+        }
+        let top: usize = (hi >> 63) as usize
+        let drop: usize = top + 9
+        var mant: u64 = hi >> drop
+        var e2: i64 = ((217706 * q10) >> 16) + 63 + top as i64 - lz as i64 + 1023
+        if e2 <= 0 || e2 >= 2047 {
+            return 0
+        }
+        if lo <= 1 && q10 >= -4 && q10 <= 23 && (mant & 3) == 1 {
+            if (mant << drop) == hi {
+                mant = mant & 18446744073709551614
+            }
+        }
+        mant = (mant + (mant & 1)) >> 1
+        if mant >= D_TWO53 {
+            mant = D_TWO52
+            e2 = e2 + 1
+            if e2 >= 2047 {
+                return 0
+            }
+        }
+        *ok = true
+        return ((e2 as u64) << 52) | (mant & (D_TWO52 - 1))
+    }
+}
+
 // w * 10^q10 as a bit pattern, without the sign. `ok` stays false when this
 // way does not apply.
 fn strtod_fast(w: u64, q10: i64, odd: bool, ok: *mut bool) -> u64 {
@@ -324,6 +399,12 @@ fn strtod_fast(w: u64, q10: i64, odd: bool, ok: *mut bool) -> u64 {
         *ok = false
         if w == 0 {
             return 0
+        }
+        if !odd {
+            let near: u64 = strtod_lemire(w, q10, ok)
+            if *ok {
+                return near
+            }
         }
         if q10 > 27 || q10 < -27 {
             return 0
