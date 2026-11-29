@@ -23,7 +23,7 @@ def entry_line(plat, dest, file):
     return f'    "{plat}": ' + json.dumps(body)
 
 
-def write(dest, channel, version, min_version, commit, entries):
+def write(dest, channel, version, min_version, commit, subject, entries):
     lines = [entry_line(e.split("=", 1)[0], dest, e.split("=", 1)[1]) for e in entries]
     head = {
         "format": 1,
@@ -32,6 +32,7 @@ def write(dest, channel, version, min_version, commit, entries):
         "min_version": min_version,
         "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "commit": commit,
+        "subject": subject,
     }
     text = json.dumps(head, indent=2)[:-2] + ',\n  "platforms": {\n' + ",\n".join(lines) + "\n  }\n}\n"
     json.loads(text)
@@ -46,6 +47,6 @@ if __name__ == "__main__":
     if sys.argv[1] == "check-newer":
         check_newer(sys.argv[2], sys.argv[3])
     elif sys.argv[1] == "write":
-        write(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7:])
+        write(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8:])
     else:
         sys.exit("usage: manifest.py check-newer|write ...")

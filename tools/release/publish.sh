@@ -88,5 +88,5 @@ for plat in "${!EXTRA_FIRNC[@]}"; do
     ext=""; [[ $plat == windows-* ]] && ext=.exe
     pack "$plat" "${EXTRA_FIRNC[$plat]}" "$ext" ""
 done
-python3 -I "$ROOT/tools/release/manifest.py" write "$DEST" "$CHANNEL" "$VERSION" "$MIN_VERSION" "$COMMIT" "${ENTRIES[@]}"
+python3 -I "$ROOT/tools/release/manifest.py" write "$DEST" "$CHANNEL" "$VERSION" "$MIN_VERSION" "$COMMIT" "$(git log -1 --format=%s "$COMMIT" | cut -c1-200)" "${ENTRIES[@]}"
 echo "published $BRAND_CLI $VERSION to $DEST"

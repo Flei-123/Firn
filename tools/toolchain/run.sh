@@ -43,6 +43,8 @@ expect "firn doctor" env PATH="$FIRN_HOME/bin:$PATH" "$F" doctor
 
 expect "publish 0.1.2" publish 0.1.2
 expect "firn upgrade -> 0.1.2" "$F" upgrade; has "upgrade message" "now using firn 0.1.2"
+has "upgrade shows the change" "0.1.1 → 0.1.2"
+has "upgrade shows what is new" "What's new: "
 [ "$(current)" = 0.1.2 ] && ok "current -> 0.1.2" || bad "current -> 0.1.2"
 expect "firn list" "$F" list; has "list shows old version" "  0.1.1"; has "list marks current" "\* 0.1.2"
 expect "upgrade again is a no-op" "$F" upgrade; has "up to date" "is up to date"
@@ -87,7 +89,9 @@ expect "firn use 0.1.1" "$F" use 0.1.1; [ "$(current)" = 0.1.1 ] && ok "use swit
 expect "firn use 0.1.5" "$F" use 0.1.5
 
 expect "publish 0.1.6 with floor 0.1.6" publish 0.1.6 "$FIRNC" "--min-version 0.1.6"
-expect "upgrade -> 0.1.6 raises the floor" "$F" upgrade
+expect "update (alias) -> 0.1.6 raises the floor" "$F" update; has "update shows the change" "0.1.5 → 0.1.6"
+expect "update when current is a no-op" "$F" update; has "update up to date" "is up to date"
+expect "help names update" "$F" help; has "usage lists update" "upgrade | update"
 grep -qx 'floor=0.1.6' "$FIRN_HOME/config" && ok "floor stored" || bad "floor stored"
 cp "$PUB/stable/manifest-0.1.2.json" "$PUB/stable/manifest.json"
 expect_fail "replayed old manifest below floor refused" "$F" install; has "floor refusal" "older than the trusted floor"

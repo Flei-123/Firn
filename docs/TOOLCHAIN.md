@@ -1,4 +1,4 @@
-# Firn toolchain: install once, `firn upgrade` forever
+# Firn toolchain: install once, `firn update` forever
 
 ## Layout
 ```
@@ -16,8 +16,8 @@ The object cache key already hashes the compiler binary (`compiler/src/buildcach
 | command | does |
 |---|---|
 | `firn install [VER] [--channel C] [--force]` | download, verify, selftest, install; switches when it is the first or the latest |
-| `firn upgrade` | newest of the channel; no-op when pinned; lists projects whose pin is older |
-| `firn upgrade --pin VER` / `--unpin` | hold / release a version |
+| `firn update` (alias `firn upgrade`) | newest of the channel; prints `OLD → NEW` and the `What's new:` line (commit subject from the manifest); no-op when pinned; lists projects whose pin is older |
+| `firn update --pin VER` / `--unpin` | hold / release a version |
 | `firn list`, `firn use VER`, `firn version`, `firn doctor` | inspect / switch / check (PATH, shims, selftest) |
 | `firn prune [--keep N] [--dry-run] [--repos FILE]` | delete installed versions except `current`, the N newest (default 3), the config pin and every version named by a `firn.toolchain` in the working directory, in `~/.firn/projects` or in a registry file (default `tools/pin/repos.txt` of the working directory) |
 | `firn channel URL [NAME]` | channel address (`file://`, `http://`, `https://`) |
@@ -25,6 +25,15 @@ The object cache key already hashes the compiler binary (`compiler/src/buildcach
 
 Toolchain choice: `FIRN_TOOLCHAIN=VER` > nearest `firn.toolchain` upwards from the cwd (`firn 0.1.5123` exact, `firn >=0.1.5000` range, highest installed match, current preferred) > `current`.
 `firn.toolchain` is a separate file (like `rust-toolchain`), not a `firn.package` key: both compilers' manifest parsers stay untouched and old compilers keep reading new manifests.
+
+## Updating
+Like `pip install -U`: `firn update` (same as `firn upgrade`) asks the channel in `~/.firn/config` (`url=`, `channel=`) for its newest release and installs it next to the old ones (`versions/<X.Y.Z>`, atomic, selftest, rollback). Output: `0.1.5152 → 0.1.5268`, `What's new: <subject>`.
+- Channels: `nightly` (every publish, default on the server), `stable` (needs a green gate stamp). Switch: `firn channel URL [NAME]`, or per call `firn update --channel stable`.
+- Pinning: `firn update --pin 0.1.5152` installs and holds that version (later `firn update` only prints the pin); `firn update --unpin` releases it. Per project: `firn.toolchain` (`firn 0.1.5152` or `firn >=0.1.5000`).
+- `--force` reinstalls / allows going below the floor; `firn prune --keep 3 --dry-run` shows which old versions would go.
+- A client older than the alias only knows `firn upgrade`; use that once to get the new client.
+- Server release: `bash tools/release/publish.sh --channel nightly` from a clean checkout of main (builds `firnc` with `heavy`, version `0.1.<commit count>`, refuses a version that is not newer, writes `manifest.json` last). Without a publish nobody gets news: `firn update` only sees what was published.
+- Windows: `firn update` works against `http(s)://` channels; the server channel is `file://`, so a Windows client needs the channel served over HTTPS (open, r-item) and a Windows archive (`--firnc-for windows-x86_64=BIN`).
 
 ## Upgrade, atomic
 manifest -> size + SHA-256 of the archive -> unpack into `versions/.stage-VER` -> selftest (compile + run hello with the staged firnc, FIRNLIB unset) -> rename to `versions/VER` + `.ready` -> `current` switched by symlink+rename -> selftest through `current`, on failure switch back. Any failure removes the stage; `current` is untouched.
