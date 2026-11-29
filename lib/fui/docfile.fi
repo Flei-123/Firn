@@ -43,16 +43,18 @@ fn init(app: str) -> bool {
 }
 
 fn reset() {
-    var i: usize = 0
-    while i < SLOTS {
-        D_MARKED[i] = false
-        D_HASH[i] = 0 as u64
-        if D_NAME[i] != 0 as u64 {
-            rt.buf_clear(D_NAME[i] as *mut rt.Buf)
+    unsafe {
+        var i: usize = 0
+        while i < SLOTS {
+            D_MARKED[i] = false
+            D_HASH[i] = 0 as u64
+            if D_NAME[i] != 0 as u64 {
+                rt.buf_clear(D_NAME[i] as *mut rt.Buf)
+            }
+            i = i + 1
         }
-        i = i + 1
+        P_KIND = PENDING_NONE
     }
-    P_KIND = PENDING_NONE
 }
 
 fn lower_letter(cp: u32, mods: u32) -> u32 {
@@ -84,7 +86,9 @@ fn command_of(cp: u32, mods: u32) -> u32 {
 }
 
 fn text_hash(text: str) -> u64 {
-    return hash.fnv1a64(text.p as u64, text.n)
+    unsafe {
+        return hash.fnv1a64(text.p as u64, text.n)
+    }
 }
 
 fn valid(slot: usize) -> bool {
@@ -107,28 +111,34 @@ fn dirty(slot: usize, text: str) -> bool {
 }
 
 fn cell(slot: usize) -> *mut rt.Buf {
-    if D_NAME[slot] == 0 as u64 {
-        let b: *mut rt.Buf = rt.heap_alloc(CELL) as *mut rt.Buf
-        *b = rt.buf_new()
-        D_NAME[slot] = b as u64
+    unsafe {
+        if D_NAME[slot] == 0 as u64 {
+            let b: *mut rt.Buf = rt.heap_alloc(CELL) as *mut rt.Buf
+            *b = rt.buf_new()
+            D_NAME[slot] = b as u64
+        }
+        return D_NAME[slot] as *mut rt.Buf
     }
-    return D_NAME[slot] as *mut rt.Buf
 }
 
 fn name(slot: usize) -> str {
-    if !valid(slot) || D_NAME[slot] == 0 as u64 {
-        return ""
+    unsafe {
+        if !valid(slot) || D_NAME[slot] == 0 as u64 {
+            return ""
+        }
+        return rt.buf_str(D_NAME[slot] as *mut rt.Buf)
     }
-    return rt.buf_str(D_NAME[slot] as *mut rt.Buf)
 }
 
 fn set_name(slot: usize, file: str) {
-    if !valid(slot) {
-        return
+    unsafe {
+        if !valid(slot) {
+            return
+        }
+        let b: *mut rt.Buf = cell(slot)
+        rt.buf_clear(b)
+        rt.buf_push_bytes(b, file.p as u64, file.n)
     }
-    let b: *mut rt.Buf = cell(slot)
-    rt.buf_clear(b)
-    rt.buf_push_bytes(b, file.p as u64, file.n)
 }
 
 fn guard(slot: usize, text: str) -> bool {
@@ -152,21 +162,23 @@ fn request_open(slot: usize, text: str, title: str, filters: str) -> bool {
 }
 
 fn request_save(slot: usize, suggest: str, text: str, save_as: bool) -> bool {
-    if P_KIND != PENDING_NONE || !valid(slot) {
+    unsafe {
+        if P_KIND != PENDING_NONE || !valid(slot) {
+            return false
+        }
+        var target: str = name(slot)
+        if save_as || target.n == 0 {
+            target = suggest
+        }
+        P_KIND = PENDING_SAVE
+        P_SLOT = slot
+        P_HASH = text_hash(text)
+        if services.save_request(SAVE_TITLE, target, text.p as u64, text.n) {
+            return true
+        }
+        P_KIND = PENDING_NONE
         return false
     }
-    var target: str = name(slot)
-    if save_as || target.n == 0 {
-        target = suggest
-    }
-    P_KIND = PENDING_SAVE
-    P_SLOT = slot
-    P_HASH = text_hash(text)
-    if services.save_request(SAVE_TITLE, target, text.p as u64, text.n) {
-        return true
-    }
-    P_KIND = PENDING_NONE
-    return false
 }
 
 fn waiting() -> bool {
@@ -174,39 +186,45 @@ fn waiting() -> bool {
 }
 
 fn take_opened(ev: *mut services.SvcEvent, slot: *mut usize) -> u32 {
-    P_KIND = PENDING_NONE
-    if (*ev).status == 0 as u32 {
-        return ACT_FAILED
+    unsafe {
+        P_KIND = PENDING_NONE
+        if (*ev).status == 0 as u32 {
+            return ACT_FAILED
+        }
+        *slot = P_SLOT
+        set_name(P_SLOT, rt.buf_str(&(*ev).name))
+        return ACT_LOADED
     }
-    *slot = P_SLOT
-    set_name(P_SLOT, rt.buf_str(&(*ev).name))
-    return ACT_LOADED
 }
 
 fn take_saved(ev: *mut services.SvcEvent, slot: *mut usize) -> u32 {
-    let at: usize = P_SLOT
-    P_KIND = PENDING_NONE
-    if (*ev).status == 0 as u32 {
-        return ACT_FAILED
+    unsafe {
+        let at: usize = P_SLOT
+        P_KIND = PENDING_NONE
+        if (*ev).status == 0 as u32 {
+            return ACT_FAILED
+        }
+        set_name(at, rt.buf_str(&(*ev).name))
+        if valid(at) {
+            D_HASH[at] = P_HASH
+            D_MARKED[at] = true
+        }
+        *slot = at
+        return ACT_SAVED
     }
-    set_name(at, rt.buf_str(&(*ev).name))
-    if valid(at) {
-        D_HASH[at] = P_HASH
-        D_MARKED[at] = true
-    }
-    *slot = at
-    return ACT_SAVED
 }
 
 fn take(ev: *mut services.SvcEvent, slot: *mut usize) -> u32 {
-    if P_KIND == PENDING_NONE || !services.next(ev) {
+    unsafe {
+        if P_KIND == PENDING_NONE || !services.next(ev) {
+            return ACT_NONE
+        }
+        if (*ev).kind == services.EV_OPENED && P_KIND == PENDING_OPEN {
+            return take_opened(ev, slot)
+        }
+        if (*ev).kind == services.EV_SAVED && P_KIND == PENDING_SAVE {
+            return take_saved(ev, slot)
+        }
         return ACT_NONE
     }
-    if (*ev).kind == services.EV_OPENED && P_KIND == PENDING_OPEN {
-        return take_opened(ev, slot)
-    }
-    if (*ev).kind == services.EV_SAVED && P_KIND == PENDING_SAVE {
-        return take_saved(ev, slot)
-    }
-    return ACT_NONE
 }
