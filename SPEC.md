@@ -2010,7 +2010,7 @@ T1. ~~**`match` is a statement, not an expression.**~~ **`match` is an expressio
     wherever an expression stands (`let`, assignment, `return`, argument, operand). The arms are
     separated by `,` or a line break; an arm body is one expression or a block `{ statements; value }`.
     The value of a block is its last expression; a block that ends in `return`, `break` or `continue`
-    leaves instead (`let v = match o { Some(x) => x, None => return -1 }`). All arms have the same type,
+    leaves instead (`let n = match cmd { Cmd::Add(k) => k, Cmd::Stop => return -1 }`). All arms have the same type,
     an f-string arm becomes a `str`, exhaustiveness is checked as for the statement. The same block
     form is allowed in the branches of the `if` expression (`if c { let x = f(); x * 2 } else { 0 }`),
     and a trailing `if`/`else` or `match` inside such a block is its value. Moves follow the statement

@@ -67,9 +67,11 @@ There is no `c ? a : b`.
 
 ## `match` as an expression
 
-`match` produces a value too. Every arm is one expression or a block; all arms have the same type and the arms must cover every case.
+`match` produces a value too. Every arm is one expression or a block whose last line is the value; all arms have the same type and the arms must cover every case.
 
-```firn
+```firn run
+import std.io
+
 enum Shape { Dot, Sq(i32), Rect(i32, i32) }
 
 fn area(s: Shape) -> i32 {
@@ -83,11 +85,25 @@ fn area(s: Shape) -> i32 {
     }
 }
 
-let name = match n {
-    0 => "zero",
-    _ => f"n = {n}",
+fn label(n: i32) -> str {
+    return match n {
+        0 => "zero",
+        _ => f"n = {n}",
+    }
+}
+
+fn main() {
+    io.print_line(io.fmt_string(f"{area(Shape::Rect(3, 4))} {area(Shape::Sq(5))}"))
+    io.print_line(label(0))
+    io.print_line(label(7))
 }
 ```
 
-An arm may leave instead of yielding a value: `let v = match opt { Some(x) => x, None => return -1 }`.
+```output
+12 25
+zero
+n = 7
+```
+
+An arm may leave instead of yielding a value: `let n = match cmd { Cmd::Add(k) => k, Cmd::Stop => return -1 }`.
 A `match` at the start of a line is still the statement (SPEC 14.1.types T1).
