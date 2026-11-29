@@ -215,12 +215,32 @@ Measured on: AMD EPYC 7571 32-Core Processor, 20 CPUs, load average 31.1 19.4 16
 
 Reading it honestly: the decoders of gzip, LZ4 and bzip2 are within 1-3x of the C libraries (LZ4's
 word-move copies even beat the Python binding here), xz decodes at about half of liblzma's speed, Brotli at
-a third, **zstd at a fifth** (110 MB/s against 460-600); the encoders are 2-5x slower than the C ones except
+a third, **zstd at a fifth in the 2026-10-04 table** (110 MB/s against 460-600; the decoder was rewritten since, see the 2026-11-29 table below); the encoders are 2-5x slower than the C ones except
 at the highest levels (zstd-19 is 5x slower, xz-6 is as slow as liblzma's because it searches less) and
 their ratio is the one named in the notes above. Where the time goes in zstd: the Firn backend keeps
 the values of a big function in stack slots, and the sequence loop is big (`docs/BENCHMARKS.md`
-tells the same story for other code); making it smaller is on the roadmap. The gzip loop shows what
-that is worth: keeping the bit buffer in locals took 2.2x off its instruction count.
+tells the same story for other code). The gzip loop shows what that is worth: keeping the bit buffer
+in locals took 2.2x off its instruction count.
+
+### zstd decoder, 2026-11-29
+
+`zstd.fi` decodes a sequence from ONE 64-bit window instead of six unaligned loads, from FSE cells that
+carry next state, bit count, extra-bit count and base value in one 8-octet word (built per block),
+decodes the four Huffman streams of a literals section interleaved, copies a short match without a
+loop and reserves the output from the frame's content size. 24,000,000 octets of source code
+(`zstd -3`, 6.5 MB), whole buffer, `release-fast`, best of 12 in process, one pinned core, load average
+65-80 (noisy: the numbers are the yardstick against each other, `zstd -b3` ran in the same minutes):
+
+| | MB/s best | MB/s median | instructions, one decode (callgrind) |
+|---|---:|---:|---:|
+| before | 233 | 222 | 573 M |
+| after | 403 | 370 | 447 M |
+| libzstd 1.5.4 (`zstd -b3`, `zstd -d`) | 389-396 | | 395 M |
+
+The same files, instructions before -> after: 4 MB ELF at level 3 104.2 -> 79.3 M, at level 19 115.6 -> 91.9 M,
+2.27 MB of docs at level 3 69.1 -> 53.4 M, at level 1 68.0 -> 50.1 M. What is left in `seq_fast` is the
+register pressure of one loop that carries ten values and the code the x86 backend writes for a
+variable shift (a scratch move on each side); both are on the roadmap.
 
 
 ## Files
