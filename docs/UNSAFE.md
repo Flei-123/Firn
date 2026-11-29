@@ -50,4 +50,5 @@ A migrated module contains `unsafe fn`, which compilers without this feature (ol
 
 - Enforced by `firnc0` and `firnc1` (`--unsafe`, `--unsafe-scope`). The markers live in the syntax tree of `firnc1` (`S_BLOCK` flag, `fn_unsafe`); `firnc0` still keeps them in a span table in `unsafety.rs`.
 - Migrated: all of `lib/std/*.fi` and `lib/std/crypto/*.fi` that build on their own (list: `tools/safety/unsafe_migrated.txt`). `unsafe fn` is kept for `std/dict`, `std/jsonstr`, parts of `std/math` and `std/statx` (first round); the rest uses wrapped bodies.
-- Open: default mode `warn`, then `error`; other libraries (`lib/gc`, `lib/window`, `lib/compress`, `lib/async`, `lib/net`, ...).
+- Round 2 (29.11.2026): every other library directory was marked with `unsafe_mark.py` (wrapped bodies, API unchanged) except `lib/rt`, `lib/compress*`, `lib/std/json*` (S2/P1/P2 are rebuilding them) and the `//#include` fragments (`lib/num`, `lib/str`, parts of `lib/audio`, `lib/window`, `lib/dom`, `lib/mem/core_alloc.fi`), which do not build on their own. Asm differs from before only in panic line numbers and paths.
+- Open: remaining `lib/fui`, `lib/docview`, `lib/mc`, `lib/firnc1`, `lib/gc`, `lib/@*`, the fragments and the three held-back areas; then `tests/`, `examples/`, `bench/`, `tools/`, `bin/firnc1`; then the default `--unsafe=error` (opt out `--unsafe=off`).

@@ -253,59 +253,69 @@ fn a11y_new() -> A11y {
 // (A11Y_MAX slots); the kernel maps zero pages, so a small tree touches
 // little. A slot is blanked the first time it is reached.
 fn ax_ensure(ax: *mut A11y) {
-    if (*ax).a != 0 {
-        return
+    unsafe {
+        if (*ax).a != 0 {
+            return
+        }
+        var probe: [Ann; 2] = [ann_blank(); 2]
+        (*ax).asz = (&probe[1]) as u64 - (&probe[0]) as u64
+        let p: u64 = rt.heap_alloc(A11Y_MAX * 8 + A11Y_MAX * (*ax).asz as usize)
+        (*ax).ord = p
+        (*ax).a = p + (A11Y_MAX * 8) as u64
+        (*ax).ahi = 0
     }
-    var probe: [Ann; 2] = [ann_blank(); 2]
-    (*ax).asz = (&probe[1]) as u64 - (&probe[0]) as u64
-    let p: u64 = rt.heap_alloc(A11Y_MAX * 8 + A11Y_MAX * (*ax).asz as usize)
-    (*ax).ord = p
-    (*ax).a = p + (A11Y_MAX * 8) as u64
-    (*ax).ahi = 0
 }
 
 fn an_grow(ax: *mut A11y, k: usize) -> usize {
-    var j: usize = k
-    if j >= A11Y_MAX {
-        j = A11Y_MAX - 1
+    unsafe {
+        var j: usize = k
+        if j >= A11Y_MAX {
+            j = A11Y_MAX - 1
+        }
+        ax_ensure(ax)
+        while (*ax).ahi <= j {
+            *(((*ax).a + ((*ax).ahi as u64) * (*ax).asz) as *mut Ann) = ann_blank()
+            (*ax).ahi = (*ax).ahi + 1
+        }
+        return j
     }
-    ax_ensure(ax)
-    while (*ax).ahi <= j {
-        *(((*ax).a + ((*ax).ahi as u64) * (*ax).asz) as *mut Ann) = ann_blank()
-        (*ax).ahi = (*ax).ahi + 1
-    }
-    return j
 }
 
 // The pointer to the annotation of node `i`.
 fn an(ax: *mut A11y, i: usize) -> *mut Ann {
-    var k: usize = i
-    if k >= (*ax).ahi {
-        k = an_grow(ax, k)
+    unsafe {
+        var k: usize = i
+        if k >= (*ax).ahi {
+            k = an_grow(ax, k)
+        }
+        return ((ax as u64) +% ((*ax).a -% (ax as u64) +% (k as u64) * (*ax).asz)) as *mut Ann
     }
-    return ((ax as u64) +% ((*ax).a -% (ax as u64) +% (k as u64) * (*ax).asz)) as *mut Ann
 }
 
 fn a11y_reset(ax: *mut A11y) {
-    var i: usize = 0
-    while i < (*ax).ahi {
-        *an(ax, i) = ann_blank()
-        i = i + 1
+    unsafe {
+        var i: usize = 0
+        while i < (*ax).ahi {
+            *an(ax, i) = ann_blank()
+            i = i + 1
+        }
+        (*ax).nord = 0
     }
-    (*ax).nord = 0
 }
 
 // Give the blocks back; the A11y is empty and usable afterwards.
 fn a11y_free(ax: *mut A11y) {
-    if (*ax).a != 0 {
-        rt.heap_free((*ax).ord, A11Y_MAX * 8 + A11Y_MAX * (*ax).asz as usize)
+    unsafe {
+        if (*ax).a != 0 {
+            rt.heap_free((*ax).ord, A11Y_MAX * 8 + A11Y_MAX * (*ax).asz as usize)
+        }
+        (*ax).a = 0
+        (*ax).ord = 0
+        (*ax).ahi = 0
+        (*ax).nord = 0
+        announce.ring_free((*ax).q)
+        (*ax).q = 0
     }
-    (*ax).a = 0
-    (*ax).ord = 0
-    (*ax).ahi = 0
-    (*ax).nord = 0
-    announce.ring_free((*ax).q)
-    (*ax).q = 0
 }
 
 // Does the number of statements fit the number of nodes? See A11Y_MAX.
@@ -401,10 +411,12 @@ fn role_names_from_content(r: u32) -> bool {
 // is in fUi a text (N_TEXT), a link a button; only this statement says both.
 // ROLE_NONE takes the override back.
 fn a11y_set_role(ax: *mut A11y, i: usize, r: u32) {
-    if !slot_ok(i) || r >= ROLE_COUNT {
-        return
+    unsafe {
+        if !slot_ok(i) || r >= ROLE_COUNT {
+            return
+        }
+        (*an(ax, i)).role = r
     }
-    (*an(ax, i)).role = r
 }
 
 // THE ROLE OF A NODE, in this order:
@@ -424,32 +436,34 @@ fn a11y_set_role(ax: *mut A11y, i: usize, r: u32) {
 // The context applies ONLY to nodes without a role of their own: a button in
 // a list stays a button.
 fn a11y_role(sc: *mut scene.Scene, ax: *mut A11y, i: usize) -> u32 {
-    if i >= scene.scene_count(sc) {
-        return ROLE_NONE
-    }
-    if slot_ok(i) && (*an(ax, i)).role != ROLE_NONE {
-        return (*an(ax, i)).role
-    }
-    let own: u32 = own_role(sc, i)
-    if own != ROLE_TEXT && own != ROLE_GENERIC {
+    unsafe {
+        if i >= scene.scene_count(sc) {
+            return ROLE_NONE
+        }
+        if slot_ok(i) && (*an(ax, i)).role != ROLE_NONE {
+            return (*an(ax, i)).role
+        }
+        let own: u32 = own_role(sc, i)
+        if own != ROLE_TEXT && own != ROLE_GENERIC {
+            return own
+        }
+        let p: usize = scene.scene_parent(sc, i)
+        if p == scene.SCENE_NONE || p >= scene.scene_count(sc) {
+            return own
+        }
+        // What is asked is the FULL role of the parent, together with its
+        // context: so in a table a box becomes the row and
+        // the text in it the cell, without anyone writing "row". A
+        // chain without an end does not arise in doing so -- nothing follows from a cell
+        // any more, and every step goes up exactly one parent.
+        let pr: u32 = a11y_role(sc, ax, p)
+        if pr == ROLE_LIST { return ROLE_LISTITEM }
+        if pr == ROLE_TREE { return ROLE_TREEITEM }
+        if pr == ROLE_MENU { return ROLE_MENUITEM }
+        if pr == ROLE_TABLE { return ROLE_ROW }
+        if pr == ROLE_ROW { return ROLE_CELL }
         return own
     }
-    let p: usize = scene.scene_parent(sc, i)
-    if p == scene.SCENE_NONE || p >= scene.scene_count(sc) {
-        return own
-    }
-    // What is asked is the FULL role of the parent, together with its
-    // context: so in a table a box becomes the row and
-    // the text in it the cell, without anyone writing "row". A
-    // chain without an end does not arise in doing so -- nothing follows from a cell
-    // any more, and every step goes up exactly one parent.
-    let pr: u32 = a11y_role(sc, ax, p)
-    if pr == ROLE_LIST { return ROLE_LISTITEM }
-    if pr == ROLE_TREE { return ROLE_TREEITEM }
-    if pr == ROLE_MENU { return ROLE_MENUITEM }
-    if pr == ROLE_TABLE { return ROLE_ROW }
-    if pr == ROLE_ROW { return ROLE_CELL }
-    return own
 }
 
 // What the kind of a node is by itself.
@@ -534,10 +548,12 @@ fn out_new(p: u64, cap: usize) -> Out {
 }
 
 fn put(o: *mut Out, b: u8) {
-    if (*o).p != 0 && (*o).n < (*o).cap {
-        *(((*o).p + (*o).n as u64) as *mut u8) = b
+    unsafe {
+        if (*o).p != 0 && (*o).n < (*o).cap {
+            *(((*o).p + (*o).n as u64) as *mut u8) = b
+        }
+        (*o).n = (*o).n + 1
     }
-    (*o).n = (*o).n + 1
 }
 
 // A piece of a name, with the whitespace of the web: whitespace at the front is
@@ -545,35 +561,39 @@ fn put(o: *mut Out, b: u8) {
 // something readable follows -- thereby the whitespace at the
 // back drops out by itself.
 fn put_text(o: *mut Out, p: u64, n: usize) {
-    if p == 0 {
-        return
-    }
-    var k: usize = 0
-    while k < n {
-        let b: u8 = *((p + k as u64) as *mut u8)
-        if b <= 32 as u8 {
-            if (*o).n > (*o).start {
-                (*o).pend = 1 as u32
-            }
-        } else {
-            if (*o).pend != 0 as u32 {
-                put(o, 32 as u8)
-                (*o).pend = 0 as u32
-            }
-            if (*o).esc != 0 as u32 && (b == 34 as u8 || b == 92 as u8) {
-                put(o, 92 as u8)
-            }
-            put(o, b)
+    unsafe {
+        if p == 0 {
+            return
         }
-        k = k + 1
+        var k: usize = 0
+        while k < n {
+            let b: u8 = *((p + k as u64) as *mut u8)
+            if b <= 32 as u8 {
+                if (*o).n > (*o).start {
+                    (*o).pend = 1 as u32
+                }
+            } else {
+                if (*o).pend != 0 as u32 {
+                    put(o, 32 as u8)
+                    (*o).pend = 0 as u32
+                }
+                if (*o).esc != 0 as u32 && (b == 34 as u8 || b == 92 as u8) {
+                    put(o, 92 as u8)
+                }
+                put(o, b)
+            }
+            k = k + 1
+        }
     }
 }
 
 // Between two parts of a composite name stands a
 // space -- but only if something already stands there.
 fn put_gap(o: *mut Out) {
-    if (*o).n > (*o).start {
-        (*o).pend = 1 as u32
+    unsafe {
+        if (*o).n > (*o).start {
+            (*o).pend = 1 as u32
+        }
     }
 }
 
@@ -581,31 +601,37 @@ fn put_gap(o: *mut Out) {
 
 // The explicit name. The text stays with the caller.
 fn a11y_set_name(ax: *mut A11y, i: usize, p: u64, n: usize) {
-    if !slot_ok(i) {
-        return
+    unsafe {
+        if !slot_ok(i) {
+            return
+        }
+        (*an(ax, i)).np = p
+        (*an(ax, i)).nn = n
+        (*an(ax, i)).has_name = 1 as u32
     }
-    (*an(ax, i)).np = p
-    (*an(ax, i)).nn = n
-    (*an(ax, i)).has_name = 1 as u32
 }
 
 fn a11y_clear_name(ax: *mut A11y, i: usize) {
-    if !slot_ok(i) {
-        return
+    unsafe {
+        if !slot_ok(i) {
+            return
+        }
+        (*an(ax, i)).np = 0
+        (*an(ax, i)).nn = 0
+        (*an(ax, i)).has_name = 0 as u32
     }
-    (*an(ax, i)).np = 0
-    (*an(ax, i)).nn = 0
-    (*an(ax, i)).has_name = 0 as u32
 }
 
 // The connected label, via its ID (scene.node_set_id). The
 // id 0 means "none" in scene.fi and therefore takes the connection
 // back.
 fn a11y_set_labelled_by(ax: *mut A11y, i: usize, id: u32) {
-    if !slot_ok(i) {
-        return
+    unsafe {
+        if !slot_ok(i) {
+            return
+        }
+        (*an(ax, i)).lby = id
     }
-    (*an(ax, i)).lby = id
 }
 
 // Whether the text on the widget is the NAME. For the text field and the combo box
@@ -624,48 +650,50 @@ fn own_text_names(r: u32) -> bool {
 // and the output of the tree all call it.
 fn name_into(sc: *mut scene.Scene, ax: *mut A11y, i: usize,
     o: *mut Out) -> u32 {
-    (*o).start = (*o).n
-    (*o).pend = 0 as u32
-    let begin: usize = (*o).n
-    if i >= scene.scene_count(sc) {
-        return NAME_NONE
-    }
-    let r: u32 = a11y_role(sc, ax, i)
-    // 1. ausdruecklich
-    if slot_ok(i) && (*an(ax, i)).has_name != 0 as u32 {
-        put_text(o, (*an(ax, i)).np, (*an(ax, i)).nn)
-        if (*o).n > begin {
-            return NAME_EXPLICIT
+    unsafe {
+        (*o).start = (*o).n
+        (*o).pend = 0 as u32
+        let begin: usize = (*o).n
+        if i >= scene.scene_count(sc) {
+            return NAME_NONE
         }
-    }
-    // 2. die eigene Beschriftung
-    let e: *mut widget.Widget = scene.node_widget(sc, i)
-    if own_text_names(r) && !widget.w_is_secret(e) {
-        put_text(o, widget.w_text(e), widget.w_text_len(e))
-        if (*o).n > begin {
-            return NAME_OWN
-        }
-    }
-    // 3. the connected label
-    if slot_ok(i) && (*an(ax, i)).lby != 0 as u32 {
-        let j: usize = scene.scene_find_id(sc, (*an(ax, i)).lby)
-        if j != scene.SCENE_NONE && j != i {
-            label_text(sc, ax, j, o, 0)
+        let r: u32 = a11y_role(sc, ax, i)
+        // 1. ausdruecklich
+        if slot_ok(i) && (*an(ax, i)).has_name != 0 as u32 {
+            put_text(o, (*an(ax, i)).np, (*an(ax, i)).nn)
             if (*o).n > begin {
-                return NAME_LABELLED
+                return NAME_EXPLICIT
             }
         }
-    }
-    // 4. the content
-    if role_names_from_content(r) {
-        kids_text(sc, ax, i, o, 0)
-        if (*o).n > begin {
-            return NAME_CONTENT
+        // 2. die eigene Beschriftung
+        let e: *mut widget.Widget = scene.node_widget(sc, i)
+        if own_text_names(r) && !widget.w_is_secret(e) {
+            put_text(o, widget.w_text(e), widget.w_text_len(e))
+            if (*o).n > begin {
+                return NAME_OWN
+            }
         }
+        // 3. the connected label
+        if slot_ok(i) && (*an(ax, i)).lby != 0 as u32 {
+            let j: usize = scene.scene_find_id(sc, (*an(ax, i)).lby)
+            if j != scene.SCENE_NONE && j != i {
+                label_text(sc, ax, j, o, 0)
+                if (*o).n > begin {
+                    return NAME_LABELLED
+                }
+            }
+        }
+        // 4. the content
+        if role_names_from_content(r) {
+            kids_text(sc, ax, i, o, 0)
+            if (*o).n > begin {
+                return NAME_CONTENT
+            }
+        }
+        (*o).n = begin
+        (*o).pend = 0 as u32
+        return NAME_NONE
     }
-    (*o).n = begin
-    (*o).pend = 0 as u32
-    return NAME_NONE
 }
 
 // THE TEXT OF A LABEL -- or of a child that contributes to the name of its
@@ -677,22 +705,24 @@ fn name_into(sc: *mut scene.Scene, ax: *mut A11y, i: usize,
 // out endlessly.
 fn label_text(sc: *mut scene.Scene, ax: *mut A11y, j: usize, o: *mut Out,
     depth: usize) {
-    if j >= scene.scene_count(sc) || depth > DEPTH_MAX {
-        return
-    }
-    put_gap(o)
-    if slot_ok(j) && (*an(ax, j)).has_name != 0 as u32 {
-        let before: usize = (*o).n
-        put_text(o, (*an(ax, j)).np, (*an(ax, j)).nn)
-        if (*o).n > before {
+    unsafe {
+        if j >= scene.scene_count(sc) || depth > DEPTH_MAX {
             return
         }
+        put_gap(o)
+        if slot_ok(j) && (*an(ax, j)).has_name != 0 as u32 {
+            let before: usize = (*o).n
+            put_text(o, (*an(ax, j)).np, (*an(ax, j)).nn)
+            if (*o).n > before {
+                return
+            }
+        }
+        let e: *mut widget.Widget = scene.node_widget(sc, j)
+        if !widget.w_is_secret(e) {
+            put_text(o, widget.w_text(e), widget.w_text_len(e))
+        }
+        kids_text(sc, ax, j, o, depth + 1)
     }
-    let e: *mut widget.Widget = scene.node_widget(sc, j)
-    if !widget.w_is_secret(e) {
-        put_text(o, widget.w_text(e), widget.w_text_len(e))
-    }
-    kids_text(sc, ax, j, o, depth + 1)
 }
 
 // ======================================================================
@@ -708,27 +738,31 @@ fn label_text(sc: *mut scene.Scene, ax: *mut A11y, j: usize, o: *mut Out,
 // Every consumer (dump, JSON, AT-SPI, UIA, set position, tab order, names)
 // walks children through `a11y_kid_first/_next`, so all of them agree.
 fn a11y_set_hidden(ax: *mut A11y, i: usize, on: bool) {
-    if !slot_ok(i) {
-        return
-    }
-    if on {
-        (*an(ax, i)).hid = 1 as u32
-    } else {
-        (*an(ax, i)).hid = 0 as u32
+    unsafe {
+        if !slot_ok(i) {
+            return
+        }
+        if on {
+            (*an(ax, i)).hid = 1 as u32
+        } else {
+            (*an(ax, i)).hid = 0 as u32
+        }
     }
 }
 
 fn a11y_hidden(sc: *mut scene.Scene, ax: *mut A11y, i: usize) -> bool {
-    if i >= scene.scene_count(sc) {
-        return false
+    unsafe {
+        if i >= scene.scene_count(sc) {
+            return false
+        }
+        if scene.node_hidden(sc, i) {
+            return true
+        }
+        if (*ax).a == 0 || i >= (*ax).ahi {
+            return false
+        }
+        return (*an(ax, i)).hid != 0 as u32
     }
-    if scene.node_hidden(sc, i) {
-        return true
-    }
-    if (*ax).a == 0 || i >= (*ax).ahi {
-        return false
-    }
-    return (*an(ax, i)).hid != 0 as u32
 }
 
 // The first / next child that is not hidden (SCENE_NONE at the end).
@@ -856,20 +890,24 @@ const EXP_COLLAPSED: u32 = 1
 const EXP_EXPANDED: u32 = 2
 
 fn a11y_set_expanded(ax: *mut A11y, i: usize, x: u32) {
-    if !slot_ok(i) || x > EXP_EXPANDED {
-        return
+    unsafe {
+        if !slot_ok(i) || x > EXP_EXPANDED {
+            return
+        }
+        (*an(ax, i)).exp = x
     }
-    (*an(ax, i)).exp = x
 }
 
 fn a11y_set_readonly(ax: *mut A11y, i: usize, an: bool) {
-    if !slot_ok(i) {
-        return
-    }
-    if an {
-        (*an(ax, i)).ro = 1 as u32
-    } else {
-        (*an(ax, i)).ro = 0 as u32
+    unsafe {
+        if !slot_ok(i) {
+            return
+        }
+        if an {
+            (*an(ax, i)).ro = 1 as u32
+        } else {
+            (*an(ax, i)).ro = 0 as u32
+        }
     }
 }
 
@@ -877,13 +915,15 @@ fn a11y_set_readonly(ax: *mut A11y, i: usize, an: bool) {
 // state is the value of the widget; there is no second number for
 // it.
 fn a11y_set_toggle(ax: *mut A11y, i: usize, an: bool) {
-    if !slot_ok(i) {
-        return
-    }
-    if an {
-        (*an(ax, i)).toggle = 1 as u32
-    } else {
-        (*an(ax, i)).toggle = 0 as u32
+    unsafe {
+        if !slot_ok(i) {
+            return
+        }
+        if an {
+            (*an(ax, i)).toggle = 1 as u32
+        } else {
+            (*an(ax, i)).toggle = 0 as u32
+        }
     }
 }
 
@@ -895,48 +935,50 @@ fn role_selects(r: u32) -> bool {
 }
 
 fn a11y_state(sc: *mut scene.Scene, ax: *mut A11y, i: usize) -> u32 {
-    if i >= scene.scene_count(sc) {
-        return 0 as u32
-    }
-    let e: *mut widget.Widget = scene.node_widget(sc, i)
-    let r: u32 = a11y_role(sc, ax, i)
-    let v: i64 = widget.w_value(e)
-    var st: u32 = focus_bits(sc, i)
-    if widget.w_is_disabled(e) {
-        st = st | ST_DISABLED
-    }
-    if role_selects(r) && widget.w_is_selected(e) {
-        st = st | ST_SELECTED
-    }
-    if r == ROLE_CHECKBOX || r == ROLE_MENUITEMCHECKBOX {
-        if v == wave2.CHECK_PARTIAL {
-            st = st | ST_MIXED
-        } else if v != 0 {
+    unsafe {
+        if i >= scene.scene_count(sc) {
+            return 0 as u32
+        }
+        let e: *mut widget.Widget = scene.node_widget(sc, i)
+        let r: u32 = a11y_role(sc, ax, i)
+        let v: i64 = widget.w_value(e)
+        var st: u32 = focus_bits(sc, i)
+        if widget.w_is_disabled(e) {
+            st = st | ST_DISABLED
+        }
+        if role_selects(r) && widget.w_is_selected(e) {
+            st = st | ST_SELECTED
+        }
+        if r == ROLE_CHECKBOX || r == ROLE_MENUITEMCHECKBOX {
+            if v == wave2.CHECK_PARTIAL {
+                st = st | ST_MIXED
+            } else if v != 0 {
+                st = st | ST_CHECKED
+            }
+        }
+        if (r == ROLE_RADIO || r == ROLE_SWITCH || r == ROLE_MENUITEMRADIO) && v != 0 {
             st = st | ST_CHECKED
         }
-    }
-    if (r == ROLE_RADIO || r == ROLE_SWITCH || r == ROLE_MENUITEMRADIO) && v != 0 {
-        st = st | ST_CHECKED
-    }
-    if slot_ok(i) {
-        let an: *mut Ann = &(*an(ax, i))
-        if (*an).toggle != 0 as u32 && v != 0 {
-            st = st | ST_PRESSED
+        if slot_ok(i) {
+            let an: *mut Ann = &(*an(ax, i))
+            if (*an).toggle != 0 as u32 && v != 0 {
+                st = st | ST_PRESSED
+            }
+            if (*an).exp == EXP_EXPANDED {
+                st = st | ST_EXPANDED
+            }
+            if (*an).exp == EXP_COLLAPSED {
+                st = st | ST_COLLAPSED
+            }
+            if (*an).ro != 0 as u32 {
+                st = st | ST_READONLY
+            }
         }
-        if (*an).exp == EXP_EXPANDED {
-            st = st | ST_EXPANDED
+        if widget.w_is_secret(e) {
+            st = st | ST_SECRET
         }
-        if (*an).exp == EXP_COLLAPSED {
-            st = st | ST_COLLAPSED
-        }
-        if (*an).ro != 0 as u32 {
-            st = st | ST_READONLY
-        }
+        return st
     }
-    if widget.w_is_secret(e) {
-        st = st | ST_SECRET
-    }
-    return st
 }
 
 // IS THIS NODE A SECRET? The one question every export asks before it
@@ -1090,45 +1132,53 @@ fn a11y_focusable(sc: *mut scene.Scene, i: usize) -> bool {
 // focusable kinds would be the second, and the first would then
 // one day get a kind added that the second does not.
 fn kind_focusable(sc: *mut scene.Scene, i: usize) -> bool {
-    var probe: widget.Widget = *scene.node_widget(sc, i)
-    widget.w_set_disabled(&probe, false)
-    return control.can_focus(&probe)
+    unsafe {
+        var probe: widget.Widget = *scene.node_widget(sc, i)
+        widget.w_set_disabled(&probe, false)
+        return control.can_focus(&probe)
+    }
 }
 
 // CALCULATE THE ORDER. Returned is how many nodes stand in it;
 // it is read with a11y_order_at.
 fn a11y_order(sc: *mut scene.Scene, ax: *mut A11y) -> usize {
-    (*ax).nord = 0
-    let r: usize = scene.scene_root(sc)
-    if r != scene.SCENE_NONE {
-        order_walk(sc, ax, r, 0)
+    unsafe {
+        (*ax).nord = 0
+        let r: usize = scene.scene_root(sc)
+        if r != scene.SCENE_NONE {
+            order_walk(sc, ax, r, 0)
+        }
+        return (*ax).nord
     }
-    return (*ax).nord
 }
 
 fn order_walk(sc: *mut scene.Scene, ax: *mut A11y, i: usize, depth: usize) {
-    if i >= scene.scene_count(sc) || depth > DEPTH_MAX {
-        return
-    }
-    if kind_focusable(sc, i) && (*ax).nord < A11Y_MAX {
-        ax_ensure(ax)
-        *(((*ax).ord + ((*ax).nord as u64) * 8) as *mut usize) = i
-        (*ax).nord = (*ax).nord + 1
-    }
-    var k: usize = a11y_kid_first(sc, ax, i)
-    while k != scene.SCENE_NONE {
-        order_walk(sc, ax, k, depth + 1)
-        k = a11y_kid_next(sc, ax, k)
+    unsafe {
+        if i >= scene.scene_count(sc) || depth > DEPTH_MAX {
+            return
+        }
+        if kind_focusable(sc, i) && (*ax).nord < A11Y_MAX {
+            ax_ensure(ax)
+            *(((*ax).ord + ((*ax).nord as u64) * 8) as *mut usize) = i
+            (*ax).nord = (*ax).nord + 1
+        }
+        var k: usize = a11y_kid_first(sc, ax, i)
+        while k != scene.SCENE_NONE {
+            order_walk(sc, ax, k, depth + 1)
+            k = a11y_kid_next(sc, ax, k)
+        }
     }
 }
 
-fn a11y_order_len(ax: *mut A11y) -> usize { return (*ax).nord }
+fn a11y_order_len(ax: *mut A11y) -> usize { unsafe { return (*ax).nord } }
 
 fn a11y_order_at(ax: *mut A11y, k: usize) -> usize {
-    if k >= (*ax).nord {
-        return scene.SCENE_NONE
+    unsafe {
+        if k >= (*ax).nord {
+            return scene.SCENE_NONE
+        }
+        return *(((*ax).ord + (k as u64) * 8) as *mut usize)
     }
-    return *(((*ax).ord + (k as u64) * 8) as *mut usize)
 }
 
 // HANG THE PANEL ON THE TREE. The widgets of a tree lie in
@@ -1148,13 +1198,15 @@ fn a11y_order_at(ax: *mut A11y, k: usize) -> usize {
 // scene_hit delivers.
 fn a11y_bind_panel(ax: *mut A11y, pn: *mut control.Panel,
     sc: *mut scene.Scene) {
-    a11y_order(sc, ax)
-    let a0: u64 = scene.scene_node(sc, 0) as u64
-    let a1: u64 = scene.scene_node(sc, 1) as u64
-    control.panel_attach_stride(pn, scene.node_widget(sc, 0) as u64,
-        scene.scene_count(sc), (a1 - a0) as usize)
-    ax_ensure(ax)
-    control.panel_set_order(pn, (*ax).ord, (*ax).nord)
+    unsafe {
+        a11y_order(sc, ax)
+        let a0: u64 = scene.scene_node(sc, 0) as u64
+        let a1: u64 = scene.scene_node(sc, 1) as u64
+        control.panel_attach_stride(pn, scene.node_widget(sc, 0) as u64,
+            scene.scene_count(sc), (a1 - a0) as usize)
+        ax_ensure(ax)
+        control.panel_set_order(pn, (*ax).ord, (*ax).nord)
+    }
 }
 
 // BRING THE FOCUS INTO VIEW. For every viewport in which the node
@@ -1176,37 +1228,39 @@ fn a11y_bind_panel(ax: *mut A11y, pn: *mut control.Panel,
 // That is the same rule as after every other change of the
 // scroll position (wheel, key, bar).
 fn a11y_reveal(sc: *mut scene.Scene, i: usize) -> bool {
-    if i >= scene.scene_count(sc) {
-        return false
-    }
-    var rx: f64 = scene.node_x(sc, i)
-    var ry: f64 = scene.node_y(sc, i)
-    var rw: f64 = scene.node_w(sc, i)
-    var rh: f64 = scene.node_h(sc, i)
-    var scrolled: bool = false
-    var p: usize = scene.scene_parent(sc, i)
-    var depth: usize = 0
-    while p != scene.SCENE_NONE && p < scene.scene_count(sc)
-    && depth <= DEPTH_MAX {
-        if scene.node_kind(sc, p) == scene.N_VIEWPORT
-        && scene.node_viewport(sc, p) as u64 != 0 {
-            let v: *mut viewport.Viewport = scene.node_viewport(sc, p)
-            let pad: f64 = viewport.viewport_inset(v)
-            let cx: f64 = rx - viewport.viewport_content_x(v) - pad
-            let cy: f64 = ry - viewport.viewport_content_y(v) - pad
-            if viewport.viewport_ensure_visible(v, cx, cy, rw + 2.0 * pad,
-                rh + 2.0 * pad) {
-                scrolled = true
-            }
-            rx = scene.node_x(sc, p)
-            ry = scene.node_y(sc, p)
-            rw = scene.node_w(sc, p)
-            rh = scene.node_h(sc, p)
+    unsafe {
+        if i >= scene.scene_count(sc) {
+            return false
         }
-        p = scene.scene_parent(sc, p)
-        depth = depth + 1
+        var rx: f64 = scene.node_x(sc, i)
+        var ry: f64 = scene.node_y(sc, i)
+        var rw: f64 = scene.node_w(sc, i)
+        var rh: f64 = scene.node_h(sc, i)
+        var scrolled: bool = false
+        var p: usize = scene.scene_parent(sc, i)
+        var depth: usize = 0
+        while p != scene.SCENE_NONE && p < scene.scene_count(sc)
+        && depth <= DEPTH_MAX {
+            if scene.node_kind(sc, p) == scene.N_VIEWPORT
+            && scene.node_viewport(sc, p) as u64 != 0 {
+                let v: *mut viewport.Viewport = scene.node_viewport(sc, p)
+                let pad: f64 = viewport.viewport_inset(v)
+                let cx: f64 = rx - viewport.viewport_content_x(v) - pad
+                let cy: f64 = ry - viewport.viewport_content_y(v) - pad
+                if viewport.viewport_ensure_visible(v, cx, cy, rw + 2.0 * pad,
+                    rh + 2.0 * pad) {
+                    scrolled = true
+                }
+                rx = scene.node_x(sc, p)
+                ry = scene.node_y(sc, p)
+                rw = scene.node_w(sc, p)
+                rh = scene.node_h(sc, p)
+            }
+            p = scene.scene_parent(sc, p)
+            depth = depth + 1
+        }
+        return scrolled
     }
-    return scrolled
 }
 
 // TAB AND SHIFT+TAB ON A TREE. Walking is done in the panel
@@ -1216,16 +1270,18 @@ fn a11y_reveal(sc: *mut scene.Scene, i: usize) -> bool {
 // run again (see a11y_reveal).
 fn a11y_tab(pn: *mut control.Panel, sc: *mut scene.Scene, backwards: bool,
     scrolled: *mut bool) -> u32 {
-    var ch: u32 = control.key_tab(pn, backwards)
-    *scrolled = false
-    let f: usize = control.panel_focus(pn)
-    if f != control.NOBODY && f < scene.scene_count(sc) {
-        if a11y_reveal(sc, f) {
-            *scrolled = true
-            ch = ch | control.CH_REPAINT
+    unsafe {
+        var ch: u32 = control.key_tab(pn, backwards)
+        *scrolled = false
+        let f: usize = control.panel_focus(pn)
+        if f != control.NOBODY && f < scene.scene_count(sc) {
+            if a11y_reveal(sc, f) {
+                *scrolled = true
+                ch = ch | control.CH_REPAINT
+            }
         }
+        return ch
     }
-    return ch
 }
 
 // DOES THIS ELEMENT SHOW ITS FOCUS VISIBLY? The question from WCAG 2.4.7,
@@ -1243,42 +1299,44 @@ fn a11y_tab(pn: *mut control.Panel, sc: *mut scene.Scene, backwards: bool,
 // section 6); this function does not ask that again.
 // As with a11y_reveal the rectangles of the last scene_layout apply.
 fn a11y_focus_visible(sc: *mut scene.Scene, i: usize) -> bool {
-    if i >= scene.scene_count(sc) {
-        return false
-    }
-    let e: *mut widget.Widget = scene.node_widget(sc, i)
-    if !widget.w_is_focus(e) || widget.w_is_disabled(e) {
-        return false
-    }
-    let rw: f64 = scene.node_w(sc, i)
-    let rh: f64 = scene.node_h(sc, i)
-    if rw <= 0.0 || rh <= 0.0 {
-        return false
-    }
-    let rx: f64 = scene.node_x(sc, i)
-    let ry: f64 = scene.node_y(sc, i)
-    var p: usize = scene.scene_parent(sc, i)
-    var depth: usize = 0
-    while p != scene.SCENE_NONE && p < scene.scene_count(sc)
-    && depth <= DEPTH_MAX {
-        if scene.node_kind(sc, p) == scene.N_VIEWPORT
-        && scene.node_viewport(sc, p) as u64 != 0 {
-            let v: *mut viewport.Viewport = scene.node_viewport(sc, p)
-            let pad: f64 = viewport.viewport_inset(v)
-            let cx: f64 = rx - viewport.viewport_content_x(v)
-            let cy: f64 = ry - viewport.viewport_content_y(v)
-            let ox: f64 = viewport.viewport_off_x(v)
-            let oy: f64 = viewport.viewport_off_y(v)
-            if cx < ox + pad || cy < oy + pad
-            || cx + rw > ox + viewport.viewport_inner_w(v) - pad
-            || cy + rh > oy + viewport.viewport_inner_h(v) - pad {
-                return false
-            }
+    unsafe {
+        if i >= scene.scene_count(sc) {
+            return false
         }
-        p = scene.scene_parent(sc, p)
-        depth = depth + 1
+        let e: *mut widget.Widget = scene.node_widget(sc, i)
+        if !widget.w_is_focus(e) || widget.w_is_disabled(e) {
+            return false
+        }
+        let rw: f64 = scene.node_w(sc, i)
+        let rh: f64 = scene.node_h(sc, i)
+        if rw <= 0.0 || rh <= 0.0 {
+            return false
+        }
+        let rx: f64 = scene.node_x(sc, i)
+        let ry: f64 = scene.node_y(sc, i)
+        var p: usize = scene.scene_parent(sc, i)
+        var depth: usize = 0
+        while p != scene.SCENE_NONE && p < scene.scene_count(sc)
+        && depth <= DEPTH_MAX {
+            if scene.node_kind(sc, p) == scene.N_VIEWPORT
+            && scene.node_viewport(sc, p) as u64 != 0 {
+                let v: *mut viewport.Viewport = scene.node_viewport(sc, p)
+                let pad: f64 = viewport.viewport_inset(v)
+                let cx: f64 = rx - viewport.viewport_content_x(v)
+                let cy: f64 = ry - viewport.viewport_content_y(v)
+                let ox: f64 = viewport.viewport_off_x(v)
+                let oy: f64 = viewport.viewport_off_y(v)
+                if cx < ox + pad || cy < oy + pad
+                || cx + rw > ox + viewport.viewport_inner_w(v) - pad
+                || cy + rh > oy + viewport.viewport_inner_h(v) - pad {
+                    return false
+                }
+            }
+            p = scene.scene_parent(sc, p)
+            depth = depth + 1
+        }
+        return true
     }
-    return true
 }
 
 // ======================================================================
@@ -1367,10 +1425,12 @@ fn a11y_role_name(r: u32, p: u64, cap: usize) -> usize {
 
 // Bytes unchanged, without the whitespace rule of the names.
 fn put_raw(o: *mut Out, p: u64, n: usize) {
-    var k: usize = 0
-    while k < n {
-        put(o, *((p + k as u64) as *mut u8))
-        k = k + 1
+    unsafe {
+        var k: usize = 0
+        while k < n {
+            put(o, *((p + k as u64) as *mut u8))
+            k = k + 1
+        }
     }
 }
 
@@ -1387,158 +1447,162 @@ fn put_dec(o: *mut Out, v: i64) {
 }
 
 fn put_flags(o: *mut Out, st: u32) {
-    if (st & ST_FOCUSABLE) != 0 as u32 {
-        var f0: [u8; 10] = " focusable"
-        put_raw(o, (&f0[0]) as u64, 10)
-    }
-    if (st & ST_FOCUSED) != 0 as u32 {
-        var f1: [u8; 8] = " focused"
-        put_raw(o, (&f1[0]) as u64, 8)
-    }
-    if (st & ST_DISABLED) != 0 as u32 {
-        var f2: [u8; 9] = " disabled"
-        put_raw(o, (&f2[0]) as u64, 9)
-    }
-    if (st & ST_SELECTED) != 0 as u32 {
-        var f3: [u8; 9] = " selected"
-        put_raw(o, (&f3[0]) as u64, 9)
-    }
-    if (st & ST_CHECKED) != 0 as u32 {
-        var f4: [u8; 8] = " checked"
-        put_raw(o, (&f4[0]) as u64, 8)
-    }
-    if (st & ST_MIXED) != 0 as u32 {
-        var f5: [u8; 6] = " mixed"
-        put_raw(o, (&f5[0]) as u64, 6)
-    }
-    if (st & ST_PRESSED) != 0 as u32 {
-        var f6: [u8; 8] = " pressed"
-        put_raw(o, (&f6[0]) as u64, 8)
-    }
-    if (st & ST_EXPANDED) != 0 as u32 {
-        var f7: [u8; 9] = " expanded"
-        put_raw(o, (&f7[0]) as u64, 9)
-    }
-    if (st & ST_COLLAPSED) != 0 as u32 {
-        var f8: [u8; 10] = " collapsed"
-        put_raw(o, (&f8[0]) as u64, 10)
-    }
-    if (st & ST_READONLY) != 0 as u32 {
-        var f9: [u8; 9] = " readonly"
-        put_raw(o, (&f9[0]) as u64, 9)
-    }
-    if (st & ST_SECRET) != 0 as u32 {
-        var f10: [u8; 7] = " secret"
-        put_raw(o, (&f10[0]) as u64, 7)
+    unsafe {
+        if (st & ST_FOCUSABLE) != 0 as u32 {
+            var f0: [u8; 10] = " focusable"
+            put_raw(o, (&f0[0]) as u64, 10)
+        }
+        if (st & ST_FOCUSED) != 0 as u32 {
+            var f1: [u8; 8] = " focused"
+            put_raw(o, (&f1[0]) as u64, 8)
+        }
+        if (st & ST_DISABLED) != 0 as u32 {
+            var f2: [u8; 9] = " disabled"
+            put_raw(o, (&f2[0]) as u64, 9)
+        }
+        if (st & ST_SELECTED) != 0 as u32 {
+            var f3: [u8; 9] = " selected"
+            put_raw(o, (&f3[0]) as u64, 9)
+        }
+        if (st & ST_CHECKED) != 0 as u32 {
+            var f4: [u8; 8] = " checked"
+            put_raw(o, (&f4[0]) as u64, 8)
+        }
+        if (st & ST_MIXED) != 0 as u32 {
+            var f5: [u8; 6] = " mixed"
+            put_raw(o, (&f5[0]) as u64, 6)
+        }
+        if (st & ST_PRESSED) != 0 as u32 {
+            var f6: [u8; 8] = " pressed"
+            put_raw(o, (&f6[0]) as u64, 8)
+        }
+        if (st & ST_EXPANDED) != 0 as u32 {
+            var f7: [u8; 9] = " expanded"
+            put_raw(o, (&f7[0]) as u64, 9)
+        }
+        if (st & ST_COLLAPSED) != 0 as u32 {
+            var f8: [u8; 10] = " collapsed"
+            put_raw(o, (&f8[0]) as u64, 10)
+        }
+        if (st & ST_READONLY) != 0 as u32 {
+            var f9: [u8; 9] = " readonly"
+            put_raw(o, (&f9[0]) as u64, 9)
+        }
+        if (st & ST_SECRET) != 0 as u32 {
+            var f10: [u8; 7] = " secret"
+            put_raw(o, (&f10[0]) as u64, 7)
+        }
     }
 }
 
 // One line for a node, then its children.
 fn dump_node(sc: *mut scene.Scene, ax: *mut A11y, i: usize, o: *mut Out,
     depth: usize) {
-    if i >= scene.scene_count(sc) || depth > DEPTH_MAX {
-        return
-    }
-    var k: usize = 0
-    while k < depth {
-        put(o, 32 as u8)
-        put(o, 32 as u8)
-        k = k + 1
-    }
-    let r: u32 = a11y_role(sc, ax, i)
-    put_role(o, r)
-    // The name, masked, so that a quotation mark in the name does not
-    // break the line.
-    put(o, 32 as u8)
-    put(o, 34 as u8)
-    let vor: usize = (*o).n
-    (*o).esc = 1 as u32
-    let q: u32 = name_into(sc, ax, i, o)
-    (*o).esc = 0 as u32
-    if q == NAME_NONE {
-        // Nothing written: take the two characters " and the space
-        // back again.
-        (*o).n = vor - 2
-        if role_is_widget(r) {
-            var missing: [u8; 6] = " !name"
-            put_raw(o, (&missing[0]) as u64, 6)
+    unsafe {
+        if i >= scene.scene_count(sc) || depth > DEPTH_MAX {
+            return
         }
-    } else {
+        var k: usize = 0
+        while k < depth {
+            put(o, 32 as u8)
+            put(o, 32 as u8)
+            k = k + 1
+        }
+        let r: u32 = a11y_role(sc, ax, i)
+        put_role(o, r)
+        // The name, masked, so that a quotation mark in the name does not
+        // break the line.
+        put(o, 32 as u8)
         put(o, 34 as u8)
-    }
-    put_flags(o, a11y_state(sc, ax, i))
-    let e: *mut widget.Widget = scene.node_widget(sc, i)
-    if a11y_has_range(sc, ax, i) {
-        var wv: [u8; 7] = " value="
-        put_raw(o, (&wv[0]) as u64, 7)
-        put_dec(o, a11y_value(sc, i))
-        var wr: [u8; 7] = " range="
-        put_raw(o, (&wr[0]) as u64, 7)
-        put_dec(o, a11y_min())
-        put(o, 46 as u8)
-        put(o, 46 as u8)
-        put_dec(o, a11y_max())
-    }
-    if !own_text_names(r) && !widget.w_is_secret(e) {
-        // Text field and combo box: their text is the VALUE. A secret has no
-        // value in the export at all -- not even an empty one, which
-        // would still tell that nothing was typed.
-        var tv: [u8; 7] = " value="
-        let vor2: usize = (*o).n
-        put_raw(o, (&tv[0]) as u64, 7)
-        put(o, 34 as u8)
-        (*o).start = (*o).n
-        (*o).pend = 0 as u32
+        let vor: usize = (*o).n
         (*o).esc = 1 as u32
-        put_text(o, widget.w_text(e), widget.w_text_len(e))
+        let q: u32 = name_into(sc, ax, i, o)
         (*o).esc = 0 as u32
-        if (*o).n == vor2 + 8 {
-            (*o).n = vor2
+        if q == NAME_NONE {
+            // Nothing written: take the two characters " and the space
+            // back again.
+            (*o).n = vor - 2
+            if role_is_widget(r) {
+                var missing: [u8; 6] = " !name"
+                put_raw(o, (&missing[0]) as u64, 6)
+            }
         } else {
             put(o, 34 as u8)
         }
-    }
-    let pos: usize = a11y_pos(sc, ax, i)
-    if pos > 0 {
-        var wp: [u8; 5] = " pos="
-        put_raw(o, (&wp[0]) as u64, 5)
-        put_dec(o, pos as i64)
-        put(o, 47 as u8)
-        put_dec(o, a11y_set_size(sc, ax, i) as i64)
-    }
-    if slot_ok(i) && (*an(ax, i)).level != 0 as u32 && r == ROLE_HEADING {
-        put_lit(o, " level=")
-        put_dec(o, (*an(ax, i)).level as i64)
-    }
-    if slot_ok(i) && (*an(ax, i)).live != LIVE_UNSET {
-        put_lit(o, " live=")
-        put_lit(o, a11y_live_name((*an(ax, i)).live))
-    }
-    let dvor: usize = (*o).n
-    put_lit(o, " desc=\"")
-    (*o).esc = 1 as u32
-    let dn: usize = desc_into(sc, ax, i, o)
-    (*o).esc = 0 as u32
-    if dn == 0 {
-        (*o).n = dvor
-    } else {
-        put(o, 34 as u8)
-    }
-    put(o, 32 as u8)
-    put(o, 64 as u8)
-    put_dec(o, scene.node_x(sc, i) as i64)
-    put(o, 44 as u8)
-    put_dec(o, scene.node_y(sc, i) as i64)
-    put(o, 32 as u8)
-    put_dec(o, scene.node_w(sc, i) as i64)
-    put(o, 120 as u8)
-    put_dec(o, scene.node_h(sc, i) as i64)
-    put(o, 10 as u8)
-    dump_vrows(sc, ax, i, o, depth + 1)
-    var c: usize = a11y_kid_first(sc, ax, i)
-    while c != scene.SCENE_NONE {
-        dump_node(sc, ax, c, o, depth + 1)
-        c = a11y_kid_next(sc, ax, c)
+        put_flags(o, a11y_state(sc, ax, i))
+        let e: *mut widget.Widget = scene.node_widget(sc, i)
+        if a11y_has_range(sc, ax, i) {
+            var wv: [u8; 7] = " value="
+            put_raw(o, (&wv[0]) as u64, 7)
+            put_dec(o, a11y_value(sc, i))
+            var wr: [u8; 7] = " range="
+            put_raw(o, (&wr[0]) as u64, 7)
+            put_dec(o, a11y_min())
+            put(o, 46 as u8)
+            put(o, 46 as u8)
+            put_dec(o, a11y_max())
+        }
+        if !own_text_names(r) && !widget.w_is_secret(e) {
+            // Text field and combo box: their text is the VALUE. A secret has no
+            // value in the export at all -- not even an empty one, which
+            // would still tell that nothing was typed.
+            var tv: [u8; 7] = " value="
+            let vor2: usize = (*o).n
+            put_raw(o, (&tv[0]) as u64, 7)
+            put(o, 34 as u8)
+            (*o).start = (*o).n
+            (*o).pend = 0 as u32
+            (*o).esc = 1 as u32
+            put_text(o, widget.w_text(e), widget.w_text_len(e))
+            (*o).esc = 0 as u32
+            if (*o).n == vor2 + 8 {
+                (*o).n = vor2
+            } else {
+                put(o, 34 as u8)
+            }
+        }
+        let pos: usize = a11y_pos(sc, ax, i)
+        if pos > 0 {
+            var wp: [u8; 5] = " pos="
+            put_raw(o, (&wp[0]) as u64, 5)
+            put_dec(o, pos as i64)
+            put(o, 47 as u8)
+            put_dec(o, a11y_set_size(sc, ax, i) as i64)
+        }
+        if slot_ok(i) && (*an(ax, i)).level != 0 as u32 && r == ROLE_HEADING {
+            put_lit(o, " level=")
+            put_dec(o, (*an(ax, i)).level as i64)
+        }
+        if slot_ok(i) && (*an(ax, i)).live != LIVE_UNSET {
+            put_lit(o, " live=")
+            put_lit(o, a11y_live_name((*an(ax, i)).live))
+        }
+        let dvor: usize = (*o).n
+        put_lit(o, " desc=\"")
+        (*o).esc = 1 as u32
+        let dn: usize = desc_into(sc, ax, i, o)
+        (*o).esc = 0 as u32
+        if dn == 0 {
+            (*o).n = dvor
+        } else {
+            put(o, 34 as u8)
+        }
+        put(o, 32 as u8)
+        put(o, 64 as u8)
+        put_dec(o, scene.node_x(sc, i) as i64)
+        put(o, 44 as u8)
+        put_dec(o, scene.node_y(sc, i) as i64)
+        put(o, 32 as u8)
+        put_dec(o, scene.node_w(sc, i) as i64)
+        put(o, 120 as u8)
+        put_dec(o, scene.node_h(sc, i) as i64)
+        put(o, 10 as u8)
+        dump_vrows(sc, ax, i, o, depth + 1)
+        var c: usize = a11y_kid_first(sc, ax, i)
+        while c != scene.SCENE_NONE {
+            dump_node(sc, ax, c, o, depth + 1)
+            c = a11y_kid_next(sc, ax, c)
+        }
     }
 }
 
@@ -1566,20 +1630,24 @@ fn a11y_dump(sc: *mut scene.Scene, ax: *mut A11y, p: u64,
 // dump writes " level=N" only for an EXPLICIT level (the old lines stay as
 // they were). Every other role has level 0.
 fn a11y_set_level(ax: *mut A11y, i: usize, l: u32) {
-    if !slot_ok(i) || l > 6 as u32 {
-        return
+    unsafe {
+        if !slot_ok(i) || l > 6 as u32 {
+            return
+        }
+        (*an(ax, i)).level = l
     }
-    (*an(ax, i)).level = l
 }
 
 fn a11y_level(sc: *mut scene.Scene, ax: *mut A11y, i: usize) -> u32 {
-    if a11y_role(sc, ax, i) != ROLE_HEADING {
-        return 0 as u32
+    unsafe {
+        if a11y_role(sc, ax, i) != ROLE_HEADING {
+            return 0 as u32
+        }
+        if slot_ok(i) && (*an(ax, i)).level != 0 as u32 {
+            return (*an(ax, i)).level
+        }
+        return 2 as u32
     }
-    if slot_ok(i) && (*an(ax, i)).level != 0 as u32 {
-        return (*an(ax, i)).level
-    }
-    return 2 as u32
 }
 
 // THE DESCRIPTION (aria-description / aria-describedby): the second, longer
@@ -1588,45 +1656,51 @@ fn a11y_level(sc: *mut scene.Scene, ax: *mut A11y, i: usize) -> u32 {
 // named by `a11y_set_described_by` is read like a label (its own text, then
 // its children). The text belongs to the caller, as with the name.
 fn a11y_set_description(ax: *mut A11y, i: usize, p: u64, n: usize) {
-    if !slot_ok(i) {
-        return
+    unsafe {
+        if !slot_ok(i) {
+            return
+        }
+        (*an(ax, i)).dp = p
+        (*an(ax, i)).dn = n
     }
-    (*an(ax, i)).dp = p
-    (*an(ax, i)).dn = n
 }
 
 fn a11y_set_described_by(ax: *mut A11y, i: usize, id: u32) {
-    if !slot_ok(i) {
-        return
+    unsafe {
+        if !slot_ok(i) {
+            return
+        }
+        (*an(ax, i)).dby = id
     }
-    (*an(ax, i)).dby = id
 }
 
 fn desc_into(sc: *mut scene.Scene, ax: *mut A11y, i: usize, o: *mut Out) -> usize {
-    (*o).start = (*o).n
-    (*o).pend = 0 as u32
-    let begin: usize = (*o).n
-    if i >= scene.scene_count(sc) || !slot_ok(i) {
-        return 0
-    }
-    if (*an(ax, i)).dn > 0 {
-        put_text(o, (*an(ax, i)).dp, (*an(ax, i)).dn)
-        if (*o).n > begin {
-            return (*o).n - begin
-        }
-    }
-    if (*an(ax, i)).dby != 0 as u32 {
-        let j: usize = scene.scene_find_id(sc, (*an(ax, i)).dby)
-        if j != scene.SCENE_NONE && j != i {
-            label_text(sc, ax, j, o, 0)
-        }
-    }
-    if (*o).n <= begin {
-        (*o).n = begin
+    unsafe {
+        (*o).start = (*o).n
         (*o).pend = 0 as u32
-        return 0
+        let begin: usize = (*o).n
+        if i >= scene.scene_count(sc) || !slot_ok(i) {
+            return 0
+        }
+        if (*an(ax, i)).dn > 0 {
+            put_text(o, (*an(ax, i)).dp, (*an(ax, i)).dn)
+            if (*o).n > begin {
+                return (*o).n - begin
+            }
+        }
+        if (*an(ax, i)).dby != 0 as u32 {
+            let j: usize = scene.scene_find_id(sc, (*an(ax, i)).dby)
+            if j != scene.SCENE_NONE && j != i {
+                label_text(sc, ax, j, o, 0)
+            }
+        }
+        if (*o).n <= begin {
+            (*o).n = begin
+            (*o).pend = 0 as u32
+            return 0
+        }
+        return (*o).n - begin
     }
-    return (*o).n - begin
 }
 
 // The description into the buffer `p` (length `cap`); returned is the full
@@ -1650,45 +1724,55 @@ fn a11y_description(sc: *mut scene.Scene, ax: *mut A11y, i: usize, p: u64,
 // (nothing is copied), so the answer can never be older than the picture.
 fn a11y_bind_vlist(ax: *mut A11y, i: usize, v: *mut vlist.Vlist,
     src: fn(u64, usize, *mut vlist.VRow), ud: u64) {
-    if !slot_ok(i) {
-        return
+    unsafe {
+        if !slot_ok(i) {
+            return
+        }
+        (*an(ax, i)).vl = v as u64
+        (*an(ax, i)).vsrc = src
+        (*an(ax, i)).vud = ud
     }
-    (*an(ax, i)).vl = v as u64
-    (*an(ax, i)).vsrc = src
-    (*an(ax, i)).vud = ud
 }
 
 fn vl_of(ax: *mut A11y, i: usize) -> *mut vlist.Vlist {
-    if !slot_ok(i) || (*an(ax, i)).vl == 0 {
-        return 0 as *mut vlist.Vlist
+    unsafe {
+        if !slot_ok(i) || (*an(ax, i)).vl == 0 {
+            return 0 as *mut vlist.Vlist
+        }
+        return (*an(ax, i)).vl as *mut vlist.Vlist
     }
-    return (*an(ax, i)).vl as *mut vlist.Vlist
 }
 
 fn a11y_vrow_first(ax: *mut A11y, i: usize) -> usize {
-    let v: *mut vlist.Vlist = vl_of(ax, i)
-    if v as u64 == 0 {
-        return 0
+    unsafe {
+        let v: *mut vlist.Vlist = vl_of(ax, i)
+        if v as u64 == 0 {
+            return 0
+        }
+        return vlist.vl_first(v)
     }
-    return vlist.vl_first(v)
 }
 
 // One past the last row that shows; first == end means no virtual rows.
 fn a11y_vrow_end(ax: *mut A11y, i: usize) -> usize {
-    let v: *mut vlist.Vlist = vl_of(ax, i)
-    if v as u64 == 0 {
-        return 0
+    unsafe {
+        let v: *mut vlist.Vlist = vl_of(ax, i)
+        if v as u64 == 0 {
+            return 0
+        }
+        return vlist.vl_end(v)
     }
-    return vlist.vl_end(v)
 }
 
 // How many rows the list has in all (the set size of every virtual row).
 fn a11y_vrow_total(ax: *mut A11y, i: usize) -> usize {
-    let v: *mut vlist.Vlist = vl_of(ax, i)
-    if v as u64 == 0 {
-        return 0
+    unsafe {
+        let v: *mut vlist.Vlist = vl_of(ax, i)
+        if v as u64 == 0 {
+            return 0
+        }
+        return vlist.vl_count(v)
     }
-    return vlist.vl_count(v)
 }
 
 fn a11y_vrow_name(ax: *mut A11y, i: usize, row: usize, p: u64, cap: usize) -> usize {
@@ -1699,61 +1783,67 @@ fn a11y_vrow_name(ax: *mut A11y, i: usize, row: usize, p: u64, cap: usize) -> us
 }
 
 fn vrow_name_into(ax: *mut A11y, i: usize, row: usize, o: *mut Out) {
-    let v: *mut vlist.Vlist = vl_of(ax, i)
-    if v as u64 == 0 || row >= vlist.vl_count(v) {
-        return
-    }
-    (*o).start = (*o).n
-    (*o).pend = 0 as u32
-    var cols: usize = vlist.vl_columns(v)
-    if cols == 0 {
-        cols = 1
-    }
-    var c: usize = 0
-    while c < cols {
-        var r: vlist.VRow = vlist.vrow_new()
-        r.col = c
-        let f: fn(u64, usize, *mut vlist.VRow) = (*an(ax, i)).vsrc
-        f((*an(ax, i)).vud, row, &r)
-        put_gap(o)
-        put_text(o, (&r.text[0]) as u64, r.n)
-        c = c + 1
+    unsafe {
+        let v: *mut vlist.Vlist = vl_of(ax, i)
+        if v as u64 == 0 || row >= vlist.vl_count(v) {
+            return
+        }
+        (*o).start = (*o).n
+        (*o).pend = 0 as u32
+        var cols: usize = vlist.vl_columns(v)
+        if cols == 0 {
+            cols = 1
+        }
+        var c: usize = 0
+        while c < cols {
+            var r: vlist.VRow = vlist.vrow_new()
+            r.col = c
+            let f: fn(u64, usize, *mut vlist.VRow) = (*an(ax, i)).vsrc
+            f((*an(ax, i)).vud, row, &r)
+            put_gap(o)
+            put_text(o, (&r.text[0]) as u64, r.n)
+            c = c + 1
+        }
     }
 }
 
 fn a11y_vrow_state(sc: *mut scene.Scene, ax: *mut A11y, i: usize, row: usize) -> u32 {
-    let v: *mut vlist.Vlist = vl_of(ax, i)
-    var st: u32 = 0 as u32
-    if v as u64 == 0 || row >= vlist.vl_count(v) {
+    unsafe {
+        let v: *mut vlist.Vlist = vl_of(ax, i)
+        var st: u32 = 0 as u32
+        if v as u64 == 0 || row >= vlist.vl_count(v) {
+            return st
+        }
+        var r: vlist.VRow = vlist.vrow_new()
+        let f: fn(u64, usize, *mut vlist.VRow) = (*an(ax, i)).vsrc
+        f((*an(ax, i)).vud, row, &r)
+        st = ST_FOCUSABLE
+        if r.disabled {
+            st = st | ST_DISABLED
+        }
+        if vlist.vl_is_selected(v, row) {
+            st = st | ST_SELECTED
+        }
+        if row == vlist.vl_cur(v) && (focus_bits(sc, i) & ST_FOCUSED) != 0 as u32 {
+            st = st | ST_FOCUSED
+        }
         return st
     }
-    var r: vlist.VRow = vlist.vrow_new()
-    let f: fn(u64, usize, *mut vlist.VRow) = (*an(ax, i)).vsrc
-    f((*an(ax, i)).vud, row, &r)
-    st = ST_FOCUSABLE
-    if r.disabled {
-        st = st | ST_DISABLED
-    }
-    if vlist.vl_is_selected(v, row) {
-        st = st | ST_SELECTED
-    }
-    if row == vlist.vl_cur(v) && (focus_bits(sc, i) & ST_FOCUSED) != 0 as u32 {
-        st = st | ST_FOCUSED
-    }
-    return st
 }
 
 // The rectangle of a virtual row in whole pixels (x, y, w, h) into out[0..4].
 fn a11y_vrow_rect(sc: *mut scene.Scene, ax: *mut A11y, i: usize, row: usize,
     out: *mut [i64; 4]) {
-    let v: *mut vlist.Vlist = vl_of(ax, i)
-    if v as u64 == 0 {
-        return
+    unsafe {
+        let v: *mut vlist.Vlist = vl_of(ax, i)
+        if v as u64 == 0 {
+            return
+        }
+        (*out)[0] = scene.node_x(sc, i) as i64
+        (*out)[1] = (vlist.vl_body_y(v) + vlist.vl_row_top(v, row) - vlist.vl_scroll_y(v)) as i64
+        (*out)[2] = scene.node_w(sc, i) as i64
+        (*out)[3] = vlist.vl_height_of(v, row) as i64
     }
-    (*out)[0] = scene.node_x(sc, i) as i64
-    (*out)[1] = (vlist.vl_body_y(v) + vlist.vl_row_top(v, row) - vlist.vl_scroll_y(v)) as i64
-    (*out)[2] = scene.node_w(sc, i) as i64
-    (*out)[3] = vlist.vl_height_of(v, row) as i64
 }
 
 // ------------------------------------------------ W34: A BOUND LIST AS TABLE
@@ -1762,35 +1852,43 @@ fn a11y_vrow_rect(sc: *mut scene.Scene, ax: *mut A11y, i: usize, row: usize,
 // virtual `cell` child per column of the model (name = the cell text, pos = column+1 of columns). The cell under the
 // table's cursor column (`a11y_set_vcell_col`) is the focused one when its row is. Asked when the question comes.
 fn a11y_set_vtable(ax: *mut A11y, i: usize, on: bool) {
-    if !slot_ok(i) {
-        return
-    }
-    if on {
-        (*an(ax, i)).vt = 1 as u32
-    } else {
-        (*an(ax, i)).vt = 0 as u32
+    unsafe {
+        if !slot_ok(i) {
+            return
+        }
+        if on {
+            (*an(ax, i)).vt = 1 as u32
+        } else {
+            (*an(ax, i)).vt = 0 as u32
+        }
     }
 }
 
 // whether the bound list lets more than one row be selected
 fn a11y_vmulti(ax: *mut A11y, i: usize) -> bool {
-    let v: *mut vlist.Vlist = vl_of(ax, i)
-    return v as u64 != 0 && vlist.vl_is_multi(v)
+    unsafe {
+        let v: *mut vlist.Vlist = vl_of(ax, i)
+        return v as u64 != 0 && vlist.vl_is_multi(v)
+    }
 }
 
 fn a11y_vtable(ax: *mut A11y, i: usize) -> bool {
-    return slot_ok(i) && (*an(ax, i)).vt != 0 as u32 && vl_of(ax, i) as u64 != 0
+    unsafe {
+        return slot_ok(i) && (*an(ax, i)).vt != 0 as u32 && vl_of(ax, i) as u64 != 0
+    }
 }
 
 // the cursor column (usize::MAX / any column >= the count = none)
 fn a11y_set_vcell_col(ax: *mut A11y, i: usize, col: usize) {
-    if !slot_ok(i) {
-        return
-    }
-    if col >= 4096 {
-        (*an(ax, i)).vcc = 0 as u32
-    } else {
-        (*an(ax, i)).vcc = (col + 1) as u32
+    unsafe {
+        if !slot_ok(i) {
+            return
+        }
+        if col >= 4096 {
+            (*an(ax, i)).vcc = 0 as u32
+        } else {
+            (*an(ax, i)).vcc = (col + 1) as u32
+        }
     }
 }
 
@@ -1814,17 +1912,19 @@ fn a11y_vcol_count(ax: *mut A11y, i: usize) -> usize {
 }
 
 fn vcell_name_into(ax: *mut A11y, i: usize, row: usize, col: usize, o: *mut Out) {
-    let v: *mut vlist.Vlist = vl_of(ax, i)
-    if v as u64 == 0 || row >= vlist.vl_count(v) || col >= a11y_vcol_count(ax, i) {
-        return
+    unsafe {
+        let v: *mut vlist.Vlist = vl_of(ax, i)
+        if v as u64 == 0 || row >= vlist.vl_count(v) || col >= a11y_vcol_count(ax, i) {
+            return
+        }
+        (*o).start = (*o).n
+        (*o).pend = 0 as u32
+        var r: vlist.VRow = vlist.vrow_new()
+        r.col = col
+        let f: fn(u64, usize, *mut vlist.VRow) = (*an(ax, i)).vsrc
+        f((*an(ax, i)).vud, row, &r)
+        put_text(o, (&r.text[0]) as u64, r.n)
     }
-    (*o).start = (*o).n
-    (*o).pend = 0 as u32
-    var r: vlist.VRow = vlist.vrow_new()
-    r.col = col
-    let f: fn(u64, usize, *mut vlist.VRow) = (*an(ax, i)).vsrc
-    f((*an(ax, i)).vud, row, &r)
-    put_text(o, (&r.text[0]) as u64, r.n)
 }
 
 fn a11y_vcell_name(ax: *mut A11y, i: usize, row: usize, col: usize, p: u64, cap: usize) -> usize {
@@ -1835,25 +1935,29 @@ fn a11y_vcell_name(ax: *mut A11y, i: usize, row: usize, col: usize, p: u64, cap:
 }
 
 fn a11y_vcell_state(sc: *mut scene.Scene, ax: *mut A11y, i: usize, row: usize, col: usize) -> u32 {
-    var st: u32 = a11y_vrow_state(sc, ax, i, row)
-    if (st & ST_FOCUSED) != 0 as u32 {
-        if !slot_ok(i) || (*an(ax, i)).vcc != (col + 1) as u32 {
-            st = st & (ST_FOCUSED ^ 4294967295 as u32)
+    unsafe {
+        var st: u32 = a11y_vrow_state(sc, ax, i, row)
+        if (st & ST_FOCUSED) != 0 as u32 {
+            if !slot_ok(i) || (*an(ax, i)).vcc != (col + 1) as u32 {
+                st = st & (ST_FOCUSED ^ 4294967295 as u32)
+            }
         }
+        return st
     }
-    return st
 }
 
 // the rectangle of a cell in whole pixels (x, y, w, h)
 fn a11y_vcell_rect(sc: *mut scene.Scene, ax: *mut A11y, i: usize, row: usize, col: usize, out: *mut [i64; 4]) {
-    let v: *mut vlist.Vlist = vl_of(ax, i)
-    if v as u64 == 0 {
-        return
-    }
-    a11y_vrow_rect(sc, ax, i, row, out)
-    if vlist.vl_columns(v) > 0 && col < vlist.vl_columns(v) {
-        (*out)[0] = (scene.node_x(sc, i) + vlist.vl_col_x(v, col)) as i64
-        (*out)[2] = vlist.vl_col_width(v, col) as i64
+    unsafe {
+        let v: *mut vlist.Vlist = vl_of(ax, i)
+        if v as u64 == 0 {
+            return
+        }
+        a11y_vrow_rect(sc, ax, i, row, out)
+        if vlist.vl_columns(v) > 0 && col < vlist.vl_columns(v) {
+            (*out)[0] = (scene.node_x(sc, i) + vlist.vl_col_x(v, col)) as i64
+            (*out)[2] = vlist.vl_col_width(v, col) as i64
+        }
     }
 }
 
@@ -1872,30 +1976,34 @@ fn a11y_vhead_count(ax: *mut A11y, i: usize) -> usize {
 
 // the title of header cell `col` (copied into p, capacity cap); returns the length
 fn a11y_vhead_name(ax: *mut A11y, i: usize, col: usize, p: u64, cap: usize) -> usize {
-    if col >= a11y_vhead_count(ax, i) {
-        return 0
+    unsafe {
+        if col >= a11y_vhead_count(ax, i) {
+            return 0
+        }
+        let t: str = vlist.vl_col_title(vl_of(ax, i), col)
+        var n: usize = t.n
+        if n > cap {
+            n = cap
+        }
+        if n > 0 {
+            rt.mem_copy(p, t.p as u64, n)
+        }
+        return n
     }
-    let t: str = vlist.vl_col_title(vl_of(ax, i), col)
-    var n: usize = t.n
-    if n > cap {
-        n = cap
-    }
-    if n > 0 {
-        rt.mem_copy(p, t.p as u64, n)
-    }
-    return n
 }
 
 // the rectangle of header cell `col` in whole pixels (x, y, w, h): the header strip above the body
 fn a11y_vhead_rect(sc: *mut scene.Scene, ax: *mut A11y, i: usize, col: usize, out: *mut [i64; 4]) {
-    let v: *mut vlist.Vlist = vl_of(ax, i)
-    if v as u64 == 0 || col >= vlist.vl_columns(v) {
-        return
+    unsafe {
+        let v: *mut vlist.Vlist = vl_of(ax, i)
+        if v as u64 == 0 || col >= vlist.vl_columns(v) {
+            return
+        }
+        (*out)[0] = (scene.node_x(sc, i) + vlist.vl_col_x(v, col)) as i64
+        (*out)[1] = (vlist.vl_body_y(v) - vlist.vl_header_h(v)) as i64
+        (*out)[2] = vlist.vl_col_width(v, col) as i64
+        (*out)[3] = vlist.vl_header_h(v) as i64
     }
-    (*out)[0] = (scene.node_x(sc, i) + vlist.vl_col_x(v, col)) as i64
-    (*out)[1] = (vlist.vl_body_y(v) - vlist.vl_header_h(v)) as i64
-    (*out)[2] = vlist.vl_col_width(v, col) as i64
-    (*out)[3] = vlist.vl_header_h(v) as i64
 }
 
 // THE POINTER PATH (r20). A click at (px, py) in a described tree: which
@@ -1923,11 +2031,13 @@ fn a11y_hit(sc: *mut scene.Scene, ax: *mut A11y, px: f64, py: f64) -> usize {
 // Which virtual row of the bound list `i` lies under the point; NONE (the
 // largest usize) if the point is on no row.
 fn a11y_hit_row(ax: *mut A11y, i: usize, px: f64, py: f64) -> usize {
-    let v: *mut vlist.Vlist = vl_of(ax, i)
-    if v as u64 == 0 {
-        return 0 - 1
+    unsafe {
+        let v: *mut vlist.Vlist = vl_of(ax, i)
+        if v as u64 == 0 {
+            return 0 - 1
+        }
+        return vlist.vl_hit(v, px, py)
     }
-    return vlist.vl_hit(v, px, py)
 }
 
 // ---------------------------------------------------------- JSON EXPORT
@@ -1945,7 +2055,9 @@ fn a11y_hit_row(ax: *mut A11y, i: usize, px: f64, py: f64) -> usize {
 // for a secret), "children" only if there are any. A virtual list's rows come
 // first as children with role listitem and "virtual":true.
 fn put_lit(o: *mut Out, s: str) {
-    put_raw(o, (s.p) as u64, s.n)
+    unsafe {
+        put_raw(o, (s.p) as u64, s.n)
+    }
 }
 
 fn json_state_list(o: *mut Out, st: u32) {
@@ -1991,185 +2103,191 @@ fn json_rect(o: *mut Out, x: i64, y: i64, w: i64, h: i64) {
 }
 
 fn json_vrows(sc: *mut scene.Scene, ax: *mut A11y, i: usize, o: *mut Out) -> bool {
-    let a: usize = a11y_vrow_first(ax, i)
-    let z: usize = a11y_vrow_end(ax, i)
-    var any: bool = false
-    var row: usize = a
-    while row < z {
-        if any {
-            put(o, 44 as u8)
-        }
-        any = true
-        if a11y_vtable(ax, i) {
-            put_lit(o, "{\"role\":\"row\",\"virtual\":true,\"name\":\"")
-        } else {
-            put_lit(o, "{\"role\":\"listitem\",\"virtual\":true,\"name\":\"")
-        }
-        (*o).esc = 1 as u32
-        vrow_name_into(ax, i, row, o)
-        (*o).esc = 0 as u32
-        put(o, 34 as u8)
-        json_state_list(o, a11y_vrow_state(sc, ax, i, row))
-        put_lit(o, ",\"pos\":")
-        put_dec(o, (row + 1) as i64)
-        put_lit(o, ",\"size\":")
-        put_dec(o, a11y_vrow_total(ax, i) as i64)
-        var rc: [i64; 4] = [0; 4]
-        a11y_vrow_rect(sc, ax, i, row, &rc)
-        json_rect(o, rc[0], rc[1], rc[2], rc[3])
-        if a11y_vtable(ax, i) {
-            put_lit(o, ",\"children\":[")
-            let nc: usize = a11y_vcol_count(ax, i)
-            var col: usize = 0
-            while col < nc {
-                if col > 0 {
-                    put(o, 44 as u8)
-                }
-                put_lit(o, "{\"role\":\"cell\",\"virtual\":true,\"name\":\"")
-                (*o).esc = 1 as u32
-                vcell_name_into(ax, i, row, col, o)
-                (*o).esc = 0 as u32
-                put(o, 34 as u8)
-                json_state_list(o, a11y_vcell_state(sc, ax, i, row, col))
-                put_lit(o, ",\"pos\":")
-                put_dec(o, (col + 1) as i64)
-                put_lit(o, ",\"size\":")
-                put_dec(o, nc as i64)
-                var cr: [i64; 4] = [0; 4]
-                a11y_vcell_rect(sc, ax, i, row, col, &cr)
-                json_rect(o, cr[0], cr[1], cr[2], cr[3])
-                put(o, 125 as u8)
-                col = col + 1
-            }
-            put(o, 93 as u8)
-        }
-        put(o, 125 as u8)
-        row = row + 1
-    }
-    return any
-}
-
-// W42: the header cells of a table (role columnheader), after the scene children: the order of the AT-SPI bridge
-fn json_vheads(sc: *mut scene.Scene, ax: *mut A11y, i: usize, o: *mut Out, any: bool) -> bool {
-    let nc: usize = a11y_vhead_count(ax, i)
-    var col: usize = 0
-    var more: bool = any
-    while col < nc {
-        if more {
-            put(o, 44 as u8)
-        }
-        more = true
-        put_lit(o, "{\"role\":\"columnheader\",\"virtual\":true,\"name\":\"")
-        var nb: [u8; 256] = [0; 256]
-        let n: usize = a11y_vhead_name(ax, i, col, (&nb[0]) as u64, 256)
-        var k: usize = 0
-        while k < n {
-            if nb[k] == 34 as u8 || nb[k] == 92 as u8 {
-                put(o, 92 as u8)
-            }
-            put(o, nb[k])
-            k = k + 1
-        }
-        put(o, 34 as u8)
-        json_state_list(o, 0 as u32)
-        put_lit(o, ",\"pos\":")
-        put_dec(o, (col + 1) as i64)
-        put_lit(o, ",\"size\":")
-        put_dec(o, nc as i64)
-        var hr: [i64; 4] = [0; 4]
-        a11y_vhead_rect(sc, ax, i, col, &hr)
-        json_rect(o, hr[0], hr[1], hr[2], hr[3])
-        put(o, 125 as u8)
-        col = col + 1
-    }
-    return more
-}
-
-fn json_node(sc: *mut scene.Scene, ax: *mut A11y, i: usize, o: *mut Out, depth: usize) {
-    if i >= scene.scene_count(sc) || depth > DEPTH_MAX {
-        return
-    }
-    let r: u32 = a11y_role(sc, ax, i)
-    put_lit(o, "{\"role\":\"")
-    put_role(o, r)
-    put(o, 34 as u8)
-    let vor: usize = (*o).n
-    put_lit(o, ",\"name\":\"")
-    (*o).esc = 1 as u32
-    let q: u32 = name_into(sc, ax, i, o)
-    (*o).esc = 0 as u32
-    if q == NAME_NONE {
-        (*o).n = vor
-        if role_is_widget(r) {
-            put_lit(o, ",\"unnamed\":true")
-        }
-    } else {
-        put(o, 34 as u8)
-    }
-    json_state_list(o, a11y_state(sc, ax, i))
-    let e: *mut widget.Widget = scene.node_widget(sc, i)
-    if a11y_has_range(sc, ax, i) {
-        put_lit(o, ",\"value\":")
-        put_dec(o, a11y_value(sc, i))
-        put_lit(o, ",\"min\":")
-        put_dec(o, a11y_min())
-        put_lit(o, ",\"max\":")
-        put_dec(o, a11y_max())
-    }
-    if !own_text_names(r) && !widget.w_is_secret(e) {
-        put_lit(o, ",\"text\":\"")
-        (*o).start = (*o).n
-        (*o).pend = 0 as u32
-        (*o).esc = 1 as u32
-        put_text(o, widget.w_text(e), widget.w_text_len(e))
-        (*o).esc = 0 as u32
-        put(o, 34 as u8)
-    }
-    let pos: usize = a11y_pos(sc, ax, i)
-    if pos > 0 {
-        put_lit(o, ",\"pos\":")
-        put_dec(o, pos as i64)
-        put_lit(o, ",\"size\":")
-        put_dec(o, a11y_set_size(sc, ax, i) as i64)
-    }
-    if slot_ok(i) && (*an(ax, i)).level != 0 as u32 && r == ROLE_HEADING {
-        put_lit(o, ",\"level\":")
-        put_dec(o, (*an(ax, i)).level as i64)
-    }
-    if slot_ok(i) && (*an(ax, i)).live != LIVE_UNSET {
-        put_lit(o, ",\"live\":\"")
-        put_lit(o, a11y_live_name((*an(ax, i)).live))
-        put(o, 34 as u8)
-    }
-    let dvor: usize = (*o).n
-    put_lit(o, ",\"desc\":\"")
-    (*o).esc = 1 as u32
-    let dn: usize = desc_into(sc, ax, i, o)
-    (*o).esc = 0 as u32
-    if dn == 0 {
-        (*o).n = dvor
-    } else {
-        put(o, 34 as u8)
-    }
-    json_rect(o, scene.node_x(sc, i) as i64, scene.node_y(sc, i) as i64,
-        scene.node_w(sc, i) as i64, scene.node_h(sc, i) as i64)
-    let c0: usize = a11y_kid_first(sc, ax, i)
-    if c0 != scene.SCENE_NONE || a11y_vrow_end(ax, i) > a11y_vrow_first(ax, i) || a11y_vhead_count(ax, i) > 0 {
-        put_lit(o, ",\"children\":[")
-        var any: bool = json_vrows(sc, ax, i, o)
-        var c: usize = c0
-        while c != scene.SCENE_NONE {
+    unsafe {
+        let a: usize = a11y_vrow_first(ax, i)
+        let z: usize = a11y_vrow_end(ax, i)
+        var any: bool = false
+        var row: usize = a
+        while row < z {
             if any {
                 put(o, 44 as u8)
             }
             any = true
-            json_node(sc, ax, c, o, depth + 1)
-            c = a11y_kid_next(sc, ax, c)
+            if a11y_vtable(ax, i) {
+                put_lit(o, "{\"role\":\"row\",\"virtual\":true,\"name\":\"")
+            } else {
+                put_lit(o, "{\"role\":\"listitem\",\"virtual\":true,\"name\":\"")
+            }
+            (*o).esc = 1 as u32
+            vrow_name_into(ax, i, row, o)
+            (*o).esc = 0 as u32
+            put(o, 34 as u8)
+            json_state_list(o, a11y_vrow_state(sc, ax, i, row))
+            put_lit(o, ",\"pos\":")
+            put_dec(o, (row + 1) as i64)
+            put_lit(o, ",\"size\":")
+            put_dec(o, a11y_vrow_total(ax, i) as i64)
+            var rc: [i64; 4] = [0; 4]
+            a11y_vrow_rect(sc, ax, i, row, &rc)
+            json_rect(o, rc[0], rc[1], rc[2], rc[3])
+            if a11y_vtable(ax, i) {
+                put_lit(o, ",\"children\":[")
+                let nc: usize = a11y_vcol_count(ax, i)
+                var col: usize = 0
+                while col < nc {
+                    if col > 0 {
+                        put(o, 44 as u8)
+                    }
+                    put_lit(o, "{\"role\":\"cell\",\"virtual\":true,\"name\":\"")
+                    (*o).esc = 1 as u32
+                    vcell_name_into(ax, i, row, col, o)
+                    (*o).esc = 0 as u32
+                    put(o, 34 as u8)
+                    json_state_list(o, a11y_vcell_state(sc, ax, i, row, col))
+                    put_lit(o, ",\"pos\":")
+                    put_dec(o, (col + 1) as i64)
+                    put_lit(o, ",\"size\":")
+                    put_dec(o, nc as i64)
+                    var cr: [i64; 4] = [0; 4]
+                    a11y_vcell_rect(sc, ax, i, row, col, &cr)
+                    json_rect(o, cr[0], cr[1], cr[2], cr[3])
+                    put(o, 125 as u8)
+                    col = col + 1
+                }
+                put(o, 93 as u8)
+            }
+            put(o, 125 as u8)
+            row = row + 1
         }
-        any = json_vheads(sc, ax, i, o, any)
-        put(o, 93 as u8)
+        return any
     }
-    put(o, 125 as u8)
+}
+
+// W42: the header cells of a table (role columnheader), after the scene children: the order of the AT-SPI bridge
+fn json_vheads(sc: *mut scene.Scene, ax: *mut A11y, i: usize, o: *mut Out, any: bool) -> bool {
+    unsafe {
+        let nc: usize = a11y_vhead_count(ax, i)
+        var col: usize = 0
+        var more: bool = any
+        while col < nc {
+            if more {
+                put(o, 44 as u8)
+            }
+            more = true
+            put_lit(o, "{\"role\":\"columnheader\",\"virtual\":true,\"name\":\"")
+            var nb: [u8; 256] = [0; 256]
+            let n: usize = a11y_vhead_name(ax, i, col, (&nb[0]) as u64, 256)
+            var k: usize = 0
+            while k < n {
+                if nb[k] == 34 as u8 || nb[k] == 92 as u8 {
+                    put(o, 92 as u8)
+                }
+                put(o, nb[k])
+                k = k + 1
+            }
+            put(o, 34 as u8)
+            json_state_list(o, 0 as u32)
+            put_lit(o, ",\"pos\":")
+            put_dec(o, (col + 1) as i64)
+            put_lit(o, ",\"size\":")
+            put_dec(o, nc as i64)
+            var hr: [i64; 4] = [0; 4]
+            a11y_vhead_rect(sc, ax, i, col, &hr)
+            json_rect(o, hr[0], hr[1], hr[2], hr[3])
+            put(o, 125 as u8)
+            col = col + 1
+        }
+        return more
+    }
+}
+
+fn json_node(sc: *mut scene.Scene, ax: *mut A11y, i: usize, o: *mut Out, depth: usize) {
+    unsafe {
+        if i >= scene.scene_count(sc) || depth > DEPTH_MAX {
+            return
+        }
+        let r: u32 = a11y_role(sc, ax, i)
+        put_lit(o, "{\"role\":\"")
+        put_role(o, r)
+        put(o, 34 as u8)
+        let vor: usize = (*o).n
+        put_lit(o, ",\"name\":\"")
+        (*o).esc = 1 as u32
+        let q: u32 = name_into(sc, ax, i, o)
+        (*o).esc = 0 as u32
+        if q == NAME_NONE {
+            (*o).n = vor
+            if role_is_widget(r) {
+                put_lit(o, ",\"unnamed\":true")
+            }
+        } else {
+            put(o, 34 as u8)
+        }
+        json_state_list(o, a11y_state(sc, ax, i))
+        let e: *mut widget.Widget = scene.node_widget(sc, i)
+        if a11y_has_range(sc, ax, i) {
+            put_lit(o, ",\"value\":")
+            put_dec(o, a11y_value(sc, i))
+            put_lit(o, ",\"min\":")
+            put_dec(o, a11y_min())
+            put_lit(o, ",\"max\":")
+            put_dec(o, a11y_max())
+        }
+        if !own_text_names(r) && !widget.w_is_secret(e) {
+            put_lit(o, ",\"text\":\"")
+            (*o).start = (*o).n
+            (*o).pend = 0 as u32
+            (*o).esc = 1 as u32
+            put_text(o, widget.w_text(e), widget.w_text_len(e))
+            (*o).esc = 0 as u32
+            put(o, 34 as u8)
+        }
+        let pos: usize = a11y_pos(sc, ax, i)
+        if pos > 0 {
+            put_lit(o, ",\"pos\":")
+            put_dec(o, pos as i64)
+            put_lit(o, ",\"size\":")
+            put_dec(o, a11y_set_size(sc, ax, i) as i64)
+        }
+        if slot_ok(i) && (*an(ax, i)).level != 0 as u32 && r == ROLE_HEADING {
+            put_lit(o, ",\"level\":")
+            put_dec(o, (*an(ax, i)).level as i64)
+        }
+        if slot_ok(i) && (*an(ax, i)).live != LIVE_UNSET {
+            put_lit(o, ",\"live\":\"")
+            put_lit(o, a11y_live_name((*an(ax, i)).live))
+            put(o, 34 as u8)
+        }
+        let dvor: usize = (*o).n
+        put_lit(o, ",\"desc\":\"")
+        (*o).esc = 1 as u32
+        let dn: usize = desc_into(sc, ax, i, o)
+        (*o).esc = 0 as u32
+        if dn == 0 {
+            (*o).n = dvor
+        } else {
+            put(o, 34 as u8)
+        }
+        json_rect(o, scene.node_x(sc, i) as i64, scene.node_y(sc, i) as i64,
+            scene.node_w(sc, i) as i64, scene.node_h(sc, i) as i64)
+        let c0: usize = a11y_kid_first(sc, ax, i)
+        if c0 != scene.SCENE_NONE || a11y_vrow_end(ax, i) > a11y_vrow_first(ax, i) || a11y_vhead_count(ax, i) > 0 {
+            put_lit(o, ",\"children\":[")
+            var any: bool = json_vrows(sc, ax, i, o)
+            var c: usize = c0
+            while c != scene.SCENE_NONE {
+                if any {
+                    put(o, 44 as u8)
+                }
+                any = true
+                json_node(sc, ax, c, o, depth + 1)
+                c = a11y_kid_next(sc, ax, c)
+            }
+            any = json_vheads(sc, ax, i, o, any)
+            put(o, 93 as u8)
+        }
+        put(o, 125 as u8)
+    }
 }
 
 fn a11y_dump_json(sc: *mut scene.Scene, ax: *mut A11y, p: u64, cap: usize) -> usize {
@@ -2187,79 +2305,83 @@ fn a11y_dump_json(sc: *mut scene.Scene, ax: *mut A11y, p: u64, cap: usize) -> us
 //     listitem "Row 7" selected pos=8/100000 virtual @x,y wxh
 fn dump_vrows(sc: *mut scene.Scene, ax: *mut A11y, i: usize, o: *mut Out,
     depth: usize) {
-    let a: usize = a11y_vrow_first(ax, i)
-    let z: usize = a11y_vrow_end(ax, i)
-    var row: usize = a
-    while row < z {
-        var k: usize = 0
-        while k < depth {
+    unsafe {
+        let a: usize = a11y_vrow_first(ax, i)
+        let z: usize = a11y_vrow_end(ax, i)
+        var row: usize = a
+        while row < z {
+            var k: usize = 0
+            while k < depth {
+                put(o, 32 as u8)
+                put(o, 32 as u8)
+                k = k + 1
+            }
+            if a11y_vtable(ax, i) {
+                put_lit(o, "row \"")
+            } else {
+                put_lit(o, "listitem \"")
+            }
+            (*o).esc = 1 as u32
+            vrow_name_into(ax, i, row, o)
+            (*o).esc = 0 as u32
+            put(o, 34 as u8)
+            put_flags(o, a11y_vrow_state(sc, ax, i, row))
+            put_lit(o, " pos=")
+            put_dec(o, (row + 1) as i64)
+            put(o, 47 as u8)
+            put_dec(o, a11y_vrow_total(ax, i) as i64)
+            put_lit(o, " virtual @")
+            var rc: [i64; 4] = [0; 4]
+            a11y_vrow_rect(sc, ax, i, row, &rc)
+            put_dec(o, rc[0])
+            put(o, 44 as u8)
+            put_dec(o, rc[1])
             put(o, 32 as u8)
-            put(o, 32 as u8)
-            k = k + 1
+            put_dec(o, rc[2])
+            put(o, 120 as u8)
+            put_dec(o, rc[3])
+            put(o, 10 as u8)
+            dump_vcells(sc, ax, i, row, o, depth + 1)
+            row = row + 1
         }
-        if a11y_vtable(ax, i) {
-            put_lit(o, "row \"")
-        } else {
-            put_lit(o, "listitem \"")
-        }
-        (*o).esc = 1 as u32
-        vrow_name_into(ax, i, row, o)
-        (*o).esc = 0 as u32
-        put(o, 34 as u8)
-        put_flags(o, a11y_vrow_state(sc, ax, i, row))
-        put_lit(o, " pos=")
-        put_dec(o, (row + 1) as i64)
-        put(o, 47 as u8)
-        put_dec(o, a11y_vrow_total(ax, i) as i64)
-        put_lit(o, " virtual @")
-        var rc: [i64; 4] = [0; 4]
-        a11y_vrow_rect(sc, ax, i, row, &rc)
-        put_dec(o, rc[0])
-        put(o, 44 as u8)
-        put_dec(o, rc[1])
-        put(o, 32 as u8)
-        put_dec(o, rc[2])
-        put(o, 120 as u8)
-        put_dec(o, rc[3])
-        put(o, 10 as u8)
-        dump_vcells(sc, ax, i, row, o, depth + 1)
-        row = row + 1
     }
 }
 
 // the cells of one virtual table row:     cell "Anna" focused pos=1/3 virtual @x,y wxh
 fn dump_vcells(sc: *mut scene.Scene, ax: *mut A11y, i: usize, row: usize, o: *mut Out, depth: usize) {
-    let nc: usize = a11y_vcol_count(ax, i)
-    var col: usize = 0
-    while col < nc {
-        var k: usize = 0
-        while k < depth {
+    unsafe {
+        let nc: usize = a11y_vcol_count(ax, i)
+        var col: usize = 0
+        while col < nc {
+            var k: usize = 0
+            while k < depth {
+                put(o, 32 as u8)
+                put(o, 32 as u8)
+                k = k + 1
+            }
+            put_lit(o, "cell \"")
+            (*o).esc = 1 as u32
+            vcell_name_into(ax, i, row, col, o)
+            (*o).esc = 0 as u32
+            put(o, 34 as u8)
+            put_flags(o, a11y_vcell_state(sc, ax, i, row, col))
+            put_lit(o, " pos=")
+            put_dec(o, (col + 1) as i64)
+            put(o, 47 as u8)
+            put_dec(o, nc as i64)
+            put_lit(o, " virtual @")
+            var rc: [i64; 4] = [0; 4]
+            a11y_vcell_rect(sc, ax, i, row, col, &rc)
+            put_dec(o, rc[0])
+            put(o, 44 as u8)
+            put_dec(o, rc[1])
             put(o, 32 as u8)
-            put(o, 32 as u8)
-            k = k + 1
+            put_dec(o, rc[2])
+            put(o, 120 as u8)
+            put_dec(o, rc[3])
+            put(o, 10 as u8)
+            col = col + 1
         }
-        put_lit(o, "cell \"")
-        (*o).esc = 1 as u32
-        vcell_name_into(ax, i, row, col, o)
-        (*o).esc = 0 as u32
-        put(o, 34 as u8)
-        put_flags(o, a11y_vcell_state(sc, ax, i, row, col))
-        put_lit(o, " pos=")
-        put_dec(o, (col + 1) as i64)
-        put(o, 47 as u8)
-        put_dec(o, nc as i64)
-        put_lit(o, " virtual @")
-        var rc: [i64; 4] = [0; 4]
-        a11y_vcell_rect(sc, ax, i, row, col, &rc)
-        put_dec(o, rc[0])
-        put(o, 44 as u8)
-        put_dec(o, rc[1])
-        put(o, 32 as u8)
-        put_dec(o, rc[2])
-        put(o, 120 as u8)
-        put_dec(o, rc[3])
-        put(o, 10 as u8)
-        col = col + 1
     }
 }
 
@@ -2269,35 +2391,41 @@ const LIVE_POLITE: u32 = 2
 const LIVE_ASSERTIVE: u32 = 3
 
 fn a11y_set_live(ax: *mut A11y, i: usize, mode: u32) {
-    if !slot_ok(i) || mode > LIVE_ASSERTIVE {
-        return
+    unsafe {
+        if !slot_ok(i) || mode > LIVE_ASSERTIVE {
+            return
+        }
+        (*an(ax, i)).live = mode
+        (*an(ax, i)).ls = 0 as u32
     }
-    (*an(ax, i)).live = mode
-    (*an(ax, i)).ls = 0 as u32
 }
 
 fn a11y_live(sc: *mut scene.Scene, ax: *mut A11y, i: usize) -> u32 {
-    if i >= scene.scene_count(sc) || !slot_ok(i) {
+    unsafe {
+        if i >= scene.scene_count(sc) || !slot_ok(i) {
+            return LIVE_OFF
+        }
+        var m: u32 = LIVE_UNSET
+        if (*ax).a != 0 && i < (*ax).ahi {
+            m = (*an(ax, i)).live
+        }
+        if m != LIVE_UNSET {
+            return m
+        }
+        if a11y_role(sc, ax, i) == ROLE_STATUS {
+            return LIVE_POLITE
+        }
         return LIVE_OFF
     }
-    var m: u32 = LIVE_UNSET
-    if (*ax).a != 0 && i < (*ax).ahi {
-        m = (*an(ax, i)).live
-    }
-    if m != LIVE_UNSET {
-        return m
-    }
-    if a11y_role(sc, ax, i) == ROLE_STATUS {
-        return LIVE_POLITE
-    }
-    return LIVE_OFF
 }
 
 fn a11y_live_explicit(ax: *mut A11y, i: usize) -> u32 {
-    if !slot_ok(i) || (*ax).a == 0 || i >= (*ax).ahi {
-        return LIVE_UNSET
+    unsafe {
+        if !slot_ok(i) || (*ax).a == 0 || i >= (*ax).ahi {
+            return LIVE_UNSET
+        }
+        return (*an(ax, i)).live
     }
-    return (*an(ax, i)).live
 }
 
 fn a11y_live_name(mode: u32) -> str {
@@ -2313,58 +2441,66 @@ fn announce_mode(mode: u32) -> u32 {
 }
 
 fn a11y_announce(ax: *mut A11y, text: str, mode: u32) -> bool {
-    let m: u32 = announce_mode(mode)
-    if m == announce.MODE_NONE || text.n == 0 {
-        return false
+    unsafe {
+        let m: u32 = announce_mode(mode)
+        if m == announce.MODE_NONE || text.n == 0 {
+            return false
+        }
+        if (*ax).q == 0 {
+            (*ax).q = announce.ring_alloc()
+        }
+        return announce.ring_push((*ax).q, text, m)
     }
-    if (*ax).q == 0 {
-        (*ax).q = announce.ring_alloc()
-    }
-    return announce.ring_push((*ax).q, text, m)
 }
 
 fn a11y_announce_seq(ax: *mut A11y) -> u64 {
-    return announce.ring_seq((*ax).q)
+    unsafe {
+        return announce.ring_seq((*ax).q)
+    }
 }
 
 fn a11y_announce_get(ax: *mut A11y, seq: u64, p: u64, cap: usize, mode: *mut u32) -> usize {
-    var m: u32 = 0 as u32
-    let n: usize = announce.ring_get((*ax).q, seq, p, cap, &m)
-    if n == 0 {
-        return 0
+    unsafe {
+        var m: u32 = 0 as u32
+        let n: usize = announce.ring_get((*ax).q, seq, p, cap, &m)
+        if n == 0 {
+            return 0
+        }
+        *mode = LIVE_POLITE
+        if m == announce.MODE_ASSERTIVE {
+            *mode = LIVE_ASSERTIVE
+        }
+        return n
     }
-    *mode = LIVE_POLITE
-    if m == announce.MODE_ASSERTIVE {
-        *mode = LIVE_ASSERTIVE
-    }
-    return n
 }
 
 fn a11y_live_sync(sc: *mut scene.Scene, ax: *mut A11y) -> usize {
-    var sent: usize = 0
-    var buf: [u8; 160] = [0 as u8; 160]
-    var n: usize = scene.scene_count(sc)
-    if n > A11Y_MAX {
-        n = A11Y_MAX
-    }
-    var i: usize = 0
-    while i < n {
-        let mode: u32 = a11y_live(sc, ax, i)
-        if mode == LIVE_OFF || a11y_hidden(sc, ax, i) {
-            i = i + 1
-            continue
+    unsafe {
+        var sent: usize = 0
+        var buf: [u8; 160] = [0 as u8; 160]
+        var n: usize = scene.scene_count(sc)
+        if n > A11Y_MAX {
+            n = A11Y_MAX
         }
-        let k: usize = a11y_name(sc, ax, i, (&buf[0]) as u64, 160)
-        let h: u32 = hash.fnv1a32((&buf[0]) as u64, k)
-        let a: *mut Ann = an(ax, i)
-        if (*a).ls != 0 as u32 && (*a).lh != h && k > 0 {
-            if a11y_announce(ax, str { p: ((&buf[0]) as u64) as *mut u8, n: k }, mode) {
-                sent = sent + 1
+        var i: usize = 0
+        while i < n {
+            let mode: u32 = a11y_live(sc, ax, i)
+            if mode == LIVE_OFF || a11y_hidden(sc, ax, i) {
+                i = i + 1
+                continue
             }
+            let k: usize = a11y_name(sc, ax, i, (&buf[0]) as u64, 160)
+            let h: u32 = hash.fnv1a32((&buf[0]) as u64, k)
+            let a: *mut Ann = an(ax, i)
+            if (*a).ls != 0 as u32 && (*a).lh != h && k > 0 {
+                if a11y_announce(ax, str { p: ((&buf[0]) as u64) as *mut u8, n: k }, mode) {
+                    sent = sent + 1
+                }
+            }
+            (*a).lh = h
+            (*a).ls = 1 as u32
+            i = i + 1
         }
-        (*a).lh = h
-        (*a).ls = 1 as u32
-        i = i + 1
+        return sent
     }
-    return sent
 }
