@@ -49,7 +49,9 @@ static mut L_KEEP: u32 = 3
 static mut L_STDERR: bool = false
 
 fn log_path() -> str {
-    return str { p: (&L_PATH[0]) as *mut u8, n: L_NPATH }
+    unsafe {
+        return str { p: (&L_PATH[0]) as *mut u8, n: L_NPATH }
+    }
 }
 
 fn log_level() -> u32 {
@@ -65,52 +67,56 @@ fn log_mirror_stderr(on: bool) {
 }
 
 fn open_file() -> bool {
-    if L_NPATH == 0 {
-        return false
+    unsafe {
+        if L_NPATH == 0 {
+            return false
+        }
+        var c: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&c, (&L_PATH[0]) as u64, L_NPATH)
+        rt.buf_push(&c, 0 as u8)
+        let fd: i64 = syscall(2, rt.buf_ptr(&c) as i64, O_APPEND_CREATE, 420, 0, 0, 0)
+        rt.buf_free(&c)
+        if fd < 0 {
+            return false
+        }
+        L_FD = fd
+        let info: fs.FileInfo = fs.stat(log_path()) catch | e | fs.FileInfo { kind: 0 as u8, mode: 0 as u32, size: 0 as u64, mtime_ns: 0 }
+        L_SIZE = info.size
+        return true
     }
-    var c: rt.Buf = rt.buf_new()
-    rt.buf_push_bytes(&c, (&L_PATH[0]) as u64, L_NPATH)
-    rt.buf_push(&c, 0 as u8)
-    let fd: i64 = syscall(2, rt.buf_ptr(&c) as i64, O_APPEND_CREATE, 420, 0, 0, 0)
-    rt.buf_free(&c)
-    if fd < 0 {
-        return false
-    }
-    L_FD = fd
-    let info: fs.FileInfo = fs.stat(log_path()) catch | e | fs.FileInfo { kind: 0 as u8, mode: 0 as u32, size: 0 as u64, mtime_ns: 0 }
-    L_SIZE = info.size
-    return true
 }
 
 // Starts logging to <dir>/<name>.log. `level` is the lowest level written.
 // Returns false (and logs nothing) when the file cannot be opened.
 fn log_open(dir: str, name: str, level: u32, max_bytes: u64, keep: u32) -> bool {
-    log_close()
-    if dir.n == 0 || name.n == 0 || dir.n + name.n + 6 > 511 {
-        return false
-    }
-    let made: bool = fs.mkdir_all(dir) catch false
-    var p: rt.Buf = rt.buf_new()
-    util.buf_push_str(&p, dir)
-    if dir.n > 0 && rt.ld8(dir.p as u64, dir.n - 1) != 47 as u8 {
-        rt.buf_push(&p, 47 as u8)
-    }
-    util.buf_push_str(&p, name)
-    util.buf_push_str(&p, ".log")
-    if rt.buf_len(&p) > 511 {
+    unsafe {
+        log_close()
+        if dir.n == 0 || name.n == 0 || dir.n + name.n + 6 > 511 {
+            return false
+        }
+        let made: bool = fs.mkdir_all(dir) catch false
+        var p: rt.Buf = rt.buf_new()
+        util.buf_push_str(&p, dir)
+        if dir.n > 0 && rt.ld8(dir.p as u64, dir.n - 1) != 47 as u8 {
+            rt.buf_push(&p, 47 as u8)
+        }
+        util.buf_push_str(&p, name)
+        util.buf_push_str(&p, ".log")
+        if rt.buf_len(&p) > 511 {
+            rt.buf_free(&p)
+            return false
+        }
+        rt.mem_copy((&L_PATH[0]) as u64, rt.buf_ptr(&p), rt.buf_len(&p))
+        L_NPATH = rt.buf_len(&p)
         rt.buf_free(&p)
-        return false
+        L_LEVEL = level
+        L_MAX = max_bytes
+        if L_MAX < 4096 as u64 {
+            L_MAX = 4096
+        }
+        L_KEEP = keep
+        return open_file()
     }
-    rt.mem_copy((&L_PATH[0]) as u64, rt.buf_ptr(&p), rt.buf_len(&p))
-    L_NPATH = rt.buf_len(&p)
-    rt.buf_free(&p)
-    L_LEVEL = level
-    L_MAX = max_bytes
-    if L_MAX < 4096 as u64 {
-        L_MAX = 4096
-    }
-    L_KEEP = keep
-    return open_file()
 }
 
 fn log_close() {
@@ -122,10 +128,12 @@ fn log_close() {
 
 // path of the k-th rotated file: <name>.log.k
 fn rotated(k: u32, out: *mut rt.Buf) {
-    rt.buf_clear(out)
-    rt.buf_push_bytes(out, (&L_PATH[0]) as u64, L_NPATH)
-    rt.buf_push(out, 46 as u8)
-    rt.buf_push_dec_u64(out, k as u64)
+    unsafe {
+        rt.buf_clear(out)
+        rt.buf_push_bytes(out, (&L_PATH[0]) as u64, L_NPATH)
+        rt.buf_push(out, 46 as u8)
+        rt.buf_push_dec_u64(out, k as u64)
+    }
 }
 
 fn rotate() {
@@ -165,57 +173,59 @@ fn level_name(l: u32) -> str {
 }
 
 fn log_write(level: u32, tag: str, msg: str) {
-    if level < L_LEVEL {
-        return
-    }
-    var line: rt.Buf = rt.buf_new()
-    let now: i64 = time.now_unix_ms()
-    let t: time.DateTime = time.civil_from_unix(now)
-    util.push_dec_pad(&line, t.year as u64, 4)
-    rt.buf_push(&line, 45 as u8)
-    util.push_dec_pad(&line, t.month as u64, 2)
-    rt.buf_push(&line, 45 as u8)
-    util.push_dec_pad(&line, t.day as u64, 2)
-    rt.buf_push(&line, 84 as u8)
-    util.push_dec_pad(&line, t.hour as u64, 2)
-    rt.buf_push(&line, 58 as u8)
-    util.push_dec_pad(&line, t.minute as u64, 2)
-    rt.buf_push(&line, 58 as u8)
-    util.push_dec_pad(&line, t.second as u64, 2)
-    rt.buf_push(&line, 46 as u8)
-    util.push_dec_pad(&line, t.ms as u64, 3)
-    rt.buf_push(&line, 90 as u8)
-    rt.buf_push(&line, 32 as u8)
-    util.buf_push_str(&line, level_name(level))
-    rt.buf_push(&line, 32 as u8)
-    util.buf_push_str(&line, tag)
-    util.buf_push_str(&line, ": ")
-    // one line: a newline inside the message becomes a space
-    var i: usize = 0
-    while i < msg.n {
-        var ch: u8 = rt.ld8(msg.p as u64, i)
-        if ch == 10 as u8 || ch == 13 as u8 {
-            ch = 32 as u8
+    unsafe {
+        if level < L_LEVEL {
+            return
         }
-        rt.buf_push(&line, ch)
-        i = i + 1
-    }
-    rt.buf_push(&line, 10 as u8)
-    if L_FD >= 0 {
-        if L_SIZE + rt.buf_len(&line) as u64 > L_MAX {
-            rotate()
+        var line: rt.Buf = rt.buf_new()
+        let now: i64 = time.now_unix_ms()
+        let t: time.DateTime = time.civil_from_unix(now)
+        util.push_dec_pad(&line, t.year as u64, 4)
+        rt.buf_push(&line, 45 as u8)
+        util.push_dec_pad(&line, t.month as u64, 2)
+        rt.buf_push(&line, 45 as u8)
+        util.push_dec_pad(&line, t.day as u64, 2)
+        rt.buf_push(&line, 84 as u8)
+        util.push_dec_pad(&line, t.hour as u64, 2)
+        rt.buf_push(&line, 58 as u8)
+        util.push_dec_pad(&line, t.minute as u64, 2)
+        rt.buf_push(&line, 58 as u8)
+        util.push_dec_pad(&line, t.second as u64, 2)
+        rt.buf_push(&line, 46 as u8)
+        util.push_dec_pad(&line, t.ms as u64, 3)
+        rt.buf_push(&line, 90 as u8)
+        rt.buf_push(&line, 32 as u8)
+        util.buf_push_str(&line, level_name(level))
+        rt.buf_push(&line, 32 as u8)
+        util.buf_push_str(&line, tag)
+        util.buf_push_str(&line, ": ")
+        // one line: a newline inside the message becomes a space
+        var i: usize = 0
+        while i < msg.n {
+            var ch: u8 = rt.ld8(msg.p as u64, i)
+            if ch == 10 as u8 || ch == 13 as u8 {
+                ch = 32 as u8
+            }
+            rt.buf_push(&line, ch)
+            i = i + 1
         }
+        rt.buf_push(&line, 10 as u8)
         if L_FD >= 0 {
-            let w: i64 = syscall(1, L_FD, rt.buf_ptr(&line) as i64, rt.buf_len(&line) as i64, 0, 0, 0)
-            if w > 0 {
-                L_SIZE = L_SIZE + w as u64
+            if L_SIZE + rt.buf_len(&line) as u64 > L_MAX {
+                rotate()
+            }
+            if L_FD >= 0 {
+                let w: i64 = syscall(1, L_FD, rt.buf_ptr(&line) as i64, rt.buf_len(&line) as i64, 0, 0, 0)
+                if w > 0 {
+                    L_SIZE = L_SIZE + w as u64
+                }
             }
         }
+        if L_STDERR {
+            syscall(1, 2, rt.buf_ptr(&line) as i64, rt.buf_len(&line) as i64, 0, 0, 0)
+        }
+        rt.buf_free(&line)
     }
-    if L_STDERR {
-        syscall(1, 2, rt.buf_ptr(&line) as i64, rt.buf_len(&line) as i64, 0, 0, 0)
-    }
-    rt.buf_free(&line)
 }
 
 fn log_debug(tag: str, msg: str) { log_write(LOG_DEBUG, tag, msg) }

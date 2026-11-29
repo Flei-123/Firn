@@ -27,35 +27,39 @@ export {
 }
 
 fn style_of(styles: Gc[GcMap], k: Gc[Node], fallback: Gc[Style]) -> Gc[Style] {
-    let s: Gc[Style] = gcmap_get_value[Style](styles, k as *mut u8 as u64)
-    if s == gc_null[Style]() {
-        return fallback
+    unsafe {
+        let s: Gc[Style] = gcmap_get_value[Style](styles, k as *mut u8 as u64)
+        if s == gc_null[Style]() {
+            return fallback
+        }
+        return s
     }
-    return s
 }
 
 // Is the text node nothing but white space? Walked over the STRANDS, not
 // with `chain_at` -- the latter is O(n/28) per character and would turn
 // the check into O(n^2) on a long paragraph.
 fn chain_all_space(k: Gc[Chain]) -> bool {
-    if k == gc_null[Chain]() {
+    unsafe {
+        if k == gc_null[Chain]() {
+            return true
+        }
+        var s: Gc[Strand] = k.first
+        while s != gc_null[Strand]() {
+            var i: usize = 0
+            let n: usize = s.len as usize
+            while i < n {
+                let c: u32 = s.chars[i]
+                if c != 32 as u32 && c != 9 as u32 && c != 10 as u32 &&
+                c != 13 as u32 && c != 12 as u32 {
+                    return false
+                }
+                i = i + 1
+            }
+            s = s.next
+        }
         return true
     }
-    var s: Gc[Strand] = k.first
-    while s != gc_null[Strand]() {
-        var i: usize = 0
-        let n: usize = s.len as usize
-        while i < n {
-            let c: u32 = s.chars[i]
-            if c != 32 as u32 && c != 9 as u32 && c != 10 as u32 &&
-            c != 13 as u32 && c != 12 as u32 {
-                return false
-            }
-            i = i + 1
-        }
-        s = s.next
-    }
-    return true
 }
 
 // The same question, but knowing whether the parent is a FLEX CONTAINER.
@@ -164,55 +168,57 @@ fn build_node(k: Gc[Node], styles: Gc[GcMap], parent_style: Gc[Style],
 fn build_node_in(k: Gc[Node], styles: Gc[GcMap], parent_style: Gc[Style],
     nm: *mut names.Names, root: bool, flex_item: bool)
 -> AllocError!Gc[Box] {
-    if k.kind == node.K_TEXT {
-        let b = try box.box_new(box.BK_TEXT, parent_style, k)
+    unsafe {
+        if k.kind == node.K_TEXT {
+            let b = try box.box_new(box.BK_TEXT, parent_style, k)
+            return b
+        }
+        if k.kind != node.K_ELEM {
+            return gc_null[Box]()
+        }
+        let s: Gc[Style] = style_of(styles, k, parent_style)
+        if cascade.style_display(s) == cascade.D_NONE {
+            return gc_null[Box]()
+        }
+        let pos: u32 = cascade.style_position(s)
+        let abs: bool = pos == cascade.POS_ABSOLUTE || pos == cascade.POS_FIXED
+        var flt: u32 = cascade.style_float(s)
+        if abs {
+            flt = cascade.FLOAT_NONE // `position: absolute` beats `float`
+        }
+        let out_of_flow: bool = abs || flt != cascade.FLOAT_NONE
+        let kind: u32 = box_kind_in(s, out_of_flow, flex_item)
+        let b = try box.box_new(kind, s, k)
+        if abs {
+            b.flags = b.flags | box.F_ABS
+        }
+        if flt != cascade.FLOAT_NONE {
+            b.flags = b.flags | box.F_FLOAT
+        }
+        if bfc_for(s, kind, out_of_flow, root, flex_item) {
+            b.flags = b.flags | box.F_BFC
+        }
+        let disp: u32 = cascade.style_display(s)
+        if disp == cascade.D_FLEX || disp == cascade.D_INLINE_FLEX {
+            b.flags = b.flags | box.F_FLEX_BOX
+        }
+        if flex_item && !abs {
+            // Remembered because the PAINT ORDER needs it: a flex item with a
+            // `z-index` makes a stacking context although it is not
+            // positioned (css-flexbox-1, 4.3), and by the time the order is
+            // computed nobody can see any more whose child this box was.
+            b.flags = b.flags | box.F_FLEX_ITEM
+        }
+        if is_br(k, nm) {
+            // `<br>` is not a box but a forced break. It is kept as an empty
+            // inline box and recognized again in the inline layout.
+            b.kind = box.BK_INLINE
+            b.flags = b.flags | box.F_REPLACED
+            return b
+        }
+        let ok: bool = try build_children(b, k, styles, s, nm)
         return b
     }
-    if k.kind != node.K_ELEM {
-        return gc_null[Box]()
-    }
-    let s: Gc[Style] = style_of(styles, k, parent_style)
-    if cascade.style_display(s) == cascade.D_NONE {
-        return gc_null[Box]()
-    }
-    let pos: u32 = cascade.style_position(s)
-    let abs: bool = pos == cascade.POS_ABSOLUTE || pos == cascade.POS_FIXED
-    var flt: u32 = cascade.style_float(s)
-    if abs {
-        flt = cascade.FLOAT_NONE // `position: absolute` beats `float`
-    }
-    let out_of_flow: bool = abs || flt != cascade.FLOAT_NONE
-    let kind: u32 = box_kind_in(s, out_of_flow, flex_item)
-    let b = try box.box_new(kind, s, k)
-    if abs {
-        b.flags = b.flags | box.F_ABS
-    }
-    if flt != cascade.FLOAT_NONE {
-        b.flags = b.flags | box.F_FLOAT
-    }
-    if bfc_for(s, kind, out_of_flow, root, flex_item) {
-        b.flags = b.flags | box.F_BFC
-    }
-    let disp: u32 = cascade.style_display(s)
-    if disp == cascade.D_FLEX || disp == cascade.D_INLINE_FLEX {
-        b.flags = b.flags | box.F_FLEX_BOX
-    }
-    if flex_item && !abs {
-        // Remembered because the PAINT ORDER needs it: a flex item with a
-        // `z-index` makes a stacking context although it is not
-        // positioned (css-flexbox-1, 4.3), and by the time the order is
-        // computed nobody can see any more whose child this box was.
-        b.flags = b.flags | box.F_FLEX_ITEM
-    }
-    if is_br(k, nm) {
-        // `<br>` is not a box but a forced break. It is kept as an empty
-        // inline box and recognized again in the inline layout.
-        b.kind = box.BK_INLINE
-        b.flags = b.flags | box.F_REPLACED
-        return b
-    }
-    let ok: bool = try build_children(b, k, styles, s, nm)
-    return b
 }
 
 // Does this elem have at least one block-level child box? Asked BEFORE
@@ -221,128 +227,134 @@ fn build_node_in(k: Gc[Node], styles: Gc[GcMap], parent_style: Gc[Style],
 // moving what has already been built.
 fn has_block_children(k: Gc[Node], styles: Gc[GcMap], parent_style: Gc[Style],
     flex_parent: bool) -> bool {
-    if flex_parent {
-        // In a flex container EVERY child is block-level, and a run of
-        // text between two items becomes an anonymous flex item
-        // (css-flexbox-1, 4). Answering `true` here is what makes that
-        // anonymous box appear.
-        return true
-    }
-    var c: Gc[Node] = k.first_child
-    while c != gc_null[Node]() {
-        if c.kind == node.K_ELEM {
-            let s: Gc[Style] = style_of(styles, c, parent_style)
-            if cascade.style_display(s) != cascade.D_NONE {
-                let pos: u32 = cascade.style_position(s)
-                let abs: bool = pos == cascade.POS_ABSOLUTE ||
-                pos == cascade.POS_FIXED
-                let flt: bool = cascade.style_float(s) != cascade.FLOAT_NONE
-                if !abs && !flt {
-                    let kind: u32 = box_kind_in(s, false, flex_parent)
-                    if box.is_block_level(kind) {
-                        return true
+    unsafe {
+        if flex_parent {
+            // In a flex container EVERY child is block-level, and a run of
+            // text between two items becomes an anonymous flex item
+            // (css-flexbox-1, 4). Answering `true` here is what makes that
+            // anonymous box appear.
+            return true
+        }
+        var c: Gc[Node] = k.first_child
+        while c != gc_null[Node]() {
+            if c.kind == node.K_ELEM {
+                let s: Gc[Style] = style_of(styles, c, parent_style)
+                if cascade.style_display(s) != cascade.D_NONE {
+                    let pos: u32 = cascade.style_position(s)
+                    let abs: bool = pos == cascade.POS_ABSOLUTE ||
+                    pos == cascade.POS_FIXED
+                    let flt: bool = cascade.style_float(s) != cascade.FLOAT_NONE
+                    if !abs && !flt {
+                        let kind: u32 = box_kind_in(s, false, flex_parent)
+                        if box.is_block_level(kind) {
+                            return true
+                        }
                     }
                 }
             }
+            c = c.next
         }
-        c = c.next
+        return false
     }
-    return false
 }
 
 fn build_children(parent: Gc[Box], k: Gc[Node], styles: Gc[GcMap],
     parent_style: Gc[Style], nm: *mut names.Names)
 -> AllocError!bool {
-    let flex_parent: bool = parent.kind == box.BK_FLEX ||
-    (parent.flags & box.F_FLEX_BOX) != 0 as u32
-    let mixed: bool = has_block_children(k, styles, parent_style, flex_parent)
-    if mixed {
-        parent.flags = parent.flags | box.F_HAS_BLOCKS
-    }
-    var anon: Gc[Box] = gc_null[Box]()
-    var c: Gc[Node] = k.first_child
-    while c != gc_null[Node]() {
-        let kid = try build_node_in(c, styles, parent_style, nm, false,
-            flex_parent)
-        if kid != gc_null[Box]() {
-            if depends_on_height(kid) {
-                parent.flags = parent.flags | box.F_H_DEPENDS
-            }
-            let out_of_flow: bool =
-            (kid.flags & (box.F_ABS | box.F_FLOAT)) != 0 as u32
-            if !mixed {
-                let ok: bool = try box.box_add(parent, kid)
-            } else if out_of_flow {
-                // A float or an absolutely positioned box is NOT inline
-                // content -- it must not land in an anonymous block, or
-                // the line box of that block would give it a height it
-                // does not have.
-                let oko: bool = try box.box_add(parent, kid)
-            } else if box.is_block_level(kid.kind) {
-                anon = gc_null[Box]()
-                let ok2: bool = try box.box_add(parent, kid)
-            } else {
-                // Inline-level content, and out-of-flow boxes that stand
-                // among it: they belong to the same anonymous block, so
-                // that a float keeps its place between two paragraphs.
-                var drop: bool = false
-                if kid.kind == box.BK_TEXT {
-                    let t: Gc[Text] = c as Gc[Text]
-                    if chain_all_space(t.data) {
-                        // White space between block-level boxes makes no
-                        // box at all -- CSS 2.1, 9.2.1.1.
-                        drop = anon == gc_null[Box]()
-                    }
-                }
-                if !drop {
-                    if anon == gc_null[Box]() {
-                        // NOT `parent_style`: an anonymous box has the
-                        // box properties of the INITIAL style and only
-                        // the inherited ones of its parent. See
-                        // `cascade.style_anonymous`.
-                        let astyle = try cascade.style_anonymous(parent_style)
-                        anon = try box.box_new(box.BK_ANON, astyle,
-                            gc_null[Node]())
-                        let ok3: bool = try box.box_add(parent, anon)
-                    }
-                    let ok4: bool = try box.box_add(anon, kid)
-                }
-            }
-            // A block-level box inside an INLINE box: the standard splits
-            // the inline box in three. Instead it is promoted to a block
-            // box here -- named in docs/ROUND61.md as a known deviation.
-            if parent.kind == box.BK_INLINE && box.is_block_level(kid.kind) &&
-            !out_of_flow {
-                parent.kind = box.BK_BLOCK
-                parent.flags = parent.flags | box.F_HAS_BLOCKS
-            }
+    unsafe {
+        let flex_parent: bool = parent.kind == box.BK_FLEX ||
+        (parent.flags & box.F_FLEX_BOX) != 0 as u32
+        let mixed: bool = has_block_children(k, styles, parent_style, flex_parent)
+        if mixed {
+            parent.flags = parent.flags | box.F_HAS_BLOCKS
         }
-        c = c.next
+        var anon: Gc[Box] = gc_null[Box]()
+        var c: Gc[Node] = k.first_child
+        while c != gc_null[Node]() {
+            let kid = try build_node_in(c, styles, parent_style, nm, false,
+                flex_parent)
+            if kid != gc_null[Box]() {
+                if depends_on_height(kid) {
+                    parent.flags = parent.flags | box.F_H_DEPENDS
+                }
+                let out_of_flow: bool =
+                (kid.flags & (box.F_ABS | box.F_FLOAT)) != 0 as u32
+                if !mixed {
+                    let ok: bool = try box.box_add(parent, kid)
+                } else if out_of_flow {
+                    // A float or an absolutely positioned box is NOT inline
+                    // content -- it must not land in an anonymous block, or
+                    // the line box of that block would give it a height it
+                    // does not have.
+                    let oko: bool = try box.box_add(parent, kid)
+                } else if box.is_block_level(kid.kind) {
+                    anon = gc_null[Box]()
+                    let ok2: bool = try box.box_add(parent, kid)
+                } else {
+                    // Inline-level content, and out-of-flow boxes that stand
+                    // among it: they belong to the same anonymous block, so
+                    // that a float keeps its place between two paragraphs.
+                    var drop: bool = false
+                    if kid.kind == box.BK_TEXT {
+                        let t: Gc[Text] = c as Gc[Text]
+                        if chain_all_space(t.data) {
+                            // White space between block-level boxes makes no
+                            // box at all -- CSS 2.1, 9.2.1.1.
+                            drop = anon == gc_null[Box]()
+                        }
+                    }
+                    if !drop {
+                        if anon == gc_null[Box]() {
+                            // NOT `parent_style`: an anonymous box has the
+                            // box properties of the INITIAL style and only
+                            // the inherited ones of its parent. See
+                            // `cascade.style_anonymous`.
+                            let astyle = try cascade.style_anonymous(parent_style)
+                            anon = try box.box_new(box.BK_ANON, astyle,
+                                gc_null[Node]())
+                            let ok3: bool = try box.box_add(parent, anon)
+                        }
+                        let ok4: bool = try box.box_add(anon, kid)
+                    }
+                }
+                // A block-level box inside an INLINE box: the standard splits
+                // the inline box in three. Instead it is promoted to a block
+                // box here -- named in docs/ROUND61.md as a known deviation.
+                if parent.kind == box.BK_INLINE && box.is_block_level(kid.kind) &&
+                !out_of_flow {
+                    parent.kind = box.BK_BLOCK
+                    parent.flags = parent.flags | box.F_HAS_BLOCKS
+                }
+            }
+            c = c.next
+        }
+        return true
     }
-    return true
 }
 
 // The whole document. Returns the box of the ROOT ELEMENT (`html`), the
 // one that everything else hangs on.
 fn build_document(doc: Gc[Node], styles: Gc[GcMap], root_style: Gc[Style],
     nm: *mut names.Names) -> AllocError!Gc[Box] {
-    var c: Gc[Node] = doc.first_child
-    while c != gc_null[Node]() {
-        if c.kind == node.K_ELEM {
-            let s: Gc[Style] = style_of(styles, c, root_style)
-            if cascade.style_display(s) == cascade.D_NONE {
-                return gc_null[Box]()
+    unsafe {
+        var c: Gc[Node] = doc.first_child
+        while c != gc_null[Node]() {
+            if c.kind == node.K_ELEM {
+                let s: Gc[Style] = style_of(styles, c, root_style)
+                if cascade.style_display(s) == cascade.D_NONE {
+                    return gc_null[Box]()
+                }
+                let b = try box.box_new(box.BK_BLOCK, s, c)
+                // The root elem ALWAYS opens a block formatting context,
+                // and its margins never collapse with those of its children.
+                b.flags = b.flags | box.F_BFC
+                let ok: bool = try build_children(b, c, styles, s, nm)
+                return b
             }
-            let b = try box.box_new(box.BK_BLOCK, s, c)
-            // The root elem ALWAYS opens a block formatting context,
-            // and its margins never collapse with those of its children.
-            b.flags = b.flags | box.F_BFC
-            let ok: bool = try build_children(b, c, styles, s, nm)
-            return b
+            c = c.next
         }
-        c = c.next
+        return gc_null[Box]()
     }
-    return gc_null[Box]()
 }
 
 // A subtree on its own -- used by the endurance run, which builds and

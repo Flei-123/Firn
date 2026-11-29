@@ -54,25 +54,27 @@ fn opts_default() -> PipeOpts {
 // metadata (defaults: black 0, white 65535 when has_black is false). Values may go slightly negative (noise
 // below the black level) and are kept: clamping would bias the dark noise.
 fn raw_to_linear(p: u64, w: i32, h: i32, stride: i32, m: *mut meta.SensorMeta) -> image.Image {
-    var mosaic: image.Image = image.img_new(w, h, 1)
-    var white: f32 = 65535.0f
-    if (*m).has_black { white = (*m).white_level }
-    var y: i32 = 0
-    while y < h {
-        var x: i32 = 0
-        while x < w {
-            let site: usize = (((y & 1) * 2 + (x & 1))) as usize
-            var bl: f32 = 0.0f
-            if (*m).has_black { bl = (*m).black[site] }
-            let v: f32 = ((*((p + (((y * stride + x) * 2) as u64)) as *mut u16)) as f32 - bl) / (white - bl)
-            image.img_set(&mosaic, 0, x, y, v)
-            x = x + 1
+    unsafe {
+        var mosaic: image.Image = image.img_new(w, h, 1)
+        var white: f32 = 65535.0f
+        if (*m).has_black { white = (*m).white_level }
+        var y: i32 = 0
+        while y < h {
+            var x: i32 = 0
+            while x < w {
+                let site: usize = (((y & 1) * 2 + (x & 1))) as usize
+                var bl: f32 = 0.0f
+                if (*m).has_black { bl = (*m).black[site] }
+                let v: f32 = ((*((p + (((y * stride + x) * 2) as u64)) as *mut u16)) as f32 - bl) / (white - bl)
+                image.img_set(&mosaic, 0, x, y, v)
+                x = x + 1
+            }
+            y = y + 1
         }
-        y = y + 1
+        let rgb: image.Image = image.img_demosaic(&mosaic, (*m).cfa)
+        image.img_free(&mosaic)
+        return rgb
     }
-    let rgb: image.Image = image.img_demosaic(&mosaic, (*m).cfa)
-    image.img_free(&mosaic)
-    return rgb
 }
 
 const REF_BLOCK: i32 = 16
@@ -86,92 +88,98 @@ struct BlockCtx {
 }
 
 fn block_rows(ctx: u64, lo: u64, hi: u64) {
-    let k: *mut BlockCtx = ctx as *mut BlockCtx
-    let im: *mut image.Image = (*k).im
-    let p: u64 = image.img_plane(im, 1)
-    let w: i32 = (*im).w
-    var by: i32 = lo as i32
-    while by < (hi as i32) {
-        var bx: i32 = 0
-        while bx < (*k).bw {
-            var s: f32 = 0.0f
-            var n: f32 = 0.0f
-            var y: i32 = by * REF_BLOCK
-            while y < (by + 1) * REF_BLOCK && y < (*im).h {
-                var x: i32 = bx * REF_BLOCK
-                while x < (bx + 1) * REF_BLOCK && x < w {
-                    s = s + *((p + ((y * w + x) as u64) * (4 as u64)) as *mut f32)
-                    n = n + 1.0f
-                    x = x + 1
+    unsafe {
+        let k: *mut BlockCtx = ctx as *mut BlockCtx
+        let im: *mut image.Image = (*k).im
+        let p: u64 = image.img_plane(im, 1)
+        let w: i32 = (*im).w
+        var by: i32 = lo as i32
+        while by < (hi as i32) {
+            var bx: i32 = 0
+            while bx < (*k).bw {
+                var s: f32 = 0.0f
+                var n: f32 = 0.0f
+                var y: i32 = by * REF_BLOCK
+                while y < (by + 1) * REF_BLOCK && y < (*im).h {
+                    var x: i32 = bx * REF_BLOCK
+                    while x < (bx + 1) * REF_BLOCK && x < w {
+                        s = s + *((p + ((y * w + x) as u64) * (4 as u64)) as *mut f32)
+                        n = n + 1.0f
+                        x = x + 1
+                    }
+                    y = y + 1
                 }
-                y = y + 1
+                *(((*k).out + ((by * (*k).bw + bx) as u64) * (4 as u64)) as *mut f32) = s / (n * (*k).gain + 1.0e-9f)
+                bx = bx + 1
             }
-            *(((*k).out + ((by * (*k).bw + bx) as u64) * (4 as u64)) as *mut f32) = s / (n * (*k).gain + 1.0e-9f)
-            bx = bx + 1
+            by = by + 1
         }
-        by = by + 1
     }
 }
 
 fn block_means(im: *mut image.Image, gain: f32, bw: i32, bh: i32, out: u64) {
-    var k: BlockCtx = BlockCtx { im: im, gain: gain, bw: bw, out: out }
-    par.rows(bh, 1, block_rows, (&k) as u64)
+    unsafe {
+        var k: BlockCtx = BlockCtx { im: im, gain: gain, bw: bw, out: out }
+        par.rows(bh, 1, block_rows, (&k) as u64)
+    }
 }
 
 // How far a frame strays from the burst consensus: per coarse block the relative distance of the frame's mean
 // to the MEDIAN over all frames; the result is the mean of the worst 5 % of blocks (a flickering or shifted
 // subtitle zone is a tiny part of the picture, a plain mean would hide it). 0 = agrees everywhere.
 fn consensus_dev(b: *mut merge.Burst, i: i32, bw: i32, bh: i32, grid: u64) -> f32 {
-    let nb: i32 = bw * bh
-    let n: i32 = (*b).n
-    let devs: u64 = rt.heap_alloc((nb as usize) * 4)
-    var col: [f32; 24] = [0.0f; 24]
-    var k: i32 = 0
-    while k < nb {
-        var j: i32 = 0
-        while j < n {
-            col[j as usize] = *((grid + (((j * nb + k) as u64) * (4 as u64))) as *mut f32)
-            j = j + 1
-        }
-        // insertion sort, median
-        var a: i32 = 1
-        while a < n {
-            let v: f32 = col[a as usize]
-            var c: i32 = a - 1
-            while c >= 0 && col[c as usize] > v {
-                col[(c + 1) as usize] = col[c as usize]
-                c = c - 1
+    unsafe {
+        let nb: i32 = bw * bh
+        let n: i32 = (*b).n
+        let devs: u64 = rt.heap_alloc((nb as usize) * 4)
+        var col: [f32; 24] = [0.0f; 24]
+        var k: i32 = 0
+        while k < nb {
+            var j: i32 = 0
+            while j < n {
+                col[j as usize] = *((grid + (((j * nb + k) as u64) * (4 as u64))) as *mut f32)
+                j = j + 1
             }
-            col[(c + 1) as usize] = v
-            a = a + 1
+            // insertion sort, median
+            var a: i32 = 1
+            while a < n {
+                let v: f32 = col[a as usize]
+                var c: i32 = a - 1
+                while c >= 0 && col[c as usize] > v {
+                    col[(c + 1) as usize] = col[c as usize]
+                    c = c - 1
+                }
+                col[(c + 1) as usize] = v
+                a = a + 1
+            }
+            let med: f32 = col[(n / 2) as usize]
+            let mine: f32 = *((grid + (((i * nb + k) as u64) * (4 as u64))) as *mut f32)
+            var d: f32 = mine - med
+            if d < 0.0f { d = 0.0f - d }
+            *((devs + (k as u64) * (4 as u64)) as *mut f32) = d / (med + 0.02f)
+            k = k + 1
         }
-        let med: f32 = col[(n / 2) as usize]
-        let mine: f32 = *((grid + (((i * nb + k) as u64) * (4 as u64))) as *mut f32)
-        var d: f32 = mine - med
-        if d < 0.0f { d = 0.0f - d }
-        *((devs + (k as u64) * (4 as u64)) as *mut f32) = d / (med + 0.02f)
-        k = k + 1
-    }
-    // mean of the worst 5 % (partial selection by repeated max; nb is small)
-    var top: i32 = nb / 20
-    if top < 1 { top = 1 }
-    var acc: f32 = 0.0f
-    var t: i32 = 0
-    while t < top {
-        var bi: i32 = 0
-        var bv: f32 = 0.0f - 1.0f
-        var q: i32 = 0
-        while q < nb {
-            let v: f32 = *((devs + (q as u64) * (4 as u64)) as *mut f32)
-            if v > bv { bv = v; bi = q }
-            q = q + 1
+        // mean of the worst 5 % (partial selection by repeated max; nb is small)
+        var top: i32 = nb / 20
+        if top < 1 { top = 1 }
+        var acc: f32 = 0.0f
+        var t: i32 = 0
+        while t < top {
+            var bi: i32 = 0
+            var bv: f32 = 0.0f - 1.0f
+            var q: i32 = 0
+            while q < nb {
+                let v: f32 = *((devs + (q as u64) * (4 as u64)) as *mut f32)
+                if v > bv { bv = v; bi = q }
+                q = q + 1
+            }
+            acc = acc + bv
+            *((devs + (bi as u64) * (4 as u64)) as *mut f32) = 0.0f - 2.0f
+            t = t + 1
         }
-        acc = acc + bv
-        *((devs + (bi as u64) * (4 as u64)) as *mut f32) = 0.0f - 2.0f
-        t = t + 1
+        rt.heap_free(devs, (nb as usize) * 4)
+        return acc / (top as f32)
     }
-    rt.heap_free(devs, (nb as usize) * 4)
-    return acc / (top as f32)
 }
 
 // Frame closest to gain 1 that is the sharpest (variance of the Laplacian of green). With consensus > 0 only
@@ -181,45 +189,47 @@ fn consensus_dev(b: *mut merge.Burst, i: i32, bw: i32, bh: i32, grid: u64) -> f3
 // burst is a bad reference even if its global sharpness is the best -- everything else is merged towards the
 // reference. consensus 0 = old behaviour.
 fn pick_reference_c(b: *mut merge.Burst, consensus: f32) -> i32 {
-    var best: i32 = 0
-    var bs: f32 = -1.0f
-    let n: i32 = (*b).n
-    var grid: u64 = 0 as u64
-    var bw: i32 = 0
-    var bh: i32 = 0
-    var dev: [f32; 24] = [0.0f; 24]
-    var dmin: f32 = 0.0f
-    if consensus > 0.0f && n >= 3 && n <= 24 {
-        bw = ((*b).frames[0].w + REF_BLOCK - 1) / REF_BLOCK
-        bh = ((*b).frames[0].h + REF_BLOCK - 1) / REF_BLOCK
-        grid = rt.heap_alloc((n as usize) * ((bw * bh) as usize) * 4)
-        var f: i32 = 0
-        while f < n {
-            block_means(&(*b).frames[f as usize], (*b).gain[f as usize], bw, bh, grid + (((f * bw * bh) as u64) * (4 as u64)))
-            f = f + 1
+    unsafe {
+        var best: i32 = 0
+        var bs: f32 = -1.0f
+        let n: i32 = (*b).n
+        var grid: u64 = 0 as u64
+        var bw: i32 = 0
+        var bh: i32 = 0
+        var dev: [f32; 24] = [0.0f; 24]
+        var dmin: f32 = 0.0f
+        if consensus > 0.0f && n >= 3 && n <= 24 {
+            bw = ((*b).frames[0].w + REF_BLOCK - 1) / REF_BLOCK
+            bh = ((*b).frames[0].h + REF_BLOCK - 1) / REF_BLOCK
+            grid = rt.heap_alloc((n as usize) * ((bw * bh) as usize) * 4)
+            var f: i32 = 0
+            while f < n {
+                block_means(&(*b).frames[f as usize], (*b).gain[f as usize], bw, bh, grid + (((f * bw * bh) as u64) * (4 as u64)))
+                f = f + 1
+            }
+            dmin = 1.0e9f
+            f = 0
+            while f < n {
+                dev[f as usize] = consensus_dev(b, f, bw, bh, grid)
+                if dev[f as usize] < dmin { dmin = dev[f as usize] }
+                f = f + 1
+            }
         }
-        dmin = 1.0e9f
-        f = 0
-        while f < n {
-            dev[f as usize] = consensus_dev(b, f, bw, bh, grid)
-            if dev[f as usize] < dmin { dmin = dev[f as usize] }
-            f = f + 1
+        var i: i32 = 0
+        while i < n {
+            var g: f32 = (*b).gain[i as usize]
+            if g < 1.0f { g = 1.0f / g }
+            var s: f32 = image.sharpness(&(*b).frames[i as usize], 1) / (g * g * g * g)
+            if grid != (0 as u64) && dev[i as usize] > dmin + 0.6f / consensus { s = 0.0f - 1.0f }
+            if s > bs {
+                bs = s
+                best = i
+            }
+            i = i + 1
         }
+        if grid != (0 as u64) { rt.heap_free(grid, (n as usize) * ((bw * bh) as usize) * 4) }
+        return best
     }
-    var i: i32 = 0
-    while i < n {
-        var g: f32 = (*b).gain[i as usize]
-        if g < 1.0f { g = 1.0f / g }
-        var s: f32 = image.sharpness(&(*b).frames[i as usize], 1) / (g * g * g * g)
-        if grid != (0 as u64) && dev[i as usize] > dmin + 0.6f / consensus { s = 0.0f - 1.0f }
-        if s > bs {
-            bs = s
-            best = i
-        }
-        i = i + 1
-    }
-    if grid != (0 as u64) { rt.heap_free(grid, (n as usize) * ((bw * bh) as usize) * 4) }
-    return best
 }
 
 fn pick_reference(b: *mut merge.Burst) -> i32 {
@@ -227,89 +237,95 @@ fn pick_reference(b: *mut merge.Burst) -> i32 {
 }
 
 fn finish_chain(lin: *mut image.Image, var_plane: *mut image.Image, m: *mut meta.SensorMeta, o: *mut PipeOpts, out: *mut image.Image) {
-    if (*m).has_wb || (*m).has_forward {
-        photocolor.apply_meta_color(lin, m)
-    } else if (*o).wb > 0.0f {
-        photocolor.gray_world(lin, (*o).wb)
+    unsafe {
+        if (*m).has_wb || (*m).has_forward {
+            photocolor.apply_meta_color(lin, m)
+        } else if (*o).wb > 0.0f {
+            photocolor.gray_world(lin, (*o).wb)
+        }
+        stagelog.tick("color")
+        var den: image.Image = image.img_new(1, 1, 3)
+        image.img_free(&den)
+        denoise.denoise_r(lin, var_plane, (*o).denoise, (*o).keep, (*o).dn_rad, &den)
+        stagelog.tick("denoise")
+        var to: tonemap.ToneOpts = tonemap.tone_default()
+        to.strength = (*o).tone
+        tonemap.tonemap(&den, &to)
+        stagelog.tick("tonemap")
+        image.img_to_srgb(&den)
+        stagelog.tick("srgb")
+        if (*o).look > 0.0f {
+            var lk: look.LookOpts = look.look_scaled((*o).look)
+            look.look_apply(&den, &lk)
+            stagelog.tick("look")
+        }
+        if (*o).sharpen > 0.0f {
+            sharpen.sharpen(&den, (*o).sharpen, 1.2f, 0.004f)
+            stagelog.tick("sharpen")
+        }
+        *out = den
     }
-    stagelog.tick("color")
-    var den: image.Image = image.img_new(1, 1, 3)
-    image.img_free(&den)
-    denoise.denoise_r(lin, var_plane, (*o).denoise, (*o).keep, (*o).dn_rad, &den)
-    stagelog.tick("denoise")
-    var to: tonemap.ToneOpts = tonemap.tone_default()
-    to.strength = (*o).tone
-    tonemap.tonemap(&den, &to)
-    stagelog.tick("tonemap")
-    image.img_to_srgb(&den)
-    stagelog.tick("srgb")
-    if (*o).look > 0.0f {
-        var lk: look.LookOpts = look.look_scaled((*o).look)
-        look.look_apply(&den, &lk)
-        stagelog.tick("look")
-    }
-    if (*o).sharpen > 0.0f {
-        sharpen.sharpen(&den, (*o).sharpen, 1.2f, 0.004f)
-        stagelog.tick("sharpen")
-    }
-    *out = den
 }
 
 // Burst (optionally bracketed). The burst keeps ownership of its frames.
 fn process_burst(b: *mut merge.Burst, m: *mut meta.SensorMeta, o: *mut PipeOpts, out: *mut image.Image) {
-    var r: i32 = (*o).ref_idx
-    if r < 0 || r >= (*b).n { r = pick_reference_c(b, (*o).consensus) }
-    stagelog.tick("reference")
-    var nm: noise.NoiseModel = noise.from_meta(m)
-    if !(*m).has_noise {
-        nm = noise.estimate_model(&(*b).frames[r as usize])
-    }
-    if (*o).flicker > 0.0f && (*o).flicker_ref > 0.0f && (*o).ref_idx < 0 {
-        // a banded / flickering frame can still be the sharpest one: prefer a frame with a calm local brightness
-        let r2: i32 = merge.refine_reference(b, r, &nm, (*o).flicker_ref)
-        if r2 != r {
-            r = r2
-            if !(*m).has_noise { nm = noise.estimate_model(&(*b).frames[r as usize]) }
+    unsafe {
+        var r: i32 = (*o).ref_idx
+        if r < 0 || r >= (*b).n { r = pick_reference_c(b, (*o).consensus) }
+        stagelog.tick("reference")
+        var nm: noise.NoiseModel = noise.from_meta(m)
+        if !(*m).has_noise {
+            nm = noise.estimate_model(&(*b).frames[r as usize])
         }
+        if (*o).flicker > 0.0f && (*o).flicker_ref > 0.0f && (*o).ref_idx < 0 {
+            // a banded / flickering frame can still be the sharpest one: prefer a frame with a calm local brightness
+            let r2: i32 = merge.refine_reference(b, r, &nm, (*o).flicker_ref)
+            if r2 != r {
+                r = r2
+                if !(*m).has_noise { nm = noise.estimate_model(&(*b).frames[r as usize]) }
+            }
+        }
+        stagelog.tick("noise")
+        var lin: image.Image = image.img_new(1, 1, 3)
+        var vp: image.Image = image.img_new(1, 1, 1)
+        var ws: image.Image = image.img_new(1, 1, 1)
+        image.img_free(&lin)
+        image.img_free(&vp)
+        image.img_free(&ws)
+        var mo: merge.MergeOpts = merge.merge_default()
+        mo.flicker = (*o).flicker
+        merge.merge_burst_opts(b, r, &nm, &mo, &lin, &vp, &ws)
+        image.img_free(&ws)
+        stagelog.tick("merge")
+        finish_chain(&lin, &vp, m, o, out)
+        image.img_free(&lin)
+        image.img_free(&vp)
     }
-    stagelog.tick("noise")
-    var lin: image.Image = image.img_new(1, 1, 3)
-    var vp: image.Image = image.img_new(1, 1, 1)
-    var ws: image.Image = image.img_new(1, 1, 1)
-    image.img_free(&lin)
-    image.img_free(&vp)
-    image.img_free(&ws)
-    var mo: merge.MergeOpts = merge.merge_default()
-    mo.flicker = (*o).flicker
-    merge.merge_burst_opts(b, r, &nm, &mo, &lin, &vp, &ws)
-    image.img_free(&ws)
-    stagelog.tick("merge")
-    finish_chain(&lin, &vp, m, o, out)
-    image.img_free(&lin)
-    image.img_free(&vp)
 }
 
 // One linear frame (gain 1): no merge, noise from the model, then the common chain.
 fn process_single_linear(im: *mut image.Image, m: *mut meta.SensorMeta, o: *mut PipeOpts, out: *mut image.Image) {
-    var nm: noise.NoiseModel = noise.from_meta(m)
-    if !(*m).has_noise {
-        nm = noise.estimate_model(im)
-    }
-    var lin: image.Image = image.img_copy(im)
-    var vp: image.Image = image.img_new((*im).w, (*im).h, 1)
-    var y: i32 = 0
-    while y < (*im).h {
-        var x: i32 = 0
-        while x < (*im).w {
-            image.img_set(&vp, 0, x, y, noise.variance(&nm, 1, image.img_get(im, 1, x, y)))
-            x = x + 1
+    unsafe {
+        var nm: noise.NoiseModel = noise.from_meta(m)
+        if !(*m).has_noise {
+            nm = noise.estimate_model(im)
         }
-        y = y + 1
+        var lin: image.Image = image.img_copy(im)
+        var vp: image.Image = image.img_new((*im).w, (*im).h, 1)
+        var y: i32 = 0
+        while y < (*im).h {
+            var x: i32 = 0
+            while x < (*im).w {
+                image.img_set(&vp, 0, x, y, noise.variance(&nm, 1, image.img_get(im, 1, x, y)))
+                x = x + 1
+            }
+            y = y + 1
+        }
+        stagelog.tick("varplane")
+        finish_chain(&lin, &vp, m, o, out)
+        image.img_free(&lin)
+        image.img_free(&vp)
     }
-    stagelog.tick("varplane")
-    finish_chain(&lin, &vp, m, o, out)
-    image.img_free(&lin)
-    image.img_free(&vp)
 }
 
 // JPEG-only fallback (display-encoded RGBA8): linearise, MEASURE the noise, denoise + tone + sharpen.

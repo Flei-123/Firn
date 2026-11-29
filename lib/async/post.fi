@@ -99,24 +99,26 @@ fn poster_new(l: *mut loop.Loop) -> Poster {
 // The loop must not be running a drain when this is called. The queue goes
 // with the last poster of the loop.
 fn poster_free(p: *mut Poster) {
-    if (*p).blk == 0 {
-        return
-    }
-    let refs: u64 = rt.ld64((*p).blk, B_REFS)
-    if refs > 1 {
-        rt.st64((*p).blk, B_REFS, refs - 1)
+    unsafe {
+        if (*p).blk == 0 {
+            return
+        }
+        let refs: u64 = rt.ld64((*p).blk, B_REFS)
+        if refs > 1 {
+            rt.st64((*p).blk, B_REFS, refs - 1)
+            (*p).blk = 0
+            return
+        }
+        loop.set_wake_hook((*p).l, drain_none, 0)
+        loop.set_block_hooks((*p).l, no_hook, no_hook)
+        let arr: u64 = rt.ld64((*p).blk, B_ARR)
+        let cap: usize = rt.ld64((*p).blk, B_CAP) as usize
+        if arr != 0 {
+            rt.heap_free(arr, cap * 16)
+        }
+        rt.heap_free((*p).blk, B_WORDS * 8)
         (*p).blk = 0
-        return
     }
-    loop.set_wake_hook((*p).l, drain_none, 0)
-    loop.set_block_hooks((*p).l, no_hook, no_hook)
-    let arr: u64 = rt.ld64((*p).blk, B_ARR)
-    let cap: usize = rt.ld64((*p).blk, B_CAP) as usize
-    if arr != 0 {
-        rt.heap_free(arr, cap * 16)
-    }
-    rt.heap_free((*p).blk, B_WORDS * 8)
-    (*p).blk = 0
 }
 
 fn sleep_before() { thread_blocking_an() }
@@ -128,81 +130,89 @@ fn no_hook() {}
 // Queues `f(loop, arg)` for the loop thread. Any thread. false: out of
 // memory (the call is dropped).
 fn post(p: *mut Poster, f: fn(*mut loop.Loop, u64), arg: u64) -> bool {
-    let blk: u64 = (*p).blk
-    if blk == 0 {
-        return false
-    }
-    let lock: *mut u64 = (blk + (B_LOCK * 8) as u64) as *mut u64
-    thread_lock(lock)
-    let n: usize = rt.ld64(blk, B_COUNT) as usize
-    var cap: usize = rt.ld64(blk, B_CAP) as usize
-    if n == cap {
-        var ncap: usize = cap * 2
-        if ncap == 0 {
-            ncap = 64
-        }
-        let na: u64 = rt.heap_alloc(ncap * 16)
-        if na == 0 {
-            thread_unlock(lock)
+    unsafe {
+        let blk: u64 = (*p).blk
+        if blk == 0 {
             return false
         }
-        let old: u64 = rt.ld64(blk, B_ARR)
-        if old != 0 {
-            rt.mem_copy(na, old, n * 16)
-            rt.heap_free(old, cap * 16)
+        let lock: *mut u64 = (blk + (B_LOCK * 8) as u64) as *mut u64
+        thread_lock(lock)
+        let n: usize = rt.ld64(blk, B_COUNT) as usize
+        var cap: usize = rt.ld64(blk, B_CAP) as usize
+        if n == cap {
+            var ncap: usize = cap * 2
+            if ncap == 0 {
+                ncap = 64
+            }
+            let na: u64 = rt.heap_alloc(ncap * 16)
+            if na == 0 {
+                thread_unlock(lock)
+                return false
+            }
+            let old: u64 = rt.ld64(blk, B_ARR)
+            if old != 0 {
+                rt.mem_copy(na, old, n * 16)
+                rt.heap_free(old, cap * 16)
+            }
+            rt.st64(blk, B_ARR, na)
+            rt.st64(blk, B_CAP, ncap as u64)
+            cap = ncap
         }
-        rt.st64(blk, B_ARR, na)
-        rt.st64(blk, B_CAP, ncap as u64)
-        cap = ncap
+        let arr: u64 = rt.ld64(blk, B_ARR)
+        rt.st64(arr, n * 2, f as u64)
+        rt.st64(arr, n * 2 + 1, arg)
+        rt.st64(blk, B_COUNT, (n + 1) as u64)
+        rt.st64(blk, B_POSTED, rt.ld64(blk, B_POSTED) + 1)
+        thread_unlock(lock)
+        // A wake-up is only needed for the first entry: the drain takes all.
+        if n == 0 {
+            loop.wake((*p).l)
+        }
+        return true
     }
-    let arr: u64 = rt.ld64(blk, B_ARR)
-    rt.st64(arr, n * 2, f as u64)
-    rt.st64(arr, n * 2 + 1, arg)
-    rt.st64(blk, B_COUNT, (n + 1) as u64)
-    rt.st64(blk, B_POSTED, rt.ld64(blk, B_POSTED) + 1)
-    thread_unlock(lock)
-    // A wake-up is only needed for the first entry: the drain takes all.
-    if n == 0 {
-        loop.wake((*p).l)
-    }
-    return true
 }
 
 // Entries waiting (a snapshot; other threads may be posting).
 fn post_pending(p: *mut Poster) -> usize {
-    return rt.ld64((*p).blk, B_COUNT) as usize
+    unsafe {
+        return rt.ld64((*p).blk, B_COUNT) as usize
+    }
 }
 
 // Posts accepted / calls delivered since the start.
 fn post_total(p: *mut Poster) -> u64 {
-    return rt.ld64((*p).blk, B_POSTED)
+    unsafe {
+        return rt.ld64((*p).blk, B_POSTED)
+    }
 }
 
 // The wake hook: takes everything that has been posted and runs it, in
 // order, on the loop thread.
 fn drain(l: *mut loop.Loop, blk: u64) {
-    while true {
-        let lock: *mut u64 = (blk + (B_LOCK * 8) as u64) as *mut u64
-        thread_lock(lock)
-        let n: usize = rt.ld64(blk, B_COUNT) as usize
-        if n == 0 {
+    unsafe {
+        while true {
+            let lock: *mut u64 = (blk + (B_LOCK * 8) as u64) as *mut u64
+            thread_lock(lock)
+            let n: usize = rt.ld64(blk, B_COUNT) as usize
+            if n == 0 {
+                thread_unlock(lock)
+                return
+            }
+            let arr: u64 = rt.ld64(blk, B_ARR)
+            let cap: usize = rt.ld64(blk, B_CAP) as usize
+            rt.st64(blk, B_ARR, 0)
+            rt.st64(blk, B_CAP, 0)
+            rt.st64(blk, B_COUNT, 0)
             thread_unlock(lock)
-            return
+            var i: usize = 0
+            while i < n {
+                let f: fn(*mut loop.Loop, u64) = rt.ld64(arr, i * 2) as fn(*mut loop.Loop, u64)
+                f(l, rt.ld64(arr, i * 2 + 1))
+                i = i + 1
+            }
+            rt.st64(blk, B_DELIVERED, rt.ld64(blk, B_DELIVERED) + n as u64)
+            rt.heap_free(arr, cap * 16)
         }
-        let arr: u64 = rt.ld64(blk, B_ARR)
-        let cap: usize = rt.ld64(blk, B_CAP) as usize
-        rt.st64(blk, B_ARR, 0)
-        rt.st64(blk, B_CAP, 0)
-        rt.st64(blk, B_COUNT, 0)
-        thread_unlock(lock)
-        var i: usize = 0
-        while i < n {
-            let f: fn(*mut loop.Loop, u64) = rt.ld64(arr, i * 2) as fn(*mut loop.Loop, u64)
-            f(l, rt.ld64(arr, i * 2 + 1))
-            i = i + 1
-        }
-        rt.st64(blk, B_DELIVERED, rt.ld64(blk, B_DELIVERED) + n as u64)
-        rt.heap_free(arr, cap * 16)
     }
 }
 
@@ -230,21 +240,27 @@ fn bridge_new(l: *mut loop.Loop, workers: usize, queue: usize) -> Bridge {
 // Waits for the jobs that are queued (std.pool shutdown) and frees all. Call
 // it after the loop has finished with the results.
 fn bridge_free(b: *mut Bridge) {
-    pool.shutdown(&(*b).workers)
-    poster_free(&(*b).po)
+    unsafe {
+        pool.shutdown(&(*b).workers)
+        poster_free(&(*b).po)
+    }
 }
 
 fn bridge_pending(b: *mut Bridge) -> u64 {
-    return pool.pending(&(*b).workers)
+    unsafe {
+        return pool.pending(&(*b).workers)
+    }
 }
 
 fn bridge_job(ctx: u64) -> u64 {
-    let f: fn(u64) -> u64 = rt.ld64(ctx, C_FN) as fn(u64) -> u64
-    let r: u64 = f(rt.ld64(ctx, C_ARG))
-    rt.st64(ctx, C_RES, r)
-    let po: *mut Poster = rt.ld64(ctx, C_POSTER) as *mut Poster
-    post(po, bridge_deliver, ctx)
-    return 0
+    unsafe {
+        let f: fn(u64) -> u64 = rt.ld64(ctx, C_FN) as fn(u64) -> u64
+        let r: u64 = f(rt.ld64(ctx, C_ARG))
+        rt.st64(ctx, C_RES, r)
+        let po: *mut Poster = rt.ld64(ctx, C_POSTER) as *mut Poster
+        post(po, bridge_deliver, ctx)
+        return 0
+    }
 }
 
 fn bridge_deliver(l: *mut loop.Loop, ctx: u64) {
@@ -259,22 +275,24 @@ fn bridge_deliver(l: *mut loop.Loop, ctx: u64) {
 // thread. false: the queue is full (P5) or there is no memory.
 fn bridge_call(b: *mut Bridge, f: fn(u64) -> u64, arg: u64,
     done: fn(*mut loop.Loop, u64, u64), ud: u64) -> bool {
-    if pool.pending(&(*b).workers) >= (*b).qcap as u64 {
-        return false
+    unsafe {
+        if pool.pending(&(*b).workers) >= (*b).qcap as u64 {
+            return false
+        }
+        let ctx: u64 = rt.heap_alloc(C_WORDS * 8)
+        if ctx == 0 {
+            return false
+        }
+        rt.st64(ctx, C_FN, f as u64)
+        rt.st64(ctx, C_ARG, arg)
+        rt.st64(ctx, C_DONE, done as u64)
+        rt.st64(ctx, C_UD, ud)
+        rt.st64(ctx, C_RES, 0)
+        rt.st64(ctx, C_POSTER, (&(*b).po) as u64)
+        if pool.submit(&(*b).workers, bridge_job, ctx) == 0 {
+            rt.heap_free(ctx, C_WORDS * 8)
+            return false
+        }
+        return true
     }
-    let ctx: u64 = rt.heap_alloc(C_WORDS * 8)
-    if ctx == 0 {
-        return false
-    }
-    rt.st64(ctx, C_FN, f as u64)
-    rt.st64(ctx, C_ARG, arg)
-    rt.st64(ctx, C_DONE, done as u64)
-    rt.st64(ctx, C_UD, ud)
-    rt.st64(ctx, C_RES, 0)
-    rt.st64(ctx, C_POSTER, (&(*b).po) as u64)
-    if pool.submit(&(*b).workers, bridge_job, ctx) == 0 {
-        rt.heap_free(ctx, C_WORDS * 8)
-        return false
-    }
-    return true
 }

@@ -92,58 +92,60 @@ fn frame_new() -> Frame {
 // Reads a frame HEADER from p[0..n). PARSE_MORE: not enough octets yet.
 // PARSE_ERROR: `f.err` holds the close code. The payload is not touched.
 fn parse_frame(p: u64, n: usize, f: *mut Frame) -> i32 {
-    if n < 2 { return PARSE_MORE }
-    let b0: u32 = rt.ld8(p, 0) as u32
-    let b1: u32 = rt.ld8(p, 1) as u32
-    (*f).fin = (b0 & 128) != 0
-    (*f).rsv = (b0 >> 4) & 7
-    (*f).op = b0 & 15
-    (*f).masked = (b1 & 128) != 0
-    var len: u64 = (b1 & 127) as u64
-    var h: usize = 2
-    if len == 126 {
-        if n < 4 { return PARSE_MORE }
-        len = ((rt.ld8(p, 2) as u64) << 8) | (rt.ld8(p, 3) as u64)
-        h = 4
-    } else if len == 127 {
-        if n < 10 { return PARSE_MORE }
-        len = 0
-        var i: usize = 0
-        while i < 8 {
-            len = (len << 8) | (rt.ld8(p, 2 + i) as u64)
-            i = i + 1
+    unsafe {
+        if n < 2 { return PARSE_MORE }
+        let b0: u32 = rt.ld8(p, 0) as u32
+        let b1: u32 = rt.ld8(p, 1) as u32
+        (*f).fin = (b0 & 128) != 0
+        (*f).rsv = (b0 >> 4) & 7
+        (*f).op = b0 & 15
+        (*f).masked = (b1 & 128) != 0
+        var len: u64 = (b1 & 127) as u64
+        var h: usize = 2
+        if len == 126 {
+            if n < 4 { return PARSE_MORE }
+            len = ((rt.ld8(p, 2) as u64) << 8) | (rt.ld8(p, 3) as u64)
+            h = 4
+        } else if len == 127 {
+            if n < 10 { return PARSE_MORE }
+            len = 0
+            var i: usize = 0
+            while i < 8 {
+                len = (len << 8) | (rt.ld8(p, 2 + i) as u64)
+                i = i + 1
+            }
+            h = 10
+            if (len >> 63) != 0 {
+                (*f).err = 1002
+                return PARSE_ERROR
+            }
         }
-        h = 10
-        if (len >> 63) != 0 {
+        if (*f).masked {
+            if n < h + 4 { return PARSE_MORE }
+            var i: usize = 0
+            while i < 4 {
+                (*f).mask[i] = rt.ld8(p, h + i)
+                i = i + 1
+            }
+            h = h + 4
+        }
+        (*f).hlen = h
+        (*f).plen = len
+        if (*f).rsv != 0 {
             (*f).err = 1002
             return PARSE_ERROR
         }
-    }
-    if (*f).masked {
-        if n < h + 4 { return PARSE_MORE }
-        var i: usize = 0
-        while i < 4 {
-            (*f).mask[i] = rt.ld8(p, h + i)
-            i = i + 1
+        let op: u32 = (*f).op
+        if (op > 2 && op < 8) || op > 10 {
+            (*f).err = 1002
+            return PARSE_ERROR
         }
-        h = h + 4
+        if op >= 8 && (!(*f).fin || len > 125) {
+            (*f).err = 1002
+            return PARSE_ERROR
+        }
+        return PARSE_OK
     }
-    (*f).hlen = h
-    (*f).plen = len
-    if (*f).rsv != 0 {
-        (*f).err = 1002
-        return PARSE_ERROR
-    }
-    let op: u32 = (*f).op
-    if (op > 2 && op < 8) || op > 10 {
-        (*f).err = 1002
-        return PARSE_ERROR
-    }
-    if op >= 8 && (!(*f).fin || len > 125) {
-        (*f).err = 1002
-        return PARSE_ERROR
-    }
-    return PARSE_OK
 }
 
 // XORs p[0..n) with the mask, starting at mask position `at`.
@@ -157,45 +159,49 @@ fn unmask(p: u64, n: usize, mask: u64, at: usize) {
 
 // One whole frame into `out`. `mask` = 0: unmasked (server to client).
 fn write_frame(out: *mut rt.Buf, op: u32, fin: bool, p: u64, n: usize, mask: u64) {
-    var b0: u32 = op
-    if fin { b0 = b0 | 128 }
-    rt.buf_push(out, b0 as u8)
-    var mb: u32 = 0
-    if mask != 0 { mb = 128 }
-    if n < 126 {
-        rt.buf_push(out, (mb | n as u32) as u8)
-    } else if n < 65536 {
-        rt.buf_push(out, (mb | 126) as u8)
-        rt.buf_push(out, ((n >> 8) & 255) as u8)
-        rt.buf_push(out, (n & 255) as u8)
-    } else {
-        rt.buf_push(out, (mb | 127) as u8)
-        var i: usize = 0
-        while i < 8 {
-            let sh: u64 = ((7 - i) * 8) as u64
-            rt.buf_push(out, (((n as u64) >> sh) & 255) as u8)
-            i = i + 1
+    unsafe {
+        var b0: u32 = op
+        if fin { b0 = b0 | 128 }
+        rt.buf_push(out, b0 as u8)
+        var mb: u32 = 0
+        if mask != 0 { mb = 128 }
+        if n < 126 {
+            rt.buf_push(out, (mb | n as u32) as u8)
+        } else if n < 65536 {
+            rt.buf_push(out, (mb | 126) as u8)
+            rt.buf_push(out, ((n >> 8) & 255) as u8)
+            rt.buf_push(out, (n & 255) as u8)
+        } else {
+            rt.buf_push(out, (mb | 127) as u8)
+            var i: usize = 0
+            while i < 8 {
+                let sh: u64 = ((7 - i) * 8) as u64
+                rt.buf_push(out, (((n as u64) >> sh) & 255) as u8)
+                i = i + 1
+            }
         }
-    }
-    if mask != 0 {
-        rt.buf_push_bytes(out, mask, 4)
-    }
-    let at: usize = (*out).len
-    rt.buf_push_bytes(out, p, n)
-    if mask != 0 {
-        unmask((*out).ptr + at as u64, n, mask, 0)
+        if mask != 0 {
+            rt.buf_push_bytes(out, mask, 4)
+        }
+        let at: usize = (*out).len
+        rt.buf_push_bytes(out, p, n)
+        if mask != 0 {
+            unmask((*out).ptr + at as u64, n, mask, 0)
+        }
     }
 }
 
 // Sec-WebSocket-Accept = base64(SHA-1(key + GUID)), 28 characters.
 fn accept_key(key: str, out: *mut rt.Buf) {
-    let guid: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-    var s: sha1.Sha1 = sha1.sha1_new()
-    sha1.sha1_update(&s, key.p as u64, key.n)
-    sha1.sha1_update(&s, guid.p as u64, guid.n)
-    var d: [u8; 20] = [0; 20]
-    sha1.sha1_final(&s, (&d[0]) as u64)
-    base64.encode((&d[0]) as u64, 20, out)
+    unsafe {
+        let guid: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        var s: sha1.Sha1 = sha1.sha1_new()
+        sha1.sha1_update(&s, key.p as u64, key.n)
+        sha1.sha1_update(&s, guid.p as u64, guid.n)
+        var d: [u8; 20] = [0; 20]
+        sha1.sha1_final(&s, (&d[0]) as u64)
+        base64.encode((&d[0]) as u64, 20, out)
+    }
 }
 
 // May this code appear in a close frame on the wire? (RFC 6455 7.4)
@@ -221,39 +227,43 @@ fn utf8_new() -> Utf8 {
 }
 
 fn utf8_feed(u: *mut Utf8, p: u64, n: usize) -> bool {
-    var i: usize = 0
-    while i < n {
-        let b: u32 = rt.ld8(p, i) as u32
-        i = i + 1
-        if (*u).need == 0 {
-            if b < 128 { continue }
-            (*u).lo = 128
-            (*u).hi = 191
-            if b >= 194 && b <= 223 {
-                (*u).need = 1
-            } else if b >= 224 && b <= 239 {
-                (*u).need = 2
-                if b == 224 { (*u).lo = 160 }
-                if b == 237 { (*u).hi = 159 }
-            } else if b >= 240 && b <= 244 {
-                (*u).need = 3
-                if b == 240 { (*u).lo = 144 }
-                if b == 244 { (*u).hi = 143 }
+    unsafe {
+        var i: usize = 0
+        while i < n {
+            let b: u32 = rt.ld8(p, i) as u32
+            i = i + 1
+            if (*u).need == 0 {
+                if b < 128 { continue }
+                (*u).lo = 128
+                (*u).hi = 191
+                if b >= 194 && b <= 223 {
+                    (*u).need = 1
+                } else if b >= 224 && b <= 239 {
+                    (*u).need = 2
+                    if b == 224 { (*u).lo = 160 }
+                    if b == 237 { (*u).hi = 159 }
+                } else if b >= 240 && b <= 244 {
+                    (*u).need = 3
+                    if b == 240 { (*u).lo = 144 }
+                    if b == 244 { (*u).hi = 143 }
+                } else {
+                    return false
+                }
             } else {
-                return false
+                if b < (*u).lo || b > (*u).hi { return false }
+                (*u).lo = 128
+                (*u).hi = 191
+                (*u).need = (*u).need - 1
             }
-        } else {
-            if b < (*u).lo || b > (*u).hi { return false }
-            (*u).lo = 128
-            (*u).hi = 191
-            (*u).need = (*u).need - 1
         }
+        return true
     }
-    return true
 }
 
 fn utf8_complete(u: *mut Utf8) -> bool {
-    return (*u).need == 0
+    unsafe {
+        return (*u).need == 0
+    }
 }
 
 // ------------------------------------------------------------ The client
@@ -271,97 +281,105 @@ fn client_new() -> Client {
 }
 
 fn client_free(c: *mut Client) {
-    tr.tp_free(&(*c).tp)
+    unsafe {
+        tr.tp_free(&(*c).tp)
+    }
 }
 
-fn is_open(c: *mut Client) -> bool { return (*c).open }
-fn close_code(c: *mut Client) -> u32 { return (*c).close_code }
+fn is_open(c: *mut Client) -> bool { unsafe { return (*c).open } }
+fn close_code(c: *mut Client) -> u32 { unsafe { return (*c).close_code } }
 
 fn push_str(b: *mut rt.Buf, s: str) {
-    rt.buf_push_bytes(b, s.p as u64, s.n)
+    unsafe {
+        rt.buf_push_bytes(b, s.p as u64, s.n)
+    }
 }
 
 fn handshake(c: *mut Client, host: str, path: str) -> WsError!bool {
-    var nonce: [u8; 16] = [0; 16]
-    if !random.random_bytes((&nonce[0]) as u64, 16) { return WsError::Io }
-    var key: rt.Buf = rt.buf_new()
-    base64.encode((&nonce[0]) as u64, 16, &key)
-    var req: rt.Buf = rt.buf_new()
-    push_str(&req, "GET ")
-    push_str(&req, path)
-    push_str(&req, " HTTP/1.1\r\nHost: ")
-    push_str(&req, host)
-    push_str(&req, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ")
-    rt.buf_push_bytes(&req, key.ptr, key.len)
-    push_str(&req, "\r\n\r\n")
-    let sent: bool = tr.tp_write(&(*c).tp, req.ptr, req.len)
-    rt.buf_free(&req)
-    if !sent {
+    unsafe {
+        var nonce: [u8; 16] = [0; 16]
+        if !random.random_bytes((&nonce[0]) as u64, 16) { return WsError::Io }
+        var key: rt.Buf = rt.buf_new()
+        base64.encode((&nonce[0]) as u64, 16, &key)
+        var req: rt.Buf = rt.buf_new()
+        push_str(&req, "GET ")
+        push_str(&req, path)
+        push_str(&req, " HTTP/1.1\r\nHost: ")
+        push_str(&req, host)
+        push_str(&req, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ")
+        rt.buf_push_bytes(&req, key.ptr, key.len)
+        push_str(&req, "\r\n\r\n")
+        let sent: bool = tr.tp_write(&(*c).tp, req.ptr, req.len)
+        rt.buf_free(&req)
+        if !sent {
+            rt.buf_free(&key)
+            return WsError::Io
+        }
+        // the response header block
+        var end: usize = 0
+        while end == 0 {
+            var i: usize = 0
+            while i + 4 <= (*c).tp.inb.len {
+                if rt.ld8((*c).tp.inb.ptr, i) == 13 as u8 && rt.ld8((*c).tp.inb.ptr, i + 1) == 10 as u8
+                && rt.ld8((*c).tp.inb.ptr, i + 2) == 13 as u8 && rt.ld8((*c).tp.inb.ptr, i + 3) == 10 as u8 {
+                    end = i + 4
+                    break
+                }
+                i = i + 1
+            }
+            if end == 0 {
+                if (*c).tp.inb.len > 16384 || !tr.tp_fill(&(*c).tp) {
+                    rt.buf_free(&key)
+                    return WsError::Handshake
+                }
+            }
+        }
+        let head: str = str { p: (*c).tp.inb.ptr as *mut u8, n: end }
+        var want: rt.Buf = rt.buf_new()
+        accept_key(str { p: key.ptr as *mut u8, n: key.len }, &want)
         rt.buf_free(&key)
-        return WsError::Io
-    }
-    // the response header block
-    var end: usize = 0
-    while end == 0 {
+        let ok101: bool = head.starts_with("HTTP/1.1 101")
+        // "sec-websocket-accept:" case-insensitively, then compare the value
+        var found: bool = false
         var i: usize = 0
-        while i + 4 <= (*c).tp.inb.len {
-            if rt.ld8((*c).tp.inb.ptr, i) == 13 as u8 && rt.ld8((*c).tp.inb.ptr, i + 1) == 10 as u8
-            && rt.ld8((*c).tp.inb.ptr, i + 2) == 13 as u8 && rt.ld8((*c).tp.inb.ptr, i + 3) == 10 as u8 {
-                end = i + 4
-                break
+        let name: str = "sec-websocket-accept:"
+        while i + name.n <= head.n && !found {
+            var same: bool = true
+            var k: usize = 0
+            while k < name.n {
+                var ch: u8 = *(head.p + i + k)
+                if ch >= 65 as u8 && ch <= 90 as u8 { ch = ch + 32 as u8 }
+                if ch != *(name.p + k) {
+                    same = false
+                    break
+                }
+                k = k + 1
+            }
+            if same {
+                var v: usize = i + name.n
+                while v < head.n && *(head.p + v) == 32 as u8 { v = v + 1 }
+                found = v + want.len <= head.n
+                && rt.mem_eq((head.p + v) as u64, want.ptr, want.len)
             }
             i = i + 1
         }
-        if end == 0 {
-            if (*c).tp.inb.len > 16384 || !tr.tp_fill(&(*c).tp) {
-                rt.buf_free(&key)
-                return WsError::Handshake
-            }
-        }
+        rt.buf_free(&want)
+        (*c).tp.inpos = end
+        if !ok101 || !found { return WsError::Handshake }
+        (*c).open = true
+        return true
     }
-    let head: str = str { p: (*c).tp.inb.ptr as *mut u8, n: end }
-    var want: rt.Buf = rt.buf_new()
-    accept_key(str { p: key.ptr as *mut u8, n: key.len }, &want)
-    rt.buf_free(&key)
-    let ok101: bool = head.starts_with("HTTP/1.1 101")
-    // "sec-websocket-accept:" case-insensitively, then compare the value
-    var found: bool = false
-    var i: usize = 0
-    let name: str = "sec-websocket-accept:"
-    while i + name.n <= head.n && !found {
-        var same: bool = true
-        var k: usize = 0
-        while k < name.n {
-            var ch: u8 = *(head.p + i + k)
-            if ch >= 65 as u8 && ch <= 90 as u8 { ch = ch + 32 as u8 }
-            if ch != *(name.p + k) {
-                same = false
-                break
-            }
-            k = k + 1
-        }
-        if same {
-            var v: usize = i + name.n
-            while v < head.n && *(head.p + v) == 32 as u8 { v = v + 1 }
-            found = v + want.len <= head.n
-            && rt.mem_eq((head.p + v) as u64, want.ptr, want.len)
-        }
-        i = i + 1
-    }
-    rt.buf_free(&want)
-    (*c).tp.inpos = end
-    if !ok101 || !found { return WsError::Handshake }
-    (*c).open = true
-    return true
 }
 
 // ws:// -- a numeric IPv4 address, the Host header, the path.
 fn connect(c: *mut Client, addr: u32, port: u16, host: str, path: str) -> WsError!bool {
-    var err: i64 = 0
-    (*c).tp.conn = net.connect_tcp_err(addr, port, &err) catch net.conn_from_fd(0 - 1)
-    if !net.conn_is_open(&(*c).tp.conn) { return WsError::Io }
-    let nd: bool = net.set_no_delay(&(*c).tp.conn, true) catch false
-    return handshake(c, host, path)
+    unsafe {
+        var err: i64 = 0
+        (*c).tp.conn = net.connect_tcp_err(addr, port, &err) catch net.conn_from_fd(0 - 1)
+        if !net.conn_is_open(&(*c).tp.conn) { return WsError::Io }
+        let nd: bool = net.set_no_delay(&(*c).tp.conn, true) catch false
+        return handshake(c, host, path)
+    }
 }
 
 // wss:// -- TLS 1.3 first (lib/tls/tls.fi), the certificate checked
@@ -369,18 +387,20 @@ fn connect(c: *mut Client, addr: u32, port: u16, host: str, path: str) -> WsErro
 // (seconds since 1970).
 fn connect_tls(c: *mut Client, addr: u32, port: u16, host: str, path: str,
     roots: u64, rn: usize, now: u64) -> WsError!bool {
-    var err: i64 = 0
-    (*c).tp.conn = net.connect_tcp_err(addr, port, &err) catch net.conn_from_fd(0 - 1)
-    if !net.conn_is_open(&(*c).tp.conn) { return WsError::Io }
-    let nd: bool = net.set_no_delay(&(*c).tp.conn, true) catch false
-    x509.store_load_pem(&(*c).tp.store, roots, rn)
-    if !tls.tls_init(&(*c).tp.t, &(*c).tp.conn, &(*c).tp.store, host.p as u64, host.n, now) {
-        return WsError::Tls
+    unsafe {
+        var err: i64 = 0
+        (*c).tp.conn = net.connect_tcp_err(addr, port, &err) catch net.conn_from_fd(0 - 1)
+        if !net.conn_is_open(&(*c).tp.conn) { return WsError::Io }
+        let nd: bool = net.set_no_delay(&(*c).tp.conn, true) catch false
+        x509.store_load_pem(&(*c).tp.store, roots, rn)
+        if !tls.tls_init(&(*c).tp.t, &(*c).tp.conn, &(*c).tp.store, host.p as u64, host.n, now) {
+            return WsError::Tls
+        }
+        (*c).tp.secure = true
+        let ok: bool = tls.tls_handshake(&(*c).tp.t) catch false
+        if !ok { return WsError::Tls }
+        return handshake(c, host, path)
     }
-    (*c).tp.secure = true
-    let ok: bool = tls.tls_handshake(&(*c).tp.t) catch false
-    if !ok { return WsError::Tls }
-    return handshake(c, host, path)
 }
 
 // "ws://host[:port]/path?query" or "wss://..." in one call: the host is a name or an IPv4
@@ -389,144 +409,152 @@ fn connect_tls(c: *mut Client, addr: u32, port: u16, host: str, path: str,
 // when the port is not the default.
 #[allow_escape]
 fn connect_url(c: *mut Client, url: str) -> WsError!bool {
-    var i: usize = 0
-    var tls_on: bool = false
-    if url.n >= 6 && rt.mem_eq(url.p as u64, "wss://".p as u64, 6) {
-        tls_on = true
-        i = 6
-    } else if url.n >= 5 && rt.mem_eq(url.p as u64, "ws://".p as u64, 5) {
-        i = 5
-    } else {
-        return WsError::Handshake
-    }
-    let hs: usize = i
-    while i < url.n && *(url.p + i) != 47 as u8 && *(url.p + i) != 58 as u8 && *(url.p + i) != 63 as u8 { i = i + 1 }
-    let host: str = str { p: url.p + hs, n: i - hs }
-    var port: u32 = 80
-    if tls_on { port = 443 }
-    var explicit: bool = false
-    if i < url.n && *(url.p + i) == 58 as u8 {
-        i = i + 1
-        port = 0
-        while i < url.n && *(url.p + i) >= 48 as u8 && *(url.p + i) <= 57 as u8 {
-            port = port * 10 + (*(url.p + i) - 48 as u8) as u32
+    unsafe {
+        var i: usize = 0
+        var tls_on: bool = false
+        if url.n >= 6 && rt.mem_eq(url.p as u64, "wss://".p as u64, 6) {
+            tls_on = true
+            i = 6
+        } else if url.n >= 5 && rt.mem_eq(url.p as u64, "ws://".p as u64, 5) {
+            i = 5
+        } else {
+            return WsError::Handshake
+        }
+        let hs: usize = i
+        while i < url.n && *(url.p + i) != 47 as u8 && *(url.p + i) != 58 as u8 && *(url.p + i) != 63 as u8 { i = i + 1 }
+        let host: str = str { p: url.p + hs, n: i - hs }
+        var port: u32 = 80
+        if tls_on { port = 443 }
+        var explicit: bool = false
+        if i < url.n && *(url.p + i) == 58 as u8 {
             i = i + 1
-            if port > 65535 { return WsError::Handshake }
+            port = 0
+            while i < url.n && *(url.p + i) >= 48 as u8 && *(url.p + i) <= 57 as u8 {
+                port = port * 10 + (*(url.p + i) - 48 as u8) as u32
+                i = i + 1
+                if port > 65535 { return WsError::Handshake }
+            }
+            explicit = true
         }
-        explicit = true
-    }
-    if host.n == 0 || port == 0 { return WsError::Handshake }
-    var pathb: rt.Buf = rt.buf_new()
-    if i >= url.n || *(url.p + i) != 47 as u8 { rt.buf_push(&pathb, 47 as u8) }
-    rt.buf_push_bytes(&pathb, (url.p + i) as u64, url.n - i)
-    var hostb: rt.Buf = rt.buf_new()
-    rt.buf_push_bytes(&hostb, host.p as u64, host.n)
-    if explicit && ((tls_on && port != 443) || (!tls_on && port != 80)) {
-        rt.buf_push(&hostb, 58 as u8)
-        var dig: [u8; 6] = [0; 6]
-        var nd: usize = 0
-        var v: u32 = port
-        while v > 0 {
-            dig[nd] = (48 + v % 10) as u8
-            nd = nd + 1
-            v = v / 10
+        if host.n == 0 || port == 0 { return WsError::Handshake }
+        var pathb: rt.Buf = rt.buf_new()
+        if i >= url.n || *(url.p + i) != 47 as u8 { rt.buf_push(&pathb, 47 as u8) }
+        rt.buf_push_bytes(&pathb, (url.p + i) as u64, url.n - i)
+        var hostb: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&hostb, host.p as u64, host.n)
+        if explicit && ((tls_on && port != 443) || (!tls_on && port != 80)) {
+            rt.buf_push(&hostb, 58 as u8)
+            var dig: [u8; 6] = [0; 6]
+            var nd: usize = 0
+            var v: u32 = port
+            while v > 0 {
+                dig[nd] = (48 + v % 10) as u8
+                nd = nd + 1
+                v = v / 10
+            }
+            while nd > 0 {
+                nd = nd - 1
+                rt.buf_push(&hostb, dig[nd])
+            }
         }
-        while nd > 0 {
-            nd = nd - 1
-            rt.buf_push(&hostb, dig[nd])
+        var addr: u32 = 0
+        if !numeric_host(host, &addr) {
+            var res: dns.Resolver = dns.resolver_new()
+            var o: dns.Resolved = dns.resolved_new()
+            let got: bool = dns.resolver_init(&res) && (dns.dns_resolve_a(&res, host.p as u64, host.n, &o) catch false)
+            if !got || o.n == 0 {
+                rt.buf_free(&pathb)
+                rt.buf_free(&hostb)
+                return WsError::Io
+            }
+            addr = o.addr[0]
         }
-    }
-    var addr: u32 = 0
-    if !numeric_host(host, &addr) {
-        var res: dns.Resolver = dns.resolver_new()
-        var o: dns.Resolved = dns.resolved_new()
-        let got: bool = dns.resolver_init(&res) && (dns.dns_resolve_a(&res, host.p as u64, host.n, &o) catch false)
-        if !got || o.n == 0 {
+        var err: i64 = 0
+        (*c).tp.conn = net.connect_tcp_err(addr, port as u16, &err) catch net.conn_from_fd(0 - 1)
+        if !net.conn_is_open(&(*c).tp.conn) {
             rt.buf_free(&pathb)
             rt.buf_free(&hostb)
             return WsError::Io
         }
-        addr = o.addr[0]
-    }
-    var err: i64 = 0
-    (*c).tp.conn = net.connect_tcp_err(addr, port as u16, &err) catch net.conn_from_fd(0 - 1)
-    if !net.conn_is_open(&(*c).tp.conn) {
+        let nd2: bool = net.set_no_delay(&(*c).tp.conn, true) catch false
+        if tls_on {
+            trust.trust_load_system(&(*c).tp.store)
+            let now: u64 = (time.now_unix_ms() / 1000) as u64
+            if !tls.tls_init(&(*c).tp.t, &(*c).tp.conn, &(*c).tp.store, host.p as u64, host.n, now) {
+                rt.buf_free(&pathb)
+                rt.buf_free(&hostb)
+                return WsError::Tls
+            }
+            (*c).tp.secure = true
+            let ok: bool = tls.tls_handshake(&(*c).tp.t) catch false
+            if !ok {
+                rt.buf_free(&pathb)
+                rt.buf_free(&hostb)
+                return WsError::Tls
+            }
+        }
+        let r: bool = handshake(c, str { p: rt.buf_ptr(&hostb) as *mut u8, n: rt.buf_len(&hostb) },
+            str { p: rt.buf_ptr(&pathb) as *mut u8, n: rt.buf_len(&pathb) }) catch false
         rt.buf_free(&pathb)
         rt.buf_free(&hostb)
-        return WsError::Io
+        if !r { return WsError::Handshake }
+        return true
     }
-    let nd2: bool = net.set_no_delay(&(*c).tp.conn, true) catch false
-    if tls_on {
-        trust.trust_load_system(&(*c).tp.store)
-        let now: u64 = (time.now_unix_ms() / 1000) as u64
-        if !tls.tls_init(&(*c).tp.t, &(*c).tp.conn, &(*c).tp.store, host.p as u64, host.n, now) {
-            rt.buf_free(&pathb)
-            rt.buf_free(&hostb)
-            return WsError::Tls
-        }
-        (*c).tp.secure = true
-        let ok: bool = tls.tls_handshake(&(*c).tp.t) catch false
-        if !ok {
-            rt.buf_free(&pathb)
-            rt.buf_free(&hostb)
-            return WsError::Tls
-        }
-    }
-    let r: bool = handshake(c, str { p: rt.buf_ptr(&hostb) as *mut u8, n: rt.buf_len(&hostb) },
-        str { p: rt.buf_ptr(&pathb) as *mut u8, n: rt.buf_len(&pathb) }) catch false
-    rt.buf_free(&pathb)
-    rt.buf_free(&hostb)
-    if !r { return WsError::Handshake }
-    return true
 }
 
 // "localhost" or a dotted IPv4 address.
 fn numeric_host(h: str, out: *mut u32) -> bool {
-    if h.n == 9 && rt.mem_eq(h.p as u64, "localhost".p as u64, 9) {
-        *out = net.ipv4(127 as u8, 0 as u8, 0 as u8, 1 as u8)
+    unsafe {
+        if h.n == 9 && rt.mem_eq(h.p as u64, "localhost".p as u64, 9) {
+            *out = net.ipv4(127 as u8, 0 as u8, 0 as u8, 1 as u8)
+            return true
+        }
+        var parts: [u32; 4] = [0; 4]
+        var k: usize = 0
+        var v: u32 = 0
+        var digits: usize = 0
+        var i: usize = 0
+        while i < h.n {
+            let ch: u8 = *(h.p + i)
+            if ch == 46 as u8 {
+                if digits == 0 || k >= 3 { return false }
+                parts[k] = v
+                k = k + 1
+                v = 0
+                digits = 0
+            } else if ch >= 48 as u8 && ch <= 57 as u8 {
+                v = v * 10 as u32 + (ch - 48 as u8) as u32
+                digits = digits + 1
+                if v > 255 { return false }
+            } else {
+                return false
+            }
+            i = i + 1
+        }
+        if k != 3 || digits == 0 { return false }
+        parts[3] = v
+        *out = net.ipv4(parts[0] as u8, parts[1] as u8, parts[2] as u8, parts[3] as u8)
         return true
     }
-    var parts: [u32; 4] = [0; 4]
-    var k: usize = 0
-    var v: u32 = 0
-    var digits: usize = 0
-    var i: usize = 0
-    while i < h.n {
-        let ch: u8 = *(h.p + i)
-        if ch == 46 as u8 {
-            if digits == 0 || k >= 3 { return false }
-            parts[k] = v
-            k = k + 1
-            v = 0
-            digits = 0
-        } else if ch >= 48 as u8 && ch <= 57 as u8 {
-            v = v * 10 as u32 + (ch - 48 as u8) as u32
-            digits = digits + 1
-            if v > 255 { return false }
-        } else {
-            return false
-        }
-        i = i + 1
-    }
-    if k != 3 || digits == 0 { return false }
-    parts[3] = v
-    *out = net.ipv4(parts[0] as u8, parts[1] as u8, parts[2] as u8, parts[3] as u8)
-    return true
 }
 
 fn send_frame(c: *mut Client, op: u32, p: u64, n: usize) -> bool {
-    if !(*c).open { return false }
-    var mask: [u8; 4] = [0; 4]
-    if !random.random_bytes((&mask[0]) as u64, 4) { return false }
-    var out: rt.Buf = rt.buf_new()
-    write_frame(&out, op, true, p, n, (&mask[0]) as u64)
-    let ok: bool = tr.tp_write(&(*c).tp, out.ptr, out.len)
-    rt.buf_free(&out)
-    return ok
+    unsafe {
+        if !(*c).open { return false }
+        var mask: [u8; 4] = [0; 4]
+        if !random.random_bytes((&mask[0]) as u64, 4) { return false }
+        var out: rt.Buf = rt.buf_new()
+        write_frame(&out, op, true, p, n, (&mask[0]) as u64)
+        let ok: bool = tr.tp_write(&(*c).tp, out.ptr, out.len)
+        rt.buf_free(&out)
+        return ok
+    }
 }
 
 fn send_text(c: *mut Client, s: str) -> bool {
-    return send_frame(c, OP_TEXT, s.p as u64, s.n)
+    unsafe {
+        return send_frame(c, OP_TEXT, s.p as u64, s.n)
+    }
 }
 
 fn send_binary(c: *mut Client, p: u64, n: usize) -> bool {
@@ -540,83 +568,87 @@ fn send_ping(c: *mut Client, p: u64, n: usize) -> bool {
 // Starts the closing handshake with `code`, reads until the peer's close
 // (or the end of the stream) and closes the socket.
 fn close(c: *mut Client, code: u32) {
-    if (*c).open {
-        var b: [u8; 2] = [0, 0]
-        b[0] = ((code >> 8) & 255) as u8
-        b[1] = (code & 255) as u8
-        send_frame(c, OP_CLOSE, (&b[0]) as u64, 2)
-        var scratch: rt.Buf = rt.buf_new()
-        var guard: usize = 0
-        while (*c).open && guard < 64 {
-            let op: u32 = recv(c, &scratch) catch 0
-            if op == 0 || op == OP_CLOSE { break }
-            guard = guard + 1
+    unsafe {
+        if (*c).open {
+            var b: [u8; 2] = [0, 0]
+            b[0] = ((code >> 8) & 255) as u8
+            b[1] = (code & 255) as u8
+            send_frame(c, OP_CLOSE, (&b[0]) as u64, 2)
+            var scratch: rt.Buf = rt.buf_new()
+            var guard: usize = 0
+            while (*c).open && guard < 64 {
+                let op: u32 = recv(c, &scratch) catch 0
+                if op == 0 || op == OP_CLOSE { break }
+                guard = guard + 1
+            }
+            rt.buf_free(&scratch)
+            (*c).open = false
         }
-        rt.buf_free(&scratch)
-        (*c).open = false
+        if (*c).tp.secure { tls.tls_close(&(*c).tp.t) }
+        if net.conn_is_open(&(*c).tp.conn) { net.close(&(*c).tp.conn) }
     }
-    if (*c).tp.secure { tls.tls_close(&(*c).tp.t) }
-    if net.conn_is_open(&(*c).tp.conn) { net.close(&(*c).tp.conn) }
 }
 
 // The next whole MESSAGE into `out` (cleared first). Pings are answered
 // and pongs dropped on the way. Returns OP_TEXT, OP_BINARY or OP_CLOSE
 // (then `close_code` holds the peer's code and the close is answered).
 fn recv(c: *mut Client, out: *mut rt.Buf) -> WsError!u32 {
-    rt.buf_clear(out)
-    var in_msg: bool = false
-    var mop: u32 = 0
-    var u: Utf8 = utf8_new()
-    while true {
-        var f: Frame = frame_new()
-        let base: u64 = (*c).tp.inb.ptr + (*c).tp.inpos as u64
-        let have: usize = (*c).tp.inb.len - (*c).tp.inpos
-        let r: i32 = parse_frame(base, have, &f)
-        if r == PARSE_ERROR { return WsError::Protocol }
-        if r == PARSE_MORE || (have as u64) < (f.hlen as u64) + f.plen {
-            if !tr.tp_fill(&(*c).tp) {
-                (*c).open = false
-                return WsError::Closed
+    unsafe {
+        rt.buf_clear(out)
+        var in_msg: bool = false
+        var mop: u32 = 0
+        var u: Utf8 = utf8_new()
+        while true {
+            var f: Frame = frame_new()
+            let base: u64 = (*c).tp.inb.ptr + (*c).tp.inpos as u64
+            let have: usize = (*c).tp.inb.len - (*c).tp.inpos
+            let r: i32 = parse_frame(base, have, &f)
+            if r == PARSE_ERROR { return WsError::Protocol }
+            if r == PARSE_MORE || (have as u64) < (f.hlen as u64) + f.plen {
+                if !tr.tp_fill(&(*c).tp) {
+                    (*c).open = false
+                    return WsError::Closed
+                }
+                continue
             }
-            continue
-        }
-        if f.masked { return WsError::Protocol } // a server never masks
-        let pl: usize = f.plen as usize
-        let pp: u64 = base + f.hlen as u64
-        (*c).tp.inpos = (*c).tp.inpos + f.hlen + pl
-        if f.op == OP_PING {
-            send_frame(c, OP_PONG, pp, pl)
-            continue
-        }
-        if f.op == OP_PONG { continue }
-        if f.op == OP_CLOSE {
-            (*c).close_code = 1005
-            if pl >= 2 {
-                (*c).close_code = ((rt.ld8(pp, 0) as u32) << 8) | (rt.ld8(pp, 1) as u32)
+            if f.masked { return WsError::Protocol } // a server never masks
+            let pl: usize = f.plen as usize
+            let pp: u64 = base + f.hlen as u64
+            (*c).tp.inpos = (*c).tp.inpos + f.hlen + pl
+            if f.op == OP_PING {
+                send_frame(c, OP_PONG, pp, pl)
+                continue
             }
-            if (*c).open {
-                var b: [u8; 2] = [3, 232]
-                send_frame(c, OP_CLOSE, (&b[0]) as u64, 2)
-                (*c).open = false
+            if f.op == OP_PONG { continue }
+            if f.op == OP_CLOSE {
+                (*c).close_code = 1005
+                if pl >= 2 {
+                    (*c).close_code = ((rt.ld8(pp, 0) as u32) << 8) | (rt.ld8(pp, 1) as u32)
+                }
+                if (*c).open {
+                    var b: [u8; 2] = [3, 232]
+                    send_frame(c, OP_CLOSE, (&b[0]) as u64, 2)
+                    (*c).open = false
+                }
+                return OP_CLOSE
             }
-            return OP_CLOSE
+            if f.op == OP_CONT {
+                if !in_msg { return WsError::Protocol }
+            } else {
+                if in_msg { return WsError::Protocol }
+                in_msg = true
+                mop = f.op
+            }
+            if (*out).len + pl > (*c).max { return WsError::TooLarge }
+            rt.buf_push_bytes(out, pp, pl)
+            if mop == OP_TEXT && !utf8_feed(&u, pp, pl) { return WsError::Protocol }
+            if f.fin {
+                if mop == OP_TEXT && !utf8_complete(&u) { return WsError::Protocol }
+                return mop
+            }
         }
-        if f.op == OP_CONT {
-            if !in_msg { return WsError::Protocol }
-        } else {
-            if in_msg { return WsError::Protocol }
-            in_msg = true
-            mop = f.op
-        }
-        if (*out).len + pl > (*c).max { return WsError::TooLarge }
-        rt.buf_push_bytes(out, pp, pl)
-        if mop == OP_TEXT && !utf8_feed(&u, pp, pl) { return WsError::Protocol }
-        if f.fin {
-            if mop == OP_TEXT && !utf8_complete(&u) { return WsError::Protocol }
-            return mop
-        }
+        return WsError::Protocol
     }
-    return WsError::Protocol
 }
 
 // ------------------------------------------------------------ Round ASYNC
@@ -627,49 +659,55 @@ fn recv(c: *mut Client, out: *mut rt.Buf) -> WsError!u32 {
 // sent between calls; they must not be sent between fragments of ONE call
 // and cannot be -- the fragments leave in one write.
 fn send_fragmented(c: *mut Client, op: u32, p: u64, n: usize, frag: usize) -> bool {
-    if !(*c).open { return false }
-    if op != OP_TEXT && op != OP_BINARY { return false }
-    if frag == 0 || n <= frag {
-        return send_frame(c, op, p, n)
-    }
-    var out: rt.Buf = rt.buf_new()
-    var at: usize = 0
-    var first: bool = true
-    while at < n {
-        var k: usize = n - at
-        if k > frag { k = frag }
-        var mask: [u8; 4] = [0; 4]
-        if !random.random_bytes((&mask[0]) as u64, 4) {
-            rt.buf_free(&out)
-            return false
+    unsafe {
+        if !(*c).open { return false }
+        if op != OP_TEXT && op != OP_BINARY { return false }
+        if frag == 0 || n <= frag {
+            return send_frame(c, op, p, n)
         }
-        var fop: u32 = OP_CONT
-        if first { fop = op }
-        write_frame(&out, fop, at + k == n, p + at as u64, k, (&mask[0]) as u64)
-        first = false
-        at = at + k
+        var out: rt.Buf = rt.buf_new()
+        var at: usize = 0
+        var first: bool = true
+        while at < n {
+            var k: usize = n - at
+            if k > frag { k = frag }
+            var mask: [u8; 4] = [0; 4]
+            if !random.random_bytes((&mask[0]) as u64, 4) {
+                rt.buf_free(&out)
+                return false
+            }
+            var fop: u32 = OP_CONT
+            if first { fop = op }
+            write_frame(&out, fop, at + k == n, p + at as u64, k, (&mask[0]) as u64)
+            first = false
+            at = at + k
+        }
+        let ok: bool = tr.tp_write(&(*c).tp, out.ptr, out.len)
+        rt.buf_free(&out)
+        return ok
     }
-    let ok: bool = tr.tp_write(&(*c).tp, out.ptr, out.len)
-    rt.buf_free(&out)
-    return ok
 }
 
 // A close frame (code, no reason) without waiting for the answer.
 fn send_close_frame(c: *mut Client, code: u32) -> bool {
-    var b: [u8; 2] = [0, 0]
-    b[0] = ((code >> 8) & 255) as u8
-    b[1] = (code & 255) as u8
-    return send_frame(c, OP_CLOSE, (&b[0]) as u64, 2)
+    unsafe {
+        var b: [u8; 2] = [0, 0]
+        b[0] = ((code >> 8) & 255) as u8
+        b[1] = (code & 255) as u8
+        return send_frame(c, OP_CLOSE, (&b[0]) as u64, 2)
+    }
 }
 
 // `close`, but the peer gets at most `ms` milliseconds to answer (the plain
 // `close` waits for as long as the socket lets it). The socket timeout is
 // set on the connection, so this holds for plain and TLS connections alike.
 fn close_timeout(c: *mut Client, code: u32, ms: u64) {
-    if net.conn_is_open(&(*c).tp.conn) {
-        net.set_timeout(&(*c).tp.conn, ms) catch false
+    unsafe {
+        if net.conn_is_open(&(*c).tp.conn) {
+            net.set_timeout(&(*c).tp.conn, ms) catch false
+        }
+        close(c, code)
     }
-    close(c, code)
 }
 
 // Delay before reconnect attempt number `attempt` (0 = the first retry):
