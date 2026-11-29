@@ -7,6 +7,7 @@ use crate::fx::HashMap;
 
 const EXIT_PROBABILITY: f64 = 0.1;
 const NEGATIVE_PROBABILITY: f64 = 0.1;
+const EQUAL_PROBABILITY: f64 = 0.35;
 const NEUTRAL_PROBABILITY: f64 = 0.5;
 const MAX_SWEEPS: usize = 200;
 const CONVERGED: f64 = 1e-6;
@@ -122,26 +123,37 @@ fn then_probability(
         (false, true) => return 1.0 - EXIT_PROBABILITY,
         _ => {}
     }
-    sign_probability(f, b, cond, consts).unwrap_or(NEUTRAL_PROBABILITY)
+    compare_probability(f, b, cond, consts).unwrap_or(NEUTRAL_PROBABILITY)
 }
 
-fn sign_probability(f: &Func, b: usize, cond: Val, consts: &HashMap<Val, i128>) -> Option<f64> {
+fn compare_probability(f: &Func, b: usize, cond: Val, consts: &HashMap<Val, i128>) -> Option<f64> {
     let (op, ty, limit) = f.blocks[b].insts.iter().rev().find_map(|i| match (&i.op, i.dst) {
         (Op::Cmp { op, ty, b: limit, .. }, Some(d)) if d == cond => Some((*op, *ty, *limit)),
         _ => None,
     })?;
-    if ty.is_float() || !ty.signed() {
+    if ty.is_float() {
         return None;
     }
-    let c = *consts.get(&limit)?;
+    match op {
+        CmpOp::Eq => return Some(EQUAL_PROBABILITY),
+        CmpOp::Ne => return Some(1.0 - EQUAL_PROBABILITY),
+        _ => {}
+    }
+    if !ty.signed() {
+        return None;
+    }
+    sign_probability(op, *consts.get(&limit)?)
+}
+
+fn sign_probability(op: CmpOp, limit: i128) -> Option<f64> {
     let negative_when_true = match op {
-        CmpOp::Lt => c <= 0,
-        CmpOp::Le => c < 0,
+        CmpOp::Lt => limit <= 0,
+        CmpOp::Le => limit < 0,
         _ => false,
     };
     let nonnegative_when_true = match op {
-        CmpOp::Ge => c <= 0,
-        CmpOp::Gt => c < 0,
+        CmpOp::Ge => limit <= 0,
+        CmpOp::Gt => limit < 0,
         _ => false,
     };
     if negative_when_true {

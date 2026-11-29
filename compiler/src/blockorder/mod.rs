@@ -3,10 +3,13 @@
 mod chains;
 mod flow;
 mod loops;
+mod thread;
 #[cfg(test)]
 mod tests;
 
 use crate::fir::Func;
+
+pub(crate) use thread::thread_empty_blocks;
 
 const MIN_BLOCKS: usize = 3;
 const MAX_BLOCKS: usize = 4096;
