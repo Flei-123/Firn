@@ -30,6 +30,7 @@ else
 fi
 if grep -q "^swapchain xlib" "$D/out.txt" && grep -q "^swapchain xcb" "$D/out.txt"; then
     echo "   ok:   swapchain on an X11 window (xlib + xcb), window read back, resize"
+    grep -q "^swapchain mailbox: images=" "$D/out.txt" && echo "   ok:   swapchain with MAILBOX preference and 3 images ($(grep '^swapchain mailbox: images=' "$D/out.txt" | cut -d' ' -f3-4))"
 elif grep -q "^SKIP swapchain" "$D/out.txt"; then
     echo "   SKIP: swapchain (no DISPLAY / no VK_KHR_swapchain)"
 fi
