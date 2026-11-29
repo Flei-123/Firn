@@ -17,6 +17,7 @@ mod fx;
 mod parcodegen;
 mod parfn;
 mod pgo;
+mod blockorder;
 mod derive;
 mod alias;
 mod archsel;

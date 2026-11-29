@@ -5720,7 +5720,9 @@ fn emit_with(e: &mut Emitter, f: &Func, a: &Alloc) -> Result<(), String> {
 
     // Round 51: the blocks are no longer printed in their FIR order but
     // along traces (see `emit_order`).
-    let order = crate::pgo::layout::emit_order(f).unwrap_or_else(|| emit_order(f));
+    let order = crate::pgo::layout::emit_order(f)
+        .or_else(|| crate::blockorder::order(f))
+        .unwrap_or_else(|| emit_order(f));
     // ROUND SPEED -- a loop head starts at a 16 byte boundary.
     //
     // Round 3 moved blocks around, and two benchmarks whose emitted
