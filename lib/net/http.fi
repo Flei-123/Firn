@@ -94,6 +94,7 @@ export {
     client_set_headers, client_add_header, client_clear_headers,
     client_set_user_agent, client_set_sink, client_clear_sink,
     client_close, client_aborted, client_body_status, client_body_clen,
+    client_interrupt, client_interrupted,
     client_streamed, client_has_conn, client_conn_host, resp_streamed,
     NO_LEN, http_get_num, http_post_num,
 }
@@ -179,6 +180,8 @@ struct Client {
     body_status: u32, // status of the response whose body goes to the sink
     body_clen: u64, // its Content-Length, NO_LEN when unknown
     streamed: u64, // octets given to the sink for this response
+    conn_lock: u64, // guards close and interrupt of `conn` across threads
+    interrupted: bool, // client_interrupt was called
 }
 
 struct Response {
@@ -347,6 +350,7 @@ fn client_new() -> Client {
         extra: rt.buf_new(), ua: [0; 96], nua: 0,
         sink: sink_none, sink_ud: 0, sink_set: false, streaming: false,
         aborted: false, body_status: 0 as u32, body_clen: NO_LEN, streamed: 0,
+        conn_lock: 0, interrupted: false,
     }
 }
 
@@ -574,6 +578,37 @@ fn client_now(c: *mut Client) -> u64 {
 
 // ----------------------------------------------------------- The socket
 
+fn conn_lock_take(c: *mut Client) {
+    unsafe {
+        let word: *mut u64 = (&(*c).conn_lock) as *mut u64
+        while __atomic_swap(word, 0, 1) != 0 as u64 {
+        }
+    }
+}
+
+fn conn_lock_drop(c: *mut Client) {
+    unsafe {
+        __atomic_swap((&(*c).conn_lock) as *mut u64, 1, 0)
+    }
+}
+
+fn client_interrupt(c: *mut Client) {
+    unsafe {
+        conn_lock_take(c)
+        (*c).interrupted = true
+        if (*c).have_conn {
+            net.shutdown_both(&(*c).conn)
+        }
+        conn_lock_drop(c)
+    }
+}
+
+fn client_interrupted(c: *mut Client) -> bool {
+    unsafe {
+        return (*c).interrupted
+    }
+}
+
 fn drop_conn(c: *mut Client) {
     unsafe {
         if (*c).is_tls {
@@ -584,8 +619,10 @@ fn drop_conn(c: *mut Client) {
             (*c).is_tls = false
         }
         if (*c).have_conn {
+            conn_lock_take(c)
             net.close(&(*c).conn)
             (*c).have_conn = false
+            conn_lock_drop(c)
         }
         (*c).ctls = false
         (*c).nchost = 0
@@ -704,6 +741,9 @@ fn tls_open(c: *mut Client, hp: u64, hn: usize) -> bool {
 
 fn want_conn(c: *mut Client, u: *mut url.Url) -> HttpError!bool {
     unsafe {
+        if (*c).interrupted {
+            return HttpError::Connect
+        }
         let hp: u64 = url.url_host_ptr(u)
         let hn: usize = url.url_host_len(u)
         let secure: bool = url.url_is_https(u)
@@ -737,6 +777,10 @@ fn want_conn(c: *mut Client, u: *mut url.Url) -> HttpError!bool {
             return HttpError::Connect
         }
         (*c).have_conn = true
+        if (*c).interrupted {
+            drop_conn(c)
+            return HttpError::Connect
+        }
         (*c).sockets = (*c).sockets + 1
         let okt: bool = net.set_timeout(&(*c).conn, (*c).timeout_ms) catch false
         let okn: bool = net.set_no_delay(&(*c).conn, true) catch false
