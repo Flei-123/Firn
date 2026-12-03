@@ -32,8 +32,17 @@ Like `pip install -U`: `firn update` (same as `firn upgrade`) asks the channel i
 - Pinning: `firn update --pin 0.1.5152` installs and holds that version (later `firn update` only prints the pin); `firn update --unpin` releases it. Per project: `firn.toolchain` (`firn 0.1.5152` or `firn >=0.1.5000`).
 - `--force` reinstalls / allows going below the floor; `firn prune --keep 3 --dry-run` shows which old versions would go.
 - A client older than the alias only knows `firn upgrade`; use that once to get the new client.
-- Server release: `bash tools/release/publish.sh --channel nightly` from a clean checkout of main (builds `firnc` with `heavy`, version `0.1.<commit count>`, refuses a version that is not newer, writes `manifest.json` last). Without a publish nobody gets news: `firn update` only sees what was published.
-- Windows: `firn update` works against `http(s)://` channels; the server channel is `file://`, so a Windows client needs the channel served over HTTPS (open, r-item) and a Windows archive (`--firnc-for windows-x86_64=BIN`).
+- Server release: `bash tools/release/publish.sh --channel nightly` from a clean checkout of main (builds `firnc` with `heavy`, version `0.1.<commit count>`, refuses a version that is not newer, writes `manifest.json` last). Normally nobody runs it: see Nightly.
+
+## Nightly (automatic publish)
+`firn-nightly.timer` (03:30 Europe/Vienna, `tools/release/nightly/`, installed by `tools/release/nightly/install.sh`) runs `nightly.sh`: `git fetch origin`, stop if `origin/main` is not newer than the nightly channel, fresh `mktemp` worktree, `heavy` builds of `firnc` (Linux and `x86_64-pc-windows-gnu`), gates (`cargo test --release`, fixpoint stages, smoke program, `tools/toolchain/run.sh` with the Windows archive checks), and only when all are green `publish.sh --channel nightly` for linux-x86_64 and windows-x86_64, retention (`FIRN_NIGHTLY_KEEP`, default 14 versions), then `firn update` on the server. Red gate: nothing is published. Either way `reports/nightly-<date>.md` is written (commit, version, tail of the failing log); logs: `/root/jarvis/data/firn-nightly/logs`. Manual run: `systemctl start firn-nightly.service`. Worktree and temp directories are removed on exit.
+
+## Windows
+- Archive `firn-<ver>-windows-x86_64.zip` (same publish): `bin\firn.exe` (this toolchain manager, `firnc --target=x86_64-windows tools/toolchain/firn_main.fi`), `bin\firnc.exe`, `bin\firnfmt.exe`, `bin\firn.cmd/.ps1` (project commands `new`, `run`, `check`, `test`, `fmt`), MinGW `as.exe`/`ld.exe` + DLLs (cached download, `tools/release/windows/fetch_binutils.sh`), `lib\`, `vscode-firn-*.vsix`, `licenses\`, `install.ps1`, `INSTALL.cmd`.
+- Channel over HTTPS: `https://playground.fleitec.com/firn` (NPM `location /firn/` -> `firn-channels.service`, port 8111, `tools/release/channels/`; only NPM may reach the port). No new domain: `firn.fleitec.com` does not resolve.
+- Install: `irm https://playground.fleitec.com/firn/install.ps1 | iex` or unzip the archive and run `INSTALL.cmd`. It installs into `%LOCALAPPDATA%\firn` (`-Destination`, `-Channel`, `-Url`, `-SkipExtension`), puts `bin` on the user `PATH`, removes a stale user variable `FIRNLIB` from the old kit (each version carries its own `lib`) and installs the VS Code extension.
+- `firn update` on Windows: manifest and archive over HTTPS, size + SHA-256, unpack, selftest with the staged `firnc.exe`, `current.txt` switched, then the shims (`bin\firn.exe`, `bin\firnc.exe`, `firn.cmd`, `firn.ps1`) are replaced from the new version: the running `firn.exe` is renamed to `firn.exe.old` (allowed while it runs), the new file copied, the `.old` files are deleted by the next call.
+- Checked on HOLO-LAPTOP-3 (Windows, PowerShell 5.1): install into a test folder, `firn version`, publish a newer nightly, `firn update` (0.1.5275 -> 0.1.5276, about 45 s), program built and run with `firn build` / `firn run`; user environment restored afterwards. Wine cannot run the Rust-built `firnc.exe` (missing `api-ms-win-core-synch` / `bcryptprimitives`), so only the real laptop covers this.
 
 ## Upgrade, atomic
 manifest -> size + SHA-256 of the archive -> unpack into `versions/.stage-VER` -> selftest (compile + run hello with the staged firnc, FIRNLIB unset) -> rename to `versions/VER` + `.ready` -> `current` switched by symlink+rename -> selftest through `current`, on failure switch back. Any failure removes the stage; `current` is untouched.
@@ -42,9 +51,9 @@ Downgrade protection: every manifest has `min_version`; the client stores the hi
 ## Release channel (`tools/release/`)
 - `publish.sh --channel stable|nightly [--version X.Y.Z] [--min-version] [--firnc BIN] [--firnc-for PLATFORM=BIN] [--gate-stamp F]`: version default `0.1.<git rev-list --count HEAD>`; lib from `git archive HEAD`; archive per platform (`.tar.gz`, Windows `.zip`), `manifest-<ver>.json` + `manifest.json` (written last, atomically). Refuses versions not newer than the channel.
 - `stable` needs a gate stamp (`commit=<HEAD>`, `result=green`): test.sh stages against the known-red list + fixpoint. `nightly` does not.
-- Output default `/root/firn-publish/channels/<channel>/` (serving it over HTTPS is open).
+- Output default `/root/firn-publish/channels/<channel>/` (served by `tools/release/channels/server.py`); `publish.sh` also copies `install.sh` and `install.ps1` to the channel root.
 - `install.sh URL [channel]`: POSIX bootstrap (curl or file), checks SHA-256, then lets `firn` install itself and writes the shims.
-- Platforms: linux-x86_64 built here; linux-aarch64 / windows-x86_64 only via `--firnc-for` (no cross-built firnc0 yet).
+- Platforms: linux-x86_64 and (with `--firnc-for windows-x86_64=firnc.exe`, built by `cargo build --release --target x86_64-pc-windows-gnu`) windows-x86_64; linux-aarch64 not yet.
 
 ## Merge check: formatting before main
 `bash tools/fmt/premerge.sh [BASE]` runs `firnfmt -c` over every `.fi` file changed against `BASE` (default `origin/main`; committed, modified and untracked files; symlinks and `tests/lexneg/` are skipped). It lists the unformatted files and exits 1; `--fix` formats them. The formatter is built once per call with `$FIRNC`, `compiler/target/release/firnc` or `firnc` from `PATH` (`FIRNFMT=<bin>` skips the build).
@@ -56,7 +65,7 @@ Test: `bash tools/fmt/premerge_check.sh` (temporary git repo: unformatted new/mo
 ## Tests
 `bash tools/toolchain/prune_test.sh` covers `firn prune` (fake `FIRN_HOME` in a temp dir).
 
-`bash tools/toolchain/run.sh` (temp dirs, trap cleanup): two+ fake versions, bootstrap over `file://` and `http://127.0.0.1`, shims, run/build, upgrade, list, project pins and ranges, stale-pin report, wrong hash, broken compiler (selftest), pin/unpin, use, floor/replayed manifest. Windows under Wine: not yet (no Windows firnc archive, `fs` has no Windows twin).
+`bash tools/toolchain/run.sh` (temp dirs, trap cleanup): two+ fake versions, bootstrap over `file://` and `http://127.0.0.1`, shims, run/build, upgrade, list, project pins and ranges, stale-pin report, wrong hash, broken compiler (selftest), pin/unpin, use, floor/replayed manifest. With `WIN_FIRNC=<firnc.exe>` it also publishes a Windows archive and checks its content; it starts `tools/release/channels/server.py` and bootstraps through it (listing and path traversal give 404).
 
 ## Plan: Certus and OrientOS on `firn upgrade` (not switched yet)
 Inventory 03.11.2026:
