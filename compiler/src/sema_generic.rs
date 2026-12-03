@@ -1030,6 +1030,13 @@ pub(crate) fn collect_args(tps: &[TyParam], map: &HashMap<String, TypeExpr>) -> 
     tps.iter().map(|p| map.get(&p.name).cloned()).collect()
 }
 
+fn unify_into(tps: &[TyParam], decl: &TypeExpr, t: &TypeExpr, map: &mut HashMap<String, TypeExpr>) {
+    let mut trial = map.clone();
+    if unify_ty(decl, t, tps, &mut trial) {
+        *map = trial;
+    }
+}
+
 /// r742b -- `apply_g(id, 4)`: the type arguments of the generic function `name`
 /// come from its VALUE arguments. `strong[i]` = the evident type of argument i,
 /// `weak[i]` = a literal default (`4` -> i32); weak types only fill parameters
@@ -1040,6 +1047,8 @@ pub(crate) fn infer_call(
     name: &str,
     strong: &[Option<TypeExpr>],
     weak: &[Option<TypeExpr>],
+    expected: Option<&TypeExpr>,
+    allow_weak: bool,
     at: Span,
 ) -> Result<(String, Vec<TypeExpr>, Option<TypeExpr>), String> {
     let tpl = match fn_template(name) {
@@ -1055,7 +1064,17 @@ pub(crate) fn infer_call(
         ));
     }
     let decls: Vec<&TypeExpr> = tpl.decl.params.iter().map(|p| &p.ty).collect();
-    let map = solve_params(&tpl.params, &decls, strong, weak);
+    let mut map = solve_params(&tpl.params, &decls, strong, &[]);
+    if let (Some(want), Some(ret)) = (expected, tpl.decl.ret.as_ref()) {
+        unify_into(&tpl.params, ret, want, &mut map);
+    }
+    if allow_weak {
+        for (d, t) in decls.iter().zip(weak.iter()) {
+            if let Some(t) = t {
+                unify_into(&tpl.params, d, t, &mut map);
+            }
+        }
+    }
     let mut args: Vec<TypeExpr> = Vec::new();
     for p in &tpl.params {
         match map.get(&p.name) {

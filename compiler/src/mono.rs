@@ -88,6 +88,9 @@ pub fn expand_late(prog: &mut Program, dg: &mut Diags) {
         if !done.insert(mangled.clone()) {
             continue;
         }
+        if !inst.is_fn && crate::sema_match::enum_by_name(&mangled).is_some() {
+            continue;
+        }
         if inst.is_fn {
             expand_fn(prog, dg, &fnames, &mangled, &inst, &mut queue, &mut next_id);
         } else {
@@ -340,7 +343,11 @@ fn is_int_name(n: &str) -> bool {
 /// `apply_g(id, 4)` needs the concrete parameter types before the instance exists).
 pub(crate) fn subst_for_infer(te: &TypeExpr, map: &HashMap<String, TypeExpr>) -> TypeExpr {
     let mut q: Vec<(String, Instantiation)> = Vec::new();
-    subst_ty(te, map, &mut q)
+    let out = subst_ty(te, map, &mut q);
+    for (mangled, inst) in q {
+        sema_generic::record_inst(&mangled, inst);
+    }
+    out
 }
 
 fn subst_ty(

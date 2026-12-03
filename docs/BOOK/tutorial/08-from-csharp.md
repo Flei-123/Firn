@@ -382,14 +382,21 @@ abs = 12, clamp = 0
 ## No null
 
 Firn has no `null`. A `str` is never missing: the empty string is `""`, and `s.is_empty()` or `s == ""` tests for it.
-A value that may be absent has the type `Option[T]` (`Option` needs no import):
+A value that may be absent has the type `Option[T]` (`Option`, `Some` and `None` need no import):
 
 ```firn
 fn find(s: str) -> Option[i32] {
-    if s == "a" { return opt_some[i32](7) }
-    return opt_none[i32]()
+    if s == "a" { return Some(7) }
+    return None
 }
+
+let n: Option[i32] = find("a")
+if n.is_some() { println(f"found {n.unwrap()}") }
+let d: i32 = find("b").unwrap_or(5)
 ```
+
+`None` takes its type from the context (`let o: Option[i32] = None`, `return None`, an argument); `o.unwrap()` exits with code 101 and a message when `o` is empty.
+`opt_some(7)` and `opt_none()` work the same way; the type argument is inferred, `opt_some[i32](7)` stays valid.
 
 `let s = null` is rejected with the hint *Firn has no null; use Option[T] or an empty value (see std.option)*.
 `c ? a : b` does not exist either (`?` after an expression propagates an `Option`); write `if c { a } else { b }`.

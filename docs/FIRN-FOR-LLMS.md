@@ -713,7 +713,7 @@ Type spellings before `.parse`: `int long uint ulong float double i32 i64 u32 u6
 
 ### 9.3 Option and `?` and `??`
 
-`Option[T]` has fields `has: bool` and `val: T`. Build with `opt_some[T](v)` and `opt_none[T]()`. `?` propagates an empty Option out of a function that returns `Option[U]`. `a ?? b` supplies a default.
+`Option[T]` has fields `has: bool` and `val: T`. Build with `opt_some[T](v)` and `opt_none[T]()`; the short forms `Some(v)` / `opt_some(v)` and `None` / `opt_none()` infer `T` from the arguments or the expected type (`let o: Option[i32] = None`, `return None`, a typed parameter), `let o = None` is an error. Methods: `o.is_some()`, `o.is_none()`, `o.unwrap()` (exit 101 when empty), `o.unwrap_or(d)`, `o.or(b)`. `?` propagates an empty Option out of a function that returns `Option[U]`. `a ?? b` supplies a default.
 
 ```firn
 fn half(n: i32) -> Option[i32] {

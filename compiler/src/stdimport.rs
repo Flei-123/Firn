@@ -5,6 +5,11 @@ use crate::std_modules::STD_MODULES;
 const KERNEL_MARK: &str = "profile kernel";
 const MODULE_COUNT: usize = STD_MODULES.len();
 const TYPE_MODULES: [(&str, &str); 4] = [("Vec", "vec"), ("Map", "map"), ("Set", "map"), ("Option", "option")];
+const OPTION_TYPE: &str = "Option";
+const OPTION_NAMES: [&str; 16] = [
+    "Some", "None", "opt_some", "opt_none", "opt_unwrap", "opt_unwrap_or", "opt_or", "opt_is_some", "opt_is_none",
+    "opt_eq", "vec_get_opt", "vec_first_opt", "vec_last_opt", "vec_pop_opt", "vec_index_of_opt", "vec_at_py",
+];
 
 #[derive(Clone, Copy, Default)]
 struct Usage {
@@ -129,11 +134,34 @@ fn note_type(b: &[u8], word: &str, after: usize, end: usize, declaration: bool, 
     }
 }
 
+fn is_qualified(b: &[u8], start: usize) -> bool {
+    start >= 2 && b[start - 1] == b':' && b[start - 2] == b':'
+}
+
+fn note_option_name(b: &[u8], word: &str, start: usize, after: usize, end: usize, declared: bool, usage: &mut [Usage]) {
+    if !OPTION_NAMES.contains(&word) || is_qualified(b, start) {
+        return;
+    }
+    let Some(bit) = TYPE_MODULES.iter().position(|(name, _)| *name == OPTION_TYPE) else {
+        return;
+    };
+    let Some(m) = module_index(TYPE_MODULES[bit].1) else {
+        return;
+    };
+    if declared {
+        usage[m].types_declared |= 1 << bit;
+    } else if word != "Some" || b.get(skip_spaces(b, after, end)) == Some(&b'(') {
+        usage[m].types_used |= 1 << bit;
+    }
+}
+
 fn scan_range(b: &[u8], from: usize, end: usize, usage: &mut [Usage]) {
     let mut i = from;
     let mut prev_dot = false;
     let mut prev_fn = false;
     let mut prev_decl = false;
+    let mut enum_pending = false;
+    let mut enum_depth = 0u32;
     while i < end {
         let c = b[i];
         if c == b'/' && i + 1 < end && b[i + 1] == b'/' {
@@ -164,7 +192,9 @@ fn scan_range(b: &[u8], from: usize, end: usize, usage: &mut [Usage]) {
             } else {
                 if !prev_dot {
                     note_type(b, word, i, end, prev_decl, usage);
+                    note_option_name(b, word, start, i, end, prev_decl || prev_fn || enum_depth > 0, usage);
                 }
+                enum_pending |= word == "enum";
                 prev_decl = matches!(word, "struct" | "enum" | "interface" | "type");
                 if let (false, Some(m)) = (prev_dot, module_index(word)) {
                     if prev_fn {
@@ -181,6 +211,14 @@ fn scan_range(b: &[u8], from: usize, end: usize, usage: &mut [Usage]) {
         } else {
             if !c.is_ascii_whitespace() {
                 prev_dot = false;
+            }
+            if c == b'{' && enum_pending {
+                enum_pending = false;
+                enum_depth = 1;
+            } else if c == b'{' && enum_depth > 0 {
+                enum_depth += 1;
+            } else if c == b'}' && enum_depth > 0 {
+                enum_depth -= 1;
             }
             i += 1;
         }
@@ -263,6 +301,23 @@ mod tests {
         assert_eq!(added("import std.vec\nfn main() -> i32 { var v = Vec[int].new()\n return 0 }"), "");
         assert_eq!(added("struct Set[K] { n: K }\nfn main() -> i32 { var s = Set[u32] { n: 1 }\n return 0 }"), "");
         assert_eq!(added("fn main() -> i32 { let n = Vec\n return 0 }"), "");
+    }
+
+    #[test]
+    fn option_names_import_their_module() {
+        assert_eq!(added("fn main() -> i32 { let o: i32 = opt_unwrap_or(opt_some(1), 0)\n return o }"), "import std.option; ");
+        assert_eq!(added("fn main() -> i32 { let p = Some(5)\n return 0 }"), "import std.option; ");
+        assert_eq!(added("fn main() -> i32 { let p = vec_first_opt(&v)\n return 0 }"), "import std.option; ");
+        assert_eq!(added("import std.option\nfn main() -> i32 { let p = Some(5)\n return 0 }"), "");
+    }
+
+    #[test]
+    fn own_option_names_win() {
+        assert_eq!(added("enum Opt[T] { Some(T), None }\nfn main() -> i32 { let a = Opt::None\n return 0 }"), "");
+        assert_eq!(added("fn main() -> i32 { let a = Opt::Some(3)\n return 0 }"), "");
+        assert_eq!(added("fn Some(x: i32) -> i32 { return x }\nfn main() -> i32 { return Some(1) }"), "");
+        assert_eq!(added("struct Option[T] { v: T }\nfn main() -> i32 { let a = Some(1)\n return 0 }"), "");
+        assert_eq!(added("fn main() -> i32 { let a = x.None\n return 0 }"), "");
     }
 
     #[test]

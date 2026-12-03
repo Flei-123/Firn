@@ -17,6 +17,17 @@ per file right after `derive` and before the lexer.
 | `println(s)` / `print(s)` | `import std.io` and a file-local `fn println(s: str)` / `fn print(s: str)` |
 | `readln()` | `import std.io` and a file-local `fn readln() -> str` (`io.read_line()`: one line without the line break, empty at end of input) |
 
+## Option
+
+`Some(x)` and `None` are the short names of `opt_some(x)` and `opt_none()` for `Option[T]` (a struct with the
+fields `has` and `val`). The words `Some(`, `None`, `opt_some`, `opt_none`, `opt_unwrap`, `opt_unwrap_or`, `opt_or`,
+`opt_is_some`, `opt_is_none`, `opt_eq` and the `vec_*_opt` bridges load `std.option` (`compiler/src/stdimport.rs`,
+like the type name `Option`). Your own name wins: a file that declares `Option`, `fn Some`, or an enum variant called
+`Some`/`None` is left alone, and `Opt::Some(x)` is never touched. The type argument is inferred from the arguments or from the
+expected type (`let o: Option[i32] = None`, `return None`, an argument of a typed parameter); `let o = None` is an error.
+Methods: `o.is_some()`, `o.is_none()`, `o.unwrap()` (an empty Option prints `called unwrap on an empty Option` and exits
+with 101), `o.unwrap_or(d)`, `o.or(b)`. firnc0 only; firnc1 knows the methods but not `Some`/`None`.
+
 ## Every std module
 
 `name.member` loads `std.name` for every module in `lib/std` (`io`, `time`, `math`, `fs`, `json`, `process`, ...).

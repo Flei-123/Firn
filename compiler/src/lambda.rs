@@ -152,6 +152,7 @@ struct Cx<'a> {
     inst_rets: HashMap<String, TypeExpr>,
     /// r742: an instance was recorded while inferring `apply(id, 4)` -> expand again
     pending: bool,
+    strong_only: bool,
     /// r750: next free ExprId (bound method values build new expressions)
     next: u32,
     /// r751: untyped comprehensions of the current function: hidden variable -> (collection
@@ -549,6 +550,7 @@ fn round(prog: &mut Program, dg: &mut Diags, start: usize, resolved: Option<&Has
         ret: None,
         inst_rets: HashMap::default(),
         pending: false,
+        strong_only: false,
         next: prog.expr_count,
         coll_res: HashMap::default(),
         coll_failed: HashSet::default(),
@@ -678,6 +680,9 @@ fn stmt(cx: &mut Cx, s: &mut Stmt) {
 
 /// Visit `e`, knowing the type the context wants (if any).
 fn want(cx: &mut Cx, e: &mut Expr, t: Option<&TypeExpr>) {
+    if is_prelude_none(cx, e) {
+        e.kind = ExprKind::Call("opt_none".to_string(), Vec::new(), e.span);
+    }
     crate::fmtstr::coerce(cx.rets, &mut cx.next, e, t);
     if value_rewrite(cx, e, t) {
         return;
@@ -694,7 +699,7 @@ fn want(cx: &mut Cx, e: &mut Expr, t: Option<&TypeExpr>) {
             want(cx, &mut args[0], t);
         }
         ExprKind::Lambda(d) => resolve(cx, d, t, e.span),
-        _ => walk(cx, e),
+        _ => walk(cx, e, t),
     }
 }
 
@@ -755,7 +760,7 @@ fn value_rewrite(cx: &mut Cx, e: &mut Expr, t: Option<&TypeExpr>) -> bool {
                 Some(Some(lam)) => {
                     if payload.is_some() {
                         *e = lam;
-                        walk(cx, e);
+                        walk(cx, e, None);
                     } else {
                         cx.dg.error_note(
                             e.span,
@@ -871,7 +876,7 @@ fn match_arms(cx: &mut Cx, name: &str) {
     put_match(idx, info);
 }
 
-fn walk(cx: &mut Cx, e: &mut Expr) {
+fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
     match &mut e.kind {
         ExprKind::Float(..) | ExprKind::FloatF32(_) | ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Ident(_) => {}
         ExprKind::Unary(_, a) | ExprKind::Cast(a, _) | ExprKind::Field(a, _, _) => want(cx, a, None),
@@ -925,25 +930,14 @@ fn walk(cx: &mut Cx, e: &mut Expr) {
             // argument: the type arguments come from the other arguments.
             let mut inferred: Option<Vec<TypeExpr>> = None;
             let fn_value_arg = args.iter().any(|a| generic_fn_value(cx, a).is_some());
+            if name == SOME_NAME && option_prelude_ready(cx, SOME_NAME) {
+                *name = "opt_some".to_string();
+            }
             if crate::sema_generic::is_generic_fn(name)
                 && crate::impls::method_name(name).is_none()
                 && lookup(cx, name).is_none()
             {
-                let tys: Vec<(Option<TypeExpr>, Option<TypeExpr>)> = args.iter().map(|a| arg_ty(cx, a)).collect();
-                let strong: Vec<Option<TypeExpr>> = tys.iter().map(|t| t.0.clone()).collect();
-                let weak: Vec<Option<TypeExpr>> = tys.iter().map(|t| t.1.clone()).collect();
-                match crate::sema_generic::infer_call(name, &strong, &weak, e.span) {
-                    Ok((m, ptys, ret)) => {
-                        if let Some(r) = ret {
-                            cx.inst_rets.insert(m.clone(), r);
-                        }
-                        *name = m;
-                        cx.pending = true;
-                        inferred = Some(ptys);
-                    }
-                    Err(msg) if fn_value_arg => cx.dg.error(e.span, msg),
-                    Err(_) => {}
-                }
+                inferred = infer_bare_call(cx, name, args, want_ty, e.span, fn_value_arg);
             }
             if inferred.is_none() {
                 infer_enum_ctor(cx, e.id, e.span, name, args);
@@ -971,6 +965,77 @@ fn walk(cx: &mut Cx, e: &mut Expr) {
                 want(cx, a, t);
             }
         }
+    }
+}
+
+const SOME_NAME: &str = "Some";
+const NONE_NAME: &str = "None";
+
+fn option_prelude_ready(cx: &Cx, name: &str) -> bool {
+    let ctor = if name == SOME_NAME { "opt_some" } else { "opt_none" };
+    crate::sema_generic::is_generic_fn(ctor)
+        && !cx.sigs.contains_key(name)
+        && lookup(cx, name).is_none()
+        && !cx.globals.contains_key(name)
+}
+
+fn is_prelude_none(cx: &Cx, e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Ident(n) if n == NONE_NAME) && option_prelude_ready(cx, NONE_NAME)
+}
+
+fn is_bare_generic_arg(a: &Expr) -> bool {
+    matches!(&a.kind, ExprKind::Call(n, _, _) if crate::sema_generic::is_generic_fn(n) || n == SOME_NAME)
+}
+
+fn visit_generic_args_first(cx: &mut Cx, args: &mut [Expr], strong_only: bool) {
+    let saved = std::mem::replace(&mut cx.strong_only, strong_only);
+    for a in args.iter_mut().filter(|a| is_bare_generic_arg(a)) {
+        want(cx, a, None);
+    }
+    cx.strong_only = saved;
+}
+
+fn try_infer_call(
+    cx: &Cx,
+    name: &str,
+    args: &[Expr],
+    want_ty: Option<&TypeExpr>,
+    at: Span,
+) -> Result<(String, Vec<TypeExpr>, Option<TypeExpr>), String> {
+    let tys: Vec<(Option<TypeExpr>, Option<TypeExpr>)> = args.iter().map(|a| arg_ty(cx, a)).collect();
+    let strong: Vec<Option<TypeExpr>> = tys.iter().map(|t| t.0.clone()).collect();
+    let weak: Vec<Option<TypeExpr>> = tys.iter().map(|t| t.1.clone()).collect();
+    crate::sema_generic::infer_call(name, &strong, &weak, want_ty, !cx.strong_only, at)
+}
+
+fn infer_bare_call(
+    cx: &mut Cx,
+    name: &mut String,
+    args: &mut [Expr],
+    want_ty: Option<&TypeExpr>,
+    at: Span,
+    fn_value_arg: bool,
+) -> Option<Vec<TypeExpr>> {
+    visit_generic_args_first(cx, args, true);
+    let mut result = try_infer_call(cx, name, args, want_ty, at);
+    if result.is_err() && !cx.strong_only && args.iter().any(is_bare_generic_arg) {
+        visit_generic_args_first(cx, args, false);
+        result = try_infer_call(cx, name, args, want_ty, at);
+    }
+    match result {
+        Ok((m, ptys, ret)) => {
+            if let Some(r) = ret {
+                cx.inst_rets.insert(m.clone(), r);
+            }
+            *name = m;
+            cx.pending = true;
+            Some(ptys)
+        }
+        Err(msg) if fn_value_arg => {
+            cx.dg.error(at, msg);
+            None
+        }
+        Err(_) => None,
     }
 }
 

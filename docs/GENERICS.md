@@ -6,6 +6,8 @@ Every row below was run against `firnc`; the test column names a file in `tests/
 |---|---|---|
 | Generic functions `fn f[T](x: T) -> T`, monomorphized | works | `tests/210_generic_fn.fi`, `730_generics_core.fi` |
 | Type argument inferred from an expected `fn` type or call | works | `4300_generic_fn_infer.fi`, `4305_generic_call_infer.fi` |
+| Type argument inferred from the EXPECTED type of a call (`let o: Option[i32] = opt_none()`, `return opt_none()`, an argument of a typed parameter) and from nested generic calls (`opt_unwrap_or(vec_first_opt(&v), 0)`) | works in `firnc0` (2026-12-03), `firnc1` open | `tests/6950_infer_expected_type.fi` |
+| Prelude names `Some(x)` / `None` for `Option[T]`, methods `is_some`, `is_none`, `unwrap` (exit 101 when empty), `unwrap_or`, `or` | works in `firnc0` (2026-12-03), `firnc1` open (the methods work there, `Some`/`None` do not) | `tests/6951_option_some_none_methods.fi`, `6952_option_unwrap_empty_exits.fi`, `tests/neg/infer_none_without_type.fi` |
 | Generic function as a value | works | `4280_generic_fn_value.fi`, `4282_generic_fn_values_mixed.fi` |
 | Generic structs `struct Box[T]` and `Vec[T]`, `Map[K, V]` | works | `211_generic_struct.fi`, `212_generic_map.fi` |
 | Generics across modules, qualified calls and types | works | `3970_qualified_generic_call.fi`, `3991_qualified_generic_type.fi`, `1707_module_generic_local.fi` |
@@ -26,6 +28,8 @@ Every row below was run against `firnc`; the test column names a file in `tests/
 | `where` on `struct`, `enum`, `impl` templates (`impl Holder[T] where T: Area`) | works in `firnc0` and `firnc1`; the bound is checked when an instance is expanded | `tests/6783_where_struct_impl.fi`, `tests/neg/where_*.fi` |
 | Associated functions `Typ::new()` | missing (`::` is no token) | `docs/ROUND45.md` section 10 |
 | Type parameters on aliases `type V[T] = ..` | refused | `SPEC.md` (type aliases section) |
+
+Expected-type inference, how it works (firnc0): `lambda.rs::walk` hands the expected type of a bare generic call to `sema_generic::infer_call`. Order of evidence: strong argument types, then the expected type unified with the result type of the template, then literal defaults (`5` is `i32`). A generic call that is an argument of a bare generic call is visited first with strong evidence only (`visit_generic_args_first`), so its type arguments flow into the outer one and a literal inside it waits for the outer parameter type. `mono::subst_for_infer` records the instances named by an inferred signature, so the next inference sees `Option__i64` as an instance. A parameter nothing fixes (`let o = opt_none()`) stays the error `generic function 'f' needs type arguments, e.g. 'f[i32](..)'`.
 
 Methods on generic types, how it works: `impl Box[T] { fn m(*self) .. }` is parsed as a template per method, stored under `Box__m` next to the function templates (the type parameters of the `impl` header are the template parameters, their names are free: `impl Box[U]` is fine). When the struct instance `Box[i32]` (`Box__i32`) is expanded, every method template of `Box` is expanded with it as `Box__i32__m`. After that the ordinary method resolution of round 45 finds `Box__i32__m` by the receiver type; nothing downstream changed.
 
