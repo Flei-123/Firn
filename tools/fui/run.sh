@@ -2082,6 +2082,16 @@ build gpuchain
 "$W/gpuchain"
 bash tools/fui/gpuvalidate.sh
 
+echo "== FSS (lib/fui/fss): demo shot, resize sweep 400..2000 x 300..1200, interaction audit of the standard widgets =="
+"$FIRNC" --opt-level=dev -o "$W/fss_demo" examples/fui_apps/fss_demo/main.fi
+"$W/fss_demo" --theme dark --shot "$W/fss_demo.png"
+[ "$(wc -c < "$W/fss_demo.png")" -gt 15000 ] || { echo "  fss demo shot too small"; exit 1; }
+"$W/fss_demo" --theme dark --resize-check --resize-step 100 || { echo "  fss demo resize sweep failed"; exit 1; }
+"$FIRNC" --opt-level=dev -o "$W/fui_interact" tools/fui/interact_main.fi
+"$W/fui_interact" || { echo "  widget interaction audit failed"; exit 1; }
+echo "  fss demo shot, resize sweep, interaction audit   OK"
+
+echo
 echo "== DESIGN LINT (r578): lint self-test + examples/fui_apps must be clean =="
 if command -v python3 >/dev/null 2>&1; then
     python3 -I tools/fui/designlint_test/run.py

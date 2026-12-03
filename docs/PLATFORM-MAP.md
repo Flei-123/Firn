@@ -66,6 +66,7 @@ Format: `area | entry file | purpose | call`. Import path = file path without `l
 
 ## UI (lib/fui, 280 modules; docs/fui-quickstart.md, fui-kit.md, fui-gap-analysis.md)
 - `fui/app.fi` | window + app loop | `app.window("Title", 400, 250)`, `app.quit(a)`
+- `fui/fss/*.fi` | CSS-subset style sheet (`.fss`) reader, live reload, app glue (docs/fui-style.md) | `fss_load.load`, `fss_app.attach`, `fss_app.cls`; `fui/widgetcursor.fi` (cursor zone + hover/press layer of the standard widgets), `fui/appcheck.fi` + `appsweep.fi` (`--resize-check`)
 - `fui/widget.fi`, `fui/listrow.fi`, `fui/editor.fi`, `fui/anim.fi`, `fui/a11y.fi`, `fui/bidi.fi`; `window/` (windows, shell thread), `input/`, `layout/`, `term/`
 
 ## App platform

@@ -1043,6 +1043,36 @@ fn main() {
 
 `thread_start(kind, arg)` runs `__thread_work(kind, arg)` on a real thread and returns a handle; `thread_wait` joins it. Share state through atomics (`__atomic_add`), mutexes or channels (`docs/CHAN.md`); for data-parallel loops use `import jobs.jobs` (`parallel_for`, `spawn`/`join`, `docs/JOBS.md`).
 
+### 12.8 fUi style sheet (.fss)
+
+Design values (colours, radius, shadow, glow, hover look, transitions) live in one `.fss` file, structure stays in code. The reader is `fui.fss`; it fills the `sheet.Sheet` a `fui.app` window already owns. Selectors: widget kind (`button`), `.class`, `#id`, `:hover :active :focus :disabled :selected`, one descendant (`#sidebar .item`), comma groups. Variables: `--accent: #7c5cff;` then `var(--accent)` (define before use). Errors carry line and column; a file with errors keeps the previous sheet on reload.
+
+```firn
+import std.rt
+import fui.sheet
+import fui.style
+import fui.fss.fss_load
+import fui.fss.fss_report
+
+fn main() -> i32 {
+    var ld: fss_load.Loader = fss_load.loader_new()
+    var sh: sheet.Sheet = sheet.sheet_new()
+    let src: str = ":root { --accent: #7c5cff; }\n.card { background: #1b1d29; border-radius: 12px; transition: 160ms ease-out; }\n.card:hover { glow: var(--accent); }\n"
+    let rules: usize = fss_load.load(&ld, src, &sh)
+    if rules != 2 || fss_report.report_total(fss_load.report_of(&ld)) != 0 {
+        return 1
+    }
+    let card: *mut style.Style = sheet.decl_style(sheet.sheet_decl(&sh, 0))
+    if (*card).radius != 12 as u16 {
+        return 2
+    }
+    fss_load.loader_free(&ld)
+    return 0
+}
+```
+
+In an app: `fss_app.attach(a, &live, "app.fss")` (needs `#[allow_escape]` on `main`), then `fss_app.cls(a, node, "card")` / `fss_app.ident(a, node, "sidebar")` after creating a node. The window reloads the file when it changes. Properties: `background` (colour, token name like `accent`, `linear-gradient(135deg, c0, c1)`, `transparent`), `color`, `border`, `border-radius`, `padding`, `opacity`, `box-shadow`, `glow`, `font-size`, `font-weight`, `font-style`, `letter-spacing`, `line-height`, `text-align`, `text-shadow`, `width`, `height`, `transition`, `transform`. Unknown properties and `@` rules are errors, not silently ignored. Details: `docs/fui-style.md`.
+
 ## 13. Ownership, moves, loans (what the compiler really checks)
 
 There is no borrow checker and no lifetime syntax. Rules:

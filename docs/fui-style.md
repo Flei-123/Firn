@@ -1,0 +1,114 @@
+# fUi style layer: building blocks first, a CSS-subset sheet on top
+
+Question (Justin, 03.12.2026): how do we get a cool design easily, with many building blocks as in fUi, or with some kind of CSS?
+
+**Decision: both, in this order.** Building blocks stay the base (`ds_*` tokens, kit widgets, `lay`/`flex` layout). On top sits a small declarative style sheet, `fui.fss` (`app.fss`), that maps a CSS subset onto the style system that already exists (`style.Style`, `sheet.Sheet`). Hot reload of that file is where the design speed comes from.
+
+## What was already there, and what is new
+
+| Piece | State |
+|---|---|
+| `lib/fui/style.fi` | one `Style` value for every widget: colours, gradient, box shadow, glow, border, radius, padding, font, spacing |
+| `lib/fui/sheet.fi` | selector to `Style` rules with specificity, inheritance of five values, transition and transform values; **no text reader** (its header says a CSS reader must reuse `lib/css`) |
+| `lib/fui/anim.fi`, `scene.fi` | tween of `transition` values on state changes, restyle with a fingerprint memo over the sheet |
+| `lib/fui/hotreload.fi` | file watcher that waits until a write has settled |
+| **new** `lib/fui/fss/` (14 files, 2663 lines) | the text reader, the live reload range and the `fui.app` glue |
+| **new** `lib/fui/widgetcursor.fi` | interaction defaults of the retained widgets (cursor zone, hover and press layer) |
+| **new** `lib/fui/appcheck.fi`, `appsweep.fi` | layout invariants and the 400..2000 x 300..1200 resize sweep |
+
+## Format
+
+```css
+:root { --accent: #7c5cff; --radius: 12px; }
+#sidebar .nav:hover { background: #23263a; color: text; }
+button.primary { background: var(--accent); border-radius: 8px; transition: 120ms ease-out; }
+.card { background: linear-gradient(135deg, #23263a, #1b1d29); box-shadow: 0 4px 16px #00000066; }
+.card:hover { glow: var(--accent) 50% 0% 90% 70% 22%; }
+```
+
+- **Selectors**: widget kind (`button`, `label`, `card`, `toggle`, `box`, `text`, ...), `.class` (up to 4 per rule), `#id`, `*`, states `:hover :active :focus :disabled :selected`, one descendant part (`#a .b`, `.a .b`, `card button`), comma groups. Not supported (error, never ignored): `>`, `+`, `~`, attribute selectors, chains of three, `@` rules.
+- **Cascade**: the order of `sheet.fi`: id 10000, class and state 100, kind 1, ancestors count along, later rule wins a tie.
+- **Variables**: `--name: value;` (global, defined top to bottom) and `var(--name, fallback)`, expanded at load time.
+- **Values**: lengths in px (design points), `#rgb #rgba #rrggbb #rrggbbaa`, `rgb()`, `rgba()`, `transparent`, a few names, **theme roles** (`accent`, `surface`, `text`, `muted`, ... so a theme switch still restyles), `linear-gradient(<angle>|to <side>, c0, c1)` (two stops), times in `ms`/`s`, angles in `deg`.
+- **Properties**: `background`, `color`, `border` / `border-color` / `border-width`, `border-radius`, `padding` (1 or 2 values) / `padding-x` / `padding-y`, `opacity`, `box-shadow` (x is ignored: shadows are vertical), `glow` (extension: `<colour> [x% y% rx% ry% k%]`), `font-size`, `font-weight`, `font-style`, `font-family` (aliases registered with `fss_load.font_family`), `letter-spacing`, `line-height`, `text-align`, `text-shadow`, `width`, `height`, `transition` (`<time> [linear|ease|ease-in|ease-out|ease-in-out|spring]`), `transform` (`translate`, `scale`, `rotate`).
+- **Not there yet**: `margin`, `gap`, `flex`, `grid` (layout stays in `lay.fi`/`flex.fi` calls, `Style` has no such fields), `@keyframes` (use `fui.keyframes`), `!important`.
+- **Errors**: `line:col: message 'name'` (`fss_report`), the broken rule is skipped, the rest loads. 
+
+## How it fits the app
+
+```
+#[allow_escape]
+fn main(start: u64) -> i32 {
+    let a: *mut app.App = app.window("demo", 1100, 700)
+    app.set_min_size(a, 800, 400)
+    var live: fss_live.Live = fss_live.live_new()
+    fss_app.attach(a, &live, "app.fss")
+    fss_app.cls(a, app.card(a), "card")
+    ...
+}
+```
+
+- **No runtime parsing in the frame.** `load` turns the text into `sheet` rules once; the frame only resolves rules like before. The scene memo fingerprints the rule bytes, so a changed rule restyles exactly the nodes that match.
+- **Hot reload**: `attach` reserves the rule range of the file plus 16 spare slots at a fixed position in the app's sheet (indices of other rules stay valid). `fss_live.live_poll` runs from the app's wake tick every 250 ms, the watcher only fires after a write has settled. A file with errors is reported and the previous look stays. Source changes (layout code) still go through `tools/fui/hotreload.sh` (rebuild + state restore); `firn run --watch` is not implemented here.
+- **Parser reuse**: `css.tok` (the Certus tokenizer, GC-free) is reused. `css.cv` was not: it builds `gc class` trees over the browser DOM string chains, which is the opposite of cold-start friendly; the statement scan, the value atoms and the property map are small (2663 lines for everything including live reload and glue, against 6982 lines of tok + cv + sel + cascade of the browser engine).
+
+## Measurements (this server, release-fast, load was high, so only ratios are meaningful)
+
+| What | Value |
+|---|---|
+| demo sheet | 1030 bytes, 11 rules, 12 lines (`examples/fui_apps/fss_demo/fss_demo.fss`) against 80 lines of structure code in `main.fi` |
+| load of that sheet (parse + build rules) | 134 us per load, 1000 loads in 134 ms; paid once at start and per reload, never per frame |
+| code size of the reader | sheet only: 250272 bytes, sheet + reader (tokenizer, file read, reader): 404008 bytes, so about 154 KB |
+| resize sweep of the demo, 400..2000 x 300..1200, step 50 | 425 sizes at or above the 800 x 400 floor, 0 findings |
+| not measured | time to first frame and frame time before/after (the reader does not run in the frame; no baseline app without a sheet exists), the FleiLauncher rebuild in fss (the C5 branch is not in main yet) |
+
+## Alternatives
+
+| | Only building blocks | fss on top (chosen) | Full Certus CSS engine in the window |
+|---|---|---|---|
+| Design change | edit code, rebuild, restart | edit one line, window updates in under 0.5 s | same as fss |
+| New code | none | 2663 lines, no change to widgets | DOM for every widget (`browser.node`), cascade, box layout and painting of the engine; the engine files alone are 6982 lines |
+| Start time | no cost | 0.13 ms for a 1 KB sheet (measured) | style resolution over a DOM tree on every change; estimate, not measured: milliseconds for a page-sized tree |
+| Memory | none | fixed arrays: sheet 128 rules, 32 variables of 24 atoms (a few tens of KB, stack/static) | DOM + computed style per node on the GC heap; estimate, not measured |
+| Risk | slow design loop | CSS subset surprises people (`margin` missing) | two layout systems in one window, `lay.fi`/`flex.fi` would be bypassed (the Boss rule: no second layout system) |
+| Fit to the Boss rule (general UI goes into fUi) | yes | yes: everything is in `lib/fui`, apps add nothing | no |
+
+## Interaction defaults (audit, automatic)
+
+The retained widgets (`widget.fi` kinds drawn through `wave3.draw_any`) had no cursor zone at all and several kinds drew no hover or press change. `tools/fui/interact_main.fi` draws every interactive kind in the five states with the real renderer and compares pixels, and asks `cursorreq` what the cursor is over the widget. Before the fix (the first run of the tool):
+
+| kind | hover | press | focus ring | disabled | pointer cursor | not-allowed cursor |
+|---|---|---|---|---|---|---|
+| button | ok | ok | ok | ok | **missing** | **missing** |
+| toggle | ok | **missing** | ok | ok | **missing** | **missing** |
+| checkbox | **missing** | **missing** | ok | ok | **missing** | **missing** |
+| radio | **missing** | **missing** | ok | ok | **missing** | **missing** |
+| textbox | **missing** | n/a | ok | ok | **missing** | **missing** |
+| slider | ok | ok | ok | ok | **missing** | **missing** |
+| dropdown | **missing** | **missing** | ok | ok | **missing** | **missing** |
+| tab | ok | **missing** | ok | ok | **missing** | **missing** |
+| tile | ok | ok | ok | ok | **missing** | **missing** |
+
+Fix: `lib/fui/widgetcursor.fi`, called after every widget draw: a pointer zone for enabled clickable kinds, a text zone for the text box, a not-allowed zone for disabled ones, and a translucent state layer (22/255 hover, 44/255 press) for the kinds that drew none (hover: checkbox, radio, dropdown, textbox; press: toggle, checkbox, radio, dropdown, tab). After the fix every cell of the table is ok, and `tools/fui/run.sh` (section FSS) fails when a cell is missing again. The immediate-mode kit widgets register their zones and states through `hotreg.fi` as before.
+
+Not covered by the audit (open): the slide of the toggle knob and the 120..150 ms colour blend (`anim.fi` has the tween registry, a frame-timed probe is still missing), and `prefers-reduced-motion` (`app_reduced_motion` exists on the app; the probe does not assert that each transition obeys it).
+
+## Resize check
+
+`appcheck.fi` walks the laid out scene and counts siblings that overlap (more than 2 px both ways), children that leave their parent or the window, children wider than the parent's content box (padding intrusion) and single-line text that is narrower than it measures. `appsweep.fi` runs it at every size of 400..2000 x 300..1200 (`--resize-step N`, default 50) for any `fui.app` program that ends in `appshot.finish`:
+
+```
+fss_demo --theme dark --resize-check [--resize-step 50]
+RESIZE FAIL 400x1000 overlap=0 outside=1 clipped=0 padding=1 node=1
+RESIZE sizes=170 failing=13 suggested_min=800x400
+```
+
+The first run of the demo (no floor) failed at 13 of 170 sizes (step 100) and suggested 800 x 400. `app.set_min_size(a, w, h)` now sets a **layout floor**: below it the content is laid out at the floor instead of being squeezed, and the sweep skips those sizes. The operating system minimum (X11 `WM_NORMAL_HINTS`, Win32 `WM_GETMINMAXINFO`) is **not** set by this change; it is the open follow-up in the window backends. The FleiLauncher screens are not part of the sweep yet because `examples/fleilauncher_ui` is not in main; any app that uses `appshot.finish` joins with `--resize-check`.
+
+## Open
+
+- margin / gap / flex properties (needs fields in `Style` or `Decl`), `@keyframes`, `firn run --watch`.
+- OS level minimum window size per backend.
+- Animation and reduced-motion probes for the toggle family.
+- FleiLauncher rebuilt with one `.fss`, the five one-line design changes with screenshots, golden screenshots of the sheet look, a64/WASM/wine samples: not done in this run.
+- Compiler bug found: `static mut X: S = S { ptr_field: 0 as *mut T }` makes firnc recurse until its stack is gone (workaround: plain `u64` statics, as `fss_app.fi` does).
