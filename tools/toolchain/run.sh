@@ -8,7 +8,8 @@ FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
 export TOOL_FIRNC=$FIRNC
 D=$(mktemp -d)
 SERVER_PID=
-cleanup() { [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null; rm -rf "$D"; }
+CHANNELS_PID=
+cleanup() { kill $SERVER_PID $CHANNELS_PID 2>/dev/null; rm -rf "$D"; }
 trap cleanup EXIT
 PUB=$D/pub
 export FIRN_HOME=$D/home
@@ -96,6 +97,21 @@ grep -qx 'floor=0.1.6' "$FIRN_HOME/config" && ok "floor stored" || bad "floor st
 cp "$PUB/stable/manifest-0.1.2.json" "$PUB/stable/manifest.json"
 expect_fail "replayed old manifest below floor refused" "$F" install; has "floor refusal" "older than the trusted floor"
 
+if [ -n "${WIN_FIRNC:-}" ]; then
+    expect "publish 0.1.7 with a windows archive" bash tools/release/publish.sh --out "$PUB" --channel stable --gate-stamp "$D/stamp" --firnc "$FIRNC" --lib-dirs "std rt rc" --version 0.1.7 --firnc-for windows-x86_64="$WIN_FIRNC" --extras-cache "$D/extras"
+    expect "windows archive carries the tool, compiler, binutils and installer" python3 -I - "$PUB/stable/firn-0.1.7-windows-x86_64.zip" <<'PY'
+import sys, zipfile
+names = zipfile.ZipFile(sys.argv[1]).namelist()
+top = "firn-0.1.7-windows-x86_64/"
+for need in ("bin/firn.exe", "bin/firnc.exe", "bin/firnfmt.exe", "bin/as.exe", "bin/ld.exe", "bin/firn.cmd", "install.ps1", "INSTALL.cmd", "VERSION", "PLATFORM"):
+    assert top + need in names, need
+assert any(n.startswith(top + "lib/std/") for n in names)
+assert any(n.endswith(".vsix") for n in names)
+PY
+    python3 -I -c "import json; m=json.load(open('$PUB/stable/manifest.json')); assert 'windows-x86_64' in m['platforms'] and len(m['platforms']['windows-x86_64']['sha256'])==64" && ok "manifest lists windows-x86_64" || bad "manifest lists windows-x86_64"
+    cp "$PUB/stable/manifest-0.1.6.json" "$PUB/stable/manifest.json"
+fi
+
 PORT=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 python3 -I -m http.server "$PORT" --bind 127.0.0.1 --directory "$PUB" >/dev/null 2>&1 &
 SERVER_PID=$!
@@ -104,6 +120,19 @@ sleep 1
 export FIRN_HOME=$D/home2
 expect "bootstrap over http://127.0.0.1" sh tools/release/install.sh "http://127.0.0.1:$PORT" stable
 expect "http install runs" "$FIRN_HOME/bin/firn" version; has "http version" "firn 0.1.6"
+
+CHANNELS_PORT=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+FIRN_CHANNELS_DIR=$PUB FIRN_CHANNELS_HOST=127.0.0.1 FIRN_CHANNELS_PORT=$CHANNELS_PORT python3 -I tools/release/channels/server.py >"$D/channels.log" 2>&1 &
+CHANNELS_PID=$!
+sleep 1
+code_of() { curl -s -o /dev/null -w '%{http_code}' "$1"; }
+[ "$(code_of "http://127.0.0.1:$CHANNELS_PORT/stable/manifest.json")" = 200 ] && ok "channel server serves the manifest" || bad "channel server serves the manifest"
+[ "$(code_of "http://127.0.0.1:$CHANNELS_PORT/stable/firn-0.1.6-linux-x86_64.tar.gz")" = 200 ] && ok "channel server serves an archive" || bad "channel server serves an archive"
+[ "$(code_of "http://127.0.0.1:$CHANNELS_PORT/stable/")" = 404 ] && ok "channel server has no listing" || bad "channel server has no listing"
+[ "$(code_of "http://127.0.0.1:$CHANNELS_PORT/stable/../../etc/passwd")" = 404 ] && ok "channel server refuses traversal" || bad "channel server refuses traversal"
+export FIRN_HOME=$D/home3
+expect "bootstrap through the channel server" sh tools/release/install.sh "http://127.0.0.1:$CHANNELS_PORT" stable
+has "channel install names the version" "firn installed"
 
 echo "toolchain e2e: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

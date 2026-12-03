@@ -3,8 +3,9 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 ROOT=$(pwd)
-FIRNC=${1:?usage: gates.sh FIRNC LOG-DIR}
-LOGS=${2:?usage: gates.sh FIRNC LOG-DIR}
+FIRNC=${1:?usage: gates.sh FIRNC LOG-DIR [WIN-FIRNC]}
+LOGS=${2:?usage: gates.sh FIRNC LOG-DIR [WIN-FIRNC]}
+WIN_FIRNC=${3:-}
 mkdir -p "$LOGS"
 FAILED=()
 run_gate() {
@@ -20,6 +21,6 @@ run_gate() {
 run_gate cargo-test bash -c "cd compiler && cargo test --release"
 run_gate fixpoint env FIRNC="$FIRNC" FIXPOINT_STAGES_ONLY=1 bash tools/fixpoint.sh
 run_gate smoke bash tools/release/nightly/smoke.sh "$FIRNC"
-run_gate toolchain env FIRNC="$FIRNC" bash tools/toolchain/run.sh
+run_gate toolchain env FIRNC="$FIRNC" WIN_FIRNC="${WIN_FIRNC:-}" bash tools/toolchain/run.sh
 printf '%s\n' "${FAILED[@]:-}" | sed '/^$/d' > "$LOGS/failed.txt"
 [ ${#FAILED[@]} -eq 0 ]

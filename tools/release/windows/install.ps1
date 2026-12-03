@@ -1,5 +1,5 @@
 param(
-    [string]$Url = "https://playground.fleitec.com/firn/channels",
+    [string]$Url = "https://playground.fleitec.com/firn",
     [string]$Channel = "nightly",
     [string]$Destination = (Join-Path $env:LOCALAPPDATA "firn"),
     [switch]$SkipExtension

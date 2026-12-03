@@ -83,7 +83,7 @@ build() {
 
 run_gates() {
     say "running gates"
-    if ! bash "$WT/tools/release/nightly/gates.sh" "$FIRNC" "$GATE_LOGS"; then
+    if ! bash "$WT/tools/release/nightly/gates.sh" "$FIRNC" "$GATE_LOGS" "$WIN_FIRNC"; then
         local first
         first=$(head -n 1 "$GATE_LOGS/failed.txt")
         fail "gate failed: $(tr '\n' ' ' < "$GATE_LOGS/failed.txt")" "$GATE_LOGS/$first.log"
