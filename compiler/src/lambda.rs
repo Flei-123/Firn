@@ -1008,7 +1008,7 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
             if inferred.is_none() {
                 infer_enum_ctor(cx, e.id, e.span, name, args);
             }
-            let target_sig = method_target_sig(cx, name, args);
+            let target_sig = method_target_sig(cx, name, args).or_else(|| receiver_sig(cx, name, args));
             let tys: Option<Vec<TypeExpr>> = if inferred.is_some() { inferred } else if target_sig.is_some() { target_sig } else { match crate::impls::method_name(name) {
                 Some(m) => cx.msigs.get(m).and_then(|v| {
                     let c: Vec<&Vec<TypeExpr>> = v.iter().filter(|s| s.len() == args.len()).collect();
@@ -1102,6 +1102,14 @@ fn infer_bare_call(
             None
         }
         Err(_) => None,
+    }
+}
+
+fn receiver_sig(cx: &Cx, name: &str, args: &[Expr]) -> Option<Vec<TypeExpr>> {
+    let m = crate::impls::method_name(name)?;
+    match strip(expr_ty(cx, args.first()?)?) {
+        TypeExpr::Named(s, _) => cx.sigs.get(&format!("{}__{}", s, m)).cloned(),
+        _ => None,
     }
 }
 

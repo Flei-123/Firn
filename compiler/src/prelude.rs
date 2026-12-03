@@ -293,6 +293,9 @@ pub fn needs_tostr<'a>(sources: impl Iterator<Item = &'a str>) -> bool {
     wanted
 }
 
+/// Its names (`map`, `find`, `count`, ...) are common: it is loaded only by a call that passes a lambda (or `.sum(`).
+const VEC_METHODS_MODULE: &str = "vecmethods";
+
 pub fn needed_method_modules<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
     let mut wanted = vec![false; METHOD_MODULES.len()];
     let mut wants_parse = false;
@@ -329,8 +332,10 @@ fn mark_method_calls(b: &[u8], wanted: &mut [bool]) {
         }
         if end > start && b.get(end) == Some(&b'(') {
             let name = &b[start..end];
-            for (k, (_, names)) in METHOD_MODULES.iter().enumerate() {
-                if names.iter().any(|n| n.as_bytes() == name) {
+            let lambda_arg = b[end + 1..].iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'|');
+            for (k, (module, names)) in METHOD_MODULES.iter().enumerate() {
+                let needs_lambda = *module == VEC_METHODS_MODULE && name != b"sum";
+                if names.iter().any(|n| n.as_bytes() == name) && (lambda_arg || !needs_lambda) {
                     wanted[k] = true;
                 }
             }

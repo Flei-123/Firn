@@ -1,7 +1,7 @@
 #!/bin/sh
 set -e
 root=$(cd "$(dirname "$0")/../.." && pwd)
-modules="nummethods strmethods"
+modules="nummethods strmethods vecmethods"
 extra_strmethods="trim trim_left trim_right contains starts_with ends_with is_empty is_blank length find"
 rs="$root/compiler/src/method_modules.rs"
 fi_out="$root/lib/firnc1/method_modules.fi"
