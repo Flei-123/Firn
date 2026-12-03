@@ -131,6 +131,9 @@ def method_entries(path, impl_names):
         if impl:
             active = impl.group(1) in impl_names
             continue
+        if DECL.match(line):
+            active = False
+            continue
         if not active:
             continue
         match = METHOD.match(line)

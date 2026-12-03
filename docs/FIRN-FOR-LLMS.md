@@ -330,7 +330,7 @@ item 1
 
 - `map` keeps the element type (`Vec[i32]` to `Vec[i32]`). For another type use the comprehension `[f(x) for x in v]` or a `for` loop.
 - `find` returns an `Option[T]` struct: check `.has` before reading `.val`.
-- `v.Select(f)`, `v.Where(f)`, `v.First(f)`, `v.Any(f)`, `v.All(f)`, `v.ForEach(f)`, `v.Sum()` are the C# spellings of the same methods.
+- `v.Select(f)`, `v.Where(f)`, `v.FirstOrDefault(f)` (= `find`), `v.OrderBy(less)` (= `sort_by`), `v.Any(f)`, `v.All(f)`, `v.ForEach(f)`, `v.Sum()` are the C# spellings of the same methods. `Count` and `First` keep their old meaning (`len`, `first`): write `v.count(f)`.
 
 ## 6. Structs, enums, interfaces, generics
 
