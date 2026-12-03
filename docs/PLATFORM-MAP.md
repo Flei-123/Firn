@@ -100,3 +100,5 @@ Format: `area | entry file | purpose | call`. Import path = file path without `l
 - `tools/firn/templates/` | `firn new cli|lib|web-api|desktop-app|game NAME` | docs/PACKAGES.md, `bash tools/firn/test_templates.sh`
 - `tools/doc/firn_doc.py` | `firn doc` API docs (Markdown/HTML/search) from code | docs/PACKAGES.md
 - `docs/BOOK/` | tutorial and cookbook, examples run as tests | `bash tools/book/run.sh`
+
+- `lib/fui/kitpill.fi`: pill tabs, choice buttons, status dots, section captions, tags, solid buttons and badges for launcher style pages (used by examples/fleilauncher_ui).
