@@ -111,6 +111,9 @@ def test_static(port):
         check(f"{name} served", call(port, "/" + name)[0] == 200)
     status, body = call(port, "/completions.json")
     check("completion data served", status == 200 and "modules" in json.loads(body), status)
+    status, body = call(port, "/firn-for-llms.md")
+    check("AI reference served", status == 200 and b"Firn for AI assistants" in body, status)
+    check("llms.txt served", call(port, "/llms.txt")[0] == 200)
     check("traversal blocked", call(port, "/../server.py")[0] == 404 and call(port, "/..%2fserver.py")[0] == 404)
     check("unknown path 404", call(port, "/nope")[0] == 404)
 

@@ -2454,8 +2454,8 @@ else
     grep -E 'BROKEN|BREAKING' "$WORK/stability151.log" | head -12 | sed 's/^/   /' || true
 fi
 
-echo "== 152. tooling: firn new templates (tools/firn/test_templates.sh), diagnostic helps in firnc0 and firnc1 (tools/diag/run.sh), the book examples (tools/book/run.sh) =="
-for T152 in "tools/firn/test_templates.sh" "tools/diag/run.sh" "tools/book/run.sh"; do
+echo "== 152. tooling: firn new templates (tools/firn/test_templates.sh), diagnostic helps in firnc0 and firnc1 (tools/diag/run.sh), the book examples (tools/book/run.sh), the AI reference examples (tools/llmdoc/check.sh) =="
+for T152 in "tools/firn/test_templates.sh" "tools/diag/run.sh" "tools/book/run.sh" "tools/llmdoc/check.sh"; do
     FIRNC="$FIRNC" bash "$T152" > "$WORK/tooling152.log" 2>&1 && F152RC=0 || F152RC=$?
     if [ "$F152RC" -eq 0 ]; then
         ok

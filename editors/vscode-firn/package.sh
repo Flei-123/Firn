@@ -5,6 +5,8 @@ OUT=${1:-$PWD}
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 cp -r "$HERE"/. "$STAGE"/
+mkdir -p "$STAGE/docs"
+cp "$HERE/../../docs/FIRN-FOR-LLMS.md" "$STAGE/docs/FIRN-FOR-LLMS.md"
 rm -rf "$STAGE/test" "$STAGE/node_modules" "$STAGE/.gitignore" "$STAGE/package.sh"
 cd "$STAGE"
 npm install --omit=dev --no-audit --no-fund >/dev/null

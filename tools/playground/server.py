@@ -53,12 +53,20 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, payload):
         self.send_body(status, "application/json", json.dumps(payload).encode("utf-8"))
 
+    def send_document(self, content_type, full):
+        if not os.path.isfile(full):
+            return self.send_json(404, {"error": "not found"})
+        with open(full, "rb") as handle:
+            self.send_body(200, content_type, handle.read())
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path.startswith(session_http.CREATE_PATH + "/"):
             return session_http.dispatch(self, "GET")
         if path == "/api/examples":
             return self.send_json(200, load_examples())
+        if path in config.LLM_DOCS:
+            return self.send_document(*config.LLM_DOCS[path])
         name = "index.html" if path == "/" else path.lstrip("/")
         full = os.path.realpath(os.path.join(STATIC_DIR, name))
         extension = os.path.splitext(full)[1]

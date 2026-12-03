@@ -5,6 +5,10 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 
 HOST = os.environ.get("PLAYGROUND_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PLAYGROUND_PORT", "8123"))
+LLM_DOCS = {
+    "/firn-for-llms.md": ("text/markdown; charset=utf-8", os.path.join(ROOT, "docs", "FIRN-FOR-LLMS.md")),
+    "/llms.txt": ("text/plain; charset=utf-8", os.path.join(ROOT, "llms.txt")),
+}
 FIRNC = os.environ.get("PLAYGROUND_FIRNC", os.path.join(ROOT, "compiler", "target", "release", "firnc"))
 FIRNLIB = os.environ.get("PLAYGROUND_FIRNLIB", os.path.join(ROOT, "lib"))
 
