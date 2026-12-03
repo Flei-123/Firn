@@ -155,7 +155,6 @@ pub(crate) struct ClosureInfo {
     pub(crate) size: u64,
     /// Struct index of the capture class, `usize::MAX` without captures.
     pub(crate) sidx: usize,
-    /// Capturing closure written without `gc`: plain `fn(..)` value, the record is allocated on the GC heap.
     pub(crate) implicit: bool,
 }
 
@@ -517,8 +516,6 @@ pub(crate) fn captures_of_fn(name: &str) -> Option<Vec<Capture>> {
 
 // ------------------------------------------------------------------ Lowering
 
-/// A capturing closure written without `gc`: the value is the record pointer itself.
-/// Out of memory panics (there is no error union to report it in).
 pub(crate) fn lower_closure_value(
     lo: &mut crate::lower::Lower,
     d: &LambdaDecl,

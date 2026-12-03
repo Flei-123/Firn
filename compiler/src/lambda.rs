@@ -833,7 +833,6 @@ fn body_result_ty(cx: &mut Cx, d: &LambdaDecl, marker: &str) -> Option<Option<Ty
     found
 }
 
-/// No expected `fn(..)` type: with every parameter typed, the result type comes from the body.
 fn infer_from_body(cx: &mut Cx, d: &mut LambdaDecl, sp: Span) {
     let untyped = d.params.iter().any(|p| matches!(&p.ty, TypeExpr::Named(n, _) if n == INFER));
     let marker = match is_marker_ret(&d.ret) {

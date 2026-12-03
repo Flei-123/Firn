@@ -293,7 +293,6 @@ pub fn needs_tostr<'a>(sources: impl Iterator<Item = &'a str>) -> bool {
     wanted
 }
 
-/// Its names (`map`, `find`, `count`, ...) are common: it is loaded only by a call that passes a lambda (or `.sum(`).
 const VEC_METHODS_MODULE: &str = "vecmethods";
 
 pub fn needed_method_modules<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
