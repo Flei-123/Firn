@@ -542,7 +542,12 @@ pub(crate) fn lower_closure_value(
     lo.set_term(Term::BrCond { cond: ok, then_bb: fill_bb, else_bb: fail_bb });
     lo.cur = fail_bb;
     let zero = lo.constant(FTy::U64, 0);
-    let msg = format!("panic: out of memory for a closure record at {}:{}", lo.dg.file_name(span.file), span.line);
+    let msg = format!(
+        "panic: out of memory for a closure record at {}:{}:{}",
+        lo.dg.file_name(span.file),
+        span.line,
+        span.col
+    );
     lo.push(FTy::U64, Op::CheckedIdx { idx: zero, len: 0, msg });
     lo.set_term(Term::Br(fill_bb));
     lo.cur = fill_bb;

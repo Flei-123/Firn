@@ -137,3 +137,28 @@ let s = option.opt_some[i32]             // module qualified
   (the parser is not involved: captures are found by the type check). Closure NAMES differ from firnc0 (`fn_count` vs the global
   lambda counter), so an IMPORTS-compare of such a program lists the closure functions as different (same as tests/871).
   Not mirrored: the two error messages (the type checker reports them differently).
+
+## Capturing closures are plain values (c1, 03.12.2026)
+A closure that captures something no longer needs `gc` or `try`:
+```
+let k = 3
+let f = |x: i32| x * k                       // result type from the body (every parameter typed)
+let g = fn(x: i32) -> i32 { return x + k }   // the long form is the same
+fn make_adder(n: i32) -> fn(i32) -> i32 { return |x: i32| x + n }
+```
+* Type: plain `fn(A) -> R`, one word, usable in `let`, parameters, results, struct fields and `Vec[fn(..)]`.
+* Capture is by value, one word per name (Rust `move`). Aggregates (`str`, structs, `Vec`) are still refused with a hint: pass a pointer or a `Gc[T]`.
+* Storage: the record is a GC object (the runtime is pulled in by every `|..|` literal and by `=`/`return`/`(`/`,` before `fn(`). A closure without captures stays a static `.rodata` record and allocates nothing. Out of memory panics (`panic: out of memory for a closure record at f:l:c`); `gc |..| ..` / `gc fn` keep the `AllocError!fn(..)` form.
+* Refused with a clear message: under `profile kernel` / `--no-gc` ("needs the GC heap, which this build does not have") and inside `#[no_gc]` ("allocates on the GC heap via a capturing closure").
+* Not done: stack records for non-escaping closures (needs the escape pass over the callee), capture of aggregates, capture by reference.
+* Result type from the body: `|x: i32| x * k`, `|x: i32| { return x * 2 }`, `|x: i32| { }` (void). Untyped parameters still need an expected `fn(..)` type.
+* firnc0 `fnval.rs` (`check_lambda`, `lower_closure_value`), `lambda.rs` (`infer_from_body`), `gc.rs` (`source_has_lambda`); firnc1 `sema.fi` (`lambda_check`) and `lower.fi` (`closure_value`). The firnc1 twin of the result inference is not built yet (`lamsugar.fi` still reports "cannot infer").
+
+## Collection methods on Vec (c1)
+`lib/std/vecmethods.fi`, loaded without import by a call that passes a lambda (`.map(|`, `.filter(|`, ...) or `.sum(`:
+`v.map(f)` (same element type), `v.filter(p)`, `v.each(f)` / `v.for_each(f)`, `v.any(p)`, `v.all(p)`, `v.count(p)`, `v.find(p)` -> `Option[T]`,
+`v.sum()`, `v.sort_by(less)` (`less` takes element pointers like `vec_sort_by`). Callbacks take the element BY VALUE: `v.any(|x| x > k)`.
+The impl is bounded by `T: Elem` (integers, floats, `bool`, `str`; a plain struct opts in with `impl Elem for Row { fn is_elem(*self) -> bool { return true } }`;
+types that own a `Vec` are move-only and cannot be read out of the vector). The lambda parameter types come from the receiver's `Vec[T]` instance
+(`lambda.rs::receiver_sig`). C# names: `Select`, `Where`, `ForEach`, `Any`, `All`, `Sum`, `First` (tools/csalias/table.txt); `Count` stays `len`.
+`map` to ANOTHER element type is the comprehension `[f(x) for x in v]` (methods cannot be generic yet).

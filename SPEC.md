@@ -1312,7 +1312,8 @@ primary     = int_lit | bool_lit | qualified | "(" expr ")" | struct_lit
             | "(" expr "," expr { "," expr } [ "," ] ")"      (* tuple, round TUPLES *)
             | array_lit | "syscall" "(" args ")"
             | closure ;                            (* round 58 *)
-closure     = [ "gc" ] "fn" "(" [ params ] ")" [ "->" type ] block ;
+closure     = [ "gc" ] "fn" "(" [ params ] ")" [ "->" type ] block
+            | [ "gc" ] "|" [ lparams ] "|" [ "->" type ] ( expr | block ) ;   (* c1: no `gc` needed to capture *)
 qualified   = ident [ "." ident ]                  (* modul.name, round 2 *) ;
 struct_lit  = ident "{" { ident ":" expr "," } "}" ;
 array_lit   = "[" [ expr { "," expr } ] "]"
@@ -2767,6 +2768,19 @@ G11. **`std.dir`** (library) -- `dir.open`, `dir.next` (`d.name`, `d.kind`),
     `dir.close` over `getdents64`. `tests/1662_std_dir.fi`.
 
 ---
+
+#### 14.1.closure -- closures with captures are plain values (c1)
+
+A closure literal (`|x| e`, `fn(x: T) -> R { .. }`) that uses names of the enclosing function is a value of the
+plain type `fn(A) -> R`; `gc` and `try` are not needed. The values are COPIED into a record when the closure is
+created (one word per name; aggregates are refused), the record lives on the GC heap and is traced like any
+`Gc[T]` holder, and out of memory panics. A closure without captures is the static record of its code address and
+allocates nothing. The result type of `|x: T| e` is the type of `e` when every parameter is typed and no `fn(..)` type
+is expected. The GC runtime is pulled in by every `|..|` literal (and `fn(..) {..}` after `=`, `return`, `(`, `,`); with
+`profile kernel`, `--no-gc` or inside `#[no_gc]` a capturing closure is an error. `std.vecmethods` adds `map`,
+`filter`, `each`, `for_each`, `any`, `all`, `count`, `find`, `sum`, `sort_by` to `Vec[T]` (callbacks take the element by
+value; see `docs/CLOSURES.md`). Both compilers: closures with captures; the result inference and the receiver-typed
+method lambdas are firnc0 only for now.
 
 ## 15. Open questions
 
