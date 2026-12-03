@@ -469,6 +469,7 @@ big six
 - No `loop`, no `do..while`, no C-style `for`. Use `while true { .. }` with `break`.
 - `if` as an expression needs `else`. A branch may hold statements followed by a final value expression (the last expression without `return` is the branch value); `match` as an expression works the same way.
 - `for x in v` walks a `Vec` (by value for scalars); `for c in s` walks the BYTES of a `str`. Use `for i in 0..v.len()` for indexes.
+- `for x in e` needs a variable (or a range) after `in`, not a call: `let rows = text.split("\n")` first, then `for row in rows { .. }`.
 - `break`/`continue` have no labels.
 
 ```firn
@@ -495,6 +496,15 @@ fn main() {
 
 ```output
 8 1 eight
+```
+
+```firn-error
+// error: 'for ... in' needs an array variable
+fn main() {
+    for part in "a,b".split(",") {
+        println(part)
+    }
+}
 ```
 
 ```firn-error
@@ -1208,6 +1218,7 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 | `println!("{}", x)` | no macros | `println(f"{x}")` |
 | `println(x)` with a number | `println` takes `str` | `println(f"{x}")` or `println(x.to_str())` |
 | `v.get(i)` with an `i32` variable | `get` takes `usize` | `v.get(i as usize)`, `v[i]`, or `for x in v` |
+| `for p in s.split(",")` (a call after `in`) | `for` needs a variable | `let parts = s.split(",")` then `for p in parts` |
 | `x.iter().map(..).collect()` | no iterator chain | `for` loop or `vec_map`/`vec_filter` |
 | `Some(5)` / `None` as a value | no such constructors | `opt_some[i32](5)` / `opt_none[i32]()` |
 | `impl Trait for T { }` with `self` | interfaces use `*self` | `impl Shape for Sq { fn area(*self) -> f64 { .. } }` |
