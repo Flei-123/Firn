@@ -114,14 +114,16 @@ pub(crate) fn hook_primary(p: &mut Parser) -> Option<Expr> {
         (b, r)
     } else {
         p.no_q += 1;
+        let outer_hoist = std::mem::take(&mut p.hoist);
         let e = p.expr();
+        let mut stmts = std::mem::replace(&mut p.hoist, outer_hoist);
         p.no_q -= 1;
         let sp = e.span;
-        let stmt = match ret {
+        stmts.push(match ret {
             Some(_) => Stmt::Return { value: Some(e), span: sp },
             None => Stmt::Expr(e),
-        };
-        let b = Block { stmts: vec![stmt], span: sp, end: sp };
+        });
+        let b = Block { stmts, span: sp, end: sp };
         let r = ret.or(Some(TypeExpr::Named(RET_EXPR.to_string(), start)));
         (b, r)
     };

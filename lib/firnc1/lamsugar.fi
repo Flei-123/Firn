@@ -29,6 +29,7 @@ import vec
 import intern
 import ast
 import err
+import lambody
 
 export { run, ty_same, Hk, declared_anywhere, declared_fn_var, CALL_MODE, COLL_MODE, COLL_NEW_MODE }
 
@@ -330,27 +331,31 @@ fn resolve(b: *mut ast.Tree, fmap: *mut Vec[u32], lam: u32, pt: u32) -> u32 {
         i = i + 1
     }
     if (num & (LAM_BLK | LAM_EXPR)) != 0 {
-        let rt_node: u32 = ast.t_a(b, pt)
-        ast.fn_ret_set(b, fi as usize, rt_node)
-        if (num & LAM_EXPR) != 0 && rt_node != ast.NOTHING {
-            // expression body -> `return <expr>`
-            let blk: u32 = ast.fn_body(b, fi as usize)
-            if ast.b_len(b, blk) > 0 {
-                let last: u32 = ast.slist_at(b, ast.b_off(b, blk) + ast.b_len(b, blk) - 1)
-                if ast.s_kind(b, last) == ast.S_EXPR {
-                    ast.s_kind_set(b, last, ast.S_RET)
-                }
-            }
-        }
-        num = num & 1
-        if rt_node != ast.NOTHING {
-            num = num | ((rt_node as u64 + 1) << 1)
-        }
-    } else {
-        num = num & ((LAM_OPEN | LAM_BLK | LAM_EXPR) ^ 18446744073709551615)
+        set_result(b, lam, fi, ast.t_a(b, pt))
+        return 0
     }
+    num = num & ((LAM_OPEN | LAM_BLK | LAM_EXPR) ^ 18446744073709551615)
     ast.e_number_set(b, lam, num)
     return 0
+}
+
+fn set_result(b: *mut ast.Tree, lam: u32, fi: u32, rt_node: u32) {
+    var num: u64 = ast.e_number(b, lam)
+    ast.fn_ret_set(b, fi as usize, rt_node)
+    if (num & LAM_EXPR) != 0 && rt_node != ast.NOTHING {
+        let blk: u32 = ast.fn_body(b, fi as usize)
+        if ast.b_len(b, blk) > 0 {
+            let last: u32 = ast.slist_at(b, ast.b_off(b, blk) + ast.b_len(b, blk) - 1)
+            if ast.s_kind(b, last) == ast.S_EXPR {
+                ast.s_kind_set(b, last, ast.S_RET)
+            }
+        }
+    }
+    num = num & 1
+    if rt_node != ast.NOTHING {
+        num = num | ((rt_node as u64 + 1) << 1)
+    }
+    ast.e_number_set(b, lam, num)
 }
 
 // Declared type node of field `fname` of struct `sname` (NOTHING if unknown).
@@ -935,6 +940,70 @@ fn calls_in_expr(b: *mut ast.Tree, it: *mut intern.Interner, ef: *mut err.Error,
     }
 }
 
+// `let f = |x: i32| x * k`: no expected type, every parameter typed -- the result type is
+// the evident type of the body (twin of `infer_from_body` in lambda.rs). A body whose type
+// is not evident stays open and `run` counts it.
+fn infer_open_lambda(b: *mut ast.Tree, it: *mut intern.Interner, ef: *mut err.Error,
+    fmap: *mut Vec[u32], names: *mut Vec[u32], tys: *mut Vec[u32], init: u32) {
+    let lam: u32 = lambda_of(b, it, init)
+    if lam == NONE || !is_open(b, lam) {
+        return
+    }
+    let num: u64 = ast.e_number(b, lam)
+    let cn: u32 = ast.e_a(b, lam)
+    if (num & (LAM_BLK | LAM_EXPR)) == 0 || (cn as usize) >= vec_len[u32](fmap) {
+        return
+    }
+    let fi: u32 = vec_at[u32](fmap, cn as usize)
+    if fi == NONE {
+        return
+    }
+    let poff: u32 = ast.fn_poff(b, fi as usize)
+    let nump: u32 = ast.fn_plen(b, fi as usize) - 1
+    var k: u32 = 0
+    while k < nump {
+        if ast.param_ty(b, poff + k) == ast.NOTHING {
+            return
+        }
+        k = k + 1
+    }
+    let blk: u32 = ast.fn_body(b, fi as usize)
+    var value: u32 = ast.NOTHING
+    if (num & LAM_EXPR) != 0 {
+        if ast.b_len(b, blk) != 1 {
+            return
+        }
+        value = ast.s_a(b, ast.slist_at(b, ast.b_off(b, blk)))
+    } else {
+        value = lambody.first_return_value(b, blk)
+    }
+    var rt_node: u32 = ast.NOTHING
+    if value != ast.NOTHING {
+        let mark: usize = vec_len[u32](names)
+        k = 0
+        while k < nump {
+            vec_push[u32](names, ast.param_name(b, poff + k))
+            vec_push[u32](tys, ast.param_ty(b, poff + k))
+            k = k + 1
+        }
+        var sd: u32 = ast.NOTHING
+        var wk: u32 = ast.NOTHING
+        val_ty(b, it, ef, fmap, names, tys, value, &sd, &wk)
+        while vec_len[u32](names) > mark {
+            vec_pop[u32](names)
+            vec_pop[u32](tys)
+        }
+        rt_node = sd
+        if rt_node == ast.NOTHING {
+            rt_node = wk
+        }
+        if rt_node == ast.NOTHING {
+            return
+        }
+    }
+    set_result(b, lam, fi, rt_node)
+}
+
 fn assign_stmt(b: *mut ast.Tree, it: *mut intern.Interner, ef: *mut err.Error, hk: *mut Hk,
     fmap: *mut Vec[u32], names: *mut Vec[u32], tys: *mut Vec[u32], st: u32) {
     let k: u32 = ast.s_kind(b, st)
@@ -942,6 +1011,7 @@ fn assign_stmt(b: *mut ast.Tree, it: *mut intern.Interner, ef: *mut err.Error, h
         calls_in_expr(b, it, ef, hk, fmap, names, tys, ast.s_c(b, st))
         var t: u32 = ast.s_b(b, st)
         if t == ast.NOTHING {
+            infer_open_lambda(b, it, ef, fmap, names, tys, ast.s_c(b, st))
             t = ty_of(b, it, ef, fmap, names, tys, ast.s_c(b, st))
         }
         vec_push[u32](names, ast.s_a(b, st))

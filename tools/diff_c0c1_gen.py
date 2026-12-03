@@ -735,7 +735,8 @@ NEG = [
     ("type_unit_value", "fn f() {}\nfn main() -> i32 {\n    let x: i32 = f()\n    return x\n}\n"),
     ("type_ptr_to_int_assign", "fn main() -> i32 {\n    var a: [u8; 2] = [1, 2]\n    let p: u64 = &a[0]\n    return 0\n}\n"),
     ("type_closure_capture_big", "struct S { a: i64, b: i64 }\nfn main() -> i32 {\n    let s: S = S { a: 1, b: 2 }\n    let f: fn() -> i64 = gc fn() -> i64 { return s.a }\n    return 0\n}\n"),
-    ("type_closure_capture_no_gc", "fn main() -> i32 {\n    let x: i64 = 4\n    let f: fn() -> i64 = fn() -> i64 { return x }\n    return 0\n}\n"),
+    ("type_closure_capture_assign", "fn main() -> i32 {\n    var x: i64 = 4\n    let f: fn() -> i64 = fn() -> i64 {\n        x = 5\n        return x\n    }\n    return 0\n}\n"),
+    ("type_closure_capture_str", "fn main() -> i32 {\n    let s: str = \"ab\"\n    let f: fn() -> i64 = fn() -> i64 { return s.length() as i64 }\n    return 0\n}\n"),
     ("type_closure_gc_no_capture", "fn main() -> i32 {\n    let f: fn() -> i64 = gc fn() -> i64 { return 1 }\n    return 0\n}\n"),
     ("type_enum_ctor_1", "enum E { A, B(i64) }\nfn main() -> i32 {\n    let x: E = Nope::A\n    return 0\n}\n"),
     ("type_enum_ctor_2", "enum E { A, B(i64) }\nfn main() -> i32 {\n    let x: E = E::Z\n    return 0\n}\n"),
@@ -1029,6 +1030,13 @@ IFACE_DEFAULT_NEG = [
 ]
 for nm, src in IFACE_DEFAULT_NEG:
     emit("neg_iface_default_" + nm, "neg", "", src, prelude=False)
+
+CLOSURE_RUN = [
+    ("capture_values", "fn make(n: i64) -> fn(i64) -> i64 {\n    return fn(a: i64) -> i64 { return a + n }\n}\nfn apply(f: fn(i64) -> i64, x: i64) -> i64 { return f(x) }\nfn main() -> i32 {\n    let k: i64 = 3\n    let f: fn(i64) -> i64 = fn(a: i64) -> i64 { return a * k }\n    let g = make(10)\n    put(f(5))\n    put(g(5))\n    put(apply(f, 7))\n    put(apply(fn(a: i64) -> i64 { return a - k }, 7))\n    return 0\n}\n"),
+    ("capture_two_names", "struct Holder { f: fn(i64) -> i64 }\nfn main() -> i32 {\n    let a: i64 = 2\n    let b: i64 = 5\n    let h: Holder = Holder { f: fn(x: i64) -> i64 { return x * a + b } }\n    put((h.f)(10))\n    return 0\n}\n"),
+]
+for nm, src in CLOSURE_RUN:
+    emit("closure_" + nm, "run", "same", src)
 
 # sanity programs that MUST be accepted by both (guard against both-reject hiding in neg)
 emit("ok_struct_no_comma", "run", "same", "struct S { a: i32 b: i32 }\nfn main() -> i32 {\n    let s: S = S { a: 1, b: 2 }\n    put((s.a + s.b) as i64)\n    return 0\n}\n")

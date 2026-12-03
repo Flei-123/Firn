@@ -29,7 +29,7 @@ fn main() -> i32 {
 | capture | by value (copy) | by reference, `move` copies | by reference |
 | type | `fn(i32) -> i32` | each closure has its own type (`impl Fn`) | `Func<int, int>` |
 | map / filter | `v.map(f)`, `v.filter(p)` | `v.iter().map(f)` | `v.Select(f)`, `v.Where(p)` |
-| find | `v.find(p)` -> `Option[T]` | `v.iter().find(p)` | `v.First(p)` |
+| find | `v.find(p)` -> `Option[T]` | `v.iter().find(p)` | `v.FirstOrDefault(p)` |
 
 Rules in short:
 * A capturing closure lives on the GC heap; a closure that captures nothing costs no allocation. Under `profile kernel` and in `#[no_gc]` code a capturing closure is refused.

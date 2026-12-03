@@ -152,7 +152,7 @@ fn make_adder(n: i32) -> fn(i32) -> i32 { return |x: i32| x + n }
 * Refused with a clear message: under `profile kernel` / `--no-gc` ("needs the GC heap, which this build does not have") and inside `#[no_gc]` ("allocates on the GC heap via a capturing closure").
 * Not done: stack records for non-escaping closures (needs the escape pass over the callee), capture of aggregates, capture by reference.
 * Result type from the body: `|x: i32| x * k`, `|x: i32| { return x * 2 }`, `|x: i32| { }` (void). Untyped parameters still need an expected `fn(..)` type.
-* firnc0 `fnval.rs` (`check_lambda`, `lower_closure_value`), `lambda.rs` (`infer_from_body`), `gc.rs` (`source_has_lambda`); firnc1 `sema.fi` (`lambda_check`) and `lower.fi` (`closure_value`). The firnc1 twin of the result inference is not built yet (`lamsugar.fi` still reports "cannot infer").
+* firnc0 `fnval.rs` (`check_lambda`, `lower_closure_value`), `lambda.rs` (`infer_from_body`), `gc.rs` (`source_has_lambda`); firnc1 `sema.fi` (`lambda_check`) and `lower.fi` (`closure_value`). Result inference in firnc1: `lamsugar.fi` `infer_open_lambda` (after `let`/`var` without a type, same `val_ty` as the comprehension) and `lambody.fi`. Method-call lambdas (`v.map(|x| ..)`) and `std.vecmethods` are firnc0 only (tests marked `// firnc1_skip`).
 
 ## Collection methods on Vec (c1)
 `lib/std/vecmethods.fi`, loaded without import by a call that passes a lambda (`.map(|`, `.filter(|`, ...) or `.sum(`:
@@ -160,5 +160,5 @@ fn make_adder(n: i32) -> fn(i32) -> i32 { return |x: i32| x + n }
 `v.sum()`, `v.sort_by(less)` (`less` takes element pointers like `vec_sort_by`). Callbacks take the element BY VALUE: `v.any(|x| x > k)`.
 The impl is bounded by `T: Elem` (integers, floats, `bool`, `str`; a plain struct opts in with `impl Elem for Row { fn is_elem(*self) -> bool { return true } }`;
 types that own a `Vec` are move-only and cannot be read out of the vector). The lambda parameter types come from the receiver's `Vec[T]` instance
-(`lambda.rs::receiver_sig`). C# names: `Select`, `Where`, `ForEach`, `Any`, `All`, `Sum`, `First` (tools/csalias/table.txt); `Count` stays `len`.
+(`lambda.rs::receiver_sig`). C# names: `Select`, `Where`, `ForEach`, `Any`, `All`, `Sum`, `FirstOrDefault` (= `find`), `OrderBy` (= `sort_by`, a comparator, not a key selector) (tools/csalias/table.txt); `Count` stays `len` and `First` stays `first`, so write `v.count(p)` for the predicate form.
 `map` to ANOTHER element type is the comprehension `[f(x) for x in v]` (methods cannot be generic yet).

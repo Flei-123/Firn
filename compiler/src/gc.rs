@@ -1505,11 +1505,52 @@ pub(crate) fn source_needs_gc(toks: &[crate::lexer::Token]) -> bool {
     })
 }
 
+fn signature_opens_body(toks: &[crate::lexer::Token], fn_at: usize) -> bool {
+    let mut depth = 0usize;
+    let mut k = fn_at + 1;
+    while let Some(t) = toks.get(k) {
+        match t.kind {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    k += 1;
+    match toks.get(k).map(|t| &t.kind) {
+        Some(TokKind::LBrace) => return true,
+        Some(TokKind::Arrow) => k += 1,
+        _ => return false,
+    }
+    let mut nest = 0usize;
+    while let Some(t) = toks.get(k) {
+        match t.kind {
+            TokKind::LBracket | TokKind::LParen => nest += 1,
+            TokKind::RBracket | TokKind::RParen if nest == 0 => return false,
+            TokKind::RBracket | TokKind::RParen => nest -= 1,
+            TokKind::LBrace if nest == 0 => return true,
+            TokKind::Comma | TokKind::Assign | TokKind::RBrace if nest == 0 => return false,
+            _ => {}
+        }
+        k += 1;
+    }
+    false
+}
+
 fn source_has_lambda(toks: &[crate::lexer::Token]) -> bool {
-    let fn_literal = toks.windows(3).any(|w| {
+    let fn_literal = toks.windows(3).enumerate().any(|(i, w)| {
         matches!(&w[1].kind, TokKind::KwFn)
             && matches!(&w[2].kind, TokKind::LParen)
-            && matches!(&w[0].kind, TokKind::Assign | TokKind::KwReturn | TokKind::LParen | TokKind::Comma)
+            && match &w[0].kind {
+                TokKind::Assign | TokKind::KwReturn | TokKind::LParen | TokKind::Comma => true,
+                TokKind::Colon => signature_opens_body(toks, i + 1),
+                _ => false,
+            }
     });
     fn_literal || toks.windows(2).any(|w| {
         matches!(&w[1].kind, TokKind::Pipe | TokKind::OrOr)

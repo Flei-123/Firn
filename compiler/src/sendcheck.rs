@@ -67,6 +67,12 @@ fn holds_gc(tcx: &TypeCtx, t: &Type, depth: u32, hops: u32) -> bool {
     }
 }
 
+fn gc_capture(tcx: &TypeCtx, e: &Expr) -> Option<String> {
+    let ExprKind::Lambda(decl) = &strip_casts(e).kind else { return None };
+    let info = crate::fnval::closure_info(decl.id)?;
+    info.captures.iter().find(|c| holds_gc(tcx, &c.ty, 0, 0)).map(|c| c.name.clone())
+}
+
 pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
@@ -79,6 +85,17 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
         walk_exprs(&f.body, &mut |e| {
             let ExprKind::Call(name, args, _) = &e.kind else { return };
             let Some(indexes) = sink_args(name) else { return };
+            for arg in args {
+                if let Some(captured) = gc_capture(&ck.tcx, arg) {
+                    errors.push((
+                        arg.span,
+                        format!(
+                            "this closure captures '{}', a collector object, and cannot be sent to another thread",
+                            captured
+                        ),
+                    ));
+                }
+            }
             for i in indexes {
                 let Some(arg) = args.get(*i) else { continue };
                 let source = strip_casts(arg);

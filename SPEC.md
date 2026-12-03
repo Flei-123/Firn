@@ -2779,8 +2779,8 @@ allocates nothing. The result type of `|x: T| e` is the type of `e` when every p
 is expected. The GC runtime is pulled in by every `|..|` literal (and `fn(..) {..}` after `=`, `return`, `(`, `,`); with
 `profile kernel`, `--no-gc` or inside `#[no_gc]` a capturing closure is an error. `std.vecmethods` adds `map`,
 `filter`, `each`, `for_each`, `any`, `all`, `count`, `find`, `sum`, `sort_by` to `Vec[T]` (callbacks take the element by
-value; see `docs/CLOSURES.md`). Both compilers: closures with captures; the result inference and the receiver-typed
-method lambdas are firnc0 only for now.
+value; see `docs/CLOSURES.md`). Both compilers: closures with captures and the result inference; the receiver-typed
+method lambdas and `std.vecmethods` are firnc0 only for now.
 
 ## 15. Open questions
 

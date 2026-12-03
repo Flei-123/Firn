@@ -4,8 +4,8 @@ Dense reference for models and tools that write Firn (`.fi`). Every `firn` block
 with the release-safe compiler by `bash tools/llmdoc/check.sh`; every `firn-error` block must fail with the
 quoted message. Read this before writing Firn: it is NOT Rust, C# or Python, even though it borrows from all three.
 
-State of this document: compiler `main`, 2026-12-03. Sections marked **[moving: closures]** and
-**[moving: generics]** describe the language before the closure (C1) and generics-inference (C2) work lands.
+State of this document: compiler `main`, 2026-12-03. Sections marked **[moving: generics]**
+describe the language before the generics-inference (C2) work lands.
 
 ## 0. The 25 rules that prevent most mistakes
 
@@ -246,53 +246,41 @@ fn main() {
 }
 ```
 
-## 5. Function values and closures **[moving: closures]**
+## 5. Function values and closures
 
-`fn(A) -> R` is a value type. A lambda needs a known function type from its context: an argument, a typed `let`, a `return`, or a struct field. Types may also be written in the lambda.
+`fn(A) -> R` is a value type (one machine word). A lambda `|a, b| expr` or `|a: i32| -> i32 { .. }` is a value of that type, with or without captured variables: no `gc`, no `try`.
 
 ```firn
 fn apply(f: fn(i32) -> i32, x: i32) -> i32 { return f(x) }
 fn double(x: i32) -> i32 { return x * 2 }
-fn make_adder() -> fn(i32) -> i32 { return |x| x + 1 }
+fn make_adder(n: i32) -> fn(i32) -> i32 { return |x: i32| x + n }
 
 struct Op { run: fn(i32, i32) -> i32 }
 
 fn main() {
-    println(f"{apply(double, 4)}")
-    println(f"{apply(|x| x * x, 5)}")
-    let inc: fn(i32) -> i32 = |x| x + 1
-    let typed = |a: i32, b: i32| -> i32 a + b
-    let op = Op { run: |a, b| a * b }
-    println(f"{inc(1)} {typed(2, 3)} {op.run(3, 4)} {make_adder()(9)}")
+    let k = 3
+    let scale = |x: i32| x * k
+    let inc: fn(i32) -> i32 = |x| x + k
+    let op = Op { run: |a, b| a * b + k }
+    let add5 = make_adder(5)
+    println(f"{apply(double, 4)} {apply(|x| x * x, 5)} {apply(scale, 4)}")
+    let block = apply(|x: i32| -> i32 { return x * k }, 4)
+    println(f"{inc(1)} {op.run(3, 4)} {add5(9)} {block}")
 }
 ```
 
 ```output
-8
-25
-2 5 12 10
+8 25 12
+4 15 14 12
 ```
 
-- A lambda without a known function type is rejected: `let f = |x| x + 1` fails with "cannot infer the types of this lambda here".
-- A plain lambda captures nothing and allocates nothing. Capturing a local needs a GC record: `gc |x| x + n` has type `AllocError!fn(..)` and needs `try`/`catch`. Captures are copies; writing to a captured name is an error.
-- To carry state, pass an explicit context pointer parameter (`fn(ctx: *mut Ctx, x: i32)`) instead of capturing.
+- Parameter types come from the context: argument of a function or method, typed `let`, `return`, struct field. When every parameter is typed (`|x: i32| x * k`) no context is needed and the result type is taken from the body.
+- A lambda with an untyped parameter and no context is rejected: `let f = |x| x + 1` fails with "cannot infer the types of this lambda here". Type the parameter or the `let`.
+- A closure captures local names BY VALUE: a copy taken when the closure is created. Assigning to a captured name is an error ("'n' is captured by value and cannot be assigned inside the closure").
+- A captured name is at most one word: integers, floats, `bool`, raw pointers, `Gc[T]`. `str`, structs and `Vec` are refused ("a closure cannot capture 'name' of type str (16 octets)"): pass them through a pointer or a `Gc[T]`.
+- The record of a capturing closure is a GC object; running out of memory panics. A lambda that captures nothing allocates nothing. `try gc |x| x + k` (type `AllocError!fn(..)`) is still accepted.
+- Without the GC heap (`profile kernel`, `--no-gc`, inside `#[no_gc]`) a capturing closure is an error. Use a named `fn` with an explicit context pointer parameter (`fn(ctx: *mut Ctx, x: i32)`).
 - Closures cannot call themselves; recurse through a named `fn`.
-
-```firn
-fn run(n: i32) -> AllocError!i32 {
-    let k = n
-    let f: fn(i32) -> i32 = try gc |x| x + k
-    return f(5)
-}
-
-fn main() {
-    println(f"{run(10) catch 0}")
-}
-```
-
-```output
-15
-```
 
 ```firn-error
 // error: cannot infer the types of this lambda here
@@ -300,6 +288,49 @@ fn main() {
     let f = |x| x + 1
 }
 ```
+
+```firn-error
+// error: is captured by value and cannot be assigned inside the closure
+fn main() {
+    var n = 1
+    let f = |x: i32| { n = n + x }
+}
+```
+
+### 5.1 Closure methods on `Vec[T]`
+
+`map`, `filter`, `each`, `for_each`, `any`, `all`, `count`, `find`, `sum` and `sort_by` need no import. The callback gets the element BY VALUE (`sort_by` gets two element pointers). `T` is a number, `bool` or `str`.
+
+```firn
+fn main() {
+    var v = Vec[i32].new()
+    v.push(1)
+    v.push(2)
+    v.push(3)
+    v.push(4)
+    let k = 3
+    let w = v.map(|x| x * k)
+    let big = v.filter(|x| x > k)
+    let hit = v.find(|x| x > 2)
+    println(f"{w.len()} {w.sum()} {big.len()} {hit.val}")
+    println(f"{v.any(|x| x == 4)} {v.all(|x| x > 1)} {v.count(|x| x % 2 == 0)}")
+    v.sort_by(|a, b| *a > *b)
+    v.each(|x| println(f"item {x}"))
+}
+```
+
+```output
+4 30 1 3
+true false 2
+item 4
+item 3
+item 2
+item 1
+```
+
+- `map` keeps the element type (`Vec[i32]` to `Vec[i32]`). For another type use the comprehension `[f(x) for x in v]` or a `for` loop.
+- `find` returns an `Option[T]` struct: check `.has` before reading `.val`.
+- `v.Select(f)`, `v.Where(f)`, `v.First(f)`, `v.Any(f)`, `v.All(f)`, `v.ForEach(f)`, `v.Sum()` are the C# spellings of the same methods.
 
 ## 6. Structs, enums, interfaces, generics
 
@@ -855,7 +886,7 @@ Pitfalls:
 - `Map[str, i32]` does not exist: keys are scalars. Use `Dict[V]` from `std.dict` for text keys.
 - `for k in m.keys()` and `let ks = m.keys()` followed by `for` can fail with "cannot tell the element type": annotate `let keys: Vec[u32] = m.keys()`.
 - Arrays `[T; N]` have no `.len()`; remember the size in a `const`.
-- `Vec` has no `map`/`filter`/`iter` methods; use the `vec_*` helper functions or write a `for` loop.
+- `Vec` has no `iter()`; `map`/`filter` take a closure and return a new `Vec` (section 5.1).
 - `v.push(x)` returns `bool` (false when allocation fails); you may ignore it.
 
 ```firn-error
@@ -1249,8 +1280,8 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 | `println(x)` with a number | `println` takes `str` | `println(f"{x}")` or `println(x.to_str())` |
 | `v.get(i)` with an `i32` variable | `get` takes `usize` | `v.get(i as usize)`, `v[i]`, or `for x in v` |
 | `for p in s.split(",")` (a call after `in`) | `for` needs a variable | `let parts = s.split(",")` then `for p in parts` |
-| `x.iter().map(..).collect()` | no iterator chain | `for` loop or `vec_map`/`vec_filter` |
-| `Some(5)` / `None` as a value | no such constructors | `opt_some[i32](5)` / `opt_none[i32]()` |
+| `x.iter().map(..).collect()` | no iterator chain | `v.map(\|x\| ..)` / `v.filter(\|x\| ..)` (section 5.1) or a `for` loop |
+| `let o = None` | `None` needs the element type from the context | `let o: Option[i32] = None` or `opt_none[i32]()` |
 | `impl Trait for T { }` with `self` | interfaces use `*self` | `impl Shape for Sq { fn area(*self) -> f64 { .. } }` |
 | `struct P { pub x: i32; }`, `var x: i32` in a field | fields are `name: T,` | `struct P { x: i32, y: i32 }` |
 | `int x = 5;`, `string s = "a";` | C-style declarations | `let x: int = 5`, `let s: string = "a"` |
@@ -1263,7 +1294,7 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 | `list.Count`, `s.Length` | allowed (alias) but prefer | `v.len()`, `s.length()` |
 | `s[0]`, `s[1..3]` on `str` | no char indexing | `s.substring(start, count)` (bytes), `chars.collect(s)` |
 | `d = {"a": 1}`, `Map[str, i32]` | map keys are scalars | `Dict[i32]` from `std.dict`, or integer keys |
-| `lambda x: x + 1` / `\|x\| x + 1` without context | lambda needs a known `fn` type | give the type: `let f: fn(i32) -> i32 = \|x\| x + 1` |
+| `lambda x: x + 1` / `\|x\| x + 1` without context | an untyped parameter needs a known `fn` type | type it: `let f = \|x: i32\| x + 1` or `let f: fn(i32) -> i32 = \|x\| x + 1` |
 | `x = y = 0`, `i++` inside an expression | statements only | separate lines |
 | `a, b = b, a` | no multi-assign | `let t = a; a = b; b = t` or tuples `let (x, y) = (b, a)` |
 | `print(1, 2)`, `print(a + b)` with numbers | `print` takes one `str` | `print(f"{a} {b}")` |
@@ -1276,9 +1307,9 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 ### 17.1 More things that do not exist (each verified)
 
 ```firn-error
-// error: unknown function 'Some'
+// error: generic function 'opt_none' needs type arguments
 fn main() {
-    let o: Option[i32] = Some(5)
+    let o = None
 }
 ```
 

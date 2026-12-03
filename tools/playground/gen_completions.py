@@ -20,6 +20,7 @@ SKIPPED_MODULES = {"rt", "core"}
 
 METHOD_SOURCES = {
     "Vec": ("lib/rt/vec.fi", {"Vec"}),
+    "Vec+": ("lib/std/vecmethods.fi", {"Vec"}),
     "Map": ("lib/rt/map.fi", {"Map"}),
     "Set": ("lib/rt/map.fi", {"Set"}),
     "str": ("lib/std/str.fi", {"Span"}),
