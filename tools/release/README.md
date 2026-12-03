@@ -1,0 +1,12 @@
+# tools/release
+
+Release channels for the toolchain (`firn update`).
+
+- `publish.sh`: build the archives (linux-x86_64, windows-x86_64) and write the channel manifest.
+- `manifest.py`: manifest writer, version check, retention of old versions.
+- `gate.sh`, `known_red.txt`: gate for the `stable` channel.
+- `install.sh`: POSIX bootstrap (Linux).
+- `windows/`: Windows archive content and installer.
+- `nightly/`: automatic nightly publish (systemd timer, gates, smoke program).
+
+Docs: `docs/TOOLCHAIN.md`. Tests: `tools/toolchain/run.sh`.

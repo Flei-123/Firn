@@ -43,9 +43,20 @@ def write(dest, channel, version, min_version, commit, subject, entries):
         os.replace(tmp, os.path.join(dest, name))
 
 
+def prune(dest, keep):
+    versions = sorted((parse(n[len("manifest-"):-len(".json")]) for n in os.listdir(dest)
+                       if n.startswith("manifest-") and n.endswith(".json")), reverse=True)
+    stale = {".".join(map(str, v)) for v in versions[keep:]}
+    for name in os.listdir(dest):
+        if any(f"-{v}-" in name or name == f"manifest-{v}.json" for v in stale):
+            os.remove(os.path.join(dest, name))
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "check-newer":
         check_newer(sys.argv[2], sys.argv[3])
+    elif sys.argv[1] == "prune":
+        prune(sys.argv[2], int(sys.argv[3]))
     elif sys.argv[1] == "write":
         write(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8:])
     else:

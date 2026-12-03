@@ -11,9 +11,10 @@ MIN_VERSION=
 FIRNC=
 LIB_DIRS=
 STAMP=
+EXTRAS_CACHE=${FIRN_PUBLISH_CACHE:-/root/firn-publish/cache}
 FORCE=0
 declare -A EXTRA_FIRNC=()
-usage() { echo "usage: publish.sh [--out DIR] [--channel stable|nightly] [--version X.Y.Z] [--min-version X.Y.Z] [--firnc BIN] [--firnc-for PLATFORM=BIN] [--lib-dirs 'std ...'] [--gate-stamp FILE] [--force]" >&2; exit 2; }
+usage() { echo "usage: publish.sh [--out DIR] [--channel stable|nightly] [--version X.Y.Z] [--min-version X.Y.Z] [--firnc BIN] [--firnc-for PLATFORM=BIN] [--lib-dirs 'std ...'] [--gate-stamp FILE] [--extras-cache DIR] [--force]" >&2; exit 2; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT=$2; shift 2 ;;
@@ -24,6 +25,7 @@ while [ $# -gt 0 ]; do
         --firnc-for) EXTRA_FIRNC[${2%%=*}]=${2#*=}; shift 2 ;;
         --lib-dirs) LIB_DIRS=$2; shift 2 ;;
         --gate-stamp) STAMP=$2; shift 2 ;;
+        --extras-cache) EXTRAS_CACHE=$2; shift 2 ;;
         --force) FORCE=1; shift ;;
         *) usage ;;
     esac
@@ -56,8 +58,11 @@ else
     git archive "$COMMIT" lib | tar -x -C "$W"
 fi
 bash "$ROOT/tools/release/portable_lib.sh" "$W" "$ROOT"
+build_tool() {
+    env "$BRAND_SYSROOT_ENV=$ROOT/lib" "${TOOL_FIRNC:-$FIRNC}" "$ROOT/tools/toolchain/firn_main.fi" "$@" >&2
+}
 FIRN_TOOL=$W/$BRAND_CLI-tool
-env "$BRAND_SYSROOT_ENV=$ROOT/lib" "${TOOL_FIRNC:-$FIRNC}" "$ROOT/tools/toolchain/firn_main.fi" -o "$FIRN_TOOL" >&2
+build_tool -o "$FIRN_TOOL"
 ENTRIES=()
 pack() {
     local plat=$1 bin=$2 ext=$3 tool=$4
@@ -66,7 +71,10 @@ pack() {
     mkdir -p "$top/bin"
     cp -a "$W/lib" "$top/lib"
     cp "$bin" "$top/bin/$BRAND_COMPILER$ext"
-    [ -n "$tool" ] && cp "$tool" "$top/bin/$BRAND_CLI$ext"
+    cp "$tool" "$top/bin/$BRAND_CLI$ext"
+    if [ "$ext" = .exe ]; then
+        bash "$ROOT/tools/release/windows/assemble.sh" "$top" "$FIRNC" "$EXTRAS_CACHE"
+    fi
     mkdir -p "$top/src"
     git archive "$COMMIT" bin | tar -x -C "$top/src" --strip-components=1
     echo "$VERSION" > "$top/VERSION"
@@ -85,8 +93,12 @@ pack() {
 }
 pack linux-x86_64 "$FIRNC" "" "$FIRN_TOOL"
 for plat in "${!EXTRA_FIRNC[@]}"; do
-    ext=""; [[ $plat == windows-* ]] && ext=.exe
-    pack "$plat" "${EXTRA_FIRNC[$plat]}" "$ext" ""
+    if [[ $plat == windows-* ]]; then
+        build_tool --target=x86_64-windows -o "$W/$BRAND_CLI-tool.exe"
+        pack "$plat" "${EXTRA_FIRNC[$plat]}" .exe "$W/$BRAND_CLI-tool.exe"
+    else
+        pack "$plat" "${EXTRA_FIRNC[$plat]}" "" ""
+    fi
 done
 python3 -I "$ROOT/tools/release/manifest.py" write "$DEST" "$CHANNEL" "$VERSION" "$MIN_VERSION" "$COMMIT" "$(git log -1 --format=%s "$COMMIT" | cut -c1-200)" "${ENTRIES[@]}"
 echo "published $BRAND_CLI $VERSION to $DEST"
