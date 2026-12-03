@@ -5,6 +5,7 @@ param(
     [switch]$SkipExtension
 )
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 $Platform = "windows-x86_64"
 $DefaultDestination = Join-Path $env:LOCALAPPDATA "firn"
 
@@ -34,8 +35,9 @@ function Expand-Release($base, $channel) {
     $zip = Join-Path $work $release.File
     Invoke-WebRequest -UseBasicParsing "$base/$channel/$($release.File)" -OutFile $zip
     if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -ne $release.Sha256) { throw "SHA-256 mismatch for $($release.File)" }
-    Expand-Archive $zip -DestinationPath $work
-    return (Get-ChildItem $work -Directory | Select-Object -First 1).FullName
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $work "x"))
+    return (Get-ChildItem (Join-Path $work "x") -Directory | Select-Object -First 1).FullName
 }
 
 function Invoke-Tool($tool, $arguments) {
