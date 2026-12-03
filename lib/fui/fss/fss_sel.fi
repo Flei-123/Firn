@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MPL-2.0
+import css.tok
+import fui.sheet
+import fui.style
+import fui.widget
+import fui.scene
+import fui.fss.fss_atoms
+import fui.fss.fss_report
+
+export { SelList, sellist_new, parse_selectors, SELS_MAX }
+
+const SELS_MAX: usize = 8
+const SCENE_KIND_BASE: u32 = 1000
+const CH_DOT: u32 = 46
+const CH_STAR: u32 = 42
+const CH_GT: u32 = 62
+const CH_PLUS: u32 = 43
+const CH_TILDE: u32 = 126
+const STATE_UNKNOWN: u32 = 255
+
+struct SelList {
+    n: usize,
+    s: [sheet.Sel; 8],
+    err_tok: usize,
+}
+
+struct Compound {
+    kind: u32,
+    has_kind: bool,
+    id: u32,
+    cls: [u32; 4],
+    ncls: usize,
+    state: u32,
+    parts: usize,
+    touched: bool,
+}
+
+fn sellist_new() -> SelList {
+    return SelList { n: 0, s: [sheet.sel_any(); 8], err_tok: 0 }
+}
+
+fn compound_new() -> Compound {
+    return Compound { kind: 0 as u32, has_kind: false, id: 0 as u32, cls: [0 as u32; 4], ncls: 0, state: STATE_UNKNOWN,
+        parts: 0, touched: false }
+}
+
+fn pick(name: u32, word: str, kind: u32, out: *mut u32) -> bool {
+    if name != fss_atoms.kw(word) {
+        return false
+    }
+    *out = kind
+    return true
+}
+
+fn kind_of_name(name: u32, out: *mut u32) -> bool {
+    return pick(name, "label", widget.KIND_LABEL, out) || pick(name, "button", widget.KIND_BUTTON, out)
+        || pick(name, "toggle", widget.KIND_TOGGLE, out) || pick(name, "switch", widget.KIND_TOGGLE, out)
+        || pick(name, "checkbox", widget.KIND_CHECKBOX, out) || pick(name, "radio", widget.KIND_RADIO, out)
+        || pick(name, "textbox", widget.KIND_TEXTBOX, out) || pick(name, "slider", widget.KIND_SLIDER, out)
+        || pick(name, "progress", widget.KIND_PROGRESS, out) || pick(name, "dropdown", widget.KIND_DROPDOWN, out)
+        || pick(name, "list", widget.KIND_LIST, out) || pick(name, "tab", widget.KIND_TAB, out)
+        || pick(name, "toolbar", widget.KIND_TOOLBAR, out) || pick(name, "menu", widget.KIND_MENU, out)
+        || pick(name, "scrollbar", widget.KIND_SCROLLBAR, out) || pick(name, "separator", widget.KIND_SEPARATOR, out)
+        || pick(name, "groupbox", widget.KIND_GROUPBOX, out) || pick(name, "table", widget.KIND_TABLE, out)
+        || pick(name, "tree", widget.KIND_TREE, out) || pick(name, "tile", widget.KIND_TILE, out)
+        || pick(name, "card", widget.KIND_CARD, out) || pick(name, "badge", widget.KIND_BADGE, out)
+        || pick(name, "tooltip", widget.KIND_TOOLTIP, out) || pick(name, "box", SCENE_KIND_BASE + scene.N_BOX, out)
+        || pick(name, "text", SCENE_KIND_BASE + scene.N_TEXT, out) || pick(name, "image", SCENE_KIND_BASE + scene.N_IMAGE, out)
+        || pick(name, "svg", SCENE_KIND_BASE + scene.N_SVG, out) || pick(name, "viewport", SCENE_KIND_BASE + scene.N_VIEWPORT, out)
+}
+
+fn state_of_name(name: u32) -> u32 {
+    if name == fss_atoms.kw("hover") {
+        return style.STATE_HOVER
+    }
+    if name == fss_atoms.kw("active") {
+        return style.STATE_ACTIVE
+    }
+    if name == fss_atoms.kw("focus") {
+        return style.STATE_FOCUS
+    }
+    if name == fss_atoms.kw("disabled") {
+        return style.STATE_DISABLED
+    }
+    if name == fss_atoms.kw("selected") || name == fss_atoms.kw("checked") {
+        return style.STATE_SELECTED
+    }
+    return STATE_UNKNOWN
+}
+
+fn add_class(c: *mut Compound, name: u32) -> bool {
+    unsafe {
+        if (*c).ncls >= sheet.SEL_CLASS_MAX {
+            return false
+        }
+        (*c).cls[(*c).ncls] = name
+        (*c).ncls = (*c).ncls + 1
+        (*c).parts = (*c).parts + 1
+        return true
+    }
+}
+
+fn read_colon(t: *mut tok.Tokens, i: usize, c: *mut Compound, list: *mut SelList) -> u32 {
+    unsafe {
+        if i + 1 >= tok.tok_count(t) || tok.tok_kind(t, i + 1) != tok.T_IDENT {
+            (*list).err_tok = i
+            return fss_report.E_BAD_SELECTOR
+        }
+        let name: u32 = fss_atoms.name_hash(t, tok.tok_value_off(t, i + 1), tok.tok_value_len(t, i + 1), true)
+        (*list).err_tok = i + 1
+        if name == fss_atoms.kw("root") {
+            (*c).touched = true
+            return fss_report.E_NONE
+        }
+        let st: u32 = state_of_name(name)
+        if st == STATE_UNKNOWN {
+            return fss_report.E_UNKNOWN_STATE
+        }
+        (*c).state = st
+        (*c).touched = true
+        return fss_report.E_NONE
+    }
+}
+
+fn read_simple(t: *mut tok.Tokens, i: usize, c: *mut Compound, list: *mut SelList, used: *mut usize) -> u32 {
+    unsafe {
+        let k: u32 = tok.tok_kind(t, i)
+        let off: usize = tok.tok_value_off(t, i)
+        let len: usize = tok.tok_value_len(t, i)
+        (*list).err_tok = i
+        *used = 1
+        (*c).touched = true
+        if k == tok.T_HASH {
+            (*c).id = fss_atoms.name_hash(t, off, len, false)
+            (*c).parts = (*c).parts + 1
+            return fss_report.E_NONE
+        }
+        if k == tok.T_IDENT {
+            if !kind_of_name(fss_atoms.name_hash(t, off, len, true), &(*c).kind) {
+                return fss_report.E_UNKNOWN_KIND
+            }
+            (*c).has_kind = true
+            (*c).parts = (*c).parts + 1
+            return fss_report.E_NONE
+        }
+        if k == tok.T_COLON {
+            *used = 2
+            return read_colon(t, i, c, list)
+        }
+        if k != tok.T_DELIM {
+            return fss_report.E_BAD_SELECTOR
+        }
+        let ch: u32 = tok.tok_pool_at(t, off)
+        if ch == CH_STAR {
+            return fss_report.E_NONE
+        }
+        if ch == CH_GT || ch == CH_PLUS || ch == CH_TILDE {
+            return fss_report.E_COMBINATOR
+        }
+        if ch != CH_DOT || i + 1 >= tok.tok_count(t) || tok.tok_kind(t, i + 1) != tok.T_IDENT {
+            return fss_report.E_BAD_SELECTOR
+        }
+        *used = 2
+        (*list).err_tok = i + 1
+        if !add_class(c, fss_atoms.name_hash(t, tok.tok_value_off(t, i + 1), tok.tok_value_len(t, i + 1), false)) {
+            return fss_report.E_BAD_SELECTOR
+        }
+        return fss_report.E_NONE
+    }
+}
+
+fn subject_sel(c: *mut Compound) -> sheet.Sel {
+    unsafe {
+        var s: sheet.Sel = sheet.sel_any()
+        if (*c).has_kind {
+            s.kind = (*c).kind
+        }
+        s.id = (*c).id
+        var i: usize = 0
+        while i < (*c).ncls {
+            s = sheet.sel_with_class(s, (*c).cls[i])
+            i = i + 1
+        }
+        if (*c).state != STATE_UNKNOWN {
+            s = sheet.sel_with_state(s, (*c).state)
+        }
+        return s
+    }
+}
+
+fn with_ancestor(s: sheet.Sel, a: *mut Compound) -> sheet.Sel {
+    unsafe {
+        if (*a).has_kind {
+            return sheet.sel_within_kind(s, (*a).kind)
+        }
+        if (*a).id != 0 as u32 {
+            return sheet.sel_within_id(s, (*a).id)
+        }
+        return sheet.sel_within_class(s, (*a).cls[0])
+    }
+}
+
+fn parse_one(t: *mut tok.Tokens, from: usize, to: usize, list: *mut SelList, out: *mut sheet.Sel) -> u32 {
+    unsafe {
+        var comps: [Compound; 2] = [compound_new(); 2]
+        var nc: usize = 0
+        var cur: Compound = compound_new()
+        var i: usize = from
+        while i < to {
+            if tok.tok_kind(t, i) == tok.T_WHITESPACE {
+                if cur.touched {
+                    if nc >= 2 {
+                        (*list).err_tok = i
+                        return fss_report.E_ANCESTOR
+                    }
+                    comps[nc] = cur
+                    nc = nc + 1
+                    cur = compound_new()
+                }
+                i = i + 1
+                continue
+            }
+            var used: usize = 1
+            let e: u32 = read_simple(t, i, &cur, list, &used)
+            if e != fss_report.E_NONE {
+                return e
+            }
+            i = i + used
+        }
+        if cur.touched {
+            if nc >= 2 {
+                (*list).err_tok = from
+                return fss_report.E_ANCESTOR
+            }
+            comps[nc] = cur
+            nc = nc + 1
+        }
+        if nc == 0 {
+            (*list).err_tok = from
+            return fss_report.E_BAD_SELECTOR
+        }
+        var s: sheet.Sel = subject_sel(&comps[nc - 1])
+        if nc == 2 {
+            if comps[0].parts != 1 || comps[0].state != STATE_UNKNOWN {
+                (*list).err_tok = from
+                return fss_report.E_ANCESTOR
+            }
+            s = with_ancestor(s, &comps[0])
+        }
+        *out = s
+        return fss_report.E_NONE
+    }
+}
+
+fn parse_selectors(t: *mut tok.Tokens, list: *mut SelList) -> u32 {
+    unsafe {
+        (*list).n = 0
+        let n: usize = tok.tok_count(t)
+        var from: usize = 0
+        var i: usize = 0
+        while i <= n {
+            if i == n || tok.tok_kind(t, i) == tok.T_COMMA {
+                if (*list).n >= SELS_MAX {
+                    (*list).err_tok = from
+                    return fss_report.E_BAD_SELECTOR
+                }
+                let e: u32 = parse_one(t, from, i, list, &(*list).s[(*list).n])
+                if e != fss_report.E_NONE {
+                    return e
+                }
+                (*list).n = (*list).n + 1
+                from = i + 1
+            }
+            i = i + 1
+        }
+        return fss_report.E_NONE
+    }
+}

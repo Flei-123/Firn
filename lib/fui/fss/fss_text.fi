@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MPL-2.0
+import html.mem
+
+export {
+    Cursor, cursor_new, at_end, peek, peek_at, advance, skip_blank, skip_comment, is_blank,
+    to_codepoints, utf8_put,
+    CH_NEWLINE, CH_QUOTE, CH_APOS, CH_LPAREN, CH_RPAREN, CH_STAR, CH_SLASH, CH_SEMI, CH_AT, CH_LBRACE, CH_RBRACE,
+}
+
+const CH_NEWLINE: u8 = 10
+const CH_QUOTE: u8 = 34
+const CH_APOS: u8 = 39
+const CH_LPAREN: u8 = 40
+const CH_RPAREN: u8 = 41
+const CH_STAR: u8 = 42
+const CH_SLASH: u8 = 47
+const CH_SEMI: u8 = 59
+const CH_AT: u8 = 64
+const CH_LBRACE: u8 = 123
+const CH_RBRACE: u8 = 125
+const UTF8_TAIL_MASK: u32 = 0xC0
+const UTF8_TAIL_TAG: u32 = 0x80
+const REPLACEMENT: u32 = 0xFFFD
+
+struct Cursor {
+    p: u64,
+    n: usize,
+    i: usize,
+    line: usize,
+    col: usize,
+}
+
+fn cursor_new(p: u64, n: usize) -> Cursor {
+    return Cursor { p: p, n: n, i: 0, line: 1, col: 1 }
+}
+
+fn at_end(c: *mut Cursor) -> bool {
+    unsafe {
+        return (*c).i >= (*c).n
+    }
+}
+
+fn peek_at(c: *mut Cursor, k: usize) -> u8 {
+    unsafe {
+        let j: usize = (*c).i + k
+        if j >= (*c).n {
+            return 0 as u8
+        }
+        return *(((*c).p + j as u64) as *mut u8)
+    }
+}
+
+fn peek(c: *mut Cursor) -> u8 {
+    return peek_at(c, 0)
+}
+
+fn advance(c: *mut Cursor) {
+    unsafe {
+        if (*c).i >= (*c).n {
+            return
+        }
+        let b: u32 = peek(c) as u32
+        (*c).i = (*c).i + 1
+        if b == CH_NEWLINE as u32 {
+            (*c).line = (*c).line + 1
+            (*c).col = 1
+            return
+        }
+        if (b & UTF8_TAIL_MASK) != UTF8_TAIL_TAG {
+            (*c).col = (*c).col + 1
+        }
+    }
+}
+
+fn is_blank(b: u8) -> bool {
+    return b == 32 as u8 || b == 9 as u8 || b == 10 as u8 || b == 13 as u8 || b == 12 as u8
+}
+
+fn skip_comment(c: *mut Cursor) -> bool {
+    if peek(c) != CH_SLASH || peek_at(c, 1) != CH_STAR {
+        return false
+    }
+    advance(c)
+    advance(c)
+    while !at_end(c) {
+        if peek(c) == CH_STAR && peek_at(c, 1) == CH_SLASH {
+            advance(c)
+            advance(c)
+            return true
+        }
+        advance(c)
+    }
+    return true
+}
+
+fn skip_blank(c: *mut Cursor) {
+    while !at_end(c) {
+        if is_blank(peek(c)) {
+            advance(c)
+        } else if !skip_comment(c) {
+            return
+        }
+    }
+}
+
+fn tail_count(lead: u32) -> usize {
+    if lead >= 0xF0 as u32 {
+        return 3
+    }
+    if lead >= 0xE0 as u32 {
+        return 2
+    }
+    if lead >= 0xC0 as u32 {
+        return 1
+    }
+    return 0
+}
+
+fn lead_bits(lead: u32, tails: usize) -> u32 {
+    if tails == 3 {
+        return lead & 0x07 as u32
+    }
+    if tails == 2 {
+        return lead & 0x0F as u32
+    }
+    return lead & 0x1F as u32
+}
+
+fn to_codepoints(p: u64, n: usize, out: *mut mem.CpBuf) {
+    unsafe {
+        mem.cp_clear(out)
+        var i: usize = 0
+        while i < n {
+            let lead: u32 = (*((p + i as u64) as *mut u8)) as u32
+            i = i + 1
+            let tails: usize = tail_count(lead)
+            if lead < 0x80 as u32 {
+                mem.cp_push(out, lead)
+            } else if tails == 0 || i + tails > n {
+                mem.cp_push(out, REPLACEMENT)
+            } else {
+                var cp: u32 = lead_bits(lead, tails)
+                var k: usize = 0
+                while k < tails {
+                    let b: u32 = (*((p + (i + k) as u64) as *mut u8)) as u32
+                    cp = (cp << 6 as u32) | (b & 0x3F as u32)
+                    k = k + 1
+                }
+                i = i + tails
+                mem.cp_push(out, cp)
+            }
+        }
+    }
+}
+
+fn utf8_put(buf: *mut u8, at: usize, cp: u32) -> usize {
+    unsafe {
+        if cp < 0x80 as u32 {
+            *((buf as u64 + at as u64) as *mut u8) = cp as u8
+            return at + 1
+        }
+        if cp < 0x800 as u32 {
+            *((buf as u64 + at as u64) as *mut u8) = (0xC0 as u32 | (cp >> 6 as u32)) as u8
+            *((buf as u64 + (at + 1) as u64) as *mut u8) = (0x80 as u32 | (cp & 0x3F as u32)) as u8
+            return at + 2
+        }
+        if cp < 0x10000 as u32 {
+            *((buf as u64 + at as u64) as *mut u8) = (0xE0 as u32 | (cp >> 12 as u32)) as u8
+            *((buf as u64 + (at + 1) as u64) as *mut u8) = (0x80 as u32 | ((cp >> 6 as u32) & 0x3F as u32)) as u8
+            *((buf as u64 + (at + 2) as u64) as *mut u8) = (0x80 as u32 | (cp & 0x3F as u32)) as u8
+            return at + 3
+        }
+        *((buf as u64 + at as u64) as *mut u8) = (0xF0 as u32 | (cp >> 18 as u32)) as u8
+        *((buf as u64 + (at + 1) as u64) as *mut u8) = (0x80 as u32 | ((cp >> 12 as u32) & 0x3F as u32)) as u8
+        *((buf as u64 + (at + 2) as u64) as *mut u8) = (0x80 as u32 | ((cp >> 6 as u32) & 0x3F as u32)) as u8
+        *((buf as u64 + (at + 3) as u64) as *mut u8) = (0x80 as u32 | (cp & 0x3F as u32)) as u8
+        return at + 4
+    }
+}

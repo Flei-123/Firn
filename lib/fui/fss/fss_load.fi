@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MPL-2.0
+import std.rt
+import std.fs
+import html.mem
+import css.tok
+import fui.sheet
+import fui.fss.fss_text
+import fui.fss.fss_atoms
+import fui.fss.fss_report
+import fui.fss.fss_env
+import fui.fss.fss_sel
+import fui.fss.fss_props
+
+export { Loader, loader_new, loader_free, load, load_file, font_family, report_of, rules_of }
+
+const NAME_BUF: usize = 32
+const GRADIENT_WORD: str = "gradient"
+const CH_BACKSLASH: u8 = 92
+const CH_BANG: u32 = 33
+
+struct Loader {
+    tk: tok.Tokens,
+    cp: mem.CpBuf,
+    vars: fss_atoms.Vars,
+    atoms: fss_atoms.Atoms,
+    sels: fss_sel.SelList,
+    env: fss_env.Env,
+    rep: fss_report.Report,
+    rules: usize,
+}
+
+fn loader_new() -> Loader {
+    var ld: Loader = Loader { tk: tok.tokens_new(), cp: mem.cp_new(), vars: fss_atoms.vars_new(), atoms: fss_atoms.atoms_new(),
+        sels: fss_sel.sellist_new(), env: fss_env.env_new(), rep: fss_report.report_new(), rules: 0 }
+    tok.tokens_init(&ld.tk)
+    mem.cp_init(&ld.cp)
+    return ld
+}
+
+fn loader_free(ld: *mut Loader) {
+    unsafe {
+        tok.tokens_free(&(*ld).tk)
+        mem.cp_free(&(*ld).cp)
+    }
+}
+
+fn font_family(ld: *mut Loader, family: str, id: usize) -> bool {
+    unsafe {
+        return fss_env.env_font_add(&(*ld).env, family, id)
+    }
+}
+
+fn report_of(ld: *mut Loader) -> *mut fss_report.Report {
+    unsafe {
+        return &(*ld).rep
+    }
+}
+
+fn rules_of(ld: *mut Loader) -> usize {
+    unsafe {
+        return (*ld).rules
+    }
+}
+
+fn contains_word(src: str, word: str) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i + word.n <= src.n {
+            var k: usize = 0
+            while k < word.n && *((src.p as u64 + (i + k) as u64) as *mut u8) == *((word.p as u64 + k as u64) as *mut u8) {
+                k = k + 1
+            }
+            if k == word.n {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn report_token(ld: *mut Loader, line: usize, col: usize, code: u32, ti: usize) {
+    unsafe {
+        var buf: [u8; 32] = [0 as u8; 32]
+        var n: usize = 0
+        if ti < tok.tok_count(&(*ld).tk) {
+            n = fss_atoms.token_bytes(&(*ld).tk, tok.tok_value_off(&(*ld).tk, ti), tok.tok_value_len(&(*ld).tk, ti), &buf[0], NAME_BUF)
+        }
+        fss_report.report_add(&(*ld).rep, line, col, code, (&buf[0]) as u64, n)
+    }
+}
+
+fn report_text(ld: *mut Loader, line: usize, col: usize, code: u32, p: u64, n: usize) {
+    unsafe {
+        fss_report.report_add(&(*ld).rep, line, col, code, p, n)
+    }
+}
+
+fn skip_string(c: *mut fss_text.Cursor) {
+    let quote: u8 = fss_text.peek(c)
+    fss_text.advance(c)
+    while !fss_text.at_end(c) && fss_text.peek(c) != quote {
+        if fss_text.peek(c) == CH_BACKSLASH {
+            fss_text.advance(c)
+        }
+        fss_text.advance(c)
+    }
+    fss_text.advance(c)
+}
+
+fn skip_inline(c: *mut fss_text.Cursor) -> bool {
+    let b: u8 = fss_text.peek(c)
+    if b == fss_text.CH_QUOTE || b == fss_text.CH_APOS {
+        skip_string(c)
+        return true
+    }
+    return fss_text.skip_comment(c)
+}
+
+fn scan_to_brace(c: *mut fss_text.Cursor) -> bool {
+    while !fss_text.at_end(c) {
+        let b: u8 = fss_text.peek(c)
+        if b == fss_text.CH_LBRACE {
+            return true
+        }
+        if b == fss_text.CH_SEMI || b == fss_text.CH_RBRACE {
+            return false
+        }
+        if !skip_inline(c) {
+            fss_text.advance(c)
+        }
+    }
+    return false
+}
+
+fn recover(c: *mut fss_text.Cursor) {
+    while !fss_text.at_end(c) {
+        let b: u8 = fss_text.peek(c)
+        fss_text.advance(c)
+        if b == fss_text.CH_SEMI || b == fss_text.CH_RBRACE {
+            return
+        }
+    }
+}
+
+fn skip_at_rule(c: *mut fss_text.Cursor) {
+    var depth: usize = 0
+    while !fss_text.at_end(c) {
+        let b: u8 = fss_text.peek(c)
+        if b == fss_text.CH_SEMI && depth == 0 {
+            fss_text.advance(c)
+            return
+        }
+        if b == fss_text.CH_LBRACE {
+            depth = depth + 1
+        }
+        if b == fss_text.CH_RBRACE && depth > 0 {
+            depth = depth - 1
+            if depth == 0 {
+                fss_text.advance(c)
+                return
+            }
+        }
+        if !skip_inline(c) {
+            fss_text.advance(c)
+        }
+    }
+}
+
+fn trim_end(t: *mut tok.Tokens, from: usize, to: usize) -> usize {
+    var e: usize = to
+    while e > from && tok.tok_kind(t, e - 1) == tok.T_WHITESPACE {
+        e = e - 1
+    }
+    return e
+}
+
+fn is_important(t: *mut tok.Tokens, from: usize, to: usize) -> bool {
+    if to < from + 2 || tok.tok_kind(t, to - 1) != tok.T_IDENT || tok.tok_kind(t, to - 2) != tok.T_DELIM {
+        return false
+    }
+    return tok.tok_pool_at(t, tok.tok_value_off(t, to - 2)) == CH_BANG
+}
+
+fn define_variable(ld: *mut Loader, line: usize, col: usize, name_tok: usize) {
+    unsafe {
+        let t: *mut tok.Tokens = &(*ld).tk
+        let id: u32 = fss_atoms.name_hash(t, tok.tok_value_off(t, name_tok), tok.tok_value_len(t, name_tok), false)
+        if !fss_atoms.vars_set(&(*ld).vars, id, &(*ld).atoms) {
+            report_token(ld, line, col, fss_report.E_VAR_LIMIT, name_tok)
+        }
+    }
+}
+
+fn is_custom_property(t: *mut tok.Tokens, i: usize) -> bool {
+    return tok.tok_value_len(t, i) > 2 && tok.tok_pool_at(t, tok.tok_value_off(t, i)) == 45 as u32 && tok.tok_pool_at(t, tok.tok_value_off(t, i) + 1) == 45 as u32
+}
+
+fn process_decl(ld: *mut Loader, p: u64, n: usize, line: usize, col: usize, d: *mut sheet.Decl) {
+    unsafe {
+        let t: *mut tok.Tokens = &(*ld).tk
+        fss_text.to_codepoints(p, n, &(*ld).cp)
+        tok.tokenize(t, &(*ld).cp)
+        let count: usize = tok.tok_count(t)
+        let name_tok: usize = fss_atoms.skip_blank_tokens(t, 0, count)
+        if name_tok >= count {
+            return
+        }
+        if tok.tok_kind(t, name_tok) != tok.T_IDENT {
+            report_token(ld, line, col, fss_report.E_UNKNOWN_PROPERTY, name_tok)
+            return
+        }
+        let colon: usize = fss_atoms.skip_blank_tokens(t, name_tok + 1, count)
+        if colon >= count || tok.tok_kind(t, colon) != tok.T_COLON {
+            report_token(ld, line, col, fss_report.E_EXPECTED_COLON, name_tok)
+            return
+        }
+        let vs: usize = colon + 1
+        let ve: usize = trim_end(t, vs, count)
+        if is_important(t, vs, ve) {
+            report_token(ld, line, col, fss_report.E_IMPORTANT, name_tok)
+            return
+        }
+        fss_atoms.atoms_clear(&(*ld).atoms)
+        let fe: u32 = fss_atoms.flatten(t, vs, ve, &(*ld).vars, &(*ld).atoms, 0)
+        if fe != fss_report.E_NONE || (*ld).atoms.n == 0 {
+            var code: u32 = fe
+            if fe == fss_report.E_NONE {
+                code = fss_report.E_BAD_VALUE
+            }
+            report_token(ld, line, col, code, name_tok)
+            return
+        }
+        if is_custom_property(t, name_tok) {
+            define_variable(ld, line, col, name_tok)
+            return
+        }
+        let name: u32 = fss_atoms.name_hash(t, tok.tok_value_off(t, name_tok), tok.tok_value_len(t, name_tok), true)
+        let e: u32 = fss_props.apply(name, d, &(*ld).atoms, &(*ld).env)
+        if e != fss_report.E_NONE {
+            report_token(ld, line, col, e, name_tok)
+        }
+    }
+}
+
+fn read_decl(ld: *mut Loader, c: *mut fss_text.Cursor, d: *mut sheet.Decl) {
+    let line: usize = (*c).line
+    let col: usize = (*c).col
+    let start: usize = (*c).i
+    var depth: usize = 0
+    while !fss_text.at_end(c) {
+        let b: u8 = fss_text.peek(c)
+        if b == fss_text.CH_LPAREN {
+            depth = depth + 1
+        }
+        if b == fss_text.CH_RPAREN && depth > 0 {
+            depth = depth - 1
+        }
+        if depth == 0 && (b == fss_text.CH_SEMI || b == fss_text.CH_RBRACE) {
+            break
+        }
+        if !skip_inline(c) {
+            fss_text.advance(c)
+        }
+    }
+    let end: usize = (*c).i
+    if !fss_text.at_end(c) && fss_text.peek(c) == fss_text.CH_SEMI {
+        fss_text.advance(c)
+    }
+    process_decl(ld, (*c).p + start as u64, end - start, line, col, d)
+}
+
+fn read_block(ld: *mut Loader, c: *mut fss_text.Cursor, d: *mut sheet.Decl, line: usize, col: usize) {
+    while true {
+        fss_text.skip_blank(c)
+        if fss_text.at_end(c) {
+            report_text(ld, line, col, fss_report.E_UNCLOSED_BLOCK, 0 as u64, 0)
+            return
+        }
+        if fss_text.peek(c) == fss_text.CH_RBRACE {
+            fss_text.advance(c)
+            return
+        }
+        if fss_text.peek(c) == fss_text.CH_SEMI {
+            fss_text.advance(c)
+            continue
+        }
+        read_decl(ld, c, d)
+    }
+}
+
+fn read_selectors(ld: *mut Loader, p: u64, n: usize, line: usize, col: usize) -> bool {
+    unsafe {
+        fss_text.to_codepoints(p, n, &(*ld).cp)
+        tok.tokenize(&(*ld).tk, &(*ld).cp)
+        let e: u32 = fss_sel.parse_selectors(&(*ld).tk, &(*ld).sels)
+        if e == fss_report.E_NONE {
+            return true
+        }
+        report_token(ld, line, col, e, (*ld).sels.err_tok)
+        return false
+    }
+}
+
+fn has_content(d: *mut sheet.Decl) -> bool {
+    return sheet.decl_style(d).set_mask != 0 as u32 || sheet.decl_has(d, sheet.EX_TRANSITION | sheet.EX_TRANSLATE | sheet.EX_SCALE | sheet.EX_ROTATE, true)
+}
+
+fn add_rules(ld: *mut Loader, sh: *mut sheet.Sheet, d: *mut sheet.Decl, line: usize, col: usize) {
+    unsafe {
+        var i: usize = 0
+        while i < (*ld).sels.n {
+            let r: usize = sheet.sheet_add(sh, (*ld).sels.s[i], *d)
+            if r >= sheet.RULE_MAX {
+                report_text(ld, line, col, fss_report.E_RULE_LIMIT, 0 as u64, 0)
+            } else {
+                (*ld).rules = (*ld).rules + 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn read_rule(ld: *mut Loader, c: *mut fss_text.Cursor, sh: *mut sheet.Sheet) {
+    let line: usize = (*c).line
+    let col: usize = (*c).col
+    let start: usize = (*c).i
+    if fss_text.peek(c) == fss_text.CH_AT {
+        report_text(ld, line, col, fss_report.E_AT_RULE, (*c).p + start as u64, 1)
+        skip_at_rule(c)
+        return
+    }
+    if !scan_to_brace(c) {
+        report_text(ld, line, col, fss_report.E_EXPECTED_BRACE, 0 as u64, 0)
+        recover(c)
+        return
+    }
+    let ok: bool = read_selectors(ld, (*c).p + start as u64, (*c).i - start, line, col)
+    fss_text.advance(c)
+    var d: sheet.Decl = sheet.decl_new()
+    read_block(ld, c, &d, line, col)
+    if ok && has_content(&d) {
+        add_rules(ld, sh, &d, line, col)
+    }
+}
+
+fn load(ld: *mut Loader, src: str, sh: *mut sheet.Sheet) -> usize {
+    unsafe {
+        fss_report.report_clear(&(*ld).rep)
+        fss_atoms.vars_clear(&(*ld).vars)
+        (*ld).rules = 0
+        (*ld).env.ramp = contains_word(src, GRADIENT_WORD)
+        var c: fss_text.Cursor = fss_text.cursor_new(src.p as u64, src.n)
+        while true {
+            fss_text.skip_blank(&c)
+            if fss_text.at_end(&c) {
+                break
+            }
+            read_rule(ld, &c, sh)
+        }
+        return (*ld).rules
+    }
+}
+
+fn load_file(ld: *mut Loader, path: str, sh: *mut sheet.Sheet) -> bool {
+    unsafe {
+        let info: fs.FileInfo = fs.stat(path) catch fs.FileInfo { kind: 0 as u8, mode: 0 as u32, size: 0 as u64, mtime_ns: 0 - 1 }
+        if info.mtime_ns < 0 {
+            fss_report.report_clear(&(*ld).rep)
+            report_text(ld, 1, 1, fss_report.E_UNREADABLE, path.p as u64, path.n)
+            return false
+        }
+        var text: rt.Buf = rt.buf_new()
+        let got: usize = fs.read_file(path, &text) catch 0
+        load(ld, rt.buf_str(&text), sh)
+        rt.buf_free(&text)
+        return true
+    }
+}

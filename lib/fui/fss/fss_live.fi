@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+import std.rt
+import std.fs
+import fui.hotreload
+import fui.sheet
+import fui.fss.fss_load
+import fui.fss.fss_report
+
+export { Live, live_new, live_free, live_open, live_poll, live_generation, live_report, live_loader, live_capacity, SLACK_RULES }
+
+const SLACK_RULES: usize = 16
+const NEVER_KIND: u32 = 4294967294
+
+struct Live {
+    w: hotreload.Watch,
+    path: rt.Buf,
+    ld: fss_load.Loader,
+    next: sheet.Sheet,
+    first: usize,
+    cap: usize,
+    gen: u64,
+}
+
+fn live_new() -> Live {
+    return Live { w: hotreload.watch_new(), path: rt.buf_new(), ld: fss_load.loader_new(), next: sheet.sheet_new(), first: 0, cap: 0, gen: 0 as u64 }
+}
+
+fn live_free(l: *mut Live) {
+    unsafe {
+        hotreload.watch_free(&(*l).w)
+        rt.buf_free(&(*l).path)
+        fss_load.loader_free(&(*l).ld)
+    }
+}
+
+fn live_generation(l: *mut Live) -> u64 {
+    unsafe {
+        return (*l).gen
+    }
+}
+
+fn live_capacity(l: *mut Live) -> usize {
+    unsafe {
+        return (*l).cap
+    }
+}
+
+fn live_report(l: *mut Live) -> *mut fss_report.Report {
+    unsafe {
+        return fss_load.report_of(&(*l).ld)
+    }
+}
+
+fn live_loader(l: *mut Live) -> *mut fss_load.Loader {
+    unsafe {
+        return &(*l).ld
+    }
+}
+
+fn never_sel() -> sheet.Sel {
+    return sheet.sel_kind(NEVER_KIND)
+}
+
+fn parse_next(l: *mut Live) -> bool {
+    unsafe {
+        (*l).next = sheet.sheet_new()
+        return fss_load.load_file(&(*l).ld, rt.buf_str(&(*l).path), &(*l).next)
+    }
+}
+
+fn write_range(l: *mut Live, sh: *mut sheet.Sheet) {
+    unsafe {
+        var i: usize = 0
+        while i < (*l).cap {
+            let at: usize = (*l).first + i
+            if i < sheet.sheet_count(&(*l).next) {
+                *sheet.sheet_sel(sh, at) = *sheet.sheet_sel(&(*l).next, i)
+                *sheet.sheet_decl(sh, at) = *sheet.sheet_decl(&(*l).next, i)
+            } else {
+                *sheet.sheet_sel(sh, at) = never_sel()
+                *sheet.sheet_decl(sh, at) = sheet.decl_new()
+            }
+            i = i + 1
+        }
+        (*l).gen = (*l).gen + 1 as u64
+    }
+}
+
+fn live_open(l: *mut Live, path: str, sh: *mut sheet.Sheet) -> bool {
+    unsafe {
+        rt.buf_clear(&(*l).path)
+        rt.buf_push_bytes(&(*l).path, path.p as u64, path.n)
+        hotreload.watch_add(&(*l).w, path)
+        let readable: bool = parse_next(l)
+        (*l).first = sheet.sheet_count(sh)
+        var want: usize = sheet.sheet_count(&(*l).next) + SLACK_RULES
+        if (*l).first + want > sheet.RULE_MAX {
+            want = sheet.RULE_MAX - (*l).first
+        }
+        (*l).cap = want
+        var i: usize = 0
+        while i < want {
+            sheet.sheet_add(sh, never_sel(), sheet.decl_new())
+            i = i + 1
+        }
+        write_range(l, sh)
+        return readable && fss_report.report_total(live_report(l)) == 0
+    }
+}
+
+fn live_poll(l: *mut Live, sh: *mut sheet.Sheet, now_ms: i64) -> bool {
+    unsafe {
+        if hotreload.watch_poll(&(*l).w, now_ms) == 0 {
+            return false
+        }
+        if !parse_next(l) || fss_report.report_total(live_report(l)) != 0 {
+            return false
+        }
+        if sheet.sheet_count(&(*l).next) > (*l).cap {
+            fss_report.report_add(live_report(l), 1, 1, fss_report.E_RULE_LIMIT, 0 as u64, 0)
+            return false
+        }
+        write_range(l, sh)
+        return true
+    }
+}
