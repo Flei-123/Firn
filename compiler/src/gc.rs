@@ -1485,6 +1485,10 @@ pub(crate) fn source_needs_gc(toks: &[crate::lexer::Token]) -> bool {
     }) {
         return true;
     }
+    // A closure written as `|..| ..` may capture, and then its record is a GC object.
+    if source_has_lambda(toks) {
+        return true;
+    }
     // ROUND 70: `str` is GC managed. `__str_eq` and `__str_concat` live in
     // this runtime, so a program that works with `str` pulls it in — the
     // signal is read off the tokens, as conservatively as everything else
@@ -1499,6 +1503,32 @@ pub(crate) fn source_needs_gc(toks: &[crate::lexer::Token]) -> bool {
     toks.iter().any(|t| match &t.kind {
         TokKind::Ident(a) => a.starts_with("thread_") || a.starts_with("__thread"),
         _ => false,
+    })
+}
+
+/// A `|` or `||` that cannot be an infix operator: nothing that ends an operand stands before it.
+fn source_has_lambda(toks: &[crate::lexer::Token]) -> bool {
+    let fn_literal = toks.windows(3).any(|w| {
+        matches!(&w[1].kind, TokKind::KwFn)
+            && matches!(&w[2].kind, TokKind::LParen)
+            && matches!(&w[0].kind, TokKind::Assign | TokKind::KwReturn | TokKind::LParen | TokKind::Comma)
+    });
+    fn_literal || toks.windows(2).any(|w| {
+        matches!(&w[1].kind, TokKind::Pipe | TokKind::OrOr)
+            && !matches!(
+                &w[0].kind,
+                TokKind::Ident(_)
+                    | TokKind::Int(_)
+                    | TokKind::Float(..)
+                    | TokKind::Str(..)
+                    | TokKind::FStr(_)
+                    | TokKind::KwTrue
+                    | TokKind::KwFalse
+                    | TokKind::RParen
+                    | TokKind::RBracket
+                    | TokKind::RBrace
+                    | TokKind::Pipe
+            )
     })
 }
 

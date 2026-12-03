@@ -254,12 +254,14 @@ impl<'a> NoGcChecker<'a> {
             // Round 58: `gc fn(…)` allocates — inside `#[no_gc]` that has to
             // strike, and so has everything the body does.
             ExprKind::Lambda(d) => {
-                if d.heap {
+                let implicit = crate::fnval::closure_info(d.id).map_or(false, |i| i.implicit);
+                if d.heap || implicit {
                     let who = self.who.clone();
+                    let via = if implicit { "a capturing closure" } else { "'gc fn(…)'" };
                     self.report(
                         d.span,
                         format!(
-                            "'{who}' is #[no_gc], but allocates on the GC heap via 'gc fn(…)'"
+                            "'{who}' is #[no_gc], but allocates on the GC heap via {via}"
                         ),
                         "SPEC 3.5.4: no collection run may be triggered in a #[no_gc] \
                  call tree"

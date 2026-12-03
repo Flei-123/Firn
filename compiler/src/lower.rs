@@ -941,6 +941,9 @@ impl<'a> Lower<'a> {
             // in `.rodata`, exactly like that of a named function
             // (fnval.rs, round 58).
             ExprKind::Lambda(d) => {
+                if crate::fnval::closure_info(d.id).map_or(false, |i| i.implicit) {
+                    return crate::fnval::lower_closure_value(self, d, e.span);
+                }
                 let key = crate::fnval::record_of(&crate::fnval::closure_fn(d.id));
                 Some(self.push(FTy::Ptr, Op::FnRef { name: key }))
             }

@@ -155,6 +155,8 @@ pub(crate) struct ClosureInfo {
     pub(crate) size: u64,
     /// Struct index of the capture class, `usize::MAX` without captures.
     pub(crate) sidx: usize,
+    /// Capturing closure written without `gc`: plain `fn(..)` value, the record is allocated on the GC heap.
+    pub(crate) implicit: bool,
 }
 
 thread_local! {
@@ -325,24 +327,27 @@ pub(crate) fn check_lambda(ck: &mut Checker, d: &LambdaDecl) -> Type {
             );
             return Type::Error;
         }
-        remember(d.id, ClosureInfo { captures: caps, tid: 0, size: 0, sidx: usize::MAX });
+        remember(d.id, ClosureInfo { captures: caps, tid: 0, size: 0, sidx: usize::MAX, implicit: false });
         return fty;
     }
-    if !d.heap {
+    if !d.heap && !crate::gc::runtime_active() {
         let names: Vec<String> = caps.iter().map(|c| format!("'{}'", c.name)).collect();
         ck.dg.error_note(
             d.span,
             format!(
-                "this closure captures {} and therefore needs storage",
+                "this closure captures {} and needs the GC heap, which this build does not have",
                 names.join(", ")
             ),
-            "write 'gc fn(…)' — the record then lies in the GC heap and the result is an AllocError!fn(…)",
+            "capture nothing, or pass the state as an explicit `*mut Ctx` parameter (no GC under profile kernel / #[no_gc])",
         );
         return Type::Error;
     }
     let ctypes: Vec<Type> = caps.iter().map(|c| c.ty.clone()).collect();
     let (tid, size, sidx) = crate::gc::declare_capture_class(ck, &capture_class(d.id), &ctypes);
-    remember(d.id, ClosureInfo { captures: caps, tid, size, sidx });
+    remember(d.id, ClosureInfo { captures: caps, tid, size, sidx, implicit: !d.heap });
+    if !d.heap {
+        return fty;
+    }
     match crate::errors::union_type(ck, crate::gc::ERR_SET, &fty) {
         Some(t) => t,
         None => Type::Error,
@@ -512,6 +517,67 @@ pub(crate) fn captures_of_fn(name: &str) -> Option<Vec<Capture>> {
 
 // ------------------------------------------------------------------ Lowering
 
+/// A capturing closure written without `gc`: the value is the record pointer itself.
+/// Out of memory panics (there is no error union to report it in).
+pub(crate) fn lower_closure_value(
+    lo: &mut crate::lower::Lower,
+    d: &LambdaDecl,
+    span: Span,
+) -> Option<crate::fir::Val> {
+    use crate::fir::{CmpOp, FTy, Op, Term};
+    let info = match closure_info(d.id) {
+        Some(i) => i,
+        None => return lo.ice(span, "closure without registration"),
+    };
+    let tidv = lo.constant(FTy::U64, info.tid as i128);
+    let sizev = lo.constant(FTy::U64, info.size as i128);
+    let p = lo.push(
+        FTy::Ptr,
+        Op::Call { name: crate::gc::FN_ALLOC.to_string(), args: vec![tidv, sizev] },
+    );
+    let null = lo.constant(FTy::Ptr, 0);
+    let ok = lo.push(FTy::Bool, Op::Cmp { op: CmpOp::Ne, ty: FTy::Ptr, a: p, b: null });
+    let fail_bb = lo.new_block();
+    let fill_bb = lo.new_block();
+    lo.set_term(Term::BrCond { cond: ok, then_bb: fill_bb, else_bb: fail_bb });
+    lo.cur = fail_bb;
+    let zero = lo.constant(FTy::U64, 0);
+    let msg = format!("panic: out of memory for a closure record at {}:{}", lo.dg.file_name(span.file), span.line);
+    lo.push(FTy::U64, Op::CheckedIdx { idx: zero, len: 0, msg });
+    lo.set_term(Term::Br(fill_bb));
+    lo.cur = fill_bb;
+    fill_record(lo, p, d, &info, span)?;
+    Some(p)
+}
+
+fn fill_record(
+    lo: &mut crate::lower::Lower,
+    p: crate::fir::Val,
+    d: &LambdaDecl,
+    info: &ClosureInfo,
+    span: Span,
+) -> Option<()> {
+    use crate::fir::{FTy, Op};
+    let key = record_of(&closure_fn(d.id));
+    let rec = lo.push(FTy::Ptr, Op::FnRef { name: key });
+    let cp = lo.load(FTy::Ptr, rec);
+    lo.store(FTy::Ptr, p, cp);
+    for cap in &info.captures {
+        let slot = match lo.lookup(&cap.name) {
+            Some(s) => s,
+            None => return lo.ice(span, "captured value without a slot"),
+        };
+        let ft = match crate::lower::scalar_fty_pub(&cap.ty) {
+            Some(f) => f,
+            None => return lo.ice(span, "captured value with a non-scalar type"),
+        };
+        let v = lo.load(ft, slot);
+        let a = lo.field_addr_at(p, cap.off);
+        lo.store(ft, a, v);
+    }
+    Some(())
+}
+
 /// `// HOOK fnval` in `lower::write_into_inner` — `gc fn(…)`.
 ///
 /// The same shape as `gc C{ … }` (gc_lower.rs): allocate, on failure write
@@ -564,25 +630,7 @@ pub(crate) fn lower_closure(
     lo.store(FTy::U32, dest, zero);
     let va = lo.field_addr_at(dest, union.val_off);
     lo.store(FTy::Ptr, va, p);
-    // Word 0: the code address of the generated function.
-    let key = record_of(&closure_fn(d.id));
-    let rec = lo.push(FTy::Ptr, Op::FnRef { name: key });
-    let cp = lo.load(FTy::Ptr, rec);
-    lo.store(FTy::Ptr, p, cp);
-    // The captured values, in the order of the class fields.
-    for cap in &info.captures {
-        let slot = match lo.lookup(&cap.name) {
-            Some(s) => s,
-            None => return lo.ice(span, "captured value without a slot"),
-        };
-        let ft = match crate::lower::scalar_fty_pub(&cap.ty) {
-            Some(f) => f,
-            None => return lo.ice(span, "captured value with a non-scalar type"),
-        };
-        let v = lo.load(ft, slot);
-        let a = lo.field_addr_at(p, cap.off);
-        lo.store(ft, a, v);
-    }
+    fill_record(lo, p, d, &info, span)?;
     lo.set_term(Term::Br(join));
     lo.cur = join;
     Some(())

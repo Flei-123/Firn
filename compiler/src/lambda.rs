@@ -787,6 +787,72 @@ fn error_infer(cx: &mut Cx, sp: Span) {
     );
 }
 
+fn first_return_value(b: &Block) -> Option<&Expr> {
+    b.stmts.iter().find_map(|s| stmt_return_value(s))
+}
+
+fn stmt_return_value(s: &Stmt) -> Option<&Expr> {
+    match s {
+        Stmt::Return { value: Some(v), .. } => Some(v),
+        Stmt::If { then, els, .. } => {
+            first_return_value(then).or_else(|| els.as_deref().and_then(stmt_return_value))
+        }
+        Stmt::While { body, .. } | Stmt::For { body, .. } => first_return_value(body),
+        Stmt::Block(b) => first_return_value(b),
+        _ => None,
+    }
+}
+
+fn is_void_call(cx: &Cx, e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Call(n, _, _) if cx.sigs.contains_key(n) && !cx.rets.contains_key(n))
+}
+
+fn body_result_ty(cx: &mut Cx, d: &LambdaDecl, marker: &str) -> Option<Option<TypeExpr>> {
+    let scope: HashMap<String, Option<TypeExpr>> =
+        d.params.iter().map(|p| (p.name.clone(), Some(p.ty.clone()))).collect();
+    cx.scopes.push(scope);
+    let found = if marker == RET_EXPR {
+        match d.body.stmts.first() {
+            Some(Stmt::Expr(ex)) if is_void_call(cx, ex) => Some(None),
+            Some(Stmt::Expr(ex)) => {
+                let (strong, weak) = val_ty(cx, ex);
+                strong.or(weak).map(Some)
+            }
+            _ => None,
+        }
+    } else {
+        match first_return_value(&d.body) {
+            None => Some(None),
+            Some(v) => {
+                let (strong, weak) = val_ty(cx, v);
+                strong.or(weak).map(Some)
+            }
+        }
+    };
+    cx.scopes.pop();
+    found
+}
+
+/// No expected `fn(..)` type: with every parameter typed, the result type comes from the body.
+fn infer_from_body(cx: &mut Cx, d: &mut LambdaDecl, sp: Span) {
+    let untyped = d.params.iter().any(|p| matches!(&p.ty, TypeExpr::Named(n, _) if n == INFER));
+    let marker = match is_marker_ret(&d.ret) {
+        Some(m) if !untyped => m,
+        _ => return error_infer(cx, sp),
+    };
+    let ret = match body_result_ty(cx, d, marker) {
+        Some(r) => r,
+        None => return error_infer(cx, sp),
+    };
+    d.ret = ret.clone();
+    if marker == RET_EXPR && ret.is_some() {
+        if let Some(Stmt::Expr(ex)) = d.body.stmts.pop() {
+            let esp = ex.span;
+            d.body.stmts.push(Stmt::Return { value: Some(ex), span: esp });
+        }
+    }
+}
+
 fn resolve(cx: &mut Cx, d: &mut LambdaDecl, t: Option<&TypeExpr>, sp: Span) {
     // `E!fn(..)` (the result of `gc |..| ..`): the payload is the function type
     let payload: Option<TypeExpr> = match t {
@@ -826,7 +892,7 @@ fn resolve(cx: &mut Cx, d: &mut LambdaDecl, t: Option<&TypeExpr>, sp: Span) {
                     }
                 }
             }
-            _ => error_infer(cx, sp),
+            _ => infer_from_body(cx, d, sp),
         }
     }
     // the body: its own `return` is checked against the lambda result
