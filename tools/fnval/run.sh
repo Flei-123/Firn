@@ -152,7 +152,7 @@ check_stage() {                # $1 = label, $2 = compiler, $3 = mode
     fi
 
     # 4. a closure without captures allocates nothing
-    if grep -q '__gc_alloc_raw' "$W/asm.s"; then
+    if body "$W/asm.s" main | grep -q '__gc_alloc'; then
         report "$who: a closure without captures pulls the collector in"
     fi
 }
