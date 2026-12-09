@@ -9,8 +9,11 @@ pub fn set(v: bool) {
     MODE.with(|c| c.set(Some(v)));
 }
 
+// Kernel builds keep the system `as`: the integrated encoder covers user-mode
+// code only (no lgdt/wrmsr/xsave64/invlpg/stac and friends yet).
 fn default_on() -> bool {
     target::active() == target::Target::X86_64
+        && !crate::prof::is_kernel()
         && !target::windows()
         && !target::macos()
         && std::env::var_os("FIRN_USE_AS").is_none()

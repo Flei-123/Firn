@@ -301,10 +301,13 @@ pub fn needed_method_modules<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<
     if DISABLED.load(Ordering::Relaxed) {
         return Vec::new();
     }
+    let sources: Vec<&str> = sources.collect();
+    // A kernel build is one freestanding unit: its modules need not repeat
+    // `profile kernel`, so one marked source keeps std out of the whole build.
+    if sources.iter().any(|s| s.contains(KERNEL_MARK)) {
+        return Vec::new();
+    }
     for src in sources {
-        if src.contains(KERNEL_MARK) {
-            continue;
-        }
         let aliased = crate::csalias::expand(src);
         let bytes = aliased.as_deref().unwrap_or(src).as_bytes();
         mark_method_calls(bytes, &mut wanted);
@@ -357,6 +360,7 @@ mod tests {
         assert_eq!(needed_method_modules(["fn f() { let a = x.sqrt() + s.trim() }"].into_iter()), vec!["nummethods", "strmethods"]);
         assert!(needed_method_modules(["fn f() { let a = sqrt(x) }"].into_iter()).is_empty());
         assert!(needed_method_modules(["profile kernel\nfn f() { x.sqrt() }"].into_iter()).is_empty());
+        assert!(needed_method_modules(["profile kernel\nimport m", "fn f() { a.min(b) }"].into_iter()).is_empty());
     }
 
     #[test]
