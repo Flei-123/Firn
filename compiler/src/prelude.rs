@@ -321,6 +321,7 @@ pub fn needed_method_modules<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<
 }
 
 fn mark_method_calls(b: &[u8], wanted: &mut [bool]) {
+    let aliases = crate::import_alias::import_aliases(b);
     let mut i = 0;
     while i < b.len() {
         if b[i] != b'.' {
@@ -332,7 +333,7 @@ fn mark_method_calls(b: &[u8], wanted: &mut [bool]) {
         while end < b.len() && is_ident_byte(b[end]) {
             end += 1;
         }
-        if end > start && b.get(end) == Some(&b'(') {
+        if end > start && b.get(end) == Some(&b'(') && !crate::import_alias::receiver_is_import(b, i, &aliases) {
             let name = &b[start..end];
             let lambda_arg = b[end + 1..].iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'|');
             for (k, (module, names)) in METHOD_MODULES.iter().enumerate() {
@@ -361,6 +362,7 @@ mod tests {
         assert!(needed_method_modules(["fn f() { let a = sqrt(x) }"].into_iter()).is_empty());
         assert!(needed_method_modules(["profile kernel\nfn f() { x.sqrt() }"].into_iter()).is_empty());
         assert!(needed_method_modules(["profile kernel\nimport m", "fn f() { a.min(b) }"].into_iter()).is_empty());
+        assert!(needed_method_modules(["import libc.proc\nfn f() { proc.split(a) }"].into_iter()).is_empty());
     }
 
     #[test]

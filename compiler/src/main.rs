@@ -145,6 +145,7 @@ mod fmtstr;
 mod csalias;
 mod csalias_statics;
 mod csalias_table;
+mod import_alias;
 mod method_modules;
 mod parse_checked;
 mod std_modules;

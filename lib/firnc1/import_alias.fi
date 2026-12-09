@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MPL-2.0
+// Names an `import` binds in one source, for the text scanners that run
+// before parsing (implicit method modules, prelude.fi). Mirrors
+// compiler/src/import_alias.rs.
+//
+// `proc.split(..)` with `import libc.proc` is a call into a module, not a
+// string method. Counting it pulled std.strmethods -> std.pystr -> std.io
+// into programs that own a module `io` of their own (r1395: Osum libc.io),
+// and module names are program-wide, so the two `io` collided.
+export { Aliases, ia_collect, ia_free, ia_receiver_is_import }
+import rt
+import vec
+
+struct Aliases {
+    starts: Vec[usize],
+    ends: Vec[usize],
+}
+
+fn at(src: u64, i: usize) -> u8 {
+    unsafe { return *((src +% i as u64) as *mut u8) }
+}
+
+fn is_ident_byte(c: u8) -> bool {
+    return c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn skip_blank(src: u64, n: usize, i0: usize) -> usize {
+    var i: usize = i0
+    while i < n && (at(src, i) == 32 || at(src, i) == 9) { i = i + 1 }
+    return i
+}
+
+fn ident_end(src: u64, n: usize, i0: usize) -> usize {
+    var i: usize = i0
+    while i < n && is_ident_byte(at(src, i)) { i = i + 1 }
+    return i
+}
+
+fn starts_with_word(src: u64, n: usize, i: usize, word: str) -> bool {
+    if i + word.n + 1 > n { return false }
+    unsafe {
+        if !rt.mem_eq(src +% i as u64, word.p as u64, word.n) { return false }
+    }
+    return at(src, i + word.n) == 32
+}
+
+// One `import` line at `i0`: `import a.b` binds b, `import a.b as c` binds c.
+fn collect_line(a: *mut Aliases, src: u64, n: usize, i0: usize) {
+    var i: usize = skip_blank(src, n, i0)
+    if !starts_with_word(src, n, i, "import") { return }
+    i = i + 7
+    var s: usize = 0
+    var e: usize = 0
+    while true {
+        let ws: usize = skip_blank(src, n, i)
+        let we: usize = ident_end(src, n, ws)
+        if we == ws { break }
+        s = ws
+        e = we
+        i = we
+        if i >= n || at(src, i) != 46 { break }
+        i = i + 1
+    }
+    i = skip_blank(src, n, i)
+    if starts_with_word(src, n, i, "as") {
+        s = skip_blank(src, n, i + 3)
+        e = ident_end(src, n, s)
+    }
+    if e > s {
+        vec_push[usize](&(*a).starts, s)
+        vec_push[usize](&(*a).ends, e)
+    }
+}
+
+fn ia_collect(src: u64, n: usize) -> Aliases {
+    var a: Aliases = Aliases { starts: vec_new[usize](), ends: vec_new[usize]() }
+    var i: usize = 0
+    while i < n {
+        collect_line(&a, src, n, i)
+        while i < n && at(src, i) != 10 { i = i + 1 }
+        i = i + 1
+    }
+    return a
+}
+
+fn ia_free(a: *mut Aliases) {
+    vec_free[usize](&(*a).starts)
+    vec_free[usize](&(*a).ends)
+}
+
+// Is the identifier right before the `.` at `dot` an imported module (and
+// not itself a field of something, like `x.proc`)?
+fn ia_receiver_is_import(a: *mut Aliases, src: u64, dot: usize) -> bool {
+    var s: usize = dot
+    while s > 0 && is_ident_byte(at(src, s - 1)) { s = s - 1 }
+    if s == dot { return false }
+    if s > 0 && at(src, s - 1) == 46 { return false }
+    var k: usize = 0
+    while k < vec_len[usize](&(*a).starts) {
+        let as0: usize = vec_at[usize](&(*a).starts, k)
+        let ae: usize = vec_at[usize](&(*a).ends, k)
+        if ae - as0 == dot - s {
+            unsafe {
+                if rt.mem_eq(src +% as0 as u64, src +% s as u64, dot - s) { return true }
+            }
+        }
+        k = k + 1
+    }
+    return false
+}
