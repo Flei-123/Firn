@@ -42,6 +42,7 @@ ICONS = [
     ("undo", "Arrow Undo"), ("redo", "Arrow Redo"), ("refresh", "Arrow Clockwise"), ("wallpaper", "Wallpaper"),
     ("color", "Color"), ("eye_off", "Eye Off"), ("font", "Text Font"), ("emoji", "Emoji"), ("play_circle", "Play Circle"),
     ("cursor", "Cursor Click"), ("apps_list", "Apps List"),
+    ("lan", "Network Adapter"), ("mic_off", "Mic Off"), ("battery_saver", "Battery Saver"),
 ]
 
 CORE = ("back", "list", "chevron_up", "chevron_down", "checkmark")

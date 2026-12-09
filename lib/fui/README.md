@@ -11,9 +11,10 @@ on a separate path.
   `find`, `name_of`. Rare glyphs need `ds_icons_full.install()`.
 - `ds_symbol.fi` — status symbols with state on top of ds_icons:
   `draw(z, kind, level, flags, x, y, size, ink, dim, warn)` for `WIFI`
-  (0..4 bars, unlit arcs in `dim`), `BATTERY` (percent, `CHARGING`),
-  `VOLUME` (percent, `MUTED`), `MIC` (`MUTED` dims); `WARN` adds a badge.
-  Every state is one regular 24x24 glyph: same stroke, same optical centre.
+  (0..4 bars, unlit arcs in `dim`), `BATTERY` (percent, `CHARGING`, `SAVER`),
+  `VOLUME` (percent, `MUTED`), `MIC` (`MUTED` = mic_off), `LAN`; `WARN` adds
+  a badge. Every state is one regular Fluent glyph: same stroke, same optical
+  centre (`lan` exists only on the 16 grid and scales like the others).
 - Gate: `tools/fui/ds_symbol_main.fi` (mapping, pixel identity with the SVG
   reference, centre spread at box 16/24/32, dimmed Wi-Fi rest; writes
   light/dark sheets when given a directory). Counter-probe: shifting the
