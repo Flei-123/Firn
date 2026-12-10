@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use crate::ast::{Block, Expr, ExprKind, Program, Stmt, TypeExpr};
 use crate::config;
 use crate::diag::{Diag, Diags, Span};
+use crate::module_names::{self, STD_IO_ALIAS};
 use crate::package;
 use crate::package_world::{self, World};
 use crate::lexer::{self, TokKind};
@@ -39,6 +40,9 @@ pub struct SourceFile {
     pub id: u32,
     pub path: PathBuf,
     pub src: String,
+    /// Dotted path of every import of this file -> the file the search
+    /// loaded for it (module identity, see `module_names.rs`).
+    pub imports: Vec<(String, PathBuf)>,
 }
 
 /// Builds `<base>/<part1>/<part2>....<suffix>` — the path that an
@@ -260,6 +264,7 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
         // both ways are the same one.
         let own = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         let extras = extra_search_paths();
+        let mut resolved: Vec<(String, PathBuf)> = Vec::new();
         for (parts, ispan) in scan_imports(&src, id) {
             let mut p = module_path(&own, &parts);
             if !crate::cachemanifest::exists(&p) {
@@ -322,9 +327,10 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
                     }
                 }
             }
+            resolved.push((parts.join("."), p.clone()));
             queue.push(Waiting { path: p, span: ispan });
         }
-        out.push(SourceFile { id, path, src });
+        out.push(SourceFile { id, path, src, imports: resolved });
     }
     if tostr_checked {
         break;
@@ -432,6 +438,7 @@ fn nogc_runtime(files: &[SourceFile]) -> Option<SourceFile> {
         id: files.len() as u32,
         path: PathBuf::from(crate::gcfree::RUNTIME_PATH),
         src: crate::gcfree::runtime_source(!has_allocerror, threads),
+        imports: Vec::new(),
     })
 }
 
@@ -471,6 +478,7 @@ pub(crate) fn gc_runtime(files: &[SourceFile]) -> Option<SourceFile> {
             !has_thread_work,
             needs_collections,
         ),
+        imports: Vec::new(),
     })
 }
 
@@ -580,6 +588,16 @@ pub fn symbol(interner_name: &str, abi_version: Option<u32>) -> String {
     }
 }
 
+/// Import aliases as the renamer sees them: the file's own imports plus the
+/// reserved alias generated code uses for `std.io`.
+fn renamer_aliases(imports: &HashMap<String, String>, std_io: Option<&str>) -> HashMap<String, String> {
+    let mut map = imports.clone();
+    if let Some(name) = std_io {
+        map.insert(STD_IO_ALIAS.to_string(), name.to_string());
+    }
+    map
+}
+
 fn mangle(module: &str, name: &str) -> String {
     if module.is_empty() {
         name.to_string()
@@ -653,6 +671,25 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
         .map(|p| p.profile.as_ref().map(|(n, _)| n == "kernel").unwrap_or(false))
         .collect();
 
+    // MODULE IDENTITY (module_names.rs): a unique internal name per file and
+    // every import resolved to the file it loaded, not to a stem.
+    let stems: Vec<String> = files.iter().map(module_name).collect();
+    let library_dirs: Vec<PathBuf> = extra_search_paths().iter().map(|d| module_names::canonical(d)).collect();
+    let library: Vec<bool> = files
+        .iter()
+        .map(|f| {
+            let file = module_names::canonical(&f.path);
+            library_dirs.iter().any(|d| file.starts_with(d))
+        })
+        .collect();
+    let names = module_names::unique_names(files, &stems, &library);
+    let import_lists: Vec<Vec<(String, String)>> = progs
+        .iter()
+        .map(|p| p.imports.iter().map(|i| (i.alias.clone(), i.path.join("."))).collect())
+        .collect();
+    let import_map = module_names::import_names(files, &names, &import_lists);
+    let std_io = module_names::std_io_name(files, &names, &stems, &library);
+
     // Which module offers what?
     let mut infos: Vec<ModuleInfo> = Vec::new();
     for (f, p) in files.iter().zip(progs.iter()) {
@@ -683,8 +720,8 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
             // declares `profile kernel` itself. The check sits here because
             // only here are the inclusions of EVERY file known with their
             // position.
-            let target = imp.path.last().cloned().unwrap_or_default();
-            let at = files.iter().position(|g| module_name(g) == target);
+            let target = import_map[infos.len()].get(&imp.alias).cloned().unwrap_or_default();
+            let at = names.iter().position(|n| *n == target);
             let module_is_kernel = at.map(|i| declares_kernel[i]).unwrap_or(false);
             // r736: imports INSIDE a std module (std.io -> rt/str/num/textfmt) are not
             // reported again: the importing user line already got its one error.
@@ -701,7 +738,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
             }
         }
         infos.push(ModuleInfo {
-            name: module_name(f),
+            name: names[infos.len()].clone(),
             items,
             consts,
             exports: p.exports.iter().map(|(n, _)| n.clone()).collect(),
@@ -713,14 +750,11 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
     // by its program-wide name; here the module and its export list are
     // checked like for every other `m.item`.
     for u in crate::sema_generic::qual_uses() {
-        let target = files
+        let at = files
             .iter()
             .position(|f| f.id == u.file)
-            .and_then(|i| progs[i].imports.iter().find(|im| im.alias == u.alias))
-            .and_then(|im| im.path.last().cloned());
-        let at = target
-            .as_ref()
-            .and_then(|t| files.iter().position(|g| module_name(g) == *t));
+            .and_then(|i| import_map[i].get(&u.alias))
+            .and_then(|t| names.iter().position(|n| n == t));
         let Some(at) = at else {
             dg.error(u.span, format!("module '{}' is not imported", u.alias));
             continue;
@@ -770,12 +804,8 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
             .collect(),
         imports: progs
             .iter()
-            .map(|p| {
-                p.imports
-                    .iter()
-                    .map(|i| (i.alias.clone(), i.path.last().cloned().unwrap_or_default()))
-                    .collect()
-            })
+            .enumerate()
+            .map(|(i, _)| import_map[i].clone())
             .collect(),
         done: RefCell::new(HashMap::default()),
         visiting: RefCell::new(HashSet::default()),
@@ -785,11 +815,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
         let mut r = Renamer {
             me: idx,
             infos: &infos,
-            alias: p
-                .imports
-                .iter()
-                .map(|i| (i.alias.clone(), i.path.last().cloned().unwrap_or_default()))
-                .collect(),
+            alias: renamer_aliases(&import_map[idx], std_io.as_deref()),
             dg,
             locals: Vec::new(),
             acx: &acx,
@@ -952,6 +978,11 @@ impl<'a, 'b> Renamer<'a, 'b> {
             // qualified access module.item
             let target = match self.alias.get(m) {
                 Some(t) => t.clone(),
+                None if m == STD_IO_ALIAS => {
+                    // Generated code needs std.io, but the program never loaded it.
+                    self.dg.error(span, "module 'io' is not imported".to_string());
+                    return None;
+                }
                 None => return None,
             };
             let info = match self.infos.iter().find(|i| i.name == target) {

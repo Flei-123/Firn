@@ -6,12 +6,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static DISABLED: AtomicBool = AtomicBool::new(false);
 
 const KERNEL_MARK: &str = "profile kernel";
+const STD_IO_IMPORT: &str = "std.io as __std_io";
 const MODULE_NAMES: [(&str, &str); 3] = [("parse", "std.parse"), ("format", "std.format"), ("chars", "std.chars")];
 const WRAPPERS: [(&str, &str); 3] = [
-    ("println", "fn println(s: str) { io.print_line(s) }"),
-    ("print", "fn print(s: str) { io.print(s) }"),
-    ("readln", "fn readln() -> str { return io.read_line() }"),
+    ("println", "fn println(s: str) { __std_io.print_line(s) }"),
+    ("print", "fn print(s: str) { __std_io.print(s) }"),
+    ("readln", "fn readln() -> str { return __std_io.read_line() }"),
 ];
+
+/// Names of the calls the compiler may answer with a generated wrapper.
+pub(crate) const WRAPPER_CALLS: [&str; 4] = ["println", "print", "readln", "format"];
 
 pub(crate) fn is_disabled() -> bool {
     DISABLED.load(Ordering::Relaxed)
@@ -246,8 +250,10 @@ pub fn expand(src: &str) -> Option<String> {
             wrappers.push(text);
         }
     }
-    if !wrappers.is_empty() && !has("io") {
-        imports.push("std.io");
+    // Generated code reaches std.io through a reserved alias, so a user
+    // module named `io` (`import libc.io`) can never be hit by accident.
+    if !wrappers.is_empty() {
+        imports.push(STD_IO_IMPORT);
     }
     if imports.is_empty() && wrappers.is_empty() {
         return None;
@@ -385,7 +391,7 @@ mod tests {
     #[test]
     fn print_wrappers() {
         let a = added("fn main() -> i32 { println(\"x\")\n return 0 }");
-        assert!(a.contains("import std.io; ") && a.contains("fn println(s: str)"));
+        assert!(a.contains("import std.io as __std_io; ") && a.contains("fn println(s: str)"));
         assert_eq!(added("fn println(s: str) {}\nfn main() -> i32 { println(\"x\")\n return 0 }"), "");
         assert_eq!(added("import std.io\nfn main() -> i32 { io.print(\"x\")\n return 0 }"), "");
     }

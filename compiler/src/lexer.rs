@@ -890,7 +890,8 @@ pub fn lex(src: &str, dg: &mut Diags) -> Vec<Token> {
 }
 
 /// Like `lex`, but for a particular source file of the map (module system).
-pub fn lex_file(src: &str, file: u32, dg: &mut Diags) -> Vec<Token> {
+pub fn lex_file(user_src: &str, file: u32, dg: &mut Diags) -> Vec<Token> {
+    let src = user_src;
     let expanded = match crate::derive::expand(src) {
         Ok(text) => text,
         Err(f) => {
@@ -907,7 +908,9 @@ pub fn lex_file(src: &str, file: u32, dg: &mut Diags) -> Vec<Token> {
     let src = with_prelude.as_deref().unwrap_or(src);
     let with_std_imports = crate::stdimport::expand(src);
     let src = with_std_imports.as_deref().unwrap_or(src);
-    tokenize(src, file, dg)
+    let mut tokens = tokenize(src, file, dg);
+    crate::generated_span::remap(&mut tokens, user_src);
+    tokens
 }
 
 pub fn lex_fragment(src: &str, file: u32, dg: &mut Diags) -> Vec<Token> {

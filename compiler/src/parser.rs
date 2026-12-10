@@ -3061,9 +3061,9 @@ impl<'a> Parser<'a> {
     /// The text segments cannot be addressed flatly (a bare array literal has
     /// no derivable type at this place) — they are hoisted as hidden
     /// `let _fseg<N>: [u8; N]` in front of the surrounding statement (`block`
-    /// empties `self.hoist`). Whoever writes `f"..."` needs `import std.io` —
-    /// otherwise the resolution reports `io` as not included, exactly as with
-    /// a hand written `io.`.
+    /// empties `self.hoist`). The calls go through the reserved alias
+    /// `__std_io` (`module_names.rs`), so a user module named `io` cannot
+    /// capture them; the program still has to load `std.io`.
     fn interpolation(&mut self, sp: Span, raw: &str) -> Expr {
         if self.interp_depth > 0 {
             self.dg.error(
@@ -3073,7 +3073,7 @@ impl<'a> Parser<'a> {
             return self.broken_expr(sp);
         }
         let chars: Vec<char> = raw.chars().collect();
-        let mut chain = self.mk(sp, ExprKind::Call("io.fmt_new".to_string(), Vec::new(), sp));
+        let mut chain = self.mk(sp, ExprKind::Call(crate::module_names::std_io_call("fmt_new"), Vec::new(), sp));
         let mut i: usize = 0;
         let mut text_of: usize = 0;
         let mut broken = false;
@@ -3237,7 +3237,7 @@ impl<'a> Parser<'a> {
         let len = self.mk(sp, ExprKind::Int(n as i128));
         self.mk(
             sp,
-            ExprKind::Call("io.fmt_text".to_string(), vec![chain, ptr, len], sp),
+            ExprKind::Call(crate::module_names::std_io_call("fmt_text"), vec![chain, ptr, len], sp),
         )
     }
 
@@ -3289,7 +3289,7 @@ impl<'a> Parser<'a> {
             Some(e) => match spec {
                 None => self.mk(
                     sp,
-                    ExprKind::Call("io.fmt_value".to_string(), vec![chain, e], sp),
+                    ExprKind::Call(crate::module_names::std_io_call("fmt_value"), vec![chain, e], sp),
                 ),
                 Some(v) => {
                     let mut lit = self.mk(sp, ExprKind::Int(v as i128));
@@ -3308,11 +3308,11 @@ impl<'a> Parser<'a> {
                                 None => args.push(self.mk(sp, ExprKind::Int(none))),
                             }
                         }
-                        lit = self.mk(sp, ExprKind::Call("io.spec_dyn".to_string(), args, sp));
+                        lit = self.mk(sp, ExprKind::Call(crate::module_names::std_io_call("spec_dyn"), args, sp));
                     }
                     self.mk(
                         sp,
-                        ExprKind::Call("io.fmt_spec".to_string(), vec![chain, e, lit], sp),
+                        ExprKind::Call(crate::module_names::std_io_call("fmt_spec"), vec![chain, e, lit], sp),
                     )
                 }
             },

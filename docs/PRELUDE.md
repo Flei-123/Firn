@@ -13,9 +13,9 @@ per file right after `derive` and before the lexer.
 | `int.parse(s)`, `i64.parse(s)`, `f64.try_parse(s, &x)` (any of `int long uint ulong float double i32 i64 u32 u64 f32 f64 bool` before `.parse(`, `.parse_checked(`, `.try_parse(`) | `import std.parse` |
 | `format.format2(..)` | `import std.format` |
 | `chars.count(s)` | `import std.chars` |
-| `format("{0} and {1}", x, y)` | `import std.format`, `import std.io`, each argument after the template goes through a file-local generic `__fmt_show[T]` (f-string formatting, so numbers, `bool`, `str` work directly) and the call becomes `format.format2(..)`; up to 8 arguments |
-| `println(s)` / `print(s)` | `import std.io` and a file-local `fn println(s: str)` / `fn print(s: str)` |
-| `readln()` | `import std.io` and a file-local `fn readln() -> str` (`io.read_line()`: one line without the line break, empty at end of input) |
+| `format("{0} and {1}", x, y)` | `import std.format`, `import std.io as __std_io`, each argument after the template goes through a file-local generic `__fmt_show[T]` (f-string formatting, so numbers, `bool`, `str` work directly) and the call becomes `format.format2(..)`; up to 8 arguments |
+| `println(s)` / `print(s)` | `import std.io as __std_io` and a file-local `fn println(s: str)` / `fn print(s: str)` |
+| `readln()` | `import std.io as __std_io` and a file-local `fn readln() -> str` (`__std_io.read_line()`: one line without the line break, empty at end of input) |
 
 ## Option
 
@@ -184,6 +184,17 @@ The same rules as for the other aliases: a file that declares or otherwise uses 
 
 Not mapped, because no matching Firn function exists with the same argument order: `string.Join`,
 `string.IsNullOrEmpty`, `Convert.ToString`.
+
+## Module identity and generated code (r1395b)
+
+Generated code (wrappers above, `f"..."`) reaches `std.io` through the reserved alias `__std_io`,
+which always means the loaded `std/io.fi` and can never be captured by a user module named `io`.
+Every loaded file has a unique internal name: its stem, or `<directory>_<stem>` when another file holds
+the stem (std modules claim theirs first), so `libc/io.fi` and `std/io.fi` mangle to `libc_io__write` and
+`io__write`. Imports resolve to the file they loaded (`compiler/src/module_names.rs`,
+`lib/firnc1/modnames.fi` + `ml_assign_names` in `bin/firnc1.fi`). Errors inside prelude wrappers are reported
+on the first `print(`/`println(`/`readln(`/`format(` call of the file (`compiler/src/generated_span.rs`,
+firnc0 only). Tests: `tests/6970_*.fi`, `tests/6971_*.fi`, `tests/6972_*.fi`, `tests/modules/shadow/`.
 
 ## Tests
 

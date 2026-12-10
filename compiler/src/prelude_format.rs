@@ -2,7 +2,7 @@
 use crate::prelude::{skip_block, skip_line, skip_quoted};
 
 pub const MAX_ARGS: usize = 8;
-pub const SHOW_WRAPPER: &str = "fn __fmt_show[T](x: T) -> str { return io.fmt_string(f\"{x}\") }";
+pub const SHOW_WRAPPER: &str = "fn __fmt_show[T](x: T) -> str { return __std_io.fmt_string(f\"{x}\") }";
 const CALLEE: &str = "format";
 
 pub(crate) struct Call {

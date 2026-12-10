@@ -50,6 +50,7 @@ import gcfree
 import nogctext
 import prelude
 import csalias
+import modnames
 
 // ---------------------------------------------------------- module system
 //
@@ -247,6 +248,16 @@ struct ModuleList {
     // `profile kernel` itself before a kernel may use it. `compiler/src/
     // modules.rs` reads the same thing off the parsed import path.
     from_std: Vec[u32],
+    // r1395b: the internal module name of every file (`alias` unless two
+    // files share a stem, see `ml_assign_names`); 4294967295 = not yet set.
+    uname: Vec[u32],
+    // r1395b: what each `import` resolved to: file `imp_from` reaches the
+    // file `imp_target` under the alias `imp_alias`.
+    imp_from: Vec[u32],
+    imp_alias: Vec[u32],
+    imp_target: Vec[u32],
+    // The file whose imports `imports_collect` reads right now.
+    cur: usize,
 }
 
 fn ml_new() -> ModuleList {
@@ -254,6 +265,8 @@ fn ml_new() -> ModuleList {
         text: rt.buf_new(),
         off: vec_new[u32](), len: vec_new[u32](), alias: vec_new[u32](),
         from_std: vec_new[u32](),
+        uname: vec_new[u32](), imp_from: vec_new[u32](), imp_alias: vec_new[u32](),
+        imp_target: vec_new[u32](), cur: 0,
     }
 }
 
@@ -263,6 +276,10 @@ fn ml_free(m: *mut ModuleList) {
     vec_free[u32](&(*m).len)
     vec_free[u32](&(*m).alias)
     vec_free[u32](&(*m).from_std)
+    vec_free[u32](&(*m).uname)
+    vec_free[u32](&(*m).imp_from)
+    vec_free[u32](&(*m).imp_alias)
+    vec_free[u32](&(*m).imp_target)
 }
 
 fn ml_count(m: *mut ModuleList) -> usize { return vec_len[u32](&(*m).off) }
@@ -274,17 +291,18 @@ fn ml_ptr(m: *mut ModuleList, i: usize) -> u64 {
     return rt.buf_ptr(&(*m).text) + vec_at[u32](&(*m).off, i) as u64
 }
 
-fn ml_knows(m: *mut ModuleList, p: u64, n: usize) -> bool {
+// The index of the entry spelled exactly `p`, or -1.
+fn ml_index_of(m: *mut ModuleList, p: u64, n: usize) -> i64 {
     var i: usize = 0
     while i < ml_count(m) {
         if ml_length(m, i) == n {
             if rt.mem_eq(ml_ptr(m, i), p, n) {
-                return true
+                return i as i64
             }
         }
         i = i + 1
     }
-    return false
+    return 0 - 1
 }
 
 // The octets of the file at the absolute path `p` (no NUL needed).
@@ -304,7 +322,7 @@ fn read_abs(p: *mut rt.Buf, out: *mut rt.Buf) -> bool {
 // twice, `symbol already defined` at the assembler. A module that is already
 // known under the same MODULE NAME with the very same octets is the same
 // module. (Two different files of one name stay a name clash, below.)
-fn ml_twin(ml: *mut ModuleList, cwd: *mut rt.Buf, new: u64, nn: usize) -> bool {
+fn ml_twin(ml: *mut ModuleList, cwd: *mut rt.Buf, new: u64, nn: usize) -> i64 {
     var xa: rt.Buf = rt.buf_new()
     var xb: rt.Buf = rt.buf_new()
     var an: rt.Buf = rt.buf_new()
@@ -314,6 +332,7 @@ fn ml_twin(ml: *mut ModuleList, cwd: *mut rt.Buf, new: u64, nn: usize) -> bool {
     package.absolute(&xa, new, nn, rt.buf_ptr(cwd), rt.buf_len(cwd))
     package.module_name(&an, rt.buf_ptr(&xa), rt.buf_len(&xa))
     var twin: bool = false
+    var twin_at: i64 = 0 - 1
     var have_a: bool = false
     var i: usize = 0
     while i < ml_count(ml) && !twin {
@@ -329,6 +348,7 @@ fn ml_twin(ml: *mut ModuleList, cwd: *mut rt.Buf, new: u64, nn: usize) -> bool {
                 if have_a && read_abs(&xb, &tb) && rt.buf_len(&ta) == rt.buf_len(&tb) {
                     if rt.mem_eq(rt.buf_ptr(&ta), rt.buf_ptr(&tb), rt.buf_len(&ta)) {
                         twin = true
+                        twin_at = i as i64
                     }
                 }
             }
@@ -341,13 +361,14 @@ fn ml_twin(ml: *mut ModuleList, cwd: *mut rt.Buf, new: u64, nn: usize) -> bool {
     rt.buf_free(&bn)
     rt.buf_free(&ta)
     rt.buf_free(&tb)
-    return twin
+    return twin_at
 }
 
 fn ml_add(m: *mut ModuleList, p: u64, n: usize, alias: u32, from_std: bool) {
     vec_push[u32](&(*m).off, rt.buf_len(&(*m).text) as u32)
     vec_push[u32](&(*m).len, n as u32)
     vec_push[u32](&(*m).alias, alias)
+    vec_push[u32](&(*m).uname, 4294967295)
     var f: u32 = 0
     if from_std {
         f = 1
@@ -355,6 +376,99 @@ fn ml_add(m: *mut ModuleList, p: u64, n: usize, alias: u32, from_std: bool) {
     vec_push[u32](&(*m).from_std, f)
     rt.buf_push_bytes(&(*m).text, p, n)
     rt.buf_push(&(*m).text, 0 as u8)
+}
+
+// r1395b: record that the file `ml.cur` reaches file `target` under the
+// alias of the import whose path ends just before token `at` (`as c` renames).
+fn ml_note_import(l: *mut lexer.Lexer, ml: *mut ModuleList, at: usize, last: u32, target: i64) {
+    var chosen: u32 = last
+    if at + 1 < lexer.lex_count(l) && lexer.lex_kind(l, at) == 14 && lexer.lex_kind(l, at + 1) == 1 {
+        chosen = lexer.lex_nr(l, at + 1)
+    }
+    vec_push[u32](&(*ml).imp_from, (*ml).cur as u32)
+    vec_push[u32](&(*ml).imp_alias, chosen)
+    vec_push[u32](&(*ml).imp_target, target as u32)
+}
+
+fn ml_uname(m: *mut ModuleList, i: usize) -> u32 {
+    let u: u32 = vec_at[u32](&(*m).uname, i)
+    if u == 4294967295 {
+        return ml_alias(m, i)
+    }
+    return u
+}
+
+fn ml_name_taken(m: *mut ModuleList, i: usize, nr: u32) -> bool {
+    var j: usize = 1
+    while j < ml_count(m) {
+        if j != i && vec_at[u32](&(*m).uname, j) == nr {
+            return true
+        }
+        j = j + 1
+    }
+    return false
+}
+
+// A file keeps its stem unless another file already holds it; then it
+// becomes `<dir>_<stem>` (`modnames.fi`).
+fn ml_assign_one(m: *mut ModuleList, it: *mut intern.Interner, cwd: *mut rt.Buf, i: usize) {
+    let stem: u32 = ml_alias(m, i)
+    var name: u32 = stem
+    var k: u32 = 1
+    var abs: rt.Buf = rt.buf_new()
+    package.absolute(&abs, ml_ptr(m, i), ml_length(m, i), rt.buf_ptr(cwd), rt.buf_len(cwd))
+    while ml_name_taken(m, i, name) {
+        name = modnames.collision_name(it, rt.buf_ptr(&abs), rt.buf_len(&abs), stem, k)
+        k = k + 1
+    }
+    rt.buf_free(&abs)
+    vec_set[u32](&(*m).uname, i, name)
+}
+
+// std modules claim their stems first: the compiler spells their symbols
+// out (`io__fmt_value`), a user module named like one must give way.
+fn ml_assign_names(m: *mut ModuleList, it: *mut intern.Interner, cwd: *mut rt.Buf) {
+    var pass: u32 = 0
+    while pass < 2 {
+        var i: usize = 1
+        while i < ml_count(m) {
+            if ml_from_std(m, i) == (pass == 0) {
+                ml_assign_one(m, it, cwd, i)
+            }
+            i = i + 1
+        }
+        pass = pass + 1
+    }
+}
+
+// The internal name of the loaded `std.io`, or 4294967295 when the program
+// has none: generated code (f-strings) reaches it as `__std_io`.
+fn ml_std_io(m: *mut ModuleList, it: *mut intern.Interner) -> u32 {
+    var t: [u8; 2] = "io"
+    let io_nr: u32 = intern.intern_number(it, (&t[0]) as u64, 2) as u32
+    var i: usize = 1
+    while i < ml_count(m) {
+        if ml_from_std(m, i) && ml_alias(m, i) == io_nr {
+            return ml_uname(m, i)
+        }
+        i = i + 1
+    }
+    return 4294967295
+}
+
+// Tell the parser of file `i` what its imports loaded.
+fn ml_parser_setup(m: *mut ModuleList, p: *mut parser.Parser, i: usize, std_io: u32) {
+    var k: usize = 0
+    while k < vec_len[u32](&(*m).imp_from) {
+        if vec_at[u32](&(*m).imp_from, k) as usize == i {
+            let target: usize = vec_at[u32](&(*m).imp_target, k) as usize
+            parser.par_import_set(p, vec_at[u32](&(*m).imp_alias, k), ml_uname(m, target))
+        }
+        k = k + 1
+    }
+    if std_io != 4294967295 {
+        parser.par_std_io_set(p, std_io)
+    }
 }
 
 // ROUND 73: was this file reached through `import std.<name>`?
@@ -657,7 +771,7 @@ fn imports_collect(l: *mut lexer.Lexer, s: *mut SearchSpace, w: *mut package.Wor
         }
         // ROUND 93: from here on the module is known under the spelling
         // that does not name this machine (`package.build_path`). It has to
-        // happen BEFORE `ml_knows`, otherwise the same file would land in
+        // happen BEFORE `ml_index_of`, otherwise the same file would land in
         // the queue twice under two spellings.
         var shortp: rt.Buf = rt.buf_new()
         package.build_path(&shortp, rt.buf_ptr(&path), rt.buf_len(&path) - 1,
@@ -694,7 +808,11 @@ fn imports_collect(l: *mut lexer.Lexer, s: *mut SearchSpace, w: *mut package.Wor
                 }
             }
         }
-        if !ml_knows(ml, rt.buf_ptr(&path), n) && !ml_twin(ml, &(*s).cwd, rt.buf_ptr(&path), n) {
+        var target: i64 = ml_index_of(ml, rt.buf_ptr(&path), n)
+        if target < 0 {
+            target = ml_twin(ml, &(*s).cwd, rt.buf_ptr(&path), n)
+        }
+        if target < 0 {
             if !package.world_is_empty(w) {
                 let double: i64 = ml_name_dup(ml, &(*s).cwd, rt.buf_ptr(&path), n)
                 if double >= 0 {
@@ -710,7 +828,9 @@ fn imports_collect(l: *mut lexer.Lexer, s: *mut SearchSpace, w: *mut package.Wor
                 }
             }
             ml_add(ml, rt.buf_ptr(&path), n, alias, from_std)
+            target = ml_count(ml) as i64 - 1
         }
+        ml_note_import(l, ml, j, alias, target)
         i = j
     }
     return 0
@@ -783,6 +903,7 @@ fn implicit_import(l: *mut lexer.Lexer, s: *mut SearchSpace, w: *mut package.Wor
     lexer.lex_names_set(&tl, lexer.lex_names(l) as u64)
     lexer.lex_run(&tl)
     let before: usize = ml_count(ml)
+    (*ml).cur = 4294967295 as usize
     let rc: i32 = imports_collect(&tl, s, w, ml)
     lexer.lex_free(&tl)
     return rc == 0 && ml_count(ml) > before
@@ -1601,6 +1722,7 @@ fn main(start: u64) -> i32 {
     mono.gen_upfront(&g, l as u64)
     buf_set(&sr.dir, rt.buf_ptr(&dir), rt.buf_len(&dir))
     sr.my_package = package_of_file(&w, &sr.cwd, name, name_n)
+    ml.cur = 0
     let wrc: i32 = imports_collect(l, &sr, &w, &ml)
     if wrc == 9 {
         rt.write_everything(2, rt.buf_ptr(package.world_error(&w)),
@@ -1699,6 +1821,7 @@ fn main(start: u64) -> i32 {
         buf_set(&sr.dir, rt.buf_ptr(&mdir), rt.buf_len(&mdir))
         sr.my_package = package_of_file(&w, &sr.cwd, rt.buf_ptr(&mpath),
             rt.buf_len(&mpath) - 1)
+        ml.cur = mi
         let irc: i32 = imports_collect(vl, &sr, &w, &ml)
         if irc == 9 {
             rt.write_everything(2, rt.buf_ptr(package.world_error(&w)),
@@ -1710,6 +1833,8 @@ fn main(start: u64) -> i32 {
         }
         mi = mi + 1
     }
+    ml_assign_names(&ml, it, &sr.cwd)
+    let std_io: u32 = ml_std_io(&ml, it)
 
     // --- ROUND 93: the lock file. The queue is complete here -- every
     // module is found and read -- and nothing has been parsed yet. That is
@@ -1869,9 +1994,10 @@ fn main(start: u64) -> i32 {
         rt.buf_clear(&mpath)
         rt.buf_push_bytes(&mpath, ml_ptr(&ml, mi), ml_length(&ml, mi))
         rt.buf_push(&mpath, 0 as u8)
-        let alias: u32 = ml_alias(&ml, mi)
+        let alias: u32 = ml_uname(&ml, mi)
         let mlx: *mut lexer.Lexer = &(*lexhold.hold_get(&hold, mi)).lx
         var mp: parser.Parser = parser.par_new_module(mlx as u64, tree as u64, alias)
+        ml_parser_setup(&ml, &mp, mi, std_io)
         // ROUND 79 (escape.fi): every node of this file carries its number,
         // so that a message names the MODULE and not the root file.
         parser.par_file_set(&mp, ast.file_add(tree, rt.buf_ptr(&mpath),
@@ -1909,6 +2035,7 @@ fn main(start: u64) -> i32 {
     // --- the root file last: its names stay unchanged.
     var p: parser.Parser = parser.par_new_module(l as u64, tree as u64, 4294967295)
     defer parser.par_free(&p)
+    ml_parser_setup(&ml, &p, 0, std_io)
     // ROUND 79 (escape.fi): the root file, under the name it was given on
     // the command line -- `firnc0` names it the same way.
     parser.par_file_set(&p, ast.file_add(tree, name, name_n))
