@@ -8,6 +8,10 @@ import urllib.parse
 import urllib.request
 
 RAW = "https://raw.githubusercontent.com/microsoft/fluentui-system-icons/main/"
+# Glyphs Fluent does not ship (e.g. battery with plug) are drawn in Fluent style
+# (1.5 stroke on the 24 grid) and kept as <name>_<size>_<style>.svg in icons_local/.
+LOCAL = "local"
+LOCAL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons_local")
 SIZES = (16, 20, 24)
 STYLES = ("regular", "filled")
 
@@ -43,6 +47,7 @@ ICONS = [
     ("color", "Color"), ("eye_off", "Eye Off"), ("font", "Text Font"), ("emoji", "Emoji"), ("play_circle", "Play Circle"),
     ("cursor", "Cursor Click"), ("apps_list", "Apps List"),
     ("lan", "Network Adapter"), ("mic_off", "Mic Off"), ("battery_saver", "Battery Saver"),
+    ("battery_plug", LOCAL),
 ]
 
 CORE = ("back", "list", "chevron_up", "chevron_down", "checkmark")
@@ -126,11 +131,21 @@ def svg_paths(svg):
     return re.findall(r'<path[^>]*?\sd="([^"]+)"', svg)
 
 
+def local_svg(name, size, style):
+    path = os.path.join(LOCAL_DIR, "%s_%d_%s.svg" % (name, size, style))
+    if not os.path.exists(path):
+        return None
+    return open(path).read()
+
+
 def asset(job, cache):
     name, folder, size, style = job
-    base = "ic_fluent_" + folder.lower().replace(" ", "_") + "_%d_%s.svg" % (size, style)
-    url = RAW + "assets/" + urllib.parse.quote(folder) + "/SVG/" + base
-    svg = fetch(url, cache)
+    if folder == LOCAL:
+        svg = local_svg(name, size, style)
+    else:
+        base = "ic_fluent_" + folder.lower().replace(" ", "_") + "_%d_%s.svg" % (size, style)
+        url = RAW + "assets/" + urllib.parse.quote(folder) + "/SVG/" + base
+        svg = fetch(url, cache)
     if svg is None:
         return job, None
     ds = svg_paths(svg)
@@ -159,7 +174,6 @@ def emit(out_dir, icons, data):
     open(os.path.join(out_dir, "ds_icons_names.fi"), "w").write(names_fi)
     core = open_module(head, "ds_icons_core")
     for size in SIZES:
-        core += "\n"
         for style in STYLES:
             core += "\nfn %s%d(id: i64) -> str {\n" % (style, size)
             core += variants(icons, data, size, style, True)
@@ -233,9 +247,27 @@ def resplit(out_dir):
     emit(out_dir, icons, load_existing(out_dir, icons))
 
 
+# Adds the icons_local glyphs without refetching Fluent: upstream assets drift,
+# so a full run would also rewrite unrelated glyphs.
+def add_local(out_dir):
+    names = re.findall(r'if id == \d+ \{ return "([^"]*)" \}', open(os.path.join(out_dir, "ds_icons_names.fi")).read())
+    icons = [(n, "") for n in names] + [(n, f) for n, f in ICONS if f == LOCAL and n not in names]
+    data = load_existing(out_dir, icons)
+    for n, f in icons[len(names):]:
+        for size in SIZES:
+            for style in STYLES:
+                d = asset((n, f, size, style), None)[1]
+                if d:
+                    data[(n, size, style)] = d
+    emit(out_dir, icons, data)
+
+
 def main():
     if sys.argv[1] == "--resplit":
         resplit(sys.argv[2])
+        return
+    if sys.argv[1] == "--add-local":
+        add_local(sys.argv[2])
         return
     out_dir = sys.argv[1]
     cache = sys.argv[2]
