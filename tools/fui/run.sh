@@ -854,6 +854,8 @@ python3 -I tools/fui/refdiff.py compare "$W/icons_png" tools/fui/golden_icons --
 FIRNC="$FIRNC" sh tools/fui/ds_catalog_golden.sh
 build ds_symbol
 "$W/ds_symbol"
+build ds_iconword
+"$W/ds_iconword"
 build ds_iconbtn
 "$W/ds_iconbtn"
 build ds_crumb

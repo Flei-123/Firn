@@ -18,6 +18,11 @@ on a separate path.
   `VOLUME` (percent, `MUTED`), `MIC` (`MUTED` = mic_off), `LAN`; `WARN` adds
   a badge. Every state is one regular Fluent glyph: same stroke, same optical
   centre (`lan` exists only on the 16 grid and scales like the others).
+- `ds_iconword.fi` — a ds_icons symbol as a 16-bit private-use codepoint
+  (U+F000 + id, above the legacy icon font U+E000..U+E112) for hosts whose
+  widgets store icon codepoints: `word(id)`, `is_word`, `id_of`, `draw`.
+  Gate: `tools/fui/ds_iconword_main.fi` (round trip, edges, same pixels as
+  `draw_id`; counter-probe: FIRST = 0xE000 turns it red).
 - Gate: `tools/fui/ds_symbol_main.fi` (mapping, pixel identity with the SVG
   reference, centre spread at box 16/24/32, dimmed Wi-Fi rest; writes
   light/dark sheets when given a directory). Counter-probe: shifting the
