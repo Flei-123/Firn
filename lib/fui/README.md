@@ -4,6 +4,14 @@ The fUi framework: painter, scene, widgets, design tokens (`ds_*`) and the
 one symbol system. Apps and OrientOS (osum) call into it; nothing paints UI
 on a separate path.
 
+## Tokens
+
+- `ds_tokens_signin.fi` — sign-in and lock screen colours (flat backdrop
+  gradient, soft ink, avatar disc, plate shadow). Same in light and dark
+  mode because these surfaces sit on a photo. Caller: osum
+  `kernel/user/signin.fi`. Test: `tests/6973_fui_signin_tokens.fi`
+  (contrast >= 4.5:1; counter-probe: soft ink 0x506070 turns it red).
+
 ## Symbols (one system)
 
 - `ds_icons.fi` — glyph catalogue (Fluent System Icons, regular/filled,
