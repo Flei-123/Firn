@@ -1,0 +1,14 @@
+# lib/gc/ext — GC runtime overlays
+
+Overlays on top of `lib/gc/gc.fi`, loaded only for the `certus` GC profile
+(`FIRNC_GC_RUNTIME=certus` or `--gc-cards`). The list and order are in
+`compiler/src/gc_ext/mod.rs` (`CERTUS`). State offsets must stay unique
+(checked by the `gc_ext` unit tests).
+
+- `certus.fi` — Certus collector: chunk arena, incremental/parallel cycle, pauses.
+- `cards.fi` — card table plus the barrier verifier (`gc_cards_enable`, `--gcverify=1` in Certus).
+- `genstats.fi` — generational statistics per verifier cycle (`gc_gen_diag`): dirty cards, dirty old blocks, young survivors.
+- `par.fi` — parallel mark helpers.
+
+Tests: `bash tools/gc_certus/run.sh` (tests/gc_certus/*.fi, part of `test.sh`),
+`cargo test --release gc_ext` in `compiler/`.

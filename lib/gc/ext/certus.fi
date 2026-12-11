@@ -21,30 +21,42 @@ const GC_SYS_MADVISE: i64 = 28
 const GC_MADV_HUGEPAGE: i64 = 14
 const GC_ARENA_BYTES: u64 = 8388608
 const GC_ARENA_ALIGN: u64 = 2097152
+// n bytes starting on an `align` boundary (power of two): over-map, trim both ends.
+fn __gc_mmap_aligned(n: u64, align: u64) -> u64 {
+    let raw: u64 = __gc_mmap(n + align)
+    if raw == 0 {
+        return 0
+    }
+    let start: u64 = (raw + align - 1) / align * align
+    if start > raw {
+        __gc_munmap(raw, start - raw)
+    }
+    let tail: u64 = raw + align - start
+    if tail > 0 {
+        __gc_munmap(start + n, tail)
+    }
+    return start
+}
+
+// Only called with n == CHUNK_BYTES: every chunk taken from the 2 MiB aligned
+// arena and every fallback mapping is CHUNK_BYTES aligned, so rounding a field
+// address down to CHUNK_BYTES finds its chunk (nursery old-holder filter).
 fn __gc_chunk_arena_take(n: u64) -> u64 {
     let st: u64 = __gc_state() as u64
     if __gc_ld64(st + S_ARENA_OFF) != 0 {
-        return __gc_mmap(n)
+        return __gc_mmap_aligned(n, CHUNK_BYTES)
     }
     var cur: u64 = __gc_ld64(st + S_ARENA_CUR)
     if cur == 0 || cur + n > __gc_ld64(st + S_ARENA_END) {
-        let raw: u64 = __gc_mmap(GC_ARENA_BYTES + GC_ARENA_ALIGN)
-        if raw == 0 {
-            return __gc_mmap(n)
+        let start: u64 = __gc_mmap_aligned(GC_ARENA_BYTES, GC_ARENA_ALIGN)
+        if start == 0 {
+            return __gc_mmap_aligned(n, CHUNK_BYTES)
         }
-        let start: u64 = (raw + GC_ARENA_ALIGN - 1) / GC_ARENA_ALIGN * GC_ARENA_ALIGN
         let r: i64 = syscall(GC_SYS_MADVISE, start as i64, GC_ARENA_BYTES as i64, GC_MADV_HUGEPAGE, 0, 0, 0)
         if r != 0 {
             __gc_st64(st + S_ARENA_OFF, 1)
-            __gc_munmap(raw, GC_ARENA_BYTES + GC_ARENA_ALIGN)
-            return __gc_mmap(n)
-        }
-        if start > raw {
-            __gc_munmap(raw, start - raw)
-        }
-        let tail: u64 = raw + GC_ARENA_BYTES + GC_ARENA_ALIGN - (start + GC_ARENA_BYTES)
-        if tail > 0 {
-            __gc_munmap(start + GC_ARENA_BYTES, tail)
+            __gc_munmap(start, GC_ARENA_BYTES)
+            return __gc_mmap_aligned(n, CHUNK_BYTES)
         }
         cur = start
         __gc_st64(st + S_ARENA_END, start + GC_ARENA_BYTES)
