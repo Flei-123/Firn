@@ -1639,6 +1639,14 @@ front of `fn`, no arguments, implemented in both compilers. It switches the
 escape analysis off for that function's body and empties its summary, so a
 vouched-for function does not send its callers red instead.
 
+**`#[unchecked]`**: in front of `fn`, no arguments, `firnc` only. The body is
+lowered without the run-time checks of section 13 (integer overflow, narrowing
+`as`, index out of bounds, shift amount) in EVERY level, exactly as
+`release-fast` would lower it; everything else in the program keeps the checks
+of its level. Meant for audited hot loops of a program that ships
+`release-safe`. Closures written inside the body stay checked, and a checked
+function inlined into it keeps its checks (tests/6975, tests/6976).
+
 **`#[arch(x86_64)]` / `#[arch(aarch64)]`** (round ARM-FREESTANDING): in front
 of `fn`, exactly one argument, implemented in both compilers. It says which
 MACHINE a definition belongs to; every definition for another machine is
