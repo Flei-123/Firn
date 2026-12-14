@@ -111,7 +111,9 @@ mod own;
 mod lower_errors;
 mod lower_ifexpr;
 mod lower_match;
+mod generated_span;
 mod modules;
+mod module_names;
 mod mono;
 mod mono_match;
 mod mem2reg;
@@ -145,6 +147,7 @@ mod fmtstr;
 mod csalias;
 mod csalias_statics;
 mod csalias_table;
+mod import_alias;
 mod method_modules;
 mod parse_checked;
 mod std_modules;
@@ -215,6 +218,7 @@ mod wasm_enc;
 mod wasm_locals;
 mod wasm_outline;
 mod wasm_rt;
+mod wasm_threads;
 mod so_thunk;
 mod win;
 mod win_seam;
@@ -292,6 +296,9 @@ struct Options {
     env_allow: Vec<String>,
     /// `--env-log`: print every variable read at build time, with its value.
     env_log: bool,
+    /// `--wasm-threads[=auto|on|off]` and `--wasm-max-memory=<MiB>`
+    wasm_threads: wasm_threads::ThreadsMode,
+    wasm_max_memory_pages: u32,
 }
 
 /// **ROUND 82** — the wall clock per compiler phase (`--timings`).
@@ -393,6 +400,8 @@ fn usage() -> String {
                               | x86_64-android | aarch64-android (with --pic -c,\n  \
                                 packed by tools/android/build.sh)\n  \
          --win-subsystem=<s> console (default) | windows (no console window)\n  \
+         --wasm-threads[=m] auto (default) | on | off (shared memory + 0xFE atomics)\n  \
+         --wasm-max-memory=N max shared linear memory in MiB (default 1024, 1..4096)\n  \
          --pic              position independent (shared library, round MOBIL)\n  \
          --shared           C-ABI shared object in ONE step (x86-64 Linux): --pic -c + ld -shared,\n  \
                             exports = the #[export_c] functions; -o lib.so\n  \
@@ -471,6 +480,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut no_cache = false;
     let mut env_allow: Vec<String> = Vec::new();
     let mut env_log = false;
+    let mut wasm_threads = wasm_threads::ThreadsMode::Auto;
+    let mut wasm_max_memory_pages = wasm_threads::DEFAULT_MAX_MEMORY_PAGES;
     own::apply_env()?;
     gc_ext::apply_env()?;
     let mut i = 0;
@@ -682,6 +693,13 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             // (env.rs). Deliberately an option of the BUILD and not of the
             // program: the environment belongs to whoever translates, so
             // the permission does too.
+            "--wasm-threads" => wasm_threads = wasm_threads::ThreadsMode::On,
+            _ if a.starts_with("--wasm-threads=") => {
+                wasm_threads = wasm_threads::parse_threads_mode(&a["--wasm-threads=".len()..])?;
+            }
+            _ if a.starts_with("--wasm-max-memory=") => {
+                wasm_max_memory_pages = wasm_threads::parse_max_memory_mib(&a["--wasm-max-memory=".len()..])?;
+            }
             "--env-log" => env_log = true,
             _ if a.starts_with("--env-allow=") => {
                 let v = &a["--env-allow=".len()..];
@@ -755,6 +773,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     Ok(Options {
         env_allow,
         env_log,
+        wasm_threads,
+        wasm_max_memory_pages,
         input,
         output,
         lock: lock_write,
@@ -1802,7 +1822,13 @@ fn emit_wasm(
     }
     let outlined = wasm_outline::run(module);
     let module = outlined.as_ref().unwrap_or(module);
-    let out = match codegen_wasm::emit(module, matches!(opts.optcfg.level, opt::Level::Dev | opt::Level::DevFast) || std::env::var_os("FIRN_WASM_NAMES").is_some()) {
+    let wasm_opts = wasm_threads::WasmOptions {
+        names: matches!(opts.optcfg.level, opt::Level::Dev | opt::Level::DevFast)
+            || std::env::var_os("FIRN_WASM_NAMES").is_some(),
+        threads: opts.wasm_threads,
+        max_memory_pages: opts.wasm_max_memory_pages,
+    };
+    let out = match codegen_wasm::emit(module, wasm_opts) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("error: {}", e);

@@ -34,6 +34,7 @@
 //! for large pieces rarely and manage the small ones themselves.
 
 use crate::wasm_enc::{self as w, Ins, VT};
+use crate::wasm_threads::{self, CTRL_ALLOC_LOCK, CTRL_FREE_LIST, CTRL_HEAP_TOP};
 
 pub struct Env {
     pub start: u32,
@@ -67,6 +68,18 @@ pub struct Env {
     pub main_ret: Option<VT>,
     pub handler: Option<u32>,
     pub handler_ret: Option<VT>,
+    pub threaded: bool,
+    pub rt_ctrl: u32,
+    pub passive_segs: Vec<(u32, u32)>,
+    pub g_sp: u32,
+    pub g_tp: Option<u32>,
+    pub g_tid: Option<u32>,
+    pub arch_prctl: Option<u32>,
+    pub thread_spawn_rt: Option<u32>,
+    pub thread_start_wasm: Option<u32>,
+    pub h_thread_spawn: Option<u32>,
+    pub thread_entry: Option<u32>,
+    pub thread_entry_has_ret: bool,
 }
 
 /// Exit code of a native process killed by `SIGSEGV`, as the shell reports
@@ -96,7 +109,17 @@ pub fn build(wm: &mut w::Module, e: &Env) -> Result<(), String> {
     futex(wm, e)?;
     panic(wm, e)?;
     dec(wm, e)?;
-    overflow(wm, e)
+    overflow(wm, e)?;
+    if let (Some(f), Some(g_tp)) = (e.arch_prctl, e.g_tp) {
+        wasm_threads::arch_prctl(wm, f, g_tp)?;
+    }
+    if let (Some(f), Some(h)) = (e.thread_spawn_rt, e.h_thread_spawn) {
+        wasm_threads::thread_spawn_rt(wm, f, h, e.rt_ctrl)?;
+    }
+    if let (Some(f), Some(entry), Some(g_tp), Some(g_tid)) = (e.thread_start_wasm, e.thread_entry, e.g_tp, e.g_tid) {
+        wasm_threads::thread_start_wasm(wm, f, entry, e.thread_entry_has_ret, e.g_sp, g_tp, g_tid)?;
+    }
+    Ok(())
 }
 
 use w::{
@@ -116,6 +139,9 @@ fn n(x: w::Num) -> Ins {
 fn start(wm: &mut w::Module, e: &Env) -> Result<(), String> {
     use Ins::*;
     let mut b = Vec::new();
+    if e.threaded {
+        wasm_threads::emit_init_passive_data(&mut b, e.rt_ctrl, e.heap_base, &e.passive_segs);
+    }
     if let Some(gi) = e.gc_init {
         b.push(Call(gi));
         b.push(Drop);
@@ -140,7 +166,8 @@ fn start(wm: &mut w::Module, e: &Env) -> Result<(), String> {
 
 /// `mmap(addr, len, prot, flags, fd, off)` -> address or -errno.
 ///
-/// Locals: 6 n, 7 prev, 8 cur, 9 size, 10 rest, 11 p (all i32), 12 need (i64).
+/// Locals: 6 n, 7 prev, 8 cur, 9 size, 10 rest, 11 p (all i32), 12 need (i64),
+/// plus 13 res (i64) in threaded mode to release the allocator lock on every path.
 fn mmap(wm: &mut w::Module, e: &Env) -> Result<(), String> {
     use Ins::*;
     let mut b: Vec<Ins> = Vec::new();
@@ -153,8 +180,17 @@ fn mmap(wm: &mut w::Module, e: &Env) -> Result<(), String> {
     b.extend([LocalGet(1), I64Const(0xFFFF_0000), n(I64_GT_U), If, I64Const(-12), Return, End]);
     // n = len rounded up to whole pages of 4096
     b.extend([LocalGet(1), I64Const(4095), n(I64_ADD), I64Const(-4096), n(I64_AND), n(I32_WRAP_I64), LocalSet(6)]);
+    if e.threaded {
+        wasm_threads::emit_spin_lock(&mut b, e.rt_ctrl + CTRL_ALLOC_LOCK);
+        b.push(Block);
+    }
     // first fit through the free list
-    b.extend([I32Const(0), LocalSet(7), GlobalGet(e.g_free), LocalSet(8)]);
+    b.extend([I32Const(0), LocalSet(7)]);
+    if e.threaded {
+        b.extend([I32Const((e.rt_ctrl + CTRL_FREE_LIST) as i32), Load(I32_LOAD, 0), LocalSet(8)]);
+    } else {
+        b.extend([GlobalGet(e.g_free), LocalSet(8)]);
+    }
     b.extend([Block, Loop]);
     b.extend([LocalGet(8), n(I32_EQZ), BrIf(1)]);
     b.extend([LocalGet(8), Load(I32_LOAD, 4), LocalSet(9)]);
@@ -167,16 +203,36 @@ fn mmap(wm: &mut w::Module, e: &Env) -> Result<(), String> {
     b.extend([LocalGet(10), LocalGet(8), Load(I32_LOAD, 0), Store(I32_STORE, 0)]);
     b.extend([LocalGet(10), LocalGet(9), LocalGet(6), n(I32_SUB), Store(I32_STORE, 4)]);
     b.push(End);
-    b.extend([LocalGet(7), n(I32_EQZ), If, LocalGet(10), GlobalSet(e.g_free), Else, LocalGet(7), LocalGet(10), Store(I32_STORE, 0), End]);
+    b.extend([LocalGet(7), n(I32_EQZ), If]);
+    if e.threaded {
+        b.extend([I32Const((e.rt_ctrl + CTRL_FREE_LIST) as i32), LocalGet(10), Store(I32_STORE, 0)]);
+    } else {
+        b.extend([LocalGet(10), GlobalSet(e.g_free)]);
+    }
+    b.extend([Else, LocalGet(7), LocalGet(10), Store(I32_STORE, 0), End]);
     //   zeroed, as mmap(2) promises
-    b.extend([LocalGet(8), I32Const(0), LocalGet(6), MemoryFill, LocalGet(8), n(I64_EXTEND_I32_U), Return]);
+    b.extend([LocalGet(8), I32Const(0), LocalGet(6), MemoryFill, LocalGet(8), n(I64_EXTEND_I32_U)]);
+    if e.threaded {
+        b.extend([LocalSet(13), Br(3)]);
+    } else {
+        b.push(Return);
+    }
     b.push(End);
     b.extend([LocalGet(8), LocalSet(7), LocalGet(8), Load(I32_LOAD, 0), LocalSet(8), Br(0)]);
     b.extend([End, End]);
     // Nothing free fits: from the top of the heap, growing the memory.
-    b.extend([GlobalGet(e.g_heap_top), LocalSet(11)]);
+    if e.threaded {
+        b.extend([I32Const((e.rt_ctrl + CTRL_HEAP_TOP) as i32), Load(I32_LOAD, 0), LocalSet(11)]);
+    } else {
+        b.extend([GlobalGet(e.g_heap_top), LocalSet(11)]);
+    }
     b.extend([LocalGet(11), n(I64_EXTEND_I32_U), LocalGet(6), n(I64_EXTEND_I32_U), n(I64_ADD), LocalTee(12)]);
-    b.extend([I64Const(0xFFFF_0000), n(I64_GT_U), If, I64Const(-12), Return, End]);
+    b.extend([I64Const(0xFFFF_0000), n(I64_GT_U), If, I64Const(-12)]);
+    if e.threaded {
+        b.extend([LocalSet(13), Br(1), End]);
+    } else {
+        b.extend([Return, End]);
+    }
     b.extend([LocalGet(12), MemorySize, n(I64_EXTEND_I32_U), I64Const(16), n(I64_SHL), n(I64_GT_U), If]);
     b.extend([
         LocalGet(12),
@@ -195,19 +251,39 @@ fn mmap(wm: &mut w::Module, e: &Env) -> Result<(), String> {
         n(I32_EQ),
         If,
         I64Const(-12),
-        Return,
-        End,
     ]);
+    if e.threaded {
+        b.extend([LocalSet(13), Br(2), End]);
+    } else {
+        b.extend([Return, End]);
+    }
     b.push(End);
-    b.extend([LocalGet(12), n(I32_WRAP_I64), GlobalSet(e.g_heap_top), LocalGet(11), n(I64_EXTEND_I32_U)]);
-    let l = [VT::I32, VT::I32, VT::I32, VT::I32, VT::I32, VT::I32, VT::I64];
-    push(wm, e.mmap, &[VT::I64; 6], &[VT::I64], &l, b, "__firn_mmap")
+    if e.threaded {
+        b.extend([
+            I32Const((e.rt_ctrl + CTRL_HEAP_TOP) as i32),
+            LocalGet(12),
+            n(I32_WRAP_I64),
+            Store(I32_STORE, 0),
+            LocalGet(11),
+            n(I64_EXTEND_I32_U),
+            LocalSet(13),
+            End,
+        ]);
+        wasm_threads::emit_spin_unlock(&mut b, e.rt_ctrl + CTRL_ALLOC_LOCK);
+        b.push(LocalGet(13));
+        let l = [VT::I32, VT::I32, VT::I32, VT::I32, VT::I32, VT::I32, VT::I64, VT::I64];
+        push(wm, e.mmap, &[VT::I64; 6], &[VT::I64], &l, b, "__firn_mmap")
+    } else {
+        b.extend([LocalGet(12), n(I32_WRAP_I64), GlobalSet(e.g_heap_top), LocalGet(11), n(I64_EXTEND_I32_U)]);
+        let l = [VT::I32, VT::I32, VT::I32, VT::I32, VT::I32, VT::I32, VT::I64];
+        push(wm, e.mmap, &[VT::I64; 6], &[VT::I64], &l, b, "__firn_mmap")
+    }
 }
 
 /// `munmap(addr, len)` -> 0 or -errno. The run goes into the free list,
 /// merged with the neighbours it touches.
 ///
-/// Locals: 2 a, 3 n, 4 prev, 5 cur (all i32).
+/// Locals: 2 a, 3 n, 4 prev, 5 cur (all i32), plus 6 res (i64) in threaded mode.
 fn munmap(wm: &mut w::Module, e: &Env) -> Result<(), String> {
     use Ins::*;
     let mut b: Vec<Ins> = Vec::new();
@@ -215,6 +291,10 @@ fn munmap(wm: &mut w::Module, e: &Env) -> Result<(), String> {
     b.extend([LocalGet(1), n(I64_EQZ), If, I64Const(-22), Return, End]);
     b.extend([LocalGet(0), n(I32_WRAP_I64), LocalSet(2)]);
     b.extend([LocalGet(1), I64Const(4095), n(I64_ADD), I64Const(-4096), n(I64_AND), n(I32_WRAP_I64), LocalSet(3)]);
+    if e.threaded {
+        wasm_threads::emit_spin_lock(&mut b, e.rt_ctrl + CTRL_ALLOC_LOCK);
+        b.push(Block);
+    }
     // Only what mmap handed out may come back: a range outside the heap
     // would put the data or the stack into the free list.
     b.extend([
@@ -224,15 +304,24 @@ fn munmap(wm: &mut w::Module, e: &Env) -> Result<(), String> {
         LocalGet(2),
         LocalGet(3),
         n(I32_ADD),
-        GlobalGet(e.g_heap_top),
-        n(I32_GT_U),
-        n(I32_OR),
-        If,
-        I64Const(-22),
-        Return,
-        End,
     ]);
-    b.extend([I32Const(0), LocalSet(4), GlobalGet(e.g_free), LocalSet(5)]);
+    if e.threaded {
+        b.extend([I32Const((e.rt_ctrl + CTRL_HEAP_TOP) as i32), Load(I32_LOAD, 0)]);
+    } else {
+        b.push(GlobalGet(e.g_heap_top));
+    }
+    b.extend([n(I32_GT_U), n(I32_OR), If, I64Const(-22)]);
+    if e.threaded {
+        b.extend([LocalSet(6), Br(1), End]);
+    } else {
+        b.extend([Return, End]);
+    }
+    b.extend([I32Const(0), LocalSet(4)]);
+    if e.threaded {
+        b.extend([I32Const((e.rt_ctrl + CTRL_FREE_LIST) as i32), Load(I32_LOAD, 0), LocalSet(5)]);
+    } else {
+        b.extend([GlobalGet(e.g_free), LocalSet(5)]);
+    }
     b.extend([Block, Loop]);
     b.extend([LocalGet(5), n(I32_EQZ), BrIf(1)]);
     b.extend([LocalGet(5), LocalGet(2), n(I32_GT_U), BrIf(1)]);
@@ -247,15 +336,28 @@ fn munmap(wm: &mut w::Module, e: &Env) -> Result<(), String> {
     b.extend([LocalGet(2), LocalGet(3), LocalGet(5), Load(I32_LOAD, 4), n(I32_ADD), Store(I32_STORE, 4)]);
     b.extend([End, End]);
     // link behind the previous run, merging with it when it touches
-    b.extend([LocalGet(4), n(I32_EQZ), If, LocalGet(2), GlobalSet(e.g_free), Else]);
+    b.extend([LocalGet(4), n(I32_EQZ), If]);
+    if e.threaded {
+        b.extend([I32Const((e.rt_ctrl + CTRL_FREE_LIST) as i32), LocalGet(2), Store(I32_STORE, 0)]);
+    } else {
+        b.extend([LocalGet(2), GlobalSet(e.g_free)]);
+    }
+    b.push(Else);
     b.extend([LocalGet(4), LocalGet(4), Load(I32_LOAD, 4), n(I32_ADD), LocalGet(2), n(I32_EQ), If]);
     b.extend([LocalGet(4), LocalGet(4), Load(I32_LOAD, 4), LocalGet(2), Load(I32_LOAD, 4), n(I32_ADD), Store(I32_STORE, 4)]);
     b.extend([LocalGet(4), LocalGet(2), Load(I32_LOAD, 0), Store(I32_STORE, 0)]);
     b.push(Else);
     b.extend([LocalGet(4), LocalGet(2), Store(I32_STORE, 0)]);
     b.extend([End, End]);
-    b.push(I64Const(0));
-    push(wm, e.munmap, &[VT::I64, VT::I64], &[VT::I64], &[VT::I32; 4], b, "__firn_munmap")
+    if e.threaded {
+        b.extend([I64Const(0), LocalSet(6), End]);
+        wasm_threads::emit_spin_unlock(&mut b, e.rt_ctrl + CTRL_ALLOC_LOCK);
+        b.push(LocalGet(6));
+        push(wm, e.munmap, &[VT::I64, VT::I64], &[VT::I64], &[VT::I32, VT::I32, VT::I32, VT::I32, VT::I64], b, "__firn_munmap")
+    } else {
+        b.push(I64Const(0));
+        push(wm, e.munmap, &[VT::I64, VT::I64], &[VT::I64], &[VT::I32; 4], b, "__firn_munmap")
+    }
 }
 
 /// `clock_gettime(clock, ts)`: the host's nanoseconds split into the
@@ -309,6 +411,9 @@ fn nanosleep(wm: &mut w::Module, e: &Env) -> Result<(), String> {
 /// no other thread exists to change it. Natively that is a hang; here it is
 /// said, and the program ends.
 fn futex(wm: &mut w::Module, e: &Env) -> Result<(), String> {
+    if e.threaded {
+        return wasm_threads::futex_threaded(wm, e.futex);
+    }
     use Ins::*;
     let mut b = vec![
         LocalGet(1),

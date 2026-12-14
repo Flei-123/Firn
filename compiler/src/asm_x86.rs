@@ -722,6 +722,8 @@ impl Asm {
                 "pause" => Inst::RepString(&[0xF3, 0x90]),
                 "cli" => Inst::RepString(&[0xFA]),
                 "sti" => Inst::RepString(&[0xFB]),
+                "pushfq" => Inst::RepString(&[0x9C]),
+                "popfq" => Inst::RepString(&[0x9D]),
                 "iretq" => Inst::RepString(&[0x48, 0xCF]),
                 "cld" => Inst::Cld,
                 "ud2" => Inst::Ud2,
@@ -2084,6 +2086,8 @@ mod tests {
             ("cli", "fa"),
             ("sti", "fb"),
             ("iretq", "48 cf"),
+            ("pushfq", "9c"),
+            ("popfq", "9d"),
         ];
         for (line, want) in cases {
             assert_eq!(text_of(line), *want, "{}", line);

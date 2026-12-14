@@ -41,7 +41,7 @@ import typealias
 import parse_checked
 
 export { Parser, par_new, par_new_module, par_free, par_run, par_error, par_tree,
-    par_file_set, par_pend,
+    par_file_set, par_pend, par_import_set, par_std_io_set,
     par_not_core, par_not_core_line, par_tree_take, par_gen_set, par_mu_set,
     par_fe_set, par_time_set, par_gc_set, par_if_set,
     // ROUND FIRN-ENV -- the build time environment (env.rs).
@@ -211,6 +211,8 @@ struct Parser {
     module: Vec[u32], // intern numbers of the module aliases (for `module.x`)
     module_at: Vec[u32],
     module_to: Vec[u32], // parallel to `module`: the module name behind the alias (`import a.b as c`: c -> b)
+    imp_alias: Vec[u32], // r1395b: alias of an import the driver resolved ...
+    imp_to: Vec[u32], // ... and the internal name of the file it loaded (parallel to `imp_alias`)
     scratch: rt.Buf, // builds up qualified names
     parens: usize, // open parentheses (for `next()`)
     qual_tpl: u32,
@@ -391,6 +393,7 @@ fn par_new(lx: u64) -> Parser {
         module: vec_new[u32](),
         module_at: vec_new[u32](),
         module_to: vec_new[u32](),
+        imp_alias: vec_new[u32](), imp_to: vec_new[u32](),
         scratch: rt.buf_new(),
         parens: 0, qual_tpl: NONE, no_slit: 0, err: 0, pend: report.pend_new(), dmsg: rt.buf_new(), not_core: false, not_core_tok: 4294967295,
         rp_name: vec_new[u32](), rp_flag: vec_new[u32](), rp_mark: vec_new[u32](), rp_keep: false,
@@ -439,6 +442,39 @@ fn par_new_module(lx: u64, tree: u64, alias: u32) -> Parser {
     p.multi = true
     p.alias = alias
     return p
+}
+
+// r1395b: the file behind the import alias `alias` is known by the internal
+// module name `target` (a stem, or `<dir>_<stem>` when two files share the
+// stem). Before `par_run`.
+fn par_import_set(p: *mut Parser, alias: u32, target: u32) {
+    vec_push[u32](&(*p).imp_alias, alias)
+    vec_push[u32](&(*p).imp_to, target)
+}
+
+// r1395b: generated code (f-strings) reaches `std.io` through the reserved
+// alias `__std_io`, never through the user's `io`. `target` is the internal
+// name of the loaded std io module. Before `par_run`.
+fn par_std_io_set(p: *mut Parser, target: u32) {
+    let it: *mut intern.Interner = lexer.lex_names(lx(p))
+    var t: [u8; 8] = "__std_io"
+    let alias: u32 = intern.intern_number(it, (&t[0]) as u64, 8) as u32
+    nameidx.nameidx_put(&(*p).module_at, alias, vec_len[u32](&(*p).module) as u32)
+    vec_push[u32](&(*p).module, alias)
+    vec_push[u32](&(*p).module_to, target)
+}
+
+// The internal module name behind the import alias `chosen`; `last` (the
+// last path element) when the driver recorded nothing for it.
+fn import_target(p: *mut Parser, chosen: u32, last: u32) -> u32 {
+    var i: usize = 0
+    while i < vec_len[u32](&(*p).imp_alias) {
+        if vec_at[u32](&(*p).imp_alias, i) == chosen {
+            return vec_at[u32](&(*p).imp_to, i)
+        }
+        i = i + 1
+    }
+    return last
 }
 
 // ROUND 79: which file of the tree's file table this parser reads. Again
@@ -510,6 +546,8 @@ fn par_free(p: *mut Parser) {
     }
     vec_free[u32](&(*p).module)
     vec_free[u32](&(*p).module_to)
+    vec_free[u32](&(*p).imp_alias)
+    vec_free[u32](&(*p).imp_to)
     vec_free[u32](&(*p).module_at)
     vec_free[u32](&(*p).own)
     vec_free[u32](&(*p).ren)
@@ -3351,7 +3389,7 @@ fn text_literal(p: *mut Parser) -> u32 {
 //                       (x) as i64), &_fseg0_1[0], 1)`.
 // The text segments are hoisted in front of the enclosing statement as hidden
 // `let _fsegK_N: [u8; N]` (`block` drains `hoist`). Anyone writing `f"..."`
-// needs `import std.io`.
+// goes through the reserved alias `__std_io`, never through a user `io`.
 
 // Name of a hidden text segment: `_fseg<node count>`. `firnc0` numbers them
 // by its `ExprId` (`_fseg{next_id}`); here the node count of the shared
@@ -4008,11 +4046,10 @@ fn interpolation_core(p: *mut Parser) -> u32 {
         next_bump(p)
         return ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, 0)
     }
-    var io_t: [u8; 2] = "io"
-    let io_nr: u32 = intern.intern_number(it, (&io_t[0]) as u64, 2) as u32
+    var io_t: [u8; 8] = "__std_io"
+    let io_nr: u32 = intern.intern_number(it, (&io_t[0]) as u64, 8) as u32
     if !is_module(p, io_nr) {
-        // Without `import std.io` the building blocks do not exist -- the same
-        // situation as a handwritten `io.` without the import.
+        // Without std.io in the program the building blocks do not exist.
         var ip2: [u8; 29] = "unknown function 'io.fmt_new'"
         complain_text(p, at_pos(p, 0), tok_span(p), (&ip2[0]) as u64, 29)
         report.pend_mark_typed(&(*p).pend)
@@ -7201,7 +7238,7 @@ fn import_decl(p: *mut Parser) {
     ast.imp_add(par_tree(p), path, chosen)
     nameidx.nameidx_put(&(*p).module_at, chosen, vec_len[u32](&(*p).module) as u32)
     vec_push[u32](&(*p).module, chosen)
-    vec_push[u32](&(*p).module_to, last)
+    vec_push[u32](&(*p).module_to, import_target(p, chosen, last))
     end_stmt(p)
 }
 
@@ -7755,7 +7792,7 @@ fn module_upfront(p: *mut Parser) {
         if last != ast.NOTHING {
             nameidx.nameidx_put(&(*p).module_at, chosen, vec_len[u32](&(*p).module) as u32)
             vec_push[u32](&(*p).module, chosen)
-            vec_push[u32](&(*p).module_to, last)
+            vec_push[u32](&(*p).module_to, import_target(p, chosen, last))
         }
         i = i + 1
     }

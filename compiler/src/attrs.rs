@@ -219,6 +219,13 @@ pub const ATTRS: &[AttrInfo] = &[
         what: "layout frozen, in exchange embeddable again (DESIGN_GOALS 4)",
     },
     AttrInfo {
+        name: "unchecked",
+        target: Target::Func,
+        args: 0,
+        implemented: true,
+        what: "no overflow/index/shift checks in this body even in checked levels; for audited hot loops only (checkmode.rs)",
+    },
+    AttrInfo {
         name: "hot",
         target: Target::Func,
         args: 0,
@@ -324,6 +331,8 @@ mod tests {
         // will of the programmer about inlining (inline.rs,
         // fir::Func::inline_hint, docs/RUNDE-EINBETTEN.md).
         // Round WINDOWS: plus #[win_callback] -- the Win64 -> System V thunk.
+        // Plus #[unchecked] -- no overflow/index/shift checks in one function
+        // body (lower.rs::lower_fn, checkmode.rs, SPEC 14.2).
         let u: Vec<&str> = ATTRS.iter().filter(|a| a.implemented).map(|a| a.name).collect();
         assert_eq!(
             u,
@@ -344,7 +353,8 @@ mod tests {
                 "panic_handler",
                 "allow_fp",
                 "packed",
-                "align"
+                "align",
+                "unchecked"
             ]
         );
     }

@@ -2628,6 +2628,19 @@ enum ParamKind {
 }
 
 fn lower_fn(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Func> {
+    if !d.attrs.iter().any(|a| a.name == "unchecked") {
+        return lower_fn_body(d, info, dg);
+    }
+    // The mode is a per-compilation global; restore it so the next function
+    // (and closures lowered later from this body) keep the build level's checks.
+    let outer = crate::checkmode::is_checked();
+    crate::checkmode::set_checked(false);
+    let f = lower_fn_body(d, info, dg);
+    crate::checkmode::set_checked(outer);
+    f
+}
+
+fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Func> {
     let sig = match info.fns.get(&d.name) {
         Some(s) => s.clone(),
         None => {

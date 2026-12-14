@@ -1,0 +1,18 @@
+# compiler/src
+
+Stage 0 Firn compiler (`firnc`), implemented in Rust with zero external crates.
+
+## Entry points
+- `main.rs`: CLI driver (`parse_args`, module resolution, build cache, native/WASM emission).
+- Frontend: `lexer.rs`, `parser.rs`, `modules.rs`, `module_names.rs`, `sema.rs`, `lower.rs`.
+- Optimizer: `opt.rs` and focused pass modules (`mem2reg`, `inlining`, `blockorder/`, `superopt/`, `own/`).
+- Code generators:
+  - x86-64: `codegen_x86.rs`, `asm_x86.rs`, `x86enc.rs`; register allocator + register emission path in `regalloc/` (see its README).
+  - aarch64: `codegen_a64.rs`, `asm_a64.rs`, `a64enc.rs`.
+  - WebAssembly (`--target=wasm32-browser`): `codegen_wasm.rs`, `wasm_enc.rs`, `wasm_rt.rs`, `wasm_threads.rs`, `wasm_cfg.rs`, `wasm_locals.rs`, `wasm_outline.rs`.
+
+## Related tests & docs
+- Unit tests: `cargo test --release` (in `compiler/`).
+- WASM threads/atomics gate: `bash tools/wasm/test_threads.sh`.
+- Full WASM gate: `bash tools/wasm/run.sh`, `bash tools/wasm/webdemo.sh`, `bash tools/wasm/appdemo.sh`.
+- Host ABI specification: `docs/wasm-host-abi.md`.

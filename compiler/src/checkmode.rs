@@ -21,6 +21,10 @@
 //! | `release-safe` | **yes** — this is the bug this round fixes |
 //! | `release-fast` | no (wraps; `+%`/`+\|` exist for when that is wanted) |
 //!
+//! `#[unchecked]` on a `fn` turns the checks off for that body only, in every
+//! level (`lower.rs::lower_fn`): the opt-in for audited hot loops of a program
+//! that otherwise ships `release-safe`.
+//!
 //! `dev`/`dev-fast` checking was already true in spirit (SPEC §13 said
 //! `--debug` checks, and there never was a `--debug` flag — `dev`/`dev-fast`
 //! are the levels that stand for it, see `docs/ROUND72.md`). `release-safe`

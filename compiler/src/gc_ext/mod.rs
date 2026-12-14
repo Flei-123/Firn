@@ -18,6 +18,7 @@ struct Module {
 const CERTUS: &[Module] = &[
     Module { text: include_str!("../../../lib/gc/ext/certus.fi") },
     Module { text: include_str!("../../../lib/gc/ext/cards.fi") },
+    Module { text: include_str!("../../../lib/gc/ext/genstats.fi") },
     Module { text: include_str!("../../../lib/gc/ext/par.fi") },
 ];
 
