@@ -1,0 +1,25 @@
+# compiler/src/regalloc
+
+x86-64 register allocation (linear scan over liveness intervals) and the
+register-aware emission path. Design notes live in the module doc of `mod.rs`.
+
+## Entry points (callers in `codegen_x86.rs`, `scalephi.rs`)
+- `emit_func_ra` (`driver.rs`): emits one function on the register path, or
+  returns `None` so `codegen_x86.rs` falls back to the stack-slot path.
+- `frame_bytes` (`driver.rs`), `allocate` (`linear_scan.rs`), `loop_depth` (`loops.rs`).
+
+## Modules
+- Analysis: `liveness.rs`, `loops.rs`, `cells.rs`, `intervals.rs`, `regs.rs`, `op_class.rs`.
+- Allocation: `linear_scan.rs` -> `result.rs` (`Alloc`), `frame.rs` (layout, compaction).
+- Emission: `driver.rs` -> `emit_func.rs` -> `block_order.rs`, `emit_block.rs`, `emit_inst.rs`,
+  with helpers `context.rs` (`Ra`), `address.rs`, `cmp_branch.rs`, `emit_bin.rs`,
+  `checked_ops.rs`, `div_const.rs`, `moves.rs`, `platform_ops.rs`, `rmw.rs`, `nocode.rs`;
+  text peepholes in `peephole.rs`.
+- Siblings share items through `use super::*;` (`mod.rs` glob-imports every submodule).
+
+`linear_scan.rs` (`allocate`) and `emit_inst.rs` (`emit_inst`) are each one large
+function and still exceed 800 lines; splitting them needs real refactoring, not moves.
+
+## Tests / gates
+- `cargo test --release` in `compiler/` (unit tests in `tests.rs`).
+- Codegen must stay byte-identical: compare `firnc --emit=asm` output against a base build.
