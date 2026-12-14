@@ -5,6 +5,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+export FIRNLIB="$ROOT/lib"
 FIRNC="${FIRNC:-$ROOT/compiler/target/release/firnc}"
 D=$(mktemp -d "${TMPDIR:-/tmp}/firn-wasm-threads.XXXXXX")
 trap 'rm -rf "$D"' EXIT
