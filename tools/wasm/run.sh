@@ -201,7 +201,9 @@ if command -v wat2wasm > /dev/null && command -v wasm-strip > /dev/null; then
         "$FIRNC" --opt-level=dev-fast --target=wasm32-browser --emit=asm -o "$W/$id.wat" "$f" 2>/dev/null || continue
         "$FIRNC" --opt-level=dev-fast --target=wasm32-browser -o "$W/$id.cmp.wasm" "$f" 2>/dev/null || continue
         n=$((n + 1))
-        if wat2wasm "$W/$id.wat" -o "$W/$id.w2w.wasm" 2> "$W/$id.w2w.err" && wasm-strip "$W/$id.cmp.wasm" \
+        w2w_flags=""
+        grep -q " shared))" "$W/$id.wat" && w2w_flags="--enable-threads"
+        if wat2wasm $w2w_flags "$W/$id.wat" -o "$W/$id.w2w.wasm" 2> "$W/$id.w2w.err" && wasm-strip "$W/$id.cmp.wasm" \
             && cmp -s "$W/$id.cmp.wasm" "$W/$id.w2w.wasm"; then
             ok=$((ok + 1))
         else

@@ -26,10 +26,13 @@ const firnTag = document.currentScript;
     const ctx2d = () => g2 || (g2 = canvas.getContext('2d', { alpha: false }));
     const utf8 = new TextEncoder();
     const text = new TextDecoder();
-    let mem = null, x = null; // the memory and the exports
+    let mem = null, x = null, compiledMod = null; // the memory, exports, and compiled module
+    let workerUrl = null; // lazy Blob URL for Web Worker threads (`firn.thread_spawn`)
     let clipKeep = null; // the last copy the browser refused (firn_web_clip_write)
     let notifySeq = 0; const notes = {}; // the live Notifications by number (firn_web_notify)
+    const isShared = () => typeof SharedArrayBuffer !== 'undefined' && mem && mem.buffer instanceof SharedArrayBuffer;
     const bytes = (p, n) => new Uint8Array(mem.buffer, p >>> 0, n >>> 0);
+    const unshared = (p, n) => isShared() ? bytes(p, n).slice() : bytes(p, n);
     const str = (p, n) => text.decode(bytes(p, n).slice());
     const give = (v) => { // octets into the module: [address, length]
         const b = typeof v === 'string' ? utf8.encode(v) : v;
@@ -48,10 +51,77 @@ const firnTag = document.currentScript;
     // write(fd, buf, len): standard output and error go to the console.
     const lines = { 1: '', 2: '' };
     const dec = { 1: new TextDecoder(), 2: new TextDecoder() };
+    const spawnWorker = (arg, stackTop, ctid) => {
+        if (!compiledMod || !mem || typeof Worker === 'undefined' || !isShared()) return -11;
+        if (!workerUrl) {
+            const code = `'use strict';
+self.onmessage = (ev) => {
+  const { mod, memory, arg, stackTop, ctid } = ev.data;
+  const dec = { 1: new TextDecoder(), 2: new TextDecoder() };
+  const lines = { 1: '', 2: '' };
+  const bytes = (p, n) => new Uint8Array(memory.buffer, p >>> 0, n >>> 0);
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  class Exit { constructor(code) { this.code = code; } }
+  const firn = {
+    write(fd, p, n) {
+      if (fd !== 1 && fd !== 2) return -9;
+      lines[fd] += dec[fd].decode(bytes(p, n).slice(), { stream: true });
+      let i;
+      while ((i = lines[fd].indexOf('\\n')) >= 0) {
+        (fd === 1 ? console.log : console.error)(lines[fd].slice(0, i));
+        lines[fd] = lines[fd].slice(i + 1);
+      }
+      return n;
+    },
+    read() { return 0; },
+    exit(code) { throw new Exit(code); },
+    clock_ns(clk) { return BigInt(Math.round((clk === 0 ? Date.now() : performance.now()) * 1e6)); },
+    random(p, n) {
+      for (let k = 0; k < n; k += 65536) {
+        const tmp = new Uint8Array(Math.min(65536, n - k));
+        crypto.getRandomValues(tmp);
+        bytes(p + k, tmp.length).set(tmp);
+      }
+      return n;
+    },
+    sleep_ns(ns) {
+      const ms = Number(ns / 1000000n);
+      if (ms > 0) Atomics.wait(sleeper, 0, 0, ms);
+      return 0;
+    },
+    thread_spawn(a, s, c) { self.postMessage({ spawn: [a >>> 0, s >>> 0, c >>> 0] }); return 1; },
+  };
+  const env = new Proxy({ memory }, { get(t, k) { return k in t ? t[k] : () => 0; } });
+  try {
+    const inst = new WebAssembly.Instance(mod, { firn, env });
+    inst.exports.__thread_start_wasm(arg >>> 0, stackTop >>> 0, ctid >>> 0);
+  } catch (e) {
+    if (!(e instanceof Exit)) console.error('firn worker:', e);
+    if (ctid) {
+      const i32 = new Int32Array(memory.buffer);
+      Atomics.store(i32, (ctid >>> 0) >>> 2, 0);
+      Atomics.notify(i32, (ctid >>> 0) >>> 2, 0x7fffffff);
+    }
+  }
+  self.close();
+};`;
+            workerUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+        }
+        try {
+            const w = new Worker(workerUrl);
+            w.onmessage = (ev) => {
+                if (ev.data && ev.data.spawn) spawnWorker(...ev.data.spawn);
+            };
+            w.postMessage({ mod: compiledMod, memory: mem, arg: arg >>> 0, stackTop: stackTop >>> 0, ctid: ctid >>> 0 });
+            return 1;
+        } catch (e) {
+            return -11;
+        }
+    };
     const firn = {
         write(fd, p, n) {
             if (fd !== 1 && fd !== 2) return -9;
-            lines[fd] += dec[fd].decode(bytes(p, n), { stream: true });
+            lines[fd] += dec[fd].decode(unshared(p, n), { stream: true });
             let i;
             while ((i = lines[fd].indexOf('\n')) >= 0) {
                 (fd === 1 ? console.log : console.error)(lines[fd].slice(0, i));
@@ -65,7 +135,16 @@ const firnTag = document.currentScript;
             return BigInt(Math.round((clk === 0 ? Date.now() : performance.now()) * 1e6));
         },
         random(p, n) {
-            for (let k = 0; k < n; k += 65536) crypto.getRandomValues(bytes(p + k, Math.min(65536, n - k)));
+            for (let k = 0; k < n; k += 65536) {
+                const len = Math.min(65536, n - k);
+                if (isShared()) {
+                    const tmp = new Uint8Array(len);
+                    crypto.getRandomValues(tmp);
+                    bytes(p + k, len).set(tmp);
+                } else {
+                    crypto.getRandomValues(bytes(p + k, len));
+                }
+            }
             return n;
         },
         sleep_ns(ns) { // there is no sleeping on a page: wait it out
@@ -73,6 +152,7 @@ const firnTag = document.currentScript;
             while (performance.now() < until) { /* spin */ }
             return 0;
         },
+        thread_spawn: spawnWorker,
     };
     // THE FRAME CLOCK (lib/plat/web.fi, ONLY WHAT CHANGED): no loop of
     // our own. A frame is asked for when something came in and afterwards
@@ -158,6 +238,15 @@ const firnTag = document.currentScript;
     // new one) or the canvas got another size.
     let img = null;
     const image = (p, w, h) => {
+        if (isShared()) {
+            // Canvas2D ImageData rejects SharedArrayBuffer views: reuse one unshared copy buffer.
+            if (!img || img.width !== w || img.height !== h || img.firnShared !== true) {
+                img = new ImageData(w, h);
+                img.firnShared = true;
+            }
+            img.data.set(new Uint8ClampedArray(mem.buffer, p >>> 0, w * h * 4));
+            return img;
+        }
         if (!img || img.data.buffer !== mem.buffer || img.firnP !== p || img.width !== w || img.height !== h) {
             img = new ImageData(new Uint8ClampedArray(mem.buffer, p >>> 0, w * h * 4), w, h);
             img.firnP = p;
@@ -406,7 +495,7 @@ const firnTag = document.currentScript;
     let gl = null;
     const O = [null];
     const obj = (o) => { if (!o) return 0; O.push(o); return O.length - 1; };
-    const u8 = (p, n) => new Uint8Array(mem.buffer, p >>> 0, n >>> 0);
+    const u8 = (p, n) => isShared() ? new Uint8Array(mem.buffer, p >>> 0, n >>> 0).slice() : new Uint8Array(mem.buffer, p >>> 0, n >>> 0);
     Object.assign(env, {
         firn_gl_init(flags) {
             if (gl) return 1;
@@ -438,10 +527,11 @@ const firnTag = document.currentScript;
                 return sh;
             };
             const vs = mk(gl.VERTEX_SHADER, str(vp, vn)); if (!vs) return 0;
-            const fs = mk(gl.FRAGMENT_SHADER, str(fp, fn)); if (!fs) return 0;
+            const fs = mk(gl.FRAGMENT_SHADER, str(fp, fn)); if (!fs) { gl.deleteShader(vs); return 0; }
             const pr = gl.createProgram();
             gl.attachShader(pr, vs); gl.attachShader(pr, fs); gl.linkProgram(pr);
-            if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) { put(gl.getProgramInfoLog(pr), lp, lcap); return 0; }
+            gl.deleteShader(vs); gl.deleteShader(fs);
+            if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) { put(gl.getProgramInfoLog(pr), lp, lcap); gl.deleteProgram(pr); return 0; }
             return obj(pr);
         },
         firn_gl_use_program(p) { gl.useProgram(O[p]); },
@@ -492,7 +582,16 @@ const firnTag = document.currentScript;
         firn_gl_clear(m) { gl.clear(m); },
         firn_gl_draw_arrays(m, f, c) { gl.drawArrays(m, f, c); },
         firn_gl_draw_arrays_instanced(m, f, c, n) { gl.drawArraysInstanced(m, f, c, n); },
-        firn_gl_read_pixels(x, y, w, h, p) { gl.readPixels(x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, u8(p, w * h * 4)); },
+        firn_gl_read_pixels(x, y, w, h, p) {
+            const len = w * h * 4;
+            if (isShared()) {
+                const tmp = new Uint8Array(len);
+                gl.readPixels(x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, tmp);
+                bytes(p, len).set(tmp);
+            } else {
+                gl.readPixels(x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, bytes(p, len));
+            }
+        },
         firn_gl_delete(kind, id) {
             const o = O[id]; if (!o) return;
             [null, 'deleteTexture', 'deleteBuffer', 'deleteFramebuffer', 'deleteProgram', 'deleteShader', 'deleteVertexArray']
@@ -537,15 +636,29 @@ const firnTag = document.currentScript;
         : { firn_web_face_size: () => 0, firn_web_face_read: () => 0 });
     if (window.firnFacesPrefetch && firnTag.dataset.facesPrefetch === 'yes') window.firnFacesPrefetch();
     const wasmAsked = fetch(wasm);
-    let instance;
     const resp = await wasmAsked;
-    if (WebAssembly.instantiateStreaming && (resp.headers.get('Content-Type') || '').startsWith('application/wasm')) {
-        ({ instance } = await WebAssembly.instantiateStreaming(resp, { firn, env }));
+    if (WebAssembly.compileStreaming && (resp.headers.get('Content-Type') || '').startsWith('application/wasm')) {
+        compiledMod = await WebAssembly.compileStreaming(resp);
     } else {
-        ({ instance } = await WebAssembly.instantiate(await resp.arrayBuffer(), { firn, env }));
+        compiledMod = await WebAssembly.compile(await resp.arrayBuffer());
     }
+    const memImp = WebAssembly.Module.imports(compiledMod).find((im) => im.kind === 'memory');
+    if (memImp) {
+        const secs = WebAssembly.Module.customSections(compiledMod, 'firn.memory');
+        if (secs.length && secs[0].byteLength >= 12) {
+            const dv = new DataView(secs[0]);
+            const initial = dv.getUint32(0, true);
+            const maximum = dv.getUint32(4, true);
+            const shared = (dv.getUint32(8, true) & 1) !== 0;
+            mem = new WebAssembly.Memory({ initial, maximum, shared });
+        } else {
+            mem = new WebAssembly.Memory({ initial: 256, maximum: 16384, shared: true });
+        }
+        if (memImp.module === 'env') env[memImp.name] = mem;
+    }
+    const instance = await WebAssembly.instantiate(compiledMod, { firn, env });
     x = instance.exports;
-    mem = x.memory;
+    if (!mem) mem = x.memory;
     window.firnExports = x; // for tests (a page's own exported stopwatch)
     onDemand = typeof x.firn_web_clock === 'function' && x.firn_web_clock() >= 2;
     if (assetAsked.length && typeof x.firn_web_asset === 'function') {

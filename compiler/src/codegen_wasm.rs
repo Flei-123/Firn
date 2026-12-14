@@ -131,6 +131,7 @@ use crate::fir::{BinOp, BlockId, CmpOp, FTy, Func, Inst, Module, Op, Term, UnOp,
 use crate::syscalls::{self, Wasm as Sys};
 use crate::wasm_cfg::{self, Cfg};
 use crate::wasm_enc::{self as w, Ins, VT};
+use crate::wasm_threads::{self, ThreadsMode, WasmOptions};
 use std::collections::VecDeque;
 use crate::fx::{HashMap, HashSet};
 
@@ -182,6 +183,9 @@ const H_SLEEP: u32 = 5;
 const G_SP: u32 = 0;
 const G_HEAP_TOP: u32 = 1;
 const G_FREE: u32 = 2;
+/// Threaded-mode per-instance globals (heap_top/free_list live in shared memory).
+const G_TP: u32 = 1;
+const G_TID: u32 = 2;
 
 /// Round OPT-GENERAL: is WebAssembly SIMD switched on? (`FIRN_WASM_NO_SIMD=1`
 /// restores the refusal of every `v128`, for an engine without SIMD.)
@@ -431,6 +435,10 @@ struct Gen<'a> {
     types: std::sync::Mutex<Vec<w::FuncType>>,
     /// function name -> address of its function record
     records: HashMap<String, u32>,
+    /// emit shared memory + `0xFE` atomics + thread primitives
+    threaded: bool,
+    g_tp: Option<u32>,
+    g_tid: Option<u32>,
 }
 
 impl<'a> Gen<'a> {
@@ -459,6 +467,9 @@ struct Rt {
     panic: u32,
     dec: u32,
     overflow: u32,
+    arch_prctl: Option<u32>,
+    thread_spawn_rt: Option<u32>,
+    thread_start_wasm: Option<u32>,
 }
 
 /// Runtime data addresses.
@@ -481,17 +492,17 @@ struct Refusal {
     what: String,
 }
 
-pub fn emit(m: &Module, names: bool) -> Result<Output, String> {
+pub fn emit(m: &Module, opts: WasmOptions) -> Result<Output, String> {
     if crate::prof::is_kernel() {
         return Err("--target=wasm32-browser does not support the kernel profile: a browser page is no bare machine".into());
     }
     if !m.funcs.iter().any(|f| f.name == "main") {
         return Err("no entry point: 'fn main() -> i32' is missing".to_string());
     }
-    emit_inner(m, names)
+    emit_inner(m, opts)
 }
 
-fn emit_inner(m: &Module, names: bool) -> Result<Output, String> {
+fn emit_inner(m: &Module, opts: WasmOptions) -> Result<Output, String> {
     // ------------------------------------------------ 1. the data texts
     let mut img = Image::default();
     let gc_active = crate::gc::runtime_active();
@@ -540,6 +551,9 @@ fn emit_inner(m: &Module, names: bool) -> Result<Output, String> {
         }
     }
     let mut refusals: Vec<Refusal> = Vec::new();
+    let mut mprotect_refusals: Vec<Refusal> = Vec::new();
+    let mut uses_threads = false;
+    let mut has_thread_spawn = false;
     let mut externs_sig: Vec<(String, w::FuncType)> = Vec::new();
     let mut fnref_targets: Vec<String> = Vec::new();
     let mut direct_targets: Vec<String> = Vec::new();
@@ -624,6 +638,16 @@ fn emit_inner(m: &Module, names: bool) -> Result<Output, String> {
                             None => refusals.push(Refusal { func: name.clone(), what: "a system call with a computed number (it is translated at compile time, see syscalls.rs)".into() }),
                             Some(nr) => {
                                 let nr = *nr as i64;
+                                if nr == 158 && opts.threads != ThreadsMode::Off {
+                                    uses_threads = true;
+                                } else if nr == 10 && opts.threads != ThreadsMode::Off {
+                                    // Guard-page mprotect in thread_start is a no-op when threads are active,
+                                    // but single-threaded programs keep the compile-time refusal.
+                                    mprotect_refusals.push(Refusal {
+                                        func: name.clone(),
+                                        what: "system call 'mprotect' (10) -- WebAssembly memory has no page protection".into(),
+                                    });
+                                } else {
                                 match syscalls::wasm(nr) {
                                     None => refusals.push(Refusal { func: name.clone(), what: format!("system call {} -- it is not in the table of syscalls.rs", nr) }),
                                     Some((nm, Sys::Missing(why))) => refusals.push(Refusal { func: name.clone(), what: format!("system call '{}' ({}) -- {}", nm, nr, why) }),
@@ -640,6 +664,7 @@ fn emit_inner(m: &Module, names: bool) -> Result<Output, String> {
                                     }
                                     Some(_) => {}
                                 }
+                                }
                             }
                         }
                     }
@@ -649,7 +674,22 @@ fn emit_inner(m: &Module, names: bool) -> Result<Output, String> {
                         }
                     }
                     Op::Asm { .. } => refusals.push(Refusal { func: name.clone(), what: "inline assembler (it is x86 text)".into() }),
-                    Op::ThreadSpawn { .. } => refusals.push(Refusal { func: name.clone(), what: "a thread start (threads are not supported on wasm32 yet)".into() }),
+                    Op::ThreadSpawn { .. } => {
+                        if opts.threads == ThreadsMode::Off {
+                            refusals.push(Refusal { func: name.clone(), what: "a thread start (--wasm-threads=off disables wasm32 threads)".into() });
+                        } else {
+                            uses_threads = true;
+                            has_thread_spawn = true;
+                            if by_name.contains_key(crate::thread::ENTRY) {
+                                callees.push(crate::thread::ENTRY.to_string());
+                            } else {
+                                refusals.push(Refusal {
+                                    func: name.clone(),
+                                    what: format!("a thread start without '{}'", crate::thread::ENTRY),
+                                });
+                            }
+                        }
+                    }
                     Op::CheckedBin { msg, .. } | Op::CheckedCast { msg, .. } | Op::CheckedIdx { msg, .. } | Op::CheckedIdxV { msg, .. } => {
                         if !msgs.contains(msg) {
                             msgs.push(msg.clone());
@@ -678,6 +718,14 @@ fn emit_inner(m: &Module, names: bool) -> Result<Output, String> {
             }
         }
         calls.insert(name, callees);
+    }
+    let threaded = match opts.threads {
+        ThreadsMode::On => true,
+        ThreadsMode::Off => false,
+        ThreadsMode::Auto => uses_threads,
+    };
+    if !threaded {
+        refusals.extend(mprotect_refusals);
     }
     if !refusals.is_empty() {
         let mut out = String::new();
@@ -717,11 +765,24 @@ fn emit_inner(m: &Module, names: bool) -> Result<Output, String> {
     let emitted: Vec<usize> = (0..m.funcs.len()).filter(|i| seen.contains(&m.funcs[*i].name)).collect();
 
     // ------------------------------------------------ 3. function indices
-    let mut wm = w::Module { names, ..Default::default() };
+    let mut wm = w::Module { names: opts.names, ..Default::default() };
     for (nm, ps, rs) in HOST.iter() {
         let t = wm.type_index(w::FuncType { params: ps.to_vec(), results: rs.to_vec() });
         wm.imports.push(w::Import { module: "firn".into(), name: nm.to_string(), ty: t, sym: format!("firn.{}", nm) });
     }
+    let h_thread_spawn = if has_thread_spawn {
+        let t = wm.type_index(w::FuncType { params: vec![VT::I32, VT::I32, VT::I32], results: vec![VT::I32] });
+        let idx = wm.imports.len() as u32;
+        wm.imports.push(w::Import {
+            module: "firn".into(),
+            name: "thread_spawn".into(),
+            ty: t,
+            sym: "firn.thread_spawn".into(),
+        });
+        Some(idx)
+    } else {
+        None
+    };
     let mut externs: HashMap<String, (u32, w::FuncType)> = HashMap::default();
     for (nm, sig) in &externs_sig {
         let link = crate::extfn::extern_link_name(nm).unwrap_or_else(|| nm.clone());
@@ -751,6 +812,9 @@ fn emit_inner(m: &Module, names: bool) -> Result<Output, String> {
         panic: take(),
         dec: take(),
         overflow: take(),
+        arch_prctl: if threaded { Some(take()) } else { None },
+        thread_spawn_rt: if has_thread_spawn { Some(take()) } else { None },
+        thread_start_wasm: if has_thread_spawn { Some(take()) } else { None },
     };
     // Function records point at a SHIM for every function that is not a
     // closure body: the call through a record passes the record as one
@@ -852,21 +916,44 @@ fn emit_inner(m: &Module, names: bool) -> Result<Output, String> {
         img.secs[*s][o..o + 8].copy_from_slice(&v.to_le_bytes());
     }
     let gc_state = img.addr(crate::gc::STATE_LABEL).unwrap_or(0);
-    let stack_limit = data_end;
-    let stack_top = data_end + STACK_SIZE;
+    // In threaded mode reserve a 32-byte control block outside all data segments
+    // for passive-data init state, allocator lock/heap_top/free_list, and next TID.
+    let rt_ctrl = data_end;
+    let stack_limit = if threaded { data_end + wasm_threads::CTRL_SIZE } else { data_end };
+    let stack_top = stack_limit + STACK_SIZE;
     let heap_base = align_up(stack_top as u64, PAGE as u64) as u32;
     wm.memory_pages = heap_base / PAGE;
+    let mut passive_segs: Vec<(u32, u32)> = Vec::new();
     for s in 0..4 {
         let bytes = &img.secs[s];
         // Trailing zeros need no segment: the memory starts zeroed.
         let used = bytes.iter().rposition(|b| *b != 0).map(|p| p + 1).unwrap_or(0);
         if used > 0 {
+            if threaded {
+                passive_segs.push((img.base[s], used as u32));
+            }
             wm.data.push((img.base[s], bytes[..used].to_vec()));
         }
     }
+    if threaded {
+        let max_pages = opts.max_memory_pages.max(wm.memory_pages).min(wasm_threads::MAX_MEMORY_PAGES);
+        wm.memory_max_pages = Some(max_pages);
+        wm.memory_shared = true;
+        wm.memory_import = Some(("env".into(), "memory".into()));
+        wm.passive_data = true;
+        wm.custom_sections.push((
+            wasm_threads::MEMORY_CUSTOM_SECTION.into(),
+            wasm_threads::memory_section_payload(wm.memory_pages, max_pages, true),
+        ));
+    }
     wm.globals.push(w::Global { vt: VT::I32, mutable: true, init: stack_top as i64, sym: "__sp".into() });
-    wm.globals.push(w::Global { vt: VT::I32, mutable: true, init: heap_base as i64, sym: "__heap_top".into() });
-    wm.globals.push(w::Global { vt: VT::I32, mutable: true, init: 0, sym: "__free_list".into() });
+    if threaded {
+        wm.globals.push(w::Global { vt: VT::I64, mutable: true, init: 0, sym: "__tp".into() });
+        wm.globals.push(w::Global { vt: VT::I32, mutable: true, init: 1, sym: "__tid".into() });
+    } else {
+        wm.globals.push(w::Global { vt: VT::I32, mutable: true, init: heap_base as i64, sym: "__heap_top".into() });
+        wm.globals.push(w::Global { vt: VT::I32, mutable: true, init: 0, sym: "__free_list".into() });
+    }
 
     // ------------------------------------------------ 6. who may collect
     let mut may_collect: HashSet<String> = HashSet::default();
@@ -874,6 +961,15 @@ fn emit_inner(m: &Module, names: bool) -> Result<Output, String> {
         for r in ["gc_init", "gc_collect", "__gc_alloc_raw", "__gc_collect_now"] {
             if seen.contains(r) {
                 may_collect.insert(r.to_string());
+            }
+        }
+        if threaded {
+            // Any thread may park at a safepoint or blocking wait while another
+            // thread stops the world and scans its shadow stack.
+            for r in ["__thread_park", "__thread_blocked_an", "__thread_safepoint"] {
+                if seen.contains(r) {
+                    may_collect.insert(r.to_string());
+                }
             }
         }
         // A function whose body calls through a pointer, or calls the host,
@@ -933,6 +1029,9 @@ fn emit_inner(m: &Module, names: bool) -> Result<Output, String> {
         labels,
         types: std::sync::Mutex::new(std::mem::take(&mut wm.types)),
         records,
+        threaded,
+        g_tp: if threaded { Some(G_TP) } else { None },
+        g_tid: if threaded { Some(G_TID) } else { None },
     };
 
     // ------------------------------------------------ 7. the functions
@@ -1022,6 +1121,22 @@ fn emit_inner(m: &Module, names: bool) -> Result<Output, String> {
         main_ret: class(main_f.ret),
         handler: handler.as_ref().and_then(|h| g.fidx.get(h).copied()),
         handler_ret,
+        threaded,
+        rt_ctrl,
+        passive_segs,
+        g_sp: G_SP,
+        g_tp: g.g_tp,
+        g_tid: g.g_tid,
+        arch_prctl: rt.arch_prctl,
+        thread_spawn_rt: rt.thread_spawn_rt,
+        thread_start_wasm: rt.thread_start_wasm,
+        h_thread_spawn,
+        thread_entry: g.fidx.get(crate::thread::ENTRY).copied(),
+        thread_entry_has_ret: g
+            .by_name
+            .get(crate::thread::ENTRY)
+            .and_then(|&i| class(m.funcs[i].ret))
+            .is_some(),
     })?;
     for (n, _) in &shims {
         let f = &m.funcs[g.by_name[n]];
@@ -1041,6 +1156,9 @@ fn emit_inner(m: &Module, names: bool) -> Result<Output, String> {
     // ------------------------------------------------ 9. exports
     wm.exports.push(w::Export { name: "memory".into(), kind: w::ExportKind::Memory, index: 0 });
     wm.exports.push(w::Export { name: "_start".into(), kind: w::ExportKind::Func, index: rt.start });
+    if let Some(tsw) = rt.thread_start_wasm {
+        wm.exports.push(w::Export { name: "__thread_start_wasm".into(), kind: w::ExportKind::Func, index: tsw });
+    }
     for (x, n) in &exports {
         wm.exports.push(w::Export { name: x.clone(), kind: w::ExportKind::Func, index: g.fidx[n] });
     }
@@ -2611,47 +2729,63 @@ impl<'a> Fx<'a> {
                 self.ins(Ins::MemoryFill);
             }
             Op::AtomicAdd { addr, val } => {
-                // One thread: a plain read-add-write IS atomic. The result is
-                // the OLD value, as `lock xadd` gives it.
-                let a = self.tmp(VT::I32);
-                let old = self.tmp(VT::I64);
-                self.addr(*addr);
-                self.ins(Ins::LocalTee(a));
-                self.ins(Ins::Load(w::I64_LOAD, 0));
-                self.ins(Ins::LocalSet(old));
-                self.ins(Ins::LocalGet(a));
-                self.ins(Ins::LocalGet(old));
-                self.get(*val, VT::I64);
-                self.num(w::I64_ADD);
-                self.ins(Ins::Store(w::I64_STORE, 0));
-                self.ins(Ins::LocalGet(old));
-                self.put(i, VT::I64);
-                self.release(VT::I32, a);
-                self.release(VT::I64, old);
+                if self.g.threaded {
+                    self.addr(*addr);
+                    self.get(*val, VT::I64);
+                    self.ins(Ins::AtomicMem(w::I64_ATOMIC_RMW_ADD, 0));
+                    self.put(i, VT::I64);
+                } else {
+                    // Single-threaded module: plain read-add-write yields OLD value.
+                    let a = self.tmp(VT::I32);
+                    let old = self.tmp(VT::I64);
+                    self.addr(*addr);
+                    self.ins(Ins::LocalTee(a));
+                    self.ins(Ins::Load(w::I64_LOAD, 0));
+                    self.ins(Ins::LocalSet(old));
+                    self.ins(Ins::LocalGet(a));
+                    self.ins(Ins::LocalGet(old));
+                    self.get(*val, VT::I64);
+                    self.num(w::I64_ADD);
+                    self.ins(Ins::Store(w::I64_STORE, 0));
+                    self.ins(Ins::LocalGet(old));
+                    self.put(i, VT::I64);
+                    self.release(VT::I32, a);
+                    self.release(VT::I64, old);
+                }
             }
             Op::AtomicCas { addr, erw, new } => {
-                let a = self.tmp(VT::I32);
-                let old = self.tmp(VT::I64);
-                self.addr(*addr);
-                self.ins(Ins::LocalTee(a));
-                self.ins(Ins::Load(w::I64_LOAD, 0));
-                self.ins(Ins::LocalTee(old));
-                self.get(*erw, VT::I64);
-                self.num(w::I64_EQ);
-                self.ins(Ins::If);
-                self.ins(Ins::LocalGet(a));
-                self.get(*new, VT::I64);
-                self.ins(Ins::Store(w::I64_STORE, 0));
-                self.ins(Ins::End);
-                self.ins(Ins::LocalGet(old));
-                self.put(i, VT::I64);
-                self.release(VT::I32, a);
-                self.release(VT::I64, old);
+                if self.g.threaded {
+                    self.addr(*addr);
+                    self.get(*erw, VT::I64);
+                    self.get(*new, VT::I64);
+                    self.ins(Ins::AtomicMem(w::I64_ATOMIC_RMW_CMPXCHG, 0));
+                    self.put(i, VT::I64);
+                } else {
+                    let a = self.tmp(VT::I32);
+                    let old = self.tmp(VT::I64);
+                    self.addr(*addr);
+                    self.ins(Ins::LocalTee(a));
+                    self.ins(Ins::Load(w::I64_LOAD, 0));
+                    self.ins(Ins::LocalTee(old));
+                    self.get(*erw, VT::I64);
+                    self.num(w::I64_EQ);
+                    self.ins(Ins::If);
+                    self.ins(Ins::LocalGet(a));
+                    self.get(*new, VT::I64);
+                    self.ins(Ins::Store(w::I64_STORE, 0));
+                    self.ins(Ins::End);
+                    self.ins(Ins::LocalGet(old));
+                    self.put(i, VT::I64);
+                    self.release(VT::I32, a);
+                    self.release(VT::I64, old);
+                }
             }
             Op::ThreadSelf => {
-                // No thread pointer exists -- the value `fs` has before any
-                // `arch_prctl`, which is what `__thread_tcb` checks for.
-                self.ins(Ins::I64Const(0));
+                if let Some(g_tp) = self.g.g_tp {
+                    self.ins(Ins::GlobalGet(g_tp));
+                } else {
+                    self.ins(Ins::I64Const(0));
+                }
                 self.put(i, VT::I64);
             }
             Op::MemCopy { dst, src, n, esz } => self.mem_copy(*dst, *src, *n, *esz),
@@ -2725,7 +2859,17 @@ impl<'a> Fx<'a> {
                     return Err(format!("wasm32: SIMD instruction in '{}' (refused)", f.name));
                 }
             }
-            Op::Asm { .. } | Op::ThreadSpawn { .. } => {
+            Op::ThreadSpawn { arg, stack, ctid } => {
+                let Some(rt_spawn) = self.g.rt.thread_spawn_rt else {
+                    return Err(format!("wasm32: '{}' contains a refused thread spawn", f.name));
+                };
+                self.get(*arg, VT::I64);
+                self.get(*stack, VT::I64);
+                self.get(*ctid, VT::I64);
+                self.ins(Ins::Call(rt_spawn));
+                self.put(i, VT::I64);
+            }
+            Op::Asm { .. } => {
                 return Err(format!("wasm32: '{}' contains an instruction this target refuses", f.name))
             }
         }
@@ -3783,11 +3927,37 @@ impl<'a> Fx<'a> {
             .and_then(|a| self.consts.get(a))
             .copied()
             .ok_or("internal error: wasm32: system call number is not a constant")? as i64;
-        let (_, form) = syscalls::wasm(nr).ok_or("internal error: wasm32: system call without a translation")?;
         let arg = |fx: &mut Fx, k: usize, vt: VT| match args.get(k) {
             Some(a) => fx.get(*a, vt),
             None => fx.zero(vt),
         };
+        if self.g.threaded {
+            match nr {
+                10 => {
+                    // mprotect(guard page): no per-page protection in Wasm linear memory.
+                    self.ins(Ins::I64Const(0));
+                    self.put(i, VT::I64);
+                    return Ok(());
+                }
+                158 => {
+                    let f = self.g.rt.arch_prctl.ok_or("internal error: wasm32: missing __firn_arch_prctl")?;
+                    arg(self, 1, VT::I64);
+                    arg(self, 2, VT::I64);
+                    self.ins(Ins::Call(f));
+                    self.put(i, VT::I64);
+                    return Ok(());
+                }
+                186 => {
+                    let g_tid = self.g.g_tid.ok_or("internal error: wasm32: missing __tid global")?;
+                    self.ins(Ins::GlobalGet(g_tid));
+                    self.num(w::I64_EXTEND_I32_U);
+                    self.put(i, VT::I64);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        let (_, form) = syscalls::wasm(nr).ok_or("internal error: wasm32: system call without a translation")?;
         match form {
             Sys::Write | Sys::Read => {
                 arg(self, 1, VT::I32);
@@ -3838,6 +4008,9 @@ impl<'a> Fx<'a> {
                 arg(self, 1, VT::I64);
                 arg(self, 2, VT::I64);
                 arg(self, 3, VT::I64);
+                if self.g.threaded {
+                    arg(self, 4, VT::I64);
+                }
                 self.ins(Ins::Call(self.g.rt.futex));
                 self.put(i, VT::I64);
             }

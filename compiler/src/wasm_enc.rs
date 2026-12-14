@@ -94,6 +94,11 @@ pub struct Mem(pub u8, pub &'static str, pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Simd(pub u32, pub &'static str);
 
+/// A threads/atomics memory instruction behind the `0xFE` prefix:
+/// sub-opcode, WAT mnemonic, and natural log2 alignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtomicMem(pub u8, pub &'static str, pub u32);
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ins {
     Unreachable,
@@ -125,6 +130,14 @@ pub enum Ins {
     MemoryGrow,
     MemoryCopy,
     MemoryFill,
+    /// `memory.init <data_idx> 0` (`0xFC 0x08`) for passive data segments
+    MemoryInit(u32),
+    /// `data.drop <data_idx>` (`0xFC 0x09`)
+    DataDrop(u32),
+    /// `atomic.fence` (`0xFE 0x03 0x00`)
+    AtomicFence,
+    /// `0xFE` atomic load/store/RMW/cmpxchg/wait/notify with offset immediate
+    AtomicMem(AtomicMem, u32),
     I32Const(i32),
     I64Const(i64),
     /// the bit pattern
@@ -307,10 +320,21 @@ pub struct Module {
     /// table index of the first entry of `table`; everything below is null
     pub table_base: u32,
     pub memory_pages: u32,
+    /// optional upper bound on memory pages (required when `memory_shared` is set)
+    pub memory_max_pages: Option<u32>,
+    /// emit a shared memory (WebAssembly threads proposal, limits flag bit 1)
+    pub memory_shared: bool,
+    /// when `Some((module, name))`, import memory 0 instead of defining section 5
+    pub memory_import: Option<(String, String)>,
     pub globals: Vec<Global>,
     pub exports: Vec<Export>,
-    /// active data segments: (address, octets)
+    /// data segments: (address, octets); address is ignored when `passive_data` is set
     pub data: Vec<(u32, Vec<u8>)>,
+    /// emit passive data segments (plus DataCount section 12) so worker instantiation
+    /// never overwrites live shared memory
+    pub passive_data: bool,
+    /// extra custom sections `(name, payload)` written after data
+    pub custom_sections: Vec<(String, Vec<u8>)>,
     /// write the `name` custom section (function names for stack traces)
     pub names: bool,
 }
@@ -356,14 +380,21 @@ impl Module {
         }
         section(&mut out, 1, &s);
         // 2 import
-        if !self.imports.is_empty() {
+        let mem_imp = self.memory_import.as_ref();
+        if !self.imports.is_empty() || mem_imp.is_some() {
             let mut s = Vec::new();
-            uleb(&mut s, self.imports.len() as u64);
+            uleb(&mut s, (self.imports.len() + usize::from(mem_imp.is_some())) as u64);
             for im in &self.imports {
                 name(&mut s, &im.module);
                 name(&mut s, &im.name);
                 s.push(0x00);
                 uleb(&mut s, im.ty as u64);
+            }
+            if let Some((mmod, mname)) = mem_imp {
+                name(&mut s, mmod);
+                name(&mut s, mname);
+                s.push(0x02);
+                encode_mem_limits(&mut s, self.memory_pages, self.memory_max_pages, self.memory_shared);
             }
             section(&mut out, 2, &s);
         }
@@ -381,12 +412,13 @@ impl Module {
         s.push(0x00);
         uleb(&mut s, self.table_size() as u64);
         section(&mut out, 4, &s);
-        // 5 memory
-        let mut s = Vec::new();
-        uleb(&mut s, 1);
-        s.push(0x00);
-        uleb(&mut s, self.memory_pages as u64);
-        section(&mut out, 5, &s);
+        // 5 memory (omitted when memory 0 comes from section 2)
+        if mem_imp.is_none() {
+            let mut s = Vec::new();
+            uleb(&mut s, 1);
+            encode_mem_limits(&mut s, self.memory_pages, self.memory_max_pages, self.memory_shared);
+            section(&mut out, 5, &s);
+        }
         // 6 global
         if !self.globals.is_empty() {
             let mut s = Vec::new();
@@ -434,6 +466,12 @@ impl Module {
             }
             section(&mut out, 9, &s);
         }
+        // 12 datacount (must precede section 10 whenever memory.init/data.drop appear)
+        if self.passive_data && !self.data.is_empty() {
+            let mut s = Vec::new();
+            uleb(&mut s, self.data.len() as u64);
+            section(&mut out, 12, &s);
+        }
         // 10 code
         let mut s = Vec::new();
         uleb(&mut s, self.funcs.len() as u64);
@@ -458,14 +496,24 @@ impl Module {
             let mut s = Vec::new();
             uleb(&mut s, self.data.len() as u64);
             for (addr, bytes) in &self.data {
-                s.push(0x00);
-                s.push(0x41);
-                sleb(&mut s, *addr as i32 as i64);
-                s.push(0x0B);
+                if self.passive_data {
+                    s.push(0x01);
+                } else {
+                    s.push(0x00);
+                    s.push(0x41);
+                    sleb(&mut s, *addr as i32 as i64);
+                    s.push(0x0B);
+                }
                 uleb(&mut s, bytes.len() as u64);
                 s.extend_from_slice(bytes);
             }
             section(&mut out, 11, &s);
+        }
+        for (cname, payload) in &self.custom_sections {
+            let mut s = Vec::new();
+            name(&mut s, cname);
+            s.extend_from_slice(payload);
+            section(&mut out, 0, &s);
         }
         // custom "name": function names, so that a trap in the browser
         // names the Firn function it happened in.
@@ -524,6 +572,15 @@ impl Module {
                 im.module, im.name, im.sym, im.ty
             );
         }
+        if let Some((mmod, mname)) = &self.memory_import {
+            let _ = writeln!(
+                o,
+                "  (import \"{}\" \"{}\" (memory (;0;) {}))",
+                mmod,
+                mname,
+                text_mem_limits(self.memory_pages, self.memory_max_pages, self.memory_shared)
+            );
+        }
         let fsym = |idx: u32| -> String {
             let i = idx as usize;
             if i < self.imports.len() {
@@ -554,7 +611,13 @@ impl Module {
             let _ = writeln!(o, "  )");
         }
         let _ = writeln!(o, "  (table (;0;) {} funcref)", self.table_size());
-        let _ = writeln!(o, "  (memory (;0;) {})", self.memory_pages);
+        if self.memory_import.is_none() {
+            let _ = writeln!(
+                o,
+                "  (memory (;0;) {})",
+                text_mem_limits(self.memory_pages, self.memory_max_pages, self.memory_shared)
+            );
+        }
         for g in &self.globals {
             let init = match g.vt {
                 VT::I64 => format!("(i64.const {})", g.init),
@@ -581,7 +644,11 @@ impl Module {
             let _ = writeln!(o, ")");
         }
         for (addr, bytes) in &self.data {
-            let _ = write!(o, "  (data (i32.const {}) \"", *addr as i32);
+            if self.passive_data {
+                let _ = write!(o, "  (data \"");
+            } else {
+                let _ = write!(o, "  (data (i32.const {}) \"", *addr as i32);
+            }
             for b in bytes {
                 let c = *b;
                 if (0x20..0x7F).contains(&c) && c != b'"' && c != b'\\' {
@@ -650,6 +717,16 @@ fn text_of(i: &Ins, globals: &[Global], fsym: &dyn Fn(u32) -> String) -> String 
         Ins::MemoryGrow => "memory.grow".into(),
         Ins::MemoryCopy => "memory.copy".into(),
         Ins::MemoryFill => "memory.fill".into(),
+        Ins::MemoryInit(seg) => format!("memory.init {}", seg),
+        Ins::DataDrop(seg) => format!("data.drop {}", seg),
+        Ins::AtomicFence => "atomic.fence".into(),
+        Ins::AtomicMem(op, off) => {
+            if *off == 0 {
+                op.1.to_string()
+            } else {
+                format!("{} offset={}", op.1, off)
+            }
+        }
         Ins::I32Const(v) => format!("i32.const {}", v),
         Ins::I64Const(v) => format!("i64.const {}", v),
         // The text form writes a float constant as its exact bit pattern in
@@ -761,6 +838,40 @@ pub fn sleb(out: &mut Vec<u8>, mut v: i64) {
     }
 }
 
+fn encode_mem_limits(out: &mut Vec<u8>, min: u32, max: Option<u32>, shared: bool) {
+    // WebAssembly threads spec: shared memory requires a maximum (flags = 0x03).
+    match (max, shared) {
+        (Some(mx), true) => {
+            out.push(0x03);
+            uleb(out, min as u64);
+            uleb(out, mx as u64);
+        }
+        (None, true) => {
+            out.push(0x03);
+            uleb(out, min as u64);
+            uleb(out, min.max(1) as u64);
+        }
+        (Some(mx), false) => {
+            out.push(0x01);
+            uleb(out, min as u64);
+            uleb(out, mx as u64);
+        }
+        (None, false) => {
+            out.push(0x00);
+            uleb(out, min as u64);
+        }
+    }
+}
+
+fn text_mem_limits(min: u32, max: Option<u32>, shared: bool) -> String {
+    match (max, shared) {
+        (Some(mx), true) => format!("{} {} shared", min, mx),
+        (None, true) => format!("{} {} shared", min, min.max(1)),
+        (Some(mx), false) => format!("{} {}", min, mx),
+        (None, false) => format!("{}", min),
+    }
+}
+
 fn name(out: &mut Vec<u8>, s: &str) {
     uleb(out, s.len() as u64);
     out.extend_from_slice(s.as_bytes());
@@ -844,6 +955,26 @@ fn encode(b: &mut Vec<u8>, i: &Ins) {
             b.push(0xFC);
             uleb(b, 11);
             b.push(0x00);
+        }
+        Ins::MemoryInit(seg) => {
+            b.push(0xFC);
+            uleb(b, 8);
+            uleb(b, *seg as u64);
+            b.push(0x00);
+        }
+        Ins::DataDrop(seg) => {
+            b.push(0xFC);
+            uleb(b, 9);
+            uleb(b, *seg as u64);
+        }
+        Ins::AtomicFence => {
+            b.extend_from_slice(&[0xFE, 0x03, 0x00]);
+        }
+        Ins::AtomicMem(op, off) => {
+            b.push(0xFE);
+            uleb(b, op.0 as u64);
+            uleb(b, op.2 as u64);
+            uleb(b, *off as u64);
         }
         Ins::I32Const(v) => {
             b.push(0x41);
@@ -960,6 +1091,77 @@ pub const F32X4_PMAX: Simd = Simd(0xEB, "f32x4.pmax");
 pub const I32X4_TRUNC_SAT_F32X4_S: Simd = Simd(0xF8, "i32x4.trunc_sat_f32x4_s");
 pub const F32X4_CONVERT_I32X4_S: Simd = Simd(0xFA, "f32x4.convert_i32x4_s");
 
+
+// ---------------------------------------------------- Threads / Atomics (0xFE)
+// Standard WebAssembly threads proposal encodings; checked against
+// `wat2wasm --enable-threads` and `wasm-validate --enable-threads`.
+
+#[allow(dead_code)]
+pub const MEMORY_ATOMIC_NOTIFY: AtomicMem = AtomicMem(0x00, "memory.atomic.notify", 2);
+#[allow(dead_code)]
+pub const MEMORY_ATOMIC_WAIT32: AtomicMem = AtomicMem(0x01, "memory.atomic.wait32", 2);
+#[allow(dead_code)]
+pub const MEMORY_ATOMIC_WAIT64: AtomicMem = AtomicMem(0x02, "memory.atomic.wait64", 3);
+
+#[allow(dead_code)]
+pub const I32_ATOMIC_LOAD: AtomicMem = AtomicMem(0x10, "i32.atomic.load", 2);
+#[allow(dead_code)]
+pub const I64_ATOMIC_LOAD: AtomicMem = AtomicMem(0x11, "i64.atomic.load", 3);
+#[allow(dead_code)]
+pub const I32_ATOMIC_LOAD8_U: AtomicMem = AtomicMem(0x12, "i32.atomic.load8_u", 0);
+#[allow(dead_code)]
+pub const I32_ATOMIC_LOAD16_U: AtomicMem = AtomicMem(0x13, "i32.atomic.load16_u", 1);
+#[allow(dead_code)]
+pub const I64_ATOMIC_LOAD8_U: AtomicMem = AtomicMem(0x14, "i64.atomic.load8_u", 0);
+#[allow(dead_code)]
+pub const I64_ATOMIC_LOAD16_U: AtomicMem = AtomicMem(0x15, "i64.atomic.load16_u", 1);
+#[allow(dead_code)]
+pub const I64_ATOMIC_LOAD32_U: AtomicMem = AtomicMem(0x16, "i64.atomic.load32_u", 2);
+
+#[allow(dead_code)]
+pub const I32_ATOMIC_STORE: AtomicMem = AtomicMem(0x17, "i32.atomic.store", 2);
+#[allow(dead_code)]
+pub const I64_ATOMIC_STORE: AtomicMem = AtomicMem(0x18, "i64.atomic.store", 3);
+#[allow(dead_code)]
+pub const I32_ATOMIC_STORE8: AtomicMem = AtomicMem(0x19, "i32.atomic.store8", 0);
+#[allow(dead_code)]
+pub const I32_ATOMIC_STORE16: AtomicMem = AtomicMem(0x1A, "i32.atomic.store16", 1);
+#[allow(dead_code)]
+pub const I64_ATOMIC_STORE8: AtomicMem = AtomicMem(0x1B, "i64.atomic.store8", 0);
+#[allow(dead_code)]
+pub const I64_ATOMIC_STORE16: AtomicMem = AtomicMem(0x1C, "i64.atomic.store16", 1);
+#[allow(dead_code)]
+pub const I64_ATOMIC_STORE32: AtomicMem = AtomicMem(0x1D, "i64.atomic.store32", 2);
+
+#[allow(dead_code)]
+pub const I32_ATOMIC_RMW_ADD: AtomicMem = AtomicMem(0x1E, "i32.atomic.rmw.add", 2);
+#[allow(dead_code)]
+pub const I64_ATOMIC_RMW_ADD: AtomicMem = AtomicMem(0x1F, "i64.atomic.rmw.add", 3);
+#[allow(dead_code)]
+pub const I32_ATOMIC_RMW_SUB: AtomicMem = AtomicMem(0x25, "i32.atomic.rmw.sub", 2);
+#[allow(dead_code)]
+pub const I64_ATOMIC_RMW_SUB: AtomicMem = AtomicMem(0x26, "i64.atomic.rmw.sub", 3);
+#[allow(dead_code)]
+pub const I32_ATOMIC_RMW_AND: AtomicMem = AtomicMem(0x2C, "i32.atomic.rmw.and", 2);
+#[allow(dead_code)]
+pub const I64_ATOMIC_RMW_AND: AtomicMem = AtomicMem(0x2D, "i64.atomic.rmw.and", 3);
+#[allow(dead_code)]
+pub const I32_ATOMIC_RMW_OR: AtomicMem = AtomicMem(0x33, "i32.atomic.rmw.or", 2);
+#[allow(dead_code)]
+pub const I64_ATOMIC_RMW_OR: AtomicMem = AtomicMem(0x34, "i64.atomic.rmw.or", 3);
+#[allow(dead_code)]
+pub const I32_ATOMIC_RMW_XOR: AtomicMem = AtomicMem(0x3A, "i32.atomic.rmw.xor", 2);
+#[allow(dead_code)]
+pub const I64_ATOMIC_RMW_XOR: AtomicMem = AtomicMem(0x3B, "i64.atomic.rmw.xor", 3);
+#[allow(dead_code)]
+pub const I32_ATOMIC_RMW_XCHG: AtomicMem = AtomicMem(0x41, "i32.atomic.rmw.xchg", 2);
+#[allow(dead_code)]
+pub const I64_ATOMIC_RMW_XCHG: AtomicMem = AtomicMem(0x42, "i64.atomic.rmw.xchg", 3);
+#[allow(dead_code)]
+pub const I32_ATOMIC_RMW_CMPXCHG: AtomicMem = AtomicMem(0x48, "i32.atomic.rmw.cmpxchg", 2);
+#[allow(dead_code)]
+pub const I64_ATOMIC_RMW_CMPXCHG: AtomicMem = AtomicMem(0x49, "i64.atomic.rmw.cmpxchg", 3);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1000,5 +1202,106 @@ mod tests {
         m.memory_pages = 1;
         let b = m.to_binary();
         assert_eq!(&b[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn atomic_0xfe_encodings_match_spec() {
+        let mut b = Vec::new();
+        encode(&mut b, &Ins::AtomicMem(MEMORY_ATOMIC_NOTIFY, 0));
+        encode(&mut b, &Ins::AtomicMem(MEMORY_ATOMIC_WAIT32, 4));
+        encode(&mut b, &Ins::AtomicMem(MEMORY_ATOMIC_WAIT64, 0));
+        encode(&mut b, &Ins::AtomicFence);
+        encode(&mut b, &Ins::AtomicMem(I32_ATOMIC_LOAD, 0));
+        encode(&mut b, &Ins::AtomicMem(I64_ATOMIC_LOAD, 0));
+        encode(&mut b, &Ins::AtomicMem(I32_ATOMIC_STORE, 0));
+        encode(&mut b, &Ins::AtomicMem(I64_ATOMIC_STORE, 0));
+        encode(&mut b, &Ins::AtomicMem(I64_ATOMIC_RMW_ADD, 0));
+        encode(&mut b, &Ins::AtomicMem(I64_ATOMIC_RMW_CMPXCHG, 0));
+        encode(&mut b, &Ins::MemoryInit(0));
+        encode(&mut b, &Ins::DataDrop(0));
+        assert_eq!(
+            b,
+            vec![
+                0xFE, 0x00, 0x02, 0x00,
+                0xFE, 0x01, 0x02, 0x04,
+                0xFE, 0x02, 0x03, 0x00,
+                0xFE, 0x03, 0x00,
+                0xFE, 0x10, 0x02, 0x00,
+                0xFE, 0x11, 0x03, 0x00,
+                0xFE, 0x17, 0x02, 0x00,
+                0xFE, 0x18, 0x03, 0x00,
+                0xFE, 0x1F, 0x03, 0x00,
+                0xFE, 0x49, 0x03, 0x00,
+                0xFC, 0x08, 0x00, 0x00,
+                0xFC, 0x09, 0x00,
+            ]
+        );
+        // Verify remaining sub-word load/store and RMW opcodes emit valid 0xFE prefixes.
+        let all = [
+            I32_ATOMIC_LOAD8_U, I32_ATOMIC_LOAD16_U, I64_ATOMIC_LOAD8_U, I64_ATOMIC_LOAD16_U, I64_ATOMIC_LOAD32_U,
+            I32_ATOMIC_STORE8, I32_ATOMIC_STORE16, I64_ATOMIC_STORE8, I64_ATOMIC_STORE16, I64_ATOMIC_STORE32,
+            I32_ATOMIC_RMW_ADD, I32_ATOMIC_RMW_SUB, I64_ATOMIC_RMW_SUB, I32_ATOMIC_RMW_AND, I64_ATOMIC_RMW_AND,
+            I32_ATOMIC_RMW_OR, I64_ATOMIC_RMW_OR, I32_ATOMIC_RMW_XOR, I64_ATOMIC_RMW_XOR,
+            I32_ATOMIC_RMW_XCHG, I64_ATOMIC_RMW_XCHG, I32_ATOMIC_RMW_CMPXCHG,
+        ];
+        for op in all {
+            let mut v = Vec::new();
+            encode(&mut v, &Ins::AtomicMem(op, 0));
+            assert_eq!(v, vec![0xFE, op.0, op.2 as u8, 0x00]);
+        }
+    }
+
+    #[test]
+    fn shared_imported_memory_and_passive_data_sections() {
+        let mut m = Module::default();
+        let t = m.type_index(FuncType { params: vec![], results: vec![] });
+        m.funcs.push(Func {
+            ty: t,
+            locals: vec![],
+            body: vec![
+                Ins::I32Const(4096),
+                Ins::I32Const(0),
+                Ins::I32Const(4),
+                Ins::MemoryInit(0),
+                Ins::DataDrop(0),
+                Ins::AtomicFence,
+            ],
+            sym: "init".into(),
+        });
+        m.memory_pages = 2;
+        m.memory_max_pages = Some(4096);
+        m.memory_shared = true;
+        m.memory_import = Some(("env".into(), "memory".into()));
+        m.passive_data = true;
+        m.data.push((4096, b"firn".to_vec()));
+        m.exports.push(Export { name: "memory".into(), kind: ExportKind::Memory, index: 0 });
+        let bin = m.to_binary();
+        // Walk section IDs: no section 5 (imported in 2), section 12 precedes section 10.
+        let mut pos = 8;
+        let mut ids = Vec::new();
+        while pos < bin.len() {
+            let id = bin[pos];
+            ids.push(id);
+            pos += 1;
+            let mut sz: usize = 0;
+            let mut sh = 0;
+            loop {
+                let byte = bin[pos];
+                pos += 1;
+                sz |= ((byte & 0x7F) as usize) << sh;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+                sh += 7;
+            }
+            pos += sz;
+        }
+        assert_eq!(ids, vec![1, 2, 3, 4, 7, 12, 10, 11]);
+        let txt = m.to_text();
+        assert!(txt.contains("(import \"env\" \"memory\" (memory (;0;) 2 4096 shared))"));
+        assert!(txt.contains("  (data \"firn\")"));
+        assert!(txt.contains("memory.init 0"));
+        assert!(txt.contains("data.drop 0"));
+        assert!(txt.contains("atomic.fence"));
     }
 }
