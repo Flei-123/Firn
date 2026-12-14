@@ -473,23 +473,67 @@ fn editor_cut(e: *mut Editor) -> bool {
     }
 }
 
+// Room a paste may fill: everything the buffer can still take (the
+// selection is replaced, so it counts as free). Before this the paste was
+// cut at the undo budget (4 KB in Jarvis Native) although the field held
+// 16 KB -- long logs lost their tail without any hint.
+fn paste_room(e: *mut Editor) -> usize {
+    let t: *mut textbuf.TextBuf = &(*e).tf
+    let sel: usize = textbuf.tb_sel_b(t) - textbuf.tb_sel_a(t)
+    let room: usize = textbuf.tb_cap(t) - textbuf.tb_len(t) + sel
+    if room < (*e).u_cap {
+        return (*e).u_cap
+    }
+    return room
+}
+
+// A clipboard read cut at `n` can end inside a UTF-8 sequence; drop the
+// incomplete tail so the field never holds a broken character.
+fn utf8_whole(p: u64, n: usize) -> usize {
+    unsafe {
+        var lead: usize = n
+        var back: usize = 0
+        while lead > 0 && back < 4 {
+            lead = lead - 1
+            back = back + 1
+            let b: u8 = *((p + lead as u64) as *mut u8)
+            if (b & (192 as u8)) != (128 as u8) {
+                var len: usize = 1
+                if (b & (224 as u8)) == (192 as u8) { len = 2 }
+                if (b & (240 as u8)) == (224 as u8) { len = 3 }
+                if (b & (248 as u8)) == (240 as u8) { len = 4 }
+                if len > back {
+                    return lead
+                }
+                return n
+            }
+        }
+        return n
+    }
+}
+
 fn editor_paste(e: *mut Editor) -> bool {
     unsafe {
         var small: [u8; 512] = [0; 512]
         var pp: u64 = (&small[0]) as u64
         var cap: usize = 512
         var big: u64 = 0
+        var big_n: usize = 0
         if (*e).multi != 0 && (*e).u_cap > 512 {
-            big = rt.heap_alloc((*e).u_cap)
+            big_n = paste_room(e)
+            big = rt.heap_alloc(big_n)
             if big != 0 {
                 pp = big
-                cap = (*e).u_cap
+                cap = big_n
             }
         }
         var n: usize = 0
         if (*e).ab_da != 0 {
             let f: fn(u64, usize) -> usize = (*e).clip_read
             n = f(pp, cap)
+            if n >= cap {
+                n = utf8_whole(pp, cap)
+            }
         }
         if n == 0 && (*e).ab_n > 0 {
             n = (*e).ab_n
@@ -500,7 +544,7 @@ fn editor_paste(e: *mut Editor) -> bool {
         }
         if n == 0 {
             if big != 0 {
-                rt.heap_free(big, (*e).u_cap)
+                rt.heap_free(big, big_n)
             }
             return false
         }
@@ -532,7 +576,7 @@ fn editor_paste(e: *mut Editor) -> bool {
         editor_push_undo(e, false)
         let ok: bool = textbuf.tb_insert(&(*e).tf, pp, o)
         if big != 0 {
-            rt.heap_free(big, (*e).u_cap)
+            rt.heap_free(big, big_n)
         }
         return ok
     }
