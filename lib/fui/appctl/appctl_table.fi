@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/appctl/appctl_table.fi -- table: node, model and public API.
+// Part of the fui.appctl split; the public door is lib/fui/appctl.fi (see lib/fui/appctl/README.md).
+
+import std.rt
+import fui.app
+import fui.wave11
+import fui.vlist
+import fui.wave8m
+import fui.a11y
+import fui.editor
+import fui.textbuf
+import fui.appctl.appctl_state
+import fui.appctl.appctl_table_input
+
+// ============================================================ TABLE (wave 11, r338)
+//
+//     let t: usize = appctl.table(a, "People", 520, 240, 3, changed)         // 3 columns
+//     appctl.table_col(a, t, 0, "Name", 200, false)                           // title, width in px, read only?
+//     appctl.table_col(a, t, 1, "Age", 80, false)
+//     appctl.table_col(a, t, 2, "ID", 120, true)                              // a read-only column is never edited
+//     let r: usize = appctl.table_add_row(a, t)
+//     appctl.table_set(a, t, r, 0, "Anna")
+//
+// A table is a virtual list (app.vlist_new) with columns: header, divider drag, row selection and keys are the list's.
+// The table adds the DATA (wave11.Cells: text per cell, copied), a click on the header SORTS the rows (numbers as
+// numbers, stable, same arrow in the header), and a CELL CURSOR (column; the row is the list's selection) with the
+// IN-PLACE EDITOR of wave8m.CellEdit: Left / Right move the cursor, F2 / Enter / double click / typing begin editing,
+// Enter commits and goes one row down, Tab / Shift+Tab commit and go to the next / previous editable cell, Esc cancels,
+// a click on another cell commits. `cb(a, id)` runs after a commit, a cancel and a sort; `table_event` says which
+// (TE_*) and `table_event_row/_col` where. The screen reader gets role table, `row` children (the cells joined) with
+// one `cell` child per column (AT-SPI table row / table cell, UIA DataItem / cell; the cell at the cursor column is
+// the focused one) and the description "Cell Name, column 1 of 3, row 2 of 40".
+// A press inside the open editor places the caret (double click = word, triple = all); dragging selects.
+// HONEST: at most 64 columns; the data lives in the table (table_cell reads it); the header row is not a row of the a11y
+// tree (the column titles are in the cell descriptions); no AT-SPI Table interface / UIA Grid pattern yet; no Shift+click.
+
+const K_TABLE: u32 = 33
+const KEY_F2: u32 = 101
+const TE_NONE: u32 = 0
+const TE_MOVED: u32 = 1
+const TE_BEGIN: u32 = 2
+const TE_COMMIT: u32 = 3
+const TE_CANCEL: u32 = 4
+const TE_SORT: u32 = 5
+
+struct Tbl {
+    cells: wave11.Cells,
+    ce: wave8m.CellEdit,
+    ed: editor.Editor,
+    buf: u64,
+    node: usize,
+    ev: u32,
+    ev_row: usize,
+    ev_col: usize,
+    dn: usize,
+    desc: [u8; 160],
+}
+
+fn tbl_blank(cols: usize) -> Tbl {
+    return Tbl { cells: wave11.cells_new(cols), ce: wave8m.cell_new(0, cols), ed: editor.editor_new(), buf: 0, node: appctl_state.NONE,
+        ev: 0 as u32, ev_row: 0, ev_col: 0, dn: 0, desc: [0 as u8; 160] }
+}
+
+fn tbl_of(c: *mut appctl_state.Ctl, i: usize) -> *mut Tbl {
+    unsafe {
+        return (*c).aux[i] as *mut Tbl
+    }
+}
+
+fn tbl_idx(a: *mut app.App, id: usize) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 {
+            return appctl_state.NONE
+        }
+        let i: usize = appctl_state.find(c, id)
+        if i == appctl_state.NONE || (*c).kind[i] != K_TABLE {
+            return appctl_state.NONE
+        }
+        return i
+    }
+}
+
+fn tbl_model(c: *mut appctl_state.Ctl, i: usize) -> *mut vlist.Vlist {
+    unsafe {
+        return app.vlist_model((*c).a, (*c).node[i])
+    }
+}
+
+// the text of a cell for the list painter
+fn tbl_src(ud: u64, row: usize, out: *mut vlist.VRow) {
+    unsafe {
+        let t: *mut Tbl = ud as *mut Tbl
+        let n: usize = wave11.cells_len(&(*t).cells, row, (*out).col)
+        if n > 0 {
+            vlist.vrow_text(out, str { p: wave11.cells_ptr(&(*t).cells, row, (*out).col) as *mut u8, n: n })
+        }
+    }
+}
+
+fn table(a: *mut app.App, name: str, w: usize, h: usize, cols: usize, on_change: fn(*mut app.App, usize)) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).n >= appctl_state.CTL_MAX {
+            return appctl_state.NONE
+        }
+        var probe: [Tbl; 2] = [tbl_blank(cols); 2]
+        let sz: usize = ((&probe[1]) as usize) - ((&probe[0]) as usize)
+        let p: u64 = rt.heap_alloc(sz)
+        if p == 0 {
+            return appctl_state.NONE
+        }
+        let t: *mut Tbl = p as *mut Tbl
+        *t = tbl_blank(cols)
+        (*t).buf = rt.heap_alloc(appctl_state.INPUT_CAP)
+        let ok: bool = editor.editor_init(&(*t).ed, (*t).buf, appctl_state.INPUT_CAP)
+        let node: usize = app.vlist_new(a, name, w, h, 0, tbl_src, p)
+        if node == appctl_state.NONE {
+            return appctl_state.NONE
+        }
+        (*t).node = node
+        let v: *mut vlist.Vlist = app.vlist_model(a, node)
+        vlist.vl_set_columns(v, (*t).cells.cols)
+        let i: usize = appctl_state.add_entry(c, K_TABLE, node)
+        (*c).aux[i] = p as usize
+        appctl_state.set_cb(c, i, on_change)
+        app.vlist_on_sort(a, node, appctl_table_input.tbl_on_sort)
+        app.vlist_on_activate(a, node, appctl_table_input.tbl_on_act)
+        a11y.a11y_set_role(app.ax(a), node, a11y.ROLE_TABLE)
+        a11y.a11y_set_vtable(app.ax(a), node, true)
+        return node
+    }
+}
+
+fn table_col(a: *mut app.App, id: usize, col: usize, title: str, width: usize, readonly: bool) {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return
+        }
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let t: *mut Tbl = tbl_of(c, i)
+        if col >= (*t).cells.cols {
+            return
+        }
+        let v: *mut vlist.Vlist = tbl_model(c, i)
+        vlist.vl_set_col_title(v, col, title)
+        vlist.vl_set_col_width(v, col, width as f64)
+        wave8m.cell_set_readonly(&(*t).ce, col, readonly)
+    }
+}
+
+fn table_add_row(a: *mut app.App, id: usize) -> usize {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return appctl_state.NONE
+        }
+        let t: *mut Tbl = tbl_of(appctl_state.st(a), i)
+        let r: usize = wave11.cells_add_row(&(*t).cells)
+        if r == appctl_state.NONE {
+            return appctl_state.NONE
+        }
+        (*t).ce.rows = (*t).cells.rows
+        app.vlist_set_count(a, id, (*t).cells.rows)
+        return r
+    }
+}
+
+fn table_set(a: *mut app.App, id: usize, row: usize, col: usize, text: str) {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return
+        }
+        let t: *mut Tbl = tbl_of(appctl_state.st(a), i)
+        wave11.cells_set(&(*t).cells, row, col, text.p as u64, text.n)
+        app.vlist_changed(a, id)
+    }
+}
+
+// the text of a cell (valid until the cell changes)
+fn table_cell(a: *mut app.App, id: usize, row: usize, col: usize) -> str {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return ""
+        }
+        let t: *mut Tbl = tbl_of(appctl_state.st(a), i)
+        return str { p: wave11.cells_ptr(&(*t).cells, row, col) as *mut u8, n: wave11.cells_len(&(*t).cells, row, col) }
+    }
+}
+
+fn table_rows(a: *mut app.App, id: usize) -> usize {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return 0
+        }
+        return (*tbl_of(appctl_state.st(a), i)).cells.rows
+    }
+}
+
+fn table_cursor_row(a: *mut app.App, id: usize) -> usize {
+    return app.vlist_selected(a, id)
+}
+
+fn table_cursor_col(a: *mut app.App, id: usize) -> usize {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return appctl_state.NONE
+        }
+        return (*tbl_of(appctl_state.st(a), i)).ce.col
+    }
+}
+
+fn table_set_cursor(a: *mut app.App, id: usize, row: usize, col: usize) {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return
+        }
+        let t: *mut Tbl = tbl_of(appctl_state.st(a), i)
+        if col < (*t).cells.cols {
+            (*t).ce.col = col
+        }
+        app.vlist_select(a, id, row)
+    }
+}
+
+fn table_event(a: *mut app.App, id: usize) -> u32 {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return 0 as u32
+        }
+        return (*tbl_of(appctl_state.st(a), i)).ev
+    }
+}
+
+fn table_event_row(a: *mut app.App, id: usize) -> usize {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return appctl_state.NONE
+        }
+        return (*tbl_of(appctl_state.st(a), i)).ev_row
+    }
+}
+
+fn table_event_col(a: *mut app.App, id: usize) -> usize {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return appctl_state.NONE
+        }
+        return (*tbl_of(appctl_state.st(a), i)).ev_col
+    }
+}
+
+fn table_sort_col(a: *mut app.App, id: usize) -> usize {
+    let i: usize = tbl_idx(a, id)
+    if i == appctl_state.NONE {
+        return appctl_state.NONE
+    }
+    return vlist.vl_sort_col(tbl_model(appctl_state.st(a), i))
+}
+
+fn table_sort_desc(a: *mut app.App, id: usize) -> bool {
+    let i: usize = tbl_idx(a, id)
+    if i == appctl_state.NONE {
+        return false
+    }
+    return vlist.vl_sort_desc(tbl_model(appctl_state.st(a), i))
+}
+
+fn table_editing(a: *mut app.App, id: usize) -> bool {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return false
+        }
+        return (*tbl_of(appctl_state.st(a), i)).ce.editing
+    }
+}
+
+// the text in the cell editor (valid until the next change of it)
+fn table_edit_text(a: *mut app.App, id: usize) -> str {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return ""
+        }
+        let t: *mut Tbl = tbl_of(appctl_state.st(a), i)
+        let b: *mut textbuf.TextBuf = editor.editor_buf(&(*t).ed)
+        return str { p: textbuf.tb_ptr(b) as *mut u8, n: textbuf.tb_len(b) }
+    }
+}
+
+// the caret (byte offset) and the selection anchor in the cell editor (equal = no selection)
+fn table_edit_caret(a: *mut app.App, id: usize) -> usize {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return 0
+        }
+        return textbuf.tb_caret(editor.editor_buf(&(*tbl_of(appctl_state.st(a), i)).ed))
+    }
+}
+
+fn table_edit_anchor(a: *mut app.App, id: usize) -> usize {
+    unsafe {
+        let i: usize = tbl_idx(a, id)
+        if i == appctl_state.NONE {
+            return 0
+        }
+        return textbuf.tb_anchor(editor.editor_buf(&(*tbl_of(appctl_state.st(a), i)).ed))
+    }
+}
+
+// the rectangle of a cell in window pixels (x, y, w, h) while it shows; false = scrolled away
+fn table_cell_rect(a: *mut app.App, id: usize, row: usize, col: usize, out: *mut [f64; 4]) -> bool {
+    let i: usize = tbl_idx(a, id)
+    if i == appctl_state.NONE {
+        return false
+    }
+    return appctl_table_input.tbl_cell_rect(appctl_state.st(a), i, row, col, out)
+}
+
+fn table_sort(a: *mut app.App, id: usize, col: usize, desc: bool) {
+    let i: usize = tbl_idx(a, id)
+    if i == appctl_state.NONE {
+        return
+    }
+    let c: *mut appctl_state.Ctl = appctl_state.st(a)
+    vlist.vl_set_sort(tbl_model(c, i), col, desc)
+    appctl_table_input.tbl_do_sort(c, i, col, desc)
+}
+
+fn table_begin(a: *mut app.App, id: usize) -> bool {
+    let i: usize = tbl_idx(a, id)
+    if i == appctl_state.NONE {
+        return false
+    }
+    return appctl_table_input.tbl_begin(appctl_state.st(a), i, wave8m.CE_KEEP)
+}
+
+fn table_commit(a: *mut app.App, id: usize) {
+    let i: usize = tbl_idx(a, id)
+    if i != appctl_state.NONE {
+        appctl_table_input.tbl_commit(appctl_state.st(a), i)
+    }
+}
+
+fn table_cancel(a: *mut app.App, id: usize) {
+    let i: usize = tbl_idx(a, id)
+    if i != appctl_state.NONE {
+        appctl_table_input.tbl_cancel(appctl_state.st(a), i)
+    }
+}

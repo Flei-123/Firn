@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/appctl/appctl_dialogs.fi -- message, confirm and input dialogs.
+// Part of the fui.appctl split; the public door is lib/fui/appctl.fi (see lib/fui/appctl/README.md).
+
+import fui.app
+import fui.widget
+import fui.render
+import fui.style
+import fui.kit
+import fui.wave2
+import fui.ctxmenu
+import fui.editor
+import fui.textbuf
+import plat.fuiwirt
+import fui.uistr
+import fui.appctl.appctl_combobox
+import fui.appctl.appctl_dnd
+import fui.appctl.appctl_drop
+import fui.appctl.appctl_flyout
+import fui.appctl.appctl_state
+import fui.appctl.appctl_tooltip
+
+// ============================================================ DIALOGS
+
+// MODAL DIALOGS drawn inside the window (kit.Modal: scrim, panel, title, close button, focus ring
+// of Tab). `message` has one button (OK), `confirm` OK and Cancel, `input` a text field, OK and
+// Cancel. While one is open nothing behind it gets a key or a click. `on_answer(a, ans)` runs
+// after the dialog is gone with ANS_OK or ANS_CANCEL (Esc, the close button); an input dialog's
+// text is then `dialog_text(a)`. Enter = OK, Esc = cancel, Tab / Left / Right move between the
+// buttons. One dialog at a time: a second call while one is open returns false.
+//
+// The labels of the buttons are in the two functions below (one place for a translation).
+fn tr_ok() -> str { return uistr.t("appctl.ok", "OK") }
+fn tr_cancel() -> str { return uistr.t("appctl.cancel", "Cancel") }
+
+struct DLay {
+    tx: f64, ty: f64, tw: f64, pitch: f64,
+    fx: f64, fy: f64, fw: f64, fh: f64,
+    ox: f64, oy: f64, cx: f64, cy: f64, bw: f64, bh: f64,
+}
+
+fn message(a: *mut app.App, title: str, text: str, on_answer: fn(*mut app.App, u32)) -> bool {
+    return dlg_open(a, appctl_state.D_MSG, title, text, "", on_answer)
+}
+
+fn confirm(a: *mut app.App, title: str, text: str, on_answer: fn(*mut app.App, u32)) -> bool {
+    return dlg_open(a, appctl_state.D_CONFIRM, title, text, "", on_answer)
+}
+
+// `prompt` is the line above the field, `initial` the text in it (selected).
+fn input(a: *mut app.App, title: str, prompt: str, initial: str,
+    on_answer: fn(*mut app.App, u32)) -> bool {
+    return dlg_open(a, appctl_state.D_INPUT, title, prompt, initial, on_answer)
+}
+
+fn dialog_open(a: *mut app.App) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        return (*c).dlg != 0 as u32
+    }
+}
+
+// The text of the input dialog (valid until the next change of it).
+fn dialog_text(a: *mut app.App) -> str {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let t: *mut textbuf.TextBuf = editor.editor_buf(&(*c).dlg_ed)
+        return str { p: textbuf.tb_ptr(t) as *mut u8, n: textbuf.tb_len(t) }
+    }
+}
+
+// Answer the open dialog from the program (as a click on the button would).
+fn dialog_answer(a: *mut app.App, ans: u32) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if (*c).dlg != 0 as u32 {
+            dlg_finish(c, ans)
+        }
+    }
+}
+
+fn dlg_line_count(t: str) -> usize {
+    unsafe {
+        var n: usize = 1
+        var i: usize = 0
+        while i < t.n {
+            if *((t.p as u64 + i as u64) as *mut u8) == 10 as u8 && n < 8 {
+                n = n + 1
+            }
+            i = i + 1
+        }
+        return n
+    }
+}
+
+// the slot of the OK button in the focus ring (the field is slot 0 in an input dialog)
+fn dlg_ok_slot(c: *mut appctl_state.Ctl) -> usize {
+    unsafe {
+        if (*c).dlg == appctl_state.D_INPUT {
+            return 1
+        }
+        return 0
+    }
+}
+
+fn dlg_open(a: *mut app.App, kind: u32, title: str, text: str, init: str,
+    cb: fn(*mut app.App, u32)) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).dlg != 0 as u32 {
+            return false
+        }
+        if (*c).drop_open {
+            appctl_drop.drop_close(c)
+        }
+        appctl_combobox.cmb_close_all(c)
+        appctl_flyout.fly_close_all(c)
+        appctl_dnd.dd_stop(c)
+        let ctxm: *mut ctxmenu.Ctxm = app.context(a)
+        if ctxmenu.ctx_is_open(ctxm) {
+            let r: u32 = ctxmenu.ctx_close(ctxm, ctxmenu.CLOSE_API)
+        }
+        let hh: bool = appctl_tooltip.tip_hide(c)
+        (*c).dlg = kind
+        (*c).dlg_title = title
+        (*c).dlg_text = text
+        (*c).dlg_cb = cb
+        (*c).dlg_hot = appctl_state.NONE
+        (*c).dlg_hclose = false
+        var h: usize = 8 + 22 * dlg_line_count(text) + 12 + 32 + 16
+        var nf: usize = 1
+        if kind == appctl_state.D_CONFIRM {
+            nf = 2
+        }
+        if kind == appctl_state.D_INPUT {
+            nf = 3
+            h = h + 40
+        }
+        kit.modal_open(&(*c).dlg_m, title, appctl_state.DLG_W_PT, h, nf, fuiwirt.host_now(app.app_host(a)))
+        if kind == appctl_state.D_INPUT {
+            editor.editor_set_text(&(*c).dlg_ed, init.p as u64, init.n)
+            editor.editor_select_all(&(*c).dlg_ed)
+            kit.modal_set_focus(&(*c).dlg_m, 0)
+        } else {
+            kit.modal_set_focus(&(*c).dlg_m, 0)
+        }
+        appctl_state.touch(c)
+        return true
+    }
+}
+
+fn dlg_finish(c: *mut appctl_state.Ctl, ans: u32) {
+    unsafe {
+        let f: fn(*mut app.App, u32) = (*c).dlg_cb
+        (*c).dlg = 0 as u32
+        (*c).dlg_hot = appctl_state.NONE
+        kit.modal_close(&(*c).dlg_m)
+        appctl_state.touch(c)
+        f((*c).a, ans)
+    }
+}
+
+fn dlg_layout(c: *mut appctl_state.Ctl, rc: *mut render.Ctx) -> DLay {
+    unsafe {
+        var x: f64 = 0.0
+        var y: f64 = 0.0
+        var w: f64 = 0.0
+        var h: f64 = 0.0
+        kit.modal_content_rect(rc, &(*c).dlg_m, (*c).win_w, (*c).win_h, &x, &y, &w, &h)
+        let pitch: f64 = kit.ln(rc, 22)
+        let bw: f64 = kit.ln(rc, appctl_state.BTN_W_PT)
+        let bh: f64 = kit.ln(rc, 32)
+        let ty: f64 = y + kit.ln(rc, 8)
+        let fy: f64 = ty + pitch * (dlg_line_count((*c).dlg_text) as f64) + kit.ln(rc, 8)
+        let by: f64 = y + h - bh
+        let cx: f64 = x + w - bw
+        var ox: f64 = cx
+        if (*c).dlg != appctl_state.D_MSG {
+            ox = cx - kit.ln(rc, 8) - bw
+        }
+        return DLay { tx: x, ty: ty, tw: w, pitch: pitch, fx: x, fy: fy, fw: w, fh: kit.ln(rc, 32),
+            ox: ox, oy: by, cx: cx, cy: by, bw: bw, bh: bh }
+    }
+}
+
+fn in_rect(px: f64, py: f64, x: f64, y: f64, w: f64, h: f64) -> bool {
+    return px >= x && px < x + w && py >= y && py < y + h
+}
+
+// what a point is on: ANS_OK / ANS_CANCEL (a button), 3 (the field), 0 (nothing)
+fn dlg_part_at(c: *mut appctl_state.Ctl, x: f64, y: f64) -> u32 {
+    unsafe {
+        let rc: *mut render.Ctx = app.app_ctx((*c).a)
+        let l: DLay = dlg_layout(c, rc)
+        if in_rect(x, y, l.ox, l.oy, l.bw, l.bh) {
+            return appctl_state.ANS_OK
+        }
+        if (*c).dlg != appctl_state.D_MSG && in_rect(x, y, l.cx, l.cy, l.bw, l.bh) {
+            return appctl_state.ANS_CANCEL
+        }
+        if (*c).dlg == appctl_state.D_INPUT && in_rect(x, y, l.fx, l.fy, l.fw, l.fh) {
+            return 3 as u32
+        }
+        return 0 as u32
+    }
+}
+
+// The rectangle (x, y, w, h in window pixels) of a part of the open dialog: ANS_OK or ANS_CANCEL
+// (a button) or 3 (the input field). false when it is not there. For tests and automation.
+fn dialog_rect(a: *mut app.App, part: u32, out: *mut [f64; 4]) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if (*c).dlg == 0 as u32 {
+            return false
+        }
+        let l: DLay = dlg_layout(c, app.app_ctx(a))
+        if part == appctl_state.ANS_OK {
+            (*out)[0] = l.ox
+            (*out)[1] = l.oy
+        } else if part == appctl_state.ANS_CANCEL && (*c).dlg != appctl_state.D_MSG {
+            (*out)[0] = l.cx
+            (*out)[1] = l.cy
+        } else if part == 3 as u32 && (*c).dlg == appctl_state.D_INPUT {
+            (*out)[0] = l.fx
+            (*out)[1] = l.fy
+            (*out)[2] = l.fw
+            (*out)[3] = l.fh
+            return true
+        } else {
+            return false
+        }
+        (*out)[2] = l.bw
+        (*out)[3] = l.bh
+        return true
+    }
+}
+
+fn dlg_esc_answer(c: *mut appctl_state.Ctl) -> u32 {
+    unsafe {
+        if (*c).dlg == appctl_state.D_MSG {
+            return appctl_state.ANS_OK
+        }
+        return appctl_state.ANS_CANCEL
+    }
+}
+
+// The keys of an open dialog; every key is taken (nothing reaches the window behind it).
+fn dlg_key(c: *mut appctl_state.Ctl, key: u32, mods: u32) -> bool {
+    unsafe {
+        let m: *mut kit.Modal = &(*c).dlg_m
+        let ok_slot: usize = dlg_ok_slot(c)
+        let foc: usize = kit.modal_focus(m)
+        let in_field: bool = (*c).dlg == appctl_state.D_INPUT && foc == 0
+        let r: u32 = kit.modal_key(m, key, mods)
+        if r == kit.MODAL_KEY_CLOSE {
+            dlg_finish(c, dlg_esc_answer(c))
+            return true
+        }
+        if r == kit.MODAL_KEY_FOCUS {
+            appctl_state.touch(c)
+            return true
+        }
+        if r == kit.MODAL_KEY_ACTIVATE {
+            if foc == ok_slot + 1 {
+                dlg_finish(c, appctl_state.ANS_CANCEL)
+            } else {
+                dlg_finish(c, appctl_state.ANS_OK)
+            }
+            return true
+        }
+        if in_field {
+            let er: u32 = editor.editor_key(&(*c).dlg_ed, key, mods)
+            appctl_state.touch(c)
+            return true
+        }
+        // on a button: Left / Right move between the buttons, Space presses the focused one
+        if key == editor.KEY_LEFT || key == editor.KEY_RIGHT {
+            kit.modal_set_focus(m, kit.ring_next(foc, (*m).n_focus, key == editor.KEY_LEFT))
+            appctl_state.touch(c)
+            return true
+        }
+        appctl_state.touch(c)
+        return true
+    }
+}
+
+fn dlg_chr(c: *mut appctl_state.Ctl, cp: u32, mods: u32) -> bool {
+    unsafe {
+        if (*c).dlg == appctl_state.D_INPUT && kit.modal_focus(&(*c).dlg_m) == 0 {
+            let er: u32 = editor.editor_char(&(*c).dlg_ed, cp, mods)
+            appctl_state.touch(c)
+            return true
+        }
+        if cp == 32 as u32 && (*c).dlg != 0 as u32 {
+            let foc: usize = kit.modal_focus(&(*c).dlg_m)
+            if foc == dlg_ok_slot(c) + 1 {
+                dlg_finish(c, appctl_state.ANS_CANCEL)
+            } else {
+                dlg_finish(c, appctl_state.ANS_OK)
+            }
+        }
+        return true
+    }
+}
+
+// the pointer while a dialog is open (the popup sink): hover, press on a button / the field / the X
+fn dlg_ptr(c: *mut appctl_state.Ctl, kind: u32, x: f64, y: f64) -> u32 {
+    unsafe {
+        let rc: *mut render.Ctx = app.app_ctx((*c).a)
+        let hit: u32 = kit.modal_hit(rc, &(*c).dlg_m, (*c).win_w, (*c).win_h, x, y)
+        if kind == fuiwirt.HOOK_MOVE {
+            (*c).dlg_hclose = hit == kit.MODAL_HIT_CLOSE
+            (*c).dlg_hot = appctl_state.NONE
+            let part: u32 = dlg_part_at(c, x, y)
+            if part == appctl_state.ANS_OK || part == appctl_state.ANS_CANCEL {
+                (*c).dlg_hot = part as usize
+            }
+        } else if kind == fuiwirt.HOOK_DOWN {
+            if hit == kit.MODAL_HIT_CLOSE {
+                dlg_finish(c, dlg_esc_answer(c))
+            } else if hit == kit.MODAL_HIT_PANEL {
+                let part2: u32 = dlg_part_at(c, x, y)
+                if part2 == appctl_state.ANS_OK {
+                    dlg_finish(c, appctl_state.ANS_OK)
+                } else if part2 == appctl_state.ANS_CANCEL {
+                    dlg_finish(c, appctl_state.ANS_CANCEL)
+                } else if part2 == 3 as u32 {
+                    kit.modal_set_focus(&(*c).dlg_m, 0)
+                    appctl_state.touch(c)
+                }
+            }
+        }
+        appctl_state.touch(c)
+        return ctxmenu.CR_CONSUMED | ctxmenu.CR_REPAINT
+    }
+}
+
+fn draw_dlg_button(rc: *mut render.Ctx, x: f64, y: f64, w: f64, h: f64, text: str,
+    primary: bool, hot: bool, focus: bool) {
+    unsafe {
+        var e: widget.Widget = widget.widget_new(widget.KIND_BUTTON)
+        widget.w_place(&e, x, y, w, h)
+        widget.w_set_text(&e, text.p as u64, text.n)
+        widget.w_set_hover(&e, hot)
+        widget.w_set_focus(&e, focus)
+        if primary {
+            wave2.button_variant(render.ctx_theme(rc), &e, wave2.BTN_PRIMARY)
+        } else {
+            wave2.button_variant(render.ctx_theme(rc), &e, wave2.BTN_SECONDARY)
+        }
+        render.draw_widget(rc, &e)
+    }
+}
+
+fn draw_dlg(c: *mut appctl_state.Ctl, rc: *mut render.Ctx) {
+    unsafe {
+        let now: i64 = fuiwirt.host_now(app.app_host((*c).a))
+        kit.modal_draw(rc, &(*c).dlg_m, (*c).win_w, (*c).win_h, now, (*c).dlg_hclose)
+        let l: DLay = dlg_layout(c, rc)
+        let col: u32 = kit.tokc(rc, style.TOK_TEXT)
+        let t: str = (*c).dlg_text
+        var start: usize = 0
+        var k: usize = 0
+        var i: usize = 0
+        while i <= t.n {
+            if i == t.n || *((t.p as u64 + i as u64) as *mut u8) == 10 as u8 {
+                if k < 8 {
+                    let ln1: str = str { p: (t.p as u64 + start as u64) as *mut u8, n: i - start }
+                    let used: f64 = kit.draw_label(rc, l.tx, l.ty + l.pitch * (k as f64), l.pitch,
+                        kit.ln(rc, 14), 400, col, ln1, l.tw)
+                }
+                k = k + 1
+                start = i + 1
+            }
+            i = i + 1
+        }
+        let foc: usize = kit.modal_focus(&(*c).dlg_m)
+        let ok_slot: usize = dlg_ok_slot(c)
+        if (*c).dlg == appctl_state.D_INPUT {
+            var f: widget.Widget = widget.widget_new(widget.KIND_TEXTBOX)
+            widget.w_place(&f, l.fx, l.fy, l.fw, l.fh)
+            widget.w_set_focus(&f, foc == 0)
+            render.draw_textfield(rc, &f, &(*c).dlg_ed, foc == 0)
+        }
+        draw_dlg_button(rc, l.ox, l.oy, l.bw, l.bh, tr_ok(), true, (*c).dlg_hot == appctl_state.ANS_OK as usize,
+            foc == ok_slot)
+        if (*c).dlg != appctl_state.D_MSG {
+            draw_dlg_button(rc, l.cx, l.cy, l.bw, l.bh, tr_cancel(), false,
+                (*c).dlg_hot == appctl_state.ANS_CANCEL as usize, foc == ok_slot + 1)
+        }
+    }
+}

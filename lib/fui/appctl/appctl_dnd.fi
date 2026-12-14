@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/appctl/appctl_dnd.fi -- drag and drop.
+// Part of the fui.appctl split; the public door is lib/fui/appctl.fi (see lib/fui/appctl/README.md).
+
+import fui.app
+import fui.render
+import fui.wave10
+import fui.dnd
+import fui.appctl.appctl_state
+
+// ============================================================ DRAG AND DROP (r144, W29)
+//
+// Sources and targets are nodes; a virtual list (app.vlist_new) is a source of ROWS and a target with a drop
+// slot. lib/fui/wave10.fi has the model, the hit tests, the marker, the ghost and the keyboard way.
+//
+//     appctl.dnd_source(a, list_a, dnd.KIND_ROW, dnd.OP_MOVE | dnd.OP_COPY)    // rows of list_a can be dragged
+//     appctl.dnd_target(a, list_b, dnd.KIND_ROW, dnd.OP_MOVE | dnd.OP_COPY, false)   // ... and dropped on list_b
+//     appctl.dnd_on_drop(a, dropped)                                        // dropped(a, target_node)
+//     // in `dropped`: appctl.dnd_effect(a), dnd_from(a), dnd_from_row(a), dnd_gap(a) say what happened
+//
+// The drag starts after 4 px (10 px touch). Ctrl moves to copy, Shift to move, Alt to link where the target
+// allows it. Ctrl+Space on a focused source grabs it, Up / Down walk the drop gaps, Enter drops, Esc cancels.
+
+fn dd_of(c: *mut appctl_state.Ctl) -> *mut wave10.Dd {
+    unsafe {
+        if (*c).dd == 0 {
+            (*c).dd = wave10.dd_new() as u64
+        }
+        return (*c).dd as *mut wave10.Dd
+    }
+}
+
+fn dd_running(c: *mut appctl_state.Ctl) -> bool {
+    unsafe {
+        return (*c).dd != 0 && wave10.dd_busy((*c).dd as *mut wave10.Dd)
+    }
+}
+
+fn dd_stop(c: *mut appctl_state.Ctl) {
+    unsafe {
+        if (*c).dd != 0 {
+            wave10.dd_cancel((*c).dd as *mut wave10.Dd)
+        }
+    }
+}
+
+fn dd_wants_timer(c: *mut appctl_state.Ctl) -> bool {
+    unsafe {
+        return (*c).dd != 0 && wave10.dd_edge_active((*c).dd as *mut wave10.Dd)
+    }
+}
+
+fn dd_tick_c(c: *mut appctl_state.Ctl) -> bool {
+    unsafe {
+        if (*c).dd == 0 {
+            return false
+        }
+        return wave10.dd_tick((*c).a, (*c).dd as *mut wave10.Dd)
+    }
+}
+
+// the pointer: true = the event belongs to a running drag (nothing else hears it)
+fn dd_ptr_route(c: *mut appctl_state.Ctl, kind: u32, x: f64, y: f64) -> bool {
+    unsafe {
+        if (*c).dd == 0 {
+            return false
+        }
+        return wave10.dd_pointer((*c).a, (*c).dd as *mut wave10.Dd, kind, x, y)
+    }
+}
+
+fn dd_key_route(c: *mut appctl_state.Ctl, key: u32, mods: u32) -> bool {
+    unsafe {
+        if (*c).dd == 0 {
+            return false
+        }
+        return wave10.dd_key((*c).a, (*c).dd as *mut wave10.Dd, key, mods) != 0 as u32
+    }
+}
+
+// Ctrl+Space grabs the focused source; while a keyboard drag runs, characters are swallowed
+fn dd_chr_route(c: *mut appctl_state.Ctl, cp: u32, mods: u32) -> bool {
+    unsafe {
+        if (*c).dd == 0 {
+            return false
+        }
+        let dd: *mut wave10.Dd = (*c).dd as *mut wave10.Dd
+        if wave10.dd_keyboard(dd) {
+            return true
+        }
+        return wave10.dd_char((*c).a, dd, app.focus((*c).a), cp, mods)
+    }
+}
+
+fn dd_paint(c: *mut appctl_state.Ctl, rc: *mut render.Ctx, w: usize, h: usize) {
+    unsafe {
+        if (*c).dd == 0 {
+            return
+        }
+        wave10.dd_draw((*c).a, rc, (*c).dd as *mut wave10.Dd, w as f64, h as f64)
+    }
+}
+
+// `node` can be dragged (a list: its rows). kind = dnd.KIND_*, ops = dnd.OP_* bits it allows. false = 8 are taken.
+fn dnd_source(a: *mut app.App, node: usize, kind: u32, ops: u32) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 { return false }
+        let dd: *mut wave10.Dd = dd_of(c)
+        if dd as u64 == 0 { return false }
+        let ok: bool = wave10.dd_source(dd, node, kind, ops)
+        if ok { wave10.dd_hint(a, dd, node) }
+        return ok
+    }
+}
+
+// `node` takes drops of the kinds (dnd.KIND bits) with the ops it allows; `tree` = a drop may land ON a row.
+fn dnd_target(a: *mut app.App, node: usize, kinds: u32, ops: u32, tree: bool) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 { return false }
+        let dd: *mut wave10.Dd = dd_of(c)
+        if dd as u64 == 0 { return false }
+        let ok: bool = wave10.dd_target(dd, node, kinds, ops, tree)
+        if ok { wave10.dd_hint(a, dd, node) }
+        return ok
+    }
+}
+
+fn dnd_on_start(a: *mut app.App, f: fn(*mut app.App, usize)) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 { return }
+        let dd: *mut wave10.Dd = dd_of(c)
+        if dd as u64 != 0 { wave10.dd_on_start(dd, f) }
+    }
+}
+
+// `f(a, target_node)` after a drop that was accepted (read what happened with dnd_effect / dnd_from / ...)
+fn dnd_on_drop(a: *mut app.App, f: fn(*mut app.App, usize)) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 { return }
+        let dd: *mut wave10.Dd = dd_of(c)
+        if dd as u64 != 0 { wave10.dd_on_drop(dd, f) }
+    }
+}
+
+// the text of the ghost at the pointer (47 bytes at most)
+fn dnd_ghost(a: *mut app.App, text: str) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 { return }
+        let dd: *mut wave10.Dd = dd_of(c)
+        if dd as u64 != 0 { wave10.dd_set_ghost(dd, text) }
+    }
+}
+
+fn dnd_busy(a: *mut app.App) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 { return false }
+        return dd_running(c)
+    }
+}
+
+fn dnd_cancel(a: *mut app.App) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 { return }
+        dd_stop(c)
+        appctl_state.touch(c)
+    }
+}
+
+fn dnd_keyboard(a: *mut app.App) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).dd == 0 { return false }
+        return wave10.dd_keyboard((*c).dd as *mut wave10.Dd)
+    }
+}
+
+// the last finished drag (valid in `on_drop` and after): effect dnd.OP_*, source node and row (NONE = a plain
+// node), target node, drop gap 0..n between the target's rows, zone dnd.SLOT_*, the row under the pointer
+fn dnd_effect(a: *mut app.App) -> u32 {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).dd == 0 { return dnd.OP_NONE }
+        return wave10.dd_r_effect((*c).dd as *mut wave10.Dd)
+    }
+}
+
+fn dnd_from(a: *mut app.App) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).dd == 0 { return appctl_state.NONE }
+        return wave10.dd_r_source((*c).dd as *mut wave10.Dd)
+    }
+}
+
+fn dnd_from_row(a: *mut app.App) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).dd == 0 { return appctl_state.NONE }
+        return wave10.dd_r_row((*c).dd as *mut wave10.Dd)
+    }
+}
+
+fn dnd_to(a: *mut app.App) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).dd == 0 { return appctl_state.NONE }
+        return wave10.dd_r_target((*c).dd as *mut wave10.Dd)
+    }
+}
+
+fn dnd_gap(a: *mut app.App) -> i64 {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).dd == 0 { return 0 }
+        return wave10.dd_r_gap((*c).dd as *mut wave10.Dd)
+    }
+}
+
+fn dnd_zone(a: *mut app.App) -> u32 {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).dd == 0 { return dnd.SLOT_ON }
+        return wave10.dd_r_zone((*c).dd as *mut wave10.Dd)
+    }
+}
+
+fn dnd_to_row(a: *mut app.App) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).dd == 0 { return appctl_state.NONE }
+        return wave10.dd_r_trow((*c).dd as *mut wave10.Dd)
+    }
+}
+
+// accepted drops since the start
+fn dnd_drops(a: *mut app.App) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).dd == 0 { return 0 }
+        return wave10.dd_drops((*c).dd as *mut wave10.Dd)
+    }
+}

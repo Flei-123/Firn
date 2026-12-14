@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/appctl/appctl_sheet.fi -- bottom sheet.
+// Part of the fui.appctl split; the public door is lib/fui/appctl.fi (see lib/fui/appctl/README.md).
+
+import std.rt
+import fui.app
+import fui.scene
+import fui.widget
+import fui.render
+import fui.kit
+import fui.wave6
+import fui.a11y
+import fui.editor
+import plat.fuiwirt
+import fui.appctl.appctl_combobox
+import fui.appctl.appctl_flyout
+import fui.appctl.appctl_state
+import fui.appctl.appctl_w5_input
+import fui.appctl.appctl_w6
+
+// open (or still gliding out), and blocking = the modal sheet holds the window (open and not already leaving)
+fn sh_visible(c: *mut appctl_state.Ctl) -> bool {
+    unsafe {
+        return (*c).sh_on && wave6.sheet_is_open(&(*c).sh)
+    }
+}
+
+fn sh_blocking(c: *mut appctl_state.Ctl) -> bool {
+    unsafe {
+        return (*c).sh_on && (*c).sh.modal && ((*c).sh.cur != kit.NONE || (*c).sh.drag)
+    }
+}
+
+// The marker node and its items follow the panel: hidden when closed, else the node takes the rectangle of the
+// panel (window pixels) and the items theirs inside the body, so AT-SPI / UIA bounds and hit points are true.
+// The layout puts them back to zero size on every scene_layout; the next paint / tick writes them again.
+fn sh_sync_marker(c: *mut appctl_state.Ctl) {
+    unsafe {
+        if (*c).sh_node == appctl_state.NONE {
+            return
+        }
+        let sc: *mut scene.Scene = appctl_state.sc_of(c)
+        let open: bool = wave6.sheet_is_open(&(*c).sh)
+        scene.node_set_hidden(sc, (*c).sh_node, !open)
+        // a closed sheet is not listed: role and name are taken back (a hidden node still shows in the a11y tree)
+        let ax: *mut a11y.A11y = app.ax((*c).a)
+        if open {
+            a11y.a11y_set_role(ax, (*c).sh_node, a11y.ROLE_DIALOG)
+            appctl_state.name_node(c, (*c).sh_node, (*c).sh_name)
+            a11y.a11y_set_description(ax, (*c).sh_node, (*c).sh_desc, (*c).sh_dn)
+        } else {
+            a11y.a11y_set_role(ax, (*c).sh_node, a11y.ROLE_NONE)
+            a11y.a11y_clear_name(ax, (*c).sh_node)
+            a11y.a11y_set_description(ax, (*c).sh_node, 0, 0)
+        }
+        var k: usize = 0
+        while k < (*c).sh_ni {
+            scene.node_set_hidden(sc, (*c).sh_it[k], !open)
+            if open {
+                a11y.a11y_set_role(ax, (*c).sh_it[k], (*c).sh_irole[k])
+                appctl_state.name_node(c, (*c).sh_it[k], (*c).sh_iname[k])
+            } else {
+                a11y.a11y_set_role(ax, (*c).sh_it[k], a11y.ROLE_NONE)
+                a11y.a11y_clear_name(ax, (*c).sh_it[k])
+            }
+            k = k + 1
+        }
+        if !open {
+            return
+        }
+        let rc: *mut render.Ctx = app.app_ctx((*c).a)
+        var pr: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        if wave6.sheet_panel_rect(rc, &(*c).sh, 0.0, 0.0, (*c).win_w, (*c).win_h, &pr) {
+            let nm: *mut scene.Node = scene.nd(sc, (*c).sh_node)
+            (*nm).x = pr[0]
+            (*nm).y = pr[1]
+            (*nm).w = pr[2]
+            (*nm).h = pr[3]
+        }
+        var br: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        let has_body: bool = wave6.sheet_body_rect(rc, &(*c).sh, 0.0, 0.0, (*c).win_w, (*c).win_h, &br)
+        k = 0
+        while k < (*c).sh_ni {
+            let ni: *mut scene.Node = scene.nd(sc, (*c).sh_it[k])
+            if has_body {
+                (*ni).x = br[0] + kit.ln(rc, (*c).sh_ir[k * 4] as usize)
+                (*ni).y = br[1] + kit.ln(rc, (*c).sh_ir[k * 4 + 1] as usize)
+                (*ni).w = kit.ln(rc, (*c).sh_ir[k * 4 + 2] as usize)
+                (*ni).h = kit.ln(rc, (*c).sh_ir[k * 4 + 3] as usize)
+            } else {
+                (*ni).w = 0.0
+                (*ni).h = 0.0
+            }
+            k = k + 1
+        }
+    }
+}
+
+// The sheet of the window (one): `modal` = scrim and the page behind is shut off. `body` paints the content.
+// The marker node (zero size, role dialog, name `name`) is made HERE: call it where the node should stand.
+fn sheet_setup(a: *mut app.App, name: str, modal: bool, body: fn(*mut app.App, *mut render.Ctx, f64, f64, f64, f64),
+    on_change: fn(*mut app.App, usize)) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).sh_on || (*c).n >= appctl_state.CTL_MAX {
+            return false
+        }
+        let node: usize = app.custom(a, widget.KIND_NONE, 0, 0)
+        if node == appctl_state.NONE {
+            return false
+        }
+        (*scene.nd(appctl_state.sc_of(c), node)).no_fill = 1 as u32
+        let i: usize = appctl_state.add_entry(c, appctl_w6.K_SHEET, node)
+        appctl_state.set_cb(c, i, on_change)
+        (*c).sh = wave6.sheet_new(modal)
+        (*c).sh_on = true
+        (*c).sh_node = node
+        (*c).sh_body = body
+        (*c).sh_name = name
+        sh_sync_marker(c)
+        return true
+    }
+}
+
+// 1..4 ascending fractions of the window height (0.1 .. 1.0); false for a bad list
+fn sheet_snaps(a: *mut app.App, f: *mut f64, n: usize) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if !(*c).sh_on {
+            return false
+        }
+        return wave6.sheet_set_snaps(&(*c).sh, f, n)
+    }
+}
+
+fn sheet_dismiss(a: *mut app.App, on: bool) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if (*c).sh_on {
+            (*c).sh.dismiss = on
+        }
+    }
+}
+
+fn sheet_on_pointer(a: *mut app.App, f: fn(*mut app.App, u32, f64, f64)) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        (*c).sh_bptr = f
+    }
+}
+
+fn sheet_show(a: *mut app.App, snap: usize) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if !(*c).sh_on {
+            return
+        }
+        wave6.sheet_open(&(*c).sh, snap)
+        (*c).sh_ms = 0
+        (*c).sh_kb = false
+        sh_sync_marker(c)
+        appctl_state.touch(c)
+    }
+}
+
+fn sheet_hide(a: *mut app.App) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if !(*c).sh_on {
+            return
+        }
+        wave6.sheet_close(&(*c).sh)
+        (*c).sh_ms = 0
+        appctl_state.touch(c)
+    }
+}
+
+// the snap point it rests at (NONE = closed)
+fn sheet_snap(a: *mut app.App) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if !(*c).sh_on || (*c).sh.cur == kit.NONE {
+            return appctl_state.NONE
+        }
+        return (*c).sh.cur
+    }
+}
+
+fn sheet_visible(a: *mut app.App) -> bool {
+    let c: *mut appctl_state.Ctl = appctl_state.st(a)
+    return sh_visible(c)
+}
+
+// the shown height as a fraction of the window (0 .. 1)
+fn sheet_height(a: *mut app.App) -> f64 {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if !(*c).sh_on {
+            return 0.0
+        }
+        return wave6.sheet_pos(&(*c).sh)
+    }
+}
+
+// the content room / the grab zone in window pixels (x, y, w, h); false when nothing shows
+fn sheet_body(a: *mut app.App, out: *mut [f64; 4]) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if !(*c).sh_on {
+            return false
+        }
+        return wave6.sheet_body_rect(app.app_ctx(a), &(*c).sh, 0.0, 0.0, (*c).win_w, (*c).win_h, out)
+    }
+}
+
+fn sheet_handle(a: *mut app.App, out: *mut [f64; 4]) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if !(*c).sh_on {
+            return false
+        }
+        return wave6.sheet_handle_rect(app.app_ctx(a), &(*c).sh, 0.0, 0.0, (*c).win_w, (*c).win_h, out)
+    }
+}
+
+// ---- the accessible side: node, description, items
+//
+// The sheet is ONE scene node (role dialog, name) that takes the rectangle of the panel while it is open (hidden
+// when closed), so the tree dump, AT-SPI and UIA list it with true bounds. What the body shows is painted by the
+// program, so it tells the screen reader: `sheet_describe` = the text it says after name and role (copied), and
+// `sheet_item(a, role, name, x, y, w, h)` = up to 8 child nodes inside the body (points relative to the body's
+// top-left; the name stays with the caller). Items follow the panel and are hidden with it.
+
+// the scene node of the sheet (NONE before sheet_setup)
+fn sheet_node(a: *mut app.App) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || !(*c).sh_on {
+            return appctl_state.NONE
+        }
+        return (*c).sh_node
+    }
+}
+
+fn sheet_describe(a: *mut app.App, text: str) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || !(*c).sh_on {
+            return
+        }
+        if (*c).sh_desc == 0 as u64 {
+            (*c).sh_desc = rt.heap_alloc(256)
+        }
+        var n: usize = text.n
+        if n > 256 {
+            n = 256
+        }
+        var k: usize = 0
+        let d: *mut u8 = (*c).sh_desc as *mut u8
+        while k < n {
+            *(d + k) = *((text.p as *mut u8) + k)
+            k = k + 1
+        }
+        (*c).sh_dn = n
+        sh_sync_marker(c)
+    }
+}
+
+// A part of the body for the screen reader. Returns its index (0..7) or NONE. Rect in points inside the body.
+fn sheet_item(a: *mut app.App, role: u32, name: str, x: usize, y: usize, w: usize, h: usize) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || !(*c).sh_on || (*c).sh_ni >= 8 {
+            return appctl_state.NONE
+        }
+        let sc: *mut scene.Scene = appctl_state.sc_of(c)
+        let node: usize = scene.scene_add(sc, (*c).sh_node, scene.N_WIDGET)
+        if node == scene.SCENE_NONE {
+            return appctl_state.NONE
+        }
+        scene.node_set_widget_kind(sc, node, widget.KIND_NONE)
+        scene.node_set_size(sc, node, 0.0, 0.0)
+        (*scene.nd(sc, node)).no_fill = 1 as u32
+        let k: usize = (*c).sh_ni
+        (*c).sh_irole[k] = role
+        (*c).sh_iname[k] = name
+        (*c).sh_it[k] = node
+        (*c).sh_ni = k + 1
+        sheet_item_rect(a, k, x, y, w, h)
+        return k
+    }
+}
+
+fn sheet_item_rect(a: *mut app.App, k: usize, x: usize, y: usize, w: usize, h: usize) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || !(*c).sh_on || k >= (*c).sh_ni {
+            return
+        }
+        (*c).sh_ir[k * 4] = x as f64
+        (*c).sh_ir[k * 4 + 1] = y as f64
+        (*c).sh_ir[k * 4 + 2] = w as f64
+        (*c).sh_ir[k * 4 + 3] = h as f64
+        sh_sync_marker(c)
+    }
+}
+
+// the pointer shield of the host: a NON-modal sheet owns the pixels of its panel (handle + body), the page
+// behind does not hear them. The modal one shuts the whole window off through the popup sink instead.
+fn sh_shield(ud: u64, x: f64, y: f64) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = ud as *mut appctl_state.Ctl
+        if appctl_combobox.cmb_shield(c, x, y) {
+            return true
+        }
+        if appctl_flyout.fly_shield(c, x, y) {
+            return true
+        }
+        if !sh_visible(c) || (*c).sh.modal {
+            return false
+        }
+        return wave6.sheet_hit(app.app_ctx((*c).a), &(*c).sh, 0.0, 0.0, (*c).win_w, (*c).win_h, x, y) != wave6.SH_NONE
+    }
+}
+
+// tell the program once when the USER changed where the sheet rests
+fn sh_notify(c: *mut appctl_state.Ctl, prev: usize) {
+    unsafe {
+        sh_sync_marker(c)
+        if (*c).sh.cur != prev {
+            let i: usize = appctl_state.find(c, (*c).sh_node)
+            if i != appctl_state.NONE {
+                appctl_state.fire(c, i)
+            }
+        }
+    }
+}
+
+fn sh_busy(c: *mut appctl_state.Ctl) -> bool {
+    unsafe {
+        return (*c).sh_on && wave6.sheet_animating(&(*c).sh) && !wave6.sheet_dragging(&(*c).sh)
+    }
+}
+
+// the glide of the sheet; true = repaint
+fn sh_tick(c: *mut appctl_state.Ctl, now: i64) -> bool {
+    unsafe {
+        if !sh_busy(c) {
+            (*c).sh_ms = 0
+            return false
+        }
+        var dt: i64 = 0
+        if (*c).sh_ms != 0 {
+            dt = now - (*c).sh_ms
+        }
+        (*c).sh_ms = now
+        let more: bool = wave6.sheet_tick(&(*c).sh, dt, appctl_w5_input.motion_of(c))
+        if !more {
+            (*c).sh_ms = 0
+            sh_sync_marker(c)
+        }
+        return true
+    }
+}
+
+// the pointer on the sheet: true = used
+fn sh_ptr(c: *mut appctl_state.Ctl, kind: u32, x: f64, y: f64) -> bool {
+    unsafe {
+        let now: i64 = fuiwirt.host_now(app.app_host((*c).a))
+        let s: *mut wave6.Sheet = &(*c).sh
+        if wave6.sheet_dragging(s) {
+            if kind == fuiwirt.HOOK_MOVE {
+                wave6.sheet_drag_move(s, y, (*c).win_h, now)
+            } else if kind == fuiwirt.HOOK_UP || kind == fuiwirt.HOOK_LEAVE {
+                let prev: usize = (*s).cur
+                let closing: bool = wave6.sheet_drag_end(s)
+                (*c).sh_ms = 0
+                sh_notify(c, prev)
+            }
+            appctl_state.touch(c)
+            return true
+        }
+        if kind == fuiwirt.HOOK_LEAVE {
+            return false
+        }
+        let hit: u32 = wave6.sheet_hit(app.app_ctx((*c).a), s, 0.0, 0.0, (*c).win_w, (*c).win_h, x, y)
+        if kind == fuiwirt.HOOK_DOWN {
+            (*c).sh_kb = false
+            if hit == wave6.SH_HANDLE {
+                wave6.sheet_drag_begin(s, y, now)
+                appctl_state.touch(c)
+                return true
+            }
+            if hit == wave6.SH_NONE {
+                if (*s).modal && (*s).dismiss {
+                    let prev2: usize = (*s).cur
+                    wave6.sheet_close(s)
+                    (*c).sh_ms = 0
+                    sh_notify(c, prev2)
+                    appctl_state.touch(c)
+                }
+                return (*s).modal
+            }
+        }
+        if hit == wave6.SH_BODY {
+            let f: fn(*mut app.App, u32, f64, f64) = (*c).sh_bptr
+            f((*c).a, kind, x, y)
+            appctl_state.touch(c)
+            return true
+        }
+        return false
+    }
+}
+
+// keys of the sheet: Esc / Up / Down / PgUp / PgDn; a modal sheet takes every key
+fn sh_key(c: *mut appctl_state.Ctl, key: u32) -> bool {
+    unsafe {
+        (*c).sh_kb = true
+        let modal: bool = (*c).sh.modal
+        if !modal && key != editor.KEY_ESC && key != editor.KEY_PGUP && key != editor.KEY_PGDN {
+            return false
+        }
+        let prev: usize = (*c).sh.cur
+        let r: u32 = wave6.sheet_key(&(*c).sh, key)
+        if r == wave6.SH_KEY_NONE {
+            return modal
+        }
+        (*c).sh_ms = 0
+        sh_notify(c, prev)
+        appctl_state.touch(c)
+        return true
+    }
+}
+
+fn draw_sheet(c: *mut appctl_state.Ctl, rc: *mut render.Ctx) {
+    unsafe {
+        if !sh_visible(c) {
+            if (*c).sh_on {
+                sh_sync_marker(c)
+            }
+            return
+        }
+        var stt: u32 = 0 as u32
+        if (*c).sh_kb && (*c).sh.cur != kit.NONE {
+            stt = kit.ST_FOCUS
+        }
+        sh_sync_marker(c)
+        wave6.sheet_draw(rc, &(*c).sh, 0.0, 0.0, (*c).win_w, (*c).win_h, stt)
+        var r: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        if wave6.sheet_body_begin(rc, &(*c).sh, 0.0, 0.0, (*c).win_w, (*c).win_h, &r) {
+            let f: fn(*mut app.App, *mut render.Ctx, f64, f64, f64, f64) = (*c).sh_body
+            f((*c).a, rc, r[0], r[1], r[2], r[3])
+            wave6.sheet_body_end(rc)
+        }
+    }
+}

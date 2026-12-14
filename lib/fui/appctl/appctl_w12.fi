@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/appctl/appctl_w12.fi -- wave 12 controls: state, paint, input.
+// Part of the fui.appctl split; the public door is lib/fui/appctl.fi (see lib/fui/appctl/README.md).
+
+import std.rt
+import fui.app
+import fui.scene
+import fui.widget
+import fui.render
+import fui.wave12
+import fui.a11y
+import fui.editor
+import plat.fuiwirt
+import fui.appctl.appctl_state
+
+// ============================================================ WAVE 12 (r45 rest): calendar / range, navigation view, tree
+// lib/fui/wave12.fi has the models and the painters. Each control is ONE focusable node (no fill) with a heap `W12`.
+//
+//     let d: usize = appctl.datepicker(a, "Trip", 2026, 10, 18, true, picked)   // true = a range; false = one day
+//     appctl.datepicker_start(a, d)  appctl.datepicker_end(a, d)                 // y*10000 + m*100 + day (0 = none)
+//     let nv: usize = appctl.navview(a, "Sections", 360, on_nav)                 // hamburger + list; width follows the mode
+//     appctl.navview_add(a, nv, lucide.HOUSE, "Home", 0)  appctl.navview_set_mode(a, nv, wave12.NV_COMPACT)
+//     let t: usize = appctl.tree(a, "Files", 240, 220, on_tree)
+//     appctl.tree_add(a, t, 0, "Documents", true)  appctl.tree_add(a, t, 1, "Work", false)   // pre-order, depth per item
+//
+// Keys: calendar arrows / PgUp / PgDn / Home / End + Enter / Space; nav list Up / Down / Home / End (Up from the first item
+// = hamburger, Enter on it toggles the pane, Esc closes the overlay of the minimal mode); tree Up / Down / Left / Right /
+// Home / End + Enter. a11y: one node each with a role, name and a description of the state (screen reader).
+const K_DATEP: u32 = 34
+const K_NAVV: u32 = 35
+const K_TREE: u32 = 36
+const NO12: usize = 100000
+
+struct W12 {
+    cal: wave12.Cal,
+    nv: wave12.NavView,
+    tr: wave12.Tree,
+    hov: usize,
+    ev: usize,
+    done: bool,
+    name: str,
+    dn: usize,
+    desc: [u8; 192],
+}
+
+fn is_w12_kind(k: u32) -> bool {
+    return k >= K_DATEP && k <= K_TREE
+}
+
+fn w12_of(c: *mut appctl_state.Ctl, i: usize) -> *mut W12 {
+    unsafe {
+        return (*c).aux[i] as *mut W12
+    }
+}
+
+fn w12_idx(a: *mut app.App, id: usize, kind: u32) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 { return appctl_state.NONE }
+        let i: usize = appctl_state.find(c, id)
+        if i == appctl_state.NONE || (*c).kind[i] != kind { return appctl_state.NONE }
+        return i
+    }
+}
+
+fn w12_put(w: *mut W12, s: str) {
+    unsafe {
+        var k: usize = 0
+        while k < s.n && (*w).dn < 188 {
+            (*w).desc[(*w).dn] = *((s.p as u64 + k as u64) as *mut u8)
+            (*w).dn = (*w).dn + 1
+            k = k + 1
+        }
+    }
+}
+
+fn w12_num(w: *mut W12, v0: i64, digits: usize) {
+    unsafe {
+        var tmp: [u8; 12] = [0 as u8; 12]
+        var v: i64 = v0
+        var k: usize = 0
+        while (v > 0 || k < digits) && k < 11 {
+            tmp[k] = (48 + v % 10) as u8
+            v = v / 10
+            k = k + 1
+        }
+        while k > 0 && (*w).dn < 188 {
+            k = k - 1
+            (*w).desc[(*w).dn] = tmp[k]
+            (*w).dn = (*w).dn + 1
+        }
+    }
+}
+
+fn w12_date(w: *mut W12, v: i64) {
+    w12_num(w, v / 10000, 4)
+    w12_put(w, "-")
+    w12_num(w, (v / 100) % 100, 2)
+    w12_put(w, "-")
+    w12_num(w, v % 100, 2)
+}
+
+// the description for the screen reader, from the state
+fn w12_sync(c: *mut appctl_state.Ctl, i: usize) {
+    unsafe {
+        let w: *mut W12 = w12_of(c, i)
+        let k: u32 = (*c).kind[i]
+        let ax: *mut a11y.A11y = app.ax((*c).a)
+        let nd: usize = (*c).node[i]
+        (*w).dn = 0
+        if k == K_DATEP {
+            w12_put(w, "Cursor ")
+            w12_date(w, wave12.cal_ymd((*w).cal.y, (*w).cal.m, (*w).cal.cur))
+            if (*w).cal.a != 0 {
+                if (*w).cal.b != 0 {
+                    w12_put(w, ". Selected ")
+                    w12_date(w, (*w).cal.a)
+                    w12_put(w, " to ")
+                    w12_date(w, (*w).cal.b)
+                } else if (*w).cal.range {
+                    w12_put(w, ". Start ")
+                    w12_date(w, (*w).cal.a)
+                    w12_put(w, ", choose the end")
+                } else {
+                    w12_put(w, ". Selected ")
+                    w12_date(w, (*w).cal.a)
+                }
+            }
+        } else if k == K_NAVV {
+            if (*w).nv.active < (*w).nv.n {
+                w12_put(w, (*w).nv.items[(*w).nv.active].label)
+            }
+            if (*w).nv.open {
+                w12_put(w, ". Pane open")
+            } else if (*w).nv.mode == wave12.NV_MINIMAL {
+                w12_put(w, ". Pane hidden")
+            } else {
+                w12_put(w, ". Pane compact")
+            }
+        } else if k == K_TREE {
+            let s: usize = (*w).tr.sel
+            if s < (*w).tr.n {
+                w12_put(w, (*w).tr.item[s].label)
+                w12_put(w, ". Level ")
+                w12_num(w, ((*w).tr.item[s].depth + 1) as i64, 1)
+                if wave12.tr_has_kids(&(*w).tr, s) {
+                    if (*w).tr.item[s].open { w12_put(w, ". Expanded") } else { w12_put(w, ". Collapsed") }
+                }
+                w12_put(w, ". Row ")
+                w12_num(w, (wave12.tr_row_of(&(*w).tr, s) + 1) as i64, 1)
+                w12_put(w, " of ")
+                w12_num(w, wave12.tr_vis_count(&(*w).tr) as i64, 1)
+                var ex: u32 = a11y.EXP_NONE
+                if wave12.tr_has_kids(&(*w).tr, s) {
+                    if (*w).tr.item[s].open { ex = a11y.EXP_EXPANDED } else { ex = a11y.EXP_COLLAPSED }
+                }
+                a11y.a11y_set_expanded(ax, nd, ex)
+            }
+        }
+        if (*w).dn > 0 {
+            a11y.a11y_set_description(ax, nd, (&(*w).desc[0]) as u64, (*w).dn)
+        } else {
+            a11y.a11y_set_description(ax, nd, 0, 0)
+        }
+    }
+}
+
+fn w12_make(a: *mut app.App, kind: u32, wpt: usize, hpt: usize, name: str, role: u32,
+    on_change: fn(*mut app.App, usize)) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).n >= appctl_state.CTL_MAX { return appctl_state.NONE }
+        let p: u64 = rt.heap_alloc(8192)
+        if p == 0 { return appctl_state.NONE }
+        *(p as *mut W12) = W12 { cal: wave12.cal_new(2026, 1, 1, false), nv: wave12.nv_new(), tr: wave12.tr_new(),
+            hov: NO12, ev: NO12, done: false, name: name, dn: 0, desc: [0 as u8; 192] }
+        let node: usize = app.custom(a, widget.KIND_BUTTON, wpt, hpt)
+        if node == appctl_state.NONE { return appctl_state.NONE }
+        (*scene.nd(appctl_state.sc_of(c), node)).no_fill = 1 as u32
+        let i: usize = appctl_state.add_entry(c, kind, node)
+        if i == appctl_state.NONE { return appctl_state.NONE }
+        (*c).aux[i] = p as usize
+        appctl_state.set_cb(c, i, on_change)
+        scene.node_set_draw(appctl_state.sc_of(c), node, c as u64, w12_draw)
+        a11y.a11y_set_role(app.ax(a), node, role)
+        appctl_state.name_node(c, node, name)
+        return node
+    }
+}
+
+fn w12_draw(ud: u64, rc: *mut render.Ctx, e: *mut widget.Widget) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = ud as *mut appctl_state.Ctl
+        var i: usize = 0
+        while i < (*c).n {
+            if is_w12_kind((*c).kind[i]) && appctl_state.wid(c, i) == e { break }
+            i = i + 1
+        }
+        if i >= (*c).n { return }
+        let w: *mut W12 = w12_of(c, i)
+        let k: u32 = (*c).kind[i]
+        let x: f64 = widget.w_x(e)
+        let y: f64 = widget.w_y(e)
+        let wd: f64 = widget.w_w(e)
+        let h: f64 = widget.w_h(e)
+        let focused: bool = app.focus((*c).a) == (*c).node[i]
+        let en: bool = !widget.w_is_disabled(e)
+        if k == K_DATEP {
+            var hv: usize = wave12.CAL_NONE
+            if (*w).hov != NO12 { hv = (*w).hov }
+            wave12.cal_draw(rc, &(*w).cal, x, y, wd, h, hv, focused, en)
+        } else if k == K_NAVV {
+            var hn: usize = wave12.NV_NONE
+            if (*w).hov != NO12 { hn = (*w).hov }
+            wave12.nv_draw(rc, &(*w).nv, x, y, wd, h, hn, focused)
+        } else if k == K_TREE {
+            var ht: usize = wave12.TR_NONE
+            if (*w).hov != NO12 { ht = (*w).hov }
+            wave12.tr_draw(rc, &(*w).tr, x, y, wd, h, ht, focused)
+        }
+    }
+}
+
+// the part of entry `i` under (x, y) as a hover value (NO12 = none); `chev` = on a tree arrow
+fn w12_hit(c: *mut appctl_state.Ctl, i: usize, x: f64, y: f64, chev: *mut bool) -> usize {
+    unsafe {
+        let w: *mut W12 = w12_of(c, i)
+        let rc: *mut render.Ctx = app.app_ctx((*c).a)
+        let sc: *mut scene.Scene = appctl_state.sc_of(c)
+        let nd: usize = (*c).node[i]
+        let nx: f64 = scene.node_x(sc, nd)
+        let ny: f64 = scene.node_y(sc, nd)
+        let nw: f64 = scene.node_w(sc, nd)
+        let nh: f64 = scene.node_h(sc, nd)
+        *chev = false
+        let k: u32 = (*c).kind[i]
+        if k == K_DATEP {
+            let p: usize = wave12.cal_hit(rc, &(*w).cal, nx, ny, nw, x, y)
+            if p == wave12.CAL_NONE { return NO12 }
+            return p
+        }
+        if k == K_NAVV {
+            let p: usize = wave12.nv_hit(rc, &(*w).nv, nx, ny, nw, x, y)
+            if p == wave12.NV_NONE { return NO12 }
+            return p
+        }
+        let p: usize = wave12.tr_hit(rc, &(*w).tr, nx, ny, nw, nh, x, y, chev)
+        if p == wave12.TR_NONE { return NO12 }
+        return p
+    }
+}
+
+fn w12_clear_hover(c: *mut appctl_state.Ctl, keep: usize) -> bool {
+    unsafe {
+        var ch: bool = false
+        var i: usize = 0
+        while i < (*c).n {
+            if is_w12_kind((*c).kind[i]) && i != keep {
+                let w: *mut W12 = w12_of(c, i)
+                if (*w).hov != NO12 {
+                    (*w).hov = NO12
+                    ch = true
+                }
+            }
+            i = i + 1
+        }
+        return ch
+    }
+}
+
+fn w12_fit(c: *mut appctl_state.Ctl, i: usize) -> usize {
+    unsafe {
+        let rc: *mut render.Ctx = app.app_ctx((*c).a)
+        return wave12.tr_fit(rc, scene.node_h(appctl_state.sc_of(c), (*c).node[i]))
+    }
+}
+
+// the pane changed: the node gets the width of the new pane
+fn w12_nv_width(c: *mut appctl_state.Ctl, i: usize) {
+    unsafe {
+        let nd: usize = (*c).node[i]
+        scene.node_set_size(appctl_state.sc_of(c), nd, wave12.nv_width_pt(&(*w12_of(c, i)).nv) as f64, (*scene.nd(appctl_state.sc_of(c), nd)).fix_h)
+        appctl_state.touch(c)
+    }
+}
+
+fn w12_event(c: *mut appctl_state.Ctl, i: usize, ev: usize) {
+    unsafe {
+        (*w12_of(c, i)).ev = ev
+        w12_sync(c, i)
+        appctl_state.fire(c, i)
+    }
+}
+
+// pointer events for the wave 12 nodes; true = repaint
+fn w12_ptr(c: *mut appctl_state.Ctl, kind: u32, x: f64, y: f64) -> bool {
+    unsafe {
+        if kind == fuiwirt.HOOK_LEAVE {
+            return w12_clear_hover(c, appctl_state.NONE)
+        }
+        let sc: *mut scene.Scene = appctl_state.sc_of(c)
+        let node: usize = scene.scene_hit(sc, x, y)
+        var i: usize = appctl_state.NONE
+        if node != appctl_state.NONE && node < scene.scene_count(sc) { i = appctl_state.find(c, node) }
+        if i != appctl_state.NONE && !is_w12_kind((*c).kind[i]) { i = appctl_state.NONE }
+        var ch: bool = w12_clear_hover(c, i)
+        if i == appctl_state.NONE { return ch }
+        let w: *mut W12 = w12_of(c, i)
+        var chev: bool = false
+        let hv: usize = w12_hit(c, i, x, y, &chev)
+        if hv != (*w).hov {
+            (*w).hov = hv
+            ch = true
+        }
+        if kind != fuiwirt.HOOK_DOWN || hv == NO12 { return ch }
+        let k: u32 = (*c).kind[i]
+        if k == K_DATEP {
+            if hv == wave12.CAL_PREV {
+                wave12.cal_shift_month(&(*w).cal, 0 - 1)
+                w12_sync(c, i)
+            } else if hv == wave12.CAL_NEXT {
+                wave12.cal_shift_month(&(*w).cal, 1)
+                w12_sync(c, i)
+            } else {
+                // a locked day (datepicker_limits) is not chosen and not reported
+                if !wave12.cal_ok(&(*w).cal, wave12.cal_ymd((*w).cal.y, (*w).cal.m, hv as i64)) { return ch }
+                (*w).cal.cur = hv as i64
+                (*w).done = wave12.cal_choose(&(*w).cal)
+                w12_event(c, i, 1)
+            }
+        } else if k == K_NAVV {
+            (*w).nv.foc = wave12.NV_NONE
+            if hv == wave12.NV_HAMBURGER {
+                (*w).nv.open = !(*w).nv.open
+                w12_nv_width(c, i)
+                w12_event(c, i, 2)
+            } else if hv < (*w).nv.n {
+                (*w).nv.active = hv
+                if (*w).nv.mode == wave12.NV_MINIMAL && (*w).nv.open {
+                    (*w).nv.open = false
+                    w12_nv_width(c, i)
+                }
+                w12_event(c, i, 1)
+            }
+        } else if k == K_TREE {
+            if chev {
+                let o: bool = wave12.tr_set_open(&(*w).tr, hv, !(*w).tr.item[hv].open)
+                let s: bool = wave12.tr_select(&(*w).tr, hv, w12_fit(c, i))
+                w12_event(c, i, 2)
+            } else {
+                let s2: bool = wave12.tr_select(&(*w).tr, hv, w12_fit(c, i))
+                w12_event(c, i, 1)
+            }
+        }
+        appctl_state.touch(c)
+        return true
+    }
+}
+
+fn w12_key(c: *mut appctl_state.Ctl, i: usize, key: u32) -> bool {
+    unsafe {
+        let w: *mut W12 = w12_of(c, i)
+        let k: u32 = (*c).kind[i]
+        if k == K_DATEP {
+            if wave12.cal_key(&(*w).cal, key) == 0 as u32 { return false }
+            w12_sync(c, i)
+            appctl_state.touch(c)
+            return true
+        }
+        if k == K_NAVV {
+            if key == editor.KEY_ESC && (*w).nv.mode == wave12.NV_MINIMAL && (*w).nv.open {
+                (*w).nv.open = false
+                w12_nv_width(c, i)
+                w12_event(c, i, 2)
+                appctl_state.touch(c)
+                return true
+            }
+            let r: u32 = wave12.nv_key(&(*w).nv, key)
+            if r == 0 as u32 { return false }
+            if r == 1 as u32 {
+                w12_event(c, i, 1)
+            }
+            appctl_state.touch(c)
+            return true
+        }
+        let r2: u32 = wave12.tr_key(&(*w).tr, key, w12_fit(c, i))
+        if r2 == 0 as u32 { return false }
+        w12_event(c, i, r2 as usize)
+        appctl_state.touch(c)
+        return true
+    }
+}
+
+// Enter / Space
+fn w12_act(c: *mut appctl_state.Ctl, i: usize) {
+    unsafe {
+        let w: *mut W12 = w12_of(c, i)
+        let k: u32 = (*c).kind[i]
+        if k == K_DATEP {
+            (*w).done = wave12.cal_choose(&(*w).cal)
+            w12_event(c, i, 1)
+        } else if k == K_NAVV {
+            if (*w).nv.foc == wave12.NV_HAMBURGER {
+                (*w).nv.open = !(*w).nv.open
+                w12_nv_width(c, i)
+                w12_event(c, i, 2)
+            } else {
+                if (*w).nv.mode == wave12.NV_MINIMAL && (*w).nv.open {
+                    (*w).nv.open = false
+                    w12_nv_width(c, i)
+                }
+                w12_event(c, i, 1)
+            }
+        } else if k == K_TREE {
+            w12_event(c, i, 3)
+        }
+        appctl_state.touch(c)
+    }
+}
+
+// ---- calendar

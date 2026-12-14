@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/appctl/appctl_table_input.fi -- table: in-place editor, keys, pointer, paint.
+// Part of the fui.appctl split; the public door is lib/fui/appctl.fi (see lib/fui/appctl/README.md).
+
+import fui.app
+import fui.widget
+import fui.render
+import fui.wave11
+import fui.vlist
+import fui.viewport
+import fui.wave8m
+import fui.a11y
+import fui.editor
+import fui.textbuf
+import plat.fuiwirt
+import fui.appctl.appctl_propgrid
+import fui.appctl.appctl_state
+import fui.appctl.appctl_table
+
+fn tbl_event(c: *mut appctl_state.Ctl, i: usize, ev: u32, row: usize, col: usize) {
+    unsafe {
+        let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+        (*t).ev = ev
+        (*t).ev_row = row
+        (*t).ev_col = col
+        appctl_state.touch(c)
+        if ev == appctl_table.TE_COMMIT || ev == appctl_table.TE_CANCEL || ev == appctl_table.TE_SORT {
+            appctl_state.fire(c, i)
+        }
+    }
+}
+
+// the model knows the row count and the list's cursor row
+fn tbl_prep(c: *mut appctl_state.Ctl, i: usize) {
+    unsafe {
+        let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+        (*t).ce.rows = (*t).cells.rows
+        if !(*t).ce.editing {
+            let r: usize = vlist.vl_cur(appctl_table.tbl_model(c, i))
+            if r != appctl_state.NONE && r < (*t).cells.rows {
+                (*t).ce.row = r
+            }
+        }
+    }
+}
+
+fn tbl_editing_entry(c: *mut appctl_state.Ctl) -> usize {
+    unsafe {
+        var i: usize = 0
+        while i < (*c).n {
+            if (*c).kind[i] == appctl_table.K_TABLE && (*appctl_table.tbl_of(c, i)).ce.editing {
+                return i
+            }
+            i = i + 1
+        }
+        return appctl_state.NONE
+    }
+}
+
+fn tbl_focused_entry(c: *mut appctl_state.Ctl) -> usize {
+    unsafe {
+        let f: usize = app.focus((*c).a)
+        if f == appctl_state.NONE {
+            return appctl_state.NONE
+        }
+        let i: usize = appctl_state.find(c, f)
+        if i == appctl_state.NONE || (*c).kind[i] != appctl_table.K_TABLE {
+            return appctl_state.NONE
+        }
+        return i
+    }
+}
+
+// the editor text into the cell
+fn tbl_store(c: *mut appctl_state.Ctl, i: usize, row: usize, col: usize) {
+    unsafe {
+        let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+        let b: *mut textbuf.TextBuf = editor.editor_buf(&(*t).ed)
+        wave11.cells_set(&(*t).cells, row, col, textbuf.tb_ptr(b), textbuf.tb_len(b))
+        app.vlist_changed((*c).a, (*c).node[i])
+    }
+}
+
+fn tbl_begin(c: *mut appctl_state.Ctl, i: usize, mode: u32) -> bool {
+    unsafe {
+        let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+        tbl_prep(c, i)
+        let v: *mut vlist.Vlist = appctl_table.tbl_model(c, i)
+        if vlist.vl_cur(v) == appctl_state.NONE || (*t).ce.rows == 0 {
+            return false
+        }
+        let ev: u32 = wave8m.cell_begin(&(*t).ce, mode)
+        if ev != wave8m.CE_BEGIN {
+            return false
+        }
+        let row: usize = (*t).ce.row
+        let col: usize = (*t).ce.col
+        let n: usize = wave11.cells_len(&(*t).cells, row, col)
+        if mode == wave8m.CE_REPLACE || n == 0 {
+            editor.editor_set_text(&(*t).ed, (*t).buf, 0)
+        } else {
+            editor.editor_set_text(&(*t).ed, wave11.cells_ptr(&(*t).cells, row, col), n)
+        }
+        let r: bool = vlist.vl_reveal(v, row)
+        tbl_event(c, i, appctl_table.TE_BEGIN, row, col)
+        return true
+    }
+}
+
+// accepts the open edit and keeps the cursor where it is
+fn tbl_commit(c: *mut appctl_state.Ctl, i: usize) {
+    unsafe {
+        let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+        if !(*t).ce.editing {
+            return
+        }
+        (*t).ce.editing = false
+        tbl_store(c, i, (*t).ce.row, (*t).ce.col)
+        tbl_event(c, i, appctl_table.TE_COMMIT, (*t).ce.row, (*t).ce.col)
+    }
+}
+
+fn tbl_cancel(c: *mut appctl_state.Ctl, i: usize) {
+    unsafe {
+        let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+        if !(*t).ce.editing {
+            return
+        }
+        (*t).ce.editing = false
+        tbl_event(c, i, appctl_table.TE_CANCEL, (*t).ce.row, (*t).ce.col)
+    }
+}
+
+// the sorted rows; the list's cursor follows its row
+fn tbl_do_sort(c: *mut appctl_state.Ctl, i: usize, col: usize, desc: bool) {
+    unsafe {
+        let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+        tbl_commit(c, i)
+        let v: *mut vlist.Vlist = appctl_table.tbl_model(c, i)
+        let cur: usize = vlist.vl_cur(v)
+        wave11.cells_sort(&(*t).cells, col, desc)
+        if cur != appctl_state.NONE && cur < (*t).cells.rows {
+            let nr: usize = wave11.cells_moved(&(*t).cells, cur)
+            (*t).ce.row = nr
+            app.vlist_select((*c).a, (*c).node[i], nr)
+        }
+        app.vlist_changed((*c).a, (*c).node[i])
+        tbl_event(c, i, appctl_table.TE_SORT, cur, col)
+    }
+}
+
+fn tbl_on_sort(a: *mut app.App, node: usize, col: usize) {
+    let i: usize = appctl_table.tbl_idx(a, node)
+    if i == appctl_state.NONE {
+        return
+    }
+    let c: *mut appctl_state.Ctl = appctl_state.st(a)
+    tbl_do_sort(c, i, col, vlist.vl_sort_desc(appctl_table.tbl_model(c, i)))
+}
+
+// Enter or a double click on a row
+fn tbl_on_act(a: *mut app.App, node: usize, row: usize) {
+    let i: usize = appctl_table.tbl_idx(a, node)
+    if i == appctl_state.NONE {
+        return
+    }
+    let b: bool = tbl_begin(appctl_state.st(a), i, wave8m.CE_KEEP)
+}
+
+fn tbl_cell_rect(c: *mut appctl_state.Ctl, i: usize, row: usize, col: usize, out: *mut [f64; 4]) -> bool {
+    unsafe {
+        let v: *mut vlist.Vlist = appctl_table.tbl_model(c, i)
+        if row < vlist.vl_first(v) || row >= vlist.vl_end(v) {
+            return false
+        }
+        var x: f64 = (*v).x
+        var w: f64 = (*v).w
+        if vlist.vl_columns(v) > 0 {
+            if col >= vlist.vl_columns(v) {
+                return false
+            }
+            x = x + vlist.vl_col_x(v, col)
+            w = vlist.vl_col_width(v, col)
+        }
+        let by: f64 = vlist.vl_body_y(v)
+        let y: f64 = by + vlist.vl_row_top(v, row) - viewport.viewport_off_y(vlist.vl_viewport(v))
+        let h: f64 = vlist.vl_height_of(v, row)
+        if y < by || y + h > by + vlist.vl_body_h(v) + 1.0 {
+            return false
+        }
+        (*out)[0] = x
+        (*out)[1] = y
+        (*out)[2] = w
+        (*out)[3] = h
+        return true
+    }
+}
+
+fn tdesc_put(t: *mut appctl_table.Tbl, p: u64, n: usize) {
+    unsafe {
+        var k: usize = 0
+        while k < n && (*t).dn < 160 {
+            (*t).desc[(*t).dn] = *((p + k as u64) as *mut u8)
+            (*t).dn = (*t).dn + 1
+            k = k + 1
+        }
+    }
+}
+
+fn tdesc_str(t: *mut appctl_table.Tbl, s: str) {
+    unsafe {
+        tdesc_put(t, s.p as u64, s.n)
+    }
+}
+
+fn tdesc_dec(t: *mut appctl_table.Tbl, v: usize) {
+    unsafe {
+        var b: [u8; 24] = [0 as u8; 24]
+        let n: usize = appctl_propgrid.w6_fmt_i64(v as i64, &b)
+        tdesc_put(t, (&b[0]) as u64, n)
+    }
+}
+
+// "Cell Name, column 1 of 3, row 2 of 40, editing"
+fn tbl_describe(c: *mut appctl_state.Ctl, i: usize) {
+    unsafe {
+        let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+        let v: *mut vlist.Vlist = appctl_table.tbl_model(c, i)
+        (*t).dn = 0
+        let row: usize = vlist.vl_cur(v)
+        if row != appctl_state.NONE && row < (*t).cells.rows {
+            let col: usize = (*t).ce.col
+            tdesc_str(t, "Cell ")
+            tdesc_str(t, vlist.vl_col_title(v, col))
+            tdesc_str(t, ", column ")
+            tdesc_dec(t, col + 1)
+            tdesc_str(t, " of ")
+            tdesc_dec(t, (*t).cells.cols)
+            tdesc_str(t, ", row ")
+            tdesc_dec(t, row + 1)
+            tdesc_str(t, " of ")
+            tdesc_dec(t, (*t).cells.rows)
+            if (*t).ce.editing {
+                tdesc_str(t, ", editing")
+            } else if !wave8m.cell_editable(&(*t).ce, col) {
+                tdesc_str(t, ", read only")
+            }
+        }
+        a11y.a11y_set_description(app.ax((*c).a), (*c).node[i], (&(*t).desc[0]) as u64, (*t).dn)
+        a11y.a11y_set_vcell_col(app.ax((*c).a), (*c).node[i], (*t).ce.col)
+    }
+}
+
+fn tbl_key_route(c: *mut appctl_state.Ctl, key: u32, mods: u32) -> bool {
+    unsafe {
+        let shift: bool = (mods & editor.MOD_SHIFT) != 0 as u32
+        let e: usize = tbl_editing_entry(c)
+        if e != appctl_state.NONE {
+            let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, e)
+            tbl_prep(c, e)
+            let ev: u32 = wave8m.cell_key(&(*t).ce, key, shift)
+            if ev == wave8m.CE_COMMIT {
+                tbl_store(c, e, (*t).ce.last_row, (*t).ce.last_col)
+                app.vlist_select((*c).a, (*c).node[e], (*t).ce.row)
+                tbl_event(c, e, appctl_table.TE_COMMIT, (*t).ce.last_row, (*t).ce.last_col)
+                return true
+            }
+            if ev == wave8m.CE_CANCEL {
+                tbl_event(c, e, appctl_table.TE_CANCEL, (*t).ce.row, (*t).ce.col)
+                return true
+            }
+            let er: u32 = editor.editor_key(&(*t).ed, key, mods)
+            appctl_state.touch(c)
+            return true
+        }
+        if (mods & editor.MOD_CTRL) != 0 as u32 || (mods & editor.MOD_ALT) != 0 as u32 {
+            return false
+        }
+        let i: usize = tbl_focused_entry(c)
+        if i == appctl_state.NONE {
+            return false
+        }
+        let t2: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+        if key == appctl_table.KEY_F2 {
+            return tbl_begin(c, i, wave8m.CE_KEEP)
+        }
+        if key == editor.KEY_LEFT || key == editor.KEY_RIGHT {
+            tbl_prep(c, i)
+            let m: u32 = wave8m.cell_key(&(*t2).ce, key, false)
+            if m == wave8m.CE_MOVED {
+                tbl_event(c, i, appctl_table.TE_MOVED, (*t2).ce.row, (*t2).ce.col)
+            }
+            return true
+        }
+        return false
+    }
+}
+
+fn tbl_chr_route(c: *mut appctl_state.Ctl, cp: u32, mods: u32) -> bool {
+    unsafe {
+        let e: usize = tbl_editing_entry(c)
+        if e != appctl_state.NONE {
+            let er: u32 = editor.editor_char(&(*appctl_table.tbl_of(c, e)).ed, cp, mods)
+            appctl_state.touch(c)
+            return true
+        }
+        if (mods & editor.MOD_CTRL) != 0 as u32 || (mods & editor.MOD_ALT) != 0 as u32 {
+            return false
+        }
+        if cp < 32 as u32 || cp == 127 as u32 {
+            return false
+        }
+        let i: usize = tbl_focused_entry(c)
+        if i == appctl_state.NONE {
+            return false
+        }
+        let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+        tbl_prep(c, i)
+        if !wave8m.cell_editable(&(*t).ce, (*t).ce.col) {
+            return false
+        }
+        if !tbl_begin(c, i, wave8m.CE_REPLACE) {
+            return false
+        }
+        let er2: u32 = editor.editor_char(&(*t).ed, cp, mods)
+        return true
+    }
+}
+
+// the open editor as a field widget over its cell (the one tbl_paint draws)
+fn tbl_edit_widget(c: *mut appctl_state.Ctl, i: usize, f: *mut widget.Widget) -> bool {
+    unsafe {
+        let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+        var r: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        if !tbl_cell_rect(c, i, (*t).ce.row, (*t).ce.col, &r) {
+            return false
+        }
+        *f = widget.widget_new(widget.KIND_TEXTBOX)
+        widget.w_place(f, r[0], r[1], r[2], r[3])
+        widget.w_set_focus(f, true)
+        return true
+    }
+}
+
+// the mouse in the open editor: down places the caret (double click word, triple all), move drags a selection
+fn tbl_edit_mouse(c: *mut appctl_state.Ctl, i: usize, kind: u32, x: f64, y: f64) -> bool {
+    unsafe {
+        let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+        if kind == fuiwirt.HOOK_UP || kind == fuiwirt.HOOK_LEAVE {
+            let u: u32 = editor.editor_mouse_up(&(*t).ed)
+            return false
+        }
+        var f: widget.Widget = widget.widget_new(widget.KIND_TEXTBOX)
+        if !tbl_edit_widget(c, i, &f) {
+            return false
+        }
+        let rc: *mut render.Ctx = app.app_ctx((*c).a)
+        let x0: f64 = render.field_text_x0(rc, &f)
+        var fm: render.FieldMeas = render.field_meas_new(rc, &f)
+        if kind == fuiwirt.HOOK_DOWN {
+            let now: u64 = ((*rc).ms as u64) * 1000
+            let r: u32 = editor.editor_mouse_down(&(*t).ed, x - x0, now, render.field_meas, (&fm) as u64, false)
+            return true
+        }
+        if kind == fuiwirt.HOOK_MOVE && textbuf.tb_drag(editor.editor_buf(&(*t).ed)) != 0 as u32 {
+            let r2: u32 = editor.editor_mouse_drag(&(*t).ed, x - x0, render.field_meas, (&fm) as u64)
+            return true
+        }
+        return false
+    }
+}
+
+// a press: the cell under it becomes the cursor cell; an open edit is committed by a press anywhere else
+fn tbl_ptr_route(c: *mut appctl_state.Ctl, kind: u32, x: f64, y: f64) -> bool {
+    unsafe {
+        if kind != fuiwirt.HOOK_DOWN {
+            let e: usize = tbl_editing_entry(c)
+            if e != appctl_state.NONE && (kind == fuiwirt.HOOK_MOVE || kind == fuiwirt.HOOK_UP || kind == fuiwirt.HOOK_LEAVE) {
+                return tbl_edit_mouse(c, e, kind, x, y)
+            }
+            return false
+        }
+        var changed: bool = false
+        var i: usize = 0
+        while i < (*c).n {
+            if (*c).kind[i] != appctl_table.K_TABLE {
+                i = i + 1
+                continue
+            }
+            let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+            let v: *mut vlist.Vlist = appctl_table.tbl_model(c, i)
+            let z: u32 = vlist.vl_zone(v, x, y)
+            if z == vlist.ZONE_NONE {
+                if (*t).ce.editing {
+                    tbl_commit(c, i)
+                    changed = true
+                }
+                i = i + 1
+                continue
+            }
+            tbl_prep(c, i)
+            if z != vlist.ZONE_BODY {
+                if (*t).ce.editing {
+                    tbl_commit(c, i)
+                    changed = true
+                }
+                i = i + 1
+                continue
+            }
+            let row: usize = vlist.vl_hit(v, x, y)
+            var col: usize = vlist.vl_col_at(v, x)
+            if col == appctl_state.NONE {
+                col = (*t).ce.col
+            }
+            if (*t).ce.editing {
+                if row == appctl_state.NONE || row >= (*t).cells.rows {
+                    tbl_commit(c, i)
+                    changed = true
+                } else if row != (*t).ce.row || col != (*t).ce.col {
+                    let ev: u32 = wave8m.cell_click(&(*t).ce, row, col, false)
+                    if ev == wave8m.CE_COMMIT {
+                        tbl_store(c, i, (*t).ce.last_row, (*t).ce.last_col)
+                        tbl_event(c, i, appctl_table.TE_COMMIT, (*t).ce.last_row, (*t).ce.last_col)
+                        changed = true
+                    }
+                } else if tbl_edit_mouse(c, i, kind, x, y) {
+                    changed = true
+                }
+            } else if row != appctl_state.NONE && row < (*t).cells.rows {
+                let moved: bool = col != (*t).ce.col
+                (*t).ce.col = col
+                if moved {
+                    tbl_event(c, i, appctl_table.TE_MOVED, row, col)
+                    changed = true
+                }
+            }
+            i = i + 1
+        }
+        return changed
+    }
+}
+
+fn tbl_paint(c: *mut appctl_state.Ctl, rc: *mut render.Ctx) {
+    unsafe {
+        var i: usize = 0
+        while i < (*c).n {
+            if (*c).kind[i] == appctl_table.K_TABLE {
+                let t: *mut appctl_table.Tbl = appctl_table.tbl_of(c, i)
+                tbl_describe(c, i)
+                if (*t).ce.editing {
+                    var r: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+                    if tbl_cell_rect(c, i, (*t).ce.row, (*t).ce.col, &r) {
+                        var f: widget.Widget = widget.widget_new(widget.KIND_TEXTBOX)
+                        widget.w_place(&f, r[0], r[1], r[2], r[3])
+                        widget.w_set_focus(&f, true)
+                        render.draw_textfield(rc, &f, &(*t).ed, true)
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+}

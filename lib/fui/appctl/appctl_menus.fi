@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/appctl/appctl_menus.fi -- menu bar, popup and context menus.
+// Part of the fui.appctl split; the public door is lib/fui/appctl.fi (see lib/fui/appctl/README.md).
+
+import fui.app
+import fui.scene
+import fui.widget
+import fui.render
+import fui.style
+import fui.painter
+import fui.kit
+import fui.action
+import fui.ctxmenu
+import fui.menuview
+import plat.fuiwirt
+import fui.appctl.appctl_sink
+import fui.appctl.appctl_state
+
+// ============================================================ MENUS
+
+// A menu bar (a row of headers), menus with items, separators, check items, shortcuts and
+// Alt+letter. The items are ACTIONS of the window's registry (action.fi): the same entry shows its
+// shortcut in the menu and runs from the keyboard, and the popup is the context-menu popup
+// (menuview.fi). Menus are made in this order: menubar, menu, its items, menu, its items ...,
+// menubar_end. The items of one menu must follow it directly (one row of a pool).
+
+// The row that holds the menu headers; close it with `menubar_end`.
+fn menubar(a: *mut app.App) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 {
+            return appctl_state.NONE
+        }
+        let r: usize = app.row(a)
+        (*c).mbar = true
+        return r
+    }
+}
+
+fn menubar_end(a: *mut app.App) {
+    app.end(a)
+}
+
+// the label without '&' into `out`; `mn` gets the mnemonic letter (lower case, 0 = none) and
+// `at` its index in the clean text (NONE = none)
+#[allow_escape]
+fn clean_label(raw: str, out: *mut [u8; 64], mn: *mut u32, at: *mut usize) -> usize {
+    unsafe {
+        var n: usize = 0
+        var i: usize = 0
+        *mn = 0 as u32
+        *at = appctl_state.NONE
+        while i < raw.n && n < 63 {
+            let b: u8 = *((raw.p as u64 + i as u64) as *mut u8)
+            if b == 38 as u8 && i + 1 < raw.n {
+                let nx: u8 = *((raw.p as u64 + (i + 1) as u64) as *mut u8)
+                if nx == 38 as u8 {
+                    (*out)[n] = 38 as u8
+                    n = n + 1
+                    i = i + 2
+                } else {
+                    if *mn == 0 as u32 {
+                        var lc: u32 = nx as u32
+                        if lc >= 65 as u32 && lc <= 90 as u32 {
+                            lc = lc + 32 as u32
+                        }
+                        *mn = lc
+                        *at = n
+                    }
+                    i = i + 1
+                }
+            } else {
+                (*out)[n] = b
+                n = n + 1
+                i = i + 1
+            }
+        }
+        return n
+    }
+}
+
+// A menu header in the bar ("&File": Alt+F opens it). Returns the header's node (the menu's id).
+#[allow_escape]
+fn menu(a: *mut app.App, label: str) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).n >= appctl_state.CTL_MAX {
+            return appctl_state.NONE
+        }
+        var buf: [u8; 64] = [0 as u8; 64]
+        var mn: u32 = 0 as u32
+        var at: usize = appctl_state.NONE
+        let n: usize = clean_label(label, &buf, &mn, &at)
+        let node: usize = app.node_new(a, widget.KIND_BUTTON, str { p: (&buf[0]) as *mut u8, n: n })
+        if node == appctl_state.NONE {
+            return appctl_state.NONE
+        }
+        let i: usize = appctl_state.add_entry(c, appctl_state.K_MENU, node)
+        (*c).aux[i] = mn as usize
+        (*c).lo[i] = at as i64
+        (*c).base[i] = (*c).n_macts
+        scene.node_set_draw(appctl_state.sc_of(c), node, c as u64, draw_header)
+        let ok: bool = app.on_context(a, node, menu_provider)
+        return node
+    }
+}
+
+// A menu without a header: for context_menu or a menu the program opens itself. Returns its id.
+fn popup_menu(a: *mut app.App) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).n >= appctl_state.CTL_MAX {
+            return appctl_state.NONE
+        }
+        let id: usize = appctl_state.MENU_VIRT + (*c).n
+        let i: usize = appctl_state.add_entry(c, appctl_state.K_POPUP, id)
+        (*c).base[i] = (*c).n_macts
+        return id
+    }
+}
+
+// Make the menu `m` the context menu of `node` (and everything inside it): right click, the
+// menu key and Shift+F10 open it.
+fn context_menu(a: *mut app.App, node: usize, m: usize) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).n >= appctl_state.CTL_MAX {
+            return false
+        }
+        let mi: usize = appctl_state.find(c, m)
+        if mi == appctl_state.NONE || ((*c).kind[mi] != appctl_state.K_MENU && (*c).kind[mi] != appctl_state.K_POPUP) {
+            return false
+        }
+        let i: usize = appctl_state.add_entry(c, appctl_state.K_CTXMAP, node)
+        (*c).aux[i] = mi
+        return app.on_context(a, node, menu_provider)
+    }
+}
+
+fn item_run(ud: u64, cx: *mut action.ActCtx) {
+    unsafe {
+        let r: *mut appctl_state.Rec = ud as *mut appctl_state.Rec
+        let c: *mut appctl_state.Ctl = (*r).c
+        let k: usize = (*r).k
+        if (*c).ichk[k] != 0 as u32 {
+            (*c).ichk[k] = (3 as u32) - (*c).ichk[k]
+        }
+        let f: fn(*mut app.App, usize) = (*c).icb[k]
+        f((*c).a, (*c).macts[k])
+    }
+}
+
+fn item_enabled(ud: u64, cx: *mut action.ActCtx) -> bool {
+    unsafe {
+        let r: *mut appctl_state.Rec = ud as *mut appctl_state.Rec
+        return (*(*r).c).ien[(*r).k]
+    }
+}
+
+fn item_check(ud: u64, cx: *mut action.ActCtx) -> u32 {
+    unsafe {
+        let r: *mut appctl_state.Rec = ud as *mut appctl_state.Rec
+        return (*(*r).c).ichk[(*r).k]
+    }
+}
+
+fn item_add(a: *mut app.App, m: usize, id: str, label: str, chk: u32,
+    cb: fn(*mut app.App, usize)) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 {
+            return appctl_state.NONE
+        }
+        let i: usize = appctl_state.find(c, m)
+        if i == appctl_state.NONE || ((*c).kind[i] != appctl_state.K_MENU && (*c).kind[i] != appctl_state.K_POPUP) {
+            return appctl_state.NONE
+        }
+        // the items of one menu stand in a row of the pool: they must be added right after the menu
+        if (*c).base[i] + (*c).cnt[i] != (*c).n_macts || (*c).n_macts >= appctl_state.OPT_MAX {
+            return appctl_state.NONE
+        }
+        let r: *mut action.Actions = app.actions(a)
+        let k: usize = (*c).n_macts
+        (*c).irec[k] = appctl_state.Rec { c: c, k: k }
+        let act: usize = action.act_add(r, id, label, item_run, (&(*c).irec[k]) as u64)
+        if act == action.ACT_NONE {
+            return appctl_state.NONE
+        }
+        action.act_set_enabled(r, act, item_enabled)
+        if chk != 0 as u32 {
+            action.act_set_check(r, act, item_check)
+        }
+        (*c).macts[k] = act
+        (*c).ichk[k] = chk
+        (*c).ien[k] = true
+        (*c).icb[k] = cb
+        (*c).n_macts = k + 1
+        (*c).cnt[i] = (*c).cnt[i] + 1
+        return act
+    }
+}
+
+// An item: `id` is the action's verb (unique in the window), `label` its text ("&Open"; the
+// letter after '&' is the mnemonic). `on_select(a, act)` runs when it is chosen -- by mouse,
+// keyboard, mnemonic or shortcut. Returns the action index (the item's id), NONE when full.
+fn menu_item(a: *mut app.App, m: usize, id: str, label: str,
+    on_select: fn(*mut app.App, usize)) -> usize {
+    return item_add(a, m, id, label, 0 as u32, on_select)
+}
+
+// An item with a tick; choosing it flips the tick, then calls `on_select`.
+fn menu_check(a: *mut app.App, m: usize, id: str, label: str, on: bool,
+    on_select: fn(*mut app.App, usize)) -> usize {
+    var k: u32 = 1 as u32
+    if on {
+        k = 2 as u32
+    }
+    return item_add(a, m, id, label, k, on_select)
+}
+
+// A line between two groups of items.
+fn menu_sep(a: *mut app.App, m: usize) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 {
+            return false
+        }
+        let i: usize = appctl_state.find(c, m)
+        if i == appctl_state.NONE || ((*c).kind[i] != appctl_state.K_MENU && (*c).kind[i] != appctl_state.K_POPUP) {
+            return false
+        }
+        if (*c).base[i] + (*c).cnt[i] != (*c).n_macts || (*c).n_macts >= appctl_state.OPT_MAX {
+            return false
+        }
+        (*c).macts[(*c).n_macts] = appctl_state.SEP_MARK
+        (*c).n_macts = (*c).n_macts + 1
+        (*c).cnt[i] = (*c).cnt[i] + 1
+        return true
+    }
+}
+
+// The keyboard shortcut of an item: `key` is the capital letter (83 = 'S') or an action.SK_* key,
+// `mods` is action.MOD_CTRL / MOD_SHIFT / MOD_ALT. It is shown in the menu and works anywhere
+// in the window.
+fn menu_shortcut(a: *mut app.App, act: usize, key: u32, mods: u32) {
+    let r: *mut action.Actions = app.actions(a)
+    if act < action.act_count(r) {
+        action.act_set_shortcut(r, act, key, mods)
+    }
+}
+
+fn slot_of_act(c: *mut appctl_state.Ctl, act: usize) -> usize {
+    unsafe {
+        var k: usize = 0
+        while k < (*c).n_macts {
+            if (*c).macts[k] == act {
+                return k
+            }
+            k = k + 1
+        }
+        return appctl_state.NONE
+    }
+}
+
+// Grey an item out (it neither shows as available nor runs).
+fn menu_enable(a: *mut app.App, act: usize, on: bool) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let k: usize = slot_of_act(c, act)
+        if k != appctl_state.NONE {
+            (*c).ien[k] = on
+        }
+    }
+}
+
+fn menu_checked(a: *mut app.App, act: usize) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let k: usize = slot_of_act(c, act)
+        return k != appctl_state.NONE && (*c).ichk[k] == 2 as u32
+    }
+}
+
+fn menu_set_checked(a: *mut app.App, act: usize, on: bool) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let k: usize = slot_of_act(c, act)
+        if k != appctl_state.NONE && (*c).ichk[k] != 0 as u32 {
+            if on {
+                (*c).ichk[k] = 2 as u32
+            } else {
+                (*c).ichk[k] = 1 as u32
+            }
+        }
+    }
+}
+
+// The provider of a menu: asked when a menu is requested at a node (the header, or a node inside
+// one with a context menu); it puts the items of the nearest menu in.
+fn menu_provider(ud: u64, pc: *mut ctxmenu.ProviderCtx) {
+    unsafe {
+        let a: *mut app.App = ud as *mut app.App
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let sc: *mut scene.Scene = appctl_state.sc_of(c)
+        var n: usize = ctxmenu.pc_target(pc)
+        var mi: usize = appctl_state.NONE
+        var guard: usize = 0
+        while n != scene.SCENE_NONE && n < scene.scene_count(sc) && mi == appctl_state.NONE && guard < 64 {
+            var i: usize = 0
+            while i < (*c).n && mi == appctl_state.NONE {
+                if (*c).node[i] == n {
+                    if (*c).kind[i] == appctl_state.K_MENU {
+                        mi = i
+                    } else if (*c).kind[i] == appctl_state.K_CTXMAP {
+                        mi = (*c).aux[i]
+                    }
+                }
+                i = i + 1
+            }
+            n = scene.scene_parent(sc, n)
+            guard = guard + 1
+        }
+        if mi == appctl_state.NONE {
+            return
+        }
+        var g: u32 = 1 as u32
+        var k: usize = 0
+        while k < (*c).cnt[mi] {
+            let slot: usize = (*c).base[mi] + k
+            if (*c).macts[slot] == appctl_state.SEP_MARK {
+                g = g + 1 as u32
+            } else {
+                let e: usize = ctxmenu.pc_add(pc, (*c).macts[slot])
+                ctxmenu.pc_group(pc, e, g)
+            }
+            k = k + 1
+        }
+    }
+}
+
+// Open the menu of header entry `i` under its header.
+fn open_menu(c: *mut appctl_state.Ctl, i: usize) -> bool {
+    unsafe {
+        let a: *mut app.App = (*c).a
+        let sc: *mut scene.Scene = appctl_state.sc_of(c)
+        let node: usize = (*c).node[i]
+        let y0: f64 = scene.node_y(sc, node)
+        let ch: u32 = fuiwirt.host_context(app.app_host(a), action.SRC_API, node,
+            scene.node_x(sc, node), y0 + scene.node_h(sc, node), y0)
+        let open: bool = ctxmenu.ctx_is_open(app.context(a))
+        if open {
+            (*c).mhdr = i
+        }
+        appctl_state.touch(c)
+        return open
+    }
+}
+
+// Open the menu of the header `m` from the program (as Alt+letter does).
+fn open_menu_id(a: *mut app.App, m: usize) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let i: usize = appctl_state.find(c, m)
+        if i == appctl_state.NONE || (*c).kind[i] != appctl_state.K_MENU {
+            return false
+        }
+        return open_menu(c, i)
+    }
+}
+
+// Is a menu of the bar open now?
+fn menu_is_open(a: *mut app.App) -> bool {
+    let c: *mut appctl_state.Ctl = appctl_state.st(a)
+    return menuview.mv_is_open(appctl_sink.mv_of(c))
+}
+
+// the header after (or before) `i`, wrapping
+fn header_next(c: *mut appctl_state.Ctl, i: usize, back: bool) -> usize {
+    unsafe {
+        var j: usize = i
+        var n: usize = 0
+        while n < (*c).n {
+            if back {
+                if j == 0 {
+                    j = (*c).n - 1
+                } else {
+                    j = j - 1
+                }
+            } else {
+                j = (j + 1) % (*c).n
+            }
+            if (*c).kind[j] == appctl_state.K_MENU {
+                return j
+            }
+            n = n + 1
+        }
+        return i
+    }
+}
+
+// the header with the mnemonic `cp` (lower case), NONE if none
+fn header_by_mnemonic(c: *mut appctl_state.Ctl, cp: u32) -> usize {
+    unsafe {
+        var i: usize = 0
+        while i < (*c).n {
+            if (*c).kind[i] == appctl_state.K_MENU && (*c).aux[i] == cp as usize {
+                return i
+            }
+            i = i + 1
+        }
+        return appctl_state.NONE
+    }
+}
+
+// A header: a quiet text, a rounded fill when the pointer is on it or its menu is open, the
+// mnemonic letter underlined.
+fn draw_header(ud: u64, rc: *mut render.Ctx, e: *mut widget.Widget) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = ud as *mut appctl_state.Ctl
+        let z: *mut painter.Painter = render.ctx_painter(rc)
+        let i: usize = appctl_state.find(c, scene.scene_node_of(appctl_state.sc_of(c), e))
+        let x0: f64 = widget.w_x(e)
+        let y0: f64 = widget.w_y(e)
+        let w: f64 = widget.w_w(e)
+        let h: f64 = widget.w_h(e)
+        var lit: bool = widget.w_is_hover(e)
+        if i != appctl_state.NONE && (*c).mhdr == i && menuview.mv_is_open(appctl_sink.mv_of(c)) {
+            lit = true
+        }
+        if lit {
+            painter.round_rect(z, x0, y0 + kit.ln(rc, 2), w, h - kit.ln(rc, 4), kit.ln(rc, 4),
+                kit.tokc(rc, style.TOK_BUTTON_HOVER))
+        }
+        if widget.w_is_focus(e) {
+            kit.focus_ring(rc, x0, y0 + kit.ln(rc, 2), w, h - kit.ln(rc, 4), kit.ln(rc, 4), style.TOK_BASE)
+        }
+        let size: f64 = kit.ln(rc, 14)
+        let col: u32 = kit.tokc(rc, style.TOK_TEXT)
+        let t: str = str { p: widget.w_text(e) as *mut u8, n: widget.w_text_len(e) }
+        let tw: f64 = kit.text_width(rc, size, 400, t)
+        let tx: f64 = x0 + (w - tw) / 2.0
+        let used: f64 = kit.draw_label(rc, tx, y0, h, size, 400, col, t, 0.0)
+        if i != appctl_state.NONE && (*c).lo[i] >= 0 as i64 && ((*c).lo[i] as usize) < t.n {
+            let at: usize = (*c).lo[i] as usize
+            let pre: f64 = kit.text_width(rc, size, 400, str { p: t.p, n: at })
+            let ch: f64 = kit.text_width(rc, size, 400, str { p: (t.p as u64 + at as u64) as *mut u8, n: 1 })
+            let by: f64 = painter.text_baseline_mid(z, y0, h, size)
+            painter.surface(z, tx + pre, by + kit.ln(rc, 2), ch, kit.ln(rc, 1), col)
+        }
+    }
+}
+
+// Close the open menu and open the next (or previous) header's menu: Left / Right in a menu bar.
+fn menu_switch(c: *mut appctl_state.Ctl, back: bool) -> bool {
+    unsafe {
+        let i: usize = (*c).mhdr
+        if i == appctl_state.NONE {
+            return false
+        }
+        let j: usize = header_next(c, i, back)
+        if j == i {
+            return true
+        }
+        let r: u32 = ctxmenu.ctx_close(app.context((*c).a), ctxmenu.CLOSE_API)
+        let o: bool = open_menu(c, j)
+        return true
+    }
+}

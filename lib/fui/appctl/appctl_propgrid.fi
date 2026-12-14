@@ -1,0 +1,656 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/appctl/appctl_propgrid.fi -- property grid.
+// Part of the fui.appctl split; the public door is lib/fui/appctl.fi (see lib/fui/appctl/README.md).
+
+import std.rt
+import fui.app
+import fui.scene
+import fui.widget
+import fui.render
+import fui.kit
+import fui.wave6
+import fui.a11y
+import fui.editor
+import fui.textbuf
+import plat.fuiwirt
+import fui.appctl.appctl_state
+import fui.appctl.appctl_w6
+
+// ------------------------------------------------------------ the property grid
+
+fn propgrid(a: *mut app.App, name: str, wpt: usize, hpt: usize, rows: *mut wave6.PgRow, n: usize,
+    on_change: fn(*mut app.App, usize), on_edit: fn(*mut app.App, usize)) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).n >= appctl_state.CTL_MAX || n > appctl_w6.PG_ROWS_MAX {
+            return appctl_state.NONE
+        }
+        let p: u64 = rt.heap_alloc(4096)
+        if p == 0 {
+            return appctl_state.NONE
+        }
+        *(p as *mut appctl_w6.W6) = appctl_w6.w6_blank()
+        let node: usize = app.custom(a, widget.KIND_BUTTON, wpt, hpt)
+        if node == appctl_state.NONE {
+            return appctl_state.NONE
+        }
+        (*scene.nd(appctl_state.sc_of(c), node)).no_fill = 1 as u32
+        let i: usize = appctl_state.add_entry(c, appctl_w6.K_PGRID, node)
+        (*c).aux[i] = p as usize
+        appctl_state.set_cb(c, i, on_change)
+        let w: *mut appctl_w6.W6 = p as *mut appctl_w6.W6
+        (*w).rows = rows
+        (*w).n = n
+        (*w).on_edit = on_edit
+        scene.node_set_draw(appctl_state.sc_of(c), node, c as u64, w6_draw)
+        a11y.a11y_set_role(app.ax(a), node, a11y.ROLE_TREE)
+        appctl_state.name_node(c, node, name)
+        return node
+    }
+}
+
+fn w6_idx(a: *mut app.App, id: usize) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let i: usize = appctl_state.find(c, id)
+        if i == appctl_state.NONE || (*c).kind[i] != appctl_w6.K_PGRID {
+            return appctl_state.NONE
+        }
+        return i
+    }
+}
+
+// the PGK_* (or PGE_COMMIT) of the last event and its row
+fn propgrid_event(a: *mut app.App, id: usize) -> u32 {
+    unsafe {
+        let i: usize = w6_idx(a, id)
+        if i == appctl_state.NONE { return 0 as u32 }
+        return (*appctl_w6.w6_of(appctl_state.st(a), i)).ev
+    }
+}
+
+fn propgrid_row(a: *mut app.App, id: usize) -> usize {
+    unsafe {
+        let i: usize = w6_idx(a, id)
+        if i == appctl_state.NONE { return appctl_state.NONE }
+        return (*appctl_w6.w6_of(appctl_state.st(a), i)).ev_row
+    }
+}
+
+fn propgrid_selected(a: *mut app.App, id: usize) -> usize {
+    unsafe {
+        let i: usize = w6_idx(a, id)
+        if i == appctl_state.NONE { return appctl_state.NONE }
+        let sel: usize = (*appctl_w6.w6_of(appctl_state.st(a), i)).g.sel
+        if sel == kit.NONE { return appctl_state.NONE }
+        return sel
+    }
+}
+
+fn propgrid_select(a: *mut app.App, id: usize, row: usize) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let i: usize = w6_idx(a, id)
+        if i == appctl_state.NONE { return }
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        if row != appctl_state.NONE && row >= (*w).n { return }
+        (*w).g.sel = row
+        if row == appctl_state.NONE {
+            (*w).g.sel = kit.NONE
+        }
+        w6_fit_sel(c, i)
+        w6_describe(c, i)
+        appctl_state.touch(c)
+    }
+}
+
+fn propgrid_top(a: *mut app.App, id: usize) -> usize {
+    unsafe {
+        let i: usize = w6_idx(a, id)
+        if i == appctl_state.NONE { return 0 }
+        return (*appctl_w6.w6_of(appctl_state.st(a), i)).g.top
+    }
+}
+
+fn propgrid_set_top(a: *mut app.App, id: usize, top: usize) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let i: usize = w6_idx(a, id)
+        if i == appctl_state.NONE { return }
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        (*w).g.top = top
+        w6_fit_top(c, i)
+        appctl_state.touch(c)
+    }
+}
+
+// the label column in permille of the width
+fn propgrid_label_pm(a: *mut app.App, id: usize) -> i64 {
+    unsafe {
+        let i: usize = w6_idx(a, id)
+        if i == appctl_state.NONE { return 0 as i64 }
+        return (*appctl_w6.w6_of(appctl_state.st(a), i)).g.label_pm
+    }
+}
+
+// the inline editor on / off (off = every edit asks the program: `edit(a, id)`)
+fn propgrid_inline(a: *mut app.App, id: usize, on: bool) {
+    unsafe {
+        let i: usize = w6_idx(a, id)
+        if i == appctl_state.NONE { return }
+        (*appctl_w6.w6_of(appctl_state.st(a), i)).inl = on
+    }
+}
+
+// The value cell of row `row` in window pixels (x, y, w, h); false for a group or a row not shown.
+fn propgrid_cell(a: *mut app.App, id: usize, row: usize, out: *mut [f64; 4]) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let i: usize = w6_idx(a, id)
+        if i == appctl_state.NONE { return false }
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        let sc: *mut scene.Scene = appctl_state.sc_of(c)
+        let nd: usize = (*c).node[i]
+        return wave6.pg_value_rect(app.app_ctx(a), &(*w).g, (*w).rows, (*w).n, row, scene.node_x(sc, nd),
+            scene.node_y(sc, nd), scene.node_w(sc, nd), scene.node_h(sc, nd), out)
+    }
+}
+
+// The row (any kind) at visible position `k` counted from the top, as a rectangle; for tests and automation.
+fn propgrid_row_rect(a: *mut app.App, id: usize, row: usize, out: *mut [f64; 4]) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let i: usize = w6_idx(a, id)
+        if i == appctl_state.NONE { return false }
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        if row >= (*w).n || !wave6.pg_is_visible((*w).rows, (*w).n, row) { return false }
+        let vp: usize = wave6.pg_visible_pos((*w).rows, (*w).n, row)
+        if vp < (*w).g.top { return false }
+        let sc: *mut scene.Scene = appctl_state.sc_of(c)
+        let nd: usize = (*c).node[i]
+        let rh: f64 = wave6.pg_row_h(app.app_ctx(a))
+        let ry: f64 = scene.node_y(sc, nd) + ((vp - (*w).g.top) as f64) * rh
+        if ry + rh > scene.node_y(sc, nd) + scene.node_h(sc, nd) + 0.5 { return false }
+        (*out)[0] = scene.node_x(sc, nd)
+        (*out)[1] = ry
+        (*out)[2] = scene.node_w(sc, nd)
+        (*out)[3] = rh
+        return true
+    }
+}
+
+fn propgrid_editing(a: *mut app.App) -> bool {
+    unsafe {
+        return (*appctl_state.st(a)).pg_edit_i != appctl_state.NONE
+    }
+}
+
+// the text in the inline editor (valid until the next change of it)
+fn propgrid_edit_text(a: *mut app.App) -> str {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let t: *mut textbuf.TextBuf = editor.editor_buf(&(*c).pg_ed)
+        return str { p: textbuf.tb_ptr(t) as *mut u8, n: textbuf.tb_len(t) }
+    }
+}
+
+fn propgrid_commit(a: *mut app.App) {
+    w6_commit(appctl_state.st(a))
+}
+
+fn propgrid_cancel(a: *mut app.App) {
+    w6_cancel(appctl_state.st(a))
+}
+
+// the description of the selected row for the screen reader, after the program changed rows itself
+fn propgrid_refresh(a: *mut app.App, id: usize) {
+    let c: *mut appctl_state.Ctl = appctl_state.st(a)
+    let i: usize = w6_idx(a, id)
+    if i == appctl_state.NONE { return }
+    w6_describe(c, i)
+    appctl_state.touch(c)
+}
+
+fn w6_fit(c: *mut appctl_state.Ctl, i: usize) -> usize {
+    unsafe {
+        return wave6.pg_fit(app.app_ctx((*c).a), scene.node_h(appctl_state.sc_of(c), (*c).node[i]))
+    }
+}
+
+fn w6_fit_top(c: *mut appctl_state.Ctl, i: usize) {
+    unsafe {
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        wave6.pg_clamp_top(&(*w).g, (*w).rows, (*w).n, w6_fit(c, i))
+    }
+}
+
+fn w6_fit_sel(c: *mut appctl_state.Ctl, i: usize) {
+    unsafe {
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        wave6.pg_show_sel(&(*w).g, (*w).rows, (*w).n, w6_fit(c, i))
+    }
+}
+
+// ---- the a11y description: "label, value"
+
+fn desc_put(w: *mut appctl_w6.W6, p: u64, n: usize) {
+    unsafe {
+        var k: usize = 0
+        while k < n && (*w).dn < 190 {
+            (*w).desc[(*w).dn] = *((p + k as u64) as *mut u8)
+            (*w).dn = (*w).dn + 1
+            k = k + 1
+        }
+    }
+}
+
+fn desc_str(w: *mut appctl_w6.W6, s: str) {
+    unsafe {
+        desc_put(w, s.p as u64, s.n)
+    }
+}
+
+// decimal digits of v into buf (at most 24 bytes), returns the length
+fn w6_fmt_i64(v: i64, buf: *mut [u8; 24]) -> usize {
+    unsafe {
+        var tmp: [u8; 24] = [0 as u8; 24]
+        var m: i64 = v
+        var neg: bool = false
+        if m < 0 as i64 {
+            neg = true
+            m = 0 as i64 - m
+        }
+        var k: usize = 0
+        if m == 0 as i64 {
+            tmp[0] = 48 as u8
+            k = 1
+        }
+        while m > 0 as i64 && k < 22 {
+            tmp[k] = (48 + (m % 10 as i64)) as u8
+            m = m / 10 as i64
+            k = k + 1
+        }
+        var o: usize = 0
+        if neg {
+            (*buf)[0] = 45 as u8
+            o = 1
+        }
+        while k > 0 {
+            k = k - 1
+            (*buf)[o] = tmp[k]
+            o = o + 1
+        }
+        return o
+    }
+}
+
+fn desc_dec(w: *mut appctl_w6.W6, v: i64) {
+    unsafe {
+        var b: [u8; 24] = [0 as u8; 24]
+        let n: usize = w6_fmt_i64(v, &b)
+        desc_put(w, (&b[0]) as u64, n)
+    }
+}
+
+fn w6_describe(c: *mut appctl_state.Ctl, i: usize) {
+    unsafe {
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        (*w).dn = 0
+        let sel: usize = (*w).g.sel
+        if sel != kit.NONE && sel < (*w).n {
+            let r: *mut wave6.PgRow = wave6.pg_row_at((*w).rows, sel)
+            desc_str(w, (*r).label)
+            if (*r).kind == wave6.PG_GROUP {
+                if (*r).on {
+                    desc_str(w, ", expanded")
+                } else {
+                    desc_str(w, ", collapsed")
+                }
+            } else {
+                desc_str(w, ", ")
+                if (*r).kind == wave6.PG_BOOL {
+                    if (*r).on {
+                        desc_str(w, "on")
+                    } else {
+                        desc_str(w, "off")
+                    }
+                } else if (*r).kind == wave6.PG_NUM {
+                    desc_dec(w, (*r).num)
+                    if (*r).text.n > 0 {
+                        desc_str(w, " ")
+                        desc_str(w, (*r).text)
+                    }
+                } else if (*r).kind == wave6.PG_COLOR {
+                    desc_str(w, "color")
+                } else {
+                    desc_str(w, (*r).text)
+                }
+                if (*r).readonly {
+                    desc_str(w, ", read only")
+                }
+            }
+        }
+        a11y.a11y_set_description(app.ax((*c).a), (*c).node[i], (&(*w).desc[0]) as u64, (*w).dn)
+    }
+}
+
+// ---- the inline editor
+
+fn w6_begin_edit(c: *mut appctl_state.Ctl, i: usize) -> bool {
+    unsafe {
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        let sel: usize = (*w).g.sel
+        if !(*w).inl || sel == kit.NONE || sel >= (*w).n || sel >= appctl_w6.PG_ROWS_MAX {
+            return false
+        }
+        let r: *mut wave6.PgRow = wave6.pg_row_at((*w).rows, sel)
+        if (*r).readonly || ((*r).kind != wave6.PG_TEXT && (*r).kind != wave6.PG_NUM) {
+            return false
+        }
+        if (*c).pg_edit_i != appctl_state.NONE {
+            w6_commit(c)
+        }
+        if (*r).kind == wave6.PG_TEXT {
+            editor.editor_set_text(&(*c).pg_ed, (*r).text.p as u64, (*r).text.n)
+        } else {
+            var tmp: [u8; 24] = [0 as u8; 24]
+            let n: usize = w6_fmt_i64((*r).num, &tmp)
+            editor.editor_set_text(&(*c).pg_ed, (&tmp[0]) as u64, n)
+        }
+        editor.editor_select_all(&(*c).pg_ed)
+        (*c).pg_edit_i = i
+        (*c).pg_edit_row = sel
+        appctl_state.touch(c)
+        return true
+    }
+}
+
+fn w6_cancel(c: *mut appctl_state.Ctl) {
+    unsafe {
+        if (*c).pg_edit_i == appctl_state.NONE {
+            return
+        }
+        (*c).pg_edit_i = appctl_state.NONE
+        (*c).pg_edit_row = appctl_state.NONE
+        appctl_state.touch(c)
+    }
+}
+
+// Applies the inline editor to its row; a number that does not parse is dropped (the row stays as it was).
+fn w6_commit(c: *mut appctl_state.Ctl) {
+    unsafe {
+        let i: usize = (*c).pg_edit_i
+        if i == appctl_state.NONE {
+            return
+        }
+        let row: usize = (*c).pg_edit_row
+        (*c).pg_edit_i = appctl_state.NONE
+        (*c).pg_edit_row = appctl_state.NONE
+        appctl_state.touch(c)
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        let t: *mut textbuf.TextBuf = editor.editor_buf(&(*c).pg_ed)
+        let p: u64 = textbuf.tb_ptr(t)
+        let n: usize = textbuf.tb_len(t)
+        let r: *mut wave6.PgRow = wave6.pg_row_at((*w).rows, row)
+        if (*r).kind == wave6.PG_NUM {
+            var k: usize = 0
+            var neg: bool = false
+            if n > 0 && *(p as *mut u8) == 45 as u8 {
+                neg = true
+                k = 1
+            }
+            if k >= n || n - k > 17 {
+                return
+            }
+            var v: i64 = 0
+            while k < n {
+                let ch: u8 = *((p + k as u64) as *mut u8)
+                if ch < 48 as u8 || ch > 57 as u8 {
+                    return
+                }
+                v = v * 10 as i64 + ((ch as i64) - 48 as i64)
+                k = k + 1
+            }
+            if neg {
+                v = 0 as i64 - v
+            }
+            (*r).num = v
+        } else {
+            if (*w).own_p[row] != 0 as u64 {
+                rt.heap_free((*w).own_p[row], (*w).own_n[row])
+                (*w).own_p[row] = 0 as u64
+                (*w).own_n[row] = 0
+            }
+            var q: u64 = 0
+            if n > 0 {
+                q = rt.heap_alloc(n)
+                if q == 0 {
+                    return
+                }
+                rt.mem_copy(q, p, n)
+                (*w).own_p[row] = q
+                (*w).own_n[row] = n
+            }
+            (*r).text = str { p: q as *mut u8, n: n }
+        }
+        (*w).ev = appctl_w6.PGE_COMMIT
+        (*w).ev_row = row
+        w6_describe(c, i)
+        appctl_state.fire(c, i)
+    }
+}
+
+// ---- events
+
+fn w6_event(c: *mut appctl_state.Ctl, i: usize, e: u32) {
+    unsafe {
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        (*w).ev = e
+        (*w).ev_row = (*w).g.sel
+        if e == wave6.PGK_NONE {
+            return
+        }
+        if e == wave6.PGK_EDIT {
+            w6_describe(c, i)
+            if !w6_begin_edit(c, i) {
+                let f: fn(*mut app.App, usize) = (*w).on_edit
+                f((*c).a, (*c).node[i])
+            }
+            appctl_state.touch(c)
+            return
+        }
+        w6_fit_sel(c, i)
+        w6_describe(c, i)
+        appctl_state.touch(c)
+        appctl_state.fire(c, i)
+    }
+}
+
+fn w6_draw(ud: u64, rc: *mut render.Ctx, e: *mut widget.Widget) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = ud as *mut appctl_state.Ctl
+        var i: usize = 0
+        while i < (*c).n {
+            if appctl_w6.is_w6_kind((*c).kind[i]) && appctl_state.wid(c, i) == e {
+                break
+            }
+            i = i + 1
+        }
+        if i >= (*c).n {
+            return
+        }
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        let x: f64 = widget.w_x(e)
+        let y: f64 = widget.w_y(e)
+        let wd: f64 = widget.w_w(e)
+        let h: f64 = widget.w_h(e)
+        let focused: bool = app.focus((*c).a) == (*c).node[i]
+        wave6.pg_clamp_top(&(*w).g, (*w).rows, (*w).n, wave6.pg_fit(rc, h))
+        wave6.pg_draw(rc, &(*w).g, (*w).rows, (*w).n, focused, x, y, wd, h)
+        if (*c).pg_edit_i == i {
+            var r: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            if wave6.pg_value_rect(rc, &(*w).g, (*w).rows, (*w).n, (*c).pg_edit_row, x, y, wd, h, &r) {
+                var f: widget.Widget = widget.widget_new(widget.KIND_TEXTBOX)
+                widget.w_place(&f, r[0], r[1], r[2], r[3])
+                widget.w_set_focus(&f, true)
+                render.draw_textfield(rc, &f, &(*c).pg_ed, true)
+            }
+        }
+    }
+}
+
+fn w6_hover(c: *mut appctl_state.Ctl, i: usize, x: f64, y: f64) -> bool {
+    unsafe {
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        let sc: *mut scene.Scene = appctl_state.sc_of(c)
+        let nd: usize = (*c).node[i]
+        var part: u32 = 0 as u32
+        let row: usize = wave6.pg_hit(app.app_ctx((*c).a), &(*w).g, (*w).rows, (*w).n, scene.node_x(sc, nd),
+            scene.node_y(sc, nd), scene.node_w(sc, nd), scene.node_h(sc, nd), x, y, &part)
+        if row == (*w).g.hover && part == (*w).g.hpart {
+            return false
+        }
+        (*w).g.hover = row
+        (*w).g.hpart = part
+        return true
+    }
+}
+
+fn w6_clear_hover(c: *mut appctl_state.Ctl, keep: usize) -> bool {
+    unsafe {
+        var ch: bool = false
+        var i: usize = 0
+        while i < (*c).n {
+            if appctl_w6.is_w6_kind((*c).kind[i]) && i != keep {
+                let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+                if (*w).g.hover != kit.NONE || (*w).g.hpart != 0 as u32 {
+                    (*w).g.hover = kit.NONE
+                    (*w).g.hpart = 0 as u32
+                    ch = true
+                }
+            }
+            i = i + 1
+        }
+        return ch
+    }
+}
+
+// pointer events for the property grids; true = repaint
+fn w6_ptr(c: *mut appctl_state.Ctl, kind: u32, x: f64, y: f64) -> bool {
+    unsafe {
+        let sc: *mut scene.Scene = appctl_state.sc_of(c)
+        if (*c).w6_drag != appctl_state.NONE {
+            let di: usize = (*c).w6_drag
+            let dw: *mut appctl_w6.W6 = appctl_w6.w6_of(c, di)
+            if kind == fuiwirt.HOOK_MOVE {
+                wave6.pg_div_move(&(*dw).g, x, scene.node_w(sc, (*c).node[di]))
+                return true
+            }
+            if kind == fuiwirt.HOOK_UP || kind == fuiwirt.HOOK_LEAVE {
+                wave6.pg_div_end(&(*dw).g)
+                (*c).w6_drag = appctl_state.NONE
+                return true
+            }
+        }
+        if kind == fuiwirt.HOOK_LEAVE {
+            return w6_clear_hover(c, appctl_state.NONE)
+        }
+        let node: usize = scene.scene_hit(sc, x, y)
+        var i: usize = appctl_state.NONE
+        if node != appctl_state.NONE && node < scene.scene_count(sc) {
+            i = appctl_state.find(c, node)
+        }
+        if i != appctl_state.NONE && !appctl_w6.is_w6_kind((*c).kind[i]) {
+            i = appctl_state.NONE
+        }
+        var ch: bool = w6_clear_hover(c, i)
+        if i == appctl_state.NONE {
+            if kind == fuiwirt.HOOK_DOWN && (*c).pg_edit_i != appctl_state.NONE {
+                w6_commit(c)
+                ch = true
+            }
+            return ch
+        }
+        if w6_hover(c, i, x, y) {
+            ch = true
+        }
+        if kind != fuiwirt.HOOK_DOWN {
+            return ch
+        }
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        let part: u32 = (*w).g.hpart
+        let row: usize = (*w).g.hover
+        if (*c).pg_edit_i != appctl_state.NONE {
+            // a press inside the cell being edited stays in the editor (no mouse caret placement: honest limit)
+            if (*c).pg_edit_i == i && row == (*c).pg_edit_row && part == wave6.PGP_VALUE {
+                return true
+            }
+            w6_commit(c)
+        }
+        if part == wave6.PGP_DIV {
+            wave6.pg_div_begin(&(*w).g, x)
+            (*c).w6_drag = i
+            appctl_state.touch(c)
+            return true
+        }
+        let e: u32 = wave6.pg_press(&(*w).g, (*w).rows, (*w).n, row, part)
+        w6_event(c, i, e)
+        appctl_state.touch(c)
+        return true
+    }
+}
+
+// the wheel over a property grid (dy in notches, positive = down); true = used
+fn w6_wheel(c: *mut appctl_state.Ctl, dy: f64) -> bool {
+    unsafe {
+        if (*c).pg_edit_i != appctl_state.NONE {
+            return false
+        }
+        let sc: *mut scene.Scene = appctl_state.sc_of(c)
+        let node: usize = scene.scene_hit(sc, (*c).px, (*c).py)
+        if node == appctl_state.NONE || node >= scene.scene_count(sc) {
+            return false
+        }
+        let i: usize = appctl_state.find(c, node)
+        if i == appctl_state.NONE || !appctl_w6.is_w6_kind((*c).kind[i]) {
+            return false
+        }
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        var d: i64 = (dy * 3.0) as i64
+        if d == 0 as i64 {
+            if dy > 0.0 {
+                d = 1 as i64
+            } else if dy < 0.0 {
+                d = 0 as i64 - 1 as i64
+            }
+        }
+        if wave6.pg_scroll_by(&(*w).g, (*w).rows, (*w).n, w6_fit(c, i), d) {
+            appctl_state.touch(c)
+        }
+        return true
+    }
+}
+
+// keys of the focused property grid; true = used
+fn w6_key(c: *mut appctl_state.Ctl, i: usize, key: u32) -> bool {
+    unsafe {
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        let e: u32 = wave6.pg_key(&(*w).g, (*w).rows, (*w).n, key)
+        if e == wave6.PGK_NONE {
+            return false
+        }
+        w6_event(c, i, e)
+        return true
+    }
+}
+
+// Space / Enter that reach the node as an activation (the grid has taken the keys it knows already)
+fn w6_act(c: *mut appctl_state.Ctl, i: usize) {
+    unsafe {
+        let w: *mut appctl_w6.W6 = appctl_w6.w6_of(c, i)
+        let e: u32 = wave6.pg_key(&(*w).g, (*w).rows, (*w).n, 32 as u32)
+        if e != wave6.PGK_NONE {
+            w6_event(c, i, e)
+        }
+    }
+}

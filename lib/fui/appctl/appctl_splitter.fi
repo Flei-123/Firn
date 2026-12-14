@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/appctl/appctl_splitter.fi -- splitter node.
+// Part of the fui.appctl split; the public door is lib/fui/appctl.fi (see lib/fui/appctl/README.md).
+
+import std.rt
+import fui.app
+import fui.scene
+import fui.splitter
+import fui.flex
+import fui.widget
+import fui.render
+import fui.style
+import fui.painter
+import plat.fuiwirt
+import fui.appctl.appctl_state
+
+// ============================================================ SPLITTER (r240)
+//
+// Two panes with a draggable bar, as scene nodes:
+//
+//     let sp: usize = appctl.split_begin(a, true, 300, "Sidebar width", changed)   // side by side, 300 permille
+//     ... widgets of pane A ...
+//     appctl.split_mid(a)                                                            // bar + pane B
+//     ... widgets of pane B ...
+//     appctl.split_end(a)
+//
+// `sp` is the bar node (id of the control, valid after `split_mid`; before it `split_begin` returns the container).
+// The bar follows lib/fui/splitter.fi (grab margin, minimum sizes, offset of the grab, Esc cancels the drag); the
+// panes are flex children that share the room by weight (pixel sizes of the splitter), so a resize keeps the ratio.
+// Entry: node = bar, page = pane A, base = pane B, cnt = container, aux = the heap Splitter.
+
+// A pane shares the room by weight only. Basis and minimum are both one unit: a content minimum (the pane's text
+// width) above a zero basis would freeze the pane at once in flex.verteile and it would never grow.
+fn split_pane_flex(sc: *mut scene.Scene, pane: usize) {
+    scene.node_set_base(sc, pane, 1)
+    scene.node_set_bounds(sc, pane, 1, 0)
+}
+
+fn split_state(c: *mut appctl_state.Ctl, i: usize) -> *mut splitter.Splitter {
+    unsafe {
+        return (*c).aux[i] as *mut splitter.Splitter
+    }
+}
+
+// the geometry from the last layout into the splitter, then the panes' weights from the splitter
+fn split_apply(c: *mut appctl_state.Ctl, i: usize) {
+    unsafe {
+        let sc: *mut scene.Scene = appctl_state.sc_of(c)
+        let s: *mut splitter.Splitter = split_state(c, i)
+        let ct: usize = (*c).cnt[i]
+        splitter.layout(s, scene.node_x(sc, ct) as i64, scene.node_y(sc, ct) as i64,
+            scene.node_w(sc, ct) as i64, scene.node_h(sc, ct) as i64)
+        var ra: [i64; 4] = [0, 0, 0, 0]
+        var rb: [i64; 4] = [0, 0, 0, 0]
+        splitter.pane_a(s, &ra)
+        splitter.pane_b(s, &rb)
+        var la: i64 = ra[2]
+        var lb: i64 = rb[2]
+        if (*s).vertical != 0 as u32 {
+            la = ra[3]
+            lb = rb[3]
+        }
+        // weights 0 would starve a flex item of its share; one unit keeps the item alive
+        scene.node_set_grow(sc, (*c).page[i], la + 1, 0)
+        scene.node_set_grow(sc, (*c).base[i], lb + 1, 0)
+    }
+}
+
+fn split_draw(ud: u64, rc: *mut render.Ctx, e: *mut widget.Widget) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = ud as *mut appctl_state.Ctl
+        var i: usize = 0
+        while i < (*c).n {
+            if (*c).kind[i] == appctl_state.K_SPLIT && appctl_state.wid(c, i) == e {
+                let s: *mut splitter.Splitter = split_state(c, i)
+                let z: *mut painter.Painter = render.ctx_painter(rc)
+                var col: u32 = render.color_of(rc, style.color_token(style.TOK_SEPARATOR))
+                if splitter.dragging(s) {
+                    col = render.color_of(rc, style.color_token(style.TOK_ACCENT))
+                } else if splitter.hovered(s) {
+                    col = render.color_of(rc, style.color_token(style.TOK_BORDER))
+                }
+                let x: f64 = widget.w_x(e)
+                let y: f64 = widget.w_y(e)
+                let w: f64 = widget.w_w(e)
+                let h: f64 = widget.w_h(e)
+                painter.surface(z, x, y, w, h, col)
+                let grip: u32 = render.color_of(rc, style.color_token(style.TOK_TEXT_MUTED))
+                var k: i64 = 0 - 1
+                while k <= 1 {
+                    if (*s).vertical != 0 as u32 {
+                        painter.round_rect(z, x + w / 2.0 + (k * 8) as f64 - 1.0, y + h / 2.0 - 1.0, 2.0, 2.0, 1.0, grip)
+                    } else {
+                        painter.round_rect(z, x + w / 2.0 - 1.0, y + h / 2.0 + (k * 8) as f64 - 1.0, 2.0, 2.0, 1.0, grip)
+                    }
+                    k = k + 1
+                }
+                return
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Opens the container and pane A. `vertical` = panes side by side (the bar is vertical), as in splitter.fi
+// splitter_new(false, ..); here `side_by_side` says it in plain words.
+fn split_begin(a: *mut app.App, side_by_side: bool, ratio_pm: i64, name: str,
+    on_change: fn(*mut app.App, usize)) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        if c as u64 == 0 || (*c).n >= appctl_state.CTL_MAX {
+            return appctl_state.NONE
+        }
+        var ct: usize = appctl_state.NONE
+        if side_by_side {
+            ct = app.row(a)
+        } else {
+            ct = app.column(a)
+        }
+        if ct == appctl_state.NONE {
+            return appctl_state.NONE
+        }
+        scene.node_set_grow(appctl_state.sc_of(c), ct, 1, 1)
+        scene.node_set_align_self(appctl_state.sc_of(c), ct, flex.AL_STRETCH)
+        scene.node_set_gap(appctl_state.sc_of(c), ct, 0, 0)
+        let sp: u64 = rt.heap_alloc(256)
+        if sp == 0 {
+            app.end(a)
+            return appctl_state.NONE
+        }
+        *(sp as *mut splitter.Splitter) = splitter.splitter_new(!side_by_side, ratio_pm)
+        let i: usize = appctl_state.add_entry(c, appctl_state.K_SPLIT, appctl_state.NONE)
+        (*c).aux[i] = sp as usize
+        (*c).cnt[i] = ct
+        appctl_state.set_cb(c, i, on_change)
+        (*c).tip[i] = name
+        let pa: usize = app.column(a)
+        split_pane_flex(appctl_state.sc_of(c), pa)
+        scene.node_set_align_self(appctl_state.sc_of(c), pa, flex.AL_STRETCH)
+        scene.node_set_grow(appctl_state.sc_of(c), pa, ratio_pm + 1, 0)
+        (*c).page[i] = pa
+        return ct
+    }
+}
+
+// Ends pane A, adds the bar, opens pane B. Returns the bar node (the id of the control).
+fn split_mid(a: *mut app.App) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        var i: usize = (*c).n
+        var found: usize = appctl_state.NONE
+        while i > 0 {
+            i = i - 1
+            if (*c).kind[i] == appctl_state.K_SPLIT && (*c).node[i] == appctl_state.NONE && found == appctl_state.NONE {
+                found = i
+            }
+        }
+        if found == appctl_state.NONE {
+            return appctl_state.NONE
+        }
+        app.end(a)
+        let s: *mut splitter.Splitter = split_state(c, found)
+        let bar: usize = app.custom(a, widget.KIND_NONE, 6, 6)
+        if bar == appctl_state.NONE {
+            return appctl_state.NONE
+        }
+        (*c).node[found] = bar
+        scene.node_set_grow(appctl_state.sc_of(c), bar, 0, 0)
+        scene.node_set_align_self(appctl_state.sc_of(c), bar, flex.AL_STRETCH)
+        scene.node_set_base(appctl_state.sc_of(c), bar, (*s).bar_px)
+        scene.node_set_draw(appctl_state.sc_of(c), bar, c as u64, split_draw)
+        appctl_state.name_node(c, bar, (*c).tip[found])
+        (*c).tip[found] = ""
+        let pb: usize = app.column(a)
+        split_pane_flex(appctl_state.sc_of(c), pb)
+        scene.node_set_align_self(appctl_state.sc_of(c), pb, flex.AL_STRETCH)
+        scene.node_set_grow(appctl_state.sc_of(c), pb, 1001 - (*s).pm, 0)
+        (*c).base[found] = pb
+        return bar
+    }
+}
+
+fn split_end(a: *mut app.App) {
+    app.end(a)
+    app.end(a)
+}
+
+fn split_index(a: *mut app.App, bar: usize) -> usize {
+    unsafe {
+        let c: *mut appctl_state.Ctl = appctl_state.st(a)
+        let i: usize = appctl_state.find(c, bar)
+        if i == appctl_state.NONE || (*c).kind[i] != appctl_state.K_SPLIT {
+            return appctl_state.NONE
+        }
+        return i
+    }
+}
+
+// the ratio of the first pane in permille of the room both panes share
+fn split_ratio(a: *mut app.App, bar: usize) -> i64 {
+    let i: usize = split_index(a, bar)
+    if i == appctl_state.NONE { return 0 - 1 }
+    return splitter.ratio(split_state(appctl_state.st(a), i))
+}
+
+fn split_set_ratio(a: *mut app.App, bar: usize, pm: i64) {
+    let i: usize = split_index(a, bar)
+    if i == appctl_state.NONE { return }
+    let c: *mut appctl_state.Ctl = appctl_state.st(a)
+    splitter.set_ratio(split_state(c, i), pm)
+    split_apply(c, i)
+    appctl_state.touch(c)
+}
+
+// smallest size of pane A and pane B in pixels
+fn split_limits(a: *mut app.App, bar: usize, min_a: i64, min_b: i64) {
+    let i: usize = split_index(a, bar)
+    if i == appctl_state.NONE { return }
+    splitter.set_limits(split_state(appctl_state.st(a), i), min_a, min_b)
+}
+
+fn split_hovered(a: *mut app.App, bar: usize) -> bool {
+    let i: usize = split_index(a, bar)
+    return i != appctl_state.NONE && splitter.hovered(split_state(appctl_state.st(a), i))
+}
+
+fn split_dragging(a: *mut app.App, bar: usize) -> bool {
+    let i: usize = split_index(a, bar)
+    return i != appctl_state.NONE && splitter.dragging(split_state(appctl_state.st(a), i))
+}
+
+// pointer events for all splitters; true = the frame must be repainted (the event is consumed on a hit)
+fn split_ptr(c: *mut appctl_state.Ctl, kind: u32, x: f64, y: f64) -> bool {
+    unsafe {
+        var res: bool = false
+        var i: usize = 0
+        while i < (*c).n {
+            if (*c).kind[i] == appctl_state.K_SPLIT && (*c).node[i] != appctl_state.NONE {
+                let s: *mut splitter.Splitter = split_state(c, i)
+                split_apply(c, i)
+                let px: i64 = x as i64
+                let py: i64 = y as i64
+                if kind == fuiwirt.HOOK_MOVE {
+                    let hv: bool = splitter.hovered(s)
+                    let moved: bool = splitter.move(s, px, py)
+                    if moved {
+                        split_apply(c, i)
+                        appctl_state.fire(c, i)
+                    }
+                    if moved || hv != splitter.hovered(s) {
+                        res = true
+                    }
+                } else if kind == fuiwirt.HOOK_LEAVE {
+                    if splitter.hovered(s) { res = true }
+                    (*s).hover = 0 as u32
+                } else if kind == fuiwirt.HOOK_DOWN {
+                    if splitter.down(s, px, py) {
+                        res = true
+                    }
+                } else if kind == fuiwirt.HOOK_UP {
+                    if splitter.dragging(s) {
+                        splitter.up(s)
+                        res = true
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return res
+    }
+}

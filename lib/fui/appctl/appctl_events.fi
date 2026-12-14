@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/appctl/appctl_events.fi -- host callbacks: key, char, pointer, action, paint.
+// Part of the fui.appctl split; the public door is lib/fui/appctl.fi (see lib/fui/appctl/README.md).
+
+import fui.app
+import fui.scene
+import fui.widget
+import fui.render
+import fui.kit
+import fui.action
+import fui.ctxmenu
+import fui.menuview
+import fui.editor
+import fui.control
+import plat.fuiwirt
+import fui.appctl.appctl_accordion
+import fui.appctl.appctl_check
+import fui.appctl.appctl_combobox
+import fui.appctl.appctl_dialogs
+import fui.appctl.appctl_dnd
+import fui.appctl.appctl_drop
+import fui.appctl.appctl_flyout
+import fui.appctl.appctl_menus
+import fui.appctl.appctl_propgrid
+import fui.appctl.appctl_sheet
+import fui.appctl.appctl_sink
+import fui.appctl.appctl_sizeclass
+import fui.appctl.appctl_slider
+import fui.appctl.appctl_splitter
+import fui.appctl.appctl_state
+import fui.appctl.appctl_table_input
+import fui.appctl.appctl_tabs
+import fui.appctl.appctl_toolbar
+import fui.appctl.appctl_tooltip
+import fui.appctl.appctl_w12
+import fui.appctl.appctl_w12_api
+import fui.appctl.appctl_w5
+import fui.appctl.appctl_w5_input
+import fui.appctl.appctl_w6
+import fui.appctl.appctl_w8
+import fui.appctl.appctl_w8_input
+
+// ============================================================ EVENTS
+
+// Compare every control with what was last reported; call back for what the USER changed.
+fn sync(c: *mut appctl_state.Ctl) {
+    unsafe {
+        var i: usize = 0
+        while i < (*c).n {
+            let k: u32 = (*c).kind[i]
+            if k == appctl_state.K_CHECK || k == appctl_state.K_TOGGLE || k == appctl_state.K_SLIDER {
+                let v: i64 = widget.w_value(appctl_state.wid(c, i))
+                if v != (*c).last[i] {
+                    (*c).last[i] = v
+                    appctl_state.fire(c, i)
+                }
+            } else if k == appctl_state.K_RADIO {
+                let v2: i64 = widget.w_value(appctl_state.wid(c, i))
+                if v2 != (*c).last[i] {
+                    (*c).last[i] = v2
+                    if v2 != 0 {
+                        appctl_check.radio_exclusive(c, i)
+                        (*c).last[i] = 1
+                        appctl_state.fire(c, i)
+                    }
+                }
+            } else if k == appctl_state.K_TAB {
+                let on: bool = widget.w_is_selected(appctl_state.wid(c, i))
+                if on && (*c).last[i] == 0 {
+                    appctl_tabs.tab_select(c, i)
+                    appctl_state.fire(c, i)
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn is_focus_kind(k: u32) -> bool {
+    return k == appctl_state.K_SLIDER || k == appctl_state.K_RADIO || k == appctl_state.K_TAB || k == appctl_state.K_SPIN || k == appctl_state.K_DROP
+    || k == appctl_w5.K_RATING || k == appctl_w5.K_SEG || k == appctl_w5.K_CHIPS || k == appctl_w5.K_PAGER || k == appctl_w6.K_PGRID || k == appctl_w6.K_RANGE
+    || k == appctl_w8.K_TIMEP || k == appctl_w8.K_CRUMB || k == appctl_w8.K_INFOB || k == appctl_w8.K_STEPPER || appctl_w12.is_w12_kind(k)
+}
+
+// move the keyboard focus to a node
+fn focus_node(c: *mut appctl_state.Ctl, node: usize) {
+    unsafe {
+        let r: u32 = control.panel_set_focus(fuiwirt.host_panel(app.app_host((*c).a)), node)
+    }
+}
+
+// the previous (back) / next entry of the same radio group or tab group, wrapping
+fn neighbour(c: *mut appctl_state.Ctl, i: usize, back: bool) -> usize {
+    unsafe {
+        var j: usize = i
+        var n: usize = 0
+        while n < (*c).n {
+            if back {
+                if j == 0 {
+                    j = (*c).n - 1
+                } else {
+                    j = j - 1
+                }
+            } else {
+                j = (j + 1) % (*c).n
+            }
+            if (*c).kind[j] == (*c).kind[i] && (*c).aux[j] == (*c).aux[i] {
+                return j
+            }
+            n = n + 1
+        }
+        return i
+    }
+}
+
+fn slider_move(c: *mut appctl_state.Ctl, i: usize, v: i64) {
+    unsafe {
+        let w: i64 = control.clamp_i64(v, (*c).lo[i], (*c).hi[i])
+        let p: i64 = appctl_slider.permille(w, (*c).lo[i], (*c).hi[i])
+        if p == (*c).last[i] {
+            return
+        }
+        widget.w_set_value(appctl_state.wid(c, i), p)
+        (*c).last[i] = p
+        appctl_state.fire(c, i)
+    }
+}
+
+fn ctl_key(ud: u64, key: u32, mods: u32) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = ud as *mut appctl_state.Ctl
+        if (*c).dlg != 0 as u32 {
+            return appctl_dialogs.dlg_key(c, key, mods)
+        }
+        if (*c).drop_open {
+            appctl_drop.drop_key(c, key, mods)
+            return true
+        }
+        if (*c).sh_on && (*c).sh.cur != kit.NONE {
+            if appctl_sheet.sh_key(c, key) {
+                return true
+            }
+        }
+        if appctl_flyout.fly_key_route(c, key, mods) {
+            return true
+        }
+        if appctl_dnd.dd_key_route(c, key, mods) {
+            return true
+        }
+        if appctl_combobox.cmb_key_route(c, key, mods) {
+            return true
+        }
+        if appctl_accordion.acc_key_route(c, key, mods) {
+            return true
+        }
+        if appctl_table_input.tbl_key_route(c, key, mods) {
+            return true
+        }
+        if (*c).pg_edit_i != appctl_state.NONE {
+            if key == editor.KEY_ENTER {
+                appctl_propgrid.w6_commit(c)
+                return true
+            }
+            if key == editor.KEY_ESC {
+                appctl_propgrid.w6_cancel(c)
+                return true
+            }
+            if key == editor.KEY_TAB {
+                appctl_propgrid.w6_commit(c)
+                return false
+            }
+            let er: u32 = editor.editor_key(&(*c).pg_ed, key, mods)
+            appctl_state.touch(c)
+            return true
+        }
+        let hid: bool = appctl_tooltip.tip_hide(c)
+        if menuview.mv_is_open(appctl_sink.mv_of(c)) {
+            if (*c).mhdr != appctl_state.NONE && (key == editor.KEY_LEFT || key == editor.KEY_RIGHT) {
+                let cm: *mut ctxmenu.Ctxm = app.context((*c).a)
+                let d0: usize = ctxmenu.ctx_depth(cm)
+                if key == editor.KEY_LEFT {
+                    if d0 <= 1 {
+                        return appctl_menus.menu_switch(c, true)
+                    }
+                } else {
+                    let now: i64 = fuiwirt.host_now(app.app_host((*c).a))
+                    let kr: u32 = menuview.mv_key(appctl_sink.mv_of(c), action.SK_RIGHT, mods, now)
+                    if ctxmenu.ctx_depth(cm) > d0 {
+                        return true
+                    }
+                    return appctl_menus.menu_switch(c, false)
+                }
+            }
+            return false
+        }
+        let f: usize = app.focus((*c).a)
+        if f == appctl_state.NONE {
+            return false
+        }
+        let i: usize = appctl_state.find(c, f)
+        if i == appctl_state.NONE || !is_focus_kind((*c).kind[i]) {
+            return false
+        }
+        let k: u32 = (*c).kind[i]
+        let up: bool = key == editor.KEY_UP || key == editor.KEY_LEFT
+        let down: bool = key == editor.KEY_DOWN || key == editor.KEY_RIGHT
+        if appctl_w5.is_w5_kind(k) {
+            return appctl_w5_input.w5_key(c, i, key)
+        }
+        if appctl_w8.is_w8_kind(k) {
+            return appctl_w8_input.w8_key(c, i, key)
+        }
+        if appctl_w12.is_w12_kind(k) {
+            return appctl_w12.w12_key(c, i, key)
+        }
+        if k == appctl_w6.K_PGRID {
+            return appctl_propgrid.w6_key(c, i, key)
+        }
+        if k == appctl_state.K_SLIDER {
+            let cur: i64 = appctl_slider.from_permille((*c).last[i], (*c).lo[i], (*c).hi[i])
+            var big: i64 = ((*c).hi[i] - (*c).lo[i]) / 10
+            if big < 1 {
+                big = 1
+            }
+            if up {
+                slider_move(c, i, cur - 1)
+            } else if down {
+                slider_move(c, i, cur + 1)
+            } else if key == editor.KEY_PGUP {
+                slider_move(c, i, cur + big)
+            } else if key == editor.KEY_PGDN {
+                slider_move(c, i, cur - big)
+            } else if key == editor.KEY_HOME {
+                slider_move(c, i, (*c).lo[i])
+            } else if key == editor.KEY_END {
+                slider_move(c, i, (*c).hi[i])
+            } else {
+                return false
+            }
+            return true
+        }
+        if k == appctl_state.K_SPIN {
+            let st1: i64 = appctl_slider.spin_step(c, i)
+            if key == editor.KEY_UP {
+                let m1: bool = appctl_slider.spin_move(c, i, st1)
+            } else if key == editor.KEY_DOWN {
+                let m2: bool = appctl_slider.spin_move(c, i, 0 - st1)
+            } else if key == editor.KEY_PGUP {
+                let m3: bool = appctl_slider.spin_move(c, i, st1 * 10)
+            } else if key == editor.KEY_PGDN {
+                let m4: bool = appctl_slider.spin_move(c, i, 0 - st1 * 10)
+            } else if key == editor.KEY_HOME {
+                let m5: bool = appctl_slider.spin_move(c, i, (*c).lo[i] - (*c).last[i])
+            } else if key == editor.KEY_END {
+                let m6: bool = appctl_slider.spin_move(c, i, (*c).hi[i] - (*c).last[i])
+            } else {
+                return false
+            }
+            return true
+        }
+        if k == appctl_state.K_RADIO || k == appctl_state.K_TAB {
+            if !up && !down {
+                return false
+            }
+            let j: usize = neighbour(c, i, up)
+            if j == i {
+                return true
+            }
+            if k == appctl_state.K_RADIO {
+                widget.w_set_value(appctl_state.wid(c, j), 1)
+                widget.w_set_selected(appctl_state.wid(c, j), true)
+                appctl_check.radio_exclusive(c, j)
+                (*c).last[j] = 1
+            } else {
+                appctl_tabs.tab_select(c, j)
+            }
+            focus_node(c, (*c).node[j])
+            appctl_state.fire(c, j)
+            return true
+        }
+        if k == appctl_state.K_DROP {
+            if key == editor.KEY_UP && (*c).last[i] > 0 {
+                appctl_drop.drop_choose(c, i, ((*c).last[i] - 1) as usize, true)
+                return true
+            }
+            if key == editor.KEY_DOWN {
+                if ((*c).last[i] as usize) + 1 < (*c).cnt[i] {
+                    appctl_drop.drop_choose(c, i, ((*c).last[i] + 1) as usize, true)
+                }
+                return true
+            }
+        }
+        return false
+    }
+}
+
+fn ctl_chr(ud: u64, cp: u32, mods: u32) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = ud as *mut appctl_state.Ctl
+        if (*c).dlg != 0 as u32 {
+            return appctl_dialogs.dlg_chr(c, cp, mods)
+        }
+        if (*c).drop_open {
+            return true
+        }
+        if appctl_sheet.sh_blocking(c) {
+            return true
+        }
+        if appctl_flyout.fly_chr_route(c, cp, mods) {
+            return true
+        }
+        if appctl_dnd.dd_chr_route(c, cp, mods) {
+            return true
+        }
+        if appctl_table_input.tbl_chr_route(c, cp, mods) {
+            return true
+        }
+        if (*c).pg_edit_i != appctl_state.NONE {
+            let er: u32 = editor.editor_char(&(*c).pg_ed, cp, mods)
+            appctl_state.touch(c)
+            return true
+        }
+        if appctl_w8_input.w8_chr(c, cp, mods) {
+            return true
+        }
+        if menuview.mv_is_open(appctl_sink.mv_of(c)) {
+            return false
+        }
+        // Alt+letter opens the menu whose header has that mnemonic
+        if (mods & editor.MOD_ALT) != 0 as u32 && (mods & editor.MOD_CTRL) == 0 as u32 {
+            var lc: u32 = cp
+            if lc >= 65 as u32 && lc <= 90 as u32 {
+                lc = lc + 32 as u32
+            }
+            let h: usize = appctl_menus.header_by_mnemonic(c, lc)
+            if h != appctl_state.NONE {
+                let hh: bool = appctl_tooltip.tip_hide(c)
+                let o: bool = appctl_menus.open_menu(c, h)
+                return true
+            }
+        }
+        return false
+    }
+}
+
+fn ctl_ptr(ud: u64, kind: u32, x: f64, y: f64) -> bool {
+    unsafe {
+        let c: *mut appctl_state.Ctl = ud as *mut appctl_state.Ctl
+        sync(c)
+        if kind == fuiwirt.HOOK_WHEEL {
+            if appctl_flyout.fly_ptr_route(c, kind, x, y) {
+                return true
+            }
+            if appctl_propgrid.w6_wheel(c, y) {
+                return true
+            }
+            if appctl_w8_input.w8_wheel(c, y) {
+                return true
+            }
+            if appctl_w12_api.w12_wheel(c, y) {
+                return true
+            }
+        } else {
+            (*c).px = x
+            (*c).py = y
+        }
+        if appctl_sheet.sh_blocking(c) {
+            return false
+        }
+        if kind != fuiwirt.HOOK_WHEEL && appctl_flyout.fly_ptr_route(c, kind, x, y) {
+            return true
+        }
+        if appctl_dnd.dd_ptr_route(c, kind, x, y) {
+            return true
+        }
+        if appctl_combobox.cmb_ptr_route(c, kind, x, y) {
+            return true
+        }
+        if appctl_sheet.sh_visible(c) && !(*c).sh.modal {
+            // the host keeps a press / move over the panel from the page (the shield); the same events must not
+            // reach the controls behind it here either (tooltip, split, ripple, wave 5/6 pointer)
+            if fuiwirt.host_shielded(app.app_host((*c).a)) {
+                let hid0: bool = appctl_tooltip.tip_hide(c)
+                let used0: bool = appctl_sheet.sh_ptr(c, kind, x, y)
+                return true
+            }
+            if appctl_sheet.sh_ptr(c, kind, x, y) {
+                return true
+            }
+        }
+        if appctl_splitter.split_ptr(c, kind, x, y) {
+            return true
+        }
+        appctl_sink.ripple_ptr(c, kind, x, y)
+        var w5r: bool = appctl_w5_input.w5_ptr(c, kind, x, y)
+        if appctl_w8_input.w8_ptr(c, kind, x, y) {
+            w5r = true
+        }
+        if appctl_propgrid.w6_ptr(c, kind, x, y) {
+            w5r = true
+        }
+        if appctl_w12.w12_ptr(c, kind, x, y) {
+            w5r = true
+        }
+        if appctl_table_input.tbl_ptr_route(c, kind, x, y) {
+            w5r = true
+        }
+        if kind == fuiwirt.HOOK_MOVE {
+            let tm: bool = appctl_tooltip.tip_move(c, x, y)
+            return tm || w5r
+        }
+        let hid: bool = appctl_tooltip.tip_hide(c)
+        if kind != fuiwirt.HOOK_DOWN {
+            return hid || w5r
+        }
+        let node: usize = scene.scene_hit(appctl_state.sc_of(c), x, y)
+        let i: usize = appctl_state.find(c, node)
+        if i == appctl_state.NONE || (*c).kind[i] != appctl_state.K_SPIN {
+            return w5r
+        }
+        let zone: f64 = kit.ln(app.app_ctx((*c).a), appctl_state.SPIN_ZONE_PT)
+        let nx: f64 = scene.node_x(appctl_state.sc_of(c), node)
+        if x < nx + zone {
+            let m1: bool = appctl_slider.spin_move(c, i, 0 - appctl_slider.spin_step(c, i))
+        } else if x >= nx + scene.node_w(appctl_state.sc_of(c), node) - zone {
+            let m2: bool = appctl_slider.spin_move(c, i, appctl_slider.spin_step(c, i))
+        }
+        return true
+    }
+}
+
+fn ctl_act(ud: u64, node: usize) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = ud as *mut appctl_state.Ctl
+        sync(c)
+        let i: usize = appctl_state.find(c, node)
+        if i == appctl_state.NONE {
+            let fp: bool = appctl_flyout.fly_part_act(c, node)
+            return
+        }
+        if appctl_w8.is_w8_kind((*c).kind[i]) {
+            appctl_w8_input.w8_act(c, i)
+        } else if appctl_w12.is_w12_kind((*c).kind[i]) {
+            appctl_w12.w12_act(c, i)
+        } else if appctl_w5.is_w5_kind((*c).kind[i]) {
+            appctl_w5_input.w5_act(c, i)
+        } else if (*c).kind[i] == appctl_w6.K_PGRID {
+            appctl_propgrid.w6_act(c, i)
+        } else if (*c).kind[i] == appctl_state.K_DROP && !(*c).drop_open {
+            let o: bool = appctl_drop.open_dropdown((*c).a, node)
+        } else if (*c).kind[i] == appctl_state.K_MENU {
+            let o2: bool = appctl_menus.open_menu(c, i)
+        } else if (*c).kind[i] == appctl_toolbar.K_TBMORE {
+            appctl_toolbar.tb_more_act(c, i)
+        } else if (*c).kind[i] == appctl_state.K_EXPAND {
+            appctl_tabs.set_expanded((*c).a, node, (*c).last[i] == 0)
+            appctl_accordion.acc_changed(c, i)
+            appctl_state.fire(c, i)
+        }
+    }
+}
+
+fn ctl_paint(ud: u64, rc: *mut render.Ctx, w: usize, h: usize) {
+    unsafe {
+        let c: *mut appctl_state.Ctl = ud as *mut appctl_state.Ctl
+        (*c).win_w = w as f64
+        (*c).win_h = h as f64
+        appctl_sheet.draw_sheet(c, rc)
+        appctl_combobox.cmb_paint(c, rc)
+        appctl_flyout.fly_paint(c, rc)
+        appctl_sizeclass.sz_paint(c, rc, w, h)
+        appctl_toolbar.tb_paint(c)
+        appctl_table_input.tbl_paint(c, rc)
+        if (*c).drop_open {
+            appctl_drop.draw_drop(c, rc)
+        }
+        if (*c).tip_on && !appctl_tooltip.tip_blocked(c) {
+            appctl_tooltip.draw_tip(c, rc)
+        }
+        if (*c).dlg != 0 as u32 {
+            appctl_dialogs.draw_dlg(c, rc)
+        }
+        appctl_sink.ripple_draw(c, rc)
+        appctl_dnd.dd_paint(c, rc, w, h)
+    }
+}
