@@ -631,15 +631,25 @@ impl<'a> Parser<'a> {
     /// bound is `0` resp. `i64` max); `str`/`Span` implement `slice` in
     /// `std.str` with Python semantics (negative = from the end, clamped).
     pub(crate) fn slice_rest(&mut self, base: Expr, lo: Option<Expr>) -> Expr {
-        let colon = self.bump(); // ':'
-        let hi = if self.at(&TokKind::RBracket) || self.at(&TokKind::Colon) {
+        // FvR-1: Rust spelling `x[a..b]`, `x[a..=b]`, `x[..b]`, `x[a..]` is the
+        // same slice (no step form); `..=` makes the upper bound inclusive.
+        let rust_range = self.at(&TokKind::DotDot);
+        let colon = self.bump(); // ':' or '..'
+        let inclusive = rust_range && self.take_range_eq();
+        let hi_absent = self.at(&TokKind::RBracket) && !inclusive
+            || !rust_range && self.at(&TokKind::Colon);
+        let hi = if hi_absent {
             None
         } else {
             Some(self.nested_expr())
         };
+        let hi = match hi {
+            Some(h) if inclusive => Some(self.plus_one(h)),
+            other => other,
+        };
         // r738: `x[a:b:c]` -- extended slice with a step (a copy, see `slice_step`)
         let mut step: Option<Option<Expr>> = None;
-        if self.at(&TokKind::Colon) {
+        if !rust_range && self.at(&TokKind::Colon) {
             self.bump();
             step = Some(if self.at(&TokKind::RBracket) { None } else { Some(self.nested_expr()) });
         }
@@ -673,6 +683,29 @@ impl<'a> Parser<'a> {
             sp,
             ExprKind::Call(format!("{}slice", crate::impls::P_CALL), vec![base, a, b], colon),
         )
+    }
+
+    /// After a `..`: consumes the `=` of `..=` when it follows DIRECTLY.
+    pub(crate) fn take_range_eq(&mut self) -> bool {
+        if !self.at(&TokKind::Assign) {
+            return false;
+        }
+        let dd = self.toks.get(self.pos.wrapping_sub(1)).map(|t| t.span);
+        let eq = self.span();
+        match dd {
+            Some(d) if d.line == eq.line && d.col + 2 == eq.col => {
+                self.bump();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `e + 1`, the exclusive upper bound of an inclusive slice.
+    fn plus_one(&mut self, e: Expr) -> Expr {
+        let sp = e.span;
+        let one = self.mk(sp, ExprKind::Int(1));
+        self.mk(sp, ExprKind::Binary(BinOp::Add, Box::new(e), Box::new(one)))
     }
 
     pub(crate) fn nested_expr(&mut self) -> Expr {
@@ -967,13 +1000,13 @@ impl<'a> Parser<'a> {
                         continue;
                     }
                     let start = self.bump();
-                    // HOOK slice (r712): `x[a:b]`, `x[a:]`, `x[:b]`, `x[:]`
-                    if self.at(&TokKind::Colon) {
+                    // HOOK slice (r712): `x[a:b]`, `x[a:]`, `x[:b]`, `x[:]` and the `..` spelling
+                    if self.at(&TokKind::Colon) || self.at(&TokKind::DotDot) {
                         e = self.slice_rest(e, None);
                         continue;
                     }
                     let idx = self.nested_expr();
-                    if self.at(&TokKind::Colon) {
+                    if self.at(&TokKind::Colon) || self.at(&TokKind::DotDot) {
                         e = self.slice_rest(e, Some(idx));
                         continue;
                     }
@@ -2310,17 +2343,7 @@ compute it",
             return Stmt::Error(start);
         }
         // ROUND REF2: `start..=end` -- the `=` must follow the `..` directly.
-        let mut inclusive = false;
-        if self.at(&TokKind::Assign) {
-            let dd = self.toks.get(self.pos.wrapping_sub(1)).map(|t| t.span);
-            let eq = self.span();
-            if let Some(d) = dd {
-                if d.line == eq.line && d.col + 2 == eq.col {
-                    self.bump();
-                    inclusive = true;
-                }
-            }
-        }
+        let inclusive = self.take_range_eq();
         let to = self.cond_expr();
         if self.recovering {
             self.recovering = false;

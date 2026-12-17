@@ -102,6 +102,27 @@ fn main() {
 120
 ```
 
+Character and byte literals: `'0'` and `b'0'` are the SAME untyped integer literal (the code point, ASCII only for `b'..'`), so they fit `u8`, `u32` and `i32` operands directly; the escapes are `\n \r \t \0 \\ \' \"`. Write `b'0'` for byte data (`c - b'0'`, `c == b'/'`) and never the magic numbers `48` or `47`.
+
+```firn
+fn digit_value(c: u8) -> i32 {
+    if c >= b'0' && c <= b'9' { return (c - b'0') as i32 }
+    return -1
+}
+
+fn main() {
+    var data = Vec[u8].new()
+    data.push(b'4')
+    data.push(b'x')
+    let hi: u8 = b'\n'
+    println(f"{digit_value(data[0])} {digit_value(data[1])} {hi}")
+}
+```
+
+```output
+4 -1 10
+```
+
 Mixing types without a cast is a compile error:
 
 ```firn-error
@@ -412,6 +433,27 @@ small
 ```
 
 Variants are referenced with `::` (`Shape::Empty`). `match` must be exhaustive; `_` is the wildcard. Match arms are `pattern => expr` separated by commas or newlines.
+
+Integer patterns also take ranges `lo..=hi` and alternatives `a | b`; bounds may be byte or character literals:
+
+```firn
+fn class(c: u8) -> i32 {
+    match c {
+        b'0'..=b'9' => { return 1 }
+        b'a'..=b'f' | b'A'..=b'F' => { return 2 }
+        b' ' => { return 3 }
+        _ => { return 0 }
+    }
+}
+
+fn main() {
+    println(f"{class(b'7')} {class(b'C')} {class(b' ')} {class(b'z')}")
+}
+```
+
+```output
+1 2 3 0
+```
 
 ### 6.3 Interfaces and generics **[moving: generics]**
 
@@ -914,6 +956,52 @@ fn main() {
 2 1
 ```
 
+### 11.2 Slices: `v[a..b]` instead of passing start and length
+
+`v[a..b]`, `v[a..=b]`, `v[..b]`, `v[a..]` and `v[..]` (and the Python spelling `v[a:b]`) make a VIEW of a `Vec[T]`: no copy, same storage, `len()` is the window length, and `for x in w`, `w[i]`, `w.len()` work on it. `s[a..b]` on a `str` is the same for bytes (needs `import std.str`). Bounds are clamped to the length (a bound past the end does not panic). Rules:
+
+- Pass a view like any `Vec`: `let w = v[a..b]` then `f(&w)`. Write the view into a `let` first: `&v[a..b]` directly is not accepted.
+- A view is read-only in practice: never `push` to it, never `vec_free` it. Free the original `Vec`, not the view.
+- So a parser takes `&Vec[u8]` or `str` plus a position, and a sub-parser gets `data[off..off + n]` instead of `(data, off, n)`.
+
+```firn
+import std.str
+
+fn sum(v: &Vec[u8]) -> i32 {
+    var total = 0
+    for x in v { total += x as i32 }
+    return total
+}
+
+fn main() {
+    var bytes = Vec[u8].new()
+    for i in 0..10 { bytes.push(i as u8) }
+    let mid = bytes[2..5]
+    let tail = bytes[7..]
+    let upto = bytes[..=3]
+    println(f"{mid.len()} {sum(&mid)} {sum(&tail)} {upto.len()}")
+    var off: usize = 0
+    while off < bytes.len() {
+        let end = if off + 4 < bytes.len() { off + 4 } else { bytes.len() }
+        let chunk = bytes[off..end]
+        println(f"chunk {chunk.len()} {sum(&chunk)}")
+        off += 4
+    }
+    let text = "hello world"
+    println(f"{text[..5]}|{text[6..]}")
+}
+```
+
+```output
+3 9 24 4
+chunk 4 6
+chunk 4 22
+chunk 2 17
+hello|world
+```
+
+There is no `chunks()`, `windows()` or iterator chain: step through a view with a `while off < n` loop as above, and build results with `[f(x) for x in w]` (declared `Vec[T]` target), `v.map(|x| ..)`, `v.filter(|x| ..)` (section 5.1) or a `for` loop.
+
 ## 12. Common std modules
 
 ### 12.1 Console, input, parse
@@ -1292,7 +1380,10 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 | `try { .. } catch (e) { .. }` | no exceptions | error unions, `catch` |
 | `new Foo()`, `Foo()` | no constructors | `Foo.new()` in `impl Foo`, or a struct literal |
 | `list.Count`, `s.Length` | allowed (alias) but prefer | `v.len()`, `s.length()` |
-| `s[0]`, `s[1..3]` on `str` | no char indexing | `s.substring(start, count)` (bytes), `chars.collect(s)` |
+| `s[0]` on `str` | no char indexing | `s.substring(start, count)` (bytes), `chars.collect(s)`; a byte window is `s[1..3]` (section 11.2) |
+| `&v[a..b]`, `&s[a..b]` | a borrow of a slice temporary is not accepted | `let w = v[a..b]` then `f(&w)` (section 11.2) |
+| `v.chunks(n)`, `v.windows(n)`, `v[a..b].to_vec()` | not available | a `while off < v.len()` loop with `v[off..end]` (section 11.2) |
+| `b'0'`, `b'a'..=b'z'` | works (ASCII only) | same as `'0'`: an untyped integer literal |
 | `d = {"a": 1}`, `Map[str, i32]` | map keys are scalars | `Dict[i32]` from `std.dict`, or integer keys |
 | `lambda x: x + 1` / `\|x\| x + 1` without context | an untyped parameter needs a known `fn` type | type it: `let f = \|x: i32\| x + 1` or `let f: fn(i32) -> i32 = \|x\| x + 1` |
 | `x = y = 0`, `i++` inside an expression | statements only | separate lines |

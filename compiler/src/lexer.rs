@@ -8,6 +8,9 @@
 
 use crate::diag::{Diags, Span};
 
+/// Largest value a `b'x'` byte literal may have (ASCII only).
+const MAX_BYTE_LITERAL: u32 = 0x7F;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokKind {
     // literals and names
@@ -804,15 +807,22 @@ impl<'a> Lexer<'a> {
         true
     }
 
-    fn char_literal(&mut self) -> bool {
-        let Some((value, consumed)) = crate::charlit::lex_char_literal(&self.chars, self.pos) else {
+    /// `'x'` is an untyped integer literal; `b'x'` is the same for ASCII only
+    /// (`front` = 1 skips the `b`), so it reads like Rust's byte literal.
+    fn char_literal(&mut self, front: usize) -> bool {
+        let Some((value, consumed)) =
+            crate::charlit::lex_char_literal(&self.chars, self.pos + front)
+        else {
             return false;
         };
+        if front > 0 && value > MAX_BYTE_LITERAL {
+            return false;
+        }
         let (line, col) = (self.line, self.col);
-        for _ in 0..consumed {
+        for _ in 0..consumed + front {
             self.bump();
         }
-        self.push(TokKind::Int(value as i128), line, col, consumed as u32);
+        self.push(TokKind::Int(value as i128), line, col, (consumed + front) as u32);
         true
     }
 
@@ -826,7 +836,10 @@ impl<'a> Lexer<'a> {
             if self.string_literal() {
                 continue;
             }
-            if c == '\'' && self.char_literal() {
+            if c == '\'' && self.char_literal(0) {
+                continue;
+            }
+            if c == 'b' && self.chars.get(self.pos + 1) == Some(&'\'') && self.char_literal(1) {
                 continue;
             }
             if c.is_ascii_digit() {
