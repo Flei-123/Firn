@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 # tools/wasm/appdemo.sh -- THE fui.app EXAMPLES IN THE BROWSER, BUILT AND PROVEN.
 #
-#   1. builds demos/webapp/{hello_window,counter,form,touchpad,notes,files}.wasm out of the SAME
+#   1. builds demos/webapp/{hello_window,counter,form,touchpad,notes,files,notebook}.wasm out of the SAME
 #      sources the native build takes (examples/fui/*.fi): --target=
 #      wasm32-browser makes `import fui.apphost` find lib/@web/fui/apphost.fi
 #   2. paints the native reference with tools/fui/app_main.fi
