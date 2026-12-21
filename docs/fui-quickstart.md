@@ -73,6 +73,15 @@ The low-level version is kept on purpose: it shows what `fui.app` hides
 focus and clicks, a stylesheet rule for one font size, the event loop) and
 it still works if you need that control.
 
+## The same `.wasm` on OrientOS
+
+An fUi app built with `--target=wasm32-browser` runs unchanged on OrientOS (`/bin/wasmhost`). The host imports an app may use are listed once in
+`tools/wasm/app_abi_imports.txt`; `bash tools/wasm/abicheck.sh` checks every example against it and runs `examples/fui/notebook.fi`
+(text field, buttons, list, a note that survives a restart) in the node host `tools/wasm/apphost.mjs`. The OrientOS side
+(project template, preview with reload, `.opk`, store draft) is the `osdk` tool of the Osum repo: `docs/APP-DEV-QUICKSTART.md` there.
+
+On Windows clone with symlinks (`git clone -c core.symlinks=true`, Developer Mode on): `lib/std/rt.fi` and the platform picks are symlinks.
+
 ## Counter
 
 `examples/fui/counter.fi` -- a number and two buttons side by side:
