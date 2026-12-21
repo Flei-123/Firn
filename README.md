@@ -9,6 +9,56 @@ The compiler (`compiler/`, Rust, no external crates) is the production
 compiler. A second compiler written in Firn (`bin/firnc1.fi`, `lib/firnc1/`)
 compiles itself. The language is described in [SPEC.md](SPEC.md).
 
+## Install
+
+Linux (x86-64, ARM64):
+
+```sh
+curl -fsSL https://playground.fleitec.com/firn/install.sh | sh -s -- https://playground.fleitec.com/firn nightly
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://playground.fleitec.com/firn/install.ps1 | iex
+```
+
+Then open a new terminal and check it:
+
+```sh
+firn version
+firn update        # newest tested compiler, like `pip install -U` (alias: firn upgrade)
+```
+
+`firn update --pin 0.1.5123` holds a version, `--unpin` releases it, `firn list` and
+`firn doctor` show what is installed. A project can ask for a version with a
+`firn.toolchain` file (`firn >=0.1.5000`). Details: [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md).
+The compiler needs GNU binutils (`as`, `ld`) on Linux; see Targets below for the other platforms.
+
+## Your first program
+
+Save this as `hello.fi`:
+
+```firn
+import std.io
+
+fn main() {
+    io.print_line("Hello, Firn")
+}
+```
+
+```sh
+firn run hello.fi            # compile and run
+firnc -o hello hello.fi      # or build an executable
+```
+
+## Learn Firn
+
+* [The Firn Book](docs/BOOK/README.md): tutorial (Hello to errors, libraries, building, "Coming from C#") and cookbook (JSON, files, HTTP server, threads). Every example is compiled by the test suite.
+* [SPEC.md](SPEC.md): the language reference.
+* [docs/FIRN-FOR-LLMS.md](docs/FIRN-FOR-LLMS.md): a compact reference for AI assistants, every example checked by the compiler.
+* [docs/LIBS.md](docs/LIBS.md): index of every library module.
+
 ## Targets
 
 | `--target=` | output | runs on |
@@ -30,7 +80,7 @@ x86-64 Linux, `aarch64-linux-gnu` binutils for ARM64 and Android, and
 no MinGW library enters the image). Android packaging additionally needs the
 Android SDK build tools.
 
-## Quick start
+## Build from source
 
 ```sh
 cargo build --release --manifest-path compiler/Cargo.toml
@@ -205,12 +255,3 @@ files came from.
   [ROADMAP.md](ROADMAP.md).
 * Stricter ownership checking (see Known limits).
 * WebAssembly threads, and a Windows and Android host for `fui.app`.
-
-## Install
-
-```
-sh tools/release/install.sh https://<channel-host>/firn stable   # once; adds ~/.firn/bin
-firn upgrade                                                     # newest tested compiler
-firn upgrade --pin 0.1.5123 | --unpin ; firn list ; firn doctor
-```
-A project can ask for a version with a `firn.toolchain` file (`firn >=0.1.5000`). Details: docs/TOOLCHAIN.md.
