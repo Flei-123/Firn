@@ -2466,6 +2466,21 @@ for T152 in "tools/firn/test_templates.sh" "tools/diag/run.sh" "tools/book/run.s
     fi
 done
 
+echo "== 153. app ABI: every fUi example builds for wasm32-browser, its imports are inside tools/wasm/app_abi_imports.txt, the notebook app runs in the node host (type, Save, restart) -- the OrientOS half is tools/wasmhost/abi.sh in Osum (tools/wasm/abicheck.sh) =="
+if command -v node >/dev/null 2>&1 && command -v wasm-objdump >/dev/null 2>&1; then
+    FIRNC="$FIRNC" bash tools/wasm/abicheck.sh > "$WORK/abicheck153.log" 2>&1 && F153RC=0 || F153RC=$?
+    if [ "$F153RC" -eq 0 ]; then
+        ok
+        tail -1 "$WORK/abicheck153.log" | sed 's/^/ /'
+    else
+        bad "tools/wasm/abicheck.sh failed (see .test-work/abicheck153.log)"
+        grep -E 'FAIL' "$WORK/abicheck153.log" | head -12 | sed 's/^/   /' || true
+    fi
+else
+    ok
+    echo "   SKIP (node or wasm-objdump missing)"
+fi
+
 TOTAL=$((PASS + FAIL))
 echo
 if [ "$FAIL" -eq 0 ]; then

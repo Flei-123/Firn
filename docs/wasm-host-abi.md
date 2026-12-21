@@ -7,6 +7,8 @@ OrientOS `wasm-host` — must speak the exact same imports, exports, memory
 layout, and threading semantics specified here so that one `.wasm` binary runs
 unmodified in both browsers and OrientOS.
 
+**App ABI list.** The imports an fUi app may use are listed once, in `tools/wasm/app_abi_imports.txt` (tiers `core`, `ext`, `gpu`). `tools/wasm/abicheck.sh` fails when an example app imports something outside `core`, and the Osum gate `tools/wasmhost/abi.sh` fails when `/bin/wasmhost` does not bind a listed name.
+
 ---
 
 ## 1. Module & Memory Model

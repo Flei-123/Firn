@@ -28,7 +28,7 @@ mkdir -p "$W/ref"
 fail=0
 
 echo "== 1. the examples as WebAssembly =="
-for ex in hello_window counter form touchpad notes files; do
+for ex in hello_window counter form touchpad notes files notebook; do
     "$FIRNC" --opt-level=release-safe --target=wasm32-browser \
         -o "demos/webapp/$ex.wasm" "examples/fui/$ex.fi" || exit 1
     echo "   demos/webapp/$ex.wasm  $(wc -c < "demos/webapp/$ex.wasm") octets"
