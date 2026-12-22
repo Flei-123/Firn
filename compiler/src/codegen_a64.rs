@@ -1045,7 +1045,11 @@ pub fn emit(m: &Module) -> Result<String, String> {
     e.line(&format!("mov sp, {}", A));
     e.line(&format!("bl {}", label("main")));
     e.line("mov w0, w0");
-    e.line("mov x8, #93"); // exit(2) — 60 on x86-64, 93 here
+    if crate::extfn::unjoined_threads() {
+        e.line("mov x8, #94"); // exit_group(2) — 231 on x86-64
+    } else {
+        e.line("mov x8, #93"); // exit(2) — 60 on x86-64
+    }
     e.line("svc #0");
     e.line("brk #0");
     if stack_guard {

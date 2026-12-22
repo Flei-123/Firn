@@ -156,6 +156,14 @@ pub fn link_libs() -> Vec<String> {
     LIBS.with(|e| e.borrow().clone())
 }
 
+/// Whether threads the program never joins can outlive `main`: those of a
+/// foreign library (Mesa's llvmpipe) or the collector's helpers. `exit` would
+/// end only the main thread then and leave the process alive and hung, so
+/// `_start` has to use `exit_group`.
+pub fn unjoined_threads() -> bool {
+    !link_libs().is_empty() || (crate::gc_ext::active() && crate::gc::runtime_active())
+}
+
 /// The `ld` argument for one `#[link_lib(name)]`. The well known names map
 /// to the versioned runtime file (`libc.so.6`), because the unversioned
 /// `libc.so` is a linker script that only exists with the dev package.

@@ -418,14 +418,11 @@ pub fn emit(m: &Module) -> Result<String, String> {
     e.line(&format!("call {}", label("main")));
     crate::pgo::instrument::emit_dump_call(&mut e);
     e.line("mov edi, eax");
-    // A dynamically linked image (`#[link_lib]`, std.dynlib) may have
-    // threads of its own that a foreign library started (Mesa's llvmpipe):
-    // `exit` would end only this one and leave the process alive and hung.
-    // `exit_group` ends all. A static image keeps `exit` bit for bit.
-    if crate::extfn::link_libs().is_empty() && !(crate::gc_ext::active() && crate::gc::runtime_active()) {
-        e.line("mov eax, 60");
+    // A static image without unjoined threads keeps `exit` bit for bit.
+    if crate::extfn::unjoined_threads() {
+        e.line("mov eax, 231"); // exit_group(2)
     } else {
-        e.line("mov eax, 231");
+        e.line("mov eax, 60"); // exit(2)
     }
     e.line("syscall");
     e.line("hlt");
