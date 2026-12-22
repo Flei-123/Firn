@@ -1,0 +1,254 @@
+// Sweeping beside the program: the par.fi helpers sweep whole chunks, the program thread only
+// takes over finished chunks (free list, counters, weak references, finalizers).
+//
+// A chunk belongs to exactly one side at any time: claimed through GPS_NEXT, handed back by
+// publishing its record. All free lists are emptied at the start, so the program cannot be given a
+// block of a chunk that is not swept yet. Fresh objects are born black: marking is over, and
+// everything they can point to is black as well.
+const GPC_JOB: u64 = 328
+const GPS_ACTIVE: u64 = 336
+const GPS_TAB: u64 = 344
+const GPS_CAP: u64 = 352
+const GPS_N: u64 = 360
+const GPS_NEXT: u64 = 368
+const GPS_MERGED: u64 = 376
+const GPS_WHITE: u64 = 384
+const GPS_WEAK: u64 = 392
+// The size class the last allocation found empty, CLASSES = none.
+const GPS_NEED: u64 = 400
+const GPS_RELEASE: u64 = 408
+const GPS_D_RUNS: u64 = 416
+const GPS_D_OWN: u64 = 424
+const GPS_D_WAITS: u64 = 432
+const GPS_D_SPECIAL: u64 = 440
+
+const GCP_JOB_MARK: u64 = 0
+const GCP_JOB_SWEEP: u64 = 1
+
+// One record per chunk: address, "swept" word, then what __gc_sweep_blocks reports.
+const GSR_BYTES: u64 = 48
+const GSR_CHUNK: u64 = 0
+const GSR_READY: u64 = 8
+const GSR_REPORT: u64 = 16
+
+fn __gcs_ctl(st: u64) -> u64 {
+    let ctl: u64 = __gc_ld64(st +% S_GP_CTL)
+    if ctl == 0 || __gc_ld64(ctl +% GPS_ACTIVE) == 0 {
+        return 0
+    }
+    return ctl
+}
+
+// 0 sweeps beside the program, 1 chunks the program thread swept itself, 2 waits for a helper,
+// 3 chunks that needed a second pass here (weak references, finalizers)
+fn gc_conc_sweep_diag(i: u64) -> u64 {
+    let ctl: u64 = __gc_ld64(__gc_state() as u64 +% S_GP_CTL)
+    if ctl == 0 || i > 3 {
+        return 0
+    }
+    return __gc_ld64(ctl +% GPS_D_RUNS +% i *% 8)
+}
+
+fn __gcs_table(ctl: u64, n: u64) -> u64 {
+    if __gc_ld64(ctl +% GPS_CAP) >= n {
+        return __gc_ld64(ctl +% GPS_TAB)
+    }
+    let old: u64 = __gc_ld64(ctl +% GPS_TAB)
+    if old != 0 {
+        __gc_munmap(old, __gc_ld64(ctl +% GPS_CAP) *% GSR_BYTES)
+    }
+    let cap: u64 = n *% 2
+    let p: u64 = __gc_mmap(cap *% GSR_BYTES)
+    __gc_st64(ctl +% GPS_TAB, p)
+    __gc_st64(ctl +% GPS_CAP, cap)
+    if p == 0 {
+        __gc_st64(ctl +% GPS_CAP, 0)
+    }
+    return p
+}
+
+// One chunk per class in turn: the first few finished chunks already serve every size.
+fn __gcs_fill(st: u64, tab: u64, cap: u64) -> u64 {
+    var at: [u64; 32] = [0; 32]
+    let cursor: u64 = (&at) as u64
+    var k: u64 = 0
+    while k <= CLASSES {
+        __gc_st64(cursor +% k *% 8, __gc_ld64(st +% S_CHUNKS))
+        k = k +% 1
+    }
+    var n: u64 = 0
+    var more: bool = true
+    while more {
+        more = false
+        k = 0
+        while k <= CLASSES {
+            var c: u64 = __gc_ld64(cursor +% k *% 8)
+            while c != 0 && __gc_ld64(c +% 40) != k {
+                c = __gc_ld64(c)
+            }
+            if c != 0 && n < cap {
+                let rec: u64 = tab +% n *% GSR_BYTES
+                __gc_st64(rec +% GSR_CHUNK, c)
+                __gc_st64(rec +% GSR_READY, 0)
+                n = n +% 1
+                more = true
+                c = __gc_ld64(c)
+            }
+            __gc_st64(cursor +% k *% 8, c)
+            k = k +% 1
+        }
+    }
+    return n
+}
+
+fn __gc_sweep_beside_start(st: u64) {
+    let ctl: u64 = __gc_ld64(st +% S_GP_CTL)
+    if ctl == 0 || __gc_ld64(ctl +% GPC_CONC_WANT) == 0 || __gc_ld64(ctl +% GPC_WANT) == 0 {
+        return
+    }
+    if __gc_ld64(st +% S_MULTI) != 0 || __gc_ld64(st +% S_IDXBAD) != 0 || __gc_ld64(st +% S_CARDON) != 0 {
+        return
+    }
+    if __gc_ld64(st +% S_LIVEBYTES) < __gcc_min_live(ctl) || !__gcp_ready(ctl) {
+        return
+    }
+    let chunks: u64 = __gc_ld64(st +% S_IDXN)
+    let tab: u64 = __gcs_table(ctl, chunks)
+    if tab == 0 {
+        return
+    }
+    var k: u64 = 0
+    while k < CLASSES {
+        __gc_st64(st +% S_FREE +% k *% 8, 0)
+        __gc_st64(st +% S_SWKL +% k *% 8, 1)
+        k = k +% 1
+    }
+    __gc_st64(ctl +% GPS_N, __gcs_fill(st, tab, __gc_ld64(ctl +% GPS_CAP)))
+    __gc_st64(ctl +% GPS_NEXT, 0)
+    __gc_st64(ctl +% GPS_MERGED, 0)
+    __gc_st64(ctl +% GPS_WHITE, __gc_ld64(st +% S_PAR))
+    __gc_st64(ctl +% GPS_WEAK, __gc_ld64(st +% S_WEAKMASK))
+    __gc_st64(ctl +% GPS_NEED, CLASSES)
+    __gc_st64(ctl +% GPS_RELEASE, 0)
+    __gc_st64(ctl +% GPS_ACTIVE, 1)
+    __gc_st64(ctl +% GPC_CONC_TICK, GCC_TICK)
+    __gc_st64(ctl +% GPC_JOB, GCP_JOB_SWEEP)
+    __gcp_diag_add(ctl, GPS_D_RUNS, 1)
+    __gcp_open(ctl, 1, 0)
+}
+
+// Claim and sweep one chunk. false = nothing left to claim.
+fn __gcs_sweep_next(ctl: u64) -> bool {
+    let i: u64 = __atomic_add((ctl +% GPS_NEXT) as *mut u64, 1)
+    if i >= __gc_ld64(ctl +% GPS_N) {
+        return false
+    }
+    let rec: u64 = __gc_ld64(ctl +% GPS_TAB) +% i *% GSR_BYTES
+    __gc_sweep_blocks(__gc_ld64(rec +% GSR_CHUNK), __gc_ld64(ctl +% GPS_WHITE) as u32, __gc_ld64(ctl +% GPS_WEAK), rec +% GSR_REPORT)
+    // publishes the report and every block written above
+    __atomic_swap((rec +% GSR_READY) as *mut u64, 0, 1)
+    return true
+}
+
+fn __gcs_run(ctl: u64) {
+    while __gcs_sweep_next(ctl) {
+    }
+}
+
+// The plain read keeps the poll cheap; the atomic one orders the report behind it on weakly ordered CPUs.
+fn __gcs_finished(rec: u64) -> bool {
+    if __gc_ld64(rec +% GSR_READY) == 0 {
+        return false
+    }
+    let ready: u64 = __atomic_add((rec +% GSR_READY) as *mut u64, 0)
+    return ready != 0
+}
+
+fn __gcs_take_over(st: u64, ctl: u64, rec: u64) {
+    let c: u64 = __gc_ld64(rec +% GSR_CHUNK)
+    if __gc_ld64(rec +% GSR_REPORT +% SWR_SPECIAL) != 0 {
+        __gcp_diag_add(ctl, GPS_D_SPECIAL, 1)
+    }
+    if __gc_sweep_settle(st, c, __gc_ld64(ctl +% GPS_WHITE) as u32, __gc_ld64(ctl +% GPS_WEAK), rec +% GSR_REPORT) {
+        // still in the list and the index: unhooking needs the predecessor, one walk at the end does all of them
+        __gc_st64(c +% 48, GC_CHUNK_RELEASE)
+        __gc_st64(ctl +% GPS_RELEASE, 1)
+    }
+}
+
+fn __gcs_release(st: u64) {
+    var before: u64 = 0
+    var c: u64 = __gc_ld64(st +% S_CHUNKS)
+    while c != 0 {
+        let next: u64 = __gc_ld64(c)
+        if __gc_ld64(c +% 48) == GC_CHUNK_RELEASE {
+            __gc_chunk_release(st, c, before, next)
+        } else {
+            before = c
+        }
+        c = next
+    }
+}
+
+fn __gcs_finish(st: u64, ctl: u64) {
+    __gcp_close(ctl)
+    __gc_st64(ctl +% GPC_JOB, GCP_JOB_MARK)
+    __gc_st64(ctl +% GPS_ACTIVE, 0)
+    __gc_st64(st +% S_SWC, 0)
+    if __gc_ld64(ctl +% GPS_RELEASE) != 0 {
+        __gcs_release(st)
+    }
+}
+
+fn __gcs_served(st: u64, ctl: u64) -> bool {
+    let need: u64 = __gc_ld64(ctl +% GPS_NEED)
+    return need >= CLASSES || __gc_ld64(st +% S_FREE +% need *% 8) != 0
+}
+
+fn __gcs_over_budget(st: u64, t0: u64) -> bool {
+    var budget: u64 = __gc_ld64(st +% S_ZBUDGET)
+    if budget == 0 {
+        budget = TIME_BUDGET_NS
+    }
+    return __gc_now_ns() -% t0 >= budget
+}
+
+// One allocation point during the sweep: take over what is finished; sweep here only when the
+// allocation would otherwise need a new chunk, or when the whole sweep is wanted now (t0 == 0).
+fn __gc_sweep_beside(st: u64, t0: u64) -> u64 {
+    let ctl: u64 = __gcs_ctl(st)
+    if ctl == 0 {
+        return GC_SWEEP_NOT_BESIDE
+    }
+    __gc_st64(ctl +% GPC_CONC_TICK, GCC_TICK)
+    let n: u64 = __gc_ld64(ctl +% GPS_N)
+    let tab: u64 = __gc_ld64(ctl +% GPS_TAB)
+    var at: u64 = __gc_ld64(ctl +% GPS_MERGED)
+    while at < n {
+        let rec: u64 = tab +% at *% GSR_BYTES
+        if __gcs_finished(rec) {
+            __gcs_take_over(st, ctl, rec)
+            at = at +% 1
+            if t0 != 0 && (at & 7) == 0 && __gcs_over_budget(st, t0) {
+                break
+            }
+            continue
+        }
+        if t0 != 0 && __gcs_served(st, ctl) {
+            break
+        }
+        if __gcs_sweep_next(ctl) {
+            __gcp_diag_add(ctl, GPS_D_OWN, 1)
+        } else {
+            __gcp_diag_add(ctl, GPS_D_WAITS, 1)
+            __thread_yield()
+        }
+    }
+    __gc_st64(ctl +% GPS_MERGED, at)
+    __gc_st64(ctl +% GPS_NEED, CLASSES)
+    if at < n {
+        return 0
+    }
+    __gcs_finish(st, ctl)
+    return 1
+}

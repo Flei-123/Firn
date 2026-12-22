@@ -1,0 +1,139 @@
+// Marking beside the program: the helpers trace while this thread rewires a large live graph,
+// moves pointers inside one buffer without a barrier per store, and allocates.
+// Any object the marker misses is swept and its value changes.
+gc class Node {
+    left: Gc[Node],
+    right: Gc[Node],
+    val: u64,
+}
+
+const DEPTH: u64 = 15
+const LANES: u64 = 3000
+const RING: u64 = 1024
+const ROUNDS: u64 = 6000000
+
+fn leaf(v: u64) -> Gc[Node] {
+    return gc Node { left: gc_null[Node](), right: gc_null[Node](), val: v } catch gc_null[Node]()
+}
+
+fn make(depth: u64, v: u64) -> Gc[Node] {
+    if depth == 0 {
+        return leaf(v)
+    }
+    let l: Gc[Node] = make(depth - 1, v * 2)
+    let r: Gc[Node] = make(depth - 1, v * 2 + 1)
+    return gc Node { left: l, right: r, val: v } catch gc_null[Node]()
+}
+
+fn total(t: Gc[Node], depth: u64) -> u64 {
+    if depth == 0 {
+        return t.val
+    }
+    return t.val + total(t.left, depth - 1) + total(t.right, depth - 1)
+}
+
+fn descend(root: Gc[Node], path: u64, steps: u64) -> Gc[Node] {
+    var n: Gc[Node] = root
+    var i: u64 = 0
+    while i < steps {
+        if ((path >> i) & 1) == 0 {
+            n = n.left
+        } else {
+            n = n.right
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// Swap two subtrees of the same depth: only the barrier can tell a marker that already passed one of them.
+fn swap_children(root: Gc[Node], a: u64, b: u64) {
+    let x: Gc[Node] = descend(root, a, 9)
+    let y: Gc[Node] = descend(root, b, 9)
+    let t: Gc[Node] = x.left
+    x.left = y.right
+    y.right = t
+}
+
+fn lanes_ok(v: Gc[GcVec]) -> bool {
+    var sum: u64 = 0
+    var i: u64 = 0
+    while i < LANES {
+        let n: Gc[Node] = gcvec_read[Node](v, i)
+        sum = sum + n.val
+        i = i + 1
+    }
+    return sum == LANES * (LANES - 1) / 2
+}
+
+fn main() -> i32 {
+    gc_init()
+    if gc_par_set(3, 0) == 0 {
+        return 2
+    }
+    if !gc_conc_set(1, 1048576) {
+        return 3
+    }
+    // a small heap marks in cycles too instead of one stopped run: many short cycles, many races
+    gc_set_incr_ab(0)
+    let root: Gc[Node] = make(DEPTH, 1)
+    let want: u64 = total(root, DEPTH)
+    let lanes: Gc[GcVec] = gcvec_new() catch gc_null[GcVec]()
+    var i: u64 = 0
+    while i < LANES {
+        if !(gcvec_append[Node](lanes, leaf(i)) catch false) {
+            return 4
+        }
+        i = i + 1
+    }
+    let ring: Gc[GcVec] = gcvec_new() catch gc_null[GcVec]()
+    i = 0
+    while i < RING {
+        if !(gcvec_append[Node](ring, leaf(i)) catch false) {
+            return 4
+        }
+        i = i + 1
+    }
+    var seed: u64 = 88172645463325252
+    var k: u64 = 0
+    while k < ROUNDS {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        swap_children(root, seed & 511, (seed >> 9) & 511)
+        if (k & 63) == 0 {
+            // out of the buffer, one step to the left for all others, back in with a fresh object
+            let at: u64 = (seed >> 20) % LANES
+            let gone: Gc[Node] = gcvec_read[Node](lanes, at)
+            let kept: u64 = gone.val
+            if !gcvec_remove(lanes, at) {
+                return 5
+            }
+            if !(gcvec_append[Node](lanes, leaf(kept)) catch false) {
+                return 4
+            }
+        }
+        // through a ring, so that ownership cannot free it at once: this is what drives the cycles
+        if !gcvec_set[Node](ring, k % RING, leaf(k)) {
+            return 6
+        }
+        k = k + 1
+    }
+    if total(root, DEPTH) != want {
+        return 1
+    }
+    if !lanes_ok(lanes) {
+        return 7
+    }
+    // marked by the helpers from start to end, and many times
+    if gc_conc_diag(0) < 10 {
+        return 8
+    }
+    if gc_conc_sweep_diag(0) == 0 {
+        return 10
+    }
+    if gc_conc_diag(1) == 0 {
+        return 9
+    }
+    return 0
+}

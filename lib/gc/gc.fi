@@ -2061,6 +2061,7 @@ fn __gc_sweep_init() {
     __gc_st64(st + S_SWV, 0)
     __gc_st64(st + S_SWLEB, 0)
     __gc_st64(st + S_SWLEBB, 0)
+    __gc_sweep_beside_start(st)
 }
 
 // One sweep slice: at most SLICE_SWEEP chunks from the bookmark on.
@@ -2075,130 +2076,195 @@ fn __gc_chunk_pred(st: u64, c: u64) -> u64 {
     return p
 }
 
+// Hooks for a collector that sweeps beside the program; the default collector has none.
+const GC_SWEEP_NOT_BESIDE: u64 = 2
+fn __gc_sweep_beside_start(st: u64) {
+}
+fn __gc_sweep_beside(st: u64, t0: u64) -> u64 {
+    return GC_SWEEP_NOT_BESIDE
+}
+
+// Chunk header word 48: how many sweeps in a row found the chunk empty, or "give it back".
+const GC_CHUNK_RELEASE: u64 = 2
+
+// What a swept chunk reports.
+const SWR_HEAD: u64 = 0
+const SWR_TAIL: u64 = 8
+const SWR_KEPT: u64 = 16
+const SWR_SPECIAL: u64 = 24
+
+// Free every plain dead block of one chunk and chain all free blocks. Touches nothing outside the chunk and
+// the report, so any thread may run it. Live blocks with weak fields and dead ones with a finalizer
+// are only announced (SWR_SPECIAL): both need the collector state.
+fn __gc_sweep_blocks(c: u64, white: u32, weakmask: u64, report: u64) {
+    let block: u64 = *((c +% 16) as *mut u64)
+    var b: u64 = c +% CHUNK_HEADER
+    let end: u64 = b +% (*((c +% 24) as *mut u64)) *% block
+    var head: u64 = 0
+    var tail: u64 = 0
+    var kept: u64 = 0
+    var special: u64 = 0
+    while b != end {
+        let tid: u32 = *(b as *mut u32)
+        if tid != 0 {
+            let word: u32 = *((b +% 4) as *mut u32)
+            if (word & M_MARK) != white {
+                kept = kept +% 1
+                if weakmask != 0 && __gc_weak_bit(weakmask, tid as u64) != 0 && __gc_weak_used(b, tid as u64) {
+                    special = 1
+                }
+                b = b +% block
+                continue
+            }
+            if (word & F_FIN) != 0 {
+                kept = kept +% 1
+                special = 1
+                b = b +% block
+                continue
+            }
+            // type AND flags: a free block must never carry an old F_SLOTS
+            *(b as *mut u64) = 0
+            *((b +% 8) as *mut u64) = 0
+        }
+        *((b +% HEADER) as *mut u64) = head
+        if head == 0 {
+            tail = b
+        }
+        head = b
+        b = b +% block
+    }
+    *((report +% SWR_HEAD) as *mut u64) = head
+    *((report +% SWR_TAIL) as *mut u64) = tail
+    *((report +% SWR_KEPT) as *mut u64) = kept
+    *((report +% SWR_SPECIAL) as *mut u64) = special
+}
+
+// Most objects of a class with weak fields never set one: they must not cost their chunk a second pass.
+fn __gc_weak_used(b: u64, tid: u64) -> bool {
+    let tab: u64 = __gc_ld64(__gc_state() as u64 +% S_TABLE)
+    if tid > __gc_ld64(tab) {
+        return false
+    }
+    let entry: u64 = tab +% 8 +% (tid -% 1) *% 64
+    let n: u64 = __gc_ld64(entry +% 32)
+    let offs: u64 = __gc_ld64(entry +% 40)
+    var i: u64 = 0
+    while i < n {
+        if __gc_ld64(b +% HEADER +% __gc_ld64(offs +% i *% 8)) != 0 {
+            return true
+        }
+        i = i +% 1
+    }
+    return false
+}
+
+// The blocks __gc_sweep_blocks only announced: null dead weak references, queue the finalizers.
+fn __gc_sweep_special(c: u64, white: u32, weakmask: u64, report: u64) {
+    let block: u64 = *((c +% 16) as *mut u64)
+    var b: u64 = c +% CHUNK_HEADER
+    let end: u64 = b +% (*((c +% 24) as *mut u64)) *% block
+    while b != end {
+        let tid: u32 = *(b as *mut u32)
+        let word: u32 = *((b +% 4) as *mut u32)
+        if tid != 0 && (word & M_MARK) != white {
+            if weakmask != 0 && __gc_weak_bit(weakmask, tid as u64) != 0 {
+                __gc_weak_clean(b, white)
+            }
+        } else {
+            // the finalizer of this block has already run: now it is an ordinary dead block
+            if tid != 0 && (word & F_FIN) != 0 && __gc_fin_enqueue(b) == 0 {
+                *(b as *mut u64) = 0
+                *((b +% 8) as *mut u64) = 0
+                let head: u64 = *((report +% SWR_HEAD) as *mut u64)
+                *((b +% HEADER) as *mut u64) = head
+                if head == 0 {
+                    *((report +% SWR_TAIL) as *mut u64) = b
+                }
+                *((report +% SWR_HEAD) as *mut u64) = b
+                *((report +% SWR_KEPT) as *mut u64) = (*((report +% SWR_KEPT) as *mut u64)) -% 1
+            }
+        }
+        b = b +% block
+    }
+}
+
+// Book a swept chunk and put its free blocks in front of the free list of its class.
+// true = it has been empty for two sweeps in a row, the caller gives it back. Without that
+// hysteresis a phased workload oscillates between munmap and mmap.
+fn __gc_sweep_settle(st: u64, c: u64, white: u32, weakmask: u64, report: u64) -> bool {
+    if *((report +% SWR_SPECIAL) as *mut u64) != 0 {
+        __gc_sweep_special(c, white, weakmask, report)
+    }
+    let count: u64 = *((c +% 24) as *mut u64)
+    let kept: u64 = *((report +% SWR_KEPT) as *mut u64)
+    *((st +% S_SWEPT) as *mut u64) = (*((st +% S_SWEPT) as *mut u64)) + count
+    *((st +% S_SWLEB) as *mut u64) = (*((st +% S_SWLEB) as *mut u64)) + kept
+    *((st +% S_SWLEBB) as *mut u64) = (*((st +% S_SWLEBB) as *mut u64)) + kept * (*((c +% 16) as *mut u64))
+    *((st +% S_FREED) as *mut u64) = (*((st +% S_FREED) as *mut u64)) + (count - kept)
+    let was_empty: bool = *((c +% 48) as *mut u64) != 0
+    *((c +% 48) as *mut u64) = 0
+    if kept == 0 {
+        if was_empty {
+            return true
+        }
+        *((c +% 48) as *mut u64) = 1
+    }
+    let class: u64 = *((c +% 40) as *mut u64)
+    let head: u64 = *((report +% SWR_HEAD) as *mut u64)
+    if class < CLASSES && head != 0 {
+        let list: u64 = st +% S_FREE +% class *% 8
+        *(((*((report +% SWR_TAIL) as *mut u64)) +% HEADER) as *mut u64) = *(list as *mut u64)
+        *(list as *mut u64) = head
+    }
+    return false
+}
+
+// Unhook an empty chunk (`before` = its predecessor in the list, 0 = it is the first) and unmap it.
+fn __gc_chunk_release(st: u64, c: u64, before: u64, next: u64) {
+    if before == 0 {
+        *((st + S_CHUNKS) as *mut u64) = next
+    } else {
+        *((before) as *mut u64) = next
+    }
+    let bytes: u64 = (*((c + 8) as *mut u64))
+    *((st + S_HEAP) as *mut u64) = (*((st + S_HEAP) as *mut u64)) - bytes
+    if (*((st + S_CHUNK_CACHE) as *mut u64)) == c {
+        *((st + S_CHUNK_CACHE) as *mut u64) = 0
+    }
+    // CERTUS ROUND M1: out of the index first, then release.
+    __gc_idx_del(c)
+    // ROUND TK2: and out of the block-of cache.
+    __gc_bocache_drop(c)
+    __gc_munmap(c, bytes)
+}
+
 fn __gc_sweep_step(t0: u64) -> u64 {
     let st: u64 = __gc_state() as u64
+    let beside: u64 = __gc_sweep_beside(st, t0)
+    if beside != GC_SWEEP_NOT_BESIDE {
+        return beside
+    }
     let white: u32 = (*((st + S_PAR) as *mut u64)) as u32
-    var live: u64 = (*((st + S_SWLEB) as *mut u64))
-    var live_bytes: u64 = (*((st + S_SWLEBB) as *mut u64))
+    let weakmask: u64 = (*((st + S_WEAKMASK) as *mut u64))
+    var report: [u64; 4] = [0; 4]
+    let rep: u64 = (&report) as u64
     var before: u64 = (*((st + S_SWV) as *mut u64))
     var c: u64 = (*((st + S_SWC) as *mut u64))
-    let weakmask: u64 = (*((st + S_WEAKMASK) as *mut u64))
     var probe: u64 = SLICE_SWEEP
     while c != 0 {
         let next: u64 = (*((c) as *mut u64))
-        let data: u64 = c + CHUNK_HEADER
-        let block: u64 = (*((c + 16) as *mut u64))
-        let count: u64 = (*((c + 24) as *mut u64))
         let class: u64 = (*((c + 40) as *mut u64))
         // The first chunk of this class in this run: empty the free list.
-        if class < CLASSES {
-            if (*((st + S_SWKL + class * 8) as *mut u64)) == 0 {
-                *((st + S_SWKL + class * 8) as *mut u64) = 1
-                *((st + S_FREE + class * 8) as *mut u64) = 0
-            }
+        if class < CLASSES && (*((st + S_SWKL + class * 8) as *mut u64)) == 0 {
+            *((st + S_SWKL + class * 8) as *mut u64) = 1
+            *((st + S_FREE + class * 8) as *mut u64) = 0
         }
-        var dead: u64 = 0
-        *((st + S_SWEPT) as *mut u64) = (*((st + S_SWEPT) as *mut u64)) + count
-        let header_addr: u64 = st + S_FREE + class * 8
-        let old_header: u64 = (*((header_addr) as *mut u64))
-        if class < CLASSES {
-            var head: u64 = old_header
-            var b: u64 = data
-            let end: u64 = data + count * block
-            var kept: u64 = 0
-            while b != end {
-                let tid: u32 = *(b as *mut u32)
-                if tid != 0 {
-                    let word: u32 = *((b +% 4) as *mut u32)
-                    if (word & M_MARK) != white {
-                        kept = kept +% 1
-                        if weakmask != 0 && __gc_weak_bit(weakmask, tid as u64) != 0 {
-                            __gc_weak_clean(b, white)
-                        }
-                        b = b +% block
-                        continue
-                    }
-                    if (word & F_FIN) != 0 && __gc_fin_enqueue(b) != 0 {
-                        kept = kept +% 1
-                        b = b +% block
-                        continue
-                    }
-                    *(b as *mut u32) = 0
-                    *((b +% 8) as *mut u64) = 0
-                }
-                *((b +% HEADER) as *mut u64) = head
-                head = b
-                b = b +% block
-            }
-            *(header_addr as *mut u64) = head
-            live = live + kept
-            live_bytes = live_bytes + kept * block
-            dead = count - kept
-        } else {
-            var i: u64 = 0
-            while i < count {
-                let b: u64 = data + i * block
-                let tid: u32 = *(b as *mut u32)
-                if tid != 0 && ((*((b + 4) as *mut u32)) & M_MARK) != white {
-                    live = live + 1
-                    live_bytes = live_bytes + block
-                    if __gc_weak_bit(weakmask, tid as u64) != 0 {
-                        __gc_weak_clean(b, white)
-                    }
-                } else {
-                    if tid != 0 {
-                        if ((*((b + 4) as *mut u32)) & F_FIN) != 0 {
-                            if __gc_fin_enqueue(b) != 0 {
-                                live = live + 1
-                                live_bytes = live_bytes + block
-                                i = i + 1
-                                continue
-                            }
-                        }
-                        *((b) as *mut u32) = 0
-                        *((b + 8) as *mut u64) = 0
-                    }
-                    dead = dead + 1
-                }
-                i = i + 1
-            }
-        }
-        *((st + S_FREED) as *mut u64) = (*((st + S_FREED) as *mut u64)) + dead
-        // Hysteresis: an empty chunk is given back only once it has been
-        // empty for TWO sweeps in a row (a flag in the chunk header, offset 48).
-        // Otherwise a phased workload oscillates between munmap and mmap.
-        var away: u64 = 0
-        if dead == count {
-            if (*((c + 48) as *mut u64)) != 0 {
-                away = 1
-            } else {
-                *((c + 48) as *mut u64) = 1
-            }
-        } else {
-            *((c + 48) as *mut u64) = 0
-        }
-        if away == 1 {
-            if class < CLASSES {
-                *((header_addr) as *mut u64) = old_header
-            }
-            let bytes: u64 = (*((c + 8) as *mut u64))
+        __gc_sweep_blocks(c, white, weakmask, rep)
+        if __gc_sweep_settle(st, c, white, weakmask, rep) {
             if before == 0 {
                 before = __gc_chunk_pred(st, c)
             }
-            if before == 0 {
-                *((st + S_CHUNKS) as *mut u64) = next
-            } else {
-                *((before) as *mut u64) = next
-            }
-            *((st + S_HEAP) as *mut u64) = (*((st + S_HEAP) as *mut u64)) - bytes
-            if (*((st + S_CHUNK_CACHE) as *mut u64)) == c {
-                *((st + S_CHUNK_CACHE) as *mut u64) = 0
-            }
-            // CERTUS ROUND M1: out of the index first, then release.
-            __gc_idx_del(c)
-            // ROUND TK2: and out of the block-of cache.
-            __gc_bocache_drop(c)
-            __gc_munmap(c, bytes)
+            __gc_chunk_release(st, c, before, next)
         } else {
             before = c
         }
@@ -2224,8 +2290,6 @@ fn __gc_sweep_step(t0: u64) -> u64 {
     }
     *((st + S_SWC) as *mut u64) = c
     *((st + S_SWV) as *mut u64) = before
-    *((st + S_SWLEB) as *mut u64) = live
-    *((st + S_SWLEBB) as *mut u64) = live_bytes
     if c == 0 {
         return 1
     }
@@ -2919,7 +2983,7 @@ fn __gc_alloc_fast(st: u64, tid: u64, size: u64) -> u64 {
         return 0
     }
     if *((st +% S_PHASE) as *mut u64) != 0 {
-        return 0
+        return __gc_alloc_marking(st, tid, size)
     }
     let since0: u64 = *((st +% S_SINCE) as *mut u64)
     if since0 >= *((st +% S_LIMIT) as *mut u64) {
@@ -2953,6 +3017,12 @@ fn __gc_alloc_fast(st: u64, tid: u64, size: u64) -> u64 {
     *((b +% 8) as *mut u64) = series
     *((st +% S_SINCE) as *mut u64) = since0 +% step
     return obj0
+}
+
+// The ordinary allocation while a cycle runs. The default collector has none: every allocation
+// during a cycle pays a slice. A collector that marks beside the program answers here.
+fn __gc_alloc_marking(st: u64, tid: u64, size: u64) -> u64 {
+    return 0
 }
 
 // Returns the payload address (= the value of a `Gc[T]`) or 0.
@@ -3271,6 +3341,11 @@ fn __gc_strong_raw(w: GcWeakRaw) -> *mut u8 {
         return 0 as *mut u8
     }
     if __gc_ld64(b + 8) != w.__s {
+        return 0 as *mut u8
+    }
+    // Marking is over and nobody reached it: dead, only its chunk has not been swept yet.
+    let st: u64 = __gc_state() as u64
+    if __gc_ld64(st + S_PHASE) == 2 && (__gc_ld32(b + 4) & M_MARK) == __gc_ld64(st + S_PAR) as u32 {
         return 0 as *mut u8
     }
     return a as *mut u8
@@ -5999,6 +6074,11 @@ fn __str_eq(a: str, b: str) -> bool {
         left = left -% 1
     }
     return true
+}
+
+// Pointers were moved in place inside one buffer (no barrier per store): a collector that marks
+// beside the program has to see them once more. The default collector only marks at allocation points.
+fn __gc_move_span(base: u64, words: u64) {
 }
 
 // Copies `n` octets from `src` to `dst` (blocks that do not overlap): a word

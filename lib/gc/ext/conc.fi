@@ -1,0 +1,267 @@
+// Concurrent marking: the par.fi helpers trace while the program keeps running.
+//
+// The program thread is participant 0. It never traces here: it only feeds its private deque
+// (fresh objects, barrier hits) and hands that deque to the shared pool at allocation points.
+// Fresh objects therefore stay invisible to the helpers until the next allocation, which is
+// the same guarantee the incremental slices give to field initialisation without a barrier.
+//
+// What keeps it sound:
+//  * insertion barrier (the stored value turns grey) plus the stopped root rescan at the end,
+//  * the chunk index is a snapshot: objects in newer chunks are born grey, nobody has to find them,
+//  * no chunk is unmapped and no block is freed while S_PHASE == 1,
+//  * in-place moves of pointers inside a buffer go through __gc_move_span, a helper that is
+//    scanning the buffer could otherwise read every slot of a moved pointer at the wrong time,
+//  * header flags change by compare-and-swap (__gcc_state_change), a plain store could undo a mark.
+const GPC_CONC: u64 = 200
+const GPC_CONC_WANT: u64 = 208
+const GPC_CONC_RUN: u64 = 216
+const GPC_CONC_T0: u64 = 224
+const GPC_CONC_TICK: u64 = 232
+const GPC_CONC_MIN: u64 = 240
+const GPC_SNAP: u64 = 248
+const GPC_SNAPN: u64 = 256
+const GPC_SNAPCAP: u64 = 264
+const GPC_C_STARTS: u64 = 272
+const GPC_C_FINS: u64 = 280
+const GPC_C_ASSISTS: u64 = 288
+const GPC_C_JOINS: u64 = 296
+const GPC_C_ORPHANS: u64 = 304
+const GPC_C_POLLS: u64 = 312
+const GPC_C_NS: u64 = 320
+
+const GCC_TICK: u64 = 256
+const GCC_MIN_LIVE: u64 = 16777216
+// No helper showed up within this time (no free CPU, helpers lost in a fork): mark in slices instead.
+const GCC_ORPHAN_NS: u64 = 5000000
+const GCC_ASSIST_MIN: u64 = 33554432
+
+fn __gcc_ctl(st: u64) -> u64 {
+    let ctl: u64 = __gc_ld64(st +% S_GP_CTL)
+    if ctl == 0 || __gc_ld64(ctl +% GPC_CONC) == 0 {
+        return 0
+    }
+    return ctl
+}
+
+fn gc_conc_set(on: u64, min_live: u64) -> bool {
+    let ctl: u64 = __gc_ld64(__gc_state() as u64 +% S_GP_CTL)
+    if ctl == 0 {
+        return false
+    }
+    __gc_st64(ctl +% GPC_CONC_WANT, on)
+    __gc_st64(ctl +% GPC_CONC_MIN, min_live)
+    return true
+}
+
+// 0 cycles started, 1 finished by the helpers, 2 given up (allocation outran marking), 3 forced joins,
+// 4 no helper, 5 polls, 6 ns marked concurrently
+fn gc_conc_diag(i: u64) -> u64 {
+    let ctl: u64 = __gc_ld64(__gc_state() as u64 +% S_GP_CTL)
+    if ctl == 0 || i > 6 {
+        return 0
+    }
+    return __gc_ld64(ctl +% GPC_C_STARTS +% i *% 8)
+}
+
+fn __gcc_snapshot(st: u64, ctl: u64) -> bool {
+    let n: u64 = __gc_ld64(st +% S_IDXN)
+    if n == 0 {
+        return false
+    }
+    if __gc_ld64(ctl +% GPC_SNAPCAP) < n {
+        let old: u64 = __gc_ld64(ctl +% GPC_SNAP)
+        if old != 0 {
+            __gc_munmap(old, __gc_ld64(ctl +% GPC_SNAPCAP) *% 8)
+        }
+        __gc_st64(ctl +% GPC_SNAPCAP, 0)
+        let cap: u64 = (n *% 2 +% 511) / 512 *% 512
+        let p: u64 = __gc_mmap(cap *% 8)
+        __gc_st64(ctl +% GPC_SNAP, p)
+        if p == 0 {
+            return false
+        }
+        __gc_st64(ctl +% GPC_SNAPCAP, cap)
+    }
+    let src: u64 = __gc_ld64(st +% S_IDXP)
+    let dst: u64 = __gc_ld64(ctl +% GPC_SNAP)
+    var i: u64 = 0
+    while i < n {
+        __gc_st64(dst +% i *% 8, __gc_ld64(src +% i *% 8))
+        i = i +% 1
+    }
+    __gc_st64(ctl +% GPC_SNAPN, n)
+    return true
+}
+
+// A small heap is done sooner than the helpers wake up.
+fn __gcc_min_live(ctl: u64) -> u64 {
+    let min: u64 = __gc_ld64(ctl +% GPC_CONC_MIN)
+    if min == 0 {
+        return GCC_MIN_LIVE
+    }
+    return min
+}
+
+fn __gcc_allowed(st: u64, ctl: u64) -> bool {
+    if __gc_ld64(ctl +% GPC_CONC_WANT) == 0 || __gc_ld64(ctl +% GPC_WANT) == 0 {
+        return false
+    }
+    // one attempt per cycle: what is left after it belongs to the slices
+    if __gc_ld64(ctl +% GPC_CONC_RUN) == __gc_ld64(st +% S_RUNS) +% 1 {
+        return false
+    }
+    if __gc_ld64(st +% S_MULTI) != 0 || __gc_ld64(st +% S_IDXBAD) != 0 || __gc_ld64(st +% S_CARDON) != 0 {
+        return false
+    }
+    return __gc_ld64(st +% S_LIVEBYTES) >= __gcc_min_live(ctl) && __gc_ld64(st +% S_MLEN) > 0
+}
+
+fn __gcc_begin(st: u64, ctl: u64) -> bool {
+    if !__gcp_ready(ctl) || !__gcc_snapshot(st, ctl) {
+        return false
+    }
+    __gc_st64(ctl +% GPC_CONC_RUN, __gc_ld64(st +% S_RUNS) +% 1)
+    __gc_st64(ctl +% GPC_CONC, 1)
+    let ctx: u64 = __gcp_ctx(ctl, 0)
+    __gcp_ctx_init(st, ctx)
+    __gc_st64(ctl +% GPC_CONC_T0, __gcp_now(st, ctx))
+    __gc_st64(ctl +% GPC_CONC_TICK, GCC_TICK)
+    __gcp_diag_add(ctl, GPC_C_STARTS, 1)
+    // participant 0 counts as idle from the start: the helpers alone decide when the pool has run dry
+    __gcp_open(ctl, 1, 0)
+    return true
+}
+
+// Ends the concurrent part. Afterwards S_MSTACK/S_MLEN hold everything that is still grey.
+fn __gcc_end(st: u64, ctl: u64, why: u64) {
+    __gc_st64(ctl +% GPC_STOP, 1)
+    __gcp_close(ctl)
+    let ctx: u64 = __gcp_ctx(ctl, 0)
+    __gcp_flush(st, ctl, ctx)
+    __gc_st64(ctl +% GPC_CONC, 0)
+    __gcp_diag_add(ctl, why, 1)
+    __gcp_diag_add(ctl, GPC_C_NS, __gcp_now(st, ctx) -% __gc_ld64(ctl +% GPC_CONC_T0))
+}
+
+fn __gcc_join(st: u64) {
+    let ctl: u64 = __gcc_ctl(st)
+    if ctl != 0 {
+        __gcc_end(st, ctl, GPC_C_JOINS)
+    }
+}
+
+fn __gcc_outrun(st: u64) -> bool {
+    var room: u64 = __gc_ld64(st +% S_LIMIT) / 2
+    if room < GCC_ASSIST_MIN {
+        room = GCC_ASSIST_MIN
+    }
+    return __gc_ld64(st +% S_SINCE) -% __gc_ld64(st +% S_SCHRT) > room
+}
+
+fn __gcc_orphaned(st: u64, ctl: u64) -> bool {
+    if __gc_ld64(ctl +% GPC_PARTS) > 1 {
+        return false
+    }
+    return __gcp_now(st, __gcp_ctx(ctl, 0)) -% __gc_ld64(ctl +% GPC_CONC_T0) > GCC_ORPHAN_NS
+}
+
+// One allocation point during marking. true = the helpers are at work, nothing to do here.
+fn __gcc_step(st: u64) -> bool {
+    let ctl: u64 = __gc_ld64(st +% S_GP_CTL)
+    if ctl == 0 {
+        return false
+    }
+    if __gc_ld64(ctl +% GPC_CONC) == 0 {
+        return __gcc_allowed(st, ctl) && __gcc_begin(st, ctl)
+    }
+    __gcp_diag_add(ctl, GPC_C_POLLS, 1)
+    __gc_st64(ctl +% GPC_CONC_TICK, GCC_TICK)
+    if __gc_ld64(ctl +% GPC_FIN) != 0 {
+        __gcc_end(st, ctl, GPC_C_FINS)
+        return false
+    }
+    if __gcc_outrun(st) {
+        __gcc_end(st, ctl, GPC_C_ASSISTS)
+        return false
+    }
+    if __gcc_orphaned(st, ctl) {
+        __gcc_end(st, ctl, GPC_C_ORPHANS)
+        return false
+    }
+    __gcp_flush(st, ctl, __gcp_ctx(ctl, 0))
+    return true
+}
+
+// The ordinary allocation while the helpers mark or sweep. 0 = take the long way (poll due, no free block).
+fn __gc_alloc_marking(st: u64, tid: u64, size: u64) -> u64 {
+    let ctl: u64 = __gc_ld64(st +% S_GP_CTL)
+    if ctl == 0 {
+        return 0
+    }
+    let marking: bool = __gc_ld64(ctl +% GPC_CONC) != 0
+    if !marking && __gc_ld64(ctl +% GPS_ACTIVE) == 0 {
+        return 0
+    }
+    let kb: u64 = __gc_class_and_bytes(size)
+    let class: u64 = kb & 15
+    if class >= CLASSES {
+        return 0
+    }
+    let head: u64 = st +% S_FREE +% (class *% 8)
+    let b: u64 = __gc_ld64(head)
+    if b == 0 {
+        __gc_st64(ctl +% GPS_NEED, class)
+        return 0
+    }
+    let tick: u64 = __gc_ld64(ctl +% GPC_CONC_TICK)
+    if tick == 0 {
+        return 0
+    }
+    __gc_st64(ctl +% GPC_CONC_TICK, tick -% 1)
+    let obj: u64 = b +% HEADER
+    __gc_st64(head, __gc_ld64(obj))
+    var i: u64 = 0
+    while i < size {
+        __gc_st64(obj +% i, 0)
+        i = i +% 8
+    }
+    let series: u64 = __gc_ld64(st +% S_SERIES) +% 1
+    __gc_st64(st +% S_SERIES, series)
+    __gc_st64(b +% 8, series)
+    __gc_st64(st +% S_SINCE, __gc_ld64(st +% S_SINCE) +% HEADER +% (kb >> 4))
+    // type and colour in one store: a stale pointer may lead a helper to this block at any moment
+    if marking {
+        __gc_st64(b, (tid & GCP_MASK32) | (1 << 32))
+        __gcp_push(st, ctl, __gcp_ctx(ctl, 0), obj)
+        return obj
+    }
+    __gc_st64(b, (tid & GCP_MASK32) | ((2 -% __gc_ld64(st +% S_PAR)) << 32))
+    return obj
+}
+
+// Change the flag bits of a header without losing a mark set by a helper in between.
+fn __gcc_state_change(b: u64, keep: u32, add: u32) {
+    var done: bool = false
+    while !done {
+        let w: u64 = __gc_ld64(b)
+        let zw: u64 = ((w >> 32) & (keep as u64)) | (add as u64)
+        done = __atomic_swap(b as *mut u64, w, (w & GCP_MASK32) | (zw << 32)) == w
+    }
+}
+
+fn __gc_move_span(base: u64, words: u64) {
+    let st: u64 = __gc_state() as u64
+    if __gc_ld64(st +% S_PHASE) != 1 {
+        return
+    }
+    let lo: u64 = __gc_ld64(st +% S_HEAPLO)
+    let hi: u64 = __gc_ld64(st +% S_HEAPHI)
+    var i: u64 = 0
+    while i < words {
+        let v: u64 = __gc_ld64(base +% i *% 8)
+        if v >= lo && v < hi {
+            __gc_barrier_cycle(st, v as *mut u8)
+        }
+        i = i +% 1
+    }
+}

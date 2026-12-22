@@ -48,6 +48,9 @@ const GPX_BUF: u64 = 32
 const GPX_PAR: u64 = 56
 const GPX_HLO: u64 = 64
 const GPX_HHI: u64 = 72
+const GPX_IDXP: u64 = 80
+const GPX_IDXN: u64 = 88
+const GPX_CONC: u64 = 96
 
 fn __gcp_ctx(ctl: u64, pi: u64) -> u64 {
     return ctl +% GPC_CTX +% pi *% GPC_CTX_BYTES
@@ -87,16 +90,39 @@ fn __gcp_ctx_init(st: u64, ctx: u64) {
     __gc_st64(ctx +% GPX_PAR, __gc_ld64(st +% S_PAR))
     __gc_st64(ctx +% GPX_HLO, __gc_ld64(st +% S_HEAPLO))
     __gc_st64(ctx +% GPX_HHI, __gc_ld64(st +% S_HEAPHI))
+    let ctl: u64 = __gc_ld64(st +% S_GP_CTL)
+    let conc: u64 = __gc_ld64(ctl +% GPC_CONC)
+    __gc_st64(ctx +% GPX_CONC, conc)
+    if conc != 0 {
+        __gc_st64(ctx +% GPX_IDXP, __gc_ld64(ctl +% GPC_SNAP))
+        __gc_st64(ctx +% GPX_IDXN, __gc_ld64(ctl +% GPC_SNAPN))
+        return
+    }
+    __gc_st64(ctx +% GPX_IDXP, __gc_ld64(st +% S_IDXP))
+    __gc_st64(ctx +% GPX_IDXN, __gc_ld64(st +% S_IDXN))
 }
 
-fn __gcp_idx_chunk(a: u64) -> u64 {
-    let st: u64 = __gc_state() as u64
-    let base: u64 = __gc_ld64(st +% S_IDXP)
-    let n: u64 = __gc_ld64(st +% S_IDXN)
+fn __gcp_idx_pos(base: u64, n: u64, a: u64) -> u64 {
+    var lo: u64 = 0
+    var hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo +% (hi -% lo) / 2
+        if __gc_ld64(base +% mid *% 8) < a {
+            lo = mid +% 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+fn __gcp_idx_chunk(ctx: u64, a: u64) -> u64 {
+    let base: u64 = __gc_ld64(ctx +% GPX_IDXP)
+    let n: u64 = __gc_ld64(ctx +% GPX_IDXN)
     if base == 0 || n == 0 {
         return 0
     }
-    let k: u64 = __gc_idx_pos(a)
+    let k: u64 = __gcp_idx_pos(base, n, a)
     if k < n && __gc_ld64(base +% k *% 8) == a {
         return a
     }
@@ -129,7 +155,7 @@ fn __gcp_block_of(ctx: u64, a: u64) -> u64 {
             return d2 +% ((((a -% d2) *% __gc_ld64(c2 +% 56)) >> 32) *% __gc_ld64(c2 +% 16))
         }
     }
-    let ci: u64 = __gcp_idx_chunk(a)
+    let ci: u64 = __gcp_idx_chunk(ctx, a)
     if ci == 0 {
         return 0
     }
@@ -252,6 +278,14 @@ fn __gcp_trace_slots(st: u64, ctl: u64, ctx: u64, obj: u64) -> bool {
     return false
 }
 
+fn __gcp_blacken(ctx: u64, b: u64, zw: u32, black: u32) {
+    if __gc_ld64(ctx +% GPX_CONC) != 0 {
+        __gcc_state_change(b, M_WITHOUT_MARK, black)
+        return
+    }
+    __gc_st32(b +% 4, (zw & M_WITHOUT_MARK) | black)
+}
+
 fn __gcp_trace(st: u64, ctl: u64, ctx: u64, obj: u64) {
     let b: u64 = obj -% HEADER
     let zw: u32 = __gc_ld32(b +% 4)
@@ -259,11 +293,11 @@ fn __gcp_trace(st: u64, ctl: u64, ctx: u64, obj: u64) {
     let black: u32 = (2 -% par) as u32
     if (zw & F_SLOTS) != 0 {
         if __gcp_trace_slots(st, ctl, ctx, obj) {
-            __gc_st32(b +% 4, (zw & M_WITHOUT_MARK) | black)
+            __gcp_blacken(ctx, b, zw, black)
         }
         return
     }
-    __gc_st32(b +% 4, (zw & M_WITHOUT_MARK) | black)
+    __gcp_blacken(ctx, b, zw, black)
     let tid: u64 = __gc_ld32(b) as u64
     let tab: u64 = __gc_ld64(st +% S_TABLE)
     if tid == 0 || tid > __gc_ld64(tab) {
@@ -491,10 +525,14 @@ fn __gcp_helper_main(tcb: u64) -> i32 {
             }
             __thread_unlock_raw(ctl +% GPC_LOCK)
             if pi != 0 {
-                let ctx: u64 = __gcp_ctx(ctl, pi)
-                __gcp_ctx_init(st, ctx)
-                let n: u64 = __gcp_run(st, ctl, ctx)
-                __gcp_diag_add(ctl, GPC_D_OBJ_HELP, n)
+                if __gc_ld64(ctl +% GPC_JOB) == GCP_JOB_SWEEP {
+                    __gcs_run(ctl)
+                } else {
+                    let ctx: u64 = __gcp_ctx(ctl, pi)
+                    __gcp_ctx_init(st, ctx)
+                    let n: u64 = __gcp_run(st, ctl, ctx)
+                    __gcp_diag_add(ctl, GPC_D_OBJ_HELP, n)
+                }
                 __gcp_diag_add(ctl, GPC_D_JOINED, 1)
                 __atomic_add((ctl +% GPC_LEFT) as *mut u64, 1)
             }
@@ -621,13 +659,61 @@ fn gc_par_diag(i: u64) -> u64 {
     return __gc_ld64(ctl +% GPC_NHELP)
 }
 
+// Deques and helper threads exist.
+fn __gcp_ready(ctl: u64) -> bool {
+    if __gc_ld64(__gcp_ctx(ctl, 0) +% GPX_DEQ) == 0 && !__gcp_prepare(ctl) {
+        return false
+    }
+    let want: u64 = __gc_ld64(ctl +% GPC_WANT)
+    var nh: u64 = __gc_ld64(ctl +% GPC_NHELP)
+    while nh < want {
+        if !__gcp_spawn(ctl, nh +% 1) {
+            __gcp_diag_add(ctl, GPC_D_SPAWNFAIL, 1)
+            break
+        }
+        nh = nh + 1
+        __gc_st64(ctl +% GPC_NHELP, nh)
+    }
+    return nh != 0
+}
+
+fn __gcp_open(ctl: u64, idle: u64, deadline: u64) {
+    __thread_lock_raw(ctl +% GPC_LOCK)
+    __gc_st64(ctl +% GPC_FIN, 0)
+    __gc_st64(ctl +% GPC_STOP, 0)
+    __gc_st64(ctl +% GPC_IDLE, idle)
+    __gc_st64(ctl +% GPC_PARTS, 1)
+    __gc_st64(ctl +% GPC_LEFT, 0)
+    __gc_st64(ctl +% GPC_DEADLINE, deadline)
+    __gc_st64(ctl +% GPC_OPEN, 1)
+    __thread_unlock_raw(ctl +% GPC_LOCK)
+    __atomic_add((ctl +% GPC_GEN) as *mut u64, 1)
+    if __gc_ld64(ctl +% GPC_SLEEP) > 0 {
+        __thread_futex_wake(ctl +% GPC_GEN, 64)
+    }
+}
+
+// No helper joins any more, and every helper that joined has flushed its deque and left.
+fn __gcp_close(ctl: u64) {
+    __thread_lock_raw(ctl +% GPC_LOCK)
+    __gc_st64(ctl +% GPC_OPEN, 0)
+    let parts: u64 = __gc_ld64(ctl +% GPC_PARTS)
+    __thread_unlock_raw(ctl +% GPC_LOCK)
+    var spins: u64 = 0
+    while __gc_ld64(ctl +% GPC_LEFT) < parts -% 1 {
+        spins = spins + 1
+        if spins > 200 {
+            __thread_yield()
+        }
+    }
+}
+
 fn __gcp_burst(st: u64, t0: u64, mode: u64) {
     let ctl: u64 = __gc_ld64(st +% S_GP_CTL)
     if ctl == 0 {
         return
     }
-    let want: u64 = __gc_ld64(ctl +% GPC_WANT)
-    if want == 0 {
+    if __gc_ld64(ctl +% GPC_WANT) == 0 {
         return
     }
     var pmin: u64 = __gc_ld64(ctl +% GPC_MIN)
@@ -637,22 +723,7 @@ fn __gcp_burst(st: u64, t0: u64, mode: u64) {
     if __gc_ld64(st +% S_MLEN) < pmin || __gc_ld64(st +% S_MULTI) != 0 || __gc_ld64(st +% S_IDXBAD) != 0 {
         return
     }
-    if __gc_ld64(__gcp_ctx(ctl, 0) +% GPX_DEQ) == 0 {
-        if !__gcp_prepare(ctl) {
-            return
-        }
-    }
-    var nh: u64 = __gc_ld64(ctl +% GPC_NHELP)
-    while nh < want {
-        if __gcp_spawn(ctl, nh +% 1) {
-            nh = nh + 1
-            __gc_st64(ctl +% GPC_NHELP, nh)
-        } else {
-            __gcp_diag_add(ctl, GPC_D_SPAWNFAIL, 1)
-            break
-        }
-    }
-    if nh == 0 {
+    if !__gcp_ready(ctl) {
         return
     }
     let ctx: u64 = __gcp_ctx(ctl, 0)
@@ -665,31 +736,9 @@ fn __gcp_burst(st: u64, t0: u64, mode: u64) {
     if mode == 0 {
         dl = start +% __gc_ld64(ctl +% GPC_BURST)
     }
-    __thread_lock_raw(ctl +% GPC_LOCK)
-    __gc_st64(ctl +% GPC_FIN, 0)
-    __gc_st64(ctl +% GPC_STOP, 0)
-    __gc_st64(ctl +% GPC_IDLE, 0)
-    __gc_st64(ctl +% GPC_PARTS, 1)
-    __gc_st64(ctl +% GPC_LEFT, 0)
-    __gc_st64(ctl +% GPC_DEADLINE, dl)
-    __gc_st64(ctl +% GPC_OPEN, 1)
-    __thread_unlock_raw(ctl +% GPC_LOCK)
-    __atomic_add((ctl +% GPC_GEN) as *mut u64, 1)
-    if __gc_ld64(ctl +% GPC_SLEEP) > 0 {
-        __thread_futex_wake(ctl +% GPC_GEN, 64)
-    }
+    __gcp_open(ctl, 0, dl)
     let n: u64 = __gcp_run(st, ctl, ctx)
-    __thread_lock_raw(ctl +% GPC_LOCK)
-    __gc_st64(ctl +% GPC_OPEN, 0)
-    let p: u64 = __gc_ld64(ctl +% GPC_PARTS)
-    __thread_unlock_raw(ctl +% GPC_LOCK)
-    var spins: u64 = 0
-    while __gc_ld64(ctl +% GPC_LEFT) < p -% 1 {
-        spins = spins + 1
-        if spins > 200 {
-            __thread_yield()
-        }
-    }
+    __gcp_close(ctl)
     __gcp_diag_add(ctl, GPC_D_BURSTS, 1)
     __gcp_diag_add(ctl, GPC_D_OBJ_MAIN, n)
     if __gc_ld64(ctl +% GPC_STOP) != 0 {

@@ -20,6 +20,8 @@ const CERTUS: &[Module] = &[
     Module { text: include_str!("../../../lib/gc/ext/cards.fi") },
     Module { text: include_str!("../../../lib/gc/ext/genstats.fi") },
     Module { text: include_str!("../../../lib/gc/ext/par.fi") },
+    Module { text: include_str!("../../../lib/gc/ext/conc.fi") },
+    Module { text: include_str!("../../../lib/gc/ext/sweep.fi") },
 ];
 
 static PROFILE: AtomicU8 = AtomicU8::new(0);
