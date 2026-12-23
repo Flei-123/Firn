@@ -31,68 +31,70 @@ fn has_magic(src: u64, n: usize) -> bool {
     if n < 8 {
         return false
     }
-    return rt.mem_eq(src, "LZ4Block".p as u64, 8)
+    unsafe { return rt.mem_eq(src, "LZ4Block".p as u64, 8) }
 }
 
 fn lz4s_decompress(src: u64, n: usize, max: usize, out: *mut rt.Buf) -> CompressError!usize {
-    let start: usize = (*out).len
-    var at: usize = 0
-    var total: usize = 0
-    while at < n {
-        if n - at < 21 || !has_magic(src + at as u64, n - at) {
-            (*out).len = start
-            return CompressError::Format
-        }
-        let token: u8 = rt.ld8(src, at + 8)
-        let method: u8 = token & 240 as u8
-        let clen: usize = ld32le(src, at + 9) as usize
-        let olen: usize = ld32le(src, at + 13) as usize
-        let check: u32 = ld32le(src, at + 17)
-        at = at + 21
-        if olen == 0 && clen == 0 {
-            return total
-        }
-        if clen > n - at || olen > LZ4S_MAX_BLOCK || total + olen > max {
-            (*out).len = start
-            return CompressError::TooLarge
-        }
-        let before: usize = (*out).len
-        if method == 16 as u8 {
-            if clen != olen {
+    unsafe {
+        let start: usize = (*out).len
+        var at: usize = 0
+        var total: usize = 0
+        while at < n {
+            if n - at < 21 || !has_magic(src + at as u64, n - at) {
                 (*out).len = start
-                return CompressError::Data
+                return CompressError::Format
             }
-            rt.buf_push_bytes(out, src + at as u64, olen)
-        } else if method == 32 as u8 {
-            let got: usize = lz4.lz4_block_decompress(src + at as u64, clen, olen, out) catch 99999999999
-            if got != olen {
+            let token: u8 = rt.ld8(src, at + 8)
+            let method: u8 = token & 240 as u8
+            let clen: usize = ld32le(src, at + 9) as usize
+            let olen: usize = ld32le(src, at + 13) as usize
+            let check: u32 = ld32le(src, at + 17)
+            at = at + 21
+            if olen == 0 && clen == 0 {
+                return total
+            }
+            if clen > n - at || olen > LZ4S_MAX_BLOCK || total + olen > max {
                 (*out).len = start
-                return CompressError::Data
+                return CompressError::TooLarge
             }
-        } else {
-            (*out).len = start
-            return CompressError::Format
+            let before: usize = (*out).len
+            if method == 16 as u8 {
+                if clen != olen {
+                    (*out).len = start
+                    return CompressError::Data
+                }
+                rt.buf_push_bytes(out, src + at as u64, olen)
+            } else if method == 32 as u8 {
+                let got: usize = lz4.lz4_block_decompress(src + at as u64, clen, olen, out) catch 99999999999
+                if got != olen {
+                    (*out).len = start
+                    return CompressError::Data
+                }
+            } else {
+                (*out).len = start
+                return CompressError::Format
+            }
+            if (common.xxh32((*out).ptr + before as u64, olen, SEED) & CHECK_MASK) != check {
+                (*out).len = start
+                return CompressError::Checksum
+            }
+            at = at + clen
+            total = total + olen
         }
-        if (common.xxh32((*out).ptr + before as u64, olen, SEED) & CHECK_MASK) != check {
-            (*out).len = start
-            return CompressError::Checksum
-        }
-        at = at + clen
-        total = total + olen
+        return total
     }
-    return total
 }
 
 fn put_block(out: *mut rt.Buf, p: u64, n: usize, packed: *mut rt.Buf) {
     rt.buf_clear(packed)
     let m: usize = lz4.lz4_block_compress(p, n, packed)
-    rt.buf_push_bytes(out, "LZ4Block".p as u64, 8)
+    unsafe { rt.buf_push_bytes(out, "LZ4Block".p as u64, 8) }
     if m < n {
         rt.buf_push(out, (32 as u8) | LEVEL_NIBBLE)
         push32le(out, m as u32)
         push32le(out, n as u32)
         push32le(out, common.xxh32(p, n, SEED) & CHECK_MASK)
-        rt.buf_push_bytes(out, (*packed).ptr, m)
+        unsafe { rt.buf_push_bytes(out, (*packed).ptr, m) }
     } else {
         rt.buf_push(out, (16 as u8) | LEVEL_NIBBLE)
         push32le(out, n as u32)
@@ -103,22 +105,24 @@ fn put_block(out: *mut rt.Buf, p: u64, n: usize, packed: *mut rt.Buf) {
 }
 
 fn lz4s_compress(src: u64, n: usize, out: *mut rt.Buf) -> usize {
-    let start: usize = (*out).len
-    var packed: rt.Buf = rt.buf_new()
-    var at: usize = 0
-    while at < n {
-        var k: usize = n - at
-        if k > BLOCK_SIZE {
-            k = BLOCK_SIZE
+    unsafe {
+        let start: usize = (*out).len
+        var packed: rt.Buf = rt.buf_new()
+        var at: usize = 0
+        while at < n {
+            var k: usize = n - at
+            if k > BLOCK_SIZE {
+                k = BLOCK_SIZE
+            }
+            put_block(out, src + at as u64, k, &packed)
+            at = at + k
         }
-        put_block(out, src + at as u64, k, &packed)
-        at = at + k
+        rt.buf_push_bytes(out, "LZ4Block".p as u64, 8)
+        rt.buf_push(out, (16 as u8) | LEVEL_NIBBLE)
+        push32le(out, 0 as u32)
+        push32le(out, 0 as u32)
+        push32le(out, 0 as u32)
+        rt.buf_free(&packed)
+        return (*out).len - start
     }
-    rt.buf_push_bytes(out, "LZ4Block".p as u64, 8)
-    rt.buf_push(out, (16 as u8) | LEVEL_NIBBLE)
-    push32le(out, 0 as u32)
-    push32le(out, 0 as u32)
-    push32le(out, 0 as u32)
-    rt.buf_free(&packed)
-    return (*out).len - start
 }
