@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/asyncgen.fi -- the state machine of one `async fn` as Firn
+// source text (twin of compiler/src/asyncfn/gen.rs). User types appear as
+// `__aft<node>`: the parser binds each as an alias of that type node, so no
+// type ever has to be printed. User code comes in through `__splice`, `__x`
+// and `__bv`.
+
+import rt
+import vec
+import ast
+import intern
+import asyncgraph
+
+export { Gen, gen_new, gen_free, source }
+
+struct Gen {
+    g: u64, // *mut asyncgraph.Graph
+    name: u32, // the function
+    poff: u32, plen: u32, // its parameters
+    framed: u64, // *mut Vec[u32], one flag per local
+    fields: u64, // *mut Vec[u32], the locals that are frame fields
+    out: rt.Buf,
+    types: Vec[u32], // type nodes named in `out`
+    jumps: Vec[u32], // where the block of each jump begins in `out`
+}
+
+fn gen_new(g: *mut asyncgraph.Graph, name: u32, poff: u32, plen: u32, framed: *mut Vec[u32]) -> Gen {
+    return Gen { g: g as u64, name: name, poff: poff, plen: plen, framed: framed as u64, fields: 0,
+        out: rt.buf_new(), types: vec_new[u32](), jumps: vec_new[u32]() }
+}
+
+fn gen_free(m: *mut Gen) {
+    rt.buf_free(&(*m).out)
+    vec_free[u32](&(*m).types)
+    vec_free[u32](&(*m).jumps)
+}
+
+fn gr(m: *mut Gen) -> *mut asyncgraph.Graph { return (*m).g as *mut asyncgraph.Graph }
+fn tree(m: *mut Gen) -> *mut ast.Tree { return (*gr(m)).b as *mut ast.Tree }
+
+fn w(m: *mut Gen, text: str) {
+    rt.buf_push_bytes(&(*m).out, text.p as u64, text.n)
+}
+
+fn num(m: *mut Gen, n: u64) {
+    rt.buf_push_dec_u64(&(*m).out, n)
+}
+
+fn id(m: *mut Gen, nr: u32) {
+    let it: *mut intern.Interner = (*gr(m)).it as *mut intern.Interner
+    rt.buf_push_bytes(&(*m).out, intern.intern_ptr(it, nr), intern.intern_length(it, nr))
+}
+
+fn ty(m: *mut Gen, t: u32) {
+    w(m, "__aft")
+    num(m, t as u64)
+    vec_push[u32](&(*m).types, t)
+}
+
+// `__af_<name>_<tail>`
+fn af(m: *mut Gen, tail: str) {
+    w(m, "__af_")
+    id(m, (*m).name)
+    w(m, tail)
+}
+
+fn field(m: *mut Gen, nr: u32) {
+    w(m, "(*__fr).")
+    id(m, nr)
+}
+
+fn slot(m: *mut Gen, j: u32) {
+    w(m, "(*__fr).__s")
+    num(m, j as u64)
+}
+
+fn frame_struct(m: *mut Gen) {
+    let g: *mut asyncgraph.Graph = gr(m)
+    w(m, "struct ")
+    af(m, "_fr")
+    w(m, " {\n__state: i32,\n__moved: bool,\n__fut: *mut Fut[")
+    ty(m, (*g).ret)
+    w(m, "],\n__slot: ")
+    ty(m, (*g).ret)
+    w(m, ",\n")
+    var j: usize = 0
+    while j < vec_len[u32](&(*g).slot_ty) {
+        w(m, "__s")
+        num(m, j as u64)
+        w(m, ": *mut Fut[")
+        ty(m, vec_at[u32](&(*g).slot_ty, j))
+        w(m, "],\n")
+        j = j + 1
+    }
+    let fields: *mut Vec[u32] = (*m).fields as *mut Vec[u32]
+    var i: usize = 0
+    while i < vec_len[u32](fields) {
+        let l: usize = vec_at[u32](fields, i) as usize
+        id(m, vec_at[u32](&(*g).l_name, l))
+        w(m, ": ")
+        ty(m, vec_at[u32](&(*g).l_ty, l))
+        w(m, ",\n")
+        i = i + 1
+    }
+    w(m, "}\n")
+}
+
+// The entry is not a function of its own: the async fn keeps its slot and
+// takes this result type and block.
+fn entry_type(m: *mut Gen) {
+    w(m, "*mut Fut[")
+    ty(m, (*gr(m)).ret)
+    w(m, "]\n")
+}
+
+fn entry_body(m: *mut Gen) {
+    let b: *mut ast.Tree = tree(m)
+    w(m, "{\nlet __fr: *mut ")
+    af(m, "_fr")
+    w(m, " = fut_frame_new[")
+    af(m, "_fr")
+    w(m, "]()\nlet __f: *mut Fut[")
+    ty(m, (*gr(m)).ret)
+    w(m, "] = fut_new[")
+    ty(m, (*gr(m)).ret)
+    w(m, "]()\n(*__fr).__fut = __f\n")
+    var i: u32 = 0
+    while i < (*m).plen {
+        let p: u32 = ast.param_name(b, (*m).poff + i)
+        field(m, p)
+        w(m, " = ")
+        id(m, p)
+        w(m, "\n")
+        i = i + 1
+    }
+    af(m, "_run")
+    w(m, "(__fr as u64)\nreturn __f\n}\n")
+}
+
+// waits for the future a state is about to consume
+fn wait_for(m: *mut Gen, k: usize) {
+    let g: *mut asyncgraph.Graph = gr(m)
+    if vec_at[u32](&(*g).st_take, k) == asyncgraph.TAKE_NONE {
+        return
+    }
+    let j: u32 = vec_at[u32](&(*g).st_slot, k)
+    let t: u32 = vec_at[u32](&(*g).slot_ty, j as usize)
+    w(m, "if !fut_ready[")
+    ty(m, t)
+    w(m, "](")
+    slot(m, j)
+    w(m, ") {\nfut_wait[")
+    ty(m, t)
+    w(m, "](")
+    slot(m, j)
+    w(m, ", ")
+    af(m, "_run")
+    w(m, ", ud)\nreturn\n}\n")
+}
+
+fn step(m: *mut Gen, k: usize) {
+    w(m, "if __st == ")
+    num(m, k as u64)
+    w(m, " {\n")
+    wait_for(m, k)
+    w(m, "let __r: ")
+    ty(m, (*gr(m)).ret)
+    w(m, " = ")
+    af(m, "_s")
+    num(m, k as u64)
+    w(m, "(__fr)\nif !(*__fr).__moved {\nlet __f: *mut Fut[")
+    ty(m, (*gr(m)).ret)
+    w(m, "] = (*__fr).__fut\nfut_frame_free[")
+    af(m, "_fr")
+    w(m, "](__fr)\nfut_set[")
+    ty(m, (*gr(m)).ret)
+    w(m, "](__f, __r)\nreturn\n}\ncontinue\n}\n")
+}
+
+fn driver(m: *mut Gen) {
+    w(m, "fn ")
+    af(m, "_run")
+    w(m, "(ud: u64) {\nlet __fr: *mut ")
+    af(m, "_fr")
+    w(m, " = ud as *mut ")
+    af(m, "_fr")
+    w(m, "\nwhile true {\nlet __st: i32 = (*__fr).__state\n(*__fr).__moved = false\n")
+    var k: usize = 0
+    while k < vec_len[u32](&(*gr(m)).st_term) {
+        step(m, k)
+        k = k + 1
+    }
+    w(m, "}\n}\n")
+}
+
+fn framed(m: *mut Gen, l: u32) -> bool {
+    return vec_at[u32]((*m).framed as *mut Vec[u32], l as usize) == 1
+}
+
+// frame <- local, for the framed locals among `pool[off..off+n]`
+fn store_range(m: *mut Gen, off: u32, n: u32) {
+    var i: u32 = 0
+    while i < n {
+        let l: u32 = vec_at[u32](&(*gr(m)).pool, (off + i) as usize)
+        if framed(m, l) {
+            let name: u32 = vec_at[u32](&(*gr(m)).l_name, l as usize)
+            field(m, name)
+            w(m, " = ")
+            id(m, name)
+            w(m, "\n")
+        }
+        i = i + 1
+    }
+}
+
+// everything in scope at the end of state `k`
+fn store(m: *mut Gen, k: usize) {
+    let g: *mut asyncgraph.Graph = gr(m)
+    store_range(m, vec_at[u32](&(*g).st_vis_off, k), vec_at[u32](&(*g).st_vis_len, k))
+    var i: usize = 0
+    while i < vec_len[u32](&(*g).decl_state) {
+        let l: u32 = vec_at[u32](&(*g).decl_local, i)
+        if vec_at[u32](&(*g).decl_state, i) as usize == k && framed(m, l) {
+            let name: u32 = vec_at[u32](&(*g).l_name, l as usize)
+            field(m, name)
+            w(m, " = ")
+            id(m, name)
+            w(m, "\n")
+        }
+        i = i + 1
+    }
+}
+
+fn switch_to(m: *mut Gen, target: u32) {
+    w(m, "(*__fr).__state = ")
+    num(m, target as u64)
+    w(m, "\n(*__fr).__moved = true\nreturn (*__fr).__slot\n")
+}
+
+fn reload(m: *mut Gen, k: usize) {
+    let g: *mut asyncgraph.Graph = gr(m)
+    let off: u32 = vec_at[u32](&(*g).st_vis_off, k)
+    var i: u32 = 0
+    while i < vec_at[u32](&(*g).st_vis_len, k) {
+        let l: u32 = vec_at[u32](&(*g).pool, (off + i) as usize)
+        if framed(m, l) {
+            let name: u32 = vec_at[u32](&(*g).l_name, l as usize)
+            if vec_at[u32](&(*g).l_mut, l as usize) == 1 {
+                w(m, "var ")
+            } else {
+                w(m, "let ")
+            }
+            id(m, name)
+            w(m, ": ")
+            ty(m, vec_at[u32](&(*g).l_ty, l as usize))
+            w(m, " = ")
+            field(m, name)
+            w(m, "\n")
+        }
+        i = i + 1
+    }
+}
+
+fn taken(m: *mut Gen, j: u32) {
+    w(m, "fut_take[")
+    ty(m, vec_at[u32](&(*gr(m)).slot_ty, j as usize))
+    w(m, "](")
+    slot(m, j)
+    w(m, ")\n")
+}
+
+fn take_value(m: *mut Gen, k: usize) {
+    let g: *mut asyncgraph.Graph = gr(m)
+    let kind: u32 = vec_at[u32](&(*g).st_take, k)
+    if kind == asyncgraph.TAKE_NONE {
+        return
+    }
+    let j: u32 = vec_at[u32](&(*g).st_slot, k)
+    let t: u32 = vec_at[u32](&(*g).slot_ty, j as usize)
+    if kind == asyncgraph.TAKE_DISCARD {
+        w(m, "fut_discard[")
+        ty(m, t)
+        w(m, "](")
+        slot(m, j)
+        w(m, ")\n")
+        return
+    }
+    if kind == asyncgraph.TAKE_RETURN {
+        w(m, "return ")
+        taken(m, j)
+        return
+    }
+    if kind == asyncgraph.TAKE_LET {
+        if vec_at[u32](&(*g).st_take_mut, k) == 1 {
+            w(m, "var ")
+        } else {
+            w(m, "let ")
+        }
+        id(m, vec_at[u32](&(*g).st_take_x, k))
+    } else {
+        w(m, "let __bv")
+    }
+    w(m, ": ")
+    ty(m, t)
+    w(m, " = ")
+    taken(m, j)
+    if kind == asyncgraph.TAKE_ASSIGN {
+        w(m, "__splice_b")
+        num(m, k as u64)
+        w(m, "()\n")
+    }
+}
+
+fn leave(m: *mut Gen, k: usize, target: u32) {
+    store(m, k)
+    switch_to(m, target)
+}
+
+fn terminator(m: *mut Gen, k: usize) {
+    let g: *mut asyncgraph.Graph = gr(m)
+    let term: u32 = vec_at[u32](&(*g).st_term, k)
+    let t1: u32 = vec_at[u32](&(*g).st_t1, k)
+    if term == asyncgraph.TM_GOTO {
+        leave(m, k, t1)
+    } else if term == asyncgraph.TM_AWAIT {
+        store(m, k)
+        // the future goes into the slot the next state consumes
+        slot(m, vec_at[u32](&(*g).st_slot, t1 as usize))
+        w(m, " = __x")
+        num(m, k as u64)
+        w(m, "\n")
+        switch_to(m, t1)
+    } else if term == asyncgraph.TM_BRANCH {
+        w(m, "let __cond: bool = __x")
+        num(m, k as u64)
+        w(m, "\nif __cond {\n")
+        leave(m, k, t1)
+        w(m, "}\n")
+        leave(m, k, vec_at[u32](&(*g).st_t2, k))
+    }
+}
+
+// 1 for every state control can reach from the first one
+fn reachable(m: *mut Gen, seen: *mut Vec[u32]) {
+    let g: *mut asyncgraph.Graph = gr(m)
+    var todo: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&todo)
+    var i: usize = 0
+    while i < vec_len[u32](&(*g).st_term) {
+        vec_push[u32](seen, 0)
+        i = i + 1
+    }
+    vec_push[u32](&todo, 0)
+    while vec_len[u32](&todo) > 0 {
+        let k: u32 = vec_pop[u32](&todo)
+        if vec_at[u32](seen, k as usize) == 0 {
+            vec_set[u32](seen, k as usize, 1)
+            successors(g, k as usize, &todo)
+        }
+    }
+}
+
+fn successors(g: *mut asyncgraph.Graph, k: usize, todo: *mut Vec[u32]) {
+    let term: u32 = vec_at[u32](&(*g).st_term, k)
+    if term != asyncgraph.TM_END {
+        vec_push[u32](todo, vec_at[u32](&(*g).st_t1, k))
+    }
+    if term == asyncgraph.TM_BRANCH {
+        vec_push[u32](todo, vec_at[u32](&(*g).st_t2, k))
+    }
+    var j: usize = 0
+    while j < vec_len[u32](&(*g).j_state) {
+        if vec_at[u32](&(*g).j_state, j) as usize == k {
+            vec_push[u32](todo, vec_at[u32](&(*g).j_target, j))
+        }
+        j = j + 1
+    }
+}
+
+fn state_fn(m: *mut Gen, k: usize, live: bool) {
+    w(m, "fn ")
+    af(m, "_s")
+    num(m, k as u64)
+    w(m, "(__fr: *mut ")
+    af(m, "_fr")
+    w(m, ") -> ")
+    ty(m, (*gr(m)).ret)
+    w(m, " {\n")
+    reload(m, k)
+    take_value(m, k)
+    w(m, "__splice_")
+    num(m, k as u64)
+    w(m, "()\n")
+    terminator(m, k)
+    if !live {
+        w(m, "return (*__fr).__slot\n")
+    }
+    w(m, "}\n")
+}
+
+// The items of the machine, then one block per nested jump (`jumps` says
+// where each begins).
+fn source(m: *mut Gen, fields: *mut Vec[u32]) {
+    (*m).fields = fields as u64
+    entry_type(m)
+    entry_body(m)
+    frame_struct(m)
+    driver(m)
+    var live: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&live)
+    reachable(m, &live)
+    var k: usize = 0
+    while k < vec_len[u32](&live) {
+        state_fn(m, k, vec_at[u32](&live, k) == 1)
+        k = k + 1
+    }
+    let g: *mut asyncgraph.Graph = gr(m)
+    var j: usize = 0
+    while j < vec_len[u32](&(*g).j_state) {
+        vec_push[u32](&(*m).jumps, rt.buf_len(&(*m).out) as u32)
+        w(m, "{\n")
+        store_range(m, vec_at[u32](&(*g).j_off, j), vec_at[u32](&(*g).j_len, j))
+        switch_to(m, vec_at[u32](&(*g).j_target, j))
+        w(m, "}\n")
+        j = j + 1
+    }
+}

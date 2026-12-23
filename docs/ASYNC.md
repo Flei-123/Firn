@@ -236,23 +236,28 @@ let r: i32 = fut.block_on[i32](&l, total(&l))
 * `Fut[T]`: `done`, value, ONE waiter. `fut_new/fut_set/fut_ready/fut_wait/fut_take`, `sleep_ms(l, ms)`,
   `block_on[T](l, f)` (runs `loop.run_once` until done), `block_on_unit`. `fut_take` / `.await` consume the future.
   Futures start eagerly, so `let a = f(); let b = g(); a.await; b.await` is the join.
-* Lowering (firnc0, `compiler/src/asyncfn.rs`, at the end of module parsing, before mono/sema; no backend change):
-  the body is cut at the top-level `.await` statements into segments; each segment becomes `fn __af_NAME_sK(fr) -> T`,
-  the frame is a tracked heap struct (`std.gcobj`, scanned by the collector) holding the parameters, the awaited
-  futures and every local that a LATER segment mentions; the driver `__af_NAME_run(ud)` runs the current segment and
-  either completes the future or registers itself as the waiter of the awaited one. Locals are reloaded from the
-  frame at the start of a segment and stored at its end (no renaming of user code; user statements keep their spans).
-* Allowed await positions (top level of the async body): `let|var x[: T] = e.await`, `x = e.await`, `e.await`,
-  `return e.await`. The result type comes from the annotation, or from `e` when it is a call of an `async fn` /
+* Lowering (both compilers: `compiler/src/asyncfn/` and `lib/firnc1/async*.fi`, at the end of module parsing,
+  before mono/sema; no backend change): the body is cut into states at every `.await`, at `break`/`continue` and
+  where control flow containing an `.await` forks or joins; each state is a function `__af_NAME_sK(fr) -> T`. The
+  frame is a tracked heap struct (`std.gcobj`, scanned by the collector) holding the parameters, the awaited
+  futures and every local that another state names; the driver `__af_NAME_run(ud)` runs states until the body
+  returns or an awaited future is unfinished, and then registers itself as its waiter. Locals are reloaded from
+  the frame at the start of a state and stored before it is left (user statements keep their spans).
+* Allowed await positions: `let|var x[: T] = e.await`, `x = e.await`, `e.await`, `return e.await`, at any depth
+  of `if` / `while` / `for` / blocks of the async body (r1619, 23.12.2026), including `while` conditions and
+  `break` / `continue`. The result type comes from the annotation, or from `e` when it is a call of an `async fn` /
   `-> *mut Fut[T]` function of the same module, or a variable declared `*mut Fut[T]`; otherwise error with help.
-  A local used after an `.await` needs a type (`let x: T`).
-* Errors: `.await` outside an `async fn`; `.await` inside `if`/`while`/`for`/a sub-expression ("not supported in
-  this position"); async fn without result type, with `&`/`inout`/default parameters.
-* Sub-expressions (20.11.2026): an `.await` inside a call argument, operator operand, struct/array element, cast, index, the condition of a top-level `if` or nested in another `.await` is hoisted into a temporary `let __awN = e.await` before the statement (`compiler/src/asyncfn_hoist.rs`); all awaits of one statement run first, in source order, BEFORE its other operands. Not hoisted: the right side of `&&` / `||`, `if` expression branches, lambdas.
-* HONEST limits: no `.await` inside the BODY of `if`/`while`/`for` yet (r1592, control-flow state machine open); no `defer`/`?` across an await; pointers to
-  locals must not live across an await; one waiter per future (no `select`/`race`/`join_all` yet); a future that is
-  never awaited or taken leaks its cell; passing `&local` into an async fn trips the escape check on purpose
-  (the frame outlives the caller: `#[allow_escape]` on the caller); firnc1 does not know `async` (parse error,
-  roadmap); the HTTP/WebSocket clients have no `Fut` adapters yet; generic and `impl` async fns are not done.
+  A local used after an `.await` needs a type (`let x: T`). A split `for` needs a typed bound
+  (`0 as usize..n`, a typed local, or two integer literals).
+* Errors: `.await` outside an `async fn`; `.await` in `defer`, the right side of `&&` / `||` or another position
+  that cannot be split ("not supported in this position"); async fn without result type, with `&`/`inout`/default
+  parameters.
+* Sub-expressions (20.11.2026): an `.await` inside a call argument, operator operand, struct/array element, cast, index, the condition of an `if` / `while`, a `for` bound or nested in another `.await` is hoisted into a temporary `let __awN = e.await` before the statement (`asyncfn/hoist.rs`, `asynchoist.fi`); all awaits of one statement run first, in source order, BEFORE its other operands. Not hoisted: the right side of `&&` / `||`, `if` expression branches, lambdas.
+* HONEST limits: no `defer`/`?` across an await (a `defer` in an async body runs at the end of the state it is
+  in, not of the function); pointers to locals must not live across an await; one waiter per future (no
+  `select`/`race`/`join_all` yet); a future that is never awaited or taken leaks its cell; passing `&local` into
+  an async fn trips the escape check on purpose (the frame outlives the caller: `#[allow_escape]` on the caller);
+  the HTTP/WebSocket clients have no `Fut` adapters yet; generic and `impl` async fns are not done.
 * Tests: `tests/6770_async_basic.fi` (parallel timers, three await forms), `tests/6773_async_locals.fi`
-  (locals, `var`, assign form, discard form, early return, no-await async fn), `tests/neg/async_await_{outside,nested,untyped}.fi`.
+  (locals, `var`, assign form, discard form, early return, no-await async fn), `tests/6798_async_subexpr.fi`,
+  `tests/7190_async_control_flow.fi`, `tests/neg/async_await_{outside,position,untyped}.fi`.
