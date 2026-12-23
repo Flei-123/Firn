@@ -28,21 +28,6 @@ main (bae77570d + this branch). Design reasoning is in `docs/ROUND58.md`; this p
 * Alternative that needs nothing at all: plain `fn(ctx: *mut Ctx, ..)` plus an explicit context record
   (what `ud: u64` already is) -- fastest, zero allocation, but the caller keeps `ctx` alive.
 
-## Addendum 18.10.2026: lambda sugar and stack closures (design, not built)
-Checked on main: closures with capture exist (`gc fn(..) {..}`, tests 871-875, `src fnval.rs`, twin in firnc1); the
-older note "Firn has no closures" is wrong. What is missing is the cheap, non-escaping form:
-* Syntax: `|x, y| expr` / `|x| { .. }` as sugar for `fn(x: T, y: U) -> R { return expr }`; parameter types and
-  result come from the expected `fn(..)` type (only allowed where one is known: argument of a fn-typed parameter,
-  `let f: fn(..) = ..`). `|` is also `catch | e |` and bit-or, so the parser may only try it at expression START and
-  only when the expected type is a fn type.
-* Lowering: identical to `fn(..) {..}` (code fn with the record as LAST parameter, captured by value).
-* Non-escaping form `local fn(..) {..}` / lambda passed down: record is an `alloca` of 8+8n bytes in the caller frame
-  (no GC, no `try`, type plain `fn(..)`). Safety: reuse `escape.rs` (the rule that refuses a pointer to a local
-  leaving the function): the closure value counts as `&local`; storing it in a struct/static/returning it is an error
-  unless `#[allow_escape]`. Callee must not keep it (same contract as `ud: *mut Ctx` callbacks today).
-* Cost: sema (expected-type lookup), lower (alloca instead of `gc_alloc`), escape.rs, both compilers + parser_compare
-  / sema_compare / fir_compare cases. Roadmap items r-lambda / r-localfn.
-
 ## Lambda sugar (r715, built 18.10.2026)
 ```
 sort_stable_by[Row](&rows, |a, b| (*a).amount < (*b).amount)   // expression body = `return expr`
@@ -58,7 +43,7 @@ let c: fn(i32) -> i32 = try gc |x| x + n                       // capturing form
   `fn(..) -> R` type: parameter of a plain call or method call (all candidates must agree), `let x: T`, `return`
   (fn result type), struct literal field. `E!fn(..)` (the `gc` form) is looked through. Without a usable expected
   type: error "cannot infer the types of this lambda here". Afterwards the lambda is exactly `fn(x: T) -> R { .. }`
-  -- same lowering as before, capture by value, no stack closures yet.
+  -- same lowering as before.
 * firnc1 (`lib/firnc1/lamsugar.fi` + `lambda_sugar` in parser.fi) mirrors: arguments of plain calls (also behind `try`)
   and `let`/`var` with a declared type, `return` (the parser stores the result type in the `S_RET` statement) and
   struct literal fields, and (r732) method-call arguments (all methods of that name and arity must agree on the `fn` type).
@@ -66,7 +51,6 @@ let c: fn(i32) -> i32 = try gc |x| x + n                       // capturing form
   of the function table; every instance gets its own copy (`copy_lambda` in mono.fi, fresh `__closure#N`).
   `-> AllocError!T` on a generic fn is a separate firnc1 gap (not closure related).
 * firnfmt: `|x, y|` stays tight (`lambda_open`/`lambda_close` in tools/fmt/fmt.fi); binary `a | b` is unchanged.
-* Stack/non-escaping closures (`local fn`) are still only a design (section above).
 
 ## `?` on Option (r725)
 `let x = f()?` / `a = f()? + g()?` / `return h(f()?)` / `if f()? > 0 {..}`: `f()` runs into a hidden `let __q#L_C`
@@ -138,7 +122,7 @@ fn make_adder(n: i32) -> fn(i32) -> i32 { return |x: i32| x + n }
 * Type: plain `fn(A) -> R`, one word, usable in `let`, parameters, results, struct fields and `Vec[fn(..)]`.
 * Where the record lies and what a capture is: next section. `gc |..| ..` / `gc fn` keep the `AllocError!fn(..)` form.
 * Result type from the body: `|x: i32| x * k`, `|x: i32| { return x * 2 }`, `|x: i32| { }` (void). Untyped parameters still need an expected `fn(..)` type.
-* firnc0 `fnval.rs` (`check_lambda`, `lower_closure_value`), `lambda.rs` (`infer_from_body`), `gc.rs` (`source_has_lambda`); firnc1 `sema.fi` (`lambda_check`) and `lower.fi` (`closure_value`). Result inference in firnc1: `lamsugar.fi` `infer_open_lambda` (after `let`/`var` without a type, same `val_ty` as the comprehension) and `lambody.fi`. Method-call lambdas (`v.map(|x| ..)`) and `std.vecmethods` are firnc0 only (tests marked `// firnc1_skip`).
+* firnc0 `fnval.rs` (`check_lambda`, `lower_closure_value`), `lambda.rs` (`infer_from_body`), `gc.rs` (`source_has_lambda`); firnc1 `sema.fi` (`lambda_check`) and `lower.fi` (`closure_value`). Result inference in firnc1: `lamsugar.fi` `infer_open_lambda` (after `let`/`var` without a type, same `val_ty` as the comprehension) and `lambody.fi`.
 
 ## Where the record lies (r673, r1743-r1745, 23.12.2026)
 SPEC 14.1.closure has the rules. In short: a closure that stays in its function has its record in the frame, copies what it
@@ -150,7 +134,8 @@ reads and borrows what it changes; a closure that may leave has a GC record with
 * Measured (callgrind, release-fast, 1 M `i64`, over the program without the loop): `v.map(|x| x * k)` 17.8 M instructions (before 32.8 M), the
   loop by hand 15.8 M; `filter` 17.0 M / 17.0 M; `count` 6.0 M / 6.0 M. Size of the `map` program 11.7 KB (before 64.3 KB).
 * Open: `let f = |..| ..` that changes `x` does not forbid `g(&x, f)`; only a literal in the argument list is checked.
-* firnc0 only so far (r1741).
+* firnc1: `closescape.fi` and `capture.fi`, `sema.fi` (`lambda_check`), `lower.fi` (`closure_value`). Not mirrored: `closure_spec.rs`
+  and `prune::gc_is_idle` (optimisations, no difference in behaviour).
 
 ## Collection methods on Vec (c1)
 `lib/std/vecmethods.fi`, loaded without import by a call that passes a lambda (`.map(|`, `.filter(|`, ...) or `.sum(`:
@@ -170,4 +155,4 @@ A method may have its own type parameters: `fn map[U](*self, f: fn(T) -> U) -> V
   records the type of the result expression (`fnval::log_results_begin`). Programs without such a call never pay for it.
 * A bare generic call uses the same solver: `apply(4, |x| x as f64)` for `fn apply[T, U](x: T, f: fn(T) -> U) -> U`.
 * Not supported: type arguments at the call (`v.map[f64](..)`; write `|x| -> f64 ..`), generic methods in `impl Iface for T` and in interfaces.
-* firnc0 only so far (r1741).
+* firnc1: `genmethod.fi` (the solver), `lamwalk.fi` (expected types), `lamvalue.fi` (types before the check), `lazyinst.fi` (unused instances).

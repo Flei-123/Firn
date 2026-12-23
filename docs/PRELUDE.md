@@ -26,7 +26,7 @@ like the type name `Option`). Your own name wins: a file that declares `Option`,
 `Some`/`None` is left alone, and `Opt::Some(x)` is never touched. The type argument is inferred from the arguments or from the
 expected type (`let o: Option[i32] = None`, `return None`, an argument of a typed parameter); `let o = None` is an error.
 Methods: `o.is_some()`, `o.is_none()`, `o.unwrap()` (an empty Option prints `called unwrap on an empty Option` and exits
-with 101), `o.unwrap_or(d)`, `o.or(b)`. firnc0 only; firnc1 knows the methods but not `Some`/`None`.
+with 101), `o.unwrap_or(d)`, `o.or(b)`.
 
 ## Every std module
 

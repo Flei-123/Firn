@@ -2832,8 +2832,8 @@ are traced, and out of memory panics; without a GC heap it is an error. A closur
 record of its code address and allocates nothing. The result type of `|x: T| e` is the type of `e` when every parameter is typed and no `fn(..)` type
 is expected. The collector is set up only in a program that reaches it (x86-64 executables). `std.vecmethods` adds `map`,
 `fold`, `filter`, `each`, `for_each`, `any`, `all`, `count`, `find`, `sum`, `sort_by` to `Vec[T]` (callbacks take the element by
-value; see `docs/CLOSURES.md`). Both compilers: closures with captures and the result inference; the receiver-typed
-method lambdas, `std.vecmethods`, the table above beyond one-word copies and the frame records are firnc0 only for now.
+value; see `docs/CLOSURES.md`). All of this holds in both compilers; only the direct calls of known closures
+(`closure_spec.rs`) and the skipped collector setup are optimisations of firnc0.
 
 ## 15. Open questions
 
