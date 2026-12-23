@@ -78,8 +78,9 @@ pub(crate) struct Plan {
 
 pub(crate) fn elem_bits(ty: FTy) -> Option<u32> {
     match ty {
-        FTy::I64 | FTy::U64 => Some(64),
-        FTy::I32 | FTy::U32 => Some(32),
+        FTy::I64 | FTy::U64 | FTy::F64 => Some(64),
+        FTy::I32 | FTy::U32 | FTy::F32 => Some(32),
+        FTy::I8 | FTy::U8 => Some(8),
         _ => None,
     }
 }
@@ -96,8 +97,10 @@ fn ty_bounds(ty: FTy) -> (i128, i128) {
     }
 }
 
-pub(crate) fn acc_op(op: BinOp) -> bool {
+/// A sum of floats depends on its order, and bytes are never summed up in a byte.
+fn reducible(op: BinOp, ty: FTy) -> bool {
     matches!(op, BinOp::Add | BinOp::Xor | BinOp::Or | BinOp::And)
+        && matches!(ty, FTy::I64 | FTy::U64 | FTy::I32 | FTy::U32)
 }
 
 pub fn run(f: &mut Func) -> usize {
@@ -309,10 +312,9 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
         if cls.contains_key(&phi) {
             continue;
         }
-        elem_bits(ty)?;
         let (pos, ii) = *defs.get(&back)?;
         let op = match &f.blocks[ch.blocks[pos]].insts[ii].op {
-            Op::Bin(op, a, b) if acc_op(*op) && (*a == phi || *b == phi) && *a != *b => *op,
+            Op::Bin(op, a, b) if reducible(*op, ty) && (*a == phi || *b == phi) && *a != *b => *op,
             _ => return None,
         };
         if defs.contains_key(&init) {
@@ -425,7 +427,14 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                         }
                         (BinOp::Add, Cls::Iv(c), Cls::Inv) | (BinOp::Add, Cls::Inv, Cls::Iv(c)) if i.ty == ity => {
                             let o = if matches!(ca, Cls::Iv(_)) { bb } else { a };
-                            let k = *consts.get(o)?;
+                            let Some(&k) = consts.get(o) else {
+                                // `p + i` on integers: the address of a byte
+                                if i.ty != FTy::U64 {
+                                    return None;
+                                }
+                                cls.insert(d, Cls::Addr(canon(&rep, *o), c, 1));
+                                continue;
+                            };
                             c_lo = c_lo.min(c + k);
                             c_hi = c_hi.max(c + k);
                             cls.insert(d, Cls::Iv(c + k));
@@ -448,7 +457,7 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                             cls.insert(d, Cls::Idx(c, k as u64));
                         }
                         (_, Cls::Acc, x) | (_, x, Cls::Acc) if acc_back.contains_key(&d) => {
-                            if x != Cls::Vec || !acc_op(*op) {
+                            if x != Cls::Vec {
                                 return None;
                             }
                             let xv = if ca == Cls::Acc { *bb } else { *a };
@@ -487,6 +496,9 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                 Op::PtrAdd { base, off } => match (get(&cls, *base), get(&cls, *off)) {
                     (Cls::Inv, Cls::Idx(c, e)) => {
                         cls.insert(d, Cls::Addr(canon(&rep, *base), c, e));
+                    }
+                    (Cls::Inv, Cls::Iv(c)) if f.val_ty(*off) == FTy::U64 => {
+                        cls.insert(d, Cls::Addr(canon(&rep, *base), c, 1));
                     }
                     (Cls::Inv, Cls::Inv) => {
                         cls.insert(d, Cls::Inv);

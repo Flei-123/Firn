@@ -25,6 +25,10 @@ pub(crate) fn v128_ra_kind(k: crate::simd::SimdKind) -> bool {
             | K::MinF32
             | K::MaxF32
             | K::DivF32
+            | K::AddF64
+            | K::SubF64
+            | K::MulF64
+            | K::DivF64
             | K::MinU8
             | K::MaxU8
             | K::MulLo32
@@ -116,6 +120,10 @@ pub(crate) fn two_address_simd(k: crate::simd::SimdKind) -> bool {
             | K::MinF32
             | K::MaxF32
             | K::DivF32
+            | K::AddF64
+            | K::SubF64
+            | K::MulF64
+            | K::DivF64
             | K::MinU8
             | K::MaxU8
             | K::MulLo32

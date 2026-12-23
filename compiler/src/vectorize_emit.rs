@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::fir::{BinOp, BlockId, CmpOp, FTy, Func, Inst, Op, Term, Val};
+use crate::fir::{BinOp, BlockId, CmpOp, FTy, Func, Inst, Op, Term, UnOp, Val};
 use crate::fx::HashMap;
 use crate::simd::SimdKind;
 use crate::vectorize::{Plan, Step, UNROLL};
@@ -76,25 +76,35 @@ impl<'a> Em<'a> {
 
     fn splat(&mut self, plan: &Plan, v: Val) -> Option<Val> {
         let c = plan.rep.get(&v).copied().unwrap_or(v);
-        let ty = self.f.val_types[c as usize];
         let lane = if let Some(k) = plan.consts.get(&c) {
-            let m = if plan.ebits == 32 { (*k as u64) & 0xffff_ffff } else { *k as u64 };
-            let w = if plan.ebits == 32 { m | (m << 32) } else { m };
-            self.make_const(FTy::U64, w as i128)
+            let word = (*k as u64 & lane_mask(plan.ebits)).wrapping_mul(lane_copies(plan.ebits));
+            self.make_const(FTy::U64, word as i128)
         } else {
             let x = self.mat(plan, c)?;
-            let u = if ty == FTy::U64 { x } else { self.op(FTy::U64, Op::Cast { src: x, from: ty }) };
-            if plan.ebits == 32 {
-                let mask = self.make_const(FTy::U64, 0xffff_ffff);
-                let lo = self.op(FTy::U64, Op::Bin(BinOp::And, u, mask));
-                let sh = self.make_const(FTy::U64, 32);
-                let hi = self.op(FTy::U64, Op::Bin(BinOp::Shl, lo, sh));
-                self.op(FTy::U64, Op::Bin(BinOp::Or, lo, hi))
-            } else {
-                u
-            }
+            let word = self.lane_word(x);
+            self.copy_to_lanes(word, plan.ebits)
         };
         Some(self.simd(SimdKind::FromU64, vec![lane, lane], 0, FTy::V128))
+    }
+
+    /// The bits of a scalar in a `u64`; whatever is above its width does not count.
+    fn lane_word(&mut self, x: Val) -> Val {
+        let (x, ty) = match self.f.val_ty(x) {
+            FTy::F64 => (self.op(FTy::U64, Op::Un(UnOp::Bits, x)), FTy::U64),
+            FTy::F32 => (self.op(FTy::U32, Op::Un(UnOp::Bits, x)), FTy::U32),
+            ty => (x, ty),
+        };
+        if ty == FTy::U64 { x } else { self.op(FTy::U64, Op::Cast { src: x, from: ty }) }
+    }
+
+    fn copy_to_lanes(&mut self, word: Val, ebits: u32) -> Val {
+        if ebits == 64 {
+            return word;
+        }
+        let mask = self.make_const(FTy::U64, lane_mask(ebits) as i128);
+        let low = self.op(FTy::U64, Op::Bin(BinOp::And, word, mask));
+        let copies = self.make_const(FTy::U64, lane_copies(ebits) as i128);
+        self.op(FTy::U64, Op::Bin(BinOp::Mul, low, copies))
     }
 
     fn lane_vec(&mut self, plan: &Plan, init: Val, ty: FTy, op: BinOp) -> Option<Val> {
@@ -122,6 +132,15 @@ impl<'a> Em<'a> {
             self.simd(SimdKind::Zero, vec![], 0, FTy::V128)
         }
     }
+}
+
+fn lane_mask(ebits: u32) -> u64 {
+    u64::MAX >> (64 - ebits)
+}
+
+/// A one in the lowest bit of every lane: times a lane value it fills all lanes with that value.
+fn lane_copies(ebits: u32) -> u64 {
+    u64::MAX / lane_mask(ebits)
 }
 
 enum Cnd {
@@ -346,7 +365,7 @@ pub(crate) fn apply(f: &mut Func, plan: &Plan) -> bool {
                     }
                     Step::AccUpd { acc, x } => {
                         let vx = operand(&vmap, &splats, plan, *x, j)?;
-                        let kind = pair_kind(plan.accs[*acc].op, plan.ebits)?;
+                        let kind = pair_kind(plan.accs[*acc].op, plan.accs[*acc].ty)?;
                         let n = em.simd(kind, vec![aphi[*acc][j as usize], vx], 0, FTy::V128);
                         anext[*acc].push(n);
                     }
@@ -388,7 +407,7 @@ pub(crate) fn apply(f: &mut Func, plan: &Plan) -> bool {
             new_vals.insert(iv.phi, nv);
         }
         for (ai, a) in plan.accs.iter().enumerate() {
-            let kind = pair_kind(a.op, plan.ebits)?;
+            let kind = pair_kind(a.op, a.ty)?;
             let mut v = anext[ai][0];
             for &x in &anext[ai][1..] {
                 v = em.simd(kind, vec![v, x], 0, FTy::V128);

@@ -16,15 +16,25 @@ pub(crate) enum LaneOp {
     ShiftAdd(u8),
 }
 
-pub(crate) fn pair_kind(op: BinOp, ebits: u32) -> Option<SimdKind> {
-    Some(match (op, ebits) {
-        (BinOp::Add, 64) => SimdKind::Add64,
-        (BinOp::Add, 32) => SimdKind::Add32,
-        (BinOp::Sub, 64) => SimdKind::Sub64,
-        (BinOp::Sub, 32) => SimdKind::Sub32,
+pub(crate) fn pair_kind(op: BinOp, ty: FTy) -> Option<SimdKind> {
+    Some(match (op, ty) {
+        (BinOp::Add, FTy::F32) => SimdKind::AddF32,
+        (BinOp::Sub, FTy::F32) => SimdKind::SubF32,
+        (BinOp::Mul, FTy::F32) => SimdKind::MulF32,
+        (BinOp::Div, FTy::F32) => SimdKind::DivF32,
+        (BinOp::Add, FTy::F64) => SimdKind::AddF64,
+        (BinOp::Sub, FTy::F64) => SimdKind::SubF64,
+        (BinOp::Mul, FTy::F64) => SimdKind::MulF64,
+        (BinOp::Div, FTy::F64) => SimdKind::DivF64,
+        (_, FTy::F32 | FTy::F64) => return None,
         (BinOp::Xor, _) => SimdKind::Xor,
         (BinOp::And, _) => SimdKind::And,
         (BinOp::Or, _) => SimdKind::Or,
+        (BinOp::Add, FTy::I64 | FTy::U64) => SimdKind::Add64,
+        (BinOp::Sub, FTy::I64 | FTy::U64) => SimdKind::Sub64,
+        (BinOp::Add, FTy::I32 | FTy::U32) => SimdKind::Add32,
+        (BinOp::Sub, FTy::I32 | FTy::U32) => SimdKind::Sub32,
+        (BinOp::Add, FTy::I8 | FTy::U8) => SimdKind::Add8,
         _ => return None,
     })
 }
@@ -40,8 +50,12 @@ pub(crate) fn shift_add_kinds(ebits: u32) -> (SimdKind, SimdKind) {
 /// `konst` is the value of the second operand when it is known.
 pub(crate) fn lane_op(op: BinOp, ty: FTy, konst: Option<i128>) -> Option<LaneOp> {
     let ebits = elem_bits(ty)?;
-    if let Some(kind) = pair_kind(op, ebits) {
+    if let Some(kind) = pair_kind(op, ty) {
         return Some(LaneOp::Pair(kind));
+    }
+    // SSE2 has no shift of single bytes.
+    if ty.is_float() || ebits < 32 {
+        return None;
     }
     let k = konst?;
     match op {
@@ -71,6 +85,15 @@ mod tests {
     fn subtraction_has_both_widths() {
         assert_eq!(lane_op(BinOp::Sub, FTy::I64, None), Some(LaneOp::Pair(SimdKind::Sub64)));
         assert_eq!(lane_op(BinOp::Sub, FTy::U32, None), Some(LaneOp::Pair(SimdKind::Sub32)));
+    }
+
+    #[test]
+    fn floats_and_bytes_have_lanes_but_no_shifts() {
+        assert_eq!(lane_op(BinOp::Div, FTy::F64, None), Some(LaneOp::Pair(SimdKind::DivF64)));
+        assert_eq!(lane_op(BinOp::Mul, FTy::F32, Some(3)), Some(LaneOp::Pair(SimdKind::MulF32)));
+        assert_eq!(lane_op(BinOp::Xor, FTy::U8, None), Some(LaneOp::Pair(SimdKind::Xor)));
+        assert_eq!(lane_op(BinOp::Shl, FTy::U8, Some(1)), None);
+        assert_eq!(lane_op(BinOp::Mul, FTy::U8, Some(3)), None);
     }
 
     #[test]
