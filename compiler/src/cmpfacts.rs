@@ -41,14 +41,28 @@ fn mirrored(set: u8) -> u8 {
     out
 }
 
+/// One representative for all constants of the same type and value: every block may have its own.
+fn same_constants(f: &Func) -> HashMap<Val, Val> {
+    let mut first: HashMap<(&str, i128), Val> = HashMap::default();
+    let mut same = HashMap::default();
+    for i in f.blocks.iter().flat_map(|b| b.insts.iter()) {
+        if let (Some(d), Op::Const(k)) = (i.dst, &i.op) {
+            same.insert(d, *first.entry((i.ty.name(), *k)).or_insert(d));
+        }
+    }
+    same
+}
+
 impl Comparisons {
     pub(crate) fn of(f: &Func) -> Comparisons {
+        let same_const = same_constants(f);
+        let operand = |v: &Val| same_const.get(v).copied().unwrap_or(*v);
         let mut by_result = HashMap::default();
         for i in f.blocks.iter().flat_map(|b| b.insts.iter()) {
             if let (Some(d), Op::Cmp { op, ty, a, b }) = (i.dst, &i.op) {
                 // NaN is neither less, equal nor greater.
                 if !ty.is_float() {
-                    by_result.insert(d, (*op, *ty, *a, *b));
+                    by_result.insert(d, (*op, *ty, operand(a), operand(b)));
                 }
             }
         }
@@ -120,6 +134,18 @@ mod tests {
         assert_eq!(ask(CmpOp::Le, false, true, CmpOp::Lt), None);
         assert_eq!(ask(CmpOp::Ne, false, true, CmpOp::Lt), None);
         assert_eq!(ask(CmpOp::Le, false, false, CmpOp::Eq), Some(false));
+    }
+
+    #[test]
+    fn equal_constants_are_one_operand() {
+        let mut f = Func::new("t", vec![FTy::U64], FTy::Void);
+        let zero = f.push(0, FTy::U64, Op::Const(0));
+        let known = f.push(0, FTy::Bool, Op::Cmp { op: CmpOp::Gt, ty: FTy::U64, a: 0, b: zero });
+        let again = f.push(0, FTy::U64, Op::Const(0));
+        let cond = f.push(0, FTy::Bool, Op::Cmp { op: CmpOp::Lt, ty: FTy::U64, a: again, b: 0 });
+        let mut facts = HashMap::default();
+        facts.insert(known, true);
+        assert_eq!(Comparisons::of(&f).decided(cond, &facts), Some(true));
     }
 
     #[test]
