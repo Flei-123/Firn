@@ -23,10 +23,14 @@ MB=1048576
 
 # Linker symbol: 'main' keeps its bare name, everything else carries the
 # scheme from modules.rs (_F<scheme>.<name>, DESIGN_GOALS 4).
-frame() {   # $1 = function name -> the number of bytes from 'sub rsp, N'
+# A leaf function may have no 'sub rsp' at all: the search ends at the next
+# function label, otherwise the frame of the neighbour would be reported.
+frame() {   # $1 = function name -> the number of bytes from 'sub rsp, N', 0 = no frame
     awk -v n="$1" '
-        $0 == n":" || $0 ~ "^_F[0-9]+\\." n ":" { inf = 1; next }
-        inf && /sub rsp,/  { gsub(/,/, "", $3); print $3; exit }
+        inf && /sub rsp,/        { gsub(/,/, "", $3); print $3; found = 1; exit }
+        inf && /^[^ \t.][^ ]*:$/ { exit }
+        $0 == n":" || $0 ~ "^_F[0-9]+\\." n ":" { inf = 1 }
+        END { if (inf && !found) print 0 }
     ' "$ASM"
 }
 

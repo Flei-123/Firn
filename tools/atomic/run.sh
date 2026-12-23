@@ -12,7 +12,8 @@
 #
 # What is checked:
 #   1. `__atomic_add` produces `lock xadd qword ptr [..], ..` -- exactly
-#      once per call site, in all three build stages.
+#      once per call site without optimisation, at least that often with it
+#      (unrolling may copy it).
 #   2. An ordinary `*p = *p + 7` produces NO `lock` (otherwise the
 #      proof would be worthless, because it would let everything pass).
 #   3. The return value is the OLD value, and the counter is exactly right
@@ -93,8 +94,12 @@ for stage in "release-fast:" "no-opt:--no-opt" "dev-fast:--opt-level=dev-fast"; 
         continue
     fi
     n=$(grep -c 'lock xadd qword ptr' "$W/atom_$name.s" || true)
-    if [ "$n" -ne 4 ]; then
+    # Optimised levels may unroll the two loops (4d3faeb44), which copies the
+    # instruction; only the unoptimised build has exactly one per call site.
+    if [ "$name" = no-opt ] && [ "$n" -ne 4 ]; then
         report "firnc0/$name: $n 'lock xadd' instead of 4 (four call sites in the program)"
+    elif [ "$n" -lt 4 ]; then
+        report "firnc0/$name: $n 'lock xadd', at least 4 expected (four call sites in the program)"
     fi
     if ! "$FIRNC" $opt -o "$W/atom_$name" "$W/atom.fi" 2>"$W/err"; then
         report "firnc0/$name: build failed"
