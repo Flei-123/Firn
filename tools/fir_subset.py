@@ -2,7 +2,18 @@
 # tools/fir_subset.py A B -- exit 0 when every function of B (one-file dump) appears byte-identical in A
 # (firnc0 merged program, which also holds runtime functions pulled in by the implicit gc import).
 # Prints the instruction count of the compared functions.
+import re
 import sys
+
+ALLOC_CALL = re.compile(r"call\.ptr @__gc_alloc_raw\((%\d+),")
+
+
+def mask_type_ids(body):
+    # The GC type id of a record counts the classes registered before it, and only the merged
+    # program registers those of the runtime.
+    for value in ALLOC_CALL.findall(body):
+        body = re.sub(rf"(?m)^(  {value} = const\.u64 )\d+$", r"\g<1>TYPE_ID", body)
+    return body
 
 
 def blocks(path):
@@ -16,7 +27,7 @@ def blocks(path):
         elif name is not None:
             cur.append(line)
             if line == "}":
-                out[name] = "\n".join(cur)
+                out[name] = mask_type_ids("\n".join(cur))
                 name = None
     return out
 
