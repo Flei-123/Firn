@@ -137,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hole_is_reused() {
+    fn a_gap_in_a_range_is_reused() {
         let got = run(vec![Class::for_test(0, &[(1, 4), (20, 24)], 50), Class::for_test(1, &[(6, 18)], 40)], &[false, false]);
         assert_eq!(got, vec![Some("x2"), Some("x2")]);
     }
