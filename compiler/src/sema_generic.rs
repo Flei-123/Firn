@@ -46,6 +46,8 @@ pub(crate) enum Bound {
     Int,
     /// integer, bool or pointer
     Scalar,
+    /// `Scalar` or `str`: a value whose zero is a valid value.
+    Plain,
     /// `T: I` — the type must implement the interface `I`
     Iface(String),
 }
@@ -56,6 +58,7 @@ impl Bound {
             Bound::Any => "Any",
             Bound::Int => "Int",
             Bound::Scalar => "Scalar",
+            Bound::Plain => "Plain",
             Bound::Iface(n) => n.as_str(),
         }
     }
@@ -67,6 +70,7 @@ impl Bound {
             "Any" => Bound::Any,
             "Int" => Bound::Int,
             "Scalar" => Bound::Scalar,
+            "Plain" => Bound::Plain,
             _ => Bound::Iface(name.to_string()),
         }
     }

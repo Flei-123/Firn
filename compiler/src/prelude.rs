@@ -154,11 +154,38 @@ fn note_ident(scan: &mut Scan, name: &str, prev_dot: bool, prev_word: &str, next
 }
 
 fn scan_source(src: &str) -> Scan {
-    let b = src.as_bytes();
     let mut scan = Scan::default();
+    scan_range(src, 0, src.len(), &mut scan);
+    scan
+}
+
+// f-string holes are code: `f"{n.to_str()}"` needs the same std modules as the
+// bare call. A hole cannot hold braces, so the next `}` closes it.
+fn scan_holes(src: &str, from: usize, to: usize, scan: &mut Scan) {
+    let b = src.as_bytes();
+    let mut i = from;
+    while i < to {
+        if b[i] != b'{' {
+            i += 1;
+        } else if b.get(i + 1) == Some(&b'{') {
+            i += 2;
+        } else {
+            let close = (i + 1..to).find(|&k| b[k] == b'}').unwrap_or(to);
+            scan_range(src, i + 1, close, scan);
+            i = close + 1;
+        }
+    }
+}
+
+fn is_fstring_quote(b: &[u8], i: usize) -> bool {
+    b[i] == b'"' && i > 0 && b[i - 1] == b'f' && (i < 2 || !is_ident_byte(b[i - 2]))
+}
+
+fn scan_range(src: &str, from: usize, to: usize, scan: &mut Scan) {
+    let b = &src.as_bytes()[..to];
     let mut prev_word = String::new();
     let mut prev_dot = false;
-    let mut i = 0;
+    let mut i = from;
     while i < b.len() {
         let c = b[i];
         if c == b'/' && b.get(i + 1) == Some(&b'/') {
@@ -166,7 +193,11 @@ fn scan_source(src: &str) -> Scan {
         } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
             i = skip_block(b, i + 2);
         } else if c == b'"' || c == b'\'' {
-            i = skip_quoted(b, i, c);
+            let end = skip_quoted(b, i, c);
+            if is_fstring_quote(b, i) {
+                scan_holes(src, i + 1, end - 1, scan);
+            }
+            i = end;
             prev_dot = false;
             prev_word.clear();
         } else if c == b'.' {
@@ -195,7 +226,7 @@ fn scan_source(src: &str) -> Scan {
                 if name == "format" && !prev_dot && prev_word != "fn" && next_non_space(b, i) == Some(b'(') {
                     scan.format_calls.push(start);
                 }
-                note_ident(&mut scan, name, prev_dot, &prev_word, next_non_space(b, i));
+                note_ident(scan, name, prev_dot, &prev_word, next_non_space(b, i));
                 prev_word = name.to_string();
             }
             prev_dot = false;
@@ -206,7 +237,6 @@ fn scan_source(src: &str) -> Scan {
             i += 1;
         }
     }
-    scan
 }
 
 fn bare_only_dotted(usage: &Usage) -> bool {

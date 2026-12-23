@@ -2074,8 +2074,9 @@ T6. **Enumerations and generic templates are file-local.** `modul.E::V` is not
     resolved; an enumeration is used in the file in which it stands (several
     files in one compilation are allowed, as long as the enumeration is not
     addressed across the file boundary).
-T7. **Requirements on type parameters** are restricted to `Any`, `Int` and
-    `Scalar` (no interface system, 6.2 stays open).
+T7. **Built-in requirements on type parameters** are `Any`, `Int`, `Scalar`
+    (integers, floats, bool, pointers) and `Plain` (`Scalar` or `str`); every
+    other name is an interface.
 T8. **Range patterns** apply only to integers and are restricted to integer
     bounds (`1..4`, `4..=9`, `-5..=-1`).
 

@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/ini.fi -- std.ini: INI files like CPython's `configparser.RawConfigParser`.
+//
+//     import std.ini
+//
+//     var cfg: ini.Ini = ini.new()
+//     if !ini.parse(&cfg, text) { println(f"line {cfg.line}: {cfg.message}") }
+//     let host: str = ini.get(&cfg, "server", "host", "localhost")
+//     let port: i64 = ini.get_int(&cfg, "server", "port", 8080)
+//
+// Keys are case-insensitive, section names are not. `=` and `:` separate, `#` and
+// `;` start a comment line, deeper indented lines continue a value, keys missing
+// in a section are looked up in `[DEFAULT]`. No `%(..)s` interpolation.
+
+import std.rt
+import std.vec
+import std.dict
+import std.parse
+import std.pystr
+
+export { Ini, new, free, parse, has_section, has, get, get_int, get_float, get_bool, sections, keys }
+
+const DEFAULT_SECTION: str = "DEFAULT"
+
+struct Ini {
+    values: Dict[str], // "section\nkey" -> value; "section\n" marks the section
+    line: usize, // of the first error, 0 while there is none
+    message: str,
+}
+
+// State while reading: the open section and the value that may still continue.
+struct Reader {
+    section: str,
+    slot: str, // dict key of the last value, "" when nothing can continue
+    indent: usize,
+    blank_lines: usize,
+}
+
+fn new() -> Ini { return Ini { values: dict_new[str](), line: 0, message: "" } }
+
+fn free(c: *mut Ini) {
+    unsafe { dict_free[str](&(*c).values) }
+}
+
+fn slot_of(section: str, key: str) -> str { return section + "\n" + key }
+
+fn fail(c: *mut Ini, line: usize, message: str) -> bool {
+    unsafe {
+        (*c).line = line
+        (*c).message = message
+    }
+    return false
+}
+
+fn byte_at(s: str, i: usize) -> u8 {
+    unsafe { return *(s.p + i) }
+}
+
+fn indent_of(s: str) -> usize {
+    var i: usize = 0
+    while i < s.n && (byte_at(s, i) == b' ' || byte_at(s, i) == b'\t') { i += 1 }
+    return i
+}
+
+fn add_section(c: *mut Ini, r: *mut Reader, number: usize, text: str) -> bool {
+    var name: str = ""
+    unsafe { name = __str_copy(str { p: text.p + 1, n: text.n - 2 }) }
+    let mark: str = slot_of(name, "")
+    unsafe {
+        if dict_has[str](&(*c).values, mark) && name != DEFAULT_SECTION { return fail(c, number, "section appears twice") }
+        dict_set[str](&(*c).values, mark, "")
+        (*r).section = name
+        (*r).slot = ""
+    }
+    return true
+}
+
+fn separator_of(s: str) -> usize {
+    var i: usize = 0
+    while i < s.n && byte_at(s, i) != b'=' && byte_at(s, i) != b':' { i += 1 }
+    return i
+}
+
+fn add_value(c: *mut Ini, r: *mut Reader, number: usize, text: str) -> bool {
+    let at: usize = separator_of(text)
+    if at == text.n { return fail(c, number, "expected 'key = value'") }
+    var name: str = ""
+    var rest: str = ""
+    unsafe {
+        name = pystr.lower(pystr.strip(str { p: text.p, n: at }))
+        rest = pystr.strip(str { p: text.p + at + 1, n: text.n - at - 1 })
+        if name.n == 0 { return fail(c, number, "empty key") }
+        if (*r).section.n == 0 { return fail(c, number, "key before the first section") }
+        let slot: str = slot_of((*r).section, name)
+        if dict_has[str](&(*c).values, slot) { return fail(c, number, "key appears twice") }
+        dict_set[str](&(*c).values, slot, __str_copy(rest))
+        (*r).slot = slot
+    }
+    return true
+}
+
+// A deeper indented line extends the last value; blank lines in between count.
+fn continue_value(c: *mut Ini, r: *mut Reader, text: str) {
+    unsafe {
+        var value: str = dict_get_or[str](&(*c).values, (*r).slot, "")
+        for _k in 0..(*r).blank_lines { value = value + "\n" }
+        dict_set[str](&(*c).values, (*r).slot, value + "\n" + text)
+        (*r).blank_lines = 0
+    }
+}
+
+fn read_line(c: *mut Ini, r: *mut Reader, number: usize, raw: str) -> bool {
+    let text: str = pystr.strip(raw)
+    if text.n > 0 && (byte_at(text, 0) == b'#' || byte_at(text, 0) == b';') { return true }
+    unsafe {
+        if text.n == 0 {
+            if (*r).slot.n > 0 { (*r).blank_lines = (*r).blank_lines + 1 }
+            return true
+        }
+        let indent: usize = indent_of(raw)
+        if (*r).slot.n > 0 && indent > (*r).indent {
+            continue_value(c, r, text)
+            return true
+        }
+        (*r).indent = indent
+        (*r).blank_lines = 0
+    }
+    if text.n > 2 && byte_at(text, 0) == b'[' && byte_at(text, text.n - 1) == b']' { return add_section(c, r, number, text) }
+    return add_value(c, r, number, text)
+}
+
+/// Reads `text` into the empty `c`. On false, `c.line` and `c.message` say why.
+fn parse(c: *mut Ini, text: str) -> bool {
+    var r: Reader = Reader { section: "", slot: "", indent: 0, blank_lines: 0 }
+    var start: usize = 0
+    var number: usize = 1
+    while start < text.n {
+        var end: usize = start
+        while end < text.n && byte_at(text, end) != b'\n' { end += 1 }
+        var line: str = ""
+        unsafe { line = str { p: text.p + start, n: end - start } }
+        if !read_line(c, &r, number, line) { return false }
+        start = end + 1
+        number += 1
+    }
+    return true
+}
+
+fn has_section(c: *mut Ini, section: str) -> bool {
+    unsafe { return dict_has[str](&(*c).values, slot_of(section, "")) }
+}
+
+// The dict key that answers `section`/`key`, falling back to `[DEFAULT]`; "" if none.
+fn find(c: *mut Ini, section: str, key: str) -> str {
+    let name: str = pystr.lower(key)
+    unsafe {
+        if !has_section(c, section) && section != DEFAULT_SECTION { return "" }
+        let own: str = slot_of(section, name)
+        if dict_has[str](&(*c).values, own) { return own }
+        let fallback: str = slot_of(DEFAULT_SECTION, name)
+        return if dict_has[str](&(*c).values, fallback) { fallback } else { "" }
+    }
+}
+
+fn has(c: *mut Ini, section: str, key: str) -> bool { return find(c, section, key).n > 0 }
+
+fn get(c: *mut Ini, section: str, key: str, fallback: str) -> str {
+    let slot: str = find(c, section, key)
+    if slot.n == 0 { return fallback }
+    unsafe { return dict_get_or[str](&(*c).values, slot, fallback) }
+}
+
+fn get_int(c: *mut Ini, section: str, key: str, fallback: i64) -> i64 {
+    var out: i64 = 0
+    return if parse.try_i64(get(c, section, key, ""), &out) { out } else { fallback }
+}
+
+fn get_float(c: *mut Ini, section: str, key: str, fallback: f64) -> f64 {
+    var out: f64 = 0.0
+    return if parse.try_f64(get(c, section, key, ""), &out) { out } else { fallback }
+}
+
+/// `1 yes true on` / `0 no false off`, any case, like `getboolean`.
+fn get_bool(c: *mut Ini, section: str, key: str, fallback: bool) -> bool {
+    let v: str = pystr.lower(get(c, section, key, ""))
+    if v == "1" || v == "yes" || v == "true" || v == "on" { return true }
+    if v == "0" || v == "no" || v == "false" || v == "off" { return false }
+    return fallback
+}
+
+// Section names in file order, without `[DEFAULT]`.
+fn sections(c: *mut Ini, out: *mut Vec[str]) {
+    unsafe {
+        var i: usize = dict_first[str](&(*c).values)
+        while i != dict_end[str](&(*c).values) {
+            let slot: str = dict_key[str](&(*c).values, i)
+            if slot.n > 0 && byte_at(slot, slot.n - 1) == b'\n' {
+                let name: str = __str_copy(str { p: slot.p, n: slot.n - 1 })
+                if name != DEFAULT_SECTION { vec_push[str](out, name) }
+            }
+            i = dict_next[str](&(*c).values, i + 1)
+        }
+    }
+}
+
+// The key part of `slot` when it belongs to `section`, "" otherwise.
+fn key_in(slot: str, section: str) -> str {
+    if slot.n <= section.n + 1 || byte_at(slot, section.n) != b'\n' { return "" }
+    var head: str = ""
+    unsafe { head = str { p: slot.p, n: section.n } }
+    if head != section { return "" }
+    unsafe { return str { p: slot.p + section.n + 1, n: slot.n - section.n - 1 } }
+}
+
+fn collect_keys(c: *mut Ini, section: str, out: *mut Vec[str]) {
+    unsafe {
+        var i: usize = dict_first[str](&(*c).values)
+        while i != dict_end[str](&(*c).values) {
+            let name: str = key_in(dict_key[str](&(*c).values, i), section)
+            if name.n > 0 && !(*out).contains(name) { vec_push[str](out, __str_copy(name)) }
+            i = dict_next[str](&(*c).values, i + 1)
+        }
+    }
+}
+
+// The keys of `section` in file order, then the ones only `[DEFAULT]` has.
+fn keys(c: *mut Ini, section: str, out: *mut Vec[str]) {
+    collect_keys(c, section, out)
+    if section != DEFAULT_SECTION && has_section(c, section) { collect_keys(c, DEFAULT_SECTION, out) }
+}

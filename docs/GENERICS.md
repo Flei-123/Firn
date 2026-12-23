@@ -13,7 +13,7 @@ Every row below was run against `firnc`; the test column names a file in `tests/
 | Generics across modules, qualified calls and types | works | `3970_qualified_generic_call.fi`, `3991_qualified_generic_type.fi`, `1707_module_generic_local.fi` |
 | Generics with closures, error unions, tuples | works | `4042_closure_in_generic.fi`, `4170_errunion_generic_fn.fi`, `2415_tuple_generic.fi` |
 | Interface bound `fn f[T: Area](x: *T)` | works, checked at the call: `type 'i32' does not implement the interface 'Area' — bound on the type parameter 'T' of 'f'` | probe, `docs/ROUND46.md` |
-| Built-in bounds `T: Int`, `T: Scalar` | works | `lib/std/testkit.fi` (`assert_eq[T: Int]`), `lib/rt/vec.fi` |
+| Built-in bounds `T: Int`, `T: Scalar` (integers, floats, bool, pointers), `T: Plain` (`Scalar` or `str`) | works | `lib/std/testkit.fi` (`assert_eq[T: Int]`), `lib/rt/vec.fi` |
 | Methods (`impl Typ { fn m(*self) }`) on a non-generic struct | works | `docs/ROUND45.md` |
 | Dynamic dispatch `dyn Interface` | works | `docs/ROUND46.md` |
 | Methods on a generic type `impl Box[T] { .. }` | works in `firnc0` and `firnc1` (2026-11-12) | `tests/6720_impl_generic_core.fi`, `tests/neg/impl_generic_*.fi`, `tests/diff/impl_generic_*.fi` |

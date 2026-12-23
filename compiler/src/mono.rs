@@ -169,7 +169,8 @@ fn bound_ok(
         ),
         match b {
             Bound::Int => "allowed are i8..i64, u8..u64, usize, isize",
-            Bound::Scalar => "allowed are integers, bool and pointers",
+            Bound::Scalar => "allowed are integers, floats, bool and pointers",
+            Bound::Plain => "allowed are integers, floats, bool, pointers and str",
             _ => "no type satisfies this bound",
         },
     );
@@ -316,9 +317,10 @@ fn satisfies(te: &TypeExpr, b: &Bound) -> bool {
     match b {
         Bound::Any => true,
         Bound::Int => matches!(te, TypeExpr::Named(n, _) if is_int_name(n)),
+        Bound::Plain => matches!(te, TypeExpr::Named(n, _) if crate::types::canon_name(n) == "str") || satisfies(te, &Bound::Scalar),
         Bound::Scalar => match te {
             TypeExpr::Ptr { .. } => true,
-            TypeExpr::Named(n, _) => is_int_name(n) || n == "bool",
+            TypeExpr::Named(n, _) => is_int_name(n) || matches!(crate::types::canon_name(n), "bool" | "f32" | "f64"),
             TypeExpr::Array { .. } => false,
             // Round 58: a function value is one word wide, so it is a scalar.
             TypeExpr::Fn { .. } => true,
