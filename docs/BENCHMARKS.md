@@ -328,8 +328,6 @@ Everything here is measured, and the command is next to it.
 * **DEFLATE at 1.88x of `gzip`** — the match search is the whole story, and
   it is scalar.
 * **The optimizer is 61 % of the compile time** and does not earn all of it.
-* **No vector instructions on aarch64** — round 82 built them for x86-64
-  only; on ARM the scalar path runs.
 * **JSON with floats collapses to 1.4 MiB/s**, ten times slower than with
   integers. The float parser is the reason, and it is known.
 

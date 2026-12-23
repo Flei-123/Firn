@@ -7,6 +7,10 @@ the numbers are the ones measured in that round (05.09.2026, qemu-user -- no
 ARM machine hangs on this system, so wall clock is qemu and not a phone;
 static and executed instruction counts are exact).
 
+**Replaced on 2026-12-23.** The allocator described here is history: `compiler/src/regalloc_a64/` works on live ranges
+with holes and joins the values of a copy (see the README there). What this document says about the collector and about
+compact frames still holds.
+
 ## The starting point
 
 `codegen_a64.rs` said in its own header that every FIR value gets a stack
