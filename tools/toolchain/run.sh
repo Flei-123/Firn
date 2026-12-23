@@ -42,6 +42,17 @@ expect "firn run" "$F" run "$D/h.fi"; has "firn run output" hello-through-shim
 expect "firn build" "$F" build "$D/h.fi" -o "$D/h2"
 expect "firn doctor" env PATH="$FIRN_HOME/bin:$PATH" "$F" doctor
 
+# Project commands of the installed driver (the same ones on Linux and Windows).
+in_dir() { (cd "$1" && shift && "$@"); }
+expect "firn new" in_dir "$D" "$F" new app
+expect "firn run DIR" "$F" run "$D/app"; has "template program output" '^hi$'
+expect "firn test DIR" "$F" test "$D/app"; has "template test passes" "passed 1, failed 0"
+expect "firn check DIR" "$F" check "$D/app"
+expect "firn eval" "$F" eval '6*7'; has "eval prints the value" '^42$'
+expect "firn new --lib" in_dir "$D" "$F" new geo --lib
+expect "firn add path dependency" in_dir "$D/app" "$F" add geo ../geo
+expect "firn run with dependency" "$F" run "$D/app"
+
 expect "publish 0.1.2" publish 0.1.2
 expect "firn upgrade -> 0.1.2" "$F" upgrade; has "upgrade message" "now using firn 0.1.2"
 has "upgrade shows the change" "0.1.1 → 0.1.2"
@@ -135,6 +146,10 @@ code_of() { curl -s -o /dev/null -w '%{http_code}' "$1"; }
 export FIRN_HOME=$D/home3
 expect "bootstrap through the channel server" sh tools/release/install.sh "http://127.0.0.1:$CHANNELS_PORT" stable
 has "channel install names the version" "firn installed"
+
+expect_fail "uninstall without --yes only asks" "$FIRN_HOME/bin/firn" uninstall
+expect "firn uninstall --yes" "$FIRN_HOME/bin/firn" uninstall --yes
+[ ! -e "$FIRN_HOME/versions" ] && [ ! -e "$FIRN_HOME/bin/firn" ] && ok "uninstall removed versions and shims" || bad "uninstall removed versions and shims"
 
 echo "toolchain e2e: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]
