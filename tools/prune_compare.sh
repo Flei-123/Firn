@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # tools/prune_compare.sh -- FIR dead function pruning: firnc1 against firnc0 (r731).
 #
-# YARDSTICK: `firnc --no-opt --keep-asm` (stage 0): the .s file holds exactly the
-# functions `compiler/src/prune.rs` + `lower_reach` kept. `.firnc1 file.fi`
+# YARDSTICK: `firnc --ownership=off --no-opt --keep-asm` (stage 0; stage 1 has no
+# ownership, which fuses concat chains and calls other runtime functions): the .s
+# file holds exactly the functions `compiler/src/prune.rs` + `lower_reach` kept. `.firnc1 file.fi`
 # (stage 1, `lib/firnc1/prune.fi`) writes its assembly to stdout; its function
 # labels are compared name for name. `FIRN_KEEP_ALL=1` switches the pruning off
 # in both.
@@ -66,8 +67,8 @@ for f in "${FILES[@]}"; do
         skipped=$((skipped+1)); continue
     fi
     rm -f "$TMPD"/x0a* "$TMPD"/x0b*
-    if ! FIRN_KEEP_ALL=1 "$FIRNC" --no-opt --keep-asm "$f" -o "$TMPD/x0a" >/dev/null 2>&1; then skipped=$((skipped+1)); continue; fi
-    if ! "$FIRNC" --no-opt --keep-asm "$f" -o "$TMPD/x0b" >/dev/null 2>&1; then
+    if ! FIRN_KEEP_ALL=1 "$FIRNC" --ownership=off --no-opt --keep-asm "$f" -o "$TMPD/x0a" >/dev/null 2>&1; then skipped=$((skipped+1)); continue; fi
+    if ! "$FIRNC" --ownership=off --no-opt --keep-asm "$f" -o "$TMPD/x0b" >/dev/null 2>&1; then
         skipped=$((skipped+1)); continue
     fi
     FIRN_KEEP_ALL=1 "$FC1" "$f" > "$TMPD/a1.s" 2>/dev/null; rc1=$?
