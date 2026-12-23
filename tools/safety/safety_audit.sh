@@ -48,4 +48,4 @@ head -${TOP:-25} "$W/all"
 grep -h '^error' -A1 "$W"/*.log | awk '/^error/ {msg=$0} /^ *--> / {sub(/^ *--> /, ""); print msg " @ " $0}' | grep -vE "$RULES" | sort -u > "$W/other"
 echo "other errors: $(wc -l < "$W/other"), in lib/: $(grep -c '@ lib/' "$W/other")"
 head -${TOP:-25} "$W/other"
-if [ -n "${KEEP:-}" ]; then cp "$W/all" "$KEEP"; fi
+if [ -n "${KEEP:-}" ]; then cp "$W/all" "$KEEP"; cp "$W/other" "$KEEP.other"; fi

@@ -9,4 +9,4 @@ after the types are known. `--borrow=off|on|strict` is parsed in `../borrowmode.
 - `refaddr.rs`: B3. `report.rs`: the texts.
 
 Twin in firnc1: `lib/firnc1/borrow*.fi` (same texts and positions). Tests: `tools/safety/borrow.sh`, `tests/7060`,
-`tests/neg/7061`-`7066`. Audit before a stricter rule: `tools/safety/safety_audit.sh`.
+`tests/neg/7061`-`7066`, `7076`. Audit before a stricter rule: `tools/safety/safety_audit.sh`.

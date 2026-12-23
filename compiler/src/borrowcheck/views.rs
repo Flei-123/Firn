@@ -90,8 +90,14 @@ fn inside_buffer(e: &Expr, take: Span, ty: &Types, st: &State) -> Option<Origin>
     }
 }
 
+/// `&s` of a view `s` leads into the buffer as well (`&v[a..b]` is `let s = v[a..b]` and `&s`).
+fn view_behind(e: &Expr, ty: &Types, st: &State) -> Option<Origin> {
+    let ExprKind::Ident(q) = &e.kind else { return None };
+    st.find(q).filter(|en| ty.is_struct(e) && en.origin.target == Target::Buffer).map(|en| en.origin.clone())
+}
+
 fn address_of(e: &Expr, inner: &Expr, ty: &Types, st: &State) -> Option<Origin> {
-    if let Some(o) = inside_buffer(inner, e.span, ty, st) {
+    if let Some(o) = inside_buffer(inner, e.span, ty, st).or_else(|| view_behind(inner, ty, st)) {
         return Some(o);
     }
     match place_root(inner) {
