@@ -1316,7 +1316,9 @@ impl<'a, 'b> Renamer<'a, 'b> {
                     }
                     return;
                 }
-                if let Some(n) = self.inst(name) {
+                if let Some(n) = crate::sizeof::requalify(name, *nspan, |t| self.ty(t)) {
+                    *name = n;
+                } else if let Some(n) = self.inst(name) {
                     *name = n;
                 } else if let Some(n) = self.resolve(name, *nspan, false) {
                     *name = n;

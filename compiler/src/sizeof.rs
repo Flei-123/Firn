@@ -72,6 +72,22 @@ thread_local! {
     static TYPES: RefCell<Vec<TypeExpr>> = RefCell::new(Vec::new());
 }
 
+/// `size_of[Point]()` carries its type inside the call name, so the module pass
+/// has to qualify it there as it does every other type. `None` = no plain name.
+pub(crate) fn requalify(name: &str, span: Span, qualify: impl FnOnce(&mut TypeExpr)) -> Option<String> {
+    let prefix = prefix_of(name)?;
+    let plain = &name[prefix.len()..];
+    if plain.starts_with('#') {
+        return None;
+    }
+    let mut te = TypeExpr::Named(plain.to_string(), span);
+    qualify(&mut te);
+    Some(match te {
+        TypeExpr::Named(qualified, _) => format!("{}{}", prefix, qualified),
+        other => stash_type(prefix, &other),
+    })
+}
+
 /// Resets the table (one per compilation, `parser::reset_hooks`).
 pub(crate) fn hook_reset() {
     VALUES.with(|w| w.borrow_mut().clear());
