@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/controls/ctl_dragdrop_pointer.fi -- drag and drop: pointer drag, target probing, edge scroll.
+
+import fui.app
+import fui.scene
+import fui.render
+import fui.kit
+import fui.dnd
+import fui.vlist
+import fui.viewport
+import fui.editor
+import fui.event
+import plat.fuiwirt
+import fui.controls.ctl_dragdrop
+
+export {
+    dd_cancel, dd_busy, dd_finish, dd_pointer, dd_tick,
+}
+
+fn dd_mods(a: *mut app.App) -> u32 {
+    let m: u32 = fuiwirt.host_mods(app.app_host(a))
+    var r: u32 = 0 as u32
+    if (m & editor.MOD_SHIFT) != 0 as u32 {
+        r = r | dnd.MOD_SHIFT
+    }
+    if (m & editor.MOD_CTRL) != 0 as u32 {
+        r = r | dnd.MOD_CTRL
+    }
+    if (m & editor.MOD_ALT) != 0 as u32 {
+        r = r | dnd.MOD_ALT
+    }
+    return r
+}
+
+fn node_has(sc: *mut scene.Scene, node: usize, x: f64, y: f64) -> bool {
+    return x >= scene.node_x(sc, node) && x < scene.node_x(sc, node) + scene.node_w(sc, node)
+    && y >= scene.node_y(sc, node) && y < scene.node_y(sc, node) + scene.node_h(sc, node)
+}
+
+// The source under a press: a list gives the row, any other node itself. false = none.
+fn dd_find_source(a: *mut app.App, dd: *mut ctl_dragdrop.Dd, x: f64, y: f64, row: *mut usize) -> usize {
+    let sc: *mut scene.Scene = app.app_scene(a)
+    var i: usize = 0
+    while i < (*dd).ns {
+        let node: usize = (*dd).s_node[i]
+        let v: *mut vlist.Vlist = app.vlist_model(a, node)
+        if (v as u64) != 0 {
+            let r: usize = vlist.vl_hit(v, x, y)
+            if r != vlist.NONE && r != ctl_dragdrop.NONE {
+                *row = r
+                return i
+            }
+        } else if !scene.node_hidden(sc, node) && node_has(sc, node, x, y) {
+            *row = ctl_dragdrop.NONE
+            return i
+        }
+        i = i + 1
+    }
+    return ctl_dragdrop.NONE
+}
+
+// The drop slot of a list under y: gap 0..n, zone and row (tree mode has an ON zone).
+fn list_slot(v: *mut vlist.Vlist, y: f64, tree: bool, gap: *mut i64, zone: *mut u32, row: *mut usize) {
+    let n: usize = vlist.vl_count(v)
+    if n == 0 {
+        *gap = 0
+        *zone = dnd.SLOT_BEFORE
+        *row = ctl_dragdrop.NONE
+        return
+    }
+    let cy: f64 = y - vlist.vl_body_y(v) + vlist.vl_scroll_y(v)
+    if cy < 0.0 {
+        *gap = 0
+        *zone = dnd.SLOT_BEFORE
+        *row = 0
+        return
+    }
+    let r: usize = vlist.vl_index_at(v, cy)
+    if r == vlist.NONE || r == ctl_dragdrop.NONE {
+        *gap = n as i64
+        *zone = dnd.SLOT_AFTER
+        *row = n - 1
+        return
+    }
+    let top: f64 = vlist.vl_row_top(v, r)
+    let h: f64 = vlist.vl_height_of(v, r)
+    let z: u32 = dnd.slot_zone(cy as i64, top as i64, h as i64, 1, tree)
+    *row = r
+    *zone = z
+    *gap = r as i64
+    if z == dnd.SLOT_AFTER {
+        *gap = r as i64 + 1
+    }
+}
+
+// Look for the target under (x, y): feeds dnd.over / dnd.leave, the slot and the edge scroll step.
+fn dd_probe(a: *mut app.App, dd: *mut ctl_dragdrop.Dd, x: f64, y: f64) {
+    let sc: *mut scene.Scene = app.app_scene(a)
+    var found: usize = ctl_dragdrop.NONE
+    var i: usize = 0
+    while i < (*dd).nt && found == ctl_dragdrop.NONE {
+        let node: usize = (*dd).t_node[i]
+        if !scene.node_hidden(sc, node) && node_has(sc, node, x, y) {
+            found = i
+        }
+        i = i + 1
+    }
+    (*dd).tgt = found
+    (*dd).edge = 0
+    if found == ctl_dragdrop.NONE {
+        dnd.leave(&(*dd).d)
+        return
+    }
+    dnd.over(&(*dd).d, (found + 1) as u64, (*dd).t_kinds[found], (*dd).t_ops[found])
+    let v: *mut vlist.Vlist = app.vlist_model(a, (*dd).t_node[found])
+    (*dd).t_gap = 0
+    (*dd).t_zone = dnd.SLOT_ON
+    (*dd).t_row = ctl_dragdrop.NONE
+    if (v as u64) != 0 {
+        list_slot(v, y, (*dd).t_tree[found], &(*dd).t_gap, &(*dd).t_zone, &(*dd).t_row)
+        let rc: *mut render.Ctx = app.app_ctx(a)
+        let lo: f64 = vlist.vl_body_y(v)
+        (*dd).edge = dnd.edge_scroll(y as i64, lo as i64, (lo + vlist.vl_body_h(v)) as i64,
+            kit.ln(rc, 24) as i64, kit.ln(rc, 12) as i64)
+    }
+}
+
+fn dd_clear_run(dd: *mut ctl_dragdrop.Dd) {
+    (*dd).src = ctl_dragdrop.NONE
+    (*dd).s_row = ctl_dragdrop.NONE
+    (*dd).tgt = ctl_dragdrop.NONE
+    (*dd).edge = 0
+    (*dd).kb_node = ctl_dragdrop.NONE
+}
+
+fn dd_cancel(dd: *mut ctl_dragdrop.Dd) {
+    dnd.cancel(&(*dd).d)
+    dd_clear_run(dd)
+}
+
+// Is a drag running or pressed (the window wants the timer / the pointer)?
+fn dd_busy(dd: *mut ctl_dragdrop.Dd) -> bool {
+    return dnd.is_active(&(*dd).d)
+}
+
+// The drag ends: keep the result, tell the app.
+fn dd_finish(a: *mut app.App, dd: *mut ctl_dragdrop.Dd, eff: u32) {
+    let had: usize = (*dd).tgt
+    (*dd).r_eff = eff
+    (*dd).r_src = ctl_dragdrop.NONE
+    if (*dd).src != ctl_dragdrop.NONE {
+        (*dd).r_src = (*dd).s_node[(*dd).src]
+    }
+    (*dd).r_row = (*dd).s_row
+    (*dd).r_tgt = ctl_dragdrop.NONE
+    if had != ctl_dragdrop.NONE {
+        (*dd).r_tgt = (*dd).t_node[had]
+    }
+    (*dd).r_gap = (*dd).t_gap
+    (*dd).r_zone = (*dd).t_zone
+    (*dd).r_trow = (*dd).t_row
+    dd_clear_run(dd)
+    if eff != dnd.OP_NONE && (*dd).r_tgt != ctl_dragdrop.NONE {
+        (*dd).drops = (*dd).drops + 1
+        let f: fn(*mut app.App, usize) = (*dd).on_drop
+        f(a, (*dd).r_tgt)
+    }
+}
+
+// The pointer (fuiwirt.HOOK_*). true = the event is part of a drag (the caller repaints).
+fn dd_pointer(a: *mut app.App, dd: *mut ctl_dragdrop.Dd, kind: u32, x: f64, y: f64) -> bool {
+    if kind == fuiwirt.HOOK_WHEEL {
+        return false
+    }
+    let d: *mut dnd.Drag = &(*dd).d
+    (*dd).px = x
+    (*dd).py = y
+    if kind == fuiwirt.HOOK_DOWN {
+        if !dnd.is_idle(d) {
+            return false
+        }
+        var row: usize = ctl_dragdrop.NONE
+        let s: usize = dd_find_source(a, dd, x, y, &row)
+        if s == ctl_dragdrop.NONE {
+            return false
+        }
+        let touch: bool = fuiwirt.host_pointer_type(app.app_host(a)) == event.PT_TOUCH
+        var payload: u64 = (*dd).s_node[s] as u64
+        if row != ctl_dragdrop.NONE {
+            payload = row as u64
+        }
+        dnd.press(d, x as i64, y as i64, (*dd).s_kind[s], payload, (*dd).s_ops[s], touch)
+        (*dd).src = s
+        (*dd).s_row = row
+        (*dd).tgt = ctl_dragdrop.NONE
+        return false
+    }
+    if kind == fuiwirt.HOOK_MOVE {
+        if dnd.is_idle(d) || dnd.is_keyboard(d) {
+            return false
+        }
+        let started: bool = dnd.motion(d, x as i64, y as i64, dd_mods(a))
+        if started {
+            ctl_dragdrop.dd_set_ghost(dd, ctl_dragdrop.tr_item())
+            // the press chose the row (as a click does); the drag is not a click: no double click from it
+            app.vlist_forget_click(a, (*dd).s_node[(*dd).src])
+            let f: fn(*mut app.App, usize) = (*dd).on_start
+            f(a, (*dd).s_node[(*dd).src])
+        }
+        if dnd.is_active(d) {
+            dd_probe(a, dd, x, y)
+            return true
+        }
+        return false
+    }
+    if kind == fuiwirt.HOOK_UP {
+        if dnd.is_pending(d) {
+            dnd.cancel(d)
+            dd_clear_run(dd)
+            return false
+        }
+        if dnd.is_active(d) && !dnd.is_keyboard(d) {
+            dnd.motion(d, x as i64, y as i64, dd_mods(a))
+            dd_probe(a, dd, x, y)
+            let eff: u32 = dnd.release(d)
+            dd_finish(a, dd, eff)
+            return true
+        }
+        return false
+    }
+    if kind == fuiwirt.HOOK_LEAVE {
+        if dnd.is_active(d) && !dnd.is_keyboard(d) {
+            dnd.leave(d)
+            (*dd).tgt = ctl_dragdrop.NONE
+            return true
+        }
+    }
+    return false
+}
+
+// The edge scroll of a list target while the pointer rests near its border; true = scrolled (repaint).
+fn dd_tick(a: *mut app.App, dd: *mut ctl_dragdrop.Dd) -> bool {
+    if !dnd.is_active(&(*dd).d) || (*dd).tgt == ctl_dragdrop.NONE || (*dd).edge == 0 || dnd.is_keyboard(&(*dd).d) {
+        return false
+    }
+    let v: *mut vlist.Vlist = app.vlist_model(a, (*dd).t_node[(*dd).tgt])
+    if (v as u64) == 0 {
+        return false
+    }
+    let before: f64 = vlist.vl_scroll_y(v)
+    viewport.viewport_scroll_by(vlist.vl_viewport(v), 0.0, (*dd).edge as f64)
+    dd_probe(a, dd, (*dd).px, (*dd).py)
+    return vlist.vl_scroll_y(v) != before
+}

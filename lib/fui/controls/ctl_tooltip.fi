@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/controls/ctl_tooltip.fi -- tooltip: size, placement, painting.
+
+import fui.style
+import fui.theme
+import fui.widget
+import fui.painter
+import fui.render
+import fui.glass
+import fui.glasspane
+
+export {
+    TOOLTIP_PX, TOOLTIP_PAD_Y, draw_tooltip, tooltip_place, tooltip_size,
+}
+
+// ======================================================================
+// TOOLTIP
+// ======================================================================
+//
+// ============================ THE GREY BOX MUST NOT COME BACK
+//
+// Justin, 11.09.2026: "Tooltip: WITHOUT a shadow-rectangle artefact
+// behind it. In the real system you could see a grey box behind the
+// text so far -- that must not happen in fUi, and you prove it with a
+// pixel measurement."
+//
+// The cause: a shadow painted as a grey rect under the panel sticks out on
+// every side where the panel does not reach, and at all four corners of a
+// round panel. The fix is that the
+// shadow under a tooltip (Fluent elevation 2, render.draw_elevation_at)
+// is made of ROUNDED layers that follow the panel's radius: it falls off
+// towards the corners, and there is no rect corner that could stick out.
+//
+// It cannot come back by accident either: `tools/fui/basiccontrols_main.fi`
+// test 8 reads the pixels diagonally outside the corners and requires
+// that they are clearly weaker than the shadow at the middle of the
+// edge -- a shadow rect is exactly as strong in the corner as at the
+// edge.
+// FLUENT tooltip: caption text (12), 8 left / right, 6 above / below.
+const TOOLTIP_PX: usize = 12
+const TOOLTIP_PAD_Y: usize = 6
+
+fn draw_tooltip(c: *mut render.Ctx, e: *mut widget.Widget) {
+    let m: *mut theme.Theme = render.ctx_theme(c)
+    let fo: *mut theme.Shape = theme.theme_shape(m)
+    let sz: *mut style.StyleSet = widget.w_styleset(e)
+    let s: *mut style.Style = style.styleset_base(sz)
+
+    if ((*s).set_mask & style.SF_BG) == 0 as u32 {
+        *s = style.style_set_bg(*s,
+            style.color_token(style.TOK_SURFACE_RAISED))
+    }
+    if ((*s).set_mask & style.SF_BORDER) == 0 as u32 {
+        *s = style.style_set_border(*s,
+            style.color_token(style.TOK_BORDER), (*fo).border_w)
+    }
+    if ((*s).set_mask & style.SF_RADIUS) == 0 as u32 {
+        *s = style.style_set_radius(*s, (*fo).r_field)
+    }
+    // GLASS (theme token Shape.glass, default off): shadow, blurred pane and a
+    // one pixel rim instead of the flat fill. Off: the flat fill as before.
+    var glassed: bool = false
+    if glasspane.pane_active(c) != 0 {
+        let gr: f64 = render.len_of(c, (*fo).r_field)
+        let gx: f64 = widget.w_x(e)
+        let gy: f64 = widget.w_y(e)
+        let gw: f64 = widget.w_w(e)
+        let gh: f64 = widget.w_h(e)
+        let gs: bool = render.draw_elevation_at(c, gx, gy, gw, gh, gr, 2)
+        glassed = glasspane.pane(c, glasspane.SLOT_TIP, gx, gy, gw, gh, gr, glass.KIND_ACRYLIC)
+        if glassed {
+            painter.round_ring(render.ctx_painter(c), gx, gy, gw, gh, gr, render.len_of(c, 1),
+                render.color_of(c, style.color_token(style.TOK_BORDER)))
+        }
+    }
+    // Surface and border -- and nothing else. THAT is the fix.
+    if !glassed {
+        render.draw_base(c, e)
+    }
+
+    let padx: f64 = render.len_of(c, (*fo).sp_s)
+    var l: widget.Widget = widget.widget_new(widget.KIND_LABEL)
+    widget.w_place(&l, widget.w_x(e) + padx, widget.w_y(e),
+        widget.w_w(e) - 2.0 * padx, widget.w_h(e))
+    widget.w_set_text(&l, widget.w_text(e), widget.w_text_len(e))
+    let ls: *mut style.Style = widget.w_style(&l)
+    *ls = style.style_set_pad(*ls, 0, 0)
+    // The font size travels with it, so a tooltip can be made smaller.
+    if ((*s).set_mask & style.SF_FONT_PX) != 0 as u32 {
+        *ls = style.style_set_font(*ls, 0, (*s).font_px as usize)
+    } else {
+        *ls = style.style_set_font(*ls, 0, TOOLTIP_PX)
+    }
+    render.draw_text(c, &l)
+}
+
+// HOW BIG A TOOLTIP HAS TO BE for its text. The caller places it, so
+// he has to be able to measure it -- and if he has to guess, the text
+// gets cut off. That is the "clipped label" the acceptance looks for.
+// ================================================= WHERE A TOOLTIP GOES
+//
+// Justin, 12.09.2026, on the dark control-centre shot of OrientOS: the
+// bubble "no network" sat at the bottom right over the clock. Measured
+// on that picture: the bubble box was y=730..753 and x=1140..1215, the
+// taskbar started at y=760, the clock ink stood at x=1166..1269. So it
+// did not cover the clock, but it stood in the same column and its
+// lower border touched the bar -- which is what it looks like.
+//
+// THE PLACEMENT BELONGS HERE AND NOT IN THE CALLER. Every caller that
+// shows a bubble has the same three questions -- does it fall off the
+// screen, does it cover the panel it came from, does it cover something
+// that must stay readable -- and answering them once per caller is how
+// they drift apart. This answers them once, for everybody.
+//
+// THE RULE, in the order the cases are decided:
+//
+//   1. PREFERRED SIDE FIRST. A bubble about something in a bottom bar
+//      goes ABOVE that bar, one gap clear of it; about something in a
+//      top bar it goes below. `avoid_y0`/`avoid_y1` is the band the
+//      bubble must not enter -- pass the bar rectangle.
+//   2. IF THE PREFERRED SIDE HAS NO ROOM, FLIP -- do not clamp.
+//      Clamping is exactly what pushes a bubble INTO the bar it was
+//      trying to avoid, and that is the bug this function exists for.
+//   3. HORIZONTALLY CENTRED on the anchor, then pulled back inside the
+//      screen; and if it would still sit over a reserved column
+//      (`avoid_x0`/`avoid_x1`, e.g. the clock), it moves to whichever
+//      side of that column has room.
+//
+// All values are screen coordinates in pixels; `out_x`/`out_y` get the
+// top left corner. Pass `avoid_x1 <= avoid_x0` if no column is
+// reserved. The function decides nothing about SIZE -- that is
+// `tooltip_size`, and a caller that wants both calls both.
+#[no_gc]
+fn tooltip_place(sx: f64, sy: f64, bw: f64, bh: f64,
+    screen_w: f64, screen_h: f64,
+    avoid_y0: f64, avoid_y1: f64,
+    avoid_x0: f64, avoid_x1: f64,
+    gap: f64, out_x: *mut f64, out_y: *mut f64) {
+    // ---- vertical: clear of the reserved band, preferring above it
+    var y: f64 = avoid_y0 - bh - gap
+    if y < 0.0 {
+        let below: f64 = avoid_y1 + gap
+        if below + bh <= screen_h {
+            y = below
+        } else {
+            // Neither side fits. Take the side with more room and sit
+            // flush against the screen edge -- still better than
+            // straddling the band.
+            if avoid_y0 >= screen_h - avoid_y1 {
+                y = 0.0
+            } else {
+                y = screen_h - bh
+            }
+        }
+    }
+    // ---- horizontal: centred on the anchor, kept on screen
+    var x: f64 = sx - bw / 2.0
+    if x < 0.0 {
+        x = 0.0
+    }
+    if x + bw > screen_w {
+        x = screen_w - bw
+    }
+    // ---- and out of the reserved column, if there is one
+    if avoid_x1 > avoid_x0 {
+        if x < avoid_x1 && x + bw > avoid_x0 {
+            let room_left: f64 = avoid_x0
+            let room_right: f64 = screen_w - avoid_x1
+            if room_left >= room_right && bw <= room_left {
+                x = avoid_x0 - bw
+            } else if bw <= room_right {
+                x = avoid_x1
+            }
+            if x < 0.0 {
+                x = 0.0
+            }
+            if x + bw > screen_w {
+                x = screen_w - bw
+            }
+        }
+    }
+    *out_x = x
+    *out_y = y
+}
+
+fn tooltip_size(c: *mut render.Ctx, p: u64, n: usize, w: *mut f64,
+    h: *mut f64) {
+    let m: *mut theme.Theme = render.ctx_theme(c)
+    let fo: *mut theme.Shape = theme.theme_shape(m)
+    let z: *mut painter.Painter = render.ctx_painter(c)
+    let px: f64 = render.text_len_of(c, TOOLTIP_PX)
+    let padx: f64 = render.len_of(c, (*fo).sp_s)
+    let pady: f64 = render.len_of(c, TOOLTIP_PAD_Y)
+    *w = painter.text_width(z, p, n, px) + 2.0 * padx
+    *h = painter.font_ascent(z, px) + painter.font_descent(z, px)
+    +2.0 * pady
+}

@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/controls/ctl_bottomsheet.fi -- bottom sheet: snap points, drag, fling, painting.
+
+import std.math
+import fui.theme
+import fui.style
+import fui.painter
+import fui.render
+import fui.kit
+import fui.editor
+import paint.canvas
+import fui.controls.ctl_math
+
+export {
+    SHEET_SNAPS_MAX, SH_NONE, SH_HANDLE, SH_BODY, SH_KEY_NONE, SH_KEY_USED, SH_KEY_CLOSED, Sheet, sheet_new,
+    sheet_set_snaps, sheet_at, sheet_open, sheet_close, sheet_is_open, sheet_pos, sheet_dragging,
+    sheet_animating, sheet_tick, sheet_drag_begin, sheet_drag_move, sheet_drag_end, sheet_key,
+    sheet_panel_rect, sheet_handle_rect, sheet_body_rect, sheet_draw, sheet_hit, sheet_body_begin,
+    sheet_body_end,
+}
+
+// ======================================================================
+// 1. BOTTOM SHEET
+// ======================================================================
+//
+// `pos` is the shown height as a fraction of the container (0 = hidden, 1 = the whole container). The snap points
+// are fractions in (0, 1], ascending; `cur` is the snap point it rests at (kit.NONE = closed). Opening goes to a
+// snap point and glides there; a drag follows the finger, past the highest point with resistance; letting go
+// settles at the snap point (or closed, if `dismiss`) nearest to where a fling of 0.18 s would end.
+
+const SHEET_SNAPS_MAX: usize = 4
+const SH_NONE: u32 = 0 // outside the panel (the scrim / the page behind)
+const SH_HANDLE: u32 = 1 // the grab zone at the top of the panel
+const SH_BODY: u32 = 2
+const SH_KEY_NONE: u32 = 0
+const SH_KEY_USED: u32 = 1
+const SH_KEY_CLOSED: u32 = 2
+
+struct Sheet {
+    n: usize,
+    snaps: [f64; 4],
+    cur: usize,
+    pos: f64,
+    modal: bool,
+    dismiss: bool,
+    drag: bool,
+    drag_y0: f64,
+    drag_pos0: f64,
+    last_y: f64,
+    last_ms: i64,
+    vel: f64,
+}
+
+// A sheet with the snap points 0.5 and 0.9, closed; `modal` = with scrim (a click on it is `SH_NONE`),
+// swiping it down closes it.
+fn sheet_new(modal: bool) -> Sheet {
+    return Sheet { n: 2, snaps: [0.5, 0.9, 0.0, 0.0], cur: kit.NONE, pos: 0.0, modal: modal, dismiss: true,
+        drag: false, drag_y0: 0.0, drag_pos0: 0.0, last_y: 0.0, last_ms: 0, vel: 0.0 }
+}
+
+// 1..4 ascending fractions (clamped to 0.1 .. 1.0); returns false for a bad list. A rest below the
+// new count is moved to the highest point.
+fn sheet_set_snaps(s: *mut Sheet, f: *mut f64, n: usize) -> bool {
+    if n == 0 || n > SHEET_SNAPS_MAX {
+        return false
+    }
+    var prev: f64 = 0.0
+    var i: usize = 0
+    while i < n {
+        let v: f64 = *((f as u64 + (i * 8) as u64) as *mut f64)
+        if v <= prev || v < 0.1 || v > 1.0 {
+            return false
+        }
+        prev = v
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        (*s).snaps[i] = *((f as u64 + (i * 8) as u64) as *mut f64)
+        i = i + 1
+    }
+    (*s).n = n
+    if (*s).cur != kit.NONE && (*s).cur >= n {
+        (*s).cur = n - 1
+    }
+    return true
+}
+
+fn sheet_at(s: *mut Sheet, i: usize) -> f64 {
+    if i >= (*s).n {
+        return 0.0
+    }
+    return (*s).snaps[i]
+}
+
+fn sheet_target(s: *mut Sheet) -> f64 {
+    if (*s).cur == kit.NONE {
+        return 0.0
+    }
+    return (*s).snaps[(*s).cur]
+}
+
+// Opens (or moves) to snap point `i`; the position glides there (`sheet_tick`).
+fn sheet_open(s: *mut Sheet, i: usize) {
+    if (*s).n == 0 {
+        return
+    }
+    var k: usize = i
+    if k >= (*s).n {
+        k = (*s).n - 1
+    }
+    (*s).cur = k
+}
+
+fn sheet_close(s: *mut Sheet) {
+    (*s).cur = kit.NONE
+}
+
+// Open or still on its way out (the scrim and the panel are painted).
+fn sheet_is_open(s: *mut Sheet) -> bool {
+    return (*s).cur != kit.NONE || (*s).pos > 0.001 || (*s).drag
+}
+
+fn sheet_pos(s: *mut Sheet) -> f64 {
+    return (*s).pos
+}
+
+fn sheet_dragging(s: *mut Sheet) -> bool {
+    return (*s).drag
+}
+
+fn sheet_animating(s: *mut Sheet) -> bool {
+    return (*s).drag || ctl_math.fabs(sheet_target(s) - (*s).pos) >= 0.001
+}
+
+// Advances the glide by `dt_ms` (time constant = a third of `motion_ms`; 0 jumps). True while it moves.
+fn sheet_tick(s: *mut Sheet, dt_ms: i64, motion: i64) -> bool {
+    if (*s).drag {
+        return false
+    }
+    let target: f64 = sheet_target(s)
+    let dist: f64 = target - (*s).pos
+    if ctl_math.fabs(dist) < 0.001 {
+        (*s).pos = target
+        return false
+    }
+    if motion <= 0 {
+        (*s).pos = target
+        return false
+    }
+    if dt_ms <= 0 {
+        return true
+    }
+    let tau: f64 = (motion as f64) / 3.0
+    let k: f64 = 1.0 - math.exp(0.0 - (dt_ms as f64) / tau)
+    (*s).pos = (*s).pos + dist * k
+    if ctl_math.fabs(target - (*s).pos) < 0.001 {
+        (*s).pos = target
+        return false
+    }
+    return true
+}
+
+fn sheet_top_snap(s: *mut Sheet) -> f64 {
+    if (*s).n == 0 {
+        return 0.0
+    }
+    return (*s).snaps[(*s).n - 1]
+}
+
+// A grab at pointer y `py` (a drag of the handle zone or of the panel).
+fn sheet_drag_begin(s: *mut Sheet, py: f64, now_ms: i64) {
+    (*s).drag = true
+    (*s).drag_y0 = py
+    (*s).drag_pos0 = (*s).pos
+    (*s).last_y = py
+    (*s).last_ms = now_ms
+    (*s).vel = 0.0
+}
+
+// The pointer moved to `py` in a container of height `h`: the panel follows; above the top point with
+// resistance (0.35), below 0 it stops. The velocity is kept (fractions per second, up = positive).
+fn sheet_drag_move(s: *mut Sheet, py: f64, h: f64, now_ms: i64) {
+    if !(*s).drag || h <= 0.0 {
+        return
+    }
+    var p: f64 = (*s).drag_pos0 + ((*s).drag_y0 - py) / h
+    let top: f64 = sheet_top_snap(s)
+    if p > top {
+        p = top + (p - top) * 0.35
+    }
+    if p < 0.0 {
+        p = 0.0
+    }
+    (*s).pos = p
+    let dt: i64 = now_ms - (*s).last_ms
+    if dt > 0 {
+        (*s).vel = ((*s).last_y - py) / h / (dt as f64) * 1000.0
+        (*s).last_y = py
+        (*s).last_ms = now_ms
+    }
+}
+
+// Let go: settle at the nearest of {closed (only if `dismiss`), the snap points} to where the fling ends.
+// Returns true when the sheet is closing.
+fn sheet_drag_end(s: *mut Sheet) -> bool {
+    if !(*s).drag {
+        return false
+    }
+    (*s).drag = false
+    let proj: f64 = (*s).pos + (*s).vel * 0.18
+    var best: usize = kit.NONE
+    var bd: f64 = 1000.0
+    if (*s).dismiss {
+        bd = ctl_math.fabs(proj)
+    } else {
+        best = 0
+        bd = ctl_math.fabs(proj - (*s).snaps[0])
+    }
+    var i: usize = 0
+    while i < (*s).n {
+        let d: f64 = ctl_math.fabs(proj - (*s).snaps[i])
+        if d < bd {
+            bd = d
+            best = i
+        }
+        i = i + 1
+    }
+    (*s).cur = best
+    return best == kit.NONE
+}
+
+// Esc closes (if `dismiss`); Up goes to the next higher snap point, Down to the next lower (the lowest
+// closes if `dismiss`). SH_KEY_NONE when the key was not used.
+fn sheet_key(s: *mut Sheet, key: u32) -> u32 {
+    if (*s).n == 0 || !sheet_is_open(s) {
+        return SH_KEY_NONE
+    }
+    if key == editor.KEY_ESC {
+        if (*s).dismiss {
+            (*s).cur = kit.NONE
+            return SH_KEY_CLOSED
+        }
+        return SH_KEY_NONE
+    }
+    if key == editor.KEY_UP || key == editor.KEY_PGUP {
+        if (*s).cur == kit.NONE {
+            (*s).cur = 0
+        } else if (*s).cur + 1 < (*s).n {
+            (*s).cur = (*s).cur + 1
+        }
+        return SH_KEY_USED
+    }
+    if key == editor.KEY_DOWN || key == editor.KEY_PGDN {
+        if (*s).cur == kit.NONE {
+            return SH_KEY_NONE
+        }
+        if (*s).cur > 0 {
+            (*s).cur = (*s).cur - 1
+        } else if (*s).dismiss {
+            (*s).cur = kit.NONE
+            return SH_KEY_CLOSED
+        }
+        return SH_KEY_USED
+    }
+    return SH_KEY_NONE
+}
+
+fn sheet_max_w(c: *mut render.Ctx) -> f64 {
+    return kit.ln(c, 640)
+}
+
+fn sheet_handle_h(c: *mut render.Ctx) -> f64 {
+    return kit.ln(c, 28)
+}
+
+// The panel in a container (x, y, w, h): out = x, y, w, h. The panel is centered and at most 640 points wide;
+// its top edge is at y + h - pos * h. False when nothing is shown.
+fn sheet_panel_rect(c: *mut render.Ctx, s: *mut Sheet, x: f64, y: f64, w: f64, h: f64, out: *mut [f64; 4]) -> bool {
+    let ph: f64 = (*s).pos * h
+    if ph < 1.0 {
+        return false
+    }
+    let pw: f64 = ctl_math.fmin(w, sheet_max_w(c))
+    (*out)[0] = x + (w - pw) / 2.0
+    (*out)[1] = y + h - ph
+    (*out)[2] = pw
+    (*out)[3] = ph
+    return true
+}
+
+// The grab zone at the top of the panel (out = x, y, w, h).
+fn sheet_handle_rect(c: *mut render.Ctx, s: *mut Sheet, x: f64, y: f64, w: f64, h: f64, out: *mut [f64; 4]) -> bool {
+    var r: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    if !sheet_panel_rect(c, s, x, y, w, h, &r) {
+        return false
+    }
+    (*out)[0] = r[0]
+    (*out)[1] = r[1]
+    (*out)[2] = r[2]
+    (*out)[3] = ctl_math.fmin(sheet_handle_h(c), r[3])
+    return true
+}
+
+// The room for the program's content: below the handle zone, 16 points of padding at the sides and the end.
+fn sheet_body_rect(c: *mut render.Ctx, s: *mut Sheet, x: f64, y: f64, w: f64, h: f64, out: *mut [f64; 4]) -> bool {
+    var r: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    if !sheet_panel_rect(c, s, x, y, w, h, &r) {
+        return false
+    }
+    let hh: f64 = sheet_handle_h(c)
+    let pad: f64 = kit.ln(c, 16)
+    if r[3] <= hh + pad {
+        return false
+    }
+    (*out)[0] = r[0] + pad
+    (*out)[1] = r[1] + hh
+    (*out)[2] = r[2] - 2.0 * pad
+    (*out)[3] = r[3] - hh - pad
+    return true
+}
+
+// Paints scrim (modal) + shadow + panel + grab handle in the container (x, y, w, h). The program paints its
+// content afterwards into `sheet_body_rect` (clipped by the container). `st`: kit.ST_FOCUS paints the focus
+// ring around the handle.
+fn sheet_draw(c: *mut render.Ctx, s: *mut Sheet, x: f64, y: f64, w: f64, h: f64, st: u32) {
+    var r: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    if !sheet_panel_rect(c, s, x, y, w, h, &r) {
+        return
+    }
+    let z: *mut painter.Painter = render.ctx_painter(c)
+    let top: f64 = sheet_top_snap(s)
+    var fade: f64 = 1.0
+    if top > 0.0 {
+        fade = ctl_math.fmin(1.0, (*s).pos / top)
+    }
+    if (*s).modal {
+        let a: u32 = (180.0 * fade) as u32
+        painter.surface(z, x, y, w, h, kit.with_alpha(theme.scrim_color(render.ctx_theme(c)), a))
+    }
+    let rad: f64 = kit.ln(c, (*theme.theme_shape(render.ctx_theme(c))).r_window)
+    if canvas.clip_push_rect(painter.painter_canvas(z), x, y, x + w, y + h) {
+        // the panel is drawn taller than it shows, so only the top corners are round
+        let ok: bool = render.draw_elevation_at(c, r[0], r[1], r[2], r[3] + rad, rad, 3)
+        painter.round_rect(z, r[0], r[1], r[2], r[3] + rad, rad, kit.tokc(c, style.TOK_SURFACE))
+        painter.round_ring(z, r[0], r[1], r[2], r[3] + rad, rad, kit.ln(c, 1), kit.tokc(c, style.TOK_BORDER))
+        let gw: f64 = kit.ln(c, 32)
+        let gh: f64 = kit.ln(c, 4)
+        let hov: u32 = kit.tokc(c, style.TOK_TEXT_MUTED)
+        painter.round_rect(z, r[0] + (r[2] - gw) / 2.0, r[1] + kit.ln(c, 12), gw, gh, gh / 2.0, hov)
+        if (st & kit.ST_FOCUS) != 0 as u32 {
+            kit.focus_ring(c, r[0] + (r[2] - gw) / 2.0 - kit.ln(c, 12), r[1] + kit.ln(c, 4), gw + kit.ln(c, 24),
+                kit.ln(c, 20), kit.ln(c, 10), style.TOK_SURFACE)
+        }
+        canvas.clip_pop(painter.painter_canvas(z))
+    }
+}
+
+// What is at (px, py): the grab zone, the panel body, or outside (the scrim / the page). SH_NONE when closed.
+fn sheet_hit(c: *mut render.Ctx, s: *mut Sheet, x: f64, y: f64, w: f64, h: f64, px: f64, py: f64) -> u32 {
+    var r: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    if !sheet_panel_rect(c, s, x, y, w, h, &r) {
+        return SH_NONE
+    }
+    if px < r[0] || px >= r[0] + r[2] || py < r[1] || py >= y + h {
+        return SH_NONE
+    }
+    if py < r[1] + ctl_math.fmin(sheet_handle_h(c), r[3]) {
+        return SH_HANDLE
+    }
+    return SH_BODY
+}
+
+// The clipped room for the sheet's content: pushes the clip of `sheet_body_rect` (out = x, y, w, h); false
+// when there is no room (nothing was pushed). Close with `sheet_body_end`.
+fn sheet_body_begin(c: *mut render.Ctx, s: *mut Sheet, x: f64, y: f64, w: f64, h: f64, out: *mut [f64; 4]) -> bool {
+    if !sheet_body_rect(c, s, x, y, w, h, out) {
+        return false
+    }
+    let z: *mut painter.Painter = render.ctx_painter(c)
+    return canvas.clip_push_rect(painter.painter_canvas(z), (*out)[0], (*out)[1], (*out)[0] + (*out)[2],
+        (*out)[1] + (*out)[3])
+}
+
+fn sheet_body_end(c: *mut render.Ctx) {
+    canvas.clip_pop(painter.painter_canvas(render.ctx_painter(c)))
+}

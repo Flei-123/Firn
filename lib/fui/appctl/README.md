@@ -18,11 +18,11 @@ and some imports are cyclic on purpose.
 | `appctl_tabs`, `appctl_accordion` | tab pages / expander, accordion |
 | `appctl_menus`, `appctl_tooltip`, `appctl_dialogs` | menu bar + popup menus, tooltips, message/confirm/input |
 | `appctl_sink` | press ripple, popup sink of the host |
-| `appctl_w5`, `appctl_w5_input` | rating, segmented, chips, skeleton, chart, pager |
-| `appctl_w6`, `appctl_sheet`, `appctl_propgrid` | wave 6 state, bottom sheet, property grid |
-| `appctl_w7` | range slider, timelines |
-| `appctl_w8`, `appctl_w8_input` | spinner, time picker, breadcrumb, info bar, stepper |
-| `appctl_w12`, `appctl_w12_api` | date picker, navigation view, tree |
+| `appctl_display`, `appctl_display_input` | rating, segmented, chips, skeleton, chart, pager |
+| `appctl_panel_state`, `appctl_sheet`, `appctl_propgrid` | panel state (`W6` record), bottom sheet, property grid |
+| `appctl_range_timeline` | range slider, timelines |
+| `appctl_status`, `appctl_status_input` | spinner, time picker, breadcrumb, info bar, stepper |
+| `appctl_navdate`, `appctl_navdate_api` | date picker, navigation view, tree |
 | `appctl_dnd`, `appctl_sizeclass`, `appctl_grid`, `appctl_splitter`, `appctl_toolbar`, `appctl_flyout` | drag and drop, size class, grid, splitter node, toolbar, flyout / teaching tip |
 | `appctl_table`, `appctl_table_input` | table: model + API, editor/keys/pointer/paint |
 

@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/controls/ctl_chart.fi -- sparkline, area and bar chart.
+
+import std.rt
+import fui.theme
+import fui.style
+import fui.painter
+import fui.render
+import fui.icons
+import fui.kit
+import fui.controls.ctl_kitpart
+import fui.controls.ctl_math
+
+export {
+    CH_LINE, CH_AREA, CH_BARS, CHART_MAX_POINTS, chart_decimate, chart_draw, chart_hit,
+}
+
+// ======================================================================
+// 5. CHART (sparkline, area, bars)
+// ======================================================================
+
+const CH_LINE: u32 = 0
+const CH_AREA: u32 = 1
+const CH_BARS: u32 = 2
+const CHART_MAX_POINTS: usize = 512
+
+// Reduces `n` values to at most `m` (<= CHART_MAX_POINTS): buckets of equal size, the mean of a
+// bucket for lines (`peak` false), its largest value for bars (`peak` true, so a spike
+// does not vanish). Returns the count written to `out`.
+fn chart_decimate(vals: *mut f64, n: usize, m0: usize, peak: bool, out: *mut [f64; 512]) -> usize {
+    var m: usize = m0
+    if m > CHART_MAX_POINTS {
+        m = CHART_MAX_POINTS
+    }
+    if m < 2 {
+        m = 2
+    }
+    if n <= m {
+        var k: usize = 0
+        while k < n {
+            (*out)[k] = *((vals as usize + k * 8) as *mut f64)
+            k = k + 1
+        }
+        return n
+    }
+    var b: usize = 0
+    while b < m {
+        let lo: usize = b * n / m
+        var hi: usize = (b + 1) * n / m
+        if hi <= lo {
+            hi = lo + 1
+        }
+        var acc: f64 = 0.0
+        var top: f64 = *((vals as usize + lo * 8) as *mut f64)
+        var j: usize = lo
+        while j < hi {
+            let v: f64 = *((vals as usize + j * 8) as *mut f64)
+            acc = acc + v
+            if v > top {
+                top = v
+            }
+            j = j + 1
+        }
+        if peak {
+            (*out)[b] = top
+        } else {
+            (*out)[b] = acc / ((hi - lo) as f64)
+        }
+        b = b + 1
+    }
+    return m
+}
+
+fn chart_pad(c: *mut render.Ctx) -> f64 {
+    return kit.ln(c, 4)
+}
+
+// The y of value `v` in the range [lo, hi] inside the box (higher = further up).
+fn chart_y(y: f64, h: f64, lo: f64, hi: f64, v: f64) -> f64 {
+    var span: f64 = hi - lo
+    if span <= 0.0 {
+        span = 1.0
+    }
+    return y + h - (v - lo) / span * h
+}
+
+// A fixed-point number (2 decimals) into a buffer, for the path string.
+fn push_fixed(b: *mut rt.Buf, v0: f64) {
+    var v: f64 = v0
+    if v < 0.0 {
+        rt.buf_push(b, 45 as u8)
+        v = 0.0 - v
+    }
+    let scaled: u64 = (v * 100.0 + 0.5) as u64
+    rt.buf_push_dec_u64(b, scaled / 100 as u64)
+    rt.buf_push(b, 46 as u8)
+    let frac: u64 = scaled % 100 as u64
+    if frac < 10 as u64 {
+        rt.buf_push(b, 48 as u8)
+    }
+    rt.buf_push_dec_u64(b, frac)
+}
+
+// Paints values into the box (x, y, w, h). `kind` CH_LINE / CH_AREA / CH_BARS; `hover` is the
+// index of the value to mark (kit.NONE: none). Bars start at zero; lines and areas use the
+// range of the data. The last value of a line gets a dot.
+fn chart_draw(c: *mut render.Ctx, x: f64, y: f64, w: f64, h: f64, vals: *mut f64, n: usize,
+    kind: u32, hover: usize) {
+    if n == 0 || w <= 0.0 || h <= 0.0 {
+        return
+    }
+    let z: *mut painter.Painter = render.ctx_painter(c)
+    let pad: f64 = chart_pad(c)
+    let ix: f64 = x + pad
+    let iy: f64 = y + pad
+    let iw: f64 = w - 2.0 * pad
+    let ih: f64 = h - 2.0 * pad
+    if iw <= 2.0 || ih <= 2.0 {
+        return
+    }
+    let gfx: u32 = theme.opaque(kit.accent_gfx(c, style.TOK_BASE))
+    var lo: f64 = *vals
+    var hi: f64 = *vals
+    var i: usize = 0
+    while i < n {
+        let v: f64 = *((vals as usize + i * 8) as *mut f64)
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        i = i + 1
+    }
+    var pts: [f64; 512] = [0.0; 512]
+    let peak: bool = kind == CH_BARS
+    if peak {
+        if lo > 0.0 { lo = 0.0 }
+    }
+    if hi <= lo {
+        hi = lo + 1.0
+    }
+    let want: usize = (iw / 2.0) as usize
+    let m: usize = chart_decimate(vals, n, want, peak, &pts)
+    if kind == CH_BARS {
+        let base: f64 = chart_y(iy, ih, lo, hi, ctl_math.fmax(lo, 0.0))
+        painter.surface(z, ix, base, iw, 1.0, kit.tokc(c, style.TOK_SEPARATOR))
+        let gap: f64 = ctl_math.fmin(kit.ln(c, 2), iw / (m as f64) / 3.0)
+        let bw: f64 = (iw - gap * ((m - 1) as f64)) / (m as f64)
+        var k: usize = 0
+        while k < m {
+            let top: f64 = chart_y(iy, ih, lo, hi, pts[k])
+            var by0: f64 = top
+            var by1: f64 = base
+            if by0 > by1 {
+                by0 = base
+                by1 = top
+            }
+            if by1 - by0 < 1.0 {
+                by1 = by0 + 1.0
+            }
+            let bx: f64 = kit.rx(ix + (k as f64) * (bw + gap), bw, ix, iw)
+            var col: u32 = gfx
+            // the hovered bar is the one holding the hovered value (after decimation)
+            if hover != kit.NONE && hover * m / n == k {
+                col = ctl_kitpart.tone_on(c, (*ctl_kitpart.colors(c)).text, style.TOK_BASE, 7.0)
+            }
+            let rr: f64 = ctl_math.fmin(bw / 2.0, kit.ln(c, 2))
+            painter.round_rect(z, bx, by0, bw, by1 - by0, rr, col)
+            k = k + 1
+        }
+        return
+    }
+    // line / area: one path in 24-grid units of the larger side of the box
+    let side: f64 = ctl_math.fmax(iw, ih)
+    let kk: f64 = side / 24.0
+    var d: rt.Buf = rt.buf_new()
+    var k2: usize = 0
+    var lastx: f64 = ix
+    var lasty: f64 = iy
+    while k2 < m {
+        var fx: f64 = ix
+        if m > 1 {
+            fx = ix + iw * (k2 as f64) / ((m - 1) as f64)
+        } else {
+            fx = ix + iw / 2.0
+        }
+        let px: f64 = kit.rx(fx, 0.0, ix, iw)
+        let py: f64 = chart_y(iy, ih, lo, hi, pts[k2])
+        if k2 == 0 {
+            rt.buf_push(&d, 77 as u8)
+        } else {
+            rt.buf_push(&d, 76 as u8)
+        }
+        push_fixed(&d, (px - ix) / kk)
+        rt.buf_push(&d, 32 as u8)
+        push_fixed(&d, (py - iy) / kk)
+        rt.buf_push(&d, 32 as u8)
+        lastx = px
+        lasty = py
+        k2 = k2 + 1
+    }
+    let dstr: str = str { p: rt.ptr_of(rt.buf_ptr(&d)), n: rt.buf_len(&d) }
+    if kind == CH_AREA {
+        var a: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&a, rt.buf_ptr(&d), rt.buf_len(&d))
+        let firstx: f64 = kit.rx(ix + iw * 0.0, 0.0, ix, iw)
+        let bottom: f64 = iy + ih
+        rt.buf_push(&a, 76 as u8)
+        push_fixed(&a, (lastx - ix) / kk)
+        rt.buf_push(&a, 32 as u8)
+        push_fixed(&a, (bottom - iy) / kk)
+        rt.buf_push(&a, 32 as u8)
+        rt.buf_push(&a, 76 as u8)
+        push_fixed(&a, (firstx - ix) / kk)
+        rt.buf_push(&a, 32 as u8)
+        push_fixed(&a, (bottom - iy) / kk)
+        rt.buf_push(&a, 32 as u8)
+        rt.buf_push(&a, 90 as u8)
+        let astr: str = str { p: rt.ptr_of(rt.buf_ptr(&a)), n: rt.buf_len(&a) }
+        icons.path_draw(z, astr, ix, iy, side, kit.with_alpha(gfx, 56 as u32), 0.0)
+        rt.buf_free(&a)
+    }
+    icons.path_draw(z, dstr, ix, iy, side, gfx, kit.ln(c, 2) / kk)
+    rt.buf_free(&d)
+    // the marks: the last value, and the hovered one
+    let dd: f64 = kit.ln(c, 6)
+    painter.round_rect(z, lastx - dd / 2.0, lasty - dd / 2.0, dd, dd, dd / 2.0, gfx)
+    if hover != kit.NONE && n > 0 {
+        var hk: usize = hover * m / n
+        if hk >= m {
+            hk = m - 1
+        }
+        var hx: f64 = ix + iw / 2.0
+        if m > 1 {
+            hx = ix + iw * (hk as f64) / ((m - 1) as f64)
+        }
+        let hpx: f64 = kit.rx(hx, 0.0, ix, iw)
+        let hpy: f64 = chart_y(iy, ih, lo, hi, pts[hk])
+        painter.surface(z, hpx - 0.5, iy, 1.0, ih, kit.tokc(c, style.TOK_SEPARATOR))
+        let hd: f64 = kit.ln(c, 8)
+        painter.round_rect(z, hpx - hd / 2.0, hpy - hd / 2.0, hd, hd, hd / 2.0, kit.tokc(c, style.TOK_TEXT))
+        painter.round_rect(z, hpx - hd / 2.0 + 2.0, hpy - hd / 2.0 + 2.0, hd - 4.0, hd - 4.0, (hd - 4.0) / 2.0, gfx)
+    }
+}
+
+// The index of the value under a point (kit.NONE: outside the plot). Same box as chart_draw.
+fn chart_hit(c: *mut render.Ctx, x: f64, y: f64, w: f64, h: f64, n: usize, px: f64, py: f64) -> usize {
+    let pad: f64 = chart_pad(c)
+    if n == 0 || px < x + pad || px >= x + w - pad || py < y || py >= y + h {
+        return kit.NONE
+    }
+    var rel: f64 = (px - (x + pad)) / (w - 2.0 * pad)
+    if kit.kit_rtl() {
+        rel = 1.0 - rel
+    }
+    var i: usize = (rel * (n as f64)) as usize
+    if i >= n {
+        i = n - 1
+    }
+    return i
+}

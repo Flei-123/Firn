@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/controls/ctl_calendar.fi -- calendar (single day or range): dates, limits, keys.
+
+import fui.kit
+import fui.editor
+
+export {
+    CAL_PREV, CAL_NEXT, CAL_NONE, Cal, cal_ymd, cal_dim, cal_weekday, cal_new, cal_set_limits, cal_ok,
+    cal_clamp, cal_can_choose, cal_arrow_ok, cal_wheel, cal_move_days, cal_shift_month, cal_choose, cal_key,
+    cal_in_range,
+}
+
+// ====================================================================
+// CALENDAR (single day or range)
+// ====================================================================
+
+const CAL_PREV: usize = 1000
+const CAL_NEXT: usize = 1001
+const CAL_NONE: usize = 1002
+
+struct Cal {
+    y: i64,
+    m: i64,
+    cur: i64, // the day with the keyboard cursor (1..31) in the shown month
+    range: bool,
+    a: i64, // start (or the single day); 0 = none
+    b: i64, // end of a finished range; 0 = none
+    pend: bool, // the start of a range is chosen, the end is awaited
+    lo: i64, // earliest day that can be chosen (y*10000 + m*100 + d); 0 = none
+    hi: i64, // latest day that can be chosen; 0 = none
+}
+
+fn cal_ymd(y: i64, m: i64, d: i64) -> i64 {
+    return y * 10000 + m * 100 + d
+}
+
+fn cal_leap(y: i64) -> bool {
+    if y % 4 != 0 { return false }
+    if y % 100 != 0 { return true }
+    return y % 400 == 0
+}
+
+fn cal_dim(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        if cal_leap(y) { return 29 }
+        return 28
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    return 31
+}
+
+// 0 = Monday (Sakamoto)
+fn cal_weekday(y: i64, m: i64, d: i64) -> i64 {
+    var yy: i64 = y
+    var t: [i64; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4]
+    if m < 3 { yy = yy - 1 }
+    let w: i64 = (yy + yy / 4 - yy / 100 + yy / 400 + t[(m - 1) as usize] + d) % 7
+    return (w + 6) % 7
+}
+
+fn cal_new(y: i64, m: i64, d: i64, range: bool) -> Cal {
+    var yy: i64 = y
+    var mm: i64 = m
+    if yy < 1 { yy = 1 }
+    if yy > 9999 { yy = 9999 }
+    if mm < 1 { mm = 1 }
+    if mm > 12 { mm = 12 }
+    var dd: i64 = d
+    if dd < 1 { dd = 1 }
+    if dd > cal_dim(yy, mm) { dd = cal_dim(yy, mm) }
+    var a: i64 = 0
+    if !range { a = cal_ymd(yy, mm, dd) }
+    return Cal { y: yy, m: mm, cur: dd, range: range, a: a, b: 0, pend: false, lo: 0, hi: 0 }
+}
+
+// The days that can be chosen: lo .. hi (both included, 0 = open end). Swapped when given the wrong way round; the
+// cursor (and so the month shown) is pulled into the range.
+fn cal_set_limits(k: *mut Cal, lo: i64, hi: i64) {
+    var l: i64 = lo
+    var h: i64 = hi
+    if l != 0 && h != 0 && l > h {
+        l = hi
+        h = lo
+    }
+    (*k).lo = l
+    (*k).hi = h
+    cal_clamp(k)
+}
+
+// can the day `v` (y*10000 + m*100 + d) be chosen?
+fn cal_ok(k: *mut Cal, v: i64) -> bool {
+    if (*k).lo != 0 && v < (*k).lo { return false }
+    if (*k).hi != 0 && v > (*k).hi { return false }
+    return true
+}
+
+// the cursor day is outside lo .. hi: it goes to the nearest allowed day (the month follows)
+fn cal_clamp(k: *mut Cal) {
+    let v: i64 = cal_ymd((*k).y, (*k).m, (*k).cur)
+    var t: i64 = v
+    if (*k).lo != 0 && v < (*k).lo { t = (*k).lo }
+    if (*k).hi != 0 && v > (*k).hi { t = (*k).hi }
+    if t != v {
+        (*k).y = t / 10000
+        (*k).m = (t / 100) % 100
+        (*k).cur = t % 100
+    }
+}
+
+// can the cursor day be chosen?
+fn cal_can_choose(k: *mut Cal) -> bool {
+    return cal_ok(k, cal_ymd((*k).y, (*k).m, (*k).cur))
+}
+
+// CAL_PREV / CAL_NEXT: is there an earlier / later month with days to choose?
+fn cal_arrow_ok(k: *mut Cal, part: usize) -> bool {
+    let ym: i64 = (*k).y * 100 + (*k).m
+    if part == CAL_PREV && (*k).lo != 0 && ym <= (*k).lo / 100 { return false }
+    if part == CAL_NEXT && (*k).hi != 0 && ym >= (*k).hi / 100 { return false }
+    return true
+}
+
+// the wheel: one month per notch (dir -1 = back, +1 = forward). True when the month changed.
+fn cal_wheel(k: *mut Cal, dir: i64) -> bool {
+    let y0: i64 = (*k).y
+    let m0: i64 = (*k).m
+    cal_shift_month(k, dir)
+    return (*k).y != y0 || (*k).m != m0
+}
+
+fn cal_move_days(k: *mut Cal, delta: i64) {
+    var d: i64 = (*k).cur + delta
+    while d < 1 {
+        (*k).m = (*k).m - 1
+        if (*k).m < 1 {
+            (*k).m = 12
+            (*k).y = (*k).y - 1
+        }
+        d = d + cal_dim((*k).y, (*k).m)
+    }
+    while d > cal_dim((*k).y, (*k).m) {
+        d = d - cal_dim((*k).y, (*k).m)
+        (*k).m = (*k).m + 1
+        if (*k).m > 12 {
+            (*k).m = 1
+            (*k).y = (*k).y + 1
+        }
+    }
+    if (*k).y < 1 { (*k).y = 1 }
+    if (*k).y > 9999 { (*k).y = 9999 }
+    (*k).cur = d
+    cal_clamp(k)
+}
+
+fn cal_shift_month(k: *mut Cal, dir: i64) {
+    (*k).m = (*k).m + dir
+    while (*k).m < 1 {
+        (*k).m = (*k).m + 12
+        (*k).y = (*k).y - 1
+    }
+    while (*k).m > 12 {
+        (*k).m = (*k).m - 12
+        (*k).y = (*k).y + 1
+    }
+    if (*k).y < 1 { (*k).y = 1 }
+    if (*k).y > 9999 { (*k).y = 9999 }
+    if (*k).cur > cal_dim((*k).y, (*k).m) { (*k).cur = cal_dim((*k).y, (*k).m) }
+    cal_clamp(k)
+}
+
+// The cursor day becomes the selection. Single: it is the day. Range: the first choice sets the start, the second the
+// end (swapped when earlier); a third choice starts a new range. Returns true when the range / day is COMPLETE.
+fn cal_choose(k: *mut Cal) -> bool {
+    let v: i64 = cal_ymd((*k).y, (*k).m, (*k).cur)
+    if !cal_ok(k, v) { return false }
+    if !(*k).range {
+        (*k).a = v
+        (*k).b = 0
+        return true
+    }
+    if (*k).pend {
+        if v < (*k).a {
+            (*k).b = (*k).a
+            (*k).a = v
+        } else {
+            (*k).b = v
+        }
+        (*k).pend = false
+        return true
+    }
+    (*k).a = v
+    (*k).b = 0
+    (*k).pend = true
+    return false
+}
+
+// 0 = not used, 1 = the cursor / month moved
+fn cal_key(k: *mut Cal, key: u32) -> u32 {
+    var step: i64 = 1
+    if kit.kit_rtl() { step = 0 - 1 }
+    if key == editor.KEY_LEFT {
+        cal_move_days(k, 0 - step)
+        return 1 as u32
+    }
+    if key == editor.KEY_RIGHT {
+        cal_move_days(k, step)
+        return 1 as u32
+    }
+    if key == editor.KEY_UP {
+        cal_move_days(k, 0 - 7)
+        return 1 as u32
+    }
+    if key == editor.KEY_DOWN {
+        cal_move_days(k, 7)
+        return 1 as u32
+    }
+    if key == editor.KEY_PGUP {
+        cal_shift_month(k, 0 - 1)
+        return 1 as u32
+    }
+    if key == editor.KEY_PGDN {
+        cal_shift_month(k, 1)
+        return 1 as u32
+    }
+    if key == editor.KEY_HOME {
+        (*k).cur = 1
+        cal_clamp(k)
+        return 1 as u32
+    }
+    if key == editor.KEY_END {
+        (*k).cur = cal_dim((*k).y, (*k).m)
+        cal_clamp(k)
+        return 1 as u32
+    }
+    return 0 as u32
+}
+
+// is the day `v` (y*10000 + m*100 + d) inside the finished range (both ends included)?
+fn cal_in_range(k: *mut Cal, v: i64) -> bool {
+    if !(*k).range || (*k).a == 0 || (*k).b == 0 { return false }
+    return v >= (*k).a && v <= (*k).b
+}

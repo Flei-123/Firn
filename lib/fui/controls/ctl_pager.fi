@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/controls/ctl_pager.fi -- carousel pager: state, motion, arrows and dots.
+
+import std.math
+import fui.style
+import fui.painter
+import fui.render
+import fui.lucide
+import fui.kit
+import fui.editor
+import fui.controls.ctl_kitpart
+import fui.controls.ctl_math
+import fui.controls.ctl_pagedots
+
+export {
+    PG_NONE, PG_PREV, PG_NEXT, PG_DOT, Pager, pager_new, pager_set_count, pager_goto, pager_next, pager_prev,
+    pager_key, pager_tick, pager_pos, pager_animating, pager_drag_begin, pager_drag_move, pager_drag_end,
+    pager_page_x, pager_begin, pager_end, pager_nav_draw, pager_nav_hit,
+}
+
+// ======================================================================
+// 7. PAGER (carousel state + chrome)
+// ======================================================================
+//
+// The state is a plain struct (no pointers): the page, the position `off` in pages (it glides
+// to the page), and the drag. The program draws page `i` at `pager_page_x(...)` between
+// `pager_begin` and `pager_end`, which clip to the pager's box; `pager_nav_draw` adds the
+// arrows and the dots over it.
+
+const PG_NONE: u32 = 0
+const PG_PREV: u32 = 1
+const PG_NEXT: u32 = 2
+const PG_DOT: u32 = 16
+
+struct Pager {
+    n: usize,
+    cur: usize,
+    off: f64,
+    drag: bool,
+    drag_x0: f64,
+    drag_off0: f64,
+    last_x: f64,
+    last_ms: i64,
+    vel: f64,
+}
+
+fn pager_new(n: usize) -> Pager {
+    return Pager { n: n, cur: 0, off: 0.0, drag: false, drag_x0: 0.0, drag_off0: 0.0,
+        last_x: 0.0, last_ms: 0, vel: 0.0 }
+}
+
+fn pager_set_count(p: *mut Pager, n: usize) {
+    (*p).n = n
+    if n == 0 {
+        (*p).cur = 0
+    } else if (*p).cur >= n {
+        (*p).cur = n - 1
+    }
+}
+
+// Go to page `i` (clamped); the position glides there on the next ticks.
+fn pager_goto(p: *mut Pager, i: usize) {
+    if (*p).n == 0 {
+        return
+    }
+    var k: usize = i
+    if k >= (*p).n {
+        k = (*p).n - 1
+    }
+    (*p).cur = k
+}
+
+fn pager_next(p: *mut Pager) {
+    pager_goto(p, (*p).cur + 1)
+}
+
+fn pager_prev(p: *mut Pager) {
+    if (*p).cur > 0 {
+        pager_goto(p, (*p).cur - 1)
+    }
+}
+
+// Left / Right (swapped in RTL), PageUp / PageDown, Home, End. True if the page changed.
+fn pager_key(p: *mut Pager, key0: u32) -> bool {
+    var key: u32 = key0
+    if kit.kit_rtl() {
+        if key == editor.KEY_LEFT {
+            key = editor.KEY_RIGHT
+        } else if key == editor.KEY_RIGHT {
+            key = editor.KEY_LEFT
+        }
+    }
+    let before: usize = (*p).cur
+    if key == editor.KEY_RIGHT || key == editor.KEY_PGDN {
+        pager_next(p)
+    } else if key == editor.KEY_LEFT || key == editor.KEY_PGUP {
+        pager_prev(p)
+    } else if key == editor.KEY_HOME {
+        pager_goto(p, 0)
+    } else if key == editor.KEY_END && (*p).n > 0 {
+        pager_goto(p, (*p).n - 1)
+    }
+    return (*p).cur != before
+}
+
+// Advances the glide by `dt_ms`: the position closes the distance exponentially with a time
+// constant of a third of the theme's `motion` (so ~95 % after one `motion`), frame-rate
+// independent; `motion_ms` 0 jumps. While dragging nothing glides. True while it still moves.
+fn pager_tick(p: *mut Pager, dt_ms: i64, motion_ms: i64) -> bool {
+    if (*p).drag {
+        return false
+    }
+    let target: f64 = (*p).cur as f64
+    let dist: f64 = target - (*p).off
+    if ctl_math.fabs(dist) < 0.001 {
+        (*p).off = target
+        return false
+    }
+    if motion_ms <= 0 || dt_ms <= 0 {
+        if motion_ms <= 0 {
+            (*p).off = target
+            return false
+        }
+        return true
+    }
+    let tau: f64 = (motion_ms as f64) / 3.0
+    let k: f64 = 1.0 - math.exp(0.0 - (dt_ms as f64) / tau)
+    (*p).off = (*p).off + dist * k
+    if ctl_math.fabs(target - (*p).off) < 0.001 {
+        (*p).off = target
+        return false
+    }
+    return true
+}
+
+// The position in pages (0 .. n - 1, fractional while gliding or dragging).
+fn pager_pos(p: *mut Pager) -> f64 {
+    return (*p).off
+}
+
+fn pager_animating(p: *mut Pager) -> bool {
+    return (*p).drag || ctl_math.fabs(((*p).cur as f64) - (*p).off) >= 0.001
+}
+
+// A drag (swipe) starts at pointer x `px` at time `now_ms`.
+fn pager_drag_begin(p: *mut Pager, px: f64, now_ms: i64) {
+    (*p).drag = true
+    (*p).drag_x0 = px
+    (*p).drag_off0 = (*p).off
+    (*p).last_x = px
+    (*p).last_ms = now_ms
+    (*p).vel = 0.0
+}
+
+// The pointer moved to `px` (page width `page_w`): the position follows the finger, with
+// resistance past the first and last page. The velocity is kept (pages per second).
+fn pager_drag_move(p: *mut Pager, px: f64, page_w: f64, now_ms: i64) {
+    if !(*p).drag || page_w <= 0.0 {
+        return
+    }
+    var dx: f64 = px - (*p).drag_x0
+    if kit.kit_rtl() {
+        dx = 0.0 - dx
+    }
+    var off: f64 = (*p).drag_off0 - dx / page_w
+    let last: f64 = (((*p).n as f64) - 1.0)
+    if off < 0.0 {
+        off = off * 0.35
+    }
+    if off > last {
+        off = last + (off - last) * 0.35
+    }
+    (*p).off = off
+    let dt: i64 = now_ms - (*p).last_ms
+    if dt > 0 {
+        var vx: f64 = (px - (*p).last_x) / (dt as f64) * 1000.0
+        if kit.kit_rtl() {
+            vx = 0.0 - vx
+        }
+        // pages per second (the finger moves right = the position goes down)
+        (*p).vel = 0.0 - vx / page_w
+        (*p).last_x = px
+        (*p).last_ms = now_ms
+    }
+}
+
+// The finger lifted: the page is the nearest one to where the fling would end (0.18 s of the
+// last velocity); the position then glides there.
+fn pager_drag_end(p: *mut Pager) {
+    if !(*p).drag {
+        return
+    }
+    (*p).drag = false
+    if (*p).n == 0 {
+        return
+    }
+    var proj: f64 = (*p).off + (*p).vel * 0.18
+    let last: f64 = (((*p).n as f64) - 1.0)
+    if proj < 0.0 { proj = 0.0 }
+    if proj > last { proj = last }
+    // at most one page further than the page the drag started on
+    let from: f64 = (*p).drag_off0
+    if proj > from + 1.0 { proj = from + 1.0 }
+    if proj < from - 1.0 { proj = from - 1.0 }
+    (*p).cur = (proj + 0.5) as usize
+    if (*p).cur >= (*p).n {
+        (*p).cur = (*p).n - 1
+    }
+}
+
+// The x of page `i` in a pager box at `x` of width `w`.
+fn pager_page_x(p: *mut Pager, i: usize, x: f64, w: f64) -> f64 {
+    let ox: f64 = (((i as f64) - (*p).off)) * w
+    if kit.kit_rtl() {
+        return x - ox
+    }
+    return x + ox
+}
+
+// Clips to the pager box; draw the pages, then call pager_end if this returned true.
+fn pager_begin(c: *mut render.Ctx, x: f64, y: f64, w: f64, h: f64) -> bool {
+    return ctl_kitpart.clip_rect(c, x, y, x + w, y + h)
+}
+
+fn pager_end(c: *mut render.Ctx) {
+    ctl_kitpart.clip_end(c)
+}
+
+fn nav_d(c: *mut render.Ctx) -> f64 {
+    return kit.ln(c, 32)
+}
+
+// The arrow button of `part` (PG_PREV / PG_NEXT) in the box (x, y, w, h): at the sides, vertically
+// centred, 8 points inside; PG_PREV is at the start edge.
+fn nav_rect(c: *mut render.Ctx, part: u32, x: f64, y: f64, w: f64, h: f64, ox: *mut f64, oy: *mut f64) {
+    let d: f64 = nav_d(c)
+    let m: f64 = kit.ln(c, 8)
+    var ex: f64 = x + m
+    if part == PG_NEXT {
+        ex = x + w - m - d
+    }
+    *ox = kit.rx(ex, d, x, w)
+    *oy = y + (h - d) / 2.0
+}
+
+fn dots_origin_x(c: *mut render.Ctx, p: *mut Pager, x: f64, w: f64) -> f64 {
+    return x + (w - ctl_pagedots.dots_width(c, (*p).n)) / 2.0
+}
+
+fn dots_origin_y(c: *mut render.Ctx, y: f64, h: f64) -> f64 {
+    return y + h - ctl_pagedots.dots_height(c) - kit.ln(c, 4)
+}
+
+// Paints the chrome over the pager box: the two arrows (the one that cannot go on is shown
+// disabled) and the dots at the bottom. `hover` is a PG_* part of the pointer.
+fn pager_nav_draw(c: *mut render.Ctx, p: *mut Pager, x: f64, y: f64, w: f64, h: f64, hover: u32) {
+    let z: *mut painter.Painter = render.ctx_painter(c)
+    let d: f64 = nav_d(c)
+    var part: u32 = PG_PREV
+    while part <= PG_NEXT {
+        var bx: f64 = 0.0
+        var by: f64 = 0.0
+        nav_rect(c, part, x, y, w, h, &bx, &by)
+        var off: bool = (*p).n == 0
+        if part == PG_PREV && (*p).cur == 0 {
+            off = true
+        }
+        if part == PG_NEXT && (*p).cur + 1 >= (*p).n {
+            off = true
+        }
+        var fill: u32 = kit.tokc(c, style.TOK_SURFACE_RAISED)
+        if hover == part && !off {
+            fill = kit.tokc(c, style.TOK_BUTTON_HOVER)
+        }
+        painter.round_rect(z, bx, by, d, d, d / 2.0, fill)
+        painter.round_ring(z, bx, by, d, d, d / 2.0, kit.ln(c, 1), kit.tokc(c, style.TOK_BORDER))
+        var fg: u32 = kit.tokc(c, style.TOK_TEXT)
+        if off {
+            fg = kit.tokc(c, style.TOK_TEXT_DISABLED)
+        }
+        // the arrow points to where the page goes: left for "previous" in the default direction
+        var left: bool = part == PG_PREV
+        if kit.kit_rtl() {
+            left = !left
+        }
+        var icon: i64 = lucide.CHEVRON_RIGHT
+        if left {
+            icon = lucide.CHEVRON_LEFT
+        }
+        let gs: f64 = kit.ln(c, 16)
+        kit.sym(c, icon, bx + (d - gs) / 2.0, by + (d - gs) / 2.0, gs, fg)
+        part = part + 1
+    }
+    if (*p).n > 1 {
+        var hov: usize = kit.NONE
+        if hover >= PG_DOT {
+            hov = (hover - PG_DOT) as usize
+        }
+        ctl_pagedots.dots_draw(c, dots_origin_x(c, p, x, w), dots_origin_y(c, y, h), (*p).n, (*p).off, hov)
+    }
+}
+
+// Which part of the chrome is at a point: PG_PREV, PG_NEXT, PG_DOT + i, or PG_NONE.
+// A disabled arrow is not hit.
+fn pager_nav_hit(c: *mut render.Ctx, p: *mut Pager, x: f64, y: f64, w: f64, h: f64, px: f64, py: f64) -> u32 {
+    let d: f64 = nav_d(c)
+    var part: u32 = PG_PREV
+    while part <= PG_NEXT {
+        var bx: f64 = 0.0
+        var by: f64 = 0.0
+        nav_rect(c, part, x, y, w, h, &bx, &by)
+        if px >= bx && px < bx + d && py >= by && py < by + d {
+            if part == PG_PREV && (*p).cur > 0 {
+                return PG_PREV
+            }
+            if part == PG_NEXT && (*p).cur + 1 < (*p).n {
+                return PG_NEXT
+            }
+            return PG_NONE
+        }
+        part = part + 1
+    }
+    if (*p).n > 1 {
+        let k: usize = ctl_pagedots.dots_hit(c, dots_origin_x(c, p, x, w), dots_origin_y(c, y, h), (*p).n, px, py)
+        if k != kit.NONE {
+            return PG_DOT + (k as u32)
+        }
+    }
+    return PG_NONE
+}

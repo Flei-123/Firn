@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/controls/ctl_propgrid.fi -- property grid: rows, folding and geometry.
+
+import fui.render
+import fui.kit
+
+export {
+    PG_GROUP, PG_TEXT, PG_BOOL, PG_NUM, PG_CHOICE, PG_COLOR, PGP_NONE, PGP_LABEL, PGP_VALUE, PGP_ARROW,
+    PGP_DIV, PGK_NONE, PGK_MOVED, PGK_TOGGLED, PGK_EDIT, PGK_FOLDED, PgRow, pg_row_at, pg_group, pg_text,
+    pg_bool, pg_num, pg_choice, pg_color, PGrid, pgrid_new, pg_row_h, pg_is_visible, pg_visible_count,
+    pg_visible_row, pg_visible_pos, pg_height, pg_label_w, pg_col, pg_chev_w, pg_div_zone,
+}
+
+// ======================================================================
+// 2. PROPERTY GRID
+// ======================================================================
+//
+// `rows` is an array of `PgRow` the program owns (`pg_row_at`); a group row folds the value rows after it up
+// to the next group row. The grid shows the VISIBLE rows from `top` (the program scrolls by changing it).
+// Geometry: a row is 32 points; the label column is `label_pm` permille of the width (draggable divider of 6
+// points around the line); in a group row the label starts at the chevron.
+
+const PG_GROUP: u32 = 1
+const PG_TEXT: u32 = 2
+const PG_BOOL: u32 = 3
+const PG_NUM: u32 = 4
+const PG_CHOICE: u32 = 5
+const PG_COLOR: u32 = 6
+
+const PGP_NONE: u32 = 0
+const PGP_LABEL: u32 = 1
+const PGP_VALUE: u32 = 2
+const PGP_ARROW: u32 = 3
+const PGP_DIV: u32 = 4
+
+const PGK_NONE: u32 = 0
+const PGK_MOVED: u32 = 1 // the selection moved
+const PGK_TOGGLED: u32 = 2 // a switch was flipped (PgRow.on is new)
+const PGK_EDIT: u32 = 3 // the program should open an editor for the selected row
+const PGK_FOLDED: u32 = 4 // a group opened or closed
+
+struct PgRow {
+    label: str,
+    kind: u32,
+    text: str, // PG_TEXT, PG_CHOICE (the shown choice), PG_NUM (the unit, "" = none)
+    num: i64, // PG_NUM
+    on: bool, // PG_BOOL; PG_GROUP: open
+    color: u32, // PG_COLOR (painter colour)
+    readonly: bool,
+}
+
+fn pgrow_size() -> usize {
+    var probe: [PgRow; 2] = [pg_group("", true), pg_group("", true)]
+    return ((&probe[1]) as usize) - ((&probe[0]) as usize)
+}
+
+// The row `i` of an array of rows.
+fn pg_row_at(rows: *mut PgRow, i: usize) -> *mut PgRow {
+    return (rows as usize + i * pgrow_size()) as *mut PgRow
+}
+
+fn pg_group(label: str, open: bool) -> PgRow {
+    return PgRow { label: label, kind: PG_GROUP, text: "", num: 0, on: open, color: 0 as u32, readonly: false }
+}
+
+fn pg_text(label: str, text: str, readonly: bool) -> PgRow {
+    return PgRow { label: label, kind: PG_TEXT, text: text, num: 0, on: false, color: 0 as u32, readonly: readonly }
+}
+
+fn pg_bool(label: str, on: bool) -> PgRow {
+    return PgRow { label: label, kind: PG_BOOL, text: "", num: 0, on: on, color: 0 as u32, readonly: false }
+}
+
+fn pg_num(label: str, v: i64, unit: str) -> PgRow {
+    return PgRow { label: label, kind: PG_NUM, text: unit, num: v, on: false, color: 0 as u32, readonly: false }
+}
+
+fn pg_choice(label: str, shown: str) -> PgRow {
+    return PgRow { label: label, kind: PG_CHOICE, text: shown, num: 0, on: false, color: 0 as u32, readonly: false }
+}
+
+fn pg_color(label: str, argb: u32) -> PgRow {
+    return PgRow { label: label, kind: PG_COLOR, text: "", num: 0, on: false, color: argb, readonly: false }
+}
+
+struct PGrid {
+    sel: usize, // the selected row (index into the rows), kit.NONE
+    top: usize, // the first visible row shown (index into the VISIBLE rows)
+    label_pm: i64,
+    drag: bool,
+    drag_x0: f64,
+    drag_pm0: i64,
+    hover: usize,
+    hpart: u32,
+}
+
+fn pgrid_new() -> PGrid {
+    return PGrid { sel: kit.NONE, top: 0, label_pm: 420, drag: false, drag_x0: 0.0, drag_pm0: 420,
+        hover: kit.NONE, hpart: PGP_NONE }
+}
+
+fn pg_row_h(c: *mut render.Ctx) -> f64 {
+    return kit.grow_h(c, 32, 13)
+}
+
+// A row is visible unless a folded group is above it (a group row itself is always visible).
+fn pg_is_visible(rows: *mut PgRow, n: usize, i: usize) -> bool {
+    if i >= n {
+        return false
+    }
+    if (*pg_row_at(rows, i)).kind == PG_GROUP {
+        return true
+    }
+    var k: usize = i
+    while k > 0 {
+        k = k - 1
+        let r: *mut PgRow = pg_row_at(rows, k)
+        if (*r).kind == PG_GROUP {
+            return (*r).on
+        }
+    }
+    return true
+}
+
+fn pg_visible_count(rows: *mut PgRow, n: usize) -> usize {
+    var cnt: usize = 0
+    var i: usize = 0
+    while i < n {
+        if pg_is_visible(rows, n, i) {
+            cnt = cnt + 1
+        }
+        i = i + 1
+    }
+    return cnt
+}
+
+// The row index of the k-th visible row (kit.NONE past the end).
+fn pg_visible_row(rows: *mut PgRow, n: usize, k: usize) -> usize {
+    var cnt: usize = 0
+    var i: usize = 0
+    while i < n {
+        if pg_is_visible(rows, n, i) {
+            if cnt == k {
+                return i
+            }
+            cnt = cnt + 1
+        }
+        i = i + 1
+    }
+    return kit.NONE
+}
+
+fn pg_visible_pos(rows: *mut PgRow, n: usize, row: usize) -> usize {
+    var cnt: usize = 0
+    var i: usize = 0
+    while i < n && i < row {
+        if pg_is_visible(rows, n, i) {
+            cnt = cnt + 1
+        }
+        i = i + 1
+    }
+    return cnt
+}
+
+// The height all visible rows need.
+fn pg_height(c: *mut render.Ctx, rows: *mut PgRow, n: usize) -> f64 {
+    return pg_row_h(c) * (pg_visible_count(rows, n) as f64)
+}
+
+// The width of the label column in a grid of width `w`.
+fn pg_label_w(g: *mut PGrid, w: f64) -> f64 {
+    return w * ((*g).label_pm as f64) / 1000.0
+}
+
+// the x-range [ox, ox + ow) of the label (part 0) or value (part 1) column, mirrored in RTL
+fn pg_col(c: *mut render.Ctx, g: *mut PGrid, x: f64, w: f64, part: usize, ox: *mut f64, ow: *mut f64) {
+    let lw: f64 = pg_label_w(g, w)
+    var cx: f64 = x
+    var cw: f64 = lw
+    if part == 1 {
+        cx = x + lw
+        cw = w - lw
+    }
+    *ox = kit.rx(cx, cw, x, w)
+    *ow = cw
+}
+
+fn pg_chev_w(c: *mut render.Ctx) -> f64 {
+    return kit.ln(c, 28)
+}
+
+fn pg_div_zone(c: *mut render.Ctx) -> f64 {
+    return kit.ln(c, 3)
+}

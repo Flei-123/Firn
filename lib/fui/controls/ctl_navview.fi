@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/controls/ctl_navview.fi -- navigation view: items, sub items, modes.
+
+import fui.render
+import fui.kit
+
+export {
+    NV_MAX, NV_EXPANDED, NV_COMPACT, NV_MINIMAL, NV_HAMBURGER, NV_NONE, NavView, nv_new, nv_add_at, nv_add,
+    nv_header, nv_has_kids, nv_branch_open, nv_parent, nv_visible_item, nv_rebuild, nv_rows, nv_row_of,
+    nv_nested, nv_indent, nv_set_branch, nv_set_mode, nv_full, nv_width_pt,
+}
+
+// ====================================================================
+// NAVIGATION VIEW
+// ====================================================================
+
+const NV_MAX: usize = 32
+const NV_DEPTH_MAX: usize = 3
+const NV_EXPANDED: u32 = 0
+const NV_COMPACT: u32 = 1
+const NV_MINIMAL: u32 = 2
+const NV_HAMBURGER: usize = 1000
+const NV_NONE: usize = 1001
+
+struct NavView {
+    n: usize,
+    items: [kit.NavItem; 32],
+    depth: [usize; 32], // 0 = top level, up to NV_DEPTH_MAX (sub items follow their parent, pre-order)
+    sopen: [bool; 32], // a parent is expanded
+    active: usize, // the selected item (NV_NONE = none)
+    mode: u32, // by window size: expanded / compact / minimal
+    open: bool, // the full pane is shown (hamburger toggles it)
+    foc: usize, // NV_HAMBURGER while the keyboard sits on the hamburger button, else NV_NONE
+    vis: [kit.NavItem; 32], // the rows that are shown right now (rebuilt by nv_rebuild)
+    vmap: [usize; 32], // row -> item index
+    vn: usize,
+}
+
+fn nv_blank_item() -> kit.NavItem {
+    return kit.NavItem { icon: kit.ICON_NONE, label: "", badge: 0, header: false }
+}
+
+fn nv_new() -> NavView {
+    return NavView { n: 0, items: [nv_blank_item(); 32], depth: [0; 32], sopen: [false; 32],
+        active: NV_NONE, mode: NV_EXPANDED, open: true, foc: NV_NONE,
+        vis: [nv_blank_item(); 32], vmap: [0; 32], vn: 0 }
+}
+
+// The same list as `nv_add`, one level deeper: `depth` 0 is a top level item, 1 a sub item of the item before (or a
+// sibling of an earlier sub item), up to NV_DEPTH_MAX. A depth is at most one deeper than the item before; after a header
+// only depth 0 is allowed.
+fn nv_add_at(v: *mut NavView, depth: usize, icon: i64, label: str, badge: usize) -> bool {
+    if (*v).n >= NV_MAX || depth > NV_DEPTH_MAX { return false }
+    if depth > 0 {
+        if (*v).n == 0 { return false }
+        let pv: usize = (*v).n - 1
+        if (*v).items[pv].header || depth > (*v).depth[pv] + 1 { return false }
+    }
+    (*v).items[(*v).n] = kit.NavItem { icon: icon, label: label, badge: badge, header: false }
+    (*v).depth[(*v).n] = depth
+    (*v).sopen[(*v).n] = false
+    if (*v).active == NV_NONE { (*v).active = (*v).n }
+    (*v).n = (*v).n + 1
+    return true
+}
+
+fn nv_add(v: *mut NavView, icon: i64, label: str, badge: usize) -> bool {
+    return nv_add_at(v, 0, icon, label, badge)
+}
+
+fn nv_header(v: *mut NavView, label: str) -> bool {
+    if (*v).n >= NV_MAX { return false }
+    (*v).items[(*v).n] = kit.NavItem { icon: kit.ICON_NONE, label: label, badge: 0, header: true }
+    (*v).depth[(*v).n] = 0
+    (*v).sopen[(*v).n] = false
+    (*v).n = (*v).n + 1
+    return true
+}
+
+// has item `i` sub items?
+fn nv_has_kids(v: *mut NavView, i: usize) -> bool {
+    if i >= (*v).n || (*v).items[i].header { return false }
+    return i + 1 < (*v).n && !(*v).items[i + 1].header && (*v).depth[i + 1] > (*v).depth[i]
+}
+
+// is the parent `i` expanded?
+fn nv_branch_open(v: *mut NavView, i: usize) -> bool {
+    return i < (*v).n && nv_has_kids(v, i) && (*v).sopen[i]
+}
+
+fn nv_parent(v: *mut NavView, i: usize) -> usize {
+    let d: usize = (*v).depth[i]
+    if d == 0 { return NV_NONE }
+    var k: usize = i
+    while k > 0 {
+        k = k - 1
+        if (*v).depth[k] < d && !(*v).items[k].header { return k }
+    }
+    return NV_NONE
+}
+
+// is item `i` listed right now? Sub items need the full pane and every parent above them expanded.
+fn nv_visible_item(v: *mut NavView, i: usize) -> bool {
+    if i >= (*v).n { return false }
+    if (*v).depth[i] == 0 { return true }
+    if !(*v).open { return false }
+    var k: usize = i
+    while (*v).depth[k] > 0 {
+        let p: usize = nv_parent(v, k)
+        if p == NV_NONE || !(*v).sopen[p] { return false }
+        k = p
+    }
+    return true
+}
+
+fn nv_rebuild(v: *mut NavView) {
+    var m: usize = 0
+    var i: usize = 0
+    while i < (*v).n {
+        if nv_visible_item(v, i) {
+            (*v).vis[m] = (*v).items[i]
+            (*v).vmap[m] = i
+            m = m + 1
+        }
+        i = i + 1
+    }
+    (*v).vn = m
+}
+
+// the number of rows shown
+fn nv_rows(v: *mut NavView) -> usize {
+    nv_rebuild(v)
+    return (*v).vn
+}
+
+// the row of item `i` (NV_NONE when it is not listed)
+fn nv_row_of(v: *mut NavView, i: usize) -> usize {
+    nv_rebuild(v)
+    var r: usize = 0
+    while r < (*v).vn {
+        if (*v).vmap[r] == i { return r }
+        r = r + 1
+    }
+    return NV_NONE
+}
+
+// does any item have a sub item (then the rows are drawn one by one with indent and chevron)?
+fn nv_nested(v: *mut NavView) -> bool {
+    var i: usize = 0
+    while i < (*v).n {
+        if (*v).depth[i] > 0 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// the indent of item `i` in the full pane
+fn nv_indent(c: *mut render.Ctx, v: *mut NavView, i: usize) -> f64 {
+    if !(*v).open { return 0.0 }
+    return ((*v).depth[i] as f64) * kit.ln(c, 16)
+}
+
+// Open or close the sub items of `i`. A selection that disappears moves to the parent. True when something changed.
+fn nv_set_branch(v: *mut NavView, i: usize, open: bool) -> bool {
+    if !nv_has_kids(v, i) || (*v).sopen[i] == open { return false }
+    (*v).sopen[i] = open
+    if !open && (*v).active != NV_NONE && !nv_visible_item(v, (*v).active) { (*v).active = i }
+    return true
+}
+
+// a new mode (by the size class); expanded starts with the pane open, the others closed
+fn nv_set_mode(v: *mut NavView, mode: u32) {
+    if (*v).mode == mode { return }
+    (*v).mode = mode
+    (*v).open = mode == NV_EXPANDED
+    (*v).foc = NV_NONE
+    nv_fix_active(v)
+}
+
+// a selected sub item that is not listed (the pane shrank) is shown as its top level parent
+fn nv_fix_active(v: *mut NavView) {
+    var a: usize = (*v).active
+    while a != NV_NONE && a < (*v).n && !nv_visible_item(v, a) {
+        a = nv_parent(v, a)
+    }
+    (*v).active = a
+}
+
+// the full 240 pane is shown
+fn nv_full(v: *mut NavView) -> bool { return (*v).open }
+
+// the width of the control in design points
+fn nv_width_pt(v: *mut NavView) -> usize {
+    if (*v).open { return 240 }
+    if (*v).mode == NV_MINIMAL { return 48 }
+    return 64
+}
