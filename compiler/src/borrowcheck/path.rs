@@ -1,0 +1,39 @@
+use crate::ast::{Expr, ExprKind, UnOp};
+
+/// The variable a place starts at, and whether a pointer is followed on the way.
+pub(super) fn place_root(e: &Expr) -> Option<(&str, bool)> {
+    match &e.kind {
+        ExprKind::Ident(n) => Some((n.as_str(), false)),
+        ExprKind::Field(b, ..) | ExprKind::Index(b, _) => place_root(b),
+        ExprKind::Unary(UnOp::Deref, b) => place_root(b).map(|(n, _)| (n, true)),
+        _ => None,
+    }
+}
+
+/// `(*w).buf` and `w.buf` name the same place, so a dereference adds nothing.
+/// An index has no path: which element it means is not known here.
+pub(super) fn place_path(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Ident(n) => Some(n.clone()),
+        ExprKind::Field(b, f, _) => place_path(b).map(|p| format!("{p}.{f}")),
+        ExprKind::Unary(UnOp::Deref, b) => place_path(b),
+        _ => None,
+    }
+}
+
+/// The place an argument hands over: `&x`, `inout x`, a pointer variable or a receiver.
+pub(super) fn arg_path(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Unary(UnOp::AddrOf | UnOp::InoutOf, inner) => place_path(inner),
+        ExprKind::Cast(inner, _) => arg_path(inner),
+        _ => place_path(e),
+    }
+}
+
+/// Is `inner` the place `outer` or a part of it?
+pub(super) fn covers(outer: &str, inner: &str) -> bool {
+    match inner.strip_prefix(outer) {
+        Some(rest) => rest.is_empty() || rest.starts_with('.'),
+        None => false,
+    }
+}

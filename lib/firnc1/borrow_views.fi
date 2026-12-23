@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: MPL-2.0
+// What the value of an expression points into: a local place or the heap
+// buffer a place owns. Twin of compiler/src/borrowcheck/views.rs.
+
+import rt
+import vec
+import intern
+import ast
+import types
+import sema
+import borrow_state
+
+export { origin, name_is, name_starts, is_struct_value, is_length_read }
+
+const B_ADD: u32 = 0
+const B_SUB: u32 = 1
+
+fn sem(c: *mut borrow_state.Ctx) -> *mut sema.Sema { return (*c).sm as *mut sema.Sema }
+fn table(c: *mut borrow_state.Ctx) -> *mut types.Types { return sema.sema_types(sem(c)) }
+
+fn name_is(c: *mut borrow_state.Ctx, nr: u32, text: str) -> bool {
+    unsafe { return intern.intern_equal(borrow_state.ctx_names(c), nr, text.p as u64, text.n) }
+}
+
+fn name_starts(c: *mut borrow_state.Ctx, nr: u32, text: str) -> bool {
+    unsafe { return intern.intern_prefix(borrow_state.ctx_names(c), nr, text.p as u64, text.n) }
+}
+
+fn is_struct_value(c: *mut borrow_state.Ctx, e: u32) -> bool {
+    return types.ty_kind(table(c), sema.sema_ty(sem(c), e)) == types.K_STRUCT
+}
+
+fn is_str(c: *mut borrow_state.Ctx, e: u32) -> bool {
+    return types.str_like(table(c), sema.sema_ty(sem(c), e))
+}
+
+fn is_kind(c: *mut borrow_state.Ctx, e: u32, kind: u32) -> bool {
+    return types.ty_kind(table(c), sema.sema_ty(sem(c), e)) == kind
+}
+
+fn owns_buffer(c: *mut borrow_state.Ctx, e: u32) -> bool {
+    let t: *mut types.Types = table(c)
+    var ty: u32 = sema.sema_ty(sem(c), e)
+    if types.ty_kind(t, ty) == types.K_PTR {
+        ty = types.ty_a(t, ty)
+    }
+    if types.ty_kind(t, ty) != types.K_STRUCT {
+        return false
+    }
+    let name: u32 = types.st_name(t, types.ty_a(t, ty) as usize)
+    return name_starts(c, name, "Vec__") || name_is(c, name, "rt__Buf")
+}
+
+// `s.n`, `v.len`: reading the length of a stale view touches no memory.
+fn is_length_read(c: *mut borrow_state.Ctx, e: u32) -> bool {
+    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
+    if ast.e_kind(b, e) != ast.E_FIELD || !is_struct_value(c, ast.e_a(b, e)) {
+        return false
+    }
+    let f: u32 = ast.e_b(b, e)
+    return name_is(c, f, "len") || name_is(c, f, "n") || name_is(c, f, "cap")
+}
+
+fn buffer_of(c: *mut borrow_state.Ctx, st: *mut Vec[u64], owner: u32, take: u64, out: *mut borrow_state.Origin) -> bool {
+    if owner == borrow_state.NOTHING {
+        return false
+    }
+    let i: i64 = borrow_state.state_find(st, owner)
+    if i >= 0 {
+        let known: borrow_state.Origin = borrow_state.state_origin(st, i as usize)
+        if known.target == borrow_state.T_BUFFER {
+            unsafe { *out = known }
+            return true
+        }
+    }
+    unsafe {
+        *out = borrow_state.origin_none()
+        (*out).owner = owner
+        if i >= 0 {
+            // `let p = &b`: the buffer belongs to `b`, not to `p`.
+            (*out).owner = borrow_state.state_field(st, i as usize, borrow_state.R_OWNER) as u32
+        }
+        (*out).target = borrow_state.T_BUFFER
+        (*out).take = take
+    }
+    return true
+}
+
+// What the address of `e` points into, when a heap buffer lies on the way.
+fn inside_buffer(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, take: u64, out: *mut borrow_state.Origin) -> bool {
+    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
+    let k: u32 = ast.e_kind(b, e)
+    if k == ast.E_UN && ast.e_a(b, e) == borrow_state.U_DEREF {
+        return origin(c, st, ast.e_b(b, e), out)
+    }
+    if k != ast.E_FIELD && k != ast.E_IDX {
+        return false
+    }
+    let base: u32 = ast.e_a(b, e)
+    if k == ast.E_IDX && owns_buffer(c, base) {
+        return buffer_of(c, st, borrow_state.arg_path(c, base), take, out)
+    }
+    if k == ast.E_IDX && !is_kind(c, base, types.K_ARR) {
+        return origin(c, st, base, out)
+    }
+    if k == ast.E_FIELD && is_kind(c, base, types.K_PTR) {
+        return origin(c, st, base, out)
+    }
+    return inside_buffer(c, st, base, take, out)
+}
+
+fn address_of(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, out: *mut borrow_state.Origin) -> bool {
+    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
+    let inner: u32 = ast.e_b(b, e)
+    if inside_buffer(c, st, inner, ast.expr_pos(b, e), out) {
+        return true
+    }
+    var deref: bool = false
+    let root: u32 = borrow_state.place_root(b, inner, &deref)
+    if root == borrow_state.NOTHING || deref {
+        return false
+    }
+    var owner: u32 = borrow_state.place_path(c, inner)
+    if owner == borrow_state.NOTHING {
+        owner = root
+    }
+    unsafe {
+        *out = borrow_state.origin_none()
+        (*out).owner = owner
+        (*out).take = ast.expr_pos(b, e)
+    }
+    return true
+}
+
+fn is_view_fn(c: *mut borrow_state.Ctx, name: u32) -> bool {
+    return name_is(c, name, "rt__buf_str") || name_is(c, name, "rt__buf_data") || name_is(c, name, "rt__buf_ptr")
+        || name_starts(c, name, "vec_ptr__") || name_starts(c, name, "vec_elem_ptr__")
+}
+
+fn from_call(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, out: *mut borrow_state.Origin) -> bool {
+    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
+    if ast.e_c(b, e) == 0 {
+        return false
+    }
+    let name: u32 = ast.e_a(b, e)
+    let first: u32 = ast.child_at(b, ast.e_b(b, e))
+    let slices_vec: bool = ast.e_c(b, e) == 3 && sema.sema_vec_slice(sem(c), name, sema.sema_ty(sem(c), first))
+    if is_view_fn(c, name) || slices_vec {
+        return buffer_of(c, st, borrow_state.arg_path(c, first), ast.expr_pos(b, e), out)
+    }
+    if name_is(c, name, "method slice") && is_str(c, first) {
+        return origin(c, st, first, out)
+    }
+    return false
+}
+
+fn from_binary(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, out: *mut borrow_state.Origin) -> bool {
+    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
+    let op: u32 = ast.e_a(b, e)
+    if op != B_ADD && op != B_SUB {
+        return false
+    }
+    let left: bool = origin(c, st, ast.e_b(b, e), out)
+    if left && op == B_ADD {
+        return true
+    }
+    var other: borrow_state.Origin = borrow_state.origin_none()
+    let right: bool = origin(c, st, ast.e_c(b, e), &other)
+    if left {
+        // The difference of two addresses is an offset, not an address.
+        return !right
+    }
+    if right {
+        unsafe { *out = other }
+    }
+    return right
+}
+
+fn from_field(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, out: *mut borrow_state.Origin) -> bool {
+    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
+    let base: u32 = ast.e_a(b, e)
+    if !name_is(c, ast.e_b(b, e), "ptr") && !name_is(c, ast.e_b(b, e), "p") {
+        return false
+    }
+    if owns_buffer(c, base) {
+        return buffer_of(c, st, borrow_state.arg_path(c, base), ast.expr_pos(b, e), out)
+    }
+    return is_str(c, base) && origin(c, st, base, out)
+}
+
+fn from_str_literal(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, out: *mut borrow_state.Origin) -> bool {
+    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
+    if !is_str(c, e) {
+        return false
+    }
+    var i: u32 = 0
+    while i < ast.e_c(b, e) {
+        if origin(c, st, ast.child_at(b, ast.e_b(b, e) + i * 2 + 1), out) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// The place or buffer the value of `e` points into, if that is known.
+fn origin(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, out: *mut borrow_state.Origin) -> bool {
+    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
+    let k: u32 = ast.e_kind(b, e)
+    if k == ast.E_AS {
+        return origin(c, st, ast.e_a(b, e), out)
+    }
+    if k == ast.E_BIN {
+        return from_binary(c, st, e, out)
+    }
+    if k == ast.E_UN && (ast.e_a(b, e) == borrow_state.U_ADDR || ast.e_a(b, e) == borrow_state.U_INOUT) {
+        return address_of(c, st, e, out)
+    }
+    if k == ast.E_ID {
+        let i: i64 = borrow_state.state_find(st, ast.e_a(b, e))
+        if i < 0 {
+            return false
+        }
+        unsafe { *out = borrow_state.state_origin(st, i as usize) }
+        return true
+    }
+    if k == ast.E_IFEX {
+        return origin(c, st, ast.e_b(b, e), out) || origin(c, st, ast.e_c(b, e), out)
+    }
+    if k == ast.E_FIELD {
+        return from_field(c, st, e, out)
+    }
+    if k == ast.E_SLIT {
+        return from_str_literal(c, st, e, out)
+    }
+    if k == ast.E_CALL {
+        return from_call(c, st, e, out)
+    }
+    return false
+}

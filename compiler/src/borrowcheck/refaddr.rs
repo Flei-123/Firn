@@ -1,4 +1,5 @@
-use super::{place_root, Finding};
+use super::path::place_root;
+use super::Finding;
 use crate::ast::{ExprKind, Program, UnOp};
 use crate::fx::{HashMap, HashSet};
 use crate::refparam::walk_exprs;

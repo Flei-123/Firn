@@ -237,6 +237,11 @@ pub(crate) fn match_info(idx: usize) -> Option<MatchInfo> {
     REG.with(|r| r.borrow().matches.get(idx).cloned())
 }
 
+/// Looks at a `match` without copying its arms. `f` must not register a new one.
+pub(crate) fn with_match<R>(idx: usize, f: impl FnOnce(&MatchInfo) -> R) -> Option<R> {
+    REG.with(|r| r.borrow().matches.get(idx).map(f))
+}
+
 /// `// HOOK types` for the module system (`modules.rs`): the body blocks of
 /// the `match` cases do NOT sit in the AST but in this registry. So that the
 /// module system can rewrite the names in them just like in the rest of the

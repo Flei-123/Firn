@@ -578,6 +578,18 @@ fn visit_expr(e: &Expr, own: &mut Vec<String>, f: &mut dyn FnMut(&Expr, &[String
         own.drain(mark..);
         return;
     }
+    if let ExprKind::Call(name, ..) = &e.kind {
+        // The arms of a `match` live in a registry, not below the call.
+        if let Some(idx) = crate::sema_match::match_index_of(name) {
+            crate::sema_match::with_match(idx, |info| {
+                visit_expr(&info.subject, own, f);
+                for arm in &info.arms {
+                    visit_block(&arm.body, own, f);
+                }
+            });
+            return;
+        }
+    }
     // `children` cannot hand `own` on, so collect first.
     let mut kids: Vec<&Expr> = Vec::new();
     children(e, &mut |c| kids.push(c));

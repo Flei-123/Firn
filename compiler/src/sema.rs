@@ -140,6 +140,8 @@ pub(crate) struct Checker<'a> {
     /// ROUND OWN-2 (`moves.rs`): see `TypeInfo`.
     pub(crate) drops: HashSet<usize>,
     pub(crate) moved: HashSet<crate::ast::ExprId>,
+    /// Every variable use that hands a move-only value over (`borrowcheck`).
+    pub(crate) consumed: HashSet<crate::ast::ExprId>,
     pub(crate) if_leaves: HashMap<crate::ast::ExprId, (bool, bool)>,
     /// **Round TUPLES** -- `collect_structs` is running: a tuple type met
     /// now is declared at once but laid out with the other structs, in
@@ -177,6 +179,7 @@ fn fresh_checker<'a>(prog: &Program, dg: &'a mut Diags) -> Checker<'a> {
         capture_frames: Vec::new(),
         drops: HashSet::default(),
         moved: HashSet::default(),
+        consumed: HashSet::default(),
         if_leaves: HashMap::default(),
         tuple_phase: false,
         tuple_pending: Vec::new(),
@@ -4306,6 +4309,7 @@ mod tests {
             capture_frames: Vec::new(),
             drops: HashSet::default(),
             moved: HashSet::default(),
+            consumed: HashSet::default(),
             if_leaves: HashMap::default(),
             tuple_phase: false,
             tuple_pending: Vec::new(),

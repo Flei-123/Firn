@@ -77,6 +77,7 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
     // 2. the moves
     let mut errors: Vec<(Span, String, String)> = Vec::new();
     let mut moved: HashSet<ExprId> = HashSet::default();
+    let mut consumed: HashSet<ExprId> = HashSet::default();
     let mut if_leaves: HashMap<ExprId, (bool, bool)> = HashMap::default();
     for f in &prog.funcs {
         if f.extern_info.is_some() {
@@ -94,6 +95,7 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
             in_defer: 0,
             errors: &mut errors,
             moved: &mut moved,
+            consumed: &mut consumed,
             if_leaves: &mut if_leaves,
         };
         for (i, p) in f.params.iter().enumerate() {
@@ -112,6 +114,7 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
     }
     ck.drops = drops;
     ck.moved = moved;
+    ck.consumed = consumed;
     ck.if_leaves = if_leaves;
 }
 
@@ -177,6 +180,8 @@ struct Walk<'a> {
     errors: &'a mut Vec<(Span, String, String)>,
     /// Out: identifier expressions that move a variable.
     moved: &'a mut HashSet<ExprId>,
+    /// Out: the same for every move-only value, with or without a `drop`.
+    consumed: &'a mut HashSet<ExprId>,
     /// Out: per `if` (key: id of the condition) which branches leave.
     if_leaves: &'a mut HashMap<ExprId, (bool, bool)>,
 }
@@ -442,6 +447,7 @@ impl<'a> Walk<'a> {
                     }
                     if self.vars[i].nt {
                         self.vars[i].state = St::Moved(e.span);
+                        self.consumed.insert(e.id);
                         if self.has_drop(e) {
                             self.moved.insert(e.id);
                         }
@@ -696,6 +702,7 @@ impl<'a> Walk<'a> {
                     in_defer: 0,
                     errors: &mut *self.errors,
                     moved: &mut *self.moved,
+                    consumed: &mut *self.consumed,
                     if_leaves: &mut *self.if_leaves,
                 };
                 for p in &d.params {

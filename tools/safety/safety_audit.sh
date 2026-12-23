@@ -19,12 +19,13 @@ one() {
 }
 export -f one
 xargs -P "$JOBS" -I{} bash -c 'one {}' < "$W/list"
-RULES="used after|also passed as 'inout'|points into|into the target of the reference parameter|escapes into|cannot be sent to another thread"
+RULES="is used after|also passed as 'inout'|points into|into the target of the reference parameter|escapes into|cannot be sent to another thread"
 cat "$W"/*.log | awk '/^error/ {msg=$0} /^ *--> / {print msg " @ " $2}' | grep -E "$RULES" | sort -u > "$W/all"
 echo "programs: $(wc -l < "$W/list")"
 echo "findings: $(wc -l < "$W/all")"
 echo "in lib/: $(grep -c '@ lib/' "$W/all")"
-for rule in "used after" "also passed as 'inout'" "into the target of the reference parameter" "escapes into" "cannot be sent to another thread"; do
+for rule in "was passed as 'inout'" "was freed" "could grow" "was moved" "also passed as 'inout'" "into the target of the reference parameter" "escapes into" "cannot be sent to another thread"; do
     echo "$rule: total $(grep -cF "$rule" "$W/all"), lib/ $(grep -F "$rule" "$W/all" | grep -c '@ lib/')"
 done
 head -${TOP:-25} "$W/all"
+if [ -n "${KEEP:-}" ]; then cp "$W/all" "$KEEP"; fi
