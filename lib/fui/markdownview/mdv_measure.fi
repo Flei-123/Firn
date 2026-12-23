@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/markdownview/mdv_measure.fi -- layout state, fonts, word widths and display items
+// Part of the fui.markdownview split; the public door is lib/fui/markdownview.fi (see lib/fui/markdownview/README.md).
+
+import std.rt
+import fui.style
+import fui.painter
+import fui.render
+import fui.markdownview.mdv_model
+
+// ====================================================================
+// LAYOUT
+// ====================================================================
+
+struct L {
+    c: *mut render.Ctx,
+    z: *mut painter.Painter,
+    v: *mut mdv_model.MdView,
+    base: f64,
+    y: f64,
+    // the line being filled
+    left: f64,
+    right: f64,
+    x: f64,
+    line_y: f64,
+    line_start: usize,
+    pend: bool,
+    last: usize,
+    at_start: bool,
+    align: i64,
+    tok_over: u32, // NIL, or the token every word placed gets (syntax colours)
+    brk: u32, // the break the next text item carries (BR_*)
+    brk_cell: u32, // set by the table: the break the next block starts with
+    gapm: f64, // web style: the bottom margin of the block laid last (collapses with the next top margin)
+    fresh: bool, // web style: the next block is the first of its container (no top margin)
+    lhk: f64, // line height factor (1.5; headings 1.3, code 1.55 in the web style)
+}
+
+fn px(l: *mut L, pt: usize) -> f64 {
+    unsafe {
+        return render.len_of((*l).c, pt)
+    }
+}
+
+fn mk_run(flags: u32, size: f64) -> painter.TextRun {
+    var r: painter.TextRun = painter.run_new(size)
+    if flags & mdv_model.FL_BOLD != 0 as u32 {
+        r = painter.run_set_weight(r, 700)
+    }
+    if flags & mdv_model.FL_ITALIC != 0 as u32 {
+        r = painter.run_set_slant(r, 1)
+    }
+    return r
+}
+
+// The monospace face for code, when the program supplied one in slot 1.
+fn font_enter(z: *mut painter.Painter, flags: u32) -> u64 {
+    if flags & mdv_model.FL_CODE != 0 as u32 {
+        let f: u64 = painter.painter_font_slot(z, 1)
+        if f != 0 {
+            let old: u64 = painter.painter_font(z)
+            painter.painter_set_font(z, f)
+            return old
+        }
+    }
+    return 0
+}
+
+fn font_leave(z: *mut painter.Painter, old: u64) {
+    if old != 0 {
+        painter.painter_set_font(z, old)
+    }
+}
+
+// a66: WORD WIDTH CACHE. A layout measured every word twice (the word and the space before it) through the shaper: ~8 us per word, so a
+// chat with a long history cost 100-300 ms per full layout (every streamed token, every older page, a picture arriving). The width of a
+// text depends on its bytes, the style flags, the size and the face only: kept in a direct-mapped table keyed by a 60-bit hash of those.
+// The face is part of the key (code runs use slot 1); a live face switch clears the table (mdv_cache_clear).
+const WC_N: usize = 16384
+static mut WC_KEY: [u64; 16384] = [0; 16384]
+static mut WC_VAL: [f64; 16384] = [0.0; 16384]
+static mut WC_HITS: i64 = 0
+static mut WC_MISSES: i64 = 0
+
+fn mdv_cache_clear() {
+    var i: usize = 0
+    while i < WC_N {
+        WC_KEY[i] = 0
+        i = i + 1
+    }
+}
+
+// (hits, misses) since start: k = 0 hits, 1 misses
+fn mdv_cache_stat(k: usize) -> i64 {
+    if k == 0 { return WC_HITS }
+    return WC_MISSES
+}
+
+// The width of the text (p, n) in a style.
+fn measure(l: *mut L, flags: u32, size: f64, p: u64, n: usize) -> f64 {
+    unsafe {
+        let old: u64 = font_enter((*l).z, flags)
+        let face: u64 = painter.painter_font((*l).z)
+        var h1: u64 = ((flags as u64) * 7919 + (face % 1000003) + ((size * 64.0) as u64) * 104729) % 1000000007
+        var h2: u64 = ((size * 64.0) as u64 + (face % 999983) * 31 + (flags as u64) * 17) % 998244353
+        var i: usize = 0
+        while i < n {
+            let b: u64 = rt.ld8(p, i) as u64
+            h1 = (h1 * 131 + b + 1) % 1000000007
+            h2 = (h2 * 257 + b + 3) % 998244353
+            i = i + 1
+        }
+        let key: u64 = ((h1 << 32) | h2) + 1
+        let slot: usize = ((h1 ^ (h2 * 2654435761 % 16384)) % 16384) as usize
+        if WC_KEY[slot] == key {
+            WC_HITS = WC_HITS + 1
+            font_leave((*l).z, old)
+            return WC_VAL[slot]
+        }
+        var r: painter.TextRun = mk_run(flags, size)
+        let w: f64 = painter.run_width((*l).z, &r, p, n)
+        font_leave((*l).z, old)
+        WC_MISSES = WC_MISSES + 1
+        WC_KEY[slot] = key
+        WC_VAL[slot] = w
+        return w
+    }
+}
+
+fn space_w(l: *mut L, flags: u32, size: f64) -> f64 {
+    unsafe {
+        var sp: [u8; 1] = [32 as u8]
+        return measure(l, flags, size, (&sp[0]) as u64, 1)
+    }
+}
+
+fn new_item(kind: u32) -> mdv_model.Item {
+    return mdv_model.Item { kind: kind, flags: 0 as u32, x: 0.0, y: 0.0, w: 0.0, h: 0.0, asc: 0.0,
+        desc: 0.0, lh: 0.0, size: 0.0, off: 0 as u32, n: 0 as u32, link: mdv_model.NIL,
+        tok: style.TOK_TEXT, tok2: mdv_model.NIL, radius: 0.0, extra: 0, brk: 0 as u32, cnode: mdv_model.NIL }
+}
+
+fn push_item(l: *mut L, it: mdv_model.Item) -> usize {
+    unsafe {
+        let i: usize = vec_len[mdv_model.Item](&(*(*l).v).items)
+        vec_push[mdv_model.Item](&(*(*l).v).items, it)
+        return i
+    }
+}
+
+fn item_at(l: *mut L, i: usize) -> *mut mdv_model.Item {
+    unsafe {
+        return vec_elem_ptr[mdv_model.Item](&(*(*l).v).items, i)
+    }
+}
+
+// A filled or ringed rectangle.
+fn add_rect(l: *mut L, kind: u32, x: f64, y: f64, w: f64, h: f64, tok: u32, radius: f64) -> usize {
+    var it: mdv_model.Item = new_item(kind)
+    it.x = x
+    it.y = y
+    it.w = w
+    it.h = h
+    it.tok = tok
+    it.radius = radius
+    return push_item(l, it)
+}
+
+// Line metrics of a text size.
+fn line_h(l: *mut L, size: f64) -> f64 {
+    unsafe {
+        return size * (*l).lhk
+    }
+}

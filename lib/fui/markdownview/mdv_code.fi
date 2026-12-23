@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/markdownview/mdv_code.fi -- code blocks and the highlight cache
+// Part of the fui.markdownview split; the public door is lib/fui/markdownview.fi (see lib/fui/markdownview/README.md).
+
+import std.rt
+import markdown.doc
+import fui.style
+import fui.painter
+import fui.mdspec
+import highlight.highlight
+import fui.markdownview.mdv_config
+import fui.markdownview.mdv_line
+import fui.markdownview.mdv_measure
+import fui.markdownview.mdv_model
+import fui.markdownview.mdv_web
+
+// the first span that ends after octet `pos` (spans tile the text, sorted)
+fn hl_first_span(spans: *mut Vec[highlight.HlSpan], pos: usize) -> usize {
+    unsafe {
+        var lo: usize = 0
+        var hi: usize = vec_len[highlight.HlSpan](spans)
+        while lo < hi {
+            let mid: usize = (lo + hi) / 2
+            let sp: *mut highlight.HlSpan = vec_elem_ptr[highlight.HlSpan](spans, mid)
+            if (*sp).start + (*sp).len <= pos {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+}
+
+// a66: HIGHLIGHT CACHE. Tokenizing a code block (regex rules) cost ~0.8 ms for six lines, on EVERY layout: a chat with 60 code blocks
+// spent 49 of its 67 ms layout there (every streamed token, every older page). The spans of a block depend on its language and bytes only:
+// kept in a pool (parallel u32 arrays) behind a direct-mapped table keyed by a 60-bit hash. A full pool clears everything.
+const HC_SLOTS: usize = 1024
+const HC_POOL: usize = 32768
+static mut HC_KEY: [u64; 1024] = [0; 1024]
+static mut HC_OFF: [u32; 1024] = [0 as u32; 1024]
+static mut HC_CNT: [u32; 1024] = [0 as u32; 1024]
+static mut HC_S: [u32; 32768] = [0 as u32; 32768]
+static mut HC_L: [u32; 32768] = [0 as u32; 32768]
+static mut HC_K: [u8; 32768] = [0 as u8; 32768]
+static mut HC_TOP: usize = 0
+const HC_BUDGET: i64 = 3
+static mut HC_LEFT: i64 = 3
+static mut HC_PENDING: bool = false
+static mut HC_POLLS: i64 = 0
+static mut HC_HITS: i64 = 0
+static mut HC_MISSES: i64 = 0
+
+// a66: true while code blocks still wait for their highlighting (the host paints again; every paint finishes a few more)
+// (safety: the answer turns false after 8 polls without a layout in between, e.g. when the chat page is not on screen)
+fn mdv_hl_pending() -> bool {
+    if !HC_PENDING { return false }
+    HC_POLLS = HC_POLLS + 1
+    return HC_POLLS <= 8
+}
+
+fn hl_cache_clear() {
+    var i: usize = 0
+    while i < HC_SLOTS {
+        HC_KEY[i] = 0
+        i = i + 1
+    }
+    HC_TOP = 0
+}
+
+// (hits, misses) since start: k = 0 hits, 1 misses
+fn mdv_hl_stat(k: usize) -> i64 {
+    if k == 0 { return HC_HITS }
+    return HC_MISSES
+}
+
+fn hl_cached(h: *mut highlight.Highlighter, lang: u32, p: u64, n: usize, out: *mut Vec[highlight.HlSpan]) -> bool {
+    unsafe {
+        var h1: u64 = (lang as u64) + 17
+        var h2: u64 = (lang as u64) * 3 + 5
+        var i: usize = 0
+        while i < n {
+            let b: u64 = rt.ld8(p, i) as u64
+            h1 = (h1 * 131 + b + 1) % 1000000007
+            h2 = (h2 * 257 + b + 3) % 998244353
+            i = i + 1
+        }
+        let key: u64 = ((h1 << 32) | h2) + (n as u64) * 1000003 + 1
+        // linear probing (8 slots): two blocks with the same home slot must not evict each other on every layout (that would never settle)
+        let home: usize = (key % 1024) as usize
+        var slot: usize = home
+        var pr: usize = 0
+        var found: bool = false
+        var free: usize = 1024
+        while pr < 8 {
+            let sx: usize = (home + pr) % 1024
+            if HC_KEY[sx] == key {
+                slot = sx
+                found = true
+                pr = 8
+            } else {
+                if HC_KEY[sx] == 0 && free == 1024 { free = sx }
+                pr = pr + 1
+            }
+        }
+        if found {
+            HC_HITS = HC_HITS + 1
+            vec_clear[highlight.HlSpan](out)
+            let o: usize = HC_OFF[slot] as usize
+            let c: usize = HC_CNT[slot] as usize
+            var k: usize = 0
+            while k < c {
+                vec_push[highlight.HlSpan](out, highlight.HlSpan { start: HC_S[o + k] as usize, len: HC_L[o + k] as usize, kind: HC_K[o + k] as u32 })
+                k = k + 1
+            }
+            return true
+        }
+        // a66: at most HC_BUDGET new blocks are tokenized per layout; the rest is laid out plain this time and finished by the next layouts
+        // (mdv_hl_pending tells the host to paint again). Keeps a page of 20 fresh code blocks from stalling one frame.
+        if HC_LEFT == 0 {
+            HC_PENDING = true
+            return false
+        }
+        HC_LEFT = HC_LEFT - 1
+        HC_MISSES = HC_MISSES + 1
+        if !highlight.hl_tokenize(h, lang, p, n, out) {
+            return false
+        }
+        let c: usize = vec_len[highlight.HlSpan](out)
+        if c > HC_POOL {
+            return true
+        }
+        if HC_TOP + c > HC_POOL {
+            hl_cache_clear()
+        }
+        var k: usize = 0
+        while k < c {
+            let sp: *mut highlight.HlSpan = vec_elem_ptr[highlight.HlSpan](out, k)
+            HC_S[HC_TOP + k] = (*sp).start as u32
+            HC_L[HC_TOP + k] = (*sp).len as u32
+            HC_K[HC_TOP + k] = (*sp).kind as u8
+            k = k + 1
+        }
+        if free != 1024 { slot = free } else { slot = home }
+        HC_KEY[slot] = key
+        HC_OFF[slot] = HC_TOP as u32
+        HC_CNT[slot] = c as u32
+        HC_TOP = HC_TOP + c
+        return true
+    }
+}
+
+fn lay_code(l: *mut mdv_measure.L, n: u32, x0: f64, w: f64) {
+    unsafe {
+        let d: *mut doc.Doc = &(*(*l).v).d
+        let base: f64 = (*l).base
+        var pad: f64 = mdv_measure.px(l, 10)
+        var padt: f64 = pad
+        var size: f64 = base * 0.92
+        var bgtok: u32 = style.TOK_SURFACE
+        var bgr: f64 = mdv_measure.px(l, 6)
+        let sp: *mut mdspec.Spec = &(*(*l).v).sp
+        if mdv_config.web_of((*l).v) {
+            pad = mdv_web.wpx(l, (*sp).pre_padx)
+            padt = mdv_web.wpx(l, (*sp).pre_padt)
+            size = base * (*sp).pre_k
+            bgtok = mdv_config.G_CODEBG_TOK
+            bgr = mdv_web.wpx(l, (*sp).pre_radius)
+        }
+        let t: doc.Slice = doc.node_text(d, n)
+        let q: *mut doc.Node = doc.node_at(d, n)
+        let toff: u32 = (*q).txt
+        let bg: usize = mdv_measure.add_rect(l, mdv_model.IT_RECT, x0, (*l).y, w, 0.0, bgtok, bgr)
+        let y0: f64 = (*l).y
+        if mdv_config.web_of((*l).v) && !(*sp).code_head {
+            (*l).lhk = (*sp).pre_lhk
+        }
+        if mdv_config.web_of((*l).v) && (*sp).code_head {
+            // the head: the language (dim, small) above a thin rule, 39.8 high like the web's .code-head
+            let hh: f64 = mdv_web.wpx(l, 39.8)
+            let info: doc.Slice = doc.node_url(d, n)
+            let off: u32 = rt.buf_len(&(*(*l).v).vpool) as u32
+            var nn: usize = 12
+            if info.n > 0 {
+                nn = info.n
+                if nn > 24 { nn = 24 }
+                rt.buf_push_bytes(&(*(*l).v).vpool, info.p, nn)
+            } else {
+                rt.buf_push_bytes(&(*(*l).v).vpool, "code".p as u64, 4)
+                nn = 4
+            }
+            let lsz: f64 = base * 12.0 / 14.0
+            let tw: f64 = mdv_measure.measure(l, 0 as u32, lsz, rt.buf_ptr(&(*(*l).v).vpool) + (off as u64), nn)
+            var lt: mdv_model.Item = mdv_measure.new_item(mdv_model.IT_TEXT)
+            lt.flags = mdv_model.FL_VPOOL
+            lt.size = lsz
+            lt.asc = painter.font_ascent((*l).z, lsz)
+            lt.desc = painter.font_descent((*l).z, lsz)
+            lt.lh = lsz * 1.5
+            lt.w = tw
+            lt.x = x0 + mdv_web.wpx(l, 12.0)
+            lt.y = y0 + (hh - lt.asc - lt.desc) / 2.0
+            lt.off = off
+            lt.n = nn as u32
+            lt.tok = style.TOK_TEXT_MUTED
+            lt.brk = mdv_model.BR_PARA
+            let rl: usize = mdv_measure.push_item(l, lt)
+            let sep: usize = mdv_measure.add_rect(l, mdv_model.IT_RECT, x0, y0 + hh - mdv_measure.px(l, 1), w, mdv_measure.px(l, 1), style.TOK_BORDER, 0.0)
+            if mdv_config.G_COPY_N > 0 {
+                // the copy button: dim label at the right end of the head; its link record is the block's own (valid) slice, the item says "copy"
+                let coff: u32 = rt.buf_len(&(*(*l).v).vpool) as u32
+                rt.buf_push_bytes(&(*(*l).v).vpool, mdv_config.G_COPY_P, mdv_config.G_COPY_N)
+                let cw: f64 = mdv_measure.measure(l, 0 as u32, lsz, rt.buf_ptr(&(*(*l).v).vpool) + (coff as u64), mdv_config.G_COPY_N)
+                var ct: mdv_model.Item = mdv_measure.new_item(mdv_model.IT_TEXT)
+                ct.flags = mdv_model.FL_VPOOL
+                ct.size = lsz
+                ct.asc = painter.font_ascent((*l).z, lsz)
+                ct.desc = painter.font_descent((*l).z, lsz)
+                ct.lh = lsz * 1.5
+                ct.w = cw
+                ct.x = x0 + w - mdv_web.wpx(l, 12.0) - cw
+                ct.y = y0 + (hh - ct.asc - ct.desc) / 2.0
+                ct.off = coff
+                ct.n = mdv_config.G_COPY_N as u32
+                ct.tok = style.TOK_TEXT_MUTED
+                ct.brk = mdv_model.BR_PARA
+                ct.cnode = n
+                let cq: *mut doc.Node = doc.node_at(d, n)
+                ct.link = vec_len[mdv_model.LinkRec](&(*(*l).v).link_tab) as u32
+                vec_push[mdv_model.LinkRec](&(*(*l).v).link_tab, mdv_model.LinkRec { off: (*cq).url, n: (*cq).url_n })
+                let cr: usize = mdv_measure.push_item(l, ct)
+            }
+            (*l).y = y0 + hh
+            (*l).lhk = (*sp).pre_lhk
+        }
+        // the language of a fenced block: its info string
+        var hl_lang: u32 = highlight.HL_NONE
+        if (*(*l).v).hl_on {
+            let info: doc.Slice = doc.node_url(d, n)
+            if info.n > 0 {
+                hl_lang = highlight.hl_language(str { p: rt.ptr_of(info.p), n: info.n })
+            }
+        }
+        if hl_lang != highlight.HL_NONE {
+            if !hl_cached(&(*(*l).v).hl, hl_lang, t.p, t.n, &(*(*l).v).hl_spans) {
+                hl_lang = highlight.HL_NONE
+            }
+        }
+        if mdv_config.web_of((*l).v) {
+            (*l).y = (*l).y + padt
+        } else {
+            (*l).y = (*l).y + pad
+        }
+        // line by line; every line may wrap
+        var i: usize = 0
+        while i <= t.n {
+            var e: usize = i
+            while e < t.n && rt.ld8(t.p, e) != 10 as u8 {
+                e = e + 1
+            }
+            if i == t.n {
+                break
+            }
+            // a line of code is ONE word that wraps by cutting (spaces count)
+            (*l).left = x0 + pad
+            (*l).right = x0 + w - pad
+            (*l).x = (*l).left
+            (*l).line_y = (*l).y
+            if i == 0 {
+                (*l).brk = mdv_model.BR_PARA
+            } else {
+                (*l).brk = mdv_model.BR_LINE
+            }
+            (*l).line_start = vec_len[mdv_model.Item](&(*(*l).v).items)
+            (*l).pend = false
+            (*l).at_start = true
+            (*l).last = (*l).line_start
+            if e > i {
+                if hl_lang != highlight.HL_NONE {
+                    // the line as pieces of one kind each (a piece never crosses a line end)
+                    var si: usize = hl_first_span(&(*(*l).v).hl_spans, i)
+                    var at: usize = i
+                    while at < e && si < vec_len[highlight.HlSpan](&(*(*l).v).hl_spans) {
+                        let span: *mut highlight.HlSpan = vec_elem_ptr[highlight.HlSpan](&(*(*l).v).hl_spans, si)
+                        var pe: usize = (*span).start + (*span).len
+                        if pe > e {
+                            pe = e
+                        }
+                        if pe > at {
+                            if (*span).kind != highlight.TK_PLAIN {
+                                (*l).tok_over = mdv_model.TOK_SYN + (*span).kind
+                            }
+                            mdv_line.place_word(l, 0 as u32, toff + (at as u32), pe - at, mdv_model.FL_CODE, size, mdv_model.NIL)
+                            (*l).tok_over = mdv_model.NIL
+                            at = pe
+                        }
+                        si = si + 1
+                    }
+                } else {
+                    mdv_line.place_word(l, 0 as u32, toff + (i as u32), e - i, mdv_model.FL_CODE, size, mdv_model.NIL)
+                }
+            } else {
+                // an empty line still takes a line
+                var it: mdv_model.Item = mdv_measure.new_item(mdv_model.IT_TEXT)
+                it.flags = mdv_model.FL_CODE
+                it.size = size
+                it.x = (*l).left
+                let old: u64 = mdv_measure.font_enter((*l).z, mdv_model.FL_CODE)
+                it.asc = painter.font_ascent((*l).z, size)
+                it.desc = painter.font_descent((*l).z, size)
+                mdv_measure.font_leave((*l).z, old)
+                it.lh = mdv_measure.line_h(l, size)
+                it.n = 0 as u32
+                it.brk = (*l).brk
+                (*l).brk = 0 as u32
+                let r: usize = mdv_measure.push_item(l, it)
+            }
+            mdv_line.flush_line(l)
+            i = e + 1
+        }
+        if mdv_config.web_of((*l).v) {
+            (*l).y = (*l).y + padt
+            (*l).lhk = (*sp).lhk
+        } else {
+            (*l).y = (*l).y + pad
+        }
+        let it: *mut mdv_model.Item = mdv_measure.item_at(l, bg)
+        (*it).h = (*l).y - y0
+        let ring: usize = mdv_measure.add_rect(l, mdv_model.IT_RING, x0, y0, w, (*l).y - y0, style.TOK_BORDER, bgr)
+        if !mdv_config.web_of((*l).v) {
+            (*l).y = (*l).y + base * 0.8
+        }
+    }
+}

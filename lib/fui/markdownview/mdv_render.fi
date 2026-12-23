@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/markdownview/mdv_render.fi -- paint entry point and selection highlight
+// Part of the fui.markdownview split; the public door is lib/fui/markdownview.fi (see lib/fui/markdownview/README.md).
+
+import fui.style
+import fui.painter
+import fui.render
+import fui.viewport
+import fui.markdownview.mdv_draw
+import fui.markdownview.mdv_measure
+import fui.markdownview.mdv_model
+import fui.markdownview.mdv_select
+
+// Paint the view into its rectangle (mdv_set_rect). Lays out first if needed.
+fn mdv_paint(v: *mut mdv_model.MdView, c: *mut render.Ctx) {
+    unsafe {
+        mdv_draw.ensure_layout(v, c)
+        if (*v).anc_on {
+            (*v).anc_on = false
+            let grown: f64 = (*v).total_h - (*v).anc_h
+            if grown > 0.0 { viewport.viewport_shift(&(*v).vp, grown) }
+        }
+        let z: *mut painter.Painter = render.ctx_painter(c)
+        if (*v).bg_tok != mdv_model.NIL {
+            painter.surface(z, viewport.viewport_x(&(*v).vp), viewport.viewport_y(&(*v).vp),
+                viewport.viewport_w(&(*v).vp), viewport.viewport_h(&(*v).vp), mdv_draw.tokc(c, (*v).bg_tok))
+        }
+        let ox: f64 = viewport.viewport_content_x(&(*v).vp)
+        let oy: f64 = viewport.viewport_content_y(&(*v).vp)
+        let top: f64 = viewport.viewport_off_y(&(*v).vp)
+        let bot: f64 = top + viewport.viewport_inner_h(&(*v).vp)
+        if viewport.viewport_begin(c, &(*v).vp) {
+            let n: usize = vec_len[mdv_model.Item](&(*v).items)
+            // pass 1: the grounds of inline code (behind the text)
+            var i: usize = 0
+            while i < n {
+                let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, i)
+                if (*it).y + (*it).h + (*it).lh >= top && (*it).y <= bot {
+                    if (*it).kind == mdv_model.IT_TEXT && (*it).link != mdv_model.NIL && mdv_draw.chip_kind(v, (*it).link) != 0 as u32 {
+                        mdv_draw.paint_chip_ground(v, c, i, ox, oy)
+                    }
+                    if (*it).kind == mdv_model.IT_TEXT && ((*it).flags & mdv_model.FL_CODE) != 0 as u32 {
+                        // a code BLOCK has the rectangle of its block; inline code
+                        // is told apart by the padding flags (or sits in the middle
+                        // of a span)
+                        if ((*it).flags & (mdv_model.FL_CODE_FIRST | mdv_model.FL_CODE_LAST)) != 0 as u32 || is_inline_code(v, i) {
+                            mdv_draw.paint_code_ground(v, c, it, ox, oy)
+                        }
+                    }
+                }
+                i = i + 1
+            }
+            if mdv_select.mdv_has_selection(v) {
+                paint_selection(v, c, ox, oy, top, bot)
+            }
+            i = 0
+            while i < n {
+                let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, i)
+                var ih: f64 = (*it).h
+                if (*it).kind == mdv_model.IT_TEXT {
+                    ih = (*it).asc + (*it).desc
+                }
+                if (*it).y + ih + 2.0 >= top && (*it).y <= bot {
+                    mdv_draw.paint_item(v, c, it, ox, oy)
+                }
+                i = i + 1
+            }
+            viewport.viewport_end(c, &(*v).vp)
+        }
+        viewport.viewport_draw_bars(c, &(*v).vp)
+    }
+}
+
+// The selection behind the text: the selected part of every word, and the blank between two
+// selected words of one line.
+fn paint_selection(v: *mut mdv_model.MdView, c: *mut render.Ctx, ox: f64, oy: f64, top: f64, bot: f64) {
+    unsafe {
+        let z: *mut painter.Painter = render.ctx_painter(c)
+        let selcol: u32 = render.color_of(c, style.color_token(style.TOK_SELECTION))
+        var li: usize = 0
+        var lo: usize = 0
+        var hi: usize = 0
+        var ho: usize = 0
+        mdv_select.sel_range(v, &li, &lo, &hi, &ho)
+        let n: usize = vec_len[mdv_model.Item](&(*v).items)
+        var i: usize = li
+        while i <= hi && i < n {
+            let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, i)
+            if (*it).kind == mdv_model.IT_TEXT && (*it).n > 0 as u32 && (*it).y + (*it).asc + (*it).desc >= top && (*it).y <= bot {
+                var a: usize = 0
+                var b: usize = (*it).n as usize
+                if i == li {
+                    a = lo
+                }
+                if i == hi && ho < b {
+                    b = ho
+                }
+                if b > a {
+                    var r: painter.TextRun = mdv_measure.mk_run((*it).flags, (*it).size)
+                    let old: u64 = mdv_measure.font_enter(z, (*it).flags)
+                    painter.run_sel_draw(z, &r, ox + (*it).x, oy + (*it).y, (*it).asc + (*it).desc, mdv_select.item_ptr(v, it),
+                        (*it).n as usize, a, b, selcol)
+                    mdv_measure.font_leave(z, old)
+                    // the gap to the next word, if that is selected too
+                    if b == (*it).n as usize && i < hi && i + 1 < n {
+                        let nx: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, i + 1)
+                        if (*nx).kind == mdv_model.IT_TEXT && (*nx).n > 0 as u32 && (*nx).brk == mdv_model.BR_NONE
+                        && (*nx).y > (*it).y - 1.0 && (*nx).y < (*it).y + 1.0 && (*nx).x > (*it).x + (*it).w {
+                            painter.surface(z, ox + (*it).x + (*it).w, oy + (*it).y, (*nx).x - ((*it).x + (*it).w),
+                                (*it).asc + (*it).desc, selcol)
+                        }
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Is this CODE item in the middle of an inline span (neither first nor
+// last word)? Then its ground continues the span. The neighbours decide.
+fn is_inline_code(v: *mut mdv_model.MdView, i: usize) -> bool {
+    unsafe {
+        if i == 0 {
+            return false
+        }
+        // an inline span's middle words sit between a CODE_FIRST and a CODE_LAST
+        var k: usize = i
+        while k > 0 {
+            k = k - 1
+            let p: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, k)
+            if (*p).kind != mdv_model.IT_TEXT || ((*p).flags & mdv_model.FL_CODE) == 0 as u32 {
+                return false
+            }
+            if ((*p).flags & mdv_model.FL_CODE_LAST) != 0 as u32 {
+                return false
+            }
+            if ((*p).flags & mdv_model.FL_CODE_FIRST) != 0 as u32 {
+                return true
+            }
+        }
+        return false
+    }
+}

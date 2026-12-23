@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/markdownview/mdv_clip.fi -- word/block selection, selected text, copy
+// Part of the fui.markdownview split; the public door is lib/fui/markdownview.fi (see lib/fui/markdownview/README.md).
+
+import std.rt
+import fui.editor
+import fui.markdownview.mdv_model
+import fui.markdownview.mdv_select
+
+// character classes for words: 0 blank, 1 letters/digits/_/non-ASCII, 2 other
+fn cclass(ch: u8) -> u32 {
+    if ch == 32 as u8 || ch == 9 as u8 || ch == 10 as u8 {
+        return 0 as u32
+    }
+    if (ch >= 48 as u8 && ch <= 57 as u8) || (ch >= 65 as u8 && ch <= 90 as u8) || (ch >= 97 as u8 && ch <= 122 as u8)
+    || ch == 95 as u8 || ch >= 128 as u8 {
+        return 1 as u32
+    }
+    return 2 as u32
+}
+
+// The word around (item, off): the run of the same class inside the item.
+fn word_in_item(v: *mut mdv_model.MdView, item: usize, off: usize, lo: *mut usize, hi: *mut usize) {
+    unsafe {
+        let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, item)
+        let p: u64 = mdv_select.item_ptr(v, it)
+        let n: usize = (*it).n as usize
+        var at: usize = off
+        if at >= n {
+            if n == 0 {
+                *lo = 0
+                *hi = 0
+                return
+            }
+            at = n - 1
+        }
+        let cl: u32 = cclass(rt.ld8(p, at))
+        var a: usize = at
+        while a > 0 && cclass(rt.ld8(p, a - 1)) == cl {
+            a = a - 1
+        }
+        var b: usize = at + 1
+        while b < n && cclass(rt.ld8(p, b)) == cl {
+            b = b + 1
+        }
+        *lo = a
+        *hi = b
+    }
+}
+
+// The block around an item: from the item that starts it (BR_PARA) to the one before the next.
+fn block_of(v: *mut mdv_model.MdView, item: usize, a: *mut usize, b: *mut usize) {
+    unsafe {
+        let n: usize = vec_len[mdv_model.Item](&(*v).items)
+        var s: usize = item
+        while s > 0 {
+            let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, s)
+            if (*it).kind == mdv_model.IT_TEXT && (*it).brk == mdv_model.BR_PARA {
+                break
+            }
+            s = s - 1
+        }
+        var e: usize = item + 1
+        while e < n {
+            let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, e)
+            if (*it).kind == mdv_model.IT_TEXT && (*it).brk == mdv_model.BR_PARA {
+                break
+            }
+            e = e + 1
+        }
+        // the last text item of the block
+        var last: usize = item
+        var k: usize = s
+        while k < e {
+            let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, k)
+            if (*it).kind == mdv_model.IT_TEXT && (*it).n > 0 as u32 {
+                last = k
+            }
+            k = k + 1
+        }
+        *a = s
+        *b = last
+    }
+}
+
+// Appends the selected text to `out`: the words as they stand, a blank between words, a line
+// break where the document has one (code lines, hard breaks), a blank line between blocks,
+// a tab between table cells. Returns the octets added.
+fn mdv_selection_text(v: *mut mdv_model.MdView, out: *mut rt.Buf) -> usize {
+    unsafe {
+        if !mdv_select.mdv_has_selection(v) {
+            return 0
+        }
+        var li: usize = 0
+        var lo: usize = 0
+        var hi: usize = 0
+        var ho: usize = 0
+        mdv_select.sel_range(v, &li, &lo, &hi, &ho)
+        let n: usize = vec_len[mdv_model.Item](&(*v).items)
+        let start_len: usize = rt.buf_len(out)
+        var prev: *mut mdv_model.Item = 0 as *mut mdv_model.Item
+        var emitted: bool = false
+        var i: usize = li
+        while i <= hi && i < n {
+            let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, i)
+            if mdv_select.is_text_item(it) {
+                var a: usize = 0
+                var b: usize = (*it).n as usize
+                if i == li {
+                    a = lo
+                }
+                if i == hi {
+                    b = ho
+                }
+                if b > (*it).n as usize {
+                    b = (*it).n as usize
+                }
+                if (*it).n > 0 as u32 && b <= a {
+                    i = i + 1
+                    continue
+                }
+                if emitted {
+                    if (*it).brk == mdv_model.BR_PARA {
+                        rt.buf_push(out, 10 as u8)
+                        rt.buf_push(out, 10 as u8)
+                    } else if (*it).brk == mdv_model.BR_LINE {
+                        rt.buf_push(out, 10 as u8)
+                    } else if (*it).brk == mdv_model.BR_CELL {
+                        rt.buf_push(out, 9 as u8)
+                    } else if (*it).n > 0 as u32 {
+                        // a word after a word: a blank where there is a gap (or a soft line wrap)
+                        let same_line: bool = (*prev).y + 1.0 > (*it).y && (*prev).y - 1.0 < (*it).y
+                        if !same_line || (*it).x > (*prev).x + (*prev).w + 0.5 {
+                            rt.buf_push(out, 32 as u8)
+                        }
+                    }
+                }
+                if (*it).n > 0 as u32 {
+                    rt.buf_push_bytes(out, mdv_select.item_ptr(v, it) + a as u64, b - a)
+                    emitted = true
+                    prev = it
+                } else if emitted {
+                    prev = it
+                }
+            }
+            i = i + 1
+        }
+        return rt.buf_len(out) - start_len
+    }
+}
+
+// Ctrl+C: the selection to the clipboard hook. False when nothing is selected or the platform refused.
+fn mdv_copy(v: *mut mdv_model.MdView) -> bool {
+    unsafe {
+        if !mdv_select.mdv_has_selection(v) || !(*v).has_clip {
+            return false
+        }
+        var b: rt.Buf = rt.buf_new()
+        let n: usize = mdv_selection_text(v, &b)
+        var ok: bool = false
+        if n > 0 {
+            let f: fn(u64, usize) -> bool = (*v).clip_write
+            ok = f(rt.buf_ptr(&b), n)
+        }
+        rt.buf_free(&b)
+        return ok
+    }
+}
+
+// Ctrl+A and Ctrl+C: `cp` is the character or the control character 1 / 3, `mods` as editor.MOD_*.
+fn mdv_char(v: *mut mdv_model.MdView, cp: u32, mods: u32) -> bool {
+    var k: u32 = 0
+    if cp >= 1 as u32 && cp <= 26 as u32 {
+        k = cp + 96 as u32
+    } else if (mods & editor.MOD_CTRL) != 0 as u32 {
+        if cp >= 65 as u32 && cp <= 90 as u32 {
+            k = cp + 32 as u32
+        } else if cp >= 97 as u32 && cp <= 122 as u32 {
+            k = cp
+        }
+    }
+    if k == 97 as u32 {
+        mdv_select.mdv_select_all(v)
+        return true
+    }
+    if k == 99 as u32 {
+        let ok: bool = mdv_copy(v)
+        return true
+    }
+    return false
+}

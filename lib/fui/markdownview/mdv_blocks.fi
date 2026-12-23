@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/markdownview/mdv_blocks.fi -- block dispatch, headings, quotes, bubbles, table measuring
+// Part of the fui.markdownview split; the public door is lib/fui/markdownview.fi (see lib/fui/markdownview/README.md).
+
+import std.rt
+import markdown.doc
+import fui.style
+import fui.markdownview.mdv_code
+import fui.markdownview.mdv_config
+import fui.markdownview.mdv_containers
+import fui.markdownview.mdv_inline
+import fui.markdownview.mdv_measure
+import fui.markdownview.mdv_model
+import fui.markdownview.mdv_view
+import fui.markdownview.mdv_web
+
+fn lay_bubble(l: *mut mdv_measure.L, n: u32, x0: f64, w: f64, tight: bool, flags: u32) {
+    unsafe {
+        let base: f64 = (*l).base
+        let padx: f64 = mdv_measure.px(l, 14)
+        let pady: f64 = mdv_measure.px(l, 9)
+        let maxw: f64 = w * 0.8
+        let bg: usize = mdv_measure.add_rect(l, mdv_model.IT_RECT, x0, (*l).y, maxw, 0.0, mdv_model.G_BUBBLE_TOK, mdv_measure.px(l, mdv_config.G_BUBBLE_R))
+        let first: usize = vec_len[mdv_model.Item](&(*(*l).v).items)
+        let y0: f64 = (*l).y
+        (*l).y = (*l).y + pady
+        lay_children(l, n, x0 + padx, maxw - 2.0 * padx, true, flags)
+        // the text extent decides the width; the bubble then moves to the right edge
+        let last: usize = vec_len[mdv_model.Item](&(*(*l).v).items)
+        var maxr: f64 = x0 + padx
+        var i: usize = first
+        while i < last {
+            let it: *mut mdv_model.Item = mdv_measure.item_at(l, i)
+            if (*it).x + (*it).w > maxr {
+                maxr = (*it).x + (*it).w
+            }
+            i = i + 1
+        }
+        let bw: f64 = maxr - x0 + padx
+        let dx: f64 = (x0 + w) - (x0 + bw)
+        i = first
+        while i < last {
+            let it: *mut mdv_model.Item = mdv_measure.item_at(l, i)
+            (*it).x = (*it).x + dx
+            i = i + 1
+        }
+        let b: *mut mdv_model.Item = mdv_measure.item_at(l, bg)
+        (*b).x = x0 + dx
+        (*b).w = bw
+        (*l).y = (*l).y + pady
+        (*b).h = (*l).y - y0
+        let okb: bool = vec_push[mdv_model.MetaRec](&(*(*l).v).bub_tab, mdv_model.MetaRec { x: (*b).x, y: y0, w: (*b).w, h: (*b).h })
+        (*l).y = (*l).y + base * 0.5
+    }
+}
+
+// ------------------------------------------------------- measuring (tables)
+
+// The narrowest (longest word) and the widest (all on one line) a block's
+// inline content gets.
+fn extents(l: *mut mdv_measure.L, parent: u32, flags: u32, size: f64, minw: *mut f64, maxw: *mut f64, run: *mut f64) {
+    unsafe {
+        let d: *mut doc.Doc = &(*(*l).v).d
+        var c: u32 = doc.node_first(d, parent)
+        while c != doc.NIL {
+            let k: u32 = doc.node_kind(d, c)
+            if k == doc.K_TEXT || k == doc.K_CODE {
+                let q: *mut doc.Node = doc.node_at(d, c)
+                var f: u32 = flags
+                var sz: f64 = size
+                if k == doc.K_CODE {
+                    f = f | mdv_model.FL_CODE
+                    sz = size * 0.92
+                }
+                let p: u64 = doc.pool_ptr(d) + ((*q).txt as u64)
+                let n: usize = (*q).txt_n as usize
+                var i: usize = 0
+                while i < n {
+                    if mdv_inline.is_sp(rt.ld8(p, i)) {
+                        *run = *run + mdv_measure.space_w(l, f, sz)
+                        while i < n && mdv_inline.is_sp(rt.ld8(p, i)) {
+                            i = i + 1
+                        }
+                    } else {
+                        let s: usize = i
+                        while i < n && !mdv_inline.is_sp(rt.ld8(p, i)) {
+                            i = i + 1
+                        }
+                        let w: f64 = mdv_measure.measure(l, f, sz, p + (s as u64), i - s)
+                        *run = *run + w
+                        if w > *minw {
+                            *minw = w
+                        }
+                    }
+                }
+            } else if k == doc.K_SOFTBREAK {
+                *run = *run + mdv_measure.space_w(l, flags, size)
+            } else if k == doc.K_HARDBREAK {
+                if *run > *maxw {
+                    *maxw = *run
+                }
+                *run = 0.0
+            } else if k == doc.K_IMAGE {
+                let w: f64 = size * 8.0
+                if w > *minw {
+                    *minw = w
+                }
+                *run = *run + w
+            } else {
+                var f: u32 = flags
+                if k == doc.K_STRONG {
+                    f = f | mdv_model.FL_BOLD
+                } else if k == doc.K_EMPH {
+                    f = f | mdv_model.FL_ITALIC
+                }
+                extents(l, c, f, size, minw, maxw, run)
+            }
+            c = doc.node_next(d, c)
+        }
+    }
+}
+
+// ------------------------------------------------------------- the blocks
+
+fn heading_scale(level: i64) -> f64 {
+    if level == 1 as i64 { return 2.0 }
+    if level == 2 as i64 { return 1.5 }
+    if level == 3 as i64 { return 1.25 }
+    if level == 4 as i64 { return 1.1 }
+    if level == 5 as i64 { return 1.0 }
+    return 0.9
+}
+
+// A "rail" block quote (the app's tool steps): its FIRST child is a thematic break ("> ***"), which is not drawn.
+// The rest is laid out dim, indented behind a thin vertical line (web: .tool-group-body, border-left 1px).
+fn quote_is_rail(d: *mut doc.Doc, n: u32) -> bool {
+    let f: u32 = doc.node_first(d, n)
+    if f == doc.NIL { return false }
+    return doc.node_kind(d, f) == doc.K_THEMATIC
+}
+
+// A "thought rail" (the app's reasoning text): a rail block quote whose SECOND child is also a thematic break. Web .think-body: a 2 px
+// line at the left (6 px in), 12 px padding, 6 px above and below, text 12.5 px dim. Lines are 1.5 of the size here (web: 1.55).
+fn quote_is_thought(d: *mut doc.Doc, n: u32) -> bool {
+    let s: u32 = doc.node_next(d, doc.node_first(d, n))
+    if s == doc.NIL { return false }
+    return doc.node_kind(d, s) == doc.K_THEMATIC
+}
+
+fn lay_thought(l: *mut mdv_measure.L, n: u32, x0: f64, w: f64, flags: u32) {
+    unsafe {
+        let d: *mut doc.Doc = &(*(*l).v).d
+        let y0: f64 = (*l).y
+        let bar: usize = mdv_measure.add_rect(l, mdv_model.IT_RECT, x0 + mdv_web.wpx(l, 6.0), y0, mdv_web.wpx(l, 2.0), 0.0, style.TOK_BORDER, 0.0)
+        (*l).y = (*l).y + mdv_web.wpx(l, 6.0)
+        let base0: f64 = (*l).base
+        (*l).base = base0 * 12.5 / 14.0
+        let lead: f64 = mdv_web.wpx(l, 20.0)
+        var c: u32 = doc.node_next(d, doc.node_next(d, doc.node_first(d, n)))
+        while c != doc.NIL {
+            lay_block(l, c, x0 + lead, w - lead, true, flags | mdv_model.FL_MUTED)
+            c = doc.node_next(d, c)
+        }
+        (*l).base = base0
+        (*l).y = (*l).y + mdv_web.wpx(l, 6.0)
+        let it: *mut mdv_model.Item = mdv_measure.item_at(l, bar)
+        (*it).h = (*l).y - y0
+    }
+}
+
+fn lay_rail(l: *mut mdv_measure.L, n: u32, x0: f64, w: f64, flags: u32) {
+    unsafe {
+        let d: *mut doc.Doc = &(*(*l).v).d
+        if quote_is_thought(d, n) {
+            lay_thought(l, n, x0, w, flags)
+            return
+        }
+        let y0: f64 = (*l).y
+        let bar: usize = mdv_measure.add_rect(l, mdv_model.IT_RECT, x0 + mdv_measure.px(l, 3), y0, mdv_measure.px(l, 1), 0.0, style.TOK_BORDER, 0.0)
+        let ind: f64 = mdv_measure.px(l, 14)
+        var c: u32 = doc.node_next(d, doc.node_first(d, n))
+        while c != doc.NIL {
+            lay_block(l, c, x0 + ind, w - ind, true, flags | mdv_model.FL_MUTED)
+            (*l).y = (*l).y + mdv_measure.px(l, 2)
+            c = doc.node_next(d, c)
+        }
+        let it: *mut mdv_model.Item = mdv_measure.item_at(l, bar)
+        var hh: f64 = (*l).y - y0 - mdv_measure.px(l, 3)
+        if hh < 0.0 {
+            hh = (*l).y - y0
+        }
+        (*it).h = hh
+        (*l).y = (*l).y + mdv_measure.px(l, 3)
+    }
+}
+
+fn lay_children(l: *mut mdv_measure.L, parent: u32, x0: f64, w: f64, tight: bool, flags: u32) {
+    unsafe {
+        let d: *mut doc.Doc = &(*(*l).v).d
+        var c: u32 = doc.node_first(d, parent)
+        while c != doc.NIL {
+            lay_block(l, c, x0, w, tight, flags)
+            c = doc.node_next(d, c)
+        }
+    }
+}
+
+fn lay_block(l: *mut mdv_measure.L, n: u32, x0: f64, w: f64, tight: bool, flags: u32) {
+    unsafe {
+        if mdv_config.web_of((*l).v) {
+            mdv_web.lay_block_web(l, n, x0, w, tight, flags)
+            return
+        }
+        let d: *mut doc.Doc = &(*(*l).v).d
+        let k: u32 = doc.node_kind(d, n)
+        let base: f64 = (*l).base
+        if k == doc.K_PARA {
+            mdv_inline.flow_block(l, n, x0, w, flags, base, doc.ALIGN_NONE)
+            if tight {
+                (*l).y = (*l).y + mdv_measure.px(l, 3)
+            } else {
+                (*l).y = (*l).y + base * 0.8
+            }
+        } else if k == doc.K_HEADING {
+            let lv: i64 = doc.node_a(d, n)
+            if lv == 6 as i64 && mdv_config.G_META_H6 {
+                // the meta line: small, dim, tight under the block above, air below
+                (*l).y = (*l).y - base * 0.3
+                let m0: usize = vec_len[mdv_model.Item](&(*(*l).v).items)
+                let my0: f64 = (*l).y
+                mdv_inline.flow_block(l, n, x0, w, flags | mdv_model.FL_MUTED, base * 0.78, doc.ALIGN_NONE)
+                mdv_view.note_meta(l, m0, x0, my0)
+                (*l).y = (*l).y + base * 0.5
+                return
+            }
+            let sz: f64 = base * heading_scale(lv)
+            if (*l).y > 0.0 {
+                (*l).y = (*l).y + sz * 0.45
+            }
+            mdv_inline.flow_block(l, n, x0, w, flags | mdv_model.FL_BOLD, sz, doc.ALIGN_NONE)
+            if lv <= 2 as i64 {
+                (*l).y = (*l).y + mdv_measure.px(l, 4)
+                let r: usize = mdv_measure.add_rect(l, mdv_model.IT_RECT, x0, (*l).y, w, mdv_measure.px(l, 1), style.TOK_SEPARATOR, 0.0)
+                (*l).y = (*l).y + mdv_measure.px(l, 1)
+            }
+            (*l).y = (*l).y + base * 0.6
+        } else if k == doc.K_THEMATIC {
+            (*l).y = (*l).y + base * 0.5
+            let r: usize = mdv_measure.add_rect(l, mdv_model.IT_RECT, x0, (*l).y, w, mdv_measure.px(l, 2), style.TOK_SEPARATOR, 0.0)
+            (*l).y = (*l).y + mdv_measure.px(l, 2) + base * 0.9
+        } else if k == doc.K_CODE_BLOCK || k == doc.K_HTML_BLOCK {
+            mdv_code.lay_code(l, n, x0, w)
+        } else if k == doc.K_QUOTE && quote_is_rail(d, n) {
+            lay_rail(l, n, x0, w, flags)
+        } else if k == doc.K_QUOTE && mdv_config.G_BUBBLE != 4294967295 as u32 {
+            lay_bubble(l, n, x0, w, tight, flags)
+        } else if k == doc.K_QUOTE {
+            let bar: usize = mdv_measure.add_rect(l, mdv_model.IT_RECT, x0, (*l).y, mdv_measure.px(l, 4), 0.0, style.TOK_BORDER, 2.0)
+            let y0: f64 = (*l).y
+            lay_children(l, n, x0 + mdv_measure.px(l, 16), w - mdv_measure.px(l, 16), tight, flags | mdv_model.FL_MUTED)
+            let it: *mut mdv_model.Item = mdv_measure.item_at(l, bar)
+            var hh: f64 = (*l).y - y0 - base * 0.6
+            if hh < 0.0 {
+                hh = (*l).y - y0
+            }
+            (*it).h = hh
+        } else if k == doc.K_LIST {
+            mdv_containers.lay_list(l, n, x0, w, flags)
+        } else if k == doc.K_TABLE {
+            mdv_containers.lay_table(l, n, x0, w, flags)
+        }
+    }
+}

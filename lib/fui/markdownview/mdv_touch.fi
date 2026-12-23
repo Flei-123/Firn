@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/markdownview/mdv_touch.fi -- pan, fling, tap and long press
+// Part of the fui.markdownview split; the public door is lib/fui/markdownview.fi (see lib/fui/markdownview/README.md).
+
+import std.rt
+import markdown.doc
+import fui.render
+import fui.viewport
+import fui.markdownview.mdv_input
+import fui.markdownview.mdv_model
+import fui.markdownview.mdv_select
+import fui.markdownview.mdv_view
+
+// ---- TOUCH. The plain calls the gestures of lib/fui/kittouch.fi become.
+
+// A pan: the content follows the finger by the step (dx, dy) it moved.
+fn mdv_touch_pan(v: *mut mdv_model.MdView, dx: f64, dy: f64) {
+    unsafe {
+        viewport.viewport_scroll_by(&(*v).vp, 0.0 - dx, 0.0 - dy)
+    }
+}
+
+// a64: a pan that rubber-bands at the ends (needs mdv_set_overscroll); `now_ms` = host time of the event
+fn mdv_touch_pan_at(v: *mut mdv_model.MdView, dx: f64, dy: f64, now_ms: i64) {
+    unsafe {
+        viewport.viewport_drag(&(*v).vp, 0.0 - dx, 0.0 - dy, now_ms)
+    }
+}
+
+// a64: overscroll (rubber band + spring back at both ends) on / off; default off
+fn mdv_set_overscroll(v: *mut mdv_model.MdView, on: bool) {
+    unsafe {
+        viewport.viewport_set_overscroll(&(*v).vp, on)
+    }
+}
+
+// a64: how far the content is pulled past an end right now (px, + past the bottom, - before the top)
+fn mdv_over_y(v: *mut mdv_model.MdView) -> f64 {
+    unsafe {
+        return viewport.viewport_over_y(&(*v).vp)
+    }
+}
+
+// a64: call BEFORE mdv_set_markdown when older content was put IN FRONT of the text: the next layout moves the offset by the growth, so the
+// message the reader looks at stays where it is on the screen (a running fling goes on).
+fn mdv_anchor_begin(v: *mut mdv_model.MdView) {
+    unsafe {
+        (*v).anc_on = true
+        (*v).anc_h = (*v).total_h
+    }
+}
+
+// a64: the real android fling (OverScroller spline), velocities in px per second, `ppi` = device pixels per inch (160 dp)
+fn mdv_touch_fling_android(v: *mut mdv_model.MdView, vx_per_s: f64, vy_per_s: f64, now_ms: i64, ppi: f64) {
+    unsafe {
+        viewport.viewport_fling_android(&(*v).vp, (0.0 - vx_per_s) / 1000.0, (0.0 - vy_per_s) / 1000.0, now_ms, ppi)
+    }
+}
+
+// A fling: carry on with the finger's velocity (px per second); `mdv_tick` runs it.
+fn mdv_touch_fling(v: *mut mdv_model.MdView, vx_per_s: f64, vy_per_s: f64, now_ms: i64) {
+    unsafe {
+        viewport.viewport_fling_friction(&(*v).vp, (0.0 - vx_per_s) / 1000.0, (0.0 - vy_per_s) / 1000.0, now_ms)
+    }
+}
+
+// A picture without a link under a window point: the image-tap callback runs.
+fn image_tap(v: *mut mdv_model.MdView, x: f64, y: f64) -> bool {
+    unsafe {
+        var cx: f64 = 0.0
+        var cy: f64 = 0.0
+        if !viewport.viewport_hit(&(*v).vp, x, y, &cx, &cy) { return false }
+        let n: usize = vec_len[mdv_model.Item](&(*v).items)
+        var i: usize = 0
+        while i < n {
+            let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, i)
+            if (*it).kind == mdv_model.IT_IMAGE && (*it).link == mdv_model.NIL && (*it).radius > 0.0
+            && cx >= (*it).x && cx < (*it).x + (*it).w && cy >= (*it).y && cy < (*it).y + (*it).h {
+                var st: u32 = mdv_model.IMG_PENDING
+                if (*it).extra == 100 as i64 { st = mdv_model.IMG_READY } else if (*it).extra == 2 as i64 { st = mdv_model.IMG_FAILED }
+                let f: fn(u64, u64, usize, u32) = (*v).imgtap_cb
+                f((*v).imgtap_ud, rt.buf_ptr(&(*v).vpool) + ((*it).tok as u64), (*it).radius as usize, st)
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// a followed link: the copy label of a web code box copies the code; everything else goes to the link callback
+fn fire_link(v: *mut mdv_model.MdView, l: u32) {
+    unsafe {
+        let n: usize = vec_len[mdv_model.Item](&(*v).items)
+        var i: usize = 0
+        while i < n {
+            let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, i)
+            if (*it).link == l && (*it).cnode != mdv_model.NIL {
+                if (*v).has_clip {
+                    let t: doc.Slice = doc.node_text(&(*v).d, (*it).cnode)
+                    let f: fn(u64, usize) -> bool = (*v).clip_write
+                    let ok: bool = f(t.p, t.n)
+                }
+                return
+            }
+            i = i + 1
+        }
+        if (*v).has_link_cb {
+            let u: doc.Slice = mdv_view.mdv_link_url(v, l as usize)
+            let f: fn(u64, u64, usize) = (*v).link_cb
+            f((*v).link_ud, u.p, u.n)
+        }
+    }
+}
+
+// A tap at a window point: a link under it is followed (the link callback runs); a tap
+// elsewhere clears the selection. True when a link was followed.
+fn mdv_touch_tap(v: *mut mdv_model.MdView, c: *mut render.Ctx, x: f64, y: f64) -> bool {
+    unsafe {
+        let l: u32 = mdv_input.link_at(v, x, y)
+        if l == mdv_model.NIL {
+            if (*v).has_imgtap_cb && image_tap(v, x, y) { return true }
+            (*v).sel_on = false
+            return false
+        }
+        fire_link(v, l)
+        return true
+    }
+}
+
+// A long press at a window point: selects the word under it (what a phone does), and the
+// program shows its copy bar. True when there was a word.
+fn mdv_touch_long(v: *mut mdv_model.MdView, c: *mut render.Ctx, x: f64, y: f64) -> bool {
+    mdv_input.mdv_double_click(v, c, x, y)
+    return mdv_select.mdv_has_selection(v)
+}
+
+// A release. When it ends a click on a link, the link callback runs with the target; true then.
+fn mdv_pointer_up(v: *mut mdv_model.MdView, c: *mut render.Ctx, x: f64, y: f64) -> bool {
+    unsafe {
+        if (*v).drag_bar {
+            viewport.viewport_bar_release(&(*v).vp)
+            (*v).drag_bar = false
+            return true
+        }
+        (*v).sel_drag = false
+        let p: u32 = (*v).press
+        (*v).press = mdv_model.NIL
+        if p == mdv_model.NIL {
+            return false
+        }
+        if mdv_input.link_at(v, x, y) != p {
+            return false
+        }
+        fire_link(v, p)
+        return true
+    }
+}

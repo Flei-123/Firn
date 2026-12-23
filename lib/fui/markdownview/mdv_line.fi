@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/markdownview/mdv_line.fi -- line breaking and word placement
+// Part of the fui.markdownview split; the public door is lib/fui/markdownview.fi (see lib/fui/markdownview/README.md).
+
+import std.rt
+import markdown.doc
+import fui.style
+import fui.painter
+import fui.markdownview.mdv_config
+import fui.markdownview.mdv_draw
+import fui.markdownview.mdv_inline
+import fui.markdownview.mdv_measure
+import fui.markdownview.mdv_model
+
+// ---------------------------------------------------------------- the flow
+
+// Finish the current line: stack the items vertically, shift for the
+// alignment, and move the pen down.
+fn flush_line(l: *mut mdv_measure.L) {
+    unsafe {
+        let n: usize = vec_len[mdv_model.Item](&(*(*l).v).items)
+        if n <= (*l).line_start {
+            (*l).x = (*l).left
+            (*l).at_start = true
+            (*l).pend = false
+            (*l).last = n
+            return
+        }
+        var up: f64 = 0.0
+        var down: f64 = 0.0
+        var minx: f64 = 1000000000.0
+        var maxx: f64 = 0.0
+        var k: usize = (*l).line_start
+        while k < n {
+            let it: *mut mdv_model.Item = mdv_measure.item_at(l, k)
+            if (*it).kind == mdv_model.IT_TEXT || (*it).kind == mdv_model.IT_IMAGE {
+                let lead: f64 = ((*it).lh - (*it).asc - (*it).desc) / 2.0
+                var a: f64 = (*it).asc + lead
+                var b: f64 = (*it).desc + lead
+                if lead < 0.0 {
+                    a = (*it).asc
+                    b = (*it).desc
+                }
+                if a > up {
+                    up = a
+                }
+                if b > down {
+                    down = b
+                }
+                if (*it).x < minx {
+                    minx = (*it).x
+                }
+                if (*it).x + (*it).w > maxx {
+                    maxx = (*it).x + (*it).w
+                }
+            }
+            k = k + 1
+        }
+        var shift: f64 = 0.0
+        if (*l).align == doc.ALIGN_CENTER {
+            shift = ((*l).right - (*l).left - (maxx - minx)) / 2.0
+        } else if (*l).align == doc.ALIGN_RIGHT {
+            shift = (*l).right - (*l).left - (maxx - minx)
+        }
+        if shift < 0.0 {
+            shift = 0.0
+        }
+        k = (*l).line_start
+        while k < n {
+            let it: *mut mdv_model.Item = mdv_measure.item_at(l, k)
+            if (*it).kind == mdv_model.IT_TEXT || (*it).kind == mdv_model.IT_IMAGE {
+                (*it).y = (*l).line_y + up - (*it).asc
+                (*it).x = (*it).x + shift
+            }
+            k = k + 1
+        }
+        (*l).y = (*l).line_y + up + down
+        (*l).line_y = (*l).y
+        (*l).line_start = n
+        (*l).x = (*l).left
+        (*l).at_start = true
+        (*l).pend = false
+        (*l).last = n
+    }
+}
+
+fn same_style(a: *mut mdv_model.Item, flags: u32, link: u32) -> bool {
+    unsafe {
+        let m: u32 = mdv_model.FL_BOLD | mdv_model.FL_ITALIC | mdv_model.FL_STRIKE | mdv_model.FL_CODE | mdv_model.FL_MUTED
+        return (*a).kind == mdv_model.IT_TEXT && ((*a).flags & m) == (flags & m) && (*a).link == link
+        && (flags & (mdv_model.FL_STRIKE | mdv_model.FL_CODE) != 0 as u32 || link != mdv_model.NIL)
+    }
+}
+
+// Put one word on the line (breaking the line before it, or inside it if it
+// is wider than a line).
+fn place_word(l: *mut mdv_measure.L, pool: u32, off: u32, n: usize, flags: u32, size: f64, link: u32) {
+    unsafe {
+        var p: u64 = doc.pool_ptr(&(*(*l).v).d)
+        if pool == 1 as u32 {
+            p = rt.buf_ptr(&(*(*l).v).vpool)
+        }
+        p = p + (off as u64)
+        var done: usize = 0
+        while done < n {
+            let rest: usize = n - done
+            let w: f64 = mdv_measure.measure(l, flags, size, p + (done as u64), rest)
+            var gap: f64 = 0.0
+            if (*l).pend && !(*l).at_start {
+                gap = mdv_measure.space_w(l, flags, size)
+            }
+            let room: f64 = (*l).right - (*l).x - gap
+            if w > room && !(*l).at_start {
+                flush_line(l)
+                continue
+            }
+            var take: usize = rest
+            var tw: f64 = w
+            if w > (*l).right - (*l).left && (*l).at_start {
+                // a word wider than the line: cut it where the line is full
+                var r: painter.TextRun = mdv_measure.mk_run(flags, size)
+                let old: u64 = mdv_measure.font_enter((*l).z, flags)
+                take = painter.run_fits_upto((*l).z, &r, p + (done as u64), rest, (*l).right - (*l).left)
+                if take == 0 {
+                    // not even one letter: take one anyway (no endless loop)
+                    take = mdv_inline.scan_cp_len(p + (done as u64), rest)
+                }
+                tw = painter.run_width((*l).z, &r, p + (done as u64), take)
+                mdv_measure.font_leave((*l).z, old)
+            }
+            // the gap joins the neighbour when both have the same decoration
+            if gap > 0.0 {
+                if (*l).last < vec_len[mdv_model.Item](&(*(*l).v).items) {
+                    let prev: *mut mdv_model.Item = mdv_measure.item_at(l, (*l).last)
+                    if same_style(prev, flags, link) {
+                        (*prev).w = (*prev).w + gap
+                    }
+                }
+                (*l).x = (*l).x + gap
+            }
+            var it: mdv_model.Item = mdv_measure.new_item(mdv_model.IT_TEXT)
+            it.flags = flags | (if pool == 1 as u32 { mdv_model.FL_VPOOL } else { 0 as u32 })
+            it.x = (*l).x
+            it.w = tw
+            it.size = size
+            var rr: painter.TextRun = mdv_measure.mk_run(flags, size)
+            let old2: u64 = mdv_measure.font_enter((*l).z, flags)
+            it.asc = painter.font_ascent((*l).z, size)
+            it.desc = painter.font_descent((*l).z, size)
+            mdv_measure.font_leave((*l).z, old2)
+            it.lh = mdv_measure.line_h(l, size)
+            it.off = off + (done as u32)
+            it.n = take as u32
+            it.link = link
+            if flags & mdv_model.FL_MUTED != 0 as u32 {
+                it.tok = style.TOK_TEXT_MUTED
+                if flags & mdv_model.FL_BOLD != 0 as u32 && (*(*l).v).sp.strong_text && mdv_config.web_of((*l).v) {
+                    it.tok = style.TOK_TEXT
+                }
+            }
+            if link != mdv_model.NIL {
+                it.tok = mdv_model.TOK_LINK
+                // a failed tool row ("err:") is drawn in the error colour, the header pills of a steps group / thought block ("step:", "stepo:",
+                // "think:", "thinko:") are dim like in the web app (.tool-group-head)
+                let lk: u32 = mdv_draw.link_kind((*l).v, link)
+                if lk == 6 as u32 {
+                    it.tok = style.TOK_ERROR
+                }
+                if mdv_draw.kind_muted(lk) {
+                    it.tok = style.TOK_TEXT_MUTED
+                }
+            }
+            if (*l).tok_over != mdv_model.NIL {
+                it.tok = (*l).tok_over
+            }
+            it.brk = (*l).brk
+            (*l).brk = 0 as u32
+            (*l).last = mdv_measure.push_item(l, it)
+            (*l).x = (*l).x + tw
+            (*l).at_start = false
+            (*l).pend = false
+            done = done + take
+            if done < n {
+                flush_line(l)
+            }
+        }
+    }
+}

@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/markdownview/mdv_inline.fi -- inline content: text, links, images
+// Part of the fui.markdownview split; the public door is lib/fui/markdownview.fi (see lib/fui/markdownview/README.md).
+
+import std.rt
+import markdown.doc
+import fui.markdownview.mdv_config
+import fui.markdownview.mdv_draw
+import fui.markdownview.mdv_line
+import fui.markdownview.mdv_measure
+import fui.markdownview.mdv_model
+import fui.markdownview.mdv_web
+
+fn scan_cp_len(p: u64, n: usize) -> usize {
+    let c: u8 = rt.ld8(p, 0)
+    var l: usize = 1
+    if c >= 240 as u8 {
+        l = 4
+    } else if c >= 224 as u8 {
+        l = 3
+    } else if c >= 192 as u8 {
+        l = 2
+    }
+    if l > n {
+        l = n
+    }
+    return l
+}
+
+fn is_sp(c: u8) -> bool {
+    return c == 32 as u8 || c == 9 as u8 || c == 10 as u8
+}
+
+// A TEXT of the document: words and gaps.
+fn flow_text(l: *mut mdv_measure.L, off: u32, n: usize, flags: u32, size: f64, link: u32) {
+    unsafe {
+        let p: u64 = doc.pool_ptr(&(*(*l).v).d) + (off as u64)
+        var i: usize = 0
+        while i < n {
+            if is_sp(rt.ld8(p, i)) {
+                (*l).pend = true
+                while i < n && is_sp(rt.ld8(p, i)) {
+                    i = i + 1
+                }
+            } else {
+                let s: usize = i
+                while i < n && !is_sp(rt.ld8(p, i)) {
+                    i = i + 1
+                }
+                mdv_line.place_word(l, 0 as u32, off + (s as u32), i - s, flags, size, link)
+            }
+        }
+    }
+}
+
+// The link table: the target of node `n` as a link record, its index.
+fn add_link(l: *mut mdv_measure.L, n: u32) -> u32 {
+    unsafe {
+        let u: doc.Slice = doc.node_url(&(*(*l).v).d, n)
+        let q: *mut doc.Node = doc.node_at(&(*(*l).v).d, n)
+        let i: usize = vec_len[mdv_model.LinkRec](&(*(*l).v).link_tab)
+        vec_push[mdv_model.LinkRec](&(*(*l).v).link_tab, mdv_model.LinkRec { off: (*q).url, n: (*q).url_n })
+        return i as u32
+    }
+}
+
+// The text of a subtree as one string in the view's pool (alt text).
+fn collect_text(d: *mut doc.Doc, n: u32, out: *mut rt.Buf) {
+    var c: u32 = doc.node_first(d, n)
+    while c != doc.NIL {
+        let k: u32 = doc.node_kind(d, c)
+        if k == doc.K_TEXT || k == doc.K_CODE {
+            let t: doc.Slice = doc.node_text(d, c)
+            rt.buf_push_bytes(out, t.p, t.n)
+        } else if k == doc.K_SOFTBREAK || k == doc.K_HARDBREAK {
+            rt.buf_push(out, 32 as u8)
+        } else if doc.node_first(d, c) != doc.NIL {
+            collect_text(d, c, out)
+        }
+        c = doc.node_next(d, c)
+    }
+}
+
+// An image in the line: an atom of its own size.
+fn flow_image(l: *mut mdv_measure.L, n: u32, flags: u32, size: f64, link: u32) {
+    unsafe {
+        let v: *mut mdv_model.MdView = (*l).v
+        let u: doc.Slice = doc.node_url(&(*v).d, n)
+        var info: mdv_model.ImgInfo = mdv_model.ImgInfo { px: 0, w: 0, h: 0, stride: 0, anim: 0 }
+        var st: u32 = mdv_model.IMG_PENDING
+        if (*v).has_img_cb && u.n > 0 {
+            let f: fn(u64, u64, usize, *mut mdv_model.ImgInfo) -> u32 = (*v).img_cb
+            st = f((*v).img_ud, u.p, u.n, &info)
+        }
+        // alt text into the view's pool
+        var alt: rt.Buf = rt.buf_new()
+        collect_text(&(*v).d, n, &alt)
+        let alt_off: u32 = rt.buf_len(&(*v).vpool) as u32
+        rt.buf_push_bytes(&(*v).vpool, rt.buf_ptr(&alt), rt.buf_len(&alt))
+        let alt_n: usize = rt.buf_len(&alt)
+        rt.buf_free(&alt)
+        let unit: f64 = mdv_measure.px(l, 100) / 100.0
+        var w: f64 = 0.0
+        var h: f64 = 0.0
+        var ready: bool = false
+        if st == mdv_model.IMG_READY && info.w > 0 && info.h > 0 {
+            ready = true
+            w = (info.w as f64) * unit
+            h = (info.h as f64) * unit
+            let avail: f64 = (*l).right - (*l).left
+            if w > avail {
+                h = h * avail / w
+                w = avail
+            }
+        } else {
+            // the placeholder: a frame as wide as its alt text and a symbol
+            let sym: f64 = size * 1.2
+            var tw: f64 = 0.0
+            if alt_n > 0 {
+                tw = mdv_measure.measure(l, 0 as u32, size * 0.9, rt.buf_ptr(&(*v).vpool) + (alt_off as u64), alt_n)
+            }
+            w = sym + tw + mdv_measure.px(l, 20)
+            h = size * 1.9
+            let avail: f64 = (*l).right - (*l).left
+            if w > avail {
+                w = avail
+            }
+        }
+        var gap: f64 = 0.0
+        if (*l).pend && !(*l).at_start {
+            gap = mdv_measure.space_w(l, flags, size)
+        }
+        if !(*l).at_start && (*l).x + gap + w > (*l).right {
+            mdv_line.flush_line(l)
+            gap = 0.0
+        }
+        (*l).x = (*l).x + gap
+        var it: mdv_model.Item = mdv_measure.new_item(mdv_model.IT_IMAGE)
+        it.x = (*l).x
+        it.w = w
+        it.h = h
+        it.asc = h
+        it.desc = 0.0
+        it.lh = h
+        it.size = size
+        it.link = link
+        it.off = alt_off
+        it.n = alt_n as u32
+        it.extra = (st as i64)
+        // the url (for mdv_set_image_tap_cb): offset in the pool in `tok`, length in `radius`
+        it.tok = rt.buf_len(&(*v).vpool) as u32
+        it.radius = u.n as f64
+        rt.buf_push_bytes(&(*v).vpool, u.p, u.n)
+        if ready {
+            // keep the pixel description in the view's pool: 5 words (the last: the animation)
+            it.extra = 100
+            it.tok2 = rt.buf_len(&(*v).vpool) as u32
+            var rec: [u64; 5] = [info.px, info.w as u64, info.h as u64, info.stride as u64, info.anim]
+            rt.buf_push_bytes(&(*v).vpool, (&rec[0]) as u64, 40)
+        }
+        (*l).last = mdv_measure.push_item(l, it)
+        (*l).x = (*l).x + w
+        (*l).at_start = false
+        (*l).pend = false
+    }
+}
+
+fn flow_inline(l: *mut mdv_measure.L, parent: u32, flags: u32, size: f64, link: u32) {
+    unsafe {
+        let d: *mut doc.Doc = &(*(*l).v).d
+        var c: u32 = doc.node_first(d, parent)
+        while c != doc.NIL {
+            let k: u32 = doc.node_kind(d, c)
+            if k == doc.K_TEXT {
+                let q: *mut doc.Node = doc.node_at(d, c)
+                flow_text(l, (*q).txt, (*q).txt_n as usize, flags, size, link)
+            } else if k == doc.K_SOFTBREAK {
+                (*l).pend = true
+            } else if k == doc.K_HARDBREAK {
+                mdv_line.flush_line(l)
+                (*l).brk = mdv_model.BR_LINE
+            } else if k == doc.K_CODE {
+                let q: *mut doc.Node = doc.node_at(d, c)
+                var pad: f64 = mdv_measure.px(l, 3)
+                var ck: f64 = 0.92
+                if mdv_config.web_of((*l).v) {
+                    pad = mdv_web.wpx(l, (*(*l).v).sp.code_pad)
+                    ck = (*(*l).v).sp.code_k
+                }
+                if (*(*l).v).sp.code_accent && mdv_config.web_of((*l).v) { (*l).tok_over = mdv_model.TOK_LINK }
+                // the words of the span; the first and the last carry the padding
+                let off: u32 = (*q).txt
+                let n: usize = (*q).txt_n as usize
+                let p: u64 = doc.pool_ptr(d) + (off as u64)
+                var i: usize = 0
+                var first: bool = true
+                while i < n {
+                    if is_sp(rt.ld8(p, i)) {
+                        (*l).pend = true
+                        while i < n && is_sp(rt.ld8(p, i)) {
+                            i = i + 1
+                        }
+                    } else {
+                        let s: usize = i
+                        while i < n && !is_sp(rt.ld8(p, i)) {
+                            i = i + 1
+                        }
+                        var f: u32 = flags | mdv_model.FL_CODE
+                        if first {
+                            f = f | mdv_model.FL_CODE_FIRST
+                            first = false
+                            // a leading gap before a code span stays plain text
+                            let had: bool = (*l).pend
+                            (*l).pend = false
+                            if had && !(*l).at_start {
+                                (*l).x = (*l).x + mdv_measure.space_w(l, flags, size)
+                            }
+                            (*l).x = (*l).x + pad
+                        }
+                        var rest: usize = n
+                        while rest > i && is_sp(rt.ld8(p, rest - 1)) {
+                            rest = rest - 1
+                        }
+                        if i >= rest {
+                            f = f | mdv_model.FL_CODE_LAST
+                        }
+                        mdv_line.place_word(l, 0 as u32, off + (s as u32), i - s, f, size * ck, link)
+                        if i >= rest {
+                            (*l).x = (*l).x + pad
+                        }
+                    }
+                }
+                (*l).tok_over = mdv_model.NIL
+                if first {
+                    // an empty span: nothing to show
+                }
+            } else if k == doc.K_EMPH {
+                flow_inline(l, c, flags | mdv_model.FL_ITALIC, size, link)
+            } else if k == doc.K_STRONG {
+                flow_inline(l, c, flags | mdv_model.FL_BOLD, size, link)
+            } else if k == doc.K_STRIKE {
+                flow_inline(l, c, flags | mdv_model.FL_STRIKE, size, link)
+            } else if k == doc.K_LINK {
+                let li: u32 = add_link(l, c)
+                let lk: u32 = mdv_draw.link_kind((*l).v, li)
+                if lk != 0 as u32 {
+                    // the app's tool rows / step pills: room for the icon in front (and the chevron behind a pill), the text in the web's size
+                    var csz: f64 = mdv_measure.px(l, 13)
+                    if mdv_draw.kind_muted(lk) {
+                        csz = mdv_measure.px(l, 12)
+                    }
+                    if (*l).pend && !(*l).at_start {
+                        (*l).x = (*l).x + mdv_measure.space_w(l, flags, size)
+                    }
+                    (*l).pend = false
+                    (*l).x = (*l).x + mdv_draw.chip_lead(l)
+                    flow_inline(l, c, flags, csz, li)
+                    if mdv_draw.kind_muted(lk) {
+                        (*l).x = (*l).x + mdv_draw.chip_trail(l)
+                    }
+                } else {
+                    flow_inline(l, c, flags, size, li)
+                }
+            } else if k == doc.K_IMAGE {
+                flow_image(l, c, flags, size, link)
+            } else if k == doc.K_HTML_INLINE {
+                // raw HTML (only with HTML_RAW) is not drawn
+            }
+            c = doc.node_next(d, c)
+        }
+    }
+}
+
+// A paragraph-like block: its inlines flowed into [x0, x0 + w].
+fn flow_block(l: *mut mdv_measure.L, n: u32, x0: f64, w: f64, flags: u32, size: f64, align: i64) {
+    unsafe {
+        if (*l).brk_cell == mdv_model.BR_SAME {
+            (*l).brk = 0 as u32
+            (*l).brk_cell = 0 as u32
+        } else if (*l).brk_cell != 0 as u32 {
+            (*l).brk = (*l).brk_cell
+            (*l).brk_cell = 0 as u32
+        } else {
+            (*l).brk = mdv_model.BR_PARA
+        }
+        (*l).left = x0
+        (*l).right = x0 + w
+        (*l).x = x0
+        (*l).line_y = (*l).y
+        (*l).line_start = vec_len[mdv_model.Item](&(*(*l).v).items)
+        (*l).pend = false
+        (*l).at_start = true
+        (*l).last = (*l).line_start
+        (*l).align = align
+        flow_inline(l, n, flags, size, mdv_model.NIL)
+        mdv_line.flush_line(l)
+        (*l).align = doc.ALIGN_NONE
+    }
+}

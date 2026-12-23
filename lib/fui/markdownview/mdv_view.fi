@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/markdownview/mdv_view.fi -- meta/bubble rects, callbacks, rect, scroll position, ticking
+// Part of the fui.markdownview split; the public door is lib/fui/markdownview.fi (see lib/fui/markdownview/README.md).
+
+import std.rt
+import markdown.doc
+import fui.render
+import fui.viewport
+import fui.uianim
+import fui.markdownview.mdv_draw
+import fui.markdownview.mdv_measure
+import fui.markdownview.mdv_model
+
+// remember the box of the meta line just laid out (items m0.. of the item list; an empty line keeps one text height)
+fn note_meta(l: *mut mdv_measure.L, m0: usize, x0: f64, y0: f64) {
+    unsafe {
+        let last: usize = vec_len[mdv_model.Item](&(*(*l).v).items)
+        var maxr: f64 = x0
+        var maxb: f64 = y0 + mdv_measure.line_h(l, (*l).base * 0.78)
+        var i: usize = m0
+        while i < last {
+            let it: *mut mdv_model.Item = mdv_measure.item_at(l, i)
+            if (*it).kind == mdv_model.IT_TEXT {
+                if (*it).x + (*it).w > maxr { maxr = (*it).x + (*it).w }
+                if (*it).y + (*it).asc + (*it).desc > maxb { maxb = (*it).y + (*it).asc + (*it).desc }
+            }
+            i = i + 1
+        }
+        let ok: bool = vec_push[mdv_model.MetaRec](&(*(*l).v).meta_tab, mdv_model.MetaRec { x: x0, y: y0, w: maxr - x0, h: maxb - y0 })
+    }
+}
+
+// Number of meta lines in the laid-out document (call after mdv_paint).
+fn mdv_meta_count(v: *mut mdv_model.MdView) -> usize {
+    unsafe {
+        return vec_len[mdv_model.MetaRec](&(*v).meta_tab)
+    }
+}
+
+// Window rectangle of meta line i as last painted (x, y, w, h); false = no such line.
+fn mdv_meta_rect(v: *mut mdv_model.MdView, i: usize, x: *mut f64, y: *mut f64, w: *mut f64, h: *mut f64) -> bool {
+    unsafe {
+        if i >= vec_len[mdv_model.MetaRec](&(*v).meta_tab) { return false }
+        let r: *mut mdv_model.MetaRec = vec_elem_ptr[mdv_model.MetaRec](&(*v).meta_tab, i)
+        *x = viewport.viewport_content_x(&(*v).vp) + (*r).x
+        *y = viewport.viewport_content_y(&(*v).vp) + (*r).y
+        *w = (*r).w
+        *h = (*r).h
+        return true
+    }
+}
+
+// a65: number of user bubbles in the laid-out document (call after mdv_paint)
+fn mdv_bubble_count(v: *mut mdv_model.MdView) -> usize {
+    unsafe {
+        return vec_len[mdv_model.MetaRec](&(*v).bub_tab)
+    }
+}
+
+// a65: window rectangle of user bubble i as last painted; false = no such bubble
+fn mdv_bubble_rect(v: *mut mdv_model.MdView, i: usize, x: *mut f64, y: *mut f64, w: *mut f64, h: *mut f64) -> bool {
+    unsafe {
+        if i >= vec_len[mdv_model.MetaRec](&(*v).bub_tab) { return false }
+        let r: *mut mdv_model.MetaRec = vec_elem_ptr[mdv_model.MetaRec](&(*v).bub_tab, i)
+        *x = viewport.viewport_content_x(&(*v).vp) + (*r).x
+        *y = viewport.viewport_content_y(&(*v).vp) + (*r).y
+        *w = (*r).w
+        *h = (*r).h
+        return true
+    }
+}
+
+fn mdv_set_background(v: *mut mdv_model.MdView, tok: u32) {
+    unsafe {
+        (*v).bg_tok = tok
+    }
+}
+
+fn mdv_set_link_cb(v: *mut mdv_model.MdView, ud: u64, f: fn(u64, u64, usize)) {
+    unsafe {
+        (*v).link_ud = ud
+        (*v).link_cb = f
+        (*v).has_link_cb = true
+    }
+}
+
+fn mdv_set_image_cb(v: *mut mdv_model.MdView, ud: u64, f: fn(u64, u64, usize, *mut mdv_model.ImgInfo) -> u32) {
+    unsafe {
+        (*v).img_ud = ud
+        (*v).img_cb = f
+        (*v).has_img_cb = true
+        (*v).dirty = true
+    }
+}
+
+// Pictures arrived (or went away): lay out again, keep the scroll position.
+// A tap on a picture that is no link: f(ud, url_ptr, url_len, state) with state IMG_READY / IMG_PENDING / IMG_FAILED
+// (the url is valid during the call only). A chat app opens its full-screen viewer there.
+fn mdv_set_image_tap_cb(v: *mut mdv_model.MdView, ud: u64, f: fn(u64, u64, usize, u32)) {
+    unsafe {
+        (*v).imgtap_ud = ud
+        (*v).imgtap_cb = f
+        (*v).has_imgtap_cb = true
+    }
+}
+
+fn mdv_invalidate(v: *mut mdv_model.MdView) {
+    unsafe {
+        (*v).dirty = true
+    }
+}
+
+fn mdv_set_rect(v: *mut mdv_model.MdView, x: f64, y: f64, w: f64, h: f64) {
+    unsafe {
+        viewport.viewport_set_rect(&(*v).vp, x, y, w, h)
+    }
+}
+
+fn mdv_content_height(v: *mut mdv_model.MdView) -> f64 {
+    unsafe {
+        return (*v).total_h
+    }
+}
+
+fn mdv_offset(v: *mut mdv_model.MdView) -> f64 {
+    unsafe {
+        return viewport.viewport_off_y(&(*v).vp)
+    }
+}
+
+fn mdv_set_offset(v: *mut mdv_model.MdView, y: f64) {
+    unsafe {
+        viewport.viewport_set_offset(&(*v).vp, 0.0, y)
+    }
+}
+
+// a66c: scroll to the end BEFORE the first paint of a frame. The old callers painted once, moved the offset, and painted
+// again: two paints in one frame leave two layers of text (different offsets) on a renderer that does not clear in between.
+// Lays out first (the height is only known after that), then the offset goes to the end (clamped by the viewport).
+fn mdv_scroll_end(v: *mut mdv_model.MdView, c: *mut render.Ctx) {
+    unsafe {
+        mdv_draw.ensure_layout(v, c)
+        viewport.viewport_set_offset(&(*v).vp, 0.0, (*v).total_h)
+    }
+}
+
+fn mdv_item_count(v: *mut mdv_model.MdView) -> usize {
+    unsafe {
+        return vec_len[mdv_model.Item](&(*v).items)
+    }
+}
+
+fn mdv_doc(v: *mut mdv_model.MdView) -> *mut doc.Doc {
+    unsafe {
+        return &(*v).d
+    }
+}
+
+fn mdv_link_count(v: *mut mdv_model.MdView) -> usize {
+    unsafe {
+        return vec_len[mdv_model.LinkRec](&(*v).link_tab)
+    }
+}
+
+// The target of link `i` (the text stands in the document's pool: valid
+// until the next mdv_set_markdown).
+fn mdv_link_url(v: *mut mdv_model.MdView, i: usize) -> doc.Slice {
+    unsafe {
+        let r: *mut mdv_model.LinkRec = vec_elem_ptr[mdv_model.LinkRec](&(*v).link_tab, i)
+        return doc.Slice { p: doc.pool_ptr(&(*v).d) + ((*r).off as u64), n: (*r).n as usize }
+    }
+}
+
+fn mdv_hover_link(v: *mut mdv_model.MdView) -> u32 {
+    unsafe {
+        return (*v).hover
+    }
+}
+
+// The clock of the view: scrolling momentum and the ANIMATED pictures (every image that came
+// with an `ImgInfo.anim` advances to the frame `now_ms` says). True when the picture changed and
+// the program has to repaint.
+fn mdv_tick(v: *mut mdv_model.MdView, now_ms: i64) -> bool {
+    unsafe {
+        (*v).now_ms = now_ms
+        var changed: bool = viewport.viewport_tick(&(*v).vp, now_ms)
+        let n: usize = vec_len[mdv_model.Item](&(*v).items)
+        var i: usize = 0
+        while i < n {
+            let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, i)
+            if (*it).kind == mdv_model.IT_IMAGE && (*it).extra == 100 as i64 {
+                let q: u64 = rt.buf_ptr(&(*v).vpool) + ((*it).tok2 as u64)
+                let an: u64 = rt.ld64(q, 4)
+                if an != 0 {
+                    if uianim.anim_tick(an as *mut uianim.Animation, now_ms) {
+                        changed = true
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return changed
+    }
+}
+
+// a63: true while the view runs out after a fling (the host must tick it every frame)
+fn mdv_moving(v: *mut mdv_model.MdView) -> bool {
+    unsafe {
+        return viewport.viewport_moving(&(*v).vp)
+    }
+}
+
+// a63: a finger came down on a running fling: stop where it is
+fn mdv_fling_stop(v: *mut mdv_model.MdView) {
+    unsafe {
+        if viewport.viewport_moving(&(*v).vp) {
+            viewport.viewport_scroll_by(&(*v).vp, 0.0, 0.0)
+        }
+    }
+}
+
+// Milliseconds until an animated picture of the view next changes (-1: none does) -- what the
+// host sleeps for instead of repainting every frame.
+fn mdv_next_ms(v: *mut mdv_model.MdView, now_ms: i64) -> i64 {
+    unsafe {
+        var best: i64 = 0 - 1
+        let n: usize = vec_len[mdv_model.Item](&(*v).items)
+        var i: usize = 0
+        while i < n {
+            let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, i)
+            if (*it).kind == mdv_model.IT_IMAGE && (*it).extra == 100 as i64 {
+                let q: u64 = rt.buf_ptr(&(*v).vpool) + ((*it).tok2 as u64)
+                let an: u64 = rt.ld64(q, 4)
+                if an != 0 {
+                    let t: i64 = uianim.anim_next_ms(an as *mut uianim.Animation, now_ms)
+                    if t >= 0 && (best < 0 || t < best) {
+                        best = t
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return best
+    }
+}
+
+// The clock (ms) for telling a double click from two clicks; `mdv_tick` sets it too.
+fn mdv_set_time(v: *mut mdv_model.MdView, now_ms: i64) {
+    unsafe {
+        (*v).now_ms = now_ms
+    }
+}

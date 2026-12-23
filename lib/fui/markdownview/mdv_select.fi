@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/markdownview/mdv_select.fi -- selection state and hit testing of text
+// Part of the fui.markdownview split; the public door is lib/fui/markdownview.fi (see lib/fui/markdownview/README.md).
+
+import std.rt
+import markdown.doc
+import fui.painter
+import fui.render
+import fui.markdownview.mdv_measure
+import fui.markdownview.mdv_model
+
+// ====================================================================
+// SELECTION AND COPY
+// ====================================================================
+//
+// A position is (item, octet offset inside the item); the items are in reading order, so
+// positions compare as pairs. The items are the words of the layout: a layout redone for
+// a new width or scale or a new text clears the selection (the items it names are gone).
+
+fn item_ptr(v: *mut mdv_model.MdView, it: *mut mdv_model.Item) -> u64 {
+    unsafe {
+        var p: u64 = doc.pool_ptr(&(*v).d)
+        if (*it).flags & mdv_model.FL_VPOOL != 0 as u32 {
+            p = rt.buf_ptr(&(*v).vpool)
+        }
+        return p + ((*it).off as u64)
+    }
+}
+
+fn pos_lt(ai: usize, ao: usize, bi: usize, bo: usize) -> bool {
+    return ai < bi || (ai == bi && ao < bo)
+}
+
+// The selection normalised: (lo item, lo off, hi item, hi off).
+fn sel_range(v: *mut mdv_model.MdView, li: *mut usize, lo: *mut usize, hi: *mut usize, ho: *mut usize) {
+    unsafe {
+        if pos_lt((*v).sf_item, (*v).sf_off, (*v).sa_item, (*v).sa_off) {
+            *li = (*v).sf_item
+            *lo = (*v).sf_off
+            *hi = (*v).sa_item
+            *ho = (*v).sa_off
+        } else {
+            *li = (*v).sa_item
+            *lo = (*v).sa_off
+            *hi = (*v).sf_item
+            *ho = (*v).sf_off
+        }
+    }
+}
+
+fn mdv_has_selection(v: *mut mdv_model.MdView) -> bool {
+    unsafe {
+        return (*v).sel_on && ((*v).sa_item != (*v).sf_item || (*v).sa_off != (*v).sf_off)
+    }
+}
+
+fn mdv_clear_selection(v: *mut mdv_model.MdView) {
+    unsafe {
+        (*v).sel_on = false
+        (*v).sel_drag = false
+    }
+}
+
+// The selection as (item, offset) pairs, normalised; false if there is none.
+fn mdv_selection_range(v: *mut mdv_model.MdView, li: *mut usize, lo: *mut usize, hi: *mut usize, ho: *mut usize) -> bool {
+    if !mdv_has_selection(v) {
+        return false
+    }
+    sel_range(v, li, lo, hi, ho)
+    return true
+}
+
+fn mdv_set_clipboard(v: *mut mdv_model.MdView, write: fn(u64, usize) -> bool) {
+    unsafe {
+        (*v).clip_write = write
+        (*v).has_clip = true
+    }
+}
+
+fn is_text_item(it: *mut mdv_model.Item) -> bool {
+    unsafe {
+        return (*it).kind == mdv_model.IT_TEXT && ((*it).n > 0 as u32 || (*it).brk != 0 as u32)
+    }
+}
+
+// Everything: from the first text item to the end of the last.
+// The text item `i` (a word or a piece of code): its box in CONTENT coordinates and its octets.
+// False for items that are no text (rules, bullets, images). For tests, scroll-to and
+// accessibility.
+fn mdv_item_text(v: *mut mdv_model.MdView, i: usize, x: *mut f64, y: *mut f64, w: *mut f64, h: *mut f64,
+    p: *mut u64, n: *mut usize) -> bool {
+    unsafe {
+        if i >= vec_len[mdv_model.Item](&(*v).items) {
+            return false
+        }
+        let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, i)
+        if (*it).kind != mdv_model.IT_TEXT {
+            return false
+        }
+        *x = (*it).x
+        *y = (*it).y
+        *w = (*it).w
+        *h = (*it).asc + (*it).desc
+        *p = item_ptr(v, it)
+        *n = (*it).n as usize
+        return true
+    }
+}
+
+fn mdv_select_all(v: *mut mdv_model.MdView) {
+    unsafe {
+        let n: usize = vec_len[mdv_model.Item](&(*v).items)
+        var first: usize = n
+        var last: usize = n
+        var i: usize = 0
+        while i < n {
+            let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, i)
+            if (*it).kind == mdv_model.IT_TEXT && (*it).n > 0 as u32 {
+                if first == n {
+                    first = i
+                }
+                last = i
+            }
+            i = i + 1
+        }
+        if first == n {
+            return
+        }
+        (*v).sel_on = true
+        (*v).sa_item = first
+        (*v).sa_off = 0
+        let li: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, last)
+        (*v).sf_item = last
+        (*v).sf_off = (*li).n as usize
+    }
+}
+
+// The octet offset in item `it` under content x (run_hit, bidi aware).
+fn off_in_item(v: *mut mdv_model.MdView, c: *mut render.Ctx, it: *mut mdv_model.Item, cx: f64) -> usize {
+    unsafe {
+        if cx <= (*it).x || (*it).n == 0 as u32 {
+            return 0
+        }
+        if cx >= (*it).x + (*it).w {
+            return (*it).n as usize
+        }
+        let z: *mut painter.Painter = render.ctx_painter(c)
+        var r: painter.TextRun = mdv_measure.mk_run((*it).flags, (*it).size)
+        let old: u64 = mdv_measure.font_enter(z, (*it).flags)
+        let k: usize = painter.run_hit(z, &r, item_ptr(v, it), (*it).n as usize, cx - (*it).x)
+        mdv_measure.font_leave(z, old)
+        return k
+    }
+}
+
+// The position under CONTENT coordinates (cx, cy): the item nearest to the point (vertically
+// first, then horizontally) and the offset in it. False if the view has no text.
+fn pos_at(v: *mut mdv_model.MdView, c: *mut render.Ctx, cx: f64, cy: f64, item: *mut usize, off: *mut usize) -> bool {
+    unsafe {
+        let n: usize = vec_len[mdv_model.Item](&(*v).items)
+        var best: usize = n
+        var bscore: f64 = 1000000000000.0
+        var i: usize = 0
+        while i < n {
+            let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, i)
+            if (*it).kind == mdv_model.IT_TEXT && (*it).n > 0 as u32 {
+                let h: f64 = (*it).asc + (*it).desc
+                var dy: f64 = 0.0
+                if cy < (*it).y {
+                    dy = (*it).y - cy
+                } else if cy > (*it).y + h {
+                    dy = cy - ((*it).y + h)
+                }
+                var dx: f64 = 0.0
+                if cx < (*it).x {
+                    dx = (*it).x - cx
+                } else if cx > (*it).x + (*it).w {
+                    dx = cx - ((*it).x + (*it).w)
+                }
+                let sc: f64 = dy * 1000.0 + dx
+                if sc < bscore {
+                    bscore = sc
+                    best = i
+                }
+            }
+            i = i + 1
+        }
+        if best == n {
+            return false
+        }
+        let it: *mut mdv_model.Item = vec_elem_ptr[mdv_model.Item](&(*v).items, best)
+        *item = best
+        *off = off_in_item(v, c, it, cx)
+        return true
+    }
+}
