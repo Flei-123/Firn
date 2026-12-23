@@ -1114,6 +1114,16 @@ impl<'a, 'b> Renamer<'a, 'b> {
         Some(mangled)
     }
 
+    /// `Vec[Block].new()` and `Opt[Block]::Some(..)` are one call name each
+    /// (`Vec__Block__new`, `Opt__Block::Some`): the instance in front of the
+    /// member is renamed like any other use of it.
+    fn inst_member(&mut self, name: &str) -> Option<String> {
+        let sep = if name.contains("::") { "::" } else { crate::impls::SEP };
+        let (instance, member) = name.rsplit_once(sep)?;
+        let renamed = self.inst(instance)?;
+        Some(format!("{}{}{}", renamed, sep, member))
+    }
+
     /// HOOK alias (alias.rs): `mangled` is the final name of an alias ->
     /// the target, renamed as its own module sees it, with `span` at its
     /// head. `None` = not an alias.
@@ -1336,7 +1346,7 @@ impl<'a, 'b> Renamer<'a, 'b> {
                 }
                 if let Some(n) = crate::sizeof::requalify(name, *nspan, |t| self.ty(t)) {
                     *name = n;
-                } else if let Some(n) = self.inst(name) {
+                } else if let Some(n) = self.inst(name).or_else(|| self.inst_member(name)) {
                     *name = n;
                 } else if let Some(n) = self.resolve(name, *nspan, false) {
                     *name = n;
