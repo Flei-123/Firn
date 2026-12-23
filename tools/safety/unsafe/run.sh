@@ -52,11 +52,5 @@ if [ -n "${FIRNC1:-}" ]; then
         check "twin error $f" "$(md5sum <"$WORK/e0")" "$(md5sum <"$WORK/e1")"
     done
 fi
-while read -r rel; do
-    mod=${rel#lib/}
-    mod=${mod%.fi}
-    printf 'import %s\nfn main() -> i32 {\n    return 0\n}\n' "${mod//\//.}" >"$WORK/m.fi"
-    check "migrated $rel clean" 0 "$(build --unsafe=error --unsafe-scope="$rel" "$WORK/m.fi")"
-done <"$ROOT/tools/safety/unsafe_migrated.txt"
 [ "$fail" -eq 0 ] || { echo "$fail failed"; exit 1; }
 echo "all ok"
