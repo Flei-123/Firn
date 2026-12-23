@@ -70,12 +70,15 @@ const SEQ_FAST_BITS: usize = 96
 const HUF_FAST_BITS: u64 = 57
 const RESERVE_RATIO: u64 = 16
 const RESERVE_SLACK: u64 = 1048576
-const LITS_BYTES: usize = ZSTD_BLOCK_MAX + 64
+// One scratch allocation: the three sequence tables, then the literals. Its
+// size follows the frame's block size, so a small frame stays inside the
+// allocator's block cache (no mmap and no page faults per call).
+const LITS_SLACK: usize = 64
 const SEQ_TABLE_BYTES: usize = 4096
 const SEQ_CELLS_LL: usize = 0
 const SEQ_CELLS_OF: usize = SEQ_TABLE_BYTES
 const SEQ_CELLS_ML: usize = 2 * SEQ_TABLE_BYTES
-const SCRATCH_BYTES: usize = LITS_BYTES + 3 * SEQ_TABLE_BYTES
+const SEQ_AREA_BYTES: usize = 3 * SEQ_TABLE_BYTES
 const CELL_NEXT: usize = 0
 const CELL_STATE_BITS: usize = 2
 const CELL_EXTRA_BITS: usize = 3
@@ -511,7 +514,9 @@ struct ZstdDec {
     rep1: u64,
     rep2: u64,
     rep3: u64,
-    lits: u64, // scratch for regenerated literals (ZSTD_BLOCK_MAX + 32)
+    scratch: u64, // sequence tables and literals, see `scratch_fit`
+    scratch_cap: usize,
+    lits: u64, // where regenerated literals go (bmax + LITS_SLACK octets)
     litp: u64, // the literals of the current block (scratch or the block itself)
     litn: usize,
     // options and the dictionary
@@ -530,7 +535,7 @@ fn dec_new(s: common.Source) -> ZstdDec {
         has_fcs: false, has_chk: false, fdict: 0, ftotal: 0, bmax: 0, xxh: common.xxh64_new(0),
         huf_e: [0; 2048], huf_bits: 0, huf_ok: false,
         ll: fse_new(), of: fse_new(), ml: fse_new(), rep1: 1, rep2: 4, rep3: 8,
-        lits: rt.heap_alloc(SCRATCH_BYTES), litp: 0, litn: 0, wmax: WMAX_DEFAULT, max: 0,
+        scratch: 0, scratch_cap: 0, lits: 0, litp: 0, litn: 0, wmax: WMAX_DEFAULT, max: 0,
         produced: 0, dict: 0, dictlen: 0, dict_id: 0, dict_content: 0, dict_clen: 0 }
 }
 
@@ -542,14 +547,40 @@ fn zstd_dec_open_fd(fd: i64) -> ZstdDec {
     return dec_new(common.src_fd(fd))
 }
 
+fn scratch_free(d: *mut ZstdDec) {
+    unsafe {
+        if (*d).scratch != 0 {
+            rt.heap_free((*d).scratch, (*d).scratch_cap)
+            (*d).scratch = 0
+            (*d).scratch_cap = 0
+            (*d).lits = 0
+        }
+    }
+}
+
+// Room for the blocks of the frame just opened (`bmax`); kept across frames.
+fn scratch_fit(d: *mut ZstdDec) -> CompressError!bool {
+    unsafe {
+        let need: usize = SEQ_AREA_BYTES + (*d).bmax + LITS_SLACK
+        if need <= (*d).scratch_cap {
+            return true
+        }
+        scratch_free(d)
+        (*d).scratch = rt.heap_alloc(need)
+        if (*d).scratch == 0 {
+            return CompressError::OutOfMemory
+        }
+        (*d).scratch_cap = need
+        (*d).lits = (*d).scratch + (SEQ_AREA_BYTES as u64)
+        return true
+    }
+}
+
 fn zstd_dec_close(d: *mut ZstdDec) {
     unsafe {
         common.src_free(&(*d).src)
         rt.buf_free(&(*d).out)
-        if (*d).lits != 0 {
-            rt.heap_free((*d).lits, SCRATCH_BYTES)
-            (*d).lits = 0
-        }
+        scratch_free(d)
     }
 }
 
@@ -683,20 +714,18 @@ fn huf_read_table(d: *mut ZstdDec, p: u64, n: usize) -> CompressError!usize {
         nw = nw + 1
         // the table: lowest weight first, symbols in order; a weight-w symbol
         // owns 2^(w-1) cells and a code of maxbits+1-w bits
+        var count: [u32; 13] = [0; 13]
+        var k: usize = 0
+        while k < nw {
+            count[w[k] as usize] = count[w[k] as usize] + 1
+            k = k + 1
+        }
         var start: [u32; 14] = [0; 14]
         var acc: u32 = 0
         var wt: usize = 1
         while wt <= 11 {
             start[wt] = acc
-            var cnt: u32 = 0
-            var k: usize = 0
-            while k < nw {
-                if w[k] as usize == wt {
-                    cnt = cnt + 1
-                }
-                k = k + 1
-            }
-            acc = acc + (cnt << ((wt - 1) as u32))
+            acc = acc + (count[wt] << ((wt - 1) as u32))
             wt = wt + 1
         }
         if acc != ((1 as u32) << maxbits) {
@@ -1133,9 +1162,9 @@ fn seq_fast(d: *mut ZstdDec, dst: u64, blk0: usize, room: usize, nseq: usize, bp
         let dend: u64 = dst + ((room + blk0) as u64)
         let wsize: u64 = (*d).wsize
         let bp7: u64 = bp0 - 7
-        let llt: u64 = (*d).lits + (LITS_BYTES + SEQ_CELLS_LL) as u64
-        let oft: u64 = (*d).lits + (LITS_BYTES + SEQ_CELLS_OF) as u64
-        let mlt: u64 = (*d).lits + (LITS_BYTES + SEQ_CELLS_ML) as u64
+        let llt: u64 = (*d).scratch + (SEQ_CELLS_LL as u64)
+        let oft: u64 = (*d).scratch + (SEQ_CELLS_OF as u64)
+        let mlt: u64 = (*d).scratch + (SEQ_CELLS_ML as u64)
         var left: usize = nseq - (*st).i
         var dp: u64 = dst + ((*st).op as u64)
         var lp: u64 = lits + ((*st).litpos as u64)
@@ -1415,7 +1444,7 @@ fn block_compressed(d: *mut ZstdDec, out: *mut rt.Buf, bp: u64, bn: usize, room:
         if br.over {
             return CompressError::Data
         }
-        let cells: u64 = (*d).lits + (LITS_BYTES as u64)
+        let cells: u64 = (*d).scratch
         seq_cells_build(cells + (SEQ_CELLS_LL as u64), &(*d).ll, SEQ_KIND_LL)
         seq_cells_build(cells + (SEQ_CELLS_OF as u64), &(*d).of, SEQ_KIND_OF)
         seq_cells_build(cells + (SEQ_CELLS_ML as u64), &(*d).ml, SEQ_KIND_ML)
@@ -1683,6 +1712,7 @@ fn read_frame_header(d: *mut ZstdDec) -> CompressError!bool {
             bm = ZSTD_BLOCK_MAX as u64
         }
         (*d).bmax = bm as usize
+        try scratch_fit(d)
         (*d).xxh = common.xxh64_new(0)
         // entropy tables start empty, or from the dictionary
         (*d).huf_ok = false
@@ -1886,9 +1916,6 @@ fn zstd_decompress_dict(src: u64, n: usize, max: usize, dict: u64, dictlen: usiz
     unsafe {
         var d: ZstdDec = zstd_dec_open_mem(src, n)
         defer zstd_dec_close(&d)
-        if d.lits == 0 {
-            return CompressError::OutOfMemory
-        }
         d.max = max
         if dictlen > 0 {
             zstd_dec_set_dict(&d, dict, dictlen)
@@ -1914,9 +1941,6 @@ fn zstd_decompress_dict(src: u64, n: usize, max: usize, dict: u64, dictlen: usiz
 // Up to `n` decoded octets into `dst`; 0 = end of the stream.
 fn zstd_dec_read(d: *mut ZstdDec, dst: u64, n: usize) -> CompressError!usize {
     unsafe {
-        if (*d).lits == 0 {
-            return CompressError::OutOfMemory
-        }
         while (*d).drained >= (*d).out.len && (*d).state != 9 {
             var keep: usize = 0
             if (*d).state == 1 {
