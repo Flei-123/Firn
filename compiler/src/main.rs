@@ -128,6 +128,7 @@ mod mono;
 mod mono_match;
 mod mem2reg;
 mod heapstat;
+mod heaptrim;
 mod memcpy_idiom;
 mod memset;
 mod divnonneg;
@@ -831,6 +832,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
 }
 
 fn main() {
+    heaptrim::setup();
     brand_compat::apply_env_aliases();
     #[cfg(windows)]
     let _ = target::flag_set("x86_64-windows");
@@ -1428,6 +1430,7 @@ fn run(opts: &Options) -> i32 {
     let has_comptime = !prog.comptime_blocks.is_empty();
     drop(info);
     drop(prog);
+    heaptrim::release_free_pages();
     tm.mark("lower");
     if opts.stats {
         eprintln!(
@@ -1503,6 +1506,7 @@ fn run(opts: &Options) -> i32 {
             eprintln!("prune:      {} functions dropped after the optimizer", dropped);
         }
     }
+    heaptrim::release_free_pages();
     tm.mark("prune");
 
     // --- Codegen ---
@@ -1570,6 +1574,9 @@ fn run(opts: &Options) -> i32 {
         }
     };
 
+    // The assembler works on the text alone and is the last memory peak.
+    drop(module);
+    heaptrim::release_free_pages();
     tm.mark("codegen");
     let mut slot = None;
     if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
