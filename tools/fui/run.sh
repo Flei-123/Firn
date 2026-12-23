@@ -2123,8 +2123,8 @@ echo "== FSS (lib/fui/fss): demo shot, resize sweep 400..2000 x 300..1200, inter
 "$W/fss_demo" --theme dark --shot "$W/fss_demo.png"
 [ "$(wc -c < "$W/fss_demo.png")" -gt 15000 ] || { echo "  fss demo shot too small"; exit 1; }
 "$W/fss_demo" --theme dark --resize-check --resize-step 100 || { echo "  fss demo resize sweep failed"; exit 1; }
-"$FIRNC" --opt-level=dev -o "$W/fui_interact" tools/fui/interact_main.fi
-"$W/fui_interact" || { echo "  widget interaction audit failed"; exit 1; }
+"$FIRNC" --opt-level=dev -o "$W/interact" tools/fui/interact_main.fi
+"$W/interact" || { echo "  widget interaction audit failed"; exit 1; }
 echo "  fss demo shot, resize sweep, interaction audit   OK"
 
 echo
