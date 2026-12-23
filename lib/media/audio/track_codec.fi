@@ -3,6 +3,7 @@
 import std.rt
 import media.demux
 import media.audio.mp3_hdr
+import media.audio.flac_dec
 import media.audio.aac.aac_state
 import media.audio.aac.aac_init
 import media.audio.aac.aac_frame
@@ -44,12 +45,13 @@ struct TrackDec {
     mp3_scratch: mp3.Mp3Scratch,
     mp3_tabs: mp3_tab.Tabs,
     vorbis: u64,
+    flac: flac_dec.Flac,
 }
 
 fn dec_new() -> TrackDec {
     return TrackDec { codec: demux.CODEC_UNKNOWN, ch: 0, hz: 0, cap: 0, skip: 0 as u64, errors: 0 as u64, aac: aac_init.aac_new(),
         head: opus.opus_new(), opus: opus_dec.opus_dec_new(1), opus_live: true, mp3: mp3.mp3_new(),
-        mp3_scratch: mp3.mp3_scratch_new(), mp3_tabs: mp3_tab.tabs_new(), vorbis: 0 as u64 }
+        mp3_scratch: mp3.mp3_scratch_new(), mp3_tabs: mp3_tab.tabs_new(), vorbis: 0 as u64, flac: flac_dec.flac_new() }
 }
 
 fn dec_channels(d: *mut TrackDec) -> u32 { return (*d).ch }
@@ -192,6 +194,17 @@ fn open_pcm(d: *mut TrackDec, dm: *mut demux.Demux, t: i32) -> bool {
     return true
 }
 
+// Matroska stores "fLaC" plus the metadata blocks as CodecPrivate; every packet is one frame.
+fn open_flac(d: *mut TrackDec, cfg: u64, n: usize) -> bool {
+    if flac_dec.flac_open(&(*d).flac, cfg, n) != 0 {
+        return false
+    }
+    (*d).ch = flac_dec.flac_channels(&(*d).flac)
+    (*d).hz = flac_dec.flac_hz(&(*d).flac)
+    (*d).cap = (*d).flac.max_bs as i32
+    return true
+}
+
 fn open_codec(d: *mut TrackDec, dm: *mut demux.Demux, t: i32, scratch: *mut rt.Buf) -> bool {
     if (*d).codec == demux.CODEC_AAC {
         return open_aac(d, dm, t)
@@ -204,6 +217,9 @@ fn open_codec(d: *mut TrackDec, dm: *mut demux.Demux, t: i32, scratch: *mut rt.B
     }
     if (*d).codec == demux.CODEC_VORBIS {
         return open_vorbis(d, demux.demux_track_cfg(dm, t), demux.demux_track_cfg_len(dm, t))
+    }
+    if (*d).codec == demux.CODEC_FLAC {
+        return open_flac(d, demux.demux_track_cfg(dm, t), demux.demux_track_cfg_len(dm, t))
     }
     if (*d).codec == demux.CODEC_PCM_LE || (*d).codec == demux.CODEC_PCM_BE {
         return open_pcm(d, dm, t)
@@ -236,6 +252,36 @@ fn decode_vorbis(d: *mut TrackDec, p: u64, n: usize, pcm: u64) -> i32 {
         return got
     }
     return 0
+}
+
+fn decode_flac(d: *mut TrackDec, p: u64, n: usize, pcm: u64) -> i32 {
+    (*d).flac.data = p
+    (*d).flac.len = n
+    (*d).flac.pos = 0
+    let got: i32 = flac_dec.flac_next(&(*d).flac)
+    if got <= 0 || got > (*d).cap || flac_dec.flac_channels(&(*d).flac) != (*d).ch {
+        (*d).errors = (*d).errors + 1
+        return 0
+    }
+    let shift: i32 = (flac_dec.flac_bps(&(*d).flac) as i32) - 16
+    let ch: usize = (*d).ch as usize
+    var c: usize = 0
+    while c < ch {
+        let from: u64 = flac_dec.flac_chan(&(*d).flac, c)
+        var i: usize = 0
+        while i < got as usize {
+            var v: i32 = *((from + (i * 4) as u64) as *mut i32)
+            if shift > 0 {
+                v = v >> shift
+            } else {
+                v = v << (0 - shift)
+            }
+            rt.st16(pcm, i * ch + c, v as% u16)
+            i = i + 1
+        }
+        c = c + 1
+    }
+    return got
 }
 
 fn decode_pcm(d: *mut TrackDec, p: u64, n: usize, pcm: u64) -> i32 {
@@ -275,6 +321,9 @@ fn dec_decode(d: *mut TrackDec, p: u64, n: usize, pcm: u64) -> i32 {
     if (*d).codec == demux.CODEC_VORBIS {
         return decode_vorbis(d, p, n, pcm)
     }
+    if (*d).codec == demux.CODEC_FLAC {
+        return decode_flac(d, p, n, pcm)
+    }
     return decode_pcm(d, p, n, pcm)
 }
 
@@ -299,6 +348,7 @@ fn dec_close(d: *mut TrackDec) {
         opus_dec.opus_dec_free(&(*d).opus)
         (*d).opus_live = false
     }
+    flac_dec.flac_free(&(*d).flac)
     if (*d).vorbis != 0 as u64 {
         vorbis.vorbis_free((*d).vorbis as *mut vorbis.Vorbis)
         (*d).vorbis = 0 as u64
