@@ -290,98 +290,7 @@ echo "   cargo test: ok"
 rm -rf "$WORK"
 mkdir -p "$WORK"
 
-# ROUND 90: `safe` is the fourth mode, and it is not decoration. The bug of
-# that round (regalloc.rs::inst_clobbers) made 117 of these programs fail
-# under `--opt-level=release-safe` and 25 under `--opt-level=dev-fast` --
-# the DEFAULT level -- and this suite did not notice, because it never ran
-# `release-safe` at all and had been green the last time somebody ran it
-# before the round that broke it. A build level nobody runs is a build level
-# nobody can ship.
-run_case() {          # $1 = file, $2 = "opt" | "noopt" | "devfast" | "safe"
-    local file="$1" mode="$2"
-    local base ext bin flags hdr exp out rc
-    base=$(basename "$file" .fi)
-    # ROUND 72: a handful of programs exist SPECIFICALLY to prove that
-    # `--opt-level=release-fast` wraps/truncates instead of checking (SPEC
-    # section 13, `L9`) -- by construction they cast a value that DOES go
-    # out of range, which is exactly what dev/dev-fast/release-safe now
-    # correctly panic on. `// only_mode: opt` on line 2 opts a program out
-    # of the other two modes instead of hiding the truncation it exists
-    # to demonstrate behind some other operator.
-    if [ "$mode" != "opt" ] && head -5 "$file" | grep -q '^// only_mode: opt$'; then
-        return
-    fi
-    # r724: `// not_mode: opt` on line 2 = a program that proves a run-time check
-    # (panic) and therefore cannot run in release-fast, where nothing is checked.
-    if [ "$mode" = "opt" ] && head -5 "$file" | grep -q '^// not_mode: opt$'; then
-        return
-    fi
-    # r736: a file with `#[test]` functions and NO `fn main` is a testkit file for
-    # `firnc --test` (it must not declare main): run it once (dev-fast) as such.
-    if grep -q '^#\[test\]' "$file" && ! grep -q '^fn main' "$file"; then
-        [ "$mode" = "devfast" ] || return 0   # (a bare `|| return` returns 1 and set -e killed the whole suite here)
-        if "$FIRNC" --test --opt-level=dev-fast -o "$WORK/${base}.tr" "$file" >"$WORK/$base.tr.out" 2>&1; then
-            ok
-        else
-            bad "$file [firnc --test]: failed"
-            head -8 "$WORK/$base.tr.out" | sed 's/^/        /' || true
-        fi
-        return
-    fi
-    bin="$WORK/${base}.${mode}"
-    # ROUND 72: `mode=opt` used to mean "no flag at all", which quietly
-    # meant `release-fast` ONLY as long as `OptConfig::default()` itself
-    # happened to be `release-fast` -- the very default this round found
-    # wrong and fixed to `dev-fast` (DESIGN_GOALS.md line 554, `opt.rs`).
-    # After that fix "no flag" stopped exercising `release-fast` at all,
-    # silently leaving this suite's own header comment (line 8: "--opt-
-    # level=release-fast, --no-opt and --opt-level=dev-fast") untrue and
-    # `release-fast`'s unchecked-arithmetic promise (SPEC section 13, `L9`)
-    # completely untested by `mode=opt` -- made explicit here instead of
-    # relying on whatever the CLI default happens to be today.
-    flags="--opt-level=release-fast"
-    [ "$mode" = "noopt" ]   && flags="--no-opt"
-    [ "$mode" = "devfast" ] && flags="--opt-level=dev-fast"
-    [ "$mode" = "safe" ]    && flags="--opt-level=release-safe"
-
-    if ! "$FIRNC" $flags -o "$bin" "$file" >"$WORK/$base.$mode.cerr" 2>&1; then
-        bad "$file [$mode]: compilation failed"
-        sed 's/^/        /' "$WORK/$base.$mode.cerr" | head -8 || true
-        return
-    fi
-    hdr=$(head -1 "$file")
-    case "$hdr" in
-        *expect_out:*)
-            exp=${hdr#*expect_out: }
-            set +e
-            out=$("$bin")
-            rc=$?
-            set -e
-            if [ "$rc" -ne 0 ]; then
-                bad "$file [$mode]: program ended with exit code $rc (expected 0)"
-            elif [ "$out" = "$exp" ]; then
-                ok
-            else
-                bad "$file [$mode]: output '$out', expected '$exp'"
-            fi
-            ;;
-        *expect_exit:*)
-            exp=${hdr#*expect_exit: }
-            set +e
-            "$bin" >/dev/null
-            rc=$?
-            set -e
-            if [ "$rc" = "$exp" ]; then
-                ok
-            else
-                bad "$file [$mode]: exit code $rc, expected $exp"
-            fi
-            ;;
-        *)
-            bad "$file: no expectation in line 1 (// expect_exit: / // expect_out:)"
-            ;;
-    esac
-}
+. "$ROOT/tools/testcases/cases.sh"
 
 echo "== 3. positive tests (in every build level) =="
 PROGS=$(ls tests/*.fi tests/opt/*.fi examples/*.fi)
@@ -404,57 +313,8 @@ echo "   $NPROG programs x 4 runs (release-fast / no-opt / dev-fast / release-sa
 
 echo "== 4. negative tests (error messages) =="
 for f in tests/neg/*.fi; do
-    hdr=$(head -1 "$f")
-    exp=${hdr#*expect_error: }
-    pos=${exp%% *}
-    msg=${exp#* }
-    set +e
-    "$FIRNC" -o "$WORK/neg.bin" "$f" >"$WORK/neg.out" 2>&1
-    rc=$?
-    set -e
-    printf '  %-40s' "$f"
-    if [ "$rc" -eq 0 ]; then
-        echo
-        bad "$f: the compiler reported NO error (exit 0)"
-        continue
-    fi
-    if grep -qE "panicked at|RUST_BACKTRACE" "$WORK/neg.out"; then
-        echo
-        bad "$f: a Rust panic instead of a clean error message"
-        continue
-    fi
-    if ! grep -qF ":$pos" "$WORK/neg.out"; then
-        echo
-        bad "$f: position '$pos' is missing from the message"
-        sed 's/^/        /' "$WORK/neg.out" | head -6 || true
-        continue
-    fi
-    if ! grep -qF "$msg" "$WORK/neg.out"; then
-        echo
-        bad "$f: text '$msg' is missing from the message"
-        sed 's/^/        /' "$WORK/neg.out" | head -6 || true
-        continue
-    fi
-    # The source line and the marker have to be there
-    if ! grep -q '\^' "$WORK/neg.out"; then
-        echo
-        bad "$f: no marker (^) in the message"
-        continue
-    fi
-    cnt_hdr=$(sed -n '2p' "$f")
-    case "$cnt_hdr" in
-        *expect_error_count:*)
-            want=${cnt_hdr#*expect_error_count: }
-            got=$(grep -c '^error:' "$WORK/neg.out")
-            if [ "$got" -ne "$want" ]; then
-                echo
-                bad "$f: $got errors reported, expected $want"
-                continue
-            fi
-            ;;
-    esac
-    ok
-    echo "  [error as expected]"
+    echo "  $f"
+    run_neg_case "$f"
 done
 
 echo "== 5. proof of the optimiser =="
