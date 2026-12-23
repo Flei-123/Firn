@@ -47,3 +47,12 @@ Counted by the osum ratchet `tools/symbols/count.sh` (target 0).
 | Hand-drawn discs | `kernel/user/netsym/wlanglyph.fi`, `netsym/symbols.fi` (`paint_bars`) via `uidraw.disc16` | 3 | taskbar Wi-Fi, lock screen, settings Wi-Fi list |
 | App symbols | `lib/appicon.fi` (`.osym`, `symbol.svg`) | 4 | 30 `symbol.svg`, 91 `.osym` under `assets/` |
 | fUi `ds_icons` / `ds_symbol` | this folder | 0 | — |
+
+## Painting caches
+
+- `fcache.fi` — kept coverage of text runs, icons and round shapes under one
+  byte budget with LRU eviction; block format `lib/paint/covruns.fi`, write-back
+  `lib/paint/runfill.fi`.
+- `shapecache.fi` — keys of round boxes and rings (`painter.round_rect` /
+  `round_ring`). Tests: `tools/fui/roundcache_main.fi`, `covruns_main.fi`,
+  `tempo_main.fi`.

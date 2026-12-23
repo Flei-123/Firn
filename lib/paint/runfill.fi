@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/paint/runfill.fi -- the write-back of kept coverage runs
+// (lib/paint/covruns.fi): the same octets as canvas_fill_raster writes for
+// the unpacked cells (same clip split, same fill_span / blend_px).
+import paint.canvas
+import paint.covruns
+
+export { canvas_fill_runs }
+
+// What one write-back needs to know once per shape instead of once per run:
+// the colour and the pixels wholly inside the clip (factor exactly one).
+struct Brush {
+    flat: canvas.Flat,
+    whole: canvas.PixelRect,
+}
+
+#[no_gc]
+fn brush_of(c: *mut canvas.Canvas, col: u32) -> Brush {
+    unsafe {
+        let solid: bool = (col >> 24) == 255 as u32 && (*c).mode == canvas.BLEND_NORMAL
+        let word: u32 = ((col >> 16) & 255 as u32) | (((col >> 8) & 255 as u32) << 8) |
+        ((col & 255 as u32) << 16) | 4278190080 as u32
+        return Brush { flat: canvas.flat_of(c, col, word, solid), whole: canvas.whole_clip(c) }
+    }
+}
+
+// Pixels [x, x + n) of row y with the coverage cells at `vals`, one by one
+// through the clip.
+#[no_gc]
+fn careful(c: *mut canvas.Canvas, col: u32, x: usize, y: usize, vals: u64, step: usize, n: usize) {
+    var i: usize = 0
+    while i < n {
+        let v: f64 = *((vals + (i * step) as u64) as *mut f64)
+        if v > 0.0 {
+            canvas.canvas_blend(c, x + i, y, col, v)
+        }
+        i = i + 1
+    }
+}
+
+// One run of row y from column x: `step` is 8 for literal cells, 0 for a
+// constant run (every pixel reads the same value). The part inside the clip
+// takes the fast path, the rest goes pixel by pixel.
+#[no_gc]
+fn fill_run(c: *mut canvas.Canvas, b: *mut Brush, x: usize, y: usize, vals: u64, step: usize, n: usize) {
+    unsafe {
+        var a: usize = x + n
+        var e: usize = x + n
+        if y >= (*b).whole.y0 && y < (*b).whole.y1 {
+            a = x
+            if a < (*b).whole.x0 { a = (*b).whole.x0 }
+            if a > x + n { a = x + n }
+            if (*b).whole.x1 < e { e = (*b).whole.x1 }
+            if e < a { e = a }
+        }
+        careful(c, (*b).flat.col, x, y, vals, step, a - x)
+        if e > a {
+            let p: u64 = (*c).px as u64 + ((y * (*c).w + a) * 4) as u64
+            let first: u64 = vals + ((a - x) * step) as u64
+            if step == 0 {
+                canvas.fill_flat(c, &(*b).flat, p, 0, e - a, *(first as *mut f64))
+            } else {
+                canvas.fill_span(c, p, first, 0, e - a, (*b).flat.col, (*b).flat.word, (*b).flat.solid, 0.0)
+            }
+        }
+        careful(c, (*b).flat.col, e, y, vals + ((e - x) * step) as u64, step, x + n - e)
+    }
+}
+
+// The part of a run that the clip reaches (a kept block holds its whole
+// shape, a repaint may want one band of it).
+#[no_gc]
+fn fill_reached(c: *mut canvas.Canvas, b: *mut Brush, reach: *mut canvas.PixelRect, x: usize, y: usize,
+    vals: u64, step: usize, n: usize) {
+    unsafe {
+        var a: usize = x
+        var e: usize = x + n
+        if a < (*reach).x0 { a = (*reach).x0 }
+        if e > (*reach).x1 { e = (*reach).x1 }
+        if e > a {
+            fill_run(c, b, a, y, vals + ((a - x) * step) as u64, step, e - a)
+        }
+    }
+}
+
+// The block `blk` (bh rows of runs) with its top left corner at canvas pixel
+// (ox, oy).
+#[no_gc]
+fn canvas_fill_runs(c: *mut canvas.Canvas, blk: u64, bh: usize, ox: usize, oy: usize, col: u32) {
+    unsafe {
+        if !canvas.canvas_cpu_ok(c) {
+            return
+        }
+        var b: Brush = brush_of(c, col)
+        var reach: canvas.PixelRect = canvas.touched_clip(c)
+        let tab: u64 = covruns.runs_table(blk, bh)
+        var vals: u64 = covruns.runs_values(blk, bh)
+        var r: usize = 0
+        var y: usize = 0
+        while y < bh && oy + y < reach.y1 {
+            let r1: usize = (*((blk + (y * 4) as u64 + 4) as *mut u32)) as usize
+            let seen: bool = oy + y >= reach.y0
+            while r < r1 {
+                let x: usize = (*((tab + (r * 8) as u64) as *mut u32)) as usize
+                let word: u32 = *((tab + (r * 8) as u64 + 4) as *mut u32)
+                let n: usize = (word & (covruns.RUN_CONST - 1 as u32)) as usize
+                var step: usize = 8
+                var values: usize = n
+                if (word & covruns.RUN_CONST) != 0 as u32 {
+                    step = 0
+                    values = 1
+                }
+                if seen {
+                    fill_reached(c, &b, &reach, ox + x, oy + y, vals, step, n)
+                }
+                vals = vals + (values * 8) as u64
+                r = r + 1
+            }
+            y = y + 1
+        }
+    }
+}

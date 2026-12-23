@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/paint/covruns.fi -- coverage kept as runs of ink cells.
+//
+// Block layout (all offsets from the block start):
+//   row index: (bh + 1) u32, cumulative run count per row, padded to 8 octets
+//   runs:      nruns x { x: u32, n: u32 }, RUN_CONST in n marks a constant run
+//   values:    f64 per cell of every run, one f64 for a whole constant run
+// A run starts and ends on a cell with coverage > 0; gaps of fewer than
+// RUN_GAP zero cells stay inside a literal run. The inside of a filled
+// shape is one constant run, so a card costs its edges and not its area.
+import std.rt
+import font.raster
+
+export {
+    RUN_GAP, CONST_MIN, RUN_CONST, runs_measure, runs_bytes, runs_pack,
+    runs_index_bytes, runs_count, runs_table, runs_values,
+}
+
+const RUN_GAP: usize = 4
+// Shorter stretches of one value stay literal: a run entry costs as much as
+// one value, and splitting a glyph edge into many tiny runs costs more to
+// walk than it saves.
+const CONST_MIN: usize = 8
+const RUN_CONST: u32 = 2147483648
+
+#[no_gc]
+fn cell(row: u64, x: usize) -> f64 {
+    return *((row + (x * 8) as u64) as *mut f64)
+}
+
+#[no_gc]
+fn next_ink(row: u64, x: usize, x1: usize) -> usize {
+    var i: usize = x
+    while i < x1 && !(cell(row, i) > 0.0) {
+        i = i + 1
+    }
+    return i
+}
+
+// The end of the stretch from `x` whose cells carry the same bits: constant
+// runs must reproduce every cell exactly, so no tolerance.
+#[no_gc]
+fn same_end(row: u64, x: usize, x1: usize) -> usize {
+    let first: u64 = *((row + (x * 8) as u64) as *mut u64)
+    var i: usize = x + 1
+    while i < x1 && *((row + (i * 8) as u64) as *mut u64) == first {
+        i = i + 1
+    }
+    return i
+}
+
+#[no_gc]
+fn literal_end(row: u64, s: usize, x1: usize) -> usize {
+    var e: usize = s + 1
+    var i: usize = s + 1
+    while i < x1 {
+        if cell(row, i) > 0.0 {
+            if same_end(row, i, x1) - i >= CONST_MIN {
+                break
+            }
+            e = i + 1
+        } else if i - e >= RUN_GAP - 1 {
+            break
+        }
+        i = i + 1
+    }
+    return e
+}
+
+// The run that starts on the ink cell `s`: its end in `*end`, true when it is
+// constant. Measuring and packing walk the rows with this one function.
+#[no_gc]
+fn run_at(row: u64, s: usize, x1: usize, end: *mut usize) -> bool {
+    unsafe {
+        let same: usize = same_end(row, s, x1)
+        if same - s >= CONST_MIN {
+            *end = same
+            return true
+        }
+        *end = literal_end(row, s, x1)
+        return false
+    }
+}
+
+#[no_gc]
+fn runs_index_bytes(bh: usize) -> usize {
+    return ((bh + 1) * 4 + 7) / 8 * 8
+}
+
+#[no_gc]
+fn runs_bytes(bh: usize, nruns: usize, nvals: usize) -> usize {
+    return runs_index_bytes(bh) + nruns * 8 + nvals * 8
+}
+
+#[no_gc]
+fn runs_count(blk: u64, bh: usize) -> usize {
+    return (*((blk + (bh * 4) as u64) as *mut u32)) as usize
+}
+
+#[no_gc]
+fn runs_table(blk: u64, bh: usize) -> u64 {
+    return blk + runs_index_bytes(bh) as u64
+}
+
+#[no_gc]
+fn runs_values(blk: u64, bh: usize) -> u64 {
+    return blk + (runs_index_bytes(bh) + runs_count(blk, bh) * 8) as u64
+}
+
+// `out` receives the number of runs and of values.
+fn runs_measure(ra: *mut raster.Raster, x0: usize, y0: usize, bw: usize, bh: usize,
+    out: *mut usize) {
+    unsafe {
+        var nruns: usize = 0
+        var nvals: usize = 0
+        var y: usize = 0
+        while y < bh {
+            let row: u64 = raster.raster_cov_row(ra, y0 + y) + (x0 * 8) as u64
+            var x: usize = next_ink(row, 0, bw)
+            while x < bw {
+                var e: usize = 0
+                if run_at(row, x, bw, &e) {
+                    nvals = nvals + 1
+                } else {
+                    nvals = nvals + (e - x)
+                }
+                nruns = nruns + 1
+                x = next_ink(row, e, bw)
+            }
+            y = y + 1
+        }
+        *out = nruns
+        *((out as u64 + 8) as *mut usize) = nvals
+    }
+}
+
+fn runs_pack(blk: u64, ra: *mut raster.Raster, x0: usize, y0: usize, bw: usize, bh: usize,
+    nruns: usize) {
+    unsafe {
+        let tab: u64 = blk + runs_index_bytes(bh) as u64
+        let vals: u64 = tab + (nruns * 8) as u64
+        var r: usize = 0
+        var v: usize = 0
+        var y: usize = 0
+        while y < bh {
+            *((blk + (y * 4) as u64) as *mut u32) = r as u32
+            let row: u64 = raster.raster_cov_row(ra, y0 + y) + (x0 * 8) as u64
+            var x: usize = next_ink(row, 0, bw)
+            while x < bw {
+                var e: usize = 0
+                var n: u32 = 0 as u32
+                var values: usize = 1
+                if run_at(row, x, bw, &e) {
+                    n = (e - x) as u32 | RUN_CONST
+                } else {
+                    n = (e - x) as u32
+                    values = e - x
+                }
+                *((tab + (r * 8) as u64) as *mut u32) = x as u32
+                *((tab + (r * 8) as u64 + 4) as *mut u32) = n
+                rt.mem_copy(vals + (v * 8) as u64, row + (x * 8) as u64, values * 8)
+                v = v + values
+                r = r + 1
+                x = next_ink(row, e, bw)
+            }
+            y = y + 1
+        }
+        *((blk + (bh * 4) as u64) as *mut u32) = r as u32
+    }
+}

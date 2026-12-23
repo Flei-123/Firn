@@ -30,7 +30,6 @@
 // allocation in the middle of painting.
 import html.mem
 import font.raster
-import font.covruns
 
 export {
     Canvas,
@@ -39,7 +38,9 @@ export {
     canvas_new, canvas_init, canvas_free, canvas_ok,
     canvas_width, canvas_height, canvas_pixels,
     canvas_clear, canvas_get, canvas_set_raw,
-    canvas_blend, canvas_fill_rect, canvas_fill_raster, canvas_fill_raster_row, canvas_fill_runs,
+    canvas_blend, canvas_fill_rect, canvas_fill_raster, canvas_fill_raster_row,
+    // the row operations other write-backs build on (lib/paint/runfill.fi)
+    PixelRect, whole_clip, touched_clip, canvas_cpu_ok, fill_span, Flat, flat_of, fill_flat,
     clip_push_rect, clip_push_mask, clip_pop, clip_depth,
     clip_x0, clip_y0, clip_x1, clip_y1, clip_factor,
     color_a, color_r, color_g, color_b, color_of,
@@ -987,54 +988,81 @@ fn list_build(sl: *mut SpanList, row: u64, xa: usize, xb: usize, solid: bool) {
 
 // `fill_span` for a row whose cells are described by `sl`: the same
 // operation on the same pixel for every cell with ink.
+// What fills of one colour share: the channels divided once, and the last
+// blend of a translucent colour (the pixel below and the coverage repeat
+// inside a card: the same octets without the twelve multiplications).
+struct Flat {
+    col: u32,
+    word: u32,
+    solid: bool,
+    tr: bool,
+    sr: f64,
+    sg: f64,
+    sb: f64,
+    ka: f64,
+    tb: u64,
+    m_dst: u32,
+    m_cov: f64,
+    m_out: u32,
+}
+
+#[no_gc]
+fn flat_of(c: *mut Canvas, col: u32, word: u32, solid: bool) -> Flat {
+    unsafe {
+        return Flat { col: col, word: word, solid: solid,
+            tr: (*c).mode == BLEND_NORMAL && color_a(col) != 0 as u32,
+            sr: (color_r(col) as f64) / 255.0, sg: (color_g(col) as f64) / 255.0,
+            sb: (color_b(col) as f64) / 255.0, ka: (color_a(col) as f64) / 255.0,
+            tb: inv255_base(), m_dst: 0 as u32, m_cov: 0.0 - 1.0, m_out: 0 as u32 }
+    }
+}
+
+// The pixels [x, e) behind `q`, all with coverage v, all inside the clip.
+#[no_gc]
+fn fill_flat(c: *mut Canvas, f: *mut Flat, q: u64, x0: usize, e: usize, v: f64) {
+    unsafe {
+        var x: usize = x0
+        if (*f).solid && v >= 0.999999 {
+            while x < e {
+                *((q + (x * 4) as u64) as *mut u32) = (*f).word
+                x = x + 1
+            }
+        } else if (*f).solid {
+            while x < e {
+                blend_solid(q + (x * 4) as u64, (*f).sr, (*f).sg, (*f).sb, v, (*f).tb)
+                x = x + 1
+            }
+        } else {
+            while x < e {
+                let p: u64 = q + (x * 4) as u64
+                let d: u32 = *(p as *mut u32)
+                if d == (*f).m_dst && v == (*f).m_cov {
+                    *(p as *mut u32) = (*f).m_out
+                } else {
+                    if (*f).tr && v < 0.999999 {
+                        blend_tr(p, (*f).ka, (*f).sr, (*f).sg, (*f).sb, v, (*f).tb)
+                    } else {
+                        blend_px(c, p, (*f).col, v)
+                    }
+                    (*f).m_dst = d
+                    (*f).m_cov = v
+                    (*f).m_out = *(p as *mut u32)
+                }
+                x = x + 1
+            }
+        }
+    }
+}
+
 #[no_gc]
 #[no_inline]
 fn fill_list(c: *mut Canvas, q: u64, sl: *mut SpanList, col: u32, word: u32,
     solid: bool) {
     unsafe {
-        let sr: f64 = (color_r(col) as f64) / 255.0
-        let sg: f64 = (color_g(col) as f64) / 255.0
-        let sb: f64 = (color_b(col) as f64) / 255.0
-        let tb: u64 = inv255_base()
-        let ka: f64 = (color_a(col) as f64) / 255.0
-        let tr: bool = (*c).mode == BLEND_NORMAL && color_a(col) != 0 as u32
-        var m_dst: u32 = 0 as u32
-        var m_cov: f64 = 0.0 - 1.0
-        var m_out: u32 = 0 as u32
+        var f: Flat = flat_of(c, col, word, solid)
         var i: usize = 0
         while i < (*sl).n {
-            let v: f64 = (*sl).v[i]
-            var x: usize = (*sl).x0[i] as usize
-            let e: usize = (*sl).x1[i] as usize
-            if solid && v >= 0.999999 {
-                while x < e {
-                    *((q + (x * 4) as u64) as *mut u32) = word
-                    x = x + 1
-                }
-            } else if solid {
-                while x < e {
-                    blend_solid(q + (x * 4) as u64, sr, sg, sb, v, tb)
-                    x = x + 1
-                }
-            } else {
-                while x < e {
-                    let p: u64 = q + (x * 4) as u64
-                    let d: u32 = *(p as *mut u32)
-                    if d == m_dst && v == m_cov {
-                        *(p as *mut u32) = m_out
-                    } else {
-                        if tr && v < 0.999999 {
-                            blend_tr(p, ka, sr, sg, sb, v, tb)
-                        } else {
-                            blend_px(c, p, col, v)
-                        }
-                        m_dst = d
-                        m_cov = v
-                        m_out = *(p as *mut u32)
-                    }
-                    x = x + 1
-                }
-            }
+            fill_flat(c, &f, q, (*sl).x0[i] as usize, (*sl).x1[i] as usize, (*sl).v[i])
             i = i + 1
         }
     }
@@ -1178,6 +1206,53 @@ fn fill_span(c: *mut Canvas, q: u64, row: u64, x0: usize, x1: usize,
     }
 }
 
+// THE PIXELS WHOLLY INSIDE THE CLIP have a clip factor of exactly one (the
+// overlap of [x, x+1] with a rectangle around it is 1.0, no rounding), so
+// they skip the two overlaps per pixel -- the same octets, measured 12 ms
+// less per FirnChat frame. A mask clip has no such pixels (all zero).
+struct PixelRect { x0: usize, x1: usize, y0: usize, y1: usize }
+
+#[no_gc]
+fn whole_clip(c: *mut Canvas) -> PixelRect {
+    unsafe {
+        let d: usize = (*c).depth
+        var k: PixelRect = PixelRect { x0: 0, x1: 0, y0: 0, y1: 0 }
+        if (*c).cmask[d] == 0 {
+            k.x0 = ihi((*c).cx0[d], (*c).w)
+            k.x1 = ilo((*c).cx1[d], (*c).w)
+            k.y0 = ihi((*c).cy0[d], (*c).h)
+            k.y1 = ilo((*c).cy1[d], (*c).h)
+        }
+        return k
+    }
+}
+
+// The pixels the clip reaches at all: nothing outside can change.
+#[no_gc]
+fn touched_clip(c: *mut Canvas) -> PixelRect {
+    unsafe {
+        let d: usize = (*c).depth
+        return PixelRect { x0: ilo((*c).cx0[d], (*c).w), x1: ihi((*c).cx1[d], (*c).w),
+            y0: ilo((*c).cy0[d], (*c).h), y1: ihi((*c).cy1[d], (*c).h) }
+    }
+}
+
+// False when nothing may be written through the CPU: no pixels, or they live
+// on the GPU (counted, so a gate sees the stray write).
+#[no_gc]
+fn canvas_cpu_ok(c: *mut Canvas) -> bool {
+    unsafe {
+        if (*c).ok == 0 {
+            return false
+        }
+        if (*c).gh != 0 {
+            G_STRAY = G_STRAY + 1
+            return false
+        }
+        return true
+    }
+}
+
 // Everything that is not a rectangle: the rasteriser has been filled and
 // finished, its window sits at (ox, oy) on the canvas.
 #[no_gc]
@@ -1196,11 +1271,7 @@ fn canvas_fill_raster_row(c: *mut Canvas, r: *mut raster.Raster,
 fn fill_raster_rows(c: *mut Canvas, r: *mut raster.Raster,
     ox: usize, oy: usize, col: u32, ya: usize, yb: usize, lo: f64, lists: bool) {
     unsafe {
-        if (*c).ok == 0 {
-            return
-        }
-        if (*c).gh != 0 {
-            G_STRAY = G_STRAY + 1
+        if !canvas_cpu_ok(c) {
             return
         }
         // ROUND FIRN-LUECKEN: the rasteriser knows which cells it wrote, so
@@ -1211,21 +1282,11 @@ fn fill_raster_rows(c: *mut Canvas, r: *mut raster.Raster,
         let rh: usize = yb
         let rw: usize = raster.raster_used_x1(r)
         let rx0: usize = raster.raster_used_x0(r)
-        // THE PIXELS WHOLLY INSIDE THE CLIP have a clip factor of exactly
-        // one (the overlap of [x, x+1] with a rectangle around it is 1.0,
-        // no rounding), so they skip the two overlaps per pixel -- the same
-        // octets, measured 12 ms less per FirnChat frame.
-        let d: usize = (*c).depth
-        var ix0: usize = 0
-        var ix1: usize = 0
-        var iy0: usize = 0
-        var iy1: usize = 0
-        if (*c).cmask[d] == 0 {
-            ix0 = ihi((*c).cx0[d], (*c).w)
-            ix1 = ilo((*c).cx1[d], (*c).w)
-            iy0 = ihi((*c).cy0[d], (*c).h)
-            iy1 = ilo((*c).cy1[d], (*c).h)
-        }
+        let wc: PixelRect = whole_clip(c)
+        let ix0: usize = wc.x0
+        let ix1: usize = wc.x1
+        let iy0: usize = wc.y0
+        let iy1: usize = wc.y1
         let solid: bool = (col >> 24) == 255 as u32 && (*c).mode == BLEND_NORMAL
         let word: u32 = ((col >> 16) & 255 as u32) | (((col >> 8) & 255 as u32) << 8) |
         ((col & 255 as u32) << 16) | 4278190080 as u32
@@ -1308,127 +1369,5 @@ fn fill_raster_rows(c: *mut Canvas, r: *mut raster.Raster,
             }
             y = y + 1
         }
-    }
-}
-
-#[no_gc]
-#[no_inline]
-fn fill_run_solid(q: u64, row: u64, n: usize, col: u32, word: u32) {
-    let sr: f64 = (color_r(col) as f64) / 255.0
-    let sg: f64 = (color_g(col) as f64) / 255.0
-    let sb: f64 = (color_b(col) as f64) / 255.0
-    let tb: u64 = inv255_base()
-    var x: usize = 0
-    while x < n {
-        let v: f64 = *((row + (x * 8) as u64) as *mut f64)
-        if v >= 0.999999 {
-            *((q + (x * 4) as u64) as *mut u32) = word
-        } else if v > 0.0 {
-            blend_solid(q + (x * 4) as u64, sr, sg, sb, v, tb)
-        }
-        x = x + 1
-    }
-}
-
-#[no_gc]
-fn fill_runs_slow(c: *mut Canvas, vals: u64, ox: usize, cy: usize, x: usize, n: usize, col: u32) {
-    var i: usize = 0
-    while i < n {
-        let v: f64 = *((vals + (i * 8) as u64) as *mut f64)
-        if v > 0.0 && ox + x + i < (*c).w {
-            canvas_blend(c, ox + x + i, cy, col, v)
-        }
-        i = i + 1
-    }
-}
-
-#[no_gc]
-fn canvas_fill_runs(c: *mut Canvas, blk: u64, bw: usize, bh: usize,
-    ox: usize, oy: usize, col: u32) {
-    if (*c).ok == 0 {
-        return
-    }
-    if (*c).gh != 0 {
-        G_STRAY = G_STRAY + 1
-        return
-    }
-    let d: usize = (*c).depth
-    var ix0: usize = 0
-    var ix1: usize = 0
-    var iy0: usize = 0
-    var iy1: usize = 0
-    if (*c).cmask[d] == 0 {
-        ix0 = ihi((*c).cx0[d], (*c).w)
-        ix1 = ilo((*c).cx1[d], (*c).w)
-        iy0 = ihi((*c).cy0[d], (*c).h)
-        iy1 = ilo((*c).cy1[d], (*c).h)
-    }
-    let solid: bool = (col >> 24) == 255 as u32 && (*c).mode == BLEND_NORMAL
-    let word: u32 = ((col >> 16) & 255 as u32) | (((col >> 8) & 255 as u32) << 8) |
-    ((col & 255 as u32) << 16) | 4278190080 as u32
-    var xa: i64 = 0
-    if (ix0 as i64) - (ox as i64) > xa {
-        xa = (ix0 as i64) - (ox as i64)
-    }
-    var xb: i64 = bw as i64
-    if (ix1 as i64) - (ox as i64) < xb {
-        xb = (ix1 as i64) - (ox as i64)
-    }
-    if xb < xa {
-        xb = xa
-    }
-    if xa > bw as i64 {
-        xa = bw as i64
-        xb = xa
-    }
-    let tab: u64 = covruns.runs_table(blk, bh)
-    var vals: u64 = covruns.runs_values(blk, bh)
-    var y: usize = 0
-    while y < bh {
-        let cy: usize = oy + y
-        let r0: usize = (*((blk + (y * 4) as u64) as *mut u32)) as usize
-        let r1: usize = (*((blk + (y * 4) as u64 + 4) as *mut u32)) as usize
-        let fast: bool = cy < (*c).h && cy >= iy0 && cy < iy1
-        let prow: u64 = (*c).px as u64 + (cy * (*c).w * 4) as u64
-        var r: usize = r0
-        while r < r1 {
-            let x: usize = (*((tab + (r * 8) as u64) as *mut u32)) as usize
-            let n: usize = (*((tab + (r * 8) as u64 + 4) as *mut u32)) as usize
-            if cy < (*c).h {
-                if fast {
-                    let e: usize = x + n
-                    let la: usize = xa as usize
-                    let lb: usize = xb as usize
-                    var le: usize = la
-                    if le > e { le = e }
-                    if le > x {
-                        fill_runs_slow(c, vals, ox, cy, x, le - x, col)
-                    }
-                    var ms: usize = x
-                    if ms < la { ms = la }
-                    var me: usize = e
-                    if me > lb { me = lb }
-                    if me > ms {
-                        if solid {
-                            fill_run_solid(prow + ((ox + ms) * 4) as u64,
-                                vals + ((ms - x) * 8) as u64, me - ms, col, word)
-                        } else {
-                            fill_span(c, prow + ((ox + ms) * 4) as u64,
-                                vals + ((ms - x) * 8) as u64, 0, me - ms, col, word, solid, 0.0)
-                        }
-                    }
-                    var rs: usize = x
-                    if rs < lb { rs = lb }
-                    if e > rs {
-                        fill_runs_slow(c, vals + ((rs - x) * 8) as u64, ox, cy, rs, e - rs, col)
-                    }
-                } else {
-                    fill_runs_slow(c, vals, ox, cy, x, n, col)
-                }
-            }
-            vals = vals + (n * 8) as u64
-            r = r + 1
-        }
-        y = y + 1
     }
 }

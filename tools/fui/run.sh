@@ -521,6 +521,8 @@ echo "== 18j. fUi TEMPO: DER DECKUNGS-CACHE UND DER CLIP AENDERN KEIN OKTETT =="
 "$W/tempo" 1240 5
 build covruns
 "$W/covruns"
+build roundcache
+"$W/roundcache"
 
 echo
 echo "== 18j2. fUi PERFORMANCE: PARTIAL REPAINT = SAME PIXELS, AND THE GATE =="
