@@ -186,6 +186,17 @@ pub enum CmpOp {
 }
 
 impl CmpOp {
+    /// `a OP b` says the same as `b OP.mirrored() a`.
+    pub(crate) fn mirrored(self) -> CmpOp {
+        match self {
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+            CmpOp::Eq | CmpOp::Ne => self,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             CmpOp::Eq => "eq",

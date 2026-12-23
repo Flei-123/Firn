@@ -215,13 +215,13 @@ pub const PASSES: &[PassInfo] = &[
     PassInfo {
         name: "rotate",
         scope: Scope::Func,
-        debug_preserving: false,
+        debug_preserving: true,
         what: "r837: ((x & M32) >> n | x << (32 - n)) & M32 becomes one 32-bit rotate (aarch64 only, once, after the fixpoint)",
     },
     PassInfo {
         name: "rotl",
         scope: Scope::Func,
-        debug_preserving: false,
+        debug_preserving: true,
         what: "shl(x, k) | shr(x, W - k) becomes one rotate left, constant or variable count, u32/u64 (native targets, once, after rotate; env FIRN_NO_ROTL)",
     },
     PassInfo {
@@ -265,6 +265,12 @@ pub const PASSES: &[PassInfo] = &[
         scope: Scope::Func,
         debug_preserving: false,
         what: "a counting copy loop (u8/u32/u64 elements) becomes one forward block copy, native targets (see docs/LOOP-IDIOMS.md)",
+    },
+    PassInfo {
+        name: "loopver",
+        scope: Scope::Func,
+        debug_preserving: false,
+        what: "versions a loop on the size of its addresses and bounds: one test in front, a copy without overflow checks behind it (FIRN_NO_LOOPVER=1 switches it off)",
     },
     PassInfo {
         name: "unroll",
@@ -812,6 +818,18 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add("promote", t);
         stage.mark("promote");
+    }
+    if cfg.runs("loopver") {
+        let t = std::time::Instant::now();
+        let mut changed = false;
+        for f in m.funcs.iter_mut() {
+            if crate::loopver::run(f) {
+                phi_check(f, "loopver");
+                optimize_func(f, &mut st, cfg, &mut clk);
+                changed = true;
+            }
+        }
+        clk.add2("loopver", t, changed);
     }
     if cfg.runs("unroll") {
         let t = std::time::Instant::now();
@@ -1567,7 +1585,7 @@ fn cse(f: &mut Func) -> usize {
 /// ROUND 89: split out of `remove_redundant_checks`, because the index
 /// checks need the same facts and computing them twice, differently, is how
 /// two passes end up disagreeing about what is known.
-fn known_facts(f: &Func) -> Vec<HashMap<Val, bool>> {
+pub(crate) fn known_facts(f: &Func) -> Vec<HashMap<Val, bool>> {
     let preds = crate::mem2reg::preds(f);
     let n = f.blocks.len();
     let mut known: Vec<HashMap<Val, bool>> = vec![HashMap::default(); n];
@@ -1818,7 +1836,7 @@ fn remove_provable_index_checks(f: &mut Func) -> usize {
 // ---------------------------------------------------------------- Folding ---
 
 /// Collects all known constant values of the function.
-fn const_map(f: &Func) -> HashMap<Val, i128> {
+pub(crate) fn const_map(f: &Func) -> HashMap<Val, i128> {
     let mut m = HashMap::default();
     for b in &f.blocks {
         for i in &b.insts {
@@ -1950,6 +1968,11 @@ fn fold_constants(f: &mut Func, st: &mut OptStats) -> bool {
                         (Some(&x), Some(&y)) => fold_wrap_sat(ty, kind, bop, x, y),
                         _ => None,
                     }
+                }
+                // An embedded `x >> n` with a constant `n` ends up here; the shift needs the constant
+                // for its immediate form, also on the levels that run no `bce` after inlining.
+                Op::CheckedIdx { idx, len, .. } => {
+                    consts.get(&idx).copied().filter(|x| (0..len as i128).contains(x))
                 }
                 Op::Un(uop, a) => consts.get(&a).map(|&x| fold_un(ty, uop, x)),
                 Op::Cast { src, from } => match consts.get(&src) {
@@ -2107,7 +2130,7 @@ fn fold_wrap_sat(
     }
 }
 
-fn fold_cmp(ty: FTy, op: CmpOp, a: i128, b: i128) -> i128 {
+pub(crate) fn fold_cmp(ty: FTy, op: CmpOp, a: i128, b: i128) -> i128 {
     let a = ty.truncate(a);
     let b = ty.truncate(b);
     let r = match op {

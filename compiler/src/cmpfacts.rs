@@ -16,6 +16,7 @@ const ANY: u8 = LESS | EQUAL | GREATER;
 
 pub(crate) struct Comparisons {
     by_result: HashMap<Val, (CmpOp, FTy, Val, Val)>,
+    same_const: HashMap<Val, Val>,
 }
 
 fn accepted(op: CmpOp) -> u8 {
@@ -66,12 +67,25 @@ impl Comparisons {
                 }
             }
         }
-        Comparisons { by_result }
+        Comparisons { by_result, same_const }
     }
 
     /// The value `cond` must have where all of `facts` hold, if they decide it.
     pub(crate) fn decided(&self, cond: Val, facts: &HashMap<Val, bool>) -> Option<bool> {
+        self.decided_with(cond, facts, &|v| v)
+    }
+
+    /// The same for the values the operands of `cond` have on one edge into its block:
+    /// `on_edge` replaces a phi of that block by what the edge brings.
+    pub(crate) fn decided_with(
+        &self,
+        cond: Val,
+        facts: &HashMap<Val, bool>,
+        on_edge: &dyn Fn(Val) -> Val,
+    ) -> Option<bool> {
         let &(op, ty, a, b) = self.by_result.get(&cond)?;
+        let operand = |v: Val| self.same_const.get(&on_edge(v)).copied().unwrap_or_else(|| on_edge(v));
+        let (a, b) = (operand(a), operand(b));
         let mut possible = ANY;
         for (fact, truth) in facts {
             let Some(&(fop, fty, x, y)) = self.by_result.get(fact) else {

@@ -229,7 +229,7 @@ pub(super) fn emit_cmp_br(e: &mut Emitter, ra: &Ra, b: &Block, next: Option<Bloc
     let ob = operand(bb);
     let mut op = op;
     if imm_left_swappable(ra, a, bb, &ob) {
-        op = swap_cmp(op);
+        op = op.mirrored();
         if oa == "0" && !ob.contains('[') {
             e.line(&format!("test {}, {}", ob, ob));
         } else {
@@ -269,16 +269,6 @@ pub(super) fn imm_left_swappable(ra: &Ra, a: Val, b: Val, ob: &str) -> bool {
         && ra.a.imm(b).is_none()
         && (!ob.contains('[') || ob.contains("ptr"))
         && std::env::var_os("FIRN_NO_CMPSWAP").is_none()
-}
-
-pub(super) fn swap_cmp(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Lt => CmpOp::Gt,
-        CmpOp::Gt => CmpOp::Lt,
-        CmpOp::Le => CmpOp::Ge,
-        CmpOp::Ge => CmpOp::Le,
-        o => o,
-    }
 }
 
 /// The counter jump (fallthrough optimization: target and fallthrough swap).

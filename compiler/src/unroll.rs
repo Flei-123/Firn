@@ -309,7 +309,7 @@ fn find(f: &Func, partial: bool) -> Option<Plan> {
         // which side is the counter?
         let (iv, lim, op) = match (consts.get(b as usize).copied().flatten(), consts.get(a as usize).copied().flatten()) {
             (Some(l), _) => (a, l, op),
-            (None, Some(l)) => (b, l, swap(op)),
+            (None, Some(l)) => (b, l, op.mirrored()),
             _ => continue,
         };
         let phi = match f.blocks[h].insts.iter().find(|i| i.dst == Some(iv)) {
@@ -496,16 +496,6 @@ fn closed_trips(op: CmpOp, stay_if: bool, ty: FTy, init: i128, lim: i128, step: 
         _ => return None,
     };
     u64::try_from(n).ok()
-}
-
-fn swap(op: CmpOp) -> CmpOp {
-    match op {
-        CmpOp::Lt => CmpOp::Gt,
-        CmpOp::Le => CmpOp::Ge,
-        CmpOp::Gt => CmpOp::Lt,
-        CmpOp::Ge => CmpOp::Le,
-        o => o,
-    }
 }
 
 /// The compare as the machine does it: values are already truncated to

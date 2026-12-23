@@ -1102,6 +1102,9 @@ pub(crate) fn simplify_phis(f: &mut Func) -> usize {
                 }
             }
         }
+        if f.secret.is_empty() {
+            crate::phitwin::find(&b.insts[..np], &mut map);
+        }
     }
     if map.is_empty() {
         return changed;

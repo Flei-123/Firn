@@ -200,7 +200,7 @@ pub(crate) type Range = (i128, i128);
 
 /// The full range of an integer type — `None` for everything this pass does
 /// not reason about (floating point, `bool`, `ptr`, `void`, vectors).
-fn ty_range(t: FTy) -> Option<Range> {
+pub(crate) fn ty_range(t: FTy) -> Option<Range> {
     if t.is_float() {
         return None;
     }
@@ -229,7 +229,7 @@ fn meet(a: Range, b: Range) -> Range {
 /// `to`. Copy propagation removes casts between types of equal width, so an
 /// `i64` value can be the operand of a `u64` operation, where -3 is a huge
 /// number. Only an interval of numbers that both types represent carries over.
-fn reinterpret(r: Range, from: FTy, to: FTy) -> Option<Range> {
+pub(crate) fn reinterpret(r: Range, from: FTy, to: FTy) -> Option<Range> {
     if from == to {
         return Some(r);
     }
@@ -265,6 +265,7 @@ pub(crate) struct Ana<'a> {
     /// conversion proves the source fits the target type, a checked `x * c` proves `x <= MAX / c`. The fact holds in
     /// every block the check's block strictly dominates (the check ran on the way in, on the same SSA value).
     chk: HashMap<Val, Vec<(usize, Range)>>,
+    bounds: crate::constbound::Bounds,
 }
 
 /// The conditions that must hold in a block.
@@ -379,7 +380,8 @@ impl<'a> Ana<'a> {
                 }
             }
         }
-        let mut ana = Ana { f, site, cmps, facts: facts_per_block(f, &preds), preds, dom, chk };
+        let bounds = crate::constbound::collect(f, &preds, &cmps);
+        let mut ana = Ana { f, site, cmps, facts: facts_per_block(f, &preds), preds, dom, chk, bounds };
         ana.note_checked_indices();
         ana
     }
@@ -487,6 +489,11 @@ impl<'a> Ana<'a> {
                         r = meet(r, cr);
                     }
                 }
+            }
+        }
+        for &(from, bound) in self.bounds.get(&v).into_iter().flatten() {
+            if at < self.dom.len() && self.dom.has(at, from) {
+                r = meet(r, bound);
             }
         }
         if r.0 > r.1 {
@@ -1340,24 +1347,12 @@ impl<'a> Ana<'a> {
             } else if let Some(k) = self.offset_of(b, v, at, 0) {
                 shift = k;
                 (
-                    match op {
-                        CmpOp::Lt => CmpOp::Gt,
-                        CmpOp::Le => CmpOp::Ge,
-                        CmpOp::Gt => CmpOp::Lt,
-                        CmpOp::Ge => CmpOp::Le,
-                        x => x,
-                    },
+                    op.mirrored(),
                     a,
                 )
             } else if b == v {
                 (
-                    match op {
-                        CmpOp::Lt => CmpOp::Gt,
-                        CmpOp::Le => CmpOp::Ge,
-                        CmpOp::Gt => CmpOp::Lt,
-                        CmpOp::Ge => CmpOp::Le,
-                        x => x,
-                    },
+                    op.mirrored(),
                     a,
                 )
             } else {

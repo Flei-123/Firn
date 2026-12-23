@@ -198,6 +198,7 @@ pub(crate) fn eliminate_func(f: &mut Func) -> Result<(), String> {
     // other edge still needs; see `split_hazard_edges`.
     split_hazard_edges(f);
     crate::phi_exit::split_loop_exit_edges(f);
+    let entries = crate::loopentry::decided_entries(f);
 
     let nb = f.blocks.len();
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
@@ -292,6 +293,7 @@ pub(crate) fn eliminate_func(f: &mut Func) -> Result<(), String> {
     for b in f.blocks.iter_mut() {
         b.insts.retain(|i| !matches!(i.op, Op::Phi { .. }));
     }
+    crate::loopentry::skip_first_test(f, &entries);
     Ok(())
 }
 
