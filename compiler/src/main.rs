@@ -136,6 +136,7 @@ mod fpomit;
 mod zextflow;
 mod bitrange;
 mod constbound;
+mod loadsink;
 mod loopentry;
 mod loopver;
 mod phisink;

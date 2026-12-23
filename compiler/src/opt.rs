@@ -309,6 +309,12 @@ pub const PASSES: &[PassInfo] = &[
         what: "a scaled address shared by accesses in several blocks is computed in the operand of each of them (FIRN_NO_ADDRCOPY=1 switches it off); late pass on x86-64",
     },
     PassInfo {
+        name: "loadsink",
+        scope: Scope::Func,
+        debug_preserving: false,
+        what: "the load of `a[i] += b[i]` moves next to its addition, which becomes `add [mem], reg` (FIRN_NO_LOADSINK=1 switches it off); late pass on x86-64",
+    },
+    PassInfo {
         name: "wrapbr",
         scope: Scope::Func,
         debug_preserving: false,
@@ -981,6 +987,11 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
             }
         }
         clk.add2("addrcopy", t, n > 0);
+    }
+    if cfg.runs("loadsink") && crate::target::active() == crate::target::Target::X86_64 {
+        let t = std::time::Instant::now();
+        let n: usize = m.funcs.iter_mut().map(crate::loadsink::run).sum();
+        clk.add2("loadsink", t, n > 0);
     }
     // r806: the very last step, once per function. Earlier it would hide the checks from `bce`
     // and the range analysis, and from the inliner's size heuristic.
