@@ -2437,7 +2437,9 @@ constants declared before it, and '+ - * /'"
                 }
                 crate::generic_enum::set_hint(hint);
                 crate::generic_enum::set_site(e.id);
-                self.call(name, args, *nspan, e.span)
+                let t = self.call(name, args, *nspan, e.span);
+                crate::capture::check_call(self, crate::impls::method_name(name).is_some(), args);
+                t
             }
             ExprKind::Syscall(args) => {
                 if args.is_empty() || args.len() > 7 {

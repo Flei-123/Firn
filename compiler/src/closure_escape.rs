@@ -18,15 +18,27 @@ use std::cell::RefCell;
 
 thread_local! {
     static STAYS: RefCell<HashSet<u32>> = RefCell::new(HashSet::default());
+    /// call argument that is the name of a `let` bound closure -> id of the closure
+    static BOUND: RefCell<HashMap<ExprId, u32>> = RefCell::new(HashMap::default());
 }
 
 pub(crate) fn hook_reset() {
     STAYS.with(|s| s.borrow_mut().clear());
+    BOUND.with(|b| b.borrow_mut().clear());
 }
 
 /// Does the closure with this id stay inside the function that creates it?
 pub(crate) fn stays(id: u32) -> bool {
     STAYS.with(|s| s.borrow().contains(&id))
+}
+
+/// The closure a call argument is: a literal, or the name of one bound by `let`.
+pub(crate) fn argument_closure(a: &Expr) -> Option<u32> {
+    match &a.kind {
+        ExprKind::Lambda(d) => Some(d.id),
+        ExprKind::Ident(_) => BOUND.with(|b| b.borrow().get(&a.id).copied()),
+        _ => None,
+    }
 }
 
 pub(crate) fn analyse(prog: &Program) {
@@ -44,9 +56,13 @@ pub(crate) fn analyse(prog: &Program) {
         }
     }
     let mut found: HashSet<u32> = HashSet::default();
+    let mut bound: HashMap<ExprId, u32> = HashMap::default();
     for f in &prog.funcs {
-        found.extend(Walk::run(&params, f).staying_closures());
+        let mut w = Walk::run(&params, f);
+        bound.extend(std::mem::take(&mut w.bound));
+        found.extend(w.staying_closures());
     }
+    BOUND.with(|b| *b.borrow_mut() = bound);
     STAYS.with(|s| *s.borrow_mut() = found);
 }
 
@@ -141,6 +157,7 @@ struct Walk<'a> {
     bodies: Vec<usize>,
     next_body: usize,
     direct: Vec<u32>,
+    bound: Vec<(ExprId, u32)>,
 }
 
 impl<'a> Walk<'a> {
@@ -152,6 +169,7 @@ impl<'a> Walk<'a> {
             bodies: vec![0],
             next_body: 1,
             direct: Vec::new(),
+            bound: Vec::new(),
         };
         for (i, p) in f.params.iter().enumerate() {
             w.declare(&p.name, Origin::Param(i));
@@ -273,12 +291,20 @@ impl<'a> Walk<'a> {
         let through_value = self.lookup(name).is_some();
         self.mention(name, false);
         for (i, a) in args.iter().enumerate() {
+            self.note_bound(a);
             let stays = !through_value && self.params.argument_stays(name, i, args.len());
             match &a.kind {
                 ExprKind::Ident(n) if stays => self.mention(n, false),
                 ExprKind::Lambda(d) => self.closure(d, stays),
                 _ => self.expr(a),
             }
+        }
+    }
+
+    fn note_bound(&mut self, a: &Expr) {
+        let ExprKind::Ident(n) = &a.kind else { return };
+        if let Some(Origin::Closure(id)) = self.lookup(n).map(|i| &self.bindings[i].origin) {
+            self.bound.push((a.id, *id));
         }
     }
 

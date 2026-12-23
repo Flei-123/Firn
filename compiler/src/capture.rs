@@ -161,8 +161,7 @@ fn place_root(ck: &Checker, e: &Expr) -> Option<String> {
 /// `v.each(|x| v.push(x))`: the call works on `v` while the closure changes it.
 pub(crate) fn check_call(ck: &mut Checker, is_method: bool, args: &[Expr]) {
     for a in args {
-        let ExprKind::Lambda(d) = &a.kind else { continue };
-        let Some(info) = crate::fnval::closure_info(d.id) else { continue };
+        let Some(info) = crate::closure_escape::argument_closure(a).and_then(crate::fnval::closure_info) else { continue };
         for c in info.captures.iter().filter(|c| c.mode == Mode::Borrow { changed: true }) {
             let lent = args.iter().enumerate().find(|(i, x)| {
                 let place = match &x.kind {

@@ -133,7 +133,8 @@ reads and borrows what it changes; a closure that may leave has a GC record with
   direct one and is inlined. `prune::gc_is_idle`: no `gc_init`, no state block when nothing reaches the collector.
 * Measured (callgrind, release-fast, 1 M `i64`, over the program without the loop): `v.map(|x| x * k)` 17.8 M instructions (before 32.8 M), the
   loop by hand 15.8 M; `filter` 17.0 M / 17.0 M; `count` 6.0 M / 6.0 M. Size of the `map` program 11.7 KB (before 64.3 KB).
-* Open: `let f = |..| ..` that changes `x` does not forbid `g(&x, f)`; only a literal in the argument list is checked.
+* `g(&x, f)` / `x.m(f)` with a closure `f` that changes `x` is an error, for a literal and for a name bound by `let` (`capture.rs::check_call`).
+* Open: a named function (`v.map(double)`) does not load `std.vecmethods`; write `v.map(|x| double(x))` or `import std.vecmethods`.
 * firnc1: `closescape.fi` and `capture.fi`, `sema.fi` (`lambda_check`), `lower.fi` (`closure_value`). Not mirrored: `closure_spec.rs`
   and `prune::gc_is_idle` (optimisations, no difference in behaviour).
 

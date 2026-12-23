@@ -164,6 +164,7 @@ struct Sema {
     // closure literal; the lowering reads the record layout off it.
     caps: capture.Caps,
     stay: Vec[u8], // per function: 1 = body of a closure that stays in its function (closescape.fi)
+    bound: Vec[u32], // call arguments that name a closure (closescape.fi)
     scratch2: rt.Buf, // builds the name of a capture class
     // ROUND 70: the arguments of an interpolation that may be widened
     // (`f"{x}"` with an i32 into `io.fmt_number(... i64)`).
@@ -199,7 +200,7 @@ fn sema_new(b: u64, it: u64) -> Sema {
         t_i32: 0,
         ret: 0, ctor_hint: 4294967295, mres: 0, mu: 0, feh: 0, gc: 0, ifr: 0, generic_fns: 0 as *mut Vec[u32], uses: lazyinst.uses_new(), cur_fn: 4294967295, body_err: vec_new[u32](), body_pend: vec_new[u32](), mc_fname: vec_new[u32](), mc_si: vec_new[u32](),
         err: 0, addr_depth: 0, kernel: false,
-        caps: capture.caps_new(), stay: vec_new[u8](),
+        caps: capture.caps_new(), stay: vec_new[u8](), bound: vec_new[u32](),
         scratch2: rt.buf_new(),
         widen: vec_new[u32](),
         mv_drop: vec_new[u8](), mv_moved: vec_new[u8](), mv_leave: vec_new[u8](),
@@ -248,6 +249,7 @@ fn sema_free(s: *mut Sema) {
     vec_free[u32](&(*s).mc_si)
     capture.caps_free(&(*s).caps)
     vec_free[u8](&(*s).stay)
+    vec_free[u32](&(*s).bound)
     rt.buf_free(&(*s).scratch2)
     rt.buf_free(&(*s).ce_msg)
 }
@@ -319,27 +321,30 @@ fn capture_receiver(s: *mut Sema, recv: u32) {
 fn capture_call(s: *mut Sema, e: u32) {
     let b: *mut ast.Tree = tree(s)
     let caps: *mut capture.Caps = &(*s).caps
-    for i in 1 as u32..ast.e_c(b, e) {
+    let method: bool = is_method_call(names(s), ast.e_a(b, e))
+    for i in 0 as u32..ast.e_c(b, e) {
         let a: u32 = ast.child_at(b, ast.e_b(b, e) + i)
-        if ast.e_kind(b, a) != ast.E_LAMBDA { continue }
-        let ci: u32 = capture.caps_index(caps, ast.e_a(b, a))
+        let closure: u32 = closescape.argument_closure(b, &(*s).bound, a)
+        if closure == NONE { continue }
+        let ci: u32 = capture.caps_index(caps, closure)
         if ci == NONE { continue }
         for k in 0 as u32..capture.caps_count(caps, ci) {
             if capture.caps_mode(caps, ci, k) == capture.M_CHANGE {
-                capture_lent(s, e, capture.caps_name(caps, ci, k), is_aggregate_ty(s, capture.caps_ty(caps, ci, k)))
+                capture_lent(s, e, capture.caps_name(caps, ci, k), method && is_aggregate_ty(s, capture.caps_ty(caps, ci, k)))
             }
         }
     }
 }
 
-fn capture_lent(s: *mut Sema, e: u32, name: u32, aggregate: bool) {
+// `receiver` = argument 0 is lent although no `&` stands in front of it.
+fn capture_lent(s: *mut Sema, e: u32, name: u32, receiver: bool) {
     let b: *mut ast.Tree = tree(s)
     for i in 0 as u32..ast.e_c(b, e) {
         let a: u32 = ast.child_at(b, ast.e_b(b, e) + i)
         var place: u32 = a
         if ast.e_kind(b, a) == ast.E_UN && (ast.e_a(b, a) == 2 || ast.e_a(b, a) == 5) {
             place = ast.e_b(b, a)
-        } else if i != 0 || !aggregate {
+        } else if i != 0 || !receiver {
             continue
         }
         if place_root(s, place) == name {
@@ -4426,7 +4431,6 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
         }
         k = k + 1
     }
-    capture_call(s, e)
     return types.ret_ty_the_func(table(s), f as usize)
 }
 
@@ -5917,7 +5921,9 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
     }
     if a == ast.E_CALL {
         (*s).ctor_hint = note
-        return call(s, e)
+        let result: u32 = call(s, e)
+        capture_call(s, e)
+        return result
     }
     if a == ast.E_SYSCALL {
         let off: u32 = ast.e_b(b, e)
@@ -7952,7 +7958,7 @@ fn sema_run(s: *mut Sema) {
     sema_find_drops(s)
     var pat_reg: u64 = 0
     if has_mu(s) { pat_reg = (*s).mu }
-    closescape.staying_closures(b, names(s), pat_reg, &(*s).stay)
+    closescape.staying_closures(b, names(s), pat_reg, &(*s).stay, &(*s).bound)
     let before: usize = (*s).err
     i = 0
     while i < ast.fn_count(b) {
