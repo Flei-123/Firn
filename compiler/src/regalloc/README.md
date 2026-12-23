@@ -6,19 +6,19 @@ register-aware emission path. Design notes live in the module doc of `mod.rs`.
 ## Entry points (callers in `codegen_x86.rs`, `scalephi.rs`)
 - `emit_func_ra` (`driver.rs`): emits one function on the register path, or
   returns `None` so `codegen_x86.rs` falls back to the stack-slot path.
-- `frame_bytes` (`driver.rs`), `allocate` (`linear_scan.rs`), `loop_depth` (`loops.rs`).
+- `frame_bytes` (`driver.rs`), `allocate` (`linear_scan/mod.rs`), `loop_depth` (`loops.rs`).
 
 ## Modules
 - Analysis: `liveness.rs`, `loops.rs`, `cells.rs`, `intervals.rs`, `regs.rs`, `op_class.rs`.
-- Allocation: `linear_scan.rs` -> `result.rs` (`Alloc`), `frame.rs` (layout, compaction).
-- Emission: `driver.rs` -> `emit_func.rs` -> `block_order.rs`, `emit_block.rs`, `emit_inst.rs`,
+- Allocation: `linear_scan/` -> `result.rs` (`Alloc`), `frame.rs` (layout, compaction).
+  `linear_scan/mod.rs` holds the shared state (`Scan`) and the order of the phases: `coalesce.rs`,
+  `candidates.rs`, `int_registers.rs` / `float_registers.rs`, `cell_alias.rs`, `call_saves.rs`.
+- Emission: `driver.rs` -> `emit_func.rs` -> `block_order.rs`, `emit_block.rs`, `emit_inst/` (dispatch in
+  `mod.rs`, one file per kind of instruction),
   with helpers `context.rs` (`Ra`), `address.rs`, `cmp_branch.rs`, `emit_bin.rs`,
   `checked_ops.rs`, `div_const.rs`, `moves.rs`, `platform_ops.rs`, `rmw.rs`, `nocode.rs`;
   text peepholes in `peephole.rs`.
 - Siblings share items through `use super::*;` (`mod.rs` glob-imports every submodule).
-
-`linear_scan.rs` (`allocate`) and `emit_inst.rs` (`emit_inst`) are each one large
-function and still exceed 800 lines; splitting them needs real refactoring, not moves.
 
 ## Tests / gates
 - `cargo test --release` in `compiler/` (unit tests in `tests.rs`).
