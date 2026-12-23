@@ -132,7 +132,7 @@ pub(super) fn checked_direct(
     ra.load_ext(e, dr, a, ty, bits);
     let m = if op == BinOp::Add { "add" } else { "sub" };
     e.line(&format!("{} {}, {}", m, rn(dr, bits), ob));
-    crate::panic_rt::emit_checked_tail(e, op, ty, msg, site, &|e: &mut Emitter| {
+    crate::panic_rt::emit_checked_tail(e, op, ty, crate::panic_rt::overflow_condition(ty), msg, site, &|e: &mut Emitter| {
         // rcx first: `b` still lives where it did, the operation touched
         // only `dr`.
         ra.load_ext(e, "rcx", b, ty, 64);

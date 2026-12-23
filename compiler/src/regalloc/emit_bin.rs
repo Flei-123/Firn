@@ -390,59 +390,7 @@ pub(super) fn emit_bin_mem(
                 }
             }
         }
-        BinOp::Rotl => {
-            if let Some(k) = ra.a.imm(b) {
-                let k = k & if bits == 64 { 63 } else { 31 };
-                match ra.a.loc(d) {
-                    Loc::Reg(dr) => {
-                        ra.load_full(e, dr, a);
-                        e.line(&format!("rol {}, {}", rn(dr, bits), k));
-                    }
-                    Loc::Slot(_) => {
-                        ra.load_full(e, "rax", a);
-                        e.line(&format!("rol {}, {}", rn("rax", bits), k));
-                        ra.store_dst(e, d, "rax");
-                    }
-                }
-            } else {
-                ra.load_full(e, "rax", a);
-                ra.load_full(e, "rcx", b);
-                e.line(&format!("rol {}, cl", rn("rax", bits)));
-                ra.store_dst(e, d, "rax");
-            }
-        }
-        BinOp::Shl | BinOp::Shr => {
-            let m = match (op, ty.signed()) {
-                (BinOp::Shl, _) => "shl",
-                (_, true) => "sar",
-                (_, false) => "shr",
-            };
-            if let Some(k) = ra.a.imm(b) {
-                // constant distance: immediate form, no rcx build-up.
-                // Mask like the CPU (32 bits: 5 bits, 64 bits: 6 bits); FIR does
-                // not let widths >= the bit width through the optimizer in the
-                // first place, but the mask keeps the assembler text within the
-                // imm8 frame.
-                let k = k & if bits == 64 { 63 } else { 31 };
-                // shift directly in the target register when it has one
-                match ra.a.loc(d) {
-                    Loc::Reg(dr) => {
-                        ra.load_ext(e, dr, a, ty, bits);
-                        e.line(&format!("{} {}, {}", m, rn(dr, bits), k));
-                    }
-                    Loc::Slot(_) => {
-                        ra.load_ext(e, "rax", a, ty, bits);
-                        e.line(&format!("{} {}, {}", m, rn("rax", bits), k));
-                        ra.store_dst(e, d, "rax");
-                    }
-                }
-            } else {
-                ra.load_ext(e, "rax", a, ty, bits);
-                ra.load_full(e, "rcx", b);
-                e.line(&format!("{} {}, cl", m, rn("rax", bits)));
-                ra.store_dst(e, d, "rax");
-            }
-        }
+        BinOp::Rotl | BinOp::Shl | BinOp::Shr => emit_shift(e, ra, op, ty, a, b, d),
     }
     Ok(())
 }

@@ -24,6 +24,9 @@ pub(super) fn emit_checked_binary(
     if checked_direct(e, ra, *op, ty, *a, *b, d, msg, site) {
         return Ok(());
     }
+    if *op == BinOp::Mul && checked_mul::checked_mul(e, ra, i, *a, *b, d, msg, site)? {
+        return Ok(());
+    }
     ra.load_ext(e, "rax", *a, ty, 64);
     ra.load_ext(e, "rcx", *b, ty, 64);
     crate::panic_rt::emit_checked_bin(e, *op, ty, msg, site, &|e: &mut Emitter| {

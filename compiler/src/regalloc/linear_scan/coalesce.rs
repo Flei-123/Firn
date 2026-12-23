@@ -115,7 +115,7 @@ impl Scan<'_> {
             // WIN B: the integer two-operand forms (`mov d, a` + `xor d, b`)
             // are copies just the same. Only operations that are really
             // emitted as copy + op: bitwise ops, `sub` with a register
-            // operand, `imul` register form, constant shifts/rotates.
+            // operand, `imul` register form, shifts and rotates (`shift.rs`).
             (Op::Bin(op, a, b), Some(p))
                 if !i.ty.is_float()
                     && i.ty != FTy::V128
@@ -123,8 +123,8 @@ impl Scan<'_> {
                     && std::env::var_os("FIRN_NO_COAL_INT").is_none()
                     && match op {
                         BinOp::And | BinOp::Or | BinOp::Xor => true,
+                        BinOp::Shl | BinOp::Shr | BinOp::Rotr32 | BinOp::Rotl => true,
                         BinOp::Sub | BinOp::Mul => !self.alloc.imms.contains_key(b),
-                        BinOp::Shl | BinOp::Shr | BinOp::Rotr32 | BinOp::Rotl => self.alloc.imms.contains_key(b),
                         _ => false,
                     } =>
             {

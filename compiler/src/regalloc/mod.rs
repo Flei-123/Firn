@@ -59,6 +59,7 @@ mod nocode;
 mod address;
 mod block_order;
 mod cells;
+mod checked_mul;
 mod checked_ops;
 mod cmp_branch;
 mod context;
@@ -80,6 +81,7 @@ mod peephole;
 mod platform_ops;
 mod regs;
 mod result;
+mod shift;
 #[cfg(test)]
 mod tests;
 
@@ -104,6 +106,7 @@ use load_op::*;
 use moves::*;
 pub(crate) use op_class::*;
 use peephole::*;
+use shift::*;
 pub(crate) use platform_ops::*;
 pub(crate) use regs::*;
 pub(crate) use result::*;

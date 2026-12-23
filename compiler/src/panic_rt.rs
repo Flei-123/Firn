@@ -637,7 +637,7 @@ pub(crate) fn emit_checked_bin(
     //
     // ROUND 90: this is the WHOLE hot path now. One forward conditional
     // branch, not taken, into the cold half of the function.
-    emit_check_branch(e, op, ty, msg, uid, restore);
+    emit_check_branch(e, op, ty, overflow_condition(ty), msg, uid, restore);
 }
 
 /// ROUND 90 — the branch and the out-of-line arm of a checked `+ - *`, on
@@ -647,29 +647,36 @@ pub(crate) fn emit_checked_tail(
     e: &mut Emitter,
     op: BinOp,
     ty: FTy,
+    condition: &str,
     msg: &str,
     site: &mut SiteCounter,
     restore: &dyn Fn(&mut Emitter),
 ) {
     let uid = site.next();
-    emit_check_branch(e, op, ty, msg, uid, restore);
+    emit_check_branch(e, op, ty, condition, msg, uid, restore);
+}
+
+/// The jump condition that tells an overflow of `ty` right behind the operation itself.
+pub(crate) fn overflow_condition(ty: FTy) -> &'static str {
+    if ty.signed() {
+        "o"
+    } else {
+        "c"
+    }
 }
 
 fn emit_check_branch(
     e: &mut Emitter,
     op: BinOp,
     ty: FTy,
+    condition: &str,
     msg: &str,
     uid: String,
     restore: &dyn Fn(&mut Emitter),
 ) {
     let label = intern(msg);
     let site_label = format!(".Lchksite{}", uid);
-    e.line(&format!(
-        "j{} {}",
-        if ty.signed() { "o" } else { "c" },
-        site_label
-    ));
+    e.line(&format!("j{} {}", condition, site_label));
     e.cold_raw(&format!("{}:", site_label));
     // ROUND 94: the panic arm is the code of the same source line as the
     // operation it belongs to -- it only stands behind the `ret`.
