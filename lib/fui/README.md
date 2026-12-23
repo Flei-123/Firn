@@ -13,6 +13,13 @@ on a separate path.
   `tools/fui/lay_ref.py`), `display_main.fi`, `clip_main.fi`,
   `boxshape_main.fi`, `layscroll_main.fi`.
 
+## Controls
+
+One module per control or tight family under `controls/` (see
+`controls/README.md`). The ten-line app API is `appctl.fi` + `appctl/`.
+File names say what a module does, never which work round wrote it
+(`tools/fui/check_module_names.sh`).
+
 ## Tokens
 
 - `ds_tokens_signin.fi` — sign-in and lock screen colours (flat backdrop
