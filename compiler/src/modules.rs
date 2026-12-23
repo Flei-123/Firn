@@ -82,7 +82,7 @@ fn firnlib_path(value: Option<&str>) -> Option<PathBuf> {
 /// places that existed so far (importing file, root file), so that
 /// existing resolutions stay unchanged. `firnc1` keeps the same order in
 /// `bin/firnc1.fi` (`imports_collect`).
-fn extra_search_paths() -> Vec<PathBuf> {
+pub(crate) fn extra_search_paths() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     if let Some(p) = firnlib_path(std::env::var("FIRNLIB").ok().as_deref()) {
         out.push(p);
@@ -155,6 +155,57 @@ pub enum Error {
 struct Waiting {
     path: PathBuf,
     span: Span,
+}
+
+/// The file an `import` means, searched the same way for the build and for the editor:
+/// next to the importing file, next to the root file, in the package and its
+/// dependencies, then in the library directories. Answers the first spelling
+/// when nothing exists.
+pub(crate) fn locate_import(
+    own: &Path,
+    base: &Path,
+    world: &World,
+    my_package: Option<usize>,
+    extras: &[PathBuf],
+    parts: &[String],
+) -> PathBuf {
+    let mut p = module_path(own, parts);
+    if !crate::cachemanifest::exists(&p) {
+        let q = module_path(base, parts);
+        if crate::cachemanifest::exists(&q) {
+            p = q;
+        }
+    }
+    // (3) and (4): the view of the package to which this file belongs.
+    if !crate::cachemanifest::exists(&p) {
+        if let Some(pi) = my_package {
+            if let Some(q) = package_candidate(world, pi, parts) {
+                p = q;
+            }
+        }
+    }
+    // (5a) the platform directory of the target inside every
+    // library directory (`lib/@web/`, `lib/@linux/`, ...), before
+    // the directory itself -- see `target::platform_dir`.
+    if !crate::cachemanifest::exists(&p) {
+        for z in extras {
+            let q = module_path(&z.join(crate::target::platform_dir()), parts);
+            if crate::cachemanifest::exists(&q) {
+                p = q;
+                break;
+            }
+        }
+    }
+    if !crate::cachemanifest::exists(&p) {
+        for z in extras {
+            let q = module_path(z, parts);
+            if crate::cachemanifest::exists(&q) {
+                p = q;
+                break;
+            }
+        }
+    }
+    p
 }
 
 /// Finds the root file and all modules reachable through `import`.
@@ -266,42 +317,7 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
         let extras = extra_search_paths();
         let mut resolved: Vec<(String, PathBuf)> = Vec::new();
         for (parts, ispan) in scan_imports(&src, id) {
-            let mut p = module_path(&own, &parts);
-            if !crate::cachemanifest::exists(&p) {
-                let q = module_path(&base, &parts);
-                if crate::cachemanifest::exists(&q) {
-                    p = q;
-                }
-            }
-            // (3) and (4): the view of the package to which this file belongs.
-            if !crate::cachemanifest::exists(&p) {
-                if let Some(pi) = my_package {
-                    if let Some(q) = package_candidate(world, pi, &parts) {
-                        p = q;
-                    }
-                }
-            }
-            // (5a) the platform directory of the target inside every
-            // library directory (`lib/@web/`, `lib/@linux/`, ...), before
-            // the directory itself -- see `target::platform_dir`.
-            if !crate::cachemanifest::exists(&p) {
-                for z in &extras {
-                    let q = module_path(&z.join(crate::target::platform_dir()), &parts);
-                    if crate::cachemanifest::exists(&q) {
-                        p = q;
-                        break;
-                    }
-                }
-            }
-            if !crate::cachemanifest::exists(&p) {
-                for z in &extras {
-                    let q = module_path(z, &parts);
-                    if crate::cachemanifest::exists(&q) {
-                        p = q;
-                        break;
-                    }
-                }
-            }
+            let p = locate_import(&own, &base, world, my_package, &extras, &parts);
             // VISIBILITY: if the hit leads into ANOTHER package, it must be
             // a registered dependency and the module must appear in that
             // package's `public` list.

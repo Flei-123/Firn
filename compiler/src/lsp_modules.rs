@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::diag::Diags;
 use crate::lsp::Symbol;
+use crate::package_world::World;
 
 pub struct Member {
     pub name: String,
@@ -12,19 +13,15 @@ pub struct Member {
     pub col: u32,
 }
 
+/// The file behind an import of the document, found as the compiler finds it.
 pub fn module_file(doc_path: &str, import_path: &[String]) -> Option<PathBuf> {
-    let relative = format!("{}.fi", import_path.join("/"));
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = Path::new(doc_path).parent() {
-        roots.push(dir.to_path_buf());
-    }
-    if let Ok(lib) = std::env::var("FIRNLIB") {
-        roots.extend(lib.split(if cfg!(windows) { ';' } else { ':' }).map(PathBuf::from));
-    }
-    if let Some(lib) = crate::modules::sysroot_lib() {
-        roots.push(lib);
-    }
-    roots.into_iter().map(|r| r.join(&relative)).find(|c| c.is_file())
+    let doc = Path::new(doc_path);
+    let own = doc.parent().unwrap_or(Path::new("."));
+    let world = World::ab_file(doc_path).unwrap_or_else(|_| World::empty());
+    let absolute = crate::package_world::absolute(doc_path, &crate::package_world::cwd());
+    let package = if world.is_empty() { None } else { world.package_of(&absolute) };
+    let found = crate::modules::locate_import(own, own, &world, package, &crate::modules::extra_search_paths(), import_path);
+    found.is_file().then_some(found)
 }
 
 pub fn members_of(file: &Path) -> Vec<Member> {

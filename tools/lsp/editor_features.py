@@ -112,6 +112,32 @@ def check_code_action(server, uri):
           {"diagnostics": diagnostics, "actions": reply.get("result")})
 
 
+DEPENDENCY_FILES = {
+    "geo/firn.package": "package  geo\nversion  0.1.0\nsource   src\n",
+    "geo/src/geo.fi": "fn double(x: i64) -> i64 {\n    return x * 2\n}\n",
+    "app/firn.package": ("package  app\nversion  0.1.0\nstart    src/main.fi\nsource   src\n"
+                         "needs    geo ../geo 0.1.0\n"),
+    "app/src/main.fi": 'import geo\n\nfn main() {\n    println(f"{geo.double(21)}")\n}\n',
+}
+
+
+def check_dependency_definition(server, root):
+    for name, text in DEPENDENCY_FILES.items():
+        path = os.path.join(root, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    source = DEPENDENCY_FILES["app/src/main.fi"]
+    uri = "file://" + os.path.join(root, "app/src/main.fi")
+    server.notify("textDocument/didOpen", {"textDocument": {
+        "uri": uri, "languageId": "firn", "version": 1, "text": source}})
+    line, column = client.find(source, "double")
+    reply = server.request("textDocument/definition", {
+        "textDocument": {"uri": uri}, "position": {"line": line, "character": column + 1}})
+    found = str(reply.get("result"))
+    check("geo/src/geo.fi" in found, "definition jumps into a package dependency", found)
+
+
 def main():
     with tempfile.TemporaryDirectory() as root:
         path = os.path.join(root, "main.fi")
@@ -130,6 +156,7 @@ def main():
         check_signature_help(server, uri)
         check_symbols(server, uri)
         check_code_action(server, uri)
+        check_dependency_definition(server, root)
         server.close()
     print(f"\nLSP editor features: {client.PASS} passed, {client.FAIL} failed")
     return 1 if client.FAIL else 0
