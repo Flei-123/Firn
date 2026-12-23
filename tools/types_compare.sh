@@ -36,6 +36,7 @@ skipped=0
 invalid=0
 with_structs=0
 first=""
+differing=""
 
 while IFS= read -r f; do
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
@@ -60,6 +61,7 @@ while IFS= read -r f; do
         invalid=$((invalid+1))
     else
         different=$((different+1))
+        differing="$differing\n    $f (rc=$rc)"
         [ -z "$first" ] && first="$f (rc=$rc)"
     fi
 done < <(find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/stable/*' | sort)
@@ -72,6 +74,7 @@ echo "SKIPPED:       $skipped"
 echo "INVALID:       $invalid  (declared negative and layouts differ: the layout of a rejected program is undefined)"
 if [ -n "$first" ]; then
     echo "first deviation: $first"
+    printf "  all differing files:$differing\n"
     ff=${first%% *}
     diff <("$FIRNC" --emit=layout "$ff" 2>/dev/null) <("$DUMP" "$ff" 2>/dev/null) | head -12
     exit 1

@@ -96,6 +96,7 @@ defer_count=0
 skipped=0
 instructions=0
 first=""
+differing=""
 
 while IFS= read -r f; do
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
@@ -162,6 +163,7 @@ while IFS= read -r f; do
     if echo "$KNOWN" | tr ' ' '\n' | grep -qxF "$f"; then
         known=$((known+1))
     else
+        differing="$differing\n    $f (rc=$rc)"
         [ -z "$first" ] && first="$f (rc=$rc)"
     fi
 done < <(find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/stable/*' | sort)
@@ -184,6 +186,7 @@ echo "COMPTIME:      $comptime"
 echo "SKIPPED:       $skipped  (firnc0 does not compile the file on its own)"
 if [ -n "$first" ]; then
     echo "first unexpected deviation: $first"
+    printf "  all differing files:$differing\n"
     ff=${first%% *}
     diff <("$FIRNC" --emit=fir-raw "$ff" 2>/dev/null) <("$DUMP" "$ff" 2>/dev/null) | head -12
     exit 1

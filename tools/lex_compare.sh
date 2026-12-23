@@ -51,6 +51,7 @@ skipped=0
 tokens=0
 slow=0
 first=""
+differing=""
 
 while IFS= read -r f; do
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
@@ -87,6 +88,7 @@ while IFS= read -r f; do
             known=$((known+1))
         else
             unexpected=$((unexpected+1))
+            differing="$differing\n    $f"
             [ -z "$first" ] && first="$f"
         fi
     fi
@@ -100,6 +102,7 @@ echo "TOKENS TOTAL:  $tokens"
 echo "FLOATING POINT outside the fast path: $slow"
 if [ "$unexpected" -gt 0 ]; then
     echo "first unexpected deviation: $first"
+    printf "  all differing files:$differing\n"
     "$FIRNC" --emit=tokens "$first" > "$TMPD"/lexv_a.txt 2>"$TMPD"/lexv_ae.txt
     "$DUMP" "$first" > "$TMPD"/lexv_b.txt 2>"$TMPD"/lexv_be.txt
     diff "$TMPD"/lexv_a.txt "$TMPD"/lexv_b.txt | head -12

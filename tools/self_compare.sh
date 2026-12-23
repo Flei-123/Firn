@@ -93,6 +93,7 @@ codegen=0
 skipped=0
 faulty=0
 first=""
+differing=""
 
 while IFS= read -r f; do
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
@@ -127,11 +128,13 @@ while IFS= read -r f; do
     esac
     if [ "$rc" -ne 0 ]; then
         faulty=$((faulty+1))
+        differing="$differing\n    $f (firnc1 rc=$rc)"
         [ -z "$first" ] && first="$f (firnc1 rc=$rc)"
         continue
     fi
     if [ ! -x "$WORK/a.bin" ]; then
         faulty=$((faulty+1))
+        differing="$differing\n    $f (no executable file)"
         [ -z "$first" ] && first="$f (no executable file)"
         continue
     fi
@@ -153,6 +156,7 @@ while IFS= read -r f; do
         same=$((same+1))
     else
         different=$((different+1))
+        differing="$differing\n    $f (firnc0: $rref, firnc1: $ra)"
         [ -z "$first" ] && first="$f (firnc0: $rref, firnc1: $ra)"
     fi
 done < <(find tests bench -name '*.fi' -not -type l -not -path 'tests/neg/*' -not -path 'tests/stable/*' -not -path 'tests/lexneg/*' | sort \
@@ -169,6 +173,7 @@ echo "SKIPPED:            $skipped  (firnc0 does not compile the file on its own
 echo "ELAPSED:            $((SECONDS - started)) s"
 if [ -n "$first" ]; then
     echo "first deviation: $first"
+    printf "  all differing files:$differing\n"
     exit 1
 fi
 exit 0
