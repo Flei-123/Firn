@@ -6,6 +6,8 @@ ROOT=$(pwd)
 FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
 [ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
 export TOOL_FIRNC=$FIRNC
+# The installed driver reads FIRNC as "use this compiler": a caller's export must not reach it.
+export -n FIRNC
 D=$(mktemp -d)
 SERVER_PID=
 CHANNELS_PID=
@@ -28,6 +30,8 @@ F=$FIRN_HOME/bin/firn
 FC=$FIRN_HOME/bin/firnc
 
 expect "tcbrand.fi matches brand.toml" bash tools/brand.sh --check-fi
+# No PowerShell here: keep the one line that stops install.ps1 from gluing two PATH entries together.
+expect "installer keeps the user PATH a list" grep -qF '$entries = @(' tools/release/windows/install.ps1
 expect "publish 0.1.1" publish 0.1.1
 expect_fail "stable without green stamp is refused" bash tools/release/publish.sh --out "$PUB" --channel stable --firnc "$FIRNC" --lib-dirs std --version 0.1.9
 expect_fail "publishing an older version is refused" publish 0.1.0

@@ -9,8 +9,8 @@ $DefaultDestination = Join-Path $env:LOCALAPPDATA "firn"
 
 function Add-ToUserPath($directory) {
     $current = [Environment]::GetEnvironmentVariable("Path", "User")
-    $entries = @()
-    if ($current) { $entries = $current -split ";" | Where-Object { $_ } }
+    # @(..) keeps a list: with one entry PowerShell would answer a string and "+" would glue the two paths.
+    $entries = @("$current" -split ";" | Where-Object { $_ })
     if ($entries -notcontains $directory) {
         [Environment]::SetEnvironmentVariable("Path", (($entries + $directory) -join ";"), "User")
         Write-Output "added to PATH: $directory"
