@@ -78,7 +78,7 @@ export {
     node_set_flex, node_set_gap, node_set_padding, node_set_space,
     node_pad_lr, node_flex_dir, node_flex_wrap, node_gap_main, node_fixed_w,
     node_set_wrap, node_set_flexitem, node_set_hidden, node_hidden,
-    node_set_gone, node_gone, node_displayed,
+    node_set_gone, node_gone, node_displayed, node_set_clip,
     node_set_grid, node_is_grid, node_grid_col, node_grid_row,
     node_grid_gap, node_grid_padding, node_grid_flow, node_grid_content,
     node_grid_items, node_grid_auto, node_grid_rtl, node_set_cell,
@@ -333,6 +333,10 @@ struct Node {
     bx1: f64,
     by1: f64,
     bxf: u32,
+    // OVERFLOW HIDDEN (node_set_clip): children are painted and hit only
+    // inside this box; clip_r is its corner radius in pixels (from layout).
+    clip: u32,
+    clip_r: f64,
     // ---- 18.10.2026: CSS-style layout extras (lib/fui/lay.fi). All zero = off,
     // and a tree that never sets them lays out exactly as before.
     // strict: this BOX lays its children out the CSS way (a child with an
@@ -433,7 +437,7 @@ fn node_blank() -> Node {
         fix_w: 0.0, fix_h: 0.0,
         pw: 0.0, ph: 0.0, mw: 0.0, mh: 0.0,
         x: 0.0, y: 0.0, w: 0.0, h: 0.0, vp: 0,
-        dr: draw_none, du: 0, has_dr: 0 as u32, hidden: 0 as u32, merge_k: 0, no_fill: 0 as u32,
+        dr: draw_none, du: 0, has_dr: 0 as u32, hidden: 0 as u32, clip: 0 as u32, clip_r: 0.0, merge_k: 0, no_fill: 0 as u32,
         alpha: 255 as u32, off_x: 0.0, off_y: 0.0, live: 0 as u32,
         wrap: 0, avail: 0.0 - 1.0, lines: 1, res_p: 0, res_n: 0,
         ink: 0.0 - 1.0, bx0: 0.0, by0: 0.0, bx1: 0.0, by1: 0.0,
@@ -1280,6 +1284,21 @@ fn node_set_gone(sc: *mut Scene, i: usize, on: bool) {
     set_hid_bit(sc, i, HID_GONE, on)
 }
 
+// CSS `overflow: hidden`, following the node's corner radius. As a flex item
+// a clipping box may shrink below its content (automatic minimum 0, main axis
+// only: its min-content for shrink-to-fit stays that of the content).
+fn node_set_clip(sc: *mut Scene, i: usize, on: bool) {
+    if i >= (*sc).n {
+        SC_EPOCH = SC_EPOCH +% (1 as u64)
+        return
+    }
+    var want: u32 = 0 as u32
+    if on { want = 1 as u32 }
+    if (*nd(sc, i)).clip == want { return }
+    SC_EPOCH = SC_EPOCH +% (1 as u64)
+    (*nd(sc, i)).clip = want
+}
+
 fn set_hid_bit(sc: *mut Scene, i: usize, bit: u32, on: bool) {
     if i >= (*sc).n {
         SC_EPOCH = SC_EPOCH +% (1 as u64)
@@ -2046,6 +2065,10 @@ fn fill_items(sc: *mut Scene, cx: *mut render.Ctx, i: usize,
         if (*nd).strict != (0 as u32) || kid_extras(kid) {
             item_extras(cx, nd, kid, &it, line)
         }
+        if (*kid).clip != (0 as u32) && (*kid).min_main == 0
+        && (line && (*kid).mn_w == 0 || !line && (*kid).mn_h == 0) {
+            it.min_main = it.mgn
+        }
         // a wrapping row that is not stretched is still only as wide as
         // the room (CSS shrink-to-fit), never narrower than its widest child
         if !line && room >= 0 && (*kid).minc >= 0.0 && (*kid).fix_w <= 0.0 && it.cross > room {
@@ -2686,6 +2709,7 @@ fn box_key(sc: *mut Scene, i: usize) -> u64 {
         h = mix(h, (*kid).align_self as u64)
         h = mix(h, (*kid).wrap as u64)
         h = mix_f64(h, (*kid).minc)
+        h = mix(h, (*kid).clip as u64)
         if kid_extras(kid) || (*kid).fill != (0 as u32) {
             h = mix(h, (*kid).mg_l as u64)
             h = mix(h, (*kid).mg_t as u64)
@@ -2795,6 +2819,9 @@ fn layout_node(sc: *mut Scene, c: *mut render.Ctx, i: usize, x: f64,
     (*nd).w = w
     (*nd).h = h
     widget.w_place(&(*nd).e, x, y, w, h)
+    if (*nd).clip != (0 as u32) {
+        (*nd).clip_r = render.radius_of(c, &(*nd).e)
+    }
     // THE PANE BOX ALWAYS GETS ITS RECTANGLE -- even when it is
     // empty. Until 21.09.2026 the early return at `nkids ==
     // 0` stood BEFORE this place, and a pane box without children therefore kept
@@ -3237,10 +3264,16 @@ fn draw_plain(sc: *mut Scene, c: *mut render.Ctx, i: usize) {
         if (*nd).merge_k > 0 {
             draw_merge_bg(sc, c, i)
         }
+        let cv: *mut canvas.Canvas = painter.painter_canvas(render.ctx_painter(c))
+        let clipped: bool = (*nd).clip != (0 as u32)
+        && canvas.clip_push_round(cv, (*nd).x, (*nd).y, (*nd).x + (*nd).w, (*nd).y + (*nd).h, (*nd).clip_r)
         var k: usize = (*nd).first
         while k != SCENE_NONE {
             draw_node(sc, c, k)
             k = (*nd(sc, k)).next
+        }
+        if clipped {
+            canvas.clip_pop(cv)
         }
     }
     // ================================================== THE GUARD
@@ -3471,6 +3504,9 @@ fn hit_node(sc: *mut Scene, i: usize, px: f64, py: f64) -> usize {
     || py >= (*nd).y + (*nd).h {
         return SCENE_NONE
     }
+    if (*nd).clip != (0 as u32) && outside_corner(nd, px, py) {
+        return SCENE_NONE
+    }
     // Backwards: the last child lies on top.
     var best: usize = SCENE_NONE
     var k: usize = (*nd).first
@@ -3485,6 +3521,18 @@ fn hit_node(sc: *mut Scene, i: usize, px: f64, py: f64) -> usize {
         return best
     }
     return i
+}
+
+// in the cut-away part of a rounded clipping box
+fn outside_corner(nd: *mut Node, px: f64, py: f64) -> bool {
+    var r: f64 = (*nd).clip_r
+    if r > (*nd).w / 2.0 { r = (*nd).w / 2.0 }
+    if r > (*nd).h / 2.0 { r = (*nd).h / 2.0 }
+    var dx: f64 = (*nd).x + r - px
+    if px - ((*nd).x + (*nd).w - r) > dx { dx = px - ((*nd).x + (*nd).w - r) }
+    var dy: f64 = (*nd).y + r - py
+    if py - ((*nd).y + (*nd).h - r) > dy { dy = py - ((*nd).y + (*nd).h - r) }
+    return dx > 0.0 && dy > 0.0 && dx * dx + dy * dy > r * r
 }
 
 fn scene_hit(sc: *mut Scene, px: f64, py: f64) -> usize {

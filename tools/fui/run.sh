@@ -2018,6 +2018,9 @@ build lay
 # display:none / visibility:hidden against layout, hit test, focus and the a11y tree
 build display
 "$W/display" | tail -n 3 | grep -q "DISPLAY PASSED"
+# overflow:hidden on a node: paint and hit test stay inside the box and its rounded corners
+build clip
+"$W/clip" | tail -n 3 | grep -q "CLIP PASSED"
 
 echo
 echo "== THE INTERACTIVE DIALOGS (roadmap r177, docs/DIALOG.md): message, colour, font, file =="

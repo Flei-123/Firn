@@ -16,20 +16,21 @@ CHROME = os.environ.get("CHROMIUM", "/usr/bin/chromium")
 JU = ["flex-start", "flex-end", "center", "space-between", "space-around", "space-evenly"]  # flex.JUSTIFY_*
 AL = {0: "auto", 1: "flex-start", 2: "flex-end", 3: "center", 4: "stretch"}                # flex.AL_*
 FIELDS = ["parent", "dir", "ju", "ai", "wrap", "gx", "gy", "pl", "pt", "pr", "pb", "w", "h", "grow", "shrink",
-          "basis", "minw", "maxw", "minh", "maxh", "self", "ml", "mt", "mr", "mb", "none"]
+          "basis", "minw", "maxw", "minh", "maxh", "self", "ml", "mt", "mr", "mb", "none", "clip"]
 
 def node(parent=0, dir=0, ju=0, ai=4, wrap=0, gx=0, gy=0, pad=(0, 0, 0, 0), w=-1, h=-1, grow=0, shrink=1000,
-         basis=-1, minw=0, maxw=0, minh=0, maxh=0, self_=0, mg=(0, 0, 0, 0), none=0):
+         basis=-1, minw=0, maxw=0, minh=0, maxh=0, self_=0, mg=(0, 0, 0, 0), none=0, clip=0):
     return dict(parent=parent, dir=dir, ju=ju, ai=ai, wrap=wrap, gx=gx, gy=gy, pl=pad[0], pt=pad[1], pr=pad[2],
                 pb=pad[3], w=w, h=h, grow=grow, shrink=shrink, basis=basis, minw=minw, maxw=maxw, minh=minh,
-                maxh=maxh, self=self_, ml=mg[0], mt=mg[1], mr=mg[2], mb=mg[3], none=none)
+                maxh=maxh, self=self_, ml=mg[0], mt=mg[1], mr=mg[2], mb=mg[3], none=none, clip=clip)
 
 def css(n, root):
     s = ["box-sizing:border-box", "display:flex", "flex-direction:%s" % ("row" if n["dir"] == 0 else "column"),
          "justify-content:%s" % JU[n["ju"]], "align-items:%s" % AL[n["ai"]],
          "flex-wrap:%s" % ("wrap" if n["wrap"] else "nowrap"), "column-gap:%dpx" % n["gx"], "row-gap:%dpx" % n["gy"],
          "padding:%dpx %dpx %dpx %dpx" % (n["pt"], n["pr"], n["pb"], n["pl"]),
-         "margin:%dpx %dpx %dpx %dpx" % (n["mt"], n["mr"], n["mb"], n["ml"]), "overflow:visible"]
+         "margin:%dpx %dpx %dpx %dpx" % (n["mt"], n["mr"], n["mb"], n["ml"]),
+         "overflow:%s" % ("hidden" if n["clip"] else "visible")]
     if n["w"] >= 0: s.append("width:%dpx" % n["w"])
     if n["h"] >= 0: s.append("height:%dpx" % n["h"])
     if not root:
@@ -166,6 +167,13 @@ def feature_cases():
     c.append([root(dir=1, w=200, h=200, ai=1), node(parent=0, wrap=1)] + chips(1, 5) + [kid(w=80, h=20)])
     c.append([root(w=300, h=100, gx=10, ai=1), node(parent=0, wrap=1, pad=(5, 5, 5, 5), gx=4, gy=4)] + chips(1, 7, 50)
              + [kid(w=90, h=20, shrink=0), kid(w=40, h=20, shrink=0)])
+    # overflow:hidden: the automatic minimum is 0, so the box shrinks and cuts its content
+    c.append([root(w=200, h=60), node(parent=0, clip=1), node(parent=1, w=300, h=20, shrink=0), kid(w=80, h=20, shrink=0)])
+    c.append([root(dir=1, w=200, h=100, ai=1), node(parent=0, clip=1), node(parent=1, w=300, h=20, shrink=0)])
+    c.append([root(w=200, h=60), node(parent=0, clip=1, minw=150), node(parent=1, w=300, h=20, shrink=0),
+              kid(w=80, h=20, shrink=0)])
+    c.append([root(dir=1, w=100, h=60), node(parent=0, dir=1, clip=1), node(parent=1, w=40, h=50, shrink=0),
+              kid(w=40, h=40, shrink=0)])
     return c
 
 def main():
