@@ -56,7 +56,13 @@ run_case() {          # $1 = file, $2 = "opt" | "noopt" | "devfast" | "safe"
     [ "$mode" = "devfast" ] && flags="--opt-level=dev-fast"
     [ "$mode" = "safe" ]    && flags="--opt-level=release-safe"
 
-    if ! "$FIRNC" $flags -o "$bin" "$file" >"$WORK/$base.$mode.cerr" 2>&1; then
+    rc=0
+    "$FIRNC" $flags -o "$bin" "$file" >"$WORK/$base.$mode.cerr" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        # A compiler may declare a program out of its reach by exit code (stage1.sh).
+        case " ${UNSUPPORTED_EXITS:-} " in
+            *" $rc "*) echo "$file" >> "${UNSUPPORTED_LOG:-/dev/null}"; return ;;
+        esac
         bad "$file [$mode]: compilation failed"
         sed 's/^/        /' "$WORK/$base.$mode.cerr" | head -8 || true
         return

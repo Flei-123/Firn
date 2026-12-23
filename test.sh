@@ -2362,6 +2362,15 @@ else
     echo "   SKIP (node or wasm-objdump missing)"
 fi
 
+echo "== 154. the test programs through firnc1 at dev-fast; what firnc1 reports as unsupported is counted (tools/testcases/stage1.sh) =="
+if FIRNC="$FIRNC" bash tools/testcases/stage1.sh > "$WORK/stage1_154.log" 2>&1; then
+    ok
+    grep -E '^STAGE1' "$WORK/stage1_154.log" | sed 's/^/   /' || true
+else
+    bad "tools/testcases/stage1.sh failed (see .test-work/stage1_154.log)"
+    grep -E '^(RED|STAGE1)' "$WORK/stage1_154.log" | head -20 | sed 's/^/   /' || true
+fi
+
 TOTAL=$((PASS + FAIL))
 echo
 if [ "$FAIL" -eq 0 ]; then
