@@ -5,6 +5,8 @@ import subprocess
 import sys
 import tempfile
 
+import unsafe_narrow
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 FIRNC = os.environ.get("FIRNC", os.path.join(ROOT, "compiler/target/release/firnc"))
 FN_HEAD = re.compile(r"^(\s*)(unsafe\s+)?fn\s+[A-Za-z_]")
@@ -13,16 +15,18 @@ SITE = re.compile(r"^(.*?):(\d+):\d+: warning: ")
 
 def module_name(path):
     rel = os.path.relpath(path, os.path.join(ROOT, "lib"))
-    return rel[: -len(".fi")].replace(os.sep, ".")
+    # A platform variant has no import path of its own: the loader picks it for the facade name.
+    return rel[: -len(".fi")].removeprefix("@linux" + os.sep).replace(os.sep, ".")
 
 
 def find_sites(path, work, use_extra=False):
     wrapper = os.path.join(work, "m.fi")
     with open(wrapper, "w") as f:
-        f.write("import %s\nfn main() -> i32 {\n    return 0\n}\n" % module_name(path))
+        subprocess.run(["bash", os.path.join(ROOT, "tools/safety/unsafe_wrapper.sh"), module_name(path)], stdout=f, check=True)
     env = dict(os.environ, FIRNLIB=os.path.join(ROOT, "lib"))
     out = subprocess.run(
-        [FIRNC, "--unsafe=warn", "--unsafe-scope=" + os.path.relpath(path, ROOT), wrapper, "-o", os.path.join(work, "m.out")],
+        # Assembly only: many platform modules type-check here but cannot be linked.
+        [FIRNC, "--emit=asm", "--unsafe=warn", "--unsafe-scope=" + os.path.relpath(path, ROOT), wrapper, "-o", os.path.join(work, "m.s")],
         capture_output=True, text=True, env=env,
     )
     lines = set()
@@ -103,34 +107,66 @@ def wrap_body(src_lines, bounds, indent):
     return True
 
 
-def mark(path, work):
-    with open(path) as f:
-        src = f.read().split("\n")
+def sites_by_fn(src, sites):
+    heads = {}
+    for ln in sites:
+        hit = enclosing_fn(src, ln)
+        if hit is not None and not hit[2]:
+            heads.setdefault(hit[0], (hit, []))[1].append(ln)
+    return heads
+
+
+def wrap_round(src, sites, narrow):
+    heads = sites_by_fn(src, sites)
+    changed = False
+    # Bottom up, so that added lines do not shift the functions still to do.
+    for idx in sorted(heads, reverse=True):
+        (_, indent, _, bounds), lines = heads[idx]
+        if bounds is None:
+            changed = wrap_inline(src, idx) or changed
+        elif narrow and unsafe_narrow.can_narrow(src, lines):
+            for ln in lines:
+                changed = unsafe_narrow.wrap_statement(src, ln - 1) or changed
+        else:
+            changed = wrap_body(src, bounds, indent) or changed
+    return changed
+
+
+def write(path, src):
+    # Replaced atomically: parallel runs compile modules that import this one.
+    # Some modules are symlinks (std/vec.fi): replacing the link would fork the module.
+    path = os.path.realpath(path)
+    part = path + ".part"
+    with open(part, "w") as f:
+        f.write("\n".join(src))
+    os.replace(part, path)
+
+
+def wrap_until_clean(path, src, work, narrow):
+    """Returns the sites left, or None when the module does not compile."""
     for attempt in range(12):
         sites, rc = find_sites(path, work, attempt == 0)
         if rc != 0 and not (attempt == 0 and os.environ.get("SITES_FILE")):
-            print("%s: compile failed" % path, file=sys.stderr)
             return None
-        if not sites:
+        if not sites or not wrap_round(src, sites, narrow):
             break
-        heads = {}
-        for ln in sites:
-            hit = enclosing_fn(src, ln)
-            if hit is not None and not hit[2]:
-                heads[hit[0]] = hit
-        changed = False
-        for idx in sorted(heads, reverse=True):
-            _, indent, _, bounds = heads[idx]
-            if bounds is None:
-                changed = wrap_inline(src, idx) or changed
-            else:
-                changed = wrap_body(src, bounds, indent) or changed
-        with open(path, "w") as f:
-            f.write("\n".join(src))
-        if not changed:
-            break
-    sites, _ = find_sites(path, work)
-    return sites
+        write(path, src)
+    sites, rc = find_sites(path, work)
+    return None if rc != 0 else sites
+
+
+def mark(path, work):
+    with open(path) as f:
+        original = f.read().split("\n")
+    left = wrap_until_clean(path, list(original), work, narrow=True)
+    if left == []:
+        return left
+    write(path, original)
+    left = wrap_until_clean(path, list(original), work, narrow=False)
+    if left is None:
+        write(path, original)
+        print("%s: compile failed" % path, file=sys.stderr)
+    return left
 
 
 def main():

@@ -1,24 +1,52 @@
 #!/usr/bin/env bash
+# Counts raw pointer sites outside `unsafe` in lib/ with the real type checker.
+# usage: unsafe_audit.sh [dir ...]   (top-level directories of lib/, default: all)
+# env: FIRNC, JOBS (parallel compiles), AUDIT_SITES=<file> keeps the unique sites,
+#      AUDIT_BY_DIR=1 prints one row per top-level directory instead of per file.
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
+export FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
 export FIRNLIB=$ROOT/lib
+JOBS=${JOBS:-4}
+[ -x "$FIRNC" ] || { echo "unsafe_audit: no compiler at $FIRNC" >&2; exit 2; }
 WORK=$(mktemp -d)
+export WORK ROOT
 trap 'rm -rf "$WORK"' EXIT
-: >"$WORK/all"
 if [ "$#" -eq 0 ]; then
     set -- $(cd "$ROOT/lib" && ls -d */ | tr -d /)
 fi
+
+audit_module() {
+    local module=$1 dir
+    dir=$(mktemp -d "$WORK/m.XXXXXX")
+    bash "$ROOT/tools/safety/unsafe_wrapper.sh" "$module" >"$dir/m.fi"
+    "$FIRNC" --emit=asm --unsafe=warn "$dir/m.fi" -o "$dir/m.s" 2>&1 | grep 'warning: ' | cut -d' ' -f1 >"$dir.sites"
+    rm -rf "$dir"
+}
+export -f audit_module
+
+# Platform variants (name.target.fi) are picked by the loader, not imported by name.
 for dir in "$@"; do
-    for f in "$ROOT"/lib/$dir/*.fi; do
-        base=$(basename "$f" .fi)
-        case "$base" in *.*) continue;; esac
-        printf 'import %s.%s\nfn main() -> i32 {\n    return 0\n}\n' "$dir" "$base" >"$WORK/m.fi"
-        "$FIRNC" --unsafe=warn "$WORK/m.fi" -o "$WORK/m.out" 2>&1 | grep 'warning: ' | cut -d' ' -f1 >>"$WORK/all"
-    done
-done
-sort -u "$WORK/all" >"$WORK/uniq"
-[ -n "${AUDIT_SITES:-}" ] && cp "$WORK/uniq" "$AUDIT_SITES"
-printf '%-40s %6s\n' file sites
-sed -E 's/:[0-9]+:[0-9]+:$//' "$WORK/uniq" | sed "s#^$ROOT/##" | sort | uniq -c | sort -k1,1n | awk '{printf "%-40s %6d\n", $2, $1}'
+    (cd "$ROOT/lib" && find "$dir" -name '*.fi' ! -name '*.*.fi')
+done | sed -e 's/\.fi$//' -e 's#/#.#g' | sort >"$WORK/modules"
+xargs -r -P "$JOBS" -I{} bash -c 'audit_module "$1"' _ {} <"$WORK/modules"
+
+# Imports pull in sites of other directories; only the requested ones are reported.
+pattern=$(printf '%s|' "$@")
+# A symlinked module (std/vec.fi -> rt/vec.fi) is one file: count it under its target.
+aliases=$(cd "$ROOT" && find lib -type l -name '*.fi' -exec sh -c \
+    'for l; do printf "s#^%s:#%s:#;" "$l" "$(realpath --relative-to=. "$l")"; done' _ {} +)
+find "$WORK" -maxdepth 1 -name '*.sites' -exec cat {} + |
+    sed "s#^$ROOT/##" | sed "$aliases" | grep -E "^lib/(${pattern%|})/" | sort -u >"$WORK/uniq"
+[ -n "${AUDIT_SITES:-}" ] && sed "s#^lib/#$ROOT/lib/#" "$WORK/uniq" >"$AUDIT_SITES"
+
+group() {
+    if [ -n "${AUDIT_BY_DIR:-}" ]; then
+        cut -d/ -f1,2
+    else
+        sed -E 's/:[0-9]+:[0-9]+:$//'
+    fi
+}
+printf '%-40s %6s\n' "${AUDIT_BY_DIR:+directory}" sites
+group <"$WORK/uniq" | sort | uniq -c | sort -k1,1n -k2 | awk '{printf "%-40s %6d\n", $2, $1}'
 printf '%-40s %6d\n' total "$(wc -l <"$WORK/uniq")"
