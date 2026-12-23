@@ -245,6 +245,28 @@ pub(crate) fn run(f: &mut Func) -> usize {
         }
     }
 
+    changed + doubling_by_addition(f, &consts)
+}
+
+/// `2.0 * x` -> `x + x`: the same result bit for bit (NaN, infinities and subnormals included),
+/// without the constant that every evaluation would have to load.
+fn doubling_by_addition(f: &mut Func, consts: &HashMap<Val, i128>) -> usize {
+    let mut changed = 0;
+    for i in f.blocks.iter_mut().flat_map(|b| b.insts.iter_mut()) {
+        let two = match i.ty {
+            FTy::F64 => i128::from(2f64.to_bits()),
+            FTy::F32 => i128::from(2f32.to_bits()),
+            _ => continue,
+        };
+        let Op::Bin(BinOp::Mul, a, b) = i.op else { continue };
+        let x = match (consts.get(&a) == Some(&two), consts.get(&b) == Some(&two)) {
+            (true, false) => b,
+            (false, true) => a,
+            _ => continue,
+        };
+        i.op = Op::Bin(BinOp::Add, x, x);
+        changed += 1;
+    }
     changed
 }
 
@@ -323,6 +345,23 @@ mod tests {
         let q = f.push(0, FTy::I64, Op::Bin(BinOp::Div, a, e));
         f.set_term(0, Term::Ret(Some(q)));
         assert_eq!(one(&mut f), 0);
+    }
+
+    #[test]
+    fn doubling_a_float_needs_no_constant() {
+        for (ty, two, three) in [
+            (FTy::F64, 2f64.to_bits() as i128, 3f64.to_bits() as i128),
+            (FTy::F32, 2f32.to_bits() as i128, 3f32.to_bits() as i128),
+        ] {
+            let mut f = Func::new("t", vec![ty], ty);
+            let x = f.param_val(0);
+            let c2 = f.push(0, ty, Op::Const(two));
+            let c3 = f.push(0, ty, Op::Const(three));
+            f.push(0, ty, Op::Bin(BinOp::Mul, c2, x));
+            f.push(0, ty, Op::Bin(BinOp::Mul, x, c3));
+            assert_eq!(one(&mut f), 1);
+            assert!(matches!(f.blocks[0].insts[2].op, Op::Bin(BinOp::Add, a, b) if a == x && b == x));
+        }
     }
 
     #[test]

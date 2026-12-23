@@ -145,7 +145,7 @@ pub(super) fn cmp_load_fold(ra: &Ra, b: &Block) -> Option<CmpLoadFold> {
         (false, true) => x,
         _ => return None,
     };
-    if load.ty != ty || ty.is_float() || !matches!(ty.bits(), 32 | 64) {
+    if load.ty != ty || ty.is_float() || !matches!(ty.bits(), 8 | 32 | 64) {
         return None;
     }
     let other_ready = ra.a.imm(other).is_some() || (matches!(ra.a.place(other), Loc::Reg(_)) && ra.a.cell(other).is_none());
@@ -172,6 +172,19 @@ pub(super) fn cmp_load_fold(ra: &Ra, b: &Block) -> Option<CmpLoadFold> {
     copies_clear.then_some(CmpLoadFold { load_at, value, addr, loc: load.loc })
 }
 
+/// `ucomis*` sets CF/ZF like an UNSIGNED comparison; for `<`/`<=` the operands are swapped, instead
+/// of calculating with the parity bit afterwards. It only reads: an operand in a register stays there.
+pub(super) fn emit_float_flags(e: &mut Emitter, ra: &Ra, op: CmpOp, ty: FTy, a: Val, b: Val) {
+    let single = ty == FTy::F32;
+    let (first, second) = if matches!(op, CmpOp::Lt | CmpOp::Le) { (b, a) } else { (a, b) };
+    let mut left = ra.fpo(first, single);
+    if !is_xmm(&left) {
+        ra.fp_into(e, "xmm0", first, single);
+        left = "xmm0".to_string();
+    }
+    e.line(&format!("{} {}, {}", if single { "ucomiss" } else { "ucomisd" }, left, ra.fpo(second, single)));
+}
+
 pub(super) fn emit_cmp_br(e: &mut Emitter, ra: &Ra, b: &Block, next: Option<BlockId>) -> Result<(), String> {
     let f = ra.f;
     let last = b.insts.last().ok_or("internal error: empty block at cmp+jcc")?;
@@ -186,12 +199,7 @@ pub(super) fn emit_cmp_br(e: &mut Emitter, ra: &Ra, b: &Block, next: Option<Bloc
     // ROUND XMM3: floating point sets the flags with `ucomis*`, otherwise
     // everything else applies unchanged.
     if oty.is_float() {
-        let single = oty == FTy::F32;
-        let swap = matches!(op, CmpOp::Lt | CmpOp::Le);
-        let (first, second) = if swap { (bb, a) } else { (a, bb) };
-        ra.fp_into(e, "xmm0", first, single);
-        let o2 = ra.fpo(second, single);
-        e.line(&format!("{} xmm0, {}", if single { "ucomiss" } else { "ucomisd" }, o2));
+        emit_float_flags(e, ra, op, oty, a, bb);
         let jcc = match op {
             CmpOp::Eq => "je",
             CmpOp::Ne => "jne",

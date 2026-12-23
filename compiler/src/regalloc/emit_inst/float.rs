@@ -175,17 +175,8 @@ pub(super) fn emit_float_compare(
     a: &Val,
     b: &Val,
 ) -> Result<(), String> {
-    // ROUND XMM3 -- the floating-point comparison, on the same pattern
-    // as in the basic path: `ucomiss`/`ucomisd` set CF/ZF like an
-    // UNSIGNED comparison, and for `<`/`<=` the operands are
-    // swapped, instead of calculating with the parity bit afterwards.
     let d = i.dst.ok_or("internal error: comparison without target")?;
-    let single = *oty == FTy::F32;
-    let swap = matches!(op, CmpOp::Lt | CmpOp::Le);
-    let (first, second) = if swap { (*b, *a) } else { (*a, *b) };
-    ra.fp_into(e, "xmm0", first, single);
-    let o2 = ra.fpo(second, single);
-    e.line(&format!("{} xmm0, {}", if single { "ucomiss" } else { "ucomisd" }, o2));
+    emit_float_flags(e, ra, *op, *oty, *a, *b);
     let cc = match op {
         CmpOp::Eq => "sete",
         CmpOp::Ne => "setne",

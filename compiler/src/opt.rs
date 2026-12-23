@@ -180,7 +180,7 @@ pub const PASSES: &[PassInfo] = &[
         name: "strength",
         scope: Scope::Func,
         debug_preserving: true,
-        what: "negated comparison, brcond over a negation, unsigned / and % by a power of two",
+        what: "negated comparison, brcond over a negation, unsigned / and % by a power of two, 2.0 * x as x + x",
     },
     PassInfo {
         name: "cse",
