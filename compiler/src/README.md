@@ -5,6 +5,7 @@ Stage 0 Firn compiler (`firnc`), implemented in Rust with zero external crates.
 ## Entry points
 - `main.rs`: CLI driver (`parse_args`, module resolution, build cache, native/WASM emission).
 - Frontend: `lexer.rs`, `parser.rs`, `modules.rs`, `module_names.rs`, `sema.rs`, `lower.rs`.
+- Sugar: `struct_lit.rs` (literal shorthand, `..base`), `foreach.rs` (`for x in ..`), `coalesce.rs` + `optresolve.rs` (`??`, `?.`, `??=`: parsed as markers, rewritten once types are known; firnc1 twin `lib/firnc1/optsugar.fi`). Gates: `tests/700*.fi`, `tests/neg/`.
 - Optimizer: `opt.rs` and focused pass modules (`mem2reg`, `inlining`, `blockorder/`, `superopt/`, `own/`).
 - Code generators:
   - x86-64: `codegen_x86.rs`, `asm_x86.rs`, `x86enc.rs`; register allocator + register emission path in `regalloc/` (see its README).

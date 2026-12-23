@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/optsugar.fi -- TYPED EXPANSION OF `??`, `?.` AND `??=`.
+//
+// Twin of compiler/src/optresolve.rs. The parser builds `if a.has { .. } else
+// { MARKER }`; the type checker calls in here once it reaches the node. Unlike
+// stage 0 no generic instance is needed: a missing `Option[R]` is declared
+// straight in the type table.
+
+import rt
+import vec
+import intern
+import ast
+import types
+import sema
+
+export { opt_is_marked, opt_select, opt_is_guard, opt_guard, opt_is_fill, opt_fill }
+
+const NONE: u32 = 4294967295
+const MARK_NONE: u32 = 0
+const MARK_COALESCE: u32 = 1
+const MARK_CHAIN: u32 = 2
+const MARK_FILL: u32 = 3
+
+fn mark_of(s: *mut sema.Sema, e: u32) -> u32 {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    if ast.e_kind(b, e) != ast.E_CALL {
+        return MARK_NONE
+    }
+    return mark_of_name(s, ast.e_a(b, e))
+}
+
+fn mark_of_name(s: *mut sema.Sema, name: u32) -> u32 {
+    var co: [u8; 2] = "??"
+    var ch: [u8; 2] = "?."
+    var fl: [u8; 3] = "??="
+    if intern.intern_equal(sema.sema_names(s), name, (&co[0]) as u64, 2) {
+        return MARK_COALESCE
+    }
+    if intern.intern_equal(sema.sema_names(s), name, (&ch[0]) as u64, 2) {
+        return MARK_CHAIN
+    }
+    if intern.intern_equal(sema.sema_names(s), name, (&fl[0]) as u64, 3) {
+        return MARK_FILL
+    }
+    return MARK_NONE
+}
+
+// An `if` expression that came from `??` or `?.` (resolved or not).
+fn opt_is_marked(s: *mut sema.Sema, e: u32) -> bool {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    if ast.expr_aux(b, e) != 0 {
+        return true
+    }
+    let m: u32 = mark_of(s, ast.e_c(b, e))
+    return m == MARK_COALESCE || m == MARK_CHAIN
+}
+
+// ------------------------------------------------------------- the option type
+
+fn has_name(s: *mut sema.Sema) -> u32 {
+    var w: [u8; 3] = "has"
+    return intern.intern_number(sema.sema_names(s), (&w[0]) as u64, 3) as u32
+}
+
+fn val_name(s: *mut sema.Sema) -> u32 {
+    var w: [u8; 3] = "val"
+    return intern.intern_number(sema.sema_names(s), (&w[0]) as u64, 3) as u32
+}
+
+fn is_option_struct(s: *mut sema.Sema, si: usize) -> bool {
+    var pre: [u8; 8] = "Option__"
+    let t: *mut types.Types = sema.sema_types(s)
+    return intern.intern_prefix(sema.sema_names(s), types.st_name(t, si), (&pre[0]) as u64, 8)
+}
+
+// The `T` of `ty` = `Option[T]`, or NONE.
+fn payload(s: *mut sema.Sema, ty: u32) -> u32 {
+    let t: *mut types.Types = sema.sema_types(s)
+    if types.ty_kind(t, ty) != types.K_STRUCT {
+        return NONE
+    }
+    let si: u32 = types.ty_a(t, ty)
+    if !is_option_struct(s, si as usize) {
+        return NONE
+    }
+    return types.st_field_ty(t, si as usize, val_name(s))
+}
+
+fn option_of(s: *mut sema.Sema, inner: u32) -> u32 {
+    let t: *mut types.Types = sema.sema_types(s)
+    let val: u32 = val_name(s)
+    var i: usize = 0
+    while i < types.st_count(t) {
+        if is_option_struct(s, i) {
+            let have: u32 = types.st_field_ty(t, i, val)
+            if have != NONE && types.ty_equal(t, have, inner) {
+                return types.new_ty(t, types.K_STRUCT, i as u32, 0)
+            }
+        }
+        i = i + 1
+    }
+    return declare_option(s, inner)
+}
+
+// Same layout as `struct Option[T] { has: bool, val: T }`.
+fn declare_option(s: *mut sema.Sema, inner: u32) -> u32 {
+    let t: *mut types.Types = sema.sema_types(s)
+    var w: [u8; 9] = "Option__?"
+    rt.buf_clear(sema.sema_scratch(s))
+    rt.buf_push_bytes(sema.sema_scratch(s), (&w[0]) as u64, 9)
+    rt.buf_push_dec_u64(sema.sema_scratch(s), types.st_count(t) as u64)
+    let name: u32 = intern.intern_number(sema.sema_names(s), rt.buf_ptr(sema.sema_scratch(s)),
+        rt.buf_len(sema.sema_scratch(s))) as u32
+    let idx: u32 = types.types_struct_append(t, name)
+    var align: u64 = types.alignment_of(t, inner)
+    if align == 0 {
+        align = 1
+    }
+    let at: u64 = types.round_up(1, align)
+    var fnames: vec.Vec[u32] = vec.vec_new[u32]()
+    var ftypes: vec.Vec[u32] = vec.vec_new[u32]()
+    var foffs: vec.Vec[u64] = vec.vec_new[u64]()
+    vec.vec_push[u32](&fnames, has_name(s))
+    vec.vec_push[u32](&ftypes, types.new_ty(t, types.K_BOOL, 0, 0))
+    vec.vec_push[u64](&foffs, 0)
+    vec.vec_push[u32](&fnames, val_name(s))
+    vec.vec_push[u32](&ftypes, inner)
+    vec.vec_push[u64](&foffs, at)
+    types.types_struct_define(t, idx, types.round_up(at + types.size_of(t, inner), align), align,
+        &fnames, &ftypes, &foffs)
+    vec.vec_free[u32](&fnames)
+    vec.vec_free[u32](&ftypes)
+    vec.vec_free[u64](&foffs)
+    return types.new_ty(t, types.K_STRUCT, idx, 0)
+}
+
+// ------------------------------------------------------------- the two values
+
+// An integer literal keeps its value in `number`, a bool literal in `a`.
+fn literal(s: *mut sema.Sema, kind: u32, value: u64, ty: u32, pos: u64) -> u32 {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    var flag: u32 = 0
+    if kind == ast.E_BOOL {
+        flag = value as u32
+    }
+    let e: u32 = ast.expr_new(b, kind, flag, 0, 0, value)
+    ast.expr_pos_set(b, e, pos)
+    sema.remember(s, e, ty)
+    return e
+}
+
+// `Option[R] { has: true, val: v }` as a checked node.
+fn wrap_some(s: *mut sema.Sema, v: u32, opt: u32, pos: u64) -> u32 {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    let t: *mut types.Types = sema.sema_types(s)
+    let yes: u32 = literal(s, ast.E_BOOL, 1, types.new_ty(t, types.K_BOOL, 0, 0), pos)
+    let off: u32 = ast.child_start(b)
+    ast.child_add(b, has_name(s))
+    ast.child_add(b, yes)
+    ast.child_add(b, val_name(s))
+    ast.child_add(b, v)
+    let si: u32 = types.ty_a(t, opt)
+    let e: u32 = ast.expr_new(b, ast.E_SLIT, types.st_name(t, si as usize), off, 2, 0)
+    ast.expr_pos_set(b, e, pos)
+    let fp0: u64 = ast.fpos_count(b) + 1
+    ast.fpos_add(b, pos)
+    ast.fpos_add(b, pos)
+    ast.expr_aux_set(b, e, fp0)
+    sema.remember(s, e, opt)
+    return e
+}
+
+// The empty option is all zero bytes: written as `[0 as u8; size]` over it.
+fn zero_value(s: *mut sema.Sema, opt: u32, pos: u64) -> u32 {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    let t: *mut types.Types = sema.sema_types(s)
+    let byte: u32 = types.new_ty(t, types.K_U8, 0, 0)
+    let size: u64 = types.size_of(t, opt)
+    let zero: u32 = literal(s, ast.E_INT, 0, byte, pos)
+    let count: u32 = literal(s, ast.E_INT, size, types.new_ty(t, types.K_USIZE, 0, 0), pos)
+    let e: u32 = ast.expr_new(b, ast.E_AWDH, zero, count, 0, 0)
+    ast.expr_pos_set(b, e, pos)
+    sema.remember(s, e, types.new_ty(t, types.K_ARR, byte, size))
+    return e
+}
+
+// ------------------------------------------------------------- the resolution
+
+// Records the result type: a second check of the node must not redo the work.
+fn settle(s: *mut sema.Sema, e: u32, t: u32) -> u32 {
+    ast.expr_aux_set(sema.sema_tree(s), e, (t as u64) + 1)
+    return t
+}
+
+fn reject(s: *mut sema.Sema, at: u32, op: u64, n: usize, found: u32) {
+    var tm: [u8; 45] = "'%n' needs an Option[T] on the left, found %t"
+    let name: u32 = intern.intern_number(sema.sema_names(s), op, n) as u32
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    sema.say(s, ast.expr_pos(b, at), 2, (&tm[0]) as u64, 45, name as u64, found as u64, 0, 0)
+}
+
+// The `if` expression of `??` / `?.`; returns its type.
+fn opt_select(s: *mut sema.Sema, e: u32) -> u32 {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    let done: u64 = ast.expr_aux(b, e)
+    if done != 0 {
+        return (done - 1) as u32
+    }
+    let other: u32 = ast.e_c(b, e)
+    let chain: bool = mark_of(s, other) == MARK_CHAIN
+    let has: u32 = ast.e_a(b, e)
+    let base: u32 = ast.e_a(b, has)
+    let held: u32 = sema.expr(s, base, NONE)
+    let inner: u32 = payload(s, held)
+    if inner == NONE {
+        if !sema.is_error(s, held) {
+            var co: [u8; 2] = "??"
+            var ch: [u8; 2] = "?."
+            var op: u64 = (&co[0]) as u64
+            if chain {
+                op = (&ch[0]) as u64
+            }
+            reject(s, has, op, 2, held)
+        }
+        return settle(s, e, sema.sema_error_ty(s))
+    }
+    sema.cond(s, has)
+    if chain {
+        return settle(s, e, chain_result(s, e))
+    }
+    return settle(s, e, coalesce_result(s, e, base, held, inner))
+}
+
+// `a ?? b`: `b` is a `T`, or a whole `Option[T]` that replaces the empty `a`.
+fn coalesce_result(s: *mut sema.Sema, e: u32, base: u32, held: u32, inner: u32) -> u32 {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    let then: u32 = ast.e_b(b, e)
+    let right: u32 = ast.child_at(b, ast.e_b(b, ast.e_c(b, e)))
+    let got: u32 = sema.expr(s, right, inner)
+    ast.e_c_set(b, e, right)
+    if got != NONE && types.ty_equal(sema.sema_types(s), got, held) {
+        ast.e_b_set(b, e, base)
+        return held
+    }
+    let left: u32 = sema.expr(s, then, NONE)
+    if !sema.is_error(s, got) && !types.compatible(sema.sema_types(s), left, got) {
+        var tm: [u8; 75] = "the two branches of the 'if' expression have different types: '%t' and '%t'"
+        sema.say(s, ast.expr_pos(b, right), 1, (&tm[0]) as u64, 75, left as u64, got as u64, 0, 0)
+        return sema.sema_error_ty(s)
+    }
+    return left
+}
+
+// `a?.x`: `Option[R]` for a member of type `R`, unchanged if `R` is an option.
+fn chain_result(s: *mut sema.Sema, e: u32) -> u32 {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    let t: *mut types.Types = sema.sema_types(s)
+    let then: u32 = ast.e_b(b, e)
+    let pos: u64 = ast.expr_pos(b, e)
+    var result: u32 = sema.expr(s, then, NONE)
+    if sema.is_error(s, result) {
+        return result
+    }
+    if types.ty_kind(t, result) == types.K_VOID {
+        var tm: [u8; 57] = "'?.' on a call without a result cannot be used as a value"
+        sema.say(s, pos, 1, (&tm[0]) as u64, 57, 0, 0, 0, 0)
+        return sema.sema_error_ty(s)
+    }
+    if payload(s, result) == NONE {
+        result = option_of(s, result)
+        ast.e_b_set(b, e, wrap_some(s, then, result, pos))
+    }
+    ast.e_c_set(b, e, zero_value(s, result, pos))
+    return result
+}
+
+// ------------------------------------------------------------- `??=`
+
+fn opt_is_fill(s: *mut sema.Sema, e: u32) -> bool {
+    return mark_of(s, e) == MARK_FILL
+}
+
+fn opt_is_guard(s: *mut sema.Sema, e: u32) -> bool {
+    return mark_of_name(s, ast.e_b(sema.sema_tree(s), e)) == MARK_FILL
+}
+
+// The `a.has` in front of `??=`: checked first, so it reports a wrong target.
+fn opt_guard(s: *mut sema.Sema, e: u32) -> u32 {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    let held: u32 = sema.expr(s, ast.e_a(b, e), NONE)
+    if payload(s, held) == NONE {
+        if !sema.is_error(s, held) {
+            var fl: [u8; 3] = "??="
+            reject(s, e, (&fl[0]) as u64, 3, held)
+        }
+        return sema.sema_error_ty(s)
+    }
+    ast.e_b_set(b, e, has_name(s))
+    return types.new_ty(sema.sema_types(s), types.K_BOOL, 0, 0)
+}
+
+// The statement `i` assigns the marker call: replace it by the stored value.
+fn opt_fill(s: *mut sema.Sema, i: u32, call: u32) {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    let args: u32 = ast.e_b(b, call)
+    let target: u32 = ast.child_at(b, args)
+    let value: u32 = ast.child_at(b, args + 1)
+    let held: u32 = sema.expr(s, target, NONE)
+    let inner: u32 = payload(s, held)
+    if inner == NONE {
+        if !sema.is_error(s, held) {
+            var fl: [u8; 3] = "??="
+            reject(s, call, (&fl[0]) as u64, 3, held)
+        }
+        return
+    }
+    let got: u32 = sema.expr(s, value, inner)
+    if sema.is_error(s, got) {
+        return
+    }
+    if types.ty_equal(sema.sema_types(s), got, held) {
+        ast.s_b_set(b, i, value)
+        return
+    }
+    if !types.compatible(sema.sema_types(s), got, inner) {
+        var tm: [u8; 36] = "assignment expects type %t, found %t"
+        sema.say(s, ast.expr_pos(b, value), 1, (&tm[0]) as u64, 36, inner as u64, got as u64, 0, 0)
+        return
+    }
+    ast.s_b_set(b, i, wrap_some(s, value, held, ast.expr_pos(b, value)))
+}

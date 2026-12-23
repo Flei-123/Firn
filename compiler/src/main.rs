@@ -73,6 +73,7 @@ mod lsp_alias;
 mod lsp_check;
 mod lsp_modules;
 mod coalesce;
+mod optresolve;
 mod struct_lit;
 mod errors;
 mod extfn;
@@ -1353,6 +1354,10 @@ fn run(opts: &Options) -> i32 {
     }
 
     // --- Type checker ---
+    optresolve::apply(&mut prog, &mut dg);
+    if dg.has_errors() {
+        return report(&dg);
+    }
     let info = match sema::check(&prog, &mut dg) {
         Some(i) => i,
         None => {

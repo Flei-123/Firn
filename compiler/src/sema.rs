@@ -149,8 +149,16 @@ pub(crate) struct Checker<'a> {
     pub(crate) tuple_pending: Vec<(usize, Vec<(String, Type)>)>,
 }
 
-pub fn check(prog: &Program, dg: &mut Diags) -> Option<TypeInfo> {
-    let mut ck = Checker {
+/// Type table of a program that may still hold unresolved sugar, errors and
+/// all (optresolve.rs).
+pub(crate) fn probe_types(prog: &Program, dg: &mut Diags) -> (TypeCtx, Vec<Type>) {
+    let mut ck = fresh_checker(prog, dg);
+    ck.run(prog);
+    (ck.tcx, ck.expr_types)
+}
+
+fn fresh_checker<'a>(prog: &Program, dg: &'a mut Diags) -> Checker<'a> {
+    Checker {
         widen: crate::fx::HashSet::default(),
         widen_f32: HashSet::default(),
         dg,
@@ -172,7 +180,11 @@ pub fn check(prog: &Program, dg: &mut Diags) -> Option<TypeInfo> {
         if_leaves: HashMap::default(),
         tuple_phase: false,
         tuple_pending: Vec::new(),
-    };
+    }
+}
+
+pub fn check(prog: &Program, dg: &mut Diags) -> Option<TypeInfo> {
+    let mut ck = fresh_checker(prog, dg);
     ck.run(prog);
     if ck.dg.has_errors() {
         return None;
@@ -2301,6 +2313,13 @@ constants declared before it, and '+ - * /'"
             // different type depending on a value known only at run time.
             ExprKind::IfElse(c, a, b) => {
                 self.check_cond(c, "if");
+                // The type of an unexpanded `??` / `?.` must stay unknown, or
+                // a later round of optresolve.rs would build on a guess.
+                if crate::coalesce::is_unresolved(b) {
+                    self.expr(a, None);
+                    self.expr(b, None);
+                    return Type::Error;
+                }
                 if crate::sema_matchexpr::diverges(a) || crate::sema_matchexpr::diverges(b) {
                     let at = self.expr(a, hint);
                     let bt = self.expr(b, hint);
@@ -2652,6 +2671,7 @@ constants declared before it, and '+ - * /'"
                     }
                     Type::Array(et.clone(), *n)
                 }
+                None if !elems.is_empty() => self.inferred_array(elems),
                 _ => {
                     for el in elems {
                         self.type_out_expr(el);
@@ -2665,6 +2685,27 @@ constants declared before it, and '+ - * /'"
                 }
             },
         }
+    }
+
+    /// `[a, b, c]` without a declared type: a typed element decides, literals
+    /// alone get their default type.
+    fn inferred_array(&mut self, elems: &[Expr]) -> Type {
+        let typed = elems
+            .iter()
+            .filter(|x| !matches!(x.kind, ExprKind::Int(_) | ExprKind::Float(..)))
+            .find_map(|x| self.probe(x));
+        let et = match typed {
+            Some(t) => t,
+            None => self.expr(&elems[0], None),
+        };
+        for el in elems {
+            let t = self.expr(el, Some(&et));
+            if !assignable(&t, &et) {
+                let (have, want) = (self.tcx.name_of(&t), self.tcx.name_of(&et));
+                self.dg.error(el.span, format!("element has type {}, expected {}", have, want));
+            }
+        }
+        Type::Array(Box::new(et), elems.len() as u64)
     }
 
     fn unary(&mut self, e: &Expr, op: UnOp, inner: &Expr, hint: Option<&Type>) -> Type {
@@ -3346,7 +3387,8 @@ constants declared before it, and '+ - * /'"
             ExprKind::Named(_, v, _) => self.probe_d(v, d + 1),
             // ROUND IFEXPR: the probe takes the `if` branch; that the two
             // branches disagree is reported by the real check.
-            ExprKind::IfElse(_, a, _) => self.probe_d(a, d + 1),
+            ExprKind::IfElse(_, a, b) if !crate::coalesce::is_unresolved(b) => self.probe_d(a, d + 1),
+            ExprKind::IfElse(..) => None,
             ExprKind::Int(_) => None,
             // ROUND 70: a text literal probes as `str` — that is how the
             // other side of `text == "quit"` gets its type (strtype.rs).
@@ -4162,8 +4204,18 @@ fn stmt_returns(s: &Stmt) -> bool {
         }
         // HOOK types: a complete 'match' whose cases all return
         // returns itself (sema_match.rs).
-        Stmt::Expr(e) => crate::sema_match::match_returns(e),
+        Stmt::Expr(e) => value_returns(e),
+        Stmt::Let { init, .. } => value_returns(init),
+        Stmt::Assign { value, .. } => value_returns(value),
         _ => false,
+    }
+}
+
+/// `let x = match n { 0 => return 1, _ => return 2 }` never gets past the value.
+fn value_returns(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::IfElse(_, a, b) => value_returns(a) && value_returns(b),
+        _ => crate::sema_match::match_returns(e),
     }
 }
 

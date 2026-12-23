@@ -383,10 +383,11 @@ fn walk_stmt(s: &Stmt, range: (u32, u32), out: &mut Vec<Symbol>) {
 pub fn analyse(path: &str, src: &str) -> Analysis {
     let mut dg = Diags::new(path, src);
     let toks = lexer::lex(src, &mut dg);
-    let prog = crate::parser::parse(&toks, &mut dg);
+    let mut prog = crate::parser::parse(&toks, &mut dg);
     // The type check only when the syntax is sound: otherwise it would
     // report follow-up errors on a broken tree.
     if !dg.has_errors() {
+        crate::optresolve::apply(&mut prog, &mut dg);
         crate::sema::check(&prog, &mut dg);
     }
     let last_line = src.lines().count().max(1) as u32;

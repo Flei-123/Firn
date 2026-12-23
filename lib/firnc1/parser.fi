@@ -810,6 +810,9 @@ fn continues_line(a: u32) -> bool {
 
 // May the expression continue with the current token?
 fn next(p: *mut Parser) -> bool {
+    if at_chain(p) {
+        return true
+    }
     if (*p).parens > 0 {
         return true
     }
@@ -2149,15 +2152,18 @@ fn inner_expr(p: *mut Parser) -> u32 {
     return e
 }
 
+// `a ?? b`, `a ??= b` and `a?.x` (twin of compiler/src/coalesce.rs): a selection
+// over `a.has` / `a.val` whose other side is a marker call; optsugar.fi resolves
+// it once the types are known. The marker names cannot be written in source.
 fn coalesce_expr(p: *mut Parser) -> u32 {
     let first: u32 = or_expr(p)
-    if !(actual(p, A_QUESTIONQUESTION) && next(p)) {
+    if !at_coalesce(p) {
         return first
     }
     var items: Vec[u32] = vec_new[u32]()
     var ops: Vec[u64] = vec_new[u64]()
     vec_push[u32](&items, first)
-    while actual(p, A_QUESTIONQUESTION) && next(p) {
+    while at_coalesce(p) {
         vec_push[u64](&ops, at_pos(p, 0))
         next_bump(p)
         (*p).no_q = (*p).no_q + 1
@@ -2169,13 +2175,36 @@ fn coalesce_expr(p: *mut Parser) -> u32 {
     var acc: u32 = vec_at[u32](&items, i)
     while i > 0 {
         i = i - 1
-        acc = coalesce_build(p, vec_at[u32](&items, i), acc)
+        acc = coalesce_build(p, vec_at[u32](&items, i), acc, vec_at[u64](&ops, i))
     }
     vec_free[u32](&items)
     vec_free[u64](&ops)
     return acc
 }
 
+fn at_coalesce(p: *mut Parser) -> bool {
+    return actual(p, A_QUESTIONQUESTION) && next(p) && !at_fill(p)
+}
+
+// Is the next token `kind`, written directly behind the current one?
+fn glued(p: *mut Parser, kind: u32, width: u32) -> bool {
+    if near(p, 1) != kind {
+        return false
+    }
+    let a: u64 = at_pos(p, 0)
+    let b: u64 = at_pos(p, 1)
+    return ast.pos_line(a) == ast.pos_line(b) && ast.pos_col(a) + width == ast.pos_col(b)
+}
+
+fn at_fill(p: *mut Parser) -> bool {
+    return actual(p, A_QUESTIONQUESTION) && glued(p, A_ASSIGN, 2)
+}
+
+fn at_chain(p: *mut Parser) -> bool {
+    return actual(p, A_QUESTION) && glued(p, A_DOT, 1)
+}
+
+// Reading it twice has no effect besides the read.
 fn coalesce_path(b: *mut ast.Tree, e: u32) -> bool {
     let k: u32 = ast.e_kind(b, e)
     if k == ast.E_ID {
@@ -2183,6 +2212,13 @@ fn coalesce_path(b: *mut ast.Tree, e: u32) -> bool {
     }
     if k == ast.E_FIELD {
         return coalesce_path(b, ast.e_a(b, e))
+    }
+    if k == ast.E_UN && ast.e_a(b, e) == U_DEREF {
+        return coalesce_path(b, ast.e_b(b, e))
+    }
+    if k == ast.E_IDX {
+        let ik: u32 = ast.e_kind(b, ast.e_b(b, e))
+        return (ik == ast.E_INT || ik == ast.E_ID) && coalesce_path(b, ast.e_a(b, e))
     }
     return false
 }
@@ -2202,44 +2238,176 @@ fn coalesce_field(p: *mut Parser, base: u32, is_has: bool, pos: u64) -> u32 {
     return e
 }
 
-fn coalesce_temp(p: *mut Parser, lhs: u32, pos: u64) -> u32 {
-    rt.buf_clear(&(*p).scratch)
-    var cw: [u8; 4] = "__c#"
-    rt.buf_push_bytes(&(*p).scratch, (&cw[0]) as u64, 4)
-    rt.buf_push_dec_u64(&(*p).scratch, ast.pos_line(pos) as u64)
-    rt.buf_push(&(*p).scratch, 95 as u8)
-    rt.buf_push_dec_u64(&(*p).scratch, ast.pos_col(pos) as u64)
-    return intern.intern_number(lexer.lex_names(lx(p)), rt.buf_ptr(&(*p).scratch),
-        rt.buf_len(&(*p).scratch)) as u32
+// The left side of `??` / `?.`: `has` and `val` nodes, and the `let` that
+// evaluates a left side which must not be written twice (else NONE).
+struct Subject {
+    has: u32,
+    val: u32,
+    bind: u32,
 }
 
-fn coalesce_build(p: *mut Parser, lhs: u32, rhs: u32) -> u32 {
+fn subject_of(p: *mut Parser, lhs: u32, op: u64, out: *mut Subject) {
     let b: *mut ast.Tree = par_tree(p)
     let pos: u64 = ast.expr_pos(b, lhs)
-    var has_base: u32 = lhs
-    var val_base: u32 = 0
+    var first: u32 = lhs
+    var second: u32 = 0
+    (*out).bind = NONE
     if coalesce_path(b, lhs) {
-        val_base = fe_clone(p, lhs)
+        second = fe_clone(p, lhs)
     } else {
-        if (*p).stmt_depth == 0 || (*p).no_q > 0 {
-            complain(p)
-            return rhs
-        }
-        let tmp: u32 = coalesce_temp(p, lhs, pos)
-        vec_push[u32](&(*p).qpend, tmp)
-        vec_push[u32](&(*p).qpend, lhs)
-        vec_push[u32](&(*p).qpend, 0 as u32)
-        vec_push[u32](&(*p).qpend, 0 as u32)
-        has_base = ast.expr_new(b, ast.E_ID, tmp, 0, 0, 0)
-        ast.expr_pos_set(b, has_base, pos)
-        val_base = ast.expr_new(b, ast.E_ID, tmp, 0, 0, 0)
-        ast.expr_pos_set(b, val_base, pos)
+        let tmp: u32 = hidden_name(p, 'c', op)
+        // `var`: `a()?.bump()` may call a method that takes `*mut self`.
+        (*out).bind = ast.stmt_new(b, ast.S_VAR, tmp, ast.NOTHING, lhs, 0)
+        ast.stmt_pos_set(b, (*out).bind, pos)
+        first = update_read(p, tmp, pos)
+        second = update_read(p, tmp, pos)
     }
-    let has: u32 = coalesce_field(p, has_base, true, pos)
-    let val: u32 = coalesce_field(p, val_base, false, pos)
-    let node: u32 = ast.expr_new(b, ast.E_IFEX, has, val, rhs, 0)
-    ast.expr_pos_set(b, node, pos)
-    return node
+    (*out).has = coalesce_field(p, first, true, op)
+    (*out).val = coalesce_field(p, second, false, op)
+}
+
+fn marker_call(p: *mut Parser, name: u64, n: usize, args: *mut Vec[u32], pos: u64) -> u32 {
+    let nr: u32 = intern.intern_number(lexer.lex_names(lx(p)), name, n) as u32
+    let count: u32 = vec_len[u32](args) as u32
+    let off: u32 = list_store(p, args)
+    let e: u32 = ast.expr_new(par_tree(p), ast.E_CALL, nr, off, count, 0)
+    ast.expr_pos_set(par_tree(p), e, pos)
+    return e
+}
+
+fn select(p: *mut Parser, sj: *Subject, then: u32, other: u32, pos: u64) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    let pick: u32 = ast.expr_new(b, ast.E_IFEX, (*sj).has, then, other, 0)
+    ast.expr_pos_set(b, pick, pos)
+    if (*sj).bind == NONE {
+        return pick
+    }
+    var list: Vec[u32] = vec_new[u32]()
+    vec_push[u32](&list, (*sj).bind)
+    let res: u32 = ast.stmt_new(b, ast.S_EXPR, pick, 0, 0, 0)
+    ast.stmt_pos_set(b, res, pos)
+    vec_push[u32](&list, res)
+    let value: u32 = value_of_stmts(p, &list, pos)
+    vec_free[u32](&list)
+    return value
+}
+
+fn coalesce_build(p: *mut Parser, lhs: u32, rhs: u32, op: u64) -> u32 {
+    let pos: u64 = ast.expr_pos(par_tree(p), lhs)
+    var sj: Subject = Subject { has: 0, val: 0, bind: NONE }
+    subject_of(p, lhs, op, &sj)
+    var args: Vec[u32] = vec_new[u32]()
+    vec_push[u32](&args, rhs)
+    var w: [u8; 2] = "??"
+    let other: u32 = marker_call(p, (&w[0]) as u64, 2, &args, pos)
+    vec_free[u32](&args)
+    return select(p, &sj, sj.val, other, pos)
+}
+
+// `lhs?.member...` -- everything behind the `?` applies to the payload.
+fn chain(p: *mut Parser, lhs: u32) -> u32 {
+    let pos: u64 = ast.expr_pos(par_tree(p), lhs)
+    var sj: Subject = Subject { has: 0, val: 0, bind: NONE }
+    subject_of(p, lhs, at_pos(p, 0), &sj)
+    next_bump(p)
+    let body: u32 = postfix_from(p, sj.val, true)
+    var args: Vec[u32] = vec_new[u32]()
+    var w: [u8; 2] = "?."
+    let other: u32 = marker_call(p, (&w[0]) as u64, 2, &args, pos)
+    vec_free[u32](&args)
+    return select(p, &sj, body, other, pos)
+}
+
+// `a ??= b` is `if !a.has { a = MARKER(a, b) }`; `??` is the current token.
+fn fill_stmt(p: *mut Parser, target: u32) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    let op: u64 = at_pos(p, 0)
+    let pos: u64 = ast.expr_pos(b, target)
+    next_bump(p)
+    next_bump(p)
+    let value: u32 = expr(p)
+    end_stmt(p)
+    if !coalesce_path(b, target) {
+        var tm: [u8; 43] = "'??=' needs a variable or field on the left"
+        complain_text(p, op, 3, (&tm[0]) as u64, 43)
+        return ast.stmt_new(b, ast.S_EXPR, target, 0, 0, 0)
+    }
+    let has: u32 = coalesce_field(p, fe_clone(p, target), true, op)
+    // The guard carries the operator as its field name so that the checker
+    // can reject a non-Option target in the user's words (optsugar.fi).
+    var w: [u8; 3] = "??="
+    ast.e_b_set(b, has, intern.intern_number(lexer.lex_names(lx(p)), (&w[0]) as u64, 3) as u32)
+    let empty: u32 = ast.expr_new(b, ast.E_UN, U_NOT, has, 0, 0)
+    ast.expr_pos_set(b, empty, pos)
+    var args: Vec[u32] = vec_new[u32]()
+    vec_push[u32](&args, fe_clone(p, target))
+    vec_push[u32](&args, value)
+    let stored: u32 = marker_call(p, (&w[0]) as u64, 3, &args, pos)
+    vec_free[u32](&args)
+    let set: u32 = ast.stmt_new(b, ast.S_ZUW, target, stored, 0, 0)
+    ast.stmt_pos_set(b, set, pos)
+    return guarded(p, empty, set, pos)
+}
+
+// `if cond { s }`
+fn guarded(p: *mut Parser, cond: u32, s: u32, pos: u64) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    let off: u32 = vec_len[u32](&(*b).slist) as u32
+    vec_push[u32](&(*b).slist, s)
+    let blk: u32 = ast.block_new(b, off, 1)
+    ast.block_end_set(b, blk, pos)
+    let res: u32 = ast.stmt_new(b, ast.S_IF, cond, blk, ast.NOTHING, 0)
+    ast.stmt_pos_set(b, res, pos)
+    return res
+}
+
+// Is `e` the selection of a `?.` chain?
+fn is_chain(p: *mut Parser, e: u32) -> bool {
+    let b: *mut ast.Tree = par_tree(p)
+    if ast.e_kind(b, e) != ast.E_IFEX {
+        return false
+    }
+    let other: u32 = ast.e_c(b, e)
+    var w: [u8; 2] = "?."
+    return ast.e_kind(b, other) == ast.E_CALL
+        && intern.intern_equal(lexer.lex_names(lx(p)), ast.e_a(b, other), (&w[0]) as u64, 2)
+}
+
+// The statement `e`. A chain whose value nobody takes (`a?.reset()`) becomes
+// `if a.has { .. }`, so it works for methods without a result.
+fn discard(p: *mut Parser, e: u32) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    if is_chain(p, e) {
+        let pos: u64 = ast.expr_pos(b, e)
+        let inner: u32 = discard(p, ast.e_b(b, e))
+        ast.stmt_pos_set(b, inner, pos)
+        return guarded(p, ast.e_a(b, e), inner, pos)
+    }
+    discard_in_block(p, e)
+    return ast.stmt_new(b, ast.S_EXPR, e, 0, 0, 0)
+}
+
+// The same for a chain on a temporary: the last statement of its value block.
+fn discard_in_block(p: *mut Parser, e: u32) {
+    let b: *mut ast.Tree = par_tree(p)
+    let m: *mut pattern.Pat = mn(p)
+    if (m as u64) == 0 || ast.e_kind(b, e) != ast.E_CALL {
+        return
+    }
+    if !pattern.pat_is_matchname(lexer.lex_names(lx(p)), ast.e_a(b, e)) {
+        return
+    }
+    let mi: u32 = pattern.pat_match_number(lexer.lex_names(lx(p)), ast.e_a(b, e))
+    if pattern.pat_m_kind(m, mi) != pattern.MK_BLOCK {
+        return
+    }
+    let bi: u32 = pattern.pat_a_block(m, pattern.pat_m_aoff(m, mi))
+    let at: u32 = ast.b_off(b, bi) + ast.b_len(b, bi) - 1
+    let last: u32 = vec_at[u32](&(*b).slist, at as usize)
+    if ast.s_kind(b, last) == ast.S_EXPR && is_chain(p, ast.s_a(b, last)) {
+        vec_set[u32](&(*b).slist, at as usize, discard(p, ast.s_a(b, last)))
+        pattern.pat_m_kind_set(m, mi, pattern.MK_STMT)
+    }
 }
 
 fn or_expr(p: *mut Parser) -> u32 {
@@ -2448,7 +2616,10 @@ fn un_expr_inner(p: *mut Parser) -> u32 {
     if op == U_ADDR as i32 || op == U_DEREF as i32 {
         rp_keep_if_name(p)
     }
-    let inner: u32 = un_expr(p)
+    var inner: u32 = un_expr(p)
+    if op == U_ADDR as i32 {
+        inner = hold_slice(p, inner)
+    }
     // ROUND REF: `&p` on a reference parameter passes the reference on.
     if op == U_ADDR as i32 && ast.e_kind(par_tree(p), inner) == ast.E_ID {
         if rp_find(p, ast.e_a(par_tree(p), inner)) >= 0 {
@@ -2456,6 +2627,34 @@ fn un_expr_inner(p: *mut Parser) -> u32 {
         }
     }
     return ast.expr_new(par_tree(p), ast.E_UN, op as u32, inner, 0, 0)
+}
+
+// `&v[a..b]`: the view is a value, so it is bound in front of the statement (like
+// the postfix `?`) and its address is taken (twin of foreach.rs::hold_slice).
+fn hold_slice(p: *mut Parser, e: u32) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    if ast.e_kind(b, e) != ast.E_CALL {
+        return e
+    }
+    var w1: [u8; 5] = "slice"
+    var w2: [u8; 10] = "slice_step"
+    let n1: u32 = intern.intern_number(lexer.lex_names(lx(p)), (&w1[0]) as u64, 5) as u32
+    let n2: u32 = intern.intern_number(lexer.lex_names(lx(p)), (&w2[0]) as u64, 10) as u32
+    let name: u32 = ast.e_a(b, e)
+    if name != method_call_name(p, n1) && name != method_call_name(p, n2) {
+        return e
+    }
+    if (*p).stmt_depth == 0 || (*p).no_q > 0 {
+        complain(p)
+        return e
+    }
+    let pos: u64 = ast.expr_pos(b, e)
+    let tmp: u32 = hidden_name(p, 'v', pos)
+    vec_push[u32](&(*p).qpend, tmp)
+    vec_push[u32](&(*p).qpend, e)
+    vec_push[u32](&(*p).qpend, 0 as u32)
+    vec_push[u32](&(*p).qpend, 0 as u32)
+    return update_read(p, tmp, pos)
 }
 
 // COLLECT into a scratch list first, then move it into `children` in one go.
@@ -2637,7 +2836,13 @@ fn slice_rest(p: *mut Parser, base: u32, lo: u32) -> u32 {
 }
 
 fn after_expr(p: *mut Parser) -> u32 {
-    var e: u32 = basic_expr(p)
+    return postfix_from(p, basic_expr(p), false)
+}
+
+// The postfix operators behind `e0`. Inside an optional chain a plain `?` ends
+// the chain: it applies to the chain as a whole.
+fn postfix_from(p: *mut Parser, e0: u32, in_chain: bool) -> u32 {
+    var e: u32 = e0
     // ROUND 72: every postfix form -- field, index, call, method call,
     // `as` -- has `join(e.span, ...)` as its span in `firnc0`, which is
     // the BASE expression's start. It never moves along the chain, so one
@@ -2649,6 +2854,13 @@ fn after_expr(p: *mut Parser) -> u32 {
         }
         let a: u32 = near(p, 0)
         if a == A_QUESTION {
+            if at_chain(p) {
+                e = chain(p, e)
+                continue
+            }
+            if in_chain {
+                return e
+            }
             e = question_op(p, e)
             continue
         }
@@ -5530,9 +5742,10 @@ fn fe_clone(p: *mut Parser, e: u32) -> u32 {
 //     for __each#L_C in 0 as usize..__each_len(arr) { let name = arr[__each#L_C]; body }
 fn for_each(p: *mut Parser, name: u32, arr: u32, fpos: u64, npos: u64, comp: bool) -> u32 {
     let b: *mut ast.Tree = par_tree(p)
+    // The loop reads the sequence twice: anything but a place (a call, a
+    // literal) is bound once around the loop first.
     if !fe_place_ok(p, arr) {
-        complain(p)
-        return ast.stmt_new(b, ast.S_BREAK, 0, 0, 0, 0)
+        return for_temporary(p, name, arr, fpos, npos, comp)
     }
     let it: *mut intern.Interner = lexer.lex_names(lx(p))
     rt.buf_clear(&(*p).scratch)
@@ -5577,6 +5790,24 @@ fn for_each(p: *mut Parser, name: u32, arr: u32, fpos: u64, npos: u64, comp: boo
     (*p).pre_stmt = ast.NOTHING
     loc_off(p)
     return ast.stmt_new(b, ast.S_FOR, idx_nr, zero, len_call, body)
+}
+
+// `{ let __seq = arr; for name in __seq { body } }` (twin of foreach.rs::over_temporary).
+fn for_temporary(p: *mut Parser, name: u32, arr: u32, fpos: u64, npos: u64, comp: bool) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    let tmp: u32 = hidden_name(p, 's', fpos)
+    let apos: u64 = ast.expr_pos(b, arr)
+    let bind: u32 = ast.stmt_new(b, ast.S_LET, tmp, ast.NOTHING, arr, 0)
+    ast.stmt_pos_set(b, bind, apos)
+    loc_add(p, tmp)
+    let walk: u32 = for_each(p, name, update_read(p, tmp, apos), fpos, npos, comp)
+    ast.stmt_pos_set(b, walk, fpos)
+    let off: u32 = vec_len[u32](&(*b).slist) as u32
+    vec_push[u32](&(*b).slist, bind)
+    vec_push[u32](&(*b).slist, walk)
+    let blk: u32 = ast.block_new(b, off, 2)
+    ast.block_end_set(b, blk, fpos)
+    return ast.stmt_new(b, ast.S_BLOCK, blk, 0, 0, 0)
 }
 
 // r708 (parser.rs::bind_pat) -- bind the pattern at `*cur` to `init`: a name is one `let`,
@@ -6578,6 +6809,9 @@ fn stmt_inner(p: *mut Parser) -> u32 {
         return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
     }
     let e: u32 = expr(p)
+    if at_fill(p) {
+        return fill_stmt(p, e)
+    }
     // ROUND 70 (parser.rs): `x += e` and `x++`. Both are STATEMENTS -- the
     // parser sees them only here, and that is exactly why there is no
     // `y = x++`.
@@ -6652,7 +6886,7 @@ fn stmt_inner(p: *mut Parser) -> u32 {
         return ast.stmt_new(par_tree(p), ast.S_ZUW, e, v, 0, 0)
     }
     end_stmt(p)
-    return ast.stmt_new(par_tree(p), ast.S_EXPR, e, 0, 0, 0)
+    return discard(p, e)
 }
 
 // --------------------------------------------------------------- declarations

@@ -222,7 +222,7 @@ impl<'a> Parser<'a> {
     /// silently become a multiplication, a call or an index belonging to
     /// the line before (`tests/1233_no_continuation.fi`).
     pub(crate) fn cont(&self) -> bool {
-        self.paren_depth > 0 || !self.at_line_start() || continues_line(self.kind())
+        self.paren_depth > 0 || !self.at_line_start() || continues_line(self.kind()) || crate::coalesce::at_chain(self)
     }
 
     pub(crate) fn bump(&mut self) -> Span {
@@ -899,8 +899,11 @@ impl<'a> Parser<'a> {
                 }
                 let start = self.bump();
                 self.depth += 1;
-                let inner = self.unary();
+                let mut inner = self.unary();
                 self.depth -= 1;
+                if op == UnOp::AddrOf {
+                    inner = crate::foreach::hold_slice(self, inner, start);
+                }
                 let sp = Parser::join(start, inner.span);
                 self.mk(sp, ExprKind::Unary(op, Box::new(inner)))
             }
@@ -954,7 +957,13 @@ impl<'a> Parser<'a> {
     }
 
     fn postfix(&mut self) -> Expr {
-        let mut e = self.primary();
+        let e = self.primary();
+        self.postfix_from(e, false)
+    }
+
+    /// The postfix operators behind `e`. Inside an optional chain a plain `?`
+    /// ends the chain: it applies to the chain as a whole.
+    pub(crate) fn postfix_from(&mut self, mut e: Expr, in_chain: bool) -> Expr {
         loop {
             if !self.cont() {
                 return e;
@@ -1057,7 +1066,11 @@ impl<'a> Parser<'a> {
                         e = self.mk(sp, ExprKind::Call(name, args, e.span));
                     }
                 }
-                TokKind::Question => {
+                TokKind::Question if crate::coalesce::at_chain(self) => {
+                    let q = self.bump();
+                    e = crate::coalesce::chain(self, e, q);
+                }
+                TokKind::Question if !in_chain => {
                     let q = self.bump();
                     e = self.question_op(e, q);
                 }
@@ -1673,13 +1686,15 @@ impl<'a> Parser<'a> {
                         }
                     }
                     Stmt::Assign { target: e, value: v, span: sp }
+                } else if crate::coalesce::at_fill(self) {
+                    crate::coalesce::fill_stmt(self, e)
                 } else {
                     let broken = self.recovering;
                     self.end_stmt();
                     if broken {
                         Stmt::Error(start)
                     } else {
-                        Stmt::Expr(e)
+                        crate::coalesce::discard(self, e)
                     }
                 }
             }

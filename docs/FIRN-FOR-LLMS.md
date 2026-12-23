@@ -569,7 +569,7 @@ big six
 - No `loop`, no `do..while`, no C-style `for`. Use `while true { .. }` with `break`.
 - `if` as an expression needs `else`. A branch may hold statements followed by a final value expression (the last expression without `return` is the branch value); `match` as an expression works the same way.
 - `for x in v` walks a `Vec` (by value for scalars); `for c in s` walks the BYTES of a `str`. Use `for i in 0..v.len()` for indexes.
-- `for x in e` needs a variable (or a range) after `in`, not a call: `let rows = text.split("\n")` first, then `for row in rows { .. }`.
+- `for x in e` takes a variable, a range, a call (`for row in text.split("\n")`) or a `str` literal. A `Vec` returned by the call is not freed; bind it with `let` if you need to free it.
 - `break`/`continue` have no labels.
 
 ```firn
@@ -596,15 +596,6 @@ fn main() {
 
 ```output
 8 1 eight
-```
-
-```firn-error
-// error: 'for ... in' needs an array variable
-fn main() {
-    for part in "a,b".split(",") {
-        println(part)
-    }
-}
 ```
 
 ```firn-error
@@ -816,6 +807,27 @@ Type spellings before `.parse`: `int long uint ulong float double i32 i64 u32 u6
 `Option[T]` has fields `has: bool` and `val: T`. Build with `opt_some[T](v)` and `opt_none[T]()`; the short forms `Some(v)` / `opt_some(v)` and `None` / `opt_none()` infer `T` from the arguments or the expected type (`let o: Option[i32] = None`, `return None`, a typed parameter), `let o = None` is an error. Methods: `o.is_some()`, `o.is_none()`, `o.unwrap()` (exit 101 when empty), `o.unwrap_or(d)`, `o.or(b)`. `?` propagates an empty Option out of a function that returns `Option[U]`. `a ?? b` supplies a default.
 
 ```firn
+struct User { age: i32, nick: Option[str] }
+
+fn find(id: i32) -> Option[User] {
+    if id == 1 { return opt_some[User](User { age: 30, nick: opt_none[str]() }) }
+    return opt_none[User]()
+}
+
+fn main() {
+    let age = find(1)?.age ?? 0
+    let other = find(2)?.age ?? -1
+    var nick = find(1)?.nick
+    nick ??= "anon"
+    println(f"{age} {other} {nick ?? "?"}")
+}
+```
+
+```output
+30 -1 anon
+```
+
+```firn
 fn half(n: i32) -> Option[i32] {
     if n % 2 == 0 { return opt_some[i32](n / 2) }
     return opt_none[i32]()
@@ -851,7 +863,7 @@ some 6
 4
 ```
 
-`??` needs a plain `let`/assignment context (not inside an f-string hole). `?` is NOT the error-union operator; using it in a function that does not return `Option` fails:
+`??` also takes an `Option[T]` on the right and works in any expression position. `a?.x` and `a?.method()` read through an Option (the result is an Option), and `a ??= b` fills an empty one. `?` is NOT the error-union operator; using it in a function that does not return `Option` fails:
 
 ```firn-error
 // error: '?' needs a function that returns 'Option[T]'
@@ -987,7 +999,7 @@ fn main() {
 
 `v[a..b]`, `v[a..=b]`, `v[..b]`, `v[a..]` and `v[..]` (and the Python spelling `v[a:b]`) make a VIEW of a `Vec[T]`: no copy, same storage, `len()` is the window length, and `for x in w`, `w[i]`, `w.len()` work on it. `s[a..b]` on a `str` is the same for bytes (needs `import std.str`). Bounds are clamped to the length (a bound past the end does not panic). Rules:
 
-- Pass a view like any `Vec`: `let w = v[a..b]` then `f(&w)`. Write the view into a `let` first: `&v[a..b]` directly is not accepted.
+- Pass a view like any `Vec`: `let w = v[a..b]` then `f(&w)`. `f(&v[a..b])` works too.
 - A view is read-only in practice: never `push` to it, never `vec_free` it. Free the original `Vec`, not the view.
 - So a parser takes `&Vec[u8]` or `str` plus a position, and a sub-parser gets `data[off..off + n]` instead of `(data, off, n)`.
 
@@ -1408,7 +1420,6 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 | `new Foo()`, `Foo()` | no constructors | `Foo.new()` in `impl Foo`, or a struct literal |
 | `list.Count`, `s.Length` | allowed (alias) but prefer | `v.len()`, `s.length()` |
 | `s[0]` on `str` | no char indexing | `s.substring(start, count)` (bytes), `chars.collect(s)`; a byte window is `s[1..3]` (section 11.2) |
-| `&v[a..b]`, `&s[a..b]` | a borrow of a slice temporary is not accepted | `let w = v[a..b]` then `f(&w)` (section 11.2) |
 | `v.chunks(n)`, `v.windows(n)`, `v[a..b].to_vec()` | not available | a `while off < v.len()` loop with `v[off..end]` (section 11.2) |
 | `b'0'`, `b'a'..=b'z'` | works (ASCII only) | same as `'0'`: an untyped integer literal |
 | `d = {"a": 1}`, `Map[str, i32]` | map keys are scalars | `Dict[i32]` from `std.dict`, or integer keys |

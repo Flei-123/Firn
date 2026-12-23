@@ -763,7 +763,7 @@ A text literal is **decided by the context**:
 * **everywhere else** it is a `str`.
 
 That cannot change the meaning of any existing program: a text literal WITHOUT
-an array context is an error today ("the type of the array literal cannot be
+an array context was an error before ("the type of the array literal cannot be
 inferred"). `b"..."` and `u"..."` stay array literals -- `str` holds octets,
 and a sequence of `u16` is not that.
 
@@ -1305,6 +1305,7 @@ return_stmt = "return" [ expr ] ;
 
 expr        = coalesce_expr ;
 coalesce_expr = or_expr [ "??" coalesce_expr ] ;  (* right associative, below "||" *)
+(* `a?.x` is a postfix form; `a ??= b` is a statement *)
 or_expr     = and_expr { "||" and_expr } ;
 and_expr    = cmp_expr { "&&" cmp_expr } ;
 cmp_expr    = add_expr [ ( "=="|"!="|"<"|"<="|">"|">=" ) add_expr ] ;
@@ -1721,9 +1722,10 @@ must be trivial -- a value with a `drop` cannot be moved out of an array).
 The array can be a local, a field path, `*p`, an array behind `&` / `inout`;
 the parser turns it into `for __each#N in 0 as usize..__each_len(a) { let x =
 a[__each#N]; ... }` (`compiler/src/foreach.rs`), `__each_len` being a `usize`
-constant. Because the array expression is read twice it has to be a place
-without calls; otherwise "'for ... in' needs an array variable". `break` and
-`continue` work as in every `for`. The self-hosted compiler (`firnc1`) does the
+constant. The loop reads the sequence twice, so anything that is not a place (a
+call, a `str` literal) is bound once around the loop: `{ let s = f(); for x in s
+{ .. } }`. A `Vec` returned by the call is not freed for you (as with `let`).
+`for c in "text"` yields the bytes. `break` and `continue` work as in every `for`. The self-hosted compiler (`firnc1`) does the
 same desugaring in its parser (`for_each`) and knows `__each_len` in the type
 checker and the lowering. Proof: `tests/2008_for_each.fi`,
 `tests/neg/for_each_*.fi`.
@@ -2020,7 +2022,13 @@ T0b. **There is no `null`.** A `str` is never missing, `Option[T]` (std.option, 
 
 T0a. **Struct literal shorthand and update** (r679): `P { x, y }` means `P { x: x, y: y }` and mixes with explicit fields. `P { x: 1, ..base }` is `{ var t: P = base; t.x = 1; t }`: `base` must be a `P`, it is evaluated first and `..base` stands last. A plain `P` is copied and `base` stays usable; a move-only `P` (holding a `Vec`, `rt.Buf`, ...) is moved, so `base` cannot be used afterwards. A replaced field follows the rules of `t.x = v` (a replaced `Vec` is not freed for you).
 
-T0c. **`a ?? b` (null-coalescing for `Option[T]`)**: `a` is an `Option[T]`, `b` a `T`; the result is `a.val` when `a.has`, else `b`. `b` is evaluated only when `a` is empty. Right associative, binds weaker than `||` (`a ?? b ?? c` is `a ?? (b ?? c)`; the last operand has type `T`). It is sugar for `if a.has { a.val } else { b }`: a plain variable or field path is used twice, any other left operand (a call) is evaluated once into a hidden `let` in front of the statement (the same hoisting as the postfix `?`), so such an operand is rejected where a statement prefix is not allowed (right side of `&&` / `||`, `while` condition, lambda, `'??' is not allowed here`). The branch rule of the `if` expression applies: `b` must have type `T` (an `Option[T]` on the right is not yet accepted; use `opt_or`). `?.` (optional chain) and `??=` are not implemented yet; the postfix `?` (Option propagation) is unchanged and `x?.f` still means `(x?).f`.
+T0f. **Inferred array literals and arms that leave** (r1726): `let v = [1, 2, 3]` is a `[i32; 3]`: an element that already has a type decides, literals alone get their default type. A `match` whose arms all `return` / `break` / `continue` takes whatever type is wanted (`let x: i32 = match n { 0 => return 1, _ => return 2 }`). `&v[a..b]` borrows a hidden binding of the slice view (r1770; not in a `while` condition or behind `&&` / `||`).
+
+T0c. **`a ?? b` (null-coalescing for `Option[T]`)**: `a` is an `Option[T]`; `b` is a `T` (result `T`) or an `Option[T]` (result `Option[T]`: `a` when it has a value, else `b`). `b` is evaluated only when `a` is empty. Right associative, binds weaker than `||`. A left side that is not a plain variable, field or index is evaluated once. It works wherever an expression does (`while` condition, closure, right side of `&&` / `||`). Any other left type is the error `'??' needs an Option[T] on the left`.
+
+T0d. **`a?.x`, `a?.m(..)` (optional chaining)**: `a` is an `Option[S]`. Everything behind the `?` applies to the value inside and only runs when there is one; the result is `Option[R]` for a member of type `R`, and `Option[U]` (not nested) when `R` already is `Option[U]`. Chains nest (`a?.b?.c`, `a?.x ?? 0`, `a?.n as i64 ?? 0`). As a statement (`a?.reset()`) a method without a result is allowed. `?.` is written without a space between `?` and `.`; propagating with the postfix `?` and then reading a member needs parentheses: `(a?).x`. A chain is not assignable.
+
+T0e. **`a ??= b`** stores `b` (a `T` or an `Option[T]`) into the variable or field `a: Option[T]` when `a` is empty; `b` is evaluated only then.
 T1. ~~**`match` is a statement, not an expression.**~~ **`match` is an expression too, and a block
     can yield a value** (round L1). `let t = match e { A => 1, B(v) => v * 2, _ => 0 }` stands
     wherever an expression stands (`let`, assignment, `return`, argument, operand). The arms are

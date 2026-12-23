@@ -170,14 +170,10 @@ pub(crate) fn build(
     body: Block,
     start: Span,
 ) -> Stmt {
+    // The loop reads the sequence twice: anything but a place (a call, a
+    // literal) is bound once around the loop first.
     if !place_ok(&arr) {
-        p.dg.error_note(
-            arr.span,
-            "'for ... in' needs an array variable",
-            "name the array first (`let a = ...`) and loop over `a`: the loop reads it twice, so it \
-             must be a name, a field path or `*p`, never a call",
-        );
-        return Stmt::Error(start);
+        return over_temporary(p, name, name_span, arr, body, start);
     }
     let idx = format!("{}{}_{}", HIDDEN, start.line, start.col);
     let arr_len = reid(p, &arr);
@@ -204,6 +200,17 @@ pub(crate) fn build(
         name_span,
         span: start,
     }
+}
+
+/// `{ let __seq = arr; for name in __seq { body } }`
+fn over_temporary(p: &mut Parser, name: String, name_span: Span, arr: Expr, body: Block, start: Span) -> Stmt {
+    let tmp = format!("__seq#{}_{}", start.line, start.col);
+    let span = arr.span;
+    let held = p.mk(span, ExprKind::Ident(tmp.clone()));
+    let bind = Stmt::Let { name: tmp, mutable: false, ty: None, init: arr, span };
+    let end = body.end;
+    let walk = build(p, name, name_span, held, body, start);
+    Stmt::Block(Block { stmts: vec![bind, walk], span: start, end })
 }
 
 /// r666 / r708 -- `for (i, x) in enumerate(v)`, `for (x, y) in zip(a, b)` and
@@ -365,6 +372,23 @@ pub(crate) fn lower_call(lo: &mut Lower, args: &[Expr], span: Span) -> Option<Op
 
 /// Name of the slice method (the sugar `v[a:b]` of the parser).
 const SLICE: &str = "slice";
+
+/// `&v[a..b]`: the view is a value, so it is bound in front of the statement
+/// (like the postfix `?`) and its address is taken.
+pub(crate) fn hold_slice(p: &mut Parser, e: Expr, amp: Span) -> Expr {
+    let slice = |n: &str| n.strip_prefix(crate::impls::P_CALL).is_some_and(|m| m == SLICE || m == crate::parser::SLICE_STEP);
+    if !matches!(&e.kind, ExprKind::Call(name, _, _) if slice(name)) {
+        return e;
+    }
+    if p.stmt_depth == 0 || p.no_q > 0 {
+        p.dg.error_note(amp, "'&' of a slice is not allowed here", "bind the slice with 'let' first");
+        return e;
+    }
+    let tmp = format!("__v#{}_{}", amp.line, amp.col);
+    let span = e.span;
+    p.qpend.push((tmp.clone(), e, None));
+    p.mk(span, ExprKind::Ident(tmp))
+}
 
 thread_local! {
     /// Element type per `Vec__..` struct, noted by the type check for the

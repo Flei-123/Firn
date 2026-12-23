@@ -54,6 +54,8 @@ impl ArmTypes {
         }
         match (self.ty, self.kind) {
             (Some(t), _) => t,
+            // Every arm leaves: the expression has whatever type is wanted.
+            (None, MatchKind::Value) => self.hint.unwrap_or(Type::Void),
             (None, _) => Type::Void,
         }
     }
