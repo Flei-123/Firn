@@ -35,7 +35,8 @@ use crate::fx::HashMap;
 
 /// The copy with sunk addresses, or `None` when there is nothing to sink.
 pub fn sink(f: &Func) -> Option<Func> {
-    let x = crate::idxsink::sink(f);
+    let r = crate::idxreuse::run(f);
+    let x = crate::idxsink::sink(r.as_ref().unwrap_or(f)).or(r);
     let x_ref: &Func = x.as_ref().unwrap_or(f);
     let c = crate::chainsink::sink(x_ref).or(x);
     let c_ref: &Func = c.as_ref().unwrap_or(f);

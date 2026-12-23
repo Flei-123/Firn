@@ -216,6 +216,7 @@ mod cachemanifest;
 mod keyhash;
 mod objcache;
 mod chainsink;
+mod idxreuse;
 mod idxsink;
 mod unsafety;
 mod usecount;

@@ -27,8 +27,10 @@ pub(super) fn checked_idx_direct(
     if std::env::var_os("FIRN_NO_CHECKED_IDX_DIRECT").is_some() {
         return false;
     }
-    let dr = match ra.a.loc(d) {
-        Loc::Reg(r) => r,
+    // `idxreuse.rs` leaves checks whose result nobody reads.
+    let target = match ra.a.loc(d) {
+        _ if ra.read.get(d as usize) == Some(&0) => None,
+        Loc::Reg(r) => Some(rn(r, 64)),
         Loc::Slot(_) => return false,
     };
     if ra.a.imm(idx).is_some() || !is_plain_word(ra.f.val_ty(idx)) {
@@ -54,8 +56,7 @@ pub(super) fn checked_idx_direct(
         }
         ra.load_ext(e, "rdx", idx, FTy::U64, 64);
     });
-    let dst_opnd = rn(dr, 64);
-    if dst_opnd != idx_opnd {
+    if let Some(dst_opnd) = target.filter(|t| *t != idx_opnd) {
         e.line(&format!("mov {}, {}", dst_opnd, idx_opnd));
     }
     true
