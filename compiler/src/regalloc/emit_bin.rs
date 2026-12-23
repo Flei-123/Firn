@@ -89,7 +89,7 @@ pub(super) fn emit_bin(
 }
 
 /// `emit_bin` with an optional MEMORY operand for `b` (floating point only): the load of `b` was
-/// folded into the arithmetic instruction (`mulsd xmm, qword ptr [mem]`), see `fold_float_load`.
+/// folded into the arithmetic instruction (`mulsd xmm, qword ptr [mem]`), see `load_op.rs`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_bin_mem(
     e: &mut Emitter,

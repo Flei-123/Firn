@@ -55,7 +55,6 @@ use crate::fir::{BinOp, Block, BlockId, CmpOp, FTy, Func, Inst, Op, Term, UnOp, 
 use crate::fx::HashMap;
 
 mod nocode;
-mod rmw;
 
 mod address;
 mod block_order;
@@ -73,6 +72,7 @@ mod frame;
 mod intervals;
 mod linear_scan;
 mod liveness;
+mod load_op;
 mod loops;
 mod moves;
 mod op_class;
@@ -100,6 +100,7 @@ use intervals::*;
 pub(crate) use linear_scan::*;
 pub(crate) use liveness::*;
 pub(crate) use loops::*;
+use load_op::*;
 use moves::*;
 pub(crate) use op_class::*;
 use peephole::*;

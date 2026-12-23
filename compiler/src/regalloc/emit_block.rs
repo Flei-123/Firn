@@ -46,9 +46,9 @@ pub(super) fn emit_block(
             continue;
         }
         if ii + 2 < n {
-            if let Some(fold) = rmw::rmw_fold(ra, b, ii) {
+            if let Some(fold) = rmw_fold(ra, b, ii) {
                 e.loc_at(i.loc);
-                rmw::emit_rmw(e, ra, &fold);
+                emit_rmw(e, ra, &fold);
                 rmw_skip = 2;
                 continue;
             }
@@ -58,7 +58,7 @@ pub(super) fn emit_block(
             folded_load = false;
             continue;
         }
-        if ii + 1 < n && fold_float_load(e, ra, b, ii)? {
+        if ii + 1 < n && fold_load(e, ra, b, ii)? {
             folded_load = true;
             continue;
         }
@@ -267,68 +267,4 @@ pub(super) fn emit_block(
         }
     }
     Ok(())
-}
-
-/// **x86 load-op folding for floating point.** A `load.f64` whose ONLY reader is the arithmetic
-/// instruction directly after it (`add/sub/mul/div`) becomes the memory operand of that
-/// instruction:
-///
-/// ```text
-///     movsd xmm14, qword ptr [r10+rdx*8]          mulsd xmm13, qword ptr [r10+rdx*8]
-///     mulsd xmm13, xmm14                    ->
-/// ```
-///
-/// One instruction and one register less. Only when the two instructions are ADJACENT: nothing
-/// can write the memory or reuse an address register in between, so the value read is the same.
-/// For `+` and `*` the load may be either operand (commutative, bit for bit); for `-` and `/`
-/// only the second. Returns true when both instructions were emitted here.
-/// `FIRN_NO_LOADOP=1` switches it off.
-pub(super) fn fold_float_load(
-    e: &mut Emitter,
-    ra: &Ra,
-    b: &Block,
-    ii: usize,
-) -> Result<bool, String> {
-    let (i, nx) = (&b.insts[ii], &b.insts[ii + 1]);
-    let addr = match &i.op {
-        Op::Load { addr } if i.ty.is_float() => *addr,
-        _ => return Ok(false),
-    };
-    let d = match i.dst {
-        Some(d) => d,
-        None => return Ok(false),
-    };
-    let (op, x, y) = match &nx.op {
-        Op::Bin(op, x, y) if nx.ty == i.ty && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) => {
-            (*op, *x, *y)
-        }
-        _ => return Ok(false),
-    };
-    let nd = match nx.dst {
-        Some(nd) => nd,
-        None => return Ok(false),
-    };
-    if x == y || ra.read.get(d as usize).copied() != Some(1) || ra.a.cell(addr).is_some() || ra.a.alias.contains_key(&d) {
-        return Ok(false);
-    }
-    if ra.a.call_saves.contains_key(&(b.id as usize, ii)) || ra.a.call_saves.contains_key(&(b.id as usize, ii + 1)) {
-        return Ok(false);
-    }
-    if ra.a.alias.contains_key(&nd) || std::env::var_os("FIRN_NO_LOADOP").is_some() {
-        return Ok(false);
-    }
-    let (a, bb) = if y == d {
-        (x, y)
-    } else if x == d && matches!(op, BinOp::Add | BinOp::Mul) {
-        (y, x)
-    } else {
-        return Ok(false);
-    };
-    e.loc_at(i.loc);
-    let mem = ra.addr_mem(e, addr);
-    let single = i.ty == FTy::F32;
-    let mem = format!("{} ptr {}", if single { "dword" } else { "qword" }, mem);
-    e.loc_at(nx.loc);
-    emit_bin_mem(e, ra, op, nx.ty, a, bb, nd, Some(mem))?;
-    Ok(true)
 }

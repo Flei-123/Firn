@@ -16,7 +16,7 @@ register-aware emission path. Design notes live in the module doc of `mod.rs`.
 - Emission: `driver.rs` -> `emit_func.rs` -> `block_order.rs`, `emit_block.rs`, `emit_inst/` (dispatch in
   `mod.rs`, one file per kind of instruction),
   with helpers `context.rs` (`Ra`), `address.rs`, `cmp_branch.rs`, `emit_bin.rs`,
-  `checked_ops.rs`, `div_const.rs`, `moves.rs`, `platform_ops.rs`, `rmw.rs`, `nocode.rs`;
+  `checked_ops.rs`, `div_const.rs`, `moves.rs`, `platform_ops.rs`, `load_op.rs`, `nocode.rs`;
   text peepholes in `peephole.rs`.
 - Siblings share items through `use super::*;` (`mod.rs` glob-imports every submodule).
 
