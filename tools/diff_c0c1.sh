@@ -81,7 +81,7 @@ if [ -z "${DIFF_SHARD:-}" ]; then
         if (c["a64"] > 0) printf "aarch64 checked: %d  differences: %d\n", c["a64"], c["a64dev"]
     }' <(cat "$WORK"/out.* | grep '^@@')
     dev=$(cat "$WORK"/out.* | grep '^@@ deviation ' | awk '{s+=$3} END {print s+0}')
-    [ "$dev" -eq 0 ]
+    [ "$dev" -eq 0 ] && { [ "$DIR" != tests/diff ] || bash tools/firnc1_debt.sh; }
     exit $?
 fi
 
