@@ -19,7 +19,8 @@ exec 9> "$STATE/full-suite.lock"
 flock -n 9 || { echo "another full suite run is active"; exit 0; }
 git -C "$REPO" worktree add -q --detach "$W/wt" "$commit" || exit 1
 
-(cd "$W/wt" && HEAVY_TIMELIMIT=120 bash tools/teststages/run.sh --parallel) > "$STAGE_LOG_DIR/summary.log" 2>&1
+# A busy day queues a stage for hours; giving up in the queue would read as red.
+(cd "$W/wt" && HEAVY_TIMELIMIT=120 HEAVY_WAIT=43200 bash tools/teststages/run.sh --parallel) > "$STAGE_LOG_DIR/summary.log" 2>&1
 rc=$?
 
 streak_file=$STATE/full-suite-green-streak
