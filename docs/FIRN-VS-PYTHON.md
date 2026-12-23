@@ -233,6 +233,6 @@ fn evens(n: i64) -> Vec[i64] { return [i for i in 0..n if i % 2 == 0] }   // hid
 
 ### `with` (r749)
 
-`with NAME = expr { body }` is the parser desugar `{ let NAME = expr; defer NAME.close(); body }` (firnc0 `with_stmt` in `parser.rs`, firnc1 `with_stmt` in `lib/firnc1/parser.fi`). `with` is no keyword: the statement starts only with `with IDENT =`, so `with` stays a usable identifier. Several bindings `with a = x, b = y { .. }` close in reverse order (b, then a). The value needs a method `close(*mut self)`; else the usual "has no method 'close'" error. The init is a condition-style expression: a struct literal needs parentheses or a function. `return`, `break`, `continue` and `?` in the body close as with `defer`. Tests: 4343, neg 4344.
+`with NAME = expr { body }` is the parser desugar `{ var NAME = expr; defer NAME.close(); body }` (firnc0 `with_stmt` in `parser.rs`, firnc1 `with_stmt` in `lib/firnc1/parser.fi`). `with` is no keyword: the statement starts only with `with IDENT =`, so `with` stays a usable identifier. Several bindings `with a = x, b = y { .. }` close in reverse order (b, then a). The value needs a method `close(*mut self)`; else the usual "has no method 'close'" error. The init is a condition-style expression: a struct literal needs parentheses or a function. `return`, `break`, `continue` and `?` in the body close as with `defer`. Tests: 4343, neg 4344.
 
 - Tests: 4340 (Vec), 4341 (Dict), 4346 (Set), 4345 (shadowing), neg 4342.

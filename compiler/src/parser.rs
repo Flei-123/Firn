@@ -1560,7 +1560,7 @@ impl<'a> Parser<'a> {
     }
 
     /// r749: `with NAME = expr { body }` is the block
-    /// `{ let NAME = expr; defer NAME.close(); body }`; several bindings
+    /// `{ var NAME = expr; defer NAME.close(); body }` (`var`: closing writes to it); several bindings
     /// (`with a = x, b = y { .. }`) nest in source order, so they close in reverse.
     fn with_stmt(&mut self) -> Stmt {
         let start = self.bump(); // 'with'
@@ -1588,7 +1588,7 @@ impl<'a> Parser<'a> {
         let mut stmts: Vec<Stmt> = Vec::new();
         for (name, nsp, init) in items {
             let sp = Parser::join(nsp, init.span);
-            stmts.push(Stmt::Let { name: name.clone(), mutable: false, ty: None, init, span: sp });
+            stmts.push(Stmt::Let { name: name.clone(), mutable: true, ty: None, init, span: sp });
             let recv = self.mk(nsp, ExprKind::Ident(name));
             let call = self.mk(
                 nsp,
