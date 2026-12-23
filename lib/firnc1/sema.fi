@@ -48,6 +48,7 @@ import constfn
 import construn
 import cencode
 import report
+import lazyinst
 import unsafety
 import msgfmt
 import hints
@@ -65,7 +66,7 @@ export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, se
     sema_types, sema_ty_count, sema_const_value,
     // ROUND FIRN-ENV (compiler/src/env.rs) -- `const` with a text.
     sema_const_text_len, sema_const_text_ptr,
-    sema_mu_set, sema_mu, sema_fe_set, sema_gc_set, sema_if_set,
+    sema_mu_set, sema_mu, sema_fe_set, sema_gc_set, sema_if_set, sema_generic_fns_set, sema_instances_set, sema_drop_unused,
     sema_kernel_set, sema_mv_vec_set, sema_send_set, sema_borrow_set, sema_unsafe_mode_set, sema_unsafe_scope_add, sema_has_moves, sema_move_only,
     sema_tree, sema_names, sema_scratch, sema_error_ty, expr, say, remember, cond, is_error,
     sema_closure_index, sema_closure_tid, sema_closure_size,
@@ -141,6 +142,11 @@ struct Sema {
     feh: u64, // registry of error sets/unions (0 = none)
     gc: u64, // registry of the gc classes (round 34; 0 = none)
     ifr: u64, // registry of the interfaces (round 46; 0 = none)
+    generic_fns: *mut Vec[u32], // names of the generic functions (null = unknown)
+    uses: lazyinst.Uses, // r1734: which function uses which one
+    cur_fn: u32, // the function whose body is checked (NONE = a constant or static)
+    body_err: Vec[u32], // per function: `err` and the number of messages before its body
+    body_pend: Vec[u32],
     // `#[must_consume]` (round 36, attrs.rs/sema.rs::check_attrs): intern numbers
     // of the marked functions and struct INDICES of the marked types.
     mc_fname: Vec[u32],
@@ -197,7 +203,7 @@ fn sema_new(b: u64, it: u64) -> Sema {
         t_bool: 0, t_i64: 0, t_usize: 0, t_void: 0, t_error: 0, t_f64: 0,
         t_f32: 0,
         t_i32: 0,
-        ret: 0, ctor_hint: 4294967295, mres: 0, mu: 0, feh: 0, gc: 0, ifr: 0, mc_fname: vec_new[u32](), mc_si: vec_new[u32](),
+        ret: 0, ctor_hint: 4294967295, mres: 0, mu: 0, feh: 0, gc: 0, ifr: 0, generic_fns: 0 as *mut Vec[u32], uses: lazyinst.uses_new(), cur_fn: 4294967295, body_err: vec_new[u32](), body_pend: vec_new[u32](), mc_fname: vec_new[u32](), mc_si: vec_new[u32](),
         err: 0, addr_depth: 0, kernel: false,
         cl_name: vec_new[u32](), cl_tid: vec_new[u64](), cl_size: vec_new[u64](),
         cl_coff: vec_new[u32](), cl_clen: vec_new[u32](),
@@ -225,6 +231,9 @@ fn sema_free(s: *mut Sema) {
     vec_free[u8](&(*s).mv_leave)
     types.types_free(&(*s).ty)
     vec_free[u32](&(*s).etyp)
+    lazyinst.uses_free(&(*s).uses)
+    vec_free[u32](&(*s).body_err)
+    vec_free[u32](&(*s).body_pend)
     vec_free[u8](&(*s).w32)
     vec_free[u32](&(*s).v_name)
     vec_free[u32](&(*s).v_ty)
@@ -483,6 +492,37 @@ fn sema_if_set(s: *mut Sema, f: u64) { (*s).ifr = f }
 // ROUND 52 (SPEC 2): the kernel profile has neither `syscall` (there is no
 // operating system below it) nor `gc class` (no global heap).
 fn sema_kernel_set(s: *mut Sema, v: bool) { (*s).kernel = v }
+
+// Register the names of the generic functions; only the message for a call without type arguments needs them.
+fn sema_generic_fns_set(s: *mut Sema, list: *mut Vec[u32]) { (*s).generic_fns = list }
+
+// Register the names of the generated instances: unused ones do not count (lazyinst.fi).
+fn sema_instances_set(s: *mut Sema, list: *mut Vec[u32]) { (*s).uses.instances = list }
+
+// A check found an error: take out the unused instances. true = something was taken out, check again.
+fn sema_drop_unused(s: *mut Sema) -> bool { return lazyinst.remove_unused(&(*s).uses, tree(s), names(s)) }
+
+// The errors in the bodies of the removed functions, last one first.
+fn forget_removed(s: *mut Sema) {
+    let b: *mut ast.Tree = tree(s)
+    vec_push[u32](&(*s).body_err, (*s).err as u32)
+    vec_push[u32](&(*s).body_pend, report.pend_count(&(*s).pend) as u32)
+    var i: usize = ast.fn_count(b)
+    while i > 0 {
+        i = i - 1
+        if !ast.fn_removed(b, i) { continue }
+        (*s).err = (*s).err - (vec_at[u32](&(*s).body_err, i + 1) - vec_at[u32](&(*s).body_err, i)) as usize
+        report.pend_drop(&(*s).pend, vec_at[u32](&(*s).body_pend, i) as usize, vec_at[u32](&(*s).body_pend, i + 1) as usize)
+    }
+}
+
+fn is_generic_fn(s: *mut Sema, name: u32) -> bool {
+    if (*s).generic_fns as u64 == 0 { return false }
+    for i in 0 as usize..vec_len[u32]((*s).generic_fns) {
+        if vec_at[u32]((*s).generic_fns, i) == name { return true }
+    }
+    return false
+}
 
 fn ifp(s: *mut Sema) -> *mut iface.If { return (*s).ifr as *mut iface.If }
 fn has_if(s: *mut Sema) -> bool { return (*s).ifr != 0 }
@@ -1421,7 +1461,15 @@ fn fn_search(s: *mut Sema, name: u32) -> u32 {
     if i < 0 {
         return NONE
     }
+    lazyinst.uses_note(&(*s).uses, (*s).cur_fn, i as u32)
     return i as u32
+}
+
+// `x as dyn I` puts every method of the interface into the table.
+fn note_table_uses(s: *mut Sema, ii: u32, sname: u32) {
+    for k in 0 as u32..iface.if_mlen(ifp(s), ii as usize) {
+        fn_search(s, method_func(s, sname, iface.if_mname(ifp(s), ii as usize, k)))
+    }
 }
 
 // --------------------------------------------------------- helper questions
@@ -1683,7 +1731,7 @@ fn probe_t(s: *mut Sema, e: u32, d: u32) -> u32 {
         if bt == NONE {
             return NONE
         }
-        if types.ty_kind(table(s), bt) == types.K_STRUCT && hidden_each_idx(s, ast.e_b(b, e)) {
+        if hidden_each_idx(s, ast.e_b(b, e)) && seq_elem(s, bt) != NONE {
             return seq_elem(s, bt)
         }
         // r724: `v[i]` / `s[i]` on a Vec / str (value or pointer)
@@ -2843,7 +2891,7 @@ fn index_ty(s: *mut Sema, bt: u32, idx: u32, e: u32) -> u32 {
         }
         return types.ty_a(table(s), bt)
     }
-    if types.ty_kind(table(s), bt) == types.K_STRUCT && hidden_each_idx(s, idx) {
+    if hidden_each_idx(s, idx) {
         // r664: only the hidden counter may index a Vec / str (no bounds check)
         let se: u32 = seq_elem(s, bt)
         if se != NONE {
@@ -5371,6 +5419,9 @@ fn call(s: *mut Sema, e: u32) -> u32 {
         if var_search(s, name) != NONE || const_search(s, name) != NONE || static_search(s, name) != NONE {
             var mm1031: [u8; 43] = "'%n' is not a function and cannot be called"
             say(s, ast.expr_pos(tree(s), e), 1, (&mm1031[0]) as u64, 43, (name) as u64, 0, 0, 0)
+        } else if is_generic_fn(s, name) {
+            var mg: [u8; 62] = "generic function '%n' needs type arguments, e.g. '%n[i32](..)'"
+            say(s, ast.expr_pos(tree(s), e), 1, (&mg[0]) as u64, 62, (name) as u64, (name) as u64, 0, 0)
         } else {
             var mm1032: [u8; 21] = "unknown function '%n'"
             say(s, ast.expr_pos(tree(s), e), 1, (&mm1032[0]) as u64, 21, (name) as u64, 0, 0, 0)
@@ -5913,6 +5964,7 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
                     say(s, ast.expr_pos(b, e), 1, (&EI_MM2007[0]) as u64, 42, inner as u64, iface.if_name(ifp(s), ii as usize) as u64, 0, 0)
                     return (*s).t_error
                 }
+                note_table_uses(s, ii, types.st_name(table(s), types.ty_a(table(s), inner) as usize))
                 return dst
             }
         }
@@ -7896,8 +7948,12 @@ fn sema_run(s: *mut Sema) {
     //    HOOK fnval (round 58): the generated functions of the closures are
     //    left out here -- their bodies are checked AT the closure literal,
     //    where the captured names are still in scope.
+    let before: usize = (*s).err
     i = 0
     while i < ast.fn_count(b) {
+        (*s).cur_fn = i as u32
+        vec_push[u32](&(*s).body_err, (*s).err as u32)
+        vec_push[u32](&(*s).body_pend, report.pend_count(&(*s).pend) as u32)
         if sema_is_closure_name(names(s), ast.fn_name(b, i)) {
             i = i + 1
             continue
@@ -7928,6 +7984,8 @@ fn sema_run(s: *mut Sema) {
         i = i + 1
     }
     range_off(s)
+    (*s).cur_fn = NONE
+    if (*s).err > before && sema_drop_unused(s) { forget_removed(s) }
     if has_fe(s) {
         // Unions that are resolved only inside a BODY (say
         // `let r: E!i32 = ...`) can still have counted errors there.

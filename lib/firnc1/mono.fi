@@ -33,6 +33,7 @@ import ast
 import types
 import iface
 import lamsugar
+import lamtypes
 import err
 import report
 import nameidx
@@ -47,7 +48,10 @@ export { Gen, gen_new, gen_free, gen_upfront, gen_is_fn, gen_is_struct,
     gen_size_of_name, gen_intr_name, gen_run, gen_error, gen_pend,
     gen_fn_count, gen_struct_count, gen_inst_count, gen_generated,
     // type aliases (`type X = T`, parser.fi): the registry shared by all files
-    gen_alias_add, gen_alias_find }
+    gen_alias_add, gen_alias_find,
+    // genmethod.fi
+    NONE, Template, gen_template, gen_no_template, gen_solve_set, gen_tp_repeat, gen_own_method, gen_own_instance,
+    satisfied_all, inst_find, unify_ty, mentions_tparam, ty_mentions, subst_ty, fn_template_find_q }
 
 const NONE: u32 = 4294967295
 
@@ -65,6 +69,8 @@ const BOUND_PLAIN: u32 = 4 // `Scalar` or `str`
 
 // Upper limit against endless instantiation chains (`Vec[Vec[Vec[..]]]`).
 const MAX_AUSPRAEGUNGEN: usize = 4096
+// A round settles one more link of a chain like `v.map(..).filter(..).map(..)`.
+const MAX_ROUNDS: usize = 32
 
 struct Gen {
     b: u64, // *mut ast.Tree
@@ -94,6 +100,8 @@ struct Gen {
     cv_name: Vec[u32], cv_poff: Vec[u32], cv_plen: Vec[u32], cv_ret: Vec[u32], cv_body: Vec[u32],
 
     mv_base: Vec[u32], mv_meth: Vec[u32], mv_key: Vec[u32],
+    mv_own: Vec[u32], // number of type parameters the method adds to those of its `impl` (r1746)
+    solve: fn(u64, u64, u32, u32) -> u32, // genmethod.fi
 
     // struct templates
     sv_name: Vec[u32], sv_toff: Vec[u32], sv_tlen: Vec[u32],
@@ -112,6 +120,7 @@ struct Gen {
     iv_aoff: Vec[u32], iv_alen: Vec[u32],
     iv_abstract: Vec[u32], // written inside a template (mentions `T`)
     iv_isfn: Vec[u32],
+    made: Vec[u32], // names of all generated functions, methods included
     iargs: Vec[u32], // type nodes of the type arguments
 
     // work list and what has been done already
@@ -150,6 +159,7 @@ fn gen_new(b: u64, it: u64) -> Gen {
         cv_name: vec_new[u32](), cv_poff: vec_new[u32](), cv_plen: vec_new[u32](),
         cv_ret: vec_new[u32](), cv_body: vec_new[u32](),
         mv_base: vec_new[u32](), mv_meth: vec_new[u32](), mv_key: vec_new[u32](),
+        mv_own: vec_new[u32](), solve: no_solver,
         sv_name: vec_new[u32](), sv_toff: vec_new[u32](), sv_tlen: vec_new[u32](),
         sv_foff: vec_new[u32](), sv_flen: vec_new[u32](),
         ev_name: vec_new[u32](), ev_toff: vec_new[u32](), ev_tlen: vec_new[u32](),
@@ -158,7 +168,7 @@ fn gen_new(b: u64, it: u64) -> Gen {
         evt_ty: vec_new[u32](), pat: 0,
         iv_name: vec_new[u32](), iv_base: vec_new[u32](),
         iv_aoff: vec_new[u32](), iv_alen: vec_new[u32](),
-        iv_abstract: vec_new[u32](), iv_isfn: vec_new[u32](),
+        iv_abstract: vec_new[u32](), iv_isfn: vec_new[u32](), made: vec_new[u32](),
         iargs: vec_new[u32](),
         stack: vec_new[u32](), done: vec_new[u32](),
         bd_name: vec_new[u32](), bd_ty: vec_new[u32](),
@@ -170,10 +180,15 @@ fn gen_new(b: u64, it: u64) -> Gen {
     }
 }
 
+fn no_solver(gp: u64, cx: u64, node: u32, want: u32) -> u32 { return 0 }
+
+fn gen_solve_set(g: *mut Gen, f: fn(u64, u64, u32, u32) -> u32) { (*g).solve = f }
+
 fn gen_free(g: *mut Gen) {
     vec_free[u32](&(*g).mv_base)
     vec_free[u32](&(*g).mv_meth)
     vec_free[u32](&(*g).mv_key)
+    vec_free[u32](&(*g).mv_own)
     vec_free[u32](&(*g).qcut)
     vec_free[u32](&(*g).gfn)
     vec_free[u32](&(*g).gst)
@@ -214,6 +229,7 @@ fn gen_free(g: *mut Gen) {
     vec_free[u32](&(*g).iv_alen)
     vec_free[u32](&(*g).iv_abstract)
     vec_free[u32](&(*g).iv_isfn)
+    vec_free[u32](&(*g).made)
     vec_free[u32](&(*g).iargs)
     vec_free[u32](&(*g).stack)
     vec_free[u32](&(*g).done)
@@ -564,7 +580,7 @@ fn gen_fn_template(g: *mut Gen, name: u32, toff: u32, tlen: u32,
 
 fn gen_tp_name(g: *mut Gen, i: u32) -> u32 { return vec_at[u32](&(*g).tp_name, i as usize) }
 
-fn gen_method_template(g: *mut Gen, base: u32, meth: u32, key: u32, toff: u32, tlen: u32,
+fn gen_method_template(g: *mut Gen, base: u32, meth: u32, key: u32, own: u32, toff: u32, tlen: u32,
     poff: u32, plen: u32, ret: u32, body: u32) {
     if fn_template_find(g, key) != NONE {
         (*g).err = (*g).err + 1
@@ -574,6 +590,50 @@ fn gen_method_template(g: *mut Gen, base: u32, meth: u32, key: u32, toff: u32, t
     vec_push[u32](&(*g).mv_base, base)
     vec_push[u32](&(*g).mv_meth, meth)
     vec_push[u32](&(*g).mv_key, key)
+    vec_push[u32](&(*g).mv_own, own)
+}
+
+// The parameters toff.. of an `impl` head once more, with their bounds: the own parameters of a
+// method are parsed right behind them and both form one list.
+fn gen_tp_repeat(g: *mut Gen, toff: u32, tlen: u32) {
+    for k in 0 as u32..tlen {
+        gen_tp_add(g, gen_tp_name(g, toff + k))
+        let off: u32 = vec_at[u32](&(*g).tp_soff, (toff + k) as usize)
+        for i in 0 as u32..vec_at[u32](&(*g).tp_slen, (toff + k) as usize) {
+            gen_tp_bound_add(g, vec_at[u32](&(*g).sk_kind, (off + i) as usize), vec_at[u32](&(*g).sk_name, (off + i) as usize))
+        }
+    }
+}
+
+// The parts of a template / of an instance that genmethod.fi reads.
+struct Template { toff: u32, tlen: u32, poff: u32, plen: u32, ret: u32, key: u32 }
+
+fn gen_no_template() -> Template { return Template { toff: 0, tlen: 0, poff: 0, plen: 0, ret: NONE, key: 0 } }
+
+fn gen_template(g: *mut Gen, ti: u32) -> Template {
+    let i: usize = ti as usize
+    return Template {
+        toff: vec_at[u32](&(*g).fv_toff, i), tlen: vec_at[u32](&(*g).fv_tlen, i),
+        poff: vec_at[u32](&(*g).fv_poff, i), plen: vec_at[u32](&(*g).fv_plen, i),
+        ret: vec_at[u32](&(*g).fv_ret, i), key: vec_at[u32](&(*g).fv_name, i),
+    }
+}
+
+// The template of the method `meth` with type parameters of its own (NONE: there is none).
+fn gen_own_method(g: *mut Gen, base: u32, meth: u32) -> u32 {
+    for k in 0 as usize..vec_len[u32](&(*g).mv_base) {
+        if vec_at[u32](&(*g).mv_own, k) > 0 && vec_at[u32](&(*g).mv_base, k) == base && vec_at[u32](&(*g).mv_meth, k) == meth {
+            return fn_template_find(g, vec_at[u32](&(*g).mv_key, k))
+        }
+    }
+    return NONE
+}
+
+fn own_method_name(g: *mut Gen, meth: u32) -> bool {
+    for k in 0 as usize..vec_len[u32](&(*g).mv_base) {
+        if vec_at[u32](&(*g).mv_own, k) > 0 && vec_at[u32](&(*g).mv_meth, k) == meth { return true }
+    }
+    return false
 }
 
 fn gen_struct_template(g: *mut Gen, name: u32, toff: u32, tlen: u32,
@@ -798,14 +858,30 @@ fn canonical_arg(g: *mut Gen, t: u32) -> u32 {
 
 fn register(g: *mut Gen, base: u32, args: *mut Vec[u32], isfn: bool,
     work: bool) -> u32 {
+    let aoff: u32 = args_add(g, args)
+    let name: u32 = spell_out(g, base, aoff, vec_len[u32](args) as u32)
+    return register_as(g, name, base, aoff, vec_len[u32](args) as u32, isfn, work)
+}
+
+// The instance of a template whose first `recv` arguments the receiver decides: only the others
+// are part of the name (`Vec__i32__map` + `__f64`).
+fn gen_own_instance(g: *mut Gen, key: u32, fname: u32, recv: u32, args: *mut Vec[u32]) -> u32 {
+    let aoff: u32 = args_add(g, args)
+    let alen: u32 = vec_len[u32](args) as u32
+    return register_as(g, spell_out(g, fname, aoff + recv, alen - recv), key, aoff, alen, true, false)
+}
+
+fn args_add(g: *mut Gen, args: *mut Vec[u32]) -> u32 {
     let aoff: u32 = vec_len[u32](&(*g).iargs) as u32
     var k: usize = 0
     while k < vec_len[u32](args) {
         vec_push[u32](&(*g).iargs, canonical_arg(g, vec_at[u32](args, k)))
         k = k + 1
     }
-    let alen: u32 = vec_len[u32](args) as u32
-    let name: u32 = spell_out(g, base, aoff, alen)
+    return aoff
+}
+
+fn register_as(g: *mut Gen, name: u32, base: u32, aoff: u32, alen: u32, isfn: bool, work: bool) -> u32 {
     let old: u32 = inst_find(g, name)
     if old != NONE {
         if work {
@@ -1642,6 +1718,7 @@ fn fn_instantiate_as(g: *mut Gen, vi: u32, name: u32, aoff: u32, alen: u32) {
     }
     let body: u32 = copy_block(g, vec_at[u32](&(*g).fv_body, vi as usize))
     ast.fn_add(b, name, new_off, plen, ret, body, 0, 0, 0, 0, 0, 0, 0)
+    vec_push[u32](&(*g).made, name)
     // ROUND 79: the instance inherits the end of the template's body, so
     // that the escape analysis can name where the frame dies.
     ast.fn_end_set(b, ast.fn_count(b) - 1, ast.block_end(b, body))
@@ -1784,7 +1861,7 @@ fn methods_instantiate(g: *mut Gen, ii: u32) {
     var us: [u8; 2] = "__"
     var k: usize = 0
     while k < vec_len[u32](&(*g).mv_base) {
-        if vec_at[u32](&(*g).mv_base, k) == base {
+        if vec_at[u32](&(*g).mv_base, k) == base && vec_at[u32](&(*g).mv_own, k) == 0 {
             let meth: u32 = vec_at[u32](&(*g).mv_meth, k)
             rt.buf_clear(&(*g).scratch)
             rt.buf_push_bytes(&(*g).scratch, intern.intern_ptr(it, sname), intern.intern_length(it, sname))
@@ -1818,15 +1895,23 @@ fn gen_run(g: *mut Gen) {
     // value from the expected `fn` type (`apply(id, 4)`); those instances are created
     // afterwards and the pass runs again for the new bodies.
     var round: usize = 0
-    while round < 8 {
+    var state: lamtypes.Round = lamtypes.Round { last: false, waiting: 0 }
+    while (*g).err == 0 {
         let before: usize = vec_len[u32](&(*g).iv_name)
-        (*g).err = (*g).err + (lamsugar.run(gtree(g), gnames(g), (*g).feh as *mut err.Error, g as u64, gen_infer_value) as usize)
-        if vec_len[u32](&(*g).iv_name) == before || (*g).err > 0 {
+        let open: u32 = lamsugar.run(gtree(g), gnames(g), (*g).feh as *mut err.Error, g as u64, gen_infer_value, (*g).solve, (*g).pat, &state)
+        round = round + 1
+        let grew: bool = vec_len[u32](&(*g).iv_name) != before
+        if !grew && !state.last && state.waiting > 0 && round < MAX_ROUNDS {
+            state.last = true
+            continue
+        }
+        state = lamtypes.Round { last: false, waiting: 0 }
+        if !grew || round == MAX_ROUNDS {
+            (*g).err = (*g).err + open as usize
             break
         }
         gen_expand_from(g, before)
         dargs_run(g)
-        round = round + 1
     }
 }
 
@@ -1880,17 +1965,20 @@ fn is_tparam(g: *mut Gen, nr: u32, toff: u32, tlen: u32) -> i64 {
 
 // Does the type mention a type parameter name of ANY template? (A node inside a
 // template body; the instances get their own copies.)
-fn mentions_tparam(g: *mut Gen, t: u32) -> bool {
+fn mentions_tparam(g: *mut Gen, t: u32) -> bool { return ty_mentions(g, t, NONE) }
+
+// Does the type `t` mention the type parameter `name` (NONE: any one)?
+fn ty_mentions(g: *mut Gen, t: u32, name: u32) -> bool {
     if t == ast.NOTHING {
         return false
     }
     let b: *mut ast.Tree = gtree(g)
     let k: u32 = ast.t_kind(b, t)
     if k == ast.T_PTR || k == ast.T_ARR {
-        return mentions_tparam(g, ast.t_a(b, t))
+        return ty_mentions(g, ast.t_a(b, t), name)
     }
     if k == ast.T_FN || k == ast.T_TUP {
-        if mentions_tparam(g, ast.t_a(b, t)) {
+        if ty_mentions(g, ast.t_a(b, t), name) {
             return true
         }
         let pk: u64 = ast.t_b(b, t)
@@ -1898,7 +1986,7 @@ fn mentions_tparam(g: *mut Gen, t: u32) -> bool {
         let cnt: u32 = (pk & 4294967295) as u32
         var i: u32 = 0
         while i < cnt {
-            if mentions_tparam(g, ast.child_at(b, off + i)) {
+            if ty_mentions(g, ast.child_at(b, off + i), name) {
                 return true
             }
             i = i + 1
@@ -1906,8 +1994,11 @@ fn mentions_tparam(g: *mut Gen, t: u32) -> bool {
         return false
     }
     let nr: u32 = ast.t_a(b, t)
+    if nr == name {
+        return true
+    }
     var j: usize = 0
-    while j < vec_len[u32](&(*g).tp_name) {
+    while name == NONE && j < vec_len[u32](&(*g).tp_name) {
         if vec_at[u32](&(*g).tp_name, j) == nr {
             return true
         }
@@ -1919,7 +2010,7 @@ fn mentions_tparam(g: *mut Gen, t: u32) -> bool {
         let al: u32 = vec_at[u32](&(*g).iv_alen, ii as usize)
         var q: u32 = 0
         while q < al {
-            if mentions_tparam(g, vec_at[u32](&(*g).iargs, (ao + q) as usize)) {
+            if ty_mentions(g, vec_at[u32](&(*g).iargs, (ao + q) as usize), name) {
                 return true
             }
             q = q + 1
@@ -1942,7 +2033,7 @@ fn unify_ty(g: *mut Gen, toff: u32, tlen: u32, t: u32, c: u32, bn: *mut Vec[u32]
             var i: usize = 0
             while i < vec_len[u32](bn) {
                 if vec_at[u32](bn, i) == nr {
-                    return lamsugar.ty_same(b, vec_at[u32](bt, i), c)
+                    return lamtypes.ty_same(b, vec_at[u32](bt, i), c)
                 }
                 i = i + 1
             }
@@ -2067,7 +2158,7 @@ fn fn_template_find_q(g: *mut Gen, nm: u32, out: *mut u32) -> u32 {
         (*out) = tn
     }
     // a local variable (or parameter) of fn type / untyped with the name of a generic function (flat tree)
-    if lamsugar.declared_fn_var(gtree(g), nm) {
+    if lamtypes.declared_fn_var(gtree(g), nm) {
         return NONE
     }
     return ti
@@ -2085,6 +2176,7 @@ struct InferSite {
     is_enum: bool,
     cnt: u32,
     off: u32,
+    ret: u32, // declared result type (functions)
 }
 
 fn infer_param_ty(g: *mut Gen, site: *mut InferSite, i: u32) -> u32 {
@@ -2116,6 +2208,11 @@ fn infer_bind(g: *mut Gen, site: *mut InferSite, atys: *mut Vec[u32], bn: *mut V
                 unify_ty(g, (*site).toff, (*site).tlen, infer_param_ty(g, site, i), t, bn, bt)
             }
             i = i + 1
+        }
+        let want: u32 = infer_evident(atys, 2, (*site).cnt, 0)
+        if pass == 0 && !(*site).is_enum && want != ast.NOTHING {
+            if mentions_tparam(g, want) { return true }
+            unify_ty(g, (*site).toff, (*site).tlen, (*site).ret, want, bn, bt)
         }
         pass = pass + 1
     }
@@ -2171,6 +2268,7 @@ fn gen_infer_call(g: *mut Gen, node: u32, atys: *mut Vec[u32]) -> u32 {
     var site: InferSite = InferSite {
         toff: vec_at[u32](&(*g).fv_toff, ti as usize), tlen: vec_at[u32](&(*g).fv_tlen, ti as usize),
         pbase: vec_at[u32](&(*g).fv_poff, ti as usize), is_enum: false, cnt: ast.e_c(b, node), off: ast.e_b(b, node),
+        ret: vec_at[u32](&(*g).fv_ret, ti as usize),
     }
     if site.cnt != vec_at[u32](&(*g).fv_plen, ti as usize) {
         return 0
@@ -2229,6 +2327,14 @@ fn infer_call_candidate(g: *mut Gen, node: u32) -> u32 {
     if fn_template_find_q(g, ast.e_a(b, node), &tn) != NONE {
         return 1
     }
+    if lamtypes.is_method(gnames(g), ast.e_a(b, node)) {
+        if own_method_name(g, intern.intern_ab(gnames(g), ast.e_a(b, node), 7)) { return 1 }
+        return 0
+    }
+    var sw: [u8; 4] = "Some"
+    if intern.intern_equal(gnames(g), ast.e_a(b, node), (&sw[0]) as u64, 4) {
+        return 1
+    }
     var vname: u32 = NONE
     let ename: u32 = infer_enum_split(g, ast.e_a(b, node), &vname)
     if ename != NONE && enum_template_find(g, ename) != NONE {
@@ -2256,6 +2362,7 @@ fn infer_enum_ctor(g: *mut Gen, node: u32, atys: *mut Vec[u32]) -> u32 {
     var site: InferSite = InferSite {
         toff: vec_at[u32](&(*g).ev_toff, ti as usize), tlen: vec_at[u32](&(*g).ev_tlen, ti as usize),
         pbase: vec_at[u32](&(*g).evv_toff, vk as usize), is_enum: true, cnt: ast.e_c(b, node), off: ast.e_b(b, node),
+        ret: ast.NOTHING,
     }
     var bn: Vec[u32] = vec_new[u32]()
     var bt: Vec[u32] = vec_new[u32]()
@@ -2363,14 +2470,18 @@ fn gen_infer_coll_new(g: *mut Gen, node: u32, oty: u32) -> u32 {
 fn gen_infer_value(gp: u64, node: u32, exp: u32, extra: u64) -> u32 {
     let g: *mut Gen = gp as *mut Gen
     let b: *mut ast.Tree = gtree(g)
-    if exp == lamsugar.COLL_MODE {
+    if exp == lamtypes.COLL_MODE {
         return gen_infer_coll(g, node, extra as *mut Vec[u32])
     }
-    if exp == lamsugar.COLL_NEW_MODE {
+    if exp == lamtypes.COLL_NEW_MODE {
         return gen_infer_coll_new(g, node, extra as u32)
     }
-    if exp == lamsugar.CALL_MODE {
+    if exp == lamtypes.CALL_MODE {
         return gen_infer_call(g, node, extra as *mut Vec[u32])
+    }
+    if exp == lamtypes.NAME_MODE {
+        if fn_template_find(g, node) != NONE { return 1 }
+        return 0
     }
     if ast.e_kind(b, node) == ast.E_CALL {
         if exp != NONE || ast.e_number(b, node) != 0 {

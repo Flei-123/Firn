@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/lamwalk.fi -- the walk of the lambda pass through a function with the types of the
+// variables in scope: it hands every expression the type expected at its place and settles
+// lambdas, generic calls and `Some` / `None` (twin of `want` in compiler/src/lambda.rs).
+
+import rt
+import vec
+import intern
+import ast
+import err
+import pattern
+import lamtypes
+import lambody
+
+export { run_functions, lambda_body_type, option_ctor_name }
+
+// Is type node `t` the marker type `__infer_coll`?
+fn is_coll_marker_ty(b: *mut ast.Tree, it: *mut intern.Interner, t: u32) -> bool {
+    if t == ast.NOTHING || ast.t_kind(b, t) != ast.T_NAME {
+        return false
+    }
+    var mw: [u8; 12] = "__infer_coll"
+    return intern.intern_equal(it, ast.t_a(b, t), (&mw[0]) as u64, 12)
+}
+
+// `__coll_add_<kind>(&x, ..)` as a statement: the element type is known now -> name the instances,
+// rename the call and give the hidden variable `x` its type in the environment.
+fn coll_add_stmt(c: *mut lamtypes.Cx, e: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let it: *mut intern.Interner = (*c).it
+    let hk: *mut lamtypes.Hk = (*c).hk
+    let names: *mut Vec[u32] = (*c).names
+    let tys: *mut Vec[u32] = (*c).tys
+    if (*hk).gp == 0 || e == ast.NOTHING || ast.e_kind(b, e) != ast.E_CALL || ast.e_number(b, e) != 0 {
+        return
+    }
+    var pw: [u8; 11] = "__coll_add_"
+    if !intern.intern_prefix(it, ast.e_a(b, e), (&pw[0]) as u64, 11) {
+        return
+    }
+    let off: u32 = ast.e_b(b, e)
+    let cnt: u32 = ast.e_c(b, e)
+    if cnt < 2 {
+        return
+    }
+    let a0: u32 = ast.child_at(b, off)
+    if ast.e_kind(b, a0) != ast.E_UN || ast.e_a(b, a0) != 2 {
+        return
+    }
+    let tv: u32 = ast.e_b(b, a0)
+    if ast.e_kind(b, tv) != ast.E_ID {
+        return
+    }
+    let target: u32 = ast.e_a(b, tv)
+    var ve: u32 = ast.child_at(b, off + 1)
+    if cnt == 3 {
+        ve = ast.child_at(b, off + 2)
+    }
+    var sd: u32 = ast.NOTHING
+    var wk: u32 = ast.NOTHING
+    lamtypes.val_ty(c, ve, &sd, &wk)
+    var t: u32 = sd
+    if t == ast.NOTHING {
+        t = wk
+    }
+    if t == ast.NOTHING {
+        return
+    }
+    var io: Vec[u32] = vec_new[u32]()
+    vec_push[u32](&io, t)
+    vec_push[u32](&io, 0)
+    let oty: u32 = lamtypes.use_coll_hook(hk, e, lamtypes.COLL_MODE, (&io) as u64)
+    let grew: u32 = vec_at[u32](&io, 1)
+    vec_free[u32](&io)
+    if oty == lamtypes.NONE {
+        return
+    }
+    (*hk).coll_grew = (*hk).coll_grew + grew
+    let cty: u32 = ast.ty_new(b, ast.T_NAME, oty, 0)
+    var i: usize = vec_len[u32](names)
+    while i > 0 {
+        i = i - 1
+        if vec_at[u32](names, i) == target {
+            vec_set[u32](tys, i, cty)
+            break
+        }
+    }
+}
+
+// End of a block: the hidden variables of untyped comprehensions declared in it get their type
+// (the instance found by `coll_add_stmt`) and their `__coll_new_*` call is renamed.
+fn coll_patch_block(c: *mut lamtypes.Cx, blk: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let it: *mut intern.Interner = (*c).it
+    let hk: *mut lamtypes.Hk = (*c).hk
+    let names: *mut Vec[u32] = (*c).names
+    let tys: *mut Vec[u32] = (*c).tys
+    if (*hk).gp == 0 {
+        return
+    }
+    var i: u32 = 0
+    let n: u32 = ast.b_len(b, blk)
+    while i < n {
+        let st: u32 = ast.slist_at(b, ast.b_off(b, blk) + i)
+        i = i + 1
+        if ast.s_kind(b, st) != ast.S_VAR || !is_coll_marker_ty(b, it, ast.s_b(b, st)) {
+            continue
+        }
+        let ct: u32 = lamtypes.env_find(names, tys, ast.s_a(b, st))
+        if ct == ast.NOTHING || is_coll_marker_ty(b, it, ct) || ast.t_kind(b, ct) != ast.T_NAME {
+            (*hk).coll_pending = (*hk).coll_pending + 1
+            continue
+        }
+        ast.s_b_set(b, st, ct)
+        lamtypes.use_coll_hook(hk, ast.s_c(b, st), lamtypes.COLL_NEW_MODE, ast.t_a(b, ct) as u64)
+    }
+}
+
+// r750 (twin of lambda.rs `bound_method`) -- `try x.m` (x a pointer variable, `m` a method of its
+// struct, no call): the operand `x.m` becomes the closure `gc |a0, ..| x.m(a0, ..)`. The parameter
+// and result types come from the method, so no expected type is needed. The node is changed in
+// place into an `E_LAMBDA` over a new closure function; the type check finds the captured `x`.
+// Anything that is not that shape is left alone (stage 0 reports the errors).
+fn bound_method(c: *mut lamtypes.Cx, e: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let it: *mut intern.Interner = (*c).it
+    let fmap: *mut Vec[u32] = (*c).fmap
+    if ast.e_kind(b, e) != ast.E_FIELD {
+        return
+    }
+    let base: u32 = ast.e_a(b, e)
+    if base == ast.NOTHING || ast.e_kind(b, base) != ast.E_ID {
+        return
+    }
+    let rt_ty: u32 = lamtypes.ty_of(c, base)
+    if rt_ty == ast.NOTHING || ast.t_kind(b, rt_ty) != ast.T_PTR {
+        return
+    }
+    let st: u32 = lamtypes.strip_ptr(b, rt_ty)
+    if st == ast.NOTHING || ast.t_kind(b, st) != ast.T_NAME {
+        return
+    }
+    let sn: u32 = ast.t_a(b, st)
+    let mn: u32 = ast.e_b(b, e)
+    if lamtypes.field_type(b, sn, mn) != ast.NOTHING {
+        return
+    }
+    var us: [u8; 2] = "__"
+    var kl: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&kl, intern.intern_ptr(it, sn), intern.intern_length(it, sn))
+    rt.buf_push_bytes(&kl, (&us[0]) as u64, 2)
+    rt.buf_push_bytes(&kl, intern.intern_ptr(it, mn), intern.intern_length(it, mn))
+    let fnm: u32 = intern.intern_number(it, rt.buf_ptr(&kl), rt.buf_len(&kl)) as u32
+    rt.buf_free(&kl)
+    if (fnm as usize) >= vec_len[u32](fmap) || vec_at[u32](fmap, fnm as usize) == lamtypes.NONE {
+        return
+    }
+    let mf: u32 = vec_at[u32](fmap, fnm as usize)
+    let mplen: u32 = ast.fn_plen(b, mf as usize)
+    if mplen == 0 {
+        return
+    }
+    let mpoff: u32 = ast.fn_poff(b, mf as usize)
+    let ret: u32 = ast.fn_ret(b, mf as usize)
+    let pos: u64 = ast.expr_pos(b, e)
+
+    // the closure parameters `__bm_a<i>` (typed like the method's) and the record
+    let poff: u32 = ast.param_start(b)
+    var k: u32 = 1
+    while k < mplen {
+        var pw: [u8; 6] = "__bm_a"
+        kl = rt.buf_new()
+        rt.buf_push_bytes(&kl, (&pw[0]) as u64, 6)
+        rt.buf_push_dec_u64(&kl, (k - 1) as u64)
+        let pnm: u32 = intern.intern_number(it, rt.buf_ptr(&kl), rt.buf_len(&kl)) as u32
+        rt.buf_free(&kl)
+        ast.param_add(b, pnm, ast.param_ty(b, mpoff + k))
+        k = k + 1
+    }
+    var uw: [u8; 2] = "u8"
+    let unr: u32 = intern.intern_number(it, (&uw[0]) as u64, 2) as u32
+    let uty: u32 = ast.ty_new(b, ast.T_NAME, unr, 0)
+    let pty: u32 = ast.ty_new(b, ast.T_PTR, uty, 1)
+    var ew: [u8; 6] = "__env#"
+    let ename: u32 = intern.intern_number(it, (&ew[0]) as u64, 6) as u32
+    ast.param_add(b, ename, pty)
+
+    // the body: `return x.m(a0, ..)` (or just the call when the method has no result)
+    var mw: [u8; 7] = "method "
+    kl = rt.buf_new()
+    rt.buf_push_bytes(&kl, (&mw[0]) as u64, 7)
+    rt.buf_push_bytes(&kl, intern.intern_ptr(it, mn), intern.intern_length(it, mn))
+    let cnm: u32 = intern.intern_number(it, rt.buf_ptr(&kl), rt.buf_len(&kl)) as u32
+    rt.buf_free(&kl)
+    let aoff: u32 = ast.child_start(b)
+    ast.child_add(b, base)
+    k = 1
+    while k < mplen {
+        let ai: u32 = ast.expr_new(b, ast.E_ID, ast.param_name(b, poff + k - 1), 0, 0, 0)
+        ast.expr_pos_set(b, ai, pos)
+        ast.child_add(b, ai)
+        k = k + 1
+    }
+    let call: u32 = ast.expr_new(b, ast.E_CALL, cnm, aoff, mplen, 0)
+    ast.expr_pos_set(b, call, pos)
+    var sk: u32 = ast.S_EXPR
+    if ret != ast.NOTHING {
+        sk = ast.S_RET
+    }
+    let stm: u32 = ast.stmt_new(b, sk, call, 0, 0, 0)
+    ast.stmt_pos_set(b, stm, pos)
+    let soff: u32 = ast.slist_start(b)
+    ast.slist_add(b, stm)
+    let body: u32 = ast.block_new(b, soff, 1)
+    ast.block_end_set(b, body, pos)
+
+    var cw: [u8; 10] = "__closure#"
+    kl = rt.buf_new()
+    rt.buf_push_bytes(&kl, (&cw[0]) as u64, 10)
+    rt.buf_push_dec_u64(&kl, ast.closure_take(b) as u64)
+    let cname: u32 = intern.intern_number(it, rt.buf_ptr(&kl), rt.buf_len(&kl)) as u32
+    rt.buf_free(&kl)
+    ast.fn_add(b, cname, poff, mplen, ret, body, 0, 0, 0, 0, 0, 0, 0)
+    var packed: u64 = 1
+    if ret != ast.NOTHING {
+        packed = packed | ((ret as u64 + 1) << 1)
+    }
+    ast.e_kind_set(b, e, ast.E_LAMBDA)
+    ast.e_a_set(b, e, cname)
+    ast.e_b_set(b, e, poff)
+    ast.e_c_set(b, e, mplen - 1)
+    ast.e_number_set(b, e, packed)
+}
+
+// `Some(x)` / `None` without a declaration of that name in the program are the prelude forms of
+// `opt_some` / `opt_none`; the instance is found like for every generic call.
+fn option_ctor(c: *mut lamtypes.Cx, e: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let ctor: u32 = option_ctor_name(b, (*c).it, (*c).hk, e)
+    if ctor == lamtypes.NONE { return }
+    let nm: u32 = ast.e_a(b, e)
+    if ast.e_kind(b, e) == ast.E_CALL {
+        if lamtypes.fn_index(c, nm) != lamtypes.NONE { return }
+    } else {
+        if lamtypes.ty_of(c, e) != ast.NOTHING || lamtypes.declared_anywhere(b, nm) { return }
+        ast.e_kind_set(b, e, ast.E_CALL)
+        ast.e_b_set(b, e, ast.child_start(b))
+        ast.e_c_set(b, e, 0)
+        ast.e_number_set(b, e, 0)
+    }
+    ast.e_a_set(b, e, ctor)
+}
+
+// The generic function that `Some(x)` / `None` stands for; NONE for every other expression.
+fn option_ctor_name(b: *mut ast.Tree, it: *mut intern.Interner, hk: *mut lamtypes.Hk, e: u32) -> u32 {
+    let nm: u32 = ast.e_a(b, e)
+    var sw: [u8; 4] = "Some"
+    var nw: [u8; 4] = "None"
+    var spelled: [u8; 8] = "opt_some"
+    if ast.e_kind(b, e) == ast.E_ID && intern.intern_equal(it, nm, (&nw[0]) as u64, 4) {
+        var none: [u8; 8] = "opt_none"
+        spelled = none
+    } else if ast.e_kind(b, e) != ast.E_CALL || ast.e_c(b, e) != 1 || !intern.intern_equal(it, nm, (&sw[0]) as u64, 4) {
+        return lamtypes.NONE
+    }
+    let ctor: u32 = intern.intern_number(it, (&spelled[0]) as u64, 8) as u32
+    if !lamtypes.is_generic_fn(hk, ctor) { return lamtypes.NONE }
+    return ctor
+}
+
+// The type expected for argument `q` of the call `e`: known when the callee is.
+fn param_want(c: *mut lamtypes.Cx, e: u32, q: u32) -> u32 {
+    let b: *mut ast.Tree = (*c).b
+    let name: u32 = ast.e_a(b, e)
+    var fi: u32 = lamtypes.fn_index(c, name)
+    if lamtypes.is_method((*c).it, name) {
+        if q == 0 { return ast.NOTHING }
+        fi = lamtypes.method_target(c, e)
+    }
+    if fi == lamtypes.NONE || q >= ast.fn_plen(b, fi as usize) { return ast.NOTHING }
+    return ast.param_ty(b, ast.fn_poff(b, fi as usize) + q)
+}
+
+// `e` stands where `want` is expected: the types of a lambda, the instance of a generic function
+// used as a value.
+fn settle(c: *mut lamtypes.Cx, e: u32, want: u32) {
+    let b: *mut ast.Tree = (*c).b
+    if want == ast.NOTHING || e == ast.NOTHING { return }
+    lamtypes.use_hook((*c).hk, b, e, want)
+    let lam: u32 = lamtypes.lambda_of(b, (*c).it, e)
+    if lam != lamtypes.NONE && lamtypes.is_open(b, lam) {
+        lamtypes.resolve(b, (*c).fmap, lam, lamtypes.unwrap_eu(b, (*c).it, (*c).ef, want))
+    }
+}
+
+// The evident types of all arguments (strong ones, then the defaults of literals) and the
+// expected result type, for the generic call hook.
+fn infer_call(c: *mut lamtypes.Cx, e: u32, want: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let cnt: u32 = ast.e_c(b, e)
+    var atys: Vec[u32] = vec_new[u32]()
+    var weak: Vec[u32] = vec_new[u32]()
+    var vague: bool = false
+    var defaults: bool = false
+    for q in 0 as u32..cnt {
+        var sd: u32 = ast.NOTHING
+        var wk: u32 = ast.NOTHING
+        lamtypes.val_ty(c, ast.child_at(b, ast.e_b(b, e) + q), &sd, &wk)
+        vague = vague || lamtypes.is_unknown(sd, wk)
+        defaults = defaults || sd == ast.NOTHING && wk != ast.NOTHING
+        vec_push[u32](&atys, sd)
+        vec_push[u32](&weak, wk)
+    }
+    let hold: bool = vague && defaults && lamtypes.waits((*c).hk)
+    for q in 0 as usize..cnt as usize {
+        if hold { vec_push[u32](&atys, ast.NOTHING) } else { vec_push[u32](&atys, vec_at[u32](&weak, q)) }
+    }
+    vec_push[u32](&atys, want)
+    lamtypes.use_call_hook((*c).hk, e, &atys)
+    vec_free[u32](&weak)
+    vec_free[u32](&atys)
+}
+
+fn call(c: *mut lamtypes.Cx, e: u32, want: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let it: *mut intern.Interner = (*c).it
+    let off: u32 = ast.e_b(b, e)
+    let cnt: u32 = ast.e_c(b, e)
+    let is_try: bool = err.error_is_tryname(it, ast.e_a(b, e))
+    if cnt == 1 && is_try {
+        bound_method(c, ast.child_at(b, off))
+    }
+    for q in 0 as u32..cnt {
+        let a: u32 = ast.child_at(b, off + q)
+        if ast.e_kind(b, a) != ast.E_LAMBDA { expr(c, a, param_want(c, e, q)) }
+    }
+    if !is_try && !lamtypes.solve_generic(c, e, want) && !lamtypes.is_method(it, ast.e_a(b, e))
+    && lamtypes.fn_index(c, ast.e_a(b, e)) == lamtypes.NONE {
+        infer_call(c, e, want)
+    }
+    for q in 0 as u32..cnt {
+        let a: u32 = ast.child_at(b, off + q)
+        if ast.e_kind(b, a) != ast.E_LAMBDA { continue }
+        if is_try { expr(c, a, want) } else { expr(c, a, param_want(c, e, q)) }
+    }
+}
+
+fn match_arms(c: *mut lamtypes.Cx, e: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let m: *mut pattern.Pat = (*(*c).hk).pat as *mut pattern.Pat
+    if m as u64 == 0 { return }
+    let mi: u32 = pattern.pat_match_number((*c).it, ast.e_a(b, e))
+    expr(c, pattern.pat_m_subj(m, mi), ast.NOTHING)
+    for k in 0 as u32..pattern.pat_m_alen(m, mi) {
+        block(c, pattern.pat_a_block(m, pattern.pat_m_aoff(m, mi) + k))
+    }
+}
+
+// Every expression inside `e`, depth first. `want` = the type expected for `e` (NOTHING: none).
+fn expr(c: *mut lamtypes.Cx, e: u32, want: u32) {
+    let b: *mut ast.Tree = (*c).b
+    if e == ast.NOTHING { return }
+    option_ctor(c, e)
+    let k: u32 = ast.e_kind(b, e)
+    if k == ast.E_UN || k == ast.E_NAMED {
+        expr(c, ast.e_b(b, e), ast.NOTHING)
+    } else if k == ast.E_BIN {
+        expr(c, ast.e_b(b, e), ast.NOTHING)
+        expr(c, ast.e_c(b, e), ast.NOTHING)
+    } else if k == ast.E_FIELD || k == ast.E_AS {
+        expr(c, ast.e_a(b, e), ast.NOTHING)
+    } else if k == ast.E_IDX {
+        expr(c, ast.e_a(b, e), ast.NOTHING)
+        expr(c, ast.e_b(b, e), ast.NOTHING)
+    } else if k == ast.E_IFEX {
+        expr(c, ast.e_a(b, e), ast.NOTHING)
+        expr(c, ast.e_b(b, e), want)
+        expr(c, ast.e_c(b, e), want)
+    } else if k == ast.E_SLIT {
+        for q in 0 as u32..ast.e_c(b, e) {
+            let field: u32 = ast.child_at(b, ast.e_b(b, e) + q * 2)
+            expr(c, ast.child_at(b, ast.e_b(b, e) + q * 2 + 1), lamtypes.field_type(b, ast.e_a(b, e), field))
+        }
+    } else if k == ast.E_ALIT {
+        for q in 0 as u32..ast.e_c(b, e) { expr(c, ast.child_at(b, ast.e_b(b, e) + q), ast.NOTHING) }
+    } else if k == ast.E_LAMBDA {
+        settle(c, e, want)
+        closure(c, e)
+        return
+    } else if k == ast.E_CALL && ast.e_number(b, e) == 0 {
+        if pattern.pat_is_matchname((*c).it, ast.e_a(b, e)) {
+            match_arms(c, e)
+        } else {
+            call(c, e, want)
+        }
+    }
+    settle(c, e, want)
+}
+
+// The body of a lambda inside its function: it sees the variables around it.
+fn closure(c: *mut lamtypes.Cx, lam: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let fi: u32 = lamtypes.closure_index(c, lam)
+    if fi == lamtypes.NONE { return }
+    vec_set[u32]((*c).seen, fi as usize, 1)
+    let saved: u32 = (*c).ret_ty
+    let saved_on: bool = (*c).ret_on
+    (*c).ret_ty = ast.fn_ret(b, fi as usize)
+    (*c).ret_on = false
+    let mark: usize = vec_len[u32]((*c).names)
+    params(c, fi)
+    block(c, ast.fn_body(b, fi as usize))
+    lamtypes.env_cut(c, mark)
+    (*c).ret_ty = saved
+    (*c).ret_on = saved_on
+}
+
+fn params(c: *mut lamtypes.Cx, fi: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let poff: u32 = ast.fn_poff(b, fi as usize)
+    for k in 0 as u32..ast.fn_plen(b, fi as usize) {
+        lamtypes.env_push(c, ast.param_name(b, poff + k), ast.param_ty(b, poff + k))
+    }
+}
+
+// The type of what the open lambda `lam` returns, as far as it is evident: `*sd` strong, `*wk`
+// the default of a literal. All parameters have to be typed. The body is walked like any other
+// block, so its local variables count.
+fn lambda_body_type(c: *mut lamtypes.Cx, lam: u32, sd: *mut u32, wk: *mut u32) {
+    let b: *mut ast.Tree = (*c).b
+    let fi: u32 = lamtypes.closure_index(c, lam)
+    let saved: lamtypes.Cx = *c
+    (*c).ret_ty = ast.NOTHING
+    (*c).ret_on = true
+    (*c).ret_sd = ast.NOTHING
+    (*c).ret_wk = ast.NOTHING
+    let mark: usize = vec_len[u32]((*c).names)
+    params(c, fi)
+    let blk: u32 = ast.fn_body(b, fi as usize)
+    let n: u32 = ast.b_len(b, blk)
+    for i in 0 as u32..n {
+        let st: u32 = ast.slist_at(b, ast.b_off(b, blk) + i)
+        stmt(c, st)
+        if i + 1 == n && ast.s_kind(b, st) == ast.S_EXPR && (ast.e_number(b, lam) & lamtypes.LAM_EXPR) != 0 {
+            returned(c, ast.s_a(b, st))
+        }
+    }
+    lamtypes.env_cut(c, mark)
+    *sd = (*c).ret_sd
+    *wk = (*c).ret_wk
+    *c = saved
+}
+
+fn returned(c: *mut lamtypes.Cx, value: u32) {
+    if !(*c).ret_on || value == ast.NOTHING { return }
+    var s: u32 = ast.NOTHING
+    var w: u32 = ast.NOTHING
+    lamtypes.val_ty(c, value, &s, &w)
+    lamtypes.merge_ty(&(*c).ret_sd, &(*c).ret_wk, s, w)
+}
+
+// `let f = |x: i32| x * k`: no expected type, every parameter typed -- the result type is the
+// evident type of the body. A body whose type is not evident stays open.
+fn infer_open_lambda(c: *mut lamtypes.Cx, init: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let lam: u32 = lamtypes.lambda_of(b, (*c).it, init)
+    if lam == lamtypes.NONE || !lamtypes.is_open(b, lam) { return }
+    let fi: u32 = lamtypes.closure_index(c, lam)
+    if (ast.e_number(b, lam) & (lamtypes.LAM_BLK | lamtypes.LAM_EXPR)) == 0 || fi == lamtypes.NONE { return }
+    for k in 0 as u32..ast.fn_plen(b, fi as usize) - 1 {
+        if ast.param_ty(b, ast.fn_poff(b, fi as usize) + k) == ast.NOTHING { return }
+    }
+    var sd: u32 = ast.NOTHING
+    var wk: u32 = ast.NOTHING
+    lambda_body_type(c, lam, &sd, &wk)
+    if sd == ast.NOTHING { sd = wk }
+    let no_value: bool = (ast.e_number(b, lam) & lamtypes.LAM_BLK) != 0
+    && lambody.first_return_value(b, ast.fn_body(b, fi as usize)) == ast.NOTHING
+    if sd != ast.NOTHING || no_value { lamtypes.set_result(b, lam, fi, sd) }
+}
+
+fn let_stmt(c: *mut lamtypes.Cx, st: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let init: u32 = ast.s_c(b, st)
+    var t: u32 = ast.s_b(b, st)
+    if t == ast.NOTHING { infer_open_lambda(c, init) }
+    expr(c, init, t)
+    if t == ast.NOTHING { t = lamtypes.ty_of(c, init) }
+    if t == ast.NOTHING {
+        var wk: u32 = ast.NOTHING
+        lamtypes.val_ty(c, init, &t, &wk)
+        if t == ast.NOTHING { t = wk }
+    }
+    lamtypes.env_push(c, ast.s_a(b, st), t)
+}
+
+fn for_stmt(c: *mut lamtypes.Cx, st: u32) {
+    let b: *mut ast.Tree = (*c).b
+    // r742: the loop variable shadows an outer name of another type
+    let mark: usize = vec_len[u32]((*c).names)
+    // r751: the loop variable has the type of its range (a literal range is i32)
+    var t: u32 = ast.NOTHING
+    var wk: u32 = ast.NOTHING
+    var t2: u32 = ast.NOTHING
+    var wk2: u32 = ast.NOTHING
+    expr(c, ast.s_b(b, st), ast.NOTHING)
+    expr(c, ast.s_c(b, st), ast.NOTHING)
+    lamtypes.val_ty(c, ast.s_b(b, st), &t, &wk)
+    lamtypes.val_ty(c, ast.s_c(b, st), &t2, &wk2)
+    lamtypes.merge_ty(&t, &wk, t2, wk2)
+    if t == ast.NOTHING { t = wk }
+    lamtypes.env_push(c, ast.s_a(b, st), t)
+    block(c, ast.s_d(b, st))
+    lamtypes.env_cut(c, mark)
+}
+
+fn stmt(c: *mut lamtypes.Cx, st: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let k: u32 = ast.s_kind(b, st)
+    if k == ast.S_LET || k == ast.S_VAR {
+        let_stmt(c, st)
+    } else if k == ast.S_ZUW || k == ast.S_ZUWOP {
+        expr(c, ast.s_a(b, st), ast.NOTHING)
+        var want: u32 = ast.NOTHING
+        if k == ast.S_ZUW { want = lamtypes.ty_of(c, ast.s_a(b, st)) }
+        expr(c, ast.s_b(b, st), want)
+    } else if k == ast.S_RET {
+        expr(c, ast.s_a(b, st), (*c).ret_ty)
+        returned(c, ast.s_a(b, st))
+    } else if k == ast.S_EXPR {
+        expr(c, ast.s_a(b, st), ast.NOTHING)
+        coll_add_stmt(c, ast.s_a(b, st))
+    } else if k == ast.S_IF {
+        expr(c, ast.s_a(b, st), ast.NOTHING)
+        block(c, ast.s_b(b, st))
+        if ast.s_c(b, st) != ast.NOTHING { stmt(c, ast.s_c(b, st)) }
+    } else if k == ast.S_WHILE {
+        expr(c, ast.s_a(b, st), ast.NOTHING)
+        block(c, ast.s_b(b, st))
+    } else if k == ast.S_FOR {
+        for_stmt(c, st)
+    } else if k == ast.S_BLOCK {
+        block(c, ast.s_a(b, st))
+    } else if k == ast.S_DEFER || k == ast.S_ERRDEFER {
+        stmt(c, ast.s_a(b, st))
+    }
+}
+
+fn block(c: *mut lamtypes.Cx, blk: u32) {
+    let b: *mut ast.Tree = (*c).b
+    // r742: block scoping -- what the block declares ends with it
+    let mark: usize = vec_len[u32]((*c).names)
+    for i in 0 as u32..ast.b_len(b, blk) {
+        stmt(c, ast.slist_at(b, ast.b_off(b, blk) + i))
+    }
+    coll_patch_block(c, blk)
+    lamtypes.env_cut(c, mark)
+}
+
+fn function(c: *mut lamtypes.Cx, fi: u32) {
+    let b: *mut ast.Tree = (*c).b
+    if ast.fn_extern(b, fi as usize) != 0 { return }
+    lamtypes.env_cut(c, 0)
+    (*c).ret_ty = ast.fn_ret(b, fi as usize)
+    params(c, fi)
+    block(c, ast.fn_body(b, fi as usize))
+}
+
+// All functions; a closure is walked inside its function and on its own only when no walk
+// reaches the lambda.
+fn run_functions(b: *mut ast.Tree, it: *mut intern.Interner, ef: *mut err.Error, hk: *mut lamtypes.Hk,
+    fmap: *mut Vec[u32]) {
+    var names: Vec[u32] = vec_new[u32]()
+    var tys: Vec[u32] = vec_new[u32]()
+    var seen: Vec[u32] = vec_new[u32]()
+    let nf: usize = ast.fn_count(b)
+    for f in 0 as usize..nf { vec_push[u32](&seen, 0) }
+    var cx: lamtypes.Cx = lamtypes.Cx {
+        b: b, it: it, ef: ef, hk: hk, fmap: fmap, names: &names, tys: &tys,
+        ret_ty: ast.NOTHING, ret_on: false, ret_sd: ast.NOTHING, ret_wk: ast.NOTHING, seen: &seen,
+    }
+    var cw: [u8; 10] = "__closure#"
+    for f in 0 as usize..nf {
+        if !intern.intern_prefix(it, ast.fn_name(b, f), (&cw[0]) as u64, 10) { function(&cx, f as u32) }
+    }
+    for f in 0 as usize..nf {
+        if intern.intern_prefix(it, ast.fn_name(b, f), (&cw[0]) as u64, 10) && vec_at[u32](&seen, f) == 0 {
+            function(&cx, f as u32)
+        }
+    }
+    vec_free[u32](&names)
+    vec_free[u32](&tys)
+    vec_free[u32](&seen)
+}

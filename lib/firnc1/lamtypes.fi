@@ -1,0 +1,679 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/lamtypes.fi -- what is evident about types BEFORE the type check: the context of
+// the lambda pass (lamsugar.fi, genmethod.fi), the types of expressions, the marks of an open
+// lambda and the filling in of its types (twin of the `Cx` part of compiler/src/lambda.rs).
+
+import rt
+import vec
+import intern
+import ast
+import err
+import pattern
+
+export { Hk, Cx, Round, NONE, CALL_MODE, COLL_MODE, COLL_NEW_MODE, NAME_MODE, LAM_BLK, LAM_EXPR,
+    use_coll_hook, use_hook, use_call_hook, declared_anywhere, declared_fn_var, is_open, lambda_of,
+    ty_same, unwrap_eu, resolve, set_result, closure_index, field_type, env_find, env_push, env_cut,
+    is_generic_fn, is_method, is_unknown, waits, method_target, solve_generic, strip_ptr, ty_of, named_ty, val_ty, fn_index, joined, merge_ty }
+
+const NONE: u32 = 4294967295
+
+// r742b: `hook(gp, call_node, CALL_MODE)` = infer the type arguments of the generic callee
+// of this `E_CALL` from its value arguments (`apply_g(id, 4)`).
+const CALL_MODE: u32 = 4294967294
+
+// r751: untyped comprehension. `hook(gp, add_call, COLL_MODE, io)` (io = Vec[u32]: [element type node,
+// out: 1 when a new instance came up]) names the instances `Vec[T]` / `Dict[T]` / `Set[T]`, renames the
+// `__coll_add_*` call and returns the instance NAME (NONE: not possible). `COLL_NEW_MODE` renames the
+// `__coll_new_*` call of the hidden variable (extra = the instance name).
+const COLL_MODE: u32 = 4294967293
+
+const COLL_NEW_MODE: u32 = 4294967292
+// `hook(gp, name, NAME_MODE)`: is the interned `name` a generic function (1 = yes)?
+const NAME_MODE: u32 = 4294967291
+
+// r742: the generic-function hook. `hook(gp, node, expected)` is implemented by
+// mono.fi (`gen_infer_value`): node is an `E_ID` naming a generic function and
+// `expected` a `fn(..)` type -> the type arguments are inferred, the instance is
+// registered and the node renamed. `expected == NONE` only asks "is it a candidate?"
+// (returns 1). gp == 0: no hook (callers without a generic registry).
+struct Hk {
+    gp: u64,
+    hook: fn(u64, u32, u32, u64) -> u32,
+    // r1746: `solve(gp, cx, call, expected)` finds the instance of a generic method (genmethod.fi)
+    solve: fn(u64, u64, u32, u32) -> u32,
+    pat: u64, // *mut pattern.Pat (0 = none)
+    round: *mut Round,
+    coll_pending: u32,
+    coll_grew: u32,
+}
+
+// The default of a literal (`0` -> i32) decides a type parameter only when every other operand is
+// known: in `opt_unwrap_or(first, 0)` the type of `first` may come up in the next round. `waiting`
+// counts the defaults held back; in the `last` round they apply.
+struct Round { last: bool, waiting: u32 }
+
+// The walk through one function: `names`/`tys` = the variables in scope with their evident type.
+struct Cx {
+    b: *mut ast.Tree,
+    it: *mut intern.Interner,
+    ef: *mut err.Error,
+    hk: *mut Hk,
+    fmap: *mut Vec[u32], // interned name -> function number
+    names: *mut Vec[u32],
+    tys: *mut Vec[u32],
+    ret_ty: u32, // declared result type of the function being walked
+    ret_on: bool, // record the first evident type of a returned value (body of an open lambda)
+    ret_sd: u32,
+    ret_wk: u32,
+    seen: *mut Vec[u32], // closure functions walked inside their function
+}
+
+fn fn_index(c: *mut Cx, name: u32) -> u32 {
+    if (name as usize) >= vec_len[u32]((*c).fmap) {
+        return NONE
+    }
+    return vec_at[u32]((*c).fmap, name as usize)
+}
+
+// The function behind the lambda node `lam` (NONE: it belongs to a template body).
+fn closure_index(c: *mut Cx, lam: u32) -> u32 { return fn_index(c, ast.e_a((*c).b, lam)) }
+
+fn env_push(c: *mut Cx, name: u32, t: u32) {
+    vec_push[u32]((*c).names, name)
+    vec_push[u32]((*c).tys, t)
+}
+
+fn env_cut(c: *mut Cx, mark: usize) {
+    while vec_len[u32]((*c).names) > mark {
+        vec_pop[u32]((*c).names)
+        vec_pop[u32]((*c).tys)
+    }
+}
+
+// The interned name `a__b`, `skip` octets of `b` left out.
+fn joined(it: *mut intern.Interner, a: u32, b: u32, skip: usize) -> u32 {
+    var us: [u8; 2] = "__"
+    var text: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&text, intern.intern_ptr(it, a), intern.intern_length(it, a))
+    rt.buf_push_bytes(&text, (&us[0]) as u64, 2)
+    rt.buf_push_bytes(&text, intern.intern_ptr(it, b) +% skip as u64, intern.intern_length(it, b) - skip)
+    let nr: u32 = intern.intern_number(it, rt.buf_ptr(&text), rt.buf_len(&text)) as u32
+    rt.buf_free(&text)
+    return nr
+}
+
+fn is_method(it: *mut intern.Interner, name: u32) -> bool {
+    var mw: [u8; 7] = "method "
+    return intern.intern_prefix(it, name, (&mw[0]) as u64, 7)
+}
+
+// The function a method call reaches, found by the evident type of the receiver (NONE: unknown).
+fn method_target(c: *mut Cx, e: u32) -> u32 {
+    let b: *mut ast.Tree = (*c).b
+    if ast.e_c(b, e) == 0 { return NONE }
+    let t: u32 = strip_ptr(b, ty_of(c, ast.child_at(b, ast.e_b(b, e))))
+    if t == ast.NOTHING || ast.t_kind(b, t) != ast.T_NAME { return NONE }
+    return fn_index(c, joined((*c).it, ast.t_a(b, t), ast.e_a(b, e), 7))
+}
+
+// Is `name` a generic function of the program?
+fn is_generic_fn(hk: *mut Hk, name: u32) -> bool {
+    if (*hk).gp == 0 { return false }
+    let f: fn(u64, u32, u32, u64) -> u32 = (*hk).hook
+    return f((*hk).gp, name, NAME_MODE, 0) == 1
+}
+
+// r1746: the generic method or the lambda arguments of a generic call.
+fn solve_generic(c: *mut Cx, e: u32, want: u32) -> bool {
+    let hk: *mut Hk = (*c).hk
+    if (*hk).gp == 0 { return false }
+    let f: fn(u64, u64, u32, u32) -> u32 = (*hk).solve
+    return f((*hk).gp, c as u64, e, want) != 0
+}
+
+// The first evident type wins; `*sd`/`*wk` keep what they have.
+fn merge_ty(sd: *mut u32, wk: *mut u32, s: u32, w: u32) {
+    if *sd == ast.NOTHING { *sd = s }
+    if *wk == ast.NOTHING { *wk = w }
+}
+
+fn is_unknown(s: u32, w: u32) -> bool { return s == ast.NOTHING && w == ast.NOTHING }
+
+// Has a default of a literal to wait for the types that are still unknown?
+fn waits(hk: *mut Hk) -> bool {
+    if (*(*hk).round).last { return false }
+    (*(*hk).round).waiting = (*(*hk).round).waiting + 1
+    return true
+}
+
+fn use_coll_hook(hk: *mut Hk, node: u32, mode: u32, extra: u64) -> u32 {
+    if (*hk).gp == 0 {
+        return NONE
+    }
+    let f: fn(u64, u32, u32, u64) -> u32 = (*hk).hook
+    return f((*hk).gp, node, mode, extra)
+}
+
+fn use_hook(hk: *mut Hk, b: *mut ast.Tree, node: u32, pt: u32) -> u32 {
+    if (*hk).gp == 0 || node == ast.NOTHING || pt == ast.NOTHING {
+        return 0
+    }
+    if ast.e_kind(b, node) != ast.E_ID || ast.t_kind(b, pt) != ast.T_FN {
+        return 0
+    }
+    let f: fn(u64, u32, u32, u64) -> u32 = (*hk).hook
+    return f((*hk).gp, node, pt, 0)
+}
+
+// r742b: `atys` = the evident type node of every argument (NOTHING = unknown).
+fn use_call_hook(hk: *mut Hk, node: u32, atys: *mut Vec[u32]) -> u32 {
+    if (*hk).gp == 0 {
+        return 0
+    }
+    let f: fn(u64, u32, u32, u64) -> u32 = (*hk).hook
+    return f((*hk).gp, node, CALL_MODE, atys as u64)
+}
+
+// Is `nm` declared as a parameter, `let`, `var` or loop variable anywhere? Then a bare
+// use of the name might be that variable and is left alone (flat tree, no scopes).
+fn declared_anywhere(b: *mut ast.Tree, nm: u32) -> bool {
+    let np: usize = vec_len[u32](&(*b).pa_name)
+    var i: usize = 0
+    while i < np {
+        if vec_at[u32](&(*b).pa_name, i) == nm {
+            return true
+        }
+        i = i + 1
+    }
+    let ns: usize = vec_len[u32](&(*b).s_kind)
+    var s: usize = 0
+    while s < ns {
+        let k: u32 = ast.s_kind(b, s as u32)
+        if (k == ast.S_LET || k == ast.S_VAR || k == ast.S_FOR) && ast.s_a(b, s as u32) == nm {
+            return true
+        }
+        s = s + 1
+    }
+    return false
+}
+
+// r742b: is `nm` declared anywhere as a variable that could be a function value (declared
+// `fn(..)` type, or no declared type at all)? A bare use of a generic function name is then
+// left alone. Variables of other types (`count: i32`) do not hide the generic function.
+fn declared_fn_var(b: *mut ast.Tree, nm: u32) -> bool {
+    let np: usize = vec_len[u32](&(*b).pa_name)
+    var i: usize = 0
+    while i < np {
+        if vec_at[u32](&(*b).pa_name, i) == nm {
+            let t: u32 = ast.param_ty(b, i as u32)
+            if t == ast.NOTHING || ast.t_kind(b, t) == ast.T_FN {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    let ns: usize = vec_len[u32](&(*b).s_kind)
+    var s: usize = 0
+    while s < ns {
+        let k: u32 = ast.s_kind(b, s as u32)
+        if (k == ast.S_LET || k == ast.S_VAR || k == ast.S_FOR) && ast.s_a(b, s as u32) == nm {
+            let t: u32 = ast.s_b(b, s as u32)
+            if k == ast.S_FOR || t == ast.NOTHING || ast.t_kind(b, t) == ast.T_FN {
+                return true
+            }
+        }
+        s = s + 1
+    }
+    return false
+}
+
+const LAM_OPEN: u64 = 1152921504606846976
+
+const LAM_BLK: u64 = 2305843009213693952
+
+const LAM_EXPR: u64 = 4611686018427387904
+
+fn is_open(b: *mut ast.Tree, e: u32) -> bool {
+    if ast.e_kind(b, e) != ast.E_LAMBDA {
+        return false
+    }
+    return (ast.e_number(b, e) & LAM_OPEN) != 0
+}
+
+// The lambda behind `e`, looking through one `try`: NONE if `e` is none.
+fn lambda_of(b: *mut ast.Tree, it: *mut intern.Interner, e: u32) -> u32 {
+    if ast.e_kind(b, e) == ast.E_LAMBDA {
+        return e
+    }
+    if ast.e_kind(b, e) == ast.E_CALL && ast.e_number(b, e) == 0
+    && err.error_is_tryname(it, ast.e_a(b, e)) && ast.e_c(b, e) == 1 {
+        let inner: u32 = ast.child_at(b, ast.e_b(b, e))
+        if ast.e_kind(b, inner) == ast.E_LAMBDA {
+            return inner
+        }
+    }
+    return NONE
+}
+
+// r732 -- structural equality of two type nodes (twin of `ty_key` in lambda.rs).
+fn ty_same(b: *mut ast.Tree, x: u32, y: u32) -> bool {
+    if x == ast.NOTHING || y == ast.NOTHING {
+        return x == y
+    }
+    if x == y {
+        return true
+    }
+    let k: u32 = ast.t_kind(b, x)
+    if k != ast.t_kind(b, y) {
+        return false
+    }
+    if k == ast.T_NAME {
+        return ast.t_a(b, x) == ast.t_a(b, y)
+    }
+    if k == ast.T_PTR || k == ast.T_ARR {
+        return ast.t_b(b, x) == ast.t_b(b, y) && ty_same(b, ast.t_a(b, x), ast.t_a(b, y))
+    }
+    // T_FN / T_TUP: result type + element types
+    if !ty_same(b, ast.t_a(b, x), ast.t_a(b, y)) {
+        return false
+    }
+    let xb: u64 = ast.t_b(b, x)
+    let yb: u64 = ast.t_b(b, y)
+    let xc: u32 = (xb & 4294967295) as u32
+    if xc != ((yb & 4294967295) as u32) {
+        return false
+    }
+    let xo: u32 = (xb >> 32) as u32
+    let yo: u32 = (yb >> 32) as u32
+    var i: u32 = 0
+    while i < xc {
+        if !ty_same(b, ast.child_at(b, xo + i), ast.child_at(b, yo + i)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// r739: `-> AllocError!fn(..)` -- the expected type of `return gc |x| ..` is the error
+// union placeholder `__eu#<n>`; the lambda wants its payload (twin of the
+// `pending_inner` step in lambda.rs::resolve). `ef` may be 0 (no error registry).
+fn unwrap_eu(b: *mut ast.Tree, it: *mut intern.Interner, ef: *mut err.Error, pt: u32) -> u32 {
+    if pt == ast.NOTHING || ef as u64 == 0 || ast.t_kind(b, pt) != ast.T_NAME {
+        return pt
+    }
+    let ph: i64 = err.error_placeholder(it, ast.t_a(b, pt))
+    if ph < 0 || (ph as usize) >= vec_len[u32](&(*ef).p_te) {
+        return pt
+    }
+    return vec_at[u32](&(*ef).p_te, ph as usize)
+}
+
+// Fill in lambda `lam` from the expected type node `pt`. Returns the number
+// of errors (0 or 1).
+fn resolve(b: *mut ast.Tree, fmap: *mut Vec[u32], lam: u32, pt: u32) -> u32 {
+    if pt == ast.NOTHING || ast.t_kind(b, pt) != ast.T_FN {
+        return 0
+    }
+    let name: u32 = ast.e_a(b, lam)
+    if (name as usize) >= vec_len[u32](fmap) {
+        return 0
+    }
+    let fi: u32 = vec_at[u32](fmap, name as usize)
+    if fi == NONE {
+        return 0
+    }
+    let tb: u64 = ast.t_b(b, pt)
+    let coff: u32 = (tb >> 32) as u32
+    let ccnt: u32 = (tb & 4294967295) as u32
+    let nump: u32 = ast.fn_plen(b, fi as usize) - 1
+    var num: u64 = ast.e_number(b, lam)
+    if nump != ccnt {
+        // wrong number of parameters: leave the mark, `run` counts it
+        return 0
+    }
+    let poff: u32 = ast.fn_poff(b, fi as usize)
+    var i: u32 = 0
+    while i < nump {
+        if ast.param_ty(b, poff + i) == ast.NOTHING {
+            ast.param_ty_set(b, poff + i, ast.child_at(b, coff + i))
+        }
+        i = i + 1
+    }
+    if (num & (LAM_BLK | LAM_EXPR)) != 0 {
+        set_result(b, lam, fi, ast.t_a(b, pt))
+        return 0
+    }
+    num = num & ((LAM_OPEN | LAM_BLK | LAM_EXPR) ^ 18446744073709551615)
+    ast.e_number_set(b, lam, num)
+    return 0
+}
+
+fn set_result(b: *mut ast.Tree, lam: u32, fi: u32, rt_node: u32) {
+    var num: u64 = ast.e_number(b, lam)
+    ast.fn_ret_set(b, fi as usize, rt_node)
+    if (num & LAM_EXPR) != 0 && rt_node != ast.NOTHING {
+        let blk: u32 = ast.fn_body(b, fi as usize)
+        if ast.b_len(b, blk) > 0 {
+            let last: u32 = ast.slist_at(b, ast.b_off(b, blk) + ast.b_len(b, blk) - 1)
+            if ast.s_kind(b, last) == ast.S_EXPR {
+                ast.s_kind_set(b, last, ast.S_RET)
+            }
+        }
+    }
+    num = num & 1
+    if rt_node != ast.NOTHING {
+        num = num | ((rt_node as u64 + 1) << 1)
+    }
+    ast.e_number_set(b, lam, num)
+}
+
+// Declared type node of field `fname` of struct `sname` (NOTHING if unknown).
+fn field_type(b: *mut ast.Tree, sname: u32, fname: u32) -> u32 {
+    let n: usize = ast.structure_count(b)
+    var i: usize = 0
+    while i < n {
+        if ast.structure_name(b, i) == sname {
+            let off: u32 = ast.structure_foff(b, i)
+            let len: u32 = ast.structure_flen(b, i)
+            var k: u32 = 0
+            while k < len {
+                if ast.field_name(b, off + k) == fname {
+                    return ast.field_ty(b, off + k)
+                }
+                k = k + 1
+            }
+            return ast.NOTHING
+        }
+        i = i + 1
+    }
+    return ast.NOTHING
+}
+
+// ---------------------------------------------------------------- r740
+// `s.f = |x| ..` / `v[i] = gc |x| ..` / `f = |x| ..` -- the expected type is the
+// DECLARED type of the assignment target (twin of lambda.rs `expr_ty` + the
+// `Stmt::Assign` arm). The type of a target is derived without a type check from
+// what is evident: parameters, `let x: T`, `let x = S{..}` / `let x = f(..)`,
+// fields, `*p`, `a[i]` (array element / `Vec[T]` element via the struct's elem).
+
+fn env_find(names: *mut Vec[u32], tys: *mut Vec[u32], name: u32) -> u32 {
+    var i: usize = vec_len[u32](names)
+    while i > 0 {
+        i = i - 1
+        if vec_at[u32](names, i) == name {
+            return vec_at[u32](tys, i)
+        }
+    }
+    return ast.NOTHING
+}
+
+fn strip_ptr(b: *mut ast.Tree, t: u32) -> u32 {
+    var x: u32 = t
+    while x != ast.NOTHING && ast.t_kind(b, x) == ast.T_PTR {
+        x = ast.t_a(b, x)
+    }
+    return x
+}
+
+fn struct_at(b: *mut ast.Tree, name: u32) -> i64 {
+    let n: usize = ast.structure_count(b)
+    var i: usize = 0
+    while i < n {
+        if ast.structure_name(b, i) == name {
+            return i as i64
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ty_of(c: *mut Cx, e: u32) -> u32 {
+    let b: *mut ast.Tree = (*c).b
+    let it: *mut intern.Interner = (*c).it
+    let ef: *mut err.Error = (*c).ef
+    let fmap: *mut Vec[u32] = (*c).fmap
+    let names: *mut Vec[u32] = (*c).names
+    let tys: *mut Vec[u32] = (*c).tys
+    if e == ast.NOTHING {
+        return ast.NOTHING
+    }
+    let k: u32 = ast.e_kind(b, e)
+    if k == ast.E_ID {
+        let t0: u32 = env_find(names, tys, ast.e_a(b, e))
+        if t0 != ast.NOTHING || declared_anywhere(b, ast.e_a(b, e)) {
+            return t0
+        }
+        // r742b: a module static / const
+        let nm0: u32 = ast.e_a(b, e)
+        var gi: usize = 0
+        while gi < ast.static_count(b) {
+            if ast.static_name(b, gi) == nm0 {
+                return ast.static_ty(b, gi)
+            }
+            gi = gi + 1
+        }
+        gi = 0
+        while gi < ast.const_count(b) {
+            if ast.const_name(b, gi) == nm0 {
+                return ast.const_ty(b, gi)
+            }
+            gi = gi + 1
+        }
+        return ast.NOTHING
+    }
+    if k == ast.E_AS {
+        return ast.e_b(b, e)
+    }
+    if k == ast.E_UN && ast.e_a(b, e) == 2 {
+        let inner: u32 = ty_of(c, ast.e_b(b, e))
+        if inner == ast.NOTHING {
+            return ast.NOTHING
+        }
+        return ast.ty_new(b, ast.T_PTR, inner, 1)
+    }
+    if k == ast.E_SLIT {
+        return ast.ty_new(b, ast.T_NAME, ast.e_a(b, e), 0)
+    }
+    if k == ast.E_CALL && ast.e_number(b, e) == 0 && ast.e_c(b, e) > 0 {
+        let cn: u32 = ast.e_a(b, e)
+        if is_method(it, cn) {
+            let mf: u32 = method_target(c, e)
+            if mf != NONE {
+                return ast.fn_ret(b, mf as usize)
+            }
+            return ast.NOTHING
+        }
+        if ast.e_c(b, e) == 1 && err.error_is_tryname(it, cn) {
+            // `try f()` -- the payload of the error union
+            let at: u32 = ty_of(c, ast.child_at(b, ast.e_b(b, e)))
+            let pl: u32 = unwrap_eu(b, it, ef, at)
+            if pl != at {
+                return pl
+            }
+            return ast.NOTHING
+        }
+    }
+    if k == ast.E_CALL && ast.e_number(b, e) == 0 {
+        let nm: u32 = ast.e_a(b, e)
+        if (nm as usize) < vec_len[u32](fmap) {
+            let fi: u32 = vec_at[u32](fmap, nm as usize)
+            if fi != NONE {
+                return ast.fn_ret(b, fi as usize)
+            }
+        }
+        return ast.NOTHING
+    }
+    if k == ast.E_UN && ast.e_a(b, e) == 3 {
+        let t: u32 = ty_of(c, ast.e_b(b, e))
+        if t != ast.NOTHING && ast.t_kind(b, t) == ast.T_PTR {
+            return ast.t_a(b, t)
+        }
+        return ast.NOTHING
+    }
+    if k == ast.E_FIELD {
+        let t: u32 = strip_ptr(b, ty_of(c, ast.e_a(b, e)))
+        if t != ast.NOTHING && ast.t_kind(b, t) == ast.T_NAME {
+            return field_type(b, ast.t_a(b, t), ast.e_b(b, e))
+        }
+        return ast.NOTHING
+    }
+    if k == ast.E_IDX {
+        let t: u32 = strip_ptr(b, ty_of(c, ast.e_a(b, e)))
+        if t == ast.NOTHING {
+            return ast.NOTHING
+        }
+        if ast.t_kind(b, t) == ast.T_ARR {
+            return ast.t_a(b, t)
+        }
+        if ast.t_kind(b, t) == ast.T_NAME {
+            let si: i64 = struct_at(b, ast.t_a(b, t))
+            if si >= 0 {
+                return ast.structure_elem(b, si as usize)
+            }
+        }
+        return ast.NOTHING
+    }
+    return ast.NOTHING
+}
+
+// ---------------------------------------------------------------- r751
+// Untyped comprehension `let x = [e for ..]` (twin of lambda.rs `val_ty` / `coll_push`): the parser
+// stores a hidden variable of the marker type `__infer_coll` and pushes through `__coll_add_*`;
+// the element type is derived here from what is evident, the instances are named by mono.fi.
+
+// 0 = i32, 1 = f64, 2 = f32, 3 = bool, 4 = str
+fn named_ty(b: *mut ast.Tree, it: *mut intern.Interner, which: u32) -> u32 {
+    if which == 0 {
+        var w0: [u8; 3] = "i32"
+        return ast.ty_new(b, ast.T_NAME, intern.intern_number(it, (&w0[0]) as u64, 3) as u32, 0)
+    }
+    if which == 1 {
+        var w1: [u8; 3] = "f64"
+        return ast.ty_new(b, ast.T_NAME, intern.intern_number(it, (&w1[0]) as u64, 3) as u32, 0)
+    }
+    if which == 2 {
+        var w2: [u8; 3] = "f32"
+        return ast.ty_new(b, ast.T_NAME, intern.intern_number(it, (&w2[0]) as u64, 3) as u32, 0)
+    }
+    if which == 3 {
+        var w3: [u8; 4] = "bool"
+        return ast.ty_new(b, ast.T_NAME, intern.intern_number(it, (&w3[0]) as u64, 4) as u32, 0)
+    }
+    var w4: [u8; 3] = "str"
+    return ast.ty_new(b, ast.T_NAME, intern.intern_number(it, (&w4[0]) as u64, 3) as u32, 0)
+}
+
+// The type of an element expression as far as it is evident: `*sd` = a strong type, `*wk` = the
+// default of a literal (`1` -> i32); a strong type of one operand wins over the default of the other.
+// NOTHING = unknown.
+fn val_ty(c: *mut Cx, e: u32, sd: *mut u32, wk: *mut u32) {
+    let b: *mut ast.Tree = (*c).b
+    let it: *mut intern.Interner = (*c).it
+    *sd = ast.NOTHING
+    *wk = ast.NOTHING
+    if e == ast.NOTHING {
+        return
+    }
+    let k: u32 = ast.e_kind(b, e)
+    if k == ast.E_INT {
+        *wk = named_ty(b, it, 0)
+        return
+    }
+    if k == ast.E_FLOAT {
+        *wk = named_ty(b, it, 1)
+        return
+    }
+    if k == ast.E_FLOAT32 {
+        *sd = named_ty(b, it, 2)
+        return
+    }
+    if k == ast.E_BOOL {
+        *sd = named_ty(b, it, 3)
+        return
+    }
+    if k == ast.E_TEXT {
+        if ast.e_b(b, e) == 0 {
+            *sd = named_ty(b, it, 4)
+        }
+        return
+    }
+    if k == ast.E_AS {
+        *sd = ast.e_b(b, e)
+        return
+    }
+    if k == ast.E_UN {
+        let op: u32 = ast.e_a(b, e)
+        if op == 0 || op == 4 {
+            val_ty(c, ast.e_b(b, e), sd, wk)
+            return
+        }
+        if op == 1 {
+            *sd = named_ty(b, it, 3)
+            return
+        }
+        *sd = ty_of(c, e)
+        return
+    }
+    if k == ast.E_BIN {
+        let op: u32 = ast.e_a(b, e)
+        if op >= 10 && op <= 17 {
+            *sd = named_ty(b, it, 3)
+            return
+        }
+        if op == 8 || op == 9 {
+            val_ty(c, ast.e_b(b, e), sd, wk)
+            return
+        }
+    }
+    if k == ast.E_BIN || k == ast.E_IFEX {
+        val_ty(c, ast.e_b(b, e), sd, wk)
+        val_ty_into(c, ast.e_c(b, e), sd, wk)
+        return
+    }
+    if k == ast.E_CALL && match_ty(c, e, sd, wk) {
+        return
+    }
+    *sd = ty_of(c, e)
+    if k == ast.E_CALL && is_fmt(c, *sd) { *sd = named_ty(b, it, 4) }
+}
+
+// `f".."` is a chain of builder calls (`io.Fmt`) up to the type check; its value is a `str`.
+fn is_fmt(c: *mut Cx, t: u32) -> bool {
+    if t == ast.NOTHING || ast.t_kind((*c).b, t) != ast.T_NAME { return false }
+    let name: u32 = ast.t_a((*c).b, t)
+    let n: usize = intern.intern_length((*c).it, name)
+    var w: [u8; 5] = "__Fmt"
+    return n > 5 && rt.mem_eq(intern.intern_ptr((*c).it, name) +% (n - 5) as u64, (&w[0]) as u64, 5)
+}
+
+// `*sd` / `*wk` = the type of one operand; the operand `e` joins.
+fn val_ty_into(c: *mut Cx, e: u32, sd: *mut u32, wk: *mut u32) {
+    var s: u32 = ast.NOTHING
+    var w: u32 = ast.NOTHING
+    val_ty(c, e, &s, &w)
+    let vague: bool = is_unknown(*sd, *wk) != is_unknown(s, w)
+    merge_ty(sd, wk, s, w)
+    if vague && *sd == ast.NOTHING && waits((*c).hk) { *wk = ast.NOTHING }
+}
+
+// `match x { .. }` as a value: the value of an arm is the last statement of its block.
+fn match_ty(c: *mut Cx, e: u32, sd: *mut u32, wk: *mut u32) -> bool {
+    let b: *mut ast.Tree = (*c).b
+    let m: *mut pattern.Pat = (*(*c).hk).pat as *mut pattern.Pat
+    if m as u64 == 0 || !pattern.pat_is_matchname((*c).it, ast.e_a(b, e)) {
+        return false
+    }
+    let mi: u32 = pattern.pat_match_number((*c).it, ast.e_a(b, e))
+    var first: bool = true
+    for k in 0 as u32..pattern.pat_m_alen(m, mi) {
+        let blk: u32 = pattern.pat_a_block(m, pattern.pat_m_aoff(m, mi) + k)
+        let n: u32 = ast.b_len(b, blk)
+        if n == 0 { continue }
+        let last: u32 = ast.slist_at(b, ast.b_off(b, blk) + n - 1)
+        if ast.s_kind(b, last) != ast.S_EXPR { continue }
+        if first { val_ty(c, ast.s_a(b, last), sd, wk) } else { val_ty_into(c, ast.s_a(b, last), sd, wk) }
+        first = false
+    }
+    return true
+}
