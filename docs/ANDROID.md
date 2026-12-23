@@ -341,7 +341,7 @@ focus; nothing is built before.
   the wheel, the caret and key scrolling stop a run-out). Mouse and keys on `lay.scroll_h` (r974): the plain wheel over a horizontal-only
   area scrolls sideways (or the vertical ancestor, if there is one), shift + wheel, the sideways wheel, Left / Right, Home / End / Page keys
   and the scroll bar. `tools/android/swipe_check.sh` runs `swipe_app.fi` and `adb shell input swipe` on both areas and the text
-  area (offsets logged as `swipe v= h= t= ov= oh= to=`). Programs without `mobile.sync` must call `lay.scroll_sync` every frame.
+  area (offsets logged as `swipe v= h= t= ov= oh= to=`).
 * **Not done:** a real phone (the emulator's AOSP keyboard is what was run),
   more than one line of text, the full-screen extract UI (the flags ask the
   keyboard not to use it).
