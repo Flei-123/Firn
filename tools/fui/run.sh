@@ -523,6 +523,8 @@ build covruns
 "$W/covruns"
 build roundcache
 "$W/roundcache"
+build softshadow
+"$W/softshadow"
 
 echo
 echo "== 18j2. fUi PERFORMANCE: PARTIAL REPAINT = SAME PIXELS, AND THE GATE =="

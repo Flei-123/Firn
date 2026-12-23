@@ -55,6 +55,5 @@ just enough for 4.5, and the web's own pairs *white on accent button* and *accen
 
 ## Known limits
 
-- `effect.rrect_shadow` paints only the lower half of the shadow (by design): with the web's `lg` (blur 48) a hard edge shows beside the card (see the golden).
 - Per-corner radii (bubble tail 6) are not part of the style: `R_BUBBLE_TAIL` is a constant for `markdownview.mdv_set_bubble`.
 - One window per process (module state).

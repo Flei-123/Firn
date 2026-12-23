@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/softshadow_main.fi -- softshadow.rrect_shadow reuses profiles and
+// runs; every octet has to equal the per-pixel formula over the WHOLE canvas
+// (so a shadow that stops short, above the card too, turns this red).
+//
+//     softshadow      exit 0 = pass
+import std.rt
+import paint.canvas
+import fui.painter
+import fui.effect
+import fui.softshadow
+
+const CW: usize = 240
+const CH: usize = 180
+const CASES: u64 = 1200
+
+static mut SEED: u64 = 987654321
+
+struct Case {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+    lift: f64,
+    blur: f64,
+    col: u32,
+}
+
+fn next(n: u64) -> u64 {
+    SEED = SEED *% 6364136223846793005 +% 1442695040888963407
+    return (SEED >> 33) % n
+}
+
+// A number in [lo, hi), in quarters plus a little noise.
+fn pick(lo: i64, hi: i64) -> f64 {
+    return ((lo * 4 + next(((hi - lo) * 4) as u64) as i64) as f64) / 4.0 + (next(7) as f64) * 0.013
+}
+
+fn some_case() -> Case {
+    var w: f64 = pick(1, 80)
+    if next(3) == 0 { w = pick(80, 300) }
+    var h: f64 = pick(1, 80)
+    if next(3) == 0 { h = pick(80, 220) }
+    var blur: f64 = pick(1, 20)
+    if next(3) == 0 { blur = pick(20, 60) }
+    return Case { x: pick(0 - 40, 140), y: pick(0 - 40, 120), w: w, h: h, r: pick(0, 40),
+        lift: pick(0 - 6, 24), blur: blur, col: ((next(256) << 24) | next(16777216)) as u32 }
+}
+
+// The signed distance with an octagon for the circle: the shadow's spec.
+fn distance(px: f64, py: f64, cx: f64, cy: f64, hx: f64, hy: f64, r: f64) -> f64 {
+    var qx: f64 = px - cx
+    if qx < 0.0 { qx = 0.0 - qx }
+    qx = qx - hx
+    var qy: f64 = py - cy
+    if qy < 0.0 { qy = 0.0 - qy }
+    qy = qy - hy
+    var big: f64 = 0.0
+    var small: f64 = 0.0
+    if qx > 0.0 { big = qx }
+    if qy > 0.0 { small = qy }
+    if small > big {
+        let t: f64 = big
+        big = small
+        small = t
+    }
+    var inside: f64 = qx
+    if qy > inside { inside = qy }
+    if inside > 0.0 { inside = 0.0 }
+    return big + 0.414 * small + inside - r
+}
+
+// The formula on every pixel inside the clip [clip, clip + size).
+fn reference(px: u64, k: Case, clip: *mut i64) {
+    unsafe {
+        var r: f64 = k.r
+        var m: f64 = k.w
+        if k.h < m { m = k.h }
+        if r > m / 2.0 { r = m / 2.0 }
+        let cx: f64 = k.x + k.w / 2.0
+        let hx: f64 = k.w / 2.0 - r
+        let hy: f64 = k.h / 2.0 - r
+        let ca: f64 = ((k.col >> 24) & 255 as u32) as f64
+        var yy: i64 = *clip
+        while yy < *((clip as u64 + 8) as *mut i64) {
+            var xx: i64 = 0
+            while xx < CW as i64 {
+                let fx: f64 = (xx as f64) + 0.5
+                let fy: f64 = (yy as f64) + 0.5
+                if distance(fx, fy, cx, k.y + k.h / 2.0, hx, hy, r) >= 0.0 - 1.0 {
+                    let d: f64 = distance(fx, fy, cx, k.y + k.lift + k.h / 2.0, hx, hy, r)
+                    var t: f64 = (d + k.blur * 0.5) / (k.blur * 1.5)
+                    if t < 0.0 { t = 0.0 }
+                    if t < 1.0 {
+                        let cov: f64 = 1.0 - t * t * (3.0 - 2.0 * t)
+                        effect.over_alpha(px + ((yy * CW as i64 + xx) * 4) as u64, k.col,
+                            (ca * cov + 0.5) as i64)
+                    }
+                }
+                xx = xx + 1
+            }
+            yy = yy + 1
+        }
+    }
+}
+
+// Horizontal stripes, so that runs meet a ground that changes.
+fn ground(px: u64) {
+    var p: usize = 0
+    while p < CW * CH {
+        *((px + (p * 4) as u64) as *mut u32) = (4278190080 + ((p / 37) as u64) * 66051 % 16777216) as u32
+        p = p + 1
+    }
+}
+
+#[allow_escape]
+fn main(start: u64) -> i32 {
+    var cv: canvas.Canvas = canvas.canvas_new()
+    var want: canvas.Canvas = canvas.canvas_new()
+    var z: painter.Painter = painter.painter_new()
+    if !canvas.canvas_init(&cv, CW, CH) || !canvas.canvas_init(&want, CW, CH) ||
+    !painter.painter_init(&z, &cv, CW, CH) {
+        return 3
+    }
+    let got: u64 = canvas.canvas_pixels(&cv) as u64
+    let expect: u64 = canvas.canvas_pixels(&want) as u64
+    var bad: u64 = 0
+    var i: u64 = 0
+    while i < CASES {
+        let k: Case = some_case()
+        ground(got)
+        ground(expect)
+        var clip: [i64; 2] = [0, CH as i64]
+        var pushed: bool = false
+        if next(4) == 0 {
+            clip[0] = next(80) as i64
+            clip[1] = clip[0] + 1 + next(100) as i64
+            pushed = canvas.clip_push_rect(&cv, 0.0, clip[0] as f64, CW as f64, clip[1] as f64)
+        }
+        softshadow.rrect_shadow(&z, k.x, k.y, k.w, k.h, k.r, k.lift, k.blur, k.col)
+        if pushed {
+            canvas.clip_pop(&cv)
+        }
+        reference(expect, k, &clip[0])
+        if !rt.mem_eq(got, expect, CW * CH * 4) {
+            bad = bad + 1
+        }
+        i = i + 1
+    }
+    var b: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&b, "softshadow: differing cases ".p as u64, 28)
+    rt.buf_push_dec_i64(&b, bad as i64)
+    rt.buf_push(&b, 10 as u8)
+    rt.write_everything(1, rt.buf_ptr(&b), rt.buf_len(&b))
+    if bad != 0 {
+        return 1
+    }
+    return 0
+}
