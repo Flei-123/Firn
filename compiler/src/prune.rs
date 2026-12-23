@@ -1,29 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
-//! **FIR level dead function pruning** (`--prune-fir`, env `FIRN_PRUNE_FIR=1`).
+//! **Dead code pruning on FIR**: only what the program can reach is compiled.
 //!
-//! The x86 backend already drops unreachable functions from the finished
-//! assembly (`codegen_x86::prune_unreachable`), but only AFTER the optimizer
-//! and the code generator have worked on every function of every imported
-//! module. A `hello` script pulls in ~740 functions (collector, runtime,
-//! std) and uses 4: optimizer + codegen are ~60 % of the cold compile time.
+//! A `hello` pulls in ~840 functions (collector, runtime, std) and reaches 9.
+//! The pass runs twice for every hosted executable:
 //!
-//! This pass runs right after lowering and removes every function that no
-//! root can reach. Roots: `main`, the collector init, exported functions,
-//! the panic handler, the targets of all method tables, and every function
-//! named by an inline asm template of a kept function. Edges: `call`,
-//! `fnref`, asm templates.
+//! * lowering starts at the roots and follows references (`lower_reach`), so
+//!   the optimizer never sees the rest of the imported modules;
+//! * [`before_codegen`] runs once more after the optimizer, when inlining and
+//!   the ownership pass have made more functions unreachable. Codegen creates
+//!   the panic table, so the table holds messages of live functions only; the
+//!   statics nobody addresses any more are dropped in the same step.
 //!
-//! It is opt-in and conservative: tables that the compiler writes outside
-//! the function bodies (collector type table, panic tables, ...) are not
-//! visible here. If one of them names a pruned function the link fails and
-//! the caller (`tools/script_port/firn-run`) rebuilds without the pass.
-//! Only for hosted x86-64 Linux executables.
+//! Roots: `main`, interrupt handlers, exports, the names the start code calls
+//! and the targets of all method tables. Edges: `call`, `fnref`, the thread
+//! entry of a spawn and the labels an inline asm template names.
+//!
+//! A reference this pass cannot see is an undefined symbol at link time, never
+//! a silent difference. `FIRN_KEEP_ALL=1` switches it off (`tools/prune_compare.sh`).
 
 use crate::fir::{Func, Module, Op};
 use crate::fx::{HashMap, HashSet};
 
-pub fn enabled() -> bool {
-    std::env::var("FIRN_PRUNE_FIR").map(|v| v == "1").unwrap_or(false)
+fn keep_all() -> bool {
+    std::env::var("FIRN_KEEP_ALL").map(|v| v == "1").unwrap_or(false)
 }
 
 /// Identifiers of an assembler text (a template names `_F0.symbol` labels).
@@ -47,7 +46,7 @@ pub(crate) fn idents(text: &str, mut each: impl FnMut(&str)) {
 /// The functions that `f` can reach directly: `call`, `fnref`, the thread
 /// entry of a spawn and the labels an inline asm template names.
 pub fn direct_refs(
-    f: &crate::fir::Func,
+    f: &Func,
     by_name: &dyn Fn(&str) -> Option<usize>,
     by_label: &dyn Fn(&str) -> Option<usize>,
     out: &mut Vec<usize>,
@@ -77,109 +76,135 @@ pub fn direct_refs(
     }
 }
 
-/// Names the pruning (and the lazy lowering) start from, besides `main`,
-/// the interrupt handlers and the exports: collector init, panic handler,
-/// targets of all method tables.
+/// Names every stage starts from, besides `main`, the interrupt handlers and
+/// the exports: what the start code and the backends call by name, the panic
+/// handler and the targets of all method tables.
 pub fn root_names() -> Vec<String> {
     let mut named: Vec<String> = vec![crate::gc::FN_INIT.to_string()];
+    if crate::target::windows() {
+        named.extend([crate::win_seam::INIT_FN, crate::win_seam::ARGV_FN, crate::win_seam::SYSCALL_FN].map(String::from));
+    }
     if let Some(h) = crate::panic_rt::handler() {
         named.push(h);
     }
     named.extend(crate::iface::table_targets());
-    named.extend(crate::own::fir::root_names());
     named
 }
 
-/// Is the pruning allowed for this compilation? (hosted x86-64 Linux exe or wasm32-browser)
-pub fn applicable(only_object: bool, exe: bool) -> bool {
-    let hosted_x86 = matches!(crate::target::active(), crate::target::Target::X86_64)
-        && !crate::target::windows()
-        && !crate::target::shared();
-    let wasm = crate::target::active() == crate::target::Target::Wasm32Browser;
-    enabled()
-        && (hosted_x86 || wasm)
-        && !crate::prof::is_kernel()
-        && !only_object
-        && exe
+/// Is `name` a root of its own (`main` and the exports)?
+pub fn is_entry(name: &str) -> bool {
+    name == "main" || crate::extfn::export_link_name(name).is_some()
 }
 
-/// Which functions do `main`, the interrupt handlers, the exports and `named` reach?
-fn reached(m: &Module, named: &[String]) -> Vec<bool> {
-    let n = m.funcs.len();
-    let mut by_name: HashMap<&str, usize> = HashMap::with_capacity_and_hasher(n, Default::default());
-    let mut by_label: HashMap<String, usize> = HashMap::with_capacity_and_hasher(n, Default::default());
-    for (i, f) in m.funcs.iter().enumerate() {
-        by_name.insert(f.name.as_str(), i);
-        by_label.insert(crate::codegen_x86::label(&f.name), i);
-    }
-    let mut keep = vec![false; n];
-    let mut stack: Vec<usize> = Vec::new();
-    let mark = |i: usize, keep: &mut Vec<bool>, stack: &mut Vec<usize>| {
-        if !keep[i] {
-            keep[i] = true;
-            stack.push(i);
-        }
-    };
-    for (i, f) in m.funcs.iter().enumerate() {
-        if f.name == "main" || f.interrupt || crate::extfn::export_link_name(&f.name).is_some() {
-            mark(i, &mut keep, &mut stack);
+/// Is the pruning allowed for this compilation? Hosted programs only: the
+/// entry points of a kernel and of an object file are named by linker scripts
+/// and foreign code the compiler never sees.
+pub fn applicable(only_object: bool, program: bool) -> bool {
+    program && !only_object && !crate::prof::is_kernel() && !crate::target::active().is_freestanding() && !keep_all()
+}
+
+struct Names<'a> {
+    by_name: HashMap<&'a str, usize>,
+    by_label: HashMap<String, usize>,
+}
+
+impl<'a> Names<'a> {
+    fn new(funcs: &'a [Func]) -> Names<'a> {
+        Names {
+            by_name: funcs.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect(),
+            by_label: funcs.iter().enumerate().map(|(i, f)| (crate::codegen_x86::label(&f.name), i)).collect(),
         }
     }
-    for s in named {
-        if let Some(&i) = by_name.get(s.as_str()) {
-            mark(i, &mut keep, &mut stack);
-        }
+
+    fn refs(&self, f: &Func, out: &mut Vec<usize>) {
+        direct_refs(f, &|n| self.by_name.get(n).copied(), &|n| self.by_label.get(n).copied(), out);
     }
+}
+
+/// `alternatives`: second bodies of functions; codegen picks one of the two
+/// (frame budget of recursive callers), so both keep their callees alive.
+fn reachable(m: &Module, alternatives: &[&HashMap<String, Func>], named: &[String]) -> Vec<bool> {
+    let names = Names::new(&m.funcs);
+    let mut stack: Vec<usize> = m
+        .funcs
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.interrupt || is_entry(&f.name))
+        .map(|(i, _)| i)
+        .collect();
+    stack.extend(named.iter().filter_map(|s| names.by_name.get(s.as_str()).copied()));
+    let mut keep = vec![false; m.funcs.len()];
     while let Some(i) = stack.pop() {
-        let mut refs: Vec<usize> = Vec::new();
-        direct_refs(
-            &m.funcs[i],
-            &|n| by_name.get(n).copied(),
-            &|n| by_label.get(n).copied(),
-            &mut refs,
-        );
-        for j in refs {
-            mark(j, &mut keep, &mut stack);
+        if std::mem::replace(&mut keep[i], true) {
+            continue;
+        }
+        names.refs(&m.funcs[i], &mut stack);
+        for alt in alternatives.iter().filter_map(|a| a.get(&m.funcs[i].name)) {
+            names.refs(alt, &mut stack);
         }
     }
     keep
 }
 
-/// The collector was linked in on the look of the source text alone (`gc::source_needs_gc`).
-/// Is setting it up pointless, because nothing but the set-up touches its state block (every
-/// closure of the program stays in the frame, say)? Asked after the optimizer.
-///
-/// A function record is a root even when only dead code took it: the pruning of the assembly
-/// (`codegen_x86::prune_unreachable`) keeps every function that data outside the bodies names.
-pub fn gc_is_idle(m: &Module) -> bool {
-    let mut named: Vec<String> = crate::panic_rt::handler().into_iter().chain(crate::iface::table_targets()).collect();
-    named.extend(crate::fnval::recorded_functions());
-    let uses_gc = |f: &Func| f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::GcAddr { .. }));
-    !m.funcs.iter().zip(reached(m, &named)).any(|(f, k)| k && uses_gc(f))
+fn touches_collector(m: &Module, alternatives: &[&HashMap<String, Func>], keep: &[bool]) -> bool {
+    let kept = m.funcs.iter().zip(keep).filter(|(_, k)| **k).map(|(f, _)| f);
+    kept.flat_map(|f| std::iter::once(f).chain(alternatives.iter().filter_map(|a| a.get(&f.name))))
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i.op, Op::GcAddr { .. }))
 }
 
-/// Removes the unreachable functions; returns how many were dropped.
-pub fn prune(m: &mut Module) -> usize {
-    let keep = reached(m, &root_names());
-    let dropped = keep.iter().filter(|k| !**k).count();
-    let mut live_refs: HashSet<String> = HashSet::default();
-    let mut idx = 0usize;
-    if dropped > 0 {
-        m.funcs.retain(|_| {
-            let k = keep[idx];
-            idx += 1;
-            k
-        });
+/// Which functions survive? The collector is linked in on the look of the
+/// source text alone (`gc::source_needs_gc`); it is retired when nothing but
+/// its own set-up would touch the state block (every closure stays in the
+/// frame, say). Shared objects set up lazily from outside and keep it.
+fn live_functions(m: &Module, alternatives: &[&HashMap<String, Func>]) -> Vec<bool> {
+    let mut named = root_names();
+    if crate::gc::runtime_active() && !crate::target::shared() {
+        named.retain(|n| n != crate::gc::FN_INIT);
+        let keep = reachable(m, alternatives, &named);
+        if !touches_collector(m, alternatives, &keep) {
+            crate::gc::runtime_retire();
+            return keep;
+        }
+        named.push(crate::gc::FN_INIT.to_string());
     }
-    for f in &m.funcs {
-        for b in &f.blocks {
-            for ins in &b.insts {
-                if let Op::FnRef { name } = &ins.op {
-                    live_refs.insert(name.clone());
-                }
+    reachable(m, alternatives, &named)
+}
+
+fn retain_data(m: &Module, alternatives: &[&HashMap<String, Func>]) {
+    let mut records: HashSet<&str> = HashSet::default();
+    let mut statics: HashSet<&str> = HashSet::default();
+    let mut labels: HashSet<String> = HashSet::default();
+    let bodies = m.funcs.iter().chain(alternatives.iter().flat_map(|a| a.values()));
+    for ins in bodies.flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
+        match &ins.op {
+            Op::FnRef { name } => {
+                records.insert(name);
             }
+            Op::GlobalAddr { name } => {
+                statics.insert(name);
+            }
+            Op::Asm { template, .. } => idents(template, |s| {
+                labels.insert(s.to_string());
+            }),
+            _ => {}
         }
     }
-    crate::fnval::retain_records(|k| live_refs.contains(k));
-    dropped
+    crate::fnval::retain_records(|k| records.contains(k));
+    crate::statics::retain(|k| statics.contains(k) || labels.contains(&crate::statics::label_of(k)));
+}
+
+/// Removes what became unreachable in the optimizer; returns how many
+/// functions were dropped.
+pub fn before_codegen(m: &mut Module) -> usize {
+    let originals = crate::inline::rec_originals_take();
+    let small = crate::inline::rec_small_take();
+    let keep = live_functions(m, &[&originals, &small]);
+    let mut flags = keep.iter();
+    m.funcs.retain(|_| *flags.next().unwrap_or(&true));
+    retain_data(m, &[&originals, &small]);
+    crate::inline::rec_originals_put(originals);
+    crate::inline::rec_small_put(small);
+    keep.iter().filter(|k| !**k).count()
 }

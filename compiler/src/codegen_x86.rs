@@ -354,11 +354,6 @@ pub fn emit(m: &Module) -> Result<String, String> {
     let freestanding = crate::prof::is_kernel();
     // `--shared` without a `fn main`: no `_start` (nothing would call `main`).
     let no_start = crate::target::shared() && !m.funcs.iter().any(|f| f.name == "main");
-    let prunes = !freestanding && !crate::target::windows() && prune_enabled();
-    let idle_gc = prunes && !crate::target::shared() && crate::gc::runtime_active() && crate::prune::gc_is_idle(m);
-    if idle_gc {
-        crate::gc::runtime_set(false);
-    }
     // ROUND WINDOWS: the entry point is a different one. The loader hands
     // over no stack block, `exit` is not a system call, and the standard
     // handles have to be fetched before anything can report an error --
@@ -440,9 +435,8 @@ pub fn emit(m: &Module) -> Result<String, String> {
 
     // ROUND FUI-ALL (OrientOS): ONE SECTION PER FUNCTION, on request.
     //
-    // x86 has no pruning of unreachable functions (the wasm backend has,
-    // codegen_wasm.rs section 2): every function of every imported module
-    // lands in the object. With `FIRN_FUNCTION_SECTIONS=1` each function
+    // Objects and kernels are not pruned (`prune.rs`): every function of every
+    // imported module lands in them. With `FIRN_FUNCTION_SECTIONS=1` each function
     // (and its cold half, which `flush_cold` writes right behind it) goes
     // into `.text.<symbol>`, so `ld --gc-sections` can drop what nothing
     // references -- the linker follows the relocations, so calls, function
@@ -453,9 +447,6 @@ pub fn emit(m: &Module) -> Result<String, String> {
     // unit range (`.Ltext_end - start`) has to lie in one section.
     clk.mark("cg prelude");
     let fsec = !freestanding && function_sections();
-    // Byte range of every function (with its cold half) in `e.out`, for
-    // the pruning below.
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(m.funcs.len());
     // ROUND TK2 (r136): a recursive caller that took embeddings of the
     // size-ordered phase goes out embedded only while its frame stays in the
     // budget (inline.rs, REC_ORIGINALS); otherwise as it was before, or as the
@@ -482,16 +473,13 @@ pub fn emit(m: &Module) -> Result<String, String> {
         clk.mark("cg select bodies");
         let bodies: Vec<&Func> = m.funcs.iter().zip(&chosen).map(|(f, c)| c.as_ref().unwrap_or(f)).collect();
         for out in crate::parcodegen::emit_all(&bodies, fsec, pre)? {
-            let start = e.out.len();
             e.out.push_str(&out.text);
             e.debug_funcs.extend(out.debug_funcs);
-            ranges.push((start, e.out.len()));
         }
     } else {
         let mut pending: crate::fx::HashMap<usize, (Func, Option<Func>)> =
             tasks.into_iter().map(|(i, orig, mid)| (i, (orig, mid))).collect();
         for (i, f) in m.funcs.iter().enumerate() {
-            let start = e.out.len();
             if fsec {
                 e.raw(&format!(".section .text.{},\"ax\",@progbits", label(&f.name)));
             }
@@ -500,7 +488,6 @@ pub fn emit(m: &Module) -> Result<String, String> {
                 None => None,
             };
             emit_func(&mut e, chosen.as_ref().unwrap_or(f))?;
-            ranges.push((start, e.out.len()));
         }
     }
     let (rec_in, rec_small, rec_out) = counts;
@@ -522,7 +509,7 @@ pub fn emit(m: &Module) -> Result<String, String> {
     // only when the program contains a `gc class` at all (gc.rs).
     // Round 49: a program WITHOUT `gc class` that uses threads needs the state
     // block as well — the thread table and the locks sit in it.
-    if !idle_gc && (crate::gc::has_classes() || crate::gc::runtime_active()) {
+    if crate::gc::emits_tables() {
         e.raw(&crate::gc::ty_table_asm());
     }
     // HOOK iface: the method tables (.rodata) — only when the program
@@ -540,8 +527,8 @@ pub fn emit(m: &Module) -> Result<String, String> {
     // one checked arithmetic operation at all. A program built
     // `--opt-level=release-fast`, or one that never reached a checked path
     // in lowering, carries neither one byte of this.
-    if crate::panic_rt::any_registered() {
-        e.raw(&crate::panic_rt::rodata_asm());
+    if crate::panic_table::any_registered() {
+        e.raw(&crate::panic_table::rodata_asm(crate::panic_rt::WORDS));
         // ROUND 94: the shared trampoline is RUNTIME, not program text. It
         // used to inherit the last `.loc` of the function in front of it, so
         // `gdb` attributed the panic formatter to some innocent source line.
@@ -604,38 +591,9 @@ pub fn emit(m: &Module) -> Result<String, String> {
         e.raw(".section .note.GNU-stack,\"\",@progbits");
     }
     clk.mark("cg tail");
-    if prunes {
-        let pruned = prune_unreachable(m, &e.out, &ranges);
-        clk.mark("cg prune");
-        return Ok(pruned);
-    }
     Ok(e.out)
 }
 
-/// ROUND FUI-ALL (OrientOS): drop the functions nothing can reach.
-///
-/// x86 used to put every function of every imported module into the
-/// object -- a program that imports a big library carried all of it
-/// (OrientOS `settings` grew past its file system limit when fUi grew).
-/// The wasm backend has pruned since its first day; this is the same for
-/// x86, done on the finished assembly so that NOTHING can be missed:
-///
-/// * roots are every symbol named OUTSIDE a function body -- `_start`
-///   (which calls `main` and the collector's init), the method tables,
-///   the function records of function values, the collector's type
-///   table, the panic tables, the statics -- plus every exported /
-///   `#[export_c]` function and the panic handler;
-/// * a function is kept when a kept text names its symbol: calls, jumps,
-///   `lea` of a function value, switch tables and inline asm all spell the
-///   symbol, so a reference the pruning cannot see does not exist.
-///
-/// Only for hosted programs (the kernel profile's entry points are named by
-/// linker scripts and assembly files the compiler never sees) and without
-/// variable debug info (its unit range runs across functions). The line
-/// table is no obstacle: every function starts with `forget_loc` (both the
-/// base path and `regalloc::emit_func_ra`) and announces its own position,
-/// so dropping a whole function never leaves the next one on a stale line.
-/// `FIRN_KEEP_ALL=1` switches it off.
 enum Pick {
     Embedded,
     Small(Func, u64, u64),
@@ -676,126 +634,6 @@ fn pick_body(f: &Func, orig: Func, mid: Option<Func>) -> Pick {
         Some(mid) => Pick::Small(mid, fk, fe),
         None => Pick::Original(orig, fk, fe),
     }
-}
-
-pub fn prune_enabled() -> bool {
-    !dwarf::with_variables()
-        && !OBJECT_ONLY.load(std::sync::atomic::Ordering::Relaxed)
-        && std::env::var("FIRN_KEEP_ALL").map(|v| v != "1").unwrap_or(true)
-}
-
-/// `-c` / `--object`: the object is linked into somebody else's program (a C
-/// host calls its functions by name, `tools/abi`), so no function is
-/// unreachable -- the pruning has to leave all of them in.
-static OBJECT_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_object_only(on: bool) {
-    OBJECT_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn asm_symbols(text: &str, mut each: impl FnMut(&str)) {
-    let b = text.as_bytes();
-    let mut i = 0usize;
-    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'$';
-    while i < b.len() {
-        if word(b[i]) {
-            let st = i;
-            while i < b.len() && word(b[i]) {
-                i += 1;
-            }
-            each(&text[st..i]);
-        } else if b[i] == b'"' {
-            // string literals (.ascii) name no symbol
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                if b[i] == b'\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i += 1;
-        } else if b[i] == b'#' {
-            // comment up to the end of the line
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-}
-
-fn prune_unreachable(m: &Module, out: &str, ranges: &[(usize, usize)]) -> String {
-    use crate::fx::HashMap;
-    let mut by_sym: HashMap<String, usize> = HashMap::with_capacity_and_hasher(m.funcs.len(), Default::default());
-    for (i, f) in m.funcs.iter().enumerate() {
-        by_sym.insert(label(&f.name), i);
-    }
-    let n = m.funcs.len();
-    let mut keep = vec![false; n];
-    let mut stack: Vec<usize> = Vec::new();
-    let mut mark = |sym: &str, keep: &mut Vec<bool>, stack: &mut Vec<usize>| {
-        if let Some(&i) = by_sym.get(sym) {
-            if !keep[i] {
-                keep[i] = true;
-                stack.push(i);
-            }
-        }
-    };
-    // roots: everything outside the function bodies
-    let mut pos = 0usize;
-    for &(a, z) in ranges {
-        asm_symbols(&out[pos..a], |s| mark(s, &mut keep, &mut stack));
-        pos = z;
-        let _ = a;
-    }
-    asm_symbols(&out[pos..], |s| mark(s, &mut keep, &mut stack));
-    for f in &m.funcs {
-        if f.name == "main" || crate::extfn::export_link_name(&f.name).is_some() {
-            mark(&label(&f.name), &mut keep, &mut stack);
-        }
-    }
-    if let Some(h) = crate::panic_rt::handler() {
-        mark(&label(&h), &mut keep, &mut stack);
-    }
-    let refs: Vec<Vec<u32>> = crate::parfn::map_slice_with(
-        crate::parfn::threads_from("FIRN_CODEGEN_THREADS"),
-        ranges,
-        |&(a, z)| {
-            let mut v: Vec<u32> = Vec::new();
-            asm_symbols(&out[a..z], |s| {
-                if let Some(&i) = by_sym.get(s) {
-                    v.push(i as u32);
-                }
-            });
-            v.sort_unstable();
-            v.dedup();
-            v
-        },
-    );
-    while let Some(i) = stack.pop() {
-        for &j in &refs[i] {
-            let j = j as usize;
-            if !keep[j] {
-                keep[j] = true;
-                stack.push(j);
-            }
-        }
-    }
-    if keep.iter().all(|k| *k) {
-        return out.to_string();
-    }
-    let mut r = String::with_capacity(out.len());
-    let mut pos = 0usize;
-    for (i, &(a, z)) in ranges.iter().enumerate() {
-        r.push_str(&out[pos..a]);
-        if keep[i] {
-            r.push_str(&out[a..z]);
-        }
-        pos = z;
-    }
-    r.push_str(&out[pos..]);
-    r
 }
 
 /// `Op::GcAddr` — address of the state block of the collector in `rax`.

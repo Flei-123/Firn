@@ -34,7 +34,7 @@ pub(crate) struct Emitted {
 
 pub(crate) struct Effects {
     pool: Vec<(u64, bool)>,
-    msgs: Vec<String>,
+    msgs: Vec<crate::panic_table::Message>,
     index_used: bool,
     sites: usize,
     cpuid: u64,
@@ -43,17 +43,17 @@ pub(crate) struct Effects {
 impl Effects {
     fn begin() {
         crate::fpool::reset();
-        crate::panic_rt::take_local();
+        crate::panic_table::take_local();
+        crate::panic_rt::take_index_used();
         crate::memcpy_idiom::sites_set(0);
         crate::simd::labels_set(0);
     }
 
     fn collect() -> Effects {
-        let (msgs, index_used) = crate::panic_rt::take_local();
         Effects {
             pool: crate::fpool::take(),
-            msgs,
-            index_used,
+            msgs: crate::panic_table::take_local(),
+            index_used: crate::panic_rt::take_index_used(),
             sites: crate::memcpy_idiom::sites_get(),
             cpuid: crate::simd::labels_get(),
         }
@@ -252,7 +252,7 @@ pub(crate) fn emit_all(funcs: &[&Func], fsec: bool, pre: Vec<Option<Effects>>) -
     }
     let empty = Effects { pool: Vec::new(), msgs: Vec::new(), index_used: false, sites: 0, cpuid: 0 };
     let mut pool_parts: Vec<&[(u64, bool)]> = Vec::with_capacity(locals.len() * 2);
-    let mut msg_parts: Vec<&[String]> = Vec::with_capacity(locals.len() * 2);
+    let mut msg_parts: Vec<&[crate::panic_table::Message]> = Vec::with_capacity(locals.len() * 2);
     let mut fxs: Vec<&Effects> = Vec::with_capacity(locals.len() * 2);
     for (l, p) in locals.iter().zip(&pre) {
         let p = p.as_ref().unwrap_or(&empty);
@@ -263,7 +263,7 @@ pub(crate) fn emit_all(funcs: &[&Func], fsec: bool, pre: Vec<Option<Effects>>) -
         }
     }
     let pool_maps = crate::fpool::merge_all(&pool_parts);
-    let msg_maps = crate::panic_rt::merge_all(&msg_parts);
+    let msg_maps = crate::panic_table::merge_all(&msg_parts);
     let mut sites = crate::memcpy_idiom::sites_get();
     let mut cpuid = crate::simd::labels_get();
     let mut shifts: Vec<Shift> = Vec::with_capacity(locals.len());

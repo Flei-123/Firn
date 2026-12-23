@@ -191,6 +191,7 @@ mod prune;
 mod opt;
 mod panic_rt;
 mod panic_rt_a64;
+mod panic_table;
 mod lock;
 mod edition;
 mod package;
@@ -1404,9 +1405,8 @@ fn run(opts: &Options) -> i32 {
     }
 
     // --- Lowering to FIR ---
-    // r714: with FIR pruning on, only the reachable functions are lowered.
-    let lazy_lower = prune::applicable(opts.only_object, opts.emit == Emit::Exe || (opts.emit == Emit::Asm && target::active() == target::Target::Wasm32Browser));
-    let lowered = if lazy_lower {
+    let pruning = prune::applicable(opts.only_object, matches!(opts.emit, Emit::Exe | Emit::Asm));
+    let lowered = if pruning {
         lower::lower_reach(&prog, &info, &mut dg)
     } else {
         lower::lower(&prog, &info, &mut dg)
@@ -1453,14 +1453,6 @@ fn run(opts: &Options) -> i32 {
         return 0;
     }
 
-    // --- FIR pruning (opt-in, hosted x86-64 Linux executables only) ---
-    if lazy_lower {
-        let dropped = prune::prune(&mut module);
-        if opts.stats {
-            eprintln!("prune-fir:  {} functions dropped", dropped);
-        }
-    }
-    tm.mark("prune");
     pgo::hash::record(&module);
 
     // --- Optimizer ---
@@ -1504,6 +1496,14 @@ fn run(opts: &Options) -> i32 {
         print!("{}", module.to_text());
         return 0;
     }
+
+    if pruning {
+        let dropped = prune::before_codegen(&mut module);
+        if opts.stats {
+            eprintln!("prune:      {} functions dropped after the optimizer", dropped);
+        }
+    }
+    tm.mark("prune");
 
     // --- Codegen ---
     //
@@ -1558,10 +1558,7 @@ fn run(opts: &Options) -> i32 {
     }
     pgo::instrument::plan(&module);
     let emitted = match target::arch() {
-        target::Arch::X86_64 => {
-            codegen_x86::set_object_only(opts.only_object);
-            codegen_x86::emit(&module)
-        }
+        target::Arch::X86_64 => codegen_x86::emit(&module),
         target::Arch::Aarch64 => codegen_a64::emit(&module),
         target::Arch::Wasm32 => unreachable!("handled above"),
     };
@@ -2134,8 +2131,8 @@ fn link_executable(obj: &Path, out: &Path, link: &buildcache::LinkInfo) -> Resul
     // -- `ld` says so out loud ("LOAD segment with RWX permissions"), and
     // worse, it would make the `.rodata` of an immutable `static`
     // writable, which is exactly the guarantee the missing `mut` is
-    // supposed to buy. So: a program with a global variable is linked with
-    // page aligned segments, everything else stays bit for bit what it was
+    // supposed to buy. So: a program with a global variable or with the
+    // collector's state block is linked with page aligned segments, everything else stays bit for bit what it was
     // (`tools/repro`).
     let mut cmd = Command::new(t.linker());
     if target::windows() {

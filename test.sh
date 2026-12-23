@@ -720,6 +720,14 @@ else
     tail -20 "$WORK/prune.log" | sed 's/^/   /' || true
 fi
 
+echo "== 21e. binary size: only reachable code, panic texts once (tools/binsize/check.sh) =="
+if bash tools/binsize/check.sh > "$WORK/binsize.log" 2>&1; then
+    ok
+else
+    bad "tools/binsize/check.sh failed (see .test-work/binsize.log)"
+fi
+sed 's/^/   /' "$WORK/binsize.log" || true
+
 echo "== 24. the formatter: canonical shape (tools/fmt/run.sh, ROUND 64) =="
 # firnfmt, written in Firn. Proven is: the token stream and the syntax tree
 # stay unchanged over the WHOLE tree, a second run changes nothing, the

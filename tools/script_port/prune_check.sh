@@ -1,11 +1,10 @@
 #!/bin/bash
-# tools/script_port/prune_check.sh -- FIR pruning (compiler/src/prune.rs) must not change behaviour.
+# tools/script_port/prune_check.sh -- pruning (compiler/src/prune.rs) must not change behaviour.
 #
 #   bash tools/script_port/prune_check.sh [STEP]     (STEP: every STEP-th test, default 6)
 #
-# Builds every STEP-th tests/*.fi with and without FIRN_PRUNE_FIR=1 (dev-fast), runs both and
-# compares stdout+stderr+exit code. A link failure of the pruned build is reported (firn-run would
-# fall back to the unpruned build). Run it through heavy: /root/jarvis/bin/heavy bash <this>.
+# Builds every STEP-th tests/*.fi with and without pruning (FIRN_KEEP_ALL=1, dev-fast), runs both and
+# compares stdout+stderr+exit code. A link failure means the pruning missed a reference. Run it through heavy: /root/jarvis/bin/heavy bash <this>.
 set -u
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
@@ -17,8 +16,8 @@ trap 'rm -rf "$W"' EXIT
 one() {
     local f=$1 n; n=$(basename "$f" .fi)
     case "$(head -1 "$f")" in *expect_out:*|*expect_exit:*) ;; *) echo "SKIP $n"; return ;; esac
-    "$FIRNC" --opt-level=dev-fast "$f" -o "$W/$n.a" >/dev/null 2>&1 || { echo "SKIP $n (base compile)"; return; }
-    if ! FIRN_PRUNE_FIR=1 "$FIRNC" --opt-level=dev-fast "$f" -o "$W/$n.b" >"$W/$n.log" 2>&1; then
+    FIRN_KEEP_ALL=1 "$FIRNC" --opt-level=dev-fast "$f" -o "$W/$n.a" >/dev/null 2>&1 || { echo "SKIP $n (base compile)"; return; }
+    if ! "$FIRNC" --opt-level=dev-fast "$f" -o "$W/$n.b" >"$W/$n.log" 2>&1; then
         echo "LINKFAIL $n $(grep -m1 -o 'undefined reference to .*' "$W/$n.log")"; return
     fi
     local a b
@@ -32,4 +31,4 @@ export W FIRNC ROOT
 ls tests/*.fi | awk -v s="$STEP" 'NR%s==0' | xargs -P 4 -I{} bash -c 'one {}' >"$W/res.txt"
 cut -d' ' -f1 "$W/res.txt" | sort | uniq -c
 grep -E '^(DIFF|LINKFAIL)' "$W/res.txt"
-! grep -q '^DIFF' "$W/res.txt"
+! grep -qE '^(DIFF|LINKFAIL)' "$W/res.txt"

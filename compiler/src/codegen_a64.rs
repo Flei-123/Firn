@@ -1116,7 +1116,7 @@ pub fn emit(m: &Module) -> Result<String, String> {
     // The data blocks are machine independent (`.quad` labels and numbers);
     // only the alignment directive means something different in the two
     // ports of GNU as, and `target::align` answers that.
-    if crate::gc::has_classes() || crate::gc::runtime_active() {
+    if crate::gc::emits_tables() {
         e.raw(&crate::gc::ty_table_asm());
     }
     if crate::iface::has_interfaces() {
@@ -1127,10 +1127,10 @@ pub fn emit(m: &Module) -> Result<String, String> {
     }
     // ROUND 83: the message table and the trampoline of the checked
     // arithmetic, once per object file and only when the program contains
-    // a checked operation at all (`panic_rt::any_registered`) -- the same
+    // a checked operation at all (`panic_table::any_registered`) -- the same
     // guard the x86 path uses, so `release-fast` still pays nothing.
-    if crate::panic_rt::any_registered() {
-        e.raw(&crate::panic_rt::rodata_asm());
+    if crate::panic_table::any_registered() {
+        e.raw(&crate::panic_table::rodata_asm(crate::panic_rt::WORDS));
         e.raw(&crate::panic_rt_a64::trampoline_asm());
     }
     // ROUND 89 (statics.rs): the data section of the global variables. The

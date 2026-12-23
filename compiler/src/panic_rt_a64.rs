@@ -11,11 +11,8 @@
 //!
 //! ## What is shared with the x86 side and what is not
 //!
-//! SHARED: the message table. `panic_rt::intern` is what `lower.rs` calls
-//! while building the FIR, long before a target is chosen, and
-//! `panic_rt::rodata_asm` writes `.ascii` — machine independent text. Both
-//! backends emit the identical `.rodata`, which is why a program's panic
-//! MESSAGE is the same octet sequence on both machines.
+//! SHARED: the site table (`panic_table.rs`), machine independent data. A
+//! program's panic MESSAGE is the same octet sequence on both machines.
 //!
 //! NOT SHARED: everything that is instructions. The trampoline below is
 //! A64, the flag conditions are A64's (`b.vs` for signed overflow, `b.cs`
@@ -36,21 +33,14 @@
 //!
 //! ## Calling convention of the trampoline
 //!
-//! `x0` = message pointer, `x1` = message length, `x2` = a, `x3` = b,
-//! `x4` = panic kind code (the `panic_rt::PANIC_*` numbers, for a kernel
-//! that wants to tell them apart), `x5` = 1 when the two values are to be
-//! read as UNSIGNED. It never returns.
-//!
-//! `profile kernel` does not reach this file: `codegen_a64.rs::emit`
-//! refuses the kernel profile on aarch64 outright (round 80), so the
-//! `osum_panic` hand-off has no aarch64 form yet and this file does not
-//! invent one.
+//! `x0` = record of the site, `x2` = a, `x3` = b. It never returns.
 
 use crate::codegen_x86::Emitter;
 use crate::fir::{BinOp, FTy};
 use crate::panic_rt::{
-    intern, SiteCounter, PANIC_CAST, PANIC_DIV0, PANIC_DIV_OVERFLOW, TRAMPOLINE,
+    SiteCounter, PANIC_CAST, PANIC_DIV0, PANIC_DIV_OVERFLOW, PANIC_INDEX, TRAMPOLINE, TRAMPOLINE_INDEX,
 };
+use crate::panic_table::intern;
 
 /// Scratch registers of this file. They are the same ones
 /// `codegen_a64.rs` uses for `A`/`B`/`C`/`T1`, plus `x15`/`x16`/`x17`,
@@ -75,219 +65,159 @@ fn rw(r: &str, bits: u32) -> String {
 }
 
 /// The shared out-of-line trampoline, written ONCE per object file
-/// (`codegen_a64.rs::emit`, guarded by `panic_rt::any_registered`).
-///
-/// Builds `<message> (a=<N> b=<M>)\n`, writes it to file descriptor 2 and
-/// calls `exit_group(101)` — the same text and the same exit code the x86
-/// trampoline produces, because `tools/checked/run.sh` compares them
-/// octet for octet and a second machine that says it differently has not
-/// kept the promise.
+/// (`codegen_a64.rs::emit`, only when a site is registered). On entry `x0` =
+/// record (`panic_table.rs`), `x2`/`x3` = the two values. It prints the same
+/// text and exits with the same code as the x86 one: `tools/checked/run.sh`
+/// compares them octet for octet.
 pub(crate) fn trampoline_asm() -> String {
-    let mut s = String::new();
-    // ROUND 89: a program with a `#[panic_handler]` gets one `call` per
-    // entry point and none of the formatter below. The trampoline's
-    // register convention (x0..x4) IS the AAPCS64 one for five arguments,
-    // so there is nothing to shuffle.
-    if let Some(h) = crate::panic_rt::handler() {
-        for (label, _, _) in entries() {
-            s.push_str(&format!("{}:\n", label));
-            s.push_str(&format!("    bl {}\n", crate::codegen_x86::label(&h)));
-            if crate::prof::is_kernel() {
-                // ROUND ARM-FREESTANDING: it came back anyway, and there is
-                // no `exit_group` here to end it with. `brk #0` is what
-                // `ud2` is on the other machine -- a deliberate trap, not a
-                // fall-through into whatever `.text` holds next.
-                s.push_str("    // a panic handler is not supposed to come back.\n");
-                s.push_str("    brk #0\n");
-                continue;
-            }
-            s.push_str("    mov x0, #101\n");
-            s.push_str("    mov x8, #94\n");
-            s.push_str("    svc #0\n");
-            s.push_str("    brk #0\n");
-        }
-        return s;
+    match crate::panic_table::layout() {
+        crate::panic_table::Layout::Whole => foreign_ending_asm(),
+        crate::panic_table::Layout::Parts => hosted_ending_asm(),
     }
-    // ROUND ARM-FREESTANDING -- the kernel ending, the A64 twin of
-    // `panic_rt.rs`'s. There is no runtime here: no `write` to print the
-    // message with and no `exit_group` to stop with. SPEC section 2 already
-    // promised the answer ("calls osum_panic, configurable"), and the
-    // argument registers x0..x4 ARE the AAPCS64 order the trampoline
-    // already hands its five values in, so nothing has to be shuffled --
-    // which is the one place where A64 is easier than x86-64 here (there
-    // the trampoline's rdi/esi/rdx/rcx/r9 needed r9 moved into r8 first).
-    //
-    // `osum_panic` stays UNDEFINED in the object file on purpose. A kernel
-    // that never defines it gets a link error, and a link error is the
-    // honest outcome; quietly returning into code that has just proved its
-    // own arithmetic wrong is not.
-    if crate::prof::is_kernel() {
-        for (label, _, _) in entries() {
-            s.push_str(&format!("{}:\n", label));
-            // x5 carries "read the two values as unsigned" and is the fifth
-            // argument by AAPCS64 anyway -- see the register list in the
-            // header of this file. The x86 side hands it in r9 and has to
-            // move it; here it already sits where the callee looks.
-            s.push_str(&format!("    bl {}\n", crate::panic_rt::OSUM_PANIC));
-            s.push_str("    // osum_panic is not supposed to come back; running\n");
-            s.push_str("    // into whatever comes next in .text would be silently\n");
-            s.push_str("    // wrong, so this traps instead of guessing.\n");
-            s.push_str("    brk #0\n");
-        }
-        return s;
-    }
-    for (label, open, mid) in entries() {
+}
 
+/// The A64 twin of `panic_rt.rs::foreign_ending_asm`: `x0..x4` are the five
+/// arguments of a `#[panic_handler]` in AAPCS64 order, `x5` the signedness.
+fn foreign_ending_asm() -> String {
+    let callee = crate::panic_rt::handler()
+        .map_or(crate::panic_rt::OSUM_PANIC.to_string(), |h| crate::codegen_x86::label(&h));
+    let mut s = String::new();
+    for (label, _) in crate::panic_rt::entries() {
         s.push_str(&format!("{}:\n", label));
-        // Nothing is saved: this never returns. x19/x20 are callee-saved and
-        // are used all the same — the process is already dying.
-        s.push_str("    mov x19, x0\n"); // message pointer
-        s.push_str("    mov x20, x1\n"); // message length
-        s.push_str("    mov x21, x2\n"); // a
-        s.push_str("    mov x22, x3\n"); // b
-        s.push_str("    mov x23, x5\n"); // 1 = read the two values as unsigned
-        // 176 octets of buffer: the longest possible tail is
-        // " (a=-9223372036854775808 b=-9223372036854775808)\n", 49 octets.
-        s.push_str("    sub sp, sp, #176\n");
-        s.push_str("    mov x24, sp\n"); // start of the buffer
-        s.push_str("    mov x25, sp\n"); // write pointer
-        for c in open.bytes().map(u32::from) {
-            s.push_str(&format!("    mov w26, #{}\n", c));
-            s.push_str("    strb w26, [x25], #1\n");
-        }
-        s.push_str("    mov x0, x21\n");
-        s.push_str("    bl .Lpanic_a64_dec\n");
-        for c in mid.bytes().map(u32::from) {
-            s.push_str(&format!("    mov w26, #{}\n", c));
-            s.push_str("    strb w26, [x25], #1\n");
-        }
-        s.push_str("    mov x0, x22\n");
-        s.push_str("    bl .Lpanic_a64_dec\n");
-        for c in [41u32, 10] {
-            // ")\n"
-            s.push_str(&format!("    mov w26, #{}\n", c));
-            s.push_str("    strb w26, [x25], #1\n");
-        }
-        // write(2, message, length)
-        s.push_str("    mov x0, #2\n");
-        s.push_str("    mov x1, x19\n");
-        s.push_str("    mov x2, x20\n");
-        s.push_str("    mov x8, #64\n");
-        s.push_str("    svc #0\n");
-        // write(2, buffer, write pointer - start)
-        s.push_str("    mov x0, #2\n");
-        s.push_str("    mov x1, x24\n");
-        s.push_str("    sub x2, x25, x24\n");
-        s.push_str("    mov x8, #64\n");
-        s.push_str("    svc #0\n");
-        // exit_group(101) — the same number the x86 trampoline exits with.
-        s.push_str("    mov x0, #101\n");
-        s.push_str("    mov x8, #94\n");
-        s.push_str("    svc #0\n");
-        s.push_str("    brk #0\n");
+        s.push_str("    ldr w1, [x0, #4]\n");
+        s.push_str("    ldr w4, [x0, #8]\n");
+        s.push_str("    ldr w5, [x0, #12]\n");
+        s.push_str("    ldr w9, [x0]\n");
+        s.push_str(&address_asm("x0", crate::panic_table::TEXTS));
+        s.push_str("    add x0, x0, x9\n");
+        s.push_str(&format!("    bl {}\n", callee));
+        // A handler is not supposed to come back; `brk` is what `ud2` is on x86.
+        s.push_str(if crate::prof::is_kernel() { "    brk #0\n" } else { EXIT });
     }
-    // ---------------------------------------------------------------
-    // Appends the decimal text of `x0` at `[x25]` and advances `x25`.
-    // `x23` = 1 means the value is UNSIGNED and never gets a sign.
-    // Two's complement makes `neg` on `i64::MIN` produce the right
-    // MAGNITUDE as an unsigned bit pattern, so the unsigned `udiv`
-    // afterwards is correct for that value too — the same argument the
-    // x86 routine makes.
-    s.push_str(".Lpanic_a64_dec:\n");
-    s.push_str("    cbnz x23, .Lpanic_a64_dec_digits\n");
-    s.push_str("    tbz x0, #63, .Lpanic_a64_dec_digits\n");
-    s.push_str("    mov w26, #45\n");
-    s.push_str("    strb w26, [x25], #1\n");
-    s.push_str("    neg x0, x0\n");
-    s.push_str(".Lpanic_a64_dec_digits:\n");
-    s.push_str("    mov x27, x25\n"); // first digit written
-    s.push_str("    mov x28, #10\n");
-    s.push_str("    cbnz x0, .Lpanic_a64_dec_loop\n");
-    s.push_str("    mov w26, #48\n");
-    s.push_str("    strb w26, [x25], #1\n");
-    s.push_str("    b .Lpanic_a64_dec_rev\n");
-    s.push_str(".Lpanic_a64_dec_loop:\n");
-    s.push_str("    cbz x0, .Lpanic_a64_dec_rev\n");
-    s.push_str("    udiv x17, x0, x28\n");
-    s.push_str("    msub x16, x17, x28, x0\n"); // remainder = x0 - (x0/10)*10
-    s.push_str("    add w16, w16, #48\n");
-    s.push_str("    strb w16, [x25], #1\n");
-    s.push_str("    mov x0, x17\n");
-    s.push_str("    b .Lpanic_a64_dec_loop\n");
-    // The digits came out least significant first; turn them around.
-    s.push_str(".Lpanic_a64_dec_rev:\n");
-    s.push_str("    sub x16, x25, #1\n");
-    s.push_str(".Lpanic_a64_dec_revloop:\n");
-    s.push_str("    cmp x27, x16\n");
-    s.push_str("    b.ge .Lpanic_a64_dec_done\n");
-    s.push_str("    ldrb w17, [x27]\n");
-    s.push_str("    ldrb w26, [x16]\n");
-    s.push_str("    strb w26, [x27]\n");
-    s.push_str("    strb w17, [x16]\n");
-    s.push_str("    add x27, x27, #1\n");
-    s.push_str("    sub x16, x16, #1\n");
-    s.push_str("    b .Lpanic_a64_dec_revloop\n");
-    s.push_str(".Lpanic_a64_dec_done:\n");
-    s.push_str("    ret\n");
     s
 }
 
-/// The two entry points and the literal words they differ in — the same
-/// list the x86 side builds (`panic_rt::TRAMPOLINE`/`TRAMPOLINE_INDEX`), so
-/// a bounds panic reads `index=`/`len=` on both machines.
-fn entries() -> Vec<(&'static str, &'static str, &'static str)> {
-    let mut v = vec![(TRAMPOLINE, " (a=", " b=")];
-    if crate::panic_rt::index_used() {
-        v.push((crate::panic_rt::TRAMPOLINE_INDEX, " (index=", " len="));
+fn address_asm(reg: &str, label: &str) -> String {
+    format!("    adrp {r}, {l}\n    add {r}, {r}, :lo12:{l}\n", r = reg, l = label)
+}
+
+fn hosted_ending_asm() -> String {
+    let mut s = String::new();
+    for (label, words) in crate::panic_rt::entries() {
+        s.push_str(&format!("{}:\n    mov w20, #{}\n", label, words));
+        if crate::panic_rt::index_used() && *label == TRAMPOLINE {
+            s.push_str("    b .Lpanic_a64_print\n");
+        }
     }
-    v
+    // `sub sp, sp, #imm` takes 12 bits; a long path needs the register form.
+    s.push_str(".Lpanic_a64_print:\n");
+    s.push_str(&format!("    mov w9, #{}\n", crate::panic_table::buffer_size().min(65520)));
+    s.push_str(FORMATTER);
+    s.push_str(EXIT);
+    s.push_str(".Lpanic_a64_text:\n");
+    s.push_str(&address_asm("x16", crate::panic_table::STRINGS));
+    s.push_str("    add x16, x16, x0, lsl #3\n    ldr w17, [x16]\n    ldr w26, [x16, #4]\n");
+    s.push_str(&address_asm("x16", crate::panic_table::TEXTS));
+    s.push_str(APPENDERS);
+    s
 }
 
-/// Branches into the trampoline with the convention it expects. `a_reg`
-/// and `b_reg` hold the two ORIGINAL operand values (64 bits, extended
-/// the way the type reads them).
-fn trampoline_jump(
-    e: &mut Emitter,
-    code: u64,
-    msg_label: &str,
-    msg_len: usize,
-    a_reg: &str,
-    b_reg: &str,
-    unsigned: bool,
-) {
-    // The order matters: x2/x3 are written from registers that may BE x2
-    // or x3 — they are not, in this backend (x9..x17), but the message
-    // pointer is built last all the same so that nothing is read after it
-    // was overwritten.
-    e.line(&format!("mov x2, {}", a_reg));
-    e.line(&format!("mov x3, {}", b_reg));
-    e.line(&format!("adrp x0, {}", msg_label));
-    e.line(&format!("add x0, x0, :lo12:{}", msg_label));
-    crate::codegen_a64::imm_into(e, "x1", msg_len as i64);
-    crate::codegen_a64::imm_into(e, "x4", code as i64);
-    crate::codegen_a64::imm_into(e, "x5", i64::from(unsigned));
-    e.line(&format!("b {}", TRAMPOLINE));
-}
+/// exit_group(101)
+const EXIT: &str = "    mov x0, #101\n    mov x8, #94\n    svc #0\n    brk #0\n";
 
-/// Like `trampoline_jump`, into a NAMED entry point (round 89).
-#[allow(clippy::too_many_arguments)]
-fn trampoline_jump_to(
-    e: &mut Emitter,
-    entry: &str,
-    code: u64,
-    msg_label: &str,
-    msg_len: usize,
-    a_reg: &str,
-    b_reg: &str,
-    unsigned: bool,
-) {
+/// `x25` = write position, `x24` = start of the buffer, `x19` = record,
+/// `x21`/`x22` = the two values, `x23` = 1 when they are unsigned, `w20` =
+/// string id of the opening words. Nothing is saved: it never returns.
+const FORMATTER: &str = "    mov x19, x0
+    mov x21, x2
+    mov x22, x3
+    ldrh w23, [x19, #10]
+    sub sp, sp, x9
+    mov x24, sp
+    mov x25, sp
+    ldrh w0, [x19, #8]
+    bl .Lpanic_a64_text
+    ldr w0, [x19]
+    cbz x0, .Lpanic_a64_values
+    ldrh w0, [x19, #6]
+    bl .Lpanic_a64_text
+    ldr w0, [x19]
+    bl .Lpanic_a64_colon_dec
+    ldrh w0, [x19, #4]
+    bl .Lpanic_a64_colon_dec
+.Lpanic_a64_values:
+    mov w0, w20
+    bl .Lpanic_a64_text
+    mov x0, x21
+    bl .Lpanic_a64_dec
+    add w0, w20, #1
+    bl .Lpanic_a64_text
+    mov x0, x22
+    bl .Lpanic_a64_dec
+    mov w26, #41
+    strb w26, [x25], #1
+    mov w26, #10
+    strb w26, [x25], #1
+    mov x0, #2
+    mov x1, x24
+    sub x2, x25, x24
+    mov x8, #64
+    svc #0
+";
+
+/// The copy loop of `.Lpanic_a64_text` (`x16` + `w17` = text, `w26` = length,
+/// never 0) and the decimal digits of `x0`. `neg` on `i64::MIN` gives the
+/// right magnitude as an unsigned pattern, so `udiv` is correct for it too.
+const APPENDERS: &str = "    add x16, x16, x17
+.Lpanic_a64_copy:
+    ldrb w17, [x16], #1
+    strb w17, [x25], #1
+    sub w26, w26, #1
+    cbnz w26, .Lpanic_a64_copy
+    ret
+.Lpanic_a64_colon_dec:
+    mov w26, #58
+    strb w26, [x25], #1
+.Lpanic_a64_dec:
+    cbnz x23, .Lpanic_a64_dec_digits
+    tbz x0, #63, .Lpanic_a64_dec_digits
+    mov w26, #45
+    strb w26, [x25], #1
+    neg x0, x0
+.Lpanic_a64_dec_digits:
+    mov x27, x25
+    mov x28, #10
+.Lpanic_a64_dec_loop:
+    udiv x17, x0, x28
+    msub x16, x17, x28, x0
+    add w16, w16, #48
+    strb w16, [x25], #1
+    mov x0, x17
+    cbnz x0, .Lpanic_a64_dec_loop
+    sub x16, x25, #1
+.Lpanic_a64_dec_revloop:
+    cmp x27, x16
+    b.ge .Lpanic_a64_dec_done
+    ldrb w17, [x27]
+    ldrb w26, [x16]
+    strb w26, [x27]
+    strb w17, [x16]
+    add x27, x27, #1
+    sub x16, x16, #1
+    b .Lpanic_a64_dec_revloop
+.Lpanic_a64_dec_done:
+    ret
+";
+
+/// Branches into the trampoline at `entry` with the convention it expects.
+/// `a_reg` and `b_reg` hold the two ORIGINAL operand values (64 bits,
+/// extended the way the type reads them); none of them is x0, x2 or x3.
+fn trampoline_jump(e: &mut Emitter, entry: &str, code: u64, msg: &str, a_reg: &str, b_reg: &str, unsigned: bool) {
+    let record = intern(msg, code, unsigned);
     e.line(&format!("mov x2, {}", a_reg));
     e.line(&format!("mov x3, {}", b_reg));
-    e.line(&format!("adrp x0, {}", msg_label));
-    e.line(&format!("add x0, x0, :lo12:{}", msg_label));
-    crate::codegen_a64::imm_into(e, "x1", msg_len as i64);
-    crate::codegen_a64::imm_into(e, "x4", code as i64);
-    crate::codegen_a64::imm_into(e, "x5", i64::from(unsigned));
+    e.line(&format!("adrp x0, {}", record));
+    e.line(&format!("add x0, x0, :lo12:{}", record));
     e.line(&format!("b {}", entry));
 }
 
@@ -329,7 +259,6 @@ pub(crate) fn emit_checked_bin(
     site: &mut SiteCounter,
 ) {
     let bits = ty.bits();
-    let label = intern(msg);
     let uid = site.next();
     let ok = format!(".Lchkok{}", uid);
     let bad = format!(".Lchksite{}", uid);
@@ -408,7 +337,7 @@ pub(crate) fn emit_checked_bin(
         e.line(&format!("{} x11, {}, {}", inv, A, B));
         e.line(&format!("mov x13, {}", B));
     }
-    trampoline_jump(e, panic_code_of(op), &label, msg.len(), "x11", "x13", !ty.signed());
+    trampoline_jump(e, TRAMPOLINE, panic_code_of(op), msg, "x11", "x13", !ty.signed());
     e.raw(&format!("{}:", ok));
 }
 
@@ -437,7 +366,6 @@ pub(crate) fn emit_checked_addsub_direct(
             return false;
         }
     }
-    let label = intern(msg);
     let uid = site.next();
     let ok = format!(".Lchkok{}", uid);
     let bad = format!(".Lchksite{}", uid);
@@ -483,7 +411,7 @@ pub(crate) fn emit_checked_addsub_direct(
             e.line(&format!("movz x13, #{}", c));
         }
     }
-    trampoline_jump(e, panic_code_of(op), &label, msg.len(), "x11", "x13", !ty.signed());
+    trampoline_jump(e, TRAMPOLINE, panic_code_of(op), msg, "x11", "x13", !ty.signed());
     e.raw(&format!("{}:", ok));
     true
 }
@@ -521,8 +449,7 @@ pub(crate) fn emit_checked_div(
     e.line(&format!("mov x13, {}", B));
     e.line(&format!("cbnz {}, {}", rw(B, bits), past_zero));
     e.raw(&format!("{}:", site_zero));
-    let label0 = intern(msg_zero);
-    trampoline_jump(e, PANIC_DIV0, &label0, msg_zero.len(), "x11", "x13", !ty.signed());
+    trampoline_jump(e, TRAMPOLINE, PANIC_DIV0, msg_zero, "x11", "x13", !ty.signed());
     e.raw(&format!("{}:", past_zero));
     if ty.signed() {
         let min_val: i64 = match ty {
@@ -538,8 +465,7 @@ pub(crate) fn emit_checked_div(
         e.line(&format!("cmp {}, {}", B, T));
         e.line(&format!("b.ne {}", past_range));
         e.raw(&format!("{}:", site_range));
-        let label_r = intern(msg_range);
-        trampoline_jump(e, PANIC_DIV_OVERFLOW, &label_r, msg_range.len(), "x11", "x13", false);
+        trampoline_jump(e, TRAMPOLINE, PANIC_DIV_OVERFLOW, msg_range, "x11", "x13", false);
     }
     e.raw(&format!("{}:", past_range));
     // Both operands are already at the computing width and correctly
@@ -580,8 +506,7 @@ pub(crate) fn emit_checked_cast(
     e.line(&format!("cmp {}, x11", A));
     e.line(&format!("b.eq {}", ok));
     e.raw(&format!("{}:", bad));
-    let label = intern(msg);
-    trampoline_jump(e, PANIC_CAST, &label, msg.len(), "x11", "x13", !from.signed());
+    trampoline_jump(e, TRAMPOLINE, PANIC_CAST, msg, "x11", "x13", !from.signed());
     e.raw(&format!("{}:", ok));
     // Nothing was lost — but the value in `x9` was widened back to
     // `from`'s width for the comparison. Cut it to `to` once more, so the
@@ -740,41 +665,21 @@ fn clamp_arm(e: &mut Emitter, clamp: &str, op: BinOp, ty: FTy, min_lit: i64, max
 /// r724: run-time length variant; index in `A`, length in `B`.
 pub(crate) fn emit_checked_idx_v(e: &mut Emitter, msg: &str, site: &mut SiteCounter) {
     crate::panic_rt::note_index_site();
-    let label = intern(msg);
     let uid = site.next();
     let ok = format!(".Lchkidx{}", uid);
     e.line(&format!("cmp {}, {}", A, B));
     e.line(&format!("b.lo {}", ok));
-    trampoline_jump_to(
-        e,
-        crate::panic_rt::TRAMPOLINE_INDEX,
-        crate::panic_rt::PANIC_INDEX,
-        &label,
-        msg.len(),
-        A,
-        B,
-        true,
-    );
+    trampoline_jump(e, TRAMPOLINE_INDEX, PANIC_INDEX, msg, A, B, true);
     e.raw(&format!("{}:", ok));
 }
 
 pub(crate) fn emit_checked_idx(e: &mut Emitter, len: u64, msg: &str, site: &mut SiteCounter) {
     crate::panic_rt::note_index_site();
-    let label = intern(msg);
     let uid = site.next();
     let ok = format!(".Lchkidx{}", uid);
     crate::codegen_a64::imm_into(e, B, len as i64);
     e.line(&format!("cmp {}, {}", A, B));
     e.line(&format!("b.lo {}", ok));
-    trampoline_jump_to(
-        e,
-        crate::panic_rt::TRAMPOLINE_INDEX,
-        crate::panic_rt::PANIC_INDEX,
-        &label,
-        msg.len(),
-        A,
-        B,
-        true,
-    );
+    trampoline_jump(e, TRAMPOLINE_INDEX, PANIC_INDEX, msg, A, B, true);
     e.raw(&format!("{}:", ok));
 }

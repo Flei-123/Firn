@@ -164,6 +164,11 @@ pub fn intern_text(bytes: &[u8]) -> String {
     })
 }
 
+/// Keeps only the entries `keep` names (`prune.rs`).
+pub fn retain(keep: impl Fn(&str) -> bool) {
+    TABLE.with(|t| t.borrow_mut().retain(|s| keep(&s.name)));
+}
+
 /// Is there anything to write out at all (declared statics OR literal
 /// octets)? The code generators ask this; the linker asks `any`.
 pub fn any_data() -> bool {

@@ -99,6 +99,12 @@ pub(crate) fn drop_fn(drop: Drop, mode: Mode) -> &'static str {
     }
 }
 
+/// Does a call of `name` create a block the ownership pass may free? Only
+/// then can the pass insert calls of `root_names`.
+pub(crate) fn allocates(name: &str) -> bool {
+    name == "__gc_alloc_raw" || RENAMES.iter().any(|(from, _)| *from == name) || producer(name).is_some()
+}
+
 pub(crate) fn root_names() -> Vec<String> {
     let mut v: Vec<String> = PRODUCERS.iter().map(|p| p.name.to_string()).collect();
     v.extend(RENAMES.iter().map(|(from, _)| from.to_string()));

@@ -25,7 +25,7 @@ web_site_prepare() {
 web_compile() {
     local wasm=$1 opt=$2
     shift 2
-    FIRN_PRUNE_FIR=1 "$FIRNC" --opt-level="$opt" --target=wasm32-browser -o "$wasm" "$@"
+    "$FIRNC" --opt-level="$opt" --target=wasm32-browser -o "$wasm" "$@"
 }
 
 web_page_write() {

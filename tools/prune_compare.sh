@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # tools/prune_compare.sh -- FIR dead function pruning: firnc1 against firnc0 (r731).
 #
-# YARDSTICK: `FIRN_PRUNE_FIR=1 FIRN_KEEP_ALL=1 firnc --no-opt --keep-asm` (stage 0). With
-# the assembly level pruning switched off, the .s file holds exactly the
-# functions the FIR pruning (`compiler/src/prune.rs` + `lower_reach`) kept.
-# `FIRN_PRUNE_FIR=1 .firnc1 file.fi` (stage 1, `lib/firnc1/prune.fi`) writes
-# its assembly to stdout; its function labels are compared name for name.
+# YARDSTICK: `firnc --no-opt --keep-asm` (stage 0): the .s file holds exactly the
+# functions `compiler/src/prune.rs` + `lower_reach` kept. `.firnc1 file.fi`
+# (stage 1, `lib/firnc1/prune.fi`) writes its assembly to stdout; its function
+# labels are compared name for name. `FIRN_KEEP_ALL=1` switches the pruning off
+# in both.
 #
 # Two sets per side: ALL (pruning off) and KEPT (pruning on). Lowering
 # differences that exist without pruning (closure numbering, see
 # tools/fir_compare.sh) are not the pruning's fault, so only the names in
 # BOTH ALL sets are compared: KEPT0 ∩ common  against  KEPT1 ∩ common.
 #
-# LAZY LOWERING (r734): second check per file. `FIRN_PRUNE_FIR=1` makes stage 1
-# lower only the reachable functions (`prune.fi lower_reach`);
-# `FIRN_PRUNE_FIR=1 FIRN_EAGER_LOWER=1` lowers everything and prunes after (the
+# LAZY LOWERING (r734): second check per file. stage 1
+# lowers only the reachable functions (`prune.fi lower_reach`);
+# `FIRN_EAGER_LOWER=1` lowers everything and prunes after (the
 # r731 path). Both assemblies must agree byte for byte, except for the static
 # text constants of dead functions (blocks `.Lstatic_text.N`, which the lazy
 # path never creates and numbers in another order -- tools/asm_norm.pl replaces
@@ -66,13 +66,13 @@ for f in "${FILES[@]}"; do
         skipped=$((skipped+1)); continue
     fi
     rm -f "$TMPD"/x0a* "$TMPD"/x0b*
-    if ! "$FIRNC" --no-opt --keep-asm "$f" -o "$TMPD/x0a" >/dev/null 2>&1; then skipped=$((skipped+1)); continue; fi
-    if ! FIRN_PRUNE_FIR=1 FIRN_KEEP_ALL=1 "$FIRNC" --no-opt --keep-asm "$f" -o "$TMPD/x0b" >/dev/null 2>&1; then
+    if ! FIRN_KEEP_ALL=1 "$FIRNC" --no-opt --keep-asm "$f" -o "$TMPD/x0a" >/dev/null 2>&1; then skipped=$((skipped+1)); continue; fi
+    if ! "$FIRNC" --no-opt --keep-asm "$f" -o "$TMPD/x0b" >/dev/null 2>&1; then
         skipped=$((skipped+1)); continue
     fi
-    "$FC1" "$f" > "$TMPD/a1.s" 2>/dev/null; rc1=$?
-    FIRN_PRUNE_FIR=1 FIRN_EAGER_LOWER=1 "$FC1" "$f" > "$TMPD/b1.s" 2>/dev/null; rc2=$?
-    FIRN_PRUNE_FIR=1 "$FC1" "$f" > "$TMPD/l1.s" 2>/dev/null; rc3=$?
+    FIRN_KEEP_ALL=1 "$FC1" "$f" > "$TMPD/a1.s" 2>/dev/null; rc1=$?
+    FIRN_EAGER_LOWER=1 "$FC1" "$f" > "$TMPD/b1.s" 2>/dev/null; rc2=$?
+    "$FC1" "$f" > "$TMPD/l1.s" 2>/dev/null; rc3=$?
     if [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ]; then skipped=$((skipped+1)); continue; fi
     [ -f "$TMPD/x0a.s" ] && [ -f "$TMPD/x0b.s" ] || { skipped=$((skipped+1)); continue; }
     looked=$((looked+1))

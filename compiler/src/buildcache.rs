@@ -124,7 +124,10 @@ impl LinkInfo {
     pub fn capture() -> LinkInfo {
         LinkInfo {
             kernel: crate::prof::is_kernel(),
-            statics: crate::statics::any() || crate::pgo::instrument::enabled(),
+            // The collector's state block is writable data like a `static mut`.
+            statics: crate::statics::any()
+                || crate::gc::emits_tables()
+                || crate::pgo::instrument::enabled(),
             libs: crate::extfn::link_libs(),
             exports: crate::extfn::export_names(),
         }

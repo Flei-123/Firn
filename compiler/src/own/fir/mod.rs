@@ -36,6 +36,12 @@ pub(crate) fn root_names() -> Vec<String> {
     }
 }
 
+/// Does the program need `root_names` because `f` allocates?
+pub(crate) fn wants_runtime(f: &crate::fir::Func) -> bool {
+    super::enabled()
+        && f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(&i.op, Op::Call { name, .. } if registry::allocates(name.as_str())))
+}
+
 pub(crate) fn prepare(m: &mut Module) {
     let defined: crate::fx::HashSet<String> = m.funcs.iter().map(|f| f.name.clone()).collect();
     let renames: Vec<(&str, &str)> = registry::RENAMES.iter().copied().filter(|(_, to)| defined.contains(*to)).collect();

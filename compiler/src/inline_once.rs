@@ -58,11 +58,11 @@ pub fn run(m: &mut Module) -> Vec<usize> {
     let mut home = vec![usize::MAX; n];
     let mut pinned = vec![false; n];
     for (i, f) in m.funcs.iter().enumerate() {
-        if f.name == "main" || f.interrupt || crate::extfn::export_link_name(&f.name).is_some() {
+        if f.interrupt || crate::prune::is_entry(&f.name) {
             pinned[i] = true;
         }
     }
-    for s in crate::prune::root_names() {
+    for s in crate::prune::root_names().into_iter().chain(crate::own::fir::root_names()) {
         if let Some(&i) = idx.get(s.as_str()) {
             pinned[i] = true;
         }

@@ -213,10 +213,23 @@ pub(crate) fn runtime_set(on: bool) {
     RUNTIME_INSIDE.with(|c| c.set(on));
 }
 
+/// Pruning found that nothing reachable touches the collector state block:
+/// link neither its set-up nor its tables, even if classes are declared.
+pub(crate) fn runtime_retire() {
+    RUNTIME_INSIDE.with(|c| c.set(false));
+    RUNTIME_RETIRED.with(|c| c.set(true));
+}
+
+/// Does the program carry the collector state block and the type table?
+pub(crate) fn emits_tables() -> bool {
+    !RUNTIME_RETIRED.with(|c| c.get()) && (has_classes() || runtime_active())
+}
+
 /// Reset before every compilation (one process can compile several —
 /// `cargo test`).
 pub(crate) fn runtime_reset() {
     RUNTIME_INSIDE.with(|c| c.set(false));
+    RUNTIME_RETIRED.with(|c| c.set(false));
 }
 
 // ------------------------------------------------------- Contract for nogc.rs
@@ -1679,6 +1692,7 @@ thread_local! {
     /// Was the runtime pulled into this program? (Round 49: then the state
     /// block has to appear in the assembler even without `gc class`.)
     static RUNTIME_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RUNTIME_RETIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Is the collector/thread runtime part of this program?

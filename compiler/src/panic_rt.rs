@@ -14,29 +14,22 @@
 //!
 //! One shared out-of-line trampoline per object file, [`TRAMPOLINE`]. A
 //! checked instruction that finds itself out of range jumps there with:
-//!   * `rdi` = address of the pre-built message text (`.rodata`, ready to
-//!     print: file, line, the operator, English words),
-//!   * `esi` = length of that text,
+//!   * `rdi` = address of the record of this site (`panic_table.rs`: file,
+//!     line, column, words, how to read the two values),
 //!   * `rdx` = the first operand's value (sign extended to 64 bits),
-//!   * `r9` = 1 when the two values are to be read as UNSIGNED, 0 when
-//!     signed. Round 72 shipped without it and printed every value through
-//!     the SIGNED digit routine, so `u64::MAX + 1` reported `(a=-1 b=1)` --
-//!     a number that does not occur anywhere in the program the reader is
-//!     looking at. Found while making `tests/690_lowering_core.fi` pass.
 //!   * `rcx` = the second operand's value -- for a checked cast (`as`)
-//!     there IS only one value, so `rcx` carries the same one again
-//!     rather than a misleading 0 (`emit_checked_cast` below jumps in
-//!     with `a_reg`/`b_reg` both set to the source value); the message
-//!     text itself never mentions "b=" for a cast (`lower.rs::cast_msg`),
-//!     the repeated number in the printed "(a=N b=N)" is a harmless
-//!     redundancy, not a bug -- there was no natural second value to put
-//!     there instead.
+//!     there IS only one value, so `rcx` carries the same one again. The
+//!     message text never mentions "b=" for a cast (`lower.rs::cast_msg`);
+//!     the repeated number in the printed "(a=N b=N)" is redundant, not wrong.
+//!
+//! Everything constant about a site lives in the record and not in
+//! instructions: a program has thousands of sites and one trampoline.
 //!
 //! Two very different endings, decided once by `prof::is_kernel()`:
 //!
 //! * **`app`** — there is a runtime (`write`, `exit_group`): the trampoline
-//!   turns `rdx`/`rcx` into decimal digits on a small stack buffer, writes
-//!   `<message> (a=<N> b=<M>)\n` to file descriptor 2 and calls
+//!   puts `<message> (a=<N> b=<M>)\n` together on the stack, writes it to
+//!   file descriptor 2 and calls
 //!   `exit_group(101)`. No allocation, no `std.*` — this has to run inside
 //!   a plain `app` program that imports nothing at all.
 //! * **`kernel`** — there is neither. SPEC §2's own table already promises
@@ -89,95 +82,19 @@ use std::cell::{Cell, RefCell};
 
 use crate::codegen_x86::Emitter;
 use crate::fir::{BinOp, FTy};
-
-/// One prepared panic message, interned once per distinct text so that two
-/// checked additions that share a source line and an operator do not
-/// duplicate the string in `.rodata`.
-#[derive(Default)]
-struct Table {
-    /// message text -> its `.rodata` label index
-    msgs: Vec<String>,
-    index: crate::fx::HashMap<String, usize>,
-}
-
-thread_local! {
-    static TABLE: RefCell<Table> = RefCell::new(Table::default());
-}
+use crate::panic_table::intern;
 
 /// Resets the interning table — only between compilations of the SAME
 /// process (module tests, `--package`).
 pub fn reset() {
-    TABLE.with(|t| *t.borrow_mut() = Table::default());
+    crate::panic_table::reset();
     INDEX_USED.with(|c| c.set(false));
     HANDLER.with(|h| *h.borrow_mut() = None);
 }
 
-/// Registers a message text and returns its `.rodata` label
-/// (`.Lpanicmsg<N>`). Called from `lower.rs` while building `Op::CheckedBin`
-/// et al. — the label is baked into the FIR text (`fir.rs::fmt_inst`) only
-/// as part of the human readable dump; the backends look the text up again
-/// through this SAME table, keyed by content, so both compilers produce the
-/// identical `.rodata` layout from identical FIR text.
-pub fn intern(msg: &str) -> String {
-    TABLE.with(|t| {
-        let mut t = t.borrow_mut();
-        if let Some(&i) = t.index.get(msg) {
-            return label_of(i);
-        }
-        let i = t.msgs.len();
-        t.msgs.push(msg.to_string());
-        t.index.insert(msg.to_string(), i);
-        label_of(i)
-    })
-}
-
-fn label_of(i: usize) -> String {
-    format!(".Lpanicmsg{}", i)
-}
-
-fn msg_len(msg: &str) -> usize {
-    msg.len()
-}
-
-/// Is at least one checked operation anywhere in this compilation? Only
-/// then is the trampoline and the `.rodata` table emitted at all — a
-/// program compiled `--opt-level=release-fast` (or one that simply never
-/// triggers a checked path) pays not one byte for the feature (SPEC §13,
-/// cost measured in `docs/ROUND72.md`).
-pub(crate) fn take_local() -> (Vec<String>, bool) {
-    let msgs = TABLE.with(|t| {
-        let mut t = t.borrow_mut();
-        t.index.clear();
-        std::mem::take(&mut t.msgs)
-    });
-    let used = INDEX_USED.with(|c| c.replace(false));
-    (msgs, used)
-}
-
-pub(crate) fn merge_all(parts: &[&[String]]) -> Vec<Vec<usize>> {
-    TABLE.with(|t| {
-        let mut t = t.borrow_mut();
-        parts
-            .iter()
-            .map(|part| {
-                part.iter()
-                    .map(|m| match t.index.get(m) {
-                        Some(i) => *i,
-                        None => {
-                            let i = t.msgs.len();
-                            t.msgs.push(m.clone());
-                            t.index.insert(m.clone(), i);
-                            i
-                        }
-                    })
-                    .collect()
-            })
-            .collect()
-    })
-}
-
-pub fn any_registered() -> bool {
-    TABLE.with(|t| !t.borrow().msgs.is_empty())
+/// Takes the "a bounds check was emitted" note of the current function.
+pub(crate) fn take_index_used() -> bool {
+    INDEX_USED.with(|c| c.replace(false))
 }
 
 /// Panic kind codes handed to `osum_panic` under `profile kernel`. Stable
@@ -238,48 +155,14 @@ pub fn handler() -> Option<String> {
 /// calls it (the trampoline below) cannot drift apart.
 pub const HANDLER_SIG: &str = "fn(msg: *u8, len: u64, a: i64, b: i64, code: u64)";
 
-/// `.rodata` — every distinct message text as raw octets (no NUL
-/// terminator, exactly the SPEC §8 `Str` convention: length travels
-/// alongside, not baked into the bytes).
-pub fn rodata_asm() -> String {
-    let mut out = String::new();
-    TABLE.with(|t| {
-        let t = t.borrow();
-        if t.msgs.is_empty() {
-            return;
-        }
-        out.push_str(&format!("{}\n", crate::target::rodata()));
-        for (i, m) in t.msgs.iter().enumerate() {
-            out.push_str(&format!("{}:\n", label_of(i)));
-            out.push_str(&format!("    .ascii \"{}\"\n", crate::fir::asm_escape(m)));
-        }
-        out.push_str(".text\n");
-    });
-    out
-}
+/// The words around the two values, `WORDS[k]` opening and `WORDS[k + 1]`
+/// between them; the entry points hand `k` to the shared formatter.
+pub(crate) const WORDS: &[&str] = &[" (a=", " b=", " (index=", " len="];
 
-/// The literal words the two entry points differ in.
-/// `(entry label, opening word, middle word)`.
-fn entries() -> Vec<(&'static str, &'static str, &'static str)> {
-    let mut v = vec![(TRAMPOLINE, " (a=", " b=")];
-    if index_used() {
-        v.push((TRAMPOLINE_INDEX, " (index=", " len="));
-    }
-    v
-}
-
-/// `mov byte ptr [rbx+k], <octet>` for every character of `lit`, then
-/// `add rbx, <len>`. Generated instead of written out so that the two entry
-/// points cannot say different things about the same buffer.
-fn lit_store(s: &mut String, lit: &str) {
-    for (k, c) in lit.bytes().enumerate() {
-        if k == 0 {
-            s.push_str(&format!("    mov byte ptr [rbx], {}\n", c));
-        } else {
-            s.push_str(&format!("    mov byte ptr [rbx+{}], {}\n", k, c));
-        }
-    }
-    s.push_str(&format!("    add rbx, {}\n", lit.len()));
+/// `(entry label, position of its words in WORDS)`.
+pub(crate) fn entries() -> &'static [(&'static str, usize)] {
+    const ALL: &[(&str, usize)] = &[(TRAMPOLINE, 0), (TRAMPOLINE_INDEX, 2)];
+    &ALL[..if index_used() { 2 } else { 1 }]
 }
 
 /// **ROUND WINDOWS.** The one line of this file that is not the same on
@@ -296,180 +179,160 @@ fn sys_instruction() -> String {
 }
 
 /// The shared out-of-line trampoline, written ONCE per object file
-/// (`codegen_x86.rs::emit`, guarded by [`any_registered`]).
+/// (`codegen_x86.rs::emit`, only when a site is registered).
 ///
-/// Calling convention on entry: `rdi`=msg ptr, `esi`=msg len, `rdx`=a,
-/// `rcx`=b, `r8`=panic kind code, `r9`=1 when a/b are unsigned.
-///
-/// **ROUND 89** — that convention is deliberately the System V one for
-/// five arguments (`rdi, rsi, rdx, rcx, r8`). A program with a
-/// `#[panic_handler]` therefore needs no shuffling at all: the trampoline
-/// is one `call` and the handler receives exactly
-/// `HANDLER_SIG` — the message (which already carries file, line and
-/// column, because that is how round 72 built it and how
-/// `tools/checked/run.sh` proves both compilers agree), its length, the
-/// two numbers, and the kind code.
-/// The shared out-of-line trampoline, written ONCE per object file
-/// (`codegen_x86.rs::emit`, guarded by [`any_registered`]).
-///
-/// Calling convention on entry: `rdi`=msg ptr, `esi`=msg len, `rdx`=a,
-/// `rcx`=b, `r8`=panic kind code, `r9`=1 when a/b are unsigned.
-///
-/// **ROUND 89** — that convention is deliberately the System V one for
-/// five arguments (`rdi, rsi, rdx, rcx, r8`). A program with a
-/// `#[panic_handler]` therefore needs no shuffling at all: the trampoline
-/// is one `call` and the handler receives exactly
-/// `HANDLER_SIG` — the message (which already carries file, line and
-/// column, because that is how round 72 built it and how
-/// `tools/checked/run.sh` proves both compilers agree), its length, the
-/// two numbers, and the kind code.
+/// Calling convention on entry: `rdi`=record, `rdx`=a, `rcx`=b. It never
+/// returns, so it uses every register it likes.
 pub fn trampoline_asm() -> String {
-    // ROUND 89: a program that brought its own ending. Both entry points
-    // hand over to it; the formatter below is not emitted at all then.
-    if let Some(h) = handler() {
-        let mut s = String::new();
-        for (label, _, _) in entries() {
-            s.push_str(&format!("{}:\n", label));
-            s.push_str(&format!("    call {}\n", crate::codegen_x86::label(&h)));
-            if crate::prof::is_kernel() {
-                s.push_str("    # a panic handler is not supposed to come back.\n");
-                s.push_str("    ud2\n");
-            } else {
-                // It came back anyway. The program said something has gone
-                // wrong; carrying on as if it had not is the one answer
-                // that is certainly false.
-                s.push_str("    mov rax, 231\n");
-                s.push_str("    mov rdi, 101\n");
-                s.push_str(&sys_instruction());
-                s.push_str("    hlt\n");
-            }
-        }
-        return s;
+    match crate::panic_table::layout() {
+        crate::panic_table::Layout::Whole => foreign_ending_asm(),
+        crate::panic_table::Layout::Parts => hosted_ending_asm(),
     }
-    if crate::prof::is_kernel() {
-        // No runtime at all. Somebody else decides what a panic means —
-        // that is exactly the SPEC §2 promise ("osum_panic, configurable").
-        // `osum_panic` is an external symbol; an undefined reference at
-        // link time is the honest outcome when a kernel never defines it.
-        // ROUND 89 gives a kernel the nicer option of a `#[panic_handler]`
-        // written in Firn (above); this stays for the kernels that already
-        // define the symbol in assembly.
-        let mut s = String::new();
-        for (label, _, _) in entries() {
-            s.push_str(&format!("{}:\n", label));
-            s.push_str(&format!("    call {}\n", OSUM_PANIC));
-            s.push_str("    # osum_panic is not supposed to come back; running\n");
-            s.push_str("    # into whatever comes next in .text would be silently\n");
-            s.push_str("    # wrong, so this traps instead of guessing.\n");
-            s.push_str("    ud2\n");
-        }
-        return s;
-    }
-    // `app`: build "<msg> (a=<N> b=<M>)\n" on the stack and write(2, ., .)
-    // then exit_group(101). No malloc, no std.* — this is the one place
-    // in the compiler allowed to hand-roll a decimal formatter, because
-    // it must work even in a program that imports nothing at all.
+}
+
+/// ROUND 89: the program brought its own ending: a `#[panic_handler]`, or in
+/// a kernel without one the external symbol `osum_panic` (an undefined
+/// reference at link time is the honest outcome when nobody defines it).
+/// `rdi, rsi, rdx, rcx, r8` is the System V order of `HANDLER_SIG`; `r9`
+/// carries the signedness for handlers written in assembly.
+fn foreign_ending_asm() -> String {
+    let callee = handler().map_or(OSUM_PANIC.to_string(), |h| crate::codegen_x86::label(&h));
     let mut s = String::new();
-    for (label, open, mid) in entries() {
+    for (label, _) in entries() {
         s.push_str(&format!("{}:\n", label));
-        s.push_str("    push rbx\n");
-        s.push_str("    push r12\n");
-        s.push_str("    push r13\n");
-        s.push_str("    push r14\n");
-        s.push_str("    push r15\n");
-        s.push_str("    mov r12, rdi\n");
-        s.push_str("    mov r13, rsi\n");
-        // ROUND 72, second pass: `r9` says whether the two numbers are to be
-        // read as unsigned. It has to survive both calls to
-        // `.Lpanic_i64_dec` (which clobbers rax/rcx/rdx/r8/r9), so it moves
-        // into a register the trampoline saved itself.
-        s.push_str("    mov r15, r9\n");
-        // `b` (rcx) is rescued BEFORE the first call to `.Lpanic_i64_dec`:
-        // that routine uses rcx/rdx itself as its own division scratch, so
-        // reading rcx again after the FIRST call (for `a`) would read
-        // whatever the digit loop left behind, not the real value of `b`.
-        s.push_str("    mov r14, rcx\n");
-        s.push_str("    sub rsp, 160\n");
-        s.push_str("    mov rbx, rsp\n");
-        lit_store(&mut s, open);
-        s.push_str("    mov rax, rdx\n");
-        s.push_str("    call .Lpanic_i64_dec\n");
-        lit_store(&mut s, mid);
-        s.push_str("    mov rax, r14\n");
-        s.push_str("    call .Lpanic_i64_dec\n");
-        lit_store(&mut s, ")\n");
-        s.push_str("    mov rax, 1\n");
-        s.push_str("    mov rdi, 2\n");
-        s.push_str("    mov rsi, r12\n");
-        s.push_str("    mov rdx, r13\n");
-        s.push_str(&sys_instruction());
-        s.push_str("    mov rax, 1\n");
-        s.push_str("    mov rdi, 2\n");
-        s.push_str("    lea rsi, [rsp]\n");
-        s.push_str("    mov rdx, rbx\n");
-        s.push_str("    sub rdx, rsp\n");
-        s.push_str(&sys_instruction());
-        // r14 is popped only AFTER both writes -- popping it earlier would
-        // shift rsp by 8 while rbx (the buffer's fixed base) stays where it
-        // was, throwing the second write's start address and length off by
-        // exactly that much (the bug this comment replaces).
-        s.push_str("    pop r15\n");
-        s.push_str("    pop r14\n");
-        s.push_str("    mov rax, 231\n");
-        s.push_str("    mov rdi, 101\n");
-        s.push_str(&sys_instruction());
-        s.push_str("    hlt\n");
+        s.push_str("    mov esi, dword ptr [rdi+4]\n");
+        s.push_str("    mov r8d, dword ptr [rdi+8]\n");
+        s.push_str("    mov r9d, dword ptr [rdi+12]\n");
+        s.push_str("    mov eax, dword ptr [rdi]\n");
+        s.push_str(&format!("    lea rdi, [rip + {}]\n", crate::panic_table::TEXTS));
+        s.push_str("    add rdi, rax\n");
+        s.push_str(&format!("    call {}\n", callee));
+        // A handler is not supposed to come back. Running into whatever
+        // comes next in .text would be silently wrong.
+        s.push_str(&if crate::prof::is_kernel() { "    ud2\n".to_string() } else { exit_asm() });
     }
-    // Helper: append the decimal (signed) text of `rax` at `[rbx]`,
-    // advance `rbx` past it. Clobbers rax/rcx/rdx/r8/r9. Two's
-    // complement makes `neg` on `i64::MIN` produce the right MAGNITUDE
-    // as an unsigned bit pattern (`-MIN mod 2^64 == 2^63`), so an
-    // unsigned `div` afterwards is correct for every possible `i64`,
-    // that one value included. ONE copy, shared by both entry points.
-    s.push_str(".Lpanic_i64_dec:\n");
-    // An UNSIGNED type never has a minus sign and never negates: its
-    // bit pattern IS the number. Only the signed reading looks at bit 63.
-    s.push_str("    test r15, r15\n");
-    s.push_str("    jnz .Lpanic_dec_nonneg\n");
-    s.push_str("    test rax, rax\n");
-    s.push_str("    jns .Lpanic_dec_nonneg\n");
-    s.push_str("    mov byte ptr [rbx], 45\n");
-    s.push_str("    inc rbx\n");
-    s.push_str("    neg rax\n");
-    s.push_str(".Lpanic_dec_nonneg:\n");
-    s.push_str("    mov r8, rbx\n");
-    s.push_str("    mov rcx, 10\n");
-    s.push_str("    test rax, rax\n");
-    s.push_str("    jnz .Lpanic_dec_loop\n");
-    s.push_str("    mov byte ptr [rbx], 48\n");
-    s.push_str("    inc rbx\n");
-    s.push_str("    jmp .Lpanic_dec_rev\n");
-    s.push_str(".Lpanic_dec_loop:\n");
-    s.push_str("    test rax, rax\n");
-    s.push_str("    jz .Lpanic_dec_rev\n");
-    s.push_str("    xor rdx, rdx\n");
-    s.push_str("    div rcx\n");
-    s.push_str("    add rdx, 48\n");
-    s.push_str("    mov byte ptr [rbx], dl\n");
-    s.push_str("    inc rbx\n");
-    s.push_str("    jmp .Lpanic_dec_loop\n");
-    s.push_str(".Lpanic_dec_rev:\n");
-    s.push_str("    mov rcx, rbx\n");
-    s.push_str("    dec rcx\n");
-    s.push_str(".Lpanic_dec_revloop:\n");
-    s.push_str("    cmp r8, rcx\n");
-    s.push_str("    jge .Lpanic_dec_done\n");
-    s.push_str("    mov al, byte ptr [r8]\n");
-    s.push_str("    mov dl, byte ptr [rcx]\n");
-    s.push_str("    mov byte ptr [r8], dl\n");
-    s.push_str("    mov byte ptr [rcx], al\n");
-    s.push_str("    inc r8\n");
-    s.push_str("    dec rcx\n");
-    s.push_str("    jmp .Lpanic_dec_revloop\n");
-    s.push_str(".Lpanic_dec_done:\n");
-    s.push_str("    ret\n");
     s
 }
+
+fn exit_asm() -> String {
+    format!("    mov rax, 231\n    mov rdi, 101\n{}    hlt\n", sys_instruction())
+}
+
+/// `app`: builds `<message> (a=<N> b=<M>)\n` on the stack, writes it with one
+/// `write(2)` and calls `exit_group(101)`. No malloc, no std.* -- it must work
+/// even in a program that imports nothing at all.
+///
+/// `rbx` = write position, `r12` = record, `r13`/`r14` = the two values,
+/// `r15` = 1 when they are unsigned, `ebp` = string id of the opening words.
+fn hosted_ending_asm() -> String {
+    let mut s = String::new();
+    for (label, words) in entries() {
+        s.push_str(&format!("{}:\n    mov ebp, {}\n", label, words));
+        if index_used() && *label == TRAMPOLINE {
+            s.push_str("    jmp .Lpanic_print\n");
+        }
+    }
+    let room = crate::panic_table::buffer_size();
+    s.push_str(&FORMATTER.replace("ROOM", &room.to_string()));
+    s.push_str(&sys_instruction());
+    s.push_str(&exit_asm());
+    s.push_str(&APPENDERS.replace("STRINGS", crate::panic_table::STRINGS).replace("TEXTS", crate::panic_table::TEXTS));
+    s
+}
+
+const FORMATTER: &str = "\
+.Lpanic_print:
+    mov r12, rdi
+    mov r13, rdx
+    mov r14, rcx
+    movzx r15d, word ptr [r12+10]
+    sub rsp, ROOM
+    and rsp, -16
+    mov rbx, rsp
+    movzx eax, word ptr [r12+8]
+    call .Lpanic_text
+    mov eax, dword ptr [r12]
+    test eax, eax
+    jz .Lpanic_values
+    movzx eax, word ptr [r12+6]
+    call .Lpanic_text
+    mov eax, dword ptr [r12]
+    call .Lpanic_colon_dec
+    movzx eax, word ptr [r12+4]
+    call .Lpanic_colon_dec
+.Lpanic_values:
+    mov eax, ebp
+    call .Lpanic_text
+    mov rax, r13
+    call .Lpanic_i64_dec
+    lea eax, [rbp+1]
+    call .Lpanic_text
+    mov rax, r14
+    call .Lpanic_i64_dec
+    mov byte ptr [rbx], 41
+    mov byte ptr [rbx+1], 10
+    add rbx, 2
+    mov rax, 1
+    mov rdi, 2
+    mov rsi, rsp
+    mov rdx, rbx
+    sub rdx, rsp
+";
+
+/// `.Lpanic_text`: appends the shared text number `eax`.
+///
+/// `.Lpanic_i64_dec`: appends the decimal text of `rax`. Two's complement
+/// makes `neg` on `i64::MIN` produce the right MAGNITUDE as an unsigned bit
+/// pattern, so the unsigned `div` is correct for that value too. An UNSIGNED
+/// type never negates: its bit pattern IS the number.
+const APPENDERS: &str = "\
+.Lpanic_text:
+    lea rsi, [rip + STRINGS]
+    mov ecx, dword ptr [rsi+rax*8+4]
+    mov eax, dword ptr [rsi+rax*8]
+    lea rsi, [rip + TEXTS]
+    add rsi, rax
+    mov rdi, rbx
+    rep movsb
+    mov rbx, rdi
+    ret
+.Lpanic_colon_dec:
+    mov byte ptr [rbx], 58
+    inc rbx
+.Lpanic_i64_dec:
+    test r15, r15
+    jnz .Lpanic_dec_nonneg
+    test rax, rax
+    jns .Lpanic_dec_nonneg
+    mov byte ptr [rbx], 45
+    inc rbx
+    neg rax
+.Lpanic_dec_nonneg:
+    mov r8, rbx
+    mov rcx, 10
+.Lpanic_dec_loop:
+    xor edx, edx
+    div rcx
+    add rdx, 48
+    mov byte ptr [rbx], dl
+    inc rbx
+    test rax, rax
+    jnz .Lpanic_dec_loop
+    mov rcx, rbx
+    dec rcx
+.Lpanic_dec_revloop:
+    cmp r8, rcx
+    jge .Lpanic_dec_done
+    mov al, byte ptr [r8]
+    mov dl, byte ptr [rcx]
+    mov byte ptr [r8], dl
+    mov byte ptr [rcx], al
+    inc r8
+    dec rcx
+    jmp .Lpanic_dec_revloop
+.Lpanic_dec_done:
+    ret
+";
 
 // --------------------------------------------------------- shared codegen ---
 //
@@ -531,31 +394,18 @@ impl SiteCounter {
     }
 }
 
-/// Jumps into the shared trampoline with the calling convention it expects.
-/// `code` is one of the `PANIC_*` constants; `msg_label` names a string
-/// already interned with [`intern`]; `a_reg`/`b_reg` hold the two original
-/// (64-bit sign extended) operand values.
-#[allow(clippy::too_many_arguments)]
-fn emit_trampoline_jump(
-    e: &mut Emitter,
-    code: u64,
-    msg_label: &str,
-    msg_text: &str,
-    a_reg: &str,
-    b_reg: &str,
-    unsigned: bool,
-) {
+/// Jumps into the shared trampoline at `entry` with the calling convention it
+/// expects. `code` is one of the `PANIC_*` constants; `a_reg`/`b_reg` hold
+/// the two original (64-bit sign extended) operand values.
+fn emit_trampoline_jump(e: &mut Emitter, entry: &str, code: u64, msg: &str, a_reg: &str, b_reg: &str, unsigned: bool) {
     if a_reg != "rdx" {
         e.line(&format!("mov rdx, {}", a_reg));
     }
     if b_reg != "rcx" {
         e.line(&format!("mov rcx, {}", b_reg));
     }
-    e.line(&format!("lea rdi, [rip + {}]", msg_label));
-    e.line(&format!("mov esi, {}", msg_len(msg_text)));
-    e.line(&format!("mov r8, {}", code));
-    e.line(&format!("mov r9, {}", u32::from(unsigned)));
-    e.line(&format!("jmp {}", TRAMPOLINE));
+    e.line(&format!("lea rdi, [rip + {}]", intern(msg, code, unsigned)));
+    e.line(&format!("jmp {}", entry));
 }
 
 fn panic_code_of(op: BinOp) -> u64 {
@@ -603,9 +453,7 @@ pub(crate) fn emit_checked_bin(
     restore: &dyn Fn(&mut Emitter),
 ) {
     let bits = ty.bits();
-    let label = intern(msg);
     let uid = site.next();
-    let site_label = format!(".Lchksite{}", uid);
     match op {
         BinOp::Add => e.line(&format!("add {}, {}", narrow("rax", bits), narrow("rcx", bits))),
         BinOp::Sub => e.line(&format!("sub {}, {}", narrow("rax", bits), narrow("rcx", bits))),
@@ -674,7 +522,6 @@ fn emit_check_branch(
     uid: String,
     restore: &dyn Fn(&mut Emitter),
 ) {
-    let label = intern(msg);
     let site_label = format!(".Lchksite{}", uid);
     e.line(&format!("j{} {}", condition, site_label));
     e.cold_raw(&format!("{}:", site_label));
@@ -691,7 +538,7 @@ fn emit_check_branch(
     cold.push_str(&tmp.out);
     e.cold = cold;
     let mut arm = Emitter::default();
-    emit_trampoline_jump(&mut arm, panic_code_of(op), &label, msg, "rdx", "rcx", !ty.signed());
+    emit_trampoline_jump(&mut arm, TRAMPOLINE, panic_code_of(op), msg, "rdx", "rcx", !ty.signed());
     e.cold.push_str(&arm.out);
 }
 
@@ -719,12 +566,11 @@ pub(crate) fn emit_checked_div(
     let site_range = format!(".Lchksiter{}", uid);
     // ROUND 90: no rescue on the stack. Both failure arms reload.
     let cold_arm = |e: &mut Emitter, lbl: &str, code: u64, msg: &str, unsigned: bool| {
-        let label = intern(msg);
         e.cold_raw(&format!("{}:", lbl));
         e.cold_loc_here();
         let mut tmp = Emitter::default();
         restore(&mut tmp);
-        emit_trampoline_jump(&mut tmp, code, &label, msg, "rdx", "rcx", unsigned);
+        emit_trampoline_jump(&mut tmp, TRAMPOLINE, code, msg, "rdx", "rcx", unsigned);
         let arm = tmp.out;
         e.cold.push_str(&arm);
     };
@@ -845,7 +691,6 @@ pub(crate) fn emit_checked_cast(
             e.line(&format!("{} rax, {}", ext, narrow("rax", to_bits)));
         }
     }
-    let label = intern(msg);
     e.cold_raw(&format!("{}:", site_label));
     // ROUND 94: the panic arm is the code of the same source line as the
     // operation it belongs to -- it only stands behind the `ret`.
@@ -854,7 +699,7 @@ pub(crate) fn emit_checked_cast(
     restore(&mut tmp);
     // A cast has ONE value; the message never prints "b=" for it, the
     // repeated number is a harmless redundancy (see the module note).
-    emit_trampoline_jump(&mut tmp, PANIC_CAST, &label, msg, "rdx", "rdx", !from.signed());
+    emit_trampoline_jump(&mut tmp, TRAMPOLINE, PANIC_CAST, msg, "rdx", "rdx", !from.signed());
     let arm = tmp.out;
     e.cold.push_str(&arm);
 }
@@ -871,7 +716,6 @@ pub(crate) fn emit_checked_cast(
 /// untouched; the caller stores it exactly as for an unchecked one.
 pub(crate) fn emit_checked_idx(e: &mut Emitter, len: u64, msg: &str, site: &mut SiteCounter) {
     note_index_site();
-    let label = intern(msg);
     let uid = site.next();
     let ok = format!(".Lchkidx{}", uid);
     // TWO instructions on the path that is taken, not three: `cmp r64,
@@ -894,16 +738,7 @@ pub(crate) fn emit_checked_idx(e: &mut Emitter, len: u64, msg: &str, site: &mut 
     if immediate {
         e.line(&format!("mov rcx, {}", len));
     }
-    emit_trampoline_jump_to(
-        e,
-        TRAMPOLINE_INDEX,
-        PANIC_INDEX,
-        &label,
-        msg,
-        "rax",
-        "rcx",
-        true,
-    );
+    emit_trampoline_jump(e, TRAMPOLINE_INDEX, PANIC_INDEX, msg, "rax", "rcx", true);
     e.raw(&format!("{}:", ok));
 }
 
@@ -911,12 +746,11 @@ pub(crate) fn emit_checked_idx(e: &mut Emitter, len: u64, msg: &str, site: &mut 
 /// in `rax` and the length in `rcx`; one unsigned compare decides both ends.
 pub(crate) fn emit_checked_idx_v(e: &mut Emitter, msg: &str, site: &mut SiteCounter) {
     note_index_site();
-    let label = intern(msg);
     let uid = site.next();
     let ok = format!(".Lchkidx{}", uid);
     e.line("cmp rax, rcx");
     e.line(&format!("jb {}", ok));
-    emit_trampoline_jump_to(e, TRAMPOLINE_INDEX, PANIC_INDEX, &label, msg, "rax", "rcx", true);
+    emit_trampoline_jump(e, TRAMPOLINE_INDEX, PANIC_INDEX, msg, "rax", "rcx", true);
     e.raw(&format!("{}:", ok));
 }
 
@@ -929,7 +763,6 @@ pub(crate) fn emit_checked_idx_cold(
     restore: &dyn Fn(&mut Emitter),
 ) {
     note_index_site();
-    let label = intern(msg);
     let site_label = format!(".Lchksite{}", site.next());
     e.line(&format!("cmp {}, {}", idx, len));
     e.line(&format!("jae {}", site_label));
@@ -939,33 +772,6 @@ pub(crate) fn emit_checked_idx_cold(
     restore(&mut tmp);
     e.cold.push_str(&tmp.out);
     let mut arm = Emitter::default();
-    emit_trampoline_jump_to(&mut arm, TRAMPOLINE_INDEX, PANIC_INDEX, &label, msg, "rdx", "rcx", true);
+    emit_trampoline_jump(&mut arm, TRAMPOLINE_INDEX, PANIC_INDEX, msg, "rdx", "rcx", true);
     e.cold.push_str(&arm.out);
-}
-
-/// Like [`emit_trampoline_jump`], but into a NAMED entry point — round 89
-/// gave the trampoline a second one so that a bounds panic can say
-/// `index=`/`len=` instead of `a=`/`b=`.
-#[allow(clippy::too_many_arguments)]
-fn emit_trampoline_jump_to(
-    e: &mut Emitter,
-    entry: &str,
-    code: u64,
-    msg_label: &str,
-    msg_text: &str,
-    a_reg: &str,
-    b_reg: &str,
-    unsigned: bool,
-) {
-    if a_reg != "rdx" {
-        e.line(&format!("mov rdx, {}", a_reg));
-    }
-    if b_reg != "rcx" {
-        e.line(&format!("mov rcx, {}", b_reg));
-    }
-    e.line(&format!("lea rdi, [rip + {}]", msg_label));
-    e.line(&format!("mov esi, {}", msg_len(msg_text)));
-    e.line(&format!("mov r8, {}", code));
-    e.line(&format!("mov r9, {}", u32::from(unsigned)));
-    e.line(&format!("jmp {}", entry));
 }

@@ -2977,9 +2977,10 @@ pub fn lower(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Module> 
 }
 
 /// **r714** -- lowering that starts at the roots of `prune.rs` and lowers a
-/// function only when something already lowered refers to it. The result is
-/// the module `lower` + `prune::prune` produce (same functions, same order),
-/// without ever lowering the ~700 library functions a script never calls.
+/// function only when something already lowered refers to it (same order as
+/// `lower`), so the library functions a program never calls cost nothing.
+/// The runtime functions the ownership pass inserts calls of are not referred
+/// to yet; they join as soon as a lowered function allocates.
 pub fn lower_reach(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Module> {
     let lambdas = crate::fnval::collect(prog);
     let n = prog.funcs.len();
@@ -3008,9 +3009,7 @@ pub fn lower_reach(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Mo
     };
     for (i, d) in prog.funcs.iter().enumerate() {
         if d.extern_info.is_none()
-            && (d.name == "main"
-                || crate::core::has_interrupt(d)
-                || crate::extfn::export_link_name(&d.name).is_some())
+            && (crate::core::has_interrupt(d) || crate::prune::is_entry(&d.name))
         {
             push(i, &mut queued, &mut stack);
         }
@@ -3022,6 +3021,7 @@ pub fn lower_reach(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Mo
     }
     let mut done: Vec<Option<Func>> = (0..total).map(|_| None).collect();
     let mut ok = true;
+    let mut own_runtime = false;
     while let Some(i) = stack.pop() {
         let lowered = if i < n {
             lower_fn(&prog.funcs[i], info, dg)
@@ -3047,6 +3047,10 @@ pub fn lower_reach(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Mo
                     &|nm| by_label.get(nm).copied(),
                     &mut refs,
                 );
+                if !own_runtime && crate::own::fir::wants_runtime(&f) {
+                    own_runtime = true;
+                    refs.extend(crate::own::fir::root_names().iter().filter_map(|s| by_name.get(s.as_str()).copied()));
+                }
                 for j in refs {
                     push(j, &mut queued, &mut stack);
                 }
