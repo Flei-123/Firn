@@ -51,6 +51,7 @@ Format: `area | entry file | purpose | call`. Import path = file path without `l
 
 ## Compression (lib/compress, lib/zip) — docs/COMPRESSION.md
 - `compress/auto.fi` | detect + decode any format, whole or streaming | `auto.decompress_limited(p, n, max, &out)`
+- `compress/flate/` (the one DEFLATE inflater, used by `std/deflate.fi` and `compress/gzip.fi`), `compress/crc32_slice.fi` (the one CRC-32)
 - `compress/gzip.fi zstd.fi zstd_enc.fi lzma.fi lzma_enc.fi bz2.fi brotli.fi lz4.fi snappy.fi`, `zip/zip.fi`, `std/deflate.fi`
 
 ## Media

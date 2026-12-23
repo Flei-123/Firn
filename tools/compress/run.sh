@@ -38,6 +38,9 @@ echo "-- dev-fast: the full corpus (decode, encode, hostile, dictionaries)"
 build probe_dev || exit 1
 python3 tools/compress/check.py "$W/probe_dev" || rc=1
 
+echo "-- the shared DEFLATE core (std.deflate and compress.gzip) against zlib"
+python3 tools/compress/flate_diff.py "$W/probe_dev" 150 1 || rc=1
+
 echo "-- release-fast and release-safe: decode and encode"
 build probe_fast --opt-level=release-fast || exit 1
 build probe_safe --opt-level=release-safe || exit 1

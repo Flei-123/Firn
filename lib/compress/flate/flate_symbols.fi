@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/compress/flate/flate_symbols.fi -- the symbols of one Huffman block.
+//
+// `fast_symbols` is the hot loop: it runs while the input chunk and the output
+// buffer have enough slack that nothing has to be checked inside one round.
+// `careful_symbol` decodes exactly one symbol with every check; it covers chunk
+// boundaries, the end of the input, the output limit and buffer growth.
+import std.rt
+import compress.flate.flate_input
+import compress.flate.flate_tables
+
+export { FL_END, FL_PAUSE, FL_DATA, FL_TRUNCATED, FL_TOOLARGE, FL_NOMEM, OUT_SLACK, FlateOut, FlateCode, run_symbols }
+
+const FL_END: u32 = 0
+const FL_PAUSE: u32 = 1 // `stop` reached, call again
+const FL_DATA: u32 = 2
+const FL_TRUNCATED: u32 = 3
+const FL_TOOLARGE: u32 = 4
+const FL_NOMEM: u32 = 5
+const FL_AGAIN: u32 = 6 // internal: keep decoding
+
+// Longest match (258), three literals before it and the up to seven octets the
+// eight octet copy writes past the end.
+const OUT_SLACK: usize = 280
+// Two refills of eight octets each per round of the fast loop.
+const IN_SLACK: usize = 24
+const GROW_STEP: usize = 65536
+
+// Where the output goes: `floor` is the lowest index a distance may reach,
+// `limit` the index the output must not pass, `stop` where to pause.
+struct FlateOut {
+    buf: *mut rt.Buf,
+    floor: usize,
+    limit: usize,
+    stop: usize,
+}
+
+struct FlateCode {
+    lt: u64,
+    dt: u64,
+    lmask: u64,
+    dmask: u64,
+}
+
+// Base plus extra bits of a length or distance entry; `bits` is the bit buffer
+// from before the entry was consumed.
+#[inline]
+fn entry_value(e: u64, bits: u64) -> usize {
+    let raw: u64 = bits & (((1 as u64) << (e & 63)) - 1)
+    return (((e >> 12) & 0x7FFF) + (raw >> ((e >> 8) & 15))) as usize
+}
+
+#[inline]
+fn sub_index(e: u64, bits: u64) -> usize {
+    return (((e >> 12) & 0x7FFF) + (bits & (((1 as u64) << ((e >> 8) & 15)) - 1))) as usize
+}
+
+// Copies `len` octets from `dist` back; may write up to 7 octets past the end.
+#[inline]
+fn copy_match(dst: u64, at: usize, dist: usize, len: usize) {
+    var to: u64 = dst + at as u64
+    let end: u64 = to + len as u64
+    var step: u64 = 8
+    if dist < 8 {
+        // a short period: each store lays down the next `dist` correct octets
+        step = dist as u64
+    }
+    if dist == 1 {
+        let fill: u64 = (rt.ld8(to - 1, 0) as u64) *% 0x0101010101010101
+        while to < end {
+            rt.st64(to, 0, fill)
+            to = to + 8
+        }
+        return
+    }
+    while to < end {
+        rt.st64(to, 0, rt.ld64(to - dist as u64, 0))
+        to = to + step
+    }
+}
+
+// Returns FL_AGAIN when the slack is used up, otherwise the block's outcome.
+fn fast_symbols(s: *mut flate_input.FlateIn, c: *mut FlateCode, o: *mut FlateOut) -> u32 {
+    unsafe {
+        let b: *mut rt.Buf = (*o).buf
+        var op: usize = (*b).len
+        var room: usize = (*b).cap
+        if (*o).limit < room {
+            room = (*o).limit
+        }
+        if room < op + OUT_SLACK || (*s).n < (*s).pos + IN_SLACK {
+            return FL_AGAIN
+        }
+        var op_end: usize = room - OUT_SLACK
+        if (*o).stop < op_end {
+            op_end = (*o).stop
+        }
+        let in_end: usize = (*s).n - IN_SLACK
+        let p: u64 = (*s).p
+        var pos: usize = (*s).pos
+        var bb: u64 = (*s).bb
+        var bc: usize = (*s).bc
+        let dst: u64 = (*b).ptr
+        let lt: u64 = (*c).lt
+        let dt: u64 = (*c).dt
+        let lmask: u64 = (*c).lmask
+        let dmask: u64 = (*c).dmask
+        let floor: usize = (*o).floor
+        var status: u32 = FL_AGAIN
+        while pos <= in_end && op < op_end {
+            bb = bb | (rt.ld64(p + pos as u64, 0) << (bc as u64))
+            pos = pos + ((63 - bc) >> 3)
+            bc = bc | 56
+            var e: u64 = rt.ld32(lt, (bb & lmask) as usize) as u64
+            if (e & flate_tables.ENT_LIT) != 0 {
+                bb = bb >> (e & 63)
+                bc = bc - (e & 63) as usize
+                rt.st8(dst, op, ((e >> 16) & 255) as u8)
+                op = op + 1
+                e = rt.ld32(lt, (bb & lmask) as usize) as u64
+                if (e & flate_tables.ENT_LIT) != 0 {
+                    bb = bb >> (e & 63)
+                    bc = bc - (e & 63) as usize
+                    rt.st8(dst, op, ((e >> 16) & 255) as u8)
+                    op = op + 1
+                    e = rt.ld32(lt, (bb & lmask) as usize) as u64
+                    if (e & flate_tables.ENT_LIT) != 0 {
+                        bb = bb >> (e & 63)
+                        bc = bc - (e & 63) as usize
+                        rt.st8(dst, op, ((e >> 16) & 255) as u8)
+                        op = op + 1
+                        continue
+                    }
+                }
+                // length plus distance need up to 48 bits; `e` stays valid
+                bb = bb | (rt.ld64(p + pos as u64, 0) << (bc as u64))
+                pos = pos + ((63 - bc) >> 3)
+                bc = bc | 56
+            }
+            if (e & flate_tables.ENT_EXC) != 0 {
+                if (e & flate_tables.ENT_SUB) != 0 {
+                    bb = bb >> (e & 63)
+                    bc = bc - (e & 63) as usize
+                    e = rt.ld32(lt, sub_index(e, bb)) as u64
+                    if (e & flate_tables.ENT_LIT) != 0 {
+                        bb = bb >> (e & 63)
+                        bc = bc - (e & 63) as usize
+                        rt.st8(dst, op, ((e >> 16) & 255) as u8)
+                        op = op + 1
+                        continue
+                    }
+                }
+                if (e & flate_tables.ENT_EXC) != 0 {
+                    bb = bb >> (e & 63)
+                    bc = bc - (e & 63) as usize
+                    status = FL_DATA
+                    if (e & flate_tables.ENT_EOB) != 0 {
+                        status = FL_END
+                    }
+                    break
+                }
+            }
+            let len: usize = entry_value(e, bb)
+            bb = bb >> (e & 63)
+            bc = bc - (e & 63) as usize
+            var d: u64 = rt.ld32(dt, (bb & dmask) as usize) as u64
+            if (d & flate_tables.ENT_EXC) != 0 {
+                if (d & flate_tables.ENT_SUB) != 0 {
+                    bb = bb >> (d & 63)
+                    bc = bc - (d & 63) as usize
+                    d = rt.ld32(dt, sub_index(d, bb)) as u64
+                }
+                if (d & flate_tables.ENT_EXC) != 0 {
+                    status = FL_DATA
+                    break
+                }
+            }
+            let dist: usize = entry_value(d, bb)
+            bb = bb >> (d & 63)
+            bc = bc - (d & 63) as usize
+            if dist > op - floor {
+                status = FL_DATA
+                break
+            }
+            copy_match(dst, op, dist, len)
+            op = op + len
+        }
+        (*s).pos = pos
+        (*s).bb = bb
+        (*s).bc = bc
+        (*b).len = op
+        return status
+    }
+}
+
+fn take(s: *mut flate_input.FlateIn, k: u64) {
+    unsafe {
+        (*s).bb = (*s).bb >> k
+        (*s).bc = (*s).bc - k as usize
+    }
+}
+
+// The entry for the next code of the table at `t`, consumed.
+fn next_entry(s: *mut flate_input.FlateIn, t: u64, mask: u64) -> u64 {
+    unsafe {
+        var e: u64 = rt.ld32(t, ((*s).bb & mask) as usize) as u64
+        if (e & flate_tables.ENT_SUB) != 0 && (e & flate_tables.ENT_LIT) == 0 {
+            take(s, e & 63)
+            e = rt.ld32(t, sub_index(e, (*s).bb)) as u64
+        }
+        return e
+    }
+}
+
+fn grow(b: *mut rt.Buf) -> bool {
+    unsafe {
+        if (*b).cap >= (*b).len + OUT_SLACK {
+            return true
+        }
+        var want: usize = (*b).cap * 2
+        if want < (*b).len + GROW_STEP {
+            want = (*b).len + GROW_STEP
+        }
+        rt.buf_reserve(b, want)
+        return (*b).cap >= (*b).len + OUT_SLACK
+    }
+}
+
+// The match that follows the length entry `e`.
+fn careful_match(s: *mut flate_input.FlateIn, c: *mut FlateCode, o: *mut FlateOut, e: u64) -> u32 {
+    unsafe {
+        let b: *mut rt.Buf = (*o).buf
+        let len: usize = entry_value(e, (*s).bb)
+        take(s, e & 63)
+        flate_input.in_refill(s)
+        let d: u64 = next_entry(s, (*c).dt, (*c).dmask)
+        if (d & flate_tables.ENT_EXC) != 0 {
+            take(s, d & 63)
+            if flate_input.in_exhausted(s) {
+                return FL_TRUNCATED
+            }
+            return FL_DATA
+        }
+        let dist: usize = entry_value(d, (*s).bb)
+        take(s, d & 63)
+        if flate_input.in_exhausted(s) {
+            return FL_TRUNCATED
+        }
+        if dist > (*b).len - (*o).floor {
+            return FL_DATA
+        }
+        if (*b).len + len > (*o).limit {
+            return FL_TOOLARGE
+        }
+        copy_match((*b).ptr, (*b).len, dist, len)
+        (*b).len = (*b).len + len
+        return FL_AGAIN
+    }
+}
+
+fn careful_symbol(s: *mut flate_input.FlateIn, c: *mut FlateCode, o: *mut FlateOut) -> u32 {
+    unsafe {
+        let b: *mut rt.Buf = (*o).buf
+        if (*b).len >= (*o).stop {
+            return FL_PAUSE
+        }
+        if !grow(b) {
+            return FL_NOMEM
+        }
+        if (*s).bc < 48 {
+            flate_input.in_refill(s)
+        }
+        let e: u64 = next_entry(s, (*c).lt, (*c).lmask)
+        if (e & (flate_tables.ENT_LIT | flate_tables.ENT_EXC)) == 0 {
+            return careful_match(s, c, o, e)
+        }
+        take(s, e & 63)
+        if flate_input.in_exhausted(s) {
+            return FL_TRUNCATED
+        }
+        if (e & flate_tables.ENT_LIT) == 0 {
+            if (e & flate_tables.ENT_EOB) != 0 {
+                return FL_END
+            }
+            return FL_DATA
+        }
+        if (*b).len >= (*o).limit {
+            return FL_TOOLARGE
+        }
+        rt.st8((*b).ptr, (*b).len, ((e >> 16) & 255) as u8)
+        (*b).len = (*b).len + 1
+        return FL_AGAIN
+    }
+}
+
+// Decodes until the block ends, `stop` is reached or an error occurs.
+fn run_symbols(s: *mut flate_input.FlateIn, c: *mut FlateCode, o: *mut FlateOut) -> u32 {
+    while true {
+        var status: u32 = fast_symbols(s, c, o)
+        if status == FL_AGAIN {
+            status = careful_symbol(s, c, o)
+        }
+        if status != FL_AGAIN {
+            return status
+        }
+    }
+    return FL_DATA
+}

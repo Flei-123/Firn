@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/compress/flate/flate_tables.fi -- two level decode tables for the prefix
+// codes of DEFLATE.
+//
+// One entry is a u32:
+//   literal / code length symbol  LIT | symbol << 16 | code bits
+//   length or distance            base << 12 | code bits << 8 | code + extra bits
+//   sub table link                EXC | SUB | offset << 12 | sub bits << 8 | main bits
+//   end of block / invalid        EXC | EOB | code bits  /  EXC
+// The low six bits are always the number of bits the entry consumes.
+import std.rt
+
+export {
+    ENT_LIT, ENT_EXC, ENT_SUB, ENT_EOB,
+    KIND_PRECODE, KIND_LITLEN, KIND_DIST,
+    LITLEN_BITS, DIST_BITS, PRECODE_BITS, LITLEN_CAP, DIST_CAP, PRECODE_CAP,
+    build_table,
+}
+
+const ENT_LIT: u64 = 0x80000000
+const ENT_EXC: u64 = 0x40000000
+const ENT_SUB: u64 = 0x20000000
+const ENT_EOB: u64 = 0x10000000
+
+const KIND_PRECODE: u32 = 0
+const KIND_LITLEN: u32 = 1
+const KIND_DIST: u32 = 2
+
+const LITLEN_BITS: usize = 11
+const DIST_BITS: usize = 8
+const PRECODE_BITS: usize = 7
+// Worst case sizes of main plus sub tables for these main widths (zlib's
+// `enough` program: 288 symbols / 11 bits and 32 symbols / 8 bits, 15 max).
+const LITLEN_CAP: usize = 2342
+const DIST_CAP: usize = 402
+const PRECODE_CAP: usize = 128
+
+static LBASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99,
+    115, 131, 163, 195, 227, 258]
+static LEXT: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+static DBASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025,
+    1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+static DEXT: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+    13, 13]
+
+fn symbol_entry(kind: u32, sym: usize, bits: usize) -> u32 {
+    let b: u32 = bits as u32
+    if kind == KIND_PRECODE || (kind == KIND_LITLEN && sym < 256) {
+        return (ENT_LIT as u32) | ((sym as u32) << 16) | b
+    }
+    if kind == KIND_DIST {
+        if sym >= 30 {
+            return ENT_EXC as u32
+        }
+        return ((DBASE[sym] as u32) << 12) | (b << 8) | (b + (DEXT[sym] as u32))
+    }
+    if sym == 256 {
+        return (ENT_EXC as u32) | (ENT_EOB as u32) | b
+    }
+    if sym > 285 {
+        return ENT_EXC as u32 // 286/287 own codes and are never valid
+    }
+    return ((LBASE[sym - 257] as u32) << 12) | (b << 8) | (b + (LEXT[sym - 257] as u32))
+}
+
+// The low `bits` bits of `code` in reverse order (the stream is LSB first).
+fn reverse(code: u32, bits: usize) -> usize {
+    var v: u32 = code
+    v = ((v & 0x5555) << 1) | ((v >> 1) & 0x5555)
+    v = ((v & 0x3333) << 2) | ((v >> 2) & 0x3333)
+    v = ((v & 0x0F0F) << 4) | ((v >> 4) & 0x0F0F)
+    v = ((v & 0x00FF) << 8) | ((v >> 8) & 0x00FF)
+    return (v >> ((16 - bits) as u32)) as usize
+}
+
+// The rule of zlib: never over-subscribed; incomplete only for a literal or
+// distance code whose single code has one bit (or that has none at all).
+fn code_is_valid(count: *mut [u32; 16], longest: usize, kind: u32) -> bool {
+    unsafe {
+        var left: i32 = 1
+        var l: usize = 1
+        while l < 16 {
+            left = left * 2 - ((*count)[l] as i32)
+            if left < 0 {
+                return false
+            }
+            l = l + 1
+        }
+        return left == 0 || (kind != KIND_PRECODE && longest <= 1)
+    }
+}
+
+// Symbols with a code, ordered by (length, value). Returns how many.
+fn sort_symbols(lens: u64, n: usize, count: *mut [u32; 16], sorted: *mut [u16; 288]) -> usize {
+    unsafe {
+        var offs: [u32; 16] = [0; 16]
+        var l: usize = 1
+        while l < 15 {
+            offs[l + 1] = offs[l] + (*count)[l]
+            l = l + 1
+        }
+        var s: usize = 0
+        while s < n {
+            let sl: usize = rt.ld8(lens, s) as usize
+            if sl != 0 {
+                (*sorted)[offs[sl] as usize] = s as u16
+                offs[sl] = offs[sl] + 1
+            }
+            s = s + 1
+        }
+        return (offs[15]) as usize
+    }
+}
+
+fn fill(t: u64, from: usize, step: usize, end: usize, e: u32) {
+    var i: usize = from
+    while i < end {
+        rt.st32(t, i, e)
+        i = i + step
+    }
+}
+
+// Width of the sub table that starts with a code of `len` bits: as wide as the
+// remaining codes of this prefix need.
+fn sub_width(count: *mut [u32; 16], len: usize, main: usize, longest: usize) -> usize {
+    unsafe {
+        var width: usize = len - main
+        var room: i32 = (1 as i32) << (width as i32)
+        while width + main < longest {
+            room = room - ((*count)[width + main] as i32)
+            if room <= 0 {
+                break
+            }
+            width = width + 1
+            room = room * 2
+        }
+        return width
+    }
+}
+
+// Builds the table of the code given by `n` code lengths at `lens` into the
+// u32 array at `t` (`cap` entries). Returns the width of the main table, or 0
+// when the lengths are not a usable code.
+fn build_table(lens: u64, n: usize, kind: u32, max_bits: usize, t: u64, cap: usize) -> usize {
+    var count: [u32; 16] = [0; 16]
+    var i: usize = 0
+    while i < n {
+        let l: usize = rt.ld8(lens, i) as usize
+        count[l] = count[l] + 1
+        i = i + 1
+    }
+    var longest: usize = 15
+    while longest > 0 && count[longest] == 0 {
+        longest = longest - 1
+    }
+    if !code_is_valid(&count, longest, kind) {
+        return 0
+    }
+    var main: usize = max_bits
+    if longest < main {
+        main = longest
+    }
+    if main == 0 {
+        main = 1
+    }
+    fill(t, 0, 1, (1 as usize) << (main as usize), ENT_EXC as u32)
+    var sorted: [u16; 288] = [0; 288]
+    let used: usize = sort_symbols(lens, n, &count, &sorted)
+    var code: u32 = 0
+    var len: usize = 1
+    var next: usize = (1 as usize) << (main as usize)
+    var prefix: usize = 0xFFFFFFFF
+    var sub: usize = 0
+    var width: usize = 0
+    var k: usize = 0
+    while k < used {
+        let sym: usize = sorted[k] as usize
+        let sl: usize = rt.ld8(lens, sym) as usize
+        code = code << ((sl - len) as u32)
+        len = sl
+        let rev: usize = reverse(code, sl)
+        if sl <= main {
+            fill(t, rev, (1 as usize) << (sl as usize), (1 as usize) << (main as usize), symbol_entry(kind, sym, sl))
+        } else {
+            let low: usize = rev & (((1 as usize) << (main as usize)) - 1)
+            if low != prefix {
+                prefix = low
+                width = sub_width(&count, sl, main, longest)
+                sub = next
+                next = next + ((1 as usize) << (width as usize))
+                if next > cap {
+                    return 0
+                }
+                let link: u32 = (ENT_EXC as u32) | (ENT_SUB as u32) | ((sub as u32) << 12) | ((width as u32) << 8)
+                rt.st32(t, low, link | (main as u32))
+            }
+            let e: u32 = symbol_entry(kind, sym, sl - main)
+            fill(t + (sub * 4) as u64, rev >> (main as usize), (1 as usize) << ((sl - main) as usize),
+                (1 as usize) << (width as usize), e)
+        }
+        count[sl] = count[sl] - 1
+        code = code + 1
+        k = k + 1
+    }
+    return main
+}

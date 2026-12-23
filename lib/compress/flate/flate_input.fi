@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/compress/flate/flate_input.fi -- the bit input of a DEFLATE stream (least
+// significant bit first) over one or more memory chunks.
+//
+// `more(ctx)` brings the next chunk (it updates p/n/pos) and returns false at
+// the end. Past the end the reader supplies zero bits and counts them, so a
+// decoder tests `in_exhausted` where convenient instead of after every bit.
+//
+// Invariant: bits of `bb` above `bc` are either zero or the next octets of the
+// CURRENT chunk, so OR-ing the same octets in again is harmless.
+import std.rt
+
+export { FlateIn, in_new, in_mem, in_refill, in_bits, in_exhausted, in_align }
+
+struct FlateIn {
+    p: u64,
+    n: usize,
+    pos: usize,
+    bb: u64,
+    bc: usize,
+    pad: usize,
+    more: fn(u64) -> bool,
+    ctx: u64,
+}
+
+fn no_more(ctx: u64) -> bool {
+    return false
+}
+
+// An input fed chunk by chunk through `more`.
+fn in_new(more: fn(u64) -> bool) -> FlateIn {
+    return FlateIn { p: 0, n: 0, pos: 0, bb: 0, bc: 0, pad: 0, more: more, ctx: 0 }
+}
+
+fn in_mem(p: u64, n: usize) -> FlateIn {
+    return FlateIn { p: p, n: n, pos: 0, bb: 0, bc: 0, pad: 0, more: no_more, ctx: 0 }
+}
+
+// Refills to 56..63 bits.
+fn in_refill(s: *mut FlateIn) {
+    unsafe {
+        if (*s).pos + 8 <= (*s).n {
+            (*s).bb = (*s).bb | (rt.ld64((*s).p + (*s).pos as u64, 0) << ((*s).bc as u64))
+            (*s).pos = (*s).pos + ((63 - (*s).bc) >> 3)
+            (*s).bc = (*s).bc | 56
+            return
+        }
+        refill_octets(s)
+    }
+}
+
+fn refill_octets(s: *mut FlateIn) {
+    unsafe {
+        // `< 56`, not `<= 56`: 64 bits would make the next shift count invalid
+        while (*s).bc < 56 {
+            if (*s).pos < (*s).n {
+                (*s).bb = (*s).bb | ((rt.ld8((*s).p, (*s).pos) as u64) << ((*s).bc as u64))
+                (*s).pos = (*s).pos + 1
+                (*s).bc = (*s).bc + 8
+            } else {
+                let more: fn(u64) -> bool = (*s).more
+                if !more((*s).ctx) {
+                    (*s).pad = (*s).pad + 8
+                    (*s).bc = (*s).bc + 8
+                }
+            }
+        }
+    }
+}
+
+// Takes 0..32 bits.
+#[inline]
+fn in_bits(s: *mut FlateIn, k: usize) -> u64 {
+    unsafe {
+        if (*s).bc < k {
+            in_refill(s)
+        }
+        let v: u64 = (*s).bb & (((1 as u64) << (k as u64)) - 1)
+        (*s).bb = (*s).bb >> (k as u64)
+        (*s).bc = (*s).bc - k
+        return v
+    }
+}
+
+// Were bits consumed that the input never had?
+#[inline]
+fn in_exhausted(s: *mut FlateIn) -> bool {
+    unsafe {
+        return (*s).bc < (*s).pad
+    }
+}
+
+// Drops the bits up to the next octet boundary.
+fn in_align(s: *mut FlateIn) {
+    unsafe {
+        let r: usize = (*s).bc % 8
+        (*s).bb = (*s).bb >> (r as u64)
+        (*s).bc = (*s).bc - r
+    }
+}

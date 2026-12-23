@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/compress/flate/flate_stream.fi -- raw DEFLATE (RFC 1951): block headers,
+// stored blocks and the driver around the symbol loop. The one inflater behind
+// std.deflate (whole buffer) and compress.gzip (streaming).
+//
+//     var f: flate_stream.Flate = flate_stream.flate_new(flate_input.in_mem(p, n))
+//     let st: u32 = flate_stream.flate_run(&f, &o)   // FL_END / FL_PAUSE / error
+import std.rt
+import compress.flate.flate_input
+import compress.flate.flate_tables
+import compress.flate.flate_symbols
+
+export { Flate, flate_new, flate_restart, flate_run }
+
+const PHASE_HEADER: u32 = 0
+const PHASE_STORED: u32 = 1
+const PHASE_CODES: u32 = 2
+const PHASE_DONE: u32 = 3
+const ENDBLOCK: usize = 256
+
+static CLORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+struct Flate {
+    src: flate_input.FlateIn,
+    phase: u32,
+    last: bool, // the current block is the final one
+    left: usize, // octets left in a stored block
+    lbits: usize,
+    dbits: usize,
+    fixed: bool, // the tables hold the fixed code already
+    lt: [u32; 2342], // flate_tables.LITLEN_CAP
+    dt: [u32; 402], // flate_tables.DIST_CAP
+}
+
+fn flate_new(src: flate_input.FlateIn) -> Flate {
+    return Flate { src: src, phase: PHASE_HEADER, last: false, left: 0, lbits: 0, dbits: 0, fixed: false,
+        lt: [0; 2342], dt: [0; 402] }
+}
+
+// The next stream on the same input (another gzip member).
+fn flate_restart(f: *mut Flate) {
+    unsafe {
+        (*f).phase = PHASE_HEADER
+        (*f).last = false
+    }
+}
+
+fn build_pair(f: *mut Flate, lens: u64, hlit: usize, hdist: usize) -> u32 {
+    unsafe {
+        (*f).lbits = flate_tables.build_table(lens, hlit, flate_tables.KIND_LITLEN, flate_tables.LITLEN_BITS,
+            (&(*f).lt[0]) as u64, flate_tables.LITLEN_CAP)
+        (*f).dbits = flate_tables.build_table(lens + hlit as u64, hdist, flate_tables.KIND_DIST,
+            flate_tables.DIST_BITS, (&(*f).dt[0]) as u64, flate_tables.DIST_CAP)
+        if (*f).lbits == 0 || (*f).dbits == 0 {
+            return flate_symbols.FL_DATA
+        }
+        return flate_symbols.FL_END
+    }
+}
+
+fn fixed_tables(f: *mut Flate) -> u32 {
+    unsafe {
+        if (*f).fixed {
+            return flate_symbols.FL_END
+        }
+        var lens: [u8; 320] = [5; 320] // the 32 distance codes stay at five bits
+        var i: usize = 0
+        while i < 288 {
+            if i < 144 || i >= 280 {
+                lens[i] = 8
+            } else if i < 256 {
+                lens[i] = 9
+            } else {
+                lens[i] = 7
+            }
+            i = i + 1
+        }
+        let st: u32 = build_pair(f, (&lens[0]) as u64, 288, 32)
+        (*f).fixed = st == flate_symbols.FL_END
+        return st
+    }
+}
+
+// Reads `total` code lengths, coded with the code length code in `table`.
+// 16/17/18 are run length escapes and may run from one code into the other.
+fn read_lengths(s: *mut flate_input.FlateIn, table: u64, bits: usize, lens: u64, total: usize) -> u32 {
+    unsafe {
+        let mask: u64 = ((1 as u64) << (bits as u64)) - 1
+        var n: usize = 0
+        while n < total {
+            if (*s).bc < 16 {
+                flate_input.in_refill(s)
+            }
+            let e: u64 = rt.ld32(table, ((*s).bb & mask) as usize) as u64
+            if (e & flate_tables.ENT_LIT) == 0 {
+                return flate_symbols.FL_DATA
+            }
+            flate_input.in_bits(s, (e & 63) as usize)
+            let sym: u64 = (e >> 16) & 31
+            var value: u8 = sym as u8
+            var rep: usize = 1
+            if sym == 16 {
+                if n == 0 {
+                    return flate_symbols.FL_DATA // nothing to repeat
+                }
+                value = rt.ld8(lens, n - 1)
+                rep = 3 + flate_input.in_bits(s, 2) as usize
+            } else if sym == 17 {
+                value = 0
+                rep = 3 + flate_input.in_bits(s, 3) as usize
+            } else if sym == 18 {
+                value = 0
+                rep = 11 + flate_input.in_bits(s, 7) as usize
+            }
+            if flate_input.in_exhausted(s) {
+                return flate_symbols.FL_TRUNCATED
+            }
+            if n + rep > total {
+                return flate_symbols.FL_DATA
+            }
+            while rep > 0 {
+                rt.st8(lens, n, value)
+                n = n + 1
+                rep = rep - 1
+            }
+        }
+        return flate_symbols.FL_END
+    }
+}
+
+fn dynamic_tables(f: *mut Flate) -> u32 {
+    unsafe {
+        let s: *mut flate_input.FlateIn = &(*f).src
+        let hlit: usize = flate_input.in_bits(s, 5) as usize + 257
+        let hdist: usize = flate_input.in_bits(s, 5) as usize + 1
+        let hclen: usize = flate_input.in_bits(s, 4) as usize + 4
+        if flate_input.in_exhausted(s) {
+            return flate_symbols.FL_TRUNCATED
+        }
+        if hlit > 286 || hdist > 30 {
+            return flate_symbols.FL_DATA
+        }
+        var cl: [u8; 19] = [0; 19]
+        var i: usize = 0
+        while i < hclen {
+            cl[CLORDER[i] as usize] = flate_input.in_bits(s, 3) as u8
+            i = i + 1
+        }
+        if flate_input.in_exhausted(s) {
+            return flate_symbols.FL_TRUNCATED
+        }
+        var pre: [u32; 128] = [0; 128]
+        let bits: usize = flate_tables.build_table((&cl[0]) as u64, 19, flate_tables.KIND_PRECODE,
+            flate_tables.PRECODE_BITS, (&pre[0]) as u64, flate_tables.PRECODE_CAP)
+        if bits == 0 {
+            return flate_symbols.FL_DATA
+        }
+        var lens: [u8; 320] = [0; 320]
+        let st: u32 = read_lengths(s, (&pre[0]) as u64, bits, (&lens[0]) as u64, hlit + hdist)
+        if st != flate_symbols.FL_END {
+            return st
+        }
+        if lens[ENDBLOCK] == 0 as u8 {
+            return flate_symbols.FL_DATA // a block without an end symbol never ends
+        }
+        (*f).fixed = false
+        return build_pair(f, (&lens[0]) as u64, hlit, hdist)
+    }
+}
+
+fn stored_header(f: *mut Flate) -> u32 {
+    unsafe {
+        let s: *mut flate_input.FlateIn = &(*f).src
+        flate_input.in_align(s)
+        let len: u64 = flate_input.in_bits(s, 16)
+        let nlen: u64 = flate_input.in_bits(s, 16)
+        if flate_input.in_exhausted(s) {
+            return flate_symbols.FL_TRUNCATED
+        }
+        if len != (nlen ^ 0xFFFF) {
+            return flate_symbols.FL_DATA
+        }
+        (*f).left = len as usize
+        return flate_symbols.FL_END
+    }
+}
+
+fn block_header(f: *mut Flate) -> u32 {
+    unsafe {
+        let s: *mut flate_input.FlateIn = &(*f).src
+        (*f).last = flate_input.in_bits(s, 1) != 0
+        let kind: u64 = flate_input.in_bits(s, 2)
+        if flate_input.in_exhausted(s) {
+            return flate_symbols.FL_TRUNCATED
+        }
+        var st: u32 = flate_symbols.FL_DATA // type 3 is reserved
+        (*f).phase = PHASE_CODES
+        if kind == 0 {
+            (*f).phase = PHASE_STORED
+            st = stored_header(f)
+        } else if kind == 1 {
+            st = fixed_tables(f)
+        } else if kind == 2 {
+            st = dynamic_tables(f)
+        }
+        return st
+    }
+}
+
+// The octets of a stored block that already sit in the bit buffer.
+fn stored_from_bits(f: *mut Flate, o: *mut flate_symbols.FlateOut) -> u32 {
+    unsafe {
+        let s: *mut flate_input.FlateIn = &(*f).src
+        let b: *mut rt.Buf = (*o).buf
+        while (*f).left > 0 && (*s).bc >= 8 {
+            let v: u64 = flate_input.in_bits(s, 8)
+            if flate_input.in_exhausted(s) {
+                return flate_symbols.FL_TRUNCATED
+            }
+            rt.st8((*b).ptr, (*b).len, v as u8)
+            (*b).len = (*b).len + 1
+            (*f).left = (*f).left - 1
+        }
+        return flate_symbols.FL_END
+    }
+}
+
+// A stored block, straight from chunk to output.
+fn run_stored(f: *mut Flate, o: *mut flate_symbols.FlateOut) -> u32 {
+    unsafe {
+        let s: *mut flate_input.FlateIn = &(*f).src
+        let b: *mut rt.Buf = (*o).buf
+        if (*b).len + (*f).left > (*o).limit {
+            return flate_symbols.FL_TOOLARGE
+        }
+        rt.buf_reserve(b, (*b).len + (*f).left)
+        if (*b).cap < (*b).len + (*f).left {
+            return flate_symbols.FL_NOMEM
+        }
+        let st: u32 = stored_from_bits(f, o)
+        if st != flate_symbols.FL_END || (*f).left == 0 {
+            return st
+        }
+        // the bit buffer is empty; what is left of `bb` would be stale after a copy
+        (*s).bb = 0
+        while (*f).left > 0 {
+            if (*s).pos >= (*s).n {
+                let more: fn(u64) -> bool = (*s).more
+                if !more((*s).ctx) {
+                    return flate_symbols.FL_TRUNCATED
+                }
+            }
+            var k: usize = (*s).n - (*s).pos
+            if k > (*f).left {
+                k = (*f).left
+            }
+            rt.mem_copy((*b).ptr + (*b).len as u64, (*s).p + (*s).pos as u64, k)
+            (*b).len = (*b).len + k
+            (*s).pos = (*s).pos + k
+            (*f).left = (*f).left - k
+        }
+        return flate_symbols.FL_END
+    }
+}
+
+fn run_codes(f: *mut Flate, o: *mut flate_symbols.FlateOut) -> u32 {
+    unsafe {
+        var c: flate_symbols.FlateCode = flate_symbols.FlateCode {
+            lt: (&(*f).lt[0]) as u64, dt: (&(*f).dt[0]) as u64,
+            lmask: ((1 as u64) << ((*f).lbits as u64)) - 1, dmask: ((1 as u64) << ((*f).dbits as u64)) - 1 }
+        return flate_symbols.run_symbols(&(*f).src, &c, o)
+    }
+}
+
+// One block step: FL_END here means "this step is done".
+fn step(f: *mut Flate, o: *mut flate_symbols.FlateOut) -> u32 {
+    unsafe {
+        if (*f).phase == PHASE_HEADER {
+            return block_header(f)
+        }
+        var st: u32 = flate_symbols.FL_END
+        if (*f).phase == PHASE_STORED {
+            st = run_stored(f, o)
+        } else {
+            st = run_codes(f, o)
+        }
+        if st == flate_symbols.FL_END {
+            (*f).phase = PHASE_HEADER
+            if (*f).last {
+                (*f).phase = PHASE_DONE
+            }
+        }
+        return st
+    }
+}
+
+// Decodes into `o.buf`: FL_END after the final block, FL_PAUSE when `o.stop`
+// octets are in the buffer, otherwise the error.
+fn flate_run(f: *mut Flate, o: *mut flate_symbols.FlateOut) -> u32 {
+    unsafe {
+        while (*f).phase != PHASE_DONE {
+            if (*(*o).buf).len >= (*o).stop {
+                return flate_symbols.FL_PAUSE
+            }
+            let st: u32 = step(f, o)
+            if st != flate_symbols.FL_END {
+                return st
+            }
+        }
+        return flate_symbols.FL_END
+    }
+}
