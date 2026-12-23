@@ -878,13 +878,10 @@ fn trivial_leaf(f: &Func) -> bool {
 ///
 /// What stays readable: a DEV LEAF calls nothing, is loop free, has at most
 /// parameter-spill allocas (shared by all embedded bodies of one caller) and
-/// contains NOTHING that can trap or print a position -- no
-/// `Checked*` op (a panic stands in the frame of the function whose code
-/// panics, with its backtrace unchanged), no syscall, atomic, barrier, asm,
-/// MMIO or thread op. It is therefore never on a call stack unless the
-/// debugger stops INSIDE it, and no panic message, exit code or backtrace of
-/// a program changes. Every copied instruction keeps the position of the
-/// callee (`inline_one`).
+/// contains no syscall, atomic, barrier, asm, MMIO or thread op. `Checked*`
+/// ops are allowed: every copied instruction keeps the position of the callee
+/// (`inline_one`), so message, position and exit code of a panic stay; only
+/// the frame of the leaf is missing in the backtrace.
 const MAX_DEV_LEAF_INSTS: usize = 18;
 const MAX_DEV_LEAF_BLOCKS: usize = 4;
 

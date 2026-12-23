@@ -63,6 +63,10 @@ pub(super) fn parallel_reg_moves_narrow(e: &mut Emitter, pairs: &[(String, Strin
         emit_mov(e, &z, &q);
         open.remove(0);
     }
+    // A value that stays where it is may still carry junk in the upper half.
+    for (z, _) in pairs.iter().filter(|(z, q)| z == q && narrow.contains(z)) {
+        emit_mov(e, z, z);
+    }
 }
 
 /// `parallel_reg_moves` for SSE registers. A cycle is broken by swapping two

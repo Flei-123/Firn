@@ -164,33 +164,19 @@ pub(super) fn seg_len(a: &[(usize, usize)]) -> u64 {
     a.iter().map(|(x, y)| (y - x + 1) as u64).sum()
 }
 
-pub(super) fn call_arg_hints(f: &Func, pref: &[&'static str]) -> HashMap<Val, usize> {
+/// The register each value should get if it is free: the argument register it is passed in, or for
+/// a parameter that is not passed on the one it arrives in. Both save the copy between the two.
+pub(super) fn argument_hints(f: &Func, pref: &[&'static str]) -> HashMap<Val, usize> {
     let mut hints: HashMap<Val, usize> = HashMap::default();
     if std::env::var_os("FIRN_NO_ARGHINT").is_some() {
         return hints;
     }
     let mut conflicted: Vec<Val> = Vec::new();
-    for b in f.blocks.iter() {
-        for i in b.insts.iter() {
-            let args = match &i.op {
-                Op::Call { args, .. } => args,
-                _ => continue,
-            };
-            let (spot, _) = crate::codegen_x86::place_args(f, args);
-            for (k, arg) in args.iter().enumerate() {
-                let r = match spot[k] {
-                    Some(r) if !is_xmm(r) => r,
-                    _ => continue,
-                };
-                let idx = match pref.iter().position(|p| *p == r) {
-                    Some(idx) => idx,
-                    None => continue,
-                };
-                match hints.get(arg) {
-                    Some(&old) if old != idx => conflicted.push(*arg),
-                    _ => {
-                        hints.insert(*arg, idx);
-                    }
+    for i in f.blocks.iter().flat_map(|b| b.insts.iter()) {
+        if let Op::Call { args, .. } | Op::CallIndirect { args, .. } = &i.op {
+            for (arg, idx) in register_places(f, args, pref) {
+                if *hints.entry(arg).or_insert(idx) != idx {
+                    conflicted.push(arg);
                 }
             }
         }
@@ -198,5 +184,16 @@ pub(super) fn call_arg_hints(f: &Func, pref: &[&'static str]) -> HashMap<Val, us
     for v in conflicted {
         hints.remove(&v);
     }
+    let params: Vec<Val> = (0..f.params.len() as Val).collect();
+    for (param, idx) in register_places(f, &params, pref) {
+        hints.entry(param).or_insert(idx);
+    }
     hints
+}
+
+/// The integer arguments that travel in a register of `pref`, with its index there.
+fn register_places(f: &Func, args: &[Val], pref: &[&'static str]) -> Vec<(Val, usize)> {
+    let (spot, _) = crate::codegen_x86::place_args(f, args);
+    let index = |r: &'static str| pref.iter().position(|p| *p == r);
+    args.iter().zip(spot).filter_map(|(arg, r)| Some((*arg, index(r?)?))).collect()
 }

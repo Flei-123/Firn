@@ -216,7 +216,7 @@ pub const PASSES: &[PassInfo] = &[
         name: "rotate",
         scope: Scope::Func,
         debug_preserving: true,
-        what: "r837: ((x & M32) >> n | x << (32 - n)) & M32 becomes one 32-bit rotate (aarch64 only, once, after the fixpoint)",
+        what: "r837: ((x & M32) >> n | x << (32 - n)) & M32 becomes one 32-bit rotate (once, after the fixpoint)",
     },
     PassInfo {
         name: "rotl",

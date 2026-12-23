@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! **r837 — 32-bit rotate recognition (aarch64 only).**
+//! **r837 — 32-bit rotate recognition (aarch64 and x86-64).**
 //!
 //! SHA-256 style code written with 64-bit values that carry 32-bit data
 //! rotates like this (`bench_android/bcpu.fi`, `rotr32`):
@@ -23,9 +23,8 @@
 //!
 //! The pass runs once per function, after the fixpoint and after inlining
 //! (so `rotr32` is already a part of the caller and its shift counts are
-//! constants), and only for `--target=aarch64-linux`: no other backend
-//! implements `Rotr32`. The shifts that fed the old expression become dead
-//! and `dce` removes them.
+//! constants), for the two backends that implement `Rotr32`. The shifts that
+//! fed the old expression become dead and `dce` removes them.
 
 use crate::fir::{BinOp, FTy, Func, Op, Val};
 use crate::fx::HashMap;

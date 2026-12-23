@@ -66,7 +66,7 @@ impl Scan<'_> {
             .copied()
             .collect();
         let mut on_reg: Vec<Vec<Iv>> = vec![Vec::new(); pref.len()];
-        let arg_hint = call_arg_hints(self.f, &pref);
+        let arg_hint = self.hints_of_groups(argument_hints(self.f, &pref));
         for iv in ivs.iter().copied() {
             for l in on_reg.iter_mut() {
                 l.retain(|a| a.end >= iv.start);
@@ -80,6 +80,18 @@ impl Scan<'_> {
                 self.count_lost(&iv);
             }
         }
+    }
+
+    /// The interval of a merged value belongs to its representative, so the hint goes there.
+    fn hints_of_groups(&self, mut hints: HashMap<Val, usize>) -> HashMap<Val, usize> {
+        let mut merged: Vec<(Val, Val)> = self.coalesced.iter().map(|(t, p)| (*t, *p)).collect();
+        merged.sort_unstable();
+        for (t, p) in merged {
+            if let Some(&h) = hints.get(&t) {
+                hints.entry(p).or_insert(h);
+            }
+        }
+        hints
     }
 
     fn register_order(&self, iv: &Iv, pref: &[&'static str], hint: Option<usize>) -> Vec<usize> {

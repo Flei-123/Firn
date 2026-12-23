@@ -124,7 +124,10 @@ impl Scan<'_> {
                     && match op {
                         BinOp::And | BinOp::Or | BinOp::Xor => true,
                         BinOp::Shl | BinOp::Shr | BinOp::Rotr32 | BinOp::Rotl => true,
-                        BinOp::Sub | BinOp::Mul => !self.alloc.imms.contains_key(b),
+                        BinOp::Sub => !self.alloc.imms.contains_key(b),
+                        BinOp::Mul => self.alloc.imms.get(b).map_or(true, |k| shifts_in_place(*k, i.ty)),
+                        // `div_const.rs`: `d = x - q * k`, the target is written last
+                        BinOp::Rem => self.alloc.imms.contains_key(b),
                         _ => false,
                     } =>
             {
@@ -326,6 +329,11 @@ impl Scan<'_> {
             self.spans.start[tv] = usize::MAX;
         }
     }
+}
+
+/// Does `x * k` become `mov` + `shl`? The small factors are one `lea` with a free target.
+fn shifts_in_place(k: i64, ty: FTy) -> bool {
+    k > 1 && k & (k - 1) == 0 && (k > 8 || ty.bits() == 32)
 }
 
 /// Write sites, readers and the merge groups formed so far.
