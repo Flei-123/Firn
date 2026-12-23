@@ -1585,31 +1585,28 @@ fn cse(f: &mut Func) -> usize {
 /// ROUND 89: split out of `remove_redundant_checks`, because the index
 /// checks need the same facts and computing them twice, differently, is how
 /// two passes end up disagreeing about what is known.
-pub(crate) fn known_facts(f: &Func) -> Vec<HashMap<Val, bool>> {
+fn known_facts(f: &Func) -> Vec<HashMap<Val, bool>> {
     let preds = crate::mem2reg::preds(f);
-    let n = f.blocks.len();
-    let mut known: Vec<HashMap<Val, bool>> = vec![HashMap::default(); n];
-    for bi in 0..n {
-        let mut cur = bi;
-        let mut facts: HashMap<Val, bool> = HashMap::default();
-        for _ in 0..64 {
-            if preds[cur].len() != 1 {
-                break;
+    (0..f.blocks.len()).map(|b| facts_at(f, &preds, b)).collect()
+}
+
+/// `known_facts` for one block.
+pub(crate) fn facts_at(f: &Func, preds: &[Vec<usize>], block: usize) -> HashMap<Val, bool> {
+    let mut cur = block;
+    let mut facts: HashMap<Val, bool> = HashMap::default();
+    for _ in 0..64 {
+        let p = match preds[cur][..] {
+            [p] if p != cur => p,
+            _ => break,
+        };
+        if let Term::BrCond { cond, then_bb, else_bb } = f.blocks[p].term {
+            if (then_bb as usize == cur) != (else_bb as usize == cur) {
+                facts.entry(cond).or_insert(then_bb as usize == cur);
             }
-            let p = preds[cur][0];
-            if p == cur {
-                break;
-            }
-            if let Term::BrCond { cond, then_bb, else_bb } = f.blocks[p].term {
-                if (then_bb as usize == cur) != (else_bb as usize == cur) {
-                    facts.entry(cond).or_insert(then_bb as usize == cur);
-                }
-            }
-            cur = p;
         }
-        known[bi] = facts;
+        cur = p;
     }
-    known
+    facts
 }
 
 fn remove_redundant_checks(f: &mut Func) -> usize {

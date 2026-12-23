@@ -16,6 +16,7 @@ use crate::fx::HashMap;
 pub(crate) struct Entry {
     from: usize,
     head: usize,
+    cond: Val,
     outcome: bool,
 }
 
@@ -28,18 +29,23 @@ fn test_only(b: &Block) -> Option<Val> {
     }
 }
 
-fn read_elsewhere(f: &Func, cond: Val, head: usize) -> bool {
+/// Drops every entry whose comparison has a reader besides the branch of its head.
+fn keep_private_tests(f: &Func, entries: &mut Vec<Entry>) {
     let mut read = Vec::new();
-    for b in &f.blocks {
+    for b in f.blocks.iter() {
+        read.clear();
         b.insts.iter().for_each(|i| i.op.uses(&mut read));
         match b.term {
-            Term::BrCond { cond: v, .. } if b.id as usize != head => read.push(v),
+            Term::BrCond { cond, .. } => read.push(cond),
             Term::Switch { val, .. } => read.push(val),
             Term::Ret(Some(v)) => read.push(v),
             _ => {}
         }
+        entries.retain(|e| {
+            let own_branch = usize::from(b.id as usize == e.head);
+            read.iter().filter(|v| **v == e.cond).count() == own_branch
+        });
     }
-    read.contains(&cond)
 }
 
 fn brought_by(f: &Func, from: usize, head: usize, v: Val) -> Val {
@@ -85,15 +91,15 @@ pub(crate) fn decided_entries(f: &Func) -> Vec<Entry> {
     if found.is_empty() {
         return Vec::new();
     }
-    let (consts, facts) = (crate::opt::const_map(f), crate::opt::known_facts(f));
+    let consts = crate::opt::const_map(f);
     let comparisons = crate::cmpfacts::Comparisons::of(f);
     let mut decided: Vec<Entry> = Vec::new();
     for (from, head, cond) in found {
         let on_edge = |v: Val| brought_by(f, from, head, v);
         let outcome = constant_outcome(f, head, &consts, &on_edge)
-            .or_else(|| comparisons.decided_with(cond, &facts[from], &on_edge));
-        if let Some(outcome) = outcome.filter(|_| !read_elsewhere(f, cond, head)) {
-            decided.push(Entry { from, head, outcome });
+            .or_else(|| comparisons.decided_with(cond, &crate::opt::facts_at(f, &preds, from), &on_edge));
+        if let Some(outcome) = outcome {
+            decided.push(Entry { from, head, cond, outcome });
         }
     }
     keep_loop_entries(f, &preds, decided)
@@ -104,6 +110,7 @@ fn keep_loop_entries(f: &Func, preds: &[Vec<usize>], mut entries: Vec<Entry>) ->
     if entries.is_empty() {
         return entries;
     }
+    keep_private_tests(f, &mut entries);
     let dom = crate::mem2reg::dominators(f);
     entries.retain(|e| {
         let latch = preds[e.head].iter().copied().find(|p| *p != e.from);
