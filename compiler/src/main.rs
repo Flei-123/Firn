@@ -148,6 +148,7 @@ mod vectorize_ops;
 mod vec2reg;
 mod vec2reg_single;
 mod ivsr;
+mod addrcopy;
 mod addrsink;
 mod escape;
 mod foreach;
