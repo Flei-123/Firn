@@ -11,7 +11,8 @@ if [ -z "$command" ]; then
     echo "unknown check '$name' (see tools/gate/checks.list)" > "$log"
     rc=2
 else
-    timeout "${GATE_CHECK_TIMEOUT:-900}" bash -c "$command" > "$log" 2>&1
+    # Only a hang guard: a loaded server multiplies run times (900 s killed "programs").
+    timeout "${GATE_CHECK_TIMEOUT:-4800}" bash -c "$command" > "$log" 2>&1
     rc=$?
 fi
 sed -n 's/^RED //p' "$log" > "$GATE_LOGS/$name.red"

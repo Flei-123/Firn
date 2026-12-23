@@ -16,6 +16,8 @@ cat "$logs"/*.red 2>/dev/null | ids > "$T/red"
 
 # Only the entries of the checks that ran can be called fixed.
 for check in "$@"; do
+    # A check that failed as a whole (timeout, crash) proves nothing about its entries.
+    grep -qxF "$check" "$T/red" && continue
     grep -E "^$check(:|$)" "$T/known"
 done | LC_ALL=C sort -u > "$T/known_ran"
 
