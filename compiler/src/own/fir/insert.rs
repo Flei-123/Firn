@@ -20,7 +20,7 @@ fn cell_load(f: &mut Func, sl: &Slots, cell: usize, out: &mut Vec<Inst>) -> Val 
 
 /// Inserts the frees inside blocks. The ones in `reuse` stay out, their handles
 /// are returned for the reuse step.
-pub(crate) fn apply(f: &mut Func, sl: &Slots, frees: &[Free], drop_fns: &[&str], reuse: &HashSet<usize>) -> (usize, HashMap<usize, Val>) {
+pub(crate) fn apply(f: &mut Func, sl: &Slots, frees: &[Free], drop_fns: &[String], reuse: &HashSet<usize>) -> (usize, HashMap<usize, Val>) {
     let mut order: Vec<(usize, &Free)> = frees.iter().enumerate().filter(|(_, fr)| fr.from.is_none()).collect();
     order.sort_by(|a, b| (b.1.block, b.1.pos).cmp(&(a.1.block, a.1.pos)));
     let mut handles: HashMap<usize, Val> = HashMap::default();
@@ -31,7 +31,7 @@ pub(crate) fn apply(f: &mut Func, sl: &Slots, frees: &[Free], drop_fns: &[&str],
         if reuse.contains(&i) {
             handles.insert(i, h);
         } else {
-            seq.push(drop_call(drop_fns[fr.site], h));
+            seq.push(drop_call(&drop_fns[fr.site], h));
             n += 1;
         }
         let insts = &mut f.blocks[fr.block].insts;
@@ -43,7 +43,7 @@ pub(crate) fn apply(f: &mut Func, sl: &Slots, frees: &[Free], drop_fns: &[&str],
 
 /// Inserts the frees on edges. Has to run after the reuse step, which works
 /// with the block numbers and paths of the analysis.
-pub(crate) fn apply_on_edges(f: &mut Func, sl: &Slots, frees: &[Free], drop_fns: &[&str]) -> usize {
+pub(crate) fn apply_on_edges(f: &mut Func, sl: &Slots, frees: &[Free], drop_fns: &[String]) -> usize {
     let mut split: HashMap<(usize, usize), usize> = HashMap::default();
     let mut n = 0;
     for fr in frees {
@@ -56,7 +56,7 @@ pub(crate) fn apply_on_edges(f: &mut Func, sl: &Slots, frees: &[Free], drop_fns:
         split.insert((from, fr.block), z);
         let mut seq = Vec::new();
         let h = load_handle(f, sl, fr, &mut seq);
-        seq.push(drop_call(drop_fns[fr.site], h));
+        seq.push(drop_call(&drop_fns[fr.site], h));
         f.blocks[z].insts.extend(seq);
         n += 1;
     }

@@ -5,8 +5,10 @@ pub(crate) mod budget;
 pub(crate) mod carried;
 pub(crate) mod edge;
 pub(crate) mod flow;
+pub(crate) mod glue;
 pub(crate) mod index;
 pub(crate) mod insert;
+pub(crate) mod links;
 pub(crate) mod live;
 pub(crate) mod prep;
 pub(crate) mod quiet;
@@ -111,6 +113,7 @@ fn run_frees(m: &mut Module, mode: super::Mode, free_fn: &'static str) {
     let defined: crate::fx::HashSet<String> = m.funcs.iter().map(|f| f.name.clone()).collect();
     let mut reverted = 0usize;
     let window = root_window();
+    let mut glue_fns = std::collections::BTreeMap::new();
     for (pos, (&fi, plan)) in roots.iter().zip(plans).enumerate() {
         let f = &mut m.funcs[fi];
         sites += plan.sites;
@@ -127,13 +130,15 @@ fn run_frees(m: &mut Module, mode: super::Mode, free_fn: &'static str) {
         }
         if let Some((d, drops, plans, allocs, exits)) = plan.pending {
             let Some(sl) = plan.sl.as_ref() else { continue };
-            let fns: Vec<&str> = drops
+            let drop_fn = |d: registry::Drop| match d {
+                registry::Drop::SlotsOwner => owner_fn,
+                registry::Drop::Tree => tree_fn,
+                registry::Drop::Block | registry::Drop::Linked => free_fn,
+            };
+            let fns: Vec<String> = drops
                 .iter()
-                .map(|d| match d {
-                    registry::Drop::SlotsOwner => owner_fn,
-                    registry::Drop::Tree => tree_fn,
-                    registry::Drop::Block => free_fn,
-                })
+                .enumerate()
+                .map(|(k, d)| plan.glue.get(&k).map_or_else(|| drop_fn(*d).to_string(), |g| g.emit(&drop_fn, &mut glue_fns)))
                 .collect();
             let marked: crate::fx::HashSet<usize> = plans.iter().map(|p| p.free).collect();
             let (n, handles) = insert::apply(f, sl, &d, &fns, &marked);
@@ -142,6 +147,7 @@ fn run_frees(m: &mut Module, mode: super::Mode, free_fn: &'static str) {
             frees += insert::apply_on_edges(f, sl, &d, &fns);
         }
     }
+    glue::add_to(m, glue_fns);
     if std::env::var_os("FIRN_OWN_STATS").is_some() {
         eprintln!(
             "ownership fir: summaries {} ms ({} borrow evals in {} rounds, {} fresh evals, {} quiet functions), {} roots analyzed in {} ms",
@@ -179,13 +185,14 @@ fn root_window() -> (usize, usize) {
 struct Plan {
     kept: crate::fx::HashSet<(usize, usize)>,
     pending: Option<(Vec<live::Free>, Vec<registry::Drop>, Vec<reuse::Plan>, Vec<reuse::Alloc>, Vec<Vec<(usize, usize)>>)>,
+    glue: crate::fx::HashMap<usize, glue::Glue>,
     sl: Option<slots::Slots>,
     sites: usize,
 }
 
 fn analyze(m: &Module, fi: usize, cache: &prep::Cache, sums: &summary::Summaries, reuse_on: bool, reuse_calls: bool, quiet: &quiet::Quiet) -> Plan {
     if summary::skipped(&m.funcs[fi]) {
-        return Plan { kept: Default::default(), pending: None, sl: None, sites: 0 };
+        return Plan { kept: Default::default(), pending: None, glue: Default::default(), sl: None, sites: 0 };
     }
     let p = cache.get(m, fi);
     let plan = analyze_prepared(m, fi, &p, sums, reuse_on, reuse_calls, quiet);
@@ -196,13 +203,16 @@ fn analyze(m: &Module, fi: usize, cache: &prep::Cache, sums: &summary::Summaries
 
 fn analyze_prepared(m: &Module, fi: usize, p: &prep::Prep, sums: &summary::Summaries, reuse_on: bool, reuse_calls: bool, quiet: &quiet::Quiet) -> Plan {
     let f = &m.funcs[fi];
-    let mut plan = Plan { kept: Default::default(), pending: None, sl: None, sites: 0 };
+    let mut plan = Plan { kept: Default::default(), pending: None, glue: Default::default(), sl: None, sites: 0 };
     let (ix, sl) = (&p.ix, &p.sl);
     let mut fl = flow::Flow::build_carried(f, p, sums);
     if fl.sites.is_empty() || fl.sites.len().saturating_mul(f.inst_count()) > summary::MAX_SITE_WORK {
         return plan;
     }
     plan.sites = fl.sites.len();
+    if let Some(linked) = links::linked_flow(f, p, &fl, sums) {
+        fl = linked;
+    }
     if !sums.tree.is_empty() {
         tree::mark(f, p, &mut fl, sums);
     }
@@ -217,11 +227,16 @@ fn analyze_prepared(m: &Module, fi: usize, p: &prep::Prep, sums: &summary::Summa
     }
     let (plans, allocs) = if reuse_on {
         let classes = classes.unwrap_or_default();
-        let allocs = reuse::allocs(f, ix, reuse_calls);
+        let mut allocs = reuse::allocs(f, ix, reuse_calls);
+        // A reused block keeps its old fields. The glue reads the fields of a
+        // parent, even on a path that leaves before they are written.
+        allocs.retain(|a| !fl.site_at.iter().any(|(at, k)| at.0 == a.take && fl.drops[*k] == registry::Drop::Linked));
         (reuse::plan(f, ix, &d, &classes, &allocs, quiet), allocs)
     } else {
         (Vec::new(), Vec::new())
     };
+    let linked = (0..fl.sites.len()).filter(|&k| fl.drops[k] == registry::Drop::Linked);
+    plan.glue = linked.filter_map(|k| glue::Glue::of_site(&fl, k).map(|g| (k, g))).collect();
     let exits: Vec<Vec<(usize, usize)>> = plans.iter().map(|q| reuse::side_exits(ix, &q.path)).collect();
     plan.pending = Some((d, fl.drops.clone(), plans, allocs, exits));
     plan.sl = Some(p.sl.clone());

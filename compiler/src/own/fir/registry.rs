@@ -11,6 +11,8 @@ pub(crate) enum Drop {
     Block,
     SlotsOwner,
     Tree,
+    /// The object and its linked children, by generated glue (`glue.rs`).
+    Linked,
 }
 
 pub(crate) struct Producer {

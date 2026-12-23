@@ -25,33 +25,45 @@ pub(crate) struct Free {
 
 pub(crate) struct Sel {
     pub(super) seed: Option<usize>,
+    /// `seed` and the linked children that die with it.
+    family: Bits,
     lab: Bits,
     twins: Bits,
     seeds: Bits,
 }
 
 impl Sel {
-    fn seed(seed: usize) -> Sel {
-        Sel { seed: Some(seed), lab: Bits::new(0), twins: Bits::new(0), seeds: Bits::new(0) }
+    fn seed(fl: &Flow, seed: usize) -> Sel {
+        Sel { seed: Some(seed), family: Bits::single(fl.nseeds, seed), lab: Bits::new(0), twins: Bits::new(0), seeds: Bits::new(0) }
+    }
+
+    fn family(fl: &Flow, site: usize) -> Sel {
+        let mut sel = Sel::seed(fl, fl.seed_of_site(site));
+        fl.links.family(site).iter().for_each(|&k| sel.family.set(fl.seed_of_site(k)));
+        sel
+    }
+
+    pub(super) fn linked(&self) -> bool {
+        self.family.count() > 1
     }
 
     fn val(&self, fl: &Flow, v: Val) -> bool {
         match self.seed {
-            Some(s) => fl.may[v as usize].get(s),
+            Some(_) => fl.may[v as usize].intersects(&self.family),
             None => fl.gen[v as usize].intersects(&self.lab),
         }
     }
 
     fn stored(&self, fl: &Flow, v: Val) -> bool {
         match self.seed {
-            Some(s) => fl.may[v as usize].get(s),
+            Some(_) => fl.may[v as usize].intersects(&self.family),
             None => fl.gen[v as usize].intersects(&self.twins),
         }
     }
 
     fn cell(&self, c: &CellVal) -> bool {
         match self.seed {
-            Some(s) => c.may.get(s),
+            Some(_) => c.may.intersects(&self.family),
             None => c.gen.intersects(&self.lab),
         }
     }
@@ -71,7 +83,7 @@ impl Sel {
     }
 
     fn owner(&self, fl: &Flow) -> bool {
-        self.seed.map_or(false, |s| fl.owner_bits.get(s))
+        self.linked() || self.seed.map_or(false, |s| fl.owner_bits.get(s))
     }
 
     fn site_here(&self, fl: &Flow, at: (usize, usize), site: usize) -> Option<usize> {
@@ -105,15 +117,33 @@ pub(crate) fn deaths(f: &Func, ix: &Index, sl: &Slots, fl: &mut Flow, br: &dyn B
     let mut freed = vec![false; fl.sites.len()];
     for k in 0..fl.sites.len() {
         let seed = fl.seed_of_site(k);
-        if fl.escaped.get(seed) || fl.ret_may.get(seed) {
+        if fl.escaped.get(seed) || fl.ret_may.get(seed) || fl.links.is_child(k) {
             continue;
         }
-        if let Some(v) = site_deaths(f, ix, sl, fl, br, k, Sel::seed(seed), &[k]) {
+        if let Some(v) = family_deaths(f, ix, sl, fl, br, k) {
+            fl.links.family(k).iter().for_each(|&m| freed[m] = true);
+            fl.drops[k] = Drop::Linked;
+            out.extend(v);
+            continue;
+        }
+        let sel = Sel::seed(fl, seed);
+        if let Some(v) = site_deaths(f, ix, sl, fl, br, k, sel, &[k]) {
             freed[k] = !v.is_empty();
             out.extend(v);
         }
     }
     (out, freed)
+}
+
+/// Frees of `root` together with its linked children. `None` if there are no
+/// children or if one path has no handle to the root at the last use.
+fn family_deaths(f: &Func, ix: &Index, sl: &Slots, fl: &mut Flow, br: &dyn Borrows, root: usize) -> Option<Vec<Free>> {
+    if !fl.links.is_parent(root) || fl.loop_carried(f, root) {
+        return None;
+    }
+    super::glue::Glue::of_site(fl, root)?;
+    let sel = Sel::family(fl, root);
+    site_deaths(f, ix, sl, fl, br, root, sel, &[root]).filter(|v| !v.is_empty())
 }
 
 fn items_for(f: &Func, sl: &Slots, fl: &Flow, sel: &Sel, members: &[usize]) -> Items {
@@ -229,6 +259,13 @@ impl<'a> Ctx<'a> {
         self.items.cell.iter().any(|(&c, &i)| live.get(i) && self.sel.cell(&cells[c]))
     }
 
+    /// Is an object of the site itself alive, not only one of its children?
+    fn root_alive(&self, fl: &Flow, live: &Bits, cells: &[CellVal]) -> bool {
+        let Some(s) = self.sel.seed.filter(|_| self.sel.linked()) else { return true };
+        self.items.val.iter().any(|(&v, &i)| live.get(i) && fl.may[v as usize].get(s))
+            || self.items.cell.iter().any(|(&c, &i)| live.get(i) && cells[c].may.get(s))
+    }
+
     pub(super) fn must_cell(&self, cells: &[CellVal], c: usize) -> bool {
         let x = &cells[c];
         self.sel.owned(&x.may, &x.gen, x.derived)
@@ -342,7 +379,7 @@ fn site_deaths(f: &Func, ix: &Index, sl: &Slots, fl: &mut Flow, br: &dyn Borrows
             let before = cx.carried(&before_live, &states[ii]);
             let here = cx.sel.site_here(fl, (bi, ii), site);
             let is_site = here.is_some();
-            if is_site && before {
+            if is_site && before && cx.root_alive(fl, &before_live, &states[ii]) {
                 cx.sel.seed?;
                 let old = self_append_old(&cx, fl, inst)?;
                 let mut rest = live.clone();
@@ -360,12 +397,17 @@ fn site_deaths(f: &Func, ix: &Index, sl: &Slots, fl: &mut Flow, br: &dyn Borrows
             if (before || defines) && !after {
                 if let Some(h) = handle(&cx, fl, inst, here, &states[ii + 1]) {
                     frees.push(Free { block: bi, pos: ii + 1, handle: h, site: cx.site, mixed: false, from: None });
+                } else if cx.sel.linked() {
+                    return None;
                 }
             }
             live = before_live;
         }
     }
-    super::edge::deaths(&cx, fl, &ins, &outs, &ends, &mut frees);
+    let complete = super::edge::deaths(&cx, fl, &ins, &outs, &ends, &mut frees);
+    if cx.sel.linked() && !complete {
+        return None;
+    }
     Some(frees)
 }
 
@@ -449,7 +491,7 @@ pub(crate) fn carried_deaths(f: &Func, ix: &Index, sl: &Slots, fl: &mut Flow, br
         if !ok || members.is_empty() {
             continue;
         }
-        let sel = Sel { seed: None, lab: c.lab, twins: tw, seeds: seeds.clone() };
+        let sel = Sel { seed: None, family: Bits::new(0), lab: c.lab, twins: tw, seeds: seeds.clone() };
         let Some(v) = site_deaths(f, ix, sl, fl, br, members[0], sel, &members) else { continue };
         let mut any = false;
         for mut fr in v {

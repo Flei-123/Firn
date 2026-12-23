@@ -68,6 +68,13 @@ same_out fir_obj_escape
 FIRN_OWN_NO_REUSE=1 expect_rc fir_obj_freed on 0
 FIRN_OWN_NO_REUSE=1 expect_rc fir_obj_freed strict 0
 expect_rc fir_obj_freed check 0
+for c in fir_edge_count fir_link_count; do
+  FIRN_OWN_NO_AST=1 FIRN_OWN_NO_REUSE=1 expect_rc "$c" on 0
+  FIRN_OWN_NO_AST=1 FIRN_OWN_NO_REUSE=1 expect_rc "$c" strict 0
+  FIRN_OWN_NO_AST=1 expect_rc "$c" check 0
+done
+same_out fir_link_alias
+FIRN_OWN_NO_AST=1 same_out fir_link_alias
 same_out fir_vec_loop
 same_out fir_vec_ret
 same_out fir_vec_field

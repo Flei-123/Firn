@@ -1,5 +1,6 @@
 use super::carried::Labels;
 use super::index::Bits;
+use super::links::Links;
 use super::prep::Prep;
 use super::registry::Drop;
 use super::sites::{self, Site};
@@ -77,6 +78,7 @@ pub(crate) struct Flow {
     pub gen: Vec<Bits>,
     pub labels: Option<Labels>,
     gscratch: Bits,
+    pub links: Links,
 }
 
 impl Flow {
@@ -93,7 +95,11 @@ impl Flow {
     }
 
     pub fn build_carried(f: &Func, pr: &Prep, br: &dyn Borrows) -> Flow {
-        Flow::build_inner(f, pr, br, true, Mode::Plain, &[], true)
+        Flow::build_inner(f, pr, br, true, Mode::Plain, &[], true, Links::default())
+    }
+
+    pub fn build_linked(f: &Func, pr: &Prep, br: &dyn Borrows, links: Links) -> Flow {
+        Flow::build_inner(f, pr, br, true, Mode::Plain, &[], true, links)
     }
 
     pub fn must(&self, v: Val) -> Option<usize> {
@@ -109,10 +115,10 @@ impl Flow {
     }
 
     pub fn build_with(f: &Func, pr: &Prep, br: &dyn Borrows, with_sites: bool, mode: Mode, absorb: &[usize]) -> Flow {
-        Flow::build_inner(f, pr, br, with_sites, mode, absorb, false)
+        Flow::build_inner(f, pr, br, with_sites, mode, absorb, false, Links::default())
     }
 
-    fn build_inner(f: &Func, pr: &Prep, br: &dyn Borrows, with_sites: bool, mode: Mode, absorb: &[usize], carried: bool) -> Flow {
+    fn build_inner(f: &Func, pr: &Prep, br: &dyn Borrows, with_sites: bool, mode: Mode, absorb: &[usize], carried: bool, links: Links) -> Flow {
         let (ix, sl) = (&pr.ix, &pr.sl);
         let nparams = f.params.len();
         let (sites, site_at, drops) = if with_sites {
@@ -159,6 +165,7 @@ impl Flow {
             gen: vec![Bits::new(nlab); ix.nvals],
             labels,
             gscratch: Bits::new(nlab),
+            links,
         };
         for i in 0..nparams.min(ix.nvals) {
             fl.may[i].set(1 + i);
@@ -172,7 +179,8 @@ impl Flow {
             rounds += 1;
             let mut changed = false;
             for &bi in ix.rpo.iter() {
-                if !dirty[bi] {
+                // A linked load depends on more values than its address.
+                if !dirty[bi] && fl.links.is_empty() {
                     continue;
                 }
                 let mut cells: Vec<CellVal> = if bi == entry {
@@ -382,6 +390,10 @@ impl Flow {
                     if self.mode.deep_load(inst.ty) {
                         der |= self.param_bits_into(*addr, &mut acc);
                     }
+                    if !self.links.is_empty() {
+                        self.linked_load(*addr, inst, &mut acc);
+                        der |= inst.ty.bytes() != 8;
+                    }
                 }
             },
             Op::Store { addr, val } => match sl.access(*addr, inst.ty) {
@@ -401,7 +413,7 @@ impl Flow {
                         if !self.absorbed.contains(&at) {
                             self.absorbed.push(at);
                         }
-                    } else {
+                    } else if !self.links.stored_at(at) {
                         self.sink(*val);
                     }
                     if self.mode.deep() {
@@ -426,7 +438,8 @@ impl Flow {
                     }
                 }
                 for (k, v) in args.iter().enumerate() {
-                    if (pair && k == 0) || (self.mode == Mode::Plain && br.borrows(name, k)) || (self.mode.deep() && br.deep_borrows(name, k)) {
+                    let leaks = self.leaks_children(br, Some(name), k, *v);
+                    if (pair && k == 0) || (!leaks && self.mode == Mode::Plain && br.borrows(name, k)) || (self.mode.deep() && br.deep_borrows(name, k)) {
                         continue;
                     }
                     self.sink(*v);
@@ -437,7 +450,7 @@ impl Flow {
                 let env = self.code_of.get(target).copied().filter(|e| args.last() == Some(e) && !self.derived[*e as usize]);
                 self.sink(*target);
                 for v in args.iter() {
-                    if Some(*v) != env {
+                    if Some(*v) != env || self.leaks_children(br, None, 0, *v) {
                         self.sink(*v);
                     }
                 }

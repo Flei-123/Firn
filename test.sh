@@ -728,6 +728,20 @@ else
 fi
 sed 's/^/   /' "$WORK/binsize.log" || true
 
+echo "== 21f. ownership: every mode against off, cases and random programs (tools/ownership) =="
+if bash tools/ownership/run.sh > "$WORK/ownership.log" 2>&1; then
+    ok
+else
+    bad "tools/ownership/run.sh failed (see .test-work/ownership.log)"
+fi
+tail -5 "$WORK/ownership.log" | sed 's/^/   /' || true
+if python3 -B tools/ownership/tree_fuzz.py --firnc "$PWD/compiler/target/release/firnc" --lib "$PWD/lib" --count 12 --out "$WORK/treefuzz" > "$WORK/treefuzz.log" 2>&1; then
+    ok
+else
+    bad "tools/ownership/tree_fuzz.py found a difference (see .test-work/treefuzz.log)"
+fi
+tail -3 "$WORK/treefuzz.log" | sed 's/^/   /' || true
+
 echo "== 24. the formatter: canonical shape (tools/fmt/run.sh, ROUND 64) =="
 # firnfmt, written in Firn. Proven is: the token stream and the syntax tree
 # stay unchanged over the WHOLE tree, a second run changes nothing, the

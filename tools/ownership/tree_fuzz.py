@@ -8,6 +8,8 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
+import link_gen
+
 NO_CACHE = os.environ.get("OWN_NO_CACHE", "--no-cache").split()
 NO_RAW = bool(os.environ.get("OWN_NO_RAW"))
 
@@ -86,6 +88,7 @@ HELPERS = {
 
 TREES = 4
 HOLDERS = 2
+LINK_FUNCS = 6
 
 
 class Gen:
@@ -178,7 +181,9 @@ class Gen:
             attr = "#[no_inline]\n" if r.random() < 0.6 else ""
             src.append(attr + text.format(n=name))
             self.helpers.append((name, kind))
-        body = []
+        src.append(link_gen.PRELUDE)
+        src += link_gen.functions(r, LINK_FUNCS)
+        body = [f"total = total + links{k}(i, shelf)" for k in range(LINK_FUNCS)]
         for _ in range(r.randrange(8, 30)):
             body += self.stmt(0)
         iters = r.randrange(20, 120)
@@ -186,6 +191,7 @@ class Gen:
         for k in range(HOLDERS):
             main.append(f"    let h{k}: Gc[Holder] = holder()")
         main += [
+            "    let shelf: Gc[Shelf] = gc Shelf { tip: gc_null[Tip](), cup: gc_null[Cup]() } catch gc_null[Shelf]()",
             "    let vs: Gc[GcVec] = gcvec_new() catch gc_null[GcVec]()",
         ]
         if not NO_RAW:
@@ -203,7 +209,7 @@ class Gen:
         main += ["        i = i + 1", "    }", "    gc_collect()"]
         tail = " + ".join([f"sum_lim(t{k}, 7)" for k in range(TREES)] + [f"sum_lim(h{k}.keep, 7)" for k in range(HOLDERS)])
         raw_tail = "0" if NO_RAW else "sum_lim((*rr).a, 7)"
-        main.append(f"    total = total + {tail} + {raw_tail}")
+        main.append(f"    total = total + {tail} + {raw_tail} + tip_v(shelf.tip) + cup_v(shelf.cup)")
         main.append("    var k: u64 = 0")
         main.append("    while k < gcvec_length(vs) {")
         main.append("        total = total + sum_lim(gcvec_read[Node](vs, k), 7)")

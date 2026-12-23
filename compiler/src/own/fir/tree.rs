@@ -239,8 +239,8 @@ pub(crate) fn mark(f: &Func, p: &Prep, fl: &mut Flow, s: &dyn Borrows) -> usize 
     }
     let mut bad: HashMap<usize, bool> = cands.iter().map(|&k| (1 + np + k, false)).collect();
     let mut uses: Vec<Val> = Vec::new();
-    for b in f.blocks.iter() {
-        for inst in b.insts.iter() {
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, inst) in b.insts.iter().enumerate() {
             uses.clear();
             inst.op.uses(&mut uses);
             for (&seed, flag) in bad.iter_mut() {
@@ -251,6 +251,7 @@ pub(crate) fn mark(f: &Func, p: &Prep, fl: &mut Flow, s: &dyn Borrows) -> usize 
                 *flag = match &inst.op {
                     Op::Phi { .. } | Op::Copy { .. } | Op::Cast { .. } | Op::Select { .. } | Op::Cmp { .. } => false,
                     Op::Call { name, args } => args.iter().enumerate().any(|(i, a)| carries(a) && !s.deep_borrows(name, i)),
+                    Op::Store { .. } if fl.links.stored_at((bi, ii)) => false,
                     Op::Store { addr, .. } => p.sl.access(*addr, inst.ty).is_none() || carries(addr),
                     Op::Load { addr } => p.sl.access(*addr, inst.ty).is_none(),
                     _ => true,

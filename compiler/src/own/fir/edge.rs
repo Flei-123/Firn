@@ -4,20 +4,24 @@ use super::live::{cell_handles, Ctx, Free, Handle};
 
 /// Frees for objects that are alive when `p` ends but dead on one of its
 /// outgoing edges. `p` with a single successor never matches: everything alive
-/// at its end is alive on that edge.
-pub(super) fn deaths(cx: &Ctx, fl: &Flow, ins: &[Bits], outs: &[Bits], ends: &[Option<Vec<CellVal>>], frees: &mut Vec<Free>) {
+/// at its end is alive on that edge. Returns false if an object had no handle.
+pub(super) fn deaths(cx: &Ctx, fl: &Flow, ins: &[Bits], outs: &[Bits], ends: &[Option<Vec<CellVal>>], frees: &mut Vec<Free>) -> bool {
+    let mut complete = true;
     for &bi in cx.ix.rpo.iter() {
         for &p in cx.ix.preds[bi].iter() {
             let Some(end) = ends[p].as_ref().or(fl.cin[p].as_ref()) else { continue };
             if skipped(cx, fl, p, bi) || !cx.carried(&outs[p], end) || cx.carried(&cx.live_on_edge(p, bi, ins), end) {
                 continue;
             }
-            if let Some(handle) = handle(cx, fl, &outs[p], end) {
-                let own_block = cx.ix.preds[bi].len() == 1 && !cx.f.blocks[bi].has_phi();
-                frees.push(Free { block: bi, pos: 0, handle, site: cx.site, mixed: false, from: (!own_block).then_some(p) });
-            }
+            let Some(handle) = handle(cx, fl, &outs[p], end) else {
+                complete = false;
+                continue;
+            };
+            let own_block = cx.ix.preds[bi].len() == 1 && !cx.f.blocks[bi].has_phi();
+            frees.push(Free { block: bi, pos: 0, handle, site: cx.site, mixed: false, from: (!own_block).then_some(p) });
         }
     }
+    complete
 }
 
 /// A back edge turns the current label of an object into its old one, so the
