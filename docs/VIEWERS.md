@@ -61,6 +61,9 @@ All libs: no native-only calls in model layers, must build for `wasm32-browser`,
 |---|---|
 | `lib/media/mp4.fi`, `webm.fi`, `ebml.fi` | container parsers (classic + fragmented MP4, WebM/Matroska) lifted from Certus, MPL-2.0 |
 | `lib/media/demux.fi` | one track API over both: `demux_open`, `demux_find_track`, `demux_track_*`, `demux_nsamples/off/size/pts_us/dts_us/sync`, `demux_seek_sync`, `demux_track_skip_us`; pts in microseconds, ffmpeg-style (edit list / Opus delay applied, audio may start negative); sample ranges outside the file read as size 0 |
+| `lib/media/input.fi` | bytes from a memory image or a reader callback; `demux_open_input` + `demux_sample_fetch` keep big files on disk |
+| `lib/media/audio/track_src.fi` | `AudioSource` over one container audio track (AAC, MP3, Opus, Vorbis, PCM), packet by packet |
+| `lib/media/audio/stretch.fi` | tempo change without pitch change (0.5x-2x) on interleaved f32 |
 | `lib/media/video/vidsource.fi` | `VideoSource`: `vs_open`, `vs_width/height/fps_milli/duration_us/codec`, `vs_next_frame(out_rgba, &pts)`, `vs_seek` (keyframe), `vs_close`; unsupported codecs open with `VS_ERR_UNSUPPORTED` but still probe |
 | `lib/media/video/convert.fi` | scalar YUV420 -> RGBA (BT.601 / BT.709 by stream matrix) |
 | `lib/media/video/sync.fi` | pure model `sync_decide(frame_pts, clock_us, early, late)` -> SHOW / WAIT / DROP, driven by the audio clock (`lib/media/clock.fi`) |

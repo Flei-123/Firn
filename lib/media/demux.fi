@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 import std.rt
+import media.input
 import media.mp4
 import media.webm
 
 export {
-    Demux, demux_new, demux_free, demux_open, demux_format, demux_ntracks,
-    demux_track_kind, demux_track_codec, demux_track_width, demux_track_height, demux_track_hz, demux_track_channels,
+    Demux, demux_new, demux_free, demux_open, demux_open_input, demux_sample_fetch, demux_format, demux_ntracks,
+    demux_track_kind, demux_track_codec, demux_track_width, demux_track_height, demux_track_hz, demux_track_channels, demux_track_bits,
     demux_track_cfg, demux_track_cfg_len, demux_track_duration_us, demux_find_track,
     demux_nsamples, demux_sample_off, demux_sample_size, demux_sample_pts_us, demux_sample_dts_us, demux_sample_sync,
     demux_seek_sync, demux_duration_us, demux_track_skip_us, demux_discard_ns,
     FMT_NONE, FMT_MP4, FMT_WEBM,
     TK_NONE, TK_AUDIO, TK_VIDEO,
-    CODEC_UNKNOWN, CODEC_H264, CODEC_VP8, CODEC_VP9, CODEC_AV1, CODEC_AAC, CODEC_OPUS, CODEC_VORBIS, CODEC_OTHER,
+    CODEC_UNKNOWN, CODEC_H264, CODEC_VP8, CODEC_VP9, CODEC_AV1, CODEC_AAC, CODEC_OPUS, CODEC_VORBIS, CODEC_MP3,
+    CODEC_FLAC, CODEC_PCM_LE, CODEC_PCM_BE, CODEC_OTHER,
 }
 
 const FMT_NONE: i32 = 0
@@ -30,50 +32,226 @@ const CODEC_AV1: i32 = 4
 const CODEC_AAC: i32 = 10
 const CODEC_OPUS: i32 = 11
 const CODEC_VORBIS: i32 = 12
+const CODEC_MP3: i32 = 13
+const CODEC_FLAC: i32 = 14
+const CODEC_PCM_LE: i32 = 15
+const CODEC_PCM_BE: i32 = 16
+// MPEG-4 object types that mark an 'mp4a' track as MPEG-1/2 layer III instead of AAC.
+const OBJ_MP3_MPEG2: u32 = 0x69
+const OBJ_MP3_MPEG1: u32 = 0x6B
 const CODEC_OTHER: i32 = 99
+
+const WINDOW: usize = 4194304
+// A movie header larger than this is not a real file; refusing it keeps a corrupt size field from exhausting memory.
+const HEADER_MAX: u64 = 268435456
+const BOX_MOOV: u32 = 0x6D6F6F76
+const BOX_MOOF: u32 = 0x6D6F6F66
 
 struct Demux {
     fmt: i32,
-    len: usize,
+    src: input.Input,
+    moov: u64,
+    moov_len: usize,
     mp4: mp4.Mp4,
     webm: webm.Webm,
 }
 
 fn demux_new() -> Demux {
-    return Demux { fmt: FMT_NONE, len: 0, mp4: mp4.mp4_new(), webm: webm.webm_new() }
+    return Demux { fmt: FMT_NONE, src: input.input_mem(0 as u64, 0), moov: 0 as u64, moov_len: 0, mp4: mp4.mp4_new(),
+        webm: webm.webm_new() }
 }
 
 fn demux_free(d: *mut Demux) {
     unsafe {
-        if (*d).fmt == FMT_MP4 {
-            mp4.mp4_free(&(*d).mp4)
-        }
-        if (*d).fmt == FMT_WEBM {
-            webm.webm_free(&(*d).webm)
-        }
+        drop_mp4(d)
+        drop_webm(d)
         (*d).fmt = FMT_NONE
     }
 }
 
-fn demux_open(d: *mut Demux, data: u64, len: usize) -> i32 {
+fn drop_mp4(d: *mut Demux) {
     unsafe {
-        (*d).len = len
-        if webm.webm_sniff(data, len) != 0 {
-            if webm.webm_parse(&(*d).webm, data, len) != 0 {
-                webm.webm_free(&(*d).webm)
-                (*d).webm = webm.webm_new()
+        mp4.mp4_free(&(*d).mp4)
+        (*d).mp4 = mp4.mp4_new()
+        if (*d).moov != 0 as u64 {
+            rt.heap_free((*d).moov, (*d).moov_len)
+            (*d).moov = 0 as u64
+        }
+    }
+}
+
+fn drop_webm(d: *mut Demux) {
+    unsafe {
+        webm.webm_free(&(*d).webm)
+        (*d).webm = webm.webm_new()
+    }
+}
+
+fn demux_open(d: *mut Demux, data: u64, len: usize) -> i32 {
+    var src: input.Input = input.input_mem(data, len)
+    return demux_open_input(d, &src)
+}
+
+// 0 on success, -1 if the bytes are neither a usable MP4 nor WebM/Matroska file.
+fn demux_open_input(d: *mut Demux, src: *input.Input) -> i32 {
+    unsafe {
+        demux_free(d)
+        (*d).src = *src
+        var head: rt.Buf = rt.buf_new()
+        var n: u64 = input.input_len(src)
+        if n > 64 as u64 {
+            n = 64 as u64
+        }
+        let p: u64 = input.input_fetch(&(*d).src, 0 as u64, n as usize, &head)
+        var rc: i32 = -1
+        if p != 0 as u64 {
+            if webm.webm_sniff(p, n as usize) != 0 {
+                rc = open_webm(d)
+            } else {
+                rc = open_mp4(d)
+            }
+        }
+        rt.buf_free(&head)
+        if rc != 0 {
+            demux_free(d)
+        }
+        return rc
+    }
+}
+
+// Matroska has no central index: the whole stream is walked once, one window at a time.
+fn open_webm(d: *mut Demux) -> i32 {
+    unsafe {
+        let total: u64 = input.input_len(&(*d).src)
+        if (*d).src.mem != 0 as u64 {
+            if webm.webm_parse(&(*d).webm, (*d).src.mem, total as usize) != 0 {
                 return -1
             }
             (*d).fmt = FMT_WEBM
             return 0
         }
-        if mp4.mp4_parse(&(*d).mp4, data, len) != 0 {
-            mp4.mp4_free(&(*d).mp4)
-            (*d).mp4 = mp4.mp4_new()
+        var win: rt.Buf = rt.buf_new()
+        var pos: u64 = 0 as u64
+        var rc: i32 = 0
+        while pos < total && rc == 0 {
+            var n: u64 = total - pos
+            if n > WINDOW as u64 {
+                n = WINDOW as u64
+            }
+            let p: u64 = input.input_fetch(&(*d).src, pos, n as usize, &win)
+            if p == 0 as u64 || webm.webm_chunk(&(*d).webm, p, n as usize, pos) != 0 {
+                rc = -1
+            }
+            pos = pos + n
+        }
+        rt.buf_free(&win)
+        if rc != 0 || webm.webm_ntracks(&(*d).webm) == 0 {
+            return -1
+        }
+        (*d).fmt = FMT_WEBM
+        return 0
+    }
+}
+
+fn open_mp4(d: *mut Demux) -> i32 {
+    unsafe {
+        if (*d).src.mem != 0 as u64 {
+            if mp4.mp4_parse(&(*d).mp4, (*d).src.mem, input.input_len(&(*d).src) as usize) != 0 {
+                return -1
+            }
+            (*d).fmt = FMT_MP4
+            return 0
+        }
+        if walk_boxes(d) != 0 || (*d).moov == 0 as u64 || mp4.mp4_ntracks(&(*d).mp4) == 0 {
             return -1
         }
         (*d).fmt = FMT_MP4
         return 0
+    }
+}
+
+// Reads only the box headers plus the movie header and fragment headers; media data is never touched.
+fn walk_boxes(d: *mut Demux) -> i32 {
+    unsafe {
+        let total: u64 = input.input_len(&(*d).src)
+        var scratch: rt.Buf = rt.buf_new()
+        var pos: u64 = 0 as u64
+        var rc: i32 = 0
+        while rc == 0 && pos + 8 as u64 <= total {
+            var hn: u64 = total - pos
+            if hn > 16 as u64 {
+                hn = 16 as u64
+            }
+            let h: u64 = input.input_fetch(&(*d).src, pos, hn as usize, &scratch)
+            if h == 0 as u64 {
+                rc = -1
+                break
+            }
+            var size: u64 = be32(h, 0) as u64
+            let ty: u32 = be32(h, 4)
+            if size == 1 as u64 && hn == 16 as u64 {
+                size = ((be32(h, 8) as u64) << 32) | (be32(h, 12) as u64)
+            }
+            if size == 0 as u64 {
+                size = total - pos
+            }
+            if size < 8 as u64 || size > total - pos {
+                break
+            }
+            if ty == BOX_MOOV && (*d).moov == 0 as u64 {
+                rc = load_moov(d, pos, size)
+            } else if ty == BOX_MOOF && (*d).moov != 0 as u64 {
+                rc = load_moof(d, pos, size, &scratch)
+            }
+            pos = pos + size
+        }
+        rt.buf_free(&scratch)
+        return rc
+    }
+}
+
+fn be32(p: u64, o: usize) -> u32 {
+    return ((rt.ld8(p, o) as u32) << 24) | ((rt.ld8(p, o + 1) as u32) << 16) | ((rt.ld8(p, o + 2) as u32) << 8)
+        | (rt.ld8(p, o + 3) as u32)
+}
+
+// Kept for the lifetime of the demuxer: the track configs point into it.
+fn load_moov(d: *mut Demux, pos: u64, size: u64) -> i32 {
+    unsafe {
+        if size > HEADER_MAX {
+            return -1
+        }
+        let mem: u64 = rt.heap_alloc(size as usize)
+        if mem == 0 as u64 {
+            return -1
+        }
+        (*d).moov = mem
+        (*d).moov_len = size as usize
+        let f: fn(u64, u64, u64, usize) -> bool = (*d).src.read
+        if !f((*d).src.ctx, pos, mem, size as usize) || mp4.mp4_chunk(&(*d).mp4, mem, size as usize, pos) != 0 {
+            return -1
+        }
+        return 0
+    }
+}
+
+fn load_moof(d: *mut Demux, pos: u64, size: u64, scratch: *mut rt.Buf) -> i32 {
+    unsafe {
+        if size > HEADER_MAX {
+            return -1
+        }
+        let p: u64 = input.input_fetch(&(*d).src, pos, size as usize, scratch)
+        if p == 0 as u64 || mp4.mp4_chunk(&(*d).mp4, p, size as usize, pos) != 0 {
+            return -1
+        }
+        return 0
+    }
+}
+
+// The bytes of sample i, 0 if it lies outside the file or cannot be read. `buf` is the caller's and backs reader inputs.
+fn demux_sample_fetch(d: *mut Demux, t: i32, i: usize, buf: *mut rt.Buf) -> u64 {
+    unsafe {
+        return input.input_fetch(&(*d).src, demux_sample_off(d, t, i), demux_sample_size(d, t, i) as usize, buf)
     }
 }
 
@@ -124,6 +302,15 @@ fn mp4_codec_id(c: u32) -> i32 {
     if c == 0x6D703461 {
         return CODEC_AAC
     }
+    if c == 0x2E6D7033 {
+        return CODEC_MP3
+    }
+    if c == 0x736F7774 {
+        return CODEC_PCM_LE
+    }
+    if c == 0x74776F73 {
+        return CODEC_PCM_BE
+    }
     if c == 0x4F707573 || c == 0x6F707573 {
         return CODEC_OPUS
     }
@@ -146,6 +333,18 @@ fn webm_codec_id(c: u32) -> i32 {
     if c == webm.CODEC_VP9 {
         return CODEC_VP9
     }
+    if c == webm.CODEC_MP3 {
+        return CODEC_MP3
+    }
+    if c == webm.CODEC_FLAC {
+        return CODEC_FLAC
+    }
+    if c == webm.CODEC_PCM_LE {
+        return CODEC_PCM_LE
+    }
+    if c == webm.CODEC_PCM_BE {
+        return CODEC_PCM_BE
+    }
     if c == webm.CODEC_AV1 {
         return CODEC_AV1
     }
@@ -164,7 +363,12 @@ fn demux_track_codec(d: *mut Demux, t: i32) -> i32 {
             return CODEC_UNKNOWN
         }
         if (*d).fmt == FMT_MP4 {
-            return mp4_codec_id(mp4.mp4_codec(&(*d).mp4, t))
+            let obj: u32 = mp4.mp4_objtype(&(*d).mp4, t)
+            let id: i32 = mp4_codec_id(mp4.mp4_codec(&(*d).mp4, t))
+            if id == CODEC_AAC && (obj == OBJ_MP3_MPEG1 || obj == OBJ_MP3_MPEG2) {
+                return CODEC_MP3
+            }
+            return id
         }
         if (*d).fmt == FMT_WEBM {
             return webm_codec_id(webm.webm_codec(&(*d).webm, t))
@@ -218,6 +422,19 @@ fn demux_track_channels(d: *mut Demux, t: i32) -> u32 {
             return mp4.mp4_channels(&(*d).mp4, t)
         }
         return webm.webm_channels(&(*d).webm, t)
+    }
+}
+
+// Bits per sample of uncompressed audio, 0 when the container does not say.
+fn demux_track_bits(d: *mut Demux, t: i32) -> u32 {
+    unsafe {
+        if t < 0 || t >= demux_ntracks(d) {
+            return 0
+        }
+        if (*d).fmt == FMT_MP4 {
+            return mp4.mp4_bits(&(*d).mp4, t)
+        }
+        return webm.webm_bits(&(*d).webm, t)
     }
 }
 
@@ -280,7 +497,7 @@ fn demux_sample_off(d: *mut Demux, t: i32, i: usize) -> u64 {
         } else {
             off = webm.webm_off(&(*d).webm, t, i)
         }
-        if off > ((*d).len as u64) {
+        if off > input.input_len(&(*d).src) {
             return 0
         }
         return off
@@ -301,7 +518,7 @@ fn demux_sample_size(d: *mut Demux, t: i32, i: usize) -> u32 {
             size = webm.webm_size(&(*d).webm, t, i)
             off = webm.webm_off(&(*d).webm, t, i)
         }
-        if off > ((*d).len as u64) || (size as u64) > ((*d).len as u64) - off {
+        if off > input.input_len(&(*d).src) || (size as u64) > input.input_len(&(*d).src) - off {
             return 0
         }
         return size

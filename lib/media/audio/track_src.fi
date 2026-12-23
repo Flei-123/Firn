@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MPL-2.0
+// An audio source over one audio track of an already opened demuxer, so sound is read packet by packet from large files.
+import std.rt
+import media.demux
+import media.audio.source
+import media.audio.pktplay
+import media.audio.track_codec
+
+export { track_open }
+
+struct TrackSrc {
+    dm: *mut demux.Demux,
+    track: i32,
+    dec: track_codec.TrackDec,
+    pp: pktplay.PktPlay,
+    sample: rt.Buf,
+}
+
+// Packets are stored by index, not address: the bytes are fetched only when they are decoded.
+fn do_decode(c: u64, index: u64, n: usize, pcm: u64, cap: i32) -> i32 {
+    let s: *mut TrackSrc = c as *mut TrackSrc
+    let p: u64 = demux.demux_sample_fetch((*s).dm, (*s).track, index as usize, &(*s).sample)
+    if p == 0 as u64 {
+        return 0
+    }
+    return track_codec.dec_decode(&(*s).dec, p, n, pcm)
+}
+
+fn do_reset(c: u64) {
+    track_codec.dec_reset(&(*(c as *mut TrackSrc)).dec)
+}
+
+fn frames_of(us: i64, hz: u64) -> u64 {
+    if us <= 0 {
+        return 0 as u64
+    }
+    return ((us as u64) * hz + 500000 as u64) / 1000000 as u64
+}
+
+// Returns the number of leading frames to drop (encoder delay: edit list, codec delay or Opus pre-skip).
+fn index_packets(s: *mut TrackSrc, gapless: bool) -> u64 {
+    let hz: u64 = track_codec.dec_hz(&(*s).dec) as u64
+    let first: i64 = demux.demux_sample_pts_us((*s).dm, (*s).track, 0)
+    var i: usize = 0
+    while i < (*s).pp.n {
+        let at: i64 = demux.demux_sample_pts_us((*s).dm, (*s).track, i) -% first
+        pktplay.pp_set(&(*s).pp, i, i as u64, demux.demux_sample_size((*s).dm, (*s).track, i) as usize, frames_of(at, hz))
+        i = i + 1
+    }
+    if !gapless {
+        return 0 as u64
+    }
+    var lead: u64 = frames_of(0 - first, hz)
+    if track_codec.dec_skip(&(*s).dec) > lead {
+        lead = track_codec.dec_skip(&(*s).dec)
+    }
+    return lead
+}
+
+fn total_frames(s: *mut TrackSrc, lead: u64) -> u64 {
+    let hz: u64 = track_codec.dec_hz(&(*s).dec) as u64
+    var all: u64 = frames_of(demux.demux_track_duration_us((*s).dm, (*s).track), hz)
+    if all <= lead {
+        all = rt.ld64((*s).pp.starts, (*s).pp.n - 1) + (track_codec.dec_cap(&(*s).dec) as u64)
+    }
+    if all <= lead {
+        return 0 as u64
+    }
+    return all - lead
+}
+
+fn ts_info(h: u64, i: *mut source.AudioInfo) {
+    let s: *mut TrackSrc = h as *mut TrackSrc
+    (*i).channels = track_codec.dec_channels(&(*s).dec)
+    (*i).rate = track_codec.dec_hz(&(*s).dec)
+    (*i).bits = 16 as u32
+    (*i).frames = pktplay.pp_total(&(*s).pp)
+    (*i).known_length = true
+    (*i).seekable = true
+}
+
+fn ts_read(h: u64, dst: u64, frames: usize) -> i64 {
+    return pktplay.pp_read_f32(&(*(h as *mut TrackSrc)).pp, dst, frames)
+}
+
+fn ts_seek(h: u64, frame: u64) -> bool {
+    return pktplay.pp_seek(&(*(h as *mut TrackSrc)).pp, frame)
+}
+
+fn ts_close(h: u64) {
+    let s: *mut TrackSrc = h as *mut TrackSrc
+    track_codec.dec_close(&(*s).dec)
+    pktplay.pp_free(&(*s).pp)
+    rt.buf_free(&(*s).sample)
+    source.src_free[TrackSrc](h)
+}
+
+fn open_dec(s: *mut TrackSrc, gapless: bool) -> bool {
+    let n: usize = demux.demux_nsamples((*s).dm, (*s).track)
+    if n == 0 || !track_codec.dec_open(&(*s).dec, (*s).dm, (*s).track, &(*s).sample) {
+        return false
+    }
+    if !pktplay.pp_alloc(&(*s).pp, n, track_codec.dec_channels(&(*s).dec) as i32, track_codec.dec_cap(&(*s).dec),
+        s as u64, do_decode, do_reset, track_codec.dec_preroll(&(*s).dec)) {
+        return false
+    }
+    let lead: u64 = index_packets(s, gapless)
+    pktplay.pp_finish(&(*s).pp, lead, total_frames(s, lead))
+    return true
+}
+
+// The demuxer must stay open while the source is. `gapless` false keeps the encoder delay in the output.
+fn track_open(dm: *mut demux.Demux, t: i32, gapless: bool, out: *mut source.AudioSource) -> bool {
+    let h: u64 = source.src_new[TrackSrc]()
+    if h == 0 as u64 {
+        return false
+    }
+    let s: *mut TrackSrc = h as *mut TrackSrc
+    (*s).dm = dm
+    (*s).track = t
+    (*s).dec = track_codec.dec_new()
+    (*s).pp = pktplay.pp_new()
+    (*s).sample = rt.buf_new()
+    let codec: source.Codec = source.Codec { id: source.FMT_UNKNOWN, open: source.no_open, info: ts_info, read: ts_read,
+        seek: ts_seek, close: ts_close }
+    if t < 0 || !open_dec(s, gapless) || !source.source_attach(codec, h, out) {
+        ts_close(h)
+        return false
+    }
+    return true
+}

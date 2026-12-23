@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MPL-2.0
+// Reader input must index exactly like a memory image, and every container audio codec must decode from it.
+import std.rt
+import std.fs
+import std.io
+import media.input
+import media.demux
+import media.audio.source
+import media.audio.track_src
+
+static mut image: u64 = 0
+
+fn read_image(ctx: u64, off: u64, dst: u64, n: usize) -> bool {
+    rt.mem_copy(dst, image + off, n)
+    return true
+}
+
+fn say(name: str, ok: bool) {
+    io.print(name)
+    if ok { io.print_line(" ok") } else { io.print_line(" FAIL") }
+}
+
+fn same_index(a: *mut demux.Demux, b: *mut demux.Demux) -> bool {
+    if demux.demux_ntracks(a) != demux.demux_ntracks(b) { return false }
+    var t: i32 = 0
+    while t < demux.demux_ntracks(a) {
+        if demux.demux_nsamples(a, t) != demux.demux_nsamples(b, t) { return false }
+        var i: usize = 0
+        while i < demux.demux_nsamples(a, t) {
+            if demux.demux_sample_off(a, t, i) != demux.demux_sample_off(b, t, i) { return false }
+            if demux.demux_sample_size(a, t, i) != demux.demux_sample_size(b, t, i) { return false }
+            if demux.demux_sample_pts_us(a, t, i) != demux.demux_sample_pts_us(b, t, i) { return false }
+            i += 1
+        }
+        t += 1
+    }
+    return true
+}
+
+// Sum of |sample| per frame, scaled to 1/1000 of full scale.
+fn loudness(buf: u64, values: usize) -> u64 {
+    var sum: f32 = 0.0
+    var i: usize = 0
+    while i < values {
+        let v: f32 = *((buf + (i * 4) as u64) as *mut f32)
+        if v < 0.0 { sum = sum - v } else { sum = sum + v }
+        i += 1
+    }
+    return (sum * 1000.0 / (values as f32)) as u64
+}
+
+fn check_audio(dm: *mut demux.Demux, min_frames: u64, max_frames: u64) {
+    var s: source.AudioSource = source.source_new()
+    if !track_src.track_open(dm, demux.demux_find_track(dm, demux.TK_AUDIO), true, &s) {
+        say("  audio opens", false)
+        return
+    }
+    let inf: source.AudioInfo = source.source_info(&s)
+    let ch: usize = inf.channels as usize
+    let buf: u64 = rt.heap_alloc(4096 * ch * 4)
+    var total: u64 = 0
+    var loud: u64 = 0
+    var chunks: u64 = 0
+    while true {
+        let got: i64 = source.source_read_f32(&s, buf, 4096)
+        if got <= 0 { break }
+        total += got as u64
+        loud += loudness(buf, (got as usize) * ch)
+        chunks += 1
+    }
+    say("  frame count in range", total >= min_frames && total <= max_frames)
+    // ffmpeg's sine source has amplitude 1/8, a mean magnitude of about 0.08 of full scale.
+    say("  signal level", chunks > 0 && loud / chunks >= 40 && loud / chunks <= 120)
+    let half: u64 = total / 2
+    let sought: bool = source.source_seek(&s, half)
+    let got: i64 = source.source_read_f32(&s, buf, 4096)
+    say("  seek and read", sought && got > 0 && loudness(buf, (got as usize) * ch) >= 40)
+    rt.heap_free(buf, 4096 * ch * 4)
+    source.source_close(&s)
+}
+
+#[allow_escape]
+fn check(name: str, path: str, min_frames: u64, max_frames: u64) {
+    var b: rt.Buf = rt.buf_new()
+    io.print_line(name)
+    let got: usize = fs.read_file(path, &b) catch | e | (0 -% 1)
+    if got == 0 -% 1 {
+        say("  load", false)
+        return
+    }
+    image = rt.buf_ptr(&b)
+    var mem: demux.Demux = demux.demux_new()
+    var dm: demux.Demux = demux.demux_new()
+    var src: input.Input = input.input_reader(0, rt.buf_len(&b) as u64, read_image)
+    let a: i32 = demux.demux_open(&mem, image, rt.buf_len(&b))
+    let r: i32 = demux.demux_open_input(&dm, &src)
+    say("  both open", a == 0 && r == 0)
+    if a == 0 && r == 0 {
+        say("  same index", same_index(&mem, &dm))
+        check_audio(&dm, min_frames, max_frames)
+    }
+    demux.demux_free(&mem)
+    demux.demux_free(&dm)
+    rt.buf_free(&b)
+}
+
+fn main() -> i32 {
+    check("mp3 in mp4", "testdata/media_video/trk_mp3.mp4", 41000, 48000)
+    check("pcm in mov", "testdata/media_video/trk_pcm.mov", 7900, 8100)
+    check("opus in webm", "testdata/media_video/trk_opus.webm", 46000, 50000)
+    check("vorbis in webm", "testdata/media_video/trk_vorbis.webm", 20000, 24000)
+    check("aac in mp4", "testdata/media_video/trk_aac.mp4", 46000, 50000)
+    check("aac in fragmented mp4", "testdata/media_video/trk_frag.mp4", 46000, 50000)
+    return 0
+}

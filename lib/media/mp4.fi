@@ -5,7 +5,7 @@ export {
     Mp4, mp4_new, mp4_free, mp4_parse, mp4_find, mp4_ntracks,
     mp4_count, mp4_off, mp4_size, mp4_dts, mp4_cts, mp4_sync,
     mp4_timescale, mp4_cfg, mp4_cfg_len, mp4_hz, mp4_channels, mp4_objtype, mp4_codec,
-    mp4_width, mp4_height, mp4_skip, mp4_duration, mp4_id, mp4_chunk, mp4_clear_samples, mp4_cfg_copy, mp4_kind, mp4_init_seen,
+    mp4_width, mp4_height, mp4_bits, mp4_pcm_be, mp4_skip, mp4_duration, mp4_id, mp4_chunk, mp4_clear_samples, mp4_cfg_copy, mp4_kind, mp4_init_seen,
     KIND_AUDIO, KIND_VIDEO, CODEC_MP4A, CODEC_AVC1,
 }
 
@@ -14,6 +14,8 @@ const KIND_AUDIO: u32 = 1
 const KIND_VIDEO: u32 = 2
 
 const MAXT: usize = 4
+// Over 30 hours at 30 fps; a fixed-size sample table could otherwise claim billions of entries.
+const MAX_SAMPLES: usize = 4194304
 const REC: usize = 32
 
 const FCC_FTYP: u32 = 0x66747970
@@ -60,6 +62,7 @@ struct Track {
     objtype: u32,
     ch: u32,
     hz: u32,
+    bits: u32,
     w: u32,
     h: u32,
     cfg: u64,
@@ -93,7 +96,7 @@ struct Mp4 {
 fn track_new() -> Track {
     return Track {
         used: 0, id: 0, kind: KIND_NONE, timescale: 0, duration: 0, codec: 0, objtype: 0,
-        ch: 0, hz: 0, w: 0, h: 0, cfg: 0, cfg_len: 0, skip: -1,
+        ch: 0, hz: 0, bits: 0, w: 0, h: 0, cfg: 0, cfg_len: 0, skip: -1,
         stts: 0, stts_len: 0, ctts: 0, ctts_len: 0, stsc: 0, stsc_len: 0, stsz: 0, stsz_len: 0,
         stco: 0, stco_len: 0, co64: 0, co64_len: 0, stss: 0, stss_len: 0,
         trex_dur: 0, trex_size: 0, trex_flags: 0, next_dts: 0,
@@ -328,6 +331,7 @@ fn parse_stsd(t: *mut Track, d: u64, start: usize, end: usize) {
             }
             let ver: u32 = b16(d, body + 8)
             (*t).ch = b16(d, body + 16)
+            (*t).bits = b16(d, body + 18)
             (*t).hz = b16(d, body + 24)
             var skip: usize = 28
             if ver == 1 {
@@ -387,6 +391,39 @@ fn rec(t: *mut Track, i: usize) -> u64 {
     }
 }
 
+// QuickTime stores uncompressed audio one frame per table entry; one record per chunk keeps an hour-long file small.
+fn pcm_fourcc(c: u32) -> bool {
+    return c == 0x736F7774 || c == 0x74776F73
+}
+
+fn chunk_dts(t: *mut Track) {
+    unsafe {
+        var delta: u64 = 1 as u64
+        if (*t).stts != 0 && (*t).stts_len >= 16 {
+            delta = b32((*t).stts, 12) as u64
+        }
+        var i: usize = 0
+        var frames: u64 = 0 as u64
+        let fb: u64 = pcm_frame_bytes(t)
+        while i < (*t).nsamples {
+            *((rec(t, i) + 8) as *mut u64) = frames * delta
+            let size: u32 = *((rec(t, i) + 16) as *mut u32)
+            frames = frames + (size as u64) / fb
+            i = i + 1
+        }
+    }
+}
+
+fn pcm_frame_bytes(t: *mut Track) -> u64 {
+    unsafe {
+        let fb: u64 = ((*t).ch as u64) * (((*t).bits as u64) / 8 as u64)
+        if fb == 0 as u64 {
+            return 1 as u64
+        }
+        return fb
+    }
+}
+
 fn build_classic(t: *mut Track, d: u64) {
     unsafe {
         if (*t).stsz == 0 || (*t).stsc == 0 {
@@ -422,7 +459,13 @@ fn build_classic(t: *mut Track, d: u64) {
         if nent == 0 {
             return
         }
-        rt.buf_reserve(&(*t).samples, n * REC + 64)
+        let pcm: bool = (*t).kind == KIND_AUDIO && pcm_fourcc((*t).codec)
+        if n > MAX_SAMPLES {
+            n = MAX_SAMPLES
+        }
+        if !pcm {
+            rt.buf_reserve(&(*t).samples, n * REC + 64)
+        }
         var s: usize = 0
         var e: usize = 0
         var ci: usize = 1
@@ -438,6 +481,15 @@ fn build_classic(t: *mut Track, d: u64) {
                 off = b64((*t).co64, 8 + (ci - 1) * 8)
             }
             var k: usize = 0
+            if pcm {
+                var take: usize = n - s
+                if spc < take {
+                    take = spc
+                }
+                push_rec(t, off, ((take as u64) * pcm_frame_bytes(t)) as u32, 1)
+                s = s + take
+                k = spc
+            }
             while k < spc && s < n {
                 var size: u32 = fixed
                 if fixed == 0 {
@@ -450,7 +502,10 @@ fn build_classic(t: *mut Track, d: u64) {
             }
             ci = ci + 1
         }
-        if (*t).stts != 0 {
+        if pcm {
+            chunk_dts(t)
+        }
+        if !pcm && (*t).stts != 0 {
             var ne: usize = b32((*t).stts, 4) as usize
             if 8 + ne * 8 > (*t).stts_len {
                 ne = ((*t).stts_len - 8) / 8
@@ -725,6 +780,8 @@ fn parse_traf(m: *mut Mp4, d: u64, moof_start: usize, start: usize, end: usize) 
         var size: usize = 0
         var ti: i32 = -1
         var base: u64 = moof_start as u64
+        // base-data-offset is already absolute in the file; only moof-relative offsets move with a chunk's position.
+        var rebase: u64 = (*m).base_off
         var def_dur: u32 = 0
         var def_size: u32 = 0
         var def_flags: u32 = 0
@@ -743,6 +800,7 @@ fn parse_traf(m: *mut Mp4, d: u64, moof_start: usize, start: usize, end: usize) 
                     var q: usize = bs + 8
                     if (fl & 1) != 0 {
                         base = b64(d, q)
+                        rebase = 0 as u64
                         q = q + 8
                     }
                     if (fl & 2) != 0 {
@@ -815,7 +873,7 @@ fn parse_traf(m: *mut Mp4, d: u64, moof_start: usize, start: usize, end: usize) 
                         has_first = 1
                         q2 = q2 + 4
                     }
-                    var off: u64 = ((base as i64 +% data_off) as u64) +% (*m).base_off
+                    var off: u64 = ((base as i64 +% data_off) as u64) +% rebase
                     var k: usize = 0
                     while k < cnt && q2 <= be {
                         var dur: u32 = def_dur
@@ -1006,6 +1064,19 @@ fn mp4_width(m: *mut Mp4, t: i32) -> u32 {
     unsafe {
         return (*m).t[t as usize].w
     }
+}
+
+fn mp4_bits(m: *mut Mp4, t: i32) -> u32 {
+    unsafe {
+        if t < 0 || t as usize >= (*m).nt {
+            return 0 as u32
+        }
+        return (*m).t[t as usize].bits
+    }
+}
+
+fn mp4_pcm_be(m: *mut Mp4, t: i32) -> bool {
+    return mp4_codec(m, t) == 0x74776F73 as u32
 }
 
 fn mp4_height(m: *mut Mp4, t: i32) -> u32 {

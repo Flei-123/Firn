@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: MPL-2.0
+// One packet decoder per container audio codec, all producing interleaved s16.
+import std.rt
+import media.demux
+import media.audio.mp3_hdr
+import media.audio.aac.aac_state
+import media.audio.aac.aac_init
+import media.audio.aac.aac_frame
+import media.audio.opus.opus
+import media.audio.opus.opus_dec
+import ton.mp3
+import ton.mp3_tab
+import ton.vorbis
+
+export { TrackDec, dec_new, dec_open, dec_decode, dec_reset, dec_close, dec_channels, dec_hz, dec_cap, dec_preroll, dec_skip }
+
+const AAC_FRAMES: i32 = 1024
+const MP3_FRAMES: i32 = 1152
+const OPUS_FRAMES: i32 = 5760
+const OPUS_HZ: u32 = 48000
+const VORBIS_FRAMES: i32 = 8192
+const MAX_CH: u32 = 8
+const PCM_CAP_LIMIT: u64 = 1048576
+// Frames a decoder needs before its output is exact after a seek.
+const AAC_PREROLL: u64 = 2048
+// The layer III bit reservoir reaches back several frames.
+const MP3_PREROLL: u64 = 9216
+const OPUS_PREROLL: u64 = 3840
+const VORBIS_PREROLL: u64 = 8192
+
+struct TrackDec {
+    codec: i32,
+    ch: u32,
+    hz: u32,
+    cap: i32,
+    skip: u64,
+    aac: aac_state.Aac,
+    head: opus.Opus,
+    opus: opus_dec.OpusDec,
+    opus_live: bool,
+    mp3: mp3.Mp3Dec,
+    mp3_scratch: mp3.Mp3Scratch,
+    mp3_tabs: mp3_tab.Tabs,
+    vorbis: u64,
+}
+
+fn dec_new() -> TrackDec {
+    return TrackDec { codec: demux.CODEC_UNKNOWN, ch: 0, hz: 0, cap: 0, skip: 0 as u64, aac: aac_init.aac_new(),
+        head: opus.opus_new(), opus: opus_dec.opus_dec_new(1), opus_live: true, mp3: mp3.mp3_new(),
+        mp3_scratch: mp3.mp3_scratch_new(), mp3_tabs: mp3_tab.tabs_new(), vorbis: 0 as u64 }
+}
+
+fn dec_channels(d: *mut TrackDec) -> u32 { return (*d).ch }
+
+fn dec_hz(d: *mut TrackDec) -> u32 { return (*d).hz }
+
+fn dec_cap(d: *mut TrackDec) -> i32 { return (*d).cap }
+
+// Priming frames the codec itself declares (Opus pre-skip).
+fn dec_skip(d: *mut TrackDec) -> u64 { return (*d).skip }
+
+fn dec_preroll(d: *mut TrackDec) -> u64 {
+    if (*d).codec == demux.CODEC_AAC {
+        return AAC_PREROLL
+    }
+    if (*d).codec == demux.CODEC_MP3 {
+        return MP3_PREROLL
+    }
+    if (*d).codec == demux.CODEC_OPUS {
+        return OPUS_PREROLL
+    }
+    if (*d).codec == demux.CODEC_VORBIS {
+        return VORBIS_PREROLL
+    }
+    return 0 as u64
+}
+
+fn open_aac(d: *mut TrackDec, dm: *mut demux.Demux, t: i32) -> bool {
+    if aac_init.aac_config(&(*d).aac, demux.demux_track_cfg(dm, t), demux.demux_track_cfg_len(dm, t)) != 0 {
+        return false
+    }
+    (*d).ch = aac_init.aac_channels(&(*d).aac) as u32
+    (*d).hz = aac_init.aac_hz(&(*d).aac) as u32
+    (*d).cap = AAC_FRAMES
+    return true
+}
+
+fn open_mp3(d: *mut TrackDec, dm: *mut demux.Demux, t: i32, scratch: *mut rt.Buf) -> bool {
+    let p: u64 = demux.demux_sample_fetch(dm, t, 0, scratch)
+    if p == 0 as u64 || demux.demux_sample_size(dm, t, 0) < 4 || !mp3_hdr.mp3_hdr_ok(p) {
+        return false
+    }
+    (*d).ch = mp3_hdr.mp3_hdr_channels(p)
+    (*d).hz = mp3_hdr.mp3_hdr_hz(p)
+    (*d).cap = MP3_FRAMES
+    return true
+}
+
+fn open_opus(d: *mut TrackDec, dm: *mut demux.Demux, t: i32) -> bool {
+    if opus.opus_head_parse(&(*d).head, demux.demux_track_cfg(dm, t), demux.demux_track_cfg_len(dm, t)) != 0 {
+        return false
+    }
+    (*d).ch = (*d).head.channels as u32
+    (*d).hz = OPUS_HZ
+    (*d).cap = OPUS_FRAMES
+    (*d).skip = (*d).head.pre_skip as u64
+    reset_opus(d)
+    return true
+}
+
+fn reset_opus(d: *mut TrackDec) {
+    if (*d).opus_live {
+        opus_dec.opus_dec_free(&(*d).opus)
+    }
+    (*d).opus = opus_dec.opus_dec_new((*d).head.channels)
+    opus_dec.opus_dec_set_gain(&(*d).opus, (*d).head.gain_q8)
+    (*d).opus_live = true
+}
+
+// CodecPrivate of Vorbis: a packet count of 2, two Xiph-laced lengths, then the three header packets.
+fn open_vorbis(d: *mut TrackDec, cfg: u64, n: usize) -> bool {
+    if n < 3 || rt.ld8(cfg, 0) != 2 as u8 {
+        return false
+    }
+    var pos: usize = 1
+    var len: [usize; 3] = [0, 0, 0]
+    var k: usize = 0
+    while k < 2 {
+        while pos < n && rt.ld8(cfg, pos) == 255 as u8 {
+            len[k] = len[k] + 255
+            pos = pos + 1
+        }
+        if pos >= n {
+            return false
+        }
+        len[k] = len[k] + (rt.ld8(cfg, pos) as usize)
+        pos = pos + 1
+        k = k + 1
+    }
+    if pos + len[0] + len[1] >= n {
+        return false
+    }
+    len[2] = n - pos - len[0] - len[1]
+    let v: *mut vorbis.Vorbis = vorbis.vorbis_new()
+    (*d).vorbis = v as u64
+    k = 0
+    while k < 3 {
+        if vorbis.vorbis_header(v, cfg + pos as u64, len[k]) < 0 {
+            return false
+        }
+        pos = pos + len[k]
+        k = k + 1
+    }
+    if !vorbis.vorbis_ready(v) {
+        return false
+    }
+    (*d).ch = vorbis.vorbis_channels(v) as u32
+    (*d).hz = vorbis.vorbis_rate(v) as u32
+    (*d).cap = VORBIS_FRAMES
+    return true
+}
+
+fn open_pcm(d: *mut TrackDec, dm: *mut demux.Demux, t: i32) -> bool {
+    if demux.demux_track_bits(dm, t) != 16 {
+        return false
+    }
+    (*d).ch = demux.demux_track_channels(dm, t)
+    (*d).hz = demux.demux_track_hz(dm, t)
+    if (*d).ch == 0 || (*d).ch > MAX_CH {
+        return false
+    }
+    var most: u64 = 0 as u64
+    let n: usize = demux.demux_nsamples(dm, t)
+    var i: usize = 0
+    while i < n {
+        let size: u64 = demux.demux_sample_size(dm, t, i) as u64
+        if size > most {
+            most = size
+        }
+        i = i + 1
+    }
+    let frames: u64 = most / ((*d).ch as u64 * 2 as u64)
+    if frames == 0 as u64 || frames > PCM_CAP_LIMIT {
+        return false
+    }
+    (*d).cap = frames as i32
+    return true
+}
+
+fn open_codec(d: *mut TrackDec, dm: *mut demux.Demux, t: i32, scratch: *mut rt.Buf) -> bool {
+    if (*d).codec == demux.CODEC_AAC {
+        return open_aac(d, dm, t)
+    }
+    if (*d).codec == demux.CODEC_MP3 {
+        return open_mp3(d, dm, t, scratch)
+    }
+    if (*d).codec == demux.CODEC_OPUS {
+        return open_opus(d, dm, t)
+    }
+    if (*d).codec == demux.CODEC_VORBIS {
+        return open_vorbis(d, demux.demux_track_cfg(dm, t), demux.demux_track_cfg_len(dm, t))
+    }
+    if (*d).codec == demux.CODEC_PCM_LE || (*d).codec == demux.CODEC_PCM_BE {
+        return open_pcm(d, dm, t)
+    }
+    return false
+}
+
+fn dec_open(d: *mut TrackDec, dm: *mut demux.Demux, t: i32, scratch: *mut rt.Buf) -> bool {
+    (*d).codec = demux.demux_track_codec(dm, t)
+    return open_codec(d, dm, t, scratch) && (*d).ch > 0 && (*d).ch <= MAX_CH && (*d).hz > 0
+}
+
+fn decode_mp3(d: *mut TrackDec, p: u64, n: usize, pcm: u64) -> i32 {
+    var info: mp3.Mp3Info = mp3.Mp3Info { frame_bytes: 0, frame_offset: 0, channels: 0, hz: 0, layer: 0, bitrate_kbps: 0 }
+    let got: i32 = mp3.mp3_decode_frame(&(*d).mp3_tabs, &(*d).mp3, &(*d).mp3_scratch, p, n as i32, pcm, &info)
+    if got <= 0 || info.channels != (*d).ch as i32 {
+        // A damaged frame becomes silence of the same length so the timeline does not shift.
+        rt.mem_set(pcm, 0 as u8, (MP3_FRAMES as usize) * ((*d).ch as usize) * 2)
+        return MP3_FRAMES
+    }
+    return got
+}
+
+fn decode_vorbis(d: *mut TrackDec, p: u64, n: usize, pcm: u64) -> i32 {
+    let v: *mut vorbis.Vorbis = (*d).vorbis as *mut vorbis.Vorbis
+    let got: i32 = vorbis.vorbis_decode(v, p, n)
+    if got > 0 && got <= (*d).cap {
+        vorbis.vorbis_to_i16(v, got, pcm)
+        return got
+    }
+    return 0
+}
+
+fn decode_pcm(d: *mut TrackDec, p: u64, n: usize, pcm: u64) -> i32 {
+    var frames: usize = n / ((*d).ch as usize * 2)
+    if frames > (*d).cap as usize {
+        frames = (*d).cap as usize
+    }
+    let bytes: usize = frames * ((*d).ch as usize) * 2
+    if (*d).codec == demux.CODEC_PCM_LE {
+        rt.mem_copy(pcm, p, bytes)
+    } else {
+        var i: usize = 0
+        while i < bytes {
+            rt.st8(pcm, i, rt.ld8(p, i + 1))
+            rt.st8(pcm, i + 1, rt.ld8(p, i))
+            i = i + 2
+        }
+    }
+    return frames as i32
+}
+
+// Frames written to pcm (room for dec_cap frames), 0 if the packet yields nothing.
+fn dec_decode(d: *mut TrackDec, p: u64, n: usize, pcm: u64) -> i32 {
+    if (*d).codec == demux.CODEC_AAC {
+        if aac_frame.aac_decode(&(*d).aac, p, n, pcm) < 0 {
+            rt.mem_set(pcm, 0 as u8, (AAC_FRAMES as usize) * ((*d).ch as usize) * 2)
+        }
+        return AAC_FRAMES
+    }
+    if (*d).codec == demux.CODEC_MP3 {
+        return decode_mp3(d, p, n, pcm)
+    }
+    if (*d).codec == demux.CODEC_OPUS {
+        return opus_dec.opus_decode(&(*d).opus, p, n as i32, pcm, (*d).cap)
+    }
+    if (*d).codec == demux.CODEC_VORBIS {
+        return decode_vorbis(d, p, n, pcm)
+    }
+    return decode_pcm(d, p, n, pcm)
+}
+
+fn dec_reset(d: *mut TrackDec) {
+    if (*d).codec == demux.CODEC_AAC {
+        aac_init.aac_reset(&(*d).aac)
+    }
+    if (*d).codec == demux.CODEC_MP3 {
+        (*d).mp3 = mp3.mp3_new()
+    }
+    if (*d).codec == demux.CODEC_OPUS {
+        reset_opus(d)
+    }
+    if (*d).codec == demux.CODEC_VORBIS {
+        vorbis.vorbis_reset((*d).vorbis as *mut vorbis.Vorbis)
+    }
+}
+
+fn dec_close(d: *mut TrackDec) {
+    aac_init.aac_free(&(*d).aac)
+    if (*d).opus_live {
+        opus_dec.opus_dec_free(&(*d).opus)
+        (*d).opus_live = false
+    }
+    if (*d).vorbis != 0 as u64 {
+        vorbis.vorbis_free((*d).vorbis as *mut vorbis.Vorbis)
+        (*d).vorbis = 0 as u64
+    }
+}
