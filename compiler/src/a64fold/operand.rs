@@ -64,10 +64,16 @@ fn fuse(cx: &Facts, widths: &Widths, at: Spot, user: &Inst, op: BinOp, other: Va
         return None;
     }
     let operand = field(cx, user, op, other, def).or_else(|| {
-        let better_as_immediate = op != BinOp::Sub && has_immediate_form(cx, op, user.ty, other);
+        let better_as_immediate =
+            op != BinOp::Sub && has_immediate_form(cx, op, user.ty, other) && !set_before_the_loop(cx, other, at);
         (!better_as_immediate).then(|| operand_form(cx, widths, user, op, def)).flatten()
     })?;
     operand.sources().into_iter().flatten().all(|v| cx.unchanged(v, from, at)).then_some(operand)
+}
+
+/// Then a register for the constant is paid once, and the shifted operand saves an instruction in every round.
+fn set_before_the_loop(cx: &Facts, constant: Val, at: Spot) -> bool {
+    cx.def(constant).map_or(false, |(from, _)| cx.depth[from.0] < cx.depth[at.0])
 }
 
 fn has_immediate_form(cx: &Facts, op: BinOp, ty: FTy, v: Val) -> bool {

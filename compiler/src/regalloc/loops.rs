@@ -94,7 +94,7 @@ pub(super) fn widen_to_loops(mut s: usize, mut e: usize, loops: &[(usize, usize)
 
 /// Loop depth of every block (0 = not in a loop): the number of natural
 /// loops it lies in.
-pub(super) fn natural_loop_depth(f: &Func) -> Vec<u32> {
+pub(crate) fn natural_loop_depth(f: &Func) -> Vec<u32> {
     let n = f.blocks.len();
     let mut depth = vec![0u32; n];
     if n < 2 {

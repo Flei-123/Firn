@@ -12,13 +12,13 @@ pub(crate) fn thread_jumps(f: &Func, folds: &Folds, ra: &RaA64) -> Option<Thread
     crate::blockorder::thread_empty_blocks(f, &|i| emits_no_code(folds, ra, i))
 }
 
-/// A loop header longer than this is not worth a second copy.
-const MAX_REPEATED_HEADER: usize = 8;
+/// A loop condition longer than this is not worth a second copy.
+const MAX_REPEATED_CONDITION: usize = 8;
 
 pub(crate) struct Layout {
     /// blocks in the order of the output
     pub order: Vec<usize>,
-    /// loop header short enough to stand at the end of the loop as well
+    /// short condition inside a loop: may stand at every place that jumps to it
     repeatable: Vec<bool>,
     depth: Vec<u32>,
 }
@@ -36,19 +36,19 @@ impl Layout {
         if let Some(t) = threaded {
             order.retain(|&b| !t.dead[b]);
         }
-        let depth = crate::regalloc::loop_depth(f);
+        let depth = crate::regalloc::natural_loop_depth(f);
         let repeatable = f
             .blocks
             .iter()
             .zip(&depth)
-            .map(|(b, &d)| d > 0 && b.insts.len() <= MAX_REPEATED_HEADER && matches!(b.term, Term::BrCond { .. }))
+            .map(|(b, &d)| d > 0 && b.insts.len() <= MAX_REPEATED_CONDITION && matches!(b.term, Term::BrCond { .. }))
             .collect();
         Layout { order, repeatable, depth }
     }
 
-    /// `from` jumps to `to`: test the loop condition right here instead, which saves a jump in every round.
-    pub(crate) fn repeats_header(&self, from: usize, to: usize) -> bool {
-        self.repeatable[to] && self.depth[from] >= self.depth[to]
+    /// `from` jumps to `to`: test the condition right here instead, which saves a jump in every round.
+    pub(crate) fn repeats_condition(&self, from: usize, to: usize) -> bool {
+        self.repeatable[to] && self.depth[from] > 0
     }
 
     pub(crate) fn hot_first(&self, then_bb: BlockId, else_bb: BlockId) -> Targets {

@@ -81,7 +81,7 @@ fn scan_block(
         }
         folds.reads(i, &mut buf);
         for &u in &buf {
-            if constants.get(&u).map_or(true, |&c| wants_register(i, u, c)) {
+            if constants.get(&u).map_or(true, |&c| wants_register(i, u, c, folds)) {
                 count(&mut r.weight, u);
             }
             open.entry(u).or_insert(reads_at(p));

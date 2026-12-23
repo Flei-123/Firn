@@ -31,7 +31,7 @@ impl<'a> Facts<'a> {
                 }
             }
         }
-        Facts { f, uses: crate::usecount::counts(f), consts, depth: crate::regalloc::loop_depth(f), preds: crate::mem2reg::preds(f), defs, site }
+        Facts { f, uses: crate::usecount::counts(f), consts, depth: crate::regalloc::natural_loop_depth(f), preds: crate::mem2reg::preds(f), defs, site }
     }
 
     pub(super) fn def(&self, v: Val) -> Option<(Spot, &'a Inst)> {

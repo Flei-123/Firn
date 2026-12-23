@@ -1608,7 +1608,7 @@ fn emit_block(
                 return Ok(());
             }
             // Every value has one place all its life, so the code of a block is right wherever it stands.
-            if layout.repeats_header(bi, *t as usize) {
+            if layout.repeats_condition(bi, *t as usize) {
                 return emit_block(e, f, fr, &f.blocks[*t as usize], next, fusable, layout, site);
             }
             e.line(&format!("b {}", block_label(&f.name, *t)))

@@ -128,9 +128,9 @@ pub(crate) fn allocate(f: &Func, folds: &Folds) -> RaA64 {
     if !allocatable(f) || std::env::var_os("FIRN_A64_RA_OFF").is_some() {
         return ra;
     }
-    ra.constants = consts::buildable(f, &crate::usecount::definitions(f));
+    ra.constants = consts::buildable(f, folds, &crate::usecount::definitions(f));
     let live = live::Live::analyse(f, folds);
-    let depth = crate::regalloc::loop_depth(f);
+    let depth = crate::regalloc::natural_loop_depth(f);
     let ranges = ranges::build(f, &live, &depth, folds, &ra.constants);
     let kept: HashSet<Val> = ra.constants.keys().copied().filter(|&v| ranges.weight[v as usize] >= LOOP_USE).collect();
     let classes =

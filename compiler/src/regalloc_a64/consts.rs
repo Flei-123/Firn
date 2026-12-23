@@ -3,6 +3,7 @@
 //! constant, or reads the register the constant got because it is wanted inside a loop.
 
 use super::integral;
+use crate::a64fold::{Folds, Operand};
 use crate::fir::{BinOp, FTy, Func, Inst, Op, Val};
 use crate::fx::HashMap;
 
@@ -40,7 +41,7 @@ pub(crate) fn fp_imm_text(bits: u64, single: bool) -> Option<String> {
 
 /// Only a value with exactly one definition IS the constant its `const` instruction names: after phi
 /// elimination a value can be written from several blocks.
-pub(super) fn buildable(f: &Func, defs: &[u32]) -> HashMap<Val, i64> {
+pub(super) fn buildable(f: &Func, folds: &Folds, defs: &[u32]) -> HashMap<Val, i64> {
     let mut out = HashMap::default();
     let mut long = HashMap::default();
     for i in f.blocks.iter().flat_map(|b| &b.insts) {
@@ -59,13 +60,13 @@ pub(super) fn buildable(f: &Func, defs: &[u32]) -> HashMap<Val, i64> {
             long.insert(d, bits);
         }
     }
-    keep_immediates(f, &mut long);
+    keep_immediates(f, folds, &mut long);
     out.extend(long);
     out
 }
 
 /// Leaves the constants all of whose uses have an immediate form: how long it takes to build them never matters.
-fn keep_immediates(f: &Func, long: &mut HashMap<Val, i64>) {
+fn keep_immediates(f: &Func, folds: &Folds, long: &mut HashMap<Val, i64>) {
     let mut buf = Vec::new();
     for b in &f.blocks {
         if let Some(v) = crate::usecount::terminator_use(&b.term) {
@@ -79,7 +80,7 @@ fn keep_immediates(f: &Func, long: &mut HashMap<Val, i64>) {
             i.op.uses(&mut buf);
             let with_forms = matches!(i.op, Op::Bin(..) | Op::Cmp { .. } | Op::PtrAdd { .. });
             for v in &buf {
-                if long.get(v).map_or(false, |&c| !with_forms || wants_register(i, *v, c)) {
+                if long.get(v).map_or(false, |&c| !with_forms || wants_register(i, *v, c, folds)) {
                     long.remove(v);
                 }
             }
@@ -99,7 +100,13 @@ fn at_width(c: i64, ty: FTy) -> i64 {
 }
 
 /// Would this use of the constant `v` cost an instruction if `v` had no register?
-pub(super) fn wants_register(i: &Inst, v: Val, c: i64) -> bool {
+pub(super) fn wants_register(i: &Inst, v: Val, c: i64, folds: &Folds) -> bool {
+    if let Op::Bin(_, a, b) = &i.op {
+        if let Some((_, operand)) = folds.operand_of(*a, *b) {
+            // With a small operation inside there is no room for a number, except for the mask of a bit field.
+            return !matches!(operand, Operand::Field { .. });
+        }
+    }
     match &i.op {
         Op::Bin(op, a, b) if i.ty.is_float() => !(*op == BinOp::Mul && doubling(c, i.ty)) || a == b,
         Op::Bin(op, a, b) => match op {
@@ -132,7 +139,7 @@ mod tests {
     use super::*;
 
     fn uses(op: Op, ty: FTy, c: i64) -> bool {
-        wants_register(&Inst::new(Some(2), ty, op), 1, c)
+        wants_register(&Inst::new(Some(2), ty, op), 1, c, &Folds::default())
     }
 
     #[test]
