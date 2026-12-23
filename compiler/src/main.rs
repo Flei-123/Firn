@@ -134,6 +134,7 @@ mod divnonneg;
 mod retsink;
 mod fpomit;
 mod zextflow;
+mod bitrange;
 mod constbound;
 mod loopentry;
 mod loopver;

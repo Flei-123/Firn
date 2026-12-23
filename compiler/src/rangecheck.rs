@@ -582,6 +582,11 @@ impl<'a> Ana<'a> {
                 let ra = self.range_as_x(*a, t, at, depth, use_facts, ex)?;
                 Some((ra.0 >> k, ra.1 >> k))
             }
+            Op::Bin(o @ (BinOp::Or | BinOp::Xor), a, b) if t != FTy::Bool => {
+                let ra = self.range_as_x(*a, t, at, depth, use_facts, ex)?;
+                let rb = self.range_as_x(*b, t, at, depth, use_facts, ex)?;
+                crate::bitrange::merged_bits(*o, ra, rb)
+            }
             // ROUND 89's checked index hands back an index below the length.
             Op::CheckedIdx { len, .. } => Some((0, (*len as i128) - 1)),
             Op::Bin(o @ (BinOp::Add | BinOp::Sub | BinOp::Mul), a, b)
@@ -1561,6 +1566,9 @@ pub(crate) fn remove_provable_arith_checks(f: &mut Func) -> usize {
                         };
                         match combine(*op, ra, rb) {
                             Some(r) if fits(r, full) => Op::Bin(*op, *a, *rhs),
+                            _ if *op == BinOp::Sub && crate::bitrange::made_smaller(f, &ana, *rhs, *a) => {
+                                Op::Bin(*op, *a, *rhs)
+                            }
                             _ => continue,
                         }
                     }

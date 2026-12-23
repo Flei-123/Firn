@@ -80,7 +80,7 @@ fn loops(f: &Func) -> Vec<Loop> {
     for (latch, b) in f.blocks.iter().enumerate() {
         for head in b.term.successors() {
             if dom.has(latch, head as usize) {
-                found.extend(shape(f, &preds, head as usize, latch));
+                found.extend(shape(f, &preds, &dom, head as usize, latch));
             }
         }
     }
@@ -88,7 +88,7 @@ fn loops(f: &Func) -> Vec<Loop> {
     found
 }
 
-fn shape(f: &Func, preds: &[Vec<usize>], head: usize, latch: usize) -> Option<Loop> {
+fn shape(f: &Func, preds: &[Vec<usize>], dom: &crate::mem2reg::Dom, head: usize, latch: usize) -> Option<Loop> {
     let body = crate::licm::natural_loop(head, latch, preds);
     let before = crate::licm::preheader_of(f, head, &body, preds)?;
     if body.len() > MAX_LOOP_BLOCKS || preds[head].len() != 2 {
@@ -106,7 +106,9 @@ fn shape(f: &Func, preds: &[Vec<usize>], head: usize, latch: usize) -> Option<Lo
     exits.sort_unstable();
     exits.dedup();
     match exits[..] {
-        [exit] if preds[exit as usize].iter().all(|p| body.contains(p)) => {
+        // A way around the loop (its first test in front) is fine: then nobody behind it reads a
+        // value of the loop directly. A way back from behind the loop is not.
+        [exit] if preds[exit as usize].iter().all(|p| body.contains(p) || !dom.has(*p, head)) => {
             Some(Loop { before: before as BlockId, head: head as BlockId, exit, region })
         }
         _ => None,
@@ -166,7 +168,7 @@ fn join_exit(f: &mut Func, l: &Loop, copy: &region::Copy) {
         if let Op::Phi { incoming } = &mut i.op {
             let fresh: Vec<(BlockId, Val)> = incoming
                 .iter()
-                .map(|(p, v)| (copy.blocks[p], copy.vals.get(v).copied().unwrap_or(*v)))
+                .filter_map(|(p, v)| Some((*copy.blocks.get(p)?, copy.vals.get(v).copied().unwrap_or(*v))))
                 .collect();
             incoming.extend(fresh);
         }
@@ -288,6 +290,34 @@ mod tests {
         let Term::Ret(Some(v)) = end.term else { panic!("no result") };
         let Op::Phi { incoming } = &end.insts[0].op else { panic!("no phi") };
         assert_eq!((end.insts[0].dst, incoming.len()), (Some(v), 2));
+    }
+
+    #[test]
+    fn a_way_around_the_loop_keeps_its_value() {
+        let mut f = summing_loop();
+        let around = f.add_block();
+        let cond = f.push(0, FTy::Bool, Op::Cmp { op: CmpOp::Eq, ty: FTy::U64, a: 1, b: 0 });
+        let Term::Br(head) = f.blocks[0].term else { panic!("no loop") };
+        let end = f.blocks.iter().find(|b| matches!(b.term, Term::Ret(_))).expect("exit").id;
+        let Term::Ret(Some(sum)) = f.blocks[end as usize].term else { panic!("no result") };
+        f.set_term(around, Term::Br(end));
+        let result = f.new_val_pub(FTy::U64);
+        let incoming = vec![(head, sum), (around, 0)];
+        f.blocks[end as usize].insts.push(Inst::new(Some(result), FTy::U64, Op::Phi { incoming }));
+        f.blocks[end as usize].term = Term::Ret(Some(result));
+        let before = f.add_block();
+        f.set_term(before, Term::Br(head));
+        f.blocks[0].term = Term::BrCond { cond, then_bb: around, else_bb: before };
+        for i in f.blocks[head as usize].insts.iter_mut() {
+            if let Op::Phi { incoming } = &mut i.op {
+                incoming.iter_mut().filter(|(p, _)| *p == 0).for_each(|(p, _)| *p = before);
+            }
+        }
+        assert!(run(&mut f));
+        f.verify_phis().expect("phis");
+        let end = f.blocks.iter().find(|b| matches!(b.term, Term::Ret(_))).expect("exit");
+        let Op::Phi { incoming } = &end.insts[0].op else { panic!("no phi") };
+        assert_eq!(incoming.len(), 3);
     }
 
     #[test]

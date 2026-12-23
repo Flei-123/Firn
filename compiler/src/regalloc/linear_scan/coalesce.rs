@@ -143,6 +143,12 @@ impl Scan<'_> {
                     (*b, p, true)
                 }
             }
+            // `checked_direct`: `add d, b` + `jo`; its panic arm gets `a` back out of `d`.
+            (Op::CheckedBin { op: BinOp::Add | BinOp::Sub, a, .. }, Some(p))
+                if i.ty.bits() >= 32 && !self.alloc.imms.contains_key(a) =>
+            {
+                (*a, p, true)
+            }
             (Op::Un(UnOp::Neg, a), Some(p)) if i.ty.is_float() => (*a, p, true),
             // ROUND WINA: an integer conversion whose source dies is a
             // copy as well (`load_ext` writes nothing when source and
