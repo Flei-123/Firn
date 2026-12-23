@@ -19,6 +19,7 @@ OUT=$(mktemp -d "${TMPDIR:-/tmp}/inputgate.XXXXXX")
 
 PAGES="settings:examples/fui_apps/settings/main.fi notes:examples/fui_apps/notes/main.fi
 dash:examples/fui_apps/dash/main.fi chat:examples/fui_apps/chat/main.fi form:examples/fui_apps/form/main.fi
+gallery:examples/fui_apps/gallery/main.fi
 svcdemo:examples/fui_apps/svcdemo/main.fi context:examples/fui/context.fi"
 
 web_site_prepare "$OUT/site" examples/fui_apps/data

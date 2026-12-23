@@ -120,7 +120,15 @@ def form(app):
     right_click_is_inert(app, 787, 515, "'Next'", box=(231, 136, 869, 280))
 
 
-SCENARIOS = {"settings": settings, "notes": notes, "dash": dash, "chat": chat, "form": form}
+def gallery(app):
+    start = app.snap("start")
+    app.click(1063, 667)
+    flipped = changed(start, app.snap("theme"))
+    # the whole page changes its colours, not only the icon of the button
+    check(app, flipped > 200000, "the first click on the theme button switches the theme (%d px)" % flipped)
+
+
+SCENARIOS = {"settings": settings, "notes": notes, "dash": dash, "chat": chat, "form": form, "gallery": gallery}
 
 
 def main():
