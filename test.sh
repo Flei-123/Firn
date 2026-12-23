@@ -735,7 +735,7 @@ else
     bad "tools/ownership/run.sh failed (see .test-work/ownership.log)"
 fi
 tail -5 "$WORK/ownership.log" | sed 's/^/   /' || true
-if python3 -B tools/ownership/tree_fuzz.py --firnc "$PWD/compiler/target/release/firnc" --lib "$PWD/lib" --count 12 --out "$WORK/treefuzz" > "$WORK/treefuzz.log" 2>&1; then
+if python3 -B tools/ownership/tree_fuzz.py --firnc "$FIRNC" --lib "$PWD/lib" --count 12 --out "$WORK/treefuzz" > "$WORK/treefuzz.log" 2>&1; then
     ok
 else
     bad "tools/ownership/tree_fuzz.py found a difference (see .test-work/treefuzz.log)"
