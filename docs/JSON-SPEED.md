@@ -2,7 +2,7 @@
 
 ## Method
 
-- Float to text: Schubfach (`lib/num/schubfach.fi`) with a 128 bit table of powers of ten (`lib/num/dtoa_table.fi`). It replaced the Dragon4 bignum path. Same digits as before (shortest, closest), no scratch memory.
+- Float to text: Schubfach (`lib/num/schubfach.fi`) with a 128 bit table of powers of ten (`lib/num/strtod_table.fi`, derived in `sf_power`). It replaced the Dragon4 bignum path. Same digits as before (shortest, closest), no scratch memory.
 - Text to float: Eisel-Lemire (`strtod_lemire` in `lib/num/strtod.fi`) with a 128 bit table of powers of five (`lib/num/strtod_table.fi`). Normal results only; subnormal, overflow, round-to-odd (f32) and ambiguous products still take the exact bignum path.
 - JSON numbers: `parse_number_fast` in `lib/std/json.fi` scans the number once, collects up to 19 digits with 8-digit word steps and calls `num.f64_from_decimal`. Anything unusual returns false and the old scanner reports or parses it.
 - Parser structure: `parse_value` only dispatches on the first byte; objects, arrays and literals run in `parse_object`, `parse_array`, `parse_literal_value` (keeps the hot frame small). Children are linked through a local `prev` index, `last` and `nchild` are written once per container. Literals compare one 32 bit word.
