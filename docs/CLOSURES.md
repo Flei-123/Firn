@@ -134,12 +134,11 @@ reads and borrows what it changes; a closure that may leave has a GC record with
 * Measured (callgrind, release-fast, 1 M `i64`, over the program without the loop): `v.map(|x| x * k)` 17.8 M instructions (before 32.8 M), the
   loop by hand 15.8 M; `filter` 17.0 M / 17.0 M; `count` 6.0 M / 6.0 M. Size of the `map` program 11.7 KB (before 64.3 KB).
 * `g(&x, f)` / `x.m(f)` with a closure `f` that changes `x` is an error, for a literal and for a name bound by `let` (`capture.rs::check_call`).
-* Open: a named function (`v.map(double)`) does not load `std.vecmethods`; write `v.map(|x| double(x))` or `import std.vecmethods`.
 * firnc1: `closescape.fi` and `capture.fi`, `sema.fi` (`lambda_check`), `lower.fi` (`closure_value`). Not mirrored: `closure_spec.rs`
   and `prune::gc_is_idle` (optimisations, no difference in behaviour).
 
 ## Collection methods on Vec (c1)
-`lib/std/vecmethods.fi`, loaded without import by a call that passes a lambda (`.map(|`, `.filter(|`, ...) or `.sum(`:
+`lib/std/vecmethods.fi`, loaded without import by a call that passes a lambda or the name of a function of the same file (`v.map(double)`, `callback_arg.rs`), or by `.sum(`:
 `v.map(f)` (to any element type), `v.fold(init, f)`, `v.filter(p)`, `v.each(f)` / `v.for_each(f)`, `v.any(p)`, `v.all(p)`, `v.count(p)`, `v.find(p)` -> `Option[T]`,
 `v.sum()`, `v.sort_by(less)` (`less` takes element pointers like `vec_sort_by`). Callbacks take the element BY VALUE: `v.any(|x| x > k)`.
 Any element type works; with a move-only element (`Vec[Vec[i32]]`) only the methods that are called have to fit (a by-value callback does not).

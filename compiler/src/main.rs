@@ -152,6 +152,7 @@ mod foreach;
 mod collsugar;
 mod dargs;
 mod generic_method;
+mod callback_arg;
 mod capture;
 mod closure_escape;
 mod closure_spec;
