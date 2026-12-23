@@ -64,5 +64,11 @@ if [ -n "${FIRNC1:-}" ]; then
         esac
     done
 fi
+# No Linux program imports the platform back ends, so their declarations are probed here.
+total=$((total + 1))
+FIRNC=$FIRNC SCOPE=modules ONLY='^(window|plat|android|appkit)/' bash "$ROOT/tools/safety/safety_audit.sh" > "$W/platform"
+if ! grep -qx 'findings: 0' "$W/platform"; then
+    echo "FAIL platform modules:"; grep '^error' "$W/platform" | head -8; fail=$((fail + 1))
+fi
 echo "borrow: $((total - fail))/$total"
 [ "$fail" = 0 ]

@@ -3,6 +3,7 @@
 # Every program is compiled for TARGET; on top of that one probe per library module checks
 # all its functions, also those no program calls. Run it for each target a rule has to hold on:
 #   TARGET=x86_64-windows SCOPE=modules bash tools/safety/safety_audit.sh
+# ONLY=<regex> limits the library modules by path.
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
@@ -14,7 +15,7 @@ W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 cd "$ROOT"
 modules() {
-    find lib -name '*.fi' -printf '%P\n' | sed -E 's,^@[a-z0-9_]+/,,; s,(\.(windows|macos|android|linux))?\.fi$,,' | sort -u
+    find lib -name '*.fi' -printf '%P\n' | sed -E 's,^@[a-z0-9_]+/,,; s,(\.(windows|macos|android|linux))?\.fi$,,' | sort -u | grep -E "${ONLY:-.}"
 }
 mkdir "$W/mod"
 for m in $(modules); do
@@ -26,10 +27,10 @@ if [ "$SCOPE" = all ]; then
     ls tests/*.fi | awk -v s="$STEP" 'NR % s == 0'
 fi >> "$W/list"
 export FIRNC W TARGET FIRNLIB="$ROOT/lib"
+# fir-raw goes to stdout: 13 GB over the tree, only the messages are kept.
 one() {
     n=$(echo "$1" | tr '/' '_')
-    FIRN_REACH_CHECKS=0 timeout 120 "$FIRNC" --target="$TARGET" --send-check=on --borrow=strict --emit=fir-raw -o "$W/$n.s" "$1" > "$W/$n.log" 2>&1
-    rm -f "$W/$n.s"
+    FIRN_REACH_CHECKS=0 timeout 120 "$FIRNC" --target="$TARGET" --send-check=on --borrow=strict --emit=fir-raw "$1" 2>&1 > /dev/null | head -c 200000 > "$W/$n.log"
 }
 export -f one
 xargs -P "$JOBS" -I{} bash -c 'one {}' < "$W/list"
@@ -46,5 +47,5 @@ head -${TOP:-25} "$W/all"
 # A program that stops at another error was not checked to the end: list it, never count it as clean.
 grep -h '^error' -A1 "$W"/*.log | awk '/^error/ {msg=$0} /^ *--> / {sub(/^ *--> /, ""); print msg " @ " $0}' | grep -vE "$RULES" | sort -u > "$W/other"
 echo "other errors: $(wc -l < "$W/other"), in lib/: $(grep -c '@ lib/' "$W/other")"
-grep '@ lib/' "$W/other" | head -${TOP:-25}
+head -${TOP:-25} "$W/other"
 if [ -n "${KEEP:-}" ]; then cp "$W/all" "$KEEP"; fi
