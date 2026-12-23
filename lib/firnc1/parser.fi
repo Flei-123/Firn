@@ -302,6 +302,7 @@ struct Parser {
     // declaration (round 36, attrs.rs -- Target::Both).
     mc_pending: u32,
     lay_pending: u32,
+    libs_pending: Vec[u32], // `#[link_lib(..)]` in front of the next `extern fn`
     // ROUND 75 (SPEC 14.5): the interned argument of `#[link_name(...)]`
     // in front of the next 'extern fn'; MEANINGFUL only when
     // `link_pending_set` is true (0 is a perfectly ordinary intern number,
@@ -418,6 +419,7 @@ fn par_new(lx: u64) -> Parser {
         file: 0, esc_pending: 0, arch_pending: 0, infer_len_ok: false,
         estart: 0, eallow_p: 0, eallow_n: 0, enotes: 0,
         after: vec_new[u32](), tup_seq: 0, asyncs: vec_new[u32](),
+        libs_pending: vec_new[u32](),
         al_name: vec_new[u32](), al_head: vec_new[u32](), al_pos: vec_new[u32](),
         al_end: vec_new[u32](), al_state: vec_new[u32](), al_node: vec_new[u32](),
         al_bad: vec_new[u32](),
@@ -571,6 +573,7 @@ fn par_free(p: *mut Parser) {
     vec_free[u32](&(*p).rp_mark)
     vec_free[u32](&(*p).after)
     vec_free[u32](&(*p).asyncs)
+    vec_free[u32](&(*p).libs_pending)
     vec_free[u32](&(*p).pre_list)
     vec_free[u32](&(*p).comp_pre)
     vec_free[u32](&(*p).al_name)
@@ -7067,7 +7070,9 @@ fn fn_decl(p: *mut Parser) {
         if (*p).arch_pending != 2 {
             ast.fn_add(par_tree(p), name, poff, plen, ret, empty_body, 0, 0, 0,
                 1, (*p).link_pending, ls, 0)
+            libs_commit(p)
         }
+        vec_clear[u32](&(*p).libs_pending)
         (*p).arch_pending = 0
         (*p).link_pending = 0
         (*p).link_pending_set = false
@@ -7102,9 +7107,11 @@ fn fn_decl(p: *mut Parser) {
         (*p).export_pending = 0
         (*p).link_pending = 0
         (*p).link_pending_set = false
+        vec_clear[u32](&(*p).libs_pending)
         return
     }
     (*p).arch_pending = 0
+    libs_reject(p, fn_at)
     ast.fn_add(par_tree(p), name, poff, plen, ret, body, (*p).nogc_pending,
         (*p).mc_pending, (*p).int_pending, 0, 0, 0, (*p).export_pending)
     // ROUND 89: this function ends every panic (SPEC 13). The name is the
@@ -7132,6 +7139,24 @@ fn fn_decl(p: *mut Parser) {
         (*p).link_pending = 0
         (*p).link_pending_set = false
     }
+}
+
+fn libs_commit(p: *mut Parser) {
+    var i: usize = 0
+    while i < vec_len[u32](&(*p).libs_pending) {
+        ast.lib_add(par_tree(p), vec_at[u32](&(*p).libs_pending, i))
+        i = i + 1
+    }
+}
+
+// `#[link_lib]` on a function with a body would only make the image dynamic.
+fn libs_reject(p: *mut Parser, at: u64) {
+    if vec_len[u32](&(*p).libs_pending) == 0 {
+        return
+    }
+    var msg: [u8; 61] = "'#[link_lib(...)]' only belongs on an 'extern fn' declaration"
+    par_complain_at(p, at, (&msg[0]) as u64, 61)
+    vec_clear[u32](&(*p).libs_pending)
 }
 
 fn struct_decl(p: *mut Parser) {
@@ -8170,6 +8195,7 @@ fn extensions_search(p: *mut Parser) {
                         var inw: [u8; 6] = "inline"
                         var niw: [u8; 9] = "no_inline"
                         var pkw: [u8; 6] = "packed"
+                        var wcw: [u8; 12] = "win_callback"
                         let anr: u32 = nr_at(p, i + 2)
                         let itn: *mut intern.Interner = lexer.lex_names(lx(p))
                         ok_attr = intern.intern_equal(itn, anr, (&an[0]) as u64, 5) ||
@@ -8182,7 +8208,8 @@ fn extensions_search(p: *mut Parser) {
                         intern.intern_equal(itn, anr, (&ec[0]) as u64, 8) ||
                         intern.intern_equal(itn, anr, (&inw[0]) as u64, 6) ||
                         intern.intern_equal(itn, anr, (&niw[0]) as u64, 9) ||
-                        intern.intern_equal(itn, anr, (&pkw[0]) as u64, 6)
+                        intern.intern_equal(itn, anr, (&pkw[0]) as u64, 6) ||
+                        intern.intern_equal(itn, anr, (&wcw[0]) as u64, 12)
                     }
                 }
             }
@@ -8200,10 +8227,12 @@ fn extensions_search(p: *mut Parser) {
                     // ROUND ARM-FREESTANDING: `#[arch(x86_64)]` has the same
                     // six token shape (archsel.rs).
                     var arw: [u8; 4] = "arch"
+                    var llw: [u8; 8] = "link_lib"
                     let anr: u32 = nr_at(p, i + 2)
                     let itn: *mut intern.Interner = lexer.lex_names(lx(p))
                     ok_attr = intern.intern_equal(itn, anr, (&ln[0]) as u64, 9) ||
-                    intern.intern_equal(itn, anr, (&arw[0]) as u64, 4)
+                    intern.intern_equal(itn, anr, (&arw[0]) as u64, 4) ||
+                    intern.intern_equal(itn, anr, (&llw[0]) as u64, 8)
                 }
             }
             if !ok_attr && has_gc(p) && i + 6 < (*p).n {
@@ -9134,7 +9163,13 @@ fn attr(p: *mut Parser) {
     var niw: [u8; 9] = "no_inline"
     var pkw: [u8; 6] = "packed"
     var alw: [u8; 5] = "align"
+    var llw: [u8; 8] = "link_lib"
+    // Windows callbacks: firnc1 builds Linux images only, where the
+    // attribute has no effect (as in firnc0).
+    var wcw: [u8; 12] = "win_callback"
     let it: *mut intern.Interner = lexer.lex_names(lx(p))
+    let is_lib: bool = intern.intern_equal(it, tok_nr(p, 0), (&llw[0]) as u64, 8)
+    let is_wcb: bool = intern.intern_equal(it, tok_nr(p, 0), (&wcw[0]) as u64, 12)
     let is_pk: bool = intern.intern_equal(it, tok_nr(p, 0), (&pkw[0]) as u64, 6)
     let is_al: bool = intern.intern_equal(it, tok_nr(p, 0), (&alw[0]) as u64, 5)
     let is_inl: bool = intern.intern_equal(it, tok_nr(p, 0), (&inw[0]) as u64, 6) ||
@@ -9150,7 +9185,7 @@ fn attr(p: *mut Parser) {
     let is_test: bool = intern.intern_equal(it, tok_nr(p, 0), (&tw[0]) as u64, 4)
     let is_arch: bool = intern.intern_equal(it, tok_nr(p, 0), (&arw[0]) as u64, 4)
     if !is_nogc && !is_mc && !is_int && !is_fp && !is_link && !is_export && !is_esc && !is_ph
-    && !is_test && !is_arch && !is_inl && !is_pk && !is_al {
+    && !is_test && !is_arch && !is_inl && !is_pk && !is_al && !is_lib && !is_wcb {
         complain(p)
         return
     }
@@ -9202,7 +9237,7 @@ fn attr(p: *mut Parser) {
         if !expect(p, A_RPAREN) {
             return
         }
-    } else if is_link {
+    } else if is_link || is_lib {
         if !expect(p, A_LPAREN) {
             return
         }
@@ -9210,8 +9245,12 @@ fn attr(p: *mut Parser) {
             complain(p)
             return
         }
-        (*p).link_pending = tok_nr(p, 0)
-        (*p).link_pending_set = true
+        if is_lib {
+            vec_push[u32](&(*p).libs_pending, tok_nr(p, 0))
+        } else {
+            (*p).link_pending = tok_nr(p, 0)
+            (*p).link_pending_set = true
+        }
         next_bump(p)
         if !expect(p, A_RPAREN) {
             return
@@ -9243,8 +9282,8 @@ fn attr(p: *mut Parser) {
         // `#[allow_fp]` allows floating point in the kernel profile; nothing
         // of it is left in the tree, because this stage does not enforce the
         // profile bans (docs/ROUND52.md, "Open points").
-    } else if is_link {
-        // `link_pending` is already set above.
+    } else if is_link || is_lib || is_wcb {
+        // Already recorded above, or without an effect on this target.
     } else if is_export {
         (*p).export_pending = 1
     } else if is_esc {

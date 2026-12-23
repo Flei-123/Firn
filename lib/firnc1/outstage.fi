@@ -2,6 +2,9 @@
 // lib/firnc1/outstage.fi -- the assembler and linker calls of the build driver.
 
 import rt
+import vec
+import ast
+import intern
 
 export { out_run_as, out_run_ld }
 
@@ -22,16 +25,87 @@ fn out_run_as(oname: u64, sname: u64) -> i32 {
     return 0
 }
 
-fn out_run_ld(target: u64, oname: u64) -> i32 {
-    var ld_path: [u8; 12] = "/usr/bin/ld\0"
-    var minus_o: [u8; 3] = "-o\0"
-    var argv_ld: [u64; 5] = [0; 5]
-    argv_ld[0] = (&ld_path[0]) as u64
-    argv_ld[1] = (&minus_o[0]) as u64
-    argv_ld[2] = target
-    argv_ld[3] = oname
-    argv_ld[4] = 0
-    if rt.run((&ld_path[0]) as u64, (&argv_ld[0]) as u64) != 0 {
+// The `ld` argument of one `#[link_lib(name)]`. The well known names map to the
+// versioned runtime file: the unversioned `libc.so` is a linker script that
+// only exists with the development package (extfn.rs `link_lib_arg`).
+fn lib_arg(out: *mut rt.Buf, it: *mut intern.Interner, name: u32) {
+    var c: [u8; 1] = "c"
+    var dl: [u8; 2] = "dl"
+    var m: [u8; 1] = "m"
+    var pt: [u8; 7] = "pthread"
+    var libc: [u8; 12] = "-l:libc.so.6"
+    var libdl: [u8; 13] = "-l:libdl.so.2"
+    var libm: [u8; 12] = "-l:libm.so.6"
+    var libpt: [u8; 18] = "-l:libpthread.so.0"
+    var other: [u8; 2] = "-l"
+    if intern.intern_equal(it, name, (&c[0]) as u64, 1) {
+        rt.buf_push_bytes(out, (&libc[0]) as u64, 12)
+    } else if intern.intern_equal(it, name, (&dl[0]) as u64, 2) {
+        rt.buf_push_bytes(out, (&libdl[0]) as u64, 13)
+    } else if intern.intern_equal(it, name, (&m[0]) as u64, 1) {
+        rt.buf_push_bytes(out, (&libm[0]) as u64, 12)
+    } else if intern.intern_equal(it, name, (&pt[0]) as u64, 7) {
+        rt.buf_push_bytes(out, (&libpt[0]) as u64, 18)
+    } else {
+        rt.buf_push_bytes(out, (&other[0]) as u64, 2)
+        rt.buf_push_bytes(out, intern.intern_ptr(it, name), intern.intern_length(it, name))
+    }
+}
+
+fn push_word(words: *mut rt.Buf, offs: *mut Vec[usize], lit: u64, n: usize) {
+    vec_push[usize](offs, rt.buf_len(words))
+    rt.buf_push_bytes(words, lit, n)
+    rt.buf_push(words, 0 as u8)
+}
+
+// `tree` 0: no libraries (a cached object never asked for one).
+// With libraries the image is dynamically linked (PT_INTERP + DT_NEEDED).
+// The words are collected in one buffer; `argv` is built when it stops moving.
+fn out_run_ld(target: u64, oname: u64, tree: *mut ast.Tree, it: *mut intern.Interner) -> i32 {
+    var ld_path: [u8; 11] = "/usr/bin/ld"
+    var minus_o: [u8; 2] = "-o"
+    var interp: [u8; 15] = "-dynamic-linker"
+    var loader: [u8; 27] = "/lib64/ld-linux-x86-64.so.2"
+    var words: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&words)
+    var offs: Vec[usize] = vec_new[usize]()
+    defer vec_free[usize](&offs)
+    var libs: usize = 0
+    if tree as u64 != 0 {
+        libs = ast.lib_count(tree)
+    }
+    push_word(&words, &offs, (&ld_path[0]) as u64, 11)
+    if libs > 0 {
+        push_word(&words, &offs, (&interp[0]) as u64, 15)
+        push_word(&words, &offs, (&loader[0]) as u64, 27)
+    }
+    push_word(&words, &offs, (&minus_o[0]) as u64, 2)
+    let paths_at: usize = vec_len[usize](&offs)
+    // The libraries follow the object: `ld` resolves from left to right.
+    var i: usize = 0
+    while i < libs {
+        vec_push[usize](&offs, rt.buf_len(&words))
+        lib_arg(&words, it, ast.lib_at(tree, i))
+        rt.buf_push(&words, 0 as u8)
+        i = i + 1
+    }
+    var argv: Vec[u64] = vec_new[u64]()
+    defer vec_free[u64](&argv)
+    var k: usize = 0
+    while k < vec_len[usize](&offs) {
+        if k == paths_at {
+            vec_push[u64](&argv, target)
+            vec_push[u64](&argv, oname)
+        }
+        vec_push[u64](&argv, rt.buf_ptr(&words) + vec_at[usize](&offs, k) as u64)
+        k = k + 1
+    }
+    if paths_at == vec_len[usize](&offs) {
+        vec_push[u64](&argv, target)
+        vec_push[u64](&argv, oname)
+    }
+    vec_push[u64](&argv, 0)
+    if rt.run(vec_at[u64](&argv, 0), vec_ptr[u64](&argv)) != 0 {
         return 8
     }
     return 0
