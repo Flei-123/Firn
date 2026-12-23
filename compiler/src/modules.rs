@@ -386,7 +386,7 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
     Ok(out)
 }
 
-fn is_library_file(path: &Path) -> bool {
+pub(crate) fn is_library_file(path: &Path) -> bool {
     let file = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     extra_search_paths().iter().any(|dir| {
         let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());

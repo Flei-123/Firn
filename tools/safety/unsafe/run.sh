@@ -21,7 +21,13 @@ build() {
 }
 D=$ROOT/tools/safety/unsafe
 check "outside, mode default" 0 "$(build "$D/outside.fi")"
+check "outside, default warns about own files" 2 "$(grep -c 'warning: .* is only allowed' "$WORK/log")"
+# The second build would be a cache hit if a warning build had been stored.
+check "outside, default warns again when rebuilt" 2 "$(build "$D/outside.fi" >/dev/null; grep -c 'warning: ' "$WORK/log")"
+check "library site, default stays quiet" 0 "$(FIRNLIB="$D/fixture_lib" build "$D/uses_library.fi" >/dev/null; grep -c 'warning: ' "$WORK/log")"
+check "library site, explicit warn reports" 2 "$(FIRNLIB="$D/fixture_lib" build --unsafe=warn "$D/uses_library.fi" >/dev/null; grep -c 'warning: ' "$WORK/log")"
 check "outside, mode off" 0 "$(build --unsafe=off "$D/outside.fi")"
+check "outside, mode off is quiet" 0 "$(grep -c 'warning: ' "$WORK/log")"
 check "outside, mode warn builds" 0 "$(build --unsafe=warn "$D/outside.fi")"
 check "outside, mode warn reports cast" 1 "$(grep -c 'warning: a raw pointer cast' "$WORK/log")"
 check "outside, mode warn reports deref" 1 "$(grep -c 'warning: dereferencing a raw pointer' "$WORK/log")"
@@ -50,6 +56,11 @@ if [ -n "${FIRNC1:-}" ]; then
         "$FIRNC" --unsafe=error "$D/$f.fi" -o "$WORK/o0" 2>&1 | grep -A1 '^error: ' | grep -v '^--$' >"$WORK/e0"
         "$FIRNC1" --unsafe=error "$D/$f.fi" -o "$WORK/o1" 2>&1 | grep -A1 '^error: ' | grep -v '^--$' | grep -v 'type checker reported' >"$WORK/e1"
         check "twin error $f" "$(md5sum <"$WORK/e0")" "$(md5sum <"$WORK/e1")"
+    done
+    for f in outside uses_library; do
+        FIRNLIB="$D/fixture_lib" "$FIRNC" "$D/$f.fi" -o "$WORK/o0" 2>&1 | grep 'warning: ' >"$WORK/w0"
+        FIRNLIB="$D/fixture_lib" "$FIRNC1" "$D/$f.fi" -o "$WORK/o1" 2>&1 | grep 'warning: ' >"$WORK/w1"
+        check "twin default $f" "$(md5sum <"$WORK/w0")" "$(md5sum <"$WORK/w1")"
     done
 fi
 [ "$fail" -eq 0 ] || { echo "$fail failed"; exit 1; }

@@ -1490,12 +1490,14 @@ constants declared before it, and '+ - * /'"
     }
 
     pub(crate) fn require_unsafe(&mut self, span: Span, what: &str) {
-        if self.unsafe_depth > 0 || !crate::unsafety::in_scope(self.dg.file_name(span.file)) {
+        if self.unsafe_depth > 0 || !crate::unsafety::in_scope(span.file, self.dg.file_name(span.file)) {
             return;
         }
         match crate::unsafety::mode() {
             crate::unsafety::Mode::Off => {}
             crate::unsafety::Mode::Warn => {
+                // A cache hit would hide the warning, so this build is not stored.
+                crate::buildcache::taint();
                 eprintln!(
                     "{}:{}:{}: warning: {}",
                     self.dg.file_name(span.file),

@@ -12,7 +12,12 @@ pub(crate) enum Mode {
 
 pub(crate) const ALLOWED: &str = "off, warn, error";
 
-static MODE: AtomicU8 = AtomicU8::new(0);
+// No `--unsafe=` on the command line: warn, but only about the program's own files.
+const DEFAULT_WARN: u8 = 3;
+
+static MODE: AtomicU8 = AtomicU8::new(DEFAULT_WARN);
+
+static USER_FILES: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
 static SCOPE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -40,7 +45,7 @@ pub(crate) fn set_mode(m: Mode) {
 
 pub(crate) fn mode() -> Mode {
     match MODE.load(Ordering::Relaxed) {
-        1 => Mode::Warn,
+        1 | DEFAULT_WARN => Mode::Warn,
         2 => Mode::Error,
         _ => Mode::Off,
     }
@@ -81,7 +86,22 @@ pub(crate) fn add_scope(prefix: &str) {
     g.push(prefix.to_string());
 }
 
-pub(crate) fn in_scope(file: &str) -> bool {
+pub(crate) fn set_user_files(ids: HashSet<u32>) {
+    *USER_FILES.lock().unwrap_or_else(|e| e.into_inner()) = Some(ids);
+}
+
+fn covered_by_default(file: u32) -> bool {
+    if MODE.load(Ordering::Relaxed) != DEFAULT_WARN {
+        return true;
+    }
+    let g = USER_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().is_some_and(|s| s.contains(&file))
+}
+
+pub(crate) fn in_scope(id: u32, file: &str) -> bool {
+    if !covered_by_default(id) {
+        return false;
+    }
     let g = SCOPE.lock().unwrap_or_else(|e| e.into_inner());
     g.is_empty() || g.iter().any(|p| file.contains(p.as_str()))
 }
