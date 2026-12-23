@@ -140,6 +140,14 @@ fn main() {
 const LIMIT: i32 = 100
 static mut HITS: i32 = 0
 
+const fn group(x: i32) -> i32 {          // usable in `const` initializers
+    match x {
+        1 | 2 => { return 10 }
+        _ => { return 30 }
+    }
+}
+const LOW: i32 = group(2)
+
 fn bump() {
     HITS += 1
 }

@@ -602,6 +602,10 @@ Monomorphization (`L5`), no type erasure, no hidden vtables.
 instantiation. Mitigated by `comptime assert` and declared requirements
 (`where has_method(T, "next")`), but it stays worse than Rust's traits.
 
+**`const fn` and `match` (r1725, 2026-12-23).** A `const fn` body may use
+`match`, as a statement and as a value, with literal, range, `|` and `_`
+patterns (both compilers, `tests/7192_const_match.fi`).
+
 ### 6.2 Interfaces (`L6`)
 
 `interface` with **static** dispatch (monomorphized, the standard case) and
