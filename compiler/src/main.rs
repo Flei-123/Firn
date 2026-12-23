@@ -38,6 +38,7 @@ mod include;
 mod thread;
 mod testrun;
 mod attrs;
+mod cmpfacts;
 mod codegen_a64;
 mod codegen_switch;
 mod codegen_wasm;

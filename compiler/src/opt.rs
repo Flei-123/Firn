@@ -1582,13 +1582,15 @@ fn remove_redundant_checks(f: &mut Func) -> usize {
     }
     let n = f.blocks.len();
     let known = known_facts(f);
+    let comparisons = crate::cmpfacts::Comparisons::of(f);
     let mut removed = 0usize;
     for bi in 0..n {
         if let Term::BrCond { cond, then_bb, else_bb } = f.blocks[bi].term {
             if f.is_secret(cond) {
                 continue; // SPEC §9.2: secret conditions stay untouched
             }
-            if let Some(&v) = known[bi].get(&cond) {
+            let decided = known[bi].get(&cond).copied().or_else(|| comparisons.decided(cond, &known[bi]));
+            if let Some(v) = decided {
                 f.blocks[bi].term = Term::Br(if v { then_bb } else { else_bb });
                 removed += 1;
             }
