@@ -913,8 +913,8 @@ fn main() {
 | Vec[T] | |
 |---|---|
 | `Vec[T].new()`, `len()`, `is_empty()`, `push(x)`, `set(i, x)`, `insert(i, x)`, `clear()`, `reverse()`, `extend(other)` | any `T` |
-| `pop()`, `get(i)`, `first()`, `last()`, `remove_at(i)`, `contains(x)`, `index_of(x)`, `v[i]` | scalar `T` (numbers, bool, pointers) |
-| `sort()` | `T` with `Ord`: integers and `f64` |
+| `pop()`, `get(i)`, `first()`, `last()`, `remove_at(i)`, `contains(x)`, `index_of(x)` | `T` = numbers, `str`, bool, pointers |
+| `sort()`, `min()`, `max()` | `T` with `Ord`: numbers and `str` (byte order) |
 | `v[i]`, `v[i].field` | every `T` |
 
 | Map[K, V] / Set[K] (K and V scalar) | |
@@ -1354,7 +1354,7 @@ fn main() {}
 
 ## 15. C#-style aliases
 
-snake_case is the standard. PascalCase calls are rewritten to the snake_case name by a source pass, so C# habits compile: `x.ToString()`, `list.Add(1)`, `s.Trim().Split(" ")`, `Console.WriteLine(s)`, `Math.Sqrt(x)`, `File.ReadAllText(p)`, `Convert.ToInt32(s)`, `Thread.Sleep(ms)`, `int.Parse(s)`. Prefer the snake_case spelling in new code. Not mapped: `string.Join`, `Convert.ToString`. Details: `docs/PRELUDE.md`.
+snake_case is the standard. PascalCase calls are rewritten to the snake_case name by a source pass, so C# habits compile: `x.ToString()`, `list.Add(1)`, `s.Trim().Split(" ")`, `Console.WriteLine(s)`, `Math.Sqrt(x)`, `File.ReadAllText(p)`, `Convert.ToInt32(s)`, `Thread.Sleep(ms)`, `int.Parse(s)`. Prefer the snake_case spelling in new code. Also: `Math.Abs/Min/Max/Clamp` (every number type), `string.Join(sep, parts)`, `Convert.ToString(x)`. Details: `docs/PRELUDE.md`.
 
 ```firn
 fn main() {

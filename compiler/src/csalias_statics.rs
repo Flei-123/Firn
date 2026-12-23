@@ -17,14 +17,15 @@ pub(crate) const RECEIVERS: [&str; 14] = [
     "String",
 ];
 
-pub(crate) const STATICS: [(usize, &str, &str); 45] = [
+pub(crate) const STATICS: [(usize, &str, &str); 49] = [
     (0, "WriteLine", "println"),
     (0, "Write", "print"),
     (0, "ReadLine", "readln"),
     (1, "Sqrt", "math.sqrt"),
-    (1, "Abs", "math.abs"),
-    (1, "Min", "math.min"),
-    (1, "Max", "math.max"),
+    (1, "Abs", ".abs"),
+    (1, "Min", ".min"),
+    (1, "Max", ".max"),
+    (1, "Clamp", ".clamp"),
     (1, "Pow", "math.powf"),
     (1, "Floor", "math.floor"),
     (1, "Ceiling", "math.ceil"),
@@ -44,6 +45,7 @@ pub(crate) const STATICS: [(usize, &str, &str); 45] = [
     (3, "ToInt64", "long.parse"),
     (3, "ToDouble", "f64.parse"),
     (3, "ToBoolean", "bool.parse"),
+    (3, "ToString", ".to_str"),
     (4, "Parse", "int.parse"),
     (4, "TryParse", "int.try_parse"),
     (5, "Parse", "long.parse"),
@@ -60,7 +62,9 @@ pub(crate) const STATICS: [(usize, &str, &str); 45] = [
     (10, "TryParse", "bool.try_parse"),
     (11, "Sleep", "time.sleep_ms"),
     (12, "IsNullOrEmpty", "str.is_empty"),
+    (12, "Join", ".join"),
     (12, "IsNullOrWhiteSpace", "str.is_blank"),
     (13, "IsNullOrEmpty", "str.is_empty"),
+    (13, "Join", ".join"),
     (13, "IsNullOrWhiteSpace", "str.is_blank"),
 ];

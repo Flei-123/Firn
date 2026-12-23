@@ -176,14 +176,15 @@ The same rules as for the other aliases: a file that declares or otherwise uses 
 |---|---|
 | `Console.WriteLine(s)`, `Console.Write(s)`, `Console.ReadLine()` | `println`, `print`, `readln` (text only: use `f"{x}"`) |
 | `Math.Sqrt Pow Floor Ceiling Round Sin Cos Tan Atan Atan2 Exp Log` | `math.sqrt powf floor ceil round sin cos tan atan atan2 exp ln` (`f64`) |
-| `Math.Abs Min Max` | `math.abs min max` (integers; use `math.fabs fmin fmax` for `f64`) |
+| `Math.Abs(x)`, `Math.Min(a, b)`, `Math.Max(a, b)`, `Math.Clamp(x, lo, hi)` | `(x).abs()`, `(a).min(b)`, `(a).max(b)`, `(x).clamp(lo, hi)`: every number type |
+| `Convert.ToString(x)` | `(x).to_str()` (numbers and `bool`) |
+| `string.Join(sep, parts)` | `(sep).join(parts)` (consumes `parts`, like `",".join(parts)`) |
 | `File.ReadAllText`, `WriteAllText`, `AppendAllText`, `Exists` | `fs.read_text`, `write_text`, `append_text` (error unions: `catch`/`try`), `exists` |
 | `Convert.ToInt32 ToInt64 ToDouble ToBoolean` | `int.parse long.parse f64.parse bool.parse` |
 | `Int32/Int64/UInt32/UInt64/Double/Single/Boolean.Parse` and `.TryParse` | `T.parse`, `T.try_parse` |
 | `Thread.Sleep(ms)` | `time.sleep_ms` |
 
-Not mapped, because no matching Firn function exists with the same argument order: `string.Join`,
-`string.IsNullOrEmpty`, `Convert.ToString`.
+`string.IsNullOrEmpty(s)` and `IsNullOrWhiteSpace(s)` are `s.is_empty()` and `s.is_blank()`.
 
 ## Module identity and generated code (r1395b)
 

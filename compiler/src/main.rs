@@ -154,6 +154,7 @@ mod dargs;
 mod lambda;
 mod fmtstr;
 mod csalias;
+mod csalias_receiver;
 mod csalias_statics;
 mod csalias_table;
 mod import_alias;

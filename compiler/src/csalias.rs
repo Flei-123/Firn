@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+use crate::csalias_receiver::{first_argument_end, tail_text};
 use crate::csalias_statics::{RECEIVERS, STATICS};
 use crate::csalias_table::ALIASES;
 use crate::prelude::{is_disabled, is_ident_byte, next_non_space, skip_block, skip_line, skip_quoted};
@@ -13,6 +14,8 @@ enum Form {
     BareCall,
     Property,
     StaticCall,
+    /// The comma or `)` behind the first argument of a `.method` static.
+    ReceiverTail,
 }
 
 struct Site {
@@ -28,6 +31,8 @@ struct Scan {
     sites: Vec<Site>,
     owned: Vec<bool>,
     user_import: bool,
+    /// Separators still to be rewritten, found when the call head was seen.
+    tails: Vec<(usize, usize, usize)>,
 }
 
 const LOWERCASE_RECEIVER: &[u8] = b"string";
@@ -94,6 +99,11 @@ fn note_static_receiver(scan: &mut Scan, w: &mut Walk, b: &[u8], start: usize, e
     let site = static_member_at(b, end).and_then(|(ms, me)| static_index(&b[start..end], &b[ms..me]).map(|i| (ms, me, i)));
     match site {
         Some((ms, me, alias)) if !w.prev_dot && !w.prev_fn => {
+            if STATICS[alias].2.starts_with('.') {
+                // `()` has no receiver: leave it for the checker to report
+                let Some(tail) = first_argument_end(b, me) else { return true };
+                scan.tails.push((tail, alias, owner));
+            }
             scan.sites.push(Site { start, end: me, alias, owner, form: Form::StaticCall });
             w.skip_member = ms;
         }
@@ -201,6 +211,9 @@ fn scan_range(scan: &mut Scan, b: &[u8], from: usize, end: usize) {
     let mut i = from;
     while i < end {
         let c = b[i];
+        if c == b',' || c == b')' {
+            note_tail(scan, i);
+        }
         if c == b'/' && b.get(i + 1) == Some(&b'/') {
             i = skip_line(b, i);
         } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
@@ -239,10 +252,18 @@ fn scan_range(scan: &mut Scan, b: &[u8], from: usize, end: usize) {
     }
 }
 
-fn replacement(site: &Site) -> String {
+fn note_tail(scan: &mut Scan, at: usize) {
+    if let Some(&(_, alias, owner)) = scan.tails.iter().find(|t| t.0 == at) {
+        scan.sites.push(Site { start: at, end: at + 1, alias, owner, form: Form::ReceiverTail });
+    }
+}
+
+fn replacement(site: &Site, separator: u8) -> String {
     let (_, target, prefix, _) = ALIASES.get(site.alias).copied().unwrap_or(("", "", "", 0));
     let mut text = match site.form {
+        Form::StaticCall if STATICS[site.alias].2.starts_with('.') => String::new(),
         Form::StaticCall => STATICS[site.alias].2.to_string(),
+        Form::ReceiverTail => tail_text(separator, STATICS[site.alias].2),
         Form::BareCall => format!("{prefix}{target}"),
         Form::DottedCall => target.to_string(),
         Form::Property => format!("{target}()"),
@@ -259,7 +280,7 @@ pub fn expand(src: &str) -> Option<String> {
         return None;
     }
     let b = src.as_bytes();
-    let mut scan = Scan { sites: Vec::new(), owned: vec![false; owner_slots()], user_import: false };
+    let mut scan = Scan { sites: Vec::new(), owned: vec![false; owner_slots()], user_import: false, tails: Vec::new() };
     scan_range(&mut scan, b, 0, b.len());
     if scan.user_import {
         return None;
@@ -272,7 +293,7 @@ pub fn expand(src: &str) -> Option<String> {
     let mut last = 0;
     for site in sites {
         out.push_str(&src[last..site.start]);
-        out.push_str(&replacement(site));
+        out.push_str(&replacement(site, b[site.start]));
         last = site.end;
     }
     out.push_str(&src[last..]);

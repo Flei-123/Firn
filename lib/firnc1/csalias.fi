@@ -6,9 +6,11 @@ import derive_decl
 import prelude
 import csalias_table
 import csalias_statics
+import csalias_receiver
 
 const MAX_ALIASES: usize = 128
 const FORM_STATIC: u32 = 3
+const FORM_TAIL: u32 = 4 // the separator behind the first argument of a `.method` static
 const FORM_DOTTED: u32 = 0
 const FORM_BARE: u32 = 1
 const FORM_PROP: u32 = 2
@@ -24,10 +26,13 @@ struct CsScan {
     owners: Vec[usize],
     skip_member: usize,
     user_import: bool,
+    tail_at: Vec[usize],
+    tail_alias: Vec[usize],
+    tail_owner: Vec[usize],
 }
 
 fn cs_scan_new() -> CsScan {
-    return CsScan { starts: vec_new[usize](), ends: vec_new[usize](), aliases: vec_new[usize](), forms: vec_new[u32](), owned: [0 as u32; 160], owners: vec_new[usize](), skip_member: 0, user_import: false }
+    return CsScan { starts: vec_new[usize](), ends: vec_new[usize](), aliases: vec_new[usize](), forms: vec_new[u32](), owned: [0 as u32; 160], owners: vec_new[usize](), skip_member: 0, user_import: false, tail_at: vec_new[usize](), tail_alias: vec_new[usize](), tail_owner: vec_new[usize]() }
 }
 
 fn cs_scan_free(sc: *mut CsScan) {
@@ -36,6 +41,33 @@ fn cs_scan_free(sc: *mut CsScan) {
     vec_free[usize](&(*sc).aliases)
     vec_free[u32](&(*sc).forms)
     vec_free[usize](&(*sc).owners)
+    vec_free[usize](&(*sc).tail_at)
+    vec_free[usize](&(*sc).tail_alias)
+    vec_free[usize](&(*sc).tail_owner)
+}
+
+fn add_site(sc: *mut CsScan, s: usize, e: usize, alias: usize, form: u32, owner: usize) {
+    vec_push[usize](&(*sc).starts, s)
+    vec_push[usize](&(*sc).ends, e)
+    vec_push[usize](&(*sc).aliases, alias)
+    vec_push[u32](&(*sc).forms, form)
+    vec_push[usize](&(*sc).owners, owner)
+}
+
+fn is_receiver_form(entry: usize) -> bool {
+    let target: str = csalias_statics.st_target(entry as i32)
+    unsafe { return target.n > 0 && *target.p == 46 }
+}
+
+fn note_tail(sc: *mut CsScan, at: usize) {
+    var k: usize = 0
+    while k < vec_len[usize](&(*sc).tail_at) {
+        if vec_at[usize](&(*sc).tail_at, k) == at {
+            add_site(sc, at, at + 1, vec_at[usize](&(*sc).tail_alias, k), FORM_TAIL, vec_at[usize](&(*sc).tail_owner, k))
+            return
+        }
+        k = k + 1
+    }
 }
 
 fn is_upper(c: u8) -> bool {
@@ -76,12 +108,16 @@ fn note_static_receiver(sc: *mut CsScan, src: u64, s: usize, e: usize, n: usize,
         (*sc).owned[owner] = 1
         return true
     }
-    vec_push[usize](&(*sc).starts, s)
-    vec_push[usize](&(*sc).ends, me)
-    vec_push[usize](&(*sc).aliases, entry as usize)
-    vec_push[u32](&(*sc).forms, FORM_STATIC)
-    vec_push[usize](&(*sc).owners, owner)
     (*sc).skip_member = e + 1
+    if is_receiver_form(entry as usize) {
+        // `()` has no receiver: leave it for the checker to report
+        let tail: usize = csalias_receiver.first_argument_end(src, n, me)
+        if tail == n { return true }
+        vec_push[usize](&(*sc).tail_at, tail)
+        vec_push[usize](&(*sc).tail_alias, entry as usize)
+        vec_push[usize](&(*sc).tail_owner, owner)
+    }
+    add_site(sc, s, me, entry as usize, FORM_STATIC, owner)
     return true
 }
 
@@ -175,6 +211,7 @@ fn scan_range(sc: *mut CsScan, src: u64, n: usize, from: usize, end: usize) {
     var receiver_is_type: bool = false
     while i < end {
         let c: u8 = prelude.at(src, i)
+        if c == 44 || c == 41 { note_tail(sc, i) }
         if c == 47 && i + 1 < end && prelude.at(src, i + 1) == 47 {
             while i < n && prelude.at(src, i) != 10 { i = i + 1 }
         } else if c == 47 && i + 1 < end && prelude.at(src, i + 1) == 42 {
@@ -216,10 +253,16 @@ fn scan_range(sc: *mut CsScan, src: u64, n: usize, from: usize, end: usize) {
     }
 }
 
+fn put_tail(out: *mut rt.Buf, alias: i32, separator: u8) {
+    prelude.put(out, ")")
+    prelude.put(out, csalias_statics.st_target(alias))
+    prelude.put(out, if separator == 44 { "(" } else { "()" })
+}
+
 fn put_replacement(out: *mut rt.Buf, alias: i32, form: u32, width: usize) {
     var written: usize = 0
     if form == FORM_STATIC {
-        let text: str = csalias_statics.st_target(alias)
+        let text: str = if is_receiver_form(alias as usize) { "" } else { csalias_statics.st_target(alias) }
         prelude.put(out, text)
         written = text.n
         while written < width {
@@ -262,7 +305,11 @@ fn cs_run(src: u64, n: usize, out: *mut rt.Buf) -> bool {
             let s: usize = vec_at[usize](&sc.starts, k)
             let e: usize = vec_at[usize](&sc.ends, k)
             unsafe { rt.buf_push_bytes(out, src +% last as u64, s - last) }
-            put_replacement(out, alias as i32, vec_at[u32](&sc.forms, k), e - s)
+            if vec_at[u32](&sc.forms, k) == FORM_TAIL {
+                put_tail(out, alias as i32, prelude.at(src, s))
+            } else {
+                put_replacement(out, alias as i32, vec_at[u32](&sc.forms, k), e - s)
+            }
             last = e
             any = true
         }
