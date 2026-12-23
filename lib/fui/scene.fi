@@ -352,6 +352,9 @@ struct Node {
     asp_h: i64,
     nat_w: f64, // the measured size BEFORE any fixed size
     nat_h: f64,
+    // MIN-CONTENT WIDTH in pixels of a box with a wrapping row in it, else
+    // -1: such a box may shrink below its preferred (one line) width.
+    minc: f64,
 }
 
 // The painter that a node has as long as nobody gives it one. It
@@ -437,7 +440,7 @@ fn node_blank() -> Node {
         bxf: 0 as u32,
         strict: 0 as u32, fill: 0 as u32, mg_l: 0, mg_t: 0, mg_r: 0, mg_b: 0,
         mn_w: 0, mx_w: 0, mn_h: 0, mx_h: 0, asp_w: 0, asp_h: 0,
-        nat_w: 0.0, nat_h: 0.0,
+        nat_w: 0.0, nat_h: 0.0, minc: 0.0 - 1.0,
     }
 }
 
@@ -1775,7 +1778,7 @@ fn measure_node(sc: *mut Scene, c: *mut render.Ctx, i: usize) {
             memo_box_put(sc, i, bk, pw, ph)
         } else {
             var items: [flex.FlexItem; 64] = [flex.flex_item(0, 0); 64]
-            let n: usize = fill_items(sc, c, i, &items[0])
+            let n: usize = fill_items(sc, c, i, &items[0], 0 - 1)
             // THE DIRECTION QUESTION IS ASKED BY flex.fi. `flex_is_row` is the same
             // function that `flex_measure_main` and `flex_layout` ask
             // internally -- a `(*fb).dir == FLEX_ROW` at this place would be
@@ -1861,11 +1864,63 @@ fn measure_node(sc: *mut Scene, c: *mut render.Ctx, i: usize) {
     if (*nd).asp_w > 0 && (*nd).asp_h > 0 && (*nd).fix_h <= 0.0 && pw > 0.0 {
         ph = (((pw as i64) * (*nd).asp_h / (*nd).asp_w) as f64)
     }
+    (*nd).minc = min_content(sc, c, i)
     (*nd).pw = pw
     (*nd).ph = ph
     (*nd).mw = pw
     (*nd).mh = ph
     widget.w_set_pref(&(*nd).e, pw, ph)
+}
+
+// CSS min-content width of a box that has a wrapping row below it: a
+// wrapping row needs its widest child, not the sum of them (-1: no wrapping
+// row inside, the preferred width stays the minimum).
+fn min_content(sc: *mut Scene, c: *mut render.Ctx, i: usize) -> f64 {
+    let nd: *mut Node = &(*nd(sc, i))
+    if (*nd).nkids == 0 || (*nd).grid != (0 as u32) || (*nd).kind == N_VIEWPORT {
+        return 0.0 - 1.0
+    }
+    let row: bool = flex.flex_is_row(&(*nd).fb)
+    let wrapping: bool = row && (*nd).fb.wrap != flex.WRAP_NONE
+    var soft: bool = wrapping
+    var widest: f64 = 0.0
+    var sum: f64 = 0.0
+    var n: usize = 0
+    var k: usize = next_in_flow(sc, (*nd).first)
+    while k != SCENE_NONE {
+        let kid: *mut Node = &(*nd(sc, k))
+        var w: f64 = (*kid).pw
+        if (*kid).minc >= 0.0 {
+            soft = true
+            w = (*kid).minc
+        } else if (*kid).wrap > 0 {
+            w = 0.0 // a paragraph breaks to any width
+        }
+        if (*kid).mn_w > 0 && w < render.len_signed(c, (*kid).mn_w) as f64 {
+            w = render.len_signed(c, (*kid).mn_w) as f64
+        }
+        w = w + render.len_signed(c, (*kid).mg_l + (*kid).mg_r) as f64
+        if w > widest {
+            widest = w
+        }
+        sum = sum + w
+        n = n + 1
+        k = next_in_flow(sc, (*kid).next)
+    }
+    if !soft {
+        return 0.0 - 1.0
+    }
+    var fb: flex.FlexBox = box_px(c, &(*nd).fb)
+    var m: f64 = widest
+    if row && !wrapping && n > 0 {
+        m = sum + (fb.gap_main as f64) * ((n - 1) as f64)
+    }
+    m = m + ((fb.pad_l + fb.pad_r) as f64)
+    // css-flexbox-1 4.5: never above a specified width
+    if (*nd).fix_w > 0.0 && px_of(c, (*nd).fix_w) < m {
+        m = px_of(c, (*nd).fix_w)
+    }
+    return m
 }
 
 // A PARAGRAPH'S SIZE: as wide as its text in one line, but not wider
@@ -1945,8 +2000,10 @@ fn para_widths(sc: *mut Scene, c: *mut render.Ctx) -> bool {
 // integer basis is done by flex.flex_item_from_pref, and as the
 // only place -- whoever rounds himself here gets two boxes with
 // the same text in two widths.
+// `room` = the inner width of the box in pixels when arranging, < 0 when
+// measuring (no width known yet).
 fn fill_items(sc: *mut Scene, cx: *mut render.Ctx, i: usize,
-    items: *mut flex.FlexItem) -> usize {
+    items: *mut flex.FlexItem, room: i64) -> usize {
     let nd: *mut Node = &(*nd(sc, i))
     let line: bool = flex.flex_is_row(&(*nd).fb)
     var c: usize = next_in_flow(sc, (*nd).first)
@@ -1983,8 +2040,16 @@ fn fill_items(sc: *mut Scene, cx: *mut render.Ctx, i: usize,
         if (*kid).wrap > 0 && line && (*kid).min_main == 0 {
             it.min_main = 0
         }
+        if line && (*kid).minc >= 0.0 && (*kid).min_main == 0 {
+            it.min_main = flex.flex_px((*kid).minc)
+        }
         if (*nd).strict != (0 as u32) || kid_extras(kid) {
             item_extras(cx, nd, kid, &it, line)
+        }
+        // a wrapping row that is not stretched is still only as wide as
+        // the room (CSS shrink-to-fit), never narrower than its widest child
+        if !line && room >= 0 && (*kid).minc >= 0.0 && (*kid).fix_w <= 0.0 && it.cross > room {
+            it.cross = max_i64(room, flex.flex_px((*kid).minc))
         }
         // The same rule as for the chain above: the stride of a
         // FlexItem is known by flex.fi, not by this module.
@@ -2036,6 +2101,13 @@ fn min_i64(a: i64, b: i64) -> i64 {
     return b
 }
 
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
 fn item_extras(cx: *mut render.Ctx, par: *mut Node, kid: *mut Node,
     it: *mut flex.FlexItem, line: bool) {
     let strict: bool = (*par).strict != (0 as u32)
@@ -2064,6 +2136,9 @@ fn item_extras(cx: *mut render.Ctx, par: *mut Node, kid: *mut Node,
     if strict {
         // css-flexbox-1 4.5: the automatic minimum is min(content, specified)
         var mm: i64 = flex.flex_px(nat)
+        if line && (*kid).minc >= 0.0 {
+            mm = flex.flex_px((*kid).minc)
+        }
         if fill_main {
             mm = 0
         } else if fixed_main {
@@ -2610,6 +2685,7 @@ fn box_key(sc: *mut Scene, i: usize) -> u64 {
         h = mix(h, (*kid).max_main as u64)
         h = mix(h, (*kid).align_self as u64)
         h = mix(h, (*kid).wrap as u64)
+        h = mix_f64(h, (*kid).minc)
         if kid_extras(kid) || (*kid).fill != (0 as u32) {
             h = mix(h, (*kid).mg_l as u64)
             h = mix(h, (*kid).mg_t as u64)
@@ -2798,11 +2874,11 @@ fn layout_node(sc: *mut Scene, c: *mut render.Ctx, i: usize, x: f64,
         return
     }
     var items: [flex.FlexItem; 64] = [flex.flex_item(0, 0); 64]
-    let n: usize = fill_items(sc, c, i, &items[0])
+    var fb: flex.FlexBox = box_px(c, &(*nd).fb)
+    let n: usize = fill_items(sc, c, i, &items[0], max_i64((iw as i64) - fb.pad_l - fb.pad_r, 0))
     var out: [layout.Rect; 64] = [layout.rect_new(0, 0, 0, 0); 64]
     var groessen: [i64; 64] = [0; 64]
     var frozen: [i64; 64] = [0; 64]
-    var fb: flex.FlexBox = box_px(c, &(*nd).fb)
     flex.flex_layout(&fb,
         layout.rect_new(ox as i64, oy as i64, iw as i64, ih as i64),
         &items[0], n, &out[0], &groessen[0], &frozen[0])

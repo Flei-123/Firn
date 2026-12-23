@@ -158,6 +158,14 @@ def feature_cases():
     # a whole gone box with children inside a column
     c.append([root(dir=1, w=200, h=200, gy=6), node(parent=0, dir=1, h=60, none=1), node(parent=1, w=20, h=20),
               node(parent=1, w=20, h=20), node(parent=0, h=30)])
+    # a wrapping row's min-content is its widest child, so it shrinks and wraps instead of pushing its parent out
+    def chips(parent, k, w=60): return [node(parent=parent, w=w, h=20) for _ in range(k)]
+    c.append([root(w=300, h=100, ai=1), node(parent=0, wrap=1)] + chips(1, 6) + [kid(w=100, h=20, shrink=0)])
+    c.append([root(w=300, h=100, ai=1), node(parent=0, dir=1, ai=4), node(parent=1, wrap=1)] + chips(2, 6)
+             + [kid(w=100, h=20, shrink=0)])
+    c.append([root(dir=1, w=200, h=200, ai=1), node(parent=0, wrap=1)] + chips(1, 5) + [kid(w=80, h=20)])
+    c.append([root(w=300, h=100, gx=10, ai=1), node(parent=0, wrap=1, pad=(5, 5, 5, 5), gx=4, gy=4)] + chips(1, 7, 50)
+             + [kid(w=90, h=20, shrink=0), kid(w=40, h=20, shrink=0)])
     return c
 
 def main():
