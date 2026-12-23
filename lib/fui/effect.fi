@@ -90,7 +90,9 @@ export {
     frost_rect, frost_rects,
     // Depth without cost per frame
     veil_rect, glow_ground, Keep, keep_new, keep_has, keep_take, keep_put,
-    rrect_fast, rrect_shadow, ramp_rect, shift_rows, keep_mix, copy_px, flo, cei, slide_compose, layer_clear, layer_over,
+    rrect_fast, ramp_rect, shift_rows, keep_mix, copy_px, flo, cei, slide_compose, layer_clear, layer_over,
+    // shared with lib/fui/softshadow.fi
+    band_of, over_alpha, over_alpha_run,
     // Farbmatrix
     ColorMatrix, cm_identity, cm_saturate, cm_brightness, cm_contrast,
     cm_grayscale, cm_mul, cm_apply_rect, cm_apply_pixel,
@@ -1593,10 +1595,15 @@ fn mix8(a: u32, b: u32, t: f64) -> u32 {
 
 // src-over of a straight colour with coverage `cov` onto the premultiplied
 // pixel at p, in integers.
+#[inline]
 fn over(p: u64, col: u32, cov: f64) {
+    let ca: i64 = ((col >> 24) & 255 as u32) as i64
+    over_alpha(p, col, ((ca as f64) * cov + 0.5) as i64)
+}
+
+// The same with the alpha (0..255) already worked out.
+fn over_alpha(p: u64, col: u32, a: i64) {
     unsafe {
-        let ca: i64 = ((col >> 24) & 255 as u32) as i64
-        let a: i64 = ((ca as f64) * cov + 0.5) as i64
         if a <= 0 {
             return
         }
@@ -1621,6 +1628,33 @@ fn over(p: u64, col: u32, cov: f64) {
         var hi: u64 = shi * aa + ((d >> 8) & m) * inv + 8388736
         hi = ((hi + ((hi >> 8) & m)) >> 8) & m
         *(p as *mut u32) = (lo | (hi << 8)) as u32
+    }
+}
+
+// `n` pixels from p at one alpha. The page below mostly repeats, so the last
+// result is remembered.
+fn over_alpha_run(p: u64, col: u32, a: i64, n: usize) {
+    unsafe {
+        if a <= 0 || n == 0 {
+            return
+        }
+        let from: u32 = *(p as *mut u32)
+        over_alpha(p, col, a)
+        var memo_from: u32 = from
+        var memo_to: u32 = *(p as *mut u32)
+        var i: usize = 1
+        while i < n {
+            let q: u64 = p + (i * 4) as u64
+            let d: u32 = *(q as *mut u32)
+            if d == memo_from {
+                *(q as *mut u32) = memo_to
+            } else {
+                over_alpha(q, col, a)
+                memo_from = d
+                memo_to = *(q as *mut u32)
+            }
+            i = i + 1
+        }
     }
 }
 
@@ -1774,113 +1808,6 @@ fn rrect_fast(z: *mut painter.Painter, x: f64, y: f64, w: f64, h: f64,
                 }
                 let fx: f64 = ovl(xx as f64, (xx as f64) + 1.0, x, x + w)
                 over(p, col, fx * fy)
-                xx = xx + 1
-            }
-            yy = yy + 1
-        }
-    }
-}
-
-// rbox_d with an octagon for the circle (max + 0.414 min, within 8 %):
-// good enough for a shadow that is soft anyway, and no root per pixel
-fn rbox_q(px: f64, py: f64, cx: f64, cy: f64, hx: f64, hy: f64, r: f64) -> f64 {
-    var qx: f64 = px - cx
-    if qx < 0.0 { qx = 0.0 - qx }
-    qx = qx - hx
-    var qy: f64 = py - cy
-    if qy < 0.0 { qy = 0.0 - qy }
-    qy = qy - hy
-    var ox: f64 = qx
-    if ox < 0.0 { ox = 0.0 }
-    var oy: f64 = qy
-    if oy < 0.0 { oy = 0.0 }
-    var inside: f64 = qx
-    if qy > inside { inside = qy }
-    if inside > 0.0 { inside = 0.0 }
-    var big: f64 = ox
-    var small: f64 = oy
-    if small > big {
-        big = oy
-        small = ox
-    }
-    return big + 0.414 * small + inside - r
-}
-
-// A SOFT SHADOW of a round card (x, y, w, h, r) that floats `lift` pixels
-// over the page: the card's shape moved down by `lift`, its edge
-// softened over `blur` pixels (a smoothstep of the signed distance -- the
-// look of a gaussian, not its price), in `col` (straight ARGB, its alpha
-// the darkest point). Only what the card will not cover is painted: the
-// card itself is drawn over it right after.
-fn rrect_shadow(z: *mut painter.Painter, x: f64, y: f64, w: f64, h: f64,
-    r0: f64, lift: f64, blur: f64, col: u32) {
-    unsafe {
-        let gpu_g: *mut gpu.Gpu = gpu.gpu_of(painter.painter_canvas(z))
-        if gpu_g as u64 != 0 {
-            gpu.gpu_rrect_shadow(gpu_g, x, y, w, h, r0, lift, blur, col)
-            return
-        }
-        if w <= 0.0 || h <= 0.0 || blur <= 0.0 {
-            return
-        }
-        let cv: *mut canvas.Canvas = painter.painter_canvas(z)
-        let cw: i64 = canvas.canvas_width(cv) as i64
-        let ch: i64 = canvas.canvas_height(cv) as i64
-        var r: f64 = r0
-        var m: f64 = w
-        if h < m { m = h }
-        if r > m / 2.0 { r = m / 2.0 }
-        let sy: f64 = y + lift
-        // ONLY THE LOWER HALF: the card floats `lift` pixels up, so its
-        // shadow shows under it and at its lower sides; above the middle the
-        // card covers nearly all of it -- and that half was half the price
-        var bb: [i64; 4] = [0; 4]
-        let fy0: i64 = flo(y + h / 2.0)
-        let fx0: i64 = flo(x - blur)
-        if !band_of(cv, fx0 as f64, fy0 as f64, (cei(x + w + blur) - fx0) as f64,
-            (cei(sy + h + blur) - fy0) as f64, &bb[0]) {
-            return
-        }
-        let y0: i64 = bb[1]
-        let y1: i64 = bb[3]
-        let x0: i64 = bb[0]
-        let x1: i64 = bb[2]
-        let cx: f64 = x + w / 2.0
-        let cy: f64 = sy + h / 2.0
-        let ccy: f64 = y + h / 2.0 // the card
-        let hx: f64 = w / 2.0 - r
-        let hy: f64 = h / 2.0 - r
-        // the band of each row that lies deep inside the card: skipped
-        let inx0: i64 = cei(x + r + 1.0)
-        let inx1: i64 = flo(x + w - r - 1.0)
-        let px: u64 = canvas.canvas_pixels(cv) as u64
-        let stride: i64 = cw * 4
-        var yy: i64 = y0
-        while yy < y1 {
-            let pyc: f64 = (yy as f64) + 0.5
-            let row: u64 = px + (yy * stride) as u64
-            // a row wholly inside the card (away from its round ends) skips
-            // its middle
-            let deep: bool = pyc > y + 1.0 && pyc < y + h - 1.0
-            var xx: i64 = x0
-            while xx < x1 {
-                if deep && xx >= inx0 && xx < inx1 {
-                    xx = inx1
-                    continue
-                }
-                let fx: f64 = (xx as f64) + 0.5
-                // under the card: nothing to do
-                if rbox_q(fx, pyc, cx, ccy, hx, hy, r) < 0.0 - 1.0 {
-                    xx = xx + 1
-                    continue
-                }
-                let d: f64 = rbox_q(fx, pyc, cx, cy, hx, hy, r)
-                var t: f64 = (d + blur * 0.5) / (blur * 1.5)
-                if t < 1.0 {
-                    if t < 0.0 { t = 0.0 }
-                    let cov: f64 = 1.0 - t * t * (3.0 - 2.0 * t)
-                    over(row + (xx * 4) as u64, col, cov)
-                }
                 xx = xx + 1
             }
             yy = yy + 1
