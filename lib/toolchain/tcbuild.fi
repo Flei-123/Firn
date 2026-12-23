@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MPL-2.0
+// `firn run | build | check | test | fmt | eval`.
+import std.io
+import std.fs
+import std.fsx
+import std.env
+import std.pystr
+import std.rt
+import toolchain.tcargs
+import toolchain.tcpaths
+import toolchain.tcplat
+import toolchain.tctools
+import toolchain.tcbrand
+
+export { cmd_run, cmd_build, cmd_check, cmd_test, cmd_fmt, cmd_eval }
+
+const MANIFEST: str = "firn.package"
+const DEFAULT_RUN_OPT: str = "dev-fast"
+
+fn fail(message: str) -> i32 {
+    io.eprint_line(tcbrand.CLI + ": " + message)
+    return tctools.COMPILE_FAILED
+}
+
+fn is_project(path: str) -> bool {
+    return fs.is_dir(path) && fs.is_file(tcpaths.join(path, MANIFEST))
+}
+
+// The compiler input for a file or a project directory.
+fn input_args(target: str, out: *mut Vec[str]) {
+    if is_project(target) {
+        vec_push[str](out, "--package")
+    }
+    vec_push[str](out, target)
+}
+
+fn check_target(target: str) -> str {
+    if fs.is_dir(target) && !is_project(target) {
+        return "'" + target + "' has no " + MANIFEST
+    }
+    if !fs.exists(target) {
+        return "no such file: " + target
+    }
+    return ""
+}
+
+fn opt_level() -> str {
+    let v: str = env.get(tcbrand.ENV_PREFIX + "_OPT")
+    if v.length() > 0 {
+        return v
+    }
+    return DEFAULT_RUN_OPT
+}
+
+fn build_into(t: *tctools.Tools, target: str, output: str) -> i32 {
+    var args: Vec[str] = vec_new[str]()
+    input_args(target, &args)
+    vec_push[str](&args, "--opt-level=" + opt_level())
+    vec_push[str](&args, "-o")
+    vec_push[str](&args, output)
+    let code: i32 = tctools.start(t, (*t).compiler, &args, false)
+    vec_free[str](&args)
+    return code
+}
+
+fn build_and_exec(t: *tctools.Tools, target: str, output: str, v: *mut Vec[str], from: usize) -> i32 {
+    if build_into(t, target, output) != 0 {
+        return tctools.COMPILE_FAILED
+    }
+    var args: Vec[str] = vec_new[str]()
+    tcargs.rest_of(v, from, &args)
+    var program: tctools.Tools = *t
+    // The program inherits the caller's environment unchanged.
+    program.own_tree = true
+    let code: i32 = tctools.start(&program, output, &args, false)
+    vec_free[str](&args)
+    return code
+}
+
+fn run_file(t: *tctools.Tools, file: str, v: *mut Vec[str], from: usize) -> i32 {
+    var td: fsx.TempDir = fsx.temp_dir(tcbrand.CLI + "-run") catch tcpaths.no_temp()
+    if rt.buf_len(&td.path) == 0 {
+        return fail("no temporary directory")
+    }
+    let exe: str = tcpaths.join(fsx.temp_dir_path(&td), "prog" + tcplat.exe_suffix())
+    let code: i32 = build_and_exec(t, file, exe, v, from)
+    fsx.temp_dir_drop(&td)
+    return code
+}
+
+fn run_project(t: *tctools.Tools, root: str, v: *mut Vec[str], from: usize) -> i32 {
+    let cache: str = tcpaths.join(root, "." + tcbrand.CLI)
+    if !tcpaths.make_dir(cache) {
+        return fail("cannot create " + cache)
+    }
+    let exe: str = tcpaths.join(cache, "run" + tcplat.exe_suffix())
+    return build_and_exec(t, root, exe, v, from)
+}
+
+// `run [FILE|DIR] [args]`: without a target the project in the current directory is run.
+fn cmd_run(v: *mut Vec[str]) -> i32 {
+    var target: str = "."
+    var from: usize = 2
+    let first: str = tcargs.arg(v, 2)
+    if first.length() > 0 && fs.exists(first) {
+        target = first
+        from = 3
+    } else if first.length() > 0 && !is_project(".") {
+        return fail("no such file: " + first)
+    }
+    let why: str = check_target(target)
+    if why.length() > 0 {
+        return fail(why)
+    }
+    var t: tctools.Tools = tctools.resolve()
+    if t.err.length() > 0 {
+        return fail(t.err)
+    }
+    if is_project(target) {
+        return run_project(&t, target, v, from)
+    }
+    return run_file(&t, target, v, from)
+}
+
+// `build [FILE|DIR] [compiler options]`.
+fn cmd_build(v: *mut Vec[str]) -> i32 {
+    var target: str = "."
+    var from: usize = 2
+    let first: str = tcargs.arg(v, 2)
+    if first.length() > 0 && !pystr.startswith(first, "-") {
+        target = first
+        from = 3
+    }
+    let why: str = check_target(target)
+    if why.length() > 0 {
+        return fail(why)
+    }
+    var t: tctools.Tools = tctools.resolve()
+    if t.err.length() > 0 {
+        return fail(t.err)
+    }
+    var args: Vec[str] = vec_new[str]()
+    input_args(target, &args)
+    tcargs.rest_of(v, from, &args)
+    let code: i32 = tctools.start(&t, t.compiler, &args, false)
+    vec_free[str](&args)
+    return code
+}
+
+fn check_one(t: *tctools.Tools, target: str) -> i32 {
+    let why: str = check_target(target)
+    if why.length() > 0 {
+        return fail(why)
+    }
+    var args: Vec[str] = vec_new[str]()
+    vec_push[str](&args, "--emit=fir-raw")
+    input_args(target, &args)
+    let code: i32 = tctools.start(t, (*t).compiler, &args, true)
+    vec_free[str](&args)
+    return code
+}
+
+fn cmd_check(v: *mut Vec[str]) -> i32 {
+    var t: tctools.Tools = tctools.resolve()
+    if t.err.length() > 0 {
+        return fail(t.err)
+    }
+    var status: i32 = 0
+    if tcargs.count(v) < 3 {
+        status = check_one(&t, ".")
+    }
+    var i: usize = 2
+    while i < tcargs.count(v) {
+        if check_one(&t, tcargs.arg(v, i)) != 0 {
+            status = 1
+        }
+        i = i + 1
+    }
+    return status
+}
+
+// Files of `root` itself named `test_*.fi`.
+fn loose_tests(root: str, out: *mut Vec[str]) {
+    var names: Vec[str] = vec_new[str]()
+    tcpaths.entry_names(root, &names)
+    for i in 0..vec_len[str](&names) {
+        let name: str = tcargs.arg(&names, i)
+        if pystr.startswith(name, "test_") && pystr.endswith(name, ".fi") {
+            vec_push[str](out, name)
+        }
+    }
+    vec_free[str](&names)
+}
+
+fn default_tests(out: *mut Vec[str]) {
+    if fs.is_dir("tests") {
+        fsx.find("tests", "*.fi", 0 as u64, fsx.FIND_ANY_TIME, out) catch 0
+    }
+    loose_tests(".", out)
+}
+
+fn cmd_test(v: *mut Vec[str]) -> i32 {
+    var files: Vec[str] = vec_new[str]()
+    tcargs.rest_of(v, 2, &files)
+    if vec_len[str](&files) == 0 {
+        default_tests(&files)
+    }
+    if vec_len[str](&files) == 0 {
+        vec_free[str](&files)
+        return fail("no test files (tests/*.fi or test_*.fi)")
+    }
+    var t: tctools.Tools = tctools.resolve()
+    if t.err.length() > 0 {
+        return fail(t.err)
+    }
+    var status: i32 = 0
+    for i in 0..vec_len[str](&files) {
+        var args: Vec[str] = vec_new[str]()
+        vec_push[str](&args, "--test")
+        vec_push[str](&args, "--format=tap")
+        vec_push[str](&args, tcargs.arg(&files, i))
+        if tctools.start(&t, t.compiler, &args, false) != 0 {
+            status = 1
+        }
+        vec_free[str](&args)
+    }
+    vec_free[str](&files)
+    return status
+}
+
+fn cmd_fmt(v: *mut Vec[str]) -> i32 {
+    var t: tctools.Tools = tctools.resolve()
+    if t.err.length() > 0 {
+        return fail(t.err)
+    }
+    if !fs.is_file(t.formatter) {
+        return fail("formatter not found: " + t.formatter)
+    }
+    var args: Vec[str] = vec_new[str]()
+    tcargs.rest_of(v, 2, &args)
+    let code: i32 = tctools.start(&t, t.formatter, &args, false)
+    vec_free[str](&args)
+    return code
+}
+
+fn eval_in(t: *tctools.Tools, root: str, expr: str) -> i32 {
+    let source: str = tcpaths.join(root, "eval.fi")
+    let text: str = "fn main() {\n    println(f\"{" + expr + "}\")\n}\n"
+    if !tcpaths.write_text_atomic(source, text) {
+        return fail("cannot write " + source)
+    }
+    let exe: str = tcpaths.join(root, "eval" + tcplat.exe_suffix())
+    var none: Vec[str] = vec_new[str]()
+    let code: i32 = build_and_exec(t, source, exe, &none, 0)
+    vec_free[str](&none)
+    return code
+}
+
+// `eval EXPR`: prints the value of one expression.
+fn cmd_eval(v: *mut Vec[str]) -> i32 {
+    let expr: str = tcargs.arg(v, 2)
+    if expr.length() == 0 {
+        return fail("usage: " + tcbrand.CLI + " eval 'expr'")
+    }
+    var t: tctools.Tools = tctools.resolve()
+    if t.err.length() > 0 {
+        return fail(t.err)
+    }
+    var td: fsx.TempDir = fsx.temp_dir(tcbrand.CLI + "-eval") catch tcpaths.no_temp()
+    if rt.buf_len(&td.path) == 0 {
+        return fail("no temporary directory")
+    }
+    let code: i32 = eval_in(&t, fsx.temp_dir_path(&td), expr)
+    fsx.temp_dir_drop(&td)
+    return code
+}

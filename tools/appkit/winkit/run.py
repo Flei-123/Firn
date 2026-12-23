@@ -278,8 +278,9 @@ def main():
             alive = False
             if os.name == "nt":
                 r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq app.exe", "/FO", "CSV", "/NH"],
-                                   capture_output=True, text=True)
-                alive = "app.exe" in r.stdout
+                                   capture_output=True)
+                # Bytes: a localized tasklist answers in the OEM code page, which text mode cannot decode.
+                alive = b"app.exe" in r.stdout
             elif RUNNER:
                 r = subprocess.run("ps -eo args | grep -c '[i]nst.app\\.exe'", shell=True, capture_output=True, text=True)
                 alive = r.stdout.strip() not in ("", "0")

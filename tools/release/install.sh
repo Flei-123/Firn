@@ -1,8 +1,9 @@
 #!/usr/bin/env sh
 # SPDX-License-Identifier: MPL-2.0
 set -eu
-URL=${1:?usage: install.sh CHANNEL-URL [stable|nightly]}
-CHANNEL=${2:-stable}
+# Usage: install.sh [CHANNEL-URL] [stable|nightly]; `curl .../install.sh | sh` takes both defaults.
+URL=${1:-https://playground.fleitec.com/firn}
+CHANNEL=${2:-nightly}
 CLI=firn
 COMPILER=firnc
 HOME_ENV=FIRN_HOME

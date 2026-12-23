@@ -62,9 +62,19 @@ export FIRNC FIRNLIB="${FIRNLIB:-}"
 CACHE=${FIRN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/firn-run}
 RUN=$FIRN_ROOT/tools/script_port/firn-run
 
-for mod in hash store deps registry walk target new; do . "$HERE/pkg/$mod.sh"; done
+for mod in hash store deps registry walk target; do . "$HERE/pkg/$mod.sh"; done
 
 die() { echo "firn: $*" >&2; exit 125; }
+
+# new, check, test, fmt and eval are the shipped driver (tools/toolchain/firn_main.fi), built once.
+firn_driver() {
+    local bin="$CACHE/firn-driver" main="$FIRN_ROOT/tools/toolchain/firn_main.fi"
+    if [ ! -x "$bin" ] || [ "$FIRNC" -nt "$bin" ] || [ -n "$(find "$FIRN_ROOT/lib/toolchain" "$main" -newer "$bin" -print -quit)" ]; then
+        mkdir -p "$CACHE"
+        "$FIRNC" "$main" -o "$bin.tmp.$$" >&2 && mv "$bin.tmp.$$" "$bin" || { rm -f "$bin.tmp.$$"; die "cannot build the firn driver"; }
+    fi
+    FIRN_TEMPLATES="$HERE/templates" "$bin" "$@"
+}
 
 firnfmt_bin() {
     if [ -n "${FIRNFMT:-}" ]; then echo "$FIRNFMT"; return; fi
@@ -217,7 +227,6 @@ cmd_repl() {
         echo "  :show  program so far   :undo  drop last input   :reset   :q"
         echo "  Limits: 'let' of an existing name fails (use 'var'); no stdin; every line re-runs the program."
         return 0 ;;
-    --eval) repl_try "$W" "$(repl_classify "$2")" "$2"; return $? ;;
     esac
     local line buf n hist=0
     while true; do
@@ -243,47 +252,14 @@ cmd_repl() {
 }
 
 # ---------------------------------------------------------------- new
-cmd_new_package() {
-    local name="" lib=0 a
-    for a in "$@"; do case $a in --lib) lib=1 ;; --console) ;; *) name=$a ;; esac; done
-    [ -n "$name" ] || die "usage: firn new NAME [--console|--lib|--app]"
-    case $name in [A-Za-z_]*) ;; *) die "package name must start with a letter or _" ;; esac
-    [ -e "$name" ] && die "'$name' already exists"
-    mkdir -p "$name/src" "$name/tests"
-    if [ $lib = 1 ]; then
-        printf '# %s -- a library package (no start: others import it via needs).\npackage  %s\nversion  0.1.0\nsource   src\n' "$name" "$name" > "$name/firn.package"
-        printf '// %s.fi -- library module.\nfn add(a: i32, b: i32) -> i32 {\n    return a + b\n}\n' "$name" > "$name/src/$name.fi"
-    else
-        printf '# %s -- a program.  Dependencies: needs NAME ../path [version]\npackage  %s\nversion  0.1.0\nstart    src/main.fi\nsource   src\n' "$name" "$name" > "$name/firn.package"
-        printf 'fn main() {\n    println("hi")\n}\n' > "$name/src/main.fi"
-    fi
-    printf 'import std.testkit\n\n#[test]\nfn it_adds() {\n    testkit.assert_eq_i64(1 + 1, 2)\n}\n' > "$name/tests/basic.fi"
-    printf '# build output\n/%s\n.firn/\n*.o\n*.s\n' "$name" > "$name/.gitignore"
-    echo "created $name/ -- cd $name && firn build . && ./$name ; firn test tests/basic.fi ; firn fmt -c src/*.fi"
-}
-
+# fUi apps need tools/fui of the source tree; every other template is the shipped driver's.
 cmd_new() {
-    [ "${1:-}" = --list ] && { template_list; return 0; }
-    if template_known "${1:-}" && [ $# -ge 2 ]; then cmd_new_template "$1" "$2"; return $?; fi
-    if [ "${2:-}" = --template ] && template_known "${3:-}"; then cmd_new_template "$3" "$1"; return $?; fi
     case " $* " in
-        *" --lib "*|*" --console "*) cmd_new_package "$@" ;;
+        " --list ") firn_driver new --list; echo desktop-app ;;
+        " desktop-app "*) cmd_new_app "$2" ;;
         *" --app "*|*" --template "*) cmd_new_app $(printf '%s\n' "$@" | grep -vx -- '--app') ;;
-        *) cmd_new_package "$@" ;;
+        *) firn_driver new "$@" ;;
     esac
-}
-
-cmd_check() {
-    [ $# -ge 1 ] || set -- .
-    local t rc=0
-    for t in "$@"; do
-        if [ -d "$t" ]; then
-            "$FIRNC" --emit=fir-raw --package "$t" -o /dev/null > /dev/null || rc=1
-        else
-            "$FIRNC" --emit=fir-raw "$t" -o /dev/null > /dev/null || rc=1
-        fi
-    done
-    exit $rc
 }
 
 cmd_run() {
@@ -311,14 +287,10 @@ build)
         case " $* " in *" --lock "*|*" --locked "*) ;; *) set -- --lock "$@" ;; esac
         exec "$FIRNC" --package "$t" "$@"
     else exec "$FIRNC" "$t" "$@"; fi ;;
-check)  cmd_check "$@" ;;
+check)  firn_driver check "$@" ;;
 doc)    exec python3 -I "$HERE/../doc/firn_doc.py" "$@" ;;
-test)
-    pkg_ensure .
-    if [ $# -eq 0 ]; then set -- $(ls tests/*.fi test_*.fi 2>/dev/null); fi
-    [ $# -ge 1 ] || die "no test files (tests/*.fi or test_*.fi)"
-    rc=0; for f in "$@"; do "$FIRNC" --test --format=tap "$f" || rc=1; done; exit $rc ;;
-fmt)    exec "$(firnfmt_bin)" "$@" ;;
+test)   pkg_ensure .; firn_driver test "$@" ;;
+fmt)    FIRNFMT=$(firnfmt_bin) || exit 125; export FIRNFMT; firn_driver fmt "$@" ;;
 bindgen) cmd_bindgen "$@" ;;
 new)    cmd_new "$@" ;;
 targets) cmd_targets ;;
@@ -333,7 +305,7 @@ tree)   cmd_tree ;;
 verify) cmd_verify ;;
 deps)   cmd_deps ;;
 repl)   cmd_repl "$@" ;;
-eval)   [ $# -ge 1 ] || die "usage: firn eval 'expr'"; cmd_repl --eval "$1" ;;
+eval)   firn_driver eval "$@" ;;
 cache)  case ${1:-} in clean) exec "$RUN" --clean ;; *) die "usage: firn cache clean" ;; esac ;;
 doctor) echo "root   $FIRN_ROOT"; echo "firnc  $FIRNC ($("$FIRNC" --version 2>&1 | head -1))"; echo "lib    ${FIRNLIB:-<unset>}"
         echo "run    $RUN"; echo "cache  $CACHE"; echo "fmt    $(firnfmt_bin 2>&1)" ;;

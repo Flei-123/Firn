@@ -4,8 +4,6 @@ param(
     [string]$Destination = (Join-Path $env:LOCALAPPDATA "firn"),
     [switch]$SkipExtension
 )
-$ErrorActionPreference = "Stop"
-$ProgressPreference = "SilentlyContinue"
 $Platform = "windows-x86_64"
 $DefaultDestination = Join-Path $env:LOCALAPPDATA "firn"
 
@@ -45,36 +43,47 @@ function Invoke-Tool($tool, $arguments) {
     if ($LASTEXITCODE -ne 0) { throw "firn $($arguments -join ' ') failed with exit code $LASTEXITCODE" }
 }
 
-$Source = $PSScriptRoot
-$Cleanup = $null
-if (-not $Source -or -not (Test-Path (Join-Path $Source "bin\firn.exe"))) {
-    Write-Output "downloading firn from $Url ($Channel)"
-    $Source = Expand-Release $Url $Channel
-    $Cleanup = Split-Path $Source -Parent
+# A function, so that `irm ... | iex` does not change the preference variables of the caller's session.
+function Install-Firn($Source) {
+    $ErrorActionPreference = "Stop"
+    $ProgressPreference = "SilentlyContinue"
+    $Cleanup = $null
+    if (-not $Source -or -not (Test-Path (Join-Path $Source "bin\firn.exe"))) {
+        Write-Output "downloading firn from $Url ($Channel)"
+        $Source = Expand-Release $Url $Channel
+        $Cleanup = Split-Path $Source -Parent
+    }
+
+    try {
+        Write-Output "installing firn to $Destination"
+        New-Item -ItemType Directory -Force $Destination | Out-Null
+        $env:FIRN_HOME = $Destination
+        if ($Destination -ne $DefaultDestination) { [Environment]::SetEnvironmentVariable("FIRN_HOME", $Destination, "User") }
+        $tool = Join-Path $Source "bin\firn.exe"
+        Invoke-Tool $tool @("channel", $Url, $Channel)
+        Invoke-Tool $tool @("install", "--channel", $Channel)
+        Add-ToUserPath (Join-Path $Destination "bin")
+        if ([Environment]::GetEnvironmentVariable("FIRNLIB", "User")) {
+            [Environment]::SetEnvironmentVariable("FIRNLIB", $null, "User")
+            Remove-Item Env:FIRNLIB -ErrorAction SilentlyContinue
+            Write-Output "removed the old user variable FIRNLIB (every version carries its own lib)"
+        }
+        if (-not $SkipExtension) {
+            $extension = Get-ChildItem (Join-Path $Source "vscode-firn-*.vsix") -ErrorAction SilentlyContinue | Select-Object -First 1
+            $editors = "code", "code-insiders", "codium" | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue }
+            if ($extension) {
+                # The download folder is deleted below: keep the extension for a VS Code installed later.
+                $kept = Join-Path $Destination "vscode-firn.vsix"
+                Copy-Item -Force $extension.FullName $kept
+                if (-not $editors) { Write-Output "VS Code not found on PATH. Install later: code --install-extension `"$kept`"" }
+                foreach ($editor in $editors) { & $editor --install-extension $kept --force }
+            }
+        }
+        Invoke-Tool (Join-Path $Destination "bin\firn.exe") @("version")
+        Write-Output "done. Open a NEW terminal, then: firn version ; firn update ; firn new hello ; cd hello ; firn run"
+    } finally {
+        if ($Cleanup) { Remove-Item -Recurse -Force $Cleanup -ErrorAction SilentlyContinue }
+    }
 }
 
-try {
-    Write-Output "installing firn to $Destination"
-    New-Item -ItemType Directory -Force $Destination | Out-Null
-    $env:FIRN_HOME = $Destination
-    if ($Destination -ne $DefaultDestination) { [Environment]::SetEnvironmentVariable("FIRN_HOME", $Destination, "User") }
-    $tool = Join-Path $Source "bin\firn.exe"
-    Invoke-Tool $tool @("channel", $Url, $Channel)
-    Invoke-Tool $tool @("install", "--channel", $Channel)
-    Add-ToUserPath (Join-Path $Destination "bin")
-    if ([Environment]::GetEnvironmentVariable("FIRNLIB", "User")) {
-        [Environment]::SetEnvironmentVariable("FIRNLIB", $null, "User")
-        Remove-Item Env:FIRNLIB -ErrorAction SilentlyContinue
-        Write-Output "removed the old user variable FIRNLIB (every version carries its own lib)"
-    }
-    if (-not $SkipExtension) {
-        $extension = Get-ChildItem (Join-Path $Source "vscode-firn-*.vsix") -ErrorAction SilentlyContinue | Select-Object -First 1
-        $editors = "code", "code-insiders", "codium" | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue }
-        if ($extension -and -not $editors) { Write-Output "VS Code not found on PATH. Install later: code --install-extension `"$($extension.FullName)`"" }
-        if ($extension) { foreach ($editor in $editors) { & $editor --install-extension $extension.FullName --force } }
-    }
-    Invoke-Tool (Join-Path $Destination "bin\firn.exe") @("version")
-    Write-Output "done. Open a NEW terminal, then: firn version ; firn update ; firn new hello ; cd hello ; firn run"
-} finally {
-    if ($Cleanup) { Remove-Item -Recurse -Force $Cleanup -ErrorAction SilentlyContinue }
-}
+Install-Firn $PSScriptRoot

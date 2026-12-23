@@ -21,11 +21,11 @@ check() {
 
 echo "== firn new TEMPLATE NAME =="
 cd "$W"
-check "new --list names every template" bash -c "$FI new --list | grep -c . | grep -qx 5"
+check "new --list names every template" bash -c "$FI new --list | grep -c . | grep -qx 6"
 check "new rejects an invalid name" bash -c "! $FI new cli bad-name 2>/dev/null"
 check "new refuses an existing directory" bash -c "$FI new cli dup >/dev/null && ! $FI new cli dup 2>/dev/null"
 
-for tpl in cli lib web-api game; do
+for tpl in console cli lib web-api game; do
     name=t_${tpl//-/_}
     check "$tpl: new" "$FI" new "$tpl" "$name"
     check "$tpl: manifest, README and a test exist" bash -c "cd $name && test -f firn.package && test -f README.md && ls tests/*.fi >/dev/null && ! grep -rq __NAME__ ."

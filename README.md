@@ -11,10 +11,10 @@ compiles itself. The language is described in [SPEC.md](SPEC.md).
 
 ## Install
 
-Linux (x86-64, ARM64):
+Linux (x86-64):
 
 ```sh
-curl -fsSL https://playground.fleitec.com/firn/install.sh | sh -s -- https://playground.fleitec.com/firn nightly
+curl -fsSL https://playground.fleitec.com/firn/install.sh | sh
 ```
 
 Windows (PowerShell):

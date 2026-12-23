@@ -103,10 +103,12 @@ if [ -n "${WIN_FIRNC:-}" ]; then
 import sys, zipfile
 names = zipfile.ZipFile(sys.argv[1]).namelist()
 top = "firn-0.1.7-windows-x86_64/"
-for need in ("bin/firn.exe", "bin/firnc.exe", "bin/firnfmt.exe", "bin/as.exe", "bin/ld.exe", "bin/firn.cmd", "install.ps1", "INSTALL.cmd", "VERSION", "PLATFORM"):
+for need in ("bin/firn.exe", "bin/firnc.exe", "bin/firnfmt.exe", "bin/as.exe", "bin/ld.exe", "templates/console/firn.package", "install.ps1", "INSTALL.cmd", "VERSION", "PLATFORM"):
     assert top + need in names, need
 assert any(n.startswith(top + "lib/std/") for n in names)
 assert any(n.endswith(".vsix") for n in names)
+# The project commands are firn.exe: a script next to it would shadow it in PowerShell.
+assert not any(n.endswith((".ps1", ".cmd")) and n.startswith(top + "bin/") for n in names)
 PY
     python3 -I -c "import json; m=json.load(open('$PUB/stable/manifest.json')); assert 'windows-x86_64' in m['platforms'] and len(m['platforms']['windows-x86_64']['sha256'])==64" && ok "manifest lists windows-x86_64" || bad "manifest lists windows-x86_64"
     cp "$PUB/stable/manifest-0.1.6.json" "$PUB/stable/manifest.json"

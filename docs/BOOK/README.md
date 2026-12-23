@@ -20,4 +20,4 @@ Every example marked `firn run`, `firn build` or `firn test` is compiled by `bas
 - [HTTP server](cookbook/http-server.md)
 - [Threads](cookbook/threads.md)
 
-Tools: `firn new`, `firn build`, `firn run`, `firn test`, `firn fmt`, `firn check`, `firn doc`, `firn add`.
+Tools: `firn new`, `firn build`, `firn run`, `firn test`, `firn fmt`, `firn check`, `firn add` (`firn doc` needs the source-tree script `tools/firn/firn`).

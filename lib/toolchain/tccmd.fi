@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-import std.rt
 import std.io
-import std.fs
-import std.env
 import std.pystr
 import toolchain.tcver
 import toolchain.tcpaths
-import toolchain.tcplat
 import toolchain.tcconfig
 import toolchain.tcinstall
 import toolchain.tcproject
@@ -15,20 +11,33 @@ import toolchain.tcupgrade
 import toolchain.tcdoctor
 import toolchain.tcprune
 import toolchain.tcshim
+import toolchain.tcargs
+import toolchain.tcbuild
+import toolchain.tcnew
+import toolchain.tcuninstall
 import toolchain.tcbrand
+import toolchain.tctools
+
+// Not an exit code a command can produce.
+const UNKNOWN: i32 = -1000
 
 fn usage() -> str {
     let c: str = tcbrand.CLI
-    return "usage: " + c + " <command>\n  install [VERSION] [--channel C] [--force]\n  upgrade | update [--pin VERSION | --unpin] [--channel C] [--force]\n  list\n  prune [--keep N] [--dry-run] [--repos FILE]\n  use VERSION\n  version\n  doctor\n  channel URL [NAME]\n  build ARGS...    (= " + tcbrand.COMPILER + " ARGS...)\n  run FILE [ARGS...]\n"
-}
-
-fn arg(v: *mut Vec[str], i: usize) -> str {
-    unsafe {
-        if i >= vec_len[str](v) {
-            return ""
-        }
-        return *vec_elem_ptr[str](v, i)
-    }
+    var text: str = "usage: " + c + " <command>\n"
+    text = text + "  new [TEMPLATE] NAME [--lib]     create a project (templates: " + c + " new --list)\n"
+    text = text + "  run [FILE|DIR] [ARGS...]        build and run a file or a project\n"
+    text = text + "  build [FILE|DIR] [OPTIONS...]   compile (options go to " + tcbrand.COMPILER + ")\n"
+    text = text + "  check [FILE|DIR...]             parse and type check only\n"
+    text = text + "  test [FILE...]                  run tests (default: tests/*.fi, test_*.fi)\n"
+    text = text + "  fmt [-c|-w] FILE...             format (-c: check only)\n"
+    text = text + "  eval 'EXPR'                     print the value of one expression\n"
+    text = text + "  add NAME PATH                   add a path dependency\n"
+    text = text + "  install [VERSION] [--channel C] [--force]\n"
+    text = text + "  upgrade | update [--pin VERSION | --unpin] [--channel C] [--force]\n"
+    text = text + "  list | use VERSION | prune [--keep N] [--dry-run] [--repos FILE]\n"
+    text = text + "  channel URL [NAME] | version | doctor\n"
+    text = text + "  uninstall [--yes]               remove this installation\n"
+    return text
 }
 
 fn base_name(p: str) -> str {
@@ -44,51 +53,19 @@ fn base_name(p: str) -> str {
     return b
 }
 
-fn option(v: *mut Vec[str], name: str) -> str {
-    for i in 0..vec_len[str](v) {
-        if arg(v, i) == name {
-            return arg(v, i + 1)
-        }
-    }
-    return ""
-}
-
-fn flag(v: *mut Vec[str], name: str) -> bool {
-    for i in 0..vec_len[str](v) {
-        if arg(v, i) == name {
-            return true
-        }
-    }
-    return false
-}
-
-fn positional(v: *mut Vec[str], k: usize) -> str {
-    var seen: usize = 0
-    var i: usize = 2
-    while i < vec_len[str](v) {
-        let a: str = arg(v, i)
-        if a == "--channel" || a == "--pin" || a == "--keep" || a == "--repos" {
-            i = i + 2
-        } else if pystr.startswith(a, "--") {
-            i = i + 1
-        } else {
-            if seen == k {
-                return a
-            }
-            seen = seen + 1
-            i = i + 1
-        }
-    }
-    return ""
-}
-
-fn proxy(name: str, v: *mut Vec[str], from: usize) -> i32 {
+// The `firnc` shim: the installed compiler of the chosen version, never a FIRNC override (that could be the shim).
+fn proxy(name: str, v: *mut Vec[str]) -> i32 {
     let ch: tcrun.Choice = tcrun.choose()
     if ch.err.length() > 0 {
         io.eprint_line(tcbrand.CLI + ": " + ch.err)
         return 1
     }
-    return tcrun.exec_tool(name, ch.version, v, from)
+    var args: Vec[str] = vec_new[str]()
+    tcargs.rest_of(v, 1, &args)
+    var installed: tctools.Tools = tctools.Tools { compiler: "", formatter: "", templates: "", own_tree: false, err: "" }
+    let code: i32 = tctools.start(&installed, tcpaths.tool_of(tcpaths.version_dir(ch.version), name), &args, false)
+    vec_free[str](&args)
+    return code
 }
 
 fn cmd_list() -> i32 {
@@ -151,29 +128,54 @@ fn cmd_channel(url: str, name: str) -> i32 {
     return 0
 }
 
-fn dispatch(v: *mut Vec[str]) -> i32 {
-    tcshim.sweep_old()
-    let me: str = base_name(arg(v, 0))
-    if me == tcbrand.COMPILER || me == tcbrand.COMPILER + "1" {
-        return proxy(me, v, 1)
-    }
-    let cmd: str = arg(v, 1)
-    let channel: str = option(v, "--channel")
-    let force: bool = flag(v, "--force")
+// Commands that work on a project.
+fn project_command(cmd: str, v: *mut Vec[str]) -> i32 {
+    if cmd == "new" { return tcnew.cmd_new(v) }
+    if cmd == "add" { return tcnew.cmd_add(v) }
+    if cmd == "run" { return tcbuild.cmd_run(v) }
+    if cmd == "build" { return tcbuild.cmd_build(v) }
+    if cmd == "check" { return tcbuild.cmd_check(v) }
+    if cmd == "test" { return tcbuild.cmd_test(v) }
+    if cmd == "fmt" { return tcbuild.cmd_fmt(v) }
+    if cmd == "eval" { return tcbuild.cmd_eval(v) }
+    return UNKNOWN
+}
+
+// Commands that manage the installed versions.
+fn toolchain_command(cmd: str, v: *mut Vec[str]) -> i32 {
+    let channel: str = tcargs.option(v, "--channel")
+    let force: bool = tcargs.flag(v, "--force")
+    let first: str = tcargs.positional(v, 0)
     if cmd == "install" {
-        return tcupgrade.cmd_install(positional(v, 0), tcinstall.channel_name(channel), force)
+        return tcupgrade.cmd_install(first, tcinstall.channel_name(channel), force)
     }
     if cmd == "upgrade" || cmd == "update" {
-        return tcupgrade.cmd_upgrade(channel, option(v, "--pin"), flag(v, "--unpin"), force)
+        return tcupgrade.cmd_upgrade(channel, tcargs.option(v, "--pin"), tcargs.flag(v, "--unpin"), force)
     }
     if cmd == "list" { return cmd_list() }
-    if cmd == "prune" { return tcprune.cmd_prune(option(v, "--keep"), flag(v, "--dry-run"), option(v, "--repos")) }
-    if cmd == "use" { return cmd_use(positional(v, 0)) }
+    if cmd == "prune" { return tcprune.cmd_prune(tcargs.option(v, "--keep"), tcargs.flag(v, "--dry-run"), tcargs.option(v, "--repos")) }
+    if cmd == "use" { return cmd_use(first) }
     if cmd == "version" || cmd == "--version" { return cmd_version() }
     if cmd == "doctor" { return tcdoctor.cmd_doctor() }
-    if cmd == "channel" { return cmd_channel(positional(v, 0), positional(v, 1)) }
-    if cmd == "build" { return proxy(tcbrand.COMPILER, v, 2) }
-    if cmd == "run" { return tcdoctor.cmd_run(v) }
+    if cmd == "channel" { return cmd_channel(first, tcargs.positional(v, 1)) }
+    if cmd == "uninstall" { return tcuninstall.cmd_uninstall(v) }
+    return UNKNOWN
+}
+
+fn dispatch(v: *mut Vec[str]) -> i32 {
+    tcshim.sweep_old()
+    let me: str = base_name(tcargs.arg(v, 0))
+    if me == tcbrand.COMPILER || me == tcbrand.COMPILER + "1" {
+        return proxy(me, v)
+    }
+    let cmd: str = tcargs.arg(v, 1)
+    var code: i32 = project_command(cmd, v)
+    if code == UNKNOWN {
+        code = toolchain_command(cmd, v)
+    }
+    if code != UNKNOWN {
+        return code
+    }
     io.print(usage())
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         return 0

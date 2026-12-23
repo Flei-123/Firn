@@ -20,6 +20,6 @@ fn compares_text() {
 
 - `firn build DIR -o app` builds a package; `firn build x.fi` a single file.
 - `firn test` runs the `tests/*.fi` of a package (TAP output).
-- `firn check` type-checks in a fraction of a second; `firn fmt -c` checks formatting; `firn doc .` writes the API.
+- `firn check` type-checks in a fraction of a second; `firn fmt -c` checks formatting; `tools/firn/firn doc .` (source tree) writes the API.
 - Build levels: `--opt-level=dev|dev-fast|release-safe|release-fast`; checked arithmetic stays on except in `release-fast`.
-- Targets: `firn new desktop-app gui`, then `firn build --target web|android|windows|linux`.
+- Targets (source tree script): `tools/firn/firn new desktop-app gui`, then `tools/firn/firn build --target web|android|windows|linux`.

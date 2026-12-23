@@ -15,7 +15,6 @@ fi
 cp -r "$CACHE/binutils/bin/." "$TOP/bin/"
 cp -r "$CACHE/binutils/licenses/." "$TOP/licenses/"
 FIRNLIB="$ROOT/lib" "$FIRNC" --target=x86_64-windows --opt-level=release-safe "$ROOT/tools/fmt/firnfmt.fi" -o "$TOP/bin/firnfmt.exe"
-cp "$HERE"/{firn.cmd,firn.ps1} "$TOP/bin/"
 cp "$HERE"/{INSTALL.cmd,install.ps1,README.txt} "$TOP/"
 cp "$ROOT/LICENSE" "$TOP/licenses/FIRN-LICENSE.txt"
 "$ROOT/editors/vscode-firn/package.sh" "$TOP"

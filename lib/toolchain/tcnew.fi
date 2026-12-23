@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MPL-2.0
+// `firn new` (projects from the shipped templates/) and `firn add` (path dependencies).
+import std.io
+import std.fs
+import std.fsx
+import std.pystr
+import toolchain.tcargs
+import toolchain.tcpaths
+import toolchain.tctools
+import toolchain.tcbrand
+
+export { cmd_new, cmd_add }
+
+const MANIFEST: str = "firn.package"
+const NAME_TOKEN: str = "__NAME__"
+const DEFAULT_TEMPLATE: str = "console"
+
+fn fail(message: str) -> i32 {
+    io.eprint_line(tcbrand.CLI + ": " + message)
+    return 2
+}
+
+fn letter(c: u8) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+}
+
+// A package name is also a module name: a letter or _ first, then letters, digits, _.
+fn name_ok(name: str) -> bool {
+    unsafe {
+        if name.length() == 0 || !letter(*name.p) {
+            return false
+        }
+        var i: usize = 1
+        while i < name.length() {
+            let c: u8 = *((name.p as u64 + i as u64) as *u8)
+            if !letter(c) && !(c >= 48 && c <= 57) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+// The templates are the folders of `root`; answers their names joined with `sep`.
+fn template_names(root: str, sep: str) -> str {
+    var names: Vec[str] = vec_new[str]()
+    tcpaths.entry_names(root, &names)
+    let line: str = pystr.join(&names, sep)
+    vec_free[str](&names)
+    return line
+}
+
+fn parent_of(path: str) -> str {
+    let cut: i64 = pystr.rfind(path, "/")
+    if cut < 0 {
+        return "."
+    }
+    return path.part(0, cut as usize)
+}
+
+fn copy_one(source: str, target: str, name: str) -> bool {
+    if !tcpaths.make_dir(parent_of(target)) {
+        return false
+    }
+    let text: str = pystr.replace(pystr.read_text(source), NAME_TOKEN, name)
+    return tcpaths.write_text_atomic(target, text)
+}
+
+fn copy_template(source: str, name: str) -> bool {
+    var files: Vec[str] = vec_new[str]()
+    fsx.find(source, "*", 0 as u64, fsx.FIND_ANY_TIME, &files) catch 0
+    var ok: bool = vec_len[str](&files) > 0
+    for i in 0..vec_len[str](&files) {
+        let file: str = tcargs.arg(&files, i)
+        // `find` answers full paths below `source`.
+        let skip: usize = source.length() + 1
+        let below: str = pystr.replace(file.part(skip, file.length() - skip), NAME_TOKEN, name)
+        ok = ok && copy_one(file, name + "/" + below, name)
+    }
+    vec_free[str](&files)
+    return ok
+}
+
+// Only the folder names themselves: "web-api" is one, a path is not.
+fn is_template(templates: str, template: str) -> bool {
+    var names: Vec[str] = vec_new[str]()
+    tcpaths.entry_names(templates, &names)
+    var found: bool = false
+    for i in 0..vec_len[str](&names) {
+        found = found || tcargs.arg(&names, i) == template
+    }
+    vec_free[str](&names)
+    return found
+}
+
+fn create(templates: str, template: str, name: str) -> i32 {
+    let source: str = templates + "/" + template
+    if !is_template(templates, template) {
+        return fail("unknown template '" + template + "' (available: " + template_names(templates, " ") + ")")
+    }
+    if !name_ok(name) {
+        return fail("name must start with a letter or _ and contain only letters, digits and _")
+    }
+    if fs.exists(name) {
+        return fail("'" + name + "' already exists")
+    }
+    if !copy_template(source, name) {
+        return fail("cannot create " + name + " from " + source)
+    }
+    let next: str = if template == "lib" { "test" } else { "run" }
+    io.print_line("created " + name + "/ (" + template + ") -- cd " + name + " && " + tcbrand.CLI + " " + next)
+    return 0
+}
+
+// `new [TEMPLATE] NAME [--lib]`, `new --list`.
+fn cmd_new(v: *mut Vec[str]) -> i32 {
+    var t: tctools.Tools = tctools.resolve()
+    if t.err.length() > 0 {
+        return fail(t.err)
+    }
+    if tcargs.flag(v, "--list") {
+        io.print_line(template_names(t.templates, "\n"))
+        return 0
+    }
+    let first: str = tcargs.positional(v, 0)
+    let second: str = tcargs.positional(v, 1)
+    if first.length() == 0 {
+        return fail("usage: " + tcbrand.CLI + " new [TEMPLATE] NAME [--lib] (templates: " + template_names(t.templates, " ") + ")")
+    }
+    if second.length() > 0 {
+        return create(t.templates, first, second)
+    }
+    let template: str = if tcargs.flag(v, "--lib") { "lib" } else { DEFAULT_TEMPLATE }
+    return create(t.templates, template, first)
+}
+
+fn already_needed(manifest: str, name: str) -> bool {
+    var lines: Vec[str] = vec_new[str]()
+    pystr.splitlines(manifest, &lines)
+    var found: bool = false
+    for i in 0..vec_len[str](&lines) {
+        var words: Vec[str] = vec_new[str]()
+        pystr.split_ws(tcargs.arg(&lines, i), &words)
+        found = found || (tcargs.arg(&words, 0) == "needs" && tcargs.arg(&words, 1) == name)
+        vec_free[str](&words)
+    }
+    vec_free[str](&lines)
+    return found
+}
+
+// `add NAME PATH`: a path dependency of the project in the current directory.
+fn cmd_add(v: *mut Vec[str]) -> i32 {
+    let name: str = tcargs.positional(v, 0)
+    let path: str = tcargs.positional(v, 1)
+    if name.length() == 0 || path.length() == 0 {
+        return fail("usage: " + tcbrand.CLI + " add NAME PATH (registry and git dependencies: not in this driver yet)")
+    }
+    if !fs.is_file(MANIFEST) {
+        return fail("no " + MANIFEST + " here")
+    }
+    if !name_ok(name) {
+        return fail("dependency name must start with a letter or _")
+    }
+    if !fs.is_file(path + "/" + MANIFEST) {
+        return fail("'" + path + "' has no " + MANIFEST)
+    }
+    var text: str = pystr.read_text(MANIFEST)
+    if already_needed(text, name) {
+        return fail("'" + name + "' is already a dependency")
+    }
+    if text.length() > 0 && !pystr.endswith(text, "\n") {
+        text = text + "\n"
+    }
+    if !tcpaths.write_text_atomic(MANIFEST, text + "needs    " + name + " " + path + "\n") {
+        return fail("cannot write " + MANIFEST)
+    }
+    io.print_line("added needs " + name + " " + path)
+    return 0
+}

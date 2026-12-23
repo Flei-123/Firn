@@ -64,6 +64,8 @@ build_tool() {
 FIRN_TOOL=$W/$BRAND_CLI-tool
 build_tool -o "$FIRN_TOOL"
 ENTRIES=()
+FMT_TOOL=$W/$BRAND_CLI"fmt"
+env "$BRAND_SYSROOT_ENV=$ROOT/lib" "${TOOL_FIRNC:-$FIRNC}" "$ROOT/tools/fmt/firnfmt.fi" --opt-level=release-safe -o "$FMT_TOOL" >&2
 pack() {
     local plat=$1 bin=$2 ext=$3 tool=$4
     local name=$BRAND_CLI-$VERSION-$plat
@@ -72,8 +74,12 @@ pack() {
     cp -a "$W/lib" "$top/lib"
     cp "$bin" "$top/bin/$BRAND_COMPILER$ext"
     cp "$tool" "$top/bin/$BRAND_CLI$ext"
+    mkdir -p "$top/templates"
+    git archive "$COMMIT" tools/firn/templates | tar -x -C "$top/templates" --strip-components=3
     if [ "$ext" = .exe ]; then
         bash "$ROOT/tools/release/windows/assemble.sh" "$top" "$FIRNC" "$EXTRAS_CACHE"
+    elif [ "$plat" = linux-x86_64 ]; then
+        cp "$FMT_TOOL" "$top/bin/$BRAND_CLI"fmt
     fi
     mkdir -p "$top/src"
     git archive "$COMMIT" bin | tar -x -C "$top/src" --strip-components=1
