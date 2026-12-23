@@ -245,3 +245,21 @@ and was on average 2-3 % faster than the same code in the original order (hoist 
 
 Tools: `tools/walltime/wall.py` (alternating wall time), `align.sh` (alignment sweep of one function in an asm
 file), `ir.sh` (callgrind instructions of the hottest function).
+
+## 23.12.2026: which checks fall, and why (r1697)
+
+Three sources of proofs, each its own small module:
+
+| module | proves | example |
+|---|---|---|
+| `loopver.rs` + `region.rs` | overflow of addresses inside a loop, by comparing the base and the bound with `2^48` once in front of a copy of the loop | `p + i * 8` for a `p` from `mmap` |
+| `constbound.rs`, checked-index facts in `rangecheck.rs` | what a branch against a constant or a passed index check says about the counter behind it | `a[i]` then `i + 1` |
+| `bitrange.rs` | results of `& \| ^ >>` | `x - ((x >> 1) & m)`, the distance `(k & 63) \| 1` |
+
+If a test in front of a versioned loop fails, the original loop runs with every check and every panic in
+its place. A cast to 64 bits is no proof of sign (tests 7140 to 7142): earlier versions took it for one
+and dropped index checks that could fire.
+
+`loopver` and the value rewrites `truncmask`, `addrcopy`, `bitsel`, `bswapload`, `divrem` also run in `dev-fast`.
+They move no statement across a line, so line numbers and values at a breakpoint stay what they were.
+Instruction counts of one compiler against the next: `bench/firn_vs_c/run.sh`.

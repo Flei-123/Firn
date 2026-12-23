@@ -7,6 +7,9 @@ Stage 0 Firn compiler (`firnc`), implemented in Rust with zero external crates.
 - Frontend: `lexer.rs`, `parser.rs`, `modules.rs`, `module_names.rs`, `sema.rs`, `lower.rs`.
 - Sugar: `struct_lit.rs` (literal shorthand, `..base`), `foreach.rs` (`for x in ..`), `coalesce.rs` + `optresolve.rs` (`??`, `?.`, `??=`: parsed as markers, rewritten once types are known; firnc1 twin `lib/firnc1/optsugar.fi`). Gates: `tests/700*.fi`, `tests/neg/`.
 - Optimizer: `opt.rs` and focused pass modules (`mem2reg`, `inlining`, `blockorder/`, `superopt/`, `own/`).
+  - Proofs for `bce`: `rangecheck.rs` with `constbound.rs`, `cmpfacts.rs`, `bitrange.rs`; loop and function versions:
+    `loopver.rs`, `signver.rs` on top of `region.rs`.
+  - Vectoriser: `vectorize.rs` (which loops), `vectorize_ops.rs` (which operations), `vectorize_emit.rs` (the loop).
 - Code generators:
   - x86-64: `codegen_x86.rs`, `asm_x86.rs`, `x86enc.rs`; register allocator + register emission path in `regalloc/` (see its README).
   - aarch64: `codegen_a64.rs`, `asm_a64.rs`, `a64enc.rs`; operand folding in `a64fold/`, register allocation in
