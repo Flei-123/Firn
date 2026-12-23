@@ -884,9 +884,16 @@ fn trivial_leaf(f: &Func) -> bool {
 /// the frame of the leaf is missing in the backtrace.
 const MAX_DEV_LEAF_INSTS: usize = 18;
 const MAX_DEV_LEAF_BLOCKS: usize = 4;
-/// Up to here the body is no longer than the call with its arguments, so it is embedded outside of
-/// loops as well: an accessor inside a helper would keep the helper from being a leaf itself.
 const MAX_ACCESSOR_INSTS: usize = 6;
+
+/// A leaf that only reads or writes memory in fewer instructions than its call takes. It is embedded
+/// outside of loops as well, because it would keep the helper around it from being a leaf itself.
+/// Without a memory access it is a function with logic of its own, and stays one to step into.
+fn accessor(f: &Func) -> bool {
+    f.blocks.len() == 1
+        && f.inst_count() <= MAX_ACCESSOR_INSTS
+        && f.blocks[0].insts.iter().any(|i| matches!(i.op, Op::Load { .. } | Op::Store { .. }))
+}
 
 fn dev_leaf(f: &Func) -> bool {
     if !allowed_at_all(f)
@@ -933,9 +940,8 @@ pub fn inline_module_dev_leaves(m: &mut Module) -> (usize, Vec<usize>) {
     let dbg = std::env::var("FIRNC_INLINE_DEBUG").is_ok();
     let leaf: Vec<bool> = m.funcs.iter().map(dev_leaf).collect();
     let mut changed = Vec::new();
-    let accessor: Vec<bool> =
-        m.funcs.iter().zip(&leaf).map(|(f, l)| *l && f.blocks.len() == 1 && f.inst_count() <= MAX_ACCESSOR_INSTS).collect();
-    let n = inline_flagged_leaves_x(m, &leaf, dbg, Some(&accessor), &mut changed);
+    let accessors: Vec<bool> = m.funcs.iter().map(accessor).collect();
+    let n = inline_flagged_leaves_x(m, &leaf, dbg, Some(&accessors), &mut changed);
     changed.sort();
     changed.dedup();
     (n, changed)
@@ -1807,21 +1813,24 @@ mod tests {
         let mut m = Module::new();
         m.funcs.push(add_fn());
         m.funcs.push(main_calling("add"));
-        assert_eq!(inline_module_dev_leaves(&mut m), (1, vec![1]), "an accessor is embedded anywhere");
-
-        let mut long = add_fn();
-        for _ in 0..MAX_ACCESSOR_INSTS {
-            long.push(0, FTy::I64, Op::Const(1));
-        }
-        let mut m = Module::new();
-        m.funcs.push(long);
-        m.funcs.push(main_calling("add"));
-        assert_eq!(inline_module_dev_leaves(&mut m), (0, vec![]), "a longer leaf only inside a loop");
+        assert_eq!(inline_module_dev_leaves(&mut m), (0, vec![]), "logic outside a loop stays a call");
         assert_eq!(calls_in(&m, "main"), 1);
     }
 
     /// r591: a callee that calls anything is no dev leaf (its frame would
     /// vanish from a call stack), nor is one that carries `#[no_inline]`.
+    #[test]
+    fn an_accessor_is_embedded_anywhere() {
+        let mut reader = add_fn();
+        let load = Inst::new(Some(reader.new_val_pub(FTy::I64)), FTy::I64, Op::Load { addr: 0 });
+        reader.blocks[0].insts.insert(0, load);
+        let mut m = Module::new();
+        m.funcs.push(reader);
+        m.funcs.push(main_calling("add"));
+        assert_eq!(inline_module_dev_leaves(&mut m), (1, vec![1]));
+        assert_eq!(calls_in(&m, "main"), 0);
+    }
+
     #[test]
     fn dev_leaf_refuses_callers_and_no_inline() {
         let mut m = Module::new();
