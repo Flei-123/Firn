@@ -276,7 +276,7 @@ impl<'a> Walk<'a> {
             ExprKind::Call(name, args, _) => self.call(name, args),
             _ => {
                 let mut kids: Vec<&Expr> = Vec::new();
-                crate::refparam::children(e, &mut |k| kids.push(k));
+                crate::ast::walk::children(e, &mut |k| kids.push(k));
                 for k in kids {
                     self.expr(k);
                 }

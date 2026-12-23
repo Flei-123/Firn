@@ -221,7 +221,7 @@ class Gen:
         return "\n".join(src)
 
 
-VARIANTS = [("off", {}), ("on", {}), ("strict", {}), ("strict", {"FIRN_OWN_NO_AST": "1"}), ("on", {"FIRN_OWN_NO_AST": "1"})]
+VARIANTS = [("off", {}), ("on", {}), ("strict", {}), ("check", {}), ("on", {"FIRN_OWN_NO_REUSE": "1"})]
 
 
 def run_one(args, seed):

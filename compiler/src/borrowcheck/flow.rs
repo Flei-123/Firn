@@ -7,10 +7,10 @@ use super::report;
 use super::state::{Cause, Entry, State, Target};
 use super::views::{origin, Types};
 use super::Finding;
+use crate::ast::walk::children;
 use crate::ast::{BinOp, Block, Expr, ExprId, ExprKind, Program, Stmt, UnOp};
 use crate::diag::Span;
 use crate::fx::HashSet;
-use crate::refparam::children;
 use crate::sema::Checker;
 use crate::sema_match::{match_index_of, with_match};
 

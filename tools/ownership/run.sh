@@ -69,12 +69,11 @@ FIRN_OWN_NO_REUSE=1 expect_rc fir_obj_freed on 0
 FIRN_OWN_NO_REUSE=1 expect_rc fir_obj_freed strict 0
 expect_rc fir_obj_freed check 0
 for c in fir_edge_count fir_link_count; do
-  FIRN_OWN_NO_AST=1 FIRN_OWN_NO_REUSE=1 expect_rc "$c" on 0
-  FIRN_OWN_NO_AST=1 FIRN_OWN_NO_REUSE=1 expect_rc "$c" strict 0
-  FIRN_OWN_NO_AST=1 expect_rc "$c" check 0
+  FIRN_OWN_NO_REUSE=1 expect_rc "$c" on 0
+  FIRN_OWN_NO_REUSE=1 expect_rc "$c" strict 0
+  expect_rc "$c" check 0
 done
 same_out fir_link_alias
-FIRN_OWN_NO_AST=1 same_out fir_link_alias
 same_out fir_vec_loop
 same_out fir_vec_ret
 same_out fir_vec_field
@@ -87,11 +86,9 @@ expect_rc fir_child_vecret on 0
 expect_rc fir_child_vecret strict 0
 expect_rc fir_child_vecret check 0
 same_out fir_child_alias
-FIRN_OWN_NO_AST=1 same_out fir_child_alias
-FIRN_OWN_NO_AST=1 expect_rc fir_child_tree on 0
-FIRN_OWN_NO_AST=1 expect_rc fir_child_tree strict 0
-FIRN_OWN_NO_AST=1 expect_rc fir_child_tree check 0
 expect_rc fir_child_tree on 0
+expect_rc fir_child_tree strict 0
+expect_rc fir_child_tree check 0
 expect_rc fir_map_freed on 0
 expect_rc fir_map_freed strict 0
 expect_rc fir_map_freed check 0
@@ -125,21 +122,13 @@ same_out fir_reuse_pairs
 same_out fir_loop_carried
 quiet_gain fir_reuse_quiet_call
 same_out fir_tree_shared
-FIRN_OWN_NO_AST=1 same_out fir_tree_shared
 same_out fir_tree_after
-FIRN_OWN_NO_AST=1 same_out fir_tree_after
 same_out fir_tree_structcopy
-FIRN_OWN_NO_AST=1 same_out fir_tree_structcopy
 same_out fir_tree_rawcopy
-FIRN_OWN_NO_AST=1 same_out fir_tree_rawcopy
 same_out fir_tree_cycle
-FIRN_OWN_NO_AST=1 same_out fir_tree_cycle
 same_out fir_tree_calls
-FIRN_OWN_NO_AST=1 same_out fir_tree_calls
 same_out fir_tree_swap
-FIRN_OWN_NO_AST=1 same_out fir_tree_swap
 SAME_MODES="on strict" same_out fir_tree_threads
-SAME_MODES="on strict" FIRN_OWN_NO_AST=1 same_out fir_tree_threads
 same_out fir_mt_loop
 same_out fir_vec_cycle
 expect_rc strict_trip on 0

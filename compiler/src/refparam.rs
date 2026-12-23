@@ -24,6 +24,7 @@
 //! ROADMAP r193): a reference handed to a call can still be turned into a raw
 //! pointer by the callee, and exclusivity across statements is not tracked.
 
+use crate::ast::walk::children;
 use crate::ast::*;
 use crate::diag::{Diags, Span};
 
@@ -384,46 +385,6 @@ fn index_touches(e: &Expr, p: &Path) -> bool {
 pub(crate) fn walk_exprs(b: &Block, f: &mut dyn FnMut(&Expr)) {
     let mut own: Vec<String> = Vec::new();
     visit_block(b, &mut own, &mut |e, _| f(e));
-}
-
-/// Calls `f` on every direct sub-expression.
-pub(crate) fn children<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
-    match &e.kind {
-        ExprKind::Field(b, ..) => f(b),
-        ExprKind::Index(b, i) => {
-            f(b);
-            f(i);
-        }
-        ExprKind::Named(_, v, _) => f(v),
-        ExprKind::IfElse(c, a, b) => {
-            f(c);
-            f(a);
-            f(b);
-        }
-        ExprKind::Text(_, inner) => f(inner),
-        ExprKind::Call(_, args, _) | ExprKind::Syscall(args) | ExprKind::ArrayLit(args) => {
-            for a in args {
-                f(a);
-            }
-        }
-        ExprKind::Unary(_, a) | ExprKind::Cast(a, _) => f(a),
-        ExprKind::Binary(_, a, b) | ExprKind::ArrayRepeat(a, b) => {
-            f(a);
-            f(b);
-        }
-        ExprKind::StructLit(_, fields, _) => {
-            for (_, a, _) in fields {
-                f(a);
-            }
-        }
-        // A closure body is walked as statements by the caller.
-        ExprKind::Lambda(_)
-        | ExprKind::Float(..)
-        | ExprKind::FloatF32(_)
-        | ExprKind::Int(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Ident(_) => {}
-    }
 }
 
 /// Entry point: checks every call in `body`.

@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use super::carried::Labels;
 use super::index::Bits;
 use super::links::Links;
@@ -16,6 +17,10 @@ pub(crate) struct CellVal {
     pub derived: bool,
     pub gen: Bits,
 }
+
+/// The private cells at one point. Most instructions and blocks write none, so
+/// all points that see the same state share it; a write copies it first.
+pub(crate) type Cells = Rc<Vec<CellVal>>;
 
 pub(crate) trait Borrows {
     fn borrows(&self, name: &str, arg: usize) -> bool;
@@ -62,7 +67,7 @@ pub(crate) struct Flow {
     pub site_at: HashMap<(usize, usize), usize>,
     pub may: Vec<Bits>,
     pub derived: Vec<bool>,
-    pub cin: Vec<Option<Vec<CellVal>>>,
+    pub cin: Vec<Option<Cells>>,
     pub escaped: Bits,
     pub ret_may: Bits,
     pub ret_derived: bool,
@@ -173,7 +178,7 @@ impl Flow {
         let entry = ix.rpo.first().copied().unwrap_or(0);
         let deps = pr.users(f, owners || mode.deep());
         let mut dirty = vec![true; f.blocks.len()];
-        let mut cout: Vec<Option<Vec<CellVal>>> = vec![None; f.blocks.len()];
+        let mut cout: Vec<Option<Cells>> = vec![None; f.blocks.len()];
         let mut rounds = 0;
         loop {
             rounds += 1;
@@ -183,18 +188,18 @@ impl Flow {
                 if !dirty[bi] && fl.links.is_empty() {
                     continue;
                 }
-                let mut cells: Vec<CellVal> = if bi == entry {
-                    vec![fl.other(); sl.cells.len()]
+                let mut cells: Cells = if bi == entry {
+                    Rc::new(vec![fl.other(); sl.cells.len()])
                 } else {
-                    let mut acc: Option<Vec<CellVal>> = None;
+                    let mut acc: Option<Cells> = None;
                     for &p in ix.preds[bi].iter() {
                         if let Some(c) = &cout[p] {
                             let aged;
                             let c = match &fl.labels {
                                 Some(lb) if lb.ages(p, bi) => {
-                                    let mut x = c.clone();
+                                    let mut x = c.to_vec();
                                     x.iter_mut().for_each(|cv| lb.age(p, bi, &mut cv.gen));
-                                    aged = x;
+                                    aged = Rc::new(x);
                                     &aged
                                 }
                                 _ => c,
@@ -319,7 +324,7 @@ impl Flow {
         escaped.union(&may[v as usize]);
     }
 
-    pub fn transfer(&mut self, f: &Func, sl: &Slots, br: &dyn Borrows, cells: &mut [CellVal], inst: &Inst, at: (usize, usize), vals: bool) -> bool {
+    pub fn transfer(&mut self, f: &Func, sl: &Slots, br: &dyn Borrows, cells: &mut Cells, inst: &Inst, at: (usize, usize), vals: bool) -> bool {
         let mut acc = std::mem::take(&mut self.scratch);
         acc.reset();
         let mut gacc = std::mem::take(&mut self.gscratch);
@@ -391,13 +396,14 @@ impl Flow {
                         der |= self.param_bits_into(*addr, &mut acc);
                     }
                     if !self.links.is_empty() {
-                        self.linked_load(*addr, inst, &mut acc);
+                        self.linked_load(f, *addr, inst, at, &mut acc);
                         der |= inst.ty.bytes() != 8;
                     }
                 }
             },
             Op::Store { addr, val } => match sl.access(*addr, inst.ty) {
                 Some(a) => {
+                    let cells = Rc::make_mut(cells);
                     if a.strong {
                         cells[a.cell] = CellVal { may: self.may[*val as usize].clone(), derived: self.derived[*val as usize], gen: self.gen[*val as usize].clone() };
                     } else {
@@ -432,6 +438,7 @@ impl Flow {
                         if let Some(d) = self.labels.as_ref().and_then(|l| l.cur(at)) {
                             g.set(d);
                         }
+                        let cells = Rc::make_mut(cells);
                         cells[cell_p] = CellVal { may: Bits::single(self.nseeds, s), derived: false, gen: g };
                         cells[cell_n] = self.other();
                         pair = true;
@@ -506,8 +513,12 @@ impl Flow {
     }
 }
 
-fn join(a: &mut [CellVal], b: &[CellVal]) {
-    for (x, y) in a.iter_mut().zip(b.iter()) {
+fn join(a: &mut Cells, b: &Cells) {
+    let adds = |(x, y): (&CellVal, &CellVal)| !y.may.subset_of(&x.may) || !y.gen.subset_of(&x.gen) || (y.derived && !x.derived);
+    if Rc::ptr_eq(a, b) || !a.iter().zip(b.iter()).any(adds) {
+        return;
+    }
+    for (x, y) in Rc::make_mut(a).iter_mut().zip(b.iter()) {
         x.may.union(&y.may);
         x.gen.union(&y.gen);
         x.derived |= y.derived;

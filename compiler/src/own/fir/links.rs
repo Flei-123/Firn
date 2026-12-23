@@ -8,18 +8,21 @@ use super::index::{Bits, Index};
 use super::prep::Prep;
 use super::registry::{self, Drop};
 use super::sites::Site;
-use crate::fir::{Func, Inst, Op, Val};
+use crate::fir::{FTy, Func, Inst, Op, Val};
 use crate::fx::{HashMap, HashSet};
 
 const PTR_BYTES: i128 = 8;
-const MAX_PHI_DEPTH: usize = 8;
+const MAX_DEPTH: usize = 8;
+
+/// Block and instruction index.
+type At = (usize, usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Link {
     pub parent: usize,
     pub child: usize,
     pub off: i128,
-    at: (usize, usize),
+    at: At,
 }
 
 #[derive(Clone, Default)]
@@ -45,7 +48,7 @@ impl Links {
         self.list.is_empty()
     }
 
-    pub fn stored_at(&self, at: (usize, usize)) -> bool {
+    pub fn stored_at(&self, at: At) -> bool {
         self.list.iter().any(|l| l.at == at)
     }
 
@@ -150,10 +153,10 @@ fn fits(f: &Func, p: &Prep, fl: &Flow, l: &Link, val: Val) -> bool {
         return false;
     }
     let Some(defs) = single_alloc(f, &p.ix, fl, l.child) else { return false };
-    allocated_here(f, fl, l.parent) && comes_from(f, &p.ix, &defs, val, MAX_PHI_DEPTH) && !runs_twice(&p.ix, l.at.0, &defs)
+    allocated_here(f, fl, l.parent) && comes_from(f, p, &defs, val, MAX_DEPTH) && !runs_twice(&p.ix, l.at.0, &defs)
 }
 
-fn defs_of(fl: &Flow, site: usize) -> Vec<(usize, usize)> {
+fn defs_of(fl: &Flow, site: usize) -> Vec<At> {
     fl.site_at.iter().filter(|(_, &k)| k == site).map(|(&at, _)| at).collect()
 }
 
@@ -166,7 +169,7 @@ fn allocated_here(f: &Func, fl: &Flow, site: usize) -> bool {
 
 /// The definitions of a site that is one allocation: a call, with at most one
 /// inline fast path that meets it in the next block.
-fn single_alloc(f: &Func, ix: &Index, fl: &Flow, site: usize) -> Option<Vec<(usize, usize)>> {
+fn single_alloc(f: &Func, ix: &Index, fl: &Flow, site: usize) -> Option<Vec<At>> {
     let defs = defs_of(fl, site);
     let calls = defs.iter().filter(|(b, i)| matches!(f.blocks[*b].insts[*i].op, Op::Call { .. })).count();
     let joined = defs.len() == 1 || (defs.len() == 2 && ix.succs[defs[0].0].len() == 1 && ix.succs[defs[0].0] == ix.succs[defs[1].0]);
@@ -174,20 +177,67 @@ fn single_alloc(f: &Func, ix: &Index, fl: &Flow, site: usize) -> Option<Vec<(usi
 }
 
 /// Is `v` a fresh result of `defs` or null, without a detour over an older one?
-fn comes_from(f: &Func, ix: &Index, defs: &[(usize, usize)], v: Val, depth: usize) -> bool {
-    if ix.def_of(v as usize).is_some_and(|at| defs.contains(&at)) {
+fn comes_from(f: &Func, p: &Prep, defs: &[At], v: Val, depth: usize) -> bool {
+    let ix = &p.ix;
+    let at = ix.def_of(v as usize);
+    if at.is_some_and(|at| defs.contains(&at)) {
         return true;
     }
     match ix.op(f, v) {
+        _ if depth == 0 => false,
         Some(Op::Const(0)) => true,
-        Some(Op::Phi { incoming }) if depth > 0 => incoming.iter().all(|(_, x)| comes_from(f, ix, defs, *x, depth - 1)),
+        Some(Op::Phi { incoming }) => incoming.iter().all(|(_, x)| comes_from(f, p, defs, *x, depth - 1)),
+        Some(Op::Load { addr }) => at.is_some_and(|at| fresh_cell(f, p, defs, *addr, at, depth - 1)),
         _ => false,
     }
 }
 
+/// Does the private cell behind `addr` hold a fresh result at `load`? Every
+/// path from an allocation to the load has to pass a store of a fresh value,
+/// or the load could still see the object of the round before.
+fn fresh_cell(f: &Func, p: &Prep, defs: &[At], addr: Val, load: At, depth: usize) -> bool {
+    let Some(cell) = p.sl.access(addr, FTy::Ptr).filter(|a| a.strong).map(|a| a.cell) else { return false };
+    let mut fresh: Vec<At> = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, inst) in b.insts.iter().enumerate() {
+            let Op::Store { addr, val } = &inst.op else { continue };
+            if p.sl.access(*addr, inst.ty).is_some_and(|a| a.cell == cell) {
+                if inst.ty != FTy::Ptr || !(same_cell_load(f, p, *val, cell) || comes_from(f, p, defs, *val, depth)) {
+                    return false;
+                }
+                fresh.push((bi, ii));
+            }
+        }
+    }
+    fresh.retain(|&(b, i)| !matches!(&f.blocks[b].insts[i].op, Op::Store { val, .. } if same_cell_load(f, p, *val, cell)));
+    !defs.iter().any(|&d| reaches(f, &p.ix, d, load, &fresh))
+}
+
+/// Writing a cell back to itself changes nothing: neither fresh nor stale.
+fn same_cell_load(f: &Func, p: &Prep, v: Val, cell: usize) -> bool {
+    matches!(p.ix.op(f, v), Some(Op::Load { addr }) if p.sl.access(*addr, FTy::Ptr).is_some_and(|a| a.strong && a.cell == cell))
+}
+
+/// Is there a path from behind `from` to `to` that passes none of `stops`?
+fn reaches(f: &Func, ix: &Index, from: At, to: At, stops: &[At]) -> bool {
+    let mut seen: HashSet<usize> = HashSet::default();
+    let mut work = vec![(from.0, from.1 + 1)];
+    while let Some((b, start)) = work.pop() {
+        let end = f.blocks[b].insts.len();
+        let stop = stops.iter().filter(|s| s.0 == b && s.1 >= start).map(|s| s.1).min().unwrap_or(end);
+        if to.0 == b && to.1 >= start && to.1 < stop {
+            return true;
+        }
+        if stop == end {
+            work.extend(ix.succs[b].iter().filter(|&&n| seen.insert(n)).map(|&n| (n, 0)));
+        }
+    }
+    false
+}
+
 /// Can block `b` run again without a new allocation in between? The same child
 /// would then sit in two parents.
-fn runs_twice(ix: &Index, b: usize, defs: &[(usize, usize)]) -> bool {
+fn runs_twice(ix: &Index, b: usize, defs: &[At]) -> bool {
     let mut seen: HashSet<usize> = defs.iter().map(|d| d.0).collect();
     let mut stack: Vec<usize> = if seen.contains(&b) { Vec::new() } else { ix.succs[b].clone() };
     while let Some(x) = stack.pop() {
@@ -233,11 +283,23 @@ impl Flow {
     }
 
     /// A load through a linked parent may yield the children in that field.
-    pub(super) fn linked_load(&self, addr: Val, inst: &Inst, acc: &mut Bits) {
+    pub(super) fn linked_load(&self, f: &Func, addr: Val, inst: &Inst, at: At, acc: &mut Bits) {
+        if self.reads_new_block(f, addr, at) {
+            return;
+        }
         for s in self.may[addr as usize].iter().filter(|s| *s > self.nparams) {
             let parent = s - 1 - self.nparams;
             self.links.of(parent).filter(|l| self.touches(addr, inst, l.off)).for_each(|l| acc.set(self.seed_of_site(l.child)));
         }
+    }
+
+    /// The inline allocation reads the free list link in word 0 of the block it
+    /// takes. No child was stored there yet.
+    fn reads_new_block(&self, f: &Func, addr: Val, (b, i): At) -> bool {
+        let Some(field) = self.links.fields.get(&addr) else { return false };
+        let insts = &f.blocks[b].insts;
+        let Some(def) = insts[..i].iter().rposition(|x| x.dst == Some(field.base)) else { return false };
+        self.site_at.contains_key(&(b, def)) && !(def..i).any(|k| self.links.stored_at((b, k)))
     }
 
     /// May the callee keep a child it reaches through this argument?

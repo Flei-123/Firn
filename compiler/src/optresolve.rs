@@ -290,9 +290,7 @@ fn visit(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
     } else if let ExprKind::Lambda(d) = &mut e.kind {
         visit_block(&mut d.body, f);
     } else {
-        for child in crate::own::walk::children_mut(e) {
-            visit(child, f);
-        }
+        crate::ast::walk::children_mut(e, &mut |child| visit(child, f));
     }
     f(e);
 }

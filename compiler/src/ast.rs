@@ -6,6 +6,8 @@
 
 use crate::diag::Span;
 
+pub(crate) mod walk;
+
 pub type ExprId = u32;
 
 /// Type syntax (not yet resolved — `Named` may well be a struct).

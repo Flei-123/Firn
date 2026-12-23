@@ -1,11 +1,11 @@
-use super::flow::{CellVal, Flow};
+use super::flow::{CellVal, Cells, Flow};
 use super::index::Bits;
 use super::live::{cell_handles, Ctx, Free, Handle};
 
 /// Frees for objects that are alive when `p` ends but dead on one of its
 /// outgoing edges. `p` with a single successor never matches: everything alive
-/// at its end is alive on that edge. Returns false if an object had no handle.
-pub(super) fn deaths(cx: &Ctx, fl: &Flow, ins: &[Bits], outs: &[Bits], ends: &[Option<Vec<CellVal>>], frees: &mut Vec<Free>) -> bool {
+/// at its end is alive on that edge. Returns false if a living root had no handle.
+pub(super) fn deaths(cx: &Ctx, fl: &Flow, ins: &[Bits], outs: &[Bits], ends: &[Option<Cells>], frees: &mut Vec<Free>) -> bool {
     let mut complete = true;
     for &bi in cx.ix.rpo.iter() {
         for &p in cx.ix.preds[bi].iter() {
@@ -14,7 +14,7 @@ pub(super) fn deaths(cx: &Ctx, fl: &Flow, ins: &[Bits], outs: &[Bits], ends: &[O
                 continue;
             }
             let Some(handle) = handle(cx, fl, &outs[p], end) else {
-                complete = false;
+                complete &= !cx.root_alive(fl, &outs[p], end);
                 continue;
             };
             let own_block = cx.ix.preds[bi].len() == 1 && !cx.f.blocks[bi].has_phi();

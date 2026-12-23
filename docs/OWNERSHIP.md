@@ -2,7 +2,7 @@
 
 Goal: the compiler infers ownership and lifetimes of heap objects by itself — no annotations, no borrow checker — and frees deterministically at the last use or reuses the memory in place. Whatever it cannot prove (cycles, unclear aliases) stays with the tracing GC (`docs/GC.md`). `--ownership=on` is the default; `off` turns every stage off, `check` poisons freed blocks, `strict` aborts when a freed block is still reachable.
 
-Status: AST stage (concat fusion, tree drop) in main; FIR stage for strings (r1325 a), gc class objects (r1325 b) GcVec/GcMap/closure records (r1325 c) and in-place reuse (r1328) in `compiler/src/own/fir/`, check mode clean, on by default.
+Status: concat fusion in the lowering (`own/concat.rs`); every free comes from the FIR stage for strings (r1325 a), gc class objects (r1325 b) GcVec/GcMap/closure records (r1325 c) and in-place reuse (r1328) in `compiler/src/own/fir/`, check mode clean, on by default.
 
 ### FIR stage (r1325 a)
 - Hook: `opt::optimize_with`; `prepare` before the optimizer (renames `__str_concat`/`3`/`4` -> `__own_str_concat2`/`3`/`4`, producers `inline_hint=false`), `run` after it: producer calls without a free are renamed back to the plain `__str_concat`/`3`/`4` call; no re-inlining and no re-optimization (r1338: re-inlining bought nothing at run time, OpenPlan derive 5609.2M Ir without vs 5610.7M with, and cost ~1 s compile). Only on/check, level != dev, native targets, not kernel; `FIRN_OWN_NO_FIR=1` disables it.
@@ -18,7 +18,7 @@ Status: AST stage (concat fusion, tree drop) in main; FIR stage for strings (r13
 - Death points whose only handle is a derived pointer (`ptradd` into the object) free the base value.
 - `summary.rs`: returns_fresh = every `ret` value carries only own value sites that reach no other sink (least fixpoint over the call graph, borrow summaries are extended to new callers on the fly). A call of such a function is a value site in the caller. A function whose returned sites are all slots owners (`gcvec_new*`/`gcmap_new` results or calls of such functions) is fresh with `Drop::SlotsOwner`, so its call site in the caller frees the slot buffer too (r1339, case `fir_child_vecret`: 0 -> 4000 frees); mixed owner/plain returns keep `Drop::Block` (header only, buffer left to the GC).
 - `registry::ESCAPES` (`__gc_weak_raw`, `__gc_as_raw`, `gc_finalizer_*`, `gc_root_*`) always sink: objects with a weak ref, a finalizer or a root registration are never freed. Stores of the object into any non-private memory sink it; its children are never freed here.
-- AST tree drop calls (`__own_drop_tree*`) are in `CONSUMES`, so an object dropped by the AST stage is never freed twice. `FIRN_OWN_NO_AST=1` turns the AST tree drop off (measurement of the FIR stage alone).
+- Drop calls in the source of the runtime (`__own_drop_tree*`) are in `CONSUMES`, so an object they free is never freed twice.
 
 ### FIR stage, deaths on edges (r1332)
 - `edge.rs`: an object alive at the end of a block but dead on one outgoing edge (`continue`, `break`, one side of an `if`) is freed on that edge. A successor with one predecessor and no phi takes the free at its start; any other edge is split by `insert::apply_on_edges`, after the reuse step, because `reuse_apply.rs` works with the block numbers of the analysis.
@@ -26,17 +26,21 @@ Status: AST stage (concat fusion, tree drop) in main; FIR stage for strings (r13
 
 ### FIR stage, parents with children (r1332)
 - `links.rs`: `gc A { b: child }` with a parent that never leaves the function. A child is linked when it is one allocation, its only heap store is a field of the parent at a constant offset, that store cannot run twice for the same child, and nothing but null or linked children is written to the field. The flow is built again with the links: a load of the field yields the child, so a child that is stored elsewhere, returned or passed on drops its link, and the build repeats.
-- A parent with links and its children form one family. It is freed after the last use of any member, by a generated function (`glue.rs`, `__own_drop_with_<offset><kind>..`) that loads the children from the fields first. If one path has no handle to the parent at that point, the parent is freed alone as before.
+- A parent with links and its children form one family. It is freed after the last use of any member, by a generated function (`glue.rs`, `__own_drop_with_<offset><kind>..`) that loads the children from the fields first. If one path has no handle to a living parent at that point, the parent is freed alone as before. Children that die before the parent exists (its allocation failed) stay with the collector.
 - A call that gets the parent needs a deep borrow, since it can reach the children. Parents that survive a loop round stay with `carried.rs`. A linked parent is no reuse source or target: a reused block keeps its old fields, and the glue would read them. `FIRN_OWN_NO_LINKS=1` turns links off.
 - The random functions of `tools/ownership/link_gen.py` (part of `tree_fuzz.py`) read children late, share, swap, replace and keep them.
 
-### AST stage and `match`
-- The arms of a `match` are not part of the statement tree: the AST only has a call `__match#N`, the arms sit in a side table (`sema_match.rs`). The AST stage cannot see uses in the arms, so `shape::plain` excludes such functions; the FIR stage handles them (`tests/7170_own_match_arms.fi`).
+### The former AST stage (removed 23.12.2026)
+- A first stage placed tree drops on the syntax tree. The arms of a `match` are not in that tree (the AST has a call `__match#N`, the arms sit in a side table), so it freed objects the arms still used: wrong results in the default mode. It also freed on one path only and took the object away from the FIR stage. FIR alone frees the same objects (OpenPlan byte-identical, binary_trees +0.02 % instructions), so the stage is gone. Test: `tests/7170_own_match_arms.fi`.
+- `--opt-level=dev` runs no optimizer and therefore frees nothing early.
+
+### State sharing in the analysis (23.12.2026)
+- The state of the private cells (`flow::Cells`) is shared between all blocks and instructions that see the same one and is copied on a write. Before, every block kept two copies and `live.rs` one per instruction. OpenPlan release-safe: pass 9.7 s -> 2.7 s, compiler peak RSS on/off 1059/775 MB -> 765/771 MB, output byte-identical.
 
 ### FIR stage, tree drop (r1339)
 - `own/fir/tree.rs`: a tree constructor is a fresh function whose pointer stores into the returned node only take results of tree constructors (one store per child, no other sink, no load or call on node or children). A deep-borrow parameter is only read through, transitively (flow `Mode::Deep`). A caller site built by a tree constructor whose uses are only copies, compares, private slots and deep-borrow call arguments gets `Drop::Tree` (`__own_drop_tree[_check]`). `FIRN_OWN_NO_TREE=1` turns it off, `FIRN_OWN_TRACE` prints candidates, reject reasons and `<fn> tree drops <n>`.
 - Deep borrow tracks every 8-byte load through a parameter, not only `Ptr` loads: a child copied out as `u64` (`*r = *(t as *mut u64)`, case `fir_tree_rawcopy`, segfault before) escapes. The return check keeps `Ptr`-only bits for functions that return no pointer, so `sum(t) -> u64` stays a deep borrow.
-- Hardening cases `fir_tree_{shared,after,structcopy,rawcopy,cycle,calls,swap,threads}` (off/on/check/strict, with and without the AST stage) and the random program fuzzer `tools/ownership/tree_fuzz.py` (trees, aliases, holders, GcVec, raw copies, cycles; output off vs strict / strict without AST / on without AST).
+- Hardening cases `fir_tree_{shared,after,structcopy,rawcopy,cycle,calls,swap,threads}` (off/on/check/strict) and the random program fuzzer `tools/ownership/tree_fuzz.py` (trees, aliases, holders, GcVec, raw copies, cycles; output off vs strict / strict without AST / on without AST).
 
 ### FIR stage, containers and closures (r1325 c)
 - `registry::Drop` picks the free function per site: `Block` (`__gc_free_block` / `__gc_poison_block`) or `SlotsOwner` (`__own_drop_slots_owner[_check]` in `lib/gc/own.fi`: frees or poisons the slot buffer at word 0, checked by the slots type id, then the header). Slot buffers carry `F_SLOTS`, so they use `__own_free_masked` / `__own_poison_masked` with `OWN_MASK_SLOTS`.

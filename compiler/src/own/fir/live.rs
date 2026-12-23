@@ -1,4 +1,4 @@
-use super::flow::{Borrows, CellVal, Flow};
+use super::flow::{Borrows, CellVal, Cells, Flow};
 use super::registry::Drop;
 use super::index::{term_uses, Bits, Index};
 use super::sites::Site;
@@ -136,7 +136,8 @@ pub(crate) fn deaths(f: &Func, ix: &Index, sl: &Slots, fl: &mut Flow, br: &dyn B
 }
 
 /// Frees of `root` together with its linked children. `None` if there are no
-/// children or if one path has no handle to the root at the last use.
+/// children or if one path has no handle to a living root at the last use.
+/// Children that die before there is a root stay with the collector.
 fn family_deaths(f: &Func, ix: &Index, sl: &Slots, fl: &mut Flow, br: &dyn Borrows, root: usize) -> Option<Vec<Free>> {
     if !fl.links.is_parent(root) || fl.loop_carried(f, root) {
         return None;
@@ -260,7 +261,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// Is an object of the site itself alive, not only one of its children?
-    fn root_alive(&self, fl: &Flow, live: &Bits, cells: &[CellVal]) -> bool {
+    pub(super) fn root_alive(&self, fl: &Flow, live: &Bits, cells: &[CellVal]) -> bool {
         let Some(s) = self.sel.seed.filter(|_| self.sel.linked()) else { return true };
         self.items.val.iter().any(|(&v, &i)| live.get(i) && fl.may[v as usize].get(s))
             || self.items.cell.iter().any(|(&c, &i)| live.get(i) && cells[c].may.get(s))
@@ -346,16 +347,15 @@ fn site_deaths(f: &Func, ix: &Index, sl: &Slots, fl: &mut Flow, br: &dyn Borrows
         }
     }
     let mut frees = Vec::new();
-    let mut ends: Vec<Option<Vec<CellVal>>> = vec![None; nb];
+    let mut ends: Vec<Option<Cells>> = vec![None; nb];
     let mut buf = Vec::new();
     for &bi in ix.rpo.iter() {
         if !cx.items.touch[bi] {
             continue;
         }
-        let cin = fl.cin[bi].clone()?;
+        let mut cur = fl.cin[bi].clone()?;
         let b = &f.blocks[bi];
-        let mut states: Vec<Vec<CellVal>> = Vec::with_capacity(b.insts.len() + 1);
-        let mut cur = cin;
+        let mut states: Vec<Cells> = Vec::with_capacity(b.insts.len() + 1);
         states.push(cur.clone());
         for (ii, inst) in b.insts.iter().enumerate() {
             fl.transfer(f, sl, br, &mut cur, inst, (bi, ii), false);
@@ -397,7 +397,7 @@ fn site_deaths(f: &Func, ix: &Index, sl: &Slots, fl: &mut Flow, br: &dyn Borrows
             if (before || defines) && !after {
                 if let Some(h) = handle(&cx, fl, inst, here, &states[ii + 1]) {
                     frees.push(Free { block: bi, pos: ii + 1, handle: h, site: cx.site, mixed: false, from: None });
-                } else if cx.sel.linked() {
+                } else if cx.sel.linked() && cx.root_alive(fl, &before_live, &states[ii]) {
                     return None;
                 }
             }
