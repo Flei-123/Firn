@@ -205,9 +205,8 @@ impl Route {
                  frame; {tail}"
             ),
             Route::Opaque(f, _) => format!(
-                "'--borrow=strict' cannot prove that '{f}' does not keep the pointer: pass a \
-                 value or a reference parameter, or vouch for the call with '#[allow_escape]' on \
-                 '{who}'"
+                "'{f}' may keep the pointer: if it only uses it during the call, write \
+                 '#[allow_escape]' in front of its declaration"
             ),
             Route::Thread => format!(
                 "the thread outlives this frame: hand it storage from the GC heap; {tail}"
@@ -312,10 +311,12 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
     let skip = |i: usize| reach.as_ref().map(|r| !r[i]).unwrap_or(false);
     // --- phase 1: the summaries, to a fixed point ---------------------------
     let mut sums: HashMap<String, Vec<u64>> = HashMap::default();
+    // `#[allow_escape]` on the declaration vouches for the foreign function:
+    // it keeps no pointer it is given.
     let opaque: HashSet<String> = prog
         .funcs
         .iter()
-        .filter(|f| f.extern_info.is_some())
+        .filter(|f| f.extern_info.is_some() && !has_allow_escape(f))
         .map(|f| f.name.clone())
         .collect();
     for f in &prog.funcs {

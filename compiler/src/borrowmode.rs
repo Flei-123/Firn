@@ -6,7 +6,7 @@ const LEVEL_OFF: u8 = 0;
 const LEVEL_ON: u8 = 1;
 const LEVEL_STRICT: u8 = 2;
 
-static LEVEL: AtomicU8 = AtomicU8::new(LEVEL_ON);
+static LEVEL: AtomicU8 = AtomicU8::new(LEVEL_STRICT);
 
 pub(crate) fn parse(v: &str) -> Option<u8> {
     match v {
