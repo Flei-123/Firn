@@ -45,31 +45,33 @@ fn fd_send(ctx: u64, p: u64, n: usize) -> bool {
 }
 
 fn fd_recv(ctx: u64, p: u64, cap: usize, timeout_ms: i32) -> i64 {
-    var pfd: [u8; 8] = [0; 8]
-    let pp: u64 = (&pfd[0]) as u64
-    rt.st8(pp, 0, (ctx & 255) as u8)
-    rt.st8(pp, 1, ((ctx >> 8) & 255) as u8)
-    rt.st8(pp, 2, ((ctx >> 16) & 255) as u8)
-    rt.st8(pp, 3, ((ctx >> 24) & 255) as u8)
-    rt.st8(pp, 4, POLLIN as u8)
-    let pr: i64 = syscall(SYS_POLL, pp as i64, 1, timeout_ms as i64, 0, 0, 0)
-    if pr < 0 {
-        return -1
-    }
-    if pr == 0 {
-        return 0
-    }
-    let r: i64 = syscall(SYS_READ, ctx as i64, p as i64, cap as i64, 0, 0, 0)
-    if r < 0 {
-        if r == -11 || r == -4 {
+    unsafe {
+        var pfd: [u8; 8] = [0; 8]
+        let pp: u64 = (&pfd[0]) as u64
+        rt.st8(pp, 0, (ctx & 255) as u8)
+        rt.st8(pp, 1, ((ctx >> 8) & 255) as u8)
+        rt.st8(pp, 2, ((ctx >> 16) & 255) as u8)
+        rt.st8(pp, 3, ((ctx >> 24) & 255) as u8)
+        rt.st8(pp, 4, POLLIN as u8)
+        let pr: i64 = syscall(SYS_POLL, pp as i64, 1, timeout_ms as i64, 0, 0, 0)
+        if pr < 0 {
+            return -1
+        }
+        if pr == 0 {
             return 0
         }
-        return -1
+        let r: i64 = syscall(SYS_READ, ctx as i64, p as i64, cap as i64, 0, 0, 0)
+        if r < 0 {
+            if r == -11 || r == -4 {
+                return 0
+            }
+            return -1
+        }
+        if r == 0 {
+            return -1
+        }
+        return r
     }
-    if r == 0 {
-        return -1
-    }
-    return r
 }
 
 fn fd_close(ctx: u64) {
@@ -77,24 +79,26 @@ fn fd_close(ctx: u64) {
 }
 
 fn open_hci_user_channel(dev: u32, out: *mut bt_transport.Transport) -> i32 {
-    let fd: i64 = syscall(SYS_SOCKET, AF_BLUETOOTH, SOCK_RAW_CLOEXEC, BTPROTO_HCI, 0, 0, 0)
-    if fd < 0 {
-        return bt_transport.TR_ERR_OPEN
+    unsafe {
+        let fd: i64 = syscall(SYS_SOCKET, AF_BLUETOOTH, SOCK_RAW_CLOEXEC, BTPROTO_HCI, 0, 0, 0)
+        if fd < 0 {
+            return bt_transport.TR_ERR_OPEN
+        }
+        var sa: [u8; 6] = [0; 6]
+        let sp: u64 = (&sa[0]) as u64
+        rt.st8(sp, 0, AF_BLUETOOTH as u8)
+        rt.st8(sp, 2, (dev & 255) as u8)
+        rt.st8(sp, 3, ((dev >> 8) & 255) as u8)
+        rt.st8(sp, 4, HCI_CHANNEL_USER as u8)
+        let r: i64 = syscall(SYS_BIND, fd, sp as i64, 6, 0, 0, 0)
+        if r < 0 {
+            syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+            return bt_transport.TR_ERR_OPEN
+        }
+        *out = bt_transport.Transport { kind: bt_transport.TR_LINUX_HCI, ctx: fd as u64,
+            send: fd_send, recv: fd_recv, close: fd_close }
+        return bt_transport.TR_OK
     }
-    var sa: [u8; 6] = [0; 6]
-    let sp: u64 = (&sa[0]) as u64
-    rt.st8(sp, 0, AF_BLUETOOTH as u8)
-    rt.st8(sp, 2, (dev & 255) as u8)
-    rt.st8(sp, 3, ((dev >> 8) & 255) as u8)
-    rt.st8(sp, 4, HCI_CHANNEL_USER as u8)
-    let r: i64 = syscall(SYS_BIND, fd, sp as i64, 6, 0, 0, 0)
-    if r < 0 {
-        syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
-        return bt_transport.TR_ERR_OPEN
-    }
-    *out = bt_transport.Transport { kind: bt_transport.TR_LINUX_HCI, ctx: fd as u64,
-        send: fd_send, recv: fd_recv, close: fd_close }
-    return bt_transport.TR_OK
 }
 
 fn uart_baud_constant(baud: u32) -> u32 {
@@ -123,39 +127,41 @@ fn put32(p: u64, at: usize, v: u32) {
 }
 
 fn open_uart(path: str, baud: u32, flow_control: bool, out: *mut bt_transport.Transport) -> i32 {
-    let speed: u32 = uart_baud_constant(baud)
-    if speed == 0 {
-        return bt_transport.TR_ERR_UNSUPPORTED
+    unsafe {
+        let speed: u32 = uart_baud_constant(baud)
+        if speed == 0 {
+            return bt_transport.TR_ERR_UNSUPPORTED
+        }
+        var c: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&c, path.p as u64, path.length())
+        rt.buf_push(&c, 0 as u8)
+        let fd: i64 = syscall(SYS_OPEN, rt.buf_ptr(&c) as i64, O_RDWR_NOCTTY_CLOEXEC, 0, 0, 0, 0)
+        rt.buf_free(&c)
+        if fd < 0 {
+            return bt_transport.TR_ERR_OPEN
+        }
+        var tio: [u8; 64] = [0; 64]
+        let tp: u64 = (&tio[0]) as u64
+        if syscall(SYS_IOCTL, fd, TCGETS, tp as i64, 0, 0, 0) < 0 {
+            syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+            return bt_transport.TR_ERR_OPEN
+        }
+        var cflag: u32 = 0x30 | 0x80 | 0x800 | speed
+        if flow_control {
+            cflag = cflag | 0x80000000
+        }
+        put32(tp, 0, 0)
+        put32(tp, 4, 0)
+        put32(tp, 8, cflag)
+        put32(tp, 12, 0)
+        rt.st8(tp, 17 + 5, 1 as u8)
+        rt.st8(tp, 17 + 6, 0 as u8)
+        if syscall(SYS_IOCTL, fd, TCSETS, tp as i64, 0, 0, 0) < 0 {
+            syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+            return bt_transport.TR_ERR_OPEN
+        }
+        *out = bt_transport.Transport { kind: bt_transport.TR_UART, ctx: fd as u64,
+            send: fd_send, recv: fd_recv, close: fd_close }
+        return bt_transport.TR_OK
     }
-    var c: rt.Buf = rt.buf_new()
-    rt.buf_push_bytes(&c, path.p as u64, path.length())
-    rt.buf_push(&c, 0 as u8)
-    let fd: i64 = syscall(SYS_OPEN, rt.buf_ptr(&c) as i64, O_RDWR_NOCTTY_CLOEXEC, 0, 0, 0, 0)
-    rt.buf_free(&c)
-    if fd < 0 {
-        return bt_transport.TR_ERR_OPEN
-    }
-    var tio: [u8; 64] = [0; 64]
-    let tp: u64 = (&tio[0]) as u64
-    if syscall(SYS_IOCTL, fd, TCGETS, tp as i64, 0, 0, 0) < 0 {
-        syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
-        return bt_transport.TR_ERR_OPEN
-    }
-    var cflag: u32 = 0x30 | 0x80 | 0x800 | speed
-    if flow_control {
-        cflag = cflag | 0x80000000
-    }
-    put32(tp, 0, 0)
-    put32(tp, 4, 0)
-    put32(tp, 8, cflag)
-    put32(tp, 12, 0)
-    rt.st8(tp, 17 + 5, 1 as u8)
-    rt.st8(tp, 17 + 6, 0 as u8)
-    if syscall(SYS_IOCTL, fd, TCSETS, tp as i64, 0, 0, 0) < 0 {
-        syscall(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
-        return bt_transport.TR_ERR_OPEN
-    }
-    *out = bt_transport.Transport { kind: bt_transport.TR_UART, ctx: fd as u64,
-        send: fd_send, recv: fd_recv, close: fd_close }
-    return bt_transport.TR_OK
 }
