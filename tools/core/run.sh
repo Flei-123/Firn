@@ -103,11 +103,12 @@ for s in 0 1; do
         ok "firnc$s: not one syscall instruction in the machine code"
     fi
     # A kernel does not switch the SSE unit on by itself: an implicit xmm access
-    # (struct copy, vectorised loop) ends in #UD at boot (r1721).
-    if grep -qE '%[xy]mm' "$TMPD/d$s.txt"; then
-        bad "firnc$s: the object file uses SSE registers in the kernel profile"
+    # (struct copy, vectorised loop) ends in #UD at boot (r1721). Only packed
+    # moves count: the #[allow_fp] functions of std.core use scalar SSE on request.
+    if grep -qE '\b(movdqu|movdqa|movups)\b.*%[xy]mm' "$TMPD/d$s.txt"; then
+        bad "firnc$s: the object file has packed SSE moves in the kernel profile"
     else
-        ok "firnc$s: no SSE register in the machine code"
+        ok "firnc$s: no packed SSE move in the machine code"
     fi
     # The library really is IN there: the search, the number reader and the
     # allocator have to appear as symbols of their own, otherwise the test

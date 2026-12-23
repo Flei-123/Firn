@@ -55,7 +55,9 @@ ERLAUBT = {'lang', 'kernel', 'start', 'core', 'min', 'max', 'lib', 'bin', 'src',
            # `grab` is the English verb (mouse/pointer grab, lib/input/grab.fi), not the German "Grab".
            'grab',
            # R602: English words in path names (kerning, fall damage, version, altered ground, art).
-           'kern', 'fall', 'vers', 'alter', 'art'}
+           'kern', 'fall', 'vers', 'alter', 'art',
+           # English "element" (Vec element tests under tests/stable).
+           'element'}
 # Runde 65: englische GANZE Woerter, in denen ein deutsches Morphem als
 # Zeichenfolge steckt ('absolute' enthaelt 'absolut'). Die Suche im
 # Wortinneren darf hier nicht anschlagen; als ganzes Teil geprueft, nicht
