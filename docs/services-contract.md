@@ -178,8 +178,9 @@ list through `fui.services`); `fui build examples/fui_apps/svcdemo --targets nat
   (English). No storage permission is needed. Limits: one question at a time (`BUSY`, the app's own photo or
   attachment picker counts); 20 MB per open (all files together) and per save (more = `FAILED`); at most 64 files;
   dialog text up to 4096 UTF-16 units; a question asked while the app is in the background answers `FAILED`.
-  A rotation or a trip to the home screen keeps the open dialog and its answer; if Android kills the whole app process
-  the question is gone with it. `std.dialog` (blocking) stays `NO_BACKEND` on Android: the app thread must not wait.
+  A rotation or a trip to the home screen keeps the open dialog and its answer. An app activity started on top while
+  a question is open (a notification tap, `am start` with another intent) covers it: the request stays open until that
+  activity is closed. If Android kills the whole app process the question is gone with it. `std.dialog` (blocking) stays `NO_BACKEND` on Android: the app thread must not wait.
   Checked by `tools/services/conformance.sh` (compile, `x86_64-android` and `aarch64-android`) and on the emulator by
   `tools/services/android_live.sh`. NOT tested on a real phone.
 
