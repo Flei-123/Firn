@@ -111,7 +111,12 @@ one() {
             break
         fi
         if ! timeout 300 "$FIRNC" $flags --target=wasm32-browser -o "$base.$lvl.wasm" "$f" > "$base.$lvl.wcomp" 2>&1; then
-            if grep -q "wasm32-browser: " "$base.$lvl.wcomp"; then
+            # A program written per machine (`#[arch(..)]`) without a wasm32 half is refused
+            # by the architecture selection before the wasm backend is reached.
+            if grep -q "has no implementation for the machine 'wasm32'" "$base.$lvl.wcomp"; then
+                verdict="REFUSED"
+                detail="no wasm32 variant -- $(head -1 "$base.$lvl.wcomp")"
+            elif grep -q "wasm32-browser: " "$base.$lvl.wcomp"; then
                 verdict="REFUSED"
                 # The reason CLASS, from the compiler's own words.
                 local first why
