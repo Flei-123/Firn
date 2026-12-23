@@ -3,7 +3,9 @@
 Roadmap anchor: r114 (fUi GPU back end for the desktop), GAPS B16 (Windows
 import list in `win.rs`), GAPS R9. Code: `lib/std/dynlib.fi`,
 `lib/std/dynlib.windows.fi`, `compiler/src/win.rs` (`dyncall_asm`),
-`compiler/src/extfn.rs` (`#[link_lib]`), `compiler/src/main.rs` (link step).
+`compiler/src/extfn.rs` (`#[link_lib]`), `compiler/src/main.rs` (link step);
+firnc1: `lib/firnc1/parser.fi` (attribute), `lib/firnc1/outstage.fi` (link step).
+firnc1 does not cache the output of a program with `#[link_lib]`.
 Probes: `tests/2260_dynlib_linux.fi`, `tools/ffi/` (run by `tools/ffi/run.sh`,
 section 118 of `test.sh`).
 
