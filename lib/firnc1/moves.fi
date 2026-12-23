@@ -39,6 +39,7 @@ import diag
 import sema
 import pattern
 import movetake
+import capture
 
 export { moves_check }
 
@@ -57,6 +58,7 @@ const F_TEMP_LOOKED_INTO: u32 = 9
 const F_BAD_SHAPE: u32 = 10
 const F_IN_MATCH: u32 = 11
 const F_PAYLOAD_BIND: u32 = 12
+const F_OUT_OF_CLOSURE: u32 = 13
 
 // the state of a variable: 0 = alive, else the place of the move with the top
 // bit set (a real position can be 0 when it is unknown)
@@ -71,6 +73,10 @@ struct Mv {
     v_state: Vec[u64],
     v_loop: Vec[u32],
     v_cond: Vec[u32],
+    v_capt: Vec[u32], // r1744: 1 = a captured value, seen from inside the closure body
+    v_boff: Vec[u32], // r1745: a closure bound to this name borrows `lent[off .. off + len]`
+    v_blen: Vec[u32],
+    lent: Vec[u32],
     loop_depth: u32,
     cond_depth: u32,
     in_defer: u32,
@@ -90,7 +96,8 @@ fn mv_empty() -> Mv {
     return Mv {
         sm: 0, it: 0,
         v_name: vec_new[u32](), v_nt: vec_new[u32](), v_state: vec_new[u64](),
-        v_loop: vec_new[u32](), v_cond: vec_new[u32](),
+        v_loop: vec_new[u32](), v_cond: vec_new[u32](), v_capt: vec_new[u32](),
+        v_boff: vec_new[u32](), v_blen: vec_new[u32](), lent: vec_new[u32](),
         loop_depth: 0, cond_depth: 0, in_defer: 0,
         renewed: -1, renewed_loop: 0, renewed_cond: 0,
         f_pos: vec_new[u64](), f_kind: vec_new[u32](), f_name: vec_new[u32](),
@@ -104,6 +111,10 @@ fn mv_free(m: *mut Mv) {
     vec_free[u64](&(*m).v_state)
     vec_free[u32](&(*m).v_loop)
     vec_free[u32](&(*m).v_cond)
+    vec_free[u32](&(*m).v_capt)
+    vec_free[u32](&(*m).v_boff)
+    vec_free[u32](&(*m).v_blen)
+    vec_free[u32](&(*m).lent)
     vec_free[u64](&(*m).f_pos)
     vec_free[u32](&(*m).f_kind)
     vec_free[u32](&(*m).f_name)
@@ -149,6 +160,9 @@ fn declare(m: *mut Mv, name: u32, nt: bool) {
     vec_push[u64](&(*m).v_state, 0)
     vec_push[u32](&(*m).v_loop, (*m).loop_depth)
     vec_push[u32](&(*m).v_cond, (*m).cond_depth)
+    vec_push[u32](&(*m).v_capt, 0)
+    vec_push[u32](&(*m).v_boff, 0)
+    vec_push[u32](&(*m).v_blen, 0)
 }
 
 // The innermost variable of this name, or -1.
@@ -169,6 +183,9 @@ fn cut_scope(m: *mut Mv, n: usize) {
     vec_shorten[u64](&(*m).v_state, n)
     vec_shorten[u32](&(*m).v_loop, n)
     vec_shorten[u32](&(*m).v_cond, n)
+    vec_shorten[u32](&(*m).v_capt, n)
+    vec_shorten[u32](&(*m).v_boff, n)
+    vec_shorten[u32](&(*m).v_blen, n)
 }
 
 // The states of the first `n` variables, as a new vector (the caller frees).
@@ -254,7 +271,12 @@ fn stmt(m: *mut Mv, i: u32) -> bool {
     if a == ast.S_LET || a == ast.S_VAR {
         let init: u32 = ast.s_c(b, i)
         consume(m, init)
+        let off: u32 = vec_len[u32](&(*m).lent) as u32
+        note_lent(m, init)
         declare(m, ast.s_a(b, i), is_nt(m, init))
+        let v: usize = vec_len[u32](&(*m).v_name) - 1
+        vec_set[u32](&(*m).v_boff, v, off)
+        vec_set[u32](&(*m).v_blen, v, vec_len[u32](&(*m).lent) as u32 - off)
         return false
     }
     if a == ast.S_ZUW {
@@ -423,20 +445,10 @@ fn consume(m: *mut Mv, e: u32) {
         let vi: i64 = lookup(m, nm)
         if vi >= 0 {
             let i: usize = vi as usize
-            use_var(m, i, ast.expr_pos(b, e), nm)
-            if (*m).in_defer > 0 {
-                err_at(m, ast.expr_pos(b, e), F_IN_DEFER, nm, 0, name_len(m, nm))
-            } else if vec_at[u32](&(*m).v_loop, i) < (*m).loop_depth && !is_renewed(m, vi) {
-                err_at(m, ast.expr_pos(b, e), F_IN_LOOP, nm, 0, name_len(m, nm))
-            } else if vec_at[u32](&(*m).v_cond, i) < (*m).cond_depth && !is_renewed(m, vi) {
-                err_at(m, ast.expr_pos(b, e), F_IN_MATCH, nm, 0, name_len(m, nm))
-            }
+            move_var(m, i, ast.expr_pos(b, e), nm)
             if vec_at[u32](&(*m).v_nt, i) == 1 {
-                vec_set[u64](&(*m).v_state, i, ast.expr_pos(b, e) | MOVED_BIT)
                 sema.sema_consumed_set(smp(m), e)
-                if sema.sema_needs_drop(smp(m), ty_of(m, e)) {
-                    sema.sema_mv_moved_set(smp(m), e)
-                }
+                if sema.sema_needs_drop(smp(m), ty_of(m, e)) { sema.sema_mv_moved_set(smp(m), e) }
             }
         }
         return
@@ -477,6 +489,75 @@ fn consume(m: *mut Mv, e: u32) {
         return
     }
     read(m, e)
+}
+
+// The variable `i` hands its value over at `pos`.
+fn move_var(m: *mut Mv, i: usize, pos: u64, nm: u32) {
+    use_var(m, i, pos, nm)
+    var kind: u32 = 0
+    if vec_at[u32](&(*m).v_capt, i) == 1 {
+        kind = F_OUT_OF_CLOSURE
+    } else if (*m).in_defer > 0 {
+        kind = F_IN_DEFER
+    } else if vec_at[u32](&(*m).v_loop, i) < (*m).loop_depth && !is_renewed(m, i as i64) {
+        kind = F_IN_LOOP
+    } else if vec_at[u32](&(*m).v_cond, i) < (*m).cond_depth && !is_renewed(m, i as i64) {
+        kind = F_IN_MATCH
+    }
+    if kind != 0 { err_at(m, pos, kind, nm, 0, name_len(m, nm)) }
+    if vec_at[u32](&(*m).v_nt, i) == 1 { vec_set[u64](&(*m).v_state, i, pos | MOVED_BIT) }
+}
+
+// The closure literal `e` takes the owners it captures: moved into the record or only looked at.
+fn capture_owners(m: *mut Mv, e: u32) {
+    let caps: *mut capture.Caps = sema.sema_caps(smp(m))
+    let ci: u32 = capture.caps_index(caps, ast.e_a(tree(m), e))
+    if ci == NOTHING { return }
+    for k in 0 as u32..capture.caps_count(caps, ci) {
+        let nm: u32 = capture.caps_name(caps, ci, k)
+        let vi: i64 = lookup(m, nm)
+        if vi < 0 || !sema.sema_move_only(smp(m), capture.caps_ty(caps, ci, k)) { continue }
+        if capture.caps_mode(caps, ci, k) == capture.M_MOVE {
+            move_var(m, vi as usize, ast.expr_pos(tree(m), e), nm)
+        } else {
+            use_var(m, vi as usize, ast.expr_pos(tree(m), e), nm)
+        }
+    }
+}
+
+// The variables a closure literal borrows; every later use of the closure uses them.
+fn note_lent(m: *mut Mv, e: u32) {
+    let b: *mut ast.Tree = tree(m)
+    if e == ast.NOTHING || ast.e_kind(b, e) != ast.E_LAMBDA { return }
+    let caps: *mut capture.Caps = sema.sema_caps(smp(m))
+    let ci: u32 = capture.caps_index(caps, ast.e_a(b, e))
+    if ci == NOTHING { return }
+    for k in 0 as u32..capture.caps_count(caps, ci) {
+        let vi: i64 = lookup(m, capture.caps_name(caps, ci, k))
+        if vi >= 0 && capture.is_borrow(capture.caps_mode(caps, ci, k)) && sema.sema_move_only(smp(m), capture.caps_ty(caps, ci, k)) {
+            vec_push[u32](&(*m).lent, vi as u32)
+        }
+    }
+}
+
+fn use_lent(m: *mut Mv, i: usize, pos: u64) {
+    for k in 0 as u32..vec_at[u32](&(*m).v_blen, i) {
+        let v: usize = vec_at[u32](&(*m).lent, (vec_at[u32](&(*m).v_boff, i) + k) as usize) as usize
+        use_var(m, v, pos, vec_at[u32](&(*m).v_name, v))
+    }
+}
+
+// Inside a closure body the captured owners are live, but cannot be moved out: the closure can be
+// called again.
+fn declare_captured(m: *mut Mv, fi: usize) {
+    let caps: *mut capture.Caps = sema.sema_caps(smp(m))
+    let ci: u32 = capture.caps_index(caps, ast.fn_name(tree(m), fi))
+    if ci == NOTHING { return }
+    for k in 0 as u32..capture.caps_count(caps, ci) {
+        if !sema.sema_move_only(smp(m), capture.caps_ty(caps, ci, k)) { continue }
+        declare(m, capture.caps_name(caps, ci, k), true)
+        vec_set[u32](&(*m).v_capt, vec_len[u32](&(*m).v_capt) - 1, 1)
+    }
 }
 
 fn use_var(m: *mut Mv, i: usize, pos: u64, nm: u32) {
@@ -606,6 +687,7 @@ fn read(m: *mut Mv, e: u32) {
         let vi: i64 = lookup(m, ast.e_a(b, e))
         if vi >= 0 {
             use_var(m, vi as usize, ast.expr_pos(b, e), ast.e_a(b, e))
+            use_lent(m, vi as usize, ast.expr_pos(b, e))
         }
         return
     }
@@ -661,6 +743,8 @@ fn read(m: *mut Mv, e: u32) {
             match_walk(m, pattern.pat_match_number(names(m), cnm))
             return
         }
+        let callee: i64 = lookup(m, cnm)
+        if callee >= 0 { use_lent(m, callee as usize, ast.expr_pos(b, e)) }
         if is_each_len(m, ast.e_a(b, e)) {
             // `for x in array`: the length is only looked at.
             var k0: u32 = 0
@@ -731,8 +815,9 @@ fn read(m: *mut Mv, e: u32) {
         }
         return
     }
-    // E_LAMBDA: a closure body is a function of its own in this tree and is
-    // walked as one. Literals: nothing to look at.
+    // The body of a closure is a function of its own in this tree and is walked as one.
+    if a == ast.E_LAMBDA { capture_owners(m, e) }
+    // Literals: nothing to look at.
 }
 
 // ------------------------------------------------------------------- driver
@@ -805,14 +890,7 @@ fn moves_check(sm: u64, it: u64) -> usize {
     let it_of: *mut intern.Interner = names(&m)
 
     // the structs that have a `drop`
-    sema.sema_mv_reset(s, types.st_count(t), sema.sema_ty_count(s))
-    var si: usize = 0
-    while si < types.st_count(t) {
-        if sema.sema_fn_index(s, sema.sema_drop_name(s, si)) != NOTHING {
-            sema.sema_mv_drop_set(s, si)
-        }
-        si = si + 1
-    }
+    sema.sema_find_drops(s)
 
     check_shapes(&m)
     let shapes: usize = vec_len[u64](&m.f_pos)
@@ -827,6 +905,7 @@ fn moves_check(sm: u64, it: u64) -> usize {
                 m.cond_depth = 0
                 m.in_defer = 0
                 let closure: bool = is_closure_fn(&m, fi)
+                if closure { declare_captured(&m, fi) }
                 var k: u32 = 0
                 while k < ast.fn_plen(b, fi) {
                     var nt: bool = false
@@ -987,6 +1066,14 @@ fn build_msg(m: *mut Mv, out: *mut rt.Buf, k: usize) {
         rt.buf_push_bytes(out, (&t33[0]) as u64, 50)
         return
     }
+    if kind == F_OUT_OF_CLOSURE {
+        var t36: [u8; 1] = "'"
+        rt.buf_push_bytes(out, (&t36[0]) as u64, 1)
+        put_name(m, out, nm)
+        var t37: [u8; 46] = "' is moved out of the closure that captures it"
+        rt.buf_push_bytes(out, (&t37[0]) as u64, 46)
+        return
+    }
     var t14: [u8; 11] = "'drop' of '"
     rt.buf_push_bytes(out, (&t14[0]) as u64, 11)
     put_name(m, out, nm)
@@ -1056,6 +1143,11 @@ fn build_note(m: *mut Mv, out: *mut rt.Buf, k: usize) {
     if kind == F_PAYLOAD_BIND {
         var t35: [u8; 108] = "the enum still owns its payload: bind it with '_' (binding a payload that has a 'drop' is not supported yet)"
         rt.buf_push_bytes(out, (&t35[0]) as u64, 108)
+        return
+    }
+    if kind == F_OUT_OF_CLOSURE {
+        var t38: [u8; 65] = "the closure can be called again; pass '&' / 'inout' of it instead"
+        rt.buf_push_bytes(out, (&t38[0]) as u64, 65)
         return
     }
     var t27: [u8; 65] = "a destructor is written 'fn drop(inout self)' and returns nothing"

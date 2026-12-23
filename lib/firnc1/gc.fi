@@ -360,10 +360,10 @@ fn gc_class_add(g: *mut Gc, name: u32, pos: u64) -> u32 {
 // Word 0 of the record is the code address and is deliberately NOT traced:
 // it points into `.text`, which is no heap block.
 //
-// `name` is the interned class name, `caps` the resolved types of the
-// captured values. Yields the index of the class.
+// `name` is the interned class name, `caps` / `offs` the types and offsets of the fields behind
+// word 0. Yields the index of the class.
 fn gc_capture_class(g: *mut Gc, t: *mut types.Types, it: *mut intern.Interner,
-    name: u32, caps: *mut Vec[u32]) -> u32 {
+    name: u32, caps: *mut Vec[u32], offs: *mut Vec[u64], size: u64, align: u64) -> u32 {
     let ki: u32 = gc_count(g) as u32
     vec_push[u32](&(*g).k_name, name)
     vec_push[u64](&(*g).k_pos, 0)
@@ -375,7 +375,7 @@ fn gc_capture_class(g: *mut Gc, t: *mut types.Types, it: *mut intern.Interner,
     vec_push[u64](&(*g).k_btid, 0)
     vec_push[u32](&(*g).k_union, 0)
     vec_push[u32](&(*g).k_done, 1)
-    // The struct: `__code` at 0, the captured values one word apart.
+    // The struct: `__code` at 0, then the captured values (layout: capture.fi).
     rt.buf_clear(&(*g).scratch)
     var p1: [u8; 3] = "gc "
     rt.buf_push_bytes(&(*g).scratch, (&p1[0]) as u64, 3)
@@ -393,7 +393,6 @@ fn gc_capture_class(g: *mut Gc, t: *mut types.Types, it: *mut intern.Interner,
     vec_push[u32](&ftypes, types.new_ty(t, types.K_U64, 0, 0))
     vec_push[u64](&foffs, 0)
     let soff: u32 = vec_len[u64](&(*g).s_offs) as u32
-    var slen: u32 = 0
     var k: usize = 0
     while k < vec_len[u32](caps) {
         rt.buf_clear(&(*g).scratch)
@@ -405,15 +404,12 @@ fn gc_capture_class(g: *mut Gc, t: *mut types.Types, it: *mut intern.Interner,
         let ct: u32 = vec_at[u32](caps, k)
         vec_push[u32](&fnames, fn2)
         vec_push[u32](&ftypes, ct)
-        vec_push[u64](&foffs, 8 + k as u64 * 8)
-        if gc_is_gc_traced(g, t, ct) {
-            vec_push[u64](&(*g).s_offs, 8 + k as u64 * 8)
-            slen = slen + 1
-        }
+        vec_push[u64](&foffs, vec_at[u64](offs, k))
+        gc_traced_offsets(g, t, ct, vec_at[u64](offs, k))
         k = k + 1
     }
-    let size: u64 = 8 + vec_len[u32](caps) as u64 * 8
-    types.types_struct_define(t, sidx, size, 8, &fnames, &ftypes, &foffs)
+    let slen: u32 = vec_len[u64](&(*g).s_offs) as u32 - soff
+    types.types_struct_define(t, sidx, size, align, &fnames, &ftypes, &foffs)
     vec_free[u32](&fnames)
     vec_free[u32](&ftypes)
     vec_free[u64](&foffs)
@@ -423,6 +419,27 @@ fn gc_capture_class(g: *mut Gc, t: *mut types.Types, it: *mut intern.Interner,
     vec_push[u32](&(*g).k_woff, vec_len[u64](&(*g).w_offs) as u32)
     vec_push[u32](&(*g).k_wlen, 0)
     return ki
+}
+
+// Appends the offsets of every word inside a `ty` at `base` the collector has to follow: `Gc[T]`,
+// `fn` values and the octets of a `str`, also inside structs and arrays. The marker accepts interior
+// pointers and addresses outside the heap, so a view into a string is fine.
+fn gc_traced_offsets(g: *mut Gc, t: *mut types.Types, ty: u32, base: u64) {
+    if gc_is_gc_traced(g, t, ty) || types.ty_kind(t, ty) == types.K_STRUCT && types.str_is_builtin(t, ty) {
+        vec_push[u64](&(*g).s_offs, base)
+        return
+    }
+    if types.ty_kind(t, ty) == types.K_ARR {
+        let step: u64 = types.size_of(t, types.ty_a(t, ty))
+        for k in 0 as u64..types.ty_n(t, ty) { gc_traced_offsets(g, t, types.ty_a(t, ty), base + k * step) }
+        return
+    }
+    if types.ty_kind(t, ty) != types.K_STRUCT || gc_is_gc_weak(g, t, ty) { return }
+    let si: usize = types.ty_a(t, ty) as usize
+    for k in 0 as u32..types.st_flen(t, si) {
+        let at: u32 = types.st_foff(t, si) + k
+        gc_traced_offsets(g, t, types.sf_ty(t, at), base + types.sf_offset(t, at))
+    }
 }
 
 fn gc_base_set(g: *mut Gc, ki: u32, base: u32, bpos: u64) {

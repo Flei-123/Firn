@@ -60,6 +60,8 @@ import opsugar
 import optsugar
 import typealias
 import fmtstr
+import capture
+import closescape
 
 export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, sema_widen32,
     sema_is_seq, sema_hidden_idx, sema_vec_slice, sema_vec_sugar, sema_seq_elem,
@@ -69,8 +71,7 @@ export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, se
     sema_mu_set, sema_mu, sema_fe_set, sema_gc_set, sema_if_set, sema_generic_fns_set, sema_instances_set, sema_drop_unused,
     sema_kernel_set, sema_mv_vec_set, sema_send_set, sema_borrow_set, sema_unsafe_mode_set, sema_unsafe_scope_add, sema_has_moves, sema_move_only,
     sema_tree, sema_names, sema_scratch, sema_error_ty, expr, say, remember, cond, is_error,
-    sema_closure_index, sema_closure_tid, sema_closure_size,
-    sema_closure_caps, sema_capture_name, sema_capture_ty,
+    sema_caps, sema_find_drops,
     sema_is_closure_name,
     // ROUND 89 (statics.rs, SPEC 14.1.statics) -- the global variables.
     sema_static_index, sema_static_count, sema_static_name, sema_static_mut,
@@ -161,15 +162,8 @@ struct Sema {
     kernel: bool,
     // ROUND 58 (fnval.rs): the closures of this translation. One entry per
     // closure literal; the lowering reads the record layout off it.
-    cl_name: Vec[u32], // the generated function `__closure#N`
-    cl_tid: Vec[u64], // type tag of the capture class, 0 = no captures
-    cl_size: Vec[u64], // size of the record in bytes
-    cl_coff: Vec[u32], cl_clen: Vec[u32], // range in cc_*
-    cc_name: Vec[u32], cc_ty: Vec[u32],
-    // While a closure body is being checked: the length of the scope stack
-    // at its start. Everything found BELOW it is a capture.
-    cap_base: Vec[u32],
-    cg_name: Vec[u32], cg_ty: Vec[u32], cg_frame: Vec[u32],
+    caps: capture.Caps,
+    stay: Vec[u8], // per function: 1 = body of a closure that stays in its function (closescape.fi)
     scratch2: rt.Buf, // builds the name of a capture class
     // ROUND 70: the arguments of an interpolation that may be widened
     // (`f"{x}"` with an i32 into `io.fmt_number(... i64)`).
@@ -205,11 +199,7 @@ fn sema_new(b: u64, it: u64) -> Sema {
         t_i32: 0,
         ret: 0, ctor_hint: 4294967295, mres: 0, mu: 0, feh: 0, gc: 0, ifr: 0, generic_fns: 0 as *mut Vec[u32], uses: lazyinst.uses_new(), cur_fn: 4294967295, body_err: vec_new[u32](), body_pend: vec_new[u32](), mc_fname: vec_new[u32](), mc_si: vec_new[u32](),
         err: 0, addr_depth: 0, kernel: false,
-        cl_name: vec_new[u32](), cl_tid: vec_new[u64](), cl_size: vec_new[u64](),
-        cl_coff: vec_new[u32](), cl_clen: vec_new[u32](),
-        cc_name: vec_new[u32](), cc_ty: vec_new[u32](),
-        cap_base: vec_new[u32](),
-        cg_name: vec_new[u32](), cg_ty: vec_new[u32](), cg_frame: vec_new[u32](),
+        caps: capture.caps_new(), stay: vec_new[u8](),
         scratch2: rt.buf_new(),
         widen: vec_new[u32](),
         mv_drop: vec_new[u8](), mv_moved: vec_new[u8](), mv_leave: vec_new[u8](),
@@ -256,17 +246,8 @@ fn sema_free(s: *mut Sema) {
     rt.buf_free(&(*s).k_tdata)
     vec_free[u32](&(*s).mc_fname)
     vec_free[u32](&(*s).mc_si)
-    vec_free[u32](&(*s).cl_name)
-    vec_free[u64](&(*s).cl_tid)
-    vec_free[u64](&(*s).cl_size)
-    vec_free[u32](&(*s).cl_coff)
-    vec_free[u32](&(*s).cl_clen)
-    vec_free[u32](&(*s).cc_name)
-    vec_free[u32](&(*s).cc_ty)
-    vec_free[u32](&(*s).cap_base)
-    vec_free[u32](&(*s).cg_name)
-    vec_free[u32](&(*s).cg_ty)
-    vec_free[u32](&(*s).cg_frame)
+    capture.caps_free(&(*s).caps)
+    vec_free[u8](&(*s).stay)
     rt.buf_free(&(*s).scratch2)
     rt.buf_free(&(*s).ce_msg)
 }
@@ -279,69 +260,93 @@ fn sema_is_closure_name(it: *mut intern.Interner, nr: u32) -> bool {
     return intern.intern_prefix(it, nr, (&cw[0]) as u64, 10)
 }
 
-// Index of a closure by the name of its generated function, or NONE.
-fn sema_closure_index(s: *mut Sema, name: u32) -> u32 {
-    var i: usize = 0
-    while i < vec_len[u32](&(*s).cl_name) {
-        if vec_at[u32](&(*s).cl_name, i) == name {
-            return i as u32
-        }
-        i = i + 1
+// The closures of the program (capture.fi).
+fn sema_caps(s: *mut Sema) -> *mut capture.Caps { return &(*s).caps }
+
+// Number of the innermost variable `name` in the scope stack, or NONE.
+fn var_index(s: *mut Sema, name: u32) -> u32 {
+    var i: usize = vec_len[u32](&(*s).v_name)
+    while i > 0 {
+        i = i - 1
+        if vec_at[u32](&(*s).v_name, i) == name { return i as u32 }
     }
     return NONE
 }
 
-fn sema_closure_tid(s: *mut Sema, ci: u32) -> u64 { return vec_at[u64](&(*s).cl_tid, ci as usize) }
-fn sema_closure_size(s: *mut Sema, ci: u32) -> u64 { return vec_at[u64](&(*s).cl_size, ci as usize) }
-fn sema_closure_caps(s: *mut Sema, ci: u32) -> u32 { return vec_at[u32](&(*s).cl_clen, ci as usize) }
-fn sema_capture_name(s: *mut Sema, ci: u32, k: u32) -> u32 {
-    return vec_at[u32](&(*s).cc_name, (vec_at[u32](&(*s).cl_coff, ci as usize) + k) as usize)
-}
-fn sema_capture_ty(s: *mut Sema, ci: u32, k: u32) -> u32 {
-    return vec_at[u32](&(*s).cc_ty, (vec_at[u32](&(*s).cl_coff, ci as usize) + k) as usize)
+// A name used inside a closure body: everything below the closure's own scopes is a capture.
+fn note_use(s: *mut Sema, name: u32) {
+    if vec_len[u32](&(*s).caps.base) == 0 { return }
+    let v: u32 = var_index(s, name)
+    if v != NONE { capture.caps_use(&(*s).caps, v, name, vec_at[u32](&(*s).v_ty, v as usize)) }
 }
 
-// Records the USE of a name inside a closure body. Everything that lies
-// below the closure's own scopes is captured, ONCE, in the order of first
-// use.
-fn note_use(s: *mut Sema, name: u32) {
-    if vec_len[u32](&(*s).cap_base) == 0 {
-        return
+fn is_aggregate_ty(s: *mut Sema, t: u32) -> bool {
+    let k: u32 = types.ty_kind(table(s), t)
+    return k == types.K_STRUCT || k == types.K_ARR
+}
+
+// The variable `name` is written at `e`; inside a closure that owns a copy this is an error.
+fn note_change(s: *mut Sema, name: u32, e: u32) {
+    let v: u32 = var_index(s, name)
+    if v == NONE || !capture.caps_is_captured(&(*s).caps, v) { return }
+    let t: u32 = vec_at[u32](&(*s).v_ty, v as usize)
+    if capture.caps_change(&(*s).caps, v, name, t, is_aggregate_ty(s, t) && sema_move_only(s, t)) { return }
+    var mc: [u8; 67] = "'%n' is captured by value and cannot be assigned inside the closure"
+    say(s, ast.expr_pos(tree(s), e), elen(s, e), (&mc[0]) as u64, 67, name as u64, 0, 0, 0)
+}
+
+// The variable `e` is a part of; NONE behind a pointer, where nothing of the variable changes.
+fn place_root(s: *mut Sema, e0: u32) -> u32 {
+    let b: *mut ast.Tree = tree(s)
+    var e: u32 = e0
+    while ast.e_kind(b, e) == ast.E_FIELD || ast.e_kind(b, e) == ast.E_IDX {
+        e = ast.e_a(b, e)
+        if types.is_ptr(table(s), sema_ty(s, e)) { return NONE }
     }
-    var i: usize = vec_len[u32](&(*s).v_name)
-    var found: usize = 0
-    var ok: bool = false
-    while i > 0 && !ok {
-        i = i - 1
-        if vec_at[u32](&(*s).v_name, i) == name {
-            found = i
-            ok = true
+    if ast.e_kind(b, e) != ast.E_ID { return NONE }
+    return ast.e_a(b, e)
+}
+
+// `x.m(..)` with a `*mut self` method and a captured aggregate `x`.
+fn capture_receiver(s: *mut Sema, recv: u32) {
+    let name: u32 = place_root(s, recv)
+    if name == NONE { return }
+    let v: u32 = var_index(s, name)
+    if v != NONE && is_aggregate_ty(s, vec_at[u32](&(*s).v_ty, v as usize)) { note_change(s, name, recv) }
+}
+
+// `v.each(|x| v.push(x))`: the call works on `v` while the closure changes it.
+fn capture_call(s: *mut Sema, e: u32) {
+    let b: *mut ast.Tree = tree(s)
+    let caps: *mut capture.Caps = &(*s).caps
+    for i in 1 as u32..ast.e_c(b, e) {
+        let a: u32 = ast.child_at(b, ast.e_b(b, e) + i)
+        if ast.e_kind(b, a) != ast.E_LAMBDA { continue }
+        let ci: u32 = capture.caps_index(caps, ast.e_a(b, a))
+        if ci == NONE { continue }
+        for k in 0 as u32..capture.caps_count(caps, ci) {
+            if capture.caps_mode(caps, ci, k) == capture.M_CHANGE {
+                capture_lent(s, e, capture.caps_name(caps, ci, k), is_aggregate_ty(s, capture.caps_ty(caps, ci, k)))
+            }
         }
     }
-    if !ok {
-        return
-    }
-    let vt: u32 = vec_at[u32](&(*s).v_ty, found)
-    var fr: usize = 0
-    while fr < vec_len[u32](&(*s).cap_base) {
-        if (found as u32) < vec_at[u32](&(*s).cap_base, fr) {
-            var seen: bool = false
-            var q: usize = 0
-            while q < vec_len[u32](&(*s).cg_name) {
-                if vec_at[u32](&(*s).cg_name, q) == name {
-                    if vec_at[u32](&(*s).cg_frame, q) == fr as u32 {
-                        seen = true
-                    }
-                }
-                q = q + 1
-            }
-            if !seen {
-                vec_push[u32](&(*s).cg_name, name)
-                vec_push[u32](&(*s).cg_ty, vt)
-                vec_push[u32](&(*s).cg_frame, fr as u32)
-            }
+}
+
+fn capture_lent(s: *mut Sema, e: u32, name: u32, aggregate: bool) {
+    let b: *mut ast.Tree = tree(s)
+    for i in 0 as u32..ast.e_c(b, e) {
+        let a: u32 = ast.child_at(b, ast.e_b(b, e) + i)
+        var place: u32 = a
+        if ast.e_kind(b, a) == ast.E_UN && (ast.e_a(b, a) == 2 || ast.e_a(b, a) == 5) {
+            place = ast.e_b(b, a)
+        } else if i != 0 || !aggregate {
+            continue
         }
-        fr = fr + 1
+        if place_root(s, place) == name {
+            var mw: [u8; 58] = "'%n' is changed by the closure while this call works on it"
+            say(s, ast.expr_pos(b, a), elen(s, a), (&mw[0]) as u64, 58, name as u64, 0, 0, 0)
+            return
+        }
     }
 }
 
@@ -349,106 +354,110 @@ fn note_use(s: *mut Sema, name: u32) {
 fn lambda_check(s: *mut Sema, e: u32) -> u32 {
     let b: *mut ast.Tree = tree(s)
     let cname: u32 = ast.e_a(b, e)
-    let poff: u32 = ast.e_b(b, e)
-    let plen: u32 = ast.e_c(b, e)
-    let packed: u64 = ast.e_number(b, e)
-    let heap: bool = (packed & 1) == 1
-    var ret: u32 = (*s).t_void
-    if (packed >> 1) != 0 {
-        ret = ast_ty(s, ((packed >> 1) - 1) as u32)
+    let heap: bool = (ast.e_number(b, e) & 1) == 1
+    let stays: bool = !heap && closure_stays(s, cname)
+    let fty: u32 = lambda_body(s, e, stays)
+    let ci: u32 = capture.caps_close(&(*s).caps, cname)
+    if capture.caps_count(&(*s).caps, ci) == 0 {
+        if !heap { return fty }
+        // captures nothing and needs no GC record
+        var mm2002: [u8; 52] = "this closure captures nothing and needs no GC record"
+        say(s, ast.expr_pos(b, e), 1, (&mm2002[0]) as u64, 52, 0, 0, 0, 0)
+        return (*s).t_error
     }
-    var par: Vec[u32] = vec_new[u32]()
-    var k: u32 = 0
-    while k < plen {
-        vec_push[u32](&par, ast_ty(s, ast.param_ty(b, poff + k)))
-        k = k + 1
-    }
-    let fty: u32 = types.fn_ty_new(table(s), &par, ret)
+    if !capture_modes(s, e, ci, stays) || !capture_record(s, e, ci, stays) { return (*s).t_error }
+    if !heap { return fty }
+    return alloc_union(s, fty)
+}
 
-    // The body is checked in a scope of its own; `note_use` records what
-    // comes out of the scopes below.
-    let base: u32 = vec_len[u32](&(*s).v_name) as u32
-    vec_push[u32](&(*s).cap_base, base)
-    let frame: u32 = vec_len[u32](&(*s).cap_base) as u32 - 1
+fn closure_stays(s: *mut Sema, name: u32) -> bool {
+    let fi: i64 = ast.fn_find(tree(s), name)
+    return fi >= 0 && (fi as usize) < vec_len[u8](&(*s).stay) && vec_at[u8](&(*s).stay, fi as usize) != 0
+}
+
+// Checks the body in a scope of its own; `note_use` records what comes out of the scopes below.
+// Yields the function type of the closure.
+fn lambda_body(s: *mut Sema, e: u32, stays: bool) -> u32 {
+    let b: *mut ast.Tree = tree(s)
+    let packed: u64 = ast.e_number(b, e)
+    var ret: u32 = (*s).t_void
+    if (packed >> 1) != 0 { ret = ast_ty(s, ((packed >> 1) - 1) as u32) }
+    var par: Vec[u32] = vec_new[u32]()
+    for k in 0 as u32..ast.e_c(b, e) { vec_push[u32](&par, ast_ty(s, ast.param_ty(b, ast.e_b(b, e) + k))) }
+    let fty: u32 = types.fn_ty_new(table(s), &par, ret)
+    let fi: u32 = fn_search(s, ast.e_a(b, e))
+    capture.caps_open(&(*s).caps, vec_len[u32](&(*s).v_name) as u32, stays)
     range_on(s)
-    k = 0
-    while k < plen {
-        var_create(s, ast.param_name(b, poff + k), vec_at[u32](&par, k as usize))
-        k = k + 1
-    }
+    for k in 0 as u32..ast.e_c(b, e) { var_create(s, ast.param_name(b, ast.e_b(b, e) + k), vec_at[u32](&par, k as usize)) }
     vec_free[u32](&par)
     let saved_ret: u32 = (*s).ret
     (*s).ret = ret
-    let fi: u32 = fn_search(s, cname)
     if fi != NONE {
         block(s, ast.fn_body(b, fi as usize), true)
         return_check(s, NONE, ast.fn_body(b, fi as usize), ast.expr_pos(b, e))
     }
     (*s).ret = saved_ret
     range_off(s)
-    vec_pop[u32](&(*s).cap_base)
+    return fty
+}
 
-    // Captured values are COPIED into the record, so they have to fit into
-    // one word -- an aggregate would make the record a variable sized thing
-    // that the collector could no longer describe.
-    let coff: u32 = vec_len[u32](&(*s).cc_name) as u32
-    var clen: u32 = 0
-    var caps: Vec[u32] = vec_new[u32]()
-    var q: usize = 0
-    while q < vec_len[u32](&(*s).cg_name) {
-        if vec_at[u32](&(*s).cg_frame, q) == frame {
-            let ct: u32 = vec_at[u32](&(*s).cg_ty, q)
-            let ck: u32 = types.ty_kind(table(s), ct)
-            let too_big: bool = types.size_of(table(s), ct) > 8
-            let is_agg: bool = ck == types.K_ARR || ck == types.K_STRUCT
-            if too_big || is_agg {
-                var mm2001: [u8; 52] = "a closure cannot capture '%n' of type %t (%d octets)"
-                say(s, ast.expr_pos(tree(s), e), 1, (&mm2001[0]) as u64, 52, (vec_at[u32](&(*s).cg_name, q)) as u64, ct as u64, types.size_of(table(s), ct) as u64, 0)
-            } else {
-                vec_push[u32](&(*s).cc_name, vec_at[u32](&(*s).cg_name, q))
-                vec_push[u32](&(*s).cc_ty, ct)
-                vec_push[u32](&caps, ct)
-                clen = clen + 1
-            }
-            vec_set[u32](&(*s).cg_frame, q, NONE)
+// Decides how each value gets into the record. false = an error was reported.
+fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
+    let caps: *mut capture.Caps = &(*s).caps
+    for k in 0 as u32..capture.caps_count(caps, ci) {
+        let t: u32 = capture.caps_ty(caps, ci, k)
+        let owned: bool = is_aggregate_ty(s, t) && sema_move_only(s, t)
+        let changed: bool = capture.caps_mode(caps, ci, k) == capture.M_CHANGE
+        var mode: u8 = capture.M_COPY
+        if stays && changed {
+            mode = capture.M_CHANGE
+        } else if stays && owned {
+            mode = capture.M_BORROW
+        } else if owned {
+            mode = capture.M_MOVE
         }
-        q = q + 1
+        capture.caps_mode_set(caps, ci, k, mode)
+        if mode == capture.M_MOVE && sema_needs_drop(s, t) {
+            // its record is a GC object, and nothing would call the `drop` of the value
+            var md: [u8; 64] = "a closure that can leave its function cannot own '%n' of type %t"
+            say(s, ast.expr_pos(tree(s), e), 1, (&md[0]) as u64, 64, capture.caps_name(caps, ci, k) as u64, t as u64, 0, 0)
+            return false
+        }
     }
-    vec_push[u32](&(*s).cl_name, cname)
-    vec_push[u32](&(*s).cl_coff, coff)
-    vec_push[u32](&(*s).cl_clen, clen)
-    if clen == 0 {
-        vec_free[u32](&caps)
-        vec_push[u64](&(*s).cl_tid, 0)
-        vec_push[u64](&(*s).cl_size, 8)
-        if heap {
-            // captures nothing and needs no GC record
-            var mm2002: [u8; 52] = "this closure captures nothing and needs no GC record"
-            say(s, ast.expr_pos(tree(s), e), 1, (&mm2002[0]) as u64, 52, 0, 0, 0, 0)
-            return (*s).t_error
-        }
-        return fty
+    return true
+}
+
+// Lays the record out, for a closure that may leave as a class of the collector.
+fn capture_record(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
+    let caps: *mut capture.Caps = &(*s).caps
+    var fields: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&fields)
+    if stays {
+        capture.caps_layout(caps, table(s), ci, capture.S_FRAME, &fields)
+        return true
     }
     if !has_gc(s) {
-        vec_free[u32](&caps)
-        vec_push[u64](&(*s).cl_tid, 0)
-        vec_push[u64](&(*s).cl_size, 0)
-        complain(s)
-        return (*s).t_error
+        var mh: [u8; 80] = "this closure captures '%n' and needs the GC heap, which this build does not have"
+        say(s, ast.expr_pos(tree(s), e), 1, (&mh[0]) as u64, 80, capture.caps_name(caps, ci, 0) as u64, 0, 0, 0)
+        return false
     }
+    capture.caps_layout(caps, table(s), ci, capture.S_HEAP, &fields)
+    var offs: Vec[u64] = vec_new[u64]()
+    for k in 0 as u32..capture.caps_count(caps, ci) { vec_push[u64](&offs, capture.caps_off(caps, ci, k)) }
     rt.buf_clear(&(*s).scratch2)
     var kw: [u8; 10] = "__capture#"
     rt.buf_push_bytes(&(*s).scratch2, (&kw[0]) as u64, 10)
-    rt.buf_push_dec_u64(&(*s).scratch2, vec_len[u32](&(*s).cl_name) as u64 - 1)
-    let kname: u32 = intern.intern_number(names(s), rt.buf_ptr(&(*s).scratch2),
-        rt.buf_len(&(*s).scratch2)) as u32
-    let ki: u32 = gc.gc_capture_class(gcp(s), table(s), names(s), kname, &caps)
-    vec_free[u32](&caps)
-    vec_push[u64](&(*s).cl_tid, gc.gc_tid(gcp(s), ki))
-    vec_push[u64](&(*s).cl_size, gc.gc_size(gcp(s), ki))
-    if !heap {
-        return fty
-    }
+    rt.buf_push_dec_u64(&(*s).scratch2, ci as u64)
+    let kname: u32 = intern.intern_number(names(s), rt.buf_ptr(&(*s).scratch2), rt.buf_len(&(*s).scratch2)) as u32
+    let ki: u32 = gc.gc_capture_class(gcp(s), table(s), names(s), kname, &fields, &offs,
+        capture.caps_size(caps, ci), capture.caps_align(caps, ci))
+    vec_free[u64](&offs)
+    capture.caps_tid_set(caps, ci, gc.gc_tid(gcp(s), ki))
+    return true
+}
+
+// The type of `gc |..| ..`: the closure or `AllocError::OutOfMemory`.
+fn alloc_union(s: *mut Sema, fty: u32) -> u32 {
     if !has_fe(s) {
         complain(s)
         return (*s).t_error
@@ -572,6 +581,15 @@ fn sema_mv_drop_set(s: *mut Sema, si: usize) {
     if si < vec_len[u8](&(*s).mv_drop) {
         vec_set[u8](&(*s).mv_drop, si, 1 as u8)
         (*s).mv_ndrop = (*s).mv_ndrop + 1
+    }
+}
+
+// Finds the structs with a `drop`. Needed before the bodies are checked (capture.fi asks who owns
+// what) and again when all structs are known.
+fn sema_find_drops(s: *mut Sema) {
+    sema_mv_reset(s, types.st_count(table(s)), sema_ty_count(s))
+    for si in 0 as usize..types.st_count(table(s)) {
+        if fn_search(s, sema_drop_name(s, si)) != NONE { sema_mv_drop_set(s, si) }
     }
 }
 
@@ -3066,21 +3084,6 @@ fn literal_index(s: *mut Sema, e: u32, out: *mut i64) -> bool {
     return false
 }
 
-fn var_captured(s: *mut Sema, name: u32) -> bool {
-    let frames: usize = vec_len[u32](&(*s).cap_base)
-    if frames == 0 {
-        return false
-    }
-    var i: usize = vec_len[u32](&(*s).v_name)
-    while i > 0 {
-        i = i - 1
-        if vec_at[u32](&(*s).v_name, i) == name {
-            return (i as u32) < vec_at[u32](&(*s).cap_base, frames - 1)
-        }
-    }
-    return false
-}
-
 // The immutable variable the receiver `e` is a part of, or NONE.
 fn fixed_root(s: *mut Sema, e: u32) -> u32 {
     let b: *mut ast.Tree = tree(s)
@@ -3122,11 +3125,7 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
             if var_is_mut(s, ast.e_a(b, e)) {
                 (*s).lv_fixed = 0
             }
-            if var_captured(s, ast.e_a(b, e)) {
-                var mc: [u8; 67] = "'%n' is captured by value and cannot be assigned inside the closure"
-                say(s, ast.expr_pos(b, e), elen(s, e), (&mc[0]) as u64, 67, (ast.e_a(b, e)) as u64, 0, 0, 0)
-                (*s).lv_fixed = 0
-            }
+            note_change(s, ast.e_a(b, e), e)
             return v
         }
         let k: u32 = const_search(s, ast.e_a(b, e))
@@ -4389,6 +4388,7 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
         if will_z && !is_z && types.ty_n(table(s), p0) != 0 {
             written_receiver(s, recv, sn, m)
         }
+        if will_z && !is_z && types.ty_n(table(s), p0) == 1 { capture_receiver(s, recv) }
     }
     if cnt != plen {
         var mm1024: [u8; 44] = "method '%n' expects %d argument(s), found %d"
@@ -4426,6 +4426,7 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
         }
         k = k + 1
     }
+    capture_call(s, e)
     return types.ret_ty_the_func(table(s), f as usize)
 }
 
@@ -7948,6 +7949,10 @@ fn sema_run(s: *mut Sema) {
     //    HOOK fnval (round 58): the generated functions of the closures are
     //    left out here -- their bodies are checked AT the closure literal,
     //    where the captured names are still in scope.
+    sema_find_drops(s)
+    var pat_reg: u64 = 0
+    if has_mu(s) { pat_reg = (*s).mu }
+    closescape.staying_closures(b, names(s), pat_reg, &(*s).stay)
     let before: usize = (*s).err
     i = 0
     while i < ast.fn_count(b) {

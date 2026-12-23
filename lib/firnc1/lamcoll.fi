@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/lamcoll.fi -- two rewrites the walk of the lambda pass does on the way (lamwalk.fi): the
+// element type of an untyped comprehension (r751) and `try x.m` as a closure (r750).
+
+import rt
+import vec
+import intern
+import ast
+import lamtypes
+import lamvalue
+
+export { coll_add_stmt, coll_patch_block, bound_method }
+
+// Is type node `t` the marker type `__infer_coll`?
+fn is_coll_marker_ty(b: *mut ast.Tree, it: *mut intern.Interner, t: u32) -> bool {
+    if t == ast.NOTHING || ast.t_kind(b, t) != ast.T_NAME {
+        return false
+    }
+    var mw: [u8; 12] = "__infer_coll"
+    return intern.intern_equal(it, ast.t_a(b, t), (&mw[0]) as u64, 12)
+}
+
+// `__coll_add_<kind>(&x, ..)` as a statement: the element type is known now -> name the instances,
+// rename the call and give the hidden variable `x` its type in the environment.
+fn coll_add_stmt(c: *mut lamtypes.Cx, e: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let it: *mut intern.Interner = (*c).it
+    let hk: *mut lamtypes.Hk = (*c).hk
+    let names: *mut Vec[u32] = (*c).names
+    let tys: *mut Vec[u32] = (*c).tys
+    if (*hk).gp == 0 || e == ast.NOTHING || ast.e_kind(b, e) != ast.E_CALL || ast.e_number(b, e) != 0 {
+        return
+    }
+    var pw: [u8; 11] = "__coll_add_"
+    if !intern.intern_prefix(it, ast.e_a(b, e), (&pw[0]) as u64, 11) {
+        return
+    }
+    let off: u32 = ast.e_b(b, e)
+    let cnt: u32 = ast.e_c(b, e)
+    if cnt < 2 {
+        return
+    }
+    let a0: u32 = ast.child_at(b, off)
+    if ast.e_kind(b, a0) != ast.E_UN || ast.e_a(b, a0) != 2 {
+        return
+    }
+    let tv: u32 = ast.e_b(b, a0)
+    if ast.e_kind(b, tv) != ast.E_ID {
+        return
+    }
+    let target: u32 = ast.e_a(b, tv)
+    var ve: u32 = ast.child_at(b, off + 1)
+    if cnt == 3 {
+        ve = ast.child_at(b, off + 2)
+    }
+    var sd: u32 = ast.NOTHING
+    var wk: u32 = ast.NOTHING
+    lamvalue.val_ty(c, ve, &sd, &wk)
+    var t: u32 = sd
+    if t == ast.NOTHING {
+        t = wk
+    }
+    if t == ast.NOTHING {
+        return
+    }
+    var io: Vec[u32] = vec_new[u32]()
+    vec_push[u32](&io, t)
+    vec_push[u32](&io, 0)
+    let oty: u32 = lamtypes.use_coll_hook(hk, e, lamtypes.COLL_MODE, (&io) as u64)
+    let grew: u32 = vec_at[u32](&io, 1)
+    vec_free[u32](&io)
+    if oty == lamtypes.NONE {
+        return
+    }
+    (*hk).coll_grew = (*hk).coll_grew + grew
+    let cty: u32 = ast.ty_new(b, ast.T_NAME, oty, 0)
+    var i: usize = vec_len[u32](names)
+    while i > 0 {
+        i = i - 1
+        if vec_at[u32](names, i) == target {
+            vec_set[u32](tys, i, cty)
+            break
+        }
+    }
+}
+
+// End of a block: the hidden variables of untyped comprehensions declared in it get their type
+// (the instance found by `coll_add_stmt`) and their `__coll_new_*` call is renamed.
+fn coll_patch_block(c: *mut lamtypes.Cx, blk: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let it: *mut intern.Interner = (*c).it
+    let hk: *mut lamtypes.Hk = (*c).hk
+    let names: *mut Vec[u32] = (*c).names
+    let tys: *mut Vec[u32] = (*c).tys
+    if (*hk).gp == 0 {
+        return
+    }
+    var i: u32 = 0
+    let n: u32 = ast.b_len(b, blk)
+    while i < n {
+        let st: u32 = ast.slist_at(b, ast.b_off(b, blk) + i)
+        i = i + 1
+        if ast.s_kind(b, st) != ast.S_VAR || !is_coll_marker_ty(b, it, ast.s_b(b, st)) {
+            continue
+        }
+        let ct: u32 = lamtypes.env_find(names, tys, ast.s_a(b, st))
+        if ct == ast.NOTHING || is_coll_marker_ty(b, it, ct) || ast.t_kind(b, ct) != ast.T_NAME {
+            (*hk).coll_pending = (*hk).coll_pending + 1
+            continue
+        }
+        ast.s_b_set(b, st, ct)
+        lamtypes.use_coll_hook(hk, ast.s_c(b, st), lamtypes.COLL_NEW_MODE, ast.t_a(b, ct) as u64)
+    }
+}
+
+// r750 (twin of lambda.rs `bound_method`) -- `try x.m` (x a pointer variable, `m` a method of its
+// struct, no call): the operand `x.m` becomes the closure `gc |a0, ..| x.m(a0, ..)`. The parameter
+// and result types come from the method, so no expected type is needed. The node is changed in
+// place into an `E_LAMBDA` over a new closure function; the type check finds the captured `x`.
+// Anything that is not that shape is left alone (stage 0 reports the errors).
+fn bound_method(c: *mut lamtypes.Cx, e: u32) {
+    let b: *mut ast.Tree = (*c).b
+    let it: *mut intern.Interner = (*c).it
+    let fmap: *mut Vec[u32] = (*c).fmap
+    if ast.e_kind(b, e) != ast.E_FIELD {
+        return
+    }
+    let base: u32 = ast.e_a(b, e)
+    if base == ast.NOTHING || ast.e_kind(b, base) != ast.E_ID {
+        return
+    }
+    let rt_ty: u32 = lamvalue.ty_of(c, base)
+    if rt_ty == ast.NOTHING || ast.t_kind(b, rt_ty) != ast.T_PTR {
+        return
+    }
+    let st: u32 = lamvalue.strip_ptr(b, rt_ty)
+    if st == ast.NOTHING || ast.t_kind(b, st) != ast.T_NAME {
+        return
+    }
+    let sn: u32 = ast.t_a(b, st)
+    let mn: u32 = ast.e_b(b, e)
+    if lamtypes.field_type(b, sn, mn) != ast.NOTHING {
+        return
+    }
+    var us: [u8; 2] = "__"
+    var kl: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&kl, intern.intern_ptr(it, sn), intern.intern_length(it, sn))
+    rt.buf_push_bytes(&kl, (&us[0]) as u64, 2)
+    rt.buf_push_bytes(&kl, intern.intern_ptr(it, mn), intern.intern_length(it, mn))
+    let fnm: u32 = intern.intern_number(it, rt.buf_ptr(&kl), rt.buf_len(&kl)) as u32
+    rt.buf_free(&kl)
+    if (fnm as usize) >= vec_len[u32](fmap) || vec_at[u32](fmap, fnm as usize) == lamtypes.NONE {
+        return
+    }
+    let mf: u32 = vec_at[u32](fmap, fnm as usize)
+    let mplen: u32 = ast.fn_plen(b, mf as usize)
+    if mplen == 0 {
+        return
+    }
+    let mpoff: u32 = ast.fn_poff(b, mf as usize)
+    let ret: u32 = ast.fn_ret(b, mf as usize)
+    let pos: u64 = ast.expr_pos(b, e)
+
+    // the closure parameters `__bm_a<i>` (typed like the method's) and the record
+    let poff: u32 = ast.param_start(b)
+    var k: u32 = 1
+    while k < mplen {
+        var pw: [u8; 6] = "__bm_a"
+        kl = rt.buf_new()
+        rt.buf_push_bytes(&kl, (&pw[0]) as u64, 6)
+        rt.buf_push_dec_u64(&kl, (k - 1) as u64)
+        let pnm: u32 = intern.intern_number(it, rt.buf_ptr(&kl), rt.buf_len(&kl)) as u32
+        rt.buf_free(&kl)
+        ast.param_add(b, pnm, ast.param_ty(b, mpoff + k))
+        k = k + 1
+    }
+    var uw: [u8; 2] = "u8"
+    let unr: u32 = intern.intern_number(it, (&uw[0]) as u64, 2) as u32
+    let uty: u32 = ast.ty_new(b, ast.T_NAME, unr, 0)
+    let pty: u32 = ast.ty_new(b, ast.T_PTR, uty, 1)
+    var ew: [u8; 6] = "__env#"
+    let ename: u32 = intern.intern_number(it, (&ew[0]) as u64, 6) as u32
+    ast.param_add(b, ename, pty)
+
+    // the body: `return x.m(a0, ..)` (or just the call when the method has no result)
+    var mw: [u8; 7] = "method "
+    kl = rt.buf_new()
+    rt.buf_push_bytes(&kl, (&mw[0]) as u64, 7)
+    rt.buf_push_bytes(&kl, intern.intern_ptr(it, mn), intern.intern_length(it, mn))
+    let cnm: u32 = intern.intern_number(it, rt.buf_ptr(&kl), rt.buf_len(&kl)) as u32
+    rt.buf_free(&kl)
+    let aoff: u32 = ast.child_start(b)
+    ast.child_add(b, base)
+    k = 1
+    while k < mplen {
+        let ai: u32 = ast.expr_new(b, ast.E_ID, ast.param_name(b, poff + k - 1), 0, 0, 0)
+        ast.expr_pos_set(b, ai, pos)
+        ast.child_add(b, ai)
+        k = k + 1
+    }
+    let call: u32 = ast.expr_new(b, ast.E_CALL, cnm, aoff, mplen, 0)
+    ast.expr_pos_set(b, call, pos)
+    var sk: u32 = ast.S_EXPR
+    if ret != ast.NOTHING {
+        sk = ast.S_RET
+    }
+    let stm: u32 = ast.stmt_new(b, sk, call, 0, 0, 0)
+    ast.stmt_pos_set(b, stm, pos)
+    let soff: u32 = ast.slist_start(b)
+    ast.slist_add(b, stm)
+    let body: u32 = ast.block_new(b, soff, 1)
+    ast.block_end_set(b, body, pos)
+
+    var cw: [u8; 10] = "__closure#"
+    kl = rt.buf_new()
+    rt.buf_push_bytes(&kl, (&cw[0]) as u64, 10)
+    rt.buf_push_dec_u64(&kl, ast.closure_take(b) as u64)
+    let cname: u32 = intern.intern_number(it, rt.buf_ptr(&kl), rt.buf_len(&kl)) as u32
+    rt.buf_free(&kl)
+    ast.fn_add(b, cname, poff, mplen, ret, body, 0, 0, 0, 0, 0, 0, 0)
+    var packed: u64 = 1
+    if ret != ast.NOTHING {
+        packed = packed | ((ret as u64 + 1) << 1)
+    }
+    ast.e_kind_set(b, e, ast.E_LAMBDA)
+    ast.e_a_set(b, e, cname)
+    ast.e_b_set(b, e, poff)
+    ast.e_c_set(b, e, mplen - 1)
+    ast.e_number_set(b, e, packed)
+}
