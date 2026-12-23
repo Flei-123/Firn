@@ -683,7 +683,7 @@ build glide
 "$W/glide"
 
 echo
-echo "== W7b. RUBBER BAND: iOS formula (1 - 1/(0.55 x/d + 1)) d, both axes and ends, release returns to 0 =="
+echo "== W7b. RUBBER BAND: (1 - 1/(0.35 x/m + 1)) m with m = 5 % of the view (max 40 px), both axes and ends, release returns to 0 =="
 build rubber
 "$W/rubber"
 
