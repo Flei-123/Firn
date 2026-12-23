@@ -171,19 +171,17 @@ const E_KEY: usize = 11
 const E_CONTROL: usize = 12
 const E_LITERAL: usize = 13
 
+// 32 octets per value. What `val` holds depends on the kind: the first child of
+// a container, the blob offset of a string, or the number (i64 when `is_int`,
+// else the f64 bits).
 struct Node {
     kind: u8,
     is_int: bool,
     klen: u32,
-    slen: u32,
-    nchild: u32,
-    first: u32,
-    last: u32, // so that appending a child is O(1) instead of a walk
-    next: u32,
     koff: u64,
-    soff: u64,
-    num: f64,
-    inum: i64,
+    next: u32,
+    len: u32, // octets of a string, children of a container
+    val: u64,
 }
 
 struct Json {
@@ -223,9 +221,8 @@ struct Json {
 // an array, the distance between them is the stride -- which is the truth
 // anyway, alignment included.
 fn empty_node() -> Node {
-    return Node { kind: 0 as u8, is_int: false, klen: 0 as u32,
-        slen: 0 as u32, nchild: 0 as u32, first: JSON_NONE, last: JSON_NONE,
-        next: JSON_NONE, koff: 0, soff: 0, num: 0.0, inum: 0 }
+    return Node { kind: 0 as u8, is_int: false, klen: 0 as u32, koff: 0, next: JSON_NONE, len: 0 as u32,
+        val: JSON_NONE as u64 }
 }
 
 fn node_size() -> usize {
@@ -257,6 +254,37 @@ fn json_free(d: *mut Json) {
         (*d).blob_cap = 0
         (*d).blob_len = 0
         (*d).root = JSON_NONE
+    }
+}
+
+// The number of a node, stored as the bits of `val`.
+#[inline]
+fn node_f64(nd: *mut Node) -> f64 {
+    unsafe {
+        return *(((&(*nd).val) as u64) as *mut f64)
+    }
+}
+
+#[inline]
+fn node_i64(nd: *mut Node) -> i64 {
+    unsafe {
+        return *(((&(*nd).val) as u64) as *mut i64)
+    }
+}
+
+#[inline]
+fn set_f64(nd: *mut Node, v: f64) {
+    unsafe {
+        (*nd).is_int = false
+        *(((&(*nd).val) as u64) as *mut f64) = v
+    }
+}
+
+#[inline]
+fn set_i64(nd: *mut Node, v: i64) {
+    unsafe {
+        (*nd).is_int = true
+        *(((&(*nd).val) as u64) as *mut i64) = v
     }
 }
 
@@ -299,12 +327,8 @@ fn node_init(d: *mut Json, i: usize, kind: u8) {
         let p: u64 = (*d).nodes +% (i as u64) *% (*d).nsize as u64
         *(p as *mut u64) = kind as u64
         *((p +% 8) as *mut u64) = 0
-        *((p +% 16) as *mut u64) = ALL_ONES
-        *((p +% 24) as *mut u64) = 0xFFFFFFFF as u64
-        *((p +% 32) as *mut u64) = 0
-        *((p +% 40) as *mut u64) = 0
-        *((p +% 48) as *mut u64) = 0
-        *((p +% 56) as *mut u64) = 0
+        *((p +% 16) as *mut u64) = 0xFFFFFFFF as u64 // next = none, len = 0
+        *((p +% 24) as *mut u64) = 0xFFFFFFFF as u64 // val = no child
         (*d).count = i + 1
     }
 }
@@ -937,9 +961,7 @@ fn parse_number_fast(d: *mut Json, into: u32) -> bool {
             if !num.f64_from_decimal(w, q10, neg, &f) {
                 return false
             }
-            (*nd).is_int = false
-            (*nd).inum = 0
-            (*nd).num = f
+            set_f64(nd, f)
         } else {
             if sig > 18 {
                 return false
@@ -948,9 +970,7 @@ fn parse_number_fast(d: *mut Json, into: u32) -> bool {
             if neg {
                 v = 0 - v
             }
-            (*nd).is_int = true
-            (*nd).inum = v
-            (*nd).num = v as f64
+            set_i64(nd, v)
         }
         (*d).at = at
         return true
@@ -1035,9 +1055,7 @@ fn parse_number(d: *mut Json, into: u32) -> bool {
             // it did.
             let r: num.ParsedI64 = num.parse_i64(text)
             if r.ok {
-                (*nd).is_int = true
-                (*nd).inum = r.value
-                (*nd).num = r.value as f64
+                set_i64(nd, r.value)
                 return true
             }
         }
@@ -1046,9 +1064,7 @@ fn parse_number(d: *mut Json, into: u32) -> bool {
             fail(d, E_NUMBER)
             return false
         }
-        (*nd).is_int = false
-        (*nd).num = f.value
-        (*nd).inum = 0
+        set_f64(nd, f.value)
         return true
     }
 }
@@ -1105,8 +1121,8 @@ fn parse_string_value(d: *mut Json) -> u32 {
             return JSON_NONE
         }
         let nd: *mut Node = node_at(d, out)
-        (*nd).soff = soff
-        (*nd).slen = slen
+        (*nd).val = soff
+        (*nd).len = slen
         return out
     }
 }
@@ -1147,7 +1163,7 @@ fn parse_object(d: *mut Json, out: u32) -> bool {
             (*vn).koff = koff
             (*vn).klen = klen
             if prev == JSON_NONE {
-                (*node_at(d, out)).first = v
+                (*node_at(d, out)).val = v as u64
             } else {
                 (*node_at(d, prev)).next = v
             }
@@ -1166,8 +1182,7 @@ fn parse_object(d: *mut Json, out: u32) -> bool {
             }
         }
         let p: *mut Node = node_at(d, out)
-        (*p).last = prev
-        (*p).nchild = count
+        (*p).len = count
         return true
     }
 }
@@ -1188,7 +1203,7 @@ fn parse_array(d: *mut Json, out: u32) -> bool {
                 return false
             }
             if prev == JSON_NONE {
-                (*node_at(d, out)).first = v
+                (*node_at(d, out)).val = v as u64
             } else {
                 (*node_at(d, prev)).next = v
             }
@@ -1207,8 +1222,7 @@ fn parse_array(d: *mut Json, out: u32) -> bool {
             }
         }
         let p: *mut Node = node_at(d, out)
-        (*p).last = prev
-        (*p).nchild = count
+        (*p).len = count
         return true
     }
 }
@@ -1366,7 +1380,11 @@ fn json_count(d: *mut Json, i: u32) -> usize {
         if i >= (*d).count as u32 {
             return 0
         }
-        return (*(((*d).nodes +% (i as u64) *% (*d).nsize as u64) as *mut Node)).nchild as usize
+        let nd: *mut Node = node_at(d, i)
+        if (*nd).kind < JSON_ARRAY {
+            return 0
+        }
+        return (*nd).len as usize
     }
 }
 
@@ -1375,7 +1393,11 @@ fn json_child(d: *mut Json, i: u32) -> u32 {
         if i >= (*d).count as u32 {
             return JSON_NONE
         }
-        return (*(((*d).nodes +% (i as u64) *% (*d).nsize as u64) as *mut Node)).first
+        let nd: *mut Node = node_at(d, i)
+        if (*nd).kind < JSON_ARRAY {
+            return JSON_NONE
+        }
+        return (*nd).val as u32
     }
 }
 
@@ -1421,7 +1443,11 @@ fn json_get(d: *mut Json, obj: u32, key: u64, klen: usize) -> u32 {
         let base: u64 = (*d).nodes
         let nsz: u64 = (*d).nsize as u64
         let blob: u64 = (*d).blob
-        var c: u32 = (*((base +% (obj as u64) *% nsz) as *mut Node)).first
+        let top: *mut Node = (base +% (obj as u64) *% nsz) as *mut Node
+        if (*top).kind < JSON_ARRAY {
+            return JSON_NONE
+        }
+        var c: u32 = (*top).val as u32
         while c != JSON_NONE {
             let nd: *mut Node = (base +% (c as u64) *% nsz) as *mut Node
             if (*nd).klen as usize == klen
@@ -1457,7 +1483,7 @@ fn json_string(d: *mut Json, i: u32) -> str.Span {
         if (*nd).kind != JSON_STRING {
             return str.span_empty()
         }
-        return str.span(((*d).blob + (*nd).soff) as *mut u8, (*nd).slen as usize)
+        return str.span(((*d).blob + (*nd).val) as *mut u8, (*nd).len as usize)
     }
 }
 
@@ -1466,7 +1492,14 @@ fn json_number(d: *mut Json, i: u32) -> f64 {
         if i >= (*d).count as u32 {
             return 0.0
         }
-        return (*node_at(d, i)).num
+        let nd: *mut Node = node_at(d, i)
+        if (*nd).kind != JSON_NUMBER {
+            return 0.0
+        }
+        if (*nd).is_int {
+            return node_i64(nd) as f64
+        }
+        return node_f64(nd)
     }
 }
 
@@ -1476,10 +1509,13 @@ fn json_int(d: *mut Json, i: u32) -> i64 {
             return 0
         }
         let nd: *mut Node = node_at(d, i)
-        if (*nd).is_int {
-            return (*nd).inum
+        if (*nd).kind != JSON_NUMBER {
+            return 0
         }
-        return (*nd).num as i64
+        if (*nd).is_int {
+            return node_i64(nd)
+        }
+        return node_f64(nd) as i64
     }
 }
 
@@ -1614,14 +1650,15 @@ fn write_number(out: *mut rt.Buf, d: *mut Json, i: u32, sc: *mut num.Bytes) {
     unsafe {
         let nd: *mut Node = node_at(d, i)
         if (*nd).is_int {
-            rt.buf_push_dec_i64(out, (*nd).inum)
+            rt.buf_push_dec_i64(out, node_i64(nd))
             return
         }
         // Not finite: JSON has no Infinity and no NaN (RFC 8259 6). `null` is
         // the only thing that can be written that every parser reads back.
         // `python3 -m json.tool` writes `Infinity` here, which is not JSON --
         // that difference is in the report.
-        if num.f64_is_nan((*nd).num) || num.f64_is_infinite((*nd).num) {
+        let x: f64 = node_f64(nd)
+        if num.f64_is_nan(x) || num.f64_is_infinite(x) {
             var nl: [u8; 5] = "null\0"
             rt.buf_push_bytes(out, (&nl[0]) as u64, 4)
             return
@@ -1632,7 +1669,7 @@ fn write_number(out: *mut rt.Buf, d: *mut Json, i: u32, sc: *mut num.Bytes) {
         // from 0.1 s into 1.4 s -- measured, which is why it is a parameter.
         var b: num.Bytes = *sc
         num.bytes_clear(&b)
-        if num.write_f64(&b, (*nd).num) {
+        if num.write_f64(&b, x) {
             let at: usize = (*out).len
             rt.buf_push_bytes(out, rt.addr_of(b.ptr), b.len)
             // A FLOAT STAYS A FLOAT. `20e1` is 200.0, and the shortest text for
@@ -2140,10 +2177,10 @@ fn write_number_opts(out: *mut rt.Buf, d: *mut Json, i: u32, sc: *mut num.Bytes,
     unsafe {
         let nd: *mut Node = node_at(d, i)
         if (*nd).is_int {
-            rt.buf_push_dec_i64(out, (*nd).inum)
+            rt.buf_push_dec_i64(out, node_i64(nd))
             return
         }
-        let x: f64 = (*nd).num
+        let x: f64 = node_f64(nd)
         if num.f64_is_nan(x) {
             var t: [u8; 4] = "NaN\0"
             var nl: [u8; 5] = "null\0"

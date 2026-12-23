@@ -9,7 +9,7 @@
 - Digits: `non_digit_mask` finds the first non-digit byte of an 8 byte word, `partial_digits_value` converts the 1-7 leading digits in one word step (shift in ASCII zeros, `eight_digits_value`), so a number needs about 3 word steps instead of one loop round per digit.
 - Strings: `parse_string_raw` scans one word at a time (SWAR) and, when the string ends in `"` without an escape, copies and returns; anything else goes to `parse_string_slow` (escapes, controls, unterminated).
 - Positions: line and column are no longer tracked while parsing. `fail` counts the newlines in front of the cursor, once, when an error is recorded (same numbers as before, checked on 60983 documents).
-- Nodes: `node_init` writes the 64 byte node with eight 64 bit stores (layout: `kind`/`is_int`/`klen`, `slen`/`nchild`, `first`/`last`, `next`, `koff`, `soff`, `num`, `inum`); `node_new` is inlined, the grow path is out of line.
+- Nodes: 32 bytes (`kind`/`is_int`/`klen`, `koff`, `next`/`len`, `val`; `val` is the first child, the string offset or the number, by kind), written by `node_init` with four 64 bit stores; `node_new` is inlined, the grow path is out of line. Peak memory added by parsing (RSS, 23.12.2026, before with 64 byte nodes): mixed 17.8 MB 74 -> 34 MB, ints 8 MB 83 -> 38 MB, floats 8 MB 36 -> 16 MB.
 - Tables: `python3 tools/num/gen_pow_tables.py` rewrites both table files (`--check` verifies them). Then `python3 tools/strlib/expand.py --all`.
 
 ## Measuring
