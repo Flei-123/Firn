@@ -75,6 +75,7 @@ use crate::parser::Parser;
 use crate::fx::HashMap;
 
 use crate::sema::{Checker, FnSig, TypeInfo};
+use crate::sema_generic::TyParam;
 use crate::types::{Type, TypeCtx};
 
 /// Prefix of the method call not yet resolved in the AST.
@@ -98,11 +99,36 @@ thread_local! {
     /// r705: while `Some`, `hook_call` records `(receiver ExprId, resolved
     /// function)` for every method call it resolves (see `dargs::apply_late`).
     static RES_LOG: std::cell::RefCell<Option<Vec<(ExprId, String)>>> = std::cell::RefCell::new(None);
+    /// r1734: the function being checked and every (user, used function) so far, for lazy_methods.rs
+    static USES: std::cell::RefCell<(String, Vec<(String, String)>)> = Default::default();
+}
+
+/// The type check of function `name` starts.
+pub(crate) fn log_enter(name: &str) {
+    USES.with(|u| u.borrow_mut().0 = name.to_string());
+}
+
+/// The function being checked uses `full` (call, method call or function value).
+pub(crate) fn log_use(full: &str) {
+    if RES_LOG.with(|l| l.borrow().is_none()) {
+        return;
+    }
+    USES.with(|u| {
+        let (user, uses) = &mut *u.borrow_mut();
+        uses.push((user.clone(), full.to_string()));
+    });
+}
+
+/// Stops recording and hands out the uses.
+pub(crate) fn log_take_uses() -> Vec<(String, String)> {
+    RES_LOG.with(|l| *l.borrow_mut() = None);
+    USES.with(|u| std::mem::take(&mut u.borrow_mut().1))
 }
 
 /// Starts recording the method resolutions of the next type check.
 pub(crate) fn log_begin() {
     RES_LOG.with(|l| *l.borrow_mut() = Some(Vec::new()));
+    USES.with(|u| *u.borrow_mut() = Default::default());
 }
 
 /// Stops recording and hands out what was recorded.
@@ -111,6 +137,7 @@ pub(crate) fn log_take() -> Vec<(ExprId, String)> {
 }
 
 fn log_note(id: ExprId, full: &str) {
+    log_use(full);
     RES_LOG.with(|l| {
         if let Some(v) = l.borrow_mut().as_mut() {
             v.push((id, full.to_string()));
@@ -264,7 +291,10 @@ fn impl_decl(p: &mut Parser, prog: &mut Program, is_for: bool) {
         // message is followed by a cascade of consequential errors, and the
         // first one — the only one that explains anything — drowns in it.
         match method(p, &ty, &ty, tsp, is_for) {
-            Some(decl) => {
+            Some((decl, own)) if !own.is_empty() => {
+                crate::generic_method::register(p, &ty, Vec::new(), own, decl)
+            }
+            Some((decl, _)) => {
                 defined.insert(decl.name.clone());
                 prog.funcs.push(decl)
             }
@@ -287,7 +317,8 @@ fn impl_decl(p: &mut Parser, prog: &mut Program, is_for: bool) {
     let _ = start;
 }
 
-/// One method: `fn name(<receiver>[, param…]) [-> T] { … }`.
+/// One method: `fn name[U](<receiver>[, param…]) [-> T] { … }` and its own type
+/// parameters (empty for an ordinary method).
 /// `None` = aborted, the surrounding `impl` block is discarded.
 pub(crate) fn method(
     p: &mut Parser,
@@ -295,7 +326,7 @@ pub(crate) fn method(
     self_ty: &str,
     tsp: Span,
     is_for: bool,
-) -> Option<FnDecl> {
+) -> Option<(FnDecl, Vec<TyParam>)> {
     let is_unsafe = p.at_unsafe_fn();
     if is_unsafe {
         p.bump();
@@ -309,12 +340,32 @@ pub(crate) fn method(
             return None;
         }
     };
-    if p.at(&TokKind::LBracket) {
+    if !p.at(&TokKind::LBracket) {
+        return method_rest(p, ty, self_ty, tsp, is_for, name, start, is_unsafe).map(|d| (d, Vec::new()));
+    }
+    if is_for {
         p.error_here("a method cannot be generic in this stage");
         p.recovering = false;
         p.sync_item();
         return None;
     }
+    let own = p.generic_params()?;
+    crate::sema_generic::enter_template();
+    let decl = method_rest(p, ty, self_ty, tsp, is_for, name, start, is_unsafe);
+    crate::sema_generic::leave_template();
+    decl.map(|d| (d, own))
+}
+
+fn method_rest(
+    p: &mut Parser,
+    ty: &str,
+    self_ty: &str,
+    tsp: Span,
+    is_for: bool,
+    name: String,
+    start: Span,
+    is_unsafe: bool,
+) -> Option<FnDecl> {
     if !p.expect(TokKind::LParen, "after the method name") {
         p.recovering = false;
         p.sync_item();
@@ -393,7 +444,12 @@ pub(crate) fn method(
 }
 
 fn starts_receiver(p: &Parser) -> bool {
-    let at = |i: usize| p.toks.get(p.pos + i).map(|t| &t.kind);
+    receiver_at(&p.toks, p.pos)
+}
+
+/// Do the tokens from `pos` on spell a method receiver (`self`, `*self`, `inout self`, ..)?
+pub(crate) fn receiver_at(toks: &[crate::lexer::Token], pos: usize) -> bool {
+    let at = |i: usize| toks.get(pos + i).map(|t| &t.kind);
     let is_self = |k: Option<&TokKind>| matches!(k, Some(TokKind::Ident(n)) if n == "self");
     match at(0) {
         Some(TokKind::Ident(n)) if n == "self" => true,
@@ -960,6 +1016,9 @@ pub(crate) fn hook_call(
                     }
                 }
                 return Some(ret);
+            }
+            if crate::generic_method::is_call(name) {
+                log_note(recv.id, &full);
             }
             for a in &args[1..] {
                 ck.type_out_expr(a);

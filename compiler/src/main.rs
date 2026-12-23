@@ -151,7 +151,9 @@ mod escape;
 mod foreach;
 mod collsugar;
 mod dargs;
+mod generic_method;
 mod lambda;
+mod lazy_methods;
 mod fmtstr;
 mod csalias;
 mod csalias_receiver;
@@ -1370,7 +1372,7 @@ fn run(opts: &Options) -> i32 {
     if dg.has_errors() {
         return report(&dg);
     }
-    let info = match sema::check(&prog, &mut dg) {
+    let info = match lazy_methods::check(&mut prog, &mut dg) {
         Some(i) => i,
         None => {
             if !dg.has_errors() {

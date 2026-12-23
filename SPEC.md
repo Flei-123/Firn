@@ -2818,7 +2818,7 @@ created (one word per name; aggregates are refused), the record lives on the GC 
 allocates nothing. The result type of `|x: T| e` is the type of `e` when every parameter is typed and no `fn(..)` type
 is expected. The GC runtime is pulled in by every `|..|` literal (and `fn(..) {..}` after `=`, `return`, `(`, `,`); with
 `profile kernel`, `--no-gc` or inside `#[no_gc]` a capturing closure is an error. `std.vecmethods` adds `map`,
-`filter`, `each`, `for_each`, `any`, `all`, `count`, `find`, `sum`, `sort_by` to `Vec[T]` (callbacks take the element by
+`fold`, `filter`, `each`, `for_each`, `any`, `all`, `count`, `find`, `sum`, `sort_by` to `Vec[T]` (callbacks take the element by
 value; see `docs/CLOSURES.md`). Both compilers: closures with captures and the result inference; the receiver-typed
 method lambdas and `std.vecmethods` are firnc0 only for now.
 
@@ -2880,3 +2880,18 @@ quietly fallen off the table. The state of the implementation is in
 *This document is the truth about the goal. The code is the truth about the
 state. Where the two diverge, the code wins -- and the document gets corrected,
 not the code glossed over.*
+#### 14.1.genmethod -- methods with their own type parameters (r1746)
+
+`fn name[U, ..](<receiver>, ..)` inside an `impl` block declares a method template. The type arguments are never written at the
+call; they follow from the receiver, the typed arguments, the expected result type and the result of a lambda argument:
+
+```
+let f = v.map(|x| x as f64)                     // Vec[i32] -> Vec[f64]
+let sum = v.fold(0.0, |a, x| a + x as f64)
+```
+
+Interfaces and `impl Iface for T` have no generic methods. An instance of a generic method or function that no called code
+reaches need not type-check (`Option[Vec[i32]]` is a valid type although some method could not copy its payload).
+Moving the only owning field out of a local without a `drop` (`return o.val`) ends the local; `unwrap`, `unwrap_or` and `or` of
+an `Option` with a move-only payload end their receiver the same way.
+

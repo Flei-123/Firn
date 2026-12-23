@@ -225,7 +225,7 @@ impl TypeCtx {
     }
 
     /// Name of the gc class behind a type, if it is one.
-    fn gc_class_name(&self, t: &Type) -> Option<&str> {
+    pub(crate) fn gc_class_name(&self, t: &Type) -> Option<&str> {
         match t {
             Type::Struct(i) => self
                 .structs

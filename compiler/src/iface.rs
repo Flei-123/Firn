@@ -573,7 +573,7 @@ fn interface_decl(p: &mut Parser) {
                 if p.at(&TokKind::LBrace) {
                     p.pos = head_pos;
                     match crate::impls::method(p, &name, SELF_TYPE, m.span, false) {
-                        Some(decl) => m.default = Some(decl),
+                        Some((decl, _)) => m.default = Some(decl),
                         None => {
                             p.recovering = false;
                             p.sync_item();

@@ -120,6 +120,8 @@ struct Registry {
     /// only under the qualified name.
     kept: crate::fx::HashSet<String>,
     methods: HashMap<String, Vec<String>>,
+    /// method name -> keys of the methods with their OWN type parameters
+    generic_methods: HashMap<String, Vec<String>>,
     where_clauses: Vec<(String, Bound, Span)>,
     insts: HashMap<String, Instantiation>,
     order: Vec<String>,
@@ -266,6 +268,24 @@ pub(crate) fn add_method_template(base: &str, method: &str, key: String, tpl: Fn
             .push(method.to_string());
         true
     })
+}
+
+/// Stores a method with its own type parameters (`Vec__map` = `[T, U]`). Unlike
+/// `add_method_template` it is not expanded with the struct instance: the call decides.
+pub(crate) fn add_generic_method(method: &str, key: String, tpl: FnTemplate) -> bool {
+    REG.with(|r| {
+        let mut reg = r.borrow_mut();
+        if reg.fns.contains_key(&key) {
+            return false;
+        }
+        reg.fns.insert(key.clone(), tpl);
+        reg.generic_methods.entry(method.to_string()).or_default().push(key);
+        true
+    })
+}
+
+pub(crate) fn generic_method_keys(method: &str) -> Vec<String> {
+    REG.with(|r| r.borrow().generic_methods.get(method).cloned().unwrap_or_default())
 }
 
 pub(crate) fn method_templates(base: &str) -> Vec<(String, FnTemplate)> {
@@ -760,6 +780,24 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Index of the token behind the bracket group that opens at `open`.
+fn after_brackets(toks: &[Token], open: usize) -> usize {
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate().skip(open) {
+        match t.kind {
+            TokKind::LBracket => depth += 1,
+            TokKind::RBracket => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    toks.len()
+}
+
 /// Advance search through the token stream: which names are generic
 /// templates? That makes use BEFORE the declaration work too.
 pub(crate) fn hook_prescan(toks: &[Token]) {
@@ -780,7 +818,10 @@ pub(crate) fn hook_prescan(toks: &[Token]) {
             continue;
         }
         if is_fn {
-            fns.push(name);
+            // `fn map[U](*self, ..)` is a method: its name is no free generic function
+            if !crate::impls::receiver_at(toks, after_brackets(toks, i + 2) + 1) {
+                fns.push(name);
+            }
         } else {
             sts.push(name);
         }
@@ -922,7 +963,7 @@ pub(crate) fn hook_generic_call(p: &mut Parser, base: &Expr) -> Option<Expr> {
 
 /// r742 -- unify a template type (mentions the type parameters) with a concrete
 /// type. `false` = the shapes differ (the type checker reports that later).
-fn unify_ty(t: &TypeExpr, c: &TypeExpr, tps: &[TyParam], map: &mut HashMap<String, TypeExpr>) -> bool {
+pub(crate) fn unify_ty(t: &TypeExpr, c: &TypeExpr, tps: &[TyParam], map: &mut HashMap<String, TypeExpr>) -> bool {
     match (t, c) {
         (TypeExpr::Named(n, _), _) if tps.iter().any(|p| &p.name == n) => match map.get(n) {
             Some(old) => type_tag(old) == type_tag(c),
@@ -1034,7 +1075,7 @@ pub(crate) fn collect_args(tps: &[TyParam], map: &HashMap<String, TypeExpr>) -> 
     tps.iter().map(|p| map.get(&p.name).cloned()).collect()
 }
 
-fn unify_into(tps: &[TyParam], decl: &TypeExpr, t: &TypeExpr, map: &mut HashMap<String, TypeExpr>) {
+pub(crate) fn unify_into(tps: &[TyParam], decl: &TypeExpr, t: &TypeExpr, map: &mut HashMap<String, TypeExpr>) {
     let mut trial = map.clone();
     if unify_ty(decl, t, tps, &mut trial) {
         *map = trial;

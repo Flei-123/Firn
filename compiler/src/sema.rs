@@ -776,6 +776,7 @@ impl<'a> Checker<'a> {
             Some(s) => s.clone(),
             None => return, // label declared twice, reported already
         };
+        crate::impls::log_enter(&f.name);
         self.ret = sig.ret.clone();
         self.scopes.clear();
         self.scopes.push(HashMap::default());
@@ -2442,6 +2443,7 @@ constants declared before it, and '+ - * /'"
                     // ROUND 58 (fnval.rs): a named function AS A VALUE. The
                     // value is the address of its function record; the type
                     // is read straight off the signature.
+                    crate::impls::log_use(name);
                     Type::Fn { params: sig.params, ret: Box::new(sig.ret) }
                 } else {
                     let hint = self.value_hint(name);
@@ -3227,6 +3229,7 @@ constants declared before it, and '+ - * /'"
                 return *ret;
             }
         }
+        crate::impls::log_use(name);
         let sig = match self.fns.get(name) {
             Some(s) => s.clone(),
             None => {

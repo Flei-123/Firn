@@ -4,6 +4,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const MOVE_ONLY_PREFIXES: &[&str] = &["Vec__"];
 const MOVE_ONLY_NAMES: &[&str] = &["rt__Buf"];
 
+/// `vec.bits_take[T](p)` reads a value bitwise out of `*p`; its caller vouches that nobody
+/// uses that memory as a value again. The only function that may move out of a pointer.
+const BITS_TAKE: &str = "bits_take__";
+/// Methods of `Option[T]` that hand the payload out although they take `*self`.
+const PAYLOAD_TAKERS: (&str, &[&str]) = ("Option__", &["unwrap", "unwrap_or", "or"]);
+
+pub(crate) fn takes_bits(function: &str) -> bool {
+    function.starts_with(BITS_TAKE)
+}
+
+pub(crate) fn takes_payload(function: &str) -> bool {
+    let (owner, methods) = PAYLOAD_TAKERS;
+    function.starts_with(owner) && function.rsplit_once("__").is_some_and(|(_, m)| methods.contains(&m))
+}
+
 pub(crate) const ALLOWED: &str = "off, vec";
 
 static VEC_MOVES: AtomicBool = AtomicBool::new(true);

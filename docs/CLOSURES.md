@@ -156,9 +156,20 @@ fn make_adder(n: i32) -> fn(i32) -> i32 { return |x: i32| x + n }
 
 ## Collection methods on Vec (c1)
 `lib/std/vecmethods.fi`, loaded without import by a call that passes a lambda (`.map(|`, `.filter(|`, ...) or `.sum(`:
-`v.map(f)` (same element type), `v.filter(p)`, `v.each(f)` / `v.for_each(f)`, `v.any(p)`, `v.all(p)`, `v.count(p)`, `v.find(p)` -> `Option[T]`,
+`v.map(f)` (to any element type), `v.fold(init, f)`, `v.filter(p)`, `v.each(f)` / `v.for_each(f)`, `v.any(p)`, `v.all(p)`, `v.count(p)`, `v.find(p)` -> `Option[T]`,
 `v.sum()`, `v.sort_by(less)` (`less` takes element pointers like `vec_sort_by`). Callbacks take the element BY VALUE: `v.any(|x| x > k)`.
-The impl is bounded by `T: Elem` (integers, floats, `bool`, `str`; a plain struct opts in with `impl Elem for Row { fn is_elem(*self) -> bool { return true } }`;
-types that own a `Vec` are move-only and cannot be read out of the vector). The lambda parameter types come from the receiver's `Vec[T]` instance
+Any element type works; with a move-only element (`Vec[Vec[i32]]`) only the methods that are called have to fit (a by-value callback does not).
+`impl Elem for Row` of older sources still compiles and means nothing any more. The lambda parameter types come from the receiver's `Vec[T]` instance
 (`lambda.rs::receiver_sig`). C# names: `Select`, `Where`, `ForEach`, `Any`, `All`, `Sum`, `FirstOrDefault` (= `find`), `OrderBy` (= `sort_by`, a comparator, not a key selector) (tools/csalias/table.txt); `Count` stays `len` and `First` stays `first`, so write `v.count(p)` for the predicate form.
-`map` to ANOTHER element type is the comprehension `[f(x) for x in v]` (methods cannot be generic yet).
+
+## Generic methods (r1746, 23.12.2026)
+A method may have its own type parameters: `fn map[U](*self, f: fn(T) -> U) -> Vec[U]`, in `impl Vec[T]` as well as in `impl Point`.
+* `v.map(|x| x as f64)` on a `Vec[i32]` is a `Vec[f64]`; `v.fold(0.0, |a, x| a + x as f64)`; C# name `Aggregate` = `fold`.
+* The template is stored as `Vec__map` with `[T, U]`; each call names its own instance `Vec__i32__map__f64` (`compiler/src/generic_method.rs`).
+* Evidence for the open parameters, in this order: receiver, typed arguments, expected result type, body of the lambda, literal defaults. A literal
+  result takes the type of a lambda parameter of the same kind (`v.map(|x| 0)` on a `Vec[i64]` stays `Vec[i64]`).
+* A body the syntax does not explain (`match`, values captured from outside) is asked of the type checker once: a scratch run of `sema::check`
+  records the type of the result expression (`fnval::log_results_begin`). Programs without such a call never pay for it.
+* A bare generic call uses the same solver: `apply(4, |x| x as f64)` for `fn apply[T, U](x: T, f: fn(T) -> U) -> U`.
+* Not supported: type arguments at the call (`v.map[f64](..)`; write `|x| -> f64 ..`), generic methods in `impl Iface for T` and in interfaces.
+* firnc0 only so far (r1741).

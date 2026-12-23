@@ -356,6 +356,32 @@ pub fn needed_method_modules<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<
     modules
 }
 
+/// Does the argument list that starts at `args` (behind its `(`) hold a lambda `|x| ..`?
+fn has_lambda_arg(args: &[u8]) -> bool {
+    let mut depth = 0usize;
+    let mut at_start = true;
+    let mut in_text = false;
+    let mut i = 0;
+    while i < args.len() {
+        let c = args[i];
+        match c {
+            b'\\' if in_text => i += 1,
+            b'"' => in_text = !in_text,
+            _ if in_text => {}
+            b'|' if at_start => return true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth == 0 => return false,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        if !c.is_ascii_whitespace() {
+            at_start = depth == 0 && c == b',' && !in_text;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn mark_method_calls(b: &[u8], wanted: &mut [bool]) {
     let aliases = crate::import_alias::import_aliases(b);
     let mut i = 0;
@@ -371,7 +397,7 @@ fn mark_method_calls(b: &[u8], wanted: &mut [bool]) {
         }
         if end > start && b.get(end) == Some(&b'(') && !crate::import_alias::receiver_is_import(b, i, &aliases) {
             let name = &b[start..end];
-            let lambda_arg = b[end + 1..].iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'|');
+            let lambda_arg = has_lambda_arg(&b[end + 1..]);
             for (k, (module, names)) in METHOD_MODULES.iter().enumerate() {
                 let needs_lambda = *module == VEC_METHODS_MODULE && name != b"sum";
                 if names.iter().any(|n| n.as_bytes() == name) && (lambda_arg || !needs_lambda) {

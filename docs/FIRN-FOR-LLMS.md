@@ -328,7 +328,7 @@ fn main() {
 
 ### 5.1 Closure methods on `Vec[T]`
 
-`map`, `filter`, `each`, `for_each`, `any`, `all`, `count`, `find`, `sum` and `sort_by` need no import. The callback gets the element BY VALUE (`sort_by` gets two element pointers). `T` is a number, `bool` or `str`.
+`map`, `filter`, `fold`, `each`, `for_each`, `any`, `all`, `count`, `find`, `sum` and `sort_by` need no import. The callback gets the element BY VALUE (`sort_by` gets two element pointers), so `T` must be copyable (number, `bool`, `str`, plain struct).
 
 ```firn
 fn main() {
@@ -341,6 +341,8 @@ fn main() {
     let w = v.map(|x| x * k)
     let big = v.filter(|x| x > k)
     let hit = v.find(|x| x > 2)
+    let half = v.map(|x| x as f64 / 2.0)
+    println(f"{half[0]} {v.fold(0, |a, x| a + x)}")
     println(f"{w.len()} {w.sum()} {big.len()} {hit.val}")
     println(f"{v.any(|x| x == 4)} {v.all(|x| x > 1)} {v.count(|x| x % 2 == 0)}")
     v.sort_by(|a, b| *a > *b)
@@ -349,6 +351,7 @@ fn main() {
 ```
 
 ```output
+0.5 10
 4 30 1 3
 true false 2
 item 4
@@ -357,9 +360,10 @@ item 2
 item 1
 ```
 
-- `map` keeps the element type (`Vec[i32]` to `Vec[i32]`). For another type use the comprehension `[f(x) for x in v]` or a `for` loop.
+- `map` may change the element type: the result of the lambda decides (`v.map(|x| x as f64)` is a `Vec[f64]`). `fold(init, |acc, x| ..)` returns the accumulator.
+- Own generic methods: `fn map2[U](*self, f: fn(T) -> U) -> U` in any `impl` block (not in interfaces). The type arguments are inferred, never written at the call.
 - `find` returns an `Option[T]` struct: check `.has` before reading `.val`.
-- `v.Select(f)`, `v.Where(f)`, `v.FirstOrDefault(f)` (= `find`), `v.OrderBy(less)` (= `sort_by`), `v.Any(f)`, `v.All(f)`, `v.ForEach(f)`, `v.Sum()` are the C# spellings of the same methods. `Count` and `First` keep their old meaning (`len`, `first`): write `v.count(f)`.
+- `v.Select(f)`, `v.Where(f)`, `v.FirstOrDefault(f)` (= `find`), `v.OrderBy(less)` (= `sort_by`), `v.Aggregate(init, f)` (= `fold`), `v.Any(f)`, `v.All(f)`, `v.ForEach(f)`, `v.Sum()` are the C# spellings of the same methods. `Count` and `First` keep their old meaning (`len`, `first`): write `v.count(f)`.
 
 ## 6. Structs, enums, interfaces, generics
 
@@ -804,7 +808,7 @@ Type spellings before `.parse`: `int long uint ulong float double i32 i64 u32 u6
 
 ### 9.3 Option and `?` and `??`
 
-`Option[T]` has fields `has: bool` and `val: T`. Build with `opt_some[T](v)` and `opt_none[T]()`; the short forms `Some(v)` / `opt_some(v)` and `None` / `opt_none()` infer `T` from the arguments or the expected type (`let o: Option[i32] = None`, `return None`, a typed parameter), `let o = None` is an error. Methods: `o.is_some()`, `o.is_none()`, `o.unwrap()` (exit 101 when empty), `o.unwrap_or(d)`, `o.or(b)`. `?` propagates an empty Option out of a function that returns `Option[U]`. `a ?? b` supplies a default.
+`Option[T]` has fields `has: bool` and `val: T`. Build with `opt_some[T](v)` and `opt_none[T]()`; the short forms `Some(v)` / `opt_some(v)` and `None` / `opt_none()` infer `T` from the arguments or the expected type (`let o: Option[i32] = None`, `return None`, a typed parameter), `let o = None` is an error. Methods: `o.is_some()`, `o.is_none()`, `o.unwrap()` (exit 101 when empty), `o.unwrap_or(d)`, `o.or(b)`; with a move-only payload (`Option[Vec[i32]]`) these three move the payload out and `o` is gone. `?` propagates an empty Option out of a function that returns `Option[U]`. `a ?? b` supplies a default.
 
 ```firn
 struct User { age: i32, nick: Option[str] }

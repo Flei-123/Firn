@@ -27,6 +27,7 @@ use crate::diag::{Diags, Span};
 use crate::lexer::TokKind;
 use crate::parser::Parser;
 use crate::fx::{HashMap, HashSet};
+use crate::generic_method::{self, Probe};
 
 const INFER: &str = "__infer";
 const RET_EXPR: &str = "__lam_expr";
@@ -40,9 +41,24 @@ fn is_marker_ret(t: &Option<TypeExpr>) -> Option<&'static str> {
     }
 }
 
+/// Is this the type of an untyped lambda parameter?
+pub(crate) fn is_infer(t: &TypeExpr) -> bool {
+    matches!(t, TypeExpr::Named(n, _) if n == INFER)
+}
+
 fn has_marker(d: &LambdaDecl) -> bool {
-    is_marker_ret(&d.ret).is_some()
-        || d.params.iter().any(|p| matches!(&p.ty, TypeExpr::Named(n, _) if n == INFER))
+    is_marker_ret(&d.ret).is_some() || d.params.iter().any(|p| is_infer(&p.ty))
+}
+
+/// The expression whose type is the result of an unfinished lambda.
+pub(crate) fn result_expr(d: &LambdaDecl) -> Option<&Expr> {
+    match is_marker_ret(&d.ret)? {
+        RET_EXPR => match d.body.stmts.last() {
+            Some(Stmt::Expr(e)) => Some(e),
+            _ => None,
+        },
+        _ => first_return_value(&d.body),
+    }
 }
 
 // ------------------------------------------------------------------ parser
@@ -134,8 +150,8 @@ pub(crate) fn hook_primary(p: &mut Parser) -> Option<Expr> {
 
 // -------------------------------------------------------------------- pass
 
-struct Cx<'a> {
-    sigs: &'a HashMap<String, Vec<TypeExpr>>,
+pub(crate) struct Cx<'a> {
+    pub(crate) sigs: &'a HashMap<String, Vec<TypeExpr>>,
     msigs: &'a HashMap<String, Vec<Vec<TypeExpr>>>,
     fields: &'a HashMap<String, HashMap<String, TypeExpr>>,
     /// result type per function name (for `let x = f()`)
@@ -151,9 +167,13 @@ struct Cx<'a> {
     scopes: Vec<HashMap<String, Option<TypeExpr>>>,
     ret: Option<TypeExpr>,
     /// r742b: result types of instances inferred in this round (`apply_g(id, 4)`)
-    inst_rets: HashMap<String, TypeExpr>,
+    pub(crate) inst_rets: HashMap<String, TypeExpr>,
     /// r742: an instance was recorded while inferring `apply(id, 4)` -> expand again
-    pending: bool,
+    pub(crate) pending: bool,
+    /// r1746: a call of a generic method needs an answer of the type checker
+    pub(crate) unsolved: bool,
+    /// r1746: the type checker had no more answers
+    pub(crate) last_round: bool,
     strong_only: bool,
     /// r750: next free ExprId (bound method values build new expressions)
     next: u32,
@@ -164,8 +184,8 @@ struct Cx<'a> {
     coll_failed: HashSet<String>,
     /// r751: element type per `Vec` instance created by an inferred comprehension
     new_elems: HashMap<String, TypeExpr>,
-    resolved: Option<&'a HashMap<ExprId, String>>,
-    dg: &'a mut Diags,
+    pub(crate) probe: Option<&'a Probe>,
+    pub(crate) dg: &'a mut Diags,
 }
 
 /// Looks `n` up from the innermost block outwards. `Some(None)` = a local of
@@ -180,7 +200,7 @@ fn declare(cx: &mut Cx, n: &str, t: Option<TypeExpr>) {
     }
 }
 
-fn strip(t: TypeExpr) -> TypeExpr {
+pub(crate) fn strip(t: TypeExpr) -> TypeExpr {
     match t {
         TypeExpr::Ptr { inner, .. } => strip(*inner),
         t => t,
@@ -255,7 +275,7 @@ fn bound_method(cx: &mut Cx, e: &Expr) -> Option<Option<Expr>> {
 
 /// The declared type of an assignment target / local, as far as it is
 /// evident without a type check (r740). `None` = unknown.
-fn expr_ty(cx: &Cx, e: &Expr) -> Option<TypeExpr> {
+pub(crate) fn expr_ty(cx: &Cx, e: &Expr) -> Option<TypeExpr> {
     match &e.kind {
         ExprKind::Ident(n) => match lookup(cx, n) {
             Some(t) => t,
@@ -272,7 +292,10 @@ fn expr_ty(cx: &Cx, e: &Expr) -> Option<TypeExpr> {
             let m = crate::impls::method_name(n)?;
             let recv = strip(expr_ty(cx, args.first()?)?);
             match recv {
-                TypeExpr::Named(s, _) => cx.rets.get(&format!("{}__{}", s, m)).cloned(),
+                TypeExpr::Named(s, _) => {
+                    let f = format!("{}__{}", s, m);
+                    cx.rets.get(&f).or_else(|| cx.inst_rets.get(&f)).cloned()
+                }
                 _ => None,
             }
         }
@@ -434,7 +457,7 @@ fn generic_fn_value(cx: &Cx, e: &Expr) -> Option<String> {
 
 /// r742b: the type of a call argument, for inferring the type parameters of a
 /// generic callee. (strong, weak): `weak` = a literal default.
-fn arg_ty(cx: &Cx, e: &Expr) -> (Option<TypeExpr>, Option<TypeExpr>) {
+pub(crate) fn arg_ty(cx: &Cx, e: &Expr) -> (Option<TypeExpr>, Option<TypeExpr>) {
     let named = |n: &str| Some(TypeExpr::Named(n.to_string(), e.span));
     match &e.kind {
         ExprKind::Int(_) => (None, named("i32")),
@@ -480,34 +503,60 @@ fn ty_key(t: &TypeExpr) -> String {
 }
 
 pub fn apply(prog: &mut Program, dg: &mut Diags) {
-    let resolved = crate::fmtstr::has_method_builder_arg(prog).then(|| probe_method_targets(prog));
-    let mut start = 0usize;
+    let mut probe = crate::fmtstr::has_method_builder_arg(prog).then(|| ask_checker(prog));
+    let mut todo: Vec<usize> = (0..prog.funcs.len()).collect();
+    let mut first = true;
+    let mut last = false;
     loop {
         let before = prog.funcs.len();
-        let pending = round(prog, dg, start, resolved.as_ref());
-        if !pending || dg.has_errors() {
+        let (pending, unsolved) = round(prog, dg, &todo, first, last, probe.as_ref());
+        if (!pending && unsolved.is_empty()) || dg.has_errors() {
             break;
         }
         // r742: instances of generic functions inferred from an expected `fn`
         // type (`apply(id, 4)`) are expanded now; the new bodies get their turn.
         crate::mono::expand_late(prog, dg);
-        if prog.funcs.len() == before {
+        if !unsolved.is_empty() {
+            if last {
+                break;
+            }
+            // no instance and the same questions as before: more rounds do not help
+            last = !first && !pending && unsolved == todo;
+            probe = Some(ask_checker(prog));
+        }
+        todo = unsolved;
+        todo.extend(before..prog.funcs.len());
+        first = false;
+        if todo.is_empty() {
             break;
         }
-        start = before;
     }
 }
 
-fn probe_method_targets(prog: &Program) -> HashMap<ExprId, String> {
+/// Runs the type checker over the unfinished program and throws its messages away.
+fn ask_checker(prog: &Program) -> Probe {
     let mut scratch = Diags::new("<probe>", "");
     crate::impls::log_begin();
+    crate::fnval::log_results_begin();
     crate::gc::preserved(|| {
         let _ = crate::sema::check(prog, &mut scratch);
     });
-    crate::impls::log_take().into_iter().collect()
+    Probe {
+        targets: crate::impls::log_take().into_iter().collect(),
+        results: crate::fnval::log_results_take(),
+    }
 }
 
-fn round(prog: &mut Program, dg: &mut Diags, start: usize, resolved: Option<&HashMap<ExprId, String>>) -> bool {
+/// One walk over the functions `todo`. Yields whether new instances were recorded and the
+/// functions with calls that need another round.
+fn round(
+    prog: &mut Program,
+    dg: &mut Diags,
+    todo: &[usize],
+    first: bool,
+    last_round: bool,
+    probe: Option<&Probe>,
+) -> (bool, Vec<usize>) {
     let mut sigs: HashMap<String, Vec<TypeExpr>> = HashMap::default();
     let mut msigs: HashMap<String, Vec<Vec<TypeExpr>>> = HashMap::default();
     let mut methods: HashSet<String> = HashSet::default();
@@ -552,24 +601,31 @@ fn round(prog: &mut Program, dg: &mut Diags, start: usize, resolved: Option<&Has
         ret: None,
         inst_rets: HashMap::default(),
         pending: false,
+        unsolved: false,
+        last_round,
         strong_only: false,
         next: prog.expr_count,
         coll_res: HashMap::default(),
         coll_failed: HashSet::default(),
         new_elems: HashMap::default(),
-        resolved,
+        probe,
         dg,
     };
-    for f in prog.funcs.iter_mut().skip(start) {
+    let mut unsolved: Vec<usize> = Vec::new();
+    for &i in todo {
+        let f = &mut prog.funcs[i];
         cx.ret = f.ret.clone();
         cx.coll_res.clear();
         cx.coll_failed.clear();
         cx.scopes = vec![f.params.iter().map(|p| (p.name.clone(), Some(p.ty.clone()))).collect()];
         block(&mut cx, &mut f.body);
+        if std::mem::take(&mut cx.unsolved) {
+            unsolved.push(i);
+        }
     }
     cx.ret = None;
     cx.scopes = vec![HashMap::default()];
-    if start == 0 {
+    if first {
         for c in prog.consts.iter_mut() {
             let t = c.ty.clone();
             want(&mut cx, &mut c.value, Some(&t));
@@ -581,7 +637,7 @@ fn round(prog: &mut Program, dg: &mut Diags, start: usize, resolved: Option<&Has
     }
     let pending = cx.pending;
     prog.expr_count = cx.next;
-    pending
+    (pending, unsolved)
 }
 
 fn block(cx: &mut Cx, b: &mut Block) {
@@ -809,39 +865,54 @@ fn is_void_call(cx: &Cx, e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Call(n, _, _) if cx.sigs.contains_key(n) && !cx.rets.contains_key(n))
 }
 
-fn body_result_ty(cx: &mut Cx, d: &LambdaDecl, marker: &str) -> Option<Option<TypeExpr>> {
-    let scope: HashMap<String, Option<TypeExpr>> =
-        d.params.iter().map(|p| (p.name.clone(), Some(p.ty.clone()))).collect();
+/// The type of the result of `d` as (evident, literal default); `params` = the types of its
+/// parameters, where known.
+pub(crate) fn lambda_result(
+    cx: &mut Cx,
+    d: &LambdaDecl,
+    params: &[Option<TypeExpr>],
+) -> (Option<TypeExpr>, Option<TypeExpr>) {
+    if is_marker_ret(&d.ret).is_none() {
+        return (d.ret.clone(), None);
+    }
+    let Some(e) = result_expr(d) else { return (None, None) };
+    let scope = d.params.iter().zip(params).map(|(p, t)| (p.name.clone(), t.clone())).collect();
     cx.scopes.push(scope);
-    let found = if marker == RET_EXPR {
-        match d.body.stmts.first() {
-            Some(Stmt::Expr(ex)) if is_void_call(cx, ex) => Some(None),
-            Some(Stmt::Expr(ex)) => {
-                let (strong, weak) = val_ty(cx, ex);
-                strong.or(weak).map(Some)
-            }
-            _ => None,
+    for s in &d.body.stmts {
+        if let Stmt::Let { name, ty, init, .. } = s {
+            let t = ty.clone().or_else(|| val_ty(cx, init).0);
+            declare(cx, name, t);
         }
+    }
+    let found = if crate::fmtstr::is_builder(cx.rets, e) {
+        (Some(TypeExpr::Named(crate::strtype::NAME.to_string(), e.span)), None)
     } else {
-        match first_return_value(&d.body) {
-            None => Some(None),
-            Some(v) => {
-                let (strong, weak) = val_ty(cx, v);
-                strong.or(weak).map(Some)
-            }
-        }
+        val_ty(cx, e)
     };
     cx.scopes.pop();
     found
 }
 
+/// `None` = unknown, `Some(None)` = the lambda returns nothing.
+fn body_result_ty(cx: &mut Cx, d: &LambdaDecl) -> Option<Option<TypeExpr>> {
+    match result_expr(d) {
+        None => Some(None),
+        Some(e) if is_void_call(cx, e) => Some(None),
+        Some(_) => {
+            let params: Vec<Option<TypeExpr>> = d.params.iter().map(|p| Some(p.ty.clone())).collect();
+            let (strong, weak) = lambda_result(cx, d, &params);
+            strong.or(weak).map(Some)
+        }
+    }
+}
+
 fn infer_from_body(cx: &mut Cx, d: &mut LambdaDecl, sp: Span) {
-    let untyped = d.params.iter().any(|p| matches!(&p.ty, TypeExpr::Named(n, _) if n == INFER));
+    let untyped = d.params.iter().any(|p| is_infer(&p.ty));
     let marker = match is_marker_ret(&d.ret) {
         Some(m) if !untyped => m,
         _ => return error_infer(cx, sp),
     };
-    let ret = match body_result_ty(cx, d, marker) {
+    let ret = match body_result_ty(cx, d) {
         Some(r) => r,
         None => return error_infer(cx, sp),
     };
@@ -872,7 +943,7 @@ fn resolve(cx: &mut Cx, d: &mut LambdaDecl, t: Option<&TypeExpr>, sp: Span) {
                     );
                 } else {
                     for (p, w) in d.params.iter_mut().zip(params.iter()) {
-                        if matches!(&p.ty, TypeExpr::Named(n, _) if n == INFER) {
+                        if is_infer(&p.ty) {
                             p.ty = w.clone();
                         }
                     }
@@ -881,7 +952,7 @@ fn resolve(cx: &mut Cx, d: &mut LambdaDecl, t: Option<&TypeExpr>, sp: Span) {
                             d.ret = ret.as_ref().map(|r| (**r).clone());
                             if m == RET_EXPR && d.ret.is_some() {
                                 // expression body -> `return <expr>`
-                                if let Some(Stmt::Expr(_)) = d.body.stmts.first() {
+                                if let Some(Stmt::Expr(_)) = d.body.stmts.last() {
                                     if let Some(Stmt::Expr(ex)) = d.body.stmts.pop() {
                                         let esp = ex.span;
                                         d.body.stmts.push(Stmt::Return { value: Some(ex), span: esp });
@@ -903,7 +974,7 @@ fn resolve(cx: &mut Cx, d: &mut LambdaDecl, t: Option<&TypeExpr>, sp: Span) {
         .params
         .iter()
         .map(|p| {
-            let known = !matches!(&p.ty, TypeExpr::Named(n, _) if n == INFER);
+            let known = !is_infer(&p.ty);
             (p.name.clone(), if known { Some(p.ty.clone()) } else { None })
         })
         .collect();
@@ -997,6 +1068,12 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
             // argument: the type arguments come from the other arguments.
             let mut inferred: Option<Vec<TypeExpr>> = None;
             let fn_value_arg = args.iter().any(|a| generic_fn_value(cx, a).is_some());
+            // r1746: the receiver type of a generic method decides its signature
+            let generic_method = generic_method::is_call(name);
+            if generic_method {
+                want(cx, &mut args[0], None);
+                visit_generic_args_first(cx, args, true);
+            }
             if name == SOME_NAME && option_prelude_ready(cx, SOME_NAME) {
                 *name = "opt_some".to_string();
             }
@@ -1006,6 +1083,14 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
             {
                 inferred = infer_bare_call(cx, name, args, want_ty, e.span, fn_value_arg);
             }
+            let asked = std::mem::take(&mut cx.unsolved);
+            if inferred.is_none() {
+                let sp = e.span;
+                inferred = generic_method::call(cx, name, args, want_ty, sp)
+                    .or_else(|| generic_method::bare_call(cx, name, args, want_ty, sp));
+            }
+            let open = cx.unsolved;
+            cx.unsolved |= asked;
             if inferred.is_none() {
                 infer_enum_ctor(cx, e.id, e.span, name, args);
             }
@@ -1027,7 +1112,10 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
                 }),
                 None => cx.sigs.get(name.as_str()).cloned(),
             } };
-            for (i, a) in args.iter_mut().enumerate() {
+            for (i, a) in args.iter_mut().enumerate().skip(generic_method as usize) {
+                if open && !cx.last_round && matches!(a.kind, ExprKind::Lambda(_)) {
+                    continue; // its types arrive with the next round
+                }
                 let t = tys.as_ref().and_then(|v| v.get(i));
                 want(cx, a, t);
             }
@@ -1117,5 +1205,5 @@ fn receiver_sig(cx: &Cx, name: &str, args: &[Expr]) -> Option<Vec<TypeExpr>> {
 fn method_target_sig(cx: &Cx, name: &str, args: &[Expr]) -> Option<Vec<TypeExpr>> {
     crate::impls::method_name(name)?;
     let receiver = args.first()?;
-    cx.sigs.get(cx.resolved?.get(&receiver.id)?.as_str()).cloned()
+    cx.sigs.get(cx.probe?.targets.get(&receiver.id)?.as_str()).cloned()
 }

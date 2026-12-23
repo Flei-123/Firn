@@ -39,7 +39,9 @@ Generic enums, how it works: the parser (`sema_match.rs::types_enum_decl`, `pars
 
 Associated types, how it works: `type Item` in an interface declares the name, `type Item = T;` in `impl I for X` binds it (registry `assoc.rs` / `lib/firnc1/assoc.fi`, keyed by implementing type). The type parser reads `A::B` as the path name `A::B` (`Self::B` inside an impl block is written with the implementing type at once). `mono.rs::subst_name` / `mono.fi subst_ty` replace `T::Item` with the bound of `T` after the type arguments are known; `iface.rs::resolve_with_self` resolves `Self::Item` per implementation, so such a signature is not callable through `dyn`. firnc1 patches concrete paths in the tree before the signatures are resolved (`if_assoc_patch`). Not supported: a bound `T: Iter<Item = i32>`, `where T::Item: X`, associated types in `impl Iface for Box[T]`, a concrete path as a type argument outside a generic body (`Vec[Up::Item]`).
 
-Limits: a method cannot be generic itself; `impl Iface for Box[T]` is not supported; `impl Box[i32]` (a specialised block) is not supported, the header lists type parameters only; every method of every used instance is type-checked even when never called.
+Methods with their own type parameters (`fn map[U](*self, f: fn(T) -> U) -> Vec[U]`, firnc0): `docs/CLOSURES.md` "Generic methods".
+
+Limits: a generic method cannot stand in an interface or an `impl Iface for T`; `impl Iface for Box[T]` is not supported; `impl Box[i32]` (a specialised block) is not supported, the header lists type parameters only; an instance (method or generic function) that no called code reaches does not have to type-check (`compiler/src/lazy_methods.rs`: the check runs again without it, only when the first run failed).
 
 ## Plan for the missing parts (each needs both compilers and tests/diff)
 

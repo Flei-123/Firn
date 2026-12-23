@@ -49,6 +49,7 @@ pub(crate) const METHOD_MODULES: [(&str, &[&str]); 3] = [
         "each",
         "filter",
         "find",
+        "fold",
         "for_each",
         "is_elem",
         "is_summable",

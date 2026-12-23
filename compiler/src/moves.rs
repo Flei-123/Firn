@@ -81,7 +81,7 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
     let mut consumed: HashSet<ExprId> = HashSet::default();
     let mut if_leaves: HashMap<ExprId, (bool, bool)> = HashMap::default();
     for f in &prog.funcs {
-        if f.extern_info.is_some() {
+        if f.extern_info.is_some() || crate::moveonly::takes_bits(&f.name) {
             continue;
         }
         let sig = ck.fns.get(&f.name);
@@ -467,6 +467,7 @@ impl<'a> Walk<'a> {
                     }
                 }
             }
+            ExprKind::Field(b, ..) if self.owns_only(b) => self.consume(b),
             ExprKind::Field(b, ..) => {
                 self.err(
                     e.span,
@@ -505,6 +506,36 @@ impl<'a> Walk<'a> {
             }
             _ => self.read(e),
         }
+    }
+
+    /// r1734: `o.unwrap()` hands the payload out of `o`: with a move-only payload it ends `o`.
+    fn takes_payload(&mut self, name: &str, args: &[Expr]) -> bool {
+        let (Some(m), Some(recv)) = (crate::impls::method_name(name), args.first()) else { return false };
+        let Some(t) = self.ty(recv) else { return false };
+        let Some((full, _)) = crate::impls::target_of(self.tcx, self.fns, m, t) else { return false };
+        if !crate::moveonly::takes_payload(&full) {
+            return false;
+        }
+        let behind = match t {
+            Type::Ptr { inner, .. } => self.nontrivial(inner),
+            _ => self.is_nt(recv) && !matches!(recv.kind, ExprKind::Ident(_) | ExprKind::Call(..)),
+        };
+        if behind {
+            self.err(
+                recv.span,
+                "cannot move out of memory behind a pointer".to_string(),
+                "the pointer does not own the value",
+            );
+        }
+        true
+    }
+
+    /// r1734: a local without a `drop` whose fields are trivial except for one. Moving that
+    /// field out (`return o.val`) ends the local as a whole, nothing is left to destroy.
+    fn owns_only(&self, b: &Expr) -> bool {
+        let (ExprKind::Ident(_), Some(Type::Struct(i))) = (&b.kind, self.ty(b)) else { return false };
+        let Some(s) = self.tcx.structs.get(*i) else { return false };
+        !self.has_drop(b) && s.fields.iter().filter(|f| self.nontrivial(&f.ty)).count() == 1
     }
 
     fn use_var(&mut self, i: usize, span: Span, name: &str) {
@@ -675,10 +706,11 @@ impl<'a> Walk<'a> {
                     ),
                     None => false,
                 };
-                let explicit_drop = crate::impls::method_name(name) == Some("drop");
+                let ends_receiver = crate::impls::method_name(name) == Some("drop")
+                    || self.takes_payload(name, args);
                 for (i, a) in args.iter().enumerate() {
                     if i == 0 && by_address_recv {
-                        if explicit_drop && matches!(a.kind, ExprKind::Ident(_)) && self.is_nt(a) {
+                        if ends_receiver && matches!(a.kind, ExprKind::Ident(_)) && self.is_nt(a) {
                             self.consume(a);
                         } else {
                             self.temp_check(a);

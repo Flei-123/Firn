@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MPL-2.0
+// Where a move-only value may leave its place although it is no local variable
+// (r1734, twin of `takes_bits` / `takes_payload` in moveonly.rs and
+// `owns_only` / `takes_payload` in moves.rs). Used by moves.fi.
+import rt
+import intern
+import ast
+import types
+import sema
+
+export { take_bits_fn, take_owns_only, take_payload_call }
+
+// `vec.bits_take[T](p)`: the one function that may move out of a pointer.
+fn take_bits_fn(it: *mut intern.Interner, name: u32) -> bool {
+    var w: [u8; 11] = "bits_take__"
+    return intern.intern_prefix(it, name, (&w[0]) as u64, 11)
+}
+
+fn struct_index(s: *mut sema.Sema, t: u32) -> i64 {
+    let tab: *mut types.Types = sema.sema_types(s)
+    if types.ty_kind(tab, t) != types.K_STRUCT {
+        return -1
+    }
+    return types.ty_a(tab, t) as i64
+}
+
+// A local without a `drop` whose fields are trivial except for one: moving
+// that field out ends the local as a whole.
+fn take_owns_only(s: *mut sema.Sema, b: u32) -> bool {
+    let tree: *mut ast.Tree = sema.sema_tree(s)
+    let tab: *mut types.Types = sema.sema_types(s)
+    if ast.e_kind(tree, b) != ast.E_ID || sema.sema_needs_drop(s, sema.sema_ty(s, b)) {
+        return false
+    }
+    let si: i64 = struct_index(s, sema.sema_ty(s, b))
+    if si < 0 {
+        return false
+    }
+    var owning: u32 = 0
+    var f: u32 = 0
+    while f < types.st_flen(tab, si as usize) {
+        if sema.sema_move_only(s, types.sf_ty(tab, types.st_foff(tab, si as usize) + f)) {
+            owning = owning + 1
+        }
+        f = f + 1
+    }
+    return owning == 1
+}
+
+fn is_payload_method(it: *mut intern.Interner, call_name: u32) -> bool {
+    var w1: [u8; 13] = "method unwrap"
+    if intern.intern_equal(it, call_name, (&w1[0]) as u64, 13) {
+        return true
+    }
+    var w2: [u8; 16] = "method unwrap_or"
+    if intern.intern_equal(it, call_name, (&w2[0]) as u64, 16) {
+        return true
+    }
+    var w3: [u8; 9] = "method or"
+    return intern.intern_equal(it, call_name, (&w3[0]) as u64, 9)
+}
+
+// `o.unwrap()`, `o.unwrap_or(d)`, `o.or(b)` hand the payload of an `Option[T]` out.
+// 0 = another call, 1 = the receiver `recv` ends here, 2 = its owner is somewhere else.
+fn take_payload_call(s: *mut sema.Sema, it: *mut intern.Interner, call_name: u32, recv: u32) -> u32 {
+    if !is_payload_method(it, call_name) {
+        return 0
+    }
+    let tree: *mut ast.Tree = sema.sema_tree(s)
+    let tab: *mut types.Types = sema.sema_types(s)
+    var t: u32 = sema.sema_ty(s, recv)
+    var behind: bool = false
+    if types.ty_kind(tab, t) == types.K_PTR {
+        t = types.ty_a(tab, t)
+        behind = true
+    }
+    let si: i64 = struct_index(s, t)
+    if si < 0 || !sema.sema_move_only(s, t) {
+        return 0
+    }
+    var owner: [u8; 8] = "Option__"
+    if !intern.intern_prefix(it, types.st_name(tab, si as usize), (&owner[0]) as u64, 8) {
+        return 0
+    }
+    let k: u32 = ast.e_kind(tree, recv)
+    if behind || (k != ast.E_ID && k != ast.E_CALL) {
+        return 2
+    }
+    return 1
+}

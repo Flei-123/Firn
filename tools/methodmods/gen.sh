@@ -7,7 +7,7 @@ rs="$root/compiler/src/method_modules.rs"
 fi_out="$root/lib/firnc1/method_modules.fi"
 names_of() {
     mod=$1
-    own=$(grep -oE 'fn [a-z_0-9]+\((\*|\*mut )?self' "$root/lib/std/$mod.fi" | sed -E 's/fn ([a-z_0-9]+)\(.*/\1/')
+    own=$(grep -oE 'fn [a-z_0-9]+(\[[A-Za-z, ]+\])?\((\*|\*mut )?self' "$root/lib/std/$mod.fi" | sed -E 's/fn ([a-z_0-9]+)[[(].*/\1/')
     eval "extra=\$extra_$mod"
     printf '%s\n' $own $extra | LC_ALL=C sort -u
 }

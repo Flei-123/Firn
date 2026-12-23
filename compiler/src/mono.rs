@@ -211,6 +211,7 @@ fn instantiate_fn(
     queue: &mut Vec<(String, Instantiation)>,
     next_id: &mut u32,
 ) -> FnDecl {
+    crate::lazy_methods::note(name);
     let mut decl: FnDecl = template.clone();
     decl.name = name.to_string();
     for p in decl.params.iter_mut() {

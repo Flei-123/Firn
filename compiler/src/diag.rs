@@ -201,6 +201,10 @@ impl Diags {
     pub fn has_errors(&self) -> bool {
         !self.items.is_empty()
     }
+    /// Forgets every message behind the first `n` (of a check whose result is thrown away).
+    pub(crate) fn keep_first(&mut self, n: usize) {
+        self.items.drain(n..);
+    }
     pub fn count(&self) -> usize {
         self.items.len()
     }

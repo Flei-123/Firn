@@ -76,10 +76,14 @@ fn methods(p: &mut Parser, base: &str, self_ty: &str, tsp: Span, params: &[TyPar
             ));
             return false;
         }
-        let Some(decl) = impls::method(p, base, self_ty, tsp, false) else {
+        let Some((decl, own)) = impls::method(p, base, self_ty, tsp, false) else {
             return false;
         };
-        register(p, base, params, decl);
+        if own.is_empty() {
+            register(p, base, params, decl);
+        } else {
+            crate::generic_method::register(p, base, params.to_vec(), own, decl);
+        }
         if p.pos == before {
             p.bump();
         }

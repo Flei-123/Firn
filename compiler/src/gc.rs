@@ -178,11 +178,22 @@ pub(crate) fn has_classes() -> bool {
     REG.with(|r| !r.borrow().classes.is_empty())
 }
 
+/// State of the class registry before a type check that may be thrown away.
+pub(crate) struct Snapshot(Registry);
+
+pub(crate) fn snapshot() -> Snapshot {
+    Snapshot(REG.with(|r| r.borrow().clone()))
+}
+
+pub(crate) fn restore(s: Snapshot) {
+    REG.with(|r| *r.borrow_mut() = s.0);
+}
+
 /// Runs `f` and puts the registry back as it was (a probe type check must not leave traces).
 pub(crate) fn preserved<R>(f: impl FnOnce() -> R) -> R {
-    let saved = REG.with(|r| r.borrow().clone());
+    let saved = snapshot();
     let out = f();
-    REG.with(|r| *r.borrow_mut() = saved);
+    restore(saved);
     out
 }
 

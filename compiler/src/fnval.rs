@@ -185,6 +185,30 @@ pub(crate) fn closure_info(id: u32) -> Option<ClosureInfo> {
     LAMBDAS.with(|r| r.borrow().iter().find(|(k, _)| *k == id).map(|(_, i)| i.clone()))
 }
 
+thread_local! {
+    /// r1746: while `Some`, `check_lambda` records the result types of unfinished lambdas.
+    static RESULTS: RefCell<Option<crate::fx::HashMap<u32, TypeExpr>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn log_results_begin() {
+    RESULTS.with(|r| *r.borrow_mut() = Some(Default::default()));
+}
+
+pub(crate) fn log_results_take() -> crate::fx::HashMap<u32, TypeExpr> {
+    RESULTS.with(|r| r.borrow_mut().take().unwrap_or_default())
+}
+
+fn log_result(ck: &Checker, d: &LambdaDecl) {
+    RESULTS.with(|r| {
+        if let (Some(log), Some(e)) = (r.borrow_mut().as_mut(), crate::lambda::result_expr(d)) {
+            let ty = ck.expr_types.get(e.id as usize);
+            if let Some(t) = ty.and_then(|t| crate::generic_method::type_expr_of(&ck.tcx, t, e.span)) {
+                log.insert(d.id, t);
+            }
+        }
+    });
+}
+
 fn remember(id: u32, info: ClosureInfo) {
     LAMBDAS.with(|r| {
         let mut v = r.borrow_mut();
@@ -277,6 +301,7 @@ pub(crate) fn check_lambda(ck: &mut Checker, d: &LambdaDecl) -> Type {
     ck.check_block(&d.body, true);
     ck.ret = saved_ret;
     ck.scopes.pop();
+    log_result(ck, d);
     let found = match ck.capture_frames.pop() {
         Some((_, v)) => v,
         None => Vec::new(),
