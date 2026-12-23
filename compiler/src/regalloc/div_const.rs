@@ -113,6 +113,19 @@ pub(super) fn as_signed(v: u128, n: u32) -> i128 {
     }
 }
 
+/// The registers `inst_clobbers` reserves for a division.
+const SCRATCH: [&str; 3] = ["rax", "rcx", "rdx"];
+
+/// One division by a constant: `d = a / k` or `d = a % k` in `bits` (32 or 64) wide registers.
+struct DivConst<'a, 'b> {
+    ra: &'a Ra<'b>,
+    ty: FTy,
+    bits: u32,
+    rem: bool,
+    a: Val,
+    d: Val,
+}
+
 /// ROUND SPEED -- `a / k` and `a % k` for a CONSTANT `k`, without `div`.
 ///
 /// `div r64` costs some 14 to 47 cycles on this processor and blocks the
@@ -127,128 +140,145 @@ pub(super) fn as_signed(v: u128, n: u32) -> i128 {
 ///
 /// Registers: `rax`, `rcx` and `rdx` only, exactly like the `div` path, so
 /// `inst_clobbers` (which says `M_RDX` for both `Bin(Div|Rem)` and
-/// `CheckedDiv`) stays right. The dividend is fetched into `rcx` ONCE, at
-/// the top, and `mul`/`imul` leave `rcx` alone -- so nothing is ever read
-/// from its home again after `rdx` has been overwritten.
-pub(super) fn emit_div_const(
-    e: &mut Emitter,
-    ra: &Ra,
-    op: BinOp,
-    ty: FTy,
-    a: Val,
-    k: i64,
-    d: Val,
-) -> bool {
+/// `CheckedDiv`) stays right. The target register is written last: it may be
+/// the register of the dividend.
+pub(super) fn emit_div_const(e: &mut Emitter, ra: &Ra, op: BinOp, ty: FTy, a: Val, k: i64, d: Val) -> bool {
     if ty.is_float() || ty.bits() > 64 {
         return false;
     }
     let bits = if ty.bits() > 32 { 64 } else { 32 };
-    let rem = op == BinOp::Rem;
-    let ra_w = |r: &str| rn(r, bits);
-    if ty.signed() {
-        let k = k as i128;
-        if k == 0 || k == 1 || k == -1 || k.abs() >= (1i128 << (bits - 1)) {
+    let div = DivConst { ra, ty, bits, rem: op == BinOp::Rem, a, d };
+    if !ty.signed() {
+        let k = u128::from(k as u64) & ((1u128 << bits) - 1);
+        if k < 2 {
             return false;
         }
-        // Signed division by 2^L (L <= 30, so the mask fits an imm32): no multiplication.
-        // q = (x + ((x >> (bits-1)) >>> (bits-L))) >> L  rounds towards zero like `idiv`;
-        // x % 2^L = x - (q << L) = x - ((x + bias) & -2^L).
-        if k > 1 && (k & (k - 1)) == 0 && k <= (1i128 << 30) {
-            let l = k.trailing_zeros();
-            // The quotient only reads the dividend: when it already sits in a register of full
-            // width, use that register instead of copying it to `rcx` first.
-            let direct = match ra.a.place(a) {
-                Loc::Reg(r) if !rem && ty.bits() == bits && ra.a.imm(a).is_none() => Some(r),
-                _ => None,
-            };
-            let src = match direct {
-                Some(r) => r,
-                None => {
-                    ra.load_ext(e, "rcx", a, ty, bits);
-                    "rcx"
-                }
-            };
-            e.line(&format!("mov {}, {}", ra_w("rax"), ra_w(src)));
-            // the sign mask shifted right is just the sign bit when L == 1
-            if l > 1 {
-                e.line(&format!("sar {}, {}", ra_w("rax"), bits - 1));
-            }
-            e.line(&format!("shr {}, {}", ra_w("rax"), if l > 1 { bits - l } else { bits - 1 }));
-            e.line(&format!("add {}, {}", ra_w("rax"), ra_w(src)));
-            if rem {
-                e.line(&format!("and {}, {}", ra_w("rax"), -(k as i64)));
-                e.line(&format!("sub {}, {}", ra_w("rcx"), ra_w("rax")));
-                ra.store_dst(e, d, "rcx");
-            } else {
-                e.line(&format!("sar {}, {}", ra_w("rax"), l));
-                ra.store_dst(e, d, "rax");
-            }
-            return true;
-        }
-        let (m, sh) = magic_s(k, bits);
-        let ms = as_signed(m, bits);
-        ra.load_ext(e, "rcx", a, ty, bits);
-        e.line(&format!("mov {}, {}", ra_w("rax"), m));
-        e.line(&format!("imul {}", ra_w("rcx")));
-        if k > 0 && ms < 0 {
-            e.line(&format!("add {}, {}", ra_w("rdx"), ra_w("rcx")));
-        } else if k < 0 && ms > 0 {
-            e.line(&format!("sub {}, {}", ra_w("rdx"), ra_w("rcx")));
-        }
-        if sh > 0 {
-            e.line(&format!("sar {}, {}", ra_w("rdx"), sh));
-        }
-        // + 1 if the quotient came out negative (round towards zero)
-        e.line(&format!("mov {}, {}", ra_w("rax"), ra_w("rdx")));
-        e.line(&format!("shr {}, {}", ra_w("rax"), bits - 1));
-        e.line(&format!("add {}, {}", ra_w("rdx"), ra_w("rax")));
-        if rem {
-            e.line(&format!("mov {}, {}", ra_w("rax"), ra_w("rcx")));
-            e.line(&format!("imul {}, {}, {}", ra_w("rdx"), ra_w("rdx"), k as i64));
-            e.line(&format!("sub {}, {}", ra_w("rax"), ra_w("rdx")));
-            ra.store_dst(e, d, "rax");
-        } else {
-            ra.store_dst(e, d, "rdx");
-        }
+        div.unsigned(e, k);
         return true;
     }
-    // unsigned
-    let ku = (k as u64) as u128 & ((1u128 << bits) - 1);
-    if ku < 2 {
+    let k = i128::from(k);
+    if k == 0 || k == 1 || k == -1 || k.abs() >= (1i128 << (bits - 1)) {
         return false;
     }
-    let (m, add, sh) = magic_u(ku, bits);
-    ra.load_ext(e, "rcx", a, ty, bits);
-    e.line(&format!("mov {}, {}", ra_w("rax"), m));
-    e.line(&format!("mul {}", ra_w("rcx")));
-    // rdx = high word, rcx = the dividend, still untouched
-    if rem {
-        e.line(&format!("mov {}, {}", ra_w("rax"), ra_w("rcx")));
-    }
-    let q = if add {
-        e.line(&format!("sub {}, {}", ra_w("rcx"), ra_w("rdx")));
-        e.line(&format!("shr {}, 1", ra_w("rcx")));
-        e.line(&format!("add {}, {}", ra_w("rcx"), ra_w("rdx")));
-        if sh > 1 {
-            e.line(&format!("shr {}, {}", ra_w("rcx"), sh - 1));
-        }
-        "rcx"
+    // Up to 2^30 the mask fits an imm32.
+    if k > 1 && (k & (k - 1)) == 0 && k <= (1i128 << 30) {
+        div.signed_power_of_two(e, k as i64);
     } else {
-        if sh > 0 {
-            e.line(&format!("shr {}, {}", ra_w("rdx"), sh));
-        }
-        "rdx"
-    };
-    if rem {
-        if q != "rcx" {
-            e.line(&format!("mov {}, {}", ra_w("rcx"), ra_w(q)));
-        }
-        let imm = if bits == 32 { (ku as u32 as i32) as i64 } else { ku as i64 };
-        e.line(&format!("imul {}, {}, {}", ra_w("rcx"), ra_w("rcx"), imm));
-        e.line(&format!("sub {}, {}", ra_w("rax"), ra_w("rcx")));
-        ra.store_dst(e, d, "rax");
-    } else {
-        ra.store_dst(e, d, q);
+        div.signed(e, k);
     }
     true
+}
+
+impl DivConst<'_, '_> {
+    fn reg(&self, r: &str) -> String {
+        rn(r, self.bits)
+    }
+
+    /// The register that holds the dividend in full width until the target is written: its own
+    /// one, unless the computation overwrites that; otherwise a copy in `rcx`.
+    fn dividend(&self, e: &mut Emitter) -> &'static str {
+        if let (None, Loc::Reg(r)) = (self.ra.a.imm(self.a), self.ra.a.place(self.a)) {
+            if self.ty.bits() == self.bits && !SCRATCH.contains(&r) {
+                return r;
+            }
+        }
+        self.ra.load_ext(e, "rcx", self.a, self.ty, self.bits);
+        "rcx"
+    }
+
+    /// `d = x - y`, with `y` in `rax` or `rdx`.
+    fn store_difference(&self, e: &mut Emitter, x: &str, y: &str) {
+        let work = match self.ra.a.loc(self.d) {
+            Loc::Reg(r) if r != y => r,
+            _ => "rcx",
+        };
+        if work != x {
+            e.line(&format!("mov {}, {}", self.reg(work), self.reg(x)));
+        }
+        e.line(&format!("sub {}, {}", self.reg(work), self.reg(y)));
+        self.ra.store_dst(e, self.d, work);
+    }
+
+    /// `d = q`, or for a remainder `d = x - q * k`.
+    fn finish(&self, e: &mut Emitter, x: &str, q: &str, k: i64) {
+        if self.rem {
+            e.line(&format!("imul {}, {}, {}", self.reg(q), self.reg(q), k));
+            self.store_difference(e, x, q);
+        } else {
+            self.ra.store_dst(e, self.d, q);
+        }
+    }
+
+    /// Signed division by 2^L: no multiplication.
+    /// q = (x + ((x >> (bits-1)) >>> (bits-L))) >> L  rounds towards zero like `idiv`;
+    /// x % 2^L = x - (q << L) = x - ((x + bias) & -2^L).
+    fn signed_power_of_two(&self, e: &mut Emitter, k: i64) {
+        let (l, bits, rax) = (k.trailing_zeros(), self.bits, self.reg("rax"));
+        let x = self.dividend(e);
+        e.line(&format!("mov {}, {}", rax, self.reg(x)));
+        // the sign mask shifted right is just the sign bit when L == 1
+        if l > 1 {
+            e.line(&format!("sar {}, {}", rax, bits - 1));
+        }
+        e.line(&format!("shr {}, {}", rax, bits - l));
+        e.line(&format!("add {}, {}", rax, self.reg(x)));
+        if self.rem {
+            e.line(&format!("and {}, {}", rax, -k));
+            self.store_difference(e, x, "rax");
+        } else {
+            e.line(&format!("sar {}, {}", rax, l));
+            self.ra.store_dst(e, self.d, "rax");
+        }
+    }
+
+    fn signed(&self, e: &mut Emitter, k: i128) {
+        let (rax, rdx) = (self.reg("rax"), self.reg("rdx"));
+        let (m, sh) = magic_s(k, self.bits);
+        let ms = as_signed(m, self.bits);
+        let x = self.dividend(e);
+        e.line(&format!("mov {}, {}", rax, m));
+        e.line(&format!("imul {}", self.reg(x)));
+        if k > 0 && ms < 0 {
+            e.line(&format!("add {}, {}", rdx, self.reg(x)));
+        } else if k < 0 && ms > 0 {
+            e.line(&format!("sub {}, {}", rdx, self.reg(x)));
+        }
+        if sh > 0 {
+            e.line(&format!("sar {}, {}", rdx, sh));
+        }
+        // + 1 if the quotient came out negative (round towards zero)
+        e.line(&format!("mov {}, {}", rax, rdx));
+        e.line(&format!("shr {}, {}", rax, self.bits - 1));
+        e.line(&format!("add {}, {}", rdx, rax));
+        self.finish(e, x, "rdx", k as i64);
+    }
+
+    fn unsigned(&self, e: &mut Emitter, k: u128) {
+        let (m, add, sh) = magic_u(k, self.bits);
+        let x = self.dividend(e);
+        e.line(&format!("mov {}, {}", self.reg("rax"), m));
+        e.line(&format!("mul {}", self.reg(x)));
+        let q = if add {
+            // The fixup destroys its operand; only a quotient can spare the copy of the dividend.
+            let q = if x == "rcx" && !self.rem { "rcx" } else { "rax" };
+            if q != x {
+                e.line(&format!("mov {}, {}", self.reg(q), self.reg(x)));
+            }
+            e.line(&format!("sub {}, {}", self.reg(q), self.reg("rdx")));
+            e.line(&format!("shr {}, 1", self.reg(q)));
+            e.line(&format!("add {}, {}", self.reg(q), self.reg("rdx")));
+            if sh > 1 {
+                e.line(&format!("shr {}, {}", self.reg(q), sh - 1));
+            }
+            q
+        } else {
+            if sh > 0 {
+                e.line(&format!("shr {}, {}", self.reg("rdx"), sh));
+            }
+            "rdx"
+        };
+        // An imm32 is sign-extended: a 32-bit divisor is written as its bit pattern.
+        let imm = if self.bits == 32 { i64::from(k as u32 as i32) } else { k as i64 };
+        self.finish(e, x, q, imm);
+    }
 }
