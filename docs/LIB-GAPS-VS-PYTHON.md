@@ -21,14 +21,14 @@ generated from CPython itself (`tools/libs_py_cross/`).
 | `pathlib` | `std.path` (`PurePosixPath` parts = CPython, file operations) | `glob`/`iterdir` methods (`std.glob`, `std.fsx.walk`) |
 | `str` methods | `std.pystr`, string methods | `partition`, `casefold`, `expandtabs`, `format_map` |
 | `textwrap`, `shlex` | `std.textwrap`, `std.shlex` (= CPython) | - |
-| `difflib` | `text.diff` (unified diff, patch), `text.fuzzy` | `SequenceMatcher.ratio`, `get_close_matches` |
+| `difflib` | `text.diff` (unified diff, patch), `text.fuzzy`, `std.difflib` (`ratio`, `get_close_matches` = CPython) | `SequenceMatcher` opcodes, `ndiff` |
 | `re` | `lib/regex`, `std.pystr` | named-group helper |
 | `tomllib`, `configparser` | `std.toml`, `std.ini` (= CPython) | TOML writer; YAML |
 | `struct` | `std.binpack` (= CPython, without native `@` alignment) | - |
 | `uuid` | `std.uuid` (v3, v4, v5, v7) | v1 |
 | `unicodedata` | `std.unorm` (NFC, NFD, combining), `lib/str/ucd.fi` | NFKC/NFKD, `name()` |
 | `hashlib`, `hmac`, `secrets` | `std.hash`, `std.md5`, `std.crypto.*` incl. `sha3`, `pbkdf2`, `scrypt` | `blake2s` |
-| `json`, `csv`, `xml`, `base64` | `std.json`, `std.jsonstr`, `std.csv`, `std.xml`, `std.base64` | JSON streaming |
+| `json`, `csv`, `xml`, `base64` | `std.json`, `std.jsonstr`, `std.jsonl` (JSON Lines, streaming), `std.csv`, `std.xml`, `std.base64` | streaming inside one large document |
 | `zlib gzip bz2 lzma zipfile tarfile` | `lib/compress`, `std.extract`, `std.tar`, `lib/zip` | - |
 | `sqlite3`, `logging`, `argparse`, `unittest` | `lib/db`, `std.log`, `std.args`, `std.testkit` | - |
 | `subprocess os sys tempfile glob shutil` | `std.process`, `std.env`, `std.args`, `std.fsx`, `std.glob`, `std.shell` | - |
@@ -54,6 +54,6 @@ What still bends an ordinary program (language side, a library cannot fix it):
 ## 3. Most useful next steps
 
 1. `for (k, v) in m` and `for x in <call>` (compiler).
-2. JSON streaming / JSON lines.
-3. `lru_cache`, `Fraction`, `Decimal`, `difflib.get_close_matches`.
+2. `Vec[T].new()` with a `T` of an imported module (only `vec_new[T]()` compiles there).
+3. `lru_cache`, `Fraction`, `Decimal`.
 4. YAML subset, typed ndarray.

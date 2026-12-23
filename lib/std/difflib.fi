@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/difflib.fi -- std.difflib: similarity of two strings like CPython's
+// `difflib.SequenceMatcher(None, a, b)`, with the same numbers.
+//
+//     import std.difflib
+//
+//     let r: f64 = difflib.ratio("kitten", "sitting")            // 0.6153846...
+//     var out: Vec[str] = Vec[str].new()
+//     difflib.close_matches("appel", &names, 3, 0.6, &out)       // best first, "did you mean"
+//
+// Characters are code points. For line diffs and patches use `text.diff`.
+
+import std.rt
+import std.vec
+import std.core
+
+export { ratio, close_matches }
+
+// CPython's "autojunk": from this length on, characters of `b` that occur in more
+// than 1 % of it do not start a match.
+const AUTOJUNK_MIN: usize = 200
+
+struct Matcher {
+    a: Vec[u32],
+    b: Vec[u32],
+    popular: Vec[bool], // per position of b
+    prev: Vec[usize], // match lengths ending at the previous a position, shifted by one
+    cur: Vec[usize],
+}
+
+struct Block {
+    i: usize,
+    j: usize,
+    size: usize,
+}
+
+struct Window {
+    alo: usize,
+    ahi: usize,
+    blo: usize,
+    bhi: usize,
+}
+
+fn code_points(s: str, out: *mut Vec[u32]) {
+    let span = core.Span { p: s.p, n: s.n }
+    var i: usize = 0
+    while i < s.n {
+        let hit = core.utf8_read(span, i)
+        out.push(hit.cp)
+        i += hit.length
+    }
+}
+
+fn mark_popular(m: *mut Matcher) {
+    let n: usize = m.b.len()
+    var counts = Map[u32, usize].new()
+    for c in m.b { counts.set(c, counts.get(c) + 1) }
+    let limit: usize = n / 100 + 1
+    for c in m.b { m.popular.push(n >= AUTOJUNK_MIN && counts.get(c) > limit) }
+}
+
+fn matcher(a: str, b: str) -> Matcher {
+    var m = Matcher { a: Vec[u32].new(), b: Vec[u32].new(), popular: Vec[bool].new(),
+        prev: Vec[usize].new(), cur: Vec[usize].new() }
+    code_points(a, &m.a)
+    code_points(b, &m.b)
+    mark_popular(&m)
+    for _ in 0..m.b.len() + 1 {
+        m.prev.push(0)
+        m.cur.push(0)
+    }
+    return m
+}
+
+// Equal neighbours join the block even when they are popular (as in CPython).
+fn extend(m: *mut Matcher, r: Window, best: Block) -> Block {
+    var k: Block = best
+    while k.i > r.alo && k.j > r.blo && m.a[k.i - 1] == m.b[k.j - 1] {
+        k.i -= 1
+        k.j -= 1
+        k.size += 1
+    }
+    while k.i + k.size < r.ahi && k.j + k.size < r.bhi && m.a[k.i + k.size] == m.b[k.j + k.size] {
+        k.size += 1
+    }
+    return k
+}
+
+// The longest common block of the range; of several the one that starts first in a, then in b.
+fn longest(m: *mut Matcher, r: Window) -> Block {
+    var best = Block { i: r.alo, j: r.blo, size: 0 }
+    for j in r.blo..r.bhi + 1 { m.prev[j] = 0 }
+    for i in r.alo..r.ahi {
+        m.cur[r.blo] = 0
+        for j in r.blo..r.bhi {
+            var len: usize = 0
+            if m.a[i] == m.b[j] && !m.popular[j] { len = m.prev[j] + 1 }
+            m.cur[j + 1] = len
+            if len > best.size { best = Block { i: i + 1 - len, j: j + 1 - len, size: len } }
+        }
+        for j in r.blo..r.bhi + 1 { m.prev[j] = m.cur[j] }
+    }
+    return extend(m, r, best)
+}
+
+// Characters in the matching blocks: the longest one, then both sides of it.
+fn matched(m: *mut Matcher, r: Window) -> usize {
+    let k: Block = longest(m, r)
+    if k.size == 0 { return 0 }
+    var total: usize = k.size
+    if r.alo < k.i && r.blo < k.j {
+        total += matched(m, Window { alo: r.alo, ahi: k.i, blo: r.blo, bhi: k.j })
+    }
+    if k.i + k.size < r.ahi && k.j + k.size < r.bhi {
+        total += matched(m, Window { alo: k.i + k.size, ahi: r.ahi, blo: k.j + k.size, bhi: r.bhi })
+    }
+    return total
+}
+
+// 2 * matching characters / all characters, 1.0 for two empty strings.
+fn ratio(a: str, b: str) -> f64 {
+    var m: Matcher = matcher(a, b)
+    let total: usize = m.a.len() + m.b.len()
+    if total == 0 { return 1.0 }
+    let all = Window { alo: 0, ahi: m.a.len(), blo: 0, bhi: m.b.len() }
+    return 2.0 * (matched(&m, all) as f64) / (total as f64)
+}
+
+// Higher score first, equal scores by the larger string (heapq.nlargest on (score, x)).
+fn ranks_before(score: f64, x: str, other_score: f64, other: str) -> bool {
+    if score != other_score { return score > other_score }
+    let order = core.compare(core.Span { p: x.p, n: x.n }, core.Span { p: other.p, n: other.n })
+    return order > 0
+}
+
+// The up to `n` candidates with `ratio(candidate, word) >= cutoff`, best first.
+// `out` is replaced; its entries are views of the candidates.
+fn close_matches(word: str, candidates: *Vec[str], n: usize, cutoff: f64, out: *mut Vec[str]) {
+    var scores = Vec[f64].new()
+    out.clear()
+    for x in candidates {
+        let score: f64 = ratio(x, word)
+        if score < cutoff { continue }
+        var at: usize = out.len()
+        while at > 0 && ranks_before(score, x, scores[at - 1], out[at - 1]) { at -= 1 }
+        out.insert(at, x)
+        scores.insert(at, score)
+        if out.len() > n {
+            out.pop()
+            scores.pop()
+        }
+    }
+}

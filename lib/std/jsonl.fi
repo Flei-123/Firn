@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/jsonl.fi -- std.jsonl: read JSON Lines (one JSON document per line) piece by
+// piece, so that a large log needs only the memory of its longest line.
+//
+//     import std.jsonl
+//     import std.json
+//
+//     var r: jsonl.Reader = try jsonl.open("events.jsonl")
+//     var d: json.Json = json.json_new()
+//     var st: i32 = jsonl.next(&r, &d)
+//     while st == jsonl.DOC || st == jsonl.BAD {
+//         if st == jsonl.BAD { println(f"line {jsonl.line_number(&r)} is no JSON") }
+//         else { ... json.json_root(&d) ... }      // valid until the next `next`
+//         st = jsonl.next(&r, &d)
+//     }
+//     jsonl.close(&r)
+//
+// Blank lines are skipped. To write, append `json_write` output and "\n" to a file.
+
+import std.rt
+import std.fs
+import std.json
+
+export { Reader, END, DOC, BAD, FAILED, open, from_fd, next, line_number, close }
+
+const END: i32 = 0 // no more lines
+const DOC: i32 = 1 // the document is loaded
+const BAD: i32 = 2 // this line is no JSON; reading can go on
+const FAILED: i32 = 3 // the file cannot be read
+
+const CHUNK: usize = 65536
+const NOT_FOUND: usize = 0xFFFFFFFFFFFFFFFF
+
+struct Reader {
+    fd: i64,
+    owned: bool,
+    buf: rt.Buf, // unconsumed octets start at `at`
+    at: usize,
+    scanned: usize, // no line feed between `at` and here
+    line: usize,
+    eof: bool,
+}
+
+// A reader over a descriptor the caller keeps (0 = standard input).
+fn from_fd(fd: i64) -> Reader {
+    return Reader { fd: fd, owned: false, buf: rt.buf_new(), at: 0, scanned: 0, line: 0, eof: false }
+}
+
+fn open(path: str) -> FsError!Reader {
+    var r: Reader = from_fd(try fs.open_read(path))
+    r.owned = true
+    return r
+}
+
+fn close(r: *mut Reader) {
+    if r.owned { fs.close_fd(r.fd) }
+    rt.buf_free(&r.buf)
+}
+
+// The 1 based number of the line `next` handled last.
+fn line_number(r: *Reader) -> usize {
+    return r.line
+}
+
+fn find_feed(r: *mut Reader) -> usize {
+    let n: usize = rt.buf_len(&r.buf)
+    while r.scanned < n {
+        if rt.buf_at(&r.buf, r.scanned) == '\n' { return r.scanned }
+        r.scanned += 1
+    }
+    return NOT_FOUND
+}
+
+// Drops the consumed lines and appends the next chunk. False on a read error.
+fn refill(r: *mut Reader) -> bool {
+    var rest: rt.Buf = rt.buf_new()
+    let left: usize = rt.buf_len(&r.buf) - r.at
+    rt.buf_reserve_or_die(&rest, left + CHUNK)
+    rt.buf_push_bytes(&rest, rt.buf_ptr(&r.buf) + r.at as u64, left)
+    rt.buf_swap(&r.buf, &rest)
+    rt.buf_free(&rest)
+    r.scanned -= r.at
+    r.at = 0
+    let got: usize = fs.read_fd(r.fd, rt.buf_ptr(&r.buf) + left as u64, CHUNK) catch NOT_FOUND
+    if got == NOT_FOUND { return false }
+    rt.buf_set_len(&r.buf, left + got)
+    r.eof = got == 0
+    return true
+}
+
+fn is_blank(r: *Reader, from: usize, to: usize) -> bool {
+    for i in from..to {
+        let c: u8 = rt.buf_at(&r.buf, i)
+        if c != ' ' && c != '\t' && c != '\r' { return false }
+    }
+    return true
+}
+
+// Loads the next line into `d` and answers END, DOC, BAD or FAILED.
+fn next(r: *mut Reader, d: *mut json.Json) -> i32 {
+    while true {
+        var end: usize = find_feed(r)
+        if end == NOT_FOUND {
+            if !r.eof {
+                if !refill(r) { return FAILED }
+                continue
+            }
+            end = rt.buf_len(&r.buf)
+            if r.at == end { return END }
+        }
+        let start: usize = r.at
+        r.line += 1
+        r.at = if end < rt.buf_len(&r.buf) { end + 1 } else { end }
+        r.scanned = r.at
+        if is_blank(r, start, end) { continue }
+        let ok: bool = json.json_parse(d, rt.buf_ptr(&r.buf) + start as u64, end - start) catch false
+        return if ok { DOC } else { BAD }
+    }
+    return END
+}
