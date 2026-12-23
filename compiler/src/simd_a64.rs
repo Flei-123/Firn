@@ -412,6 +412,7 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         SimdKind::Add32 => bin(e, fr, "add", "4s", need(dst)?, args[0], args[1]),
         SimdKind::Add64 => bin(e, fr, "add", "2d", need(dst)?, args[0], args[1]),
         SimdKind::Sub32 => bin(e, fr, "sub", "4s", need(dst)?, args[0], args[1]),
+        SimdKind::Sub64 => bin(e, fr, "sub", "2d", need(dst)?, args[0], args[1]),
         // ROUND TEMPO 4: four `f32` at once. NEON writes the width on
         // the instruction, x86 in the name -- the same calculation.
         SimdKind::AddF32 => bin(e, fr, "fadd", "4s", need(dst)?, args[0], args[1]),

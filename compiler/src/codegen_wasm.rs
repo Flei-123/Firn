@@ -212,7 +212,7 @@ fn wasm_simd_kind(k: crate::simd::SimdKind) -> bool {
     matches!(
         k,
         K::Load | K::Store | K::Zero | K::FromU64 | K::GetU64 | K::GetU32 | K::GetU16 | K::SetU32
-            | K::Xor | K::And | K::Or | K::AndNot | K::Add8 | K::Add32 | K::Add64 | K::Sub32
+            | K::Xor | K::And | K::Or | K::AndNot | K::Add8 | K::Add32 | K::Add64 | K::Sub32 | K::Sub64
             | K::ShuffleB | K::Shuffle32 | K::AlignR | K::UnpackLo32 | K::UnpackHi32
             | K::UnpackLo64 | K::UnpackHi64 | K::ShlBytes | K::ShrBytes | K::Shl32 | K::Shr32
             | K::Shl64 | K::Shr64 | K::Blend16 | K::AesEnc | K::AesEncLast | K::AesDec
@@ -2929,7 +2929,7 @@ impl<'a> Fx<'a> {
                 self.ins(Ins::SimdLane(w::I32X4_REPLACE_LANE, imm & 3));
                 self.put(i, v);
             }
-            K::Xor | K::And | K::Or | K::Add8 | K::Add32 | K::Add64 | K::Sub32 => {
+            K::Xor | K::And | K::Or | K::Add8 | K::Add32 | K::Add64 | K::Sub32 | K::Sub64 => {
                 self.get(arg(0)?, v);
                 self.get(arg(1)?, v);
                 let op = match kind {
@@ -2939,6 +2939,7 @@ impl<'a> Fx<'a> {
                     K::Add8 => w::I8X16_ADD,
                     K::Add32 => w::I32X4_ADD,
                     K::Add64 => w::I64X2_ADD,
+                    K::Sub64 => w::I64X2_SUB,
                     _ => w::I32X4_SUB,
                 };
                 self.ins(Ins::SimdOp(op));

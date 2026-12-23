@@ -1071,6 +1071,7 @@ pub const I32X4_SUB: Simd = Simd(0xB1, "i32x4.sub");
 pub const I64X2_SHL: Simd = Simd(0xCB, "i64x2.shl");
 pub const I64X2_SHR_U: Simd = Simd(0xCD, "i64x2.shr_u");
 pub const I64X2_ADD: Simd = Simd(0xCE, "i64x2.add");
+pub const I64X2_SUB: Simd = Simd(0xD1, "i64x2.sub");
 pub const F32X4_ADD: Simd = Simd(0xE4, "f32x4.add");
 pub const F32X4_SUB: Simd = Simd(0xE5, "f32x4.sub");
 pub const F32X4_MUL: Simd = Simd(0xE6, "f32x4.mul");

@@ -4,6 +4,7 @@ use crate::fir::{BinOp, BlockId, CmpOp, FTy, Func, Inst, Op, Term, Val};
 use crate::fx::HashMap;
 use crate::simd::SimdKind;
 use crate::vectorize::{Plan, Step, UNROLL};
+use crate::vectorize_ops::{pair_kind, shift_add_kinds, LaneOp};
 
 struct Em<'a> {
     f: &'a mut Func,
@@ -147,18 +148,6 @@ fn any_of(em: &mut Em, alts: &[Cnd]) {
     em.cur = ok;
 }
 
-fn simd_kind(op: BinOp, ebits: u32) -> Option<SimdKind> {
-    Some(match (op, ebits) {
-        (BinOp::Add, 64) => SimdKind::Add64,
-        (BinOp::Add, 32) => SimdKind::Add32,
-        (BinOp::Sub, 32) => SimdKind::Sub32,
-        (BinOp::Xor, _) => SimdKind::Xor,
-        (BinOp::And, _) => SimdKind::And,
-        (BinOp::Or, _) => SimdKind::Or,
-        _ => return None,
-    })
-}
-
 pub(crate) fn apply(f: &mut Func, plan: &Plan) -> bool {
     let lanes = 128 / plan.ebits;
     let chunk = (lanes * UNROLL) as u64;
@@ -202,7 +191,11 @@ pub(crate) fn apply(f: &mut Func, plan: &Plan) -> bool {
 
         let mut pinit: Vec<Val> = Vec::new();
         for k in &plan.keys {
-            let b = em.mat(plan, k.base)?;
+            let mut b = em.mat(plan, k.base)?;
+            let from = em.f.val_types[b as usize];
+            if from != FTy::Ptr {
+                b = em.op(FTy::Ptr, Op::Cast { src: b, from });
+            }
             let off = em.make_const(FTy::I64, (plan.s + k.c) * k.e as i128);
             pinit.push(em.op(FTy::Ptr, Op::PtrAdd { base: b, off }));
         }
@@ -261,9 +254,11 @@ pub(crate) fn apply(f: &mut Func, plan: &Plan) -> bool {
         };
         for st in &plan.steps {
             match st {
-                Step::Bin { a, b, .. } => {
+                Step::Bin { a, b, op, .. } => {
                     need_splat(*a, &mut em, &mut splats)?;
-                    need_splat(*b, &mut em, &mut splats)?;
+                    if matches!(op, LaneOp::Pair(_)) {
+                        need_splat(*b, &mut em, &mut splats)?;
+                    }
                 }
                 Step::Store { val, .. } => need_splat(*val, &mut em, &mut splats)?,
                 _ => {}
@@ -313,12 +308,19 @@ pub(crate) fn apply(f: &mut Func, plan: &Plan) -> bool {
                         }
                     }
                     Step::Bin { dst, op, a, b } => {
-                        let ty = em.f.val_types[*dst as usize];
-                        let _ = ty;
                         let va = operand(&vmap, &splats, plan, *a, j)?;
-                        let vb = operand(&vmap, &splats, plan, *b, j)?;
-                        let kind = simd_kind(*op, plan.ebits)?;
-                        let v = em.simd(kind, vec![va, vb], 0, FTy::V128);
+                        let v = match op {
+                            LaneOp::Pair(kind) => {
+                                let vb = operand(&vmap, &splats, plan, *b, j)?;
+                                em.simd(*kind, vec![va, vb], 0, FTy::V128)
+                            }
+                            LaneOp::Shift(kind, k) => em.simd(*kind, vec![va], *k, FTy::V128),
+                            LaneOp::ShiftAdd(k) => {
+                                let (shl, add) = shift_add_kinds(plan.ebits);
+                                let scaled = em.simd(shl, vec![va], *k, FTy::V128);
+                                em.simd(add, vec![scaled, va], 0, FTy::V128)
+                            }
+                        };
                         vmap.insert((*dst, j), v);
                     }
                     Step::Store { key, val } => {
@@ -344,7 +346,7 @@ pub(crate) fn apply(f: &mut Func, plan: &Plan) -> bool {
                     }
                     Step::AccUpd { acc, x } => {
                         let vx = operand(&vmap, &splats, plan, *x, j)?;
-                        let kind = simd_kind(plan.accs[*acc].op, plan.ebits)?;
+                        let kind = pair_kind(plan.accs[*acc].op, plan.ebits)?;
                         let n = em.simd(kind, vec![aphi[*acc][j as usize], vx], 0, FTy::V128);
                         anext[*acc].push(n);
                     }
@@ -386,7 +388,7 @@ pub(crate) fn apply(f: &mut Func, plan: &Plan) -> bool {
             new_vals.insert(iv.phi, nv);
         }
         for (ai, a) in plan.accs.iter().enumerate() {
-            let kind = simd_kind(a.op, plan.ebits)?;
+            let kind = pair_kind(a.op, plan.ebits)?;
             let mut v = anext[ai][0];
             for &x in &anext[ai][1..] {
                 v = em.simd(kind, vec![v, x], 0, FTy::V128);

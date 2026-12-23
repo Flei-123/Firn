@@ -23,6 +23,7 @@ fn binary_mnemonic(kind: crate::simd::SimdKind) -> Option<&'static str> {
         K::Xor => "pxor",
         K::Add32 => "paddd",
         K::Sub32 => "psubd",
+        K::Sub64 => "psubq",
         K::UnpackLo32 => "punpckldq",
         K::UnpackHi32 => "punpckhdq",
         K::UnpackLo8 => "punpcklbw",

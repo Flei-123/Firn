@@ -2,6 +2,7 @@
 
 use crate::fir::{BinOp, CmpOp, FTy, Func, Op, Term, Val};
 use crate::fx::{HashMap, HashSet};
+use crate::vectorize_ops::{lane_op, LaneOp};
 
 pub(crate) const UNROLL: u32 = 2;
 const MAX_CHAIN: usize = 4;
@@ -50,7 +51,7 @@ pub(crate) struct Key {
 #[derive(Clone, Debug)]
 pub(crate) enum Step {
     Load { dst: Val, key: usize },
-    Bin { dst: Val, op: BinOp, a: Val, b: Val },
+    Bin { dst: Val, op: LaneOp, a: Val, b: Val },
     Store { key: usize, val: Val },
     AccUpd { acc: usize, x: Val },
 }
@@ -435,6 +436,10 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                             c_hi = c_hi.max(c - k);
                             cls.insert(d, Cls::Iv(c - k));
                         }
+                        // `p + i * 8` on integers, turned into a pointer afterwards
+                        (BinOp::Add, Cls::Inv, Cls::Idx(c, e)) if i.ty == FTy::U64 => {
+                            cls.insert(d, Cls::Addr(canon(&rep, *a), c, e));
+                        }
                         (BinOp::Mul, Cls::Iv(c), Cls::Inv) if i.ty == FTy::U64 => {
                             let k = *consts.get(bb)?;
                             if k <= 0 || k > 64 {
@@ -455,21 +460,11 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                             cls.insert(d, Cls::AccNext);
                             steps.push(Step::AccUpd { acc: ai, x: xv });
                         }
-                        (BinOp::Add | BinOp::Xor | BinOp::And | BinOp::Or, x, y)
-                            if matches!(x, Cls::Vec | Cls::Inv) && matches!(y, Cls::Vec | Cls::Inv) =>
-                        {
+                        (_, Cls::Vec | Cls::Inv, Cls::Vec | Cls::Inv) => {
+                            let lane = lane_op(*op, i.ty, consts.get(bb).copied())?;
                             set_bits(i.ty, &mut ebits)?;
                             cls.insert(d, Cls::Vec);
-                            steps.push(Step::Bin { dst: d, op: *op, a: *a, b: *bb });
-                        }
-                        (BinOp::Sub, x, y)
-                            if matches!(x, Cls::Vec | Cls::Inv)
-                                && matches!(y, Cls::Vec | Cls::Inv)
-                                && elem_bits(i.ty) == Some(32) =>
-                        {
-                            set_bits(i.ty, &mut ebits)?;
-                            cls.insert(d, Cls::Vec);
-                            steps.push(Step::Bin { dst: d, op: *op, a: *a, b: *bb });
+                            steps.push(Step::Bin { dst: d, op: lane, a: *a, b: *bb });
                         }
                         _ => return None,
                     }
@@ -480,6 +475,9 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                     }
                     Cls::Iv(c) if *from == FTy::I64 && ity.signed() && i.ty == FTy::U64 => {
                         cls.insert(d, Cls::Iv(c));
+                    }
+                    addr @ Cls::Addr(..) if *from == FTy::U64 && i.ty == FTy::Ptr => {
+                        cls.insert(d, addr);
                     }
                     Cls::Inv => {
                         cls.insert(d, Cls::Inv);

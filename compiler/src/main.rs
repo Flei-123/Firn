@@ -144,6 +144,7 @@ mod sroa;
 mod unroll;
 mod vectorize;
 mod vectorize_emit;
+mod vectorize_ops;
 mod vec2reg;
 mod vec2reg_single;
 mod ivsr;

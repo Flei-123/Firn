@@ -75,6 +75,7 @@ pub(crate) fn v128_ra_kind(k: crate::simd::SimdKind) -> bool {
             | K::Xor
             | K::Add32
             | K::Sub32
+            | K::Sub64
     )
 }
 
@@ -103,6 +104,7 @@ pub(crate) fn two_address_simd(k: crate::simd::SimdKind) -> bool {
             | K::Xor
             | K::Add32
             | K::Sub32
+            | K::Sub64
             | K::UnpackLo32
             | K::UnpackHi32
             | K::UnpackLo8

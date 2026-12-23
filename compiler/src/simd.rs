@@ -144,6 +144,7 @@ pub enum SimdKind {
     Add32,
     Add64,
     Sub32,
+    Sub64,
     // --- ROUND TEMPO 4: floating point, four `f32` at once ------------
     //
     // Only the three basic operations that the sound decoder needs, and they
@@ -322,6 +323,7 @@ static TABLE: &[Sig] = &[
     s("__v128_add32", SimdKind::Add32, &[P::V, P::V], None, Some(P::V)),
     s("__v128_add64", SimdKind::Add64, &[P::V, P::V], None, Some(P::V)),
     s("__v128_sub32", SimdKind::Sub32, &[P::V, P::V], None, Some(P::V)),
+    s("__v128_sub64", SimdKind::Sub64, &[P::V, P::V], None, Some(P::V)),
     s("__v128_addf32", SimdKind::AddF32, &[P::V, P::V], None, Some(P::V)),
     s("__v128_subf32", SimdKind::SubF32, &[P::V, P::V], None, Some(P::V)),
     s("__v128_mulf32", SimdKind::MulF32, &[P::V, P::V], None, Some(P::V)),
@@ -1283,6 +1285,7 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         SimdKind::Add32 => bin(e, fr, "paddd", need(dst)?, args[0], args[1]),
         SimdKind::Add64 => bin(e, fr, "paddq", need(dst)?, args[0], args[1]),
         SimdKind::Sub32 => bin(e, fr, "psubd", need(dst)?, args[0], args[1]),
+        SimdKind::Sub64 => bin(e, fr, "psubq", need(dst)?, args[0], args[1]),
         SimdKind::AddF32 => bin(e, fr, "addps", need(dst)?, args[0], args[1]),
         SimdKind::SubF32 => bin(e, fr, "subps", need(dst)?, args[0], args[1]),
         SimdKind::MulF32 => bin(e, fr, "mulps", need(dst)?, args[0], args[1]),
