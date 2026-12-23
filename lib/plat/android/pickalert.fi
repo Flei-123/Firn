@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/plat/android/pickalert.fi -- AN AlertDialog on the invisible activity org.firn.FirnPick (message / confirm of the
+// services). NativeActivity cannot listen to a dialog; FirnPick implements DialogInterface.OnClickListener and
+// OnDismissListener (tools/android/servicedex_main.fi), its two natives land here.
+//
+// A helper of pickreq.fi (app thread: set_alert, pressed) and pick.fi (main thread: show). The dialog only reports WHICH
+// button was pressed; what a button means is the caller's business.
+//
+// The activity handles configuration changes itself, so a rotation keeps the dialog; sent to the background it stays
+// with the activity. Should Android destroy the activity anyway, the new instance shows the dialog again.
+import android.jnicall
+import plat.android.jstring
+import plat.android.pickstate
+
+export {
+    set_alert, show, pressed, PRESSED_NONE, PRESSED_POSITIVE, PRESSED_NEGATIVE, PRESSED_NEUTRAL,
+    Java_org_firn_FirnPick_onClick,
+    Java_org_firn_FirnPick_onDismiss,
+}
+
+const PRESSED_NONE: i32 = 0 // closed by Back or a touch outside
+const PRESSED_POSITIVE: i32 = -1 // DialogInterface.BUTTON_POSITIVE
+const PRESSED_NEGATIVE: i32 = -2
+const PRESSED_NEUTRAL: i32 = -3
+const TITLE_CAP: usize = 512
+const TEXT_CAP: usize = 8192
+const LABEL_CAP: usize = 32
+const THEME: i32 = 16974545 // android.R.style.Theme_DeviceDefault_Dialog_Alert (FirnPick's own theme is translucent)
+
+static mut G_TITLE: [u8; 512] = [0; 512]
+static mut G_TITLE_N: usize = 0
+static mut G_TEXT: [u8; 8192] = [0; 8192]
+static mut G_TEXT_N: usize = 0
+static mut G_LABELS: [u8; 96] = [0; 96] // positive, negative, neutral: LABEL_CAP octets each
+static mut G_LABEL_N: [usize; 3] = [0; 3]
+static mut G_PRESSED: i32 = 0
+
+#[no_gc]
+fn keep(to: u64, cap: usize, p: u64, n: usize) -> bool {
+    if n > cap {
+        return false
+    }
+    var i: usize = 0
+    while i < n {
+        *((to + i as u64) as *mut u8) = *((p + i as u64) as *mut u8)
+        i = i + 1
+    }
+    return true
+}
+
+#[no_gc]
+fn label(slot: usize, text: str) -> bool {
+    G_LABEL_N[slot] = text.n
+    return keep(((&G_LABELS[0]) as u64) + (slot * LABEL_CAP) as u64, LABEL_CAP, text.p as u64, text.n)
+}
+
+// app thread: the next dialog. An empty label = no such button. False: a text is too long.
+#[no_gc]
+fn set_alert(title: str, text: str, positive: str, negative: str, neutral: str) -> bool {
+    G_TITLE_N = title.n
+    G_TEXT_N = text.n
+    return keep((&G_TITLE[0]) as u64, TITLE_CAP, title.p as u64, title.n) && keep((&G_TEXT[0]) as u64, TEXT_CAP, text.p as u64, text.n)
+    && label(0, positive) && label(1, negative) && label(2, neutral)
+}
+
+#[no_gc]
+fn pressed() -> i32 { return G_PRESSED }
+
+#[no_gc]
+fn meth(env: u64, c: u64, name: str, sig: str) -> u64 {
+    return jnicall.j_method(env, c, name.p as u64, sig.p as u64)
+}
+
+// builder.method(text[, listener]) for the methods that return the builder
+#[no_gc]
+fn set_part(env: u64, b: u64, bc: u64, method: str, sig: str, value: u64, listener: u64) {
+    var a: [u64; 2] = [0; 2]
+    a[0] = value
+    a[1] = listener
+    let r: u64 = jnicall.j_obj(env, b, meth(env, bc, method, sig), (&a[0]) as u64)
+}
+
+#[no_gc]
+fn add_button(env: u64, b: u64, bc: u64, method: str, slot: usize, pa: u64) {
+    if G_LABEL_N[slot] == 0 {
+        return
+    }
+    let text: u64 = jstring.new_string(env, ((&G_LABELS[0]) as u64) + (slot * LABEL_CAP) as u64, G_LABEL_N[slot])
+    set_part(env, b, bc, method,
+        "(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;\0",
+        text, pa)
+}
+
+// main thread, from FirnPick.pick(): builds and shows the dialog. False when Android refuses.
+#[no_gc]
+fn show(env: u64, pa: u64) -> bool {
+    G_PRESSED = PRESSED_NONE
+    let bc: u64 = jnicall.j_class(env, "android/app/AlertDialog$Builder\0".p as u64)
+    var a: [u64; 2] = [0; 2]
+    a[0] = pa
+    a[1] = (THEME as i64 as u64) & 4294967295
+    let b: u64 = jnicall.j_new(env, bc, meth(env, bc, "<init>\0", "(Landroid/content/Context;I)V\0"), (&a[0]) as u64)
+    let title: u64 = jstring.new_string(env, (&G_TITLE[0]) as u64, G_TITLE_N)
+    let text: u64 = jstring.new_string(env, (&G_TEXT[0]) as u64, G_TEXT_N)
+    if b == 0 || title == 0 || text == 0 {
+        return false
+    }
+    let one: str = "(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;\0"
+    set_part(env, b, bc, "setTitle\0", one, title, 0)
+    set_part(env, b, bc, "setMessage\0", one, text, 0)
+    add_button(env, b, bc, "setPositiveButton\0", 0, pa)
+    add_button(env, b, bc, "setNegativeButton\0", 1, pa)
+    add_button(env, b, bc, "setNeutralButton\0", 2, pa)
+    set_part(env, b, bc, "setOnDismissListener\0",
+        "(Landroid/content/DialogInterface$OnDismissListener;)Landroid/app/AlertDialog$Builder;\0", pa, 0)
+    let dialog: u64 = jnicall.j_obj(env, b, meth(env, bc, "show\0", "()Landroid/app/AlertDialog;\0"), (&a[0]) as u64)
+    return dialog != 0
+}
+
+// FirnPick.onClick(dialog, which): Android dismisses the dialog right after.
+#[export_c]
+#[no_gc]
+fn Java_org_firn_FirnPick_onClick(env: u64, pa: u64, dialog: u64, which: i32) {
+    G_PRESSED = which
+}
+
+// FirnPick.onDismiss(dialog): a button, Back or a touch outside closed it. The one place that answers.
+#[export_c]
+#[no_gc]
+fn Java_org_firn_FirnPick_onDismiss(env: u64, pa: u64, dialog: u64) {
+    if G_PRESSED == PRESSED_NONE {
+        pickstate.publish(pickstate.P_NONE)
+    } else {
+        pickstate.publish(pickstate.P_READY)
+    }
+    let c: u64 = jnicall.j_obj_class(env, pa)
+    var a: [u64; 1] = [0; 1]
+    let done: bool = jnicall.j_void(env, pa, meth(env, c, "finish\0", "()V\0"), (&a[0]) as u64)
+}

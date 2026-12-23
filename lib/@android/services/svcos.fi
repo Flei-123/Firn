@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/@android/services/svcos.fi -- the services backend on Android (picked instead of lib/services/svcos.fi).
+//
+// Every question to the user runs on org.firn.FirnPick (plat.android.pickreq): the call only starts it, the outcome
+// arrives when svc.poll / svc.pending run os_pump(). One activity, so ONE question at a time: a second one is BUSY.
+// File pickers and dialogs need an APK built with `tools/android/build.sh --pick`.
+import std.rt
+import std.str
+import std.dialog
+import android.activity
+import plat.android.pickreq
+import plat.android.pickfile
+import plat.android.pickdoc
+import plat.android.pickalert
+import plat.android.pickstate
+import services.svc
+import services.svcclipos
+
+export {
+    os_name, os_caps, os_open_requests, os_host_event,
+    os_file_open, os_file_save, os_clip_copy, os_clip_paste, os_message, os_confirm, os_pump,
+}
+
+static mut g_id: u32 = 0 // the open question, 0 = none
+static mut g_op: u32 = 0 // the reply it gets: OP_FILE_END, OP_FILE_SAVED or OP_ANSWER
+static mut g_buttons: i32 = 0 // the button set of the open dialog
+
+fn os_name() -> str {
+    return "android"
+}
+
+fn os_caps() -> u32 {
+    var c: u32 = svc.CAP_STORAGE | svc.CAP_DIR_LIST | svc.CAP_DIR_MUTATE | svcclipos.caps()
+    if activity.activity_on() {
+        c = c | svc.CAP_FILE_OPEN | svc.CAP_FILE_SAVE | svc.CAP_DIALOG | svc.CAP_ASYNC_HOST
+    }
+    return c
+}
+
+fn os_open_requests() -> usize {
+    if g_id != 0 as u32 {
+        return 1
+    }
+    return 0
+}
+
+// Answers come from the activity's main thread, not through svc.host_event.
+fn os_host_event(kind: u32, status: u32, id: u32, q: str, p: u64, n: usize) -> bool {
+    return false
+}
+
+// Before a request starts: is it possible, and is the activity free?
+fn ready() -> i32 {
+    if !activity.activity_on() {
+        return svc.NO_BACKEND
+    }
+    if g_id != 0 as u32 {
+        return svc.BUSY
+    }
+    return svc.OK
+}
+
+// What pickreq answered; when the question is on its way, `op` is the reply it will get.
+fn started(r: i32, op: u32, id: *mut u32) -> i32 {
+    unsafe {
+        if r == pickreq.REQ_BUSY {
+            return svc.BUSY // the app's own photo or attachment picker is open
+        }
+        if r != pickreq.REQ_OK {
+            return svc.FAILED
+        }
+        g_id = svc.next_id()
+        g_op = op
+        *id = g_id
+        return svc.OK
+    }
+}
+
+fn os_file_open(accept: str, multiple: bool, id: *mut u32) -> i32 {
+    let s: i32 = ready()
+    if s != svc.OK {
+        return s
+    }
+    return started(pickreq.open_documents(accept, multiple), svc.OP_FILE_END, id)
+}
+
+fn os_file_save(name: str, mime: str, p: u64, n: usize, id: *mut u32) -> i32 {
+    let s: i32 = ready()
+    if s != svc.OK {
+        return s
+    }
+    var m: str = mime
+    if m.length() == 0 {
+        m = "application/octet-stream"
+    }
+    return started(pickreq.create_document(name, m, p, n), svc.OP_FILE_SAVED, id)
+}
+
+fn os_clip_copy(s: str) -> i32 {
+    return svcclipos.copy(s)
+}
+
+fn os_clip_paste(id: *mut u32) -> i32 {
+    return svcclipos.paste(id)
+}
+
+fn os_message(kind: i32, title: str, text: str, buttons: i32, id: *mut u32) -> i32 {
+    let s: i32 = ready()
+    if s != svc.OK {
+        return s
+    }
+    var positive: str = "OK"
+    var negative: str = ""
+    var neutral: str = ""
+    if buttons == dialog.BTNS_OK_CANCEL {
+        negative = "Cancel"
+    }
+    if buttons == dialog.BTNS_YES_NO || buttons == dialog.BTNS_YES_NO_CANCEL {
+        positive = "Yes"
+        negative = "No"
+    }
+    if buttons == dialog.BTNS_YES_NO_CANCEL {
+        neutral = "Cancel"
+    }
+    g_buttons = buttons
+    return started(pickreq.alert(title, text, positive, negative, neutral), svc.OP_ANSWER, id)
+}
+
+fn os_confirm(title: str, text: str, id: *mut u32) -> i32 {
+    return os_message(dialog.KIND_QUESTION, title, text, dialog.BTNS_YES_NO, id)
+}
+
+// the ANS_* of the button that was pressed, for the dialog's button set
+fn answer_of(pressed: i32) -> i32 {
+    let yes_no: bool = g_buttons == dialog.BTNS_YES_NO || g_buttons == dialog.BTNS_YES_NO_CANCEL
+    if pressed == pickalert.PRESSED_POSITIVE {
+        if yes_no {
+            return dialog.ANS_YES
+        }
+        return dialog.ANS_OK
+    }
+    if pressed == pickalert.PRESSED_NEGATIVE && yes_no {
+        return dialog.ANS_NO
+    }
+    return dialog.ANS_CANCEL
+}
+
+fn status_of(state: i32) -> i32 {
+    if state == pickstate.P_READY {
+        return svc.OK
+    }
+    if state == pickstate.P_NONE {
+        return svc.CANCELED
+    }
+    return svc.FAILED
+}
+
+fn view(p: u64, n: usize) -> str {
+    return str { p: p as *mut u8, n: n }
+}
+
+fn deliver_files(status: i32) {
+    var count: usize = 0
+    if status == svc.OK {
+        count = pickfile.count()
+    }
+    var i: usize = 0
+    while i < count {
+        var name: u64 = 0 as u64
+        var name_n: usize = 0
+        var p: u64 = 0 as u64
+        var n: usize = 0
+        var s: i32 = svc.FAILED
+        if pickfile.item(i, &name, &name_n, &p, &n) {
+            s = svc.OK
+        }
+        svc.push_reply(g_id, svc.OP_FILE_ITEM, s, i as u32, view(name, name_n), p, n)
+        i = i + 1
+    }
+    svc.push_reply(g_id, svc.OP_FILE_END, status, count as u32, "", 0, 0)
+}
+
+fn deliver_saved(status: i32) {
+    var name: u64 = 0 as u64
+    var n: usize = 0
+    pickdoc.saved_name(&name, &n)
+    svc.push_reply(g_id, svc.OP_FILE_SAVED, status, 0 as u32, view(name, n), 0, 0)
+}
+
+fn deliver_answer(status: i32) {
+    var index: u32 = 0 as u32
+    if status == svc.OK {
+        index = answer_of(pickalert.pressed()) as u32
+    }
+    svc.push_reply(g_id, svc.OP_ANSWER, status, index, "", 0, 0)
+}
+
+// Turns a finished question into its replies.
+fn os_pump() {
+    if g_id == 0 as u32 {
+        return
+    }
+    let state: i32 = pickstate.state()
+    if state == pickstate.P_WAIT {
+        return
+    }
+    let status: i32 = status_of(state)
+    if g_op == svc.OP_FILE_END {
+        deliver_files(status)
+    } else if g_op == svc.OP_FILE_SAVED {
+        deliver_saved(status)
+    } else {
+        deliver_answer(status)
+    }
+    pickstate.finish_read()
+    g_id = 0 as u32
+}

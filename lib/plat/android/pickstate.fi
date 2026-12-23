@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/plat/android/pickstate.fi -- what the invisible activity org.firn.FirnPick is doing: ONE request at a time.
+//
+// The app thread opens a request (begin) and reads the outcome (state, finish_read); Android's main thread runs the
+// request inside FirnPick and publishes the outcome (publish). Users: pick.fi, pickreq.fi, pickalert.fi, pickdoc.fi.
+// A helper of those files; programs do not import it.
+
+export {
+    begin, publish, state, mode, claim_launch, finish_read, request_mode,
+    P_IDLE, P_WAIT, P_READY, P_NONE, P_FAIL,
+    M_PHOTO, M_FILE, M_DOC_OPEN, M_DOC_CREATE, M_ALERT,
+}
+
+const P_IDLE: i32 = 0
+const P_WAIT: i32 = 1
+const P_READY: i32 = 2
+const P_NONE: i32 = 3 // the user chose nothing (cancel)
+const P_FAIL: i32 = 4
+
+const M_PHOTO: u32 = 0
+const M_FILE: u32 = 1 // any file for an upload (GET_CONTENT)
+const M_DOC_OPEN: u32 = 2 // services: ACTION_OPEN_DOCUMENT
+const M_DOC_CREATE: u32 = 3 // services: ACTION_CREATE_DOCUMENT
+const M_ALERT: u32 = 4 // services: AlertDialog
+
+static mut G_STATE: i32 = 0
+static mut G_MODE: u32 = 0
+static mut G_LAUNCHED: bool = false
+static mut G_SEQ: u64 = 0
+
+// The two threads share plain statics, so each side passes a full barrier (`lock xadd` / ldaxr-stlxr) before it
+// trusts or hands over the outcome: the octets of a result must be visible before P_READY is.
+#[no_gc]
+fn barrier() {
+    let seen: u64 = __atomic_add((&G_SEQ) as *mut u64, 1)
+}
+
+// false while FirnPick is still open for somebody (the caller answers "busy")
+#[no_gc]
+fn begin(m: u32) -> bool {
+    barrier()
+    if G_STATE == P_WAIT {
+        return false
+    }
+    G_MODE = m
+    G_LAUNCHED = false
+    G_STATE = P_WAIT
+    barrier()
+    return true
+}
+
+#[no_gc]
+fn publish(s: i32) {
+    barrier()
+    G_STATE = s
+    barrier()
+}
+
+#[no_gc]
+fn state() -> i32 {
+    barrier()
+    return G_STATE
+}
+
+#[no_gc]
+fn mode() -> u32 { return G_MODE }
+
+// true for the services requests (their outcome is read through pickreq.fi, not through pick.pick_poll)
+#[no_gc]
+fn request_mode() -> bool { return G_MODE >= M_DOC_OPEN }
+
+// Android may destroy FirnPick behind another screen and create it again; a chooser must only be started once per
+// request (the answer comes to the new instance).
+#[no_gc]
+fn claim_launch() -> bool {
+    if G_LAUNCHED {
+        return false
+    }
+    G_LAUNCHED = true
+    return true
+}
+
+#[no_gc]
+fn finish_read() {
+    G_STATE = P_IDLE
+    barrier()
+}

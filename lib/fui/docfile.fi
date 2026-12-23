@@ -7,7 +7,7 @@ import fui.editor
 
 export {
     CMD_NONE, CMD_OPEN, CMD_SAVE, CMD_SAVE_AS, ACT_NONE, ACT_LOADED, ACT_SAVED, ACT_FAILED,
-    init, command_of, mark, dirty, name, set_name, guard, request_open, request_save, take, waiting, reset,
+    init, command_of, mark, dirty, name, set_name, request_open, request_save, take, waiting, reset,
 }
 
 const SLOTS: usize = 64
@@ -23,6 +23,7 @@ const ACT_FAILED: u32 = 3
 const PENDING_NONE: u32 = 0
 const PENDING_OPEN: u32 = 1
 const PENDING_SAVE: u32 = 2
+const PENDING_DISCARD: u32 = 3 // asked "discard the changes?", the open follows a yes
 const LETTER_O: u32 = 111
 const LETTER_S: u32 = 115
 const CASE_GAP: u32 = 32
@@ -37,6 +38,8 @@ static mut D_NAME: [u64; 64] = [0; 64]
 static mut P_KIND: u32 = 0
 static mut P_SLOT: usize = 0
 static mut P_HASH: u64 = 0
+static mut P_TITLE: rt.Buf = rt.Buf { ptr: 0, len: 0, cap: 0 } // the open that waits for the discard answer
+static mut P_FILTERS: rt.Buf = rt.Buf { ptr: 0, len: 0, cap: 0 }
 
 fn init(app: str) -> bool {
     return svc.set_app(app) == svc.OK
@@ -141,24 +144,47 @@ fn set_name(slot: usize, file: str) {
     }
 }
 
-fn guard(slot: usize, text: str) -> bool {
-    if !dirty(slot, text) {
-        return true
-    }
-    return services.confirm(DISCARD_TITLE, DISCARD_TEXT)
-}
-
-fn request_open(slot: usize, text: str, title: str, filters: str) -> bool {
-    if P_KIND != PENDING_NONE || !guard(slot, text) {
-        return false
-    }
+fn start_open(title: str, filters: str) -> bool {
     P_KIND = PENDING_OPEN
-    P_SLOT = slot
     if services.open_request(title, filters) {
         return true
     }
     P_KIND = PENDING_NONE
     return false
+}
+
+fn hold(into: *mut rt.Buf, s: str) {
+    unsafe {
+        rt.buf_clear(into)
+        rt.buf_push_bytes(into, s.p as u64, s.n)
+    }
+}
+
+// true: on its way. Unsaved changes are asked about first; take() starts the picker after a yes.
+fn request_open(slot: usize, text: str, title: str, filters: str) -> bool {
+    if P_KIND != PENDING_NONE {
+        return false
+    }
+    P_SLOT = slot
+    if !dirty(slot, text) {
+        return start_open(title, filters)
+    }
+    hold(&P_TITLE, title)
+    hold(&P_FILTERS, filters)
+    if !services.confirm(DISCARD_TITLE, DISCARD_TEXT) {
+        return false
+    }
+    P_KIND = PENDING_DISCARD
+    return true
+}
+
+fn take_discard(ev: *mut services.SvcEvent) {
+    unsafe {
+        P_KIND = PENDING_NONE
+        if (*ev).status == services.ANS_YES as u32 {
+            start_open(rt.buf_str(&P_TITLE), rt.buf_str(&P_FILTERS))
+        }
+    }
 }
 
 fn request_save(slot: usize, suggest: str, text: str, save_as: bool) -> bool {
@@ -218,6 +244,10 @@ fn take(ev: *mut services.SvcEvent, slot: *mut usize) -> u32 {
     unsafe {
         if P_KIND == PENDING_NONE || !services.next(ev) {
             return ACT_NONE
+        }
+        if (*ev).kind == services.EV_ANSWER && P_KIND == PENDING_DISCARD {
+            take_discard(ev)
+            return take(ev, slot)
         }
         if (*ev).kind == services.EV_OPENED && P_KIND == PENDING_OPEN {
             return take_opened(ev, slot)

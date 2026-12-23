@@ -16,6 +16,7 @@ CAPS_ALL_NATIVE=703
 CAPS_HEADLESS=672
 CAPS_WEB=511
 CAPS_WINDOWS_HEADLESS=684
+CAPS_ANDROID=767 # an app with a window; tools/services/android_live.sh reads it here
 fails=0
 
 make_fakes() {
@@ -135,5 +136,9 @@ done
 run_windows "${WINE_LEVEL:-dev}"
 compile_android x86_64-android
 compile_android aarch64-android
+# the emulator leg is opt-in: it needs KVM and a few minutes
+if [ "${ANDROID_LIVE:-0}" = 1 ]; then
+    FIRNC="$FIRNC" bash "$ROOT/tools/services/android_live.sh" || fails=$((fails + 1))
+fi
 echo "services conformance: $fails failing runs"
 [ "$fails" -eq 0 ]

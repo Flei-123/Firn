@@ -25,9 +25,9 @@ The contract WRAPS what exists; it builds nothing twice:
 | `services.svcdir` | `lib/services/svcdir.fi` | `list`, `pick`, `next_entry`, `push_entry`, `DirEntry` |
 | `services.svcmut` | `lib/services/svcmut.fi` | `make_dir`, `rename`, `remove` (file or empty folder), `valid_name`; new statuses `EXISTS`, `NOT_EMPTY`; web `NO_BACKEND` |
 | `fui.fsbackend` | `lib/fui/fsbackend.fi` | app-side choice between `svcdir`/`svcmut` and the in-memory `fui.memtree`; `native_available()` = `CAP_DIR_LIST` and `CAP_DIR_MUTATE` |
-| backend (native) | `lib/services/svcos.fi` | wraps std.dialog / std.clipboard / std.fs / plat.fileio |
-| backend (Windows) | `lib/services/svcos.fi` (same file as native) | `std.dialog` win32 (comdlg32 / user32), `std.clipboard` win32, `plat.fileio` |
-| backend (Android) | `lib/services/svcos.fi` with `lib/@android/std/*` | dialogs answer `NO_BACKEND` (no windowless picker), clipboard `std.clipboard`, `plat.fileio` share |
+| backend (native) | `lib/services/svcos.fi` | wraps std.dialog / std.fs; clipboard in `services.svcclipos` |
+| backend (Windows) | `lib/services/svcos.fi` (same file as native) | `std.dialog` win32 (comdlg32 / user32), `std.clipboard` win32 |
+| backend (Android) | `lib/@android/services/svcos.fi` | Storage Access Framework and `AlertDialog` on the activity `org.firn.FirnPick` (`plat.android.pickreq`); clipboard through `std.clipboard` (ClipboardManager) |
 | backend (browser) | `lib/@web/services/svcos.fi` | wraps plat.webdialog / webclip / webdownload / plat.web store; `from_web_event` |
 | backend (OrientOS) | not in this repo: Osum `kernel/user/services/svcosum.fi` (below) | |
 
@@ -36,7 +36,8 @@ Apps import the four service modules (and `svc` for `poll`); `svcos` is picked b
 
 ## Error model
 
-Every call returns an `i32` status, never crashes, never blocks longer than the user's answer to a dialog.
+Every call returns an `i32` status, never crashes, never blocks longer than the user's answer to a dialog (on
+Android it does not block at all).
 Numbers 0-3 are the ones of `std.dialog`.
 
 | const | value | meaning |
@@ -45,30 +46,31 @@ Numbers 0-3 are the ones of `std.dialog`.
 | `svc.CANCELED` | 1 | the user closed the dialog |
 | `svc.NO_BACKEND` | 2 | this system cannot do it (no display, no helper, no host import); see `caps()` |
 | `svc.FAILED` | 3 | tried, did not work (I/O error, host refused) |
-| `svc.BUSY` | 4 | an async request of the same kind is still open (browser: one file open, one clipboard read) |
+| `svc.BUSY` | 4 | a request is still open (browser: one file open, one clipboard read; Android: ONE question to the user of any kind) |
 | `svc.NOT_FOUND` | 5 | storage key absent; clipboard empty or of another type |
 | `svc.INVALID` | 6 | bad argument (key/app name rules, size limit) |
 
 `svc.status_name(s) -> str` gives `"ok"`, `"canceled"`, `"no-backend"`, `"failed"`, `"busy"`, `"not-found"`, `"invalid"`.
 
-## Sync vs async
+## Calls and replies
 
-| call | kind | why |
+| call | answer | |
 |---|---|---|
-| `svcfile.save(name, mime, p, n) -> i32` | sync | download / save dialog answer at once |
-| `svcfile.open(accept, multiple, id: *mut u32) -> i32` | **async** | browser upload arrives later |
-| `svcclip.copy_text(s) -> i32` | sync | browser: allowed inside a user gesture |
-| `svcclip.paste_text(id: *mut u32) -> i32` | **async** | browser clipboard read is a promise |
-| `svcdialog.message(kind, title, text, buttons, answer: *mut i32) -> i32` | sync | |
-| `svcdialog.confirm(title, text, yes: *mut bool) -> i32` | sync | |
-| `svcstore.get(key, out: *mut rt.Buf) -> i32`, `set(key, value: str)`, `remove(key)`, `has(key) -> bool` | sync | |
-| `svcdir.list(path, out: *mut rt.Buf) -> i32` | sync | `OK`, `NOT_FOUND`, `DENIED`, `NOT_DIR`, `INVALID`, `NO_BACKEND` (web) |
-| `svcdir.pick(id: *mut u32) -> i32` | **async** | web only: the user picks a directory, its tree becomes listable (see below); native `NO_BACKEND` |
-| `svcdir.next_entry(buf, pos: *mut usize, e: *mut DirEntry) -> bool` | sync | records `name`, `is_dir`, `is_link`, `broken`, `size`, `mtime_ns`; name valid while `buf` lives |
+| `svcfile.open(accept, multiple, id: *mut u32) -> i32` | **reply** `OP_FILE_ITEM`…, `OP_FILE_END` | |
+| `svcfile.save(name, mime, p, n, id: *mut u32) -> i32` | **reply** `OP_FILE_SAVED` | the content is copied before the call returns |
+| `svcdialog.message(kind, title, text, buttons, id: *mut u32) -> i32` | **reply** `OP_ANSWER` | |
+| `svcdialog.confirm(title, text, id: *mut u32) -> i32` | **reply** `OP_ANSWER` | `ANS_YES` / `ANS_NO` |
+| `svcclip.paste_text(id: *mut u32) -> i32` | **reply** `OP_CLIP_TEXT` | browser clipboard read is a promise |
+| `svcclip.copy_text(s) -> i32` | at once | browser: allowed inside a user gesture |
+| `svcstore.get(key, out: *mut rt.Buf) -> i32`, `set(key, value: str)`, `remove(key)`, `has(key) -> bool` | at once | |
+| `svcdir.list(path, out: *mut rt.Buf) -> i32` | at once | `OK`, `NOT_FOUND`, `DENIED`, `NOT_DIR`, `INVALID`, `NO_BACKEND` (web) |
+| `svcdir.pick(id: *mut u32) -> i32` | **reply** `OP_DIR_PICKED` | web only: the user picks a directory, its tree becomes listable (see below); native `NO_BACKEND` |
+| `svcdir.next_entry(buf, pos: *mut usize, e: *mut DirEntry) -> bool` | at once | records `name`, `is_dir`, `is_link`, `broken`, `size`, `mtime_ns`; name valid while `buf` lives |
 
-ASYNC = request + reply. The request returns `OK` and a request id (> 0) and the result comes as one or more
-`svc.Reply` through `svc.poll`. Native backends answer at once: the replies are queued before the request returns,
-so the SAME loop works everywhere:
+Everything that asks the user is request + reply on EVERY backend. The request returns `OK` and a request id (> 0);
+`NO_BACKEND`, `BUSY`, `INVALID` and `FAILED` mean that no reply will come. The outcome (including `CANCELED`) arrives as
+`svc.Reply` through `svc.poll`. Where the answer exists at once (Linux, Windows, browser dialogs and downloads) it is
+queued before the request returns, so the SAME loop works everywhere:
 
 ```
 import std.rt
@@ -78,9 +80,11 @@ import services.svcfile
 var id: u32 = 0 as u32
 if svcfile.open(".txt,.md", true, &id) == svc.OK { ... }
 var r: svc.Reply = svc.reply_new()
-while svc.poll(&r) {                 // each frame / after each host event
-    if r.op == svc.OP_FILE_ITEM { /* r.index, rt.buf_str(&r.name), r.data */ }
+while svc.poll(&r) {                 // each frame / wake; never wait in a loop for a reply
+    if r.op == svc.OP_FILE_ITEM { /* r.index, r.status, rt.buf_str(&r.name), r.data */ }
     if r.op == svc.OP_FILE_END { /* r.status OK (r.index = count) | CANCELED | FAILED */ }
+    if r.op == svc.OP_FILE_SAVED { /* r.status OK (r.name) | CANCELED | FAILED */ }
+    if r.op == svc.OP_ANSWER { /* r.status OK: r.index = ANS_* | CANCELED (closed without a button) */ }
     if r.op == svc.OP_CLIP_TEXT { /* r.status OK: r.data = UTF-8 | NOT_FOUND */ }
 }
 svc.reply_free(&r)
@@ -92,55 +96,60 @@ fn reply_new() -> Reply
 fn reply_free(r: *mut Reply)
 fn poll(r: *mut Reply) -> bool          // false = queue empty; r's buffers are cleared and refilled
 fn pending() -> usize                   // queued replies
-fn open_requests() -> usize             // async requests still waiting for the host
+fn open_requests() -> usize             // requests still waiting for their answer
 ```
 
-Ops: `OP_FILE_ITEM` (1) one opened file, `OP_FILE_END` (2) end of a file open, `OP_CLIP_TEXT` (3) clipboard text.
+Ops: `OP_FILE_ITEM` (1) one opened file, `OP_FILE_END` (2) end of a file open, `OP_CLIP_TEXT` (3) clipboard text,
+`OP_DIR_PICKED` (4), `OP_FILE_SAVED` (5), `OP_ANSWER` (6).
+
+`poll` and `pending` first let the backend collect what arrived since the last call (`svcos.os_pump`, only Android has
+something to do there). An app that wants a reply without user input wakes itself while it waits
+(`app.set_extra_wake`).
 
 Host events (browser): the page loop hands every `web.WE_DIALOG` / `web.WE_CLIP` to
 `svcos.from_web_event(e: *mut hostev.HostEvent) -> bool` (true = consumed). The portable form, present in every backend,
 is `svc.host_event(kind, status, id, q: str, p: u64, n: usize) -> bool` (kind `svc.HOST_DIALOG` / `svc.HOST_CLIP`,
-fields as in `plat.hostev.HostEvent`); native backends never need it and it answers `false` there when nothing is open.
+fields as in `plat.hostev.HostEvent`); native and Android backends answer `false`.
 A file item is any WE_DIALOG while a file open is waiting, except `"color"`, `"notify-click"`, `"notify-close"`.
 
 ## Capabilities
 
 `svc.caps() -> u32`, a bit set, decided at run time (a native program without a display has no dialogs):
 
-| bit | const | native Linux | Windows | Android | browser | OrientOS (Osum `svcosum`) |
+| bit | const | native Linux | Windows | Android (app with a window) | browser | OrientOS (Osum `svcosum`) |
 |---|---|---|---|---|---|---|
-| 1 | `CAP_FILE_OPEN` | dialog backend (zenity/kdialog/dialogd) | yes | no | yes | with `/bin/dialogd` |
-| 2 | `CAP_FILE_SAVE` | dialog backend | yes | `fio_available()` (share sheet) | yes (download) | with `/bin/dialogd` |
-| 4 | `CAP_CLIP_WRITE` | `std.clipboard` backend != none | yes | no (window layer only) | yes | with `xfer` |
-| 8 | `CAP_CLIP_READ` | same | yes | no | yes (async, may ask permission) | with `xfer` |
-| 16 | `CAP_DIALOG` | dialog backend | yes | no | yes (alert/confirm) | with `/bin/dialogd` |
+| 1 | `CAP_FILE_OPEN` | dialog backend (zenity/kdialog/dialogd) | yes | yes (`--pick` APK) | yes | with `/bin/dialogd` |
+| 2 | `CAP_FILE_SAVE` | dialog backend | yes | yes (`--pick` APK) | yes (download) | with `/bin/dialogd` |
+| 4 | `CAP_CLIP_WRITE` | `std.clipboard` backend != none | yes | yes (ClipboardManager) | yes | with `xfer` |
+| 8 | `CAP_CLIP_READ` | same | yes | yes (only the app in front may read) | yes (async, may ask permission) | with `xfer` |
+| 16 | `CAP_DIALOG` | dialog backend | yes | yes (`--pick` APK) | yes (alert/confirm) | with `/bin/dialogd` |
 | 32 | `CAP_STORAGE` | yes | yes | yes | yes | yes |
-| 64 | `CAP_ASYNC_HOST` | no | no | no | yes: replies need host events | yes (declared; replies queued at once today) |
+| 64 | `CAP_ASYNC_HOST` | no | no | yes: replies arrive later | yes: replies need host events | yes (declared; replies queued at once today) |
 | 128 | `CAP_DIR_LIST` | yes | yes | yes (app files dir) | yes (picked tree only) | no |
 | 256 | `CAP_DIR_PICK` | no | no | no | yes | no |
 | 512 | `CAP_DIR_MUTATE` | yes | yes | yes (app files dir) | no | no |
 
-Measured by `tools/services/conformance.sh`: Linux 703 with helpers / 672 headless, Windows 684 headless (Wine), browser 511.
-Android is derived from `os_caps` (672, plus 2 when `fio_available()`), not measured on a device.
+Measured: Linux 703 with helpers / 672 headless, Windows 684 headless (Wine), browser 511
+(`tools/services/conformance.sh`); Android app 767 (`tools/services/android_live.sh`, emulator).
 
-`svc.has(cap) -> bool`, `svc.backend_name() -> str` (`"native"`, `"web"`).
+`svc.has(cap) -> bool`, `svc.backend_name() -> str` (`"native"`, `"web"`, `"android"`).
 A call whose capability is missing answers `NO_BACKEND` and changes nothing (the conformance test checks exactly that).
 
 ## Target x service x status
 
 `ok` = runs and is checked by the named gate; `compile` = only compiled; `no` = answers `NO_BACKEND`; `-` = not built.
 
-| service | native Linux | Windows (Wine) | browser | Android | OrientOS (Osum) |
+| service | native Linux | Windows (Wine) | browser | Android (emulator) | OrientOS (Osum) |
 |---|---|---|---|---|---|
-| file open | ok (dialog helper) | ok (comdlg32 under Wine, `win_live.py`, `dialog_check_win.py`) | ok (upload) | no | ok (`dialogd`, Osum gate `svcconf`) |
-| file save | ok | ok | ok (download) | compile (share sheet, needs `fio_available()`) | ok |
-| clipboard | ok (`xclip` stand-in) | ok (headless caps) | ok (async) | no | ok (`xfer`) |
-| dialog (message/confirm) | ok | ok | ok | no | ok (`dialogd`) |
-| storage | ok | ok | ok (localStorage) | compile | ok |
+| file open | ok (dialog helper) | ok (comdlg32 under Wine, `win_live.py`, `dialog_check_win.py`) | ok (upload) | ok (`android_live.sh`) | ok (`dialogd`, Osum gate `svcconf`) |
+| file save | ok | ok | ok (download) | ok | ok |
+| clipboard | ok (`xclip` stand-in) | ok (headless caps) | ok (async) | ok (between two apps) | ok (`xfer`) |
+| dialog (message/confirm) | ok | ok | ok | ok | ok (`dialogd`) |
+| storage | ok | ok | ok (localStorage) | ok | ok |
 | dir list | ok | ok | ok (picked tree) | compile | - |
 | dir pick | no | no | ok | no | - |
 | dir mutate | ok | ok | no | compile | - |
-| gate | `conformance.sh` (dev, release-safe, release-fast) | `conformance.sh` + Wine | `conformance.sh` + `tools/wasm/run.mjs` | `conformance.sh` compile | Osum `svcconf`, `servicesguest` |
+| gate | `conformance.sh` (dev, release-safe, release-fast) | `conformance.sh` + Wine | `conformance.sh` + `tools/wasm/run.mjs` | `conformance.sh` compile, `android_live.sh` (in `tools/android/accept.sh`) | Osum `svcconf`, `servicesguest` |
 
 One fUi app on all of them: `examples/fui_apps/svcdemo` (open, save, copy, paste, message, confirm, storage counter, directory
 list through `fui.services`); `fui build examples/fui_apps/svcdemo --targets native,web --verify` is part of
@@ -162,16 +171,17 @@ list through `fui.services`); `fui build examples/fui_apps/svcdemo --targets nat
   clipboard copy then paste. `conformance.sh` runs it after the headless leg; `tools/desktop/run.sh` step 15d too.
   Folder choice has no service call on desktop (`svcdir.pick` is browser and Android only); `std.dialog.pick_folder`
   is covered by `tools/dialog/dialog_check_win.py`. The dialogs are Wine's comdlg32, not Microsoft's.
-- Android: `conformance.sh` compiles the conformance program for `x86_64-android` and `aarch64-android` (`--pic -c`);
-  `tools/fui/run.sh` stage 18p8b runs it, so a break of the Android build of `lib/services` turns the full run red.
-  There has been no emulator run.
-- Android gap (documented, not built): no windowless file picker or message dialog. `lib/@android/std/dialogos.fi`
-  and `lib/@android/std/clipboard.fi` answer `NO_BACKEND` / `false`, so `CAP_FILE_OPEN`, `CAP_DIALOG` and both clipboard
-  bits are off; `svcfile.save` works through the share sheet only when `fileio.fio_available()`. A real picker needs the
-  window layer (`startActivityForResult` for `ACTION_OPEN_DOCUMENT` / `ACTION_CREATE_DOCUMENT`, answer in
-  `onActivityResult`), an Activity-side `ClipboardManager` call for the clipboard and an `AlertDialog` for message/confirm;
-  all three answer asynchronously, so the Android backend must set `CAP_ASYNC_HOST` and feed `svc.host_event`.
-  Tracked in the fUi roadmap together with the Android app host (r87).
+- Android: every question to the user runs on the invisible activity `org.firn.FirnPick`, which Firn writes into
+  `classes.dex` (`tools/android/servicedex_main.fi`; build the APK with `tools/android/build.sh --pick`,
+  `screenapp.sh` does). Open = `ACTION_OPEN_DOCUMENT` (accept list mapped to MIME types; one unknown extension offers
+  every file), save = `ACTION_CREATE_DOCUMENT`, message/confirm = `AlertDialog` with the buttons OK / Cancel / Yes / No
+  (English). No storage permission is needed. Limits: one question at a time (`BUSY`, the app's own photo or
+  attachment picker counts); 20 MB per open (all files together) and per save (more = `FAILED`); at most 64 files;
+  dialog text up to 4096 UTF-16 units; a question asked while the app is in the background answers `FAILED`.
+  A rotation or a trip to the home screen keeps the open dialog and its answer; if Android kills the whole app process
+  the question is gone with it. `std.dialog` (blocking) stays `NO_BACKEND` on Android: the app thread must not wait.
+  Checked by `tools/services/conformance.sh` (compile, `x86_64-android` and `aarch64-android`) and on the emulator by
+  `tools/services/android_live.sh`. NOT tested on a real phone.
 
 ## Directory listing in the browser
 
@@ -232,8 +242,9 @@ names are global by last component. So the backend is NOT `lib/@orientos/service
 | `svcdir` / `svcmut` | none | missing: `CAP_DIR_LIST`/`CAP_DIR_MUTATE` stay off; fUi apps must use `fui.fsbackend` memory mode |
 | `svc.host_event` | none | missing: replies are queued before the call returns |
 
-Differences from the native backend: `file_save` also queues `OP_FILE_ITEM` (name) + `OP_FILE_END`; one item for
-`multiple`; no `BUSY`. Merging the two code bases (Osum modules named like the Firn ones, Firn `lib/@osum/` directory
+Differences from the native backend: one item for `multiple`; no `BUSY`. Osum still has the OLD call shapes for the
+three questions: `file_save` queues `OP_FILE_ITEM` (name) + `OP_FILE_END` instead of `OP_FILE_SAVED`, and `message` /
+`confirm` return their answer through a pointer instead of `OP_ANSWER`. Moving Osum to this contract is open. Merging the two code bases (Osum modules named like the Firn ones, Firn `lib/@osum/` directory
 selected by a new target) needs a compiler target and an Osum pin lift: roadmap items in the fUi project.
 
 ## Tests

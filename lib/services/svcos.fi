@@ -4,13 +4,12 @@ import std.str
 import std.fs
 import std.env
 import std.dialog
-import std.clipboard
-import plat.fileio
 import services.svc
+import services.svcclipos
 
 export {
     os_name, os_caps, os_open_requests, os_host_event,
-    os_file_open, os_file_save, os_clip_copy, os_clip_paste, os_message, os_confirm,
+    os_file_open, os_file_save, os_clip_copy, os_clip_paste, os_message, os_confirm, os_pump,
 }
 
 const FILE_MAX: usize = 268435456
@@ -23,21 +22,12 @@ fn dialogs_available() -> bool {
     return dialog.backend_name() != "none" && env.get("FIRN_SERVICES_HEADLESS") == ""
 }
 
-fn clipboard_available() -> bool {
-    return clipboard.backend_name() != "none"
-}
-
 fn os_caps() -> u32 {
     var c: u32 = svc.CAP_STORAGE | svc.CAP_DIR_LIST | svc.CAP_DIR_MUTATE
     if dialogs_available() {
         c = c | svc.CAP_FILE_OPEN | svc.CAP_FILE_SAVE | svc.CAP_DIALOG
-    } else if fileio.fio_available() {
-        c = c | svc.CAP_FILE_SAVE
     }
-    if clipboard_available() {
-        c = c | svc.CAP_CLIP_WRITE | svc.CAP_CLIP_READ
-    }
-    return c
+    return c | svcclipos.caps()
 }
 
 fn os_open_requests() -> usize {
@@ -161,22 +151,25 @@ fn end_status(r: i32) -> i32 {
     return svc.FAILED
 }
 
-fn os_file_save(name: str, mime: str, p: u64, n: usize) -> i32 {
-    if !dialogs_available() {
-        if fileio.fio_available() {
-            return ok_or_failed(fileio.fio_share(p, n, name, mime))
+fn os_file_save(name: str, mime: str, p: u64, n: usize, id: *mut u32) -> i32 {
+    unsafe {
+        if !dialogs_available() {
+            return svc.NO_BACKEND
         }
-        return svc.NO_BACKEND
+        var path: rt.Buf = rt.buf_new()
+        let r: i32 = dialog.save_file("Save", "", name, "", &path)
+        var s: i32 = end_status(r)
+        var saved: str = name
+        if r == dialog.OK {
+            let done: bool = fs.write_atomic(rt.buf_str(&path), p, n) catch false
+            s = ok_or_failed(done)
+            saved = base_name(rt.buf_str(&path))
+        }
+        *id = svc.next_id()
+        svc.push_reply(*id, svc.OP_FILE_SAVED, s, 0 as u32, saved, 0, 0)
+        rt.buf_free(&path)
+        return svc.OK
     }
-    var path: rt.Buf = rt.buf_new()
-    let r: i32 = dialog.save_file("Save", "", name, "", &path)
-    var s: i32 = end_status(r)
-    if r == dialog.OK {
-        let done: bool = fs.write_atomic(rt.buf_str(&path), p, n) catch false
-        s = ok_or_failed(done)
-    }
-    rt.buf_free(&path)
-    return s
 }
 
 fn ok_or_failed(ok: bool) -> i32 {
@@ -187,39 +180,48 @@ fn ok_or_failed(ok: bool) -> i32 {
 }
 
 fn os_clip_copy(s: str) -> i32 {
-    if !clipboard_available() {
-        return svc.NO_BACKEND
-    }
-    return ok_or_failed(clipboard.copy_text(s))
+    return svcclipos.copy(s)
 }
 
 fn os_clip_paste(id: *mut u32) -> i32 {
+    return svcclipos.paste(id)
+}
+
+// a std.dialog outcome as an OP_ANSWER reply; the answer counts only when a button was pressed
+fn answered(r: i32, answer: i32, id: *mut u32) -> i32 {
     unsafe {
-        if !clipboard_available() {
-            return svc.NO_BACKEND
+        var index: u32 = 0 as u32
+        if r == dialog.OK {
+            index = answer as u32
         }
         *id = svc.next_id()
-        var out: rt.Buf = rt.buf_new()
-        if clipboard.paste_text(&out) {
-            svc.push_reply(*id, svc.OP_CLIP_TEXT, svc.OK, 0 as u32, "text/plain", rt.buf_ptr(&out), rt.buf_len(&out))
-        } else {
-            svc.push_reply(*id, svc.OP_CLIP_TEXT, svc.NOT_FOUND, 0 as u32, "text/plain", 0, 0)
-        }
-        rt.buf_free(&out)
+        svc.push_reply(*id, svc.OP_ANSWER, end_status(r), index, "", 0, 0)
         return svc.OK
     }
 }
 
-fn os_message(kind: i32, title: str, text: str, buttons: i32, answer: *mut i32) -> i32 {
+fn os_message(kind: i32, title: str, text: str, buttons: i32, id: *mut u32) -> i32 {
     if !dialogs_available() {
         return svc.NO_BACKEND
     }
-    return end_status(dialog.message(kind, title, text, buttons, answer))
+    var answer: i32 = 0
+    let r: i32 = dialog.message(kind, title, text, buttons, &answer)
+    return answered(r, answer, id)
 }
 
-fn os_confirm(title: str, text: str, yes: *mut bool) -> i32 {
+fn os_confirm(title: str, text: str, id: *mut u32) -> i32 {
     if !dialogs_available() {
         return svc.NO_BACKEND
     }
-    return end_status(dialog.confirm(title, text, yes))
+    var yes: bool = false
+    let r: i32 = dialog.confirm(title, text, &yes)
+    var answer: i32 = dialog.ANS_NO
+    if yes {
+        answer = dialog.ANS_YES
+    }
+    return answered(r, answer, id)
+}
+
+// Every native answer is queued inside the call that asked.
+fn os_pump() {
 }

@@ -4,6 +4,7 @@
 #
 #   bash tools/android/screenapp.sh <app> [build.sh options]
 #
+# --pick is always on: a fUi app's file pickers and dialogs (lib/services) run on the activity it adds.
 # Inter (lib/fui/fonts) and the app assets (examples/fui_apps/data) travel in the APK's assets/;
 # plat.uifont and plat.assetio read them through the AssetManager. Default output:
 # /root/jarvis-android-builds/fui-screen/<app>-<abi>.apk, ABI x86_64 (emulator); `--abi arm64` for a phone.
@@ -30,4 +31,4 @@ cp "$ASSETS_DIR"/* "$STAGE/" 2>/dev/null || true
 OUTDIR=${OUTDIR:-/root/jarvis-android-builds/fui-screen}
 mkdir -p "$OUTDIR"
 bash tools/android/build.sh "$APP_MAIN" --name "$APP_TITLE" --package "$APP_ID" \
-    --abi "$ABI" --assets "$STAGE" --out "$OUTDIR/$APP-$ABI.apk" ${ARGS[@]+"${ARGS[@]}"}
+    --abi "$ABI" --assets "$STAGE" --pick --out "$OUTDIR/$APP-$ABI.apk" ${ARGS[@]+"${ARGS[@]}"}

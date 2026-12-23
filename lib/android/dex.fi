@@ -102,7 +102,7 @@ import std.crypto.sha1
 export {
     dex_neu, dex_free, dex_error,
     dex_str, dex_typ, dex_proto, dex_field, dex_method, dex_class,
-    dex_member, dex_code, dex_op10x, dex_op11x, dex_op11n, dex_op21c,
+    dex_implements, dex_member, dex_code, dex_op10x, dex_op11x, dex_op11n, dex_op21c,
     dex_op22c, dex_op35c, dex_build, dex_l8,
     ACC_PUBLIC, ACC_PRIVATE, ACC_PROTECTED, ACC_STATIC, ACC_FINAL,
     ACC_NATIVE, ACC_ABSTRACT, ACC_CONSTRUCTOR,
@@ -173,6 +173,7 @@ const MAX_KLS: usize = 8
 const MAX_GLD: usize = 128
 const MAX_COD: usize = 32
 const MAX_INS: usize = 512
+const MAX_IFC: usize = 8 // interfaces implemented, over all classes
 
 // This much space the working set gets. `heap` is an `mmap`; the
 // pages cost something only when they are touched.
@@ -231,6 +232,10 @@ struct Dex {
     c_sup: [u32; 8],
     c_pos: [u32; 8], // Dateiversatz des class_data_item
     c_n: usize,
+    i_cls: [u32; 8], // interfaces: implementing class ...
+    i_typ: [u32; 8], // ... and the implemented type
+    i_pos: [u32; 8], // file offset of each CLASS's interface type_list (0 = none)
+    i_n: usize,
 
     // The members of a class (fields and methods), in the
     // order of entry. When writing they are picked out per class
@@ -601,6 +606,67 @@ fn dex_class(d: u64, typ: u32, acc: u32, sup: u32) -> u32 {
         (*p).c_sup[k] = sup
         (*p).c_n = k + 1
         return k as u32
+    }
+}
+
+// `class kls implements typ` (kls from dex_class, typ from dex_typ).
+#[no_gc]
+fn dex_implements(d: u64, kls: u32, typ: u32) {
+    unsafe {
+        let p: *mut Dex = d as *mut Dex
+        if (*p).i_n >= MAX_IFC {
+            wrong(p)
+            return
+        }
+        (*p).i_cls[(*p).i_n] = kls
+        (*p).i_typ[(*p).i_n] = typ
+        (*p).i_n = (*p).i_n + 1
+    }
+}
+
+// One type_list per class that implements something, its types ascending (the verifier wants them sorted). Writes
+// from `start` (after the parameter lists, the same map section); answers the new end, 0 when `cap` is too small.
+#[no_gc]
+fn write_interfaces(p: *mut Dex, aus: u64, start: usize, cap: usize, lists: *mut usize) -> usize {
+    unsafe {
+        var at: usize = start
+        var k: usize = 0
+        while k < (*p).c_n {
+            var ids: [u32; 8] = [0; 8]
+            var n: usize = 0
+            var i: usize = 0
+            while i < (*p).i_n {
+                if (*p).i_cls[i] as usize == k {
+                    let id: u32 = (*p).t_neu[(*p).i_typ[i] as usize]
+                    var j: usize = n
+                    while j > 0 && ids[j - 1] > id {
+                        ids[j] = ids[j - 1]
+                        j = j - 1
+                    }
+                    ids[j] = id
+                    n = n + 1
+                }
+                i = i + 1
+            }
+            (*p).i_pos[k] = 0 as u32
+            if n > 0 {
+                at = aufvier(at)
+                if at + 4 + 2 * n > cap {
+                    return 0
+                }
+                (*p).i_pos[k] = at as u32
+                w32(aus, at, n as u32)
+                var m: usize = 0
+                while m < n {
+                    w16(aus, at + 4 + 2 * m, ids[m])
+                    m = m + 1
+                }
+                at = at + 4 + 2 * n
+                *lists = *lists + 1
+            }
+            k = k + 1
+        }
+        return at
     }
 }
 
@@ -1276,6 +1342,11 @@ fn dex_build(d: u64, aus: u64, cap: usize) -> usize {
             k = k + 1
         }
 
+        at = write_interfaces(p, aus, at, cap, &tl_n)
+        if at == 0 {
+            return 0
+        }
+
         // -------------------------------------------- 2. die code_items
         // the first code_item sits ALIGNED; the map_list entry must name that offset (an unaligned map offset is refused by ART on Android 16)
         let co_von: usize = aufvier(at)
@@ -1459,7 +1530,7 @@ fn dex_build(d: u64, aus: u64, cap: usize) -> usize {
             w32(aus, b, (*p).t_neu[(*p).c_typ[a6] as usize])
             w32(aus, b + 4, (*p).c_acc[a6])
             w32(aus, b + 8, (*p).t_neu[(*p).c_sup[a6] as usize])
-            w32(aus, b + 12, 0 as u32) // interfaces_off
+            w32(aus, b + 12, (*p).i_pos[a6]) // interfaces_off
             w32(aus, b + 16, 4294967295 as u32) // source_file_idx = NO_INDEX
             w32(aus, b + 20, 0 as u32) // annotations_off
             w32(aus, b + 24, (*p).c_pos[a6])

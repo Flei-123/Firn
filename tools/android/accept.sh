@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MPL-2.0
-# tools/android/accept.sh -- the Android acceptance run: gallery, ime inject, keyboard and swipe checks one after
+# tools/android/accept.sh -- the Android acceptance run: gallery, ime inject, keyboard, swipe and services checks one after
 # another on the SAME emulator, one summary line at the end.
 #
 #   bash tools/android/accept.sh                    boots its own emulator (port ACCEPT_PORT, default 5590) and kills it at the end
 #   SERIAL=emulator-5554 bash tools/android/accept.sh   uses a running device
-#   ACCEPT_ONLY="swipe ime" bash tools/android/accept.sh   runs only the named checks (gallery ime keyboard swipe)
+#   ACCEPT_ONLY="swipe ime" bash tools/android/accept.sh   runs only the named checks (gallery ime keyboard swipe services)
 #   OUT=<dir> keeps the logs of every check (default: a temp dir that is removed)
 set -uo pipefail
 cd "$(dirname "$0")/../.."
@@ -15,7 +15,7 @@ export FIRNLIB=$ROOT/lib FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
 KEEP_OUT=${OUT:-}
 WORK=${OUT:-$(mktemp -d)}
 mkdir -p "$WORK"
-ONLY=${ACCEPT_ONLY:-"gallery ime keyboard swipe"}
+ONLY=${ACCEPT_ONLY:-"gallery ime keyboard swipe services"}
 EMU_PID=""
 OWN_SERIAL=""
 
@@ -90,9 +90,10 @@ run_check gallery build_gallery
 run_check ime bash tools/android/ime_inject_check.sh
 run_check keyboard bash tools/android/keyboard_check.sh
 run_check swipe bash tools/android/swipe_check.sh
+run_check services bash tools/services/android_live.sh
 
 SUMMARY=""
-for n in gallery ime keyboard swipe; do
+for n in gallery ime keyboard swipe services; do
     [ -n "${RESULT[$n]:-}" ] && SUMMARY="$SUMMARY $n=${RESULT[$n]}"
 done
 echo "ANDROID ACCEPT: $PASS passed, $FAIL failed ($SUMMARY )"

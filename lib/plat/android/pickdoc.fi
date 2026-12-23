@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/plat/android/pickdoc.fi -- THE SYSTEM'S DOCUMENT PICKER for the services (Storage Access Framework): open with
+// ACTION_OPEN_DOCUMENT, save with ACTION_CREATE_DOCUMENT. No storage permission is needed for either.
+//
+// A helper of pickreq.fi (the app thread fills the request: set_open / set_save) and of pick.fi (FirnPick calls
+// launch() on the main thread and write_result() when a document was created). The answer of an open is read by
+// pickfile.result().
+import android.jnicall
+import plat.android.jstring
+import plat.android.pickfile
+import plat.android.pickstate
+
+export { set_open, set_save, launch, write_result, saved_name }
+
+const REQ_DOC: i32 = 8
+const RESULT_OK: i32 = -1
+const CHUNK: usize = 65536
+const ACCEPT_CAP: usize = 512
+const NAME_CAP: usize = 256
+const MIME_CAP: usize = 128
+const EXT_CAP: usize = 16
+const TYPES_MAX: usize = 16
+
+static mut G_ACCEPT: [u8; 512] = [0; 512] // ".png,.jpg" (open)
+static mut G_ACCEPT_N: usize = 0
+static mut G_MULTIPLE: bool = false
+static mut G_NAME: [u8; 256] = [0; 256] // suggested name (save), then the name the document got
+static mut G_NAME_N: usize = 0
+static mut G_MIME: [u8; 128] = [0; 128]
+static mut G_MIME_N: usize = 0
+static mut G_SIZE: usize = 0 // octets to save, held in pickfile.mapping()
+
+#[no_gc]
+fn copy(to: u64, p: u64, n: usize) {
+    var i: usize = 0
+    while i < n {
+        *((to + i as u64) as *mut u8) = *((p + i as u64) as *mut u8)
+        i = i + 1
+    }
+}
+
+// app thread: what the next open offers. False when the list is too long.
+#[no_gc]
+fn set_open(accept: u64, n: usize, multiple: bool) -> bool {
+    if n > ACCEPT_CAP {
+        return false
+    }
+    copy((&G_ACCEPT[0]) as u64, accept, n)
+    G_ACCEPT_N = n
+    G_MULTIPLE = multiple
+    return true
+}
+
+// app thread: what the next save writes (the octets are copied). False: name or content too large.
+#[no_gc]
+fn set_save(name: u64, name_n: usize, mime: u64, mime_n: usize, p: u64, n: usize) -> bool {
+    if name_n > NAME_CAP || mime_n > MIME_CAP || n > pickfile.FILE_MAX || pickfile.mapping() == 0 {
+        return false
+    }
+    copy((&G_NAME[0]) as u64, name, name_n)
+    G_NAME_N = name_n
+    copy((&G_MIME[0]) as u64, mime, mime_n)
+    G_MIME_N = mime_n
+    copy(pickfile.mapping(), p, n)
+    G_SIZE = n
+    return true
+}
+
+// the name of the document a save created (valid until the next request)
+#[no_gc]
+fn saved_name(out: *mut u64, n: *mut usize) {
+    *out = (&G_NAME[0]) as u64
+    *n = G_NAME_N
+}
+
+#[no_gc]
+fn meth(env: u64, c: u64, name: str, sig: str) -> u64 {
+    return jnicall.j_method(env, c, name.p as u64, sig.p as u64)
+}
+
+#[no_gc]
+fn jlit(env: u64, s: str) -> u64 {
+    return jnicall.j_str(env, s.p as u64)
+}
+
+// intent.method(string) for the builder methods that return the intent
+#[no_gc]
+fn with_string(env: u64, ci: u64, it: u64, method: str, value: u64) {
+    var a: [u64; 1] = [0; 1]
+    a[0] = value
+    let r: u64 = jnicall.j_obj(env, it, meth(env, ci, method, "(Ljava/lang/String;)Landroid/content/Intent;\0"), (&a[0]) as u64)
+}
+
+#[no_gc]
+fn new_intent(env: u64, ci: u64, action: str) -> u64 {
+    var a: [u64; 1] = [0; 1]
+    a[0] = jlit(env, action)
+    let it: u64 = jnicall.j_new(env, ci, meth(env, ci, "<init>\0", "(Ljava/lang/String;)V\0"), (&a[0]) as u64)
+    with_string(env, ci, it, "addCategory\0", jlit(env, "android.intent.category.OPENABLE\0"))
+    return it
+}
+
+// The MIME type Android knows for one extension ("png"), 0 when it knows none.
+#[no_gc]
+fn mime_of(env: u64, ext: u64, n: usize) -> u64 {
+    let cm: u64 = jnicall.j_class(env, "android/webkit/MimeTypeMap\0".p as u64)
+    let get: u64 = jnicall.j_smethod(env, cm, "getSingleton\0".p as u64, "()Landroid/webkit/MimeTypeMap;\0".p as u64)
+    var a: [u64; 1] = [0; 1]
+    let map: u64 = jnicall.j_sobj(env, cm, get, (&a[0]) as u64)
+    a[0] = jstring.new_string(env, ext, n)
+    return jnicall.j_obj(env, map, meth(env, cm, "getMimeTypeFromExtension\0", "(Ljava/lang/String;)Ljava/lang/String;\0"),
+        (&a[0]) as u64)
+}
+
+// The MIME types behind ".png,.jpg" into out; their count. 0 = offer every file (no list, or one entry is unknown:
+// a filter must never hide a file the program asked for).
+#[no_gc]
+fn mime_types(env: u64, out: *mut [u64; 16]) -> usize {
+    var count: usize = 0
+    var ext: [u8; 16] = [0; 16]
+    var n: usize = 0
+    var i: usize = 0
+    while i <= G_ACCEPT_N {
+        var c: u8 = 44 as u8 // ',' also ends the last entry
+        if i < G_ACCEPT_N {
+            c = G_ACCEPT[i]
+        }
+        if c == 44 as u8 {
+            if n > 0 {
+                let m: u64 = mime_of(env, (&ext[0]) as u64, n)
+                if m == 0 || count == TYPES_MAX {
+                    return 0
+                }
+                (*out)[count] = m
+                count = count + 1
+            }
+            n = 0
+        } else if c != 46 as u8 && c != 32 as u8 { // skip '.' and ' '
+            if n == EXT_CAP {
+                return 0
+            }
+            ext[n] = c
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+// EXTRA_MIME_TYPES: the picker offers any of them
+#[no_gc]
+fn put_types(env: u64, ci: u64, it: u64, types: *mut [u64; 16], count: usize) {
+    let list: u64 = jnicall.j_array_new(env, jnicall.j_class(env, "java/lang/String\0".p as u64), count)
+    var i: usize = 0
+    while i < count {
+        let set: bool = jnicall.j_array_set(env, list, i, (*types)[i])
+        i = i + 1
+    }
+    var a: [u64; 2] = [0; 2]
+    a[0] = jlit(env, "android.intent.extra.MIME_TYPES\0")
+    a[1] = list
+    let r: u64 = jnicall.j_obj(env, it, meth(env, ci, "putExtra\0", "(Ljava/lang/String;[Ljava/lang/String;)Landroid/content/Intent;\0"),
+        (&a[0]) as u64)
+}
+
+#[no_gc]
+fn open_intent(env: u64, ci: u64) -> u64 {
+    let it: u64 = new_intent(env, ci, "android.intent.action.OPEN_DOCUMENT\0")
+    var types: [u64; 16] = [0; 16]
+    let count: usize = mime_types(env, &types)
+    if count == 1 {
+        with_string(env, ci, it, "setType\0", types[0])
+    } else {
+        with_string(env, ci, it, "setType\0", jlit(env, "*/*\0"))
+    }
+    if count > 1 {
+        put_types(env, ci, it, &types, count)
+    }
+    if G_MULTIPLE {
+        var a: [u64; 2] = [0; 2]
+        a[0] = jlit(env, "android.intent.extra.ALLOW_MULTIPLE\0")
+        a[1] = 1
+        let r: u64 = jnicall.j_obj(env, it, meth(env, ci, "putExtra\0", "(Ljava/lang/String;Z)Landroid/content/Intent;\0"), (&a[0]) as u64)
+    }
+    return it
+}
+
+#[no_gc]
+fn create_intent(env: u64, ci: u64) -> u64 {
+    let it: u64 = new_intent(env, ci, "android.intent.action.CREATE_DOCUMENT\0")
+    with_string(env, ci, it, "setType\0", jstring.new_string(env, (&G_MIME[0]) as u64, G_MIME_N))
+    var a: [u64; 2] = [0; 2]
+    a[0] = jlit(env, "android.intent.extra.TITLE\0")
+    a[1] = jstring.new_string(env, (&G_NAME[0]) as u64, G_NAME_N)
+    let r: u64 = jnicall.j_obj(env, it, meth(env, ci, "putExtra\0", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;\0"),
+        (&a[0]) as u64)
+    return it
+}
+
+// main thread, from FirnPick: the picker of the current request. False when Android refuses.
+#[no_gc]
+fn launch(env: u64, pa: u64) -> bool {
+    let ci: u64 = jnicall.j_class(env, "android/content/Intent\0".p as u64)
+    var it: u64 = 0
+    if pickstate.mode() == pickstate.M_DOC_CREATE {
+        it = create_intent(env, ci)
+    } else {
+        it = open_intent(env, ci)
+    }
+    var a: [u64; 2] = [0; 2]
+    a[0] = it
+    a[1] = (REQ_DOC as i64 as u64) & 4294967295
+    let pc: u64 = jnicall.j_obj_class(env, pa)
+    return jnicall.j_void(env, pa, meth(env, pc, "startActivityForResult\0", "(Landroid/content/Intent;I)V\0"), (&a[0]) as u64)
+}
+
+// The saved octets into the stream; close() must succeed too, a provider reports a failed upload there.
+#[no_gc]
+fn write_stream(env: u64, os: u64) -> bool {
+    let oc: u64 = jnicall.j_obj_class(env, os)
+    let wr: u64 = meth(env, oc, "write\0", "([BII)V\0")
+    let buf: u64 = jnicall.j_new_bytes(env, CHUNK)
+    var ok: bool = buf != 0
+    var at: usize = 0
+    while ok && at < G_SIZE {
+        var k: usize = G_SIZE - at
+        if k > CHUNK {
+            k = CHUNK
+        }
+        var a: [u64; 3] = [0; 3]
+        a[0] = buf
+        a[2] = k as u64
+        ok = jnicall.j_bytes_set(env, buf, 0, k, pickfile.mapping() + at as u64)
+        && jnicall.j_void(env, os, wr, (&a[0]) as u64)
+        at = at + k
+    }
+    var none: [u64; 1] = [0; 1]
+    let closed: bool = jnicall.j_void(env, os, meth(env, oc, "close\0", "()V\0"), (&none[0]) as u64)
+    return ok && closed
+}
+
+#[no_gc]
+fn call_object(env: u64, o: u64, name: str, sig: str) -> u64 {
+    var a: [u64; 1] = [0; 1]
+    return jnicall.j_obj(env, o, meth(env, jnicall.j_obj_class(env, o), name, sig), (&a[0]) as u64)
+}
+
+// main thread, FirnPick.onActivityResult of a save: writes the content into the new document. P_READY / P_NONE / P_FAIL.
+#[no_gc]
+fn write_result(env: u64, pa: u64, res: i32, data: u64) -> i32 {
+    if res != RESULT_OK || data == 0 {
+        return pickstate.P_NONE
+    }
+    let uri: u64 = call_object(env, data, "getData\0", "()Landroid/net/Uri;\0")
+    let rs: u64 = call_object(env, pa, "getContentResolver\0", "()Landroid/content/ContentResolver;\0")
+    if uri == 0 || rs == 0 {
+        return pickstate.P_FAIL
+    }
+    let rc: u64 = jnicall.j_obj_class(env, rs)
+    var a: [u64; 2] = [0; 2]
+    a[0] = uri
+    a[1] = jlit(env, "wt\0") // "t": an existing document may be longer than the new content, cut it off
+    let os: u64 = jnicall.j_obj(env, rs, meth(env, rc, "openOutputStream\0", "(Landroid/net/Uri;Ljava/lang/String;)Ljava/io/OutputStream;\0"),
+        (&a[0]) as u64)
+    if os == 0 || !write_stream(env, os) {
+        return pickstate.P_FAIL
+    }
+    let nm: u64 = pickfile.display_name(env, rs, rc, uri)
+    G_NAME_N = jstring.read_string(env, nm, (&G_NAME[0]) as u64, NAME_CAP)
+    return pickstate.P_READY
+}

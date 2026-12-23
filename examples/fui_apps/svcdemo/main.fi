@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 import std.rt
+import std.str
 import fui.app
 import fui.appshot
 import fui.services
+import services.svc
+import services.svcfile
 
 const WIDTH: usize = 640
 const HEIGHT: usize = 520
@@ -15,6 +18,8 @@ const DIGITS: str = "0123456789"
 
 static mut STATUS: usize = 0
 static mut DETAIL: usize = 0
+static mut ASKED_CONFIRM: bool = false // which question the next EV_ANSWER belongs to
+static mut OPENED: rt.Buf = rt.Buf { ptr: 0, len: 0, cap: 0 } // contents of the files of one open
 
 fn show(a: *mut app.App, status: str, detail: str) {
     app.set_text(a, STATUS, status)
@@ -22,19 +27,28 @@ fn show(a: *mut app.App, status: str, detail: str) {
 }
 
 fn on_open(a: *mut app.App) {
+    rt.buf_clear(&OPENED)
     if !services.open_request("Open a file", OPEN_FILTERS) {
-        show(a, "File open: no backend", "")
+        show(a, "File open: not possible now", "")
         return
     }
     show(a, "File open: waiting", "")
 }
 
+// several files at once: only the services themselves offer that, the replies arrive like any other open
+fn on_open_many(a: *mut app.App) {
+    rt.buf_clear(&OPENED)
+    var id: u32 = 0 as u32
+    let s: i32 = svcfile.open("", true, &id)
+    show(a, "File open: waiting", svc.status_name(s))
+}
+
 fn on_save(a: *mut app.App) {
-    if services.save_request("Save a file", SAVE_NAME, SAVE_TEXT.p as u64, SAVE_TEXT.n) {
-        show(a, "File save: requested", SAVE_NAME)
+    if !services.save_request("Save a file", SAVE_NAME, SAVE_TEXT.p as u64, SAVE_TEXT.n) {
+        show(a, "File save: not possible now", "")
         return
     }
-    show(a, "File save: no backend", "")
+    show(a, "File save: waiting", SAVE_NAME)
 }
 
 fn on_copy(a: *mut app.App) {
@@ -54,20 +68,27 @@ fn on_paste(a: *mut app.App) {
 }
 
 fn on_dialog(a: *mut app.App) {
-    let answer: i32 = services.message(services.KIND_INFO, "Services demo", "Hello from svcdemo", services.BTNS_OK)
-    if answer == services.ANS_OK {
-        show(a, "Dialog: closed with OK", "")
-        return
+    ASKED_CONFIRM = false
+    show(a, "Dialog: waiting", "")
+    if !services.message(services.KIND_INFO, "Services demo", "Hello from svcdemo", services.BTNS_OK) {
+        show(a, "Dialog: unavailable", "")
     }
-    show(a, "Dialog: unavailable", "")
 }
 
 fn on_confirm(a: *mut app.App) {
-    if services.confirm("Services demo", "Proceed?") {
-        show(a, "Confirm: yes", "")
-        return
+    ASKED_CONFIRM = true
+    show(a, "Confirm: waiting", "")
+    if !services.confirm("Services demo", "Proceed?") {
+        show(a, "Confirm: unavailable", "")
     }
-    show(a, "Confirm: no or unavailable", "")
+}
+
+// A second question while the first is open: the services answer "busy" (a phone has one dialog at a time).
+fn on_ask_twice(a: *mut app.App) {
+    on_confirm(a)
+    var id: u32 = 0 as u32
+    let s: i32 = svcfile.open("", false, &id)
+    app.set_text(a, DETAIL, svc.status_name(s))
 }
 
 fn digit_value(p: u64) -> i64 {
@@ -108,20 +129,62 @@ fn on_list(a: *mut app.App) {
     rt.buf_free(&out)
 }
 
+fn outcome(ev: *mut services.SvcEvent, done: str, canceled: str, failed: str) -> str {
+    if (*ev).canceled {
+        return canceled
+    }
+    if (*ev).status == 0 as u32 {
+        return failed
+    }
+    return done
+}
+
+fn answer_line(ev: *mut services.SvcEvent) -> str {
+    let status: i32 = (*ev).status as i32
+    if ASKED_CONFIRM {
+        if (*ev).canceled {
+            return "Confirm: canceled"
+        }
+        if status == services.ANS_YES {
+            return "Confirm: yes"
+        }
+        return "Confirm: no"
+    }
+    return outcome(ev, "Dialog: closed with OK", "Dialog: canceled", "Dialog: failed")
+}
+
+fn show_opened(a: *mut app.App, ev: *mut services.SvcEvent) {
+    app.set_text(a, STATUS, outcome(ev, "File open: done", "File open: canceled", "File open: failed"))
+    if (*ev).status != 0 as u32 {
+        if rt.buf_len(&OPENED) > 0 {
+            rt.buf_push(&OPENED, 43 as u8) // '+' between two files
+        }
+        rt.buf_push_bytes(&OPENED, rt.buf_ptr(&(*ev).data), rt.buf_len(&(*ev).data))
+    }
+    app.set_text(a, DETAIL, rt.buf_str(&OPENED))
+}
+
+fn show_event(a: *mut app.App, ev: *mut services.SvcEvent) {
+    if (*ev).kind == services.EV_OPENED {
+        show_opened(a, ev)
+    }
+    if (*ev).kind == services.EV_SAVED {
+        show(a, outcome(ev, "File save: done", "File save: canceled", "File save: failed"), rt.buf_str(&(*ev).name))
+    }
+    if (*ev).kind == services.EV_CLIP {
+        show(a, outcome(ev, "Clipboard: pasted", "Clipboard: empty", "Clipboard: empty"), rt.buf_str(&(*ev).data))
+    }
+    if (*ev).kind == services.EV_ANSWER {
+        app.set_text(a, STATUS, answer_line(ev))
+    }
+}
+
 fn drain(a: *mut app.App) -> bool {
     var ev: services.SvcEvent = services.event_new()
     var changed: bool = false
     while services.next(&ev) {
         changed = true
-        if ev.kind == services.EV_OPENED {
-            show(a, "File open: done", rt.buf_str(&ev.name))
-        }
-        if ev.kind == services.EV_SAVED {
-            show(a, "File save: done", rt.buf_str(&ev.name))
-        }
-        if ev.kind == services.EV_CLIP {
-            show(a, "Clipboard: pasted", rt.buf_str(&ev.data))
-        }
+        show_event(a, &ev)
     }
     services.event_free(&ev)
     return changed
@@ -143,12 +206,15 @@ fn main(start: u64) -> i32 {
     app.label(a, "Services demo", 24)
     STATUS = app.label(a, "Ready", 16)
     DETAIL = app.label(a, "-", 14)
+    app.set_number(a, DETAIL, svc.caps() as i64)
     app.button(a, "Open file", on_open)
+    app.button(a, "Open many", on_open_many)
     app.button(a, "Save file", on_save)
     app.button(a, "Copy text", on_copy)
     app.button(a, "Paste text", on_paste)
     app.button(a, "Message", on_dialog)
     app.button(a, "Confirm", on_confirm)
+    app.button(a, "Ask twice", on_ask_twice)
     app.button(a, "Count in storage", bump_counter)
     app.button(a, "List directory", on_list)
     app.set_extra_wake(a, 0, wake_tick, wake_wait)

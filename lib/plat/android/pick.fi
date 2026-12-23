@@ -43,10 +43,13 @@ import android.ndk
 import android.jnicall
 import android.activity
 import plat.android.pickfile
+import plat.android.pickdoc
+import plat.android.pickalert
+import plat.android.pickstate
 
 export {
     pick_start, pick_poll, pick_take, pick_set_limit, image_decode,
-    pick_file_start, pick_file_take, pick_file_too_big,
+    pick_file_start, pick_file_take, pick_file_too_big, pick_launch,
     Java_org_firn_FirnPick_pick,
     Java_org_firn_FirnPick_onActivityResult,
 }
@@ -160,14 +163,6 @@ const REQ_PICK: i32 = 7
 const RESULT_OK: i32 = -1
 const FLAG_GRANT_RW: i32 = 3 // FLAG_GRANT_READ_URI_PERMISSION | WRITE
 
-// the answer, left here by the main thread for the app thread
-const P_IDLE: i32 = 0
-const P_WAIT: i32 = 1
-const P_READY: i32 = 2
-const P_NONE: i32 = 3
-const P_FAIL: i32 = 4
-
-static mut G_STATE: i32 = 0
 static mut G_BUF: [u8; 3145728] = [0; 3145728]
 static mut G_LIMIT: usize = 190000 // the largest JPEG pick_take hands out (a program that can carry more raises it)
 static mut G_N: usize = 0
@@ -254,28 +249,22 @@ fn int_arg(v: i32) -> u64 {
 // Opens the picker. False: no activity, or Android refused.
 #[no_gc]
 fn pick_start() -> bool {
-    pickfile.mode_set(false)
-    return start_activity()
+    return pickstate.begin(pickstate.M_PHOTO) && pick_launch()
 }
 
 // Opens the system's file chooser for ANY file (lib/plat/android/pickfile.fi). pick_poll says 2 when it is here: pick_file_take.
 #[no_gc]
 fn pick_file_start() -> bool {
-    pickfile.mode_set(true)
-    let ok: bool = start_activity()
-    if !ok {
-        pickfile.mode_set(false)
-    }
-    return ok
+    return pickstate.begin(pickstate.M_FILE) && pick_launch()
 }
 
 // The file (at most 20 MB) into out (cap), its size into *n; meta (mcap octets) gets "<name>\0<mime>\0". False: none / too small a buffer.
 #[no_gc]
 fn pick_file_take(out: u64, cap: usize, n: *mut usize, meta: u64, mcap: usize) -> bool {
-    if G_STATE != P_READY || !pickfile.mode_file() {
+    if pickstate.state() != pickstate.P_READY || pickstate.mode() != pickstate.M_FILE {
         return false
     }
-    G_STATE = P_IDLE
+    pickstate.finish_read()
     return pickfile.take(out, cap, n, meta, mcap)
 }
 
@@ -285,10 +274,23 @@ fn pick_file_too_big() -> bool {
     return pickfile.too_big()
 }
 
+// Opens FirnPick for the request pickstate.begin() accepted (also used by pickreq.fi). False, and the request is dropped,
+// when it cannot be opened.
+#[no_gc]
+fn pick_launch() -> bool {
+    let ok: bool = start_activity()
+    if !ok {
+        pickstate.finish_read()
+        log(L_OPEN)
+    }
+    return ok
+}
+
 #[no_gc]
 fn start_activity() -> bool {
     let act: u64 = activity.activity_pointer()
-    if act == 0 || G_STATE == P_WAIT {
+    // without a window the app is in the background: Android 10+ then drops the start silently and no answer comes
+    if act == 0 || activity.activity_pending_window() == 0 {
         return false
     }
     let env: u64 = jnicall.j_env(ndk.peek64(act + 8))
@@ -309,7 +311,6 @@ fn start_activity() -> bool {
     jnicall.j_del(env, r0)
     let ac: u64 = jnicall.j_obj_class(env, ctx)
     a[0] = it
-    G_STATE = P_WAIT
     let ok: bool = it != 0 && pkg != 0 &&
     jnicall.j_void(env, ctx, meth(env, ac, N_START, G_START), (&a[0]) as u64)
     jnicall.j_del(env, ac)
@@ -317,10 +318,6 @@ fn start_activity() -> bool {
     jnicall.j_del(env, pkg)
     jnicall.j_del(env, it)
     jnicall.j_del(env, ci)
-    if !ok {
-        G_STATE = P_IDLE
-        log(L_OPEN)
-    }
     return ok
 }
 
@@ -339,9 +336,12 @@ fn pick_set_limit(n: usize) -> bool {
 
 #[no_gc]
 fn pick_poll() -> i32 {
-    let s: i32 = G_STATE
-    if s == P_NONE || s == P_FAIL {
-        G_STATE = P_IDLE
+    if pickstate.request_mode() {
+        return pickstate.P_IDLE // a services request (pickreq.fi), not the caller's picture or file
+    }
+    let s: i32 = pickstate.state()
+    if s == pickstate.P_NONE || s == pickstate.P_FAIL {
+        pickstate.finish_read()
     }
     return s
 }
@@ -350,10 +350,10 @@ fn pick_poll() -> i32 {
 // when there is none or it does not fit. Afterwards it is 0 again.
 #[no_gc]
 fn pick_take(out: u64, cap: usize, n: *mut usize, w: *mut usize, h: *mut usize) -> bool {
-    if G_STATE != P_READY {
+    if pickstate.state() != pickstate.P_READY || pickstate.mode() != pickstate.M_PHOTO {
         return false
     }
-    G_STATE = P_IDLE
+    pickstate.finish_read()
     if G_N == 0 || G_N > cap {
         return false
     }
@@ -473,17 +473,48 @@ fn image_decode(p: u64, n: usize, w: usize, h: usize, out: u64) -> bool {
 
 // ------------------------------------------------------ the main thread
 
-// FirnPick.pick(): the chooser -- the system's picker, the camera beside it.
+#[no_gc]
+fn fail_and_finish(env: u64, pa: u64) {
+    pickstate.publish(pickstate.P_FAIL)
+    call_void0(env, pa, N_FINISH)
+}
+
+// FirnPick.pick(), from onCreate: starts what the request asks for.
 #[export_c]
 #[no_gc]
 fn Java_org_firn_FirnPick_pick(env: u64, pa: u64) {
-    if pickfile.mode_file() {
-        if !pickfile.chooser(env, pa) {
-            G_STATE = P_FAIL
-            call_void0(env, pa, N_FINISH)
+    if pickstate.state() != pickstate.P_WAIT {
+        call_void0(env, pa, N_FINISH) // Android restored the activity in a new process: nobody waits for an answer
+        return
+    }
+    let m: u32 = pickstate.mode()
+    if m == pickstate.M_ALERT {
+        if !pickalert.show(env, pa) {
+            fail_and_finish(env, pa)
         }
         return
     }
+    if !pickstate.claim_launch() {
+        return // recreated while the chooser is in front: the answer comes to this instance
+    }
+    if m == pickstate.M_PHOTO {
+        photo_chooser(env, pa)
+        return
+    }
+    var ok: bool = false
+    if m == pickstate.M_FILE {
+        ok = pickfile.chooser(env, pa)
+    } else {
+        ok = pickdoc.launch(env, pa)
+    }
+    if !ok {
+        fail_and_finish(env, pa)
+    }
+}
+
+// The photo chooser: the system's picker, the camera beside it.
+#[no_gc]
+fn photo_chooser(env: u64, pa: u64) {
     log(L_START)
     let ci: u64 = cls(env, C_INTENT)
     var a: [u64; 4] = [0; 4]
@@ -549,8 +580,7 @@ fn Java_org_firn_FirnPick_pick(env: u64, pa: u64) {
     if !ok {
         log(L_OPEN)
         forget_camera(env, pa, true)
-        G_STATE = P_FAIL
-        call_void0(env, pa, N_FINISH)
+        fail_and_finish(env, pa)
     }
 }
 
@@ -580,8 +610,17 @@ fn forget_camera(env: u64, pa: u64, remove: bool) {
 #[no_gc]
 fn Java_org_firn_FirnPick_onActivityResult(env: u64, pa: u64, req: i32,
     res: i32, data: u64) {
-    if pickfile.mode_file() {
-        G_STATE = pickfile.result(env, pa, res, data)
+    if pickstate.state() != pickstate.P_WAIT {
+        call_void0(env, pa, N_FINISH)
+        return
+    }
+    let m: u32 = pickstate.mode()
+    if m != pickstate.M_PHOTO {
+        if m == pickstate.M_DOC_CREATE {
+            pickstate.publish(pickdoc.write_result(env, pa, res, data))
+        } else {
+            pickstate.publish(pickfile.result(env, pa, res, data))
+        }
         call_void0(env, pa, N_FINISH)
         return
     }
@@ -596,20 +635,20 @@ fn Java_org_firn_FirnPick_onActivityResult(env: u64, pa: u64, req: i32,
             from_cam = true
         }
     }
-    var st: i32 = P_NONE
+    var st: i32 = pickstate.P_NONE
     if uri != 0 {
         if read_picture(env, pa, uri) {
-            st = P_READY
+            st = pickstate.P_READY
             log(L_GOT)
         } else {
-            st = P_FAIL
+            st = pickstate.P_FAIL
             log(L_FAIL)
         }
     } else {
         log(L_NONE)
     }
-    forget_camera(env, pa, !from_cam || st != P_READY)
-    G_STATE = st
+    forget_camera(env, pa, !from_cam || st != pickstate.P_READY)
+    pickstate.publish(st)
     call_void0(env, pa, N_FINISH)
 }
 
