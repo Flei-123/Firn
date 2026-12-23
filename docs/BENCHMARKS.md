@@ -182,6 +182,37 @@ emitter says so instead of producing wrong code. It makes
 Earlier state, round 80: 290 of 294 identical, **0** differing -- at that point
 the crypto case was not yet in the corpus.
 
+### Instructions against gcc -O2 (2026-12-23)
+
+Executed aarch64 instructions of Firn divided by those of `gcc -O2`, all 20 pairs of `bench/firn_vs_c`, counted exactly
+by a qemu plugin (`tools/aarch64/icount`). "Before" is main before the range based allocator, operand folding and the
+shared late passes. **This is a proxy, not time on a phone**: it knows no caches, no branch prediction and no
+instructions per cycle.
+
+| program | release-fast before | release-fast now | release-safe before | release-safe now |
+|---|---:|---:|---:|---:|
+| fannkuch | 2.408 | 1.214 | 3.475 | 2.183 |
+| qsort | 1.605 | 1.051 | 3.064 | 2.666 |
+| memcpy_loops | 1.571 | 0.945 | 1.571 | 0.945 |
+| wordcount | 1.569 | 1.004 | 1.717 | 1.152 |
+| jsonscan | 1.552 | 0.939 | 1.839 | 1.219 |
+| fib | 1.546 | 1.036 | 1.778 | 1.226 |
+| strbuild | 1.526 | 0.842 | 2.022 | 1.350 |
+| hashmap | 1.417 | 1.056 | 1.538 | 1.142 |
+| nbody | 1.374 | 1.062 | 1.374 | 1.062 |
+| soa_access | 1.366 | 1.037 | 1.366 | 1.037 |
+| primes | 1.351 | 1.000 | 1.494 | 1.143 |
+| mandelbrot | 1.309 | 1.001 | 1.312 | 1.003 |
+| bitops | 1.250 | 1.187 | 2.312 | 2.250 |
+| matmul | 1.249 | 0.833 | 2.738 | 2.487 |
+| sha256 | 1.150 | 0.855 | 1.602 | 1.295 |
+| spectral_norm | 1.140 | 0.940 | 1.660 | 1.480 |
+| floatloop | 1.118 | 0.794 | 1.118 | 0.794 |
+| crc32 | 1.042 | 0.717 | 1.042 | 0.717 |
+| binary_trees | 0.876 | 0.556 | 1.083 | 0.782 |
+| fnv_hash | 0.808 | 0.583 | 0.808 | 0.583 |
+| **geomean** | **1.3246** | **0.9150** | **1.6340** | **1.2177** |
+
 ## 11. The acceptance as a whole
 
 | measurement | result |
