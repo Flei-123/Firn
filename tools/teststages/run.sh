@@ -34,7 +34,11 @@ run_stage() {
 
 rm -f "$LOGS"/stage*.rc
 if [ "$parallel" -eq 1 ]; then
-    for n in "${stages[@]}"; do run_stage "$n" & done
+    # A few at once: one caller must not fill the heavy queue of the whole server.
+    for n in "${stages[@]}"; do
+        while [ "$(jobs -rp | wc -l)" -ge "${STAGE_PARALLEL:-3}" ]; do wait -n; done
+        run_stage "$n" &
+    done
     wait
 else
     for n in "${stages[@]}"; do run_stage "$n"; done

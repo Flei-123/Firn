@@ -1,7 +1,9 @@
 # test.sh stages
 
 `bash test.sh --stage N` runs one stage; `tools/teststages/run.sh [--heavy|--parallel|--list]` runs all.
-`stages.txt` maps section ids to stages (18 stages; 38b, 38c and 38d are the three parts of tools/mc/run.sh, MC_PART=libs-a|libs-b|play). An id may carry a shard: `3@2/8` runs shard 2 of 8 of section 3
+`stages.txt` maps section ids to stages (34 stages). The long sections are spread over several stages: 16 and 17
+(self_compare and fixpoint corpus), 43 (aarch64 cases), 38b and 38c (tools/mc/run.sh libraries and play runs).
+An id may carry a shard: `3@2/8` runs shard 2 of 8 of section 3
 (programs are dealt round robin via TEST_SHARD_INDEX / TEST_SHARD_COUNT). One stage holds at most one shard of an id.
 Ids missing from stages.txt run in the last stage.
 
@@ -24,3 +26,7 @@ Stage 12 red: english (r59) and fmt (r48), both old.
 FIXPOINT_STAGES_ONLY) runs the whole corpus through self_compare a second time with .firnc2, so stage 10 held two full corpus
 passes (section 16 alone: 3830 s). Sections 16 and 17 now run in 3 shards (SELF_COMPARE_SHARD from TEST_SHARD_INDEX/COUNT):
 stages 10, 19, 20. self_compare prints ELAPSED, fixpoint prints CORPUS TIME.
+
+23.12.2026: stages that took 72-146 min (16/17, 43, 38b, 38c, 69) were split so that each should stay below 60 min.
+The split is computed from the section times of the 13.11. run and not yet confirmed by a full run;
+`reports/full-suite-<date>.md` shows the real times. `--parallel` runs at most STAGE_PARALLEL (3) stages at once.

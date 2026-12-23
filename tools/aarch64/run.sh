@@ -292,6 +292,10 @@ ls tests/*.fi > "$LIST"
 if [ -n "$FILTER" ]; then
     grep "$FILTER" "$LIST" > "$LIST.f" && mv "$LIST.f" "$LIST"
 fi
+# A64_SHARD=k/n keeps every n-th case (from 0); test.sh spreads them over stages.
+if [ -n "${A64_SHARD:-}" ]; then
+    awk -v k="${A64_SHARD%/*}" -v n="${A64_SHARD#*/}" '(NR - 1) % n == k' "$LIST" > "$LIST.shard" && mv "$LIST.shard" "$LIST"
+fi
 TOTAL=$(wc -l < "$LIST")
 
 echo "== aarch64 cross check ($LABEL, $TOTAL cases, $JOBS at a time) =="

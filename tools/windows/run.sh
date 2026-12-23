@@ -41,7 +41,7 @@ export LC_ALL=${LC_ALL:-C.UTF-8}   # Wine creates UTF-8 file names only in a UTF
 
 FIRNC="$ROOT/compiler/target/release/firnc"
 WORK="$ROOT/.win-work"
-JOBS=${JOBS:-6}
+JOBS=${JOBS:-${WIN_JOBS:-6}}
 FLAGS=""
 LABEL="dev-fast"
 if [ "${1:-}" = "--no-opt" ]; then

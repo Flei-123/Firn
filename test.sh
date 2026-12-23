@@ -268,7 +268,7 @@ ok()  { PASS=$((PASS + 1)); }
 bad() { FAIL=$((FAIL + 1)); FAILED="$FAILED\n  $1"; echo "  FAIL  $1"; }
 run_mc_part() {
     local part=$1
-    if MC_PART="$part" bash tools/mc/run.sh > "$WORK/mc-$part.log" 2>&1; then
+    if MC_PART="$part" MC_SHARD="${TEST_SHARD_INDEX:-0}/${TEST_SHARD_COUNT:-1}" bash tools/mc/run.sh > "$WORK/mc-$part.log" 2>&1; then
         ok
         grep -E '^(RESULT|mc tests)' "$WORK/mc-$part.log" | sed 's/^/ /'
     else
@@ -929,17 +929,11 @@ else
     grep -E 'FAIL|RESULT' "$WORK/mcserver.log" | head -10 | sed 's/^/   /' || true
 fi
 
-echo "== 38b. Minecraft libraries, tests and first half of the cross-checks (tools/mc/run.sh, docs/MC-LIBS.md) =="
-# Every lib/mc/mc_*.fi has tests in tests/*_mc_*.fi (three build stages) and a
-# cross-check against an independent python / node reference in tools/mc/<lib>/.
-# No network, no Java here: the end-to-end run against a real 1.20.1 server is
-# tools/mcclient/run.sh and is started by hand (it needs the official server JAR).
-run_mc_part libs-a
+echo "== 38b. Minecraft libraries, tests and cross-checks (tools/mc/run.sh, docs/MC-LIBS.md) =="
+# Each part is spread over several stages (tools/teststages/stages.txt); run as one they take hours.
+run_mc_part libs
 
-echo "== 38c. Minecraft libraries, second half of the cross-checks (tools/mc/run.sh) =="
-run_mc_part libs-b
-
-echo "== 38d. Minecraft play runs against the real server (tools/mc/run.sh, Xvfb, java, wine) =="
+echo "== 38c. Minecraft play runs against the real server (tools/mc/play/play.list, Xvfb, java, wine) =="
 run_mc_part play
 
 echo "== 39. foreign functions in both directions (tools/extfn/run.sh, ROUND 75) =="
@@ -1061,10 +1055,12 @@ echo "== 43. the second machine: aarch64 (tools/aarch64/, ROUND 80) =="
 #
 # Without the cross toolchain both scripts say SKIP and the suite stays
 # green. A64_FAST=1 runs only the optimised build stage.
-bash tools/aarch64/machine.sh > "$WORK/a64_machine.log" 2>&1 && A64MRC=0 || A64MRC=$?
+A64_SHARD="${TEST_SHARD_INDEX:-0}/${TEST_SHARD_COUNT:-1}"
+A64MRC=0
+[ "${TEST_SHARD_INDEX:-0}" -ne 0 ] || bash tools/aarch64/machine.sh > "$WORK/a64_machine.log" 2>&1 || A64MRC=$?
 if [ "$A64MRC" -eq 0 ]; then
     ok
-    grep -E '^(  ok |  aapcs64|SKIP)' "$WORK/a64_machine.log" | sed 's/^/ /' || true
+    grep -sE '^(  ok |  aapcs64|SKIP)' "$WORK/a64_machine.log" | sed 's/^/ /' || true
 else
     bad "tools/aarch64/machine.sh failed (see .test-work/a64_machine.log)"
     grep -E '^  FAIL' "$WORK/a64_machine.log" | head -10 | sed 's/^/   /' || true
@@ -1074,7 +1070,7 @@ A64_RC=0
 for stage in "" "--no-opt"; do
     [ -n "$stage" ] && [ "${A64_FAST:-0}" = "1" ] && continue
     tag=${stage:-opt}
-    bash tools/aarch64/run.sh $stage > "$WORK/a64_run.$tag.log" 2>&1 && rc=0 || rc=$?
+    A64_SHARD=$A64_SHARD bash tools/aarch64/run.sh $stage > "$WORK/a64_run.$tag.log" 2>&1 && rc=0 || rc=$?
     if [ "$rc" -eq 0 ]; then
         ok
         grep -E '^(  (build stage|SAME|DIFFERENT|NOT SUPPORTED|ENVIRONMENT|x86 already|RESULT)|SKIP)' \
@@ -1547,6 +1543,8 @@ echo "== 69. WINDOWS: the same programs on two operating systems (x86_64-windows
 #             and the X server sees the pointer move.
 # All of them SKIP (exit 0) without mingw binutils / Wine / Xvfb.
 WINRC=0
+# Many programs at once: one after the other (6 at a time) this section took 90 minutes.
+export WIN_JOBS=${WIN_JOBS:-16}
 for t in tools/windows/machine.sh tools/windows/net.sh tools/windows/run.sh tools/windows/wincred.sh tools/windows/updproc.sh tools/input/win.sh tools/phone_remote/win.sh; do
     lg="$WORK/win_$(basename "$(dirname "$t")")_$(basename "$t" .sh).log"
     bash "$t" > "$lg" 2>&1 || WINRC=1
@@ -2224,7 +2222,7 @@ echo "== 139. wasm: the same programs native and as WebAssembly under node, text
 # Long (every tests/*.fi, tests/opt/*.fi, examples/*.fi, 4 build levels); run it as its own stage/etappe.
 # SKIP (ok) without node or wat2wasm.
 if command -v node >/dev/null 2>&1 && command -v wat2wasm >/dev/null 2>&1; then
-    FIRNC="$FIRNC" bash tools/wasm/run.sh > "$WORK/wasm139.log" 2>&1 && W139RC=0 || W139RC=$?
+    JOBS=${WASM_JOBS:-16} FIRNC="$FIRNC" bash tools/wasm/run.sh > "$WORK/wasm139.log" 2>&1 && W139RC=0 || W139RC=$?
     if [ "$W139RC" -eq 0 ]; then
         ok
         tail -n 6 "$WORK/wasm139.log" | sed 's/^/   /'

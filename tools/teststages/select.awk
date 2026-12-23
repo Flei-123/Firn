@@ -50,10 +50,10 @@ FNR == NR {
     else mode = "skip"
     if (mode == "sel" && emit) {
         print "__stage_tick"
-        if ((stage SUBSEP id) in shard) {
-            split(shard[stage, id], sp, "/")
-            print "TEST_SHARD_INDEX=" (sp[1] - 1) "; TEST_SHARD_COUNT=" sp[2]
-        }
+        # Reset for unsharded sections, or a shard would leak into the next one.
+        split("1/1", sp, "/")
+        if ((stage SUBSEP id) in shard) split(shard[stage, id], sp, "/")
+        print "TEST_SHARD_INDEX=" (sp[1] - 1) "; TEST_SHARD_COUNT=" sp[2]
     }
     next_is_section = 1
 }
