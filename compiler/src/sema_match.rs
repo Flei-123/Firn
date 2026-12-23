@@ -920,24 +920,7 @@ pub(crate) fn match_returns(e: &Expr) -> bool {
         Some(m) => m,
         None => return false,
     };
-    !mi.arms.is_empty() && mi.arms.iter().all(|a| block_returns(&a.body))
-}
-
-fn block_returns(b: &Block) -> bool {
-    b.stmts.iter().any(stmt_returns)
-}
-
-fn stmt_returns(s: &Stmt) -> bool {
-    match s {
-        Stmt::Return { .. } => true,
-        Stmt::Block(b) => block_returns(b),
-        Stmt::If { then, els, .. } => match els {
-            Some(e) => block_returns(then) && stmt_returns(e),
-            None => false,
-        },
-        Stmt::Expr(e) => match_returns(e),
-        _ => false,
-    }
+    !mi.arms.is_empty() && mi.arms.iter().all(|a| crate::sema::block_returns(&a.body))
 }
 
 /// `// HOOK types` in `sema::call`: catches `Enum::Variant(..)` and `match`.
