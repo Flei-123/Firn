@@ -59,7 +59,7 @@ pub(crate) fn run(f: &mut Func) -> usize {
     if cands.is_empty() {
         return 0;
     }
-    let queries: Vec<(usize, u32)> = cands.iter().map(|e| (e.block, e.a)).collect();
+    let queries: Vec<(usize, u32, FTy)> = cands.iter().map(|e| (e.block, e.a, e.ty)).collect();
     let ok = crate::rangecheck::nonneg_at(f, &queries);
     let mut edits: Vec<Edit> = cands.into_iter().zip(ok).filter(|(_, o)| *o).map(|(e, _)| e).collect();
     if edits.is_empty() {

@@ -1,34 +1,68 @@
 // SPDX-License-Identifier: MPL-2.0
-use crate::fir::{BinOp, CmpOp, Op, Val};
-use crate::rangecheck::{invert, Ana, DEPTH};
+//! `0 <= v` for signed values, by induction over loop phis.
+use crate::fir::{BinOp, CmpOp, FTy, Op, Val};
+use crate::rangecheck::{invert, Ana};
 
 const MAX_STEPS: usize = 48;
 const MAX_PHI_OPERANDS: usize = 4;
 const MIN_NO_WRAP_BITS: u32 = 32;
 
+/// What a plain (wrapping) `x + step` is allowed to assume.
+#[derive(Clone, Copy, PartialEq)]
+enum Wrap {
+    /// A counter of at least 32 bits does not run around: good enough where a
+    /// bounds check still stands behind the proof.
+    Unlikely,
+    /// The interval of `x` has to rule the wrap out: the proof REPLACES a check.
+    Excluded,
+}
+
+struct Induction {
+    /// phis that are being proved right now
+    assume: Vec<Val>,
+    budget: usize,
+    wrap: Wrap,
+}
+
+impl Induction {
+    fn new(wrap: Wrap) -> Induction {
+        Induction { assume: Vec::new(), budget: MAX_STEPS, wrap }
+    }
+}
+
 impl<'a> Ana<'a> {
     pub(crate) fn nonneg_induct(&self, v: Val, at: usize) -> bool {
-        let mut assume: Vec<Val> = Vec::new();
-        let mut budget = MAX_STEPS;
-        self.nonneg_step(v, at, &mut assume, &mut budget)
+        self.nonneg_step(v, self.f.val_ty(v), at, &mut Induction::new(Wrap::Unlikely))
     }
 
-    fn nonneg_step(&self, v: Val, at: usize, assume: &mut Vec<Val>, budget: &mut usize) -> bool {
-        if assume.contains(&v) {
-            return true;
-        }
-        if self.f.is_secret(v) || *budget == 0 {
+    /// `0 <= v`, `v` read as the signed type `ty`; strong enough to drop a
+    /// bounds check.
+    pub(crate) fn nonneg_proven(&self, v: Val, ty: FTy, at: usize) -> bool {
+        self.nonneg_step(v, ty, at, &mut Induction::new(Wrap::Excluded))
+    }
+
+    fn nonneg_step(&self, v: Val, ty: FTy, at: usize, ind: &mut Induction) -> bool {
+        if self.f.is_secret(v) {
             return false;
         }
-        *budget -= 1;
-        if self.range(v, at, DEPTH).map_or(false, |r| r.0 >= 0) {
+        // The assumption is about the value in its own type.
+        if self.f.val_ty(v) == ty && ind.assume.contains(&v) {
             return true;
         }
-        let mark = assume.len();
-        let proven = self.nonneg_by_definition(v, at, assume, budget)
-            || self.nonneg_by_fact(v, at, assume, budget);
+        if ind.budget == 0 {
+            return false;
+        }
+        ind.budget -= 1;
+        if self.range_as(v, ty, at).map_or(false, |r| r.0 >= 0) {
+            return true;
+        }
+        if self.f.val_ty(v) != ty {
+            return false;
+        }
+        let mark = ind.assume.len();
+        let proven = self.nonneg_by_definition(v, at, ind) || self.nonneg_by_fact(v, at, ind);
         if !proven {
-            assume.truncate(mark);
+            ind.assume.truncate(mark);
         }
         proven
     }
@@ -40,53 +74,67 @@ impl<'a> Ana<'a> {
         }
     }
 
-    fn nonneg_by_definition(&self, v: Val, at: usize, assume: &mut Vec<Val>, budget: &mut usize) -> bool {
+    fn nonneg_by_definition(&self, v: Val, at: usize, ind: &mut Induction) -> bool {
+        let ty = self.f.val_ty(v);
         match self.op_of(v) {
             Some(Op::Phi { incoming }) => {
                 if incoming.is_empty() || incoming.len() > MAX_PHI_OPERANDS {
                     return false;
                 }
-                assume.push(v);
+                ind.assume.push(v);
                 incoming.iter().all(|&(pb, val)| {
-                    (pb as usize) < self.f.blocks.len() && self.nonneg_step(val, pb as usize, assume, budget)
+                    (pb as usize) < self.f.blocks.len() && self.nonneg_step(val, ty, pb as usize, ind)
                 })
             }
-            Some(Op::Bin(BinOp::Add, a, b)) | Some(Op::CheckedBin { op: BinOp::Add, a, b, .. }) => {
+            Some(op @ (Op::Bin(BinOp::Add, a, b) | Op::CheckedBin { op: BinOp::Add, a, b, .. })) => {
                 let (x, step) = match (self.const_of(*a), self.const_of(*b)) {
                     (None, Some(c)) => (*a, c),
                     (Some(c), None) => (*b, c),
                     _ => return false,
                 };
                 step >= 0
-                    && self.f.val_ty(v).bits() >= MIN_NO_WRAP_BITS
-                    && self.nonneg_step(x, at, assume, budget)
+                    && (matches!(op, Op::CheckedBin { .. }) || self.cannot_wrap(v, x, step, ind.wrap))
+                    && self.nonneg_step(x, ty, at, ind)
             }
-            Some(Op::Cast { src, .. }) => {
-                let from = self.f.val_ty(*src);
-                from.signed() && from.bits() <= self.f.val_ty(v).bits() && self.nonneg_step(*src, at, assume, budget)
+            Some(Op::Cast { src, from }) => {
+                from.signed() && from.bits() <= ty.bits() && self.nonneg_step(*src, *from, at, ind)
             }
             _ => false,
         }
     }
 
-    fn nonneg_by_fact(&self, v: Val, at: usize, assume: &mut Vec<Val>, budget: &mut usize) -> bool {
-        self.lower_bounds_of(v, at)
-            .into_iter()
-            .any(|small| small != v && self.nonneg_step(small, at, assume, budget))
+    /// `sum = x + step` stays inside its type.
+    fn cannot_wrap(&self, sum: Val, x: Val, step: i128, wrap: Wrap) -> bool {
+        let ty = self.f.val_ty(sum);
+        if wrap == Wrap::Unlikely {
+            return ty.bits() >= MIN_NO_WRAP_BITS;
+        }
+        let max = (1i128 << (ty.bits() - 1)) - 1;
+        self.block_of(sum)
+            .and_then(|home| self.range_as(x, ty, home))
+            .map_or(false, |r| r.1 + step <= max)
     }
 
-    fn lower_bounds_of(&self, big_val: Val, at: usize) -> Vec<Val> {
+    fn nonneg_by_fact(&self, v: Val, at: usize, ind: &mut Induction) -> bool {
+        let ty = self.f.val_ty(v);
+        self.lower_bounds_of(v, ty, at)
+            .into_iter()
+            .any(|small| small != v && self.nonneg_step(small, ty, at, ind))
+    }
+
+    /// What a signed comparison of type `ty` puts below `big_val` in block `at`.
+    fn lower_bounds_of(&self, big_val: Val, ty: FTy, at: usize) -> Vec<Val> {
         let mut out = Vec::new();
         let facts = match self.facts.get(at) {
             Some(f) => f,
             None => return out,
         };
         for &(cond, truth) in facts {
-            let (op, ty, a, b) = match self.cmps.get(&cond) {
+            let (op, cty, a, b) = match self.cmps.get(&cond) {
                 Some(c) => *c,
                 None => continue,
             };
-            if !ty.signed() {
+            if !cty.signed() || cty != ty {
                 continue;
             }
             let op = if truth { op } else { invert(op) };

@@ -1661,11 +1661,11 @@ fn remove_provable_index_checks(f: &mut Func) -> usize {
     }
     let consts = const_map(f);
     // Every comparison in the function, by the value it produces.
-    let mut cmps: HashMap<Val, (CmpOp, Val, Val)> = HashMap::default();
+    let mut cmps: HashMap<Val, (CmpOp, FTy, Val, Val)> = HashMap::default();
     for b in &f.blocks {
         for i in &b.insts {
-            if let (Some(d), Op::Cmp { op, a, b: rhs, .. }) = (i.dst, &i.op) {
-                cmps.insert(d, (*op, *a, *rhs));
+            if let (Some(d), Op::Cmp { op, ty, a, b: rhs }) = (i.dst, &i.op) {
+                cmps.insert(d, (*op, *ty, *a, *rhs));
             }
         }
     }
@@ -1726,13 +1726,16 @@ fn remove_provable_index_checks(f: &mut Func) -> usize {
         }
         true
     };
-    // An upper bound known for `idx` from the branches on the way in.
-    let bound_ok = |facts: &HashMap<Val, bool>, idx: Val, len: u64, bi: usize, ii: usize| -> bool {
+    // An upper bound known for `idx` from the branches on the way in. A SIGNED
+    // comparison lets every negative value through, and those are huge as an
+    // index: it only counts together with a proof of `0 <= idx`.
+    let mut ana: Option<crate::rangecheck::Ana> = None;
+    let mut bound_ok = |facts: &HashMap<Val, bool>, idx: Val, len: u64, bi: usize, ii: usize| -> bool {
         for (cond, truth) in facts.iter() {
             if !*truth {
                 continue;
             }
-            let (op, a, b) = match cmps.get(cond) {
+            let (op, ty, a, b) = match cmps.get(cond) {
                 Some(x) => *x,
                 None => continue,
             };
@@ -1754,7 +1757,8 @@ fn remove_provable_index_checks(f: &mut Func) -> usize {
                 continue;
             }
             let k = k as u128;
-            if (strict && k <= len as u128) || (!strict && k < len as u128) {
+            let below = (strict && k <= len as u128) || (!strict && k < len as u128);
+            if below && (!ty.signed() || ana.get_or_insert_with(|| crate::rangecheck::Ana::new(f)).nonneg_proven(idx, ty, bi)) {
                 return true;
             }
         }
@@ -2858,18 +2862,8 @@ fn bits32(a: i128) -> u32 {
 
 // ------------------------------------------ check fusion with a slow path (r806) ---
 
-/// An instruction that cannot trap, store or call: it may move behind a fused check.
-fn fuse_movable(op: &Op) -> bool {
-    match op {
-        Op::Const(_) | Op::Cmp { .. } | Op::Un(..) | Op::Cast { .. } | Op::PtrAdd { .. } | Op::Select { .. } => true,
-        Op::Bin(o, ..) => !matches!(o, BinOp::Div | BinOp::Rem),
-        _ => false,
-    }
-}
-
-/// `checked_mul.u64 v, 2^k` (optionally preceded by the `checked_cast.i64.u64` of `v` in the same block)
-/// becomes ONE unsigned compare `v >= 2^(64-k)` on the fast path. The failing branch goes to a cold block
-/// that repeats the original checked operations (they panic there, with the original message and
+/// `checked_mul.u64 v, 2^k` becomes ONE unsigned compare `v >= 2^(64-k)` on the fast path. The failing branch goes to a cold block
+/// that repeats the original checked multiply (it panics there, with the original message and
 /// operand values), so behaviour is unchanged. The fast path then multiplies unchecked.
 fn fuse_checks(f: &mut Func) -> usize {
     let cm = const_map(f);
@@ -2898,45 +2892,27 @@ fn fuse_checks(f: &mut Func) -> usize {
                     let c = *cm.get(&v)?;
                     if c >= 2 && c <= (1i128 << 63) && (c & (c - 1)) == 0 { Some(c.trailing_zeros()) } else { None }
                 };
-                let (v, kv, k, v_first) = if let Some(k) = pow2(bb) {
-                    (a, bb, k, true)
+                let (v, k, v_first) = if let Some(k) = pow2(bb) {
+                    (a, k, true)
                 } else if let Some(k) = pow2(a) {
-                    (bb, a, k, false)
+                    (bb, k, false)
                 } else {
                     continue;
                 };
                 if cm.contains_key(&v) {
                     continue;
                 }
-                // the checked cast of `v` earlier in this block, with only movable instructions in between
-                let mut cast: Option<(usize, Val, FTy, String)> = None;
-                for j in (0..i).rev() {
-                    let c = &blk.insts[j];
-                    if c.dst == Some(v) {
-                        if let Op::CheckedCast { src, from, msg } = &c.op {
-                            if *from == FTy::I64 && c.ty == FTy::U64 {
-                                cast = Some((j, *src, *from, msg.clone()));
-                            }
-                        }
-                        break;
-                    }
-                    if !fuse_movable(&c.op) {
-                        break;
-                    }
-                }
-                let split_at = cast.as_ref().map(|c| c.0).unwrap_or(i);
                 // no alloca may end up outside the entry block
-                if blk.insts[split_at + 1..].iter().any(|x| matches!(x.op, Op::Alloca { .. })) {
+                if blk.insts[i + 1..].iter().any(|x| matches!(x.op, Op::Alloca { .. })) {
                     continue;
                 }
-                found = Some((i, split_at, v, kv, k, v_first, msg.clone(), cast));
+                found = Some((i, v, k, v_first, msg.clone()));
                 break;
             }
-            let (i, split_at, v, kv, k, v_first, msg, cast) = match found {
+            let (i, v, k, v_first, msg) = match found {
                 Some(x) => x,
                 None => break 'again,
             };
-            let _ = kv;
             let loc = f.blocks[cur].insts[i].loc;
             let m = f.blocks[cur].insts[i].dst.unwrap();
             let (ma, mb) = match &f.blocks[cur].insts[i].op {
@@ -2945,74 +2921,38 @@ fn fuse_checks(f: &mut Func) -> usize {
             };
             let tail_id = f.add_block();
             let slow_id = f.add_block();
-            let mut rest = f.blocks[cur].insts.split_off(split_at);
+            let mut rest = f.blocks[cur].insts.split_off(i);
             f.blocks[cur].insts.shrink_to_fit();
-            // rest[0] is the instruction at split_at (the cast, or the mul itself)
+            // rest[0] is the multiply itself
             let mut tail_insts: Vec<crate::fir::Inst> = Vec::new();
             let mut slow_insts: Vec<crate::fir::Inst> = Vec::new();
-            let mut head_extra: Vec<crate::fir::Inst> = Vec::new();
             let kconst = (1u64 << k) as i128;
             let lim: i128 = if k == 0 { 0 } else { (1u128 << (64 - k)) as i128 };
             let lim_v = f.new_val_pub(FTy::U64);
             let ok_v = f.new_val_pub(FTy::Bool);
             let kc = f.new_val_pub(FTy::U64);
             let sm = f.new_val_pub(FTy::U64);
-            if let Some((j, src, from, cmsg)) = &cast {
-                let _ = j;
-                let cl = rest[0].loc;
-                head_extra.push(crate::fir::Inst::like(Some(v), FTy::U64, Op::Cast { src: *src, from: *from }, cl));
-                let sc = f.new_val_pub(FTy::U64);
-                slow_insts.push(crate::fir::Inst::like(
-                    Some(sc),
-                    FTy::U64,
-                    Op::CheckedCast { src: *src, from: *from, msg: cmsg.clone() },
-                    cl,
-                ));
-                slow_insts.push(crate::fir::Inst::like(Some(kc), FTy::U64, Op::Const(kconst), loc));
-                let (x, y) = if v_first { (sc, kc) } else { (kc, sc) };
-                slow_insts.push(crate::fir::Inst::like(
-                    Some(sm),
-                    FTy::U64,
-                    Op::CheckedBin { op: BinOp::Mul, a: x, b: y, msg: msg.clone() },
-                    loc,
-                ));
-                // tail: everything between the cast and the mul, the unchecked mul, the rest
-                let mul_idx = i - split_at;
-                for (n, ins) in rest.drain(..).enumerate() {
-                    if n == 0 {
-                        continue; // the cast
-                    }
-                    if n == mul_idx {
-                        tail_insts.push(crate::fir::Inst::like(Some(m), FTy::U64, Op::Bin(BinOp::Mul, ma, mb), loc));
-                    } else {
-                        tail_insts.push(ins);
-                    }
-                }
-            } else {
-                slow_insts.push(crate::fir::Inst::like(Some(kc), FTy::U64, Op::Const(kconst), loc));
-                let (x, y) = if v_first { (v, kc) } else { (kc, v) };
-                slow_insts.push(crate::fir::Inst::like(
-                    Some(sm),
-                    FTy::U64,
-                    Op::CheckedBin { op: BinOp::Mul, a: x, b: y, msg: msg.clone() },
-                    loc,
-                ));
-                for (n, ins) in rest.drain(..).enumerate() {
-                    if n == 0 {
-                        tail_insts.push(crate::fir::Inst::like(Some(m), FTy::U64, Op::Bin(BinOp::Mul, ma, mb), loc));
-                    } else {
-                        tail_insts.push(ins);
-                    }
+            slow_insts.push(crate::fir::Inst::like(Some(kc), FTy::U64, Op::Const(kconst), loc));
+            let (x, y) = if v_first { (v, kc) } else { (kc, v) };
+            slow_insts.push(crate::fir::Inst::like(
+                Some(sm),
+                FTy::U64,
+                Op::CheckedBin { op: BinOp::Mul, a: x, b: y, msg: msg.clone() },
+                loc,
+            ));
+            for (n, ins) in rest.drain(..).enumerate() {
+                if n == 0 {
+                    tail_insts.push(crate::fir::Inst::like(Some(m), FTy::U64, Op::Bin(BinOp::Mul, ma, mb), loc));
+                } else {
+                    tail_insts.push(ins);
                 }
             }
-            let _ = i;
             let old_term = std::mem::replace(
                 &mut f.blocks[cur].term,
                 Term::BrCond { cond: ok_v, then_bb: slow_id, else_bb: tail_id },
             );
             {
                 let h = &mut f.blocks[cur];
-                h.insts.extend(head_extra);
                 h.insts.push(crate::fir::Inst::like(Some(lim_v), FTy::U64, Op::Const(lim), loc));
                 h.insts.push(crate::fir::Inst::like(
                     Some(ok_v),

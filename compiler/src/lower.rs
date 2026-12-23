@@ -1088,6 +1088,10 @@ impl<'a> Lower<'a> {
                 // float on either side, which SPEC section 14.1 already
                 // defines as truncating, not checked, and `bool`/`Ptr`,
                 // neither of which a narrowing `as` between them exists for.
+                // A 64-bit target keeps every bit of its source, so nothing
+                // can fail at run time. It must not be a CHECKED cast: the
+                // range analysis would take it as proof that the value fits
+                // (`i64 as usize` as "not negative") and drop real checks.
                 let narrowing_int_cast = crate::checkmode::is_checked()
                     && !from.is_float()
                     && !to.is_float()
@@ -1095,6 +1099,7 @@ impl<'a> Lower<'a> {
                     && to != FTy::Bool
                     && from != FTy::Ptr
                     && to != FTy::Ptr
+                    && to.bits() < 64
                     && to.bits() <= from.bits();
                 if narrowing_int_cast {
                     let msg = self.cast_msg(e.span, from, to);

@@ -1483,6 +1483,12 @@ brackets a line break has never ended anything and still does not. Proof:
   | `release-safe` | yes |
   | `release-fast` | no -- wraps, silently and by definition |
 
+  An `as` to a 64-bit type (`i64`, `u64`, `isize`, `usize`) keeps every bit
+  of its source and therefore never fails: `-1 as usize` is
+  `18446744073709551615` on every level, and an index check behind it catches
+  the value. Such a cast says nothing about the sign of its source
+  (tests `7140`-`7144`).
+
   **Negation, `MIN / -1` and shifts (r903, r913, r914).** The same table
   holds for three more cases, and the release-fast side is DEFINED, in both
   compilers and on every backend:

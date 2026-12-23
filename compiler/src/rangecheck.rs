@@ -225,6 +225,18 @@ fn meet(a: Range, b: Range) -> Range {
     (a.0.max(b.0), a.1.min(b.1))
 }
 
+/// The interval `r` of a value read as type `from`, for the same bits read as
+/// `to`. Copy propagation removes casts between types of equal width, so an
+/// `i64` value can be the operand of a `u64` operation, where -3 is a huge
+/// number. Only an interval of numbers that both types represent carries over.
+fn reinterpret(r: Range, from: FTy, to: FTy) -> Option<Range> {
+    if from == to {
+        return Some(r);
+    }
+    let r = meet(r, ty_range(from)?);
+    fits(r, ty_range(to)?).then_some(r)
+}
+
 pub(crate) fn invert(op: CmpOp) -> CmpOp {
     match op {
         CmpOp::Eq => CmpOp::Ne,
@@ -329,12 +341,17 @@ impl<'a> Ana<'a> {
                     _ => None,
                 }
             };
+            let mut note = |v: Val, read_as: FTy, bi: usize, r: Range| {
+                if let Some(r) = reinterpret(r, read_as, f.val_ty(v)) {
+                    chk.entry(v).or_default().push((bi, r));
+                }
+            };
             for (bi, b) in f.blocks.iter().enumerate() {
                 for i in b.insts.iter() {
                     match &i.op {
-                        Op::CheckedCast { src, .. } => {
+                        Op::CheckedCast { src, from, .. } => {
                             if let Some(r) = ty_range(i.ty) {
-                                chk.entry(*src).or_default().push((bi, r));
+                                note(*src, *from, bi, r);
                             }
                         }
                         Op::CheckedBin { op: BinOp::Mul, a, b: rhs, .. } => {
@@ -349,11 +366,11 @@ impl<'a> Ana<'a> {
                             };
                             let lim = tr.1 / c;
                             let r: Range = if tr.0 == 0 { (0, lim) } else { (-lim, lim) };
-                            chk.entry(x).or_default().push((bi, r));
+                            note(x, i.ty, bi, r);
                             // a checked conversion is the identity on a value that fits: the source obeys the bound too
                             if let Some((sb, si)) = site.get(&x) {
-                                if let Op::CheckedCast { src, .. } = &f.blocks[*sb].insts[*si].op {
-                                    chk.entry(*src).or_default().push((bi, r));
+                                if let Op::CheckedCast { src, from, .. } = &f.blocks[*sb].insts[*si].op {
+                                    note(*src, *from, bi, r);
                                 }
                             }
                         }
@@ -397,6 +414,29 @@ impl<'a> Ana<'a> {
     pub(crate) fn op_of(&self, v: Val) -> Option<&'a Op> {
         let (b, i) = self.site.get(&v)?;
         Some(&self.f.blocks[*b].insts[*i].op)
+    }
+
+    /// The block that defines `v`.
+    pub(crate) fn block_of(&self, v: Val) -> Option<usize> {
+        self.site.get(&v).map(|s| s.0)
+    }
+
+    /// The interval of `v` as an operand that is read as type `ty`.
+    pub(crate) fn range_as(&self, v: Val, ty: FTy, at: usize) -> Option<Range> {
+        self.range_as_x(v, ty, at, DEPTH, true, None)
+    }
+
+    fn range_as_x(
+        &self,
+        v: Val,
+        ty: FTy,
+        at: usize,
+        depth: u32,
+        use_facts: bool,
+        ex: Option<(Val, bool)>,
+    ) -> Option<Range> {
+        let r = self.range_x(v, at, depth, use_facts, ex)?;
+        reinterpret(r, self.f.val_ty(v), ty).or_else(|| ty_range(ty))
     }
 
     /// The interval of `v` as it is known in block `at`.
@@ -507,7 +547,7 @@ impl<'a> Ana<'a> {
                 if k == 0 || k == -1 {
                     return None;
                 }
-                let ra = self.range_x(*a, at, depth, use_facts, ex)?;
+                let ra = self.range_as_x(*a, t, at, depth, use_facts, ex)?;
                 let (x, y) = (ra.0 / k, ra.1 / k);
                 Some((x.min(y), x.max(y)))
             }
@@ -516,15 +556,15 @@ impl<'a> Ana<'a> {
                 if k < 0 || k >= t.bits() as i128 {
                     return None;
                 }
-                let ra = self.range_x(*a, at, depth, use_facts, ex)?;
+                let ra = self.range_as_x(*a, t, at, depth, use_facts, ex)?;
                 Some((ra.0 >> k, ra.1 >> k))
             }
             // ROUND 89's checked index hands back an index below the length.
             Op::CheckedIdx { len, .. } => Some((0, (*len as i128) - 1)),
             Op::Bin(o @ (BinOp::Add | BinOp::Sub | BinOp::Mul), a, b)
             | Op::CheckedBin { op: o @ (BinOp::Add | BinOp::Sub | BinOp::Mul), a, b, .. } => {
-                let ra = self.range_x(*a, at, depth, use_facts, ex)?;
-                let rb = self.range_x(*b, at, depth, use_facts, ex)?;
+                let ra = self.range_as_x(*a, t, at, depth, use_facts, ex)?;
+                let rb = self.range_as_x(*b, t, at, depth, use_facts, ex)?;
                 let r = combine(*o, ra, rb)?;
                 // `Op::Bin` WRAPS. Only an interval that cannot leave the
                 // type describes the value that really comes out.
@@ -536,8 +576,8 @@ impl<'a> Ana<'a> {
             }
             // A conversion is the identity exactly when the value fits into
             // the target type; the interval then travels unchanged.
-            Op::Cast { src, .. } | Op::CheckedCast { src, .. } => {
-                let rs = self.range_x(*src, at, depth, use_facts, ex)?;
+            Op::Cast { src, from } | Op::CheckedCast { src, from, .. } => {
+                let rs = self.range_as_x(*src, *from, at, depth, use_facts, ex)?;
                 if fits(rs, full) {
                     Some(rs)
                 } else {
@@ -587,6 +627,7 @@ impl<'a> Ana<'a> {
                     r = meet(r, cr);
                 }
             }
+            let r = reinterpret(r, self.f.val_ty(val), self.f.val_ty(v))?;
             acc = Some(match acc {
                 None => r,
                 Some(a) => (a.0.min(r.0), a.1.max(r.1)),
@@ -618,7 +659,7 @@ impl<'a> Ana<'a> {
         if !checked {
             // A wrapping addition is `v + k` only if it stays in the type.
             let full = ty_range(self.f.val_ty(x))?;
-            let rv = self.range_x(base, at, depth, false, None)?;
+            let rv = self.range_as_x(base, self.f.val_ty(x), at, depth, false, None)?;
             if !fits((rv.0.checked_add(k)?, rv.1.checked_add(k)?), full) {
                 return None;
             }
@@ -852,12 +893,12 @@ impl<'a> Ana<'a> {
             }
         };
         if let (Some(a), Some(b)) = (cst(x), cst(y)) {
-            return a <= b;
+            return 0 <= a && a <= b;
         }
         matches!(self.offset_of(y, x, at, DEPTH), Some(k) if k >= 0)
     }
 
-    /// `x < l` (unsigned, both `u64`) holds at the END of block `at`
+    /// `x < l` (both read as `u64`) holds at the END of block `at`
     /// (plus the branch `ex` of the edge it is read on).
     fn less(&self, x: Val, l: Val, at: usize, ex: Option<(Val, bool)>, depth: u32) -> bool {
         let mut facts: Vec<(Val, bool)> = self.facts.get(at).cloned().unwrap_or_default();
@@ -981,13 +1022,14 @@ impl<'a> Ana<'a> {
         }
     }
 
-    /// `n` is `len` converted to the type of the guard (`cast u64 -> T`).
+    /// `n` is `len` converted to the type of the guard (`cast u64 -> T`), or
+    /// `len` itself: between types of equal width no cast is left.
     fn is_len_cast(&self, n: Val, l: Val) -> bool {
         match self.op_of(n) {
             Some(Op::Cast { src, from: FTy::U64 }) | Some(Op::CheckedCast { src, from: FTy::U64, .. }) => {
                 self.same_len(*src, l)
             }
-            _ => false,
+            _ => self.same_len(n, l),
         }
     }
 
@@ -1079,7 +1121,7 @@ impl<'a> Ana<'a> {
         };
         let a_nonneg = nn.contains(&a)
             || both.contains(&a)
-            || matches!(self.site.get(&a), Some(&(sb, _)) if matches!(self.range(a, sb, DEPTH), Some(r) if r.0 >= 0));
+            || matches!(self.site.get(&a), Some(&(sb, _)) if matches!(self.range_as(a, self.f.val_ty(x), sb), Some(r) if r.0 >= 0));
         if !a_nonneg {
             return false;
         }
@@ -1158,7 +1200,7 @@ impl<'a> Ana<'a> {
             Some(r) => r,
             None => return false,
         };
-        matches!(self.range(lo, site, DEPTH), Some(r) if r.0.checked_sub(c).map_or(false, |m| m >= full.0))
+        matches!(self.range_as(lo, self.f.val_ty(x), site), Some(r) if r.0.checked_sub(c).map_or(false, |m| m >= full.0))
     }
 
     /// r762: `x = a - c` (constant `c >= 0`) with `a >= c`, so `x >= 0` and
@@ -1202,6 +1244,9 @@ impl<'a> Ana<'a> {
     /// `c == 1` is safe while `a2` is below the length (`sbelow` / `less`).
     /// `assume` holds the phis being proved (induction over the iterations).
     fn ge_const(&self, a: Val, m: i128, l: Val, signed: bool, depth: u32, assume: &mut Vec<Val>) -> bool {
+        if self.f.val_ty(a).signed() != signed {
+            return false;
+        }
         if assume.contains(&a) {
             return true;
         }
@@ -1320,7 +1365,7 @@ impl<'a> Ana<'a> {
             };
             // The other side needs an interval of its own; asking for it
             // must not walk back into this fact, hence `depth = 0` there.
-            let ro = match self.range_x(other, at, depth, false, None) {
+            let ro = match self.range_as_x(other, cty, at, depth, false, None) {
                 Some(x) => x,
                 None => continue,
             };
@@ -1367,14 +1412,15 @@ fn combine(op: BinOp, a: Range, b: Range) -> Option<Range> {
 /// practice.
 pub(crate) const DEPTH: u32 = 4;
 
-pub(crate) fn nonneg_at(f: &Func, queries: &[(usize, Val)]) -> Vec<bool> {
+/// `0 <= v` in the block, `v` read as the given type.
+pub(crate) fn nonneg_at(f: &Func, queries: &[(usize, Val, FTy)]) -> Vec<bool> {
     if f.blocks.len() > 512 || f.blocks.iter().enumerate().any(|(i, b)| b.id as usize != i) {
         return vec![false; queries.len()];
     }
     let ana = Ana::new(f);
     queries
         .iter()
-        .map(|&(bi, v)| !f.is_secret(v) && ana.range(v, bi, DEPTH).map_or(false, |r| r.0 >= 0))
+        .map(|&(bi, v, ty)| !f.is_secret(v) && ana.range_as(v, ty, bi).map_or(false, |r| r.0 >= 0))
         .collect()
 }
 
@@ -1467,7 +1513,7 @@ pub(crate) fn remove_provable_arith_checks(f: &mut Func) -> usize {
                         if f.is_secret(*idx) {
                             continue;
                         }
-                        if let (Some(d), Some(r)) = (inst.dst, ana.range(*idx, bi, DEPTH)) {
+                        if let (Some(d), Some(r)) = (inst.dst, ana.range_as(*idx, FTy::U64, bi)) {
                             if r.0 >= 0 && r.1 < *len as i128 {
                                 idx_hits.push((bi, ii, d, *idx));
                             }
@@ -1479,8 +1525,9 @@ pub(crate) fn remove_provable_arith_checks(f: &mut Func) -> usize {
                             continue;
                         }
                         if let Some(d) = inst.dst {
-                            if f.val_ty(*idx) == FTy::U64
+                            if matches!(f.val_ty(*idx), FTy::U64 | FTy::I64)
                                 && (ana.less(*idx, *len, bi, None, DEPTH)
+                                    || ana.sless(*idx, *len, bi, None, DEPTH, &mut Vec::new())
                                     || matches!(ana.signed_index_base(*idx, *len),
                                         Some(sv) if ana.sless(sv, *len, bi, None, DEPTH, &mut Vec::new())))
                             {
@@ -1493,11 +1540,11 @@ pub(crate) fn remove_provable_arith_checks(f: &mut Func) -> usize {
                         if f.is_secret(*a) || f.is_secret(*rhs) {
                             continue;
                         }
-                        let ra = match ana.range(*a, bi, DEPTH) {
+                        let ra = match ana.range_as(*a, ty, bi) {
                             Some(x) => x,
                             None => continue,
                         };
-                        let rb = match ana.range(*rhs, bi, DEPTH) {
+                        let rb = match ana.range_as(*rhs, ty, bi) {
                             Some(x) => x,
                             None => continue,
                         };
@@ -1510,7 +1557,7 @@ pub(crate) fn remove_provable_arith_checks(f: &mut Func) -> usize {
                         if f.is_secret(*src) {
                             continue;
                         }
-                        match ana.range(*src, bi, DEPTH) {
+                        match ana.range_as(*src, *from, bi) {
                             Some(r) if fits(r, full) => Op::Cast { src: *src, from: *from },
                             _ => continue,
                         }
@@ -1519,7 +1566,7 @@ pub(crate) fn remove_provable_arith_checks(f: &mut Func) -> usize {
                         if f.is_secret(*a) || f.is_secret(*rhs) {
                             continue;
                         }
-                        let rb = match ana.range(*rhs, bi, DEPTH) {
+                        let rb = match ana.range_as(*rhs, ty, bi) {
                             Some(x) => x,
                             None => continue,
                         };
@@ -1530,7 +1577,7 @@ pub(crate) fn remove_provable_arith_checks(f: &mut Func) -> usize {
                         }
                         // The signed special case: `MIN / -1` has no result.
                         if ty.signed() {
-                            let ra = match ana.range(*a, bi, DEPTH) {
+                            let ra = match ana.range_as(*a, ty, bi) {
                                 Some(x) => x,
                                 None => continue,
                             };
