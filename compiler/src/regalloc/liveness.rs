@@ -68,47 +68,48 @@ pub(crate) fn compute_live(f: &Func) -> Live {
         }
     }
 
-    let mut live_in = vec![vec![false; nv]; nb];
+    let (live_in, live_out, converged) = fixed_point(f, &usek, &defk);
+    Live { block_start, block_end, pos, live_in, live_out, converged }
+}
+
+/// `live_in` and `live_out` per block, and whether they stopped growing within the round limit.
+fn fixed_point(f: &Func, usek: &[Vec<bool>], defk: &[Vec<bool>]) -> (Vec<Vec<bool>>, Vec<Vec<bool>>, bool) {
+    let (nb, nv) = (f.blocks.len(), f.val_types.len());
+    let preds = crate::mem2reg::preds(f);
+    let mut live_in = usek.to_vec();
     let mut live_out = vec![vec![false; nv]; nb];
-    let mut rounds = 0usize;
-    let mut converged = true;
-    loop {
-        rounds += 1;
-        let mut changed = false;
+    // A block has news only after `live_in` of a successor grew: the sets only ever gain values.
+    let mut stale = vec![true; nb];
+    for _ in 0..nb + 5 {
+        let mut settled = true;
         for bi in (0..nb).rev() {
-            let mut out = vec![false; nv];
-            for s in f.blocks[bi].term.successors() {
-                let s = s as usize;
-                if s < nb {
-                    for v in 0..nv {
-                        out[v] |= live_in[s][v];
+            if !std::mem::take(&mut stale[bi]) {
+                continue;
+            }
+            let mut grew = false;
+            for s in f.blocks[bi].term.successors().into_iter().map(|s| s as usize).filter(|s| *s < nb) {
+                for v in 0..nv {
+                    if live_in[s][v] && !live_out[bi][v] {
+                        live_out[bi][v] = true;
+                        if !defk[bi][v] && !live_in[bi][v] {
+                            live_in[bi][v] = true;
+                            grew = true;
+                        }
                     }
                 }
             }
-            if out != live_out[bi] {
-                live_out[bi] = out;
-                changed = true;
-            }
-            let mut inn = vec![false; nv];
-            for v in 0..nv {
-                inn[v] = usek[bi][v] || (live_out[bi][v] && !defk[bi][v]);
-            }
-            if inn != live_in[bi] {
-                live_in[bi] = inn;
-                changed = true;
+            if grew {
+                settled = false;
+                preds[bi].iter().for_each(|p| stale[*p] = true);
             }
         }
-        if !changed {
-            break;
-        }
-        if rounds > nb + 4 {
-            // Did NOT converge. The caller must not draw any conclusion from
-            // these sets that is finer than the interval bounds (round 87).
-            converged = false;
-            break;
+        if settled {
+            return (live_in, live_out, true);
         }
     }
-    Live { block_start, block_end, pos, live_in, live_out, converged }
+    // The caller must not draw any conclusion from these sets that is finer than the interval
+    // bounds (round 87).
+    (live_in, live_out, false)
 }
 
 // ------------------------------------------------- exact crossings (r87) ---
