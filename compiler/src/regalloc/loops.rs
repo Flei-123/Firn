@@ -121,7 +121,8 @@ pub(crate) fn natural_loop_depth(f: &Func) -> Vec<u32> {
         }
         for sb in blk.term.successors() {
             let h = sb as usize;
-            if h < n && dominates(h, bi) {
+            // a dominator comes first in reverse postorder: forward edges need no walk
+            if h < n && dt.rpo_num[h] <= dt.rpo_num[bi] && dominates(h, bi) {
                 for x in crate::licm::natural_loop(h, bi, &dt.preds) {
                     depth[x] += 1;
                 }
@@ -129,4 +130,29 @@ pub(crate) fn natural_loop_depth(f: &Func) -> Vec<u32> {
         }
     }
     depth
+}
+
+/// All blocks, those in the most loops first; blocks of the same depth stay in order.
+pub(super) fn deepest_loops_first(f: &Func) -> Vec<usize> {
+    let depth = natural_loop_depth(f);
+    let mut order: Vec<usize> = (0..f.blocks.len()).collect();
+    order.sort_by_key(|&b| std::cmp::Reverse(depth[b]));
+    order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_arm_of_the_loop_comes_before_the_block_behind_it() {
+        let mut f = Func::new("t", vec![FTy::Bool], FTy::U64);
+        let (head, behind, arm, latch) = (f.add_block(), f.add_block(), f.add_block(), f.add_block());
+        f.set_term(0, Term::Br(head));
+        f.set_term(head, Term::BrCond { cond: 0, then_bb: arm, else_bb: latch });
+        f.set_term(arm, Term::Br(latch));
+        f.set_term(latch, Term::BrCond { cond: 0, then_bb: head, else_bb: behind });
+        f.set_term(behind, Term::Ret(None));
+        assert_eq!(deepest_loops_first(&f), [head, arm, latch, 0, behind].map(|b| b as usize));
+    }
 }

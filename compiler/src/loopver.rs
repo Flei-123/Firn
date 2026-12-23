@@ -16,7 +16,7 @@ use crate::region;
 /// Above every user space address, and small enough that `(i * 64 + k) * 64 + p` still fits.
 const LIMIT: i128 = 1 << 48;
 const MAX_FUNC_BLOCKS: usize = 400;
-const MAX_LOOP_BLOCKS: usize = 24;
+const MAX_LOOP_BLOCKS: usize = 48;
 const MAX_LOOP_INSTS: usize = 400;
 const MAX_TESTED_VALUES: usize = 8;
 const MAX_VERSIONS: usize = 16;

@@ -70,8 +70,10 @@ impl Scan<'_> {
             Err(_) => false,
         };
         let mut groups = Groups::new(f);
-        for (bi, b) in f.blocks.iter().enumerate() {
-            for (ii, i) in b.insts.iter().enumerate() {
+        // A value is the source of one merge only: a copy behind a loop must not claim the
+        // accumulator before the copies inside the loop had their turn.
+        for bi in deepest_loops_first(f) {
+            for (ii, i) in f.blocks[bi].insts.iter().enumerate() {
                 let Some((t, p, two_address)) = self.copy_like(i, bi, ii) else {
                     continue;
                 };
