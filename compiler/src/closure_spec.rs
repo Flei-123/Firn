@@ -225,13 +225,15 @@ fn copyable(f: &Func) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fir::Term;
 
     /// `fn apply(f, x) { return f(x) }`
     fn apply() -> Func {
         let mut f = Func::new("apply", vec![FTy::Ptr, FTy::I64], FTy::I64);
         let b = f.entry();
         let code = f.push(b, FTy::Ptr, Op::Load { addr: 0 });
-        f.push(b, FTy::I64, Op::CallIndirect { target: code, args: vec![1, 0] });
+        let r = f.push(b, FTy::I64, Op::CallIndirect { target: code, args: vec![1, 0] });
+        f.set_term(b, Term::Ret(Some(r)));
         f
     }
 
@@ -245,7 +247,8 @@ mod tests {
             let code = f.push(b, FTy::Ptr, Op::Load { addr: r });
             f.push_void(b, FTy::Ptr, Op::Store { addr: rec, val: code });
         }
-        f.push(b, FTy::I64, Op::Call { name: "apply".to_string(), args: vec![rec, 0] });
+        let r = f.push(b, FTy::I64, Op::Call { name: "apply".to_string(), args: vec![rec, 0] });
+        f.set_term(b, Term::Ret(Some(r)));
         f
     }
 
