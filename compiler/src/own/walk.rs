@@ -158,6 +158,18 @@ pub(crate) fn has_lambda(b: &Block) -> bool {
     hit
 }
 
+/// The arms of a `match` live in the registry of `sema_match.rs`, not in the
+/// tree: none of the walks here sees what they read, store or return.
+pub(crate) fn has_match(b: &Block) -> bool {
+    let mut hit = false;
+    walk_block(b, &mut |e| {
+        if matches!(&e.kind, ExprKind::Call(name, _, _) if name.starts_with(crate::sema_match::MATCH_PREFIX)) {
+            hit = true;
+        }
+    });
+    hit
+}
+
 pub(crate) fn has_defer(b: &Block) -> bool {
     let mut hit = false;
     each_stmt(b, &mut |s| {

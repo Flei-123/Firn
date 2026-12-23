@@ -54,11 +54,14 @@ pub(crate) fn collect(prog: &Program) -> HashMap<String, Shape> {
     out
 }
 
+/// Can the AST stage see everything `f` does? The rest is left to the FIR
+/// stage, which works on plain control flow.
 pub(crate) fn plain(f: &FnDecl) -> bool {
     f.extern_info.is_none()
         && !f.attrs.iter().any(|a| a.name == "no_gc")
         && !super::walk::has_lambda(&f.body)
         && !super::walk::has_defer(&f.body)
+        && !super::walk::has_match(&f.body)
 }
 
 pub(crate) fn unique_names(prog: &Program) -> HashMap<String, usize> {

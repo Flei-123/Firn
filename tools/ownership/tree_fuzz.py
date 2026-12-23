@@ -79,6 +79,8 @@ HELPERS = {
     "push": ("fn {n}(vs: Gc[GcVec], t: Gc[Node]) {{\n    if t != " + NULL + " {{\n        let ok: bool = gcvec_append[Node](vs, t.right) catch false\n        if !ok {{\n            return\n        }}\n    }}\n}}\n", "void_vt"),
     "count": ("fn {n}(t: Gc[Node]) -> u64 {{\n    var p: Gc[Node] = t\n    var c: u64 = 0\n    var k: u32 = 0\n    while p != " + NULL + " && k < 9 {{\n        c = c + p.v % 7\n        p = p.left\n        k = k + 1\n    }}\n    return c\n}}\n", "ret_u"),
     "peek": ("fn {n}(t: Gc[Node]) -> u64 {{\n    if t == " + NULL + " || t.left == " + NULL + " {{\n        return 1\n    }}\n    return t.left.v % 11\n}}\n", "ret_u"),
+    "keep_arm": ("fn {n}(h: Gc[Holder], t: Gc[Node]) {{\n    if t == " + NULL + " {{\n        return\n    }}\n    match t.v % 2 {{\n        0 => {{ h.keep = t }}\n        _ => {{ h.keep = t.right }}\n    }}\n}}\n", "void_ht"),
+    "grab_arm": ("fn {n}(t: Gc[Node]) -> Gc[Node] {{\n    if t == " + NULL + " {{\n        return t\n    }}\n    match t.v % 3 {{\n        0 => {{ return t }}\n        1 => {{ return t.left }}\n        _ => {{ return leaf(9) }}\n    }}\n}}\n", "ret_t"),
     "wrap": ("fn {n}(t: Gc[Node]) -> Gc[Node] {{\n    return gc Node {{ left: t, right: " + NULL + ", v: 5 }} catch " + NULL + "\n}}\n", "ret_t"),
 }
 
@@ -125,7 +127,7 @@ class Gen:
             if self.helpers and r.random() < 0.5:
                 name, kind = r.choice(self.helpers)
                 out += self.call_on(name, kind, n)
-            out.append(f"total = total + sum_lim({n}, 7)")
+            out += self.in_arm(f"total = total + sum_lim({n}, 7)")
             return out
         if c == 11:
             return [f"total = total + sum_lim(build({r.randrange(4)}, i + {r.randrange(9)}), 7)"]
@@ -136,8 +138,18 @@ class Gen:
             body = []
             for _ in range(r.randrange(1, 4)):
                 body += self.stmt(depth + 1)
+            if r.random() < 0.4:
+                return self.match_arm(body)
             return [f"if i % {r.randrange(2, 5)} == {r.randrange(2)} {{"] + ["    " + s for s in body] + ["}"]
         return [f"{self.hold()}.keep = {self.tree()}"]
+
+    def match_arm(self, body):
+        head = [f"match i % {self.r.randrange(2, 4)} {{", "    0 => {"]
+        return head + ["        " + s for s in body] + ["    }", "    _ => { }", "}"]
+
+    def in_arm(self, line):
+        """The last use of a local: plain, or visible only inside a `match`."""
+        return self.match_arm([line]) if self.r.random() < 0.4 else [line]
 
     def call_on(self, name, kind, n):
         if kind == "void_ht":
@@ -203,7 +215,7 @@ class Gen:
         return "\n".join(src)
 
 
-VARIANTS = [("off", {}), ("strict", {}), ("strict", {"FIRN_OWN_NO_AST": "1"}), ("on", {"FIRN_OWN_NO_AST": "1"})]
+VARIANTS = [("off", {}), ("on", {}), ("strict", {}), ("strict", {"FIRN_OWN_NO_AST": "1"}), ("on", {"FIRN_OWN_NO_AST": "1"})]
 
 
 def run_one(args, seed):

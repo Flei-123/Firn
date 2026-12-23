@@ -39,6 +39,7 @@ expect_rc free_reuse strict 0
 expect_rc free_reuse check 0
 expect_rc poison_hit check 86
 same_out tree_drop
+same_out tree_match
 expect_rc tree_drop_count on 0
 expect_rc tree_drop_count strict 0
 expect_rc tree_drop_count check 0
