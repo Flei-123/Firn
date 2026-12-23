@@ -3,6 +3,7 @@ pub(crate) mod bits;
 pub(crate) mod borrow;
 pub(crate) mod budget;
 pub(crate) mod carried;
+pub(crate) mod edge;
 pub(crate) mod flow;
 pub(crate) mod index;
 pub(crate) mod insert;
@@ -135,9 +136,10 @@ fn run_frees(m: &mut Module, mode: super::Mode, free_fn: &'static str) {
                 })
                 .collect();
             let marked: crate::fx::HashSet<usize> = plans.iter().map(|p| p.free).collect();
-            let (n, handles) = insert::apply(f, sl, d, &fns, &marked);
+            let (n, handles) = insert::apply(f, sl, &d, &fns, &marked);
             frees += n;
             reuses += reuse_apply::apply(f, &plans, &allocs, &handles, &exits, free_fn);
+            frees += insert::apply_on_edges(f, sl, &d, &fns);
         }
     }
     if std::env::var_os("FIRN_OWN_STATS").is_some() {

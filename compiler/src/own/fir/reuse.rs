@@ -146,7 +146,7 @@ pub(crate) fn plan(f: &Func, ix: &Index, frees: &[Free], class: &[Option<usize>]
     let mut used: HashSet<Val> = HashSet::default();
     let mut plans = Vec::new();
     let order = rpo_pos(ix);
-    for (i, fr) in frees.iter().enumerate() {
+    for (i, fr) in frees.iter().enumerate().filter(|(_, fr)| fr.from.is_none()) {
         let Some(c) = class.get(fr.site).copied().flatten().filter(|_| !fr.mixed) else { continue };
         let b = fr.block;
         let rest = &f.blocks[b].insts[fr.pos.min(f.blocks[b].insts.len())..];

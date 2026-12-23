@@ -19,10 +19,12 @@ pub(crate) struct Free {
     pub handle: Handle,
     pub site: usize,
     pub mixed: bool,
+    /// Set for a free on the edge from this block into `block`; `pos` is unused then.
+    pub from: Option<usize>,
 }
 
 pub(crate) struct Sel {
-    seed: Option<usize>,
+    pub(super) seed: Option<usize>,
     lab: Bits,
     twins: Bits,
     seeds: Bits,
@@ -61,7 +63,7 @@ impl Sel {
         }
     }
 
-    fn must_val(&self, fl: &Flow, v: Val) -> bool {
+    pub(super) fn must_val(&self, fl: &Flow, v: Val) -> bool {
         match self.seed {
             Some(s) => fl.must(v) == Some(s),
             None => self.owned(&fl.may[v as usize], &fl.gen[v as usize], fl.derived[v as usize]),
@@ -81,21 +83,21 @@ impl Sel {
     }
 }
 
-struct Items {
-    val: HashMap<Val, usize>,
-    cell: HashMap<usize, usize>,
+pub(super) struct Items {
+    pub(super) val: HashMap<Val, usize>,
+    pub(super) cell: HashMap<usize, usize>,
     n: usize,
     valmask: Bits,
     touch: Vec<bool>,
 }
 
-struct Ctx<'a> {
-    f: &'a Func,
-    ix: &'a Index,
+pub(super) struct Ctx<'a> {
+    pub(super) f: &'a Func,
+    pub(super) ix: &'a Index,
     sl: &'a Slots,
-    sel: Sel,
-    site: usize,
-    items: Items,
+    pub(super) sel: Sel,
+    pub(super) site: usize,
+    pub(super) items: Items,
 }
 
 pub(crate) fn deaths(f: &Func, ix: &Index, sl: &Slots, fl: &mut Flow, br: &dyn Borrows) -> (Vec<Free>, Vec<bool>) {
@@ -220,14 +222,14 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn carried(&self, live: &Bits, cells: &[CellVal]) -> bool {
+    pub(super) fn carried(&self, live: &Bits, cells: &[CellVal]) -> bool {
         if live.intersects(&self.items.valmask) {
             return true;
         }
         self.items.cell.iter().any(|(&c, &i)| live.get(i) && self.sel.cell(&cells[c]))
     }
 
-    fn must_cell(&self, cells: &[CellVal], c: usize) -> bool {
+    pub(super) fn must_cell(&self, cells: &[CellVal], c: usize) -> bool {
         let x = &cells[c];
         self.sel.owned(&x.may, &x.gen, x.derived)
     }
@@ -254,24 +256,29 @@ impl<'a> Ctx<'a> {
 
     fn live_out(&self, bi: usize, ins: &[Bits]) -> Bits {
         let mut out = Bits::new(self.items.n);
-        let me = self.f.blocks[bi].id;
         for &s in self.ix.succs[bi].iter() {
-            out.union(&ins[s]);
-            for inst in self.f.blocks[s].insts.iter() {
-                if let Op::Phi { incoming } = &inst.op {
-                    for (p, v) in incoming.iter() {
-                        if *p == me {
-                            if let Some(&i) = self.items.val.get(v) {
-                                out.set(i);
-                            }
-                        }
-                    }
-                } else {
-                    break;
+            self.add_live_on_edge(bi, s, ins, &mut out);
+        }
+        out
+    }
+
+    fn add_live_on_edge(&self, from: usize, to: usize, ins: &[Bits], live: &mut Bits) {
+        live.union(&ins[to]);
+        let me = self.f.blocks[from].id;
+        for inst in self.f.blocks[to].insts.iter() {
+            let Op::Phi { incoming } = &inst.op else { break };
+            for (_, v) in incoming.iter().filter(|(p, _)| *p == me) {
+                if let Some(&i) = self.items.val.get(v) {
+                    live.set(i);
                 }
             }
         }
-        out
+    }
+
+    pub(super) fn live_on_edge(&self, from: usize, to: usize, ins: &[Bits]) -> Bits {
+        let mut live = Bits::new(self.items.n);
+        self.add_live_on_edge(from, to, ins, &mut live);
+        live
     }
 }
 
@@ -345,48 +352,20 @@ fn site_deaths(f: &Func, ix: &Index, sl: &Slots, fl: &mut Flow, br: &dyn Borrows
                 if cx.carried(&rest, &states[ii + 1]) {
                     return None;
                 }
-                frees.push(Free { block: bi, pos: ii + 1, handle: Handle::Val(old), site: cx.site, mixed: false });
+                frees.push(Free { block: bi, pos: ii + 1, handle: Handle::Val(old), site: cx.site, mixed: false, from: None });
                 live = before_live;
                 continue;
             }
             let defines = is_site || inst.dst.map_or(false, |d| cx.items.val.contains_key(&d));
             if (before || defines) && !after {
                 if let Some(h) = handle(&cx, fl, inst, here, &states[ii + 1]) {
-                    frees.push(Free { block: bi, pos: ii + 1, handle: h, site: cx.site, mixed: false });
+                    frees.push(Free { block: bi, pos: ii + 1, handle: h, site: cx.site, mixed: false, from: None });
                 }
             }
             live = before_live;
         }
     }
-    for &bi in ix.rpo.iter() {
-        let b = &f.blocks[bi];
-        if ix.preds[bi].len() != 1 || b.has_phi() {
-            continue;
-        }
-        let p = ix.preds[bi][0];
-        let (Some(pend), Some(cin)) = (ends[p].as_ref().or(fl.cin[p].as_ref()), fl.cin[bi].as_ref()) else { continue };
-        if !cx.carried(&outs[p], pend) || cx.carried(&ins[bi], cin) {
-            continue;
-        }
-        let mut h = None;
-        for (&v, &i) in cx.items.val.iter() {
-            if outs[p].get(i) && cx.sel.must_val(fl, v) {
-                h = Some(Handle::Val(v));
-                break;
-            }
-        }
-        if h.is_none() && (cx.sel.seed.is_none() || cell_handles(fl, cx.site)) {
-            for (&c, &i) in cx.items.cell.iter() {
-                if outs[p].get(i) && cx.must_cell(pend, c) {
-                    h = Some(Handle::Cell(c));
-                    break;
-                }
-            }
-        }
-        if let Some(h) = h {
-            frees.push(Free { block: bi, pos: 0, handle: h, site: cx.site, mixed: false });
-        }
-    }
+    super::edge::deaths(&cx, fl, &ins, &outs, &ends, &mut frees);
     Some(frees)
 }
 
@@ -447,7 +426,7 @@ fn self_append_old(cx: &Ctx, fl: &Flow, inst: &Inst) -> Option<Val> {
     Some(args[1])
 }
 
-fn cell_handles(fl: &Flow, site: usize) -> bool {
+pub(super) fn cell_handles(fl: &Flow, site: usize) -> bool {
     fl.drops[site] != Drop::SlotsOwner
 }
 
@@ -474,7 +453,7 @@ pub(crate) fn carried_deaths(f: &Func, ix: &Index, sl: &Slots, fl: &mut Flow, br
         let Some(v) = site_deaths(f, ix, sl, fl, br, members[0], sel, &members) else { continue };
         let mut any = false;
         for mut fr in v {
-            let dup = group.iter().chain(out.iter()).any(|g| g.block == fr.block && g.pos == fr.pos && seeds.get(fl.seed_of_site(g.site)));
+            let dup = group.iter().chain(out.iter()).any(|g| (g.block, g.pos, g.from) == (fr.block, fr.pos, fr.from) && seeds.get(fl.seed_of_site(g.site)));
             if dup {
                 continue;
             }

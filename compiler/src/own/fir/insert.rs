@@ -18,21 +18,20 @@ fn cell_load(f: &mut Func, sl: &Slots, cell: usize, out: &mut Vec<Inst>) -> Val 
     h
 }
 
-pub(crate) fn apply(f: &mut Func, sl: &Slots, frees: Vec<Free>, drop_fns: &[&str], reuse: &HashSet<usize>) -> (usize, HashMap<usize, Val>) {
-    let mut order: Vec<(usize, Free)> = frees.into_iter().enumerate().collect();
+/// Inserts the frees inside blocks. The ones in `reuse` stay out, their handles
+/// are returned for the reuse step.
+pub(crate) fn apply(f: &mut Func, sl: &Slots, frees: &[Free], drop_fns: &[&str], reuse: &HashSet<usize>) -> (usize, HashMap<usize, Val>) {
+    let mut order: Vec<(usize, &Free)> = frees.iter().enumerate().filter(|(_, fr)| fr.from.is_none()).collect();
     order.sort_by(|a, b| (b.1.block, b.1.pos).cmp(&(a.1.block, a.1.pos)));
     let mut handles: HashMap<usize, Val> = HashMap::default();
     let mut n = 0;
     for (i, fr) in order {
         let mut seq = Vec::new();
-        let h = match fr.handle {
-            Handle::Val(v) => v,
-            Handle::Cell(c) => cell_load(f, sl, c, &mut seq),
-        };
+        let h = load_handle(f, sl, fr, &mut seq);
         if reuse.contains(&i) {
             handles.insert(i, h);
         } else {
-            seq.push(Inst::new(None, FTy::Void, Op::Call { name: drop_fns[fr.site].to_string(), args: vec![h] }));
+            seq.push(drop_call(drop_fns[fr.site], h));
             n += 1;
         }
         let insts = &mut f.blocks[fr.block].insts;
@@ -40,4 +39,44 @@ pub(crate) fn apply(f: &mut Func, sl: &Slots, frees: Vec<Free>, drop_fns: &[&str
         insts.splice(at..at, seq);
     }
     (n, handles)
+}
+
+/// Inserts the frees on edges. Has to run after the reuse step, which works
+/// with the block numbers and paths of the analysis.
+pub(crate) fn apply_on_edges(f: &mut Func, sl: &Slots, frees: &[Free], drop_fns: &[&str]) -> usize {
+    let mut split: HashMap<(usize, usize), usize> = HashMap::default();
+    let mut n = 0;
+    for fr in frees {
+        let Some(from) = fr.from else { continue };
+        let known = split.get(&(from, fr.block)).copied();
+        if known.is_none() && !branches_to(f, from, fr.block) {
+            continue;
+        }
+        let z = known.unwrap_or_else(|| crate::promote::split_edge(f, from, fr.block));
+        split.insert((from, fr.block), z);
+        let mut seq = Vec::new();
+        let h = load_handle(f, sl, fr, &mut seq);
+        seq.push(drop_call(drop_fns[fr.site], h));
+        f.blocks[z].insts.extend(seq);
+        n += 1;
+    }
+    n
+}
+
+fn branches_to(f: &Func, from: usize, to: usize) -> bool {
+    let id = f.blocks[to].id;
+    let mut found = false;
+    f.blocks[from].term.for_each_succ(|s| found |= s == id);
+    found
+}
+
+fn load_handle(f: &mut Func, sl: &Slots, fr: &Free, seq: &mut Vec<Inst>) -> Val {
+    match fr.handle {
+        Handle::Val(v) => v,
+        Handle::Cell(c) => cell_load(f, sl, c, seq),
+    }
+}
+
+fn drop_call(name: &str, h: Val) -> Inst {
+    Inst::new(None, FTy::Void, Op::Call { name: name.to_string(), args: vec![h] })
 }
