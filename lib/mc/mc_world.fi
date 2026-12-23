@@ -30,69 +30,75 @@ fn world_new() -> World {
     return World { n: 0, cap: 0, items: 0, pend_n: 0, pend: 0 }
 }
 
-fn world_count(w: *mut World) -> usize { return (*w).n }
+fn world_count(w: *mut World) -> usize { unsafe { return (*w).n } }
 
 fn world_free(w: *mut World) {
-    var i: usize = 0
-    while i < (*w).n {
-        mc_chunk.chunk_release(rt.ld64((*w).items, i))
-        i = i + 1
+    unsafe {
+        var i: usize = 0
+        while i < (*w).n {
+            mc_chunk.chunk_release(rt.ld64((*w).items, i))
+            i = i + 1
+        }
+        if (*w).items != 0 {
+            rt.heap_free((*w).items, (*w).cap * 8)
+        }
+        (*w).items = 0
+        (*w).n = 0
+        (*w).cap = 0
+        pend_clear(w)
     }
-    if (*w).items != 0 {
-        rt.heap_free((*w).items, (*w).cap * 8)
-    }
-    (*w).items = 0
-    (*w).n = 0
-    (*w).cap = 0
-    pend_clear(w)
 }
 
 fn world_chunk_at(w: *mut World, i: usize) -> *mut mc_chunk.Chunk {
-    return rt.ld64((*w).items, i) as *mut mc_chunk.Chunk
+    unsafe { return rt.ld64((*w).items, i) as *mut mc_chunk.Chunk }
 }
 
 // Stores a decoded chunk (the world takes ownership of `p`). A chunk that is
 // sent again replaces the old one. Returns false when memory is out.
 fn world_put(w: *mut World, p: u64) -> bool {
-    if !world_store(w, p) { return false }
-    if (*w).pend_n > 0 {
-        let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
-        pend_apply(w, c)
+    unsafe {
+        if !world_store(w, p) { return false }
+        if (*w).pend_n > 0 {
+            let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
+            pend_apply(w, c)
+        }
+        return true
     }
-    return true
 }
 
 fn world_store(w: *mut World, p: u64) -> bool {
-    let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
-    var i: usize = 0
-    while i < (*w).n {
-        let o: *mut mc_chunk.Chunk = world_chunk_at(w, i)
-        if (*o).x == (*c).x && (*o).z == (*c).z {
-            mc_chunk.chunk_release(rt.ld64((*w).items, i))
-            rt.st64((*w).items, i, p)
-            return true
+    unsafe {
+        let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
+        var i: usize = 0
+        while i < (*w).n {
+            let o: *mut mc_chunk.Chunk = world_chunk_at(w, i)
+            if (*o).x == (*c).x && (*o).z == (*c).z {
+                mc_chunk.chunk_release(rt.ld64((*w).items, i))
+                rt.st64((*w).items, i, p)
+                return true
+            }
+            i = i + 1
         }
-        i = i + 1
+        if (*w).n == (*w).cap {
+            var nc: usize = (*w).cap * 2
+            if nc == 0 {
+                nc = 64
+            }
+            let ni: u64 = rt.heap_alloc(nc * 8)
+            if ni == 0 {
+                return false
+            }
+            if (*w).items != 0 {
+                rt.mem_copy(ni, (*w).items, (*w).n * 8)
+                rt.heap_free((*w).items, (*w).cap * 8)
+            }
+            (*w).items = ni
+            (*w).cap = nc
+        }
+        rt.st64((*w).items, (*w).n, p)
+        (*w).n = (*w).n + 1
+        return true
     }
-    if (*w).n == (*w).cap {
-        var nc: usize = (*w).cap * 2
-        if nc == 0 {
-            nc = 64
-        }
-        let ni: u64 = rt.heap_alloc(nc * 8)
-        if ni == 0 {
-            return false
-        }
-        if (*w).items != 0 {
-            rt.mem_copy(ni, (*w).items, (*w).n * 8)
-            rt.heap_free((*w).items, (*w).cap * 8)
-        }
-        (*w).items = ni
-        (*w).cap = nc
-    }
-    rt.st64((*w).items, (*w).n, p)
-    (*w).n = (*w).n + 1
-    return true
 }
 
 const APPLY_STORED: i32 = 1 // a whole column: stored (replacing an older one)
@@ -105,55 +111,61 @@ const APPLY_NOMEM: i32 = 0 - 1
 // is MERGED into the stored column (mc_chunk.chunk_merge_update) and `p` is released; an update for a
 // column that is not stored is dropped (the server never sends one, and half a column is no column).
 fn world_apply(w: *mut World, p: u64) -> i32 {
-    let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
-    if (*c).ground_up != 0 {
-        if world_put(w, p) {
-            return APPLY_STORED
+    unsafe {
+        let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
+        if (*c).ground_up != 0 {
+            if world_put(w, p) {
+                return APPLY_STORED
+            }
+            mc_chunk.chunk_release(p)
+            return APPLY_NOMEM
         }
+        let d: u64 = world_find(w, (*c).x, (*c).z)
+        if d == 0 {
+            mc_chunk.chunk_release(p)
+            return APPLY_DROPPED
+        }
+        mc_chunk.chunk_merge_update(d as *mut mc_chunk.Chunk, c)
         mc_chunk.chunk_release(p)
-        return APPLY_NOMEM
+        return APPLY_MERGED
     }
-    let d: u64 = world_find(w, (*c).x, (*c).z)
-    if d == 0 {
-        mc_chunk.chunk_release(p)
-        return APPLY_DROPPED
-    }
-    mc_chunk.chunk_merge_update(d as *mut mc_chunk.Chunk, c)
-    mc_chunk.chunk_release(p)
-    return APPLY_MERGED
 }
 
 // chunk with coordinates (x, z), or 0
 fn world_find(w: *mut World, x: i32, z: i32) -> u64 {
-    var i: usize = 0
-    while i < (*w).n {
-        let o: *mut mc_chunk.Chunk = world_chunk_at(w, i)
-        if (*o).x == x && (*o).z == z {
-            return rt.ld64((*w).items, i)
+    unsafe {
+        var i: usize = 0
+        while i < (*w).n {
+            let o: *mut mc_chunk.Chunk = world_chunk_at(w, i)
+            if (*o).x == x && (*o).z == z {
+                return rt.ld64((*w).items, i)
+            }
+            i = i + 1
         }
-        i = i + 1
+        return 0
     }
-    return 0
 }
 
 // Removes (and releases) the chunk at (x, z); true when there was one. The order of the rest is kept.
 fn world_remove(w: *mut World, x: i32, z: i32) -> bool {
-    var i: usize = 0
-    while i < (*w).n {
-        let o: *mut mc_chunk.Chunk = world_chunk_at(w, i)
-        if (*o).x == x && (*o).z == z {
-            mc_chunk.chunk_release(rt.ld64((*w).items, i))
-            var j: usize = i + 1
-            while j < (*w).n {
-                rt.st64((*w).items, j - 1, rt.ld64((*w).items, j))
-                j = j + 1
+    unsafe {
+        var i: usize = 0
+        while i < (*w).n {
+            let o: *mut mc_chunk.Chunk = world_chunk_at(w, i)
+            if (*o).x == x && (*o).z == z {
+                mc_chunk.chunk_release(rt.ld64((*w).items, i))
+                var j: usize = i + 1
+                while j < (*w).n {
+                    rt.st64((*w).items, j - 1, rt.ld64((*w).items, j))
+                    j = j + 1
+                }
+                (*w).n = (*w).n - 1
+                return true
             }
-            (*w).n = (*w).n - 1
-            return true
+            i = i + 1
         }
-        i = i + 1
+        return false
     }
-    return false
 }
 
 // ------------------------------------------------------- coordinate math
@@ -187,80 +199,86 @@ const ULIGHT_IGNORED: i32 = 2 // chunk format without a separate light packet (1
 // ---- light that arrives before its column ---------------------------------------------------------------------------
 
 fn pend_clear(w: *mut World) {
-    var i: usize = 0
-    while i < (*w).pend_n {
-        mc_lightpkt.lightdata_release(rt.ld64((*w).pend, i * 3 + 1))
-        i = i + 1
+    unsafe {
+        var i: usize = 0
+        while i < (*w).pend_n {
+            mc_lightpkt.lightdata_release(rt.ld64((*w).pend, i * 3 + 1))
+            i = i + 1
+        }
+        if (*w).pend != 0 { rt.heap_free((*w).pend, PEND_CAP * PEND_BYTES) }
+        (*w).pend = 0
+        (*w).pend_n = 0
     }
-    if (*w).pend != 0 { rt.heap_free((*w).pend, PEND_CAP * PEND_BYTES) }
-    (*w).pend = 0
-    (*w).pend_n = 0
 }
 
 // column coordinates are stored with a bias (a negative i32 -> u32 cast panics in Firn)
 const PEND_BIAS: i32 = 1073741824
-fn pend_x(w: *mut World, i: usize) -> i32 { return (rt.ld32((*w).pend, i * 6) as i32) - PEND_BIAS }
-fn pend_z(w: *mut World, i: usize) -> i32 { return (rt.ld32((*w).pend, i * 6 + 1) as i32) - PEND_BIAS }
+fn pend_x(w: *mut World, i: usize) -> i32 { unsafe { return (rt.ld32((*w).pend, i * 6) as i32) - PEND_BIAS } }
+fn pend_z(w: *mut World, i: usize) -> i32 { unsafe { return (rt.ld32((*w).pend, i * 6 + 1) as i32) - PEND_BIAS } }
 
 // Takes ownership of the CONTENT of `ld` on success (it is moved into a heap LightData); false = nothing kept, the caller frees.
 fn pend_add(w: *mut World, ld: *mut mc_lightpkt.LightData, hash_flag: bool) -> bool {
-    if (*w).pend == 0 {
-        (*w).pend = rt.heap_alloc(PEND_CAP * PEND_BYTES)
-        if (*w).pend == 0 { return false }
-        (*w).pend_n = 0
-    }
-    let lx: i32 = (*ld).x
-    let lz: i32 = (*ld).z
-    var i: usize = 0
-    while i < (*w).pend_n {
-        if pend_x(w, i) == lx && pend_z(w, i) == lz {
-            let dst: *mut mc_lightpkt.LightData = rt.ld64((*w).pend, i * 3 + 1) as *mut mc_lightpkt.LightData
-            if !mc_lightpkt.lightdata_merge(dst, ld) { return false }
-            mc_lightpkt.lightdata_free(ld)
-            return true
+    unsafe {
+        if (*w).pend == 0 {
+            (*w).pend = rt.heap_alloc(PEND_CAP * PEND_BYTES)
+            if (*w).pend == 0 { return false }
+            (*w).pend_n = 0
         }
-        i = i + 1
+        let lx: i32 = (*ld).x
+        let lz: i32 = (*ld).z
+        var i: usize = 0
+        while i < (*w).pend_n {
+            if pend_x(w, i) == lx && pend_z(w, i) == lz {
+                let dst: *mut mc_lightpkt.LightData = rt.ld64((*w).pend, i * 3 + 1) as *mut mc_lightpkt.LightData
+                if !mc_lightpkt.lightdata_merge(dst, ld) { return false }
+                mc_lightpkt.lightdata_free(ld)
+                return true
+            }
+            i = i + 1
+        }
+        let hp: u64 = mc_lightpkt.lightdata_alloc()
+        if hp == 0 { return false }
+        if !mc_lightpkt.lightdata_merge(hp as *mut mc_lightpkt.LightData, ld) {
+            mc_lightpkt.lightdata_release(hp)
+            return false
+        }
+        mc_lightpkt.lightdata_free(ld)
+        if (*w).pend_n == PEND_CAP {
+            // full: the oldest entry is dropped
+            mc_lightpkt.lightdata_release(rt.ld64((*w).pend, 1))
+            rt.mem_copy((*w).pend, (*w).pend + (PEND_BYTES as u64), (PEND_CAP - 1) * PEND_BYTES)
+            (*w).pend_n = PEND_CAP - 1
+        }
+        let k: usize = (*w).pend_n
+        rt.st32((*w).pend, k * 6, (lx + PEND_BIAS) as u32)
+        rt.st32((*w).pend, k * 6 + 1, (lz + PEND_BIAS) as u32)
+        rt.st64((*w).pend, k * 3 + 1, hp)
+        var hf: u64 = 0
+        if hash_flag { hf = 1 }
+        rt.st64((*w).pend, k * 3 + 2, hf)
+        (*w).pend_n = k + 1
+        return true
     }
-    let hp: u64 = mc_lightpkt.lightdata_alloc()
-    if hp == 0 { return false }
-    if !mc_lightpkt.lightdata_merge(hp as *mut mc_lightpkt.LightData, ld) {
-        mc_lightpkt.lightdata_release(hp)
-        return false
-    }
-    mc_lightpkt.lightdata_free(ld)
-    if (*w).pend_n == PEND_CAP {
-        // full: the oldest entry is dropped
-        mc_lightpkt.lightdata_release(rt.ld64((*w).pend, 1))
-        rt.mem_copy((*w).pend, (*w).pend + (PEND_BYTES as u64), (PEND_CAP - 1) * PEND_BYTES)
-        (*w).pend_n = PEND_CAP - 1
-    }
-    let k: usize = (*w).pend_n
-    rt.st32((*w).pend, k * 6, (lx + PEND_BIAS) as u32)
-    rt.st32((*w).pend, k * 6 + 1, (lz + PEND_BIAS) as u32)
-    rt.st64((*w).pend, k * 3 + 1, hp)
-    var hf: u64 = 0
-    if hash_flag { hf = 1 }
-    rt.st64((*w).pend, k * 3 + 2, hf)
-    (*w).pend_n = k + 1
-    return true
 }
 
 fn pend_apply(w: *mut World, c: *mut mc_chunk.Chunk) {
-    var i: usize = 0
-    while i < (*w).pend_n {
-        if pend_x(w, i) == (*c).x && pend_z(w, i) == (*c).z {
-            let hp: u64 = rt.ld64((*w).pend, i * 3 + 1)
-            mc_chunk.chunk_apply_light_update(c, hp as *mut mc_lightpkt.LightData, rt.ld64((*w).pend, i * 3 + 2) != 0)
-            mc_lightpkt.lightdata_release(hp)
-            var j: usize = i + 1
-            while j < (*w).pend_n {
-                rt.mem_copy((*w).pend + ((j - 1) * PEND_BYTES) as u64, (*w).pend + (j * PEND_BYTES) as u64, PEND_BYTES)
-                j = j + 1
+    unsafe {
+        var i: usize = 0
+        while i < (*w).pend_n {
+            if pend_x(w, i) == (*c).x && pend_z(w, i) == (*c).z {
+                let hp: u64 = rt.ld64((*w).pend, i * 3 + 1)
+                mc_chunk.chunk_apply_light_update(c, hp as *mut mc_lightpkt.LightData, rt.ld64((*w).pend, i * 3 + 2) != 0)
+                mc_lightpkt.lightdata_release(hp)
+                var j: usize = i + 1
+                while j < (*w).pend_n {
+                    rt.mem_copy((*w).pend + ((j - 1) * PEND_BYTES) as u64, (*w).pend + (j * PEND_BYTES) as u64, PEND_BYTES)
+                    j = j + 1
+                }
+                (*w).pend_n = (*w).pend_n - 1
+                return
             }
-            (*w).pend_n = (*w).pend_n - 1
-            return
+            i = i + 1
         }
-        i = i + 1
     }
 }
 
@@ -269,29 +287,31 @@ fn pend_apply(w: *mut World, c: *mut mc_chunk.Chunk) {
 // light_hash / sky_n / block_n. 1.18+: counted long masks; light_hash stays the map_chunk hash. Used by demos/mcclient
 // (MC_KEEP_LIGHT) and the play client so lit rendering sees the light of 1.14 - 1.16.5 servers.
 fn world_update_light(w: *mut World, chunk_format: i32, protocol: i32, b: *mut bytes.Bytes) -> i32 {
-    if chunk_format != mc_version.CF_SECTIONS_114 && chunk_format != mc_version.CF_CONTAINERS_118 {
-        return ULIGHT_IGNORED
-    }
-    var ld: mc_lightpkt.LightData = mc_lightpkt.lightdata_new()
-    var ok: bool = false
-    if chunk_format == mc_version.CF_SECTIONS_114 && protocol < 755 {
-        ok = mc_lightpkt.lightdata_decode_114(b, &ld, protocol >= 735) catch false
-    } else {
-        ok = mc_lightpkt.lightdata_decode_118(b, &ld, true, protocol < 763, protocol >= 777) catch false
-    }
-    if !ok {
+    unsafe {
+        if chunk_format != mc_version.CF_SECTIONS_114 && chunk_format != mc_version.CF_CONTAINERS_118 {
+            return ULIGHT_IGNORED
+        }
+        var ld: mc_lightpkt.LightData = mc_lightpkt.lightdata_new()
+        var ok: bool = false
+        if chunk_format == mc_version.CF_SECTIONS_114 && protocol < 755 {
+            ok = mc_lightpkt.lightdata_decode_114(b, &ld, protocol >= 735) catch false
+        } else {
+            ok = mc_lightpkt.lightdata_decode_118(b, &ld, true, protocol < 763, protocol >= 777) catch false
+        }
+        if !ok {
+            mc_lightpkt.lightdata_free(&ld)
+            return ULIGHT_BAD
+        }
+        let p: u64 = world_find(w, ld.x, ld.z)
+        if p == 0 {
+            // the column comes later: keep the light (merged per column) and apply it in world_put
+            if pend_add(w, &ld, chunk_format == mc_version.CF_SECTIONS_114) { return ULIGHT_PENDING }
+            mc_lightpkt.lightdata_free(&ld)
+            return ULIGHT_ORPHAN
+        }
+        let done: bool = mc_chunk.chunk_apply_light_update(p as *mut mc_chunk.Chunk, &ld, chunk_format == mc_version.CF_SECTIONS_114)
         mc_lightpkt.lightdata_free(&ld)
+        if done { return ULIGHT_APPLIED }
         return ULIGHT_BAD
     }
-    let p: u64 = world_find(w, ld.x, ld.z)
-    if p == 0 {
-        // the column comes later: keep the light (merged per column) and apply it in world_put
-        if pend_add(w, &ld, chunk_format == mc_version.CF_SECTIONS_114) { return ULIGHT_PENDING }
-        mc_lightpkt.lightdata_free(&ld)
-        return ULIGHT_ORPHAN
-    }
-    let done: bool = mc_chunk.chunk_apply_light_update(p as *mut mc_chunk.Chunk, &ld, chunk_format == mc_version.CF_SECTIONS_114)
-    mc_lightpkt.lightdata_free(&ld)
-    if done { return ULIGHT_APPLIED }
-    return ULIGHT_BAD
 }

@@ -88,24 +88,28 @@ struct Wire {
 }
 
 fn wire_open(c: net.Conn) -> Wire {
-    var zero16: [u8; 16] = [0; 16]
-    return Wire { conn: c, rbuf: 0, rcap: 0, rstart: 0, rend: 0,
-        threshold: 0 - 1, zin: rt.buf_new(), zout: rt.buf_new(),
-        frame: bytes.bytes_new(), n_in: 0, n_inflated: 0, n_packets: 0,
-        n_compressed: 0, crypt: false, aes: aes.aes128_new((&zero16[0]) as u64),
-        iv_rx: [0; 16], iv_tx: [0; 16], gate: false }
+    unsafe {
+        var zero16: [u8; 16] = [0; 16]
+        return Wire { conn: c, rbuf: 0, rcap: 0, rstart: 0, rend: 0,
+            threshold: 0 - 1, zin: rt.buf_new(), zout: rt.buf_new(),
+            frame: bytes.bytes_new(), n_in: 0, n_inflated: 0, n_packets: 0,
+            n_compressed: 0, crypt: false, aes: aes.aes128_new((&zero16[0]) as u64),
+            iv_rx: [0; 16], iv_tx: [0; 16], gate: false }
+    }
 }
 
 fn wire_close(w: *mut Wire) {
-    net.close(&(*w).conn)
-    if (*w).rbuf != 0 {
-        rt.heap_free((*w).rbuf, (*w).rcap)
+    unsafe {
+        net.close(&(*w).conn)
+        if (*w).rbuf != 0 {
+            rt.heap_free((*w).rbuf, (*w).rcap)
+        }
+        (*w).rbuf = 0
+        (*w).rcap = 0
+        rt.buf_free(&(*w).zin)
+        rt.buf_free(&(*w).zout)
+        bytes.bytes_free(&(*w).frame)
     }
-    (*w).rbuf = 0
-    (*w).rcap = 0
-    rt.buf_free(&(*w).zin)
-    rt.buf_free(&(*w).zout)
-    bytes.bytes_free(&(*w).frame)
 }
 
 // Switches AES-128-CFB8 on in BOTH directions from the next octet on. Key and IV are
@@ -113,17 +117,19 @@ fn wire_close(w: *mut Wire) {
 // are already in the receive buffer are NOT decrypted -- call it between packets,
 // at the point where the protocol says "everything after this is encrypted".
 fn wire_enable_encryption(w: *mut Wire, secret: u64) {
-    (*w).aes = aes.aes128_new(secret)
-    var i: usize = 0
-    while i < 16 {
-        (*w).iv_rx[i] = rt.ld8(secret, i)
-        (*w).iv_tx[i] = rt.ld8(secret, i)
-        i = i + 1
+    unsafe {
+        (*w).aes = aes.aes128_new(secret)
+        var i: usize = 0
+        while i < 16 {
+            (*w).iv_rx[i] = rt.ld8(secret, i)
+            (*w).iv_tx[i] = rt.ld8(secret, i)
+            i = i + 1
+        }
+        (*w).crypt = true
     }
-    (*w).crypt = true
 }
 
-fn wire_encrypted(w: *mut Wire) -> bool { return (*w).crypt }
+fn wire_encrypted(w: *mut Wire) -> bool { unsafe { return (*w).crypt } }
 
 // A Bytes view on the part of a received packet behind the cursor (the body after
 // the id) -- what wire_send_packet wants for an echo or a forward.
@@ -134,23 +140,23 @@ fn wire_view_rest(body: *mut bytes.Bytes) -> bytes.Bytes {
 }
 
 fn wire_set_threshold(w: *mut Wire, t: i32) {
-    (*w).threshold = t
+    unsafe { (*w).threshold = t }
 }
 
 fn wire_timeout(w: *mut Wire, ms: u64) -> bool {
-    return net.set_timeout(&(*w).conn, ms) catch false
+    unsafe { return net.set_timeout(&(*w).conn, ms) catch false }
 }
 
 // r277: true = the frame loop never waits on the socket: every read is gated by poll(0).
 // SO_RCVTIMEO(2 ms) cost a whole 15.6 ms timer tick per idle frame on Windows.
 fn wire_poll_gate(w: *mut Wire, on: bool) {
-    (*w).gate = on
+    unsafe { (*w).gate = on }
 }
 
-fn wire_stat_in(w: *mut Wire) -> u64 { return (*w).n_in }
-fn wire_stat_inflated(w: *mut Wire) -> u64 { return (*w).n_inflated }
-fn wire_stat_packets(w: *mut Wire) -> u64 { return (*w).n_packets }
-fn wire_stat_compressed(w: *mut Wire) -> u64 { return (*w).n_compressed }
+fn wire_stat_in(w: *mut Wire) -> u64 { unsafe { return (*w).n_in } }
+fn wire_stat_inflated(w: *mut Wire) -> u64 { unsafe { return (*w).n_inflated } }
+fn wire_stat_packets(w: *mut Wire) -> u64 { unsafe { return (*w).n_packets } }
+fn wire_stat_compressed(w: *mut Wire) -> u64 { unsafe { return (*w).n_compressed } }
 
 // ------------------------------------------------------------ the receive buffer
 
@@ -158,96 +164,102 @@ fn wire_stat_compressed(w: *mut Wire) -> u64 { return (*w).n_compressed }
 // unconsumed part to the front, then (if the packet is simply larger than the
 // buffer) by growing. Returns false if memory is out.
 fn make_room(w: *mut Wire, need: usize) -> bool {
-    if (*w).rstart > 0 {
-        let live: usize = (*w).rend - (*w).rstart
-        if live > 0 {
-            rt.mem_copy((*w).rbuf, (*w).rbuf + (*w).rstart as u64, live)
+    unsafe {
+        if (*w).rstart > 0 {
+            let live: usize = (*w).rend - (*w).rstart
+            if live > 0 {
+                rt.mem_copy((*w).rbuf, (*w).rbuf + (*w).rstart as u64, live)
+            }
+            (*w).rstart = 0
+            (*w).rend = live
         }
-        (*w).rstart = 0
-        (*w).rend = live
-    }
-    if (*w).rcap - (*w).rend >= need {
+        if (*w).rcap - (*w).rend >= need {
+            return true
+        }
+        var cap: usize = (*w).rcap
+        if cap == 0 {
+            cap = RBUF_START
+        }
+        while cap - (*w).rend < need {
+            cap = cap * 2
+        }
+        let nb: u64 = rt.heap_alloc(cap)
+        if nb == 0 {
+            return false
+        }
+        if (*w).rend > 0 {
+            rt.mem_copy(nb, (*w).rbuf, (*w).rend)
+        }
+        if (*w).rbuf != 0 {
+            rt.heap_free((*w).rbuf, (*w).rcap)
+        }
+        (*w).rbuf = nb
+        (*w).rcap = cap
         return true
     }
-    var cap: usize = (*w).rcap
-    if cap == 0 {
-        cap = RBUF_START
-    }
-    while cap - (*w).rend < need {
-        cap = cap * 2
-    }
-    let nb: u64 = rt.heap_alloc(cap)
-    if nb == 0 {
-        return false
-    }
-    if (*w).rend > 0 {
-        rt.mem_copy(nb, (*w).rbuf, (*w).rend)
-    }
-    if (*w).rbuf != 0 {
-        rt.heap_free((*w).rbuf, (*w).rcap)
-    }
-    (*w).rbuf = nb
-    (*w).rcap = cap
-    return true
 }
 
 // Blocks until at least `n` unconsumed octets are in the buffer.
 fn fill(w: *mut Wire, n: usize) -> WireError!bool {
-    while (*w).rend - (*w).rstart < n {
-        let have: usize = (*w).rend - (*w).rstart
-        // ask for a generous read, but at least what is missing
-        var want: usize = 65536
-        if n - have > want {
-            want = n - have
-        }
-        if (*w).rcap == 0 || (*w).rcap - (*w).rend < want {
-            if !make_room(w, want) {
-                return WireError::TooBig
+    unsafe {
+        while (*w).rend - (*w).rstart < n {
+            let have: usize = (*w).rend - (*w).rstart
+            // ask for a generous read, but at least what is missing
+            var want: usize = 65536
+            if n - have > want {
+                want = n - have
             }
-        }
-        let room: usize = (*w).rcap - (*w).rend
-        if (*w).gate && !net.readable_now(&(*w).conn) {
-            return WireError::Timeout
-        }
-        let got: usize = net.read(&(*w).conn, (*w).rbuf + (*w).rend as u64, room) catch 99999999999
-        if got == 99999999999 {
-            let ce: i32 = net.conn_error(&(*w).conn)
-            if ce == ERR_AGAIN || ce == ERR_TIMEDOUT {
+            if (*w).rcap == 0 || (*w).rcap - (*w).rend < want {
+                if !make_room(w, want) {
+                    return WireError::TooBig
+                }
+            }
+            let room: usize = (*w).rcap - (*w).rend
+            if (*w).gate && !net.readable_now(&(*w).conn) {
                 return WireError::Timeout
             }
-            return WireError::Broken
+            let got: usize = net.read(&(*w).conn, (*w).rbuf + (*w).rend as u64, room) catch 99999999999
+            if got == 99999999999 {
+                let ce: i32 = net.conn_error(&(*w).conn)
+                if ce == ERR_AGAIN || ce == ERR_TIMEDOUT {
+                    return WireError::Timeout
+                }
+                return WireError::Broken
+            }
+            if got == 0 {
+                return WireError::Closed
+            }
+            if (*w).crypt {
+                let at: u64 = (*w).rbuf + (*w).rend as u64
+                aes.aes_cfb8_decrypt(&(*w).aes, (&(*w).iv_rx[0]) as u64, at, got, at)
+            }
+            (*w).rend = (*w).rend + got
+            (*w).n_in = (*w).n_in + got as u64
         }
-        if got == 0 {
-            return WireError::Closed
-        }
-        if (*w).crypt {
-            let at: u64 = (*w).rbuf + (*w).rend as u64
-            aes.aes_cfb8_decrypt(&(*w).aes, (&(*w).iv_rx[0]) as u64, at, got, at)
-        }
-        (*w).rend = (*w).rend + got
-        (*w).n_in = (*w).n_in + got as u64
+        return true
     }
-    return true
 }
 
 // A VarInt at offset `at` behind rstart (without consuming it). Returns the
 // value; `*used` is the number of octets. Fills the buffer as needed.
 fn peek_varint(w: *mut Wire, at: usize, used: *mut usize) -> WireError!i32 {
-    var result: u32 = 0
-    var shift: u32 = 0
-    var k: usize = 0
-    while k < 5 {
-        try fill(w, at + k + 1)
-        let by: u8 = rt.ld8((*w).rbuf, (*w).rstart + at + k)
-        result = result | (((by & 127 as u8) as u32) << shift)
-        k = k + 1
-        if (by & 128 as u8) == 0 as u8 {
-            *used = k
-            return bytes.bits_i32(result)
+    unsafe {
+        var result: u32 = 0
+        var shift: u32 = 0
+        var k: usize = 0
+        while k < 5 {
+            try fill(w, at + k + 1)
+            let by: u8 = rt.ld8((*w).rbuf, (*w).rstart + at + k)
+            result = result | (((by & 127 as u8) as u32) << shift)
+            k = k + 1
+            if (by & 128 as u8) == 0 as u8 {
+                *used = k
+                return bytes.bits_i32(result)
+            }
+            shift = shift + 7 as u32
         }
-        shift = shift + 7 as u32
+        return WireError::Malformed
     }
-    return WireError::Malformed
 }
 
 // ------------------------------------------------------------- reading a packet
@@ -256,119 +268,123 @@ fn peek_varint(w: *mut Wire, at: usize, used: *mut usize) -> WireError!i32 {
 // BEHIND the packet id, and the id is returned. Timeout leaves everything in
 // place; call again.
 fn wire_read_packet(w: *mut Wire, body: *mut bytes.Bytes) -> WireError!i32 {
-    // The previous packet's octets are released only now, so that its view was
-    // valid until this call.
-    var len_used: usize = 0
-    let len: i32 = try peek_varint(w, 0, &len_used)
-    if len <= 0 {
-        return WireError::Malformed
-    }
-    if len as usize > MAX_PACKET {
-        return WireError::TooBig
-    }
-    try fill(w, len_used + len as usize)
-    let pstart: usize = (*w).rstart + len_used
-    let plen: usize = len as usize
-    // consume: advance now; the octets stay valid until the next call because
-    // make_room only runs from fill, which only runs from the next read.
-    // (make_room moves live data, not consumed data, so consume lazily by
-    // remembering the end.)
-    let base: u64 = (*w).rbuf + pstart as u64
-    (*w).rstart = pstart + plen
-    (*w).n_packets = (*w).n_packets + 1 as u64
+    unsafe {
+        // The previous packet's octets are released only now, so that its view was
+        // valid until this call.
+        var len_used: usize = 0
+        let len: i32 = try peek_varint(w, 0, &len_used)
+        if len <= 0 {
+            return WireError::Malformed
+        }
+        if len as usize > MAX_PACKET {
+            return WireError::TooBig
+        }
+        try fill(w, len_used + len as usize)
+        let pstart: usize = (*w).rstart + len_used
+        let plen: usize = len as usize
+        // consume: advance now; the octets stay valid until the next call because
+        // make_room only runs from fill, which only runs from the next read.
+        // (make_room moves live data, not consumed data, so consume lazily by
+        // remembering the end.)
+        let base: u64 = (*w).rbuf + pstart as u64
+        (*w).rstart = pstart + plen
+        (*w).n_packets = (*w).n_packets + 1 as u64
 
-    if (*w).threshold < 0 {
+        if (*w).threshold < 0 {
+            *body = bytes.Bytes { data: base, cap: plen, len: plen, pos: 0, bad: false }
+            let id: i32 = bytes.get_varint(body) catch 0 - 1
+            if id < 0 {
+                return WireError::Malformed
+            }
+            return id
+        }
+        // compressed framing: [dataLength] [payload]
         *body = bytes.Bytes { data: base, cap: plen, len: plen, pos: 0, bad: false }
+        let dlen: i32 = bytes.get_varint(body) catch 0 - 1
+        if dlen < 0 {
+            return WireError::Malformed
+        }
+        if dlen == 0 {
+            // not compressed: the rest is id+body
+            let id: i32 = bytes.get_varint(body) catch 0 - 1
+            if id < 0 {
+                return WireError::Malformed
+            }
+            return id
+        }
+        if dlen as usize > MAX_INFLATED {
+            return WireError::TooBig
+        }
+        let used: usize = bytes.bytes_pos(body)
+        rt.buf_clear(&(*w).zin)
+        rt.buf_reserve(&(*w).zin, dlen as usize)
+        let got: usize = deflate.zlib_decompress(base + used as u64, plen - used,
+            &(*w).zin) catch 99999999999
+        if got == 99999999999 || got != dlen as usize {
+            return WireError::Inflate
+        }
+        (*w).n_compressed = (*w).n_compressed + 1 as u64
+        (*w).n_inflated = (*w).n_inflated + got as u64
+        *body = bytes.Bytes { data: (*w).zin.ptr, cap: (*w).zin.cap, len: got, pos: 0, bad: false }
         let id: i32 = bytes.get_varint(body) catch 0 - 1
         if id < 0 {
             return WireError::Malformed
         }
         return id
     }
-    // compressed framing: [dataLength] [payload]
-    *body = bytes.Bytes { data: base, cap: plen, len: plen, pos: 0, bad: false }
-    let dlen: i32 = bytes.get_varint(body) catch 0 - 1
-    if dlen < 0 {
-        return WireError::Malformed
-    }
-    if dlen == 0 {
-        // not compressed: the rest is id+body
-        let id: i32 = bytes.get_varint(body) catch 0 - 1
-        if id < 0 {
-            return WireError::Malformed
-        }
-        return id
-    }
-    if dlen as usize > MAX_INFLATED {
-        return WireError::TooBig
-    }
-    let used: usize = bytes.bytes_pos(body)
-    rt.buf_clear(&(*w).zin)
-    rt.buf_reserve(&(*w).zin, dlen as usize)
-    let got: usize = deflate.zlib_decompress(base + used as u64, plen - used,
-        &(*w).zin) catch 99999999999
-    if got == 99999999999 || got != dlen as usize {
-        return WireError::Inflate
-    }
-    (*w).n_compressed = (*w).n_compressed + 1 as u64
-    (*w).n_inflated = (*w).n_inflated + got as u64
-    *body = bytes.Bytes { data: (*w).zin.ptr, cap: (*w).zin.cap, len: got, pos: 0, bad: false }
-    let id: i32 = bytes.get_varint(body) catch 0 - 1
-    if id < 0 {
-        return WireError::Malformed
-    }
-    return id
 }
 
 // ------------------------------------------------------------- sending a packet
 
 // id + body, framed (and compressed above the threshold), in ONE write.
 fn wire_send_packet(w: *mut Wire, id: i32, body: *mut bytes.Bytes) -> WireError!usize {
-    let idn: usize = bytes.varint_size(id)
-    let total: usize = idn + bytes.bytes_len(body)
-    if total > MAX_PACKET {
-        return WireError::TooBig
-    }
-    let f: *mut bytes.Bytes = &(*w).frame
-    bytes.bytes_clear(f)
-    bytes.bytes_reserve(f, total + 16)
-    if (*w).threshold < 0 {
-        bytes.put_varint(f, total as i32)
-        bytes.put_varint(f, id)
-        bytes.put_bytes(f, body)
-    } else if (total as i32) < (*w).threshold {
-        // below the threshold: dataLength 0, payload as is
-        bytes.put_varint(f, (total + 1) as i32)
-        bytes.put_varint(f, 0)
-        bytes.put_varint(f, id)
-        bytes.put_bytes(f, body)
-    } else {
-        // above: payload = zlib(id + body)
-        var raw: bytes.Bytes = bytes.bytes_new()
-        bytes.bytes_reserve(&raw, total)
-        bytes.put_varint(&raw, id)
-        bytes.put_bytes(&raw, body)
-        rt.buf_clear(&(*w).zout)
-        let n: usize = deflate.zlib_compress(bytes.bytes_ptr(&raw),
-            bytes.bytes_len(&raw), 6, &(*w).zout) catch 99999999999
-        bytes.bytes_free(&raw)
-        if n == 99999999999 {
-            return WireError::Inflate
+    unsafe {
+        let idn: usize = bytes.varint_size(id)
+        let total: usize = idn + bytes.bytes_len(body)
+        if total > MAX_PACKET {
+            return WireError::TooBig
         }
-        bytes.put_varint(f, (bytes.varint_size(total as i32) + n) as i32)
-        bytes.put_varint(f, total as i32)
-        bytes.put_raw(f, (*w).zout.ptr, n)
+        let f: *mut bytes.Bytes = &(*w).frame
+        bytes.bytes_clear(f)
+        bytes.bytes_reserve(f, total + 16)
+        if (*w).threshold < 0 {
+            bytes.put_varint(f, total as i32)
+            bytes.put_varint(f, id)
+            bytes.put_bytes(f, body)
+        } else if (total as i32) < (*w).threshold {
+            // below the threshold: dataLength 0, payload as is
+            bytes.put_varint(f, (total + 1) as i32)
+            bytes.put_varint(f, 0)
+            bytes.put_varint(f, id)
+            bytes.put_bytes(f, body)
+        } else {
+            // above: payload = zlib(id + body)
+            var raw: bytes.Bytes = bytes.bytes_new()
+            bytes.bytes_reserve(&raw, total)
+            bytes.put_varint(&raw, id)
+            bytes.put_bytes(&raw, body)
+            rt.buf_clear(&(*w).zout)
+            let n: usize = deflate.zlib_compress(bytes.bytes_ptr(&raw),
+                bytes.bytes_len(&raw), 6, &(*w).zout) catch 99999999999
+            bytes.bytes_free(&raw)
+            if n == 99999999999 {
+                return WireError::Inflate
+            }
+            bytes.put_varint(f, (bytes.varint_size(total as i32) + n) as i32)
+            bytes.put_varint(f, total as i32)
+            bytes.put_raw(f, (*w).zout.ptr, n)
+        }
+        if !bytes.bytes_ok(f) {
+            return WireError::TooBig
+        }
+        if (*w).crypt {
+            aes.aes_cfb8_encrypt(&(*w).aes, (&(*w).iv_tx[0]) as u64, bytes.bytes_ptr(f),
+                bytes.bytes_len(f), bytes.bytes_ptr(f))
+        }
+        let sent: usize = net.write_all_wait(&(*w).conn, bytes.bytes_ptr(f), bytes.bytes_len(f), 3000) catch 0
+        if sent != bytes.bytes_len(f) {
+            return WireError::Broken
+        }
+        return sent
     }
-    if !bytes.bytes_ok(f) {
-        return WireError::TooBig
-    }
-    if (*w).crypt {
-        aes.aes_cfb8_encrypt(&(*w).aes, (&(*w).iv_tx[0]) as u64, bytes.bytes_ptr(f),
-            bytes.bytes_len(f), bytes.bytes_ptr(f))
-    }
-    let sent: usize = net.write_all_wait(&(*w).conn, bytes.bytes_ptr(f), bytes.bytes_len(f), 3000) catch 0
-    if sent != bytes.bytes_len(f) {
-        return WireError::Broken
-    }
-    return sent
 }
