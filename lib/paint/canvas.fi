@@ -289,6 +289,30 @@ fn color_of(a: u32, r: u32, g: u32, b: u32) -> u32 {
 
 // ------------------------------------------------------------ The pixels
 
+// n pixels of one word from `q` on, eight per round (two per store: the canvas
+// is little endian in memory, like every target Firn has).
+#[no_gc]
+fn store_words(q0: u64, word: u32, n: usize) {
+    unsafe {
+        let pair: u64 = (word as u64) | ((word as u64) << 32)
+        var q: u64 = q0
+        var left: usize = n
+        while left >= 8 {
+            *(q as *mut u64) = pair
+            *((q + 8) as *mut u64) = pair
+            *((q + 16) as *mut u64) = pair
+            *((q + 24) as *mut u64) = pair
+            q = q + 32
+            left = left - 8
+        }
+        while left > 0 {
+            *(q as *mut u32) = word
+            q = q + 4
+            left = left - 1
+        }
+    }
+}
+
 #[no_gc]
 fn canvas_clear(c: *mut Canvas, col: u32) {
     unsafe {
@@ -305,28 +329,10 @@ fn canvas_clear(c: *mut Canvas, col: u32) {
         let b: u8 = ((color_b(col) * a + 127) / 255) as u8
         let base: u64 = (*c).px as u64
         let n: usize = (*c).w * (*c).h
-        // TWO PIXELS PER STORE: the octets r g b a, twice, as one u64 (the
-        // canvas is little endian in memory, like every target Firn has).
         // Measured (FirnChat, 24.09.2026): the octet loop cleared a 1996 x
         // 1211 canvas in 15 ms of WebAssembly -- every frame.
-        let one: u64 = (r as u64) | ((g as u64) << 8) | ((b as u64) << 16) |
-        ((a as u64) << 24)
-        let two: u64 = one | (one << 32)
-        var i: usize = 0
-        if (base & 7 as u64) == 0 as u64 {
-            while i + 2 <= n {
-                *((base + (i * 4) as u64) as *mut u64) = two
-                i = i + 2
-            }
-        }
-        while i < n {
-            let p: u64 = base + (i * 4) as u64
-            st8(p, r)
-            st8(p + 1, g)
-            st8(p + 2, b)
-            st8(p + 3, a as u8)
-            i = i + 1
-        }
+        let word: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | (a << 24)
+        store_words(base, word, n)
     }
 }
 
@@ -832,24 +838,9 @@ fn canvas_fill_rect(c: *mut Canvas, x0: f64, y0: f64, x1: f64, y1: f64,
                 var x: usize = px0
                 while x < px1 {
                     if inside_row && x == ix0 {
-                        var q: u64 = (*c).px as u64 + ((y * (*c).w + ix0) * 4) as u64
                         let word: u32 = (pr as u32) | ((pg as u32) << 8) | ((pb as u32) << 16) |
                         4278190080 as u32
-                        var k: usize = ix0
-                        let pair: u64 = (word as u64) | ((word as u64) << 32)
-                        while k + 8 <= ix1 {
-                            *(q as *mut u64) = pair
-                            *((q + 8) as *mut u64) = pair
-                            *((q + 16) as *mut u64) = pair
-                            *((q + 24) as *mut u64) = pair
-                            q = q + 32
-                            k = k + 8
-                        }
-                        while k < ix1 {
-                            *(q as *mut u32) = word
-                            q = q + 4
-                            k = k + 1
-                        }
+                        store_words((*c).px as u64 + ((y * (*c).w + ix0) * 4) as u64, word, ix1 - ix0)
                         x = ix1
                         continue
                     }
@@ -1021,35 +1012,44 @@ fn flat_of(c: *mut Canvas, col: u32, word: u32, solid: bool) -> Flat {
 #[no_gc]
 fn fill_flat(c: *mut Canvas, f: *mut Flat, q: u64, x0: usize, e: usize, v: f64) {
     unsafe {
-        var x: usize = x0
         if (*f).solid && v >= 0.999999 {
-            while x < e {
-                *((q + (x * 4) as u64) as *mut u32) = (*f).word
-                x = x + 1
-            }
-        } else if (*f).solid {
+            store_words(q + (x0 * 4) as u64, (*f).word, e - x0)
+            return
+        }
+        var x: usize = x0
+        if (*f).solid {
             while x < e {
                 blend_solid(q + (x * 4) as u64, (*f).sr, (*f).sg, (*f).sb, v, (*f).tb)
                 x = x + 1
             }
-        } else {
-            while x < e {
-                let p: u64 = q + (x * 4) as u64
-                let d: u32 = *(p as *mut u32)
-                if d == (*f).m_dst && v == (*f).m_cov {
-                    *(p as *mut u32) = (*f).m_out
+            return
+        }
+        // the last blend of this coverage, if it was this one
+        var known: bool = v == (*f).m_cov
+        var from: u32 = (*f).m_dst
+        var to: u32 = (*f).m_out
+        let fast: bool = (*f).tr && v < 0.999999
+        while x < e {
+            let p: u64 = q + (x * 4) as u64
+            let d: u32 = *(p as *mut u32)
+            if known && d == from {
+                *(p as *mut u32) = to
+            } else {
+                if fast {
+                    blend_tr(p, (*f).ka, (*f).sr, (*f).sg, (*f).sb, v, (*f).tb)
                 } else {
-                    if (*f).tr && v < 0.999999 {
-                        blend_tr(p, (*f).ka, (*f).sr, (*f).sg, (*f).sb, v, (*f).tb)
-                    } else {
-                        blend_px(c, p, (*f).col, v)
-                    }
-                    (*f).m_dst = d
-                    (*f).m_cov = v
-                    (*f).m_out = *(p as *mut u32)
+                    blend_px(c, p, (*f).col, v)
                 }
-                x = x + 1
+                known = true
+                from = d
+                to = *(p as *mut u32)
             }
+            x = x + 1
+        }
+        if known {
+            (*f).m_cov = v
+            (*f).m_dst = from
+            (*f).m_out = to
         }
     }
 }
