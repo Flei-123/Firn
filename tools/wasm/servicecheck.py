@@ -14,8 +14,9 @@ from page import AppPage, changed  # noqa: E402
 from report import Report  # noqa: E402
 
 SIZE = (640, 520)
-OPEN, SAVE, COPY, PASTE = (320, 162), (319, 208), (320, 254), (320, 300)
-MESSAGE, CONFIRM = (320, 346), (320, 392)
+# button centres in the order svcdemo/main.fi adds them; "Open many" (320, 208) is not driven here
+OPEN, SAVE, COPY, PASTE = (320, 162), (320, 254), (320, 300), (320, 346)
+MESSAGE, CONFIRM = (320, 392), (320, 438)
 # the two text lines under the title: what happened, and with what
 STATUS, DETAIL = (0, 68, 640, 100), (0, 106, 640, 136)
 # what the demo saves (SAVE_NAME, SAVE_TEXT, the clipboard text in svcdemo/main.fi)
@@ -51,16 +52,16 @@ def save(app, downloads):
 
 
 def open_file(app, work, saved):
-    # the same name as the saved file, so the detail line must look the same
+    # the file holds its own name, which is what "saved" left in the detail line: same text, same pixels
     path = os.path.join(work, SAVED_NAME)
     with open(path, "w") as f:
-        f.write("opened by servicecheck")
+        f.write(SAVED_NAME)
     app.browser.intercept_file_chooser()
     app.click(*OPEN)
     verdict(app.browser.choose_file(path), "open: the browser's file picker appears")
     opened = app.snap("opened")
     verdict(changed(saved, opened, STATUS) > 0 and changed(saved, opened, DETAIL) == 0,
-            "open: the page names the chosen file")
+            "open: the page shows the content of the chosen file")
 
 
 def clipboard(app):
