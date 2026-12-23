@@ -16,13 +16,13 @@ CHROME = os.environ.get("CHROMIUM", "/usr/bin/chromium")
 JU = ["flex-start", "flex-end", "center", "space-between", "space-around", "space-evenly"]  # flex.JUSTIFY_*
 AL = {0: "auto", 1: "flex-start", 2: "flex-end", 3: "center", 4: "stretch"}                # flex.AL_*
 FIELDS = ["parent", "dir", "ju", "ai", "wrap", "gx", "gy", "pl", "pt", "pr", "pb", "w", "h", "grow", "shrink",
-          "basis", "minw", "maxw", "minh", "maxh", "self", "ml", "mt", "mr", "mb", "none", "clip"]
+          "basis", "minw", "maxw", "minh", "maxh", "self", "ml", "mt", "mr", "mb", "none", "clip", "maxwp"]
 
 def node(parent=0, dir=0, ju=0, ai=4, wrap=0, gx=0, gy=0, pad=(0, 0, 0, 0), w=-1, h=-1, grow=0, shrink=1000,
-         basis=-1, minw=0, maxw=0, minh=0, maxh=0, self_=0, mg=(0, 0, 0, 0), none=0, clip=0):
+         basis=-1, minw=0, maxw=0, minh=0, maxh=0, self_=0, mg=(0, 0, 0, 0), none=0, clip=0, maxwp=0):
     return dict(parent=parent, dir=dir, ju=ju, ai=ai, wrap=wrap, gx=gx, gy=gy, pl=pad[0], pt=pad[1], pr=pad[2],
                 pb=pad[3], w=w, h=h, grow=grow, shrink=shrink, basis=basis, minw=minw, maxw=maxw, minh=minh,
-                maxh=maxh, self=self_, ml=mg[0], mt=mg[1], mr=mg[2], mb=mg[3], none=none, clip=clip)
+                maxh=maxh, self=self_, ml=mg[0], mt=mg[1], mr=mg[2], mb=mg[3], none=none, clip=clip, maxwp=maxwp)
 
 def css(n, root):
     s = ["box-sizing:border-box", "display:flex", "flex-direction:%s" % ("row" if n["dir"] == 0 else "column"),
@@ -41,6 +41,7 @@ def css(n, root):
     if n["maxw"]: s.append("max-width:%dpx" % n["maxw"])
     if n["minh"]: s.append("min-height:%dpx" % n["minh"])
     if n["maxh"]: s.append("max-height:%dpx" % n["maxh"])
+    if n["maxwp"]: s.append("max-width:%d%%" % n["maxwp"])
     if n["none"]: s.append("display:none")
     return ";".join(s)
 
@@ -174,6 +175,17 @@ def feature_cases():
               kid(w=80, h=20, shrink=0)])
     c.append([root(dir=1, w=100, h=60), node(parent=0, dir=1, clip=1), node(parent=1, w=40, h=50, shrink=0),
               kid(w=40, h=40, shrink=0)])
+    # cross-axis min/max: the clamped box is aligned like any other (centre, end), not left at the start
+    for al in (1, 2, 3, 4):
+        c.append([root(dir=1, w=300, h=100, ai=al), kid(h=20, maxw=100, w=-1), kid(h=20, w=40, minw=120),
+                  kid(h=20, w=200, maxw=80)])
+        c.append([root(w=300, h=100, ai=al), kid(w=40, maxh=30), kid(w=40, h=20, minh=50), kid(w=40, h=80, maxh=40)])
+    c.append([root(dir=1, w=300, h=100, ai=3), kid(h=20, maxw=100, mg=(20, 0, 0, 0)), kid(h=20, maxw=100, self_=2)])
+    # max-width in percent of the container
+    c.append([root(dir=1, w=300, h=100), kid(h=20, maxwp=100), kid(h=20, maxwp=50), kid(h=20, w=600, maxwp=100)])
+    c.append([root(dir=1, w=300, h=100, ai=3, pad=(10, 0, 10, 0)), kid(h=20, w=600, maxwp=100), kid(h=20, w=600, maxwp=75)])
+    c.append([root(w=400, h=60), kid(w=300, h=20, maxwp=25), kid(w=50, h=20, grow=1000)])
+    c.append([root(w=400, h=60), kid(h=20, grow=1000, maxwp=50), kid(w=50, h=20)])
     return c
 
 def main():
