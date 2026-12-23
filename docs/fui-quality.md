@@ -13,7 +13,7 @@
 
 ## Test recorder / live preview (W18-E: building blocks built)
 - `lib/fui/recorder.fi`: line log `<kind> <x> <y> <arg> <ms>` (M move, D down, U up, L leave, C cancel, K key, H char, T tick, F frame marker); `rec_move/rec_down/...` record AND forward to `fuiwirt`; `replay_with(text, n, ud, cb)` / `replay(text, n, host)` play it back; `hash_pixels` = FNV-1a of a frame. Bad line -> replay stops, returns -(line). Test `tools/fui/recorder_main.fi`: 600 seeded random events + 85 frame markers are recorded in app A, replayed into a fresh app B -> frames pixel-identical, replay twice = same hash. Frame markers are REQUIRED for identical hover/layout state (the host repaints between events).
-- `lib/fui/hotreload.fi`: `Watch` (mtime+size, a change counts after two equal looks = settled; deleted files do not trigger; `watch_poll` rate-limited to 250 ms) and `State` (key=value i64 table, stable keys <= 31 chars, atomic save via `fs.write_atomic`). `tools/fui/hotreload.sh <main.fi> [state]` rebuilds + restarts on change (old program stays when the build fails), sets `FUI_STATE`. `sh tools/fui/hotreload.sh --test` runs `hotreload_main`.
+- `lib/fui/hotreload.fi`: `Watch` (mtime+size, a change counts after two equal looks = settled; deleted files do not trigger; `watch_poll` rate-limited to 250 ms) and `State` (key=value i64 table, stable keys <= 31 chars, atomic save via `fs.write_atomic`). `fui dev` rebuilds + restarts on change (old program stays when the build fails) and sets `FUI_STATE`. Test: `tools/fui/hotreload_main.fi` (run.sh).
 - Not done: host hook that records a real session (`FUI_RECORD=<file>` in apphost), capturing scroll/focus/selection of an App into `State`, trying the loop on a real app.
 
 ## Ripple, splitter, XRandR (W18-E)

@@ -63,5 +63,5 @@ verb_new() {
     new_write_tree "$FUI_CLI/template/common"
     new_write_tree "$variant"
     [ ! -f "$variant/source" ] || new_copy_source "$variant"
-    fui_info "created $NEW_DIR from template '$NEW_TEMPLATE' (next: cd $NEW_DIR && fui build --targets native,web --verify)"
+    fui_info "created $NEW_DIR from template '$NEW_TEMPLATE' (next: cd $NEW_DIR && fui run)"
 }

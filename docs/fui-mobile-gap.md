@@ -1,5 +1,7 @@
 # fUi mobile gap: CSS flex/grid level vs fUi (stand 18.10.2026, main bb0199156)
 
+> **Historic snapshot, not maintained.** It does not describe the current state. Current documentation: [docs/fui/README.md](fui/README.md).
+
 Goal: the mobile Jarvis web app (`/root/jarvis/public`, 412x915 CSS px) must be reproducible 1:1 with fUi.
 Reference images: `tools/fui/webref/*.png` (mock data, see its README). Compare tool: `tools/fui/pixcmp.py`.
 Plan owners: **M1-a** `lib/fui/lay.fi` (flex layout API), **M1-b** `lib/fui/mobile.fi` (components), **M1-c** `lib/fui/webtheme.fi` (tokens/type/themes).

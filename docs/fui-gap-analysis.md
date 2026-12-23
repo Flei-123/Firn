@@ -1,5 +1,7 @@
 # fUi Lückenliste vs Qt 6 / Flutter / WinUI 3 / GTK 4 / Jetpack Compose / SwiftUI / Slint / egui
 
+> **Historic snapshot, not maintained.** It does not describe the current state. Current documentation: [docs/fui/README.md](fui/README.md).
+
 Stand 17.10.2026 (Worker W12, Welle 2b). Reine Analyse: **kein Produktcode geändert, nichts gebaut, kein Testlauf wiederholt.**
 Der fUi-Status stammt aus dem Code von Firn `main` (153bd3e23) und der Roadmap (project fUi, r1–r231).
 Vorgänger: `docs/GAP-ANALYSE-0710.md` (07.10.). Diese Datei ersetzt sie nicht, sie zieht den Stand nach (siehe Abschnitt „Was sich seit 07.10. geändert hat“) und vergleicht erstmals Feature-für-Feature mit acht Toolkits.

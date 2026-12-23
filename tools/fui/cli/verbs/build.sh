@@ -35,14 +35,12 @@ build_select_targets() {
     [ -z "$OPT_OVERRIDE" ] || APP_OPT=$OPT_OVERRIDE
     LIMIT=${LIMIT:-$APP_LIMIT}
     manifest_validate
-    if [ "$VERIFY" = 1 ]; then
-        [[ " $APP_TARGETS " == *" native "* && " $APP_TARGETS " == *" web "* ]] || fui_die 2 "--verify needs the targets native and web"
-    fi
+    [ "$VERIFY" = 0 ] || verify_require_targets "$APP_TARGETS"
 }
 
 build_check_available() {
     local t
-    [ "$VERIFY" = 0 ] || verify_check_tools
+    [ "$VERIFY" = 0 ] || verify_check_tools "$APP_TARGETS"
     for t in $APP_TARGETS; do
         . "$FUI_CLI/targets/$t.sh"
         "${t}_available" || fui_die 4 "target '$t' is unavailable on this machine"
@@ -65,6 +63,6 @@ verb_build() {
     OUT=$(realpath -m "${OUT:-$APP_DIR/dist}")
     build_check_available
     build_run_targets
-    [ "$VERIFY" = 0 ] || verify_run
+    [ "$VERIFY" = 0 ] || verify_run "$APP_TARGETS"
     fui_info "done: $OUT"
 }

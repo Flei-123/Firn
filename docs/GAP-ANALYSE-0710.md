@@ -1,5 +1,7 @@
 # GAP-ANALYSE-0710 — Was fehlt fUi und OrientOS für den Alltag?
 
+> **Historic snapshot, not maintained.** It does not describe the current state. Current documentation: [docs/fui/README.md](fui/README.md).
+
 Stand 07.10.2026. Auftrag von Justin. Geprüft am Code von Firn `main` (64397869b, 05.10.2026)
 und OrientOS/Osum `main` (9467c5da, 07.10.2026), plus beide Roadmaps. **Nichts davon
 wurde neu gebaut oder auf Hardware gemessen — es ist eine Lesung des Codes, der Docs und

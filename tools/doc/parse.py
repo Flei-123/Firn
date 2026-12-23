@@ -29,6 +29,16 @@ def signature(kind, name, rest):
     return "%s %s%s" % (kind, name, head)
 
 
+def declaration(lines, index):
+    """The text after the name, with continuation lines joined until the parameter list closes."""
+    match = ITEM_RE.match(lines[index])
+    rest = match.group(3)
+    while rest.count("(") > rest.count(")") and index + 1 < len(lines):
+        index += 1
+        rest = rest.rstrip() + " " + lines[index].split("//")[0].strip()
+    return rest
+
+
 def parse_module(path, module):
     text = libs_index.read(path)
     lines = text.split("\n")
@@ -38,14 +48,18 @@ def parse_module(path, module):
         match = ITEM_RE.match(line)
         if not match:
             continue
-        kind, name, rest = match.groups()
+        kind, name, _ = match.groups()
+        rest = declaration(lines, index)
         if (exported and name not in exported) or (not exported and name.startswith("_")):
             continue
         items.append({"kind": kind, "name": name, "sig": signature(kind, name, rest), "doc": doc_above(lines, index)})
     return {"name": module, "purpose": libs_index.describe(text) or "", "items": items}
 
 
-def module_name(source_dir, path):
+def module_name(source_dir, path, lib_root):
+    # Inside the library the name is what a program imports ("fui.app"), not the path below the target.
+    if os.path.abspath(source_dir).startswith(os.path.abspath(lib_root) + os.sep):
+        source_dir = lib_root
     rel = os.path.relpath(path, source_dir)[: -len(".fi")]
     return rel.replace(os.sep, ".")
 
@@ -70,7 +84,7 @@ def collect(target, lib_root):
         for dirpath, dirnames, filenames in os.walk(source):
             dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in ("tests", "dist"))
             paths += [os.path.join(dirpath, f) for f in sorted(filenames) if f.endswith(".fi")]
-        return manifest["package"], manifest["version"], [parse_module(p, module_name(source, p)) for p in paths]
+        return manifest["package"], manifest["version"], [parse_module(p, module_name(source, p, lib_root)) for p in paths]
     as_path = os.path.join(lib_root, *target.split(".")) + ".fi"
     if os.path.isfile(as_path):
         return target, "", [parse_module(as_path, target)]

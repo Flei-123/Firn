@@ -6,6 +6,33 @@ The platform, the event loop, the font, the theme, focus, keyboard and
 display scaling are handled for you. The **same source file** becomes an
 X11 window natively and a page in the browser with `--target=wasm32-browser`.
 
+## From nothing to a running app
+
+You need Linux on x86-64, git, Rust (`cargo`), GNU binutils (`as`, `ld`) and an X11 display.
+For the browser build also python3 and the DejaVu fonts (Debian: `fonts-dejavu-core`).
+
+```sh quickstart
+git clone https://github.com/Flei-123/Firn.git
+cd Firn
+cargo build --release --manifest-path compiler/Cargo.toml
+export PATH="$PWD/tools/fui/cli:$PATH"
+cd ..
+fui new hello
+cd hello
+fui run
+```
+
+A window opens: a greeting from `data/greeting.json`, a button and a counter. Close it to end `fui run`.
+
+| Next | Command |
+|---|---|
+| rebuild and restart on every saved change | `fui dev` (Ctrl+C stops) |
+| the same app in the browser | `fui run --target web`, open the printed URL |
+| check that native and web look the same (needs chromium) | `fui build --targets native,web --verify` |
+| another starting point | `fui new name --template blank\|settings\|files` |
+
+Then read the [control catalogue](fui/controls.md), the [cookbook](fui/cookbook.md) and the [overview](fui/README.md).
+
 ## Hello Window
 
 Python's tkinter:
@@ -319,7 +346,7 @@ minus its siblings. Texts are limited to 256 octets.
   extends nothing yet: the host hook carries no modifier keys.)
 * A text area counts against the same 8 text-field slots; it has no tabs and no
   bidirectional cursor movement (lines are painted bidi, moved logically).
-* No Windows host yet (fUi roadmap). The Android one has been run on an emulator only, not on a real phone.
+* Windows has been run under Wine only by the gates, Android on an emulator only (see [fui/README.md](fui/README.md)).
 * `firnc1` (the self-hosted compiler) knows the platform directory but
   cannot build fUi programs yet -- use `firnc`.
 

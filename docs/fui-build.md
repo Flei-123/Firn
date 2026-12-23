@@ -55,11 +55,17 @@ Data is found by name: native via `$FUI_DATA_DIR`, then `<exe>/data`; web and An
 
 ```
 fui new <name> [--template counter|blank|settings|files] [--dir DIR]
+fui run [DIR] [--target native|web] [--opt LEVEL] [-- APP ARGS]
+fui dev [DIR] [--target native|web] [--opt LEVEL] [-- APP ARGS]
 fui build [DIR] [--targets native,web,android,windows] [--out DIR] [--verify] [--limit PCT] [--opt LEVEL] [--abi ABI]
-fui verify [DIR] [--out DIR] [--limit PCT]
+fui verify [DIR] [--targets native,web,android] [--out DIR] [--limit PCT] [--abi ABI]
 fui targets
 ```
 
+- `fui run` builds into `<DIR>/dist` and starts the window, or serves the web build on `127.0.0.1` and prints the URL. The app or server replaces the `fui` process, so stopping it leaves nothing behind.
+- `fui dev` polls the sources (project, data, `lib/fui`), rebuilds and restarts on change; in the browser reload the page. A failed build is printed and the previous program keeps running. The environment variable `FUI_STATE` names a file that survives restarts (`fui.hotreload` `state_save` / `state_load`).
+- `fui` is the entry for app authors. `firn new NAME --app` and `firn build --target ...` only call it; `firn run` is for plain native programs and cannot start a web build.
+- `fui verify` compares native and web pictures (default). `--targets android` installs the built APK on an emulator and checks that it starts (`tools/android/screensmoke.sh`, needs SDK, emulator and the AVD template; exit 4 without them). `fui build --targets android --verify` does both steps.
 - `fui new` templates: `counter` (default: label, button, data file), `blank` (one label), `settings` and `files` (copies of `examples/fui_apps/tpl_settings` / `tpl_files` with their slim icon set). A template is a folder in `tools/fui/cli/template/` (`size` = window size, optional `source` = repo folder whose `*.fi` files are copied); `common/` is added to every one.
 - Targets: `native` (alias `linux`), `web`, `android`, `windows` (`x86_64-windows`, needs the mingw `ld`; output `windows/<package>.exe` + `data/`). `firn build --target web|android|windows|linux|all` calls this CLI (`docs/ONE-APP-ALL-PLATFORMS.md`).
 - `--verify` checks for chromium and python3 BEFORE building (exit 4).
@@ -74,8 +80,8 @@ fui targets
 | 0 | ok |
 | 1 | build failed |
 | 2 | usage error |
-| 3 | pixel gate failed |
-| 4 | tool or target unavailable (firnc, chromium, Android SDK) |
+| 3 | verification failed (pixel gate or emulator smoke) |
+| 4 | tool or target unavailable (firnc, chromium, Android SDK or emulator) |
 | 5 | manifest error |
 
 ## Under the hood
