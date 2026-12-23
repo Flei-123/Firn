@@ -36,7 +36,9 @@ frame() {   # $1 = function name -> the number of bytes from 'sub rsp, N', 0 = n
 
 R_BUILD=$(frame build)
 R_MAIN=$(frame main)
-COPIES=$(grep -c 'rep movs' "$ASM" || true)
+# Only program code counts: the panic trampoline, which copies message text,
+# stands behind the data sections.
+COPIES=$(sed '/^\.section/q' "$ASM" | grep -c 'rep movs' || true)
 
 echo "frame build: ${R_BUILD:-?} bytes   frame main: ${R_MAIN:-?} bytes   rep-movs: $COPIES"
 

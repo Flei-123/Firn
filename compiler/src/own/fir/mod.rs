@@ -8,7 +8,7 @@ pub(crate) mod flow;
 pub(crate) mod glue;
 pub(crate) mod index;
 pub(crate) mod insert;
-pub(crate) mod links;
+pub(crate) mod parent_child;
 pub(crate) mod live;
 pub(crate) mod prep;
 pub(crate) mod quiet;
@@ -210,7 +210,7 @@ fn analyze_prepared(m: &Module, fi: usize, p: &prep::Prep, sums: &summary::Summa
         return plan;
     }
     plan.sites = fl.sites.len();
-    if let Some(linked) = links::linked_flow(f, p, &fl, sums) {
+    if let Some(linked) = parent_child::linked_flow(f, p, &fl, sums) {
         fl = linked;
     }
     if !sums.tree.is_empty() {
