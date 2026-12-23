@@ -19,6 +19,7 @@ const firnTag = document.currentScript;
 (async () => {
     const q = new URLSearchParams(location.search);
     const canvas = document.getElementById('firn');
+    canvas.style.outline = 'none'; // the page paints its own focus ring, the browser's frame does not exist natively
     // One context per canvas, chosen by the module: WebGL2 when it asked
     // for the GPU (firn_gl_init), else the 2d context for putImageData --
     // made on first use, since a canvas that has one cannot get the other.
@@ -748,8 +749,10 @@ self.onmessage = (ev) => {
     // A module that has firn_web_pointer_ex gets what a PointerEvent has --
     // pointerId, type, isPrimary, timeStamp -- so a second finger is a second
     // pointer and not a second mouse; an older module gets the one pointer.
-    const middle = (e) => e.pointerType === 'mouse' && e.button === 1 && (e.type === 'pointerdown' || e.type === 'pointerup');
-    const at = (e) => [e.offsetX, e.offsetY, (e.buttons & 3) | (e.pointerType === 'mouse' ? 0 : 256) | (middle(e) ? 512 : 0)];
+    // bit 9 = the middle button, bit 10 = the right one (lib/plat/hostev.fi MOD_MIDDLE, MOD_SECONDARY)
+    const pressed = (e, button) => e.pointerType === 'mouse' && e.button === button && (e.type === 'pointerdown' || e.type === 'pointerup');
+    const at = (e) => [e.offsetX, e.offsetY, (e.buttons & 3) | (e.pointerType === 'mouse' ? 0 : 256)
+        | (pressed(e, 1) ? 512 : 0) | (pressed(e, 2) ? 1024 : 0)];
     const PTYPE = { mouse: 1, touch: 2, pen: 3 };
     const ptr = (kind, e) => x.firn_web_pointer_px
         ? x.firn_web_pointer_px(kind, ...at(e), e.pointerId, PTYPE[e.pointerType] || 1, e.isPrimary ? 1 : 0, e.timeStamp, e.pressure)
@@ -771,6 +774,10 @@ self.onmessage = (ev) => {
     canvas.addEventListener('pointerup', (e) => ev(ptr(2, e)));
     canvas.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
     canvas.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });
+    // the browser's own menu stays away only while the page shows one of its own
+    canvas.addEventListener('contextmenu', (e) => {
+        if (x.firn_web_context && ev(x.firn_web_context(e.offsetX, e.offsetY))) e.preventDefault();
+    });
     canvas.addEventListener('pointercancel', (e) => ev(ptr(4, e)));
     canvas.addEventListener('pointerleave', (e) => ev(ptr(3, e)));
     const mods = (e) => (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
@@ -835,6 +842,8 @@ self.onmessage = (ev) => {
 
     // The first frame; every later one is asked for (THE FRAME CLOCK above).
     frame();
+    // as a native window: the keys arrive at once, not only after a first Tab or click
+    if (document.activeElement === document.body) canvas.focus({ preventScroll: true });
 })().catch((e) => {
     console.error(e);
     document.body.dataset.error = String(e);

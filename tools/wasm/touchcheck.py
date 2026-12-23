@@ -19,94 +19,20 @@
 #   * idle: after the fingers are up nothing is painted
 #
 # Usage: touchcheck.py <demo dir with touchpad.wasm and firn.js>
-import base64
-import io
-import json
 import os
-import socket
-import subprocess
 import sys
 import time
-import urllib.request
 
-import websocket
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # also under python3 -I
+from cdp import Browser, StaticServer  # noqa: E402
+from report import Report  # noqa: E402
 
 DEMO = os.path.abspath(sys.argv[1])
-failures = []
+report = Report("touchcheck")
+verdict = report.verdict
 
 
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
-
-
-class Browser:
-    def __init__(self):
-        self.port = free_port()
-        self.proc = subprocess.Popen(
-            ["chromium", "--headless=new", "--no-sandbox", "--disable-gpu",
-             "--hide-scrollbars", "--force-color-profile=srgb",
-             "--remote-debugging-port=%d" % self.port, "--window-size=1000,800",
-             "about:blank"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        url = None
-        for _ in range(100):
-            try:
-                with urllib.request.urlopen("http://127.0.0.1:%d/json" % self.port) as r:
-                    pages = [t for t in json.load(r) if t["type"] == "page"]
-                    if pages:
-                        url = pages[0]["webSocketDebuggerUrl"]
-                        break
-            except OSError:
-                pass
-            time.sleep(0.1)
-        if url is None:
-            raise SystemExit("touchcheck: chromium did not come up")
-        self.ws = websocket.create_connection(url, timeout=30, suppress_origin=True)
-        self.next = 0
-        self.call("Page.enable")
-        self.call("Runtime.enable")
-
-    def call(self, method, **params):
-        self.next += 1
-        me = self.next
-        self.ws.send(json.dumps({"id": me, "method": method, "params": params}))
-        while True:
-            m = json.loads(self.ws.recv())
-            if m.get("id") == me:
-                if "error" in m:
-                    raise SystemExit("touchcheck: %s: %s" % (method, m["error"]))
-                return m.get("result", {})
-
-    def js(self, expr):
-        r = self.call("Runtime.evaluate", expression=expr, returnByValue=True)
-        return r.get("result", {}).get("value")
-
-    def frames(self):
-        return self.js("window.firnFrames || 0")
-
-    def close(self):
-        try:
-            self.ws.close()
-        finally:
-            self.proc.terminate()
-            self.proc.wait()
-
-
-def verdict(ok, text):
-    print("   %-72s %s" % (text, "OK" if ok else "FAILED"))
-    if not ok:
-        failures.append(text)
-
-
-hport = free_port()
-server = subprocess.Popen([sys.executable, "-m", "http.server", str(hport),
-                           "--bind", "127.0.0.1", "--directory", DEMO],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(0.5)
+server = StaticServer(DEMO)
 b = Browser()
 
 NAMES = ["down", "max_down", "taps", "long", "pan_x", "pinch", "angle",
@@ -119,29 +45,12 @@ def probe():
 
 
 def load(wasm, w, h):
-    b.call("Emulation.setDeviceMetricsOverride", width=w, height=h,
-           deviceScaleFactor=1, mobile=False)
-    b.call("Emulation.setTouchEmulationEnabled", enabled=True, maxTouchPoints=5)
-    b.call("Page.navigate", url="http://127.0.0.1:%d/index.html?w=%d&h=%d&theme=light&wasm=%s"
-           % (hport, w, h, wasm))
-    t0 = time.time()
-    while time.time() - t0 < 30:
-        if b.frames() >= 1:
-            time.sleep(0.2)
-            return True
-        err = b.js("document.body && document.body.dataset.error")
-        if err:
-            print("   page error: %s" % err)
-            return False
-        time.sleep(0.05)
-    return False
-
-
-def touch(kind, pts):
-    # pts: [(id, x, y), ...] -- the fingers that are on the glass AFTER the event
-    # (touchStart / touchMove) or still on it (touchEnd)
-    b.call("Input.dispatchTouchEvent", type=kind,
-           touchPoints=[{"x": x, "y": y, "id": i} for (i, x, y) in pts])
+    b.set_viewport(w, h)
+    b.enable_touch()
+    if not b.open(server.url("index.html?w=%d&h=%d&theme=light&wasm=%s" % (w, h, wasm))):
+        return False
+    time.sleep(0.2)
+    return True
 
 
 def popcount(v):
@@ -160,9 +69,9 @@ try:
     verdict(p0["down"] == 0 and p0["taps"] == 0, "nothing heard yet: %s" % p0)
 
     # ------------------------------------------------------------ one tap
-    touch("touchStart", [(1, 180, 300)])
+    b.touch("touchStart", [(1, 180, 300)])
     time.sleep(0.05)
-    touch("touchEnd", [])
+    b.touch("touchEnd", [])
     time.sleep(0.3)
     p = probe()
     verdict(p["taps"] == 1, "one finger tapped: taps = %d" % p["taps"])
@@ -172,11 +81,11 @@ try:
 
     # ------------------------------------------------------------ one pan
     base = probe()["pan_x"]
-    touch("touchStart", [(1, 100, 340)])
+    b.touch("touchStart", [(1, 100, 340)])
     for k in range(1, 11):
-        touch("touchMove", [(1, 100 + 12 * k, 340)])
+        b.touch("touchMove", [(1, 100 + 12 * k, 340)])
         time.sleep(0.02)
-    touch("touchEnd", [])
+    b.touch("touchEnd", [])
     time.sleep(0.3)
     p = probe()
     verdict(abs((p["pan_x"] - base) - 120) <= 2,
@@ -186,8 +95,8 @@ try:
     # ------------------------------------------------------------ a pinch
     before = probe()
     # the first finger id 1, the second id 2: 100 px apart, then 160 px
-    touch("touchStart", [(1, 130, 300)])
-    touch("touchStart", [(1, 130, 300), (2, 230, 300)])
+    b.touch("touchStart", [(1, 130, 300)])
+    b.touch("touchStart", [(1, 130, 300), (2, 230, 300)])
     time.sleep(0.05)
     mid = probe()
     verdict(mid["down"] == 2 and mid["max_down"] == 2,
@@ -195,54 +104,54 @@ try:
     verdict(popcount(mid["ids_seen"]) >= 2,
             "the two pointers have different ids (ids_seen bits: %d)" % popcount(mid["ids_seen"]))
     for k in range(1, 7):
-        touch("touchMove", [(1, 130 - 5 * k, 300), (2, 230 + 5 * k, 300)])
+        b.touch("touchMove", [(1, 130 - 5 * k, 300), (2, 230 + 5 * k, 300)])
         time.sleep(0.02)
     time.sleep(0.1)
     p = probe()
     verdict(abs(p["pinch"] - 160) <= 6, "fingers 100 -> 160 px apart: scale %d %%" % p["pinch"])
     verdict(abs(p["angle"]) <= 3, "moving apart on a line: turn %d degrees" % p["angle"])
-    touch("touchEnd", [])
+    b.touch("touchEnd", [])
     time.sleep(0.3)
     p = probe()
     verdict(p["down"] == 0, "both fingers up: down = %d" % p["down"])
     verdict(p["taps"] == before["taps"], "a pinch is no tap: taps %d" % p["taps"])
 
     # ---------------------------------------------------------- a rotation
-    touch("touchStart", [(1, 130, 300)])
-    touch("touchStart", [(1, 130, 300), (2, 230, 300)])
+    b.touch("touchStart", [(1, 130, 300)])
+    b.touch("touchStart", [(1, 130, 300), (2, 230, 300)])
     steps = 9
     import math
     for k in range(1, steps + 1):
         a = math.radians(90.0 * k / steps)
         cx, cy, r = 180.0, 300.0, 50.0
-        touch("touchMove", [(1, cx - r * math.cos(a), cy - r * math.sin(a)),
+        b.touch("touchMove", [(1, cx - r * math.cos(a), cy - r * math.sin(a)),
                             (2, cx + r * math.cos(a), cy + r * math.sin(a))])
         time.sleep(0.02)
     time.sleep(0.1)
     p = probe()
     verdict(abs(abs(p["angle"]) - 90) <= 6, "two fingers turned a quarter: %d degrees" % p["angle"])
     verdict(abs(p["pinch"] - 100) <= 6, "same distance while turning: scale %d %%" % p["pinch"])
-    touch("touchEnd", [])
+    b.touch("touchEnd", [])
     time.sleep(0.2)
 
     # ------------------------------------------------- one finger lifts first
-    touch("touchStart", [(1, 130, 300)])
-    touch("touchStart", [(1, 130, 300), (2, 230, 300)])
+    b.touch("touchStart", [(1, 130, 300)])
+    b.touch("touchStart", [(1, 130, 300), (2, 230, 300)])
     time.sleep(0.05)
-    touch("touchEnd", [(2, 230, 300)])   # finger 1 lifts, finger 2 stays
+    b.touch("touchEnd", [(2, 230, 300)])   # finger 1 lifts, finger 2 stays
     time.sleep(0.1)
     p = probe()
     verdict(p["down"] == 1, "the first finger lifted, one pointer is still down: %d" % p["down"])
-    touch("touchEnd", [])
+    b.touch("touchEnd", [])
     time.sleep(0.3)
     p = probe()
     verdict(p["down"] == 0, "then none is down: %d" % p["down"])
 
     # --------------------------------------------------------- long press
     before = probe()
-    touch("touchStart", [(1, 180, 300)])
+    b.touch("touchStart", [(1, 180, 300)])
     time.sleep(0.8)
-    touch("touchEnd", [])
+    b.touch("touchEnd", [])
     time.sleep(0.2)
     p = probe()
     verdict(p["long"] == before["long"] + 1,
@@ -251,9 +160,9 @@ try:
 
     # ------------------------------------------------------------- cancel
     before = probe()
-    touch("touchStart", [(1, 180, 300)])
+    b.touch("touchStart", [(1, 180, 300)])
     time.sleep(0.05)
-    touch("touchCancel", [])
+    b.touch("touchCancel", [])
     time.sleep(0.2)
     p = probe()
     verdict(p["cancels"] == before["cancels"] + 1,
@@ -263,11 +172,7 @@ try:
 
     # ---------------------------------------------------------- the mouse
     before = probe()
-    b.call("Input.dispatchMouseEvent", type="mouseMoved", x=180, y=300)
-    b.call("Input.dispatchMouseEvent", type="mousePressed", x=180, y=300,
-           button="left", buttons=1, clickCount=1)
-    b.call("Input.dispatchMouseEvent", type="mouseReleased", x=180, y=300,
-           button="left", buttons=0, clickCount=1)
+    b.click(180, 300, settle=0)
     time.sleep(0.3)
     p = probe()
     verdict(p["last_type"] == 1, "a mouse click is a mouse pointer (type 1): %d" % p["last_type"])
@@ -279,9 +184,6 @@ try:
     verdict(b.frames() == f0, "idle 1 s: no new picture (frames %d -> %d)" % (f0, b.frames()))
 finally:
     b.close()
-    server.terminate()
+    server.close()
 
-if failures:
-    print("TOUCHCHECK FAILED (%d)" % len(failures))
-    sys.exit(1)
-print("TOUCHCHECK PASSED")
+report.finish()

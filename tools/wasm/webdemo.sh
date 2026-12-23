@@ -5,9 +5,9 @@
 #   1. builds demos/webdemo/gallery9.wasm out of tools/fui/gallery9_web.fi
 #      (the page of tools/fui/gallery9_main.fi plus lib/plat/web.fi), in
 #      two build levels, and requires the two to paint the same pixels
-#   2. paints the native reference: `sh tools/fui/run.sh --images` in a
-#      working directory of its own (skipped when REF names a directory
-#      that already holds its belege/)
+#   2. paints the native reference: the four pictures of
+#      tools/fui/gallery9_main.fi (skipped when REF names a directory
+#      that already holds them in belege/)
 #   3. loads the demo into a headless Chromium and compares, pixel for
 #      pixel, four pictures with the four PNGs of run.sh for the same page,
 #      then operates it with mouse, wheel and keyboard
@@ -43,18 +43,18 @@ if ! cmp -s demos/webdemo/DejaVuSans.ttf /usr/share/fonts/truetype/dejavu/DejaVu
     echo "         the native reference is painted with the system font, so pixels may differ."
 fi
 
-echo "== 2. the native reference (tools/fui/run.sh --images) =="
+echo "== 2. the native reference (tools/fui/gallery9_main.fi, the pictures of run.sh --images) =="
 REF=${REF:-}
 if [ -z "$REF" ]; then
+    # only the page program, not the whole suite: the same binary and arguments as run.sh section 9
     REF="$W/fui"
-    rm -rf "$REF"
-    if W="$REF" sh tools/fui/run.sh --images > "$W/fui.log" 2>&1; then
-        echo "   $(tail -1 "$W/fui.log")"
-    else
-        tail -20 "$W/fui.log" | sed 's/^/   /'
-        echo "   tools/fui/run.sh FAILED -- no reference"
-        exit 1
-    fi
+    mkdir -p "$REF/belege"
+    "$FIRNC" --opt-level=dev -o "$REF/gallery9" tools/fui/gallery9_main.fi || exit 1
+    for page in "hell light 1240" "dunkel dark 1240" "schmal-hell light 980" "schmal-dunkel dark 980"; do
+        set -- $page
+        "$REF/gallery9" "$REF/belege/fui-deklarativ-$1.png" "$2" - "$3" > "$W/fui.log" 2>&1 \
+            || { tail -20 "$W/fui.log"; echo "   gallery9_main FAILED -- no reference"; exit 1; }
+    done
 fi
 ls "$REF"/belege/fui-deklarativ-*.png | sed 's/^/   /'
 

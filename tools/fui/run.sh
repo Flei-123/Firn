@@ -945,7 +945,14 @@ build mdscroll
 "$W/mdscroll"
 echo "== 18p5c. THE APP SCREENS AS WEBASSEMBLY (tools/wasm/screenapps.sh): Inter + assets, pixel-equal to the native shot =="
 if command -v chromium >/dev/null 2>&1; then
-    FIRNC="$FIRNC" bash tools/wasm/screenapps.sh flei settings notes chat dash form editor || exit 1
+    FIRNC="$FIRNC" bash tools/wasm/screenapps.sh flei settings notes chat dash form gallery files editor || exit 1
+else
+    echo "  chromium missing -- skipped"
+fi
+echo "== 18p5d. THE APPS IN THE BROWSER, OPERATED (tools/wasm/inputgate.sh): input, context menus, services =="
+bash tools/wasm/onedriver.sh || exit 1
+if command -v chromium >/dev/null 2>&1; then
+    FIRNC="$FIRNC" bash tools/wasm/inputgate.sh || exit 1
 else
     echo "  chromium missing -- skipped"
 fi

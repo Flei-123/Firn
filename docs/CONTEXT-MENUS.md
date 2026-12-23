@@ -28,6 +28,9 @@ Everything below is checked by `tools/fui/ctxmenu_main.fi` (model, 254 checks), 
  app.open_context     +        v
 ```
 
+* **Browser**: the right press takes the same way (`lib/@web/fui/apphost.fi` -> `host_pointer_down`), long press and
+  Shift+F10 too; the browser's own menu is kept away (`contextmenu` -> `firn_web_context`) only while the app shows
+  one. Gate: `tools/wasm/menucheck.py` (part of `tools/wasm/inputgate.sh`).
 * **Right button**: the menu opens on the *press*, as GTK and Qt do on X11. Windows waits for the release,
   but the Win32 window layer today delivers no release events at all, so a release rule would never open
   a menu there. While a menu is open a right press elsewhere closes it and opens the next in one go.
@@ -236,7 +239,6 @@ conflicts it should not edit `action.fi`, `ctxmenu.fi`, `menuview.fi`, `ctxstd.f
 * **Scrolling an over-tall menu** and **mirroring for right-to-left** (r169).
 * **F-keys as shortcuts** on the host (F2 rename, Alt+F4): the host maps only F10 today; Delete / Enter /
   Backspace and Ctrl/Alt+letter work.
-* **Web** (`contextmenu` event + `preventDefault` in `firn.js`) and **Android** long press via the router are
-  wired in the model but not in the platform glue (r171).
+* **Android** long press via the router is wired in the model but not in the platform glue (r171).
 * **UIA / AT-SPI bridge** (r19/r103): the data is there (a11y tree + announcements), the bridge is not.
 * **A kernel-profile variant** (u64 text instead of `str`) for the OrientOS kernel UI.

@@ -30,19 +30,17 @@
 #        exit 0 = everything held
 # Environment: WASM=<file in the demo dir> loads another build of the page,
 #              PICTURES_ONLY=1 stops after the four pictures.
-import base64
-import io
-import json
 import os
-import socket
-import subprocess
 import sys
 import time
-import urllib.request
 
 import numpy as np
-import websocket
 from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # also under python3 -I
+from cdp import Browser, StaticServer  # noqa: E402
+from report import Report  # noqa: E402
+
 
 DEMO = os.path.abspath(sys.argv[1])
 REF = os.path.abspath(sys.argv[2])
@@ -50,83 +48,8 @@ OUT = os.environ.get("W", "/tmp/firn-webcheck")
 WASM = os.environ.get("WASM", "gallery9.wasm")
 PICTURES_ONLY = os.environ.get("PICTURES_ONLY", "") == "1"
 os.makedirs(OUT, exist_ok=True)
-failures = []
-
-
-def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
-
-
-class Browser:
-    def __init__(self):
-        self.port = free_port()
-        self.proc = subprocess.Popen(
-            ["chromium", "--headless=new", "--no-sandbox", "--disable-gpu",
-             "--hide-scrollbars", "--force-color-profile=srgb",
-             "--remote-debugging-port=%d" % self.port, "--window-size=1400,900",
-             "about:blank"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        url = None
-        for _ in range(100):
-            try:
-                with urllib.request.urlopen("http://127.0.0.1:%d/json" % self.port) as r:
-                    pages = [t for t in json.load(r) if t["type"] == "page"]
-                    if pages:
-                        url = pages[0]["webSocketDebuggerUrl"]
-                        break
-            except OSError:
-                pass
-            time.sleep(0.1)
-        if url is None:
-            raise SystemExit("webcheck: chromium did not come up")
-        self.ws = websocket.create_connection(url, timeout=30, suppress_origin=True)
-        self.next = 0
-        self.call("Page.enable")
-        self.call("Runtime.enable")
-
-    def call(self, method, **params):
-        self.next += 1
-        me = self.next
-        self.ws.send(json.dumps({"id": me, "method": method, "params": params}))
-        while True:
-            m = json.loads(self.ws.recv())
-            if m.get("id") == me:
-                if "error" in m:
-                    raise SystemExit("webcheck: %s: %s" % (method, m["error"]))
-                return m.get("result", {})
-
-    def js(self, expr):
-        r = self.call("Runtime.evaluate", expression=expr, returnByValue=True)
-        return r.get("result", {}).get("value")
-
-    def frames(self):
-        return self.js("window.firnFrames || 0")
-
-    def wait_frame(self, before, timeout=5.0):
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            if self.frames() > before:
-                return True
-            time.sleep(0.02)
-        return False
-
-    def shot(self, w, h, name):
-        r = self.call("Page.captureScreenshot", format="png",
-                      clip={"x": 0, "y": 0, "width": w, "height": h, "scale": 1})
-        img = Image.open(io.BytesIO(base64.b64decode(r["data"]))).convert("RGB")
-        img.save(os.path.join(OUT, name + ".png"))
-        return np.asarray(img).astype(np.int32)
-
-    def close(self):
-        try:
-            self.ws.close()
-        finally:
-            self.proc.terminate()
-            self.proc.wait()
+report = Report("webcheck")
+verdict = report.verdict
 
 
 def diff(a, b):
@@ -135,39 +58,21 @@ def diff(a, b):
     return int((a != b).any(axis=2).sum())
 
 
+def shot(w, h, name):
+    return b.shot(w, h, save=os.path.join(OUT, name + ".png"))
+
+
 def ref(name):
     return np.asarray(Image.open(os.path.join(REF, name)).convert("RGB")).astype(np.int32)
 
 
-def verdict(ok, text):
-    print("   %-66s %s" % (text, "OK" if ok else "FAILED"))
-    if not ok:
-        failures.append(text)
-
-
 # ------------------------------------------------------------ the server
-hport = free_port()
-server = subprocess.Popen([sys.executable, "-m", "http.server", str(hport),
-                           "--bind", "127.0.0.1", "--directory", DEMO],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(0.5)
-b = Browser()
+server = StaticServer(DEMO)
+b = Browser(window=(1400, 900))
 try:
     def load(theme, w, h, dpr=1):
-        b.call("Emulation.setDeviceMetricsOverride", width=w, height=h,
-               deviceScaleFactor=dpr, mobile=False)
-        b.call("Page.navigate", url="http://127.0.0.1:%d/index.html?w=%d&h=%d&theme=%s&wasm=%s"
-               % (hport, w, h, theme, WASM))
-        t0 = time.time()
-        while time.time() - t0 < 30:
-            if b.frames() >= 1:
-                return True
-            err = b.js("document.body && document.body.dataset.error")
-            if err:
-                print("   page error: %s" % err)
-                return False
-            time.sleep(0.05)
-        return False
+        b.set_viewport(w, h, dpr)
+        return b.open(server.url("index.html?w=%d&h=%d&theme=%s&wasm=%s" % (w, h, theme, WASM)))
 
     print("== the page against the PNGs of tools/fui/run.sh --images ==")
     total = 0
@@ -178,17 +83,17 @@ try:
         if not load(theme, w, 720):
             verdict(False, "%s %d: no picture within 30 s" % (theme, w))
             continue
-        d = diff(b.shot(w, 720, "web-%s-%d" % (theme, w)), ref(png))
+        d = diff(shot(w, 720, "web-%s-%d" % (theme, w)), ref(png))
         total += max(d, 0)
         verdict(d == 0, "%-5s %4d x 720 vs %-32s %d px differ" % (theme, w, png, d))
     print("   differing pixels over all four pictures: %d" % total)
     if PICTURES_ONLY:
-        raise SystemExit(1 if failures else 0)
+        raise SystemExit(1 if report.failures else 0)
 
     print("== operating the page (dark, 1240 x 720) ==")
     load("dark", 1240, 720)
     base = ref("fui-deklarativ-dunkel.png")
-    mouse = lambda kind, x, y, **kw: b.call("Input.dispatchMouseEvent", type=kind, x=x, y=y, **kw)
+    mouse = b.mouse
 
     def settle():
         time.sleep(0.15)
@@ -202,23 +107,22 @@ try:
     f0 = b.frames()
     mouse("mouseMoved", 77, 124)
     painted = b.wait_frame(f0)
-    d_hover = diff(b.shot(1240, 720, "op-hover"), base)
+    d_hover = diff(shot(1240, 720, "op-hover"), base)
     verdict(painted and d_hover > 0, "pointer over 'Neu': repainted, %d px changed" % d_hover)
     f0 = b.frames()
     mouse("mouseMoved", 1000, 705)
     b.wait_frame(f0)
     settle()
-    d = diff(b.shot(1240, 720, "op-hover-away"), base)
+    d = diff(shot(1240, 720, "op-hover-away"), base)
     verdict(d == 0, "pointer away again: the reference again (%d px differ)" % d)
 
     # click the checkbox "Zebrastreifen" twice, then into empty space
-    click = lambda x, y: (mouse("mousePressed", x, y, button="left", buttons=1, clickCount=1),
-                          mouse("mouseReleased", x, y, button="left", buttons=0, clickCount=1))
+    click = lambda x, y: b.click(x, y, move=False, settle=0)
     f0 = b.frames()
     click(587, 423)
     b.wait_frame(f0)
     settle()
-    d_click = diff(b.shot(1240, 720, "op-click"), base)
+    d_click = diff(shot(1240, 720, "op-click"), base)
     verdict(d_click > 0, "click on the checkbox: it flips, %d px changed" % d_click)
     f0 = b.frames()
     click(587, 423)
@@ -228,7 +132,7 @@ try:
     b.wait_frame(f0)
     mouse("mouseMoved", 1000, 705)
     settle()
-    d = diff(b.shot(1240, 720, "op-click-back"), base)
+    d = diff(shot(1240, 720, "op-click-back"), base)
     verdict(d == 0, "click again, click into empty space: the reference (%d px)" % d)
 
     # the wheel over the list: one notch down, one up
@@ -238,28 +142,24 @@ try:
     mouse("mouseWheel", 280, 400, deltaX=0, deltaY=100)
     b.wait_frame(f0)
     settle()
-    d_wheel = diff(b.shot(1240, 720, "op-wheel"), base)
+    d_wheel = diff(shot(1240, 720, "op-wheel"), base)
     verdict(d_wheel > 0, "wheel one notch down over the list: scrolled, %d px" % d_wheel)
     f0 = b.frames()
     mouse("mouseWheel", 280, 400, deltaX=0, deltaY=-100)
     b.wait_frame(f0)
     mouse("mouseMoved", 1000, 705)
     settle()
-    d = diff(b.shot(1240, 720, "op-wheel-back"), base)
+    d = diff(shot(1240, 720, "op-wheel-back"), base)
     verdict(d == 0, "one notch up again: the reference (%d px)" % d)
 
     # the keyboard
-    key = lambda k, code, vk, shift=0: (
-        b.call("Input.dispatchKeyEvent", type="keyDown", key=k, code=code,
-               windowsVirtualKeyCode=vk, modifiers=8 if shift else 0),
-        b.call("Input.dispatchKeyEvent", type="keyUp", key=k, code=code,
-               windowsVirtualKeyCode=vk, modifiers=8 if shift else 0))
+    key = b.key
     b.js("document.getElementById('firn').focus()")
     f0 = b.frames()
     key("Tab", "Tab", 9)
     b.wait_frame(f0)
     settle()
-    shot_tab = b.shot(1240, 720, "op-tab")
+    shot_tab = shot(1240, 720, "op-tab")
     d_tab = diff(shot_tab, base)
     verdict(d_tab > 0, "Tab: a focus ring on the first control, %d px changed" % d_tab)
     verdict(b.js("document.activeElement && document.activeElement.id") == "firn",
@@ -270,7 +170,7 @@ try:
     key("ArrowDown", "ArrowDown", 40)
     b.wait_frame(f0)
     settle()
-    d_down = diff(b.shot(1240, 720, "op-arrow"), shot_tab)
+    d_down = diff(shot(1240, 720, "op-arrow"), shot_tab)
     verdict(d_down > 0, "ArrowDown over the list: scrolled one step, %d px" % d_down)
     f0 = b.frames()
     key("ArrowUp", "ArrowUp", 38)
@@ -281,7 +181,7 @@ try:
     b.wait_frame(f0)
     mouse("mouseMoved", 1000, 705)
     settle()
-    d_kb = diff(b.shot(1240, 720, "op-keys-back"), base)
+    d_kb = diff(shot(1240, 720, "op-keys-back"), base)
     verdict(d_kb == 0, "ArrowUp, click into empty space: the reference (%d px)" % d_kb)
 
     # space on the toggle "Weich auslaufen": focus it with a click, press space
@@ -289,30 +189,24 @@ try:
     click(592, 467)
     b.wait_frame(f0)
     settle()
-    after_click = b.shot(1240, 720, "op-toggle-click")
+    after_click = shot(1240, 720, "op-toggle-click")
     f0 = b.frames()
     key(" ", "Space", 32)
     b.wait_frame(f0)
     settle()
-    d_space = diff(b.shot(1240, 720, "op-space"), after_click)
+    d_space = diff(shot(1240, 720, "op-space"), after_click)
     verdict(d_space > 0, "space on the focused toggle: it flips back, %d px" % d_space)
 
     print("== the page follows the window ==")
-    b.call("Emulation.setDeviceMetricsOverride", width=1240, height=720,
-           deviceScaleFactor=1, mobile=False)
-    b.call("Page.navigate", url="http://127.0.0.1:%d/index.html?theme=dark&wasm=%s"
-           % (hport, WASM))
-    t0 = time.time()
-    while time.time() - t0 < 30 and b.frames() < 1:
-        time.sleep(0.05)
+    b.set_viewport(1240, 720)
+    b.open(server.url("index.html?theme=dark&wasm=%s" % WASM))
     settle()
-    d_wide = diff(b.shot(1240, 720, "resize-1240"), base)
+    d_wide = diff(shot(1240, 720, "resize-1240"), base)
     f0 = b.frames()
-    b.call("Emulation.setDeviceMetricsOverride", width=980, height=720,
-           deviceScaleFactor=1, mobile=False)
+    b.set_viewport(980, 720)
     painted = b.wait_frame(f0)
     settle()
-    d_narrow = diff(b.shot(980, 720, "resize-980"), ref("fui-deklarativ-schmal-dunkel.png"))
+    d_narrow = diff(shot(980, 720, "resize-980"), ref("fui-deklarativ-schmal-dunkel.png"))
     verdict(painted and d_wide == 0 and d_narrow == 0,
             "window 1240 -> 980 wide: repainted, %d and %d px from the references"
             % (d_wide, d_narrow))
@@ -323,8 +217,7 @@ try:
     chh = b.js("document.getElementById('firn').height")
     verdict(cw == 2480 and chh == 1440,
             "the canvas has %s x %s device pixels for 1240 x 720 CSS" % (cw, chh))
-    r = b.call("Page.captureScreenshot", format="png")
-    big = Image.open(io.BytesIO(base64.b64decode(r["data"]))).convert("RGB")
+    big = b.capture()
     big.save(os.path.join(OUT, "web-dpr2.png"))
     # The same page with the same layout at twice the resolution: averaged
     # back down 2x2, it has to be the 1x reference, except where a glyph
@@ -347,12 +240,7 @@ try:
     print("   screenshot at ratio 2: %s" % os.path.join(OUT, "web-dpr2.png"))
 finally:
     b.close()
-    server.terminate()
+    server.close()
 
 print()
-if failures:
-    print("WEBCHECK FAILED: %d" % len(failures))
-    for f in failures:
-        print("   " + f)
-    sys.exit(1)
-print("WEBCHECK PASSED")
+report.finish()

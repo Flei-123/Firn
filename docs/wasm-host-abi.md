@@ -144,8 +144,9 @@ Every event callback returns `u32` (`1` = requests a frame / event handled,
 | `firn_web_resize` | `(cw: i32, ch: i32, dpr: i32, flags: i32) -> i32` | Surface size in logical px, scale in per-mille (`1000` = 1x, `2000` = 2x), `flags & 1` = dark mode. |
 | `firn_web_frame` | `(ms: f64) -> i32` | Tick & render frame at host timestamp `ms`. Returns `FRAME_PAINTED (1) | FRAME_AGAIN (2)`. |
 | `firn_web_pointer` | `(kind: i32, x: f64, y: f64, buttons: i32) -> i32` | Legacy single-pointer event (`kind`: `0` move, `1` down, `2` up, `3` leave). |
-| `firn_web_pointer_ex` | `(kind: i32, x: f64, y: f64, buttons: i32, pid: i32, ptype: i32, primary: i32, ms: f64) -> i32` | Multi-pointer (`kind=4` cancel; `ptype`: `1` mouse, `2` touch, `3` pen; `buttons`: bits 0-1 L/R, bit 8 non-mouse, bit 9 middle). |
+| `firn_web_pointer_ex` | `(kind: i32, x: f64, y: f64, buttons: i32, pid: i32, ptype: i32, primary: i32, ms: f64) -> i32` | Multi-pointer (`kind=4` cancel; `ptype`: `1` mouse, `2` touch, `3` pen; `buttons`: bits 0-1 L/R, bit 8 non-mouse, bit 9 middle, bit 10 a press/release of the right button). |
 | `firn_web_pointer_px` | `(kind: i32, x: f64, y: f64, buttons: i32, pid: i32, ptype: i32, primary: i32, ms: f64, pressure: f64) -> i32` | Preferred pointer callback adding normalized pen/touch `pressure` (`0.0..1.0`). |
+| `firn_web_context` | `(x: f64, y: f64) -> i32` | The browser's `contextmenu`: `1` = the app shows a menu of its own, call `preventDefault`. |
 | `firn_web_wheel` | `(dx: f64, dy: f64, mode: i32) -> i32` | Scroll wheel (`mode`: `0` pixel, `1` line, `2` page). |
 | `firn_web_wheel_ex` | `(dx: f64, dy: f64, mode: i32, mods: i32) -> i32` | Preferred scroll wheel with modifier bitmask (`1` Shift, `2` Ctrl, `4` Alt, `8` Meta). |
 | `firn_web_key` | `(down: i32, p: i32, n: i32, mods: i32) -> i32` | Key event (`down`: `1`/`0`, W3C `KeyboardEvent.key` UTF-8 at `[p, p+n)`). |

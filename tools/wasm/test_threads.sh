@@ -148,65 +148,7 @@ EOF
 <script src="firn.js" data-wasm="browser_thr.wasm" data-font="DejaVuSans.ttf"></script>
 </body></html>
 EOF
-    if python3 - "$D/web" <<'PY'
-import http.server, socketserver, threading, subprocess, socket, time, json, sys, urllib.request
-import websocket
-
-root = sys.argv[1]
-class Handler(http.server.SimpleHTTPRequestHandler):
-    def __init__(self, *a, **kw): super().__init__(*a, directory=root, **kw)
-    def end_headers(self):
-        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
-        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
-        super().end_headers()
-    def guess_type(self, path):
-        return "application/wasm" if path.endswith(".wasm") else super().guess_type(path)
-    def log_message(self, *a): pass
-
-httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
-port = httpd.server_address[1]
-threading.Thread(target=httpd.serve_forever, daemon=True).start()
-s = socket.socket(); s.bind(("127.0.0.1", 0)); cdp_port = s.getsockname()[1]; s.close()
-proc = subprocess.Popen([
-    "chromium", "--headless=new", "--no-sandbox", "--disable-gpu",
-    "--remote-allow-origins=*", f"--remote-debugging-port={cdp_port}", "about:blank"
-], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-try:
-    ws_url = None
-    for _ in range(50):
-        try:
-            tabs = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/list").read())
-            if tabs: ws_url = tabs[0]["webSocketDebuggerUrl"]; break
-        except Exception: time.sleep(0.1)
-    assert ws_url
-    ws = websocket.create_connection(ws_url, timeout=15)
-    seq = [0]
-    def cdp(method, params=None):
-        seq[0] += 1
-        ws.send(json.dumps({"id": seq[0], "method": method, "params": params or {}}))
-        while True:
-            msg = json.loads(ws.recv())
-            if msg.get("id") == seq[0]: return msg
-    cdp("Page.enable")
-    cdp("Page.navigate", {"url": f"http://127.0.0.1:{port}/index.html"})
-    res = None
-    for _ in range(80):
-        r = cdp("Runtime.evaluate", {
-            "expression": "JSON.stringify({iso: self.crossOriginIsolated, err: document.body.dataset.error || '', sum: window.firnExports && window.firnExports.firn_probe_status ? window.firnExports.firn_probe_status() : -1})",
-            "returnByValue": True
-        })
-        val = r.get("result", {}).get("result", {}).get("value")
-        if val:
-            res = json.loads(val)
-            if res["sum"] == 10000 or res["err"]: break
-        time.sleep(0.1)
-    assert res and res["iso"] and res["err"] == "" and res["sum"] == 10000, f"failed: {res}"
-finally:
-    proc.terminate()
-    try: proc.wait(timeout=3)
-    except Exception: proc.kill()
-    httpd.shutdown()
-PY
+    if python3 "$ROOT/tools/wasm/threadcheck.py" "$D/web"
     then
         ok "Chromium Web Worker + SharedArrayBuffer + 0xFE atomics (sum=10000)"
     else
