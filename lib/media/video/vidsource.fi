@@ -10,7 +10,7 @@ import media.video.h264.types
 
 export {
     VideoSource, vs_new, vs_open, vs_close, vs_codec, vs_width, vs_height, vs_fps_milli, vs_duration_us,
-    vs_next_frame, vs_seek, vs_rgba_bytes,
+    vs_next_frame, vs_convert, vs_seek, vs_rgba_bytes,
     VS_OK, VS_ERR_FORMAT, VS_ERR_UNSUPPORTED, VS_ERR_DECODE, VS_END,
 }
 
@@ -26,6 +26,7 @@ struct VideoSource {
     track: i32,
     codec: i32,
     sample: rt.Buf,
+    last: types.Frame,
     next: usize,
     count: usize,
     flushed: bool,
@@ -33,7 +34,7 @@ struct VideoSource {
 }
 
 fn vs_new() -> VideoSource {
-    return VideoSource { dm: demux.demux_new(), dec: params.h264_new(), track: -1, codec: demux.CODEC_UNKNOWN, sample: rt.buf_new(), next: 0, count: 0, flushed: false, open: false }
+    return VideoSource { dm: demux.demux_new(), dec: params.h264_new(), track: -1, codec: demux.CODEC_UNKNOWN, sample: rt.buf_new(), last: types.Frame { y: 0, u: 0, v: 0, w: 0, h: 0, stride_y: 0, stride_c: 0, poc: 0 }, next: 0, count: 0, flushed: false, open: false }
 }
 
 fn vs_open(vs: *mut VideoSource, src: *input.Input) -> i32 {
@@ -94,6 +95,16 @@ fn vs_fps_milli(vs: *mut VideoSource) -> u32 {
     return (((*vs).count as i64) * 1000000000 / dur) as u32
 }
 
+fn vs_convert(vs: *mut VideoSource, out: u64) -> i32 {
+    let f: types.Frame = (*vs).last
+    if f.y == 0 {
+        return VS_ERR_DECODE
+    }
+    convert.yuv420_to_rgba(f.y, f.u, f.v, f.stride_y as usize, f.stride_c as usize, f.w as usize, f.h as usize,
+        params.h264_matrix(&(*vs).dec), out)
+    return VS_OK
+}
+
 fn take_frame(vs: *mut VideoSource, out: u64, pts: *mut i64) -> i32 {
     var f: types.Frame = types.Frame { y: 0, u: 0, v: 0, w: 0, h: 0, stride_y: 0, stride_c: 0, poc: 0 }
     if nal.h264_output(&(*vs).dec, &f) == 0 {
@@ -102,7 +113,10 @@ fn take_frame(vs: *mut VideoSource, out: u64, pts: *mut i64) -> i32 {
     if f.w != (vs_width(vs) as i32) || f.h != (vs_height(vs) as i32) {
         return VS_ERR_DECODE
     }
-    convert.yuv420_to_rgba(f.y, f.u, f.v, f.stride_y as usize, f.stride_c as usize, f.w as usize, f.h as usize, params.h264_matrix(&(*vs).dec), out)
+    (*vs).last = f
+    if out != 0 as u64 {
+        vs_convert(vs, out)
+    }
     *pts = nal.h264_out_pts(&(*vs).dec)
     return 1
 }
@@ -138,6 +152,7 @@ fn vs_next_frame(vs: *mut VideoSource, out: u64, pts: *mut i64) -> i32 {
 fn vs_seek(vs: *mut VideoSource, target_us: i64) -> i64 {
     let k: usize = demux.demux_seek_sync(&(*vs).dm, (*vs).track, target_us)
     nal.h264_reset(&(*vs).dec)
+    (*vs).last.y = 0
     (*vs).next = k
     (*vs).flushed = false
     return demux.demux_sample_pts_us(&(*vs).dm, (*vs).track, k)
