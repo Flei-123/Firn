@@ -137,14 +137,14 @@ Rules for the Glass side: single-threaded API called from the UI thread; `WebVie
 | Check | File |
 |---|---|
 | Contract and widget model against the stub backend | `tools/fui/webview_main.fi` (in `tools/fui/run.sh`) |
-| Demo app (stub backend; `--shot` works headless; the Glass adapter variant `FUI_WEBVIEW_CERTUS` waits for the Certus adapter file, see section 6) | `examples/fui_apps/webview_demo` |
+| Demo app (stub backend; `--shot` works headless; the Glass adapter variant `FUI_WEBVIEW_CERTUS` does not build yet, see section 7) | `examples/fui_apps/webview_demo` |
 
 ## 6. Versioning and open points
 
 - v0 (this document): buffer surface, raw input, tick, IME routing, services map, one a11y node, stub backend.
 - v1: URL load and navigation policy per origin, `Backend.ax`, `SURFACE_CANVAS`, scale, touch, `EV_STORE_*`, script bridge (`postMessage` <-> `EV_MESSAGE`), crash page.
 - Host IME sink (r659, X11 and Windows hosts through `fui.app`): `app.set_ime_sink(a, ud, active, pre, commit, end, spot)` (module `fui.imesink`) routes preedit, commit, cancel and the caret spot of the platform input method to a custom node while `active(ud)` is true; the focused text field is bypassed. `fui.webview_node` registers itself (active = widget focused), so `fuiime.enable()` in the program is all an app needs (the demo does it). A click while a preedit stands ends it (empty `IN_PREEDIT`); the host asks the node for the spot each pump (`webview_on_spot` -> window pixels). Without `CAP_IME` the preedit is refused and commits become `IN_CHAR` per code point. Test: `tools/fui/webview_ime_main.fi` (run.sh 18p2). The web host has no IME hook (the browser owns text input there) and the WebView is native-only in v0, so composition events are not wired.
-- Certus adapter (r660): `lib/embed/webview_fui.fi` in the Certus repo fills `Backend` from `glass.webview` (see section 7). Demo build: `FUI_WEBVIEW_CERTUS=<certus tree> examples/fui_apps/webview_demo/certus.sh`.
+- Certus adapter (r660): `lib/embed/webview_fui.fi` in the Certus repo fills `Backend` from `glass.webview` (see section 7). Demo build: `FUI_WEBVIEW_CERTUS=<certus tree> examples/fui_apps/webview_demo/certus.sh`. Open (r667): the demo does not build, see section 7.
 - Licensing: the Glass side is GPL-2.0, fUi is MPL-2.0; the adapter sits in the Certus repo so that no Glass code enters the Firn repo (roadmap r26).
 
 ## 7. Certus adapter (r660) and contract deltas
@@ -162,4 +162,22 @@ Rules for the Glass side: single-threaded API called from the UI thread; `WebVie
 | Events | 1..8 pass through; Glass 9 (`IME_SPOT`) and 10 (`FOCUS`) are dropped; 11 -> `EV_CLIP_WRITE`; 12 -> `EV_CLIP_READ` (a = id); 13 -> `EV_CONFIRM` / `EV_ALERT` with `a` = request id and text `title\nmessage` (title = last page title); `DIALOG_PROMPT` dropped |
 | Reply | `IN_REPLY` with status 1 -> `webview_clipboard_answer`; dialog replies have no Glass receiver (page has no scripts) |
 | Scale | ignored (Glass v0) |
-| Library roots | `FUI_WEBVIEW_CERTUS=<tree> bash examples/fui_apps/webview_demo/certus.sh <out>` composes Certus `.flib2` with this checkout's `fui` and `plat`; the Certus pin (0.1.4950) has no `fui.webview_types`, so the Certus test `tools/glass/webview_fui_test.sh` overlays it from `FUI_SRC` until the pin moves |
+| Library roots | `FUI_WEBVIEW_CERTUS=<tree> bash examples/fui_apps/webview_demo/certus.sh <out>` composes the Certus tree's `target/flib2` with this checkout's `fui` and `plat` |
+
+### Why the Certus demo does not build (measured 23.12.2026, Certus pin 0.1.5342)
+
+The old blocker (pin 0.1.4950 without `fui.webview_types`) is gone. What remains is not a question of library roots:
+`fui.app` needs Firn's `window`, `paint.canvas` and `font.*`, Glass needs Certus' forks of them, and both sides import
+them under the same paths, so one program can only hold one of the two. Built against the Certus forks, `fui.app` misses
+at least these names (the compiler stops after 40 errors):
+
+| Module | Missing in the Certus fork |
+|---|---|
+| `window.window` | `K_F2 K_F5 K_INSERT fkey_number EV_RAWKEY EV_RAWKEY_UP EV_IME EV_HOTKEY raw_input text_input text_sync TI_CHANGED TI_ENTER paint_hook refresh_hz wait_any_fd` |
+| `paint.canvas` | `canvas_gpu canvas_clip_masked canvas_clip_pixels canvas_fill_raster_row` |
+| `font.metrics` | `GID_PLATFORM fm_cp fm_weight fm_gid` |
+| `font.raster`, `font.ttf` | `raster_finish_band raster_add_coverage font_vhint font_u8 font_u16 font_u32` |
+
+Naming modules by path (r677) does not help, because the import paths are identical. Either the compiler resolves each
+package's imports inside that package's own library roots first (and mangles by full origin), or the Certus forks grow
+the missing API. The second route is step 1 of the Certus plan `docs/PAINT-FONT-PLAN.md`.
