@@ -1363,7 +1363,7 @@ echo "  jede von ihnen wird in diesem Lauf wirklich gerufen       OK"
 #
 # Comment lines are exempt: the head of anim.fi MUST be allowed to name the
 # forbidden name in order to forbid it.
-forbidden_hits=$(grep -n "math\.\(floor\|ceil\|abs\|fabs\)" lib/fui/*.fi \
+forbidden_hits=$(grep -rn --include='*.fi' "\bmath\.\(floor\|ceil\|abs\|fabs\)" lib/fui \
     | grep -v "^[^:]*:[0-9]*: *//" || true)
 if [ -n "$forbidden_hits" ]; then
     echo "  in lib/fui/ steht math.floor/ceil/abs -- verboten. Es gilt"
@@ -1406,7 +1406,7 @@ echo "  keine Ziffer als Schrittweite in demos/ und tools/fui/     OK"
 # built freestanding: not by a call, but by a line that
 # nobody reads any more. That can be excluded mechanically
 # and is therefore excluded mechanically: for EVERY `import x.y` in
-# lib/fui/*.fi, `y.` must stand before a letter in the SAME module
+# every module under lib/fui, `y.` must stand before a letter in the SAME module
 # (lower or upper case -- `rt.buf_new` just like `rt.Buf`).
 #
 # What is searched are the lines that are NO comment and NO import line:
@@ -1414,8 +1414,9 @@ echo "  keine Ziffer als Schrittweite in demos/ und tools/fui/     OK"
 # justifying an import by it, and `import fui.style` itself is
 # no use of `style.`.
 ungenutzt=0
-for f in lib/fui/*.fi; do
-    for mod in $(sed -n 's/^import [a-z0-9_]*\.\([a-z0-9_]*\)[[:space:]]*$/\1/p' \
+# Recursive: controls/ and appctl/ are part of lib/fui, and their imports have three components.
+for f in $(find lib/fui -name '*.fi' | sort); do
+    for mod in $(sed -n 's/^import \([a-z0-9_]*\.\)\{1,\}\([a-z0-9_]*\)[[:space:]]*$/\2/p' \
         "$f"); do
         # std.vec is used through its GENERIC names (`Vec[T]`, `vec_push[T]`):
         # Firn cannot qualify a generic with its module, so no "vec." can stand

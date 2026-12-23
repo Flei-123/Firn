@@ -11,7 +11,7 @@ import re, sys, glob
 bare = re.compile(r'^fn tr_\w+\(\) -> str \{ return "')
 used = {}
 bad = 0
-for p in sorted(glob.glob("lib/fui/*.fi")):
+for p in sorted(glob.glob("lib/fui/**/*.fi", recursive=True)):
     if p.endswith("uistr.fi"):
         continue
     for n, line in enumerate(open(p, encoding="utf-8"), 1):
