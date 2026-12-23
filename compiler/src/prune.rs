@@ -148,8 +148,12 @@ fn reached(m: &Module, named: &[String]) -> Vec<bool> {
 /// The collector was linked in on the look of the source text alone (`gc::source_needs_gc`).
 /// Is setting it up pointless, because nothing but the set-up touches its state block (every
 /// closure of the program stays in the frame, say)? Asked after the optimizer.
+///
+/// A function record is a root even when only dead code took it: the pruning of the assembly
+/// (`codegen_x86::prune_unreachable`) keeps every function that data outside the bodies names.
 pub fn gc_is_idle(m: &Module) -> bool {
-    let named: Vec<String> = crate::panic_rt::handler().into_iter().chain(crate::iface::table_targets()).collect();
+    let mut named: Vec<String> = crate::panic_rt::handler().into_iter().chain(crate::iface::table_targets()).collect();
+    named.extend(crate::fnval::recorded_functions());
     let uses_gc = |f: &Func| f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::GcAddr { .. }));
     !m.funcs.iter().zip(reached(m, &named)).any(|(f, k)| k && uses_gc(f))
 }

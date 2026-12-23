@@ -79,6 +79,11 @@ pub(crate) fn retain_records(keep: impl Fn(&str) -> bool) {
     REG.with(|r| r.borrow_mut().records.retain(|k| keep(k)));
 }
 
+/// The functions that have a record.
+pub(crate) fn recorded_functions() -> Vec<String> {
+    REG.with(|r| r.borrow().records.clone())
+}
+
 pub(crate) fn has_records() -> bool {
     REG.with(|r| !r.borrow().records.is_empty())
 }
