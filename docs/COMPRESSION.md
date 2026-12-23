@@ -11,12 +11,13 @@ Everything is Firn: no foreign library, no `extern fn`.
 | module | file | decoder | encoder |
 |---|---|---|---|
 | `compress.common` | `common.fi` | -- | one error set `CompressError`, the input `Source` (memory or file descriptor), xxHash32/64, CRC-64/XZ, the window helpers |
-| `compress.bitio` | `bitio.fi` | -- | LSB-first bit reader and canonical prefix code trees (shared by Brotli and gzip) |
+| `compress.bitio` | `bitio.fi` | -- | LSB-first bit reader and canonical prefix code trees of Brotli |
 | `compress.lz4` | `lz4.fi` | blocks, frames (linked/independent blocks, block and content checksums, content size, DictID with a dictionary, skippable frames, the legacy frame), streaming | the "fast" family: independent blocks 64 KiB..4 MiB, content checksum, streaming |
 | `compress.zstd` | `zstd.fi` | RFC 8878 in full: raw/RLE/compressed blocks, Huffman (1 and 4 streams, FSE-compressed or direct weights) and FSE entropy coding, repeat tables, dictionaries, skippable frames, several frames, XXH64 checksum, streaming | `zstd_enc.fi`: levels 1-19 (fast / hash chain / lazy), Huffman literals, FSE tables with the cheapest of predefined/RLE/own/repeat, repeat offsets, dictionaries, streaming |
 | `compress.lzma` | `lzma.fi` | LZMA, LZMA2 (every chunk type), the `.xz` container (CRC-32, CRC-64, SHA-256, none; several blocks and streams, stream padding, index and footer cross-checked), filters delta, x86, PowerPC, IA-64, ARM, ARM-Thumb, SPARC, ARM64, legacy `.lzma`, streaming | `lzma_enc.fi`: presets 0-9, real LZMA coding with all contexts and repeat distances, LZMA2 chunks with stored fall-back, `.xz` with any check, `.lzma`, streaming |
 | `compress.bz2` | `bz2.fi` | one or more streams, the obsolete "randomised" blocks, streaming (bounded memory even for huge run-length expansion) | -- |
 | `compress.brotli` | `brotli.fi` | RFC 7932 in full: windows 2^10..2^24, stored and metadata meta-blocks, block switching, context maps with all four context modes, simple and complex prefix codes, the distance ring and short codes, NPOSTFIX/NDIRECT, the 122,784 octet static dictionary with its 121 transforms, streaming | -- |
+| `compress.flate` | `flate/` | -- | the one DEFLATE inflater, shared by `compress.gzip` and `std.deflate` (`compress.crc32_slice` is the one CRC-32) | |
 | `compress.gzip` | `gzip.fi` | streaming gzip (several members, header fields and CRC, zero padding), zlib, raw DEFLATE | (`std.deflate` writes them) |
 | `compress.auto` | `auto.fi` | magic-octet detection: gzip, zstd, xz, bzip2, lz4, zip; whole buffer and streaming; `compress()` for gzip/zstd/xz/lz4 | |
 
@@ -183,7 +184,19 @@ the library decoded is the corpus, octet for octet. Built with `--opt-level=rele
 
 Measured on: AMD EPYC 7571 32-Core Processor, 20 CPUs, load average 31.1 19.4 16.3 when it started, 2026-10-04.
 
-### corp_text (2271016 octets)
+#### 2026-12-23: one DEFLATE core
+
+24 MB of source text (gzip -6), best of 12, same minutes, load about 75:
+
+| | before | now | C library |
+|---|---:|---:|---:|
+| `std.deflate.gzip_decompress` | 477 ms | 80 ms | zlib 110 ms |
+| `compress.gzip` (whole buffer) | 103 ms | 88 ms | zlib 120 ms |
+
+Instructions per decode: about 450 M (zlib 407 M). Brotli (about 950 M against 295 M)
+and xz were measured the same day and not changed.
+
+## corp_text (2271016 octets)
 
 | codec | compress: lib | reference | ratio lib | reference | decompress: lib | reference | right |
 |---|---:|---:|---:|---:|---:|---:|:--:|

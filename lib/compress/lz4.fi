@@ -206,13 +206,15 @@ fn lz4_block_decompress(src: u64, n: usize, max: usize, out: *mut rt.Buf) -> Com
 
 fn lz4_block_decompress_dict(src: u64, n: usize, max: usize, dict: u64, dictlen: usize,
     out: *mut rt.Buf) -> CompressError!usize {
-    let start: usize = (*out).len
-    if !common.buf_ensure(out, start + max + 32) {
-        return CompressError::OutOfMemory
+    unsafe {
+        let start: usize = (*out).len
+        if !common.buf_ensure(out, start + max + 32) {
+            return CompressError::OutOfMemory
+        }
+        let e: usize = try block_decode(src, n, (*out).ptr, start, start, start + max, false, dict, dictlen)
+        (*out).len = e
+        return e - start
     }
-    let e: usize = try block_decode(src, n, (*out).ptr, start, start, start + max, false, dict, dictlen)
-    (*out).len = e
-    return e - start
 }
 
 // ====================================================================
@@ -231,49 +233,26 @@ fn lz4_block_bound(n: usize) -> usize {
 #[inline]
 fn emit_seq(out: *mut rt.Buf, src: u64, nsrc: usize, anchor: usize, lit: usize, off: usize, mlen: usize,
     has_match: bool) {
-    let dst: u64 = (*out).ptr
-    var op: usize = (*out).len
-    var tok: u32 = 0
-    if lit >= 15 {
-        tok = 15 << 4
-    } else {
-        tok = (lit as u32) << 4
-    }
-    if has_match {
-        if mlen - 4 >= 15 {
-            tok = tok | 15
+    unsafe {
+        let dst: u64 = (*out).ptr
+        var op: usize = (*out).len
+        var tok: u32 = 0
+        if lit >= 15 {
+            tok = 15 << 4
         } else {
-            tok = tok | ((mlen - 4) as u32)
+            tok = (lit as u32) << 4
         }
-    }
-    rt.st8(dst, op, tok as u8)
-    op = op + 1
-    if lit >= 15 {
-        var r: usize = lit - 15
-        while r >= 255 {
-            rt.st8(dst, op, 255 as u8)
-            op = op + 1
-            r = r - 255
+        if has_match {
+            if mlen - 4 >= 15 {
+                tok = tok | 15
+            } else {
+                tok = tok | ((mlen - 4) as u32)
+            }
         }
-        rt.st8(dst, op, r as u8)
+        rt.st8(dst, op, tok as u8)
         op = op + 1
-    }
-    if anchor + lit + 8 <= nsrc {
-        var k: usize = 0
-        while k < lit {
-            common.st64le(dst, op + k, common.ld64le(src, anchor + k))
-            k = k + 8
-        }
-    } else {
-        rt.mem_copy(dst + op as u64, src + anchor as u64, lit)
-    }
-    op = op + lit
-    if has_match {
-        rt.st8(dst, op, (off & 255) as u8)
-        rt.st8(dst, op + 1, ((off >> 8) & 255) as u8)
-        op = op + 2
-        if mlen - 4 >= 15 {
-            var r: usize = mlen - 4 - 15
+        if lit >= 15 {
+            var r: usize = lit - 15
             while r >= 255 {
                 rt.st8(dst, op, 255 as u8)
                 op = op + 1
@@ -282,8 +261,33 @@ fn emit_seq(out: *mut rt.Buf, src: u64, nsrc: usize, anchor: usize, lit: usize, 
             rt.st8(dst, op, r as u8)
             op = op + 1
         }
+        if anchor + lit + 8 <= nsrc {
+            var k: usize = 0
+            while k < lit {
+                common.st64le(dst, op + k, common.ld64le(src, anchor + k))
+                k = k + 8
+            }
+        } else {
+            rt.mem_copy(dst + op as u64, src + anchor as u64, lit)
+        }
+        op = op + lit
+        if has_match {
+            rt.st8(dst, op, (off & 255) as u8)
+            rt.st8(dst, op + 1, ((off >> 8) & 255) as u8)
+            op = op + 2
+            if mlen - 4 >= 15 {
+                var r: usize = mlen - 4 - 15
+                while r >= 255 {
+                    rt.st8(dst, op, 255 as u8)
+                    op = op + 1
+                    r = r - 255
+                }
+                rt.st8(dst, op, r as u8)
+                op = op + 1
+            }
+        }
+        (*out).len = op
     }
-    (*out).len = op
 }
 
 fn hash4(v: u32, bits: u32) -> usize {
@@ -298,67 +302,69 @@ fn lz4_block_compress(src: u64, n: usize, out: *mut rt.Buf) -> usize {
 }
 
 fn block_compress_accel(src: u64, n: usize, out: *mut rt.Buf, accel: usize) -> usize {
-    let start: usize = (*out).len
-    common.buf_ensure(out, start + lz4_block_bound(n) + 32)
-    if n < MFLIMIT + 1 {
-        emit_seq(out, src, n, 0, n, 0, 0, false)
-        return (*out).len - start
-    }
-    var bits: u32 = 16
-    if n < 4096 {
-        bits = 10
-    } else if n < 65536 {
-        bits = 13
-    }
-    let tsize: usize = (1 as usize) << (bits as usize)
-    let tab: u64 = rt.heap_alloc(tsize * 4)
-    if tab == 0 {
-        emit_seq(out, src, n, 0, n, 0, 0, false) // no memory: store as literals
-        return (*out).len - start
-    }
-    let mflimit: usize = n - MFLIMIT
-    let matchlimit: usize = n - LASTLITERALS
-    var anchor: usize = 0
-    var ip: usize = 0
-    var searches: usize = accel << 6
-    while ip < mflimit {
-        let seq: u32 = common.ld32le(src, ip)
-        let h: usize = hash4(seq, bits)
-        let ref: usize = rt.ld32(tab, h) as usize
-        rt.st32(tab, h, ip as u32)
-        if ref < ip && ip - ref <= 65535 && common.ld32le(src, ref) == seq {
-            var r: usize = ref
-            var p: usize = ip
-            while p > anchor && r > 0 && rt.ld8(src, p - 1) == rt.ld8(src, r - 1) {
-                p = p - 1
-                r = r - 1
-            }
-            var mlen: usize = 4
-            while p + mlen + 8 <= matchlimit
-            && common.ld64le(src, p + mlen) == common.ld64le(src, r + mlen) {
-                mlen = mlen + 8
-            }
-            while p + mlen < matchlimit && rt.ld8(src, p + mlen) == rt.ld8(src, r + mlen) {
-                mlen = mlen + 1
-            }
-            emit_seq(out, src, n, anchor, p - anchor, p - r, mlen, true)
-            ip = p + mlen
-            anchor = ip
-            searches = accel << 6
-            if ip >= mflimit {
-                break
-            }
-            // keep the table warm with the position two octets back
-            let hb: usize = hash4(common.ld32le(src, ip - 2), bits)
-            rt.st32(tab, hb, (ip - 2) as u32)
-        } else {
-            ip = ip + (searches >> 6)
-            searches = searches + 1
+    unsafe {
+        let start: usize = (*out).len
+        common.buf_ensure(out, start + lz4_block_bound(n) + 32)
+        if n < MFLIMIT + 1 {
+            emit_seq(out, src, n, 0, n, 0, 0, false)
+            return (*out).len - start
         }
+        var bits: u32 = 16
+        if n < 4096 {
+            bits = 10
+        } else if n < 65536 {
+            bits = 13
+        }
+        let tsize: usize = (1 as usize) << (bits as usize)
+        let tab: u64 = rt.heap_alloc(tsize * 4)
+        if tab == 0 {
+            emit_seq(out, src, n, 0, n, 0, 0, false) // no memory: store as literals
+            return (*out).len - start
+        }
+        let mflimit: usize = n - MFLIMIT
+        let matchlimit: usize = n - LASTLITERALS
+        var anchor: usize = 0
+        var ip: usize = 0
+        var searches: usize = accel << 6
+        while ip < mflimit {
+            let seq: u32 = common.ld32le(src, ip)
+            let h: usize = hash4(seq, bits)
+            let ref: usize = rt.ld32(tab, h) as usize
+            rt.st32(tab, h, ip as u32)
+            if ref < ip && ip - ref <= 65535 && common.ld32le(src, ref) == seq {
+                var r: usize = ref
+                var p: usize = ip
+                while p > anchor && r > 0 && rt.ld8(src, p - 1) == rt.ld8(src, r - 1) {
+                    p = p - 1
+                    r = r - 1
+                }
+                var mlen: usize = 4
+                while p + mlen + 8 <= matchlimit
+                && common.ld64le(src, p + mlen) == common.ld64le(src, r + mlen) {
+                    mlen = mlen + 8
+                }
+                while p + mlen < matchlimit && rt.ld8(src, p + mlen) == rt.ld8(src, r + mlen) {
+                    mlen = mlen + 1
+                }
+                emit_seq(out, src, n, anchor, p - anchor, p - r, mlen, true)
+                ip = p + mlen
+                anchor = ip
+                searches = accel << 6
+                if ip >= mflimit {
+                    break
+                }
+                // keep the table warm with the position two octets back
+                let hb: usize = hash4(common.ld32le(src, ip - 2), bits)
+                rt.st32(tab, hb, (ip - 2) as u32)
+            } else {
+                ip = ip + (searches >> 6)
+                searches = searches + 1
+            }
+        }
+        rt.heap_free(tab, tsize * 4)
+        emit_seq(out, src, n, anchor, n - anchor, 0, 0, false)
+        return (*out).len - start
     }
-    rt.heap_free(tab, tsize * 4)
-    emit_seq(out, src, n, anchor, n - anchor, 0, 0, false)
-    return (*out).len - start
 }
 
 // ====================================================================
@@ -402,24 +408,30 @@ fn lz4_dec_open_fd(fd: i64) -> Lz4Dec {
 
 // The dictionary of frames that name one (the bytes stay the caller's).
 fn lz4_dec_set_dict(d: *mut Lz4Dec, dict: u64, dictlen: usize) {
-    (*d).dict = dict
-    (*d).dictlen = dictlen
+    unsafe {
+        (*d).dict = dict
+        (*d).dictlen = dictlen
+    }
 }
 
 fn lz4_dec_close(d: *mut Lz4Dec) {
-    common.src_free(&(*d).src)
-    rt.buf_free(&(*d).out)
+    unsafe {
+        common.src_free(&(*d).src)
+        rt.buf_free(&(*d).out)
+    }
 }
 
 fn rd32(d: *mut Lz4Dec) -> CompressError!u32 {
-    let p: u64 = common.src_take(&(*d).src, 4)
-    if p == 0 {
-        if common.src_failed(&(*d).src) {
-            return CompressError::Io
+    unsafe {
+        let p: u64 = common.src_take(&(*d).src, 4)
+        if p == 0 {
+            if common.src_failed(&(*d).src) {
+                return CompressError::Io
+            }
+            return CompressError::Truncated
         }
-        return CompressError::Truncated
+        return common.ld32le(p, 0)
     }
-    return common.ld32le(p, 0)
 }
 
 fn bmax_of(id: u32) -> usize {
@@ -437,252 +449,260 @@ fn bmax_of(id: u32) -> usize {
 
 // Reads the frame descriptor after the magic.
 fn read_descriptor(d: *mut Lz4Dec) -> CompressError!bool {
-    let hp: u64 = common.src_take(&(*d).src, 2)
-    if hp == 0 {
-        return CompressError::Truncated
-    }
-    var desc: [u8; 16] = [0; 16]
-    desc[0] = rt.ld8(hp, 0)
-    desc[1] = rt.ld8(hp, 1)
-    let flg: u32 = desc[0] as u32
-    let bd: u32 = desc[1] as u32
-    if (flg >> 6) != 1 {
-        return CompressError::Format
-    }
-    if (flg & 2) != 0 || (bd & 0x8F) != 0 {
-        return CompressError::Format
-    }
-    let bid: u32 = (bd >> 4) & 7
-    if bid < 4 {
-        return CompressError::Format
-    }
-    var len: usize = 2
-    if (flg & 8) != 0 {
-        let q: u64 = common.src_take(&(*d).src, 8)
-        if q == 0 {
+    unsafe {
+        let hp: u64 = common.src_take(&(*d).src, 2)
+        if hp == 0 {
             return CompressError::Truncated
         }
-        var i: usize = 0
-        while i < 8 {
-            desc[len + i] = rt.ld8(q, i)
-            i = i + 1
+        var desc: [u8; 16] = [0; 16]
+        desc[0] = rt.ld8(hp, 0)
+        desc[1] = rt.ld8(hp, 1)
+        let flg: u32 = desc[0] as u32
+        let bd: u32 = desc[1] as u32
+        if (flg >> 6) != 1 {
+            return CompressError::Format
         }
-        len = len + 8
-    }
-    var has_dict: bool = false
-    if (flg & 1) != 0 {
-        let q: u64 = common.src_take(&(*d).src, 4)
-        if q == 0 {
+        if (flg & 2) != 0 || (bd & 0x8F) != 0 {
+            return CompressError::Format
+        }
+        let bid: u32 = (bd >> 4) & 7
+        if bid < 4 {
+            return CompressError::Format
+        }
+        var len: usize = 2
+        if (flg & 8) != 0 {
+            let q: u64 = common.src_take(&(*d).src, 8)
+            if q == 0 {
+                return CompressError::Truncated
+            }
+            var i: usize = 0
+            while i < 8 {
+                desc[len + i] = rt.ld8(q, i)
+                i = i + 1
+            }
+            len = len + 8
+        }
+        var has_dict: bool = false
+        if (flg & 1) != 0 {
+            let q: u64 = common.src_take(&(*d).src, 4)
+            if q == 0 {
+                return CompressError::Truncated
+            }
+            var i: usize = 0
+            while i < 4 {
+                desc[len + i] = rt.ld8(q, i)
+                i = i + 1
+            }
+            len = len + 4
+            has_dict = true
+        }
+        let hc: i32 = common.src_byte(&(*d).src)
+        if hc < 0 {
             return CompressError::Truncated
         }
-        var i: usize = 0
-        while i < 4 {
-            desc[len + i] = rt.ld8(q, i)
-            i = i + 1
+        let want: u32 = (common.xxh32((&desc[0]) as u64, len, 0) >> 8) & 255
+        if (hc as u32) != want {
+            return CompressError::Checksum
         }
-        len = len + 4
-        has_dict = true
+        if has_dict && (*d).dict == 0 && (*d).dictlen == 0 {
+            return CompressError::Dictionary
+        }
+        (*d).linked = (flg & 32) == 0
+        (*d).bchk = (flg & 16) != 0
+        (*d).cchk = (flg & 4) != 0
+        (*d).bmax = bmax_of(bid)
+        (*d).hash = common.xxh32_new(0)
+        return true
     }
-    let hc: i32 = common.src_byte(&(*d).src)
-    if hc < 0 {
-        return CompressError::Truncated
-    }
-    let want: u32 = (common.xxh32((&desc[0]) as u64, len, 0) >> 8) & 255
-    if (hc as u32) != want {
-        return CompressError::Checksum
-    }
-    if has_dict && (*d).dict == 0 && (*d).dictlen == 0 {
-        return CompressError::Dictionary
-    }
-    (*d).linked = (flg & 32) == 0
-    (*d).bchk = (flg & 16) != 0
-    (*d).cchk = (flg & 4) != 0
-    (*d).bmax = bmax_of(bid)
-    (*d).hash = common.xxh32_new(0)
-    return true
 }
 
 // Reserves room and decodes one block `bp[0..bn)` appended to `out`.
 fn decode_into(d: *mut Lz4Dec, out: *mut rt.Buf, bp: u64, bn: usize, stored: bool,
     bmax: usize) -> CompressError!bool {
-    let start: usize = (*out).len
-    var room: usize = bmax
-    var limited: bool = false
-    if (*d).limit > 0 {
-        if (*d).produced >= (*d).limit {
-            // nothing more may be written; an empty block is still fine
-            if bn == 0 {
-                return true
+    unsafe {
+        let start: usize = (*out).len
+        var room: usize = bmax
+        var limited: bool = false
+        if (*d).limit > 0 {
+            if (*d).produced >= (*d).limit {
+                // nothing more may be written; an empty block is still fine
+                if bn == 0 {
+                    return true
+                }
+            }
+            let left: usize = (*d).limit - (*d).produced
+            if left < room {
+                room = left
+                limited = true
             }
         }
-        let left: usize = (*d).limit - (*d).produced
-        if left < room {
-            room = left
-            limited = true
-        }
-    }
-    if stored {
-        if bn > room {
-            if limited {
-                return CompressError::TooLarge
+        if stored {
+            if bn > room {
+                if limited {
+                    return CompressError::TooLarge
+                }
+                return CompressError::Data
             }
-            return CompressError::Data
-        }
-        if !common.buf_append_bytes(out, bp, bn) {
-            return CompressError::OutOfMemory
-        }
-    } else {
-        if !common.buf_ensure(out, start + room + 32) {
-            return CompressError::OutOfMemory
-        }
-        // history: the window for linked blocks, nothing for independent ones
-        var hist: usize = (*d).base
-        if (*d).linked {
-            if start > (*d).base + LZ4_WINDOW {
-                hist = start - LZ4_WINDOW
+            if !common.buf_append_bytes(out, bp, bn) {
+                return CompressError::OutOfMemory
             }
         } else {
-            hist = start
+            if !common.buf_ensure(out, start + room + 32) {
+                return CompressError::OutOfMemory
+            }
+            // history: the window for linked blocks, nothing for independent ones
+            var hist: usize = (*d).base
+            if (*d).linked {
+                if start > (*d).base + LZ4_WINDOW {
+                    hist = start - LZ4_WINDOW
+                }
+            } else {
+                hist = start
+            }
+            var dictp: u64 = (*d).dict
+            var dl: usize = (*d).dictlen
+            if dl > LZ4_WINDOW {
+                dictp = dictp + (dl - LZ4_WINDOW) as u64
+                dl = LZ4_WINDOW
+            }
+            let e: usize = try block_decode(bp, bn, (*out).ptr, start, hist, start + room, limited,
+                dictp, dl)
+            (*out).len = e
         }
-        var dictp: u64 = (*d).dict
-        var dl: usize = (*d).dictlen
-        if dl > LZ4_WINDOW {
-            dictp = dictp + (dl - LZ4_WINDOW) as u64
-            dl = LZ4_WINDOW
+        let got: usize = (*out).len - start
+        (*d).produced = (*d).produced + got
+        if (*d).cchk {
+            common.xxh32_update(&(*d).hash, (*out).ptr + start as u64, got)
         }
-        let e: usize = try block_decode(bp, bn, (*out).ptr, start, hist, start + room, limited,
-            dictp, dl)
-        (*out).len = e
+        return true
     }
-    let got: usize = (*out).len - start
-    (*d).produced = (*d).produced + got
-    if (*d).cchk {
-        common.xxh32_update(&(*d).hash, (*out).ptr + start as u64, got)
-    }
-    return true
 }
 
 // One step: returns true while there is more to decode, false at the end of
 // the input. Bytes are appended to `out`.
 fn lz4_step(d: *mut Lz4Dec, out: *mut rt.Buf) -> CompressError!bool {
-    if (*d).state == 9 {
-        return false
-    }
-    if (*d).state == 0 {
-        var magic: u32 = 0
-        if (*d).pending {
-            magic = (*d).pmagic
-            (*d).pending = false
-        } else {
-            if common.src_at_end(&(*d).src) {
+    unsafe {
+        if (*d).state == 9 {
+            return false
+        }
+        if (*d).state == 0 {
+            var magic: u32 = 0
+            if (*d).pending {
+                magic = (*d).pmagic
+                (*d).pending = false
+            } else {
+                if common.src_at_end(&(*d).src) {
+                    if common.src_failed(&(*d).src) {
+                        return CompressError::Io
+                    }
+                    if (*d).frames == 0 {
+                        return CompressError::Truncated
+                    }
+                    (*d).state = 9
+                    return false
+                }
+                magic = try rd32(d)
+            }
+            if magic == LZ4_MAGIC {
+                try read_descriptor(d)
+                (*d).state = 1
+                (*d).frames = (*d).frames + 1
+                return true
+            }
+            if magic >= LZ4_SKIP_LO && magic <= LZ4_SKIP_HI {
+                let sz: u32 = try rd32(d)
+                let k: usize = common.src_skip(&(*d).src, sz as usize)
+                if k < (sz as usize) {
+                    return CompressError::Truncated
+                }
+                (*d).frames = (*d).frames + 1
+                return true
+            }
+            if magic == LZ4_LEGACY {
+                (*d).state = 3
+                (*d).bmax = 8388608
+                (*d).cchk = false
+                (*d).bchk = false
+                (*d).linked = false
+                (*d).frames = (*d).frames + 1
+                return true
+            }
+            return CompressError::Format
+        }
+        if (*d).state == 1 {
+            let w: u32 = try rd32(d)
+            if w == 0 {
+                // end mark
+                if (*d).cchk {
+                    let want: u32 = try rd32(d)
+                    if common.xxh32_final(&(*d).hash) != want {
+                        return CompressError::Checksum
+                    }
+                }
+                (*d).state = 0
+                return true
+            }
+            let stored: bool = (w & 0x80000000) != 0
+            let bn: usize = (w & 0x7FFFFFFF) as usize
+            if bn > (*d).bmax {
+                return CompressError::Data
+            }
+            let bp: u64 = common.src_take(&(*d).src, bn)
+            if bp == 0 {
                 if common.src_failed(&(*d).src) {
                     return CompressError::Io
                 }
-                if (*d).frames == 0 {
-                    return CompressError::Truncated
-                }
-                (*d).state = 9
-                return false
-            }
-            magic = try rd32(d)
-        }
-        if magic == LZ4_MAGIC {
-            try read_descriptor(d)
-            (*d).state = 1
-            (*d).frames = (*d).frames + 1
-            return true
-        }
-        if magic >= LZ4_SKIP_LO && magic <= LZ4_SKIP_HI {
-            let sz: u32 = try rd32(d)
-            let k: usize = common.src_skip(&(*d).src, sz as usize)
-            if k < (sz as usize) {
                 return CompressError::Truncated
             }
-            (*d).frames = (*d).frames + 1
-            return true
-        }
-        if magic == LZ4_LEGACY {
-            (*d).state = 3
-            (*d).bmax = 8388608
-            (*d).cchk = false
-            (*d).bchk = false
-            (*d).linked = false
-            (*d).frames = (*d).frames + 1
-            return true
-        }
-        return CompressError::Format
-    }
-    if (*d).state == 1 {
-        let w: u32 = try rd32(d)
-        if w == 0 {
-            // end mark
-            if (*d).cchk {
+            if (*d).bchk {
+                // the block checksum follows the block; src_take may invalidate
+                // `bp` when it refills, so verify before reading it
+                let hv: u32 = common.xxh32(bp, bn, 0)
                 let want: u32 = try rd32(d)
-                if common.xxh32_final(&(*d).hash) != want {
+                if hv != want {
                     return CompressError::Checksum
                 }
             }
+            try decode_into(d, out, bp, bn, stored, (*d).bmax)
+            return true
+        }
+        // legacy frame: [u32 compressed size][block]... until the next magic
+        let w: u32 = try rd32_or_end(d)
+        if w == 0xFFFFFFFF {
+            (*d).state = 9
+            return false
+        }
+        if w == LZ4_MAGIC || w == LZ4_LEGACY || (w >= LZ4_SKIP_LO && w <= LZ4_SKIP_HI) {
+            (*d).pending = true
+            (*d).pmagic = w
             (*d).state = 0
             return true
         }
-        let stored: bool = (w & 0x80000000) != 0
-        let bn: usize = (w & 0x7FFFFFFF) as usize
-        if bn > (*d).bmax {
+        let bn: usize = w as usize
+        if bn > lz4_block_bound(8388608) {
             return CompressError::Data
         }
         let bp: u64 = common.src_take(&(*d).src, bn)
         if bp == 0 {
-            if common.src_failed(&(*d).src) {
-                return CompressError::Io
-            }
             return CompressError::Truncated
         }
-        if (*d).bchk {
-            // the block checksum follows the block; src_take may invalidate
-            // `bp` when it refills, so verify before reading it
-            let hv: u32 = common.xxh32(bp, bn, 0)
-            let want: u32 = try rd32(d)
-            if hv != want {
-                return CompressError::Checksum
-            }
-        }
-        try decode_into(d, out, bp, bn, stored, (*d).bmax)
+        try decode_into(d, out, bp, bn, false, 8388608)
         return true
     }
-    // legacy frame: [u32 compressed size][block]... until the next magic
-    let w: u32 = try rd32_or_end(d)
-    if w == 0xFFFFFFFF {
-        (*d).state = 9
-        return false
-    }
-    if w == LZ4_MAGIC || w == LZ4_LEGACY || (w >= LZ4_SKIP_LO && w <= LZ4_SKIP_HI) {
-        (*d).pending = true
-        (*d).pmagic = w
-        (*d).state = 0
-        return true
-    }
-    let bn: usize = w as usize
-    if bn > lz4_block_bound(8388608) {
-        return CompressError::Data
-    }
-    let bp: u64 = common.src_take(&(*d).src, bn)
-    if bp == 0 {
-        return CompressError::Truncated
-    }
-    try decode_into(d, out, bp, bn, false, 8388608)
-    return true
 }
 
 // The next u32, or the sentinel 0xFFFFFFFF at a clean end of the input (a
 // real block size is never that large).
 fn rd32_or_end(d: *mut Lz4Dec) -> CompressError!u32 {
-    if common.src_at_end(&(*d).src) {
-        if common.src_failed(&(*d).src) {
-            return CompressError::Io
+    unsafe {
+        if common.src_at_end(&(*d).src) {
+            if common.src_failed(&(*d).src) {
+                return CompressError::Io
+            }
+            return 0xFFFFFFFF
         }
-        return 0xFFFFFFFF
+        return try rd32(d)
     }
-    return try rd32(d)
 }
 
 // ---------------------------------------------------------- whole buffer
@@ -697,47 +717,51 @@ fn lz4_frame_decompress_limited(src: u64, n: usize, max: usize, out: *mut rt.Buf
 
 fn lz4_frame_decompress_dict(src: u64, n: usize, max: usize, dict: u64, dictlen: usize,
     out: *mut rt.Buf) -> CompressError!usize {
-    var d: Lz4Dec = lz4_dec_open_mem(src, n)
-    d.limit = max
-    d.base = (*out).len
-    d.dict = dict
-    d.dictlen = dictlen
-    let before: usize = (*out).len
-    while true {
-        let more: bool = try lz4_step(&d, out)
-        if !more {
-            break
+    unsafe {
+        var d: Lz4Dec = lz4_dec_open_mem(src, n)
+        d.limit = max
+        d.base = (*out).len
+        d.dict = dict
+        d.dictlen = dictlen
+        let before: usize = (*out).len
+        while true {
+            let more: bool = try lz4_step(&d, out)
+            if !more {
+                break
+            }
         }
+        return (*out).len - before
     }
-    return (*out).len - before
 }
 
 // ---------------------------------------------------------------- streaming
 
 // Up to `n` decoded octets into `dst`; 0 = end of the stream.
 fn lz4_dec_read(d: *mut Lz4Dec, dst: u64, n: usize) -> CompressError!usize {
-    while (*d).drained >= (*d).out.len && (*d).state != 9 {
-        let cut: usize = common.buf_compact(&(*d).out, (*d).drained, LZ4_WINDOW)
-        (*d).drained = (*d).drained - cut
-        if (*d).base > cut {
-            (*d).base = (*d).base - cut
-        } else {
-            (*d).base = 0
+    unsafe {
+        while (*d).drained >= (*d).out.len && (*d).state != 9 {
+            let cut: usize = common.buf_compact(&(*d).out, (*d).drained, LZ4_WINDOW)
+            (*d).drained = (*d).drained - cut
+            if (*d).base > cut {
+                (*d).base = (*d).base - cut
+            } else {
+                (*d).base = 0
+            }
+            let more: bool = try lz4_step(d, &(*d).out)
+            if !more {
+                break
+            }
         }
-        let more: bool = try lz4_step(d, &(*d).out)
-        if !more {
-            break
+        var k: usize = (*d).out.len - (*d).drained
+        if k > n {
+            k = n
         }
+        if k > 0 {
+            rt.mem_copy(dst, (*d).out.ptr + (*d).drained as u64, k)
+            (*d).drained = (*d).drained + k
+        }
+        return k
     }
-    var k: usize = (*d).out.len - (*d).drained
-    if k > n {
-        k = n
-    }
-    if k > 0 {
-        rt.mem_copy(dst, (*d).out.ptr + (*d).drained as u64, k)
-        (*d).drained = (*d).drained + k
-    }
-    return k
 }
 
 // ====================================================================
@@ -770,7 +794,9 @@ fn lz4_enc_new(block_id: u32, content_checksum: bool, block_checksum: bool, cont
 }
 
 fn lz4_enc_free(e: *mut Lz4Enc) {
-    rt.buf_free(&(*e).pending)
+    unsafe {
+        rt.buf_free(&(*e).pending)
+    }
 }
 
 fn put32(out: *mut rt.Buf, v: u32) {
@@ -781,98 +807,106 @@ fn put32(out: *mut rt.Buf, v: u32) {
 }
 
 fn enc_header(e: *mut Lz4Enc, out: *mut rt.Buf) {
-    var flg: u32 = 0x60 // version 01, independent blocks
-    if (*e).bchk {
-        flg = flg | 16
-    }
-    if (*e).csize != 0 {
-        flg = flg | 8
-    }
-    if (*e).cchk {
-        flg = flg | 4
-    }
-    var desc: [u8; 10] = [0; 10]
-    desc[0] = flg as u8
-    desc[1] = (((*e).bid) << 4) as u8
-    var len: usize = 2
-    if (*e).csize != 0 {
-        var i: usize = 0
-        while i < 8 {
-            desc[2 + i] = (((*e).csize >> ((i * 8) as u64)) & 255) as u8
-            i = i + 1
+    unsafe {
+        var flg: u32 = 0x60 // version 01, independent blocks
+        if (*e).bchk {
+            flg = flg | 16
         }
-        len = 10
+        if (*e).csize != 0 {
+            flg = flg | 8
+        }
+        if (*e).cchk {
+            flg = flg | 4
+        }
+        var desc: [u8; 10] = [0; 10]
+        desc[0] = flg as u8
+        desc[1] = (((*e).bid) << 4) as u8
+        var len: usize = 2
+        if (*e).csize != 0 {
+            var i: usize = 0
+            while i < 8 {
+                desc[2 + i] = (((*e).csize >> ((i * 8) as u64)) & 255) as u8
+                i = i + 1
+            }
+            len = 10
+        }
+        put32(out, LZ4_MAGIC)
+        common.buf_append_bytes(out, (&desc[0]) as u64, len)
+        rt.buf_push(out, ((common.xxh32((&desc[0]) as u64, len, 0) >> 8) & 255) as u8)
+        (*e).started = true
     }
-    put32(out, LZ4_MAGIC)
-    common.buf_append_bytes(out, (&desc[0]) as u64, len)
-    rt.buf_push(out, ((common.xxh32((&desc[0]) as u64, len, 0) >> 8) & 255) as u8)
-    (*e).started = true
 }
 
 fn enc_block(e: *mut Lz4Enc, p: u64, n: usize, out: *mut rt.Buf) {
-    let at: usize = (*out).len
-    put32(out, 0) // size, patched below
-    let k: usize = block_compress_accel(p, n, out, (*e).accel)
-    if k >= n {
-        // does not shrink: store it
-        (*out).len = at + 4
-        common.buf_append_bytes(out, p, n)
-        common.st32le((*out).ptr, at, (n as u32) | 0x80000000)
-        if (*e).bchk {
-            put32(out, common.xxh32(p, n, 0))
-        }
-    } else {
-        common.st32le((*out).ptr, at, k as u32)
-        if (*e).bchk {
-            put32(out, common.xxh32((*out).ptr + (at + 4) as u64, k, 0))
+    unsafe {
+        let at: usize = (*out).len
+        put32(out, 0) // size, patched below
+        let k: usize = block_compress_accel(p, n, out, (*e).accel)
+        if k >= n {
+            // does not shrink: store it
+            (*out).len = at + 4
+            common.buf_append_bytes(out, p, n)
+            common.st32le((*out).ptr, at, (n as u32) | 0x80000000)
+            if (*e).bchk {
+                put32(out, common.xxh32(p, n, 0))
+            }
+        } else {
+            common.st32le((*out).ptr, at, k as u32)
+            if (*e).bchk {
+                put32(out, common.xxh32((*out).ptr + (at + 4) as u64, k, 0))
+            }
         }
     }
 }
 
 // Appends `n` octets of input; completed blocks go to `out`.
 fn lz4_enc_write(e: *mut Lz4Enc, p: u64, n: usize, out: *mut rt.Buf) {
-    if !(*e).started {
-        enc_header(e, out)
-    }
-    if (*e).cchk {
-        common.xxh32_update(&(*e).hash, p, n)
-    }
-    let bs: usize = bmax_of((*e).bid)
-    var at: usize = 0
-    // top up a partial block first
-    if (*e).pending.len > 0 {
-        var k: usize = bs - (*e).pending.len
-        if k > n {
-            k = n
+    unsafe {
+        if !(*e).started {
+            enc_header(e, out)
         }
-        common.buf_append_bytes(&(*e).pending, p, k)
-        at = k
-        if (*e).pending.len == bs {
-            enc_block(e, (*e).pending.ptr, bs, out)
-            rt.buf_clear(&(*e).pending)
+        if (*e).cchk {
+            common.xxh32_update(&(*e).hash, p, n)
         }
-    }
-    while n - at >= bs {
-        enc_block(e, p + at as u64, bs, out)
-        at = at + bs
-    }
-    if at < n {
-        common.buf_append_bytes(&(*e).pending, p + at as u64, n - at)
+        let bs: usize = bmax_of((*e).bid)
+        var at: usize = 0
+        // top up a partial block first
+        if (*e).pending.len > 0 {
+            var k: usize = bs - (*e).pending.len
+            if k > n {
+                k = n
+            }
+            common.buf_append_bytes(&(*e).pending, p, k)
+            at = k
+            if (*e).pending.len == bs {
+                enc_block(e, (*e).pending.ptr, bs, out)
+                rt.buf_clear(&(*e).pending)
+            }
+        }
+        while n - at >= bs {
+            enc_block(e, p + at as u64, bs, out)
+            at = at + bs
+        }
+        if at < n {
+            common.buf_append_bytes(&(*e).pending, p + at as u64, n - at)
+        }
     }
 }
 
 // Flushes the last block, writes the end mark and the content checksum.
 fn lz4_enc_finish(e: *mut Lz4Enc, out: *mut rt.Buf) {
-    if !(*e).started {
-        enc_header(e, out)
-    }
-    if (*e).pending.len > 0 {
-        enc_block(e, (*e).pending.ptr, (*e).pending.len, out)
-        rt.buf_clear(&(*e).pending)
-    }
-    put32(out, 0)
-    if (*e).cchk {
-        put32(out, common.xxh32_final(&(*e).hash))
+    unsafe {
+        if !(*e).started {
+            enc_header(e, out)
+        }
+        if (*e).pending.len > 0 {
+            enc_block(e, (*e).pending.ptr, (*e).pending.len, out)
+            rt.buf_clear(&(*e).pending)
+        }
+        put32(out, 0)
+        if (*e).cchk {
+            put32(out, common.xxh32_final(&(*e).hash))
+        }
     }
 }
 
@@ -883,16 +917,18 @@ fn lz4_frame_compress(src: u64, n: usize, out: *mut rt.Buf) -> CompressError!usi
 // `block_id` 4..7, checksums, and whether the frame announces its content size.
 fn lz4_frame_compress_opts(src: u64, n: usize, block_id: u32, content_checksum: bool,
     block_checksum: bool, announce_size: bool, out: *mut rt.Buf) -> CompressError!usize {
-    var cs: u64 = 0
-    if announce_size {
-        cs = n as u64
+    unsafe {
+        var cs: u64 = 0
+        if announce_size {
+            cs = n as u64
+        }
+        let before: usize = (*out).len
+        var e: Lz4Enc = lz4_enc_new(block_id, content_checksum, block_checksum, cs)
+        lz4_enc_write(&e, src, n, out)
+        lz4_enc_finish(&e, out)
+        lz4_enc_free(&e)
+        return (*out).len - before
     }
-    let before: usize = (*out).len
-    var e: Lz4Enc = lz4_enc_new(block_id, content_checksum, block_checksum, cs)
-    lz4_enc_write(&e, src, n, out)
-    lz4_enc_finish(&e, out)
-    lz4_enc_free(&e)
-    return (*out).len - before
 }
 
 // A decoder over a source the caller has set up (used by compress.auto).
@@ -907,9 +943,11 @@ struct Lz4DecPair {
 
 // The size of a decoder in octets (the step between two of them in a pair).
 fn lz4_dec_size() -> usize {
-    var p: Lz4DecPair = Lz4DecPair { a: dec_new(common.src_mem(0, 0)), b: dec_new(common.src_mem(0, 0)) }
-    let sz: usize = ((&p.b) as usize) - ((&p.a) as usize)
-    lz4_dec_close(&p.a)
-    lz4_dec_close(&p.b)
-    return sz
+    unsafe {
+        var p: Lz4DecPair = Lz4DecPair { a: dec_new(common.src_mem(0, 0)), b: dec_new(common.src_mem(0, 0)) }
+        let sz: usize = ((&p.b) as usize) - ((&p.a) as usize)
+        lz4_dec_close(&p.a)
+        lz4_dec_close(&p.b)
+        return sz
+    }
 }
