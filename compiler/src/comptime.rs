@@ -59,6 +59,9 @@ struct Slot {
 
 type Env = Vec<HashMap<String, Slot>>;
 
+#[path = "comptime_match.rs"]
+mod matching;
+
 /// Result of one executed statement.
 enum Flow {
     /// carry on with the next statement
@@ -229,6 +232,11 @@ impl<'a> Execution<'a> {
                 Ok(Flow::Next)
             }
             Stmt::Expr(e) => {
+                if let ExprKind::Call(name, _, _) = &e.kind {
+                    if let Some(info) = matching::match_of(name) {
+                        return Ok(self.run_match(&info, env, depth)?.0);
+                    }
+                }
                 self.expr(e, env, depth)?;
                 Ok(Flow::Next)
             }
@@ -434,6 +442,9 @@ point is not yet possible at compile time",
                 Ok(crate::sema::comptime_wrap(v, &target))
             }
             ExprKind::Call(name, args, _) => {
+                if let Some(info) = matching::match_of(name) {
+                    return to_int(self.match_value(&info, env, depth)?, e.span);
+                }
                 // EMIT: the only side effects that a `comptime` may have —
                 // they write into the source text buffer (SPEC §6.4).
                 if name == "emit_raw" {
@@ -486,6 +497,11 @@ point is not yet possible at compile time",
     }
 
     fn value(&mut self, e: &Expr, env: &mut Env, depth: u32) -> Result<Value, Error> {
+        if let ExprKind::Call(name, _, _) = &e.kind {
+            if let Some(info) = matching::match_of(name) {
+                return self.match_value(&info, env, depth);
+            }
+        }
         match &e.kind {
             ExprKind::ArrayLit(items) => {
                 let mut out = Vec::with_capacity(items.len());

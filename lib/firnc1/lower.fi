@@ -4269,6 +4269,118 @@ fn ctor_write(l: *mut Lower, e: u32, addr: u32) {
     }
 }
 
+// `A | B`: the union of the alternatives' keys; an alternative without a key
+// sends the whole arm down the test chain.
+fn plan_or(l: *mut Lower, pat: u32, sj_ei: u32,
+    pl_has: *mut Vec[u32], pl_test: *mut Vec[u32],
+    pl_off: *mut Vec[u32], pl_len: *mut Vec[u32], pk: *mut Vec[i64]) {
+    let m: *mut pattern.Pat = mul(l)
+    var has: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&has)
+    var test: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&test)
+    var off: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&off)
+    var len: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&len)
+    var keys: Vec[i64] = vec_new[i64]()
+    defer vec_free[i64](&keys)
+    var alts: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&alts)
+    pattern.pat_alternatives(m, pat, &alts)
+    var keyed: bool = true
+    var tested: u32 = 0
+    var i: usize = 0
+    while i < vec_len[u32](&alts) {
+        plan_arm(l, vec_at[u32](&alts, i), sj_ei, &has, &test, &off, &len, &keys)
+        keyed = keyed && vec_at[u32](&has, i) == 1
+        tested = tested | vec_at[u32](&test, i)
+        i = i + 1
+    }
+    let start: usize = vec_len[i64](pk)
+    vec_push[u32](pl_off, start as u32)
+    if pattern.pat_irrefutable(m, pat) {
+        vec_push[u32](pl_has, 0)
+        vec_push[u32](pl_test, 0)
+        vec_push[u32](pl_len, 0)
+        return
+    }
+    if !keyed {
+        vec_push[u32](pl_has, 0)
+        vec_push[u32](pl_test, 1)
+        vec_push[u32](pl_len, 0)
+        return
+    }
+    push_unique(pk, start, &keys)
+    vec_push[u32](pl_has, 1)
+    vec_push[u32](pl_test, tested)
+    vec_push[u32](pl_len, (vec_len[i64](pk) - start) as u32)
+}
+
+fn push_unique(out: *mut Vec[i64], start: usize, keys: *mut Vec[i64]) {
+    var i: usize = 0
+    while i < vec_len[i64](keys) {
+        let key: i64 = vec_at[i64](keys, i)
+        var seen: bool = false
+        var j: usize = start
+        while j < vec_len[i64](out) {
+            seen = seen || vec_at[i64](out, j) == key
+            j = j + 1
+        }
+        if !seen {
+            vec_push[i64](out, key)
+        }
+        i = i + 1
+    }
+}
+
+// The key of one alternative: the dispatch only knows that ONE of them may
+// match. Ranges are compared by `pattern_tests`.
+fn key_test(l: *mut Lower, pat: u32, sj_ei: u32, sw_key: u32, kft: u32, fail: u32) {
+    let m: *mut pattern.Pat = mul(l)
+    let a: u32 = pattern.pat_mu_kind(m, pat)
+    var want: u64 = 0
+    if a == pattern.MU_INT {
+        want = pattern.pat_mu_lo(m, pat) as u64
+    } else if a == pattern.MU_BOOL {
+        want = pattern.pat_mu_a(m, pat) as u64
+    } else if a == pattern.MU_VARIANT {
+        let vi: u32 = pattern.pat_variant_find(m, sj_ei, pattern.pat_mu_b(m, pat))
+        if vi == NONE {
+            (*l).err = (*l).err + 1
+            return
+        }
+        want = pattern.pat_v_tag(m, vi) as u64
+    } else {
+        return
+    }
+    let k: u32 = constant(l, kft, want)
+    let c: u32 = push(l, fir.O_CMP, fir.T_BOOL, sw_key, k, 0, kft as u64, 0, 0)
+    let nb: u32 = new_block(l)
+    term(l, fir.TERM_BRCOND, c, nb, fail)
+    (*l).cur = nb
+}
+
+// Each alternative is tested in full; the first that holds wins.
+fn or_tests(l: *mut Lower, base: u32, pat: u32, sj_ei: u32,
+    sw_key: u32, kft: u32, fail: u32) {
+    var alts: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&alts)
+    pattern.pat_alternatives(mul(l), pat, &alts)
+    let ok: u32 = new_block(l)
+    var i: usize = 0
+    while i < vec_len[u32](&alts) {
+        let next: u32 = new_block(l)
+        key_test(l, vec_at[u32](&alts, i), sj_ei, sw_key, kft, next)
+        pattern_tests(l, base, vec_at[u32](&alts, i), sj_ei, sw_key, kft, next)
+        term(l, fir.TERM_BR, ok, 0, 0)
+        (*l).cur = next
+        i = i + 1
+    }
+    term(l, fir.TERM_BR, fail, 0, 0)
+    (*l).cur = ok
+}
+
 // What an arm contributes to a key (ArmPlan in lower_match.rs):
 // pl_has = 0 means "a candidate for EVERY key", pl_test = 1 means
 // "more comparisons are needed after the key". The keys of an arm
@@ -4278,6 +4390,10 @@ fn plan_arm(l: *mut Lower, pat: u32, sj_ei: u32,
     pl_off: *mut Vec[u32], pl_len: *mut Vec[u32], pk: *mut Vec[i64]) {
     let m: *mut pattern.Pat = mul(l)
     let a: u32 = pattern.pat_mu_kind(m, pat)
+    if a == pattern.MU_OR {
+        plan_or(l, pat, sj_ei, pl_has, pl_test, pl_off, pl_len, pk)
+        return
+    }
     vec_push[u32](pl_off, vec_len[i64](pk) as u32)
     if a == pattern.MU_WILD || a == pattern.MU_BIND {
         vec_push[u32](pl_has, 0)
@@ -4470,6 +4586,10 @@ fn pattern_tests(l: *mut Lower, base: u32, pat: u32, sj_ei: u32,
         return
     }
     if a == pattern.MU_BOOL {
+        return
+    }
+    if a == pattern.MU_OR {
+        or_tests(l, base, pat, sj_ei, sw_key, kft, fail)
         return
     }
     if a == pattern.MU_RANGE {
