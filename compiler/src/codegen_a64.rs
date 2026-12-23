@@ -2746,8 +2746,9 @@ fn emit_store(e: &mut Emitter, fr: &Frame, ty: FTy, addr: Val, val: Val) {
             return;
         }
     }
-    let mem = mem_operand(e, fr, addr, ty);
+    // The value first: loading it from a far slot needs x12, which may also hold the address.
     let rv = src_or_zero(e, fr, val, A);
+    let mem = mem_operand(e, fr, addr, ty);
     let bits = ty.bits().max(8);
     match bits {
         8 => e.line(&format!("strb {}, {}", w(rv), mem)),
