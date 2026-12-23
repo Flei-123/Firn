@@ -97,9 +97,11 @@ static mut G_MS: i32 = 0 // length of the audio in ms
 
 #[no_gc]
 fn now_ms() -> i64 {
-    var ts: [i64; 2] = [0; 2]
-    let r: i64 = syscall(228, 1, (&ts[0]) as i64, 0, 0, 0, 0)
-    return ts[0] * 1000 + ts[1] / 1000000
+    unsafe {
+        var ts: [i64; 2] = [0; 2]
+        let r: i64 = syscall(228, 1, (&ts[0]) as i64, 0, 0, 0, 0)
+        return ts[0] * 1000 + ts[1] / 1000000
+    }
 }
 
 #[no_gc]
@@ -114,67 +116,69 @@ fn stream_close() {
 // Stops what plays and opens a stream for the WAV at p[0, n). Returns PP_OK (state PP_PLAYING) or the reason.
 #[no_gc]
 fn pcmplay_start(p: u64, n: usize) -> i32 {
-    pcmplay_stop()
-    if p == 0 || n < pcmwav.WAV_HEADER_SIZE { return PP_ARGS }
-    var info: pcmwav.WavInfo = pcmwav.WavInfo { rate: 0 as u32, channels: 0 as u32, bits: 0 as u32, data_at: 0, data_len: 0 }
-    if !pcmwav.wav_parse(p, n, &info) { return PP_ARGS }
-    if info.bits != 16 as u32 || info.channels < 1 as u32 || info.channels > 2 as u32 { return PP_FORMAT }
-    if info.rate < 8000 as u32 || info.rate > 192000 as u32 { return PP_FORMAT }
-    G_FSIZE = (info.channels as usize) * 2
-    let frames: i64 = (info.data_len / G_FSIZE) as i64
-    if frames <= 0 { return PP_ARGS }
-    G_AA = 0
-    var bp: [u64; 1] = [0]
-    let r0: i32 = AAudio_createStreamBuilder((&bp[0]) as u64)
-    if r0 != 0 || bp[0] == 0 {
-        G_AA = r0
-        return PP_OPEN
+    unsafe {
+        pcmplay_stop()
+        if p == 0 || n < pcmwav.WAV_HEADER_SIZE { return PP_ARGS }
+        var info: pcmwav.WavInfo = pcmwav.WavInfo { rate: 0 as u32, channels: 0 as u32, bits: 0 as u32, data_at: 0, data_len: 0 }
+        if !pcmwav.wav_parse(p, n, &info) { return PP_ARGS }
+        if info.bits != 16 as u32 || info.channels < 1 as u32 || info.channels > 2 as u32 { return PP_FORMAT }
+        if info.rate < 8000 as u32 || info.rate > 192000 as u32 { return PP_FORMAT }
+        G_FSIZE = (info.channels as usize) * 2
+        let frames: i64 = (info.data_len / G_FSIZE) as i64
+        if frames <= 0 { return PP_ARGS }
+        G_AA = 0
+        var bp: [u64; 1] = [0]
+        let r0: i32 = AAudio_createStreamBuilder((&bp[0]) as u64)
+        if r0 != 0 || bp[0] == 0 {
+            G_AA = r0
+            return PP_OPEN
+        }
+        let b: u64 = bp[0]
+        AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT)
+        AAudioStreamBuilder_setSampleRate(b, info.rate as i32)
+        AAudioStreamBuilder_setChannelCount(b, info.channels as i32)
+        AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16)
+        AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_SHARED)
+        // the program feeds the device from a 100 ms timer, not from a data callback: ask for a buffer of about one second of audio
+        // (power saving mode = big buffers, latency does not matter for speech) so that the device never runs dry between two polls
+        AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_POWER_SAVING)
+        AAudioStreamBuilder_setBufferCapacityInFrames(b, info.rate as i32)
+        var sp: [u64; 1] = [0]
+        let r1: i32 = AAudioStreamBuilder_openStream(b, (&sp[0]) as u64)
+        let rd: i32 = AAudioStreamBuilder_delete(b)
+        if r1 != 0 || sp[0] == 0 {
+            G_AA = r1
+            return PP_OPEN
+        }
+        let s: u64 = sp[0]
+        if AAudioStream_getFormat(s) != AAUDIO_FORMAT_PCM_I16 || AAudioStream_getChannelCount(s) != (info.channels as i32)
+        || AAudioStream_getSampleRate(s) != (info.rate as i32) {
+            let rc: i32 = AAudioStream_close(s)
+            return PP_FORMAT
+        }
+        let cap: i32 = AAudioStream_getBufferCapacityInFrames(s)
+        if cap > 0 {
+            let sz: i32 = AAudioStream_setBufferSizeInFrames(s, cap)
+        }
+        G_STREAM = s
+        G_PCM = p + info.data_at as u64
+        G_FRAMES = frames
+        G_SENT = 0
+        G_RATE = info.rate as i32
+        G_MS = ((frames * 1000) / (info.rate as i64)) as i32
+        G_T_END = 0
+        G_STATE = PP_PLAYING
+        // the first buffer goes in BEFORE the start: the sound begins without a gap
+        let first: i32 = write_some()
+        let r2: i32 = AAudioStream_requestStart(s)
+        if r2 != 0 {
+            G_AA = r2
+            stream_close()
+            G_STATE = PP_IDLE
+            return PP_START
+        }
+        return PP_OK
     }
-    let b: u64 = bp[0]
-    AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT)
-    AAudioStreamBuilder_setSampleRate(b, info.rate as i32)
-    AAudioStreamBuilder_setChannelCount(b, info.channels as i32)
-    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16)
-    AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_SHARED)
-    // the program feeds the device from a 100 ms timer, not from a data callback: ask for a buffer of about one second of audio
-    // (power saving mode = big buffers, latency does not matter for speech) so that the device never runs dry between two polls
-    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_POWER_SAVING)
-    AAudioStreamBuilder_setBufferCapacityInFrames(b, info.rate as i32)
-    var sp: [u64; 1] = [0]
-    let r1: i32 = AAudioStreamBuilder_openStream(b, (&sp[0]) as u64)
-    let rd: i32 = AAudioStreamBuilder_delete(b)
-    if r1 != 0 || sp[0] == 0 {
-        G_AA = r1
-        return PP_OPEN
-    }
-    let s: u64 = sp[0]
-    if AAudioStream_getFormat(s) != AAUDIO_FORMAT_PCM_I16 || AAudioStream_getChannelCount(s) != (info.channels as i32)
-    || AAudioStream_getSampleRate(s) != (info.rate as i32) {
-        let rc: i32 = AAudioStream_close(s)
-        return PP_FORMAT
-    }
-    let cap: i32 = AAudioStream_getBufferCapacityInFrames(s)
-    if cap > 0 {
-        let sz: i32 = AAudioStream_setBufferSizeInFrames(s, cap)
-    }
-    G_STREAM = s
-    G_PCM = p + info.data_at as u64
-    G_FRAMES = frames
-    G_SENT = 0
-    G_RATE = info.rate as i32
-    G_MS = ((frames * 1000) / (info.rate as i64)) as i32
-    G_T_END = 0
-    G_STATE = PP_PLAYING
-    // the first buffer goes in BEFORE the start: the sound begins without a gap
-    let first: i32 = write_some()
-    let r2: i32 = AAudioStream_requestStart(s)
-    if r2 != 0 {
-        G_AA = r2
-        stream_close()
-        G_STATE = PP_IDLE
-        return PP_START
-    }
-    return PP_OK
 }
 
 // hands as much as AAudio takes right now to the device (timeout 0: never blocks). Returns frames written, -1 on error.
