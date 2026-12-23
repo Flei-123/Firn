@@ -191,7 +191,7 @@ pub const PASSES: &[PassInfo] = &[
     PassInfo {
         name: "divrem",
         scope: Scope::Func,
-        debug_preserving: false,
+        debug_preserving: true,
         what: "a % c next to a / c (same a, constant c) becomes a - (a / c) * c so cse shares the division",
     },
     PassInfo {
@@ -227,7 +227,7 @@ pub const PASSES: &[PassInfo] = &[
     PassInfo {
         name: "truncmask",
         scope: Scope::Func,
-        debug_preserving: false,
+        debug_preserving: true,
         what: "a truncating cast of (x & M) where M keeps every bit of the narrow type reads x directly (native targets, once, after rotl; env FIRN_NO_TRUNCMASK)",
     },
     PassInfo {
@@ -239,13 +239,13 @@ pub const PASSES: &[PassInfo] = &[
     PassInfo {
         name: "bitsel",
         scope: Scope::Func,
-        debug_preserving: false,
+        debug_preserving: true,
         what: "GAPS: (e&f)^(~e&g) becomes g^(e&(f^g)), (a&b)^(a&c)^(b&c) becomes (a&(b^c))^(b&c) (native targets, once, after rotate)",
     },
     PassInfo {
         name: "bswapload",
         scope: Scope::Func,
-        debug_preserving: false,
+        debug_preserving: true,
         what: "GAPS: four adjacent byte loads or-ed together become one 32-bit load (+ bswap when big-endian) (native targets, once, after bitsel)",
     },
     PassInfo {
@@ -269,7 +269,7 @@ pub const PASSES: &[PassInfo] = &[
     PassInfo {
         name: "loopver",
         scope: Scope::Func,
-        debug_preserving: false,
+        debug_preserving: true,
         what: "versions a loop on the size of its addresses and bounds: one test in front, a copy without overflow checks behind it (FIRN_NO_LOOPVER=1 switches it off)",
     },
     PassInfo {
@@ -305,7 +305,7 @@ pub const PASSES: &[PassInfo] = &[
     PassInfo {
         name: "addrcopy",
         scope: Scope::Func,
-        debug_preserving: false,
+        debug_preserving: true,
         what: "a scaled address shared by accesses in several blocks is computed in the operand of each of them (FIRN_NO_ADDRCOPY=1 switches it off); late pass on x86-64",
     },
     PassInfo {

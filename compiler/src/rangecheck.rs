@@ -342,6 +342,18 @@ impl<'a> Ana<'a> {
                     _ => None,
                 }
             };
+            // The source of a conversion that is the identity on every value in `r` obeys `r` too.
+            let converted = |x: Val, r: Range| -> Option<(Val, FTy)> {
+                let (b, i) = site.get(&x)?;
+                let cast = &f.blocks[*b].insts[*i];
+                match &cast.op {
+                    Op::CheckedCast { src, from, .. } => Some((*src, *from)),
+                    Op::Cast { src, from: FTy::I64 } if cast.ty == FTy::U64 && r.0 >= 0 && r.1 <= i64::MAX as i128 => {
+                        Some((*src, FTy::I64))
+                    }
+                    _ => None,
+                }
+            };
             let mut note = |v: Val, read_as: FTy, bi: usize, r: Range| {
                 if let Some(r) = reinterpret(r, read_as, f.val_ty(v)) {
                     chk.entry(v).or_default().push((bi, r));
@@ -368,11 +380,15 @@ impl<'a> Ana<'a> {
                             let lim = tr.1 / c;
                             let r: Range = if tr.0 == 0 { (0, lim) } else { (-lim, lim) };
                             note(x, i.ty, bi, r);
-                            // a checked conversion is the identity on a value that fits: the source obeys the bound too
-                            if let Some((sb, si)) = site.get(&x) {
-                                if let Op::CheckedCast { src, from, .. } = &f.blocks[*sb].insts[*si].op {
-                                    note(*src, *from, bi, r);
-                                }
+                            if let Some((src, from)) = converted(x, r) {
+                                note(src, from, bi, r);
+                            }
+                        }
+                        Op::CheckedIdx { idx, len, .. } if *len > 0 && !f.is_secret(*idx) => {
+                            let r = (0, *len as i128 - 1);
+                            note(*idx, FTy::U64, bi, r);
+                            if let Some((src, from)) = converted(*idx, r) {
+                                note(src, from, bi, r);
                             }
                         }
                         _ => {}
@@ -1810,6 +1826,25 @@ mod tests {
         assert!(matches!(f.blocks[0].insts[2].op, Op::CheckedIdx { .. }));
         let mut g = idx_func(16, 17, true);
         assert_eq!(remove_provable_arith_checks(&mut g), 0);
+    }
+
+    /// `a[i as u64]` in one block, `i + 1` in the next.
+    fn step_behind_an_index(len: u64) -> Func {
+        let mut f = Func::new("t", vec![FTy::I64], FTy::I64);
+        let next = f.add_block();
+        let i = f.push(0, FTy::U64, Op::Cast { src: 0, from: FTy::I64 });
+        f.push(0, FTy::U64, Op::CheckedIdx { idx: i, len, msg: "a".into() });
+        f.set_term(0, Term::Br(next));
+        let one = f.push(next, FTy::I64, Op::Const(1));
+        let sum = f.push(next, FTy::I64, Op::CheckedBin { op: BinOp::Add, a: 0, b: one, msg: "o".into() });
+        f.set_term(next, Term::Ret(Some(sum)));
+        f
+    }
+
+    #[test]
+    fn a_passed_index_check_bounds_the_counter_behind_the_conversion() {
+        assert_eq!(remove_provable_arith_checks(&mut step_behind_an_index(100)), 1);
+        assert_eq!(remove_provable_arith_checks(&mut step_behind_an_index(u64::MAX)), 0);
     }
 
     #[test]
