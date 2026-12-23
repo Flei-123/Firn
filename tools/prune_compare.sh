@@ -85,6 +85,8 @@ for f in "${FILES[@]}"; do
     [ "$(wc -l < "$TMPD/common")" -ne "$(wc -l < "$TMPD/all0")" ] || [ "$(wc -l < "$TMPD/common")" -ne "$(wc -l < "$TMPD/all1")" ] && basediff=$((basediff+1))
     comm -12 "$TMPD/kept0" "$TMPD/common" > "$TMPD/k0c"
     comm -12 "$TMPD/kept1" "$TMPD/common" > "$TMPD/k1c"
+    # stage 0 also retires a collector nothing touches (prune.rs), stage 1 does not
+    grep -qx gc_init "$TMPD/k0c" || sed -i -E '/^(__)?gc_/d' "$TMPD/k1c"
     all_total=$((all_total + $(wc -l < "$TMPD/common")))
     dropped_total=$((dropped_total + $(wc -l < "$TMPD/common") - $(wc -l < "$TMPD/k1c")))
     if [ "$rc3" -eq "$rc2" ] && norm_asm "$TMPD/b1.s" > "$TMPD/b1.n" && norm_asm "$TMPD/l1.s" > "$TMPD/l1.n" && cmp -s "$TMPD/b1.n" "$TMPD/l1.n"; then
