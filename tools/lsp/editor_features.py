@@ -117,7 +117,7 @@ DEPENDENCY_FILES = {
     "geo/src/geo.fi": "fn double(x: i64) -> i64 {\n    return x * 2\n}\n",
     "app/firn.package": ("package  app\nversion  0.1.0\nstart    src/main.fi\nsource   src\n"
                          "needs    geo ../geo 0.1.0\n"),
-    "app/src/main.fi": 'import geo\n\nfn main() {\n    println(f"{geo.double(21)}")\n}\n',
+    "app/src/main.fi": 'import geo\n\nfn main() {\n    let twice = geo.double(21)\n    println(f"{twice}")\n}\n',
 }
 
 
