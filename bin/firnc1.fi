@@ -21,6 +21,7 @@ import vec
 import intern
 import lexer
 import lexhold
+import importerr
 import ast
 import mono
 import pattern
@@ -587,35 +588,52 @@ fn ml_name_dup(ml: *mut ModuleList, cwd: *mut rt.Buf, new: u64, nn: usize) -> i6
 // Without a manifest the world is empty, 3 and 4 drop out, and the order
 // of round 39 remains.
 //
-// Returns: 0 = fine * 2 = module not found * 9 = package error, with the
+// Returns: 0 = fine * 1 = a module could not be read (reported) * 9 = package error, with the
 // finished message in `package.world_error(w)`.
-fn missing_module(l: *mut lexer.Lexer, s: *mut SearchSpace, path: *mut rt.Buf, at: usize) {
-    var a1: [u8; 13] = "cannot read '"
-    var a2: [u8; 41] = "': No such file or directory (os error 2)"
-    var b1: [u8; 61] = "the search runs relative to the importing file, relative to '"
-    var b2: [u8; 120] = "', in the sources of the project, in its dependencies, then in $FIRNLIB and in <directory of the compiler binary>/../lib"
-    var dot: [u8; 1] = "."
+// A module the loader cannot use, reported at the `import` token `at`.
+fn unreadable_module(l: *mut lexer.Lexer, s: *mut SearchSpace, path: *mut rt.Buf, at: usize, why: str) {
     var msg: rt.Buf = rt.buf_new()
     var note: rt.Buf = rt.buf_new()
-    rt.buf_push_bytes(&msg, (&a1[0]) as u64, 13)
-    rt.buf_push_bytes(&msg, rt.buf_ptr(path), rt.buf_len(path) - 1)
-    rt.buf_push_bytes(&msg, (&a2[0]) as u64, 41)
-    rt.buf_push_bytes(&note, (&b1[0]) as u64, 61)
-    var dn: usize = rt.buf_len(&(*s).dir)
-    if dn > 1 && *((rt.buf_ptr(&(*s).dir) + dn as u64 - 1) as *mut u8) == 47 as u8 {
-        dn = dn - 1
-    }
-    if dn == 0 {
-        rt.buf_push_bytes(&note, (&dot[0]) as u64, 1)
-    } else {
-        rt.buf_push_bytes(&note, rt.buf_ptr(&(*s).dir), dn)
-    }
-    rt.buf_push_bytes(&note, (&b2[0]) as u64, 120)
+    importerr.unreadable_text(path, &(*s).dir, why, &msg, &note)
     diag.diag_error_note(lexer.lex_diags(l), lexer.lex_file_index(l), lexer.lex_line(l, at), lexer.lex_col(l, at),
         lexer.lex_length(l, at), rt.buf_ptr(&msg), rt.buf_len(&msg), rt.buf_ptr(&note), rt.buf_len(&note))
     rt.buf_free(&msg)
     rt.buf_free(&note)
     render_lex(l)
+}
+
+// The source file of the command line is not UTF-8: there is no `import` to
+// point at.
+fn unreadable_root(name: u64, name_n: usize) -> i32 {
+    var path: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&path)
+    rt.buf_push_bytes(&path, name, name_n)
+    rt.buf_push(&path, 0 as u8)
+    var dir: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&dir)
+    dirname(&dir, name, name_n)
+    var msg: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&msg)
+    var note: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&note)
+    importerr.unreadable_text(&path, &dir, NOT_UTF8, &msg, &note)
+    var dg: diag.Diags = diag.diag_new()
+    defer diag.diag_free(&dg)
+    let file: u32 = diag.diag_file(&dg, name, name_n, 0, 0)
+    diag.diag_error_note(&dg, file, 0, 0, 0, rt.buf_ptr(&msg), rt.buf_len(&msg),
+        rt.buf_ptr(&note), rt.buf_len(&note))
+    var out: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&out)
+    diag.diag_render(&dg, &out)
+    rt.write_everything(2, rt.buf_ptr(&out), rt.buf_len(&out))
+    return 1
+}
+
+fn module_is_utf8(path: u64) -> bool {
+    var text: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&text)
+    // A file that cannot be read at all is reported where it is loaded.
+    return !rt.read_file(path, &text) || importerr.utf8_valid(rt.buf_ptr(&text), rt.buf_len(&text))
 }
 
 fn imports_collect(l: *mut lexer.Lexer, s: *mut SearchSpace, w: *mut package.World,
@@ -767,8 +785,8 @@ fn imports_collect(l: *mut lexer.Lexer, s: *mut SearchSpace, w: *mut package.Wor
         }
         if !found {
             module_path(&path, &(*s).dir, l, i + 1, j)
-            missing_module(l, s, &path, i)
-            return 2
+            unreadable_module(l, s, &path, i, NO_SUCH_FILE)
+            return 1
         }
         // ROUND 93: from here on the module is known under the spelling
         // that does not name this machine (`package.build_path`). It has to
@@ -827,6 +845,10 @@ fn imports_collect(l: *mut lexer.Lexer, s: *mut SearchSpace, w: *mut package.Wor
                         rt.buf_ptr(&old), rt.buf_ptr(&abs))
                     return 9
                 }
+            }
+            if !module_is_utf8(rt.buf_ptr(&path)) {
+                unreadable_module(l, s, &path, i, NOT_UTF8)
+                return 1
             }
             ml_add(ml, rt.buf_ptr(&path), n, alias, from_std)
             target = ml_count(ml) as i64 - 1
@@ -1218,6 +1240,9 @@ fn cache_serve(c: *mut cache.Cache, has_target: bool, target: u64, target_n: usi
     return outstage.out_run_ld(target, rt.buf_ptr(&oname), 0 as *mut ast.Tree, 0 as *mut intern.Interner)
 }
 
+const NO_SUCH_FILE: str = "No such file or directory (os error 2)"
+const NOT_UTF8: str = "stream did not contain valid UTF-8"
+
 static KWTXT: [u8; 179] = "fn|let|var|if|else|while|return|struct|const|profile|as|mut|true|false|syscall|extern|break|continue|defer|errdefer|comptime|for|in|import|export|enum|match|error|try|catch|static"
 
 fn main(start: u64) -> i32 {
@@ -1556,6 +1581,9 @@ fn main(start: u64) -> i32 {
         name_n = in_n
         if !rt.read_file(name, &source) {
             return 2
+        }
+        if !importerr.utf8_valid(rt.buf_ptr(&source), rt.buf_len(&source)) {
+            return unreadable_root(name, name_n)
         }
     } else {
         var sn: [u8; 7] = "<stdin>"
