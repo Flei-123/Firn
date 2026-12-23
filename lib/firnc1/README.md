@@ -7,6 +7,9 @@ and compile itself.
 Entry point: `bin/firnc1.fi` (module loader, pipeline, link step). `bin/*.fi`
 are symlinks into this folder; a new module needs one.
 
+The stage dump tools (`bin/*dump.fi`) share their front end in `dumpfront.fi`:
+a registry the parser needs is set up there, never in one tool only.
+
 Pipeline: `lexer` (text passes: `derive*`, `csalias`, `prelude`, `genspan`) ->
 `parser` (and `async*` for `async fn`) -> `mono` -> `sema` -> `lower` -> `fir` ->
 `opt*` -> `codegen` -> `outstage` (`as`, `ld`).
