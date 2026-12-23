@@ -109,7 +109,7 @@ pub(crate) fn note_use(ck: &mut Checker, name: &str) {
 }
 
 /// Is this name captured by the closure being checked?
-pub(crate) fn is_captured(ck: &Checker, name: &str) -> bool {
+fn is_captured(ck: &Checker, name: &str) -> bool {
     match (ck.capture_frames.last(), ck.lookup_var_at(name)) {
         (Some(f), Some((d, _))) => d < f.base,
         _ => false,
@@ -117,7 +117,7 @@ pub(crate) fn is_captured(ck: &Checker, name: &str) -> bool {
 }
 
 /// The body changes the captured `name`. `false` = the change would only reach a copy.
-pub(crate) fn note_change(ck: &mut Checker, name: &str) -> bool {
+fn note_change(ck: &mut Checker, name: &str) -> bool {
     note_use(ck, name);
     let Some((depth, ty)) = ck.lookup_var_at(name).map(|(d, v)| (d, v.ty)) else { return true };
     let owned = owns(ck, &ty);
@@ -129,7 +129,7 @@ pub(crate) fn note_change(ck: &mut Checker, name: &str) -> bool {
     visible
 }
 
-pub(crate) fn error_change(ck: &mut Checker, name: &str, at: Span) {
+fn error_change(ck: &mut Checker, name: &str, at: Span) {
     ck.dg.error_note(
         at,
         format!("'{}' is captured by value and cannot be assigned inside the closure", name),
@@ -137,19 +137,29 @@ pub(crate) fn error_change(ck: &mut Checker, name: &str, at: Span) {
     );
 }
 
+/// `place` is written or lent as a whole. `false` = refused, already reported.
+pub(crate) fn check_write(ck: &mut Checker, place: &Expr) -> bool {
+    let Some((name, at)) = place_root(ck, place) else { return true };
+    let visible = !is_captured(ck, name) || note_change(ck, name);
+    if !visible {
+        error_change(ck, name, at);
+    }
+    visible
+}
+
 /// `x.m(..)` with a `*mut self` method and a captured aggregate `x`.
 pub(crate) fn check_receiver(ck: &mut Checker, recv: &Expr) {
-    let Some(name) = place_root(ck, recv) else { return };
-    let aggregate = ck.lookup_var(&name).is_some_and(|v| matches!(v.ty, Type::Struct(_) | Type::Array(..)));
-    if aggregate && is_captured(ck, &name) && !note_change(ck, &name) {
-        error_change(ck, &name, recv.span);
+    let Some((name, _)) = place_root(ck, recv) else { return };
+    let aggregate = ck.lookup_var(name).is_some_and(|v| matches!(v.ty, Type::Struct(_) | Type::Array(..)));
+    if aggregate {
+        check_write(ck, recv);
     }
 }
 
 /// The variable `e` is a part of; `None` behind a pointer, where nothing of the variable changes.
-fn place_root(ck: &Checker, e: &Expr) -> Option<String> {
+fn place_root<'e>(ck: &Checker, e: &'e Expr) -> Option<(&'e str, Span)> {
     match &e.kind {
-        ExprKind::Ident(n) => Some(n.clone()),
+        ExprKind::Ident(n) => Some((n, e.span)),
         ExprKind::Field(b, ..) | ExprKind::Index(b, _) => {
             let behind = ck.expr_types.get(b.id as usize).is_some_and(|t| t.is_ptr());
             (!behind).then(|| place_root(ck, b)).flatten()
@@ -169,7 +179,7 @@ pub(crate) fn check_call(ck: &mut Checker, is_method: bool, args: &[Expr]) {
                     _ if *i == 0 && is_method && matches!(c.ty, Type::Struct(_) | Type::Array(..)) => *x,
                     _ => return false,
                 };
-                place_root(ck, place).as_deref() == Some(&c.name)
+                place_root(ck, place).is_some_and(|(name, _)| name == c.name)
             });
             if let Some((_, x)) = lent {
                 ck.dg.error_note(

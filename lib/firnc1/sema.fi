@@ -287,17 +287,18 @@ fn is_aggregate_ty(s: *mut Sema, t: u32) -> bool {
     return k == types.K_STRUCT || k == types.K_ARR
 }
 
-// The variable `name` is written at `e`; inside a closure that owns a copy this is an error.
-fn note_change(s: *mut Sema, name: u32, e: u32) {
+// The variable `name` is written at `e`; inside a closure that owns a copy this is an error (`false`).
+fn note_change(s: *mut Sema, name: u32, e: u32) -> bool {
     let v: u32 = var_index(s, name)
-    if v == NONE || !capture.caps_is_captured(&(*s).caps, v) { return }
+    if v == NONE || !capture.caps_is_captured(&(*s).caps, v) { return true }
     let t: u32 = vec_at[u32](&(*s).v_ty, v as usize)
-    if capture.caps_change(&(*s).caps, v, name, t, is_aggregate_ty(s, t) && sema_move_only(s, t)) { return }
+    if capture.caps_change(&(*s).caps, v, name, t, is_aggregate_ty(s, t) && sema_move_only(s, t)) { return true }
     var mc: [u8; 67] = "'%n' is captured by value and cannot be assigned inside the closure"
     say(s, ast.expr_pos(tree(s), e), elen(s, e), (&mc[0]) as u64, 67, name as u64, 0, 0, 0)
+    return false
 }
 
-// The variable `e` is a part of; NONE behind a pointer, where nothing of the variable changes.
+// The E_ID of the variable `e0` is a part of; NONE behind a pointer, where nothing of the variable changes.
 fn place_root(s: *mut Sema, e0: u32) -> u32 {
     let b: *mut ast.Tree = tree(s)
     var e: u32 = e0
@@ -306,13 +307,14 @@ fn place_root(s: *mut Sema, e0: u32) -> u32 {
         if types.is_ptr(table(s), sema_ty(s, e)) { return NONE }
     }
     if ast.e_kind(b, e) != ast.E_ID { return NONE }
-    return ast.e_a(b, e)
+    return e
 }
 
 // `x.m(..)` with a `*mut self` method and a captured aggregate `x`.
 fn capture_receiver(s: *mut Sema, recv: u32) {
-    let name: u32 = place_root(s, recv)
-    if name == NONE { return }
+    let root: u32 = place_root(s, recv)
+    if root == NONE { return }
+    let name: u32 = ast.e_a(tree(s), root)
     let v: u32 = var_index(s, name)
     if v != NONE && is_aggregate_ty(s, vec_at[u32](&(*s).v_ty, v as usize)) { note_change(s, name, recv) }
 }
@@ -347,7 +349,8 @@ fn capture_lent(s: *mut Sema, e: u32, name: u32, receiver: bool) {
         } else if i != 0 || !receiver {
             continue
         }
-        if place_root(s, place) == name {
+        let root: u32 = place_root(s, place)
+        if root != NONE && ast.e_a(b, root) == name {
             var mw: [u8; 58] = "'%n' is changed by the closure while this call works on it"
             say(s, ast.expr_pos(b, a), elen(s, a), (&mw[0]) as u64, 58, name as u64, 0, 0, 0)
             return
@@ -3114,6 +3117,15 @@ fn written_receiver(s: *mut Sema, recv: u32, owner: u32, m: u32) {
     }
     var text: [u8; 78] = "'%n' changes its receiver, but '%n' is bound with 'let' and cannot be modified"
     say(s, ast.expr_pos(tree(s), recv), elen(s, recv), (&text[0]) as u64, 78, (display_name(s, owner, m)) as u64, (root) as u64, 0, 0)
+
+// An assignable expression that is about to be written or lent: like `lvalue`, and a captured
+// variable it is a part of counts as changed. Behind a pointer the variable itself stays as it is.
+fn changed_place(s: *mut Sema, e: u32) -> u32 {
+    let t: u32 = lvalue(s, e)
+    if t == NONE { return NONE }
+    let root: u32 = place_root(s, e)
+    if root != NONE && !note_change(s, ast.e_a(tree(s), root), root) { (*s).lv_fixed = 0 }
+    return t
 }
 
 // Assignable expression: yields the type or NONE.
@@ -3130,7 +3142,7 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
             if var_is_mut(s, ast.e_a(b, e)) {
                 (*s).lv_fixed = 0
             }
-            note_change(s, ast.e_a(b, e), e)
+            note_use(s, ast.e_a(b, e))
             return v
         }
         let k: u32 = const_search(s, ast.e_a(b, e))
@@ -3294,7 +3306,7 @@ fn unary(s: *mut Sema, e: u32, note: u32) -> u32 {
     }
     if op == 2 || op == 5 {
         (*s).addr_depth = (*s).addr_depth + 1
-        let t: u32 = lvalue(s, inner)
+        let t: u32 = changed_place(s, inner)
         (*s).addr_depth = (*s).addr_depth - 1
         if t != NONE && op == 5 && (*s).lv_fixed != 0 {
             var mm1034: [u8; 45] = "'inout' needs a variable that can be modified"
@@ -3902,7 +3914,7 @@ fn method_target(s: *mut Sema, sn: u32, m: u32, et: u32) -> u32 {
     }
     var vi: usize = 0
     while vi < types.st_count(table(s)) {
-        if vi != sn as usize {
+        if types.st_name(table(s), vi) != sn {
             if vi == types.STR_INDEX as usize || types.str_is_view(table(s), vi as u32) {
                 let f2: u32 = fn_search(s, method_func(s, types.st_name(table(s), vi), m))
                 if f2 != NONE && str_param_fits(s, f2) {
@@ -7046,7 +7058,7 @@ fn stmt(s: *mut Sema, i: u32) {
         return
     }
     if a == ast.S_ZUW {
-        let t: u32 = lvalue(s, ast.s_a(b, i))
+        let t: u32 = changed_place(s, ast.s_a(b, i))
         if t == NONE {
             expr(s, ast.s_b(b, i), (*s).t_i64)
             return
@@ -7074,7 +7086,7 @@ fn stmt(s: *mut Sema, i: u32) {
     // assignment, and afterwards EXACTLY the rules of `x = x op e`
     // (`binop_type`). `let` stays immutable, because `lvalue` says so.
     if a == ast.S_ZUWOP {
-        let t: u32 = lvalue(s, ast.s_a(b, i))
+        let t: u32 = changed_place(s, ast.s_a(b, i))
         if t == NONE {
             expr(s, ast.s_b(b, i), (*s).t_i64)
             return
@@ -7111,7 +7123,7 @@ fn stmt(s: *mut Sema, i: u32) {
     // ROUND 70: `x++` / `x--`. It is exactly `x = x + 1`, so it works on the
     // types on which `x + 1` works -- the integers.
     if a == ast.S_STEP {
-        let t: u32 = lvalue(s, ast.s_a(b, i))
+        let t: u32 = changed_place(s, ast.s_a(b, i))
         if t == NONE {
             return
         }

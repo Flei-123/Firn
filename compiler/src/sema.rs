@@ -1598,7 +1598,7 @@ constants declared before it, and '+ - * /'"
                 self.declare_var(name, t, *mutable, *span);
             }
             Stmt::Assign { target, value, span } => {
-                let (ty, mutability) = match self.lvalue(target) {
+                let (ty, mutability) = match self.changed_place(target) {
                     Some(x) => x,
                     None => {
                         self.expr(value, Some(&Type::I64));
@@ -1629,7 +1629,7 @@ constants declared before it, and '+ - * /'"
             // assignment, and afterwards EXACTLY the rules of `x = x op e`
             // (`binop_type`). `let` stays immutable.
             Stmt::AssignOp { target, op, value, span } => {
-                let (ty, mutability) = match self.lvalue(target) {
+                let (ty, mutability) = match self.changed_place(target) {
                     Some(x) => x,
                     None => {
                         self.expr(value, Some(&Type::I64));
@@ -1666,7 +1666,7 @@ constants declared before it, and '+ - * /'"
             // ROUND 70: `x++` / `x--`. It is exactly `x = x + 1`, so it
             // works on the types on which `x + 1` works - the integers.
             Stmt::Step { target, up, span } => {
-                let (ty, mutability) = match self.lvalue(target) {
+                let (ty, mutability) = match self.changed_place(target) {
                     Some(x) => x,
                     None => return,
                 };
@@ -1787,18 +1787,20 @@ constants declared before it, and '+ - * /'"
 
     // -------------------------------------------------------------- lvalues
 
+    /// `lvalue` of a place that is about to be written or lent.
+    fn changed_place(&mut self, e: &Expr) -> Option<(Type, Mutability)> {
+        let (ty, m) = self.lvalue(e)?;
+        // HOOK capture: writing to a COPY would look like an effect on the
+        // outside and be none (capture.rs).
+        let visible = crate::capture::check_write(self, e);
+        Some((ty, if visible { m } else { Mutability::Mutable }))
+    }
+
     /// Checks an assignable expression. `None` means: not an lvalue (reported).
     fn lvalue(&mut self, e: &Expr) -> Option<(Type, Mutability)> {
         match &e.kind {
             ExprKind::Ident(name) => {
-                // HOOK capture: writing to a COPY would look like an effect
-                // on the outside and be none (capture.rs).
-                if crate::capture::is_captured(self, name) && !crate::capture::note_change(self, name) {
-                    crate::capture::error_change(self, name, e.span);
-                    let ty = self.lookup_var(name).map(|v| v.ty.clone()).unwrap_or(Type::Error);
-                    self.record(e.id, ty.clone());
-                    return Some((ty, Mutability::Mutable));
-                }
+                crate::capture::note_use(self, name);
                 if let Some(v) = self.lookup_var(name) {
                     let ty = v.ty.clone();
                     let m = if v.mutable {
@@ -2758,7 +2760,7 @@ constants declared before it, and '+ - * /'"
                 Type::Bool
             }
             UnOp::AddrOf | UnOp::InoutOf => {
-                let (t, m) = match self.lvalue(inner) {
+                let (t, m) = match self.changed_place(inner) {
                     Some(x) => x,
                     None => return Type::Error,
                 };
