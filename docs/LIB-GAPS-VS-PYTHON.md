@@ -10,7 +10,7 @@ generated from CPython itself (`tools/libs_py_cross/`).
 |---|---|---|
 | `heapq`, `deque`, `random` | `std.heap`, `std.deque`, `std.rng` (= CPython) | `random.choices/triangular/getstate` |
 | `Counter`, `defaultdict`, `OrderedDict` | `std.dict` (methods: `inc get get_or set has remove keys len`), `std.pycoll` | `Counter` arithmetic; `ChainMap` |
-| `dict` / `set` | `Map[K, V]`, `Set[K]` (`to_vec`), `Dict[V]`, `std.setops` | `for (k, v) in m` (compiler), generic keys (only scalars and `str`) |
+| `dict` / `set` | `Map[K, V]`, `Set[K]` (`to_vec`), `Dict[V]`, byte keyed `BMap[V]` / `map.BSet` (`str` methods), `std.setops` | `for (k, v) in m` (compiler), generic keys (only scalars and `str`) |
 | `list` | `Vec[T]`: `sort min max get pop first last contains index_of` for numbers and `str` | `index_of`/`contains` for structs (no derived `==`) |
 | `bisect`, `itertools` | `std.bisect`, `std.itertools` (= CPython) | - |
 | `functools` | `vec_reduce`, closures | `lru_cache` / memoize, `partial`, `cmp_to_key` |
