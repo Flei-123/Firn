@@ -884,6 +884,9 @@ fn trivial_leaf(f: &Func) -> bool {
 /// the frame of the leaf is missing in the backtrace.
 const MAX_DEV_LEAF_INSTS: usize = 18;
 const MAX_DEV_LEAF_BLOCKS: usize = 4;
+/// Up to here the body is no longer than the call with its arguments, so it is embedded outside of
+/// loops as well: an accessor inside a helper would keep the helper from being a leaf itself.
+const MAX_ACCESSOR_INSTS: usize = 6;
 
 fn dev_leaf(f: &Func) -> bool {
     if !allowed_at_all(f)
@@ -930,8 +933,9 @@ pub fn inline_module_dev_leaves(m: &mut Module) -> (usize, Vec<usize>) {
     let dbg = std::env::var("FIRNC_INLINE_DEBUG").is_ok();
     let leaf: Vec<bool> = m.funcs.iter().map(dev_leaf).collect();
     let mut changed = Vec::new();
-    let loops_only = std::env::var("FIRN_LEAF_ALL").is_err();
-    let n = inline_flagged_leaves_x(m, &leaf, dbg, loops_only, &mut changed);
+    let accessor: Vec<bool> =
+        m.funcs.iter().zip(&leaf).map(|(f, l)| *l && f.blocks.len() == 1 && f.inst_count() <= MAX_ACCESSOR_INSTS).collect();
+    let n = inline_flagged_leaves_x(m, &leaf, dbg, Some(&accessor), &mut changed);
     changed.sort();
     changed.dedup();
     (n, changed)
@@ -948,17 +952,17 @@ fn inline_trivial_leaves(m: &mut Module, dbg: bool, changed: &mut Vec<usize>) ->
 /// Embeds every call of a function flagged in `triv` (outside the budget; the
 /// callee must be a leaf, so it cannot reach its caller).
 fn inline_flagged_leaves(m: &mut Module, triv: &[bool], dbg: bool, changed: &mut Vec<usize>) -> usize {
-    inline_flagged_leaves_x(m, triv, dbg, false, changed)
+    inline_flagged_leaves_x(m, triv, dbg, None, changed)
 }
 
-/// `loops_only`: only call sites inside a loop of the caller (the sites that
-/// run often); a caller without such a site is not touched and not
-/// re-optimized -- that is what keeps the compile time of `dev-fast` down.
+/// `anywhere`: only call sites inside a loop of the caller (the sites that run often) and calls of
+/// the functions flagged here; a caller without such a site is not touched and not re-optimized --
+/// that is what keeps the compile time of `dev-fast` down. `None` takes every site.
 fn inline_flagged_leaves_x(
     m: &mut Module,
     triv: &[bool],
     dbg: bool,
-    loops_only: bool,
+    anywhere: Option<&[bool]>,
     changed: &mut Vec<usize>,
 ) -> usize {
     if !triv.iter().any(|t| *t) {
@@ -966,7 +970,7 @@ fn inline_flagged_leaves_x(
     }
     let idx: HashMap<String, usize> =
         m.funcs.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
-    if !loops_only && !dbg && crate::parfn::threads() > 1 {
+    if anywhere.is_none() && !dbg && crate::parfn::threads() > 1 {
         if let Some(n) = inline_flagged_leaves_par(m, triv, &idx, changed) {
             return n;
         }
@@ -991,20 +995,18 @@ fn inline_flagged_leaves_x(
             if caller.blocks.iter().enumerate().any(|(i, b)| b.id as usize != i) {
                 break;
             }
-            let hot: Vec<bool> = if loops_only { loop_blocks(caller) } else { Vec::new() };
-            if loops_only && !hot.iter().any(|h| *h) {
-                break;
-            }
+            let hot = std::cell::OnceCell::new();
+            let wanted = |bi: usize, gi: usize| {
+                anywhere.map_or(true, |a| a[gi] || hot.get_or_init(|| loop_blocks(caller))[bi])
+            };
             let mut site: Option<(usize, usize, usize)> = None;
             'scan: for bi in start_b..caller.blocks.len() {
-                if loops_only && !hot[bi] {
-                    continue;
-                }
                 for (ii, inst) in caller.blocks[bi].insts.iter().enumerate() {
                     if let Op::Call { name, args } = &inst.op {
                         if let Some(&gi) = idx.get(name) {
                             if gi != ci
                                 && triv[gi]
+                                && wanted(bi, gi)
                                 && m.funcs[gi].params.len() == args.len()
                                 && !(inst.dst.is_some() && m.funcs[gi].ret == FTy::Void)
                             {
@@ -1805,9 +1807,16 @@ mod tests {
         let mut m = Module::new();
         m.funcs.push(add_fn());
         m.funcs.push(main_calling("add"));
-        let (n, changed) = inline_module_dev_leaves(&mut m);
-        assert_eq!(n, 0);
-        assert!(changed.is_empty());
+        assert_eq!(inline_module_dev_leaves(&mut m), (1, vec![1]), "an accessor is embedded anywhere");
+
+        let mut long = add_fn();
+        for _ in 0..MAX_ACCESSOR_INSTS {
+            long.push(0, FTy::I64, Op::Const(1));
+        }
+        let mut m = Module::new();
+        m.funcs.push(long);
+        m.funcs.push(main_calling("add"));
+        assert_eq!(inline_module_dev_leaves(&mut m), (0, vec![]), "a longer leaf only inside a loop");
         assert_eq!(calls_in(&m, "main"), 1);
     }
 

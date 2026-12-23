@@ -390,7 +390,7 @@ pub const PASSES: &[PassInfo] = &[
         name: "inline-leaf",
         scope: Scope::Module,
         debug_preserving: true,
-        what: "tiny call-free, loop-free, trap-free leaf functions are embedded (r591, dev-fast)",
+        what: "tiny call-free, loop-free functions are embedded inside loops, accessors everywhere (r591, dev-fast)",
     },
 ];
 
