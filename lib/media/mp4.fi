@@ -5,7 +5,7 @@ export {
     Mp4, mp4_new, mp4_free, mp4_parse, mp4_find, mp4_ntracks,
     mp4_count, mp4_off, mp4_size, mp4_dts, mp4_cts, mp4_sync,
     mp4_timescale, mp4_cfg, mp4_cfg_len, mp4_hz, mp4_channels, mp4_objtype, mp4_codec,
-    mp4_width, mp4_height, mp4_bits, mp4_pcm_be, mp4_skip, mp4_duration, mp4_id, mp4_chunk, mp4_clear_samples, mp4_cfg_copy, mp4_kind, mp4_init_seen,
+    mp4_width, mp4_height, mp4_bits, mp4_pcm_be, mp4_skip, mp4_duration, mp4_id, mp4_chunk, mp4_clear_samples, mp4_cfg_copy, mp4_kind, mp4_init_seen, mp4_lang,
     KIND_AUDIO, KIND_VIDEO, CODEC_MP4A, CODEC_AVC1,
 }
 
@@ -13,7 +13,8 @@ const KIND_NONE: u32 = 0
 const KIND_AUDIO: u32 = 1
 const KIND_VIDEO: u32 = 2
 
-const MAXT: usize = 4
+// Films carry several sound tracks next to the picture.
+const MAXT: usize = 16
 // Over 30 hours at 30 fps; a fixed-size sample table could otherwise claim billions of entries.
 const MAX_SAMPLES: usize = 4194304
 const REC: usize = 32
@@ -81,13 +82,15 @@ struct Track {
     next_dts: u64,
     samples: rt.Buf,
     nsamples: usize,
+    // ISO 639-2 letters from the media header, NUL-terminated; empty for "und" or garbage.
+    lang: [u8; 4],
 }
 
 struct Mp4 {
     data: u64,
     len: usize,
     nt: usize,
-    t: [Track; 4],
+    t: [Track; 16],
     frag: i32,
     init_seen: i32,
     base_off: u64,
@@ -100,12 +103,12 @@ fn track_new() -> Track {
         stts: 0, stts_len: 0, ctts: 0, ctts_len: 0, stsc: 0, stsc_len: 0, stsz: 0, stsz_len: 0,
         stco: 0, stco_len: 0, co64: 0, co64_len: 0, stss: 0, stss_len: 0,
         trex_dur: 0, trex_size: 0, trex_flags: 0, next_dts: 0,
-        samples: rt.buf_new(), nsamples: 0,
+        samples: rt.buf_new(), nsamples: 0, lang: [0 as u8; 4],
     }
 }
 
 fn mp4_new() -> Mp4 {
-    return Mp4 { data: 0, len: 0, nt: 0, t: [track_new(); 4], frag: 0, init_seen: 0, base_off: 0 }
+    return Mp4 { data: 0, len: 0, nt: 0, t: [track_new(); 16], frag: 0, init_seen: 0, base_off: 0 }
 }
 
 fn mp4_free(m: *mut Mp4) {
@@ -612,6 +615,26 @@ fn parse_stbl(t: *mut Track, d: u64, start: usize, end: usize) {
     }
 }
 
+// The media header packs three letters as 5-bit values offset by 0x60.
+fn read_lang(t: *mut Track, packed: u32) {
+    var letters: [u8; 4] = [0 as u8; 4]
+    var i: usize = 0
+    while i < 3 {
+        let c: u32 = ((packed >> (10 - 5 * (i as u32))) & 31) + 0x60
+        if c < 0x61 || c > 0x7A {
+            return
+        }
+        letters[i] = c as u8
+        i = i + 1
+    }
+    if letters[0] == 'u' && letters[1] == 'n' && letters[2] == 'd' {
+        return
+    }
+    unsafe {
+        (*t).lang = letters
+    }
+}
+
 fn parse_trak(m: *mut Mp4, d: u64, start: usize, end: usize) {
     unsafe {
         if (*m).nt >= MAXT {
@@ -679,9 +702,15 @@ fn parse_trak(m: *mut Mp4, d: u64, start: usize, end: usize) {
                         if b8(d, mbs) == 1 {
                             (*t).timescale = b32(d, mbs + 20)
                             (*t).duration = b64(d, mbs + 24)
+                            if mbs + 34 <= be {
+                                read_lang(t, b32(d, mbs + 32) >> 16)
+                            }
                         } else {
                             (*t).timescale = b32(d, mbs + 12)
                             (*t).duration = b32(d, mbs + 16) as u64
+                            if mbs + 22 <= be {
+                                read_lang(t, b32(d, mbs + 20) >> 16)
+                            }
                         }
                     }
                     if mty == FCC_HDLR {
@@ -1163,6 +1192,8 @@ fn mp4_cfg_copy(m: *mut Mp4, t: i32, dst: u64, n: usize) -> usize {
         return l
     }
 }
+
+fn mp4_lang(m: *mut Mp4, t: i32) -> u64 { unsafe { return (&(*m).t[t as usize].lang[0]) as u64 } }
 
 fn mp4_kind(m: *mut Mp4, t: i32) -> u32 {
     unsafe {

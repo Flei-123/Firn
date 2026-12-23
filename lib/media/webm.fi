@@ -7,12 +7,19 @@ export {
     webm_count, webm_off, webm_pts, webm_size, webm_sync, webm_timescale, webm_kind, webm_codec,
     webm_cfg, webm_cfg_len, webm_hz, webm_channels, webm_width, webm_height, webm_number, webm_bits,
     webm_delay_ns, webm_discard_ns, webm_preroll_ns, webm_duration, webm_init_seen, webm_clear_samples, webm_default_ns,
-    KIND_AUDIO, KIND_VIDEO, CODEC_VP8, CODEC_VP9, CODEC_AV1, CODEC_OPUS, CODEC_VORBIS, CODEC_MP3, CODEC_FLAC, CODEC_PCM_LE,
+    webm_dur, webm_lang, webm_name, webm_default,
+    KIND_AUDIO, KIND_VIDEO, KIND_SUBTITLE, CODEC_SRT, CODEC_ASS, CODEC_VTT, CODEC_VP8, CODEC_VP9, CODEC_AV1, CODEC_OPUS, CODEC_VORBIS, CODEC_MP3, CODEC_FLAC, CODEC_PCM_LE,
     CODEC_PCM_BE, CODEC_H264, CODEC_AAC, CODEC_OTHER,
 }
 
 const KIND_AUDIO: u32 = 1
 const KIND_VIDEO: u32 = 2
+const KIND_SUBTITLE: u32 = 3
+
+// TrackType values of the Matroska specification.
+const TYPE_VIDEO: u64 = 1
+const TYPE_AUDIO: u64 = 2
+const TYPE_SUBTITLE: u64 = 17
 
 const CODEC_NONE: u32 = 0
 const CODEC_VP8: u32 = 1
@@ -26,6 +33,9 @@ const CODEC_PCM_LE: u32 = 8
 const CODEC_PCM_BE: u32 = 9
 const CODEC_H264: u32 = 10
 const CODEC_AAC: u32 = 11
+const CODEC_SRT: u32 = 12
+const CODEC_ASS: u32 = 13
+const CODEC_VTT: u32 = 14
 const CODEC_OTHER: u32 = 15
 
 const ID_EBML: u32 = 0x1A45DFA3
@@ -57,9 +67,17 @@ const ID_BLOCK: u32 = 0xA1
 const ID_BLOCK_DURATION: u32 = 0x9B
 const ID_DISCARD_PADDING: u32 = 0x75A2
 const ID_REFERENCE_BLOCK: u32 = 0xFB
+const ID_TRACK_NAME: u32 = 0x536E
+const ID_LANGUAGE: u32 = 0x22B59C
+const ID_LANGUAGE_BCP47: u32 = 0x22B59D
+const ID_FLAG_DEFAULT: u32 = 0x88
+const ID_CONTENT_ENCODINGS: u32 = 0x6D80
 
-const MAXT: usize = 4
+// Films carry several sound and subtitle tracks next to the picture.
+const MAXT: usize = 16
 const REC: usize = 32
+const LANG_CAP: usize = 16
+const NAME_CAP: usize = 64
 const MAX_CARRY: usize = 134217728
 
 struct WTrack {
@@ -79,11 +97,17 @@ struct WTrack {
     default_ns: u64,
     samples: rt.Buf,
     nsamples: usize,
+    // NUL-terminated; empty when the file does not say (the specification's implied "eng" is not assumed).
+    lang: [u8; 16],
+    name: [u8; 64],
+    is_default: u32,
+    bcp47: u32,
+    encoded: u32,
 }
 
 struct Webm {
     nt: usize,
-    t: [WTrack; 4],
+    t: [WTrack; 16],
     tcs: u64,
     duration: f64,
     discard_ns: i64,
@@ -98,13 +122,14 @@ fn wtrack_new() -> WTrack {
     return WTrack {
         used: 0, number: 0, kind: 0, codec: CODEC_NONE, ch: 1, hz: 8000, bits: 0, w: 0, h: 0,
         cfg: 0, cfg_len: 0, delay_ns: 0, preroll_ns: 0, default_ns: 0,
-        samples: rt.buf_new(), nsamples: 0,
+        samples: rt.buf_new(), nsamples: 0, lang: [0 as u8; 16], name: [0 as u8; 64], is_default: 1, bcp47: 0,
+        encoded: 0,
     }
 }
 
 fn webm_new() -> Webm {
     return Webm {
-        nt: 0, t: [wtrack_new(); 4], tcs: 1000000, duration: 0.0, discard_ns: 0, cluster_tc: 0,
+        nt: 0, t: [wtrack_new(); 16], tcs: 1000000, duration: 0.0, discard_ns: 0, cluster_tc: 0,
         skip_left: 0, carry: rt.buf_new(), init_seen: 0, seen: 0,
     }
 }
@@ -170,6 +195,9 @@ fn codec_of(d: u64, pos: usize, n: usize) -> u32 {
     if bytes_eq(d, pos, n, "A_FLAC") { return CODEC_FLAC }
     if bytes_eq(d, pos, n, "A_PCM/INT/LIT") { return CODEC_PCM_LE }
     if bytes_eq(d, pos, n, "A_PCM/INT/BIG") { return CODEC_PCM_BE }
+    if bytes_eq(d, pos, n, "S_TEXT/UTF8") { return CODEC_SRT }
+    if bytes_eq(d, pos, n, "S_TEXT/ASS") || bytes_eq(d, pos, n, "S_TEXT/SSA") { return CODEC_ASS }
+    if bytes_eq(d, pos, n, "S_TEXT/WEBVTT") { return CODEC_VTT }
     return CODEC_OTHER
 }
 
@@ -235,6 +263,38 @@ fn parse_audio(t: *mut WTrack, d: u64, start: usize, end: usize) {
     }
 }
 
+// Copies a track string into its fixed field, always NUL-terminated.
+fn copy_text(dst: u64, cap: usize, d: u64, pos: usize, n: usize) {
+    var len: usize = n
+    if len >= cap {
+        len = cap - 1
+    }
+    rt.mem_copy(dst, d + pos as u64, len)
+    rt.st8(dst, len, 0)
+}
+
+fn parse_label(t: *mut WTrack, d: u64, id: u32, body: usize, size: usize) {
+    unsafe {
+        let lang: u64 = (&(*t).lang[0]) as u64
+        if id == ID_LANGUAGE_BCP47 {
+            copy_text(lang, LANG_CAP, d, body, size)
+            (*t).bcp47 = 1
+        }
+        if id == ID_LANGUAGE && (*t).bcp47 == 0 {
+            copy_text(lang, LANG_CAP, d, body, size)
+        }
+        if id == ID_TRACK_NAME {
+            copy_text((&(*t).name[0]) as u64, NAME_CAP, d, body, size)
+        }
+        if id == ID_FLAG_DEFAULT {
+            (*t).is_default = ebml.ebml_u32(d, body, size)
+        }
+        if id == ID_CONTENT_ENCODINGS {
+            (*t).encoded = 1
+        }
+    }
+}
+
 fn parse_entry(w: *mut Webm, d: u64, start: usize, end: usize) {
     unsafe {
         if (*w).nt >= MAXT {
@@ -253,11 +313,14 @@ fn parse_entry(w: *mut Webm, d: u64, start: usize, end: usize) {
             }
             if id == ID_TRACK_TYPE {
                 let ty: u64 = ebml.ebml_uint(d, body, size)
-                if ty == 1 as u64 {
+                if ty == TYPE_VIDEO {
                     (*t).kind = KIND_VIDEO
                 }
-                if ty == 2 as u64 {
+                if ty == TYPE_AUDIO {
                     (*t).kind = KIND_AUDIO
+                }
+                if ty == TYPE_SUBTITLE {
+                    (*t).kind = KIND_SUBTITLE
                 }
             }
             if id == ID_CODEC_ID {
@@ -283,11 +346,16 @@ fn parse_entry(w: *mut Webm, d: u64, start: usize, end: usize) {
             if id == ID_AUDIO {
                 parse_audio(t, d, body, body + size)
             }
+            parse_label(t, d, id, body, size)
             pos = body + size
         }
         if (*t).kind == 0 || (*t).number == 0 as u32 {
             track_release(t)
             return
+        }
+        // Compressed or header-stripped text is not expanded here, so it must not be offered as text.
+        if (*t).kind == KIND_SUBTITLE && (*t).encoded != 0 {
+            (*t).codec = CODEC_OTHER
         }
         (*t).used = 1
         (*w).nt = (*w).nt + 1
@@ -351,13 +419,14 @@ fn track_index(w: *mut Webm, number: u64) -> i32 {
     }
 }
 
-fn add_sample(t: *mut WTrack, off: u64, pts: i64, size: usize, key: u32) {
+fn add_sample(t: *mut WTrack, off: u64, pts: i64, size: usize, key: u32, dur: u32) {
     unsafe {
         var r: [u8; 32] = [0 as u8; 32]
         let p: u64 = (&r[0]) as u64
         *(p as *mut u64) = off
         *((p + 8) as *mut i64) = pts
         *((p + 16) as *mut u32) = size as u32
+        *((p + 20) as *mut u32) = dur
         *((p + 24) as *mut u32) = key
         rt.buf_push_bytes(&(*t).samples, p, REC)
         (*t).nsamples = (*t).nsamples + 1
@@ -374,7 +443,7 @@ fn frame_step(w: *mut Webm, t: *mut WTrack) -> i64 {
     }
 }
 
-fn add_block(w: *mut Webm, d: u64, start: usize, size: usize, abs: u64, key_flag: i32) {
+fn add_block(w: *mut Webm, d: u64, start: usize, size: usize, abs: u64, key_flag: i32, dur: u32) {
     unsafe {
         if size < 4 {
             return
@@ -399,7 +468,7 @@ fn add_block(w: *mut Webm, d: u64, start: usize, size: usize, abs: u64, key_flag
         } else {
             key = key_flag as u32
         }
-        if (*t).kind == KIND_AUDIO {
+        if (*t).kind == KIND_AUDIO || (*t).kind == KIND_SUBTITLE {
             key = 1
         }
         let pts0: i64 = (*w).cluster_tc +% (rel as i64)
@@ -407,7 +476,7 @@ fn add_block(w: *mut Webm, d: u64, start: usize, size: usize, abs: u64, key_flag
         let end: usize = start + size
         let lacing: u32 = (flags >> 1) & 3
         if lacing == 0 {
-            add_sample(t, abs + pos as u64, pts0, end - pos, key)
+            add_sample(t, abs + pos as u64, pts0, end - pos, key, dur)
             return
         }
         if pos >= end {
@@ -475,7 +544,7 @@ fn add_block(w: *mut Webm, d: u64, start: usize, size: usize, abs: u64, key_flag
         let step: i64 = frame_step(w, t)
         i = 0
         while i < n {
-            add_sample(t, abs + pos as u64, pts0 +% (i as i64) *% step, sizes[i], key)
+            add_sample(t, abs + pos as u64, pts0 +% (i as i64) *% step, sizes[i], key, 0)
             pos = pos + sizes[i]
             i = i + 1
         }
@@ -491,10 +560,14 @@ fn parse_group(w: *mut Webm, d: u64, start: usize, end: usize, abs: u64) {
         var block: usize = 0
         var block_len: usize = 0
         var has_ref: bool = false
+        var dur: u32 = 0
         while child(d, pos, end, &id, &hdr, &size) != 0 {
             if id == ID_BLOCK {
                 block = pos + hdr
                 block_len = size
+            }
+            if id == ID_BLOCK_DURATION {
+                dur = ebml.ebml_u32(d, pos + hdr, size)
             }
             if id == ID_REFERENCE_BLOCK {
                 has_ref = true
@@ -509,7 +582,7 @@ fn parse_group(w: *mut Webm, d: u64, start: usize, end: usize, abs: u64) {
             if has_ref {
                 key = 0
             }
-            add_block(w, d, block, block_len, abs, key)
+            add_block(w, d, block, block_len, abs, key, dur)
         }
     }
 }
@@ -592,7 +665,7 @@ fn scan(w: *mut Webm, d: u64, total: usize, abs: u64) -> i32 {
                                         (*w).cluster_tc = ebml.ebml_i64(d, body, blen)
                                     }
                                     if id == ID_SIMPLE_BLOCK {
-                                        add_block(w, d, body, blen, abs, -1)
+                                        add_block(w, d, body, blen, abs, -1, 0)
                                     }
                                     if id == ID_BLOCK_GROUP {
                                         parse_group(w, d, body, body + blen, abs)
@@ -679,6 +752,12 @@ fn webm_off(w: *mut Webm, t: i32, i: usize) -> u64 { unsafe { return *(rec(w, t,
 fn webm_pts(w: *mut Webm, t: i32, i: usize) -> i64 { unsafe { return *((rec(w, t, i) + 8) as *mut i64) } }
 fn webm_size(w: *mut Webm, t: i32, i: usize) -> u32 { unsafe { return *((rec(w, t, i) + 16) as *mut u32) } }
 fn webm_sync(w: *mut Webm, t: i32, i: usize) -> u32 { unsafe { return *((rec(w, t, i) + 24) as *mut u32) } }
+
+// Display duration in timecode ticks, 0 when the block states none.
+fn webm_dur(w: *mut Webm, t: i32, i: usize) -> u32 { unsafe { return *((rec(w, t, i) + 20) as *mut u32) } }
+fn webm_lang(w: *mut Webm, t: i32) -> u64 { unsafe { return (&(*w).t[t as usize].lang[0]) as u64 } }
+fn webm_name(w: *mut Webm, t: i32) -> u64 { unsafe { return (&(*w).t[t as usize].name[0]) as u64 } }
+fn webm_default(w: *mut Webm, t: i32) -> bool { unsafe { return (*w).t[t as usize].is_default != 0 } }
 
 fn webm_timescale(w: *mut Webm, t: i32) -> u32 {
     unsafe {

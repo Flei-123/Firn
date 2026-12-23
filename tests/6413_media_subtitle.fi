@@ -1,0 +1,170 @@
+// expect_exit: 0
+// Subtitle files and the text tracks of containers, including damaged input.
+import std.rt
+import std.fs
+import media.demux
+import media.subtitle
+
+fn load(path: str, b: *mut rt.Buf) -> bool {
+    let got: usize = fs.read_file(path, b) catch |e| (0 -% 1)
+    return got != (0 -% 1)
+}
+
+fn text_is(s: *mut subtitle.Subs, i: usize, want: str) -> bool {
+    let p: u64 = subtitle.subs_text(s, i)
+    var k: usize = 0
+    while k < want.n {
+        if rt.ld8(p, k) != rt.ld8(want.p as u64, k) { return false }
+        k = k + 1
+    }
+    return rt.ld8(p, k) == 0
+}
+
+fn parse(s: *mut subtitle.Subs, src: str) -> bool {
+    return subtitle.subs_parse(s, src.p as u64, src.n)
+}
+
+fn check_srt() -> bool {
+    var s: subtitle.Subs = subtitle.subs_new()
+    let ok0: bool = parse(&s, "2\r\n00:00:05,000 --> 00:00:06,500\r\nlater\r\n\r\n1\r\n00:00:01,250 --> 00:00:02,000\r\n<i>Hi</i> {\\an8}there\r\nsecond line\r\n\r\n")
+    subtitle.subs_finish(&s)
+    var ok: bool = ok0 && subtitle.subs_count(&s) == 2
+    ok = ok && subtitle.subs_start_ms(&s, 0) == 1250 && subtitle.subs_end_ms(&s, 0) == 2000 && text_is(&s, 0, "Hi there\nsecond line")
+    ok = ok && subtitle.subs_start_ms(&s, 1) == 5000 && text_is(&s, 1, "later")
+    ok = ok && subtitle.subs_active(&s, 1249, 0) == -1 && subtitle.subs_active(&s, 1250, 0) == 0
+    ok = ok && subtitle.subs_active(&s, 2000, 0) == -1 && subtitle.subs_active(&s, 6000, 0) == 1
+    subtitle.subs_free(&s)
+    return ok
+}
+
+fn check_vtt() -> bool {
+    var s: subtitle.Subs = subtitle.subs_new()
+    let ok0: bool = parse(&s, "WEBVTT\n\nNOTE nothing here\n\nid-1\n00:01.000 --> 01:00:00.5 align:start\nA &amp; B &lt;C&gt;\n\n00:02.000 --> 00:03.000\n<c.x>over</c>\n")
+    subtitle.subs_finish(&s)
+    var ok: bool = ok0 && subtitle.subs_count(&s) == 2 && text_is(&s, 0, "A & B <C>")
+    ok = ok && subtitle.subs_end_ms(&s, 0) == 3600500
+    let first: i64 = subtitle.subs_active(&s, 2500, 0)
+    ok = ok && first == 0 && subtitle.subs_active(&s, 2500, first + 1) == 1 && subtitle.subs_active(&s, 2500, 2) == -1
+    subtitle.subs_free(&s)
+    return ok
+}
+
+fn check_charsets() -> bool {
+    var s: subtitle.Subs = subtitle.subs_new()
+    let head: str = "00:00:01,000 --> 00:00:02,000\n? ok\n"
+    var latin: [u8; 64] = [0 as u8; 64]
+    let at: u64 = (&latin[0]) as u64
+    rt.mem_copy(at, head.p as u64, head.n)
+    // 0x80 is the euro sign in Windows-1252 and not valid UTF-8.
+    rt.st8(at, 30, 0x80)
+    var ok: bool = subtitle.subs_parse(&s, at, head.n)
+    subtitle.subs_finish(&s)
+    ok = ok && text_is(&s, 0, "\u{20AC} ok")
+    subtitle.subs_free(&s)
+    return ok
+}
+
+fn check_events() -> bool {
+    var s: subtitle.Subs = subtitle.subs_new()
+    let ass: str = "0,0,Default,,0,0,0,,{\\b1}one\\Ntwo, three"
+    let plain: str = "tail"
+    subtitle.subs_add_ass(&s, 100, 900, ass.p as u64, ass.n)
+    subtitle.subs_add_text(&s, 2000, 0, plain.p as u64, plain.n)
+    subtitle.subs_add_text(&s, 3000, 3500, plain.p as u64, plain.n)
+    subtitle.subs_finish(&s)
+    var ok: bool = subtitle.subs_count(&s) == 3 && text_is(&s, 0, "one\ntwo, three")
+    ok = ok && subtitle.subs_end_ms(&s, 1) == 3000
+    subtitle.subs_free(&s)
+    return ok
+}
+
+// Every prefix and a sweep of flipped bytes must parse or be refused, never trap.
+fn check_damage() -> bool {
+    let src: str = "WEBVTT\n\n00:00:01,000 --> 00:00:02,000\n<b>x &amp; {\\a} y\n\n99:99:99999999999999999999,9 --> 1:2\nz"
+    var copy: [u8; 128] = [0 as u8; 128]
+    let at: u64 = (&copy[0]) as u64
+    var cut: usize = 0
+    while cut <= src.n {
+        var k: usize = 0
+        while k < 3 {
+            rt.mem_copy(at, src.p as u64, src.n)
+            if cut < src.n && k > 0 { rt.st8(at, cut, (k * 127) as u8) }
+            var s: subtitle.Subs = subtitle.subs_new()
+            let _r: bool = subtitle.subs_parse(&s, at, cut)
+            subtitle.subs_finish(&s)
+            let _a: i64 = subtitle.subs_active(&s, 1500, 0)
+            subtitle.subs_free(&s)
+            k = k + 1
+        }
+        cut = cut + 1
+    }
+    return true
+}
+
+fn lang_is(p: u64, want: str) -> bool {
+    var k: usize = 0
+    while k < want.n {
+        if rt.ld8(p, k) != rt.ld8(want.p as u64, k) { return false }
+        k = k + 1
+    }
+    return rt.ld8(p, k) == 0
+}
+
+fn check_matroska() -> bool {
+    var b: rt.Buf = rt.buf_new()
+    if !load("testdata/media_video/subs_tracks.mkv", &b) { return false }
+    var d: demux.Demux = demux.demux_new()
+    if demux.demux_open(&d, b.ptr, rt.buf_len(&b)) != 0 { return false }
+    var ok: bool = demux.demux_ntracks(&d) == 5 && demux.demux_find_track(&d, demux.TK_SUBTITLE) == 3
+    ok = ok && demux.demux_track_codec(&d, 3) == demux.CODEC_SRT && demux.demux_track_codec(&d, 4) == demux.CODEC_ASS
+    ok = ok && lang_is(demux.demux_track_lang(&d, 1), "ger") && lang_is(demux.demux_track_lang(&d, 2), "eng")
+    ok = ok && lang_is(demux.demux_track_name(&d, 2), "Commentary") && lang_is(demux.demux_track_name(&d, 1), "")
+    ok = ok && demux.demux_nsamples(&d, 3) == 2 && demux.demux_sample_pts_us(&d, 3, 0) == 123000
+    ok = ok && demux.demux_sample_dur_us(&d, 3, 0) == 500000 && demux.demux_sample_dur_us(&d, 0, 0) == 0
+    var sample: rt.Buf = rt.buf_new()
+    var s: subtitle.Subs = subtitle.subs_new()
+    var t: i32 = 3
+    while t <= 4 {
+        var i: usize = 0
+        while i < demux.demux_nsamples(&d, t) {
+            let p: u64 = demux.demux_sample_fetch(&d, t, i, &sample)
+            let len: usize = demux.demux_sample_size(&d, t, i) as usize
+            let from: u64 = (demux.demux_sample_pts_us(&d, t, i) / 1000) as u64
+            let to: u64 = from + (demux.demux_sample_dur_us(&d, t, i) / 1000) as u64
+            if t == 3 { subtitle.subs_add_text(&s, from, to, p, len) } else { subtitle.subs_add_ass(&s, from, to, p, len) }
+            i = i + 1
+        }
+        t = t + 1
+    }
+    subtitle.subs_finish(&s)
+    ok = ok && subtitle.subs_count(&s) == 4 && text_is(&s, 0, "Erste Zeile") && text_is(&s, 1, "Erste Zeile")
+    ok = ok && text_is(&s, 2, "Zweite\nzweizeilig") && text_is(&s, 3, "Zweite\nzweizeilig")
+    subtitle.subs_free(&s)
+    demux.demux_free(&d)
+    rt.buf_free(&sample)
+    rt.buf_free(&b)
+    return ok
+}
+
+fn check_mp4_languages() -> bool {
+    var b: rt.Buf = rt.buf_new()
+    if !load("testdata/media_video/two_audio.mp4", &b) { return false }
+    var d: demux.Demux = demux.demux_new()
+    if demux.demux_open(&d, b.ptr, rt.buf_len(&b)) != 0 { return false }
+    var ok: bool = demux.demux_ntracks(&d) == 3 && lang_is(demux.demux_track_lang(&d, 1), "ger")
+    ok = ok && lang_is(demux.demux_track_lang(&d, 2), "eng") && lang_is(demux.demux_track_lang(&d, 0), "")
+    demux.demux_free(&d)
+    rt.buf_free(&b)
+    return ok
+}
+
+fn main() -> i32 {
+    if !check_srt() { return 1 }
+    if !check_vtt() { return 2 }
+    if !check_charsets() { return 3 }
+    if !check_events() { return 4 }
+    if !check_damage() { return 5 }
+    if !check_matroska() { return 6 }
+    if !check_mp4_languages() { return 7 }
+    return 0
+}

@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MPL-2.0
+// Byte work of the subtitle reader: character set of a file and removal of the markup inside cue text.
+import std.rt
+
+export { to_utf8, clean }
+
+// Longest text kept for one cue; a screen cannot show more.
+const MAX_CUE_TEXT: usize = 512
+// Windows-1252 code points for the bytes 0x80..0x9F.
+static mut cp1252: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178,
+]
+
+fn push_code(out: *mut rt.Buf, c: u32) {
+    if c < 0x80 {
+        rt.buf_push(out, c as u8)
+    } else if c < 0x800 {
+        rt.buf_push(out, (0xC0 | (c >> 6)) as u8)
+        rt.buf_push(out, (0x80 | (c & 63)) as u8)
+    } else if c < 0x10000 {
+        rt.buf_push(out, (0xE0 | (c >> 12)) as u8)
+        rt.buf_push(out, (0x80 | ((c >> 6) & 63)) as u8)
+        rt.buf_push(out, (0x80 | (c & 63)) as u8)
+    } else {
+        rt.buf_push(out, (0xF0 | (c >> 18)) as u8)
+        rt.buf_push(out, (0x80 | ((c >> 12) & 63)) as u8)
+        rt.buf_push(out, (0x80 | ((c >> 6) & 63)) as u8)
+        rt.buf_push(out, (0x80 | (c & 63)) as u8)
+    }
+}
+
+// Length of the UTF-8 sequence that starts with `lead`, 0 for a byte that cannot start one.
+fn seq_len(lead: u8) -> usize {
+    if lead < 0x80 { return 1 }
+    if lead >= 0xC2 && lead < 0xE0 { return 2 }
+    if lead >= 0xE0 && lead < 0xF0 { return 3 }
+    if lead >= 0xF0 && lead < 0xF5 { return 4 }
+    return 0
+}
+
+fn is_utf8(p: u64, n: usize) -> bool {
+    var i: usize = 0
+    while i < n {
+        let len: usize = seq_len(rt.ld8(p, i))
+        if len == 0 || i + len > n { return false }
+        var k: usize = 1
+        while k < len {
+            if (rt.ld8(p, i + k) & 0xC0) != 0x80 { return false }
+            k = k + 1
+        }
+        i = i + len
+    }
+    return true
+}
+
+fn unit16(p: u64, i: usize, big: bool) -> u32 {
+    let a: u32 = rt.ld8(p, i) as u32
+    let b: u32 = rt.ld8(p, i + 1) as u32
+    if big { return (a << 8) | b }
+    return (b << 8) | a
+}
+
+fn from_utf16(out: *mut rt.Buf, p: u64, n: usize, big: bool) {
+    var i: usize = 2
+    while i + 2 <= n {
+        var c: u32 = unit16(p, i, big)
+        i = i + 2
+        if c >= 0xD800 && c < 0xDC00 && i + 2 <= n {
+            let low: u32 = unit16(p, i, big)
+            if low >= 0xDC00 && low < 0xE000 {
+                c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+                i = i + 2
+            }
+        }
+        if c >= 0xD800 && c < 0xE000 { c = 0xFFFD }
+        push_code(out, c)
+    }
+}
+
+fn from_cp1252(out: *mut rt.Buf, p: u64, n: usize) {
+    var i: usize = 0
+    while i < n {
+        var c: u32 = rt.ld8(p, i) as u32
+        if c >= 0x80 && c < 0xA0 { c = cp1252[(c - 0x80) as usize] }
+        push_code(out, c)
+        i = i + 1
+    }
+}
+
+fn to_utf8(out: *mut rt.Buf, p: u64, n: usize) {
+    if n >= 2 && rt.ld8(p, 0) == 0xFF && rt.ld8(p, 1) == 0xFE {
+        from_utf16(out, p, n, false)
+        return
+    }
+    if n >= 2 && rt.ld8(p, 0) == 0xFE && rt.ld8(p, 1) == 0xFF {
+        from_utf16(out, p, n, true)
+        return
+    }
+    var skip: usize = 0
+    if n >= 3 && rt.ld8(p, 0) == 0xEF && rt.ld8(p, 1) == 0xBB && rt.ld8(p, 2) == 0xBF { skip = 3 }
+    if is_utf8(p + skip as u64, n - skip) {
+        rt.buf_push_bytes(out, p + skip as u64, n - skip)
+    } else {
+        from_cp1252(out, p + skip as u64, n - skip)
+    }
+}
+
+// Offset behind the closing byte when a tag opens at `i` and closes on the same line, else `i`.
+fn skip_tag(p: u64, n: usize, i: usize, close: u8) -> usize {
+    var j: usize = i + 1
+    while j < n && rt.ld8(p, j) != '\n' as u8 {
+        if rt.ld8(p, j) == close { return j + 1 }
+        j = j + 1
+    }
+    return i
+}
+
+fn starts(p: u64, n: usize, i: usize, word: str) -> bool {
+    if i + word.n > n { return false }
+    var k: usize = 0
+    while k < word.n {
+        if rt.ld8(p, i + k) != rt.ld8(word.p as u64, k) { return false }
+        k = k + 1
+    }
+    return true
+}
+
+// The character an entity at `i` stands for and the bytes it takes; 0 bytes for no entity.
+fn entity(out: *mut rt.Buf, p: u64, n: usize, i: usize) -> usize {
+    if starts(p, n, i, "&lrm;") || starts(p, n, i, "&rlm;") {
+        return 5
+    }
+    var c: u32 = 0
+    var used: usize = 0
+    if starts(p, n, i, "&amp;") {
+        c = '&' as u32
+        used = 5
+    } else if starts(p, n, i, "&lt;") {
+        c = '<' as u32
+        used = 4
+    } else if starts(p, n, i, "&gt;") {
+        c = '>' as u32
+        used = 4
+    } else if starts(p, n, i, "&nbsp;") {
+        c = ' ' as u32
+        used = 6
+    }
+    if used > 0 {
+        push_code(out, c)
+    }
+    return used
+}
+
+// The ASS escapes \N and \n break a line, \h is a space.
+fn ass_escape(out: *mut rt.Buf, p: u64, n: usize, i: usize) -> usize {
+    if i + 1 >= n || rt.ld8(p, i) != '\\' as u8 { return 0 }
+    let c: u8 = rt.ld8(p, i + 1)
+    if c == 'N' as u8 || c == 'n' as u8 {
+        rt.buf_push(out, '\n' as u8)
+        return 2
+    }
+    if c == 'h' as u8 {
+        rt.buf_push(out, ' ' as u8)
+        return 2
+    }
+    return 0
+}
+
+// One step through the cue text at `i`: copies a character or drops markup; returns the next offset.
+fn step(out: *mut rt.Buf, p: u64, n: usize, i: usize, ass: bool) -> usize {
+    let c: u8 = rt.ld8(p, i)
+    if c == '<' as u8 && !ass {
+        let after: usize = skip_tag(p, n, i, '>' as u8)
+        if after != i { return after }
+    }
+    if c == '{' as u8 && i + 1 < n && rt.ld8(p, i + 1) == '\\' as u8 {
+        let past: usize = skip_tag(p, n, i, '}' as u8)
+        if past != i { return past }
+    }
+    var used: usize = 0
+    if ass { used = ass_escape(out, p, n, i) } else if c == '&' as u8 { used = entity(out, p, n, i) }
+    if used > 0 { return i + used }
+    if c == '\n' as u8 || c >= 32 {
+        rt.buf_push(out, c)
+    } else if c == '\t' as u8 {
+        rt.buf_push(out, ' ' as u8)
+    }
+    return i + 1
+}
+
+// Drops trailing blanks and a character cut in half by the size cap.
+fn trim(out: *mut rt.Buf, floor: usize) {
+    var end: usize = rt.buf_len(out)
+    let p: u64 = rt.buf_ptr(out)
+    var back: usize = 1
+    while back <= 3 && back <= end - floor {
+        let lead: u8 = rt.ld8(p, end - back)
+        if (lead & 0xC0) != 0x80 {
+            if seq_len(lead) > back { end = end - back }
+            break
+        }
+        back = back + 1
+    }
+    while end > floor && (rt.ld8(p, end - 1) == ' ' as u8 || rt.ld8(p, end - 1) == '\n' as u8) {
+        end = end - 1
+    }
+    rt.buf_set_len(out, end)
+}
+
+// Appends the visible text of a cue (markup removed, at most MAX_CUE_TEXT bytes) to `out`.
+fn clean(out: *mut rt.Buf, p: u64, n: usize, ass: bool) {
+    let floor: usize = rt.buf_len(out)
+    var i: usize = 0
+    while i < n && rt.buf_len(out) - floor < MAX_CUE_TEXT {
+        i = step(out, p, n, i, ass)
+    }
+    trim(out, floor)
+}

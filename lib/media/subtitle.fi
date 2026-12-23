@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: MPL-2.0
+// Text subtitles as a list of timed cues: SubRip and WebVTT files, and the text events of containers.
+// Input is untrusted: every read is bounded and the number and size of cues are capped.
+import std.rt
+import media.subtext
+
+export {
+    Subs, subs_new, subs_free, subs_parse, subs_add_text, subs_add_ass, subs_finish,
+    subs_count, subs_start_ms, subs_end_ms, subs_text, subs_active, SUBS_MAX_FILE,
+}
+
+const SUBS_MAX_FILE: usize = 4194304
+const MAX_CUES: usize = 16384
+// Record layout: start ms, end ms, text offset.
+const REC: usize = 24
+// A cue without a stated end stays until the next one, but never longer than this.
+const OPEN_END_MS: u64 = 5000
+const MAX_HOURS: u64 = 1000
+
+struct Subs {
+    cues: rt.Buf,
+    text: rt.Buf,
+    n: usize,
+    longest_ms: u64,
+}
+
+fn subs_new() -> Subs {
+    return Subs { cues: rt.buf_new(), text: rt.buf_new(), n: 0, longest_ms: 0 }
+}
+
+fn subs_free(s: *mut Subs) {
+    unsafe {
+        rt.buf_free(&(*s).cues)
+        rt.buf_free(&(*s).text)
+        (*s).n = 0
+        (*s).longest_ms = 0
+    }
+}
+
+fn record(s: *mut Subs, i: usize) -> u64 {
+    unsafe { return rt.buf_ptr(&(*s).cues) + (i * REC) as u64 }
+}
+
+fn subs_count(s: *mut Subs) -> usize { unsafe { return (*s).n } }
+fn subs_start_ms(s: *mut Subs, i: usize) -> u64 { return rt.ld64(record(s, i), 0) }
+fn subs_end_ms(s: *mut Subs, i: usize) -> u64 { return rt.ld64(record(s, i), 1) }
+
+// NUL-terminated UTF-8; lines are separated by '\n'.
+fn subs_text(s: *mut Subs, i: usize) -> u64 {
+    unsafe { return rt.buf_ptr(&(*s).text) + rt.ld64(record(s, i), 2) }
+}
+
+// Appends the cue whose cleaned text was just written at `at`; empty texts are dropped.
+fn commit(s: *mut Subs, start_ms: u64, end_ms: u64, at: usize) {
+    unsafe {
+        if rt.buf_len(&(*s).text) == at {
+            return
+        }
+        rt.buf_push(&(*s).text, 0)
+        var r: [u64; 3] = [0 as u64; 3]
+        r[0] = start_ms
+        r[1] = end_ms
+        r[2] = at as u64
+        rt.buf_push_bytes(&(*s).cues, (&r[0]) as u64, REC)
+        (*s).n = (*s).n + 1
+    }
+}
+
+fn add(s: *mut Subs, start_ms: u64, end_ms: u64, data: u64, len: usize, ass: bool) {
+    unsafe {
+        if (*s).n >= MAX_CUES || len > SUBS_MAX_FILE {
+            return
+        }
+        let at: usize = rt.buf_len(&(*s).text)
+        subtext.clean(&(*s).text, data, len, ass)
+        commit(s, start_ms, end_ms, at)
+    }
+}
+
+// One event of a SubRip or WebVTT track inside a container: the payload is the cue text.
+fn subs_add_text(s: *mut Subs, start_ms: u64, end_ms: u64, data: u64, len: usize) {
+    add(s, start_ms, end_ms, data, len, false)
+}
+
+// One Matroska ASS/SSA event: "ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text".
+fn subs_add_ass(s: *mut Subs, start_ms: u64, end_ms: u64, data: u64, len: usize) {
+    var commas: usize = 0
+    var i: usize = 0
+    while i < len && commas < 8 {
+        if rt.ld8(data, i) == ',' as u8 {
+            commas = commas + 1
+        }
+        i = i + 1
+    }
+    if commas == 8 {
+        add(s, start_ms, end_ms, data + i as u64, len - i, true)
+    }
+}
+
+fn line_end(p: u64, n: usize, from: usize) -> usize {
+    var i: usize = from
+    while i < n && rt.ld8(p, i) != '\n' as u8 {
+        i = i + 1
+    }
+    return i
+}
+
+fn skip_blank(p: u64, end: usize, from: usize) -> usize {
+    var i: usize = from
+    while i < end && (rt.ld8(p, i) == ' ' as u8 || rt.ld8(p, i) == '\t' as u8 || rt.ld8(p, i) == '\r' as u8) {
+        i = i + 1
+    }
+    return i
+}
+
+// "[h:]mm:ss,mmm" (or with a dot) at *at; -1 when the bytes are not a time.
+fn read_time(p: u64, end: usize, at: *mut usize) -> i64 {
+    unsafe {
+        var i: usize = skip_blank(p, end, *at)
+        var total: u64 = 0
+        var field: u64 = 0
+        var digits: usize = 0
+        var colons: usize = 0
+        while i < end {
+            let c: u8 = rt.ld8(p, i)
+            if c >= '0' as u8 && c <= '9' as u8 {
+                if field < MAX_HOURS * 100 {
+                    field = field * 10 + (c - '0' as u8) as u64
+                }
+                digits = digits + 1
+            } else {
+                if c != ':' as u8 || digits == 0 || colons == 2 {
+                    break
+                }
+                total = (total + field) * 60
+                field = 0
+                digits = 0
+                colons = colons + 1
+            }
+            i = i + 1
+        }
+        if colons == 0 || digits == 0 || total > MAX_HOURS * 3600 {
+            return -1
+        }
+        let secs: u64 = total + field
+        var ms: u64 = 0
+        var places: u64 = 0
+        if i < end && (rt.ld8(p, i) == ',' as u8 || rt.ld8(p, i) == '.' as u8) {
+            i = i + 1
+            while i < end && rt.ld8(p, i) >= '0' as u8 && rt.ld8(p, i) <= '9' as u8 {
+                if places < 3 {
+                    ms = ms * 10 + (rt.ld8(p, i) - '0' as u8) as u64
+                    places = places + 1
+                }
+                i = i + 1
+            }
+        }
+        while places > 0 && places < 3 {
+            ms = ms * 10
+            places = places + 1
+        }
+        *at = i
+        return (secs * 1000 + ms) as i64
+    }
+}
+
+// A timing line "start --> end [settings]".
+fn read_timing(p: u64, from: usize, end: usize, start_ms: *mut u64, end_ms: *mut u64) -> bool {
+    unsafe {
+        var at: usize = from
+        let a: i64 = read_time(p, end, &at)
+        if a < 0 {
+            return false
+        }
+        at = skip_blank(p, end, at)
+        if at + 3 > end || rt.ld8(p, at) != '-' as u8 || rt.ld8(p, at + 1) != '-' as u8 || rt.ld8(p, at + 2) != '>' as u8 {
+            return false
+        }
+        at = at + 3
+        let b: i64 = read_time(p, end, &at)
+        if b < 0 {
+            return false
+        }
+        *start_ms = a as u64
+        *end_ms = b as u64
+        return true
+    }
+}
+
+// The cue body runs to the next blank line; returns the offset behind it.
+fn body_end(p: u64, n: usize, from: usize) -> usize {
+    var i: usize = from
+    while i < n {
+        let e: usize = line_end(p, n, i)
+        if skip_blank(p, e, i) == e {
+            return i
+        }
+        i = e + 1
+    }
+    return n
+}
+
+fn parse_utf8(s: *mut Subs, p: u64, n: usize) {
+    var i: usize = 0
+    while i < n {
+        let e: usize = line_end(p, n, i)
+        var a: u64 = 0
+        var b: u64 = 0
+        var next: usize = e + 1
+        if read_timing(p, i, e, &a, &b) && next < n {
+            let stop: usize = body_end(p, n, next)
+            add(s, a, b, p + next as u64, stop - next, false)
+            next = stop
+        }
+        i = next
+    }
+}
+
+// A whole .srt or .vtt file, in UTF-8, UTF-16 with a byte order mark, or Windows-1252.
+fn subs_parse(s: *mut Subs, data: u64, len: usize) -> bool {
+    if len == 0 || len > SUBS_MAX_FILE {
+        return false
+    }
+    var utf: rt.Buf = rt.buf_new()
+    subtext.to_utf8(&utf, data, len)
+    parse_utf8(s, rt.buf_ptr(&utf), rt.buf_len(&utf))
+    rt.buf_free(&utf)
+    return subs_count(s) > 0
+}
+
+fn swap_records(s: *mut Subs, a: usize, b: usize) {
+    var k: usize = 0
+    while k < 3 {
+        let va: u64 = rt.ld64(record(s, a), k)
+        rt.st64(record(s, a), k, rt.ld64(record(s, b), k))
+        rt.st64(record(s, b), k, va)
+        k = k + 1
+    }
+}
+
+// Shell sort: files are nearly sorted already, and a shuffled one cannot make it quadratic.
+fn sort_cues(s: *mut Subs) {
+    let n: usize = subs_count(s)
+    var gap: usize = 1
+    while gap < n / 3 {
+        gap = gap * 3 + 1
+    }
+    while gap > 0 {
+        var i: usize = gap
+        while i < n {
+            var j: usize = i
+            while j >= gap && subs_start_ms(s, j - gap) > subs_start_ms(s, j) {
+                swap_records(s, j - gap, j)
+                j = j - gap
+            }
+            i = i + 1
+        }
+        gap = gap / 3
+    }
+}
+
+// Call once after adding: sorts by start time and closes cues that state no end.
+fn subs_finish(s: *mut Subs) {
+    sort_cues(s)
+    let n: usize = subs_count(s)
+    var longest: u64 = 0
+    var i: usize = 0
+    while i < n {
+        let start: u64 = subs_start_ms(s, i)
+        var end: u64 = subs_end_ms(s, i)
+        if end <= start {
+            end = start + OPEN_END_MS
+            if i + 1 < n && subs_start_ms(s, i + 1) > start && subs_start_ms(s, i + 1) < end {
+                end = subs_start_ms(s, i + 1)
+            }
+            rt.st64(record(s, i), 1, end)
+        }
+        if end - start > longest {
+            longest = end - start
+        }
+        i = i + 1
+    }
+    unsafe { (*s).longest_ms = longest }
+}
+
+// The first cue at or after `from` that is on screen at `ms`, -1 when there is none.
+fn subs_active(s: *mut Subs, ms: u64, from: i64) -> i64 {
+    let n: usize = subs_count(s)
+    var floor_ms: u64 = 0
+    unsafe {
+        if ms > (*s).longest_ms {
+            floor_ms = ms - (*s).longest_ms
+        }
+    }
+    var lo: usize = 0
+    var hi: usize = n
+    while lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        if subs_start_ms(s, mid) < floor_ms {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if from > lo as i64 {
+        lo = from as usize
+    }
+    while lo < n && subs_start_ms(s, lo) <= ms {
+        if subs_end_ms(s, lo) > ms {
+            return lo as i64
+        }
+        lo = lo + 1
+    }
+    return -1
+}
