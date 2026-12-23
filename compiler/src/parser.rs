@@ -925,6 +925,7 @@ impl<'a> Parser<'a> {
                 "'?' is not a conditional operator",
                 "write 'if cond { a } else { b }' instead of 'cond ? a : b'",
             );
+            self.recovering = true; // the 'a : b' tail would only be reported again
             return e;
         }
         if self.stmt_depth == 0 || self.no_q > 0 {
