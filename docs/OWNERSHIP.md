@@ -198,7 +198,7 @@ Debug mode `--ownership=strict`: frees exactly like `on` (same passes, reuse inc
 | B3.0 | Runtime: `__gc_free_block` + deferred list + poison mode; GC test suite + tests for free during mark/sweep, conservative stale pointer, multi-thread | `lib/gc/gc.fi`, `lib/firnc1/gctext.fi` (gen_gctext.sh), `tests/` | all GC tests green in 4 stages, `gc_meas` counters unchanged | free during a running cycle cannot be made safe -> only idle-phase free |
 | B3.1 | Concat-chain fusion (`__str_concat_n`) | `compiler/src/strtype.rs` / `lower.rs`, `lib/gc/gc.fi` | OpenPlan derive Ir down, output md5 equal | gain < 2 % |
 | B3.2 | FIR heap escape + summaries + last use; ASAP free of `owned` str/GcVec temporaries behind `--ownership=on` | new `compiler/src/own/{mod,escape_heap,summary,lastuse,insert}.rs` | `check` mode clean on all tests + 4 loads; OpenPlan GC share 13.9 % -> <= 8 % | any poison hit that is not a pass bug fixable in the pass; or < 3 % gain on OpenPlan and Certus |
-| B3.3 | Reuse (same size class hand-over) | `own/reuse.rs`, runtime hook | allocation count down further, peak RSS not up > 10 % | peak RSS up > 10 % |
+| B3.3 | Reuse (same size class hand-over) | `own/fir/reuse.rs`, runtime hook | allocation count down further, peak RSS not up > 10 % | peak RSS up > 10 % |
 | B3.4 | Regions / unique-tree drop | `own/region.rs`, runtime region chunks | binary_trees GC share 66.7 % -> <= 20 % | needs language annotations -> drop the phase |
 | B4 | Measure the four loads against this baseline, gates green, merge | `tools/ownership/` | table in this file updated | - |
 
