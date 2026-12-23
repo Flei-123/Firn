@@ -82,10 +82,12 @@ pub(crate) fn emit_copy_mem(e: &mut crate::codegen_x86::Emitter, size: u64) {
         e.line("rep movsb");
         return;
     }
+    // The kernel profile has no SSE unit switched on (SPEC 2: floating point only on request).
+    let sse = !crate::prof::is_kernel();
     let mut off: u64 = 0;
     while off < size {
         let left = size - off;
-        let (load, store) = if left >= 16 {
+        let (load, store) = if left >= 16 && sse {
             (format!("movdqu xmm0, xmmword ptr [rsi+{}]", off), format!("movdqu xmmword ptr [rdi+{}], xmm0", off))
         } else if left >= 8 {
             (format!("mov rax, qword ptr [rsi+{}]", off), format!("mov qword ptr [rdi+{}], rax", off))
@@ -98,7 +100,7 @@ pub(crate) fn emit_copy_mem(e: &mut crate::codegen_x86::Emitter, size: u64) {
         };
         e.line(&load);
         e.line(&store);
-        off += if left >= 16 { 16 } else if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 };
+        off += if left >= 16 && sse { 16 } else if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 };
     }
 }
 
