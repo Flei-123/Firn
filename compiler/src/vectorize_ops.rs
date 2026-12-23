@@ -47,8 +47,8 @@ pub(crate) fn shift_add_kinds(ebits: u32) -> (SimdKind, SimdKind) {
     }
 }
 
-/// `konst` is the value of the second operand when it is known.
-pub(crate) fn lane_op(op: BinOp, ty: FTy, konst: Option<i128>) -> Option<LaneOp> {
+/// `known` is the value of the second operand when it is known.
+pub(crate) fn lane_op(op: BinOp, ty: FTy, known: Option<i128>) -> Option<LaneOp> {
     let ebits = elem_bits(ty)?;
     if let Some(kind) = pair_kind(op, ty) {
         return Some(LaneOp::Pair(kind));
@@ -57,7 +57,7 @@ pub(crate) fn lane_op(op: BinOp, ty: FTy, konst: Option<i128>) -> Option<LaneOp>
     if ty.is_float() || ebits < 32 {
         return None;
     }
-    let k = konst?;
+    let k = known?;
     match op {
         BinOp::Shl | BinOp::Shr => {
             // SSE2 shifts lanes arithmetically only at 16 and 32 bits, and FIR has no kind for it.
