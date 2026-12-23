@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/display_main.fi -- what display:none (lay.gone) and visibility:hidden (lay.hidden) take a node out of:
+// layout, hit testing, focus, the tab order and the accessibility tree; showing it again restores the picture.
+import std.rt
+import paint.canvas
+import font.metrics
+import fui.painter
+import fui.scene
+import fui.control
+import fui.a11y
+import plat.fuiwirt
+import plat.sysfont
+import fui.app
+import fui.lay
+
+static mut BAD: usize = 0
+static mut FONT: u64 = 0
+
+struct Surface {
+    cv: canvas.Canvas,
+    z: painter.Painter,
+}
+
+fn say(s: str) {
+    rt.write_everything(1, s.p as u64, s.n)
+}
+
+fn check(ok: bool, what: str) {
+    if ok {
+        say("  ok    ")
+    } else {
+        say("  WRONG ")
+        BAD = BAD + 1
+    }
+    say(what)
+    say("\n")
+}
+
+fn noop(a: *mut app.App) {
+}
+
+fn frame(a: *mut app.App, s: *mut Surface) {
+    app.app_paint(a as u64, 360, 400)
+    fuiwirt.host_painted(app.app_host(a))
+    let c: u32 = fuiwirt.host_after_layout(app.app_host(a))
+}
+
+fn hit_centre(sc: *mut scene.Scene, id: usize) -> usize {
+    return scene.scene_hit(sc, scene.node_x(sc, id) + scene.node_w(sc, id) / 2.0,
+        scene.node_y(sc, id) + scene.node_h(sc, id) / 2.0)
+}
+
+// how often `name` occurs in the accessibility dump
+fn listed(a: *mut app.App, name: str) -> usize {
+    let cap: usize = 8192
+    let p: u64 = rt.heap_alloc(cap)
+    var n: usize = a11y.a11y_dump(app.app_scene(a), app.ax(a), p, cap)
+    if n > cap {
+        n = cap
+    }
+    var found: usize = 0
+    var i: usize = 0
+    while i + name.n <= n {
+        var k: usize = 0
+        while k < name.n && rt.ld8(p, i + k) == rt.ld8(name.p as u64, k) {
+            k = k + 1
+        }
+        if k == name.n {
+            found = found + 1
+        }
+        i = i + 1
+    }
+    rt.heap_free(p, cap)
+    return found
+}
+
+// Tab through the whole window: does the focus ever land on `id`?
+fn tab_reaches(a: *mut app.App, id: usize) -> bool {
+    let pn: *mut control.Panel = fuiwirt.host_panel(app.app_host(a))
+    var k: usize = 0
+    while k < 12 {
+        let r: u32 = control.key_tab(pn, false)
+        if app.focus(a) == id {
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+fn run(a: *mut app.App, s: *mut Surface) {
+    let col: usize = lay.vbox(a)
+    let first: usize = app.button(a, "First", noop)
+    let group: usize = lay.vbox(a)
+    let inner: usize = app.button(a, "Inner", noop)
+    app.end(a)
+    let last: usize = app.button(a, "Last", noop)
+    app.end(a)
+    fuiwirt.host_bind(app.app_host(a))
+    frame(a, s)
+    frame(a, s)
+    let sc: *mut scene.Scene = app.app_scene(a)
+    let group_y: f64 = scene.node_y(sc, group)
+    let last_y: f64 = scene.node_y(sc, last)
+    let inner_x: f64 = scene.node_x(sc, inner)
+    let inner_w: f64 = scene.node_w(sc, inner)
+    check(tab_reaches(a, inner) && listed(a, "Inner") > 0, "shown: the inner button takes the focus and is listed")
+
+    app.set_focus(a, inner)
+    lay.gone(a, group, true)
+    frame(a, s)
+    frame(a, s)
+    check(scene.node_w(sc, group) == 0.0 && scene.node_h(sc, inner) == 0.0, "gone: no rectangle for the box or its child")
+    check(scene.node_y(sc, last) == group_y, "gone: the next sibling moves up into its place")
+    let pn: *mut control.Panel = fuiwirt.host_panel(app.app_host(a))
+    check(control.panel_char(pn, 32 as u32) == control.CH_NONE, "gone: Space does not press the button that had the focus")
+    check(!tab_reaches(a, inner), "gone: Tab skips the child")
+    app.set_focus(a, inner)
+    check(app.focus(a) != inner, "gone: set_focus is refused")
+    check(listed(a, "Inner") == 0, "gone: not in the accessibility tree")
+    check(a11y.a11y_hidden(sc, app.ax(a), inner), "gone: the child counts as hidden in linear scans too")
+    var hit_gone: bool = false
+    var y: f64 = 0.0
+    while y < 400.0 {
+        if scene.scene_hit(sc, 180.0, y) == inner {
+            hit_gone = true
+        }
+        y = y + 4.0
+    }
+    check(!hit_gone, "gone: nothing can be hit")
+
+    lay.gone(a, group, false)
+    frame(a, s)
+    frame(a, s)
+    check(scene.node_y(sc, last) == last_y && scene.node_x(sc, inner) == inner_x && scene.node_w(sc, inner) == inner_w,
+        "shown again: the same rectangles")
+    check(hit_centre(sc, inner) == inner && tab_reaches(a, inner) && listed(a, "Inner") > 0, "shown again: hit, focus and listed")
+
+    lay.hidden(a, group, true)
+    frame(a, s)
+    check(scene.node_y(sc, last) == last_y && scene.node_h(sc, inner) > 0.0, "hidden: the room stays")
+    check(!tab_reaches(a, inner) && hit_centre(sc, inner) != inner && listed(a, "Inner") == 0,
+        "hidden: not hit, not focusable, not listed")
+    lay.gone(a, group, true)
+    lay.hidden(a, group, false)
+    frame(a, s)
+    check(scene.node_gone(sc, group) && !tab_reaches(a, inner), "clearing hidden keeps gone")
+    let late: usize = scene.scene_add(sc, group, scene.N_WIDGET)
+    check(!control.can_focus(scene.node_widget(sc, late)), "gone: a child added later inherits it")
+}
+
+fn main(start: u64) -> i32 {
+    let fs: *mut metrics.FontSet = rt.heap_alloc(4096) as *mut metrics.FontSet
+    if !sysfont.sysfont_load(fs) {
+        say("display: no font (DejaVu Sans)\n")
+        return 9
+    }
+    FONT = fs as u64
+    let a: *mut app.App = app.window("display", 360, 400)
+    lay.page(a)
+    let s: *mut Surface = rt.heap_alloc(65536) as *mut Surface
+    (*s).cv = canvas.canvas_new()
+    (*s).z = painter.painter_new()
+    if !canvas.canvas_init(&(*s).cv, 360, 400) || !painter.painter_init(&(*s).z, &(*s).cv, 360, 400) {
+        say("display: no canvas\n")
+        return 9
+    }
+    painter.painter_set_font(&(*s).z, FONT)
+    app.app_attach(a as u64, &(*s).z)
+    run(a, s)
+    if BAD > 0 {
+        say("DISPLAY FAILED.\n")
+        return 1
+    }
+    say("DISPLAY PASSED.\n")
+    return 0
+}

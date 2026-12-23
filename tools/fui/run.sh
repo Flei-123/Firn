@@ -2015,6 +2015,9 @@ echo
 echo "== 12y. fui.lay (CSS flexbox for the app API: 190 cases measured in Chromium + a mobile page) =="
 build lay
 "$W/lay"
+# display:none / visibility:hidden against layout, hit test, focus and the a11y tree
+build display
+"$W/display" | tail -n 3 | grep -q "DISPLAY PASSED"
 
 echo
 echo "== THE INTERACTIVE DIALOGS (roadmap r177, docs/DIALOG.md): message, colour, font, file =="

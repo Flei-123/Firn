@@ -78,6 +78,7 @@ export {
     node_set_flex, node_set_gap, node_set_padding, node_set_space,
     node_pad_lr, node_flex_dir, node_flex_wrap, node_gap_main, node_fixed_w,
     node_set_wrap, node_set_flexitem, node_set_hidden, node_hidden,
+    node_set_gone, node_gone, node_displayed,
     node_set_grid, node_is_grid, node_grid_col, node_grid_row,
     node_grid_gap, node_grid_padding, node_grid_flow, node_grid_content,
     node_grid_items, node_grid_auto, node_grid_rtl, node_set_cell,
@@ -179,6 +180,8 @@ const SCENE_MAX: usize = 4096
 // a pane box is the normal case, not the exception.
 const KIDS_MAX: usize = 64
 const SCENE_NONE: usize = 4294967295
+const HID_INVISIBLE: u32 = 1 // node_set_hidden: CSS visibility:hidden
+const HID_GONE: u32 = 2 // node_set_gone: CSS display:none
 
 // THE LENGTH OF THE WORK ARRAYS IN `measure_node` AND `layout_node`.
 //
@@ -289,8 +292,8 @@ struct Node {
     dr: fn(u64, *mut render.Ctx, *mut widget.Widget),
     du: u64,
     has_dr: u32,
-    // NOT PAINTED, NOT HIT (node_set_hidden) -- CSS `visibility: hidden`:
-    // the node keeps its room in the layout, only its picture is gone.
+    // HID_* bits: not painted, not hit, not focusable, not in the a11y
+    // tree. HID_GONE also takes the node out of the layout.
     hidden: u32,
     // MERGE GROUP (node_set_merge): the melt distance in design points of the
     // group this node's children form (0 = none), and whether THIS node's
@@ -675,6 +678,7 @@ fn scene_add(sc: *mut Scene, parent: usize, kind: u32) -> usize {
     }
     (*p).last = i
     (*p).nkids = (*p).nkids + 1
+    widget.w_set_shown(&(*nd(sc, i)).e, !widget.w_is_unshown(&(*p).e))
     return i
 }
 
@@ -1264,26 +1268,96 @@ fn node_set_aspect(sc: *mut Scene, i: usize, w: i64, h: i64) {
 // once with the moving parts hidden, then paint only those parts on top of
 // the copy, frame after frame (`scene_draw_subtree`).
 fn node_set_hidden(sc: *mut Scene, i: usize, on: bool) {
+    set_hid_bit(sc, i, HID_INVISIBLE, on)
+}
+
+// CSS `display: none`: the node and everything under it has no room in the
+// layout and is neither painted, hit, focusable nor announced.
+fn node_set_gone(sc: *mut Scene, i: usize, on: bool) {
+    set_hid_bit(sc, i, HID_GONE, on)
+}
+
+fn set_hid_bit(sc: *mut Scene, i: usize, bit: u32, on: bool) {
     if i >= (*sc).n {
         SC_EPOCH = SC_EPOCH +% (1 as u64)
         return
     }
-    var want: u32 = 0 as u32
-    if on { want = 1 as u32 }
-    if (*nd(sc, i)).hidden == want { return }
+    let old: u32 = (*nd(sc, i)).hidden
+    var want: u32 = old | bit
+    if !on { want = old - (old & bit) }
+    if old == want { return }
     SC_EPOCH = SC_EPOCH +% (1 as u64)
-    if on {
-        (*nd(sc, i)).hidden = 1 as u32
-    } else {
-        (*nd(sc, i)).hidden = 0 as u32
+    (*nd(sc, i)).hidden = want
+    let p: usize = (*nd(sc, i)).parent
+    mark_shown(sc, i, p == SCENE_NONE || !widget.w_is_unshown(&(*nd(sc, p)).e))
+}
+
+// The inherited bit on every widget of the subtree (focus reads only the widget).
+fn mark_shown(sc: *mut Scene, i: usize, above: bool) {
+    let shown: bool = above && (*nd(sc, i)).hidden == 0 as u32
+    widget.w_set_shown(&(*nd(sc, i)).e, shown)
+    var k: usize = (*nd(sc, i)).first
+    while k != SCENE_NONE {
+        mark_shown(sc, k, shown)
+        k = (*nd(sc, k)).next
     }
 }
 
+// this node itself is hidden or gone (its ancestors are not asked)
 fn node_hidden(sc: *mut Scene, i: usize) -> bool {
     if i >= (*sc).n {
         return false
     }
     return (*nd(sc, i)).hidden != 0 as u32
+}
+
+fn node_gone(sc: *mut Scene, i: usize) -> bool {
+    if i >= (*sc).n {
+        return false
+    }
+    return ((*nd(sc, i)).hidden & HID_GONE) != 0 as u32
+}
+
+// false when the node or an ancestor is display:none
+fn node_displayed(sc: *mut Scene, i: usize) -> bool {
+    var k: usize = i
+    while k != SCENE_NONE && k < (*sc).n {
+        if node_gone(sc, k) {
+            return false
+        }
+        k = (*nd(sc, k)).parent
+    }
+    return true
+}
+
+// `c` or its first following sibling that takes part in the layout
+fn next_in_flow(sc: *mut Scene, c: usize) -> usize {
+    var k: usize = c
+    while k != SCENE_NONE && node_gone(sc, k) {
+        k = (*nd(sc, k)).next
+    }
+    return k
+}
+
+// A display:none subtree has no rectangles: nothing may read a stale one.
+// The layout memo of each node is dropped too, or showing it again at the
+// same place would replay children from these zero rectangles.
+fn collapse_tree(sc: *mut Scene, i: usize) {
+    let nd: *mut Node = &(*nd(sc, i))
+    (*nd).x = 0.0
+    (*nd).y = 0.0
+    (*nd).w = 0.0
+    (*nd).h = 0.0
+    (*nd).avail = 0.0 - 1.0
+    widget.w_place(&(*nd).e, 0.0, 0.0, 0.0, 0.0)
+    if (*sc).memo != 0 && i < SCENE_MAX {
+        (*ms((*sc).memo as *mut Memo, i)).lkin = 0
+    }
+    var k: usize = (*nd).first
+    while k != SCENE_NONE {
+        collapse_tree(sc, k)
+        k = (*nd(sc, k)).next
+    }
 }
 
 // ======================================================================
@@ -1646,6 +1720,15 @@ fn measure_node(sc: *mut Scene, c: *mut render.Ctx, i: usize) {
     if i == SCENE_NONE || i >= (*sc).n {
         return
     }
+    if node_gone(sc, i) {
+        let g: *mut Node = &(*nd(sc, i))
+        (*g).pw = 0.0
+        (*g).ph = 0.0
+        (*g).mw = 0.0
+        (*g).mh = 0.0
+        widget.w_set_pref(&(*g).e, 0.0, 0.0)
+        return
+    }
     var k: usize = (*nd(sc, i)).first
     while k != SCENE_NONE {
         measure_node(sc, c, k)
@@ -1815,7 +1898,8 @@ fn para_widths(sc: *mut Scene, c: *mut render.Ctx) -> bool {
     while i < (*sc).n {
         let nd: *mut Node = &(*nd(sc, i))
         if (*nd).nkids > 0 && (*nd).fb.wrap != flex.WRAP_NONE
-        && flex.flex_is_row(&(*nd).fb) && (*nd).fix_w <= 0.0 {
+        && flex.flex_is_row(&(*nd).fb) && (*nd).fix_w <= 0.0
+        && node_displayed(sc, i) {
             var dw: f64 = (*nd).w - (*nd).avail
             if dw < 0.0 {
                 dw = 0.0 - dw
@@ -1825,7 +1909,8 @@ fn para_widths(sc: *mut Scene, c: *mut render.Ctx) -> bool {
                 changed = true
             }
         }
-        if (*nd).wrap > 0 && (*nd).nkids == 0 && (*nd).fix_w <= 0.0 {
+        if (*nd).wrap > 0 && (*nd).nkids == 0 && (*nd).fix_w <= 0.0
+        && node_displayed(sc, i) {
             var a: f64 = (*nd).w
             let p: usize = (*nd).parent
             var in_col: bool = false
@@ -1864,7 +1949,7 @@ fn fill_items(sc: *mut Scene, cx: *mut render.Ctx, i: usize,
     items: *mut flex.FlexItem) -> usize {
     let nd: *mut Node = &(*nd(sc, i))
     let line: bool = flex.flex_is_row(&(*nd).fb)
-    var c: usize = (*nd).first
+    var c: usize = next_in_flow(sc, (*nd).first)
     var n: usize = 0
     while c != SCENE_NONE && n < KIDS_MAX {
         let kid: *mut Node = &(*nd(sc, c))
@@ -1906,7 +1991,7 @@ fn fill_items(sc: *mut Scene, cx: *mut render.Ctx, i: usize,
         *((items as u64 + (n * flex.flex_item_stride()) as u64)
             as *mut flex.FlexItem) = it
         n = n + 1
-        c = (*kid).next
+        c = next_in_flow(sc, (*kid).next)
     }
     // WHAT NO LONGER FITS IS REPORTED. A box with 65
     // children distributes 64 of them; the 65th gets no rectangle and
@@ -2139,7 +2224,7 @@ fn track_px(c: *mut render.Ctx, t: grid.Track) -> grid.Track {
 // width/height rule) is not stretched.
 fn fill_grid_items(sc: *mut Scene, i: usize, items: *mut grid.GridItem) -> usize {
     let nd: *mut Node = &(*nd(sc, i))
-    var c: usize = (*nd).first
+    var c: usize = next_in_flow(sc, (*nd).first)
     var n: usize = 0
     while c != SCENE_NONE && n < KIDS_MAX {
         let kid: *mut Node = &(*nd(sc, c))
@@ -2168,7 +2253,7 @@ fn fill_grid_items(sc: *mut Scene, i: usize, items: *mut grid.GridItem) -> usize
         *((items as u64 + (n * grid.grid_item_stride()) as u64)
             as *mut grid.GridItem) = it
         n = n + 1
-        c = (*kid).next
+        c = next_in_flow(sc, (*kid).next)
     }
     if c != SCENE_NONE {
         (*sc).kidof = (*sc).kidof + 1
@@ -2200,14 +2285,14 @@ fn layout_grid(sc: *mut Scene, c: *mut render.Ctx, i: usize, ox: f64,
     grid.grid_layout(&g,
         layout.rect_new(ox as i64, oy as i64, iw as i64, ih as i64),
         &items[0], n, &out[0])
-    var k: usize = (*nd).first
+    var k: usize = next_in_flow(sc, (*nd).first)
     var j: usize = 0
     while k != SCENE_NONE && j < n {
         layout_node(sc, c, k, layout.rect_x(&out[j]) as f64,
             layout.rect_y(&out[j]) as f64,
             layout.rect_w(&out[j]) as f64,
             layout.rect_h(&out[j]) as f64)
-        k = (*nd(sc, k)).next
+        k = next_in_flow(sc, (*nd(sc, k)).next)
         j = j + 1
     }
 }
@@ -2511,7 +2596,7 @@ fn box_key(sc: *mut Scene, i: usize) -> u64 {
     if (*nd).grid != (0 as u32) {
         h = mix(h, grid.gs_hash(grid_pool_slot(sc, i)))
     }
-    var k: usize = (*nd).first
+    var k: usize = next_in_flow(sc, (*nd).first)
     while k != SCENE_NONE {
         let kid: *mut Node = &(*nd(sc, k))
         h = mix(h, k as u64)
@@ -2539,7 +2624,7 @@ fn box_key(sc: *mut Scene, i: usize) -> u64 {
             h = mix(h, (*kid).fill as u64)
         }
         h = mix(h, (*ms(m, k)).lk)
-        k = (*kid).next
+        k = next_in_flow(sc, (*kid).next)
     }
     if h == 0 {
         h = 1
@@ -2624,6 +2709,10 @@ fn layout_node(sc: *mut Scene, c: *mut render.Ctx, i: usize, x: f64,
     if i == SCENE_NONE || i >= (*sc).n {
         return
     }
+    if node_gone(sc, i) {
+        collapse_tree(sc, i)
+        return
+    }
     let nd: *mut Node = &(*nd(sc, i))
     (*nd).x = x
     (*nd).y = y
@@ -2697,6 +2786,13 @@ fn layout_node(sc: *mut Scene, c: *mut render.Ctx, i: usize, x: f64,
     if (*nd).nkids == 0 {
         return
     }
+    var g: usize = (*nd).first
+    while g != SCENE_NONE {
+        if node_gone(sc, g) {
+            collapse_tree(sc, g)
+        }
+        g = (*nd(sc, g)).next
+    }
     if (*nd).grid != (0 as u32) {
         layout_grid(sc, c, i, ox, oy, iw, ih)
         return
@@ -2710,7 +2806,7 @@ fn layout_node(sc: *mut Scene, c: *mut render.Ctx, i: usize, x: f64,
     flex.flex_layout(&fb,
         layout.rect_new(ox as i64, oy as i64, iw as i64, ih as i64),
         &items[0], n, &out[0], &groessen[0], &frozen[0])
-    var k: usize = (*nd).first
+    var k: usize = next_in_flow(sc, (*nd).first)
     var j: usize = 0
     while k != SCENE_NONE && j < n {
         var rx: f64 = layout.rect_x(&out[j]) as f64
@@ -2721,7 +2817,7 @@ fn layout_node(sc: *mut Scene, c: *mut render.Ctx, i: usize, x: f64,
             lay_adjust(c, &(*nd(sc, k)), &rx, &ry, &rw, &rh)
         }
         layout_node(sc, c, k, rx, ry, rw, rh)
-        k = (*nd(sc, k)).next
+        k = next_in_flow(sc, (*nd(sc, k)).next)
         j = j + 1
     }
 }
@@ -2731,6 +2827,9 @@ fn layout_node(sc: *mut Scene, c: *mut render.Ctx, i: usize, x: f64,
 // out for real at that rectangle.
 fn replay_node(sc: *mut Scene, c: *mut render.Ctx, i: usize, dx: f64,
     dy: f64) {
+    if node_gone(sc, i) {
+        return // collapsed already; moving it would give it a place again
+    }
     let m: *mut Memo = (*sc).memo as *mut Memo
     let slot: *mut MemoSlot = &(*ms(m, i))
     let nx: f64 = (*slot).ax + dx
@@ -3235,7 +3334,8 @@ fn cull_bounds(sc: *mut Scene, c: *mut render.Ctx) {
         i = i - 1
         let nd: *mut Node = &(*nd(sc, i))
         let p: usize = (*nd).parent
-        if p != SCENE_NONE && p < i {
+        // a display:none node sits at (0,0): it must not stretch its parent's bounds
+        if p != SCENE_NONE && p < i && ((*nd).hidden & HID_GONE) == 0 as u32 {
             let pn: *mut Node = &(*nd(sc, p))
             if (*nd).bx0 < (*pn).bx0 { (*pn).bx0 = (*nd).bx0 }
             if (*nd).by0 < (*pn).by0 { (*pn).by0 = (*nd).by0 }

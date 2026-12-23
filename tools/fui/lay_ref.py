@@ -16,13 +16,13 @@ CHROME = os.environ.get("CHROMIUM", "/usr/bin/chromium")
 JU = ["flex-start", "flex-end", "center", "space-between", "space-around", "space-evenly"]  # flex.JUSTIFY_*
 AL = {0: "auto", 1: "flex-start", 2: "flex-end", 3: "center", 4: "stretch"}                # flex.AL_*
 FIELDS = ["parent", "dir", "ju", "ai", "wrap", "gx", "gy", "pl", "pt", "pr", "pb", "w", "h", "grow", "shrink",
-          "basis", "minw", "maxw", "minh", "maxh", "self", "ml", "mt", "mr", "mb"]
+          "basis", "minw", "maxw", "minh", "maxh", "self", "ml", "mt", "mr", "mb", "none"]
 
 def node(parent=0, dir=0, ju=0, ai=4, wrap=0, gx=0, gy=0, pad=(0, 0, 0, 0), w=-1, h=-1, grow=0, shrink=1000,
-         basis=-1, minw=0, maxw=0, minh=0, maxh=0, self_=0, mg=(0, 0, 0, 0)):
+         basis=-1, minw=0, maxw=0, minh=0, maxh=0, self_=0, mg=(0, 0, 0, 0), none=0):
     return dict(parent=parent, dir=dir, ju=ju, ai=ai, wrap=wrap, gx=gx, gy=gy, pl=pad[0], pt=pad[1], pr=pad[2],
                 pb=pad[3], w=w, h=h, grow=grow, shrink=shrink, basis=basis, minw=minw, maxw=maxw, minh=minh,
-                maxh=maxh, self=self_, ml=mg[0], mt=mg[1], mr=mg[2], mb=mg[3])
+                maxh=maxh, self=self_, ml=mg[0], mt=mg[1], mr=mg[2], mb=mg[3], none=none)
 
 def css(n, root):
     s = ["box-sizing:border-box", "display:flex", "flex-direction:%s" % ("row" if n["dir"] == 0 else "column"),
@@ -40,6 +40,7 @@ def css(n, root):
     if n["maxw"]: s.append("max-width:%dpx" % n["maxw"])
     if n["minh"]: s.append("min-height:%dpx" % n["minh"])
     if n["maxh"]: s.append("max-height:%dpx" % n["maxh"])
+    if n["none"]: s.append("display:none")
     return ";".join(s)
 
 def html_case(ci, nodes):
@@ -92,11 +93,13 @@ def gen_random(r):
                                   grow=r.choice([0, 0, 1000])))
     return nodes
 
+def root(**kw):
+    d = dict(parent=-1, w=300, h=100); d.update(kw); return node(**d)
+
+def kid(**kw): return node(**kw)
+
 def hand_cases():
     c = []
-    def root(**kw):
-        d = dict(parent=-1, w=300, h=100); d.update(kw); return node(**d)
-    def kid(**kw): return node(**kw)
     # row, three fixed buttons, gap, padding
     c.append([root(gx=12, pad=(10, 8, 10, 8), ai=4), kid(w=60, h=30), kid(w=80, h=30), kid(w=40, h=30)])
     # entry takes the rest
@@ -140,11 +143,30 @@ def hand_cases():
     c.append([root(dir=1, w=200, h=300, ju=2), kid(basis=60, w=100), kid(h=40, w=50)])
     return c
 
+def feature_cases():
+    """Cases for features added after the base set; appended, never mixed in."""
+    c = []
+    # display:none: no room, no gap, the free space goes to the others
+    c.append([root(w=300, h=60, gx=10), kid(w=40, h=20), kid(w=80, h=20, none=1), kid(w=40, h=20)])
+    c.append([root(w=300, h=60, gx=10), kid(w=40, grow=1000), kid(w=80, none=1, grow=2000), kid(w=40, grow=1000)])
+    c.append([root(dir=1, w=200, h=300, gy=12, pad=(8, 8, 8, 8)), kid(h=40, none=1), kid(h=40), kid(h=40, none=1),
+              kid(h=40), kid(h=40, none=1)])
+    c.append([root(w=300, h=80, ju=3), kid(w=40, h=20, mg=(8, 8, 8, 8)), kid(w=40, h=20, mg=(8, 8, 8, 8), none=1),
+              kid(w=40, h=20)])
+    c.append([root(w=200, h=120, wrap=1, gx=8, gy=8, ai=1), kid(w=90, h=30), kid(w=90, h=30, none=1), kid(w=90, h=30),
+              kid(w=90, h=30)])
+    # a whole gone box with children inside a column
+    c.append([root(dir=1, w=200, h=200, gy=6), node(parent=0, dir=1, h=60, none=1), node(parent=1, w=20, h=20),
+              node(parent=1, w=20, h=20), node(parent=0, h=30)])
+    return c
+
 def main():
     r = random.Random(20261018)
     cases = hand_cases()
     for _ in range(900):
         cases.append(gen_random(r))
+    nbase = len(cases)
+    cases += feature_cases()
     # nodes numbered in creation order with explicit parents; parents must precede children (true by construction)
     body = "".join(html_case(i, c) for i, c in enumerate(cases))
     page = """<!doctype html><meta charset=utf-8><style>*{margin:0}body{margin:0}</style><body>%s<pre id=out></pre>
@@ -152,7 +174,7 @@ def main():
 var res={};
 document.querySelectorAll('[data-n]').forEach(function(e){
   var root=e.closest('.case').firstChild.getBoundingClientRect();
-  var b=e.getBoundingClientRect();
+  var b=e.getClientRects().length ? e.getBoundingClientRect() : {left:root.left,top:root.top,width:0,height:0};
   var k=e.dataset.c;(res[k]=res[k]||{})[e.dataset.n]=[b.left-root.left,b.top-root.top,b.width,b.height];
 });
 document.getElementById('out').textContent=JSON.stringify(res);
@@ -169,6 +191,8 @@ document.getElementById('out').textContent=JSON.stringify(res);
     res = json.loads(dom[a:dom.index("</pre>", a)].replace("&quot;", '"'))
     out_cases = []
     for ci, nodes in enumerate(cases):
+        extra = ci >= nbase
+        if not extra and len(out_cases) >= 190: continue
         got = res[str(ci)]
         rects = []
         okc = True
@@ -187,9 +211,9 @@ document.getElementById('out').textContent=JSON.stringify(res);
             inner = (rects[0][2] - r0["pl"] - r0["pr"]) if r0["dir"] == 0 else (rects[0][3] - r0["pt"] - r0["pb"])
             if used > inner: okc = False
         hand = ci < len(hand_cases())
+        if extra and not okc: sys.exit("feature case %d is not whole pixels: %s" % (ci - nbase, rects))
         if okc: out_cases.append((nodes, rects))
         elif hand: print("hand case %d is not whole pixels: %s" % (ci, rects), file=sys.stderr)
-        if len(out_cases) >= 190: break
     lines = [str(len(out_cases))]
     for nodes, rects in out_cases:
         lines.append(str(len(nodes)))
