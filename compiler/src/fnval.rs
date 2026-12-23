@@ -464,13 +464,6 @@ fn walk_expr(e: &Expr, out: &mut Vec<LambdaDecl>) {
     }
 }
 
-/// Every span of a closure literal in a body (`mono.rs` refuses those).
-pub(crate) fn spans_in(b: &crate::ast::Block) -> Vec<Span> {
-    let mut ls = Vec::new();
-    walk_block(b, &mut ls);
-    ls.iter().map(|d| d.span).collect()
-}
-
 /// Round 58: the captures of the generated function `__closure#N`.
 pub(crate) fn captures_of_fn(name: &str) -> Option<Vec<Capture>> {
     let id: u32 = name.strip_prefix("__closure#")?.parse().ok()?;
