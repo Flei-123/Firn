@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! **GAPS — byte-assembled 32-bit loads (x86-64 only).**
+//! **GAPS — byte-assembled 32-bit loads.**
 //!
 //! `b0 << 24 | b1 << 16 | b2 << 8 | b3` over four adjacent byte loads becomes
 //! one 32-bit load plus `bswap`; the little-endian spelling becomes one plain

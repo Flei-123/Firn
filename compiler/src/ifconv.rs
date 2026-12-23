@@ -5,8 +5,13 @@ use crate::fx::HashMap;
 const MAX_HOISTED: usize = 4;
 const MAX_PHIS: usize = 2;
 
+/// On aarch64 a `csel` takes its condition from the compare itself and costs one instruction. The x86-64 emission
+/// builds the boolean first, so there it stays opt-in.
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("FIRN_IFCONV").is_some()
+    match crate::target::active() {
+        crate::target::Target::Aarch64 => std::env::var_os("FIRN_NO_IFCONV").is_none(),
+        _ => std::env::var_os("FIRN_IFCONV").is_some(),
+    }
 }
 
 fn speculatable(i: &Inst) -> bool {

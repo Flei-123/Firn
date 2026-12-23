@@ -86,7 +86,7 @@ fn based_on(f: &Func, x: Val) -> Option<HashSet<Val>> {
 }
 
 pub(crate) fn analyse(f: &Func) -> NoAlias {
-    if f.noalias.is_empty() || crate::target::active() != crate::target::Target::X86_64 || std::env::var_os("FIRN_NO_NOALIAS").is_some() {
+    if f.noalias.is_empty() || !crate::target::hosted_native() || std::env::var_os("FIRN_NO_NOALIAS").is_some() {
         return NoAlias::none();
     }
     let mut params: Vec<Val> = f.noalias.iter().copied().collect();

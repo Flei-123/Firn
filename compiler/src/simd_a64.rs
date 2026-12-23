@@ -78,9 +78,9 @@
 //!
 //! `x12` stays what it is everywhere else in this backend: addresses only.
 
-use crate::codegen_a64::{at, imm_into, load_full, store_dst, uniq, w, Frame, A, B};
+use crate::codegen_a64::{at, imm_into, load_full, mem_operand, store_dst, uniq, w, Frame, A, B};
 use crate::codegen_x86::Emitter;
-use crate::fir::{Inst, Op, Val};
+use crate::fir::{FTy, Inst, Op, Val};
 use crate::simd::SimdKind;
 
 // --------------------------------------------------------------- registers
@@ -148,24 +148,45 @@ pub(crate) fn emit_auxv_save(e: &mut Emitter) {
 
 // ----------------------------------------------------------------- helpers
 
-/// A `v128` value out of its frame slot into a vector register.
-/// A whole `v128` from one frame slot into another (the copies `phi.rs`
-/// leaves behind): through a q register, all sixteen octets.
+/// `d = src`, all sixteen octets.
 pub(crate) fn emit_copy_v128(e: &mut Emitter, fr: &Frame, d: Val, src: Val) {
-    vload(e, fr, VA, src);
-    vstore(e, fr, d, VA);
+    let vd = vdst(fr, d, VA);
+    vload(e, fr, vd, src);
+    vstore(e, fr, d, vd);
 }
 
+/// A `v128` value into the named register.
 pub(crate) fn vload(e: &mut Emitter, fr: &Frame, r: &str, v: Val) {
+    if let Some(home) = fr.ra.vreg(v) {
+        vmov(e, r, home);
+        return;
+    }
     let m = at(e, fr, v, 16);
     e.line(&format!("ldr {}, {}", qn(r), m));
 }
 
-/// ...and back. `layout` in `codegen_a64.rs` gives a `v128` value sixteen
-/// octets at a sixteen octet boundary, so this is always a single `str q`.
+/// ...and back. `layout` in `codegen_a64.rs` gives a `v128` value without a register sixteen octets at a sixteen
+/// octet boundary, so this is always a single `str q`.
 pub(crate) fn vstore(e: &mut Emitter, fr: &Frame, d: Val, r: &str) {
+    if let Some(home) = fr.ra.vreg(d) {
+        vmov(e, home, r);
+        return;
+    }
     let m = at(e, fr, d, 16);
     e.line(&format!("str {}, {}", qn(r), m));
+}
+
+/// The operand as a register: its own one, else `scratch`, loaded.
+fn vsrc(e: &mut Emitter, fr: &Frame, scratch: &'static str, v: Val) -> &'static str {
+    fr.ra.vreg(v).unwrap_or_else(|| {
+        vload(e, fr, scratch, v);
+        scratch
+    })
+}
+
+/// The register to compute in. Only for a result written by ONE instruction: it may be the register of an operand.
+fn vdst(fr: &Frame, d: Val, scratch: &'static str) -> &'static str {
+    fr.ra.vreg(d).unwrap_or(scratch)
 }
 
 /// A 128-bit CONSTANT into a vector register. A64 has no way to write one
@@ -202,26 +223,28 @@ fn vmov(e: &mut Emitter, d: &str, s: &str) {
 
 /// `d = a <mn> b` at the element width `sfx` (`16b`, `4s`, `2d`).
 fn bin(e: &mut Emitter, fr: &Frame, mn: &str, sfx: &str, d: Val, a: Val, b: Val) {
-    vload(e, fr, VA, a);
-    vload(e, fr, VB, b);
-    e.line(&format!("{} {}.{}, {}.{}, {}.{}", mn, VR, sfx, VA, sfx, VB, sfx));
-    vstore(e, fr, d, VR);
+    let va = vsrc(e, fr, VA, a);
+    let vb = vsrc(e, fr, VB, b);
+    let vd = vdst(fr, d, VR);
+    e.line(&format!("{} {}.{}, {}.{}, {}.{}", mn, vd, sfx, va, sfx, vb, sfx));
+    vstore(e, fr, d, vd);
 }
 
 /// A one-operand `.4s` instruction (`fsqrt`, `frecpe`, `frsqrte`).
 fn un4s(e: &mut Emitter, fr: &Frame, mn: &str, d: Val, a: Val) {
-    vload(e, fr, VA, a);
-    e.line(&format!("{} {}.4s, {}.4s", mn, VR, VA));
-    vstore(e, fr, d, VR);
+    let va = vsrc(e, fr, VA, a);
+    let vd = vdst(fr, d, VR);
+    e.line(&format!("{} {}.4s, {}.4s", mn, vd, va));
+    vstore(e, fr, d, vd);
 }
 
 /// Narrow two vectors into one (`sqxtn` + `sqxtn2`): `a` fills the low half, `b` the high half.
 /// `lo` = arrangement of the low result, `full` = of the whole result, `src` = of the sources.
 fn narrow2(e: &mut Emitter, fr: &Frame, mn: &str, lo: &str, full: &str, src: &str, d: Val, a: Val, b: Val) {
-    vload(e, fr, VA, a);
-    vload(e, fr, VB, b);
-    e.line(&format!("{} {}.{}, {}.{}", mn, VR, lo, VA, src));
-    e.line(&format!("{}2 {}.{}, {}.{}", mn, VR, full, VB, src));
+    let va = vsrc(e, fr, VA, a);
+    let vb = vsrc(e, fr, VB, b);
+    e.line(&format!("{} {}.{}, {}.{}", mn, VR, lo, va, src));
+    e.line(&format!("{}2 {}.{}, {}.{}", mn, VR, full, vb, src));
     vstore(e, fr, d, VR);
 }
 
@@ -229,25 +252,26 @@ fn narrow2(e: &mut Emitter, fr: &Frame, mn: &str, lo: &str, full: &str, src: &st
 /// a shift of zero (its range is 1..=width), so that case is a move — which
 /// is what x86's `psrld xmm, 0` does as well.
 fn shift(e: &mut Emitter, fr: &Frame, mn: &str, sfx: &str, d: Val, a: Val, imm: u8) {
-    vload(e, fr, VA, a);
+    let va = vsrc(e, fr, VA, a);
+    let vd = vdst(fr, d, VR);
     if imm == 0 {
-        vmov(e, VR, VA);
+        vmov(e, vd, va);
     } else {
-        e.line(&format!("{} {}.{}, {}.{}, #{}", mn, VR, sfx, VA, sfx, imm));
+        e.line(&format!("{} {}.{}, {}.{}, #{}", mn, vd, sfx, va, sfx, imm));
     }
-    vstore(e, fr, d, VR);
+    vstore(e, fr, d, vd);
 }
 
 /// One AES round in the x86 reading, out of the two ARM instructions that
 /// carry the pieces. `enc` picks `aese`/`aesmc` against `aesd`/`aesimc`,
 /// `mix` says whether it is the last round.
 fn aes_round(e: &mut Emitter, fr: &Frame, d: Val, a: Val, k: Val, enc: bool, mix: bool) {
-    vload(e, fr, VA, a);
-    vload(e, fr, VB, k);
+    let va = vsrc(e, fr, VA, a);
+    let vb = vsrc(e, fr, VB, k);
     // The round key of the ARM instruction is ZERO: its AddRoundKey is not
     // the one x86 means. The real key is xored on afterwards.
     e.line(&format!("movi {}, #0", b16(VZ)));
-    vmov(e, VR, VA);
+    vmov(e, VR, va);
     e.line(&format!("{} {}, {}", if enc { "aese" } else { "aesd" }, b16(VR), b16(VZ)));
     if mix {
         e.line(&format!(
@@ -257,7 +281,7 @@ fn aes_round(e: &mut Emitter, fr: &Frame, d: Val, a: Val, k: Val, enc: bool, mix
             b16(VR)
         ));
     }
-    e.line(&format!("eor {}, {}, {}", b16(VR), b16(VR), b16(VB)));
+    e.line(&format!("eor {}, {}, {}", b16(VR), b16(VR), b16(vb)));
     vstore(e, fr, d, VR);
 }
 
@@ -281,19 +305,19 @@ fn big_sigma(e: &mut Emitter, dst: &str, x: &str, r0: u32, r1: u32, r2: u32, t: 
     e.line(&format!("eor {}, {}, {}", w(dst), w(dst), w(t)));
 }
 
-/// `Op::Load` with the type `v128` — through a POINTER out of the program,
-/// so nothing about the address is promised and `ldr q` does not care.
+/// Sixteen octets through a POINTER out of the program, so nothing about the address is promised and `ldr q` does
+/// not care.
 pub(crate) fn emit_ptr_load(e: &mut Emitter, fr: &Frame, d: Val, addr: Val) {
-    load_full(e, fr, B, addr);
-    e.line(&format!("ldr {}, [{}]", qn(VA), B));
-    vstore(e, fr, d, VA);
+    let vd = vdst(fr, d, VA);
+    let mem = mem_operand(e, fr, addr, FTy::V128);
+    e.line(&format!("ldr {}, {}", qn(vd), mem));
+    vstore(e, fr, d, vd);
 }
 
-/// `Op::Store` with the type `v128`.
 pub(crate) fn emit_ptr_store(e: &mut Emitter, fr: &Frame, addr: Val, val: Val) {
-    vload(e, fr, VA, val);
-    load_full(e, fr, B, addr);
-    e.line(&format!("str {}, [{}]", qn(VA), B));
+    let va = vsrc(e, fr, VA, val);
+    let mem = mem_operand(e, fr, addr, FTy::V128);
+    e.line(&format!("str {}, {}", qn(va), mem));
 }
 
 // ------------------------------------------------------------------- emit
@@ -314,28 +338,22 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // UNALIGNED, like x86's `movdqu`: the pointer comes out of the
         // program and promises nothing. `ldr q` does not care.
         SimdKind::Load => {
-            let d = need(dst)?;
-            load_full(e, fr, B, args[0]);
-            e.line(&format!("ldr {}, [{}]", qn(VA), B));
-            vstore(e, fr, d, VA);
+            emit_ptr_load(e, fr, need(dst)?, args[0]);
         }
-        SimdKind::Store => {
-            vload(e, fr, VA, args[1]);
-            load_full(e, fr, B, args[0]);
-            e.line(&format!("str {}, [{}]", qn(VA), B));
-        }
+        SimdKind::Store => emit_ptr_store(e, fr, args[0], args[1]),
         // ROUND TEMPO 7: only the lower half -- `d<n>` is the
         // eight-octet face of the same register.
         SimdKind::Store64 => {
-            vload(e, fr, VA, args[1]);
-            load_full(e, fr, B, args[0]);
-            e.line(&format!("str d{}, [{}]", &VA[1..], B));
+            let va = vsrc(e, fr, VA, args[1]);
+            let mem = mem_operand(e, fr, args[0], FTy::U64);
+            e.line(&format!("str d{}, {}", &va[1..], mem));
         }
         // --- construction / extraction ---------------------------------
         SimdKind::Zero => {
             let d = need(dst)?;
-            e.line(&format!("movi {}, #0", b16(VR)));
-            vstore(e, fr, d, VR);
+            let vd = vdst(fr, d, VR);
+            e.line(&format!("movi {}, #0", b16(vd)));
+            vstore(e, fr, d, vd);
         }
         SimdKind::FromU64 => {
             let d = need(dst)?;
@@ -349,29 +367,29 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         }
         SimdKind::GetU64 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            e.line(&format!("umov {}, {}.d[{}]", A, VA, imm));
+            let va = vsrc(e, fr, VA, args[0]);
+            e.line(&format!("umov {}, {}.d[{}]", A, va, imm));
             store_dst(e, fr, d, A);
         }
         SimdKind::GetU32 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
+            let va = vsrc(e, fr, VA, args[0]);
             // A write to a `w` register clears the upper half — the same
             // rule that makes `movd eax, xmm` a zero extension on x86.
-            e.line(&format!("umov {}, {}.s[{}]", w(A), VA, imm));
+            e.line(&format!("umov {}, {}.s[{}]", w(A), va, imm));
             store_dst(e, fr, d, A);
         }
         SimdKind::GetU16 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            e.line(&format!("umov {}, {}.h[{}]", w(A), VA, imm));
+            let va = vsrc(e, fr, VA, args[0]);
+            e.line(&format!("umov {}, {}.h[{}]", w(A), va, imm));
             store_dst(e, fr, d, A);
         }
         SimdKind::SetU32 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
+            let va = vsrc(e, fr, VA, args[0]);
             load_full(e, fr, A, args[1]);
-            vmov(e, VR, VA);
+            vmov(e, VR, va);
             e.line(&format!("ins {}.s[{}], {}", VR, imm, w(A)));
             vstore(e, fr, d, VR);
         }
@@ -398,14 +416,14 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // negation of `fcmlt` -- that is why it is written out here.
         SimdKind::TruncF32I32 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            e.line(&format!("fcvtzs {}.4s, {}.4s", VR, VA));
+            let va = vsrc(e, fr, VA, args[0]);
+            e.line(&format!("fcvtzs {}.4s, {}.4s", VR, va));
             vstore(e, fr, d, VR);
         }
         SimdKind::CvtI32F32 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            e.line(&format!("scvtf {}.4s, {}.4s", VR, VA));
+            let va = vsrc(e, fr, VA, args[0]);
+            e.line(&format!("scvtf {}.4s, {}.4s", VR, va));
             vstore(e, fr, d, VR);
         }
         SimdKind::CmpGt32 => bin(e, fr, "cmgt", "4s", need(dst)?, args[0], args[1]),
@@ -413,9 +431,9 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         SimdKind::CmpLeF32 => bin(e, fr, "fcmge", "4s", need(dst)?, args[1], args[0]),
         SimdKind::CmpNltF32 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            vload(e, fr, VB, args[1]);
-            e.line(&format!("fcmgt {}.4s, {}.4s, {}.4s", VR, VB, VA));
+            let va = vsrc(e, fr, VA, args[0]);
+            let vb = vsrc(e, fr, VB, args[1]);
+            e.line(&format!("fcmgt {}.4s, {}.4s, {}.4s", VR, vb, va));
             e.line(&format!("mvn {}.16b, {}.16b", VR, VR));
             vstore(e, fr, d, VR);
         }
@@ -426,11 +444,11 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // the other exactly.
         SimdKind::ShuffleB => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            vload(e, fr, VB, args[1]);
+            let va = vsrc(e, fr, VA, args[0]);
+            let vb = vsrc(e, fr, VB, args[1]);
             vconst(e, VZ, 0x8f8f_8f8f_8f8f_8f8f, 0x8f8f_8f8f_8f8f_8f8f);
-            e.line(&format!("and {}, {}, {}", b16(VT), b16(VB), b16(VZ)));
-            e.line(&format!("tbl {}, {{{}}}, {}", b16(VR), b16(VA), b16(VT)));
+            e.line(&format!("and {}, {}, {}", b16(VT), b16(vb), b16(VZ)));
+            e.line(&format!("tbl {}, {{{}}}, {}", b16(VR), b16(va), b16(VT)));
             vstore(e, fr, d, VR);
         }
         // `pshufd`: four 32-bit lanes picked by two bits each. A64 has no
@@ -446,9 +464,9 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
                 }
             }
             let (lo, hi) = bytes128(&idx);
-            vload(e, fr, VA, args[0]);
+            let va = vsrc(e, fr, VA, args[0]);
             vconst(e, VT, lo, hi);
-            e.line(&format!("tbl {}, {{{}}}, {}", b16(VR), b16(VA), b16(VT)));
+            e.line(&format!("tbl {}, {{{}}}, {}", b16(VR), b16(va), b16(VT)));
             vstore(e, fr, d, VR);
         }
         // `palignr(a, b, n)`: the 32 octets `a:b` shifted right by n, low
@@ -458,17 +476,17 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // zeroes come in at the top; x86 says the same.
         SimdKind::AlignR => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            vload(e, fr, VB, args[1]);
+            let va = vsrc(e, fr, VA, args[0]);
+            let vb = vsrc(e, fr, VB, args[1]);
             if imm == 0 {
-                vmov(e, VR, VB);
+                vmov(e, VR, vb);
             } else if imm < 16 {
-                e.line(&format!("ext {}, {}, {}, #{}", b16(VR), b16(VB), b16(VA), imm));
+                e.line(&format!("ext {}, {}, {}, #{}", b16(VR), b16(vb), b16(va), imm));
             } else if imm == 16 {
-                vmov(e, VR, VA);
+                vmov(e, VR, va);
             } else if imm < 32 {
                 e.line(&format!("movi {}, #0", b16(VZ)));
-                e.line(&format!("ext {}, {}, {}, #{}", b16(VR), b16(VA), b16(VZ), imm - 16));
+                e.line(&format!("ext {}, {}, {}, #{}", b16(VR), b16(va), b16(VZ), imm - 16));
             } else {
                 e.line(&format!("movi {}, #0", b16(VR)));
             }
@@ -484,10 +502,10 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // `b` in the high half. `sqxtun` + `sqxtun2` is exactly that pair.
         SimdKind::Packus16 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            vload(e, fr, VB, args[1]);
-            e.line(&format!("sqxtun {}.8b, {}.8h", VR, VA));
-            e.line(&format!("sqxtun2 {}.16b, {}.8h", VR, VB));
+            let va = vsrc(e, fr, VA, args[0]);
+            let vb = vsrc(e, fr, VB, args[1]);
+            e.line(&format!("sqxtun {}.8b, {}.8h", VR, va));
+            e.line(&format!("sqxtun2 {}.16b, {}.8h", VR, vb));
             vstore(e, fr, d, VR);
         }
         SimdKind::MinF32 => bin(e, fr, "fmin", "4s", need(dst)?, args[0], args[1]),
@@ -516,22 +534,22 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
                     t[4 * lane + b] = 4 * src + b as u8;
                 }
             }
-            vload(e, fr, VA, args[0]);
-            vload(e, fr, VB, args[1]);
+            let va = vsrc(e, fr, VA, args[0]);
+            let vb = vsrc(e, fr, VB, args[1]);
             let (lo, hi) = bytes128(&ia);
             vconst(e, VT, lo, hi);
-            e.line(&format!("tbl {}, {{{}}}, {}", b16(VR), b16(VA), b16(VT)));
+            e.line(&format!("tbl {}, {{{}}}, {}", b16(VR), b16(va), b16(VT)));
             let (lo, hi) = bytes128(&ib);
             vconst(e, VT, lo, hi);
-            e.line(&format!("tbl {}, {{{}}}, {}", b16(VZ), b16(VB), b16(VT)));
+            e.line(&format!("tbl {}, {{{}}}, {}", b16(VZ), b16(vb), b16(VT)));
             e.line(&format!("orr {}, {}, {}", b16(VR), b16(VR), b16(VZ)));
             vstore(e, fr, d, VR);
         }
         // `movmskps`: sign bit of each f32 lane -> bits 0..3. Shift the sign down, weigh by 1,2,4,8, add across.
         SimdKind::MoveMaskF32 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            e.line(&format!("ushr {}.4s, {}.4s, #31", VT, VA));
+            let va = vsrc(e, fr, VA, args[0]);
+            e.line(&format!("ushr {}.4s, {}.4s, #31", VT, va));
             vconst(e, VZ, 0x0000_0002_0000_0001, 0x0000_0008_0000_0004);
             e.line(&format!("mul {}.4s, {}.4s, {}.4s", VT, VT, VZ));
             e.line(&format!("addv s{}, {}.4s", &VR[1..], VT));
@@ -541,8 +559,8 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // `pmovmskb`: top bit of each byte -> bits 0..15. Per half: mask the bytes with 1,2,4..128, add across.
         SimdKind::MoveMask8 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            e.line(&format!("cmlt {}.16b, {}.16b, #0", VT, VA));
+            let va = vsrc(e, fr, VA, args[0]);
+            e.line(&format!("cmlt {}.16b, {}.16b, #0", VT, va));
             vconst(e, VZ, 0x8040_2010_0804_0201, 0x8040_2010_0804_0201);
             e.line(&format!("and {}, {}, {}", b16(VT), b16(VT), b16(VZ)));
             e.line(&format!("addv b{}, {}.8b", &VR[1..], VT));
@@ -568,10 +586,10 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // `pmulhw`: high 16 bits of the signed 16x16 product. Widen both halves, take the odd 16-bit lanes.
         SimdKind::MulHi16 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            vload(e, fr, VB, args[1]);
-            e.line(&format!("smull {}.4s, {}.4h, {}.4h", VT, VA, VB));
-            e.line(&format!("smull2 {}.4s, {}.8h, {}.8h", VR, VA, VB));
+            let va = vsrc(e, fr, VA, args[0]);
+            let vb = vsrc(e, fr, VB, args[1]);
+            e.line(&format!("smull {}.4s, {}.4h, {}.4h", VT, va, vb));
+            e.line(&format!("smull2 {}.4s, {}.8h, {}.8h", VR, va, vb));
             e.line(&format!("uzp2 {}.8h, {}.8h, {}.8h", VR, VT, VR));
             vstore(e, fr, d, VR);
         }
@@ -583,12 +601,12 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // octets, zeroes coming in. `ext` against the zero vector is that.
         SimdKind::ShlBytes => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
+            let va = vsrc(e, fr, VA, args[0]);
             if imm == 0 {
-                vmov(e, VR, VA);
+                vmov(e, VR, va);
             } else if imm < 16 {
                 e.line(&format!("movi {}, #0", b16(VZ)));
-                e.line(&format!("ext {}, {}, {}, #{}", b16(VR), b16(VZ), b16(VA), 16 - imm));
+                e.line(&format!("ext {}, {}, {}, #{}", b16(VR), b16(VZ), b16(va), 16 - imm));
             } else {
                 e.line(&format!("movi {}, #0", b16(VR)));
             }
@@ -596,12 +614,12 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         }
         SimdKind::ShrBytes => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
+            let va = vsrc(e, fr, VA, args[0]);
             if imm == 0 {
-                vmov(e, VR, VA);
+                vmov(e, VR, va);
             } else if imm < 16 {
                 e.line(&format!("movi {}, #0", b16(VZ)));
-                e.line(&format!("ext {}, {}, {}, #{}", b16(VR), b16(VA), b16(VZ), imm));
+                e.line(&format!("ext {}, {}, {}, #{}", b16(VR), b16(va), b16(VZ), imm));
             } else {
                 e.line(&format!("movi {}, #0", b16(VR)));
             }
@@ -623,10 +641,10 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
                 m[2 * lane + 1] = f;
             }
             let (lo, hi) = bytes128(&m);
-            vload(e, fr, VA, args[0]);
-            vload(e, fr, VB, args[1]);
+            let va = vsrc(e, fr, VA, args[0]);
+            let vb = vsrc(e, fr, VB, args[1]);
             vconst(e, VR, lo, hi);
-            e.line(&format!("bsl {}, {}, {}", b16(VR), b16(VB), b16(VA)));
+            e.line(&format!("bsl {}, {}, {}", b16(VR), b16(vb), b16(va)));
             vstore(e, fr, d, VR);
         }
         // --- crypto: AES -----------------------------------------------
@@ -637,8 +655,8 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // The one AES instruction that means the same on both machines.
         SimdKind::AesImc => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            e.line(&format!("aesimc {}, {}", b16(VR), b16(VA)));
+            let va = vsrc(e, fr, VA, args[0]);
+            e.line(&format!("aesimc {}, {}", b16(VR), b16(va)));
             vstore(e, fr, d, VR);
         }
         // `aeskeygenassist(a, rcon)`:
@@ -654,13 +672,13 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // that puts the round constant in.
         SimdKind::AesKeyGenAssist => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
+            let va = vsrc(e, fr, VA, args[0]);
             // ShiftRows sends octet i to (i + 4*(i mod 4)) mod 16; this is
             // the inverse of that map, as an index vector.
             let inv: [u8; 16] = [0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3];
             let (lo, hi) = bytes128(&inv);
             vconst(e, VT, lo, hi);
-            e.line(&format!("tbl {}, {{{}}}, {}", b16(VR), b16(VA), b16(VT)));
+            e.line(&format!("tbl {}, {{{}}}, {}", b16(VR), b16(va), b16(VT)));
             e.line(&format!("movi {}, #0", b16(VZ)));
             e.line(&format!("aese {}, {}", b16(VR), b16(VZ)));
             let sel: [u8; 16] = [4, 5, 6, 7, 5, 6, 7, 4, 12, 13, 14, 15, 13, 14, 15, 12];
@@ -677,10 +695,10 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // lanes. ARM's `sha256su0 Vd.4S, Vn.4S` is that, word for word.
         SimdKind::Sha256Msg1 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            vload(e, fr, VB, args[1]);
-            vmov(e, VR, VA);
-            e.line(&format!("sha256su0 {}.4s, {}.4s", VR, VB));
+            let va = vsrc(e, fr, VA, args[0]);
+            let vb = vsrc(e, fr, VB, args[1]);
+            vmov(e, VR, va);
+            e.line(&format!("sha256su0 {}.4s, {}.4s", VR, vb));
             vstore(e, fr, d, VR);
         }
         // `sha256msg2(a, b)`:
@@ -691,20 +709,20 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // cheapest — in the general registers.
         SimdKind::Sha256Msg2 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            vload(e, fr, VB, args[1]);
+            let va = vsrc(e, fr, VA, args[0]);
+            let vb = vsrc(e, fr, VB, args[1]);
             // w9 = W16, w10 = W17, w11 = W18, w15 = W19; w13 carries the
             // lane of `a`, w14/w17 are the two rotation temporaries.
             for (out, lane_b, lane_a) in [("x9", 2u8, 0u8), ("x10", 3, 1)] {
-                e.line(&format!("umov {}, {}.s[{}]", w(out), VB, lane_b));
+                e.line(&format!("umov {}, {}.s[{}]", w(out), vb, lane_b));
                 small_sigma(e, out, 17, 19, 10, "x14", "x17");
-                e.line(&format!("umov {}, {}.s[{}]", w("x13"), VA, lane_a));
+                e.line(&format!("umov {}, {}.s[{}]", w("x13"), va, lane_a));
                 e.line(&format!("add {}, {}, {}", w(out), w("x13"), w(out)));
             }
             for (out, src, lane_a) in [("x11", "x9", 2u8), ("x15", "x10", 3)] {
                 e.line(&format!("mov {}, {}", w(out), w(src)));
                 small_sigma(e, out, 17, 19, 10, "x14", "x17");
-                e.line(&format!("umov {}, {}.s[{}]", w("x13"), VA, lane_a));
+                e.line(&format!("umov {}, {}.s[{}]", w("x13"), va, lane_a));
                 e.line(&format!("add {}, {}, {}", w(out), w("x13"), w(out)));
             }
             e.line(&format!("fmov s{}, {}", &VR[1..], w("x9")));
@@ -724,21 +742,21 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // are. Fourteen registers, no memory traffic in between.
         SimdKind::Sha256Rnds2 => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            vload(e, fr, VB, args[1]);
-            vload(e, fr, VC, args[2]);
+            let va = vsrc(e, fr, VA, args[0]);
+            let vb = vsrc(e, fr, VB, args[1]);
+            let vc = vsrc(e, fr, VC, args[2]);
             e.raw("    // __sha256rnds2: two SHA-256 rounds, written out");
             for (r, v, lane) in [
-                ("x0", VB, 3u8), // A
-                ("x1", VB, 2),   // B
-                ("x2", VA, 3),   // C
-                ("x3", VA, 2),   // D
-                ("x4", VB, 1),   // E
-                ("x5", VB, 0),   // F
-                ("x6", VA, 1),   // G
-                ("x7", VA, 0),   // H
-                ("x9", VC, 0),   // WK0
-                ("x10", VC, 1),  // WK1
+                ("x0", vb, 3u8), // A
+                ("x1", vb, 2),   // B
+                ("x2", va, 3),   // C
+                ("x3", va, 2),   // D
+                ("x4", vb, 1),   // E
+                ("x5", vb, 0),   // F
+                ("x6", va, 1),   // G
+                ("x7", va, 0),   // H
+                ("x9", vc, 0),   // WK0
+                ("x10", vc, 1),  // WK1
             ] {
                 e.line(&format!("umov {}, {}.s[{}]", w(r), v, lane));
             }
@@ -784,17 +802,17 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         // chosen halves are moved down first and one `pmull` does the rest.
         SimdKind::Pclmul => {
             let d = need(dst)?;
-            vload(e, fr, VA, args[0]);
-            vload(e, fr, VB, args[1]);
+            let va = vsrc(e, fr, VA, args[0]);
+            let vb = vsrc(e, fr, VB, args[1]);
             if imm & 1 != 0 {
-                e.line(&format!("ext {}, {}, {}, #8", b16(VR), b16(VA), b16(VA)));
+                e.line(&format!("ext {}, {}, {}, #8", b16(VR), b16(va), b16(va)));
             } else {
-                vmov(e, VR, VA);
+                vmov(e, VR, va);
             }
             if imm & 0x10 != 0 {
-                e.line(&format!("ext {}, {}, {}, #8", b16(VT), b16(VB), b16(VB)));
+                e.line(&format!("ext {}, {}, {}, #8", b16(VT), b16(vb), b16(vb)));
             } else {
-                vmov(e, VT, VB);
+                vmov(e, VT, vb);
             }
             e.line(&format!("pmull {}.1q, {}.1d, {}.1d", VR, VR, VT));
             vstore(e, fr, d, VR);

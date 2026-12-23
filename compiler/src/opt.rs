@@ -156,7 +156,7 @@ pub const PASSES: &[PassInfo] = &[
         name: "vectorize",
         scope: Scope::Func,
         debug_preserving: false,
-        what: "SSE2 loop vectorizer (x86-64): reductions, maps and stores over Vec elements with run-time alias checks",
+        what: "loop vectorizer (128 bit, SSE2 or NEON): reductions, maps and stores over Vec elements with run-time alias checks",
     },
     PassInfo {
         name: "sroa",
@@ -222,31 +222,31 @@ pub const PASSES: &[PassInfo] = &[
         name: "rotl",
         scope: Scope::Func,
         debug_preserving: false,
-        what: "shl(x, k) | shr(x, W - k) becomes one rotate left, constant or variable count, u32/u64 (x86-64 only, once, after rotate; env FIRN_NO_ROTL)",
+        what: "shl(x, k) | shr(x, W - k) becomes one rotate left, constant or variable count, u32/u64 (native targets, once, after rotate; env FIRN_NO_ROTL)",
     },
     PassInfo {
         name: "truncmask",
         scope: Scope::Func,
         debug_preserving: false,
-        what: "a truncating cast of (x & M) where M keeps every bit of the narrow type reads x directly (x86-64 only, once, after rotl; env FIRN_NO_TRUNCMASK)",
+        what: "a truncating cast of (x & M) where M keeps every bit of the narrow type reads x directly (native targets, once, after rotl; env FIRN_NO_TRUNCMASK)",
     },
     PassInfo {
         name: "ifconv",
         scope: Scope::Func,
         debug_preserving: false,
-        what: "branch diamonds/triangles whose arms are short and side effect free become selects (cmov); clamp/min/max (x86-64 only, once, after rotl; opt-in env FIRN_IFCONV=1 until select emission fuses the compare)",
+        what: "branch diamonds/triangles whose arms are short and side effect free become selects (cmov); clamp/min/max (native targets, once, after rotl; on x86-64 opt-in with env FIRN_IFCONV=1, where the select does not take the compare itself)",
     },
     PassInfo {
         name: "bitsel",
         scope: Scope::Func,
         debug_preserving: false,
-        what: "GAPS: (e&f)^(~e&g) becomes g^(e&(f^g)), (a&b)^(a&c)^(b&c) becomes (a&(b^c))^(b&c) (x86-64 only, once, after rotate)",
+        what: "GAPS: (e&f)^(~e&g) becomes g^(e&(f^g)), (a&b)^(a&c)^(b&c) becomes (a&(b^c))^(b&c) (native targets, once, after rotate)",
     },
     PassInfo {
         name: "bswapload",
         scope: Scope::Func,
         debug_preserving: false,
-        what: "GAPS: four adjacent byte loads or-ed together become one 32-bit load (+ bswap when big-endian) (x86-64 only, once, after bitsel)",
+        what: "GAPS: four adjacent byte loads or-ed together become one 32-bit load (+ bswap when big-endian) (native targets, once, after bitsel)",
     },
     PassInfo {
         name: "licm",
@@ -264,7 +264,7 @@ pub const PASSES: &[PassInfo] = &[
         name: "memcpy",
         scope: Scope::Func,
         debug_preserving: false,
-        what: "a counting copy loop (u8/u32/u64 elements) becomes one forward block copy, x86-64 only (see docs/LOOP-IDIOMS.md)",
+        what: "a counting copy loop (u8/u32/u64 elements) becomes one forward block copy, native targets (see docs/LOOP-IDIOMS.md)",
     },
     PassInfo {
         name: "unroll",
@@ -856,7 +856,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("rotl", t, n > 0);
     }
-    if cfg.runs("truncmask") && crate::truncmask::enabled() && crate::target::active() == crate::target::Target::X86_64 {
+    if cfg.runs("truncmask") && crate::truncmask::enabled() && crate::target::hosted_native() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {
@@ -872,7 +872,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("truncmask", t, n > 0);
     }
-    if cfg.runs("ifconv") && crate::ifconv::enabled() && crate::target::active() == crate::target::Target::X86_64 {
+    if cfg.runs("ifconv") && crate::ifconv::enabled() && crate::target::hosted_native() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {
@@ -889,8 +889,8 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("ifconv", t, n > 0);
     }
-    // GAPS: bit-select / majority identities (SHA-2 `ch` and `maj`), x86-64 only.
-    if cfg.runs("bitsel") && crate::target::active() == crate::target::Target::X86_64 {
+    // GAPS: bit-select / majority identities (SHA-2 `ch` and `maj`).
+    if cfg.runs("bitsel") && crate::target::hosted_native() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {
@@ -906,7 +906,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("bitsel", t, n > 0);
     }
-    if cfg.runs("bswapload") && crate::target::active() == crate::target::Target::X86_64 {
+    if cfg.runs("bswapload") && crate::target::hosted_native() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {
@@ -922,7 +922,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("bswapload", t, n > 0);
     }
-    if cfg.runs("wrapbr") && crate::target::active() == crate::target::Target::X86_64 {
+    if cfg.runs("wrapbr") && crate::target::hosted_native() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {
@@ -934,7 +934,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("wrapbr", t, n > 0);
     }
-    if cfg.runs("scalephi") && crate::target::active() == crate::target::Target::X86_64 {
+    if cfg.runs("scalephi") && crate::target::hosted_native() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {

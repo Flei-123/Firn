@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-const PROLOGUE_PAIR: &str = "stp x29, x30, [sp, #-16]!";
 const PROLOGUE_FRAME_POINTER: &str = "mov x29, sp";
-const EPILOGUE_PAIR: &str = "ldp x29, x30, [sp], #16";
 const FRAME_REGISTER_TOKENS: [&str; 7] = ["sp", "x29", "x30", "w29", "w30", "lr", "fp"];
 
 fn is_directive_or_comment(trimmed: &str) -> bool {
@@ -27,11 +25,18 @@ fn frame_amount(trimmed: &str, mnemonic: &str) -> Option<u64> {
     trimmed.strip_prefix(mnemonic)?.strip_prefix(" sp, sp, #")?.parse().ok()
 }
 
+/// The octets a prologue reserves together with the x29/x30 pair, and the epilogue line that gives them back.
+fn frame_record(trimmed: &str) -> Option<String> {
+    let step = trimmed.strip_prefix("stp x29, x30, [sp, #-")?.strip_suffix("]!")?;
+    Some(format!("ldp x29, x30, [sp], #{}", step))
+}
+
 fn removable_frame_lines(lines: &[&str], start: usize, end: usize) -> Option<Vec<usize>> {
     let real = real_lines(lines, start, end);
-    if real.len() < 2 || lines[real[0]].trim() != PROLOGUE_PAIR || lines[real[1]].trim() != PROLOGUE_FRAME_POINTER {
+    if real.len() < 2 || lines[real[1]].trim() != PROLOGUE_FRAME_POINTER {
         return None;
     }
+    let epilogue_pair = frame_record(lines[real[0]].trim())?;
     let mut remove = vec![real[0], real[1]];
     let mut first_body = 2;
     let mut reserve = None;
@@ -47,7 +52,7 @@ fn removable_frame_lines(lines: &[&str], start: usize, end: usize) -> Option<Vec
         if t.starts_with("bl ") || t.starts_with("blr ") {
             return None;
         }
-        if t == EPILOGUE_PAIR {
+        if t == epilogue_pair {
             if real.get(pos + 1).map(|&j| lines[j].trim()) != Some("ret") {
                 return None;
             }
@@ -55,7 +60,7 @@ fn removable_frame_lines(lines: &[&str], start: usize, end: usize) -> Option<Vec
             continue;
         }
         if let (Some(n), Some(&next)) = (frame_amount(t, "add"), real.get(pos + 1)) {
-            if reserve == Some(n) && lines[next].trim() == EPILOGUE_PAIR {
+            if reserve == Some(n) && lines[next].trim() == epilogue_pair {
                 remove.push(idx);
                 continue;
             }
@@ -105,6 +110,12 @@ mod tests {
     #[test]
     fn leaf_without_frame_use_loses_prologue_and_epilogue() {
         assert_eq!(strip_leaf_frames(LEAF), ".globl f\nf:\n    add x0, x0, x1\n    ret\n");
+    }
+
+    #[test]
+    fn leaf_with_a_merged_frame_loses_it_too() {
+        let text = ".globl f\nf:\n    stp x29, x30, [sp, #-48]!\n    mov x29, sp\n    mov x0, x1\n    ldp x29, x30, [sp], #48\n    ret\n";
+        assert_eq!(strip_leaf_frames(text), ".globl f\nf:\n    mov x0, x1\n    ret\n");
     }
 
     #[test]

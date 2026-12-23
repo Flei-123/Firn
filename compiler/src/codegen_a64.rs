@@ -75,6 +75,7 @@
 
 use crate::codegen_x86::{block_label, label, Emitter};
 use crate::fir::{BinOp, Block, CmpOp, FTy, Func, Inst, Module, Op, Term, UnOp, Val};
+use crate::a64fold::{Fused, Folds, Operand, Shape};
 use crate::regalloc_a64::{self, RaA64};
 use crate::syscalls;
 use crate::fx::HashMap;
@@ -113,6 +114,8 @@ const ADDR: &str = "x12";
 const T1: &str = "x13";
 /// second helper (store status of the atomic loops)
 const T2: &str = "x14";
+/// address of an indirect call; nothing that places arguments touches it
+const CALL_TARGET: &str = "x16";
 
 /// The 32-bit name of a 64-bit register.
 pub(crate) fn w(r: &str) -> String {
@@ -199,10 +202,15 @@ pub(crate) struct Frame {
     /// rescues the callee-saved registers it hands out. It sits directly
     /// above the outgoing argument area and below the value slots.
     saved_at: u64,
-    pub(crate) fold: crate::a64addr::AddrFold,
-    pub(crate) shifts: crate::a64shift::ShiftFold,
-    zloaded: HashMap<Val, u32>,
+    /// x29/x30 are part of `size` and sit at `[sp]`, instead of above the frame
+    record_inside: bool,
+    folds: Folds,
 }
+
+/// Octets of the saved x29/x30 pair.
+const FRAME_RECORD: u64 = 16;
+/// Largest step of `stp`/`ldp` with write-back.
+const MAX_PAIR_WRITEBACK: u64 = 504;
 
 /// Marker in `Frame::slot`: this value has NO slot, it lives in a register
 /// or is rebuilt from an immediate (ROUND BILLIG, compact frames).
@@ -259,6 +267,19 @@ fn present_values(f: &Func) -> Vec<bool> {
     present
 }
 
+/// Constants with exactly one definition: after phi elimination a value can be written from several blocks.
+fn single_constants(f: &Func, defs: &[u32]) -> HashMap<Val, i128> {
+    let mut consts = HashMap::default();
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let (Some(d), Op::Const(c)) = (i.dst, &i.op) {
+            if defs[d as usize] == 1 {
+                consts.insert(d, i.ty.truncate(*c));
+            }
+        }
+    }
+    consts
+}
+
 fn layout(f: &Func) -> Frame {
     let n = f.val_types.len();
     // ROUND BILLIG, COMPACT FRAMES. The allocation comes FIRST, so that a
@@ -274,15 +295,19 @@ fn layout(f: &Func) -> Frame {
     // really sit in memory has far fewer of those holes, and it is a lot
     // smaller: `gc_collect` 384 -> 176 octets, `__gc_collect_now`
     // 1472 -> 768 (docs/ROUND-A64-REGALLOC.md, third finding).
-    let ra = regalloc_a64::allocate(f);
+    let defs = crate::usecount::definitions(f);
+    let consts = single_constants(f, &defs);
+    let folds = Folds::analyse(f, &consts);
+    let ra = regalloc_a64::allocate(f, &folds);
     let mut slot = vec![NO_SLOT; n];
     let mut cursor = 0u64;
     let present = present_values(f);
     for (idx, s) in slot.iter_mut().enumerate() {
-        if ra.reg(idx as Val).is_some() || ra.imm(idx as Val).is_some() || ra.freg(idx as Val).is_some() {
+        let v = idx as Val;
+        if ra.reg(v).is_some() || ra.imm(v).is_some() || ra.freg(v).is_some() || ra.vreg(v).is_some() {
             continue;
         }
-        if !present[idx] {
+        if !present[idx] || folds.is_folded(Some(v)) {
             continue;
         }
         // ROUND 91: a `v128` value needs SIXTEEN octets, and it wants them at
@@ -298,7 +323,6 @@ fn layout(f: &Func) -> Frame {
         *s = cursor;
     }
     let mut alloca_off: Vec<Option<u64>> = vec![None; n];
-    let mut consts: HashMap<Val, i128> = HashMap::default();
     let mut outgoing = 0u64;
     for b in &f.blocks {
         if b.id != f.entry() && b.insts.iter().any(|i| matches!(i.op, Op::Alloca { .. })) {
@@ -317,21 +341,8 @@ fn layout(f: &Func) -> Frame {
     // ROUND 92: only a value with EXACTLY ONE definition is the constant its
     // `const` instruction names. After `phi.rs` a value can be written from
     // several blocks -- see the long note in `regalloc.rs::immediate_consts`.
-    let mut defs: HashMap<Val, u32> = HashMap::default();
     for b in &f.blocks {
         for i in &b.insts {
-            if let Some(d) = i.dst {
-                *defs.entry(d).or_insert(0) += 1;
-            }
-        }
-    }
-    for b in &f.blocks {
-        for i in &b.insts {
-            if let (Some(d), Op::Const(c)) = (i.dst, &i.op) {
-                if defs.get(&d).copied().unwrap_or(0) == 1 {
-                    consts.insert(d, i.ty.truncate(*c));
-                }
-            }
             // ROUND ARM-FREESTANDING -- the inline assembler stages its
             // operands in the SAME area. `sp` never moves in this backend
             // (that is what keeps every slot access one instruction), so an
@@ -363,20 +374,25 @@ fn layout(f: &Func) -> Frame {
     // (`size - slot`), and the arguments from the bottom. The gap in between
     // was padding until this round.
     let saved_bytes = align_up(8 * (ra.saved.len() + ra.fsaved.len()) as u64, 16);
-    let mut fold = crate::a64addr::analyse(f, &consts);
-    let shifts = crate::a64shift::analyse(f, &consts, &fold.dead);
-    fold.dead.extend(shifts.dead.iter().copied());
+    // The pair x29/x30 at the very bottom lets one `stp [sp, #-size]!` do the whole prologue. Outgoing arguments need
+    // that place, and the pre-index form reaches 512 octets.
+    let small = align_up(FRAME_RECORD + saved_bytes + cursor, 16);
+    let record_inside = outgoing == 0 && !f.interrupt && small <= MAX_PAIR_WRITEBACK;
+    let (size, saved_at) = if record_inside {
+        (small, FRAME_RECORD)
+    } else {
+        (align_up(cursor + outgoing + saved_bytes, 16), outgoing)
+    };
     Frame {
         slot,
         alloca_off,
-        size: align_up(cursor + outgoing + saved_bytes, 16),
+        size,
+        record_inside,
         outgoing,
         consts,
         ra,
-        saved_at: outgoing,
-        fold,
-        shifts,
-        zloaded: crate::a64ext::zero_extended_loads(f),
+        saved_at,
+        folds,
     }
 }
 
@@ -478,6 +494,11 @@ pub(crate) fn load_full(e: &mut Emitter, fr: &Frame, r: &str, v: Val) {
         fp_bits_out(e, r, dn, single);
         return;
     }
+    // `sp` never moves, so the address of a local is one `add` away: cheaper than a slot that holds it.
+    if let Some(off) = fr.alloca(v) {
+        add_imm(e, r, "sp", off);
+        return;
+    }
     let m = at(e, fr, v, 8);
     e.line(&format!("ldr {}, {}", r, m));
 }
@@ -526,7 +547,15 @@ fn load_ext(e: &mut Emitter, fr: &Frame, r: &str, v: Val, ty: FTy, to_bits: u32)
         return;
     }
     if let Some(rr) = fr.ra.reg(v) {
-        ext_reg(e, r, rr, ty, to_bits);
+        if fr.folds.widths.is_widened(v, ty) {
+            load_full(e, fr, r, v);
+        } else {
+            ext_reg(e, r, rr, ty, to_bits);
+        }
+        return;
+    }
+    if fr.alloca(v).is_some() {
+        load_full(e, fr, r, v);
         return;
     }
     if let Some((dn, single)) = fr.ra.freg(v) {
@@ -614,25 +643,34 @@ fn ext_reg(e: &mut Emitter, dst: &str, src: &str, ty: FTy, to_bits: u32) {
 /// the one into the other, and they are used only where the whole operation
 /// is a SINGLE instruction that reads all its sources before it writes its
 /// target -- then `d == a` is harmless and needs no ordering rule.
-fn mem_operand(e: &mut Emitter, fr: &Frame, addr: Val) -> String {
-    use crate::a64addr::Shape;
-    if let Some(fd) = fr.fold.access.get(&addr) {
-        let rb = src(e, fr, fd.base, B);
-        return match &fd.shape {
-            Shape::Imm(0) => format!("[{}]", rb),
-            Shape::Imm(c) => format!("[{}, #{}]", rb, c),
-            Shape::Index { idx, shift } => {
-                let ri = src(e, fr, *idx, C);
-                if *shift == 0 {
-                    format!("[{}, {}]", rb, ri)
-                } else {
-                    format!("[{}, {}, lsl #{}]", rb, ri, shift)
-                }
+pub(crate) fn mem_operand(e: &mut Emitter, fr: &Frame, addr: Val, ty: FTy) -> String {
+    let Some(a) = fr.folds.access.get(&addr) else {
+        return format!("[{}]", src(e, fr, addr, B));
+    };
+    match (&a.shape, fr.alloca(a.base)) {
+        (Shape::Imm(c), Some(off)) => at_base(e, "sp", off.wrapping_add(*c as u64), (ty.bits().max(8) / 8) as u64),
+        (Shape::Imm(0), None) => format!("[{}]", src(e, fr, a.base, B)),
+        (Shape::Imm(c), None) => format!("[{}, #{}]", src(e, fr, a.base, B), c),
+        (Shape::Index { idx, shift, narrow }, _) => {
+            let rb = src(e, fr, a.base, B);
+            let ri = src(e, fr, *idx, C);
+            match (narrow, shift) {
+                (Some(t), 0) => format!("[{}, {}, {}]", rb, w(ri), extension(*t)),
+                (Some(t), k) => format!("[{}, {}, {} #{}]", rb, w(ri), extension(*t), k),
+                (None, 0) => format!("[{}, {}]", rb, ri),
+                (None, k) => format!("[{}, {}, lsl #{}]", rb, ri, k),
             }
-        };
+        }
     }
-    let rb = src(e, fr, addr, B);
-    format!("[{}]", rb)
+}
+
+/// The register extension of a 32-bit operand.
+fn extension(t: FTy) -> &'static str {
+    if t.signed() {
+        "sxtw"
+    } else {
+        "uxtw"
+    }
 }
 
 fn src(e: &mut Emitter, fr: &Frame, v: Val, scratch: &'static str) -> &'static str {
@@ -656,12 +694,7 @@ fn src_ext(
     bits: u32,
     scratch: &'static str,
 ) -> &'static str {
-    if ty.bits().max(8) >= bits {
-        if let Some(r) = fr.ra.reg(v) {
-            return r;
-        }
-    }
-    if !ty.signed() && fr.zloaded.get(&v).map_or(false, |w| *w <= ty.bits().max(8)) {
+    if ty.bits().max(8) >= bits || fr.folds.widths.is_widened(v, ty) {
         if let Some(r) = fr.ra.reg(v) {
             return r;
         }
@@ -975,12 +1008,13 @@ fn load_args(e: &mut Emitter, f: &Func, fr: &Frame, args: &[Val], spot: &[Option
             }
         }
     }
-    for (k, a) in args.iter().enumerate() {
-        if let Some(r) = spot[k] {
-            if !r.starts_with('d') {
-                load_full(e, fr, r, *a);
-            }
-        }
+    let int = args.iter().zip(spot).filter_map(|(a, s)| Some((*a, s.filter(|r| r.starts_with('x'))?)));
+    let (held, rest): (Vec<_>, Vec<_>) = int.partition(|(a, _)| fr.ra.reg(*a).is_some());
+    let moves: Vec<_> = held.iter().filter_map(|(a, r)| Some((*r, fr.ra.reg(*a)?))).collect();
+    crate::a64moves::emit_parallel(e, &moves, A);
+    // Slots and constants last: they overwrite argument registers but read none.
+    for (a, r) in rest {
+        load_full(e, fr, r, a);
     }
 }
 
@@ -1159,9 +1193,10 @@ fn emit_func(e: &mut Emitter, f: &Func) -> Result<(), String> {
             e.line(&format!("stp {}, {}, [sp, #{}]", a, b, 16 * k));
         }
     }
-    e.line("stp x29, x30, [sp, #-16]!");
+    let record_step = if fr.record_inside { fr.size } else { FRAME_RECORD };
+    e.line(&format!("stp x29, x30, [sp, #-{}]!", record_step));
     e.line("mov x29, sp");
-    if fr.size > 0 {
+    if fr.size > 0 && !fr.record_inside {
         if fr.size <= 4095 {
             e.line(&format!("sub sp, sp, #{}", fr.size));
         } else {
@@ -1189,6 +1224,19 @@ fn emit_func(e: &mut Emitter, f: &Func) -> Result<(), String> {
     let (spot, stack_vals) = place_args(f, &pvals);
     let (stack_offs, _) = crate::codegen_x86::stack_offsets(f, &stack_vals);
     let mut stack_i = 0usize;
+    // Parameters without a register leave first, then the moves among the registers, then the stack arguments.
+    let homes: Vec<_> = pvals.iter().map(|v| fr.ra.reg(*v)).collect();
+    for (i, r) in spot.iter().enumerate() {
+        if let (Some(r), None) = (r.filter(|r| r.starts_with('x')), homes[i]) {
+            store_dst(e, &fr, i as Val, r);
+        }
+    }
+    let moves: Vec<_> = homes
+        .iter()
+        .zip(&spot)
+        .filter_map(|(home, s)| Some(((*home)?, s.filter(|r| r.starts_with('x'))?)))
+        .collect();
+    crate::a64moves::emit_parallel(e, &moves, A);
     for (i, _t) in f.params.iter().enumerate() {
         match spot[i] {
             Some(r) if r.starts_with('d') => {
@@ -1198,10 +1246,10 @@ fn emit_func(e: &mut Emitter, f: &Func) -> Result<(), String> {
                     store_fp(e, &fr, i as Val, r, f.params[i] == FTy::F32);
                 }
             }
-            Some(r) => store_dst(e, &fr, i as Val, r),
+            Some(_) => {}
             None => {
                 // Incoming stack arguments sit ABOVE the saved x29/x30 pair.
-                let off = 16 + stack_offs[stack_i];
+                let off = record_step + stack_offs[stack_i];
                 stack_i += 1;
                 if f.params[i] == FTy::V128 {
                     let m = at_base(e, "x29", off, 16);
@@ -1220,9 +1268,13 @@ fn emit_func(e: &mut Emitter, f: &Func) -> Result<(), String> {
     // collide -- the same rule (and the same struct) the x86 side uses.
     let mut site = crate::panic_rt::SiteCounter::new(&f.name);
     let fusable = fusable_compares(f);
-    for (k, b) in f.blocks.iter().enumerate() {
+    let threaded = crate::a64layout::thread_jumps(f, &fr.folds, &fr.ra);
+    let f = threaded.as_ref().map_or(f, |t| &t.func);
+    let order = crate::a64layout::order(f, threaded.as_ref());
+    for (k, &bi) in order.iter().enumerate() {
+        let b = &f.blocks[bi];
         e.raw(&format!("{}:", block_label(&f.name, b.id)));
-        let next = f.blocks.get(k + 1).map(|n| n.id);
+        let next = order.get(k + 1).map(|&n| f.blocks[n].id);
         emit_block(e, f, &fr, b, next, fusable[b.id as usize], &mut site)?;
     }
     Ok(())
@@ -1309,15 +1361,76 @@ fn inv_cc(cc: &str) -> &'static str {
     }
 }
 
-/// A conditional branch on `cc` with the two targets of a `brcond`; the target that is the next block in
-/// the output is not branched to.
-fn cond_branch(e: &mut Emitter, f: &Func, cc: &str, then_bb: u32, else_bb: u32, next: Option<u32>) {
-    if Some(else_bb) == next {
-        e.line(&format!("b.{} {}", cc, block_label(&f.name, then_bb)));
-    } else if Some(then_bb) == next {
-        e.line(&format!("b.{} {}", inv_cc(cc), block_label(&f.name, else_bb)));
-    } else {
-        e.line(&format!("b.{} {}", cc, block_label(&f.name, then_bb)));
+/// What a conditional branch looks at.
+enum BranchTest {
+    Flags(&'static str),
+    /// `cbz` (`when_zero`) or `cbnz`
+    Zero { reg: String, when_zero: bool },
+    /// `tbnz` (`when_set`) or `tbz`
+    Bit { reg: String, bit: u32, when_set: bool },
+}
+
+impl BranchTest {
+    fn inverted(self) -> BranchTest {
+        match self {
+            BranchTest::Flags(cc) => BranchTest::Flags(inv_cc(cc)),
+            BranchTest::Zero { reg, when_zero } => BranchTest::Zero { reg, when_zero: !when_zero },
+            BranchTest::Bit { reg, bit, when_set } => BranchTest::Bit { reg, bit, when_set: !when_set },
+        }
+    }
+
+    fn emit(&self, e: &mut Emitter, target: &str) {
+        e.line(&match self {
+            BranchTest::Flags(cc) => format!("b.{} {}", cc, target),
+            BranchTest::Zero { reg, when_zero: true } => format!("cbz {}, {}", reg, target),
+            BranchTest::Zero { reg, when_zero: false } => format!("cbnz {}, {}", reg, target),
+            BranchTest::Bit { reg, bit, when_set: true } => format!("tbnz {}, #{}, {}", reg, bit, target),
+            BranchTest::Bit { reg, bit, when_set: false } => format!("tbz {}, #{}, {}", reg, bit, target),
+        });
+    }
+}
+
+/// `tbz` reaches 32 KiB. The emitter writes far less than that for this many instructions.
+const MAX_INSTS_FOR_BIT_TEST: usize = 256;
+
+/// A comparison with zero needs no `cmp`: the branch tests the register itself. `at` is the compare: nothing
+/// between it and the branch may write that register, and that includes the clearing of a dead pointer.
+fn register_test(f: &Func, fr: &Frame, op: CmpOp, ty: FTy, a: Val, b: Val, at: (&Block, usize)) -> Option<BranchTest> {
+    if ty.is_float() || fr.ra.imm(b) != Some(0) || !(ty.bits() >= 32 || fr.folds.widths.is_widened(a, ty)) {
+        return None;
+    }
+    let r = fr.ra.reg(a)?;
+    let rewritten = |i: &Inst| {
+        i.dst.map_or(false, |d| fr.ra.reg(d) == Some(r))
+            && !fr.folds.as_move(i).map_or(false, |s| fr.ra.reg(s) == Some(r))
+    };
+    let (block, from) = at;
+    let cleared = |ii: usize| fr.ra.clear_after(block.id as usize, ii).contains(&r);
+    if block.insts[from + 1..].iter().any(rewritten) || (from..block.insts.len()).any(cleared) {
+        return None;
+    }
+    let bits = if ty.bits() > 32 { 64 } else { 32 };
+    let reg = rw(r, bits);
+    match (op, ty.signed()) {
+        (CmpOp::Eq, _) | (CmpOp::Le, false) => Some(BranchTest::Zero { reg, when_zero: true }),
+        (CmpOp::Ne, _) | (CmpOp::Gt, false) => Some(BranchTest::Zero { reg, when_zero: false }),
+        (CmpOp::Lt | CmpOp::Ge, true) if ty.bits() >= 32 => {
+            let small = f.blocks.iter().map(|b| b.insts.len()).sum::<usize>() <= MAX_INSTS_FOR_BIT_TEST;
+            small.then(|| BranchTest::Bit { reg, bit: bits - 1, when_set: op == CmpOp::Lt })
+        }
+        _ => None,
+    }
+}
+
+/// A conditional branch with the two targets of a `brcond`; the target that is the next block in the output is not
+/// branched to.
+fn cond_branch(e: &mut Emitter, f: &Func, test: BranchTest, then_bb: u32, else_bb: u32, next: Option<u32>) {
+    if Some(then_bb) == next {
+        test.inverted().emit(e, &block_label(&f.name, else_bb));
+        return;
+    }
+    test.emit(e, &block_label(&f.name, then_bb));
+    if Some(else_bb) != next {
         e.line(&format!("b {}", block_label(&f.name, else_bb)));
     }
 }
@@ -1329,6 +1442,11 @@ fn emit_epilogue(e: &mut Emitter, fr: &Frame, interrupt: bool) {
     for (k, r) in fr.ra.fsaved.iter().enumerate() {
         let m = at_base(e, "sp", fr.saved_at + 8 * (fr.ra.saved.len() + k) as u64, 8);
         e.line(&format!("ldr {}, {}", r, m));
+    }
+    if fr.record_inside {
+        e.line(&format!("ldp x29, x30, [sp], #{}", fr.size));
+        e.line("ret");
+        return;
     }
     if fr.size > 0 {
         if fr.size <= 4095 {
@@ -1421,18 +1539,19 @@ fn emit_block(
     site: &mut crate::panic_rt::SiteCounter,
 ) -> Result<(), String> {
     let bi = b.id as usize;
-    let mut fused_cc: Option<&'static str> = None;
+    let mut test: Option<BranchTest> = None;
     let fused_at = if fused { fusable_cmp_index(b) } else { None };
     let mut deferred: Vec<&'static str> = Vec::new();
     for (ii, i) in b.insts.iter().enumerate() {
-        if fr.fold.skips(i.dst) {
+        if fr.folds.is_folded(i.dst) {
             deferred.extend(fr.ra.clear_after(bi, ii).iter().copied());
             continue;
         }
         if fused && Some(ii) == fused_at {
             // the compare feeds the branch of this block: flags only, no boolean
             if let Op::Cmp { op, ty: oty, a, b: rb } = &i.op {
-                fused_cc = Some(emit_cmp_flags(e, fr, *op, *oty, *a, *rb));
+                test = register_test(f, fr, *op, *oty, *a, *rb, (b, ii))
+                    .or_else(|| Some(BranchTest::Flags(emit_cmp_flags(e, fr, *op, *oty, *a, *rb))));
             }
         } else {
             emit_inst(e, f, fr, i, site)?;
@@ -1459,10 +1578,11 @@ fn emit_block(
             }
         }
         Term::Switch { .. } => emit_switch(e, f, fr, &b.term)?,
-        Term::BrCond { then_bb, else_bb, .. } if fused_cc.is_some() => {
-            cond_branch(e, f, fused_cc.unwrap_or("ne"), *then_bb, *else_bb, next);
-        }
         Term::BrCond { cond, then_bb, else_bb } => {
+            if let Some(test) = test {
+                cond_branch(e, f, test, *then_bb, *else_bb, next);
+                return Ok(());
+            }
             // SPEC §9.2 — the same rule as on x86: inside `#[constant_time]`
             // no conditional branch may depend on a secret value.
             if f.constant_time && f.is_secret(*cond) {
@@ -1479,15 +1599,8 @@ fn emit_block(
                     f.val_ty(*cond).name()
                 ));
             }
-            load_zx(e, fr, A, *cond, 8);
-            if Some(*then_bb) == next {
-                e.line(&format!("cbz {}, {}", w(A), block_label(&f.name, *else_bb)));
-            } else {
-                e.line(&format!("cbnz {}, {}", w(A), block_label(&f.name, *then_bb)));
-                if Some(*else_bb) != next {
-                    e.line(&format!("b {}", block_label(&f.name, *else_bb)));
-                }
-            }
+            let rc = src_ext(e, fr, *cond, FTy::Bool, 32, A);
+            cond_branch(e, f, BranchTest::Zero { reg: w(rc), when_zero: false }, *then_bb, *else_bb, next);
         }
         Term::Ret(v) => {
             if let Some(v) = v {
@@ -1735,7 +1848,8 @@ fn emit_inst(
             load_full(e, fr, A, *a);
             match op {
                 UnOp::Neg => e.line(&format!("neg {}, {}", rw(A, bits), rw(A, bits))),
-                UnOp::Sqrt | UnOp::Bits | UnOp::Bswap => unreachable!(),
+                UnOp::Bswap => e.line(&format!("rev {}, {}", w(A), w(A))),
+                UnOp::Sqrt | UnOp::Bits => unreachable!(),
                 UnOp::Not => {
                     if ty == FTy::Bool {
                         e.line(&format!("eor {}, {}, #1", w(A), w(A)));
@@ -1794,7 +1908,11 @@ fn emit_inst(
                 e.line(&format!("cset {}, ne", w(A)));
             } else {
                 if let Some(rd) = fr.ra.reg(d) {
-                    load_ext(e, fr, rd, *src, *from, 64);
+                    if fr.folds.as_move(i).is_some() {
+                        load_full(e, fr, rd, *src);
+                    } else {
+                        load_ext(e, fr, rd, *src, *from, 64);
+                    }
                     return Ok(());
                 }
                 load_ext(e, fr, A, *src, *from, 64);
@@ -1808,16 +1926,10 @@ fn emit_inst(
         }
         Op::Alloca { .. } => {
             let d = i.dst.ok_or("internal error: alloca without target")?;
-            // ROUND BILLIG: a promoted cell has no storage and no address --
-            // `promotable_cells` has proven that the address never leaves the
-            // direct operand of a `load`/`store`, and both of those are
-            // intercepted above. So there is nothing to compute here.
-            if fr.ra.cell(d).is_some() {
-                return Ok(());
-            }
             let off = fr.alloca(d).ok_or("internal error: alloca without space")?;
-            add_imm(e, A, "sp", off);
-            store_dst(e, fr, d, A);
+            if let Some(r) = fr.ra.reg(d) {
+                add_imm(e, r, "sp", off);
+            }
         }
         Op::Load { addr } | Op::MmioLoad { addr } => {
             let d = i.dst.ok_or("internal error: load without target")?;
@@ -1827,33 +1939,15 @@ fn emit_inst(
                 return Ok(());
             }
             let bits = ty.bits().max(8);
-            // ROUND BILLIG -- THE PROMOTED CELL. An `alloca` of at most eight
-            // octets whose address never leaves the direct operand of a
-            // `load`/`store` needs no memory at all: it IS a register. That
-            // is what replaces the phi nodes FIR does not have, and it is
-            // what brings the counter of a `while` loop into a register
-            // (`regalloc.rs`, step 2 -- the same rule, the same analysis).
-            if let Some((cr, _ct)) = fr.ra.cell(*addr) {
-                // `ldrb`/`ldrh`/`ldr w` widen with ZEROES. Out of the
-                // register it has to be the same widening, or a stored -1 as
-                // u8 would come back as -1 instead of 255.
-                if let Some(dr) = fr.ra.reg(d) {
-                    zx_between(e, dr, cr, bits);
-                } else {
-                    zx_between(e, A, cr, bits);
-                    store_dst(e, fr, d, A);
-                }
-                return Ok(());
-            }
             // ROUND FREG: a float with a `d` register is loaded straight into it.
             if ty.is_float() {
                 if let Some((dn, _)) = fr.ra.freg(d) {
-                    let mem = mem_operand(e, fr, *addr);
+                    let mem = mem_operand(e, fr, *addr, ty);
                     e.line(&format!("ldr {}, {}", fname(dn, ty == FTy::F32), mem));
                     return Ok(());
                 }
             }
-            let mem = mem_operand(e, fr, *addr);
+            let mem = mem_operand(e, fr, *addr, ty);
             let rd = dreg(fr, d, A);
             match bits {
                 8 => e.line(&format!("ldrb {}, {}", w(rd), mem)),
@@ -1868,22 +1962,15 @@ fn emit_inst(
                 crate::simd_a64::emit_ptr_store(e, fr, *addr, *val);
                 return Ok(());
             }
-            // ROUND BILLIG: into the cell register instead of into memory.
-            // The FULL word goes in; the reading side widens out of the low
-            // bits, exactly as `ldrb` after `strb` does.
-            if let Some((cr, _ct)) = fr.ra.cell(*addr) {
-                load_full(e, fr, cr, *val);
-                return Ok(());
-            }
             if ty.is_float() {
                 if let Some((vn, _)) = fr.ra.freg(*val) {
-                    let mem = mem_operand(e, fr, *addr);
+                    let mem = mem_operand(e, fr, *addr, ty);
                     e.line(&format!("str {}, {}", fname(vn, ty == FTy::F32), mem));
                     return Ok(());
                 }
             }
-            let mem = mem_operand(e, fr, *addr);
-            let rv = src(e, fr, *val, A);
+            let mem = mem_operand(e, fr, *addr, ty);
+            let rv = src_or_zero(e, fr, *val, A);
             let bits = ty.bits().max(8);
             match bits {
                 8 => e.line(&format!("strb {}, {}", w(rv), mem)),
@@ -1916,11 +2003,10 @@ fn emit_inst(
         }
         Op::CallIndirect { target, args } => {
             let (spot, _stack) = place_args(f, args);
+            // Before the arguments: the target may sit in an argument register.
+            load_full(e, fr, CALL_TARGET, *target);
             load_args(e, f, fr, args, &spot);
-            // x9 is no argument register — the target may be loaded last
-            // without destroying anything that is already in place.
-            load_full(e, fr, A, *target);
-            e.line(&format!("blr {}", A));
+            e.line(&format!("blr {}", CALL_TARGET));
             if let Some(d) = i.dst {
                 if ty == FTy::V128 {
                     crate::simd_a64::vstore(e, fr, d, "v0");
@@ -1961,12 +2047,7 @@ fn emit_inst(
         Op::Select { cond, a, b } => {
             // Data independent choice: `csel`, never a branch (SPEC §9.2).
             let d = i.dst.ok_or("internal error: select without target")?;
-            load_full(e, fr, C, *cond);
-            load_full(e, fr, B, *a);
-            load_full(e, fr, A, *b);
-            e.line(&format!("tst {}, #255", C));
-            e.line(&format!("csel {}, {}, {}, ne", A, B, A));
-            store_dst(e, fr, d, A);
+            emit_select(e, fr, *cond, *a, *b, d);
         }
         // ROUND 92 -- see the same arm in `codegen_x86.rs`. This machine has
         // no register allocation at all, so every value lives in the frame
@@ -2622,6 +2703,60 @@ fn emit_syscall(e: &mut Emitter, fr: &Frame, i: &Inst, args: &[Val]) -> Result<(
     Ok(())
 }
 
+fn emit_fused(e: &mut Emitter, fr: &Frame, op: BinOp, bits: u32, fused: &Fused, d: Val) {
+    let m = match op {
+        BinOp::Add => "add",
+        BinOp::Sub => "sub",
+        BinOp::And => "and",
+        BinOp::Or => "orr",
+        _ => "eor",
+    };
+    let ro = rw(src(e, fr, fused.other, A), bits);
+    let rd = dreg(fr, d, A);
+    let target = rw(rd, bits);
+    match &fused.operand {
+        Operand::Shifted { source, mnemonic, amount } => {
+            let rs = rw(src(e, fr, *source, B), bits);
+            e.line(&format!("{} {}, {}, {}, {} #{}", m, target, ro, rs, mnemonic, amount));
+        }
+        Operand::Widened { source, from } => {
+            let rs = w(src(e, fr, *source, B));
+            e.line(&format!("{} {}, {}, {}, {}", m, target, ro, rs, extension(*from)));
+        }
+        Operand::Product { a, b } => {
+            let ra = rw(src(e, fr, *a, B), bits);
+            let rb = rw(src(e, fr, *b, C), bits);
+            let m = if op == BinOp::Add { "madd" } else { "msub" };
+            e.line(&format!("{} {}, {}, {}, {}", m, target, ra, rb, ro));
+        }
+    }
+    commit(e, fr, d, rd);
+}
+
+fn emit_select(e: &mut Emitter, fr: &Frame, cond: Val, a: Val, b: Val, d: Val) {
+    let cc = match fr.folds.conditions.get(&cond) {
+        Some(c) => emit_cmp_flags(e, fr, c.op, c.ty, c.a, c.b),
+        None => {
+            let rc = src(e, fr, cond, C);
+            e.line(&format!("tst {}, #255", w(rc)));
+            "ne"
+        }
+    };
+    let ra = src_or_zero(e, fr, a, B);
+    let rb = src_or_zero(e, fr, b, A);
+    let rd = dreg(fr, d, A);
+    e.line(&format!("csel {}, {}, {}, {}", rd, ra, rb, cc));
+    commit(e, fr, d, rd);
+}
+
+/// Like `src`, but a zero costs no instruction.
+fn src_or_zero(e: &mut Emitter, fr: &Frame, v: Val, scratch: &'static str) -> &'static str {
+    if fr.ra.imm(v) == Some(0) {
+        return "xzr";
+    }
+    src(e, fr, v, scratch)
+}
+
 fn emit_bin(
     e: &mut Emitter,
     fr: &Frame,
@@ -2654,19 +2789,8 @@ fn emit_bin(
         fcommit(e, fr, d, rd, single);
         return Ok(());
     }
-    if let Some(sh) = fr.shifts.fused.get(&d) {
-        let m = match op {
-            BinOp::Add => "add",
-            BinOp::Sub => "sub",
-            BinOp::And => "and",
-            BinOp::Or => "orr",
-            _ => "eor",
-        };
-        let ro = src(e, fr, sh.other, A);
-        let rs = src(e, fr, sh.source, B);
-        let rd = dreg(fr, d, A);
-        e.line(&format!("{} {}, {}, {}, {} #{}", m, rw(rd, bits), rw(ro, bits), rw(rs, bits), sh.mnemonic, sh.amount));
-        commit(e, fr, d, rd);
+    if let Some(fused) = fr.folds.fused.get(&d) {
+        emit_fused(e, fr, op, bits, fused, d);
         return Ok(());
     }
     match op {

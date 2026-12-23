@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! **GAPS — bit-select and majority identities (x86-64 only).**
+//! **GAPS — bit-select and majority identities.**
 //!
 //! SHA-2 style code spells the two round functions the long way:
 //!

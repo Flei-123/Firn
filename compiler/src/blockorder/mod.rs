@@ -9,7 +9,7 @@ mod tests;
 
 use crate::fir::Func;
 
-pub(crate) use thread::thread_empty_blocks;
+pub(crate) use thread::{thread_empty_blocks, Threaded};
 
 const MIN_BLOCKS: usize = 3;
 const MAX_BLOCKS: usize = 4096;

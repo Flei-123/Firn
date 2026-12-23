@@ -352,6 +352,11 @@ pub fn arch() -> Arch {
     active().arch()
 }
 
+/// The hosted 64-bit register machines. Late passes that only rewrite FIR ask this, not one machine by name.
+pub fn hosted_native() -> bool {
+    matches!(active(), Target::X86_64 | Target::Aarch64)
+}
+
 pub fn freestanding() -> bool {
     active().is_freestanding()
 }
