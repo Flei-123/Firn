@@ -103,6 +103,13 @@ update_server() {
     PATH=$CLIENT_BIN:$PATH firn update > "$W/update.log" 2>&1 || fail "firn update failed after publish" "$W/update.log"
 }
 
+# The whole test suite takes hours: its own unit, a report only, publication never waits for it.
+start_full_suite() {
+    cp "$WT/tools/gate/full_report.sh" "$STATE/full_report.sh"
+    systemd-run --no-block --collect --unit="firn-full-suite-$STAMP" --setenv=HOME=/root --nice=19 \
+        bash "$STATE/full_report.sh" "$COMMIT" || say "full suite not started (report only)"
+}
+
 prepare_worktree
 nothing_new && exit 0
 build
@@ -110,4 +117,5 @@ run_gates
 publish
 update_server
 write_report green "Published $VERSION (linux-x86_64, $WIN_PLATFORM); server updated." "$W/update.log"
+start_full_suite
 say "done"

@@ -44,13 +44,8 @@ fi
 FAIL=0
 note() { echo "  FAIL  $1"; FAIL=$((FAIL + 1)); }
 
-# Every `.fi` file of the project, without the deliberately broken ones in
-# tests/lexneg/ (they do not scan -- that is what they are there for) and
-# without the symbolic links (bin/ points into lib/firnc1/).
 sources() {
-    # tests/stable is frozen by MANIFEST.sha256: a new canonical shape must not rewrite it
-    find lib bin tests demos examples bench tools -name '*.fi' -not -type l \
-        -not -path 'tests/lexneg/*' -not -path 'tests/stable/*' | sort
+    bash tools/fmt/sources.sh
 }
 
 # The same, but WITH the symbolic links: the copy of the tree needs
