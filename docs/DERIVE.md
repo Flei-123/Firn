@@ -11,7 +11,7 @@ Implementation: a text pass in the lexer entry, firnc0 `compiler/src/derive/`, f
 | `Ord` | `fn cmp(*self, o: T) -> i64` (so `a < b` works on structs), enums compare variant index first | `<` `>` (str, bool handled directly) |
 | `Hash` | `fn hash(*self) -> u64` | `hash()` (interface `Hash`: ints, bool; `str` directly; no floats) |
 | `Clone` | `fn clone(*self) -> T` | `clone()` (interface `Clone`: ints, floats, bool; `str` copied) |
-| `Json` | `fn to_json(*self) -> str`: structs `{"a":1,"b":"x"}`, enums `"Unit"` or `{"Var":[1,2]}` (firnc0 only) | `to_json()` (interface `Serialize` in `std.derive`: ints, floats, bool; `str` escaped directly) |
+| `Json` | `fn to_json(*self) -> str`: structs `{"a":1,"b":"x"}`, enums `"Unit"` or `{"Var":[1,2]}` (both compilers) | `to_json()` (interface `Serialize` in `std.derive`: ints, floats, bool; `str` escaped directly) |
 | `Default` | `Name.default()` and the free function `default_Name() -> Name` | ints, floats, bool, `str`, `Vec[X]`, or a type with its own `default_Type()` |
 
 Rules and limits:
@@ -22,7 +22,7 @@ Rules and limits:
 - The derive attribute must start its line and stand on one line.
 - `Debug` allocates through the GC: call `gc_init()` first.
 - Operators `<` `>` work on structs only (operators.rs); on enums call `a.cmp(b)`.
-- firnc1 supports every derive on structs and `Debug`/`Hash`/`Clone` on enums (generic enums too, `tests/6797_derive_generic_enum_basic.fi`). Enum `Eq`/`Ord` generate a nested `match`; firnc1 cannot resolve outer bindings inside a nested `match` (known firnc1 bug), so such files fail in firnc1 only.
+- firnc1 supports every derive on structs and enums (`tests/6771_derive_core.fi`, `tests/6784_derive_json.fi`, `tests/6796_derive_generic_enum.fi` run under both compilers).
 - `Json` writes text through `std.derive`, it does not build a `std.json` tree; reading (`from_json`) is not generated. Not yet: firnc1 `Json`, `PartialEq` aliases, `Vec` fields.
 
 Tests: `tests/6771_derive_core.fi` (firnc0, all derives), `tests/6772_derive_struct_enum_basic.fi` (both compilers), `tests/diff/derive_basic.fi`, `tests/diff/neg_derive_*.fi`, `tests/neg/derive_*.fi`.
