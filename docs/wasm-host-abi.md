@@ -134,8 +134,8 @@ Every event callback returns `u32` (`1` = requests a frame / event handled,
 
 | Export | Wasm Signature | Semantics |
 |---|---|---|
-| `firn_web_alloc` | `(n: i32) -> i32` | Allocate `n` bytes in linear memory for host-to-guest byte transfer. |
-| `firn_web_scratch` | `() -> i32` | Return address of 256-byte scratch buffer (used for key names). |
+| `firn_web_alloc` | `(n: i32) -> i32` | Allocate `n` bytes in linear memory for host-to-guest byte transfer. Exports that take such a block (font, text, edit, …) own it from then on. |
+| `firn_web_scratch` | `() -> i32` | Return address of 256-byte scratch buffer. For key names only: the module never frees it. |
 | `firn_web_clock` | `() -> i32` | Optional; returns `2` to opt into on-demand frame scheduling (`FRAME_AGAIN` + `firn_web_wake`). |
 | `firn_web_touch_own` | `() -> i32` | Optional; returns `1` if the module handles touch gestures itself (`touch-action: none`). |
 | `firn_web_font` | `(p: i32, n: i32) -> i32` | Supply primary TTF/OTF font bytes; returns `1` on success. |
@@ -150,7 +150,7 @@ Every event callback returns `u32` (`1` = requests a frame / event handled,
 | `firn_web_wheel` | `(dx: f64, dy: f64, mode: i32) -> i32` | Scroll wheel (`mode`: `0` pixel, `1` line, `2` page). |
 | `firn_web_wheel_ex` | `(dx: f64, dy: f64, mode: i32, mods: i32) -> i32` | Preferred scroll wheel with modifier bitmask (`1` Shift, `2` Ctrl, `4` Alt, `8` Meta). |
 | `firn_web_key` | `(down: i32, p: i32, n: i32, mods: i32) -> i32` | Key event (`down`: `1`/`0`, W3C `KeyboardEvent.key` UTF-8 at `[p, p+n)`). |
-| `firn_web_text` | `(p: i32, n: i32) -> i32` | Committed UTF-8 text input. |
+| `firn_web_text` | `(p: i32, n: i32) -> i32` | Committed UTF-8 text input. `p` must come from `firn_web_alloc`; the module frees it. Passing the scratch buffer corrupts the module's heap. |
 | `firn_web_edit` | `(p: i32, n: i32, cur: i32, anc: i32, ca: i32, cb: i32) -> i32` | Full state update from mirrored host text field (including IME composition range `[ca, cb)`). |
 | `firn_web_gl_restored` | `() -> i32` | Notify guest that all GPU objects were lost and the GL context has been recreated. |
 
@@ -251,6 +251,7 @@ codes below.
 | `firn_web_store_get` | `(kp: i32, kn: i32, p: i32, cap: i32) -> i32` | Read key-value entry into `[p, p+cap)`. Returns bytes written (`0` if absent). |
 | `firn_web_store_set` | `(kp: i32, kn: i32, p: i32, n: i32) -> ()` | Persist UTF-8 value for key. |
 | `firn_web_location` | `(p: i32, cap: i32) -> i32` | Write current app route/query path into `[p, p+cap)`. Returns bytes written. |
+| `firn_web_lang` | `(p: i32, cap: i32) -> i32` | Write the user's language tag (`de-DE`) into `[p, p+cap)`; 0 = unknown. Returns bytes written. |
 | `firn_web_tz` | `(lo: i32, hi: i32) -> i32` | Local timezone offset in minutes **east** of UTC at Unix timestamp `((hi << 32) | lo)` seconds. |
 
 ### 5.2 Clipboard (`lib/plat/webclip.fi`)

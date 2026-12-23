@@ -76,5 +76,13 @@ S_AFTER_NOSAVE=$($HOST --data-dir=$W/d2 --ppm=$W/y.ppm | sha)
 [ "$($HOST --data-dir=$W/d3 --input='click:180,82;text:hello;click:142,129' --ppm=$W/s2.ppm | sha)" = "$S_SAVED" ] \
     && ok "the same input gives the same picture" || bad "node host is not deterministic"
 
+echo "== 5. keys after committed text: a host hands text over, it never lends the key buffer =="
+# firn_web_text frees its octets. A host that passes the scratch buffer corrupts the app's heap, and this run traps.
+if $HOST --data-dir=$W/d4 --input='click:180,82;text:hello;key:Tab;key:Tab' --ppm=$W/k.ppm > "$W/k.log" 2>&1; then
+    ok "the app survives Tab after typed text"
+else
+    bad "the app died on Tab after typed text"; head -3 "$W/k.log"
+fi
+
 echo "abicheck: $pass ok, $fail failed"
 [ "$fail" = 0 ]

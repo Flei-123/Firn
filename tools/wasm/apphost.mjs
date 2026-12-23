@@ -4,6 +4,7 @@
 //
 //     node apphost.mjs app.wasm --font=f.ttf --size=360x320 --input='click:40,30;text:hi;key:Enter' --ppm=out.ppm
 //         [--data-dir=dir]   persistent storage: key `k` is the file <dir>/kv/k (like wasmhost's per-app kv folder)
+//         [--scale=150] [--theme=light|dark] [--lang=de]   as wasmhost; --size is in design points, the frame in pixels
 //
 // Input script (identical in wasmhost `--input=`): commands separated by ';', one frame after each:
 //     click:x,y   pointer move+down+up      text:abc   committed text      key:Enter   key down+up      frame
@@ -16,6 +17,8 @@ import { servicesHost } from './services_host.mjs';
 
 const FRAME_STEP_MS = 16;
 const DPR_MILLI = 1000;
+const PERCENT_TO_MILLI = 10;
+const RESIZE_DARK = 1;
 const SIZE_DEFAULT = '420x620';
 
 function parseArgs(argv) {
@@ -55,6 +58,12 @@ function main() {
         firn_web_cursor() {},
         firn_web_keyboard() {},
         firn_web_location: () => 0,
+        firn_web_lang: (p, cap) => {
+            const b = new TextEncoder().encode(opts.lang || 'en');
+            const n = Math.min(b.length, cap);
+            view(p, n).set(b.subarray(0, n));
+            return n;
+        },
         firn_web_tz: () => 0,
     };
     if (store) {
@@ -80,16 +89,18 @@ function main() {
     const instance = new WebAssembly.Instance(module, { firn, env });
     memory = instance.exports.memory;
     const x = instance.exports;
-    const put = (bytes) => { const p = x.firn_web_scratch(); view(p, bytes.length).set(bytes); return p; };
+    // Two ways into the module: firn_web_text/_font take ownership of firn_web_alloc octets (and may free them);
+    // key names go through the scratch buffer, which the module must never free.
+    const give = (bytes) => { const p = x.firn_web_alloc(bytes.length); view(p, bytes.length).set(bytes); return p; };
+    const lend = (bytes) => { const p = x.firn_web_scratch(); view(p, bytes.length).set(bytes); return p; };
     // A page app's main() ends in exit(0) once the window is set up; the instance stays alive for the event exports.
     try { x._start(); } catch (e) { if (e.exitCode !== 0) throw e; }
     if (opts.font) {
         const ttf = fs.readFileSync(opts.font);
-        const p = x.firn_web_alloc(ttf.length);
-        view(p, ttf.length).set(ttf);
-        x.firn_web_font(p, ttf.length);
+        x.firn_web_font(give(ttf), ttf.length);
     }
-    x.firn_web_resize(cw, ch, DPR_MILLI, 0);
+    const dpr = opts.scale ? Number(opts.scale) * PERCENT_TO_MILLI : DPR_MILLI;
+    x.firn_web_resize(cw, ch, dpr, opts.theme === 'dark' ? RESIZE_DARK : 0);
     x.firn_web_frame(0);
     let now = 0;
     const tick = () => { now += FRAME_STEP_MS; x.firn_web_frame(now); };
@@ -100,9 +111,10 @@ function main() {
             const [px, py] = arg.split(',').map(Number);
             x.firn_web_pointer(0, px, py, 0); x.firn_web_pointer(1, px, py, 1); x.firn_web_pointer(2, px, py, 0);
         } else if (name === 'text') {
-            const b = enc.encode(arg); x.firn_web_text(put(b), b.length);
+            const b = enc.encode(arg);
+            if (b.length) x.firn_web_text(give(b), b.length);
         } else if (name === 'key') {
-            const b = enc.encode(arg); const p = put(b);
+            const b = enc.encode(arg); const p = lend(b);
             x.firn_web_key(1, p, b.length, 0); x.firn_web_key(0, p, b.length, 0);
         } else if (name !== 'frame') {
             throw new Error(`bad input command ${cmd}`);
