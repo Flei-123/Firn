@@ -1199,7 +1199,7 @@ fn main() {
 42 100
 ```
 
-`thread_start(kind, arg)` runs `__thread_work(kind, arg)` on a real thread and returns a handle; `thread_wait` joins it. Share state through atomics (`__atomic_add`), mutexes or channels (`docs/CHAN.md`); for data-parallel loops use `import jobs.jobs` (`parallel_for`, `spawn`/`join`, `docs/JOBS.md`).
+`thread_start(kind, arg)` runs `__thread_work(kind, arg)` on a real thread and returns a handle; `thread_wait` joins it. Share state through atomics (`__atomic_add`), mutexes or channels (`docs/CHAN.md`); for data-parallel loops use `import jobs.jobs` (`parallel_for`, `spawn`/`join`, `docs/JOBS.md`). A `Gc[T]`, a `RefCount[T]` or a struct holding one cannot be handed to a thread, a job, a pool or a channel (`cannot be sent to another thread`): send plain values or an `Arc`.
 
 ### 12.8 fUi style sheet (.fss)
 
@@ -1233,16 +1233,16 @@ In an app: `fss_app.attach(a, &live, "app.fss")` (needs `#[allow_escape]` on `ma
 
 ## 13. Ownership, moves, loans (what the compiler really checks)
 
-There is no borrow checker and no lifetime syntax. Rules:
+There is no lifetime syntax; the compiler tracks moves and views inside a function. Rules:
 
 1. `Vec[T]` and `rt.Buf` are move-only. Using a value after it moved is an error: `let w = v`, `take(v)`, `",".join(v)`, `return v`, storing it in a struct field all move.
 2. A moved variable becomes usable again after you assign a new value to it (`v = Vec[i32].new()`).
-3. Moving inside a loop body a value that was declared outside the loop is an error ("moved inside a loop"); create it inside the loop or restructure.
+3. Moving inside a loop body a value that was declared outside the loop is an error ("moved inside a loop"); create it inside the loop or restructure. `x = f(x)` is fine: the same statement gives `x` a new value.
 4. No partial moves: `let it = h.items` (field out of a struct) is an error; move the whole struct or pass `&`/`inout`.
 5. Parameters: `x: T` by value (moves a `Vec`), `x: &T` read-only loan, `x: inout T` mutable loan. The call site writes `&x` for `&T` and `inout x` for `inout T`. Writing through `&T` is an error.
 6. References are second-class: you cannot return `&T`, store it in a struct, or keep it in a collection. Return the value, or an index.
 7. Scalars, `str`, tuples/structs of scalars and `Option` of scalars are copied freely.
-8. `str` values are views: a `str` made from a `rt.Buf` (`rt.buf_str(&b)`) is valid only while the buffer is alive and unchanged.
+8. `str` values are views: a `str` made from a `rt.Buf` (`rt.buf_str(&b)`) is valid only while the buffer is alive and unchanged. The same holds for a slice `v[a..b]` and an address `&v[i]`. Using such a view after the owner was freed, could grow (`push`, `buf_str_push`, ..) or moved is an error (`the view 's' is used after 'v' could grow`): take the view again after the change, or copy the data out first.
 9. Strings, structs and `Vec` memory is garbage-collected or freed deterministically by the compiler: there is no `free`, `drop` call or `Box`/`Rc` to write in ordinary code.
 
 ```firn
@@ -1287,6 +1287,17 @@ fn main() {
 ```
 
 ```firn-error
+// error: the view 'first' is used after 'v' could grow
+fn main() {
+    var v = Vec[i32].new()
+    v.push(1)
+    let first = v[0..1]
+    v.push(2)
+    println(f"{first[0]}")
+}
+```
+
+```firn-error
 // error: cannot write through the read-only reference parameter 'a'
 struct A { n: i32 }
 fn f(a: &A) { a.n = 5 }
@@ -1310,7 +1321,7 @@ fn main() {}
 
 - Dereferencing (`*p`, `*p = v`), pointer casts (`x as *mut T`, `p as u64`), pointer arithmetic, indexing a pointer, calling an `unsafe fn` and `asm` need `unsafe { .. }` (or an `unsafe fn`). Today `firnc` accepts them without it (`--unsafe=off`); the default is going to be `--unsafe=error`, so always write the block.
 - `p.field` on a pointer to a struct works without an explicit deref.
-- A raw pointer to a local must not outlive its frame: returning or storing it in a longer-lived place is a compile error (`#[allow_escape]` on the function disables the check).
+- A raw pointer to a local must not outlive its frame: returning or storing it in a longer-lived place is a compile error (`#[allow_escape]` on the function disables the check). Passing the address of a local to an `extern fn` is the same error; put `#[allow_escape]` in front of the `extern fn` if it only uses the address during the call.
 - Cast precedence: `as` binds tighter than prefix operators. Write `(&x) as *mut i32` and `(*p) as u64`.
 
 ```firn

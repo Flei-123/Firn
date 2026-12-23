@@ -10,14 +10,12 @@ for f in "$ROOT"/tools/safety/borrow/*.fi; do
     n=$(basename "$f" .fi)
     hdr=$(head -n 1 "$f")
     total=$((total + 1))
-    level=on
-    [ "$n" = bad_local_to_extern ] && level=strict
     case "$hdr" in
     *expect_error:*)
         want=${hdr#*expect_error: }
         pos=${want%% *}
         text=${want#* }
-        out=$("$FIRNC" --borrow=$level -o "$W/x" "$f" 2>&1)
+        out=$("$FIRNC" -o "$W/x" "$f" 2>&1)
         if echo "$out" | grep -qF -- "$text" && echo "$out" | grep -q -- "--> .*:${pos}$"; then :; else
             echo "FAIL $n: expected '$text' at $pos"; echo "$out" | head -4; fail=$((fail + 1))
         fi
@@ -48,14 +46,14 @@ if [ -n "${FIRNC1:-}" ]; then
             want=${hdr#*expect_error: }
             pos=${want%% *}
             text=${want#* }
-            out=$("$FIRNC1" --borrow=strict -o "$W/x1" "$f" 2>&1)
+            out=$("$FIRNC1" -o "$W/x1" "$f" 2>&1)
             if echo "$out" | grep -qF -- "$text" && echo "$out" | grep -q -- "--> .*:${pos}$"; then :; else
                 echo "FAIL firnc1 $n: expected '$text' at $pos"; echo "$out" | head -4; fail=$((fail + 1))
             fi
             ;;
         *expect_exit:*)
             want=${hdr#*expect_exit: }
-            if ! "$FIRNC1" --borrow=strict -o "$W/x1" "$f" >"$W/log1" 2>&1; then
+            if ! "$FIRNC1" -o "$W/x1" "$f" >"$W/log1" 2>&1; then
                 echo "FAIL firnc1 $n: does not compile"; head -4 "$W/log1"; fail=$((fail + 1)); continue
             fi
             timeout 30 "$W/x1" >/dev/null 2>&1

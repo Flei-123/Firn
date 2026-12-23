@@ -417,9 +417,9 @@ fn usage() -> String {
          --ownership=<m>    off | on | check | strict (automatic ownership, default on; off = kill switch)\n  \
          --no-prelude       do not add the implicit imports (to_str, parse., format., chars., print, println)\n  \
          --no-gc            ownership-only mode: no collector runtime; gc class, Gc[T], GcWeak[T], gc fn, GcVec/GcMap are errors; requires --ownership=strict\n  \
-         --moves=<m>        off | vec (Vec and structs holding a Vec are move-only: use after move is an error; default off)\n  \
-         --borrow=<m>       off | on | strict (on: exclusivity of inout across statements, no raw pointer into a reference target; strict adds: no local address to opaque callees; default on)\n  \
-         --send-check=<m>   off | on (values holding Gc[T] cannot be handed to threads, jobs, pools or channels; default on)\n  \
+         --moves=<m>        off | vec (Vec and structs holding a Vec are move-only: use after move is an error; default vec)\n  \
+         --borrow=<m>       off | on | strict (on: exclusivity of inout across statements, no raw pointer into a reference target, no view after its owner was freed, grown or moved; strict adds: no local address to opaque callees; default strict)\n  \
+         --send-check=<m>   off | on (values holding Gc[T] or RefCount[T] cannot be handed to threads, jobs, pools or channels; default on)\n  \
          --gc-runtime=<p>   default | certus (Certus collector rounds: perm realm, step hook, chunk arena, parallel mark)\n  \
          --gc-cards         card-mark checks in the write barrier (implies --gc-runtime=certus)\n  \
                               (\'dev-fast\' = only debug preserving passes)\n  \

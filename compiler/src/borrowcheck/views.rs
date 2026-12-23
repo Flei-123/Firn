@@ -123,6 +123,8 @@ fn from_call(e: &Expr, name: &str, args: &[Expr], ty: &Types, st: &State) -> Opt
 pub(super) fn origin(e: &Expr, ty: &Types, st: &State) -> Option<Origin> {
     match &e.kind {
         ExprKind::Cast(inner, _) => origin(inner, ty, st),
+        // Joining two strings copies them into a new one.
+        ExprKind::Binary(BinOp::Add, ..) if ty.is_str(e) => None,
         ExprKind::Binary(BinOp::Add, a, b) => origin(a, ty, st).or_else(|| origin(b, ty, st)),
         ExprKind::Binary(BinOp::Sub, a, b) => match (origin(a, ty, st), origin(b, ty, st)) {
             // The difference of two addresses is an offset, not an address.

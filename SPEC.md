@@ -441,7 +441,7 @@ without any annotation, because the compiler works that property out of the
 callee's body and drives it to a fixed point over the whole program.
 
 **This is not a lifetime system.** Where the analysis cannot decide, it
-allows (`--borrow=strict` rejects the `extern fn` case, E3, see `docs/SAFETY.md` O3); every such case is named in `docs/ROUND79.md` 4 instead of being
+allows (the `extern fn` case, E3, is rejected since B4 became the default, see `docs/SAFETY.md` O3); every such case is named in `docs/ROUND79.md` 4 instead of being
 guessed at. A false alarm would cost more than a missed case: it makes
 correct programs unbuildable and teaches everybody to switch the check off.
 
@@ -450,6 +450,19 @@ hardware address, a page table, a stack a thread is handed, and the stack
 pointer the collector needs for its conservative scan (3.5.3) do have to
 leave the frame. The attribute stays visible in the source and switches the
 check off for exactly that function -- never globally and never silently.
+In front of an `extern fn` it says that the foreign function only uses the
+address during the call, so callers may hand it the address of a local.
+
+**Views die with their owner** (rule B5). `rt.buf_str(&b)`, a slice `v[a..b]`
+and the address `&v[i]` point into the buffer of `b` / `v`. After a call that
+frees or grows that buffer, or after the owner moved, using the view is an
+error; take it again. Which calls do that is computed from their bodies:
+
+```firn
+let s = rt.buf_str(&b)
+rt.buf_push(&b, 65)    // may move the buffer
+println(s)             // error: the view 's' is used after 'b' could grow
+```
 
 ---
 
@@ -1643,7 +1656,8 @@ thicket, the following applies:
 **`#[allow_escape]`** (round 79, 3.6.1) belongs to the registry as well: in
 front of `fn`, no arguments, implemented in both compilers. It switches the
 escape analysis off for that function's body and empties its summary, so a
-vouched-for function does not send its callers red instead.
+vouched-for function does not send its callers red instead. An `extern fn` may
+carry it too (its body is unknown, so without it a local address is an error).
 
 **`#[unchecked]`**: in front of `fn`, no arguments, `firnc` only. The body is
 lowered without the run-time checks of section 13 (integer overflow, narrowing
@@ -1811,7 +1825,7 @@ without a `drop` is not touched by any of this.
 * **Conservative rules** (SPEC 3.3, no run-time flags): a value moved in only
   one branch of an `if` (the other branch not leaving through
   `return`/`break`/`continue`), a value moved inside a loop that was declared
-  outside it, a move out of a field / array element / `*p`, a move inside
+  outside it (unless the same statement renews it, `x = f(x)`), a move out of a field / array element / `*p`, a move inside
   `defer`, and a call result of a non-trivial type that is thrown away, are
   errors. `drop` must be exactly `fn drop(inout self)`.
 * **Destruction** (`lower.rs`): at the end of the block, and at `return`,

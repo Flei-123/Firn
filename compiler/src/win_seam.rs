@@ -121,22 +121,30 @@ const SEAM: &str = r####"
 
 extern fn ExitProcess(code: i64);
 extern fn GetStdHandle(n: i64) -> i64;
+#[allow_escape]
 extern fn WriteFile(h: i64, buf: u64, n: i64, done: u64, ov: i64) -> i32;
+#[allow_escape]
 extern fn ReadFile(h: i64, buf: u64, n: i64, done: u64, ov: i64) -> i32;
 extern fn CloseHandle(h: i64) -> i32;
 extern fn CreateFileW(p: u64, acc: i64, share: i64, sa: i64, disp: i64, fl: i64, tm: i64) -> i64;
 extern fn DeleteFileW(p: u64) -> i32;
 extern fn GetFileAttributesW(p: u64) -> i32;
+#[allow_escape]
 extern fn SetFilePointerEx(h: i64, dist: i64, np: u64, how: i64) -> i32;
+#[allow_escape]
 extern fn LockFileEx(h: i64, flags: i64, res: i64, lo: i64, hi: i64, ov: u64) -> i32;
 extern fn FlushFileBuffers(h: i64) -> i32;
 extern fn VirtualAlloc(a: u64, n: u64, t: i64, prot: i64) -> u64;
 extern fn VirtualFree(a: u64, n: u64, t: i64) -> i32;
+#[allow_escape]
 extern fn VirtualProtect(a: u64, n: u64, prot: i64, old: u64) -> i32;
 extern fn GetLastError() -> i32;
+#[allow_escape]
 extern fn QueryPerformanceCounter(p: u64) -> i32;
 extern fn QueryPerformanceFrequency(p: u64) -> i32;
+#[allow_escape]
 extern fn GetSystemTimeAsFileTime(p: u64);
+#[allow_escape]
 extern fn GetThreadTimes(h: i64, creation: u64, exit: u64, kernel: u64, user: u64) -> i32;
 extern fn Sleep(ms: i64);
 extern fn SwitchToThread() -> i32;
@@ -147,27 +155,34 @@ extern fn GetCurrentThreadId() -> i32;
 extern fn GetCurrentThreadStackLimits(lo: u64, hi: u64);
 extern fn GetCurrentProcess() -> i64;
 extern fn DuplicateHandle(sp: i64, sh: i64, tp: i64, th: u64, acc: i64, inh: i64, opt: i64) -> i32;
+#[allow_escape]
 extern fn WSAStartup(ver: i64, data: u64) -> i32;
 extern fn WSAGetLastError() -> i32;
 extern fn socket(af: i64, ty: i64, pr: i64) -> i64;
+#[allow_escape]
 extern fn connect(s: i64, a: u64, n: i64) -> i32;
 extern fn send(s: i64, b: u64, n: i64, f: i64) -> i32;
 extern fn recv(s: i64, b: u64, n: i64, f: i64) -> i32;
 extern fn closesocket(s: i64) -> i32;
 extern fn shutdown(s: i64, how: i64) -> i32;
+#[allow_escape]
 extern fn bind(s: i64, a: u64, n: i64) -> i32;
 extern fn listen(s: i64, back: i64) -> i32;
 extern fn accept(s: i64, a: u64, n: u64) -> i64;
 extern fn getsockopt(s: i64, lvl: i64, opt: i64, val: u64, len: u64) -> i32;
+#[allow_escape]
 extern fn setsockopt(s: i64, lvl: i64, opt: i64, v: u64, n: i64) -> i32;
 extern fn getsockname(s: i64, a: u64, n: u64) -> i32;
+#[allow_escape]
 extern fn sendto(s: i64, b: u64, n: i64, f: i64, a: u64, al: i64) -> i32;
 extern fn recvfrom(s: i64, b: u64, n: i64, f: i64, a: u64, al: u64) -> i32;
 // Bound under another Firn name: `select(cond, a, b)` is a builtin of the
 // language (SPEC 9.2), and an extern of the same name would shadow it in
 // every program built for Windows.
+#[allow_escape]
 #[link_name(select)]
 extern fn __win_ws_select(n: i64, rd: u64, wr: u64, ex: u64, tv: u64) -> i32;
+#[allow_escape]
 extern fn ioctlsocket(s: i64, cmd: i64, arg: u64) -> i32;
 extern fn GetFileAttributesExW(p: u64, lvl: i64, data: u64) -> i32;
 extern fn FindFirstFileW(p: u64, data: u64) -> i64;
@@ -178,13 +193,16 @@ extern fn CreateSymbolicLinkW(link: u64, target: u64, flags: i64) -> i32;
 extern fn CreateDirectoryW(p: u64, sa: i64) -> i32;
 extern fn MoveFileExW(a: u64, b: u64, fl: i64) -> i32;
 extern fn SetFileAttributesW(p: u64, attrs: i64) -> i32;
+#[allow_escape]
 extern fn SetFileTime(h: i64, created: u64, accessed: u64, written: u64) -> i32;
 extern fn SystemFunction036(buf: u64, n: i64) -> i32;
 // ROUND WIN-THREADS: the thread runtime's futex and thread block pointer.
 extern fn TlsAlloc() -> i32;
 extern fn TlsSetValue(i: i64, v: i64) -> i32;
 extern fn TlsGetValue(i: i64) -> i64;
+#[allow_escape]
 extern fn VirtualQuery(a: u64, b: u64, c: u64) -> u64;
+#[allow_escape]
 extern fn WaitOnAddress(a: u64, cmp: u64, n: i64, ms: i64) -> i32;
 extern fn WakeByAddressSingle(a: u64);
 extern fn WakeByAddressAll(a: u64);

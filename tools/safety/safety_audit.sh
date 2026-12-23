@@ -1,26 +1,41 @@
 #!/usr/bin/env bash
+# Findings of the safety rules (--send-check=on, --borrow=strict) over the whole tree.
+# Every program is compiled for TARGET; on top of that one probe per library module checks
+# all its functions, also those no program calls. Run it for each target a rule has to hold on:
+#   TARGET=x86_64-windows SCOPE=modules bash tools/safety/safety_audit.sh
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
+TARGET=${TARGET:-x86_64-linux}
+SCOPE=${SCOPE:-all}
 STEP=${STEP:-1}
 JOBS=${JOBS:-4}
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 cd "$ROOT"
-{
+modules() {
+    find lib -name '*.fi' -printf '%P\n' | sed -E 's,^@[a-z0-9_]+/,,; s,(\.(windows|macos|android|linux))?\.fi$,,' | sort -u
+}
+mkdir "$W/mod"
+for m in $(modules); do
+    printf 'import std.str\nimport %s\nfn main() -> i32 {\n    return 0\n}\n' "${m//\//.}" > "$W/mod/${m//\//_}.fi"
+done
+ls "$W"/mod/*.fi > "$W/list"
+if [ "$SCOPE" = all ]; then
     ls examples/*.fi bench/*.fi tools/*/*.fi bin/*.fi tests/stable/*.fi tests/opt/*.fi tests/diff/*.fi 2>/dev/null
     ls tests/*.fi | awk -v s="$STEP" 'NR % s == 0'
-} > "$W/list"
-export FIRNC W FIRNLIB="$ROOT/lib"
+fi >> "$W/list"
+export FIRNC W TARGET FIRNLIB="$ROOT/lib"
 one() {
     n=$(echo "$1" | tr '/' '_')
-    FIRN_REACH_CHECKS=0 timeout 120 "$FIRNC" --send-check=on --borrow=strict --emit=fir-raw -o "$W/$n.s" "$1" > "$W/$n.log" 2>&1
+    FIRN_REACH_CHECKS=0 timeout 120 "$FIRNC" --target="$TARGET" --send-check=on --borrow=strict --emit=fir-raw -o "$W/$n.s" "$1" > "$W/$n.log" 2>&1
     rm -f "$W/$n.s"
 }
 export -f one
 xargs -P "$JOBS" -I{} bash -c 'one {}' < "$W/list"
 RULES="is used after|also passed as 'inout'|points into|into the target of the reference parameter|escapes into|cannot be sent to another thread"
-cat "$W"/*.log | awk '/^error/ {msg=$0} /^ *--> / {print msg " @ " $2}' | grep -E "$RULES" | sort -u > "$W/all"
+cat "$W"/*.log | awk '/^error/ {msg=$0} /^ *--> / {sub(/^ *--> /, ""); print msg " @ " $0}' | grep -E "$RULES" | sort -u > "$W/all"
+echo "target: $TARGET, scope: $SCOPE"
 echo "programs: $(wc -l < "$W/list")"
 echo "findings: $(wc -l < "$W/all")"
 echo "in lib/: $(grep -c '@ lib/' "$W/all")"
