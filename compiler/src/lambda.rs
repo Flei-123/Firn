@@ -306,7 +306,10 @@ pub(crate) fn expr_ty(cx: &Cx, e: &Expr) -> Option<TypeExpr> {
                 _ => None,
             }
         }
-        ExprKind::Call(n, _, _) => cx.rets.get(n).or_else(|| cx.inst_rets.get(n)).cloned(),
+        ExprKind::Call(n, _, _) => match lookup(cx, n) {
+            Some(Some(TypeExpr::Fn { ret, .. })) => ret.map(|r| *r),
+            _ => cx.rets.get(n).or_else(|| cx.inst_rets.get(n)).cloned(),
+        },
         ExprKind::Unary(UnOp::Deref, a) => match expr_ty(cx, a)? {
             TypeExpr::Ptr { inner, .. } => Some(*inner),
             _ => None,
