@@ -2,6 +2,7 @@
 //! Live ranges with holes. Positions are doubled: the instruction at linear position `p` reads at `2p` and writes
 //! at `2p + 1`, so a value that dies in an instruction and the result of that instruction do not overlap.
 
+use super::consts::wants_register;
 use super::live::Live;
 use crate::a64fold::Folds;
 use crate::fir::{Func, Val};
@@ -25,19 +26,20 @@ pub(super) fn writes_at(p: usize) -> u32 {
 pub(super) struct Ranges {
     /// sorted and disjoint, per value
     pub segs: Vec<Vec<Seg>>,
-    /// uses and definitions, weighted by loop depth
+    /// instructions a register saves, weighted by loop depth: uses and definitions, and for a constant the uses
+    /// that have no immediate form
     pub weight: Vec<u64>,
 }
 
-pub(super) fn block_weight(depth: u32) -> u64 {
+pub(super) const fn block_weight(depth: u32) -> u64 {
     10u64.saturating_pow(depth)
 }
 
-pub(super) fn build(f: &Func, live: &Live, depth: &[u32], folds: &Folds) -> Ranges {
+pub(super) fn build(f: &Func, live: &Live, depth: &[u32], folds: &Folds, constants: &HashMap<Val, i64>) -> Ranges {
     let nv = f.val_types.len();
     let mut r = Ranges { segs: vec![Vec::new(); nv], weight: vec![0; nv] };
     for bi in 0..f.blocks.len() {
-        scan_block(f, live, bi, block_weight(depth[bi]), folds, &mut r);
+        scan_block(f, live, bi, block_weight(depth[bi]), folds, constants, &mut r);
     }
     for v in 0..f.params.len() {
         r.segs[v].push((ENTRY, ENTRY));
@@ -47,7 +49,15 @@ pub(super) fn build(f: &Func, live: &Live, depth: &[u32], folds: &Folds) -> Rang
     r
 }
 
-fn scan_block(f: &Func, live: &Live, bi: usize, w: u64, folds: &Folds, r: &mut Ranges) {
+fn scan_block(
+    f: &Func,
+    live: &Live,
+    bi: usize,
+    w: u64,
+    folds: &Folds,
+    constants: &HashMap<Val, i64>,
+    r: &mut Ranges,
+) {
     let b = &f.blocks[bi];
     let block_end = live.end[bi];
     let mut open: HashMap<Val, u32> = live.out[bi].iter().map(|v| (v, writes_at(block_end))).collect();
@@ -63,13 +73,17 @@ fn scan_block(f: &Func, live: &Live, bi: usize, w: u64, folds: &Folds, r: &mut R
         }
         let p = live.position(bi, ii);
         if let Some(d) = i.dst {
-            count(&mut r.weight, d);
+            if !constants.contains_key(&d) {
+                count(&mut r.weight, d);
+            }
             let end = open.remove(&d).unwrap_or(writes_at(p));
             r.segs[d as usize].push((writes_at(p), end));
         }
         folds.reads(i, &mut buf);
         for &u in &buf {
-            count(&mut r.weight, u);
+            if constants.get(&u).map_or(true, |&c| wants_register(i, u, c)) {
+                count(&mut r.weight, u);
+            }
             open.entry(u).or_insert(reads_at(p));
         }
     }

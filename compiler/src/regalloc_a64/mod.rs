@@ -15,14 +15,17 @@ mod ranges;
 
 use crate::a64fold::Folds;
 use crate::fir::{FTy, Func, Op, Val};
-use crate::fx::HashMap;
+use crate::fx::{HashMap, HashSet};
 use assign::{Demand, Hint, Register};
 use barriers::Barriers;
 use classes::{Bank, Classes};
 use ranges::block_weight;
 
 pub(crate) use barriers::compute_silent;
-pub(crate) use consts::fp_imm_text;
+pub(crate) use consts::{arith_imm, doubling, fp_imm_text};
+
+/// A constant is worth a register from one use inside a loop on; elsewhere building it costs the same as moving it.
+const LOOP_USE: u64 = block_weight(1);
 
 /// Above this many (value, block) pairs the liveness sets cost more than the allocation is worth.
 const MAX_LIVENESS_CELLS: usize = 8_000_000;
@@ -58,11 +61,15 @@ pub(crate) struct RaA64 {
     safepoints: HashMap<Val, Vec<&'static str>>,
     /// per (block, instruction): registers in which a pointer dies there
     clears: HashMap<(usize, usize), Vec<&'static str>>,
-    /// constants that are rebuilt at every use
-    remat: HashMap<Val, i64>,
+    /// constants one instruction can build, with a register or without
+    constants: HashMap<Val, i64>,
 }
 
 impl RaA64 {
+    pub fn is_empty(&self) -> bool {
+        self.regs.is_empty() && self.fregs.is_empty() && self.vregs.is_empty()
+    }
+
     pub fn reg(&self, v: Val) -> Option<&'static str> {
         self.regs.get(&v).copied()
     }
@@ -75,9 +82,14 @@ impl RaA64 {
         self.vregs.get(&v).copied()
     }
 
-    /// The constant a value is, if it is one that gets rebuilt.
+    /// The constant a value is, if one instruction can build it. It has no slot, and it may have a register.
     pub fn imm(&self, v: Val) -> Option<i64> {
-        self.remat.get(&v).copied()
+        self.constants.get(&v).copied()
+    }
+
+    /// Nothing holds this constant: its definition emits no code.
+    pub fn is_rebuilt(&self, v: Val) -> bool {
+        self.constants.contains_key(&v) && self.reg(v).is_none() && self.freg(v).is_none()
     }
 
     /// The registers to overwrite with `xzr` after this instruction.
@@ -116,11 +128,13 @@ pub(crate) fn allocate(f: &Func, folds: &Folds) -> RaA64 {
     if !allocatable(f) || std::env::var_os("FIRN_A64_RA_OFF").is_some() {
         return ra;
     }
-    ra.remat = consts::rebuilt(f, &crate::usecount::definitions(f));
+    ra.constants = consts::buildable(f, &crate::usecount::definitions(f));
     let live = live::Live::analyse(f, folds);
     let depth = crate::regalloc::loop_depth(f);
-    let ranges = ranges::build(f, &live, &depth, folds);
-    let classes = classes::build(f, folds, &live, ranges, &depth, |v| bank_of(f, &ra, v));
+    let ranges = ranges::build(f, &live, &depth, folds, &ra.constants);
+    let kept: HashSet<Val> = ra.constants.keys().copied().filter(|&v| ranges.weight[v as usize] >= LOOP_USE).collect();
+    let classes =
+        classes::build(f, folds, &live, ranges, &depth, |v| bank_of(f, !ra.constants.contains_key(&v) || kept.contains(&v), v));
     let collector = collector_possible();
     let barriers = Barriers::find(f, &live, collector);
 
@@ -155,8 +169,8 @@ fn in_use<'a>(pool: impl Iterator<Item = &'a &'static str>, got: &[Option<&'stat
     pool.copied().filter(|r| got.contains(&Some(*r))).collect()
 }
 
-fn bank_of(f: &Func, ra: &RaA64, v: Val) -> Option<Bank> {
-    if f.is_secret(v) || ra.remat.contains_key(&v) {
+fn bank_of(f: &Func, wanted: bool, v: Val) -> Option<Bank> {
+    if f.is_secret(v) || !wanted {
         return None;
     }
     match f.val_ty(v) {

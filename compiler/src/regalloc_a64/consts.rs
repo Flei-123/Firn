@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Constants that are rebuilt at every use instead of occupying a register or a slot.
+//! Constants one instruction can build. They never need a slot: each use either has an immediate form, or rebuilds the
+//! constant, or reads the register the constant got because it is wanted inside a loop.
 
 use super::integral;
-use crate::fir::{FTy, Func, Op, Val};
+use crate::fir::{BinOp, FTy, Func, Inst, Op, Val};
 use crate::fx::HashMap;
 
 /// Does `codegen_a64::imm_into` write this value in exactly one instruction (`mov r, xzr`, `movz` or `movn`)?
@@ -39,7 +40,7 @@ pub(crate) fn fp_imm_text(bits: u64, single: bool) -> Option<String> {
 
 /// Only a value with exactly one definition IS the constant its `const` instruction names: after phi
 /// elimination a value can be written from several blocks.
-pub(super) fn rebuilt(f: &Func, defs: &[u32]) -> HashMap<Val, i64> {
+pub(super) fn buildable(f: &Func, defs: &[u32]) -> HashMap<Val, i64> {
     let mut out = HashMap::default();
     for i in f.blocks.iter().flat_map(|b| &b.insts) {
         let (Some(d), Op::Const(c)) = (i.dst, &i.op) else { continue };
@@ -56,4 +57,65 @@ pub(super) fn rebuilt(f: &Func, defs: &[u32]) -> HashMap<Val, i64> {
         }
     }
     out
+}
+
+/// `add`/`sub` take twelve bits, optionally shifted by twelve; a negative number swaps the two.
+pub(crate) fn arith_imm(c: i64) -> bool {
+    let u = c.unsigned_abs();
+    u <= 0xfff || (u & 0xfff == 0 && u <= 0xfff_000)
+}
+
+/// Would this use of the constant `v` cost an instruction if `v` had no register?
+pub(super) fn wants_register(i: &Inst, v: Val, c: i64) -> bool {
+    match &i.op {
+        Op::Bin(op, a, b) if i.ty.is_float() => !(*op == BinOp::Mul && doubling(c, i.ty)) || a == b,
+        Op::Bin(op, a, b) => match op {
+            BinOp::Add => !arith_imm(c),
+            BinOp::Sub => *a == v || !arith_imm(c),
+            BinOp::And | BinOp::Or | BinOp::Xor => {
+                let wide = i.ty.bits() > 32;
+                let pattern = if wide { c as u64 } else { c as u32 as u64 };
+                crate::a64enc::logical_imm(pattern, wide).is_none()
+            },
+            BinOp::Mul => !(c > 1 && (c as u64).is_power_of_two()),
+            BinOp::Div | BinOp::Rem => true,
+            _ => *a == v && a != b,
+        },
+        Op::Cmp { ty, .. } if ty.is_float() => c != 0,
+        Op::Cmp { a, .. } => *a == v || !arith_imm(c),
+        Op::PtrAdd { .. } => !arith_imm(c),
+        Op::Store { .. } | Op::Select { .. } => c != 0,
+        _ => false,
+    }
+}
+
+/// `x * 2.0` is `x + x`, bit for bit.
+pub(crate) fn doubling(c: i64, ty: FTy) -> bool {
+    c as u64 == if ty == FTy::F32 { 2f32.to_bits() as u64 } else { 2f64.to_bits() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uses(op: Op, ty: FTy, c: i64) -> bool {
+        wants_register(&Inst::new(Some(2), ty, op), 1, c)
+    }
+
+    #[test]
+    fn a_use_with_an_immediate_form_wants_no_register() {
+        assert!(!uses(Op::Bin(BinOp::Add, 0, 1), FTy::U64, 4095));
+        assert!(!uses(Op::Bin(BinOp::Add, 0, 1), FTy::U64, -8));
+        assert!(uses(Op::Bin(BinOp::Add, 0, 1), FTy::U64, 4097));
+        assert!(uses(Op::Bin(BinOp::Sub, 1, 0), FTy::U64, 7));
+        assert!(!uses(Op::Store { addr: 0, val: 1 }, FTy::U64, 0));
+        assert!(uses(Op::Store { addr: 0, val: 1 }, FTy::U64, 32));
+    }
+
+    #[test]
+    fn a_float_constant_wants_one_unless_it_doubles() {
+        assert!(uses(Op::Bin(BinOp::Add, 0, 1), FTy::F64, 2f64.to_bits() as i64));
+        assert!(!uses(Op::Bin(BinOp::Mul, 0, 1), FTy::F64, 2f64.to_bits() as i64));
+        assert!(uses(Op::Bin(BinOp::Mul, 0, 1), FTy::F64, 3f64.to_bits() as i64));
+    }
 }

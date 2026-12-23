@@ -274,6 +274,27 @@ pub(crate) fn split_at_loops(f: &mut Func) -> usize {
 // gets a register, the cut is discarded — then it costs only
 // translation time and not a single bit in the program.
 
+/// What a cut costs differs between the machines.
+pub(crate) struct Limits {
+    /// readers in the loop from which on a value is worth a copy
+    pub min_reads: u32,
+    /// a constant the target cannot write as an operand is a value like any other
+    pub constants: bool,
+}
+
+impl Limits {
+    /// An instruction can read its operand straight out of the frame, so few readers do not pay for the copy.
+    pub(crate) fn memory_operands() -> Limits {
+        let min_reads = std::env::var("FIRN_SPLIT_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        Limits { min_reads, constants: false }
+    }
+
+    /// Every read out of the frame is an instruction of its own.
+    pub(crate) fn load_store() -> Limits {
+        Limits { min_reads: 1, constants: true }
+    }
+}
+
 /// Values that landed in the frame and are read several times in a loop:
 /// for each a copy into the pre-header, and in the body everything reads
 /// the copy. `None` = there is nothing to cut.
@@ -282,6 +303,7 @@ pub(crate) fn split_at_loops(f: &mut Func) -> usize {
 pub(crate) fn after_allocation(
     f: &Func,
     in_frame: &dyn Fn(Val) -> bool,
+    limits: Limits,
 ) -> Option<(Func, Vec<Val>)> {
     let n = f.blocks.len();
     if n < 3 || f.blocks.iter().enumerate().any(|(i, b)| b.id as usize != i) {
@@ -323,17 +345,13 @@ pub(crate) fn after_allocation(
             if let Some(d) = i.dst {
                 if (d as usize) < nv {
                     def_in[d as usize] = Some(bi);
-                    if matches!(i.op, Op::Const(_) | Op::Alloca { .. }) {
+                    if matches!(i.op, Op::Alloca { .. }) || (!limits.constants && matches!(i.op, Op::Const(_))) {
                         raw[d as usize] = true;
                     }
                 }
             }
         }
     }
-    let at_least: u32 = match std::env::var("FIRN_SPLIT_MIN") {
-        Ok(v) => v.parse().unwrap_or(3),
-        Err(_) => 3,
-    };
 
     let mut g = f.clone();
     let mut fresh: Vec<Val> = Vec::new();
@@ -377,7 +395,7 @@ pub(crate) fn after_allocation(
         let mut candidates: Vec<(u32, Val)> = Vec::new();
         for v in 0..nv {
             let vv = v as Val;
-            if readers[v] < at_least || written.contains(&vv) {
+            if readers[v] < limits.min_reads || written.contains(&vv) {
                 continue;
             }
             if f.is_secret(vv) || raw[v] {

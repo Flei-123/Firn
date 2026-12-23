@@ -59,7 +59,7 @@ impl Layout {
 
 fn emits_no_code(folds: &Folds, ra: &RaA64, i: &Inst) -> bool {
     let Some(d) = i.dst else { return false };
-    if folds.is_folded(Some(d)) || (matches!(i.op, Op::Const(_)) && ra.imm(d).is_some()) {
+    if folds.is_folded(Some(d)) || (matches!(i.op, Op::Const(_)) && ra.is_rebuilt(d)) {
         return true;
     }
     match folds.as_move(i) {

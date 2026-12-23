@@ -133,7 +133,7 @@ pub(super) fn emit_variant(f: &Func) -> Result<String, String> {
             && !a0.fconst.contains_key(&v)
             && !a0.alias.contains_key(&v)
             && !a0.cells.contains_key(&v);
-        if let Some((g, fresh)) = crate::split::after_allocation(f, &in_frame) {
+        if let Some((g, fresh)) = crate::split::after_allocation(f, &in_frame, crate::split::Limits::memory_operands()) {
             let a2 = allocate(&g);
             let gewonnen = fresh.iter().filter(|v| matches!(a2.loc(**v), Loc::Reg(_))).count();
             if std::env::var_os("FIRN_SPLIT_DBG").is_some() {

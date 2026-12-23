@@ -12,7 +12,7 @@ use crate::fx::{HashMap, HashSet};
 use crate::simd::SimdKind;
 
 pub(crate) use address::{Address, Shape};
-pub(crate) use operand::{Fused, Operand};
+pub(crate) use operand::Operand;
 use facts::Facts;
 use width::Widths;
 
@@ -28,8 +28,10 @@ pub(crate) struct Condition {
 pub(crate) struct Folds {
     /// address value of loads and stores -> how the access spells it
     pub access: HashMap<Val, Address>,
-    /// result -> its operands
-    pub fused: HashMap<Val, Fused>,
+    /// result of a small operation -> how its only reader spells it
+    operands: HashMap<Val, Operand>,
+    /// `x + 1` -> `x`, for the `select` that reads it
+    pub steps: HashMap<Val, Val>,
     /// condition value -> compare
     pub conditions: HashMap<Val, Condition>,
     /// addresses inside the frame: `sp + constant`, never worth a register for a plain access
@@ -51,7 +53,8 @@ impl Folds {
         for &v in &out.frame {
             out.access.insert(v, Address { base: v, shape: Shape::Imm(0) });
         }
-        out.fused = operand::analyse(&cx, |v| out.access.contains_key(&v));
+        out.operands = operand::analyse(&cx, &out.widths, |v| out.access.contains_key(&v));
+        out.steps = operand::steps(&cx, |v| out.access.contains_key(&v) || out.operands.contains_key(&v));
         out.conditions = conditions(&cx);
         out.dead = unread(f, &out);
         out
@@ -75,14 +78,26 @@ impl Folds {
             out.extend(m.stored);
             return;
         }
-        match (&i.op, i.dst) {
-            (Op::Select { cond, a, b }, _) if self.conditions.contains_key(cond) => {
-                let c = &self.conditions[cond];
-                out.extend([c.a, c.b, *a, *b]);
+        match &i.op {
+            Op::Select { cond, a, b } => {
+                match self.conditions.get(cond) {
+                    Some(c) => out.extend([c.a, c.b]),
+                    None => out.push(*cond),
+                }
+                out.extend([a, b].map(|v| self.steps.get(v).copied().unwrap_or(*v)));
             }
-            (Op::Bin(..), Some(d)) if self.fused.contains_key(&d) => self.fused[&d].reads(out),
-            (op, _) => op.uses(out),
+            Op::Bin(_, a, b) => match self.operand_of(*a, *b) {
+                Some((other, operand)) => operand.reads(other, out),
+                None => out.extend([*a, *b]),
+            },
+            op => op.uses(out),
         }
+    }
+
+    /// The operand of `a op b` that is computed on the way, and the other one.
+    pub(crate) fn operand_of(&self, a: Val, b: Val) -> Option<(Val, &Operand)> {
+        let right = self.operands.get(&b).map(|o| (a, o));
+        right.or_else(|| self.operands.get(&a).map(|o| (b, o)))
     }
 
     fn address_reads(&self, addr: Val, out: &mut Vec<Val>) {

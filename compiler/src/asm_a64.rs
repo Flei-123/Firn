@@ -1194,20 +1194,32 @@ impl Asm {
     fn try_ldst(&mut self, m: &str, ops: &[String]) -> Result<Option<()>, String> {
         // pairs first
         if matches!(m, "ldp" | "stp") && ops.len() == 3 {
-            let (t1, w64, _) = self.gpr(&ops[0])?;
-            let (t2, _, _) = self.gpr(&ops[1])?;
             let mem = parse_mem(&ops[2]).ok_or_else(|| self.err("address"))?;
-            let scale: i64 = if w64 { 8 } else { 4 };
-            if mem.disp % scale != 0 {
+            // (first register, second, size field, vector bit, octets per register)
+            let (t1, t2, opc, vector, scale) = match self.fpr(&ops[0]) {
+                Ok((t1, c)) => {
+                    let (opc, scale) = match c {
+                        's' => (0u32, 4i64),
+                        'd' => (1, 8),
+                        'q' => (2, 16),
+                        _ => return Err(self.err("ldp/stp: register width")),
+                    };
+                    (t1, self.fpr(&ops[1])?.0, opc, 1u32, scale)
+                }
+                Err(_) => {
+                    let (t1, w64, _) = self.gpr(&ops[0])?;
+                    (t1, self.gpr(&ops[1])?.0, if w64 { 2 } else { 0 }, 0, if w64 { 8 } else { 4 })
+                }
+            };
+            if mem.disp % scale != 0 || !(-64..64).contains(&(mem.disp / scale)) {
                 return Err(self.err("ldp/stp: displacement does not fit"));
             }
             let imm7 = ((mem.disp / scale) as u32) & 0x7F;
             let l = if m == "ldp" { 1u32 } else { 0 };
             // Bits 24-23: 01 = post-index, 10 = plain, 11 = pre-index
             let mode = if mem.post { 1u32 } else if mem.pre { 3 } else { 2 };
-            let opc = if w64 { 2u32 } else { 0 };
             self.word(
-                (opc << 30) | 0x2800_0000 | (mode << 23) | (l << 22) | (imm7 << 15)
+                (opc << 30) | 0x2800_0000 | (vector << 26) | (mode << 23) | (l << 22) | (imm7 << 15)
                     | ((t2 as u32) << 10)
                     | rn(mem.base)
                     | rd(t1),
