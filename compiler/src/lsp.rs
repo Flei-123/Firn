@@ -286,13 +286,13 @@ pub fn parse_json(text: &str) -> Option<Json> {
     Reader { b: text.as_bytes(), i: 0 }.value()
 }
 
-fn obj(pairs: Vec<(&str, Json)>) -> Json {
+pub(crate) fn obj(pairs: Vec<(&str, Json)>) -> Json {
     Json::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
-fn text(s: &str) -> Json {
+pub(crate) fn text(s: &str) -> Json {
     Json::Str(s.to_string())
 }
-fn num(n: i64) -> Json {
+pub(crate) fn num(n: i64) -> Json {
     Json::Num(n as f64)
 }
 
@@ -382,8 +382,7 @@ fn walk_stmt(s: &Stmt, range: (u32, u32), out: &mut Vec<Symbol>) {
 /// are not in this file.
 pub fn analyse(path: &str, src: &str) -> Analysis {
     let mut dg = Diags::new(path, src);
-    let toks = lexer::lex(src, &mut dg);
-    let mut prog = crate::parser::parse(&toks, &mut dg);
+    let mut prog = crate::lsp_parse::parse_file(path, src, &mut dg);
     // The type check only when the syntax is sound: otherwise it would
     // report follow-up errors on a broken tree.
     if !dg.has_errors() {
@@ -567,9 +566,22 @@ const PRELUDE: &[(&str, &str, i64)] = &[
 ];
 
 struct Server {
+    /// Workspace folders, for `workspace/symbol`.
+    roots: Vec<std::path::PathBuf>,
     docs: HashMap<String, String>,
     dirty: std::collections::BTreeSet<String>,
     out: std::io::Stdout,
+}
+
+/// `workspaceFolders`, else the single `rootUri`.
+fn workspace_roots(msg: &Json) -> Vec<std::path::PathBuf> {
+    let folders = match msg.path(&["params", "workspaceFolders"]) {
+        Some(Json::Arr(list)) => list.iter().filter_map(|f| f.get("uri")).map(|u| u.text().to_string()).collect(),
+        _ => Vec::new(),
+    };
+    let single = msg.path(&["params", "rootUri"]).map(|u| u.text().to_string()).filter(|u| !u.is_empty());
+    let uris: Vec<String> = if folders.is_empty() { single.into_iter().collect() } else { folders };
+    uris.iter().map(|u| std::path::PathBuf::from(uri_to_path(u))).collect()
 }
 
 fn uri_to_path(uri: &str) -> String {
@@ -607,7 +619,7 @@ fn hover_card(value: &str, line: u32, col: u32, len: u32) -> Json {
     ])
 }
 
-fn path_to_uri(path: &std::path::Path) -> String {
+pub(crate) fn path_to_uri(path: &std::path::Path) -> String {
     let raw = path.display().to_string().replace('\\', "/");
     let prefix = if raw.starts_with('/') { "file://" } else { "file:///" };
     format!("{}{}", prefix, raw.replace(' ', "%20"))
@@ -620,7 +632,7 @@ fn position(line: u32, col: u32) -> Json {
     ])
 }
 
-fn range(line: u32, col: u32, len: u32) -> Json {
+pub(crate) fn range(line: u32, col: u32, len: u32) -> Json {
     obj(vec![
         ("start", position(line, col)),
         ("end", position(line, col + len)),
@@ -705,6 +717,7 @@ impl Server {
         let id = msg.get("id").cloned();
         match method.as_str() {
             "initialize" => {
+                self.roots = workspace_roots(msg);
                 let caps = obj(vec![
                     // 1 = full text on every change. Firn files are small, and
                     // a wrong incremental update would be worse than a slow one.
@@ -713,9 +726,19 @@ impl Server {
                     ("renameProvider", Json::Bool(true)),
                     ("hoverProvider", Json::Bool(true)),
                     ("documentFormattingProvider", Json::Bool(true)),
+                    ("documentSymbolProvider", Json::Bool(true)),
+                    ("workspaceSymbolProvider", Json::Bool(true)),
+                    ("codeActionProvider", Json::Bool(true)),
+                    (
+                        "signatureHelpProvider",
+                        obj(vec![("triggerCharacters", Json::Arr(vec![text("("), text(",")]))]),
+                    ),
                     (
                         "completionProvider",
-                        obj(vec![("resolveProvider", Json::Bool(false))]),
+                        obj(vec![
+                            ("resolveProvider", Json::Bool(false)),
+                            ("triggerCharacters", Json::Arr(vec![text(".")])),
+                        ]),
                     ),
                 ]);
                 let r = obj(vec![
@@ -796,6 +819,13 @@ impl Server {
                     self.answer(&i, r);
                 }
             }
+            "textDocument/signatureHelp" | "textDocument/documentSymbol" | "textDocument/codeAction"
+            | "workspace/symbol" => {
+                let r = self.editor_request(&method, msg);
+                if let Some(i) = id {
+                    self.answer(&i, r);
+                }
+            }
             _ => {
                 // Unknown REQUEST (with an id) must be answered, otherwise
                 // the editor waits forever. A notification must not be.
@@ -805,6 +835,33 @@ impl Server {
             }
         }
         true
+    }
+
+    fn editor_request(&mut self, method: &str, msg: &Json) -> Json {
+        if method == "workspace/symbol" {
+            let query = msg.path(&["params", "query"]).map(|q| q.text()).unwrap_or_default();
+            return crate::lsp_symbols::workspace_symbols(&self.roots, query);
+        }
+        let Some(uri) = msg.path(&["params", "textDocument", "uri"]).map(|u| u.text().to_string()) else {
+            return Json::Null;
+        };
+        let Some(src) = self.docs.get(&uri).cloned() else {
+            return Json::Null;
+        };
+        match method {
+            "textDocument/documentSymbol" => crate::lsp_symbols::document_symbols(&src),
+            "textDocument/codeAction" => match msg.path(&["params", "context", "diagnostics"]) {
+                Some(Json::Arr(list)) => crate::lsp_fixes::code_actions(&uri, &src, list),
+                _ => Json::Arr(Vec::new()),
+            },
+            _ => {
+                let Some((_, _, line, ch)) = self.place(msg) else {
+                    return Json::Null;
+                };
+                let path = uri_to_path(&uri);
+                crate::lsp_complete::signature_help(&path, &src, &analyse(&path, &src), line, ch)
+            }
+        }
     }
 
     /// (uri, source text, line, character) out of a `TextDocumentPositionParams`.
@@ -951,7 +1008,7 @@ impl Server {
 
     fn qualified_completion(&self, uri: &str, src: &str, a: &Analysis, line: u32, ch: u32) -> Option<Json> {
         let line_text = src.lines().nth(line as usize)?;
-        let alias = crate::lsp_modules::qualifier_before(line_text, ch as usize)?;
+        let alias = crate::lsp_modules::qualifier_before(line_text, ch as usize).unwrap_or_default();
         let statics = crate::lsp_alias::static_member_items(&alias);
         if !statics.is_empty() {
             let items = statics
@@ -960,7 +1017,11 @@ impl Server {
                 .collect();
             return Some(obj(vec![("isIncomplete", Json::Bool(false)), ("items", Json::Arr(items))]));
         }
-        let (_, members) = crate::lsp_modules::members_for_alias(&uri_to_path(uri), &a.symbols, &alias)?;
+        let path = uri_to_path(uri);
+        let Some((_, members)) = crate::lsp_modules::members_for_alias(&path, &a.symbols, &alias) else {
+            let items = crate::lsp_complete::value_members(&path, src, a, line, ch)?;
+            return Some(obj(vec![("isIncomplete", Json::Bool(false)), ("items", Json::Arr(items))]));
+        };
         let mut items: Vec<Json> = members
             .iter()
             .map(|m| {
@@ -1130,6 +1191,7 @@ fn read_messages(sender: std::sync::mpsc::Sender<Json>) {
 /// The main loop: read a message, answer it. Ends with `exit`.
 pub fn serve() -> i32 {
     let mut server = Server {
+        roots: Vec::new(),
         docs: HashMap::default(),
         dirty: std::collections::BTreeSet::new(),
         out: std::io::stdout(),

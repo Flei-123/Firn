@@ -48,5 +48,8 @@ echo "  ok    tools/lsp/sample.fi -> $rc"
 
 echo
 echo "== the session with a real client =="
-python3 tools/lsp/client.py "$FIRNC" tools/lsp/sample.fi
-exit $?
+python3 tools/lsp/client.py "$FIRNC" tools/lsp/sample.fi || exit 1
+
+echo
+echo "== editor features =="
+python3 tools/lsp/editor_features.py "$FIRNC"

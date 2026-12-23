@@ -13,7 +13,7 @@ function setting(name) {
 }
 
 function firnCommand() {
-  return setting("path") || (IS_WINDOWS ? "firn.cmd" : "firn");
+  return setting("path") || "firn";
 }
 
 function compilerCommand() {

@@ -1,11 +1,13 @@
 const vscode = require("vscode");
 const server = require("./server");
 const run = require("./run");
+const debug = require("./debug");
 const tasks = require("./tasks");
 const { openAiReference } = require("./aireference");
 
 function activate(context) {
   run.register(context);
+  debug.register(context);
   tasks.register(context);
   context.subscriptions.push(
     vscode.commands.registerCommand("firn.restartServer", () => server.restartServer(context)),

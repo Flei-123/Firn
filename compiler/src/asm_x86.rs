@@ -65,7 +65,9 @@ pub const SEC_NOTE: usize = 3;
 pub const SEC_BSS: usize = 4;
 pub const SEC_DEBUG_ABBREV: usize = 5;
 pub const SEC_DEBUG_INFO: usize = 6;
-pub const N_SEC: usize = 7;
+/// The import table of a Windows image: `.idata$2`, `$4`, `$5`, `$6`, `$7` (`pe_image.rs`).
+pub const SEC_IDATA: [usize; 5] = [7, 8, 9, 10, 11];
+pub const N_SEC: usize = 12;
 
 /// Relocation kinds that occur here (values per the System V ABI, x86-64).
 pub const R_X86_64_64: u32 = 1;
@@ -73,6 +75,8 @@ pub const R_X86_64_PC32: u32 = 2;
 pub const R_X86_64_32: u32 = 10;
 pub const R_X86_64_32S: u32 = 11;
 pub const R_X86_64_PLT32: u32 = 4;
+/// `.rva sym`: the address relative to the image base. Not an ELF type; only `pe_image.rs` sees it.
+pub const R_RVA: u32 = 0x1000_0000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reloc {
@@ -335,6 +339,11 @@ impl Asm {
                     ".bss" => SEC_BSS,
                     ".debug_abbrev" => SEC_DEBUG_ABBREV,
                     ".debug_info" => SEC_DEBUG_INFO,
+                    ".idata$2" => SEC_IDATA[0],
+                    ".idata$4" => SEC_IDATA[1],
+                    ".idata$5" => SEC_IDATA[2],
+                    ".idata$6" => SEC_IDATA[3],
+                    ".idata$7" => SEC_IDATA[4],
                     other => return Err(self.err(format!("unknown section {}", other))),
                 };
                 Ok(())
@@ -365,6 +374,12 @@ impl Asm {
                 let n: usize = rest.split(',').next().unwrap_or("0").trim().parse()
                     .map_err(|_| self.err("size"))?;
                 self.push(Piece::Fixed { bytes: vec![0u8; n], relocs: Vec::new() });
+                Ok(())
+            }
+            ".rva" => {
+                let (name, addend) = split_addend(rest);
+                let reloc = PendReloc { at: 0, name, kind: R_RVA, addend };
+                self.push(Piece::Fixed { bytes: vec![0u8; 4], relocs: vec![reloc] });
                 Ok(())
             }
             ".byte" | ".word" | ".short" | ".long" | ".int" | ".quad" => {
@@ -1132,6 +1147,11 @@ impl Asm {
             ".bss",
             ".debug_abbrev",
             ".debug_info",
+            ".idata$2",
+            ".idata$4",
+            ".idata$5",
+            ".idata$6",
+            ".idata$7",
         ];
         let mut symbols: Vec<Sym> = Vec::new();
         let mut symidx: HashMap<String, usize> = HashMap::default();

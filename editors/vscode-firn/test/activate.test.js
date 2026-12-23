@@ -25,6 +25,10 @@ const fakeVscode = {
     registerCommand: (id, handler) => (commands.set(id, handler), { dispose() {} }),
     executeCommand: async () => undefined,
   },
+  debug: {
+    registerDebugConfigurationProvider: () => ({ dispose() {} }),
+    registerDebugAdapterDescriptorFactory: () => ({ dispose() {} }),
+  },
   tasks: { registerTaskProvider: (type, provider) => (providers.push({ type, provider }), { dispose() {} }) },
   window: {
     activeTextEditor: undefined,

@@ -34,7 +34,8 @@ def bad(what, got=None):
 class Server:
     def __init__(self, exe):
         self.p = subprocess.Popen(
-            [exe, "--lsp"],
+            # The command line VS Code really uses.
+            [exe, "--lsp", "--stdio"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

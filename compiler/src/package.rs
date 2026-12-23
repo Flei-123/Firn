@@ -106,8 +106,27 @@ impl Manifest {
 // along the way (`firnc1` cannot do that without libc, and it would make
 // the output machine dependent).
 
+// The `_on` forms take the host as a value so that the Windows rules are tested on every host.
+
+/// Is `path` independent of the working directory? A drive letter counts on Windows.
+pub fn is_absolute(path: &str) -> bool {
+    is_absolute_on(path, cfg!(windows))
+}
+
+fn is_absolute_on(path: &str, windows: bool) -> bool {
+    let drive = path.as_bytes().get(1) == Some(&b':');
+    path.starts_with('/') || (windows && (drive || path.starts_with('\\')))
+}
+
 /// `a/./b/../c` -> `a/c`. A leading slash stays.
 pub fn normalize(path: &str) -> String {
+    normalize_on(path, cfg!(windows))
+}
+
+fn normalize_on(path: &str, windows: bool) -> String {
+    // All path work here splits on '/'; Windows accepts it everywhere and its APIs hand out '\'.
+    let slashed = if windows { path.replace('\\', "/") } else { path.to_string() };
+    let path = slashed.as_str();
     let absolute = path.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for t in path.split('/') {
@@ -130,7 +149,8 @@ pub fn normalize(path: &str) -> String {
     }
     let mut s = String::new();
     if absolute {
-        s.push('/');
+        // `//server/share` keeps both slashes on Windows.
+        s.push_str(if windows && path.starts_with("//") { "//" } else { "/" });
     }
     s.push_str(&parts.join("/"));
     if s.is_empty() {
@@ -141,13 +161,14 @@ pub fn normalize(path: &str) -> String {
 
 /// `base` + `rel`, normalized. An absolute `rel` wins.
 pub fn join(base: &str, rel: &str) -> String {
-    if rel.starts_with('/') {
-        return normalize(rel);
+    join_on(base, rel, cfg!(windows))
+}
+
+fn join_on(base: &str, rel: &str, windows: bool) -> String {
+    if is_absolute_on(rel, windows) || base.is_empty() {
+        return normalize_on(rel, windows);
     }
-    if base.is_empty() {
-        return normalize(rel);
-    }
-    normalize(&format!("{}/{}", base, rel))
+    normalize_on(&format!("{}/{}", base, rel), windows)
 }
 
 /// Directory part of a path (without the last component).
@@ -623,6 +644,15 @@ mod tests {
         assert!(read("package a b\nversion 1.0.0\nstart a.fi\n").unwrap_err().msg.contains("'package' expects exactly one name"));
         assert!(read("package a\nversion 1.0.0\nstart a.fi\nneeds g\n").unwrap_err().msg.contains("'needs' expects a name and a path"));
         assert!(read("package a\nversion 1.0.0\nstart a.fi\npublic\n").unwrap_err().msg.contains("'public' expects at least one module name"));
+    }
+
+    #[test]
+    fn windows_paths_use_slashes_inside() {
+        assert_eq!(normalize_on("C:\\w\\app", true), "C:/w/app");
+        assert_eq!(join_on("C:\\w\\app", "../geo", true), "C:/w/geo");
+        assert_eq!(join_on("C:/w/app", "D:\\lib", true), "D:/lib");
+        assert_eq!(normalize_on("\\\\srv\\share\\a", true), "//srv/share/a");
+        assert_eq!(normalize_on("a\\b", false), "a\\b");
     }
 
     #[test]

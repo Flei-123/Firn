@@ -71,7 +71,15 @@ mod dwarf_info;
 mod lsp;
 mod lsp_alias;
 mod lsp_check;
+mod lsp_complete;
+mod lsp_cursor;
+mod lsp_fixes;
+mod lsp_infer;
+mod lsp_members;
 mod lsp_modules;
+mod lsp_outline;
+mod lsp_parse;
+mod lsp_symbols;
 mod coalesce;
 mod optresolve;
 mod struct_lit;
@@ -174,6 +182,7 @@ mod package_pin;
 mod package_world;
 mod prof;
 mod parser;
+mod pe_image;
 mod regalloc;
 mod regalloc_a64;
 mod sema;
@@ -814,7 +823,8 @@ fn main() {
     // ROUND 64: the language server. It has no input file and no output
     // file -- it speaks the Language Server Protocol over standard
     // input/output and lives as long as the editor does.
-    if args.len() == 1 && args[0] == "--lsp" {
+    // `vscode-languageclient` (and other clients) append `--stdio`, the only transport here.
+    if args[0] == "--lsp" && args[1..].iter().all(|a| a == "--stdio") {
         std::process::exit(lsp::serve());
     }
     // ROUND KODIERER: `--object-only` takes a finished .s file and makes an
@@ -1762,12 +1772,15 @@ fn finish(
     if let Err(code) = check_link(link) {
         return code;
     }
-    if let Err(code) = make_object(asm, &mut object, &asm_path, &obj_path, slot, opts.keep_asm, tm) {
-        let _ = std::fs::remove_file(&obj_path);
-        let _ = std::fs::remove_file(&asm_path);
-        return code;
-    }
-    let linked = link_executable(&obj_path, &staged_out, link);
+    // A cached object comes from an `as` build and is linked like one.
+    let linked = if asm_intern::pe_direct() && object.is_none() {
+        write_pe(asm.unwrap_or(""), &asm_path, &staged_out, opts.keep_asm)
+    } else {
+        match make_object(asm, &mut object, &asm_path, &obj_path, slot, opts.keep_asm, tm) {
+            Ok(()) => link_executable(&obj_path, &staged_out, link),
+            Err(code) => Err(code),
+        }
+    };
     let _ = std::fs::remove_file(&obj_path);
     if !opts.keep_asm {
         let _ = std::fs::remove_file(&asm_path);
@@ -1980,6 +1993,24 @@ fn link_dll(obj: &Path, dll: &Path, names: &[String]) -> Result<(), i32> {
             Err(3)
         }
     }
+}
+
+/// Assembler text straight to the `.exe` (`pe_image.rs`).
+fn write_pe(text: &str, asm_path: &Path, out: &Path, keep_asm: bool) -> Result<(), i32> {
+    if keep_asm {
+        if let Err(e) = std::fs::write(asm_path, text.as_bytes()) {
+            eprintln!("error: cannot write '{}': {}", asm_path.display(), e);
+            return Err(2);
+        }
+    }
+    let image = pe_image::image(text, win::subsystem() == "windows").map_err(|e| {
+        eprintln!("error: integrated assembler: {}", e);
+        3
+    })?;
+    std::fs::write(out, image).map_err(|e| {
+        eprintln!("error: cannot write '{}': {}", out.display(), e);
+        2
+    })
 }
 
 fn assemble_intern(text: &str, obj: &Path) -> Result<(), i32> {

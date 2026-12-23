@@ -22,3 +22,11 @@ fn default_on() -> bool {
 pub fn get() -> bool {
     MODE.with(|c| c.get()).unwrap_or_else(default_on)
 }
+
+/// A Windows executable is written by `pe_image.rs`, without `as` and `ld`,
+/// unless `--asm-as` or FIRN_USE_AS asks for binutils. Object files (`-c`) still need `as`.
+pub fn pe_direct() -> bool {
+    target::windows()
+        && !crate::prof::is_kernel()
+        && MODE.with(|c| c.get()).unwrap_or_else(|| std::env::var_os("FIRN_USE_AS").is_none())
+}

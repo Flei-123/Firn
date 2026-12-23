@@ -50,7 +50,7 @@ pub fn cwd() -> String {
 
 /// Make `path` absolute (relative to `cwd`).
 pub fn absolute(path: &str, cwd: &str) -> String {
-    if path.starts_with('/') {
+    if package::is_absolute(path) {
         package::normalize(path)
     } else {
         package::join(cwd, path)

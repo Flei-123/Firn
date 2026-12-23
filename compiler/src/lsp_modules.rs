@@ -2,7 +2,6 @@
 use std::path::{Path, PathBuf};
 
 use crate::diag::Diags;
-use crate::lexer;
 use crate::lsp::Symbol;
 
 pub struct Member {
@@ -33,8 +32,7 @@ pub fn members_of(file: &Path) -> Vec<Member> {
         return Vec::new();
     };
     let mut dg = Diags::new(&file.display().to_string(), &src);
-    let toks = lexer::lex(&src, &mut dg);
-    let prog = crate::parser::parse(&toks, &mut dg);
+    let prog = crate::lsp_parse::parse_file(&file.display().to_string(), &src, &mut dg);
     let exported = |name: &str| prog.exports.is_empty() || prog.exports.iter().any(|(n, _)| n == name);
     let mut out: Vec<Member> = Vec::new();
     for f in prog.funcs.iter().filter(|f| exported(&f.name)) {

@@ -8,7 +8,7 @@ Open a file, write, press F5, see errors live, get completion. Extension: `edito
 2. Put `tools/firn` and `compiler/target/release` on `PATH` (`firn`, `firnc`), `export FIRNLIB=<repo>/lib`.
 3. Pack and install the extension: `bash editors/vscode-firn/package.sh /tmp/out && code --install-extension /tmp/out/vscode-firn-*.vsix`.
 4. `firn new hello && cd hello && code .` (a console project: `fn main() { println("hi") }`).
-5. Open `src/main.fi`, press **F5** (or the play button top right): it runs `firn run`. Errors appear while typing.
+5. Open `src/main.fi`, press **F5** (or the play button top right): it debugs the program (Linux with `gdb`), Ctrl+F5 runs it. Errors appear while typing.
 
 ## Windows (5 steps)
 
@@ -22,11 +22,15 @@ Open a file, write, press F5, see errors live, get completion. Extension: `edito
 | Feature | How |
 |---|---|
 | Errors while typing | `firnc --lsp` compiles the buffer with the real front end (imports, prelude), debounced 150 ms |
-| Completion | names in scope, keywords, prelude (`println`, `Vec`, ...), members after `mod.` (e.g. `io.`) |
+| Completion | names in scope, keywords, prelude (`println`, `Vec`, ...), members after `mod.` (e.g. `io.`) and after `value.` (Vec, str, numbers, struct fields and methods) |
+| Signature help | parameters of the call under the cursor |
+| Outline, symbol search | declarations of the file and of the workspace |
+| Quick fixes | apply a `help:` suggestion (did-you-mean, missing import, unused result) |
 | Hover, Go to Definition | locals, functions, structs, consts; `io.print_line` jumps into `lib/std/io.fi` |
 | Rename | scope aware |
 | Format on save | `firnfmt` through the language server |
-| Run (F5, play button) | `firn run`: the project of the file (nearest `firn.package`), else the single file |
+| Run (play button, Ctrl+F5) | `firn run`: the project of the file (nearest `firn.package`), else the single file |
+| Debug (F5) | Linux with `gdb` and `python3`: breakpoints, stepping, variables (adapter `tools/dap`); elsewhere F5 runs the program |
 | Tasks | `Terminal > Run Task > firn`: build, test, check, run, fmt; problem matcher `$firnc` |
 | Snippets | `main`, `for`, `forr`, `struct`, `impl`, `vec`, `map`, `fstr`, `pl`, `test`, ... |
 
@@ -36,10 +40,10 @@ Open a file, write, press F5, see errors live, get completion. Extension: `edito
 
 ## Limits
 
-- Windows: `firn run` needs the bundled MinGW `as`/`ld` (in the zip). Only x86-64 Windows, console and window programs; `firn build --target`, `firn doc`, `firn add` are Linux only for now.
+- Windows: `firn run` needs the bundled MinGW `as`/`ld` (in the zip). Only x86-64 Windows, console and window programs; `firn` is the same driver on Linux and Windows. `firn doc`, `firn repl`, `firn build --target` and registry/git dependencies exist only in the source-tree script `tools/firn/firn` for now.
 - Go to Definition follows `import` of std and relative modules, not package dependencies.
-- Debugging: see docs/DEBUGGER.md (not wired into the extension).
+- Debugging needs `gdb` and `python3` and works on Linux only; see docs/DEBUGGER.md.
 
 ## Tests
 
-`bash tools/lsp/run.sh` (31 checks, real LSP client), `cd editors/vscode-firn && node --test test/`, `bash tools/firn/test_firn.sh`.
+`bash tools/lsp/run.sh` (real LSP clients), `cd editors/vscode-firn && node --test test/`, `bash tools/firn/test_firn.sh`.
