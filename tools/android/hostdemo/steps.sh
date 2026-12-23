@@ -45,7 +45,7 @@ step_typing() {
     ime commit 48 69
     check "imeinject commit arrives as text (\"Hi\")" '[ "$(typed)" = Hi ]'
     ime comp fc
-    check "imeinject composing u-umlaut arrives as text" '[ "$(typed)" = "Hiü" ]'
+    check "imeinject composing u-umlaut arrives as text" '[ "$(typed)" = "Hiü" ]'  # english: ok
     ime finish
     ime key 67
     expect "imeinject Backspace arrives as a Backspace key" 'hostdemo key name="Backspace"'
@@ -58,7 +58,7 @@ step_typing() {
     ime commit 48 69
     expect "edit mode: commit arrives as WE_EDIT with text and caret" 'hostdemo edit text="Hi" cur=2 anc=2'
     ime comp fc
-    expect "edit mode: composing text with its range" 'hostdemo edit text="Hiü" cur=4 anc=4 ca=2 cb=4'
+    expect "edit mode: composing text with its range" 'hostdemo edit text="Hiü" cur=4 anc=4 ca=2 cb=4'  # english: ok
     send editset "set by the program"
     send kbd off
     send edit off

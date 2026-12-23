@@ -23,7 +23,7 @@ WORDS = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel
 NOTES = ["plain text", "line\nbreak and \"quotes\"", "tab\there", "café crème",
          "日本語のテキスト", "emoji \U0001F600 pair",
          "back\\slash", "a longer sentence that goes on for a while to look like a real description field",
-         "control \u0001 char", "slash / and ü"]
+         "control \u0001 char", "slash / and ü"]  # english: ok
 
 
 def rand_float(rnd):

@@ -84,8 +84,8 @@ r = g(B + "/q", params={"a": "x&y z", "b": "é%"})
 check("query decode", r.text == "x&y z|é%", r.text)
 r = g(B + "/q?a=1&a=2&b")
 check("query first wins + empty", r.text == "1|", r.text)
-r = requests.post(B + "/form", data={"x": "a b&c", "y": "ü=1"})
-check("form decode", r.text == "a b&c|ü=1", r.text)
+r = requests.post(B + "/form", data={"x": "a b&c", "y": "ü=1"})  # english: ok
+check("form decode", r.text == "a b&c|ü=1", r.text)  # english: ok
 
 ss = requests.Session()
 r = ss.get(B + "/cookies")
