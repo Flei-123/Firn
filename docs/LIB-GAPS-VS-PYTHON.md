@@ -46,14 +46,13 @@ Python reference are in `examples/vs_python/`.
 
 What still bends an ordinary program (language side, a library cannot fix it):
 
-- `for x in f()` needs the value in a `let` first.
 - `for (k, v) in map` does not exist.
 - `_ = expr` is not a discard.
 - A float precision needs its type letter: `{x:.3f}`, not `{x:.3}`.
 
 ## 3. Most useful next steps
 
-1. `for (k, v) in m` and `for x in <call>` (compiler).
+1. `for (k, v) in m` (compiler).
 2. `Vec[T].new()` with a `T` of an imported module (only `vec_new[T]()` compiles there).
 3. `lru_cache`, `Fraction`, `Decimal`.
 4. YAML subset, typed ndarray.
