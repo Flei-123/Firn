@@ -204,6 +204,13 @@ fn vconst(e: &mut Emitter, r: &str, lo: u64, hi: u64) {
     e.line(&format!("ins {}.d[1], {}", r, A));
 }
 
+/// `Op::Const` of a `v128`: the start value of a variable nobody has written yet.
+pub(crate) fn emit_const(e: &mut Emitter, fr: &Frame, d: Val, c: i128) {
+    let vd = vdst(fr, d, VR);
+    vconst(e, vd, c as u64, (c >> 64) as u64);
+    vstore(e, fr, d, vd);
+}
+
 /// Sixteen index octets as the two halves of a 128-bit constant.
 fn bytes128(b: &[u8; 16]) -> (u64, u64) {
     let mut lo = 0u64;

@@ -1838,6 +1838,10 @@ fn emit_inst(
             if fr.ra.is_rebuilt(d) {
                 return Ok(());
             }
+            if ty == FTy::V128 {
+                crate::simd_a64::emit_const(e, fr, d, *c);
+                return Ok(());
+            }
             if let (true, Some((dn, single))) = (fr.ra.imm(d).is_some(), fr.ra.freg(d)) {
                 load_fp(e, fr, dn, d, single);
                 return Ok(());
@@ -3060,6 +3064,17 @@ mod tests {
         let c = f.push(0, FTy::I32, Op::Const(42));
         f.set_term(0, Term::Ret(Some(c)));
         Module { funcs: vec![f] }
+    }
+
+    #[test]
+    fn a_vector_constant_is_written_whole() {
+        let mut m = simple_module();
+        let mut f = Func::new("start_value", vec![], FTy::V128);
+        let c = f.push(0, FTy::V128, Op::Const(0));
+        f.set_term(0, Term::Ret(Some(c)));
+        m.funcs.push(f);
+        let s = build(&m);
+        assert!(s.contains("movi v") && !s.contains("mov x9, xzr"), "{}", s);
     }
 
     #[test]
