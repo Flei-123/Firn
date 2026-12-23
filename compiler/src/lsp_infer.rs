@@ -138,7 +138,11 @@ impl<'a> Context<'a> {
             let found = self.members(&receiver).into_iter().find(|m| !m.is_field && m.name == method)?;
             return self.head_of_text(found.signature.split_once("->")?.1);
         }
-        if name.starts_with("vec_new") || name.starts_with("Vec__new") {
+        // `Vec[i64].new()` reaches this point as `Vec__i64__new`.
+        if let Some(owner) = name.strip_suffix("__new") {
+            return Some(self.head_of_name(owner));
+        }
+        if name.contains("vec_new") {
             return Some("Vec".to_string());
         }
         let f = self.prog.funcs.iter().find(|f| f.name == name)?;
@@ -173,18 +177,5 @@ fn walk<'a>(s: &'a Stmt, name: &str, line: u32, found: &mut Option<(Option<&'a T
         Stmt::Block(b) => nested(b, found),
         Stmt::Defer(inner, _, _) => walk(inner, name, line, found),
         _ => {}
-    }
-}
-
-#[cfg(test)]
-mod scratch_probe {
-    #[test]
-    fn scratch() {
-        let src = "fn main() {\n    var v = Vec[i64].new()\n}\n";
-        std::fs::write("/tmp/l1probe.fi", src).unwrap();
-        let mut dg = crate::diag::Diags::new("/tmp/l1probe.fi", src);
-        let p = crate::lsp_parse::parse_file("/tmp/l1probe.fi", src, &mut dg);
-        println!("STMT {} {:?}", dg.has_errors(), p.funcs[0].body.stmts.first().map(|s| format!("{:?}", s).chars().take(400).collect::<String>()));
-        std::fs::remove_file("/tmp/l1probe.fi").unwrap();
     }
 }
