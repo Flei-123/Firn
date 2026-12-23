@@ -106,8 +106,8 @@ untouched and fail as an unknown function. `format.format0` to `format.format8` 
 
 The compiler already writes the call to `gc_init()` into the generated start code
 (x86-64, aarch64, Windows, WASM) whenever the collector runtime is linked in. An explicit
-`gc_init()` stays valid (idempotent). Proof: `tests/6823_gc_init_automatic.fi`,
-`tests/6824_gc_init_explicit_still_valid.fi`.
+`gc_init()` stays valid (idempotent). Proof: `tests/7305_gc_init_automatic.fi`,
+`tests/7306_gc_init_explicit_still_valid.fi`.
 
 ## C#-style aliases
 
@@ -198,7 +198,7 @@ firnc0 only). Tests: `tests/6970_*.fi`, `tests/6971_*.fi`, `tests/6972_*.fi`, `t
 
 ## Tests
 
-`tests/6820_prelude_basic.fi`, `tests/6821_prelude_own_names.fi`,
-`tests/6822_prelude_method_to_str_own_impl.fi`, `tests/6825_prelude_format_call.fi`, `tests/6826_prelude_own_format_wins.fi`, `tests/6830_std_auto_import.fi`, `tests/6831_std_auto_import_own_names.fi`, `tests/6832_std_auto_import_fstring.fi`, `tests/6833_fstring_as_str.fi`, `tests/neg/6830_std_auto_import_unknown_name.fi`, `tests/neg/6831_std_auto_import_shadowed.fi`.
+`tests/6820_prelude_basic.fi`, `tests/7303_prelude_own_names.fi`,
+`tests/7304_prelude_method_to_str_own_impl.fi`, `tests/6825_prelude_format_call.fi`, `tests/6826_prelude_own_format_wins.fi`, `tests/6830_std_auto_import.fi`, `tests/6831_std_auto_import_own_names.fi`, `tests/6832_std_auto_import_fstring.fi`, `tests/6833_fstring_as_str.fi`, `tests/neg/6830_std_auto_import_unknown_name.fi`, `tests/neg/6831_std_auto_import_shadowed.fi`.
 `tests/6880_csharp_aliases.fi`, `tests/6881_csharp_aliases_own_names.fi`, `tests/neg/6882_csharp_alias_hint_function.fi`, `tests/neg/6883_csharp_alias_unknown_method.fi`.
 `tests/6900_int_parse_without_import.fi`, `tests/6901_int_parse_invalid_exits.fi`, `tests/6902_csharp_static_names.fi`, `tests/6903_csharp_static_own_names.fi`, `tests/6904_csharp_file_roundtrip.fi`, `tests/neg/6905_type_function_did_you_mean.fi`, `tests/diff/k21_*.fi`; stdin cases (piped input, exit 101): `bash tools/csalias/run.sh`.
