@@ -4,6 +4,15 @@ The fUi framework: painter, scene, widgets, design tokens (`ds_*`) and the
 one symbol system. Apps and OrientOS (osum) call into it; nothing paints UI
 on a separate path.
 
+## Layout
+
+- `scene.fi` (node tree and passes), `flex.fi`, `lay.fi` (CSS-like setters
+  of the app API, `docs/fui-lay.md`), `boxshape.fi` (surface and border with
+  a radius per corner and a width per side, used by `render.fi`).
+- Gates: `tools/fui/lay_main.fi` (Chromium-measured rects from
+  `tools/fui/lay_ref.py`), `display_main.fi`, `clip_main.fi`,
+  `boxshape_main.fi`, `layscroll_main.fi`.
+
 ## Tokens
 
 - `ds_tokens_signin.fi` — sign-in and lock screen colours (flat backdrop
