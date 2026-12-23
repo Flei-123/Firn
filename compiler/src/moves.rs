@@ -24,7 +24,8 @@
 //!
 //! * a value moved in one branch of an `if` but not in the other (or not
 //!   leaving through `return`/`break`/`continue`) is an error;
-//! * a value declared outside a loop cannot be moved inside it;
+//! * a value declared outside a loop cannot be moved inside it, unless the
+//!   same statement gives it a new value (`x = f(x)`);
 //! * no partial moves: a field, an array element or `*p` of a non-trivial
 //!   type cannot be moved out of its owner;
 //! * a move inside `defer` is not supported yet.
@@ -93,6 +94,7 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
             loop_depth: 0,
             cond_depth: 0,
             in_defer: 0,
+            renewed: None,
             errors: &mut errors,
             moved: &mut moved,
             consumed: &mut consumed,
@@ -177,6 +179,8 @@ struct Walk<'a> {
     loop_depth: u32,
     cond_depth: u32,
     in_defer: u32,
+    /// Inside the value of `x = ..`: `x` and the nesting of that statement.
+    renewed: Option<(usize, u32, u32)>,
     errors: &'a mut Vec<(Span, String, String)>,
     /// Out: identifier expressions that move a variable.
     moved: &'a mut HashSet<ExprId>,
@@ -282,13 +286,20 @@ impl<'a> Walk<'a> {
                 false
             }
             Stmt::Assign { target, value, .. } => {
+                let assigned = match &target.kind {
+                    ExprKind::Ident(n) => self.lookup(n),
+                    _ => None,
+                };
+                let outer = std::mem::replace(
+                    &mut self.renewed,
+                    assigned.map(|i| (i, self.loop_depth, self.cond_depth)),
+                );
                 self.consume(value);
-                if let ExprKind::Ident(n) = &target.kind {
-                    if let Some(i) = self.lookup(n) {
-                        // a new value revives the name
-                        self.vars[i].state = St::Live;
-                        return false;
-                    }
+                self.renewed = outer;
+                if let Some(i) = assigned {
+                    // a new value revives the name
+                    self.vars[i].state = St::Live;
+                    return false;
                 }
                 self.read(target);
                 false
@@ -424,20 +435,22 @@ impl<'a> Walk<'a> {
             ExprKind::Ident(n) => {
                 if let Some(i) = self.lookup(n) {
                     self.use_var(i, e.span, n);
+                    // `x = f(x)`: alive again when the statement is done.
+                    let renewed = self.renewed == Some((i, self.loop_depth, self.cond_depth));
                     if self.in_defer > 0 {
                         self.err(
                             e.span,
                             format!("'{}' is moved inside 'defer'", n),
                             "moving a value in a deferred statement is not supported yet",
                         );
-                    } else if self.vars[i].loop_depth < self.loop_depth {
+                    } else if !renewed && self.vars[i].loop_depth < self.loop_depth {
                         self.err(
                             e.span,
                             format!("'{}' is moved inside a loop", n),
                             "it would be used again in the next round; move it before the loop \
                              or create it inside",
                         );
-                    } else if self.vars[i].cond_depth < self.cond_depth {
+                    } else if !renewed && self.vars[i].cond_depth < self.cond_depth {
                         self.err(
                             e.span,
                             format!("'{}' is moved inside a 'match' arm", n),
@@ -700,6 +713,7 @@ impl<'a> Walk<'a> {
                     loop_depth: 0,
                     cond_depth: 0,
                     in_defer: 0,
+                    renewed: None,
                     errors: &mut *self.errors,
                     moved: &mut *self.moved,
                     consumed: &mut *self.consumed,

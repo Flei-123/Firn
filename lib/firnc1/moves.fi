@@ -19,7 +19,7 @@
 // it, taking `&x` / `inout x` or moving it again is an error. A new value
 // (`x = fresh()`) revives it. The rules are deliberately conservative:
 // a conditional move, a move inside a loop of something declared outside
-// it, a partial move and a move inside `defer` are errors.
+// it (unless the same statement gives it a new value: `x = f(x)`), a partial move and a move inside `defer` are errors.
 //
 // WHAT IT HANDS ON (all in `sema`): the struct indices that have a `drop`,
 // the identifier expressions that move a variable, and per `if` which
@@ -73,6 +73,10 @@ struct Mv {
     loop_depth: u32,
     cond_depth: u32,
     in_defer: u32,
+    // inside the value of `x = ..`: the index of `x` and the nesting of that statement
+    renewed: i64,
+    renewed_loop: u32,
+    renewed_cond: u32,
     // the findings
     f_pos: Vec[u64],
     f_kind: Vec[u32],
@@ -87,6 +91,7 @@ fn mv_empty() -> Mv {
         v_name: vec_new[u32](), v_nt: vec_new[u32](), v_state: vec_new[u64](),
         v_loop: vec_new[u32](), v_cond: vec_new[u32](),
         loop_depth: 0, cond_depth: 0, in_defer: 0,
+        renewed: -1, renewed_loop: 0, renewed_cond: 0,
         f_pos: vec_new[u64](), f_kind: vec_new[u32](), f_name: vec_new[u32](),
         f_at: vec_new[u64](), f_len: vec_new[u32](),
     }
@@ -252,17 +257,7 @@ fn stmt(m: *mut Mv, i: u32) -> bool {
         return false
     }
     if a == ast.S_ZUW {
-        let target: u32 = ast.s_a(b, i)
-        consume(m, ast.s_b(b, i))
-        if ast.e_kind(b, target) == ast.E_ID {
-            let vi: i64 = lookup(m, ast.e_a(b, target))
-            if vi >= 0 {
-                // a new value revives the name
-                vec_set[u64](&(*m).v_state, vi as usize, 0)
-                return false
-            }
-        }
-        read(m, target)
+        assign(m, ast.s_a(b, i), ast.s_b(b, i))
         return false
     }
     if a == ast.S_ZUWOP {
@@ -343,6 +338,35 @@ fn stmt(m: *mut Mv, i: u32) -> bool {
     return false
 }
 
+fn assign(m: *mut Mv, target: u32, value: u32) {
+    let b: *mut ast.Tree = tree(m)
+    var vi: i64 = -1
+    if ast.e_kind(b, target) == ast.E_ID {
+        vi = lookup(m, ast.e_a(b, target))
+    }
+    let outer: i64 = (*m).renewed
+    let outer_loop: u32 = (*m).renewed_loop
+    let outer_cond: u32 = (*m).renewed_cond
+    (*m).renewed = vi
+    (*m).renewed_loop = (*m).loop_depth
+    (*m).renewed_cond = (*m).cond_depth
+    consume(m, value)
+    (*m).renewed = outer
+    (*m).renewed_loop = outer_loop
+    (*m).renewed_cond = outer_cond
+    if vi >= 0 {
+        // a new value revives the name
+        vec_set[u64](&(*m).v_state, vi as usize, 0)
+        return
+    }
+    read(m, target)
+}
+
+// `x = f(x)`: alive again when the statement is done.
+fn is_renewed(m: *mut Mv, vi: i64) -> bool {
+    return (*m).renewed == vi && (*m).renewed_loop == (*m).loop_depth && (*m).renewed_cond == (*m).cond_depth
+}
+
 // The state after an `if`: what the branches that do not leave agree on.
 // `len` is the width of the marker (2 for the keyword `if`, 1 for an
 // `if` expression).
@@ -401,9 +425,9 @@ fn consume(m: *mut Mv, e: u32) {
             use_var(m, i, ast.expr_pos(b, e), nm)
             if (*m).in_defer > 0 {
                 err_at(m, ast.expr_pos(b, e), F_IN_DEFER, nm, 0, name_len(m, nm))
-            } else if vec_at[u32](&(*m).v_loop, i) < (*m).loop_depth {
+            } else if vec_at[u32](&(*m).v_loop, i) < (*m).loop_depth && !is_renewed(m, vi) {
                 err_at(m, ast.expr_pos(b, e), F_IN_LOOP, nm, 0, name_len(m, nm))
-            } else if vec_at[u32](&(*m).v_cond, i) < (*m).cond_depth {
+            } else if vec_at[u32](&(*m).v_cond, i) < (*m).cond_depth && !is_renewed(m, vi) {
                 err_at(m, ast.expr_pos(b, e), F_IN_MATCH, nm, 0, name_len(m, nm))
             }
             if vec_at[u32](&(*m).v_nt, i) == 1 {
