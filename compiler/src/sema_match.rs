@@ -1393,7 +1393,8 @@ pub fn check_exhaustive(subject: &Subject, arms: &[Arm], span: Span) -> Result<(
     match subject {
         Subject::Bad => Ok(()),
         Subject::Enum(def) => {
-            if has_catchall {
+            let misspelled = arms.iter().any(|a| crate::match_cover::names_unknown_variant(def, &a.pat));
+            if has_catchall || misspelled {
                 return Ok(());
             }
             let mut missing: Vec<String> = Vec::new();

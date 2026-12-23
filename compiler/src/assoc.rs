@@ -25,6 +25,8 @@ struct Registry {
     check_ty: Option<String>,
     declared: HashMap<String, Vec<String>>,
     items: Vec<ImplItem>,
+    /// (type, name) pairs already reported as missing from an impl block.
+    missing: Vec<(String, String)>,
 }
 
 thread_local! {
@@ -161,6 +163,10 @@ fn resolve_entry(ck: &mut Checker, ty: &str, assoc: &str, sp: Span) -> Type {
     match lookup(ty, assoc) {
         Some(te) => ck.resolve_ty(&te),
         None => {
+            // The impl block was already blamed; a second error on each use would only repeat it.
+            if REG.with(|r| r.borrow().missing.iter().any(|(t, a)| t == ty && a == assoc)) {
+                return Type::Error;
+            }
             ck.dg.error_note(
                 sp,
                 format!("the type '{}' has no associated type '{}'", ty, assoc),
@@ -178,6 +184,7 @@ pub(crate) fn check_impl_items(ck: &mut Checker, iface: &str, ty: &str, span: Sp
             r.borrow().items.iter().any(|i| i.iface == iface && i.ty == ty && &i.name == name)
         });
         if !present {
+            REG.with(|r| r.borrow_mut().missing.push((ty.to_string(), name.clone())));
             ck.dg.error_note(
                 span,
                 format!("'{}' does not define the associated type '{}.{}'", ty, iface, name),

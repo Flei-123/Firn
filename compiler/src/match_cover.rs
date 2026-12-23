@@ -87,6 +87,15 @@ fn variant_cols(rows: &Rows, v: &VariantDef, rest: &[Type], enum_of: EnumLookup)
     covers_all(specialize(rows, &v.name, v.fields.len()), &cols, enum_of)
 }
 
+/// A misspelled arm is reported by itself; judging coverage with it would only add noise.
+pub(crate) fn names_unknown_variant(def: &EnumDef, pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Variant { vname, .. } => def.variant(vname).is_none(),
+        Pattern::Or(alts, _) => alts.iter().any(|alt| names_unknown_variant(def, alt)),
+        _ => false,
+    }
+}
+
 pub(crate) fn variant_covered(patterns: &[&Pattern], v: &VariantDef, enum_of: EnumLookup) -> bool {
     let rows: Rows = expand_or(patterns.iter().map(|p| vec![(*p).clone()]).collect());
     variant_cols(&rows, v, &[], enum_of)
