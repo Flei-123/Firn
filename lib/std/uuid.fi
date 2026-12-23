@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/uuid.fi -- std.uuid: RFC 9562 UUIDs, versions 3, 4, 5 and 7.
+//
+//     import std.uuid
+//
+//     let id: uuid.Uuid = uuid.v4()
+//     println(uuid.to_str(id))                       // "1b4e28ba-2fa1-4d2e-883f-0016d3cca427"
+//     let n: uuid.Uuid = uuid.v5(uuid.namespace_dns(), "example.org")
+//     let p: uuid.Uuid = uuid.parse(text) catch uuid.nil()
+
+import std.rt
+import std.time
+import std.md5
+import std.crypto.sha1
+import std.crypto.random
+
+export { Uuid, UuidError, nil, v3, v4, v5, v7, v7_at, parse, to_str, equals, less, version, unix_ms, namespace_dns, namespace_url, namespace_oid, namespace_x500 }
+
+error UuidError { BadText }
+
+struct Uuid {
+    bytes: [u8; 16],
+}
+
+fn nil() -> Uuid { return Uuid { bytes: [0 as u8; 16] } }
+
+// The four predefined namespaces differ only in the fourth byte.
+fn namespace(kind: u8) -> Uuid {
+    var u: Uuid = Uuid { bytes: [0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8] }
+    u.bytes[3] = kind
+    return u
+}
+
+fn namespace_dns() -> Uuid { return namespace(0x10) }
+fn namespace_url() -> Uuid { return namespace(0x11) }
+fn namespace_oid() -> Uuid { return namespace(0x12) }
+fn namespace_x500() -> Uuid { return namespace(0x14) }
+
+// Version in the high nibble of byte 6, variant `10` in byte 8.
+fn stamp(u: *mut Uuid, ver: u8) {
+    unsafe {
+        (*u).bytes[6] = ((*u).bytes[6] & 0x0F) | (ver << 4)
+        (*u).bytes[8] = ((*u).bytes[8] & 0x3F) | 0x80
+    }
+}
+
+fn from_digest(digest: *u8, ver: u8) -> Uuid {
+    var u: Uuid = nil()
+    for i in 0 as usize..16 {
+        unsafe { u.bytes[i] = *((digest as u64 + i as u64) as *u8) }
+    }
+    stamp(&u, ver)
+    return u
+}
+
+fn name_input(ns: Uuid, name: str, out: *mut rt.Buf) {
+    unsafe {
+        var space: Uuid = ns
+        rt.buf_push_bytes(out, (&space.bytes[0]) as u64, 16)
+        rt.buf_push_bytes(out, name.p as u64, name.n)
+    }
+}
+
+/// Name based, MD5 (prefer `v5` for new data).
+fn v3(ns: Uuid, name: str) -> Uuid {
+    unsafe {
+        var input: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&input)
+        name_input(ns, name, &input)
+        var digest: [u8; 16] = [0 as u8; 16]
+        md5.md5(rt.buf_ptr(&input), rt.buf_len(&input), (&digest[0]) as u64)
+        return from_digest(&digest[0], 3)
+    }
+}
+
+/// Name based, SHA-1: the same namespace and name always give the same id.
+fn v5(ns: Uuid, name: str) -> Uuid {
+    unsafe {
+        var input: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&input)
+        name_input(ns, name, &input)
+        var digest: [u8; 20] = [0 as u8; 20]
+        sha1.sha1(rt.buf_ptr(&input), rt.buf_len(&input), (&digest[0]) as u64)
+        return from_digest(&digest[0], 5)
+    }
+}
+
+// An id that is not random is a security hole, so no source means no program.
+fn fill_random(u: *mut Uuid) {
+    unsafe {
+        if !random.random_bytes((&(*u).bytes[0]) as u64, 16) { no_random() }
+    }
+}
+
+fn no_random() {
+    let message: str = "uuid: the system has no random source\n"
+    unsafe { rt.write_everything(2, message.p as u64, message.n) }
+    rt.finish(101)
+}
+
+/// 122 random bits from the operating system.
+fn v4() -> Uuid {
+    var u: Uuid = nil()
+    fill_random(&u)
+    stamp(&u, 4)
+    return u
+}
+
+/// The 48 bit millisecond time first, random after it: ids sort by creation time.
+fn v7_at(ms: i64) -> Uuid {
+    var u: Uuid = nil()
+    fill_random(&u)
+    for i in 0 as usize..6 {
+        u.bytes[i] = ((ms >> (40 - 8 * i as i64)) & 255) as u8
+    }
+    stamp(&u, 7)
+    return u
+}
+
+fn v7() -> Uuid { return v7_at(time.now_unix_ms()) }
+
+/// The creation time of a version 7 id, 0 for other versions.
+fn unix_ms(u: Uuid) -> i64 {
+    if version(u) != 7 { return 0 }
+    var ms: i64 = 0
+    for i in 0 as usize..6 { ms = (ms << 8) | u.bytes[i] as i64 }
+    return ms
+}
+
+fn version(u: Uuid) -> u8 { return u.bytes[6] >> 4 }
+
+fn equals(a: Uuid, b: Uuid) -> bool {
+    for i in 0 as usize..16 {
+        if a.bytes[i] != b.bytes[i] { return false }
+    }
+    return true
+}
+
+fn less(a: Uuid, b: Uuid) -> bool {
+    for i in 0 as usize..16 {
+        if a.bytes[i] != b.bytes[i] { return a.bytes[i] < b.bytes[i] }
+    }
+    return false
+}
+
+fn hex_char(v: u8) -> u8 { return if v < 10 { b'0' + v } else { b'a' + (v - 10) } }
+
+/// The canonical lower case 8-4-4-4-12 form.
+fn to_str(u: Uuid) -> str {
+    var b: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&b)
+    for i in 0 as usize..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { rt.buf_push(&b, b'-') }
+        rt.buf_push(&b, hex_char(u.bytes[i] >> 4))
+        rt.buf_push(&b, hex_char(u.bytes[i] & 15))
+    }
+    return __str_copy(rt.buf_str(&b))
+}
+
+fn nibble(c: u8) -> i32 {
+    if c >= b'0' && c <= b'9' { return (c - b'0') as i32 }
+    if c >= b'a' && c <= b'f' { return (c - b'a') as i32 + 10 }
+    if c >= b'A' && c <= b'F' { return (c - b'A') as i32 + 10 }
+    return 0 - 1
+}
+
+// `urn:uuid:` and braces around the digits are accepted, like CPython.
+fn bare_text(s: str) -> str {
+    var from: usize = 0
+    var to: usize = s.n
+    unsafe {
+        let head: str = str { p: s.p, n: if s.n > 9 { 9 } else { 0 } }
+        if head == "urn:uuid:" { from = 9 }
+        while from < to && (*(s.p + from) == b'{' || *(s.p + from) == b'}') { from += 1 }
+        while to > from && (*(s.p + to - 1) == b'{' || *(s.p + to - 1) == b'}') { to -= 1 }
+        return str { p: s.p + from, n: to - from }
+    }
+}
+
+/// 32 hex digits, hyphens anywhere between them.
+fn parse(s: str) -> UuidError!Uuid {
+    let t: str = bare_text(s)
+    var u: Uuid = nil()
+    var digits: usize = 0
+    for i in 0 as usize..t.n {
+        var c: u8 = 0
+        unsafe { c = *(t.p + i) }
+        if c == b'-' { continue }
+        let v: i32 = nibble(c)
+        if v < 0 || digits >= 32 { return UuidError::BadText }
+        u.bytes[digits / 2] = u.bytes[digits / 2] * 16 + v as u8
+        digits += 1
+    }
+    if digits != 32 { return UuidError::BadText }
+    return u
+}

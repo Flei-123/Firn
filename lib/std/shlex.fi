@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/shlex.fi -- std.shlex: POSIX shell word splitting and quoting, like CPython's `shlex`.
+//
+//     import std.shlex
+//
+//     var words: Vec[str] = Vec[str].new()
+//     shlex.split("cp -r 'my dir' /tmp", &words) catch false   // ["cp", "-r", "my dir", "/tmp"]
+//     shlex.quote("it's")                                      // 'it'"'"'s'
+
+import std.rt
+import std.vec
+
+export { ShlexError, split, quote, join }
+
+error ShlexError { OpenQuote, OpenEscape }
+
+fn byte_at(s: str, i: usize) -> u8 {
+    unsafe { return *(s.p + i) }
+}
+
+fn is_blank(c: u8) -> bool { return c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' }
+
+struct Lexer {
+    text: str,
+    i: usize,
+    word: rt.Buf,
+    open: bool, // a word has started, even an empty "" one
+}
+
+fn push_word(x: *mut Lexer, out: *mut Vec[str]) {
+    unsafe {
+        if !(*x).open { return }
+        vec_push[str](out, __str_copy(rt.buf_str(&(*x).word)))
+        rt.buf_free(&(*x).word)
+        (*x).word = rt.buf_new()
+        (*x).open = false
+    }
+}
+
+// Inside double quotes a backslash only escapes `"` and `\`; inside single
+// quotes nothing does.
+fn quoted(x: *mut Lexer, mark: u8) -> ShlexError!bool {
+    unsafe {
+        (*x).i = (*x).i + 1
+        while (*x).i < (*x).text.n {
+            var c: u8 = byte_at((*x).text, (*x).i)
+            (*x).i = (*x).i + 1
+            if c == mark { return true }
+            if c == b'\\' && mark == b'"' {
+                if (*x).i >= (*x).text.n { return ShlexError::OpenEscape }
+                let next: u8 = byte_at((*x).text, (*x).i)
+                if next == b'"' || next == b'\\' {
+                    c = next
+                    (*x).i = (*x).i + 1
+                }
+            }
+            rt.buf_push(&(*x).word, c)
+        }
+    }
+    return ShlexError::OpenQuote
+}
+
+fn scan(x: *mut Lexer, out: *mut Vec[str]) -> ShlexError!bool {
+    unsafe {
+        while (*x).i < (*x).text.n {
+            let c: u8 = byte_at((*x).text, (*x).i)
+            if is_blank(c) {
+                push_word(x, out)
+                (*x).i = (*x).i + 1
+                continue
+            }
+            (*x).open = true
+            if c == b'\'' || c == b'"' {
+                try quoted(x, c)
+            } else if c == b'\\' {
+                if (*x).i + 1 >= (*x).text.n { return ShlexError::OpenEscape }
+                rt.buf_push(&(*x).word, byte_at((*x).text, (*x).i + 1))
+                (*x).i = (*x).i + 2
+            } else {
+                rt.buf_push(&(*x).word, c)
+                (*x).i = (*x).i + 1
+            }
+        }
+    }
+    push_word(x, out)
+    return true
+}
+
+/// Appends the words of `text` to `out`.
+fn split(text: str, out: *mut Vec[str]) -> ShlexError!bool {
+    var x: Lexer = Lexer { text: text, i: 0, word: rt.buf_new(), open: false }
+    defer rt.buf_free(&x.word)
+    return try scan(&x, out)
+}
+
+fn is_safe(c: u8) -> bool {
+    if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') { return true }
+    return c == b'_' || c == b'@' || c == b'%' || c == b'+' || c == b'=' || c == b':' || c == b',' || c == b'.' || c == b'/' || c == b'-'
+}
+
+fn put(b: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) }
+}
+
+/// `s` as one shell word.
+fn quote(s: str) -> str {
+    if s.n == 0 { return "''" }
+    var i: usize = 0
+    while i < s.n && is_safe(byte_at(s, i)) { i += 1 }
+    if i == s.n { return s }
+    var b: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&b)
+    put(&b, "'")
+    for k in 0..s.n {
+        if byte_at(s, k) == b'\'' { put(&b, "'\"'\"'") } else { rt.buf_push(&b, byte_at(s, k)) }
+    }
+    put(&b, "'")
+    return __str_copy(rt.buf_str(&b))
+}
+
+/// The quoted words separated by spaces.
+fn join(words: *mut Vec[str]) -> str {
+    unsafe {
+        var b: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&b)
+        for i in 0..vec_len[str](words) {
+            if i > 0 { put(&b, " ") }
+            put(&b, quote(*vec_elem_ptr[str](words, i)))
+        }
+        return __str_copy(rt.buf_str(&b))
+    }
+}

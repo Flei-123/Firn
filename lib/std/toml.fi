@@ -1,0 +1,685 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/toml.fi -- std.toml: TOML 1.0 reader (cross-checked against CPython `tomllib`).
+//
+//     import std.toml
+//
+//     var doc: toml.Toml = toml.new()
+//     if !toml.parse(&doc, text) { println(f"line {doc.line}: {doc.message}") }
+//     let port: i64 = toml.get_int(&doc, "server.port", 8080)
+//     let name: str = toml.get_str(&doc, "servers.0.name", "")
+//     let n: i64 = toml.len(&doc, "servers")
+//
+// The document is flat: one entry per dotted path, array elements are `path.0`,
+// `path.1`, ... A key that itself holds a dot is written quoted (`a."b.c"`).
+// Date and time values are kept as their source text.
+
+import std.rt
+import std.vec
+import std.dict
+import std.parse
+
+export { Toml, Value, NONE, STRING, INT, FLOAT, BOOL, DATETIME, ARRAY, TABLE, new, free, parse, size, has, value, kind, get_str, get_int, get_float, get_bool, len, keys }
+
+const NONE: u32 = 0
+const STRING: u32 = 1
+const INT: u32 = 2
+const FLOAT: u32 = 3
+const BOOL: u32 = 4
+const DATETIME: u32 = 5
+const ARRAY: u32 = 6
+const TABLE: u32 = 7
+
+// How a table or array came to be; decides what may still be added to it.
+const SEALED: u8 = 0 // inline value: nothing may be added
+const IMPLICIT: u8 = 1 // made on the way to a deeper header
+const HEADER: u8 = 2 // defined by `[name]`
+const DOTTED: u8 = 3 // made by `a.b = 1`
+const TABLE_ARRAY: u8 = 4 // made by `[[name]]`
+
+struct Value {
+    kind: u32,
+    num: i64, // INT; BOOL (0/1); element count of ARRAY and table arrays
+    real: f64, // FLOAT
+    text: str, // STRING and DATETIME
+    state: u8,
+}
+
+struct Toml {
+    entries: Dict[Value],
+    line: usize, // of the first error, 0 while there is none
+    message: str,
+    at: usize,
+    src: str,
+}
+
+fn new() -> Toml {
+    return Toml { entries: dict_new[Value](), line: 0, message: "", at: 0, src: "" }
+}
+
+fn free(d: *mut Toml) {
+    unsafe { dict_free[Value](&(*d).entries) }
+}
+
+/// Number of entries (every table, array and value has one).
+fn size(d: *mut Toml) -> usize {
+    unsafe { return dict_len[Value](&(*d).entries) }
+}
+
+fn blank(kind_of: u32, state: u8) -> Value {
+    return Value { kind: kind_of, num: 0, real: 0.0, text: "", state: state }
+}
+
+// ---------------------------------------------------------------- reading values
+
+fn has(d: *mut Toml, path: str) -> bool {
+    unsafe { return dict_has[Value](&(*d).entries, path) }
+}
+
+/// The entry at `path`; kind `NONE` when there is none.
+fn value(d: *mut Toml, path: str) -> Value {
+    var out: Value = blank(NONE, SEALED)
+    unsafe { dict_get_if[Value](&(*d).entries, path, &out) }
+    return out
+}
+
+fn kind(d: *mut Toml, path: str) -> u32 { return value(d, path).kind }
+
+fn get_str(d: *mut Toml, path: str, fallback: str) -> str {
+    let v: Value = value(d, path)
+    return if v.kind == STRING || v.kind == DATETIME { v.text } else { fallback }
+}
+
+fn get_int(d: *mut Toml, path: str, fallback: i64) -> i64 {
+    let v: Value = value(d, path)
+    return if v.kind == INT { v.num } else { fallback }
+}
+
+fn get_float(d: *mut Toml, path: str, fallback: f64) -> f64 {
+    let v: Value = value(d, path)
+    if v.kind == INT { return v.num as f64 }
+    return if v.kind == FLOAT { v.real } else { fallback }
+}
+
+fn get_bool(d: *mut Toml, path: str, fallback: bool) -> bool {
+    let v: Value = value(d, path)
+    return if v.kind == BOOL { v.num != 0 } else { fallback }
+}
+
+/// Element count of an array (or array of tables), 0 for anything else.
+fn len(d: *mut Toml, path: str) -> i64 {
+    let v: Value = value(d, path)
+    return if v.kind == ARRAY { v.num } else { 0 }
+}
+
+/// The key names directly under the table `path` ("" for the top level), in file order.
+fn keys(d: *mut Toml, path: str, out: *mut Vec[str]) {
+    unsafe {
+        var i: usize = dict_first[Value](&(*d).entries)
+        while i != dict_end[Value](&(*d).entries) {
+            let full: str = dict_key[Value](&(*d).entries, i)
+            i = dict_next[Value](&(*d).entries, i + 1)
+            var skip: usize = 0
+            if path.n > 0 {
+                if full.n <= path.n + 1 || *(full.p + path.n) != b'.' { continue }
+                if head(full, path.n) != path { continue }
+                skip = path.n + 1
+            }
+            let rest: str = str { p: full.p + skip, n: full.n - skip }
+            if is_plain_segment(rest) { vec_push[str](out, __str_copy(rest)) }
+        }
+    }
+}
+
+// The first `n` bytes of `s` (n <= s.n).
+fn head(s: str, n: usize) -> str {
+    unsafe { return str { p: s.p, n: n } }
+}
+
+// One path segment: a bare name, or one quoted name.
+fn is_plain_segment(s: str) -> bool {
+    var quoted: bool = false
+    var i: usize = 0
+    while i < s.n {
+        var c: u8 = 0
+        unsafe { c = *(s.p + i) }
+        if c == b'"' { quoted = !quoted }
+        if c == b'.' && !quoted { return false }
+        i += 1
+    }
+    return true
+}
+
+// ---------------------------------------------------------------- the cursor
+
+fn peek_at(d: *Toml, k: usize) -> u8 {
+    unsafe {
+        if (*d).at + k >= (*d).src.n { return 0 }
+        return *((*d).src.p + (*d).at + k)
+    }
+}
+
+fn peek(d: *Toml) -> u8 { return peek_at(d, 0) }
+
+fn done(d: *Toml) -> bool {
+    unsafe { return (*d).at >= (*d).src.n }
+}
+
+fn step(d: *mut Toml, n: usize) {
+    unsafe { (*d).at = (*d).at + n }
+}
+
+fn take(d: *mut Toml, c: u8) -> bool {
+    if done(d) || peek(d) != c { return false }
+    step(d, 1)
+    return true
+}
+
+// Records the first error with its line; always returns false.
+fn fail(d: *mut Toml, message: str) -> bool {
+    unsafe {
+        if (*d).line != 0 { return false }
+        var line: usize = 1
+        var i: usize = 0
+        while i < (*d).at && i < (*d).src.n {
+            if *((*d).src.p + i) == b'\n' { line += 1 }
+            i += 1
+        }
+        (*d).line = line
+        (*d).message = message
+    }
+    return false
+}
+
+fn skip_blank(d: *mut Toml) {
+    while peek(d) == b' ' || peek(d) == b'\t' { step(d, 1) }
+}
+
+fn skip_comment(d: *mut Toml) {
+    if peek(d) != b'#' { return }
+    while !done(d) && peek(d) != b'\n' { step(d, 1) }
+}
+
+// Blanks, comments and newlines: between statements and inside arrays.
+fn skip_filler(d: *mut Toml) {
+    while true {
+        skip_blank(d)
+        skip_comment(d)
+        if peek(d) == b'\r' && peek_at(d, 1) == b'\n' { step(d, 2) }
+        else if !take(d, b'\n') { return }
+    }
+}
+
+fn end_of_line(d: *mut Toml) -> bool {
+    skip_blank(d)
+    skip_comment(d)
+    if peek(d) == b'\r' { step(d, 1) }
+    if done(d) || take(d, b'\n') { return true }
+    return fail(d, "expected the end of the line")
+}
+
+// ---------------------------------------------------------------- strings
+
+fn hex_value(c: u8) -> i32 {
+    if c >= b'0' && c <= b'9' { return (c - b'0') as i32 }
+    if c >= b'a' && c <= b'f' { return (c - b'a') as i32 + 10 }
+    if c >= b'A' && c <= b'F' { return (c - b'A') as i32 + 10 }
+    return 0 - 1
+}
+
+fn push_utf8(b: *mut rt.Buf, cp: u32) {
+    if cp < 0x80 {
+        rt.buf_push(b, cp as u8)
+    } else if cp < 0x800 {
+        rt.buf_push(b, (0xC0 | (cp >> 6)) as u8)
+        rt.buf_push(b, (0x80 | (cp & 0x3F)) as u8)
+    } else if cp < 0x10000 {
+        rt.buf_push(b, (0xE0 | (cp >> 12)) as u8)
+        rt.buf_push(b, (0x80 | ((cp >> 6) & 0x3F)) as u8)
+        rt.buf_push(b, (0x80 | (cp & 0x3F)) as u8)
+    } else {
+        rt.buf_push(b, (0xF0 | (cp >> 18)) as u8)
+        rt.buf_push(b, (0x80 | ((cp >> 12) & 0x3F)) as u8)
+        rt.buf_push(b, (0x80 | ((cp >> 6) & 0x3F)) as u8)
+        rt.buf_push(b, (0x80 | (cp & 0x3F)) as u8)
+    }
+}
+
+// `\uXXXX` / `\UXXXXXXXX`: a Unicode scalar value, never a surrogate.
+fn unicode_escape(d: *mut Toml, b: *mut rt.Buf, digits: u32) -> bool {
+    var cp: u32 = 0
+    for _k in 0..digits {
+        let h: i32 = hex_value(peek(d))
+        if h < 0 || cp > 0x10FFFF { return fail(d, "bad unicode escape") }
+        cp = cp * 16 + h as u32
+        step(d, 1)
+    }
+    if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { return fail(d, "bad unicode escape") }
+    push_utf8(b, cp)
+    return true
+}
+
+fn escape(d: *mut Toml, b: *mut rt.Buf, multi: bool) -> bool {
+    let c: u8 = peek(d)
+    step(d, 1)
+    if c == b'u' { return unicode_escape(d, b, 4) }
+    if c == b'U' { return unicode_escape(d, b, 8) }
+    if c == b'n' { rt.buf_push(b, 10) }
+    else if c == b't' { rt.buf_push(b, 9) }
+    else if c == b'r' { rt.buf_push(b, 13) }
+    else if c == b'b' { rt.buf_push(b, 8) }
+    else if c == b'f' { rt.buf_push(b, 12) }
+    else if c == b'"' || c == b'\\' { rt.buf_push(b, c) }
+    else if multi && (c == b' ' || c == b'\t' || c == b'\r' || c == b'\n') {
+        // line ending backslash: swallow all following white space
+        while peek(d) == b' ' || peek(d) == b'\t' || peek(d) == b'\r' || peek(d) == b'\n' { step(d, 1) }
+    }
+    else { return fail(d, "bad escape in a string") }
+    return true
+}
+
+// The closing quote(s). In a multi-line string up to two quotes before the
+// closing three belong to the text.
+fn closes(d: *mut Toml, b: *mut rt.Buf, quote: u8, multi: bool) -> bool {
+    if peek(d) != quote { return false }
+    if !multi {
+        step(d, 1)
+        return true
+    }
+    if peek_at(d, 1) != quote || peek_at(d, 2) != quote { return false }
+    step(d, 3)
+    for _k in 0..2 {
+        if take(d, quote) { rt.buf_push(b, quote) }
+    }
+    return true
+}
+
+fn string_body(d: *mut Toml, b: *mut rt.Buf, quote: u8, multi: bool) -> bool {
+    while !done(d) {
+        if closes(d, b, quote, multi) { return true }
+        let c: u8 = peek(d)
+        step(d, 1)
+        if c == b'\\' && quote == b'"' {
+            if !escape(d, b, multi) { return false }
+        } else if c == b'\r' && multi && peek(d) == b'\n' {
+            continue
+        } else if (c < 32 && c != b'\t' && !(multi && c == b'\n')) || c == 127 {
+            return fail(d, "control character in a string")
+        } else {
+            rt.buf_push(b, c)
+        }
+    }
+    return fail(d, "unterminated string")
+}
+
+// A basic ("") or literal ('') string; `keys` may not be multi-line.
+fn read_string(d: *mut Toml, multi_allowed: bool, out: *mut str) -> bool {
+    let quote: u8 = peek(d)
+    let multi: bool = multi_allowed && peek_at(d, 1) == quote && peek_at(d, 2) == quote
+    step(d, if multi { 3 } else { 1 })
+    if multi {
+        // the first newline right after the opening quotes is not part of the text
+        if peek(d) == b'\r' && peek_at(d, 1) == b'\n' { step(d, 2) } else { take(d, b'\n') }
+    }
+    var b: rt.Buf = rt.buf_new()
+    let ok: bool = string_body(d, &b, quote, multi)
+    unsafe { *out = __str_copy(rt.buf_str(&b)) }
+    rt.buf_free(&b)
+    return ok
+}
+
+// ---------------------------------------------------------------- keys and paths
+
+fn is_bare_byte(c: u8) -> bool {
+    return (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_' || c == b'-'
+}
+
+fn has_dot(s: str) -> bool {
+    var i: usize = 0
+    while i < s.n {
+        unsafe { if *(s.p + i) == b'.' || *(s.p + i) == b'"' { return true } }
+        i += 1
+    }
+    return false
+}
+
+fn join(prefix: str, name: str) -> str {
+    let part: str = if has_dot(name) || name.n == 0 { "\"" + name + "\"" } else { name }
+    if prefix.n == 0 { return part }
+    return prefix + "." + part
+}
+
+fn read_key_part(d: *mut Toml, out: *mut str) -> bool {
+    if peek(d) == b'"' || peek(d) == b'\'' { return read_string(d, false, out) }
+    unsafe {
+        let start: usize = (*d).at
+        while is_bare_byte(peek(d)) { step(d, 1) }
+        if (*d).at == start { return fail(d, "expected a key") }
+        *out = __str_copy(str { p: (*d).src.p + start, n: (*d).at - start })
+    }
+    return true
+}
+
+// `a.b.c` -> the names in order.
+fn read_key(d: *mut Toml, parts: *mut Vec[str]) -> bool {
+    while true {
+        skip_blank(d)
+        var name: str = ""
+        if !read_key_part(d, &name) { return false }
+        vec_push[str](parts, name)
+        skip_blank(d)
+        if !take(d, b'.') { return true }
+    }
+    return true
+}
+
+fn store(d: *mut Toml, path: str, v: Value) {
+    unsafe { dict_set[Value](&(*d).entries, path, v) }
+}
+
+// Steps into the table `path` while resolving a header or dotted key, creating it
+// with `state` when missing. A table array continues in its last element.
+fn enter(d: *mut Toml, path: str, state: u8, out: *mut str) -> bool {
+    let v: Value = value(d, path)
+    unsafe { *out = path }
+    if v.kind == NONE {
+        store(d, path, blank(TABLE, state))
+    } else if v.kind == ARRAY && v.state == TABLE_ARRAY && state == IMPLICIT {
+        unsafe { *out = join(path, (v.num - 1).to_str()) }
+    } else if v.kind != TABLE || v.state == SEALED || (state == DOTTED && v.state == HEADER) {
+        return fail(d, "key already has a value")
+    }
+    return true
+}
+
+// Walks all but the last name and returns the path of the table that gets it.
+fn walk(d: *mut Toml, base: str, parts: *mut Vec[str], state: u8, out: *mut str) -> bool {
+    unsafe {
+        var at: str = base
+        var i: usize = 0
+        while i + 1 < vec_len[str](parts) {
+            var next: str = ""
+            if !enter(d, join(at, (*parts)[i]), state, &next) { return false }
+            at = next
+            i += 1
+        }
+        *out = at
+        return true
+    }
+}
+
+// ---------------------------------------------------------------- values
+
+fn key_value(d: *mut Toml, base: str) -> bool {
+    var parts: Vec[str] = vec_new[str]()
+    defer vec_free[str](&parts)
+    if !read_key(d, &parts) { return false }
+    var table: str = ""
+    if !walk(d, base, &parts, DOTTED, &table) { return false }
+    if !take(d, b'=') { return fail(d, "expected '='") }
+    let path: str = join(table, parts[vec_len[str](&parts) - 1])
+    if has(d, path) { return fail(d, "duplicate key") }
+    skip_blank(d)
+    return read_value(d, path)
+}
+
+fn read_array(d: *mut Toml, path: str) -> bool {
+    step(d, 1)
+    var v: Value = blank(ARRAY, SEALED)
+    store(d, path, v)
+    while true {
+        skip_filler(d)
+        if take(d, b']') { break }
+        if !read_value(d, join(path, v.num.to_str())) { return false }
+        v.num += 1
+        skip_filler(d)
+        if take(d, b']') { break }
+        if !take(d, b',') { return fail(d, "expected ',' or ']'") }
+    }
+    store(d, path, v)
+    return true
+}
+
+fn read_inline_table(d: *mut Toml, path: str) -> bool {
+    step(d, 1)
+    store(d, path, blank(TABLE, DOTTED))
+    skip_blank(d)
+    if !take(d, b'}') {
+        while true {
+            if !key_value(d, path) { return false }
+            skip_blank(d)
+            if take(d, b'}') { break }
+            if !take(d, b',') { return fail(d, "expected ',' or '}'") }
+        }
+    }
+    seal(d, path)
+    return true
+}
+
+// An inline table and everything inside it can no longer be extended.
+fn seal(d: *mut Toml, path: str) {
+    unsafe {
+        var i: usize = dict_first[Value](&(*d).entries)
+        while i != dict_end[Value](&(*d).entries) {
+            let full: str = dict_key[Value](&(*d).entries, i)
+            if full.n >= path.n && head(full, path.n) == path && (full.n == path.n || *(full.p + path.n) == b'.') {
+                (*dict_val_ptr_at[Value](&(*d).entries, i)).state = SEALED
+            }
+            i = dict_next[Value](&(*d).entries, i + 1)
+        }
+    }
+}
+
+fn read_value(d: *mut Toml, path: str) -> bool {
+    let c: u8 = peek(d)
+    if c == b'[' { return read_array(d, path) }
+    if c == b'{' { return read_inline_table(d, path) }
+    var v: Value = blank(STRING, SEALED)
+    if c == b'"' || c == b'\'' {
+        if !read_string(d, true, &v.text) { return false }
+    } else if !read_scalar(d, &v) {
+        return false
+    }
+    store(d, path, v)
+    return true
+}
+
+fn is_digit(c: u8) -> bool { return c >= b'0' && c <= b'9' }
+
+fn ends_scalar(c: u8) -> bool {
+    return c == 0 || c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' || c == b',' || c == b']' || c == b'}' || c == b'#'
+}
+
+// The text of an unquoted value. A date may be followed by a space and a time.
+fn scalar_text(d: *mut Toml) -> str {
+    unsafe {
+        let start: usize = (*d).at
+        while !done(d) && !ends_scalar(peek(d)) { step(d, 1) }
+        if (*d).at - start == 10 && peek(d) == b' ' && is_digit(peek_at(d, 1)) && peek_at(d, 3) == b':' {
+            step(d, 1)
+            while !done(d) && !ends_scalar(peek(d)) { step(d, 1) }
+        }
+        return str { p: (*d).src.p + start, n: (*d).at - start }
+    }
+}
+
+fn byte_of(s: str, i: usize) -> u8 {
+    if i >= s.n { return 0 }
+    unsafe { return *(s.p + i) }
+}
+
+fn looks_like_date(s: str) -> bool {
+    let date: bool = s.n >= 10 && byte_of(s, 4) == b'-' && byte_of(s, 7) == b'-' && is_digit(byte_of(s, 0))
+    let time: bool = s.n >= 5 && byte_of(s, 2) == b':' && is_digit(byte_of(s, 0))
+    return date || time
+}
+
+fn read_scalar(d: *mut Toml, v: *mut Value) -> bool {
+    let s: str = scalar_text(d)
+    unsafe {
+        if s == "true" || s == "false" {
+            (*v).kind = BOOL
+            (*v).num = if s == "true" { 1 } else { 0 }
+        } else if looks_like_date(s) {
+            (*v).kind = DATETIME
+            (*v).text = __str_copy(s)
+        } else if !read_number(s, v) {
+            return fail(d, "bad value")
+        }
+    }
+    return true
+}
+
+fn digit_of(c: u8, radix: u64) -> i32 {
+    let h: i32 = hex_value(c)
+    return if h >= 0 && (h as u64) < radix { h } else { 0 - 1 }
+}
+
+// Digits with single `_` between them, starting at `from`. Returns the end, or
+// 0 when there is no digit or an underscore stands alone.
+fn digit_run(s: str, from: usize, radix: u64) -> usize {
+    var i: usize = from
+    while digit_of(byte_of(s, i), radix) >= 0 {
+        i += 1
+        if byte_of(s, i) == b'_' {
+            if digit_of(byte_of(s, i + 1), radix) < 0 { return 0 }
+            i += 1
+        }
+    }
+    return if i == from { 0 } else { i }
+}
+
+fn integer(s: str, from: usize, radix: u64, negative: bool, out: *mut i64) -> bool {
+    var total: u64 = 0
+    let limit: u64 = 9223372036854775807 + if negative { 1 as u64 } else { 0 as u64 }
+    var i: usize = from
+    while i < s.n {
+        if byte_of(s, i) != b'_' {
+            let digit: u64 = digit_of(byte_of(s, i), radix) as u64
+            if total > (limit - digit) / radix { return false }
+            total = total * radix + digit
+        }
+        i += 1
+    }
+    unsafe { *out = if negative { (0 as u64 -% total) as i64 } else { total as i64 } }
+    return true
+}
+
+// The end of `int ("." digits)? (e [+-] digits)?` starting at `from`, 0 if malformed.
+fn float_end(s: str, from: usize) -> usize {
+    var i: usize = digit_run(s, from, 10)
+    if i == 0 || (byte_of(s, from) == b'0' && i > from + 1) { return 0 }
+    if byte_of(s, i) == b'.' {
+        i = digit_run(s, i + 1, 10)
+        if i == 0 { return 0 }
+    }
+    if byte_of(s, i) == b'e' || byte_of(s, i) == b'E' {
+        i += 1
+        if byte_of(s, i) == b'+' || byte_of(s, i) == b'-' { i += 1 }
+        i = digit_run(s, i, 10)
+    }
+    return i
+}
+
+fn without_underscores(s: str) -> str {
+    var b: rt.Buf = rt.buf_new()
+    var i: usize = 0
+    while i < s.n {
+        if byte_of(s, i) != b'_' { rt.buf_push(&b, byte_of(s, i)) }
+        i += 1
+    }
+    let out: str = __str_copy(rt.buf_str(&b))
+    rt.buf_free(&b)
+    return out
+}
+
+fn radix_of(c: u8) -> u64 {
+    if c == b'x' { return 16 }
+    if c == b'o' { return 8 }
+    if c == b'b' { return 2 }
+    return 0
+}
+
+fn read_number(s: str, v: *mut Value) -> bool {
+    let negative: bool = byte_of(s, 0) == b'-'
+    let from: usize = if negative || byte_of(s, 0) == b'+' { 1 } else { 0 }
+    let radix: u64 = if byte_of(s, 0) == b'0' { radix_of(byte_of(s, 1)) } else { 0 }
+    unsafe {
+        (*v).kind = INT
+        if radix != 0 {
+            return digit_run(s, 2, radix) == s.n && integer(s, 2, radix, false, &(*v).num)
+        }
+        let body: str = str { p: s.p + from, n: s.n - from }
+        if body == "inf" || body == "nan" {
+            (*v).kind = FLOAT
+            let big: f64 = 1.0e308 * 10.0
+            (*v).real = if body == "nan" { big - big } else if negative { 0.0 - big } else { big }
+            return true
+        }
+        if s.n == from || float_end(s, from) != s.n { return false }
+        if digit_run(s, from, 10) == s.n { return integer(s, from, 10, negative, &(*v).num) }
+        (*v).kind = FLOAT
+        return parse.try_f64(without_underscores(s), &(*v).real)
+    }
+}
+
+// ---------------------------------------------------------------- statements
+
+// `[name]` or `[[name]]`; returns the table that the following keys go into.
+fn header(d: *mut Toml, out: *mut str) -> bool {
+    step(d, 1)
+    let many: bool = take(d, b'[')
+    var parts: Vec[str] = vec_new[str]()
+    defer vec_free[str](&parts)
+    if !read_key(d, &parts) { return false }
+    if !take(d, b']') || (many && !take(d, b']')) { return fail(d, "expected ']'") }
+    var parent: str = ""
+    if !walk(d, "", &parts, IMPLICIT, &parent) { return false }
+    let path: str = join(parent, parts[vec_len[str](&parts) - 1])
+    if many { return next_element(d, path, out) }
+    let v: Value = value(d, path)
+    if v.kind != NONE && !(v.kind == TABLE && v.state == IMPLICIT) { return fail(d, "table is defined twice") }
+    store(d, path, blank(TABLE, HEADER))
+    unsafe { *out = path }
+    return true
+}
+
+fn next_element(d: *mut Toml, path: str, out: *mut str) -> bool {
+    var v: Value = value(d, path)
+    if v.kind == NONE { v = blank(ARRAY, TABLE_ARRAY) }
+    if v.kind != ARRAY || v.state != TABLE_ARRAY { return fail(d, "not an array of tables") }
+    let element: str = join(path, v.num.to_str())
+    v.num += 1
+    store(d, path, v)
+    store(d, element, blank(TABLE, HEADER))
+    unsafe { *out = element }
+    return true
+}
+
+fn document(d: *mut Toml) -> bool {
+    var table: str = ""
+    while true {
+        skip_filler(d)
+        if done(d) { return true }
+        if peek(d) == b'[' {
+            var next: str = ""
+            if !header(d, &next) { return false }
+            table = next
+        } else if !key_value(d, table) {
+            return false
+        }
+        if !end_of_line(d) { return false }
+    }
+    return true
+}
+
+/// Reads `text` into the empty document `d`. On false, `d.line` and `d.message`
+/// say what is wrong.
+fn parse(d: *mut Toml, text: str) -> bool {
+    unsafe {
+        (*d).src = text
+        (*d).at = 0
+        (*d).line = 0
+        (*d).message = ""
+    }
+    return document(d)
+}

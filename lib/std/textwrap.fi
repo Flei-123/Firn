@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/textwrap.fi -- std.textwrap: CPython's `textwrap` with its default options
+// (long words are broken, hyphenated words may break after the hyphen).
+//
+//     import std.textwrap
+//
+//     println(textwrap.fill(text, 72))
+//     var lines: Vec[str] = Vec[str].new()
+//     textwrap.wrap(text, 30, &lines)
+//     textwrap.dedent(block)      textwrap.indent(block, "> ")
+//     textwrap.shorten(text, 40)  // "the first words [...]"
+//
+// Widths count characters. Bytes above ASCII count as letters for hyphen breaks.
+
+import std.rt
+import std.vec
+
+export { wrap, fill, dedent, indent, shorten }
+
+fn byte_at(s: str, i: usize) -> u8 {
+    if i >= s.n { return 0 }
+    unsafe { return *(s.p + i) }
+}
+
+fn part(s: str, from: usize, to: usize) -> str {
+    unsafe { return str { p: s.p + from, n: to - from } }
+}
+
+fn put(b: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) }
+}
+
+fn take(b: *mut rt.Buf) -> str {
+    let out: str = __str_copy(rt.buf_str(b))
+    rt.buf_free(b)
+    return out
+}
+
+fn is_space(c: u8) -> bool { return c == 32 || (c >= 9 && c <= 13) }
+
+fn chars_of(s: str) -> usize {
+    var n: usize = 0
+    for i in 0..s.n {
+        if (byte_at(s, i) & 0xC0) != 0x80 { n += 1 }
+    }
+    return n
+}
+
+// Byte length of the first `count` characters.
+fn bytes_of(s: str, count: usize) -> usize {
+    var i: usize = 0
+    var n: usize = 0
+    while i < s.n {
+        if (byte_at(s, i) & 0xC0) != 0x80 {
+            if n == count { return i }
+            n += 1
+        }
+        i += 1
+    }
+    return s.n
+}
+
+// Tabs to the next multiple of 8, every other white space to one space.
+fn clean(text: str) -> str {
+    var b: rt.Buf = rt.buf_new()
+    var column: usize = 0
+    for i in 0..text.n {
+        let c: u8 = byte_at(text, i)
+        if c == b'\t' {
+            let stop: usize = 8 - column % 8
+            for _k in 0..stop { rt.buf_push(&b, 32) }
+            column += stop
+        } else {
+            rt.buf_push(&b, if is_space(c) { 32 as u8 } else { c })
+            if c == b'\n' || c == b'\r' { column = 0 } else if (c & 0xC0) != 0x80 { column += 1 }
+        }
+    }
+    return take(&b)
+}
+
+// ------------------------------------------------------- the break points
+
+fn is_letter(c: u8) -> bool {
+    return (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_' || c >= 128
+}
+
+fn is_word_byte(c: u8) -> bool { return is_letter(c) || (c >= b'0' && c <= b'9') }
+
+fn is_word_punct(c: u8) -> bool {
+    return is_word_byte(c) || c == b'!' || c == b'"' || c == b'\'' || c == b'&' || c == b'.' || c == b',' || c == b'?'
+}
+
+// The first byte after the dashes starting at `i`.
+fn dash_end(s: str, i: usize) -> usize {
+    var k: usize = i
+    while byte_at(s, k) == b'-' { k += 1 }
+    return k
+}
+
+// An em-dash (`--` or longer) between words is a chunk of its own.
+fn is_em_dash(s: str, i: usize) -> bool {
+    if i == 0 || byte_at(s, i) != b'-' || byte_at(s, i + 1) != b'-' { return false }
+    return is_word_punct(byte_at(s, i - 1)) && is_word_byte(byte_at(s, dash_end(s, i)))
+}
+
+// Start of the character in front of byte `i`; `i` itself when there is none.
+fn back(s: str, i: usize) -> usize {
+    var k: usize = i
+    while k > 0 {
+        k -= 1
+        if (byte_at(s, k) & 0xC0) != 0x80 { return k }
+    }
+    return i
+}
+
+fn letter_before(s: str, i: usize) -> bool { return i > 0 && is_letter(byte_at(s, back(s, i))) }
+
+// Start of the character after the one at `i`.
+fn forward(s: str, i: usize) -> usize {
+    var k: usize = i + 1
+    while k < s.n && (byte_at(s, k) & 0xC0) == 0x80 { k += 1 }
+    return k
+}
+
+// May the word break right after the hyphen at `i`? Python's rule: two letters
+// (or `l-l`) in front of it and two (or `l-l`) behind.
+fn breaks_after_hyphen(s: str, i: usize) -> bool {
+    if !letter_before(s, i) { return false }
+    let first: usize = back(s, i)
+    let two: bool = letter_before(s, first)
+    let dashed: bool = first > 0 && byte_at(s, first - 1) == b'-' && letter_before(s, first - 1)
+    if !two && !dashed { return false }
+    if !is_letter(byte_at(s, i + 1)) { return false }
+    var next: usize = forward(s, i + 1)
+    if byte_at(s, next) == b'-' { next += 1 }
+    return is_letter(byte_at(s, next))
+}
+
+fn chunk_end(s: str, from: usize) -> usize {
+    var i: usize = from
+    if byte_at(s, i) == 32 {
+        while i < s.n && byte_at(s, i) == 32 { i += 1 }
+        return i
+    }
+    if is_em_dash(s, i) { return dash_end(s, i) }
+    while i < s.n && byte_at(s, i) != 32 {
+        if i > from && is_em_dash(s, i) { return i }
+        if byte_at(s, i) == b'-' && i > from && breaks_after_hyphen(s, i) { return i + 1 }
+        i += 1
+    }
+    return i
+}
+
+fn chunks_of(s: str, out: *mut Vec[str]) {
+    var i: usize = 0
+    while i < s.n {
+        let end: usize = chunk_end(s, i)
+        vec_push[str](out, part(s, i, end))
+        i = end
+    }
+}
+
+// ------------------------------------------------------------- filling
+
+struct Filler {
+    chunks: Vec[str],
+    at: usize,
+    width: usize,
+    line: rt.Buf,
+    used: usize, // characters on the line
+    last: usize, // byte length of the line before its last chunk
+    last_blank: bool,
+}
+
+fn put_chunk(f: *mut Filler, c: str) {
+    unsafe {
+        (*f).last = rt.buf_len(&(*f).line)
+        (*f).last_blank = byte_at(c, 0) == 32
+        put(&(*f).line, c)
+        (*f).used = (*f).used + chars_of(c)
+    }
+}
+
+// A word longer than the whole width: cut off what still fits on this line,
+// preferably right after a hyphen.
+fn break_long(f: *mut Filler) {
+    unsafe {
+        let chunk: str = (*f).chunks[(*f).at]
+        let left: usize = if (*f).width < 1 { 1 } else { (*f).width - (*f).used }
+        var end: usize = bytes_of(chunk, left)
+        var k: usize = end
+        while k > 1 && byte_at(chunk, k - 1) != b'-' { k -= 1 }
+        var other: usize = 0
+        while other < k && byte_at(chunk, other) == b'-' { other += 1 }
+        if k > 1 && other < k - 1 && chars_of(chunk) > left { end = k }
+        put_chunk(f, part(chunk, 0, end))
+        vec_set[str](&(*f).chunks, (*f).at, part(chunk, end, chunk.n))
+    }
+}
+
+// Collects the chunks of one line; false when the text is used up.
+fn next_line(f: *mut Filler, first: bool) -> bool {
+    unsafe {
+        let count: usize = vec_len[str](&(*f).chunks)
+        // white space at the start of a later line is dropped
+        if !first && (*f).at < count && byte_at((*f).chunks[(*f).at], 0) == 32 { (*f).at = (*f).at + 1 }
+        if (*f).at >= count { return false }
+        rt.buf_free(&(*f).line)
+        (*f).line = rt.buf_new()
+        (*f).used = 0
+        (*f).last = 0
+        (*f).last_blank = false
+        while (*f).at < count && (*f).used + chars_of((*f).chunks[(*f).at]) <= (*f).width {
+            put_chunk(f, (*f).chunks[(*f).at])
+            (*f).at = (*f).at + 1
+        }
+        if (*f).at < count && chars_of((*f).chunks[(*f).at]) > (*f).width { break_long(f) }
+    }
+    return true
+}
+
+// The finished line without trailing white space.
+fn line_of(f: *mut Filler) -> str {
+    unsafe {
+        let whole: str = rt.buf_str(&(*f).line)
+        let n: usize = if (*f).last_blank { (*f).last } else { whole.n }
+        return __str_copy(part(whole, 0, n))
+    }
+}
+
+fn wrap_clean(text: str, width: usize, out: *mut Vec[str]) {
+    var f: Filler = Filler { chunks: vec_new[str](), at: 0, width: if width == 0 { 1 } else { width }, line: rt.buf_new(), used: 0, last: 0, last_blank: false }
+    defer vec_free[str](&f.chunks)
+    defer rt.buf_free(&f.line)
+    chunks_of(text, &f.chunks)
+    var first: bool = true
+    while next_line(&f, first) {
+        let line: str = line_of(&f)
+        if line.n > 0 {
+            vec_push[str](out, line)
+            first = false
+        }
+    }
+}
+
+/// Appends the lines of `text`, none longer than `width` characters.
+fn wrap(text: str, width: usize, out: *mut Vec[str]) {
+    wrap_clean(clean(text), width, out)
+}
+
+fn joined(lines: *mut Vec[str], between: str) -> str {
+    unsafe {
+        var b: rt.Buf = rt.buf_new()
+        for i in 0..vec_len[str](lines) {
+            if i > 0 { put(&b, between) }
+            put(&b, *vec_elem_ptr[str](lines, i))
+        }
+        return take(&b)
+    }
+}
+
+fn fill(text: str, width: usize) -> str {
+    var lines: Vec[str] = vec_new[str]()
+    defer vec_free[str](&lines)
+    wrap(text, width, &lines)
+    return joined(&lines, "\n")
+}
+
+// ---------------------------------------------------- dedent and indent
+
+fn line_end(s: str, from: usize) -> usize {
+    var i: usize = from
+    while i < s.n && byte_at(s, i) != b'\n' { i += 1 }
+    return i
+}
+
+fn margin_of(line: str) -> usize {
+    var i: usize = 0
+    while i < line.n && (byte_at(line, i) == 32 || byte_at(line, i) == b'\t') { i += 1 }
+    return i
+}
+
+// The longest leading blank run that every non-blank line starts with.
+fn common_margin(text: str) -> str {
+    var margin: str = ""
+    var seen: bool = false
+    var start: usize = 0
+    while start < text.n {
+        let end: usize = line_end(text, start)
+        let line: str = part(text, start, end)
+        start = end + 1
+        let n: usize = margin_of(line)
+        if n == line.n { continue }
+        if !seen {
+            margin = part(line, 0, n)
+            seen = true
+        } else {
+            var k: usize = 0
+            while k < n && k < margin.n && byte_at(line, k) == byte_at(margin, k) { k += 1 }
+            margin = part(margin, 0, k)
+        }
+    }
+    return margin
+}
+
+/// Removes the common leading white space; lines of only blanks become empty.
+fn dedent(text: str) -> str {
+    let margin: usize = common_margin(text).n
+    var b: rt.Buf = rt.buf_new()
+    var start: usize = 0
+    while start < text.n {
+        let end: usize = line_end(text, start)
+        let line: str = part(text, start, end)
+        if margin_of(line) < line.n { put(&b, part(line, margin, line.n)) }
+        if end < text.n { rt.buf_push(&b, b'\n') }
+        start = end + 1
+    }
+    return take(&b)
+}
+
+/// Puts `prefix` in front of every line that is not only white space.
+fn indent(text: str, prefix: str) -> str {
+    var b: rt.Buf = rt.buf_new()
+    var start: usize = 0
+    while start < text.n {
+        var end: usize = line_end(text, start)
+        if end < text.n { end += 1 }
+        var i: usize = start
+        while i < end && is_space(byte_at(text, i)) { i += 1 }
+        if i < end { put(&b, prefix) }
+        put(&b, part(text, start, end))
+        start = end
+    }
+    return take(&b)
+}
+
+// ------------------------------------------------------------- shorten
+
+// White space runs become one space, the ends are trimmed.
+fn collapse(text: str) -> str {
+    var b: rt.Buf = rt.buf_new()
+    var pending: bool = false
+    for i in 0..text.n {
+        if is_space(byte_at(text, i)) {
+            pending = rt.buf_len(&b) > 0
+        } else {
+            if pending { rt.buf_push(&b, 32) }
+            pending = false
+            rt.buf_push(&b, byte_at(text, i))
+        }
+    }
+    return take(&b)
+}
+
+fn trim_end(s: str) -> str {
+    var n: usize = s.n
+    while n > 0 && byte_at(s, n - 1) == 32 { n -= 1 }
+    return part(s, 0, n)
+}
+
+/// One line of at most `width` characters; cut text ends with ` [...]`.
+fn shorten(text: str, width: usize) -> str {
+    unsafe {
+        let one: str = collapse(text)
+        if chars_of(one) <= width { return one }
+        var chunks: Vec[str] = vec_new[str]()
+        defer vec_free[str](&chunks)
+        chunks_of(one, &chunks)
+        var b: rt.Buf = rt.buf_new()
+        var used: usize = 0
+        var keep: usize = 0
+        for i in 0..vec_len[str](&chunks) {
+            let c: str = *vec_elem_ptr[str](&chunks, i)
+            if used + chars_of(c) > width { break }
+            put(&b, c)
+            used += chars_of(c)
+            // the line may end here only if the placeholder still fits behind it
+            let end: str = trim_end(rt.buf_str(&b))
+            if byte_at(c, 0) != 32 && chars_of(end) + 6 <= width { keep = end.n }
+        }
+        let head: str = __str_copy(part(rt.buf_str(&b), 0, keep))
+        rt.buf_free(&b)
+        return if head.n == 0 { "[...]" } else { head + " [...]" }
+    }
+}

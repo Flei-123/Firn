@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/binpack.fi -- std.binpack: binary records with the format strings of CPython's
+// `struct`: `<` `>` `!` `=` and `x c b B ? h H i I l L q Q f d s p`, with counts.
+// No native alignment (`@`); without a prefix the order is little endian, packed.
+//
+//     import std.binpack
+//
+//     var p: binpack.Packer = binpack.packer("<HI4s")
+//     p.int(7)    p.int(1000)    p.text("firn")
+//     if p.done() { send(rt.buf_str(&p.out)) }
+//
+//     var u: binpack.Unpacker = binpack.unpacker("<HI4s", rt.buf_str(&buf))
+//     let kind: i64 = u.int()    let size: i64 = u.int()    let tag: str = u.text()
+//     if !u.done() { ... short data, or calls that do not fit the format }
+//
+// A wrong type, an out of range number or missing data make `done()` false.
+
+import std.rt
+
+export { Packer, Unpacker, packer, unpacker, size }
+
+// One code of the format with its repeat count (for `s`/`p`/`x` the length).
+struct Format {
+    text: str,
+    i: usize,
+    code: u8,
+    count: usize,
+    big: bool,
+    ok: bool,
+}
+
+struct Packer {
+    fmt: Format,
+    out: rt.Buf,
+}
+
+struct Unpacker {
+    fmt: Format,
+    data: str, // the raw bytes
+    at: usize,
+}
+
+fn byte_at(s: str, i: usize) -> u8 {
+    unsafe { return *(s.p + i) }
+}
+
+// Bytes per item; 0 for a code that does not exist.
+fn width_of(code: u8) -> usize {
+    if code == b'x' || code == b'c' || code == b'b' || code == b'B' || code == b'?' || code == b's' || code == b'p' { return 1 }
+    if code == b'h' || code == b'H' { return 2 }
+    if code == b'i' || code == b'I' || code == b'l' || code == b'L' || code == b'f' { return 4 }
+    if code == b'q' || code == b'Q' || code == b'd' { return 8 }
+    return 0
+}
+
+fn is_sized(code: u8) -> bool { return code == b's' || code == b'p' || code == b'x' }
+
+fn format_of(text: str) -> Format {
+    var f: Format = Format { text: text, i: 0, code: 0, count: 0, big: false, ok: true }
+    if text.n > 0 {
+        let c: u8 = byte_at(text, 0)
+        if c == b'<' || c == b'>' || c == b'!' || c == b'=' {
+            f.i = 1
+            f.big = c == b'>' || c == b'!'
+        }
+    }
+    return f
+}
+
+// Loads the next code once the current one is used up; false at the end.
+fn load(f: *mut Format) -> bool {
+    unsafe {
+        if (*f).count > 0 || !(*f).ok { return (*f).ok }
+        while (*f).i < (*f).text.n && byte_at((*f).text, (*f).i) == b' ' { (*f).i = (*f).i + 1 }
+        if (*f).i >= (*f).text.n { return false }
+        var n: usize = 0
+        var digits: bool = false
+        while (*f).i < (*f).text.n && byte_at((*f).text, (*f).i) >= b'0' && byte_at((*f).text, (*f).i) <= b'9' {
+            n = n * 10 + (byte_at((*f).text, (*f).i) - b'0') as usize
+            digits = true
+            (*f).i = (*f).i + 1
+        }
+        if (*f).i >= (*f).text.n || width_of(byte_at((*f).text, (*f).i)) == 0 {
+            (*f).ok = false
+            return false
+        }
+        (*f).code = byte_at((*f).text, (*f).i)
+        (*f).i = (*f).i + 1
+        (*f).count = if digits { n } else { 1 }
+        // `0s` is one empty string, `0H` is nothing at all
+        if (*f).count == 0 && (*f).code != b's' && (*f).code != b'p' { return load(f) }
+    }
+    return true
+}
+
+/// Bytes a record of `text` takes; -1 for a bad format.
+fn size(text: str) -> i64 {
+    var f: Format = format_of(text)
+    var total: usize = 0
+    while load(&f) {
+        total += f.count * width_of(f.code)
+        f.count = 0
+    }
+    return if f.ok { total as i64 } else { 0 - 1 }
+}
+
+// ------------------------------------------------------------------ packing
+
+fn put_byte(p: *mut Packer, v: u8) {
+    unsafe { rt.buf_push(&(*p).out, v) }
+}
+
+fn put_word(p: *mut Packer, v: u64, width: usize) {
+    for k in 0..width {
+        var shift: usize = 0
+        unsafe { shift = if (*p).fmt.big { width - 1 - k } else { k } }
+        put_byte(p, ((v >> (8 * shift) as u64) & 255) as u8)
+    }
+}
+
+// Writes the `x` padding in front of the next value and returns its code, 0 when none is left.
+fn next_value(p: *mut Packer) -> u8 {
+    unsafe {
+        while load(&(*p).fmt) {
+            if (*p).fmt.code != b'x' { return (*p).fmt.code }
+            for _k in 0..(*p).fmt.count { put_byte(p, 0) }
+            (*p).fmt.count = 0
+        }
+    }
+    return 0
+}
+
+fn spoil(f: *mut Format) {
+    unsafe { (*f).ok = false }
+}
+
+fn used(f: *mut Format) {
+    unsafe { (*f).count = (*f).count - 1 }
+}
+
+fn is_signed(code: u8) -> bool { return code == b'b' || code == b'h' || code == b'i' || code == b'l' || code == b'q' }
+
+fn is_unsigned(code: u8) -> bool { return code == b'B' || code == b'H' || code == b'I' || code == b'L' || code == b'Q' }
+
+fn fits(v: i64, code: u8) -> bool {
+    let width: usize = width_of(code)
+    if is_unsigned(code) && v < 0 { return false }
+    if width == 8 { return true }
+    let span: i64 = (1 as i64) << (8 * width) as i64
+    if is_unsigned(code) { return v < span }
+    return v >= 0 - span / 2 && v < span / 2
+}
+
+// The `s` / `p` field: cut or zero padded to the length in the format.
+fn put_field(p: *mut Packer, s: str, length: usize, pascal: bool) {
+    var room: usize = length
+    var n: usize = s.n
+    if pascal && length > 0 {
+        room -= 1
+        if n > room { n = room }
+        if n > 255 { n = 255 }
+        put_byte(p, n as u8)
+    }
+    for k in 0..room { put_byte(p, if k < n { byte_at(s, k) } else { 0 as u8 }) }
+}
+
+impl Packer {
+    /// The next integer (also `?`: 0 or 1).
+    fn int(*mut self, v: i64) {
+        unsafe {
+            let code: u8 = next_value(self)
+            if code == b'?' {
+                put_byte(self, if v != 0 { 1 as u8 } else { 0 as u8 })
+            } else if (is_signed(code) || is_unsigned(code)) && fits(v, code) {
+                put_word(self, v as u64, width_of(code))
+            } else {
+                spoil(&self.fmt)
+                return
+            }
+            used(&self.fmt)
+        }
+    }
+
+    /// The next `Q` above the `i64` range.
+    fn uint(*mut self, v: u64) {
+        unsafe {
+            let code: u8 = next_value(self)
+            if code != b'Q' {
+                self.int(v as i64)
+                return
+            }
+            put_word(self, v, 8)
+            used(&self.fmt)
+        }
+    }
+
+    fn float(*mut self, v: f64) {
+        unsafe {
+            let code: u8 = next_value(self)
+            if code == b'd' {
+                put_word(self, __bits(v), 8)
+            } else if code == b'f' {
+                put_word(self, __bits(v as f32) as u64, 4)
+            } else {
+                spoil(&self.fmt)
+                return
+            }
+            used(&self.fmt)
+        }
+    }
+
+    /// The next `s`, `p` or `c` field.
+    fn text(*mut self, s: str) {
+        unsafe {
+            let code: u8 = next_value(self)
+            if code == b'c' && s.n == 1 {
+                put_byte(self, byte_at(s, 0))
+                used(&self.fmt)
+            } else if code == b's' || code == b'p' {
+                put_field(self, s, self.fmt.count, code == b'p')
+                self.fmt.count = 0
+            } else {
+                spoil(&self.fmt)
+            }
+        }
+    }
+
+    /// True when every field of the format was written and fitted.
+    fn done(*mut self) -> bool { unsafe { return next_value(self) == 0 && self.fmt.ok } }
+}
+
+fn packer(fmt: str) -> Packer {
+    return Packer { fmt: format_of(fmt), out: rt.buf_new() }
+}
+
+// ---------------------------------------------------------------- unpacking
+
+// Skips padding and returns the code of the next value, 0 when none is left.
+fn next_field(u: *mut Unpacker) -> u8 {
+    unsafe {
+        while load(&(*u).fmt) {
+            if (*u).fmt.code != b'x' { return (*u).fmt.code }
+            (*u).at = (*u).at + (*u).fmt.count
+            (*u).fmt.count = 0
+        }
+    }
+    return 0
+}
+
+// Position of the next `n` bytes, or the data is too short.
+fn claim(u: *mut Unpacker, n: usize) -> bool {
+    unsafe {
+        if (*u).at + n > (*u).data.n {
+            (*u).fmt.ok = false
+            return false
+        }
+        (*u).at = (*u).at + n
+    }
+    return true
+}
+
+fn get_word(u: *mut Unpacker, width: usize) -> u64 {
+    if !claim(u, width) { return 0 }
+    var v: u64 = 0
+    unsafe {
+        let from: usize = (*u).at - width
+        for k in 0..width {
+            let shift: usize = if (*u).fmt.big { width - 1 - k } else { k }
+            v = v | ((byte_at((*u).data, from + k) as u64) << (8 * shift) as u64)
+        }
+    }
+    return v
+}
+
+impl Unpacker {
+    fn int(*mut self) -> i64 {
+        unsafe {
+            let code: u8 = next_field(self)
+            if code != b'?' && !is_signed(code) && !is_unsigned(code) {
+                spoil(&self.fmt)
+                return 0
+            }
+            let width: usize = width_of(code)
+            let raw: u64 = get_word(self, width)
+            used(&self.fmt)
+            if code == b'?' { return if raw != 0 { 1 } else { 0 } }
+            if is_unsigned(code) || width == 8 { return raw as i64 }
+            // sign extension from the width of the field
+            let up: u64 = (64 - 8 * width) as u64
+            return ((raw << up) as i64) >> up as i64
+        }
+    }
+
+    fn uint(*mut self) -> u64 { return self.int() as u64 }
+
+    fn float(*mut self) -> f64 {
+        unsafe {
+            let code: u8 = next_field(self)
+            if code != b'f' && code != b'd' {
+                spoil(&self.fmt)
+                return 0.0
+            }
+            let raw: u64 = get_word(self, width_of(code))
+            used(&self.fmt)
+            if code == b'd' { return __f64_from_bits(raw) }
+            return __f32_from_bits(raw as u32) as f64
+        }
+    }
+
+    /// The bytes of the next `s`, `p` or `c` field (a view into the data).
+    fn text(*mut self) -> str {
+        unsafe {
+            let code: u8 = next_field(self)
+            if code != b's' && code != b'p' && code != b'c' {
+                spoil(&self.fmt)
+                return ""
+            }
+            let length: usize = if code == b'c' { 1 } else { self.fmt.count }
+            if !claim(self, length) { return "" }
+            if code == b'c' { used(&self.fmt) } else { self.fmt.count = 0 }
+            var from: usize = self.at - length
+            var n: usize = length
+            if code == b'p' && length > 0 {
+                n = byte_at(self.data, from) as usize
+                if n > length - 1 { n = length - 1 }
+                from += 1
+            }
+            return str { p: self.data.p + from, n: n }
+        }
+    }
+
+    /// True when every field was read and the data was exactly one record long.
+    fn done(*mut self) -> bool { unsafe { return next_field(self) == 0 && self.fmt.ok && self.at == self.data.n } }
+}
+
+fn unpacker(fmt: str, data: str) -> Unpacker {
+    return Unpacker { fmt: format_of(fmt), data: data, at: 0 }
+}

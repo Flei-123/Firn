@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/webfw/wf_multipart.fi -- `multipart/form-data` (file uploads), RFC 7578.
+//
+//     import webfw.wf_multipart
+//
+//     fn upload(c: *mut wf_types.Ctx) {
+//         var parts: Vec[wf_multipart.Part] = vec_new[wf_multipart.Part]()
+//         if !wf_multipart.of_request(c, &parts) { wf_ctx.status_error(c, 400); return }
+//         // parts[i].name, .filename ("" for a plain field), .content_type, .data
+//     }
+//
+// Every `str` of a part is a view into the request body: copy what must outlive
+// the request. A client's file name is untrusted, never use it as a path as is.
+
+import std.vec
+import webfw.wf_types
+import webfw.wf_ctx
+
+export { Part, parse, of_request, MAX_PARTS }
+
+// A form with more fields than this is rejected, so one request cannot make
+// the server allocate without bound.
+const MAX_PARTS: usize = 1000
+
+struct Part {
+    name: str,
+    filename: str,
+    content_type: str,
+    data: str,
+}
+
+fn byte_at(s: str, i: usize) -> u8 {
+    unsafe { return *(s.p + i) }
+}
+
+fn view(s: str, from: usize, to: usize) -> str {
+    unsafe { return str { p: s.p + from, n: to - from } }
+}
+
+fn lower(c: u8) -> u8 { return if c >= b'A' && c <= b'Z' { c + 32 } else { c } }
+
+// `needle` (given in lower case) at `at`, ignoring case.
+fn matches_at(s: str, at: usize, needle: str) -> bool {
+    if at + needle.n > s.n { return false }
+    for i in 0..needle.n {
+        if lower(byte_at(s, at + i)) != byte_at(needle, i) { return false }
+    }
+    return true
+}
+
+// First exact occurrence of `needle` from `from` on, `s.n` when there is none.
+fn find(s: str, needle: str, from: usize) -> usize {
+    if needle.n == 0 || needle.n > s.n { return s.n }
+    let first: u8 = byte_at(needle, 0)
+    var i: usize = from
+    while i + needle.n <= s.n {
+        if byte_at(s, i) == first && view(s, i, i + needle.n) == needle { return i }
+        i += 1
+    }
+    return s.n
+}
+
+fn skip_blank(s: str, from: usize) -> usize {
+    var i: usize = from
+    while i < s.n && (byte_at(s, i) == b' ' || byte_at(s, i) == b'\t') { i += 1 }
+    return i
+}
+
+// A token or a quoted string starting at `from`; `\"` and `\\` are unescaped.
+fn read_value(s: str, from: usize) -> str {
+    var i: usize = from
+    if i >= s.n || byte_at(s, i) != b'"' {
+        while i < s.n && byte_at(s, i) != b';' && byte_at(s, i) != b' ' { i += 1 }
+        return view(s, from, i)
+    }
+    i += 1
+    let start: usize = i
+    var escaped: bool = false
+    var out: str = ""
+    var done: usize = i
+    while i < s.n && byte_at(s, i) != b'"' {
+        if byte_at(s, i) == b'\\' && i + 1 < s.n && (byte_at(s, i + 1) == b'"' || byte_at(s, i + 1) == b'\\') {
+            out = out + view(s, done, i)
+            escaped = true
+            done = i + 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return if escaped { out + view(s, done, i) } else { view(s, start, i) }
+}
+
+// The value of `; key=...` in a header value, "" when absent. `key` in lower case.
+fn param(header: str, key: str) -> str {
+    var i: usize = 0
+    var quoted: bool = false
+    while i < header.n {
+        let c: u8 = byte_at(header, i)
+        if quoted && c == b'\\' {
+            i += 2
+            continue
+        }
+        if c == b'"' { quoted = !quoted }
+        if !quoted && c == b';' {
+            let at: usize = skip_blank(header, i + 1)
+            if matches_at(header, at, key) && at + key.n < header.n && byte_at(header, at + key.n) == b'=' {
+                return read_value(header, at + key.n + 1)
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn take_header(part: *mut Part, line: str) -> bool {
+    unsafe {
+        if matches_at(line, 0, "content-disposition:") {
+            (*part).name = param(line, "name")
+            (*part).filename = param(line, "filename")
+            return (*part).name.n > 0
+        }
+        if matches_at(line, 0, "content-type:") { (*part).content_type = view(line, skip_blank(line, 13), line.n) }
+    }
+    return false
+}
+
+// One part: header lines, an empty line, the data. False without a field name.
+fn read_part(chunk: str, part: *mut Part) -> bool {
+    var at: usize = 0
+    var named: bool = false
+    while at < chunk.n {
+        let end: usize = find(chunk, "\r\n", at)
+        if end == chunk.n { return false }
+        if end == at {
+            unsafe { (*part).data = view(chunk, at + 2, chunk.n) }
+            return named
+        }
+        if take_header(part, view(chunk, at, end)) { named = true }
+        at = end + 2
+    }
+    return false
+}
+
+// Walks the delimiters; false unless the closing `--boundary--` is reached.
+fn read_parts(body: str, delimiter: str, out: *mut Vec[Part]) -> bool {
+    let opening: str = view(delimiter, 2, delimiter.n)
+    var at: usize = if body.n >= opening.n && view(body, 0, opening.n) == opening { opening.n } else {
+        find(body, delimiter, 0) + delimiter.n
+    }
+    while at + 2 <= body.n {
+        if view(body, at, at + 2) == "--" { return true }
+        at = skip_blank(body, at)
+        if at + 2 > body.n || view(body, at, at + 2) != "\r\n" { return false }
+        at += 2
+        let end: usize = find(body, delimiter, at)
+        if end == body.n || vec_len[Part](out) >= MAX_PARTS { return false }
+        var part: Part = Part { name: "", filename: "", content_type: "", data: "" }
+        if !read_part(view(body, at, end), &part) { return false }
+        vec_push[Part](out, part)
+        at = end + delimiter.n
+    }
+    return false
+}
+
+/// Splits `body` by the boundary named in `content_type`. False for another
+/// content type or a malformed body.
+fn parse(content_type: str, body: str, out: *mut Vec[Part]) -> bool {
+    if !matches_at(content_type, 0, "multipart/form-data") { return false }
+    let boundary: str = param(content_type, "boundary")
+    if boundary.n == 0 || boundary.n > 70 { return false }
+    return read_parts(body, "\r\n--" + boundary, out)
+}
+
+fn of_request(c: *mut wf_types.Ctx, out: *mut Vec[Part]) -> bool {
+    return parse(wf_ctx.header(c, "content-type"), wf_ctx.body(c), out)
+}

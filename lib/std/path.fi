@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/path.fi -- std.path: a path value with the parts of CPython's `PurePosixPath`
+// and the common file operations of `pathlib.Path`.
+//
+//     import std.path
+//
+//     let p: path.Path = path.of("/srv/data").join("report.tar.gz")
+//     p.name()     // "report.tar.gz"      p.stem()     // "report.tar"
+//     p.suffix()   // ".gz"                p.parent()   // Path "/srv/data"
+//     p.with_suffix(".zst").write_text("...") catch ...
+//
+// The separator is `/`, which the file functions accept on Windows as well.
+
+import std.rt
+import std.vec
+import std.fs
+import std.str
+
+export { Path, of }
+
+struct Path {
+    text: str, // normalized like PurePosixPath: no "//", "./" or trailing "/"
+}
+
+fn byte_at(s: str, i: usize) -> u8 {
+    unsafe { return *(s.p + i) }
+}
+
+fn part(s: str, from: usize, to: usize) -> str {
+    unsafe { return str { p: s.p + from, n: to - from } }
+}
+
+// POSIX keeps a leading "//" (but not "///") as a root of its own.
+fn root_of(s: str) -> usize {
+    if s.n == 0 || byte_at(s, 0) != b'/' { return 0 }
+    if s.n > 1 && byte_at(s, 1) == b'/' && (s.n == 2 || byte_at(s, 2) != b'/') { return 2 }
+    return 1
+}
+
+// The components between the slashes, without empty ones and ".".
+fn components(s: str, out: *mut Vec[str]) {
+    var start: usize = 0
+    var i: usize = 0
+    while i <= s.n {
+        if i == s.n || byte_at(s, i) == b'/' {
+            let c: str = part(s, start, i)
+            if c.n > 0 && c != "." { vec_push[str](out, c) }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+fn assemble(root: usize, parts: *mut Vec[str], count: usize) -> str {
+    unsafe {
+        var b: rt.Buf = rt.buf_new()
+        for _k in 0..root { rt.buf_push(&b, b'/') }
+        var i: usize = 0
+        while i < count {
+            if i > 0 { rt.buf_push(&b, b'/') }
+            let c: str = *vec_elem_ptr[str](parts, i)
+            rt.buf_push_bytes(&b, c.p as u64, c.n)
+            i += 1
+        }
+        let out: str = __str_copy(rt.buf_str(&b))
+        rt.buf_free(&b)
+        return if out.n == 0 { "." } else { out }
+    }
+}
+
+/// A normalized path; "" becomes ".".
+fn of(text: str) -> Path {
+    var parts: Vec[str] = vec_new[str]()
+    defer vec_free[str](&parts)
+    components(text, &parts)
+    return Path { text: assemble(root_of(text), &parts, vec_len[str](&parts)) }
+}
+
+impl Path {
+    fn to_str(*self) -> str { unsafe { return self.text } }
+
+    fn is_absolute(*self) -> bool { unsafe { return root_of(self.text) > 0 } }
+
+    // An absolute `other` replaces the path, like pathlib's `/`.
+    fn join(*self, other: str) -> Path {
+        unsafe {
+            if root_of(other) > 0 { return of(other) }
+            // "/" must not become "//", which is a root of its own
+            let sep: str = if byte_at(self.text, self.text.n - 1) == b'/' { "" } else { "/" }
+            return of(self.text + sep + other)
+        }
+    }
+
+    /// Root (if any) followed by the components.
+    fn parts(*self) -> Vec[str] {
+        unsafe {
+            var out: Vec[str] = vec_new[str]()
+            let root: usize = root_of(self.text)
+            if root > 0 { vec_push[str](&out, part("//", 0, root)) }
+            components(self.text, &out)
+            return out
+        }
+    }
+
+    fn name(*self) -> str {
+        unsafe {
+            var i: usize = self.text.n
+            while i > 0 && byte_at(self.text, i - 1) != b'/' { i -= 1 }
+            let last: str = part(self.text, i, self.text.n)
+            return if last == "." { "" } else { last }
+        }
+    }
+
+    fn parent(*self) -> Path {
+        unsafe {
+            var parts: Vec[str] = vec_new[str]()
+            defer vec_free[str](&parts)
+            components(self.text, &parts)
+            let count: usize = vec_len[str](&parts)
+            if count == 0 { return Path { text: self.text } }
+            return Path { text: assemble(root_of(self.text), &parts, count - 1) }
+        }
+    }
+
+    // The last ".ext" of the name; "" for "x", ".hidden" and "x.".
+    fn suffix(*self) -> str {
+        let name: str = self.name()
+        var i: usize = name.n
+        while i > 0 && byte_at(name, i - 1) != b'.' { i -= 1 }
+        if i <= 1 || i == name.n { return "" }
+        return part(name, i - 1, name.n)
+    }
+
+    fn stem(*self) -> str {
+        let name: str = self.name()
+        return part(name, 0, name.n - self.suffix().n)
+    }
+
+    // A path without a name ("/" or ".") stays as it is.
+    fn with_name(*self, name: str) -> Path {
+        unsafe {
+            if self.name().n == 0 { return Path { text: self.text } }
+            let up: Path = self.parent()
+            if up.text == "." { return of(name) }
+            return up.join(name)
+        }
+    }
+
+    fn with_suffix(*self, suffix: str) -> Path { return self.with_name(self.stem() + suffix) }
+
+    fn exists(*self) -> bool { unsafe { return fs.exists(self.text) } }
+    fn is_file(*self) -> bool { unsafe { return fs.is_file(self.text) } }
+    fn is_dir(*self) -> bool { unsafe { return fs.is_dir(self.text) } }
+    fn read_text(*self) -> FsError!str { unsafe { return fs.read_text(self.text) } }
+    fn write_text(*self, text: str) -> FsError!usize { unsafe { return fs.write_text(self.text, text) } }
+    fn append_text(*self, text: str) -> FsError!usize { unsafe { return fs.append_text(self.text, text) } }
+    fn mkdir_all(*self) -> FsError!bool { unsafe { return fs.mkdir_all(self.text) } }
+    fn remove(*self) -> FsError!bool { unsafe { return fs.remove(self.text) } }
+}

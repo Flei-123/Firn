@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/unorm.fi -- std.unorm: Unicode normalisation forms NFC and NFD (UAX #15),
+// like `unicodedata.normalize`. Compare user text in one form before using it as a key.
+//
+//     import std.unorm
+//
+//     unorm.nfc("e\u{301}") == "é"
+//     unorm.nfd("é").length()     // 3 bytes: "e" + U+0301
+//
+// Bytes that are not UTF-8 are passed through unchanged.
+
+import std.rt
+import std.vec
+import std.unorm_tables
+
+export { nfc, nfd, combining }
+
+const S_BASE: u32 = 0xAC00
+const L_BASE: u32 = 0x1100
+const V_BASE: u32 = 0x1161
+const T_BASE: u32 = 0x11A7
+const L_COUNT: u32 = 19
+const V_COUNT: u32 = 21
+const T_COUNT: u32 = 28
+const S_COUNT: u32 = 11172
+// Marks a byte that did not decode, so it can be written back as it was.
+const RAW: u32 = 0x80000000
+
+/// The canonical combining class, 0 for starters.
+fn combining(cp: u32) -> u32 {
+    var low: usize = 0
+    var high: usize = 382
+    while low < high {
+        let mid: usize = (low + high) / 2
+        if unorm_tables.CCC_LAST[mid] < cp {
+            low = mid + 1
+        } else if unorm_tables.CCC_FIRST[mid] > cp {
+            high = mid
+        } else {
+            return unorm_tables.CCC_VALUE[mid]
+        }
+    }
+    return 0
+}
+
+fn byte_at(s: str, i: usize) -> u8 {
+    unsafe { return *(s.p + i) }
+}
+
+// Length of the sequence a lead byte starts, 0 for a byte that cannot lead.
+fn sequence_length(lead: u8) -> usize {
+    if lead < 0x80 { return 1 }
+    if lead >= 0xC2 && lead <= 0xDF { return 2 }
+    if lead >= 0xE0 && lead <= 0xEF { return 3 }
+    if lead >= 0xF0 && lead <= 0xF4 { return 4 }
+    return 0
+}
+
+// One code point at `i`; advances `i`.
+fn decode(s: str, i: *mut usize) -> u32 {
+    var at: usize = 0
+    unsafe { at = *i }
+    let lead: u8 = byte_at(s, at)
+    let n: usize = sequence_length(lead)
+    var cp: u32 = if n == 1 { lead as u32 } else { (lead as u32) & (0x7F >> n as u32) }
+    var k: usize = 1
+    while k < n && at + k < s.n && (byte_at(s, at + k) & 0xC0) == 0x80 {
+        cp = (cp << 6) | (byte_at(s, at + k) & 0x3F) as u32
+        k += 1
+    }
+    let overlong: bool = (n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000)
+    if n == 0 || k < n || overlong || cp > 0x10FFFF {
+        unsafe { *i = at + 1 }
+        return RAW | lead as u32
+    }
+    unsafe { *i = at + n }
+    return cp
+}
+
+fn encode(b: *mut rt.Buf, cp: u32) {
+    if cp >= RAW {
+        rt.buf_push(b, (cp & 255) as u8)
+    } else if cp < 0x80 {
+        rt.buf_push(b, cp as u8)
+    } else if cp < 0x800 {
+        rt.buf_push(b, (0xC0 | (cp >> 6)) as u8)
+        rt.buf_push(b, (0x80 | (cp & 0x3F)) as u8)
+    } else if cp < 0x10000 {
+        rt.buf_push(b, (0xE0 | (cp >> 12)) as u8)
+        rt.buf_push(b, (0x80 | ((cp >> 6) & 0x3F)) as u8)
+        rt.buf_push(b, (0x80 | (cp & 0x3F)) as u8)
+    } else {
+        rt.buf_push(b, (0xF0 | (cp >> 18)) as u8)
+        rt.buf_push(b, (0x80 | ((cp >> 12) & 0x3F)) as u8)
+        rt.buf_push(b, (0x80 | ((cp >> 6) & 0x3F)) as u8)
+        rt.buf_push(b, (0x80 | (cp & 0x3F)) as u8)
+    }
+}
+
+fn decompose_one(cp: u32, out: *mut Vec[u32]) {
+    if cp >= S_BASE && cp < S_BASE + S_COUNT {
+        let s: u32 = cp - S_BASE
+        vec_push[u32](out, L_BASE + s / (V_COUNT * T_COUNT))
+        vec_push[u32](out, V_BASE + s % (V_COUNT * T_COUNT) / T_COUNT)
+        if s % T_COUNT != 0 { vec_push[u32](out, T_BASE + s % T_COUNT) }
+        return
+    }
+    var low: usize = 0
+    var high: usize = 2061
+    while low < high {
+        let mid: usize = (low + high) / 2
+        let key: u32 = unorm_tables.DECOMP_KEY[mid]
+        if key == cp {
+            let span: u32 = unorm_tables.DECOMP_SPAN[mid]
+            let from: usize = (span / 8) as usize
+            for k in 0 as usize..(span % 8) as usize { vec_push[u32](out, unorm_tables.DECOMP_DATA[from + k]) }
+            return
+        }
+        if key < cp { low = mid + 1 } else { high = mid }
+    }
+    vec_push[u32](out, cp)
+}
+
+// Stable insertion of every mark in front of marks with a higher class.
+fn reorder(cps: *mut Vec[u32]) {
+    var i: usize = 1
+    while i < vec_len[u32](cps) {
+        let cp: u32 = vec_at[u32](cps, i)
+        let class: u32 = combining(cp)
+        var k: usize = i
+        while class != 0 && k > 0 && combining(vec_at[u32](cps, k - 1)) > class {
+            vec_set[u32](cps, k, vec_at[u32](cps, k - 1))
+            k -= 1
+        }
+        vec_set[u32](cps, k, cp)
+        i += 1
+    }
+}
+
+fn decompose(text: str, out: *mut Vec[u32]) {
+    var i: usize = 0
+    while i < text.n { decompose_one(decode(text, &i), out) }
+    reorder(out)
+}
+
+// The primary composite of two code points, 0 when they do not combine.
+fn compose_pair(a: u32, b: u32) -> u32 {
+    if a >= L_BASE && a < L_BASE + L_COUNT && b >= V_BASE && b < V_BASE + V_COUNT {
+        return S_BASE + ((a - L_BASE) * V_COUNT + (b - V_BASE)) * T_COUNT
+    }
+    if a >= S_BASE && a < S_BASE + S_COUNT && (a - S_BASE) % T_COUNT == 0 && b > T_BASE && b < T_BASE + T_COUNT {
+        return a + (b - T_BASE)
+    }
+    var low: usize = 0
+    var high: usize = 941
+    while low < high {
+        let mid: usize = (low + high) / 2
+        let first: u32 = unorm_tables.PAIR_FIRST[mid]
+        let second: u32 = unorm_tables.PAIR_SECOND[mid]
+        if first == a && second == b { return unorm_tables.PAIR_WHOLE[mid] }
+        if first < a || (first == a && second < b) { low = mid + 1 } else { high = mid }
+    }
+    return 0
+}
+
+// Canonical composition: a mark joins the last starter unless a mark of the
+// same or a higher class stands between them.
+fn compose(cps: *mut Vec[u32]) {
+    var out: usize = 0
+    var starter: usize = 0
+    var have_starter: bool = false
+    var last_class: u32 = 0
+    var i: usize = 0
+    while i < vec_len[u32](cps) {
+        let cp: u32 = vec_at[u32](cps, i)
+        let class: u32 = combining(cp)
+        i += 1
+        if have_starter && (starter + 1 == out || (last_class != 0 && last_class < class)) {
+            let whole: u32 = compose_pair(vec_at[u32](cps, starter), cp)
+            if whole != 0 {
+                vec_set[u32](cps, starter, whole)
+                continue
+            }
+        }
+        if class == 0 {
+            starter = out
+            have_starter = true
+        }
+        last_class = class
+        vec_set[u32](cps, out, cp)
+        out += 1
+    }
+    vec_shorten[u32](cps, out)
+}
+
+fn is_ascii(s: str) -> bool {
+    var i: usize = 0
+    while i < s.n && byte_at(s, i) < 0x80 { i += 1 }
+    return i == s.n
+}
+
+fn normalize(text: str, composed: bool) -> str {
+    if is_ascii(text) { return text }
+    var cps: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&cps)
+    decompose(text, &cps)
+    if composed { compose(&cps) }
+    var b: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&b)
+    for i in 0..vec_len[u32](&cps) { encode(&b, vec_at[u32](&cps, i)) }
+    return __str_copy(rt.buf_str(&b))
+}
+
+fn nfd(text: str) -> str { return normalize(text, false) }
+
+fn nfc(text: str) -> str { return normalize(text, true) }

@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/timefmt.fi -- std.timefmt: strftime / strptime with Python's directives (C locale).
+//
+//     import std.time
+//     import std.timefmt
+//
+//     let t = time.local_from_unix(&zone, time.now_unix_ms())
+//     timefmt.strftime(t, "%d.%m.%Y %H:%M")          // "23.12.2026 07:50"
+//     let d = timefmt.strptime("2026-12-23", "%Y-%m-%d") catch ...
+//
+// Directives: %Y %y %m %d %H %I %M %S %f %j %p %a %A %b %h %B %G %V %u %w %U %W
+// %c %x %X %D %F %T %R %z %:z %Z %%; %-d and friends drop the padding.
+
+import std.rt
+import std.time
+
+export { TimeFmtError, strftime, strptime, iso_week }
+
+error TimeFmtError { BadFormat, BadValue }
+
+fn month_names() -> str { return "January February March April May June July August September October November December " }
+fn day_names() -> str { return "Monday Tuesday Wednesday Thursday Friday Saturday Sunday " }
+
+// The k-th (from 0) word of a space terminated word list.
+fn word_at(list: str, k: u32) -> str {
+    var start: usize = 0
+    var seen: u32 = 0
+    var i: usize = 0
+    while i < list.n {
+        unsafe {
+            if *(list.p + i) == 32 {
+                if seen == k { return str { p: list.p + start, n: i - start } }
+                seen += 1
+                start = i + 1
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn put_text(b: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) }
+}
+
+// `v` with at least `width` digits, padded with `pad` (0: no padding).
+fn put_num(b: *mut rt.Buf, v: i64, width: usize, pad: u8) {
+    var digits: [u8; 24] = [0 as u8; 24]
+    var n: usize = 0
+    var x: i64 = if v < 0 { 0 - v } else { v }
+    while x > 0 || n == 0 {
+        digits[n] = (48 + x % 10) as u8
+        x = x / 10
+        n += 1
+    }
+    if v < 0 { rt.buf_push(b, 45 as u8) }
+    var have: usize = n
+    while pad != 0 && have < width {
+        rt.buf_push(b, pad)
+        have += 1
+    }
+    while n > 0 {
+        n -= 1
+        rt.buf_push(b, digits[n])
+    }
+}
+
+fn put_offset(b: *mut rt.Buf, minutes: i32, sep: str) {
+    let m: i32 = if minutes < 0 { 0 - minutes } else { minutes }
+    rt.buf_push(b, if minutes < 0 { 45 as u8 } else { 43 as u8 })
+    put_num(b, (m / 60) as i64, 2, 48)
+    put_text(b, sep)
+    put_num(b, (m % 60) as i64, 2, 48)
+}
+
+// ISO 8601 week date: the week belongs to the year that holds its Thursday.
+fn iso_week(t: time.DateTime) -> (i32, u32, u32) {
+    let wd: u32 = time.weekday(t)
+    let days: i64 = time.days_from_civil(t.year, t.month, t.day)
+    let thursday: time.DateTime = time.civil_from_unix((days + 4 - wd as i64) * 86400000)
+    return (thursday.year, (time.day_of_year(thursday) - 1) / 7 + 1, wd)
+}
+
+fn put_name(b: *mut rt.Buf, list: str, k: u32, short: bool) {
+    let w: str = word_at(list, k)
+    if short && w.n > 3 {
+        unsafe { put_text(b, str { p: w.p, n: 3 }) }
+    } else {
+        put_text(b, w)
+    }
+}
+
+fn hour12(h: u32) -> u32 { return if h % 12 == 0 { 12 } else { h % 12 } }
+
+// The directives that are a number: (value, width, default padding); width 0 = none.
+fn number_field(t: time.DateTime, c: u8) -> (i64, usize, u8) {
+    let yday: i64 = time.day_of_year(t) as i64
+    let wd: i64 = time.weekday(t) as i64 // 1 = Monday
+    if c == b'Y' { return (t.year as i64, 4, b'0') }
+    if c == b'y' { return ((t.year % 100) as i64, 2, b'0') }
+    if c == b'm' { return (t.month as i64, 2, b'0') }
+    if c == b'd' { return (t.day as i64, 2, b'0') }
+    if c == b'e' { return (t.day as i64, 2, b' ') }
+    if c == b'H' { return (t.hour as i64, 2, b'0') }
+    if c == b'I' { return (hour12(t.hour) as i64, 2, b'0') }
+    if c == b'M' { return (t.minute as i64, 2, b'0') }
+    if c == b'S' { return (t.second as i64, 2, b'0') }
+    if c == b'f' { return (t.ms as i64 * 1000, 6, b'0') }
+    if c == b'j' { return (yday, 3, b'0') }
+    if c == b'u' { return (wd, 1, b'0') }
+    if c == b'w' { return (wd % 7, 1, b'0') }
+    if c == b'U' { return ((yday + 6 - wd % 7) / 7, 2, b'0') }
+    if c == b'W' { return ((yday + 6 - (wd - 1)) / 7, 2, b'0') }
+    let (year, week, _day) = iso_week(t)
+    if c == b'G' { return (year as i64, 4, b'0') }
+    if c == b'V' { return (week as i64, 2, b'0') }
+    return (0, 0, b'0')
+}
+
+// Directives that stand for a longer format.
+fn composite(c: u8) -> str {
+    if c == b'c' { return "%a %b %e %H:%M:%S %Y" }
+    if c == b'x' || c == b'D' { return "%m/%d/%y" }
+    if c == b'X' || c == b'T' { return "%H:%M:%S" }
+    if c == b'F' { return "%Y-%m-%d" }
+    if c == b'R' { return "%H:%M" }
+    return ""
+}
+
+fn put_directive(b: *mut rt.Buf, t: time.DateTime, c: u8, bare: bool) -> bool {
+    let (value, width, pad) = number_field(t, c)
+    if width != 0 {
+        put_num(b, value, width, if bare { 0 as u8 } else { pad })
+        return true
+    }
+    let long: str = composite(c)
+    if long.n > 0 { return format_into(b, t, long) }
+    let wd: u32 = time.weekday(t) - 1
+    if c == b'a' || c == b'A' { put_name(b, day_names(), wd, c == b'a') }
+    else if c == b'b' || c == b'h' || c == b'B' { put_name(b, month_names(), t.month - 1, c != b'B') }
+    else if c == b'p' { put_text(b, if t.hour < 12 { "AM" } else { "PM" }) }
+    else if c == b'z' { put_offset(b, t.offset_min, "") }
+    else if c == b'Z' {
+        put_text(b, "UTC")
+        if t.offset_min != 0 { put_offset(b, t.offset_min, ":") }
+    }
+    else if c == b'%' { rt.buf_push(b, b'%') }
+    else { return false }
+    return true
+}
+
+// False when the format holds an unknown directive; it is then copied verbatim.
+fn format_into(b: *mut rt.Buf, t: time.DateTime, fmt: str) -> bool {
+    var i: usize = 0
+    var known: bool = true
+    while i < fmt.n {
+        let at: usize = i
+        var c: u8 = 0
+        unsafe { c = *(fmt.p + i) }
+        i += 1
+        if c != b'%' || i >= fmt.n {
+            rt.buf_push(b, c)
+            continue
+        }
+        var d: u8 = 0
+        unsafe { d = *(fmt.p + i) }
+        i += 1
+        var bare: bool = false
+        var colon: bool = false
+        if (d == b'-' || d == b':') && i < fmt.n {
+            bare = d == b'-'
+            colon = d == b':'
+            unsafe { d = *(fmt.p + i) }
+            i += 1
+        }
+        if colon && d == b'z' {
+            put_offset(b, t.offset_min, ":")
+        } else if !put_directive(b, t, d, bare) {
+            known = false
+            unsafe { put_text(b, str { p: fmt.p + at, n: i - at }) }
+        }
+    }
+    return known
+}
+
+/// Formats `t`. An unknown directive stays in the text as written.
+fn strftime(t: time.DateTime, fmt: str) -> str {
+    var b: rt.Buf = rt.buf_new()
+    format_into(&b, t, fmt)
+    let out: str = __str_copy(rt.buf_str(&b))
+    rt.buf_free(&b)
+    return out
+}
+
+// ---------------------------------------------------------------- strptime
+
+struct Scan {
+    s: str,
+    i: usize,
+    ok: bool,
+    pm: i32, // -1: no %p seen, 0: AM, 1: PM
+    hour12: bool,
+    yday: u32, // 0: no %j seen
+}
+
+fn peek(c: *Scan) -> u8 {
+    unsafe {
+        if (*c).i >= (*c).s.n { return 0 }
+        return *((*c).s.p + (*c).i)
+    }
+}
+
+fn is_space(c: u8) -> bool { return c == 32 || (c >= 9 && c <= 13) }
+
+fn skip_spaces(c: *mut Scan) -> usize {
+    unsafe {
+        let start: usize = (*c).i
+        while (*c).i < (*c).s.n && is_space(peek(c)) { (*c).i = (*c).i + 1 }
+        return (*c).i - start
+    }
+}
+
+// 1..`width` digits whose value stays within lo..hi; like Python's regex a
+// second digit is left for the next directive when it would overflow `hi`.
+fn read_num(c: *mut Scan, width: usize, lo: i64, hi: i64) -> i64 {
+    unsafe {
+        var v: i64 = 0
+        var n: usize = 0
+        while n < width && peek(c) >= 48 && peek(c) <= 57 {
+            let next: i64 = v * 10 + (peek(c) - 48) as i64
+            if next > hi { break }
+            v = next
+            n += 1
+            (*c).i = (*c).i + 1
+        }
+        if n == 0 || v < lo { (*c).ok = false }
+        return v
+    }
+}
+
+fn lower_byte(c: u8) -> u8 { return if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+// Case-insensitive match of `word` (or of its first three letters) at the cursor.
+fn take_word(c: *mut Scan, word: str) -> bool {
+    unsafe {
+        if (*c).i + word.n > (*c).s.n { return false }
+        var k: usize = 0
+        while k < word.n {
+            if lower_byte(*((*c).s.p + (*c).i + k)) != lower_byte(*(word.p + k)) { return false }
+            k += 1
+        }
+        (*c).i = (*c).i + word.n
+        return true
+    }
+}
+
+// Index of the name at the cursor; long names first, then the three letter form.
+fn read_name(c: *mut Scan, list: str, count: u32) -> u32 {
+    var short: u32 = 0
+    while short < 2 {
+        var k: u32 = 0
+        while k < count {
+            let w: str = word_at(list, k)
+            var probe: str = w
+            if short == 1 { unsafe { probe = str { p: w.p, n: 3 } } }
+            if take_word(c, probe) { return k }
+            k += 1
+        }
+        short += 1
+    }
+    unsafe { (*c).ok = false }
+    return 0
+}
+
+fn read_offset(c: *mut Scan) -> i32 {
+    unsafe {
+        if take_word(c, "Z") { return 0 }
+        let sign: u8 = peek(c)
+        if sign != 43 && sign != 45 {
+            (*c).ok = false
+            return 0
+        }
+        (*c).i = (*c).i + 1
+        let h: i64 = read_num(c, 2, 0, 23)
+        if peek(c) == 58 { (*c).i = (*c).i + 1 }
+        let m: i64 = read_num(c, 2, 0, 59)
+        let total: i32 = (h * 60 + m) as i32
+        return if sign == 45 { 0 - total } else { total }
+    }
+}
+
+// `%f`: 1..6 digits, the missing ones are zeros on the right.
+fn read_fraction_ms(c: *mut Scan) -> u32 {
+    unsafe {
+        let start: usize = (*c).i
+        var v: i64 = read_num(c, 6, 0, 999999)
+        var k: usize = (*c).i - start
+        while k < 6 {
+            v = v * 10
+            k += 1
+        }
+        return (v / 1000) as u32
+    }
+}
+
+fn read_calendar(c: *mut Scan, t: *mut time.DateTime, d: u8) -> bool {
+    unsafe {
+        if d == b'Y' {
+            let start: usize = (*c).i
+            (*t).year = read_num(c, 4, 0, 9999) as i32
+            if (*c).i - start != 4 { (*c).ok = false }
+        }
+        else if d == b'y' {
+            let y: i64 = read_num(c, 2, 0, 99)
+            (*t).year = (if y >= 69 { 1900 + y } else { 2000 + y }) as i32
+        }
+        else if d == b'm' { (*t).month = read_num(c, 2, 1, 12) as u32 }
+        else if d == b'd' { (*t).day = read_num(c, 2, 1, 31) as u32 }
+        else if d == b'j' { (*c).yday = read_num(c, 3, 1, 366) as u32 }
+        else if d == b'b' || d == b'B' || d == b'h' { (*t).month = read_name(c, month_names(), 12) + 1 }
+        else if d == b'a' || d == b'A' { read_name(c, day_names(), 7) }
+        else { return false }
+        return true
+    }
+}
+
+fn read_clock(c: *mut Scan, t: *mut time.DateTime, d: u8) -> bool {
+    unsafe {
+        if d == b'H' { (*t).hour = read_num(c, 2, 0, 23) as u32 }
+        else if d == b'I' {
+            (*t).hour = read_num(c, 2, 1, 12) as u32
+            (*c).hour12 = true
+        }
+        else if d == b'M' { (*t).minute = read_num(c, 2, 0, 59) as u32 }
+        else if d == b'S' { (*t).second = read_num(c, 2, 0, 59) as u32 }
+        else if d == b'f' { (*t).ms = read_fraction_ms(c) }
+        else if d == b'p' {
+            if take_word(c, "AM") { (*c).pm = 0 }
+            else if take_word(c, "PM") { (*c).pm = 1 }
+            else { (*c).ok = false }
+        }
+        else if d == b'z' { (*t).offset_min = read_offset(c) }
+        else { return false }
+        return true
+    }
+}
+
+fn scan_into(c: *mut Scan, t: *mut time.DateTime, fmt: str) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < fmt.n && (*c).ok {
+            var f: u8 = *(fmt.p + i)
+            i += 1
+            if is_space(f) {
+                while i < fmt.n && is_space(*(fmt.p + i)) { i += 1 }
+                if skip_spaces(c) == 0 { (*c).ok = false }
+                continue
+            }
+            var directive: bool = f == b'%' && i < fmt.n
+            if directive {
+                f = *(fmt.p + i)
+                i += 1
+                let long: str = composite(f)
+                if long.n > 0 {
+                    if !scan_into(c, t, long) { return false }
+                    continue
+                }
+                directive = f != b'%'
+            }
+            if !directive {
+                if lower_byte(peek(c)) != lower_byte(f) { (*c).ok = false }
+                (*c).i = (*c).i + 1
+            } else if f == b'e' {
+                skip_spaces(c)
+                (*t).day = read_num(c, 2, 1, 31) as u32
+            } else if !read_calendar(c, t, f) && !read_clock(c, t, f) {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+// Applies `%p` and `%j` once every field is known.
+fn finish(c: *Scan, t: *mut time.DateTime) -> bool {
+    unsafe {
+        if (*c).hour12 {
+            (*t).hour = (*t).hour % 12
+            if (*c).pm == 1 { (*t).hour = (*t).hour + 12 }
+        }
+        if (*c).yday > 0 {
+            let days: i64 = time.days_from_civil((*t).year, 1, 1) + (*c).yday as i64 - 1
+            let d: time.DateTime = time.civil_from_unix(days * 86400000)
+            if d.year != (*t).year { return false }
+            (*t).month = d.month
+            (*t).day = d.day
+        }
+        return (*t).day <= time.days_in_month((*t).year, (*t).month)
+    }
+}
+
+/// Parses `s` by `fmt`. Missing fields default to 1900-01-01 00:00:00 UTC, the
+/// whole input must be used.
+fn strptime(s: str, fmt: str) -> TimeFmtError!time.DateTime {
+    var t: time.DateTime = time.DateTime { year: 1900, month: 1, day: 1, hour: 0, minute: 0, second: 0, ms: 0, offset_min: 0 }
+    var c: Scan = Scan { s: s, i: 0, ok: true, pm: 0 - 1, hour12: false, yday: 0 }
+    if !scan_into(&c, &t, fmt) { return TimeFmtError::BadFormat }
+    if !c.ok || c.i != s.n || !finish(&c, &t) { return TimeFmtError::BadValue }
+    return t
+}

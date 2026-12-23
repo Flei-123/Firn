@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/crypto/sha3.fi -- std.crypto.sha3: SHA-3 and SHAKE (FIPS 202).
+//
+//     import std.crypto.sha3
+//
+//     var digest: [u8; 32] = [0 as u8; 32]
+//     sha3.sha3_256(data_ptr, data_len, (&digest[0]) as u64)
+//     sha3.shake128(data_ptr, data_len, out_ptr, out_len)
+//
+// Cross-checked against CPython `hashlib`.
+
+export { sha3_224, sha3_256, sha3_384, sha3_512, shake128, shake256 }
+
+struct Sponge {
+    a: [u64; 25],
+}
+
+fn rotl(x: u64, n: u64) -> u64 {
+    if n == 0 { return x }
+    return (x << n) | (x >> (64 as u64 - n))
+}
+
+// Round constants of iota (FIPS 202, 3.2.5).
+fn round_constant(r: usize) -> u64 {
+    let table: [u64; 24] = [
+        0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+        0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+        0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+        0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+        0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+        0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+    ]
+    return table[r]
+}
+
+fn theta(a: *mut [u64; 25]) {
+    var c: [u64; 5] = [0 as u64; 5]
+    unsafe {
+        for x in 0 as usize..5 {
+            c[x] = (*a)[x] ^ (*a)[x + 5] ^ (*a)[x + 10] ^ (*a)[x + 15] ^ (*a)[x + 20]
+        }
+        for x in 0 as usize..5 {
+            let d: u64 = c[(x + 4) % 5] ^ rotl(c[(x + 1) % 5], 1)
+            for y in 0 as usize..5 { (*a)[x + 5 * y] = (*a)[x + 5 * y] ^ d }
+        }
+    }
+}
+
+// rho and pi in one walk along the pi cycle that starts at lane 1.
+fn rho_pi(a: *mut [u64; 25]) {
+    unsafe {
+        var x: usize = 1
+        var y: usize = 0
+        var moving: u64 = (*a)[1]
+        for t in 0 as usize..24 {
+            let next_y: usize = (2 * x + 3 * y) % 5
+            x = y
+            y = next_y
+            let held: u64 = (*a)[x + 5 * y]
+            (*a)[x + 5 * y] = rotl(moving, ((t + 1) * (t + 2) / 2 % 64) as u64)
+            moving = held
+        }
+    }
+}
+
+fn chi(a: *mut [u64; 25]) {
+    unsafe {
+        for y in 0 as usize..5 {
+            var row: [u64; 5] = [0 as u64; 5]
+            for x in 0 as usize..5 { row[x] = (*a)[x + 5 * y] }
+            for x in 0 as usize..5 {
+                (*a)[x + 5 * y] = row[x] ^ ((row[(x + 1) % 5] ^ 0xffffffffffffffff) & row[(x + 2) % 5])
+            }
+        }
+    }
+}
+
+fn permute(a: *mut [u64; 25]) {
+    for r in 0 as usize..24 {
+        theta(a)
+        rho_pi(a)
+        chi(a)
+        unsafe { (*a)[0] = (*a)[0] ^ round_constant(r) }
+    }
+}
+
+fn mix_byte(s: *mut Sponge, at: usize, v: u8) {
+    unsafe { (*s).a[at / 8] = (*s).a[at / 8] ^ ((v as u64) << (8 * (at % 8)) as u64) }
+}
+
+// `rate` bytes go in and out per permutation; `suffix` separates the families.
+fn sponge(p: u64, n: usize, rate: usize, suffix: u8, out: u64, out_len: usize) {
+    var s: Sponge = Sponge { a: [0 as u64; 25] }
+    var at: usize = 0
+    for i in 0..n {
+        var byte: u8 = 0
+        unsafe { byte = *((p + i as u64) as *u8) }
+        mix_byte(&s, at, byte)
+        at += 1
+        if at == rate {
+            permute(&s.a)
+            at = 0
+        }
+    }
+    mix_byte(&s, at, suffix)
+    mix_byte(&s, rate - 1, 0x80)
+    permute(&s.a)
+    squeeze(&s, rate, out, out_len)
+}
+
+fn squeeze(s: *mut Sponge, rate: usize, out: u64, out_len: usize) {
+    var at: usize = 0
+    for i in 0..out_len {
+        if at == rate {
+            unsafe { permute(&(*s).a) }
+            at = 0
+        }
+        unsafe { *((out + i as u64) as *mut u8) = (((*s).a[at / 8] >> (8 * (at % 8)) as u64) & 255) as u8 }
+        at += 1
+    }
+}
+
+fn sha3_224(p: u64, n: usize, out: u64) { sponge(p, n, 144, 0x06, out, 28) }
+fn sha3_256(p: u64, n: usize, out: u64) { sponge(p, n, 136, 0x06, out, 32) }
+fn sha3_384(p: u64, n: usize, out: u64) { sponge(p, n, 104, 0x06, out, 48) }
+fn sha3_512(p: u64, n: usize, out: u64) { sponge(p, n, 72, 0x06, out, 64) }
+fn shake128(p: u64, n: usize, out: u64, out_len: usize) { sponge(p, n, 168, 0x1f, out, out_len) }
+fn shake256(p: u64, n: usize, out: u64, out_len: usize) { sponge(p, n, 136, 0x1f, out, out_len) }

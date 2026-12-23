@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/crypto/scrypt.fi -- std.crypto.scrypt: the scrypt password KDF (RFC 7914).
+//
+//     import std.crypto.scrypt
+//
+//     // interactive logins: n = 1 << 14, r = 8, p = 1 (16 MiB)
+//     if !scrypt.scrypt(pw_ptr, pw_len, salt_ptr, salt_len, 1 << 14, 8, 1, out_ptr, 32) { ... }
+//
+// Cross-checked against CPython `hashlib.scrypt`.
+
+import std.rt
+import std.crypto.pbkdf2
+
+export { scrypt, SCRYPT_MAX_MEMORY }
+
+// Parameters above this are refused: a stored hash must not be able to make a
+// login server allocate without bound.
+const SCRYPT_MAX_MEMORY: usize = 1073741824
+
+fn load32(p: u64) -> u32 {
+    unsafe { return *(p as *u32) }
+}
+
+fn store32(p: u64, v: u32) {
+    unsafe { *(p as *mut u32) = v }
+}
+
+fn rotl(x: u32, n: u32) -> u32 { return (x << n) | (x >> (32 as u32 - n)) }
+
+fn quarter(x: *mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    unsafe {
+        (*x)[b] = (*x)[b] ^ rotl((*x)[a] +% (*x)[d], 7)
+        (*x)[c] = (*x)[c] ^ rotl((*x)[b] +% (*x)[a], 9)
+        (*x)[d] = (*x)[d] ^ rotl((*x)[c] +% (*x)[b], 13)
+        (*x)[a] = (*x)[a] ^ rotl((*x)[d] +% (*x)[c], 18)
+    }
+}
+
+// Salsa20/8 on the 64 bytes at `b`, in place.
+fn salsa(b: u64) {
+    var x: [u32; 16] = [0 as u32; 16]
+    for i in 0 as usize..16 { x[i] = load32(b + (4 * i) as u64) }
+    for _round in 0 as usize..4 {
+        quarter(&x, 0, 4, 8, 12)
+        quarter(&x, 5, 9, 13, 1)
+        quarter(&x, 10, 14, 2, 6)
+        quarter(&x, 15, 3, 7, 11)
+        quarter(&x, 0, 1, 2, 3)
+        quarter(&x, 5, 6, 7, 4)
+        quarter(&x, 10, 11, 8, 9)
+        quarter(&x, 15, 12, 13, 14)
+    }
+    for i in 0 as usize..16 { store32(b + (4 * i) as u64, load32(b + (4 * i) as u64) +% x[i]) }
+}
+
+fn xor_into(target: u64, source: u64, n: usize) {
+    var i: usize = 0
+    while i < n {
+        store32(target + i as u64, load32(target + i as u64) ^ load32(source + i as u64))
+        i += 4
+    }
+}
+
+// BlockMix: 2r blocks of 64 bytes from `input`; even results go to the first
+// half of `out`, odd ones to the second.
+fn block_mix(input: u64, out: u64, r: usize) {
+    unsafe {
+        var x: [u8; 64] = [0 as u8; 64]
+        let px: u64 = (&x[0]) as u64
+        rt.mem_copy(px, input + ((2 * r - 1) * 64) as u64, 64)
+        for i in 0 as usize..2 * r {
+            xor_into(px, input + (i * 64) as u64, 64)
+            salsa(px)
+            let slot: usize = i / 2 + (i % 2) * r
+            rt.mem_copy(out + (slot * 64) as u64, px, 64)
+        }
+    }
+}
+
+// ROMix over one 128*r byte block, `v` holds n of them, `y` is scratch.
+fn romix(block: u64, v: u64, y: u64, n: u64, r: usize) {
+    let size: usize = 128 * r
+    var i: u64 = 0
+    while i < n {
+        rt.mem_copy(v + i * size as u64, block, size)
+        block_mix(v + i * size as u64, block, r)
+        i += 1
+    }
+    i = 0
+    while i < n {
+        // Integerify: the low word of the last 64 byte block
+        let j: u64 = (load32(block + (size - 64) as u64) as u64) & (n - 1)
+        xor_into(block, v + j * size as u64, size)
+        rt.mem_copy(y, block, size)
+        block_mix(y, block, r)
+        i += 1
+    }
+}
+
+fn valid(n: u64, r: usize, p: usize) -> bool {
+    if n < 2 || (n & (n - 1)) != 0 || r == 0 || p == 0 { return false }
+    if r > 1024 || p > 1024 { return false }
+    let limit: u64 = (SCRYPT_MAX_MEMORY / (128 * r)) as u64
+    return n <= limit
+}
+
+/// False for parameters that are not usable (n must be a power of two above 1)
+/// or ask for more than `SCRYPT_MAX_MEMORY`.
+fn scrypt(pw: u64, pn: usize, salt: u64, sn: usize, n: u64, r: usize, p: usize, out: u64, out_len: usize) -> bool {
+    if !valid(n, r, p) { return false }
+    let size: usize = 128 * r
+    let blocks: u64 = rt.heap_alloc(size * p)
+    let v: u64 = rt.heap_alloc(size * n as usize)
+    let y: u64 = rt.heap_alloc(size)
+    let ok: bool = blocks != 0 && v != 0 && y != 0
+    if ok {
+        pbkdf2.pbkdf2_sha256(pw, pn, salt, sn, 1, blocks, size * p)
+        for i in 0 as usize..p { romix(blocks + (i * size) as u64, v, y, n, r) }
+        pbkdf2.pbkdf2_sha256(pw, pn, blocks, size * p, 1, out, out_len)
+    }
+    if blocks != 0 { rt.heap_free(blocks, size * p) }
+    if v != 0 { rt.heap_free(v, size * n as usize) }
+    if y != 0 { rt.heap_free(y, size) }
+    return ok
+}
