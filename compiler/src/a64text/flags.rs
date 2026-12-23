@@ -46,7 +46,7 @@ fn after<'a>(valid: Option<&'a str>, line: &'a str) -> Option<&'a str> {
 fn registers(operands: &str) -> impl Iterator<Item = &str> {
     operands
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| t.starts_with(|c| matches!(c, 'w' | 'x' | 's' | 'd')))
+        .filter(|t| t.starts_with(|c| matches!(c, 'w' | 'x' | 's' | 'd' | 'q' | 'v')))
         .map(|t| &t[1..])
 }
 
@@ -68,6 +68,10 @@ mod tests {
     fn a_change_in_between_keeps_it() {
         for middle in ["    mov w8, #1", "    adds x1, x1, #1", ".L3:", "    bl f", "    ldr x1, [x8], #8", "    cmp x9, #0"] {
             assert_eq!(kept(&["    cmp x8, #0", middle, "    cmp x8, #0"]), 3, "{}", middle);
+        }
+        // the 128-bit names of a float register
+        for middle in ["    ldr q8, [x1]", "    mov v8.16b, v9.16b"] {
+            assert_eq!(kept(&["    fcmp d8, d2", middle, "    fcmp d8, d2"]), 3, "{}", middle);
         }
     }
 }

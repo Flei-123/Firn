@@ -16,7 +16,7 @@ fn sp_slot(line: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// Text peephole: `str r,[sp,#o]` directly followed (only `.loc` lines between) by `ldr r,[sp,#o]` drops the
-/// load (the value is still in `r`); `ldr r2,[sp,#o]` of the same slot becomes `mov r2, r` for x/w registers.
+/// load (the value is still in `r`); for `ldr r2,[sp,#o]` and for `w` registers a `mov` takes its place.
 /// A label or any other instruction between the two keeps the pair untouched.
 pub(super) fn reuse_stored_value(text: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
@@ -32,10 +32,11 @@ pub(super) fn reuse_stored_value(text: &str) -> String {
             if mn == "ldr" {
                 if let Some((_, sreg, saddr)) = sp_slot(out[si]) {
                     if saddr == addr {
-                        if sreg == reg {
-                            continue; // value still in the register
-                        }
                         let c0 = sreg.as_bytes()[0];
+                        // `ldr w` clears the upper half, which `str w` never looked at: that one needs its `mov`.
+                        if sreg == reg && c0 != b'w' {
+                            continue;
+                        }
                         if c0 == reg.as_bytes()[0] && (c0 == b'x' || c0 == b'w') {
                             owned.push((out.len(), format!("    mov {}, {}", reg, sreg)));
                             out.push("");
@@ -64,4 +65,26 @@ pub(super) fn reuse_stored_value(text: &str) -> String {
         r.push('\n');
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reuse_stored_value;
+
+    fn after_store(store: &str, load: &str) -> String {
+        reuse_stored_value(&format!("    str {}, [sp, #8]\n    ldr {}, [sp, #8]\n", store, load)).lines().skip(1).collect()
+    }
+
+    #[test]
+    fn a_reload_of_a_stored_value_leaves_memory_alone() {
+        assert_eq!(after_store("x9", "x9"), "");
+        assert_eq!(after_store("x9", "x1"), "    mov x1, x9");
+        assert_eq!(after_store("d3", "d3"), "");
+    }
+
+    #[test]
+    fn a_reload_still_clears_the_upper_half() {
+        assert_eq!(after_store("w9", "w9"), "    mov w9, w9");
+        assert_eq!(after_store("x9", "w9"), "    ldr w9, [sp, #8]");
+    }
 }
