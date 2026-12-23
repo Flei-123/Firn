@@ -10,7 +10,8 @@ Proofs for `docs/SAFETY.md`. `test.sh` section 149 runs `run.sh`, `pe.sh`, `move
 - `unsafe_ratchet.sh`: no `lib/` directory may gain sites outside `unsafe` (`unsafe_baseline.txt`, `--update` rewrites
   it). It counts what an x86_64-linux build type-checks: the `lib/@<platform>/` variants without a symlink,
   `//#include` fragments and never-instantiated generics are not measured.
-- `unsafe_mark.py`: adds `unsafe` to a module; `unsafe_narrow.py` is its one-statement form.
+- `unsafe_mark.py`: adds `unsafe` to a module; `unsafe_narrow.py` is its one-statement form. Name a symlinked module
+  by the path it loads under (`lib/std/map.fi`, not `lib/rt/map.fi`); the link stays a link.
 - `guard_targets.sh`: stack and null guards on aarch64 (qemu) and Windows (Wine); `windows/` holds its Windows-only cases.
 - `safety_audit.sh`: findings over the whole tree, before a rule becomes a default. `TARGET=` and `SCOPE=modules`
   reach the modules of another platform, which no Linux run sees.
