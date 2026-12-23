@@ -413,11 +413,11 @@ without this exception.
 
 **Implementation status (r908, 22.10.2026).** The rule above is the target, not
 what is enforced by default today: `unsafe { }` and `unsafe fn` parse in `firnc0`/`firnc1`,
-but raw pointer dereference, pointer arithmetic and casts are accepted
-everywhere unless `firnc0 --unsafe=warn|error` is given (`docs/UNSAFE.md`; tests `4710`,
-`6750`, `tools/safety/ub/ub25`). The whole library is written that way. Enforcing the
-rule means adding the block and marking every existing site first; until then
-`L3` holds by convention only. `docs/SAFETY.md` N16.
+but raw pointer dereference, pointer arithmetic and casts outside `unsafe` still
+compile. Both compilers warn about them in the program's own files by default;
+`--unsafe=error` rejects them everywhere (`docs/UNSAFE.md`; tests `4710`, `6750`,
+`tools/safety/ub/ub25`, `tools/safety/unsafe/run.sh`). Parts of the library are
+not marked yet; until then `L3` holds by convention only. `docs/SAFETY.md` N16.
 
 #### 3.6.1 A raw pointer must not outlive its frame (round 79)
 

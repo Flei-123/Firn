@@ -199,6 +199,7 @@ mod objcache;
 mod chainsink;
 mod idxsink;
 mod unsafety;
+mod userfiles;
 mod usecount;
 mod promote;
 mod rangecheck;
@@ -411,7 +412,7 @@ fn usage() -> String {
          --cpu=<level>      baseline (default, SSE2) | avx (three operand form)\n  \
          --no-opt           switch off the optimizer (= --opt-level=dev)\n  \
          --opt-level=<lvl>  dev | dev-fast | release-safe | release-fast\n  \
-         --unsafe=<m>       off | warn | error (raw pointer deref/cast outside 'unsafe', default off)\n  \
+         --unsafe=<m>       off | warn | error (raw pointer deref/cast outside 'unsafe'; default: warn for the program's own files)\n  \
          --unsafe-scope=<p> enforce --unsafe only in files whose path contains <p> (repeatable; default: all files)\n  \
          --edition=<year>   language edition (default: the newest; unknown ones are refused)\n  \
          --ownership=<m>    off | on | check | strict (automatic ownership, default on; off = kill switch)\n  \
@@ -1158,6 +1159,7 @@ fn run(opts: &Options) -> i32 {
     // ROUND 82: from here on the phases are measured (`--timings`).
     let mut tm = Timings::new(opts.timings);
     // --- Lexer + parser per module, merged afterwards ---
+    unsafety::set_user_files(userfiles::ids(&files, &world));
     let mut prog = match modules::build_program(&files, &mut dg) {
         Some(p) => p,
         None => return report(&dg),
@@ -1593,7 +1595,6 @@ fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>,
 fn cache_dir_for(opts: &Options) -> Option<PathBuf> {
     let cacheable = matches!(opts.emit, Emit::Exe | Emit::Asm)
         && !opts.no_cache
-        && crate::unsafety::mode() != crate::unsafety::Mode::Warn
         && !buildcache::disabled_by_env()
         && !opts.stats
         && !pgo::active()

@@ -24,9 +24,9 @@ Not covered yet: `transmute`, MMIO, `Gc[T]` internals, `unsafe` as an expression
 
 ## Modes
 
-`firnc --unsafe=off|warn|error` (default `off`, nothing changes for existing code).
+`firnc --unsafe=off|warn|error`. Without the flag the compiler warns about the program's own files only: not about libraries (`$FIRNLIB`, `<compiler>/../lib`), dependency packages or the embedded runtime. The program builds and behaves as before.
 
-- `warn`: prints `file:line:col: warning: ...` to stderr, build continues. The build cache is bypassed in this mode, otherwise a cache hit would hide the warnings.
+- `warn`: prints `file:line:col: warning: ...` to stderr, build continues. A build that warned is not cached, otherwise a cache hit would hide the warnings.
 - `error`: every site outside `unsafe` is a compile error.
 - `--unsafe-scope=<path part>` (repeatable): only files whose path contains the text are checked. Without it every file is checked, including the embedded GC runtime and every library module not yet migrated, so `error` without a scope fails for almost every program today.
 
@@ -34,12 +34,16 @@ Not covered yet: `transmute`, MMIO, `Gc[T]` internals, `unsafe` as an expression
 
 `bash tools/safety/unsafe_audit.sh [dir ...]` compiles one wrapper per `lib/<dir>/<file>.fi` in `warn` mode and prints unique sites per file. It uses the real type checker (`rawptr_audit.sh` only greps).
 
+## Ratchet
+
+`bash tools/safety/unsafe_ratchet.sh` fails when a `lib/` directory has more sites outside `unsafe` than `tools/safety/unsafe_baseline.txt` records. After a clean-up, `--update` lowers the baseline.
+
 ## Migration
 
 1. Pick a module, measure it with `unsafe_audit.sh <dir>`.
-2. `FIRNC=<firnc> python3 tools/safety/unsafe_mark.py lib/<dir>/<file>.fi` wraps the body of every `fn` that contains a site in `unsafe { }` (one-line functions too, methods in `impl` blocks too) and re-measures until the module is clean. The signature stays the same, so the std API gate does not change. Sites that only show up when a generic is instantiated by another module: run `AUDIT_SITES=<file> tools/safety/unsafe_audit.sh <dir>` first and give that file to the marker as `SITES_FILE=<file>`.
+2. `FIRNC=<firnc> python3 tools/safety/unsafe_mark.py lib/<dir>/<file>.fi` marks the sites and re-measures until the module is clean. A function with up to three single-line statements that need it gets `unsafe { stmt }` on those lines (no line moves); otherwise, or if the narrow form does not compile, the whole body is wrapped. The signature stays the same, so the std API gate does not change. Sites that only show up when a generic is instantiated by another module: run `AUDIT_SITES=<file> tools/safety/unsafe_audit.sh <dir>` first and give that file to the marker as `SITES_FILE=<file>`.
 3. Run the tests that import the module.
-4. Add the path to `tools/safety/unsafe_migrated.txt`; `tools/safety/unsafe/run.sh` then enforces `--unsafe=error` for it.
+4. Run `bash tools/safety/unsafe_ratchet.sh --update`: the ratchet then keeps the lower count.
 5. Narrowing an `unsafe fn` into small `unsafe { }` blocks is a later cleanup, not part of the mechanical step.
 
 ## Compatibility
@@ -49,6 +53,6 @@ A migrated module contains `unsafe fn`, which compilers without this feature (ol
 ## Status
 
 - Enforced by `firnc0` and `firnc1` (`--unsafe`, `--unsafe-scope`). The markers live in the syntax tree of `firnc1` (`S_BLOCK` flag, `fn_unsafe`); `firnc0` still keeps them in a span table in `unsafety.rs`.
-- Migrated: all of `lib/std/*.fi` and `lib/std/crypto/*.fi` that build on their own (list: `tools/safety/unsafe_migrated.txt`). `unsafe fn` is kept for `std/dict`, `std/jsonstr`, parts of `std/math` and `std/statx` (first round); the rest uses wrapped bodies.
+- Migrated: all of `lib/std/*.fi` and `lib/std/crypto/*.fi` that build on their own. `unsafe fn` is kept for `std/dict`, `std/jsonstr`, parts of `std/math` and `std/statx` (first round); the rest uses wrapped bodies.
 - Round 2 (29.11.2026): every other library directory was marked with `unsafe_mark.py` (wrapped bodies, API unchanged) except `lib/rt`, `lib/compress*`, `lib/std/json*` (S2/P1/P2 are rebuilding them) and the `//#include` fragments (`lib/num`, `lib/str`, parts of `lib/audio`, `lib/window`, `lib/dom`, `lib/mem/core_alloc.fi`), which do not build on their own. Asm differs from before only in panic line numbers and paths.
 - Open: remaining `lib/fui`, `lib/docview`, `lib/mc`, `lib/firnc1`, `lib/gc`, `lib/@*`, the fragments and the three held-back areas; then `tests/`, `examples/`, `bench/`, `tools/`, `bin/firnc1`; then the default `--unsafe=error` (opt out `--unsafe=off`).

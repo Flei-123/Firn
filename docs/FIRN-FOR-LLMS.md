@@ -1308,7 +1308,7 @@ fn main() {}
 
 `*T` and `*mut T` are raw pointers (C-like). Ordinary code does not need them; they appear in `fn(*T) -> bool` callbacks, in the std `vec_*` helpers, in FFI and in kernel code.
 
-- Dereferencing (`*p`, `*p = v`), pointer casts (`x as *mut T`, `p as u64`), pointer arithmetic, indexing a pointer, calling an `unsafe fn` and `asm` need `unsafe { .. }` (or an `unsafe fn`). Today `firnc` accepts them without it (`--unsafe=off`); the default is going to be `--unsafe=error`, so always write the block.
+- Dereferencing (`*p`, `*p = v`), pointer casts (`x as *mut T`, `p as u64`), pointer arithmetic, indexing a pointer, calling an `unsafe fn` and `asm` need `unsafe { .. }` (or an `unsafe fn`). Without it `firnc` warns about the program's own files (libraries and dependencies are not reported; `--unsafe=off` silences it); the default is going to be `--unsafe=error`, so always write the block.
 - `p.field` on a pointer to a struct works without an explicit deref.
 - A raw pointer to a local must not outlive its frame: returning or storing it in a longer-lived place is a compile error (`#[allow_escape]` on the function disables the check).
 - Cast precedence: `as` binds tighter than prefix operators. Write `(&x) as *mut i32` and `(*p) as u64`.

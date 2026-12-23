@@ -39,6 +39,7 @@ import diag
 import report
 import types
 import sema
+import unsafety
 import fir
 import lower
 import prune
@@ -972,8 +973,32 @@ fn path_in_dir(path: *mut rt.Buf, dir: *mut rt.Buf) -> bool {
     return rt.mem_eq(rt.buf_ptr(path), rt.buf_ptr(dir), dn)
 }
 
+// Both sides are made absolute: FIRNLIB may be absolute while the loaded path is relative.
+// `path` ends with a null byte.
 fn is_library_path(s: *mut SearchSpace, path: *mut rt.Buf) -> bool {
-    return path_in_dir(path, &(*s).firnlib) || path_in_dir(path, &(*s).exelib)
+    var file: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&file)
+    package.absolute(&file, rt.buf_ptr(path), rt.buf_len(path) - 1, rt.buf_ptr(&(*s).cwd), rt.buf_len(&(*s).cwd))
+    return path_under(s, &file, &(*s).firnlib) || path_under(s, &file, &(*s).exelib)
+}
+
+fn path_under(s: *mut SearchSpace, file: *mut rt.Buf, dir: *mut rt.Buf) -> bool {
+    if rt.buf_len(dir) == 0 { return false }
+    var full: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&full)
+    package.absolute(&full, rt.buf_ptr(dir), rt.buf_len(dir), rt.buf_ptr(&(*s).cwd), rt.buf_len(&(*s).cwd))
+    if rt.buf_at(&full, rt.buf_len(&full) - 1) != 47 as u8 {
+        rt.buf_push(&full, 47 as u8)
+    }
+    return path_in_dir(file, &full)
+}
+
+// Libraries and dependency packages are somebody else's code for the default
+// `--unsafe=warn` (firnc0: userfiles.rs). `path` ends with a null byte.
+fn is_user_file(w: *mut package.World, s: *mut SearchSpace, path: *mut rt.Buf, root_package: i64) -> bool {
+    if is_library_path(s, path) { return false }
+    return package.world_is_empty(w) ||
+        package_of_file(w, &(*s).cwd, rt.buf_ptr(path), rt.buf_len(path) - 1) == root_package
 }
 
 fn stage_failed(what: u64, what_n: usize) -> i32 {
@@ -1310,7 +1335,7 @@ fn main(start: u64) -> i32 {
     var no_gc: bool = false
     var own_not_strict: bool = false
     var moves_vec: bool = true
-    var unsafe_mode: u32 = 0
+    var unsafe_mode: u32 = unsafety.MODE_DEFAULT
     var borrow_strict: bool = false
     var unsafe_scope: rt.Buf = rt.buf_new()
     defer rt.buf_free(&unsafe_scope)
@@ -1615,7 +1640,7 @@ fn main(start: u64) -> i32 {
         }
     }
 
-    var cch: cache.Cache = cache.cache_new(start, cache_off || env_log || tm_on != 0 || unsafe_mode == 1 || no_gc || borrow_strict || no_prelude)
+    var cch: cache.Cache = cache.cache_new(start, cache_off || env_log || tm_on != 0 || no_gc || borrow_strict || no_prelude)
     defer cache.cache_free(&cch)
     var identity: rt.Buf = rt.buf_new()
     defer rt.buf_free(&identity)
@@ -2028,6 +2053,9 @@ fn main(start: u64) -> i32 {
     }
 
     // --- SECOND PASS: compile the modules.
+    var user_files: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&user_files)
+    let root_package: i64 = package_of_file(&w, &sr.cwd, name, name_n)
     var oi: usize = 0
     while oi < vec_len[u32](&order) {
         mi = vec_at[u32](&order, oi) as usize
@@ -2040,8 +2068,11 @@ fn main(start: u64) -> i32 {
         ml_parser_setup(&ml, &mp, mi, std_io)
         // ROUND 79 (escape.fi): every node of this file carries its number,
         // so that a message names the MODULE and not the root file.
-        parser.par_file_set(&mp, ast.file_add(tree, rt.buf_ptr(&mpath),
-                rt.buf_len(&mpath) - 1))
+        let file_id: u32 = ast.file_add(tree, rt.buf_ptr(&mpath), rt.buf_len(&mpath) - 1)
+        if is_user_file(&w, &sr, &mpath, root_package) {
+            vec_push[u32](&user_files, file_id)
+        }
+        parser.par_file_set(&mp, file_id)
         parser.par_gen_set(&mp, (&g) as u64)
         parser.par_mu_set(&mp, (&mu) as u64)
         parser.par_fe_set(&mp, (&fe) as u64)
@@ -2078,7 +2109,15 @@ fn main(start: u64) -> i32 {
     ml_parser_setup(&ml, &p, 0, std_io)
     // ROUND 79 (escape.fi): the root file, under the name it was given on
     // the command line -- `firnc0` names it the same way.
-    parser.par_file_set(&p, ast.file_add(tree, name, name_n))
+    let root_id: u32 = ast.file_add(tree, name, name_n)
+    var root_path: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&root_path)
+    rt.buf_push_bytes(&root_path, name, name_n)
+    rt.buf_push(&root_path, 0 as u8)
+    if is_user_file(&w, &sr, &root_path, root_package) {
+        vec_push[u32](&user_files, root_id)
+    }
+    parser.par_file_set(&p, root_id)
     parser.par_gen_set(&p, (&g) as u64)
     parser.par_mu_set(&p, (&mu) as u64)
     parser.par_fe_set(&p, (&fe) as u64)
@@ -2293,6 +2332,11 @@ fn main(start: u64) -> i32 {
     sema.sema_mv_vec_set(&sm, moves_vec)
     sema.sema_send_set(&sm, send_on)
     sema.sema_unsafe_mode_set(&sm, unsafe_mode)
+    var uf_i: usize = 0
+    while uf_i < vec_len[u32](&user_files) {
+        sema.sema_unsafe_user_file(&sm, vec_at[u32](&user_files, uf_i))
+        uf_i = uf_i + 1
+    }
     sema.sema_borrow_set(&sm, borrow_strict)
     var us_at: usize = 0
     var us_i: usize = 0
@@ -2308,6 +2352,9 @@ fn main(start: u64) -> i32 {
     sema.sema_gc_set(&sm, (&gcreg) as u64)
     sema.sema_if_set(&sm, (&ifreg) as u64)
     sema.sema_run(&sm)
+    if sema.sema_unsafe_warned(&sm) {
+        cache.cache_disable(&cch)
+    }
     tm_mark(3)
     if sema.sema_error(&sm) > 0 {
         render_pend(sema.sema_pend(&sm), tree)
