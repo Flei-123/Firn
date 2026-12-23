@@ -1112,7 +1112,7 @@ pub(crate) fn hook_primary(p: &mut Parser) -> Option<Expr> {
                     return crate::sema_match::ctor_tail(p, mangled, sp0);
                 }
                 if p.at(&TokKind::LBrace) && !p.no_struct_lit {
-                    return Some(p.struct_lit(mangled, full));
+                    return Some(crate::struct_lit::parse(p, mangled, full));
                 }
                 p.error_here(format!(
                     "expected '{{' after '{}.{}[..]', found '{}'",
@@ -1141,7 +1141,7 @@ pub(crate) fn hook_primary(p: &mut Parser) -> Option<Expr> {
         return crate::sema_match::ctor_tail(p, mangled, sp);
     }
     if p.at(&TokKind::LBrace) && !p.no_struct_lit {
-        return Some(p.struct_lit(mangled, sp));
+        return Some(crate::struct_lit::parse(p, mangled, sp));
     }
     if p.at(&TokKind::Dot) {
         return type_function_call(p, &name, &mangled, sp);

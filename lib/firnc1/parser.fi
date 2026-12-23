@@ -2838,6 +2838,105 @@ fn after_expr(p: *mut Parser) -> u32 {
     return e
 }
 
+// The value behind a field name: `name: e`, or the shorthand `name`.
+fn field_value(p: *mut Parser, name: u32, pos: u64) -> u32 {
+    if actual(p, A_COMMA) || actual(p, A_RBRACE) {
+        let id: u32 = ast.expr_new(par_tree(p), ast.E_ID, name, 0, 0, 0)
+        ast.expr_pos_set(par_tree(p), id, pos)
+        return id
+    }
+    var cx35: [u8; 42] = "after the field name in the struct literal"
+    if !expect_in(p, A_COLON, (&cx35[0]) as u64, 42) {
+        return ast.NOTHING
+    }
+    return inner_expr(p)
+}
+
+// `T { f: v, ..base }` is `{ var t: T = base; t.f = v; t }` (twin of
+// struct_lit.rs): the base is copied, or moved when `T` is move-only.
+fn struct_update(p: *mut Parser, ty: u32, base: u32, fields: *Vec[u32], fps: *Vec[u64]) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    let at: u64 = ast.expr_pos(b, base)
+    let tmp: u32 = update_temp(p, at)
+    var list: Vec[u32] = vec_new[u32]()
+    let decl: u32 = ast.stmt_new(b, ast.S_VAR, tmp, ast.ty_new(b, ast.T_NAME, ty, 0), base, 0)
+    ast.stmt_pos_set(b, decl, at)
+    vec_push[u32](&list, decl)
+    var i: usize = 0
+    while i < vec_len[u64](fps) && i * 2 + 1 < vec_len[u32](fields) {
+        let fname: u32 = vec_at[u32](fields, i * 2)
+        let fpos: u64 = vec_at[u64](fps, i)
+        check_field_once(p, fields, i, fpos)
+        let target: u32 = ast.expr_new(b, ast.E_FIELD, update_read(p, tmp, fpos), fname, 0, 0)
+        ast.expr_pos_set(b, target, fpos)
+        let set: u32 = ast.stmt_new(b, ast.S_ZUW, target, vec_at[u32](fields, i * 2 + 1), 0, 0)
+        ast.stmt_pos_set(b, set, fpos)
+        vec_push[u32](&list, set)
+        i = i + 1
+    }
+    let res: u32 = ast.stmt_new(b, ast.S_EXPR, update_read(p, tmp, at), 0, 0, 0)
+    ast.stmt_pos_set(b, res, at)
+    vec_push[u32](&list, res)
+    let value: u32 = value_of_stmts(p, &list, at)
+    vec_free[u32](&list)
+    return value
+}
+
+fn update_read(p: *mut Parser, tmp: u32, pos: u64) -> u32 {
+    let id: u32 = ast.expr_new(par_tree(p), ast.E_ID, tmp, 0, 0, 0)
+    ast.expr_pos_set(par_tree(p), id, pos)
+    return id
+}
+
+fn update_temp(p: *mut Parser, at: u64) -> u32 {
+    return hidden_name(p, 'u', at)
+}
+
+fn check_field_once(p: *mut Parser, fields: *Vec[u32], i: usize, pos: u64) {
+    var k: usize = 0
+    while k < i {
+        if vec_at[u32](fields, k * 2) == vec_at[u32](fields, i * 2) {
+            var t1: [u8; 7] = "field '"
+            var t2: [u8; 25] = "' is given more than once"
+            complain_named(p, pos, 1, (&t1[0]) as u64, 7, vec_at[u32](fields, i * 2),
+                (&t2[0]) as u64, 25, NONE, 0, 0)
+            return
+        }
+        k = k + 1
+    }
+}
+
+// The statements as a block that yields the value of its last one.
+fn value_of_stmts(p: *mut Parser, list: *Vec[u32], at: u64) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    let off: u32 = vec_len[u32](&(*b).slist) as u32
+    var i: usize = 0
+    while i < vec_len[u32](list) {
+        vec_push[u32](&(*b).slist, vec_at[u32](list, i))
+        i = i + 1
+    }
+    let bi: u32 = ast.block_new(b, off, vec_len[u32](list) as u32)
+    ast.block_end_set(b, bi, at)
+    var vc: valueblock.VbCtx = value_ctx(p)
+    let e: u32 = valueblock.vb_block_expr(&vc, bi, at)
+    value_report(p, &vc)
+    return e
+}
+
+// `__<kind>#<line>_<col>`: a name no source program can spell.
+fn hidden_name(p: *mut Parser, kind: u8, at: u64) -> u32 {
+    rt.buf_clear(&(*p).scratch)
+    rt.buf_push(&(*p).scratch, '_')
+    rt.buf_push(&(*p).scratch, '_')
+    rt.buf_push(&(*p).scratch, kind)
+    rt.buf_push(&(*p).scratch, '#')
+    rt.buf_push_dec_u64(&(*p).scratch, ast.pos_line(at) as u64)
+    rt.buf_push(&(*p).scratch, '_')
+    rt.buf_push_dec_u64(&(*p).scratch, ast.pos_col(at) as u64)
+    return intern.intern_number(lexer.lex_names(lx(p)), rt.buf_ptr(&(*p).scratch),
+        rt.buf_len(&(*p).scratch)) as u32
+}
+
 // `Type{ field: value, ... }` -- the '{' has not been consumed yet.
 fn struct_literal(p: *mut Parser, name0: u32) -> u32 {
     // HOOK alias: `P { .. }` with `type P = Point` builds a `Point`
@@ -2845,8 +2944,13 @@ fn struct_literal(p: *mut Parser, name0: u32) -> u32 {
     next_bump(p)
     var tmp: Vec[u32] = vec_new[u32]()
     var fps: Vec[u64] = vec_new[u64]()
+    var base: u32 = ast.NOTHING
     while true {
         if actual(p, A_RBRACE) || at_end(p) {
+            break
+        }
+        if eat(p, A_DOTDOT) {
+            base = inner_expr(p)
             break
         }
         let before: usize = (*p).pos
@@ -2855,13 +2959,13 @@ fn struct_literal(p: *mut Parser, name0: u32) -> u32 {
             break
         }
         let fname: u32 = tok_nr(p, 0)
-        vec_push[u64](&fps, at_pos(p, 0))
+        let fpos: u64 = at_pos(p, 0)
+        vec_push[u64](&fps, fpos)
         next_bump(p)
-        var cx35: [u8; 42] = "after the field name in the struct literal"
-        if !expect_in(p, A_COLON, (&cx35[0]) as u64, 42) {
+        let value: u32 = field_value(p, fname, fpos)
+        if value == ast.NOTHING {
             break
         }
-        let value: u32 = inner_expr(p)
         vec_push[u32](&tmp, fname)
         vec_push[u32](&tmp, value)
         if !eat(p, A_COMMA) {
@@ -2873,6 +2977,12 @@ fn struct_literal(p: *mut Parser, name0: u32) -> u32 {
     }
     var cx36: [u8; 32] = "at the end of the struct literal"
     expect_in(p, A_RBRACE, (&cx36[0]) as u64, 32)
+    if base != ast.NOTHING {
+        let updated: u32 = struct_update(p, name, base, &tmp, &fps)
+        vec_free[u32](&tmp)
+        vec_free[u64](&fps)
+        return updated
+    }
     let len: u32 = vec_len[u32](&tmp) as u32 / 2
     let off: u32 = list_store(p, &tmp)
     vec_free[u32](&tmp)

@@ -403,6 +403,25 @@ struct P { var x: i32; y: i32 }
 fn main() {}
 ```
 
+A field may be written without a value (`Point { x, y }` means `x: x, y: y`), and `..base` fills
+the remaining fields from another value of the same struct. A struct that holds a `Vec` is moved
+by `..base`; a plain one is copied.
+
+```firn
+struct Point { x: i32, y: i32 }
+
+fn main() {
+    let x = 3
+    let a = Point { x, y: 4 }
+    let b = Point { y: 10, ..a }
+    println(f"{a.x} {a.y} {b.x} {b.y}")
+}
+```
+
+```output
+3 4 3 10
+```
+
 ### 6.2 Enums and match
 
 ```firn
@@ -1409,15 +1428,6 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 // error: generic function 'opt_none' needs type arguments
 fn main() {
     let o = None
-}
-```
-
-```firn-error
-// error: expected a name for a field in the struct literal, found '..'
-struct P { x: i32, y: i32 }
-fn main() {
-    let a = P { x: 1, y: 2 }
-    let b = P { x: 5, ..a }
 }
 ```
 

@@ -51,7 +51,7 @@ fn block_value(p: &mut Parser, mut body: Block) -> Expr {
     block_call(p, body)
 }
 
-fn block_call(p: &mut Parser, body: Block) -> Expr {
+pub(crate) fn block_call(p: &mut Parser, body: Block) -> Expr {
     let span = body.span;
     let subject = p.mk(span, ExprKind::Int(0));
     let arm = Arm { pat: Pattern::Wild(span), body, span };

@@ -1364,7 +1364,7 @@ impl<'a> Parser<'a> {
                 let sp = self.bump();
                 let (name, sp) = self.qualify(name, sp);
                 if self.at(&TokKind::LBrace) && !self.no_struct_lit {
-                    return self.struct_lit(name, sp);
+                    return crate::struct_lit::parse(self, name, sp);
                 }
                 self.mk(sp, ExprKind::Ident(name))
             }
@@ -1379,42 +1379,6 @@ impl<'a> Parser<'a> {
                 self.broken_expr(sp)
             }
         }
-    }
-
-    /// `T{ field: value, ... }` — '{' is still ahead.
-    pub(crate) fn struct_lit(&mut self, name: String, name_span: Span) -> Expr {
-        // HOOK alias: `P { .. }` with `type P = Point` builds a `Point`
-        let name = crate::alias::hook_struct_name(self, name, name_span);
-        self.bump(); // '{'
-        let mut fields = Vec::new();
-        loop {
-            if self.at(&TokKind::RBrace) || self.at_eof() {
-                break;
-            }
-            let before = self.pos;
-            let (fname, fspan) = match self.ident("for a field in the struct literal") {
-                Some(x) => x,
-                None => break,
-            };
-            if !self.expect(TokKind::Colon, "after the field name in the struct literal") {
-                break;
-            }
-            let val = self.nested_expr();
-            fields.push((fname, val, fspan));
-            if self.recovering {
-                break;
-            }
-            if !self.eat(&TokKind::Comma) {
-                break;
-            }
-            if self.pos == before {
-                self.bump();
-            }
-        }
-        let end = self.span();
-        self.close(TokKind::RBrace, "at the end of the struct literal");
-        let sp = Parser::join(name_span, end);
-        self.mk(sp, ExprKind::StructLit(name, fields, name_span))
     }
 
     // ------------------------------------------------------------- Statements

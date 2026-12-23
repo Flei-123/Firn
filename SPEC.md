@@ -1319,7 +1319,8 @@ primary     = int_lit | bool_lit | qualified | "(" expr ")" | struct_lit
 closure     = [ "gc" ] "fn" "(" [ params ] ")" [ "->" type ] block
             | [ "gc" ] "|" [ lparams ] "|" [ "->" type ] ( expr | block ) ;   (* c1: no `gc` needed to capture *)
 qualified   = ident [ "." ident ]                  (* modul.name, round 2 *) ;
-struct_lit  = ident "{" { ident ":" expr "," } "}" ;
+struct_lit  = ident "{" { field_init "," } [ ".." expr ] "}" ;
+field_init  = ident [ ":" expr ] ;            (* `x` alone means `x: x` *)
 array_lit   = "[" [ expr { "," expr } ] "]"
             | "[" expr ";" expr "]" ;              (* repetition, round 2 *)
 ```
@@ -2016,6 +2017,8 @@ above is the following:
 
 T0. **`if` is an expression** (round IFEXPR, extended in k26): `if c { a } else { b }` and `else if` chains stand wherever an expression stands (`let`, assignment, `return`, argument, operand of `+`; not inside an `f"{..}"` hole, whose expression may not contain braces: bind the `if` to a `let` first). `else` is mandatory, each branch is one expression or a block `{ statements; value }` (T1), both branches have the same type; scalars, `str`, structs and tuples are allowed, an f-string branch becomes a `str`. An `if` at the start of a statement is always the statement. There is no `c ? a : b`: `?` is the `Option` propagation postfix and `cond ? a : b` is rejected with a hint to the `if` expression.
 T0b. **There is no `null`.** A `str` is never missing, `Option[T]` (std.option, implicitly imported) models absence; `string.IsNullOrEmpty(s)` / `string.IsNullOrWhiteSpace(s)` are C# spellings of `s.is_empty()` / `s.is_blank()`.
+
+T0a. **Struct literal shorthand and update** (r679): `P { x, y }` means `P { x: x, y: y }` and mixes with explicit fields. `P { x: 1, ..base }` is `{ var t: P = base; t.x = 1; t }`: `base` must be a `P`, it is evaluated first and `..base` stands last. A plain `P` is copied and `base` stays usable; a move-only `P` (holding a `Vec`, `rt.Buf`, ...) is moved, so `base` cannot be used afterwards. A replaced field follows the rules of `t.x = v` (a replaced `Vec` is not freed for you).
 
 T0c. **`a ?? b` (null-coalescing for `Option[T]`)**: `a` is an `Option[T]`, `b` a `T`; the result is `a.val` when `a.has`, else `b`. `b` is evaluated only when `a` is empty. Right associative, binds weaker than `||` (`a ?? b ?? c` is `a ?? (b ?? c)`; the last operand has type `T`). It is sugar for `if a.has { a.val } else { b }`: a plain variable or field path is used twice, any other left operand (a call) is evaluated once into a hidden `let` in front of the statement (the same hoisting as the postfix `?`), so such an operand is rejected where a statement prefix is not allowed (right side of `&&` / `||`, `while` condition, lambda, `'??' is not allowed here`). The branch rule of the `if` expression applies: `b` must have type `T` (an `Option[T]` on the right is not yet accepted; use `opt_or`). `?.` (optional chain) and `??=` are not implemented yet; the postfix `?` (Option propagation) is unchanged and `x?.f` still means `(x?).f`.
 T1. ~~**`match` is a statement, not an expression.**~~ **`match` is an expression too, and a block

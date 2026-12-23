@@ -520,7 +520,7 @@ pub(crate) fn hook_primary(p: &mut Parser) -> Option<Expr> {
             let span = Parser::join(sp, ksp);
             let saved = p.no_struct_lit;
             p.no_struct_lit = false;
-            let lit = p.struct_lit(format!("{}{}", P_NEW, class), span);
+            let lit = crate::struct_lit::parse(p, format!("{}{}", P_NEW, class), span);
             p.no_struct_lit = saved;
             // Wrapped as a CALL: only that way does the `#[no_gc]` check
             // (nogc.rs, rule 1) see the allocation — it checks call names.

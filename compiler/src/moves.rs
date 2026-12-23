@@ -599,7 +599,10 @@ impl<'a> Walk<'a> {
                     Some(Type::Struct(i)) => crate::sema_match::enum_by_struct(*i),
                     _ => None,
                 };
-                self.cond_depth += 1;
+                // A value block is a one-arm registry entry that always runs, so it
+                // may move what was declared outside it.
+                let branches = u32::from(info.kind != crate::sema_match::MatchKind::Block);
+                self.cond_depth += branches;
                 for arm in &info.arms {
                     if let Some(def) = &def {
                         self.check_payload_binds(def, &arm.pat);
@@ -617,7 +620,7 @@ impl<'a> Walk<'a> {
                     }
                     self.vars.drain(mark..);
                 }
-                self.cond_depth -= 1;
+                self.cond_depth -= branches;
             }
             ExprKind::Call(name, args, _) if name == crate::foreach::LEN => {
                 // `for x in array`: the length is only looked at.
