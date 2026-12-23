@@ -405,9 +405,9 @@ Related: `app.actions`, `app.menu_manifest`, `app.set_proxy_call`, `app.set_lock
 
 ## Tooltips, dialogs, flyouts
 
-<img src="../../tools/fui/golden/wave13-flyout-light.png" width="480" alt="Tooltips, dialogs, flyouts">
+<img src="../../tools/fui/golden/flyout-light.png" width="480" alt="Tooltips, dialogs, flyouts">
 
-<img src="../../tools/fui/golden/wave13-tip-light.png" width="480" alt="Tooltips, dialogs, flyouts">
+<img src="../../tools/fui/golden/teachingtip-light.png" width="480" alt="Tooltips, dialogs, flyouts">
 
 ### `appctl.tooltip`
 
@@ -523,7 +523,7 @@ Related: `appctl.toolbar_item`, `appctl.toolbar_end`, `appctl.toolbar_width`, `a
 
 ## Rating, segments, chips, placeholders, charts, pager
 
-<img src="../../tools/fui/golden/wave5-light.png" width="480" alt="Rating, segments, chips, placeholders, charts, pager">
+<img src="../../tools/fui/golden/display-light.png" width="480" alt="Rating, segments, chips, placeholders, charts, pager">
 
 ### `appctl.rating`
 
@@ -590,14 +590,14 @@ Related: `appctl.pager_page`, `appctl.pager_show`
 
 ## Property grid and bottom sheet
 
-<img src="../../tools/fui/golden/wave6-light.png" width="480" alt="Property grid and bottom sheet">
+<img src="../../tools/fui/golden/sheetgrid-light.png" width="480" alt="Property grid and bottom sheet">
 
 ### `appctl.propgrid`
 
-A name/value grid with inline editing (rows: fui.wave6 PgRow).
+A name/value grid with inline editing (rows: fui.controls.ctl_propgrid PgRow).
 
 ```firn
-appctl.propgrid(a, "Properties", 300, 200, 0 as *mut wave6.PgRow, 0, changed, changed)
+appctl.propgrid(a, "Properties", 300, 200, 0 as *mut ctl_propgrid.PgRow, 0, changed, changed)
 ```
 
 Related: `appctl.propgrid_event`, `appctl.propgrid_row`, `appctl.propgrid_selected`, `appctl.propgrid_select`, `appctl.propgrid_top`, `appctl.propgrid_set_top`, `appctl.propgrid_label_pm`, `appctl.propgrid_inline`, `appctl.propgrid_cell`, `appctl.propgrid_row_rect`, `appctl.propgrid_editing`, `appctl.propgrid_edit_text`, `appctl.propgrid_commit`, `appctl.propgrid_cancel`, `appctl.propgrid_refresh`
@@ -615,7 +615,7 @@ Related: `appctl.sheet_snaps`, `appctl.sheet_dismiss`, `appctl.sheet_on_pointer`
 
 ## Range slider
 
-<img src="../../tools/fui/golden/wave7-light.png" width="480" alt="Range slider">
+<img src="../../tools/fui/golden/rangeslider-light.png" width="480" alt="Range slider">
 
 ### `appctl.range_slider`
 
@@ -630,7 +630,7 @@ Related: `appctl.range_lo`, `appctl.range_hi`, `appctl.set_range_values`, `appct
 
 ## Spinner, breadcrumb, info bar, stepper
 
-<img src="../../tools/fui/golden/wave8-light.png" width="480" alt="Spinner, breadcrumb, info bar, stepper">
+<img src="../../tools/fui/golden/status-light.png" width="480" alt="Spinner, breadcrumb, info bar, stepper">
 
 ### `appctl.spinner`
 
@@ -677,7 +677,7 @@ Related: `appctl.stepper_add`, `appctl.stepper_current`, `appctl.stepper_set`
 
 ## Date, navigation, tree
 
-<img src="../../tools/fui/golden/wave12-light.png" width="480" alt="Date, navigation, tree">
+<img src="../../tools/fui/golden/navdate-light.png" width="480" alt="Date, navigation, tree">
 
 ### `appctl.datepicker`
 

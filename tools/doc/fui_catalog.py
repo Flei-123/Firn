@@ -26,7 +26,7 @@ import fui.render
 import fui.uiimage
 import fui.uisvg
 import fui.vlist
-import fui.wave6
+import fui.controls.ctl_propgrid
 
 fn clicked(a: *mut app.App) {}
 fn changed(a: *mut app.App, id: usize) {}

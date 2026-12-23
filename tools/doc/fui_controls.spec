@@ -85,8 +85,8 @@ app.action_add | A named action that menus, shortcuts and assistants can call. |
 + app.actions app.menu_manifest app.set_proxy_call app.set_locked
 
 == Tooltips, dialogs, flyouts
-@ tools/fui/golden/wave13-flyout-light.png
-@ tools/fui/golden/wave13-tip-light.png
+@ tools/fui/golden/flyout-light.png
+@ tools/fui/golden/teachingtip-light.png
 appctl.tooltip | Help text that appears after a short hover. | appctl.tooltip(a, app.root(a), "Output volume")
 + appctl.tooltip_shown
 appctl.message | A modal message with an OK button. | appctl.message(a, "Saved", "The file was saved.", answered)
@@ -120,7 +120,7 @@ appctl.toolbar | Buttons that fold into a "more" menu when narrow. | let bar: us
 + appctl.toolbar_open appctl.toolbar_set_open appctl.toolbar_more
 
 == Rating, segments, chips, placeholders, charts, pager
-@ tools/fui/golden/wave5-light.png
+@ tools/fui/golden/display-light.png
 appctl.rating | Stars, optionally half stars. | appctl.rating(a, "Score", 5, true, 6, changed)
 + appctl.rating_value appctl.set_rating_value
 appctl.segmented | A row of exclusive segments. | let sg: usize = appctl.segmented(a, "Range", 240, changed); appctl.segment_add(a, sg, "Day")
@@ -135,8 +135,8 @@ appctl.pager | Swipeable pages that you paint. | appctl.pager(a, "Photos", 3, 30
 + appctl.pager_page appctl.pager_show
 
 == Property grid and bottom sheet
-@ tools/fui/golden/wave6-light.png
-appctl.propgrid | A name/value grid with inline editing (rows: fui.wave6 PgRow). | appctl.propgrid(a, "Properties", 300, 200, 0 as *mut wave6.PgRow, 0, changed, changed)
+@ tools/fui/golden/sheetgrid-light.png
+appctl.propgrid | A name/value grid with inline editing (rows: fui.controls.ctl_propgrid PgRow). | appctl.propgrid(a, "Properties", 300, 200, 0 as *mut ctl_propgrid.PgRow, 0, changed, changed)
 + appctl.propgrid_event appctl.propgrid_row appctl.propgrid_selected appctl.propgrid_select appctl.propgrid_top
 + appctl.propgrid_set_top appctl.propgrid_label_pm appctl.propgrid_inline appctl.propgrid_cell appctl.propgrid_row_rect
 + appctl.propgrid_editing appctl.propgrid_edit_text appctl.propgrid_commit appctl.propgrid_cancel appctl.propgrid_refresh
@@ -146,12 +146,12 @@ appctl.sheet_setup | A bottom sheet; show it with sheet_show. | appctl.sheet_set
 + appctl.sheet_item appctl.sheet_item_rect
 
 == Range slider
-@ tools/fui/golden/wave7-light.png
+@ tools/fui/golden/rangeslider-light.png
 appctl.range_slider | Two thumbs that select a range. | appctl.range_slider(a, "Price", 300, 0, 100, 1, 20, 80, changed)
 + appctl.range_lo appctl.range_hi appctl.set_range_values appctl.range_focus_thumb
 
 == Spinner, breadcrumb, info bar, stepper
-@ tools/fui/golden/wave8-light.png
+@ tools/fui/golden/status-light.png
 appctl.spinner | A busy indicator. | appctl.spinner(a, "Loading", 32)
 + appctl.spinner_on appctl.spinner_is_on
 appctl.breadcrumb | A path of clickable steps. | let bc: usize = appctl.breadcrumb(a, "Path", 300, changed); appctl.breadcrumb_add(a, bc, "Home")
@@ -162,7 +162,7 @@ appctl.stepper | Numbered steps of a wizard. | let st: usize = appctl.stepper(a,
 + appctl.stepper_add appctl.stepper_current appctl.stepper_set
 
 == Date, navigation, tree
-@ tools/fui/golden/wave12-light.png
+@ tools/fui/golden/navdate-light.png
 appctl.datepicker | A calendar for one day or a range. | appctl.datepicker(a, "Date", 2026, 11, 1, false, changed)
 + appctl.datepicker_start appctl.datepicker_end appctl.datepicker_month appctl.datepicker_cursor appctl.datepicker_complete
 + appctl.datepicker_set appctl.datepicker_event appctl.datepicker_day_rect appctl.datepicker_arrow_rect appctl.datepicker_limits

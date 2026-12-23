@@ -694,7 +694,7 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn rating(a: *mut app.App, name: str, max: usize, half: bool, init: usize, on_change: fn(*mut app.App, usize)) -> usize`
 
----- appctl_w5: wave 5 controls: rating, segmented, chips, skeleton, chart, pager
+---- appctl_display: rating, segmented, chips, skeleton, chart, pager
 
 ### `fn rating_value(a: *mut app.App, id: usize) -> usize`
 
@@ -736,7 +736,7 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `const PGE_COMMIT: u32`
 
----- appctl_w6: wave 6 state: kinds, W6 record, sheet/property-grid lookup
+---- appctl_panel_state: panel state: kinds, W6 record, sheet/property-grid lookup
 
 ### `fn sheet_setup(a: *mut app.App, name: str, modal: bool, body: fn(*mut app.App, *mut render.Ctx, f64, f64, f64, f64), on_change: fn(*mut app.App, usize)) -> bool`
 
@@ -770,7 +770,7 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn sheet_item_rect(a: *mut app.App, k: usize, x: usize, y: usize, w: usize, h: usize)`
 
-### `fn propgrid(a: *mut app.App, name: str, wpt: usize, hpt: usize, rows: *mut wave6.PgRow, n: usize, on_change: fn(*mut app.App, usize), on_edit: fn(*mut app.App, usize)) -> usize`
+### `fn propgrid(a: *mut app.App, name: str, wpt: usize, hpt: usize, rows: *mut ctl_propgrid.PgRow, n: usize, on_change: fn(*mut app.App, usize), on_edit: fn(*mut app.App, usize)) -> usize`
 
 ---- appctl_propgrid: property grid
 
@@ -806,7 +806,7 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `const TL_APP: usize`
 
----- appctl_w7: wave 7 controls: range slider and timelines
+---- appctl_range_timeline: range slider and timelines
 
 ### `fn range_slider(a: *mut app.App, name: str, wpt: usize, min: i64, max: i64, step: i64, lo: i64, hi: i64, on_change: fn(*mut app.App, usize)) -> usize`
 
@@ -838,7 +838,7 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `const BREADCRUMB_OVERFLOW: usize`
 
----- appctl_w8: wave 8 controls: spinner, time picker, breadcrumb, info bar, stepper
+---- appctl_status: spinner, time picker, breadcrumb, info bar, stepper
 
 ### `fn spinner(a: *mut app.App, name: str, size_pt: usize) -> usize`
 
@@ -1076,7 +1076,7 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn datepicker(a: *mut app.App, name: str, y: i64, m: i64, d: i64, range: bool, on_change: fn(*mut app.App, usize)) -> usize`
 
----- appctl_w12_api: wave 12 controls: date picker, navigation view, tree API
+---- appctl_navdate_api: date picker, navigation view, tree API
 
 ### `fn datepicker_start(a: *mut app.App, id: usize) -> i64`
 
