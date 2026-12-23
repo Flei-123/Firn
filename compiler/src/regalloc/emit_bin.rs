@@ -63,7 +63,8 @@ pub(super) fn lea_possible(ra: &Ra, op: BinOp, ty: FTy, a: Val, b: Val, d: Val) 
                 || (is_reg(a) && ra.a.imm(b).is_some())
                 || (ra.a.imm(a).is_some() && is_reg(b))
         }
-        BinOp::Sub => is_reg(a) && matches!(ra.a.imm(b), Some(k) if k != i64::MIN),
+        // The displacement is `-k`, and that has to fit like `k` itself.
+        BinOp::Sub => is_reg(a) && matches!(ra.a.imm(b), Some(k) if k != i32::MIN as i64 && !(ty.bits() <= 32 && k == 1 << 31)),
         _ => false,
     }
 }

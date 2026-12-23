@@ -69,6 +69,8 @@ struct Touch {
     writes: u16,
     unknown: bool,
     implicit: bool,
+    /// Registers the instruction takes only under this name: the distance of a shift is `cl`.
+    fixed: u16,
 }
 
 fn touch(t: &str) -> Touch {
@@ -138,6 +140,9 @@ fn touch(t: &str) -> Touch {
     }
     if READ_ONLY.contains(&m) || RMW.contains(&m) || (m.starts_with("set") && m.len() <= 6) {
         x.reads = regs_in(rest);
+        if ops.get(1) == Some(&"cl") {
+            x.fixed = 1 << 1;
+        }
         return x;
     }
     if (first.starts_with("xmm") || first.starts_with("ymm")) && !m.starts_with("pcmp") && m != "maskmovdqu" {
@@ -328,7 +333,7 @@ fn try_candidate(g: &Graph, j: usize, r: usize) -> Option<(Vec<usize>, Vec<usize
                 return None;
             }
             if t.reads & bit != 0 {
-                if t.implicit || !matches!(g.nodes[i].kind, Kind::Instr) {
+                if t.implicit || t.fixed & bit != 0 || !matches!(g.nodes[i].kind, Kind::Instr) {
                     return None;
                 }
                 if !uses.contains(&i) {
@@ -511,4 +516,17 @@ pub fn strip_marks(asm: &str) -> String {
         res.pop();
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shift_distance_stays_in_cl() {
+        let asm = "f:\n    mov rax, rdi\n    mov rcx, rax\n    sar rsi, cl\n    mov rax, rsi\n    ret\n";
+        assert!(!run(asm).contains(", al"), "{}", run(asm));
+        let free = asm.replace("sar rsi, cl", "sub rsi, rcx");
+        assert!(run(&free).contains("sub rsi, rax"), "{}", run(&free));
+    }
 }
