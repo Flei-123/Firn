@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 # Random programs at four build levels: `dev` runs no optimizer pass and says what is right.
 # usage: tools/optfuzz/run.sh [count] [first seed]     FIRNC=<compiler>  FIRNLIB=<lib>
+#        TARGET=aarch64-linux builds for that machine and runs the programs under its emulator
 set -u
 cd "$(dirname "$0")/../.."
 COUNT=${1:-200} FIRST=${2:-1}
 FIRNC=${FIRNC:-compiler/target/release/firnc}
+TARGET=${TARGET:-x86_64-linux}
+emulator=""
+[ "$TARGET" = x86_64-linux ] || emulator=qemu-${TARGET%-linux}
 export FIRNLIB=${FIRNLIB:-$PWD/lib}
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 
 outcome() { # <level> : what the program printed, its panic message and its exit code
-    timeout 60 "$FIRNC" --opt-level="$1" "$D/p.fi" -o "$D/x" > "$D/build" 2>&1 || { echo "no build: $(head -3 "$D/build")"; return; }
-    timeout 20 "$D/x" 2>&1; echo "exit $?"
+    timeout 60 "$FIRNC" --target="$TARGET" --opt-level="$1" "$D/p.fi" -o "$D/x" > "$D/build" 2>&1 || { echo "no build: $(head -3 "$D/build")"; return; }
+    timeout 20 $emulator "$D/x" 2>&1; echo "exit $?"
 }
 
 bad=0 panics=0
