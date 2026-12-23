@@ -336,6 +336,15 @@ fn header_signature(m: &Method) -> String {
     }
 }
 
+/// `Vec__str`, `Vec__Vec__str`: the text before some `__` is a generic struct.
+/// Asked by name because instances that only arise during expansion are not
+/// in the instantiation registry.
+fn is_generic_instance(ty_name: &str) -> bool {
+    ty_name
+        .match_indices("__")
+        .any(|(at, _)| crate::sema_generic::is_generic_struct(&ty_name[..at]))
+}
+
 /// Does the type `ty_name` implement the interface `iface`?
 ///
 /// NAMES are compared, not types — the type checker does not exist yet at
@@ -353,9 +362,10 @@ fn impl_da(iface: &str, ty_name: &str) -> bool {
                 return true;
             }
             // The suffix rule holds for named types from a module ONLY.
-            // For a base type it would be wrong: `Vec__i32` ends in
-            // `__i32`, but is the struct `Vec[i32]` and not `i32`.
+            // A generic instance looks the same but is none: `Vec__str` is
+            // `Vec[str]` and not `str`, `Vec__Point` not `Point`.
             base_ty_of_name(&u.ty).is_none()
+                && !is_generic_instance(ty_name)
                 && ty_name.ends_with(&format!("__{}", u.ty))
         })
     })
