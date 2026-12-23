@@ -76,6 +76,7 @@
 use crate::codegen_x86::{block_label, label, Emitter};
 use crate::fir::{BinOp, Block, CmpOp, FTy, Func, Inst, Module, Op, Term, UnOp, Val};
 use crate::a64fold::{Fused, Folds, Operand, Shape};
+use crate::a64layout::{Layout, Targets};
 use crate::regalloc_a64::{self, RaA64};
 use crate::syscalls;
 use crate::fx::HashMap;
@@ -1270,12 +1271,13 @@ fn emit_func(e: &mut Emitter, f: &Func) -> Result<(), String> {
     let fusable = fusable_compares(f);
     let threaded = crate::a64layout::thread_jumps(f, &fr.folds, &fr.ra);
     let f = threaded.as_ref().map_or(f, |t| &t.func);
-    let order = crate::a64layout::order(f, threaded.as_ref());
+    let layout = crate::a64layout::Layout::new(f, threaded.as_ref());
+    let order = &layout.order;
     for (k, &bi) in order.iter().enumerate() {
         let b = &f.blocks[bi];
         e.raw(&format!("{}:", block_label(&f.name, b.id)));
         let next = order.get(k + 1).map(|&n| f.blocks[n].id);
-        emit_block(e, f, &fr, b, next, fusable[b.id as usize], &mut site)?;
+        emit_block(e, f, &fr, b, next, &fusable, &layout, &mut site)?;
     }
     Ok(())
 }
@@ -1423,15 +1425,14 @@ fn register_test(f: &Func, fr: &Frame, op: CmpOp, ty: FTy, a: Val, b: Val, at: (
 }
 
 /// A conditional branch with the two targets of a `brcond`; the target that is the next block in the output is not
-/// branched to.
-fn cond_branch(e: &mut Emitter, f: &Func, test: BranchTest, then_bb: u32, else_bb: u32, next: Option<u32>) {
-    if Some(then_bb) == next {
-        test.inverted().emit(e, &block_label(&f.name, else_bb));
-        return;
-    }
-    test.emit(e, &block_label(&f.name, then_bb));
-    if Some(else_bb) != next {
-        e.line(&format!("b {}", block_label(&f.name, else_bb)));
+/// branched to. If neither is, the more frequent one gets away with one jump.
+fn cond_branch(e: &mut Emitter, f: &Func, test: BranchTest, to: Targets, next: Option<u32>) {
+    let invert = Some(to.then_bb) == next || (Some(to.else_bb) != next && !to.then_is_hot);
+    let (test, taken, other) =
+        if invert { (test.inverted(), to.else_bb, to.then_bb) } else { (test, to.then_bb, to.else_bb) };
+    test.emit(e, &block_label(&f.name, taken));
+    if Some(other) != next {
+        e.line(&format!("b {}", block_label(&f.name, other)));
     }
 }
 
@@ -1535,10 +1536,12 @@ fn emit_block(
     fr: &Frame,
     b: &Block,
     next: Option<u32>,
-    fused: bool,
+    fusable: &[bool],
+    layout: &Layout,
     site: &mut crate::panic_rt::SiteCounter,
 ) -> Result<(), String> {
     let bi = b.id as usize;
+    let fused = fusable[bi];
     let mut test: Option<BranchTest> = None;
     let fused_at = if fused { fusable_cmp_index(b) } else { None };
     let mut deferred: Vec<&'static str> = Vec::new();
@@ -1573,14 +1576,19 @@ fn emit_block(
     }
     match &b.term {
         Term::Br(t) => {
-            if Some(*t) != next {
-                e.line(&format!("b {}", block_label(&f.name, *t)))
+            if Some(*t) == next {
+                return Ok(());
             }
+            // Every value has one place all its life, so the code of a block is right wherever it stands.
+            if layout.repeats_header(bi, *t as usize) {
+                return emit_block(e, f, fr, &f.blocks[*t as usize], next, fusable, layout, site);
+            }
+            e.line(&format!("b {}", block_label(&f.name, *t)))
         }
         Term::Switch { .. } => emit_switch(e, f, fr, &b.term)?,
         Term::BrCond { cond, then_bb, else_bb } => {
             if let Some(test) = test {
-                cond_branch(e, f, test, *then_bb, *else_bb, next);
+                cond_branch(e, f, test, layout.hot_first(*then_bb, *else_bb), next);
                 return Ok(());
             }
             // SPEC §9.2 — the same rule as on x86: inside `#[constant_time]`
@@ -1600,7 +1608,8 @@ fn emit_block(
                 ));
             }
             let rc = src_ext(e, fr, *cond, FTy::Bool, 32, A);
-            cond_branch(e, f, BranchTest::Zero { reg: w(rc), when_zero: false }, *then_bb, *else_bb, next);
+            let test = BranchTest::Zero { reg: w(rc), when_zero: false };
+            cond_branch(e, f, test, layout.hot_first(*then_bb, *else_bb), next);
         }
         Term::Ret(v) => {
             if let Some(v) = v {
@@ -2019,17 +2028,11 @@ fn emit_inst(
         }
         Op::VtabAddr { table } => {
             let d = i.dst.ok_or("internal error: vtab without target")?;
-            let l = crate::iface::table_label(table);
-            e.line(&format!("adrp {}, {}", A, l));
-            e.line(&format!("add {}, {}, :lo12:{}", A, A, l));
-            store_dst(e, fr, d, A);
+            emit_symbol_address(e, fr, d, &crate::iface::table_label(table));
         }
         Op::FnRef { name } => {
             let d = i.dst.ok_or("internal error: fnref without target")?;
-            let l = crate::fnval::record_label(name);
-            e.line(&format!("adrp {}, {}", A, l));
-            e.line(&format!("add {}, {}, :lo12:{}", A, A, l));
-            store_dst(e, fr, d, A);
+            emit_symbol_address(e, fr, d, &crate::fnval::record_label(name));
         }
         // ROUND 89 (statics.rs): aarch64 has no rip-relative addressing
         // mode — the address of a global is built out of a PAGE
@@ -2038,10 +2041,7 @@ fn emit_inst(
         // linker fills both relocations.
         Op::GlobalAddr { name } => {
             let d = i.dst.ok_or("internal error: globaladdr without target")?;
-            let l = crate::statics::label_of(name);
-            e.line(&format!("adrp {}, {}", A, l));
-            e.line(&format!("add {}, {}, :lo12:{}", A, A, l));
-            store_dst(e, fr, d, A);
+            emit_symbol_address(e, fr, d, &crate::statics::label_of(name));
         }
         Op::Syscall { args } => emit_syscall(e, fr, i, args)?,
         Op::Select { cond, a, b } => {
@@ -2730,6 +2730,13 @@ fn emit_fused(e: &mut Emitter, fr: &Frame, op: BinOp, bits: u32, fused: &Fused, 
             e.line(&format!("{} {}, {}, {}, {}", m, target, ra, rb, ro));
         }
     }
+    commit(e, fr, d, rd);
+}
+
+fn emit_symbol_address(e: &mut Emitter, fr: &Frame, d: Val, symbol: &str) {
+    let rd = dreg(fr, d, A);
+    e.line(&format!("adrp {}, {}", rd, symbol));
+    e.line(&format!("add {}, {}, :lo12:{}", rd, rd, symbol));
     commit(e, fr, d, rd);
 }
 

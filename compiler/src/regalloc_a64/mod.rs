@@ -120,7 +120,7 @@ pub(crate) fn allocate(f: &Func, folds: &Folds) -> RaA64 {
     let live = live::Live::analyse(f, folds);
     let depth = crate::regalloc::loop_depth(f);
     let ranges = ranges::build(f, &live, &depth, folds);
-    let classes = classes::build(f, folds, ranges, &depth, |v| bank_of(f, &ra, v));
+    let classes = classes::build(f, folds, &live, ranges, &depth, |v| bank_of(f, &ra, v));
     let collector = collector_possible();
     let barriers = Barriers::find(f, &live, collector);
 

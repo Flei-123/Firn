@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Copy coalescing: values joined by a copy whose live ranges do not overlap share one register, and the copy
-//! disappears. The values themselves stay as they are, so analyses that ask for the one definition of a value
-//! are not affected.
+//! Copy coalescing: values joined by a copy share one register, and the copy disappears, unless one of them is written
+//! while the other is still needed. Two ranges may overlap as long as both hold the copied value. The values
+//! themselves stay as they are, so analyses that ask for the one definition of a value are not affected.
 
-use super::ranges::{block_weight, normalize, overlap, Ranges, Seg};
+use super::live::Live;
+use super::ranges::{block_weight, normalize, touches, writes_at, Ranges, Seg, ENTRY};
 use crate::a64fold::Folds;
 use crate::fir::{FTy, Func, Val};
 use crate::fx::HashMap;
@@ -22,6 +23,13 @@ pub(super) struct Class {
     pub segs: Vec<Seg>,
     pub weight: u64,
     pub pointer: bool,
+    writes: Vec<Write>,
+}
+
+/// A position that writes a member, and the value it copies if it is a move.
+struct Write {
+    at: u32,
+    moved: Option<Val>,
 }
 
 impl Class {
@@ -32,11 +40,25 @@ impl Class {
             segs: std::mem::take(&mut r.segs[v as usize]),
             weight: r.weight[v as usize],
             pointer: f.val_ty(v) == FTy::Ptr,
+            writes: if (v as usize) < f.params.len() { vec![Write { at: ENTRY, moved: None }] } else { Vec::new() },
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(v: Val, segs: &[Seg], weight: u64) -> Class {
+        Class { members: vec![v], bank: Bank::Int, segs: segs.to_vec(), weight, pointer: false, writes: Vec::new() }
+    }
+
+    /// Some write of `self` destroys what `other` still needs.
+    fn destroys(&self, other: &Class) -> bool {
+        self.writes.iter().any(|w| {
+            touches(&other.segs, w.at, w.at) && !w.moved.map_or(false, |v| other.members.contains(&v))
+        })
     }
 
     fn absorb(&mut self, other: Class) {
         self.members.extend(other.members);
+        self.writes.extend(other.writes);
         self.segs.extend(other.segs);
         normalize(&mut self.segs);
         self.weight = self.weight.saturating_add(other.weight);
@@ -66,6 +88,7 @@ struct CopyPair {
 pub(super) fn build(
     f: &Func,
     folds: &Folds,
+    live: &Live,
     mut ranges: Ranges,
     depth: &[u32],
     bank_of: impl Fn(Val) -> Option<Bank>,
@@ -81,6 +104,7 @@ pub(super) fn build(
             slots.push(Some(Class::single(f, v, bank, &mut ranges)));
         }
     }
+    note_writes(f, folds, live, &at, &mut slots);
     let mut left = Vec::new();
     for c in copies(f, folds, depth) {
         let (Some(&a), Some(&b)) = (at.get(&c.dst), at.get(&c.src)) else { continue };
@@ -89,6 +113,16 @@ pub(super) fn build(
         }
     }
     compact(slots, left)
+}
+
+fn note_writes(f: &Func, folds: &Folds, live: &Live, at: &HashMap<Val, usize>, slots: &mut [Option<Class>]) {
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, i) in b.insts.iter().enumerate().filter(|(_, i)| !folds.is_folded(i.dst)) {
+            if let Some(class) = i.dst.and_then(|d| at.get(&d)).and_then(|&k| slots[k].as_mut()) {
+                class.writes.push(Write { at: writes_at(live.position(bi, ii)), moved: folds.as_move(i) });
+            }
+        }
+    }
 }
 
 fn copies(f: &Func, folds: &Folds, depth: &[u32]) -> Vec<CopyPair> {
@@ -109,7 +143,7 @@ fn join(f: &Func, c: &CopyPair, a: usize, b: usize, slots: &mut [Option<Class>],
         return false;
     }
     let joinable = match (&slots[a], &slots[b]) {
-        (Some(x), Some(y)) => x.bank == y.bank && !overlap(&x.segs, &y.segs),
+        (Some(x), Some(y)) => x.bank == y.bank && !x.destroys(y) && !y.destroys(x),
         _ => false,
     };
     if !joinable {

@@ -121,7 +121,6 @@ fn shares_are_disjoint(classes: &Classes, got: &[Option<usize>]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::classes::Bank;
     use super::*;
     use crate::fx::HashMap;
 
@@ -129,10 +128,6 @@ mod tests {
         Register { name: "x2", callee_saved: false, scanned: false },
         Register { name: "x19", callee_saved: true, scanned: true },
     ];
-
-    fn class(v: u32, segs: &[Seg], weight: u64) -> Class {
-        Class { members: vec![v], bank: Bank::Int, segs: segs.to_vec(), weight, pointer: false }
-    }
 
     fn run(list: Vec<Class>, calls: &[bool]) -> Vec<Option<&'static str>> {
         let demand: Vec<Option<Demand>> =
@@ -143,18 +138,18 @@ mod tests {
 
     #[test]
     fn a_hole_is_reused() {
-        let got = run(vec![class(0, &[(1, 4), (20, 24)], 50), class(1, &[(6, 18)], 40)], &[false, false]);
+        let got = run(vec![Class::for_test(0, &[(1, 4), (20, 24)], 50), Class::for_test(1, &[(6, 18)], 40)], &[false, false]);
         assert_eq!(got, vec![Some("x2"), Some("x2")]);
     }
 
     #[test]
     fn a_value_across_a_call_gets_a_callee_saved_register() {
-        assert_eq!(run(vec![class(0, &[(1, 30)], 50)], &[true]), vec![Some("x19")]);
+        assert_eq!(run(vec![Class::for_test(0, &[(1, 30)], 50)], &[true]), vec![Some("x19")]);
     }
 
     #[test]
     fn the_densest_class_wins_the_last_register() {
-        let got = run(vec![class(0, &[(1, 90)], 9), class(1, &[(5, 9)], 90)], &[true, true]);
+        let got = run(vec![Class::for_test(0, &[(1, 90)], 9), Class::for_test(1, &[(5, 9)], 90)], &[true, true]);
         assert_eq!(got, vec![None, Some("x19")]);
     }
 }
