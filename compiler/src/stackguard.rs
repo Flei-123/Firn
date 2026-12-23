@@ -243,6 +243,7 @@ const WINDOWS_ACCESS_VIOLATION_CODE: i32 = -1073741819;
 const STACK_MESSAGE_LENGTH: usize = 21;
 const NULL_MESSAGE_LENGTH: usize = 31;
 const WINDOWS_HANDLER: &str = "__firn_win_guard";
+const WINDOWS_TLS_CALLBACK: &str = "__firn_win_thread_start";
 
 pub(crate) fn enabled_windows() -> bool {
     crate::target::windows()
@@ -250,21 +251,25 @@ pub(crate) fn enabled_windows() -> bool {
         && !crate::prof::is_kernel()
 }
 
-pub(crate) fn windows_start_asm(add_handler: &str, set_guarantee: &str) -> String {
+pub(crate) fn windows_start_asm(add_handler: &str) -> String {
     format!(
-        "    mov edi, 1\n    lea rsi, [rip + {handler}]\n    call {add}\n    sub rsp, 16\n    mov dword ptr [rsp], {size}\n    mov rdi, rsp\n    call {set}\n    add rsp, 16\n",
+        "    mov edi, 1\n    lea rsi, [rip + {handler}]\n    call {add}\n",
         handler = WINDOWS_HANDLER,
         add = add_handler,
-        set = set_guarantee,
-        size = WINDOWS_STACK_GUARANTEE,
     )
 }
 
-pub(crate) fn windows_thread_asm(set_guarantee: &str) -> String {
+/// The TLS directory of the image. The loader calls the callback at the start
+/// of the process and of EVERY thread, on the new thread itself, so threads
+/// that a foreign library creates get their stack reserve too. The linker
+/// finds the directory by the name `_tls_used`.
+pub(crate) fn windows_tls_asm(set_guarantee: &str) -> String {
     format!(
-        "    mov dword ptr [rsp+160], {size}\n    lea rdi, [rsp+160]\n    call {set}\n",
-        set = set_guarantee,
+        "{callback}:\n    dec edx\n    cmp edx, 1\n    ja .L{callback}_done\n    sub rsp, 56\n    mov dword ptr [rsp + 48], {size}\n    lea rcx, [rsp + 48]\n    call [rip + {set}]\n    add rsp, 56\n.L{callback}_done:\n    ret\n\
+         .data\n    .balign 16\n.globl _tls_used\n_tls_used:\n    .quad 0\n    .quad 0\n    .quad .L{callback}_index\n    .quad .L{callback}_list\n    .quad 0\n.L{callback}_list:\n    .quad {callback}\n    .quad 0\n.L{callback}_index:\n    .quad 0\n.text\n",
+        callback = WINDOWS_TLS_CALLBACK,
         size = WINDOWS_STACK_GUARANTEE,
+        set = set_guarantee,
     )
 }
 

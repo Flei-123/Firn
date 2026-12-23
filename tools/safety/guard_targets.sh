@@ -10,10 +10,12 @@ trap 'rm -rf "$W"' EXIT
 fail=0
 STACK_MESSAGE="firn: stack overflow"
 NULL_MESSAGE="firn: null pointer dereference"
+FOREIGN_THREAD_RESERVE_PAGES=8
 check() {
     local target=$1 prog=$2 level=$3 want=$4 runner=$5 ext=$6
-    local exe="$W/$prog.$level.$ext"
-    if ! "$FIRNC" --target="$target" --opt-level="$level" -o "$exe" "$ROOT/tools/safety/ub/$prog.fi" >/dev/null 2>&1; then
+    local exe="$W/$prog.$level.$ext" src="$ROOT/tools/safety/ub/$prog.fi"
+    [ -f "$src" ] || src="$ROOT/tools/safety/windows/$prog.fi"
+    if ! "$FIRNC" --target="$target" --opt-level="$level" -o "$exe" "$src" >/dev/null 2>&1; then
         echo "FAIL $target $prog $level: compile error"
         fail=1
         return
@@ -31,6 +33,13 @@ check() {
             echo "ok   $target $prog $level exit 101 + message"
         else
             echo "FAIL $target $prog $level: exit $rc, wanted 101 + '$message'"
+            fail=1
+        fi
+    elif [ "$want" != none ]; then
+        if [ "$rc" = "$want" ]; then
+            echo "ok   $target $prog $level exit $rc"
+        else
+            echo "FAIL $target $prog $level: exit $rc, wanted $want"
             fail=1
         fi
     elif [ "$rc" = 101 ] || printf '%s' "$out" | grep -q "firn: "; then
@@ -52,6 +61,10 @@ for target in aarch64-linux x86_64-windows; do
             check "$target" "$prog" "$level" null "$runner" "$ext"
         done
         check "$target" ub28_wild_pointer "$level" none "$runner" "$ext"
+        if [ "$target" = x86_64-windows ]; then
+            check "$target" foreign_thread_overflow "$level" stack "$runner" "$ext"
+            check "$target" foreign_thread_reserve "$level" "$FOREIGN_THREAD_RESERVE_PAGES" "$runner" "$ext"
+        fi
     done
 done
 exit $fail

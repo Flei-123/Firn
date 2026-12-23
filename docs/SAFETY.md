@@ -1,7 +1,7 @@
 # Firn memory safety -- what is guaranteed and what is not
 
 State: 23.12.2026 (`--borrow=strict` (B1-B5) is the default of firnc0 and firnc1; N8 and N9 closed by B5; `--send-check=on` follows helpers and rejects `RefCount` / `WeakRef`); 12.11.2026, `firnc` at main `e7fee583a` + safety3 (G15 and G21 on x86-64 Linux, aarch64 and Windows in every level, release-fast included; N3/N5/N6/N13 narrowed). Every claim below points to a test.
-Green tests: `tests/47xx_safety_*.fi`, `tests/neg/47xx_safety_*.fi` (4730-4747, 4862-4866: r904/r905/r907, null guard 4733/4736-4739, constant zero divisor neg 4740/4741/4744, positive 4745, constant overflow neg 4746). Counts: 28 guarantees (G-rows plus the rules O1, O2 and O3 (B1-B5), all default, section below), 14 non-guarantee rows (N7 and N11 closed by O1, N8 and N9 by B5 except for views returned by a helper; N3, N5, N6, N13 narrowed; N10, N17, N18, N19 narrowed by a default check), 38 green safety tests (+17 opt-in cases), 28 UB probes (+1 with `--moves=vec`).
+Green tests: `tests/47xx_safety_*.fi`, `tests/neg/47xx_safety_*.fi` (4730-4747, 4862-4866: r904/r905/r907, null guard 4733/4736-4739, constant zero divisor neg 4740/4741/4744, positive 4745, constant overflow neg 4746). Counts: 28 guarantees (G-rows plus the rules O1, O2 and O3 (B1-B5), all default, section below), 14 non-guarantee rows (N7 and N11 closed by O1, N8 and N9 by B5 except for views returned by a helper; N3 closed; N5, N6, N13 narrowed; N10, N17, N18, N19 narrowed by a default check), 38 green safety tests (+17 opt-in cases), 28 UB probes (+1 with `--moves=vec`).
 Documented undefined behaviour (not green tests): `tools/safety/ub/*.fi`, recorded per build level in
 `tools/safety/expected.txt`, checked with `bash tools/safety/run.sh` (exit 1 on any difference). `test.sh` section 149 runs it (plus `tools/safety/pe.sh`), so a change of behaviour shows up in the suite.
 
@@ -51,7 +51,7 @@ skipped in release-fast by `// not_mode: opt`, except the guard tests 4732-4739)
 | G12 | `vec_free` zeroes ptr/len/cap: freeing the same variable twice is a no-op | by design | `4708` |
 | G13 | Drop runs once per owned value, in reverse order, moved values are dropped by the new owner only | C + codegen | `2005` |
 | G14 | `rt.heap_free` of a block that is already free (cached block): message `firn: double free (heap_free)`, exit 101, in every build level. Detection is a mark word at offset 8 (`p ^ FREE_MARK`) set when the block is cached and cleared when it is handed out again: one load and one store per call | P | `4730`, `4731`, `4734` (reuse stays clean), ub16, ub18 |
-| G15 | Stack overflow by unbounded recursion: `firn: stack overflow`, exit 101. Linux x86-64 and aarch64: SIGSEGV handler on an alternate stack that only claims faults within 1 MiB of the faulting stack pointer, any other SIGSEGV stays 139; every `thread_start` child calls `sigaltstack` on a 32 KiB area above its own stack (`THREAD_ALT_BYTES` in `lib/gc/gc.fi`, `stackguard::THREAD_ALT` / `THREAD_ALT_A64`; firnc1 emits the same x86 text in `emit_spawn`). Windows x86-64: a vectored exception handler (`AddVectoredExceptionHandler`) claims `STATUS_STACK_OVERFLOW`, writes the message and ends with `TerminateProcess(-1, 101)`; main thread and every thread get `SetThreadStackGuarantee(32 KiB)` (`stackguard::windows_*`). All levels including release-fast, with or without the thread runtime: every non-kernel, non-shared program installs the guard at start-up (one `mmap`, `sigaltstack`, `rt_sigaction`; on Windows two calls). firnc1 (x86-64 Linux) emits the same text (`stack_guard_start` in `lib/firnc1/codegen.fi`) | P | `4732`, `4862` (thread, all levels), ub05, ub26, `tools/safety/guard_targets.sh` (aarch64 under qemu, Windows under Wine, all three levels) |
+| G15 | Stack overflow by unbounded recursion: `firn: stack overflow`, exit 101. Linux x86-64 and aarch64: SIGSEGV handler on an alternate stack that only claims faults within 1 MiB of the faulting stack pointer, any other SIGSEGV stays 139; every `thread_start` child calls `sigaltstack` on a 32 KiB area above its own stack (`THREAD_ALT_BYTES` in `lib/gc/gc.fi`, `stackguard::THREAD_ALT` / `THREAD_ALT_A64`; firnc1 emits the same x86 text in `emit_spawn`). Windows x86-64: a vectored exception handler (`AddVectoredExceptionHandler`) claims `STATUS_STACK_OVERFLOW`, writes the message and ends with `TerminateProcess(-1, 101)`; the main thread and every other thread, also one created by a foreign library, get `SetThreadStackGuarantee(32 KiB)` from the TLS callback of the image (`stackguard::windows_tls_asm`). All levels including release-fast, with or without the thread runtime: every non-kernel, non-shared program installs the guard at start-up (one `mmap`, `sigaltstack`, `rt_sigaction`; on Windows two calls). firnc1 (x86-64 Linux) emits the same text (`stack_guard_start` in `lib/firnc1/codegen.fi`) | P | `4732`, `4862` (thread, all levels), ub05, ub26, `tools/safety/guard_targets.sh` (aarch64 under qemu, Windows under Wine, all three levels) |
 | G16 | An explicit `x.drop()` on a local with a `drop` is a move: no second drop at scope end, reading `x` afterwards is rejected | C + codegen | `4711`, neg `4735` |
 | G17 | `-MIN` (`-i32::MIN`, `-i64::MIN`, any signed width) | P (release-fast wraps to `MIN`) | `4810`, `4811`, ub13, ub14 |
 | G18 | Shift count outside `0 .. bits-1` (also negative, also `<<=`) | P (release-fast: count modulo the width) | `4812`, `4813`, `4814`, ub15 |
@@ -73,7 +73,7 @@ Green tests that PIN the current behaviour: `4709`-`4712`. Everything else is in
 |---|---|---|---|
 | N1 | (closed by G21, 08.11.2026) | | ub01, ub02 |
 | N2 | (closed by G21, 08.11.2026) | | ub03, ub04 |
-| N3 | Stack overflow in a Windows thread not created by `thread_start` (a foreign thread has no `SetThreadStackGuarantee`, so the handler may not have stack left to write) | T (STATUS_STACK_OVERFLOW), possibly no message | ub05 |
+| N3 | (closed 23.12.2026: the image has a TLS directory whose callback gives EVERY thread its stack reserve, also one that a foreign library created; G15) | | `tools/safety/windows/`, `guard_targets.sh` |
 | N4 | Raw pointer arithmetic past an object | reads / writes whatever is there | ub22 |
 | N5 | `rt.heap_free` twice, when the first free already gave the block back to the kernel (more than 16 pages, or the size cache was full) | accepted (a second `munmap`); a later access faults. A free of a CACHED block is caught, see G14. A free of a block that was handed out again in between is a free of a live block and not detectable. Opt-in: after `rt.heap_debug_enable()` every free is caught while its address is among the last 4096 frees (`4863`) | ub16 |
 | N6 | Read after `rt.heap_free` | returns 0 today for small blocks (wiped and cached); T for blocks that were `munmap`ed. Opt-in debug heap: always T (`4864`) | ub17 |
@@ -131,7 +131,6 @@ Why `--send-check=on` and `--borrow=on` became the default (measured 20.11.2026,
 ## Gaps (roadmap)
 
 - Kernel W^X (page tables + PHDRS + `noexecstack`).
-- Stack guarantee for Windows threads created outside `thread_start` (N3 remainder).
 - Use after `heap_free` (reads of cached blocks return 0, no detection) and double free of uncached blocks (N5, N6).
 - Views returned by a helper have no link to their owner (rest of N8 / N9).
 - Add `unsafe { }` and enforce it for raw pointer dereference (N16); the whole library has to be marked first (`rawptr_audit.sh` measures the size).
@@ -144,7 +143,6 @@ Cheapest first. None of the remaining N items can be closed by a one-line compil
 
 | order | items | what closing needs | size | why not done in a drive-by |
 |---|---|---|---|---|
-| 1 | N3 (foreign Windows threads) | a hook that calls `SetThreadStackGuarantee` in threads created outside `thread_start` (a DLL-style thread-attach callback) | medium | Windows only, needs the PE loader callback table in the linker output |
 | 2 | N13 | reject `Gc[T] as <int>` outside `lib/gc` and add an explicit opt-in cast for identity use (hashing, printing) | medium | breaks existing library code that uses the address as an identity; needs a migration of every use first |
 | 3 | N5, N6 | debug allocator mode by default: quarantine of freed blocks with `mprotect(PROT_NONE)` | medium to large | costs memory and speed, must be opt-in |
 | 4 | N8, N9 rest | a function summary "returns a view of parameter n", so that B5 follows wrappers around `rt.buf_str` | medium | the direct case is closed; the wrapper case needs return summaries in both compilers |
