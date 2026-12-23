@@ -154,6 +154,7 @@ mod parse_checked;
 mod std_modules;
 mod stdimport;
 mod moves;
+mod mutrecv;
 mod moveonly;
 mod borrowcheck;
 mod borrowmode;

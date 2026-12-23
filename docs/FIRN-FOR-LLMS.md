@@ -393,7 +393,7 @@ fn main() {
 
 - Field syntax is `name: Type,`. Not `var x: i32;`, not `pub`.
 - A function in `impl` without `self` is an associated function: `Point.new(..)` (a dot, not `::`).
-- `*self` / `*mut self` are the receivers. `self.x` auto-derefs. `fn f(self)` without `*` is only used inside std impls on builtins.
+- `*self` / `*mut self` are the receivers. A `*mut self` method needs a `var` (or a pointer / `inout` parameter): on a `let` it is an error (`'P.shift' changes its receiver, but 'p' is bound with 'let' and cannot be modified`). `self.x` auto-derefs. `fn f(self)` without `*` is only used inside std impls on builtins.
 - Struct literals always name every field. `..base` update syntax does not exist.
 - `#[derive(Default)]`, `Debug`, `Eq`, `Clone` exist; the struct needs no `impl` for them.
 

@@ -1019,6 +1019,7 @@ pub(crate) fn hook_call(
         }
         _ => {}
     }
+    crate::mutrecv::check(ck, recv, &et, &sig, &display);
     // The remaining arguments — counted WITHOUT the receiver.
     let expected = sig.params.len().saturating_sub(1);
     let found = args.len().saturating_sub(1);

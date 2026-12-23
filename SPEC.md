@@ -1428,6 +1428,8 @@ brackets a line break has never ended anything and still does not. Proof:
   compiler places the value in a hidden stack slot and passes its address,
   so a change the method makes to `*self` stays in that temporary. This
   also lifts the operator trap (`(a + b) * c` with `fn mul(*self, ..)`).
+  A method with `*mut self` or `inout self` cannot be called on a `let`
+  variable, a by-value parameter or a part of one (r1665).
   (2) An `impl` block may declare a function without a receiver: the first
   parameter is not `self`, `*self`, `*mut self`, `&self` or `inout self`.
   It is the ordinary function `Type__name` and is called as `Type.name(args)`
