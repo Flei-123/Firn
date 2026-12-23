@@ -1348,23 +1348,11 @@ pub(crate) fn declare_capture_class(
     ck: &mut Checker,
     name: &str,
     caps: &[Type],
-) -> (u64, u64, usize) {
-    let sidx = ck.tcx.declare(&format!("gc {}", name));
-    let mut fields: Vec<(String, Type)> = vec![("__code".to_string(), Type::U64)];
-    for (i, t) in caps.iter().enumerate() {
-        fields.push((format!("__c{}", i), t.clone()));
-    }
-    ck.tcx.set_fields(sidx, fields);
+) -> (u64, usize) {
+    let sidx = declare_record(ck, &format!("gc {}", name), caps);
     let mut strong = Vec::new();
-    let mut size = 0;
-    if let Some(d) = ck.tcx.structs.get(sidx) {
-        size = d.size;
-        for f in &d.fields {
-            if is_gc_traced(&f.ty) {
-                strong.push(f.offset);
-            }
-        }
-    }
+    traced_offsets(&ck.tcx, &Type::Struct(sidx), 0, &mut strong);
+    let size = ck.tcx.structs.get(sidx).map_or(0, |d| d.size);
     let tid = REG.with(|r| {
         let mut reg = r.borrow_mut();
         let tid = reg.classes.len() as u64 + 1;
@@ -1385,7 +1373,44 @@ pub(crate) fn declare_capture_class(
         });
         tid
     });
-    (tid, size, sidx)
+    (tid, sidx)
+}
+
+/// The struct behind a closure record: the code address, then the captured values.
+pub(crate) fn declare_record(ck: &mut Checker, name: &str, caps: &[Type]) -> usize {
+    let sidx = ck.tcx.declare(name);
+    let mut fields: Vec<(String, Type)> = vec![("__code".to_string(), Type::U64)];
+    for (i, t) in caps.iter().enumerate() {
+        fields.push((format!("__c{}", i), t.clone()));
+    }
+    ck.tcx.set_fields(sidx, fields);
+    sidx
+}
+
+/// Offsets of every word inside a `t` at `base` the collector has to follow: `Gc[T]`, `fn`
+/// values and the octets of a `str`, also inside structs and arrays. The marker accepts
+/// interior pointers and addresses outside the heap, so a view into a string is fine.
+fn traced_offsets(tcx: &crate::types::TypeCtx, t: &Type, base: u64, out: &mut Vec<u64>) {
+    if is_gc_traced(t) {
+        out.push(base);
+        return;
+    }
+    match t {
+        Type::Array(e, n) => {
+            let step = tcx.size_of(e);
+            for k in 0..*n {
+                traced_offsets(tcx, e, base + k * step, out);
+            }
+        }
+        Type::Struct(_) if crate::strtype::is_str(t) => out.push(base),
+        Type::Struct(_) if is_gc_weak(t) => {}
+        Type::Struct(i) => {
+            for f in tcx.structs.get(*i).map(|s| &s.fields[..]).unwrap_or_default() {
+                traced_offsets(tcx, &f.ty, base + f.offset, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn ty_table_asm() -> String {

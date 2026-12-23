@@ -314,9 +314,7 @@ pub(crate) fn label(name: &str) -> String {
 }
 
 pub(crate) fn block_label(fname: &str, b: u32) -> String {
-    // Round 58: like `symbol` — the `#` of a generated closure name is no
-    // assembler character and becomes a dot.
-    format!(".L{}__bb{}", fname.replace('#', "."), b)
+    format!(".L{}__bb{}", crate::modules::asm_name(fname), b)
 }
 
 /// `FIRN_FUNCTION_SECTIONS=1` and no variable debug info (see `emit`).
@@ -356,6 +354,11 @@ pub fn emit(m: &Module) -> Result<String, String> {
     let freestanding = crate::prof::is_kernel();
     // `--shared` without a `fn main`: no `_start` (nothing would call `main`).
     let no_start = crate::target::shared() && !m.funcs.iter().any(|f| f.name == "main");
+    let prunes = !freestanding && !crate::target::windows() && prune_enabled();
+    let idle_gc = prunes && !crate::target::shared() && crate::gc::runtime_active() && crate::prune::gc_is_idle(m);
+    if idle_gc {
+        crate::gc::runtime_set(false);
+    }
     // ROUND WINDOWS: the entry point is a different one. The loader hands
     // over no stack block, `exit` is not a system call, and the standard
     // handles have to be fetched before anything can report an error --
@@ -519,7 +522,7 @@ pub fn emit(m: &Module) -> Result<String, String> {
     // only when the program contains a `gc class` at all (gc.rs).
     // Round 49: a program WITHOUT `gc class` that uses threads needs the state
     // block as well — the thread table and the locks sit in it.
-    if crate::gc::has_classes() || crate::gc::runtime_active() {
+    if !idle_gc && (crate::gc::has_classes() || crate::gc::runtime_active()) {
         e.raw(&crate::gc::ty_table_asm());
     }
     // HOOK iface: the method tables (.rodata) — only when the program
@@ -601,7 +604,7 @@ pub fn emit(m: &Module) -> Result<String, String> {
         e.raw(".section .note.GNU-stack,\"\",@progbits");
     }
     clk.mark("cg tail");
-    if !freestanding && !crate::target::windows() && prune_enabled() {
+    if prunes {
         let pruned = prune_unreachable(m, &e.out, &ranges);
         clk.mark("cg prune");
         return Ok(pruned);

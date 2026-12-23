@@ -941,7 +941,7 @@ impl<'a> Lower<'a> {
             // in `.rodata`, exactly like that of a named function
             // (fnval.rs, round 58).
             ExprKind::Lambda(d) => {
-                if crate::fnval::closure_info(d.id).map_or(false, |i| i.implicit) {
+                if crate::fnval::closure_info(d.id).map_or(false, |i| i.storage != crate::capture::Storage::Static) {
                     return crate::fnval::lower_closure_value(self, d, e.span);
                 }
                 let key = crate::fnval::record_of(&crate::fnval::closure_fn(d.id));
@@ -2872,10 +2872,7 @@ fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Fun
                 return None;
             }
         };
-        for c in caps {
-            let a = lo.field_addr_at(env, c.off);
-            lo.declare_ty(&c.name, a, c.ty.clone());
-        }
+        crate::capture::declare_names(&mut lo, env, caps);
     }
     // r506: a host thread that never called `thread_attach` is registered by the first export it calls (the guard
     // lives in lib/gc/gc.fi). Only shared objects with the runtime, and only where a thread block exists to attach.

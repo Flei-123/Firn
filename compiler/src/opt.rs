@@ -309,6 +309,12 @@ pub const PASSES: &[PassInfo] = &[
         what: "self tail calls (and `e + f(..)`, `e * f(..)`, or, xor accumulator forms) become a loop; runs once at the end of the fixpoint (FIRN_NO_TAILREC=1 switches it off)",
     },
     PassInfo {
+        name: "closure-spec",
+        scope: Scope::Module,
+        debug_preserving: false,
+        what: "a callee gets a copy for a function value known at the call site, the call through the record becomes a direct one (closure_spec.rs)",
+    },
+    PassInfo {
         name: "guardsplit",
         scope: Scope::Module,
         debug_preserving: false,
@@ -636,6 +642,13 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
                 break;
             }
         }
+    }
+    if cfg.runs("closure-spec") {
+        let t = std::time::Instant::now();
+        let changed = crate::closure_spec::run(m);
+        clk.add("closure-spec", t);
+        settled.resize(m.funcs.len(), true);
+        unsettle(&mut settled, &changed);
     }
     if cfg.runs("guardsplit") && std::env::var_os("FIRN_NO_GUARDSPLIT").is_none() {
         let t = std::time::Instant::now();

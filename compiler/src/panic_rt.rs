@@ -517,7 +517,7 @@ impl SiteCounter {
         // character to the GNU assembler, so a label built straight from
         // the function name truncated itself at the first one and `as`
         // rejected what was left as an unknown pseudo-op.
-        SiteCounter { fn_name: fn_name.replace('#', "."), next_id: 0 }
+        SiteCounter { fn_name: crate::modules::asm_name(fn_name), next_id: 0 }
     }
 
     /// A fresh label suffix, unique both within this function (the

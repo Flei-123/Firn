@@ -172,7 +172,7 @@ pub fn any_data() -> bool {
 
 /// The assembler label of a `static`.
 pub fn label_of(name: &str) -> String {
-    format!(".Lstatic_{}", name.replace('#', "."))
+    format!(".Lstatic_{}", crate::modules::asm_name(name))
 }
 
 /// Does this program have a `static` at all? Only then is a data section

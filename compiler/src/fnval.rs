@@ -9,17 +9,19 @@
 //!
 //! ```text
 //! record:  [0]      address of the machine code
-//!          [8+8*k]  the k-th captured value of a closure
+//!          [8..]    the captured values of a closure (capture.rs)
 //! ```
 //!
 //! * A named function taken as a value gets a record of exactly one word in
 //!   `.rodata` (`.L__fnv.<symbol>`). It costs no allocation and works
 //!   without the collector, under `profile kernel` and inside `#[no_gc]`.
 //! * A closure that captures nothing gets the same kind of static record.
-//! * A closure that captures something needs storage for the captured
-//!   values. That storage is a GC object of a synthesised class
-//!   (`gc.rs::declare_closure_class`), so the collector traces the captured
-//!   `Gc[T]` pointers through the ordinary type table — no special path, no
+//! * A closure that captures something and stays in its function
+//!   (`closure_escape.rs`) has its record in the frame, where the
+//!   conservative stack scan sees it.
+//! * Any other capturing closure has a GC object of a synthesised class
+//!   (`gc.rs::declare_capture_class`), so the collector traces the captured
+//!   pointers through the ordinary type table — no special path, no
 //!   pinning, no external root.
 //!
 //! ## The call
@@ -116,6 +118,7 @@ pub(crate) fn records_asm() -> String {
 // ------------------------------------------------------- Closures (round 58)
 
 use crate::ast::{Expr, ExprKind, LambdaDecl, Param, TypeExpr};
+use crate::capture::{self, Capture, ClosureInfo, Storage};
 use crate::diag::Span;
 use crate::lexer::TokKind;
 use crate::parser::Parser;
@@ -136,27 +139,6 @@ fn capture_class(id: u32) -> String {
 /// The parameter through which a closure body reaches its record. It carries
 /// a `#` as well, so no source text can name it.
 pub(crate) const ENV_PARAM: &str = "__env#";
-
-/// One captured value.
-#[derive(Clone, Debug)]
-pub(crate) struct Capture {
-    pub(crate) name: String,
-    pub(crate) ty: Type,
-    /// Offset inside the record (word 0 is the code address).
-    pub(crate) off: u64,
-}
-
-/// Everything the later stages need to know about one closure.
-#[derive(Clone, Debug)]
-pub(crate) struct ClosureInfo {
-    pub(crate) captures: Vec<Capture>,
-    /// Type tag and size of the capture class; both 0 without captures.
-    pub(crate) tid: u64,
-    pub(crate) size: u64,
-    /// Struct index of the capture class, `usize::MAX` without captures.
-    pub(crate) sidx: usize,
-    pub(crate) implicit: bool,
-}
 
 thread_local! {
     static LAMBDAS: RefCell<Vec<(u32, ClosureInfo)>> = const { RefCell::new(Vec::new()) };
@@ -293,7 +275,7 @@ pub(crate) fn check_lambda(ck: &mut Checker, d: &LambdaDecl) -> Type {
     // at the places where a name really gets used.
     let base = ck.scopes.len();
     ck.scopes.push(crate::fx::HashMap::default());
-    ck.capture_frames.push((base, Vec::new()));
+    ck.capture_frames.push(capture::Frame::new(base, d));
     for (p, t) in d.params.iter().zip(params.iter()) {
         ck.declare_var(&p.name, t.clone(), false, p.span);
     }
@@ -302,10 +284,7 @@ pub(crate) fn check_lambda(ck: &mut Checker, d: &LambdaDecl) -> Type {
     ck.ret = saved_ret;
     ck.scopes.pop();
     log_result(ck, d);
-    let found = match ck.capture_frames.pop() {
-        Some((_, v)) => v,
-        None => Vec::new(),
-    };
+    let frame = ck.capture_frames.pop();
     if ret != Type::Void && !ret.is_error() && !crate::sema::block_returns(&d.body) {
         ck.dg.error_note(
             d.span,
@@ -317,60 +296,23 @@ pub(crate) fn check_lambda(ck: &mut Checker, d: &LambdaDecl) -> Type {
         );
     }
 
-    // Captured values are COPIED into the record. That is why they have to
-    // fit into one word — an aggregate would make the record a variable
-    // sized thing that the collector could no longer describe.
-    let mut caps: Vec<Capture> = Vec::new();
-    let mut off: u64 = 8;
-    for (name, ty) in found {
-        let size = ck.tcx.size_of(&ty);
-        if matches!(ty, Type::Array(..) | Type::Struct(_)) || size > 8 {
-            ck.dg.error_note(
-                d.span,
-                format!(
-                    "a closure cannot capture '{}' of type {} ({} octets)",
-                    name,
-                    ck.tcx.name_of(&ty),
-                    size
-                ),
-                "captured are copies of at most one word; pass an aggregate through a pointer or a Gc[T]",
-            );
-            continue;
-        }
-        caps.push(Capture { name, ty, off });
-        off += 8;
-    }
-
     ck.fns.insert(closure_fn(d.id), closure_sig(ck, d));
-    if caps.is_empty() {
-        if d.heap {
-            ck.dg.error_note(
-                d.span,
-                "this closure captures nothing and needs no GC record",
-                "write it without the 'gc' in front",
-            );
-            return Type::Error;
-        }
-        remember(d.id, ClosureInfo { captures: caps, tid: 0, size: 0, sidx: usize::MAX, implicit: false });
-        return fty;
-    }
-    if !d.heap && !crate::gc::runtime_active() {
-        let names: Vec<String> = caps.iter().map(|c| format!("'{}'", c.name)).collect();
-        ck.dg.error_note(
-            d.span,
-            format!(
-                "this closure captures {} and needs the GC heap, which this build does not have",
-                names.join(", ")
-            ),
-            "capture nothing, or pass the state as an explicit `*mut Ctx` parameter (no GC under profile kernel / #[no_gc])",
-        );
-        return Type::Error;
-    }
-    let ctypes: Vec<Type> = caps.iter().map(|c| c.ty.clone()).collect();
-    let (tid, size, sidx) = crate::gc::declare_capture_class(ck, &capture_class(d.id), &ctypes);
-    remember(d.id, ClosureInfo { captures: caps, tid, size, sidx, implicit: !d.heap });
+    let info = match frame.and_then(|f| capture::finish(ck, d, f, &capture_class(d.id))) {
+        Some(i) => i,
+        None => return Type::Error,
+    };
+    let captures_nothing = info.captures.is_empty();
+    remember(d.id, info);
     if !d.heap {
         return fty;
+    }
+    if captures_nothing {
+        ck.dg.error_note(
+            d.span,
+            "this closure captures nothing and needs no GC record",
+            "write it without the 'gc' in front",
+        );
+        return Type::Error;
     }
     match crate::errors::union_type(ck, crate::gc::ERR_SET, &fty) {
         Some(t) => t,
@@ -551,12 +493,12 @@ pub(crate) fn lower_closure_value(
         Some(i) => i,
         None => return lo.ice(span, "closure without registration"),
     };
-    let tidv = lo.constant(FTy::U64, info.tid as i128);
-    let sizev = lo.constant(FTy::U64, info.size as i128);
-    let p = lo.push(
-        FTy::Ptr,
-        Op::Call { name: crate::gc::FN_ALLOC.to_string(), args: vec![tidv, sizev] },
-    );
+    if info.storage == Storage::Frame {
+        let rec = lo.alloca(info.size, info.align);
+        fill_record(lo, rec, d, &info, span)?;
+        return Some(rec);
+    }
+    let p = alloc_record(lo, &info);
     let null = lo.constant(FTy::Ptr, 0);
     let ok = lo.push(FTy::Bool, Op::Cmp { op: CmpOp::Ne, ty: FTy::Ptr, a: p, b: null });
     let fail_bb = lo.new_block();
@@ -589,20 +531,14 @@ fn fill_record(
     let rec = lo.push(FTy::Ptr, Op::FnRef { name: key });
     let cp = lo.load(FTy::Ptr, rec);
     lo.store(FTy::Ptr, p, cp);
-    for cap in &info.captures {
-        let slot = match lo.lookup(&cap.name) {
-            Some(s) => s,
-            None => return lo.ice(span, "captured value without a slot"),
-        };
-        let ft = match crate::lower::scalar_fty_pub(&cap.ty) {
-            Some(f) => f,
-            None => return lo.ice(span, "captured value with a non-scalar type"),
-        };
-        let v = lo.load(ft, slot);
-        let a = lo.field_addr_at(p, cap.off);
-        lo.store(ft, a, v);
-    }
-    Some(())
+    capture::fill(lo, p, info, span)
+}
+
+fn alloc_record(lo: &mut crate::lower::Lower, info: &ClosureInfo) -> crate::fir::Val {
+    use crate::fir::{FTy, Op};
+    let tid = lo.constant(FTy::U64, info.tid as i128);
+    let size = lo.constant(FTy::U64, info.size as i128);
+    lo.push(FTy::Ptr, Op::Call { name: crate::gc::FN_ALLOC.to_string(), args: vec![tid, size] })
 }
 
 /// `// HOOK fnval` in `lower::write_into_inner` — `gc fn(…)`.
@@ -631,12 +567,7 @@ pub(crate) fn lower_closure(
         Some(c) => c,
         None => return lo.ice(span, "AllocError::OutOfMemory is missing"),
     };
-    let tidv = lo.constant(FTy::U64, info.tid as i128);
-    let sizev = lo.constant(FTy::U64, info.size as i128);
-    let p = lo.push(
-        FTy::Ptr,
-        Op::Call { name: crate::gc::FN_ALLOC.to_string(), args: vec![tidv, sizev] },
-    );
+    let p = alloc_record(lo, &info);
     let null = lo.constant(FTy::Ptr, 0);
     let ok = lo.push(FTy::Bool, Op::Cmp { op: CmpOp::Ne, ty: FTy::Ptr, a: p, b: null });
     let ok_bb = lo.new_block();

@@ -7,9 +7,7 @@ main (bae77570d + this branch). Design reasoning is in `docs/ROUND58.md`; this p
 * `fn(A) -> R` is a value: ONE word, a pointer to a record whose first word is the code address.
   Fields, parameters, array elements, results: all fine. `==` / `!=` compare records.
 * `fn(..) {..}` captures nothing (no GC record). `gc fn(..) {..}` captures: type `AllocError!fn(..)`, needs `try`.
-* Capture is BY VALUE (copy at creation), at most ONE word per captured name (an aggregate goes in as `*mut T`
-  or `Gc[T]`). Writing to a captured name is a compile error. The record is a normal GC object of a synthesised
-  class, so `Gc[T]` captures are traced transitively (tests/873, with counter-check).
+* Captures: see "Where the record lies" below. Every captured pointer is traced transitively (tests/873, 7038).
 * Library users: `vec_sort_by/min_by/index_where/all/any`, `std.pool`, `async.post`.
 
 ## Gaps (found by reading + running)
@@ -21,23 +19,14 @@ main (bae77570d + this branch). Design reasoning is in `docs/ROUND58.md`; this p
    closure ids (`mono.rs`, test 4042). firnc1 mirror: `gen_closure_template`/`copy_lambda` (done).
 3. ~~`Vec[fn(..)]`~~ already works on main (test 4043).
 4. ~~`v[i](1)` on an array/Vec element~~ -- FIXED r728 (`Call("method __call", [callee, args])`, both compilers; tests 4150-4154).
-5. Captures larger than one word; mutation of captured state needs an explicit `*mut` / `Gc[Cell]`.
+5. ~~Captures larger than one word; mutation of captured state~~ -- FIXED r1744, r1745.
 6. No self-recursion of a literal -- by design: a literal has no name; recurse through a named `fn` (or pass the function itself as a parameter).
 
 ## Recommendation
-* Keep capture BY VALUE (no lifetimes in the language; by-ref would dangle). Do NOT add capture by reference.
 * Callbacks that must carry state: `gc fn` + `fnpin` today. Next step (library): `loop.watch_add_fn` variants that
   pin and unpin automatically on `watch_del` / timer end (small, no compiler change).
 * Alternative that needs nothing at all: plain `fn(ctx: *mut Ctx, ..)` plus an explicit context record
   (what `ud: u64` already is) -- fastest, zero allocation, but the caller keeps `ctx` alive.
-* Compiler work, ordered by value / cost:
-  (a) fn type as template argument (fix `sizeof.rs` substitution) -- M,
-  (b) closure literal in generics (one capture class per instance) -- M/L,
-  (c) multi-word capture by copying aggregates via descriptor (record gets variable size, offsets list per
-      class already exists) -- L, only if (a)/(b) are not enough,
-  (d) escape analysis to put non-escaping closures on the stack (`fn` literal that is only passed down) -- L,
-      pure optimisation; measure first (a record is one 8+8n bytes GC allocation).
-* No prototype of (a)-(d) now: each touches sema/sizeof/gc.rs and the twin compiler (firnc1); roadmap items instead.
 
 ## Addendum 18.10.2026: lambda sugar and stack closures (design, not built)
 Checked on main: closures with capture exist (`gc fn(..) {..}`, tests 871-875, `src fnval.rs`, twin in firnc1); the
@@ -147,12 +136,21 @@ let g = fn(x: i32) -> i32 { return x + k }   // the long form is the same
 fn make_adder(n: i32) -> fn(i32) -> i32 { return |x: i32| x + n }
 ```
 * Type: plain `fn(A) -> R`, one word, usable in `let`, parameters, results, struct fields and `Vec[fn(..)]`.
-* Capture is by value, one word per name (Rust `move`). Aggregates (`str`, structs, `Vec`) are still refused with a hint: pass a pointer or a `Gc[T]`.
-* Storage: the record is a GC object (the runtime is pulled in by every `|..|` literal and by `=`/`return`/`(`/`,` before `fn(`). A closure without captures stays a static `.rodata` record and allocates nothing. Out of memory panics (`panic: out of memory for a closure record at f:l:c`); `gc |..| ..` / `gc fn` keep the `AllocError!fn(..)` form.
-* Refused with a clear message: under `profile kernel` / `--no-gc` ("needs the GC heap, which this build does not have") and inside `#[no_gc]` ("allocates on the GC heap via a capturing closure").
-* Not done: stack records for non-escaping closures (needs the escape pass over the callee), capture of aggregates, capture by reference.
+* Where the record lies and what a capture is: next section. `gc |..| ..` / `gc fn` keep the `AllocError!fn(..)` form.
 * Result type from the body: `|x: i32| x * k`, `|x: i32| { return x * 2 }`, `|x: i32| { }` (void). Untyped parameters still need an expected `fn(..)` type.
 * firnc0 `fnval.rs` (`check_lambda`, `lower_closure_value`), `lambda.rs` (`infer_from_body`), `gc.rs` (`source_has_lambda`); firnc1 `sema.fi` (`lambda_check`) and `lower.fi` (`closure_value`). Result inference in firnc1: `lamsugar.fi` `infer_open_lambda` (after `let`/`var` without a type, same `val_ty` as the comprehension) and `lambody.fi`. Method-call lambdas (`v.map(|x| ..)`) and `std.vecmethods` are firnc0 only (tests marked `// firnc1_skip`).
+
+## Where the record lies (r673, r1743-r1745, 23.12.2026)
+SPEC 14.1.closure has the rules. In short: a closure that stays in its function has its record in the frame, copies what it
+reads and borrows what it changes; a closure that may leave has a GC record with copies and takes a `Vec` over.
+* `closure_escape.rs`: fixpoint over all `fn(..)` parameters ("only called or passed on"). A method call is resolved by name, so
+  every method of that name has to agree. `capture.rs`: capture modes, record layout, the errors.
+* `closure_spec.rs` (release levels): a callee gets a copy per known function value, the call through the record becomes a
+  direct one and is inlined. `prune::gc_is_idle`: no `gc_init`, no state block when nothing reaches the collector.
+* Measured (callgrind, release-fast, 1 M `i64`, over the program without the loop): `v.map(|x| x * k)` 17.8 M instructions (before 32.8 M), the
+  loop by hand 15.8 M; `filter` 17.0 M / 17.0 M; `count` 6.0 M / 6.0 M. Size of the `map` program 11.7 KB (before 64.3 KB).
+* Open: `let f = |..| ..` that changes `x` does not forbid `g(&x, f)`; only a literal in the argument list is checked.
+* firnc0 only so far (r1741).
 
 ## Collection methods on Vec (c1)
 `lib/std/vecmethods.fi`, loaded without import by a call that passes a lambda (`.map(|`, `.filter(|`, ...) or `.sum(`:

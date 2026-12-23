@@ -588,16 +588,18 @@ pub const ENTRY_SYMBOL: &str = "main";
 /// extension rather than a cut. The separation *internal name* <->
 /// *linker symbol* is the real gain along the way: error messages keep
 /// showing the source name.
+/// Generated names contain characters no source text can write: `#` in closures (`fnval.rs`),
+/// `#` and `:` in instances for `Gc[T]` (`gc.rs`). The assembler does not accept them, and the
+/// pruning (`codegen_x86::asm_symbols`) would end a symbol there; both become a dot.
+pub(crate) fn asm_name(name: &str) -> String {
+    name.replace(['#', ':'], ".")
+}
+
 pub fn symbol(interner_name: &str, abi_version: Option<u32>) -> String {
     if interner_name == ENTRY_SYMBOL {
         return interner_name.to_string();
     }
-    // ROUND 58: the generated functions of the closures carry a `#` in their
-    // name, so that no source text can ever write them (`fnval.rs`). The
-    // assembler does not accept the character — it becomes a dot, which the
-    // naming scheme uses anyway. No other name of the compiler contains a
-    // `#` in a place where a symbol arises from it.
-    let interner_name: &str = &interner_name.replace('#', ".");
+    let interner_name = asm_name(interner_name);
     match abi_version {
         Some(v) => format!("{}{}.{}.v{}", SYMBOL_PREFIX, SYMBOL_SCHEMA, interner_name, v),
         None => format!("{}{}.{}", SYMBOL_PREFIX, SYMBOL_SCHEMA, interner_name),

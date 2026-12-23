@@ -133,10 +133,8 @@ pub(crate) struct Checker<'a> {
     /// as a statement (attrs.rs).
     pub(crate) must_consume_fns: HashSet<String>,
     /// **Round 58** (fnval.rs) — one entry per closure body currently being
-    /// checked: the depth of the scope stack where the closure begins, and
-    /// the values captured so far. A name found BELOW that depth is a
-    /// capture.
-    pub(crate) capture_frames: Vec<(usize, Vec<(String, Type)>)>,
+    /// checked, innermost last (capture.rs).
+    pub(crate) capture_frames: Vec<crate::capture::Frame>,
     /// ROUND OWN-2 (`moves.rs`): see `TypeInfo`.
     pub(crate) drops: HashSet<usize>,
     pub(crate) moved: HashSet<crate::ast::ExprId>,
@@ -1437,39 +1435,13 @@ constants declared before it, and '+ - * /'"
 
     /// Round 58: like `lookup_var`, but with the depth at which the name was
     /// found — `note_use` decides on that whether it is a capture.
-    fn lookup_var_at(&self, name: &str) -> Option<(usize, VarInfo)> {
+    pub(crate) fn lookup_var_at(&self, name: &str) -> Option<(usize, VarInfo)> {
         for (i, s) in self.scopes.iter().enumerate().rev() {
             if let Some(v) = s.get(name) {
                 return Some((i, v.clone()));
             }
         }
         None
-    }
-
-    /// **Round 58** (fnval.rs) — records the USE of a name inside a closure
-    /// body. Everything that lies below the closure's own scopes is
-    /// captured, ONCE, in the order of first use.
-    pub(crate) fn note_use(&mut self, name: &str) {
-        if self.capture_frames.is_empty() {
-            return;
-        }
-        let (depth, ty) = match self.lookup_var_at(name) {
-            Some((d, v)) => (d, v.ty),
-            None => return,
-        };
-        for f in self.capture_frames.iter_mut() {
-            if depth < f.0 && !f.1.iter().any(|(n, _)| n == name) {
-                f.1.push((name.to_string(), ty.clone()));
-            }
-        }
-    }
-
-    /// Round 58: is this name captured by the closure being checked?
-    pub(crate) fn is_captured(&self, name: &str) -> bool {
-        match (self.capture_frames.last(), self.lookup_var_at(name)) {
-            (Some(f), Some((d, _))) => d < f.0,
-            _ => false,
-        }
     }
 
     /// Round 58 (fnval.rs): the quiet type resolution, usable from outside.
@@ -1819,15 +1791,10 @@ constants declared before it, and '+ - * /'"
     fn lvalue(&mut self, e: &Expr) -> Option<(Type, Mutability)> {
         match &e.kind {
             ExprKind::Ident(name) => {
-                // HOOK fnval: a captured value is a COPY — writing to it
-                // would look like an effect on the outside and be none
-                // (fnval.rs, round 58).
-                if self.is_captured(name) {
-                    self.dg.error_note(
-                        e.span,
-                        format!("'{}' is captured by value and cannot be assigned inside the closure", name),
-                        "capture a pointer or a Gc[T] if the change is meant to be visible outside",
-                    );
+                // HOOK capture: writing to a COPY would look like an effect
+                // on the outside and be none (capture.rs).
+                if crate::capture::is_captured(self, name) && !crate::capture::note_change(self, name) {
+                    crate::capture::error_change(self, name, e.span);
                     let ty = self.lookup_var(name).map(|v| v.ty.clone()).unwrap_or(Type::Error);
                     self.record(e.id, ty.clone());
                     return Some((ty, Mutability::Mutable));
@@ -2431,7 +2398,7 @@ constants declared before it, and '+ - * /'"
             ExprKind::Ident(name) => {
                 // HOOK fnval: a name out of the enclosing function is a
                 // capture (fnval.rs, round 58)
-                self.note_use(name);
+                crate::capture::note_use(self, name);
                 if let Some(v) = self.lookup_var(name) {
                     v.ty.clone()
                 } else if let Some((t, _)) = self.consts.get(name) {
@@ -3201,7 +3168,7 @@ constants declared before it, and '+ - * /'"
         // function. A variable of function type wins over a function of the
         // same name — that is ordinary scoping, and only that way does a
         // parameter named like a global function stay callable.
-        self.note_use(name);
+        crate::capture::note_use(self, name);
         if let Some(v) = self.lookup_var(name) {
             if let Type::Fn { params, ret } = v.ty.clone() {
                 let shown = self.tcx.name_of(&Type::Fn {

@@ -142,7 +142,7 @@ pub(crate) fn nontrivial_in(tcx: &TypeCtx, drops: &HashSet<usize>, t: &Type, dep
 }
 
 /// The structs that have a `drop` of their own.
-fn drop_types(tcx: &TypeCtx, fns: &HashMap<String, FnSig>) -> HashSet<usize> {
+pub(crate) fn drop_types(tcx: &TypeCtx, fns: &HashMap<String, FnSig>) -> HashSet<usize> {
     let mut out = HashSet::default();
     for (i, s) in tcx.structs.iter().enumerate() {
         let prefix = s.name.strip_prefix("gc ").unwrap_or(&s.name);
@@ -168,6 +168,10 @@ struct Var {
     loop_depth: u32,
     /// `match` nesting where it was declared (r197).
     cond_depth: u32,
+    /// r1745: a closure bound to this name borrows these variables
+    borrows: Vec<usize>,
+    /// r1744: a captured value, seen from inside the closure body
+    captured: bool,
 }
 
 struct Walk<'a> {
@@ -198,6 +202,8 @@ impl<'a> Walk<'a> {
             state: St::Live,
             loop_depth: self.loop_depth,
             cond_depth: self.cond_depth,
+            borrows: Vec::new(),
+            captured: false,
         });
     }
 
@@ -282,7 +288,11 @@ impl<'a> Walk<'a> {
             Stmt::Let { name, init, .. } => {
                 self.consume(init);
                 let nt = self.is_nt(init);
+                let borrows = self.borrowed_by(init);
                 self.declare(name, nt);
+                if let Some(v) = self.vars.last_mut() {
+                    v.borrows = borrows;
+                }
                 false
             }
             Stmt::Assign { target, value, .. } => {
@@ -434,32 +444,8 @@ impl<'a> Walk<'a> {
         match &e.kind {
             ExprKind::Ident(n) => {
                 if let Some(i) = self.lookup(n) {
-                    self.use_var(i, e.span, n);
-                    // `x = f(x)`: alive again when the statement is done.
-                    let renewed = self.renewed == Some((i, self.loop_depth, self.cond_depth));
-                    if self.in_defer > 0 {
-                        self.err(
-                            e.span,
-                            format!("'{}' is moved inside 'defer'", n),
-                            "moving a value in a deferred statement is not supported yet",
-                        );
-                    } else if !renewed && self.vars[i].loop_depth < self.loop_depth {
-                        self.err(
-                            e.span,
-                            format!("'{}' is moved inside a loop", n),
-                            "it would be used again in the next round; move it before the loop \
-                             or create it inside",
-                        );
-                    } else if !renewed && self.vars[i].cond_depth < self.cond_depth {
-                        self.err(
-                            e.span,
-                            format!("'{}' is moved inside a 'match' arm", n),
-                            "only one arm would move it: move it before the 'match' or create it \
-                             inside the arm",
-                        );
-                    }
+                    self.move_var(i, e.span);
                     if self.vars[i].nt {
-                        self.vars[i].state = St::Moved(e.span);
                         self.consumed.insert(e.id);
                         if self.has_drop(e) {
                             self.moved.insert(e.id);
@@ -538,6 +524,66 @@ impl<'a> Walk<'a> {
         !self.has_drop(b) && s.fields.iter().filter(|f| self.nontrivial(&f.ty)).count() == 1
     }
 
+    /// The variable `i` hands its value over at `span`.
+    fn move_var(&mut self, i: usize, span: Span) {
+        let name = self.vars[i].name.clone();
+        self.use_var(i, span, &name);
+        // `x = f(x)`: alive again when the statement is done.
+        let renewed = self.renewed == Some((i, self.loop_depth, self.cond_depth));
+        if self.vars[i].captured {
+            self.err(
+                span,
+                format!("'{}' is moved out of the closure that captures it", name),
+                "the closure can be called again; pass '&' / 'inout' of it instead",
+            );
+        } else if self.in_defer > 0 {
+            self.err(
+                span,
+                format!("'{}' is moved inside 'defer'", name),
+                "moving a value in a deferred statement is not supported yet",
+            );
+        } else if !renewed && self.vars[i].loop_depth < self.loop_depth {
+            self.err(
+                span,
+                format!("'{}' is moved inside a loop", name),
+                "it would be used again in the next round; move it before the loop \
+                 or create it inside",
+            );
+        } else if !renewed && self.vars[i].cond_depth < self.cond_depth {
+            self.err(
+                span,
+                format!("'{}' is moved inside a 'match' arm", name),
+                "only one arm would move it: move it before the 'match' or create it \
+                 inside the arm",
+            );
+        }
+        if self.vars[i].nt {
+            self.vars[i].state = St::Moved(span);
+        }
+    }
+
+    /// The owners a closure captures, as (name, moved into the record).
+    fn captured_owners(&self, d: &LambdaDecl) -> Vec<(String, bool)> {
+        let info = crate::fnval::closure_info(d.id);
+        let all = info.into_iter().flat_map(|i| i.captures);
+        let owners = all.filter(|c| self.nontrivial(&c.ty));
+        owners.map(|c| (c.name, c.mode == crate::capture::Mode::Move)).collect()
+    }
+
+    /// The variables a closure literal borrows; every later use of the closure uses them.
+    fn borrowed_by(&self, e: &Expr) -> Vec<usize> {
+        let ExprKind::Lambda(d) = &e.kind else { return Vec::new() };
+        let owners = self.captured_owners(d);
+        owners.iter().filter(|(_, moved)| !moved).filter_map(|(n, _)| self.lookup(n)).collect()
+    }
+
+    fn use_borrows(&mut self, i: usize, span: Span) {
+        for b in self.vars[i].borrows.clone() {
+            let name = self.vars[b].name.clone();
+            self.use_var(b, span, &name);
+        }
+    }
+
     fn use_var(&mut self, i: usize, span: Span, name: &str) {
         if let St::Moved(at) = self.vars[i].state {
             self.err(
@@ -602,6 +648,7 @@ impl<'a> Walk<'a> {
             ExprKind::Ident(n) => {
                 if let Some(i) = self.lookup(n) {
                     self.use_var(i, e.span, n);
+                    self.use_borrows(i, e.span);
                 }
             }
             ExprKind::Field(b, ..) => {
@@ -679,6 +726,9 @@ impl<'a> Walk<'a> {
                 }
             }
             ExprKind::Call(name, args, _) => {
+                if let Some(i) = self.lookup(name) {
+                    self.use_borrows(i, e.span);
+                }
                 let by_address_recv = match crate::impls::method_name(name) {
                     Some(m) => {
                         let recv = args.first().and_then(|a| self.ty(a));
@@ -734,8 +784,16 @@ impl<'a> Walk<'a> {
                 }
             }
             ExprKind::Lambda(d) => {
-                // A closure body is a function of its own: its captures are
-                // words, its own locals are checked from scratch.
+                // A closure body is a function of its own: its own locals are
+                // checked from scratch, a captured owner cannot be moved out.
+                let owners = self.captured_owners(d);
+                for (name, moved) in &owners {
+                    match self.lookup(name) {
+                        Some(i) if *moved => self.move_var(i, e.span),
+                        Some(i) => self.use_var(i, e.span, name),
+                        None => {}
+                    }
+                }
                 let mut inner = Walk {
                     tcx: self.tcx,
                     fns: self.fns,
@@ -751,6 +809,12 @@ impl<'a> Walk<'a> {
                     consumed: &mut *self.consumed,
                     if_leaves: &mut *self.if_leaves,
                 };
+                for (name, _) in &owners {
+                    inner.declare(name, true);
+                    if let Some(v) = inner.vars.last_mut() {
+                        v.captured = true;
+                    }
+                }
                 for p in &d.params {
                     inner.declare(&p.name, false);
                 }

@@ -3036,6 +3036,7 @@ pub fn reset_hooks() {
     // HOOK gc: the same for the gc classes (gc.rs)
     crate::gc::hook_reset();
     crate::lazy_methods::hook_reset();
+    crate::closure_escape::hook_reset();
     // HOOK iface: the same for interfaces and their implementations (iface.rs)
     crate::iface::hook_reset();
     crate::fnval::hook_reset();

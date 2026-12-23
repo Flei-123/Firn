@@ -2812,15 +2812,28 @@ G11. **`std.dir`** (library) -- `dir.open`, `dir.next` (`d.name`, `d.kind`),
 #### 14.1.closure -- closures with captures are plain values (c1)
 
 A closure literal (`|x| e`, `fn(x: T) -> R { .. }`) that uses names of the enclosing function is a value of the
-plain type `fn(A) -> R`; `gc` and `try` are not needed. The values are COPIED into a record when the closure is
-created (one word per name; aggregates are refused), the record lives on the GC heap and is traced like any
-`Gc[T]` holder, and out of memory panics. A closure without captures is the static record of its code address and
-allocates nothing. The result type of `|x: T| e` is the type of `e` when every parameter is typed and no `fn(..)` type
-is expected. The GC runtime is pulled in by every `|..|` literal (and `fn(..) {..}` after `=`, `return`, `(`, `,`); with
-`profile kernel`, `--no-gc` or inside `#[no_gc]` a capturing closure is an error. `std.vecmethods` adds `map`,
+plain type `fn(A) -> R`; `gc` and `try` are not needed. What happens to a captured variable depends on whether the
+closure STAYS in its function: it is passed directly to a parameter whose function only calls it or passes it on to
+such a parameter, or it is bound by `let` and only used in these two ways. The analysis is conservative
+(`closure_escape.rs`); every other closure may leave.
+
+| captured variable | the closure stays | the closure may leave (also `gc |..|`) |
+|---|---|---|
+| only read, copyable (scalar, `str`, `fn`, `Gc[T]`, plain struct, array) | copied at creation | copied at creation |
+| changed in the body (assigned, `&x`, `inout x`, `*mut self` method) | borrowed: the change is visible outside | error |
+| owner (`Vec`, `rt.Buf`, a type with `drop`) | borrowed | moved into the record; with `drop` an error |
+
+A copy does not see later assignments to the variable. While a closure bound by `let` can still be called, the owners
+it borrows must not be moved; a captured owner cannot be moved out of the body. A call must not pass a variable by
+reference (or as the receiver of a method) next to a closure that changes it: `v.each(|x| v.push(x))` is an error.
+The record of a closure that stays lies in the stack frame and needs no GC heap: it is allowed under `profile kernel`,
+with `--no-gc` and inside `#[no_gc]`. The record of any other capturing closure is a GC object, all captured pointers
+are traced, and out of memory panics; without a GC heap it is an error. A closure without captures is the static
+record of its code address and allocates nothing. The result type of `|x: T| e` is the type of `e` when every parameter is typed and no `fn(..)` type
+is expected. The collector is set up only in a program that reaches it (x86-64 executables). `std.vecmethods` adds `map`,
 `fold`, `filter`, `each`, `for_each`, `any`, `all`, `count`, `find`, `sum`, `sort_by` to `Vec[T]` (callbacks take the element by
 value; see `docs/CLOSURES.md`). Both compilers: closures with captures and the result inference; the receiver-typed
-method lambdas and `std.vecmethods` are firnc0 only for now.
+method lambdas, `std.vecmethods`, the table above beyond one-word copies and the frame records are firnc0 only for now.
 
 ## 15. Open questions
 

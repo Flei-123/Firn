@@ -70,7 +70,7 @@ pub(crate) fn emit_func_ra(e: &mut Emitter, f: &Func) -> Option<Result<(), Strin
 /// it stands in (block labels `.L<fn>__bb<N>:`; the cold arms after the
 /// function count once).
 pub(super) fn weighted_len(asm: &str, fname: &str, depth: &[u32]) -> u64 {
-    let prefix = format!(".L{}__bb", fname.replace('#', "."));
+    let prefix = format!(".L{}__bb", crate::modules::asm_name(fname));
     let mut w: u64 = 1;
     let mut total: u64 = 0;
     for line in asm.lines() {

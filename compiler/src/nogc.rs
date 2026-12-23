@@ -254,7 +254,8 @@ impl<'a> NoGcChecker<'a> {
             // Round 58: `gc fn(…)` allocates — inside `#[no_gc]` that has to
             // strike, and so has everything the body does.
             ExprKind::Lambda(d) => {
-                let implicit = crate::fnval::closure_info(d.id).map_or(false, |i| i.implicit);
+                let on_heap = |i: crate::capture::ClosureInfo| i.storage == crate::capture::Storage::Heap;
+                let implicit = !d.heap && crate::fnval::closure_info(d.id).is_some_and(on_heap);
                 if d.heap || implicit {
                     let who = self.who.clone();
                     let via = if implicit { "a capturing closure" } else { "'gc fn(…)'" };

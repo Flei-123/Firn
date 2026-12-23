@@ -305,10 +305,10 @@ fn main() {
 
 - Parameter types come from the context: argument of a function or method, typed `let`, `return`, struct field. When every parameter is typed (`|x: i32| x * k`) no context is needed and the result type is taken from the body.
 - A lambda with an untyped parameter and no context is rejected: `let f = |x| x + 1` fails with "cannot infer the types of this lambda here". Type the parameter or the `let`.
-- A closure captures local names BY VALUE: a copy taken when the closure is created. Assigning to a captured name is an error ("'n' is captured by value and cannot be assigned inside the closure").
-- A captured name is at most one word: integers, floats, `bool`, raw pointers, `Gc[T]`. `str`, structs and `Vec` are refused ("a closure cannot capture 'name' of type str (16 octets)"): pass them through a pointer or a `Gc[T]`.
-- The record of a capturing closure is a GC object; running out of memory panics. A lambda that captures nothing allocates nothing. `try gc |x| x + k` (type `AllocError!fn(..)`) is still accepted.
-- Without the GC heap (`profile kernel`, `--no-gc`, inside `#[no_gc]`) a capturing closure is an error. Use a named `fn` with an explicit context pointer parameter (`fn(ctx: *mut Ctx, x: i32)`).
+- A closure captures any local name: numbers, `str`, structs, arrays, `Gc[T]`, `Vec`. What it only reads is a COPY taken when the closure is created.
+- A closure that stays in the function (passed to a parameter that is only called, like `v.each(|x| ..)`, or `let f = |..| ..` that is only called or passed on like that) may change captured variables, and the change is visible outside. It allocates nothing and works without the GC heap (`profile kernel`, `--no-gc`, `#[no_gc]`).
+- A closure that leaves the function (returned, stored in a field / array / `Vec`, given to an unknown function) keeps copies: assigning to a captured name is an error there ("'n' is captured by value and cannot be assigned inside the closure"). It takes a captured `Vec` over (the outer name is moved) and cannot capture a value with a `drop`. Its record is a GC object, so it needs the GC heap; out of memory panics.
+- Do not change a variable in the closure while the same call works on it: `v.each(|x| v.push(x))` is an error, collect into a second `Vec`.
 - Closures cannot call themselves; recurse through a named `fn`.
 
 ```firn-error
@@ -320,10 +320,11 @@ fn main() {
 
 ```firn-error
 // error: is captured by value and cannot be assigned inside the closure
-fn main() {
+fn counter() -> fn(i32) {
     var n = 1
-    let f = |x: i32| { n = n + x }
+    return |x: i32| { n = n + x }
 }
+fn main() { counter()(2) }
 ```
 
 ### 5.1 Closure methods on `Vec[T]`

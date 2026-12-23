@@ -19,7 +19,7 @@
 //! the caller (`tools/script_port/firn-run`) rebuilds without the pass.
 //! Only for hosted x86-64 Linux executables.
 
-use crate::fir::{Module, Op};
+use crate::fir::{Func, Module, Op};
 use crate::fx::{HashMap, HashSet};
 
 pub fn enabled() -> bool {
@@ -103,8 +103,8 @@ pub fn applicable(only_object: bool, exe: bool) -> bool {
         && exe
 }
 
-/// Removes the unreachable functions; returns how many were dropped.
-pub fn prune(m: &mut Module) -> usize {
+/// Which functions do `main`, the interrupt handlers, the exports and `named` reach?
+fn reached(m: &Module, named: &[String]) -> Vec<bool> {
     let n = m.funcs.len();
     let mut by_name: HashMap<&str, usize> = HashMap::with_capacity_and_hasher(n, Default::default());
     let mut by_label: HashMap<String, usize> = HashMap::with_capacity_and_hasher(n, Default::default());
@@ -125,7 +125,7 @@ pub fn prune(m: &mut Module) -> usize {
             mark(i, &mut keep, &mut stack);
         }
     }
-    for s in &root_names() {
+    for s in named {
         if let Some(&i) = by_name.get(s.as_str()) {
             mark(i, &mut keep, &mut stack);
         }
@@ -142,6 +142,21 @@ pub fn prune(m: &mut Module) -> usize {
             mark(j, &mut keep, &mut stack);
         }
     }
+    keep
+}
+
+/// The collector was linked in on the look of the source text alone (`gc::source_needs_gc`).
+/// Is setting it up pointless, because nothing but the set-up touches its state block (every
+/// closure of the program stays in the frame, say)? Asked after the optimizer.
+pub fn gc_is_idle(m: &Module) -> bool {
+    let named: Vec<String> = crate::panic_rt::handler().into_iter().chain(crate::iface::table_targets()).collect();
+    let uses_gc = |f: &Func| f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::GcAddr { .. }));
+    !m.funcs.iter().zip(reached(m, &named)).any(|(f, k)| k && uses_gc(f))
+}
+
+/// Removes the unreachable functions; returns how many were dropped.
+pub fn prune(m: &mut Module) -> usize {
+    let keep = reached(m, &root_names());
     let dropped = keep.iter().filter(|k| !**k).count();
     let mut live_refs: HashSet<String> = HashSet::default();
     let mut idx = 0usize;

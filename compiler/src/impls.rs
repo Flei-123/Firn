@@ -1097,5 +1097,9 @@ pub(crate) fn hook_call(
             None => ck.type_out_expr(a),
         }
     }
+    if matches!(sig.params.first(), Some(Type::Ptr { mutable: true, .. })) && !is_ptr {
+        crate::capture::check_receiver(ck, recv);
+    }
+    crate::capture::check_call(ck, true, args);
     Some(sig.ret)
 }
