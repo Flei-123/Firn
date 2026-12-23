@@ -39,6 +39,8 @@ os.makedirs(OUT, exist_ok=True)
 report = Report("kitcheck")
 verdict = report.verdict
 W, H = 960, 640
+# the dialog of the Settings page: focus is compared there only, a toast below it expires on its own clock
+DIALOG = (270, 215, 690, 422)
 
 
 def near(px, col, tol=3):
@@ -134,8 +136,8 @@ try:
     s8 = shot("web-kit-8-focus2")
     key("Tab", "Tab", 9)
     s9 = shot("web-kit-9-focus3")
-    verdict(changed(s7, s8) > 50, "Tab moves the focus ring from one button to the other")
-    verdict(changed(s7, s9) < 30, "the third Tab wraps round to the first: the focus cannot leave the dialog")
+    verdict(changed(s7, s8, DIALOG) > 50, "Tab moves the focus ring from one button to the other")
+    verdict(changed(s7, s9, DIALOG) < 30, "the third Tab wraps round to the first: the focus cannot leave the dialog")
     key("Escape", "Escape", 27)
     s10 = shot("web-kit-10-closed")
     verdict(near(s10[5, 5], s5[5, 5], 2), "Escape closes the dialog (the corner has the page colour again)")
