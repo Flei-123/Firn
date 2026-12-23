@@ -32,6 +32,7 @@ run_case() {          # $1 = file, $2 = "opt" | "noopt" | "devfast" | "safe"
     # `firnc --test` (it must not declare main): run it once (dev-fast) as such.
     if grep -q '^#\[test\]' "$file" && ! grep -q '^fn main' "$file"; then
         [ "$mode" = "devfast" ] || return 0   # (a bare `|| return` returns 1 and set -e killed the whole suite here)
+        if [ -n "${NO_TEST_MODE:-}" ]; then echo "$file" >> "${UNSUPPORTED_LOG:-/dev/null}"; return 0; fi
         if "$FIRNC" --test --opt-level=dev-fast -o "$WORK/${base}.tr" "$file" >"$WORK/$base.tr.out" 2>&1; then
             ok
         else
