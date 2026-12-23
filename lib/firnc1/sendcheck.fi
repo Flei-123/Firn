@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MPL-2.0
+// What may be handed to another thread. `primitive` names the basic sinks; a
+// function that passes its parameter on to one of them is a sink itself.
+// Twin of compiler/src/sendcheck.rs.
+
+import rt
+import vec
+import intern
+import ast
+import types
+import gc
+import sema
+import fncalls
+
+export { send_check }
+
+const NONE: u32 = 4294967295
+const MAX_DEPTH: u32 = 32
+const MAX_POINTER_HOPS: u32 = 2
+// argument numbers fit below this bit; it marks a function that was looked at
+const MAX_ARGS: u32 = 31
+const SEEN: u32 = 2147483648
+
+// why a value must stay in its thread
+const FREE: u32 = 0
+const COLLECTED: u32 = 1
+const COUNTED: u32 = 2
+
+static EI_COLLECTED: [u8; 97] = "'%t' cannot be sent to another thread: a collector object could be changed by two threads at once"
+static EI_COUNTED: [u8; 88] = "'%t' cannot be sent to another thread: its reference counter is not atomic, use an 'Arc'"
+static EI_CLOSURE: [u8; 84] = "this closure captures '%n', a collector object, and cannot be sent to another thread"
+
+fn names(s: *mut sema.Sema) -> *mut intern.Interner { return (*s).it as *mut intern.Interner }
+
+fn is(s: *mut sema.Sema, nm: u32, text: str) -> bool {
+    unsafe { return intern.intern_equal(names(s), nm, text.p as u64, text.n) }
+}
+
+// The arguments of a basic sink that reach another thread, as a bit set.
+fn primitive(s: *mut sema.Sema, nm: u32) -> u32 {
+    if is(s, nm, "thread_start") || is(s, nm, "chan__chan_send1") || is(s, nm, "chan__chan_send") || is(s, nm, "chan__chan_try_send") {
+        return 2
+    }
+    if is(s, nm, "jobs__spawn") || is(s, nm, "pool__submit") || is(s, nm, "pool__run_all") {
+        return 4
+    }
+    if is(s, nm, "jobs__parallel_each") {
+        return 8
+    }
+    if is(s, nm, "jobs__parallel_for") {
+        return 32
+    }
+    if is(s, nm, "jobs__group_go") {
+        return 64
+    }
+    return 0
+}
+
+fn is_counter(s: *mut sema.Sema, name: u32) -> bool {
+    unsafe {
+        let strong: str = "RefCount__"
+        let weak: str = "WeakRef__"
+        return intern.intern_prefix(names(s), name, strong.p as u64, strong.n) || intern.intern_prefix(names(s), name, weak.p as u64, weak.n)
+    }
+}
+
+fn is_gc_ref(s: *mut sema.Sema, t: u32) -> bool {
+    if (*s).gc == 0 {
+        return false
+    }
+    let g: *mut gc.Gc = (*s).gc as *mut gc.Gc
+    return gc.gc_is_gc_ptr(g, sema.sema_types(s), t) || gc.gc_is_gc_weak(g, sema.sema_types(s), t)
+}
+
+// Why a value of the type `t` must stay in its thread, if it must.
+fn bound_to_thread(s: *mut sema.Sema, t: u32, depth: u32, hops: u32) -> u32 {
+    let tab: *mut types.Types = sema.sema_types(s)
+    if depth > MAX_DEPTH {
+        return FREE
+    }
+    if is_gc_ref(s, t) {
+        return COLLECTED
+    }
+    let k: u32 = types.ty_kind(tab, t)
+    if k == types.K_ARR {
+        return bound_to_thread(s, types.ty_a(tab, t), depth + 1, hops)
+    }
+    if k == types.K_PTR && hops < MAX_POINTER_HOPS {
+        return bound_to_thread(s, types.ty_a(tab, t), depth + 1, hops + 1)
+    }
+    if k != types.K_STRUCT {
+        return FREE
+    }
+    let si: usize = types.ty_a(tab, t) as usize
+    if is_counter(s, types.st_name(tab, si)) {
+        return COUNTED
+    }
+    var f: u32 = 0
+    while f < types.st_flen(tab, si) {
+        let why: u32 = bound_to_thread(s, types.sf_ty(tab, types.st_foff(tab, si) + f), depth + 1, hops)
+        if why != FREE {
+            return why
+        }
+        f = f + 1
+    }
+    return FREE
+}
+
+fn strip_casts(b: *mut ast.Tree, e: u32) -> u32 {
+    var at: u32 = e
+    while ast.e_kind(b, at) == ast.E_AS {
+        at = ast.e_a(b, at)
+    }
+    return at
+}
+
+fn sinks_of_call(s: *mut sema.Sema, known: *mut Vec[u32], x: u32) -> u32 {
+    let basic: u32 = primitive(s, ast.e_a(sema.sema_tree(s), x))
+    if basic != 0 {
+        return basic
+    }
+    let fi: u32 = sema.sema_call_target(s, x)
+    if fi == NONE {
+        return 0
+    }
+    if vec_at[u32](known, fi as usize) == 0 {
+        // A recursive call finds this empty entry: it adds nothing new.
+        vec_set[u32](known, fi as usize, SEEN)
+        vec_set[u32](known, fi as usize, SEEN | sinks_of_body(s, known, fi))
+    }
+    return vec_at[u32](known, fi as usize) & (SEEN - 1)
+}
+
+fn sinks_of_body(s: *mut sema.Sema, known: *mut Vec[u32], fi: u32) -> u32 {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    if ast.fn_extern(b, fi as usize) != 0 || ast.fn_plen(b, fi as usize) == 0 {
+        return 0
+    }
+    var calls: Vec[u32] = vec_new[u32]()
+    fncalls.fn_calls(b, names(s), sema.sema_mu(s), fi, &calls)
+    var found: u32 = 0
+    var i: usize = 0
+    while i < vec_len[u32](&calls) {
+        let x: u32 = vec_at[u32](&calls, i)
+        found = found | passed_on(b, fi, x, sinks_of_call(s, known, x))
+        i = i + 1
+    }
+    vec_free[u32](&calls)
+    return found
+}
+
+// The parameters of `fi` that the call `x` hands to one of the arguments in `sinks`.
+fn passed_on(b: *mut ast.Tree, fi: u32, x: u32, sinks: u32) -> u32 {
+    var found: u32 = 0
+    var i: u32 = 0
+    while sinks != 0 && i < ast.e_c(b, x) && i < MAX_ARGS {
+        let arg: u32 = strip_casts(b, ast.child_at(b, ast.e_b(b, x) + i))
+        if sinks & (1 as u32 << i) != 0 && ast.e_kind(b, arg) == ast.E_ID {
+            var p: u32 = 0
+            while p < ast.fn_plen(b, fi as usize) && p < MAX_ARGS {
+                if ast.param_name(b, ast.fn_poff(b, fi as usize) + p) == ast.e_a(b, arg) {
+                    found = found | (1 as u32 << p)
+                }
+                p = p + 1
+            }
+        }
+        i = i + 1
+    }
+    return found
+}
+
+fn check_closure(s: *mut sema.Sema, arg: u32) {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    if ast.e_kind(b, arg) != ast.E_LAMBDA {
+        return
+    }
+    let ci: u32 = sema.sema_closure_index(s, ast.e_a(b, arg))
+    if ci == NONE {
+        return
+    }
+    var k: u32 = 0
+    while k < sema.sema_closure_caps(s, ci) {
+        if bound_to_thread(s, sema.sema_capture_ty(s, ci, k), 0, 0) == COLLECTED {
+            sema.say(s, ast.expr_pos(b, arg), sema.elen(s, arg), (&EI_CLOSURE[0]) as u64, 84, (sema.sema_capture_name(s, ci, k)) as u64, 0, 0, 0)
+            return
+        }
+        k = k + 1
+    }
+}
+
+fn check_arg(s: *mut sema.Sema, arg: u32) {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    let t: u32 = sema.sema_ty(s, arg)
+    if t == NONE {
+        return
+    }
+    let why: u32 = bound_to_thread(s, t, 0, 0)
+    if why == COLLECTED {
+        sema.say(s, ast.expr_pos(b, arg), sema.elen(s, arg), (&EI_COLLECTED[0]) as u64, 97, t as u64, 0, 0, 0)
+    } else if why == COUNTED {
+        sema.say(s, ast.expr_pos(b, arg), sema.elen(s, arg), (&EI_COUNTED[0]) as u64, 88, t as u64, 0, 0, 0)
+    }
+}
+
+fn check_call(s: *mut sema.Sema, x: u32, sinks: u32) {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    var i: u32 = 0
+    while i < ast.e_c(b, x) {
+        let arg: u32 = strip_casts(b, ast.child_at(b, ast.e_b(b, x) + i))
+        check_closure(s, arg)
+        if i < MAX_ARGS && sinks & (1 as u32 << i) != 0 {
+            check_arg(s, arg)
+        }
+        i = i + 1
+    }
+}
+
+// Without such a type in the program there is nothing to find.
+fn has_bound_types(s: *mut sema.Sema) -> bool {
+    let tab: *mut types.Types = sema.sema_types(s)
+    unsafe {
+        let gc_name: str = "gc "
+        var i: usize = 0
+        while i < types.st_count(tab) {
+            let name: u32 = types.st_name(tab, i)
+            if is_counter(s, name) || intern.intern_prefix(names(s), name, gc_name.p as u64, gc_name.n) {
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+fn send_check(sm: u64) {
+    let s: *mut sema.Sema = sm as *mut sema.Sema
+    if !has_bound_types(s) {
+        return
+    }
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    var known: Vec[u32] = vec_new[u32]()
+    var fi: usize = 0
+    while fi < ast.fn_count(b) {
+        vec_push[u32](&known, 0)
+        fi = fi + 1
+    }
+    let count: usize = sema.sema_ty_count(s)
+    var e: u32 = 0
+    while (e as usize) < count {
+        if ast.e_kind(b, e) == ast.E_CALL && ast.e_number(b, e) == 0 {
+            let sinks: u32 = sinks_of_call(s, &known, e)
+            if sinks != 0 {
+                check_call(s, e, sinks)
+            }
+        }
+        e = e + 1
+    }
+    vec_free[u32](&known)
+}

@@ -35,12 +35,6 @@ fn primitive(name: &str) -> Option<Cause> {
     exact.or_else(|| GENERIC_PRIMITIVES.iter().find(|(p, _)| name.starts_with(p))).map(|(_, c)| *c)
 }
 
-fn callee(name: &str, args: &[Expr], ty: &Types) -> Option<String> {
-    let Some(method) = crate::impls::method_name(name) else { return Some(name.to_string()) };
-    let recv = args.first().and_then(|a| ty.of(a))?;
-    crate::impls::target_of(ty.tcx, ty.fns, method, recv).map(|(full, _)| full)
-}
-
 fn is_slice_assign(name: &str) -> bool {
     crate::impls::method_name(name) == Some(crate::parser::SLICE_ASSIGN)
 }
@@ -59,7 +53,7 @@ impl<'a> Effects<'a> {
         if is_slice_assign(name) {
             return args.first().and_then(arg_path).map(|p| (p, Cause::Grown)).into_iter().collect();
         }
-        let Some(full) = callee(name, args, ty) else { return Vec::new() };
+        let Some(full) = crate::impls::call_target(ty.tcx, ty.fns, ty.tys, name, args) else { return Vec::new() };
         let effects = self.of_fn(&full, ty);
         let on = |e: &Effect| {
             let path = args.get(e.arg).and_then(arg_path)?;

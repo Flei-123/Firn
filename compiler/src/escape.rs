@@ -1071,9 +1071,25 @@ fn put(out: &mut Vec<(String, Span)>, name: &str, sp: Span) {
     }
 }
 
+/// The arms of a `match` live in a registry, not below the call.
+fn collect_arms(e: &Expr, out: &mut Vec<(String, Span)>) {
+    let ExprKind::Call(name, ..) = &e.kind else { return };
+    let Some(idx) = crate::sema_match::match_index_of(name) else { return };
+    crate::sema_match::with_match(idx, |info| {
+        for arm in &info.arms {
+            collect_locals(&arm.body, out);
+        }
+    });
+}
+
 fn collect_stmt(s: &Stmt, out: &mut Vec<(String, Span)>) {
     match s {
-        Stmt::Let { name, span, .. } => put(out, name, *span),
+        Stmt::Let { name, init, span, .. } => {
+            put(out, name, *span);
+            collect_arms(init, out);
+        }
+        Stmt::Assign { value, .. } | Stmt::Return { value: Some(value), .. } => collect_arms(value, out),
+        Stmt::Expr(e) => collect_arms(e, out),
         Stmt::If { then, els, .. } => {
             collect_locals(then, out);
             if let Some(e) = els {

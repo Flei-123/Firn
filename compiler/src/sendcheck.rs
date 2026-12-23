@@ -1,5 +1,12 @@
-use crate::ast::{Expr, ExprKind, Program};
+//! What may be handed to another thread (the `Send` side of SPEC 5.4).
+//!
+//! `SEND_SINKS` names the primitives. A function that passes its parameter on
+//! to one of them is a sink itself, so helpers and new thread APIs built on
+//! top of the table need no entry of their own.
+
+use crate::ast::{Expr, ExprKind, FnDecl, Program};
 use crate::diag::Span;
+use crate::fx::HashMap;
 use crate::gc;
 use crate::refparam::walk_exprs;
 use crate::sema::Checker;
@@ -18,6 +25,9 @@ const SEND_SINKS: &[(&str, &[usize])] = &[
     ("jobs__group_go", &[6]),
     ("pool__run_all", &[2]),
 ];
+
+/// Reference counters without atomics: two threads would lose updates. `Arc` is the shared form.
+const UNSYNCED_COUNTERS: &[&str] = &["RefCount__", "WeakRef__"];
 
 const MAX_DEPTH: u32 = 32;
 const MAX_POINTER_HOPS: u32 = 2;
@@ -38,10 +48,6 @@ pub(crate) fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
 
-fn sink_args(name: &str) -> Option<&'static [usize]> {
-    SEND_SINKS.iter().find(|(n, _)| *n == name).map(|(_, args)| *args)
-}
-
 fn strip_casts(e: &Expr) -> &Expr {
     match &e.kind {
         ExprKind::Cast(inner, _) => strip_casts(inner),
@@ -49,67 +55,143 @@ fn strip_casts(e: &Expr) -> &Expr {
     }
 }
 
-fn holds_gc(tcx: &TypeCtx, t: &Type, depth: u32, hops: u32) -> bool {
+#[derive(Clone, Copy, PartialEq)]
+enum Reason {
+    Collected,
+    Counted,
+}
+
+impl Reason {
+    fn text(self) -> &'static str {
+        match self {
+            Reason::Collected => "a collector object could be changed by two threads at once",
+            Reason::Counted => "its reference counter is not atomic, use an 'Arc'",
+        }
+    }
+}
+
+/// Why a value of this type must stay in its thread, if it must.
+fn bound_to_thread(tcx: &TypeCtx, t: &Type, depth: u32, hops: u32) -> Option<Reason> {
     if depth > MAX_DEPTH {
-        return false;
+        return None;
     }
     if gc::is_gc_ref(t) {
-        return true;
+        return Some(Reason::Collected);
     }
     match t {
-        Type::Struct(i) => tcx
-            .structs
-            .get(*i)
-            .is_some_and(|s| s.fields.iter().any(|f| holds_gc(tcx, &f.ty, depth + 1, hops))),
-        Type::Array(inner, _) => holds_gc(tcx, inner, depth + 1, hops),
-        Type::Ptr { inner, .. } => hops < MAX_POINTER_HOPS && holds_gc(tcx, inner, depth + 1, hops + 1),
-        _ => false,
+        Type::Struct(i) => {
+            let s = tcx.structs.get(*i)?;
+            if UNSYNCED_COUNTERS.iter().any(|p| s.name.starts_with(p)) {
+                return Some(Reason::Counted);
+            }
+            s.fields.iter().find_map(|f| bound_to_thread(tcx, &f.ty, depth + 1, hops))
+        }
+        Type::Array(inner, _) => bound_to_thread(tcx, inner, depth + 1, hops),
+        Type::Ptr { inner, .. } if hops < MAX_POINTER_HOPS => bound_to_thread(tcx, inner, depth + 1, hops + 1),
+        _ => None,
+    }
+}
+
+/// Without such a type in the program there is nothing to find.
+fn has_bound_types(tcx: &TypeCtx) -> bool {
+    tcx.structs.iter().any(|s| s.name.starts_with("gc ") || UNSYNCED_COUNTERS.iter().any(|p| s.name.starts_with(p)))
+}
+
+/// Which arguments of a function end up in another thread.
+struct Sinks<'a> {
+    ck: &'a Checker<'a>,
+    funcs: HashMap<&'a str, &'a FnDecl>,
+    known: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> Sinks<'a> {
+    fn new(ck: &'a Checker<'a>, prog: &'a Program) -> Self {
+        let mut known: HashMap<&'a str, Vec<usize>> = HashMap::default();
+        for (name, args) in SEND_SINKS {
+            known.insert(name, args.to_vec());
+        }
+        let mut funcs: HashMap<&'a str, &'a FnDecl> = HashMap::default();
+        for f in &prog.funcs {
+            funcs.entry(f.name.as_str()).or_insert(f);
+        }
+        Sinks { ck, funcs, known }
+    }
+
+    fn of_call(&mut self, name: &str, args: &[Expr]) -> Vec<usize> {
+        let ck = self.ck;
+        match crate::impls::call_target(&ck.tcx, &ck.fns, &ck.expr_types, name, args) {
+            Some(full) => self.of(&full),
+            None => Vec::new(),
+        }
+    }
+
+    fn of(&mut self, name: &str) -> Vec<usize> {
+        if let Some(k) = self.known.get(name) {
+            return k.clone();
+        }
+        let Some((&key, &f)) = self.funcs.get_key_value(name) else { return Vec::new() };
+        // A recursive call finds this empty entry: it adds nothing new.
+        self.known.insert(key, Vec::new());
+        let mut found: Vec<usize> = Vec::new();
+        if f.extern_info.is_none() && !f.params.is_empty() {
+            walk_exprs(&f.body, &mut |e| self.passed_on(f, e, &mut found));
+        }
+        self.known.insert(key, found.clone());
+        found
+    }
+
+    fn passed_on(&mut self, f: &FnDecl, e: &Expr, found: &mut Vec<usize>) {
+        let ExprKind::Call(name, args, _) = &e.kind else { return };
+        for i in self.of_call(name, args) {
+            let Some(ExprKind::Ident(n)) = args.get(i).map(|a| &strip_casts(a).kind) else { continue };
+            if let Some(p) = f.params.iter().position(|p| p.name == *n) {
+                if !found.contains(&p) {
+                    found.push(p);
+                }
+            }
+        }
     }
 }
 
 fn gc_capture(tcx: &TypeCtx, e: &Expr) -> Option<String> {
     let ExprKind::Lambda(decl) = &strip_casts(e).kind else { return None };
     let info = crate::fnval::closure_info(decl.id)?;
-    info.captures.iter().find(|c| holds_gc(tcx, &c.ty, 0, 0)).map(|c| c.name.clone())
+    info.captures.iter().find(|c| bound_to_thread(tcx, &c.ty, 0, 0) == Some(Reason::Collected)).map(|c| c.name.clone())
+}
+
+fn check_call(ck: &Checker, sinks: &mut Sinks, name: &str, args: &[Expr], errors: &mut Vec<(Span, String)>) {
+    let indexes = sinks.of_call(name, args);
+    if indexes.is_empty() {
+        return;
+    }
+    for arg in args {
+        if let Some(captured) = gc_capture(&ck.tcx, arg) {
+            let msg = format!(
+                "this closure captures '{captured}', a collector object, and cannot be sent to another thread"
+            );
+            errors.push((arg.span, msg));
+        }
+    }
+    for i in indexes {
+        let Some(source) = args.get(i).map(strip_casts) else { continue };
+        let Some(t) = ck.expr_types.get(source.id as usize) else { continue };
+        if let Some(why) = bound_to_thread(&ck.tcx, t, 0, 0) {
+            let msg = format!("'{}' cannot be sent to another thread: {}", ck.tcx.name_of(t), why.text());
+            errors.push((source.span, msg));
+        }
+    }
 }
 
 pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
-    if !ENABLED.load(Ordering::Relaxed) {
+    if !ENABLED.load(Ordering::Relaxed) || !has_bound_types(&ck.tcx) {
         return;
     }
     let mut errors: Vec<(Span, String)> = Vec::new();
-    for f in &prog.funcs {
-        if f.extern_info.is_some() {
-            continue;
-        }
+    let mut sinks = Sinks::new(ck, prog);
+    for f in prog.funcs.iter().filter(|f| f.extern_info.is_none()) {
         walk_exprs(&f.body, &mut |e| {
-            let ExprKind::Call(name, args, _) = &e.kind else { return };
-            let Some(indexes) = sink_args(name) else { return };
-            for arg in args {
-                if let Some(captured) = gc_capture(&ck.tcx, arg) {
-                    errors.push((
-                        arg.span,
-                        format!(
-                            "this closure captures '{}', a collector object, and cannot be sent to another thread",
-                            captured
-                        ),
-                    ));
-                }
-            }
-            for i in indexes {
-                let Some(arg) = args.get(*i) else { continue };
-                let source = strip_casts(arg);
-                let Some(t) = ck.expr_types.get(source.id as usize) else { continue };
-                if !holds_gc(&ck.tcx, t, 0, 0) {
-                    continue;
-                }
-                errors.push((
-                    source.span,
-                    format!(
-                        "'{}' cannot be sent to another thread: a collector object could be changed by two threads at once",
-                        ck.tcx.name_of(t)
-                    ),
-                ));
+            if let ExprKind::Call(name, args, _) = &e.kind {
+                check_call(ck, &mut sinks, name, args, &mut errors);
             }
         });
     }

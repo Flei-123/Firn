@@ -609,6 +609,19 @@ pub(crate) fn target_of(
     Some((full, will_ptr && !is_ptr))
 }
 
+/// The function a checked call reaches, also through a method name.
+pub(crate) fn call_target(
+    tcx: &TypeCtx,
+    fns: &HashMap<String, FnSig>,
+    tys: &[Type],
+    name: &str,
+    args: &[Expr],
+) -> Option<String> {
+    let Some(method) = method_name(name) else { return Some(name.to_string()) };
+    let recv = tys.get(args.first()?.id as usize)?;
+    target_of(tcx, fns, method, recv).map(|(full, _)| full)
+}
+
 /// The same for the lowering, which holds the finished `TypeInfo`.
 pub(crate) fn target(info: &TypeInfo, method: &str, recv: &Type) -> Option<(String, bool)> {
     target_of(&info.tcx, &info.fns, method, recv)

@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MPL-2.0
+// Every call inside a function body, closures and `match` arms included, in
+// source order. The checks that follow a value into a callee (borrow_effects,
+// send) build on it. Twin of refparam.rs::walk_exprs.
+
+import rt
+import vec
+import intern
+import ast
+import pattern
+
+export { fn_calls, expr_children }
+
+const NOTHING: u32 = 4294967295
+
+struct Walk {
+    b: u64,
+    it: u64,
+    pm: u64,
+    out: u64,
+}
+
+fn tree(w: *mut Walk) -> *mut ast.Tree { return (*w).b as *mut ast.Tree }
+
+// Appends the call nodes of the function `fi` to `out`; `pm` is the pattern registry.
+fn fn_calls(b: *mut ast.Tree, it: *mut intern.Interner, pm: u64, fi: u32, out: *mut Vec[u32]) {
+    unsafe {
+        var w: Walk = Walk { b: b as u64, it: it as u64, pm: pm, out: out as u64 }
+        walk_block(&w, ast.fn_body(b, fi as usize))
+    }
+}
+
+fn walk_block(w: *mut Walk, bi: u32) {
+    let b: *mut ast.Tree = tree(w)
+    var k: u32 = 0
+    while k < ast.b_len(b, bi) {
+        walk_stmt(w, ast.slist_at(b, ast.b_off(b, bi) + k))
+        k = k + 1
+    }
+}
+
+fn walk_stmt(w: *mut Walk, s: u32) {
+    let b: *mut ast.Tree = tree(w)
+    let k: u32 = ast.s_kind(b, s)
+    if k == ast.S_LET || k == ast.S_VAR {
+        walk_expr(w, ast.s_c(b, s))
+    } else if k == ast.S_ZUW || k == ast.S_ZUWOP {
+        walk_expr(w, ast.s_a(b, s))
+        walk_expr(w, ast.s_b(b, s))
+    } else if k == ast.S_STEP || k == ast.S_EXPR {
+        walk_expr(w, ast.s_a(b, s))
+    } else if k == ast.S_IF {
+        walk_expr(w, ast.s_a(b, s))
+        walk_block(w, ast.s_b(b, s))
+        if ast.s_c(b, s) != NOTHING {
+            walk_stmt(w, ast.s_c(b, s))
+        }
+    } else if k == ast.S_WHILE {
+        walk_expr(w, ast.s_a(b, s))
+        walk_block(w, ast.s_b(b, s))
+    } else if k == ast.S_FOR {
+        walk_expr(w, ast.s_b(b, s))
+        walk_expr(w, ast.s_c(b, s))
+        walk_block(w, ast.s_d(b, s))
+    } else if k == ast.S_RET {
+        if ast.s_a(b, s) != NOTHING {
+            walk_expr(w, ast.s_a(b, s))
+        }
+    } else if k == ast.S_BLOCK {
+        walk_block(w, ast.s_a(b, s))
+    } else if k == ast.S_DEFER || k == ast.S_ERRDEFER {
+        walk_stmt(w, ast.s_a(b, s))
+    }
+}
+
+fn walk_expr(w: *mut Walk, x: u32) {
+    let b: *mut ast.Tree = tree(w)
+    let k: u32 = ast.e_kind(b, x)
+    if k == ast.E_LAMBDA {
+        let fi: i64 = ast.fn_find(b, ast.e_a(b, x))
+        if fi >= 0 {
+            walk_block(w, ast.fn_body(b, fi as usize))
+        }
+        return
+    }
+    if k == ast.E_CALL {
+        unsafe {
+            let it: *mut intern.Interner = (*w).it as *mut intern.Interner
+            if pattern.pat_is_matchname(it, ast.e_a(b, x)) {
+                walk_match(w, pattern.pat_match_number(it, ast.e_a(b, x)))
+                return
+            }
+            vec_push[u32]((*w).out as *mut Vec[u32], x)
+        }
+    }
+    var kids: Vec[u32] = vec_new[u32]()
+    expr_children(b, x, &kids)
+    var i: usize = 0
+    while i < vec_len[u32](&kids) {
+        walk_expr(w, vec_at[u32](&kids, i))
+        i = i + 1
+    }
+    vec_free[u32](&kids)
+}
+
+fn walk_match(w: *mut Walk, mi: u32) {
+    let pm: *mut pattern.Pat = (*w).pm as *mut pattern.Pat
+    if mi as usize >= pattern.pat_match_count(pm) {
+        return
+    }
+    walk_expr(w, pattern.pat_m_subj(pm, mi))
+    var i: u32 = 0
+    while i < pattern.pat_m_alen(pm, mi) {
+        walk_block(w, pattern.pat_a_block(pm, pattern.pat_m_aoff(pm, mi) + i))
+        i = i + 1
+    }
+}
+
+// The direct sub-expressions of `x`, in source order.
+fn expr_children(b: *mut ast.Tree, x: u32, out: *mut Vec[u32]) {
+    let k: u32 = ast.e_kind(b, x)
+    if k == ast.E_CALL || k == ast.E_SYSCALL || k == ast.E_ALIT {
+        var i: u32 = 0
+        while i < ast.e_c(b, x) {
+            vec_push[u32](out, ast.child_at(b, ast.e_b(b, x) + i))
+            i = i + 1
+        }
+    } else if k == ast.E_SLIT {
+        var m: u32 = 0
+        while m < ast.e_c(b, x) {
+            vec_push[u32](out, ast.child_at(b, ast.e_b(b, x) + m * 2 + 1))
+            m = m + 1
+        }
+    } else if k == ast.E_IFEX {
+        vec_push[u32](out, ast.e_a(b, x))
+        vec_push[u32](out, ast.e_b(b, x))
+        vec_push[u32](out, ast.e_c(b, x))
+    } else if k == ast.E_UN {
+        vec_push[u32](out, ast.e_b(b, x))
+    } else if k == ast.E_BIN {
+        vec_push[u32](out, ast.e_b(b, x))
+        vec_push[u32](out, ast.e_c(b, x))
+    } else if k == ast.E_FIELD || k == ast.E_AS || k == ast.E_TEXT {
+        vec_push[u32](out, ast.e_a(b, x))
+    } else if k == ast.E_IDX || k == ast.E_AWDH {
+        vec_push[u32](out, ast.e_a(b, x))
+        vec_push[u32](out, ast.e_b(b, x))
+    }
+}

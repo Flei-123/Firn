@@ -9,11 +9,11 @@ import intern
 import ast
 import types
 import sema
-import pattern
+import fncalls
 import borrow_state
 import borrow_views
 
-export { Effects, effects_new, effects_free, effects_of_call, expr_children }
+export { Effects, effects_new, effects_free, effects_of_call }
 
 const NOTHING: u32 = 4294967295
 // Deeper paths are not followed: a recursive type would never end.
@@ -126,7 +126,7 @@ fn of_fn(c: *mut borrow_state.Ctx, f: *mut Effects, fi: u32) {
         return
     }
     var body: Body = Body { fi: fi, found: vec_new[u64]() }
-    walk_block(c, f, &body, ast.fn_body(borrow_state.ctx_tree(c), fi as usize))
+    note_calls(c, f, &body)
     vec_set[u32](&(*f).start, fi as usize, vec_len[u64](&(*f).recs) as u32 + 1)
     vec_set[u32](&(*f).count, fi as usize, (vec_len[u64](&body.found) / EFF) as u32)
     vec_extend_bits[u64](&(*f).recs, &body.found)
@@ -147,6 +147,17 @@ fn takes_pointer(c: *mut borrow_state.Ctx, fi: u32) -> bool {
         k = k + 1
     }
     return false
+}
+
+fn note_calls(c: *mut borrow_state.Ctx, f: *mut Effects, w: *mut Body) {
+    var calls: Vec[u32] = vec_new[u32]()
+    fncalls.fn_calls(borrow_state.ctx_tree(c), borrow_state.ctx_names(c), sema.sema_mu((*c).sm as *mut sema.Sema), (*w).fi, &calls)
+    var i: usize = 0
+    while i < vec_len[u32](&calls) {
+        note_call(c, f, w, vec_at[u32](&calls, i))
+        i = i + 1
+    }
+    vec_free[u32](&calls)
 }
 
 fn note_call(c: *mut borrow_state.Ctx, f: *mut Effects, w: *mut Body, x: u32) {
@@ -193,121 +204,4 @@ fn field_depth(it: *mut intern.Interner, path: u32) -> usize {
         i = i + 1
     }
     return dots
-}
-
-// ------------------------------------------------- every call of a function
-
-fn walk_block(c: *mut borrow_state.Ctx, f: *mut Effects, w: *mut Body, bi: u32) {
-    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
-    var k: u32 = 0
-    while k < ast.b_len(b, bi) {
-        walk_stmt(c, f, w, ast.slist_at(b, ast.b_off(b, bi) + k))
-        k = k + 1
-    }
-}
-
-fn walk_stmt(c: *mut borrow_state.Ctx, f: *mut Effects, w: *mut Body, s: u32) {
-    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
-    let k: u32 = ast.s_kind(b, s)
-    if k == ast.S_LET || k == ast.S_VAR {
-        walk_expr(c, f, w, ast.s_c(b, s))
-    } else if k == ast.S_ZUW || k == ast.S_ZUWOP {
-        walk_expr(c, f, w, ast.s_a(b, s))
-        walk_expr(c, f, w, ast.s_b(b, s))
-    } else if k == ast.S_STEP || k == ast.S_EXPR {
-        walk_expr(c, f, w, ast.s_a(b, s))
-    } else if k == ast.S_IF {
-        walk_expr(c, f, w, ast.s_a(b, s))
-        walk_block(c, f, w, ast.s_b(b, s))
-        if ast.s_c(b, s) != NOTHING {
-            walk_stmt(c, f, w, ast.s_c(b, s))
-        }
-    } else if k == ast.S_WHILE {
-        walk_expr(c, f, w, ast.s_a(b, s))
-        walk_block(c, f, w, ast.s_b(b, s))
-    } else if k == ast.S_FOR {
-        walk_expr(c, f, w, ast.s_b(b, s))
-        walk_expr(c, f, w, ast.s_c(b, s))
-        walk_block(c, f, w, ast.s_d(b, s))
-    } else if k == ast.S_RET {
-        if ast.s_a(b, s) != NOTHING {
-            walk_expr(c, f, w, ast.s_a(b, s))
-        }
-    } else if k == ast.S_BLOCK {
-        walk_block(c, f, w, ast.s_a(b, s))
-    } else if k == ast.S_DEFER || k == ast.S_ERRDEFER {
-        walk_stmt(c, f, w, ast.s_a(b, s))
-    }
-}
-
-fn walk_expr(c: *mut borrow_state.Ctx, f: *mut Effects, w: *mut Body, x: u32) {
-    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
-    let k: u32 = ast.e_kind(b, x)
-    if k == ast.E_LAMBDA {
-        let fi: i64 = ast.fn_find(b, ast.e_a(b, x))
-        if fi >= 0 {
-            walk_block(c, f, w, ast.fn_body(b, fi as usize))
-        }
-        return
-    }
-    if k == ast.E_CALL {
-        if pattern.pat_is_matchname(borrow_state.ctx_names(c), ast.e_a(b, x)) {
-            walk_match(c, f, w, pattern.pat_match_number(borrow_state.ctx_names(c), ast.e_a(b, x)))
-            return
-        }
-        note_call(c, f, w, x)
-    }
-    var kids: Vec[u32] = vec_new[u32]()
-    expr_children(b, x, &kids)
-    var i: usize = 0
-    while i < vec_len[u32](&kids) {
-        walk_expr(c, f, w, vec_at[u32](&kids, i))
-        i = i + 1
-    }
-    vec_free[u32](&kids)
-}
-
-fn walk_match(c: *mut borrow_state.Ctx, f: *mut Effects, w: *mut Body, mi: u32) {
-    let pm: *mut pattern.Pat = sema.sema_mu((*c).sm as *mut sema.Sema) as *mut pattern.Pat
-    if mi as usize >= pattern.pat_match_count(pm) {
-        return
-    }
-    walk_expr(c, f, w, pattern.pat_m_subj(pm, mi))
-    var i: u32 = 0
-    while i < pattern.pat_m_alen(pm, mi) {
-        walk_block(c, f, w, pattern.pat_a_block(pm, pattern.pat_m_aoff(pm, mi) + i))
-        i = i + 1
-    }
-}
-
-// The direct sub-expressions of `x`, in source order.
-fn expr_children(b: *mut ast.Tree, x: u32, out: *mut Vec[u32]) {
-    let k: u32 = ast.e_kind(b, x)
-    if k == ast.E_CALL || k == ast.E_SYSCALL || k == ast.E_ALIT {
-        var i: u32 = 0
-        while i < ast.e_c(b, x) {
-            vec_push[u32](out, ast.child_at(b, ast.e_b(b, x) + i))
-            i = i + 1
-        }
-    } else if k == ast.E_SLIT {
-        var m: u32 = 0
-        while m < ast.e_c(b, x) {
-            vec_push[u32](out, ast.child_at(b, ast.e_b(b, x) + m * 2 + 1))
-            m = m + 1
-        }
-    } else if k == ast.E_IFEX {
-        vec_push[u32](out, ast.e_a(b, x))
-        vec_push[u32](out, ast.e_b(b, x))
-        vec_push[u32](out, ast.e_c(b, x))
-    } else if k == ast.E_UN {
-        vec_push[u32](out, ast.e_b(b, x))
-    } else if k == ast.E_BIN {
-        vec_push[u32](out, ast.e_b(b, x))
-        vec_push[u32](out, ast.e_c(b, x))
-    } else if k == ast.E_FIELD || k == ast.E_AS || k == ast.E_TEXT {
-        vec_push[u32](out, ast.e_a(b, x))
-    } else if k == ast.E_IDX || k == ast.E_AWDH {
-        vec_push[u32](out, ast.e_a(b, x))
-        vec_push[u32](out, ast.e_b(b, x))
-    }
 }
