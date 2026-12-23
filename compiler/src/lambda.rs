@@ -1119,11 +1119,17 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
                 if open && !cx.last_round && matches!(a.kind, ExprKind::Lambda(_)) {
                     continue; // its types arrive with the next round
                 }
-                let t = tys.as_ref().and_then(|v| v.get(i));
+                let t = tys.as_ref().and_then(|v| v.get(i)).filter(|_| i != 1 || !is_interpolation(name));
                 want(cx, a, t);
             }
         }
     }
+}
+
+/// `f"{x}"` is `fmt_value(chain, x)` until the type check picks the step for the type of `x`; the
+/// parameter type of the placeholder says nothing about `x`.
+fn is_interpolation(name: &str) -> bool {
+    crate::sema::fmt_value_head(name).or_else(|| crate::sema::fmt_spec_head(name)).is_some()
 }
 
 const SOME_NAME: &str = "Some";
