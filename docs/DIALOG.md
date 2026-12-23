@@ -140,7 +140,7 @@ same `run` functions without `dialogd`, or embed a dialog in its own window (`dl
 
 All four: keyboard and mouse, hover / focus / disabled states from the theme tokens (light, dark and the four themes of
 `themelist`), accessibility names (audit: 0 unnamed), texts in one catalogue place (`tr_*`), frames <= 16 ms (table below).
-`lib/fui/wave3.fi` still has the PICTURES (`draw_dialog`, `draw_filedialog`, `draw_colorpicker`); the interactive modules paint
+`lib/fui/controls/` still has the PICTURES (`draw_dialog`, `draw_filedialog`, `draw_colorpicker`); the interactive modules paint
 their own parts, so those three remain for callers that only want a picture.
 
 Hooks added to `lib/fui/app.fi` for custom controls (additive): `custom`, `ax`, `set_width`, `set_invalid`, `on_key`, `on_edit`,

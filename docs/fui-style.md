@@ -75,7 +75,7 @@ fn main(start: u64) -> i32 {
 
 ## Interaction defaults (audit, automatic)
 
-The retained widgets (`widget.fi` kinds drawn through `wave3.draw_any`) had no cursor zone at all and several kinds drew no hover or press change. `tools/fui/interact_main.fi` draws every interactive kind in the five states with the real renderer and compares pixels, and asks `cursorreq` what the cursor is over the widget. Before the fix (the first run of the tool):
+The retained widgets (`widget.fi` kinds drawn through `ctl_anydraw.draw_any`) had no cursor zone at all and several kinds drew no hover or press change. `tools/fui/interact_main.fi` draws every interactive kind in the five states with the real renderer and compares pixels, and asks `cursorreq` what the cursor is over the widget. Before the fix (the first run of the tool):
 
 | kind | hover | press | focus ring | disabled | pointer cursor | not-allowed cursor |
 |---|---|---|---|---|---|---|

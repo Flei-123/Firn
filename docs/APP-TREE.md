@@ -362,7 +362,7 @@ Line numbers are for Firn `main` 7fbd6a39.
 | **Identity** | `node_set_id` (551), `scene_find_id` (1455) | Optional `u32` id per node, **not checked for uniqueness**; lookup is linear. The node *number* changes whenever a rebuild adds nodes in a different order. |
 | **Animation** | `lib/fui/anim.fi` (`ANIM_MAX = 32`, 428) | Tweens, springs and transitions; `wait_ms` sleeps when idle. |
 | **Long lists** | `lib/fui/viewport.fi` | A clipped scroll area; the app builds the visible rows (virtualisation by hand). |
-| **Model / paint** | `control.fi` S1; `render.fi`, `wave2/3.fi`; `node_set_draw` | Event logic is drawing-free and testable. A node holds model, style and layout; painting is done by the render modules. Custom painters may paint anything (unknown ink bounds). |
+| **Model / paint** | `control.fi` S1; `render.fi`, `controls/`; `node_set_draw` | Event logic is drawing-free and testable. A node holds model, style and layout; painting is done by the render modules. Custom painters may paint anything (unknown ink bounds). |
 | **Who uses the tree** | `grep` over the repos | gallery9, CodeHub (branch `fui-codehub`; rebuilds ~70 nodes **every frame**, `examples/codehub/codehub.fi` 25–27), x11demo, fuidemo, the web host `lib/plat/web.fi`, and `fui.app` (branch `fui-app`, where every widget id is its node number). **Not** FirnChat, OpenPlan's canvas, `lib/fuishell` (dock, file chooser) or OrientOS (own `wlib`, fUi r41). Those paint with fUi but are invisible to the tree. |
 | **Web** | `lib/plat/web.fi`, `firn.js` | Canvas only; **no ARIA mirror**. A transparent `<textarea>` lies over the painted text field for IME (Firn r135), which is a precedent for a DOM mirror. |
 

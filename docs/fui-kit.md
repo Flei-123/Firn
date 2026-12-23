@@ -1,7 +1,7 @@
 # The fUi app kit (`lib/fui/kit.fi`)
 
 What a launcher-style program needs on top of the desktop controls of
-`wave2.fi` / `wave3.fi`. One file, immediate mode: every frame the program
+`controls/` / `controls/`. One file, immediate mode: every frame the program
 calls `*_draw(ctx, ...)` with the state it keeps, and `*_hit` answers which
 piece is at a point **from the same geometry** that painted it.
 
@@ -9,15 +9,15 @@ piece is at a point **from the same geometry** that painted it.
 
 | need | already in fUi | in the kit |
 |---|---|---|
-| button, checkbox, radio, toggle, slider, dropdown, scrollbar, menu, tooltip | `wave2.fi` | -- (not repeated) |
+| button, checkbox, radio, toggle, slider, dropdown, scrollbar, menu, tooltip | `controls/` | -- (not repeated) |
 | text field, text area, undo, selection | `editor.fi`, `textarea.fi`, `render.draw_textfield` | the search field wraps them |
-| list view, table, tree, card, badge, dialog frame, file/colour/date dialogs | `wave3.fi`, `listrow.fi` | -- |
+| list view, table, tree, card, badge, dialog frame, file/colour/date dialogs | `controls/`, `listrow.fi` | -- |
 | scrolling | `viewport.fi` | the tile grid and the Markdown view use it |
 | Lucide symbols | `lucide.fi` + `icons.fi` (74) | 19 more (play, package, puzzle, layout-grid, library, triangle-alert, loader-circle, folder-open, gamepad-2, server, hard-drive, circle-x, file-text, rocket, sparkles, layers, list, terminal, box) |
-| progress bar | `wave2.draw_progress` (no text) | bar with a label that reads on fill and track, indeterminate sweep |
-| tabs | `wave2.draw_tab` (text only) | tab bar with symbol, label, count badge |
+| progress bar | `ctl_progressbar.draw_progress` (no text) | bar with a label that reads on fill and track, indeterminate sweep |
+| tabs | `ctl_tabstrip.draw_tab` (text only) | tab bar with symbol, label, count badge |
 | **toast / snackbar** | -- | `toasts_*` |
-| **modal with focus trap** | dialog frame + scrim in `wave3` (no trap) | `modal_*` + `ring_next` |
+| **modal with focus trap** | dialog frame + scrim in `ctl_dialog` (no trap) | `modal_*` + `ring_next` |
 | **sidebar navigation** | -- | `nav_*` |
 | **tile grid, avatar** | `KIND_TILE` (a button) | `grid_*`, `avatar_draw` |
 | **search field with clear button** | -- | `search_*` |

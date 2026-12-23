@@ -272,14 +272,14 @@ UI library from a drawing library:
 
 | Module | What it is |
 |---|---|
-| `lib/fui/viewport.fi` | The scroll viewport: a cut-out with its own size over content of any size, **real clipping** through `canvas.clip_push_rect` (no second clip), wheel and keyboard scrolling, scrollbars whose thumb length follows from cut-out/content (computed in `wave2.scrollbar_thumb`, the one place), kinetic fling as a plain `anim.Animation` (no second clock), `viewport_ensure_visible`, and a hit test that accounts for the offset |
+| `lib/fui/viewport.fi` | The scroll viewport: a cut-out with its own size over content of any size, **real clipping** through `canvas.clip_push_rect` (no second clip), wheel and keyboard scrolling, scrollbars whose thumb length follows from cut-out/content (computed in `ctl_scrollbar.scrollbar_thumb`, the one place), kinetic fling as a plain `anim.Animation` (no second clock), `viewport_ensure_visible`, and a hit test that accounts for the offset |
 | `lib/fui/scene.fi` | The tree: nodes with kind, `id`, classes, children and style, walked in four separated passes -- style, measure (`render.pref_of`), layout (`flex.flex_layout`), draw. No node may change its size while drawing; `scene_size_drift` counts every attempt and the check reads that number |
 | `lib/fui/sheet.fi` | The style sheet, built **in source** (no CSS parser -- `lib/browser` already has one): rules "selector -> style values", selecting by kind, id, class, state and ancestry, merged by a specificity that is worked out (id 10000 &gt; class 100 &gt; kind 1, ties go to the later rule), plus inheritance of exactly four values (`INHERIT_MASK` = 36996: colour, font size, font id, line height) |
 
 None of the three recomputes anything that already exists: flexbox from
 `flex.fi`, time and easing from `anim.fi`, matrices from
 `lib/svg/matrix.fi` through `transform.fi`, measuring and drawing from
-`render.fi`/`wave2`/`wave3`.
+`render.fi`, `controls/`.
 
 Their checks are sections 18b, 18c and 18d of the acceptance run
 (`viewport_main.fi`, `sheet_main.fi`, `scene_main.fi`), all numeric:
@@ -394,7 +394,7 @@ which program writes it.
 | File in `.gauntlet-shots/` | written by | what it has to show |
 |---|---|---|
 | `01/02-wave1-grundelemente-{hell,dunkel}.png` | `tools/fui/gallery_main.fi` | bar 5: button in five states, six style looks, label alignment and sizes, the box with the stretchy address field (the address stands there COMPLETE, measured against the field), the 6x2 grid, the window buttons from the core at 1x/2x/3x -- nothing overlaps, nothing is cut off, readable in light AND dark |
-| `03/04-wave2-widgets-{hell,dunkel}.png` | `tools/fui/gallery2_main.fi` | bar 5: checkbox, radio, switch, slider, progress, spinner, tooltip, tabs, menu -- each at its measured size, the tooltip without the grey box behind it, and **the switch without a grey slab behind its label**: `KIND_TOGGLE` stood in both branches of `render.def_bg_state`/`def_bg`, so the documented rule ("it colours its box, not its row") silently lost to the order of the tests. Measured in these two pictures, in the strip above the pill (y 282..288, x 150..599): **2830 foreign pixels before, 51 after** in light, 2832 -> 51 in dark -- what is left is the edge of the pill itself. The check for it is section 10 of `tools/fui/wave2_main.fi`, on a real canvas and with the counter-proof that a BUTTON of the same size does carry 790 points of surface |
+| `03/04-wave2-widgets-{hell,dunkel}.png` | `tools/fui/gallery2_main.fi` | bar 5: checkbox, radio, switch, slider, progress, spinner, tooltip, tabs, menu -- each at its measured size, the tooltip without the grey box behind it, and **the switch without a grey slab behind its label**: `KIND_TOGGLE` stood in both branches of `render.def_bg_state`/`def_bg`, so the documented rule ("it colours its box, not its row") silently lost to the order of the tests. Measured in these two pictures, in the strip above the pill (y 282..288, x 150..599): **2830 foreign pixels before, 51 after** in light, 2832 -> 51 in dark -- what is left is the edge of the pill itself. The check for it is section 10 of `tools/fui/basiccontrols_main.fi`, on a real canvas and with the counter-proof that a BUTTON of the same size does carry 790 points of surface |
 | `05/06-wave3-widgets-{hell,dunkel}.png` | `tools/fui/gallery3_main.fi` | bar 5: list, table, tree, card, badges, date and colour picker, modal dialog over the scrim -- and the dialog/menu shadow that `render` takes from `effect.drop_shadow_round` |
 | `07/08-text-{hell,dunkel}.png` | `tools/fui/gallery4_main.fi` | bar 5: line breaking, ellipsis, outline and text shadow -- no text runs out of its box |
 | `09/10-bild-svg-{hell,dunkel}.png` | `tools/fui/artshow_main.fi` | the round BILD+SVG: the same SVG re-rastered per size (12..64) instead of scaled, `currentColor`, pictures with alpha over four grounds |

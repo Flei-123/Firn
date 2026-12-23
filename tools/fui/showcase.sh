@@ -59,45 +59,45 @@ done
 "$FIRNC" --opt-level=dev -o "$T/glasspane" tools/fui/glasspane_main.fi
 "$T/glasspane" shot "$T/img" > /dev/null
 
-# WAVE 5 (lib/fui/wave5.fi): rating, chips, segmented, skeleton, chart, page dots, pager -- light, dark, RTL
-"$FIRNC" --opt-level=dev -o "$T/wave5" tools/fui/wave5_main.fi
-"$T/wave5" "$T/img" > /dev/null
+# DISPLAY CONTROLS (lib/fui/controls/): rating, chips, segmented, skeleton, chart, page dots, pager -- light, dark, RTL
+"$FIRNC" --opt-level=dev -o "$T/displaycontrols" tools/fui/displaycontrols_main.fi
+"$T/displaycontrols" "$T/img" > /dev/null
 
-# WAVE 6 (lib/fui/wave6.fi): property grid + half-open modal bottom sheet with a grid as body -- light, dark
-"$FIRNC" --opt-level=dev -o "$T/wave6" tools/fui/wave6_main.fi
-"$T/wave6" "$T/img" > /dev/null
+# SHEET + GRID (lib/fui/controls/): property grid + half-open modal bottom sheet with a grid as body -- light, dark
+"$FIRNC" --opt-level=dev -o "$T/sheetgrid" tools/fui/sheetgrid_main.fi
+"$T/sheetgrid" "$T/img" > /dev/null
 
-# WAVE 7 (lib/fui/wave7.fi): range slider -- light, dark
-"$FIRNC" --opt-level=dev -o "$T/wave7" tools/fui/wave7_main.fi
-"$T/wave7" "$T/img" > /dev/null
+# RANGE SLIDER (lib/fui/controls/ctl_rangeslider.fi): range slider -- light, dark
+"$FIRNC" --opt-level=dev -o "$T/rangeslider" tools/fui/rangeslider_main.fi
+"$T/rangeslider" "$T/img" > /dev/null
 
-# WAVE 8 (lib/fui/wave8.fi): spinner, time picker, breadcrumb, info bar, stepper -- light, dark
-"$FIRNC" --opt-level=dev -o "$T/wave8" tools/fui/wave8_main.fi
-"$T/wave8" "$T/img" > /dev/null
+# STATUS CONTROLS (lib/fui/controls/): spinner, time picker, breadcrumb, info bar, stepper -- light, dark
+"$FIRNC" --opt-level=dev -o "$T/statuscontrols" tools/fui/statuscontrols_main.fi
+"$T/statuscontrols" "$T/img" > /dev/null
 
 # GRID in the ten-line API (appctl.grid): a form with spans, light, dark
 "$FIRNC" --opt-level=dev -o "$T/appgrid" tools/fui/appgrid_main.fi
 "$T/appgrid" "$T/img" > /dev/null
 
 # DRAG AND DROP (appctl.dnd_*): the drop marker between rows and the ghost at the pointer, light, dark
-"$FIRNC" --opt-level=dev -o "$T/appw10" tools/fui/appw10_main.fi
-"$T/appw10" "$T/img" > /dev/null
+"$FIRNC" --opt-level=dev -o "$T/appdnd" tools/fui/appdnd_main.fi
+"$T/appdnd" "$T/img" > /dev/null
 
 # TOOLBAR OVERFLOW (appctl.toolbar): narrow bar with "..." and the open panel, light, dark
 "$FIRNC" --opt-level=dev -o "$T/apptb" tools/fui/apptb_main.fi
 "$T/apptb" "$T/img" > /dev/null
 
 # TABLE (appctl.table): header sort arrow and the open cell editor, light, dark
-"$FIRNC" --opt-level=dev -o "$T/appw11" tools/fui/appw11_main.fi
-"$T/appw11" "$T/img" > /dev/null
+"$FIRNC" --opt-level=dev -o "$T/apptable" tools/fui/apptable_main.fi
+"$T/apptable" "$T/img" > /dev/null
 
-# WAVE 12 (appctl.datepicker / navview / tree): calendar range, expanded navigation pane, open tree, light, dark
-"$FIRNC" --opt-level=dev -o "$T/appw12" tools/fui/appw12_main.fi
-"$T/appw12" "$T/img" > /dev/null
+# CALENDAR + NAVIGATION (appctl.datepicker / navview / tree): calendar range, expanded navigation pane, open tree, light, dark
+"$FIRNC" --opt-level=dev -o "$T/appnavdate" tools/fui/appnavdate_main.fi
+"$T/appnavdate" "$T/img" > /dev/null
 
-# WAVE 13 (appctl.flyout / teaching_tip): flyout below its anchor, tip flipped below, light, dark
-"$FIRNC" --opt-level=dev -o "$T/appw13" tools/fui/appw13_main.fi
-"$T/appw13" "$T/img" > /dev/null
+# FLYOUT (appctl.flyout / teaching_tip): flyout below its anchor, tip flipped below, light, dark
+"$FIRNC" --opt-level=dev -o "$T/appflyout" tools/fui/appflyout_main.fi
+"$T/appflyout" "$T/img" > /dev/null
 
 # MOBILE TOKENS (webtheme): type steps, palette swatches, radii, shadows, bubble gradient, light, dark
 "$FIRNC" --opt-level=dev -o "$T/webtheme" tools/fui/webtheme_main.fi

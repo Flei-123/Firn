@@ -29,7 +29,7 @@ der Testwerkzeuge.** Am Dell wurde nichts geändert.
   (`lib/window/android.fi`), Web/WASM (`lib/plat/web.fi`), OrientOS (`lib/window/osum.fi`).
 * Zwei Modelle nebeneinander: (a) **Szenenbaum** (`scene.fi`: Box/Text/Bild/SVG/Widget, Stilblatt `sheet.fi`,
   Flex `flex.fi`, Ereignisweg capture/target/bubble `event.fi`, a11y `a11y.fi`) und (b) **Immediate-Mode-Teile**
-  (`kit.fi`, `wave2.fi`, `wave3.fi`, `markdownview.fi`), die der Aufrufer selbst pro Bild zeichnet und trifft.
+  (`kit.fi`, `controls/`, `controls/`, `markdownview.fi`), die der Aufrufer selbst pro Bild zeichnet und trifft.
 * Hochebene `fui.app` (`lib/fui/app.fi`, 10 Zeilen "Hello Window"): **nur** label, button, entry, textarea,
   list/list_item, row/column/spacer (Funktionsliste in `app.fi`). Alles andere ist heute Low-Level.
 * **Die Sprache hat keine Closures** (`docs/fui-quickstart.md`: "Firn has no closures, so Close gets a named function") —
@@ -60,20 +60,20 @@ der Testwerkzeuge.** Am Dell wurde nichts geändert.
 
 | # | Punkt | Status | Beleg | Aufwand | Nutzen |
 |---|---|---|---|---|---|
-| C1 | Button, Label, Checkbox, Radio, Toggle, Slider, Progress, Dropdown, Tabs, Toolbar, Menü(leiste), Tooltip, Trenner, Gruppe | **vorhanden** als Zeichner+Zustand (`widget.fi` KIND_* 1–22) — **aber nicht in `fui.app`** (dort nur Label/Button/Entry/Textarea/Liste) | `wave2.fi` (1299 Z.), `widget.fi`, `app.fi`, r89 | M (app-API) | 5 |
+| C1 | Button, Label, Checkbox, Radio, Toggle, Slider, Progress, Dropdown, Tabs, Toolbar, Menü(leiste), Tooltip, Trenner, Gruppe | **vorhanden** als Zeichner+Zustand (`widget.fi` KIND_* 1–22) — **aber nicht in `fui.app`** (dort nur Label/Button/Entry/Textarea/Liste) | `controls/` (1299 Z.), `widget.fi`, `app.fi`, r89 | M (app-API) | 5 |
 | C2 | Texteingabe einzeilig (Auswahl, Undo, Schreibmarke, Passwort-Maske, Kopierverbot) | **vorhanden** | `editor.fi`, `textbuf.fi`, r88/r99/r108 | — | 5 |
 | C3 | Mehrzeilig (Textarea) | **teilweise**: `textarea.fi` (771 Z.), `LINES_MAX 2048`; fui.app 4096 Oktett; Shift+Klick, bidi-Cursor, Layout-Cache >100 KB fehlen | r127, r132 | M | 5 |
 | C4 | RichText anzeigen/auswählen/kopieren | **vorhanden** (Spans, Links, Auswahl) — **editierbarer RichText: fehlt** | `richtext.fi` (1235 Z.), `docs/UI_EXTRAS.md` | L (Editor) | 3 |
-| C5 | Combobox (editierbar, Autovervollständigen) | **teilweise**: `draw_dropdown` (nicht editierbar); Rolle `combobox` nur in a11y | `wave2.fi:719`, `a11y.fi` | M | 4 |
+| C5 | Combobox (editierbar, Autovervollständigen) | **teilweise**: `draw_dropdown` (nicht editierbar); Rolle `combobox` nur in a11y | `controls/:719`, `a11y.fi` | M | 4 |
 | C6 | Liste | **teilweise**: `draw_list`, `listrow.fi`; **Tastatur (Pfeile/Enter), Mehrfachauswahl, Umbenennen, Virtualisierung fehlen** | r134, `docs/fui-list-rows.md` "Open" | M | 5 |
-| C7 | Tabelle (Spaltenkopf, Zeilen, Zellen) | **teilweise**: Zeichner da (`draw_table*`); Spalten ziehen, Sortieren, Zelle bearbeiten, Virtualisierung: **nicht gefunden** (grep `sort|resize` in wave3 → 0) | `wave3.fi` | M–L | 5 |
-| C8 | Baum | **teilweise**: `draw_tree/draw_twisty/draw_tree_row`; Tastaturnavigation, Drag-Umordnen, Lazy-Load: nicht gefunden | `wave3.fi` | M | 4 |
+| C7 | Tabelle (Spaltenkopf, Zeilen, Zellen) | **teilweise**: Zeichner da (`draw_table*`); Spalten ziehen, Sortieren, Zelle bearbeiten, Virtualisierung: **nicht gefunden** (grep `sort|resize` in wave3 → 0) | `controls/` | M–L | 5 |
+| C8 | Baum | **teilweise**: `draw_tree/draw_twisty/draw_tree_row`; Tastaturnavigation, Drag-Umordnen, Lazy-Load: nicht gefunden | `controls/` | M | 4 |
 | C9 | Tabs / Seitenleiste / Kacheln / Avatar / Suchfeld / Toast / modaler Dialog mit Fokusfalle | **vorhanden** | `kit.fi` (2242 Z.), `docs/fui-kit.md`, `kit_main.fi` | — | 4 |
-| C10 | Menüleiste, Menü, Kontextmenü, Untermenü-Pfeil | **teilweise**: Zeichnen vorhanden (`draw_menubar/menu/menu_item`, `submenu`-Marke). **Beschleuniger/Mnemonics (Alt+Buchstabe), Shortcut-Registry**: nicht gefunden. **Popups nur innerhalb des eigenen Fensters** (kein eigenes Toplevel-Popup gefunden) | `wave2.fi:889 ff.` | M | 5 |
-| C11 | Dialoge | **teilweise**: Dialograhmen + Scrim + Knöpfe + Datei-/Farb-/Datumsdialog als **fUi-eigene** Zeichner; **native** Dialoge fehlen (siehe P1) | `wave3.fi`, `lib/fuishell/filechooser.fi` | M | 4 |
-| C12 | Tooltip | **vorhanden** (Platzierung, ohne grauen Kasten) | `wave2.fi` `tooltip_place` | — | 3 |
-| C13 | Datum | **vorhanden** (`draw_datepicker`); **Zeit-Picker**, Bereich: **fehlt** (grep → 0) | `wave3.fi` | S | 3 |
-| C14 | Slider, Progress | **vorhanden**; Range-Slider (2 Griffe) nicht gefunden; Progress mit Text + unbestimmt: `kit.progress_draw` | `wave2.fi`, `kit.fi` | S | 3 |
+| C10 | Menüleiste, Menü, Kontextmenü, Untermenü-Pfeil | **teilweise**: Zeichnen vorhanden (`draw_menubar/menu/menu_item`, `submenu`-Marke). **Beschleuniger/Mnemonics (Alt+Buchstabe), Shortcut-Registry**: nicht gefunden. **Popups nur innerhalb des eigenen Fensters** (kein eigenes Toplevel-Popup gefunden) | `controls/:889 ff.` | M | 5 |
+| C11 | Dialoge | **teilweise**: Dialograhmen + Scrim + Knöpfe + Datei-/Farb-/Datumsdialog als **fUi-eigene** Zeichner; **native** Dialoge fehlen (siehe P1) | `controls/`, `lib/fuishell/filechooser.fi` | M | 4 |
+| C12 | Tooltip | **vorhanden** (Platzierung, ohne grauen Kasten) | `controls/` `tooltip_place` | — | 3 |
+| C13 | Datum | **vorhanden** (`draw_datepicker`); **Zeit-Picker**, Bereich: **fehlt** (grep → 0) | `controls/` | S | 3 |
+| C14 | Slider, Progress | **vorhanden**; Range-Slider (2 Griffe) nicht gefunden; Progress mit Text + unbestimmt: `kit.progress_draw` | `controls/`, `kit.fi` | S | 3 |
 | C15 | Splitter / Docking | **teilweise**: `fuishell/dock.fi` (875 Z., 4 Bereiche, Tabs, Splitter, Layout als JSON) + `Split`; Modell ohne Szenenbaum-/fui.app-Anbindung | `lib/fuishell/dock.fi` | M | 4 |
 | C16 | Mehrfenster | **teilweise**: Schicht kann es (`fuiwin.fi window_step/window_wait_many`); **fui.app: ein Fenster** (r89) | `docs/fui-quickstart.md` | M | 4 |
 | C17 | Drag & Drop **Datei auf Fenster** | **vorhanden** (X11 XDND v5, Win `WM_DROPFILES`) — Windows-Pfad nur Teil unter Wine bewiesen | `docs/DESKTOP.md` | — | 4 |

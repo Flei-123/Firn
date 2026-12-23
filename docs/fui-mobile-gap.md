@@ -52,7 +52,7 @@ NO setters for flex grow/shrink/basis, padding, margin, min/max. They exist only
 | `<svg>` / icons | yes: lucide 93 + uisvg | M1-b icon set of the web app |
 | `contenteditable` composer (auto-grow) | partly: textarea.fi; auto-grow height `area_height_pt` | M1-b TextField multiline grow |
 | Markdown + code block in bubbles | yes: markdownview.fi | M1-b `bubble` |
-| keyboard avoidance | partly: wave8m `insets_lift` (field above keyboard) | real-device test |
+| keyboard avoidance | partly: ctl_insets `insets_lift` (field above keyboard) | real-device test |
 | node budget | `SCENE_MAX 128`, `KIDS_MAX 64` per window (archive row 9, r102) | **GAP/P0**: lists must use vlist |
 
 ## 2. Archive table 'fUi Lueckenliste vs Qt/Flutter/...' (mobile-relevant rows, status then)

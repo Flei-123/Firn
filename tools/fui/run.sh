@@ -39,6 +39,15 @@ build() {
     "$FIRNC" --opt-level=dev -o "$W/$1" "tools/fui/$1_main.fi"
 }
 
+echo "== 0. MODULE NAMES SAY WHAT A FILE DOES =="
+sh tools/fui/check_module_names.sh
+mkdir -p "$W/nameprobe/lib/fui" "$W/nameprobe/tools/fui"
+: > "$W/nameprobe/lib/fui/wave14.fi"
+if sh tools/fui/check_module_names.sh "$W/nameprobe" > /dev/null; then
+    echo "  module name check accepts wave14.fi -- it has no teeth"
+    exit 1
+fi
+
 echo "== 1. THE CORE BUILDS FREESTANDING (profile kernel) =="
 # This is Justin's architecture: the same source in the kernel and in
 # the application. What is checked: that it builds AND that no syscall
@@ -180,19 +189,19 @@ build icons
 "$W/icons"
 
 echo
-echo "== 8. WAVE 1 AT THE PIXEL =="
-build wave1
-"$W/wave1"
+echo "== 8. BASE WIDGETS AT THE PIXEL =="
+build basewidgets
+"$W/basewidgets"
 
 echo
-echo "== 9. WAVE 2 AT THE PIXEL =="
-build wave2
-"$W/wave2"
+echo "== 9. BASIC CONTROLS AT THE PIXEL =="
+build basiccontrols
+"$W/basiccontrols"
 
 echo
-echo "== 10. WAVE 3/4 AT THE PIXEL =="
-build wave3
-"$W/wave3"
+echo "== 10. DATA CONTROLS AT THE PIXEL =="
+build datacontrols
+"$W/datacontrols"
 
 echo
 echo "== 10b. PICTURES AT THE PIXEL =="
@@ -305,7 +314,7 @@ echo "== 15. AFFINE ABBILDUNGEN UND DIE TREFFERPRUEFUNG =="
 # Known point images, the stack, the inverse mapping -- and the
 # click under rotation, which without the inverse mapping goes wide.
 # Section 16 of this file goes the NORMAL way: a button rotated by 24
-# degrees, painted with wave2.draw_any_xf (that is via
+# degrees, painted with ctl_basicdraw.draw_any_xf (that is via
 # render.draw_widget_xf), operated with control.mouse_down -- and the
 # point at which it was painted is the same one at which it is
 # hit. Without transform.tf_bind_panel exactly this click goes wide,
@@ -1029,7 +1038,7 @@ echo "         the kit in the accessibility tree, touch gestures, right-to-left,
 #   mdextras   syntax-coloured code blocks, select all / drag / word / block, copy text format
 #   anim       animated GIF + WebP against Pillow's frames and delays, loops, pause, big gaps
 #   kita11y    every kit part described into the a11y tree, the audit green, the dump
-#   wave5      rating, chips, segmented, skeleton, chart, page dots, pager: pixels, hits, dt-based motion, RTL
+#   displaycontrols  rating, chips, segmented, skeleton, chart, page dots, pager: pixels, hits, dt-based motion, RTL
 #   touch      tap / double tap / long press / pan / fling / pinch, the grid and the Markdown view
 #   kitrtl     every kit part mirrored: hit functions, decorations, keys; the default untouched
 #   qrview     the QR widget's pixels and that the painted picture reads back
@@ -1041,15 +1050,15 @@ build anim
 "$W/anim" | tail -n 3
 build kita11y
 "$W/kita11y" | tail -n 3
-# wave5: rating, chips, segmented, skeleton, chart, page dots, pager at the pixel (both themes, mirrored)
-build wave5
-"$W/wave5" | tail -n 3
-# wave7: Range-Slider (r146): snapping, ordering, press/drag/keys, mirrored, pixels
-build wave7
-"$W/wave7" | tail -n 3
-# appw5: the wave 5 controls in the ten-line API (appctl.rating / segmented / chips / skeleton / chart / pager)
-build appw5
-"$W/appw5" | tail -n 3
+# displaycontrols: rating, chips, segmented, skeleton, chart, page dots, pager at the pixel (both themes, mirrored)
+build displaycontrols
+"$W/displaycontrols" | tail -n 3
+# rangeslider: Range-Slider (r146): snapping, ordering, press/drag/keys, mirrored, pixels
+build rangeslider
+"$W/rangeslider" | tail -n 3
+# appdisplay: the display controls in the ten-line API (appctl.rating / segmented / chips / skeleton / chart / pager)
+build appdisplay
+"$W/appdisplay" | tail -n 3
 # W23-d: press wave on buttons (Shape.ripple + appctl.ripple_on) and the splitter as a scene node
 build ripplewire
 "$W/ripplewire" | tail -n 1 | grep -q "RIPPLEWIRE PASSED"
@@ -1057,27 +1066,27 @@ build splitnode
 "$W/splitnode" | tail -n 1 | grep -q "SPLITNODE PASSED"
 build kpview
 "$W/kpview" | tail -n 1 | grep -q "KPVIEW PASSED"
-# wave6: bottom sheet + property grid (geometry, hits, keys, drag, a11y twins)
-build wave6
-"$W/wave6" | tail -n 3
-# appw7: range slider + window timelines in the ten-line API (press/drag/keys, dt-based clock, reduced motion)
-build appw7
-"$W/appw7" | tail -n 3
-# appw8w: wave 8 controls (spinner, time picker, breadcrumb, info bar, stepper) in the ten-line API: keys, digits, wheel, clicks, a11y
-build appw8w
-"$W/appw8w" | tail -n 3 | grep -q "APPW8W PASSED"
+# sheetgrid: bottom sheet + property grid (geometry, hits, keys, drag, a11y twins)
+build sheetgrid
+"$W/sheetgrid" | tail -n 3
+# apprange: range slider + window timelines in the ten-line API (press/drag/keys, dt-based clock, reduced motion)
+build apprange
+"$W/apprange" | tail -n 3
+# appstatus: status controls (spinner, time picker, breadcrumb, info bar, stepper) in the ten-line API: keys, digits, wheel, clicks, a11y
+build appstatus
+"$W/appstatus" | tail -n 3 | grep -q "APPSTATUS PASSED"
 # appgrid: grid container in the ten-line API (appctl.grid: track words, cells, spans, gap, padding, RTL, inspector line, pictures)
 build appgrid
 "$W/appgrid" | tail -n 3 | grep -q "APPGRID PASSED"
-# appw12: wave 12 controls (calendar day / range, navigation view with hamburger, tree view) in the ten-line API: clicks, keys, a11y
-build appw12
-"$W/appw12" | tail -n 3 | grep -q "APPW12 PASSED"
-# appw13: flyout / teaching tip in the ten-line API (light dismiss, shield, keys, a11y nodes, pictures) + wave 12 additions (limits, nested nav, wheel)
-build appw13
-"$W/appw13" | tail -n 3 | grep -q "APPW13 PASSED"
-# appw8m: accordion (exclusive / free, click, Up/Down/Home/End, Enter, program side) in the ten-line API
-build appw8m
-"$W/appw8m" | tail -n 3 | grep -q "APPW8M PASSED"
+# appnavdate: date and navigation controls (calendar day / range, navigation view with hamburger, tree view) in the ten-line API: clicks, keys, a11y
+build appnavdate
+"$W/appnavdate" | tail -n 3 | grep -q "APPNAVDATE PASSED"
+# appflyout: flyout / teaching tip in the ten-line API (light dismiss, shield, keys, a11y nodes, pictures) + calendar / navigation additions (limits, nested nav, wheel)
+build appflyout
+"$W/appflyout" | tail -n 3 | grep -q "APPFLYOUT PASSED"
+# appaccordion: accordion (exclusive / free, click, Up/Down/Home/End, Enter, program side) in the ten-line API
+build appaccordion
+"$W/appaccordion" | tail -n 3 | grep -q "APPACCORDION PASSED"
 
 # appdark: a theme switch reaches resting widgets (button face + text keep WCAG AA after app.set_dark, both ways)
 build appdark
@@ -1105,9 +1114,9 @@ fi
 build apptb
 "$W/apptb" | tail -n 3 | grep -q "APPTB PASSED"
 
-# appw11: table in the ten-line API (header sort, cell cursor, in-place cell editor: F2 / Enter / typing / double click, Tab, Esc, read-only column, a11y)
-build appw11
-"$W/appw11" | tail -n 3 | grep -q "APPW11 PASSED"
+# apptable: table in the ten-line API (header sort, cell cursor, in-place cell editor: F2 / Enter / typing / double click, Tab, Esc, read-only column, a11y)
+build apptable
+"$W/apptable" | tail -n 3 | grep -q "APPTABLE PASSED"
 
 # tablex: caret by mouse click in the open cell editor (click / double click / drag) + table rows and cells in the a11y tree (model, dump, JSON, UIA elements, AT-SPI object count)
 build tablex
@@ -1121,18 +1130,18 @@ build uiatab
 build uitext
 "$W/uitext" | tail -n 3 | grep -q "UITEXT PASSED"
 
-# appw6: sheet overlay + property grid in the ten-line API (inline editor, edit callback, scroll, divider, a11y)
-build appw6
-"$W/appw6" | tail -n 3
-# appw8: editable combobox in the ten-line API (typing filters, Down/Up/Enter/Esc, click, shield, a11y rows, wheel, focus)
-build appw8
-"$W/appw8" | tail -n 3 | grep -q "APPW8 PASSED"
-# appw9: window size class in the ten-line API (classes, hysteresis, callback once per change, columns)
-build appw9
-"$W/appw9" | tail -n 3 | grep -q "APPW9 PASSED"
-# appw10: drag and drop (threshold, rows A to B, Ctrl copy, node target, Esc, edge scroll, keyboard, no double click from a drag)
-build appw10
-"$W/appw10" | tail -n 3 | grep -q "APPW10 PASSED"
+# appsheetgrid: sheet overlay + property grid in the ten-line API (inline editor, edit callback, scroll, divider, a11y)
+build appsheetgrid
+"$W/appsheetgrid" | tail -n 3
+# appcombobox: editable combobox in the ten-line API (typing filters, Down/Up/Enter/Esc, click, shield, a11y rows, wheel, focus)
+build appcombobox
+"$W/appcombobox" | tail -n 3 | grep -q "APPCOMBOBOX PASSED"
+# appsizeclass: window size class in the ten-line API (classes, hysteresis, callback once per change, columns)
+build appsizeclass
+"$W/appsizeclass" | tail -n 3 | grep -q "APPSIZECLASS PASSED"
+# appdnd: drag and drop (threshold, rows A to B, Ctrl copy, node target, Esc, edge scroll, keyboard, no double click from a drag)
+build appdnd
+"$W/appdnd" | tail -n 3 | grep -q "APPDND PASSED"
 # W16: mnemonics (Alt+letter, '&'), Tab order end to end, shortcut management
 build w16
 "$W/w16" | tail -n 3
@@ -1212,15 +1221,15 @@ build uistr
 "$W/uistr" | tail -n 3
 build dnd
 "$W/dnd" | tail -n 3
-# W28-d: wave 8 (spinner, time picker, breadcrumb, info bar, stepper) + models (accordion, toolbar overflow, cell edit, insets, density, text scale) + shortcut capture
-build wave8
-"$W/wave8" | tail -n 3
-# W42-c: wave 12 models + pixels (calendar day / range, navigation view, tree view), light + dark + RTL
-build wave12
-"$W/wave12" | tail -n 3 | grep -q "WAVE12 PASSED"
-# W44-b: wave 13 (flyout, teaching tip): placement/flip, keys, hit = geometry, pixels, light + dark + RTL
-build wave13
-"$W/wave13" | tail -n 3 | grep -q "WAVE13 PASSED"
+# W28-d: status controls (spinner, time picker, breadcrumb, info bar, stepper) + models (accordion, toolbar overflow, cell edit, insets, density, text scale) + shortcut capture
+build statuscontrols
+"$W/statuscontrols" | tail -n 3
+# W42-c: calendar / navigation models + pixels (calendar day / range, navigation view, tree view), light + dark + RTL
+build calendar_navview
+"$W/calendar_navview" | tail -n 3 | grep -q "CALENDAR_NAVVIEW PASSED"
+# W44-b: flyout (flyout, teaching tip): placement/flip, keys, hit = geometry, pixels, light + dark + RTL
+build flyout
+"$W/flyout" | tail -n 3 | grep -q "FLYOUT PASSED"
 # M1-c: webtheme (the web app's tokens, type scale, dark / light / system, accent, contrast, shadows) + the generator's drift check
 python3 -I tools/fui/gen_webtheme.py --check
 build webtheme

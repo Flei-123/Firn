@@ -819,7 +819,7 @@ Whoever needs another check hangs it in their OWN `*_main.fi`, not in a
 new file.
 
 NOBODY changes `lib/fui/core.fi`, `style.fi`, `layout.fi`, `theme.fi`,
-`painter.fi`, `render.fi`, `widget.fi`, `wave2.fi`, `wave3.fi`,
+`painter.fi`, `render.fi`, `widget.fi`, `controls/`, `controls/`,
 `lib/svg/*`, `lib/paint/*`. If an interface is not enough: work around it
 in your own module and name it in the report.
 
@@ -955,14 +955,14 @@ on it.
 
 | Module | exclusively these files |
 |---|---|
-| **viewport** | `lib/fui/viewport.fi`, `tools/fui/viewport_main.fi`, `lib/fui/wave2.fi` (ONLY the named extraction, see 3.1) |
+| **viewport** | `lib/fui/viewport.fi`, `tools/fui/viewport_main.fi`, `lib/fui/controls/` (ONLY the named extraction, see 3.1) |
 | **sheet** | `lib/fui/sheet.fi`, `tools/fui/sheet_main.fi` |
 | **scene** | `lib/fui/scene.fi`, `tools/fui/scene_main.fi` |
 | **gallery** | `tools/fui/gallery9_main.fi`, `tools/fui/gallery10_main.fi`, `tools/fui/scenedemo_main.fi`, `tools/fui/run.sh`, `LOGBOOK.md`, `ACCEPTANCE.md` |
 
 `PLAN.md` belongs to the lead. `lib/fui/core.fi`, `style.fi`, `layout.fi`,
 `flex.fi`, `anim.fi`, `effect.fi`, `transform.fi`, `render.fi`,
-`wave3.fi`, `lib/paint/*`, `lib/svg/*` and EVERY existing
+`controls/`, `lib/paint/*`, `lib/svg/*` and EVERY existing
 `tools/fui/*_main.fi` stay untouched. No existing check
 is weakened, renamed or removed.
 
@@ -994,7 +994,7 @@ Viewport viewport_new(x, y, w, h, cw, ch)
    viewport_set_rect/_set_content/_set_bar/_set_offset/_scroll_by
    viewport_inner_w/_inner_h/_max_x/_max_y/_needs_h/_needs_v
    viewport_share_h/_share_v -> f64          // Ausschnitt / Inhalt
-   viewport_value_h/_value_v -> i64          // 0..wave2.VAL_MAX
+   viewport_value_h/_value_v -> i64          // 0..ctl_widgetpart.VAL_MAX
    viewport_bar_rect_v/_h(x, y, w, h) -> bool
    viewport_content_x/_content_y             // x - ox, y - oy
    viewport_hit(px, py, *cx, *cy) -> bool    // Fenster -> Inhalt
@@ -1025,8 +1025,8 @@ and NOT pushed in afterwards while drawing.
 ## 3. The actual build job per module
 
 ### 3.1 viewport
-* `wave2.draw_scrollbar` today calculates the thumb length INSIDE ITSELF
-  (lines 601 ff.). It is pulled out as `wave2.scrollbar_thumb(c, e) -> layout.Rect`
+* `ctl_scrollbar.draw_scrollbar` today calculates the thumb length INSIDE ITSELF
+  (lines 601 ff.). It is pulled out as `ctl_scrollbar.scrollbar_thumb(c, e) -> layout.Rect`
   and called by `draw_scrollbar` -- an extraction without
   any change of behaviour, so that `viewport_main.fi` can CHECK the length
   against `viewport/content` without calculating it a second time. The images
@@ -1101,7 +1101,7 @@ and NOT pushed in afterwards while drawing.
 2. **No second place for the same thing.** Flexbox from `flex.fi`,
    time and easing from `anim.fi`, matrices from `lib/svg/matrix.fi`,
    blur from `effect.fi`, measuring and painting from
-   `render.fi`/`wave2.fi`/`wave3.fi`, clip from `lib/paint/canvas.fi`.
+   `render.fi`/`controls/`/`controls/`, clip from `lib/paint/canvas.fi`.
    In `lib/fui/` `matrix.m_floor/m_ceil/m_abs` still applies, never
    `math.floor/ceil/abs` (section 19 of the run forbids it
    mechanically).
