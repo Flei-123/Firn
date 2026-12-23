@@ -9,7 +9,8 @@
 //! * [`before_codegen`] runs once more after the optimizer, when inlining and
 //!   the ownership pass have made more functions unreachable. Codegen creates
 //!   the panic table, so the table holds messages of live functions only; the
-//!   statics nobody addresses any more are dropped in the same step.
+//!   statics nobody addresses any more are dropped in the same step. A collector
+//!   whose state block no live function touches is not set up at all.
 //!
 //! Roots: `main`, interrupt handlers, exports, the names the start code calls
 //! and the targets of all method tables. Edges: `call`, `fnref`, the thread
