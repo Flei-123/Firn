@@ -5,7 +5,7 @@ Finds FIR instructions that aarch64 can do as part of the instruction that reads
 to spell an operand, and `Folds::reads` tells the allocator which values that consumer really reads.
 
 - `address.rs`: `[base, #imm]`, `[base, index, lsl #k]`, `[base, w, sxtw #k]`
-- `operand.rs`: shifted and widened operands, `madd`, `msub`
+- `operand.rs`: shifted and widened operands, `madd`, `msub`, `ubfx`, `csinc`
 - `width.rs`: values whose upper bits are known to be zero, so that a widening is no instruction
 - `mod.rs`: compares a `select` evaluates itself, locals addressed from `sp`, results nobody reads any more
 - `facts.rs`: definitions, use counts and constants the rules ask for

@@ -42,6 +42,7 @@ pub(crate) fn fp_imm_text(bits: u64, single: bool) -> Option<String> {
 /// elimination a value can be written from several blocks.
 pub(super) fn buildable(f: &Func, defs: &[u32]) -> HashMap<Val, i64> {
     let mut out = HashMap::default();
+    let mut long = HashMap::default();
     for i in f.blocks.iter().flat_map(|b| &b.insts) {
         let (Some(d), Op::Const(c)) = (i.dst, &i.op) else { continue };
         if defs.get(d as usize) != Some(&1) || f.is_secret(d) {
@@ -54,9 +55,36 @@ pub(super) fn buildable(f: &Func, defs: &[u32]) -> HashMap<Val, i64> {
         };
         if cheap {
             out.insert(d, bits);
+        } else if integral(i.ty) {
+            long.insert(d, bits);
         }
     }
+    keep_immediates(f, &mut long);
+    out.extend(long);
     out
+}
+
+/// Leaves the constants all of whose uses have an immediate form: how long it takes to build them never matters.
+fn keep_immediates(f: &Func, long: &mut HashMap<Val, i64>) {
+    let mut buf = Vec::new();
+    for b in &f.blocks {
+        if let Some(v) = crate::usecount::terminator_use(&b.term) {
+            long.remove(&v);
+        }
+        for i in &b.insts {
+            if long.is_empty() {
+                return;
+            }
+            buf.clear();
+            i.op.uses(&mut buf);
+            let with_forms = matches!(i.op, Op::Bin(..) | Op::Cmp { .. } | Op::PtrAdd { .. });
+            for v in &buf {
+                if long.get(v).map_or(false, |&c| !with_forms || wants_register(i, *v, c)) {
+                    long.remove(v);
+                }
+            }
+        }
+    }
 }
 
 /// `add`/`sub` take twelve bits, optionally shifted by twelve; a negative number swaps the two.
@@ -65,13 +93,18 @@ pub(crate) fn arith_imm(c: i64) -> bool {
     u <= 0xfff || (u & 0xfff == 0 && u <= 0xfff_000)
 }
 
+/// The constant as the signed number of the width `add`/`sub` compute in: `x + 0xffffffff` is `x - 1` in 32 bits.
+fn at_width(c: i64, ty: FTy) -> i64 {
+    if ty.bits() > 32 { c } else { c as i32 as i64 }
+}
+
 /// Would this use of the constant `v` cost an instruction if `v` had no register?
 pub(super) fn wants_register(i: &Inst, v: Val, c: i64) -> bool {
     match &i.op {
         Op::Bin(op, a, b) if i.ty.is_float() => !(*op == BinOp::Mul && doubling(c, i.ty)) || a == b,
         Op::Bin(op, a, b) => match op {
-            BinOp::Add => !arith_imm(c),
-            BinOp::Sub => *a == v || !arith_imm(c),
+            BinOp::Add => !arith_imm(at_width(c, i.ty)),
+            BinOp::Sub => *a == v || !arith_imm(at_width(c, i.ty)),
             BinOp::And | BinOp::Or | BinOp::Xor => {
                 let wide = i.ty.bits() > 32;
                 let pattern = if wide { c as u64 } else { c as u32 as u64 };

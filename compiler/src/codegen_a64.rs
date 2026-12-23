@@ -934,13 +934,17 @@ fn fcopy(e: &mut Emitter, fr: &Frame, d: Val, s: Val, single: bool) {
 
 /// `cmp reg, imm` for any immediate.
 fn cmp_imm(e: &mut Emitter, r: &str, bits: u32, v: i64) {
-    if (0..=4095).contains(&v) {
-        e.line(&format!("cmp {}, #{}", rw(r, bits), v));
-    } else if (-4095..0).contains(&v) {
-        e.line(&format!("cmn {}, #{}", rw(r, bits), -v));
-    } else {
+    if !crate::regalloc_a64::arith_imm(v) {
         imm_into(e, T1, v);
         e.line(&format!("cmp {}, {}", rw(r, bits), rw(T1, bits)));
+        return;
+    }
+    let m = if v < 0 { "cmn" } else { "cmp" };
+    let u = v.unsigned_abs();
+    if u > 0xfff {
+        e.line(&format!("{} {}, #{}, lsl #12", m, rw(r, bits), u >> 12));
+    } else {
+        e.line(&format!("{} {}, #{}", m, rw(r, bits), u));
     }
 }
 
@@ -3109,10 +3113,11 @@ mod tests {
         assert_eq!(fr.size % 16, 0);
         assert!(fr.size >= 12);
         let s = build(&Module { funcs: vec![f] });
-        // exactly one `sub sp` (the prologue) and one `add sp` (the epilogue)
+        // exactly one step down (the prologue) and one up (the epilogue), both together with the frame record
         let body = &s[s.find(&format!("{}:", label("main"))).expect("main is emitted")..];
-        assert_eq!(body.matches("sub sp, sp,").count(), 1, "{}", s);
-        assert_eq!(body.matches("add sp, sp,").count(), 1, "{}", s);
+        assert_eq!(body.matches("stp x29, x30, [sp, #-").count(), 1, "{}", s);
+        assert_eq!(body.matches("ldp x29, x30, [sp], #").count(), 1, "{}", s);
+        assert!(!body.contains("sub sp, sp,") && !body.contains("add sp, sp,"), "{}", s);
     }
 
     /// More than eight arguments: from the ninth word on they travel on the
