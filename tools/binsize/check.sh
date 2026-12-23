@@ -29,13 +29,15 @@ check_target() { # $1 = target, $2 = size limit in octets
 
 # A closure that stays in its frame links the collector by the source text only:
 # nothing reachable uses it, so it must not be set up.
-check_idle_collector() { # $1 = target
-    "$FIRNC" --no-cache --opt-level=release-safe --target="$1" --keep-asm -o "$W/idle" tests/7044_closure_no_gc.fi
-    ! grep -q gc_init "$W/idle.s" || fail "$1: the idle collector is still set up"
+check_idle_collector() { # $1 = target, $2 = program
+    "$FIRNC" --no-cache --opt-level=release-safe --target="$1" --emit=asm -o "$W/idle.s" "$2" &&
+        "$FIRNC" --no-cache --opt-level=release-safe --target="$1" -o "$W/idle" "$2" || { fail "$1: $2 does not build"; return; }
+    ! grep -q gc_init "$W/idle.s" || fail "$1: the idle collector is still set up ($2)"
 }
 
-for target in x86_64-linux aarch64-linux x86_64-windows; do
-    check_idle_collector "$target"
+for target in x86_64-linux aarch64-linux x86_64-windows wasm32-browser; do
+    check_idle_collector "$target" tests/7044_closure_no_gc.fi
+    check_idle_collector "$target" tests/7172_idle_collector_class.fi
 done
 
 check_target x86_64-linux 32000

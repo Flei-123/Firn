@@ -506,7 +506,7 @@ fn emit_inner(m: &Module, opts: WasmOptions) -> Result<Output, String> {
     // ------------------------------------------------ 1. the data texts
     let mut img = Image::default();
     let gc_active = crate::gc::runtime_active();
-    if crate::gc::has_classes() || gc_active {
+    if crate::gc::emits_tables() {
         img.parse(&crate::gc::ty_table_asm())?;
     }
     if crate::iface::has_interfaces() {
