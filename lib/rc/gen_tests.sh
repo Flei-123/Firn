@@ -24,6 +24,15 @@ if [ "${1:-}" = "--check" ]; then
 fi
 STALE=0
 
+# A negative body writes '@' for the line number and marks the offending line
+# with '// expect-here': the absolute line moves with every change to the module.
+resolve_error_line() {       # $1 = generated file
+    local line
+    head -1 "$1" | grep -q 'expect_error: @:' || return 0
+    line=$(grep -n '// expect-here$' "$1" | cut -d: -f1)
+    sed -i "1s/expect_error: @:/expect_error: $line:/" "$1"
+}
+
 generate() {                 # $1 = body, $2 = target file
     local body="$1" dest="$2"
     {
@@ -33,6 +42,7 @@ generate() {                 # $1 = body, $2 = target file
         grep -v '^// SPDX-License-Identifier:' "$MOD"
         grep -v -e '^// SPDX-License-Identifier:' -e '^// expect' "$body"
     } > "$OUT/$dest"
+    resolve_error_line "$OUT/$dest"
     if [ "$CHECK" = 1 ] && ! cmp -s "$OUT/$dest" "$dest"; then
         echo "out of date: $dest"
         STALE=$((STALE + 1))
