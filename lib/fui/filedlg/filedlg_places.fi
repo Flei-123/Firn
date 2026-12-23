@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/filedlg/filedlg_places.fi -- side bar places, XDG folders, recent folders
+// Part of the fui.filedlg split; the public door is lib/fui/filedlg.fi (see lib/fui/filedlg/README.md).
+
+import std.rt
+import std.fs
+import fui.filemodel
+import fui.a11y
+import fui.lucide
+import fui.filedlg.filedlg_base
+import fui.filedlg.filedlg_state
+import fui.filedlg.filedlg_texts
+
+// ============================================================ PLACES
+
+fn pl_label(d: *mut filedlg_state.Dlg, i: usize) -> str {
+    unsafe {
+        let p: *mut filedlg_state.Place = &(*d).pl[i]
+        if (*p).src == 0 {
+            return str { p: ((rt.buf_data(&(*d).fbuf) as u64) + (*p).loff as u64) as *mut u8, n: (*p).llen }
+        }
+        return str { p: ((rt.buf_data(&(*d).rbuf) as u64) + (*p).loff as u64) as *mut u8, n: (*p).llen }
+    }
+}
+
+fn pl_path(d: *mut filedlg_state.Dlg, i: usize) -> str {
+    unsafe {
+        let p: *mut filedlg_state.Place = &(*d).pl[i]
+        if (*p).src == 0 {
+            return str { p: ((rt.buf_data(&(*d).fbuf) as u64) + (*p).poff as u64) as *mut u8, n: (*p).plen }
+        }
+        return str { p: ((rt.buf_data(&(*d).rbuf) as u64) + (*p).poff as u64) as *mut u8, n: (*p).plen }
+    }
+}
+
+fn add_fixed(d: *mut filedlg_state.Dlg, label: str, path: str, icon: i64) {
+    unsafe {
+        if (*d).pl_fixed >= filedlg_state.FIXED_MAX {
+            return
+        }
+        // skip a duplicate path (XDG may point two names at the home directory)
+        var i: usize = 0
+        while i < (*d).pl_fixed {
+            if filemodel.str_eq(pl_path(d, i), path) {
+                return
+            }
+            i = i + 1
+        }
+        let k: usize = (*d).pl_fixed
+        let p: *mut filedlg_state.Place = &(*d).pl[k]
+        (*p).src = 0
+        (*p).loff = rt.buf_len(&(*d).fbuf)
+        (*p).llen = label.n
+        filemodel.push_str(&(*d).fbuf, label)
+        (*p).poff = rt.buf_len(&(*d).fbuf)
+        (*p).plen = path.n
+        filemodel.push_str(&(*d).fbuf, path)
+        (*p).icon = icon
+        (*d).pl_fixed = k + 1
+    }
+}
+
+// The value of a line `XDG_PICTURES_DIR="$HOME/Bilder"` of user-dirs.dirs for `key`
+// ("PICTURES"), expanded, appended to `out`. false when the file has no such line.
+fn xdg_dir(conf: str, key: str, home: str, out: *mut rt.Buf) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < conf.n {
+            var j: usize = i
+            while j < conf.n && rt.ld8(conf.p as u64, j) != (10 as u8) {
+                j = j + 1
+            }
+            let line: str = str { p: ((conf.p as u64) + i as u64) as *mut u8, n: j - i }
+            // XDG_<key>_DIR="<value>"
+            let head: usize = 4 + key.n + 6
+            if line.n > head + 1 && rt.ld8(line.p as u64, 0) == (88 as u8)
+            && filemodel.str_eq(str { p: ((line.p as u64) + 4) as *mut u8, n: key.n }, key)
+            && rt.ld8(line.p as u64, 4 + key.n) == (95 as u8) {
+                var q: usize = 4 + key.n
+                // find the opening quote
+                while q < line.n && rt.ld8(line.p as u64, q) != (34 as u8) {
+                    q = q + 1
+                }
+                q = q + 1
+                var e: usize = q
+                while e < line.n && rt.ld8(line.p as u64, e) != (34 as u8) {
+                    e = e + 1
+                }
+                if e > q {
+                    var v: str = str { p: ((line.p as u64) + q as u64) as *mut u8, n: e - q }
+                    if v.n >= 5 && rt.ld8(v.p as u64, 0) == (36 as u8) && rt.ld8(v.p as u64, 1) == (72 as u8) {
+                        // "$HOME/..."
+                        filemodel.push_str(out, home)
+                        v = str { p: ((v.p as u64) + 5) as *mut u8, n: v.n - 5 }
+                    }
+                    filemodel.push_str(out, v)
+                    return true
+                }
+            }
+            i = j + 1
+        }
+        return false
+    }
+}
+
+fn add_xdg(d: *mut filedlg_state.Dlg, conf: str, key: str, label: str, fallback: str, alt: str, icon: i64) {
+    unsafe {
+        var p: rt.Buf = rt.buf_new()
+        let home: str = filemodel.buf_str(&(*d).home)
+        let found: bool = xdg_dir(conf, key, home, &p)
+        if !found {
+            filemodel.push_str(&p, home)
+            rt.buf_push(&p, 47 as u8)
+            filemodel.push_str(&p, fallback)
+        }
+        var n: rt.Buf = rt.buf_new()
+        filemodel.path_normalize(filemodel.buf_str(&p), &n)
+        if !fs.is_dir(filemodel.buf_str(&n)) && !found && alt.n > 0 {
+            // no user-dirs.dirs: the German name of the folder, if that is the one that exists
+            rt.buf_clear(&n)
+            rt.buf_clear(&p)
+            filemodel.push_str(&p, home)
+            rt.buf_push(&p, 47 as u8)
+            filemodel.push_str(&p, alt)
+            filemodel.path_normalize(filemodel.buf_str(&p), &n)
+        }
+        if fs.is_dir(filemodel.buf_str(&n)) {
+            add_fixed(d, label, filemodel.buf_str(&n), icon)
+        }
+        rt.buf_free(&p)
+        rt.buf_free(&n)
+    }
+}
+
+fn places_init(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        let home: str = filemodel.buf_str(&(*d).home)
+        if home.n > 0 && fs.is_dir(home) {
+            add_fixed(d, filedlg_texts.tr_home(), home, lucide.HOUSE)
+        }
+        var conf: rt.Buf = rt.buf_new()
+        var cp: rt.Buf = rt.buf_new()
+        filemodel.push_str(&cp, home)
+        filemodel.push_str(&cp, "/.config/user-dirs.dirs")
+        let r: usize = fs.read_file(filemodel.buf_str(&cp), &conf) catch 0
+        let cs: str = filemodel.buf_str(&conf)
+        add_xdg(d, cs, "DESKTOP", filedlg_texts.tr_desktop(), filedlg_texts.tr_desktop(), "Schreibtisch", lucide.MONITOR)
+        add_xdg(d, cs, "DOCUMENTS", filedlg_texts.tr_documents(), filedlg_texts.tr_documents(), "Dokumente", lucide.FILE_TEXT)
+        add_xdg(d, cs, "DOWNLOAD", filedlg_texts.tr_downloads(), filedlg_texts.tr_downloads(), "", lucide.DOWNLOAD)
+        add_xdg(d, cs, "PICTURES", filedlg_texts.tr_pictures(), filedlg_texts.tr_pictures(), "Bilder", lucide.IMAGE)
+        add_xdg(d, cs, "MUSIC", filedlg_texts.tr_music(), filedlg_texts.tr_music(), "Musik", lucide.LIBRARY)
+        add_xdg(d, cs, "VIDEOS", filedlg_texts.tr_videos(), filedlg_texts.tr_videos(), "Filme", lucide.PLAY)
+        add_fixed(d, filedlg_texts.tr_computer(), "/", lucide.HARD_DRIVE)
+        rt.buf_free(&conf)
+        rt.buf_free(&cp)
+        (*d).pl_n = (*d).pl_fixed
+    }
+}
+
+fn rc_str(d: *mut filedlg_state.Dlg, i: usize) -> str {
+    unsafe {
+        return str { p: ((rt.buf_data(&(*d).rbuf) as u64) + (*d).rc_off[i] as u64) as *mut u8, n: (*d).rc_len[i] }
+    }
+}
+
+// The folders visited this session (newest first), shown under the fixed places.
+fn recents_push(d: *mut filedlg_state.Dlg, path: str) {
+    unsafe {
+        // not a fixed place, not already the newest
+        var i: usize = 0
+        while i < (*d).pl_fixed {
+            if filemodel.str_eq(pl_path(d, i), path) {
+                return
+            }
+            i = i + 1
+        }
+        var at: usize = filedlg_state.NONE
+        i = 0
+        while i < (*d).rc_n {
+            if filemodel.str_eq(rc_str(d, i), path) {
+                at = i
+            }
+            i = i + 1
+        }
+        // copy the strings into a fresh buffer: newest first
+        var nb: rt.Buf = rt.buf_new()
+        var off: [usize; 5] = [0; 5]
+        var len: [usize; 5] = [0; 5]
+        var n: usize = 0
+        off[0] = 0
+        len[0] = path.n
+        filemodel.push_str(&nb, path)
+        n = 1
+        i = 0
+        while i < (*d).rc_n && n < filedlg_state.RECENT_MAX {
+            if i != at {
+                let s: str = rc_str(d, i)
+                off[n] = rt.buf_len(&nb)
+                len[n] = s.n
+                filemodel.push_str(&nb, s)
+                n = n + 1
+            }
+            i = i + 1
+        }
+        rt.buf_free(&(*d).rbuf)
+        (*d).rbuf = nb
+        i = 0
+        while i < n {
+            (*d).rc_off[i] = off[i]
+            (*d).rc_len[i] = len[i]
+            i = i + 1
+        }
+        (*d).rc_n = n
+    }
+}
+
+// Fill the place slots: the fixed ones, then the recents with their short names.
+fn places_apply(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        var n: usize = (*d).pl_fixed
+        var i: usize = 0
+        // the recent records
+        while i < (*d).rc_n && n < filedlg_state.PLACES_MAX {
+            let path: str = rc_str(d, i)
+            let s: usize = filemodel.last_slash(path)
+            var base: str = path
+            if s != filemodel.NONE && path.n > 1 {
+                base = str { p: ((path.p as u64) + (s + 1) as u64) as *mut u8, n: path.n - s - 1 }
+            }
+            let p: *mut filedlg_state.Place = &(*d).pl[n]
+            (*p).src = 1
+            (*p).icon = lucide.FOLDER
+            (*p).poff = (*d).rc_off[i]
+            (*p).plen = path.n
+            (*p).loff = (*d).rc_off[i] + (path.n - base.n)
+            (*p).llen = base.n
+            n = n + 1
+            i = i + 1
+        }
+        (*d).pl_n = n
+        i = 0
+        while i < filedlg_state.PLACES_MAX {
+            let nd: usize = (*d).n_place[i]
+            if i < n {
+                node_is_set_label(d, i)
+                filedlg_base.show_node(d, nd, true, 0, filedlg_base.place_h(d), 0)
+            } else {
+                filedlg_base.show_node(d, nd, false, 0, 0, 0)
+            }
+            i = i + 1
+        }
+    }
+}
+
+// The accessible name of place `i` lives in a fixed block (a name keeps a pointer).
+fn node_is_set_label(d: *mut filedlg_state.Dlg, i: usize) {
+    unsafe {
+        let l: str = pl_label(d, i)
+        var n: usize = l.n
+        if n > filedlg_state.LABEL_CAP - 1 {
+            n = filedlg_base.utf8_cut(l, filedlg_state.LABEL_CAP - 1)
+        }
+        var k: usize = 0
+        while k < n {
+            (*d).pl_text[i * filedlg_state.LABEL_CAP + k] = rt.ld8(l.p as u64, k)
+            k = k + 1
+        }
+        a11y.a11y_set_name(&(*(*d).a).ax, (*d).n_place[i], (&(*d).pl_text[i * filedlg_state.LABEL_CAP]) as u64, n)
+    }
+}
+
+fn place_of_node(d: *mut filedlg_state.Dlg, n: usize) -> usize {
+    unsafe {
+        var i: usize = 0
+        while i < filedlg_state.PLACES_MAX {
+            if (*d).n_place[i] == n {
+                return i
+            }
+            i = i + 1
+        }
+        return filedlg_state.NONE
+    }
+}
+
+// The place that stands for the open folder (the longest match is not needed: exact).
+fn place_current(d: *mut filedlg_state.Dlg) -> usize {
+    unsafe {
+        let cur: str = filemodel.model_path(&(*d).m)
+        var i: usize = 0
+        while i < (*d).pl_n {
+            if filemodel.str_eq(pl_path(d, i), cur) {
+                return i
+            }
+            i = i + 1
+        }
+        return filedlg_state.NONE
+    }
+}

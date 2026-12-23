@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/filedlg/filedlg_accept.fi -- name field, replace question, accepting and cancelling
+// Part of the fui.filedlg split; the public door is lib/fui/filedlg.fi (see lib/fui/filedlg/README.md).
+
+import std.rt
+import std.fs
+import fui.filemodel
+import fui.app
+import fui.filedlg.filedlg_base
+import fui.filedlg.filedlg_focus
+import fui.filedlg.filedlg_nav
+import fui.filedlg.filedlg_selection
+import fui.filedlg.filedlg_state
+import fui.filedlg.filedlg_status
+import fui.filedlg.filedlg_texts
+
+// ============================================================ THE NAME FIELD / ACCEPTING
+
+fn append_ext_of_filter(d: *mut filedlg_state.Dlg, path: *mut rt.Buf) {
+    unsafe {
+        if (*d).mode != filedlg_state.MODE_SAVE || (*d).nfilt == 0 {
+            return
+        }
+        if filemodel.has_dot_in_name(filemodel.buf_str(path)) {
+            return
+        }
+        let ext: str = filemodel.default_ext(filemodel.filter_pats(filemodel.buf_str(&(*d).filters), (*d).fidx))
+        if ext.n > 0 {
+            filemodel.push_str(path, ext)
+        }
+    }
+}
+
+// Why OK is grey: nothing valid is chosen or typed.
+fn compute_ok(d: *mut filedlg_state.Dlg) -> bool {
+    unsafe {
+        if (*d).confirm { return false }
+        let t: str = filedlg_status.trim_s(filedlg_status.name_text(d))
+        if (*d).mode == filedlg_state.MODE_FOLDER {
+            return true
+        }
+        if t.n > 0 {
+            return true
+        }
+        return filemodel.model_sel_count(&(*d).m) > 0
+    }
+}
+
+fn sync_ok(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        let ok: bool = compute_ok(d)
+        (*d).ok_ready = ok
+        filedlg_base.set_enabled(d, (*d).n_ok, ok)
+        filedlg_base.touch(d)
+    }
+}
+
+fn finish_chosen(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        (*d).accepted = true
+        (*d).ret = 0
+        (*d).done = true
+        app.quit((*d).a)
+    }
+}
+
+fn out_path(d: *mut filedlg_state.Dlg, p: str) {
+    unsafe {
+        let ob: *mut rt.Buf = (*d).out as *mut rt.Buf
+        if (*d).wrote {
+            rt.buf_push(ob, 10 as u8)
+        }
+        (*d).wrote = true
+        filemodel.push_str(ob, p)
+    }
+}
+
+fn do_cancel(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        (*d).accepted = false
+        (*d).ret = 1
+        (*d).done = true
+        app.quit((*d).a)
+    }
+}
+
+// Accept ONE typed or chosen path `p` (canonical, absolute) for the mode. true when the dialog ends or
+// moved on; false when something is wrong (the status says what).
+fn accept_path(d: *mut filedlg_state.Dlg, p: str) -> bool {
+    unsafe {
+        let info: fs.FileInfo = fs.stat(p) catch fs.FileInfo { kind: 255 as u8, mode: 0 as u32, size: 0, mtime_ns: 0 }
+        let exists: bool = info.kind != (255 as u8)
+        let isdir: bool = exists && info.kind == fs.KIND_DIR
+        if (*d).mode == filedlg_state.MODE_FOLDER {
+            if isdir {
+                out_path(d, p)
+                finish_chosen(d)
+                return true
+            }
+            if exists {
+                filedlg_status.set_status2(d, filedlg_texts.tr_msg_not_a_folder(), p, true)
+            } else {
+                filedlg_status.set_status2(d, filedlg_texts.tr_msg_no_such_folder(), p, true)
+            }
+            return false
+        }
+        if isdir {
+            // a folder typed or chosen: go in
+            let ok: bool = filedlg_nav.nav_to(d, p, true, "")
+            return ok
+        }
+        if (*d).mode == filedlg_state.MODE_SAVE {
+            var q: rt.Buf = rt.buf_new()
+            filemodel.push_str(&q, p)
+            // the default extension of the filter, when the name has no dot
+            if !exists {
+                append_ext_of_filter(d, &q)
+            }
+            var final: str = filemodel.buf_str(&q)
+            let info2: fs.FileInfo = fs.stat(final) catch fs.FileInfo { kind: 255 as u8, mode: 0 as u32, size: 0, mtime_ns: 0 }
+            if info2.kind != (255 as u8) {
+                if info2.kind == fs.KIND_DIR {
+                    let ok2: bool = filedlg_nav.nav_to(d, final, true, "")
+                    rt.buf_free(&q)
+                    return ok2
+                }
+                // it exists: ask (in this window)
+                ask_replace(d, final)
+                rt.buf_free(&q)
+                return true
+            }
+            // the folder must exist
+            let pl: usize = filemodel.path_parent_len(final)
+            let parent: str = str { p: final.p, n: pl }
+            if !fs.is_dir(parent) {
+                filedlg_status.set_status2(d, filedlg_texts.tr_msg_no_such_folder(), parent, true)
+                rt.buf_free(&q)
+                return false
+            }
+            out_path(d, final)
+            finish_chosen(d)
+            rt.buf_free(&q)
+            return true
+        }
+        if !exists {
+            filedlg_status.set_status2(d, filedlg_texts.tr_msg_file_not_found(), p, true)
+            return false
+        }
+        out_path(d, p)
+        finish_chosen(d)
+        return true
+    }
+}
+
+fn ask_replace(d: *mut filedlg_state.Dlg, path: str) {
+    unsafe {
+        rt.buf_clear(&(*d).conf_path)
+        filemodel.push_str(&(*d).conf_path, path)
+        (*d).confirm = true
+        // the question
+        rt.buf_clear(&(*d).scratch)
+        rt.buf_push(&(*d).scratch, 34 as u8)
+        let nm: usize = filemodel.last_slash(path)
+        filemodel.push_str(&(*d).scratch, str { p: ((path.p as u64) + (nm + 1) as u64) as *mut u8, n: path.n - nm - 1 })
+        filemodel.push_str(&(*d).scratch, filedlg_texts.tr_ask_replace())
+        app.set_text((*d).a, (*d).n_conf_text, filemodel.buf_str(&(*d).scratch))
+        filedlg_base.show_row(d, (*d).n_conf_row, true, 0)
+        filedlg_base.show_row(d, (*d).n_bot, false, 0)
+        // the safe answer has the focus
+        filedlg_focus.set_focus(d, (*d).n_no)
+        sync_ok(d)
+        filedlg_status.set_status(d, filedlg_texts.tr_msg_replace_warning(), false)
+        filedlg_base.touch(d)
+    }
+}
+
+fn answer_replace(d: *mut filedlg_state.Dlg, yes: bool) {
+    unsafe {
+        if !(*d).confirm { return }
+        (*d).confirm = false
+        filedlg_base.show_row(d, (*d).n_conf_row, false, 0)
+        filedlg_base.show_row(d, (*d).n_bot, true, 0)
+        if yes {
+            out_path(d, filemodel.buf_str(&(*d).conf_path))
+            finish_chosen(d)
+            return
+        }
+        filedlg_focus.set_focus(d, (*d).n_name)
+        filedlg_status.refresh_status(d)
+        sync_ok(d)
+        filedlg_base.touch(d)
+    }
+}
+
+// Selected view positions, in view order.
+fn selected_count(d: *mut filedlg_state.Dlg) -> usize {
+    unsafe {
+        return filemodel.model_sel_count(&(*d).m)
+    }
+}
+
+// Accept what the name field says: one name, or `"a" "b"` in mode 1.
+fn accept_text(d: *mut filedlg_state.Dlg) -> bool {
+    unsafe {
+        let t: str = filedlg_status.trim_s(filedlg_status.name_text(d))
+        let m: *mut filemodel.Model = &(*d).m
+        let cwd: str = filemodel.model_path(m)
+        let home: str = filemodel.buf_str(&(*d).home)
+        // nothing typed: mode 3 takes the open folder, the others have nothing to take
+        if t.n == 0 {
+            if (*d).mode == filedlg_state.MODE_FOLDER {
+                return accept_path(d, cwd)
+            }
+            filedlg_status.set_status(d, filedlg_texts.tr_msg_type_a_name(), true)
+            return false
+        }
+        if (*d).mode == filedlg_state.MODE_OPEN_MANY && rt.ld8(t.p as u64, 0) == (34 as u8) {
+            // "a" "b": every quoted name is one file
+            var i: usize = 0
+            var any: bool = false
+            var bad: bool = false
+            var outs: rt.Buf = rt.buf_new()
+            while i < t.n {
+                while i < t.n && rt.ld8(t.p as u64, i) != (34 as u8) {
+                    i = i + 1
+                }
+                if i >= t.n { break }
+                i = i + 1
+                var j: usize = i
+                while j < t.n && rt.ld8(t.p as u64, j) != (34 as u8) {
+                    j = j + 1
+                }
+                var full: rt.Buf = rt.buf_new()
+                filemodel.path_resolve(cwd, home, str { p: ((t.p as u64) + i as u64) as *mut u8, n: j - i }, &full)
+                let info: fs.FileInfo = fs.stat(filemodel.buf_str(&full)) catch fs.FileInfo { kind: 255 as u8, mode: 0 as u32, size: 0, mtime_ns: 0 }
+                if info.kind == (255 as u8) {
+                    filedlg_status.set_status2(d, filedlg_texts.tr_msg_file_not_found(), filemodel.buf_str(&full), true)
+                    bad = true
+                } else if info.kind != fs.KIND_DIR {
+                    if rt.buf_len(&outs) > 0 {
+                        rt.buf_push(&outs, 10 as u8)
+                    }
+                    filemodel.push_str(&outs, filemodel.buf_str(&full))
+                    any = true
+                }
+                rt.buf_free(&full)
+                i = j + 1
+                if bad { break }
+            }
+            if any && !bad {
+                out_path(d, filemodel.buf_str(&outs))
+                rt.buf_free(&outs)
+                finish_chosen(d)
+                return true
+            }
+            rt.buf_free(&outs)
+            return false
+        }
+        var full2: rt.Buf = rt.buf_new()
+        filemodel.path_resolve(cwd, home, t, &full2)
+        let r: bool = accept_path(d, filemodel.buf_str(&full2))
+        rt.buf_free(&full2)
+        return r
+    }
+}
+
+// OK (button, Enter): the selection if the field still shows it, else the typed text.
+fn do_ok(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        if (*d).confirm { return }
+        if !compute_ok(d) {
+            filedlg_status.set_status(d, filedlg_texts.tr_msg_choose_first(), true)
+            return
+        }
+        let m: *mut filemodel.Model = &(*d).m
+        let gen: bool = filedlg_status.name_is_generated(d)
+        if gen && (*d).mode != filedlg_state.MODE_SAVE {
+            let cnt: usize = selected_count(d)
+            if (*d).mode == filedlg_state.MODE_FOLDER {
+                // a marked folder, else the open one
+                accept_folder_sel(d)
+                return
+            }
+            if cnt > 0 {
+                // folders alone: go in; otherwise the files
+                var files: usize = 0
+                var k: usize = 0
+                while k < filemodel.model_count(m) {
+                    let en: *mut filemodel.Entry = filedlg_selection.ent_of_view(d, k)
+                    if (*en).sel && !(*en).dir {
+                        files = files + 1
+                    }
+                    k = k + 1
+                }
+                if files == 0 {
+                    // one folder: enter it
+                    k = 0
+                    while k < filemodel.model_count(m) {
+                        if (*filedlg_selection.ent_of_view(d, k)).sel {
+                            activate_row(d, k)
+                            return
+                        }
+                        k = k + 1
+                    }
+                    return
+                }
+                k = 0
+                var outs: rt.Buf = rt.buf_new()
+                var first: bool = true
+                while k < filemodel.model_count(m) {
+                    let en2: *mut filemodel.Entry = filedlg_selection.ent_of_view(d, k)
+                    if (*en2).sel && !(*en2).dir {
+                        if !first {
+                            rt.buf_push(&outs, 10 as u8)
+                        }
+                        first = false
+                        filedlg_selection.path_of_view(d, k, &outs)
+                    }
+                    k = k + 1
+                }
+                if (*d).mode == filedlg_state.MODE_OPEN {
+                    // only the first when several are marked by mistake
+                    var cut: usize = 0
+                    let os: str = filemodel.buf_str(&outs)
+                    while cut < os.n && rt.ld8(os.p as u64, cut) != (10 as u8) {
+                        cut = cut + 1
+                    }
+                    rt.buf_set_len(&outs, cut)
+                }
+                out_path(d, filemodel.buf_str(&outs))
+                rt.buf_free(&outs)
+                finish_chosen(d)
+                return
+            }
+        }
+        let ok: bool = accept_text(d)
+    }
+}
+
+fn accept_folder_sel(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        let m: *mut filemodel.Model = &(*d).m
+        var k: usize = 0
+        while k < filemodel.model_count(m) {
+            if (*filedlg_selection.ent_of_view(d, k)).sel {
+                var b: rt.Buf = rt.buf_new()
+                filedlg_selection.path_of_view(d, k, &b)
+                out_path(d, filemodel.buf_str(&b))
+                rt.buf_free(&b)
+                finish_chosen(d)
+                return
+            }
+            k = k + 1
+        }
+        out_path(d, filemodel.model_path(m))
+        finish_chosen(d)
+    }
+}
+
+// Double click / Enter on a row: a folder opens, a file is accepted.
+fn activate_row(d: *mut filedlg_state.Dlg, k: usize) {
+    unsafe {
+        if k >= filemodel.model_count(&(*d).m) { return }
+        let en: *mut filemodel.Entry = filedlg_selection.ent_of_view(d, k)
+        var b: rt.Buf = rt.buf_new()
+        filedlg_selection.path_of_view(d, k, &b)
+        if (*en).dir {
+            let ok: bool = filedlg_nav.nav_to(d, filemodel.buf_str(&b), true, "")
+            rt.buf_free(&b)
+            return
+        }
+        if (*en).broken {
+            filedlg_status.set_status2(d, filedlg_texts.tr_msg_broken_link(), filemodel.buf_str(&b), true)
+            rt.buf_free(&b)
+            return
+        }
+        // a file: choose exactly this one
+        if (*d).mode == filedlg_state.MODE_FOLDER {
+            rt.buf_free(&b)
+            return
+        }
+        filemodel.model_clear_sel(&(*d).m)
+        (*en).sel = true
+        (*d).cur = k
+        if (*d).mode == filedlg_state.MODE_SAVE {
+            filedlg_status.set_name_text(d, filemodel.model_name(&(*d).m, en))
+        } else {
+            filedlg_selection.update_name_from_sel(d)
+        }
+        filedlg_status.refresh_status(d)
+        sync_ok(d)
+        rt.buf_free(&b)
+        do_ok(d)
+    }
+}

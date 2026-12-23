@@ -8,7 +8,7 @@ A private Xvfb (96 dpi, so one design point is one pixel); the driver (tools/dia
 window and prints STATUS / VALUE when it ends. This script moves the real mouse and types real keys with xdotool, takes
 `xwd` screenshots and checks PIXELS (ground colour, hover colour, selection colour, focus ring, dimmed list, red error text,
 greyed OK button, dark theme) and RESULTS (the path the driver prints). Where the dialog is, is worked out from the window
-size and the layout constants of the dialog (design points; the same numbers as lib/fui/filedlg.fi). Without Xvfb / xdotool /
+size and the layout constants of the dialog (design points; the same numbers as lib/fui/filedlg/filedlg_state.fi). Without Xvfb / xdotool /
 xwd / python-xlib / PIL every check SKIPs. Proof pictures go to [pngdir].
 """
 import os, shutil, subprocess, sys, tempfile, time

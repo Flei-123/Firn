@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/filedlg/filedlg_edit.fi -- new folder row and path field
+// Part of the fui.filedlg split; the public door is lib/fui/filedlg.fi (see lib/fui/filedlg/README.md).
+
+import std.rt
+import std.fs
+import std.dir
+import fui.filemodel
+import fui.app
+import fui.editor
+import fui.filedlg.filedlg_base
+import fui.filedlg.filedlg_crumbs
+import fui.filedlg.filedlg_focus
+import fui.filedlg.filedlg_nav
+import fui.filedlg.filedlg_selection
+import fui.filedlg.filedlg_state
+import fui.filedlg.filedlg_status
+import fui.filedlg.filedlg_texts
+
+// ============================================================ NEW FOLDER
+
+fn open_newfolder(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        if (*d).nf_open { return }
+        (*d).nf_open = true
+        filedlg_base.show_row(d, (*d).n_nf_row, true, filedlg_state.GAP)
+        app.set_text((*d).a, (*d).n_nf_entry, filedlg_texts.tr_new_folder())
+        select_all_text(d, (*d).n_nf_entry)
+        filedlg_focus.set_focus(d, (*d).n_nf_entry)
+        filedlg_base.touch(d)
+    }
+}
+
+fn close_newfolder(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        if !(*d).nf_open { return }
+        (*d).nf_open = false
+        filedlg_base.show_row(d, (*d).n_nf_row, false, 0)
+        filedlg_focus.set_focus(d, (*d).n_list)
+        filedlg_base.touch(d)
+    }
+}
+
+fn create_folder(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        let nm: str = filedlg_status.trim_s(app.text((*d).a, (*d).n_nf_entry))
+        if nm.n == 0 {
+            filedlg_status.set_status(d, filedlg_texts.tr_msg_type_folder_name(), true)
+            return
+        }
+        var bad: bool = nm.n > 255
+        var i: usize = 0
+        while i < nm.n {
+            if rt.ld8(nm.p as u64, i) == (47 as u8) {
+                bad = true
+            }
+            i = i + 1
+        }
+        if bad || filemodel.str_eq(nm, ".") || filemodel.str_eq(nm, "..") {
+            filedlg_status.set_status(d, filedlg_texts.tr_msg_bad_folder_name(), true)
+            return
+        }
+        var full: rt.Buf = rt.buf_new()
+        let cur: str = filemodel.model_path(&(*d).m)
+        filemodel.push_str(&full, cur)
+        if cur.n != 1 {
+            rt.buf_push(&full, 47 as u8)
+        }
+        filemodel.push_str(&full, nm)
+        var err: i32 = 0
+        let r: bool = fs.mkdir(filemodel.buf_str(&full)) catch | e | (err_code(e, &err))
+        if err == 0 {
+            close_newfolder(d)
+            var keep: rt.Buf = rt.buf_new()
+            filemodel.push_str(&keep, nm)
+            filedlg_nav.refresh(d)
+            let k: usize = filemodel.model_find_name(&(*d).m, filemodel.buf_str(&keep))
+            if k != filedlg_state.NONE {
+                filedlg_selection.select_only(d, k)
+            }
+            rt.buf_free(&keep)
+            filedlg_status.set_status2(d, filedlg_texts.tr_msg_folder_created(), nm, false)
+        } else if err == 1 {
+            filedlg_status.set_status2(d, filedlg_texts.tr_msg_exists(), nm, true)
+        } else if err == 2 {
+            filedlg_status.set_status(d, filedlg_texts.tr_msg_cannot_create_denied(), true)
+        } else {
+            filedlg_status.set_status2(d, filedlg_texts.tr_msg_cannot_create(), nm, true)
+        }
+        rt.buf_free(&full)
+    }
+}
+
+fn err_code(e: FsError, out: *mut i32) -> bool {
+    unsafe {
+        *out = 3
+        if e == FsError::Exists { *out = 1 }
+        if e == FsError::Permission { *out = 2 }
+        return false
+    }
+}
+
+// ============================================================ PATH FIELD
+
+// Select everything in the text field of node `n` (like Ctrl+A in it).
+fn select_all_text(d: *mut filedlg_state.Dlg, n: usize) {
+    unsafe {
+        let a: *mut app.App = (*d).a
+        var k: usize = 0
+        while k < (*a).n_ed {
+            if (*a).ed_node[k] == n {
+                let r: u32 = editor.editor_char(&(*a).ed[k], 97 as u32, editor.MOD_CTRL)
+            }
+            k = k + 1
+        }
+    }
+}
+
+fn start_path_edit(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        if (*d).path_edit { return }
+        (*d).path_edit = true
+        app.set_text((*d).a, (*d).n_path, filemodel.model_path(&(*d).m))
+        select_all_text(d, (*d).n_path)
+        filedlg_crumbs.crumbs_update(d)
+        filedlg_focus.set_focus(d, (*d).n_path)
+        (*d).focus_pending = (*d).n_path
+        filedlg_base.touch(d)
+    }
+}
+
+fn end_path_edit(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        if !(*d).path_edit { return }
+        (*d).path_edit = false
+        filedlg_crumbs.crumbs_update(d)
+        filedlg_base.touch(d)
+    }
+}
+
+// Enter in the path field: a folder -> go there; a file -> its folder, the file selected; else red.
+fn commit_path(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        let t: str = filedlg_status.trim_s(app.text((*d).a, (*d).n_path))
+        if t.n == 0 {
+            end_path_edit(d)
+            return
+        }
+        var full: rt.Buf = rt.buf_new()
+        filemodel.path_resolve(filemodel.model_path(&(*d).m), filemodel.buf_str(&(*d).home), t, &full)
+        let p: str = filemodel.buf_str(&full)
+        let info: fs.FileInfo = fs.stat(p) catch fs.FileInfo { kind: 255 as u8, mode: 0 as u32, size: 0, mtime_ns: 0 }
+        if info.kind == (255 as u8) {
+            let en: i64 = fs.last_errno()
+            if en == 13 {
+                filedlg_status.set_status2(d, filedlg_texts.tr_msg_denied(), p, true)
+            } else {
+                filedlg_status.set_status2(d, filedlg_texts.tr_msg_no_such_path(), p, true)
+            }
+            rt.buf_free(&full)
+            return
+        }
+        if info.kind == fs.KIND_DIR {
+            if filedlg_nav.nav_to(d, p, true, "") {
+                filedlg_focus.set_focus(d, (*d).n_list)
+            }
+        } else {
+            let pl: usize = filemodel.path_parent_len(p)
+            let parent: str = str { p: p.p, n: pl }
+            let nm: str = str { p: ((p.p as u64) + (filemodel.last_slash(p) + 1) as u64) as *mut u8, n: p.n - filemodel.last_slash(p) - 1 }
+            if filedlg_nav.nav_to(d, parent, true, nm) {
+                filedlg_focus.set_focus(d, (*d).n_list)
+            }
+        }
+        rt.buf_free(&full)
+    }
+}
+
+// Tab in the path field: complete the last part of the typed path with the folders of its parent folder. One
+// match: the name and a "/"; several: what they share, and the status line names them; none: a note.
+// true = the key was used here (the focus stays in the field).
+#[allow_escape]
+fn complete_path(d: *mut filedlg_state.Dlg) -> bool {
+    unsafe {
+        let t: str = app.text((*d).a, (*d).n_path)
+        if t.n == 0 {
+            return false
+        }
+        let ls: usize = filemodel.last_slash(t)
+        var head: str = ""
+        var pre: str = t
+        if ls != filemodel.NONE {
+            head = str { p: t.p, n: ls + 1 }
+            pre = str { p: ((t.p as u64) + (ls + 1) as u64) as *mut u8, n: t.n - ls - 1 }
+        }
+        var pb: rt.Buf = rt.buf_new()
+        var lookup: str = head
+        if head.n == 0 {
+            lookup = "."
+        }
+        filemodel.path_resolve(filemodel.model_path(&(*d).m), filemodel.buf_str(&(*d).home), lookup, &pb)
+        var dd: dir.Dir = dir.open(filemodel.buf_str(&pb))
+        if !dir.is_open(&dd) {
+            dir.close(&dd)
+            rt.buf_free(&pb)
+            return false
+        }
+        var common: rt.Buf = rt.buf_new()
+        var names: rt.Buf = rt.buf_new()
+        var full: rt.Buf = rt.buf_new()
+        var hits: usize = 0
+        while dir.next(&dd) {
+            let nm: str = dd.name
+            if nm.n < pre.n || nm.n == 0 {
+                continue
+            }
+            if !filemodel.str_eq(str { p: nm.p, n: pre.n }, pre) {
+                continue
+            }
+            // a hidden folder only when a dot was typed
+            if rt.ld8(nm.p as u64, 0) == (46 as u8) && pre.n == 0 {
+                continue
+            }
+            var isdir: bool = dd.kind == dir.KIND_DIR
+            if dd.kind == dir.KIND_LINK || dd.kind == dir.KIND_UNKNOWN {
+                rt.buf_clear(&full)
+                filemodel.push_str(&full, filemodel.buf_str(&pb))
+                if pb.len != 1 {
+                    rt.buf_push(&full, 47 as u8)
+                }
+                filemodel.push_str(&full, nm)
+                isdir = fs.is_dir(filemodel.buf_str(&full))
+            }
+            if !isdir {
+                continue
+            }
+            if hits == 0 {
+                filemodel.push_str(&common, nm)
+            } else {
+                // keep only the leading bytes both names share
+                let cs: str = filemodel.buf_str(&common)
+                var k: usize = 0
+                while k < cs.n && k < nm.n && rt.ld8(cs.p as u64, k) == rt.ld8(nm.p as u64, k) {
+                    k = k + 1
+                }
+                rt.buf_set_len(&common, k)
+            }
+            if hits < 8 {
+                if hits > 0 {
+                    filemodel.push_str(&names, ", ")
+                }
+                filemodel.push_str(&names, nm)
+            }
+            hits = hits + 1
+        }
+        dir.close(&dd)
+        let used: bool = true
+        if hits == 0 {
+            filedlg_status.set_status2(d, filedlg_texts.tr_msg_no_match(), pre, true)
+        } else if hits == 1 {
+            var nt: rt.Buf = rt.buf_new()
+            filemodel.push_str(&nt, head)
+            filemodel.push_str(&nt, filemodel.buf_str(&common))
+            rt.buf_push(&nt, 47 as u8)
+            app.set_text((*d).a, (*d).n_path, filemodel.buf_str(&nt))
+            rt.buf_free(&nt)
+            filedlg_status.refresh_status(d)
+        } else {
+            if common.len > pre.n {
+                var nt2: rt.Buf = rt.buf_new()
+                filemodel.push_str(&nt2, head)
+                filemodel.push_str(&nt2, filemodel.buf_str(&common))
+                app.set_text((*d).a, (*d).n_path, filemodel.buf_str(&nt2))
+                rt.buf_free(&nt2)
+            }
+            filedlg_status.set_status2(d, filedlg_texts.tr_msg_folders(), filemodel.buf_str(&names), false)
+        }
+        rt.buf_free(&pb)
+        rt.buf_free(&common)
+        rt.buf_free(&names)
+        rt.buf_free(&full)
+        return used
+    }
+}

@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/filedlg/filedlg_nav.fi -- navigation, sort, filter, hidden files
+// Part of the fui.filedlg split; the public door is lib/fui/filedlg.fi (see lib/fui/filedlg/README.md).
+
+import std.rt
+import std.fs
+import fui.filemodel
+import fui.app
+import fui.widget
+import fui.filedlg.filedlg_accept
+import fui.filedlg.filedlg_base
+import fui.filedlg.filedlg_crumbs
+import fui.filedlg.filedlg_geometry
+import fui.filedlg.filedlg_history
+import fui.filedlg.filedlg_places
+import fui.filedlg.filedlg_selection
+import fui.filedlg.filedlg_state
+import fui.filedlg.filedlg_status
+import fui.filedlg.filedlg_texts
+
+// ============================================================ NAVIGATION
+
+fn clear_list_state(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        (*d).cur = filedlg_state.NONE
+        (*d).anchor = filedlg_state.NONE
+        (*d).scroll = 0.0
+        (*d).ty_len = 0
+        (*d).drag = false
+    }
+}
+
+// Go to the canonical folder `path`. false (and a red status, nothing changed) when it cannot be read.
+// `keep`: a name to select afterwards (the folder we came from).
+fn nav_to(d: *mut filedlg_state.Dlg, path: str, push: bool, keep: str) -> bool {
+    unsafe {
+        let m: *mut filemodel.Model = &(*d).m
+        var copy: rt.Buf = rt.buf_new()
+        filemodel.push_str(&copy, path)
+        let rc: i32 = filemodel.model_open(m, filemodel.buf_str(&copy))
+        if rc != filemodel.ERR_NONE {
+            filedlg_status.set_status2(d, filemodel.errno_text(rc), ": ", true)
+            filemodel.push_str(&(*d).st_buf, filemodel.buf_str(&copy))
+            rt.buf_free(&copy)
+            return false
+        }
+        if push {
+            filedlg_history.hist_visit(d, filemodel.buf_str(&copy))
+        }
+        filedlg_places.recents_push(d, filemodel.buf_str(&copy))
+        filedlg_places.places_apply(d)
+        clear_list_state(d)
+        (*d).confirm = false
+        filedlg_base.show_row(d, (*d).n_conf_row, false, 0)
+        filedlg_base.show_row(d, (*d).n_bot, true, 0)
+        (*d).path_edit = false
+        filedlg_crumbs.crumbs_update(d)
+        app.set_text((*d).a, (*d).n_path, filemodel.buf_str(&copy))
+        filedlg_history.sync_nav_buttons(d)
+        if keep.n > 0 {
+            let k: usize = filemodel.model_find_name(m, keep)
+            if k != filedlg_state.NONE {
+                filemodel.model_clear_sel(m)
+                (*filedlg_selection.ent_of_view(d, k)).sel = true
+                (*d).cur = k
+                (*d).anchor = k
+                filedlg_geometry.ensure_visible(d, k)
+            }
+        }
+        if (*d).mode == filedlg_state.MODE_FOLDER {
+            update_folder_name(d)
+        } else if (*d).mode != filedlg_state.MODE_SAVE {
+            filedlg_selection.update_name_from_sel(d)
+        }
+        filedlg_status.refresh_status(d)
+        filedlg_accept.sync_ok(d)
+        rt.buf_free(&copy)
+        filedlg_base.touch(d)
+        return true
+    }
+}
+
+// mode 3: the name field shows the folder that OK would pick.
+fn update_folder_name(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        let m: *mut filemodel.Model = &(*d).m
+        var b: rt.Buf = rt.buf_new()
+        var k: usize = 0
+        var found: bool = false
+        while k < filemodel.model_count(m) {
+            if (*filedlg_selection.ent_of_view(d, k)).sel {
+                filedlg_selection.path_of_view(d, k, &b)
+                found = true
+                break
+            }
+            k = k + 1
+        }
+        if !found {
+            filemodel.push_str(&b, filemodel.model_path(m))
+        }
+        filedlg_status.set_name_text(d, filemodel.buf_str(&b))
+        rt.buf_free(&b)
+    }
+}
+
+fn nav_up(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        let cur: str = filemodel.model_path(&(*d).m)
+        if cur.n <= 1 { return }
+        let pl: usize = filemodel.path_parent_len(cur)
+        var from: rt.Buf = rt.buf_new()
+        let s: usize = filemodel.last_slash(cur)
+        filemodel.push_str(&from, str { p: ((cur.p as u64) + (s + 1) as u64) as *mut u8, n: cur.n - s - 1 })
+        var np: rt.Buf = rt.buf_new()
+        filemodel.push_str(&np, str { p: cur.p, n: pl })
+        let ok: bool = nav_to(d, filemodel.buf_str(&np), true, filemodel.buf_str(&from))
+        rt.buf_free(&from)
+        rt.buf_free(&np)
+    }
+}
+
+fn nav_back(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        if !filedlg_history.can_back(d) { return }
+        var p: rt.Buf = rt.buf_new()
+        filemodel.push_str(&p, filedlg_history.hist_str(d, (*d).h_pos - 1))
+        if nav_to(d, filemodel.buf_str(&p), false, "") {
+            (*d).h_pos = (*d).h_pos - 1
+            filedlg_history.sync_nav_buttons(d)
+        }
+        rt.buf_free(&p)
+    }
+}
+
+fn nav_forward(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        if !filedlg_history.can_forward(d) { return }
+        var p: rt.Buf = rt.buf_new()
+        filemodel.push_str(&p, filedlg_history.hist_str(d, (*d).h_pos + 1))
+        if nav_to(d, filemodel.buf_str(&p), false, "") {
+            (*d).h_pos = (*d).h_pos + 1
+            filedlg_history.sync_nav_buttons(d)
+        }
+        rt.buf_free(&p)
+    }
+}
+
+// Read the open folder again; the selection stays by name, the scroll position stays.
+fn refresh(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        let m: *mut filemodel.Model = &(*d).m
+        var p: rt.Buf = rt.buf_new()
+        filemodel.push_str(&p, filemodel.model_path(m))
+        // remember the selected names
+        var names: rt.Buf = rt.buf_new()
+        var k: usize = 0
+        while k < filemodel.model_count(m) {
+            let en: *mut filemodel.Entry = filedlg_selection.ent_of_view(d, k)
+            if (*en).sel {
+                filemodel.push_str(&names, filemodel.model_name(m, en))
+                rt.buf_push(&names, 0 as u8)
+            }
+            k = k + 1
+        }
+        let sc: f64 = (*d).scroll
+        let rc: i32 = filemodel.model_open(m, filemodel.buf_str(&p))
+        if rc != filemodel.ERR_NONE {
+            // the folder is gone: climb to the nearest one that is still there
+            var q: rt.Buf = rt.buf_new()
+            filemodel.push_str(&q, filemodel.buf_str(&p))
+            while q.len > 1 {
+                let pl: usize = filemodel.path_parent_len(filemodel.buf_str(&q))
+                rt.buf_set_len(&q, pl)
+                if fs.is_dir(filemodel.buf_str(&q)) {
+                    break
+                }
+            }
+            let ok: bool = nav_to(d, filemodel.buf_str(&q), true, "")
+            filedlg_status.set_status2(d, filedlg_texts.tr_msg_folder_gone(), filemodel.buf_str(&p), true)
+            rt.buf_free(&q)
+            rt.buf_free(&p)
+            rt.buf_free(&names)
+            return
+        }
+        // restore the selection
+        var i: usize = 0
+        let nb: str = filemodel.buf_str(&names)
+        while i < nb.n {
+            var j: usize = i
+            while j < nb.n && rt.ld8(nb.p as u64, j) != (0 as u8) {
+                j = j + 1
+            }
+            let kk: usize = filemodel.model_find_name(m, str { p: ((nb.p as u64) + i as u64) as *mut u8, n: j - i })
+            if kk != filedlg_state.NONE {
+                (*filedlg_selection.ent_of_view(d, kk)).sel = true
+                if (*d).cur == filedlg_state.NONE { (*d).cur = kk }
+            }
+            i = j + 1
+        }
+        (*d).scroll = sc
+        filedlg_geometry.clamp_scroll(d)
+        (*d).cur = filedlg_state.NONE
+        (*d).ty_len = 0
+        filedlg_status.refresh_status(d)
+        filedlg_accept.sync_ok(d)
+        rt.buf_free(&p)
+        rt.buf_free(&names)
+        filedlg_base.touch(d)
+    }
+}
+
+// ============================================================ SORT / FILTER / HIDDEN
+
+fn rebuild_keep_sel(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        // the cursor follows the entry it stood on
+        let m: *mut filemodel.Model = &(*d).m
+        var curname: rt.Buf = rt.buf_new()
+        if (*d).cur != filedlg_state.NONE && (*d).cur < filemodel.model_count(m) {
+            filemodel.push_str(&curname, filemodel.model_name(m, filedlg_selection.ent_of_view(d, (*d).cur)))
+        }
+        filemodel.model_rebuild(m)
+        (*d).cur = filedlg_state.NONE
+        if rt.buf_len(&curname) > 0 {
+            (*d).cur = filemodel.model_find_name(m, filemodel.buf_str(&curname))
+        }
+        (*d).anchor = (*d).cur
+        rt.buf_free(&curname)
+        filedlg_geometry.clamp_scroll(d)
+        if (*d).cur != filedlg_state.NONE {
+            filedlg_geometry.ensure_visible(d, (*d).cur)
+        }
+        filedlg_status.refresh_status(d)
+        filedlg_accept.sync_ok(d)
+        filedlg_base.touch(d)
+    }
+}
+
+// Clicking a header: the same column flips the direction, another one starts ascending.
+fn set_sort(d: *mut filedlg_state.Dlg, col: i32) {
+    unsafe {
+        let m: *mut filemodel.Model = &(*d).m
+        if filemodel.model_sort_col(m) == col {
+            filemodel.model_set_sort(m, col, !filemodel.model_sort_desc(m))
+        } else {
+            filemodel.model_set_sort(m, col, false)
+        }
+        rebuild_keep_sel(d)
+    }
+}
+
+fn toggle_hidden(d: *mut filedlg_state.Dlg) {
+    unsafe {
+        let m: *mut filemodel.Model = &(*d).m
+        let on: bool = !filemodel.model_show_hidden(m)
+        filemodel.model_set_hidden(m, on)
+        let e: *mut widget.Widget = filedlg_base.wdg(d, (*d).n_hidden)
+        if on {
+            widget.w_set_value(e, 1)
+        } else {
+            widget.w_set_value(e, 0)
+        }
+        widget.w_set_selected(e, on)
+        rebuild_keep_sel(d)
+    }
+}
+
+fn set_filter(d: *mut filedlg_state.Dlg, k: usize) {
+    unsafe {
+        if k >= (*d).nfilt { return }
+        (*d).fidx = k
+        filemodel.model_set_filter_index(&(*d).m, k)
+        rebuild_keep_sel(d)
+        filedlg_selection.update_name_from_sel(d)
+    }
+}
