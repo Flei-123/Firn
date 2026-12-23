@@ -140,8 +140,14 @@ goto_downloads() {
     ui_tap 'Show roots' && ui_tap 'Downloads' && ui_wait 'andsvc-one.txt'
 }
 
+# The same intent the home screen icon sends, for the first start and for coming back: a different one makes Android
+# put a second activity on top of the dialog instead of bringing the task to the front as it was.
+launch() { # <package>
+    $ADB shell monkey -p "$1" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+}
+
 start_app() { # <package>
-    $ADB shell am start -W -n "$1/android.app.NativeActivity" >/dev/null 2>&1
+    launch "$1"
     sleep 6
     dismiss_anr && sleep 3
 }
@@ -231,7 +237,7 @@ check_background() {
     ui_wait 'Proceed\?' || { fail "background: no dialog"; return; }
     $ADB shell input keyevent KEYCODE_HOME
     sleep 5
-    $ADB shell monkey -p $PKG_A -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+    launch $PKG_A
     if ui_wait 'Proceed\?'; then shot dialog-after-home; pass dialog-survives-background; else fail "background: dialog gone"; fi
     ui_tap 'No|NO'
     expect background-answer 'Confirm: no'
