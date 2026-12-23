@@ -2320,10 +2320,16 @@ constants declared before it, and '+ - * /'"
                     self.expr(b, None);
                     return Type::Error;
                 }
-                if crate::sema_matchexpr::diverges(a) || crate::sema_matchexpr::diverges(b) {
+                let (a_leaves, b_leaves) = (crate::sema_matchexpr::diverges(a), crate::sema_matchexpr::diverges(b));
+                if a_leaves || b_leaves {
                     let at = self.expr(a, hint);
                     let bt = self.expr(b, hint);
-                    return if crate::sema_matchexpr::diverges(a) { bt } else { at };
+                    return match (a_leaves, b_leaves) {
+                        // Neither side delivers a value: take the wanted type.
+                        (true, true) => hint.cloned().unwrap_or(Type::Void),
+                        (true, false) => bt,
+                        _ => at,
+                    };
                 }
                 let at = self.expr(a, hint);
                 // The second branch gets the type of the first as its
