@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""usage: gen.py <seed> ; prints one random Firn program that ends with a checksum of all it computed.
+
+Aimed at what the optimizer rewrites: counted loops over arrays that may be the same array, updates
+`a[i] = x op a[i]`, products and remainders by constants, shifts, mixed widths, many parameters.
+Checked operations may panic; the levels with checks have to agree on that as well.
+"""
+import random
+import sys
+
+WIDTH = {"u8": 8, "u32": 32, "i32": 32, "u64": 64, "i64": 64}
+TYPES = list(WIDTH)
+WRAPPING = ["+%", "-%", "*%", "&", "|", "^"]
+CELLS = 16
+
+
+class Program:
+    def __init__(self, seed):
+        self.r = random.Random(seed)
+        self.counters = []
+        self.fresh = 0
+
+    def signed(self, t):
+        return t[0] == "i"
+
+    def literal(self, t):
+        bits = WIDTH[t] - self.signed(t)
+        return str(self.r.choice([0, 1, 2, 3, 7, 8, 10, 16, 31, 64, 100, 2**(bits - 1), 2**bits - 1, self.r.getrandbits(bits)]) % 2**bits)
+
+    def index(self):
+        pick = self.r.random()
+        if self.counters and pick < 0.7:
+            name, kind = self.r.choice(self.counters)
+            text = name if self.r.random() < 0.7 else f"({name} + 1)"
+            return text if kind == "usize" else f"({text}) as usize"
+        return f"({self.leaf('u64')} & {self.r.choice([3, 7, 15])}) as usize"
+
+    def leaf(self, t):
+        if self.r.random() < 0.45:
+            return f"(*{self.r.choice('pq')}_{t})[{self.index()}]"
+        return f"{self.r.choice('xyz')}_{t}"
+
+    def convert(self, t):
+        source = self.r.choice([s for s in TYPES if s != t])
+        value = self.leaf(source)
+        mask = (1 << min(WIDTH[t] - self.signed(t), WIDTH[source] - self.signed(source))) - 1
+        return f"(({value} & {mask}) as {t})"
+
+    def expr(self, t, depth):
+        if depth == 0:
+            return self.leaf(t)
+        a, pick = self.expr(t, depth - 1), self.r.random()
+        if pick < 0.50:
+            b = self.expr(t, depth - 1) if self.r.random() < 0.6 else self.literal(t)
+            return f"({a} {self.r.choice(WRAPPING)} {b})"
+        if pick < 0.60:
+            return f"({a} {self.r.choice(['/', '%'])} {self.r.choice([2, 3, 5, 7, 8, 10, 13, 16, 100])})"
+        if pick < 0.75:
+            distance = self.r.choice([str(self.r.randrange(WIDTH[t])), f"({self.leaf(t)} & {WIDTH[t] - 1})"])
+            return f"({a} {self.r.choice(['<<', '>>'])} {distance})"
+        if pick < 0.76:
+            return f"({a} {self.r.choice(['+', '-', '*'])} {self.r.choice([1, 2, 3, 8])})"
+        return self.convert(t)
+
+    def condition(self):
+        t = self.r.choice(TYPES)
+        right = self.leaf(t) if self.r.random() < 0.5 else self.literal(t)
+        return f"{self.expr(t, 1)} {self.r.choice(['<', '<=', '>', '>=', '==', '!='])} {right}"
+
+    def assignment(self):
+        t = self.r.choice(TYPES)
+        if self.r.random() < 0.5:
+            return [f"{self.r.choice('xyz')}_{t} = {self.expr(t, 2)}"]
+        cell = f"(*{self.r.choice('pq')}_{t})[{self.index()}]"
+        shapes = [f"{self.expr(t, 2)}", f"{cell} {self.r.choice(WRAPPING)} {self.expr(t, 1)}", f"{self.expr(t, 1)} {self.r.choice(WRAPPING)} {cell}"]
+        return [f"{cell} = {self.r.choice(shapes)}"]
+
+    def loop(self, depth):
+        self.fresh += 1
+        name, kind = f"i{self.fresh}", self.r.choice(["usize", "i64", "u32"])
+        self.counters.append((name, kind))
+        body = self.block(depth - 1, self.r.randrange(1, 4))
+        self.counters.pop()
+        first, last = self.r.choice([0, 0, 0, 1, 3]), self.r.choice([CELLS - 1, CELLS - 1, 7, 2])
+        head = f"while {name} < {last}"
+        return [f"var {name}: {kind} = {first}", head + " {"] + ["    " + s for s in body + [f"{name} = {name} + 1"]] + ["}"]
+
+    def branch(self, depth):
+        out = [f"if {self.condition()} {{"] + ["    " + s for s in self.block(depth - 1, 2)]
+        if self.r.random() < 0.5:
+            out += ["} else {"] + ["    " + s for s in self.block(depth - 1, 1)]
+        return out + ["}"]
+
+    def block(self, depth, count):
+        out = []
+        for _ in range(count):
+            pick = self.r.random()
+            if depth > 0 and pick < 0.35:
+                out += self.loop(depth)
+            elif depth > 0 and pick < 0.5:
+                out += self.branch(depth)
+            else:
+                out += self.assignment()
+        return out
+
+    def function(self, name):
+        self.counters = []
+        pointers = ", ".join(f"{p}_{t}: *mut [{t}; {CELLS}]" for t in TYPES for p in "pq")
+        values = ", ".join(f"{v}0_{t}: {t}" for t in TYPES for v in "xy")
+        lines = [f"#[no_inline]\nfn {name}({pointers}, {values}) -> u64 {{"]
+        for t in TYPES:
+            lines += [f"    var x_{t}: {t} = x0_{t}", f"    var y_{t}: {t} = y0_{t}", f"    var z_{t}: {t} = {self.literal(t)}"]
+        lines += ["    " + s for s in self.block(3, self.r.randrange(4, 9))]
+        lines.append("    var h: u64 = 17")
+        for t in TYPES:
+            for v in "xyz":
+                lines.append(f"    h = (h *% 1000003) ^ {as_u64(v + '_' + t, t)}")
+        return lines + ["    return h", "}", ""]
+
+
+def as_u64(value, t):
+    """Every bit of a signed value counts, and a checked cast would refuse the negative ones."""
+    if t[0] == "u":
+        return f"({value} as u64)"
+    top = 2**(WIDTH[t] - 1) - 1
+    return f"(({value} & {top}) as u64 +% (({value} >> {WIDTH[t] - 1}) & 1) as u64 *% {top + 1})"
+
+
+PRINT = """fn print_u64(v: u64) {
+    var buf: [u8; 24] = [0; 24]
+    var n: usize = 24
+    var x: u64 = v
+    while n > 0 {
+        n = n - 1
+        buf[n] = (x % 10) as u8 + 48
+        x = x / 10
+    }
+    syscall(1, 1, (&buf[0]) as i64, 24)
+}
+"""
+
+
+def main():
+    p = Program(int(sys.argv[1]))
+    lines = [PRINT]
+    names = [f"f{k}" for k in range(p.r.randrange(1, 4))]
+    for n in names:
+        lines += p.function(n)
+    lines.append("fn main() -> i32 {")
+    for t in TYPES:
+        for a in "pq":
+            cells = ", ".join(p.literal(t) for _ in range(CELLS))
+            lines.append(f"    var {a}_{t}: [{t}; {CELLS}] = [{cells}]")
+    lines.append("    var h: u64 = 1")
+    for n in names * 2:
+        same = p.r.random() < 0.3
+        pointers = ", ".join(f"&{'p' if same else a}_{t}" for t in TYPES for a in "pq")
+        values = ", ".join(p.literal(t) for t in TYPES for _ in "xy")
+        lines += [f"    h = h *% 31 +% {n}({pointers}, {values})", "    print_u64(h)"]
+    lines += [f"    var i: usize = 0", f"    while i < {CELLS} {{"]
+    for t in TYPES:
+        for a in "pq":
+            lines.append(f"        h = (h *% 1000003) ^ {as_u64(f'{a}_{t}[i]', t)}")
+    lines += ["        i = i + 1", "    }", "    print_u64(h)", "    return 0", "}"]
+    print("\n".join(lines))
+
+
+main()

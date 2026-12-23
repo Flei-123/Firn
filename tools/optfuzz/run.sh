@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Random programs at four build levels: `dev` runs no optimizer pass and says what is right.
+# usage: tools/optfuzz/run.sh [count] [first seed]     FIRNC=<compiler>  FIRNLIB=<lib>
+set -u
+cd "$(dirname "$0")/../.."
+COUNT=${1:-200} FIRST=${2:-1}
+FIRNC=${FIRNC:-compiler/target/release/firnc}
+export FIRNLIB=${FIRNLIB:-$PWD/lib}
+D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
+
+outcome() { # <level> : what the program printed, its panic message and its exit code
+    timeout 60 "$FIRNC" --opt-level="$1" "$D/p.fi" -o "$D/x" > "$D/build" 2>&1 || { echo "no build: $(head -3 "$D/build")"; return; }
+    timeout 20 "$D/x" 2>&1; echo "exit $?"
+}
+
+bad=0 panics=0
+for ((seed = FIRST; seed < FIRST + COUNT; seed++)); do
+    python3 -I tools/optfuzz/gen.py "$seed" > "$D/p.fi" || exit 2
+    want=$(outcome dev | tr -d '\0')
+    levels="dev-fast release-safe release-fast"
+    # Without checks a program that should have panicked may do anything.
+    [[ $want == *"exit 0" ]] || { levels="dev-fast release-safe"; panics=$((panics + 1)); }
+    for level in $levels; do
+        got=$(outcome "$level" | tr -d '\0')
+        [ "$got" = "$want" ] || { bad=$((bad + 1)); echo "DIFF seed=$seed level=$level: $(tail -1 <<< "$want") / $(tail -1 <<< "$got")"; }
+    done
+done
+echo "optfuzz: $COUNT programs ($panics of them panic), $bad differences"
+[ "$bad" = 0 ]
