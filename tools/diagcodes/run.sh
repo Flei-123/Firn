@@ -9,3 +9,5 @@ trap 'rm -rf "$work"' EXIT
 "$FIRNC" bin/firnc1.fi -o "$work/firnc1"
 python3 tools/diagcodes/check.py --corpus "$FIRNC" --corpus "$work/firnc1"
 python3 tools/diagcodes/explain_check.py "$FIRNC" "$work/firnc1"
+"$FIRNC" tools/toolchain/firn_main.fi -o "$work/firn"
+python3 tools/diagcodes/driver_test.py "$work/firn" "$FIRNC"

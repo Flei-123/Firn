@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/diagnostics/mcp_tools.fi -- what the four tools of `firn mcp` do.
+
+import std.fs
+import std.fsx
+import std.process
+import std.rt
+import std.strmethods
+import diagnostics.check
+import diagnostics.moddoc
+import diagnostics.pages
+import toolchain.tcname
+import toolchain.tctools
+
+export { Request, Answer, call, answer }
+
+const DEFAULT_SECONDS: i64 = 10
+const MAX_SECONDS: i64 = 60
+// Longer output is cut: a model cannot use more.
+const MAX_OUTPUT: usize = 65536
+
+// The arguments of one `tools/call`; missing texts are empty.
+struct Request {
+    tool: str,
+    code: str,
+    path: str,
+    module: str,
+    seconds: i64,
+}
+
+struct Answer {
+    text: str,
+    failed: bool,
+}
+
+fn answer(text: str, failed: bool) -> Answer {
+    return Answer { text: text, failed: failed }
+}
+
+fn cut(text: str) -> str {
+    if text.n <= MAX_OUTPUT { return text }
+    return text.part(0, MAX_OUTPUT) + "\n[output cut]"
+}
+
+// Source handed over as text becomes `main.fi` of the scratch directory.
+fn source_of(r: *Request, scratch: str) -> FsError!str {
+    if (*r).path.n > 0 { return (*r).path }
+    let path: str = scratch + "/main.fi"
+    try fs.write_text(path, (*r).code)
+    return path
+}
+
+fn check_tool(t: *tctools.Tools, source: str) -> Answer {
+    var report: rt.Buf = rt.buf_new()
+    let status: i32 = check.check_file(t, source, true, &report)
+    let text: str = check.buffer_text(&report)
+    rt.buf_free(&report)
+    if status == 0 && text.n == 0 { return answer("ok: no diagnostics", false) }
+    return answer(cut(text), false)
+}
+
+fn build(t: *tctools.Tools, source: str, binary: str, report: *mut rt.Buf) -> i32 {
+    var c: process.Command = process.command((*t).compiler)
+    if !(*t).own_tree { process.unset_env(&c, tcname.sysroot_env()) }
+    process.add_arg(&c, "--diag=json")
+    process.add_arg(&c, source)
+    process.add_arg(&c, "-o")
+    process.add_arg(&c, binary)
+    var out: rt.Buf = rt.buf_new()
+    let status: i32 = check.run_limited(&c, &out, report, 120000)
+    rt.buf_free(&out)
+    process.command_free(&c)
+    return status
+}
+
+// Runs the program in the scratch directory, in its own process group so that
+// the time limit also ends what it started.
+fn execute(binary: str, scratch: str, seconds: i64) -> Answer {
+    var c: process.Command = process.command(binary)
+    process.set_cwd(&c, scratch)
+    process.set_group(&c, true)
+    process.set_stdin(&c, process.STDIO_NULL)
+    process.set_stdout(&c, process.STDIO_PIPE)
+    process.set_stderr(&c, process.STDIO_PIPE)
+    var out: rt.Buf = rt.buf_new()
+    var err: rt.Buf = rt.buf_new()
+    let result: Answer = communicate(&c, &out, &err, seconds) catch answer("cannot start the program", true)
+    rt.buf_free(&out)
+    rt.buf_free(&err)
+    process.command_free(&c)
+    return result
+}
+
+fn communicate(c: *mut process.Command, out: *mut rt.Buf, err: *mut rt.Buf, seconds: i64) -> ProcError!Answer {
+    var child: process.Child = try process.spawn(c)
+    var done: bool = process.communicate(&child, 0 as u64, 0 as usize, out, err, seconds as u64 * 1000)
+    if done { done = process.wait_timeout(&child, 2000 as u64) }
+    var status: str = ""
+    if done {
+        status = "exit code: " + process.exit_code(&child).to_str()
+    } else {
+        process.kill_tree(&child)
+        process.wait(&child)
+        status = "stopped after the time limit of " + seconds.to_str() + " s"
+    }
+    process.close(&child)
+    let text: str = status + "\nstdout:\n" + cut(check.buffer_text(out)) + "\nstderr:\n" + cut(check.buffer_text(err))
+    return answer(text, !done)
+}
+
+fn run_tool(t: *tctools.Tools, source: str, scratch: str, seconds: i64) -> Answer {
+    var limit: i64 = seconds
+    if limit <= 0 { limit = DEFAULT_SECONDS }
+    if limit > MAX_SECONDS { limit = MAX_SECONDS }
+    let binary: str = scratch + "/program"
+    var report: rt.Buf = rt.buf_new()
+    let status: i32 = build(t, source, binary, &report)
+    let diagnostics: str = check.buffer_text(&report)
+    rt.buf_free(&report)
+    if status != 0 { return answer("does not compile:\n" + cut(diagnostics), true) }
+    return execute(binary, scratch, limit)
+}
+
+fn source_tool(t: *tctools.Tools, r: *Request) -> FsError!Answer {
+    if (*r).code.n == 0 && (*r).path.n == 0 { return answer("give 'code' or 'path'", true) }
+    var scratch: fsx.TempDir = try fsx.temp_dir("firn-mcp-")
+    let dir: str = fsx.temp_dir_path(&scratch)
+    let source: str = try source_of(r, dir)
+    var result: Answer = answer("", false)
+    if (*r).tool == "check" {
+        result = check_tool(t, source)
+    } else {
+        result = run_tool(t, source, dir, (*r).seconds)
+    }
+    fsx.temp_dir_drop(&scratch)
+    return result
+}
+
+fn call(t: *tctools.Tools, lib: str, r: *Request) -> Answer {
+    if (*r).tool == "explain" {
+        let page: str = pages.explain_text(lib, (*r).code)
+        if page.n == 0 { return answer("unknown code '" + (*r).code + "'", true) }
+        return answer(page, false)
+    }
+    if (*r).tool == "doc" {
+        let text: str = moddoc.module_doc(lib, (*r).module)
+        if text.n == 0 { return answer("no library module '" + (*r).module + "'", true) }
+        return answer(cut(text), false)
+    }
+    if (*r).tool == "check" || (*r).tool == "run" {
+        return source_tool(t, r) catch answer("cannot use a temporary directory or read the source", true)
+    }
+    return answer("unknown tool '" + (*r).tool + "'", true)
+}

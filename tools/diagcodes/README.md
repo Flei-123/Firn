@@ -6,6 +6,8 @@ Keeps the diagnostic codes complete and stable. The registry is
 - `run.sh`: gate check `diagnostics` (tools/gate/checks.list). Fails for a message
   literal of firnc0 or a negative test of either compiler without a code, and for a
   code whose title differs from `codes.lock`.
+- `driver_test.py FIRN FIRNC`: `firn mcp` over stdio, `firn fix`, `firn explain`
+  (also part of `run.sh`).
 - `check.py --add`: appends a line for every message that has none (add
   `--corpus <compiler>` for messages built at run time). Adding by hand is one line.
 - `check.py --freeze`: records the meanings of new codes in `codes.lock`.

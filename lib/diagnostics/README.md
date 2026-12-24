@@ -14,3 +14,6 @@ package failures without a line of their own.
 Gate: `bash tools/diagcodes/run.sh`.
 - `explain/F0123.md`: pages of `firn explain`; `pages.fi` finds them, `aitools.fi`
   holds the driver commands.
+- `check.fi` runs the compiler with `--diag=json`; `fix.fi` is `firn fix`;
+  `mcp.fi` (protocol), `mcp_tools.fi`, `mcp_tools.json` and `moddoc.fi` are
+  `firn mcp`.
