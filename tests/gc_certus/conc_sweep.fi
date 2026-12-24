@@ -20,15 +20,17 @@ static mut G_FINALIZED: u64 = 0
 static mut G_BAD: u64 = 0
 
 fn __gc_finalize(kind: u64, p: *mut u8) {
-    let it: Gc[Item] = p as Gc[Item]
-    G_FINALIZED = G_FINALIZED + 1
-    if kind != FIN_KIND || it.pad != it.val + 1 {
-        G_BAD = G_BAD + 1
+    unsafe {
+        let it: Gc[Item] = p as Gc[Item]
+        G_FINALIZED = G_FINALIZED + 1
+        if kind != FIN_KIND || it.pad != it.val + 1 {
+            G_BAD = G_BAD + 1
+        }
     }
 }
 
 fn item(v: u64) -> Gc[Item] {
-    return gc Item { val: v, pad: v + 1 } catch gc_null[Item]()
+    unsafe { return gc Item { val: v, pad: v + 1 } catch gc_null[Item]() }
 }
 
 fn put(cells: Gc[GcVec], i: u64, v: u64, finalized: bool) -> bool {
@@ -44,82 +46,86 @@ fn put(cells: Gc[GcVec], i: u64, v: u64, finalized: bool) -> bool {
 }
 
 fn cell_ok(c: Gc[Cell]) -> bool {
-    let now: Gc[Item] = strong(c.weak)
-    if now == gc_null[Item]() {
-        return c.keep == gc_null[Item]()
+    unsafe {
+        let now: Gc[Item] = strong(c.weak)
+        if now == gc_null[Item]() {
+            return c.keep == gc_null[Item]()
+        }
+        return now.val == c.val && now.pad == c.val + 1
     }
-    return now.val == c.val && now.pad == c.val + 1
 }
 
 fn main() -> i32 {
-    gc_init()
-    if gc_par_set(3, 0) == 0 {
-        return 2
-    }
-    if !gc_conc_set(1, 1) {
-        return 3
-    }
-    gc_set_incr_ab(0)
-    let cells: Gc[GcVec] = gcvec_new() catch gc_null[GcVec]()
-    var i: u64 = 0
-    while i < CELLS {
-        let c: Gc[Cell] = gc Cell { weak: weak(gc_null[Item]()), keep: gc_null[Item](), val: 0 } catch gc_null[Cell]()
-        if !(gcvec_append[Cell](cells, c) catch false) {
-            return 4
+    unsafe {
+        gc_init()
+        if gc_par_set(3, 0) == 0 {
+            return 2
         }
-        i = i + 1
-    }
-    var seed: u64 = 88172645463325252
-    var registered: u64 = 0
-    var k: u64 = 0
-    while k < ROUNDS {
-        seed = seed ^ (seed << 13)
-        seed = seed ^ (seed >> 7)
-        seed = seed ^ (seed << 17)
-        let at: u64 = seed % CELLS
-        let c: Gc[Cell] = gcvec_read[Cell](cells, at)
-        if !cell_ok(c) {
-            return 5
+        if !gc_conc_set(1, 1) {
+            return 3
         }
-        if (seed >> 40) & 1 == 0 {
-            // only the weak reference is left: it may die at any moment from here on
-            // or it is upgraded for good, and then it has to stay alive
-            if (seed >> 42) & 1 == 0 {
-                c.keep = strong(c.weak)
+        gc_set_incr_ab(0)
+        let cells: Gc[GcVec] = gcvec_new() catch gc_null[GcVec]()
+        var i: u64 = 0
+        while i < CELLS {
+            let c: Gc[Cell] = gc Cell { weak: weak(gc_null[Item]()), keep: gc_null[Item](), val: 0 } catch gc_null[Cell]()
+            if !(gcvec_append[Cell](cells, c) catch false) {
+                return 4
+            }
+            i = i + 1
+        }
+        var seed: u64 = 88172645463325252
+        var registered: u64 = 0
+        var k: u64 = 0
+        while k < ROUNDS {
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 7)
+            seed = seed ^ (seed << 17)
+            let at: u64 = seed % CELLS
+            let c: Gc[Cell] = gcvec_read[Cell](cells, at)
+            if !cell_ok(c) {
+                return 5
+            }
+            if (seed >> 40) & 1 == 0 {
+                // only the weak reference is left: it may die at any moment from here on
+                // or it is upgraded for good, and then it has to stay alive
+                if (seed >> 42) & 1 == 0 {
+                    c.keep = strong(c.weak)
+                } else {
+                    c.keep = gc_null[Item]()
+                }
             } else {
-                c.keep = gc_null[Item]()
+                let fin: bool = (seed >> 41) & 7 == 0
+                if fin {
+                    registered = registered + 1
+                }
+                if !put(cells, at, k, fin) {
+                    return 6
+                }
             }
-        } else {
-            let fin: bool = (seed >> 41) & 7 == 0
-            if fin {
-                registered = registered + 1
-            }
-            if !put(cells, at, k, fin) {
-                return 6
-            }
+            k = k + 1
         }
-        k = k + 1
-    }
-    i = 0
-    while i < CELLS {
-        let c: Gc[Cell] = gcvec_read[Cell](cells, i)
-        if !cell_ok(c) {
-            return 7
+        i = 0
+        while i < CELLS {
+            let c: Gc[Cell] = gcvec_read[Cell](cells, i)
+            if !cell_ok(c) {
+                return 7
+            }
+            c.keep = gc_null[Item]()
+            i = i + 1
         }
-        c.keep = gc_null[Item]()
-        i = i + 1
+        gc_collect()
+        gc_collect()
+        if G_BAD != 0 {
+            return 8
+        }
+        // the conservative stack scan may hold on to a handful, never more; and nothing runs twice
+        if G_FINALIZED > registered || registered - G_FINALIZED > 16 {
+            return 9
+        }
+        if gc_conc_sweep_diag(0) < 10 {
+            return 10
+        }
+        return 0
     }
-    gc_collect()
-    gc_collect()
-    if G_BAD != 0 {
-        return 8
-    }
-    // the conservative stack scan may hold on to a handful, never more; and nothing runs twice
-    if G_FINALIZED > registered || registered - G_FINALIZED > 16 {
-        return 9
-    }
-    if gc_conc_sweep_diag(0) < 10 {
-        return 10
-    }
-    return 0
 }
