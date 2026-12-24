@@ -523,10 +523,10 @@ impl<'a> Parser<'a> {
                         let e = self.expr();
                         match crate::arraylen::eval(self.file, &e) {
                             Ok(v) => v,
+                            // go on to the `]`, or it is reported a second time
                             Err(msg) => {
                                 self.dg.error(e.span, format!("expected an integer array length: {}", msg));
-                                self.recovering = true;
-                                return None;
+                                0
                             }
                         }
                     }
