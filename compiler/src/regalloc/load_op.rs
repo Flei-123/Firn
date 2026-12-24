@@ -13,21 +13,21 @@
 use super::*;
 
 /// A load and the arithmetic instruction that is its only reader.
-struct LoadOp {
-    addr: Val,
-    op: BinOp,
-    other: Val,
+pub(super) struct LoadOp {
+    pub(super) addr: Val,
+    pub(super) op: BinOp,
+    pub(super) other: Val,
     /// Which operand the load is: `[addr] op other` or `other op [addr]`.
-    loaded_first: bool,
-    loaded: Val,
-    d: Val,
+    pub(super) loaded_first: bool,
+    pub(super) loaded: Val,
+    pub(super) d: Val,
 }
 
-fn commutative(op: BinOp) -> bool {
+pub(super) fn commutative(op: BinOp) -> bool {
     op == BinOp::Add || int_commutative_bin(op)
 }
 
-fn mnemonic(op: BinOp) -> Option<&'static str> {
+pub(super) fn mnemonic(op: BinOp) -> Option<&'static str> {
     Some(match op {
         BinOp::Add => "add",
         BinOp::Sub => "sub",
@@ -44,11 +44,18 @@ fn moved_into_address(ra: &Ra, d: Val) -> bool {
     ra.offset.contains_key(&d) || ra.skipped.contains(&d) || ra.preloader.contains_key(&d) || ra.scale.contains_key(&d)
 }
 
-/// The load at `at` and its ONLY reader, the arithmetic instruction behind it.
 fn load_and_reader(ra: &Ra, b: &Block, at: usize) -> Option<LoadOp> {
+    paired(ra, b, at, |op| match op {
+        Op::Bin(op, x, y) => Some((*op, *x, *y)),
+        _ => None,
+    })
+}
+
+/// The load at `at` and its ONLY reader, the instruction behind it that `parts` takes apart.
+pub(super) fn paired(ra: &Ra, b: &Block, at: usize, parts: impl Fn(&Op) -> Option<(BinOp, Val, Val)>) -> Option<LoadOp> {
     let (load, bin) = (b.insts.get(at)?, b.insts.get(at + 1)?);
     let (Op::Load { addr }, Some(loaded)) = (&load.op, load.dst) else { return None };
-    let (Op::Bin(op, x, y), Some(d)) = (&bin.op, bin.dst) else { return None };
+    let ((op, x, y), Some(d)) = (parts(&bin.op)?, bin.dst) else { return None };
     if bin.ty != load.ty || x == y || ra.read.get(loaded as usize).copied() != Some(1) {
         return None;
     }
@@ -62,12 +69,12 @@ fn load_and_reader(ra: &Ra, b: &Block, at: usize) -> Option<LoadOp> {
     {
         return None;
     }
-    let (loaded_first, other) = match (*x == loaded, *y == loaded) {
-        (_, true) => (false, *x),
-        (true, _) => (true, *y),
+    let (loaded_first, other) = match (x == loaded, y == loaded) {
+        (_, true) => (false, x),
+        (true, _) => (true, y),
         _ => return None,
     };
-    Some(LoadOp { addr: *addr, op: *op, other, loaded_first, loaded, d })
+    Some(LoadOp { addr: *addr, op, other, loaded_first, loaded, d })
 }
 
 /// Emits the load at `at` and the instruction behind it as one. Yields false when they stay two.
