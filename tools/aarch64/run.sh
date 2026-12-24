@@ -240,7 +240,7 @@ one_case() {
     if ! "$FIRNC" $FLAGS --target=aarch64-linux -o "$WORK/$base.a64" "$file" \
             >"$WORK/$base.a64.err" 2>&1; then
         local why
-        why=$(grep -m1 -E '^error: ' "$WORK/$base.a64.err" | cut -c8-160)
+        why=$(grep -m1 -E '^error\[' "$WORK/$base.a64.err" | sed 's/^[^:]*: //' | cut -c1-153)
         [ -z "$why" ] && why=$(head -1 "$WORK/$base.a64.err" | cut -c1-160)
         # A refusal BY THE CODE GENERATOR is `NOT SUPPORTED`; anything else
         # (the assembler choked, the linker choked, a panic) is a defect and

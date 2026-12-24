@@ -21,11 +21,11 @@ impl Checker<'_> {
                 // A cache hit would hide the warning, so this build is not stored.
                 crate::buildcache::taint();
                 eprintln!(
-                    "{}:{}:{}: warning: {}",
+                    "{}:{}:{}: {}",
                     self.dg.file_name(span.file),
                     span.line,
                     span.col,
-                    crate::unsafety::site_message(what)
+                    crate::codes::headline("warning", &crate::unsafety::site_message(what))
                 );
             }
             crate::unsafety::Mode::Error => {

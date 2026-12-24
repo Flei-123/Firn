@@ -43,9 +43,10 @@ def lauf(compiler, wurzel, datei):
 
 def text_von(zeile):
     z = zeile.strip()
-    for p in ('error: ', '= note: ', 'note: '):
-        if z.startswith(p):
-            return z[len(p):]
+    for p in (r'error(\[F\d+\])?: ', '= note: ', 'note: '):
+        head = re.match(p, z)
+        if head:
+            return z[head.end():]
     return None
 
 

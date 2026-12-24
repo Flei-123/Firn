@@ -5,7 +5,7 @@
 //! Output format (binding, the negative tests depend on it):
 //!
 //! ```text
-//! error: expected ')' after the argument list
+//! error[F0123]: expected ')' after the argument list
 //!   --> tests/neg/bad_call.fi:7:22
 //!    |
 //!  7 |     let x = add(1, 2 ;
@@ -240,7 +240,8 @@ impl Diags {
 
     fn render_one(&self, d: &Diag) -> String {
         let mut out = String::new();
-        out.push_str(&format!("error: {}\n", d.msg));
+        out.push_str(&crate::codes::headline("error", &d.msg));
+        out.push('\n');
         let fname = self.file_name(d.span.file);
         if d.span.is_none() {
             out.push_str(&format!("  --> {}\n", fname));

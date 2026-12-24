@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/diagnostics/codes.fi -- the stable code of every diagnostic of stage 1.
+//
+// Same registry and same matching rule as compiler/src/codes.rs: the two
+// stages must print identical heads, tools/diagcodes/check.py runs both.
+
+import rt
+
+export { code_head, code_report }
+
+const REGISTRY: str = __include_str("codes.tsv")
+// "F0000" = no line matches, "F0001" = driver failure without a line of its own.
+const UNCODED: str = "F0000"
+const DRIVER: str = "F0001"
+const CODE_LEN: usize = 5
+const NOT_FOUND: usize = 18446744073709551615
+
+fn octet(p: u64, i: usize) -> u8 {
+    unsafe { return rt.ld8(p, i) }
+}
+
+fn same(a: u64, b: u64, n: usize) -> bool {
+    var i: usize = 0
+    while i < n {
+        if octet(a, i) != octet(b, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+// First position of (p, n) in (m, mn) at or behind `from`.
+fn find(m: u64, mn: usize, from: usize, p: u64, n: usize) -> usize {
+    var at: usize = from
+    while at + n <= mn {
+        if same(m + at as u64, p, n) { return at }
+        at += 1
+    }
+    return NOT_FOUND
+}
+
+// The end of the fixed piece that starts at `from`: the next "{}" or `n`.
+fn hole_at(p: u64, n: usize, from: usize) -> usize {
+    var i: usize = from
+    while i + 1 < n {
+        if octet(p, i) == 123 as u8 && octet(p, i + 1) == 125 as u8 { return i }
+        i += 1
+    }
+    return n
+}
+
+// The fixed octets of the pattern if it matches the message, else 0 (a
+// pattern without fixed text is rejected by tools/diagcodes).
+fn fit(p: u64, pn: usize, m: u64, mn: usize) -> usize {
+    var end: usize = hole_at(p, pn, 0)
+    if end > mn || !same(p, m, end) { return 0 }
+    if end == pn {
+        if mn == pn { return pn }
+        return 0
+    }
+    var fixed: usize = end
+    var at: usize = end
+    while true {
+        let from: usize = end + 2
+        end = hole_at(p, pn, from)
+        let n: usize = end - from
+        fixed += n
+        if end == pn {
+            if mn < n || mn - n < at || !same(m + (mn - n) as u64, p + from as u64, n) { return 0 }
+            return fixed
+        }
+        let found: usize = find(m, mn, at, p + from as u64, n)
+        if found == NOT_FOUND { return 0 }
+        at = found + n
+    }
+    return 0
+}
+
+fn next_of(p: u64, n: usize, from: usize, sep: u8) -> usize {
+    var i: usize = from
+    while i < n && octet(p, i) != sep {
+        i += 1
+    }
+    return i
+}
+
+// Address of the code of the most specific matching line; the first one wins
+// on a tie.
+fn code_of(m: u64, mn: usize) -> u64 {
+    let r: u64 = REGISTRY.p as u64
+    let rn: usize = REGISTRY.n
+    let len: usize = next_of(m, mn, 0, 10 as u8)
+    var best: u64 = UNCODED.p as u64
+    var best_fixed: usize = 0
+    var line: usize = 0
+    while line < rn {
+        let end: usize = next_of(r, rn, line, 10 as u8)
+        let title: usize = next_of(r, end, line, 9 as u8) + 1
+        let pattern: usize = next_of(r, end, title, 9 as u8) + 1
+        if pattern <= end {
+            let fixed: usize = fit(r + pattern as u64, end - pattern, m, len)
+            if fixed > best_fixed {
+                best = r + line as u64
+                best_fixed = fixed
+            }
+        }
+        line = end + 1
+    }
+    return best
+}
+
+fn push_coded(out: *mut rt.Buf, warning: bool, code: u64) {
+    var err: [u8; 6] = "error["
+    var warn: [u8; 8] = "warning["
+    var close: [u8; 3] = "]: "
+    unsafe {
+        if warning {
+            rt.buf_push_bytes(out, (&warn[0]) as u64, 8)
+        } else {
+            rt.buf_push_bytes(out, (&err[0]) as u64, 6)
+        }
+        rt.buf_push_bytes(out, code, CODE_LEN)
+        rt.buf_push_bytes(out, (&close[0]) as u64, 3)
+    }
+}
+
+// Appends `error[F0123]: ` (or `warning[..]: `) for the message (m, mn).
+fn code_head(out: *mut rt.Buf, warning: bool, m: u64, mn: usize) {
+    push_coded(out, warning, code_of(m, mn))
+}
+
+fn starts_error(p: u64, n: usize, at: usize) -> bool {
+    var word: [u8; 7] = "error: "
+    if at + 7 > n { return false }
+    unsafe { return same(p + at as u64, (&word[0]) as u64, 7) }
+}
+
+// Writes a driver report to standard error, every `error: ` line with its code.
+fn code_report(p: u64, n: usize) {
+    var out: rt.Buf = rt.buf_new()
+    var line: usize = 0
+    while line < n {
+        var end: usize = next_of(p, n, line, 10 as u8)
+        if end < n { end += 1 }
+        var from: usize = line
+        if starts_error(p, n, line) {
+            from = line + 7
+            var text: usize = next_of(p, n, from, 10 as u8) - from
+            var code: u64 = code_of(p + from as u64, text)
+            if code == UNCODED.p as u64 { code = DRIVER.p as u64 }
+            push_coded(&out, false, code)
+        }
+        unsafe { rt.buf_push_bytes(&out, p + from as u64, end - from) }
+        line = end
+    }
+    rt.write_everything(2, rt.buf_ptr(&out), rt.buf_len(&out))
+    rt.buf_free(&out)
+}

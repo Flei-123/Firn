@@ -44,10 +44,10 @@ fn parse_report(text: &str, temp_name: &str) -> Vec<Finding> {
     let mut foreign_file = String::new();
     for raw in text.lines() {
         let line = raw.trim_end();
-        if let Some(msg) = line.strip_prefix("error: ") {
+        if let Some(msg) = after_head(line, "error") {
             out.push(finding(msg, SEVERITY_ERROR));
             foreign_file.clear();
-        } else if let Some(msg) = line.strip_prefix("warning: ") {
+        } else if let Some(msg) = after_head(line, "warning") {
             out.push(finding(msg, SEVERITY_WARNING));
             foreign_file.clear();
         } else if let Some(rest) = line.trim_start().strip_prefix("--> ") {
@@ -69,6 +69,15 @@ fn parse_report(text: &str, temp_name: &str) -> Vec<Finding> {
     }
     out.retain(|f| !f.message.ends_with("errors found") && !f.message.ends_with("error found"));
     out
+}
+
+/// The message behind `error[F0123]: ` (or the uncoded `error: `).
+fn after_head<'a>(line: &'a str, severity: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(severity)?;
+    match rest.strip_prefix('[') {
+        Some(coded) => coded.split_once("]: ").map(|(_, msg)| msg),
+        None => rest.strip_prefix(": "),
+    }
 }
 
 fn finding(message: &str, severity: i64) -> Finding {
@@ -105,7 +114,7 @@ fn caret_run(line: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
-    const REPORT: &str = "error: unknown function 'foo'\n  --> /w/.firn-lsp-1.fi:3:3\n   |\n 3 |   foo()\n   |   ^^^ here\n   = help: did you mean 'bar'?\n1 error found\n";
+    const REPORT: &str = "error[F0002]: unknown function 'foo'\n  --> /w/.firn-lsp-1.fi:3:3\n   |\n 3 |   foo()\n   |   ^^^ here\n   = help: did you mean 'bar'?\n1 error found\n";
 
     #[test]
     fn report_becomes_findings() {

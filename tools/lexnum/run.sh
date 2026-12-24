@@ -106,7 +106,7 @@ if ! cmp -s "$WORK/bad_ae.txt" "$WORK/bad_be.txt"; then
     BAD=1
 fi
 NBAD=$(grep -c '' "$WORK/bad_cases.fi")
-NMSG=$(grep -c '^error:' "$WORK/bad_ae.txt")
+NMSG=$(grep -c '^error\[' "$WORK/bad_ae.txt")
 echo "   refused literals       %s" | sed "s/%s/$NBAD, $NMSG messages, identical: $([ $BAD -eq 0 ] && echo yes || echo NO)/"
 if [ "$NMSG" -eq 0 ]; then
     echo "FAIL: not a single message -- the negative cases are not arriving"
