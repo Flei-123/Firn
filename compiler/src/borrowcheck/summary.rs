@@ -6,6 +6,7 @@ use super::flow::Flow;
 use super::state::{Cause, Entry, Origin, State, Target};
 use crate::ast::{ExprId, FnDecl};
 use crate::diag::Span;
+use crate::types::Type;
 use crate::fx::HashMap;
 use std::rc::Rc;
 
@@ -23,6 +24,8 @@ pub(super) struct Frame {
     pub params: Vec<String>,
     /// Which parameters are pointers: what is stored behind them stays.
     pub pointer: Vec<bool>,
+    /// What each pointer parameter points at, `None` if unknown.
+    pub pointees: Vec<Option<Type>>,
     /// What holds where `break` and where `continue` leave the loop body.
     pub breaks: State,
     pub continues: State,
@@ -68,6 +71,10 @@ impl Flow<'_> {
             let ty = types.get(i);
             self.frame.params.push(p.name.clone());
             self.frame.pointer.push(ty.is_some_and(|t| t.is_ptr()));
+            self.frame.pointees.push(match ty {
+                Some(Type::Ptr { inner, .. }) => Some((**inner).clone()),
+                _ => None,
+            });
             if ty.is_none_or(|t| self.ty.holds_address(t)) {
                 let origin = Origin::new(format!("#{i}"), Target::Value, p.span);
                 st.entries.push(Entry { name: p.name.clone(), origin });

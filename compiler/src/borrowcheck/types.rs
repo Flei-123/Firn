@@ -1,6 +1,7 @@
 //! What the types of a program say about views: which values can look into
 //! memory somebody else owns, and which own a buffer.
 
+use super::path::ELEMENT;
 use crate::ast::{Expr, ExprKind};
 use crate::fx::{HashMap, HashSet};
 use crate::sema::{Checker, FnSig};
@@ -107,6 +108,60 @@ impl<'a> Types<'a> {
                 self.buffer_paths_at(&f.ty, &format!("{at}.{}", f.name), out);
             }
         }
+    }
+
+    /// Can a value of this type hold a view that safe code may read: `str`,
+    /// `&T`, a closure, a `dyn` value, or a container of those?
+    pub fn holds_safe_view(&self, t: &Type) -> bool {
+        self.holds_safe_view_at(t, 0)
+    }
+
+    fn holds_safe_view_at(&self, t: &Type, depth: u32) -> bool {
+        if self.tcx.gc_class_name(t).is_some() {
+            return false;
+        }
+        match t {
+            Type::Ptr { reference, .. } => *reference,
+            Type::Fn { .. } => true,
+            Type::Array(e, _) => self.holds_safe_view_at(e, depth),
+            Type::Struct(i) => {
+                let Some(s) = self.tcx.structs.get(*i) else { return true };
+                if depth >= MAX_DEPTH || crate::strtype::is_str_like(t) || crate::iface::is_dyn(self.tcx, t) {
+                    return true;
+                }
+                if is_buffer_struct(&s.name) {
+                    return self.ck.seq_elem_quiet(t).is_some_and(|el| self.holds_safe_view_at(&el, depth + 1));
+                }
+                s.fields.iter().any(|f| self.holds_safe_view_at(&f.ty, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// Can the place `below` (`.a.[]`) inside a value of type `t` hold such a
+    /// view? Objects of the collector are not followed (docs/SAFETY.md, N8).
+    pub fn keeps_view_at(&self, t: &Type, below: &str) -> bool {
+        let mut at = t.clone();
+        for part in below.split('.').filter(|p| !p.is_empty()) {
+            while let Type::Ptr { inner, .. } = at {
+                at = *inner;
+            }
+            if self.tcx.gc_class_name(&at).is_some() {
+                return false;
+            }
+            let next = match &at {
+                Type::Array(e, _) if part == &ELEMENT[1..] => Some((**e).clone()),
+                Type::Struct(_) if part == &ELEMENT[1..] => self.ck.seq_elem_quiet(&at),
+                Type::Struct(i) => {
+                    let field = self.tcx.structs.get(*i).and_then(|s| s.fields.iter().find(|f| f.name == part));
+                    field.map(|f| f.ty.clone())
+                }
+                _ => None,
+            };
+            let Some(next) = next else { return true };
+            at = next;
+        }
+        self.holds_safe_view(&at)
     }
 
     /// A view, or an integer wide enough to carry an address.
