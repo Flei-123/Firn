@@ -6,6 +6,7 @@ export FIRNLIB=$PWD/lib
 FIRNC=${FIRNC:-compiler/target/release/firnc}
 W=$(mktemp -d "${TMPDIR:-/tmp}/firn-book.XXXXXX")
 trap 'rm -rf "$W"' EXIT
+. tools/safety/unsafe/stray.sh
 PASS=0
 FAIL=0
 
@@ -31,6 +32,7 @@ while IFS=$'\t' read -r mode source origin; do
     test)
         if ! "$FIRNC" --test --format=tap "$source" > "$W/err" 2>&1 || grep -q '^not ok' "$W/err"; then report_fail "$origin" "test fails"; continue; fi ;;
     esac
+    if stray_unsafe "$source" "$W/err"; then report_fail "$origin" "unsafe warning without a raw pointer"; continue; fi
     PASS=$((PASS + 1))
     printf '  ok   %s (%s)\n' "$origin" "$mode"
 done < <(python3 -I tools/book/extract.py docs/BOOK "$W")

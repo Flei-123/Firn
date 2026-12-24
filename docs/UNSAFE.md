@@ -10,15 +10,28 @@
 
 ## What needs `unsafe`
 
-Reported by `firnc0` and `firnc1` (same texts, same positions) when the mode is not `off`:
+A raw pointer is a `*T` / `*mut T` value the program spells or takes itself: a type it writes, `&x` kept in a variable, the `.p` of a `str`, the result of a call. Reported by `firnc0` and `firnc1` (same texts, same positions) when the mode is not `off`:
 
-- dereference of a raw pointer: `(*p)`, `*p = v`
-- raw pointer casts, in either direction: `x as *mut T`, `p as u64`
+- dereference of a raw pointer: `(*p)`, `*p = v`, and `p.f` on a pointer to a struct
+- raw pointer casts, in either direction: `x as *mut T`, `p as u64`, `self as u64`, `p as dyn I`
 - raw pointer arithmetic: `p + n`, `p - n`, `p - q`
 - indexing a raw pointer: `p[i]`
-
 - a call of an `unsafe fn` (plain call or method call) from safe code
 - an `asm(...)` block (x86-64 and aarch64)
+
+Not a raw pointer operation, although a pointer is involved underneath:
+
+- reaching through a reference parameter `&T` / `inout T` (`a.f`, `*a`, `a[i]`);
+- reaching through a `*self` / `*mut self` receiver (`self.f`, `(*self).f`, `*self`);
+- reaching through a lambda parameter whose type is not written, such as `v.sort_by(|a, b| *a > *b)`;
+- `(&x) as dyn I`, the way an interface value is made;
+- everything the compiler writes: interpolations, derives, slices, `for`, async frames.
+
+The exemption holds for the parameter's own name. A copy (`let q = self`) is an ordinary raw pointer again.
+
+Known gap: handing a raw pointer to a `&T` parameter, or calling a `*self` method on it, is not reported, although the callee reaches through it. The step that made the pointer out of an integer or another pointer type is reported.
+
+Both compilers decide this in one place: `compiler/src/unsafe_sites.rs` and `unsafe_site*` in `lib/firnc1/sema.fi`. Tests: `tools/safety/unsafe/lent.fi` (silent) and `raw.fi` (reported); the doc gates (`tools/llmdoc/check.sh`, `tools/book/run.sh`) fail on a sample that warns without spelling a raw pointer type (`tools/safety/unsafe/stray.sh`).
 
 Not covered yet: `transmute`, MMIO, `Gc[T]` internals, `unsafe` as an expression.
 
@@ -53,7 +66,7 @@ A migrated module contains `unsafe fn`, which compilers without this feature (ol
 ## Status
 
 - Enforced by `firnc0` and `firnc1` (`--unsafe`, `--unsafe-scope`). The markers live in the syntax tree of `firnc1` (`S_BLOCK` flag, `fn_unsafe`); `firnc0` still keeps them in a span table in `unsafety.rs`.
-- Migrated: all of `lib/std/*.fi` and `lib/std/crypto/*.fi` that build on their own. `unsafe fn` is kept for `std/dict`, `std/jsonstr`, parts of `std/math` and `std/statx` (first round); the rest uses wrapped bodies.
+- Migrated: all of `lib/std/*.fi` and `lib/std/crypto/*.fi` that build on their own. `unsafe fn` is kept for `std/dict`, parts of `std/math` and `std/statx` (first round); the rest uses wrapped bodies.
 - Round 2 (29.11.2026): every other library directory was marked with `unsafe_mark.py` (wrapped bodies, API unchanged) except `lib/rt`, `lib/compress*`, `lib/std/json*` (S2/P1/P2 are rebuilding them) and the `//#include` fragments (`lib/num`, `lib/str`, parts of `lib/audio`, `lib/window`, `lib/dom`, `lib/mem/core_alloc.fi`), which do not build on their own. Asm differs from before only in panic line numbers and paths.
 - Round 3 (23.12.2026): `lib/docview`, `lib/mc`, `lib/media`, `lib/plat`, `lib/gpu`, `lib/window`, `lib/@linux`, `lib/db`, `lib/android` and the smaller directories are marked. `--emit=asm` before and after differs only in panic positions (1047 programs and modules).
 - Round 4 (24.12.2026): `lib/firnc1` and `bin/firnc1.fi` are marked, and `lib/browser`, `lib/dom` and the `lib/mc` server, through the programs that load them (`unsafe_mark_programs.py --dir <dir> <program>...`).

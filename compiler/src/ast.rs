@@ -386,6 +386,17 @@ pub struct Param {
     /// **r664** -- default value `= <const-expr>` (`dargs/` fills it in at
     /// the call site); `None` for a required parameter.
     pub default: Option<Expr>,
+    /// A pointer the program did not write itself: a `*self` / `*mut self`
+    /// receiver, or a lambda parameter typed from the callee's signature.
+    pub lent_pointer: bool,
+}
+
+impl Param {
+    /// Is the parameter a pointer to something the caller lent (`&T`,
+    /// `inout T`, or `lent_pointer`)? Reaching through it needs no `unsafe`.
+    pub fn borrows(&self) -> bool {
+        self.refk != 0 || self.lent_pointer
+    }
 }
 
 /// An attribute `#[attr]` or `#[attr(arg)]` in front of a declaration.

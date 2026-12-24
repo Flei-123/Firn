@@ -3207,8 +3207,8 @@ mod tests {
         let f = ast::FnDecl {
             name: "f".into(),
             params: vec![
-                ast::Param { name: "p".into(), ty: ast::TypeExpr::Named("bool".into(), Span::none()), span: Span::none(), refk: 0, default: None },
-                ast::Param { name: "q".into(), ty: ast::TypeExpr::Named("bool".into(), Span::none()), span: Span::none(), refk: 0, default: None },
+                ast::Param { name: "p".into(), ty: ast::TypeExpr::Named("bool".into(), Span::none()), span: Span::none(), refk: 0, default: None, lent_pointer: false },
+                ast::Param { name: "q".into(), ty: ast::TypeExpr::Named("bool".into(), Span::none()), span: Span::none(), refk: 0, default: None, lent_pointer: false },
             ],
             ret: None,
             body: blk(vec![
@@ -3273,6 +3273,7 @@ mod tests {
                 span: Span::none(),
                 refk: 0,
                 default: None,
+                lent_pointer: false,
             }],
             ret: Some(ast::TypeExpr::Named("i32".into(), Span::none())),
             body: blk(vec![

@@ -41,8 +41,8 @@ export { Tree, tree_new, tree_free, lib_add, lib_count, lib_at,
     block_end, block_end_set, fn_end, fn_end_set, fn_esc, fn_esc_set, fn_const, fn_const_set,
     // ROUND OWN-3 (moves.fi) -- where the `fn` keyword of a function stands.
     fn_pos, fn_pos_set,
-    file_add, file_count, file_ptr, file_length,
-    param_pos, param_pos_set, param_def, param_def_set, param_ref, param_ref_set, e_b_set, e_c_set,
+    file_add, file_count, file_ptr, file_length, file_generated_add, file_generated,
+    param_pos, param_pos_set, param_def, param_def_set, param_ref, param_ref_set, param_lent, param_lent_set, param_borrows, AS_BY_COMPILER, e_b_set, e_c_set,
     imp_count, imp_path, imp_alias, exp_count, exp_name,
     const_count, const_name, const_ty, const_value,
     // ROUND 89 -- global variables (`static` / `static mut`, SPEC 14.1.statics).
@@ -98,6 +98,8 @@ const E_IDX: u32 = 7
 const E_CALL: u32 = 8
 const E_SYSCALL: u32 = 9
 const E_AS: u32 = 10
+// `e_number` of an `E_AS` the compiler wrote itself (not the program's cast).
+const AS_BY_COMPILER: u64 = 1
 const E_SLIT: u32 = 11
 const E_ALIT: u32 = 12
 const E_AWDH: u32 = 13
@@ -236,6 +238,8 @@ struct Tree {
     // parses it; the number goes into the packed position of every node of
     // that file.
     fitext: rt.Buf, fi_off: Vec[u32], fi_len: Vec[u32],
+    // Files whose text the compiler wrote itself: no unsafe diagnostics there.
+    fi_generated: Vec[u32],
     // Name index of the functions (fn_find): open addressing over the
     // intern number of the name. fx_tab holds (index of the FIRST function
     // with this name) + 1, fx_next chains the later functions of the same
@@ -250,6 +254,9 @@ struct Tree {
     // r664: default value of a parameter (expression node, NOTHING = required).
     pa_def: Vec[u32],
     pa_ref: Vec[u32],
+    // 1 = a pointer the program did not write itself: a `*self` receiver, or a
+    // lambda parameter typed from the callee's signature.
+    pa_lent: Vec[u32],
     prof: u32,
     prof_pos: u64,
     // r774: next number of a generated `__closure#N` (firnc0: fnval.rs NEXT_ID, a counter of closures only).
@@ -304,11 +311,11 @@ fn tree_new() -> Tree {
         f_extern: vec_new[u32](), f_link: vec_new[u32](), f_link_set: vec_new[u32](),
         f_export: vec_new[u32](),
         f_esc: vec_new[u32](), f_const: vec_new[u32](), f_end: vec_new[u64](), f_pos: vec_new[u64](),
-        fitext: rt.buf_new(), fi_off: vec_new[u32](), fi_len: vec_new[u32](),
+        fitext: rt.buf_new(), fi_off: vec_new[u32](), fi_generated: vec_new[u32](), fi_len: vec_new[u32](),
         fx_tab: vec_new[u32](), fx_next: vec_new[u32](), fx_n: 0,
         pa_name: vec_new[u32](), pa_ty: vec_new[u32](),
         pa_pos: vec_new[u64](),
-        pa_def: vec_new[u32](), pa_ref: vec_new[u32](),
+        pa_def: vec_new[u32](), pa_ref: vec_new[u32](), pa_lent: vec_new[u32](),
         prof: NOTHING,
         prof_pos: 0,
         closure_next: 0,
@@ -461,10 +468,12 @@ fn tree_free(b: *mut Tree) {
         vec_free[u64](&(*b).f_pos)
         rt.buf_free(&(*b).fitext)
         vec_free[u32](&(*b).fi_off)
+        vec_free[u32](&(*b).fi_generated)
         vec_free[u32](&(*b).fi_len)
         vec_free[u32](&(*b).pa_name)
         vec_free[u32](&(*b).pa_ty)
         vec_free[u32](&(*b).pa_ref)
+        vec_free[u32](&(*b).pa_lent)
         vec_free[u64](&(*b).pa_pos)
         vec_free[u32](&(*b).ct_block)
         vec_free[u32](&(*b).as_vorl)
@@ -736,6 +745,7 @@ fn param_add(b: *mut Tree, n: u32, t: u32) -> u32 {
         vec_push[u64](&(*b).pa_pos, 0)
         vec_push[u32](&(*b).pa_def, NOTHING)
         vec_push[u32](&(*b).pa_ref, 0)
+        vec_push[u32](&(*b).pa_lent, 0)
         vec_push[u32](&(*b).pa_name, n)
         vec_push[u32](&(*b).pa_ty, t)
         return i
@@ -762,6 +772,11 @@ fn param_pos_set(b: *mut Tree, i: u32, p: u64) { unsafe { vec_set[u64](&(*b).pa_
 // r664: default value of the parameter (NOTHING = required).
 fn param_def(b: *mut Tree, i: u32) -> u32 { unsafe { return vec_at[u32](&(*b).pa_def, i as usize) } }
 fn param_def_set(b: *mut Tree, i: u32, e: u32) { unsafe { vec_set[u32](&(*b).pa_def, i as usize, e) } }
+fn param_lent(b: *mut Tree, i: u32) -> u32 { unsafe { return vec_at[u32](&(*b).pa_lent, i as usize) } }
+fn param_lent_set(b: *mut Tree, i: u32, v: u32) { unsafe { vec_set[u32](&(*b).pa_lent, i as usize, v) } }
+// Is the parameter a pointer to something the caller lent (`&T`, `inout T`, or
+// a lent one)? Reaching through it needs no `unsafe`.
+fn param_borrows(b: *mut Tree, i: u32) -> u32 { return if param_ref(b, i) != 0 || param_lent(b, i) != 0 { 1 } else { 0 } }
 fn param_ref(b: *mut Tree, i: u32) -> u32 { unsafe { return vec_at[u32](&(*b).pa_ref, i as usize) } }
 fn param_ref_set(b: *mut Tree, i: u32, kind: u32) { unsafe { vec_set[u32](&(*b).pa_ref, i as usize, kind) } }
 
@@ -937,6 +952,17 @@ fn file_add(b: *mut Tree, p: u64, n: usize) -> u32 {
         vec_push[u32](&(*b).fi_len, n as u32)
         rt.buf_push_bytes(&(*b).fitext, p, n)
         return i
+    }
+}
+fn file_generated_add(b: *mut Tree, file: u32) { unsafe { vec_push[u32](&(*b).fi_generated, file) } }
+fn file_generated(b: *mut Tree, file: u32) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](&(*b).fi_generated) {
+            if vec_at[u32](&(*b).fi_generated, i) == file { return true }
+            i = i + 1
+        }
+        return false
     }
 }
 fn file_count(b: *mut Tree) -> usize { unsafe { return vec_len[u32](&(*b).fi_off) } }

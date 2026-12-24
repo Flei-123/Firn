@@ -1150,6 +1150,7 @@ mod tests {
                     span: sp(1, 10),
                     refk: 0,
                     default: None,
+                    lent_pointer: false,
                 })
                 .collect(),
             ret: None,

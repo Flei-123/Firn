@@ -1,3 +1,4 @@
+use crate::ast::TypeExpr;
 use crate::diag::Span;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -18,6 +19,8 @@ const DEFAULT_WARN: u8 = 3;
 static MODE: AtomicU8 = AtomicU8::new(DEFAULT_WARN);
 
 static USER_FILES: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+
+static GENERATED_FILES: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
 static SCOPE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -75,6 +78,16 @@ pub(crate) fn is_unsafe_fn(name: &str) -> bool {
     g.as_ref().is_some_and(|s| s.contains(name))
 }
 
+/// The target type of a cast the compiler writes itself: it has no position,
+/// which no type spelled in a source file can lack.
+pub(crate) fn generated_type(name: &str) -> TypeExpr {
+    TypeExpr::Named(name.to_string(), Span::none())
+}
+
+pub(crate) fn is_generated_type(t: &TypeExpr) -> bool {
+    t.span() == Span::none()
+}
+
 pub(crate) const CALL_SITE: &str = "a call of an unsafe fn";
 
 pub(crate) fn site_message(what: &str) -> String {
@@ -98,8 +111,19 @@ fn covered_by_default(file: u32) -> bool {
     g.as_ref().is_some_and(|s| s.contains(&file))
 }
 
+/// Source text the compiler wrote itself, never reported.
+pub(crate) fn mark_generated_file(id: u32) {
+    let mut g = GENERATED_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(HashSet::new).insert(id);
+}
+
+fn is_generated_file(id: u32) -> bool {
+    let g = GENERATED_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().is_some_and(|s| s.contains(&id))
+}
+
 pub(crate) fn in_scope(id: u32, file: &str) -> bool {
-    if !covered_by_default(id) {
+    if is_generated_file(id) || !covered_by_default(id) {
         return false;
     }
     let g = SCOPE.lock().unwrap_or_else(|e| e.into_inner());

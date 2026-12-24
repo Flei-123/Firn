@@ -94,6 +94,8 @@ enum Mutability {
 pub(crate) struct VarInfo {
     pub(crate) ty: Type,
     pub(crate) mutable: bool,
+    /// A parameter the caller lent (`Param::borrows`).
+    pub(crate) borrowed: bool,
 }
 
 /// ROUND TUPLES -- `__tup#<id>#<n>` is the hidden binding that
@@ -780,7 +782,7 @@ impl<'a> Checker<'a> {
         self.scopes.clear();
         self.scopes.push(HashMap::default());
         for (p, ty) in f.params.iter().zip(sig.params.iter()) {
-            self.declare_var(&p.name, ty.clone(), false, p.span);
+            self.declare_param(p, ty.clone());
         }
         self.check_block(&f.body, true);
         self.scopes.pop();
@@ -1386,7 +1388,7 @@ constants declared before it, and '+ - * /'"
             }
         }
         if let Some(top) = self.scopes.last_mut() {
-            top.insert(name.to_string(), VarInfo { ty, mutable });
+            top.insert(name.to_string(), VarInfo { ty, mutable, borrowed: false });
         }
     }
 
@@ -1480,35 +1482,6 @@ constants declared before it, and '+ - * /'"
         }
         if marked {
             self.unsafe_depth -= 1;
-        }
-    }
-
-    fn require_unsafe_index(&mut self, base: &Type, span: Span) {
-        if base.is_ptr() && !crate::gc::is_gc_ptr(base) {
-            self.require_unsafe(span, "indexing a raw pointer");
-        }
-    }
-
-    pub(crate) fn require_unsafe(&mut self, span: Span, what: &str) {
-        if self.unsafe_depth > 0 || !crate::unsafety::in_scope(span.file, self.dg.file_name(span.file)) {
-            return;
-        }
-        match crate::unsafety::mode() {
-            crate::unsafety::Mode::Off => {}
-            crate::unsafety::Mode::Warn => {
-                // A cache hit would hide the warning, so this build is not stored.
-                crate::buildcache::taint();
-                eprintln!(
-                    "{}:{}:{}: warning: {}",
-                    self.dg.file_name(span.file),
-                    span.line,
-                    span.col,
-                    crate::unsafety::site_message(what)
-                );
-            }
-            crate::unsafety::Mode::Error => {
-                self.dg.error(span, crate::unsafety::site_message(what));
-            }
         }
     }
 
@@ -1867,12 +1840,12 @@ constants declared before it, and '+ - * /'"
                 // `let p: *mut T` and `(*p).field = …`.
                 if let Some(bt) = self.probe(base).filter(|t| crate::gc::is_gc_ptr(t) || crate::autoderef::is_struct_ptr(t)) {
                     let _ = self.expr(base, None);
-                    let ty = self.field_type(&bt, name, *nspan, base.span);
+                    let ty = self.field_type(&bt, name, *nspan, base);
                     self.record(e.id, ty.clone());
                     return Some((ty, Mutability::Mutable));
                 }
                 let (bt, m) = self.lvalue(base)?;
-                let ty = self.field_type(&bt, name, *nspan, base.span);
+                let ty = self.field_type(&bt, name, *nspan, base);
                 self.record(e.id, ty.clone());
                 Some((ty, m))
             }
@@ -1894,7 +1867,7 @@ constants declared before it, and '+ - * /'"
             ExprKind::Unary(UnOp::Deref, inner) => {
                 let t = self.expr(inner, None);
                 if matches!(t, Type::Ptr { .. }) {
-                    self.require_unsafe(e.span, "dereferencing a raw pointer");
+                    self.require_unsafe_deref(inner, e.span);
                 }
                 let ty = match &t {
                     Type::Ptr { inner: i, .. } => (**i).clone(),
@@ -2034,11 +2007,12 @@ constants declared before it, and '+ - * /'"
         self.tuple_type(&tys)
     }
 
-    fn field_type(&mut self, base: &Type, name: &str, nspan: Span, bspan: Span) -> Type {
+    fn field_type(&mut self, base: &Type, name: &str, nspan: Span, object: &Expr) -> Type {
+        let bspan = object.span;
         // HOOK gc: field access through a `Gc[T]` (gc.rs, SPEC 3.5.1). A Gc
         // pointer is followed without `(*p).field` — it is first class.
         if let Some(i) = crate::gc::hook_field_base(base) {
-            return self.field_type(&Type::Struct(i), name, nspan, bspan);
+            return self.field_type(&Type::Struct(i), name, nspan, object);
         }
         match base {
             Type::Struct(i) => match self.tcx.structs.get(*i).and_then(|s| s.field(name)) {
@@ -2071,8 +2045,8 @@ constants declared before it, and '+ - * /'"
             },
             Type::Error => Type::Error,
             Type::Ptr { inner, .. } if matches!(**inner, Type::Struct(_)) => {
-                self.require_unsafe(bspan, "dereferencing a raw pointer");
-                self.field_type(inner, name, nspan, bspan)
+                self.require_unsafe_deref(object, bspan);
+                self.field_type(inner, name, nspan, object)
             }
             other => {
                 // Round TUPLES: `.0` on something that is no tuple
@@ -2440,7 +2414,7 @@ constants declared before it, and '+ - * /'"
             ExprKind::Binary(op, l, r) => self.binary(e, *op, l, r, hint),
             ExprKind::Field(base, name, nspan) => {
                 let bt = self.expr(base, None);
-                self.field_type(&bt, name, *nspan, base.span)
+                self.field_type(&bt, name, *nspan, base)
             }
             ExprKind::Index(base, idx) => {
                 let bt = self.expr(base, None);
@@ -2509,9 +2483,7 @@ constants declared before it, and '+ - * /'"
                 if src.is_error() || dst.is_error() {
                     return dst;
                 }
-                if (src.is_ptr() || dst.is_ptr()) && !crate::gc::is_gc_ptr(&src) {
-                    self.require_unsafe(e.span, "a raw pointer cast");
-                }
+                self.require_unsafe_cast(inner, (&src, &dst), te, e.span);
                 // HOOK iface: `x as dyn I` — the interface value (iface.rs)
                 if let Some(t) = crate::iface::hook_cast(self, e.span, &src, &dst) {
                     return t;
@@ -2798,7 +2770,7 @@ constants declared before it, and '+ - * /'"
             UnOp::Deref => {
                 let t = self.expr(inner, None);
                 if matches!(t, Type::Ptr { .. }) {
-                    self.require_unsafe(e.span, "dereferencing a raw pointer");
+                    self.require_unsafe_deref(inner, e.span);
                 }
                 match &t {
                     Type::Ptr { inner: i, .. } => (**i).clone(),
@@ -4816,8 +4788,8 @@ mod tests {
         let f = FnDecl {
             name: "f".to_string(),
             params: vec![
-                Param { name: "a".to_string(), ty: named("i32"), span: sp(), refk: 0, default: None },
-                Param { name: "b".to_string(), ty: named("i32"), span: sp(), refk: 0, default: None },
+                Param { name: "a".to_string(), ty: named("i32"), span: sp(), refk: 0, default: None, lent_pointer: false },
+                Param { name: "b".to_string(), ty: named("i32"), span: sp(), refk: 0, default: None, lent_pointer: false },
             ],
             ret: Some(named("i32")),
             body: blk(vec![Stmt::Return { value: Some(fret), span: sp() }]),
@@ -5036,6 +5008,7 @@ mod tests {
                 span: sp(),
                 refk: 0,
                 default: None,
+                lent_pointer: false,
             }],
             ret: None,
             body: blk(Vec::new()),

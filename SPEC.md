@@ -419,6 +419,12 @@ compile. Both compilers warn about them in the program's own files by default;
 `tools/safety/ub/ub25`, `tools/safety/unsafe/run.sh`). Parts of the library are
 not marked yet; until then `L3` holds by convention only. `docs/SAFETY.md` N16.
 
+**What counts as a raw pointer operation.** Dereferencing (also `p.f`), indexing,
+arithmetic and casts of a `*T` / `*mut T` the program handles itself, a call of an
+`unsafe fn`, and `asm`. Reaching through a `&T` / `inout T` parameter, a `*self` /
+`*mut self` receiver or an untyped lambda parameter is not one, nor is
+`(&x) as dyn I`, nor anything the compiler generates (`docs/UNSAFE.md`).
+
 #### 3.6.1 A raw pointer must not outlive its frame (round 79)
 
 The address of a LOCAL -- a `let`/`var`, an array or a field of one, or a

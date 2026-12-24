@@ -9,6 +9,7 @@ OPT_LEVEL=${LLMDOC_OPT:-release-safe}
 RUN_TIMEOUT=20
 W=$(mktemp -d "${TMPDIR:-/tmp}/firn-llmdoc.XXXXXX")
 trap 'rm -rf "$W"' EXIT
+. tools/safety/unsafe/stray.sh
 PASS=0
 FAIL=0
 
@@ -22,6 +23,10 @@ check_positive() {
     local source=$1 origin=$2 base=${1%.fi}
     if ! "$FIRNC" --opt-level="$OPT_LEVEL" "$source" -o "$base.bin" > "$W/log" 2>&1; then
         fail "$origin" "does not compile"
+        return 1
+    fi
+    if stray_unsafe "$source" "$W/log"; then
+        fail "$origin" "unsafe warning without a raw pointer"
         return 1
     fi
     [ -f "$base.build-only" ] && return 0
@@ -65,6 +70,10 @@ check_tests() {
     local source=$1 origin=$2
     if ! "$FIRNC" --opt-level="$OPT_LEVEL" --test --format=tap "$source" > "$W/log" 2>&1 || grep -q '^not ok' "$W/log"; then
         fail "$origin" "test fails"
+        return 1
+    fi
+    if stray_unsafe "$source" "$W/log"; then
+        fail "$origin" "unsafe warning without a raw pointer"
         return 1
     fi
     return 0

@@ -95,6 +95,9 @@ fn lower_one(prog: &mut Program, mut f: FnDecl, sigs: &Sigs, dg: &mut Diags) {
     let name = format!("<async {}>", f.name);
     let file = dg.add_file(&name, &text);
     crate::dwarf::add_file(&name);
+    // The frame code is the compiler's; the program's statements spliced into
+    // it keep their own positions and stay checked.
+    crate::unsafety::mark_generated_file(file);
     let toks = crate::lexer::lex_file(&text, file, dg);
     let mut gen = crate::parser::parse_module(&toks, dg, file, prog.expr_count);
     prog.expr_count = gen.expr_count;

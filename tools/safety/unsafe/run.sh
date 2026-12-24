@@ -20,17 +20,39 @@ build() {
     echo $?
 }
 D=$ROOT/tools/safety/unsafe
+# Both compilers have to agree, so the second one is built when nobody passes it.
+if [ -z "${FIRNC1:-}" ]; then
+    FIRNC1=$WORK/firnc1
+    "$FIRNC" "$ROOT/bin/firnc1.fi" -o "$FIRNC1" || exit 1
+fi
 check "outside, mode default" 0 "$(build "$D/outside.fi")"
 check "outside, default warns about own files" 2 "$(grep -c 'warning: .* is only allowed' "$WORK/log")"
 # The second build would be a cache hit if a warning build had been stored.
 check "outside, default warns again when rebuilt" 2 "$(build "$D/outside.fi" >/dev/null; grep -c 'warning: ' "$WORK/log")"
 check "library site, default stays quiet" 0 "$(FIRNLIB="$D/fixture_lib" build "$D/uses_library.fi" >/dev/null; grep -c 'warning: ' "$WORK/log")"
 check "library site, explicit warn reports" 2 "$(FIRNLIB="$D/fixture_lib" build --unsafe=warn "$D/uses_library.fi" >/dev/null; grep -c 'warning: ' "$WORK/log")"
-for compiler in "$FIRNC" ${FIRNC1:-}; do
+for compiler in "$FIRNC" "$FIRNC1"; do
     "$compiler" "$D/generated.fi" -o "$WORK/out" >"$WORK/log" 2>&1
     check "generated code quiet ($(basename "$compiler"))" 0 "$(grep -c 'warning: ' "$WORK/log")"
     check "generated code runs ($(basename "$compiler"))" 4 "$("$WORK/out" >/dev/null 2>&1; echo $?)"
 done
+# lent.fi writes no raw pointer, raw.fi writes eight operations on one. The
+# libraries they load are out of scope, the async frame code is not.
+OWN_FILES=(--unsafe=error --unsafe-scope=safety/unsafe/ "--unsafe-scope=<async")
+rawfiles=()
+for compiler in "$FIRNC" "$FIRNC1"; do
+    name=$(basename "$compiler")
+    "$compiler" "$D/lent.fi" -o "$WORK/out" >"$WORK/log" 2>&1
+    check "lent pointers, default quiet ($name)" 0 "$(grep -c 'only allowed' "$WORK/log")"
+    check "lent pointers, runs ($name)" 0 "$("$WORK/out" >/dev/null 2>&1; echo $?)"
+    "$compiler" "${OWN_FILES[@]}" "$D/lent.fi" -o "$WORK/out" >"$WORK/log" 2>&1
+    check "lent pointers, mode error ($name)" 0 "$?"
+    "$compiler" "${OWN_FILES[@]}" "$D/raw.fi" -o "$WORK/out" >"$WORK/log" 2>&1
+    check "raw pointer operations, mode error ($name)" 8 "$(grep -c '^error: .* is only allowed' "$WORK/log")"
+    grep -A1 '^error: .* is only allowed' "$WORK/log" | grep -v '^--$' >"$WORK/raw.$name"
+    rawfiles+=("$WORK/raw.$name")
+done
+check "twin raw pointer texts and positions" "$(md5sum <"${rawfiles[0]}")" "$(md5sum <"${rawfiles[1]}")"
 check "outside, mode off" 0 "$(build --unsafe=off "$D/outside.fi")"
 check "outside, mode off is quiet" 0 "$(grep -c 'warning: ' "$WORK/log")"
 check "outside, mode warn builds" 0 "$(build --unsafe=warn "$D/outside.fi")"
@@ -53,20 +75,18 @@ check "asm, mode error fails" 1 "$(build --unsafe=error "$D/asm.fi")"
 check "asm, mode off builds" 0 "$(build "$D/asm.fi")"
 check "asm wrapped, mode error" 0 "$(build --unsafe=error "$D/asm_wrapped.fi")"
 check "asm wrapped, runs" 7 "$("$WORK/out" >/dev/null 2>&1; echo $?)"
-if [ -n "${FIRNC1:-}" ]; then
-    for f in outside calls sites wrapped_call asm; do
-        "$FIRNC" --unsafe=warn "$D/$f.fi" -o "$WORK/o0" 2>&1 | grep 'warning: ' >"$WORK/w0"
-        "$FIRNC1" --unsafe=warn "$D/$f.fi" -o "$WORK/o1" 2>&1 | grep 'warning: ' >"$WORK/w1"
-        check "twin warn $f" "$(md5sum <"$WORK/w0")" "$(md5sum <"$WORK/w1")"
-        "$FIRNC" --unsafe=error "$D/$f.fi" -o "$WORK/o0" 2>&1 | grep -A1 '^error: ' | grep -v '^--$' >"$WORK/e0"
-        "$FIRNC1" --unsafe=error "$D/$f.fi" -o "$WORK/o1" 2>&1 | grep -A1 '^error: ' | grep -v '^--$' | grep -v 'type checker reported' >"$WORK/e1"
-        check "twin error $f" "$(md5sum <"$WORK/e0")" "$(md5sum <"$WORK/e1")"
-    done
-    for f in outside uses_library; do
-        FIRNLIB="$D/fixture_lib" "$FIRNC" "$D/$f.fi" -o "$WORK/o0" 2>&1 | grep 'warning: ' >"$WORK/w0"
-        FIRNLIB="$D/fixture_lib" "$FIRNC1" "$D/$f.fi" -o "$WORK/o1" 2>&1 | grep 'warning: ' >"$WORK/w1"
-        check "twin default $f" "$(md5sum <"$WORK/w0")" "$(md5sum <"$WORK/w1")"
-    done
-fi
+for f in outside calls sites wrapped_call asm; do
+    "$FIRNC" --unsafe=warn "$D/$f.fi" -o "$WORK/o0" 2>&1 | grep 'warning: ' >"$WORK/w0"
+    "$FIRNC1" --unsafe=warn "$D/$f.fi" -o "$WORK/o1" 2>&1 | grep 'warning: ' >"$WORK/w1"
+    check "twin warn $f" "$(md5sum <"$WORK/w0")" "$(md5sum <"$WORK/w1")"
+    "$FIRNC" --unsafe=error "$D/$f.fi" -o "$WORK/o0" 2>&1 | grep -A1 '^error: ' | grep -v '^--$' >"$WORK/e0"
+    "$FIRNC1" --unsafe=error "$D/$f.fi" -o "$WORK/o1" 2>&1 | grep -A1 '^error: ' | grep -v '^--$' | grep -v 'type checker reported' >"$WORK/e1"
+    check "twin error $f" "$(md5sum <"$WORK/e0")" "$(md5sum <"$WORK/e1")"
+done
+for f in outside uses_library; do
+    FIRNLIB="$D/fixture_lib" "$FIRNC" "$D/$f.fi" -o "$WORK/o0" 2>&1 | grep 'warning: ' >"$WORK/w0"
+    FIRNLIB="$D/fixture_lib" "$FIRNC1" "$D/$f.fi" -o "$WORK/o1" 2>&1 | grep 'warning: ' >"$WORK/w1"
+    check "twin default $f" "$(md5sum <"$WORK/w0")" "$(md5sum <"$WORK/w1")"
+done
 [ "$fail" -eq 0 ] || { echo "$fail failed"; exit 1; }
 echo "all ok"

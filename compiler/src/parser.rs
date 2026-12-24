@@ -2499,7 +2499,7 @@ compute it",
                     "give it a default value too, or move it before the optional parameters",
                 );
             }
-            out.push(Param { name, ty, span: sp, refk, default });
+            out.push(Param { name, ty, span: sp, refk, default, lent_pointer: false });
             if !self.eat(&TokKind::Comma) {
                 break;
             }
@@ -3268,7 +3268,7 @@ impl<'a> Parser<'a> {
         let addr = self.mk(sp, ExprKind::Unary(UnOp::AddrOf, Box::new(idx)));
         let ptr = self.mk(
             sp,
-            ExprKind::Cast(Box::new(addr), TypeExpr::Named("u64".to_string(), sp)),
+            ExprKind::Cast(Box::new(addr), crate::unsafety::generated_type("u64")),
         );
         let len = self.mk(sp, ExprKind::Int(n as i128));
         self.mk(

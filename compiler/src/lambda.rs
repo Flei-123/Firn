@@ -115,7 +115,7 @@ pub(crate) fn hook_primary(p: &mut Parser) -> Option<Expr> {
             } else {
                 TypeExpr::Named(INFER.to_string(), nsp)
             };
-            params.push(Param { name, ty, span: nsp, refk: 0, default: None });
+            params.push(Param { name, ty, span: nsp, refk: 0, default: None, lent_pointer: false });
             if !p.eat(&TokKind::Comma) {
                 break;
             }
@@ -274,7 +274,7 @@ fn bound_method(cx: &mut Cx, e: &Expr) -> Option<Option<Expr>> {
     let mut args: Vec<Expr> = vec![(**inner).clone()];
     for (i, t) in ptys.iter().skip(1).enumerate() {
         let pn = format!("__bm_a{}", i);
-        params.push(Param { name: pn.clone(), ty: t.clone(), span: sp, refk: 0, default: None });
+        params.push(Param { name: pn.clone(), ty: t.clone(), span: sp, refk: 0, default: None, lent_pointer: false });
         args.push(mkx(cx, sp, ExprKind::Ident(pn)));
     }
     let call = mkx(cx, sp, ExprKind::Call(format!("{}{}", crate::impls::P_CALL, m), args, sp));
@@ -963,6 +963,7 @@ fn resolve(cx: &mut Cx, d: &mut LambdaDecl, t: Option<&TypeExpr>, sp: Span) {
                     for (p, w) in d.params.iter_mut().zip(params.iter()) {
                         if is_infer(&p.ty) {
                             p.ty = w.clone();
+                            p.lent_pointer = true;
                         }
                     }
                     match is_marker_ret(&d.ret) {

@@ -105,6 +105,7 @@ struct Sema {
     v_name: Vec[u32], // scopes: names, types and bounds
     v_ty: Vec[u32],
     v_mut: Vec[u32], // 1 = declared with `var`; params, `for` and match bindings are fixed
+    v_lent: Vec[u32], // 1 = a parameter the caller lent (ast.param_borrows)
     lv_kind: u32,
     lv_name: u32,
     lv_fixed: u32, // set by `lvalue`: 1 = the place cannot be written (sema.rs::Mutability::Fixed)
@@ -196,7 +197,7 @@ fn sema_new(b: u64, it: u64) -> Sema {
             b: b, it: it,
             ty: types.types_new(),
             etyp: vec_new[u32](), w32: vec_new[u8](), rewritten: vec_new[u32](),
-            v_name: vec_new[u32](), v_ty: vec_new[u32](), v_mut: vec_new[u32](), lv_kind: 0, lv_name: 0, lv_fixed: 0, b_limit: vec_new[u32](),
+            v_name: vec_new[u32](), v_ty: vec_new[u32](), v_mut: vec_new[u32](), v_lent: vec_new[u32](), lv_kind: 0, lv_name: 0, lv_fixed: 0, b_limit: vec_new[u32](),
             k_name: vec_new[u32](), k_first: vec_new[u32](), k_ty: vec_new[u32](), k_value: vec_new[u64](),
             k_toff: vec_new[u32](), k_tlen: vec_new[u32](), k_tdata: rt.buf_new(),
             g_name: vec_new[u32](), g_first: vec_new[u32](), g_ty: vec_new[u32](), g_mut: vec_new[u32](),
@@ -240,6 +241,7 @@ fn sema_free(s: *mut Sema) {
         vec_free[u32](&(*s).v_name)
         vec_free[u32](&(*s).v_ty)
         vec_free[u32](&(*s).v_mut)
+        vec_free[u32](&(*s).v_lent)
         vec_free[u32](&(*s).b_limit)
         vec_free[u32](&(*s).g_name)
         vec_free[u32](&(*s).g_ty)
@@ -418,7 +420,7 @@ fn lambda_body(s: *mut Sema, e: u32, stays: bool) -> u32 {
         let fi: u32 = fn_search(s, ast.e_a(b, e))
         capture.caps_open(&(*s).caps, vec_len[u32](&(*s).v_name) as u32, stays)
         range_on(s)
-        for k in 0 as u32..ast.e_c(b, e) { var_create(s, ast.param_name(b, ast.e_b(b, e) + k), vec_at[u32](&par, k as usize)) }
+        for k in 0 as u32..ast.e_c(b, e) { param_declare(s, ast.e_b(b, e) + k, vec_at[u32](&par, k as usize)) }
         vec_free[u32](&par)
         let saved_ret: u32 = (*s).ret
         (*s).ret = ret
@@ -930,7 +932,9 @@ fn unsafe_site(s: *mut Sema, e: u32, what: u64, n: usize) {
     }
 }
 
-fn unsafe_site_deref(s: *mut Sema, e: u32) {
+// A read or write of what `ptr` points at, reported at `e`.
+fn unsafe_site_deref(s: *mut Sema, e: u32, ptr: u32) {
+    if is_lent(s, ptr) { return }
     var what: [u8; 27] = "dereferencing a raw pointer"
     unsafe { unsafe_site(s, e, (&what[0]) as u64, 27) }
 }
@@ -948,6 +952,15 @@ fn unsafe_site_asm(s: *mut Sema, e: u32) {
 fn unsafe_site_cast(s: *mut Sema, e: u32) {
     var what: [u8; 18] = "a raw pointer cast"
     unsafe { unsafe_site(s, e, (&what[0]) as u64, 18) }
+}
+
+// `(&x) as dyn I` is how an interface value is made; the address is known to
+// be good, unlike that of a pointer kept in a variable.
+fn unsafe_interface_cast(s: *mut Sema, e: u32) {
+    let b: *mut ast.Tree = tree(s)
+    let from: u32 = ast.e_a(b, e)
+    let address_of: bool = ast.e_kind(b, from) == ast.E_UN && ast.e_a(b, from) == 2
+    if !address_of && !is_lent(s, from) { unsafe_site_cast(s, e) }
 }
 
 fn unsafe_site_arith(s: *mut Sema, e: u32) {
@@ -1362,6 +1375,7 @@ fn range_off(s: *mut Sema) {
             vec_pop[u32](&(*s).v_name)
             vec_pop[u32](&(*s).v_ty)
             vec_pop[u32](&(*s).v_mut)
+            vec_pop[u32](&(*s).v_lent)
         }
     }
 }
@@ -1374,6 +1388,26 @@ fn var_create_m(s: *mut Sema, name: u32, t: u32, m: u32) {
     unsafe { vec_push[u32](&(*s).v_name, name) }
     unsafe { vec_push[u32](&(*s).v_ty, t) }
     unsafe { vec_push[u32](&(*s).v_mut, m) }
+    unsafe { vec_push[u32](&(*s).v_lent, 0) }
+}
+
+fn param_declare(s: *mut Sema, at: u32, t: u32) {
+    unsafe {
+        let b: *mut ast.Tree = tree(s)
+        var_create(s, ast.param_name(b, at), t)
+        vec_set[u32](&(*s).v_lent, vec_len[u32](&(*s).v_lent) - 1, ast.param_borrows(b, at))
+    }
+}
+
+// Is `e` the bare name of a lent parameter? A copy of it (`let q = self`) is
+// an ordinary raw pointer again.
+fn is_lent(s: *mut Sema, e: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = tree(s)
+        if ast.e_kind(b, e) != ast.E_ID { return false }
+        let v: u32 = var_index(s, ast.e_a(b, e))
+        return v != NONE && vec_at[u32](&(*s).v_lent, v as usize) != 0
+    }
 }
 
 fn var_is_mut(s: *mut Sema, name: u32) -> bool {
@@ -2941,7 +2975,7 @@ fn field_ty(s: *mut Sema, bt: u32, name: u32, e: u32) -> u32 {
             }
         }
         if struct_behind_ptr(s, bt) != NONE {
-            unsafe_site_deref(s, ast.e_a(tree(s), e))
+            unsafe_site_deref(s, ast.e_a(tree(s), e), ast.e_a(tree(s), e))
             return field_ty(s, types.ty_a(table(s), bt), name, e)
         }
         if types.ty_kind(table(s), bt) == types.K_STRUCT {
@@ -3464,7 +3498,7 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
             let t0: u32 = expr(s, ast.e_b(b, e), NONE)
             var t: u32 = (*s).t_error
             if types.ty_kind(table(s), t0) == types.K_PTR {
-                unsafe_site_deref(s, e)
+                unsafe_site_deref(s, e, ast.e_b(b, e))
                 t = types.ty_a(table(s), t0)
             } else if !is_error(s, t0) {
                 var mq2019: [u8; 39] = "dereference expects a pointer, found %t"
@@ -3556,7 +3590,7 @@ fn unary(s: *mut Sema, e: u32, note: u32) -> u32 {
         }
         let t: u32 = expr(s, inner, NONE)
         if types.ty_kind(table(s), t) == types.K_PTR {
-            unsafe_site_deref(s, e)
+            unsafe_site_deref(s, e, inner)
             return types.ty_a(table(s), t)
         }
         if is_error(s, t) {
@@ -6396,6 +6430,7 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
                         return (*s).t_error
                     }
                     note_table_uses(s, ii, types.st_name(table(s), types.ty_a(table(s), inner) as usize))
+                    unsafe_interface_cast(s, e)
                     return dst
                 }
             }
@@ -6423,7 +6458,7 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
             if is_error(s, src) || is_error(s, dst) {
                 return dst
             }
-            if (types.is_ptr(table(s), src) || types.is_ptr(table(s), dst)) && !(has_gc(s) && gc.gc_is_gc_ptr(gcp(s), table(s), src)) {
+            if (types.is_ptr(table(s), src) || types.is_ptr(table(s), dst)) && !(has_gc(s) && gc.gc_is_gc_ptr(gcp(s), table(s), src)) && ast.e_number(b, e) != ast.AS_BY_COMPILER {
                 unsafe_site_cast(s, e)
             }
             // Round GAPS (wrapcast.rs): `as%` between integer types only.
@@ -8511,8 +8546,7 @@ fn sema_run(s: *mut Sema) {
                     var mm1032: [u8; 34] = "parameter '%n' is already declared"
                     say(s, ast.param_pos(b, ast.fn_poff(b, i) + k), 1, (&mm1032[0]) as u64, 34, (ast.param_name(b, ast.fn_poff(b, i) + k)) as u64, 0, 0, 0)
                 }
-                var_create(s, ast.param_name(b, ast.fn_poff(b, i) + k),
-                    types.param_ty_resolved(table(s), i, k))
+                param_declare(s, ast.fn_poff(b, i) + k, types.param_ty_resolved(table(s), i, k))
                 k = k + 1
             }
             unsafe_body(s, i as u32)

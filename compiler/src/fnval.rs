@@ -277,7 +277,7 @@ pub(crate) fn check_lambda(ck: &mut Checker, d: &LambdaDecl) -> Type {
     ck.scopes.push(crate::fx::HashMap::default());
     ck.capture_frames.push(capture::Frame::new(base, d));
     for (p, t) in d.params.iter().zip(params.iter()) {
-        ck.declare_var(&p.name, t.clone(), false, p.span);
+        ck.declare_param(p, t.clone());
     }
     let saved_ret = std::mem::replace(&mut ck.ret, ret.clone());
     ck.check_block(&d.body, true);
@@ -350,6 +350,7 @@ pub(crate) fn closure_params(d: &LambdaDecl) -> Vec<Param> {
         span: d.span,
         refk: 0,
         default: None,
+        lent_pointer: false,
     });
     ps
 }

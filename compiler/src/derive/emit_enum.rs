@@ -20,16 +20,16 @@ fn arms(variants: &[Variant], arm: impl Fn(usize, &Variant) -> String) -> String
 pub fn method(name: &str, decl: &Decl, variants: &[Variant]) -> String {
     let h = decl.self_type();
     match name {
-        "Debug" => format!("fn debug(*self) -> str {{ unsafe {{ match *self {{ {} }} }} }} ", arms(variants, |_, v| debug_arm(decl, v))),
+        "Debug" => format!("fn debug(*self) -> str {{ match *self {{ {} }} }} ", arms(variants, |_, v| debug_arm(decl, v))),
         "Eq" => format!(
-            "fn eq(*self, o: {}) -> bool {{ unsafe {{ match *self {{ {} }} }} }} ",
+            "fn eq(*self, o: {}) -> bool {{ match *self {{ {} }} }} ",
             h,
             arms(variants, |_, v| eq_arm(decl, v))
         ),
-        "Hash" => format!("fn hash(*self) -> u64 {{ unsafe {{ match *self {{ {} }} }} }} ", arms(variants, |i, v| hash_arm(decl, i, v))),
+        "Hash" => format!("fn hash(*self) -> u64 {{ match *self {{ {} }} }} ", arms(variants, |i, v| hash_arm(decl, i, v))),
         "Ord" => ord_methods(decl, variants),
-        "Json" => format!("fn to_json(*self) -> str {{ unsafe {{ match *self {{ {} }} }} }} ", arms(variants, |_, v| json_arm(decl, v))),
-        _ => format!("fn clone(*self) -> {} {{ unsafe {{ match *self {{ {} }} }} }} ", h, arms(variants, |_, v| clone_arm(decl, v))),
+        "Json" => format!("fn to_json(*self) -> str {{ match *self {{ {} }} }} ", arms(variants, |_, v| json_arm(decl, v))),
+        _ => format!("fn clone(*self) -> {} {{ match *self {{ {} }} }} ", h, arms(variants, |_, v| clone_arm(decl, v))),
     }
 }
 
@@ -104,10 +104,10 @@ fn ord_methods(decl: &Decl, variants: &[Variant]) -> String {
     let tags = arms(variants, |i, v| format!("{} => {{ return {} }}", pattern(decl, v, "a"), i));
     let inner = arms(variants, |_, v| ord_arm(decl, v));
     format!(
-        "fn derive_tag(*self) -> i64 {{ unsafe {{ match *self {{ {tags} }} }} }} \
-         fn cmp(*self, o: {h}) -> i64 {{ unsafe {{ let ta = (*self).derive_tag(); let tb = o.derive_tag(); \
+        "fn derive_tag(*self) -> i64 {{ match *self {{ {tags} }} }} \
+         fn cmp(*self, o: {h}) -> i64 {{ let ta = (*self).derive_tag(); let tb = o.derive_tag(); \
          if ta < tb {{ return 0 - 1 }}; if ta > tb {{ return 1 }}; \
-         match *self {{ {inner} }} }} }} "
+         match *self {{ {inner} }} }} "
     )
 }
 

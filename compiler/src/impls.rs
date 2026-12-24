@@ -494,6 +494,7 @@ fn self_param(p: &mut Parser, ty: &str, tsp: Span) -> Option<Param> {
             span: sp,
             refk: 0,
             default: None,
+            lent_pointer: false,
         });
     }
     if p.at(&TokKind::Star) {
@@ -509,6 +510,7 @@ fn self_param(p: &mut Parser, ty: &str, tsp: Span) -> Option<Param> {
                 span: sp,
                 refk: 0,
                 default: None,
+                lent_pointer: true,
             });
         }
     }
@@ -539,6 +541,7 @@ fn self_param(p: &mut Parser, ty: &str, tsp: Span) -> Option<Param> {
             span: sp,
             refk: if io { 2 } else { 1 },
             default: None,
+            lent_pointer: false,
         });
     }
     p.error_here(

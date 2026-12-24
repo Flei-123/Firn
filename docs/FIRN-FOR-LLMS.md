@@ -1142,14 +1142,14 @@ none
 
 ### 12.5 JSON
 
-The parser fills a flat node array; read nodes by handle (`u32`). `json_parse` takes the text pointer and length.
+The parser fills a flat node array; read nodes by handle (`u32`). `jsonstr.parse` takes the text and returns `false` if it is not JSON; `json.json_parse` takes a raw pointer and a length and says what was wrong.
 
 ```firn
 fn main() {
     let text: str = "{\"name\": \"firn\", \"version\": 3, \"tags\": [\"fast\", \"safe\"]}"
     var doc: json.Json = json.json_new()
     defer json.json_free(&doc)
-    let parsed = json.json_parse(&doc, text.p as u64, text.n) catch false
+    let parsed = jsonstr.parse(&doc, text)
     if !parsed {
         println("invalid json")
         return

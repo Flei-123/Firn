@@ -239,6 +239,7 @@ mod chainsink;
 mod idxreuse;
 mod idxsink;
 mod unsafety;
+mod unsafe_sites;
 mod userfiles;
 mod usecount;
 mod promote;
