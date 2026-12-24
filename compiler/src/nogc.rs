@@ -529,7 +529,7 @@ mod tests {
         let stmt = Stmt::Assign { target: target, value: value, span: span(4, 5) };
         let prog = program(vec![fndecl("hot", true, vec![stmt])], n);
         let mut types = vec![Type::I32; n as usize];
-        types[target_id] = Type::Ptr { mutable: true, inner: Box::new(Type::I32) };
+        types[target_id] = Type::ptr(Type::I32, true);
         let findings = collect_findings(&prog, &types, test_rules());
         assert_eq!(findings.len(), 1, "{:?}", findings);
         assert_eq!((findings[0].0.line, findings[0].0.col), (4, 12));
@@ -546,7 +546,7 @@ mod tests {
         let stmt = Stmt::Assign { target: target, value: value, span: span(4, 5) };
         let prog = program(vec![fndecl("hot", true, vec![stmt])], n);
         let mut types = vec![Type::I32; n as usize];
-        types[target_id] = Type::Ptr { mutable: true, inner: Box::new(Type::I32) };
+        types[target_id] = Type::ptr(Type::I32, true);
         assert!(collect_findings(&prog, &types, test_rules()).is_empty());
     }
 

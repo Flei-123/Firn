@@ -1,9 +1,14 @@
+mod assign;
+mod calls;
 mod flow;
 mod invalidate;
 mod path;
 mod refaddr;
 mod report;
+mod scope;
 mod state;
+mod summary;
+mod types;
 mod views;
 
 use crate::diag::{Diag, Span};
@@ -22,7 +27,7 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
         return;
     }
     let mut found: Vec<Finding> = Vec::new();
-    refaddr::check(prog, &mut found);
+    refaddr::check(ck, prog, &mut found);
     flow::check(ck, prog, &mut found);
     found.sort_by_key(|f| (f.span.file, f.span.line, f.span.col));
     found.dedup_by(|a, b| a.span.line == b.span.line && a.span.col == b.span.col && a.msg == b.msg);

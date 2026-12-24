@@ -1,5 +1,8 @@
 use crate::ast::{Expr, ExprKind, UnOp};
 
+/// Segment for "an element or the target of", as in `names.[]`.
+pub(super) const ELEMENT: &str = ".[]";
+
 /// The variable a place starts at, and whether a pointer is followed on the way.
 pub(super) fn place_root(e: &Expr) -> Option<(&str, bool)> {
     match &e.kind {
@@ -21,6 +24,16 @@ pub(super) fn place_path(e: &Expr) -> Option<String> {
     }
 }
 
+/// Like `place_path`, but every index stands for "some element".
+pub(super) fn element_path(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Index(b, _) => element_path(b).map(|p| format!("{p}{ELEMENT}")),
+        ExprKind::Field(b, f, _) => element_path(b).map(|p| format!("{p}.{f}")),
+        ExprKind::Unary(UnOp::Deref, b) => element_path(b),
+        _ => place_path(e),
+    }
+}
+
 /// The place an argument hands over: `&x`, `inout x`, a pointer variable or a receiver.
 pub(super) fn arg_path(e: &Expr) -> Option<String> {
     match &e.kind {
@@ -28,6 +41,10 @@ pub(super) fn arg_path(e: &Expr) -> Option<String> {
         ExprKind::Cast(inner, _) => arg_path(inner),
         _ => place_path(e),
     }
+}
+
+pub(super) fn root_of(path: &str) -> &str {
+    path.split('.').next().unwrap_or(path)
 }
 
 /// Is `inner` the place `outer` or a part of it?

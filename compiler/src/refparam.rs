@@ -55,14 +55,17 @@ struct Ctx<'a> {
     refs: &'a [RefParam],
     next_id: &'a mut u32,
     dg: &'a mut Diags,
+    /// The function gives out a reference: `return a` hands it on.
+    lends: bool,
 }
 
 /// Rewrites `body` in place. `next_id` is the parser's expression counter.
-pub fn desugar(refs: &[RefParam], body: &mut Block, next_id: &mut u32, dg: &mut Diags) {
+pub fn desugar(refs: &[RefParam], body: &mut Block, next_id: &mut u32, dg: &mut Diags, ret: Option<&TypeExpr>) {
     if refs.is_empty() {
         return;
     }
-    let mut cx = Ctx { refs, next_id, dg };
+    let lends = matches!(ret, Some(TypeExpr::Ptr { reference: true, .. }));
+    let mut cx = Ctx { refs, next_id, dg, lends };
     block(&mut cx, body);
 }
 
@@ -206,7 +209,7 @@ fn stmt(cx: &mut Ctx, s: &mut Stmt) {
             block(cx, body);
         }
         Stmt::Return { value, .. } => {
-            if let Some(v) = value {
+            if let Some(v) = value.as_mut().filter(|v| !(cx.lends && is_ref_name(cx, v))) {
                 expr(cx, v);
             }
         }

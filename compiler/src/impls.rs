@@ -430,7 +430,7 @@ fn method_rest(
     }
     p.cur_ret = saved_ret;
     p.recovering = false;
-    p.finish_body(&ref_params, &mut body);
+    p.finish_body(&ref_params, &mut body, ret.as_ref());
     let attrs = std::mem::take(&mut p.pending_attrs);
     Some(FnDecl {
         name: fn_name(ty, &name),
@@ -504,6 +504,7 @@ fn self_param(p: &mut Parser, ty: &str, tsp: Span) -> Option<Param> {
                 name: "self".to_string(),
                 ty: TypeExpr::Ptr {
                     mutable,
+                    reference: false,
                     inner: Box::new(TypeExpr::Named(tname, tsp)),
                     span: Parser::join(star, sp),
                 },
@@ -535,6 +536,7 @@ fn self_param(p: &mut Parser, ty: &str, tsp: Span) -> Option<Param> {
             name: "self".to_string(),
             ty: TypeExpr::Ptr {
                 mutable: io,
+                reference: false,
                 inner: Box::new(TypeExpr::Named(tname, tsp)),
                 span: Parser::join(start, sp),
             },

@@ -1,0 +1,134 @@
+//! `let` and assignment: the written value takes its owners along, part by part
+//! where the value is built on the spot.
+
+use super::flow::Flow;
+use super::path::{covers, place_path, ELEMENT};
+use super::state::{Origin, State, Target};
+use super::views::unite;
+use crate::ast::{Expr, ExprKind, UnOp};
+use crate::types::Type;
+
+impl Flow<'_> {
+    pub(super) fn declare(&mut self, name: &str, value: &Expr) {
+        let dropped = self.ty.of(value).is_some_and(|t| self.ty.is_dropped(t));
+        self.frame.locals.insert(name.to_string(), dropped);
+    }
+
+    /// The entries a value gives to the name `name` and its parts.
+    fn parts(&mut self, name: &str, value: &Expr, st: &State, out: &mut Vec<(String, Origin)>) {
+        match &value.kind {
+            ExprKind::StructLit(_, fields, _) if !self.ty.is_str(value) => {
+                for (field, v, _) in fields {
+                    if !self.ty.is_handover(value, field, v) {
+                        self.parts(&format!("{name}.{field}"), v, st, out);
+                    }
+                }
+            }
+            ExprKind::ArrayLit(items) => {
+                for v in items {
+                    self.parts(&format!("{name}{ELEMENT}"), v, st, out);
+                }
+            }
+            _ => match place_path(value).filter(|_| !self.ty.is_length_read(value)) {
+                Some(source) if self.ty.expr_holds_address(value) => self.copied(name, &source, st, out),
+                _ => {
+                    let origins = self.origins(value, st);
+                    let at = self.slot(name, value);
+                    out.extend(origins.into_iter().map(|o| (at.clone(), o)));
+                }
+            },
+        }
+    }
+
+    /// What a returned container holds belongs to its elements, not to its own buffer.
+    fn slot(&self, name: &str, value: &Expr) -> String {
+        if matches!(value.kind, ExprKind::Call(..)) && self.ty.elements_hold_views(value) {
+            Self::element_name(name)
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// A copy of a place keeps which part looks where.
+    fn copied(&mut self, name: &str, source: &str, st: &State, out: &mut Vec<(String, Origin)>) {
+        for en in st.within(source) {
+            out.push((format!("{name}{}", &en.name[source.len()..]), en.origin.clone()));
+        }
+        // A part of a larger view looks where the whole looks.
+        let whole = st.entries.iter().filter(|en| en.name != source && covers(&en.name, source));
+        for en in whole {
+            let mut o = en.origin.clone();
+            if o.symbolic() {
+                o.owner.push_str(&source[en.name.len()..]);
+                o.target = Target::Content;
+            }
+            out.push((name.to_string(), o));
+        }
+    }
+
+    pub(super) fn bind(&mut self, name: &str, value: &Expr, st: &mut State) {
+        let mut found = Vec::new();
+        self.parts(name, value, st, &mut found);
+        st.forget(name);
+        st.owner_replaced(name);
+        for (at, o) in found {
+            st.add(&at, o);
+        }
+    }
+
+    /// The names a write through `target` can reach, and whether it replaces
+    /// the whole value there.
+    fn places(&mut self, target: &Expr, st: &State) -> (Vec<String>, bool) {
+        let through = |me: &mut Self, p: &Expr| -> Vec<String> {
+            me.pointees(p, st).iter().map(|o| me.name_of_owner(o)).collect()
+        };
+        match &target.kind {
+            ExprKind::Ident(n) => (vec![n.clone()], true),
+            ExprKind::Unary(UnOp::Deref, p) => (through(self, p), false),
+            ExprKind::Field(b, f, _) => {
+                let pointer = matches!(self.ty.of(b), Some(Type::Ptr { .. }));
+                let (bases, strong) = if pointer { (through(self, b), false) } else { self.places(b, st) };
+                (bases.into_iter().map(|p| format!("{p}.{f}")).collect(), strong)
+            }
+            ExprKind::Index(b, _) => {
+                if matches!(self.ty.of(b), Some(Type::Ptr { .. })) {
+                    return (through(self, b), false);
+                }
+                let (bases, _) = self.places(b, st);
+                (bases.into_iter().map(|p| Self::element_name(&p)).collect(), false)
+            }
+            ExprKind::Cast(inner, _) => self.places(inner, st),
+            _ => (Vec::new(), false),
+        }
+    }
+
+    pub(super) fn assign(&mut self, target: &Expr, value: &Expr, st: &mut State) {
+        self.expr(value, st);
+        if let ExprKind::Ident(n) = &target.kind {
+            return self.bind(n, value, st);
+        }
+        // Overwriting a stale field is fine; only what leads there is read.
+        match &target.kind {
+            ExprKind::Field(b, ..) if !matches!(self.ty.of(b), Some(Type::Ptr { .. })) => {}
+            ExprKind::Field(b, ..) | ExprKind::Unary(UnOp::Deref, b) => self.expr(b, st),
+            _ => self.expr(target, st),
+        }
+        let handed_over = matches!(&target.kind, ExprKind::Field(b, f, _) if self.ty.is_handover(b, f, value));
+        let found = if handed_over { Vec::new() } else { self.origins(value, st) };
+        let (names, strong) = self.places(target, st);
+        let single = names.len() == 1;
+        for name in names {
+            if strong && single {
+                st.forget(&name);
+            }
+            let found = unite(Vec::new(), found.clone());
+            for mut o in found {
+                o.take = value.span;
+                st.add(&name, o);
+            }
+        }
+        if let Some(path) = place_path(target) {
+            st.owner_replaced(&self.owner_of(&path, st));
+        }
+    }
+}

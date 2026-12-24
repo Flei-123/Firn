@@ -215,8 +215,8 @@ impl Round<'_> {
 
     fn type_expr(&self, t: &Type, span: Span) -> TypeExpr {
         match t {
-            Type::Ptr { mutable, inner } => {
-                TypeExpr::Ptr { mutable: *mutable, inner: Box::new(self.type_expr(inner, span)), span }
+            Type::Ptr { mutable, reference, inner } => {
+                TypeExpr::Ptr { mutable: *mutable, reference: *reference, inner: Box::new(self.type_expr(inner, span)), span }
             }
             Type::Array(elem, len) => {
                 TypeExpr::Array { elem: Box::new(self.type_expr(elem, span)), len: *len, span }

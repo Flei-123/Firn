@@ -2094,7 +2094,7 @@ constants declared before it, and '+ - * /'"
     }
 
     /// Element type of a Vec / str sequence without reporting anything.
-    fn seq_elem_quiet(&self, t: &Type) -> Option<Type> {
+    pub(crate) fn seq_elem_quiet(&self, t: &Type) -> Option<Type> {
         let sidx = crate::foreach::seq_struct(&self.tcx, t)?;
         if crate::strtype::is_str_like(&Type::Struct(sidx)) {
             return Some(Type::U8);

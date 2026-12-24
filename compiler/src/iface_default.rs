@@ -47,8 +47,9 @@ fn replace_self(te: &TypeExpr, self_name: &str) -> TypeExpr {
             Some(path) => TypeExpr::Named(path, *sp),
             None => te.clone(),
         },
-        TypeExpr::Ptr { mutable, inner, span } => TypeExpr::Ptr {
+        TypeExpr::Ptr { mutable, reference, inner, span } => TypeExpr::Ptr {
             mutable: *mutable,
+            reference: *reference,
             inner: Box::new(replace_self(inner, self_name)),
             span: *span,
         },
