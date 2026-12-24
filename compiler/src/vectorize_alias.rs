@@ -4,7 +4,7 @@
 
 use crate::fir::{BinOp, CmpOp, FTy, Op, Val};
 use crate::vectorize::Plan;
-use crate::vectorize_emit::Em;
+use crate::vectorize_build::Em;
 
 enum Cnd {
     Le(Val, Val),

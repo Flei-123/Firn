@@ -5,7 +5,7 @@
 
 use crate::fir::{BinOp, CmpOp, FTy, Op, Val};
 use crate::simd::SimdKind;
-use crate::vectorize_emit::Em;
+use crate::vectorize_build::Em;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Overflow {

@@ -157,6 +157,7 @@ mod sroa;
 mod unroll;
 mod vectorize;
 mod vectorize_alias;
+mod vectorize_build;
 mod vectorize_emit;
 mod vectorize_guard;
 mod vectorize_ops;
