@@ -12,9 +12,14 @@ STARTS_CONTINUATION = re.compile(r"([+\-/%&|^.]|==|!=|<|>|as\b|else\b|catch\b|\?
 QUOTED = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
 
 
+def blank_literals(line):
+    """Same length, but no literal can be mistaken for code."""
+    return QUOTED.sub(lambda m: "_" * len(m.group(0)), line)
+
+
 def split_comment(line):
     """Returns (code, comment) with string and char literals left in the code."""
-    blank = QUOTED.sub(lambda m: "_" * len(m.group(0)), line)
+    blank = blank_literals(line)
     cut = blank.find("//")
     if cut < 0:
         return line, ""

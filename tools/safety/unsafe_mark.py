@@ -57,15 +57,16 @@ def body_bounds(src_lines, head_idx, indent):
 
 
 def inline_body(line):
-    k = line.rfind("fn ")
-    if k < 0 or "{" not in line[k:]:
+    code = unsafe_narrow.blank_literals(line)
+    k = code.rfind("fn ")
+    if k < 0 or "{" not in code[k:]:
         return None
-    i = line.index("{", k)
+    i = code.index("{", k)
     depth = 0
-    for j in range(i, len(line)):
-        if line[j] == "{":
+    for j in range(i, len(code)):
+        if code[j] == "{":
             depth += 1
-        elif line[j] == "}":
+        elif code[j] == "}":
             depth -= 1
             if depth == 0:
                 return i, j
@@ -188,4 +189,5 @@ def main():
     return status
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

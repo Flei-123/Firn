@@ -12,6 +12,9 @@ Proofs for `docs/SAFETY.md`. `test.sh` section 149 runs `run.sh`, `pe.sh`, `move
   `//#include` fragments and never-instantiated generics are not measured.
 - `unsafe_mark.py`: adds `unsafe` to a module; `unsafe_narrow.py` is its one-statement form. Name a symlinked module
   by the path it loads under (`lib/std/map.fi`, not `lib/rt/map.fi`); the link stays a link.
+- `unsafe_mark_programs.py`: the same for every program under `tests/` and `examples/` (not the frozen
+  `tests/stable`): it collects the sites of all programs, marks them and reverts to whole bodies or gives a file up
+  when a program no longer compiles as before.
 - `guard_targets.sh`: stack and null guards on aarch64 (qemu) and Windows (Wine); `windows/` holds its Windows-only cases.
 - `safety_audit.sh`: findings over the whole tree, before a rule becomes a default. `TARGET=` and `SCOPE=modules`
   reach the modules of another platform, which no Linux run sees.
