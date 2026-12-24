@@ -1525,13 +1525,6 @@ fn main() {
 ```
 
 ```firn-error
-// error: is only allowed at top level
-fn main() {
-    fn inner() -> i32 { return 1 }
-}
-```
-
-```firn-error
 // error: is already declared
 fn f(a: i32) -> i32 { return a }
 fn f(a: str) -> i32 { return 1 }
