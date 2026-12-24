@@ -56,12 +56,12 @@ A migrated module contains `unsafe fn`, which compilers without this feature (ol
 - Migrated: all of `lib/std/*.fi` and `lib/std/crypto/*.fi` that build on their own. `unsafe fn` is kept for `std/dict`, `std/jsonstr`, parts of `std/math` and `std/statx` (first round); the rest uses wrapped bodies.
 - Round 2 (29.11.2026): every other library directory was marked with `unsafe_mark.py` (wrapped bodies, API unchanged) except `lib/rt`, `lib/compress*`, `lib/std/json*` (S2/P1/P2 are rebuilding them) and the `//#include` fragments (`lib/num`, `lib/str`, parts of `lib/audio`, `lib/window`, `lib/dom`, `lib/mem/core_alloc.fi`), which do not build on their own. Asm differs from before only in panic line numbers and paths.
 - Round 3 (23.12.2026): `lib/docview`, `lib/mc`, `lib/media`, `lib/plat`, `lib/gpu`, `lib/window`, `lib/@linux`, `lib/db`, `lib/android` and the smaller directories are marked. `--emit=asm` before and after differs only in panic positions (1047 programs and modules).
-- Round 4 (24.12.2026): `lib/firnc1` is marked through the program that loads it (`unsafe_mark_programs.py --dir lib/firnc1 bin/firnc1.fi`), except `parser`, `sema`, `lower`, `mono` and `optsugar`, which were being edited at the same time.
-- Open: the counts per directory are in `tools/safety/unsafe_baseline.txt`. `lib/fui`, `lib/compress`, `lib/gc`, the five `lib/firnc1` files above and `lib/std/json.fi` belong to other work in progress; `lib/browser`, `lib/dom` and `lib/mc/server/sv_save.fi` do not compile as modules, so the audit cannot measure them one by one.
+- Round 4 (24.12.2026): `lib/firnc1` and `bin/firnc1.fi` are marked, and `lib/browser`, `lib/dom` and the `lib/mc` server, through the programs that load them (`unsafe_mark_programs.py --dir <dir> <program>...`).
+- Open: the counts per directory are in `tools/safety/unsafe_baseline.txt`; what is left is `lib/fui` and `lib/gc`, which belong to other work in progress.
 - `warn` is the default for a program's own files. `examples/` and `tests/` are marked
   (`tools/safety/unsafe_mark_programs.py`). The frozen corpus `tests/stable/` stays unmarked on purpose: it shows that
   old programs still build, now with warnings.
 - A consumer repository (Certus, OrientOS, OpenPlan) gets warnings for its own unmarked files once it builds with a
   compiler that has this default; exit code and output file do not change, and it is never an error without
   `--unsafe=error`.
-- Before `--unsafe=error` can be the default: the open `lib/` sites, the include fragments and `lib/@<platform>` variants the audit does not see, `tests/stable/`, `bench/`, `tools/` and `bin/firnc1`, and the embedded GC runtime.
+- Before `--unsafe=error` can be the default: the open `lib/` sites, the include fragments and `lib/@<platform>` variants the audit does not see, `tests/stable/`, `bench/` and `tools/`, and the embedded GC runtime.
