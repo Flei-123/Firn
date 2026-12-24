@@ -23,8 +23,9 @@ arithmetic use, and a struct copy followed by a field check.
 `tools/toctou/check.sh` (gate 140) compiles it with `--emit=asm` (x86-64,
 aarch64) and to wasm (`wasm2wat`) at `dev`, `dev-fast`, `release-safe`,
 `release-fast` and requires **exactly one read of the shared symbol per
-function** (one scalar load or one bulk copy). A mutation run proves the
-checker fails when a second read is expected.
+function** (one scalar load or one bulk copy; on x86-64 a bulk copy may be
+several wide moves, so the check counts reads per byte). A mutation run and a
+listing with an overlapping copy prove that the checker can fail.
 
 | Backend | dev | dev-fast | release-safe | release-fast |
 |---|---|---|---|---|
@@ -34,9 +35,9 @@ checker fails when a second read is expected.
 | firnc1 (x86-64, no optimizer) | no (checked by hand, 1 read per function) | - | - | - |
 
 "no" = not affected for the tested programs. The first-order cause: the
-snapshot is a `copymem` into a frame slot (`rep movsb` on x86-64, load/store
-words or a byte loop on aarch64, `memory.copy` on wasm); every later read hits
-that frame copy.
+snapshot is a `copymem` into a frame slot (disjoint wide moves up to 64 bytes
+and `rep movsb` above on x86-64, load/store words or a byte loop on aarch64,
+`memory.copy` on wasm); every later read hits that frame copy.
 
 ## 2. Pass review (why it holds)
 

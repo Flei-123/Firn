@@ -4,10 +4,13 @@
 
 usage: check.py x86|a64|wasm <listing> [--mutate]
 x86/a64 read the --emit=asm text, wasm reads wasm2wat output.
-A function `tN` (not `tN_use`) must contain exactly ONE read of SH/SP
-(a scalar load or one bulk copy). Two reads = a compiler-invented load.
+A function `tN` (not `tN_use`) must read SH/SP exactly ONCE: a scalar load or
+one bulk copy. On x86 a bulk copy may be several wide moves over disjoint bytes,
+so reads are counted per byte. Two reads of a byte = a compiler-invented load.
 """
-import re, sys
+import collections, re, sys
+
+WIDTH = {"byte": 1, "word": 2, "dword": 4, "qword": 8, "xmmword": 16}
 
 CAN = {}
 for n in range(8, 16):
@@ -20,12 +23,14 @@ for r in ("si", "di", "bp", "sp"):
 def can(r): return CAN.get(r, r)
 
 def x86(lines):
-    fn = None; res = {}; alias = set(); leas = {}
+    fn = None; alias = set(); leas = {}
+    # A read of unknown extent (rip-relative, indexed, rep movs) hits every byte.
+    whole = collections.Counter(); per_byte = collections.defaultdict(collections.Counter)
     for l in lines:
         s = l.strip()
         m = re.match(r"^(?:_F0\.)?(\w+):$", s)
         if m and not s.startswith(".L"):
-            fn = m.group(1); res[fn] = 0; leas[fn] = 0; alias = set(); continue
+            fn = m.group(1); leas[fn] = 0; alias = set(); continue
         if fn is None or not s or s.startswith(("#", ".loc")): continue
         if s.endswith(":"): continue
         if re.match(r"lea (\w+), \[rip \+ \.Lstatic_S[HP]\]$", s):
@@ -34,11 +39,17 @@ def x86(lines):
         m = re.match(r"mov (\w+), (\w+)$", s)
         if m and can(m.group(2)) in alias:
             alias.add(can(m.group(1))); continue
-        if "ptr [rip + .Lstatic_S" in s: res[fn] += 1
+        if "ptr [rip + .Lstatic_S" in s: whole[fn] += 1
         used = re.findall(r"\[(\w+)[\]+\-*]", s)
-        if any(can(u) in alias for u in used) and not s.startswith("lea"): res[fn] += 1
+        if any(can(u) in alias for u in used) and not s.startswith("lea"):
+            load = re.search(r"(\w+) ptr \[(\w+)(?:\+(\d+))?\]$", s)
+            if load and can(load.group(2)) in alias:
+                off = int(load.group(3) or 0)
+                per_byte[fn].update(range(off, off + WIDTH[load.group(1)]))
+            else:
+                whole[fn] += 1
         if s.startswith("rep movs"):
-            if "rsi" in alias: res[fn] += 1
+            if "rsi" in alias: whole[fn] += 1
             alias -= {"rdi", "rsi", "rcx"}
         if s.startswith("call"):
             alias -= {"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"}
@@ -47,7 +58,7 @@ def x86(lines):
             d = can(m.group(1))
             if d in alias and not re.match(r"mov \w+, \w+$", s): alias.discard(d)
             elif d in alias and re.match(r"mov \w+, (\w+)$", s) and can(re.match(r"mov \w+, (\w+)$", s).group(1)) not in alias: alias.discard(d)
-    return {k: max(v, leas[k]) for k, v in res.items()}
+    return {k: max(whole[k] + max(per_byte[k].values(), default=0), n) for k, n in leas.items()}
 
 def a64(lines):
     fn = None; res = {}

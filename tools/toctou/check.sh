@@ -23,6 +23,12 @@ for lvl in dev dev-fast release-safe release-fast; do
     else echo "  skip wasm $lvl (no wasm2wat)"; fi
 done
 # the checker must be able to fail
+# Two wide moves that overlap in bytes 12..15 are a double read.
+printf '%s\n' '_F0.t1:' 'lea rsi, [rip + .Lstatic_SH]' 'movdqu xmm0, xmmword ptr [rsi+0]' \
+    'mov rax, qword ptr [rsi+12]' > "$W/overlap.s"
+python3 -I tools/toctou/check.py x86 "$W/overlap.s" > "$W/r.log" 2>&1 || true
+if grep -q 'FAIL t1: 2 read' "$W/r.log"; then
+    echo "  ok  overlapping copy detected"; else echo "  FAIL overlapping copy not detected"; rc=1; fi
 if python3 -I tools/toctou/check.py x86 "$W/x.s" --mutate > /dev/null 2>&1; then echo "  FAIL mutation not detected"; rc=1; else echo "  ok  mutation detected"; fi
 if command -v wasm2wat >/dev/null; then
     FIRN_WASM_NAMES=1 "$FIRNC" --target=wasm32-browser --opt-level=release-fast tools/toctou/toctou.fi -o "$W/w.wasm" > "$W/c.log" 2>&1 && wasm2wat "$W/w.wasm" > "$W/w.wat"
