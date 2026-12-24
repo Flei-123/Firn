@@ -65,3 +65,16 @@ fn fill_item(body: &mut Block, slot: usize, value: &mut dyn FnMut() -> Expr) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// Gate against the old special paths: the parsers only leave a marker. A loop over
+    /// elements is built where the type of its source is known (`forloop`, `forcount.fi`).
+    #[test]
+    fn parsers_build_no_element_loop_of_their_own() {
+        let parsers = [include_str!("../parser.rs"), include_str!("../../../lib/firnc1/parser.fi")];
+        for source in parsers {
+            assert!(!source.contains("__each_len") && !source.contains("foreach::LEN"));
+        }
+    }
+}
