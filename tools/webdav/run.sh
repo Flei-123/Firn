@@ -3,7 +3,8 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."
 FIRNC=compiler/target/release/firnc; [ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
 export FIRNLIB="$PWD/lib"
-W=$(mktemp -d "${TMPDIR:-/tmp}/firn-webdav.XXXXXX")
+# An empty W would turn the clean-up of "$W/root" below into the deletion of /root.
+W=$(mktemp -d "${TMPDIR:-/tmp}/firn-webdav.XXXXXX") || exit 1
 PID=""
 cleanup() { [ -n "$PID" ] && kill "$PID" 2>/dev/null; rm -rf "$W"; }
 trap cleanup EXIT
