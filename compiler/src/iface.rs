@@ -762,17 +762,14 @@ pub(crate) fn remember_impl(iface: String, ty: String, span: Span) {
 /// `// HOOK iface` in `sema::add_items_inner` (BEFORE `collect_structs`):
 /// create the struct `"dyn I"` for every interface.
 ///
-/// Being called twice is allowed (`comptime` addenda): an interface that is
-/// already registered is skipped.
+/// Being called twice is allowed (`comptime` addenda): an interface this type
+/// table already has is skipped. A second check of the same program (the typed
+/// expansions run one first) starts with an empty table and declares again.
 pub(crate) fn declare_interfaces(ck: &mut Checker) {
     let n = REG.with(|r| r.borrow().ifaces.len());
     for i in 0..n {
-        let (name, done) = REG.with(|r| {
-            let reg = r.borrow();
-            let s = &reg.ifaces[i];
-            (s.name.clone(), s.struct_idx != usize::MAX)
-        });
-        if done {
+        let name = REG.with(|r| r.borrow().ifaces[i].name.clone());
+        if ck.tcx.lookup(&dyn_name(&name)).is_some() {
             continue;
         }
         let sidx = ck.tcx.declare(&dyn_name(&name));
