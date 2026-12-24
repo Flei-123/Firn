@@ -58,7 +58,7 @@ pub(super) fn emit_block(
             folded_load = false;
             continue;
         }
-        if ii + 1 < n && fold_load(e, ra, b, ii)? {
+        if ii + 1 < n && (fold_load(e, ra, b, ii)? || fold_checked_load(e, ra, b, ii, site)) {
             folded_load = true;
             continue;
         }
