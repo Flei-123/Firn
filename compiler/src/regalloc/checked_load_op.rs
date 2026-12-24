@@ -74,13 +74,18 @@ pub(super) fn fold_checked_loads(e: &mut Emitter, ra: &Ra, b: &Block, at: usize,
     Some(second + 1 - at)
 }
 
-/// Constants that are immediates and address parts that moved into a memory operand.
+/// Integer constants that are immediates, and address parts that moved into a memory operand. Must
+/// stay the early returns of `emit_const`, `emit_binary` and `emit_ptr_add`: what is skipped here
+/// is never emitted.
 fn emits_nothing(ra: &Ra, i: &Inst) -> bool {
-    i.dst.is_some_and(|d| {
-        let moved = ra.offset.contains_key(&d) || ra.skipped.contains(&d);
-        moved && matches!(i.op, Op::PtrAdd { .. } | Op::Bin(..))
-            || matches!(i.op, Op::Const(_)) && ra.a.imm(d).is_some()
-    })
+    let Some(d) = i.dst else { return false };
+    let lea = ra.scale.contains_key(&d) || ra.preloader.contains_key(&d);
+    match i.op {
+        Op::Const(_) => !i.ty.is_float() && ra.a.imm(d).is_some(),
+        Op::PtrAdd { .. } => !lea && ra.offset.contains_key(&d),
+        Op::Bin(..) => !lea && !i.ty.is_float() && (ra.offset.contains_key(&d) || ra.skipped.contains(&d)),
+        _ => false,
+    }
 }
 
 /// Whether the load at `at` can disappear into the instruction that reads its value.
