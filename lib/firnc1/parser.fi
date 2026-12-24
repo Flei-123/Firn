@@ -39,6 +39,7 @@ import report
 import tokname
 import nameidx
 import typealias
+import localfn
 import parse_checked
 
 export { Parser, par_new, par_new_module, par_free, par_run, par_error, par_tree,
@@ -326,6 +327,12 @@ struct Parser {
     // SHADOWS an entry of the same name in the same file.
     local: Vec[u32],
     llimit: Vec[u32],
+    // `fn` inside `fn` (localfn.fi): the body sees no variable of the
+    // enclosing function, so lookups stop at these floors.
+    lf: localfn.LocalFns,
+    local_floor: usize,
+    rp_floor: usize,
+    local_name: u32,
     // ROUND 39, interpolation: the hidden `let _fsegK_N` bindings for the
     // text segments -- `block` hoists them in front of the next statement.
     hoist: Vec[u32],
@@ -421,6 +428,7 @@ fn par_new(lx: u64) -> Parser {
             gen: 0, mu: 0, feh: 0, time: false, gcr: 0, ifr: 0, nogc_pending: 0, int_pending: 0, ph_pending: 0, mc_pending: 0, lay_pending: 0,
             link_pending: 0, link_pending_set: false, export_pending: 0, tpoff: 0, sonr: -1, hgnr: -1, gtnr: -1, gunr: -1,
             local: vec_new[u32](), llimit: vec_new[u32](),
+            lf: localfn.lf_new(), local_floor: 0, rp_floor: 0, local_name: NONE,
             hoist: vec_new[u32](), interp: 0,
             file: 0, esc_pending: 0, arch_pending: 0, infer_len_ok: false, len_files: 0,
             estart: 0, eallow_p: 0, eallow_n: 0, enotes: 0,
@@ -600,6 +608,7 @@ fn par_free(p: *mut Parser) {
         report.pend_free(&(*p).pend)
         rt.buf_free(&(*p).dmsg)
         vec_free[u32](&(*p).local)
+        localfn.lf_free(&(*p).lf)
         vec_free[u32](&(*p).llimit)
         vec_free[u32](&(*p).hoist)
         vec_free[u32](&(*p).qpend)
@@ -1108,7 +1117,7 @@ fn loc_off(p: *mut Parser) {
 fn rp_find(p: *mut Parser, nr: u32) -> i64 {
     unsafe {
         var i: usize = vec_len[u32](&(*p).rp_name)
-        while i > 0 {
+        while i > (*p).rp_floor {
             i = i - 1
             if vec_at[u32](&(*p).rp_name, i) == nr {
                 return i as i64
@@ -1351,7 +1360,7 @@ fn loc_add(p: *mut Parser, nr: u32) { unsafe { vec_push[u32](&(*p).local, nr) } 
 
 fn is_local(p: *mut Parser, nr: u32) -> bool {
     unsafe {
-        var i: usize = 0
+        var i: usize = (*p).local_floor
         while i < vec_len[u32](&(*p).local) {
             if vec_at[u32](&(*p).local, i) == nr {
                 return true
@@ -5403,6 +5412,10 @@ fn ident_primary(p: *mut Parser) -> u32 {
         // `x = kind` followed by a line that starts with `(*p).f = 0` is
         // a plain value, and a parameter `kind` must still hide the
         // function `kind` there.
+        let hidden: u32 = localfn.lf_lookup(&(*p).lf, nr)
+        if hidden != localfn.LF_NONE {
+            return ast.expr_new(par_tree(p), ast.E_ID, hidden, 0, 0, 0)
+        }
         let q: u32 = maybe_qualified(p, nr, !(next(p) && actual(p, A_LPAREN)))
         if actual(p, A_LBRACE) && (*p).no_slit == 0 {
             return struct_literal(p, q)
@@ -5545,6 +5558,7 @@ fn block_core(p: *mut Parser, ctx: u64, ctx_n: usize, single: bool) -> u32 {
             return ast.block_new(par_tree(p), 0, 0)
         }
         loc_on(p)
+        let lf_scope: usize = localfn.lf_mark(&(*p).lf)
         // The statement numbers are collected first and moved into `slist` only
         // at the end -- nested blocks would otherwise cut in between.
         var own: Vec[u32] = vec_new[u32]()
@@ -5633,6 +5647,7 @@ fn block_core(p: *mut Parser, ctx: u64, ctx_n: usize, single: bool) -> u32 {
         let len: u32 = vec_len[u32](&own) as u32
         vec_free[u32](&own)
         loc_off(p)
+        localfn.lf_release(&(*p).lf, lf_scope)
         let bi: u32 = ast.block_new(par_tree(p), off, len)
         ast.block_end_set(par_tree(p), bi, closing)
         vec_clear[u32](&(*p).hoist)
@@ -5936,6 +5951,12 @@ fn let_stmt(p: *mut Parser) -> u32 {
             return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
         }
         let name: u32 = tok_nr(p, 0)
+        if localfn.lf_lookup(&(*p).lf, name) != localfn.LF_NONE {
+            var s1: [u8; 1] = "'"
+            var s2: [u8; 41] = "' is already the name of a local function"
+            complain_named(p, at_pos(p, 0), tok_span(p), (&s1[0]) as u64, 1, name,
+                (&s2[0]) as u64, 41, NONE, 0, 0)
+        }
         next_bump(p)
         rp_shadow(p, name)
         var t: u32 = ast.NOTHING
@@ -7367,6 +7388,75 @@ fn with_stmt(p: *mut Parser) -> u32 {
     }
 }
 
+fn at_underscore(p: *mut Parser) -> bool {
+    unsafe {
+        var w: [u8; 1] = "_"
+        return intern.intern_equal(lexer.lex_names(lx(p)), tok_nr(p, 0), (&w[0]) as u64, 1)
+    }
+}
+
+// `_ = e`: a `let _` in its own block, so that every one is a new binding.
+fn discard_stmt(p: *mut Parser) -> u32 {
+    unsafe {
+        let at: u64 = at_pos(p, 0)
+        let name: u32 = tok_nr(p, 0)
+        next_bump(p)
+        next_bump(p)
+        let value: u32 = expr(p)
+        end_stmt(p)
+        let b: *mut ast.Tree = par_tree(p)
+        let binding: u32 = ast.stmt_new(b, ast.S_LET, name, ast.NOTHING, value, 0)
+        ast.stmt_pos_set(b, binding, at)
+        let off: u32 = vec_len[u32](&(*b).slist) as u32
+        vec_push[u32](&(*b).slist, binding)
+        let blk: u32 = ast.block_new(b, off, 1)
+        ast.block_end_set(b, blk, at)
+        return ast.stmt_new(b, ast.S_BLOCK, blk, 0, 0, 0)
+    }
+}
+
+// The lifted name carries the module alias: the position alone is not unique.
+fn local_fn_name(p: *mut Parser, at: u64) -> u32 {
+    unsafe {
+        let name: u32 = hidden_name(p, 'f', at)
+        if (*p).alias == NONE {
+            return name
+        }
+        var tr: [u8; 2] = "__"
+        return join(p, (*p).alias, (&tr[0]) as u64, 2, name)
+    }
+}
+
+// `fn name(..)` inside a body. The function goes to the top level under a
+// hidden name; the statement itself does nothing.
+fn local_fn_stmt(p: *mut Parser) -> u32 {
+    unsafe {
+        let full: u32 = local_fn_name(p, at_pos(p, 0))
+        if near(p, 2) == A_LBRACKET {
+            var msg: [u8; 41] = "a local function takes no type parameters"
+            par_complain_at(p, at_pos(p, 0), (&msg[0]) as u64, 41)
+        }
+        // visible before the body is parsed, so that it can call itself
+        localfn.lf_declare(&(*p).lf, tok_nr(p, 1), full)
+        let outer_local: usize = (*p).local_floor
+        let outer_rp: usize = (*p).rp_floor
+        let outer_loop: u32 = (*p).loop_depth
+        let outer_arm: u32 = (*p).arm_depth
+        (*p).local_floor = vec_len[u32](&(*p).local)
+        (*p).rp_floor = vec_len[u32](&(*p).rp_name)
+        (*p).loop_depth = 0
+        (*p).arm_depth = 0
+        (*p).local_name = full
+        fn_decl(p)
+        (*p).local_floor = outer_local
+        (*p).rp_floor = outer_rp
+        (*p).loop_depth = outer_loop
+        (*p).arm_depth = outer_arm
+        let empty: u32 = ast.block_new(par_tree(p), 0, 0)
+        return ast.stmt_new(par_tree(p), ast.S_BLOCK, empty, 0, 0, 0)
+    }
+}
+
 fn stmt_inner(p: *mut Parser) -> u32 {
     unsafe {
         if at_with(p) {
@@ -7375,6 +7465,12 @@ fn stmt_inner(p: *mut Parser) -> u32 {
         let a: u32 = near(p, 0)
         if a == A_KWLET || a == A_KWVAR {
             return let_stmt(p)
+        }
+        if a == A_KWFN && near(p, 1) == A_IDENT {
+            return local_fn_stmt(p)
+        }
+        if a == A_IDENT && near(p, 1) == A_ASSIGN && at_underscore(p) {
+            return discard_stmt(p)
         }
         if a == A_KWIF {
             return if_stmt(p)
@@ -8054,7 +8150,11 @@ fn fn_decl(p: *mut Parser) {
             fn_template(p, raw)
             return
         }
-        let name: u32 = renamed(p, raw)
+        var name: u32 = (*p).local_name
+        if name == NONE {
+            name = renamed(p, raw)
+        }
+        (*p).local_name = NONE
         var cx16: [u8; 23] = "after the function name"
         if !expect_in(p, A_LPAREN, (&cx16[0]) as u64, 23) {
             return

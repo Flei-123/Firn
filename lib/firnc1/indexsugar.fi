@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/indexsugar.fi -- TYPED EXPANSION OF THE INDEX METHODS AND THE KEY INTRINSICS.
+//
+// Twin of compiler/src/opexpand.rs:
+//   * `a[i]` on a struct value: `*a.index_ref(i)` (a place) or `a.index(i)`
+//   * `a[i] = v`, `a[i] op= v`: `a.set_index(i, v)`
+//   * the key intrinsics of `std.map`: `__key_hash(k)` and `__scalar_type(x)`
+// The type checker calls in here when it reaches the node, which is rewritten in place.
+
+import rt
+import vec
+import intern
+import ast
+import types
+import sema
+import opsugar
+
+export { index_rewrite, index_probe, index_stmt, compound_stmt, intrinsic_of, intrinsic_rewrite }
+
+const NONE: u32 = 4294967295
+const BY_VALUE: u32 = 1
+const BY_REF: u32 = 2
+const BY_SET: u32 = 4
+const INTRINSIC_NONE: u32 = 0
+const INTRINSIC_HASH: u32 = 1
+const INTRINSIC_SCALAR: u32 = 2
+const OP_ADD: u32 = 0
+const OP_SUB: u32 = 1
+const OP_XOR: u32 = 7
+const OP_MULWRAP: u32 = 20
+// `e_number` of a `*p` the compiler wrote itself: no `unsafe` needed (sema.fi).
+const DEREF_BY_COMPILER: u64 = 1
+// Odd 64 bit constant (golden ratio) that separates the elements of a tuple.
+const TUPLE_MIX: u64 = 11400714819323198485
+
+fn word(s: *mut sema.Sema, p: *u8, n: usize) -> u32 {
+    return intern.intern_number(sema.sema_names(s), p as u64, n) as u32
+}
+
+// The method `m` of the struct type `t`, NONE when there is none.
+fn method(s: *mut sema.Sema, t: u32, p: *u8, n: usize) -> u32 {
+    return sema.sema_method(s, t, word(s, p, n))
+}
+
+// Which index methods the struct value of type `t` offers.
+fn offered(s: *mut sema.Sema, t: u32) -> u32 {
+    unsafe {
+        if t == NONE || types.ty_kind(sema.sema_types(s), t) != types.K_STRUCT || sema.sema_str_like(s, t) {
+            return 0
+        }
+        var at: [u8; 5] = "index"
+        var rf: [u8; 9] = "index_ref"
+        var st: [u8; 9] = "set_index"
+        var found: u32 = 0
+        if method(s, t, &at[0], 5) != NONE { found = found + BY_VALUE }
+        if method(s, t, &rf[0], 9) != NONE { found = found + BY_REF }
+        if method(s, t, &st[0], 9) != NONE { found = found + BY_SET }
+        return found
+    }
+}
+
+fn node(s: *mut sema.Sema, kind: u32, a: u32, b: u32, c: u32, like: u32) -> u32 {
+    let t: *mut ast.Tree = sema.sema_tree(s)
+    let n: u32 = ast.expr_new(t, kind, a, b, c, 0)
+    ast.expr_pos_set(t, n, ast.expr_pos(t, like))
+    ast.expr_len_set(t, n, ast.expr_len(t, like))
+    return n
+}
+
+// `recv.name(args..)` as a method call node.
+fn method_call(s: *mut sema.Sema, p: *u8, n: usize, args: *mut vec.Vec[u32], like: u32) -> u32 {
+    let t: *mut ast.Tree = sema.sema_tree(s)
+    let name: u32 = opsugar.call_name(sema.sema_names(s), word(s, p, n))
+    let off: u32 = ast.child_start(t)
+    var i: usize = 0
+    while i < vec.vec_len[u32](args) {
+        ast.child_add(t, vec.vec_at[u32](args, i))
+        i = i + 1
+    }
+    let c: u32 = node(s, ast.E_CALL, name, off, i as u32, like)
+    ast.expr_aux_set(t, c, ast.expr_pos(t, like))
+    return c
+}
+
+fn call_of(s: *mut sema.Sema, p: *u8, n: usize, a: u32, b: u32, c: u32, like: u32) -> u32 {
+    var args: vec.Vec[u32] = vec.vec_new[u32]()
+    vec.vec_push[u32](&args, a)
+    if b != NONE { vec.vec_push[u32](&args, b) }
+    if c != NONE { vec.vec_push[u32](&args, c) }
+    let call: u32 = method_call(s, p, n, &args, like)
+    vec.vec_free[u32](&args)
+    return call
+}
+
+// Makes the node `e` say what `like` says.
+fn become_node(s: *mut sema.Sema, e: u32, like: u32) {
+    sema.sema_keep_source(s, e)
+    let t: *mut ast.Tree = sema.sema_tree(s)
+    ast.e_kind_set(t, e, ast.e_kind(t, like))
+    ast.e_a_set(t, e, ast.e_a(t, like))
+    ast.e_b_set(t, e, ast.e_b(t, like))
+    ast.e_c_set(t, e, ast.e_c(t, like))
+    ast.e_number_set(t, e, ast.e_number(t, like))
+    ast.expr_aux_set(t, e, ast.expr_aux(t, like))
+}
+
+// `a[i]` as a value or a place. `false`: the base offers no index method.
+fn index_rewrite(s: *mut sema.Sema, e: u32, base_type: u32) -> bool {
+    unsafe {
+        let found: u32 = offered(s, base_type)
+        if (found & (BY_VALUE + BY_REF)) == 0 {
+            return false
+        }
+        let t: *mut ast.Tree = sema.sema_tree(s)
+        let base: u32 = ast.e_a(t, e)
+        let idx: u32 = ast.e_b(t, e)
+        if (found & BY_REF) != 0 {
+            var rf: [u8; 9] = "index_ref"
+            let call: u32 = call_of(s, &rf[0], 9, base, idx, NONE, e)
+            let deref: u32 = node(s, ast.E_UN, opsugar.UN_DEREF, call, 0, e)
+            ast.e_number_set(t, deref, DEREF_BY_COMPILER)
+            become_node(s, e, deref)
+        } else {
+            var at: [u8; 5] = "index"
+            become_node(s, e, call_of(s, &at[0], 5, base, idx, NONE, e))
+        }
+        sema.sema_grow(s)
+        return true
+    }
+}
+
+// The type of `a[i]` on a struct with index methods, NONE when there is none.
+fn index_probe(s: *mut sema.Sema, base_type: u32) -> u32 {
+    unsafe {
+        let found: u32 = offered(s, base_type)
+        if (found & BY_REF) != 0 {
+            var rf: [u8; 9] = "index_ref"
+            let r: u32 = sema.sema_method_ret(s, method(s, base_type, &rf[0], 9))
+            if r == NONE || !types.is_ptr(sema.sema_types(s), r) {
+                return NONE
+            }
+            return types.ty_a(sema.sema_types(s), r)
+        }
+        if (found & BY_VALUE) != 0 {
+            var at: [u8; 5] = "index"
+            return sema.sema_method_ret(s, method(s, base_type, &at[0], 5))
+        }
+        return NONE
+    }
+}
+
+// Can `e` be evaluated twice with the same value and no effect?
+fn repeatable(s: *mut sema.Sema, e: u32) -> bool {
+    let t: *mut ast.Tree = sema.sema_tree(s)
+    let k: u32 = ast.e_kind(t, e)
+    if k == ast.E_INT || k == ast.E_BOOL || k == ast.E_ID {
+        return true
+    }
+    if k == ast.E_FIELD {
+        return repeatable(s, ast.e_a(t, e))
+    }
+    if k == ast.E_UN {
+        return repeatable(s, ast.e_b(t, e))
+    }
+    if k == ast.E_BIN {
+        return repeatable(s, ast.e_b(t, e)) && repeatable(s, ast.e_c(t, e))
+    }
+    if k == ast.E_IDX {
+        return repeatable(s, ast.e_a(t, e)) && repeatable(s, ast.e_b(t, e))
+    }
+    return false
+}
+
+fn expr_stmt(s: *mut sema.Sema, i: u32, call: u32) {
+    let t: *mut ast.Tree = sema.sema_tree(s)
+    ast.s_kind_set(t, i, ast.S_EXPR)
+    ast.s_a_set(t, i, call)
+}
+
+// `a[i] op= v` through `set_index`: the key is evaluated once.
+fn read_modify_write(s: *mut sema.Sema, i: u32, target: u32, op: u32, value: u32) {
+    unsafe {
+        let t: *mut ast.Tree = sema.sema_tree(s)
+        let base: u32 = ast.e_a(t, target)
+        var key: u32 = ast.e_b(t, target)
+        var hold: u32 = NONE
+        if !repeatable(s, key) {
+            var hn: [u8; 9] = "__ix#held"
+            let name: u32 = word(s, &hn[0], 9)
+            hold = ast.stmt_new(t, ast.S_LET, name, ast.NOTHING, key, 0)
+            key = node(s, ast.E_ID, name, 0, 0, target)
+        }
+        var at: [u8; 5] = "index"
+        var st: [u8; 9] = "set_index"
+        let current: u32 = call_of(s, &at[0], 5, base, key, NONE, target)
+        let combined: u32 = node(s, ast.E_BIN, op, current, value, target)
+        let store: u32 = call_of(s, &st[0], 9, base, key, combined, target)
+        if hold == NONE {
+            expr_stmt(s, i, store)
+        } else {
+            become_block(s, i, hold, ast.stmt_new(t, ast.S_EXPR, store, 0, 0, 0))
+        }
+        sema.sema_grow(s)
+    }
+}
+
+// Two statements in place of the statement `i`, as a block of their own.
+fn become_block(s: *mut sema.Sema, i: u32, first: u32, second: u32) {
+    unsafe {
+        let t: *mut ast.Tree = sema.sema_tree(s)
+        ast.stmt_pos_set(t, first, ast.stmt_pos(t, i))
+        ast.stmt_pos_set(t, second, ast.stmt_pos(t, i))
+        let off: u32 = vec.vec_len[u32](&(*t).slist) as u32
+        vec.vec_push[u32](&(*t).slist, first)
+        vec.vec_push[u32](&(*t).slist, second)
+        let block: u32 = ast.block_new(t, off, 2)
+        ast.block_end_set(t, block, ast.stmt_pos(t, i))
+        ast.s_kind_set(t, i, ast.S_BLOCK)
+        ast.s_a_set(t, i, block)
+    }
+}
+
+// `target op= value`: `target.add_assign(value)` or `target = target.add(value)`.
+fn compound_call(s: *mut sema.Sema, i: u32, target: u32, value: u32, name: u32, in_place: bool) {
+    unsafe {
+        let t: *mut ast.Tree = sema.sema_tree(s)
+        let call: u32 = opsugar.call_node(t, sema.sema_names(s), target, name, target, value, 2)
+        if in_place {
+            expr_stmt(s, i, call)
+        } else {
+            ast.s_kind_set(t, i, ast.S_ZUW)
+            ast.s_a_set(t, i, target)
+            ast.s_b_set(t, i, call)
+        }
+    }
+}
+
+// `a op= b` on a struct with operator methods. `true`: the statement was
+// rewritten and has to be checked again.
+fn compound_stmt(s: *mut sema.Sema, i: u32, target_type: u32) -> bool {
+    unsafe {
+        let tab: *mut types.Types = sema.sema_types(s)
+        if types.ty_kind(tab, target_type) != types.K_STRUCT || sema.sema_str_like(s, target_type) {
+            return false
+        }
+        let t: *mut ast.Tree = sema.sema_tree(s)
+        let names: *mut intern.Interner = sema.sema_names(s)
+        let plain: u32 = opsugar.plain_name(names, opsugar.KIND_ARITH, ast.s_c(t, i))
+        var name: u32 = opsugar.assign_name(names, plain)
+        let in_place: bool = sema.sema_method(s, target_type, name) != NONE
+        if !in_place {
+            if sema.sema_method(s, target_type, plain) == NONE {
+                return false
+            }
+            name = plain
+        }
+        let target: u32 = ast.s_a(t, i)
+        let value: u32 = ast.s_b(t, i)
+        if repeatable(s, target) {
+            compound_call(s, i, target, value, name, in_place)
+        } else {
+            // the place is computed once: `let p = &target` and work on `*p`
+            var pn: [u8; 9] = "__at#held"
+            let held: u32 = word(s, &pn[0], 9)
+            let address: u32 = node(s, ast.E_UN, opsugar.UN_ADDR, target, 0, target)
+            let hold: u32 = ast.stmt_new(t, ast.S_LET, held, ast.NOTHING, address, 0)
+            let pointer: u32 = node(s, ast.E_ID, held, 0, 0, target)
+            let place: u32 = node(s, ast.E_UN, opsugar.UN_DEREF, pointer, 0, target)
+            ast.e_number_set(t, place, DEREF_BY_COMPILER)
+            let done: u32 = ast.stmt_new(t, ast.S_EXPR, 0, 0, 0, 0)
+            compound_call(s, done, place, value, name, in_place)
+            become_block(s, i, hold, done)
+        }
+        sema.sema_grow(s)
+        return true
+    }
+}
+
+// Writes through an index. `true`: the statement `i` was rewritten and has to be
+// checked again. `base_type` is the probed type of the indexed value.
+fn index_stmt(s: *mut sema.Sema, i: u32, base_type: u32) -> bool {
+    unsafe {
+        let t: *mut ast.Tree = sema.sema_tree(s)
+        let kind: u32 = ast.s_kind(t, i)
+        let target: u32 = ast.s_a(t, i)
+        let found: u32 = offered(s, base_type)
+        if (found & BY_SET) == 0 {
+            return false
+        }
+        var st: [u8; 9] = "set_index"
+        if kind == ast.S_ZUW {
+            expr_stmt(s, i, call_of(s, &st[0], 9, ast.e_a(t, target), ast.e_b(t, target), ast.s_b(t, i), target))
+            sema.sema_grow(s)
+            return true
+        }
+        if (found & BY_REF) != 0 || (found & BY_VALUE) == 0 {
+            return false
+        }
+        var op: u32 = ast.s_c(t, i)
+        var value: u32 = ast.s_b(t, i)
+        if kind == ast.S_STEP {
+            op = if ast.s_b(t, i) == 1 { OP_ADD } else { OP_SUB }
+            value = node(s, ast.E_INT, 0, 0, 0, target)
+            ast.e_number_set(t, value, 1)
+        }
+        read_modify_write(s, i, target, op, value)
+        return true
+    }
+}
+
+fn intrinsic_of(s: *mut sema.Sema, name: u32) -> u32 {
+    unsafe {
+        var h: [u8; 10] = "__key_hash"
+        var sc: [u8; 13] = "__scalar_type"
+        if intern.intern_equal(sema.sema_names(s), name, (&h[0]) as u64, 10) {
+            return INTRINSIC_HASH
+        }
+        if intern.intern_equal(sema.sema_names(s), name, (&sc[0]) as u64, 13) {
+            return INTRINSIC_SCALAR
+        }
+        return INTRINSIC_NONE
+    }
+}
+
+fn to_u64(s: *mut sema.Sema, e: u32) -> u32 {
+    unsafe {
+        let t: *mut ast.Tree = sema.sema_tree(s)
+        var u: [u8; 3] = "u64"
+        let ty: u32 = ast.ty_new(t, ast.T_NAME, word(s, &u[0], 3), 0)
+        let n: u32 = node(s, ast.E_AS, e, ty, 0, e)
+        ast.e_number_set(t, n, ast.AS_BY_COMPILER)
+        return n
+    }
+}
+
+// `hash__hash_bytes(k.p as u64, k.n)`
+fn hash_str(s: *mut sema.Sema, key: u32) -> u32 {
+    unsafe {
+        let t: *mut ast.Tree = sema.sema_tree(s)
+        var pw: [u8; 1] = "p"
+        var nw: [u8; 1] = "n"
+        var fw: [u8; 16] = "hash__hash_bytes"
+        let data: u32 = to_u64(s, node(s, ast.E_FIELD, key, word(s, &pw[0], 1), 0, key))
+        let len: u32 = node(s, ast.E_FIELD, key, word(s, &nw[0], 1), 0, key)
+        let off: u32 = ast.child_start(t)
+        ast.child_add(t, data)
+        ast.child_add(t, len)
+        return node(s, ast.E_CALL, word(s, &fw[0], 16), off, 2, key)
+    }
+}
+
+fn key_hash_call(s: *mut sema.Sema, key: u32) -> u32 {
+    unsafe {
+        let t: *mut ast.Tree = sema.sema_tree(s)
+        var h: [u8; 10] = "__key_hash"
+        let off: u32 = ast.child_start(t)
+        ast.child_add(t, key)
+        return node(s, ast.E_CALL, word(s, &h[0], 10), off, 1, key)
+    }
+}
+
+// The element hashes, combined in order; the checker resolves each one in turn.
+fn hash_tuple(s: *mut sema.Sema, key: u32, key_type: u32) -> u32 {
+    let tab: *mut types.Types = sema.sema_types(s)
+    let si: usize = types.ty_a(tab, key_type) as usize
+    let first: u32 = types.st_foff(tab, si)
+    let n: u32 = types.st_flen(tab, si)
+    var hash: u32 = NONE
+    var i: u32 = 0
+    while i < n {
+        let element: u32 = node(s, ast.E_FIELD, key, types.sf_name(sema.sema_types(s), first + i), 0, key)
+        let next: u32 = key_hash_call(s, element)
+        if hash == NONE {
+            hash = next
+        } else {
+            let mix: u32 = node(s, ast.E_INT, 0, 0, 0, key)
+            ast.e_number_set(sema.sema_tree(s), mix, TUPLE_MIX)
+            let spread: u32 = node(s, ast.E_BIN, OP_MULWRAP, hash, to_u64(s, mix), key)
+            hash = node(s, ast.E_BIN, OP_XOR, spread, next, key)
+        }
+        i = i + 1
+    }
+    return hash
+}
+
+fn hash_of(s: *mut sema.Sema, key: u32, key_type: u32) -> u32 {
+    unsafe {
+        let tab: *mut types.Types = sema.sema_types(s)
+        let k: u32 = types.ty_kind(tab, key_type)
+        if types.is_int(tab, key_type) || k == types.K_BOOL || types.is_ptr(tab, key_type) || k == types.K_FN {
+            return to_u64(s, key)
+        }
+        if sema.sema_str_like(s, key_type) {
+            return hash_str(s, key)
+        }
+        if sema.sema_is_tuple(s, key_type) {
+            return hash_tuple(s, key, key_type)
+        }
+        var hw: [u8; 4] = "hash"
+        var ew: [u8; 2] = "eq"
+        if k == types.K_STRUCT && method(s, key_type, &hw[0], 4) != NONE && method(s, key_type, &ew[0], 2) != NONE {
+            return call_of(s, &hw[0], 4, key, NONE, NONE, key)
+        }
+        return NONE
+    }
+}
+
+// Rewrites `__key_hash(x)` / `__scalar_type(x)` in place once the type of `x` is known.
+fn intrinsic_rewrite(s: *mut sema.Sema, e: u32, which: u32) {
+    unsafe {
+        let t: *mut ast.Tree = sema.sema_tree(s)
+        let arg: u32 = ast.child_at(t, ast.e_b(t, e))
+        let ty: u32 = sema.sema_ty(s, arg)
+        if which == INTRINSIC_SCALAR {
+            let tab: *mut types.Types = sema.sema_types(s)
+            let k: u32 = types.ty_kind(tab, ty)
+            let scalar: bool = types.is_int(tab, ty) || k == types.K_F64 || k == types.K_F32 || k == types.K_BOOL || types.is_ptr(tab, ty) || k == types.K_FN
+            let lit: u32 = node(s, ast.E_BOOL, if scalar { 1 } else { 0 }, 0, 0, e)
+            become_node(s, e, lit)
+        } else {
+            var hashed: u32 = hash_of(s, arg, ty)
+            if hashed == NONE {
+                var mm: [u8; 84] = "a 'Map' or 'Set' key needs eq and hash, '%t' has none: add #[derive(Eq, Hash)] to it"
+                sema.sema_say(s, ast.expr_pos(t, e), 1, (&mm[0]) as u64, 84, ty as u64)
+                hashed = node(s, ast.E_INT, 0, 0, 0, e)
+            }
+            become_node(s, e, hashed)
+        }
+        sema.sema_grow(s)
+    }
+}
