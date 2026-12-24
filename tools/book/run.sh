@@ -21,7 +21,7 @@ while IFS=$'\t' read -r mode source origin; do
     case $mode in
     run)
         if ! "$FIRNC" "$source" -o "$base.bin" > "$W/err" 2>&1; then report_fail "$origin" "does not compile"; continue; fi
-        "$base.bin" > "$base.out" 2> "$W/err"
+        "$base.bin" > "$base.out" 2> "$base.stderr"
         if [ -f "$base.expected" ] && ! diff -q "$base.expected" "$base.out" > /dev/null; then
             diff "$base.expected" "$base.out" > "$W/err"
             report_fail "$origin" "output differs"

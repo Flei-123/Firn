@@ -1233,8 +1233,10 @@ fn main() -> i32 {
         return 1
     }
     let card: *mut style.Style = sheet.decl_style(sheet.sheet_decl(&sh, 0))
-    if (*card).radius != 12 as u16 {
-        return 2
+    unsafe {
+        if (*card).radius != 12 as u16 {
+            return 2
+        }
     }
     fss_load.loader_free(&ld)
     return 0
@@ -1339,14 +1341,16 @@ fn main() {}
 ```firn
 struct Node { val: i32 }
 
-fn inc(p: *mut Node) { p.val += 1 }
+unsafe fn inc(p: *mut Node) { p.val += 1 }
 
 fn main() {
     var n = Node { val: 1 }
-    inc(&n)
+    unsafe { inc(&n) }
     var x: i32 = 5
-    let p = (&x) as *mut i32
-    unsafe { *p = 6 }
+    unsafe {
+        let p = (&x) as *mut i32
+        *p = 6
+    }
     println(f"{n.val} {x}")
 }
 ```

@@ -8,7 +8,7 @@ import std.fs
 fn main() -> i32 {
     let path: str = "/tmp/firn-book-sample.txt"
     let body: str = "line one\nline two\n"
-    let written = fs.write_file(path, body.p as u64, body.n) catch 0
+    let written = fs.write_text(path, body) catch 0
     if written != body.n {
         io.print_line("write failed")
         return 1

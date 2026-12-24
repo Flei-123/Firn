@@ -10,7 +10,7 @@ fn main() -> i32 {
     let text: str = "{\"name\": \"firn\", \"version\": 3, \"tags\": [\"fast\", \"safe\"]}"
     var doc: json.Json = json.json_new()
     defer json.json_free(&doc)
-    let parsed = json.json_parse(&doc, text.p as u64, text.n) catch false
+    let parsed = jsonstr.parse(&doc, text)
     if !parsed {
         io.print_line("invalid json")
         return 1
