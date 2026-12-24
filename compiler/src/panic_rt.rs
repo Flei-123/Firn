@@ -160,7 +160,7 @@ pub const HANDLER_SIG: &str = "fn(msg: *u8, len: u64, a: i64, b: i64, code: u64)
 const WORDS: [&str; 8] = [" (a=", " b=", " (index=", " len=", "  at ", " (", "  ... ", " frames omitted\n"];
 
 /// The fixed words at the start of the string pool. The last four belong to the
-/// stack printer (`lib/panicrt/`), which names them by these positions.
+/// stack printer (`panic_stack/README.md`), which names them by these positions.
 pub(crate) fn words(stack: bool) -> &'static [&'static str] {
     &WORDS[..if stack { 8 } else { 4 }]
 }
@@ -196,8 +196,8 @@ pub fn trampoline_asm(stack: bool) -> String {
     }
 }
 
-/// The unwinder, shared with firnc1 (`lib/panicrt/README.md`).
-const STACK_PRINTER: &str = include_str!("../../lib/panicrt/stack_x86.s");
+/// The unwinder, shared with firnc1 (`compiler/src/panic_stack/README.md`).
+const STACK_PRINTER: &str = include_str!("../../lib/firnc1/panicstack_x86.s");
 
 /// The trampoline is entered by a `call` when a stack is printed: these keep
 /// the return address (the site) and the frame pointer across the formatter.

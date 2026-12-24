@@ -1649,6 +1649,15 @@ brackets a line break has never ended anything and still does not. Proof:
   source does not change -- it is the canonical x86-64 Linux one on every
   target, exactly as `syscalls.rs` already reads it for aarch64.
 
+### 13.0 What a panic prints
+
+A panic (a failed overflow, division, cast, shift or bounds check, `unwrap` of an empty value, a failed parse or
+testkit assert) writes its message and then its call stack, innermost first, one `  at <function> (<file>:<line>)` per
+frame, inlined functions included, and exits with 101. Every level except `release-fast` does so on x86-64 Linux,
+AArch64 Linux and Windows. A kernel and a `#[panic_handler]` get the message only, as does a build with
+`FIRN_FUNCTION_SECTIONS=1`. Of more than 32 frames the first 24 and the last 8 are shown. The table this needs stands
+beside the code (`compiler/src/panic_stack/README.md`); no instruction is added outside the panic path.
+
 ### 13.1 The result location -- a guarantee, not an optimization
 
 With `let x: T = expression`, `return expression` and a field assignment the

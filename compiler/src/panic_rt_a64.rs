@@ -76,7 +76,7 @@ pub(crate) fn trampoline_asm(stack: bool) -> String {
     }
 }
 
-const STACK_PRINTER: &str = include_str!("../../lib/panicrt/stack_a64.s");
+const STACK_PRINTER: &str = include_str!("panic_stack/unwind_a64.s");
 
 /// The trampoline is entered by `bl` when a stack is printed: `x30` is the
 /// site, `x1` the link register of a frameless leaf (`panic_stack/`). Neither

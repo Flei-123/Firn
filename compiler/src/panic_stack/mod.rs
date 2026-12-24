@@ -2,7 +2,7 @@
 //! **The call stack of a panic** (SPEC 13). A last pass over the finished
 //! assembler text: it turns the branch of every failed check into a call (its
 //! return address names the site), labels every call a panic can run through
-//! and writes the table the unwinder in `lib/panicrt/` reads. The hot path does
+//! and writes the table the unwinder in `panic_stack/README.md` reads. The hot path does
 //! not change by one octet.
 
 mod sites;

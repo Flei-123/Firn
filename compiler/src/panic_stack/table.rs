@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The stack table in `.rodata`. The format is shared with firnc1 and is read
-//! by `lib/panicrt/stack_*.s`; `lib/panicrt/README.md` defines it.
+//! by `lib/firnc1/panicstack_x86.s and unwind_a64.s`; `compiler/src/panic_stack/README.md` defines it.
 
 use super::sites::Pos;
 use crate::fir::InlinedAt;
@@ -106,8 +106,9 @@ impl<'a> Table<'a> {
     fn header(&mut self, owner: &Owner, file: u64) {
         self.uleb(u64::from(owner.frame));
         self.uleb(file);
-        self.uleb(owner.name.len() as u64);
-        let _ = writeln!(self.records, "    .ascii \"{}\"", crate::fir::asm_escape(owner.name));
+        let name = display_name(owner.name);
+        self.uleb(name.len() as u64);
+        let _ = writeln!(self.records, "    .ascii \"{}\"", crate::fir::asm_escape(name));
     }
 
     fn uleb(&mut self, v: u64) {
@@ -129,7 +130,7 @@ impl<'a> Table<'a> {
         let call_file = if site.call.is_none() { 0 } else { site.call.file + 1 };
         let ctx = Context {
             line: site.call.line,
-            name: self.strings.id(&site.func),
+            name: self.strings.id(display_name(&site.func)),
             file: self.file_id(call_file),
             parent,
         };
@@ -148,6 +149,14 @@ impl<'a> Table<'a> {
         }
         s.push_str(".text\n");
         s
+    }
+}
+
+/// A specialization (`apply#0#quotient`) is named like the function it copies.
+fn display_name(name: &str) -> &str {
+    match name.find('#') {
+        Some(at) if at > 0 => &name[..at],
+        _ => name,
     }
 }
 

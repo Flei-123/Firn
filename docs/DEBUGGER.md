@@ -7,6 +7,11 @@ their types** work. **New in round 94:** the line information is right at
 the instruction (`fir::Inst.loc`) instead of in a side table that the
 optimizer invalidated. What is still open stands under „Limits", as before.
 
+## Without a debugger: the call stack of a panic
+
+A program prints the call stack of a panic itself (SPEC 13.0), in optimized builds too. That uses no DWARF and no
+`.eh_frame` but a small table of its own: `compiler/src/panic_stack/README.md`.
+
 ## How it is generated
 
 Two halves, and the split is deliberate:

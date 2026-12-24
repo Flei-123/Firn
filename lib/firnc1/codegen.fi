@@ -41,6 +41,7 @@ import core
 import ast
 import sema
 import staticinit
+import panicstack
 
 export { Cg, cg_new, cg_free, cg_run, cg_unsuitable, cg_text, cg_gc_set,
     cg_freestanding_set, cg_split_count, cg_split_fill,
@@ -121,6 +122,11 @@ struct Cg {
     cs_nr: u32
     cs_off: usize
     cs_len: usize
+    // The call stack of a panic (`panicstack.fi`), and the instruction being
+    // emitted, which gives a site its position and its function.
+    stk: panicstack.Stack
+    cur_fn: u32
+    cur_inst: u32
 }
 
 fn cg_new(f: u64, it: u64) -> Cg {
@@ -135,6 +141,7 @@ fn cg_new(f: u64, it: u64) -> Cg {
         pref: vec_new[u64](), poff: vec_new[u64](),
         symmemo: vec_new[u32](),
         fnrefs: vec_new[u32](), fnmap: vec_new[u32](), rng_p: 0, rng_e: 0, cs_nr: 0, cs_off: 0, cs_len: 0,
+        stk: panicstack.stack_new(), cur_fn: 0, cur_inst: 0,
     }
 }
 
@@ -1674,8 +1681,21 @@ fn emit_call(c: *mut Cg, f: *mut fir.Fir, i: u32, fnr: u32) {
     ins(c)
     var cl: [u8; 5] = "call "
     unsafe { w(c, (&cl[0]) as u64, 5) }
-    sym(c, fir.i_a_of(f, i))
+    let target: u32 = fir.i_a_of(f, i)
+    var traced: bool = false
+    unsafe { traced = panicstack.stack_is_trace(&(*c).stk, target) }
+    if traced {
+        var hook: [u8; 13] = ".Lpanic_trace"
+        unsafe { w(c, (&hook[0]) as u64, 13) }
+    } else {
+        sym(c, target)
+    }
     nl(c)
+    unsafe {
+        if traced || panicstack.stack_records(&(*c).stk, target) {
+            panic_site(c)
+        }
+    }
     if stack + fill > 0 {
         ins(c)
         var ad: [u8; 9] = "add rsp, "
@@ -1710,6 +1730,11 @@ fn emit_calli(c: *mut Cg, f: *mut fir.Fir, i: u32, fnr: u32) {
     load_slot(c, R_AX, slot_of(c, fir.i_a_of(f, i)))
     var cl: [u8; 8] = "call rax"
     unsafe { raw(c, (&cl[0]) as u64, 8) }
+    unsafe {
+        if panicstack.stack_on(&(*c).stk) {
+            panic_site(c)
+        }
+    }
     if stack + fill > 0 {
         ins(c)
         var ad: [u8; 9] = "add rsp, "
@@ -2847,8 +2872,46 @@ fn panic_entry(c: *mut Cg, label: u64, labeln: usize, open: u64, openn: usize,
         lit_store(c, (&cls[0]) as u64, 2)
         var h5: [u8; 106] = "    mov rax, 1\n    mov rdi, 2\n    mov rsi, r12\n    mov rdx, r13\n    syscall\n    mov rax, 1\n    mov rdi, 2\n"
         t(c, (&h5[0]) as u64, 106)
-        var h6: [u8; 143] = "    lea rsi, [rsp]\n    mov rdx, rbx\n    sub rdx, rsp\n    syscall\n    pop r15\n    pop r14\n    mov rax, 231\n    mov rdi, 101\n    syscall\n    hlt\n"
-        t(c, (&h6[0]) as u64, 143)
+        panic_exit(c)
+    }
+}
+
+// Writes the line, then the call stack (when one is kept) and leaves with 101.
+// The return address of the site lies above the five pushes and the buffer.
+fn panic_exit(c: *mut Cg) {
+    unsafe {
+        var wr: [u8; 65] = "    lea rsi, [rsp]\n    mov rdx, rbx\n    sub rdx, rsp\n    syscall\n"
+        t(c, (&wr[0]) as u64, 65)
+        if panicstack.stack_on(&(*c).stk) {
+            var wk: [u8; 93] = "    mov rsi, qword ptr [rsp+200]\n    lea rdi, [rsp+208]\n    mov rdx, rbp\n    call .Lstk_walk\n"
+            t(c, (&wk[0]) as u64, 93)
+        }
+        var ex: [u8; 54] = "    mov rax, 231\n    mov rdi, 101\n    syscall\n    hlt\n"
+        t(c, (&ex[0]) as u64, 54)
+    }
+}
+
+// Into the trampoline: a `call` when a stack is printed (its return address
+// names the site), else the plain jump.
+fn panic_branch(c: *mut Cg, jump: u64, n: usize) {
+    unsafe {
+        if !panicstack.stack_on(&(*c).stk) {
+            raw(c, jump, n)
+            return
+        }
+        ins(c)
+        var cl: [u8; 5] = "call "
+        w(c, (&cl[0]) as u64, 5)
+        raw(c, jump +% 4, n - 4)
+        panic_site(c)
+    }
+}
+
+fn panic_site(c: *mut Cg) {
+    unsafe {
+        let f: *mut fir.Fir = ff(c)
+        panicstack.stack_site(&(*c).stk, &(*c).out, fir.i_pos_of(f, (*c).cur_inst),
+            fir.f_name_of(f, (*c).cur_fn))
     }
 }
 
@@ -3030,7 +3093,7 @@ fn trampoline_jump(c: *mut Cg, code: u64, msgid: u32, unsigned: bool) {
         }
         nl(c)
         var jp: [u8; 17] = "jmp .Lpanic_arith"
-        raw(c, (&jp[0]) as u64, 17)
+        panic_branch(c, (&jp[0]) as u64, 17)
     }
 }
 
@@ -3059,7 +3122,7 @@ fn trampoline_jump_index(c: *mut Cg, msgid: u32) {
         var m9: [u8; 9] = "mov r9, 1"
         raw(c, (&m9[0]) as u64, 9)
         var jp2: [u8; 17] = "jmp .Lpanic_index"
-        raw(c, (&jp2[0]) as u64, 17)
+        panic_branch(c, (&jp2[0]) as u64, 17)
     }
 }
 
@@ -3508,6 +3571,8 @@ fn emit_inst(c: *mut Cg, fnr: u32, i: u32) {
             (*c).unsuitable = true
             return
         }
+        (*c).cur_fn = fnr
+        (*c).cur_inst = i
         let rec: u64 = i as u64 *% 40
         let kind: u32 = col_kind(f, rec)
         let ty: u32 = col_ty(f, rec)
@@ -3795,6 +3860,9 @@ fn cg_run(c: *mut Cg) {
         // BEFORE the first instruction is written, because a checked site
         // refers to its message by the label the table gives it.
         scan_program(c)
+        // A kernel and a `#[panic_handler]` have no runtime to print with.
+        panicstack.stack_plan(&(*c).stk, f, it(c),
+            !(*c).free && (*c).checked && panic_handler_name(c) == NONE)
         rt.buf_reserve(&(*c).out, (*f).icount * 110 + 65536)
         var header: [u8; 29] = ".intel_syntax noprefix\n.text\n"
         t(c, (&header[0]) as u64, 29)
@@ -3828,6 +3896,10 @@ fn cg_run(c: *mut Cg) {
             stack_guard_tail(c)
         }
 
+        if panicstack.stack_on(&(*c).stk) {
+            var anchor: [u8; 14] = ".Lstk_anchor:\n"
+            t(c, (&anchor[0]) as u64, 14)
+        }
         var fi: u32 = 0
         while fi < fir.fn_count(f) as u32 {
             vec_push[u64](&(*c).fstart, rt.buf_len(&(*c).out) as u64)
@@ -3952,11 +4024,15 @@ fn cg_run(c: *mut Cg) {
         // trampoline (round 72, SPEC 13) -- only if the program really contains
         // a checked operation. `--opt-level=release-fast`, or a program that
         // never reaches a checked path, carries not one octet of it.
-        if has_panic(c) {
+        if has_panic(c) || panicstack.stack_on(&(*c).stk) {
             panic_rodata(c)
             (*c).tr_a = rt.buf_len(&(*c).out) as u64
             panic_trampoline(c)
             (*c).tr_b = rt.buf_len(&(*c).out) as u64
+        }
+        if panicstack.stack_on(&(*c).stk) {
+            panicstack.stack_runtime(&(*c).out)
+            panicstack.stack_table(&(*c).stk, &(*c).out, it(c), (*c).tr as *mut ast.Tree)
         }
         // HOOK statics: `.bss`/`.data`/`.rodata` of the global variables
         // (round 89, SPEC 14.1.statics) -- only when the program declares a
@@ -4010,6 +4086,10 @@ fn split_cut(c: *mut Cg, target: u64) -> u64 {
 // Returns 0 = do not split.
 fn cg_split_count(c: *mut Cg, want: u32) -> u32 {
     unsafe {
+        // The deltas of the stack table cannot cross object files.
+        if panicstack.stack_on(&(*c).stk) {
+            return 0
+        }
         var nf: u32 = want
         if nf > PART_MAX {
             nf = PART_MAX
