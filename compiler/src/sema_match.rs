@@ -919,11 +919,12 @@ fn check_reachable(ck: &mut Checker, mi: &MatchInfo) {
 }
 
 /// The type the patterns are matched against: `match r` with `r: &T` needs no
-/// `*`. Reports a type that cannot be taken apart.
+/// `*`. A raw pointer is not looked through, reading it stays visible as `*p`.
+/// Reports a type that cannot be taken apart.
 fn subject_type(ck: &mut Checker, ty: &Type, mi: &MatchInfo) -> Type {
-    let ty = match ty {
-        Type::Ptr { inner, .. } => (**inner).clone(),
-        other => other.clone(),
+    let (ty, raw) = match ty {
+        Type::Ptr { inner, .. } if ck.lends(&mi.subject) => ((**inner).clone(), false),
+        other => (other.clone(), matches!(other, Type::Ptr { .. })),
     };
     if ty == Type::UntypedInt {
         ck.dg.error_note(
@@ -934,7 +935,7 @@ fn subject_type(ck: &mut Checker, ty: &Type, mi: &MatchInfo) -> Type {
         return Type::Error;
     }
     let takes_apart = matches!(ty, Type::Error | Type::Bool | Type::Struct(_) | Type::Array(..)) || ty.is_concrete_int();
-    if !takes_apart && !mi.arms.iter().all(|a| a.pat.is_irrefutable()) {
+    if raw || (!takes_apart && !mi.arms.iter().all(|a| a.pat.is_irrefutable())) {
         let msg = format!("'match' works on enums, tuples, structs, text, integers and bool, not on {}", ck.tcx.name_of(&ty));
         ck.dg.error(mi.subject.span, msg);
         return Type::Error;

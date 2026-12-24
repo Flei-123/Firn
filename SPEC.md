@@ -636,7 +636,9 @@ hierarchy itself, `interface` for cross-cutting capabilities (`EventTarget`,
 ### 6.3 Enumerations and pattern matching (`L4`)
 
 `match` takes an enum, a tuple (section 12.9), a struct, an array, a `Vec`, text,
-an integer or a `bool`, or a reference to one of them (no `*` needed).
+an integer or a `bool`. A `&T` parameter and `&x` are looked through (no `*`
+needed); a raw pointer is not, write `*p`. A `match` whose arms all always fit
+(a name, `_`) accepts any other type.
 
 **One pattern language** serves `match`, `if let`, `while let`, `let .. else`
 and, for patterns that cannot fail, `let` and `for` heads:
