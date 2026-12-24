@@ -3,7 +3,7 @@
 #   1. pause histogram   (pause.fi, DOM workload, all pauses in classes)
 #   2. fragmentation     (frag.fi, changing object sizes under continuous load)
 #   3. pauses with a LARGE live set (pause_big.fi, round 40): only
-#      this run keeps enough alive for the heap to rise above INKR_AB (8 MiB)
+#      this run keeps enough alive for the heap to rise above the incremental threshold (8 MiB)
 #      -- only there does the incremental cycle run at all. Run 2
 #      measures the NON-incremental path.
 #
@@ -13,21 +13,23 @@
 # uses the release build stage.
 #
 # Environment:
-#   GCM_PAUSE_SEK   time budget of the pause run (default 20)
+#   GCM_PAUSE_SECS   time budget of the pause run (default 20)
 #   GCM_ROUNDS      rounds of the fragmentation test (default 600)
 #   GCM_BATCH       objects per round and class (default 200)
-#   GCM_GROSS_SEK   time budget of the large run (default 20)
+#   GCM_BIG_SECS   time budget of the large run (default 20)
 #   GCM_CHILDREN    live text nodes in the large run (default 120000, ~10 MiB)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 FIRNC=compiler/target/release/firnc
+# The tools import dom.dom / dom.meas; the copies in $WORK must find this tree.
+export FIRNLIB=$PWD/lib
 WORK=.gc-meas-work
 OUT=tools/gc_meas
-PAUSE_SECS=${GCM_PAUSE_SEK:-20}
+PAUSE_SECS=${GCM_PAUSE_SECS:-20}
 ROUNDS=${GCM_ROUNDS:-600}
 BATCH=${GCM_BATCH:-200}
-BIG_SECS=${GCM_GROSS_SEK:-20}
+BIG_SECS=${GCM_BIG_SECS:-20}
 CHILDREN=${GCM_CHILDREN:-120000}
 
 if [ ! -x "$FIRNC" ]; then
@@ -37,7 +39,6 @@ fi
 
 rm -rf "$WORK"
 mkdir -p "$WORK"
-cp lib/dom/dom.fi lib/dom/meas.fi "$WORK/"
 cp tools/gc_meas/pause.fi tools/gc_meas/frag.fi tools/gc_meas/frag2.fi "$WORK/"
 cp tools/gc_meas/pause_big.fi "$WORK/"
 
@@ -46,28 +47,28 @@ echo "== GC measurement (round 38) =="
 # ---------------------------------------------------------- 1. build stage probe
 echo
 echo "-- 1. short run in three build stages (comparison of the counters) --"
-STUFEN=("release-fast:" "no-opt:--no-opt" "dev-fast:--opt-level=dev-fast")
+LEVELS=("release-fast:" "no-opt:--no-opt" "dev-fast:--opt-level=dev-fast")
 errs=0
 for prog in pause frag; do
     expected=""
-    for st in "${STUFEN[@]}"; do
+    for st in "${LEVELS[@]}"; do
         name=${st%%:*}
         opt=${st#*:}
-        if ! "$FIRNC" "$WORK/$prog.fi" -o "$WORK/kurz_${prog}_$name" $opt 2>"$WORK/bau.err"; then
+        if ! "$FIRNC" "$WORK/$prog.fi" -o "$WORK/short_${prog}_$name" $opt 2>"$WORK/build.err"; then
             echo "   ERROR: build $prog/$name:"
-            head -5 "$WORK/bau.err"
+            head -5 "$WORK/build.err"
             errs=1
             continue
         fi
         if [ "$prog" = pause ]; then
             # Short run: 2 s
             sed "s|^const BUDGET_MS: i64 = .*$|const BUDGET_MS: i64 = 2000  // GCM_BUDGET_MS|" \
-                "$WORK/pause.fi" > "$WORK/kurz_pause.fi"
-            "$FIRNC" "$WORK/kurz_pause.fi" -o "$WORK/kurz_pause_$name" $opt 2>/dev/null
-            out=$("$WORK/kurz_pause_$name")
-            z=$(echo "$out" | grep '^# zyklen=' | cut -d= -f2)
-            l=$(echo "$out" | grep '^# sammellaeufe=' | cut -d= -f2)
-            m=$(echo "$out" | grep '^# uebersehen_mehrfach=' | cut -d= -f2)
+                "$WORK/pause.fi" > "$WORK/short_pause.fi"
+            "$FIRNC" "$WORK/short_pause.fi" -o "$WORK/short_pause_$name" $opt 2>/dev/null
+            out=$("$WORK/short_pause_$name")
+            z=$(echo "$out" | grep '^# cycles=' | cut -d= -f2)
+            l=$(echo "$out" | grep '^# collections=' | cut -d= -f2)
+            m=$(echo "$out" | grep '^# missed_repeatedly=' | cut -d= -f2)
             printf '   pause %-12s cycles=%s runs=%s multi=%s\n' "$name" "$z" "$l" "$m"
             if [ "$m" != "0" ]; then
                 echo "   ERROR: pause/$name missed collections ($m) -- the measurement is imprecise"
@@ -78,11 +79,11 @@ for prog in pause frag; do
         else
             sed -e "s|^const ROUNDS: u64 = .*$|const ROUNDS: u64 = 120  // GCM_ROUNDS|" \
                 -e "s|^const BATCH: u32 = .*$|const BATCH: u32 = 50   // GCM_BATCH|" \
-                "$WORK/frag.fi" > "$WORK/kurz_frag.fi"
-            "$FIRNC" "$WORK/kurz_frag.fi" -o "$WORK/kurz_frag_$name" $opt 2>/dev/null
-            out=$("$WORK/kurz_frag_$name")
-            l=$(echo "$out" | grep '^# lebende=' | cut -d= -f2)
-            printf '   frag  %-12s lebende=%s\n' "$name" "$l"
+                "$WORK/frag.fi" > "$WORK/short_frag.fi"
+            "$FIRNC" "$WORK/short_frag.fi" -o "$WORK/short_frag_$name" $opt 2>/dev/null
+            out=$("$WORK/short_frag_$name")
+            l=$(echo "$out" | grep '^# live=' | cut -d= -f2)
+            printf '   frag  %-12s live=%s\n' "$name" "$l"
             value="$l"
         fi
         if [ -z "$expected" ]; then
@@ -101,18 +102,18 @@ for prog in pause frag; do
     done
 done
 if [ $errs -ne 0 ]; then
-    echo "ABBRUCH: Baustufen liefern unterschiedliche Ergebnisse."
+    echo "ABORT: the build levels give different results."
     exit 1
 fi
 
 # ------------------------------------------------------------ 2. pause run
 echo
-echo "-- 2. Pausen-Histogramm (${PAUSE_SECS}s) --"
+echo "-- 2. pause histogram (${PAUSE_SECS}s) --"
 sed -e "s|^const BUDGET_MS: i64 = .*$|const BUDGET_MS: i64 = $((PAUSE_SECS * 1000))  // GCM_BUDGET_MS|" \
-    "$WORK/pause.fi" > "$WORK/pause_lauf.fi"
-"$FIRNC" "$WORK/pause_lauf.fi" -o "$WORK/pause_lauf" 2>"$WORK/bau2.err" || {
-    echo "ERROR: build of the pause run"; head -5 "$WORK/bau2.err"; exit 1; }
-"$WORK/pause_lauf" > "$OUT/pause.tsv"
+    "$WORK/pause.fi" > "$WORK/pause_run.fi"
+"$FIRNC" "$WORK/pause_run.fi" -o "$WORK/pause_run" 2>"$WORK/build2.err" || {
+    echo "ERROR: build of the pause run"; head -5 "$WORK/build2.err"; exit 1; }
+"$WORK/pause_run" > "$OUT/pause.tsv"
 grep '^#' "$OUT/pause.tsv"
 
 # ------------------------------------ 2b. pauses with a large live set
@@ -120,29 +121,29 @@ echo
 echo "-- 2b. pauses with a large live set (${BIG_SECS}s, $CHILDREN live nodes) --"
 sed -e "s|^const BUDGET_MS: i64 = .*$|const BUDGET_MS: i64 = $((BIG_SECS * 1000))  // GCM_BUDGET_MS|" \
     -e "s|^const CHILDREN: u32 = .*$|const CHILDREN: u32 = $CHILDREN    // GCM_CHILDREN|" \
-    "$WORK/pause_big.fi" > "$WORK/gross_lauf.fi"
-"$FIRNC" "$WORK/gross_lauf.fi" -o "$WORK/gross_lauf" 2>"$WORK/bau2b.err" || {
-    echo "ERROR: build of the large run"; head -5 "$WORK/bau2b.err"; exit 1; }
-"$WORK/gross_lauf" > "$OUT/pause_gross.tsv"
-grep '^#' "$OUT/pause_gross.tsv"
+    "$WORK/pause_big.fi" > "$WORK/big_run.fi"
+"$FIRNC" "$WORK/big_run.fi" -o "$WORK/big_run" 2>"$WORK/build2b.err" || {
+    echo "ERROR: build of the large run"; head -5 "$WORK/build2b.err"; exit 1; }
+"$WORK/big_run" > "$OUT/pause_big.tsv"
+grep '^#' "$OUT/pause_big.tsv"
 
 # ---------------------------------------------------- 3. fragmentation run
 echo
 echo "-- 3. fragmentation test ($ROUNDS rounds x $BATCH objects) --"
 sed -e "s|^const ROUNDS: u64 = .*$|const ROUNDS: u64 = $ROUNDS  // GCM_ROUNDS|" \
     -e "s|^const BATCH: u32 = .*$|const BATCH: u32 = $BATCH   // GCM_BATCH|" \
-    "$WORK/frag.fi" > "$WORK/frag_lauf.fi"
-"$FIRNC" "$WORK/frag_lauf.fi" -o "$WORK/frag_lauf" 2>"$WORK/bau3.err" || {
-    echo "ERROR: build of the fragmentation test"; head -5 "$WORK/bau3.err"; exit 1; }
-"$WORK/frag_lauf" > "$OUT/frag.tsv"
+    "$WORK/frag.fi" > "$WORK/frag_run.fi"
+"$FIRNC" "$WORK/frag_run.fi" -o "$WORK/frag_run" 2>"$WORK/build3.err" || {
+    echo "ERROR: build of the fragmentation test"; head -5 "$WORK/build3.err"; exit 1; }
+"$WORK/frag_run" > "$OUT/frag.tsv"
 grep '^#' "$OUT/frag.tsv"
 
 # ------------------------------------------------ 3b. phase fragmentation
 echo
-echo "-- 3b. Phasen-Fragmentierung (gross -> klein) --"
-"$FIRNC" "$WORK/frag2.fi" -o "$WORK/frag2_lauf" 2>"$WORK/bau4.err" || {
-    echo "ERROR: build of the phase test"; head -5 "$WORK/bau4.err"; exit 1; }
-"$WORK/frag2_lauf" > "$OUT/frag2.tsv"
+echo "-- 3b. phase fragmentation (big -> small) --"
+"$FIRNC" "$WORK/frag2.fi" -o "$WORK/frag2_run" 2>"$WORK/build4.err" || {
+    echo "ERROR: build of the phase test"; head -5 "$WORK/build4.err"; exit 1; }
+"$WORK/frag2_run" > "$OUT/frag2.tsv"
 grep '^#' "$OUT/frag2.tsv"
 python3 - "$OUT/frag2.tsv" <<'PYEOF2'
 import sys
@@ -153,9 +154,9 @@ for z in open(sys.argv[1]):
         a_max = int(z.split('=')[1])
     if z.startswith('# rss_phase_b_max_kib='):
         b_max = int(z.split('=')[1])
-    if z.startswith('# rss_ende_kib='):
+    if z.startswith('# rss_end_kib='):
         end_val = int(z.split('=')[1])
-print(f'   Phase A max {a_max} KiB, Phase B max {b_max} KiB, Ende {end_val} KiB')
+print(f'   Phase A max {a_max} KiB, Phase B max {b_max} KiB, end {end_val} KiB')
 if end_val is not None and a_max and end_val > a_max * 0.5:
     print('   NOTE: the RSS at the end is above 50 % of the phase A maximum -- check the return')
 PYEOF2
@@ -163,7 +164,7 @@ PYEOF2
 # ------------------------------------------------------------ 4. evaluation
 echo
 echo "-- 4. evaluation --"
-python3 - "$OUT/pause.tsv" "$OUT/frag.tsv" "$OUT/pause_gross.tsv" <<'PYEOF'
+python3 - "$OUT/pause.tsv" "$OUT/frag.tsv" "$OUT/pause_big.tsv" <<'PYEOF'
 import sys
 
 def read_tsv(path):
@@ -189,7 +190,7 @@ def read_tsv(path):
 
 pk, pz = read_tsv(sys.argv[1])
 print('   pauses:')
-print(f'     cycles {pk.get("zyklen","?")}, collections {pk.get("sammellaeufe","?")}, '
+print(f'     cycles {pk.get("cycles","?")}, collections {pk.get("collections","?")}, '
       f'RSS {pk.get("rss_kib","?")} KiB')
 pmax = int(pk.get('pause_max_ns', 0))
 ptot = int(pk.get('pause_total_ns', 0))
@@ -210,8 +211,8 @@ else:
 gk, gz = read_tsv(sys.argv[3]) if len(sys.argv) > 3 else ({}, [])
 if gk:
     print('   pauses with a large live set:')
-    print(f'     live nodes {gk.get("lebende_knoten","?")}, heap {int(gk.get("heap_bytes",0))/1048576:.1f} MiB, '
-          f'collections {gk.get("sammellaeufe","?")}')
+    print(f'     live nodes {gk.get("live_nodes","?")}, heap {int(gk.get("heap_bytes",0))/1048576:.1f} MiB, '
+          f'collections {gk.get("collections","?")}')
     gmax = int(gk.get('pause_max_ns', 0))
     print(f'     longest pause {gmax} ns ({gmax/1e6:.2f} ms), sum {int(gk.get("pause_total_ns",0))/1e6:.1f} ms')
     ghist = gz[-9:]
@@ -242,7 +243,7 @@ m1 = sorted(h1)[len(h1)//2]
 m2 = sorted(h2)[len(h2)//2]
 drift_percent = (m2 - m1) * 100.0 / m1 if m1 else 0.0
 print(f'     RSS start {fk.get("rss_start_kib","?")} KiB, maximum {fk.get("rss_max_kib","?")} KiB, '
-      f'end {fk.get("rss_ende_kib","?")} KiB')
+      f'end {fk.get("rss_end_kib","?")} KiB')
 print(f'     last third: median 1st half {m1} KiB, median 2nd half {m2} KiB, '
       f'drift {drift_percent:+.1f} %')
 grew = drift_percent > 5.0

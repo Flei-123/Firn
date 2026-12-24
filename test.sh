@@ -1354,6 +1354,7 @@ grep -E '^   (PASSED|FAILED|Counter-check|Overhead)|^     (duration|rounds|heap/
     "$WORK/gc_soak.log" | cut -c1-110 | sed 's/^/ /'
 GCCRC=0
 bash tools/gc_certus/run.sh > "$WORK/gc_certus.log" 2>&1 || GCCRC=$?
+bash tools/gc_meas/check.sh >> "$WORK/gc_certus.log" 2>&1 || GCCRC=$?
 grep -E '^   (gc_certus|FAIL|COMPILE-FAIL)' "$WORK/gc_certus.log" | cut -c1-110 | sed 's/^/ /'
 if [ "$UCDRC" -eq 0 ] && [ "$SOAKRC" -eq 0 ] && [ "$GCCRC" -eq 0 ]; then
     ok
