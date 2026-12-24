@@ -3,7 +3,8 @@ use crate::ast::{Block, Expr, ExprKind, Stmt};
 use crate::diag::Span;
 use crate::lexer::TokKind;
 use crate::parser::Parser;
-use crate::sema_match::{match_index_of, put_match, take_match, Arm, MatchInfo, MatchKind, Pattern};
+use crate::match_pattern::Pattern;
+use crate::sema_match::{match_index_of, put_match, take_match, Arm, MatchInfo, MatchKind, MatchOrigin};
 
 pub(crate) fn arm_block(p: &mut Parser, value: bool) -> Block {
     let mut body = if p.at(&TokKind::LBrace) {
@@ -54,8 +55,9 @@ fn block_value(p: &mut Parser, mut body: Block) -> Expr {
 pub(crate) fn block_call(p: &mut Parser, body: Block) -> Expr {
     let span = body.span;
     let subject = p.mk(span, ExprKind::Int(0));
-    let arm = Arm { pat: Pattern::Wild(span), body, span };
-    p.types_match_call(MatchInfo { subject, arms: vec![arm], span, kind: MatchKind::Block })
+    let arm = Arm { pat: Pattern::Wild(span), body, guard_len: 0, span };
+    let origin = MatchOrigin::Match;
+    p.types_match_call(MatchInfo { subject, arms: vec![arm], span, kind: MatchKind::Block, origin })
 }
 
 fn finish(p: &mut Parser, body: &mut Block) {

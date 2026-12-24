@@ -1049,8 +1049,8 @@ impl<'a, 'b> Renamer<'a, 'b> {
     /// qualified value; a bare `NAME` that is a `const` of THIS module (and
     /// not a local) becomes a qualified constant, so that the type check
     /// finds it under its mangled name.
-    fn rewrite_pattern(&mut self, p: &mut crate::sema_match::Pattern) {
-        use crate::sema_match::Pattern;
+    fn rewrite_pattern(&mut self, p: &mut crate::match_pattern::Pattern) {
+        use crate::match_pattern::Pattern;
         match p {
             Pattern::Const(name, span) => {
                 if let Some(n) = self.resolve(name, *span, true) {
@@ -1063,27 +1063,28 @@ impl<'a, 'b> Renamer<'a, 'b> {
                     *p = Pattern::Const(m, *span);
                 }
             }
-            Pattern::Variant { subs, .. } | Pattern::Or(subs, _) | Pattern::Tuple(subs, _) => {
-                for s in subs.iter_mut() {
-                    self.rewrite_pattern(s);
+            Pattern::Struct { name, span, .. } => {
+                if let Some(n) = self.resolve(name, *span, false) {
+                    // HOOK alias: a pattern may name a struct through an alias (alias.rs).
+                    *name = match self.expand_alias(&n, *span) {
+                        Some(TypeExpr::Named(target, _)) => target,
+                        _ => n,
+                    };
                 }
             }
             _ => {}
         }
+        for child in p.children_mut() {
+            self.rewrite_pattern(child);
+        }
     }
 
     /// Labels that a pattern binds are local to the body of the case.
-    fn declare_pattern(&mut self, p: &crate::sema_match::Pattern) {
-        match p {
-            crate::sema_match::Pattern::Bind(n, _) => self.declare(n),
-            crate::sema_match::Pattern::Variant { subs, .. }
-            | crate::sema_match::Pattern::Or(subs, _)
-            | crate::sema_match::Pattern::Tuple(subs, _) => {
-                for s in subs {
-                    self.declare_pattern(s);
-                }
-            }
-            _ => {}
+    fn declare_pattern(&mut self, p: &crate::match_pattern::Pattern) {
+        let mut names = Vec::new();
+        p.bindings(&mut names);
+        for (name, _) in names {
+            self.declare(name);
         }
     }
 
@@ -1335,6 +1336,7 @@ impl<'a, 'b> Renamer<'a, 'b> {
                 {
                     if let Some(mut info) = crate::sema_match::take_match(idx) {
                         self.expr(&mut info.subject);
+                        // the guard leads the arm body, so it is rewritten with it
                         for arm in info.arms.iter_mut() {
                             self.push_scope();
                             self.rewrite_pattern(&mut arm.pat);

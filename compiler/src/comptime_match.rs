@@ -5,7 +5,8 @@
 use super::{Env, Error, Execution, Flow, Shape, Slot, Value};
 use crate::ast::{Block, Stmt};
 use crate::fx::HashMap;
-use crate::sema_match::{match_index_of, match_info, MatchInfo, MatchKind, Pattern};
+use crate::match_pattern::{Pattern, PLAIN};
+use crate::sema_match::{match_index_of, match_info, Arm, MatchInfo, MatchKind};
 
 /// The `match` a call named `name` stands for.
 pub(super) fn match_of(name: &str) -> Option<MatchInfo> {
@@ -22,11 +23,20 @@ impl<'a> Execution<'a> {
                 continue;
             }
             let mut scope: HashMap<String, Slot> = HashMap::default();
-            if let Pattern::Bind(name, _) = &arm.pat {
-                scope.insert(name.clone(), Slot { value: Value::Int(subject), shape: Shape::Any });
+            let mut names = Vec::new();
+            arm.pat.bindings(&mut names);
+            for (name, _) in names {
+                scope.insert(name.to_string(), Slot { value: Value::Int(subject), shape: Shape::Any });
             }
             env.push(scope);
-            let result = self.arm(info.kind, &arm.body, env, depth);
+            let result = match self.guard_holds(arm, env, depth) {
+                Ok(true) => self.arm(info.kind, &arm.action(), env, depth),
+                Ok(false) => {
+                    env.pop();
+                    continue;
+                }
+                Err(e) => Err(e),
+            };
             env.pop();
             return result;
         }
@@ -39,6 +49,14 @@ impl<'a> Execution<'a> {
             (Flow::Next, value) => Ok(value),
             _ => Err((info.span, "comptime: a 'match' value cannot leave with 'return', 'break' or 'continue'".to_string())),
         }
+    }
+
+    fn guard_holds(&mut self, arm: &Arm, env: &mut Env, depth: u32) -> Result<bool, Error> {
+        let Some((prepare, cond)) = arm.guard() else { return Ok(true) };
+        for s in prepare {
+            self.stmt(s, env, depth)?;
+        }
+        Ok(self.expr(cond, env, depth)? != 0)
     }
 
     fn fits(&mut self, pat: &Pattern, v: i128) -> Result<bool, Error> {
@@ -60,11 +78,15 @@ impl<'a> Execution<'a> {
                 }
                 false
             }
-            Pattern::Variant { span, .. } => {
+            Pattern::At { sub, .. } => self.fits(sub, v)?,
+            Pattern::Variant { vname, span, .. } if vname != PLAIN => {
                 return Err((*span, "comptime: 'match' over an enum is not possible at compile time".to_string()))
             }
-            Pattern::Tuple(_, span) => {
+            Pattern::Variant { span, .. } | Pattern::Tuple(_, span) => {
                 return Err((*span, "comptime: 'match' over a tuple is not possible at compile time".to_string()))
+            }
+            Pattern::Struct { span, .. } | Pattern::Text(_, span) => {
+                return Err((*span, "comptime: this pattern is not possible at compile time".to_string()))
             }
         })
     }

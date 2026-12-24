@@ -48,6 +48,13 @@ fn fits(z: *mut construn.Run, e: u32, p: u32, v: i64) -> bool {
         let hi: i64 = pattern.pat_mu_hi(m, p)
         return v >= pattern.pat_mu_lo(m, p) && (v < hi || (pattern.pat_mu_a(m, p) == 1 && v == hi))
     }
+    if kind == pattern.MU_AT {
+        return fits(z, e, pattern.pat_mu_child(m, pattern.pat_mu_soff(m, p)), v)
+    }
+    if kind == pattern.MU_TEXT || kind == pattern.MU_STRUCT {
+        construn.fail_expr(z, e, "this pattern is not possible at compile time")
+        return false
+    }
     if kind == pattern.MU_OR {
         var k: u32 = 0
         while k < pattern.pat_mu_slen(m, p) {
@@ -66,12 +73,12 @@ fn fits(z: *mut construn.Run, e: u32, p: u32, v: i64) -> bool {
     return false
 }
 
-// All statements but the last, which is the value of the arm.
-fn value_arm(z: *mut construn.Run, e: u32, bi: u32, depth: i64, out: *mut u32) -> u32 {
+// All statements from `from` on but the last, which is the value of the arm.
+fn value_arm(z: *mut construn.Run, e: u32, bi: u32, from: u32, depth: i64, out: *mut u32) -> u32 {
     unsafe {
         let b: *mut ast.Tree = tree(z)
         let n: u32 = ast.b_len(b, bi)
-        var i: u32 = 0
+        var i: u32 = from
         while i + 1 < n {
             let flow: u32 = construn.stmt(z, ast.slist_at(b, ast.b_off(b, bi) + i), depth)
             if flow != construn.F_NEXT || (*z).err {
@@ -80,7 +87,7 @@ fn value_arm(z: *mut construn.Run, e: u32, bi: u32, depth: i64, out: *mut u32) -
             }
             i = i + 1
         }
-        if n > 0 {
+        if n > from {
             let last: u32 = ast.slist_at(b, ast.b_off(b, bi) + n - 1)
             if ast.s_kind(b, last) == ast.S_EXPR {
                 *out = construn.value(z, ast.s_a(b, last), depth)
@@ -92,26 +99,52 @@ fn value_arm(z: *mut construn.Run, e: u32, bi: u32, depth: i64, out: *mut u32) -
     }
 }
 
-fn run_arm(z: *mut construn.Run, e: u32, mi: u32, ai: u32, v: i64, depth: i64, out: *mut u32) -> u32 {
+// The names of an arm that stand for the whole value (`x`, `x @ ..`).
+fn declare_names(z: *mut construn.Run, p: u32, v: i64) {
     let m: *mut pattern.Pat = pats(z)
-    let p: u32 = pattern.pat_a_pat(m, ai)
-    let block: u32 = pattern.pat_a_block(m, ai)
-    construn.frame_on(z)
-    if pattern.pat_mu_kind(m, p) == pattern.MU_BIND
-    && construn.const_find(z, pattern.pat_mu_a(m, p)) < 0 {
-        unsafe { construn.declare(z, pattern.pat_mu_a(m, p), cvalue.pool_int(&(*z).pool, v), 0) }
+    let kind: u32 = pattern.pat_mu_kind(m, p)
+    if kind != pattern.MU_BIND && kind != pattern.MU_AT {
+        return
     }
-    var flow: u32 = construn.F_NEXT
-    if pattern.pat_m_kind(m, mi) == pattern.MK_STMT {
-        flow = construn.block(z, block, depth)
-    } else {
-        flow = value_arm(z, e, block, depth, out)
+    let name: u32 = pattern.pat_mu_a(m, p)
+    if construn.const_find(z, name) < 0 {
+        unsafe { construn.declare(z, name, cvalue.pool_int(&(*z).pool, v), 0) }
     }
-    construn.frame_off(z)
-    return flow
+    if kind == pattern.MU_AT {
+        declare_names(z, pattern.pat_mu_child(m, pattern.pat_mu_soff(m, p)), v)
+    }
 }
 
-// Runs the first arm that fits. `out` gets the value of a value `match`.
+// Runs the guard of an arm; true without one.
+fn guard_holds(z: *mut construn.Run, bi: u32, n: u32, depth: i64) -> bool {
+    if n == 0 {
+        return true
+    }
+    let b: *mut ast.Tree = tree(z)
+    let off: u32 = ast.b_off(b, bi)
+    var i: u32 = 0
+    while i + 1 < n {
+        let flow: u32 = construn.stmt(z, ast.slist_at(b, off + i), depth)
+        if flow != construn.F_NEXT {
+            return false
+        }
+        i = i + 1
+    }
+    return construn.expr(z, ast.s_a(b, ast.slist_at(b, off + n - 1)), depth) != 0
+}
+
+fn run_body(z: *mut construn.Run, e: u32, mi: u32, ai: u32, depth: i64, out: *mut u32) -> u32 {
+    let m: *mut pattern.Pat = pats(z)
+    let block: u32 = pattern.pat_a_block(m, ai)
+    let from: u32 = pattern.pat_a_guard(m, ai)
+    if pattern.pat_m_kind(m, mi) == pattern.MK_STMT {
+        return construn.block_from(z, block, from, depth)
+    }
+    return value_arm(z, e, block, from, depth, out)
+}
+
+// Runs the first arm that fits and whose guard holds. `out` gets the value of
+// a value `match`.
 fn match_run(z: *mut construn.Run, e: u32, depth: i64, out: *mut u32) -> u32 {
     unsafe {
         let m: *mut pattern.Pat = pats(z)
@@ -124,7 +157,15 @@ fn match_run(z: *mut construn.Run, e: u32, depth: i64, out: *mut u32) -> u32 {
         while i < pattern.pat_m_alen(m, mi) {
             let ai: u32 = pattern.pat_m_aoff(m, mi) + i
             if fits(z, e, pattern.pat_a_pat(m, ai), v) && !(*z).err {
-                return run_arm(z, e, mi, ai, v, depth, out)
+                construn.frame_on(z)
+                declare_names(z, pattern.pat_a_pat(m, ai), v)
+                let holds: bool = guard_holds(z, pattern.pat_a_block(m, ai), pattern.pat_a_guard(m, ai), depth)
+                if holds && !(*z).err {
+                    let flow: u32 = run_body(z, e, mi, ai, depth, out)
+                    construn.frame_off(z)
+                    return flow
+                }
+                construn.frame_off(z)
             }
             if (*z).err {
                 return construn.F_RET

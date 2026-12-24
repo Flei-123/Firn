@@ -697,6 +697,27 @@ impl<'a> Lower<'a> {
 
     /// Writes the value of `e` to the address `addr` (scalar: `store`,
     /// literal: field or element wise, other aggregate: `copymem`).
+    /// Writes the `str` view of constant text to `addr`; the octets live in
+    /// `.rodata` like those of a literal (statics.rs::intern_text).
+    pub(crate) fn write_str_octets(&mut self, addr: Val, ty: &Type, octets: &[u8], at: Span) -> Option<()> {
+        let sidx = match ty {
+            Type::Struct(i) => *i,
+            _ => return self.ice(at, "text constant without str type"),
+        };
+        let pa = self.field_addr(addr, sidx, crate::strtype::F_PTR, at)?;
+        let na = self.field_addr(addr, sidx, crate::strtype::F_LEN, at)?;
+        let p = if octets.is_empty() {
+            self.constant(FTy::Ptr, 0)
+        } else {
+            let name = crate::statics::intern_text(octets);
+            self.push(FTy::Ptr, Op::GlobalAddr { name })
+        };
+        self.store(FTy::Ptr, pa, p);
+        let len = self.constant(FTy::U64, octets.len() as i128);
+        self.store(FTy::U64, na, len);
+        Some(())
+    }
+
     pub(crate) fn write_into(&mut self, addr: Val, e: &Expr) -> Option<()> {
         if self.depth > MAX_DEPTH {
             return self.err(e.span, "expression nested too deeply");
@@ -794,23 +815,7 @@ impl<'a> Lower<'a> {
                     Some(b) => b.clone(),
                     None => return self.ice(e.span, "text constant without octets"),
                 };
-                let sidx = match t {
-                    Type::Struct(i) => i,
-                    _ => return self.ice(e.span, "text constant without str type"),
-                };
-                let pa = self.field_addr(addr, sidx, crate::strtype::F_PTR, e.span)?;
-                let na = self.field_addr(addr, sidx, crate::strtype::F_LEN, e.span)?;
-                // Round GAPS: in `.rodata` like a literal (statics.rs::intern_text).
-                let p = if octets.is_empty() {
-                    self.constant(FTy::Ptr, 0)
-                } else {
-                    let name = crate::statics::intern_text(&octets);
-                    self.push(FTy::Ptr, Op::GlobalAddr { name })
-                };
-                self.store(FTy::Ptr, pa, p);
-                let len = self.constant(FTy::U64, octets.len() as i128);
-                self.store(FTy::U64, na, len);
-                Some(())
+                self.write_str_octets(addr, &t, &octets, e.span)
             }
             // HOOK str: `a + b` on `str` — the result comes from the
             // collector (strtype.rs, round 70).
@@ -2197,7 +2202,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn lower_stmt(&mut self, s: &Stmt) -> Option<()> {
+    pub(crate) fn lower_stmt(&mut self, s: &Stmt) -> Option<()> {
         self.begin_stmt(s);
         match s {
             Stmt::Error(_) => Some(()),

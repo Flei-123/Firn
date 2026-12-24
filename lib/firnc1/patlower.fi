@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/patlower.fi -- the lowering of one `match`: a switch on the
+// variant number or the integer value, the remaining checks of each arm
+// behind the jump. Twin of compiler/src/lower_match.rs.
+
+import vec
+import ast
+import types
+import fir
+import sema
+import pattern
+import patplan
+import pattests
+import lower
+
+export { match_lower }
+
+const NONE: u32 = 4294967295
+
+// The constructor set the subject is switched on: its enum, or the option view
+// an arm uses (NONE: no constructors).
+fn subject_enum(l: *mut lower.Lower, mi: u32, ty: u32) -> u32 {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let t: *mut types.Types = lower.tf(l)
+    if types.ty_kind(t, ty) != types.K_STRUCT {
+        return NONE
+    }
+    let ei: u32 = pattern.pat_enum_at_struct(m, types.ty_a(t, ty))
+    if ei != NONE {
+        return ei
+    }
+    let aoff: u32 = pattern.pat_m_aoff(m, mi)
+    var alts: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&alts)
+    var ai: u32 = 0
+    while ai < pattern.pat_m_alen(m, mi) {
+        pattern.pat_alternatives(m, pattern.pat_a_pat(m, aoff + ai), &alts)
+        ai = ai + 1
+    }
+    var i: usize = 0
+    while i < vec_len[u32](&alts) {
+        var p: u32 = vec_at[u32](&alts, i)
+        while pattern.pat_mu_kind(m, p) == pattern.MU_AT {
+            p = pattern.pat_mu_child(m, pattern.pat_mu_soff(m, p))
+        }
+        if pattern.pat_mu_kind(m, p) == pattern.MU_VARIANT {
+            return pattern.pat_mu_ei(m, p)
+        }
+        i = i + 1
+    }
+    return NONE
+}
+
+// A scalar is its own key; the address is a slot for possible bindings.
+fn scalar_subject(l: *mut lower.Lower, subj: u32, sc: *mut pattests.Scrutinee, reference: u32) {
+    if reference != NONE {
+        sc.kft = lower.fty(l, sc.ty)
+        sc.addr = reference
+        sc.key = lower.load(l, sc.kft, reference)
+        return
+    }
+    sc.kft = lower.e_fty(l, subj)
+    let v: u32 = lower.value(l, subj)
+    sc.addr = lower.alloca(l, lower.q_size(l, sc.ty), lower.q_align(l, sc.ty))
+    lower.store(l, sc.kft, sc.addr, v)
+    sc.key = v
+}
+
+// An enum lives in memory, the key is its loaded tag; other aggregates have no
+// key at all.
+fn aggregate_subject(l: *mut lower.Lower, subj: u32, sc: *mut pattests.Scrutinee, reference: u32, ei: u32) {
+    if reference != NONE {
+        sc.addr = reference
+    } else if ei != NONE {
+        sc.addr = lower.address(l, subj)
+    } else {
+        sc.addr = lower.receiver_address(l, subj)
+    }
+    if ei == NONE {
+        sc.kft = fir.T_U32
+        sc.key = lower.constant(l, fir.T_U32, 0)
+        return
+    }
+    let m: *mut pattern.Pat = lower.mul(l)
+    sc.kft = pattests.tag_fty(m, ei)
+    sc.key = lower.load(l, sc.kft, lower.ptradd_const(l, sc.addr, pattern.pat_e_tagoff(m, ei)))
+}
+
+// Evaluates the subject once. A reference subject (`r: &T`) is matched where
+// it points to.
+fn scrutinee(l: *mut lower.Lower, mi: u32) -> pattests.Scrutinee {
+    let subj: u32 = pattern.pat_m_subj(lower.mul(l), mi)
+    let t: *mut types.Types = lower.tf(l)
+    var sc: pattests.Scrutinee = pattests.Scrutinee { addr: 0, ty: sema.sema_ty(lower.sm(l), subj), key: 0, kft: 0 }
+    var reference: u32 = NONE
+    if types.ty_kind(t, sc.ty) == types.K_PTR {
+        sc.ty = types.ty_a(t, sc.ty)
+        reference = lower.value(l, subj)
+    }
+    if types.ty_kind(t, sc.ty) == types.K_STRUCT {
+        aggregate_subject(l, subj, &sc, reference, subject_enum(l, mi, sc.ty))
+    } else {
+        scalar_subject(l, subj, &sc, reference)
+    }
+    return sc
+}
+
+struct Match {
+    mi: u32,
+    target: u32,
+    join: u32,
+    sc: pattests.Scrutinee,
+    bodies: Vec[u32],
+    plans: patplan.Plans,
+}
+
+fn bind_arm(l: *mut lower.Lower, mt: *mut Match, ai: u32) {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let pat: u32 = pattern.pat_a_pat(m, pattern.pat_m_aoff(m, mt.mi) + ai)
+    pattests.bind(l, mt.sc.addr, pat, mt.sc.ty)
+}
+
+// Ends the tests of an arm: into the body, with a guard only when it holds.
+fn guard(l: *mut lower.Lower, mt: *mut Match, ai: u32, fail: u32) {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let at: u32 = pattern.pat_m_aoff(m, mt.mi) + ai
+    let n: u32 = pattern.pat_a_guard(m, at)
+    let body: u32 = vec_at[u32](&mt.bodies, ai as usize)
+    if n == 0 {
+        lower.term(l, fir.TERM_BR, body, 0, 0)
+        return
+    }
+    let b: *mut ast.Tree = lower.tree(l)
+    let off: u32 = ast.b_off(b, pattern.pat_a_block(m, at))
+    lower.range_on(l)
+    bind_arm(l, mt, ai)
+    var k: u32 = 0
+    while k + 1 < n {
+        lower.stmt(l, ast.slist_at(b, off + k))
+        k = k + 1
+    }
+    let last: u32 = ast.slist_at(b, off + n - 1)
+    lower.apply_moves(l, last)
+    let cond: u32 = lower.value(l, ast.s_a(b, last))
+    lower.range_off(l)
+    lower.term(l, fir.TERM_BRCOND, cond, body, fail)
+}
+
+// The test chain for a key: tries the candidates in source order; the last
+// resort is `fallthrough`.
+fn chain(l: *mut lower.Lower, mt: *mut Match, cands: *mut Vec[u32], fallthrough: u32) -> u32 {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let entry: u32 = lower.new_block(l)
+    lower.set_block(l, entry)
+    var ci: usize = 0
+    while ci < vec_len[u32](cands) {
+        let ai: u32 = vec_at[u32](cands, ci)
+        if vec_at[u32](&mt.plans.test, ai as usize) == 0 {
+            lower.term(l, fir.TERM_BR, vec_at[u32](&mt.bodies, ai as usize), 0, 0)
+            return entry
+        }
+        let fail: u32 = lower.new_block(l)
+        pattests.test_arm(l, &mt.sc, pattern.pat_a_pat(m, pattern.pat_m_aoff(m, mt.mi) + ai), fail)
+        guard(l, mt, ai, fail)
+        lower.set_block(l, fail)
+        ci = ci + 1
+    }
+    lower.term(l, fir.TERM_BR, fallthrough, 0, 0)
+    return entry
+}
+
+// The catch all chain FIRST (its block numbers come before the key chains),
+// then the candidate chain per key, then the switch in the start block.
+fn dispatch(l: *mut lower.Lower, mt: *mut Match, start: u32) {
+    var keys: Vec[i64] = vec_new[i64]()
+    defer vec_free[i64](&keys)
+    patplan.sorted_keys(&mt.plans, &keys)
+    var cands: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&cands)
+    patplan.candidates(&mt.plans, false, 0, &cands)
+    let catch_bb: u32 = chain(l, mt, &cands, mt.join)
+    let sw_off: u32 = lower.switch_start(l)
+    var ki: usize = 0
+    while ki < vec_len[i64](&keys) {
+        let key: i64 = vec_at[i64](&keys, ki)
+        vec_clear[u32](&cands)
+        patplan.candidates(&mt.plans, true, key, &cands)
+        let bb: u32 = chain(l, mt, &cands, catch_bb)
+        lower.switch_case(l, key, bb)
+        ki = ki + 1
+    }
+    lower.switch_end(l, start, mt.sc.key, mt.sc.kft, catch_bb, sw_off, vec_len[i64](&keys) as u32)
+}
+
+fn plan_arms(l: *mut lower.Lower, mt: *mut Match) {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let aoff: u32 = pattern.pat_m_aoff(m, mt.mi)
+    var ai: u32 = 0
+    while ai < pattern.pat_m_alen(m, mt.mi) {
+        patplan.plan_arm(m, pattern.pat_a_pat(m, aoff + ai), &mt.plans)
+        if pattern.pat_a_guard(m, aoff + ai) != 0 {
+            vec_set[u32](&mt.plans.test, ai as usize, 1)
+        }
+        vec_push[u32](&mt.bodies, lower.new_block(l))
+        ai = ai + 1
+    }
+}
+
+fn bodies(l: *mut lower.Lower, mt: *mut Match) {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let aoff: u32 = pattern.pat_m_aoff(m, mt.mi)
+    var ai: u32 = 0
+    while ai < pattern.pat_m_alen(m, mt.mi) {
+        lower.set_block(l, vec_at[u32](&mt.bodies, ai as usize))
+        lower.range_on(l)
+        bind_arm(l, mt, ai)
+        lower.arm_block(l, pattern.pat_a_block(m, aoff + ai), pattern.pat_a_guard(m, aoff + ai), mt.target)
+        lower.range_off(l)
+        if !lower.terminated(l) {
+            lower.term(l, fir.TERM_BR, mt.join, 0, 0)
+        }
+        ai = ai + 1
+    }
+    lower.set_block(l, mt.join)
+}
+
+// Lower the `match` with the number `mi`; a value `match` writes to `target`.
+fn match_lower(l: *mut lower.Lower, mi: u32, target: u32) {
+    let m: *mut pattern.Pat = lower.mul(l)
+    if mi as usize >= pattern.pat_match_count(m) {
+        lower.fail_lowering(l)
+        return
+    }
+    if pattern.pat_m_kind(m, mi) == pattern.MK_BLOCK {
+        lower.arm_block(l, pattern.pat_a_block(m, pattern.pat_m_aoff(m, mi)), 0, target)
+        return
+    }
+    let sc: pattests.Scrutinee = scrutinee(l, mi)
+    let start: u32 = lower.current_block(l)
+    var mt: Match = Match { mi: mi, target: target, join: 0, sc: sc, bodies: vec_new[u32](),
+        plans: patplan.plans_new() }
+    defer vec_free[u32](&mt.bodies)
+    defer patplan.plans_free(&mt.plans)
+    plan_arms(l, &mt)
+    mt.join = lower.new_block(l)
+    dispatch(l, &mt, start)
+    bodies(l, &mt)
+}

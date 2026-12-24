@@ -6,7 +6,8 @@ Stage 0 Firn compiler (`firnc`), implemented in Rust with zero external crates.
 - `main.rs`: CLI driver (`parse_args`, module resolution, build cache, native/WASM emission).
 - Frontend: `lexer.rs`, `parser.rs`, `modules.rs`, `module_names.rs`, `sema.rs`, `lower.rs`.
 - Sugar: `struct_lit.rs` (literal shorthand, `..base`), `foreach.rs` (`for x in ..`), `coalesce.rs` + `optresolve.rs` (`??`, `?.`, `??=`: parsed as markers, rewritten once types are known; firnc1 twin `lib/firnc1/optsugar.fi`). Gates: `tests/700*.fi`, `tests/neg/`.
-  - Tuples (r364): `tuple_sugar.rs` (assignment and parameter patterns, parser only), `match_tuple.rs` (tuple arms of `match`), `value_eq.rs` (`==`, also behind `x in array` in `membership.rs`). Gates: `tests/7404*.fi`, `tests/7406*.fi`, `tools/tuples/run.sh`.
+  - Patterns: one representation for `match` and the forms built on it: `match_parse.rs` -> `match_pattern.rs` -> `match_check.rs` (types each pattern, tuples and structs become constructors) -> `match_cover.rs` (the only exhaustiveness check) -> `lower_match.rs`; `match_shape.rs` says which constructors a type has. Gate: `tools/langprobe` area `patterns`.
+  - Tuples (r364): `tuple_sugar.rs` (assignment and parameter patterns, parser only), `value_eq.rs` (`==`, also behind `x in array` in `membership.rs`). Gates: `tests/7404*.fi`, `tests/7406*.fi`, `tools/tuples/run.sh`.
 - Optimizer: `opt.rs` and focused pass modules (`mem2reg`, `inlining`, `blockorder/`, `superopt/`, `own/`).
   - Proofs for `bce`: `rangecheck.rs` with `constbound.rs`, `cmpfacts.rs`, `bitrange.rs`, `monotone.rs`; loop and function versions:
     `loopver.rs`, `signver.rs` on top of `region.rs`.
