@@ -237,7 +237,16 @@ pub(super) fn emit_bin_mem(
                     e.line(&format!("shl {}, {}", rn(dst_reg, bits), sh));
                 }
                 None => {
-                    e.line(&format!("imul {}, {}, {}", rn(dst_reg, bits), ra.opnd_w(a, bits), k))
+                    // The source of `imul r, r/m, imm` may not be an immediate, and a
+                    // constant `a` gets here whenever no pass folded `c1 * c2` (--no-opt):
+                    // Linux `as` reads it as the address [c1], mingw `as` rejects it.
+                    let src = if ra.a.imm(a).is_some() {
+                        ra.load_full(e, dst_reg, a);
+                        rn(dst_reg, bits)
+                    } else {
+                        ra.opnd_w(a, bits)
+                    };
+                    e.line(&format!("imul {}, {}, {}", rn(dst_reg, bits), src, k))
                 }
             }
             if dst_reg == "rax" {
