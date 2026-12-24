@@ -403,7 +403,7 @@ impl Guard<'_> {
             Stmt::Defer(inner, _, _) => self.stmt(inner),
             Stmt::Expr(e) => self.expr(e),
             Stmt::Block(b) => self.block(b),
-            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+            Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
         }
     }
 

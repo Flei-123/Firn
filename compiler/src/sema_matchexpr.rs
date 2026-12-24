@@ -83,7 +83,7 @@ fn check_value_block(ck: &mut Checker, body: &Block, hint: Option<&Type>) -> Opt
             }
             Some((t, e.span))
         }
-        Stmt::Return { .. } | Stmt::Break(_) | Stmt::Continue(_) => {
+        Stmt::Return { .. } | Stmt::Break(..) | Stmt::Continue(..) => {
             ck.check_stmt(last);
             None
         }
@@ -113,7 +113,7 @@ pub(crate) fn diverges(e: &Expr) -> bool {
             .arms
             .first()
             .and_then(|arm| arm.body.stmts.last())
-            .is_some_and(|s| matches!(s, Stmt::Return { .. } | Stmt::Break(_) | Stmt::Continue(_))),
+            .is_some_and(|s| matches!(s, Stmt::Return { .. } | Stmt::Break(..) | Stmt::Continue(..))),
         _ => false,
     }
 }

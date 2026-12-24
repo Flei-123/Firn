@@ -253,7 +253,7 @@ impl Flow<'_> {
                 }
                 return true;
             }
-            Stmt::Break(_) | Stmt::Continue(_) => {
+            Stmt::Break(..) | Stmt::Continue(..) => {
                 self.exits.merge(st.clone());
                 return true;
             }

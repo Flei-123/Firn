@@ -206,7 +206,7 @@ impl<'a> NoGcChecker<'a> {
             }
             Stmt::Expr(e) => self.check_expr(e),
             Stmt::Block(b) => self.check_block(b),
-            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+            Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
         }
     }
 

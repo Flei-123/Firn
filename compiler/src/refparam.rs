@@ -219,7 +219,7 @@ fn stmt(cx: &mut Ctx, s: &mut Stmt) {
         Stmt::Defer(inner, _, _) => stmt(cx, inner),
         Stmt::Expr(e) => expr(cx, e),
         Stmt::Block(b) => block(cx, b),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 
@@ -430,7 +430,7 @@ fn ex_stmt(s: &Stmt, dg: &mut Diags) {
         Stmt::Defer(inner, _, _) => ex_stmt(inner, dg),
         Stmt::Expr(e) => ex_expr(e, dg),
         Stmt::Block(b) => ex_block(b, dg),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 
@@ -522,7 +522,7 @@ fn visit_stmt(s: &Stmt, own: &mut Vec<String>, f: &mut dyn FnMut(&Expr, &[String
         Stmt::Defer(inner, _, _) => visit_stmt(inner, own, f),
         Stmt::Expr(e) => visit_expr(e, own, f),
         Stmt::Block(b) => visit_block(b, own, f),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 

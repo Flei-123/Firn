@@ -363,7 +363,7 @@ impl<'a> Walk<'a> {
                 }
                 true
             }
-            Stmt::Break(_) | Stmt::Continue(_) => true,
+            Stmt::Break(..) | Stmt::Continue(..) => true,
             Stmt::Defer(inner, _, _) => {
                 self.in_defer += 1;
                 self.stmt(inner);

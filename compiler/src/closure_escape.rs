@@ -265,7 +265,7 @@ impl<'a> Walk<'a> {
             Stmt::Defer(inner, _, _) => self.stmt(inner),
             Stmt::Expr(e) => self.expr(e),
             Stmt::Block(b) => self.block(b),
-            Stmt::Return { value: None, .. } | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+            Stmt::Return { value: None, .. } | Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
         }
     }
 

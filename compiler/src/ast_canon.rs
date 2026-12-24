@@ -174,8 +174,8 @@ fn st(s: &Stmt) -> String {
                 blk(body)
             )
         }
-        Stmt::Break(_) => "(break)".to_string(),
-        Stmt::Continue(_) => "(continue)".to_string(),
+        Stmt::Break(..) => "(break)".to_string(),
+        Stmt::Continue(..) => "(continue)".to_string(),
         Stmt::Defer(inner, is_err, _) => format!(
             "({} {})",
             if *is_err { "errdefer" } else { "defer" },

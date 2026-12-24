@@ -20,6 +20,8 @@ check) -> `patlower.fi` with `patplan.fi` and `pattests.fi`. `patstmt.fi` turns 
 `while let`, `let .. else`, `let` and `for` heads into a `match`. Twins of
 `compiler/src/match_*.rs` and `pattern_stmt.rs`; gate: `tools/langprobe` area `patterns`.
 
+Loop labels: `looplabel.fi` (twin of `loop_label.rs`).
+
 Gates: `tools/diff_c0c1.sh` (includes `tools/firnc1_debt.sh`, the ratchet of
 skipped tests), `tools/fixpoint.sh`, and the `tools/*_compare.sh` scripts that
 compare each stage with firnc0.

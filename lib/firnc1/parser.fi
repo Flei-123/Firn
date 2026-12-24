@@ -33,6 +33,7 @@ import mono
 import pattern
 import patparse
 import patstmt
+import looplabel
 import valueblock
 import err
 import gc
@@ -44,6 +45,9 @@ import typealias
 import parse_checked
 
 export {
+    // what looplabel.fi builds on
+    stmt, actual, next_bump, tok_nr, at_pos, tok_span, line_start, label_push, label_pop, label_levels,
+    in_async, push_name,
     // what patstmt.fi builds on
     pos_default,
     PatternHead, hidden_name, kind_ahead, no_q_step, loop_step, block_new_of, pattern_pending_set, expect_in,
@@ -268,6 +272,9 @@ struct Parser {
     qpre: Vec[u32],
     no_q: u32,
     loop_depth: u32,
+    label_names: Vec[u32],
+    label_depths: Vec[u32],
+    in_async: bool,
     stmt_depth: u32,
     arm_depth: u32,
     // r704: 1 inside `impl T {..}` (methods take defaults), 0 in `impl I for T`.
@@ -433,7 +440,8 @@ fn par_new(lx: u64) -> Parser {
             rp_name: vec_new[u32](), rp_flag: vec_new[u32](), rp_mark: vec_new[u32](), rp_keep: false,
             defaults_ok: 0,
             cur_ret: 0,
-            qpend: vec_new[u32](), qpre: vec_new[u32](), no_q: 0, loop_depth: 0, stmt_depth: 0, arm_depth: 0,
+            qpend: vec_new[u32](), qpre: vec_new[u32](), no_q: 0, loop_depth: 0, label_names: vec_new[u32](),
+            label_depths: vec_new[u32](), in_async: false, stmt_depth: 0, arm_depth: 0,
             meth_defaults: 0,
             pre_stmt: ast.NOTHING,
             pre_stmt2: ast.NOTHING,
@@ -631,6 +639,8 @@ fn par_free(p: *mut Parser) {
         vec_free[u32](&(*p).rp_mark)
         vec_free[u32](&(*p).after)
         vec_free[u32](&(*p).asyncs)
+        vec_free[u32](&(*p).label_names)
+        vec_free[u32](&(*p).label_depths)
         vec_free[u32](&(*p).libs_pending)
         vec_free[u32](&(*p).aliases)
         vec_free[u32](&(*p).pre_list)
@@ -1169,7 +1179,9 @@ fn async_fn_decl(p: *mut Parser) {
     unsafe {
         next_bump(p) // async
         let before: usize = ast.fn_count(par_tree(p))
+        (*p).in_async = true
         fn_decl(p)
+        (*p).in_async = false
         if ast.fn_count(par_tree(p)) > before {
             vec_push[u32](&(*p).asyncs, (ast.fn_count(par_tree(p)) - 1) as u32)
         }
@@ -7362,6 +7374,66 @@ fn with_stmt(p: *mut Parser) -> u32 {
     }
 }
 
+// `break` / `continue`, with an optional label; `s_a` counts the loops crossed.
+fn jump_stmt(p: *mut Parser, is_break: bool) -> u32 {
+    unsafe {
+        let jpos: u64 = at_pos(p, 0)
+        let jspan: u32 = tok_span(p)
+        next_bump(p)
+        let levels: u32 = looplabel.jump_levels(p)
+        if (*p).loop_depth == 0 {
+            if is_break {
+                var bw: [u8; 5] = "break"
+                complain_outside_loop(p, jpos, jspan, (&bw[0]) as u64, 5)
+            } else {
+                var cw: [u8; 8] = "continue"
+                complain_outside_loop(p, jpos, jspan, (&cw[0]) as u64, 8)
+            }
+        }
+        end_stmt(p)
+        var kind: u32 = ast.S_CONT
+        if is_break {
+            kind = ast.S_BREAK
+        }
+        return ast.stmt_new(par_tree(p), kind, levels, 0, 0, 0)
+    }
+}
+
+// The labels around the current position, each with its loop depth.
+fn label_push(p: *mut Parser, name: u32) {
+    unsafe {
+        vec_push[u32](&(*p).label_names, name)
+        vec_push[u32](&(*p).label_depths, (*p).loop_depth + 1)
+    }
+}
+fn label_pop(p: *mut Parser) {
+    unsafe {
+        vec_shorten[u32](&(*p).label_names, vec_len[u32](&(*p).label_names) - 1)
+        vec_shorten[u32](&(*p).label_depths, vec_len[u32](&(*p).label_depths) - 1)
+    }
+}
+
+// The loops between here and the innermost loop labelled `name` (NOTHING: none).
+fn label_levels(p: *mut Parser, name: u32) -> u32 {
+    unsafe {
+        var i: usize = vec_len[u32](&(*p).label_names)
+        while i > 0 {
+            i = i - 1
+            if vec_at[u32](&(*p).label_names, i) == name {
+                return (*p).loop_depth - vec_at[u32](&(*p).label_depths, i)
+            }
+        }
+        return ast.NOTHING
+    }
+}
+
+fn in_async(p: *mut Parser) -> bool { unsafe { return (*p).in_async } }
+
+fn push_name(p: *mut Parser, out: *mut rt.Buf, name: u32) {
+    let it: *mut intern.Interner = lexer.lex_names(lx(p))
+    rt.buf_push_bytes(out, intern.intern_ptr(it, name), intern.intern_length(it, name))
+}
+
 fn stmt_inner(p: *mut Parser) -> u32 {
     unsafe {
         if at_with(p) {
@@ -7374,33 +7446,17 @@ fn stmt_inner(p: *mut Parser) -> u32 {
         if a == A_KWIF {
             return if_stmt(p)
         }
+        if looplabel.at_loop_label(p) {
+            return looplabel.labelled_loop(p)
+        }
         if a == A_KWWHILE {
             return while_stmt(p)
         }
         if a == A_KWFOR {
             return for_stmt(p)
         }
-        if a == A_KWBREAK {
-            let jpos: u64 = at_pos(p, 0)
-            let jspan: u32 = tok_span(p)
-            next_bump(p)
-            if (*p).loop_depth == 0 {
-                var jw: [u8; 5] = "break"
-                complain_outside_loop(p, jpos, jspan, (&jw[0]) as u64, 5)
-            }
-            end_stmt(p)
-            return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
-        }
-        if a == A_KWCONTINUE {
-            let jpos: u64 = at_pos(p, 0)
-            let jspan: u32 = tok_span(p)
-            next_bump(p)
-            if (*p).loop_depth == 0 {
-                var jw: [u8; 8] = "continue"
-                complain_outside_loop(p, jpos, jspan, (&jw[0]) as u64, 8)
-            }
-            end_stmt(p)
-            return ast.stmt_new(par_tree(p), ast.S_CONT, 0, 0, 0, 0)
+        if a == A_KWBREAK || a == A_KWCONTINUE {
+            return jump_stmt(p, a == A_KWBREAK)
         }
         if a == A_KWDEFER || a == A_KWERRDEFER {
             var kind_s: u32 = ast.S_DEFER

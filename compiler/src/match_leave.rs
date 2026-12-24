@@ -28,7 +28,7 @@ pub(crate) fn block_leaves(b: &Block) -> bool {
 
 fn stmt_leaves(s: &Stmt) -> bool {
     match s {
-        Stmt::Return { .. } | Stmt::Break(_) | Stmt::Continue(_) => true,
+        Stmt::Return { .. } | Stmt::Break(..) | Stmt::Continue(..) => true,
         Stmt::Block(b) => block_leaves(b),
         Stmt::If { then, els: Some(els), .. } => block_leaves(then) && stmt_leaves(els),
         Stmt::Expr(e) => info_of(e)
