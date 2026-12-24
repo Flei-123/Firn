@@ -392,6 +392,10 @@ fn note_thread_call(s: *mut Sema, fname: u32, e: u32) {
     }
     let arg: u32 = ast.child_at(b, ast.e_b(b, e) + ast.e_c(b, e) - 1)
     let k: u32 = ast.e_kind(b, arg)
+    if mode == capture.T_SCOPE_BODY {
+        if k == ast.E_LAMBDA { unsafe { capture.caps_thread_note(&(*s).caps, ast.e_a(b, arg), mode) } }
+        return
+    }
     if k == ast.E_LAMBDA {
         if (ast.e_number(b, arg) & 1) == 1 {
             var mg: [u8; 47] = "a 'gc' closure cannot be sent to another thread"
@@ -413,7 +417,8 @@ fn lambda_check(s: *mut Sema, e: u32) -> u32 {
         let b: *mut ast.Tree = tree(s)
         let cname: u32 = ast.e_a(b, e)
         let heap: bool = (ast.e_number(b, e) & 1) == 1
-        let thread: u8 = capture.caps_thread_mode(&(*s).caps, cname)
+        var thread: u8 = capture.caps_thread_mode(&(*s).caps, cname)
+        if thread == capture.T_SCOPE_BODY { thread = capture.T_NONE }
         var stays: bool = !heap && closure_stays(s, cname)
         if thread != capture.T_NONE { stays = thread == capture.T_SCOPED }
         let fty: u32 = lambda_body(s, e, stays)
@@ -450,6 +455,7 @@ fn lambda_body(s: *mut Sema, e: u32, stays: bool) -> u32 {
         let fty: u32 = types.fn_ty_new(table(s), &par, ret)
         let fi: u32 = fn_search(s, ast.e_a(b, e))
         capture.caps_open(&(*s).caps, vec_len[u32](&(*s).v_name) as u32, stays)
+        if capture.caps_thread_mode(&(*s).caps, ast.e_a(b, e)) == capture.T_SCOPE_BODY { capture.caps_mark_scope(&(*s).caps) }
         range_on(s)
         for k in 0 as u32..ast.e_c(b, e) { param_declare(s, ast.e_b(b, e) + k, vec_at[u32](&par, k as usize)) }
         vec_free[u32](&par)
@@ -474,9 +480,17 @@ fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool, on_thread: bool) ->
             let owned: bool = is_aggregate_ty(s, t) && sema_move_only(s, t)
             let changed: bool = capture.caps_mode(caps, ci, k) == capture.M_CHANGE
             var mode: u8 = capture.M_COPY
-            if stays && changed {
+            // a thread of a scope may borrow only what still lives when the scope joins it
+            let scoped: bool = on_thread && stays
+            let borrows: bool = stays && (!scoped || var_index(s, capture.caps_name(caps, ci, k)) < capture.caps_scope_base(caps))
+            if scoped && !borrows && changed {
+                var mg: [u8; 89] = "'%n' ends before the threads of the scope are joined and cannot be changed by one of them"
+                say(s, ast.expr_pos(tree(s), e), 1, (&mg[0]) as u64, 89, capture.caps_name(caps, ci, k) as u64, 0, 0, 0)
+                return false
+            }
+            if borrows && changed {
                 mode = capture.M_CHANGE
-            } else if stays && owned {
+            } else if borrows && owned {
                 mode = capture.M_BORROW
             } else if owned {
                 mode = capture.M_MOVE
@@ -2007,17 +2021,17 @@ fn probe_t(s: *mut Sema, e: u32, d: u32) -> u32 {
             if has_gc(s) {
                 let si: u32 = gc.gc_field_base(gcp(s), table(s), bt)
                 if si != NONE {
-                    return types.st_field_ty(table(s), si as usize, ast.e_b(b, e))
+                    return field_source_ty(s, si as usize, ast.e_b(b, e))
                 }
             }
             let pst: u32 = struct_behind_ptr(s, bt)
             if pst != NONE {
-                return types.st_field_ty(table(s), types.ty_a(table(s), pst) as usize, ast.e_b(b, e))
+                return field_source_ty(s, types.ty_a(table(s), pst) as usize, ast.e_b(b, e))
             }
             if types.ty_kind(table(s), bt) != types.K_STRUCT {
                 return NONE
             }
-            return types.st_field_ty(table(s), types.ty_a(table(s), bt) as usize, ast.e_b(b, e))
+            return field_source_ty(s, types.ty_a(table(s), bt) as usize, ast.e_b(b, e))
         }
         if a == ast.E_IDX {
             let bt: u32 = probe_t(s, ast.e_a(b, e), d + 1)
@@ -3051,6 +3065,17 @@ fn struct_behind_ptr(s: *mut Sema, t: u32) -> u32 {
     return pt
 }
 
+// The type of a field as written: the stored one, or for `g.value` of a lock guard the
+// protected place (lockguard.fi).
+fn field_source_ty(s: *mut Sema, si: usize, name: u32) -> u32 {
+    let stored: u32 = types.st_field_ty(table(s), si, name)
+    if stored == NONE { return NONE }
+    let guard: u32 = types.new_ty(table(s), types.K_STRUCT, si as u32, 0)
+    let held: u32 = lockguard.guard_value_ptr(table(s), names(s), guard, name)
+    if held == NONE { return stored }
+    return types.ty_a(table(s), held)
+}
+
 fn field_ty(s: *mut Sema, bt: u32, name: u32, e: u32) -> u32 {
     unsafe {
         // HOOK gc: field access reaching through `Gc[T]` (gc.rs::hook_field_base).
@@ -3067,16 +3092,13 @@ fn field_ty(s: *mut Sema, bt: u32, name: u32, e: u32) -> u32 {
             return field_ty(s, types.ty_a(table(s), bt), name, e)
         }
         if types.ty_kind(table(s), bt) == types.K_STRUCT {
-            let ft: u32 = types.st_field_ty(table(s), types.ty_a(table(s), bt) as usize, name)
+            let ft: u32 = field_source_ty(s, types.ty_a(table(s), bt) as usize, name)
             if ft == NONE {
                 var mm1005: [u8; 29] = "struct '%n' has no field '%n'"
                 unknown_field_help(s, types.ty_a(table(s), bt) as usize, name)
                 say(s, field_name_pos(s, e), 1, (&mm1005[0]) as u64, 29, (st_name_of(s, bt)) as u64, (name) as u64, 0, 0)
                 return (*s).t_error
             }
-            // HOOK guard: `g.value` of a lock guard is the protected place
-            let held: u32 = lockguard.guard_value_ptr(table(s), names(s), bt, name)
-            if held != NONE { return types.ty_a(table(s), held) }
             return ft
         }
         if is_error(s, bt) {

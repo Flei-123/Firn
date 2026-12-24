@@ -74,12 +74,14 @@ pub(crate) struct Frame {
     /// depth of the scope stack where the closure begins; a name below it is a capture
     base: usize,
     stays: bool,
+    /// the body of `thread.scope`: what was declared below it outlives the scope's threads
+    scope_body: bool,
     found: Vec<Found>,
 }
 
 impl Frame {
     pub(crate) fn new(base: usize, d: &LambdaDecl) -> Frame {
-        Frame { base, stays: stays(d), found: Vec::new() }
+        Frame { base, stays: stays(d), scope_body: crate::thread_closure::is_scope_body(d.id), found: Vec::new() }
     }
 }
 
@@ -205,16 +207,37 @@ pub(crate) fn check_call(ck: &mut Checker, is_method: bool, args: &[Expr]) {
     }
 }
 
+/// The threads of a scope are joined after its body: only what was declared outside the
+/// body still lives then. Spawned from a plain function, nothing does.
+fn outlives_scope(ck: &Checker, name: &str) -> bool {
+    let base = ck.capture_frames.iter().rev().find(|f| f.scope_body).map_or(0, |f| f.base);
+    ck.lookup_var_at(name).is_some_and(|(depth, _)| depth < base)
+}
+
+fn error_short_lived(ck: &mut Checker, name: &str, at: Span) {
+    ck.dg.error_note(
+        at,
+        format!("'{name}' ends before the threads of the scope are joined and cannot be changed by one of them"),
+        "declare it before 'thread.scope'",
+    );
+}
+
 /// Decides mode and storage and lays the record out. `None` = an error was reported.
 pub(crate) fn finish(ck: &mut Checker, d: &LambdaDecl, frame: Frame, class: &str) -> Option<ClosureInfo> {
     if frame.found.is_empty() {
         return Some(ClosureInfo::empty());
     }
     let thread = crate::thread_closure::mode_of(d.id).is_some();
+    let scoped = crate::thread_closure::mode_of(d.id) == Some(crate::thread_closure::Mode::Scoped);
     let mut captures: Vec<Capture> = Vec::new();
     for f in frame.found {
         let owned = owns(ck, &f.ty);
-        let mode = match (frame.stays, owned) {
+        let borrows = frame.stays && (!scoped || outlives_scope(ck, &f.name));
+        if scoped && !borrows && f.changed {
+            error_short_lived(ck, &f.name, d.span);
+            return None;
+        }
+        let mode = match (borrows, owned) {
             (true, _) if owned || f.changed => Mode::Borrow { changed: f.changed },
             (false, true) => Mode::Move,
             _ => Mode::Copy,
@@ -289,6 +312,10 @@ pub(crate) fn fill(lo: &mut Lower, rec: Val, info: &ClosureInfo, span: Span) -> 
                 let (size, _) = lo.size_align(&c.ty);
                 lo.push_void(crate::fir::FTy::Void, Op::CopyMem { dst: field, src: slot, size });
             }
+        }
+        // the record owns it now: the variable is not dropped a second time
+        if c.mode == Mode::Move {
+            lo.moved_slots.insert(slot);
         }
     }
     Some(())

@@ -11,7 +11,7 @@ use std::cell::RefCell;
 
 use crate::ast::{Expr, ExprKind, LambdaDecl};
 use crate::fir::{FTy, Op, Val};
-use crate::fx::HashMap;
+use crate::fx::{HashMap, HashSet};
 use crate::lower::{Deferred, Lower};
 use crate::sema::Checker;
 
@@ -29,11 +29,15 @@ const SINKS: &[(&str, Mode)] = &[("thread__spawn_unit", Mode::Detached), ("threa
 /// `std.thread.spawn` is generic: its instances are named without the module.
 const SPAWN: &str = "spawn";
 
+/// `std.thread.scope`: the threads started in its body are joined after the body ended.
+const SCOPE: &str = "thread__scope";
+
 const RECORD_ALLOC: &str = "thread__record_alloc";
 const RECORD_FREE: &str = "thread__record_free";
 
 thread_local! {
     static CLOSURES: RefCell<HashMap<u32, Mode>> = RefCell::new(HashMap::default());
+    static SCOPE_BODIES: RefCell<HashSet<u32>> = RefCell::new(HashSet::default());
 }
 
 fn is_spawn_instance(function: &str) -> bool {
@@ -68,8 +72,18 @@ pub(crate) fn detached_captures(id: u32) -> Vec<String> {
     info.into_iter().flat_map(|i| i.captures).map(|c| c.name).collect()
 }
 
+pub(crate) fn is_scope_body(id: u32) -> bool {
+    SCOPE_BODIES.with(|s| s.borrow().contains(&id))
+}
+
 /// Hook of the type check, before the arguments of a call are typed.
 pub(crate) fn note_call(ck: &mut Checker, function: &str, args: &[Expr]) {
+    if function == SCOPE {
+        if let Some(ExprKind::Lambda(d)) = args.last().map(|a| &a.kind) {
+            SCOPE_BODIES.with(|s| s.borrow_mut().insert(d.id));
+        }
+        return;
+    }
     let Some(mode) = sink_mode(ck, function) else { return };
     let Some(arg) = args.last() else { return };
     match &arg.kind {

@@ -1,0 +1,82 @@
+// expect_exit: 0
+// tests/7600_thread_contention.fi -- the locks, the atomics and the channel of
+// `std.sync` under contention: 8 threads, 10^6 operations each part
+// (docs/THREADS.md). Every part checks an exact sum, so one lost or doubled
+// operation fails the test.
+
+import std.thread
+import std.sync
+
+const THREADS: i32 = 8
+const PER_THREAD: i64 = 125000
+const TOTAL: i64 = 1000000
+
+static HITS: Atomic[i64] = Atomic[i64].new(0)
+static GATE: Mutex[i64] = Mutex[i64].new(0)
+
+fn locks() -> bool {
+    let table = RwLock[i64].new(0)
+    thread.scope(|s| {
+        for t in 0..THREADS {
+            s.spawn(|| {
+                for i in 0 as i64..PER_THREAD {
+                    HITS.add(1)
+                    with g = GATE.lock() { g.value += 1 }
+                    // one reader in eight turns into a writer
+                    if i % 8 == 0 { with w = table.write() { w.value += 1 } }
+                    else { with r = table.read() { if r.value < 0 { sync.fatal("negative") } } }
+                }
+            })
+        }
+    })
+    return HITS.load() == TOTAL && GATE.lock().value == TOTAL && table.read().value == TOTAL / 8
+}
+
+fn channel() -> bool {
+    let ch = Channel[i64].new(64)
+    var sum: i64 = 0
+    var count: i64 = 0
+    thread.scope(|s| {
+        for t in 0..THREADS {
+            let out = ch.clone()
+            let first = t as i64 * PER_THREAD
+            s.spawn(|| {
+                for i in 0 as i64..PER_THREAD {
+                    if !out.send(first + i) { sync.fatal("closed early") }
+                }
+            })
+        }
+        while count < TOTAL {
+            let v = ch.recv()
+            if !v.has { break }
+            sum += v.val
+            count += 1
+        }
+    })
+    ch.close()
+    return count == TOTAL && sum == TOTAL * (TOTAL - 1) / 2 && ch.len() == 0
+}
+
+fn owners() -> bool {
+    let shared = Arc[Atomic[i64]].new(Atomic[i64].new(0))
+    let once = Once[i64].new()
+    thread.scope(|s| {
+        for t in 0..THREADS {
+            let mine = shared.clone()
+            s.spawn(|| {
+                for i in 0 as i64..PER_THREAD {
+                    let again = mine.clone()
+                    unsafe { again.get().add(*once.get_or_init(|| 1)) }
+                }
+            })
+        }
+    })
+    return shared.get().load() == TOTAL && shared.count() == 1
+}
+
+fn main() -> i32 {
+    if !locks() { return 1 }
+    if !channel() { return 2 }
+    if !owners() { return 3 }
+    return 0
+}

@@ -930,8 +930,9 @@ fn use_unit_variant(cx: &mut Cx, name: &mut String, args: &[Expr]) {
     let Some(unit) = crate::thread_closure::unit_variant(name).filter(|u| cx.sigs.contains_key(*u)) else { return };
     let returns_nothing = match args.first().map(|a| &a.kind) {
         Some(ExprKind::Lambda(d)) => matches!(body_result_ty(cx, d), Some(None)) || result_expr(d).is_some_and(|e| is_void_method(cx, e)),
-        Some(ExprKind::Ident(n)) => cx.sigs.contains_key(n) && !cx.rets.contains_key(n),
-        _ => false,
+        Some(ExprKind::Ident(n)) if cx.sigs.contains_key(n) => !cx.rets.contains_key(n),
+        // anything else is refused by the type checker, which needs an instance for that
+        other => other.is_some(),
     };
     if returns_nothing {
         *name = unit.to_string();
