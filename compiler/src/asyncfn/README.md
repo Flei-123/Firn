@@ -11,6 +11,11 @@ return with a way back in.
 | `lower.rs` | the await itself, including the way out when cancelled | `lower.rs`, `main.rs` |
 | `split.rs` | the pass on FIR: frame on the heap, suspend points, stub and resume function | `main.rs` |
 
-Runtime: `lib/async/coro.fi`. firnc1 counterpart: `lib/firnc1/async*.fi`.
-Tests: `tests/766*`, `tests/767*`, `tests/6770`, `6773`, `6798`, `7190`,
-`tests/neg/async_await_*.fi`, `tools/langprobe/async.probe`.
+Outside this folder: `escape.rs` and `closure_escape.rs` treat the arguments of
+an `async fn` as kept (the future holds them).
+
+Runtime: `lib/async/coro.fi`. firnc1 counterpart: `lib/firnc1/asyncfn.fi`
+(parse-time rules), `asynctype.fi` (types), `asynclower.fi` (the await),
+`asyncsplit.fi` with `firedit.fi` and `firlive.fi` (the FIR pass).
+Tests: `tests/766*`, `tests/6770`, `6773`, `6798`, `7051`, `7190`,
+`tests/neg/async_*.fi`, `tools/langprobe/async.probe`.
