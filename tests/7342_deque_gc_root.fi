@@ -1,0 +1,90 @@
+// expect_exit: 0
+// r497: the ring buffer of a `Deque[T]` is a collector root when `T` holds GC
+// pointers (a capturing `gc fn` closure), through several growths and until
+// `deque_free`. (tests/2934 and 2935 pin the same for Map and BMap.)
+import std.deque
+
+type Thunk = fn() -> u64
+
+gc class Cell { value: u64, next: Gc[Cell] }
+
+fn make(v: u64) -> AllocError!fn() -> u64 {
+    let c: Gc[Cell] = try gc Cell { value: v, next: gc_null[Cell]() }
+    return try gc fn() -> u64 { return c.value }
+}
+
+// Clears dead stack so the conservative scan cannot keep objects alive by
+// accident (same helper as tests/2934).
+fn scrub(n: u64) {
+    var buffer: [u64; 256] = [0; 256]
+    let p: u64 = (&buffer) as u64
+    var i: u64 = 0
+    while i < 256 {
+        *((p + i * 8) as *mut u64) = 0
+        i = i + 1
+    }
+    if n > 0 {
+        scrub(n - 1)
+    }
+}
+
+fn churn(n: u64) -> AllocError!u64 {
+    var i: u64 = 0
+    var s: u64 = 0
+    while i < n {
+        let d: Gc[Cell] = try gc Cell { value: 999999, next: gc_null[Cell]() }
+        s = s + d.value
+        i = i + 1
+    }
+    return s
+}
+
+fn fill(d: *mut Deque[Thunk]) -> AllocError!bool {
+    var i: u64 = 0
+    while i < 200 {
+        let f: fn() -> u64 = try make(1000 + i)
+        if !deque_push_back[Thunk](d, f) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn check(d: *mut Deque[Thunk]) -> bool {
+    var i: u64 = 0
+    while i < 200 {
+        let f: fn() -> u64 = *deque_at[Thunk](d, i as usize)
+        if f() != 1000 + i {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn run() -> AllocError!i32 {
+    // the closures live ONLY in the Deque
+    var d: Deque[Thunk] = deque_new[Thunk]()
+    let before: u64 = gc_roots()
+    if !(try fill(&d)) { return 2 }
+    if gc_roots() == before { return 3 }
+    scrub(8)
+    let a: u64 = try churn(5000)
+    gc_collect()
+    scrub(8)
+    let b: u64 = try churn(5000)
+    gc_collect()
+    if a == 0 || b == 0 { return 4 }
+    if !check(&d) { return 5 }
+    // free removes the root again
+    deque_free[Thunk](&d)
+    if gc_roots() != before { return 6 }
+    return 0
+}
+
+fn main() -> i32 {
+    if !gc_init() { return 1 }
+    let r: i32 = run() catch |e| 99
+    return r
+}
