@@ -490,7 +490,9 @@ mod tests {
 
     #[test]
     fn method_calls_select_modules() {
-        assert_eq!(needed_method_modules(["fn f() { let a = x.to_upper() }"].into_iter()), vec!["strmethods"]);
+        assert_eq!(needed_method_modules(["fn f() { let a = x.trim() }"].into_iter()), vec!["strmethods"]);
+        // The name alone cannot tell a `str` from a `char` receiver, so both modules load.
+        assert_eq!(needed_method_modules(["fn f() { let a = x.to_upper() }"].into_iter()), vec!["strmethods", "chars"]);
         assert_eq!(needed_method_modules(["fn f() { let a = x.sqrt() + s.trim() }"].into_iter()), vec!["nummethods", "strmethods"]);
         assert!(needed_method_modules(["fn f() { let a = sqrt(x) }"].into_iter()).is_empty());
         assert!(needed_method_modules(["profile kernel\nfn f() { x.sqrt() }"].into_iter()).is_empty());
