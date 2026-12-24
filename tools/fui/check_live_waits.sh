@@ -8,6 +8,7 @@ cd "$root" || exit 2
 bad="$(awk '
     FNR == 1 { started = 0 }
     FILENAME !~ /(^|\/)xvfb\.sh$/ && /(^|[;&|] *)Xvfb +[-:"$]/ { print FILENAME ":" FNR ": " $0 }
+    FILENAME !~ /(^|\/)check_live_waits\.sh$/ && !/^[[:space:]]*#/ && /xvfb-run +-/ { print FILENAME ":" FNR ": " $0 }
     started && /^[[:space:]]*sleep +[1-9]/ { print FILENAME ":" FNR ": " $0 }
     !/^[[:space:]]*$/ { started = /(&|\$!)[[:space:]]*$/ && !/&&[[:space:]]*$/ }
 ' tools/fui/*.sh)"
