@@ -150,6 +150,22 @@ fn call_with_eight_args_puts_two_on_the_stack() {
     assert!(e.out.contains("mov qword ptr [rsp+8], rax"), "{}", e.out);
     assert!(e.out.contains("add rsp, 16"), "{}", e.out);
 }
+
+/// `imul r, r/m, imm` takes no immediate source (r368). Unoptimized Linux code never gets here:
+/// variable debug information keeps it on the base path. Unoptimized Windows code does.
+#[test]
+fn product_of_two_constants_has_no_immediate_source() {
+    let mut f = Func::new("main", vec![], FTy::I64);
+    let twelve = f.push(0, FTy::I64, Op::Const(12));
+    let seven = f.push(0, FTy::I64, Op::Const(7));
+    let product = f.push(0, FTy::I64, Op::Bin(BinOp::Mul, twelve, seven));
+    f.set_term(0, Term::Ret(Some(product)));
+    let mut e = Emitter::default();
+    emit_func_ra(&mut e, &f).expect("register path responsible").expect("codegen");
+    let imul = e.out.lines().find(|l| l.contains("imul ")).expect("no imul emitted");
+    let source = imul.split(',').nth(1).expect("no source operand").trim();
+    assert!(source.parse::<i64>().is_err(), "immediate source: {}", imul);
+}
 // ---------------------------------------------------------- Round 51 ---
 
 /// `[base + index*4]` instead of `shl` + `lea` + access.
