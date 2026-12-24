@@ -272,6 +272,29 @@ becomes its memory operand (`regalloc/checked_load_op.rs`); on AArch64 checked `
 registers of their operands (`a64checked.rs`). In both, the originals for the panic message are only
 fetched in the panic arm.
 
-What still costs in release-safe: overflow checks on loaded data (they also keep a loop from being
-vectorised: `vecforeign`, `vecsum`, `vecstore`), index checks whose index or bound is data (`qsort`,
-`fannkuch`, `spectral_norm`), and recursion that release-fast turns into a loop (`fib`).
+## 24.12.2026: checked loops vectorise
+
+A loop with checked `+ -` on lanes or a checked sum becomes a vector loop (`vectorize_guard.rs`). The vector
+loop never panics. It proves that no iteration it covers would have panicked and leaves the rest to the
+scalar loop, which keeps every check, so the panic happens at the same place with the same message.
+
+- Lanes (`dst[i] + src[i]`): the overflow bits of a chunk are collected and tested in front of its stores. A
+  set bit leaves the vector loop before anything of the chunk is written. Such a loop needs its accesses
+  disjoint; `add_into(&a, &a)` stays scalar.
+- Sums (`s = s + x`): a vector adds in another order, so a per-lane test cannot tell whether a prefix of the
+  scalar sum overflows. Instead every added value has to be below `2^(width-2) / 2^bits(count)`, and the
+  start value small enough. Larger values fall back to the scalar loop.
+- Without stores the bits are tested once behind the loop; a hit runs the whole loop again as scalar code.
+
+A checked product of two loaded factors is now `mov; imul mem` (`regalloc/checked_load_op.rs`).
+
+| instructions, x86-64, safe vs `rustc -O` | before | after |
+|---|---:|---:|
+| `vecforeign` | 4.40x | 2.28x |
+| `vecsum` | 2.76x | 1.77x |
+| `vecsub` | 2.58x | 1.92x |
+| `matmul` | 1.61x | 1.37x |
+
+What still costs in release-safe: the vector loops are 128 bits wide (no AVX2, r1604), index checks whose
+index or bound is data (`qsort`, `fannkuch`, `spectral_norm`), and recursion that release-fast turns into a
+loop (`fib`). `jsonscan` is slow without checks too (1.83x), so its cost is code generation first.
