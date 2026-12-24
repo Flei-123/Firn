@@ -255,6 +255,7 @@ Three sources of proofs, each its own small module:
 | `loopver.rs` + `region.rs` | overflow of addresses inside a loop, by comparing the base and the bound with `2^48` once in front of a copy of the loop | `p + i * 8` for a `p` from `mmap` |
 | `constbound.rs`, checked-index facts in `rangecheck.rs` | what a branch against a constant or a passed index check says about the counter behind it | `a[i]` then `i + 1` |
 | `bitrange.rs` | results of `& \| ^ >>` | `x - ((x >> 1) & m)`, the distance `(k & 63) \| 1` |
+| `monotone.rs` | the entry values bound a counter that only rises or only falls | `x - 500` for a counter from 0 |
 
 If a test in front of a versioned loop fails, the original loop runs with every check and every panic in
 its place. A cast to 64 bits is no proof of sign (tests 7140 to 7142): earlier versions took it for one

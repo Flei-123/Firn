@@ -8,7 +8,7 @@ Stage 0 Firn compiler (`firnc`), implemented in Rust with zero external crates.
 - Sugar: `struct_lit.rs` (literal shorthand, `..base`), `foreach.rs` (`for x in ..`), `coalesce.rs` + `optresolve.rs` (`??`, `?.`, `??=`: parsed as markers, rewritten once types are known; firnc1 twin `lib/firnc1/optsugar.fi`). Gates: `tests/700*.fi`, `tests/neg/`.
   - Tuples (r364): `tuple_sugar.rs` (assignment and parameter patterns, parser only), `match_tuple.rs` (tuple arms of `match`), `value_eq.rs` (`==`, also behind `x in array` in `membership.rs`). Gates: `tests/7404*.fi`, `tests/7406*.fi`, `tools/tuples/run.sh`.
 - Optimizer: `opt.rs` and focused pass modules (`mem2reg`, `inlining`, `blockorder/`, `superopt/`, `own/`).
-  - Proofs for `bce`: `rangecheck.rs` with `constbound.rs`, `cmpfacts.rs`, `bitrange.rs`; loop and function versions:
+  - Proofs for `bce`: `rangecheck.rs` with `constbound.rs`, `cmpfacts.rs`, `bitrange.rs`, `monotone.rs`; loop and function versions:
     `loopver.rs`, `signver.rs` on top of `region.rs`.
   - Vectoriser: `vectorize.rs` (which loops), `vectorize_ops.rs` (which operations), `vectorize_emit.rs` (the loop).
 - Code generators:

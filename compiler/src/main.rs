@@ -129,6 +129,7 @@ mod generated_span;
 mod modules;
 mod module_names;
 mod mono;
+mod monotone;
 mod mono_match;
 mod mem2reg;
 mod heapstat;
