@@ -61,6 +61,7 @@ import optsugar
 import typealias
 import fmtstr
 import capture
+import racecheck
 import lockguard
 import threadclos
 import closescape
@@ -73,7 +74,7 @@ export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, se
     // ROUND FIRN-ENV (compiler/src/env.rs) -- `const` with a text.
     sema_const_text_len, sema_const_text_ptr,
     sema_mu_set, sema_mu, sema_fe_set, sema_gc_set, sema_if_set, sema_generic_fns_set, sema_instances_set, sema_drop_unused,
-    sema_kernel_set, sema_mv_vec_set, sema_send_set, sema_borrow_set, sema_unsafe_mode_set, sema_unsafe_scope_add, sema_unsafe_user_file, sema_unsafe_warned, sema_has_moves, sema_move_only,
+    sema_kernel_set, sema_mv_vec_set, sema_send_set, sema_race_set, sema_user_file, sema_race_report, sema_is_method_call, sema_names, sema_borrow_set, sema_unsafe_mode_set, sema_unsafe_scope_add, sema_unsafe_user_file, sema_unsafe_warned, sema_has_moves, sema_move_only,
     sema_tree, sema_names, sema_scratch, sema_error_ty, expr, probe_t, say, remember, cond, is_error,
     sema_caps, sema_find_drops, sema_restore_source,
     sema_is_closure_name,
@@ -179,7 +180,7 @@ struct Sema {
     // 1 = this identifier MOVES a variable; per `if` condition bit 0 = the
     // `then` branch leaves, bit 1 = the `else` branch leaves.
     mv_drop: Vec[u8], mv_moved: Vec[u8], mv_leave: Vec[u8],
-    mv_ndrop: u32, mv_nmoved: u32, mv_vec: bool, send_check: bool, borrow_level: u32,
+    mv_ndrop: u32, mv_nmoved: u32, mv_vec: bool, send_check: bool, borrow_level: u32, race_mode: u32,
     uns: unsafety.Unsafety,
     pend: report.Pend,
     dmsg: rt.Buf,
@@ -215,7 +216,7 @@ fn sema_new(b: u64, it: u64) -> Sema {
             scratch2: rt.buf_new(),
             widen: vec_new[u32](),
             mv_drop: vec_new[u8](), mv_moved: vec_new[u8](), mv_leave: vec_new[u8](),
-            mv_ndrop: 0, mv_nmoved: 0, mv_vec: false, send_check: false, borrow_level: borrow.LEVEL_OFF,
+            mv_ndrop: 0, mv_nmoved: 0, mv_vec: false, send_check: false, borrow_level: borrow.LEVEL_OFF, race_mode: racecheck.RACE_OFF,
             uns: unsafety.uns_new(),
             pend: report.pend_new(), dmsg: rt.buf_new(), dhelp: rt.buf_new(), cur_pos: 0,
             ce_e: 0, ce_code: 0, ce_a: 0, ce_b: 0, ce_msg: rt.buf_new(), ce_pos: 0, ce_width: 1, gr_si: 0, gr_ptr: false,
@@ -695,6 +696,23 @@ fn sema_has_drops(s: *mut Sema) -> bool { unsafe { return (*s).mv_ndrop > 0 } }
 fn sema_mv_vec_set(s: *mut Sema, v: bool) { unsafe { (*s).mv_vec = v } }
 
 fn sema_send_set(s: *mut Sema, v: bool) { unsafe { (*s).send_check = v } }
+fn sema_race_set(s: *mut Sema, mode: u32) { unsafe { (*s).race_mode = mode } }
+fn sema_user_file(s: *mut Sema, file: u32) -> bool { unsafe { return unsafety.is_user_file(&(*s).uns, file) } }
+
+// The finding of racecheck.fi at `pos`; a warning also keeps the build out of the cache.
+fn sema_race_report(s: *mut Sema, pos: u64, name: u32, is_error: bool) {
+    var text: [u8; 57] = "'%n' is shared between threads and written without a lock"
+    if is_error {
+        say(s, pos, 1, (&text[0]) as u64, 57, name as u64, 0, 0, 0)
+        count_error(s)
+        return
+    }
+    unsafe {
+        rt.buf_clear(&(*s).dmsg)
+        msgfmt.fmt_msg(&(*s).dmsg, (&text[0]) as u64, 57, table(s), names(s), name as u64, 0, 0, 0)
+        unsafety.uns_warn(&(*s).uns, tree(s), pos, &(*s).dmsg)
+    }
+}
 fn sema_borrow_set(s: *mut Sema, level: u32) { unsafe { (*s).borrow_level = level } }
 
 fn sema_unsafe_mode_set(s: *mut Sema, mode: u32) { unsafe { unsafety.uns_mode_set(&(*s).uns, mode) } }
@@ -4186,6 +4204,8 @@ fn gc_weak_check(s: *mut Sema, e: u32, is_weak: bool) -> u32 {
 // Model: compiler/src/impls.rs. `x.m(a)` sits in the tree as the call
 // `"method m"`; which function is meant is decided SOLELY by the static
 // type of the receiver. No dynamic dispatch, no vtable.
+
+fn sema_is_method_call(it: *mut intern.Interner, name: u32) -> bool { return is_method_call(it, name) }
 
 fn is_method_call(it: *mut intern.Interner, name: u32) -> bool {
     var w: [u8; 7] = "method "
@@ -8700,6 +8720,7 @@ fn sema_run(s: *mut Sema) {
                 bk = bk + 1
             }
         }
+        if (*s).race_mode != racecheck.RACE_OFF && (*s).err == 0 { racecheck.race_check(s as u64, (*s).race_mode) }
         // r717: the defaults are consumed here, the last stage that binds calls to
         // them (mono.fi keeps them): later printers must not show them.
         var dq: usize = 0
