@@ -13,7 +13,19 @@ const NT_ARG: u64 = 8
 const NT_RESULT: u64 = 16
 const NT_TID: u64 = 24
 const NT_STACK: u64 = 32
+const NT_GEN: u64 = 40
+const NT_USED: u64 = 48
 const NT_SPIN_LIMIT: u64 = 64
+const NT_SLOTS: u64 = 1024
+const NT_WORDS: u64 = 7
+// A handle is (generation << 32) | slot, the layout of lib/gc/gc.fi: a joined
+// handle never reaches the next thread in its slot (r360). Slot 0 stays unused
+// so that handle 0 can mean "failed".
+const NT_GEN_SHIFT: u64 = 32
+const NT_INDEX_MASK: u64 = 4294967295
+
+static mut NT_TAB: [u64; 7168] = [0; 7168]
+static mut NT_TAB_LOCK: u64 = 0
 
 fn __nt_map(n: u64) -> u64 {
     let r: i64 = syscall(NT_SYS_MMAP, 0, n as i64, NT_PROT_RW, NT_MAP_PRIVATE_ANON, -1, 0)
@@ -36,14 +48,55 @@ fn __thread_entry(tcb: u64) -> i32 {
     return 0
 }
 
-fn thread_start(kind: u64, arg: u64) -> u64 {
-    let tcb: u64 = __nt_map(NT_PAGE)
-    if tcb == 0 {
+fn __nt_slot_addr(index: u64) -> u64 {
+    return (&NT_TAB[(index * NT_WORDS) as usize]) as *mut u64 as u64
+}
+
+// Claims a free table entry, 0 = the table is full.
+fn __nt_slot_take() -> u64 {
+    thread_lock((&NT_TAB_LOCK) as *mut u64)
+    var index: u64 = 1
+    while index < NT_SLOTS && *((__nt_slot_addr(index) +% NT_USED) as *mut u64) != 0 {
+        index = index + 1
+    }
+    if index < NT_SLOTS {
+        *((__nt_slot_addr(index) +% NT_USED) as *mut u64) = 1
+    } else {
+        index = 0
+    }
+    thread_unlock((&NT_TAB_LOCK) as *mut u64)
+    return index
+}
+
+fn __nt_slot_release(tcb: u64) {
+    let gen: *mut u64 = (tcb +% NT_GEN) as *mut u64
+    *gen = (*gen +% 1) & NT_INDEX_MASK
+    // Atomic so that the new generation is visible before the entry is free.
+    __atomic_swap((tcb +% NT_USED) as *mut u64, 1, 0)
+}
+
+// The table entry a handle names, 0 when the handle is unknown or stale.
+fn __nt_slot_of(h: u64) -> u64 {
+    let index: u64 = h & NT_INDEX_MASK
+    if index == 0 || index >= NT_SLOTS {
         return 0
     }
+    let tcb: u64 = __nt_slot_addr(index)
+    if *((tcb +% NT_USED) as *mut u64) == 0 || *((tcb +% NT_GEN) as *mut u64) != h >> NT_GEN_SHIFT {
+        return 0
+    }
+    return tcb
+}
+
+fn thread_start(kind: u64, arg: u64) -> u64 {
+    let index: u64 = __nt_slot_take()
+    if index == 0 {
+        return 0
+    }
+    let tcb: u64 = __nt_slot_addr(index)
     let sp: u64 = __nt_map(NT_STACK_BYTES)
     if sp == 0 {
-        __nt_unmap(tcb, NT_PAGE)
+        __nt_slot_release(tcb)
         return 0
     }
     syscall(NT_SYS_MPROTECT, sp as i64, NT_PAGE as i64, 0, 0, 0, 0)
@@ -52,28 +105,30 @@ fn thread_start(kind: u64, arg: u64) -> u64 {
     *((tcb +% NT_RESULT) as *mut u64) = 0
     *((tcb +% NT_TID) as *mut u64) = 0
     *((tcb +% NT_STACK) as *mut u64) = sp
+    let generation: u64 = *((tcb +% NT_GEN) as *mut u64)
     let top: u64 = sp +% NT_STACK_BYTES -% NT_TOP_RESERVE
     let r: i64 = __thread_start(tcb, top, (tcb +% NT_TID) as *mut u8)
     if r <= 0 {
         __nt_unmap(sp, NT_STACK_BYTES)
-        __nt_unmap(tcb, NT_PAGE)
+        __nt_slot_release(tcb)
         return 0
     }
-    return tcb
+    return (generation << NT_GEN_SHIFT) | index
 }
 
 fn thread_wait(h: u64) -> u64 {
-    if h == 0 {
+    let tcb: u64 = __nt_slot_of(h)
+    if tcb == 0 {
         return 0
     }
-    var t: u32 = *((h +% NT_TID) as *mut u32)
+    var t: u32 = *((tcb +% NT_TID) as *mut u32)
     while t != 0 {
-        syscall(NT_SYS_FUTEX, (h +% NT_TID) as i64, 0, t as i64, 0, 0, 0)
-        t = *((h +% NT_TID) as *mut u32)
+        syscall(NT_SYS_FUTEX, (tcb +% NT_TID) as i64, 0, t as i64, 0, 0, 0)
+        t = *((tcb +% NT_TID) as *mut u32)
     }
-    let r: u64 = *((h +% NT_RESULT) as *mut u64)
-    __nt_unmap(*((h +% NT_STACK) as *mut u64), NT_STACK_BYTES)
-    __nt_unmap(h, NT_PAGE)
+    let r: u64 = *((tcb +% NT_RESULT) as *mut u64)
+    __nt_unmap(*((tcb +% NT_STACK) as *mut u64), NT_STACK_BYTES)
+    __nt_slot_release(tcb)
     return r
 }
 
