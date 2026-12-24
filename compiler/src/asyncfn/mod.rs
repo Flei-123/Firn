@@ -99,8 +99,9 @@ pub(crate) fn make_async(p: &mut Parser, mut d: FnDecl) -> Option<FnDecl> {
 /// End of a module: the rules about where `.await` may stand, and `async fn main`.
 pub(crate) fn expand(prog: &mut Program, p: &mut Parser) {
     for f in &prog.funcs {
+        check_closures(&f.body, p);
         if is_async(f) {
-            check_positions(&f.body, p);
+            check_defers(&f.body, p);
         } else {
             for sp in await_spans(&f.body) {
                 p.dg.error_help(sp, "`.await` outside of an `async fn`", "mark the enclosing function `async fn`");
@@ -111,33 +112,37 @@ pub(crate) fn expand(prog: &mut Program, p: &mut Parser) {
     prog.expr_count = p.next_id;
 }
 
-/// Every `.await` of `b`, lambda bodies included.
+/// Every `.await` of `b` outside its closures.
 fn await_spans(b: &Block) -> Vec<Span> {
     let mut out = Vec::new();
-    let mut lambdas = Vec::new();
-    crate::refparam::walk_exprs(b, &mut |e| match &e.kind {
-        ExprKind::Field(_, name, sp) if name == AWAIT => out.push(*sp),
-        ExprKind::Lambda(l) => lambdas.push(l.body.clone()),
-        _ => {}
+    crate::refparam::walk_exprs(b, &mut |e| {
+        if let ExprKind::Field(_, name, sp) = &e.kind {
+            if name == AWAIT {
+                out.push(*sp);
+            }
+        }
     });
-    for body in &lambdas {
-        out.extend(await_spans(body));
-    }
     out
 }
 
-/// A `defer` runs while a cancelled function is being left, a lambda is a
-/// function of its own: neither can wait.
-fn check_positions(body: &Block, p: &mut Parser) {
-    let mut lambdas = Vec::new();
+/// A closure is a plain function of its own: it cannot wait.
+fn check_closures(body: &Block, p: &mut Parser) {
+    let mut inner = Vec::new();
     crate::refparam::walk_exprs(body, &mut |e| {
         if let ExprKind::Lambda(l) = &e.kind {
-            lambdas.push(l.body.clone());
+            inner.push(l.body.clone());
         }
     });
-    for sp in lambdas.iter().flat_map(await_spans) {
-        p.dg.error(sp, "`.await` inside a closure is not supported");
+    for b in &inner {
+        for sp in await_spans(b) {
+            p.dg.error(sp, "`.await` inside a closure is not supported");
+        }
+        check_closures(b, p);
     }
+}
+
+/// A `defer` runs while a cancelled function is being left.
+fn check_defers(body: &Block, p: &mut Parser) {
     for_each_defer(body, &mut |s| {
         for sp in await_spans(&Block { stmts: vec![s.clone()], span: s.span(), end: s.span() }) {
             p.dg.error(sp, "`.await` inside `defer` is not supported");

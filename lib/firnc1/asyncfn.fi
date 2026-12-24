@@ -1,353 +1,202 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/firnc1/asyncfn.fi -- `async fn` / `.await` (r1591, r1592, r1615), the
-// firnc1 twin of compiler/src/asyncfn/. The parser drives it: `prepare`
-// builds the states of one body, asyncgen writes the machine as source, the
-// parser reads that source, and `splice` moves the user's statements into it.
+// lib/firnc1/asyncfn.fi -- the rules of `async fn` that need the whole file,
+// the firnc1 twin of compiler/src/asyncfn/mod.rs. The parser reads `async fn`
+// itself (`Fut[T]` signature, the tree's async mark); here: where `.await` may
+// stand and `async fn main`.
 
 import rt
 import vec
 import ast
 import intern
+import lexer
 import astwalk
-import asyncgraph
-import asyncsplit
+import parser
+import asynctype
 
-export { prepare, frame_locals, splice }
+export { run, is_await }
 
-fn tree(g: *mut asyncgraph.Graph) -> *mut ast.Tree { unsafe { return (*g).b as *mut ast.Tree } }
-
-// Cuts the body into states; the parameters are locals of the first one.
-fn prepare(g: *mut asyncgraph.Graph, poff: u32, plen: u32, body: u32) {
-    unsafe {
-        let b: *mut ast.Tree = tree(g)
-        (*g).cur = asyncgraph.new_state(g)
-        var i: u32 = 0
-        while i < plen {
-            let at: u32 = poff + i
-            let l: u32 = asyncgraph.declare(g, ast.param_name(b, at), ast.param_ty(b, at), 0,
-                ast.param_pos(b, at))
-            vec_set[u32](&(*g).l_param, l as usize, 1)
-            let last: usize = vec_len[u32](&(*g).decl_state) - 1
-            vec_shorten[u32](&(*g).decl_state, last)
-            vec_shorten[u32](&(*g).decl_local, last)
-            i = i + 1
-        }
-        // the first state sees the parameters without having declared them
-        vec_set[u32](&(*g).st_vis_off, 0, vec_len[u32](&(*g).pool) as u32)
-        vec_set[u32](&(*g).st_vis_len, 0, plen)
-        i = 0
-        while i < plen {
-            vec_push[u32](&(*g).pool, i)
-            i = i + 1
-        }
-        asyncsplit.split_body(g, body)
+fn run(p: *mut parser.Parser) {
+    let first: usize = ast.fn_count(parser.par_tree(p))
+    parser.par_run(p)
+    if parser.par_error(p) > 0 || parser.par_not_core(p) {
+        return
+    }
+    let end: usize = ast.fn_count(parser.par_tree(p))
+    var f: usize = first
+    while f < end {
+        check(p, f)
+        f = f + 1
+    }
+    if parser.par_error(p) == 0 {
+        wrap_main(p, first, end)
     }
 }
 
-// every expression of the user code in state `k`
-fn state_exprs(g: *mut asyncgraph.Graph, k: usize, out: *mut Vec[u32]) {
-    unsafe {
-        let b: *mut ast.Tree = tree(g)
-        var i: usize = 0
-        while i < vec_len[u32](&(*g).item_state) {
-            if vec_at[u32](&(*g).item_state, i) as usize == k {
-                astwalk.stmt_exprs(b, vec_at[u32](&(*g).item_stmt, i), out)
-            }
-            i = i + 1
-        }
-        astwalk.expr_exprs(b, vec_at[u32](&(*g).st_expr, k), out)
-        if vec_at[u32](&(*g).st_take, k) == asyncgraph.TAKE_ASSIGN {
-            astwalk.expr_exprs(b, vec_at[u32](&(*g).st_take_x, k), out)
-        }
-    }
+fn names(p: *mut parser.Parser) -> *mut intern.Interner {
+    return lexer.lex_names(parser.par_lex(p))
 }
 
-fn mentions(g: *mut asyncgraph.Graph, list: *mut Vec[u32], name: u32) -> bool {
-    let b: *mut ast.Tree = tree(g)
+fn name_is(p: *mut parser.Parser, nr: u32, text: str) -> bool {
+    unsafe { return intern.intern_equal(names(p), nr, text.p as u64, text.n) }
+}
+
+fn name_nr(p: *mut parser.Parser, text: str) -> u32 {
+    unsafe { return intern.intern_number(names(p), text.p as u64, text.n) as u32 }
+}
+
+fn say(p: *mut parser.Parser, pos: u64, text: str) {
+    unsafe { parser.par_complain_at(p, pos, text.p as u64, text.n) }
+}
+
+fn is_await(b: *mut ast.Tree, it: u64, e: u32) -> bool {
+    return ast.e_kind(b, e) == ast.E_FIELD
+    && asynctype.is_await_name(it as *mut intern.Interner, ast.e_b(b, e))
+}
+
+// The first `.await` among the expressions of `list` (NOTHING: none).
+fn first_await(p: *mut parser.Parser, list: *mut Vec[u32]) -> u32 {
+    let b: *mut ast.Tree = parser.par_tree(p)
     var i: usize = 0
     while i < vec_len[u32](list) {
-        let e: u32 = vec_at[u32](list, i)
-        let k: u32 = ast.e_kind(b, e)
-        // a call may go through a local holding a function value
-        if (k == ast.E_ID || k == ast.E_CALL) && ast.e_a(b, e) == name {
-            return true
+        if is_await(b, names(p) as u64, vec_at[u32](list, i)) {
+            return vec_at[u32](list, i)
         }
         i = i + 1
     }
-    return false
+    return ast.NOTHING
 }
 
-// The locals that must live in the frame: parameters and whatever a state
-// names without having declared it.
-fn mark_framed(g: *mut asyncgraph.Graph, framed: *mut Vec[u32]) {
+fn is_closure(p: *mut parser.Parser, f: usize) -> bool {
+    var head: str = "__closure#"
     unsafe {
-        var i: usize = 0
-        while i < vec_len[u32](&(*g).l_name) {
-            vec_push[u32](framed, vec_at[u32](&(*g).l_param, i))
-            i = i + 1
-        }
-        var k: usize = 0
-        while k < vec_len[u32](&(*g).st_term) {
-            var list: Vec[u32] = vec_new[u32]()
-            state_exprs(g, k, &list)
-            let off: u32 = vec_at[u32](&(*g).st_vis_off, k)
-            var v: u32 = 0
-            while v < vec_at[u32](&(*g).st_vis_len, k) {
-                let l: u32 = vec_at[u32](&(*g).pool, (off + v) as usize)
-                if mentions(g, &list, vec_at[u32](&(*g).l_name, l as usize)) {
-                    vec_set[u32](framed, l as usize, 1)
-                }
-                v = v + 1
-            }
-            vec_free[u32](&list)
-            k = k + 1
-        }
+        return intern.intern_prefix(names(p), ast.fn_name(parser.par_tree(p), f), head.p as u64, head.n)
     }
 }
 
-fn same_type(b: *mut ast.Tree, x: u32, y: u32) -> bool {
-    if x == y {
-        return true
-    }
-    let k: u32 = ast.t_kind(b, x)
-    if k != ast.t_kind(b, y) {
-        return false
-    }
-    if k == ast.T_NAME {
-        return ast.t_a(b, x) == ast.t_a(b, y)
-    }
-    if k == ast.T_PTR || k == ast.T_ARR {
-        return ast.t_b(b, x) == ast.t_b(b, y) && same_type(b, ast.t_a(b, x), ast.t_a(b, y))
-    }
-    return false
-}
-
-// two framed locals called like `l` alive in one state
-fn shadows(g: *mut asyncgraph.Graph, framed: *mut Vec[u32], l: u32) -> bool {
-    unsafe {
-        let name: u32 = vec_at[u32](&(*g).l_name, l as usize)
-        var k: usize = 0
-        while k < vec_len[u32](&(*g).st_term) {
-            let off: u32 = vec_at[u32](&(*g).st_vis_off, k)
-            var seen: bool = false
-            var same: u32 = 0
-            var v: u32 = 0
-            while v < vec_at[u32](&(*g).st_vis_len, k) {
-                let o: u32 = vec_at[u32](&(*g).pool, (off + v) as usize)
-                if o == l {
-                    seen = true
-                }
-                if vec_at[u32](framed, o as usize) == 1 && vec_at[u32](&(*g).l_name, o as usize) == name {
-                    same = same + 1
-                }
-                v = v + 1
-            }
-            if seen && same + declared_alike(g, framed, k, name) > 1 {
-                return true
-            }
-            k = k + 1
-        }
-        return false
-    }
-}
-
-fn declared_alike(g: *mut asyncgraph.Graph, framed: *mut Vec[u32], k: usize, name: u32) -> u32 {
-    unsafe {
-        var n: u32 = 0
-        var i: usize = 0
-        while i < vec_len[u32](&(*g).decl_state) {
-            let l: usize = vec_at[u32](&(*g).decl_local, i) as usize
-            if vec_at[u32](&(*g).decl_state, i) as usize == k && vec_at[u32](framed, l) == 1
-            && vec_at[u32](&(*g).l_name, l) == name {
-                n = n + 1
-            }
-            i = i + 1
-        }
-        return n
-    }
-}
-
-fn add_field(g: *mut asyncgraph.Graph, framed: *mut Vec[u32], fields: *mut Vec[u32], l: u32) {
-    unsafe {
-        let b: *mut ast.Tree = tree(g)
-        let name: u32 = vec_at[u32](&(*g).l_name, l as usize)
-        let t: u32 = vec_at[u32](&(*g).l_ty, l as usize)
-        let pos: u64 = vec_at[u64](&(*g).l_pos, l as usize)
-        if t == ast.NOTHING {
-            asyncgraph.fail(g, asyncgraph.ERR_UNTYPED, pos, name)
-            return
-        }
-        if shadows(g, framed, l) {
-            asyncgraph.fail(g, asyncgraph.ERR_TWICE, pos, name)
-            return
-        }
-        var i: usize = 0
-        while i < vec_len[u32](fields) {
-            let o: usize = vec_at[u32](fields, i) as usize
-            if vec_at[u32](&(*g).l_name, o) == name {
-                if !same_type(b, vec_at[u32](&(*g).l_ty, o), t) {
-                    asyncgraph.fail(g, asyncgraph.ERR_TWICE, pos, name)
-                }
-                return
-            }
-            i = i + 1
-        }
-        vec_push[u32](fields, l)
-    }
-}
-
-// Which locals go into the frame (`framed`) and one local per field.
-fn frame_locals(g: *mut asyncgraph.Graph, framed: *mut Vec[u32], fields: *mut Vec[u32]) {
-    unsafe {
-        mark_framed(g, framed)
-        var l: usize = 0
-        while l < vec_len[u32](&(*g).l_name) && (*g).err == asyncgraph.ERR_NONE {
-            if vec_at[u32](framed, l) == 1 {
-                add_field(g, framed, fields, l as u32)
-            }
-            l = l + 1
-        }
-    }
-}
-
-// The number behind `head` in the name `nr`; -1: a different name.
-fn number_after(g: *mut asyncgraph.Graph, nr: u32, head: str) -> i64 {
-    unsafe {
-        let it: *mut intern.Interner = (*g).it as *mut intern.Interner
-        if !intern.intern_prefix(it, nr, head.p as u64, head.n) {
-            return -1
-        }
-        let p: u64 = intern.intern_ptr(it, nr)
-        let n: usize = intern.intern_length(it, nr)
-        var i: usize = head.n
-        var v: i64 = 0
-        if i >= n {
-            return -1
-        }
-        while i < n {
-            let c: u8 = *((p + i as u64) as *mut u8)
-            if c < 48 as u8 || c > 57 as u8 {
-                return -1
-            }
-            v = v * 10 + (c - 48 as u8) as i64
-            i = i + 1
-        }
-        return v
-    }
-}
-
-fn push_items(g: *mut asyncgraph.Graph, k: usize, out: *mut Vec[u32]) {
-    unsafe {
-        var i: usize = 0
-        while i < vec_len[u32](&(*g).item_state) {
-            if vec_at[u32](&(*g).item_state, i) as usize == k {
-                vec_push[u32](out, vec_at[u32](&(*g).item_stmt, i))
-            }
-            i = i + 1
-        }
-    }
-}
-
-// `target = __bv` for the state that consumes into an assignment
-fn assign_taken(g: *mut asyncgraph.Graph, k: usize) -> u32 {
-    unsafe {
-        let b: *mut ast.Tree = tree(g)
-        let target: u32 = vec_at[u32](&(*g).st_take_x, k)
-        var w: [u8; 4] = "__bv"
-        let value: u32 = ast.expr_new(b, ast.E_ID, asyncgraph.name_nr((*g).it, (&w[0]) as u64, 4), 0, 0, 0)
-        ast.expr_pos_set(b, value, ast.expr_pos(b, target))
-        let s: u32 = ast.stmt_new(b, ast.S_ZUW, target, value, 0, 0)
-        ast.stmt_pos_set(b, s, ast.expr_pos(b, target))
-        return s
-    }
-}
-
-// a marker call `__splice_K()` / `__splice_bK()`: appends what it stands for
-fn expand_marker(g: *mut asyncgraph.Graph, s: u32, out: *mut Vec[u32]) -> bool {
-    let b: *mut ast.Tree = tree(g)
-    if ast.s_kind(b, s) != ast.S_EXPR {
-        return false
-    }
-    let e: u32 = ast.s_a(b, s)
-    if ast.e_kind(b, e) != ast.E_CALL || ast.e_c(b, e) != 0 {
-        return false
-    }
-    let assign: i64 = number_after(g, ast.e_a(b, e), "__splice_b")
-    if assign >= 0 {
-        vec_push[u32](out, assign_taken(g, assign as usize))
-        return true
-    }
-    let k: i64 = number_after(g, ast.e_a(b, e), "__splice_")
-    if k < 0 {
-        return false
-    }
-    push_items(g, k as usize, out)
-    return true
-}
-
-// the user's expression where the generated code has `__xK`
-fn fill(g: *mut asyncgraph.Graph, s: u32) {
-    let b: *mut ast.Tree = tree(g)
-    let k: u32 = ast.s_kind(b, s)
-    var value: u32 = ast.NOTHING
-    if k == ast.S_LET {
-        value = ast.s_c(b, s)
-    } else if k == ast.S_ZUW {
-        value = ast.s_b(b, s)
-    }
-    if value == ast.NOTHING || ast.e_kind(b, value) != ast.E_ID {
+// Closures are functions of their own in this tree, so one loop covers them.
+fn check(p: *mut parser.Parser, f: usize) {
+    let b: *mut ast.Tree = parser.par_tree(p)
+    if ast.fn_async(b, f) != 0 {
+        check_defers(p, ast.fn_body(b, f))
         return
     }
-    let state: i64 = number_after(g, ast.e_a(b, value), "__x")
-    if state < 0 {
+    var list: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&list)
+    astwalk.block_exprs(b, ast.fn_body(b, f), &list)
+    let at: u32 = first_await(p, &list)
+    if at == ast.NOTHING {
         return
     }
-    if k == ast.S_LET {
-        unsafe { ast.s_c_set(b, s, vec_at[u32](&(*g).st_expr, state as usize)) }
+    if is_closure(p, f) {
+        say(p, ast.expr_aux(b, at), "`.await` inside a closure is not supported")
     } else {
-        unsafe { ast.s_b_set(b, s, vec_at[u32](&(*g).st_expr, state as usize)) }
+        say(p, ast.expr_aux(b, at), "`.await` outside of an `async fn`")
     }
 }
 
-fn splice_block(g: *mut asyncgraph.Graph, bi: u32) {
-    let b: *mut ast.Tree = tree(g)
-    var out: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&out)
-    let off: u32 = ast.b_off(b, bi)
+// A `defer` runs while a cancelled function is being left.
+fn check_defers(p: *mut parser.Parser, bi: u32) {
+    let b: *mut ast.Tree = parser.par_tree(p)
     var i: u32 = 0
     while i < ast.b_len(b, bi) {
-        let s: u32 = ast.slist_at(b, off + i)
-        if !expand_marker(g, s, &out) {
-            fill(g, s)
-            vec_push[u32](&out, s)
+        check_defers_in(p, ast.slist_at(b, ast.b_off(b, bi) + i))
+        i = i + 1
+    }
+}
+
+fn check_defers_in(p: *mut parser.Parser, s: u32) {
+    if s == ast.NOTHING {
+        return
+    }
+    let b: *mut ast.Tree = parser.par_tree(p)
+    let k: u32 = ast.s_kind(b, s)
+    if k == ast.S_DEFER || k == ast.S_ERRDEFER {
+        var list: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&list)
+        astwalk.stmt_exprs(b, ast.s_a(b, s), &list)
+        let at: u32 = first_await(p, &list)
+        if at != ast.NOTHING {
+            say(p, ast.expr_aux(b, at), "`.await` inside `defer` is not supported")
+        }
+    } else if k == ast.S_IF {
+        check_defers(p, ast.s_b(b, s))
+        check_defers_in(p, ast.s_c(b, s))
+    } else if k == ast.S_WHILE {
+        check_defers(p, ast.s_b(b, s))
+    } else if k == ast.S_FOR {
+        check_defers(p, ast.s_d(b, s))
+    } else if k == ast.S_BLOCK {
+        check_defers(p, ast.s_a(b, s))
+    }
+}
+
+fn find_async_main(p: *mut parser.Parser, first: usize, end: usize) -> i64 {
+    let b: *mut ast.Tree = parser.par_tree(p)
+    var f: usize = first
+    while f < end {
+        if ast.fn_async(b, f) != 0 && name_is(p, ast.fn_name(b, f), "main") {
+            return f as i64
+        }
+        f = f + 1
+    }
+    return -1
+}
+
+// The name `import async.fut` is used under (NOTHING: not imported).
+fn future_module(p: *mut parser.Parser) -> u32 {
+    let b: *mut ast.Tree = parser.par_tree(p)
+    var i: usize = 0
+    while i < ast.imp_count(b) {
+        if name_is(p, ast.imp_path(b, i), "async.fut") {
+            return ast.imp_alias(b, i)
         }
         i = i + 1
     }
-    let start: u32 = ast.slist_start(b)
-    var k: usize = 0
-    while k < vec_len[u32](&out) {
-        ast.slist_add(b, vec_at[u32](&out, k))
-        k = k + 1
-    }
-    ast.block_set(b, bi, start, vec_len[u32](&out) as u32)
+    return ast.NOTHING
 }
 
-// The functions from `first` on are the generated ones; `blocks` holds one
-// block per nested jump.
-fn splice(g: *mut asyncgraph.Graph, first: usize, blocks: *mut Vec[u32]) {
-    unsafe {
-        let b: *mut ast.Tree = tree(g)
-        var j: usize = 0
-        while j < vec_len[u32](blocks) {
-            let s: u32 = vec_at[u32](&(*g).j_stmt, j)
-            ast.s_kind_set(b, s, ast.S_BLOCK)
-            ast.s_a_set(b, s, vec_at[u32](blocks, j))
-            j = j + 1
-        }
-        var f: usize = first
-        while f < ast.fn_count(b) {
-            splice_block(g, ast.fn_body(b, f))
-            f = f + 1
-        }
+// `async fn main` becomes the body of a plain `main` that runs the loop.
+fn wrap_main(p: *mut parser.Parser, first: usize, end: usize) {
+    let found: i64 = find_async_main(p, first, end)
+    if found < 0 {
+        return
     }
+    let f: usize = found as usize
+    let b: *mut ast.Tree = parser.par_tree(p)
+    if ast.fn_plen(b, f) != 0 {
+        say(p, ast.fn_pos(b, f), "'async fn main' takes no parameters")
+        return
+    }
+    let alias: u32 = future_module(p)
+    if alias == ast.NOTHING {
+        say(p, ast.fn_pos(b, f), "'async fn main' needs the futures runtime")
+        return
+    }
+    ast.fn_name_set(b, f, name_nr(p, "__async_main"))
+    var source: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&source)
+    var head: str = "fn main() -> i32 {\n    return "
+    var tail: str = ".run_main(__async_main())\n}\n"
+    let it: *mut intern.Interner = names(p)
+    unsafe { rt.buf_push_bytes(&source, head.p as u64, head.n) }
+    rt.buf_push_bytes(&source, intern.intern_ptr(it, alias), intern.intern_length(it, alias))
+    unsafe { rt.buf_push_bytes(&source, tail.p as u64, tail.n) }
+    read_generated(p, &source)
+}
+
+// Source written by the compiler is read by the parser of the module it
+// belongs to: same tree, registries and renaming.
+fn read_generated(p: *mut parser.Parser, source: *mut rt.Buf) {
+    var label: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&label)
+    var text: str = "<async main>"
+    unsafe { rt.buf_push_bytes(&label, text.p as u64, text.n) }
+    let l: *mut lexer.Lexer = parser.par_fragment_lexer(p, source, &label)
+    defer parser.free_fragment_lexer(l)
+    let b: *mut ast.Tree = parser.par_tree(p)
+    let file: u32 = ast.file_add(b, rt.buf_ptr(&label), rt.buf_len(&label))
+    ast.file_generated_add(b, file)
+    var saved: parser.Fragment = parser.par_fragment_enter(p, l, file)
+    let read: bool = parser.par_item(p)
+    parser.par_fragment_leave(p, &saved)
 }

@@ -1,473 +1,478 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/firnc1/asyncsplit.fi -- cuts an async body into states: a state ends at
-// an `.await`, at a jump or where control flow containing an `.await` forks or
-// joins (twin of compiler/src/asyncfn/cfg.rs).
+// lib/firnc1/asyncsplit.fi -- cuts a lowered async body into a coroutine, the
+// firnc1 twin of compiler/src/asyncfn/split.rs. `f` becomes:
+//
+//   * `f` (stub): makes the coroutine, runs the body to its first suspension
+//     and returns the future;
+//   * `f__coro`: the body. Its `alloca`s live in the coroutine frame, every
+//     suspend point is a `return`, and it starts with a switch on the state;
+//   * `f__resume`: what the runtime calls to continue.
 
 import rt
 import vec
-import ast
-import asyncgraph
-import asynchoist
-import astwalk
+import intern
+import fir
+import firedit
+import firlive
 
-export { split_body }
+export { run }
 
-// the numbering of E_BIN (parser.fi)
-const B_EQ: u32 = 10
-const B_LT: u32 = 12
-const B_LE: u32 = 13
+// offsets into `Coro` of lib/async/coro.fi (the frame address is at 0)
+const STATE_OFFSET: u64 = 8
+const RESULT_OFFSET: u64 = 16
+const FINISHED: u64 = 18446744073709551615
 
-// The body of the async fn, starting in a fresh state.
-fn split_body(g: *mut asyncgraph.Graph, body: u32) {
-    split_block(g, body)
+struct Split {
+    f: *mut fir.Fir
+    it: *mut intern.Interner
+    fi: u32
+    sret: bool
+    frame: u32
+    state: u32
+    result: u32
+    used: u64
 }
 
-fn tree(g: *mut asyncgraph.Graph) -> *mut ast.Tree { unsafe { return (*g).b as *mut ast.Tree } }
-
-fn split_block(g: *mut asyncgraph.Graph, bi: u32) {
-    unsafe {
-        let b: *mut ast.Tree = tree(g)
-        let depth: usize = vec_len[u32](&(*g).scope)
-        let off: u32 = ast.b_off(b, bi)
-        var i: u32 = 0
-        while i < ast.b_len(b, bi) {
-            split_stmt(g, ast.slist_at(b, off + i))
-            i = i + 1
-        }
-        vec_shorten[u32](&(*g).scope, depth)
-    }
+fn name_nr(it: *mut intern.Interner, text: str) -> u32 {
+    unsafe { return intern.intern_number(it, text.p as u64, text.n) as u32 }
 }
 
-fn split_stmt(g: *mut asyncgraph.Graph, s: u32) {
-    if asyncgraph.awaits_in(g, s) == ast.NOTHING {
-        plain(g, s)
-        return
-    }
-    var pre: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&pre)
-    asynchoist.hoist_stmt(g, s, &pre)
-    vec_push[u32](&pre, s)
-    var i: usize = 0
-    while i < vec_len[u32](&pre) {
-        lowered(g, vec_at[u32](&pre, i))
-        i = i + 1
-    }
+fn suffixed(it: *mut intern.Interner, name: u32, suffix: str) -> u32 {
+    var b: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&b)
+    rt.buf_push_bytes(&b, intern.intern_ptr(it, name), intern.intern_length(it, name))
+    unsafe { rt.buf_push_bytes(&b, suffix.p as u64, suffix.n) }
+    return intern.intern_number(it, rt.buf_ptr(&b), rt.buf_len(&b)) as u32
 }
 
-fn is_await(g: *mut asyncgraph.Graph, e: u32) -> bool {
-    unsafe { return e != ast.NOTHING && asyncgraph.is_await(tree(g), (*g).it, e) }
+fn add(s: *mut Split, bb: u32, kind: u32, ty: u32, a: u32, b: u32, number: u64) -> u32 {
+    return fir.inst_add((*s).f, (*s).fi, bb, kind, ty, a, b, 0, number, 0, 0)
 }
 
-// A statement whose nested awaits have been hoisted already.
-fn lowered(g: *mut asyncgraph.Graph, s: u32) {
-    let at: u32 = asyncgraph.awaits_in(g, s)
-    if at == ast.NOTHING {
-        plain(g, s)
-        return
-    }
-    let b: *mut ast.Tree = tree(g)
-    let k: u32 = ast.s_kind(b, s)
-    if (k == ast.S_LET || k == ast.S_VAR) && is_await(g, ast.s_c(b, s)) {
-        await_let(g, s)
-    } else if k == ast.S_ZUW && is_await(g, ast.s_b(b, s)) {
-        await_assign(g, s)
-    } else if k == ast.S_EXPR && is_await(g, ast.s_a(b, s)) {
-        await_discard(g, s)
-    } else if k == ast.S_RET && is_await(g, ast.s_a(b, s)) {
-        unsafe { await_point(g, ast.s_a(b, s), (*g).ret, asyncgraph.TAKE_RETURN, 0, 0) }
-    } else if k == ast.S_IF {
-        if_stmt(g, ast.s_a(b, s), ast.s_b(b, s), ast.s_c(b, s))
-    } else if k == ast.S_WHILE {
-        while_stmt(g, ast.s_a(b, s), ast.s_b(b, s))
-    } else if k == ast.S_FOR {
-        for_stmt(g, s)
-    } else if k == ast.S_BLOCK {
-        split_block(g, ast.s_a(b, s))
-    } else {
-        asyncgraph.fail(g, asyncgraph.ERR_POSITION, ast.expr_aux(b, at), 0)
-    }
+fn konst(s: *mut Split, bb: u32, ty: u32, v: u64) -> u32 {
+    return add(s, bb, fir.O_CONST, ty, 0, 0, v)
 }
 
-// The result type of `inner.await`: an async fn of this module, a function
-// returning `*mut Fut[T]`, or a name declared as one.
-fn future_of(g: *mut asyncgraph.Graph, inner: u32) -> u32 {
-    unsafe {
-        let b: *mut ast.Tree = tree(g)
-        let k: u32 = ast.e_kind(b, inner)
-        if k == ast.E_CALL {
-            var i: usize = 0
-            while i < vec_len[u32](&(*g).sig_name) {
-                if vec_at[u32](&(*g).sig_name, i) == ast.e_a(b, inner) {
-                    return vec_at[u32](&(*g).sig_ty, i)
-                }
-                i = i + 1
-            }
-            return ast.NOTHING
-        }
-        if k != ast.E_ID {
-            return ast.NOTHING
-        }
-        var t: u32 = asyncgraph.type_of_name(g, ast.e_a(b, inner))
-        if t != ast.NOTHING && ast.t_kind(b, t) == ast.T_PTR {
-            t = ast.t_a(b, t)
-        }
-        return asyncgraph.future_value(b, (*g).it, t)
-    }
+fn store(s: *mut Split, bb: u32, ty: u32, addr: u32, value: u32) {
+    fir.inst_void_add((*s).f, (*s).fi, bb, fir.O_STORE, ty, addr, value, 0, 0, 0, 0)
 }
 
-fn await_let(g: *mut asyncgraph.Graph, s: u32) {
-    let b: *mut ast.Tree = tree(g)
-    let awaited: u32 = ast.s_c(b, s)
-    var t: u32 = ast.s_b(b, s)
-    if t == ast.NOTHING {
-        t = future_of(g, ast.e_a(b, awaited))
-    }
-    if t == ast.NOTHING {
-        asyncgraph.fail(g, asyncgraph.ERR_INFER, ast.stmt_pos(b, s), 0)
-        return
-    }
-    var mutable: u32 = 0
-    if ast.s_kind(b, s) == ast.S_VAR {
-        mutable = 1
-    }
-    await_point(g, awaited, t, asyncgraph.TAKE_LET, ast.s_a(b, s), mutable)
+fn offset_by(s: *mut Split, bb: u32, base: u32, by: u64) -> u32 {
+    let off: u32 = konst(s, bb, fir.T_I64, by)
+    return add(s, bb, fir.O_PTRADD, fir.T_PTR, base, off, 0)
 }
 
-fn await_assign(g: *mut asyncgraph.Graph, s: u32) {
-    let b: *mut ast.Tree = tree(g)
-    let target: u32 = ast.s_a(b, s)
-    let awaited: u32 = ast.s_b(b, s)
-    var t: u32 = ast.NOTHING
-    if ast.e_kind(b, target) == ast.E_ID {
-        t = asyncgraph.type_of_name(g, ast.e_a(b, target))
+// A call in block 0 of `fi`; NONE for a `void` callee.
+fn call(f: *mut fir.Fir, fi: u32, ty: u32, name: u32, args: *mut Vec[u32]) -> u32 {
+    let aoff: u32 = fir.arg_start(f)
+    var k: usize = 0
+    while k < vec_len[u32](args) {
+        fir.arg_add(f, vec_at[u32](args, k))
+        k = k + 1
     }
-    if t == ast.NOTHING {
-        t = future_of(g, ast.e_a(b, awaited))
+    let n: u32 = vec_len[u32](args) as u32
+    if ty == fir.T_VOID {
+        fir.inst_void_add(f, fi, 0, fir.O_CALL, ty, name, 0, 0, 0, aoff, n)
+        return fir.NONE
     }
-    if t == ast.NOTHING {
-        asyncgraph.fail(g, asyncgraph.ERR_INFER, ast.stmt_pos(b, s), 0)
-        return
+    return fir.inst_add(f, fi, 0, fir.O_CALL, ty, name, 0, 0, 0, aoff, n)
+}
+
+// The next free place of the frame, as an offset value of the dispatch block.
+fn slot(s: *mut Split, size: u64, align: u64) -> u32 {
+    var a: u64 = align
+    if a < 1 {
+        a = 1
     }
-    await_point(g, awaited, t, asyncgraph.TAKE_ASSIGN, target, 0)
-}
-
-fn await_discard(g: *mut asyncgraph.Graph, s: u32) {
-    let b: *mut ast.Tree = tree(g)
-    let awaited: u32 = ast.s_a(b, s)
-    let t: u32 = future_of(g, ast.e_a(b, awaited))
-    if t == ast.NOTHING {
-        asyncgraph.fail(g, asyncgraph.ERR_INFER, ast.stmt_pos(b, s), 0)
-        return
+    (*s).used = ((*s).used + a - 1) / a * a
+    let off: u32 = konst(s, 0, fir.T_I64, (*s).used)
+    var n: u64 = size
+    if n < 1 {
+        n = 1
     }
-    await_point(g, awaited, t, asyncgraph.TAKE_DISCARD, 0, 0)
+    (*s).used = (*s).used + n
+    return off
 }
 
-// Ends the state with the future; the next one consumes it (`take`).
-fn await_point(g: *mut asyncgraph.Graph, awaited: u32, t: u32, take: u32, x: u32, mutable: u32) {
-    unsafe {
-        let b: *mut ast.Tree = tree(g)
-        let inner: u32 = ast.e_a(b, awaited)
-        var list: Vec[u32] = vec_new[u32]()
-        defer vec_free[u32](&list)
-        astwalk.expr_exprs(b, inner, &list)
-        let again: u32 = asyncgraph.first_await(b, (*g).it, &list)
-        if again != ast.NOTHING {
-            asyncgraph.fail(g, asyncgraph.ERR_POSITION, ast.expr_aux(b, again), 0)
-            return
-        }
-        let slot: u32 = vec_len[u32](&(*g).slot_ty) as u32
-        vec_push[u32](&(*g).slot_ty, t)
-        let from: u32 = (*g).cur
-        let next: u32 = asyncgraph.new_state(g)
-        asyncgraph.term_set(g, from, asyncgraph.TM_AWAIT, next, 0)
-        vec_set[u32](&(*g).st_expr, from as usize, inner)
-        (*g).cur = next
-        if take == asyncgraph.TAKE_LET {
-            asyncgraph.declare(g, x, t, mutable, ast.expr_pos(b, awaited))
-        }
-        vec_set[u32](&(*g).st_take, next as usize, take)
-        vec_set[u32](&(*g).st_take_x, next as usize, x)
-        vec_set[u32](&(*g).st_take_mut, next as usize, mutable)
-        vec_set[u32](&(*g).st_slot, next as usize, slot)
-        if take == asyncgraph.TAKE_RETURN {
-            close(g)
-        }
-    }
+// The entry block has to be free for the dispatch code.
+fn dispatch_values(s: *mut Split) {
+    var none: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&none)
+    let co: u32 = call((*s).f, (*s).fi, fir.T_PTR, name_nr((*s).it, "coro__current"), &none)
+    (*s).frame = add(s, 0, fir.O_LOAD, fir.T_PTR, co, 0, 0)
+    (*s).state = offset_by(s, 0, co, STATE_OFFSET)
+    let at: u32 = offset_by(s, 0, co, RESULT_OFFSET)
+    (*s).result = add(s, 0, fir.O_LOAD, fir.T_PTR, at, 0, 0)
 }
 
-// Code behind a `return` still has to be checked, in a state nothing jumps to.
-fn close(g: *mut asyncgraph.Graph) {
-    unsafe { vec_set[u32](&(*g).st_closed, (*g).cur as usize, 1) }
-    unsafe { (*g).cur = asyncgraph.new_state(g) }
-}
-
-fn jump_now(g: *mut asyncgraph.Graph, target: u32) {
-    unsafe { asyncgraph.term_set(g, (*g).cur, asyncgraph.TM_GOTO, target, 0) }
-    unsafe { (*g).cur = asyncgraph.new_state(g) }
-}
-
-// A statement that stays whole.
-fn plain(g: *mut asyncgraph.Graph, s: u32) {
-    unsafe {
-        let b: *mut ast.Tree = tree(g)
-        let k: u32 = ast.s_kind(b, s)
-        let depth: usize = vec_len[u32](&(*g).loop_cont)
-        if depth > 0 && k == ast.S_BREAK {
-            jump_now(g, vec_at[u32](&(*g).loop_brk, depth - 1))
-            return
-        }
-        if depth > 0 && k == ast.S_CONT {
-            jump_now(g, vec_at[u32](&(*g).loop_cont, depth - 1))
-            return
-        }
-        if k == ast.S_RET {
-            asyncgraph.add_item(g, s)
-            close(g)
-            return
-        }
-        if depth > 0 {
-            mark_jumps(g, s)
-        }
-        if k == ast.S_LET || k == ast.S_VAR {
-            var mutable: u32 = 0
-            if k == ast.S_VAR {
-                mutable = 1
-            }
-            asyncgraph.declare(g, ast.s_a(b, s), ast.s_b(b, s), mutable, ast.stmt_pos(b, s))
-        }
-        asyncgraph.add_item(g, s)
-    }
-}
-
-fn mark_block(g: *mut asyncgraph.Graph, bi: u32) {
-    let b: *mut ast.Tree = tree(g)
-    let off: u32 = ast.b_off(b, bi)
-    var i: u32 = 0
-    while i < ast.b_len(b, bi) {
-        mark_jumps(g, ast.slist_at(b, off + i))
-        i = i + 1
-    }
-}
-
-// Nested `break`/`continue` leave the state function; the splice turns them
-// into a state switch. Inner loops keep theirs.
-fn mark_jumps(g: *mut asyncgraph.Graph, s: u32) {
-    unsafe {
-        if s == ast.NOTHING {
-            return
-        }
-        let b: *mut ast.Tree = tree(g)
-        let k: u32 = ast.s_kind(b, s)
-        let depth: usize = vec_len[u32](&(*g).loop_cont)
-        if k == ast.S_BREAK || k == ast.S_CONT {
-            var target: u32 = vec_at[u32](&(*g).loop_brk, depth - 1)
-            if k == ast.S_CONT {
-                target = vec_at[u32](&(*g).loop_cont, depth - 1)
-            }
-            record_jump(g, s, target)
-        } else if k == ast.S_IF {
-            mark_block(g, ast.s_b(b, s))
-            mark_jumps(g, ast.s_c(b, s))
-        } else if k == ast.S_BLOCK {
-            mark_block(g, ast.s_a(b, s))
-        }
-    }
-}
-
-fn record_jump(g: *mut asyncgraph.Graph, s: u32, target: u32) {
-    unsafe {
-        vec_push[u32](&(*g).j_state, (*g).cur)
-        vec_push[u32](&(*g).j_stmt, s)
-        vec_push[u32](&(*g).j_target, target)
-        vec_push[u32](&(*g).j_off, vec_len[u32](&(*g).pool) as u32)
-        vec_push[u32](&(*g).j_len, vec_len[u32](&(*g).scope) as u32)
-        var i: usize = 0
-        while i < vec_len[u32](&(*g).scope) {
-            vec_push[u32](&(*g).pool, vec_at[u32](&(*g).scope, i))
-            i = i + 1
-        }
-    }
-}
-
-fn if_stmt(g: *mut asyncgraph.Graph, cond: u32, then: u32, els: u32) {
-    unsafe {
-        let from: u32 = (*g).cur
-        let then_at: u32 = asyncgraph.new_state(g)
-        (*g).cur = then_at
-        split_block(g, then)
-        let then_end: u32 = (*g).cur
-        let else_at: u32 = asyncgraph.new_state(g)
-        (*g).cur = else_at
-        if els != ast.NOTHING {
-            let depth: usize = vec_len[u32](&(*g).scope)
-            split_stmt(g, els)
-            vec_shorten[u32](&(*g).scope, depth)
-        }
-        let else_end: u32 = (*g).cur
-        let join: u32 = asyncgraph.new_state(g)
-        branch(g, from, cond, then_at, else_at)
-        asyncgraph.goto_if_open(g, then_end, join)
-        asyncgraph.goto_if_open(g, else_end, join)
-        (*g).cur = join
-    }
-}
-
-fn branch(g: *mut asyncgraph.Graph, from: u32, cond: u32, then_at: u32, else_at: u32) {
-    asyncgraph.term_set(g, from, asyncgraph.TM_BRANCH, then_at, else_at)
-    unsafe { vec_set[u32](&(*g).st_expr, from as usize, cond) }
-}
-
-fn while_stmt(g: *mut asyncgraph.Graph, cond: u32, body: u32) {
-    unsafe {
-        let b: *mut ast.Tree = tree(g)
-        let from: u32 = (*g).cur
-        let head: u32 = asyncgraph.new_state(g)
-        asyncgraph.term_set(g, from, asyncgraph.TM_GOTO, head, 0)
-        (*g).cur = head
-        var pre: Vec[u32] = vec_new[u32]()
-        defer vec_free[u32](&pre)
-        asynchoist.hoist_operand(g, cond, &pre)
-        var i: usize = 0
-        while i < vec_len[u32](&pre) {
-            lowered(g, vec_at[u32](&pre, i))
-            i = i + 1
-        }
-        let test: u32 = (*g).cur
-        let body_at: u32 = asyncgraph.new_state(g)
-        let exit: u32 = asyncgraph.new_state(g)
-        // `while true` has no way out but `break`: a branch to `exit` would make
-        // the code behind it look reachable
-        if ast.e_kind(b, cond) == ast.E_BOOL && ast.e_a(b, cond) == 1 {
-            asyncgraph.term_set(g, test, asyncgraph.TM_GOTO, body_at, 0)
+// Every `alloca` becomes an address in the frame, under its old value id.
+fn frame_allocas(s: *mut Split, start: u32) {
+    let f: *mut fir.Fir = (*s).f
+    var old: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&old)
+    firedit.insts_of(f, (*s).fi, start, &old)
+    var rest: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&rest)
+    var moved: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&moved)
+    var k: usize = 0
+    while k < vec_len[u32](&old) {
+        let nr: u32 = vec_at[u32](&old, k)
+        if fir.i_kind_of(f, nr) == fir.O_ALLOCA {
+            let off: u32 = slot(s, fir.i_number_of(f, nr), fir.i_alen_of(f, nr) as u64)
+            firedit.set_kind(f, nr, fir.O_PTRADD, (*s).frame, off)
+            vec_push[u32](&moved, nr)
         } else {
-            branch(g, test, cond, body_at, exit)
+            vec_push[u32](&rest, nr)
         }
-        loop_body(g, body_at, body, ast.NOTHING, head, exit)
+        k = k + 1
     }
+    firedit.set_insts(f, (*s).fi, start, &rest)
+    var entry: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&entry)
+    firedit.insts_of(f, (*s).fi, 0, &entry)
+    k = 0
+    while k < vec_len[u32](&moved) {
+        vec_push[u32](&entry, vec_at[u32](&moved, k))
+        k = k + 1
+    }
+    firedit.set_insts(f, (*s).fi, 0, &entry)
 }
 
-// `first`: the loop variable of a `for`, declared anew in every round.
-fn loop_body(g: *mut asyncgraph.Graph, at: u32, body: u32, first: u32, again: u32, exit: u32) {
-    unsafe {
-        (*g).cur = at
-        vec_push[u32](&(*g).loop_cont, again)
-        vec_push[u32](&(*g).loop_brk, exit)
-        let depth: usize = vec_len[u32](&(*g).scope)
-        if first != ast.NOTHING {
-            plain(g, first)
+fn redirect_inst(f: *mut fir.Fir, nr: u32, from: u32, to: u32) {
+    var places: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&places)
+    firedit.operand_places(f, nr, &places)
+    var k: usize = 0
+    while k < vec_len[u32](&places) {
+        if firedit.operand_at(f, nr, vec_at[u32](&places, k)) == from {
+            firedit.set_operand(f, nr, vec_at[u32](&places, k), to)
         }
-        split_block(g, body)
-        vec_shorten[u32](&(*g).scope, depth)
-        let left: usize = vec_len[u32](&(*g).loop_cont) - 1
-        vec_shorten[u32](&(*g).loop_cont, left)
-        vec_shorten[u32](&(*g).loop_brk, left)
-        asyncgraph.goto_if_open(g, (*g).cur, again)
-        (*g).cur = exit
+        k = k + 1
     }
 }
 
-fn typed_bound(g: *mut asyncgraph.Graph, e: u32) -> u32 {
-    let b: *mut ast.Tree = tree(g)
-    let k: u32 = ast.e_kind(b, e)
-    if k == ast.E_AS {
-        return ast.e_b(b, e)
-    }
-    if k == ast.E_ID {
-        return asyncgraph.type_of_name(g, ast.e_a(b, e))
-    }
-    return ast.NOTHING
-}
-
-fn range_ty(g: *mut asyncgraph.Graph, start: u32, end: u32) -> u32 {
-    let b: *mut ast.Tree = tree(g)
-    var t: u32 = typed_bound(g, start)
-    if t == ast.NOTHING {
-        t = typed_bound(g, end)
-    }
-    if t == ast.NOTHING && ast.e_kind(b, start) == ast.E_INT && ast.e_kind(b, end) == ast.E_INT {
-        var w: [u8; 3] = "i32"
-        unsafe { t = ast.ty_new(b, ast.T_NAME, asyncgraph.name_nr((*g).it, (&w[0]) as u64, 3), 0) }
-    }
-    return t
-}
-
-// `__for0` / `__end0`: the hidden counter and bound of a split `for`.
-fn hidden_name(g: *mut asyncgraph.Graph, head: u64, k: u32) -> u32 {
-    var text: rt.Buf = rt.buf_new()
-    defer rt.buf_free(&text)
-    rt.buf_push_bytes(&text, head, 5)
-    rt.buf_push_dec_u64(&text, k as u64)
-    unsafe { return asyncgraph.name_nr((*g).it, rt.buf_ptr(&text), rt.buf_len(&text)) }
-}
-
-fn name_at(g: *mut asyncgraph.Graph, name: u32, pos: u64) -> u32 {
-    let b: *mut ast.Tree = tree(g)
-    let e: u32 = ast.expr_new(b, ast.E_ID, name, 0, 0, 0)
-    ast.expr_pos_set(b, e, pos)
-    return e
-}
-
-fn compare(g: *mut asyncgraph.Graph, op: u32, a: u32, c: u32, pos: u64) -> u32 {
-    let b: *mut ast.Tree = tree(g)
-    let lhs: u32 = name_at(g, a, pos)
-    let rhs: u32 = name_at(g, c, pos)
-    let e: u32 = ast.expr_new(b, ast.E_BIN, op, lhs, rhs, 0)
-    ast.expr_pos_set(b, e, pos)
-    return e
-}
-
-fn let_stmt(g: *mut asyncgraph.Graph, kind: u32, name: u32, t: u32, init: u32, pos: u64) -> u32 {
-    let b: *mut ast.Tree = tree(g)
-    let s: u32 = ast.stmt_new(b, kind, name, t, init, 0)
-    ast.stmt_pos_set(b, s, pos)
-    return s
-}
-
-// A counted loop with a hidden counter, so that the loop variable stays
-// immutable. `..=` must not step past the end value: it may be the largest
-// one of its type, and the addition would panic.
-fn for_stmt(g: *mut asyncgraph.Graph, s: u32) {
-    unsafe {
-        let b: *mut ast.Tree = tree(g)
-        let pos: u64 = ast.stmt_pos(b, s)
-        let t: u32 = range_ty(g, ast.s_b(b, s), ast.s_c(b, s))
-        if t == ast.NOTHING {
-            asyncgraph.fail(g, asyncgraph.ERR_RANGE, pos, 0)
-            return
+// The value of an `sret` body is written through the coroutine.
+fn redirect(s: *mut Split, from: u32, to: u32) {
+    let f: *mut fir.Fir = (*s).f
+    var bb: u32 = 1
+    while bb < fir.block_count(f, (*s).fi) {
+        var n: u32 = 0
+        while n < fir.inst_count(f, (*s).fi, bb) {
+            redirect_inst(f, fir.inst_at(f, (*s).fi, bb, n), from, to)
+            n = n + 1
         }
-        let depth: usize = vec_len[u32](&(*g).scope)
-        var fw: [u8; 5] = "__for"
-        var ew: [u8; 5] = "__end"
-        let at: u32 = hidden_name(g, (&fw[0]) as u64, (*g).hidden)
-        let last: u32 = hidden_name(g, (&ew[0]) as u64, (*g).hidden)
-        (*g).hidden = (*g).hidden + 1
-        plain(g, let_stmt(g, ast.S_VAR, at, t, ast.s_b(b, s), pos))
-        plain(g, let_stmt(g, ast.S_LET, last, t, ast.s_c(b, s), pos))
-        let from: u32 = (*g).cur
-        let head: u32 = asyncgraph.new_state(g)
-        let body_at: u32 = asyncgraph.new_state(g)
-        let step: u32 = asyncgraph.new_state(g)
-        let exit: u32 = asyncgraph.new_state(g)
-        asyncgraph.term_set(g, from, asyncgraph.TM_GOTO, head, 0)
-        var op: u32 = B_LT
-        if ast.s_f(b, s) == 1 {
-            op = B_LE
+        if firedit.reads_value(f, (*s).fi, bb) && fir.b_t1_of(f, (*s).fi, bb) == from {
+            firedit.set_term(f, (*s).fi, bb, fir.b_term_of(f, (*s).fi, bb), to)
         }
-        branch(g, head, compare(g, op, at, last, pos), body_at, exit)
-        let first: u32 = let_stmt(g, ast.S_LET, ast.s_a(b, s), t, name_at(g, at, pos), pos)
-        loop_body(g, body_at, ast.s_d(b, s), first, step, exit)
-        var inc: u32 = step
-        if ast.s_f(b, s) == 1 {
-            (*g).cur = step
-            inc = asyncgraph.new_state(g)
-            branch(g, step, compare(g, B_EQ, at, last, pos), exit, inc)
+        bb = bb + 1
+    }
+}
+
+// Before every `return`: deliver the value and mark the coroutine finished.
+fn finish_returns(s: *mut Split) {
+    let f: *mut fir.Fir = (*s).f
+    var bb: u32 = 1
+    while bb < fir.block_count(f, (*s).fi) {
+        if fir.b_term_of(f, (*s).fi, bb) == fir.TERM_RET {
+            let v: u32 = fir.b_t1_of(f, (*s).fi, bb)
+            if v != fir.NONE && !(*s).sret {
+                store(s, bb, fir.val_ty(f, (*s).fi, v), (*s).result, v)
+            }
+            let done: u32 = konst(s, bb, fir.T_U64, FINISHED)
+            store(s, bb, fir.T_U64, (*s).state, done)
         }
-        (*g).cur = inc
-        let add: u32 = ast.stmt_new(b, ast.S_STEP, name_at(g, at, pos), 1, 0, 0)
-        ast.stmt_pos_set(b, add, pos)
-        asyncgraph.add_item(g, add)
-        asyncgraph.term_set(g, inc, asyncgraph.TM_GOTO, head, 0)
-        (*g).cur = exit
-        vec_shorten[u32](&(*g).scope, depth)
+        bb = bb + 1
+    }
+}
+
+// Removes the suspend marker of `bb`; false if there is none.
+fn take_marker(s: *mut Split, bb: u32, marker: u32) -> bool {
+    let f: *mut fir.Fir = (*s).f
+    var old: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&old)
+    firedit.insts_of(f, (*s).fi, bb, &old)
+    var rest: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&rest)
+    var found: bool = false
+    var k: usize = 0
+    while k < vec_len[u32](&old) {
+        let nr: u32 = vec_at[u32](&old, k)
+        if fir.i_kind_of(f, nr) == fir.O_CALL && fir.i_a_of(f, nr) == marker {
+            found = true
+        } else {
+            vec_push[u32](&rest, nr)
+        }
+        k = k + 1
+    }
+    if found {
+        firedit.set_insts(f, (*s).fi, bb, &rest)
+    }
+    return found
+}
+
+// Turns every suspend marker into "save the state and return". `points` gets
+// the blocks to continue in; state `k` (from 1) is the k-th of them.
+fn cut_suspends(s: *mut Split, points: *mut Vec[u32]) {
+    let f: *mut fir.Fir = (*s).f
+    let marker: u32 = name_nr((*s).it, "coro__suspend")
+    let ret: u32 = fir.f_ret_of(f, (*s).fi)
+    var bb: u32 = 1
+    while bb < fir.block_count(f, (*s).fi) {
+        if fir.b_term_of(f, (*s).fi, bb) == fir.TERM_BR && take_marker(s, bb, marker) {
+            vec_push[u32](points, fir.b_t1_of(f, (*s).fi, bb))
+            let k: u32 = konst(s, bb, fir.T_U64, vec_len[u32](points) as u64)
+            store(s, bb, fir.T_U64, (*s).state, k)
+            var zero: u32 = fir.NONE
+            if ret != fir.T_VOID {
+                zero = konst(s, bb, ret, 0)
+            }
+            firedit.set_term(f, (*s).fi, bb, fir.TERM_RET, zero)
+        }
+        bb = bb + 1
+    }
+}
+
+fn slot_of(slots: *mut Vec[u32], v: u32) -> u32 {
+    if v as usize >= vec_len[u32](slots) {
+        return fir.NONE
+    }
+    return vec_at[u32](slots, v as usize)
+}
+
+// A fresh copy of `v`, loaded from its frame slot and appended to `out`.
+fn reload(s: *mut Split, v: u32, addr: u32, out: *mut Vec[u32]) -> u32 {
+    let f: *mut fir.Fir = (*s).f
+    let nr: u32 = firedit.new_inst(f, (*s).fi, fir.O_LOAD, fir.val_ty(f, (*s).fi, v), addr, 0, 0)
+    vec_push[u32](out, nr)
+    return fir.i_dst_of(f, nr)
+}
+
+// Makes one instruction read its kept values from the frame.
+fn reload_operands(s: *mut Split, nr: u32, slots: *mut Vec[u32], out: *mut Vec[u32]) {
+    let f: *mut fir.Fir = (*s).f
+    var places: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&places)
+    firedit.operand_places(f, nr, &places)
+    var k: usize = 0
+    while k < vec_len[u32](&places) {
+        let v: u32 = firedit.operand_at(f, nr, vec_at[u32](&places, k))
+        let addr: u32 = slot_of(slots, v)
+        if addr != fir.NONE {
+            firedit.set_operand(f, nr, vec_at[u32](&places, k), reload(s, v, addr, out))
+        }
+        k = k + 1
+    }
+}
+
+fn reload_block(s: *mut Split, bb: u32, slots: *mut Vec[u32]) {
+    let f: *mut fir.Fir = (*s).f
+    var old: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&old)
+    firedit.insts_of(f, (*s).fi, bb, &old)
+    var out: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&out)
+    var k: usize = 0
+    while k < vec_len[u32](&old) {
+        let nr: u32 = vec_at[u32](&old, k)
+        reload_operands(s, nr, slots, &out)
+        vec_push[u32](&out, nr)
+        let made: u32 = fir.i_dst_of(f, nr)
+        if made != fir.NONE && slot_of(slots, made) != fir.NONE {
+            let ty: u32 = fir.val_ty(f, (*s).fi, made)
+            vec_push[u32](&out, firedit.new_void_inst(f, fir.O_STORE, ty, slot_of(slots, made), made))
+        }
+        k = k + 1
+    }
+    if firedit.reads_value(f, (*s).fi, bb) {
+        let v: u32 = fir.b_t1_of(f, (*s).fi, bb)
+        if slot_of(slots, v) != fir.NONE {
+            let copy: u32 = reload(s, v, slot_of(slots, v), &out)
+            firedit.set_term(f, (*s).fi, bb, fir.b_term_of(f, (*s).fi, bb), copy)
+        }
+    }
+    firedit.set_insts(f, (*s).fi, bb, &out)
+}
+
+// A parameter is made by no instruction: save it on the way in.
+fn save_params(s: *mut Split, start: u32, kept: *mut Vec[u32], slots: *mut Vec[u32]) {
+    let f: *mut fir.Fir = (*s).f
+    let plen: u32 = fir.f_plen_of(f, (*s).fi)
+    var out: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&out)
+    var k: usize = 0
+    while k < vec_len[u32](kept) {
+        let v: u32 = vec_at[u32](kept, k)
+        if v < plen {
+            let ty: u32 = fir.val_ty(f, (*s).fi, v)
+            vec_push[u32](&out, firedit.new_void_inst(f, fir.O_STORE, ty, slot_of(slots, v), v))
+        }
+        k = k + 1
+    }
+    firedit.insts_of(f, (*s).fi, start, &out)
+    firedit.set_insts(f, (*s).fi, start, &out)
+}
+
+// The values the dispatch block computes are made again on every entry.
+fn made_on_entry(s: *mut Split, v: u32) -> bool {
+    let f: *mut fir.Fir = (*s).f
+    var n: u32 = 0
+    while n < fir.inst_count(f, (*s).fi, 0) {
+        if fir.i_dst_of(f, fir.inst_at(f, (*s).fi, 0, n)) == v {
+            return true
+        }
+        n = n + 1
+    }
+    return false
+}
+
+// Gives each value that is read after a resume a place in the frame: stored
+// where it is made, loaded where it is read.
+fn keep_across(s: *mut Split, start: u32, points: *mut Vec[u32]) {
+    let f: *mut fir.Fir = (*s).f
+    var live: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&live)
+    firlive.live_into(f, (*s).fi, points, &live)
+    var slots: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&slots)
+    var k: u32 = 0
+    while k < fir.value_count(f, (*s).fi) {
+        vec_push[u32](&slots, fir.NONE)
+        k = k + 1
+    }
+    var kept: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&kept)
+    var i: usize = 0
+    while i < vec_len[u32](&live) {
+        let v: u32 = vec_at[u32](&live, i)
+        if !made_on_entry(s, v) {
+            let off: u32 = slot(s, 8, 8)
+            vec_set[u32](&slots, v as usize, add(s, 0, fir.O_PTRADD, fir.T_PTR, (*s).frame, off, 0))
+            vec_push[u32](&kept, v)
+        }
+        i = i + 1
+    }
+    if vec_len[u32](&kept) == 0 {
+        return
+    }
+    var bb: u32 = 1
+    while bb < fir.block_count(f, (*s).fi) {
+        reload_block(s, bb, &slots)
+        bb = bb + 1
+    }
+    save_params(s, start, &kept, &slots)
+}
+
+fn dispatch(s: *mut Split, start: u32, points: *mut Vec[u32]) {
+    let f: *mut fir.Fir = (*s).f
+    if vec_len[u32](points) == 0 {
+        fir.term_set(f, (*s).fi, 0, fir.TERM_BR, start, 0, 0)
+        return
+    }
+    let val: u32 = add(s, 0, fir.O_LOAD, fir.T_U64, (*s).state, 0, 0)
+    let off: u32 = fir.sw_start(f)
+    var k: usize = 0
+    while k < vec_len[u32](points) {
+        fir.sw_add(f, (k + 1) as i64, vec_at[u32](points, k))
+        k = k + 1
+    }
+    fir.term_switch(f, (*s).fi, 0, val, fir.T_U64, start, off, vec_len[u32](points) as u32)
+}
+
+// Returns the size of the frame.
+fn transform(f: *mut fir.Fir, it: *mut intern.Interner, fi: u32, sret: bool) -> u64 {
+    var s: Split = Split { f: f, it: it, fi: fi, sret: sret, frame: 0, state: 0, result: 0, used: 0 }
+    firedit.reopen(f, fi)
+    let start: u32 = fir.block_new(f, fi)
+    firedit.move_block(f, fi, 0, start)
+    dispatch_values(&s)
+    frame_allocas(&s, start)
+    if sret {
+        redirect(&s, fir.param_value(f, fi, 0), s.result)
+    }
+    finish_returns(&s)
+    var points: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&points)
+    cut_suspends(&s, &points)
+    keep_across(&s, start, &points)
+    dispatch(&s, start, &points)
+    return (s.used + 15) / 16 * 16
+}
+
+// The stub under the body's old name. The body writes its result through the
+// coroutine, so the stub has no `sret` parameter.
+fn stub(f: *mut fir.Fir, it: *mut intern.Interner, coro: u32, name: u32, resume: u32,
+    frame: u64, value_size: u64, sret: bool) {
+    var skip: u32 = 0
+    if sret {
+        skip = 1
+    }
+    let poff: u32 = fir.f_poff_of(f, coro) + skip
+    let plen: u32 = fir.f_plen_of(f, coro) - skip
+    let fi: u32 = fir.fn_new(f, name, fir.T_PTR, poff, plen)
+    var args: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&args)
+    vec_push[u32](&args, fir.inst_add(f, fi, 0, fir.O_CONST, fir.T_U64, 0, 0, 0, frame, 0, 0))
+    vec_push[u32](&args, fir.inst_add(f, fi, 0, fir.O_CONST, fir.T_U64, 0, 0, 0, value_size, 0, 0))
+    vec_push[u32](&args, fir.inst_add(f, fi, 0, fir.O_FNREF, fir.T_PTR, resume, 0, 0, 0, 0, 0))
+    let future: u32 = call(f, fi, fir.T_PTR, name_nr(it, "coro__enter"), &args)
+    vec_clear[u32](&args)
+    if sret {
+        vec_push[u32](&args, fir.inst_add(f, fi, 0, fir.O_CONST, fir.T_PTR, 0, 0, 0, 0, 0, 0))
+    }
+    var k: u32 = 0
+    while k < plen {
+        vec_push[u32](&args, fir.param_value(f, fi, k))
+        k = k + 1
+    }
+    call(f, fi, fir.f_ret_of(f, coro), fir.f_name_of(f, coro), &args)
+    vec_clear[u32](&args)
+    call(f, fi, fir.T_VOID, name_nr(it, "coro__leave"), &args)
+    fir.term_set(f, fi, 0, fir.TERM_RET, future, 0, 0)
+}
+
+// Calls the body with zeros: past its entry it reads only its frame.
+fn resume_fn(f: *mut fir.Fir, coro: u32, name: u32) {
+    let fi: u32 = fir.fn_new(f, name, fir.T_VOID, 0, 0)
+    var args: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&args)
+    var k: u32 = 0
+    while k < fir.f_plen_of(f, coro) {
+        let ty: u32 = fir.p_ty_of(f, fir.f_poff_of(f, coro) + k)
+        vec_push[u32](&args, fir.inst_add(f, fi, 0, fir.O_CONST, ty, 0, 0, 0, 0, 0, 0))
+        k = k + 1
+    }
+    call(f, fi, fir.f_ret_of(f, coro), fir.f_name_of(f, coro), &args)
+    fir.term_set(f, fi, 0, fir.TERM_RET, fir.NONE, 0, 0)
+}
+
+fn fn_index(f: *mut fir.Fir, name: u32) -> u32 {
+    var i: u32 = 0
+    while i as usize < fir.fn_count(f) {
+        if fir.f_name_of(f, i) == name {
+            return i
+        }
+        i = i + 1
+    }
+    return fir.NONE
+}
+
+// `bodies` holds (name, value size, sret) for every async body lowered.
+fn run(f: *mut fir.Fir, it: *mut intern.Interner, bodies: *mut Vec[u32]) {
+    var i: usize = 0
+    while i + 2 < vec_len[u32](bodies) {
+        let name: u32 = vec_at[u32](bodies, i)
+        let value_size: u64 = vec_at[u32](bodies, i + 1) as u64
+        let sret: bool = vec_at[u32](bodies, i + 2) != 0
+        let coro: u32 = fn_index(f, name)
+        // pruning may have dropped it
+        if coro != fir.NONE {
+            unsafe { vec_set[u32](&(*f).f_name, coro as usize, suffixed(it, name, "__coro")) }
+            let frame: u64 = transform(f, it, coro, sret)
+            let resume: u32 = suffixed(it, name, "__resume")
+            stub(f, it, coro, name, resume, frame, value_size, sret)
+            resume_fn(f, coro, resume)
+        }
+        i = i + 3
     }
 }

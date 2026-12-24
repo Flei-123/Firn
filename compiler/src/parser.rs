@@ -87,6 +87,8 @@ pub(crate) struct Parser<'a> {
     /// **r664** -- `fn_decl` allows `x: T = <const-expr>` while it parses
     /// the parameter list of a plain function (`dargs/`).
     pub(crate) allow_defaults: bool,
+    /// Inside the body of `async fn main`.
+    in_async_main: bool,
     /// wf-py -- innermost statement of the comprehension being parsed (`collsugar.rs`).
     pub(crate) comp_leaf: Option<crate::collsugar::CollLeaf>,
     /// wf-py -- the `for (a, b) in ..` being built is a comprehension clause.
@@ -2403,6 +2405,8 @@ compute it",
             Some(e) => Parser::join(start, e.span),
             None => start,
         };
+        // a bare `return` in `async fn main` means success, as in a plain `main`
+        let value = value.or_else(|| self.in_async_main.then(|| self.mk(sp, ExprKind::Int(0))));
         self.end_stmt();
         if broken {
             Stmt::Error(start)
@@ -2632,7 +2636,9 @@ compute it",
             return;
         }
         let saved_ret = std::mem::replace(&mut self.cur_ret, ret.clone());
+        self.in_async_main = is_async && name == "main";
         let mut body = self.block("at the start of the function body");
+        self.in_async_main = false;
         if is_unsafe {
             crate::unsafety::mark(body.span);
         }
@@ -3427,6 +3433,7 @@ fn in_expr(
         interp_depth: 1,
         allow_ref_params: false,
         allow_defaults: false,
+        in_async_main: false,
         ref_params: Vec::new(),
         infer_len_ok: false,
     };
@@ -3519,6 +3526,7 @@ impl<'a> Parser<'a> {
             interp_depth: 0,
             allow_ref_params: false,
             allow_defaults: false,
+            in_async_main: false,
             ref_params: Vec::new(),
             infer_len_ok: false,
         }

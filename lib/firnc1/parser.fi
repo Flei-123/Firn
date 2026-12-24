@@ -49,9 +49,8 @@ export { Parser, par_new, par_new_module, par_free, par_run, par_error, par_tree
     par_env_set,
     // type aliases: does a lexer declare one (the module order depends on it)
     lex_has_alias,
-    // r1591 -- what asyncrun.fi needs to read the generated state machine
-    par_fragment_enter, par_fragment_leave, par_alias_bind, par_type, par_block, par_item,
-    par_complain_at, par_locals_open, par_local_add, par_locals_close, par_lex, Fragment,
+    // what asyncfn.fi needs to read source the compiler writes
+    par_fragment_enter, par_fragment_leave, par_item, par_complain_at, par_lex, Fragment,
     par_fragment_lexer, free_fragment_lexer }
 
 // token kinds from lexer.fi (in the same order as in compiler/src/lexer.rs)
@@ -393,8 +392,10 @@ struct Parser {
     al_state: Vec[u32],
     al_node: Vec[u32],
     al_bad: Vec[u32],
-    // r1591: the `async fn`s of this file (fn numbers), lowered by asyncrun.fi
-    asyncs: Vec[u32],
+    // the `fn` being read was introduced by `async` (asyncfn.fi)
+    async_pending: u32,
+    // inside the body of `async fn main`
+    in_async_main: bool,
 }
 
 fn par_new(lx: u64) -> Parser {
@@ -424,7 +425,7 @@ fn par_new(lx: u64) -> Parser {
             hoist: vec_new[u32](), interp: 0,
             file: 0, esc_pending: 0, arch_pending: 0, infer_len_ok: false, len_files: 0,
             estart: 0, eallow_p: 0, eallow_n: 0, enotes: 0,
-            after: vec_new[u32](), tup_seq: 0, param_binds: vec_new[u32](), asyncs: vec_new[u32](),
+            after: vec_new[u32](), tup_seq: 0, param_binds: vec_new[u32](), async_pending: 0, in_async_main: false,
             libs_pending: vec_new[u32](), aliases: vec_new[u32](),
             al_name: vec_new[u32](), al_head: vec_new[u32](), al_pos: vec_new[u32](),
             al_end: vec_new[u32](), al_state: vec_new[u32](), al_node: vec_new[u32](),
@@ -608,7 +609,6 @@ fn par_free(p: *mut Parser) {
         vec_free[u32](&(*p).rp_flag)
         vec_free[u32](&(*p).rp_mark)
         vec_free[u32](&(*p).after)
-        vec_free[u32](&(*p).asyncs)
         vec_free[u32](&(*p).libs_pending)
         vec_free[u32](&(*p).aliases)
         vec_free[u32](&(*p).pre_list)
@@ -1141,17 +1141,124 @@ fn at_async(p: *mut Parser) -> bool {
     }
 }
 
-// r1591: an ordinary function that asyncrun.fi turns into a state machine
-// once the whole file has been read.
+// ------------------------------------------------------------ async fn
+// An `async fn` is read like any function; only its signature says `Fut[T]`
+// and the tree marks it (asyncfn.fi has the rules for the whole file).
+
 fn async_fn_decl(p: *mut Parser) {
     unsafe {
         next_bump(p) // async
-        let before: usize = ast.fn_count(par_tree(p))
+        (*p).async_pending = 1
         fn_decl(p)
-        if ast.fn_count(par_tree(p)) > before {
-            vec_push[u32](&(*p).asyncs, (ast.fn_count(par_tree(p)) - 1) as u32)
-        }
     }
+}
+
+// `async` in front of a method
+fn async_prefix(p: *mut Parser) {
+    let found: bool = actual(p, A_IDENT) && at_async(p)
+        && (near(p, 1) == A_KWFN || near(p, 2) == A_KWFN)
+    if found {
+        next_bump(p)
+        unsafe { (*p).async_pending = 1 }
+    }
+}
+
+fn async_take(p: *mut Parser) -> bool {
+    unsafe {
+        let v: u32 = (*p).async_pending
+        (*p).async_pending = 0
+        return v != 0
+    }
+}
+
+fn name_nr_of(p: *mut Parser, text: str) -> u32 {
+    unsafe { return intern.intern_number(lexer.lex_names(lx(p)), text.p as u64, text.n) as u32 }
+}
+
+fn name_is(p: *mut Parser, nr: u32, text: str) -> bool {
+    unsafe { return intern.intern_equal(lexer.lex_names(lx(p)), nr, text.p as u64, text.n) }
+}
+
+// The type `Fut[value]`: `*mut FutCell[value]`.
+fn future_of(p: *mut Parser, value: u32) -> u32 {
+    var targs: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&targs)
+    vec_push[u32](&targs, value)
+    let cell: u32 = mono.gen_instance(gn(p), name_nr_of(p, "FutCell"), &targs, false)
+    let inner: u32 = ast.ty_new(par_tree(p), ast.T_NAME, cell, 0)
+    return ast.ty_new(par_tree(p), ast.T_PTR, inner, 1)
+}
+
+// Whether `nr` (just read) starts `Fut[..]`; leaves the cursor at the `[`.
+// A struct `Fut` of the program itself wins.
+fn at_future_type(p: *mut Parser, nr: u32) -> bool {
+    if !has_gen(p) {
+        return false
+    }
+    if name_is(p, nr, "Fut") {
+        return actual(p, A_LBRACKET) && !mono.gen_is_struct(gn(p), nr)
+    }
+    if !is_module(p, nr) || !actual(p, A_DOT) || near(p, 1) != A_IDENT || near(p, 2) != A_LBRACKET {
+        return false
+    }
+    if !name_is(p, tok_nr(p, 1), "Fut") {
+        return false
+    }
+    next_bump(p)
+    next_bump(p)
+    return true
+}
+
+fn future_type(p: *mut Parser) -> u32 {
+    var targs: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&targs)
+    if !ty_args(p, &targs) {
+        return ast.NOTHING
+    }
+    if vec_len[u32](&targs) != 1 {
+        complain(p)
+        return ast.NOTHING
+    }
+    return future_of(p, vec_at[u32](&targs, 0))
+}
+
+// "async fn 'name'" + tail
+fn async_complain(p: *mut Parser, at: u64, name: u32, tail: str) {
+    let it: *mut intern.Interner = lexer.lex_names(lx(p))
+    var m: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&m)
+    var head: str = "async fn '"
+    unsafe { rt.buf_push_bytes(&m, head.p as u64, head.n) }
+    rt.buf_push_bytes(&m, intern.intern_ptr(it, name), intern.intern_length(it, name))
+    unsafe { rt.buf_push_bytes(&m, tail.p as u64, tail.n) }
+    par_complain_at(p, at, rt.buf_ptr(&m), rt.buf_len(&m))
+}
+
+// What callers of an `async fn` get: `Fut[ret]`.
+fn async_signature(p: *mut Parser, name: u32, poff: u32, plen: u32, ret: u32, at: u64) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    var i: u32 = 0
+    while i < plen {
+        if ast.param_ref(b, poff + i) != 0 {
+            async_complain(p, at, name, "': `&` and `inout` parameters are not supported")
+            return ret
+        }
+        i = i + 1
+    }
+    var value: u32 = ret
+    if value == ast.NOTHING {
+        if !name_is(p, name, "main") {
+            async_complain(p, at, name, "' needs a result type")
+            return ret
+        }
+        value = ast.ty_new(b, ast.T_NAME, name_nr_of(p, "i32"), 0)
+    }
+    return future_of(p, value)
+}
+
+// the function added last is an `async fn`
+fn async_mark_new(p: *mut Parser) {
+    ast.fn_async_set(par_tree(p), ast.fn_count(par_tree(p)) - 1, 1)
 }
 
 fn at_unsafe(p: *mut Parser) -> bool {
@@ -2323,6 +2430,9 @@ fn ty_inner(p: *mut Parser) -> u32 {
             // r707: `mod.Box[i32]` -- the generic names hold program wide, so
             // the module part is dropped (firnc0: sema_generic.rs::
             // hook_qual_generic_type).
+            if at_future_type(p, nr) {
+                return future_type(p)
+            }
             var gnr: u32 = nr
             if has_gen(p) && is_module(p, nr) && actual(p, A_DOT) && near(p, 1) == A_IDENT && near(p, 2) == A_LBRACKET {
                 if mono.gen_is_struct(gn(p), tok_nr(p, 1)) {
@@ -7132,6 +7242,34 @@ fn coll_core(p: *mut Parser, is_dict: bool, is_set: bool, has_for: bool, t0: u32
     }
 }
 
+fn success_return(p: *mut Parser) -> u32 {
+    unsafe {
+        let zero: u32 = ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, 0)
+        let rs: u32 = ast.stmt_new(par_tree(p), ast.S_RET, zero, 0, 0, 0)
+        ast.s_b_set(par_tree(p), rs, (*p).cur_ret)
+        return rs
+    }
+}
+
+// `async fn main` may end without `return`
+fn close_async_main(p: *mut Parser, bi: u32) {
+    let b: *mut ast.Tree = par_tree(p)
+    let off: u32 = ast.b_off(b, bi)
+    let n: u32 = ast.b_len(b, bi)
+    if n > 0 && ast.s_kind(b, ast.slist_at(b, off + n - 1)) == ast.S_RET {
+        return
+    }
+    let ret: u32 = success_return(p)
+    let start: u32 = ast.slist_start(b)
+    var i: u32 = 0
+    while i < n {
+        ast.slist_add(b, ast.slist_at(b, off + i))
+        i = i + 1
+    }
+    ast.slist_add(b, ret)
+    ast.block_set(b, bi, start, n + 1)
+}
+
 fn return_stmt(p: *mut Parser) -> u32 {
     unsafe {
         next_bump(p)
@@ -7139,6 +7277,11 @@ fn return_stmt(p: *mut Parser) -> u32 {
         var has: bool = true
         if actual(p, A_SEMI) || actual(p, A_RBRACE) || at_end(p) || line_start(p) {
             has = false
+        }
+        // a bare `return` in `async fn main` means success, as in a plain `main`
+        if !has && (*p).in_async_main {
+            end_stmt(p)
+            return success_return(p)
         }
         if has && (*p).cur_ret != 0 && (*p).err == 0 {
             var cs: u32 = 0
@@ -7924,6 +8067,8 @@ fn where_clause(p: *mut Parser, toff: u32, tlen: u32) -> bool {
 
 fn fn_template(p: *mut Parser, name: u32) {
     unsafe {
+        let is_async: bool = async_take(p)
+        let at: u64 = at_pos(p, 0)
         if !ty_param_list(p) {
             return
         }
@@ -7955,6 +8100,9 @@ fn fn_template(p: *mut Parser, name: u32) {
             mono.gen_depth_off(gn(p))
             return
         }
+        if is_async {
+            ret = async_signature(p, name, poff, plen, ret, at)
+        }
         let saved_ret: u32 = (*p).cur_ret
         (*p).cur_ret = 0
         if ret != ast.NOTHING {
@@ -7966,6 +8114,9 @@ fn fn_template(p: *mut Parser, name: u32) {
         loc_off(p)
         mono.gen_depth_off(gn(p))
         mono.gen_fn_template(gn(p), name, toff, tlen, poff, plen, ret, body)
+        if is_async {
+            mono.gen_fn_async(gn(p))
+        }
     }
 }
 
@@ -8054,6 +8205,7 @@ fn fn_decl(p: *mut Parser) {
             fn_template(p, raw)
             return
         }
+        let is_async: bool = async_take(p)
         let name: u32 = renamed(p, raw)
         var cx16: [u8; 23] = "after the function name"
         if !expect_in(p, A_LPAREN, (&cx16[0]) as u64, 23) {
@@ -8104,13 +8256,21 @@ fn fn_decl(p: *mut Parser) {
             (*p).esc_pending = 0
             return
         }
+        if is_async {
+            ret = async_signature(p, raw, poff, plen, ret, fn_at)
+        }
         let saved_ret: u32 = (*p).cur_ret
         (*p).cur_ret = 0
         if ret != ast.NOTHING {
             (*p).cur_ret = ret + 1
         }
         var cx14: [u8; 33] = "at the start of the function body"
+        (*p).in_async_main = is_async && name_is(p, raw, "main")
         let body: u32 = block_in(p, (&cx14[0]) as u64, 33)
+        if (*p).in_async_main {
+            close_async_main(p, body)
+            (*p).in_async_main = false
+        }
         (*p).cur_ret = saved_ret
         loc_off(p)
         // ROUND ARM-FREESTANDING: the body of another machine's variant is
@@ -8144,6 +8304,9 @@ fn fn_decl(p: *mut Parser) {
         // ROUND 79 (escape.fi): the way out and the place the frame dies.
         let fi: usize = ast.fn_count(par_tree(p)) - 1
         ast.fn_esc_set(par_tree(p), fi, (*p).esc_pending)
+        if is_async {
+            ast.fn_async_set(par_tree(p), fi, 1)
+        }
         ast.fn_end_set(par_tree(p), fi, ast.block_end(par_tree(p), body))
         ast.fn_pos_set(par_tree(p), fi, fn_at)
         (*p).esc_pending = 0
@@ -9823,6 +9986,7 @@ fn generic_method(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u
 fn method_rest(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u64, template: bool, own: u32,
     toff: u32, tlen: u32) {
     unsafe {
+        let is_async: bool = async_take(p)
         var tr: [u8; 2] = "__"
         let name: u32 = join(p, tname, (&tr[0]) as u64, 2, mnr)
         if !expect(p, A_LPAREN) {
@@ -9856,6 +10020,9 @@ fn method_rest(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u64,
                 return
             }
         }
+        if is_async {
+            ret = async_signature(p, mnr, poff, plen, ret, fn_at)
+        }
         let saved_ret: u32 = (*p).cur_ret
         (*p).cur_ret = 0
         if ret != ast.NOTHING {
@@ -9874,10 +10041,16 @@ fn method_rest(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u64,
                 return
             }
             mono.gen_method_template(gn(p), tname, mnr, name, own, toff, tlen, poff, plen, ret, body)
+            if is_async {
+                mono.gen_fn_async(gn(p))
+            }
             return
         }
         ast.fn_add(par_tree(p), name, poff, plen, ret, body, 0, 0, 0, 0, 0, 0, 0)
         ast.fn_pos_set(par_tree(p), ast.fn_count(par_tree(p)) - 1, fn_at)
+        if is_async {
+            async_mark_new(p)
+        }
     }
 }
 
@@ -9917,6 +10090,7 @@ fn impl_generic_decl(p: *mut Parser) {
                 break
             }
             let before: usize = (*p).pos
+            async_prefix(p)
             unsafe_prefix(p)
             if !actual(p, A_KWFN) {
                 complain(p)
@@ -10282,6 +10456,7 @@ fn impl_decl(p: *mut Parser) {
                 }
                 continue
             }
+            async_prefix(p)
             let is_unsafe_method: bool = unsafe_prefix(p)
             if !actual(p, A_KWFN) {
                 if at_type_item(p) {
@@ -10779,7 +10954,7 @@ fn include_str(p: *mut Parser) -> u32 {
 
 // ------------------------------------------------------- generated items
 //
-// r1591 (asyncrun.fi): source text written by the compiler is read by the
+// asyncfn.fi: source text written by the compiler is read by the
 // parser of the module it belongs to -- same tree, registries and renaming.
 
 struct Fragment {
@@ -10824,18 +10999,6 @@ fn par_fragment_lexer(p: *mut Parser, source: *mut rt.Buf, label: *mut rt.Buf) -
     }
 }
 
-// `name` stands for the type node `t` from here on, like `type name = ..`.
-fn par_alias_bind(p: *mut Parser, name: u32, t: u32) {
-    if alias_find(p, name) >= 0 {
-        return
-    }
-    alias_bind_entry(p, name, t)
-}
-
-fn par_type(p: *mut Parser) -> u32 { return ty(p) }
-
-fn par_block(p: *mut Parser) -> u32 { return block(p) }
-
 // The next generated `struct` or `fn`; false: something else stands here.
 fn par_item(p: *mut Parser) -> bool {
     unsafe {
@@ -10854,7 +11017,3 @@ fn par_item(p: *mut Parser) -> bool {
 fn par_complain_at(p: *mut Parser, pos: u64, text: u64, n: usize) {
     complain_text(p, pos, 1, text, n)
 }
-
-fn par_locals_open(p: *mut Parser) { loc_on(p) }
-fn par_local_add(p: *mut Parser, nr: u32) { loc_add(p, nr) }
-fn par_locals_close(p: *mut Parser) { loc_off(p) }

@@ -64,6 +64,7 @@ import capture
 import closescape
 import staticinit
 import membership
+import asynctype
 
 export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, sema_widen32,
     sema_is_seq, sema_hidden_idx, sema_vec_slice, sema_vec_sugar, sema_seq_elem,
@@ -1914,6 +1915,9 @@ fn probe_t(s: *mut Sema, e: u32, d: u32) -> u32 {
             if bt == NONE {
                 return NONE
             }
+            if asynctype.is_await_name(names(s), ast.e_b(b, e)) {
+                return asynctype.value_of(table(s), names(s), bt)
+            }
             // HOOK gc: field access through a `Gc[T]`, without reporting
             // (sema.rs::probe_d via gc::hook_field_base).
             if has_gc(s) {
@@ -2963,8 +2967,40 @@ fn struct_behind_ptr(s: *mut Sema, t: u32) -> u32 {
     return pt
 }
 
+// The type `return` has to deliver inside function `i`: what callers see,
+// except for `async fn`, whose body returns the `T` of its `Fut[T]`.
+fn body_ret(s: *mut Sema, i: usize) -> u32 {
+    let sig: u32 = types.ret_ty_the_func(table(s), i)
+    if ast.fn_async(tree(s), i) == 0 {
+        return sig
+    }
+    let value: u32 = asynctype.value_of(table(s), names(s), sig)
+    if value == NONE {
+        return (*s).t_error
+    }
+    return value
+}
+
+// `fut.await`: typed like a field, but it is no dereference in user code.
+fn await_ty(s: *mut Sema, bt: u32, e: u32) -> u32 {
+    let value: u32 = asynctype.value_of(table(s), names(s), bt)
+    if value != NONE {
+        return value
+    }
+    if !is_error(s, bt) {
+        var help: str = "await the result of an `async fn`"
+        unsafe { rt.buf_push_bytes(&(*s).dhelp, help.p as u64, help.n) }
+        var mm: [u8; 35] = "`.await` needs a `Fut[T]`, found %t"
+        say(s, ast.expr_pos(tree(s), e), elen(s, e), (&mm[0]) as u64, 35, bt as u64, 0, 0, 0)
+    }
+    return (*s).t_error
+}
+
 fn field_ty(s: *mut Sema, bt: u32, name: u32, e: u32) -> u32 {
     unsafe {
+        if asynctype.is_await_name(names(s), name) {
+            return await_ty(s, bt, e)
+        }
         // HOOK gc: field access reaching through `Gc[T]` (gc.rs::hook_field_base).
         // A Gc pointer is followed without `(*p).field` -- it is first class.
         if has_gc(s) {
@@ -8538,7 +8574,7 @@ fn sema_run(s: *mut Sema) {
                 i = i + 1
                 continue
             }
-            (*s).ret = types.ret_ty_the_func(table(s), i)
+            (*s).ret = body_ret(s, i)
             range_on(s)
             var k: u32 = 0
             while k < ast.fn_plen(b, i) {

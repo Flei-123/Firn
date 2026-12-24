@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/firedit.fi -- rewriting functions that have already been lowered.
+// Lowering only ever appends to the newest function; a pass that changes an
+// older one goes through here.
+
+import vec
+import fir
+
+export { reopen, insts_of, set_insts, new_inst, new_void_inst, field, set_field,
+    set_kind, operand_places, operand_at, set_operand, set_term, reads_value, move_block }
+
+// The columns of an instruction record (ten words, see fir.fi).
+const F_KIND: u32 = 0
+const F_A: u32 = 3
+const F_B: u32 = 4
+const F_NUMBER: u32 = 6
+const F_AOFF: u32 = 8
+const F_ALEN: u32 = 9
+const RECORD_WORDS: u64 = 10
+
+// An operand "place": a column of the record (a, b, c) or, from `ARGS_BASE`
+// up, an entry of the argument list.
+const ARGS_BASE: u32 = 16
+
+fn field(f: *mut fir.Fir, nr: u32, column: u32) -> u32 {
+    unsafe { return *(((*f).ins.ptr +% (nr as u64 *% RECORD_WORDS +% column as u64) *% 4) as *mut u32) }
+}
+
+fn set_field(f: *mut fir.Fir, nr: u32, column: u32, v: u32) {
+    unsafe { *(((*f).ins.ptr +% (nr as u64 *% RECORD_WORDS +% column as u64) *% 4) as *mut u32) = v }
+}
+
+fn set_kind(f: *mut fir.Fir, nr: u32, kind: u32, a: u32, b: u32) {
+    set_field(f, nr, F_KIND, kind)
+    set_field(f, nr, F_A, a)
+    set_field(f, nr, F_B, b)
+    set_field(f, nr, F_NUMBER, 0)
+    set_field(f, nr, F_NUMBER + 1, 0)
+    set_field(f, nr, F_ALEN, 0)
+}
+
+// Moves a column range `[off, off + len)` to the end of every vector in
+// `cols`, so that the range can grow again.
+fn move_rows(col: *mut Vec[u32], off: u32, len: u32) {
+    var k: u32 = 0
+    while k < len {
+        let v: u32 = vec_at[u32](col, (off + k) as usize)
+        vec_push[u32](col, v)
+        k = k + 1
+    }
+}
+
+// Makes `fi` able to get new blocks and values again.
+fn reopen(f: *mut fir.Fir, fi: u32) {
+    unsafe {
+        let k: usize = fi as usize
+        let off: u32 = vec_at[u32](&(*f).f_boff, k)
+        let len: u32 = vec_at[u32](&(*f).f_blen, k)
+        if (off + len) as usize != vec_len[u32](&(*f).b_term) {
+            vec_set[u32](&(*f).f_boff, k, vec_len[u32](&(*f).b_term) as u32)
+            move_rows(&(*f).b_ioff, off, len)
+            move_rows(&(*f).b_ilen, off, len)
+            move_rows(&(*f).b_term, off, len)
+            move_rows(&(*f).b_t1, off, len)
+            move_rows(&(*f).b_t2, off, len)
+            move_rows(&(*f).b_t3, off, len)
+            move_rows(&(*f).b_t4, off, len)
+            move_rows(&(*f).b_t5, off, len)
+        }
+        let base: u32 = vec_at[u32](&(*f).f_vbase, k)
+        let values: u32 = vec_at[u32](&(*f).f_values, k)
+        if (base + values) as usize != vec_len[u32](&(*f).v_ty) {
+            vec_set[u32](&(*f).f_vbase, k, vec_len[u32](&(*f).v_ty) as u32)
+            move_rows(&(*f).v_ty, base, values)
+        }
+    }
+}
+
+// Appends the instruction numbers of a block to `out`.
+fn insts_of(f: *mut fir.Fir, fi: u32, bb: u32, out: *mut Vec[u32]) {
+    let n: u32 = fir.inst_count(f, fi, bb)
+    var k: u32 = 0
+    while k < n {
+        vec_push[u32](out, fir.inst_at(f, fi, bb, k))
+        k = k + 1
+    }
+}
+
+fn set_insts(f: *mut fir.Fir, fi: u32, bb: u32, list: *mut Vec[u32]) {
+    unsafe {
+        let g: usize = fir.global(f, fi, bb) as usize
+        vec_set[u32](&(*f).b_ioff, g, vec_len[u32](&(*f).b_ilist) as u32)
+        vec_set[u32](&(*f).b_ilen, g, vec_len[u32](list) as u32)
+        var k: usize = 0
+        while k < vec_len[u32](list) {
+            vec_push[u32](&(*f).b_ilist, vec_at[u32](list, k))
+            k = k + 1
+        }
+    }
+}
+
+// An instruction that is in no block yet; its value is in `fir.i_dst_of`.
+fn new_inst(f: *mut fir.Fir, fi: u32, kind: u32, ty: u32, a: u32, b: u32, number: u64) -> u32 {
+    let v: u32 = fir.new_value(f, fi)
+    fir.value_ty_note(f, fi, v, ty)
+    return fir.inst_create(f, kind, ty, v, a, b, 0, number, 0, 0)
+}
+
+fn new_void_inst(f: *mut fir.Fir, kind: u32, ty: u32, a: u32, b: u32) -> u32 {
+    return fir.inst_create(f, kind, ty, fir.NONE, a, b, 0, 0, 0, 0)
+}
+
+// How many of the columns a, b, c of this kind hold values.
+fn columns_used(kind: u32) -> u32 {
+    if kind == fir.O_SELECT || kind == fir.O_ATOMCAS || kind == fir.O_SPAWN {
+        return 3
+    }
+    if kind == fir.O_BIN || kind == fir.O_CMP || kind == fir.O_STORE || kind == fir.O_PTRADD
+    || kind == fir.O_COPYMEM || kind == fir.O_SECZERO || kind == fir.O_ATOMADD || kind == fir.O_MMIOST
+    || kind == fir.O_BINWRAPSAT || kind == fir.O_CHECKEDBIN || kind == fir.O_CHECKEDDIV
+    || kind == fir.O_CHECKEDIDXV {
+        return 2
+    }
+    if kind == fir.O_UN || kind == fir.O_CAST || kind == fir.O_LOAD || kind == fir.O_BARRIER
+    || kind == fir.O_CALLI || kind == fir.O_MMIOLD || kind == fir.O_CHECKEDCAST || kind == fir.O_CHECKEDIDX {
+        return 1
+    }
+    return 0
+}
+
+// Where instruction `nr` reads values.
+fn operand_places(f: *mut fir.Fir, nr: u32, out: *mut Vec[u32]) {
+    let kind: u32 = field(f, nr, F_KIND)
+    var c: u32 = 0
+    while c < columns_used(kind) {
+        vec_push[u32](out, F_A + c)
+        c = c + 1
+    }
+    let aoff: u32 = field(f, nr, F_AOFF)
+    let alen: u32 = field(f, nr, F_ALEN)
+    if kind == fir.O_CALL || kind == fir.O_CALLI || kind == fir.O_SYSCALL {
+        var k: u32 = 0
+        while k < alen {
+            vec_push[u32](out, ARGS_BASE + aoff + k)
+            k = k + 1
+        }
+    } else if kind == fir.O_ASM {
+        // (register, value) pairs: the inputs, then the memory outputs
+        let pairs: u32 = alen + field(f, nr, F_NUMBER + 1)
+        var p: u32 = 0
+        while p < pairs {
+            vec_push[u32](out, ARGS_BASE + aoff + p * 2 + 1)
+            p = p + 1
+        }
+    }
+}
+
+fn operand_at(f: *mut fir.Fir, nr: u32, place: u32) -> u32 {
+    if place < ARGS_BASE {
+        return field(f, nr, place)
+    }
+    return fir.arg_at(f, place - ARGS_BASE)
+}
+
+fn set_operand(f: *mut fir.Fir, nr: u32, place: u32, v: u32) {
+    if place < ARGS_BASE {
+        set_field(f, nr, place, v)
+        return
+    }
+    unsafe { vec_set[u32](&(*f).i_args, (place - ARGS_BASE) as usize, v) }
+}
+
+// Replaces a terminator (`fir.term_set` keeps the first one).
+fn set_term(f: *mut fir.Fir, fi: u32, bb: u32, kind: u32, t1: u32) {
+    unsafe {
+        let g: usize = fir.global(f, fi, bb) as usize
+        vec_set[u32](&(*f).b_term, g, kind)
+        vec_set[u32](&(*f).b_t1, g, t1)
+    }
+}
+
+// Does the terminator of `bb` read a value (in `b_t1`)?
+fn reads_value(f: *mut fir.Fir, fi: u32, bb: u32) -> bool {
+    let kind: u32 = fir.b_term_of(f, fi, bb)
+    if kind == fir.TERM_BRCOND || kind == fir.TERM_SWITCH {
+        return true
+    }
+    return kind == fir.TERM_RET && fir.b_t1_of(f, fi, bb) != fir.NONE
+}
+
+// Instructions and terminator of `from` go to the empty block `to`.
+fn move_block(f: *mut fir.Fir, fi: u32, from: u32, to: u32) {
+    var list: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&list)
+    insts_of(f, fi, from, &list)
+    set_insts(f, fi, to, &list)
+    vec_clear[u32](&list)
+    set_insts(f, fi, from, &list)
+    unsafe {
+        let a: usize = fir.global(f, fi, from) as usize
+        let b: usize = fir.global(f, fi, to) as usize
+        vec_set[u32](&(*f).b_term, b, vec_at[u32](&(*f).b_term, a))
+        vec_set[u32](&(*f).b_t1, b, vec_at[u32](&(*f).b_t1, a))
+        vec_set[u32](&(*f).b_t2, b, vec_at[u32](&(*f).b_t2, a))
+        vec_set[u32](&(*f).b_t3, b, vec_at[u32](&(*f).b_t3, a))
+        vec_set[u32](&(*f).b_t4, b, vec_at[u32](&(*f).b_t4, a))
+        vec_set[u32](&(*f).b_t5, b, vec_at[u32](&(*f).b_t5, a))
+        vec_set[u32](&(*f).b_term, a, fir.TERM_UNSET)
+    }
+}
