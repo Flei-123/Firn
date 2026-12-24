@@ -777,20 +777,25 @@ impl<'a> Lexer<'a> {
             }
             return true;
         }
-        let (kind, res, consumed) =
-            match crate::strings::lex_string_literal(&self.chars, self.pos) {
-                Some(x) => x,
-                None => return false,
-            };
+        // r679: `"""..."""` and `r"..."` first, `""` would be an empty literal
+        let found = crate::longstr::lex_long_literal(&self.chars, self.pos)
+            .or_else(|| crate::strings::lex_string_literal(&self.chars, self.pos));
+        let Some((kind, res, consumed)) = found else { return false };
+        let start = self.pos;
         for _ in 0..consumed {
             self.bump();
         }
         match res {
             Ok(val) => self.push(TokKind::Str(kind, val), line, col, consumed as u32),
             Err(e) => {
-                // The column of the error sits `e.off` characters past the start.
+                // The error sits `e.off` characters past the start, maybe lines below.
+                let before = &self.chars[start..(start + e.off as usize).min(self.chars.len())];
+                let (eline, ecol) = match before.iter().rposition(|&c| c == '\n') {
+                    Some(nl) => (line + before.iter().filter(|&&c| c == '\n').count() as u32, (before.len() - nl) as u32),
+                    None => (line, col + e.off),
+                };
                 self.dg.error(
-                    self.sp(line, col + e.off, 1),
+                    self.sp(eline, ecol, 1),
                     format!("in a string literal: {}", e.msg),
                 );
                 // Keep lexing with an empty literal, so that follow-up errors

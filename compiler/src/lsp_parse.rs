@@ -12,20 +12,24 @@ use crate::package_world::World;
 /// every file of the compilation (prelude and imports included) is scanned first.
 pub fn parse_file(path: &str, src: &str, dg: &mut Diags) -> Program {
     crate::parser::reset_hooks();
-    for loaded in loaded_sources(path) {
+    // the files number from 1: 0 is the open document
+    for (id, (stem, loaded)) in (1..).zip(loaded_sources(path)) {
         let mut ignored = Diags::new(path, &loaded);
-        crate::sema_generic::hook_prescan(&lexer::lex(&loaded, &mut ignored));
+        let toks = lexer::lex(&loaded, &mut ignored);
+        crate::sema_generic::hook_prescan(&toks);
+        crate::arraylen::prescan(id, &stem, &std::rc::Rc::new(toks));
     }
     let toks = lexer::lex(src, dg);
     crate::sema_generic::hook_prescan(&toks);
+    crate::arraylen::prescan(0, "", &std::rc::Rc::new(toks.to_vec()));
     crate::parser::parse_module(&toks, dg, 0, 0)
 }
 
 /// The files as saved on disk. A file that cannot be resolved yet (never saved,
 /// broken import) is parsed with its own declarations only.
-fn loaded_sources(path: &str) -> Vec<String> {
+fn loaded_sources(path: &str) -> Vec<(String, String)> {
     let world = World::ab_file(path).unwrap_or_else(|_| World::empty());
     crate::modules::resolve(Path::new(path), &world)
-        .map(|files| files.into_iter().map(|f| f.src).collect())
+        .map(|files| files.into_iter().map(|f| (crate::modules::module_name(&f), f.src)).collect())
         .unwrap_or_default()
 }

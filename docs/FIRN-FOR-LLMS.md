@@ -74,7 +74,7 @@ fn main() {
 | `bool` | `true` / `false`; operators `&& || !` |
 | `str` | immutable text view (pointer + byte length), never null |
 | `char` | alias of `u32`, a Unicode scalar; literal `'a'` |
-| `[T; N]` | fixed array: `let a: [i32; 3] = [1, 2, 3]`, `let z: [i32; 4] = [0; 4]` |
+| `[T; N]` | fixed array: `let a: [i32; 3] = [1, 2, 3]`, `let z: [i32; 4] = [0; 4]`; `N` may be a constant expression (`const` names, `module.NAME`, operators) |
 | `(A, B)` | tuple: `let t = (1, "a")`, read `t.0`, `t.1`, unpack `let (a, b) = t` |
 | `Vec[T]`, `Map[K, V]`, `Set[K]` | collections (section 11) |
 | `Option[T]` | maybe-value (section 9) |
@@ -652,6 +652,8 @@ x-y-z
 ```
 
 Building strings: `+` with `str` operands, or an f-string. Numbers need `.to_str()` for `+`; f-strings convert by themselves.
+
+Text over several lines: `"""..."""` (escapes work, a line break right after the opening quotes is dropped, no re-indenting). Raw text without escapes: `r"c:\new"` or `r#"say "hi""#`.
 
 ### 8.1 f-string rules
 

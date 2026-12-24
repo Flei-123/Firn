@@ -60,7 +60,13 @@ pub(crate) fn skip_block(b: &[u8], mut i: usize) -> usize {
     (i + 2).min(b.len())
 }
 
+/// Behind the string or character literal whose opening quote is at `i`.
 pub(crate) fn skip_quoted(b: &[u8], mut i: usize, quote: u8) -> usize {
+    if quote == b'"' {
+        if let Some(end) = crate::longstr::skip_long(b, i) {
+            return end;
+        }
+    }
     i += 1;
     while i < b.len() && b[i] != quote && b[i] != b'\n' {
         if b[i] == b'\\' {

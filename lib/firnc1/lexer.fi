@@ -23,6 +23,7 @@
 // umlaut in the same line would be off.
 
 import rt
+import lexlong
 import vec
 import intern
 import diag
@@ -2175,6 +2176,71 @@ fn lex_text_plain(l: *mut Lexer, kind: u32, front: usize) -> bool {
     return true
 }
 
+// r679: the body of a raw literal as written, without the CR of a CRLF.
+fn push_raw(l: *mut Lexer, from: usize, to: usize) {
+    var i: usize = from
+    while i < to {
+        let b: u8 = rt.ld8((*l).q, i)
+        if !(b == 13 && i + 1 < to && rt.ld8((*l).q, i + 1) == 10) {
+            rt.buf_push(&(*l).lit, b)
+        }
+        i = i + 1
+    }
+}
+
+// Escapes of a triple quoted body, piece by piece so that no CR of a CRLF gets in.
+fn decode_long(l: *mut Lexer, kind: u32, from: usize, to: usize, line: u32, col: u32, lead: usize) -> bool {
+    var seg: usize = from
+    var i: usize = from
+    while i + 1 < to {
+        if rt.ld8((*l).q, i) == 13 && rt.ld8((*l).q, i + 1) == 10 {
+            if !decode(l, kind, seg, i, line, col, lead) { return false }
+            seg = i + 1
+        }
+        i = i + 1
+    }
+    return decode(l, kind, seg, to, line, col, lead)
+}
+
+fn lex_long(l: *mut Lexer) -> bool {
+    let lg: lexlong.Long = lexlong.find((*l).q, (*l).n, (*l).p)
+    if !lg.found { return false }
+    var kind: u32 = L_STR
+    if lg.prefix == 98 { kind = L_BYTES }
+    if lg.prefix == 117 { kind = L_STR16 }
+    let line: u32 = (*l).line
+    let col: u32 = (*l).col
+    let lead: usize = lg.body - (*l).p
+    var chars: usize = 0
+    while (*l).p < lg.end {
+        sign(l)
+        chars = chars + 1
+    }
+    let offset: usize = rt.buf_len(&(*l).lit)
+    var good: bool = lg.closed
+    if !lg.closed {
+        var u1: [u8; 34] = "string literal without a closing \""
+        lit_on(l)
+        m_txt(l, (&u1[0]) as u64, 34)
+        lit_report(l, line, col, 0)
+    } else if lg.raw {
+        push_raw(l, lg.body, lg.stop)
+    } else {
+        good = decode_long(l, kind, lg.body, lg.stop, line, col, lead)
+    }
+    if !good {
+        rt.buf_set_len(&(*l).lit, offset)
+    }
+    var elems: usize = rt.buf_len(&(*l).lit) - offset
+    if kind == L_STR16 { elems = elems / 2 }
+    let k: usize = vec_len[u32](&(*l).lit_off)
+    vec_push[u32](&(*l).lit_off, offset as u32)
+    vec_push[u32](&(*l).lit_len, elems as u32)
+    vec_push[u32](&(*l).lit_kind, kind)
+    tok(l, A_STR, line, col, chars as u32, 0, k as u32)
+    return true
+}
+
 // `false` if there is no literal at this position.
 fn lex_text(l: *mut Lexer) -> bool {
     let c0: u32 = look(l, 0)
@@ -2472,10 +2538,10 @@ fn lex_tokens(l: *mut Lexer) {
                     e = e + 1
                 }
                 let len: usize = (e - cur) as usize
-                if len == 1 && e < end && (c == 98 || c == 117 || c == 102) {
+                if len == 1 && e < end && (c == 98 || c == 117 || c == 102 || c == 114) {
                     let nq: u8 = *(e as *mut u8)
-                    // `b".."` text and `b'x'` byte literals leave the fast path.
-                    if nq == 34 as u8 || (c == 98 && nq == 39 as u8) { break }
+                    // `b".."` text, `b'x'` bytes and raw `r#".."#` leave the fast path.
+                    if nq == 34 as u8 || (c == 98 && nq == 39 as u8) || (c == 114 && nq == 35 as u8) { break }
                 }
                 length = len as u32
                 let head: u64 = *((kwhead +% c as u64 *% 8) as *mut u64)
@@ -2651,6 +2717,9 @@ fn lex_tokens(l: *mut Lexer) {
         }
         if c == 256 {
             break
+        }
+        if (c == 34 || c == 98 || c == 117 || c == 114) && lex_long(l) {
+            continue
         }
         if (c == 34 || c == 98 || c == 117 || c == 102) && lex_text(l) {
             continue

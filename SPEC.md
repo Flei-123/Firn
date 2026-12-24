@@ -783,6 +783,38 @@ and a sequence of `u16` is not that.
 `""` is a valid, EMPTY `str` (`p = 0`, `n = 0`); as an array literal it stays
 an error, because an array needs at least one element.
 
+#### `"""..."""` and `r"..."` -- literals that may span lines (r679)
+
+```firn
+let help: str = """
+usage: tool [-v]
+\tfile...
+"""                               // two lines, each ending in \n
+let path: str = r"c:\new\table"   // no escapes
+let q: str = r#"say "hi""#        // ends at '"#'; any number of '#'
+```
+
+`"""` (also `b"""` and `u"""`) knows the same escapes as `"`; a line break
+directly behind the opening quotes is not part of the text, and quotes right
+before the closing `"""` belong to it. Nothing is re-indented. `r"..."` takes
+every character as written. In both, a CRLF of the source file is a `\n` in
+the text. Neither form exists for f-strings. Proof:
+`tests/7402_multiline_and_raw_strings.fi`.
+
+#### Array lengths named by constants (r679)
+
+```firn
+const N: usize = 4
+struct S { head: [u8; N], rest: [u8; N * 2 + 1] }
+var w: [u8; dims.WIDTH] = [0 as u8; dims.WIDTH]   // a constant of a module
+```
+
+A length is an integer expression over literals, `const` names (of this file or
+`module.NAME`, declared before or after the use), `+ - * / % & | ^ << >>`,
+parentheses and `as`. It is computed while parsing, so function calls,
+`size_of` and `static`s are not allowed. firnc1 cannot use a `comptime` result
+either. Proof: `tests/7401_const_array_length.fi`.
+
 #### `[T; _]` -- the length comes out of the literal (round 79)
 
 ```firn

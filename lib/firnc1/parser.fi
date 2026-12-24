@@ -26,6 +26,7 @@ import rt
 import vec
 import intern
 import lexer
+import arraylen
 import diag
 import ast
 import mono
@@ -41,7 +42,7 @@ import typealias
 import parse_checked
 
 export { Parser, par_new, par_new_module, par_free, par_run, par_error, par_tree,
-    par_file_set, par_pend, par_import_set, par_std_io_set,
+    par_file_set, par_pend, par_import_set, par_arraylen_set, par_std_io_set,
     par_not_core, par_not_core_line, par_tree_take, par_gen_set, par_mu_set,
     par_fe_set, par_time_set, par_gc_set, par_if_set,
     // ROUND FIRN-ENV -- the build time environment (env.rs).
@@ -216,6 +217,7 @@ struct Parser {
     module_at: Vec[u32],
     module_to: Vec[u32], // parallel to `module`: the module name behind the alias (`import a.b as c`: c -> b)
     imp_alias: Vec[u32], // r1395b: alias of an import the driver resolved ...
+    len_files: u64, // *mut arraylen.Files
     imp_to: Vec[u32], // ... and the internal name of the file it loaded (parallel to `imp_alias`)
     scratch: rt.Buf, // builds up qualified names
     parens: usize, // open parentheses (for `next()`)
@@ -417,7 +419,7 @@ fn par_new(lx: u64) -> Parser {
         link_pending: 0, link_pending_set: false, export_pending: 0, tpoff: 0, sonr: -1, hgnr: -1, gtnr: -1, gunr: -1,
         local: vec_new[u32](), llimit: vec_new[u32](),
         hoist: vec_new[u32](), interp: 0,
-        file: 0, esc_pending: 0, arch_pending: 0, infer_len_ok: false,
+        file: 0, esc_pending: 0, arch_pending: 0, infer_len_ok: false, len_files: 0,
         estart: 0, eallow_p: 0, eallow_n: 0, enotes: 0,
         after: vec_new[u32](), tup_seq: 0, asyncs: vec_new[u32](),
         libs_pending: vec_new[u32](), aliases: vec_new[u32](),
@@ -456,6 +458,22 @@ fn par_new_module(lx: u64, tree: u64, alias: u32) -> Parser {
 // r1395b: the file behind the import alias `alias` is known by the internal
 // module name `target` (a stem, or `<dir>_<stem>` when two files share the
 // stem). Before `par_run`.
+// r679: the constants of all files, for array lengths (arraylen.fi).
+fn par_arraylen_set(p: *mut Parser, files: u64) { (*p).len_files = files }
+
+// Reads the length of `[T; <constant>]`. A parser without the table of all
+// files (generated sources) knows its own constants only.
+fn const_length(p: *mut Parser, len: *mut u64) -> bool {
+    var own: arraylen.Files = arraylen.files_new()
+    defer arraylen.files_free(&own)
+    var files: *mut arraylen.Files = (*p).len_files as *mut arraylen.Files
+    if (*p).len_files == 0 {
+        files = &own
+        arraylen.files_add(files, (*p).alias, (*p).lx)
+    }
+    return arraylen.eval(files, (*p).alias, (*p).lx, &(*p).pos, len)
+}
+
 fn par_import_set(p: *mut Parser, alias: u32, target: u32) {
     vec_push[u32](&(*p).imp_alias, alias)
     vec_push[u32](&(*p).imp_to, target)
@@ -1845,27 +1863,19 @@ fn ty_inner(p: *mut Parser) -> u32 {
         // read the initializer, so `LEN_INFER` never reaches the type
         // resolution.
         var len: u64 = ast.LEN_INFER
-        if actual(p, A_IDENT) {
-            var us: [u8; 1] = "_"
-            let itn: *mut intern.Interner = lexer.lex_names(lx(p))
-            if !intern.intern_equal(itn, tok_nr(p, 0), (&us[0]) as u64, 1) {
-                complain(p)
-                return ast.NOTHING
-            }
+        var us: [u8; 1] = "_"
+        if actual(p, A_IDENT) && intern.intern_equal(lexer.lex_names(lx(p)), tok_nr(p, 0), (&us[0]) as u64, 1) {
             // Only where an initializer follows -- a parameter, a field and
             // a `const` have to write the number out.
             if !(*p).infer_len_ok {
                 complain(p)
                 return ast.NOTHING
             }
-        } else {
-            if !actual(p, A_INT) {
-                complain(p)
-                return ast.NOTHING
-            }
-            len = number(p)
+            next_bump(p)
+        } else if !const_length(p, &len) {
+            complain(p)
+            return ast.NOTHING
         }
-        next_bump(p)
         var cx39: [u8; 22] = "after the array length"
         if !expect_in(p, A_RBRACKET, (&cx39[0]) as u64, 22) {
             return ast.NOTHING

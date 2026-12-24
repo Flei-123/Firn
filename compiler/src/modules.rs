@@ -535,7 +535,7 @@ fn scan_imports(src: &str, file: u32) -> Vec<(Vec<String>, Span)> {
 
 /// Module name of a file = file name without suffix. The root file has the
 /// empty module name (its names stay unchanged, `main` is called `main`).
-fn module_name(f: &SourceFile) -> String {
+pub(crate) fn module_name(f: &SourceFile) -> String {
     if f.id == 0 {
         return String::new();
     }
@@ -661,6 +661,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
     for f in files {
         let toks = lexer::lex_file_cached(&f.src, f.id, dg);
         crate::sema_generic::hook_prescan(&toks);
+        crate::arraylen::prescan(f.id, &module_name(f), &toks);
         all.push(toks);
     }
     for (i, f) in files.iter().enumerate() {

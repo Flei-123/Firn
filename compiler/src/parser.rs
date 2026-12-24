@@ -518,12 +518,17 @@ impl<'a> Parser<'a> {
                         }
                         crate::ast::LEN_INFER
                     }
+                    // r679: constants and operators (`arraylen.rs`)
                     _ => {
-                        self.error_here(format!(
-                            "expected an integer array length, found '{}'",
-                            self.kind().text()
-                        ));
-                        return None;
+                        let e = self.expr();
+                        match crate::arraylen::eval(self.file, &e) {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                self.dg.error(e.span, format!("expected an integer array length: {}", msg));
+                                self.recovering = true;
+                                return None;
+                            }
+                        }
                     }
                 };
                 let end = self.span();
@@ -3018,6 +3023,7 @@ compute it",
 
 pub fn parse(toks: &[Token], dg: &mut Diags) -> Program {
     reset_hooks();
+    crate::arraylen::prescan(0, "", &std::rc::Rc::new(toks.to_vec()));
     parse_module(toks, dg, 0, 0)
 }
 
@@ -3025,6 +3031,7 @@ pub fn parse(toks: &[Token], dg: &mut Diags) -> Program {
 /// With several files `modules.rs` calls that exactly once — otherwise every
 /// file would lose the enums of the previous one.
 pub fn reset_hooks() {
+    crate::arraylen::reset();
     // HOOK types: reset the registrations of this compilation (sema_match.rs)
     crate::sema_match::hook_reset();
     // HOOK alias: the type aliases of this compilation (alias.rs)
@@ -3428,36 +3435,7 @@ fn compound_op(k: &TokKind) -> Option<BinOp> {
 
 pub fn parse_module(toks: &[Token], dg: &mut Diags, file: u32, base_id: u32) -> Program {
     crate::sema_generic::hook_prescan(toks);
-    let mut p = Parser {
-        toks,
-        pos: 0,
-        dg,
-        next_id: base_id,
-        depth: 0,
-        recovering: false,
-        no_struct_lit: false,
-        paren_depth: 0,
-        file,
-        modules: HashSet::default(),
-        loop_depth: 0,
-        pending_attrs: Vec::new(),
-        hoist: Vec::new(),
-        after: Vec::new(),
-        tup_seq: 0,
-        qpend: Vec::new(),
-        comp_leaf: None,
-        comp_for_pair: false,
-        pre: Vec::new(),
-        no_q: 0,
-        stmt_depth: 0,
-        arm_depth: 0,
-        cur_ret: None,
-        interp_depth: 0,
-        allow_ref_params: false,
-        allow_defaults: false,
-        ref_params: Vec::new(),
-        infer_len_ok: false,
-    };
+    let mut p = Parser::new(toks, dg, file, base_id);
     let mut prog = p.program();
     crate::asyncfn::expand(&mut prog, p.dg);
     if !p.hoist.is_empty() {
@@ -3469,6 +3447,49 @@ pub fn parse_module(toks: &[Token], dg: &mut Diags, file: u32, base_id: u32) -> 
         );
     }
     prog
+}
+
+/// The expression that starts at token `at` (`arraylen.rs`: the value of a
+/// constant, read before or after its declaration is parsed).
+pub(crate) fn expr_at(toks: &[Token], at: usize, file: u32, dg: &mut Diags) -> Expr {
+    let mut p = Parser::new(toks, dg, file, 0);
+    p.pos = at;
+    p.expr()
+}
+
+impl<'a> Parser<'a> {
+    fn new(toks: &'a [Token], dg: &'a mut Diags, file: u32, base_id: u32) -> Parser<'a> {
+        Parser {
+            toks,
+            pos: 0,
+            dg,
+            next_id: base_id,
+            depth: 0,
+            recovering: false,
+            no_struct_lit: false,
+            paren_depth: 0,
+            file,
+            modules: HashSet::default(),
+            loop_depth: 0,
+            pending_attrs: Vec::new(),
+            hoist: Vec::new(),
+            after: Vec::new(),
+            tup_seq: 0,
+            qpend: Vec::new(),
+            comp_leaf: None,
+            comp_for_pair: false,
+            pre: Vec::new(),
+            no_q: 0,
+            stmt_depth: 0,
+            arm_depth: 0,
+            cur_ret: None,
+            interp_depth: 0,
+            allow_ref_params: false,
+            allow_defaults: false,
+            ref_params: Vec::new(),
+            infer_len_ok: false,
+        }
+    }
 }
 
 #[cfg(test)]
