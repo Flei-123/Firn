@@ -4871,20 +4871,25 @@ const FT_HOST: u64 = 264
 const FT_LO: u64 = 272
 const FT_BYTES: u64 = 512
 
-// The number of entries of the thread table (the main thread holds entry 0,
-// so THREAD_MAX - 1 workers can exist at the same time).
+// The default number of entries of the thread table (the main thread holds
+// entry 0, so THREAD_MAX - 1 workers can exist at the same time);
+// `thread_table_size` picks another one before the table is mapped.
 //
 // WHY A FIXED TABLE: the address of a thread's entry is its `fs` base (and
 // `fs:0` points to itself), so an entry can never move -- a growing table
 // would need either a chain of tables or a reserved address range. The range
-// is the simple answer: `thread_init` maps THREAD_MAX * FT_BYTES (512 KiB)
-// ONCE; an anonymous mapping costs address space only, the pages are touched
+// is the simple answer: `thread_init` maps S_THREAD_MAX * FT_BYTES (512 KiB
+// by default) ONCE; an anonymous mapping costs address space only, the pages are touched
 // when an entry is first used. The collector walks only the entries below the
 // high-water mark S_THREAD_HI, so the unused part costs nothing per cycle.
 // What a thread DOES cost is its stack (STACK_BYTES of address space, 2 map
 // entries because of the guard page) -- 1023 threads are about 1 GiB of
 // address space, not of memory.
 const THREAD_MAX: u64 = 1024
+// The most `thread_table_size` accepts: 32 MiB of table address space.
+const THREAD_TABLE_CAP: u64 = 65536
+// "Wake every waiter": the table may be larger than THREAD_MAX.
+const WAKE_ALL: u64 = 2147483647
 
 // `thread_error()` after a `thread_start` that returned 0.
 const THREAD_ERR_NONE: u64 = 0
@@ -5248,7 +5253,7 @@ fn __gc_stw_out() {
     // Release: what the collector changed (free lists, colors, phase) is visible
     // to a thread that reads 0 here.
     __thread_swap(st + S_STOPP, 0)
-    __thread_futex_wake(st + S_STOPP, THREAD_MAX)
+    __thread_futex_wake(st + S_STOPP, WAKE_ALL)
 }
 
 fn __gc_st_t0(st: u64) -> u64 {
@@ -5345,7 +5350,7 @@ fn __thread_slot_new(st: u64) -> u64 {
         }
         i = i + 1
     }
-    if hi < THREAD_MAX {
+    if hi < __gc_ld64(st + S_THREAD_MAX) {
         __gc_st64(st + S_THREAD_HI, hi + 1)
         return tab + hi * FT_BYTES
     }
@@ -5373,7 +5378,11 @@ fn thread_init() -> bool {
             return false
         }
     }
-    let tab: u64 = __gc_mmap(THREAD_MAX * FT_BYTES)
+    if __gc_ld64(st + S_THREAD_MAX) == 0 {
+        __gc_st64(st + S_THREAD_MAX, THREAD_MAX)
+    }
+    let bytes: u64 = __gc_ld64(st + S_THREAD_MAX) * FT_BYTES
+    let tab: u64 = __gc_mmap(bytes)
     if tab == 0 {
         return false
     }
@@ -5382,7 +5391,6 @@ fn thread_init() -> bool {
     __gc_st64(tab + FT_BOTTOM, __gc_ld64(st + S_BOTTOM))
     __gc_st64(tab + FT_TID, __thread_gettid())
     __gc_st64(st + S_MAIN, tab)
-    __gc_st64(st + S_THREAD_MAX, THREAD_MAX)
     __gc_st64(st + S_THREAD_HI, 1)
     __gc_st64(st + S_THREAD_N, 1)
     if __gc_ld64(st + S_STAPELN) == 0 {
@@ -5392,13 +5400,25 @@ fn thread_init() -> bool {
     // reads `fs:0` as soon as the table stands. The other way round, an access
     // to address 0 would be possible between the two lines.
     if syscall(SYS_ARCH_PRCTL, ARCH_SET_FS, tab as i64, 0, 0, 0, 0) == THREAD_NO_SLOT {
-        __gc_munmap(tab, THREAD_MAX * FT_BYTES)
+        __gc_munmap(tab, bytes)
         __gc_st64(st + S_MAIN, 0)
         __gc_st64(st + S_THREAD_HI, 0)
         __gc_st64(st + S_THREAD_N, 0)
         return false
     }
     __gc_st64(st + S_THREAD_TAB, tab)
+    return true
+}
+
+// The number of table entries including the main thread (2..THREAD_TABLE_CAP).
+// Only before the table exists (`thread_init`, the first `thread_start`):
+// entries never move. False = too late or out of range, nothing changed.
+fn thread_table_size(n: u64) -> bool {
+    let st: u64 = __gc_state() as u64
+    if __gc_ld64(st + S_THREAD_TAB) != 0 || n < 2 || n > THREAD_TABLE_CAP {
+        return false
+    }
+    __gc_st64(st + S_THREAD_MAX, n)
     return true
 }
 
@@ -5410,7 +5430,7 @@ fn thread_stack_set(n: u64) {
 // Start a thread. `kind` and `arg` go unchanged to the dispatcher
 // `__thread_work(kind, arg)` of the program -- the same solution as with the
 // dispatcher of the finalizers (round 47), because stage 0 has no function
-// pointers. Return value: the handle (1..THREAD_MAX-1) for `thread_wait` /
+// pointers. Return value: the handle (1..table size - 1) for `thread_wait` /
 // `thread_detach`, 0 = failed. A failure is a plain 0, never a crash;
 // `thread_error()` tells why (table full, no stack, no clone).
 //
@@ -5819,7 +5839,11 @@ fn thread_detach(h: u64) -> bool {
 
 // How many workers can exist at the same time.
 fn thread_limit() -> u64 {
-    return THREAD_MAX - 1
+    let n: u64 = __gc_ld64(__gc_state() as u64 + S_THREAD_MAX)
+    if n == 0 {
+        return THREAD_MAX - 1
+    }
+    return n - 1
 }
 
 // Why the last `thread_start` of the calling thread returned 0:
@@ -6039,7 +6063,7 @@ fn thread_channel_send(k: u64, v: u64) {
             __gc_st64(k + KA_TAIL, (s + 1) % cap)
             __gc_st64(k + KA_USED, __gc_ld64(k + KA_USED) + 1)
             __thread_unlock(k + KA_LOCK)
-            __thread_futex_wake(k + KA_USED, THREAD_MAX)
+            __thread_futex_wake(k + KA_USED, WAKE_ALL)
             done = true
         } else {
             __thread_unlock(k + KA_LOCK)
@@ -6062,7 +6086,7 @@ fn thread_channel_receive(k: u64) -> u64 {
             __gc_st64(k + KA_HEADER, (h + 1) % cap)
             __gc_st64(k + KA_USED, __gc_ld64(k + KA_USED) - 1)
             __thread_unlock(k + KA_LOCK)
-            __thread_futex_wake(k + KA_USED, THREAD_MAX)
+            __thread_futex_wake(k + KA_USED, WAKE_ALL)
             done = true
         } else {
             __thread_unlock(k + KA_LOCK)

@@ -92,19 +92,21 @@ Jetzt klar benannt, rückwärtskompatibel:
 
 | Aufruf | Bedeutung |
 |---|---|
-| `thread_start(kind, arg)` | Handle 1..1023 oder **0** (Tabelle voll / kein Stapel / clone fehlgeschlagen) – nie ein Absturz. |
+| `thread_start(kind, arg)` | Handle (1..Tabellengröße-1) oder **0** (Tabelle voll / kein Stapel / clone fehlgeschlagen) – nie ein Absturz. |
 | `thread_error()` | Grund des letzten 0 dieses Threads: 1 Tabelle voll, 2 Stapel, 3 clone. |
-| `thread_limit()` | maximale Zahl gleichzeitiger Worker (1023). |
+| `thread_limit()` | maximale Zahl gleichzeitiger Worker (Standard 1023). |
+| `thread_table_size(n)` | Einträge inklusive Hauptthread, 2..65536, nur **vor** dem Anlegen der Tabelle; sonst `false`. |
 | `thread_wait(h)` | **join + free**, genau einmal pro Handle. Gibt das Ergebnis zurück. |
 | `thread_detach(h)` | **detach**: nie joinen; Eintrag + Stapel werden vom nächsten `thread_start` eingesammelt, sobald der Thread wirklich zu Ende ist (TID-Wort 0). Ergebnis verworfen. |
 
+Scharfe Kanten, die bleiben (dokumentiert im Code an `thread_wait`):
 Scharfe Kanten, die bleiben (dokumentiert im Code an `thread_wait`):
 Handle ist nur Index → nach `thread_wait`/Recycling kann derselbe Index einen
 **neuen** Thread meinen; zwei Threads dürfen nicht dasselbe Handle joinen;
 nach `thread_detach` das Handle nicht mehr benutzen. Ungültige, freie oder
 detached Handles geben bei `thread_wait` 0 zurück und ändern nichts.
 Eine Generationszahl im Handle wäre die saubere Lösung, ändert aber die
-Handle-Werte (offener Punkt).
+Handle-Werte und bricht das Golden `tests/stable/860_thread_basic.fi` (offener Punkt).
 
 ## 6. Tests
 
@@ -112,6 +114,7 @@ Handle-Werte (offener Punkt).
   200 gleichzeitige Threads mit GC-Ketten unter erzwungenen Collections,
   Tabelle füllen bis 0 (genau `thread_limit()` Worker, `thread_error()` = 1,
   danach wieder frei), 3000 detached Threads, Fehlbedienung.
+* `tests/7343_thread_table_size.fi`: gewählte Tabellengröße.
 * `tools/thread/stress.sh` mit `STRESS_THREADS=100` (Array auf 1024 erweitert).
 * `tools/mcserver/run.sh` Gegenprobe A (ohne `reap()` stirbt der Server jetzt
   bei Verbindung 1024 statt 64); `MAX_CONN` der Demos 63 → 1000.
@@ -121,5 +124,5 @@ Handle-Werte (offener Punkt).
 * Prozessende bei laufenden Threads: `main` endet mit `exit(2)` statt
   `exit_group(2)` → Prozess hängt, solange ein nicht gejointer Thread lebt
   (vorher schon so, belegt mit einem 12-Zeilen-Programm).
-* Handles mit Generationszahl; Tabellengröße zur Laufzeit wählbar.
+* Handles mit Generationszahl (wartet auf Entscheidung, siehe oben).
 * Variante B (`gc_set_local(1)`) unter vielen Threads – siehe Roadmap.
