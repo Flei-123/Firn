@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_faces.fi -- font slots, fallback chain and weight faces: which font set draws a character
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import font.metrics
+import font.cbdt
+import font.colr
+import fui.fontback
+import fui.painter.painter_core
+import fui.painter.painter_run
+
+// THE FONT SLOTS. A style says `font_id` 1..3 ("the monospace face", "the
+// bold face"); the program says once which font set that is. The main font
+// stays in slot 0 (painter_set_font). render.fi swaps the slot in for the
+// length of one text -- measuring and painting -- and back; every glyph
+// cache keys on the font set, so two faces never share a glyph.
+const FONT_SLOTS: usize = 4
+
+fn painter_set_font_slot(z: *mut painter_core.Painter, id: usize, fm: u64) {
+    unsafe {
+        if id >= 1 && id < FONT_SLOTS {
+            (*z).fslot[id] = fm
+        }
+    }
+}
+
+// The font set of slot `id`; 0 when the slot is empty (the caller keeps
+// the main font then -- a missing face is a plainer text, not no text).
+fn painter_font_slot(z: *mut painter_core.Painter, id: usize) -> u64 {
+    unsafe {
+        if id >= 1 && id < FONT_SLOTS {
+            return (*z).fslot[id]
+        }
+        return 0
+    }
+}
+
+// THE FALLBACK CHAIN (r251). `painter_set_fallback(z, i, fm)` puts a font
+// set into slot 0..FB_SLOTS-1; the main font stays first. For each character
+// `fb_pick` returns the FIRST font set whose cmap has a real glyph (gid != 0);
+// when none has it, the main font (its .notdef box). Advance, kerning and
+// glyph come from the same font set, so measuring and painting agree.
+// Honest limit: the choice is per character, not per grapheme cluster, and
+// the bidi path still uses the main font only.
+const FB_SLOTS: usize = 3
+
+fn painter_set_fallback(z: *mut painter_core.Painter, i: usize, fm: u64) {
+    unsafe {
+        if i < FB_SLOTS {
+            (*z).fb[i] = fm
+            var k: usize = 0
+            var any: usize = 0
+            while k < FB_SLOTS {
+                let f: u64 = (*z).fb[k]
+                (*z).fb_col[k] = 0
+                if f != 0 && fontback.fbk_present(&(*z).back, f) &&
+                (cbdt.cbdt_ok(metrics.fontset_font(f)) || colr.colr_ok(metrics.fontset_font(f))) {
+                    any = 1
+                    (*z).fb_col[k] = 1
+                }
+                k = k + 1
+            }
+            (*z).emoji_any = any
+            colr_refresh(z)
+        }
+    }
+}
+
+#[no_gc]
+fn colr_face(fm: u64) -> bool {
+    if fm == 0 {
+        return false
+    }
+    return colr.colr_ok(metrics.fontset_font(fm))
+}
+
+#[no_gc]
+fn colr_refresh(z: *mut painter_core.Painter) {
+    unsafe {
+        var any: usize = 0
+        if colr_face((*z).fm) {
+            any = 1
+        }
+        var k: usize = 0
+        while k < FB_SLOTS {
+            if (*z).fb_col[k] != 0 && colr_face((*z).fb[k]) {
+                any = 1
+            }
+            k = k + 1
+        }
+        (*z).colr_any = any
+    }
+}
+
+fn painter_fallback(z: *mut painter_core.Painter, i: usize) -> u64 {
+    unsafe {
+        if i < FB_SLOTS {
+            return (*z).fb[i]
+        }
+        return 0
+    }
+}
+
+// WEIGHT FACES (r252). A static font set per weight instead of the faux bold:
+// `painter_set_weight_face(z, i, 600, fm)`. The main font counts as weight
+// 400. A run takes the face with the closest weight (a tie goes to the
+// heavier one above 450, else the lighter one). The faux bold (three passes)
+// stays only when the chosen face is more than 100 lighter than the run --
+// so 700 on a 600 face is NOT thickened again, 700 on a lone 400 face is.
+// Honest limit: static faces only (no fvar/gvar interpolation, r141), and the
+// bidi path keeps the main font.
+const WFACE_SLOTS: usize = 4
+
+fn painter_set_weight_face(z: *mut painter_core.Painter, i: usize, weight: usize, fm: u64) {
+    unsafe {
+        if i < WFACE_SLOTS {
+            (*z).wface[i] = fm
+            (*z).wface_w[i] = weight
+        }
+    }
+}
+
+// The font set for the run's weight; `out_w` gets that face's weight.
+#[no_gc]
+fn face_sel(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, out_w: *mut usize) -> u64 {
+    unsafe {
+        var best: u64 = (*z).fm
+        var bw: usize = 400
+        if (*z).wface[0] == 0 {
+            *out_w = bw
+            return best
+        }
+        let w: usize = (*r).weight
+        var bd: usize = 0
+        if w > bw {
+            bd = w - bw
+        } else {
+            bd = bw - w
+        }
+        var i: usize = 0
+        while i < WFACE_SLOTS {
+            let f: u64 = (*z).wface[i]
+            if f != 0 && fontback.fbk_present(&(*z).back, f) {
+                let fw: usize = (*z).wface_w[i]
+                var d: usize = 0
+                if w > fw {
+                    d = w - fw
+                } else {
+                    d = fw - w
+                }
+                if d < bd || (d == bd && fw > bw && w > 450) {
+                    best = f
+                    bw = fw
+                    bd = d
+                }
+            }
+            i = i + 1
+        }
+        *out_w = bw
+        return best
+    }
+}
+
+// True when the main font or a fallback face has a glyph for `cp` (always true without a font).
+#[no_gc]
+fn glyph_present(z: *mut painter_core.Painter, cp: u32) -> bool {
+    unsafe {
+        if cp < 128 as u32 || !fontback.fbk_present(&(*z).back, (*z).fm) {
+            return true
+        }
+        if fontback.fbk_has(&(*z).back, (*z).fm, cp) {
+            return true
+        }
+        var j: usize = 0
+        while j < FB_SLOTS {
+            let g: u64 = (*z).fb[j]
+            if g != 0 && fontback.fbk_present(&(*z).back, g) && fontback.fbk_has(&(*z).back, g, cp) {
+                return true
+            }
+            j = j + 1
+        }
+        return false
+    }
+}
+
+// The font set that draws `cp` in run `r`: the face of the run's weight, then
+// the main font, then the fallbacks; the first with a real glyph (gid != 0).
+// When none has it, the face itself (its .notdef box).
+#[no_gc]
+fn emoji_cp(cp: u32) -> bool {
+    if cp >= 0x1F000 as u32 && cp <= 0x1FAFF as u32 { return true }
+    return cp == 0x2705 as u32 || cp == 0x274C as u32 || cp == 0x2B50 as u32 || cp == 0x26A1 as u32 || cp == 0x2728 as u32 || cp == 0x2753 as u32 || cp == 0x2757 as u32
+}
+
+#[no_gc]
+fn fb_pick(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, cp: u32) -> u64 {
+    unsafe {
+        if (*z).back.custom != 0 {
+            let alt: u64 = fontback.fbk_pick(&(*z).back, (*z).fm, cp)
+            if alt != (*z).fm {
+                return alt
+            }
+        }
+        if (*z).fb[0] == 0 && (*z).wface[0] == 0 {
+            return (*z).fm
+        }
+        var fw: usize = 400
+        let prim: u64 = face_sel(z, r, &fw)
+        if (*z).fb[0] == 0 || cp < 128 as u32 {
+            return prim
+        }
+        // Pictographs prefer a colour bitmap face over a monochrome outline
+        // (DejaVu has a black U+1F600 too); everything else is "first with a glyph".
+        if (*z).emoji_any != 0 && emoji_cp(cp) {
+            var j: usize = 0
+            while j < FB_SLOTS {
+                let g: u64 = (*z).fb[j]
+                if g != 0 && (*z).fb_col[j] != 0 && fontback.fbk_present(&(*z).back, g) &&
+                fontback.fbk_has(&(*z).back, g, cp) {
+                    return g
+                }
+                j = j + 1
+            }
+        }
+        if fontback.fbk_present(&(*z).back, prim) && fontback.fbk_has(&(*z).back, prim, cp) {
+            return prim
+        }
+        if prim != (*z).fm && fontback.fbk_present(&(*z).back, (*z).fm) && fontback.fbk_has(&(*z).back, (*z).fm, cp) {
+            return (*z).fm
+        }
+        var i: usize = 0
+        while i < FB_SLOTS {
+            let f: u64 = (*z).fb[i]
+            if f != 0 && fontback.fbk_present(&(*z).back, f) && fontback.fbk_has(&(*z).back, f, cp) {
+                return f
+            }
+            i = i + 1
+        }
+        return prim
+    }
+}
+
+// A number for the line-cache key: 0 without fallbacks or weight faces, so
+// keys do not change for programs that never set one.
+fn fb_hash(z: *mut painter_core.Painter) -> u64 {
+    unsafe {
+        if (*z).fb[0] == 0 && (*z).wface[0] == 0 {
+            return 0
+        }
+        var h: u64 = 14695981039346656037
+        var i: usize = 0
+        while i < FB_SLOTS {
+            h = (h ^ (*z).fb[i]) *% 1099511628211
+            i = i + 1
+        }
+        i = 0
+        while i < WFACE_SLOTS {
+            h = (h ^ (*z).wface[i] ^ (((*z).wface_w[i] as u64) << 48)) *% 1099511628211
+            i = i + 1
+        }
+        return h
+    }
+}

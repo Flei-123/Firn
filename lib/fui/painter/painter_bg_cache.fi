@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_bg_cache.fi -- the cache of painted page grounds
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import std.rt
+import paint.canvas
+import fui.painter.painter_core
+import fui.painter.painter_helpers
+
+// ================================================ THE BACKDROP CACHE
+//
+// A page ground made of gradients (linear ramp + radial lights, style.SF_BG_GLOW) costs a float calculation per pixel. It is the
+// same picture every frame, so the finished pixels of the box are kept (premultiplied RGBA, as the canvas has them) and copied
+// back by rows. `key` says what the picture is (colours, light, size; the caller hashes them); any MISS clears every slot, so a
+// box painted over another cached one never reuses a stale underlay. Only square boxes on a canvas in memory, and a copy only
+// inside the current clip (a partial repaint touches nothing outside its damage rectangle). A store only happens when the clip
+// covers the whole box (otherwise the pixels outside would be old ones).
+struct BgSlot {
+    px: u64,
+    cap: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    key: u64,
+}
+
+static mut BG_NEXT: usize = 0
+static mut BG_CHAIN: u64 = 0
+static mut BG_PEND: u64 = 0
+static mut BG_ST: [i64; 4] = [0; 4] // 0 hit, 1 miss, 2 refused because the canvas is GPU-backed, 3 refused otherwise
+
+// Counters of the lit-ground cache since process start (diagnostics): hit, miss, GPU refusal, other refusal.
+fn bgcache_stat(k: usize) -> i64 {
+    if k >= 4 { return 0 }
+    return BG_ST[k]
+}
+
+// A frame (or a partial repaint) begins: the chain of lit grounds starts over.
+fn bgcache_frame() {
+    BG_CHAIN = 0
+}
+static mut BG_SLOTS: [BgSlot; 4] = [BgSlot { px: 0, cap: 0, x: 0, y: 0, w: 0, h: 0, key: 0 }; 4]
+
+fn bgcache_reset() {
+    var i: usize = 0
+    while i < 4 {
+        if BG_SLOTS[i].px != 0 {
+            rt.heap_free(BG_SLOTS[i].px, BG_SLOTS[i].cap)
+        }
+        BG_SLOTS[i] = BgSlot { px: 0, cap: 0, x: 0, y: 0, w: 0, h: 0, key: 0 }
+        i = i + 1
+    }
+}
+
+// The integer pixel box of (x, y, w, h) on the canvas; false = nothing to cache (empty, GPU canvas, or a clip mask is active).
+fn bgcache_box(z: *mut painter_core.Painter, x: f64, y: f64, w: f64, h: f64, x0: *mut usize, y0: *mut usize, x1: *mut usize, y1: *mut usize) -> bool {
+    unsafe {
+        let cv: *mut canvas.Canvas = painter_core.painter_canvas(z)
+        if canvas.canvas_gpu(cv) != 0 {
+            BG_ST[2] = BG_ST[2] + 1
+            return false
+        }
+        if (*z).ok == 0 {
+            BG_ST[3] = BG_ST[3] + 1
+            return false
+        }
+        if !painter_helpers.px_span(cv, x, y, w, h, x0, y0, x1, y1) {
+            BG_ST[3] = BG_ST[3] + 1
+            return false
+        }
+        if canvas.canvas_clip_masked(cv) {
+            BG_ST[3] = BG_ST[3] + 1
+            return false
+        }
+        return true
+    }
+}
+
+// Copy the cached picture of this box (same key and place) onto the canvas, inside the clip. true = done, nothing to paint.
+fn bgcache_blit(z: *mut painter_core.Painter, x: f64, y: f64, w: f64, h: f64, key0: u64) -> bool {
+    unsafe {
+        let key: u64 = (key0 ^ BG_CHAIN) *% (1099511628211 as u64)
+        BG_PEND = key
+        var x0: usize = 0
+        var y0: usize = 0
+        var x1: usize = 0
+        var y1: usize = 0
+        if !bgcache_box(z, x, y, w, h, &x0, &y0, &x1, &y1) {
+            return false
+        }
+        let cv: *mut canvas.Canvas = painter_core.painter_canvas(z)
+        var i: usize = 0
+        while i < 4 {
+            let sl: *mut BgSlot = &BG_SLOTS[i]
+            if (*sl).px != 0 && (*sl).key == key && (*sl).x == x0 && (*sl).y == y0 && (*sl).w == x1 - x0 && (*sl).h == y1 - y0 {
+                // inside the clip only (whole pixels)
+                var cx0: usize = x0
+                var cy0: usize = y0
+                var cx1: usize = x1
+                var cy1: usize = y1
+                canvas.canvas_clip_pixels(cv, &cx0, &cy0, &cx1, &cy1)
+                BG_CHAIN = key
+                BG_ST[0] = BG_ST[0] + 1
+                if cx1 > cx0 && cy1 > cy0 {
+                    let cw: usize = canvas.canvas_width(cv)
+                    let row: usize = cx1 - cx0
+                    var yy: usize = cy0
+                    while yy < cy1 {
+                        let dst: u64 = canvas.canvas_pixels(cv) as u64 + ((yy * cw + cx0) * 4) as u64
+                        let src: u64 = (*sl).px + (((yy - y0) * (*sl).w + (cx0 - x0)) * 4) as u64
+                        rt.mem_copy(dst, src, row * 4)
+                        yy = yy + 1
+                    }
+                }
+                return true
+            }
+            i = i + 1
+        }
+        BG_ST[1] = BG_ST[1] + 1
+        // a miss: keep the other slots. Several lit grounds (the window root, the main column on it) live side by side, each found by its key.
+        // A picture holds everything painted below it (the column's glow lies over the root's ramp), so its key is mixed with the chain of
+        // the grounds that came before it in this frame (BG_CHAIN): a changed ground below changes every key above it.
+        return false
+    }
+}
+
+// Keep what the box looks like NOW (call right after painting it). Skipped unless the clip covers the whole box.
+fn bgcache_store(z: *mut painter_core.Painter, x: f64, y: f64, w: f64, h: f64, key0: u64) {
+    unsafe {
+        let key: u64 = BG_PEND
+        BG_CHAIN = key
+        var x0: usize = 0
+        var y0: usize = 0
+        var x1: usize = 0
+        var y1: usize = 0
+        if !bgcache_box(z, x, y, w, h, &x0, &y0, &x1, &y1) {
+            return
+        }
+        let cv: *mut canvas.Canvas = painter_core.painter_canvas(z)
+        var cx0: usize = x0
+        var cy0: usize = y0
+        var cx1: usize = x1
+        var cy1: usize = y1
+        canvas.canvas_clip_pixels(cv, &cx0, &cy0, &cx1, &cy1)
+        if cx0 != x0 || cy0 != y0 || cx1 != x1 || cy1 != y1 {
+            return
+        }
+        // the slot of this very box (its picture is out of date), else a free one, else the oldest (round robin)
+        var slot: usize = 4
+        var i: usize = 0
+        while i < 4 && slot == 4 {
+            if BG_SLOTS[i].px != 0 && BG_SLOTS[i].x == x0 && BG_SLOTS[i].y == y0 && BG_SLOTS[i].w == x1 - x0 && BG_SLOTS[i].h == y1 - y0 {
+                slot = i
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < 4 && slot == 4 {
+            if BG_SLOTS[i].px == 0 {
+                slot = i
+            }
+            i = i + 1
+        }
+        if slot == 4 {
+            slot = BG_NEXT % 4
+            BG_NEXT = BG_NEXT + 1
+        }
+        if BG_SLOTS[slot].px != 0 {
+            rt.heap_free(BG_SLOTS[slot].px, BG_SLOTS[slot].cap)
+            BG_SLOTS[slot] = BgSlot { px: 0, cap: 0, x: 0, y: 0, w: 0, h: 0, key: 0 }
+        }
+        let n: usize = (x1 - x0) * (y1 - y0) * 4
+        let buf: u64 = rt.heap_alloc(n)
+        if buf == 0 {
+            return
+        }
+        let cw: usize = canvas.canvas_width(cv)
+        var yy: usize = y0
+        while yy < y1 {
+            rt.mem_copy(buf + ((yy - y0) * (x1 - x0) * 4) as u64, canvas.canvas_pixels(cv) as u64 + ((yy * cw + x0) * 4) as u64, (x1 - x0) * 4)
+            yy = yy + 1
+        }
+        BG_SLOTS[slot] = BgSlot { px: buf, cap: n, x: x0, y: y0, w: x1 - x0, h: y1 - y0, key: key }
+    }
+}

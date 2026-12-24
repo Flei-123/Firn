@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_bidi_caret.fi -- caret, hit test and selection in bidirectional text
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import fui.bidi
+import fui.painter.painter_advance
+import fui.painter.painter_bidi_layout
+import fui.painter.painter_bidi_prepare
+import fui.painter.painter_bidi_store
+import fui.painter.painter_core
+import fui.painter.painter_helpers
+import fui.painter.painter_run
+import fui.painter.painter_shapes
+
+// ======================================================================
+// THE CARET IN BIDIRECTIONAL TEXT
+// ======================================================================
+//
+// In a mixed text the boundary behind character i does NOT lie
+// at "width of the first i characters": behind a Hebrew word the caret stands
+// to the LEFT of it. The rule by which every text editor
+// sets it: it hangs on the TRAILING edge of the character before it -- right at an
+// even level, left at an odd one. At the start of the text there is no character
+// before it; then it hangs on the LEADING edge of the first.
+//
+// All numbers are relative to the left margin of the text, as `run_draw`
+// lays it with TEXT_L. Without the bidi path this is the width of the first
+// `bi` octets -- exactly what the text field calculated before.
+#[no_gc]
+fn run_caret_x(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, p: u64, n: usize,
+    bi: usize) -> f64 {
+    var b: usize = bi
+    if b > n {
+        b = n
+    }
+    let k: usize = painter_bidi_prepare.bidi_prepare(z, r, p, n)
+    if k == 0 {
+        if b == 0 {
+            return 0.0
+        }
+        return painter_advance.run_width(z, r, p, b)
+    }
+    let tw: f64 = painter_bidi_layout.bidi_layout(z, r, 0, k)
+    let ci: usize = painter_bidi_store.bo_char(z, b)
+    if ci == 0 {
+        let x0: f64 = painter_bidi_store.brf(z, painter_bidi_store.bo_x(z), 0)
+        if (painter_bidi_store.br8(z, painter_bidi_store.bo_ll(z), 0) & 1 as u8) != 0 as u8 {
+            return x0 + painter_bidi_store.brf(z, painter_bidi_store.bo_adv(z), 0)
+        }
+        return x0
+    }
+    let j: usize = ci - 1
+    let xj: f64 = painter_bidi_store.brf(z, painter_bidi_store.bo_x(z), j)
+    if (painter_bidi_store.br8(z, painter_bidi_store.bo_ll(z), j) & 1 as u8) != 0 as u8 {
+        return xj
+    }
+    return xj + painter_bidi_store.brf(z, painter_bidi_store.bo_adv(z), j)
+}
+
+// THE BOUNDARY UNDER A POINT x (relative to the left text margin), as an
+// octet position. What is hit is the nearest visible glyph; the left
+// half of a glyph of even level is its start, the left half
+// of a glyph of odd level its END.
+#[no_gc]
+fn run_hit(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, p: u64, n: usize,
+    x: f64) -> usize {
+    let k: usize = painter_bidi_prepare.bidi_prepare(z, r, p, n)
+    if k == 0 {
+        // the old way: the next character boundary by the width before it
+        var best: usize = 0
+        var bestd: f64 = x
+        if bestd < 0.0 {
+            bestd = 0.0 - bestd
+        }
+        var i: usize = 0
+        while i < n {
+            var adv: usize = 1
+            let cp: u32 = painter_helpers.utf8_at(p, n, i, &adv)
+            i = i + adv
+            var d: f64 = painter_advance.run_width(z, r, p, i) - x
+            if d < 0.0 {
+                d = 0.0 - d
+            }
+            if d < bestd {
+                bestd = d
+                best = i
+            }
+        }
+        return best
+    }
+    let tw: f64 = painter_bidi_layout.bidi_layout(z, r, 0, k)
+    var best_i: usize = k
+    var best_d: f64 = 0.0
+    var j: usize = 0
+    while j < k {
+        if !painter_bidi_store.bidi_hidden(z, j) {
+            let l: f64 = painter_bidi_store.brf(z, painter_bidi_store.bo_x(z), j)
+            let rr: f64 = l + painter_bidi_store.brf(z, painter_bidi_store.bo_adv(z), j)
+            var d: f64 = 0.0
+            if x < l {
+                d = l - x
+            } else if x > rr {
+                d = x - rr
+            }
+            if best_i == k || d < best_d {
+                best_i = j
+                best_d = d
+            }
+        }
+        j = j + 1
+    }
+    if best_i == k {
+        return 0
+    }
+    let l2: f64 = painter_bidi_store.brf(z, painter_bidi_store.bo_x(z), best_i)
+    let mid: f64 = l2 + painter_bidi_store.brf(z, painter_bidi_store.bo_adv(z), best_i) / 2.0
+    let odd: bool = (painter_bidi_store.br8(z, painter_bidi_store.bo_ll(z), best_i) & 1 as u8) != 0 as u8
+    var after: bool = x >= mid
+    if odd {
+        after = !after
+    }
+    var c: usize = best_i
+    if after {
+        c = best_i + 1
+        // behind a lam-alif the caret stands behind the alif
+        while c < k && painter_bidi_store.bidi_hidden(z, c) && painter_bidi_store.br8(z, painter_bidi_store.bo_del(z), c) != 0 as u8 {
+            c = c + 1
+        }
+    }
+    return painter_bidi_store.bo_byte(z, c)
+}
+
+// Does the paragraph of this text run from right to left?
+#[no_gc]
+fn run_para_rtl(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, p: u64, n: usize) -> bool {
+    unsafe {
+        if n == 0 {
+            return (*r).dir == bidi.DIR_RTL
+        }
+        let k: usize = painter_bidi_prepare.bidi_prepare(z, r, p, n)
+        if k == 0 {
+            return false
+        }
+        return ((*z).blev & 1 as u8) != 0 as u8
+    }
+}
+
+// THE SELECTION: highlight the octets sa..sb-1. On the old way that
+// is ONE rectangle; in bidirectional text a logically
+// contiguous selection can fall apart on the screen into several pieces
+// ("abc אבג" with a selection over "c א" are two pieces), and each is painted
+// on its own. `ox` is the left text margin.
+fn run_sel_draw(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, ox: f64, y: f64, h: f64,
+    p: u64, n: usize, sa: usize, sb: usize, col: u32) {
+    if sb <= sa {
+        return
+    }
+    let k: usize = painter_bidi_prepare.bidi_prepare(z, r, p, n)
+    if k == 0 {
+        let xa: f64 = painter_advance.run_width(z, r, p, sa)
+        let xb: f64 = painter_advance.run_width(z, r, p, sb)
+        painter_shapes.surface(z, ox + xa, y, xb - xa, h, col)
+        return
+    }
+    let tw: f64 = painter_bidi_layout.bidi_layout(z, r, 0, k)
+    let ca: usize = painter_bidi_store.bo_char(z, sa)
+    let cb: usize = painter_bidi_store.bo_char(z, sb)
+    var open: bool = false
+    var x0: f64 = 0.0
+    var x1: f64 = 0.0
+    var q: usize = 0
+    while q < k {
+        let j: usize = painter_bidi_store.br32(z, painter_bidi_store.bo_ord(z), q) as usize
+        let inside: bool = j >= ca && j < cb
+        let l: f64 = painter_bidi_store.brf(z, painter_bidi_store.bo_x(z), j)
+        let rr: f64 = l + painter_bidi_store.brf(z, painter_bidi_store.bo_adv(z), j)
+        if inside {
+            if !open {
+                open = true
+                x0 = l
+            }
+            x1 = rr
+        } else if open && !painter_bidi_store.bidi_hidden(z, j) {
+            painter_shapes.surface(z, ox + x0, y, x1 - x0, h, col)
+            open = false
+        }
+        q = q + 1
+    }
+    if open {
+        painter_shapes.surface(z, ox + x0, y, x1 - x0, h, col)
+    }
+}

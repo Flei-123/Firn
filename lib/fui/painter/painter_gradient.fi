@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_gradient.fi -- rounded boxes with a linear gradient
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import paint.canvas
+import font.raster
+import fui.gpu
+import fui.painter.painter_core
+import fui.painter.painter_helpers
+import fui.painter.painter_path
+import fui.painter.painter_window
+
+// A ROUND RECTANGLE WITH A LINEAR GRADIENT, antialiased.
+//
+// `c0` at the start, `c1` at the end of the direction (dx, dy): (0, 1)
+// runs top to bottom, (1, 1) from the upper left corner to the lower
+// right one -- the diagonal of avatars and accent buttons. The ramp is
+// laid over the box, not over the canvas, so the same call gives the
+// same picture wherever it stands. Colours carry alpha like every other
+// colour here (0 alpha = opaque, `mit_alpha`), and are mixed per channel
+// in sRGB, the way CSS `linear-gradient` mixes by default.
+//
+// Same path, same raster window as `round_rect` -- only the write-back
+// asks for a colour per pixel instead of one for all.
+fn round_rect_grad(z: *mut painter_core.Painter, x: f64, y: f64, w: f64, h: f64,
+    r: f64, c0: u32, c1: u32, dx: f64, dy: f64) {
+    unsafe {
+        if (*z).ok == 0 || w <= 0.0 || h <= 0.0 {
+            return
+        }
+        let g: *mut gpu.Gpu = gpu.gpu_of(painter_core.painter_canvas(z))
+        if g as u64 != 0 {
+            gpu.gpu_round(g, x, y, w, h, r, 0.0, painter_helpers.mit_alpha(c0), painter_helpers.mit_alpha(c1), true,
+                dx, dy)
+            return
+        }
+        var wx: f64 = 0.0
+        var wy: f64 = 0.0
+        // r461: like round_rect, the window may be cut to the clip in x between the corners (the colour of a pixel depends on its
+        // position, not on the window)
+        var rr: f64 = r
+        if rr > w / 2.0 { rr = w / 2.0 }
+        if rr > h / 2.0 { rr = h / 2.0 }
+        if !painter_window.raster_window_xc(z, x, y, w, h, 1.0, &wx, &wy, true, x + rr + 1.0, x + w - rr - 1.0) {
+            grad_rect(painter_core.painter_canvas(z), x, y, w, h, painter_helpers.mit_alpha(c0), painter_helpers.mit_alpha(c1),
+                dx, dy)
+            return
+        }
+        painter_path.path_round(&(*z).ra, x, y, w, h, r)
+        raster.raster_finish(&(*z).ra)
+        let a: u32 = painter_helpers.mit_alpha(c0)
+        let b: u32 = painter_helpers.mit_alpha(c1)
+        // the length of the box along the direction: t runs 0..1 over it
+        var ax: f64 = dx
+        if ax < 0.0 {
+            ax = 0.0 - ax
+        }
+        var ay: f64 = dy
+        if ay < 0.0 {
+            ay = 0.0 - ay
+        }
+        var span: f64 = w * ax + h * ay
+        if span <= 0.0 {
+            span = 1.0
+        }
+        // the corner the ramp starts in
+        var ox: f64 = x
+        if dx < 0.0 {
+            ox = x + w
+        }
+        var oy: f64 = y
+        if dy < 0.0 {
+            oy = y + h
+        }
+        let cv: *mut canvas.Canvas = painter_core.painter_canvas(z)
+        let ra: *mut raster.Raster = &(*z).ra
+        let rh: usize = raster.raster_used_y1(ra)
+        let rw: usize = raster.raster_used_x1(ra)
+        let rx0: usize = raster.raster_used_x0(ra)
+        var yy: usize = raster.raster_used_y0(ra)
+        while yy < rh {
+            let row: u64 = raster.raster_cov_row(ra, yy)
+            let py: f64 = wy + (yy as f64) + 0.5
+            // a ramp that runs straight down has ONE colour per row: mixed
+            // once here, not once per pixel
+            var rowcol: u32 = 0 as u32
+            if dx == 0.0 {
+                rowcol = mix_argb(a, b, clamp01(((py - oy) * dy) / span))
+            }
+            var xx: usize = rx0
+            while xx < rw {
+                let v: f64 = *((row + (xx * 8) as u64) as *mut f64)
+                if v > 0.0 {
+                    var col: u32 = rowcol
+                    if dx != 0.0 {
+                        let px: f64 = wx + (xx as f64) + 0.5
+                        col = mix_argb(a, b,
+                            clamp01(((px - ox) * dx + (py - oy) * dy) / span))
+                    }
+                    var cov: f64 = v
+                    if cov > 1.0 {
+                        cov = 1.0
+                    }
+                    canvas.canvas_blend(cv, (wx as usize) + xx, (wy as usize) + yy,
+                        col, cov)
+                }
+                xx = xx + 1
+            }
+            yy = yy + 1
+        }
+    }
+}
+
+// The linear ramp of `round_rect_grad` over a box with square corners or
+// one larger than the raster window: every pixel, full coverage.
+fn grad_rect(cv: *mut canvas.Canvas, x: f64, y: f64, w: f64, h: f64,
+    a: u32, b: u32, dx: f64, dy: f64) {
+    var x0: usize = 0
+    var y0: usize = 0
+    var x1: usize = 0
+    var y1: usize = 0
+    if !painter_helpers.px_span(cv, x, y, w, h, &x0, &y0, &x1, &y1) {
+        return
+    }
+    var ax: f64 = dx
+    if ax < 0.0 {
+        ax = 0.0 - ax
+    }
+    var ay: f64 = dy
+    if ay < 0.0 {
+        ay = 0.0 - ay
+    }
+    var span: f64 = w * ax + h * ay
+    if span <= 0.0 {
+        span = 1.0
+    }
+    var ox: f64 = x
+    if dx < 0.0 {
+        ox = x + w
+    }
+    var oy: f64 = y
+    if dy < 0.0 {
+        oy = y + h
+    }
+    var yy: usize = y0
+    while yy < y1 {
+        let py: f64 = (yy as f64) + 0.5
+        if dx == 0.0 {
+            let col: u32 = mix_argb(a, b, clamp01(((py - oy) * dy) / span))
+            canvas.canvas_fill_rect(cv, x0 as f64, yy as f64, x1 as f64,
+                (yy + 1) as f64, col)
+        } else {
+            var xx: usize = x0
+            while xx < x1 {
+                let px: f64 = (xx as f64) + 0.5
+                canvas.canvas_blend(cv, xx, yy, mix_argb(a, b,
+                        clamp01(((px - ox) * dx + (py - oy) * dy) / span)), 1.0)
+                xx = xx + 1
+            }
+        }
+        yy = yy + 1
+    }
+}
+
+fn clamp01(t: f64) -> f64 {
+    if t < 0.0 {
+        return 0.0
+    }
+    if t > 1.0 {
+        return 1.0
+    }
+    return t
+}
+
+// Two colours mixed per channel, alpha included: t = 0 is `a`, 1 is `b`.
+fn mix_argb(a: u32, b: u32, t: f64) -> u32 {
+    var out: u32 = 0 as u32
+    var sh: u32 = 0 as u32
+    while sh < 32 as u32 {
+        let ca: f64 = ((a >> sh) & 255 as u32) as f64
+        let cb: f64 = ((b >> sh) & 255 as u32) as f64
+        var v: f64 = ca + (cb - ca) * t + 0.5
+        if v > 255.0 {
+            v = 255.0
+        }
+        if v < 0.0 {
+            v = 0.0
+        }
+        out = out | ((v as u32) << sh)
+        sh = sh + 8 as u32
+    }
+    return out
+}

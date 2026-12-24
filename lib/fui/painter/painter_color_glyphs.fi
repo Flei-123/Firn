@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_color_glyphs.fi -- colour emoji (CBDT) and layered colour fonts (COLR)
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import std.rt
+import paint.canvas
+import font.raster
+import font.metrics
+import font.ttf
+import font.cbdt
+import font.colr
+import fui.gpu
+import fui.painter.painter_advance
+import fui.painter.painter_core
+import fui.painter.painter_faces
+import fui.painter.painter_glyph
+import fui.painter.painter_helpers
+import fui.painter.painter_run
+import fui.painter.painter_window
+
+// ============================================================ COLOUR EMOJI (r256)
+//
+// A fallback face with CBDT/CBLC bitmaps (Noto Color Emoji) has no outlines:
+// the passes above draw nothing for its glyphs. After them, `emoji_overlay`
+// paints the bitmap of each such character, scaled to the run size
+// (lib/font/cbdt.fi), into the canvas. The destination pixels are copied to a
+// scratch buffer, blended there and written back INSIDE THE CLIP only, so a
+// scrolled list cuts an emoji like it cuts a letter.
+// Limits: CPU path only (not the GPU atlas, not the bidi path), no shadow or
+// outline or gradient on the bitmap, no ZWJ sequence joining (the parts stand
+// side by side), PNG decoded per paint (no bitmap cache yet).
+const EM_SIDE: usize = 256
+static mut G_EM_BUF: u64 = 0
+
+fn emoji_glyph(z: *mut painter_core.Painter, fm: u64, cp: u32, size: f64, pen: f64,
+    base_y: f64) {
+    unsafe {
+        if G_EM_BUF == 0 {
+            G_EM_BUF = rt.heap_alloc(EM_SIDE * EM_SIDE * 4)
+            if G_EM_BUF == 0 {
+                return
+            }
+        }
+        let f: *mut ttf.Font = metrics.fontset_font(fm)
+        let k: usize = cbdt.cbdt_pick(f, size)
+        if k == cbdt.CB_NONE {
+            return
+        }
+        let gid: u32 = ttf.font_glyph_for(f, cp)
+        if gid == 0 as u32 {
+            return
+        }
+        let cv: *mut canvas.Canvas = painter_core.painter_canvas(z)
+        let cw: i64 = canvas.canvas_width(cv) as i64
+        let ch: i64 = canvas.canvas_height(cv) as i64
+        let left: i64 = painter_helpers.floor_px(pen) as i64 - 4
+        let top: i64 = painter_helpers.floor_px(base_y - size * 1.3) as i64 - 2
+        let rw: i64 = (size * 1.6) as i64 + 8
+        let rh: i64 = (size * 1.6) as i64 + 4
+        if rw > EM_SIDE as i64 || rh > EM_SIDE as i64 {
+            return
+        }
+        // the part of the region that may be written: canvas AND clip
+        var ix0: i64 = left
+        var iy0: i64 = top
+        var ix1: i64 = left + rw
+        var iy1: i64 = top + rh
+        let c0: i64 = canvas.clip_x0(cv) as i64
+        let c1: i64 = canvas.clip_x1(cv) as i64
+        let c2: i64 = canvas.clip_y0(cv) as i64
+        let c3: i64 = canvas.clip_y1(cv) as i64
+        if ix0 < c0 { ix0 = c0 }
+        if iy0 < c2 { iy0 = c2 }
+        if ix1 > c1 { ix1 = c1 }
+        if iy1 > c3 { iy1 = c3 }
+        if ix0 < 0 { ix0 = 0 }
+        if iy0 < 0 { iy0 = 0 }
+        if ix1 > cw { ix1 = cw }
+        if iy1 > ch { iy1 = ch }
+        if ix0 >= ix1 || iy0 >= iy1 {
+            return
+        }
+        let dst: u64 = canvas.canvas_pixels(cv) as u64
+        // copy the destination into the scratch buffer (rows outside stay 0)
+        var y: i64 = 0
+        while y < rh {
+            var x: i64 = 0
+            while x < rw {
+                var v: u32 = 0 as u32
+                let gx: i64 = left + x
+                let gy: i64 = top + y
+                if gx >= 0 && gy >= 0 && gx < cw && gy < ch {
+                    v = rt.ld32(dst, (gy * cw + gx) as usize)
+                }
+                rt.st32(G_EM_BUF, (y * rw + x) as usize, v)
+                x = x + 1
+            }
+            y = y + 1
+        }
+        if !cbdt.cbdt_paint(f, k, gid, size, pen - (left as f64),
+            base_y - (top as f64), G_EM_BUF, rw as i32, rh as i32) {
+            return
+        }
+        y = iy0
+        while y < iy1 {
+            var x: i64 = ix0
+            while x < ix1 {
+                rt.st32(dst, (y * cw + x) as usize,
+                    rt.ld32(G_EM_BUF, ((y - top) * rw + (x - left)) as usize))
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+}
+
+const COLR_LAYERS: usize = 32
+
+#[no_gc]
+fn colr_has_layers(f: *mut ttf.Font, gid: u32) -> bool {
+    if !colr.colr_ok(f) || (gid & metrics.GID_PLATFORM) != 0 as u32 {
+        return false
+    }
+    var gids: [u32; 32] = [0 as u32; 32]
+    var idx: [u32; 32] = [0 as u32; 32]
+    return colr.colr_layers(f, gid, &gids, &idx) > 0
+}
+
+fn colr_paint_color(f: *mut ttf.Font, index: u32, fg: u32) -> u32 {
+    if index == colr.FOREGROUND {
+        return fg
+    }
+    var abgr: u32 = 0 as u32
+    if !colr.cpal_color(f, 0, index, &abgr) {
+        return fg
+    }
+    let alpha: u32 = (abgr >> 24 as u32) & 255 as u32
+    return (alpha << 24 as u32) | ((abgr & 255 as u32) << 16 as u32) | (abgr & 65280 as u32) | ((abgr >> 16 as u32) & 255 as u32)
+}
+
+fn colr_glyph(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, fm: u64, cp: u32, pen: f64, base_y: f64, fg: u32) {
+    unsafe {
+        let f: *mut ttf.Font = metrics.fontset_font(fm)
+        let gid: u32 = metrics.fm_gid(fm, cp)
+        var gids: [u32; 32] = [0 as u32; 32]
+        var idx: [u32; 32] = [0 as u32; 32]
+        let n: usize = colr.colr_layers(f, gid, &gids, &idx)
+        let size: f64 = (*r).size
+        let sc: f64 = size / metrics.fm_upem(fm)
+        var k: usize = 0
+        while k < n {
+            var wx: f64 = 0.0
+            var wy: f64 = 0.0
+            if painter_window.raster_window_at(z, pen - size * 0.3, base_y - size * 1.4, size * 2.0, size * 2.0, size, &wx, &wy, true) {
+                let okg: bool = ttf.outline_at(f, gids[k], &(*z).ra, pen, base_y, sc,
+                    1.0, 0.0, 0.0, 1.0, 0.0, 0.0, (*z).scratch, painter_core.SCRATCH, 0)
+                raster.raster_finish(&(*z).ra)
+                painter_glyph.flush_raster(z, wx, wy, colr_paint_color(f, idx[k], fg))
+            }
+            k = k + 1
+        }
+    }
+}
+
+fn colr_overlay(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, sx: f64, p: u64, nn: usize, base_y: f64, fg: u32) {
+    unsafe {
+        if (*z).colr_any == 0 {
+            return
+        }
+        var pen: f64 = sx
+        var i: usize = 0
+        while i < nn {
+            var adv: usize = 1
+            let cp: u32 = painter_helpers.utf8_at(p, nn, i, &adv)
+            let nx: u32 = painter_helpers.next_cp(p, nn, i, adv)
+            let fm: u64 = painter_faces.fb_pick(z, r, cp)
+            if painter_faces.colr_face(fm) && colr_has_layers(metrics.fontset_font(fm), metrics.fm_gid(fm, cp)) {
+                colr_glyph(z, r, fm, cp, pen, base_y, fg)
+            }
+            pen = pen + painter_advance.advance_of(z, r, cp, nx)
+            i = i + adv
+        }
+    }
+}
+
+fn emoji_overlay(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, sx: f64, p: u64,
+    nn: usize, base_y: f64) {
+    unsafe {
+        if (*z).emoji_any == 0 {
+            return
+        }
+        if gpu.gpu_of(painter_core.painter_canvas(z)) as u64 != 0 {
+            return
+        }
+        var pen: f64 = sx
+        var i: usize = 0
+        while i < nn {
+            var adv: usize = 1
+            let cp: u32 = painter_helpers.utf8_at(p, nn, i, &adv)
+            let nx: u32 = painter_helpers.next_cp(p, nn, i, adv)
+            if cp >= 0x80 as u32 {
+                let fm: u64 = painter_faces.fb_pick(z, r, cp)
+                if fm != (*z).fm && cbdt.cbdt_ok(metrics.fontset_font(fm)) {
+                    emoji_glyph(z, fm, cp, (*r).size, pen, base_y)
+                }
+            }
+            pen = pen + painter_advance.advance_of(z, r, cp, nx)
+            i = i + adv
+        }
+    }
+}

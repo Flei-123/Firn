@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_core.fi -- the Painter struct, its life cycle, canvas, font and backend
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import std.rt
+import paint.canvas
+import font.raster
+import font.gsub
+import str.ucd_bidi
+import fui.gpu
+import fui.fontback
+import fui.painter.painter_bidi_store
+import fui.painter.painter_faces
+
+// The alignment horizontally. Vertically there is only one sensible
+// one (centred to the font metric), so it is not a choice.
+const TEXT_L: u32 = 0
+const TEXT_M: u32 = 1
+const TEXT_R: u32 = 2
+
+// The scratch buffer of the TrueType reader. The same number as in
+// lib/browser/chrome.fi -- it is enough for every glyph of a user
+// interface.
+const SCRATCH: usize = 65536
+
+struct Painter {
+    cv: u64, // the canvas, owned by the caller
+    ra: raster.Raster,
+    rbuf: *mut u8,
+    rcap: usize,
+    scratch: *mut u8,
+    fm: u64, // the font set (metrics.FontSet), 0 = none
+    w: usize,
+    h: usize,
+    ok: usize,
+    // ---- THE BIDI PATH (see painter_bidi_store.fi). The table from the UCD, the
+    // work area for BIDI_CAP characters, and what currently stands in it.
+    bt: u64, // ucd_bidi.ucd_bidi_map, 0 = no table
+    bx: u64, // bidi_bytes(z) octets
+    bcap: usize, // characters the work area holds; grows on demand
+    bn: usize, // prepared characters, 0 = the old way
+    blev: u8, // level of the first paragraph
+    bvn: usize, // visible glyphs of the most recently laid out line
+    gs: gsub.Gsub, // the Arabic lookups of the script
+    gs_fm: u64, // which script `gs` applies to
+    // MORE FACES (29.09.2026): the font sets a style picks with its
+    // `font_id` (style.style_set_font(s, id, px)); slot 0 is `fm` itself.
+    fslot: [u64; 4],
+    // FALLBACK FACES (r251): font sets tried, in order, for a character the
+    // main font has no glyph for (gid 0). 0 = unused slot.
+    fb: [u64; 3],
+    // WEIGHT FACES (r252): real faces for other weights (Inter 500/600/700 ...).
+    wface: [u64; 4],
+    wface_w: [usize; 4],
+    back: fontback.FontBackend,
+    fb_col: [usize; 3], // 1 per fallback slot that is a colour bitmap face
+    emoji_any: usize, // 1 when a fallback face is a colour bitmap font (CBDT) or a layered colour font (COLR)
+    colr_any: usize, // 1 when the main face or a fallback face is a layered colour font (COLR v0 + CPAL)
+}
+
+#[no_gc]
+fn painter_new() -> Painter {
+    unsafe {
+        return Painter {
+            cv: 0, ra: raster.raster_new(), rbuf: 0 as *mut u8, rcap: 0,
+            scratch: 0 as *mut u8, fm: 0, w: 0, h: 0, ok: 0,
+            bt: 0, bx: 0, bcap: 0, bn: 0, blev: 0 as u8, bvn: 0,
+            gs: gsub.gsub_new(), gs_fm: 0, fslot: [0 as u64; 4], fb: [0 as u64; 3],
+            wface: [0 as u64; 4], wface_w: [0 as usize; 4], back: fontback.fbk_default(), fb_col: [0 as usize; 3], emoji_any: 0, colr_any: 0,
+        }
+    }
+}
+
+// `w` x `h` is the largest area rasterised at once. That is NOT the
+// canvas: what gets rasterised is always only the rectangle of one
+// widget, and a button is seldom bigger than a few hundred pixels.
+// Whoever gives the whole canvas pays (w + 2) * h * 8 bytes for
+// nothing.
+fn painter_init(z: *mut Painter, cv: *mut canvas.Canvas, w: usize,
+    h: usize) -> bool {
+    unsafe {
+        (*z).cv = cv as u64
+        (*z).w = w
+        (*z).h = h
+        let need: usize = raster.raster_bytes_needed(w, h)
+        (*z).rbuf = rt.heap_alloc(need) as *mut u8
+        if (*z).rbuf as usize == 0 {
+            return false
+        }
+        (*z).rcap = need
+        raster.raster_attach(&(*z).ra, (*z).rbuf, need)
+        (*z).scratch = rt.heap_alloc(SCRATCH) as *mut u8
+        if (*z).scratch as usize == 0 {
+            return false
+        }
+        // THE BIDI TABLE AND ITS WORK AREA. If one of them fails,
+        // this painter keeps painting -- but every text from left to right, as
+        // before the bidi round. That is no silent substitute: `run_is_bidi`
+        // says so, and tools/fui/bidi_main.fi checks it.
+        (*z).bt = ucd_bidi.ucd_bidi_map()
+        if (*z).bt != 0 {
+            (*z).bcap = painter_bidi_store.BIDI_CAP
+            (*z).bx = rt.heap_alloc(painter_bidi_store.bidi_bytes(z))
+            if (*z).bx == 0 {
+                ucd_bidi.ucd_bidi_free((*z).bt)
+                (*z).bt = 0
+            }
+        }
+        (*z).ok = 1
+        return true
+    }
+}
+
+fn painter_free(z: *mut Painter) {
+    unsafe {
+        if (*z).rbuf as usize != 0 {
+            rt.heap_free((*z).rbuf as u64, (*z).rcap)
+            (*z).rbuf = 0 as *mut u8
+        }
+        if (*z).scratch as usize != 0 {
+            rt.heap_free((*z).scratch as u64, SCRATCH)
+            (*z).scratch = 0 as *mut u8
+        }
+        if (*z).bx != 0 {
+            rt.heap_free((*z).bx, painter_bidi_store.bidi_bytes(z))
+            (*z).bx = 0
+        }
+        if (*z).bt != 0 {
+            ucd_bidi.ucd_bidi_free((*z).bt)
+            (*z).bt = 0
+        }
+        (*z).ok = 0
+    }
+}
+
+#[no_gc]
+fn painter_ok(z: *mut Painter) -> bool { unsafe { return (*z).ok != 0 } }
+
+#[no_gc]
+fn painter_canvas(z: *mut Painter) -> *mut canvas.Canvas {
+    unsafe {
+        return (*z).cv as *mut canvas.Canvas
+    }
+}
+
+// PAINT SOMEWHERE ELSE for a while (lib/fui/layer.fi): the painter draws
+// into `cv` from now on and gives back the canvas it drew into so far.
+// `cv` must be at least as large -- the raster windows are clipped to it.
+fn painter_swap_canvas(z: *mut Painter, cv: *mut canvas.Canvas) -> *mut canvas.Canvas {
+    unsafe {
+        let old: u64 = (*z).cv
+        (*z).cv = cv as u64
+        return old as *mut canvas.Canvas
+    }
+}
+
+#[no_gc]
+fn painter_set_canvas(z: *mut Painter, cv: *mut canvas.Canvas) {
+    unsafe {
+        (*z).cv = cv as u64
+    }
+}
+
+#[no_gc]
+fn painter_raster(z: *mut Painter) -> *mut raster.Raster {
+    unsafe {
+        return &(*z).ra
+    }
+}
+
+#[no_gc]
+fn painter_set_font(z: *mut Painter, fm: u64) {
+    unsafe {
+        (*z).fm = fm
+        painter_faces.colr_refresh(z)
+    }
+}
+
+#[no_gc]
+fn painter_font(z: *mut Painter) -> u64 { unsafe { return (*z).fm } }
+
+fn painter_set_backend(z: *mut Painter, b: fontback.FontBackend) {
+    unsafe {
+        (*z).back = fontback.fbk_custom(b)
+    }
+}
+
+fn painter_backend(z: *mut Painter) -> *mut fontback.FontBackend {
+    unsafe {
+        return &(*z).back
+    }
+}
+
+fn painter_reset_backend(z: *mut Painter) {
+    unsafe {
+        (*z).back = fontback.fbk_default()
+    }
+}
+
+fn painter_set_backend_ctx(z: *mut Painter, ctx: u64) {
+    unsafe {
+        fontback.fbk_set_ctx(&(*z).back, ctx)
+    }
+}
+
+fn painter_backend_ctx(z: *mut Painter) -> u64 {
+    unsafe {
+        return fontback.fbk_ctx(&(*z).back)
+    }
+}
+// The whole canvas cleared to `col` -- in memory, or on the GPU when the
+// canvas is backed by one (lib/fui/gpu.fi; canvas_clear itself cannot
+// reach the GPU). A program that clears its canvas before a picture calls
+// this instead of canvas.canvas_clear.
+fn painter_clear(z: *mut Painter, col: u32) {
+    unsafe {
+        let cv: *mut canvas.Canvas = painter_canvas(z)
+        let g: *mut gpu.Gpu = gpu.gpu_of(cv)
+        if g as u64 != 0 {
+            gpu.gpu_clear(g, col)
+            return
+        }
+        canvas.canvas_clear(cv, col)
+    }
+}
+
+// A finished raster (its window at (ox, oy)) filled with `col` -- into
+// memory, or on the GPU as a mask (lib/fui/gpu.fi). For a caller outside
+// the painter that rasters a shape of its own (lib/fui/transform.fi).
+fn painter_fill_raster(z: *mut Painter, ra: *mut raster.Raster, ox: usize,
+    oy: usize, col: u32) {
+    unsafe {
+        let cv: *mut canvas.Canvas = painter_canvas(z)
+        let g: *mut gpu.Gpu = gpu.gpu_of(cv)
+        if g as u64 != 0 {
+            gpu.gpu_fill_raster(g, ra, ox, oy, col)
+            return
+        }
+        canvas.canvas_fill_raster(cv, ra, ox, oy, col)
+    }
+}

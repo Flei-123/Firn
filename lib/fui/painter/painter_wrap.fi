@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_wrap.fi -- ellipsis shortening and wrapping at word boundaries
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import std.rt
+import str.linebreak
+import fui.fontback
+import fui.painter.painter_advance
+import fui.painter.painter_bidi_layout
+import fui.painter.painter_bidi_prepare
+import fui.painter.painter_bidi_store
+import fui.painter.painter_core
+import fui.painter.painter_draw
+import fui.painter.painter_helpers
+import fui.painter.painter_run
+
+// ======================================================================
+// SHORTENING WITH ELLIPSIS, AND WRAPPING
+// ======================================================================
+//
+// Justin, 13.09.2026, at the picture of the control centre: a tile whose
+// label ends in the middle of a word is no result. Windows
+// wraps the label or ends it with "...".
+//
+// WHY THIS BELONGS HERE AND NOT IN THE CALLER. `run_fits_upto`
+// cuts hard on the last character that still fits -- that is
+// right for a text cursor and wrong for a label. Whoever
+// rebuilds it in the program measures with a second calculation and gets
+// a different width than the painter: exactly the error that the header of
+// `art_text_split` describes. So it stands in the file that knows the
+// advances, and every element gets it for free.
+//
+// THE ELLIPSIS IS THREE DOTS AND NOT U+2026. The
+// symbol font of this tree does not necessarily carry the single character; every font has
+// three dots. Measuring is done with the same advances as the rest of the line, kerning included.
+
+// How wide are the three dots in this run?
+fn ellipsis_w(z: *mut painter_core.Painter, r: *mut painter_run.TextRun) -> f64 {
+    var w: f64 = 0.0
+    var k: usize = 0
+    while k < 3 {
+        var nx: u32 = 0
+        if k < 2 {
+            nx = 46
+        }
+        w = w + painter_advance.advance_of(z, r, 46, nx)
+        k = k + 1
+    }
+    return w
+}
+
+// HOW MANY OCTETS FIT IF "..." STILL HAS TO STAND BEHIND THEM.
+//
+// Additionally returns via `shortened` WHETHER it was shortened -- the
+// caller must know whether he is to paint the dots at all, and
+// is not to read it off a second-hand length comparison.
+fn run_fits_ellipsis(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, p: u64, n: usize,
+    room: f64, shortened: *mut bool) -> usize {
+    unsafe {
+        *shortened = false
+        if !fontback.fbk_present(&(*z).back, (*z).fm) || n == 0 {
+            return n
+        }
+        // If everything fits, there is nothing to do -- and that is the frequent case.
+        if painter_advance.run_width(z, r, p, n) <= room {
+            return n
+        }
+        *shortened = true
+        let ew: f64 = ellipsis_w(z, r)
+        if ew > room {
+            return 0
+        }
+        return painter_advance.run_fits_upto(z, r, p, n, room - ew)
+    }
+}
+
+// PAINT A LINE THAT ENDS WITH "..." IF IT DOES NOT FIT.
+//
+// Return as `run_draw`: where the pen stopped.
+fn run_draw_ellipsis(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, x: f64,
+    base_y: f64, w: f64, col: u32, p: u64, n: usize,
+    align: u32) -> f64 {
+    unsafe {
+        if (*z).ok == 0 || !fontback.fbk_present(&(*z).back, (*z).fm) || n == 0 {
+            return x
+        }
+        if w <= 0.0 {
+            return painter_draw.run_draw(z, r, x, base_y, w, col, p, n, align)
+        }
+        let bk: usize = painter_bidi_prepare.bidi_prepare(z, r, p, n)
+        if bk > 0 {
+            return painter_bidi_layout.bidi_draw_ellipsis(z, r, x, base_y, w, col, 0, bk, align)
+        }
+        var cut: bool = false
+        let nn: usize = run_fits_ellipsis(z, r, p, n, w, &cut)
+        if !cut {
+            return painter_draw.run_draw(z, r, x, base_y, w, col, p, n, align)
+        }
+        if nn == 0 {
+            return x
+        }
+        // THE ALIGNMENT CALCULATES WITH THE TOTAL WIDTH OF TEXT AND DOTS,
+        // otherwise a centred label sits half the dot width off
+        // -- the same error that `run_draw` describes in its head.
+        let bw: f64 = painter_advance.run_width(z, r, p, nn)
+        let ew: f64 = ellipsis_w(z, r)
+        var sx: f64 = x
+        if align == painter_core.TEXT_M {
+            sx = x + (w - (bw + ew)) / 2.0
+        } else if align == painter_core.TEXT_R {
+            sx = x + w - (bw + ew)
+        }
+        // Both pieces flush left from `sx` -- the alignment is already
+        // included above, a second time it would be doubled.
+        let e1: f64 = painter_draw.run_draw(z, r, sx, base_y, 0.0, col, p, nn, painter_core.TEXT_L)
+        var dots: [u8; 4] = "...\0"
+        let e2: f64 = painter_draw.run_draw(z, r, e1, base_y, 0.0, col,
+            (&dots[0 as usize]) as u64, 3, painter_core.TEXT_L)
+        return e2
+    }
+}
+
+// ================================================== WRAPPING AT WORD BOUNDARIES
+//
+// Looks for the end of the line that fits in `room` and returns via `to`
+// where the next line BEGINS (the space in between
+// is skipped, it belongs to neither of the two lines).
+//
+// WHY AT WORD BOUNDARIES AND NOT AT CHARACTERS: a break in the middle of a word
+// reads worse than a shorter line. If a SINGLE
+// word does not fit into the width, it is nevertheless split at a character --
+// otherwise the line would stand there empty and the loop would not progress.
+fn run_line_upto(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, p: u64, n: usize,
+    room: f64, to: *mut usize) -> usize {
+    unsafe {
+        *to = n
+        if !fontback.fbk_present(&(*z).back, (*z).fm) || n == 0 {
+            return n
+        }
+        let k: usize = painter_bidi_prepare.bidi_prepare(z, r, p, n)
+        if k > 0 {
+            var nx: usize = k
+            let e: usize = painter_bidi_layout.bidi_line_break(z, r, 0, k, room, &nx)
+            *to = painter_bidi_store.bo_byte(z, nx)
+            return painter_bidi_store.bo_byte(z, e)
+        }
+        // UAX #14 (lib/str/linebreak.fi): breaks where the standard allows them --
+        // after spaces and hyphens, between CJK characters, never before ")" or
+        // inside a number. Spaces hang over the edge. Only the first LB_WINDOW
+        // octets are analysed per line; a line wider than that breaks hard.
+        let lt: u64 = lb_table()
+        var m: usize = n
+        if m > LB_WINDOW {
+            m = LB_WINDOW
+            while m > 0 && (painter_helpers.b8(p, m) & 192 as u8) == 128 as u8 {
+                m = m - 1
+            }
+        }
+        var flags: u64 = 0
+        if lt != 0 {
+            flags = rt.heap_alloc(m + 1)
+            if flags != 0 {
+                linebreak.lb_breaks(lt, p, m, flags)
+            }
+        }
+        var x: f64 = 0.0
+        var i: usize = 0
+        var last_brk: usize = 0
+        while i < n {
+            var adv: usize = 1
+            let cp: u32 = painter_helpers.utf8_at(p, n, i, &adv)
+            let nx: u32 = painter_helpers.next_cp(p, n, i, adv)
+            if flags != 0 && i > 0 && i < m {
+                let d: u8 = rt.ld8(flags, i)
+                if d != 0 as u8 {
+                    if line_trim(p, i) > 0 {
+                        last_brk = i
+                    }
+                    if d == 2 as u8 && line_trim(p, i) > 0 {
+                        rt.heap_free(flags, m + 1)
+                        *to = i
+                        return line_trim(p, i)
+                    }
+                }
+            } else if flags == 0 && cp == 32 && i > 0 {
+                last_brk = i + adv
+            }
+            let step: f64 = painter_advance.advance_of(z, r, cp, nx)
+            if cp != 32 && x + step > room {
+                if flags != 0 {
+                    rt.heap_free(flags, m + 1)
+                }
+                if last_brk > 0 {
+                    *to = last_brk
+                    return line_trim(p, last_brk)
+                }
+                // A single word that is too long: split hard, but never come back
+                // with zero characters.
+                if i == 0 {
+                    *to = adv
+                    return adv
+                }
+                *to = i
+                return i
+            }
+            x = x + step
+            i = i + adv
+        }
+        if flags != 0 {
+            rt.heap_free(flags, m + 1)
+        }
+        *to = n
+        return n
+    }
+}
+
+const LB_WINDOW: usize = 8192
+static mut G_LB_T: u64 = 0
+static mut G_LB_TRIED: bool = false
+
+fn lb_table() -> u64 {
+    if !G_LB_TRIED {
+        G_LB_TRIED = true
+        G_LB_T = linebreak.lb_map()
+    }
+    return G_LB_T
+}
+
+// The end of the line text that ends at the break `q`: trailing spaces and
+// line ends do not belong to the line.
+fn line_trim(p: u64, q: usize) -> usize {
+    var e: usize = q
+    while e > 0 {
+        let c: u8 = painter_helpers.b8(p, e - 1)
+        if c == 32 as u8 || c == 10 as u8 || c == 13 as u8 || c == 11 as u8 || c == 12 as u8 {
+            e = e - 1
+        } else {
+            break
+        }
+    }
+    return e
+}
+
+// HOW MANY LINES DOES THIS TEXT NEED AT THIS WIDTH?
+// For measuring, before anything is painted -- the layout asks for it.
+// ONLY SPACES ARE NO LINE.
+//
+// FOUND IN THE TEST RIG, not in the head: `run_line_count` predicted THREE
+// lines where `run_draw_wrapped` painted TWO. The third was the
+// remainder "  " at the end of the string -- a break behind the last
+// word leaves the spaces standing, and a line of two
+// spaces is nothing in the picture, but in the calculation a line.
+//
+// That is exactly the kind of deviation that the header of lib/fui/painter.fi
+// warns against: measuring and painting must count THE SAME. Whoever
+// takes the height from the prediction otherwise leaves room for an empty line.
+fn only_empty(p: u64, n: usize) -> bool {
+    var i: usize = 0
+    while i < n {
+        if painter_helpers.b8(p, i) != 32 as u8 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn run_line_count(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, p: u64, n: usize,
+    room: f64, max_lines: usize) -> usize {
+    if n == 0 || room <= 0.0 {
+        return 0
+    }
+    let k: usize = painter_bidi_prepare.bidi_prepare(z, r, p, n)
+    if k > 0 {
+        return painter_bidi_layout.bidi_wrapped(z, r, 0.0, 0.0, room, 0.0, 0 as u32, k, painter_core.TEXT_L,
+            max_lines, false)
+    }
+    var lines: usize = 0
+    var i: usize = 0
+    while i < n && lines < max_lines {
+        if only_empty(p + (i as u64), n - i) {
+            return lines
+        }
+        var next: usize = 0
+        let line_end: usize = run_line_upto(z, r, p + (i as u64), n - i,
+            room, &next)
+        if line_end == 0 {
+            return lines + 1
+        }
+        lines = lines + 1
+        i = i + next
+    }
+    return lines
+}
+
+// PAINT MULTI-LINE. The last allowed line gets "..." if the
+// text is not yet at its end there -- otherwise it breaks off silently, and
+// exactly that is the error that led to this round in the first place.
+//
+// `lines_h` is the line spacing in pixels; `base_y` the
+// baseline of the FIRST line. Return: the number of lines painted.
+fn run_draw_wrapped(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, x: f64,
+    base_y: f64, w: f64, lines_h: f64, col: u32, p: u64, n: usize,
+    align: u32, max_lines: usize) -> usize {
+    unsafe {
+        if (*z).ok == 0 || !fontback.fbk_present(&(*z).back, (*z).fm) || n == 0 {
+            return 0
+        }
+        if w <= 0.0 || max_lines == 0 {
+            return 0
+        }
+        let k: usize = painter_bidi_prepare.bidi_prepare(z, r, p, n)
+        if k > 0 {
+            return painter_bidi_layout.bidi_wrapped(z, r, x, base_y, w, lines_h, col, k, align,
+                max_lines, true)
+        }
+        var lines: usize = 0
+        var i: usize = 0
+        var y: f64 = base_y
+        while i < n && lines < max_lines {
+            // See `only_empty`: the remainder of nothing but spaces gets
+            // no line of its own, otherwise the prediction counts differently from
+            // the picture.
+            if only_empty(p + (i as u64), n - i) {
+                return lines
+            }
+            var next: usize = 0
+            let line_end: usize = run_line_upto(z, r, p + (i as u64), n - i, w,
+                &next)
+            if line_end == 0 {
+                return lines
+            }
+            let is_last: bool = (lines + 1 == max_lines)
+            let rest_stays: bool = (i + next < n)
+            if is_last && rest_stays {
+                // On the last line the WHOLE remainder is up for choice, not
+                // only what the wrapping assigned to it -- otherwise
+                // the dots would stand already after the second to last word.
+                let e4: f64 = run_draw_ellipsis(z, r, x, y, w, col,
+                    p + (i as u64), n - i, align)
+            } else {
+                let e5: f64 = painter_draw.run_draw(z, r, x, y, w, col, p + (i as u64),
+                    line_end, align)
+            }
+            lines = lines + 1
+            y = y + lines_h
+            i = i + next
+        }
+        return lines
+    }
+}

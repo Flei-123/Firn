@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_draw.fi -- painting a run: shadow, outline and glyph passes
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import paint.canvas
+import font.raster
+import fui.theme
+import fui.fcache
+import fui.glyphcache
+import fui.textcurve
+import fui.gpu
+import fui.fontback
+import fui.painter.painter_advance
+import fui.painter.painter_bidi_layout
+import fui.painter.painter_bidi_prepare
+import fui.painter.painter_core
+import fui.painter.painter_glyph
+import fui.painter.painter_gpu_text
+import fui.painter.painter_helpers
+import fui.painter.painter_kept
+import fui.painter.painter_lcd_text
+import fui.painter.painter_run
+import fui.painter.painter_window
+
+// A GRADIENT OVER THE LINE.
+//
+// The glyph is filled row by row, and the colour is mixed from the top
+// colour to the bottom one over the height of the font. That is what
+// TextMeshPro calls a vertical gradient, and it is the only one worth
+// having in a user interface -- a horizontal one over a whole line
+// makes the last word a different colour from the first and looks like
+// a fault.
+//
+// It goes through `canvas_blend` per row because the colour changes per
+// row; `canvas_fill_raster` can only do one colour.
+// RASTER_FINISH IS CALLED HERE AND EXACTLY ONCE.
+//
+// Justin, 12.09.2026: the gradient came out invisible and nothing in
+// the source said why. The cause is worth writing down, because it is
+// a trap for the next person who reads coverage back:
+//
+//     `raster.raster_finish` INTEGRATES THE ACCUMULATOR IN PLACE. It
+//     walks each row, adds the cell deltas into a running sum and
+//     writes the sum back over the delta. Run it a second time and it
+//     integrates the already-integrated values -- every cell is then
+//     positive, the running sum never returns to zero, and the result
+//     is nothing that resembles the glyph.
+//
+// The first version of this function called `raster_finish` itself and
+// was called from a place that had already finished the raster. So the
+// fix is not a bigger threshold or a different offset: it is to finish
+// ONCE. `run_draw` now finishes before it chooses between the flat
+// fill and this one, and neither of them finishes again.
+fn fill_raster_gradient(z: *mut painter_core.Painter, wx: f64, wy: f64, top: u32,
+    bot: u32, y0: f64, y1: f64) {
+    unsafe {
+        let cv: *mut canvas.Canvas = painter_core.painter_canvas(z)
+        let ry0: usize = raster.raster_used_y0(&(*z).ra)
+        let ry1: usize = raster.raster_used_y1(&(*z).ra)
+        let span: f64 = y1 - y0
+        var y: usize = ry0
+        while y < ry1 {
+            let devy: f64 = wy + (y as f64)
+            var t: f64 = 0.0
+            if span > 0.0 {
+                t = (devy - y0) / span
+            }
+            if t < 0.0 { t = 0.0 }
+            if t > 1.0 { t = 1.0 }
+            let col: u32 = theme.opaque(theme.mix(top, bot,
+                    (t * 1000.0) as usize))
+            canvas.canvas_fill_raster_row(cv, &(*z).ra, wx as usize, wy as usize, y, col, 0.001)
+            y = y + 1
+        }
+    }
+}
+
+// DRAW THE RUN. Returns where the pen ended, like `text` does.
+//
+// `w` is the room it may use; 0 or less means "no cutting". The
+// alignment is worked out from the width the run REALLY has, so a
+// centred text with tracking still sits in the middle.
+fn run_draw(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, x: f64, base_y: f64,
+    w: f64, col: u32, p: u64, n: usize, align: u32) -> f64 {
+    unsafe {
+        if (*z).ok == 0 || !fontback.fbk_present(&(*z).back, (*z).fm) || n == 0 {
+            return x
+        }
+        let k: usize = painter_bidi_prepare.bidi_prepare(z, r, p, n)
+        if k > 0 {
+            var c: usize = k
+            if w > 0.0 {
+                c = painter_bidi_layout.bidi_fits(z, r, 0, k, w)
+            }
+            return painter_bidi_layout.bidi_draw_line(z, r, x, base_y, w, col, 0, c, align)
+        }
+        return run_draw_ltr(z, r, x, base_y, w, col, p, n, align)
+    }
+}
+
+// THE OLD WAY, UNCHANGED: every character in logical order from
+// left to right. Every text without a right-to-left character arrives here
+// and is painted pixel for pixel as before the bidi round.
+fn run_draw_ltr(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, x: f64, base_y: f64,
+    w: f64, col: u32, p: u64, n: usize, align: u32) -> f64 {
+    unsafe {
+        if (*z).ok == 0 || !fontback.fbk_present(&(*z).back, (*z).fm) || n == 0 {
+            return x
+        }
+        var nn: usize = n
+        if w > 0.0 {
+            nn = painter_advance.run_fits_upto(z, r, p, n, w)
+        }
+        if nn == 0 {
+            return x
+        }
+        let br: f64 = painter_advance.run_width(z, r, p, nn)
+        var sx: f64 = x
+        if align == painter_core.TEXT_M {
+            sx = x + (w - br) / 2.0
+        } else if align == painter_core.TEXT_R {
+            sx = x + w - br
+        }
+        sx = ((sx + 0.5) as i64) as f64
+        return painter_lcd_text.paint_run(z, r, sx, base_y, br, col, p, nn, false)
+    }
+}
+
+// THE THREE PASSES (shadow, outline, glyph) FOR A LAID-OUT LINE.
+//
+// One place for both ways: `vis` = false paints `p`/`nn` in logical
+// order (the old way), `vis` = true the line last laid out
+// with `bidi_layout` in the order on the screen. Window, shadow,
+// outline and gradient are thereby the same for Arabic as for
+// Latin -- a second set of passes for the bidi path would be
+// exactly the second place that at some point calculates differently.
+fn paint_run_base(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, sx: f64, base_y: f64,
+    br: f64, col: u32, p: u64, nn: usize, vis: bool) -> f64 {
+    unsafe {
+        // THE WINDOW. It has to hold everything the passes reach into:
+        // the shadow offset, the outline width and the shear of an italic.
+        // Too small a window and the raster clips -- which is the class of
+        // bug that cost two rounds on the close cross.
+        // ONLY AS MUCH ROOM AS THE PASSES REALLY NEED.
+        //
+        // `raster_window` already adds one font size of air on every side
+        // and refuses a window bigger than the painter's raster budget.
+        // The first version added half a font size ON TOP of that for
+        // every text, which pushed the window one row over the budget on a
+        // short canvas -- `raster_window` then returned false and
+        // `run_draw` returned WITHOUT DRAWING ANYTHING. The gradient
+        // looked broken; in truth nothing was drawn at all.
+        //
+        // So the padding starts at zero and only grows for the features
+        // that really reach outside the glyph. Plain text asks for exactly
+        // the window the old `text` asked for, which is also why the other
+        // waves keep rendering pixel for pixel as before.
+        var pad: f64 = 0.0
+        if (*r).out_on != 0 {
+            pad = pad + (*r).out_w + 1.0
+        }
+        var shx: f64 = 0.0
+        var shy: f64 = 0.0
+        if (*r).sh_on != 0 {
+            shx = (*r).sh_dx
+            shy = (*r).sh_dy
+            if shx < 0.0 { shx = 0.0 - shx }
+            if shy < 0.0 { shy = 0.0 - shy }
+        }
+        if (*r).slant != 0 {
+            pad = pad + (*r).size * painter_glyph.ITALIC_SHEAR
+        }
+        if (*r).weight >= 700 {
+            pad = pad + (*r).size * painter_glyph.BOLD_STEP * (painter_glyph.BOLD_PASSES as f64)
+        }
+        var wx: f64 = 0.0
+        var wy: f64 = 0.0
+        let wl: f64 = sx - pad - shx
+        let wt: f64 = base_y - (*r).size * 1.4 - pad - shy
+        let ww: f64 = br + 2.0 * pad + 2.0 * shx
+        let wh: f64 = (*r).size * 2.0 + 2.0 * pad + 2.0 * shy
+        // A WINDOW THAT DOES NOT FIT MEANS NOTHING IS DRAWN, and that has
+        // to be visible to whoever debugs it.
+        //
+        // Justin, 12.09.2026: the gradient looked broken for half an hour.
+        // It was not: the painter had been set up with a raster budget of
+        // 120 rows, the window for 40 px text needs 121, `raster_window`
+        // said no, and this function returned in silence. The old `text`
+        // did exactly the same, so the trap is as old as the file.
+        //
+        // It still returns -- there is nothing sensible to draw into a
+        // window that does not exist -- but the reason is written down
+        // here now, in the one place somebody will be standing when it
+        // happens: give `painter_init` a raster height of at least
+        // 3 * the largest font size.
+        // ---- ON THE GPU (lib/fui/gpu.fi): glyphs out of the atlas
+        let gg: *mut gpu.Gpu = gpu.gpu_of(painter_core.painter_canvas(z))
+        if gg as u64 != 0 {
+            painter_gpu_text.paint_run_gpu(gg, z, r, sx, base_y, br, col, p, nn, vis, wl, wt, ww, wh)
+            return sx + br
+        }
+        // ---- WHOLLY OUTSIDE THE CLIP: nothing to raster, nothing to write.
+        // (A partial repaint of the window around a text: lib/fui/damage.fi.)
+        let cvc: *mut canvas.Canvas = painter_core.painter_canvas(z)
+        if wl + ww <= canvas.clip_x0(cvc) || wl >= canvas.clip_x1(cvc) ||
+        wt + wh <= canvas.clip_y0(cvc) || wt >= canvas.clip_y1(cvc) {
+            return sx + br
+        }
+        // ---- THE KEPT PICTURE (lib/fui/fcache.fi): a plain run -- one pass,
+        // one colour, left to right -- is rastered once and then only written
+        // back, wherever it stands at a whole-pixel offset.
+        if !vis && (*r).sh_on == 0 && (*r).out_on == 0 && (*r).grad_on == 0 {
+            if fcache.fc_on() {
+                if painter_kept.paint_run_kept(z, r, sx, base_y, wl, wt, ww, wh, col, p, nn) {
+                    return sx + br
+                }
+                // r281: a line whose window the canvas edge would cut is not kept, and a kept
+                // line cannot be written back at the edge. It must still look like the kept
+                // ones (glyphs at 1/8 px), not like the exact whole-line raster below -- else
+                // the same line differs by a few levels depending on where it stands.
+                if glyphcache.gc_on() {
+                    if painter_kept.glyph_run_paint(z, r, sx, base_y, wl, wt, ww, wh, col, p, nn,
+                        true, 0 as u64 as *mut fcache.CKey) {
+                        return sx + br
+                    }
+                }
+            } else if glyphcache.gc_on() {
+                // no kept lines, but kept glyphs (lib/fui/glyphcache.fi)
+                if painter_kept.glyph_run_paint(z, r, sx, base_y, wl, wt, ww, wh, col, p, nn,
+                    true, 0 as u64 as *mut fcache.CKey) {
+                    return sx + br
+                }
+            }
+        }
+        if !painter_window.raster_window(z, wl, wt, ww, wh, (*r).size, &wx, &wy) {
+            return sx + br
+        }
+
+        // ---- pass 1: THE SHADOW, furthest back
+        if (*r).sh_on != 0 {
+            painter_glyph.into_raster(z, r, vis, p, nn, sx, base_y, (*r).sh_dx,
+                (*r).sh_dy)
+            raster.raster_finish(&(*z).ra)
+            painter_glyph.flush_raster(z, wx, wy, (*r).sh_col)
+            // a fresh window for the next pass
+            if !painter_window.raster_window(z, wl, wt, ww, wh, (*r).size, &wx, &wy) {
+                return sx + br
+            }
+        }
+
+        // ---- pass 2: THE OUTLINE, eight copies into ONE raster
+        if (*r).out_on != 0 && (*r).out_w > 0.0 {
+            var k: usize = 0
+            while k < 8 {
+                painter_glyph.into_raster(z, r, vis, p, nn, sx, base_y,
+                    painter_glyph.out_dir_x(k) * (*r).out_w,
+                    painter_glyph.out_dir_y(k) * (*r).out_w)
+                k = k + 1
+            }
+            raster.raster_finish(&(*z).ra)
+            painter_glyph.flush_raster(z, wx, wy, (*r).out_col)
+            if !painter_window.raster_window(z, wl, wt, ww, wh, (*r).size, &wx, &wy) {
+                return sx + br
+            }
+        }
+
+        // ---- pass 3: THE GLYPH
+        painter_glyph.into_raster(z, r, vis, p, nn, sx, base_y, 0.0, 0.0)
+        raster.raster_finish(&(*z).ra)
+        if (*r).grad_on == 0 {
+            textcurve.tc_apply(&(*z).ra, textcurve.tc_bucket(painter_helpers.mit_alpha(col)))
+        }
+        if (*r).grad_on != 0 {
+            let asc: f64 = fontback.fbk_ascent(&(*z).back, (*z).fm, (*r).size)
+            let dsc: f64 = fontback.fbk_descent(&(*z).back, (*z).fm, (*r).size)
+            fill_raster_gradient(z, wx, wy, col, (*r).grad_col,
+                base_y - asc, base_y + dsc)
+        } else {
+            painter_glyph.flush_raster(z, wx, wy, col)
+        }
+        return sx + br
+    }
+}

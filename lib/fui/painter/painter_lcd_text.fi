@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_lcd_text.fi -- LCD subpixel text and the dispatch of a run
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import paint.canvas
+import font.raster
+import font.metrics
+import font.ttf
+import fui.textcurve
+import fui.gpu
+import fui.painter.painter_advance
+import fui.painter.painter_color_glyphs
+import fui.painter.painter_core
+import fui.painter.painter_draw
+import fui.painter.painter_faces
+import fui.painter.painter_helpers
+import fui.painter.painter_run
+
+// ============================================================ LCD SUBPIXEL TEXT (r256)
+//
+// Opt-in (`painter_set_lcd(true)`, default OFF so every golden stays as it
+// is). A plain run (no shadow/outline/gradient/italic/faux bold) is rastered
+// THREE times as wide, the coverage goes through the FreeType default
+// 5-tap filter [8 77 86 77 8]/256 per subpixel, and each pixel channel is
+// blended with its own coverage (RGB stripe order: R left). The window must
+// fit the raster budget, else the normal grey path paints. Not on the GPU,
+// not in the bidi path, no line cache.
+static mut G_LCD: bool = false
+static mut G_LCD_FLIP: bool = false
+
+fn painter_set_lcd(on: bool) { G_LCD = on }
+fn painter_lcd() -> bool { return G_LCD }
+fn painter_set_lcd_flip(on: bool) { G_LCD_FLIP = on }
+fn painter_lcd_flip() -> bool { return G_LCD_FLIP }
+
+// 0..1 coverage of subpixel `j` (row start `row`, `n3` cells), 0 outside.
+fn lcd_c(rowp: u64, n3: i64, j: i64) -> f64 {
+    unsafe {
+        if j < 0 || j >= n3 {
+            return 0.0
+        }
+        var v: f64 = *((rowp + (j * 8) as u64) as *mut f64)
+        if v < 0.0 { v = 0.0 }
+        if v > 1.0 { v = 1.0 }
+        return v
+    }
+}
+
+// One segment of the run: characters [i0, i1) starting at `pen0`, `segw` pixels
+// wide (it fits the raster budget three times over).
+fn lcd_seg(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, p: u64, nn: usize, i0: usize,
+    i1: usize, pen0: f64, segw: f64, base_y: f64, col: u32) {
+    unsafe {
+        let sz: f64 = (*r).size
+        let cv: *mut canvas.Canvas = painter_core.painter_canvas(z)
+        let cw: i64 = canvas.canvas_width(cv) as i64
+        let ch: i64 = canvas.canvas_height(cv) as i64
+        let x0: i64 = painter_helpers.floor_px(pen0) as i64 - 3
+        let y0: i64 = painter_helpers.floor_px(base_y - sz * 1.25) as i64 - 1
+        let wpx: usize = (segw + 8.0) as usize
+        let hpx: usize = (sz * 1.75 + 4.0) as usize
+        if !raster.raster_begin(&(*z).ra, (x0 * 3) as f64, y0 as f64, wpx * 3, hpx) {
+            return
+        }
+        var pen: f64 = pen0
+        var i: usize = i0
+        while i < i1 {
+            var adv: usize = 1
+            let cp: u32 = painter_helpers.utf8_at(p, nn, i, &adv)
+            let nx: u32 = painter_helpers.next_cp(p, nn, i, adv)
+            let fm: u64 = painter_faces.fb_pick(z, r, cp)
+            let f: *mut ttf.Font = metrics.fontset_font(fm)
+            let sc: f64 = sz / metrics.fm_upem(fm)
+            let gid: u32 = ttf.font_glyph_for(f, cp)
+            let okg: bool = ttf.outline_at(f, gid, &(*z).ra, pen * 3.0, base_y, sc,
+                3.0, 0.0, 0.0, 1.0, 0.0, 0.0, (*z).scratch, painter_core.SCRATCH, 0)
+            pen = pen + painter_advance.advance_of(z, r, cp, nx)
+            i = i + adv
+        }
+        raster.raster_finish(&(*z).ra)
+        let mc: u32 = painter_helpers.mit_alpha(col)
+        textcurve.tc_apply(&(*z).ra, textcurve.tc_bucket(mc))
+        let n3: i64 = (wpx * 3) as i64
+        let dst: u64 = canvas.canvas_pixels(cv) as u64
+        let sa: f64 = (canvas.color_a(mc) as f64) / 255.0
+        let sr: f64 = canvas.color_r(mc) as f64
+        let sg: f64 = canvas.color_g(mc) as f64
+        let sb: f64 = canvas.color_b(mc) as f64
+        var yy: usize = 0
+        while yy < hpx {
+            let gy: i64 = y0 + yy as i64
+            if gy >= 0 && gy < ch {
+                let rowp: u64 = raster.raster_cov_row(&(*z).ra, yy)
+                var xp: i64 = 0
+                while xp < wpx as i64 {
+                    let gx: i64 = x0 + xp
+                    if gx >= 0 && gx < cw {
+                        let j: i64 = xp * 3
+                        // quick skip: nothing within reach of the 5-tap filter
+                        let m: f64 = lcd_c(rowp, n3, j - 2) + lcd_c(rowp, n3, j - 1) +
+                        lcd_c(rowp, n3, j) + lcd_c(rowp, n3, j + 1) +
+                        lcd_c(rowp, n3, j + 2) + lcd_c(rowp, n3, j + 3) +
+                        lcd_c(rowp, n3, j + 4)
+                        if m > 0.0 {
+                            var cf: f64 = 1.0
+                            cf = canvas.clip_factor(cv, gx as usize, gy as usize)
+                            var ch3: usize = 0
+                            let q: u64 = dst + ((gy * cw + gx) * 4) as u64
+                            while ch3 < 3 {
+                                var sub: i64 = ch3 as i64
+                                if G_LCD_FLIP { sub = 2 - sub }
+                                let jj: i64 = j + sub
+                                let c: f64 = (8.0 * (lcd_c(rowp, n3, jj - 2) +
+                                        lcd_c(rowp, n3, jj + 2)) +
+                                    77.0 * (lcd_c(rowp, n3, jj - 1) +
+                                        lcd_c(rowp, n3, jj + 1)) +
+                                    86.0 * lcd_c(rowp, n3, jj)) / 256.0
+                                let a: f64 = c * sa * cf
+                                if a > 0.0 {
+                                    var src: f64 = sr
+                                    if ch3 == 1 { src = sg }
+                                    if ch3 == 2 { src = sb }
+                                    let d8: u8 = *((q + ch3 as u64) as *mut u8)
+                                    let d: f64 = d8 as f64
+                                    var v: f64 = d + (src - d) * a + 0.5
+                                    if v > 255.0 { v = 255.0 }
+                                    if v < 0.0 { v = 0.0 }
+                                    *((q + ch3 as u64) as *mut u8) = v as u8
+                                }
+                                ch3 = ch3 + 1
+                            }
+                        }
+                    }
+                    xp = xp + 1
+                }
+            }
+            yy = yy + 1
+        }
+    }
+}
+
+fn lcd_run_paint(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, sx: f64, base_y: f64,
+    br: f64, col: u32, p: u64, nn: usize) -> bool {
+    unsafe {
+        let sz: f64 = (*r).size
+        if sz < 1.0 || sz > 96.0 {
+            return false
+        }
+        let maxw: f64 = ((*z).w / 3) as f64 - 10.0
+        let hpx: usize = (sz * 1.75 + 4.0) as usize
+        if maxw < sz * 2.0 || hpx > (*z).h {
+            return false
+        }
+        var i: usize = 0
+        var pen: f64 = sx
+        while i < nn {
+            let i0: usize = i
+            let pen0: f64 = pen
+            var j: usize = i
+            var pw: f64 = pen
+            while j < nn {
+                var adv: usize = 1
+                let cp: u32 = painter_helpers.utf8_at(p, nn, j, &adv)
+                let nx: u32 = painter_helpers.next_cp(p, nn, j, adv)
+                let step: f64 = painter_advance.advance_of(z, r, cp, nx)
+                if pw + step - pen0 > maxw && j > i0 {
+                    break
+                }
+                pw = pw + step
+                j = j + adv
+            }
+            lcd_seg(z, r, p, nn, i0, j, pen0, pw - pen0, base_y, col)
+            i = j
+            pen = pw
+        }
+        return true
+    }
+}
+
+fn paint_run(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, sx: f64, base_y: f64,
+    br: f64, col: u32, p: u64, nn: usize, vis: bool) -> f64 {
+    unsafe {
+        if G_LCD && !vis && (*r).sh_on == 0 && (*r).out_on == 0 && (*r).grad_on == 0 &&
+        (*r).slant == 0 && (*r).weight < 700 && nn > 0 &&
+        gpu.gpu_of(painter_core.painter_canvas(z)) as u64 == 0 {
+            let cvc: *mut canvas.Canvas = painter_core.painter_canvas(z)
+            if sx + br <= canvas.clip_x0(cvc) || sx >= canvas.clip_x1(cvc) ||
+            base_y + (*r).size * 0.5 <= canvas.clip_y0(cvc) ||
+            base_y - (*r).size * 1.25 >= canvas.clip_y1(cvc) {
+                return sx + br
+            }
+            if lcd_run_paint(z, r, sx, base_y, br, col, p, nn) {
+                if (*z).emoji_any != 0 {
+                    painter_color_glyphs.emoji_overlay(z, r, sx, p, nn, base_y)
+                }
+                painter_color_glyphs.colr_overlay(z, r, sx, p, nn, base_y, col)
+                return sx + br
+            }
+        }
+        let e: f64 = painter_draw.paint_run_base(z, r, sx, base_y, br, col, p, nn, vis)
+        if !vis && (*z).emoji_any != 0 {
+            painter_color_glyphs.emoji_overlay(z, r, sx, p, nn, base_y)
+        }
+        if !vis {
+            painter_color_glyphs.colr_overlay(z, r, sx, p, nn, base_y, col)
+        }
+        return e
+    }
+}

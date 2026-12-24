@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_advance.fi -- how far the pen moves: the one place widths are decided
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import fui.fontback
+import fui.painter.painter_bidi_layout
+import fui.painter.painter_bidi_prepare
+import fui.painter.painter_bidi_store
+import fui.painter.painter_core
+import fui.painter.painter_faces
+import fui.painter.painter_helpers
+import fui.painter.painter_run
+
+// THE KERNING BETWEEN TWO CHARACTERS, or zero when it is switched off.
+//
+// WHY IT CAN BE SWITCHED OFF: in a table of numbers every column has to
+// stand under the one above it. Kerning makes "11" narrower than "10"
+// and the column starts to wobble. That is why the switch exists and
+// why the table in wave 3 is the place that uses it.
+#[no_gc]
+fn pair_core(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, a: u32, b: u32) -> f64 {
+    unsafe {
+        if (*r).kerning == 0 {
+            return 0.0
+        }
+        let fa: u64 = painter_faces.fb_pick(z, r, a)
+        if fa != painter_faces.fb_pick(z, r, b) {
+            return 0.0 // never kern across two faces
+        }
+        return fontback.fbk_pair_adjust(&(*z).back, fa, (*r).size, a, b)
+    }
+}
+
+// HOW FAR THE PEN MOVES AFTER ONE CHARACTER.
+//
+// THE ONE PLACE THIS IS DECIDED. Every measurement and the drawing ask
+// this function, and that is what keeps them from disagreeing.
+//
+//   * the font's advance for the glyph
+//   * the kerning against the character that FOLLOWS
+//   * the word spacing, on the space only
+//   * the tracking, but NOT after the last character
+//
+// `nxt` is 0 when nothing follows -- then neither kerning nor tracking
+// is added, and that is exactly the `(n - 1) * tracking` the acceptance
+// measures.
+#[no_gc]
+fn advance_of(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, cp: u32,
+    nxt: u32) -> f64 {
+    unsafe {
+        var a: f64 = fontback.fbk_advance(&(*z).back, painter_faces.fb_pick(z, r, cp), (*r).size, cp)
+        if cp == 32 as u32 {
+            a = a + (*r).word_spacing
+        }
+        if nxt != 0 as u32 {
+            a = a + pair_core(z, r, cp, nxt)
+            a = a + (*r).tracking
+        }
+        return a
+    }
+}
+
+// HOW WIDE THE RUN IS. Walks exactly like the drawing does.
+#[no_gc]
+fn run_width(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, p: u64,
+    n: usize) -> f64 {
+    unsafe {
+        if !fontback.fbk_present(&(*z).back, (*z).fm) || n == 0 {
+            return 0.0
+        }
+        let k: usize = painter_bidi_prepare.bidi_prepare(z, r, p, n)
+        if k > 0 {
+            return painter_bidi_layout.bw_range(z, r, 0, k)
+        }
+        var x: f64 = 0.0
+        var i: usize = 0
+        while i < n {
+            var adv: usize = 1
+            let cp: u32 = painter_helpers.utf8_at(p, n, i, &adv)
+            let nx: u32 = painter_helpers.next_cp(p, n, i, adv)
+            x = x + advance_of(z, r, cp, nx)
+            i = i + adv
+        }
+        return x
+    }
+}
+
+// HOW MANY BYTES FIT into `room`, on a character boundary.
+//
+// It counts with the SAME advance as the drawing, so a text that is cut
+// here really does end inside the rect. Wave 3 measured that a long
+// file name ran into the next column; with tracking the same mistake
+// would come straight back if this function did its own arithmetic.
+#[no_gc]
+fn run_fits_upto(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, p: u64, n: usize,
+    room: f64) -> usize {
+    unsafe {
+        if !fontback.fbk_present(&(*z).back, (*z).fm) {
+            return n
+        }
+        let k: usize = painter_bidi_prepare.bidi_prepare(z, r, p, n)
+        if k > 0 {
+            return painter_bidi_store.bo_byte(z, painter_bidi_layout.bidi_fits(z, r, 0, k, room))
+        }
+        var x: f64 = 0.0
+        var i: usize = 0
+        while i < n {
+            var adv: usize = 1
+            let cp: u32 = painter_helpers.utf8_at(p, n, i, &adv)
+            let nx: u32 = painter_helpers.next_cp(p, n, i, adv)
+            // WHAT HAS TO FIT IS THE FULL ADVANCE, exactly as the old
+            // `text_fits_upto` counted it -- and that is not a detail.
+            //
+            // The first version of this function asked whether the INK
+            // fits, reasoning that the tracking after the last letter may
+            // hang over the edge. That is defensible, but it made every
+            // centred text ONE PIXEL WIDER than before, because the
+            // alignment divides the measured width in half. The wave 3
+            // badge check caught it at once: the "N" of NEW moved a pixel
+            // left and the measured pill colour became the glyph's
+            // antialiased edge.
+            //
+            // The lesson is the one this file keeps learning: the
+            // measurement and the drawing have to count THE SAME THING.
+            // `run_width` counts full advances, so this counts full
+            // advances. Whoever wants the ink can ask `run_width` for one
+            // character.
+            let step: f64 = advance_of(z, r, cp, nx)
+            if x + step > room {
+                return i
+            }
+            x = x + step
+            i = i + adv
+        }
+        return n
+    }
+}

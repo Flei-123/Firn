@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_path.fi -- round-rectangle outlines written into the rasteriser
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import font.raster
+
+// The factor for the quarter circle out of a cubic.
+#[no_gc]
+fn K() -> f64 { return 0.5522847498307933 }
+
+// Write the outline of a round rectangle into the rasteriser.
+// `r` is clamped to half the shorter side -- a radius bigger than the
+// rectangle is not a shape but a mistake, and in `u64` the subtraction
+// below would be exactly the overflow Justin's start menu in OrientOS
+// died of (kernel/user/wlib.fi, round ECHTHARDWARE-1). Here everything
+// is f64, but the clamp stands all the same.
+#[no_gc]
+fn path_round(ra: *mut raster.Raster, x: f64, y: f64, w: f64, h: f64,
+    r0: f64) {
+    var r: f64 = r0
+    var m: f64 = w
+    if h < m {
+        m = h
+    }
+    if r > m / 2.0 {
+        r = m / 2.0
+    }
+    if r < 0.0 {
+        r = 0.0
+    }
+    let x1: f64 = x + w
+    let y1: f64 = y + h
+    let k: f64 = r * K()
+    if r <= 0.0 {
+        // A square rectangle is the same path with four lines -- that
+        // way `shape_classic` (radius 0) is pixel-identical with what
+        // `surface` paints, and not a second lot of drawing code.
+        raster.raster_line(ra, x, y, x1, y)
+        raster.raster_line(ra, x1, y, x1, y1)
+        raster.raster_line(ra, x1, y1, x, y1)
+        raster.raster_line(ra, x, y1, x, y)
+        return
+    }
+    // top, clockwise
+    raster.raster_line(ra, x + r, y, x1 - r, y)
+    raster.raster_cubic(ra, x1 - r, y, x1 - r + k, y, x1, y + r - k,
+        x1, y + r)
+    raster.raster_line(ra, x1, y + r, x1, y1 - r)
+    raster.raster_cubic(ra, x1, y1 - r, x1, y1 - r + k, x1 - r + k, y1,
+        x1 - r, y1)
+    raster.raster_line(ra, x1 - r, y1, x + r, y1)
+    raster.raster_cubic(ra, x + r, y1, x + r - k, y1, x, y1 - r + k,
+        x, y1 - r)
+    raster.raster_line(ra, x, y1 - r, x, y + r)
+    raster.raster_cubic(ra, x, y + r, x, y + r - k, x + r - k, y,
+        x + r, y)
+}
+
+// The same path counter-clockwise. It stands as a function of its own
+// and not as a switch in `path_round`, because a loop with swapped
+// points is harder to read than two clear cases.
+#[no_gc]
+fn path_round_ccw(ra: *mut raster.Raster, x: f64, y: f64, w: f64,
+    h: f64, r0: f64) {
+    var r: f64 = r0
+    var m: f64 = w
+    if h < m {
+        m = h
+    }
+    if r > m / 2.0 {
+        r = m / 2.0
+    }
+    if r < 0.0 {
+        r = 0.0
+    }
+    let x1: f64 = x + w
+    let y1: f64 = y + h
+    let k: f64 = r * K()
+    if r <= 0.0 {
+        raster.raster_line(ra, x, y, x, y1)
+        raster.raster_line(ra, x, y1, x1, y1)
+        raster.raster_line(ra, x1, y1, x1, y)
+        raster.raster_line(ra, x1, y, x, y)
+        return
+    }
+    // THE BUG THAT JUSTIN FOUND IN THE PICTURE (10.09.2026).
+    //
+    // These four curves were wrong, in a way that
+    // translates, runs and looks almost right:
+    //
+    //   * The FIRST curve ended on its own START
+    //     (P3 = (x+r, y) instead of (x, y+r)) -- a segment that leads
+    //     nowhere.
+    //   * In all four the control points were SHIFTED by one place, so that the
+    //     second control point lay on the end point. A Bezier with c2 == P3 is no
+    //     quarter-circle rounding any more, but falls off towards the chord.
+    //
+    // This became visible only at the focus ring, because there the OUTER and
+    // INNER path lie on top of each other: the inner path cut away too little at the
+    // top. Measured in the light picture, ring of the button "Focused",
+    // colour (0,96,223):
+    //
+    //     top edge     y=52..57  -> 6 rows thick
+    //     bottom edge  y=80..81  -> 2 rows thick
+    //     top right up to x=661, the sides only up to x=659
+    //
+    // The target everywhere is 2 (theme.Shape.focus_w at scale 1).
+    //
+    // THE RULE THAT APPLIES: with a quarter-circle Bezier c1 lies
+    // TANGENTIAL at the start point and c2 TANGENTIAL at the end point, each
+    // k = r * K() away. Whoever only copies the points and in doing so
+    // reverses the order gets exactly this error.
+    //
+    // Counter-clockwise, starting at the top left:
+    //     (x+r, y) -> (x, y+r) -> (x, y1-r) -> (x+r, y1)
+    //  -> (x1-r, y1) -> (x1, y1-r) -> (x1, y+r) -> (x1-r, y)
+    //
+    // top left: start horizontally, arrive vertically
+    raster.raster_cubic(ra, x + r, y, x + r - k, y, x, y + r - k,
+        x, y + r)
+    raster.raster_line(ra, x, y + r, x, y1 - r)
+    // bottom left: leave vertically, arrive horizontally
+    raster.raster_cubic(ra, x, y1 - r, x, y1 - r + k, x + r - k, y1,
+        x + r, y1)
+    raster.raster_line(ra, x + r, y1, x1 - r, y1)
+    // bottom right: leave horizontally, arrive vertically
+    raster.raster_cubic(ra, x1 - r, y1, x1 - r + k, y1, x1, y1 - r + k,
+        x1, y1 - r)
+    raster.raster_line(ra, x1, y1 - r, x1, y + r)
+    // top right: leave vertically, arrive horizontally
+    raster.raster_cubic(ra, x1, y + r, x1, y + r - k, x1 - r + k, y,
+        x1 - r, y)
+    raster.raster_line(ra, x1 - r, y, x + r, y)
+}

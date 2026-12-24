@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_bidi_layout.fi -- measuring, wrapping and painting of a prepared bidi line
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import font.metrics
+import font.ttf
+import font.gsub
+import fui.bidi
+import fui.painter.painter_bidi_prepare
+import fui.painter.painter_bidi_store
+import fui.painter.painter_core
+import fui.painter.painter_draw
+import fui.painter.painter_glyph
+import fui.painter.painter_lcd_text
+import fui.painter.painter_run
+import fui.painter.painter_wrap
+
+// The width of the characters a..b-1: advances plus the letter spacing
+// between the visible glyphs.
+#[no_gc]
+fn bw_range(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, a: usize, b: usize) -> f64 {
+    unsafe {
+        var x: f64 = 0.0
+        var nv: usize = 0
+        var i: usize = a
+        while i < b {
+            x = x + painter_bidi_store.brf(z, painter_bidi_store.bo_adv(z), i)
+            if !painter_bidi_store.bidi_hidden(z, i) {
+                nv = nv + 1
+            }
+            i = i + 1
+        }
+        if nv > 1 {
+            x = x + ((nv - 1) as f64) * (*r).tracking
+        }
+        return x
+    }
+}
+
+// The step after character i, if something still comes after it up to b -- the
+// counterpart to `advance_of` with its `nxt`.
+#[no_gc]
+fn bidi_step(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, i: usize, b: usize) -> f64 {
+    unsafe {
+        var s: f64 = painter_bidi_store.brf(z, painter_bidi_store.bo_adv(z), i)
+        if !painter_bidi_store.bidi_hidden(z, i) && i + 1 < b {
+            s = s + (*r).tracking
+        }
+        return s
+    }
+}
+
+// How many characters from a fit into `room`? Return: the end (a..b).
+// Invisible characters behind the last fitting one go along -- an alif
+// that sits in the lam-alif must not land alone on the next
+// line.
+#[no_gc]
+fn bidi_fits(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, a: usize, b: usize,
+    room: f64) -> usize {
+    var x: f64 = 0.0
+    var i: usize = a
+    while i < b {
+        let st: f64 = bidi_step(z, r, i, b)
+        if !painter_bidi_store.bidi_hidden(z, i) && x + st > room {
+            return i
+        }
+        x = x + st
+        i = i + 1
+    }
+    return b
+}
+
+// Where does the line from a end, and where does the next begin? The same rule
+// as `run_line_upto`: at spaces, and a single word that is too long
+// is nevertheless split at a character.
+#[no_gc]
+fn bidi_line_break(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, a: usize, b: usize,
+    room: f64, to: *mut usize) -> usize {
+    unsafe {
+        var x: f64 = 0.0
+        var i: usize = a
+        var gap: usize = a
+        var after: usize = a
+        while i < b {
+            if painter_bidi_store.br32(z, painter_bidi_store.bo_cp(z), i) == 32 as u32 {
+                gap = i
+                after = i + 1
+            }
+            let st: f64 = bidi_step(z, r, i, b)
+            if !painter_bidi_store.bidi_hidden(z, i) && x + st > room {
+                if gap > a {
+                    *to = after
+                    return gap
+                }
+                if i == a {
+                    var e: usize = a + 1
+                    while e < b && painter_bidi_store.bidi_hidden(z, e) {
+                        e = e + 1
+                    }
+                    *to = e
+                    return e
+                }
+                *to = i
+                return i
+            }
+            x = x + st
+            i = i + 1
+        }
+        *to = b
+        return b
+    }
+}
+
+// LAY OUT THE LINE a..b-1: L1 for its end, L2 for the order, and
+// afterwards per character its left edge (`bo_x`, relative to the line start)
+// as well as the list of visible glyphs from left to right
+// (`bo_vis`, `bvn`). Return: the width of the line.
+#[no_gc]
+fn bidi_layout(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, a: usize, b: usize) -> f64 {
+    unsafe {
+        (*z).bvn = 0
+        if b <= a {
+            return 0.0
+        }
+        var bp: bidi.BidiPara = painter_bidi_store.bidi_para(z)
+        bidi.bidi_line_levels(&bp, a, b, painter_bidi_store.bq(z, painter_bidi_store.bo_ll(z)))
+        bidi.bidi_reorder(painter_bidi_store.bq(z, painter_bidi_store.bo_ll(z)), b - a, painter_bidi_store.bq(z, painter_bidi_store.bo_ord(z)))
+        var tv: usize = 0
+        var i: usize = a
+        while i < b {
+            if !painter_bidi_store.bidi_hidden(z, i) {
+                tv = tv + 1
+            }
+            i = i + 1
+        }
+        var x: f64 = 0.0
+        var seen: usize = 0
+        var k: usize = 0
+        while k < b - a {
+            let j: usize = a + painter_bidi_store.br32(z, painter_bidi_store.bo_ord(z), k) as usize
+            painter_bidi_store.bwf(z, painter_bidi_store.bo_x(z), j, x)
+            if !painter_bidi_store.bidi_hidden(z, j) {
+                painter_bidi_store.bw32(z, painter_bidi_store.bo_vis(z), (*z).bvn, j as u32)
+                (*z).bvn = (*z).bvn + 1
+                x = x + painter_bidi_store.brf(z, painter_bidi_store.bo_adv(z), j)
+                seen = seen + 1
+                if seen < tv {
+                    x = x + (*r).tracking
+                }
+            }
+            k = k + 1
+        }
+        return x
+    }
+}
+
+// The line last laid out into the raster.
+#[no_gc]
+fn bidi_into_raster(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, sx: f64,
+    base_y: f64, dx: f64, dy: f64) {
+    unsafe {
+        let f: *mut ttf.Font = metrics.fontset_font((*z).fm)
+        let sc: f64 = (*r).size / metrics.fm_upem((*z).fm)
+        var k: usize = 0
+        while k < (*z).bvn {
+            let j: usize = painter_bidi_store.br32(z, painter_bidi_store.bo_vis(z), k) as usize
+            var cn: usize = 0
+            if gsub.gsub_x_count(&(*z).gs) > 0 {
+                cn = painter_bidi_prepare.xg_count(z, j)
+            }
+            var gi: usize = 0
+            while gi <= cn {
+                painter_glyph.glyph_into(z, r, f, painter_bidi_prepare.xg_gid(z, j, gi),
+                    sx + dx + painter_bidi_store.brf(z, painter_bidi_store.bo_x(z), j) + painter_bidi_prepare.xg_dx(z, f, sc, j, gi, cn),
+                    base_y + dy, sc)
+                gi = gi + 1
+            }
+            k = k + 1
+        }
+    }
+}
+
+// Paint a line a..b-1 aligned. Return as `run_draw`.
+fn bidi_draw_line(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, x: f64, base_y: f64,
+    w: f64, col: u32, a: usize, b: usize, align: u32) -> f64 {
+    if b <= a {
+        return x
+    }
+    let br: f64 = bidi_layout(z, r, a, b)
+    var sx: f64 = x
+    if align == painter_core.TEXT_M {
+        sx = x + (w - br) / 2.0
+    } else if align == painter_core.TEXT_R {
+        sx = x + w - br
+    }
+    sx = ((sx + 0.5) as i64) as f64
+    return painter_lcd_text.paint_run(z, r, sx, base_y, br, col, 0, 0, true)
+}
+
+// A LINE WITH "..." -- AT THE RIGHT END. The dots stand where
+// the text would continue: in a paragraph from left to right
+// on the right, in one from right to left on the LEFT. Shortening is logical
+// (the start of the text stays), only what remains is laid out.
+fn bidi_draw_ellipsis(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, x: f64,
+    base_y: f64, w: f64, col: u32, a: usize, b: usize,
+    align: u32) -> f64 {
+    unsafe {
+        let full: f64 = bw_range(z, r, a, b)
+        if w <= 0.0 || full <= w {
+            return bidi_draw_line(z, r, x, base_y, w, col, a, b, align)
+        }
+        let ew: f64 = painter_wrap.ellipsis_w(z, r)
+        if ew > w {
+            return x
+        }
+        let c: usize = bidi_fits(z, r, a, b, w - ew)
+        if c == a {
+            return x
+        }
+        let tw: f64 = bidi_layout(z, r, a, c)
+        var sx: f64 = x
+        if align == painter_core.TEXT_M {
+            sx = x + (w - (tw + ew)) / 2.0
+        } else if align == painter_core.TEXT_R {
+            sx = x + w - (tw + ew)
+        }
+        let rtl: bool = (painter_bidi_store.br8(z, painter_bidi_store.bo_pl(z), a) & 1 as u8) != 0 as u8
+        var tx: f64 = sx
+        var dx: f64 = sx + tw
+        if rtl {
+            tx = sx + ew
+            dx = sx
+        }
+        tx = ((tx + 0.5) as i64) as f64
+        let e1: f64 = painter_lcd_text.paint_run(z, r, tx, base_y, tw, col, 0, 0, true)
+        // The dots go the old way: three ASCII characters need no
+        // algorithm -- and `run_draw` would overwrite the prepared text
+        // that a multi-line caller still needs.
+        var dots: [u8; 4] = "...\0"
+        let e2: f64 = painter_draw.run_draw_ltr(z, r, dx, base_y, 0.0, col,
+            (&dots[0 as usize]) as u64, 3, painter_core.TEXT_L)
+        if rtl {
+            return tx + tw
+        }
+        return e2
+    }
+}
+
+// MULTI-LINE, for measuring (`paint` = false) and painting. One function,
+// so that the prediction of the line count and the picture do not
+// drift apart -- the same lesson as with `only_empty`.
+fn bidi_wrapped(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, x: f64, base_y: f64,
+    w: f64, lines_h: f64, col: u32, k: usize, align: u32,
+    max_lines: usize, paint: bool) -> usize {
+    var lines: usize = 0
+    var i: usize = 0
+    var y: f64 = base_y
+    while i < k && lines < max_lines {
+        var empty: bool = true
+        var q: usize = i
+        while q < k {
+            if painter_bidi_store.br32(z, painter_bidi_store.bo_cp(z), q) != 32 as u32 {
+                empty = false
+                break
+            }
+            q = q + 1
+        }
+        if empty {
+            return lines
+        }
+        var next: usize = k
+        let line_end: usize = bidi_line_break(z, r, i, k, w, &next)
+        if line_end == i {
+            return lines
+        }
+        if paint {
+            if lines + 1 == max_lines && next < k {
+                let e4: f64 = bidi_draw_ellipsis(z, r, x, y, w, col, i, k,
+                    align)
+            } else {
+                let e5: f64 = bidi_draw_line(z, r, x, y, w, col, i, line_end,
+                    align)
+            }
+        }
+        lines = lines + 1
+        y = y + lines_h
+        i = next
+    }
+    return lines
+}

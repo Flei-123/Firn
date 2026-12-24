@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_bidi_store.fi -- the work area of the bidi path and its accessors
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import std.rt
+import fui.bidi
+import fui.painter.painter_core
+
+// ======================================================================
+// THE BIDI PATH
+// ======================================================================
+//
+// WHY IT STANDS HERE. Every label, every button, every table and
+// every text field measures and paints via `run_width`, `run_fits_upto`,
+// `run_draw`, `run_draw_ellipsis` and `run_draw_wrapped`. Whoever forgets
+// bidirectional text at ONE of these places gets exactly
+// the error that the header of lib/fui/painter.fi describes: something different is measured
+// from what is painted. So each of them decides the same thing at the start:
+//
+//   `bidi_prepare` -- does this text need the algorithm? NO means:
+//   no R, AL, AN and no RLE/RLO/RLI in it, and the direction is not
+//   RTL (bidi.bidi_needed). Then it goes the old way, unchanged --
+//   every Latin line in every proof stays, pixel for pixel,
+//   what it was. YES means: the WHOLE text is prepared once
+//
+//     1. UTF-8 -> code points, together with the octet position of each character
+//     2. levels (bidi.bidi_run) -- for the whole paragraph, not for the
+//        line: whether a wrapped piece runs from right to left
+//        is decided by its paragraph
+//     3. glyphs (shape.shape_run): mirrored images, Arabic shapes
+//     4. advances per character from the font
+//
+//   and everything further -- measuring, wrapping, shortening, painting, the
+//   caret -- calculates with the same prepared numbers.
+//
+// WHAT THE BIDI PATH DOES DIFFERENTLY FROM THE OLD ONE, and why:
+//
+//   * PAIR KERNING ONLY INSIDE A LEFT-TO-RIGHT RUN (round W2). The `kern`
+//     table is built by glyph pairs from left to right; in a mixed line the
+//     neighbours on the screen can differ from those in the text, and a
+//     kerning that sees a different pair when measuring (logical) from
+//     when painting (visual) makes exactly the deviation that is forbidden
+//     here. So only pairs that are neighbours in BOTH orders get kerned:
+//     both on the same even level (see the advance loop of `bidi_prepare`).
+//     DejaVu Sans does not kern Arabic and Hebrew anyway.
+//   * THE LETTER SPACING (tracking) stands between VISIBLE glyphs --
+//     an alif that has been absorbed into the lam-alif gets none.
+//   * THE VOWEL SIGNS. Without GPOS there are no anchor points. DejaVu Sans
+//     draws Arabic and Hebrew vowels with advance 0 and the
+//     ink to the RIGHT of the origin, so for the position BEFORE their
+//     base letter on the screen -- and exactly there they stand after
+//     L2, because the reversal turns "base letter, vowel" into "vowel,
+//     base letter". Rule L3 (reverse the order again) is meant for
+//     fonts that expect the opposite; it is therefore
+//     NOT applied here.
+//
+// THE LIMIT: the work area starts with room for `BIDI_CAP` characters and
+// GROWS (doubling) when a longer text comes, up to `BIDI_MAX`. Only a text
+// above that goes the old way (from left to right). A word processor
+// window needs a paragraph store of its own and not this work area.
+
+const BIDI_CAP: usize = 4096
+const BIDI_MAX: usize = 262144
+
+// Make room for a text of `n` octets (so at most `n` characters). The work
+// area is rebuilt from scratch with every `bidi_prepare`, so a new, larger
+// one can replace the old without copying. false = too long or no memory.
+#[no_gc]
+fn bidi_reserve(z: *mut painter_core.Painter, n: usize) -> bool {
+    unsafe {
+        if n <= (*z).bcap {
+            return true
+        }
+        if n > BIDI_MAX {
+            return false
+        }
+        let oldcap: usize = (*z).bcap
+        let oldbytes: usize = bidi_bytes(z)
+        var nc: usize = oldcap
+        while nc < n {
+            nc = nc * 2
+        }
+        (*z).bcap = nc
+        let nx: u64 = rt.heap_alloc(bidi_bytes(z))
+        if nx == 0 {
+            (*z).bcap = oldcap
+            return false
+        }
+        rt.heap_free((*z).bx, oldbytes)
+        (*z).bx = nx
+        return true
+    }
+}
+
+// The sub-arrays of the work area, in this order from `bx`:
+//   cp u32, boff u32 (CAP + 2), cls0/cls/lev/pl/del/form/ll u8,
+//   gid/ord/vis u32, used u32[16], adv/x f64, work (bidi.fi)
+#[no_gc]
+fn bo_cp(z: *mut painter_core.Painter) -> usize { return 0 }
+#[no_gc]
+fn bo_boff(z: *mut painter_core.Painter) -> usize { unsafe { return (*z).bcap * 4 } }
+#[no_gc]
+fn bo_cls0(z: *mut painter_core.Painter) -> usize { unsafe { return (*z).bcap * 8 + 8 } }
+#[no_gc]
+fn bo_cls(z: *mut painter_core.Painter) -> usize { unsafe { return bo_cls0(z) + (*z).bcap } }
+#[no_gc]
+fn bo_lev(z: *mut painter_core.Painter) -> usize { unsafe { return bo_cls(z) + (*z).bcap } }
+#[no_gc]
+fn bo_pl(z: *mut painter_core.Painter) -> usize { unsafe { return bo_lev(z) + (*z).bcap } }
+#[no_gc]
+fn bo_del(z: *mut painter_core.Painter) -> usize { unsafe { return bo_pl(z) + (*z).bcap } }
+#[no_gc]
+fn bo_form(z: *mut painter_core.Painter) -> usize { unsafe { return bo_del(z) + (*z).bcap } }
+#[no_gc]
+fn bo_ll(z: *mut painter_core.Painter) -> usize { unsafe { return bo_form(z) + (*z).bcap } }
+#[no_gc]
+fn bo_gid(z: *mut painter_core.Painter) -> usize { unsafe { return bo_ll(z) + (*z).bcap } }
+#[no_gc]
+fn bo_ord(z: *mut painter_core.Painter) -> usize { unsafe { return bo_gid(z) + (*z).bcap * 4 } }
+#[no_gc]
+fn bo_vis(z: *mut painter_core.Painter) -> usize { unsafe { return bo_ord(z) + (*z).bcap * 4 } }
+#[no_gc]
+fn bo_used(z: *mut painter_core.Painter) -> usize { unsafe { return bo_vis(z) + (*z).bcap * 4 } }
+#[no_gc]
+fn bo_adv(z: *mut painter_core.Painter) -> usize { return bo_used(z) + 64 }
+#[no_gc]
+fn bo_x(z: *mut painter_core.Painter) -> usize { unsafe { return bo_adv(z) + (*z).bcap * 8 } }
+#[no_gc]
+fn bo_work(z: *mut painter_core.Painter) -> usize { unsafe { return bo_x(z) + (*z).bcap * 8 } }
+#[no_gc]
+fn bidi_bytes(z: *mut painter_core.Painter) -> usize { unsafe { return bo_work(z) + bidi.bidi_work_bytes((*z).bcap) } }
+
+#[no_gc]
+fn bq(z: *mut painter_core.Painter, off: usize) -> u64 { unsafe { return (*z).bx + off as u64 } }
+#[no_gc]
+fn br8(z: *mut painter_core.Painter, off: usize, i: usize) -> u8 {
+    unsafe {
+        return *((bq(z, off) + i as u64) as *mut u8)
+    }
+}
+#[no_gc]
+fn br32(z: *mut painter_core.Painter, off: usize, i: usize) -> u32 {
+    unsafe {
+        return *((bq(z, off) + (i * 4) as u64) as *mut u32)
+    }
+}
+#[no_gc]
+fn bw32(z: *mut painter_core.Painter, off: usize, i: usize, v: u32) {
+    unsafe {
+        *((bq(z, off) + (i * 4) as u64) as *mut u32) = v
+    }
+}
+#[no_gc]
+fn brf(z: *mut painter_core.Painter, off: usize, i: usize) -> f64 {
+    unsafe {
+        return *((bq(z, off) + (i * 8) as u64) as *mut f64)
+    }
+}
+#[no_gc]
+fn bwf(z: *mut painter_core.Painter, off: usize, i: usize, v: f64) {
+    unsafe {
+        *((bq(z, off) + (i * 8) as u64) as *mut f64) = v
+    }
+}
+
+// The octet position of character `i` (at `bn` the end of the text).
+#[no_gc]
+fn bo_byte(z: *mut painter_core.Painter, i: usize) -> usize {
+    return br32(z, bo_boff(z), i) as usize
+}
+
+// The character that begins at octet `b` (or the first one behind it).
+#[no_gc]
+fn bo_char(z: *mut painter_core.Painter, b: usize) -> usize {
+    unsafe {
+        var i: usize = 0
+        while i < (*z).bn && bo_byte(z, i) < b {
+            i = i + 1
+        }
+        return i
+    }
+}
+
+#[no_gc]
+fn bidi_para(z: *mut painter_core.Painter) -> bidi.BidiPara {
+    unsafe {
+        return bidi.bidi_new((*z).bt, bq(z, bo_cp(z)), (*z).bn, bq(z, bo_cls0(z)),
+            bq(z, bo_cls(z)), bq(z, bo_lev(z)), bq(z, bo_pl(z)), bq(z, bo_work(z)))
+    }
+}
+
+// A character without a glyph: absorbed into a ligature, or a
+// control character that X9 takes out (LRM, RLE, ZWJ ...).
+#[no_gc]
+fn bidi_hidden(z: *mut painter_core.Painter, i: usize) -> bool {
+    return br8(z, bo_del(z), i) != 0 as u8
+    || bidi.bidi_is_removed(br8(z, bo_cls0(z), i))
+}
+
+// Is a text currently prepared on the bidi path? For the check.
+#[no_gc]
+fn run_is_bidi(z: *mut painter_core.Painter) -> bool { unsafe { return (*z).bn > 0 } }

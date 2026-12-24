@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_glyph.fi -- glyphs into the raster: weight, slant and the outline passes
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import paint.canvas
+import font.metrics
+import font.platglyph
+import font.ttf
+import fui.painter.painter_advance
+import fui.painter.painter_bidi_layout
+import fui.painter.painter_color_glyphs
+import fui.painter.painter_core
+import fui.painter.painter_faces
+import fui.painter.painter_helpers
+import fui.painter.painter_run
+
+// ======================================================================
+// DRAWING A RUN
+// ======================================================================
+//
+// ============================================== THE ORDER OF THE PASSES
+//
+// shadow, then outline, then the glyph. That order is not a taste, it
+// is what makes the result readable:
+//
+//   * the SHADOW lies furthest back, so it must go down first
+//   * the OUTLINE lies around the glyph and must not cover it, so it
+//     goes down before it
+//   * the GLYPH last, on top of both
+//
+// The other way round the outline would eat the letter and the letter
+// would sit in a fog.
+//
+// =================================== WHY THE OUTLINE IS DRAWN AND NOT GROWN
+//
+// A real contour needs the path offset outwards (Minkowski). That is a
+// hard piece of geometry, it goes wrong on sharp corners, and it is not
+// what a user interface needs.
+//
+// What is done here: the glyph is rasterised SEVERAL TIMES, moved by
+// `out_w` in eight directions. The union of the copies is the glyph
+// grown by `out_w` in every direction -- which is exactly what a
+// contour is. Eight directions is enough because the steps in between
+// are covered by the neighbouring copies; with four the diagonals stay
+// thin, and that is visible on an O.
+//
+// It costs eight rasterisations per outlined text. That is paid only by
+// whoever switches the outline on, and it is drawn into ONE raster and
+// filled ONCE -- so it costs one fill, not eight.
+//
+// ============================================ SYNTHETIC BOLD AND ITALIC
+//
+// If the font set has no bold face, bold is made: the glyph is drawn
+// three times, each a little to the right. That is what every text
+// engine does as a fallback and it is honest -- it says so here.
+//
+// Italic is a SHEAR: x' = x + y * 0.21. The 0.21 is the tangent of
+// about 12 degrees, the slant of most italic faces. `ttf.outline_at`
+// takes a 2x3 matrix, so this costs nothing extra.
+const ITALIC_SHEAR: f64 = 0.21
+const BOLD_STEP: f64 = 0.035 // of the font size, per pass
+const BOLD_PASSES: usize = 3
+
+const GLYPH_SNAP_MAX_PX: i64 = 17
+static mut G_GLYPH_SNAP: bool = false
+
+fn painter_set_glyph_snap(on: bool) { G_GLYPH_SNAP = on }
+fn painter_glyph_snap() -> bool { return G_GLYPH_SNAP }
+
+// One glyph into the raster, with the run's weight and slant.
+#[no_gc]
+fn glyph_into(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, f: *mut ttf.Font,
+    gid0: u32, pen: f64, base_y: f64, sc: f64) {
+    unsafe {
+        var gid: u32 = gid0
+        if (*z).colr_any != 0 && painter_color_glyphs.colr_has_layers(f, gid0) {
+            return
+        }
+        if (gid0 & metrics.GID_PLATFORM) != 0 as u32 {
+            let pcp: u32 = metrics.fm_cp(gid0)
+            if platglyph.pg_compose(&(*z).ra, pcp, (*r).size, metrics.fm_weight(f as u64),
+                (*r).slant as u32, pen, base_y) {
+                return
+            }
+            gid = ttf.font_glyph_for(f, pcp)
+        }
+        var m10: f64 = 0.0
+        if (*r).slant != 0 {
+            // A shear in x by the height. The sign is such that the top
+            // leans RIGHT, which is what italic means. It is the THIRD
+            // number of the matrix: `outline_at` computes x' = x * m00 +
+            // y * m10 and y' = x * m01 + y * m11 (the second one used to
+            // carry the shear, which tilted the glyphs UP to the right
+            // instead of leaning them; found by the font dialog's sample).
+            m10 = ITALIC_SHEAR
+        }
+        var k: usize = 0
+        var passes: usize = 1
+        var step: f64 = 0.0
+        var fwt: usize = 400
+        let fbase: u64 = painter_faces.face_sel(z, r, &fwt)
+        if (*r).weight >= 700 && (*r).weight > fwt + 100 {
+            passes = BOLD_PASSES
+            step = (*r).size * BOLD_STEP
+        }
+        var vy: f64 = 1.0
+        var penx: f64 = pen
+        let szr: f64 = (*r).size
+        let pxi: i64 = (szr + 0.5) as i64
+        var dpx: f64 = szr - (pxi as f64)
+        if dpx < 0.0 {
+            dpx = 0.0 - dpx
+        }
+        if pxi > 0 && dpx < 0.05 {
+            var bx0: i32 = 0
+            var by0: i32 = 0
+            var bx1: i32 = 0
+            var by1: i32 = 0
+            if ttf.font_glyph_bbox(f, gid, &bx0, &by0, &bx1, &by1) {
+                vy = ttf.font_vhint(f, pxi as u32, by1)
+                if G_GLYPH_SNAP && (*r).slant == 0 && pxi <= GLYPH_SNAP_MAX_PX {
+                    let edge: f64 = pen + (bx0 as f64) * sc
+                    let snapped: f64 = (((edge + 0.5) + 100000.0) as i64 as f64) - 100000.0
+                    penx = pen + (snapped - edge)
+                }
+            }
+        }
+        while k < passes {
+            let dx: f64 = (k as f64) * step
+            let okg: bool = ttf.outline_at(f, gid, &(*z).ra,
+                penx + dx, base_y, sc,
+                1.0, 0.0, m10, vy, 0.0, 0.0,
+                (*z).scratch, painter_core.SCRATCH, 0)
+            k = k + 1
+        }
+    }
+}
+
+// A whole string into the raster at one offset. Used by every pass --
+// shadow, outline and the glyph itself -- so the three cannot land in
+// different places.
+#[no_gc]
+fn run_into_raster(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, p: u64, n: usize,
+    sx: f64, base_y: f64, dx: f64, dy: f64) {
+    unsafe {
+        var pen: f64 = sx + dx
+        var i: usize = 0
+        while i < n {
+            var adv: usize = 1
+            let cp: u32 = painter_helpers.utf8_at(p, n, i, &adv)
+            let nx: u32 = painter_helpers.next_cp(p, n, i, adv)
+            let fm: u64 = painter_faces.fb_pick(z, r, cp)
+            let f: *mut ttf.Font = metrics.fontset_font(fm)
+            let sc: f64 = (*r).size / metrics.fm_upem(fm)
+            let gid: u32 = metrics.fm_gid(fm, cp)
+            glyph_into(z, r, f, gid, pen, base_y + dy, sc)
+            pen = pen + painter_advance.advance_of(z, r, cp, nx)
+            i = i + adv
+        }
+    }
+}
+
+// Which path into the raster? See `paint_run`.
+#[no_gc]
+fn into_raster(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, vis: bool, p: u64,
+    n: usize, sx: f64, base_y: f64, dx: f64, dy: f64) {
+    if vis {
+        painter_bidi_layout.bidi_into_raster(z, r, sx, base_y, dx, dy)
+    } else {
+        run_into_raster(z, r, p, n, sx, base_y, dx, dy)
+    }
+}
+
+// The eight directions the outline grows in.
+#[no_gc]
+fn out_dir_x(k: usize) -> f64 {
+    if k == 0 { return 1.0 }
+    if k == 1 { return -1.0 }
+    if k == 2 { return 0.0 }
+    if k == 3 { return 0.0 }
+    if k == 4 { return 0.7071 }
+    if k == 5 { return -0.7071 }
+    if k == 6 { return 0.7071 }
+    return -0.7071
+}
+
+#[no_gc]
+fn out_dir_y(k: usize) -> f64 {
+    if k == 0 { return 0.0 }
+    if k == 1 { return 0.0 }
+    if k == 2 { return 1.0 }
+    if k == 3 { return -1.0 }
+    if k == 4 { return 0.7071 }
+    if k == 5 { return 0.7071 }
+    if k == 6 { return -0.7071 }
+    return -0.7071
+}
+
+// Fills the current raster with one colour and clears it for the next
+// pass. Returns nothing -- the raster belongs to the painter.
+// Fills the FINISHED raster with one colour. The caller finishes it --
+// see the note at `fill_raster_gradient` for why that must happen
+// exactly once.
+#[no_gc]
+fn flush_raster(z: *mut painter_core.Painter, wx: f64, wy: f64, col: u32) {
+    unsafe {
+        canvas.canvas_fill_raster(painter_core.painter_canvas(z), &(*z).ra,
+            wx as usize, wy as usize, painter_helpers.mit_alpha(col))
+    }
+}

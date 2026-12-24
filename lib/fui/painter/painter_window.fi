@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_window.fi -- the raster window: cut to the clip, and the band between the corners
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import paint.canvas
+import font.raster
+import fui.painter.painter_core
+import fui.painter.painter_helpers
+
+// THE CLIP CULLS (fUi tempo, stage 1, 24.09.2026). A picture that is
+// painted again only where it changed paints under a clip (a band, a
+// row, the input line) -- and every shape of the page used to be
+// rasterised whole all the same, to have most of its pixels thrown away
+// by the clip one by one. Now a window is cut to the ROWS of the clip:
+// `ay`/`by` (a window's first row, whole, and its end) are narrowed to
+// the clip's rows, and false comes back when nothing of [x0, x1) x the
+// rows is inside it.
+//
+// ONLY ROWS ARE CUT, and that is the point of it: the rasteriser cuts an
+// edge in y without shortening it (lib/font/raster.fi, `accumulate`: x
+// follows along), so a row inside the window gets the same coverage
+// whether the rows above it were in the window or not. In x it clamps --
+// the piece of an edge left of the window is folded onto the window's
+// border, which is exact for the running sum but not for the columns next
+// to the border. So columns stay as they were; a shape wholly left or
+// right of the clip is dropped, never cut.
+#[no_gc]
+fn clip_rows(cv: *mut canvas.Canvas, x0: f64, x1: f64, ay: *mut f64,
+    by: *mut f64) -> bool {
+    unsafe {
+        if x1 <= canvas.clip_x0(cv) || x0 >= canvas.clip_x1(cv) {
+            return false
+        }
+        let ky0: f64 = painter_helpers.floor_px(canvas.clip_y0(cv))
+        let ky1: f64 = canvas.clip_y1(cv)
+        if *ay < ky0 {
+            *ay = ky0
+        }
+        if *by > ky1 {
+            // up to the clip's last row, whole: a clip edge in the middle of
+            // a row still lets part of that row through (canvas.clip_factor)
+            var e: f64 = painter_helpers.floor_px(ky1)
+            if e < ky1 {
+                e = e + 1.0
+            }
+            if *by > e {
+                *by = e
+            }
+        }
+        return *by > *ay
+    }
+}
+
+// Open the raster window for a rectangle. Gives false when there is
+// nothing to do.
+#[no_gc]
+fn raster_window(z: *mut painter_core.Painter, x: f64, y: f64, w: f64, h: f64,
+    air: f64, wx: *mut f64, wy: *mut f64) -> bool {
+    return raster_window_at(z, x, y, w, h, air, wx, wy, true)
+}
+
+// ... and with the choice whether the window is cut to the rows of the
+// clip (`cut`): a coverage that is to be KEPT (lib/fui/fcache.fi) needs
+// all of its rows.
+#[no_gc]
+fn raster_window_at(z: *mut painter_core.Painter, x: f64, y: f64, w: f64, h: f64,
+    air: f64, wx: *mut f64, wy: *mut f64, cut: bool) -> bool {
+    return raster_window_xc(z, x, y, w, h, air, wx, wy, cut, 1.0e30, 0.0 - 1.0e30)
+}
+
+// ... and with leave to cut the window in x as well (r456). A caller whose shape has NO slanted or curved edge between `xlo` and
+// `xhi` (a round rectangle between its corners: only horizontal edges there, and a horizontal edge adds no coverage) says so.
+// The border of the window may then move to the clip (2 px of air) inside [xlo, xhi]: an edge wholly left of the border is folded
+// onto column 0 exactly, and none crosses it, so every column of the clip gets the octets it got with the wide window.
+// `xlo > xhi` = no leave (the default).
+#[no_gc]
+fn raster_window_xc(z: *mut painter_core.Painter, x: f64, y: f64, w: f64, h: f64,
+    air: f64, wx: *mut f64, wy: *mut f64, cut: bool, xlo: f64, xhi: f64) -> bool {
+    unsafe {
+        let cv: *mut canvas.Canvas = painter_core.painter_canvas(z)
+        let cw: f64 = canvas.canvas_width(cv) as f64
+        let ch: f64 = canvas.canvas_height(cv) as f64
+        // THE ORIGIN SITS ON A WHOLE PIXEL.
+        //
+        // Justin, 12.09.2026: adding letter spacing moved the "N" of a
+        // badge one pixel left, and the wave 3 pixel check caught it. The
+        // cause was NOT the spacing -- it was here.
+        //
+        // `canvas_fill_raster` writes the coverage back at
+        // `wx as usize, wy as usize`, so it TRUNCATES the origin. The
+        // rasteriser meanwhile subtracts the true, fractional origin. The
+        // difference between the two is a subpixel shift, and it depends on
+        // the FRACTION of the origin. As long as every caller happened to
+        // hand in the same fraction, everything lined up. The wider window
+        // the text needs for an outline pushed the origin below zero, the
+        // clamp made it exactly 0.0, the fraction changed -- and the glyph
+        // moved.
+        //
+        // Flooring the origin makes the fraction always zero, so the
+        // rasteriser and the write-back agree by construction. This is the
+        // same class of bug as the baseline being rounded to a whole pixel
+        // (see `text_baseline_mid`), and it gets the same answer.
+        var ax: f64 = painter_helpers.floor_px(painter_helpers.clamp(x - air, 0.0, cw))
+        var ay: f64 = painter_helpers.floor_px(painter_helpers.clamp(y - air, 0.0, ch))
+        var bx: f64 = painter_helpers.clamp(x + w + air, 0.0, cw)
+        var by: f64 = painter_helpers.clamp(y + h + air, 0.0, ch)
+        if cut && !clip_rows(cv, x - air, x + w + air, &ay, &by) {
+            return false
+        }
+        if cut && xlo <= xhi {
+            let cl: f64 = painter_helpers.floor_px(canvas.clip_x0(cv)) - 2.0
+            if cl > ax && cl >= xlo {
+                ax = cl
+            }
+            let cr: f64 = painter_helpers.floor_px(canvas.clip_x1(cv)) + 3.0
+            if cr < bx && cr <= xhi {
+                bx = cr
+            }
+        }
+        if bx <= ax || by <= ay {
+            return false
+        }
+        // One extra column/row for the antialiased edge -- but a shape that spans
+        // the WHOLE canvas has no pixel beyond it: it gets the canvas size, and
+        // is painted. (Before 03.10.2026 `rw` was one too many there and a round
+        // rectangle as wide as the canvas -- a full-width list row -- was not
+        // painted at all.)
+        var rw: usize = (bx - ax) as usize + 1
+        var rh: usize = (by - ay) as usize + 1
+        if rw > (*z).w && (bx - ax) as usize <= (*z).w {
+            rw = (*z).w
+        }
+        if rh > (*z).h && (by - ay) as usize <= (*z).h {
+            rh = (*z).h
+        }
+        if rw > (*z).w || rh > (*z).h {
+            return false
+        }
+        *wx = ax
+        *wy = ay
+        return raster.raster_begin(&(*z).ra, ax, ay, rw, rh)
+    }
+}
+
+// The band can be switched off -- only for the proof that it changes no
+// octet (tools/fui/tempo_main.fi paints the same page with and without).
+static mut G_NO_BAND: bool = false
+
+fn painter_set_band(on: bool) {
+    G_NO_BAND = !on
+}
+
+// THE ROWS BETWEEN THE CORNERS (fUi tempo r23, 29.09.2026). Between
+// y + r and y + h - r a round rectangle is two vertical sides and
+// nothing else: every row there that the sides cross from top to bottom
+// gets exactly the same differences in the rasteriser (x stays the same
+// number, the height of the piece is exactly 1.0), so the rasteriser may
+// finish ONE of them for all (`raster.raster_finish_band`). `r0` is
+// clamped exactly as `path_round` clamps it, and the two ends are the
+// same expressions the path hands to `raster_line`. One row of margin at
+// each end: a flattened corner may round one ulp past y + r.
+// Result in rows of the raster window whose top is `wy`; `*b1 <= *b0`
+// when there is no such band.
+#[no_gc]
+fn band_rows(x: f64, y: f64, w: f64, h: f64, r0: f64, wy: f64,
+    b0: *mut usize, b1: *mut usize) {
+    unsafe {
+        *b0 = 0
+        *b1 = 0
+        if G_NO_BAND {
+            return
+        }
+        var r: f64 = r0
+        var m: f64 = w
+        if h < m {
+            m = h
+        }
+        if r > m / 2.0 {
+            r = m / 2.0
+        }
+        if r < 0.0 {
+            r = 0.0
+        }
+        let y1: f64 = y + h
+        let ta: f64 = (y + r) - wy
+        let tb: f64 = (y1 - r) - wy
+        if !(ta > -1.0e9 && ta < 1.0e9 && tb > -1.0e9 && tb < 1.0e9) {
+            return
+        }
+        // first row: floor(ta) + 1, last row + 1: ceil(tb) - 1
+        var lo: i64 = (painter_helpers.floor_px(ta) as i64) + 1
+        var hi: i64 = (painter_helpers.floor_px(tb) as i64)
+        if (hi as f64) < tb {
+            hi = hi + 1
+        }
+        hi = hi - 1
+        if lo < 0 {
+            lo = 0
+        }
+        if hi <= lo + 1 {
+            return
+        }
+        *b0 = lo as usize
+        *b1 = hi as usize
+    }
+}
