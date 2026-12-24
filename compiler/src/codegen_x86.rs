@@ -200,6 +200,9 @@ impl Emitter {
         if l.is_none() {
             return;
         }
+        // Without a stack table nobody reads the inline chain, and the line
+        // program must stay what it is without inlined positions.
+        let l = if crate::panic_stack::wanted() { l } else { crate::fir::Loc { inl: 0, ..l } };
         self.here = l;
         if self.last_loc == Some(l) {
             return;

@@ -6,7 +6,8 @@ print the message only. No `eh_frame`: the compiler writes a table and an unwind
 runs outside the panic path.
 
 - `mod.rs` (entry, called by `codegen_x86::emit` and `codegen_a64::emit`), `sites.rs` (reads the assembler text),
-  `table.rs` (writes the table). Positions of inlined code: `../inline_sites.rs`.
+  `table.rs` (writes the table). Positions of inlined code: `../inline_sites.rs`. The inline chain reaches
+  `sites.rs` as the DWARF discriminator of `.loc`, which is written only when a table is built.
 - Unwinders: `lib/firnc1/panicstack_x86.s` (both compilers, also Windows), `unwind_a64.s` (firnc0).
 - firnc1 writes the same format in `lib/firnc1/panicstack.fi`.
 - Library panics call `rt.panic_trace()` (`lib/std/rt.fi`), an empty function the compiler redirects to

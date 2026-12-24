@@ -14,7 +14,8 @@ run_case() {
     local got code err
     got=$(printf '%b' "$input" | "$WORK/prog" 2> "$WORK/err.txt")
     code=$?
-    err=$(cat "$WORK/err.txt")
+    # the call stack behind a panic message is the business of tools/panicstack
+    err=$(grep -vE '^  (at|\.\.\.) ' "$WORK/err.txt")
     checked=$((checked + 1))
     if [ "$got" != "$(printf '%b' "$want_out")" ] || [ "$code" != "$want_code" ] || [ "$err" != "$want_err" ]; then
         echo "FAIL $name ($compiler): out='$got' code=$code err='$err'"

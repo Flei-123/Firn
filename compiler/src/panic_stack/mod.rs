@@ -29,7 +29,7 @@ impl Bodies {
 
 /// A hosted program with checks prints a stack; a kernel, a `#[panic_handler]`
 /// and release-fast do not.
-fn wanted() -> bool {
+pub(crate) fn wanted() -> bool {
     crate::panic_table::layout() == crate::panic_table::Layout::Parts && crate::checkmode::is_checked()
 }
 
