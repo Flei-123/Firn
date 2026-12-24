@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """usage: gen.py <seed> ; prints one random Firn program that ends with a checksum of all it computed.
 
-Aimed at what the optimizer rewrites: counted loops over arrays that may be the same array, updates
+Aimed at what the optimizer rewrites: counted loops over arrays that may be the same array, counters, updates
 `a[i] = x op a[i]`, products and remainders by constants, shifts, mixed widths, many parameters.
 Checked operations may panic; the levels with checks have to agree on that as well.
 With FIRN_RA_MMIO=1 the programs also make volatile accesses through inline helpers. They are off
@@ -98,8 +98,16 @@ class Program:
         body = self.block(depth - 1, self.r.randrange(1, 4))
         self.counters.pop()
         first, last = self.r.choice([0, 0, 0, 1, 3]), self.r.choice([CELLS - 1, CELLS - 1, 7, 2])
-        head = f"while {name} < {last}"
+        head = self.r.choice([f"while {name} < {last}", f"while {name} <= {last - 1}", f"while {last} > {name}"])
+        # Counters that only grow by constants in a counted loop: whether one overflows depends on
+        # its start and the trips, which is what the range analysis has to get right.
+        body = [s for _ in range(self.r.choice([0, 0, 1, 2])) for s in self.count()] + body
         return [f"var {name}: {kind} = {first}", head + " {"] + ["    " + s for s in body + [f"{name} = {name} + 1"]] + ["}"]
+
+    def count(self):
+        name = f"{self.r.choice('xyz')}_{self.r.choice(TYPES)}"
+        step = f"{name} = {name} + {self.r.choice([1, 1, 2, 3, 100])}"
+        return [step] if self.r.random() < 0.6 else [f"if {self.condition()} {{", "    " + step, "}"]
 
     def split_loop(self, depth):
         """A loop in steps of four and one for the rest, over one index; the bound is read through
