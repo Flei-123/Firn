@@ -74,8 +74,7 @@ pub(crate) fn hook_resolve_ty(ck: &mut Checker, te: &TypeExpr) -> Option<Type> {
         ck.dg.error_note(
             span,
             format!(
-                "the error union '{}!{}' cannot be the field type of a struct",
-                set,
+                "an error union over the success type '{}' cannot be the field type of a struct",
                 ck.tcx.name_of(&val_ty)
             ),
             "as return, variable and parameter type it is allowed; inside a struct a pointer helps",
