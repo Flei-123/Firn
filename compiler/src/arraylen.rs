@@ -43,7 +43,10 @@ pub(crate) fn prescan(file: u32, stem: &str, toks: &Rc<Vec<Token>>) {
             TokKind::LBrace => depth += 1,
             TokKind::RBrace => depth -= 1,
             TokKind::KwImport => note_import(&toks[i + 1..], &mut imports),
-            TokKind::KwConst if depth == 0 => note_const(toks, i + 1, &mut consts),
+            // behind `[` or `,` it is a constant PARAMETER, not a declaration
+            TokKind::KwConst if depth == 0 && !matches!(i.checked_sub(1).map(|p| &toks[p].kind), Some(TokKind::LBracket | TokKind::Comma)) => {
+                note_const(toks, i + 1, &mut consts)
+            }
             _ => {}
         }
     }
@@ -77,6 +80,20 @@ fn note_import(rest: &[Token], imports: &mut HashMap<String, String>) {
         _ => stem.clone(),
     };
     imports.insert(chosen, stem);
+}
+
+/// Is `name` (or `module.name`) a constant a length or a constant argument can use?
+pub(crate) fn names_constant(file: u32, module: Option<&str>, name: &str) -> bool {
+    FILES.with(|f| {
+        let files = f.borrow();
+        let Some(here) = files.get(&file) else { return false };
+        match module {
+            None => here.consts.contains_key(name),
+            Some(m) => here.imports.get(m).is_some_and(|stem| {
+                files.values().any(|c| &c.stem == stem && c.consts.contains_key(name))
+            }),
+        }
+    })
 }
 
 /// The value of the length expression `e`, written in file `file`.

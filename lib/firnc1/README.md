@@ -15,7 +15,10 @@ Pipeline: `lexer` (text passes: `derive*`, `csalias`, `prelude`, `genspan`) ->
 `opt*` -> `codegen` -> `outstage` (`as`, `ld`).
 
 Interfaces: `iface` (registry, checks, `dyn I`), `ifacegen` (contract of generic interface
-methods), `genmethod` (solves them per call), `assoc` (associated types).
+methods), `genmethod` (solves them per call), `assoc` (associated types), `genimpl` (`impl I for Box[T]`).
+
+Generics: `mono` (instances, literal arguments), `constparam` (`const N: usize`); `lam*` gathers the evidence
+for inferred arguments. Tests: `tests/76[23]*.fi`, `tools/langprobe/generics.probe`.
 
 Gates: `tools/diff_c0c1.sh` (includes `tools/firnc1_debt.sh`, the ratchet of
 skipped tests), `tools/fixpoint.sh`, and the `tools/*_compare.sh` scripts that

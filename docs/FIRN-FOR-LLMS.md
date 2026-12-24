@@ -491,7 +491,7 @@ fn main() {
 
 ### 6.3 Interfaces and generics **[moving: generics]**
 
-Generics are monomorphized. Bounds are written with `where`. Today you must spell type arguments for generic TYPES (`Pair[i32, str].new(..)`, `Pair[A, B] { .. }` in literals); generic FUNCTIONS usually infer from their arguments.
+Generics are monomorphized. Bounds are written with `where`. Constant parameters: `struct Ring[T, const N: usize] { data: [T; N] }`, `fn total[const N: usize](a: &[i32; N])` (only `usize`); the argument is a constant expression (`Ring[i32, SIZE * 2]`), inferred from array arguments (`total(&[1, 2, 3])`); an `impl` header repeats only the names (`impl Ring[T, N]`). A literal may be borrowed for one call: `f(&[1, 2])`, `f(&Point { x: 1 })`. Struct literals infer their arguments (`Pair { first: 1, second: "x" }`) from the expected type, else from the field values. Generic functions usually infer from their arguments; calls on a generic TYPE must spell them (`Pair[i32, str].new(..)`).
 
 Type aliases: `type Idx = u32`, `type V[T] = Vec[T]`. An alias is another name for a type and only usable as a type (`var v: V[i32] = Vec[i32].new()`); a generic alias is visible in its own file only.
 
@@ -533,7 +533,7 @@ x 1
 
 ```firn-error
 // error: needs type arguments
-struct Pair[A, B] { first: A, second: B }
+struct Pair[A, B] { first: A, second: A, third: B }
 fn main() {
     let p = Pair { first: 1, second: 2 }
 }

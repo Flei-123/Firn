@@ -319,7 +319,10 @@ fn te_text(te: &TypeExpr) -> String {
         TypeExpr::Ptr { mutable, inner, .. } => {
             format!("*{}{}", if *mutable { "mut " } else { "" }, te_text(inner))
         }
-        TypeExpr::Array { elem, len, .. } => format!("[{}; {}]", te_text(elem), len),
+        TypeExpr::Array { elem, len, .. } => {
+            let len = crate::const_param::length_param(*len).unwrap_or_else(|| len.to_string());
+            format!("[{}; {}]", te_text(elem), len)
+        }
         TypeExpr::Fn { params, ret, .. } => {
             let ps: Vec<String> = params.iter().map(te_text).collect();
             match ret {

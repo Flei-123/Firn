@@ -329,7 +329,11 @@ pub(crate) fn expr_ty(cx: &Cx, e: &Expr) -> Option<TypeExpr> {
             _ => None,
         },
         ExprKind::Field(a, f, _) => match strip(expr_ty(cx, a)?) {
-            TypeExpr::Named(s, _) => cx.fields.get(&s)?.get(f).cloned(),
+            // an instance inferred in this round is not expanded yet: ask its template
+            TypeExpr::Named(s, _) => match cx.fields.get(&s) {
+                Some(fields) => fields.get(f).cloned(),
+                None => crate::struct_infer::field_types(&s).remove(f),
+            },
             _ => None,
         },
         ExprKind::Index(a, _) => match strip(expr_ty(cx, a)?) {
@@ -372,6 +376,10 @@ fn val_ty(cx: &Cx, e: &Expr) -> (Option<TypeExpr>, Option<TypeExpr>) {
             let (s2, w2) = val_ty(cx, b);
             (s1.or(s2), w1.or(w2))
         }
+        ExprKind::Unary(UnOp::AddrOf, a) if matches!(a.kind, ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(..)) => {
+            crate::const_param::reference_ty(val_ty(cx, a), e.span)
+        }
+        ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(..) => crate::const_param::array_ty(e, |first| val_ty(cx, first)),
         _ => (expr_ty(cx, e), None),
     }
 }
@@ -1059,6 +1067,9 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
                 want(cx, x, None);
             }
         }
+        ExprKind::StructLit(name, fs, nspan) if crate::sema_generic::is_generic_struct(name) => {
+            infer_struct_lit(cx, name, fs, want_ty, *nspan);
+        }
         ExprKind::StructLit(name, fs, _) => {
             let ftys = cx.fields.get(name.as_str());
             let tys: Vec<Option<TypeExpr>> =
@@ -1174,6 +1185,31 @@ fn visit_generic_args_first(cx: &mut Cx, args: &mut [Expr], strong_only: bool) {
         want(cx, a, None);
     }
     cx.strong_only = saved;
+}
+
+/// The values are visited before and after: first they name the instance, then they get its
+/// field types (struct_infer.rs).
+fn infer_struct_lit(cx: &mut Cx, name: &mut String, fields: &mut [(String, Expr, Span)], want_ty: Option<&TypeExpr>, at: Span) {
+    for (_, value, _) in fields.iter_mut().filter(|(_, v, _)| !matches!(v.kind, ExprKind::Lambda(_))) {
+        want(cx, value, None);
+    }
+    let evidence: Vec<crate::struct_infer::FieldEvidence> = fields
+        .iter()
+        .map(|(field, value, _)| {
+            let (strong, weak) = arg_ty(cx, value);
+            (field.as_str(), strong, weak)
+        })
+        .collect();
+    let Some(instance) = crate::struct_infer::infer(name, &evidence, want_ty, at) else {
+        cx.unsolved |= !cx.last_round;
+        return;
+    };
+    let types = crate::struct_infer::field_types(&instance);
+    *name = instance;
+    cx.pending = true;
+    for (field, value, _) in fields.iter_mut() {
+        want(cx, value, types.get(field));
+    }
 }
 
 fn try_infer_call(

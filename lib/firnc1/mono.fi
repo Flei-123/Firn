@@ -33,6 +33,7 @@ import ast
 import types
 import iface
 import genimpl
+import constparam
 import lamsugar
 import lamtypes
 import lamvalue
@@ -46,7 +47,7 @@ export { Gen, gen_new, gen_free, gen_upfront, gen_is_fn, gen_is_struct,
     gen_depth_on, gen_depth_off, gen_in_template, gen_closure_template,
     gen_bound, gen_tp_start, gen_tp_add, gen_tp_duplicate,
     gen_tp_bound_add, gen_tp_where_add, gen_if_set, gen_fe_set, gen_pat_set, gen_enum_template, gen_enum_variant_add, gen_enum_types_start, gen_enum_type_add, gen_enum_variants_start,
-    gen_fn_template, gen_struct_template, gen_method_template, gen_template_exists, gen_defaults_instantiate, gen_tp_name, gen_instance, option_none_name, coll_kind, coll_fn,
+    gen_fn_template, gen_struct_template, gen_method_template, gen_template_exists, gen_defaults_instantiate, gen_tp_name, gen_instance, gen_tp_const, gen_length_code, gen_value_name, gen_use_at, option_none_name, coll_kind, coll_fn,
     gen_size_of_name, gen_intr_name, gen_run, gen_error, gen_pend,
     gen_fn_count, gen_struct_count, gen_inst_count, gen_generated,
     // type aliases (`type X = T`, parser.fi): the registry shared by all files
@@ -133,6 +134,9 @@ struct Gen {
 
     // binding type parameter -> type node during ONE instantiation
     bd_name: Vec[u32], bd_ty: Vec[u32],
+    consts: constparam.Consts,
+    iv_pos: Vec[u64], // where an instance was first written
+    use_pos: u64,
 
     // TYPE ALIASES: the resolved aliases of the files parsed so far, under
     // their final name (`m__Idx`) -> the type node. A module is parsed
@@ -176,6 +180,7 @@ fn gen_new(b: u64, it: u64) -> Gen {
         iargs: vec_new[u32](),
         stack: vec_new[u32](), done: vec_new[u32](),
         bd_name: vec_new[u32](), bd_ty: vec_new[u32](),
+        consts: constparam.cp_new(), iv_pos: vec_new[u64](), use_pos: 0,
         al_name: vec_new[u32](), al_node: vec_new[u32](),
         depth: 0, generated: 0, err: 0,
         scratch: rt.buf_new(),
@@ -242,6 +247,8 @@ fn gen_free(g: *mut Gen) {
         vec_free[u32](&(*g).done)
         vec_free[u32](&(*g).bd_name)
         vec_free[u32](&(*g).bd_ty)
+        constparam.cp_free(&(*g).consts)
+        vec_free[u64](&(*g).iv_pos)
         vec_free[u32](&(*g).al_name)
         vec_free[u32](&(*g).al_node)
         rt.buf_free(&(*g).scratch)
@@ -1002,6 +1009,7 @@ fn register_as(g: *mut Gen, name: u32, base: u32, aoff: u32, alen: u32, isfn: bo
             f = 1
         }
         vec_push[u32](&(*g).iv_isfn, f)
+        vec_push[u64](&(*g).iv_pos, (*g).use_pos)
         if work {
             vec_push[u32](&(*g).stack, new)
         }
@@ -1268,6 +1276,64 @@ fn satisfied(g: *mut Gen, t: u32, bound: u32) -> bool {
     return true
 }
 
+// ------------------------------------------------------ constant parameters
+
+fn gen_tp_const(g: *mut Gen, name: u32) {
+    unsafe { constparam.cp_declare(&(*g).consts, gen_tp_start(g) - 1, name) }
+}
+
+fn gen_length_code(g: *mut Gen, name: u32) -> u64 { unsafe { return constparam.cp_length_code(&(*g).consts, name) } }
+
+fn gen_value_name(g: *mut Gen, v: u64) -> u32 { return constparam.cp_value_name(gnames(g), v) }
+
+fn gen_use_at(g: *mut Gen, pos: u64) { unsafe { (*g).use_pos = pos } }
+
+// The number the type argument `t` stands for; false for a type.
+fn type_value(g: *mut Gen, t: u32, out: *mut u64) -> bool {
+    let b: *mut ast.Tree = gtree(g)
+    if t == NONE || ast.t_kind(b, t) != ast.T_NAME { return false }
+    return constparam.cp_value_of(gnames(g), ast.t_a(b, t), out)
+}
+
+fn is_const_name(g: *mut Gen, t: u32) -> bool {
+    let b: *mut ast.Tree = gtree(g)
+    unsafe { return ast.t_kind(b, t) == ast.T_NAME && constparam.cp_is_name(&(*g).consts, ast.t_a(b, t)) }
+}
+
+// Is the parameter `name` bound to a number here?
+fn bound_value(g: *mut Gen, name: u32, out: *mut u64) -> bool {
+    return type_value(g, binding_find(g, name), out)
+}
+
+// An array length after the parameters are bound.
+fn bound_length(g: *mut Gen, len: u64) -> u64 {
+    var name: u32 = 0
+    var v: u64 = 0
+    unsafe {
+        if constparam.cp_length_name(&(*g).consts, len, &name) && bound_value(g, name, &v) { return v }
+    }
+    return len
+}
+
+// `N` as a value in a template body: the number, typed like the parameter.
+fn constant_value(g: *mut Gen, v: u64) -> u32 {
+    let b: *mut ast.Tree = gtree(g)
+    var text: [u8; 5] = "usize"
+    let usize_name: u32 = intern.intern_number(gnames(g), (&text[0]) as u64, 5) as u32
+    let number: u32 = ast.expr_new(b, ast.E_INT, 0, 0, 0, v)
+    return ast.expr_new(b, ast.E_AS, number, ast.ty_new(b, ast.T_NAME, usize_name, 0), 0, 0)
+}
+
+fn hide_constant(g: *mut Gen, name: u32) {
+    var v: u64 = 0
+    if !bound_value(g, name, &v) { return }
+    unsafe {
+        for i in 0 as usize..vec_len[u32](&(*g).bd_name) {
+            if vec_at[u32](&(*g).bd_name, i) == name { vec_set[u32](&(*g).bd_name, i, NONE) }
+        }
+    }
+}
+
 // Binds the type parameters [toff, toff+tlen) to the arguments [aoff, aoff+alen).
 fn bind(g: *mut Gen, toff: u32, tlen: u32, aoff: u32, alen: u32) -> bool {
     unsafe {
@@ -1280,6 +1346,10 @@ fn bind(g: *mut Gen, toff: u32, tlen: u32, aoff: u32, alen: u32) -> bool {
         var k: u32 = 0
         while k < tlen {
             let arg: u32 = vec_at[u32](&(*g).iargs, (aoff + k) as usize)
+            var v: u64 = 0
+            if constparam.cp_is_const(&(*g).consts, toff + k) && !type_value(g, arg, &v) && !is_const_name(g, arg) {
+                return false
+            }
             if !satisfied_all(g, arg, toff + k) {
                 (*g).err = (*g).err + 1
                 return false
@@ -1314,10 +1384,11 @@ fn subst_ty(g: *mut Gen, t: u32) -> u32 {
         }
         if a == ast.T_ARR {
             let el: u32 = subst_ty(g, ast.t_a(b, t))
-            if el == ast.t_a(b, t) {
+            let len: u64 = bound_length(g, ast.t_b(b, t))
+            if el == ast.t_a(b, t) && len == ast.t_b(b, t) {
                 return t
             }
-            return ast.ty_new(b, ast.T_ARR, el, ast.t_b(b, t))
+            return ast.ty_new(b, ast.T_ARR, el, len)
         }
         // ROUND TUPLES: `(T, T)` inside a template; the element list is rebuilt
         // WITHOUT GAPS, like the parameter list of a function type below.
@@ -1519,6 +1590,7 @@ fn copy_stmt_inner(g: *mut Gen, s: u32) -> u32 {
     if a == ast.S_LET || a == ast.S_VAR {
         let t: u32 = subst_ty(g, ast.s_b(b, s))
         let init: u32 = copy_expr(g, ast.s_c(b, s))
+        hide_constant(g, ast.s_a(b, s))
         return ast.stmt_new(b, a, ast.s_a(b, s), t, init, 0)
     }
     if a == ast.S_ZUW {
@@ -1687,6 +1759,10 @@ fn copy_expr_inner(g: *mut Gen, e: u32) -> u32 {
         // r718: `id[T]` as a value is the E_ID of the mangled instance (inst_rewrite
         // leaves every other name alone).
         if a == ast.E_ID {
+            var v: u64 = 0
+            if bound_value(g, ast.e_a(b, e), &v) {
+                return constant_value(g, v)
+            }
             return ast.expr_new(b, a, inst_rewrite(g, ast.e_a(b, e)), 0, 0, 0)
         }
         // ROUND IFEXPR
@@ -1776,7 +1852,14 @@ fn copy_expr_inner(g: *mut Gen, e: u32) -> u32 {
         }
         // E_AWDH
         let value: u32 = copy_expr(g, ast.e_a(b, e))
-        let cnt: u32 = copy_expr(g, ast.e_b(b, e))
+        let count: u32 = ast.e_b(b, e)
+        var v: u64 = 0
+        var cnt: u32 = NONE
+        if ast.e_kind(b, count) == ast.E_ID && bound_value(g, ast.e_a(b, count), &v) {
+            cnt = ast.expr_new(b, ast.E_INT, 0, 0, 0, v)
+        } else {
+            cnt = copy_expr(g, count)
+        }
         return ast.expr_new(b, a, value, cnt, 0, 0)
     }
 }
@@ -2171,8 +2254,68 @@ fn gen_run(g: *mut Gen) {
     }
 }
 
+// The parameters of the template of instance `i`; false for none.
+fn template_params(g: *mut Gen, i: usize, toff: *mut u32, tlen: *mut u32) -> bool {
+    unsafe {
+        let base: u32 = vec_at[u32](&(*g).iv_base, i)
+        if vec_at[u32](&(*g).iv_isfn, i) == 1 {
+            let f: u32 = fn_template_find(g, base)
+            if f == NONE { return false }
+            *toff = vec_at[u32](&(*g).fv_toff, f as usize)
+            *tlen = vec_at[u32](&(*g).fv_tlen, f as usize)
+            return true
+        }
+        let s: u32 = struct_template_find(g, base)
+        if s == NONE { return false }
+        *toff = vec_at[u32](&(*g).sv_toff, s as usize)
+        *tlen = vec_at[u32](&(*g).sv_tlen, s as usize)
+        return true
+    }
+}
+
+// A constant parameter takes a constant and a type parameter a type (const_param.rs::check_kind).
+fn check_kind(g: *mut Gen, i: usize, param: u32, arg: u32) {
+    unsafe {
+        var v: u64 = 0
+        let constant: bool = constparam.cp_is_const(&(*g).consts, param)
+        let number: bool = type_value(g, arg, &v)
+        if constant == number || (constant && is_const_name(g, arg)) { return }
+        gmsg_begin(g)
+        var q: [u8; 1] = "'"
+        var of: [u8; 6] = "' of '"
+        gmsg_lit(g, (&q[0]) as u64, 1)
+        gmsg_name(g, vec_at[u32](&(*g).tp_name, param as usize))
+        gmsg_lit(g, (&of[0]) as u64, 6)
+        gmsg_name(g, vec_at[u32](&(*g).iv_base, i))
+        if constant {
+            var c: [u8; 43] = "' is a constant parameter: write a constant"
+            gmsg_lit(g, (&c[0]) as u64, 43)
+        } else {
+            var t: [u8; 35] = "' is a type parameter: write a type"
+            gmsg_lit(g, (&t[0]) as u64, 35)
+        }
+        report.pend_add(&(*g).pend, vec_at[u64](&(*g).iv_pos, i), 1, &(*g).dmsg)
+        (*g).err = (*g).err + 1
+    }
+}
+
+fn check_kinds(g: *mut Gen, from: usize) {
+    unsafe {
+        for i in from..vec_len[u32](&(*g).iv_name) {
+            var toff: u32 = 0
+            var tlen: u32 = 0
+            if vec_at[u32](&(*g).iv_abstract, i) != 0 || !template_params(g, i, &toff, &tlen) { continue }
+            if vec_at[u32](&(*g).iv_alen, i) != tlen { continue }
+            for k in 0..tlen {
+                check_kind(g, i, toff + k, vec_at[u32](&(*g).iargs, (vec_at[u32](&(*g).iv_aoff, i) + k) as usize))
+            }
+        }
+    }
+}
+
 // Expands every instance from number `from` on that is not abstract (all of them for 0).
 fn gen_expand_from(g: *mut Gen, from: usize) {
+    check_kinds(g, from)
     unsafe {
         var i: usize = vec_len[u32](&(*g).iv_name)
         while i > from {
@@ -2295,6 +2438,18 @@ fn ty_mentions(g: *mut Gen, t: u32, name: u32) -> bool {
 }
 
 // unify(template type `t`, concrete type `c`); the bindings go to bn / bt.
+// `[T; N]` against `[i32; 3]` settles `N`.
+fn unify_length(g: *mut Gen, toff: u32, tlen: u32, want: u64, have: u64, bn: *mut Vec[u32], bt: *mut Vec[u32]) -> bool {
+    var name: u32 = 0
+    unsafe {
+        if !constparam.cp_length_name(&(*g).consts, want, &name) || is_tparam(g, name, toff, tlen) < 0 { return want == have }
+    }
+    let b: *mut ast.Tree = gtree(g)
+    let param: u32 = ast.ty_new(b, ast.T_NAME, name, 0)
+    let value: u32 = ast.ty_new(b, ast.T_NAME, gen_value_name(g, have), 0)
+    return unify_ty(g, toff, tlen, param, value, bn, bt)
+}
+
 fn unify_ty(g: *mut Gen, toff: u32, tlen: u32, t: u32, c: u32, bn: *mut Vec[u32], bt: *mut Vec[u32]) -> bool {
     unsafe {
         if t == ast.NOTHING || c == ast.NOTHING {
@@ -2353,7 +2508,7 @@ fn unify_ty(g: *mut Gen, toff: u32, tlen: u32, t: u32, c: u32, bn: *mut Vec[u32]
             return unify_ty(g, toff, tlen, ast.t_a(b, t), ast.t_a(b, c), bn, bt)
         }
         if kt == ast.T_ARR {
-            return ast.t_b(b, t) == ast.t_b(b, c) && unify_ty(g, toff, tlen, ast.t_a(b, t), ast.t_a(b, c), bn, bt)
+            return unify_length(g, toff, tlen, ast.t_b(b, t), ast.t_b(b, c), bn, bt) && unify_ty(g, toff, tlen, ast.t_a(b, t), ast.t_a(b, c), bn, bt)
         }
         // T_FN / T_TUP
         let pt: u64 = ast.t_b(b, t)
@@ -2771,6 +2926,89 @@ fn gen_infer_coll_new(g: *mut Gen, node: u32, oty: u32) -> u32 {
     return oty
 }
 
+// The literal of a generic struct: the expected instance, else the parameters from the field
+// values, strong types first (struct_infer.rs). `atys` as in `gen_infer_call`.
+fn gen_infer_slit(g: *mut Gen, node: u32, atys: *mut Vec[u32]) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = gtree(g)
+        let name: u32 = ast.e_a(b, node)
+        let ti: u32 = struct_template_find(g, name)
+        if ti == NONE { return 0 }
+        let want: u32 = vec_at[u32](atys, ast.e_c(b, node) as usize)
+        if want != ast.NOTHING && ast.t_kind(b, want) == ast.T_NAME {
+            let ii: u32 = inst_find(g, ast.t_a(b, want))
+            if ii != NONE && vec_at[u32](&(*g).iv_base, ii as usize) == name {
+                ast.e_a_set(b, node, ast.t_a(b, want))
+                return 1
+            }
+        }
+        var args: Vec[u32] = vec_new[u32]()
+        var res: u32 = 2
+        if solve_literal(g, node, ti, atys, &args) {
+            gen_use_at(g, ast.expr_pos(b, node))
+            ast.e_a_set(b, node, register(g, name, &args, false, false))
+            res = 1
+        }
+        vec_free[u32](&args)
+        return res
+    }
+}
+
+fn solve_literal(g: *mut Gen, node: u32, ti: u32, atys: *mut Vec[u32], args: *mut Vec[u32]) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = gtree(g)
+        let toff: u32 = vec_at[u32](&(*g).sv_toff, ti as usize)
+        let tlen: u32 = vec_at[u32](&(*g).sv_tlen, ti as usize)
+        let cnt: usize = ast.e_c(b, node) as usize
+        var bn: Vec[u32] = vec_new[u32]()
+        var bt: Vec[u32] = vec_new[u32]()
+        for i in 0 as usize..vec_len[u32](atys) {
+            let have: u32 = vec_at[u32](atys, i)
+            if i == cnt || have == ast.NOTHING { continue }
+            var q: usize = i
+            if i > cnt { q = i - cnt - 1 }
+            let ft: u32 = template_field(g, ti, ast.child_at(b, ast.e_b(b, node) + q as u32 * 2))
+            if ft != NONE { unify_ty(g, toff, tlen, ft, have, &bn, &bt) }
+        }
+        for k in 0..tlen {
+            let param: u32 = vec_at[u32](&(*g).tp_name, (toff + k) as usize)
+            for i in 0 as usize..vec_len[u32](&bn) {
+                if vec_at[u32](&bn, i) == param { vec_push[u32](args, vec_at[u32](&bt, i)) }
+            }
+        }
+        vec_free[u32](&bn)
+        vec_free[u32](&bt)
+        return vec_len[u32](args) as u32 == tlen
+    }
+}
+
+// The written type of the field `name` of the struct template `ti`.
+fn template_field(g: *mut Gen, ti: u32, name: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = gtree(g)
+        let off: u32 = vec_at[u32](&(*g).sv_foff, ti as usize)
+        for k in 0..vec_at[u32](&(*g).sv_flen, ti as usize) {
+            if ast.field_name(b, off + k) == name { return ast.field_ty(b, off + k) }
+        }
+        return NONE
+    }
+}
+
+fn report_open_literal(g: *mut Gen, node: u32) {
+    let name: u32 = ast.e_a(gtree(g), node)
+    gmsg_begin(g)
+    var head: [u8; 16] = "generic struct '"
+    var middle: [u8; 30] = "' needs type arguments, e.g. '"
+    var tail: [u8; 6] = "[i32]'"
+    gmsg_lit(g, (&head[0]) as u64, 16)
+    gmsg_name(g, name)
+    gmsg_lit(g, (&middle[0]) as u64, 30)
+    gmsg_name(g, name)
+    gmsg_lit(g, (&tail[0]) as u64, 6)
+    gmsg_end(g, node)
+    unsafe { (*g).err = (*g).err + 1 }
+}
+
 fn gen_infer_value(gp: u64, node: u32, exp: u32, extra: u64) -> u32 {
     unsafe {
         let g: *mut Gen = gp as *mut Gen
@@ -2783,6 +3021,13 @@ fn gen_infer_value(gp: u64, node: u32, exp: u32, extra: u64) -> u32 {
         }
         if exp == lamtypes.CALL_MODE {
             return gen_infer_call(g, node, extra as *mut Vec[u32])
+        }
+        if exp == lamtypes.SLIT_MODE {
+            return gen_infer_slit(g, node, extra as *mut Vec[u32])
+        }
+        if exp == lamtypes.SLIT_FAIL_MODE {
+            report_open_literal(g, node)
+            return 0
         }
         if exp == lamtypes.NAME_MODE {
             if fn_template_find(g, node) != NONE { return 1 }

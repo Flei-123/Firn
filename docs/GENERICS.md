@@ -41,6 +41,8 @@ Associated types, how it works: `type Item` in an interface declares the name, `
 
 Methods with their own type parameters (`fn map[U](*self, f: fn(T) -> U) -> Vec[U]`, firnc0): `docs/CLOSURES.md` "Generic methods".
 
+Constant parameters (`const N: usize`), how it works: a constant argument travels with the type arguments as the name made of its digits (`Ring__i32__4`); inside a template an array length `N` is a reserved code (`1 << 62` + index) that monomorphization replaces. `const_param.rs` / `lib/firnc1/constparam.fi`; inference from `[T; N]` sits in the two unifiers, the constant prescan of `arraylen` skips parameters. A literal borrowed for a call (`f(&[1, 2])`) is typed in `temp_ref.rs` / `sema.fi argument`.
+
 Generic methods in interfaces: static calls only (`dyn I` reports an error, the slot in the method table stays empty). The contract is compared on the written types (`iface_generic.rs` / `lib/firnc1/ifacegen.fi`): own parameters by position, `Self` as the implementing type. A default body with own parameters becomes a generic method of each implementing type.
 
 `impl Iface for Box[T]` (also `Vec[T] where T: Show`): one block for every instance that meets the bounds. The methods are templates of `Box` like those of `impl Box[T]` and are always type checked (the method table refers to them); `type Item = T` and default methods are bound per instance. firnc0: `impl_generic.rs` + `iface_instances.rs`; firnc1: `parser.fi impl_generic_decl`, `genimpl.fi`, `mono.fi blocks_apply`. One block per interface and generic type.

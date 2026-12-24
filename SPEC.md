@@ -650,9 +650,9 @@ that name). A constructor needs the instance from context: `Opt[i32]::Some(5)`
 names it, `Opt::Some(5)` / `Opt::None` take it from the expected type (declared
 `let`, argument, `return`); without either the compiler reports "cannot infer
 the type arguments". In `match` the base name works: `Opt::Some(x)` against a
-subject of type `Opt[i32]`. Exhaustiveness is checked per instance. Limits:
-`match` inside a generic function body stays refused (T4), methods on generic
-enums and recursive generic enums are not supported yet.
+subject of type `Opt[i32]`. Exhaustiveness is checked per instance. A generic
+enum has methods (`impl Opt[T] { .. }`) and `match` works inside generic bodies.
+Limit: recursive generic enums are not supported yet.
 `Option[T]` stays a struct `{ has: bool, val: T }` (`lib/std/option.fi`); that
 layout is part of the stable API. Generic enums are additive; an enum-based
 replacement would need a new name.
@@ -822,6 +822,28 @@ A length is an integer expression over literals, `const` names (of this file or
 parentheses and `as`. It is computed while parsing, so function calls,
 `size_of` and `static`s are not allowed. firnc1 cannot use a `comptime` result
 either. Proof: `tests/7401_const_array_length.fi`.
+
+#### Constant parameters
+
+```firn
+struct Ring[T, const N: usize] { data: [T; N], at: usize }
+impl Ring[T, N] { fn size(*self) -> usize { return N } }
+fn total[const N: usize](a: &[i32; N]) -> i32 { .. }
+
+var r = Ring[i32, 4] { data: [0; 4], at: 0 }
+let s = total(&[1, 2, 3])          // N = 3, taken from the argument
+```
+
+`const N: usize` in a parameter list of a struct or function; `usize` is the only
+type. The argument is a constant expression (number, `const` name, `module.NAME`,
+operators); it is inferred from array arguments. Inside the template `N` is a
+`usize` value and may be an array length or a repeat count; it hides a constant of
+the same name. An `impl` header repeats only the names. A type where a constant is
+expected (and the reverse) is an error. Each value is its own instance. Proof:
+`tests/7630_constant_parameters.fi`, `tests/neg/7631`-`7633`.
+
+An array or struct literal can be borrowed for one call: `f(&[1, 2, 3])`,
+`f(&Point { x: 1 })`. Only a call argument may do this.
 
 #### `[T; _]` -- the length comes out of the literal (round 79)
 
@@ -2154,11 +2176,9 @@ T2. **An enumeration may not lie by value inside a `struct`.**
     the struct layout is fixed before the enumerations are laid out.
     An enumeration inside an enumeration is allowed, on the other hand (nested
     patterns).
-T3. **Generic enumerations are monomorphized** (section 6.3): no methods on
-    them, no inference of the type arguments from payload values alone.
-T4. **No `match` inside the body of a generic template.** The arm bodies lie
-    outside the AST and would not be substituted per instantiation; the compiler
-    reports that as an error instead of quietly producing wrong code.
+T3. **Generic enumerations are monomorphized** (section 6.3).
+T4. (lifted) `match` inside the body of a generic template is instantiated like
+    any other statement.
 T5. **No alternative patterns** (`A | B`) and no guards (`if`) in a pattern.
 T6. **Enumerations and generic templates are file-local.** `modul.E::V` is not
     resolved; an enumeration is used in the file in which it stands (several

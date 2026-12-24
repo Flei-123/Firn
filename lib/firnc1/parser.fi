@@ -1458,6 +1458,32 @@ fn maybe_qualified(p: *mut Parser, nr: u32, value: bool) -> u32 {
 
 // Type parameter list of a template. The parameters go into the registry;
 // all that is returned here is whether it worked.
+// `const N: usize` in a parameter list.
+fn const_param(p: *mut Parser, off: u32) -> bool {
+    unsafe {
+        next_bump(p)
+        if !actual(p, A_IDENT) {
+            complain(p)
+            return false
+        }
+        let name: u32 = tok_nr(p, 0)
+        next_bump(p)
+        if !expect(p, A_COLON) || !actual(p, A_IDENT) || mono.gen_tp_duplicate(gn(p), off, name) {
+            complain(p)
+            return false
+        }
+        var usize_text: [u8; 5] = "usize"
+        if !intern.intern_equal(lexer.lex_names(lx(p)), tok_nr(p, 0), (&usize_text[0]) as u64, 5) {
+            var message: [u8; 41] = "a constant parameter has the type 'usize'"
+            complain_text(p, at_pos(p, 0), 1, (&message[0]) as u64, 41)
+        }
+        next_bump(p)
+        mono.gen_tp_add(gn(p), name)
+        mono.gen_tp_const(gn(p), name)
+        return true
+    }
+}
+
 fn ty_param_list(p: *mut Parser) -> bool {
     unsafe {
         if !expect(p, A_LBRACKET) {
@@ -1470,6 +1496,15 @@ fn ty_param_list(p: *mut Parser) -> bool {
                 break
             }
             let before: usize = (*p).pos
+            if actual(p, A_KWCONST) {
+                if !const_param(p, off) {
+                    return false
+                }
+                if !eat(p, A_COMMA) {
+                    break
+                }
+                continue
+            }
             if !actual(p, A_IDENT) {
                 complain(p)
                 return false
@@ -1523,8 +1558,53 @@ fn ty_param_list(p: *mut Parser) -> bool {
 }
 
 // Type arguments at a use site: `[i32, *mut u8]`.
+// Is the next type argument a number or the name of a constant?
+fn at_constant(p: *mut Parser) -> bool {
+    unsafe {
+        if actual(p, A_INT) {
+            return true
+        }
+        if !actual(p, A_IDENT) || (*p).len_files == 0 {
+            return false
+        }
+        let files: *mut arraylen.Files = (*p).len_files as *mut arraylen.Files
+        if near(p, 1) == A_DOT && near(p, 2) == A_IDENT {
+            return arraylen.names_constant(files, (*p).alias, tok_nr(p, 0), tok_nr(p, 2))
+        }
+        return arraylen.names_constant(files, (*p).alias, arraylen.NO_ALIAS, tok_nr(p, 0))
+    }
+}
+
+// One argument of `Name[..]`: a constant expression or a type.
+fn generic_arg(p: *mut Parser) -> u32 {
+    unsafe {
+        if !at_constant(p) {
+            return ty(p)
+        }
+        var v: u64 = 0
+        if !const_length(p, &v) {
+            complain(p)
+            return ast.NOTHING
+        }
+        return ast.ty_new(par_tree(p), ast.T_NAME, mono.gen_value_name(gn(p), v), 0)
+    }
+}
+
+// The instance that follows is reported at the name in front of the `[`.
+fn note_use(p: *mut Parser) {
+    unsafe {
+        if (*p).pos == 0 {
+            return
+        }
+        (*p).pos = (*p).pos - 1
+        mono.gen_use_at(gn(p), at_pos(p, 0))
+        (*p).pos = (*p).pos + 1
+    }
+}
+
 fn ty_args(p: *mut Parser, out: *mut Vec[u32]) -> bool {
     unsafe {
+        note_use(p)
         if !expect(p, A_LBRACKET) {
             return false
         }
@@ -1533,7 +1613,7 @@ fn ty_args(p: *mut Parser, out: *mut Vec[u32]) -> bool {
                 break
             }
             let before: usize = (*p).pos
-            let t: u32 = ty(p)
+            let t: u32 = generic_arg(p)
             if t == ast.NOTHING {
                 return false
             }
@@ -2036,6 +2116,23 @@ fn ty(p: *mut Parser) -> u32 {
     return r
 }
 
+// `[T; N]` in a template with the parameter `N` (which hides a constant of that name).
+fn param_length(p: *mut Parser, len: *mut u64) -> bool {
+    unsafe {
+        if !has_gen(p) || !mono.gen_in_template(gn(p)) || !actual(p, A_IDENT) || near(p, 1) != A_RBRACKET {
+            return false
+        }
+        for i in (*p).tpoff..mono.gen_tp_start(gn(p)) {
+            if mono.gen_tp_name(gn(p), i) == tok_nr(p, 0) {
+                *len = mono.gen_length_code(gn(p), tok_nr(p, 0))
+                next_bump(p)
+                return true
+            }
+        }
+        return false
+    }
+}
+
 fn ty_inner(p: *mut Parser) -> u32 {
     unsafe {
         // ROUND TUPLES (parser.rs::parse_type_inner): `(T1, T2, ..)`, at least
@@ -2176,7 +2273,7 @@ fn ty_inner(p: *mut Parser) -> u32 {
                     return ast.NOTHING
                 }
                 next_bump(p)
-            } else if !const_length(p, &len) {
+            } else if !param_length(p, &len) && !const_length(p, &len) {
                 complain(p)
                 return ast.NOTHING
             }
