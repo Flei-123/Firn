@@ -13,6 +13,8 @@
 //   error IoError { NotFound, Permission, Closed }   // codes 1, 2, 3
 //   IoError      -> struct { __err: u32 }              (only the code)
 //   IoError!i32  -> struct { __err: u32, __val: i32 }  (0 = success)
+// A set whose variants carry data IS an enum too (pattern.fi), with the code
+// as tag; its union lays the payload over `__val`.
 //
 // Error unions are therefore ORDINARY structs in the type context;
 // aggregate return and code gen carry them unchanged. The side tables
@@ -35,6 +37,7 @@ import vec
 import intern
 import ast
 import types
+import pattern
 import regerr
 
 export { Error, error_regerr, error_new, error_free, error_error,
@@ -50,7 +53,11 @@ export { Error, error_regerr, error_new, error_free, error_error,
     error_union_of_ty, error_set_of_ty,
     error_u_set, error_u_valty, error_u_voff, error_u_sidx,
     error_union_ty, error_set_ty, error_union_build, error_code_of,
-    error_ctor_code, error_name_split,
+    error_ctor_code, error_name_split, error_variant_code,
+    error_set_data_on, error_set_data, error_set_sidx, error_set_voff, error_set_vlen,
+    error_variant_name, error_pat, error_pat_of,
+    error_u_esize, error_u_count, error_union_at_struct, error_set_at_struct,
+    error_wrap_set, error_wrap_tag, error_wrap_off,
     ERROR_OUT_VALUE, ERROR_OUT_ERROR }
 
 const NONE: u32 = 4294967295
@@ -66,6 +73,8 @@ struct Error {
     s_pos: Vec[u64],
     s_voff: Vec[u32], s_vlen: Vec[u32],
     v_name: Vec[u32], // variants of all sets, one after another
+    s_data: Vec[u32], // 1 = some variant carries data: the set is an enum too
+    pat: u64, // the pattern registry (*mut pattern.Pat), where such enums stand
 
     // pending `E!T` type entries (between parser and type resolution)
     p_set: Vec[u32], // set name (number in the interner)
@@ -76,6 +85,7 @@ struct Error {
     u_sidx: Vec[u32], // struct index in types.Types
     u_valty: Vec[u32], // resolved success type
     u_voff: Vec[u64], // offset of __val
+    u_esize: Vec[u64], // size of the error value at the start of the union
 
     // per expression (the lists grow on demand, 0 = nothing recorded)
     x_try: Vec[u32], // union + 1
@@ -83,6 +93,8 @@ struct Error {
     x_cokind: Vec[u32], // ERROR_OUT_* or 0
     x_couni: Vec[u32], // union
     x_busy: Vec[u32], // 1 = the coercion is running (BUSY in stage 0)
+    x_wtag: Vec[u32], // `try` across two sets: tag of the wrapping variant, else 0
+    x_woff: Vec[u64], // ... and the offset of its payload
 
     // `catch |e| ...`: name of the binding per catch expression (sparse)
     cb_out: Vec[u32],
@@ -99,6 +111,8 @@ fn error_new() -> Error {
         s_name: vec_new[u32](), s_sidx: vec_new[u32](), s_pos: vec_new[u64](),
         s_voff: vec_new[u32](), s_vlen: vec_new[u32](),
         v_name: vec_new[u32](),
+        s_data: vec_new[u32](), pat: 0, u_esize: vec_new[u64](),
+        x_wtag: vec_new[u32](), x_woff: vec_new[u64](),
         p_set: vec_new[u32](), p_te: vec_new[u32](),
         u_set: vec_new[u32](), u_sidx: vec_new[u32](),
         u_valty: vec_new[u32](), u_voff: vec_new[u64](),
@@ -120,6 +134,10 @@ fn error_free(f: *mut Error) {
         vec_free[u32](&(*f).s_voff)
         vec_free[u32](&(*f).s_vlen)
         vec_free[u32](&(*f).v_name)
+        vec_free[u32](&(*f).s_data)
+        vec_free[u64](&(*f).u_esize)
+        vec_free[u32](&(*f).x_wtag)
+        vec_free[u64](&(*f).x_woff)
         vec_free[u32](&(*f).p_set)
         vec_free[u32](&(*f).p_te)
         vec_free[u32](&(*f).u_set)
@@ -179,9 +197,26 @@ fn error_set_add(f: *mut Error, name: u32, pos: u64) -> u32 {
         vec_push[u64](&(*f).s_pos, pos)
         vec_push[u32](&(*f).s_voff, vec_len[u32](&(*f).v_name) as u32)
         vec_push[u32](&(*f).s_vlen, 0)
+        vec_push[u32](&(*f).s_data, 0)
         return i
     }
 }
+
+fn error_set_data_on(f: *mut Error, si: u32) {
+    unsafe { vec_set[u32](&(*f).s_data, si as usize, 1) }
+}
+
+fn error_set_data(f: *mut Error, si: u32) -> bool {
+    unsafe { return vec_at[u32](&(*f).s_data, si as usize) != 0 }
+}
+
+fn error_set_sidx(f: *mut Error, si: u32) -> u32 { unsafe { return vec_at[u32](&(*f).s_sidx, si as usize) } }
+fn error_set_voff(f: *mut Error, si: u32) -> u32 { unsafe { return vec_at[u32](&(*f).s_voff, si as usize) } }
+fn error_set_vlen(f: *mut Error, si: u32) -> u32 { unsafe { return vec_at[u32](&(*f).s_vlen, si as usize) } }
+fn error_variant_name(f: *mut Error, vi: u32) -> u32 { unsafe { return vec_at[u32](&(*f).v_name, vi as usize) } }
+
+fn error_pat(f: *mut Error, m: u64) { unsafe { (*f).pat = m } }
+fn error_pat_of(f: *mut Error) -> u64 { unsafe { return (*f).pat } }
 
 // A new variant. false if it already exists in this set.
 fn error_variant_add(f: *mut Error, si: u32, name: u32) -> bool {
@@ -319,7 +354,8 @@ fn error_set_of_ty(f: *mut Error, t: *mut types.Types, ty: u32) -> u32 {
 // Creates the union `sm!val_ty` as a struct in the type context -- or finds
 // it again. It is called `<set>!<name of the success type>`, exactly the
 // form from `TypeCtx::name_of`; since `!` never occurs in a source text
-// identifier, it collides with nothing (`get_or_create_union` in errors.rs).
+// identifier, it collides with nothing (`union_type` in errors/declare.rs).
+// NONE: the set carries data and has no layout yet.
 fn error_union_build(f: *mut Error, t: *mut types.Types,
     it: *mut intern.Interner, sm: u32, val_ty: u32) -> u32 {
     unsafe {
@@ -335,37 +371,77 @@ fn error_union_build(f: *mut Error, t: *mut types.Types,
         if present >= 0 {
             return types.new_ty(t, types.K_STRUCT, present as u32, 0)
         }
+        var esize: u64 = 4
+        var ealign: u64 = 4
+        var enum_sidx: u32 = NONE
+        if error_set_data(f, sm) {
+            let m: *mut pattern.Pat = (*f).pat as *mut pattern.Pat
+            let ei: u32 = pattern.pat_enum_find(m, sn)
+            if ei == NONE || pattern.pat_e_size(m, ei) == 0 {
+                return NONE
+            }
+            esize = pattern.pat_e_size(m, ei)
+            ealign = pattern.pat_e_align(m, ei)
+            enum_sidx = pattern.pat_e_sidx(m, ei)
+        }
         let idx: u32 = types.types_struct_append(t, nr)
-        // The layout is that of any ordinary struct: __err @ 0 (u32), __val
-        // behind it with natural alignment; the alignment of the whole thing is
-        // at least 4 (that of the code).
-        var va: u64 = types.alignment_of(t, val_ty)
-        if va < 1 { va = 1 }
-        let voff: u64 = types.round_up(4, va)
-        var align: u64 = va
-        if align < 4 { align = 4 }
-        let size: u64 = types.round_up(voff + types.size_of(t, val_ty), align)
-        var names: Vec[u32] = vec_new[u32]()
-        var types_v: Vec[u32] = vec_new[u32]()
-        var ver: Vec[u64] = vec_new[u64]()
-        var en: [u8; 5] = "__err"
-        var vn: [u8; 5] = "__val"
-        vec_push[u32](&names, intern.intern_number(it, (&en[0]) as u64, 5) as u32)
-        vec_push[u32](&types_v, types.new_ty(t, types.K_U32, 0, 0))
-        vec_push[u64](&ver, 0)
-        vec_push[u32](&names, intern.intern_number(it, (&vn[0]) as u64, 5) as u32)
-        vec_push[u32](&types_v, val_ty)
-        vec_push[u64](&ver, voff)
-        types.types_struct_define(t, idx, size, align, &names, &types_v, &ver)
-        vec_free[u32](&names)
-        vec_free[u32](&types_v)
-        vec_free[u64](&ver)
+        union_layout(f, t, it, idx, val_ty, esize, ealign, enum_sidx)
         vec_push[u32](&(*f).u_set, sm)
         vec_push[u32](&(*f).u_sidx, idx)
         vec_push[u32](&(*f).u_valty, val_ty)
-        vec_push[u64](&(*f).u_voff, voff)
+        vec_push[u64](&(*f).u_esize, esize)
         return types.new_ty(t, types.K_STRUCT, idx, 0)
     }
+}
+
+// __err @ 0 (u32), __val behind it with natural alignment; over them the
+// payload fields of a set with data (only the one the code names is alive).
+fn union_layout(f: *mut Error, t: *mut types.Types, it: *mut intern.Interner,
+    idx: u32, val_ty: u32, esize: u64, ealign: u64, enum_sidx: u32) {
+    let void_val: bool = types.ty_kind(t, val_ty) == types.K_VOID
+    var va: u64 = 1
+    var vsize: u64 = 0
+    if !void_val {
+        va = types.alignment_of(t, val_ty)
+        if va < 1 { va = 1 }
+        vsize = types.size_of(t, val_ty)
+    }
+    let voff: u64 = types.round_up(4, va)
+    var align: u64 = va
+    if align < 4 { align = 4 }
+    if ealign > align { align = ealign }
+    var end: u64 = voff + vsize
+    if void_val { end = 4 }
+    if esize > end { end = esize }
+    var names: Vec[u32] = vec_new[u32]()
+    var types_v: Vec[u32] = vec_new[u32]()
+    var ver: Vec[u64] = vec_new[u64]()
+    var en: [u8; 5] = "__err"
+    var vn: [u8; 5] = "__val"
+    vec_push[u32](&names, intern.intern_number(it, (&en[0]) as u64, 5) as u32)
+    vec_push[u32](&types_v, types.new_ty(t, types.K_U32, 0, 0))
+    vec_push[u64](&ver, 0)
+    if !void_val {
+        vec_push[u32](&names, intern.intern_number(it, (&vn[0]) as u64, 5) as u32)
+        vec_push[u32](&types_v, val_ty)
+        vec_push[u64](&ver, voff)
+    }
+    if enum_sidx != NONE {
+        // field 0 of the enum is its tag, which is `__err` here
+        var k: u32 = 1
+        while k < types.st_flen(t, enum_sidx as usize) {
+            let at: u32 = types.st_foff(t, enum_sidx as usize) + k
+            vec_push[u32](&names, types.sf_name(t, at))
+            vec_push[u32](&types_v, types.sf_ty(t, at))
+            vec_push[u64](&ver, types.sf_offset(t, at))
+            k = k + 1
+        }
+    }
+    types.types_struct_define(t, idx, types.round_up(end, align), align, &names, &types_v, &ver)
+    vec_free[u32](&names)
+    vec_free[u32](&types_v)
+    vec_free[u64](&ver)
+    unsafe { vec_push[u64](&(*f).u_voff, voff) }
 }
 
 // HOOK in `types.resolve`: resolves a placeholder type `E!T`
@@ -387,18 +463,19 @@ fn error_ty(feh: u64, t: *mut types.Types, b: *mut ast.Tree,
         if types.ty_kind(t, val_ty) == types.K_ERROR {
             return val_ty
         }
-        if types.ty_kind(t, val_ty) == types.K_VOID {
-            fail(f, 102, tpos, 0)
-            return types.new_ty(t, types.K_ERROR, 0, 0)
-        }
-        if (*f).in_structs && contains_struct(t, val_ty) {
+        if (*f).in_structs && (contains_struct(t, val_ty) || error_set_data(f, sm)) {
             // While the struct phase runs, the struct layouts are not yet
             // fixed -- a clear error instead of a silent wrong layout
             // (SPEC 14.1.error_unions F10).
             fail(f, 103, tpos, val_ty as u64)
             return types.new_ty(t, types.K_ERROR, 0, 0)
         }
-        return error_union_build(f, t, it, sm, val_ty)
+        let ut: u32 = error_union_build(f, t, it, sm, val_ty)
+        if ut == NONE {
+            fail(f, 103, tpos, val_ty as u64)
+            return types.new_ty(t, types.K_ERROR, 0, 0)
+        }
+        return ut
     }
 }
 
@@ -415,6 +492,15 @@ fn error_register(feh: u64, t: *mut types.Types, it: *mut intern.Interner) {
         var i: usize = 0
         while i < vec_len[u32](&(*f).s_name) {
             let name: u32 = vec_at[u32](&(*f).s_name, i)
+            if error_set_data(f, i as u32) {
+                // declared as an enum already (pattern.pat_register)
+                let known: i32 = types.struct_index(t, name)
+                if known >= 0 {
+                    vec_set[u32](&(*f).s_sidx, i, known as u32)
+                }
+                i = i + 1
+                continue
+            }
             if types.struct_index(t, name) >= 0 {
                 fail(f, 104, vec_at[u64](&(*f).s_pos, i), name as u64)
             }
@@ -489,7 +575,8 @@ fn error_name_split(feh: u64, it: *mut intern.Interner, name: u32,
     }
 }
 
-// Code of `Set::Variant` (from 1); -1 if it is not an error value.
+// Code of `Set::Variant` of a set WITHOUT data (from 1); -1 otherwise -- a
+// variant of a set with data is built like every enum constructor.
 fn error_ctor_code(feh: u64, it: *mut intern.Interner, name: u32) -> i64 {
     unsafe {
         let f: *mut Error = feh as *mut Error
@@ -500,7 +587,7 @@ fn error_ctor_code(feh: u64, it: *mut intern.Interner, name: u32) -> i64 {
             return -1
         }
         let sm: u32 = error_set_find(f, en)
-        if sm == NONE {
+        if sm == NONE || error_set_data(f, sm) {
             return -1
         }
         let c: u32 = variants_code(f, sm, vn)
@@ -509,6 +596,11 @@ fn error_ctor_code(feh: u64, it: *mut intern.Interner, name: u32) -> i64 {
         }
         return c as i64
     }
+}
+
+// Code of the variant `vn` of set `sm`, 0 if it has none of that name.
+fn error_variant_code(f: *mut Error, sm: u32, vn: u32) -> u32 {
+    return variants_code(f, sm, vn)
 }
 
 // --------------------------------------------------- per expression
@@ -522,6 +614,8 @@ fn slot(f: *mut Error, e: u32) {
             vec_push[u32](&(*f).x_cokind, 0)
             vec_push[u32](&(*f).x_couni, 0)
             vec_push[u32](&(*f).x_busy, 0)
+            vec_push[u32](&(*f).x_wtag, 0)
+            vec_push[u64](&(*f).x_woff, 0)
         }
     }
 }
@@ -544,6 +638,24 @@ fn error_try(f: *mut Error, e: u32) -> u32 {
         return v - 1
     }
 }
+
+fn error_wrap_set(f: *mut Error, e: u32, tag: u32, off: u64) {
+    slot(f, e)
+    unsafe {
+        vec_set[u32](&(*f).x_wtag, e as usize, tag)
+        vec_set[u64](&(*f).x_woff, e as usize, off)
+    }
+}
+
+// Tag of the variant a `try` wraps its error in, 0 for none.
+fn error_wrap_tag(f: *mut Error, e: u32) -> u32 {
+    unsafe {
+        if e as usize >= vec_len[u32](&(*f).x_wtag) { return 0 }
+        return vec_at[u32](&(*f).x_wtag, e as usize)
+    }
+}
+
+fn error_wrap_off(f: *mut Error, e: u32) -> u64 { unsafe { return vec_at[u64](&(*f).x_woff, e as usize) } }
 
 fn error_catch_set(f: *mut Error, e: u32, u: u32) {
     slot(f, e)
@@ -630,6 +742,8 @@ fn error_u_set(f: *mut Error, u: u32) -> u32 { unsafe { return vec_at[u32](&(*f)
 fn error_u_sidx(f: *mut Error, u: u32) -> u32 { unsafe { return vec_at[u32](&(*f).u_sidx, u as usize) } }
 fn error_u_valty(f: *mut Error, u: u32) -> u32 { unsafe { return vec_at[u32](&(*f).u_valty, u as usize) } }
 fn error_u_voff(f: *mut Error, u: u32) -> u64 { unsafe { return vec_at[u64](&(*f).u_voff, u as usize) } }
+fn error_u_esize(f: *mut Error, u: u32) -> u64 { unsafe { return vec_at[u64](&(*f).u_esize, u as usize) } }
+fn error_u_count(f: *mut Error) -> usize { unsafe { return vec_len[u32](&(*f).u_sidx) } }
 
 // Resolved type of a union or a set (a fresh entry in the type
 // table -- comparison is structural, `ty_equal`).

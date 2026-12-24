@@ -1,6 +1,7 @@
 import rt
 import vec
 import derive_decl
+import errentry
 import callbackarg
 import method_modules
 import inscan
@@ -43,6 +44,7 @@ struct Scan {
     declares_to_str_method: bool,
     imported: u32,
     calls: Vec[usize],
+    main_at: usize, // the name of a `fn main`, 0 if there is none
 }
 
 fn pl_disable() {
@@ -268,6 +270,9 @@ fn scan_range(src: u64, from: usize, n: usize, sc: *mut Scan) {
                     unsafe { vec_push[usize](&(*sc).calls, s) }
                 }
                 note_word(sc, w, prev_dot, prev_fn, next_non_space(src, n, i))
+                if prev_fn && derive_decl.dv_eq_lit(src, s, i, "main") {
+                    unsafe { (*sc).main_at = s }
+                }
                 prev_fn = derive_decl.dv_eq_lit(src, s, i, "fn")
             }
             prev_dot = false
@@ -279,7 +284,7 @@ fn scan_range(src: u64, from: usize, n: usize, sc: *mut Scan) {
 }
 
 fn scan_new() -> Scan {
-    return Scan { cnt: [0 as u32; 28], recv_s: vec_new[usize](), recv_e: vec_new[usize](), imp_s: vec_new[usize](), imp_e: vec_new[usize](), declares_to_str_method: false, imported: 0, calls: vec_new[usize]() }
+    return Scan { cnt: [0 as u32; 28], recv_s: vec_new[usize](), recv_e: vec_new[usize](), imp_s: vec_new[usize](), imp_e: vec_new[usize](), declares_to_str_method: false, imported: 0, calls: vec_new[usize](), main_at: 0 }
 }
 
 fn contains(src: u64, n: usize, first: u8, lit: str) -> bool {
@@ -416,22 +421,47 @@ fn pl_run(src: u64, n: usize, out: *mut rt.Buf) -> bool {
     var sc: Scan = scan_new()
     defer scan_free(&sc)
     scan_source(src, n, &sc)
-    let format_ok: bool = format_usable(&sc)
-    let want_parse: bool = only_dotted(&sc, W_PARSE) && (sc.imported & IM_PARSE) == 0
-    let want_format: bool = format_ok && (sc.imported & IM_FORMAT) == 0
-    let want_chars: bool = only_dotted(&sc, W_CHARS) && (sc.imported & IM_CHARS) == 0
-    let rewrite_calls: bool = format_ok && vec_len[usize](&sc.calls) > 0
-    let want_println: bool = only_called(&sc, W_PRINTLN)
-    let want_print: bool = only_called(&sc, W_PRINT)
-    let want_readln: bool = only_called(&sc, W_READLN)
-    let want_wrappers: bool = want_println || want_print || want_readln || rewrite_calls
+    // HOOK error unions: `fn main() -> E!()` (errentry.fi)
+    if sc.main_at != 0 && contains(src, n, 33 as u8, "!") {
+        let entry: errentry.Entry = errentry.errentry_find(src, n, sc.main_at)
+        if entry.found {
+            return expand_error_main(entry, src, n, out)
+        }
+    }
+    return expand(&sc, src, n, false, out)
+}
+
+// The source with the renamed `main`, expanded like any other, and the plain
+// `main` behind it.
+fn expand_error_main(entry: errentry.Entry, src: u64, n: usize, out: *mut rt.Buf) -> bool {
+    var renamed: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&renamed)
+    errentry.errentry_rename(entry, src, n, &renamed)
+    var sc: Scan = scan_new()
+    defer scan_free(&sc)
+    scan_source(rt.buf_ptr(&renamed), rt.buf_len(&renamed), &sc)
+    let done: bool = expand(&sc, rt.buf_ptr(&renamed), rt.buf_len(&renamed), true, out)
+    errentry.errentry_wrapper(entry, src, n, out)
+    return done
+}
+
+fn expand(sc: *mut Scan, src: u64, n: usize, needs_io: bool, out: *mut rt.Buf) -> bool {
+    let format_ok: bool = format_usable(sc)
+    let want_parse: bool = only_dotted(sc, W_PARSE) && ((*sc).imported & IM_PARSE) == 0
+    let want_format: bool = format_ok && ((*sc).imported & IM_FORMAT) == 0
+    let want_chars: bool = only_dotted(sc, W_CHARS) && ((*sc).imported & IM_CHARS) == 0
+    let rewrite_calls: bool = format_ok && vec_len[usize](&(*sc).calls) > 0
+    let want_println: bool = only_called(sc, W_PRINTLN)
+    let want_print: bool = only_called(sc, W_PRINT)
+    let want_readln: bool = only_called(sc, W_READLN)
+    let want_wrappers: bool = want_println || want_print || want_readln || rewrite_calls || needs_io
     if !(want_parse || want_format || want_chars || want_wrappers) { return false }
     if want_parse { put(out, "import std.parse; ") }
     if want_format { put(out, "import std.format; ") }
     if want_chars { put(out, "import std.chars; ") }
     if want_wrappers { put(out, "import std.io as __std_io; ") }
     if rewrite_calls {
-        emit(src, n, 0, n, &sc.calls, out)
+        emit(src, n, 0, n, &(*sc).calls, out)
     } else {
         rt.buf_push_bytes(out, src, n)
     }
