@@ -45,6 +45,10 @@ pub(crate) fn expand(p: &mut Parser, i: usize, name: &str, sp: Span) -> Use {
             format!("the type alias '{}' refers to itself", name),
             "an alias is another name for a type; a cycle of aliases names no type at all",
         );
+        // the arguments belong to the use; left unread they are a second error
+        if p.at(&TokKind::LBracket) {
+            p.generic_args();
+        }
         return failed(p);
     }
     if !p.at(&TokKind::LBracket) {
