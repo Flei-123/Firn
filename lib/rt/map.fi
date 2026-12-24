@@ -136,7 +136,11 @@ fn map_absent[T]() -> T {
 // `__key_hash` is the compiler's part: the number itself, the bytes of a `str`,
 // the elements of a tuple, or `hash()` of a `derive(Eq, Hash)` type.
 fn map_hash[K](k: K) -> u64 {
-    var x: u64 = __key_hash(k)
+    return map_mix(__key_hash(k))
+}
+
+fn map_mix(raw: u64) -> u64 {
+    var x: u64 = raw
     x = x ^ (x >> 33)
     x = x *% 14181476777654086739 as u64 // ROUND 72: MurmurHash3 mix wraps on purpose, *% says so
     x = x ^ (x >> 29)
@@ -226,6 +230,12 @@ fn map_slot_value[K, V](m: *mut Map[K, V], i: usize) -> V {
 // Looks for the slot of a key. Return value `cap` = not present.
 // It stops at state 0 and runs across state 2.
 fn map_find[K, V](m: *mut Map[K, V], k: K) -> usize {
+    return map_find_hashed[K, V](m, k, map_hash[K](k))
+}
+
+// `map_find` for a caller that needs the hash again (an insert), so that a key
+// is hashed once.
+fn map_find_hashed[K, V](m: *mut Map[K, V], k: K, h: u64) -> usize {
     unsafe {
         // Hot path of every lookup: the fields are read once, and the address
         // arithmetic wraps (`+%`/`*%`) -- an index below `cap` cannot overflow, so
@@ -237,7 +247,6 @@ fn map_find[K, V](m: *mut Map[K, V], k: K) -> usize {
         let mask: u64 = (cap as u64) -% 1
         let states: u64 = (*m).state
         let keys: u64 = (*m).key
-        let h: u64 = map_hash[K](k)
         let hashes: u64 = (*m).hashes
         var i: u64 = h & mask
         var steps: usize = 0
@@ -381,8 +390,8 @@ fn map_reserve[K, V](m: *mut Map[K, V], n: usize) -> bool {
     return map_grow[K, V](m, (n + (*m).len) * 4 / 3 + 1)
 }
 
-// Adds a key that is known to be absent.
-fn map_add[K, V](m: *mut Map[K, V], k: K, v: V) -> bool {
+// Adds a key that is known to be absent; `h` is its `map_hash`.
+fn map_add[K, V](m: *mut Map[K, V], k: K, v: V, h: u64) -> bool {
     unsafe {
         // Load limit 3/4, tombstones count too: they occupy a slot the probe loop
         // has to walk through. Without that, a table that is constantly inserted
@@ -392,7 +401,7 @@ fn map_add[K, V](m: *mut Map[K, V], k: K, v: V) -> bool {
                 return false
             }
         }
-        let i: u64 = map_claim[K, V](m, map_hash[K](k))
+        let i: u64 = map_claim[K, V](m, h)
         *(((*m).key +% i *% size_of[K]() as u64) as *mut K) = k
         *(((*m).values +% i *% size_of[V]() as u64) as *mut V) = v
         return true
@@ -403,23 +412,25 @@ fn map_add[K, V](m: *mut Map[K, V], k: K, v: V) -> bool {
 fn map_set[K, V](m: *mut Map[K, V], k: K, v: V) -> bool {
     unsafe {
         // An existing key first -- then nothing grows.
-        let da: usize = map_find[K, V](m, k)
+        let h: u64 = map_hash[K](k)
+        let da: usize = map_find_hashed[K, V](m, k, h)
         if da < (*m).cap {
             let va: u64 = (*m).values + da as u64 * size_of[V]() as u64
             *(va as *mut V) = v
             return true
         }
-        // Load limit 3/4, tombstones count too: they occupy a slot the probe loop
-        // has to walk through. Without that, a table that is constantly inserted
-        // into and deleted from degenerates into a linear scan.
-        return map_add[K, V](m, k, v)
+        return map_add[K, V](m, k, v, h)
     }
 }
 
 // `true` if something really was removed.
 fn map_delete[K, V](m: *mut Map[K, V], k: K) -> bool {
+    return map_delete_slot[K, V](m, map_find[K, V](m, k))
+}
+
+// Turns the used slot `i` into a tombstone; `false` if `i` is `cap` or beyond.
+fn map_delete_slot[K, V](m: *mut Map[K, V], i: usize) -> bool {
     unsafe {
-        let i: usize = map_find[K, V](m, k)
         if i >= (*m).cap {
             return false
         }
@@ -527,10 +538,11 @@ fn map_value_address[K, V](m: *mut Map[K, V], k: K) -> u64 {
 fn map_set_if_new[K, V](m: *mut Map[K, V], k: K, v: V,
     inserted: *mut bool) -> bool {
     *inserted = false
-    if map_find[K, V](m, k) < (*m).cap {
+    let h: u64 = map_hash[K](k)
+    if map_find_hashed[K, V](m, k, h) < (*m).cap {
         return true
     }
-    if !map_add[K, V](m, k, v) {
+    if !map_add[K, V](m, k, v, h) {
         return false
     }
     *inserted = true
@@ -898,13 +910,23 @@ fn bmap_reserve[V: Scalar](m: *mut BMap[V], n: usize) -> bool {
     }
 }
 
+// `map_hash` of a byte key, computed from the octets directly: going through
+// `ByteKey.hash` copies the key several times on the hot path.
+fn bmap_hash(p: u64, n: usize) -> u64 {
+    return map_mix(hash.hash_bytes(p, n))
+}
+
+fn bmap_find_hashed[V: Scalar](m: *mut BMap[V], p: u64, n: usize, h: u64) -> usize {
+    unsafe { return map_find_hashed[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }, h) }
+}
+
 // The slot of a key, `cap` if it is not there.
 fn bmap_find[V: Scalar](m: *mut BMap[V], p: u64, n: usize) -> usize {
-    unsafe { return map_find[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }) }
+    return bmap_find_hashed[V](m, p, n, bmap_hash(p, n))
 }
 
 // Adds a key that is known to be new: copies its octets into the blob.
-fn bmap_insert[V: Scalar](m: *mut BMap[V], p: u64, n: usize, v: V) -> bool {
+fn bmap_insert[V: Scalar](m: *mut BMap[V], p: u64, n: usize, v: V, h: u64) -> bool {
     unsafe {
         // Load limit 3/4, tombstones included -- they cost probe steps.
         if ((*m).m.len + (*m).m.dead + 1) * 4 > (*m).m.cap * 3 {
@@ -918,29 +940,43 @@ fn bmap_insert[V: Scalar](m: *mut BMap[V], p: u64, n: usize, v: V) -> bool {
         let at: u64 = (*m).blob + (*m).blob_len as u64
         rt.mem_copy(at, p, n)
         (*m).blob_len = (*m).blob_len + n
-        return map_add[ByteKey, V](&(*m).m, ByteKey { p: at, n: n as u32 }, v)
+        return map_add[ByteKey, V](&(*m).m, ByteKey { p: at, n: n as u32 }, v, h)
     }
 }
 
 fn bmap_set[V: Scalar](m: *mut BMap[V], p: u64, n: usize, v: V) -> bool {
-    let i: usize = bmap_find[V](m, p, n)
+    let h: u64 = bmap_hash(p, n)
+    let i: usize = bmap_find_hashed[V](m, p, n, h)
     if i < bmap_cap[V](m) {
         bmap_slot_set_value[V](m, i, v)
         return true
     }
-    return bmap_insert[V](m, p, n, v)
+    return bmap_insert[V](m, p, n, v, h)
 }
 
 fn bmap_get[V: Scalar](m: *mut BMap[V], p: u64, n: usize) -> V {
-    unsafe { return map_get[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }) }
+    let i: usize = bmap_find[V](m, p, n)
+    if i >= bmap_cap[V](m) {
+        return map_absent[V]()
+    }
+    return bmap_slot_value[V](m, i)
 }
 
 fn bmap_get_or[V: Scalar](m: *mut BMap[V], p: u64, n: usize, default: V) -> V {
-    unsafe { return map_get_or[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }, default) }
+    let i: usize = bmap_find[V](m, p, n)
+    if i >= bmap_cap[V](m) {
+        return default
+    }
+    return bmap_slot_value[V](m, i)
 }
 
 fn bmap_get_if[V: Scalar](m: *mut BMap[V], p: u64, n: usize, out: *mut V) -> bool {
-    unsafe { return map_get_if[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }, out) }
+    let i: usize = bmap_find[V](m, p, n)
+    if i >= bmap_cap[V](m) {
+        return false
+    }
+    unsafe { *out = bmap_slot_value[V](m, i) }
+    return true
 }
 
 fn bmap_has[V: Scalar](m: *mut BMap[V], p: u64, n: usize) -> bool {
@@ -950,11 +986,16 @@ fn bmap_has[V: Scalar](m: *mut BMap[V], p: u64, n: usize) -> bool {
 // VALID ONLY until the table grows the next time -- same contract as
 // `map_value_address`.
 fn bmap_value_address[V: Scalar](m: *mut BMap[V], p: u64, n: usize) -> u64 {
-    unsafe { return map_value_address[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }) }
+    let i: usize = bmap_find[V](m, p, n)
+    if i >= bmap_cap[V](m) {
+        return 0
+    }
+    unsafe { return (*m).m.values + i as u64 * size_of[V]() as u64 }
 }
 
 fn bmap_delete[V: Scalar](m: *mut BMap[V], p: u64, n: usize) -> bool {
-    unsafe { return map_delete[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }) }
+    let i: usize = bmap_find[V](m, p, n)
+    unsafe { return map_delete_slot[ByteKey, V](&(*m).m, i) }
 }
 
 fn bmap_take[V: Scalar](m: *mut BMap[V], p: u64, n: usize, out: *mut V) -> bool {
@@ -968,10 +1009,11 @@ fn bmap_set_if_new[V: Scalar](m: *mut BMap[V], p: u64, n: usize, v: V,
     inserted: *mut bool) -> bool {
     unsafe {
         *inserted = false
-        if bmap_has[V](m, p, n) {
+        let h: u64 = bmap_hash(p, n)
+        if bmap_find_hashed[V](m, p, n, h) < bmap_cap[V](m) {
             return true
         }
-        if !bmap_insert[V](m, p, n, v) {
+        if !bmap_insert[V](m, p, n, v, h) {
             return false
         }
         *inserted = true
@@ -987,7 +1029,7 @@ fn bmap_increase[V: Scalar](m: *mut BMap[V], p: u64, n: usize, delta: V) -> V {
         *(addr as *mut V) = new
         return new
     }
-    if !bmap_insert[V](m, p, n, delta) {
+    if !bmap_insert[V](m, p, n, delta, bmap_hash(p, n)) {
         return 0 as V
     }
     return delta
