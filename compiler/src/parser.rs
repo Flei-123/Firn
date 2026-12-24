@@ -44,6 +44,9 @@ pub(crate) struct Parser<'a> {
     pub(crate) modules: HashSet<String>,
     /// Nesting depth of the loops — `break`/`continue` need it.
     pub(crate) loop_depth: u32,
+    /// The labels around the current position, each with its loop depth (loop_label.rs).
+    pub(crate) labels: Vec<(String, u32)>,
+    pub(crate) in_async: bool,
     /// Attributes that stood immediately in front of the next declaration
     /// (`attrs.rs`). Taken over by `fn_decl`/`struct_decl`.
     pub(crate) pending_attrs: Vec<crate::ast::Attr>,
@@ -201,7 +204,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Does the current token stand first on its line?
-    fn at_line_start(&self) -> bool {
+    pub(crate) fn at_line_start(&self) -> bool {
         if self.pos == 0 {
             return true;
         }
@@ -1635,6 +1638,9 @@ impl<'a> Parser<'a> {
     }
 
     fn stmt_inner(&mut self, start: Span) -> Stmt {
+        if self.at_loop_label() {
+            return self.labelled_loop();
+        }
         if self.at_with_stmt() {
             return self.with_stmt();
         }
@@ -2317,6 +2323,7 @@ compute it",
         let is_break = self.at(&TokKind::KwBreak);
         let word = if is_break { "break" } else { "continue" };
         let sp = self.bump();
+        let levels = self.jump_levels(sp);
         if self.loop_depth == 0 {
             self.dg
                 .error(sp, format!("'{}' is outside a loop", word));
@@ -2324,9 +2331,9 @@ compute it",
         }
         self.end_stmt();
         if is_break {
-            Stmt::Break(sp)
+            Stmt::Break(sp, levels)
         } else {
-            Stmt::Continue(sp)
+            Stmt::Continue(sp, levels)
         }
     }
 
@@ -2488,6 +2495,7 @@ compute it",
             self.bump();
         }
         let is_async = self.at_async_fn();
+        self.in_async = is_async;
         if is_async {
             self.bump();
         }
@@ -3361,6 +3369,8 @@ fn in_expr(
         file,
         modules: modules.clone(),
         loop_depth: 0,
+        labels: Vec::new(),
+        in_async: false,
         pending_attrs: Vec::new(),
         hoist: Vec::new(),
         after: Vec::new(),
@@ -3454,6 +3464,8 @@ impl<'a> Parser<'a> {
             file,
             modules: HashSet::default(),
             loop_depth: 0,
+            labels: Vec::new(),
+        in_async: false,
             pending_attrs: Vec::new(),
             hoist: Vec::new(),
             after: Vec::new(),

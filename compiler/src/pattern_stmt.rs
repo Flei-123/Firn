@@ -155,7 +155,7 @@ impl<'a> Parser<'a> {
         let body = self.block("after the condition of 'while let'");
         self.loop_depth -= 1;
         let (span, end) = (body.span, body.end);
-        let leave = Block { stmts: vec![Stmt::Break(start)], span: start, end: start };
+        let leave = Block { stmts: vec![Stmt::Break(start, 0)], span: start, end: start };
         let stmts = self.two_way(head, body, leave, start).into();
         let cond = self.mk(start, ExprKind::Bool(true));
         Stmt::While { cond, body: Block { stmts, span, end }, span: start }

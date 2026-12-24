@@ -416,7 +416,7 @@ fn walk_stmt(s: &crate::ast::Stmt, out: &mut Vec<LambdaDecl>) {
         Stmt::Defer(inner, _, _) => walk_stmt(inner, out),
         Stmt::Expr(e) => walk_expr(e, out),
         Stmt::Block(b) => walk_block(b, out),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 

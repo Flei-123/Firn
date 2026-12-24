@@ -2210,6 +2210,20 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// `break` / `continue`, `levels` loops further out than the innermost.
+    fn lower_jump(&mut self, span: Span, levels: u32, leave: bool) -> Option<()> {
+        let at = self.loops.len().checked_sub(levels as usize + 1);
+        let Some(&(brk, cont, depth)) = at.and_then(|i| self.loops.get(i)) else {
+            return self.ice(span, "jump outside a loop");
+        };
+        // Clean up first, then jump.
+        self.lower_defers_to(depth, false);
+        self.set_term(Term::Br(if leave { brk } else { cont }));
+        let dead = self.new_block();
+        self.cur = dead;
+        Some(())
+    }
+
     pub(crate) fn lower_stmt(&mut self, s: &Stmt) -> Option<()> {
         self.begin_stmt(s);
         match s {
@@ -2435,29 +2449,8 @@ impl<'a> Lower<'a> {
             Stmt::For { name, start, end, body, inclusive, .. } => {
                 self.lower_for(name, start, end, body, *inclusive)
             }
-            Stmt::Break(span) => {
-                let (target, depth) = match self.loops.last() {
-                    Some((brk, _, t)) => (*brk, *t),
-                    None => return self.ice(*span, "'break' outside a loop"),
-                };
-                // Clean up first, then jump.
-                self.lower_defers_to(depth, false);
-                self.set_term(Term::Br(target));
-                let dead = self.new_block();
-                self.cur = dead;
-                Some(())
-            }
-            Stmt::Continue(span) => {
-                let (target, depth) = match self.loops.last() {
-                    Some((_, cont, t)) => (*cont, *t),
-                    None => return self.ice(*span, "'continue' outside a loop"),
-                };
-                self.lower_defers_to(depth, false);
-                self.set_term(Term::Br(target));
-                let dead = self.new_block();
-                self.cur = dead;
-                Some(())
-            }
+            Stmt::Break(span, levels) => self.lower_jump(*span, *levels, true),
+            Stmt::Continue(span, levels) => self.lower_jump(*span, *levels, false),
         }
     }
 

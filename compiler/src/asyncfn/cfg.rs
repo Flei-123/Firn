@@ -255,8 +255,8 @@ impl<'a, 'd> Builder<'a, 'd> {
     fn plain(&mut self, mut s: Stmt) {
         let split_loop = self.loops.last().copied();
         match (&s, split_loop) {
-            (Stmt::Break(_), Some((_, brk))) => return self.jump_now(brk),
-            (Stmt::Continue(_), Some((cont, _))) => return self.jump_now(cont),
+            (Stmt::Break(..), Some((_, brk))) => return self.jump_now(brk),
+            (Stmt::Continue(..), Some((cont, _))) => return self.jump_now(cont),
             (Stmt::Return { .. }, _) => {
                 self.graph.states[self.cur].stmts.push(s);
                 return self.close();
@@ -282,8 +282,8 @@ impl<'a, 'd> Builder<'a, 'd> {
     /// loops keep theirs.
     fn mark_jumps(&mut self, s: &mut Stmt, targets: (usize, usize)) {
         let target = match s {
-            Stmt::Break(sp) => Some((targets.1, *sp)),
-            Stmt::Continue(sp) => Some((targets.0, *sp)),
+            Stmt::Break(sp, _) => Some((targets.1, *sp)),
+            Stmt::Continue(sp, _) => Some((targets.0, *sp)),
             Stmt::If { then, els, .. } => {
                 for x in &mut then.stmts {
                     self.mark_jumps(x, targets);

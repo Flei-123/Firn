@@ -1690,7 +1690,7 @@ constants declared before it, and '+ - * /'"
                 self.check_cond(cond, "while");
                 self.check_block(body, false);
             }
-            Stmt::Break(_) | Stmt::Continue(_) => {
+            Stmt::Break(..) | Stmt::Continue(..) => {
                 // The parser already checks the position inside a loop.
             }
             Stmt::For { name, start, end, body, name_span, .. } => {
@@ -4205,23 +4205,27 @@ fn value_returns(e: &Expr) -> bool {
     }
 }
 
-/// Does the block contain a `break` that leaves THIS loop (so not one from
-/// an inner loop)?
+/// Does the block contain a `break` that leaves THIS loop (so not one of an
+/// inner loop, unless it names this one by its label)?
 fn block_breaks(b: &Block) -> bool {
-    b.stmts.iter().any(stmt_breaks)
+    breaks_at(b, 0)
 }
 
-fn stmt_breaks(s: &Stmt) -> bool {
+fn breaks_at(b: &Block, depth: u32) -> bool {
+    b.stmts.iter().any(|s| stmt_breaks(s, depth))
+}
+
+fn stmt_breaks(s: &Stmt, depth: u32) -> bool {
     match s {
-        Stmt::Break(_) => true,
-        Stmt::Block(b) => block_breaks(b),
-        Stmt::Expr(e) | Stmt::Let { init: e, .. } | Stmt::Assign { value: e, .. } => {
-            crate::match_leave::any_arm(e, block_breaks)
-        }
+        Stmt::Break(_, levels) => *levels == depth,
+        Stmt::Block(b) => breaks_at(b, depth),
         Stmt::If { then, els, .. } => {
-            block_breaks(then) || els.as_deref().map(stmt_breaks).unwrap_or(false)
+            breaks_at(then, depth) || els.as_deref().is_some_and(|e| stmt_breaks(e, depth))
         }
-        // A 'break' in an inner loop leaves only that one.
+        Stmt::While { body, .. } | Stmt::For { body, .. } => breaks_at(body, depth + 1),
+        Stmt::Expr(e) | Stmt::Let { init: e, .. } | Stmt::Assign { value: e, .. } => {
+            crate::match_leave::any_arm(e, |b| breaks_at(b, depth))
+        }
         _ => false,
     }
 }
@@ -5219,44 +5223,24 @@ mod tests {
 }
 
 /// Finds a jump (`return`/`break`/`continue`) that leads OUT of a `defer`
-/// body. Jumps inside a loop that begins within the body itself are
-/// allowed — they do not leave the body.
+/// body. A `break`/`continue` of a loop that begins within the body stays in.
 pub(crate) fn defer_jump(s: &Stmt) -> Option<(Span, &'static str)> {
-    match s {
-        Stmt::Return { span, .. } => Some((*span, "return")),
-        Stmt::Break(span) => Some((*span, "break")),
-        Stmt::Continue(span) => Some((*span, "continue")),
-        Stmt::Block(b) => b.stmts.iter().find_map(defer_jump),
-        Stmt::Defer(inner, _, _) => defer_jump(inner),
-        Stmt::If { then, els, .. } => then
-            .stmts
-            .iter()
-            .find_map(defer_jump)
-            .or_else(|| els.as_deref().and_then(defer_jump)),
-        // Inside `while`/`for` a `break`/`continue` may appear: they belong to
-        // this loop and do not leave the body. A `return` does.
-        Stmt::While { body, .. } | Stmt::For { body, .. } => {
-            body.stmts.iter().find_map(defer_return_only)
-        }
-        _ => None,
-    }
+    jump_out(s, 0)
 }
 
-/// Like `defer_jump`, but `return` only — for bodies inside a loop that
-/// begins within the `defer` itself.
-fn defer_return_only(s: &Stmt) -> Option<(Span, &'static str)> {
+/// `loops`: the number of loops of the deferred body around `s`.
+fn jump_out(s: &Stmt, loops: u32) -> Option<(Span, &'static str)> {
+    let first = |b: &Block, loops| b.stmts.iter().find_map(|s| jump_out(s, loops));
     match s {
         Stmt::Return { span, .. } => Some((*span, "return")),
-        Stmt::Block(b) => b.stmts.iter().find_map(defer_return_only),
-        Stmt::Defer(inner, _, _) => defer_return_only(inner),
-        Stmt::If { then, els, .. } => then
-            .stmts
-            .iter()
-            .find_map(defer_return_only)
-            .or_else(|| els.as_deref().and_then(defer_return_only)),
-        Stmt::While { body, .. } | Stmt::For { body, .. } => {
-            body.stmts.iter().find_map(defer_return_only)
+        Stmt::Break(span, levels) if *levels >= loops => Some((*span, "break")),
+        Stmt::Continue(span, levels) if *levels >= loops => Some((*span, "continue")),
+        Stmt::Block(b) => first(b, loops),
+        Stmt::Defer(inner, _, _) => jump_out(inner, loops),
+        Stmt::If { then, els, .. } => {
+            first(then, loops).or_else(|| els.as_deref().and_then(|e| jump_out(e, loops)))
         }
+        Stmt::While { body, .. } | Stmt::For { body, .. } => first(body, loops + 1),
         _ => None,
     }
 }
