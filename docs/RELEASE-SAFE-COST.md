@@ -295,6 +295,24 @@ A checked product of two loaded factors is now `mov; imul mem` (`regalloc/checke
 | `vecsub` | 2.58x | 1.92x |
 | `matmul` | 1.61x | 1.37x |
 
-What still costs in release-safe: the vector loops are 128 bits wide (no AVX2, r1604), index checks whose
-index or bound is data (`qsort`, `fannkuch`, `spectral_norm`), and recursion that release-fast turns into a
-loop (`fib`). `jsonscan` is slow without checks too (1.83x), so its cost is code generation first.
+## 24.12.2026: counters of counted loops, tests in front of a loop
+
+- `tripbound.rs`: a counter that only grows by constants in a counted loop stays below its start plus trips
+  times step, also through inner counted loops (`k = k + 1` next to `j < n` needs no overflow check).
+- `loopver.rs` also tests stack addresses and the values array indices enter a loop with (`hi` of a
+  reversal against the array length). The copy without the check runs only if the test passed; otherwise the
+  original loop panics exactly where it did.
+
+| instructions, release-safe, before this work -> after | x86-64 vs `rustc -O` | AArch64, absolute |
+|---|---:|---:|
+| `jsonscan` | 2.41x -> 1.83x | 737.5 M -> 591.0 M |
+| `fannkuch` | 1.56x -> 1.39x | 1680.3 M -> 1166.8 M |
+| `qsort` | 1.18x -> 1.14x | 697.5 M -> 668.1 M |
+| `vecforeign` | 4.40x -> 2.28x | 102.3 M -> 36.2 M |
+| `vecsum` | 2.76x -> 1.77x | 76.1 M -> 34.9 M |
+| `vecsub` | 2.58x -> 1.92x | 43.1 M -> 33.1 M |
+
+What still costs in release-safe: the x86-64 vector loops are 128 bits wide (no AVX2, r1604), overflow and
+index checks whose operands are data (`matmul`, `qsort`, `spectral_norm`), and recursion that release-fast
+turns into a loop (`fib`). `jsonscan` now runs at the speed of release-fast; what is left is code generation
+(a byte copy loop that `rustc` turns into a memory copy).
