@@ -1249,9 +1249,14 @@ the same name with different parameters and defaults. When the bare name already
 decides (one candidate, or the signatures agree) the rewrite runs before the
 type check; otherwise a first type check records the method each call reaches
 and the rewrite is finished with that signature (`dargs::apply_late`).
+**r700:** `Type.function(a, b: 1)` and methods with their own type parameters
+(`fn tag[U](self, u: U, k: i32 = 3)`) take them too; the latter are bound once
+the receiver is typed. Calls in instantiated generic bodies are rewritten like
+any other call.
 Not allowed: defaults on `extern fn`, `impl I for T` methods, closures and
 function types. See `docs/DEFAULT-ARGS.md`; proof in
-`tests/3910_default_args.fi`, `tests/3950_default_args_methods.fi` and
+`tests/3910_default_args.fi`, `tests/3950_default_args_methods.fi`,
+`tests/7400_default_args_generic_and_static.fi` and
 `tests/neg/default_args_*.fi`.
 
 ### 12.11 Grammar quirks that are final (v1.0 decision)

@@ -189,7 +189,7 @@ pub enum ExprKind {
     /// Call `f(args)` — direct function names only (stage 0)
     Call(String, Vec<Expr>, Span),
     /// **r664** -- named call argument `name: expr`. Parser output only:
-    /// `dargs.rs` turns the call into a plain positional one before the type
+    /// `dargs/` turns the call into a plain positional one before the type
     /// checker sees it, anywhere else it is an error.
     Named(String, Box<Expr>, Span),
     /// `syscall(nr, a1..a6)`
@@ -383,7 +383,7 @@ pub struct Param {
     pub span: Span,
     /// **r199** -- 0 plain, 1 `&T`, 2 `inout T` (the type is then a pointer).
     pub refk: u8,
-    /// **r664** -- default value `= <const-expr>` (`dargs.rs` fills it in at
+    /// **r664** -- default value `= <const-expr>` (`dargs/` fills it in at
     /// the call site); `None` for a required parameter.
     pub default: Option<Expr>,
 }

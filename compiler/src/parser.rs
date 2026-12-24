@@ -83,7 +83,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) allow_ref_params: bool,
     pub(crate) ref_params: Vec<crate::refparam::RefParam>,
     /// **r664** -- `fn_decl` allows `x: T = <const-expr>` while it parses
-    /// the parameter list of a plain function (`dargs.rs`).
+    /// the parameter list of a plain function (`dargs/`).
     pub(crate) allow_defaults: bool,
     /// wf-py -- innermost statement of the comprehension being parsed (`collsugar.rs`).
     pub(crate) comp_leaf: Option<crate::collsugar::CollLeaf>,

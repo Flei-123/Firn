@@ -71,6 +71,19 @@ pub(crate) fn is_call(name: &str) -> bool {
     crate::impls::method_name(name).is_some_and(|m| !generic::generic_method_keys(m).is_empty())
 }
 
+/// Fills the defaults and orders the named arguments of `x.m(..)` once the type of `x`
+/// says which generic method it is.
+pub(crate) fn bind_defaults(cx: &mut Cx, name: &str, args: &mut Vec<Expr>, at: Span) {
+    let Some(method) = crate::impls::method_name(name) else { return };
+    let Some(recv) = args.first().and_then(|a| receiver_type(cx, method, a)) else { return };
+    let TypeExpr::Named(owner, _) = &recv else { return };
+    if cx.sigs.contains_key(&crate::impls::fn_name(owner, method)) {
+        return;
+    }
+    let Some((_, tpl, _)) = template_for(method, &recv) else { return };
+    crate::dargs::bind_method(&tpl.decl, method.to_string(), args, &mut cx.next, cx.dg, at);
+}
+
 /// Solves a call of a generic method. `Some(parameter types)` = the call was renamed to an
 /// instance; `None` = no generic method, or not solvable yet (`Cx::unsolved` is set then).
 pub(crate) fn call(cx: &mut Cx, name: &mut String, args: &mut [Expr], want: Option<&TypeExpr>, at: Span) -> Option<Vec<TypeExpr>> {

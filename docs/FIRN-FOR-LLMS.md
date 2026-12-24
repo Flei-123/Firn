@@ -231,7 +231,7 @@ ABAB
 ```
 
 - The last expression is NOT an implicit return: write `return`. (Only `if`/`match` used as an expression produce a value, section 7.)
-- Parameters are immutable inside the function. Default values must be constants; named arguments follow positional ones.
+- Parameters are immutable inside the function. Default values must be constants; named arguments follow positional ones. Works for functions, methods, `Type.function(..)` and generic functions/methods (not for function values, closures or `impl I for T`).
 - Overloading does not exist: one name, one function per scope.
 - There are no nested functions; use a top-level `fn` or a closure (section 5).
 - A function that returns nothing has no `->`. `main` takes no parameters and returns nothing or `i32`; it cannot return an error union.

@@ -176,7 +176,7 @@ pub(crate) struct Cx<'a> {
     pub(crate) last_round: bool,
     strong_only: bool,
     /// r750: next free ExprId (bound method values build new expressions)
-    next: u32,
+    pub(crate) next: u32,
     /// r751: untyped comprehensions of the current function: hidden variable -> (collection
     /// type, instance name of the `*_new` function) once the element type is inferred
     coll_res: HashMap<String, (TypeExpr, String)>,
@@ -519,6 +519,7 @@ pub fn apply(prog: &mut Program, dg: &mut Diags) {
         // r742: instances of generic functions inferred from an expected `fn`
         // type (`apply(id, 4)`) are expanded now; the new bodies get their turn.
         crate::mono::expand_late(prog, dg);
+        crate::dargs::apply_new(prog, dg, before);
         if !unsolved.is_empty() {
             if last {
                 break;
@@ -1075,6 +1076,7 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
             let generic_method = generic_method::is_call(name);
             if generic_method {
                 want(cx, &mut args[0], None);
+                generic_method::bind_defaults(cx, name, args, e.span);
                 visit_generic_args_first(cx, args, true);
             }
             if name == SOME_NAME && option_prelude_ready(cx, SOME_NAME) {

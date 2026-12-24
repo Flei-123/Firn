@@ -51,7 +51,7 @@ export { Gen, gen_new, gen_free, gen_upfront, gen_is_fn, gen_is_struct,
     // type aliases (`type X = T`, parser.fi): the registry shared by all files
     gen_alias_add, gen_alias_find,
     // genmethod.fi
-    NONE, Template, gen_template, gen_no_template, gen_solve_set, gen_tp_repeat, gen_own_method, gen_own_instance,
+    NONE, Template, dargs_bind, gen_template, gen_no_template, gen_solve_set, gen_tp_repeat, gen_own_method, gen_own_instance,
     satisfied_all, inst_find, unify_ty, mentions_tparam, ty_mentions, subst_ty, fn_template_find_q }
 
 const NONE: u32 = 4294967295
@@ -2570,7 +2570,7 @@ fn gen_infer_value(gp: u64, node: u32, exp: u32, extra: u64) -> u32 {
 
 // ------------------------------------------------ r664: default/named args
 //
-// Twin of `compiler/src/dargs.rs` (docs/DEFAULT-ARGS.md). Runs at the end of
+// Twin of `compiler/src/dargs/` (docs/DEFAULT-ARGS.md). Runs at the end of
 // `gen_run`, when every callee has its final name: named arguments are put
 // in parameter order and the missing tail is filled with a COPY of the
 // default expression (`copy_expr`, fresh nodes). Afterwards every call is a
@@ -2655,29 +2655,17 @@ fn dargs_run(g: *mut Gen) {
         k = k + 1
     }
     var e: usize = 0
-    var left: bool = false
     while e < total {
         if ast.e_kind(b, e as u32) == ast.E_CALL && ast.e_number(b, e as u32) == 0 {
-            if dargs_call(g, e as u32, &fmap, &mkey, mdef) {
-                left = true
-            }
+            dargs_call(g, e as u32, &fmap, &mkey, mdef)
         }
         e = e + 1
     }
     vec_free[u32](&mkey)
     vec_free[u32](&fmap)
-    // r717: a method call that needs the receiver type is finished by the
-    // type checker (sema.fi `late_defaults`), which also drops the defaults
-    // at its end. Otherwise they are consumed here: later printers must not
-    // show them.
-    if left {
-        return
-    }
-    var q: usize = 0
-    while q < np {
-        ast.param_def_set(b, q as u32, ast.NOTHING)
-        q = q + 1
-    }
+    // The defaults stay: generic methods are bound when their receiver is typed
+    // (genmethod.fi) and ambiguous ones by the type checker (sema.fi
+    // `late_defaults`), which drops them all at its end.
 }
 
 // The method key of function `f`: its first parameter is `self`; the key is
@@ -2752,7 +2740,7 @@ fn dargs_bad_const(g: *mut Gen, e: u32) {
     gmsg_end(g, e)
 }
 
-// Twin of `check_const` in compiler/src/dargs.rs: one message per offending node.
+// Twin of `check_const` in compiler/src/dargs/sigs.rs: one message per offending node.
 fn dargs_const_report(g: *mut Gen, e: u32) {
     let b: *mut ast.Tree = gtree(g)
     let a: u32 = ast.e_kind(b, e)
@@ -2786,15 +2774,14 @@ fn dargs_const_report(g: *mut Gen, e: u32) {
     dargs_bad_const(g, e)
 }
 
-// Twin of `pick_method` in compiler/src/dargs.rs. Yields the function number,
+// Twin of `pick_method` in compiler/src/dargs/sigs.rs. Yields the function number,
 // or NONE - 1 (leave the call to the type checker), or NONE - 2 (ambiguous).
 fn dargs_pick(g: *mut Gen, mkey: *mut Vec[u32], name: u32, nargs: u32, has_named: bool) -> u32 {
     let b: *mut ast.Tree = gtree(g)
     let nf: usize = vec_len[u32](mkey)
     var first: u32 = NONE
     var count: u32 = 0
-    var exact: bool = false
-    var longer: bool = false
+    var fills: bool = false
     var plain: bool = true
     var f: usize = 0
     while f < nf {
@@ -2823,11 +2810,8 @@ fn dargs_pick(g: *mut Gen, mkey: *mut Vec[u32], name: u32, nargs: u32, has_named
                 }
                 j2 = j2 + 1
             }
-            if plen == nargs {
-                exact = true
-            }
-            if plen > nargs {
-                longer = true
+            if nargs < plen && ast.param_def(b, ast.fn_poff(b, f) + nargs) != ast.NOTHING {
+                fills = true
             }
             count = count + 1
         }
@@ -2839,61 +2823,107 @@ fn dargs_pick(g: *mut Gen, mkey: *mut Vec[u32], name: u32, nargs: u32, has_named
     if count == 1 {
         return first
     }
-    if !has_named && exact {
+    if !has_named && !fills {
         return NONE - 1
     }
     if plain {
         return first
     }
-    if has_named || longer {
-        return NONE - 2
-    }
-    return NONE - 1
+    return NONE - 2
 }
 
-// Yields true when the call is left for the type checker (r717: ambiguous
-// method call, the receiver type decides).
-fn dargs_call(g: *mut Gen, e: u32, fmap: *mut Vec[u32], mkey: *mut Vec[u32], mdef: bool) -> bool {
-    let b: *mut ast.Tree = gtree(g)
-    let off: u32 = ast.e_b(b, e)
-    let cnt: u32 = ast.e_c(b, e)
-    var has_named: bool = false
-    var bad_order: bool = false
-    var npos: u32 = 0
+fn dargs_has_named(b: *mut ast.Tree, off: u32, cnt: u32) -> bool {
     var k: u32 = 0
     while k < cnt {
-        let c: u32 = ast.child_at(b, off + k)
-        if ast.e_kind(b, c) == ast.E_NAMED {
-            has_named = true
-        } else if has_named {
-            bad_order = true
-        } else {
-            npos = npos + 1
+        if ast.e_kind(b, ast.child_at(b, off + k)) == ast.E_NAMED {
+            return true
         }
         k = k + 1
     }
+    return false
+}
+
+// May `id` stand in front of the dot of `Type.function(..)`?
+fn dargs_is_type(g: *mut Gen, mkey: *mut Vec[u32], id: u32) -> bool {
+    let b: *mut ast.Tree = gtree(g)
+    var i: usize = 0
+    while i < ast.structure_count(b) {
+        if ast.structure_name(b, i) == id {
+            return true
+        }
+        i = i + 1
+    }
+    let it: *mut intern.Interner = gnames(g)
+    let len: usize = intern.intern_length(it, id)
+    var f: usize = 0
+    while f < vec_len[u32](mkey) {
+        let nr: u32 = ast.fn_name(b, f)
+        if vec_at[u32](mkey, f) != NONE && intern.intern_length(it, nr) > len + 2 && intern.intern_prefix(it, nr, intern.intern_ptr(it, id), len) && *((intern.intern_ptr(it, nr) + len as u64) as *u8) == 95 as u8 {
+            return true
+        }
+        f = f + 1
+    }
+    return false
+}
+
+// The function behind `Type.function(..)` (the receiver is a type name), or NONE.
+fn dargs_static_target(g: *mut Gen, e: u32, fmap: *mut Vec[u32], mkey: *mut Vec[u32]) -> u32 {
+    let b: *mut ast.Tree = gtree(g)
+    if ast.e_c(b, e) == 0 {
+        return NONE
+    }
+    let recv: u32 = ast.child_at(b, ast.e_b(b, e))
+    if ast.e_kind(b, recv) != ast.E_ID || !dargs_is_type(g, mkey, ast.e_a(b, recv)) {
+        return NONE
+    }
+    let it: *mut intern.Interner = gnames(g)
+    var text: rt.Buf = rt.buf_new()
+    let ty: u32 = ast.e_a(b, recv)
     let name: u32 = ast.e_a(b, e)
-    var dq: [u8; 1] = "'"
+    var us: [u8; 2] = "__"
+    rt.buf_push_bytes(&text, intern.intern_ptr(it, ty), intern.intern_length(it, ty))
+    rt.buf_push_bytes(&text, (&us[0]) as u64, 2)
+    rt.buf_push_bytes(&text, intern.intern_ptr(it, name) + 7, intern.intern_length(it, name) - 7)
+    let full: u32 = intern.intern_number(it, rt.buf_ptr(&text), rt.buf_len(&text)) as u32
+    rt.buf_free(&text)
+    if (full as usize) < vec_len[u32](fmap) {
+        return vec_at[u32](fmap, full as usize)
+    }
+    return NONE
+}
+
+// Finds the function a call reaches and binds its arguments to it. A method
+// call whose receiver type decides stays as written.
+fn dargs_call(g: *mut Gen, e: u32, fmap: *mut Vec[u32], mkey: *mut Vec[u32], mdef: bool) {
+    let b: *mut ast.Tree = gtree(g)
+    let cnt: u32 = ast.e_c(b, e)
+    let has_named: bool = dargs_has_named(b, ast.e_b(b, e), cnt)
+    let name: u32 = ast.e_a(b, e)
     var fi: u32 = NONE
     if (name as usize) < vec_len[u32](fmap) {
         fi = vec_at[u32](fmap, name as usize)
     }
-    if fi == NONE && (mdef || has_named) {
-        // r704: `x.m(..)` -- a method call
-        var mw: [u8; 7] = "method "
-        if intern.intern_prefix(gnames(g), name, (&mw[0]) as u64, 7) {
-            let pk: u32 = dargs_pick(g, mkey, name, cnt, has_named)
-            if pk == NONE - 1 {
-                return false
-            }
-            if pk == NONE - 2 {
-                return true
-            }
-            fi = pk
+    var mw: [u8; 7] = "method "
+    if fi == NONE && (mdef || has_named) && intern.intern_prefix(gnames(g), name, (&mw[0]) as u64, 7) {
+        let st: u32 = dargs_static_target(g, e, fmap, mkey)
+        if st != NONE {
+            dargs_bind(g, e, ast.fn_name(b, st as usize), ast.fn_poff(b, st as usize), ast.fn_plen(b, st as usize), 1)
+            return
         }
+        // methods with their own type parameters are not functions yet
+        if own_method_name(g, intern.intern_ab(gnames(g), name, 7)) {
+            return
+        }
+        // r704: `x.m(..)` -- a method call
+        let pk: u32 = dargs_pick(g, mkey, name, cnt, has_named)
+        if pk == NONE - 1 || pk == NONE - 2 {
+            return
+        }
+        fi = pk
     }
     if fi == NONE {
         if has_named {
+            var dq: [u8; 1] = "'"
             (*g).err = (*g).err + 1
             gmsg_begin(g)
             var dn1: [u8; 51] = "named arguments are not supported for the call to '"
@@ -2902,32 +2932,46 @@ fn dargs_call(g: *mut Gen, e: u32, fmap: *mut Vec[u32], mkey: *mut Vec[u32], mde
             gmsg_lit(g, (&dq[0]) as u64, 1)
             gmsg_end(g, e)
         }
-        return false
+        return
     }
-    if bad_order {
-        (*g).err = (*g).err + 1
-        var first_bad: u32 = NONE
-        k = npos
-        while k < cnt && first_bad == NONE {
-            let c: u32 = ast.child_at(b, off + k)
-            if ast.e_kind(b, c) != ast.E_NAMED {
-                first_bad = c
-            }
-            k = k + 1
+    dargs_bind(g, e, name, ast.fn_poff(b, fi as usize), ast.fn_plen(b, fi as usize), 0)
+}
+
+// Rewrites the arguments of `e` behind the first `keep` ones to plain
+// positional ones for the parameters `poff..poff+plen`; `name` is for messages.
+fn dargs_bind(g: *mut Gen, e: u32, name: u32, poff: u32, plen: u32, keep: u32) {
+    let b: *mut ast.Tree = gtree(g)
+    let off: u32 = ast.e_b(b, e) + keep
+    let cnt: u32 = ast.e_c(b, e) - keep
+    var dq: [u8; 1] = "'"
+    var has_named: bool = false
+    var npos: u32 = 0
+    var first_bad: u32 = NONE
+    var k: u32 = 0
+    while k < cnt {
+        let c: u32 = ast.child_at(b, off + k)
+        if ast.e_kind(b, c) == ast.E_NAMED {
+            has_named = true
+        } else if !has_named {
+            npos = npos + 1
+        } else if first_bad == NONE {
+            first_bad = c
         }
+        k = k + 1
+    }
+    if first_bad != NONE {
+        (*g).err = (*g).err + 1
         gmsg_begin(g)
         var dn2: [u8; 37] = "positional argument after a named one"
         gmsg_lit(g, (&dn2[0]) as u64, 37)
         gmsg_end(g, first_bad)
-        return false
+        return
     }
-    let poff: u32 = ast.fn_poff(b, fi as usize)
-    let plen: u32 = ast.fn_plen(b, fi as usize)
     if npos > plen {
-        return false
+        return
     }
     if !has_named && cnt == plen {
-        return false
+        return
     }
     var slots: Vec[u32] = vec_new[u32]()
     var j: u32 = 0
@@ -3000,7 +3044,7 @@ fn dargs_call(g: *mut Gen, e: u32, fmap: *mut Vec[u32], mkey: *mut Vec[u32], mde
                     gmsg_end(g, e)
                 }
                 vec_free[u32](&slots)
-                return false
+                return
             } else {
                 vec_set[u32](&slots, j as usize, copy_expr(g, d))
             }
@@ -3010,16 +3054,20 @@ fn dargs_call(g: *mut Gen, e: u32, fmap: *mut Vec[u32], mkey: *mut Vec[u32], mde
     if !ok {
         (*g).err = (*g).err + 1
         vec_free[u32](&slots)
-        return false
+        return
     }
     let new: u32 = ast.child_start(b)
+    j = 0
+    while j < keep {
+        ast.child_add(b, ast.child_at(b, off - keep + j))
+        j = j + 1
+    }
     j = 0
     while j < plen {
         ast.child_add(b, vec_at[u32](&slots, j as usize))
         j = j + 1
     }
     ast.e_b_set(b, e, new)
-    ast.e_c_set(b, e, plen)
+    ast.e_c_set(b, e, keep + plen)
     vec_free[u32](&slots)
-    return false
 }

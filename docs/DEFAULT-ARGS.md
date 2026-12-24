@@ -2,7 +2,7 @@
 
 Gap list item (vspy-lang): `fn f(a: i32, b: i32 = 2)` and `f(b: 1, a: 4)`.
 Python: `def f(a, b=2)`, `f(b=1, a=4)`. Status: IMPLEMENTED in firnc0
-(`compiler/src/dargs.rs`) and firnc1 (`lib/firnc1/mono.fi`, `dargs_run`),
+(`compiler/src/dargs/`) and firnc1 (`lib/firnc1/mono.fi`, `dargs_run`),
 parser + canonical printer in both. Differences from the design below:
 the pass runs after the module merge AND the monomorphization (callees have
 final names, generic instances are plain functions); it is a node-table scan
@@ -12,10 +12,15 @@ order, not in written order. **r704 (methods + templates):** `x.m(a, b: 1)` and
 `f[T](a, b: 1)` take defaults and named args. Generic instances are plain
 functions when the pass runs; the default is copied into each instance with
 `T` substituted (`mono.rs` / `fn_instantiate`). Methods: the pass first matches the bare method name against every function
-whose first parameter is `self` (`pick_method` in `dargs.rs`, `dargs_pick` in
+whose first parameter is `self` (`pick_method` in `dargs/sigs.rs`, `dargs_pick` in
 `mono.fi`). One candidate: it is used. Several (same method name on different
-types): the call is left alone when a candidate takes it as written; accepted
-when all have the same parameter names and no defaults (named-only).
+types): the call is left alone when no candidate would get a default appended
+(and nothing is named); accepted when all have the same parameter names and no
+defaults (named-only). **r700:** `Type.function(..)` uses the signature of
+`Type__function`. A method name that some type declares with its own type
+parameters is bound where the receiver type is known (`generic_method.rs`
+`bind_defaults`, `genmethod.fi` `method_site`). Instances expanded later get
+their bodies rewritten by `dargs::apply_new`.
 **r705 (firnc0):** in every other case the call is left as written and
 recorded (`dargs::apply` returns the receiver ids); `main.rs` then runs a
 first type check on the program with the diagnostics thrown away
@@ -36,7 +41,7 @@ arguments on such a method (it fills the defaults instead of an error).
 take no defaults (the signature must equal the interface). firnc1 also checks
 "default must be a constant" (error counted, no text). Consts inside defaults of
 a module function are renamed with the module (`modules.rs`).
-Tests: `tests/3910_default_args.fi`, `tests/3950_default_args_methods.fi`, `tests/3951_std_defaults.fi`, `tests/neg/default_args_*.fi`.
+Tests: `tests/3910_default_args.fi`, `tests/3950_default_args_methods.fi`, `tests/3951_std_defaults.fi`, `tests/7400_default_args_generic_and_static.fi`, `tests/neg/default_args_*.fi`.
 
 ## Syntax
 

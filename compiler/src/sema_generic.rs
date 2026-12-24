@@ -288,6 +288,13 @@ pub(crate) fn generic_method_keys(method: &str) -> Vec<String> {
     REG.with(|r| r.borrow().generic_methods.get(method).cloned().unwrap_or_default())
 }
 
+pub(crate) fn generic_method_templates() -> Vec<FnTemplate> {
+    REG.with(|r| {
+        let reg = r.borrow();
+        reg.generic_methods.values().flatten().filter_map(|k| reg.fns.get(k).cloned()).collect()
+    })
+}
+
 pub(crate) fn method_templates(base: &str) -> Vec<(String, FnTemplate)> {
     REG.with(|r| {
         let reg = r.borrow();
