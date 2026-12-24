@@ -10,11 +10,13 @@
     k.check("same picture", ppm_diff(a, b)[0] == 0)
     sys.exit(k.summary())
 
+free_tcp_port() gives a port nobody listens on: parallel runs on one server must not share fixed ports.
 Kit.ok / Kit.bad print "  OK    label" / "  FAIL  label" (the lines testkit.sh prints) and count.
 Picture helpers: read_ppm, parse_ppm (bytes), parse_ppm_np (numpy array), write_ppm, ppm_to_png (PNG without any package), ppm_diff, ppm_crop, ppm_solid.
 """
 import os
 import shutil
+import socket
 import struct
 import tempfile
 import zlib
@@ -49,6 +51,12 @@ class Kit:
             shutil.rmtree(d, ignore_errors=True)
         print("%s: %d passed, %d failed" % (self.name, self.passed, self.failed))
         return 0 if self.failed == 0 else 1
+
+
+def free_tcp_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def parse_ppm(data):

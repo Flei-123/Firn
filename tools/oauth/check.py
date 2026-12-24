@@ -39,6 +39,8 @@ import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, '..', 'testkit'))
+from testkit import free_tcp_port
 DRV = sys.argv[1]
 RUNNER = shlex.split(os.environ.get('RUNNER', ''))
 FAILS = PASSES = SKIPS = 0
@@ -292,12 +294,13 @@ def test_c(idp, tmp):
     check(r.result == 0 and q.get('login_hint') == 'a@b.example' and q.get('prompt') == 'select_account',
           'extra authorize parameters arrive', q)
     s.cmd('CFG extra_auth ')
-    # localhost as the redirect host, a fixed port
+    # localhost as the redirect host, a chosen port
+    port = free_tcp_port()
     s.cmd('CFG redirect_host localhost')
-    s.cmd('CFG port 53917')
+    s.cmd('CFG port %d' % port)
     r = s.cmd('LOGIN 30000')
     q = [x for x in idp.log()['log'] if x['path'] == '/authorize'][-1]['query']
-    check(r.result == 0 and q['redirect_uri'] == 'http://localhost:53917/callback', 'redirect_host and port honoured', q)
+    check(r.result == 0 and q['redirect_uri'] == 'http://localhost:%d/callback' % port, 'redirect_host and port honoured', q)
     s.close()
 
 
