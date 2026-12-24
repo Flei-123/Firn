@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/patseq.fi -- sequence patterns (`[]`, `[a, ..]`, `[.., last]`,
+// `[a, ..rest]`) over fixed arrays, `Vec` and its views: type check, coverage
+// by length, lowering. Twin of compiler/src/match_seq.rs.
+//
+// A MU_SEQ node holds the items around the `..` as children, mu_a = the number
+// of items in front of the `..` (NONE: no `..`), mu_b = the rest name (NONE:
+// none). The type check adds mu_ei = element type and mu_lo = array length
+// (-1 for a `Vec`).
+
+import vec
+import types
+import fir
+import sema
+import pattern
+import patcheck
+import matchcover
+import pattests
+import lower
+
+export { check, cover_seq, test, bind }
+
+const NONE: u32 = 4294967295
+const CMP_EQ: u32 = 0
+const CMP_GE: u32 = 5
+const BIN_SUB: u32 = 1
+const VEC_LEN_OFFSET: u64 = 8
+
+// -------------------------------------------------------------- type check
+
+fn pos(s: *mut sema.Sema, pat: u32) -> u64 { return pattern.pat_mu_pos(sema.mu(s), pat) }
+
+// The element type of `ty` (NONE: no sequence), and its length if it is fixed.
+fn element_type(s: *mut sema.Sema, ty: u32, len: *mut i64) -> u32 {
+    let t: *mut types.Types = sema.table(s)
+    *len = 0 - 1
+    if types.ty_kind(t, ty) == types.K_ARR {
+        *len = types.ty_n(t, ty) as i64
+        return types.ty_a(t, ty)
+    }
+    if types.ty_kind(t, ty) == types.K_STRUCT && !sema.str_like(s, ty) {
+        return sema.sema_seq_elem(s, ty)
+    }
+    return NONE
+}
+
+fn check(s: *mut sema.Sema, pat: u32, ty: u32) {
+    let m: *mut pattern.Pat = sema.mu(s)
+    var len: i64 = 0
+    var elem: u32 = element_type(s, ty, &len)
+    if elem == NONE {
+        if !sema.is_error(s, ty) {
+            var t: [u8; 41] = "sequence pattern does not fit the type %t"
+            sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 41, (ty) as u64, 0, 0, 0)
+        }
+        elem = sema.sema_error_ty(s)
+    }
+    let count: u32 = pattern.pat_mu_slen(m, pat)
+    var k: u32 = 0
+    while k < count {
+        patcheck.pattern_check(s, pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat) + k), elem)
+        k = k + 1
+    }
+    let rest_at: u32 = pattern.pat_mu_a(m, pat)
+    if len >= 0 && (count as i64 > len || (rest_at == NONE && count as i64 != len)) {
+        var t: [u8; 45] = "the pattern has %d elements, the array has %d"
+        sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 45, (count) as u64, len as u64, 0, 0)
+    }
+    let name: u32 = pattern.pat_mu_b(m, pat)
+    if name != NONE {
+        var rest_ty: u32 = ty
+        if len >= 0 && count as i64 <= len {
+            rest_ty = types.new_ty(sema.table(s), types.K_ARR, elem, (len - count as i64) as u64)
+        }
+        sema.var_create(s, name, rest_ty)
+    }
+    pattern.pat_mu_retag(m, pat, pattern.MU_SEQ, rest_at, len)
+    pattern.pat_mu_ei_set(m, pat, elem)
+}
+
+// ---------------------------------------------------------------- coverage
+
+struct Lengths {
+    open: i64,
+    exact: i64,
+    fixed: i64,
+}
+
+// The lengths that behave differently under the patterns of the first column.
+fn lengths(m: *mut pattern.Pat, rows: *mut Vec[u32], n: usize, w: usize) -> Lengths {
+    var l: Lengths = Lengths { open: 0, exact: 0 - 1, fixed: 0 - 1 }
+    var r: usize = 0
+    while r < n {
+        let p: u32 = vec_at[u32](rows, r * w)
+        if p != NONE && pattern.pat_mu_kind(m, p) == pattern.MU_SEQ {
+            let count: i64 = pattern.pat_mu_slen(m, p) as i64
+            l.fixed = pattern.pat_mu_lo(m, p)
+            if pattern.pat_mu_a(m, p) == NONE {
+                if count > l.exact { l.exact = count }
+            } else if count > l.open {
+                l.open = count
+            }
+        }
+        r = r + 1
+    }
+    return l
+}
+
+// The columns one row contributes for sequences of `len` elements; false when
+// it does not accept that length.
+fn columns(m: *mut pattern.Pat, p: u32, len: u32, out: *mut Vec[u32]) -> bool {
+    if p == NONE || pattern.pat_mu_kind(m, p) != pattern.MU_SEQ {
+        if p != NONE && !pattern.pat_irrefutable(m, p) {
+            return false
+        }
+        var k: u32 = 0
+        while k < len {
+            vec_push[u32](out, NONE)
+            k = k + 1
+        }
+        return true
+    }
+    let count: u32 = pattern.pat_mu_slen(m, p)
+    var front: u32 = pattern.pat_mu_a(m, p)
+    if front == NONE {
+        if count != len {
+            return false
+        }
+        front = count
+    } else if count > len {
+        return false
+    }
+    let soff: u32 = pattern.pat_mu_soff(m, p)
+    var i: u32 = 0
+    while i < len {
+        if i < front {
+            vec_push[u32](out, pattern.pat_mu_child(m, soff + i))
+        } else if i >= len - (count - front) {
+            vec_push[u32](out, pattern.pat_mu_child(m, soff + count - (len - i)))
+        } else {
+            vec_push[u32](out, NONE)
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn cover_length(m: *mut pattern.Pat, rows: *mut Vec[u32], n: usize, w: usize, len: u32) -> bool {
+    var out: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&out)
+    var cnt: usize = 0
+    var r: usize = 0
+    while r < n {
+        if columns(m, vec_at[u32](rows, r * w), len, &out) {
+            var c: usize = 1
+            while c < w {
+                vec_push[u32](&out, vec_at[u32](rows, r * w + c))
+                c = c + 1
+            }
+            cnt = cnt + 1
+        }
+        r = r + 1
+    }
+    return matchcover.cover_all(m, &out, cnt, len as usize + w - 1)
+}
+
+// Coverage of a first column that holds sequence patterns.
+fn cover_seq(m: *mut pattern.Pat, rows: *mut Vec[u32], n: usize, w: usize) -> bool {
+    let l: Lengths = lengths(m, rows, n, w)
+    var first: i64 = 0
+    var last: i64 = l.open
+    if l.exact + 1 > last {
+        last = l.exact + 1
+    }
+    if l.fixed >= 0 {
+        // an array has one length; without an exact row only the ends matter
+        first = l.fixed
+        if l.exact < 0 && l.open < first {
+            first = l.open
+        }
+        last = first
+    }
+    var len: i64 = first
+    while len <= last {
+        if !cover_length(m, rows, n, w, len as u32) {
+            return false
+        }
+        len = len + 1
+    }
+    return true
+}
+
+// ---------------------------------------------------------------- lowering
+
+// Where the elements lie and how many there are.
+struct Elements {
+    data: u32,
+    len: u32,
+    size: u64,
+}
+
+fn elements(l: *mut lower.Lower, addr: u32, pat: u32) -> Elements {
+    let m: *mut pattern.Pat = lower.mul(l)
+    var size: u64 = types.size_of(lower.tf(l), pattern.pat_mu_ei(m, pat)) as u64
+    if size < 1 {
+        size = 1
+    }
+    let n: i64 = pattern.pat_mu_lo(m, pat)
+    if n >= 0 {
+        return Elements { data: addr, len: lower.constant(l, fir.T_U64, n as u64), size: size }
+    }
+    let data: u32 = lower.load(l, fir.T_PTR, addr)
+    let len: u32 = lower.load(l, fir.T_U64, lower.ptradd_const(l, addr, VEC_LEN_OFFSET))
+    return Elements { data: data, len: len, size: size }
+}
+
+// Address of item `i`: counted from the front, behind the `..` from the end.
+fn item_addr(l: *mut lower.Lower, all: *mut Elements, pat: u32, i: u32) -> u32 {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let rest_at: u32 = pattern.pat_mu_a(m, pat)
+    var index: u32 = 0
+    if rest_at != NONE && i >= rest_at {
+        let back: u32 = lower.constant(l, fir.T_U64, (pattern.pat_mu_slen(m, pat) - i) as u64)
+        index = lower.push(l, fir.O_BIN, fir.T_U64, all.len, back, BIN_SUB, 0, 0, 0)
+    } else {
+        index = lower.constant(l, fir.T_U64, i as u64)
+    }
+    return lower.elem_address(l, all.data, index, fir.T_U64, all.size)
+}
+
+fn item(l: *mut lower.Lower, pat: u32, i: u32) -> u32 {
+    let m: *mut pattern.Pat = lower.mul(l)
+    return pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat) + i)
+}
+
+// Length test first, then the refutable items.
+fn test(l: *mut lower.Lower, addr: u32, pat: u32, fail: u32) {
+    let m: *mut pattern.Pat = lower.mul(l)
+    var all: Elements = elements(l, addr, pat)
+    let count: u32 = pattern.pat_mu_slen(m, pat)
+    let open: bool = pattern.pat_mu_a(m, pat) != NONE
+    if pattern.pat_mu_lo(m, pat) < 0 && !(open && count == 0) {
+        var op: u32 = CMP_EQ
+        if open {
+            op = CMP_GE
+        }
+        pattests.require_cmp(l, op, fir.T_U64, all.len, count as u64, fail)
+    }
+    var i: u32 = 0
+    while i < count {
+        if !pattern.pat_irrefutable(m, item(l, pat, i)) {
+            let at: u32 = item_addr(l, &all, pat, i)
+            pattests.test_at(l, at, item(l, pat, i), pattern.pat_mu_ei(m, pat), fail)
+        }
+        i = i + 1
+    }
+}
+
+// `..name`: the elements in the middle, as a sub-array or a view of the `Vec`.
+fn rest_addr(l: *mut lower.Lower, all: *mut Elements, pat: u32) -> u32 {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let at: u32 = lower.constant(l, fir.T_U64, pattern.pat_mu_a(m, pat) as u64)
+    let start: u32 = lower.elem_address(l, all.data, at, fir.T_U64, all.size)
+    if pattern.pat_mu_lo(m, pat) >= 0 {
+        return start
+    }
+    let taken: u32 = lower.constant(l, fir.T_U64, pattern.pat_mu_slen(m, pat) as u64)
+    let len: u32 = lower.push(l, fir.O_BIN, fir.T_U64, all.len, taken, BIN_SUB, 0, 0, 0)
+    // {ptr, len, cap = 0}: a view does not own its elements
+    let view: u32 = lower.alloca(l, 24, 8)
+    lower.store(l, fir.T_PTR, view, start)
+    lower.store(l, fir.T_U64, lower.ptradd_const(l, view, VEC_LEN_OFFSET), len)
+    let cap_at: u32 = lower.ptradd_const(l, view, 2 * VEC_LEN_OFFSET)
+    lower.store(l, fir.T_U64, cap_at, lower.constant(l, fir.T_U64, 0))
+    return view
+}
+
+fn binds_a_name(l: *mut lower.Lower, pat: u32) -> bool {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let kind: u32 = pattern.pat_mu_kind(m, pat)
+    if kind == pattern.MU_BIND || kind == pattern.MU_AT || (kind == pattern.MU_SEQ && pattern.pat_mu_b(m, pat) != NONE) {
+        return true
+    }
+    if !pattern.pat_has_children(kind) {
+        return false
+    }
+    var k: u32 = 0
+    while k < pattern.pat_mu_slen(m, pat) {
+        if binds_a_name(l, pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat) + k)) {
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+fn bind(l: *mut lower.Lower, addr: u32, pat: u32) {
+    if !binds_a_name(l, pat) {
+        return
+    }
+    let m: *mut pattern.Pat = lower.mul(l)
+    var all: Elements = elements(l, addr, pat)
+    var i: u32 = 0
+    while i < pattern.pat_mu_slen(m, pat) {
+        if binds_a_name(l, item(l, pat, i)) {
+            let at: u32 = item_addr(l, &all, pat, i)
+            pattests.bind(l, at, item(l, pat, i), pattern.pat_mu_ei(m, pat))
+        }
+        i = i + 1
+    }
+    if pattern.pat_mu_b(m, pat) != NONE {
+        lower.create(l, pattern.pat_mu_b(m, pat), rest_addr(l, &all, pat))
+    }
+}

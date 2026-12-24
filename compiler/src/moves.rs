@@ -624,6 +624,9 @@ impl<'a> Walk<'a> {
                 }
             }
             Pattern::At { sub, .. } => self.check_payload_binds(sub, ty),
+            Pattern::Seq { items, shape: Some(shape), .. } => {
+                items.iter().for_each(|i| self.check_field_bind(i, &shape.elem));
+            }
             Pattern::Or(alts, _) => alts.iter().for_each(|a| self.check_payload_binds(a, ty)),
             _ => {}
         }

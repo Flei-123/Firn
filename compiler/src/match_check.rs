@@ -35,6 +35,7 @@ pub(crate) fn check(ck: &mut Checker, pat: &mut Pattern, ty: &Type) {
         Pattern::Range { lo, hi, span, .. } => range(ck, (*lo, *hi), ty, *span),
         Pattern::Text(_, span) => text(ck, ty, *span),
         Pattern::Tuple(..) => tuple(ck, pat, ty),
+        Pattern::Seq { .. } => crate::match_seq::check(ck, pat, ty),
         Pattern::Struct { .. } => structure(ck, pat, ty),
         Pattern::Variant { .. } => variant(ck, pat, ty),
     }

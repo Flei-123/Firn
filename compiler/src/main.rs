@@ -16,6 +16,7 @@ mod match_leave;
 mod pattern_stmt;
 mod match_parse;
 mod match_pattern;
+mod match_seq;
 mod match_shape;
 mod darwin;
 mod layout_attrs;

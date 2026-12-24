@@ -142,6 +142,7 @@ fn plan_pattern(pat: &Pattern, shape: Option<&EnumDef>) -> ArmPlan {
         Pattern::Wild(_) | Pattern::Bind(..) => any_key(false),
         // Gone after the type check (match_check.rs); never reaches the lowering.
         Pattern::Const(..) | Pattern::Tuple(..) | Pattern::Struct { .. } | Pattern::Text(..) => any_key(true),
+        Pattern::Seq { .. } => any_key(!pat.is_irrefutable()),
         Pattern::At { sub, .. } => plan_pattern(sub, shape),
         Pattern::Int(v, _) => ArmPlan { keys: Some(vec![*v]), needs_test: false },
         Pattern::Bool(b, _) => ArmPlan { keys: Some(vec![i128::from(*b)]), needs_test: false },
@@ -378,7 +379,7 @@ fn require(lo: &mut Lower, cond: Val, fail: BlockId) {
     lo.cur = next;
 }
 
-fn require_cmp(lo: &mut Lower, op: CmpOp, ty: FTy, a: Val, b: i128, fail: BlockId) {
+pub(crate) fn require_cmp(lo: &mut Lower, op: CmpOp, ty: FTy, a: Val, b: i128, fail: BlockId) {
     let k = lo.constant(ty, b);
     let c = lo.push(FTy::Bool, Op::Cmp { op, ty, a, b: k });
     require(lo, c, fail);
@@ -390,6 +391,7 @@ fn emit_tests(lo: &mut Lower, subject: &Scrutinee, pat: &Pattern, fail: BlockId)
     match pat {
         Pattern::Wild(_) | Pattern::Bind(..) | Pattern::Int(..) | Pattern::Bool(..) => Some(()),
         Pattern::At { sub, .. } => emit_tests(lo, subject, sub, fail),
+        Pattern::Seq { .. } => crate::match_seq::test(lo, subject.addr, pat, fail),
         Pattern::Range { lo: rlo, hi, inclusive, .. } => {
             let last = if *inclusive { *hi } else { *hi - 1 };
             require_cmp(lo, CmpOp::Ge, subject.key_fty, subject.key, *rlo, fail);
@@ -470,10 +472,11 @@ fn emit_field_tests(lo: &mut Lower, addr: Val, v: &VariantDef, subs: &[Pattern],
 }
 
 /// Tests the value of type `ty` at `addr` against `pat`.
-fn emit_sub_test(lo: &mut Lower, addr: Val, pat: &Pattern, ty: &Type, fail: BlockId) -> Option<()> {
+pub(crate) fn emit_sub_test(lo: &mut Lower, addr: Val, pat: &Pattern, ty: &Type, fail: BlockId) -> Option<()> {
     match pat {
         Pattern::Wild(_) | Pattern::Bind(..) => Some(()),
         Pattern::At { sub, .. } => emit_sub_test(lo, addr, sub, ty, fail),
+        Pattern::Seq { .. } => crate::match_seq::test(lo, addr, pat, fail),
         Pattern::Const(_, sp) | Pattern::Tuple(_, sp) => lo.ice(*sp, "unresolved pattern"),
         Pattern::Struct { span, .. } => lo.ice(*span, "unresolved struct pattern"),
         // The parser builds `A | B` only at the top of an arm.
@@ -519,9 +522,10 @@ fn emit_sub_test(lo: &mut Lower, addr: Val, pat: &Pattern, ty: &Type, fail: Bloc
 
 /// Bindings of a pattern: every binding is the ADDRESS of the matched value
 /// (enum values live in memory, bindings are immutable).
-fn bind_pattern(lo: &mut Lower, addr: Val, pat: &Pattern, ty: &Type) {
+pub(crate) fn bind_pattern(lo: &mut Lower, addr: Val, pat: &Pattern, ty: &Type) {
     match pat {
         Pattern::Bind(name, _) => lo.declare(name, addr),
+        Pattern::Seq { .. } => crate::match_seq::bind(lo, addr, pat),
         Pattern::At { name, sub, .. } => {
             lo.declare(name, addr);
             bind_pattern(lo, addr, sub, ty);

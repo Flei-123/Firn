@@ -71,7 +71,8 @@ impl<'a> Parser<'a> {
     /// name and tuple forms cannot express?
     pub(crate) fn at_pattern_head(&self) -> bool {
         match self.kind() {
-            TokKind::LBracket => true,
+            TokKind::LBracket | TokKind::Int(_) | TokKind::Str(..) => true,
+            TokKind::KwTrue | TokKind::KwFalse | TokKind::Minus => true,
             TokKind::LParen => self.tuple_needs_match(),
             TokKind::Ident(n) => n == NONE || self.name_continues(self.pos),
             _ => false,
