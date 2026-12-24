@@ -17,6 +17,11 @@ Pipeline: `lexer` (text passes: `derive*`, `csalias`, `prelude`, `genspan`) ->
 Interfaces: `iface` (registry, checks, `dyn I`), `ifacegen` (contract of generic interface
 methods), `genmethod` (solves them per call), `assoc` (associated types).
 
+`for` over a value: `forloop` (rewrites the marker once the type is known), `forcount`
+(counting loop), `fortree` (tree helpers), `chainscan` (which iteration libraries to
+load), `oncall` (methods made per call). Twin of `compiler/src/forloop/`; tests
+`tests/75??_*.fi`.
+
 Gates: `tools/diff_c0c1.sh` (includes `tools/firnc1_debt.sh`, the ratchet of
 skipped tests), `tools/fixpoint.sh`, and the `tools/*_compare.sh` scripts that
 compare each stage with firnc0.

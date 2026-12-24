@@ -13,4 +13,4 @@ type of the source is known the marker becomes a concrete loop.
 | `drain.rs` | `next` loop for iterators and values with `iter` / `pairs` |
 
 Sequence intrinsics (`__each_len`, element access) stay in `../foreach.rs`.
-Twin in firnc1: `lib/firnc1/forloop.fi`. Tests: `tests/75??_for_*.fi`, `tools/langprobe/iteration.probe`.
+Twin in firnc1: `lib/firnc1/forloop.fi`. Tests: `tests/75??_*.fi`, the gate in `mod.rs`, `tools/langprobe/iteration.probe`.

@@ -1822,30 +1822,37 @@ follow the `..` directly. The loop stops after the iteration with `i == b`
 `tests/2001_for_inclusive.fi`. Compile-time (`comptime`) loops and the
 self-hosted compiler (`firnc1`) know `..=` too.
 
-**Round REF4 (element loop).** `for x in array { ... }` walks the elements of a
-fixed size array: `x` is an immutable copy of the element (so the element type
-must be trivial -- a value with a `drop` cannot be moved out of an array).
-The array can be a local, a field path, `*p`, an array behind `&` / `inout`;
-the parser turns it into `for __each#N in 0 as usize..__each_len(a) { let x =
-a[__each#N]; ... }` (`compiler/src/foreach.rs`), `__each_len` being a `usize`
-constant. The loop reads the sequence twice, so anything that is not a place (a
-call, a `str` literal) is bound once around the loop: `{ let s = f(); for x in s
-{ .. } }`. A `Vec` returned by the call is not freed for you (as with `let`).
-`for c in "text"` yields the bytes. `break` and `continue` work as in every `for`. The self-hosted compiler (`firnc1`) does the
-same desugaring in its parser (`for_each`) and knows `__each_len` in the type
-checker and the lowering. Proof: `tests/2008_for_each.fi`,
-`tests/neg/for_each_*.fi`.
+**`for` over a value (one mechanism, both compilers).** `for x in e { }` takes
+apart from a range: a fixed array, a `Vec` or view, a `str`, a map or set (`Map`,
+`Set`, `Dict`, `BMap`, `BSet`), a value with `next(*mut self) -> Option[T]` (an
+iterator) and a value with `iter(*self)` that returns an iterator. Methods are
+found by name; no interface is needed. The parser only leaves a marker loop; once
+the type of `e` is known it becomes a counting loop (array, `Vec`, `str`,
+`enumerate(v)`, `zip(a, b)`) or a `next` loop (`compiler/src/forloop/`,
+`lib/firnc1/forloop.fi`).
 
-**r664 (`for` over `Vec` and `str`, stage 0 only).** The same desugar walks a
-`Vec[T]` (`x` = copy of the element, `T` scalar or plain struct) and a `str`
-(the BYTES, `u8` -- not code points). The sequence can be a local, a field path,
-`*p` or a `&` / `inout` parameter. The hidden counter is the ONLY thing that
-may index a Vec/str (no bounds check, so `v[i]` by hand stays an error "index
-on the non-array type Vec__i32"). The length is read once when the loop starts:
-do not push to / clear the Vec inside the body. `firnc1` does NOT know this yet
-(tests carry `// firnc1_skip:`, which `self_compare`/`sema_compare`/`fir_compare`/
-`types_compare` honour). Proof: `tests/3761_for_in_vec_str.fi`,
-`tests/neg/for_in_*.fi`, example `examples/vs_python/lang/for_in_vec.fi`.
+* A counting loop reads the length once when it starts (do not push to or clear
+  the `Vec` inside). `x` is a copy of the element, so it must be trivial; a
+  sequence that is not a place (a call, a literal) is bound once around the loop.
+  `for c in "text"` yields the bytes. A walked `Vec` returned by a call is not
+  freed for you (as with `let`).
+* `for k in m` walks the keys (matching `k in m`), `for (k, v) in m` the pairs.
+  The keys of `BMap` / `BSet` are spans (`std.str.Span`). The order is that of the
+  table; do not add to or remove from the collection inside the loop.
+* Every tuple pattern unpacks the item: `for (i, (a, b)) in v.iter().enumerate()`.
+* A struct literal cannot stand in the head (bind it first).
+* `break` and `continue` work as in every `for`.
+
+**Chains (`lib/std/iter.fi`).** `v.iter()`, `m.iter()`, a range in parentheses and
+a value of a type with `impl Iterator` offer the lazy adapters `map filter take
+skip take_while skip_while enumerate zip chain step_by rev flat_map` and the ends
+`collect fold sum count min max any all find first last join each`. `v.chunks(n)`
+and `v.windows(n)` start chains of `Vec`s. `v.map(f)` / `v.filter(f)` on a `Vec`
+stay eager. `rev` needs `next_back`: ranges, `Vec`s, and `map` / `filter` /
+`chain` over them. A chain consumed where it is built collects no intermediate
+`Vec`. Proof: `tests/75??_*.fi`, `tests/neg/751?_*.fi`, `tests/2008_for_each.fi`,
+`tests/3761_for_in_vec_str.fi`, `tests/3921_for_enumerate_zip.fi`,
+`tools/langprobe/iteration.probe`.
 
 **r1646 (field access through a pointer, index with any integer type).** (a) `p.f` with `p: *T` / `*mut T` (a struct) is `(*p).f`, also as an assignment target (`self.n += 1`, `q.n = 3`) and nested (`pp.a.n = 9`); one level only, a `**T` is not followed; the unsafe rule is that of `(*p).f`; a pointer to a non-struct still gives "field access on the non-struct type *i32". The pointer variable may be bound with `let`: the write goes to the target. (b) An array index may have ANY integer type up to 64 bits (`v[i]` with `i: i32` / `u32` / `i64` / `u8`): the value is converted to `usize` (sign-extended for signed types), so a negative index becomes a huge `usize` and the bounds check traps (dev-fast, release-safe); `release-fast` has no check, as for every index. A literal index is still checked at compile time. A non-integer index is an error ("index must be an integer of at most 64 bits"). (`Vec` / `str` indices keep their Python negative-from-the-end rule.) Proof: `tests/6840_auto_deref_field.fi`, `tests/6841_index_any_integer.fi`, `tests/6842_index_negative_traps.fi`, `tests/neg/6840_index_float.fi`, `tests/neg/6841_field_through_int_pointer.fi`.
 
@@ -1883,14 +1890,9 @@ NOT supported: `{x!r}`, `#` on floats (kept point), fill outside the BMP, `f` of
 
 **r666 (`for` with `enumerate` / `zip`).** `for (i, x) in enumerate(v) { }` binds
 `i: usize` and a copy `x` of the element; `for (x, y) in zip(a, b) { }` walks to the
-SHORTER length. Both desugar like `for x in v` (`foreach.rs::build_pair`, firnc1
-`for_pair`): `for __each#N in 0..len { let i = __each#N; let x = v[__each#N]; .. }`.
-`v`/`a`/`b` can be a Vec, array or str and must be a place without calls. **r708:** any
-tuple pattern works too: `for (a, b) in vec_of_tuples { }`, `for (x, y, z) in v`, `_`,
-nested `for (i, (a, b)) in enumerate(v)` / `for (a, (b, c)) in v` -- the element is
-taken apart like `let (a, b) = e` (hidden `__tup#k#n`, the size is checked). Without
-`enumerate`/`zip` the whole pattern belongs to the element. `break`/`continue` work.
-Proof: `tests/3921_for_enumerate_zip.fi`, `tests/3980`, `tests/3981`, `tests/neg/for_*.fi`.
+SHORTER length. `v`/`a`/`b` can be a Vec, array or str and must be a place without
+calls (`foreach.rs`, firnc1 `forcount.fi`). Proof: `tests/3921_for_enumerate_zip.fi`,
+`tests/3980`, `tests/3981`, `tests/neg/for_*.fi`.
 **f-string `{x!r}` (r708):** `{s!r}` shows a str like Python's `repr` (single quotes, double
 quotes if the text holds `'` but no `"`, `\\ \n \r \t \xNN` escapes); numbers and bool are
 unchanged; `{s!r:>8}` / `{s!r:<8s}` take a spec (no other type), `{x!s}` is a no-op.

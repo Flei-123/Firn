@@ -22,7 +22,7 @@ describe the language before the generics-inference (C2) work lands.
 11. `Option[T]` is built with `opt_some[T](v)` / `opt_none[T]()` and read with `??` or `if let Some(x) = o { .. }`.
 12. `println(s)` and `print(s)` take only `str`. Format with an f-string: `println(f"x = {x}")`. Numbers have `.to_str()`.
 13. f-string holes cannot contain `"`, `{` or `}`: compute the value first, then interpolate a plain name.
-14. Ranges are `0..n` (exclusive) and `0..=n` (inclusive); `for i in 0..n { .. }`; `for x in v { .. }` walks a `Vec`.
+14. Ranges are `0..n` (exclusive) and `0..=n` (inclusive); `for i in 0..n { .. }`; `for x in v { .. }` walks a `Vec`, a map, a set or an iterator (section 7.1).
 15. `Vec`, `Map`, `Set` need no import. `Vec[T].new()` then `v.push(x)`; `v.len()` is `usize`; `v.get(i)` returns `0` when out of range.
 16. Map and Set keys must be integers (scalar types). For text keys use `std.dict` (`Dict[V]`).
 17. `Vec` and `rt.Buf` are MOVE-ONLY: `let w = v`, passing `v` by value, and `",".join(v)` consume `v`. Pass `&v` to lend it.
@@ -578,7 +578,8 @@ big six
 - No `loop`, no `do..while`, no C-style `for`. Use `while true { .. }` with `break`.
 - `if` as an expression needs `else`. A branch may hold statements followed by a final value expression (the last expression without `return` is the branch value); `match` as an expression works the same way.
 - `for x in v` walks a `Vec` (by value for scalars); `for c in s` walks the BYTES of a `str`. Use `for i in 0..v.len()` for indexes.
-- `for x in e` takes a variable, a range, a call (`for row in text.split("\n")`) or a `str` literal. A `Vec` returned by the call is not freed; bind it with `let` if you need to free it.
+- `for x in e` takes a range, an array, a `Vec` or view, a `str`, a call (`for row in text.split("\n")`), a map or set, or an iterator (section 7.1). A `Vec` returned by the call is not freed; bind it with `let` if you need to free it.
+- A struct literal cannot stand in a `for` head: `let c = Count { n: 3 }` first, then `for x in c`.
 - `break`/`continue` have no labels.
 - `x in v` tests membership in a fixed array, `Vec`, `Set`, `Map` (keys), `str` (substring) or any type with `contains`/`has`; negate as `!(x in v)` (there is no `not in`). `a.len()` also works on a fixed array.
 
@@ -624,6 +625,54 @@ fn main() {
         i += 1
     }
 }
+```
+
+### 7.1 Iteration: what `for` walks, and lazy chains
+
+`for x in e` walks a range, an array, a `Vec` or view, a `str`, a map or set, a value with
+`next(*mut self) -> Option[T]` (an iterator) or a value with `iter(*self)` that returns one.
+`for k in m` walks the keys, `for (k, v) in m` the pairs; every tuple is unpacked in the loop head.
+
+A chain starts with `v.iter()`, a range in parentheses or a value of a type with `impl Iterator`.
+Adapters are lazy (`map filter take skip take_while skip_while enumerate zip chain step_by rev
+flat_map`), ends run it (`collect fold sum count min max any all find first last join each`).
+`v.map(f)` and `v.filter(f)` directly on a `Vec` stay eager and return a `Vec`. `rev` works on
+ranges, `Vec`s and `map`/`filter`/`chain` over them, not on `step_by` (write `rev().step_by(n)`).
+
+```firn
+struct Evens { n: i32 }
+impl Iterator for Evens {
+    type Item = i32
+    fn next(*mut self) -> Option[i32] {
+        self.n += 2
+        return Some(self.n)
+    }
+}
+
+fn main() {
+    var v = Vec[i32].new()
+    for i in 0..10 { v.push(i) }
+    let odd_squares = v.iter().filter(|x| x % 2 == 1).map(|x| x * x).take(3).collect()
+    for (i, x) in odd_squares.iter().enumerate() { println(f"{i}:{x}") }
+    for c in v.chunks(4) { println(f"chunk of {c.len()}") }
+    println(f"{(0..10).rev().step_by(3).count()} {v.iter().sum()}")
+    println(Evens { n: 0 }.take(3).map(|x| x.to_str()).join(" "))
+    var m = Map[u32, u32].new()
+    m.set(1, 10)
+    for (k, val) in m { println(f"{k}={val}") }
+}
+```
+
+```output
+0:1
+1:9
+2:25
+chunk of 4
+chunk of 4
+chunk of 2
+4 45
+2 4 6
+1=10
 ```
 
 ## 8. Strings and f-strings
@@ -1051,7 +1100,7 @@ chunk 2 17
 hello|world
 ```
 
-There is no `chunks()`, `windows()` or iterator chain: step through a view with a `while off < n` loop as above, and build results with `[f(x) for x in w]` (declared `Vec[T]` target), `v.map(|x| ..)`, `v.filter(|x| ..)` (section 5.1) or a `for` loop.
+`v.chunks(n)` and `v.windows(n)` give the pieces as an iterator (section 7.1).
 
 ## 12. Common std modules
 
@@ -1429,8 +1478,6 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 | `println!("{}", x)` | no macros | `println(f"{x}")` |
 | `println(x)` with a number | `println` takes `str` | `println(f"{x}")` or `println(x.to_str())` |
 | `v.get(i)` with an `i32` variable | `get` takes `usize` | `v.get(i as usize)`, `v[i]`, or `for x in v` |
-| `for p in s.split(",")` (a call after `in`) | `for` needs a variable | `let parts = s.split(",")` then `for p in parts` |
-| `x.iter().map(..).collect()` | no iterator chain | `v.map(\|x\| ..)` / `v.filter(\|x\| ..)` (section 5.1) or a `for` loop |
 | `let o = None` | `None` needs the element type from the context | `let o: Option[i32] = None` or `opt_none[i32]()` |
 | `impl Trait for T { }` with `self` | interfaces use `*self` | `impl Shape for Sq { fn area(*self) -> f64 { .. } }` |
 | `struct P { pub x: i32; }`, `var x: i32` in a field | fields are `name: T,` | `struct P { x: i32, y: i32 }` |
