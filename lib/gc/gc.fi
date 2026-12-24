@@ -5056,24 +5056,54 @@ fn __thread_state_report(z: u64) {
     __thread_unlock_raw(st + S_REGSPERRE)
     let sp: u64 = __gc_sp_below(0)
     __gc_st64(tcb + FT_SP, sp)
-    __gc_st64(tcb + FT_STATE, z)
+    __thread_state_set(tcb, z)
+}
+
+// Every state change is published with a locked swap: what the thread wrote
+// before (stack pointer, registers, result, free lists) is visible to whoever
+// reads the state (aarch64 reorders plain stores), and the store cannot be
+// passed by a later load of S_STOPP.
+fn __thread_state_set(tcb: u64, z: u64) {
+    __thread_swap(tcb + FT_STATE, z)
 }
 
 fn __thread_blocked_an() {
     __thread_state_report(Z_BLOCKED)
 }
 
-// Back into state RUNNING. The order matters: FIRST make it visible that we
-// are computing again, THEN check whether the world stands. In the reverse
-// order a stop could begin between the check and the state change, and this
-// thread would keep running during the root scan.
+// Back into state RUNNING from blocked.
 fn __thread_blocked_out() {
-    let tcb: u64 = __thread_tcb()
-    if tcb == 0 {
-        return
+    if __thread_tcb() != 0 {
+        __thread_resume(Z_BLOCKED)
     }
-    __gc_st64(tcb + FT_STATE, Z_LAUFEND)
-    __thread_safepoint()
+}
+
+// Waits out a stop and counts as running again. Precondition: the state is `z`
+// (parked or blocked) and FT_SP / FT_REGS describe the frames below, which stay
+// valid while this thread only waits here.
+//
+// The handshake with `__gc_stw_an` (both sides: locked write, then locked
+// read): publish RUNNING FIRST, THEN look for a stop. A stop that began in
+// between either sees us running or is seen by us -- never neither, also when
+// it is the next stop right after the one we just waited for.
+fn __thread_resume(z: u64) {
+    let st: u64 = __gc_state() as u64
+    let tcb: u64 = __thread_tcb()
+    var running: bool = false
+    while !running {
+        while __gc_ld64(st + S_STOPP) != 0 {
+            __thread_futex_wait(st + S_STOPP, 1)
+        }
+        if tcb == 0 {
+            return
+        }
+        __thread_state_set(tcb, Z_LAUFEND)
+        let stop: u64 = __atomic_add((st + S_STOPP) as *mut u64, 0)
+        running = stop == 0
+        if !running {
+            __thread_state_set(tcb, z)
+        }
+    }
 }
 
 // --------------------------------------------------------------- Safepoint
@@ -5087,15 +5117,8 @@ fn __thread_safepoint() {
 }
 
 fn __thread_park() {
-    let st: u64 = __gc_state() as u64
     __thread_state_report(Z_GEPARKT)
-    while __gc_ld64(st + S_STOPP) != 0 {
-        __thread_futex_wait(st + S_STOPP, 1)
-    }
-    let tcb: u64 = __thread_tcb()
-    if tcb != 0 {
-        __gc_st64(tcb + FT_STATE, Z_LAUFEND)
-    }
+    __thread_resume(Z_GEPARKT)
 }
 
 // Public: this belongs into a long compute loop without allocation,
@@ -5142,26 +5165,12 @@ fn __gc_stw_an() {
         return
     }
     let t0: u64 = __gc_now_ns()
-    __gc_st64(st + S_STOPP, 1)
+    __thread_swap(st + S_STOPP, 1)
     let slf: u64 = __thread_tcb()
-    let tab: u64 = __gc_ld64(st + S_THREAD_TAB)
-    let hi: u64 = __gc_ld64(st + S_THREAD_HI)
-    var i: u64 = 0
-    while i < hi {
-        let t: u64 = tab + i * FT_BYTES
-        if t != slf {
-            var n: u64 = 0
-            while __gc_ld64(t + FT_STATE) == Z_LAUFEND {
-                n = n + 1
-                if n > 16 {
-                    __thread_yield()
-                    if slf == 0 && (n & 4095) == 0 {
-                        __gc_stw_orphan_check(t0)
-                    }
-                }
-            }
-        }
-        i = i + 1
+    // Repeat until a whole pass found nobody running: a thread that still ran
+    // during a pass may have started a child in a slot the pass had passed
+    // already, or above the high-water mark it had read.
+    while __gc_stw_wait_pass(st, slf, t0) {
     }
     let t1: u64 = __gc_now_ns()
     var d: u64 = 0
@@ -5174,6 +5183,44 @@ fn __gc_stw_an() {
         __gc_st64(st + S_STW_MAX, d)
     }
     __gc_st64(st + S_STW_T0, t1)
+}
+
+// One pass over the thread table. True = at least one thread was still running.
+fn __gc_stw_wait_pass(st: u64, slf: u64, t0: u64) -> bool {
+    let tab: u64 = __gc_ld64(st + S_THREAD_TAB)
+    let hi: u64 = __gc_ld64(st + S_THREAD_HI)
+    var waited: bool = false
+    var i: u64 = 0
+    while i < hi {
+        let t: u64 = tab + i * FT_BYTES
+        if t != slf && __gc_stw_wait_thread(t, slf, t0) {
+            waited = true
+        }
+        i = i + 1
+    }
+    return waited
+}
+
+// Spins until thread `t` no longer counts as running. True = it had to wait.
+fn __gc_stw_wait_thread(t: u64, slf: u64, t0: u64) -> bool {
+    var n: u64 = 0
+    while __gc_thread_running(t) {
+        n = n + 1
+        if n > 16 {
+            __thread_yield()
+            if slf == 0 && (n & 4095) == 0 {
+                __gc_stw_orphan_check(t0)
+            }
+        }
+    }
+    return n != 0
+}
+
+// The plain load keeps the spinning cheap; "not running" is confirmed with a
+// locked read, which orders all later reads of the thread's state behind its
+// publication (see __thread_state_set).
+fn __gc_thread_running(t: u64) -> bool {
+    return __gc_ld64(t + FT_STATE) == Z_LAUFEND || __atomic_add((t + FT_STATE) as *mut u64, 0) == Z_LAUFEND
 }
 
 fn __gc_stw_orphan_check(t0: u64) {
@@ -5198,7 +5245,9 @@ fn __gc_stw_out() {
             __gc_st64(st + S_STW_WORK_MAX, d)
         }
     }
-    __gc_st64(st + S_STOPP, 0)
+    // Release: what the collector changed (free lists, colors, phase) is visible
+    // to a thread that reads 0 here.
+    __thread_swap(st + S_STOPP, 0)
     __thread_futex_wake(st + S_STOPP, THREAD_MAX)
 }
 
@@ -5270,7 +5319,7 @@ fn __thread_slot_free(tcb: u64) {
     __gc_st64(tcb + FT_BOTTOM, 0)
     __gc_st64(tcb + FT_RES, 0)
     __gc_st64(tcb + FT_DETACH, 0)
-    __gc_st64(tcb + FT_STATE, Z_FREE)
+    __thread_state_set(tcb, Z_FREE)
     if sp != 0 {
         __gc_munmap(sp, n)
     }
@@ -5565,7 +5614,7 @@ fn thread_attach() -> bool {
         k = k + 1
     }
     // Host mode from the first moment: a collection may scan [sp, bottom) right away.
-    __gc_st64(tcb + FT_STATE, Z_BLOCKED)
+    __thread_state_set(tcb, Z_BLOCKED)
     __atomic_add((st + S_THREAD_N) as *mut u64, 1)
     __gc_st64(st + S_THREAD_TOTAL, __gc_ld64(st + S_THREAD_TOTAL) + 1)
     __gc_st64(st + S_MULTI, 1)
@@ -5683,7 +5732,7 @@ fn thread_host_detach() -> bool {
     __gc_st64(tcb + FT_TID, 0)
     __gc_st64(tcb + FT_DETACH, 1)
     syscall(SYS_ARCH_PRCTL, ARCH_SET_FS, 0, 0, 0, 0, 0)
-    __gc_st64(tcb + FT_STATE, Z_DEAD)
+    __thread_state_set(tcb, Z_DEAD)
     __atomic_add((st + S_THREAD_N) as *mut u64, THREAD_MINUS1)
     return true
 }
@@ -5700,7 +5749,7 @@ fn __thread_entry(tcb: u64) -> i32 {
     // Give the local free lists back, otherwise their blocks would be neither
     // free nor used until the next sweep.
     __thread_lists_back_locked(tcb)
-    __gc_st64(tcb + FT_STATE, Z_DEAD)
+    __thread_state_set(tcb, Z_DEAD)
     let st: u64 = __gc_state() as u64
     __atomic_add((st + S_THREAD_N) as *mut u64, THREAD_MINUS1)
     return 0

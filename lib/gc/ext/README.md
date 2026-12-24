@@ -14,5 +14,8 @@ Overlays on top of `lib/gc/gc.fi`, loaded only for the `certus` GC profile
 
 Moving pointers inside a buffer without a barrier per store needs `__gc_move_span` afterwards.
 
+The thread-state protocol (publish state, park, resume, stop the world) exists once, in
+`gc.fi`: overlays must not redefine it (gate `certus_overlay_does_not_fork_the_stop_protocol`).
+
 Tests: `bash tools/gc_certus/run.sh` (tests/gc_certus/*.fi, part of `test.sh`),
 `cargo test --release gc_ext` in `compiler/`.

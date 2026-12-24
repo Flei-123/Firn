@@ -106,6 +106,22 @@ mod tests {
         assert!(s.contains("a < __gc_ld64(ci +% 32)"), "the parallel block lookup reads the data end");
     }
 
+    // The stop-the-world handshake exists once, in gc.fi: an overlay copy would
+    // silently keep the old protocol in the certus profile (r358).
+    #[test]
+    fn certus_overlay_does_not_fork_the_stop_protocol() {
+        const PROTOCOL: [&str; 10] = [
+            "__thread_state_report", "__thread_state_set", "__thread_blocked_out",
+            "__thread_resume", "__thread_park", "__thread_safepoint", "__thread_lock_slow",
+            "__gc_stw_an", "__gc_stw_out", "thread_init",
+        ];
+        for m in CERTUS {
+            for item in overlay::items(m.text) {
+                assert!(!PROTOCOL.contains(&item.name), "certus overlay redefines {}", item.name);
+            }
+        }
+    }
+
     #[test]
     fn certus_overlay_keeps_core_and_adds_api() {
         let core = include_str!("../../../lib/gc/gc.fi");

@@ -966,7 +966,7 @@ fn emit_inner(m: &Module, opts: WasmOptions) -> Result<Output, String> {
         if threaded {
             // Any thread may park at a safepoint or blocking wait while another
             // thread stops the world and scans its shadow stack.
-            for r in ["__thread_park", "__thread_blocked_an", "__thread_safepoint"] {
+            for r in ["__thread_park", "__thread_blocked_an", "__thread_resume", "__thread_safepoint"] {
                 if seen.contains(r) {
                     may_collect.insert(r.to_string());
                 }
