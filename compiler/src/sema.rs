@@ -2096,7 +2096,7 @@ constants declared before it, and '+ - * /'"
     /// Element type of a Vec / str sequence without reporting anything.
     fn seq_elem_quiet(&self, t: &Type) -> Option<Type> {
         let sidx = crate::foreach::seq_struct(&self.tcx, t)?;
-        if crate::strtype::is_str_like(&Type::Struct(sidx)) {
+        if crate::strtype::is_str_like(&Type::Struct(sidx)) || crate::textloop::is_byte_view(&self.tcx, sidx) {
             return Some(Type::U8);
         }
         let name = self.tcx.structs[sidx].name.clone();
@@ -2161,7 +2161,12 @@ constants declared before it, and '+ - * /'"
                 if matches!(&idx.kind, ExprKind::Ident(n) if n.starts_with(crate::foreach::HIDDEN))
                     && crate::foreach::seq_struct(&self.tcx, other).is_some() =>
             {
-                match crate::foreach::seq_elem(self, other) {
+                let element = if crate::textloop::walks_characters(other) {
+                    Some(Type::Char)
+                } else {
+                    crate::foreach::seq_elem(self, other)
+                };
+                match element {
                     Some(t) => t,
                     None => {
                         self.dg.error(
@@ -2324,6 +2329,7 @@ constants declared before it, and '+ - * /'"
             },
             // The suffix decides on its own and lets no context talk it out.
             ExprKind::FloatF32(_) => Type::F32,
+            ExprKind::Int(_) if crate::chartype::literal_is_char(e.span, hint) => Type::Char,
             ExprKind::Int(v) => match hint {
                 Some(t) if t.is_concrete_int() => {
                     if !lit_fits(*v, t) {
@@ -2339,6 +2345,14 @@ constants declared before it, and '+ - * /'"
                     t.clone()
                 }
                 Some(Type::Error) => Type::Error,
+                Some(Type::Char) => {
+                    self.dg.error_note(
+                        e.span,
+                        "a char is expected here, found a number",
+                        "write the character as 'x', or use 'char.from_u32(n)'",
+                    );
+                    Type::Error
+                }
                 Some(Type::Bool) => {
                     self.dg.error_note(
                         e.span,
@@ -2469,6 +2483,8 @@ constants declared before it, and '+ - * /'"
                     wrap_hint
                 } else if dst.is_concrete_int() {
                     Some(dst.clone())
+                } else if dst == Type::Char {
+                    crate::chartype::cast_source_hint(inner)
                 } else if dst == Type::Bool {
                     Some(Type::I64)
                 } else if dst.is_ptr() {
@@ -2536,6 +2552,9 @@ constants declared before it, and '+ - * /'"
                         ),
                     );
                     return Type::Error;
+                }
+                if src == Type::Char || dst == Type::Char {
+                    return crate::chartype::check_cast(self, e.span, &src, &dst);
                 }
                 let ok = cast_kind(&src) && cast_kind(&dst);
                 if !ok {
@@ -2856,6 +2875,7 @@ constants declared before it, and '+ - * /'"
             }
             let ok = lt.is_concrete_int()
                 || lt.is_float()
+                || lt == Type::Char
                 || (eq_only && (lt == Type::Bool || lt.is_ptr() || lt.is_fn()));
             if !ok {
                 self.dg.error(
@@ -2896,7 +2916,9 @@ constants declared before it, and '+ - * /'"
         // hint may name a floating point type as well -- that is what makes
         // `let x: f32 = 1.5 + 2.5` compute in f32.
         let want = float_want(self.probe(l), self.probe(r))
-            .or_else(|| hint.filter(|t| t.is_concrete_int() || t.is_float()).cloned());
+            .or_else(|| hint.filter(|t| t.is_concrete_int() || t.is_float()).cloned())
+            // `c + 1` is a mistake about `char`, not about the literal
+            .filter(|t| *t != Type::Char);
         let lt = self.expr(l, want.as_ref());
         let rt = self.expr(r, want.as_ref());
         if lt.is_error() || rt.is_error() {
@@ -3004,6 +3026,9 @@ constants declared before it, and '+ - * /'"
     /// lowering derives the very same target from the very same material
     /// (`lower::fmt_target`) — no side table between the phases.
     pub(crate) fn fmt_target(&mut self, name: &str, args: &[Expr], span: Span) -> Option<String> {
+        if crate::printany::is_show(name) {
+            return self.show_target(args, span);
+        }
         // r665: `io.fmt_spec(chain, x, spec)` -- the same resolution with a
         // format spec (packed literal, compiler/src/fmtspec.rs).
         if let Some(head) = fmt_spec_head(name) {
@@ -3019,6 +3044,7 @@ constants declared before it, and '+ - * /'"
                 _ if t.is_concrete_int() && t.is_signed() => ("fmt_spec_i", 'i'),
                 _ if t.is_concrete_int() => ("fmt_spec_u", 'i'),
                 Type::Bool => ("fmt_spec_bool", 's'),
+                Type::Char => ("fmt_spec_scalar", 's'),
                 Type::F64 => ("fmt_spec_f64", 'f'),
                 Type::F32 => ("fmt_spec_f32", 'f'),
                 _ if crate::strtype::is_str_like(&t) => ("fmt_spec_str", 's'),
@@ -3029,7 +3055,7 @@ constants declared before it, and '+ - * /'"
                             "an interpolation f\"{{…:spec}}\" cannot show a value of type {}",
                             self.tcx.name_of(other)
                         ),
-                        "integers, bool, f32, f64 and str work; for everything else turn it into text yourself",
+                        "integers, bool, char, f32, f64 and str work; for everything else turn it into text yourself",
                     );
                     return None;
                 }
@@ -3062,9 +3088,11 @@ constants declared before it, and '+ - * /'"
             _ if t.is_concrete_int() && t.is_signed() => "fmt_number",
             _ if t.is_concrete_int() => "fmt_u64",
             Type::Bool => "fmt_bool",
+            Type::Char => "fmt_scalar",
             Type::F64 => "fmt_f64",
             Type::F32 => "fmt_f32",
             _ if crate::strtype::is_str_like(&t) => "fmt_str",
+            _ if crate::printany::is_builder(&t, &self.tcx.name_of(&t)) => "fmt_append",
             other => {
                 self.dg.error_note(
                     span,
@@ -3078,6 +3106,27 @@ constants declared before it, and '+ - * /'"
             }
         };
         Some(format!("{}{}", head, step))
+    }
+
+    /// `io.show(x)`, the argument of `println` that is no `str` (printany.rs).
+    fn show_target(&mut self, args: &[Expr], span: Span) -> Option<String> {
+        let [value] = args else { return None };
+        let t = self.expr(value, None);
+        if t.is_error() {
+            return None;
+        }
+        if t.is_concrete_int() {
+            self.widen.insert(value.id);
+        }
+        let step = crate::printany::show_step(&t, &self.tcx.name_of(&t));
+        if step.is_none() {
+            self.dg.error_note(
+                span,
+                format!("cannot print a value of type {}", self.tcx.name_of(&t)),
+                "integers, bool, char, f32, f64 and str print; for everything else turn it into text yourself",
+            );
+        }
+        step.map(str::to_string)
     }
 
     fn call(&mut self, name: &str, args: &[Expr], nspan: Span, espan: Span) -> Type {
@@ -3927,6 +3976,7 @@ pub(crate) fn prim_type(name: &str) -> Option<Type> {
         "usize" => Type::Usize,
         "isize" => Type::Isize,
         "bool" => Type::Bool,
+        "char" => Type::Char,
         "f64" => Type::F64,
         "f32" => Type::F32,
         // ROUND 82 (simd.rs, SPEC 8.7): the 128-bit vector register.
@@ -4751,7 +4801,6 @@ mod tests {
             ("byte", "u8"),
             ("ushort", "u16"),
             ("uint", "u32"),
-            ("char", "u32"),
             ("ulong", "u64"),
             ("double", "f64"),
             // ROUND 71: `float` is given out now, and it means `f32`.

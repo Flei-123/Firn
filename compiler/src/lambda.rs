@@ -172,6 +172,8 @@ pub(crate) struct Cx<'a> {
     rets: &'a HashMap<String, TypeExpr>,
     /// element type per instantiated `Vec__..` (r740: `v[i] = |x| ..`)
     elems: &'a HashMap<String, TypeExpr>,
+    /// the print wrappers of the prelude (printany.rs)
+    printers: &'a HashSet<String>,
     /// type per static / const (r742: `s.f = |x| ..` on a module static)
     globals: &'a HashMap<String, TypeExpr>,
     /// functions whose first parameter is `self` (r742: `Type.m` as a value)
@@ -607,12 +609,14 @@ fn round(
     for s in &prog.statics {
         globals.insert(s.name.clone(), s.ty.clone());
     }
+    let printers = crate::printany::wrappers(prog);
     let mut cx = Cx {
         sigs: &sigs,
         msigs: &msigs,
         fields: &fields,
         rets: &rets,
         elems: &elems,
+        printers: &printers,
         globals: &globals,
         methods: &methods,
         scopes: Vec::new(),
@@ -1138,6 +1142,9 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
                 }
                 let t = tys.as_ref().and_then(|v| v.get(i)).filter(|_| i != 1 || !is_interpolation(name));
                 want(cx, a, t);
+            }
+            if cx.printers.contains(name.as_str()) {
+                crate::printany::wrap_argument(&mut cx.next, cx.rets, args);
             }
         }
     }

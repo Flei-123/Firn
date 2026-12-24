@@ -70,7 +70,7 @@ pub(crate) fn seq_struct(tcx: &crate::types::TypeCtx, t: &Type) -> Option<usize>
     };
     let sd = tcx.structs.get(sidx)?;
     let word = |name: &str, off: u64| sd.field(name).map(|f| f.offset == off).unwrap_or(false);
-    if crate::strtype::is_str_like(t) {
+    if crate::strtype::is_str_like(t) || crate::textloop::is_byte_view(tcx, sidx) {
         return Some(sidx);
     }
     let vec_like = sd.name.starts_with("Vec__")
@@ -98,7 +98,7 @@ fn word_names(tcx: &crate::types::TypeCtx, sidx: usize) -> (&'static str, &'stat
 /// argument for a `Vec[T]`.
 pub(crate) fn seq_elem(ck: &mut Checker, t: &Type) -> Option<Type> {
     let sidx = seq_struct(&ck.tcx, t)?;
-    if crate::strtype::is_str_like(&Type::Struct(sidx)) {
+    if crate::strtype::is_str_like(&Type::Struct(sidx)) || crate::textloop::is_byte_view(&ck.tcx, sidx) {
         return Some(Type::U8);
     }
     let name = ck.tcx.structs[sidx].name.clone();
@@ -319,6 +319,9 @@ pub(crate) fn hook_call(ck: &mut Checker, name: &str, args: &[Expr], espan: Span
         return Some(Type::Error);
     }
     let t = ck.expr(&args[0], None);
+    if crate::textloop::walks_characters(&t) {
+        crate::textloop::require_runtime(ck, args[0].span);
+    }
     if seq_struct(&ck.tcx, &t).is_some() {
         return Some(Type::Usize);
     }
@@ -358,7 +361,10 @@ pub(crate) fn lower_call(lo: &mut Lower, args: &[Expr], span: Span) -> Option<Op
         return lo.ice(span, "__each_len with wrong arity");
     }
     if seq_struct(&lo.info.tcx, &lo.ty_of(&args[0])).is_some() {
-        let (_, len) = seq_words(lo, &args[0])?;
+        let (data, len) = seq_words(lo, &args[0])?;
+        if crate::textloop::walks_characters(&lo.ty_of(&args[0])) {
+            return Some(Some(crate::textloop::lower_count(lo, data, len)));
+        }
         return Some(Some(len));
     }
     let n = match length_of(&lo.ty_of(&args[0])) {

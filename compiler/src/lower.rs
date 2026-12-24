@@ -44,7 +44,7 @@ fn scalar_fty(t: &Type) -> Option<FTy> {
         Type::Isize => FTy::I64,
         Type::U8 => FTy::U8,
         Type::U16 => FTy::U16,
-        Type::U32 => FTy::U32,
+        Type::U32 | Type::Char => FTy::U32,
         Type::U64 => FTy::U64,
         Type::Usize => FTy::U64,
         Type::Bool => FTy::Bool,
@@ -565,6 +565,11 @@ impl<'a> Lower<'a> {
                 };
                 // Layer field access <-> storage location (layout.rs, DESIGN_GOALS 8)
                 self.field_addr(baddr, sidx, fname, *fspan)
+            }
+            ExprKind::Index(base, idx)
+                if crate::textloop::walks_characters(&self.ty_of(base)) && self.ty_of(e) == Type::Char =>
+            {
+                crate::textloop::lower_element(self, base, idx)
             }
             ExprKind::Index(base, idx)
                 if crate::foreach::seq_struct(&self.info.tcx, &self.ty_of(base)).is_some() =>
@@ -1437,6 +1442,10 @@ impl<'a> Lower<'a> {
     /// **ROUND 70** — the same resolution as `sema::fmt_target`, derived
     /// from the same material: the type of the interpolated expression.
     fn fmt_target(&mut self, name: &str, args: &[Expr]) -> Option<String> {
+        if crate::printany::is_show(name) {
+            let t = self.ty_of(args.first()?);
+            return crate::printany::show_step(&t, &self.info.tcx.name_of(&t)).map(str::to_string);
+        }
         if let Some(head) = crate::sema::fmt_spec_head(name) {
             if args.len() != 3 {
                 return None;
@@ -1450,6 +1459,8 @@ impl<'a> Lower<'a> {
                 "fmt_spec_u"
             } else if t == Type::Bool {
                 "fmt_spec_bool"
+            } else if t == Type::Char {
+                "fmt_spec_scalar"
             } else if t == Type::F64 {
                 "fmt_spec_f64"
             } else if t == Type::F32 {
@@ -1470,8 +1481,12 @@ impl<'a> Lower<'a> {
             "fmt_number"
         } else if t.is_concrete_int() {
             "fmt_u64"
+        } else if crate::printany::is_builder(&t, &self.info.tcx.name_of(&t)) {
+            "fmt_append"
         } else if t == Type::Bool {
             "fmt_bool"
+        } else if t == Type::Char {
+            "fmt_scalar"
         } else if t == Type::F64 {
             "fmt_f64"
         } else if t == Type::F32 {

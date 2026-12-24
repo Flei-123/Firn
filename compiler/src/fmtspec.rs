@@ -22,6 +22,12 @@
 //! reports their source ranges, the parser turns them into expressions and
 //! merges them at run time (`io.spec_dyn`).
 
+/// The expression of a hole `{x:?}`, `None` when the hole has another form.
+pub(crate) fn split_debug(raw: &[char]) -> Option<&[char]> {
+    let colon = split_colon(raw)?;
+    (raw[colon + 1..] == ['?']).then(|| &raw[..colon])
+}
+
 /// Index of the spec colon in the expression text, if any.
 pub(crate) fn split_colon(raw: &[char]) -> Option<usize> {
     let mut depth: i32 = 0;
@@ -29,19 +35,13 @@ pub(crate) fn split_colon(raw: &[char]) -> Option<usize> {
     while i < raw.len() {
         let c = raw[i];
         if c == '"' {
-            i += 1;
-            while i < raw.len() && raw[i] != '"' {
-                if raw[i] == '\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i += 1;
+            let interpolated = crate::holes::opens_fstring(raw, i);
+            i = crate::holes::literal_end(raw, i, interpolated)?;
             continue;
         }
-        if c == '(' || c == '[' {
+        if c == '(' || c == '[' || c == '{' {
             depth += 1;
-        } else if c == ')' || c == ']' {
+        } else if c == ')' || c == ']' || c == '}' {
             depth -= 1;
         } else if c == ':' && depth == 0 {
             if raw.get(i + 1) == Some(&':') {
@@ -257,9 +257,6 @@ pub(crate) fn check_for(kind: char, spec: u64) -> Result<(), String> {
         'f' => {
             if !matches!(ty, '\0' | 'n') && !float_ty {
                 return Err(format!("format type '{}' does not fit a float", ty));
-            }
-            if prec != 0 && ty == '\0' {
-                return Err("a float precision needs the type f, e, g or %: `{x:.2f}`".to_string());
             }
             if ty == 'n' && group != 0 {
                 return Err("`n` takes no grouping".to_string());

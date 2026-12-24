@@ -215,7 +215,7 @@ pub(crate) fn type_raster(ck: &Checker, t: &Type) -> u64 {
         }
         match t {
             Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32
-            | Type::Bool | Type::F32 | Type::F64 | Type::Void => true,
+            | Type::Bool | Type::Char | Type::F32 | Type::F64 | Type::Void => true,
             Type::I64 | Type::U64 | Type::Usize | Type::Isize | Type::Ptr { .. }
             | Type::Fn { .. } | Type::V128 => mark(words, off, ck.tcx.size_of(t)),
             Type::Array(e, n) => {

@@ -73,8 +73,6 @@ pub(crate) struct Parser<'a> {
     pub(crate) arm_depth: u32,
     /// r725 -- declared result type of the function being parsed (None: no/unknown).
     pub(crate) cur_ret: Option<TypeExpr>,
-    /// > 0: an interpolation is already running — nesting does not exist yet.
-    pub(crate) interp_depth: u32,
     /// **ROUND 79** — `[T; _]` is only allowed where an initializer follows
     /// that the length can be taken from: the type of a `let`/`var`.
     /// `let_stmt` switches it on around exactly that call; everywhere else a
@@ -1209,7 +1207,11 @@ impl<'a> Parser<'a> {
         }
         match self.kind().clone() {
             TokKind::Int(v) => {
+                let is_char = self.toks[self.pos].char_literal;
                 let sp = self.bump();
+                if is_char {
+                    crate::charlit::note(sp);
+                }
                 self.mk(sp, ExprKind::Int(v))
             }
             TokKind::Float(bits, single) => {
@@ -3075,6 +3077,7 @@ pub fn reset_hooks() {
     crate::fnval::closure_reset();
     // HOOK str: the builtin type of round 70 (strtype.rs)
     crate::strtype::hook_reset();
+    crate::charlit::hook_reset();
 }
 
 /// Like `parse`, but for a file of the source map: `file` is its number,
@@ -3101,13 +3104,6 @@ impl<'a> Parser<'a> {
     /// `__std_io` (`module_names.rs`), so a user module named `io` cannot
     /// capture them; the program still has to load `std.io`.
     fn interpolation(&mut self, sp: Span, raw: &str) -> Expr {
-        if self.interp_depth > 0 {
-            self.dg.error(
-                sp,
-                "nested interpolation: an f\"...\" inside the expression of an f\"...\" is not yet".to_string(),
-            );
-            return self.broken_expr(sp);
-        }
         let chars: Vec<char> = raw.chars().collect();
         let mut chain = self.mk(sp, ExprKind::Call(crate::module_names::std_io_call("fmt_new"), Vec::new(), sp));
         let mut i: usize = 0;
@@ -3147,72 +3143,19 @@ impl<'a> Parser<'a> {
             if i > text_of {
                 chain = self.interp_text(chain, sp, &chars[text_of..i], text_of);
             }
-            // Look for the closing '}'. A '{' is an error in the expression;
-            // in the format spec (after the first `:`) one level of nested
-            // fields `{w}` / `{p}` is allowed.
-            let mut j = i + 1;
-            let mut too = false;
-            let mut depth: i32 = 0;
-            let mut in_spec = false;
-            let mut nest = false;
-            while j < chars.len() {
-                // r664: a nested text literal inside the expression is
-                // skipped as a whole (it may hold braces).
-                if chars[j] == '"' {
-                    j += 1;
-                    while j < chars.len() && chars[j] != '"' {
-                        if chars[j] == '\\' {
-                            j += 1;
-                        }
-                        j += 1;
-                    }
-                    j += 1;
-                    continue;
-                }
-                if !in_spec {
-                    if chars[j] == '(' || chars[j] == '[' {
-                        depth += 1;
-                    } else if chars[j] == ')' || chars[j] == ']' {
-                        depth -= 1;
-                    } else if chars[j] == ':' && depth == 0 {
-                        if chars.get(j + 1) == Some(&':') {
-                            j += 2;
-                            continue;
-                        }
-                        in_spec = true;
-                    }
-                }
-                if chars[j] == '{' {
-                    if in_spec && !nest {
-                        nest = true;
-                        j += 1;
-                        continue;
-                    }
-                    self.dg.error(
-                        sp,
-                        "unbalanced brace in an interpolation: '{' inside the expression".to_string(),
-                    );
-                    broken = true;
-                    break;
-                }
-                if chars[j] == '}' {
-                    if nest {
-                        nest = false;
-                        j += 1;
-                        continue;
-                    }
-                    too = true;
-                    break;
-                }
-                j += 1;
-            }
-            if broken {
-                break;
-            }
-            if !too {
+            let Some(j) = crate::holes::hole_end(&chars, i) else {
                 self.dg.error(
                     sp,
                     "unbalanced brace in an interpolation: '{' without '}'".to_string(),
+                );
+                broken = true;
+                break;
+            };
+            let spec = crate::fmtspec::split_colon(&chars[i + 1..j]);
+            if spec.is_some_and(|c| crate::holes::nests_twice(&chars[i + 1 + c..j])) {
+                self.dg.error(
+                    sp,
+                    "unbalanced brace in an interpolation: '{' inside the expression".to_string(),
                 );
                 broken = true;
                 break;
@@ -3289,7 +3232,11 @@ impl<'a> Parser<'a> {
         let mut spec: Option<u64> = None;
         let mut wf: Option<(usize, usize)> = None;
         let mut pf: Option<(usize, usize)> = None;
-        if let Some(c) = crate::fmtspec::split_colon(raw_all) {
+        // `{x:?}` shows `x.debug()`, the method `derive(Debug)` writes.
+        let debug = crate::fmtspec::split_debug(raw_all);
+        if let Some(body) = debug {
+            raw = body;
+        } else if let Some(c) = crate::fmtspec::split_colon(raw_all) {
             raw = &raw_all[..c];
             match crate::fmtspec::parse_spec(&raw_all[c + 1..]) {
                 Ok(v) => {
@@ -3314,7 +3261,13 @@ impl<'a> Parser<'a> {
             }
             spec = Some((base & !(255u64 << 48)) | (crate::fmtspec::REPR_TY << 48));
         }
-        let expr = self.interp_sub(sp, raw, of);
+        let mut expr = self.interp_sub(sp, raw, of);
+        if debug.is_some() {
+            expr = expr.map(|e| {
+                let method = format!("{}debug", crate::impls::P_CALL);
+                self.mk(sp, ExprKind::Call(method, vec![e], sp))
+            });
+        }
         match expr {
             // ROUND 70 — NO `as i64` any more. Which builder step is right
             // depends on the TYPE of the expression, and only the type check
@@ -3370,7 +3323,7 @@ impl<'a> Parser<'a> {
         }
         source.extend(raw.iter());
         let toks = crate::lexer::lex_fragment(&source, self.file, self.dg);
-        in_expr(&toks, self.dg, self.file, &self.modules, &mut self.next_id)
+        in_expr(&toks, self.dg, self.file, &self.modules, &mut self.next_id, &mut self.hoist)
     }
 
     /// Help for the error message above: a span built from single parts.
@@ -3383,14 +3336,14 @@ impl<'a> Parser<'a> {
 ///
 /// The sub-parser shares diagnostics and module knowledge with the calling
 /// parser; the `ExprId`s carry on seamlessly through `next_id`.
-/// `interp_depth = 1` bars nesting: an `f"..."` in the fragment becomes a
-/// clean error rather than silent hoist leaks.
+/// `hoist` takes the hidden `let`s of an `f"..."` inside the segment.
 fn in_expr(
     toks: &[Token],
     dg: &mut Diags,
     file: u32,
     modules: &HashSet<String>,
     next_id: &mut u32,
+    hoist: &mut Vec<Stmt>,
 ) -> Option<Expr> {
     let mut p = Parser {
         toks,
@@ -3417,7 +3370,6 @@ fn in_expr(
         stmt_depth: 0,
         arm_depth: 0,
         cur_ret: None,
-        interp_depth: 1,
         allow_ref_params: false,
         allow_defaults: false,
         ref_params: Vec::new(),
@@ -3425,6 +3377,7 @@ fn in_expr(
     };
     let e = p.nested_expr();
     *next_id = p.next_id;
+    hoist.append(&mut p.hoist);
     if p.dg.count() > 0 {
         return None;
     }
@@ -3509,7 +3462,6 @@ impl<'a> Parser<'a> {
             stmt_depth: 0,
             arm_depth: 0,
             cur_ret: None,
-            interp_depth: 0,
             allow_ref_params: false,
             allow_defaults: false,
             ref_params: Vec::new(),

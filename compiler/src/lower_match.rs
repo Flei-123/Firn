@@ -37,7 +37,7 @@ fn scalar_fty(t: &Type) -> Option<FTy> {
         Type::I64 | Type::Isize => FTy::I64,
         Type::U8 => FTy::U8,
         Type::U16 => FTy::U16,
-        Type::U32 => FTy::U32,
+        Type::U32 | Type::Char => FTy::U32,
         Type::U64 | Type::Usize => FTy::U64,
         Type::Bool => FTy::Bool,
         Type::Ptr { .. } => FTy::Ptr,

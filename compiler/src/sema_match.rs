@@ -1158,7 +1158,7 @@ fn classify_subject(ck: &mut Checker, ty: &Type, span: Span) -> Subject {
     if *ty == Type::Bool {
         return Subject::Bool;
     }
-    if ty.is_concrete_int() {
+    if ty.is_concrete_int() || *ty == Type::Char {
         return Subject::Int(ty.clone());
     }
     if *ty == Type::UntypedInt {
@@ -1172,7 +1172,7 @@ fn classify_subject(ck: &mut Checker, ty: &Type, span: Span) -> Subject {
     ck.dg.error(
         span,
         format!(
-            "'match' works on enums, tuples, integers and bool, not on {}",
+            "'match' works on enums, tuples, integers, char and bool, not on {}",
             ck.tcx.name_of(ty)
         ),
     );
@@ -1273,7 +1273,7 @@ pub(crate) fn check_pattern(ck: &mut Checker, pat: &Pattern, ty: &Type, subject:
             }
         }
         Pattern::Int(v, span) => {
-            if !ty.is_concrete_int() && !ty.is_error() {
+            if !ty.is_concrete_int() && !ty.is_error() && *ty != Type::Char {
                 ck.dg.error(
                     *span,
                     format!("number pattern does not fit the type {}", ck.tcx.name_of(ty)),
@@ -1286,7 +1286,7 @@ pub(crate) fn check_pattern(ck: &mut Checker, pat: &Pattern, ty: &Type, subject:
             }
         }
         Pattern::Range { lo, hi, span, .. } => {
-            if !ty.is_concrete_int() && !ty.is_error() {
+            if !ty.is_concrete_int() && !ty.is_error() && *ty != Type::Char {
                 ck.dg.error(
                     *span,
                     format!("range pattern does not fit the type {}", ck.tcx.name_of(ty)),
@@ -1384,6 +1384,7 @@ fn fits(v: i128, t: &Type) -> bool {
         Type::U8 => (0, 255),
         Type::U16 => (0, 65535),
         Type::U32 => (0, 4294967295),
+        Type::Char => (0, 0x10FFFF),
         Type::U64 | Type::Usize => (0, u64::MAX as i128),
         _ => return true,
     };
@@ -1515,6 +1516,7 @@ fn type_name(t: &Type) -> &'static str {
         Type::U8 => "u8",
         Type::U16 => "u16",
         Type::U32 => "u32",
+        Type::Char => "char",
         Type::U64 => "u64",
         Type::Usize => "usize",
         Type::Isize => "isize",

@@ -6,16 +6,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static DISABLED: AtomicBool = AtomicBool::new(false);
 
 const KERNEL_MARK: &str = "profile kernel";
+const DEBUG_HOLE: &str = ":?}";
 const STD_IO_IMPORT: &str = "std.io as __std_io";
 const MODULE_NAMES: [(&str, &str); 3] = [("parse", "std.parse"), ("format", "std.format"), ("chars", "std.chars")];
-const WRAPPERS: [(&str, &str); 3] = [
+const WRAPPERS: [(&str, &str); 4] = [
     ("println", "fn println(s: str) { __std_io.print_line(s) }"),
     ("print", "fn print(s: str) { __std_io.print(s) }"),
+    ("eprintln", "fn eprintln(s: str) { __std_io.eprint_line(s) }"),
     ("readln", "fn readln() -> str { return __std_io.read_line() }"),
 ];
 
 /// Names of the calls the compiler may answer with a generated wrapper.
-pub(crate) const WRAPPER_CALLS: [&str; 4] = ["println", "print", "readln", "format"];
+pub(crate) const WRAPPER_CALLS: [&str; 5] = ["println", "print", "eprintln", "readln", "format"];
 
 pub(crate) fn is_disabled() -> bool {
     DISABLED.load(Ordering::Relaxed)
@@ -65,6 +67,11 @@ pub(crate) fn skip_quoted(b: &[u8], mut i: usize, quote: u8) -> usize {
     if quote == b'"' {
         if let Some(end) = crate::longstr::skip_long(b, i) {
             return end;
+        }
+        if crate::holes::opens_fstring(b, i) {
+            if let Some(end) = crate::holes::literal_end(b, i, true) {
+                return end;
+            }
         }
     }
     i += 1;
@@ -166,7 +173,7 @@ fn scan_source(src: &str) -> Scan {
 }
 
 // f-string holes are code: `f"{n.to_str()}"` needs the same std modules as the
-// bare call. A hole cannot hold braces, so the next `}` closes it.
+// bare call.
 fn scan_holes(src: &str, from: usize, to: usize, scan: &mut Scan) {
     let b = src.as_bytes();
     let mut i = from;
@@ -176,7 +183,7 @@ fn scan_holes(src: &str, from: usize, to: usize, scan: &mut Scan) {
         } else if b.get(i + 1) == Some(&b'{') {
             i += 2;
         } else {
-            let close = (i + 1..to).find(|&k| b[k] == b'}').unwrap_or(to);
+            let close = crate::holes::hole_end(&b[..to], i).unwrap_or(to);
             scan_range(src, i + 1, close, scan);
             i = close + 1;
         }
@@ -258,7 +265,7 @@ fn bare_only_called(usage: &Usage) -> bool {
 }
 
 fn quick_reject(src: &str) -> bool {
-    !(src.contains("to_str") || src.contains("parse") || src.contains("format") || src.contains("chars") || src.contains("print") || src.contains("readln"))
+    !(src.contains("to_str") || src.contains("parse") || src.contains("format") || src.contains("chars") || src.contains("print") || src.contains("readln") || src.contains(DEBUG_HOLE))
 }
 
 pub fn expand(src: &str) -> Option<String> {
@@ -276,6 +283,9 @@ pub fn expand(src: &str) -> Option<String> {
         if usable && !has(module) {
             imports.push(path);
         }
+    }
+    if src.contains(DEBUG_HOLE) && !has("derive") {
+        imports.push("std.derive");
     }
     let rewrite_calls = format_ok && !scan.format_calls.is_empty();
     if rewrite_calls {
@@ -333,6 +343,76 @@ pub fn needs_tostr<'a>(sources: impl Iterator<Item = &'a str>) -> bool {
         wanted |= scan.calls_to_str_method();
     }
     wanted
+}
+
+/// Does a hosted program walk anything but a range? Such a loop may walk a text, whose
+/// decoder lives in a module of its own.
+pub(crate) fn walks_sequences<'a>(sources: impl Iterator<Item = &'a str>) -> bool {
+    let sources: Vec<&str> = sources.collect();
+    if DISABLED.load(Ordering::Relaxed) || sources.iter().any(|s| s.contains(KERNEL_MARK)) {
+        return false;
+    }
+    sources.iter().any(|s| has_sequence_loop(s.as_bytes()))
+}
+
+/// Behind the comment or literal that starts at `i`, `None` when none does.
+fn skip_opaque(b: &[u8], i: usize) -> Option<usize> {
+    match b[i] {
+        b'/' if b.get(i + 1) == Some(&b'/') => Some(skip_line(b, i)),
+        b'/' if b.get(i + 1) == Some(&b'*') => Some(skip_block(b, i + 2)),
+        b'"' | b'\'' => Some(skip_quoted(b, i, b[i])),
+        _ => None,
+    }
+}
+
+fn is_word_at(b: &[u8], i: usize, word: &[u8]) -> bool {
+    b[i..].starts_with(word)
+        && (i == 0 || !is_ident_byte(b[i - 1]))
+        && !b.get(i + word.len()).is_some_and(|&c| is_ident_byte(c))
+}
+
+fn has_sequence_loop(b: &[u8]) -> bool {
+    let mut i = 0;
+    let mut after_for = false;
+    while i < b.len() {
+        if let Some(next) = skip_opaque(b, i) {
+            i = next;
+            continue;
+        }
+        if is_word_at(b, i, b"for") {
+            after_for = true;
+        } else if b[i] == b'{' || b[i] == b'\n' {
+            after_for = false;
+        } else if after_for && is_word_at(b, i, b"in") {
+            after_for = false;
+            if !is_range(b, i + 2) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Is what follows `in` a range: a `..` outside of brackets, before the body starts?
+fn is_range(b: &[u8], mut i: usize) -> bool {
+    let mut depth = 0usize;
+    while i < b.len() {
+        if let Some(next) = skip_opaque(b, i) {
+            i = next;
+            continue;
+        }
+        match b[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' if depth == 0 => return false,
+            b')' | b']' => depth -= 1,
+            b'{' | b'\n' if depth == 0 => return false,
+            b'.' if depth == 0 && b.get(i + 1) == Some(&b'.') => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 const VEC_METHODS_MODULE: &str = "vecmethods";

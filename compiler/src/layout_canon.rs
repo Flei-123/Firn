@@ -195,6 +195,7 @@ fn resolve(t: &TypeExpr, idx: &HashMap<String, usize>) -> Type {
             "usize" => Type::Usize,
             "isize" => Type::Isize,
             "bool" => Type::Bool,
+            "char" => Type::Char,
             "f64" => Type::F64,
             "f32" => Type::F32,
             other => match idx.get(other) {
@@ -219,6 +220,7 @@ fn tyname(t: &Type, tcx: &TypeCtx) -> String {
         Type::Usize => "usize".into(),
         Type::Isize => "isize".into(),
         Type::Bool => "bool".into(),
+        Type::Char => "char".into(),
         Type::F64 => "f64".into(),
         Type::V128 => "v128".into(),
         Type::Void => "void".into(),
