@@ -42,6 +42,7 @@ import types
 import sema
 import membership
 import capture
+import lockguard
 import threadclos
 import fir
 import pattern
@@ -79,6 +80,10 @@ struct Lower {
     d_stmt: Vec[u32] // deferred statements, in order of declaration
     d_err: Vec[u32] // 1 = `errdefer`, 3 = release the thread record `d_stmt`
     tr_size: u64 // its size
+    // lock guards that are only looked into (lockguard.fi): dropped after the statement
+    tg_addr: Vec[u32]
+    tg_ty: Vec[u32]
+    l_temp: Vec[u32] // number of them when each loop body begins
     d_limit: Vec[u32] // bounds per block level
     // ROUND OWN-3 (moves.fi): the destruction of a local that owns a value
     // with a `drop` is an entry of the same stack: `d_err` = 2, and `d_stmt`
@@ -113,6 +118,7 @@ fn low_new(b: u64, it: u64, sm: u64) -> Lower {
         v_name: vec_new[u32](), v_slot: vec_new[u32](), v_ty: vec_new[u32](),
         b_limit: vec_new[u32](),
         l_break: vec_new[u32](), l_cont: vec_new[u32](), l_depth: vec_new[u32](),
+        tg_addr: vec_new[u32](), tg_ty: vec_new[u32](), l_temp: vec_new[u32](),
         d_stmt: vec_new[u32](), d_err: vec_new[u32](), d_limit: vec_new[u32](),
         dr_slot: vec_new[u32](), dr_ty: vec_new[u32](), ms: vec_new[u32](),
         sret: NONE, mu: 0, feh: 0, gcr: 0, ifr: 0, err: 0, unsuitable: false,
@@ -135,6 +141,9 @@ fn low_free(l: *mut Lower) {
         vec_free[u32](&(*l).l_break)
         vec_free[u32](&(*l).l_cont)
         vec_free[u32](&(*l).l_depth)
+        vec_free[u32](&(*l).tg_addr)
+        vec_free[u32](&(*l).tg_ty)
+        vec_free[u32](&(*l).l_temp)
         vec_free[u32](&(*l).d_stmt)
         vec_free[u32](&(*l).d_err)
         vec_free[u32](&(*l).d_limit)
@@ -624,6 +633,8 @@ fn defer_level_off(l: *mut Lower) {
 // UNCHANGED: `defer_level_off` drops its own level. Anything produced
 // afterwards lands in the unreachable block behind the jump.
 fn defer_to_mf(l: *mut Lower, depth: u32, with_error: bool) {
+    // depth 0 leaves the function: every guard temporary dies
+    if depth == 0 { temporaries_drop_live(l, 0) }
     unsafe {
         var e: usize = vec_len[u32](&(*l).d_limit)
         var end: usize = vec_len[u32](&(*l).d_stmt)
@@ -693,6 +704,49 @@ fn ms_remove(l: *mut Lower, slot: u32) {
             i = i + 1
         }
     }
+}
+
+// Drops the guard temporaries above `floor`, newest first. They stay listed: the code behind
+// the jump still owes them.
+fn temporaries_drop_live(l: *mut Lower, floor: u32) {
+    unsafe {
+        var k: usize = vec_len[u32](&(*l).tg_addr)
+        while k > floor as usize {
+            k = k - 1
+            emit_drop(l, vec_at[u32](&(*l).tg_addr, k), vec_at[u32](&(*l).tg_ty, k))
+        }
+    }
+}
+
+fn temporaries_mark(l: *mut Lower) -> u32 { unsafe { return vec_len[u32](&(*l).tg_addr) as u32 } }
+
+// The statement or condition that made the temporaries since `floor` is done.
+fn temporaries_release(l: *mut Lower, floor: u32) {
+    if !terminated(l) { temporaries_drop_live(l, floor) }
+    unsafe {
+        vec_shorten[u32](&(*l).tg_addr, floor as usize)
+        vec_shorten[u32](&(*l).tg_ty, floor as usize)
+    }
+}
+
+// HOOK guard: the guard struct at `addr` came out of `base`, which nobody else owns.
+fn temporary_note(l: *mut Lower, base: u32, ty: u32, addr: u32) {
+    let b: *mut ast.Tree = tree(l)
+    let k: u32 = ast.e_kind(b, base)
+    let owned: bool = k == ast.E_ID || k == ast.E_FIELD || k == ast.E_IDX || (k == ast.E_UN && ast.e_a(b, base) == 3)
+    if owned || !lockguard.guard_is(tf(l), names(l), ty) { return }
+    unsafe {
+        vec_push[u32](&(*l).tg_addr, addr)
+        vec_push[u32](&(*l).tg_ty, ty)
+    }
+}
+
+// The value of a condition; guards taken for it are released before the branch.
+fn condition(l: *mut Lower, e: u32) -> u32 {
+    let floor: u32 = temporaries_mark(l)
+    let v: u32 = value(l, e)
+    temporaries_release(l, floor)
+    return v
 }
 
 // The local at `slot` owns a value of type `t` with a `drop`: it dies with
@@ -1148,6 +1202,7 @@ fn address_inner(l: *mut Lower, e: u32) -> u32 {
             if types.ty_kind(tf(l), bt) == types.K_STRUCT {
                 si = types.ty_a(tf(l), bt) as usize
                 base = address(l, ast.e_a(b, e))
+                temporary_note(l, ast.e_a(b, e), bt, base)
             } else if types.ty_kind(tf(l), bt) == types.K_PTR {
                 // `p.f` on a pointer to a struct: dereference automatically.
                 let inner: u32 = types.ty_a(tf(l), bt)
@@ -1161,7 +1216,13 @@ fn address_inner(l: *mut Lower, e: u32) -> u32 {
                 give_up(l)
                 return 0
             }
-            return ptradd_const(l, base, field_offset(l, si, ast.e_b(b, e)))
+            var field: u32 = ptradd_const(l, base, field_offset(l, si, ast.e_b(b, e)))
+            // HOOK guard: from the address of the field to the place behind it
+            let guard_ty: u32 = struct_ty_of(l, bt)
+            if lockguard.guard_value_ptr(tf(l), names(l), guard_ty, ast.e_b(b, e)) != NONE {
+                field = load(l, fir.T_PTR, field)
+            }
+            return field
         }
         if a == ast.E_IDX {
             let bt: u32 = sema.sema_ty(sm(l), ast.e_a(b, e))
@@ -1666,6 +1727,12 @@ fn field_offset(l: *mut Lower, si: usize, fname: u32) -> u64 {
     return 0
 }
 
+// `bt` itself, or the type it points at.
+fn struct_ty_of(l: *mut Lower, bt: u32) -> u32 {
+    if types.ty_kind(tf(l), bt) == types.K_PTR { return types.ty_a(tf(l), bt) }
+    return bt
+}
+
 fn ptradd_const(l: *mut Lower, base: u32, off: u64) -> u32 {
     if off == 0 {
         return base
@@ -2105,7 +2172,7 @@ fn short_circuit(l: *mut Lower, op: u32, li: u32, re: u32) -> u32 {
     }
     term(l, fir.TERM_BRCOND, av, then, els)
     unsafe { (*l).cur = rhs }
-    let bv: u32 = value(l, re)
+    let bv: u32 = condition(l, re)
     store(l, fir.T_BOOL, slot, bv)
     if !terminated(l) {
         term(l, fir.TERM_BR, join, 0, 0)
@@ -3985,6 +4052,12 @@ fn fn_number(l: *mut Lower, name: u32) -> u32 {
 // -------------------------------------------------------------- statements
 
 fn stmt(l: *mut Lower, i: u32) {
+    let floor: u32 = temporaries_mark(l)
+    stmt_kind(l, i)
+    temporaries_release(l, floor)
+}
+
+fn stmt_kind(l: *mut Lower, i: u32) {
     unsafe {
         if (*l).unsuitable {
             return
@@ -4279,7 +4352,7 @@ fn stmt(l: *mut Lower, i: u32) {
             return
         }
         if a == ast.S_IF {
-            let c: u32 = value(l, ast.s_a(b, i))
+            let c: u32 = condition(l, ast.s_a(b, i))
             let then: u32 = new_block(l)
             let els: u32 = new_block(l)
             let join: u32 = new_block(l)
@@ -4338,16 +4411,18 @@ fn stmt(l: *mut Lower, i: u32) {
             let end: u32 = new_block(l)
             term(l, fir.TERM_BR, header, 0, 0)
             (*l).cur = header
-            let c: u32 = value(l, ast.s_a(b, i))
+            let c: u32 = condition(l, ast.s_a(b, i))
             term(l, fir.TERM_BRCOND, c, body, end)
             (*l).cur = body
             vec_push[u32](&(*l).l_break, end)
             vec_push[u32](&(*l).l_cont, header)
             vec_push[u32](&(*l).l_depth, vec_len[u32](&(*l).d_limit) as u32)
+            vec_push[u32](&(*l).l_temp, vec_len[u32](&(*l).tg_addr) as u32)
             block(l, ast.s_b(b, i))
             vec_pop[u32](&(*l).l_break)
             vec_pop[u32](&(*l).l_cont)
             vec_pop[u32](&(*l).l_depth)
+            vec_pop[u32](&(*l).l_temp)
             if !terminated(l) {
                 term(l, fir.TERM_BR, header, 0, 0)
             }
@@ -4392,10 +4467,12 @@ fn stmt(l: *mut Lower, i: u32) {
             vec_push[u32](&(*l).l_break, end)
             vec_push[u32](&(*l).l_cont, step)
             vec_push[u32](&(*l).l_depth, vec_len[u32](&(*l).d_limit) as u32)
+            vec_push[u32](&(*l).l_temp, vec_len[u32](&(*l).tg_addr) as u32)
             block(l, ast.s_d(b, i))
             vec_pop[u32](&(*l).l_break)
             vec_pop[u32](&(*l).l_cont)
             vec_pop[u32](&(*l).l_depth)
+            vec_pop[u32](&(*l).l_temp)
             range_off(l)
             if !terminated(l) {
                 term(l, fir.TERM_BR, step, 0, 0)
@@ -4422,12 +4499,14 @@ fn stmt(l: *mut Lower, i: u32) {
             return
         }
         if a == ast.S_BREAK {
+            temporaries_drop_live(l, vec_last[u32](&(*l).l_temp))
             defer_to(l, vec_last[u32](&(*l).l_depth))
             term(l, fir.TERM_BR, vec_last[u32](&(*l).l_break), 0, 0)
             (*l).cur = new_block(l)
             return
         }
         if a == ast.S_CONT {
+            temporaries_drop_live(l, vec_last[u32](&(*l).l_temp))
             defer_to(l, vec_last[u32](&(*l).l_depth))
             term(l, fir.TERM_BR, vec_last[u32](&(*l).l_cont), 0, 0)
             (*l).cur = new_block(l)
@@ -5505,7 +5584,8 @@ fn low_one(l: *mut Lower, i: usize) {
             let pt: u32 = types.param_ty_resolved(tf(l), i, k)
             let ak: u32 = vec_at[u32](&kind, k as usize)
             let pname: u32 = ast.param_name(b, ast.fn_poff(b, i) + k)
-            let owns: bool = sema.sema_needs_drop(sm(l), pt)
+            // `bits_put` hands its argument on to raw memory, so it does not drop it
+            let owns: bool = sema.sema_needs_drop(sm(l), pt) && !threadclos.thread_takes_bits(names(l), ast.fn_name(b, i))
             if ak == NONE - 1 {
                 let pf: u32 = vec_at[u32](&(*l).f.p_ty, (poff + next) as usize)
                 var by: u64 = fir.fty_bytes(pf)

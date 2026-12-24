@@ -61,6 +61,7 @@ import optsugar
 import typealias
 import fmtstr
 import capture
+import lockguard
 import threadclos
 import closescape
 import staticinit
@@ -77,7 +78,7 @@ export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, se
     sema_caps, sema_find_drops, sema_restore_source,
     sema_is_closure_name,
     // ROUND 89 (statics.rs, SPEC 14.1.statics) -- the global variables.
-    sema_static_index, sema_static_count, sema_static_name, sema_static_mut,
+    sema_static_index, sema_static_count, sema_static_name, sema_static_mut, sema_static_writable_section,
     sema_static_align, sema_static_bytes, sema_static_size, sema_static_off, sema_relocs,
     // Round GAPS (statics.rs::intern_text) -- the octets of a `str` literal.
     sema_text_static,
@@ -793,6 +794,27 @@ fn sema_needs_drop(s: *mut Sema, t: u32) -> bool {
     }
 }
 
+// HOOK threads (moveonly.rs): a field `owned_word` marks a lock, atomic or handle of
+// `std.sync` / `std.thread`: it has one owner and may not be copied.
+fn marks_owned_word(s: *mut Sema, si: usize) -> bool {
+    var field: [u8; 10] = "owned_word"
+    let name: i64 = intern.intern_find(names(s), (&field[0]) as u64, 10)
+    return name >= 0 && types.st_field_ty(table(s), si, name as u32) != NONE
+}
+
+fn has_owned_word(s: *mut Sema, t: u32, depth: u32) -> bool {
+    if depth > 32 { return false }
+    let k: u32 = types.ty_kind(table(s), t)
+    if k == types.K_ARR { return has_owned_word(s, types.ty_a(table(s), t), depth + 1) }
+    if k != types.K_STRUCT { return false }
+    let si: usize = types.ty_a(table(s), t) as usize
+    if marks_owned_word(s, si) { return true }
+    for f in 0 as u32..types.st_flen(table(s), si) {
+        if has_owned_word(s, types.sf_ty(table(s), types.st_foff(table(s), si) + f), depth + 1) { return true }
+    }
+    return false
+}
+
 fn move_only_d(s: *mut Sema, t: u32, depth: u32) -> bool {
     unsafe {
         if depth > 32 {
@@ -809,6 +831,7 @@ fn move_only_d(s: *mut Sema, t: u32, depth: u32) -> bool {
             if intern.intern_equal(names(s), types.st_name(table(s), si), (&buf_name[0]) as u64, 7) {
                 return true
             }
+            if marks_owned_word(s, si) { return true }
             var f: u32 = 0
             while f < types.st_flen(table(s), si) {
                 if move_only_d(s, types.sf_ty(table(s), types.st_foff(table(s), si) + f), depth + 1) {
@@ -1152,6 +1175,9 @@ fn say_fixed(s: *mut Sema) {
         if (*s).lv_kind == 1 {
             var mm1035: [u8; 47] = "'%n' is bound with 'let' and cannot be modified"
             say(s, (*s).cur_pos, 1, (&mm1035[0]) as u64, 47, ((*s).lv_name) as u64, 0, 0, 0)
+        } else if (*s).lv_kind == 4 {
+            var mg: [u8; 34] = "a read lock gives read access only"
+            say(s, (*s).cur_pos, 1, (&mg[0]) as u64, 34, 0, 0, 0, 0)
         } else if (*s).lv_kind == 2 {
             var mm1036: [u8; 41] = "'%n' is a constant and cannot be modified"
             say(s, (*s).cur_pos, 1, (&mm1036[0]) as u64, 41, ((*s).lv_name) as u64, 0, 0, 0)
@@ -1582,6 +1608,12 @@ fn sema_static_index(s: *mut Sema, name: u32) -> u32 {
 fn sema_static_count(s: *mut Sema) -> usize { unsafe { return vec_len[u32](&(*s).g_name) } }
 fn sema_static_name(s: *mut Sema, i: usize) -> u32 { unsafe { return vec_at[u32](&(*s).g_name, i) } }
 fn sema_static_mut(s: *mut Sema, i: usize) -> bool { unsafe { return vec_at[u32](&(*s).g_mut, i) == 1 } }
+// Locks and atomics change through `*self` even in a `static` without `mut`.
+fn sema_static_writable_section(s: *mut Sema, i: usize) -> bool {
+    var t: u32 = 0
+    unsafe { t = vec_at[u32](&(*s).g_ty, i) }
+    return sema_static_mut(s, i) || has_owned_word(s, t, 0)
+}
 fn sema_static_align(s: *mut Sema, i: usize) -> u64 { unsafe { return vec_at[u32](&(*s).g_align, i) as u64 } }
 fn sema_static_size(s: *mut Sema, i: usize) -> usize { unsafe { return vec_at[u32](&(*s).g_len, i) as usize } }
 // The first octet of the initial value of the i-th global variable.
@@ -3024,6 +3056,9 @@ fn field_ty(s: *mut Sema, bt: u32, name: u32, e: u32) -> u32 {
                 say(s, field_name_pos(s, e), 1, (&mm1005[0]) as u64, 29, (st_name_of(s, bt)) as u64, (name) as u64, 0, 0)
                 return (*s).t_error
             }
+            // HOOK guard: `g.value` of a lock guard is the protected place
+            let held: u32 = lockguard.guard_value_ptr(table(s), names(s), bt, name)
+            if held != NONE { return types.ty_a(table(s), held) }
             return ft
         }
         if is_error(s, bt) {
@@ -3514,6 +3549,15 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
             let t: u32 = field_ty(s, bt, ast.e_b(b, e), e)
             remember(s, e, t)
             (*s).lv_fixed = fx
+            // the lock decides what `g.value` allows, not how `g` is bound
+            let held: u32 = lockguard.guard_value_ptr(table(s), names(s), bt, ast.e_b(b, e))
+            if held != NONE {
+                (*s).lv_fixed = 0
+                if types.ty_n(table(s), held) == 0 {
+                    (*s).lv_fixed = 1
+                    (*s).lv_kind = 4
+                }
+            }
             return t
         }
         if a == ast.E_IDX {
