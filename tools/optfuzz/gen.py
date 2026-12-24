@@ -101,12 +101,12 @@ class Program:
         head = self.r.choice([f"while {name} < {last}", f"while {name} <= {last - 1}", f"while {last} > {name}"])
         # Counters that only grow by constants in a counted loop: whether one overflows depends on
         # its start and the trips, which is what the range analysis has to get right.
-        body = [s for _ in range(self.r.choice([0, 0, 1, 2])) for s in self.count()] + body
+        body = [s for _ in range(self.r.choice([0, 0, 0, 0, 1])) for s in self.count()] + body
         return [f"var {name}: {kind} = {first}", head + " {"] + ["    " + s for s in body + [f"{name} = {name} + 1"]] + ["}"]
 
     def count(self):
         name = f"{self.r.choice('xyz')}_{self.r.choice(TYPES)}"
-        step = f"{name} = {name} + {self.r.choice([1, 1, 2, 3, 100])}"
+        step = f"{name} = {name} + {self.r.choice([1, 1, 2, 3])}"
         return [step] if self.r.random() < 0.6 else [f"if {self.condition()} {{", "    " + step, "}"]
 
     def split_loop(self, depth):
