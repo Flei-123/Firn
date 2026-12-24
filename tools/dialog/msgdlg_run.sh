@@ -8,9 +8,9 @@
 #    (16 cases of 4 kinds x 4 button sets, keys, mouse, texts, scrolling, contrast in 6 themes,
 #    accessibility, scales 1.04 .. 2). Expected last line: MSGDLG PASSED. The first argument of
 #    the program is a directory for its pictures.
-# 2. the same program built with --opt-level=release-fast and run with `speed`: every FRAME_MS line
-#    (first paint, steady frame, hover frame, scroll step; a short and a 4,000 character text; at
-#    the dialog's size and at 1240x720) has to be <= 16. Expected last line: MSGDLG PASSED.
+# 2. the same program built with --opt-level=release-fast and run with `speed`: FRAME_MS lines (first
+#    paint, steady frame, hover frame, scroll step; a short and a 4,000 character text; at the dialog's
+#    size and at 1240x720), judged by tools/fui/frame_budget.sh. Expected last line: FRAME BUDGET PASSED.
 # 3. the audit: `FUI_AUDIT=1 msgdlg_live 1 3 t x` opens no window and prints the accessibility audit,
 #    which has to say "0 unnamed".
 # 4. tools/dialog/msgdlg_live.py: the box in a real window on a private Xvfb (xdotool, xwd).
@@ -43,9 +43,7 @@ fi
 
 echo "== 2. speed (release-fast, FRAME_MS) =="
 "$FIRNC" --opt-level=release-fast -o "$W/msgdlg_fast" tools/fui/msgdlg_main.fi
-"$W/msgdlg_fast" speed > "$W/speed.out" || FAIL=1
-grep '^FRAME_MS' "$W/speed.out"
-tail -1 "$W/speed.out"
+bash tools/fui/frame_budget.sh "$W/msgdlg_fast" speed || FAIL=1
 
 echo "== 3. the audit =="
 "$FIRNC" --opt-level=dev -o "$W/msgdlg_live" tools/dialog/msgdlg_live_main.fi

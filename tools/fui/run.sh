@@ -57,6 +57,9 @@ if sh tools/fui/check_module_names.sh "$W/nameprobe" > /dev/null; then
     exit 1
 fi
 
+echo "== 0. ONE JUDGE FOR THE FRAME LIMIT, AND IT HAS TEETH =="
+sh tools/fui/check_frame_budget.sh
+
 echo "== 1. THE CORE BUILDS FREESTANDING (profile kernel) =="
 # This is Justin's architecture: the same source in the kernel and in
 # the application. What is checked: that it builds AND that no syscall
@@ -771,7 +774,7 @@ build ctxmenu
 build menuview
 "$W/menuview"
 "$FIRNC" --opt-level=release-fast -o "$W/menuview_fast" tools/fui/menuview_main.fi
-"$W/menuview_fast" speed
+bash tools/fui/frame_budget.sh "$W/menuview_fast" speed
 # r168: the menu in windows of its own, on a real X server: it reaches OUT of
 # the program's window; keys, hover, a click, Esc, a submenu window, Shift+F10.
 # (Needs Xvfb, xdotool, xwd, PIL; else SKIP.)

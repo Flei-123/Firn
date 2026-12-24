@@ -8,8 +8,8 @@
 #    raster, the dialog driven with synthetic pointer and key events (swatches, field, bar, the seven entry
 #    fields, Old | New, buttons, Esc, Enter, custom colours and their store in a HOME of its own, accessibility
 #    names and the audit, light and dark theme, the error ring).         last line:  COLORDLG PASSED
-# 2. the same program built with --opt-level=release-fast: `speed` prints the FRAME_MS lines; every frame
-#    has to be <= 16 ms at the dialog's size (620 x 460) and at 1240 x 720.   last line:  COLORDLG SPEED PASSED
+# 2. the same program built with --opt-level=release-fast: `speed` prints the FRAME_MS lines at the dialog's
+#    size (620 x 460) and at 1240 x 720, tools/fui/frame_budget.sh judges them.   last line:  FRAME BUDGET PASSED
 # 3. tools/dialog/colordlg_live.py: the REAL dialog (tools/dialog/colordlg_live_main.fi) in a window on a
 #    private Xvfb, operated with xdotool and read back from the server with xwd.   last line:
 #    "colordlg live: all checks passed"  (or SKIP when Xvfb / xdotool / xwd / PIL are missing)
@@ -39,8 +39,7 @@ echo "   $(grep -c '^  ok ' "$W/check.out") checks ok, $(grep -c '^  WRONG' "$W/
 echo
 echo "== 2. FRAME_MS (release-fast) =="
 "$FIRNC" --opt-level=release-fast -o "$W/colordlg_fast" tools/fui/colordlg_main.fi || exit 1
-"$W/colordlg_fast" speed | tee "$W/speed.out" | grep -v '^  ok '
-tail -n 1 "$W/speed.out" | grep -q '^COLORDLG SPEED PASSED$' || { echo "FAILED: speed"; FAIL=1; }
+bash tools/fui/frame_budget.sh "$W/colordlg_fast" speed || { echo "FAILED: speed"; FAIL=1; }
 
 echo
 echo "== 3. colordlg_live (a real window on Xvfb) =="

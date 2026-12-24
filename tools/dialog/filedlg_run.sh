@@ -7,14 +7,15 @@
 #   logic   tools/fui/filedlg_main.fi built unoptimised, run on a temporary directory tree (navigation, sort,
 #           filter, selection, keys, save, folder mode, new folder, 5000 entries, pixels, contrast, both themes)
 #           expected last line: FILEDLG PASSED
-#   timing  the same program built with --opt-level=release-fast; look at the FRAME_MS lines: every one <= 16
+#   timing  the same program built with --opt-level=release-fast, its FRAME_MS lines judged by
+#           tools/fui/frame_budget.sh; expected last line: FRAME BUDGET PASSED
 #   live    tools/dialog/filedlg_live.py on a private Xvfb with xdotool (skips when Xvfb/xdotool/xwd/PIL are missing)
 #           expected last line: filedlg (live): all checks passed
 #   all     all three (default)
 #
 # Everything lives in a mktemp -d directory that is removed at the end (the tree, the binaries, the screenshots);
 # only the proof pictures go to [pngdir] (default: nowhere). The heavy part (the compiles) is small: no heavy wrapper.
-set -u
+set -uo pipefail   # the logic runs end in a filter: without pipefail their exit code is lost
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
 export FIRNLIB=$ROOT/lib
@@ -82,33 +83,7 @@ if [ "$WHAT" = timing ] || [ "$WHAT" = all ]; then
   echo "== timing (release-fast)"
   [ -d "$D/tree" ] || make_tree "$D/tree"
   build release-fast "$D/filedlg_fast" || { echo "build failed"; exit 1; }
-  # A frame that takes longer than 16 ms fails the run -- but a loaded machine adds its own milliseconds. So the
-  # program is run up to five times and every FRAME_MS state is judged on its MINIMUM over the runs so far (a real
-  # slowdown is slow in every run; noise is not). The logic checks run in the unoptimised section above.
-  # Still over the limit while the load is above FUI_PERF_LOAD_SKIP (default 16): not counted, like the perfgate.
-  ok=0
-  for try in 1 2 3 4 5; do
-    # The exit code of this build IS judged again (r379: the one flake was a crumb row that filled the whole bar for
-    # an unlucky temp folder name -- fixed in filedlg.fi, FREE_PTS). A logic failure is never "noise".
-    if ! "$D/filedlg_fast" "$D/tree" > "$D/timing$try.txt"; then
-      echo "  WRONG  the release-fast build reported a failure:"
-      grep 'WRONG' "$D/timing$try.txt" | head -5
-      rc=1
-    fi
-    echo "-- run $try"
-    grep 'FRAME_MS\|NAV_MS\|FILEDLG' "$D/timing$try.txt"
-    if cat "$D"/timing*.txt | awk '/^FRAME_MS/ { if (!($2 in m) || $3 + 0 < m[$2]) m[$2] = $3 + 0 }
-        END { for (k in m) if (m[k] > 16.0) bad = 1; exit bad }'; then ok=1; break; fi
-    echo "  frame over 16 ms in run $try (the minimum of the runs so far is still over)"
-  done
-  if [ $rc -eq 0 ] && [ "$ok" != 1 ]; then
-    pg_load=$(cut -d. -f1 /proc/loadavg)
-    if [ "$pg_load" -gt "${FUI_PERF_LOAD_SKIP:-16}" ]; then
-      echo "  WARNING: frame timing NOT counted (load $pg_load > ${FUI_PERF_LOAD_SKIP:-16}); re-run on a quiet server"
-    else
-      echo "  WRONG  a frame took longer than 16 ms in all runs"; rc=1
-    fi
-  fi
+  bash "$ROOT/tools/fui/frame_budget.sh" "$D/filedlg_fast" "$D/tree" || rc=1
 fi
 
 if [ "$WHAT" = live ] || [ "$WHAT" = all ]; then

@@ -6,13 +6,14 @@
 #
 # What it builds and runs (nothing is left behind: one `mktemp -d`, removed on exit):
 #   1. tools/dialog/fontdlg_fonts.py   -> a font folder (500 tiny families + the odd files); SKIP when fontTools is missing
-#   2. tools/fui/fontdlg_main.fi       (release-fast: the FRAME_MS lines mean something) -> last line FONTDLG PASSED
+#   2. tools/fui/fontdlg_main.fi       (release-fast: the FRAME_MS lines mean something) under tools/fui/frame_budget.sh,
+#                                      which judges its checks and its frames -> last line FRAME BUDGET PASSED
 #   3. tools/dialog/fontdlg_live_main.fi + tools/dialog/fontdlg_live.py on a private Xvfb -> last line FONTDLG LIVE PASSED
 #                                      (SKIP, exit 0, without Xvfb / xdotool / xwd / PIL / python-xlib)
 #   4. FUI_AUDIT=1 <driver>            -> `audit: ... 0 unnamed ... OK`
 #   5. firnfmt -c on the four .fi files and tools/english/check.py (0 German identifiers)
 #
-# Expected output (shape):  "FONTDLG PASSED", "FRAME_MS <state> <ms>" lines all <= 16.0, "FONTDLG LIVE PASSED",
+# Expected output (shape):  "FRAME BUDGET PASSED", "FONTDLG LIVE PASSED",
 # "audit: 27 nodes, 9 controls, 0 unnamed, ... OK", "firnfmt: ok", "english: 0 German identifiers".
 # A section runner can grep the PASSED lines. Heavy builds: use `/root/jarvis/bin/heavy sh tools/dialog/fontdlg_run.sh`
 # (a release build of a fUi program is ~10 s and small; the live part opens real windows for about 90 s).
@@ -39,36 +40,7 @@ cat "$D/fonts.log"
 echo "== 2. in-memory test (release-fast)"
 "$FIRNC" --opt-level=release-fast -o "$D/fontdlg" tools/fui/fontdlg_main.fi || exit 1
 mkdir -p "$D/png"
-# Logic checks are hard in EVERY run. A frame over 16 ms is judged on the MINIMUM per FRAME_MS state over up to five
-# runs (a loaded server adds its own milliseconds; a real slowdown is slow in every run). If the minima are still over
-# the limit while the server load is above FUI_PERF_LOAD_SKIP (default 16), the timing is NOT counted (as the perfgate).
-ok=0
-try=1
-while [ $try -le 5 ]; do
-    "$D/fontdlg" "$D/fonts" "$D/png" > "$D/mem$try.log" 2>&1
-    if ! tail -1 "$D/mem$try.log" | grep -q 'FONTDLG PASSED'; then
-        grep -c '^  ok ' "$D/mem$try.log" | sed 's/^/  checks ok: /'
-        grep -v '^  ok ' "$D/mem$try.log" | grep -v '^FRAME_MS\|^SCAN_MS\|^==\|^  SLOW' | head -40
-        echo "  FAIL  fontdlg_main (logic, run $try)"; FAIL=1; break
-    fi
-    if cat "$D"/mem*.log | awk '/^FRAME_MS/ { if (!($2 in m) || $3 + 0 < m[$2]) m[$2] = $3 + 0 }
-        END { for (k in m) if (m[k] > 16.0) bad = 1; exit bad }'; then ok=1; break; fi
-    echo "  frame over 16 ms in run $try (minimum of the runs so far still over)"
-    try=$((try + 1))
-done
-if [ $FAIL -eq 0 ]; then
-    grep -c '^  ok ' "$D/mem1.log" | sed 's/^/  checks ok: /'
-    cat "$D"/mem*.log | awk '/^FRAME_MS/ { if (!($2 in m) || $3 + 0 < m[$2]) m[$2] = $3 + 0 } END { for (k in m) printf "FRAME_MS(min) %s %.1f\n", k, m[k] }' | sort
-    grep -h '^SCAN_MS' "$D/mem1.log"
-    if [ $ok -ne 1 ]; then
-        pg_load=$(cut -d. -f1 /proc/loadavg)
-        if [ "$pg_load" -gt "${FUI_PERF_LOAD_SKIP:-16}" ]; then
-            echo "  WARNING: frame timing NOT counted (load $pg_load > ${FUI_PERF_LOAD_SKIP:-16}); re-run on a quiet server"
-        else
-            echo "  FAIL  a frame took longer than 16 ms in all runs"; FAIL=1
-        fi
-    fi
-fi
+bash tools/fui/frame_budget.sh "$D/fontdlg" "$D/fonts" "$D/png" || { echo "  FAIL  fontdlg_main"; FAIL=1; }
 
 echo "== 3. live on a private Xvfb"
 "$FIRNC" --opt-level=release-fast -o "$D/live" tools/dialog/fontdlg_live_main.fi || exit 1
