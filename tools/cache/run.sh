@@ -21,8 +21,9 @@ mkdir -p "$W"
 cp tools/cache/cases/* "$W/"
 cd "$W"
 objects() { ls "$FIRN_CACHE_DIR/objects" 2>/dev/null | grep -c '\.fc$'; }
-ev() { grep -o 'cache: [a-z]*' "$1" | grep -v 'cache: obj' | tr '\n' ' '; }
-evo() { grep -o 'cache: [a-z]*' "$1" | tr '\n' ' '; }
+# "cache: fn ..." counters belong to the function cache (run_fn.sh).
+ev() { grep -o 'cache: [a-z]*' "$1" | grep -v -e 'cache: obj' -e 'cache: fn' | tr '\n' ' '; }
+evo() { grep -o 'cache: [a-z]*' "$1" | grep -v 'cache: fn' | tr '\n' ' '; }
 objfiles() { ls "$FIRN_CACHE_DIR/objects" 2>/dev/null | grep -c '\.o$'; }
 
 echo "== 1. miss, then hit, byte-identical to uncached =="

@@ -1140,7 +1140,9 @@ fn unsettled_take() -> HashSet<String> {
 
 fn optimize_func(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &mut PassClock) {
     let mut unsettled = false;
-    optimize_func_inner(f, st, cfg, clk, &mut unsettled);
+    crate::fncache::opt_memo::optimize(f, st, &mut unsettled, |f, st, unsettled| {
+        optimize_func_inner(f, st, cfg, clk, unsettled)
+    });
     if unsettled {
         UNSETTLED.lock().unwrap().push(f.name.clone());
     }

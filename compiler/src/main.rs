@@ -232,6 +232,7 @@ mod ifconv;
 mod bitsel;
 mod bswapload;
 mod buildcache;
+mod fncache;
 mod cachemanifest;
 mod keyhash;
 mod objcache;
@@ -1471,6 +1472,7 @@ fn run(opts: &Options) -> i32 {
     }
 
     pgo::hash::record(&module);
+    fncache_open(opts, &cli_args, &manifest_paths);
 
     // --- Optimizer ---
     if opts.optimize {
@@ -1572,6 +1574,7 @@ fn run(opts: &Options) -> i32 {
             (Some((dir, key)), Some(rkey)) => Some((dir.clone(), rkey.clone(), key.clone())),
             _ => None,
         };
+        fncache::close();
         return emit_wasm(opts, &module, path, target_out_manifest, &mut tm, store, manifest);
     }
     pgo::instrument::plan(&module);
@@ -1590,6 +1593,7 @@ fn run(opts: &Options) -> i32 {
 
     // The assembler works on the text alone and is the last memory peak.
     drop(module);
+    fncache::close();
     heaptrim::release_free_pages();
     tm.mark("codegen");
     let mut slot = None;
@@ -1654,6 +1658,18 @@ fn cache_dir_for(opts: &Options) -> Option<PathBuf> {
         return None;
     }
     buildcache::cache_dir()
+}
+
+/// The function cache also serves builds the whole build cache skips (hidden
+/// inputs, `--timings`): its keys hold the functions themselves.
+fn fncache_open(opts: &Options, cli_args: &[String], manifest_paths: &[String]) {
+    if opts.no_cache || buildcache::disabled_by_env() || !opts.optimize {
+        return;
+    }
+    let (Some(dir), Some(identity)) = (buildcache::cache_dir(), buildcache::function_key(cli_args, manifest_paths)) else {
+        return;
+    };
+    fncache::open(&dir, identity, &opts.optcfg);
 }
 
 fn output_path(opts: &Options, path: &Path, target_out_manifest: Option<PathBuf>) -> PathBuf {

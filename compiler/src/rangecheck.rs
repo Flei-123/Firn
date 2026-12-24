@@ -92,6 +92,11 @@ thread_local! {
     static LEN_GETTERS: std::cell::RefCell<HashMap<String, i128>> = std::cell::RefCell::new(HashMap::default());
 }
 
+/// The table entry of one function, for the function cache.
+pub(crate) fn len_getter(name: &str) -> Option<i128> {
+    LEN_GETTERS.with(|g| g.borrow().get(name).copied())
+}
+
 /// Copy of the table for worker threads (`parfn.rs`).
 fn range_div_enabled() -> bool {
     std::env::var_os("FIRN_NO_RANGEDIV").is_none()
