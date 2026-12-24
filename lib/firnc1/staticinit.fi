@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/staticinit.fi -- r679: the initial values of a `static` that need
+// more than plain octets -- a `str` (its octets plus their address) and an
+// empty container.
+//
+// Twin of compiler/src/static_init.rs.
+
+import rt
+import vec
+import intern
+import ast
+import types
+
+export { Relocs, relocs_new, relocs_free, relocs_add_text, relocs_move, relocs_repeat,
+    relocs_count, relocs_at, relocs_name, relocs_set_name, relocs_text_ptr, relocs_text_len,
+    relocs_sort_from, constant_constructor, holds_str, is_vec }
+
+const NONE: u32 = 4294967295
+
+// Bounds the walk through forwarding constructors (and ends call cycles).
+const FORWARD_LIMIT: u32 = 8
+
+// The places in the data section that take the address of a text: where, which
+// octets (a slice of `pool`) and, once interned, the label.
+struct Relocs {
+    at: Vec[u32], off: Vec[u32], len: Vec[u32], name: Vec[u32],
+    pool: rt.Buf,
+}
+
+fn relocs_new() -> Relocs {
+    return Relocs { at: vec_new[u32](), off: vec_new[u32](), len: vec_new[u32](), name: vec_new[u32](), pool: rt.buf_new() }
+}
+
+fn relocs_free(r: *mut Relocs) {
+    vec_free[u32](&(*r).at)
+    vec_free[u32](&(*r).off)
+    vec_free[u32](&(*r).len)
+    vec_free[u32](&(*r).name)
+    rt.buf_free(&(*r).pool)
+}
+
+fn push_entry(r: *mut Relocs, at: u32, off: u32, len: u32) {
+    vec_push[u32](&(*r).at, at)
+    vec_push[u32](&(*r).off, off)
+    vec_push[u32](&(*r).len, len)
+    vec_push[u32](&(*r).name, NONE)
+}
+
+fn relocs_add_text(r: *mut Relocs, at: u32, p: u64, n: usize) {
+    let off: u32 = rt.buf_len(&(*r).pool) as u32
+    rt.buf_push_bytes(&(*r).pool, p, n)
+    push_entry(r, at, off, n as u32)
+}
+
+// The octets from `from` on were moved to `to` (a struct field built aside).
+fn relocs_move(r: *mut Relocs, from: u32, to: u32) {
+    var i: usize = 0
+    while i < relocs_count(r) {
+        let at: u32 = vec_at[u32](&(*r).at, i)
+        if at >= from {
+            vec_set[u32](&(*r).at, i, at - from + to)
+        }
+        i = i + 1
+    }
+}
+
+// The element at `from` (`stride` octets) was copied until `total` octets.
+fn relocs_repeat(r: *mut Relocs, from: u32, stride: u32, total: u32) {
+    let n: usize = relocs_count(r)
+    var i: usize = 0
+    while i < n {
+        let at: u32 = vec_at[u32](&(*r).at, i)
+        if at >= from && at < from + stride {
+            var k: u32 = stride
+            while k < total {
+                push_entry(r, at + k, vec_at[u32](&(*r).off, i), vec_at[u32](&(*r).len, i))
+                k = k + stride
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn relocs_count(r: *mut Relocs) -> usize { return vec_len[u32](&(*r).at) }
+fn relocs_at(r: *mut Relocs, i: usize) -> u32 { return vec_at[u32](&(*r).at, i) }
+fn relocs_name(r: *mut Relocs, i: usize) -> u32 { return vec_at[u32](&(*r).name, i) }
+fn relocs_set_name(r: *mut Relocs, i: usize, name: u32) { vec_set[u32](&(*r).name, i, name) }
+fn relocs_text_ptr(r: *mut Relocs, i: usize) -> u64 { return rt.buf_ptr(&(*r).pool) + vec_at[u32](&(*r).off, i) as u64 }
+fn relocs_text_len(r: *mut Relocs, i: usize) -> usize { return vec_at[u32](&(*r).len, i) as usize }
+
+fn swap_entries(v: *mut Vec[u32], a: usize, b: usize) {
+    let t: u32 = vec_at[u32](v, a)
+    vec_set[u32](v, a, vec_at[u32](v, b))
+    vec_set[u32](v, b, t)
+}
+
+// Ascending by place, so that the writer of the data section walks them once.
+// Insertion sort: fields arrive almost in order.
+fn relocs_sort_from(r: *mut Relocs, first: usize) {
+    var i: usize = first + 1
+    while i < relocs_count(r) {
+        var k: usize = i
+        while k > first && relocs_at(r, k - 1) > relocs_at(r, k) {
+            swap_entries(&(*r).at, k - 1, k)
+            swap_entries(&(*r).off, k - 1, k)
+            swap_entries(&(*r).len, k - 1, k)
+            swap_entries(&(*r).name, k - 1, k)
+            k = k - 1
+        }
+        i = i + 1
+    }
+}
+
+// What the call `e` returns when it has no arguments and the callee consists of
+// one `return`.
+fn sole_result(b: *mut ast.Tree, e: u32) -> u32 {
+    if ast.e_kind(b, e) != ast.E_CALL || ast.e_c(b, e) != 0 {
+        return NONE
+    }
+    let fi: i64 = ast.fn_find(b, ast.e_a(b, e))
+    if fi < 0 {
+        return NONE
+    }
+    let body: u32 = ast.fn_body(b, fi as usize)
+    if ast.b_len(b, body) != 1 {
+        return NONE
+    }
+    let st: u32 = ast.slist_at(b, ast.b_off(b, body))
+    if ast.s_kind(b, st) != ast.S_RET || ast.s_a(b, st) == ast.NOTHING {
+        return NONE
+    }
+    return ast.s_a(b, st)
+}
+
+// `Vec[T].new()` and its like, also through forwarding (`Vec[T].new` ->
+// `vec_new[T]`): the struct literal that is the value, or NONE.
+fn constant_constructor(b: *mut ast.Tree, e: u32) -> u32 {
+    var at: u32 = e
+    for _ in 0 as u32..FORWARD_LIMIT {
+        at = sole_result(b, at)
+        if at == NONE || ast.e_kind(b, at) == ast.E_SLIT {
+            return at
+        }
+    }
+    return NONE
+}
+
+// Does a value of type `t` hold a `str` by value? Its octets may live on the
+// collected heap, which the collector does not look for in `.data`.
+fn holds_str(tt: *mut types.Types, t: u32) -> bool {
+    let k: u32 = types.ty_kind(tt, t)
+    if k == types.K_ARR {
+        return holds_str(tt, types.ty_a(tt, t))
+    }
+    if k != types.K_STRUCT {
+        return false
+    }
+    let si: u32 = types.ty_a(tt, t)
+    if si == types.STR_INDEX {
+        return true
+    }
+    for i in 0 as u32..types.st_flen(tt, si as usize) {
+        if holds_str(tt, types.sf_ty(tt, types.st_foff(tt, si as usize) + i)) {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_vec(tt: *mut types.Types, it: *mut intern.Interner, t: u32) -> bool {
+    let name: u32 = types.st_name(tt, types.ty_a(tt, t) as usize)
+    if intern.intern_length(it, name) < 5 {
+        return false
+    }
+    let p: u64 = intern.intern_ptr(it, name)
+    var prefix: [u8; 5] = "Vec__"
+    var i: usize = 0
+    while i < 5 {
+        if rt.ld8(p, i) != prefix[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}

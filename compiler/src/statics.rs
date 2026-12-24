@@ -74,6 +74,8 @@ pub struct StaticInfo {
     /// The finished initial value, little endian, exactly `size_of(ty)` long.
     pub bytes: Vec<u8>,
     pub align: u64,
+    /// r679: (offset, label): eight octets that take the address of `label`
+    pub relocs: Vec<(u64, String)>,
     /// Round GAPS: the octets of a `str` literal (`intern_text`), not a
     /// declared `static`. They go to `.rodata` like an immutable static but
     /// do not change how the program is linked (see `any`).
@@ -127,8 +129,18 @@ pub fn register(name: &str, mutable: bool, bytes: Vec<u8>, align: u64) {
             mutable,
             bytes,
             align: align.max(1),
+            relocs: Vec::new(),
             text: false,
         });
+    });
+}
+
+/// r679: the address fields of the `static` `name` (registered before).
+pub fn relocate(name: &str, relocs: Vec<(u64, String)>) {
+    TABLE.with(|t| {
+        if let Some(s) = t.borrow_mut().iter_mut().find(|s| s.name == name) {
+            s.relocs = relocs;
+        }
     });
 }
 
@@ -158,6 +170,7 @@ pub fn intern_text(bytes: &[u8]) -> String {
             mutable: false,
             bytes: bytes.to_vec(),
             align: 1,
+            relocs: Vec::new(),
             text: true,
         });
         name
@@ -166,7 +179,13 @@ pub fn intern_text(bytes: &[u8]) -> String {
 
 /// Keeps only the entries `keep` names (`prune.rs`).
 pub fn retain(keep: impl Fn(&str) -> bool) {
-    TABLE.with(|t| t.borrow_mut().retain(|s| keep(&s.name)));
+    TABLE.with(|t| {
+        let mut t = t.borrow_mut();
+        // what a kept `static` points at stays too (r679)
+        let targets: Vec<String> =
+            t.iter().filter(|s| keep(&s.name)).flat_map(|s| s.relocs.iter().map(|(_, l)| l.clone())).collect();
+        t.retain(|s| keep(&s.name) || targets.contains(&label_of(&s.name)));
+    });
 }
 
 /// Is there anything to write out at all (declared statics OR literal
@@ -217,6 +236,20 @@ fn p2align(a: u64) -> u32 {
     k
 }
 
+/// The octets, with the address fields written as `.quad label`.
+fn image_asm(out: &mut String, bytes: &[u8], relocs: &[(u64, String)]) {
+    let mut sorted: Vec<&(u64, String)> = relocs.iter().collect();
+    sorted.sort();
+    let mut done = 0;
+    for (at, label) in sorted {
+        let at = *at as usize;
+        bytes_asm(out, &bytes[done..at]);
+        out.push_str(&format!("    .quad {}\n", label));
+        done = at + 8;
+    }
+    bytes_asm(out, &bytes[done..]);
+}
+
 fn bytes_asm(out: &mut String, bytes: &[u8]) {
     for row in bytes.chunks(16) {
         out.push_str("    .byte ");
@@ -242,7 +275,7 @@ pub fn data_asm() -> String {
             return;
         }
         for s in t.iter() {
-            let zero = s.bytes.iter().all(|b| *b == 0);
+            let zero = s.bytes.iter().all(|b| *b == 0) && s.relocs.is_empty();
             let section = if !s.mutable {
                 crate::target::rodata()
             } else if zero {
@@ -263,7 +296,7 @@ pub fn data_asm() -> String {
             } else if s.bytes.is_empty() {
                 out.push_str("    .zero 1\n");
             } else {
-                bytes_asm(&mut out, &s.bytes);
+                image_asm(&mut out, &s.bytes, &s.relocs);
             }
         }
         out.push_str(".text\n");

@@ -62,6 +62,7 @@ import typealias
 import fmtstr
 import capture
 import closescape
+import staticinit
 
 export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, sema_widen32,
     sema_is_seq, sema_hidden_idx, sema_vec_slice, sema_vec_sugar, sema_seq_elem,
@@ -75,7 +76,7 @@ export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, se
     sema_is_closure_name,
     // ROUND 89 (statics.rs, SPEC 14.1.statics) -- the global variables.
     sema_static_index, sema_static_count, sema_static_name, sema_static_mut,
-    sema_static_align, sema_static_bytes, sema_static_size,
+    sema_static_align, sema_static_bytes, sema_static_size, sema_static_off, sema_relocs,
     // Round GAPS (statics.rs::intern_text) -- the octets of a `str` literal.
     sema_text_static,
     // ROUND OWN-3 (moves.fi, twin of compiler/src/moves.rs) -- `drop` and moves.
@@ -127,6 +128,7 @@ struct Sema {
     g_name: Vec[u32], g_first: Vec[u32], g_ty: Vec[u32], g_mut: Vec[u32],
     g_off: Vec[u32], g_len: Vec[u32], g_align: Vec[u32],
     g_data: rt.Buf,
+    g_rel: staticinit.Relocs,
     t_bool: u32, // prebuilt types
     t_i64: u32,
     t_usize: u32,
@@ -198,6 +200,7 @@ fn sema_new(b: u64, it: u64) -> Sema {
         g_name: vec_new[u32](), g_first: vec_new[u32](), g_ty: vec_new[u32](), g_mut: vec_new[u32](),
         g_off: vec_new[u32](), g_len: vec_new[u32](), g_align: vec_new[u32](),
         g_data: rt.buf_new(),
+        g_rel: staticinit.relocs_new(),
         t_bool: 0, t_i64: 0, t_usize: 0, t_void: 0, t_error: 0, t_f64: 0,
         t_f32: 0,
         t_i32: 0,
@@ -241,6 +244,7 @@ fn sema_free(s: *mut Sema) {
     vec_free[u32](&(*s).g_len)
     vec_free[u32](&(*s).g_align)
     rt.buf_free(&(*s).g_data)
+    staticinit.relocs_free(&(*s).g_rel)
     vec_free[u32](&(*s).k_name)
     vec_free[u32](&(*s).k_first)
     vec_free[u32](&(*s).g_first)
@@ -1173,6 +1177,11 @@ fn ce_say_static(s: *mut Sema, code: u32, pos: u64, len: u32, a: u64, c: u64) ->
         say(s, pos, len, (&cm25[0]) as u64, 49, a, 0, 0, 0)
         return true
     }
+    if code == 26 {
+        var cm26: [u8; 81] = "a 'Vec' static can only start empty ('Vec[T].new()'); push the elements in 'main'"
+        say(s, pos, len, (&cm26[0]) as u64, 81, 0, 0, 0, 0)
+        return true
+    }
     return false
 }
 
@@ -1235,6 +1244,11 @@ fn say_static_gc(s: *mut Sema, gt: u32, pos: u64) {
         var mg2: [u8; 64] = "a 'static' must not hold a collected value (gc class %n in '%t')"
         say(s, pos, 1, (&mg2[0]) as u64, 64, cn as u64, gt as u64, 0, 0)
     }
+}
+
+fn say_static_mut_str(s: *mut Sema, gt: u32, pos: u64) {
+    var ms: [u8; 43] = "a 'static mut' must not hold a 'str' ('%t')"
+    say(s, pos, 1, (&ms[0]) as u64, 43, gt as u64, 0, 0, 0)
 }
 
 fn say_expr(s: *mut Sema, e: u32, tmpl: u64, n: usize, a0: u64, a1: u64, a2: u64) {
@@ -1398,6 +1412,22 @@ fn sema_static_size(s: *mut Sema, i: usize) -> usize { return vec_at[u32](&(*s).
 // The first octet of the initial value of the i-th global variable.
 fn sema_static_bytes(s: *mut Sema, i: usize) -> u64 {
     return rt.buf_ptr(&(*s).g_data) + vec_at[u32](&(*s).g_off, i) as u64
+}
+
+fn sema_static_off(s: *mut Sema, i: usize) -> u32 { return vec_at[u32](&(*s).g_off, i) }
+fn sema_relocs(s: *mut Sema) -> *mut staticinit.Relocs { return &(*s).g_rel }
+
+// r679: the text entries are appended to the data only after the `static` is
+// finished -- adding them while it is being built would split its octets.
+fn intern_static_texts(s: *mut Sema, first: usize) {
+    let r: *mut staticinit.Relocs = &(*s).g_rel
+    var k: usize = first
+    while k < staticinit.relocs_count(r) {
+        let name: u32 = sema_text_static(s, staticinit.relocs_text_ptr(r, k), staticinit.relocs_text_len(r, k))
+        staticinit.relocs_set_name(r, k, name)
+        k = k + 1
+    }
+    staticinit.relocs_sort_from(r, first)
 }
 
 // Round GAPS (statics.rs::intern_text): the place of a `str` literal's
@@ -2071,6 +2101,7 @@ fn static_bytes(s: *mut Sema, e: u32, t: u32, good: *mut bool) {
                         done = done + chunk
                     }
                     rt.buf_set_len(&(*s).g_data, fstart2 + total)
+                    staticinit.relocs_repeat(&(*s).g_rel, fstart2 as u32, es as u32, total as u32)
                 }
             }
         } else if a == ast.E_CALL {
@@ -2081,8 +2112,7 @@ fn static_bytes(s: *mut Sema, e: u32, t: u32, good: *mut bool) {
         }
     } else if k == types.K_STRUCT {
         if a != ast.E_SLIT {
-            ce_fail(s, e, 22, 0, 0)
-            *good = false
+            static_special(s, e, t, good)
         } else {
             // Padding is zero, not whatever was in the buffer.
             var z: usize = 0
@@ -2124,6 +2154,7 @@ fn static_bytes(s: *mut Sema, e: u32, t: u32, good: *mut bool) {
                         q4 = q4 + 1
                     }
                     rt.buf_set_len(&(*s).g_data, fstart)
+                    staticinit.relocs_move(&(*s).g_rel, fstart as u32, start as u32 + fpos as u32)
                 }
                 fi = fi + 1
             }
@@ -2173,6 +2204,45 @@ fn static_bytes(s: *mut Sema, e: u32, t: u32, good: *mut bool) {
         rt.buf_push(&(*s).g_data, 0 as u8)
     }
     rt.buf_set_len(&(*s).g_data, start + want)
+}
+
+// r679 (static_init.rs::static_special): a `str`, or a container that starts
+// empty through its constructor.
+fn static_special(s: *mut Sema, e: u32, t: u32, good: *mut bool) {
+    if types.ty_a(table(s), t) == types.STR_INDEX {
+        static_str(s, e, good)
+        return
+    }
+    let lit: u32 = staticinit.constant_constructor(tree(s), e)
+    if lit != NONE {
+        static_bytes(s, lit, t, good)
+        return
+    }
+    var code: u32 = 22
+    if staticinit.is_vec(table(s), names(s), t) { code = 26 }
+    ce_fail(s, e, code, 0, 0)
+    *good = false
+}
+
+// A `str` is { address, length }: the address is filled in by the assembler.
+fn static_str(s: *mut Sema, e: u32, good: *mut bool) {
+    var octets: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&octets)
+    if !const_octets(s, e, &octets, 0) {
+        *good = false
+        return
+    }
+    let start: usize = rt.buf_len(&(*s).g_data)
+    let n: usize = rt.buf_len(&octets)
+    for _ in 0..8 {
+        rt.buf_push(&(*s).g_data, 0 as u8)
+    }
+    for q in 0 as u32..8 as u32 {
+        rt.buf_push(&(*s).g_data, ((n as u64 >> (q * 8) as u64) & 255) as u8)
+    }
+    if n > 0 {
+        staticinit.relocs_add_text(&(*s).g_rel, start as u32, rt.buf_ptr(&octets), n)
+    }
 }
 
 // ROUND FIRN-LUECKEN -- the four bit conversions. A floating point number
@@ -7952,6 +8022,10 @@ fn sema_run(s: *mut Sema) {
             say(s, ast.ty_pos(b, ast.static_ty(b, i)), 1, (&ms2[0]) as u64, 36, gt as u64, 0, 0, 0)
             bad = true
         }
+        if !bad && ast.static_mut(b, i) && staticinit.holds_str(table(s), gt) {
+            say_static_mut_str(s, gt, ast.ty_pos(b, ast.static_ty(b, i)))
+            bad = true
+        }
         let gv: u32 = expr(s, ast.static_value(b, i), gt)
         if is_error(s, gv) {
             bad = true
@@ -7967,6 +8041,7 @@ fn sema_run(s: *mut Sema) {
             bad = true
         }
         let at: u32 = rt.buf_len(&(*s).g_data) as u32
+        let first_text: usize = staticinit.relocs_count(&(*s).g_rel)
         if !bad {
             var good2: bool = true
             ce_clear(s)
@@ -7992,6 +8067,7 @@ fn sema_run(s: *mut Sema) {
         var al: u64 = types.alignment_of(table(s), gt)
         if al == 0 { al = 1 }
         vec_push[u32](&(*s).g_align, al as u32)
+        intern_static_texts(s, first_text)
         i = i + 1
     }
 

@@ -19,6 +19,7 @@
 //! As many errors as possible are collected: after an error the check carries
 //! on with `Type::Error`, which is compatible with everything.
 
+use crate::static_init::Image;
 use crate::fx::{HashMap, HashSet};
 
 use crate::ast::{
@@ -964,15 +965,25 @@ local, or use 'profile kernel', which has no collector at all",
                 );
                 continue;
             }
-            let mut bytes: Vec<u8> = Vec::new();
-            match self.static_bytes(&d.value, &ty, &mut bytes) {
+            if d.mutable && self.holds_str(&ty) {
+                self.dg.error_note(
+                    d.ty.span(),
+                    format!("a 'static mut' must not hold a 'str' ('{}')", self.tcx.name_of(&ty)),
+                    "a 'str' built at run time lives on the collected heap, and the collector \
+does not look for it in a data section. Drop the 'mut', or keep the value in a local",
+                );
+                continue;
+            }
+            let mut image = Image::default();
+            match self.static_bytes(&d.value, &ty, &mut image) {
                 Ok(()) => {
                     crate::statics::register(
                         &d.name,
                         d.mutable,
-                        bytes,
+                        image.bytes,
                         self.tcx.align_of(&ty).max(1),
                     );
+                    crate::statics::relocate(&d.name, image.relocs);
                 }
                 Err((span, msg)) => {
                     self.dg.error_note(
@@ -1032,14 +1043,17 @@ so it has to be known while compiling -- there is no code that runs before \
     /// The two meet at the leaves -- every scalar in here is evaluated by
     /// `eval_const` and by nothing else, so a `const` and a `static` can
     /// never disagree about what `1 << 12` is.
-    fn static_bytes(
-        &self,
+    pub(crate) fn static_bytes(
+        &mut self,
         e: &Expr,
         ty: &Type,
-        out: &mut Vec<u8>,
+        out: &mut Image,
     ) -> Result<(), (Span, String)> {
+        if let Some(done) = self.static_special(e, ty, out) {
+            return done;
+        }
         let want = self.tcx.size_of(ty) as usize;
-        let start = out.len();
+        let start = out.bytes.len();
         match ty {
             Type::Array(el, n) => {
                 let esz = self.tcx.size_of(el) as usize;
@@ -1072,14 +1086,14 @@ so it has to be known while compiling -- there is no code that runs before \
                                 format!("the array has {} elements, the repetition says {}", n, c),
                             ));
                         }
-                        let mut one: Vec<u8> = Vec::new();
+                        let mut one = Image::default();
                         self.static_bytes(v, el, &mut one)?;
                         for _ in 0..*n {
-                            out.extend_from_slice(&one);
+                            out.append(&one);
                         }
                     }
                     ExprKind::Call(name, args, _) => {
-                        self.static_from_call(name, args, e.span, ty, out)?;
+                        self.static_from_call(name, args, e.span, ty, &mut out.bytes)?;
                     }
                     _ => {
                         return Err((
@@ -1108,7 +1122,7 @@ so it has to be known while compiling -- there is no code that runs before \
                     }
                 };
                 // Padding is zero, not whatever was on the compiler's heap.
-                out.resize(start + want, 0);
+                out.bytes.resize(start + want, 0);
                 for f in &def.fields {
                     let given = match lit_fields.iter().find(|(n, _, _)| *n == f.name) {
                         Some((_, v, _)) => v,
@@ -1119,19 +1133,18 @@ so it has to be known while compiling -- there is no code that runs before \
                             ))
                         }
                     };
-                    let mut fb: Vec<u8> = Vec::new();
+                    let mut fb = Image::default();
                     self.static_bytes(given, &f.ty, &mut fb)?;
-                    let at = start + f.offset as usize;
-                    out[at..at + fb.len()].copy_from_slice(&fb);
+                    out.place(start + f.offset as usize, &fb);
                 }
             }
             Type::F64 => {
                 let bits = self.eval_static_float(e, false)?;
-                out.extend_from_slice(&bits.to_le_bytes());
+                out.bytes.extend_from_slice(&bits.to_le_bytes());
             }
             Type::F32 => {
                 let bits = self.eval_static_float(e, true)? as u32;
-                out.extend_from_slice(&bits.to_le_bytes());
+                out.bytes.extend_from_slice(&bits.to_le_bytes());
             }
             Type::Ptr { .. } | Type::Fn { .. } => {
                 // A pointer that is known at compile time can only be the
@@ -1146,12 +1159,12 @@ compile time)"
                             .to_string(),
                     ));
                 }
-                out.extend_from_slice(&0u64.to_le_bytes());
+                out.bytes.extend_from_slice(&0u64.to_le_bytes());
             }
             t if t.is_concrete_int() || *t == Type::Bool => {
                 let v = wrap(self.eval_const(e)?, t);
                 let b = (v as u128).to_le_bytes();
-                out.extend_from_slice(&b[..want.min(16)]);
+                out.bytes.extend_from_slice(&b[..want.min(16)]);
             }
             other => {
                 return Err((
@@ -1163,8 +1176,8 @@ compile time)"
                 ))
             }
         }
-        if out.len() - start != want {
-            out.resize(start + want, 0);
+        if out.bytes.len() - start != want {
+            out.bytes.resize(start + want, 0);
         }
         Ok(())
     }
@@ -1217,7 +1230,7 @@ compile time)"
     /// What is deliberately NOT allowed: a call, an index, a cast, a number.
     /// Everything a `comptime` function could compute belongs in `comptime`,
     /// which owns the interpreter with the step limit.
-    fn const_octets(&self, e: &Expr, d: u32) -> Result<Vec<u8>, (Span, String)> {
+    pub(crate) fn const_octets(&self, e: &Expr, d: u32) -> Result<Vec<u8>, (Span, String)> {
         if d >= MAX_DEPTH {
             return Err((
                 e.span,

@@ -1299,7 +1299,7 @@ Verified against both compilers; each row is pinned in `tests/stable`.
 |---|---|---|
 | `as` is a postfix operator and binds tighter than every prefix operator | `*p as u64` is `*(p as u64)` and is rejected for a pointer `p`; `-x as i64` is `-(x as i64)`; write `(*p) as u64`, `(&x) as u64`, `(-x) as i64` | `t3_grammar_unary_as`, neg `t3_neg_deref_as_cast`, `t3_neg_address_as_cast` |
 | Negative literals | `-1` is accepted wherever an integer is (let, const, static arrays, match patterns, arguments); `0 - 1` is equivalent | `t3_grammar_negative_literals` |
-| `static` initializers | a numeric constant expression, a number array literal, a byte string for `[u8; N]`, or a struct literal; a `str` static is rejected | `t3_grammar_statics`, neg `t3_neg_static_str` |
+| `static` initializers | constant data only: a numeric or `str` constant expression, a number array literal, a byte string for `[u8; N]`, a struct literal, or a constructor whose body is one struct literal (`Vec[T].new()`: a `Vec` static starts empty). `str` may also stand in arrays and struct fields. A `static mut` must not hold a `str` (its run time value would live on the collected heap, which the collector does not search in the data section) | `t3_grammar_statics`, `7403_static_str_and_vec`, neg `static_mut_str`, `static_vec_with_elements` |
 | Literals that do not fit | `let x: i32 = 5000000000` and constant `+ - *` that overflow their type are compile errors in every level | neg `t3_neg_literal_does_not_fit`, `t3_neg_const_overflow_literal` |
 
 Changing the `as` precedence would silently change the meaning of accepted

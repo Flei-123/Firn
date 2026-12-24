@@ -139,6 +139,8 @@ fn main() {
 ```firn
 const LIMIT: i32 = 100
 static mut HITS: i32 = 0
+static NAME: str = "firn"                  // str statics are read-only (never `static mut`)
+static mut SEEN: Vec[i32] = Vec[i32].new() // a Vec static starts empty; push in main
 
 const fn group(x: i32) -> i32 {          // usable in `const` initializers
     match x {
