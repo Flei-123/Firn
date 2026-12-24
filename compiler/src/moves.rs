@@ -602,7 +602,9 @@ impl<'a> Walk<'a> {
             e.kind,
             ExprKind::Ident(_) | ExprKind::Field(..) | ExprKind::Index(..)
         ) && !matches!(e.kind, ExprKind::Unary(UnOp::Deref, _));
-        if temp && self.has_drop(e) {
+        // a lock guard is the exception: the lowering drops it with the statement (guard.rs)
+        let guard = self.ty(e).is_some_and(|t| crate::guard::is_guard_type(self.tcx, t));
+        if temp && self.has_drop(e) && !guard {
             self.err(
                 e.span,
                 "a temporary that owns a value with a 'drop' is looked into".to_string(),

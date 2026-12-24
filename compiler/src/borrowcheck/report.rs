@@ -25,6 +25,17 @@ fn after_inout(en: &Entry, noun: &str, span: Span, lent: Span) -> Finding {
 }
 
 /// A pointer or view is used although its target may be gone (B1, B5).
+/// A closure of `std.thread.spawn` captured a view.
+pub(super) fn sent_view(en: &Entry, span: Span) -> Finding {
+    let (p, a) = (&en.name, root(en));
+    Finding {
+        span,
+        msg: format!("'{p}' looks into '{a}' and cannot be sent to another thread"),
+        note: format!("the thread may outlive '{a}' (the view was taken at {})", at(en.origin.take)),
+        help: "give the thread a value of its own, or borrow inside 'thread.scope'".to_string(),
+    }
+}
+
 pub(super) fn stale_use(en: &Entry, span: Span, ended: Span, cause: Cause, is_view: bool) -> Finding {
     let noun = if is_view { "view" } else { "raw pointer" };
     let (what, why) = match cause {

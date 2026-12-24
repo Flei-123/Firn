@@ -8,7 +8,7 @@ use super::state::{Cause, Entry, State, Target};
 use super::views::{origin, Types};
 use super::Finding;
 use crate::ast::walk::children;
-use crate::ast::{BinOp, Block, Expr, ExprId, ExprKind, Program, Stmt, UnOp};
+use crate::ast::{BinOp, Block, Expr, ExprId, ExprKind, LambdaDecl, Program, Stmt, UnOp};
 use crate::diag::Span;
 use crate::fx::HashSet;
 use crate::sema::Checker;
@@ -37,6 +37,15 @@ impl Flow<'_> {
         self.out.push(report::stale_use(en, e.span, at, cause, self.ty.is_struct(e)));
         // One message per stale value: what is derived from it adds nothing new.
         st.forget(name);
+    }
+
+    /// A thread that may outlive the function must not take a view along.
+    fn sent_to_thread(&mut self, d: &LambdaDecl, at: Span, st: &State) {
+        for name in crate::thread_closure::detached_captures(d.id) {
+            if let Some(en) = st.find(&name) {
+                self.out.push(report::sent_view(en, at));
+            }
+        }
     }
 
     fn lend(&mut self, args: &[Expr], st: &mut State) {
@@ -107,7 +116,7 @@ impl Flow<'_> {
 
     fn expr(&mut self, e: &Expr, st: &mut State) {
         match &e.kind {
-            ExprKind::Lambda(_) => return,
+            ExprKind::Lambda(d) => return self.sent_to_thread(d, e.span, st),
             ExprKind::Ident(n) => {
                 self.use_of(e, n, st);
                 if self.consumed.contains(&e.id) && !self.deferred {

@@ -40,6 +40,9 @@ mod wrapbr;
 mod wrapcast;
 mod include;
 mod thread;
+mod thread_closure;
+mod race;
+mod guard;
 mod testrun;
 mod attrs;
 mod cmpfacts;
@@ -463,6 +466,7 @@ fn usage() -> String {
          --moves=<m>        off | vec (Vec and structs holding a Vec are move-only: use after move is an error; default vec)\n  \
          --borrow=<m>       off | on | strict (on: exclusivity of inout across statements, no raw pointer into a reference target, no view after its owner was freed, grown or moved; strict adds: no local address to opaque callees; default strict)\n  \
          --send-check=<m>   off | on (values holding Gc[T] or RefCount[T] cannot be handed to threads, jobs, pools or channels; default on)\n  \
+         --race=<m>         off | warn | error: a 'static mut' shared between threads without a lock (default warn, own files only)\n  \
          --gc-runtime=<p>   default | certus (Certus collector rounds: perm realm, step hook, chunk arena, parallel mark)\n  \
          --gc-cards         card-mark checks in the write barrier (implies --gc-runtime=certus)\n  \
                               (\'dev-fast\' = only debug preserving passes)\n  \
@@ -609,6 +613,13 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 match borrowmode::parse(v) {
                     Some(level) => borrowmode::set_level(level),
                     None => return Err(format!("unknown borrow mode '{}' (allowed: {})", v, borrowmode::ALLOWED)),
+                }
+            }
+            _ if a.starts_with("--race=") => {
+                let v = &a["--race=".len()..];
+                match race::parse(v) {
+                    Some(mode) => race::set_mode(mode),
+                    None => return Err(format!("unknown race mode '{}' (allowed: {})", v, race::ALLOWED)),
                 }
             }
             _ if a.starts_with("--send-check=") => {
@@ -1203,6 +1214,7 @@ fn run(opts: &Options) -> i32 {
     // ROUND 82: from here on the phases are measured (`--timings`).
     let mut tm = Timings::new(opts.timings);
     // --- Lexer + parser per module, merged afterwards ---
+    race::set_user_files(userfiles::ids(&files, &world));
     unsafety::set_user_files(userfiles::ids(&files, &world));
     let mut prog = match modules::build_program(&files, &mut dg) {
         Some(p) => p,

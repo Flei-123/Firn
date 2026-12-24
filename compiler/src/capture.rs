@@ -34,6 +34,8 @@ pub(crate) enum Storage {
     Static,
     Frame,
     Heap,
+    /// raw memory, owned by the thread that runs the closure (thread_closure.rs)
+    Thread,
 }
 
 #[derive(Clone, Debug)]
@@ -82,7 +84,10 @@ impl Frame {
 }
 
 fn stays(d: &LambdaDecl) -> bool {
-    !d.heap && crate::closure_escape::stays(d.id)
+    match crate::thread_closure::mode_of(d.id) {
+        Some(mode) => mode == crate::thread_closure::Mode::Scoped,
+        None => !d.heap && crate::closure_escape::stays(d.id),
+    }
 }
 
 /// A value of this type has an owner: copying it into a record would make a second one.
@@ -127,6 +132,14 @@ fn note_change(ck: &mut Checker, name: &str) -> bool {
         f.found.iter_mut().filter(|x| x.name == name).for_each(|x| x.changed = true);
     }
     visible
+}
+
+fn error_shared_change(ck: &mut Checker, name: &str, at: Span) {
+    ck.dg.error_note(
+        at,
+        format!("'{}' is shared between threads and cannot be changed by a thread closure", name),
+        "share it through a 'Mutex' or an 'Atomic' (std.sync), or let the thread return the value",
+    );
 }
 
 fn error_change(ck: &mut Checker, name: &str, at: Span) {
@@ -197,6 +210,7 @@ pub(crate) fn finish(ck: &mut Checker, d: &LambdaDecl, frame: Frame, class: &str
     if frame.found.is_empty() {
         return Some(ClosureInfo::empty());
     }
+    let thread = crate::thread_closure::mode_of(d.id).is_some();
     let mut captures: Vec<Capture> = Vec::new();
     for f in frame.found {
         let owned = owns(ck, &f.ty);
@@ -205,7 +219,11 @@ pub(crate) fn finish(ck: &mut Checker, d: &LambdaDecl, frame: Frame, class: &str
             (false, true) => Mode::Move,
             _ => Mode::Copy,
         };
-        if mode == Mode::Move && has_drop(ck, &f.ty) {
+        if thread && mode == (Mode::Borrow { changed: true }) {
+            error_shared_change(ck, &f.name, d.span);
+            return None;
+        }
+        if mode == Mode::Move && !thread && has_drop(ck, &f.ty) {
             ck.dg.error_note(
                 d.span,
                 format!("a closure that can leave its function cannot own '{}' of type {}", f.name, ck.tcx.name_of(&f.ty)),
@@ -216,7 +234,11 @@ pub(crate) fn finish(ck: &mut Checker, d: &LambdaDecl, frame: Frame, class: &str
         captures.push(Capture { name: f.name, ty: f.ty, off: 0, mode });
     }
     let fields: Vec<Type> = captures.iter().map(field_type).collect();
-    let storage = if frame.stays { Storage::Frame } else { Storage::Heap };
+    let storage = match (thread, frame.stays) {
+        (true, _) => Storage::Thread,
+        (false, true) => Storage::Frame,
+        (false, false) => Storage::Heap,
+    };
     if storage == Storage::Heap && !d.heap && !crate::gc::runtime_active() {
         error_no_heap(ck, d, &captures);
         return None;

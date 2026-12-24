@@ -492,6 +492,12 @@ pub(crate) fn lower_closure_value(
         fill_record(lo, rec, d, &info, span)?;
         return Some(rec);
     }
+    if info.storage == Storage::Thread {
+        let rec = crate::thread_closure::alloc_record(lo, info.size);
+        fill_record(lo, rec, d, &info, span)?;
+        crate::thread_closure::publish_record(lo, rec, info.size);
+        return Some(rec);
+    }
     let p = alloc_record(lo, &info);
     let null = lo.constant(FTy::Ptr, 0);
     let ok = lo.push(FTy::Bool, Op::Cmp { op: CmpOp::Ne, ty: FTy::Ptr, a: p, b: null });

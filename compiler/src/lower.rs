@@ -195,6 +195,8 @@ pub(crate) enum Deferred {
     Drop(Val, Type),
     /// r506: end of the host-thread guard of an `#[export_c]` function (slot holding the token `thread_host_guard` returned).
     HostGuard(Val),
+    /// the record of a thread closure and its size: released by the body (thread_closure.rs)
+    ThreadRecord(Val, u64),
 }
 
 pub(crate) struct Local {
@@ -563,8 +565,10 @@ impl<'a> Lower<'a> {
                     },
                     _ => return self.ice(*fspan, "field access on a non-struct"),
                 };
+                crate::guard::note_temporary(self, base, baddr);
                 // Layer field access <-> storage location (layout.rs, DESIGN_GOALS 8)
-                self.field_addr(baddr, sidx, fname, *fspan)
+                let addr = self.field_addr(baddr, sidx, fname, *fspan)?;
+                Some(crate::guard::lower_place(self, addr, sidx, fname))
             }
             ExprKind::Index(base, idx)
                 if crate::foreach::seq_struct(&self.info.tcx, &self.ty_of(base)).is_some() =>
@@ -1190,7 +1194,7 @@ impl<'a> Lower<'a> {
             // not the one the left side started out with.
             let ty = self.out_fty(a)?;
             let av = self.lower_expr(a)?;
-            let bv = self.lower_expr(b)?;
+            let bv = self.lower_condition(b)?;
             let c = match op {
                 B::Eq => CmpOp::Eq,
                 B::Ne => CmpOp::Ne,
@@ -1996,6 +2000,7 @@ impl<'a> Lower<'a> {
                 }
                 Deferred::Drop(slot, ty) => self.run_drop(*slot, ty),
                 Deferred::HostGuard(tok) => self.run_host_guard_end(*tok),
+                Deferred::ThreadRecord(rec, size) => crate::thread_closure::release_record(self, *rec, *size),
             }
         }
         self.leave();
@@ -2032,6 +2037,7 @@ impl<'a> Lower<'a> {
     /// level. If cleanup happens once more further down after a `return`,
     /// that happens in an unreachable block.
     pub(crate) fn lower_defers_to(&mut self, depth: usize, with_error: bool) -> Option<()> {
+        crate::guard::release_on_exit(self);
         let mut r = Some(());
         let mut i = self.defers.len();
         while i > depth {
@@ -2047,6 +2053,7 @@ impl<'a> Lower<'a> {
                     }
                     Deferred::Drop(slot, ty) => self.run_drop(*slot, ty),
                     Deferred::HostGuard(tok) => self.run_host_guard_end(*tok),
+                    Deferred::ThreadRecord(rec, size) => crate::thread_closure::release_record(self, *rec, *size),
                 }
             }
         }
@@ -2198,6 +2205,13 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_stmt(&mut self, s: &Stmt) -> Option<()> {
+        let temporaries = crate::guard::mark();
+        let done = self.lower_stmt_kind(s);
+        crate::guard::release_since(self, temporaries);
+        done
+    }
+
+    fn lower_stmt_kind(&mut self, s: &Stmt) -> Option<()> {
         self.begin_stmt(s);
         match s {
             Stmt::Error(_) => Some(()),
@@ -2474,8 +2488,16 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// An expression whose temporaries die before the code behind it runs.
+    pub(crate) fn lower_condition(&mut self, e: &Expr) -> Option<Val> {
+        let temporaries = crate::guard::mark();
+        let v = self.lower_expr(e);
+        crate::guard::release_since(self, temporaries);
+        v
+    }
+
     fn lower_if(&mut self, cond: &Expr, then: &ast::Block, els: Option<&Stmt>) -> Option<()> {
-        let c = self.lower_expr(cond)?;
+        let c = self.lower_condition(cond)?;
         let then_bb = self.new_block();
         let else_bb = self.new_block();
         let join_bb = self.new_block();
@@ -2528,7 +2550,7 @@ impl<'a> Lower<'a> {
         self.set_term(Term::Br(head_bb));
 
         self.cur = head_bb;
-        let c = self.lower_expr(cond)?;
+        let c = self.lower_condition(cond)?;
         self.set_term(Term::BrCond { cond: c, then_bb: body_bb, else_bb: end_bb });
 
         self.cur = body_bb;
@@ -2827,7 +2849,7 @@ fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Fun
                 lo.store(ft, slot, pv);
                 lo.declare_ty(&p.name, slot, ty.clone());
             }
-            Some(ParamKind::Words(n)) if lo.needs_drop(&ty) => {
+            Some(ParamKind::Words(n)) if lo.needs_drop(&ty) && !crate::moveonly::puts_bits(&d.name) => {
                 let n = *n;
                 let (size, align) = lo.size_align(&ty);
                 let slot = lo.alloca(size.max(n as u64 * 8), align.max(8));
@@ -2840,7 +2862,7 @@ fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Fun
                 lo.declare_ty(&p.name, slot, ty.clone());
                 param_drops.push(Deferred::Drop(slot, ty.clone()));
             }
-            Some(ParamKind::Ref) if lo.needs_drop(&ty) => {
+            Some(ParamKind::Ref) if lo.needs_drop(&ty) && !crate::moveonly::puts_bits(&d.name) => {
                 let pv = lo.f.param_val(next);
                 next += 1;
                 lo.declare_ty(&p.name, pv, ty.clone());
@@ -2893,6 +2915,7 @@ fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Fun
             }
         };
         crate::capture::declare_names(&mut lo, env, caps);
+        crate::thread_closure::exit_duties(&mut lo, &d.name, env, &mut param_drops);
     }
     // r506: a host thread that never called `thread_attach` is registered by the first export it calls (the guard
     // lives in lib/gc/gc.fi). Only shared objects with the runtime, and only where a thread block exists to attach.

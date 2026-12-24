@@ -924,6 +924,28 @@ fn body_result_ty(cx: &mut Cx, d: &LambdaDecl) -> Option<Option<TypeExpr>> {
     }
 }
 
+/// `thread.spawn` of a closure or function without a result is `spawn_unit`, which
+/// needs no type argument.
+fn use_unit_variant(cx: &mut Cx, name: &mut String, args: &[Expr]) {
+    let Some(unit) = crate::thread_closure::unit_variant(name).filter(|u| cx.sigs.contains_key(*u)) else { return };
+    let returns_nothing = match args.first().map(|a| &a.kind) {
+        Some(ExprKind::Lambda(d)) => matches!(body_result_ty(cx, d), Some(None)) || result_expr(d).is_some_and(|e| is_void_method(cx, e)),
+        Some(ExprKind::Ident(n)) => cx.sigs.contains_key(n) && !cx.rets.contains_key(n),
+        _ => false,
+    };
+    if returns_nothing {
+        *name = unit.to_string();
+    }
+}
+
+fn is_void_method(cx: &Cx, e: &Expr) -> bool {
+    let ExprKind::Call(name, args, _) = &e.kind else { return false };
+    let Some(method) = crate::impls::method_name(name) else { return false };
+    let Some(TypeExpr::Named(s, _)) = args.first().and_then(|r| expr_ty(cx, r)).map(strip) else { return false };
+    let full = format!("{}__{}", s, method);
+    cx.sigs.contains_key(&full) && !cx.rets.contains_key(&full)
+}
+
 fn infer_from_body(cx: &mut Cx, d: &mut LambdaDecl, sp: Span) {
     let untyped = d.params.iter().any(|p| is_infer(&p.ty));
     let marker = match is_marker_ret(&d.ret) {
@@ -1101,6 +1123,7 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
                 && crate::impls::method_name(name).is_none()
                 && lookup(cx, name).is_none()
             {
+                use_unit_variant(cx, name, args);
                 inferred = infer_bare_call(cx, name, args, want_ty, e.span, fn_value_arg);
             }
             let asked = std::mem::take(&mut cx.unsolved);

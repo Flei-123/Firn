@@ -4,7 +4,7 @@
 //!
 //! Twin: `static_special` in lib/firnc1/sema.fi.
 
-use crate::ast::{Expr, ExprKind, Stmt};
+use crate::ast::{Expr, ExprKind, Param, Stmt};
 use crate::diag::Span;
 use crate::sema::Checker;
 use crate::types::Type;
@@ -36,6 +36,20 @@ type Outcome = Result<(), (Span, String)>;
 
 /// Bounds the walk through forwarding constructors (and ends call cycles).
 const FORWARD_LIMIT: usize = 8;
+
+/// Puts the arguments of a constant constructor in place of its parameters.
+fn substitute(e: &mut Expr, params: &[Param], args: &[Expr]) {
+    match &mut e.kind {
+        ExprKind::Ident(n) => {
+            if let Some(a) = params.iter().position(|p| p.name == *n).and_then(|i| args.get(i)) {
+                *e = a.clone();
+            }
+        }
+        ExprKind::StructLit(_, fields, _) => fields.iter_mut().for_each(|(_, v, _)| substitute(v, params, args)),
+        ExprKind::Cast(inner, _) | ExprKind::Unary(_, inner) => substitute(inner, params, args),
+        _ => {}
+    }
+}
 
 impl Checker<'_> {
     /// `None`: nothing special, the value is evaluated as written.
@@ -79,9 +93,10 @@ impl Checker<'_> {
         Ok(())
     }
 
-    /// `Vec[T].new()` and its like: a call without arguments of a function whose
+    /// `Vec[T].new()`, `Atomic[T].new(0)` and their like: a call of a function whose
     /// whole body returns a struct literal, or hands on to such a function
-    /// (`Vec[T].new` -> `vec_new[T]`). The literal is the value.
+    /// (`Vec[T].new` -> `vec_new[T]`). The literal, with the arguments in place of the
+    /// parameters, is the value.
     fn constant_constructor(&self, e: &Expr) -> Option<Expr> {
         let mut at = e.clone();
         for _ in 0..FORWARD_LIMIT {
@@ -101,13 +116,18 @@ impl Checker<'_> {
             Some(full) => (full, &args[1..]),
             None => (name.clone(), &args[..]),
         };
-        if !rest.is_empty() {
-            return None;
-        }
         // SAFETY: the program outlives the check that set the pointer
         let prog = unsafe { &*self.prog? };
-        match prog.funcs.iter().find(|f| f.name == full)?.body.stmts.as_slice() {
-            [Stmt::Return { value: Some(v), .. }] => Some(v.clone()),
+        let callee = prog.funcs.iter().find(|f| f.name == full)?;
+        if callee.params.len() != rest.len() {
+            return None;
+        }
+        match callee.body.stmts.as_slice() {
+            [Stmt::Return { value: Some(v), .. }] => {
+                let mut value = v.clone();
+                substitute(&mut value, &callee.params, rest);
+                Some(value)
+            }
             _ => None,
         }
     }
