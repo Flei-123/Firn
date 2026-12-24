@@ -79,6 +79,13 @@ pub(crate) fn check_field(dg: &mut Diags, owner: &str, field: &str, used_at: Spa
     }
 }
 
+/// A static method is called directly by the name of its function, `Owner__method`.
+pub(crate) fn check_function(dg: &mut Diags, function: &str, used_at: Span) {
+    if let Some((owner, method)) = function.rsplit_once("__") {
+        check_method(dg, function, &format!("{}.{}", owner, method), used_at);
+    }
+}
+
 pub(crate) fn check_method(dg: &mut Diags, function: &str, shown: &str, used_at: Span) {
     let home = REGISTRY.with(|r| r.borrow().methods.get(function).copied());
     if home.is_some_and(|file| file != used_at.file) {

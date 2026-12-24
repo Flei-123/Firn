@@ -3226,6 +3226,7 @@ constants declared before it, and '+ - * /'"
         if crate::unsafety::is_unsafe_fn(name) {
             self.require_unsafe(espan, crate::unsafety::CALL_SITE);
         }
+        crate::privacy::check_function(self.dg, name, nspan);
         if args.len() != sig.params.len() {
             self.dg.error(
                 espan,
