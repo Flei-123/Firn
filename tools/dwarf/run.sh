@@ -298,7 +298,10 @@ fi
 #    collapse. Otherwise it would be proving nothing about the table.
 cp "$bin" "$TMPD/probe_stripped"
 strip --strip-debug "$TMPD/probe_stripped" 2> /dev/null
-if gdb -batch -ex "info line *$addr" "$TMPD/probe_stripped" 2>&1 | grep -q 'No line number information'; then
+# Capture first, then match: under pipefail, `grep -q` leaving early kills the
+# writer with SIGPIPE and a found line reads as a failure (likewise below).
+stripped_out=$(gdb -batch -ex "info line *$addr" "$TMPD/probe_stripped" 2>&1)
+if grep -q 'No line number information' <<< "$stripped_out"; then
     ok
 else
     bad "counter-check: the stripped binary still answers with a line"
@@ -352,14 +355,14 @@ fi
 if "$DEV_BIN"; then ok; else bad "dev build of tests/6104 exits non-zero"; fi
 secs=$(readelf -S "$DEV_BIN" 2> /dev/null)
 for name in .debug_info .debug_abbrev .debug_line; do
-    if printf '%s' "$secs" | grep -q "$name"; then ok; else bad "dev build lacks $name"; fi
+    if grep -q "$name" <<< "$secs"; then ok; else bad "dev build lacks $name"; fi
 done
 "$FIRNC" --opt-level=dev --asm-as -o "$TMPD/dev_as" tests/6104_dev_level_debug_sections.fi 2> /dev/null || bad "dev build with as failed"
 tags_intern=$(readelf --debug-dump=info "$DEV_BIN" 2> /dev/null | grep -c 'DW_TAG_')
 tags_as=$(readelf --debug-dump=info "$TMPD/dev_as" 2> /dev/null | grep -c 'DW_TAG_')
 if [ "$tags_intern" -gt 0 ] && [ "$tags_intern" -eq "$tags_as" ]; then ok; else bad "DIE count differs: intern=$tags_intern as=$tags_as"; fi
 gdb_out=$(gdb -batch -ex "break leaf" -ex run -ex "info args" -ex bt "$DEV_BIN" 2>&1)
-if printf '%s' "$gdb_out" | grep -q 'a = 7' && printf '%s' "$gdb_out" | grep -q 'tests/6104_dev_level_debug_sections.fi:'; then
+if grep -q 'a = 7' <<< "$gdb_out" && grep -q 'tests/6104_dev_level_debug_sections.fi:' <<< "$gdb_out"; then
     ok
 else
     bad "gdb on the dev build does not show args and source lines"
