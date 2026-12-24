@@ -75,7 +75,7 @@ impl Flow<'_> {
                 Some(Type::Ptr { inner, .. }) => Some((**inner).clone()),
                 _ => None,
             });
-            if ty.is_none_or(|t| self.ty.holds_address(t)) {
+            if ty.is_none_or(|t| t.is_ptr() || self.ty.holds_address(t)) {
                 let origin = Origin::new(format!("#{i}"), Target::Value, p.span);
                 st.entries.push(Entry { name: p.name.clone(), origin });
             }

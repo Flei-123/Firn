@@ -94,12 +94,11 @@ impl Flow<'_> {
         if let Some(found) = self.primitive_view(e, name, args, st) {
             return found;
         }
-        if !self.ty.expr_holds_address(e) {
+        // An address that a call hands out as a number needs `unsafe` to be read again.
+        if !self.ty.expr_holds_view(e) {
             return Vec::new();
         }
-        let Some(full) = self.target(name, args) else {
-            return if self.ty.expr_holds_view(e) { self.all_arguments(name, args, e.span, st) } else { Vec::new() };
-        };
+        let Some(full) = self.target(name, args) else { return self.all_arguments(name, args, e.span, st) };
         let summary = self.summary(&full);
         let mut out = Vec::new();
         for o in &summary.result {

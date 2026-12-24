@@ -76,6 +76,8 @@ impl<'a> Types<'a> {
 
     fn holds_view_at(&self, t: &Type, depth: u32) -> bool {
         match t {
+            // The collector keeps what a handle points at alive (docs/SAFETY.md, N8).
+            _ if crate::gc::is_gc_ptr(t) => false,
             Type::Ptr { .. } | Type::Fn { .. } => true,
             Type::Array(e, _) => self.holds_view_at(e, depth),
             Type::Struct(i) => {

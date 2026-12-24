@@ -134,7 +134,12 @@ impl Flow<'_> {
     }
 
     fn field_address(&mut self, base: &Expr, field: &str, take: Span, st: &State) -> Vec<Origin> {
-        let through_pointer = matches!(self.ty.of(base), Some(Type::Ptr { .. }));
+        // `(*p).f` is a part of what `p` points at, the same place as `p.f`.
+        let (base, explicit) = match &base.kind {
+            ExprKind::Unary(UnOp::Deref, p) => (&**p, true),
+            _ => (base, false),
+        };
+        let through_pointer = explicit || matches!(self.ty.of(base), Some(Type::Ptr { .. }));
         let mut found = if through_pointer { self.origins(base, st) } else { self.address(base, take, st) };
         for o in &mut found {
             if o.target == Target::Place || (through_pointer && o.target == Target::Value) {
