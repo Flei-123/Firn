@@ -118,14 +118,6 @@ impl Flow<'_> {
 
     /// At a way out of the function: what is stored behind a pointer parameter
     /// or in a `static` stays visible to the rest of the program.
-    /// Only a place that can hold a view safe code reads is part of the summary:
-    /// raw pointers and addresses in integers are answered for with `unsafe`.
-    /// Following them too multiplies without end in pointer-rich programs.
-    fn caller_sees(&self, param: usize, below: &str) -> bool {
-        let Some(Some(pointee)) = self.frame.pointees.get(param) else { return true };
-        self.ty.keeps_view_at(pointee, below)
-    }
-
     pub(super) fn leave(&mut self, st: &State, span: Span) {
         let mut after = st.clone();
         self.run_deferred(&mut after, 0);
@@ -146,9 +138,6 @@ impl Flow<'_> {
             } else if let Some(i) = param.filter(|_| self.is_outside(&en.origin.owner)) {
                 // An object that points into itself is its own business.
                 if parameter_of(&en.origin.owner).is_some_and(|(n, _)| n == i) {
-                    continue;
-                }
-                if !self.caller_sees(i, &en.name[root.len()..]) {
                     continue;
                 }
                 let store = (format!("#{i}{}", &en.name[root.len()..]), en.origin.clone());

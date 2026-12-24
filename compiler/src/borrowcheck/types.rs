@@ -1,7 +1,6 @@
 //! What the types of a program say about views: which values can look into
 //! memory somebody else owns, and which own a buffer.
 
-use super::path::ELEMENT;
 use crate::ast::{Expr, ExprKind};
 use crate::fx::{HashMap, HashSet};
 use crate::sema::{Checker, FnSig};
@@ -140,35 +139,13 @@ impl<'a> Types<'a> {
         }
     }
 
-    /// Can the place `below` (`.a.[]`) inside a value of type `t` hold such a
-    /// view? Objects of the collector are not followed (docs/SAFETY.md, N8).
-    pub fn keeps_view_at(&self, t: &Type, below: &str) -> bool {
-        let mut at = t.clone();
-        for part in below.split('.').filter(|p| !p.is_empty()) {
-            while let Type::Ptr { inner, .. } = at {
-                at = *inner;
-            }
-            if self.tcx.gc_class_name(&at).is_some() {
-                return false;
-            }
-            let next = match &at {
-                Type::Array(e, _) if part == &ELEMENT[1..] => Some((**e).clone()),
-                Type::Struct(_) if part == &ELEMENT[1..] => self.ck.seq_elem_quiet(&at),
-                Type::Struct(i) => {
-                    let field = self.tcx.structs.get(*i).and_then(|s| s.fields.iter().find(|f| f.name == part));
-                    field.map(|f| f.ty.clone())
-                }
-                _ => None,
-            };
-            let Some(next) = next else { return true };
-            at = next;
-        }
-        self.holds_safe_view(&at)
-    }
-
     /// A view, or an integer wide enough to carry an address.
     pub fn holds_address(&self, t: &Type) -> bool {
         matches!(t, Type::I64 | Type::U64 | Type::Usize | Type::Isize) || self.holds_view(t)
+    }
+
+    pub fn expr_holds_safe_view(&self, e: &Expr) -> bool {
+        self.of(e).is_none_or(|t| self.holds_safe_view(t))
     }
 
     pub fn expr_holds_view(&self, e: &Expr) -> bool {

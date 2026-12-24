@@ -102,6 +102,18 @@ impl Flow<'_> {
         }
     }
 
+    /// Does a write to `target` leave the locals of this function through a pointer?
+    fn through_pointer(&self, target: &Expr) -> bool {
+        match &target.kind {
+            ExprKind::Unary(UnOp::Deref, _) => true,
+            ExprKind::Field(b, ..) | ExprKind::Index(b, _) => {
+                matches!(self.ty.of(b), Some(Type::Ptr { .. })) || self.through_pointer(b)
+            }
+            ExprKind::Cast(inner, _) => self.through_pointer(inner),
+            _ => false,
+        }
+    }
+
     pub(super) fn assign(&mut self, target: &Expr, value: &Expr, st: &mut State) {
         self.expr(value, st);
         if let ExprKind::Ident(n) = &target.kind {
@@ -114,7 +126,11 @@ impl Flow<'_> {
             _ => self.expr(target, st),
         }
         let handed_over = matches!(&target.kind, ExprKind::Field(b, f, _) if self.ty.is_handover(b, f, value));
-        let found = if handed_over { Vec::new() } else { self.origins(value, st) };
+        // Behind a pointer only what safe code may read is followed: raw pointers and
+        // addresses in integers are answered for with `unsafe`. Following them
+        // too multiplies without end in pointer-rich programs.
+        let untracked = handed_over || (self.through_pointer(target) && !self.ty.expr_holds_safe_view(value));
+        let found = if untracked { Vec::new() } else { self.origins(value, st) };
         let (names, strong) = self.places(target, st);
         let single = names.len() == 1;
         for name in names {
