@@ -14,6 +14,7 @@ use crate::types::Type;
 
 /// Checks `pat` against a value of type `ty`.
 pub(crate) fn check(ck: &mut Checker, pat: &mut Pattern, ty: &Type) {
+    crate::errors::pattern::rewrite(pat, ty);
     resolve_name(ck, pat, ty);
     match pat {
         Pattern::Wild(_) | Pattern::Const(..) => {}
@@ -21,7 +22,8 @@ pub(crate) fn check(ck: &mut Checker, pat: &mut Pattern, ty: &Type) {
             ck.declare_var(name, ty.clone(), false, *span);
         }
         Pattern::At { name, sub, span } => {
-            ck.declare_var(name, ty.clone(), false, *span);
+            let bound = crate::errors::pattern::binding_type(ty, sub).unwrap_or_else(|| ty.clone());
+            ck.declare_var(name, bound, false, *span);
             check(ck, sub, ty);
         }
         Pattern::Or(alts, _) => alternatives(ck, alts, ty),

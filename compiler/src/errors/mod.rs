@@ -29,6 +29,7 @@ mod check;
 mod declare;
 pub(crate) mod entry;
 mod parse;
+pub(crate) mod pattern;
 pub(crate) mod show;
 
 use std::cell::RefCell;

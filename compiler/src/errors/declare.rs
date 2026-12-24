@@ -197,7 +197,7 @@ fn union_view(u: &UnionInfo) -> Option<EnumDef> {
         ref t => vec![t.clone()],
     };
     let success = VariantDef {
-        name: "__ok".to_string(),
+        name: super::pattern::OK.to_string(),
         tag: 0,
         field_tys: Vec::new(),
         offsets: fields.iter().map(|_| u.val_off).collect(),
