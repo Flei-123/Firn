@@ -364,7 +364,7 @@ item 1
 ```
 
 - `map` may change the element type: the result of the lambda decides (`v.map(|x| x as f64)` is a `Vec[f64]`). `fold(init, |acc, x| ..)` returns the accumulator.
-- Own generic methods: `fn map2[U](*self, f: fn(T) -> U) -> U` in any `impl` block (not in interfaces). The type arguments are inferred, never written at the call.
+- Own generic methods: `fn map2[U](*self, f: fn(T) -> U) -> U` in any `impl` block and in interfaces (also with a default body; `Self` is the implementing type). Not callable through `dyn I`. The type arguments are inferred, never written at the call.
 - `find` returns an `Option[T]` struct: check `.has` before reading `.val`.
 - `v.Select(f)`, `v.Where(f)`, `v.FirstOrDefault(f)` (= `find`), `v.OrderBy(less)` (= `sort_by`), `v.Aggregate(init, f)` (= `fold`), `v.Any(f)`, `v.All(f)`, `v.ForEach(f)`, `v.Sum()` are the C# spellings of the same methods. `Count` and `First` keep their old meaning (`len`, `first`): write `v.count(f)`.
 

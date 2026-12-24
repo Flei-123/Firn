@@ -215,6 +215,17 @@ fn instantiate_fn(
     next_id: &mut u32,
 ) -> FnDecl {
     crate::lazy_methods::note(name);
+    substitute_fn(template, name, map, queue, next_id)
+}
+
+/// The template under `name` with `map` applied to signature and body.
+pub(crate) fn substitute_fn(
+    template: &FnDecl,
+    name: &str,
+    map: &HashMap<String, TypeExpr>,
+    queue: &mut Vec<(String, Instantiation)>,
+    next_id: &mut u32,
+) -> FnDecl {
     let mut decl: FnDecl = template.clone();
     decl.name = name.to_string();
     for p in decl.params.iter_mut() {

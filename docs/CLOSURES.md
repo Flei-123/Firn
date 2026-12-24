@@ -154,5 +154,5 @@ A method may have its own type parameters: `fn map[U](*self, f: fn(T) -> U) -> V
 * A body the syntax does not explain (`match`, values captured from outside) is asked of the type checker once: a scratch run of `sema::check`
   records the type of the result expression (`fnval::log_results_begin`). Programs without such a call never pay for it.
 * A bare generic call uses the same solver: `apply(4, |x| x as f64)` for `fn apply[T, U](x: T, f: fn(T) -> U) -> U`.
-* Not supported: type arguments at the call (`v.map[f64](..)`; write `|x| -> f64 ..`), generic methods in `impl Iface for T` and in interfaces.
+* Not supported: type arguments at the call (`v.map[f64](..)`; write `|x| -> f64 ..`), generic methods through `dyn I` (statically they work in interfaces, `impl I for T` and default bodies).
 * firnc1: `genmethod.fi` (the solver), `lamwalk.fi` (expected types), `lamvalue.fi` (types before the check), `lazyinst.fi` (unused instances).

@@ -789,7 +789,9 @@ impl<'a> Parser<'a> {
     pub(crate) fn note_inst(&mut self, base: &str, args: Vec<TypeExpr>, span: Span, is_fn: bool) -> String {
         let args: Vec<TypeExpr> = args.into_iter().map(canonical_arg).collect();
         let mangled = mangle(base, &args);
-        let is_abstract = REG.with(|r| r.borrow().in_template > 0);
+        // `Self` in an interface stands for every implementing type, like a type parameter
+        let is_abstract = REG.with(|r| r.borrow().in_template > 0)
+            || args.iter().any(|a| crate::generic_method::mentions(a, crate::iface::SELF_TYPE));
         record_inst(
             &mangled,
             Instantiation { base: base.to_string(), args, span, is_abstract, is_fn },

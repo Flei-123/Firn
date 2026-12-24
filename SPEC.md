@@ -2993,7 +2993,19 @@ let f = v.map(|x| x as f64)                     // Vec[i32] -> Vec[f64]
 let sum = v.fold(0.0, |a, x| a + x as f64)
 ```
 
-Interfaces and `impl Iface for T` have no generic methods. An instance of a generic method or function that no called code
+Interfaces may declare generic methods, with or without a default body:
+
+```firn
+interface Conv {
+    fn base(*self) -> i32
+    fn conv[U](*self, f: fn(i32) -> U) -> U
+    fn twice[U](*self, f: fn(i32) -> U) -> Pair[U, Self] { return Pair[U, Self] { a: f(self.base()), b: *self } }
+}
+impl Conv for A { fn base(*self) -> i32 { return self.v }  fn conv[V](*self, g: fn(i32) -> V) -> V { return g(self.v) } }
+```
+
+The implementation has the same signature up to the names of its own parameters. Generic methods are called
+statically only (on the type itself or through a bound); through `dyn Conv` the call is an error. An instance of a generic method or function that no called code
 reaches need not type-check (`Option[Vec[i32]]` is a valid type although some method could not copy its payload).
 Moving the only owning field out of a local without a `drop` (`return o.val`) ends the local; `unwrap`, `unwrap_or` and `or` of
 an `Option` with a move-only payload end their receiver the same way.
