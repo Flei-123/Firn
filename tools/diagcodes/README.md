@@ -12,3 +12,5 @@ Keeps the diagnostic codes complete and stable. The registry is
 
 Two branches that add codes may pick the same number: the check reports
 "two meanings"; give the later line the next free number.
+- `explain_check.py FIRNC ..`: compiles both examples of every page in
+  `lib/diagnostics/explain` (also part of `run.sh`).

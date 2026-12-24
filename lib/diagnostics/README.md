@@ -12,3 +12,5 @@ because it is part of `lib/`.
 package failures without a line of their own.
 
 Gate: `bash tools/diagcodes/run.sh`.
+- `explain/F0123.md`: pages of `firn explain`; `pages.fi` finds them, `aitools.fi`
+  holds the driver commands.

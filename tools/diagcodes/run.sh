@@ -8,3 +8,4 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 "$FIRNC" bin/firnc1.fi -o "$work/firnc1"
 python3 tools/diagcodes/check.py --corpus "$FIRNC" --corpus "$work/firnc1"
+python3 tools/diagcodes/explain_check.py "$FIRNC" "$work/firnc1"
