@@ -687,6 +687,10 @@ Unicode tables from the UCD, CLDR data.
   of the GC decision and it stands here so that it is known when the layout is
   designed, and not first while debugging.
 * **`async fn` / `.await` (added 2026-11-20, r1563, docs/ASYNC.md; overrides the next paragraph for this feature).**
+  `async fn f(..) -> T` returns `Fut[T]`. `.await` consumes the future and may stand anywhere in an `async fn`
+  except inside a closure or a `defer`. Each thread has one ambient loop; `async fn main` runs on it. A future
+  that is cancelled (`fut.cancel`, the loser of `fut.race` / `fut.timeout`) stops at once and runs its `defer`
+  and `drop` (r1474).
   **No `async`/`await` as a language colour** (revised 2026-08-14, justified in
   detail in `DESIGN_GOALS.md` 1). An `async` marking colours every caller and
   tears the ecosystem apart -- which is why there are two incompatible I/O

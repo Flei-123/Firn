@@ -319,6 +319,13 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
         .filter(|f| f.extern_info.is_some() && !has_allow_escape(f))
         .map(|f| f.name.clone())
         .collect();
+    // The future of an `async fn` holds on to the arguments.
+    let futures: HashSet<String> = prog
+        .funcs
+        .iter()
+        .filter(|f| crate::asyncfn::is_async(f) && !has_allow_escape(f))
+        .map(|f| f.name.clone())
+        .collect();
     for f in &prog.funcs {
         // Declared twice is an error of the type check; the first entry wins
         // here and the run stays deterministic.
@@ -339,7 +346,7 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
             if f.extern_info.is_some() || is_closure(&f.name) || has_allow_escape(f) {
                 continue;
             }
-            let mut p = Pass::new(&sums, &opaque, tys, f, false);
+            let mut p = Pass::new(&sums, &opaque, &futures, tys, f, false);
             p.run(f);
             if sums.get(&f.name) != Some(&p.found) {
                 fresh.push((f.name.clone(), p.found));
@@ -358,7 +365,7 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
         if skip(fi) || f.extern_info.is_some() || is_closure(&f.name) || has_allow_escape(f) {
             continue;
         }
-        let mut p = Pass::new(&sums, &opaque, tys, f, true);
+        let mut p = Pass::new(&sums, &opaque, &futures, tys, f, true);
         p.run(f);
         out.append(&mut p.out);
     }
@@ -370,6 +377,9 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
 struct Pass<'a> {
     sums: &'a HashMap<String, Vec<u64>>,
     opaque: &'a HashSet<String>,
+    /// Callees that keep every argument; empty inside an `async fn`, whose
+    /// locals live in the coroutine and not in a frame that dies.
+    futures: Option<&'a HashSet<String>>,
     tys: &'a [Type],
     /// Name of the function being checked, as it stands in the source.
     who: String,
@@ -404,6 +414,7 @@ impl<'a> Pass<'a> {
     fn new(
         sums: &'a HashMap<String, Vec<u64>>,
         opaque: &'a HashSet<String>,
+        futures: &'a HashSet<String>,
         tys: &'a [Type],
         f: &FnDecl,
         report: bool,
@@ -411,6 +422,7 @@ impl<'a> Pass<'a> {
         Pass {
             sums,
             opaque,
+            futures: Some(futures).filter(|_| !crate::asyncfn::is_async(f)),
             tys,
             who: readable(&f.name),
             fend: f.body.end,
@@ -959,6 +971,12 @@ impl<'a> Pass<'a> {
             for (i, a) in args.iter().enumerate() {
                 let t = self.value(a);
                 self.flow(&t, 0, &Route::Opaque(readable(name), i + 1), sp);
+            }
+        }
+        if self.futures.is_some_and(|f| f.contains(name)) {
+            for (i, a) in args.iter().enumerate() {
+                let t = self.value(a);
+                self.flow(&t, SINK_FOREIGN, &Route::Call(readable(name), i + 1), sp);
             }
         }
         let flows = match self.summary(name) {
