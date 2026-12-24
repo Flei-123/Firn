@@ -76,8 +76,9 @@ echo "== 3. the instructions are the ones we think they are =="
 check_dis() { # $1 = pattern, $2 = label
     if grep -qE "$1" "$WORK/dis.txt"; then ok "$2"; else bad "$2 (pattern: $1)"; fi
 }
-check_dis 'stp\s+x29, x30, \[sp, #-16\]!' "the frame is built with stp x29, x30, [sp, #-16]!"
-check_dis 'ldp\s+x29, x30, \[sp\], #16'   "and taken down again with ldp"
+# The immediate is the frame size: small frames are pushed together with the record.
+check_dis 'stp\s+x29, x30, \[sp, #-[0-9]+\]!' "the frame is built with stp x29, x30, [sp, #-size]!"
+check_dis 'ldp\s+x29, x30, \[sp\], #[0-9]+'   "and taken down again with ldp"
 check_dis '\bbl\b'                        "the call is a bl"
 check_dis '\badrp\b'                      "the table base is reached with adrp"
 check_dis '\bbr\s+x10'                    "the dense match became an indirect br"
