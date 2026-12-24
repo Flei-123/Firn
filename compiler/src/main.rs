@@ -230,6 +230,7 @@ mod peephole;
 mod superopt;
 mod rotate;
 mod rotl;
+mod tripbound;
 mod truncmask;
 mod ifconv;
 mod bitsel;
