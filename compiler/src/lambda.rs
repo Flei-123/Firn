@@ -376,6 +376,15 @@ fn val_ty(cx: &Cx, e: &Expr) -> (Option<TypeExpr>, Option<TypeExpr>) {
     }
 }
 
+/// `let n = 5` fixes the type at once (`i32`, `f64`), so later inference may rely on it.
+fn literal_default(cx: &Cx, e: &Expr) -> Option<TypeExpr> {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(..) => val_ty(cx, e).1,
+        ExprKind::Unary(UnOp::Neg, a) => literal_default(cx, a),
+        _ => None,
+    }
+}
+
 /// r751: the element type of the comprehension that pushes `args` through `__coll_add_<kind>`.
 fn coll_elem_ty(cx: &Cx, kind: &str, args: &[Expr]) -> Option<TypeExpr> {
     let e = if kind == "dict" { args.get(2)? } else { args.get(1)? };
@@ -729,7 +738,7 @@ fn stmt(cx: &mut Cx, s: &mut Stmt) {
         Stmt::Let { name, ty, init, .. } => {
             let t = ty.clone();
             want(cx, init, t.as_ref());
-            let known = t.or_else(|| expr_ty(cx, init));
+            let known = t.or_else(|| expr_ty(cx, init)).or_else(|| literal_default(cx, init));
             declare(cx, name, known);
         }
         Stmt::AssignOp { target, op, value, .. } => {
@@ -1015,7 +1024,11 @@ fn resolve(cx: &mut Cx, d: &mut LambdaDecl, t: Option<&TypeExpr>, sp: Span) {
             _ => infer_from_body(cx, d, sp),
         }
     }
-    // the body: its own `return` is checked against the lambda result
+    walk_body(cx, d);
+}
+
+/// The body with the parameters in scope; its own `return` is checked against the lambda result.
+fn walk_body(cx: &mut Cx, d: &mut LambdaDecl) {
     let saved = cx.ret.take();
     cx.ret = d.ret.clone();
     let ps: HashMap<String, Option<TypeExpr>> = d
@@ -1163,8 +1176,13 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
                 None => cx.sigs.get(name.as_str()).cloned(),
             } };
             for (i, a) in args.iter_mut().enumerate().skip(generic_method as usize) {
-                if open && !cx.last_round && matches!(a.kind, ExprKind::Lambda(_)) {
-                    continue; // its types arrive with the next round
+                if let (true, false, ExprKind::Lambda(l)) = (open, cx.last_round, &mut a.kind) {
+                    // The result type arrives with the next round. The type checker can only
+                    // tell it once the generic calls inside the body have their instances.
+                    if l.params.iter().all(|p| !is_infer(&p.ty)) {
+                        walk_body(cx, l);
+                    }
+                    continue;
                 }
                 let t = tys.as_ref().and_then(|v| v.get(i)).filter(|_| i != 1 || !is_interpolation(name));
                 want(cx, a, t);
