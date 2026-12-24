@@ -174,6 +174,14 @@ impl<'a> Types<'a> {
         }
     }
 
+    /// `v.copy()` and `v[a:b:c]`: sugar that builds a new `Vec`.
+    pub fn is_vec_copy(&self, name: &str, args: &[Expr]) -> bool {
+        use crate::foreach::{vec_sugar, VecSugar};
+        args.first().and_then(|a| self.of(a)).is_some_and(|t| {
+            matches!(vec_sugar(self.tcx, self.fns, name, t, args.len()), Some(VecSugar::Copy | VecSugar::Step))
+        })
+    }
+
     pub fn is_vec_slice(&self, name: &str, args: &[Expr]) -> bool {
         match args.first().and_then(|a| self.of(a)) {
             Some(t) => crate::foreach::is_vec_slice(self.tcx, self.fns, name, t, args.len()),

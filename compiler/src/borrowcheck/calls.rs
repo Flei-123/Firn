@@ -44,7 +44,12 @@ impl Flow<'_> {
         }
         let reached: Vec<String> = self.reached_by(a, st).iter().map(|p| format!("{p}{rest}")).collect();
         if reached.is_empty() {
-            return self.origins(a, st);
+            let found = self.origins(a, st);
+            // A temporary slice contains what its owner stores, not the owner's buffer.
+            if o.target == Target::Content && self.ty.owns_buffer(a) {
+                return self.elements_of(found, take, st);
+            }
+            return found;
         }
         match o.target {
             Target::Content => self.contents(&reached, take, st),
@@ -74,6 +79,11 @@ impl Flow<'_> {
     /// The first argument's buffer, for the primitives that hand out a view.
     fn primitive_view(&mut self, e: &Expr, name: &str, args: &[Expr], st: &State) -> Option<Vec<Origin>> {
         let first = args.first()?;
+        // A new buffer: only what the elements look into comes along.
+        if self.ty.is_vec_copy(name, args) {
+            let found = self.origins(first, st);
+            return Some(self.elements_of(found, e.span, st));
+        }
         let slice = self.ty.is_vec_slice(name, args);
         if slice || VIEW_FNS.contains(&name) || VIEW_GENERIC_FNS.iter().any(|p| name.starts_with(p)) {
             return Some(match arg_path(first) {

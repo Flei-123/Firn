@@ -68,7 +68,11 @@ impl Flow<'_> {
 
     pub(super) fn bind(&mut self, name: &str, value: &Expr, st: &mut State) {
         let mut found = Vec::new();
-        self.parts(name, value, st, &mut found);
+        // An address kept as a number in a `static` is unsafe's business, like
+        // one written through a pointer.
+        if !(self.statics.contains(name) && self.ty.of(value).is_some_and(Type::is_int)) {
+            self.parts(name, value, st, &mut found);
+        }
         st.forget(name);
         st.owner_replaced(name);
         for (at, o) in found {

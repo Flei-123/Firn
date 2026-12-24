@@ -226,7 +226,7 @@ impl Flow<'_> {
     }
 
     /// A slice holds `found`; its elements are copies of what the owner stores.
-    fn elements_of(&mut self, found: Vec<Origin>, take: Span, st: &State) -> Vec<Origin> {
+    pub(super) fn elements_of(&mut self, found: Vec<Origin>, take: Span, st: &State) -> Vec<Origin> {
         let mut out = Vec::new();
         for o in found {
             let more = match o.target {
