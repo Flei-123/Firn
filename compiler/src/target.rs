@@ -352,9 +352,16 @@ pub fn arch() -> Arch {
     active().arch()
 }
 
-/// The hosted 64-bit register machines. Late passes that only rewrite FIR ask this, not one machine by name.
-pub fn hosted_native() -> bool {
-    matches!(active(), Target::X86_64 | Target::Aarch64)
+// Optimizer passes pick by CPU, never by `Target`: `<arch>-none` is the same switch as a kernel
+// build and has to give the same code (tools/freestanding/none.sh).
+/// The 64-bit register machines. Late passes that only rewrite FIR ask this.
+pub fn native_machine() -> bool {
+    matches!(arch(), Arch::X86_64 | Arch::Aarch64)
+}
+
+/// x86-64 with or without an operating system under it.
+pub fn x86_64_machine() -> bool {
+    arch() == Arch::X86_64
 }
 
 pub fn freestanding() -> bool {

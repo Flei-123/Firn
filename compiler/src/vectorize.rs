@@ -104,7 +104,7 @@ fn reducible(op: BinOp, ty: FTy) -> bool {
 }
 
 pub fn run(f: &mut Func) -> usize {
-    if !crate::target::hosted_native() {
+    if !crate::target::native_machine() {
         return 0;
     }
     if std::env::var_os("FIRN_NO_VECTORIZE").is_some() || crate::pgo::weights::func_cold(f) {

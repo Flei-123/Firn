@@ -1529,7 +1529,7 @@ fn analyse(
     // the pre-check (before rotation) cannot ask for these two: rotation is
     // what makes the body's first block dominate the loop exit
     let exclusive_root = f.noalias.contains(&k.root)
-        && crate::target::hosted_native()
+        && crate::target::native_machine()
         && std::env::var_os("FIRN_NO_PROMOTE_EXCLUSIVE").is_none();
     if !relaxed && !guard_access && !exclusive_root {
         return None;

@@ -8,8 +8,8 @@ const MAX_PHIS: usize = 2;
 /// On aarch64 a `csel` takes its condition from the compare itself and costs one instruction. The x86-64 emission
 /// builds the boolean first, so there it stays opt-in.
 pub(crate) fn enabled() -> bool {
-    match crate::target::active() {
-        crate::target::Target::Aarch64 => std::env::var_os("FIRN_NO_IFCONV").is_none(),
+    match crate::target::arch() {
+        crate::target::Arch::Aarch64 => std::env::var_os("FIRN_NO_IFCONV").is_none(),
         _ => std::env::var_os("FIRN_IFCONV").is_some(),
     }
 }

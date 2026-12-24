@@ -853,10 +853,10 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
     // r837: 32-bit rotate recognition. After the fixpoint and the inliner (the shift counts are
     // constants by now), before `fuse-checks`; the five operations of the old expression die in `dce`.
     // x86-64: `ror r32` also covers the plain `u32` form (`rotate::run_u32`), so the pass runs there too.
-    if cfg.runs("rotate") && matches!(crate::target::active(), crate::target::Target::Aarch64 | crate::target::Target::X86_64) {
+    if cfg.runs("rotate") && crate::target::native_machine() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
-        let x86 = crate::target::active() == crate::target::Target::X86_64;
+        let x86 = crate::target::x86_64_machine();
         for f in m.funcs.iter_mut() {
             if f.constant_time || !f.secret.is_empty() {
                 continue;
@@ -870,7 +870,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("rotate", t, n > 0);
     }
-    if cfg.runs("rotl") && crate::rotl::enabled() && matches!(crate::target::active(), crate::target::Target::X86_64 | crate::target::Target::Aarch64) {
+    if cfg.runs("rotl") && crate::rotl::enabled() && crate::target::native_machine() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {
@@ -886,7 +886,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("rotl", t, n > 0);
     }
-    if cfg.runs("truncmask") && crate::truncmask::enabled() && crate::target::hosted_native() {
+    if cfg.runs("truncmask") && crate::truncmask::enabled() && crate::target::native_machine() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {
@@ -902,7 +902,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("truncmask", t, n > 0);
     }
-    if cfg.runs("ifconv") && crate::ifconv::enabled() && crate::target::hosted_native() {
+    if cfg.runs("ifconv") && crate::ifconv::enabled() && crate::target::native_machine() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {
@@ -920,7 +920,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         clk.add2("ifconv", t, n > 0);
     }
     // GAPS: bit-select / majority identities (SHA-2 `ch` and `maj`).
-    if cfg.runs("bitsel") && crate::target::hosted_native() {
+    if cfg.runs("bitsel") && crate::target::native_machine() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {
@@ -936,7 +936,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("bitsel", t, n > 0);
     }
-    if cfg.runs("bswapload") && crate::target::hosted_native() {
+    if cfg.runs("bswapload") && crate::target::native_machine() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {
@@ -952,7 +952,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("bswapload", t, n > 0);
     }
-    if cfg.runs("wrapbr") && crate::target::hosted_native() {
+    if cfg.runs("wrapbr") && crate::target::native_machine() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {
@@ -964,7 +964,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("wrapbr", t, n > 0);
     }
-    if cfg.runs("scalephi") && crate::target::hosted_native() {
+    if cfg.runs("scalephi") && crate::target::native_machine() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {
@@ -976,7 +976,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("scalephi", t, n > 0);
     }
-    if cfg.runs("addrcopy") && crate::target::active() == crate::target::Target::X86_64 {
+    if cfg.runs("addrcopy") && crate::target::x86_64_machine() {
         let t = std::time::Instant::now();
         let mut n = 0usize;
         for f in m.funcs.iter_mut() {
@@ -988,7 +988,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         }
         clk.add2("addrcopy", t, n > 0);
     }
-    if cfg.runs("loadsink") && crate::target::active() == crate::target::Target::X86_64 {
+    if cfg.runs("loadsink") && crate::target::x86_64_machine() {
         let t = std::time::Instant::now();
         let n: usize = m.funcs.iter_mut().map(crate::loadsink::run).sum();
         clk.add2("loadsink", t, n > 0);
@@ -1244,11 +1244,10 @@ fn optimize_func_inner(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &m
             phi_check(f, "licm");
         }
         let memcpy_on = cfg.runs("memcpy")
-            && match crate::target::active() {
-                crate::target::Target::X86_64 => true,
-                crate::target::Target::Aarch64 => std::env::var_os("FIRN_A64_NO_MEMCPY").is_none(),
-                crate::target::Target::Wasm32Browser => std::env::var_os("FIRN_WASM_NO_MEMCPY").is_none(),
-                _ => false,
+            && match crate::target::arch() {
+                crate::target::Arch::X86_64 => true,
+                crate::target::Arch::Aarch64 => std::env::var_os("FIRN_A64_NO_MEMCPY").is_none(),
+                crate::target::Arch::Wasm32 => std::env::var_os("FIRN_WASM_NO_MEMCPY").is_none(),
             };
         if (cfg.runs("memset") || memcpy_on) && fx.due(11) {
             let t = std::time::Instant::now();

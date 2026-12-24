@@ -82,7 +82,7 @@ fn candidates(f: &Func, preds: &[Vec<usize>]) -> Vec<(usize, usize, Val)> {
 
 pub(crate) fn decided_entries(f: &Func) -> Vec<Entry> {
     let numbered = f.blocks.iter().enumerate().all(|(i, b)| b.id as usize == i);
-    let applies = crate::target::active() == crate::target::Target::X86_64 && numbered;
+    let applies = crate::target::x86_64_machine() && numbered;
     if !applies || f.constant_time || !f.secret.is_empty() || std::env::var_os("FIRN_NO_LOOPENTRY").is_some() {
         return Vec::new();
     }

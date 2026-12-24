@@ -49,7 +49,7 @@ fn find_guard(f: &Func) -> Option<Guard> {
     let insts: Vec<Inst> = b0.insts.clone();
     let guard = match &b0.term {
         Term::BrCond { then_bb, else_bb, .. } => guard_in(f, insts.clone(), insts.len(), Vec::new(), b0, 0).or_else(|| {
-            if !crate::target::hosted_native() {
+            if !crate::target::native_machine() {
                 return None;
             }
             [*else_bb, *then_bb].into_iter().find_map(|via| guard_behind_dispatch(f, insts.clone(), via))
@@ -57,7 +57,7 @@ fn find_guard(f: &Func) -> Option<Guard> {
         Term::Br(h) if *h != 0 => guard_in_header(f, insts, 0, *h),
         _ => None,
     };
-    guard.filter(|g| g.ret_val.is_some() || crate::target::hosted_native())
+    guard.filter(|g| g.ret_val.is_some() || crate::target::native_machine())
 }
 
 fn guard_behind_dispatch(f: &Func, insts: Vec<Inst>, via: BlockId) -> Option<Guard> {

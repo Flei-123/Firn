@@ -1369,7 +1369,7 @@ fn inline_by_size(m: &mut Module, dbg: bool, changed: &mut Vec<usize>) -> usize 
     let stats = std::env::var_os("FIRNC_INLINE_STATS").is_some();
     // The frame budget is decided in codegen_x86 and only the x86-64 frames
     // share slots by lifetime; the other back ends keep round INLGZ.
-    let rec_default = if matches!(crate::target::active(), crate::target::Target::X86_64) { 2 } else { 0 };
+    let rec_default = if crate::target::x86_64_machine() { 2 } else { 0 };
     let rec_mode = env_usize("FIRNC_INLINE_REC", rec_default);
     inline_by_size_with(m, dbg || stats, changed, budget, growth_pct, heat_pct, rec_mode)
 }
