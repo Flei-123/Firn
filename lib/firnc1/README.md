@@ -16,8 +16,9 @@ Pipeline: `lexer` (text passes: `derive*`, `csalias`, `prelude`, `genspan`) ->
 
 Patterns and `match`: `patparse.fi` -> `pattern.fi` (the one representation) ->
 `patcheck.fi` / `matchcheck.fi` -> `matchcover.fi` (the only exhaustiveness
-check) -> `patlower.fi` with `patplan.fi` and `pattests.fi`. Twins of
-`compiler/src/match_*.rs`; gate: `tools/langprobe` area `patterns`.
+check) -> `patlower.fi` with `patplan.fi` and `pattests.fi`. `patstmt.fi` turns `if let`,
+`while let`, `let .. else`, `let` and `for` heads into a `match`. Twins of
+`compiler/src/match_*.rs` and `pattern_stmt.rs`; gate: `tools/langprobe` area `patterns`.
 
 Gates: `tools/diff_c0c1.sh` (includes `tools/firnc1_debt.sh`, the ratchet of
 skipped tests), `tools/fixpoint.sh`, and the `tools/*_compare.sh` scripts that

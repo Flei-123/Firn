@@ -6,6 +6,8 @@ import ast
 import intern
 import pattern
 
+export { Flow, block_returns, block_leaves }
+
 struct Flow {
     tree: *mut ast.Tree,
     names: *mut intern.Interner,
@@ -38,7 +40,7 @@ fn stmt_returns(f: *mut Flow, s: u32) -> bool {
         if kind == ast.S_WHILE {
             let cond: u32 = ast.s_a(b, s)
             return ast.e_kind(b, cond) == ast.E_BOOL && ast.e_a(b, cond) == 1 &&
-            !block_breaks(b, ast.s_b(b, s))
+            !block_breaks(f, ast.s_b(b, s))
         }
         if kind == ast.S_EXPR { return value_returns(f, ast.s_a(b, s)) }
         if kind == ast.S_LET || kind == ast.S_VAR { return value_returns(f, ast.s_c(b, s)) }
@@ -78,22 +80,91 @@ fn match_returns(f: *mut Flow, e: u32) -> bool {
 }
 
 // A `break` that leaves THIS loop, not one of an inner loop.
-fn block_breaks(b: *mut ast.Tree, block: u32) -> bool {
+fn block_breaks(f: *mut Flow, block: u32) -> bool {
+    let b: *mut ast.Tree = f.tree
     var i: u32 = 0
     while i < ast.b_len(b, block) {
-        if stmt_breaks(b, ast.slist_at(b, ast.b_off(b, block) + i)) { return true }
+        if stmt_breaks(f, ast.slist_at(b, ast.b_off(b, block) + i)) { return true }
         i = i + 1
     }
     return false
 }
 
-fn stmt_breaks(b: *mut ast.Tree, s: u32) -> bool {
+fn stmt_breaks(f: *mut Flow, s: u32) -> bool {
+    let b: *mut ast.Tree = f.tree
     let kind: u32 = ast.s_kind(b, s)
     if kind == ast.S_BREAK { return true }
-    if kind == ast.S_BLOCK { return block_breaks(b, ast.s_a(b, s)) }
+    if kind == ast.S_BLOCK { return block_breaks(f, ast.s_a(b, s)) }
     if kind == ast.S_IF {
         let other: u32 = ast.s_c(b, s)
-        return block_breaks(b, ast.s_b(b, s)) || (other != ast.NOTHING && stmt_breaks(b, other))
+        return block_breaks(f, ast.s_b(b, s)) || (other != ast.NOTHING && stmt_breaks(f, other))
+    }
+    if kind == ast.S_EXPR { return arm_breaks(f, ast.s_a(b, s)) }
+    if kind == ast.S_LET || kind == ast.S_VAR { return arm_breaks(f, ast.s_c(b, s)) }
+    if kind == ast.S_ZUW { return arm_breaks(f, ast.s_b(b, s)) }
+    return false
+}
+
+// The `match` registry number when `e` is a `match`, else NOTHING.
+fn match_of(f: *mut Flow, e: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = f.tree
+        if f.mu as u64 == 0 || ast.e_kind(b, e) != ast.E_CALL { return ast.NOTHING }
+        if !pattern.pat_is_matchname(f.names, ast.e_a(b, e)) { return ast.NOTHING }
+        let mi: u32 = pattern.pat_match_number(f.names, ast.e_a(b, e))
+        if mi as usize >= pattern.pat_match_count(f.mu) { return ast.NOTHING }
+        return mi
+    }
+}
+
+fn arm_block(f: *mut Flow, mi: u32, k: u32) -> u32 {
+    return pattern.pat_a_block(f.mu, pattern.pat_m_aoff(f.mu, mi) + k)
+}
+
+// A `break` in an arm leaves the loop around the `match`.
+fn arm_breaks(f: *mut Flow, e: u32) -> bool {
+    let mi: u32 = match_of(f, e)
+    if mi == ast.NOTHING { return false }
+    var k: u32 = 0
+    while k < pattern.pat_m_alen(f.mu, mi) {
+        if block_breaks(f, arm_block(f, mi, k)) { return true }
+        k = k + 1
     }
     return false
+}
+
+// Does every path through the block leave: `return`, `break`, `continue` or a
+// loop without an end? (the `else` block of `let .. else`)
+fn block_leaves(f: *mut Flow, block: u32) -> bool {
+    let b: *mut ast.Tree = f.tree
+    var i: u32 = 0
+    while i < ast.b_len(b, block) {
+        if stmt_leaves(f, ast.slist_at(b, ast.b_off(b, block) + i)) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn stmt_leaves(f: *mut Flow, s: u32) -> bool {
+    let b: *mut ast.Tree = f.tree
+    let kind: u32 = ast.s_kind(b, s)
+    if kind == ast.S_BREAK || kind == ast.S_CONT { return true }
+    if kind == ast.S_BLOCK { return block_leaves(f, ast.s_a(b, s)) }
+    if kind == ast.S_IF {
+        let other: u32 = ast.s_c(b, s)
+        return other != ast.NOTHING && block_leaves(f, ast.s_b(b, s)) && stmt_leaves(f, other)
+    }
+    if kind == ast.S_EXPR && match_of(f, ast.s_a(b, s)) != ast.NOTHING {
+        return arms_leave(f, match_of(f, ast.s_a(b, s)))
+    }
+    return stmt_returns(f, s)
+}
+
+fn arms_leave(f: *mut Flow, mi: u32) -> bool {
+    var k: u32 = 0
+    while k < pattern.pat_m_alen(f.mu, mi) {
+        if !block_leaves(f, arm_block(f, mi, k)) { return false }
+        k = k + 1
+    }
+    return k > 0
 }

@@ -867,20 +867,36 @@ fn check_match(ck: &mut Checker, idx: usize, espan: Span, hint: Option<Type>) ->
         ck.scopes.pop();
     }
     put_match(idx, mi.clone());
+    check_else_leaves(ck, &mi);
 
     // 2. reachability and exhaustiveness -- ERRORS, not warnings (SPEC 6.3).
     // A pattern that does not fit would only add noise here.
     if patterns_fit && !subject.is_error() {
         check_reachable(ck, &mi);
-        let patterns = mi.arms.iter().filter(|a| a.guard_len == 0).map(|a| &a.pat).collect();
-        if let Err(d) = crate::match_cover::check_exhaustive(&ck.tcx, &subject, patterns, mi.span) {
-            ck.dg.report(d);
-        }
+        check_covered(ck, &mi, &subject);
     }
     if mi.kind == MatchKind::Stmt {
         Type::Void
     } else {
         arm_types.result()
+    }
+}
+
+fn check_covered(ck: &mut Checker, mi: &MatchInfo, subject: &Type) {
+    let patterns = mi.arms.iter().filter(|a| a.guard_len == 0).map(|a| &a.pat).collect();
+    let Err(d) = crate::match_cover::check_exhaustive(&ck.tcx, subject, patterns, mi.span) else { return };
+    if mi.origin == MatchOrigin::Let {
+        ck.dg.error_note(mi.span, "this pattern can fail", "use 'let .. else' or 'match'");
+    } else {
+        ck.dg.report(d);
+    }
+}
+
+/// The `else` block of `let .. else` has no value to go on with.
+fn check_else_leaves(ck: &mut Checker, mi: &MatchInfo) {
+    let Some(els) = mi.arms.get(1).filter(|_| mi.origin == MatchOrigin::LetElse) else { return };
+    if !crate::match_leave::block_leaves(&els.body) {
+        ck.dg.error(els.span, "the 'else' block of 'let .. else' must leave (return, break or continue)");
     }
 }
 

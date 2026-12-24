@@ -11,6 +11,8 @@ mod asyncfn;
 mod autoderef;
 mod match_cover;
 mod match_check;
+mod match_leave;
+mod pattern_stmt;
 mod match_parse;
 mod match_pattern;
 mod match_shape;

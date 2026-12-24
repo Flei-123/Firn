@@ -33,6 +33,7 @@ fn single_statement_block(p: &mut Parser) -> Block {
     let outer_arm_depth = p.arm_depth;
     p.arm_depth = p.depth + 1;
     let stmt = p.stmt();
+    p.refuse_pending_pattern();
     p.arm_depth = outer_arm_depth;
     let mut stmts = std::mem::replace(&mut p.hoist, outer_hoist);
     stmts.append(&mut p.pre);
