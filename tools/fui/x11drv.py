@@ -11,6 +11,9 @@ REQUIRED_TOOLS = ("Xvfb", "xdotool", "xwd", "xclip")
 DISPLAY_FIRST = 140
 DISPLAY_LAST = 200
 KEY_DELAY_MS = 25
+IDLE_QUIET_S = 0.2
+IDLE_TIMEOUT_S = 15.0
+_watched = []
 
 
 def missing_tools():
@@ -130,6 +133,38 @@ class Server:
 def cpu_ticks(pid):
     fields = open("/proc/%d/stat" % pid).read().split(")")[1].split()
     return int(fields[11]) + int(fields[12])
+
+
+def watch(process):
+    """settle() waits for this program from now on."""
+    _watched.append(process)
+
+
+def _activity(process):
+    """(is running or waiting for the disk, CPU ticks); None once the program has ended."""
+    if process.poll() is not None:
+        return None
+    try:
+        state = open("/proc/%d/stat" % process.pid).read().rsplit(")", 1)[1].split()[0]
+        return state in ("R", "D"), cpu_ticks(process.pid)
+    except FileNotFoundError:
+        return None
+
+
+def settle(pause):
+    """Sleep `pause`, then until every watched program has handled its input and painted."""
+    # WHY: a pause alone is too short on a loaded machine; a program that has not run yet shows the old picture.
+    time.sleep(pause)
+    end = time.time() + IDLE_TIMEOUT_S
+    last, since = None, time.time()
+    while time.time() < end:
+        now = [a for a in map(_activity, _watched) if a is not None]
+        ticks = [t for _, t in now]
+        if any(busy for busy, _ in now) or ticks != last:
+            last, since = ticks, time.time()
+        elif time.time() - since >= IDLE_QUIET_S:
+            return
+        time.sleep(0.02)
 
 
 def wait_for(predicate, seconds=5.0, step=0.05):

@@ -19,6 +19,8 @@ if len(sys.argv) < 2:
 DRIVER = os.path.abspath(sys.argv[1])
 PNGDIR = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools/fui"))  # also under python3 -I
+import x11drv  # noqa: E402
 
 for tool in ("Xvfb", "xdotool", "xwd", "xauth"):
     if not shutil.which(tool):
@@ -147,9 +149,9 @@ def find_window(timeout=15):
     while time.time() < end:
         ids = xdo("search", "--onlyvisible", "--name", "^dlg-file$").split()
         if ids:
-            time.sleep(0.7)
+            x11drv.settle(0.7)
             return ids[0]
-        time.sleep(0.2)
+        x11drv.settle(0.2)
     return None
 
 
@@ -192,6 +194,7 @@ class Run:
             env.update(extra_env)
         self.p = subprocess.Popen([DRIVER] + args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                   start_new_session=True)
+        x11drv.watch(self.p)
         self.win = find_window()
         self.L = None
         if self.win:
@@ -200,7 +203,7 @@ class Run:
             # keys go to the window under the pointer (no window manager, no focus): park the pointer in the
             # window's top right padding, where nothing reacts to it
             xdo("mousemove", str(w - 4), "4")
-            time.sleep(0.2)
+            x11drv.settle(0.2)
 
     def kill(self):
         try:
@@ -232,25 +235,25 @@ class Run:
     # ---- the user
     def move(self, x, y, wait=0.25):
         xdo("mousemove", str(int(x)), str(int(y)))
-        time.sleep(wait)
+        x11drv.settle(wait)
 
     def click(self, x, y):
         self.move(x, y)
         xdo("click", "1")
-        time.sleep(0.35)
+        x11drv.settle(0.35)
 
     def dclick(self, x, y):
         self.move(x, y)
         xdo("click", "--repeat", "2", "--delay", "90", "1")
-        time.sleep(0.5)
+        x11drv.settle(0.5)
 
     def key(self, *keys):
         xdo("key", *keys)
-        time.sleep(0.35)
+        x11drv.settle(0.35)
 
     def type(self, text):
         xdo("type", "--delay", "25", text)
-        time.sleep(0.35)
+        x11drv.settle(0.35)
 
 
 def start(args, extra_env=None):
@@ -261,11 +264,6 @@ def start(args, extra_env=None):
         return None
     return r
 
-
-def cpu_ticks(pid):
-    with open("/proc/%d/stat" % pid) as f:
-        parts = f.read().rsplit(")", 1)[1].split()
-    return int(parts[11]) + int(parts[12])
 
 
 def px(im, x, y):
@@ -283,10 +281,10 @@ if r:
     L = r.L
     check("the window is 780x520 at 96 dpi", (L.w, L.h) == (780, 520), (L.w, L.h))
     r.move(740, 400, 0.3)         # inside the window, on nothing, so that no row is hovered
-    time.sleep(1.0)
-    t0 = cpu_ticks(r.p.pid)
-    time.sleep(3.0)
-    t1 = cpu_ticks(r.p.pid)
+    x11drv.settle(1.0)
+    t0 = x11drv.cpu_ticks(r.p.pid)
+    x11drv.settle(3.0)
+    t1 = x11drv.cpu_ticks(r.p.pid)
     check("an idle dialog paints nothing: no CPU in 3 seconds (%d ticks)" % (t1 - t0), t1 - t0 <= 6, t1 - t0)
     im = screenshot("filedlg-live-rest.png")
     check("initial look: the list stands on the field colour", near(px(im, LIST_X + 300, LIST_Y + L.list_h - 20), LIGHT["field"]),
@@ -316,17 +314,17 @@ if r:
     r.key("alt+Up")
     # the filter menu: a context menu with one radio entry per filter (a window of its own, below the button)
     r.click(L.w - PAD - 100, L.name_y)
-    time.sleep(0.5)
+    x11drv.settle(0.5)
     full = screenshot("filedlg-live-filtermenu.png", crop=(0, 0, 780, 580))
     below = px(full, 600, L.h + 12)
     check("the filter button opens a menu (a window of its own, it reaches below the dialog)", below != (0, 0, 0), below)
     r.key("Escape")
-    time.sleep(0.3)
+    x11drv.settle(0.3)
     check("Esc closes the menu only, the dialog stays", r.alive())
     r.click(L.w - PAD - 100, L.name_y)
     r.key("Down")
     r.key("Return")
-    time.sleep(0.4)
+    x11drv.settle(0.4)
     im6 = screenshot()
     ink = darkest(im6, (LIST_X + 30, L.row_y(5) - 8, LIST_X + 120, L.row_y(5) + 8))
     check("choosing 'All' in the menu filters the list at once: row 5 (existing.txt) is there", ink < 120, ink)
@@ -361,7 +359,7 @@ if r:
     r.click(*L.name_entry)
     r.type("nofile.txt")
     r.key("Return")
-    time.sleep(0.4)
+    x11drv.settle(0.4)
     im = screenshot("filedlg-live-error.png")
     # red text in the status line (bottom left)
     red = 0
@@ -476,7 +474,7 @@ if r:
     r.type("created")
     im = screenshot("filedlg-live-newfolder.png")
     r.key("Return")
-    time.sleep(0.4)
+    x11drv.settle(0.4)
     check("'New folder' + a name + Enter creates it on the disk", os.path.isdir(os.path.join(T, "created")))
     r.click(*L.ok)
     res = r.result()
@@ -529,7 +527,7 @@ if r:
     for _ in range(5):
         xdo("click", "5")
         time.sleep(0.1)
-    time.sleep(0.4)
+    x11drv.settle(0.4)
     im2 = screenshot("filedlg-live-scrolled.png")
     check("the wheel scrolls the list (the picture changes)", im2.crop((LIST_X, LIST_Y + 40, LIST_X + 500, LIST_Y + 300)).tobytes() != im1.crop((LIST_X, LIST_Y + 40, LIST_X + 500, LIST_Y + 300)).tobytes())
     # the scroll bar: click in its track below the thumb

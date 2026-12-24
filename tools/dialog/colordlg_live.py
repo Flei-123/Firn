@@ -23,6 +23,8 @@ if len(sys.argv) < 2:
 DRIVER = os.path.abspath(sys.argv[1])
 PROOF = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools/fui"))  # also under python3 -I
+import x11drv  # noqa: E402
 
 for tool in ("Xvfb", "xdotool", "xwd"):
     if not shutil.which(tool):
@@ -95,6 +97,7 @@ class Run:
         self.env = dict(BASE_ENV, **(env or {}))
         self.p = subprocess.Popen([DRIVER] + list(args), env=self.env, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
+        x11drv.watch(self.p)
         self.win = None
         end = time.time() + 15
         while time.time() < end and not self.win:
@@ -102,9 +105,9 @@ class Run:
             if ids:
                 self.win = ids[0]
             else:
-                time.sleep(0.2)
+                x11drv.settle(0.2)
         if self.win:
-            time.sleep(0.8)
+            x11drv.settle(0.8)
             g = xdo("getwindowgeometry", self.win)
             wh = [l for l in g.splitlines() if "Geometry" in l][0].split(":")[1].strip().split("x")
             global WIN
@@ -284,33 +287,33 @@ class Layout:
 
 def click(x, y):
     xdo("mousemove", str(int(x)), str(int(y)))
-    time.sleep(0.15)
+    x11drv.settle(0.15)
     xdo("click", "1")
-    time.sleep(0.35)
+    x11drv.settle(0.35)
 
 
 def move(x, y):
     xdo("mousemove", str(int(x)), str(int(y)))
-    time.sleep(0.35)
+    x11drv.settle(0.35)
 
 
 def park():
     """The pointer rests on the empty top left corner of the window: no hover anywhere, and the keys go to the window
     (there is no window manager: the keyboard follows the pointer)."""
     xdo("mousemove", "10", "10")
-    time.sleep(0.4)
+    x11drv.settle(0.4)
 
 
 def keys(*k):
     xdo("mousemove", "10", "10")        # the keys go to the window under the pointer
     xdo("key", *k)
-    time.sleep(0.3)
+    x11drv.settle(0.3)
 
 
 def type_text(t):
     xdo("mousemove", "10", "10")
     xdo("type", "--delay", "40", t)
-    time.sleep(0.4)
+    x11drv.settle(0.4)
 
 
 def tabs(n):
@@ -318,7 +321,7 @@ def tabs(n):
     for _ in range(n):
         xdo("key", "Tab")
         time.sleep(0.12)
-    time.sleep(0.3)
+    x11drv.settle(0.3)
 
 
 def newc(im, lay):
@@ -426,30 +429,30 @@ check("the cross-hair is painted where the pointer was",
 
 # ---- 5. a drag in the field, ending outside the window: clamped to the corner
 xdo("mousemove", str(lay.fx0 + 40), str(lay.fy0 + 30))
-time.sleep(0.2)
+x11drv.settle(0.2)
 xdo("mousedown", "1")
-time.sleep(0.2)
+x11drv.settle(0.2)
 for k in range(1, 8):
     xdo("mousemove", str(lay.fx0 + 40 + k * 20), str(lay.fy0 + 30 + k * 8))
     time.sleep(0.08)
-time.sleep(0.3)
+x11drv.settle(0.3)
 im4 = snap("colordlg-live-drag")
 want4 = px(im0, lay.fx0 + 40 + 7 * 20, lay.fy0 + 30 + 7 * 8)
 check("a drag: New follows the pointer (the field's colour at the last point)", near(newc(im4, lay), want4, 2),
       (newc(im4, lay), want4))
 xdo("mousemove", "1000", "760")           # far outside the window, bottom right
-time.sleep(0.4)
+x11drv.settle(0.4)
 im4b = snap()
 corner = px(im0, lay.fx0 + lay.fw - 1, lay.fy0 + lay.fh - 1)
 check("dragged out of the window: New is the bottom right corner of the field (a grey)", near(newc(im4b, lay), corner, 3),
       (newc(im4b, lay), corner))
 xdo("mouseup", "1")
-time.sleep(0.3)
+x11drv.settle(0.3)
 park()
 im4c = snap()
 after = newc(im4c, lay)
 xdo("mousemove", str(lay.fx0 + 10), str(lay.fy0 + 10))
-time.sleep(0.4)
+x11drv.settle(0.4)
 check("after the release the pointer moving over the field changes nothing", newc(snap(), lay) == after)
 
 # ---- 6. the lightness bar: top = white, bottom = black
@@ -579,7 +582,7 @@ check("Enter in a text field is OK: STATUS ok, VALUE ff8000", res == {"STATUS": 
 for start in ("1bd96a", "010203", "fefdfc", "7f7f80"):
     r = Run([start])
     move(900, 700)
-    time.sleep(0.2)
+    x11drv.settle(0.2)
     if start == "1bd96a":
         iml = snap()
         lay = Layout(iml)

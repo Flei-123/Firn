@@ -28,6 +28,8 @@ if len(sys.argv) < 2:
 DRIVER = os.path.abspath(sys.argv[1])
 PNGDIR = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools/fui"))  # also under python3 -I
+import x11drv  # noqa: E402
 
 for tool in ("Xvfb", "xdotool", "xwd"):
     if not shutil.which(tool):
@@ -100,6 +102,7 @@ class Run:
         xdo("mousemove", "1000", "740")
         self.p = subprocess.Popen([DRIVER] + args, env=env or ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                   start_new_session=True)
+        x11drv.watch(self.p)
         self.win = None
         end = time.time() + 15
         while time.time() < end and self.p.poll() is None:
@@ -107,14 +110,14 @@ class Run:
             if ids:
                 self.win = ids[0]
                 break
-            time.sleep(0.2)
-        time.sleep(0.8)
+            x11drv.settle(0.2)
+        x11drv.settle(0.8)
         if self.win:
             for _ in range(20):
                 g = dict(l.split("=") for l in xdo("getwindowgeometry", "--shell", self.win).splitlines() if "=" in l)
                 if "X" in g and int(g.get("WIDTH", 0)) > 100:
                     break
-                time.sleep(0.5)
+                x11drv.settle(0.5)
             self.x, self.y, self.w, self.h = int(g["X"]), int(g["Y"]), int(g["WIDTH"]), int(g["HEIGHT"])
             self.scale = self.w / 574.0
             xdo("windowfocus", self.win)
@@ -136,7 +139,7 @@ class Run:
         end = time.time() + timeout
         im = self.shot()
         while not cond(im) and time.time() < end:
-            time.sleep(0.4)
+            x11drv.settle(0.4)
             im = self.shot()
         if PNGDIR and name:
             os.makedirs(PNGDIR, exist_ok=True)
@@ -145,27 +148,27 @@ class Run:
 
     def move(self, x, y):
         xdo("mousemove", str(self.x + int(x)), str(self.y + int(y)))
-        time.sleep(0.3)
+        x11drv.settle(0.3)
 
     def click(self, x, y):
         self.move(x, y)
         xdo("click", "1")
-        time.sleep(0.4)
+        x11drv.settle(0.4)
 
     def key(self, *k):
         xdo("key", *k)
-        time.sleep(0.35)
+        x11drv.settle(0.35)
 
     def type(self, s):
         xdo("type", "--delay", "60", s)
-        time.sleep(0.4)
+        x11drv.settle(0.4)
 
     def wheel(self, x, y, down, n=1):
         self.move(x, y)
         for _ in range(n):
             xdo("click", "5" if down else "4")
             time.sleep(0.12)
-        time.sleep(0.3)
+        x11drv.settle(0.3)
 
     def alive(self):
         return self.p.poll() is None
@@ -556,7 +559,7 @@ if r.win:
         r.type("zzzz")
         im2 = r.shot("live-nomatch.png")
         r.key("Return")
-        time.sleep(0.6)
+        x11drv.settle(0.6)
         check("a filter that matches nothing: Enter does nothing, the dialog stays open", r.alive())
         r.key("Escape")
         out = r.finish()

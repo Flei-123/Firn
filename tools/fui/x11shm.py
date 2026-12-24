@@ -16,6 +16,7 @@
 import os, shutil, struct, subprocess, sys, time
 
 PROG = sys.argv[1]
+MIN_COLOURS = 50  # an empty root window has one colour, the demo page hundreds
 for t in ("Xvfb", "xdotool", "xwd", "strace", "unshare"):
     if shutil.which(t) is None:
         print("SKIP: %s missing" % t)
@@ -44,6 +45,23 @@ def pixels(xwd):
     return w, h, xwd[hs + nc * 12:]
 
 
+def colour_count(px):
+    return len(set(px[i:i + 4] for i in range(0, len(px), 4 * 97)))
+
+
+def settled_screen(env, seconds=30.0):
+    """The root window once the demo is in it and two pictures in a row agree."""
+    # WHY no fixed pause: on a loaded machine the window is still empty seconds after the start.
+    end = time.time() + seconds
+    previous = None
+    while True:
+        time.sleep(0.2)
+        xwd = subprocess.run(["xwd", "-root", "-silent"], env=env, capture_output=True).stdout
+        if (xwd == previous and colour_count(pixels(xwd)[2]) > MIN_COLOURS) or time.time() >= end:
+            return xwd
+        previous = xwd
+
+
 def run(label, xvfb_prefix=(), xvfb_extra=(), env_extra=None):
     d = free_display()
     xv = subprocess.Popen(list(xvfb_prefix) + ["Xvfb", ":%d" % d, "-screen", "0", "1280x800x24", "-nolisten", "tcp"] + list(xvfb_extra),
@@ -57,8 +75,7 @@ def run(label, xvfb_prefix=(), xvfb_extra=(), env_extra=None):
     log = "/tmp/x11shm-%d-%s.strace" % (os.getpid(), label)
     demo = subprocess.Popen(["strace", "-f", "-e", "trace=shmget,shmat,shmctl,shmdt", "-o", log, PROG, "--anzeige=%d" % d],
                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(4)
-    xwd = subprocess.run(["xwd", "-root", "-silent"], env=env, capture_output=True).stdout
+    xwd = settled_screen(env)
     subprocess.run(["xdotool", "key", "Escape"], env=env)
     try:
         demo.wait(timeout=10)
@@ -85,8 +102,8 @@ def names(calls):
 w, h, base, calls = run("shm")
 n1 = names(calls)
 chk("1 an ordinary Xvfb: segment made, attached, marked for removal", n1[:3] == ["shmget", "shmat", "shmctl"] and "IPC_RMID" in calls, " ".join(n1))
-colours = len(set(base[i:i + 4] for i in range(0, len(base), 4 * 97)))
-chk("1 the window has content (colours in a sample)", colours > 50, colours)
+colours = colour_count(base)
+chk("1 the window has content (colours in a sample)", colours > MIN_COLOURS, colours)
 chk("1 the segment is let go of when the window closes", n1[-1:] == ["shmdt"], " ".join(n1))
 w2, h2, p2, c2 = run("env", env_extra={"FIRN_X11_NOSHM": "1"})
 chk("2 FIRN_X11_NOSHM=1: no shared memory call", names(c2) == [], " ".join(names(c2)))

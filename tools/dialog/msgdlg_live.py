@@ -26,6 +26,8 @@ if len(sys.argv) < 2:
 DRIVER = os.path.abspath(sys.argv[1])
 PICS = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools/fui"))  # also under python3 -I
+import x11drv  # noqa: E402
 
 for tool in ("Xvfb", "xdotool", "xwd"):
     if not shutil.which(tool):
@@ -132,18 +134,19 @@ class Run:
         self.title = title
         self.p = subprocess.Popen([DRIVER, str(kind), str(buttons), title, text], env=env or ENV_LIGHT,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        x11drv.watch(self.p)
         self.win = None
         end = time.time() + 15
         while time.time() < end and self.win is None:
             ids = xdo("search", "--onlyvisible", "--name", "^%s$" % title).split()
             if ids:
-                time.sleep(0.9)                      # let it paint (the focus, the settle frame)
+                x11drv.settle(0.9)                      # let it paint (the focus, the settle frame)
                 try:
                     w = Win(ids[-1])
                     # a loaded machine maps the window at a first size and resizes it a moment later:
                     # take the geometry only once it has been the same for two reads
                     for _ in range(20):
-                        time.sleep(0.4)
+                        x11drv.settle(0.4)
                         w2 = Win(ids[-1])
                         same = (w2.w, w2.h, w2.x, w2.y) == (w.w, w.h, w.x, w.y)
                         w = w2
@@ -151,9 +154,9 @@ class Run:
                             break
                     self.win = w
                 except (IndexError, ValueError):     # a window that closed between the search and the question
-                    time.sleep(0.2)
+                    x11drv.settle(0.2)
             else:
-                time.sleep(0.15)
+                x11drv.settle(0.15)
 
     def kill(self):
         try:
@@ -183,7 +186,7 @@ class Run:
     def focus(self):
         xdo("mousemove", *[str(v) for v in self.win.abs(self.win.w // 2, 30)])
         xdo("windowfocus", self.win.id)
-        time.sleep(0.25)
+        x11drv.settle(0.25)
 
     def shot(self):
         return self.win.crop(shot())
@@ -314,7 +317,7 @@ def keys(kind, buttons, *ks, text="Proceed?", title="msgdlg-live"):
     r.focus()
     for k in ks:
         xdo("key", k)
-        time.sleep(0.2)
+        x11drv.settle(0.2)
     return result_of(r)
 
 
@@ -370,7 +373,7 @@ for buttons, labels in ((0, ["OK"]), (1, ["OK", "Cancel"]), (2, ["Yes", "No"]), 
             continue
         cx = (bx[i][0] + bx[i][1]) // 2
         xdo("mousemove", *[str(v) for v in r.win.abs(cx, r.win.h - 28)])
-        time.sleep(0.3)
+        x11drv.settle(0.3)
         xdo("click", "1")
         got = result_of(r)
         check("a click on %s (%d buttons) answers it" % (lab, buttons), got == (0, want_ans[lab]), (got, bx, r.win.w, r.win.h))
@@ -388,7 +391,7 @@ if r.win is not None:
         probe = (no[0] + 8, w.h - 30)
         check("a plain button rests in the button colour", rest.getpixel(probe) == rgb(LIGHT["button"]), rest.getpixel(probe))
         xdo("mousemove", *[str(v) for v in w.abs((no[0] + no[1]) // 2, w.h - 28)])
-        time.sleep(0.7)
+        x11drv.settle(0.7)
         hov = r.shot()
         pic(hov, "live-question-hover.png")
         check("hovered: the hover colour", hov.getpixel(probe) == rgb(LIGHT["hover"]), hov.getpixel(probe))
@@ -396,14 +399,14 @@ if r.win is not None:
         check("the default button does not change while another is hovered",
               hov.getpixel((yes[0] + 8, w.h - 30)) == rgb(LIGHT["accent"]))
         xdo("mousemove", *[str(v) for v in w.abs((yes[0] + yes[1]) // 2, w.h - 28)])
-        time.sleep(0.7)
+        x11drv.settle(0.7)
         hy = r.shot()
         check("hovering the default button changes its colour", hy.getpixel((yes[0] + 8, w.h - 30)) != rgb(LIGHT["accent"]),
               hy.getpixel((yes[0] + 8, w.h - 30)))
         xdo("mousemove", *[str(v) for v in w.abs(w.w // 2, 20)])
         r.focus()
         xdo("key", "Tab")
-        time.sleep(0.6)
+        x11drv.settle(0.6)
         foc = r.shot()
         pic(foc, "live-question-focus.png")
         check("Tab: the focus ring (the accent, 2 px) is on the second button",
@@ -479,7 +482,7 @@ if r.win is not None:
     for _ in range(25):
         if r.win.h >= 300:
             break
-        time.sleep(0.4)
+        x11drv.settle(0.4)
         ids = xdo("search", "--onlyvisible", "--name", "^msgdlg-live$").split()
         best = None
         for i in ids:
@@ -497,20 +500,20 @@ if r.win is not None:
     check("a 60 line text: the window is not taller than 60 %% of the screen (%d of 800)" % w.h, w.h <= 480, w.h)
     r.focus()
     xdo("mousemove", *[str(v) for v in w.abs(w.w // 2, 80)])
-    time.sleep(0.2)
+    x11drv.settle(0.2)
     xdo("click", "5")
     xdo("click", "5")
     xdo("click", "5")
-    time.sleep(0.6)
+    x11drv.settle(0.6)
     mid = r.shot()
     check("the wheel scrolls the text", diff_boxes(top, mid, (60, 24, w.w - 40, 270)) > 800)
     xdo("key", "End")
-    time.sleep(0.6)
+    x11drv.settle(0.6)
     end = r.shot()
     pic(end, "live-long-end.png")
     check("End scrolls on to the last line", diff_boxes(mid, end, (60, 24, w.w - 40, 270)) > 800)
     xdo("key", "Home")
-    time.sleep(0.6)
+    x11drv.settle(0.6)
     check("Home goes back to the top", diff_boxes(top, r.shot(), (60, 24, w.w - 40, 270)) < 20)
     xdo("key", "Escape")
     res = r.result()

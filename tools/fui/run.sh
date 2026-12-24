@@ -68,6 +68,13 @@ if sh tools/fui/check_live_waits.sh "$W/waitprobe" > /dev/null; then
     echo "  live wait check accepts a fixed sleep -- it has no teeth"
     exit 1
 fi
+mkdir -p "$W/waitprobe2/tools/fui" "$W/waitprobe2/tools/wasm"
+printf ':\n' > "$W/waitprobe2/tools/fui/empty.sh"
+printf 'time.sleep(1)\n' > "$W/waitprobe2/tools/wasm/editorcheck.py"
+if sh tools/fui/check_live_waits.sh "$W/waitprobe2" > /dev/null; then
+    echo "  live wait check accepts a paused browser check -- it has no teeth"
+    exit 1
+fi
 
 echo "== 1. THE CORE BUILDS FREESTANDING (profile kernel) =="
 # This is Justin's architecture: the same source in the kernel and in

@@ -223,6 +223,16 @@ class Browser:
             img.save(save)
         return np.asarray(img).astype(np.int32)
 
+    def shot_when(self, w, h, cond, seconds=15.0):
+        """The first picture that satisfies cond, else the last one after the timeout, for the verdict to judge."""
+        # WHY no fixed pause: on a loaded machine the app paints long after the event was sent.
+        end = time.time() + seconds
+        while True:
+            img = self.shot(w, h)
+            if cond(img) or time.time() >= end:
+                return img
+            time.sleep(0.1)
+
     # -- input ---------------------------------------------------------------
 
     def mouse(self, kind, x, y, **kw):
