@@ -17,7 +17,7 @@ describe the language before the generics-inference (C2) work lands.
 6. `if c { a } else { b }` and `match x { .. }` are expressions; both branches must have the same type; exactly one expression per branch (see section 7).
 7. Struct fields: `struct P { x: i32, y: i32 }` — comma separated, no `var`, no `pub`, no semicolons. Literal: `P { x: 1, y: 2 }`.
 8. Methods live in `impl P { fn len(*self) -> i32 { .. } }`; `*self` reads, `*mut self` writes. Inside, write `self.x`.
-9. Errors are values: `error E { A, B }`, `fn f() -> E!i32`, `try f()` passes the error up, `f() catch 0` replaces it, `f() catch |e| (expr)` binds the error and takes ONE expression in parentheses (not a block).
+9. Errors are values: `error E { A, B(str) }`, `fn f() -> E!i32` (`E!()` without a success value), `try f()` passes the error up, `f() catch 0` replaces it, `f() catch |e| { .. }` handles it, `match f() { Ok(v) => .., Err(e) => .. }` splits it.
 10. `?` only propagates `Option[T]`. It is not the error-union operator.
 11. `Option[T]` is built with `opt_some[T](v)` / `opt_none[T]()` and read with `??` or `if let Some(x) = o { .. }`.
 12. `println(s)` and `print(s)` take only `str`. Format with an f-string: `println(f"x = {x}")`. Numbers have `.to_str()`.
@@ -236,7 +236,7 @@ ABAB
 - Parameters are immutable inside the function. Default values must be constants; named arguments follow positional ones. Works for functions, methods, `Type.function(..)` and generic functions/methods (not for function values, closures or `impl I for T`).
 - Overloading does not exist: one name, one function per scope.
 - There are no nested functions; use a top-level `fn` or a closure (section 5).
-- A function that returns nothing has no `->`. `main` takes no parameters and returns nothing or `i32`; it cannot return an error union.
+- A function that returns nothing has no `->`. `main` takes no parameters and returns nothing, `i32`, `E!()` or `E!i32` (section 9.1).
 
 ```firn-error
 // error: expected
@@ -723,58 +723,74 @@ Firn has no exceptions. Expected failures are values.
 
 ### 9.1 Error unions `E!T`
 
-```firn
-error AppError { NotFound, Bad }
+A variant of an error set may carry data, like an enum variant. `E!()` is "success without a value".
 
-fn find(n: i32) -> AppError!i32 {
-    if n < 0 { return AppError::Bad }
-    if n == 0 { return AppError::NotFound }
+```firn
+error FileError { Denied, NotFound(str) }
+error AppError { Config, File(FileError) }
+
+fn open(n: i32) -> FileError!i32 {
+    if n == 0 { return FileError::NotFound("a.txt") }
+    if n < 0 { return FileError::Denied }
     return n * 2
 }
 
-fn chain(n: i32) -> AppError!i32 {
-    let a = try find(n)
+fn load(n: i32) -> AppError!i32 {
+    let a = try open(n)          // wraps the cause as AppError::File(..)
     return a + 1
 }
 
-fn label(e: AppError) -> str {
-    if e == AppError::Bad { return "bad" }
-    return "notfound"
+fn check(n: i32) -> FileError!() {
+    if n < 0 { return FileError::Denied }
 }
 
 fn main() {
-    let a = find(5) catch 0
-    let b = find(0) catch |e| (0 - 1)
-    let c = find(-1) catch |e| (if e == AppError::Bad { 7 } else { 8 })
-    println(f"{a} {b} {c}")
-    println(f"{chain(3) catch 0} {chain(0) catch 99}")
-    let msg = find(-5) catch |e| (0)
-    println(f"{msg}")
-    println(label(AppError::Bad))
+    println(f"{load(5) catch 0} {load(0) catch 99}")
+    let b = load(-1) catch |e| {
+        println(f"failed: {e}")
+        7
+    }
+    println(f"{b}")
+    let text = match open(0) {
+        Ok(v) => f"ok {v}",
+        Err(FileError::NotFound(path)) => f"missing {path}",
+        Err(e) => f"other {e}",
+    }
+    println(text)
+    if let Ok(v) = open(4) { println(f"{v}") }
+    check(1) catch |e| { println(f"{e}") }
+    for i in 0..3 {
+        let v = open(i) catch continue
+        println(f"{v}")
+    }
 }
 ```
 
 ```output
-10 -1 7
-7 99
-0
-bad
+11 99
+failed: AppError::File(FileError::Denied)
+7
+missing a.txt
+8
+2
+4
 ```
 
-- `return value` and `return E::Variant` both work in a function returning `E!T`; no `Ok(..)`/`Err(..)`.
-- `try expr` is only legal in a function that returns an error union of the SAME error set. `try` returns the error to the caller immediately.
-- `expr catch fallback` replaces the error by a value of type `T`. `expr catch |e| (expr2)` binds the error to `e`; the handler is ONE expression in parentheses. A block `{ .. }` after `|e|` is a syntax error.
-- There is no `match` on an error union and no `.is_ok()` / `.unwrap()`. Branch with `catch` and a sentinel, or write a small function that returns `bool`.
+- `return value` and `return E::Variant` both work in a function returning `E!T`. `Ok` and `Err` are patterns only, never values.
+- `try expr` needs a function returning an error union of the same set, or of a set with exactly ONE variant whose only payload is the other set (the cause is wrapped into it).
+- `expr catch value`, `expr catch |e| value` and `expr catch { .. }` / `catch |e| { .. }` replace the error; a block ends with a value or leaves. `catch return x`, `catch break`, `catch continue` leave directly.
+- `match` on an error union takes `Ok(v)` and `Err(..)` (`Err(E::V(x))`, `Err(e)`, `Err(_)`) and checks that all are covered; `if let` and `let .. else` work too. There is no `.is_ok()` / `.unwrap()`.
+- `{e}` prints an error with its data. A set with data compares with `==` only against a variant without data.
+- `main` may return `E!()` or `E!i32`: an error is printed as `error: ..` to stderr and the exit code is 1.
 - The result of an error-union call must not be discarded.
-- `main` cannot return an error union; handle everything with `catch`.
 
 ```firn-error
-// error: expected an expression, found '{'
-error E { A }
-fn f() -> E!i32 { return E::A }
-fn main() {
-    let a = f() catch |e| { 0 }
-}
+// error: 'try' yields errors of the set
+error A { X }
+error B { Y }
+fn f() -> A!i32 { return A::X }
+fn g() -> B!i32 { return try f() }
+fn main() { let _ = g() catch 0 }
 ```
 
 ```firn-error
@@ -1424,7 +1440,7 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 | `let x: Vec<i32> = Vec::new();` | `<` is a comparison | `let x = Vec[i32].new()` |
 | `Vec::new()`, `String::from(..)`, `Box::new(..)` | no `::` on types, no `String`/`Box` | `Vec[i32].new()`, `str` literals |
 | `fn f(x: &mut T)` | `&mut` does not exist | `fn f(x: inout T)`, call `f(inout x)` |
-| `match r { Ok(v) => .., Err(e) => .. }` | no `Ok`/`Err` | `r catch fallback`, `try r`, `r catch \|e\| (expr)` |
+| `return Ok(v)` / `return Err(e)` | `Ok`/`Err` are patterns only | `return v`, `return E::Variant` |
 | `let v = r?;` on a `Result` | `?` is for `Option[T]` only | `let v = try r` |
 | `println!("{}", x)` | no macros | `println(f"{x}")` |
 | `println(x)` with a number | `println` takes `str` | `println(f"{x}")` or `println(x.to_str())` |
@@ -1487,12 +1503,6 @@ fn main() {
     let x: i32 = 1
     println(f"{v.get(x)}")
 }
-```
-
-```firn-error
-// error: 'main' must be declared without parameters
-error E { A }
-fn main() -> E!i32 { return 1 }
 ```
 
 ```firn-error

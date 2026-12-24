@@ -20,6 +20,10 @@ check) -> `patlower.fi` with `patplan.fi` and `pattests.fi`. `patstmt.fi` turns 
 `while let`, `let .. else`, `let` and `for` heads into a `match`. Twins of
 `compiler/src/match_*.rs` and `pattern_stmt.rs`; gate: `tools/langprobe` area `patterns`.
 
+Error unions: `err.fi` (registry and layout), `errview.fi` (a set or union as an enum for `match`
+and `drop`), `errpat.fi` (`Ok`/`Err`), `errshape.fi` (`{e}`), `errentry.fi` (`main` returning an
+error). Twin of `compiler/src/errors/`; gate: `tools/langprobe` area `errors`.
+
 Gates: `tools/diff_c0c1.sh` (includes `tools/firnc1_debt.sh`, the ratchet of
 skipped tests), `tools/fixpoint.sh`, and the `tools/*_compare.sh` scripts that
 compare each stage with firnc0.
