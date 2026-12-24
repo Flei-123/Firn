@@ -26,6 +26,11 @@ check "outside, default warns about own files" 2 "$(grep -c 'warning: .* is only
 check "outside, default warns again when rebuilt" 2 "$(build "$D/outside.fi" >/dev/null; grep -c 'warning: ' "$WORK/log")"
 check "library site, default stays quiet" 0 "$(FIRNLIB="$D/fixture_lib" build "$D/uses_library.fi" >/dev/null; grep -c 'warning: ' "$WORK/log")"
 check "library site, explicit warn reports" 2 "$(FIRNLIB="$D/fixture_lib" build --unsafe=warn "$D/uses_library.fi" >/dev/null; grep -c 'warning: ' "$WORK/log")"
+for compiler in "$FIRNC" ${FIRNC1:-}; do
+    "$compiler" "$D/generated.fi" -o "$WORK/out" >"$WORK/log" 2>&1
+    check "generated code quiet ($(basename "$compiler"))" 0 "$(grep -c 'warning: ' "$WORK/log")"
+    check "generated code runs ($(basename "$compiler"))" 4 "$("$WORK/out" >/dev/null 2>&1; echo $?)"
+done
 check "outside, mode off" 0 "$(build --unsafe=off "$D/outside.fi")"
 check "outside, mode off is quiet" 0 "$(grep -c 'warning: ' "$WORK/log")"
 check "outside, mode warn builds" 0 "$(build --unsafe=warn "$D/outside.fi")"

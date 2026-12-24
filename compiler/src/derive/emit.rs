@@ -39,7 +39,7 @@ fn struct_method(name: &str, decl: &Decl, fields: &[(String, String)]) -> String
         "Debug" => struct_debug(decl, fields),
         "Eq" => {
             let body = joined(fields, "true", " && ", |f, _| format!("(*self).{} == o.{}", f, f));
-            format!("fn eq(*self, o: {}) -> bool {{ return {} }} ", h, body)
+            format!("fn eq(*self, o: {}) -> bool {{ unsafe {{ return {} }} }} ", h, body)
         }
         "Ord" => {
             let steps = joined(fields, "", " ", |f, t| {
@@ -50,7 +50,7 @@ fn struct_method(name: &str, decl: &Decl, fields: &[(String, String)]) -> String
                     expr::greater(t, &a, &b)
                 )
             });
-            format!("fn cmp(*self, o: {}) -> i64 {{ {} return 0 }} ", h, steps)
+            format!("fn cmp(*self, o: {}) -> i64 {{ unsafe {{ {} return 0 }} }} ", h, steps)
         }
         "Json" => struct_json(fields),
         "Hash" => {
@@ -58,19 +58,19 @@ fn struct_method(name: &str, decl: &Decl, fields: &[(String, String)]) -> String
                 let v = expr::hash(t, &format!("(*self).{}", f));
                 format!("h = derive.hash_mix(h, {});", v)
             });
-            format!("fn hash(*self) -> u64 {{ var h: u64 = derive.hash_seed(); {} return h }} ", steps)
+            format!("fn hash(*self) -> u64 {{ unsafe {{ var h: u64 = derive.hash_seed(); {} return h }} }} ", steps)
         }
         _ => {
             let items = joined(fields, "", ", ", |f, t| {
                 format!("{}: {}", f, expr::clone(t, &format!("(*self).{}", f)))
             });
-            format!("fn clone(*self) -> {h} {{ return {h} {{ {items} }} }} ")
+            format!("fn clone(*self) -> {h} {{ unsafe {{ return {h} {{ {items} }} }} }} ")
         }
     }
 }
 
 fn struct_debug(decl: &Decl, fields: &[(String, String)]) -> String {
-    let mut s = String::from("fn debug(*self) -> str { var c = derive.dbg_new(); ");
+    let mut s = String::from("fn debug(*self) -> str { unsafe { var c = derive.dbg_new(); ");
     if fields.is_empty() {
         s.push_str(&format!("c = derive.dbg_text(c, \"{}\"); ", decl.name));
     } else {
@@ -82,18 +82,18 @@ fn struct_debug(decl: &Decl, fields: &[(String, String)]) -> String {
         }
         s.push_str("c = derive.dbg_text(c, \" }\"); ");
     }
-    s.push_str("return derive.dbg_done(c) } ");
+    s.push_str("return derive.dbg_done(c) } } ");
     s
 }
 
 fn struct_json(fields: &[(String, String)]) -> String {
-    let mut s = String::from("fn to_json(*self) -> str { var c = derive.dbg_new(); c = derive.dbg_text(c, \"{\"); ");
+    let mut s = String::from("fn to_json(*self) -> str { unsafe { var c = derive.dbg_new(); c = derive.dbg_text(c, \"{\"); ");
     for (i, (f, t)) in fields.iter().enumerate() {
         let sep = if i == 0 { "" } else { "," };
         let v = expr::json(t, &format!("(*self).{}", f));
         s.push_str(&format!("c = derive.json_field(c, \"{}\", \"{}\", {}); ", f, sep, v));
     }
-    s.push_str("c = derive.dbg_text(c, \"}\"); return derive.dbg_done(c) } ");
+    s.push_str("c = derive.dbg_text(c, \"}\"); return derive.dbg_done(c) } } ");
     s
 }
 
