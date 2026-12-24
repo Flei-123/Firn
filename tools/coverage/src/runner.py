@@ -35,6 +35,8 @@ def build(source, exe, opt, test_mode):
     command += [source, "-o", exe]
     env = dict(os.environ)
     env.setdefault("FIRNLIB", os.path.join(ROOT, "lib"))
+    # Pruning drops unused functions; coverage must report them as uncovered.
+    env["FIRN_KEEP_ALL"] = "1"
     result = subprocess.run(command, capture_output=True, text=True, env=env)
     if result.returncode != 0:
         raise RunError(f"{source}: build failed\n{result.stderr.strip()[:2000]}")

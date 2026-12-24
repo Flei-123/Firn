@@ -248,9 +248,11 @@ else:
 PYEOF
 
     # --- 3a. ping ------------------------------------------------------
-    F idle 6 > "$W/idle.out" 2>&1 &
+    # The stack must outlive the settle time (up to 5 s under load) and the pings.
+    pause=$(settle)
+    F idle $((${pause%.*} + 4)) > "$W/idle.out" 2>&1 &
     DRV=$!
-    sleep "$(settle)"
+    sleep "$pause"
     L ping -c 5 -i 0.25 -W 2 "$FIP" > "$W/ping.out" 2>&1
     PRC=$?
     wait $DRV 2>/dev/null
