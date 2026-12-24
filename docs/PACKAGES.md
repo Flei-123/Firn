@@ -49,6 +49,10 @@ Every git fetch goes through a bare mirror in `$FIRN_PKG_CACHE` (default `~/.cac
 
 A dependency with its own `firn.deps` fetches its git dependencies into its own `.firn/deps` (nested; its `needs` lines point there). `firn fetch` walks the whole graph (path and git packages, every package once).
 
+## Module names
+
+A module name has to be unique inside its package only. Two packages (or a package and the project) may both have a private module `util`: each file imports the one next to it, and `import PKG.util` names the public module of another package. Two files of one name inside the same package are `name conflict: module 'util' comes from two files`. One file cannot import two modules that end in the same name.
+
 ## Diamond dependencies: one version per package
 
 Two dependents may need the same package (`app -> a -> txt`, `app -> b -> txt`). A build contains ONE `txt`. The rules, the same in `firnc0` and `firnc1`:

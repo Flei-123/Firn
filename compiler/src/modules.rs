@@ -235,7 +235,7 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
         span: Span::none(),
     }];
     // module name -> path seen first, for the conflict check.
-    let mut names: HashMap<String, String> = HashMap::default();
+    let mut names: HashMap<(usize, String), String> = HashMap::default();
     let mut tostr_checked = false;
     loop {
     while !queue.is_empty() {
@@ -285,20 +285,20 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
         } else {
             world.package_of(&abs_file)
         };
-        // NAME CONFLICT: two different files with the same module name
-        // would fall onto the same internal renaming `module__name` and
-        // silently cover each other. Checked with a manifest only — without
-        // a manifest everything stays as before.
-        if !world.is_empty() {
+        // NAME CONFLICT (r1533): module names are unique per package, not
+        // program wide — `module_names.rs` gives the files of two packages
+        // distinct internal names. Files outside a package (libraries) and
+        // builds without a manifest are not checked.
+        if let Some(mp) = my_package {
             let mname = package::module_name(&abs_file);
-            match names.get(&mname) {
+            match names.get(&(mp, mname.clone())) {
                 Some(before) if *before != abs_file => {
                     return Err(Error::Package(package_world::text_name_clash(
                         &mname, before, &abs_file,
                     )));
                 }
                 _ => {
-                    names.insert(mname, abs_file.clone());
+                    names.insert((mp, mname), abs_file.clone());
                 }
             }
         }
