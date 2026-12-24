@@ -136,6 +136,8 @@ enum Piece {
     Label { name: String },
     /// A source position (`.loc`) taking effect at this place.
     Loc { file: u32, line: u32, col: u32 },
+    /// `.uleb128`, `len` octets of it so far.
+    Uleb { value: crate::asm_uleb::Uleb, len: u8 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,6 +376,11 @@ impl Asm {
                 let n: usize = rest.split(',').next().unwrap_or("0").trim().parse()
                     .map_err(|_| self.err("size"))?;
                 self.push(Piece::Fixed { bytes: vec![0u8; n], relocs: Vec::new() });
+                Ok(())
+            }
+            ".uleb128" => {
+                let value = crate::asm_uleb::parse(rest).map_err(|e| self.err(e))?;
+                self.push(Piece::Uleb { value, len: 1 });
                 Ok(())
             }
             ".rva" => {
@@ -1081,6 +1088,7 @@ impl Asm {
                             labels.insert(name.clone(), (sec, off));
                         }
                         Piece::Loc { .. } => {}
+                        Piece::Uleb { len, .. } => off += *len as u64,
                     }
                 }
                 offsets[sec] = v;
@@ -1125,6 +1133,15 @@ impl Asm {
                             target: Target { name: tname },
                             long: true,
                         };
+                        changed = true;
+                    }
+                }
+            }
+            for piece in self.pieces.iter_mut().flatten() {
+                if let Piece::Uleb { value, len } = piece {
+                    let needed = crate::asm_uleb::len_of(value.value(&labels)?);
+                    if needed > *len {
+                        *len = needed;
                         changed = true;
                     }
                 }
@@ -1203,6 +1220,10 @@ impl Asm {
                 let base = sections[sec].bytes.len() as u64;
                 match p {
                     Piece::Label { .. } => {}
+                    Piece::Uleb { value, len } => {
+                        let v = value.value(&labels)?;
+                        crate::asm_uleb::encode(v, len, &mut sections[sec].bytes);
+                    }
                     Piece::Loc { file, line, col } => {
                         if sec != SEC_TEXT || line == 0 {
                             continue;

@@ -167,7 +167,7 @@ pub(super) fn emit_with(e: &mut Emitter, f: &Func, a: &Alloc) -> Result<(), Stri
     // Line of the `fn` declaration for the debugger (dwarf.rs).
     e.forget_loc();
     if let Some((file, line)) = crate::dwarf::fn_line(&f.name) {
-        e.loc_at(crate::fir::Loc { file, line, col: 0 });
+        e.loc_at(crate::fir::Loc { file, line, col: 0, inl: 0 });
     }
     e.line("push rbp");
     e.line("mov rbp, rsp");

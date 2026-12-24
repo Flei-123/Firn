@@ -157,7 +157,13 @@ pub const HANDLER_SIG: &str = "fn(msg: *u8, len: u64, a: i64, b: i64, code: u64)
 
 /// The words around the two values, `WORDS[k]` opening and `WORDS[k + 1]`
 /// between them; the entry points hand `k` to the shared formatter.
-pub(crate) const WORDS: &[&str] = &[" (a=", " b=", " (index=", " len="];
+const WORDS: [&str; 8] = [" (a=", " b=", " (index=", " len=", "  at ", " (", "  ... ", " frames omitted\n"];
+
+/// The fixed words at the start of the string pool. The last four belong to the
+/// stack printer (`lib/panicrt/`), which names them by these positions.
+pub(crate) fn words(stack: bool) -> &'static [&'static str] {
+    &WORDS[..if stack { 8 } else { 4 }]
+}
 
 /// `(entry label, position of its words in WORDS)`.
 pub(crate) fn entries() -> &'static [(&'static str, usize)] {
@@ -183,12 +189,25 @@ fn sys_instruction() -> String {
 ///
 /// Calling convention on entry: `rdi`=record, `rdx`=a, `rcx`=b. It never
 /// returns, so it uses every register it likes.
-pub fn trampoline_asm() -> String {
+pub fn trampoline_asm(stack: bool) -> String {
     match crate::panic_table::layout() {
         crate::panic_table::Layout::Whole => foreign_ending_asm(),
-        crate::panic_table::Layout::Parts => hosted_ending_asm(),
+        crate::panic_table::Layout::Parts => hosted_ending_asm(stack),
     }
 }
+
+/// The unwinder, shared with firnc1 (`lib/panicrt/README.md`).
+const STACK_PRINTER: &str = include_str!("../../lib/panicrt/stack_x86.s");
+
+/// The trampoline is entered by a `call` when a stack is printed: these keep
+/// the return address (the site) and the frame pointer across the formatter.
+const KEEP_SITE: &str = "    mov qword ptr [rsp+ROOM], r9\n    mov qword ptr [rsp+ROOM+8], r8\n";
+const WALK_SITE: &str = "    mov rax, qword ptr [rsp+ROOM]
+    mov rsi, qword ptr [rax]
+    lea rdi, [rax+8]
+    mov rdx, qword ptr [rsp+ROOM+8]
+    call .Lstk_walk
+";
 
 /// ROUND 89: the program brought its own ending: a `#[panic_handler]`, or in
 /// a kernel without one the external symbol `osum_panic` (an undefined
@@ -214,6 +233,13 @@ fn foreign_ending_asm() -> String {
     s
 }
 
+/// `ROOM` and `ROOM+n` become numbers: the assemblers take no sums.
+fn resolve_room(asm: &str, room: usize) -> String {
+    asm.replace("ROOM+16", &(room + 16).to_string())
+        .replace("ROOM+8", &(room + 8).to_string())
+        .replace("ROOM", &room.to_string())
+}
+
 fn exit_asm() -> String {
     format!("    mov rax, 231\n    mov rdi, 101\n{}    hlt\n", sys_instruction())
 }
@@ -224,18 +250,35 @@ fn exit_asm() -> String {
 ///
 /// `rbx` = write position, `r12` = record, `r13`/`r14` = the two values,
 /// `r15` = 1 when they are unsigned, `ebp` = string id of the opening words.
-fn hosted_ending_asm() -> String {
+fn hosted_ending_asm(stack: bool) -> String {
     let mut s = String::new();
     for (label, words) in entries() {
-        s.push_str(&format!("{}:\n    mov ebp, {}\n", label, words));
+        s.push_str(&format!("{}:\n", label));
+        if stack {
+            s.push_str("    mov r8, rbp\n");
+        }
+        s.push_str(&format!("    mov ebp, {}\n", words));
         if index_used() && *label == TRAMPOLINE {
             s.push_str("    jmp .Lpanic_print\n");
         }
     }
     let room = crate::panic_table::buffer_size();
-    s.push_str(&FORMATTER.replace("ROOM", &room.to_string()));
+    let formatter = if stack {
+        FORMATTER
+            .replacen("    sub rsp, ROOM\n", "    mov r9, rsp\n    sub rsp, ROOM+16\n", 1)
+            .replacen("    and rsp, -16\n", &format!("    and rsp, -16\n{}", KEEP_SITE), 1)
+    } else {
+        FORMATTER.to_string()
+    };
+    s.push_str(&resolve_room(&formatter, room));
     s.push_str(&sys_instruction());
+    if stack {
+        s.push_str(&resolve_room(WALK_SITE, room));
+    }
     s.push_str(&exit_asm());
+    if stack {
+        s.push_str(&STACK_PRINTER.replace("    syscall\n", &sys_instruction()));
+    }
     s.push_str(&APPENDERS.replace("STRINGS", crate::panic_table::STRINGS).replace("TEXTS", crate::panic_table::TEXTS));
     s
 }
