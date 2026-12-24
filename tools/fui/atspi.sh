@@ -20,7 +20,7 @@ DPID="$(cat "$D/pid" 2>/dev/null)"
 FUI_ATSPI_ADDR="unix:path=$D/bus" FUI_ATSPI_JSON="$D/tree.json" "$D/atspi" >"$D/app.log" 2>&1 &
 APID=$!
 i=0
-while ! grep -q "ATSPI READY" "$D/app.log" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+while ! grep -q "ATSPI READY" "$D/app.log" 2>/dev/null && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
 grep -q "ATSPI READY" "$D/app.log" || { echo "atspi: the program did not come up"; cat "$D/app.log"; exit 1; }
 head -n 1 "$D/app.log"
 python3 -I tools/fui/atspi_test.py "unix:path=$D/bus" "$D/tree.json"
@@ -32,15 +32,12 @@ tail -n 2 "$D/app.log"
 # on the same private bus (the first program has left it)
 command -v Xvfb >/dev/null 2>&1 || { echo "atspi: no Xvfb -- the live window phase is not testable"; exit 0; }
 FIRNLIB="$PWD/lib" "$FIRNC" --opt-level=dev -o "$D/atspilive" tools/fui/atspilive_main.fi || { echo "atspi: live build failed"; exit 1; }
-Xvfb -displayfd 3 -screen 0 1280x800x24 3>"$D/disp" >/dev/null 2>&1 &
-XPID=$!
-i=0
-while [ ! -s "$D/disp" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-[ -s "$D/disp" ] || { echo "atspi: Xvfb did not start -- live phase not testable"; exit 0; }
-DISPLAY=":$(cat "$D/disp")" FUI_ATSPI="unix:path=$D/bus" "$D/atspilive" >"$D/live.log" 2>&1 &
+. tools/fui/xvfb.sh
+start_xvfb "$D" 1280x800x24 || { echo "atspi: Xvfb did not start -- live phase not testable"; exit 0; }
+FUI_ATSPI="unix:path=$D/bus" "$D/atspilive" >"$D/live.log" 2>&1 &
 APID=$!
 i=0
-while ! grep -q "ATSPI LIVE" "$D/live.log" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+while ! grep -q "ATSPI LIVE" "$D/live.log" 2>/dev/null && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
 sleep 1
 echo "-- live window ($(head -n 1 "$D/live.log"))"
 python3 -I tools/fui/atspi_test.py "unix:path=$D/bus" "$D/tree.json" --live

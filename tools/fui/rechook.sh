@@ -6,15 +6,15 @@ set -u
 HERE=$(cd "$(dirname "$0")/../.." && pwd)
 FIRNC=${FIRNC:-firnc}
 command -v Xvfb >/dev/null && command -v xdotool >/dev/null || { echo "rechook SKIP (no Xvfb/xdotool)"; exit 0; }
-W=$(mktemp -d); XP=0
-trap '[ "$XP" != 0 ] && kill $XP 2>/dev/null; rm -rf "$W"' EXIT
+W=$(mktemp -d); XPID=""
+trap '[ -n "$XPID" ] && kill "$XPID" 2>/dev/null; rm -rf "$W"' EXIT
 FIRNLIB=$HERE/lib $FIRNC --opt-level=dev -o $W/prog $HERE/tools/fui/rechook_main.fi || { echo "rechook FAILED (build)"; exit 1; }
 export XDG_RUNTIME_DIR=$W/xdg; mkdir -m 700 $XDG_RUNTIME_DIR
-DN=$((60 + $$ % 30))
-Xvfb :$DN -screen 0 800x600x24 >/dev/null 2>&1 & XP=$!
-sleep 1; export DISPLAY=:$DN
-FUI_RECORD=$W/x.rec timeout 30 $W/prog >$W/prog.log 2>&1 & PP=$!
-sleep 3
+. "$HERE/tools/fui/xvfb.sh"
+start_xvfb "$W" 800x600x24 || { echo "rechook SKIP (Xvfb did not start)"; exit 0; }
+FUI_RECORD=$W/x.rec timeout 90 $W/prog >$W/prog.log 2>&1 & PP=$!
+timeout 60 xdotool search --sync --onlyvisible --name "Recorder hook" >/dev/null \
+    || { echo "RECHOOK FAILED (no window)"; head "$W/prog.log"; exit 1; }
 xdotool mousemove 100 80; sleep 0.2; xdotool mousemove 120 90; xdotool click 1
 xdotool type --delay 50 ab; sleep 0.3
 xdotool key Tab; xdotool key Return; sleep 1

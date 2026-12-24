@@ -23,17 +23,16 @@ BENCH=0
 [ "${1:-}" = "--bench" ] && BENCH=1
 command -v Xvfb >/dev/null 2>&1 && command -v xwd >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1 \
     && command -v python3 >/dev/null 2>&1 || { echo "   SKIP: no Xvfb / xwd / xdotool / python3"; exit 0; }
-D=$(mktemp -d "${TMPDIR:-/tmp}/fui-gpuhost-run.XXXXXX"); XP=""; PP=""
-trap '[ -n "$PP" ] && kill "$PP" 2>/dev/null; [ -n "$XP" ] && kill "$XP" 2>/dev/null; rm -rf "$D"' EXIT
+D=$(mktemp -d "${TMPDIR:-/tmp}/fui-gpuhost-run.XXXXXX"); XPID=""; PP=""
+trap '[ -n "$PP" ] && kill "$PP" 2>/dev/null; [ -n "$XPID" ] && kill "$XPID" 2>/dev/null; rm -rf "$D"' EXIT
 mkdir -p "$D/xdg"; chmod 700 "$D/xdg"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$D/xdg}"
 "$FIRNC" --opt-level=dev -o "$D/smoke" tools/fui/gpuvk_main.fi 2>"$D/err" || { echo "   FAIL: compile gpuvk_main.fi"; head -5 "$D/err"; exit 1; }
 "$D/smoke" >/dev/null 2>&1; rc=$?
 if [ "$rc" = 4 ]; then echo "   SKIP: no Vulkan device"; exit 0; fi
 "$FIRNC" --opt-level=dev -o "$D/gpuhost" tools/fui/gpuhost/main.fi 2>"$D/err" || { echo "   FAIL: compile gpuhost/main.fi"; head -5 "$D/err"; exit 1; }
-mkfifo "$D/disp"; Xvfb -displayfd 3 -screen 0 1920x1200x24 -dpi 96 -nolisten tcp 3>"$D/disp" >/dev/null 2>&1 & XP=$!
-read -r -t 20 n <"$D/disp" || { echo "   SKIP: Xvfb did not start"; exit 0; }
-export DISPLAY=":$n"
+. tools/fui/xvfb.sh
+start_xvfb "$D" 1920x1200x24 -dpi 96 || { echo "   SKIP: Xvfb did not start"; exit 0; }
 fail=0
 # run <tag> <frames> <w> <h> <resize 0|1> <hold x100ms> [VAR=value ...]  -> $D/<tag>/{out.txt,shot.xwd,shot2.xwd,canvas.rgba,canvas2.rgba}
 run() {

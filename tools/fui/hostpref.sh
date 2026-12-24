@@ -10,12 +10,9 @@ D=$(mktemp -d)
 XPID=""
 trap '[ -n "$XPID" ] && kill "$XPID" 2>/dev/null; rm -rf "$D"' EXIT
 FIRNLIB="$PWD/lib" "$FIRNC" --opt-level=dev -o "$D/hostpref" tools/fui/hostpref_main.fi || { echo "hostpref: build failed"; exit 1; }
-Xvfb -displayfd 3 -screen 0 800x600x24 3>"$D/disp" >/dev/null 2>&1 &
-XPID=$!
-i=0
-while [ ! -s "$D/disp" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-[ -s "$D/disp" ] || { echo "hostpref: Xvfb did not start -- not testable"; exit 77; }
-DISP=":$(cat "$D/disp")"
+. tools/fui/xvfb.sh
+start_xvfb "$D" 800x600x24 || { echo "hostpref: Xvfb did not start -- not testable"; exit 77; }
+DISP="$DISPLAY"
 BAD=0
 run() { # <label> <transparency|-> <contrast|-> <expected line>
     T="$2"; C="$3"

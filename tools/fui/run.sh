@@ -60,6 +60,15 @@ fi
 echo "== 0. ONE JUDGE FOR THE FRAME LIMIT, AND IT HAS TEETH =="
 sh tools/fui/check_frame_budget.sh
 
+echo "== 0. LIVE TESTS WAIT FOR THE WINDOW, NOT FOR A TIME =="
+sh tools/fui/check_live_waits.sh
+mkdir -p "$W/waitprobe/tools/fui"
+printf '"$W/app" &\nsleep 3\n' > "$W/waitprobe/tools/fui/fixed.sh"
+if sh tools/fui/check_live_waits.sh "$W/waitprobe" > /dev/null; then
+    echo "  live wait check accepts a fixed sleep -- it has no teeth"
+    exit 1
+fi
+
 echo "== 1. THE CORE BUILDS FREESTANDING (profile kernel) =="
 # This is Justin's architecture: the same source in the kernel and in
 # the application. What is checked: that it builds AND that no syscall

@@ -51,12 +51,21 @@ def check(ok, what):
     sys.stdout.flush()
 
 
+def until(fn, seconds=4.0):
+    """The first truthy result of fn, polled until the deadline (then its last result)."""
+    end = time.monotonic() + seconds
+    while True:
+        value = fn()
+        if value or time.monotonic() >= end:
+            return value
+        time.sleep(0.1)
+
+
 class Client:
-    def __init__(self, addr):
+    def __init__(self, addr, wait=0.0):
         self.bus = dbus.bus.BusConnection(addr)
-        names = [str(n) for n in self.bus.list_names()]
         me = self.bus.get_unique_name()
-        cand = [n for n in names if n.startswith(":") and n != me]
+        cand = until(lambda: [str(n) for n in self.bus.list_names() if str(n).startswith(":") and str(n) != me], wait)
         if not cand:
             raise SystemExit("no application on the bus")
         self.app = cand[0]

@@ -10,12 +10,9 @@ D=$(mktemp -d)
 XPID=""
 trap '[ -n "$XPID" ] && kill "$XPID" 2>/dev/null; [ -n "$SP" ] && kill "$SP" 2>/dev/null; rm -rf "$D"' EXIT
 FIRNLIB="$PWD/lib" "$FIRNC" --opt-level=dev -o "$D/hmlive" tools/fui/hostmetrics_live_main.fi || { echo "hostmetrics: build failed"; exit 1; }
-Xvfb -noreset -displayfd 3 -screen 0 800x600x24 3>"$D/disp" >/dev/null 2>&1 &
-XPID=$!
-i=0
-while [ ! -s "$D/disp" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-[ -s "$D/disp" ] || { echo "hostmetrics: Xvfb did not start -- not testable"; exit 77; }
-DISP=":$(cat "$D/disp")"
+. tools/fui/xvfb.sh
+start_xvfb "$D" 800x600x24 -noreset || { echo "hostmetrics: Xvfb did not start -- not testable"; exit 77; }
+DISP="$DISPLAY"
 BAD=0
 run() { # <label> <FUI_TEXT_SCALE|-> <FUI_INSETS|-> <expected line>
     OUT=$(env -u FUI_TEXT_SCALE -u FUI_INSETS ${2:+FUI_TEXT_SCALE=$2} ${3:+FUI_INSETS=$3} DISPLAY="$DISP" timeout 40 "$D/hmlive" 2>&1 | grep '^HOSTMETRICS')

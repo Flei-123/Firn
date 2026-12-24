@@ -6,15 +6,22 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dbus
-from atspi_test import ACC, COMP, ACT, FRAME, ROLE, STATE, Client, bits
+from atspi_test import ACC, COMP, ACT, FRAME, ROLE, STATE, Client, bits, until
+
+# A loaded server needs many times longer than an idle one until the first frame is out.
+APP_START_SECONDS = 60
 
 addr, jpath, title = sys.argv[1], sys.argv[2], sys.argv[3]
 display = os.environ.get("FOCUS_DISPLAY", "")
 with open(jpath) as f:
     tree = json.load(f)
-c = Client(addr)
+c = Client(addr, APP_START_SECONDS)
 root = "/org/a11y/atspi/accessible/root"
-frame = str(c.call(root, ACC, "GetChildren")[0][1])
+# The app joins the bus before its first frame; the root has no child until then.
+windows = until(lambda: c.call(root, ACC, "GetChildren"), APP_START_SECONDS)
+if not windows:
+    sys.exit("  WRONG %s shows no window over AT-SPI after %d s" % (title, APP_START_SECONDS))
+frame = str(windows[0][1])
 seen = 0
 good = 0
 bad = 0
@@ -89,14 +96,6 @@ def editor_checks():
     if after != "# From the reader\n\nBody":
         print("  WRONG editor text did not change: %r" % after[:30])
         errs += 1
-    def until(fn, secs=4.0):
-        end = time.time() + secs
-        while time.time() < end:
-            if fn():
-                return True
-            time.sleep(0.1)
-        return fn()
-
     if int(c.call(ed, TEXT, "GetCaretOffset")) != 0:
         print("  WRONG caret is not 0 after the text set")
         errs += 1
@@ -115,11 +114,11 @@ def editor_checks():
         print("  WRONG preview accepted a caret")
         errs += 1
     print("%s editor node: name, Text/EditableText, SetTextContents, caret, selection" % ("  ok   " if errs == 0 else "  WRONG"))
-    errs += focus_checks(ed, pv, until)
+    errs += focus_checks(ed, pv)
     return errs
 
 
-def focus_checks(ed, pv, until):
+def focus_checks(ed, pv):
     import subprocess
     TEXT = "org.a11y.atspi.Text"
     errs = 0
