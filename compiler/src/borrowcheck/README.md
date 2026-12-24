@@ -6,6 +6,8 @@ Rules B1, B2, B3 and B5 of `docs/SAFETY.md` (O3, G28); B4 lives in `../escape.rs
 Every name (`h.p`, `v[]`) has a set of owners it looks into (`state.rs`). A function is walked once and yields a summary
 (`summary.rs`): which parameter its result looks into and what it stores behind a pointer. A callee without a body
 reaches every reference and view argument (`calls.rs::all_arguments`).
+Not followed, because `unsafe` answers for them: raw pointers and addresses in integers that are stored through a
+pointer, returned as an integer or kept in an integer `static`, and what a `gc` object holds.
 
 - `flow.rs`: walks a function in execution order. `state.rs`: which local points into which place, and why it is dead.
 - `views.rs`: what the value of an expression points into. `path.rs`: names of places (`w.buf`, `v`).
