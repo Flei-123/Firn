@@ -94,7 +94,8 @@ included() {
         | sed 's|^\(.*\)/[^/]*:__include_[a-z]*("\([^"]*\)")$|\1/\2|' \
         | sort -u | while IFS= read -r g; do [ -f "$g" ] && realpath --relative-to=. "$g"; done
 }
-tar -cf - $(all_sources) $(find . -name 'firn.package' -not -path './.git/*' ! -xtype l | sed 's|^\./||') \
+# Linked module directories too (tests/neg/modules/linked/alias_dir).
+tar -cf - $(all_sources) $(find lib bin tests demos examples bench tools -type l -xtype d) $(find . -name 'firn.package' -not -path './.git/*' ! -xtype l | sed 's|^\./||') \
     $(ls tests/data/include_* 2>/dev/null) $(included) \
     | tar -xf - -C "$MIRROR"
 ( cd "$MIRROR" && "$FMT" -w $(find . -name '*.fi' -type f) 2>/dev/null )
