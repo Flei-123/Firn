@@ -1890,6 +1890,9 @@ fn ptr_binary(l: *mut Lower, op: u32, li: u32, re: u32, pt: u32) -> u32 {
     return move_by(l, base, size, iv, ift, op == 1)
 }
 
+// the `and` of fir.O_BIN (codegen.fi)
+const BIN_AND: u32 = 5
+
 fn binary(l: *mut Lower, e: u32) -> u32 {
     let b: *mut ast.Tree = tree(l)
     let op: u32 = ast.e_a(b, e)
@@ -1913,6 +1916,17 @@ fn binary(l: *mut Lower, e: u32) -> u32 {
                 return push(l, fir.O_UN, fir.T_BOOL, v, 0, 1, 0, 0, 0)
             }
             return v
+        }
+        // r364: tuples (and only they) compare as whole structs here
+        let error_value: bool = has_fe(l) && err.error_set_of_ty(fel(l), tf(l), lt0) != NONE
+        if types.ty_kind(tf(l), lt0) == types.K_STRUCT && !error_value {
+            let left: u32 = receiver_address(l, li)
+            let right: u32 = receiver_address(l, re)
+            let same: u32 = values_equal(l, left, right, lt0)
+            if op == 11 {
+                return push(l, fir.O_UN, fir.T_BOOL, same, 0, 1, 0, 0, 0)
+            }
+            return same
         }
     }
     if op >= 10 && op <= 15 {
@@ -2928,17 +2942,8 @@ fn array_member_value(l: *mut Lower, e: u32, am: u32) -> u32 {
 // `i < n`.
 fn array_search(l: *mut Lower, x: u32, base: u32, elem: u32, n: u64) -> u32 {
     let size: u64 = types.size_of(tf(l), elem) as u64
-    let text: bool = types.str_like(tf(l), elem)
-    var words: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&words)
-    var sv: u32 = 0
-    if text {
-        let tmp: u32 = alloca(l, size, 8)
-        write_after(l, tmp, x)
-        words_load(l, tmp, 16, 2, &words)
-    } else {
-        sv = value(l, x)
-    }
+    let needle: u32 = alloca(l, size, 8)
+    write_after(l, needle, x)
     let islot: u32 = alloca(l, 8, 8)
     store(l, fir.T_U64, islot, constant(l, fir.T_U64, 0))
     let head: u32 = new_block(l)
@@ -2952,13 +2957,7 @@ fn array_search(l: *mut Lower, x: u32, base: u32, elem: u32, n: u64) -> u32 {
 
     (*l).cur = body
     let ea: u32 = elem_address(l, base, load(l, fir.T_U64, islot), fir.T_U64, size)
-    var hit: u32 = 0
-    if text {
-        hit = str_equals(l, ea, &words)
-    } else {
-        let ft: u32 = fty(l, elem)
-        hit = push(l, fir.O_CMP, fir.T_BOOL, load(l, ft, ea), sv, 0, ft as u64, 0, 0)
-    }
+    let hit: u32 = values_equal(l, ea, needle, elem)
     term(l, fir.TERM_BRCOND, hit, end, step)
 
     (*l).cur = step
@@ -2976,16 +2975,32 @@ fn below_length(l: *mut Lower, islot: u32, n: u64) -> u32 {
     return push(l, fir.O_CMP, fir.T_BOOL, i, constant(l, fir.T_U64, n), 2, fir.T_U64 as u64, 0, 0)
 }
 
-// `__str_eq` of the `str` at `addr` and the two words of the needle.
-fn str_equals(l: *mut Lower, addr: u32, words: *mut Vec[u32]) -> u32 {
-    var args: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&args)
-    words_load(l, addr, 16, 2, &args)
-    for i in 0 as usize..vec_len[u32](words) {
-        vec_push[u32](&args, vec_at[u32](words, i))
+// Are the values of type `t` at `a` and `b` equal (value_eq.rs `lower`)? A
+// struct that reaches this is a tuple.
+fn values_equal(l: *mut Lower, a: u32, b: u32, t: u32) -> u32 {
+    if types.str_like(tf(l), t) {
+        var args: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&args)
+        words_load(l, a, 16, 2, &args)
+        words_load(l, b, 16, 2, &args)
+        let off: u32 = args_store(l, &args)
+        return push(l, fir.O_CALL, fir.T_BOOL, str_fn(l, 0), 0, 0, 0, off, vec_len[u32](&args) as u32)
     }
-    let off: u32 = args_store(l, &args)
-    return push(l, fir.O_CALL, fir.T_BOOL, str_fn(l, 0), 0, 0, 0, off, vec_len[u32](&args) as u32)
+    if types.ty_kind(tf(l), t) != types.K_STRUCT {
+        let ft: u32 = fty(l, t)
+        return push(l, fir.O_CMP, fir.T_BOOL, load(l, ft, a), load(l, ft, b), 0, ft as u64, 0, 0)
+    }
+    let si: usize = types.ty_a(tf(l), t) as usize
+    let first: u32 = types.st_foff(tf(l), si)
+    var all: u32 = constant(l, fir.T_BOOL, 1)
+    for k in 0 as u32..types.st_flen(tf(l), si) {
+        let off: u64 = types.sf_offset(tf(l), first + k)
+        let left: u32 = ptradd_const(l, a, off)
+        let right: u32 = ptradd_const(l, b, off)
+        let same: u32 = values_equal(l, left, right, types.sf_ty(tf(l), first + k))
+        all = push(l, fir.O_BIN, fir.T_BOOL, all, same, BIN_AND, 0, 0, 0)
+    }
+    return all
 }
 
 // ROUND 70 -- the runtime function of the `str` operators.
@@ -4555,6 +4570,17 @@ fn plan_arm(l: *mut Lower, pat: u32, sj_ei: u32,
         }
         return
     }
+    if a == pattern.MU_TUPLE {
+        // no key: a candidate everywhere, tested unless it always matches
+        vec_push[u32](pl_has, 0)
+        if pattern.pat_irrefutable(m, pat) {
+            vec_push[u32](pl_test, 0)
+        } else {
+            vec_push[u32](pl_test, 1)
+        }
+        vec_push[u32](pl_len, 0)
+        return
+    }
     // MU_VARIANT: the key is the variant number; a further test if a
     // subpattern is refutable.
     let vi: u32 = pattern.pat_variant_find(m, sj_ei, pattern.pat_mu_b(m, pat))
@@ -4611,10 +4637,42 @@ fn candidates(l: *mut Lower, pl_has: *mut Vec[u32], pl_test: *mut Vec[u32],
 
 // Test of ONE subpattern at the address `addr`. On success control
 // falls through, on failure it jumps to `fail`.
+// The refutable elements of a tuple pattern (match_tuple.rs `tests`).
+fn tuple_tests(l: *mut Lower, addr: u32, pat: u32, fail: u32) {
+    let m: *mut pattern.Pat = mul(l)
+    let first: u32 = types.st_foff(tf(l), pattern.pat_mu_ei(m, pat) as usize)
+    let soff: u32 = pattern.pat_mu_soff(m, pat)
+    var k: u32 = 0
+    while k < pattern.pat_mu_slen(m, pat) {
+        let sub: u32 = pattern.pat_mu_child(m, soff + k)
+        if !pattern.pat_irrefutable(m, sub) {
+            let sa: u32 = ptradd_const(l, addr, types.sf_offset(tf(l), first + k))
+            under_test(l, sa, sub, types.sf_ty(tf(l), first + k), fail)
+        }
+        k = k + 1
+    }
+}
+
+fn tuple_bind(l: *mut Lower, addr: u32, pat: u32) {
+    let m: *mut pattern.Pat = mul(l)
+    let first: u32 = types.st_foff(tf(l), pattern.pat_mu_ei(m, pat) as usize)
+    let soff: u32 = pattern.pat_mu_soff(m, pat)
+    var k: u32 = 0
+    while k < pattern.pat_mu_slen(m, pat) {
+        let sa: u32 = ptradd_const(l, addr, types.sf_offset(tf(l), first + k))
+        pattern_bind(l, sa, pattern.pat_mu_child(m, soff + k), types.sf_ty(tf(l), first + k), NONE)
+        k = k + 1
+    }
+}
+
 fn under_test(l: *mut Lower, addr: u32, pat: u32, ty: u32, fail: u32) {
     let m: *mut pattern.Pat = mul(l)
     let a: u32 = pattern.pat_mu_kind(m, pat)
     if a == pattern.MU_WILD || a == pattern.MU_BIND {
+        return
+    }
+    if a == pattern.MU_TUPLE {
+        tuple_tests(l, addr, pat, fail)
         return
     }
     if a == pattern.MU_INT {
@@ -4707,6 +4765,10 @@ fn pattern_tests(l: *mut Lower, base: u32, pat: u32, sj_ei: u32,
         or_tests(l, base, pat, sj_ei, sw_key, kft, fail)
         return
     }
+    if a == pattern.MU_TUPLE {
+        tuple_tests(l, base, pat, fail)
+        return
+    }
     if a == pattern.MU_RANGE {
         var last: i64 = pattern.pat_mu_hi(m, pat)
         if pattern.pat_mu_a(m, pat) == 0 {
@@ -4784,6 +4846,10 @@ fn pattern_bind(l: *mut Lower, addr: u32, pat: u32, ty: u32, sj_ei: u32) {
         create(l, pattern.pat_mu_a(m, pat), addr)
         return
     }
+    if a == pattern.MU_TUPLE {
+        tuple_bind(l, addr, pat)
+        return
+    }
     if a == pattern.MU_VARIANT {
         var ei: u32 = sj_ei
         if ei == NONE {
@@ -4842,6 +4908,10 @@ fn match_lower(l: *mut Lower, mi: u32, target: u32) {
     if sj_ei != NONE {
         base = address(l, subj)
         sw_key = load(l, fir.T_U32, base)
+    } else if types.ty_kind(tf(l), sty) == types.K_STRUCT {
+        // a tuple: no key at all, every arm is decided by its tests
+        base = receiver_address(l, subj)
+        sw_key = constant(l, kft, 0)
     } else {
         kft = e_fty(l, subj)
         let v: u32 = value(l, subj)

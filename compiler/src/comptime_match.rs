@@ -63,6 +63,9 @@ impl<'a> Execution<'a> {
             Pattern::Variant { span, .. } => {
                 return Err((*span, "comptime: 'match' over an enum is not possible at compile time".to_string()))
             }
+            Pattern::Tuple(_, span) => {
+                return Err((*span, "comptime: 'match' over a tuple is not possible at compile time".to_string()))
+            }
         })
     }
 

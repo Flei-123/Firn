@@ -8,7 +8,6 @@
 //!
 //! Twin: lib/firnc1/membership.fi.
 
-use crate::abi::Word;
 use crate::ast::{Expr, ExprKind};
 use crate::diag::Span;
 use crate::fir::{CmpOp, FTy, Op, Term, Val};
@@ -71,11 +70,9 @@ pub(crate) fn check_array(ck: &mut Checker, name: &str, recv: &Type, args: &[Exp
     if result == Type::Bool {
         let (elem, _) = array_of(recv)?;
         ck.check_argument(IN, 1, &args[1], &elem);
-        if crate::strtype::is_str_like(&elem) {
-            crate::strtype::need(ck, crate::strtype::FN_EQ, IN, at);
-        } else if crate::lower::scalar_fty_pub(&elem).is_none() && !elem.is_error() {
+        if !crate::value_eq::comparable(ck, &elem, IN, at) {
             let shown = ck.tcx.name_of(&elem);
-            ck.dg.error(at, format!("'in' on an array compares with '==', which works for numbers, bool and str; found '{}'", shown));
+            ck.dg.error(at, format!("'in' on an array compares with '==', which works for numbers, bool, str and tuples; found '{}'", shown));
         }
     }
     Some(result)
@@ -106,47 +103,12 @@ struct Seq {
     n: u64,
 }
 
-/// The searched value, evaluated once in front of the loop.
-enum Needle {
-    Scalar(FTy, Val),
-    Str(Vec<Val>),
-}
-
-fn str_words(lo: &mut Lower, addr: Val, size: u64) -> Option<Vec<Val>> {
-    lo.load_words(addr, size, &[Word::Int, Word::Int])
-}
-
-fn needle(lo: &mut Lower, x: &Expr, elem: &Type) -> Option<Needle> {
-    match crate::lower::scalar_fty_pub(elem) {
-        Some(ft) => Some(Needle::Scalar(ft, lo.lower_expr(x)?)),
-        None => {
-            let (size, align) = lo.size_align(elem);
-            let tmp = lo.alloca(size, align);
-            lo.write_into(tmp, x)?;
-            Some(Needle::Str(str_words(lo, tmp, size)?))
-        }
-    }
-}
-
-fn equals(lo: &mut Lower, addr: Val, size: u64, want: &Needle) -> Option<Val> {
-    Some(match want {
-        Needle::Scalar(ft, v) => {
-            let a = lo.load(*ft, addr);
-            lo.push(FTy::Bool, Op::Cmp { op: CmpOp::Eq, ty: *ft, a, b: *v })
-        }
-        Needle::Str(words) => {
-            let mut args = str_words(lo, addr, size)?;
-            args.extend_from_slice(words);
-            lo.push(FTy::Bool, Op::Call { name: crate::strtype::FN_EQ.to_string(), args })
-        }
-    })
-}
-
 /// `i = 0; while i < n { if base[i] == x { break } i += 1 }`, the answer is
-/// `i < n`.
+/// `i < n`. `x` is evaluated once in front of the loop.
 fn search(lo: &mut Lower, x: &Expr, seq: &Seq) -> Option<Val> {
-    let want = needle(lo, x, &seq.elem)?;
-    let (size, _) = lo.size_align(&seq.elem);
+    let (size, align) = lo.size_align(&seq.elem);
+    let want = lo.alloca(size, align);
+    lo.write_into(want, x)?;
     let islot = lo.alloca(8, 8);
     let zero = lo.constant(FTy::U64, 0);
     lo.store(FTy::U64, islot, zero);
@@ -163,7 +125,7 @@ fn search(lo: &mut Lower, x: &Expr, seq: &Seq) -> Option<Val> {
     lo.cur = body;
     let i = lo.load(FTy::U64, islot);
     let addr = lo.elem_addr(seq.base, size, i, FTy::U64);
-    let hit = equals(lo, addr, size, &want)?;
+    let hit = crate::value_eq::lower(lo, addr, want, &seq.elem, x.span)?;
     lo.set_term(Term::BrCond { cond: hit, then_bb: end, else_bb: step });
 
     lo.cur = step;

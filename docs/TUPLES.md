@@ -107,11 +107,13 @@ no frame grows (`tools/result_location`). `tests/2413_tuple_swap_alias.fi`.
 
 ## Limits (stated, not hidden)
 
-* **No tuple patterns outside `let`/`var`**: not in `match` arms, not as
-  `(a, b) = f()` on an existing pair of variables (a statement may begin with
-  `(`, so it could not be told from an expression), not in a `for` or a
-  parameter. Write `let (a, b) = f()` or `t = f()` and read `t.0`.
-* **No comparison** of tuples with `==` (structs have none either).
+* **Patterns** stand in `let`/`var`, loop headers, assignments
+  (`(a, b) = f()`, the right side is read first), parameters of functions and
+  lambdas (`fn f((a, b): (i32, i32))`) and `match` arms (r364). A `match` over
+  a tuple must cover every combination; there are no guards.
+* **Comparison**: `==` and `!=` work element by element on numbers, `bool`,
+  pointers, `str` and tuples of those (`compiler/src/value_eq.rs`). There is
+  no `<`, and structs still have no `==`.
 * **Not in `comptime` blocks**: the compile-time interpreter takes literals, names, operators,
   conversions and calls only (a struct literal is refused the same way).
 * **`Self` in a tuple of an interface method** is resolved like a pointer or

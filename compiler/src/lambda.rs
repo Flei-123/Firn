@@ -86,14 +86,26 @@ pub(crate) fn hook_primary(p: &mut Parser) -> Option<Expr> {
         p.bump();
     }
     let mut params: Vec<Param> = Vec::new();
+    let mut patterns: Vec<crate::tuple_sugar::ParamPattern> = Vec::new();
     if matches!(p.kind(), TokKind::OrOr) {
         p.bump(); // `||`: no parameters
     } else {
         p.bump(); // `|`
         while !matches!(p.kind(), TokKind::Pipe) {
-            let (name, nsp) = match p.ident("as a lambda parameter") {
-                Some(x) => x,
-                None => return Some(p.broken_expr(start)),
+            let (name, nsp) = if p.at(&TokKind::LParen) {
+                match crate::tuple_sugar::param(p) {
+                    Some((sp, pattern)) => {
+                        let name = pattern.0.clone();
+                        patterns.push(pattern);
+                        (name, sp)
+                    }
+                    None => return Some(p.broken_expr(start)),
+                }
+            } else {
+                match p.ident("as a lambda parameter") {
+                    Some(x) => x,
+                    None => return Some(p.broken_expr(start)),
+                }
             };
             let ty = if p.eat(&TokKind::Colon) {
                 match p.parse_type() {
@@ -143,6 +155,8 @@ pub(crate) fn hook_primary(p: &mut Parser) -> Option<Expr> {
         let r = ret.or(Some(TypeExpr::Named(RET_EXPR.to_string(), start)));
         (b, r)
     };
+    let mut body = body;
+    crate::tuple_sugar::bind_params(p, patterns, &mut body);
     let span = Parser::join(start, body.span);
     let d = LambdaDecl { id: crate::fnval::next_lambda_id(), heap, params, ret, body, span };
     Some(p.mk(span, ExprKind::Lambda(Box::new(d))))

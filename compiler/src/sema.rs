@@ -2876,6 +2876,10 @@ constants declared before it, and '+ - * /'"
             if let Some(t) = crate::strtype::hook_binary(self, op, &lt, &rt, e.span) {
                 return t;
             }
+            // HOOK tuples: `==`/`!=` element by element (value_eq.rs)
+            if eq_only && crate::value_eq::tuple_fields(&self.tcx, &lt).is_some() && crate::value_eq::comparable(self, &lt, op.text(), e.span) {
+                return Type::Bool;
+            }
             let ok = lt.is_concrete_int()
                 || lt.is_float()
                 || (eq_only && (lt == Type::Bool || lt.is_ptr() || lt.is_fn()));

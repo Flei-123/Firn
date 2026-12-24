@@ -384,6 +384,8 @@ struct Parser {
     // compiler/src/parser.rs counts the same way).
     after: Vec[u32],
     tup_seq: u32,
+    // r364: the `let`s that take pattern parameters apart, waiting for the body
+    param_binds: Vec[u32],
     al_name: Vec[u32],
     al_head: Vec[u32],
     al_pos: Vec[u32],
@@ -421,7 +423,7 @@ fn par_new(lx: u64) -> Parser {
         hoist: vec_new[u32](), interp: 0,
         file: 0, esc_pending: 0, arch_pending: 0, infer_len_ok: false, len_files: 0,
         estart: 0, eallow_p: 0, eallow_n: 0, enotes: 0,
-        after: vec_new[u32](), tup_seq: 0, asyncs: vec_new[u32](),
+        after: vec_new[u32](), tup_seq: 0, param_binds: vec_new[u32](), asyncs: vec_new[u32](),
         libs_pending: vec_new[u32](), aliases: vec_new[u32](),
         al_name: vec_new[u32](), al_head: vec_new[u32](), al_pos: vec_new[u32](),
         al_end: vec_new[u32](), al_state: vec_new[u32](), al_node: vec_new[u32](),
@@ -5269,6 +5271,7 @@ fn block_core(p: *mut Parser, ctx: u64, ctx_n: usize, single: bool) -> u32 {
     // The statement numbers are collected first and moved into `slist` only
     // at the end -- nested blocks would otherwise cut in between.
     var own: Vec[u32] = vec_new[u32]()
+    take_param_binds(p, &own)
     if (*p).pre_stmt != ast.NOTHING {
         vec_push[u32](&own, (*p).pre_stmt)
         (*p).pre_stmt = ast.NOTHING
@@ -5468,6 +5471,84 @@ fn tuple_pattern(p: *mut Parser, enc: *mut Vec[u32]) -> bool {
     }
     vec_set[u32](enc, hdr + 1, count)
     return true
+}
+
+// r364 (tuple_sugar.rs `param`): a `(a, b)` parameter is a hidden `__arg#<k>`
+// that the body takes apart first.
+fn arg_pattern(p: *mut Parser, enc: *mut Vec[u32]) -> u32 {
+    if !tuple_pattern(p, enc) {
+        return ast.NOTHING
+    }
+    rt.buf_clear(&(*p).scratch)
+    var pf: [u8; 6] = "__arg#"
+    rt.buf_push_bytes(&(*p).scratch, (&pf[0]) as u64, 6)
+    rt.buf_push_dec_u64(&(*p).scratch, (*p).tup_seq as u64)
+    (*p).tup_seq = (*p).tup_seq + 1
+    return intern.intern_number(lexer.lex_names(lx(p)), rt.buf_ptr(&(*p).scratch),
+        rt.buf_len(&(*p).scratch)) as u32
+}
+
+fn bind_arg_pattern(p: *mut Parser, enc: *mut Vec[u32], name: u32) {
+    if vec_len[u32](enc) == 0 {
+        return
+    }
+    var cur: usize = 0
+    let value: u32 = ast.expr_new(par_tree(p), ast.E_ID, name, 0, 0, 0)
+    bind_pat(p, enc, &cur, value, &(*p).param_binds)
+}
+
+fn take_param_binds(p: *mut Parser, out: *mut Vec[u32]) {
+    var i: usize = 0
+    while i < vec_len[u32](&(*p).param_binds) {
+        vec_push[u32](out, vec_at[u32](&(*p).param_binds, i))
+        i = i + 1
+    }
+    vec_clear[u32](&(*p).param_binds)
+}
+
+// `(a, (b, c)) = e` (tuple_sugar.rs `assign`): `e` goes into a hidden
+// `__tup#<k>#<n>` first, so that `(a, b) = (b, a)` swaps.
+fn tuple_assign(p: *mut Parser, places: u32, value: u32) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    let tmp: u32 = tuple_temp_name(p, ast.e_c(b, places) as usize)
+    assign_places(p, places, tmp)
+    return ast.stmt_new(b, ast.S_LET, tmp, ast.NOTHING, value, 0)
+}
+
+// The assignments from the parts of `tmp`, appended behind the statement.
+fn assign_places(p: *mut Parser, places: u32, tmp: u32) {
+    let b: *mut ast.Tree = par_tree(p)
+    let off: u32 = ast.e_b(b, places)
+    let count: u32 = ast.e_c(b, places)
+    var us: [u8; 1] = "_"
+    var i: u32 = 0
+    while i < count {
+        let place: u32 = ast.child_at(b, off + i * 2 + 1)
+        let base: u32 = ast.expr_new(b, ast.E_ID, tmp, 0, 0, 0)
+        let field: u32 = ast.expr_new(b, ast.E_FIELD, base, index_name(p, i as u64), 0, 0)
+        i = i + 1
+        if ast.e_kind(b, place) == ast.E_ID
+        && intern.intern_equal(lexer.lex_names(lx(p)), ast.e_a(b, place), (&us[0]) as u64, 1) {
+            continue
+        }
+        if is_tuple_literal(p, place) {
+            let inner: u32 = tuple_temp_name(p, ast.e_c(b, place) as usize)
+            vec_push[u32](&(*p).after, ast.stmt_new(b, ast.S_LET, inner, ast.NOTHING, field, 0))
+            assign_places(p, place, inner)
+            continue
+        }
+        if rp_readonly_write(p, place) {
+            complain(p)
+        }
+        vec_push[u32](&(*p).after, ast.stmt_new(b, ast.S_ZUW, place, field, 0, 0))
+    }
+}
+
+fn is_tuple_literal(p: *mut Parser, e: u32) -> bool {
+    let b: *mut ast.Tree = par_tree(p)
+    var nm: [u8; 7] = "(tuple)"
+    return ast.e_kind(b, e) == ast.E_SLIT
+    && intern.intern_equal(lexer.lex_names(lx(p)), ast.e_a(b, e), (&nm[0]) as u64, 7)
 }
 
 // The statements that take the tuple `tmp` apart: one `let` per name, one
@@ -7032,6 +7113,9 @@ fn stmt_inner(p: *mut Parser) -> u32 {
         next_bump(p)
         let v: u32 = expr(p)
         end_stmt(p)
+        if is_tuple_literal(p, e) {
+            return tuple_assign(p, e, v)
+        }
         // r738 (parser.rs): `x[a:b] = w` is the method call `x.slice_assign(a, b, w)`;
         // an extended slice `x[a:b:c] = w` is refused
         if ast.e_kind(par_tree(p), e) == ast.E_CALL && ast.e_c(par_tree(p), e) == 3 {
@@ -7188,13 +7272,22 @@ fn lambda_sugar(p: *mut Parser, heap: bool) -> u32 {
     } else {
         next_bump(p)
         while !actual(p, A_PIPE) && !at_end(p) {
-            if !actual(p, A_IDENT) {
+            let pat: u64 = at_pos(p, 0)
+            var enc: Vec[u32] = vec_new[u32]()
+            defer vec_free[u32](&enc)
+            var name: u32 = ast.NOTHING
+            if actual(p, A_LPAREN) {
+                name = arg_pattern(p, &enc)
+                if name == ast.NOTHING {
+                    break
+                }
+            } else if actual(p, A_IDENT) {
+                name = tok_nr(p, 0)
+                next_bump(p)
+            } else {
                 complain(p)
                 break
             }
-            let name: u32 = tok_nr(p, 0)
-            let pat: u64 = at_pos(p, 0)
-            next_bump(p)
             var t: u32 = ast.NOTHING
             if actual(p, A_COLON) {
                 next_bump(p)
@@ -7208,6 +7301,7 @@ fn lambda_sugar(p: *mut Parser, heap: bool) -> u32 {
             let pidx: u32 = ast.param_add(b, name, t)
             ast.param_pos_set(b, pidx, pat)
             loc_add(p, name)
+            bind_arg_pattern(p, &enc, name)
             if !eat(p, A_COMMA) {
                 break
             }
@@ -7256,10 +7350,12 @@ fn lambda_sugar(p: *mut Parser, heap: bool) -> u32 {
         let epos: u64 = at_pos(p, 0)
         // Segments hoisted before the lambda belong to the enclosing statement.
         let h0: usize = vec_len[u32](&(*p).hoist)
+        // taken now: a block inside the expression must not get them
+        var own: Vec[u32] = vec_new[u32]()
+        take_param_binds(p, &own)
         (*p).no_q = (*p).no_q + 1
         let ex: u32 = expr(p)
         (*p).no_q = (*p).no_q - 1
-        var own: Vec[u32] = vec_new[u32]()
         coll_take_hoist(p, h0, &own)
         var sk: u32 = ast.S_RET
         if ret == ast.NOTHING {
@@ -7307,6 +7403,8 @@ fn lambda_sugar(p: *mut Parser, heap: bool) -> u32 {
 }
 
 fn param_list(p: *mut Parser) -> u32 {
+    // bindings of a signature without a body must not reach the next block
+    vec_clear[u32](&(*p).param_binds)
     let off: u32 = vec_len[u32](&(*par_tree(p)).pa_name) as u32
     var seen_default: bool = false
     while true {
@@ -7314,15 +7412,24 @@ fn param_list(p: *mut Parser) -> u32 {
             break
         }
         let before: usize = (*p).pos
-        if !actual(p, A_IDENT) {
-            complain(p)
-            break
-        }
-        let name: u32 = tok_nr(p, 0)
         // ROUND 79 (escape.fi): where the parameter stands. Its slot lies in
         // the frame like any local, so `&p` can escape too.
         let pat: u64 = at_pos(p, 0)
-        next_bump(p)
+        var enc: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&enc)
+        var name: u32 = ast.NOTHING
+        if actual(p, A_LPAREN) {
+            name = arg_pattern(p, &enc)
+            if name == ast.NOTHING {
+                break
+            }
+        } else if actual(p, A_IDENT) {
+            name = tok_nr(p, 0)
+            next_bump(p)
+        } else {
+            complain(p)
+            break
+        }
         var cx28: [u8; 24] = "after the parameter name"
         if !expect_in(p, A_COLON, (&cx28[0]) as u64, 24) {
             break
@@ -7379,6 +7486,7 @@ fn param_list(p: *mut Parser) -> u32 {
                 (&pr2[0]) as u64, 31, NONE, 0, 0)
         }
         loc_add(p, name)
+        bind_arg_pattern(p, &enc, name)
         if !eat(p, A_COMMA) {
             break
         }
@@ -8156,12 +8264,47 @@ fn pattern(p: *mut Parser, depth: u32) -> u32 {
     return node
 }
 
+// `(p, q, ..)` in a `match` arm (match_tuple.rs `parse`).
+fn tuple_arm_pattern(p: *mut Parser, depth: u32) -> u32 {
+    next_bump(p)
+    var subs: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&subs)
+    while !actual(p, A_RPAREN) && !at_end(p) {
+        let sub: u32 = pattern(p, depth + 1)
+        if sub == ast.NOTHING {
+            return ast.NOTHING
+        }
+        vec_push[u32](&subs, sub)
+        if !eat(p, A_COMMA) {
+            break
+        }
+    }
+    if !expect(p, A_RPAREN) {
+        return ast.NOTHING
+    }
+    if vec_len[u32](&subs) < 2 {
+        complain(p)
+        return ast.NOTHING
+    }
+    let off: u32 = pattern.pat_children_start(mn(p))
+    var k: usize = 0
+    while k < vec_len[u32](&subs) {
+        pattern.pat_child_add(mn(p), vec_at[u32](&subs, k))
+        k = k + 1
+    }
+    return pattern.pat_mu_add(mn(p), pattern.MU_TUPLE, 0, 0, 0, 0, off,
+        vec_len[u32](&subs) as u32)
+}
+
 fn pattern_node(p: *mut Parser, depth: u32) -> u32 {
     if depth > 32 {
         complain(p)
         return ast.NOTHING
     }
     let a: u32 = near(p, 0)
+    if a == A_LPAREN {
+        return tuple_arm_pattern(p, depth)
+    }
     if a == A_KWTRUE {
         next_bump(p)
         return pattern.pat_mu_add(mn(p), pattern.MU_BOOL, 1, 0, 0, 0, 0, 0)

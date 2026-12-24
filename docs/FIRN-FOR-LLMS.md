@@ -75,7 +75,7 @@ fn main() {
 | `str` | immutable text view (pointer + byte length), never null |
 | `char` | alias of `u32`, a Unicode scalar; literal `'a'` |
 | `[T; N]` | fixed array: `let a: [i32; 3] = [1, 2, 3]`, `let z: [i32; 4] = [0; 4]`; `N` may be a constant expression (`const` names, `module.NAME`, operators) |
-| `(A, B)` | tuple: `let t = (1, "a")`, read `t.0`, `t.1`, unpack `let (a, b) = t` |
+| `(A, B)` | tuple: `let t = (1, "a")`, read `t.0`, `t.1`, unpack `let (a, b) = t`; also `(a, b) = (b, a)`, `fn f((a, b): (i32, i32))`, `match t { (0, y) => .., (x, _) => .. }`, `==` / `!=` |
 | `Vec[T]`, `Map[K, V]`, `Set[K]` | collections (section 11) |
 | `Option[T]` | maybe-value (section 9) |
 | `E!T` | value or error of set `E` (section 9) |
@@ -1448,7 +1448,7 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 | `d = {"a": 1}`, `Map[str, i32]` | map keys are scalars | `Dict[i32]` from `std.dict`, or integer keys |
 | `lambda x: x + 1` / `\|x\| x + 1` without context | an untyped parameter needs a known `fn` type | type it: `let f = \|x: i32\| x + 1` or `let f: fn(i32) -> i32 = \|x\| x + 1` |
 | `x = y = 0`, `i++` inside an expression | statements only | separate lines |
-| `a, b = b, a` | no multi-assign | `let t = a; a = b; b = t` or tuples `let (x, y) = (b, a)` |
+| `a, b = b, a` | needs parentheses | `(a, b) = (b, a)` |
 | `print(1, 2)`, `print(a + b)` with numbers | `print` takes one `str` | `print(f"{a} {b}")` |
 | `import os` / `use std::..` | Firn imports | `import std.fs` (or use `fs.` directly) |
 | `sorted(v)`, `v.sort_by(..)` | `sort` only for scalars | `vec_sort_by[T](&v, \|a, b\| a.k < b.k)` |

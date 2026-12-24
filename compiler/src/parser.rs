@@ -58,6 +58,8 @@ pub(crate) struct Parser<'a> {
     /// (`__tup#<k>#<n>`); `lib/firnc1/parser.fi` counts the same way, so the
     /// two syntax trees carry the same names.
     pub(crate) tup_seq: u32,
+    /// parameters written as patterns, bound at the start of the body
+    pub(crate) param_pats: Vec<crate::tuple_sugar::ParamPattern>,
     /// r725 -- `e?` on an Option: hidden `let __q#L_C = e` + early `return opt_none[U]()`
     /// statements, hoisted in front of the statement that contains the `?`.
     pub(crate) qpend: Vec<(String, Expr, Option<Expr>)>,
@@ -851,6 +853,7 @@ impl<'a> Parser<'a> {
     /// allowed: plain functions, generic templates, methods and closures.
     pub(crate) fn params_ref(&mut self) -> (Vec<Param>, Vec<crate::refparam::RefParam>) {
         self.ref_params.clear();
+        self.param_pats.clear();
         self.allow_ref_params = true;
         let params = self.params();
         self.allow_ref_params = false;
@@ -866,6 +869,8 @@ impl<'a> Parser<'a> {
     ) {
         crate::refparam::desugar(refs, body, &mut self.next_id, self.dg);
         crate::refparam::check_exclusive(body, self.dg);
+        let patterns = std::mem::take(&mut self.param_pats);
+        crate::tuple_sugar::bind_params(self, patterns, body);
     }
 
     /// **ROUND REF** -- does the token after the current one begin a type
@@ -1692,7 +1697,13 @@ impl<'a> Parser<'a> {
                             return Stmt::Expr(call);
                         }
                     }
-                    Stmt::Assign { target: e, value: v, span: sp }
+                    match &e.kind {
+                        // HOOK tuples: `(a, b) = f()` (tuple_sugar.rs)
+                        ExprKind::StructLit(name, places, _) if name == crate::ast::TUPLE_LIT => {
+                            crate::tuple_sugar::assign(self, places, v, sp)
+                        }
+                        _ => Stmt::Assign { target: e, value: v, span: sp },
+                    }
                 } else if crate::coalesce::at_fill(self) {
                     crate::coalesce::fill_stmt(self, e)
                 } else {
@@ -1710,7 +1721,7 @@ impl<'a> Parser<'a> {
 
     /// **ROUND TUPLES** -- the pattern of `let (a, b) = ..`: names, `_` and
     /// nested tuples. Anything else is refused at the spot.
-    fn tuple_pattern(&mut self) -> Option<TuplePat> {
+    pub(crate) fn tuple_pattern(&mut self) -> Option<TuplePat> {
         match self.kind().clone() {
             TokKind::LParen => {
                 let start = self.bump();
@@ -2406,9 +2417,21 @@ compute it",
                 break;
             }
             let before = self.pos;
-            let (name, sp) = match self.ident("for a parameter") {
-                Some(x) => x,
-                None => break,
+            let (name, sp) = if self.at(&TokKind::LParen) {
+                // HOOK tuples: `(a, b): (A, B)` (tuple_sugar.rs)
+                match crate::tuple_sugar::param(self) {
+                    Some((sp, pattern)) => {
+                        let name = pattern.0.clone();
+                        self.param_pats.push(pattern);
+                        (name, sp)
+                    }
+                    None => break,
+                }
+            } else {
+                match self.ident("for a parameter") {
+                    Some(x) => x,
+                    None => break,
+                }
             };
             if !self.expect(TokKind::Colon, "after the parameter name") {
                 break;
@@ -3385,6 +3408,7 @@ fn in_expr(
         hoist: Vec::new(),
         after: Vec::new(),
         tup_seq: 0,
+            param_pats: Vec::new(),
         qpend: Vec::new(),
         comp_leaf: None,
         comp_for_pair: false,
@@ -3476,6 +3500,7 @@ impl<'a> Parser<'a> {
             hoist: Vec::new(),
             after: Vec::new(),
             tup_seq: 0,
+            param_pats: Vec::new(),
             qpend: Vec::new(),
             comp_leaf: None,
             comp_for_pair: false,

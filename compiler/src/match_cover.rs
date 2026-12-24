@@ -40,6 +40,12 @@ fn specialize(rows: &Rows, vname: &str, arity: usize) -> Rows {
                 r.extend_from_slice(&row[1..]);
                 out.push(r);
             }
+            Pattern::Tuple(subs, _) if vname == crate::match_tuple::VARIANT => {
+                let mut r: Vec<Pattern> = subs.iter().take(arity).cloned().collect();
+                r.resize(arity, Pattern::Wild(Span::none()));
+                r.extend_from_slice(&row[1..]);
+                out.push(r);
+            }
             p if p.is_irrefutable() => out.push(wild_row(arity, &row[1..])),
             _ => {}
         }
@@ -92,6 +98,7 @@ pub(crate) fn names_unknown_variant(def: &EnumDef, pattern: &Pattern) -> bool {
     match pattern {
         Pattern::Variant { vname, .. } => def.variant(vname).is_none(),
         Pattern::Or(alts, _) => alts.iter().any(|alt| names_unknown_variant(def, alt)),
+        Pattern::Tuple(subs, _) => subs.iter().any(|sub| names_unknown_variant(def, sub)),
         _ => false,
     }
 }

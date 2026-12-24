@@ -100,6 +100,8 @@ pub(crate) enum Pattern {
     /// alternatives still becomes one jump table: every alternative adds its
     /// keys to the same arm (lower_match.rs, `plan_arm`).
     Or(Vec<Pattern>, Span),
+    /// `(p, q, ..)` -- the elements of a tuple (match_tuple.rs).
+    Tuple(Vec<Pattern>, Span),
 }
 
 impl Pattern {
@@ -112,7 +114,7 @@ impl Pattern {
             | Pattern::Bool(_, s) => *s,
             Pattern::Range { span, .. } => *span,
             Pattern::Variant { span, .. } => *span,
-            Pattern::Or(_, span) => *span,
+            Pattern::Or(_, span) | Pattern::Tuple(_, span) => *span,
         }
     }
     /// Does the pattern ALWAYS match (that is, does it only bind)?
@@ -120,6 +122,7 @@ impl Pattern {
         match self {
             Pattern::Wild(_) | Pattern::Bind(..) => true,
             Pattern::Or(alts, _) => alts.iter().any(|a| a.is_irrefutable()),
+            Pattern::Tuple(subs, _) => subs.iter().all(|a| a.is_irrefutable()),
             _ => false,
         }
     }
@@ -135,7 +138,7 @@ impl Pattern {
     pub(crate) fn binds(&self) -> Option<Span> {
         match self {
             Pattern::Bind(_, s) => Some(*s),
-            Pattern::Variant { subs, .. } => subs.iter().find_map(|p| p.binds()),
+            Pattern::Variant { subs, .. } | Pattern::Tuple(subs, _) => subs.iter().find_map(|p| p.binds()),
             Pattern::Or(alts, _) => alts.iter().find_map(|p| p.binds()),
             _ => None,
         }
@@ -170,6 +173,8 @@ pub(crate) enum Subject {
     Enum(EnumDef),
     Bool,
     Int(Type),
+    /// The enum view of a tuple (match_tuple.rs).
+    Tuple(EnumDef),
     /// Faulty expression — it has already been reported.
     Bad,
 }
@@ -536,7 +541,7 @@ impl<'a> Parser<'a> {
         self.mk(span, ExprKind::Call(name, Vec::new(), span))
     }
 
-    fn types_pattern(&mut self, depth: u32) -> Option<Pattern> {
+    pub(crate) fn types_pattern(&mut self, depth: u32) -> Option<Pattern> {
         if depth > 32 {
             self.error_here("pattern is nested too deeply (more than 32 levels)");
             self.recovering = false;
@@ -544,6 +549,7 @@ impl<'a> Parser<'a> {
         }
         let sp = self.span();
         match self.kind().clone() {
+            TokKind::LParen => crate::match_tuple::parse(self, depth),
             TokKind::KwTrue => {
                 self.bump();
                 Some(Pattern::Bool(true, sp))
@@ -1115,7 +1121,7 @@ fn check_match(ck: &mut Checker, idx: usize, espan: Span, hint: Option<Type>) ->
     }
 
     // 3. exhaustiveness — ERROR, not a warning (SPEC §6.3)
-    if let Err(d) = check_exhaustive(&subject, &mi.arms, mi.span) {
+    if let Err(d) = check_exhaustive(&ck.tcx, &subject, &mi.arms, mi.span) {
         match d.note {
             Some(note) => ck.dg.error_note(d.span, d.msg, note),
             None => ck.dg.error(d.span, d.msg),
@@ -1130,7 +1136,7 @@ fn check_match(ck: &mut Checker, idx: usize, espan: Span, hint: Option<Type>) ->
 
 fn subject_type(s: &Subject, fallback: &Type) -> Type {
     match s {
-        Subject::Enum(d) => Type::Struct(d.struct_idx),
+        Subject::Enum(d) | Subject::Tuple(d) => Type::Struct(d.struct_idx),
         Subject::Bool => Type::Bool,
         Subject::Int(t) => t.clone(),
         Subject::Bad => fallback.clone(),
@@ -1145,6 +1151,9 @@ fn classify_subject(ck: &mut Checker, ty: &Type, span: Span) -> Subject {
         if let Some(d) = enum_by_struct(*i) {
             return Subject::Enum(d);
         }
+    }
+    if let Some(tuple) = crate::match_tuple::shape(&ck.tcx, ty) {
+        return Subject::Tuple(tuple);
     }
     if *ty == Type::Bool {
         return Subject::Bool;
@@ -1163,7 +1172,7 @@ fn classify_subject(ck: &mut Checker, ty: &Type, span: Span) -> Subject {
     ck.dg.error(
         span,
         format!(
-            "'match' works on enums, integers and bool, not on {}",
+            "'match' works on enums, tuples, integers and bool, not on {}",
             ck.tcx.name_of(ty)
         ),
     );
@@ -1216,7 +1225,7 @@ fn resolve_const_patterns(ck: &mut Checker, pat: &mut Pattern) -> bool {
             }
             true
         }
-        Pattern::Variant { subs, .. } | Pattern::Or(subs, _) => {
+        Pattern::Variant { subs, .. } | Pattern::Or(subs, _) | Pattern::Tuple(subs, _) => {
             let mut c = false;
             for s in subs.iter_mut() {
                 c |= resolve_const_patterns(ck, s);
@@ -1228,9 +1237,10 @@ fn resolve_const_patterns(ck: &mut Checker, pat: &mut Pattern) -> bool {
 }
 
 /// Checks a pattern against the expected type and creates its bindings.
-fn check_pattern(ck: &mut Checker, pat: &Pattern, ty: &Type, subject: &Subject, top: bool) {
+pub(crate) fn check_pattern(ck: &mut Checker, pat: &Pattern, ty: &Type, subject: &Subject, top: bool) {
     match pat {
         Pattern::Wild(_) => {}
+        Pattern::Tuple(subs, span) => crate::match_tuple::check(ck, subs, *span, ty, subject),
         Pattern::Or(alts, _) => {
             for a in alts {
                 if let Some(bs) = a.binds() {
@@ -1393,10 +1403,24 @@ fn enum_of_type(t: &Type) -> Option<EnumDef> {
     })
 }
 
-pub fn check_exhaustive(subject: &Subject, arms: &[Arm], span: Span) -> Result<(), Diag> {
+pub(crate) fn check_exhaustive(tcx: &crate::types::TypeCtx, subject: &Subject, arms: &[Arm], span: Span) -> Result<(), Diag> {
     let has_catchall = arms.iter().any(|a| a.pat.is_irrefutable());
+    let shapes = |t: &Type| enum_of_type(t).or_else(|| crate::match_tuple::shape(tcx, t));
     match subject {
         Subject::Bad => Ok(()),
+        Subject::Tuple(tuple) => {
+            let pats: Vec<&Pattern> = arms.iter().map(|a| &a.pat).collect();
+            if has_catchall || tuple.variants.iter().all(|v| crate::match_cover::variant_covered(&pats, v, &shapes)) {
+                return Ok(());
+            }
+            Err(Diag {
+                msg: "'match' over a tuple is not exhaustive: some combination of values is not covered".to_string(),
+                span,
+                label: "here".to_string(),
+                note: Some("add '_ => { }'".to_string()),
+                help: None,
+            })
+        }
         Subject::Enum(def) => {
             let misspelled = arms.iter().any(|a| crate::match_cover::names_unknown_variant(def, &a.pat));
             if has_catchall || misspelled {
@@ -1405,7 +1429,7 @@ pub fn check_exhaustive(subject: &Subject, arms: &[Arm], span: Span) -> Result<(
             let mut missing: Vec<String> = Vec::new();
             let pats: Vec<&Pattern> = arms.iter().map(|a| &a.pat).collect();
             for v in &def.variants {
-                if !crate::match_cover::variant_covered(&pats, v, &enum_of_type) {
+                if !crate::match_cover::variant_covered(&pats, v, &shapes) {
                     missing.push(format!("{}::{}", def.name, v.name));
                 }
             }

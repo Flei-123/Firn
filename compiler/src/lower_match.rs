@@ -147,6 +147,7 @@ fn plan_arm(pat: &Pattern, subject_enum: Option<&EnumDef>) -> ArmPlan {
                 ArmPlan { keys: None, needs_test: true }
             }
         }
+        Pattern::Tuple(..) => ArmPlan { keys: None, needs_test: !pat.is_irrefutable() },
         Pattern::Variant { vname, subs, .. } => {
             let tag = subject_enum
                 .and_then(|d| d.variant(vname))
@@ -205,6 +206,10 @@ pub(crate) fn lower_match_into(lo: &mut Lower, idx: usize, span: Span, value_int
             let a = lo.lower_addr(&mi.subject)?;
             let k = lo.load(FTy::U32, a);
             (a, k, FTy::U32)
+        }
+        None if crate::value_eq::tuple_fields(&lo.info.tcx, &sty).is_some() => {
+            let a = lo.lower_receiver_addr(&mi.subject)?;
+            (a, lo.constant(FTy::U32, 0), FTy::U32)
         }
         None => {
             let ft = match scalar_fty(&sty) {
@@ -345,6 +350,7 @@ fn emit_tests(
     match pat {
         Pattern::Wild(_) | Pattern::Bind(..) | Pattern::Int(..) | Pattern::Bool(..) => Some(()),
         Pattern::Const(_, sp) => lo.ice(*sp, "unresolved constant pattern"),
+        Pattern::Tuple(subs, _) => crate::match_tuple::tests(lo, base_addr, subs, ty, fail),
         // Round GAPS: the key dispatch only knows that ONE of the
         // alternatives may match -- test each one in full (key and
         // residual), the first that holds wins.
@@ -388,7 +394,6 @@ fn emit_tests(
                 Some(v) => v.clone(),
                 None => return lo.ice(*span, "unknown variant in lowering"),
             };
-            let _ = ty;
             for (i, sub) in subs.iter().enumerate() {
                 if sub.is_irrefutable() {
                     continue;
@@ -446,7 +451,7 @@ fn emit_key_test(
     Some(())
 }
 
-fn emit_sub_test(
+pub(crate) fn emit_sub_test(
     lo: &mut Lower,
     addr: Val,
     pat: &Pattern,
@@ -458,6 +463,7 @@ fn emit_sub_test(
         Pattern::Const(_, sp) => lo.ice(*sp, "unresolved constant pattern"),
         // The parser builds `A | B` only at the top of an arm.
         Pattern::Or(_, sp) => lo.ice(*sp, "nested alternatives"),
+        Pattern::Tuple(subs, _) => crate::match_tuple::tests(lo, addr, subs, ty, fail),
         Pattern::Int(v, span) => {
             let ft = match scalar_fty(ty) {
                 Some(f) => f,
@@ -541,7 +547,7 @@ fn emit_sub_test(
 
 /// Bindings of a pattern: every binding is the ADDRESS of the matched value
 /// (enum values live in memory, bindings are immutable).
-fn bind_pattern(lo: &mut Lower, addr: Val, pat: &Pattern, ty: &Type, def: Option<&EnumDef>) {
+pub(crate) fn bind_pattern(lo: &mut Lower, addr: Val, pat: &Pattern, ty: &Type, def: Option<&EnumDef>) {
     match pat {
         Pattern::Wild(_)
         | Pattern::Const(..)
@@ -550,6 +556,7 @@ fn bind_pattern(lo: &mut Lower, addr: Val, pat: &Pattern, ty: &Type, def: Option
         | Pattern::Range { .. }
         | Pattern::Or(..) => {}
         Pattern::Bind(name, _) => lo.declare(name, addr),
+        Pattern::Tuple(subs, _) => crate::match_tuple::bind(lo, addr, subs, ty),
         Pattern::Variant { vname, subs, .. } => {
             let d = match (def, ty) {
                 (Some(d), _) => Some(d.clone()),

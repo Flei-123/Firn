@@ -1158,6 +1158,17 @@ impl<'a> Lower<'a> {
         if op.is_logic() {
             return self.lower_short_circuit(op, a, b);
         }
+        // HOOK tuples: `==`/`!=` element by element (value_eq.rs)
+        if matches!(op, B::Eq | B::Ne) && crate::value_eq::tuple_fields(&self.info.tcx, &self.ty_of(a)).is_some() {
+            let t = self.ty_of(a);
+            let x = self.lower_receiver_addr(a)?;
+            let y = self.lower_receiver_addr(b)?;
+            let v = crate::value_eq::lower(self, x, y, &t, e.span)?;
+            if op == B::Ne {
+                return Some(self.push(FTy::Bool, Op::Un(FUn::Not, v)));
+            }
+            return Some(v);
+        }
         // HOOK str: `==`/`!=` compare the CONTENT — one call into the
         // collector runtime, the same shape in both compilers
         // (strtype.rs, round 70).

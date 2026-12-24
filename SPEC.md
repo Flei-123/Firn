@@ -629,6 +629,8 @@ hierarchy itself, `interface` for cross-cutting capabilities (`EventTarget`,
 
 ### 6.3 Enumerations and pattern matching (`L4`)
 
+`match` takes an enum, a tuple (section 12.9), an integer or a `bool`.
+
 Sum types with payload, `match` with an **exhaustiveness check at compile
 time** -- an uncovered case is an error, not a warning. The HTML tokenizer has
 around 80 states, CSS values a huge set of variants; without both of these it
@@ -1269,7 +1271,27 @@ tuple is a **struct whose fields are called `0`, `1`, ..**: declaration
 order, natural alignment, passed and returned like a struct, copied by
 value, an owner when an element has a `drop` (`let (a, b)` is then refused:
 no partial moves). Two tuple types are the same type when their element types
-are. At least two elements. See `docs/TUPLES.md`; proof in
+are. At least two elements.
+
+**Patterns and comparison (r364).** Outside `let`, a tuple pattern may stand
+in three places:
+
+```firn
+(a, b) = (b, a)                              // assignment: the right side is read first
+fn norm((x, y): (i32, i32)) -> i32 { .. }    // parameter of a function or lambda
+match t { (0, _) => .., (x, y) => .. }       // arm of a 'match'
+```
+
+An assignment takes places (names, fields, indexes, nested tuples, `_`).
+A `match` arm takes any pattern per element, nested too, and the arms are
+checked for completeness like the arms over an enum. `==` and `!=` compare two
+tuples of the same type element by element; the elements must be numbers,
+`bool`, pointers, `str` or tuples of those. There is no `<` on tuples.
+As with `str` values alone, comparing `str` elements needs the type `str` to
+be written somewhere the compiler can see it.
+
+See `docs/TUPLES.md`; proof in `tests/7406_tuple_patterns.fi`,
+`tests/neg/match_tuple_*.fi`,
 `tests/2410..2415_tuple_*.fi`, `tests/neg/2410..2419_tuple_*.fi` and
 `tools/tuples/run.sh` (both compilers).
 

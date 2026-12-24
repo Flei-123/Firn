@@ -3560,6 +3560,11 @@ fn binary(s: *mut Sema, e: u32, note: u32) -> u32 {
             return (*s).t_bool
         }
         let only_equal: bool = op == 10 || op == 11
+        // r364: tuples compare element by element
+        if only_equal && types.ty_kind(table(s), lt) == types.K_STRUCT
+        && comparable(s, lt, op, ast.expr_pos(tree(s), e), NONE) {
+            return (*s).t_bool
+        }
         var ok: bool = is_int(s, lt) || is_float(s, lt)
         if !ok && only_equal {
             // ROUND 58: two function values compare like two pointers --
@@ -4597,12 +4602,41 @@ fn array_in(s: *mut Sema, e: u32, et: u32) {
         var ma: [u8; 38] = "argument 1 of 'in' has type %t, not %t"
         say(s, ast.expr_pos(b, arg), elen(s, arg), (&ma[0]) as u64, 38, t as u64, elem as u64, 0, 0)
     }
-    if str_like(s, elem) {
-        need_str_eq(s, e)
-    } else if !is_int(s, elem) && !is_bool(s, elem) && !is_float(s, elem) && !types.is_ptr(table(s), elem) {
-        var mc: [u8; 86] = "'in' on an array compares with '==', which works for numbers, bool and str; found '%t'"
-        say(s, field_name_pos(s, e), 2, (&mc[0]) as u64, 86, elem as u64, 0, 0, 0)
+    if !comparable(s, elem, 10, 0, e) {
+        var mc: [u8; 94] = "'in' on an array compares with '==', which works for numbers, bool, str and tuples; found '%t'"
+        say(s, field_name_pos(s, e), 2, (&mc[0]) as u64, 94, elem as u64, 0, 0, 0)
     }
+}
+
+// Can the compiler compare two values of type `t` by itself (value_eq.rs
+// `comparable`)? Pulls in what `str` needs: `in_expr` is the `x in v` to
+// blame, or NONE for the operator `op` at `pos`.
+fn comparable(s: *mut Sema, t: u32, op: u32, pos: u64, in_expr: u32) -> bool {
+    if str_like(s, t) {
+        if in_expr != NONE {
+            need_str_eq(s, in_expr)
+        } else {
+            str_need(s, 0, op, pos)
+        }
+        return true
+    }
+    if types.ty_kind(table(s), t) == types.K_STRUCT {
+        var fields: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&fields)
+        if !tuple_elems(s, types.ty_a(table(s), t) as usize, &fields) {
+            return false
+        }
+        var k: usize = 0
+        while k < vec_len[u32](&fields) {
+            if !comparable(s, vec_at[u32](&fields, k), op, pos, in_expr) {
+                return false
+            }
+            k = k + 1
+        }
+        return true
+    }
+    return is_int(s, t) || is_bool(s, t) || is_float(s, t) || types.is_ptr(table(s), t)
+    || types.ty_kind(table(s), t) == types.K_FN || is_error(s, t)
 }
 
 fn need_str_eq(s: *mut Sema, e: u32) {
@@ -6323,6 +6357,7 @@ const SJ_BAD: u32 = 0
 const SJ_ENUM: u32 = 1
 const SJ_BOOL: u32 = 2
 const SJ_INT: u32 = 3
+const SJ_TUPLE: u32 = 4
 
 // Check `Enum::Variant(args..)`. Yields the enum type.
 fn ctor_check(s: *mut Sema, name: u32, e: u32) -> u32 {
@@ -6446,7 +6481,7 @@ fn alt_binding(s: *mut Sema, pat: u32) -> u32 {
         }
         return pat
     }
-    if a == pattern.MU_VARIANT {
+    if a == pattern.MU_VARIANT || a == pattern.MU_TUPLE {
         var k: u32 = 0
         while k < pattern.pat_mu_slen(m, pat) {
             let found: u32 = alt_binding(s, pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat) + k))
@@ -6479,6 +6514,48 @@ fn or_check(s: *mut Sema, pat: u32, ty: u32, sj_kind: u32, sj_ei: u32, top: bool
     }
 }
 
+// The elements of a tuple pattern against the elements of the type
+// (match_tuple.rs `check`).
+fn tuple_arm_check(s: *mut Sema, pat: u32, ty: u32, sj_kind: u32, sj_ei: u32) {
+    let m: *mut pattern.Pat = mu(s)
+    var fields: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&fields)
+    var is_tuple: bool = false
+    if types.ty_kind(table(s), ty) == types.K_STRUCT {
+        let si: usize = types.ty_a(table(s), ty) as usize
+        is_tuple = tuple_elems(s, si, &fields)
+        if is_tuple {
+            pattern.pat_mu_ei_set(m, pat, si as u32)
+        }
+    }
+    if !is_tuple {
+        if !is_error(s, ty) {
+            var mm: [u8; 38] = "tuple pattern does not fit the type %t"
+            say(s, pattern.pat_mu_pos(m, pat), 1, (&mm[0]) as u64, 38, (ty) as u64, 0, 0, 0)
+        }
+        // still declare the names, or every use of them is a second error
+        var j: u32 = 0
+        while j < pattern.pat_mu_slen(m, pat) {
+            let name: u32 = pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat) + j)
+            pattern_check(s, name, (*s).t_error, sj_kind, sj_ei, false)
+            j = j + 1
+        }
+        return
+    }
+    let off: u32 = pattern.pat_mu_soff(m, pat)
+    let cnt: u32 = pattern.pat_mu_slen(m, pat)
+    let have: u32 = vec_len[u32](&fields) as u32
+    if cnt != have {
+        var mm2: [u8; 45] = "the tuple has %d elements, the pattern has %d"
+        say(s, pattern.pat_mu_pos(m, pat), 1, (&mm2[0]) as u64, 45, (have) as u64, (cnt) as u64, 0, 0)
+    }
+    var k: u32 = 0
+    while k < cnt && k < have {
+        pattern_check(s, pattern.pat_mu_child(m, off + k), vec_at[u32](&fields, k as usize), sj_kind, sj_ei, false)
+        k = k + 1
+    }
+}
+
 fn pattern_check(s: *mut Sema, pat: u32, ty: u32, sj_kind: u32, sj_ei: u32,
     top: bool) {
     let m: *mut pattern.Pat = mu(s)
@@ -6488,6 +6565,10 @@ fn pattern_check(s: *mut Sema, pat: u32, ty: u32, sj_kind: u32, sj_ei: u32,
     }
     if a == pattern.MU_OR {
         or_check(s, pat, ty, sj_kind, sj_ei, top)
+        return
+    }
+    if a == pattern.MU_TUPLE {
+        tuple_arm_check(s, pat, ty, sj_kind, sj_ei)
         return
     }
     if a == pattern.MU_BIND {
@@ -6715,9 +6796,13 @@ fn match_check(s: *mut Sema, mi: u32, me: u32, hint: u32) {
         sj_kind = SJ_BAD
     } else if types.ty_kind(table(s), sty) == types.K_STRUCT {
         let ei: u32 = pattern.pat_enum_at_struct(m, types.ty_a(table(s), sty))
-        if ei == NONE {
-            var mm3012: [u8; 52] = "'match' works on enums, integers and bool, not on %t"
-            say(s, ast.expr_pos(tree(s), subj), 1, (&mm3012[0]) as u64, 52, (sty) as u64, 0, 0, 0)
+        var fields: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&fields)
+        if ei == NONE && tuple_elems(s, types.ty_a(table(s), sty) as usize, &fields) {
+            sj_kind = SJ_TUPLE
+        } else if ei == NONE {
+            var mm3012: [u8; 60] = "'match' works on enums, tuples, integers and bool, not on %t"
+            say(s, ast.expr_pos(tree(s), subj), 1, (&mm3012[0]) as u64, 60, (sty) as u64, 0, 0, 0)
             sj_kind = SJ_BAD
         } else {
             sj_kind = SJ_ENUM
@@ -6728,8 +6813,8 @@ fn match_check(s: *mut Sema, mi: u32, me: u32, hint: u32) {
     } else if is_int(s, sty) {
         sj_kind = SJ_INT
     } else {
-        var mm3013: [u8; 52] = "'match' works on enums, integers and bool, not on %t"
-        say(s, ast.expr_pos(tree(s), subj), 1, (&mm3013[0]) as u64, 52, (sty) as u64, 0, 0, 0)
+        var mm3013: [u8; 60] = "'match' works on enums, tuples, integers and bool, not on %t"
+        say(s, ast.expr_pos(tree(s), subj), 1, (&mm3013[0]) as u64, 60, (sty) as u64, 0, 0, 0)
         sj_kind = SJ_BAD
     }
     // The expected type of the patterns.
@@ -6807,6 +6892,13 @@ fn match_check(s: *mut Sema, mi: u32, me: u32, hint: u32) {
     if sj_kind == SJ_INT {
         var mm3015: [u8; 77] = "'match' over %t is not exhaustive: an arm for all remaining values is missing"
         say(s, ast.expr_pos(tree(s), me), 1, (&mm3015[0]) as u64, 77, (sty) as u64, 0, 0, 0)
+        return
+    }
+    if sj_kind == SJ_TUPLE {
+        if !matchcover.tuple_covered(m, aoff, alen) {
+            var mm: [u8; 81] = "'match' over a tuple is not exhaustive: some combination of values is not covered"
+            say(s, ast.expr_pos(tree(s), me), 1, (&mm[0]) as u64, 81, 0, 0, 0, 0)
+        }
         return
     }
     if sj_kind == SJ_BOOL {
