@@ -10,6 +10,8 @@ W=$(mktemp -d "${TMPDIR:-/tmp}/firn-registry-test.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 export FIRN_CACHE=$W/cache FIRN_PKG_CACHE=$W/pkgcache FIRN_REGISTRY=$W/index
 export GIT_AUTHOR_NAME=firn GIT_AUTHOR_EMAIL=firn@localhost GIT_COMMITTER_NAME=firn GIT_COMMITTER_EMAIL=firn@localhost
+# The throwaway repositories must not run the machine's global hooks (they may reject this identity).
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null
 unset FIRN_OFFLINE FIRN_PUBLISH_URL
 FAILS=0
 check() { local name=$1; shift; if "$@" > "$W/out" 2> "$W/err"; then printf '  %-60s ok\n' "$name"; else printf '  %-60s FAIL %s\n' "$name" "$(cat "$W/out" "$W/err" | tail -3 | tr '\n' ' ')"; FAILS=$((FAILS + 1)); fi; }
