@@ -20,7 +20,8 @@ outcome() { # <level> : what the program printed, its panic message and its exit
 bad=0 panics=0
 for ((seed = FIRST; seed < FIRST + COUNT; seed++)); do
     python3 -I tools/optfuzz/gen.py "$seed" > "$D/p.fi" || exit 2
-    want=$(outcome dev | tr -d '\0')
+    # The reference keeps MMIO functions on the base path, so FIRN_RA_MMIO=1 is compared with it.
+    want=$(FIRN_RA_MMIO=0 outcome dev | tr -d '\0')
     levels="dev-fast release-safe release-fast"
     # Without checks a program that should have panicked may do anything.
     [[ $want == *"exit 0" ]] || { levels="dev-fast release-safe"; panics=$((panics + 1)); }

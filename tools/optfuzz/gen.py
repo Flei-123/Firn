@@ -4,7 +4,10 @@
 Aimed at what the optimizer rewrites: counted loops over arrays that may be the same array, updates
 `a[i] = x op a[i]`, products and remainders by constants, shifts, mixed widths, many parameters.
 Checked operations may panic; the levels with checks have to agree on that as well.
+With FIRN_RA_MMIO=1 the programs also make volatile accesses through inline helpers. They are off
+otherwise, because one such access keeps a whole function away from the register allocator.
 """
+import os
 import random
 import sys
 
@@ -19,6 +22,7 @@ class Program:
         self.r = random.Random(seed)
         self.counters = []
         self.fresh = 0
+        self.devices = os.environ.get("FIRN_RA_MMIO") == "1"
 
     def signed(self, t):
         return t[0] == "i"
@@ -29,6 +33,9 @@ class Program:
 
     def index(self):
         pick = self.r.random()
+        # A constant index makes the address a product of two constants.
+        if pick < 0.1:
+            return str(self.r.randrange(CELLS))
         if self.counters and pick < 0.7:
             name, kind = self.r.choice(self.counters)
             text = name if self.r.random() < 0.7 else f"({name} + 1)"
@@ -68,12 +75,21 @@ class Program:
         return f"{self.expr(t, 1)} {self.r.choice(['<', '<=', '>', '>=', '==', '!='])} {right}"
 
     def assignment(self):
+        if self.devices and self.r.random() < 0.2:
+            return self.device_access()
         t = self.r.choice(TYPES)
         if self.r.random() < 0.5:
             return [f"{self.r.choice('xyz')}_{t} = {self.expr(t, 2)}"]
         cell = f"(*{self.r.choice('pq')}_{t})[{self.index()}]"
         shapes = [f"{self.expr(t, 2)}", f"{cell} {self.r.choice(WRAPPING)} {self.expr(t, 1)}", f"{self.expr(t, 1)} {self.r.choice(WRAPPING)} {cell}"]
+        shapes.append(f"{self.literal(t)} *% {self.literal(t)}")
         return [f"{cell} = {self.r.choice(shapes)}"]
+
+    def device_access(self):
+        cell = f"((&(*{self.r.choice('pq')}_u64)[{self.index()}]) as u64) as *mut u64"
+        if self.r.random() < 0.5:
+            return [f"io_store({cell}, {self.expr('u64', 1)})"]
+        return [f"{self.r.choice('xyz')}_u64 = io_load({cell})"]
 
     def loop(self, depth):
         self.fresh += 1
@@ -85,6 +101,19 @@ class Program:
         head = f"while {name} < {last}"
         return [f"var {name}: {kind} = {first}", head + " {"] + ["    " + s for s in body + [f"{name} = {name} + 1"]] + ["}"]
 
+    def split_loop(self, depth):
+        """A loop in steps of four and one for the rest, over one index; the bound is read through
+        a pointer every time, and the bodies may write what it is read from."""
+        self.fresh += 1
+        name = f"i{self.fresh}"
+        bound = f"(((*{self.r.choice('pq')}_u64)[{self.r.randrange(CELLS)}] & {CELLS - 1}) as usize)"
+        self.counters.append((name, "usize"))
+        wide, rest = self.block(depth - 1, 1), self.block(depth - 1, 1)
+        self.counters.pop()
+        out = [f"var {name}: usize = 0", f"while {name} + 4 <= {bound} {{"]
+        out += ["    " + s for s in wide + [f"{name} = {name} + 4"]] + ["}", f"while {name} < {bound} {{"]
+        return out + ["    " + s for s in rest + [f"{name} = {name} + 1"]] + ["}"]
+
     def branch(self, depth):
         out = [f"if {self.condition()} {{"] + ["    " + s for s in self.block(depth - 1, 2)]
         if self.r.random() < 0.5:
@@ -95,7 +124,9 @@ class Program:
         out = []
         for _ in range(count):
             pick = self.r.random()
-            if depth > 0 and pick < 0.35:
+            if depth > 0 and pick < 0.07:
+                out += self.split_loop(depth)
+            elif depth > 0 and pick < 0.35:
                 out += self.loop(depth)
             elif depth > 0 and pick < 0.5:
                 out += self.branch(depth)
@@ -140,9 +171,21 @@ PRINT = """fn print_u64(v: u64) {
 """
 
 
+DEVICE_HELPERS = """#[inline]
+fn io_load(p: *mut u64) -> u64 {
+    return __mmio_read64(p)
+}
+
+#[inline]
+fn io_store(p: *mut u64, v: u64) {
+    __mmio_write64(p, v)
+}
+"""
+
+
 def main():
     p = Program(int(sys.argv[1]))
-    lines = [PRINT]
+    lines = [PRINT, DEVICE_HELPERS] if p.devices else [PRINT]
     names = [f"f{k}" for k in range(p.r.randrange(1, 4))]
     for n in names:
         lines += p.function(n)
