@@ -713,6 +713,17 @@ else
     good
 fi
 
+# --- the package commands of the `firn` driver ----------------------------
+# git dependencies and pins (add_check) and the package index (test_registry).
+for script in add_check test_registry; do
+    check "tools/firn/$script.sh"
+    if FIRNC="$FIRNC" FIRN_CACHE="$WORK/firn-cache" bash "tools/firn/$script.sh" > "$WORK/$script.log" 2>&1; then
+        good
+    else
+        bad "$(grep -E 'FAIL|^firn:' "$WORK/$script.log" | head -8)"
+    fi
+done
+
 echo
 echo "PACKAGES: $OK passed, $BAD failed"
 [ "$BAD" -eq 0 ] || exit 1

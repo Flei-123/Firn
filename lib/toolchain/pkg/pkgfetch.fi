@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: MPL-2.0
+// `fetch` and `verify`: walk the whole dependency graph of a project, make every
+// git checkout match its pin and reject two sources for one name and version.
+import std.fs
+import std.pystr
+import toolchain.tcargs
+import toolchain.tcpaths
+import toolchain.pkg.pkgsys
+import toolchain.pkg.pkgmanifest
+import toolchain.pkg.pkgdeps
+import toolchain.pkg.pkgpin
+import toolchain.pkg.pkghash
+
+export { fetch, verify }
+
+// A package name seen in the graph and where it came from.
+struct Seen {
+    name: str,
+    source: str,
+    by: str,
+    dir: str,
+    version: str,
+}
+
+struct Walk {
+    visited: Vec[str],
+    seen: Vec[Seen],
+    // Refuse to pin what is not pinned yet.
+    locked: bool,
+    // No "have" lines.
+    quiet: bool,
+    bad: bool,
+}
+
+fn new_walk(locked: bool, quiet: bool) -> Walk {
+    return Walk { visited: vec_new[str](), seen: vec_new[Seen](), locked: locked, quiet: quiet, bad: false }
+}
+
+fn first_visit(w: *mut Walk, dir: str) -> bool {
+    unsafe {
+        let key: str = pkgsys.absolute(dir)
+        for i in 0..tcargs.count(&(*w).visited) {
+            if tcargs.arg(&(*w).visited, i) == key {
+                return false
+            }
+        }
+        vec_push[str](&(*w).visited, key)
+        return true
+    }
+}
+
+fn who(label: str) -> str {
+    if label.length() == 0 {
+        return "the project"
+    }
+    return label.part(0, label.length() - 1)
+}
+
+// "git URL COMMIT" for a pinned git dependency of `dir`, "path" otherwise.
+fn source_of(dir: str, rows: *mut pkgdeps.Rows, name: str, path: str) -> str {
+    let at: usize = pkgdeps.find(rows, name)
+    unsafe {
+        if at < vec_len[pkgdeps.Row](&(*rows).list) && pkgsys.absolute(path) == pkgsys.absolute(pkgdeps.checkout_of(dir, name)) {
+            let r: *mut pkgdeps.Row = vec_elem_ptr[pkgdeps.Row](&(*rows).list, at)
+            return "git " + (*r).url + " " + (*r).rev
+        }
+        return "path"
+    }
+}
+
+fn register(w: *mut Walk, found: *Seen) -> str {
+    unsafe {
+        for i in 0..vec_len[Seen](&(*w).seen) {
+            let old: *mut Seen = vec_elem_ptr[Seen](&(*w).seen, i)
+            if (*old).name != (*found).name {
+                continue
+            }
+            if (*old).source != (*found).source {
+                if (*old).version != (*found).version {
+                    return ""
+                }
+                return "conflict: dependency '" + (*found).name + "' " + (*found).version + " resolves to '" + (*old).source
+                    + "' (via " + (*old).by + ") and to '" + (*found).source + "' (via " + (*found).by
+                    + "); give them different versions or use one source"
+            }
+            if (*old).dir == (*found).dir || pystr.startswith((*found).source, "git ") {
+                return ""
+            }
+            return "dependency '" + (*found).name + "' is checked out twice (via " + (*old).by + " and via " + (*found).by
+                + "); two path directories with the same version are two packages: point both needs at the same path"
+        }
+        vec_push[Seen](&(*w).seen, *found)
+        return ""
+    }
+}
+
+fn say_have(w: *mut Walk, label: str, rev: str) {
+    unsafe {
+        if !(*w).quiet {
+            pkgsys.say("have    " + label + " " + pkgsys.short_rev(rev))
+        }
+    }
+}
+
+// Makes the checkout of one row match its pin. "" = ok.
+fn fetch_one(w: *mut Walk, dir: str, label: str, r: *pkgdeps.Row) -> str {
+    unsafe {
+        if (*r).rev == pkgdeps.NO_VALUE || (*r).hash == pkgdeps.NO_VALUE {
+            if (*w).locked {
+                return label + " is not pinned in " + pkgdeps.DEPS_FILE + " (run firn fetch without --locked)"
+            }
+            let p: pkgpin.Pinned = pkgpin.pin(dir, (*r).name, (*r).url, (*r).reference)
+            if p.err.length() == 0 {
+                pkgsys.say("pinned  " + label + " " + pkgsys.short_rev(p.rev))
+            }
+            return p.err
+        }
+        let dest: str = pkgdeps.checkout_of(dir, (*r).name)
+        if fs.is_dir(dest) && pkghash.tree_hash(dest) == (*r).hash {
+            let marked: bool = pkgpin.mark(dest, (*r).hash)
+            say_have(w, label, (*r).rev)
+            return pkgpin.confinement_problem(dest)
+        }
+        let problem: str = pkgpin.install(dir, (*r).name, (*r).url, (*r).rev)
+        if problem.length() > 0 {
+            return problem
+        }
+        let got: str = pkghash.tree_hash(dest)
+        if got != (*r).hash {
+            let removed: bool = fs.remove_tree(dest) catch false
+            return "checksum mismatch for " + label + " at " + pkgsys.short_rev((*r).rev) + ": expected " + (*r).hash + ", got " + got
+        }
+        let marked: bool = pkgpin.mark(dest, (*r).hash)
+        pkgsys.say("fetched " + label + " " + pkgsys.short_rev((*r).rev))
+        return ""
+    }
+}
+
+fn fetch_rows(w: *mut Walk, dir: str, label: str) -> str {
+    var rows: pkgdeps.Rows = pkgdeps.read(dir)
+    var problem: str = rows.err
+    var i: usize = 0
+    while problem.length() == 0 && i < vec_len[pkgdeps.Row](&rows.list) {
+        let r: *mut pkgdeps.Row = vec_elem_ptr[pkgdeps.Row](&rows.list, i)
+        unsafe {
+            problem = fetch_one(w, dir, label + (*r).name, r)
+        }
+        i = i + 1
+    }
+    vec_free[pkgdeps.Row](&rows.list)
+    return problem
+}
+
+fn follow_needs(w: *mut Walk, dir: str, label: str, n: *pkgmanifest.Needs, rows: *mut pkgdeps.Rows) -> str {
+    unsafe {
+        let path: str = pkgsys.join(dir, (*n).path)
+        if !fs.is_dir(path) {
+            return "dependency '" + (*n).name + "' of " + who(label) + " points to '" + (*n).path + "', which does not exist"
+        }
+        let m: pkgmanifest.Manifest = pkgmanifest.read(path)
+        let found: Seen = Seen {
+            name: (*n).name, source: source_of(dir, rows, (*n).name, path), by: who(label),
+            dir: pkgsys.absolute(path), version: m.version,
+        }
+        let problem: str = register(w, &found)
+        if problem.length() > 0 {
+            return problem
+        }
+        return walk_fetch(w, path, label + (*n).name + "/")
+    }
+}
+
+fn walk_fetch(w: *mut Walk, dir: str, label: str) -> str {
+    if !first_visit(w, dir) {
+        return ""
+    }
+    if !pkgmanifest.exists(dir) {
+        return who(label) + " has no firn.package"
+    }
+    var problem: str = fetch_rows(w, dir, label)
+    var m: pkgmanifest.Manifest = pkgmanifest.read(dir)
+    var rows: pkgdeps.Rows = pkgdeps.read(dir)
+    var i: usize = 0
+    while problem.length() == 0 && i < vec_len[pkgmanifest.Needs](&m.needs) {
+        problem = follow_needs(w, dir, label, vec_elem_ptr[pkgmanifest.Needs](&m.needs, i), &rows)
+        i = i + 1
+    }
+    vec_free[pkgmanifest.Needs](&m.needs)
+    vec_free[pkgdeps.Row](&rows.list)
+    return problem
+}
+
+fn fetch(dir: str, locked: bool, quiet: bool) -> i32 {
+    var w: Walk = new_walk(locked, quiet)
+    let problem: str = walk_fetch(&w, dir, "")
+    vec_free[str](&w.visited)
+    vec_free[Seen](&w.seen)
+    if problem.length() > 0 {
+        return pkgsys.fail(problem)
+    }
+    return 0
+}
+
+fn verify_one(dir: str, label: str, r: *pkgdeps.Row) -> bool {
+    unsafe {
+        let dest: str = pkgdeps.checkout_of(dir, (*r).name)
+        let got: str = pkghash.tree_hash(dest)
+        if got.length() == 0 || got != (*r).hash {
+            pkgsys.say("FAILED  " + label + " (expected " + (*r).hash + ", got " + (if got.length() == 0 { "missing" } else { got }) + ")")
+            return false
+        }
+        if pystr.strip(tcpaths.read_text(pkgsys.join(dest, ".firn/pin"))) != (*r).hash {
+            pkgsys.say("FAILED  " + label + " (pin marker missing or stale: run firn fetch)")
+            return false
+        }
+        pkgsys.say("ok      " + label)
+        return true
+    }
+}
+
+fn walk_verify(w: *mut Walk, dir: str, label: str) {
+    unsafe {
+        if !first_visit(w, dir) {
+            return
+        }
+        var rows: pkgdeps.Rows = pkgdeps.read(dir)
+        if rows.err.length() > 0 {
+            (*w).bad = true
+            let code: i32 = pkgsys.fail(rows.err)
+        }
+        for i in 0..vec_len[pkgdeps.Row](&rows.list) {
+            let r: *mut pkgdeps.Row = vec_elem_ptr[pkgdeps.Row](&rows.list, i)
+            if !verify_one(dir, label + (*r).name, r) {
+                (*w).bad = true
+            }
+        }
+        var m: pkgmanifest.Manifest = pkgmanifest.read(dir)
+        for i in 0..vec_len[pkgmanifest.Needs](&m.needs) {
+            let n: *mut pkgmanifest.Needs = vec_elem_ptr[pkgmanifest.Needs](&m.needs, i)
+            let path: str = pkgsys.join(dir, (*n).path)
+            if fs.is_dir(path) {
+                walk_verify(w, path, label + (*n).name + "/")
+            }
+        }
+        vec_free[pkgmanifest.Needs](&m.needs)
+        vec_free[pkgdeps.Row](&rows.list)
+    }
+}
+
+fn verify(dir: str) -> i32 {
+    var w: Walk = new_walk(false, false)
+    walk_verify(&w, dir, "")
+    vec_free[str](&w.visited)
+    vec_free[Seen](&w.seen)
+    return if w.bad { 1 } else { 0 }
+}
