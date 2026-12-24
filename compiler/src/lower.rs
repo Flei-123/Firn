@@ -1464,7 +1464,9 @@ impl<'a> Lower<'a> {
             return None;
         }
         let t = self.ty_of(&args[1]);
-        let step = if crate::strtype::is_str_like(&t) {
+        let step = if crate::errors::show::is_showable(&t) {
+            crate::errors::show::STEP
+        } else if crate::strtype::is_str_like(&t) {
             "fmt_str"
         } else if t.is_concrete_int() && t.is_signed() {
             "fmt_number"
@@ -1751,6 +1753,12 @@ impl<'a> Lower<'a> {
             if i == 0 && receiver_address {
                 let addr = self.lower_receiver_addr(a)?;
                 vals.push(addr);
+                continue;
+            }
+            // HOOK fehlerunionen: a shown error goes in by address, with its
+            // description (lower_errors/show.rs)
+            if i == 1 && name.ends_with(crate::errors::show::STEP) {
+                self.push_shown_value(a, &mut vals)?;
                 continue;
             }
             // HOOK fehlerunionen: implicit conversion of one argument (lower_errors.rs)
@@ -2392,7 +2400,14 @@ impl<'a> Lower<'a> {
                             self.ret_term(Some(rv));
                         }
                     }
-                    None => self.ret_term(None),
+                    None => {
+                        // HOOK fehlerunionen: `return` in an `E!()` function
+                        let ret = self.info.fns.get(&self.fname).map(|s| s.ret.clone());
+                        if let Some(ret) = ret {
+                            crate::lower_errors::hook_success_without_value(self, &ret)?;
+                        }
+                        self.ret_term(None)
+                    }
                 }
                 // Everything after it is unreachable: open a new block, so that
                 // the invariant "one terminator per block" holds.
@@ -2441,7 +2456,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn lower_expr_stmt(&mut self, e: &Expr) -> Option<()> {
+    pub(crate) fn lower_expr_stmt(&mut self, e: &Expr) -> Option<()> {
         // HOOK fehlerunionen: `try`/`catch`/error value as statement (lower_errors.rs)
         if let Some(r) = crate::lower_errors::hook_stmt(self, e) {
             return r;
@@ -2916,6 +2931,10 @@ fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Fun
     if ok && has_param_drops && !lo.terminated() {
         // falling off the end: the parameters die here
         ok = lo.lower_defers_to(0, false).is_some();
+    }
+    // HOOK fehlerunionen: the end of an `E!()` function is success
+    if ok && !lo.terminated() {
+        ok = crate::lower_errors::hook_success_without_value(&mut lo, &sig.ret).is_some();
     }
     lo.leave();
     if !ok {

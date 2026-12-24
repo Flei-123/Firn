@@ -262,9 +262,15 @@ fn quick_reject(src: &str) -> bool {
 }
 
 pub fn expand(src: &str) -> Option<String> {
-    if DISABLED.load(Ordering::Relaxed) || quick_reject(src) || src.contains(KERNEL_MARK) {
+    if DISABLED.load(Ordering::Relaxed) || src.contains(KERNEL_MARK) {
         return None;
     }
+    // HOOK fehlerunionen: `fn main() -> E!()` (errors/entry.rs)
+    let entry = src.contains('!').then(|| crate::errors::entry::rename(src)).flatten();
+    if entry.is_none() && quick_reject(src) {
+        return None;
+    }
+    let src = entry.as_ref().map_or(src, |e| e.source.as_str());
     let scan = scan_source(src);
     let has = |m: &str| scan.imported.iter().any(|x| x == m);
     let mut imports: Vec<&str> = Vec::new();
@@ -286,6 +292,7 @@ pub fn expand(src: &str) -> Option<String> {
             wrappers.push(text);
         }
     }
+    wrappers.extend(entry.as_ref().map(|e| e.wrapper.as_str()));
     // Generated code reaches std.io through a reserved alias, so a user
     // module named `io` (`import libc.io`) can never be hit by accident.
     if !wrappers.is_empty() {

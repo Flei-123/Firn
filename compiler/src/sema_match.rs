@@ -225,6 +225,7 @@ pub(crate) fn enum_by_name(name: &str) -> Option<EnumDef> {
         let reg = r.borrow();
         reg.by_name.get(name).and_then(|i| reg.enums.get(*i)).cloned()
     })
+    .or_else(|| crate::errors::set_view_by_name(name))
 }
 
 pub(crate) fn enum_by_struct(idx: usize) -> Option<EnumDef> {
@@ -232,6 +233,8 @@ pub(crate) fn enum_by_struct(idx: usize) -> Option<EnumDef> {
         let reg = r.borrow();
         reg.by_struct.get(&idx).and_then(|i| reg.enums.get(*i)).cloned()
     })
+    // HOOK fehlerunionen: error sets and unions seen as enums (errors/declare.rs)
+    .or_else(|| crate::errors::enum_view(idx))
 }
 
 pub(crate) fn is_enum_name(name: &str) -> bool {
