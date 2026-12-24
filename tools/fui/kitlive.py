@@ -20,6 +20,8 @@ PROG = sys.argv[1]
 BELEG = sys.argv[2]
 os.makedirs(BELEG, exist_ok=True)
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)  # also under python3 -I
+import x11drv  # noqa: E402
 for tool in ("Xvfb", "xdotool", "xwd"):
     if shutil.which(tool) is None:
         print("SKIP: no %s -- no real window in this run" % tool)
@@ -42,11 +44,9 @@ def chk(text, ok, got="", want=""):
     print("  %-72s%s %s %s" % (text, "OK   " if ok else "WRONG", got, want), flush=True)
 
 
-DISP = ":%d" % (100 + os.getpid() % 800)
-env = dict(os.environ, DISPLAY=DISP)
-xvfb = subprocess.Popen(["Xvfb", DISP, "-screen", "0", "1100x720x24"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(1.0)
+server = x11drv.Server(1100, 720)
+env, xvfb = server.env, server.proc
+DISP = env["DISPLAY"]
 app = None
 
 
@@ -134,7 +134,9 @@ def cpu_ticks(pid):
 
 print("== the launcher kit in a real window (Xvfb %s) ==" % DISP)
 app = subprocess.Popen([PROG], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-time.sleep(1.8)
+x11drv.watch(app)
+x11drv.wait_for(lambda: server.xdo("search", "--onlyvisible", "--name", "launcher") or app.poll() is not None, 30.0)
+x11drv.settle(1.8)
 if app.poll() is not None:
     chk("the program is running", False, "exit %s" % app.returncode, app.stderr.read().decode()[:200])
     finish(1)
@@ -160,14 +162,14 @@ chk("and its track is the button colour right of the fill", pt != pr and abs(pt[
 
 # hover on Play: a different colour
 xdo("mousemove", "300", "101")
-time.sleep(0.5)
+x11drv.settle(0.5)
 im2 = shot("kit-live-2-hover")
 chk("hovering the primary button changes its colour", not near(im2.getpixel((283, 90)), im.getpixel((283, 90)), 2),
     im2.getpixel((283, 90)), im.getpixel((283, 90)))
 
 # the Mods page: the tab bar, the tiles
 xdo("mousemove", "60", "111", "click", "1")
-time.sleep(0.7)
+x11drv.settle(0.7)
 im3 = shot("kit-live-3-mods")
 chk("the Mods page shows the accent underline of the active tab", count(im3, (262, 40, 390, 48), ACCENT, 40) > 60)
 chk("the first tile has its avatar (hue #7AA2F7)", count(im3, (330, 160, 430, 230), rgb(0x7AA2F7)) > 1500)
@@ -175,77 +177,79 @@ chk("the picture tile shows its own gradient (green to blue)", count(im3, (520, 
 
 # hover a tile: the accent ring
 xdo("mousemove", "380", "430")
-time.sleep(0.5)
+x11drv.settle(0.5)
 im4 = shot("kit-live-4-tile-hover")
 chk("a hovered tile gets the accent ring", count(im4, (264, 336, 494, 534), ACCENT, 60) > 300)
 
-# click the tile: selected + a toast bottom right
+# click the tile: selected + a toast bottom right. The pointer rests first, longer than a toast
+# lives: the click must carry its own time, not that of the last frame before the pause.
+time.sleep(6.0)  # measurement window
 xdo("click", "1")
-time.sleep(0.9)
-im5 = shot("kit-live-5-tile-click")
+# no pause first: the toast lives 5 s and a loaded machine spends them
+im5 = x11drv.picture_when(lambda: shot("kit-live-5-tile-click"), lambda im: count(im, (604, 600, 984, 652), RAISED) > 8000)
 chk("a clicked tile shows the check badge (accent disc)", count(im5, (440, 345, 490, 380), ACCENT, 40) > 150)
 chk("a toast stands at the bottom right (the raised surface)", count(im5, (604, 600, 984, 652), RAISED) > 8000)
 
 # the search field: / focuses, keys type, Escape clears
 xdo("mousemove", "400", "250")
 xdo("key", "slash")
-time.sleep(0.4)
+x11drv.settle(0.4)
 im5b = shot("kit-live-5b-search-focused")
 for ch in ("s", "o", "d"):
     xdo("key", ch)
-    time.sleep(0.15)
-time.sleep(0.4)
+    x11drv.settle(0.15)
+x11drv.settle(0.4)
 im6 = shot("kit-live-6-search")
 BOX_TEXT = (310, 66, 520, 92)
 chk("typing replaces the placeholder: the field's text area changes", diff(im5b, im6, BOX_TEXT) > 100, diff(im5b, im6, BOX_TEXT), "> 100")
 chk("the clear button (an X) appears at the right end of the field", ink(im6, (600, 62, 640, 96)) > 10 and ink(im5b, (600, 62, 640, 96)) < 3)
 xdo("key", "Escape")
-time.sleep(0.4)
+x11drv.settle(0.4)
 im7 = shot("kit-live-7-cleared")
 chk("Escape clears the field: the placeholder is back, the X is gone",
     diff(im5b, im7, BOX_TEXT) < 25 and ink(im7, (600, 62, 640, 96)) < 3, diff(im5b, im7, BOX_TEXT), "< 25")
 
 # the dialog: open from Settings, the scrim, the focus trap, Escape
 xdo("mousemove", "80", "240", "click", "1")
-time.sleep(0.5)
+x11drv.settle(0.5)
 im8 = shot("kit-live-8-settings")
 xdo("mousemove", "330", "322", "click", "1")
-time.sleep(0.8)
+x11drv.settle(0.8)
 im9 = shot("kit-live-9-dialog")
 chk("the dialog's scrim covers the page (corner colour changed)", not near(im9.getpixel((5, 5)), im8.getpixel((5, 5)), 2) or not near(im9.getpixel((990, 600)), im8.getpixel((990, 600)), 2))
 chk("the dialog's panel is the surface colour", near(im9.getpixel((300, 432)), SURF, 4), im9.getpixel((300, 432)), SURF)
 xdo("key", "Tab")
-time.sleep(0.4)
+x11drv.settle(0.4)
 im10 = shot("kit-live-10-focus1")
 xdo("key", "Tab")
-time.sleep(0.4)
+x11drv.settle(0.4)
 im11 = shot("kit-live-11-focus2")
 xdo("key", "Tab")
-time.sleep(0.4)
+x11drv.settle(0.4)
 im12 = shot("kit-live-12-focus-wrapped")
 chk("Tab moves the focus ring between the two buttons", im10.tobytes() != im11.tobytes())
 chk("the third Tab wraps to the first button (same picture as after the first Tab)",
     im12.tobytes() == im10.tobytes() or count(im12, (0, 0, 1000, 666), ACCENT, 8) == count(im10, (0, 0, 1000, 666), ACCENT, 8))
 xdo("key", "Escape")
-time.sleep(0.8)
+x11drv.settle(0.8)
 im13 = shot("kit-live-13-closed")
 chk("Escape closes the dialog (the corner has the page colour again)", near(im13.getpixel((5, 5)), im8.getpixel((5, 5)), 2), im13.getpixel((5, 5)), im8.getpixel((5, 5)))
 
 # the Markdown page and its scrolling
 xdo("mousemove", "60", "157", "click", "1")
-time.sleep(0.7)
+x11drv.settle(0.7)
 im14 = shot("kit-live-14-docs")
 chk("the Markdown page shows its heading", ink(im14, (270, 20, 700, 70)) > 300, ink(im14, (270, 20, 700, 70)), "> 300")
 xdo("mousemove", "600", "400", "click", "5", "click", "5", "click", "5")
-time.sleep(0.6)
+x11drv.settle(0.6)
 im15 = shot("kit-live-15-docs-scrolled")
 chk("the wheel scrolls the Markdown page", im15.tobytes() != im14.tobytes())
 
 # idle: no CPU when nothing moves (toasts have expired after 5 s)
 xdo("mousemove", "1050", "700")
-time.sleep(6.0)
+x11drv.settle(6.0)
 t0 = cpu_ticks(app.pid)
-time.sleep(2.0)
+x11drv.settle(2.0)  #KEEP
 t1 = cpu_ticks(app.pid)
 chk("an idle window uses (almost) no CPU: <= 10 ticks in 2 s", t1 - t0 <= 10, t1 - t0, "<= 10")
 

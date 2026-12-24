@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: MPL-2.0
 import os, shutil, subprocess, sys, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # also under python3 -I
+import x11drv  # noqa: E402
+
 PROG = sys.argv[1]
 for tool in ("Xvfb", "xdotool"):
     if shutil.which(tool) is None:
@@ -49,16 +52,17 @@ try:
         if os.path.exists("/tmp/.X11-unix/X%d" % n):
             break
         time.sleep(0.05)
-    prog = subprocess.Popen([PROG], env=env, stdout=subprocess.PIPE, text=True)
+    prog = subprocess.Popen([PROG, "--attended"], env=env, stdout=subprocess.PIPE, text=True)
     check("main window appears", wait_for(env, "Live main", True, 10))
     check("child window appears", wait_for(env, "Live child", True, 10))
     check("both windows exist together", bool(windows(env, "Live main")) and bool(windows(env, "Live child")))
     child = windows(env, "Live child")[0]
-    time.sleep(0.5)
+    x11drv.watch(prog)
+    x11drv.settle(0.5)
     subprocess.run(["xdotool", "mousemove", "--window", child, "150", "80", "click", "1"], env=env)
     check("clicking the child's button closes the child window", wait_for(env, "Live child", False, 10))
     check("main window stays after the child closed", bool(windows(env, "Live main")))
-    out, _ = prog.communicate(timeout=30)
+    out, _ = prog.communicate(timeout=180)
     check("program exits with 0", prog.returncode == 0)
     check("output order: opened, child closed, main quit",
           out.split("\n")[:3] == ["child opened", "child closed", "main quit"])

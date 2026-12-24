@@ -11,11 +11,12 @@ cleanup() {
   rm -rf "$D"
 }
 trap cleanup EXIT
+. "$R/tools/fui/wineboot.sh"
+wine_boot || exit 2
 command -v xvfb-run >/dev/null 2>&1 || { echo "appwin_wine: xvfb-run missing"; exit 77; }
 cp "$R/tools/fui/appwin_live_main.fi" "$D/live_main.fi"
 FIRNLIB=$R/lib $FIRNC --opt-level=dev --target=x86_64-windows -o "$D/live.exe" "$D/live_main.fi" || exit 2
 cat > "$D/go.sh" <<'INNER'
-/usr/lib/wine/wine64 wineboot -i >/dev/null 2>&1
 timeout 60 /usr/lib/wine/wine64 "$1" 2>&1
 INNER
 timeout 150 xvfb-run -a -s "-screen 0 1280x800x24" bash "$D/go.sh" "$D/live.exe" >"$D/out.txt"

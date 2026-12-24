@@ -72,9 +72,10 @@ class Session:
         self.srv = srv
         log = open(path("app.log"), "w")
         self.proc = subprocess.Popen([PROGRAM, "--shell", SHELL] + extra, env=srv.env, stdout=log, stderr=log)
+        x11drv.watch(self.proc)
         self.wid = srv.find_window(WINDOW_TITLE)
         srv.focus(self.wid)
-        time.sleep(0.5)
+        x11drv.settle(0.5)
         self.cell = None
 
     def shot(self, name):
@@ -95,7 +96,7 @@ class Session:
 
     def park_cursor(self, col, row):
         self.srv.line("printf '\\033[2J\\033[%d;%dH'; read x" % (row + 1, col + 1))
-        time.sleep(0.4)
+        x11drv.settle(0.4)
         box = self.cursor_box("calibrate")
         self.srv.key("Return")
         return box
@@ -144,7 +145,7 @@ def check_keys(s):
     s.srv.line("cat -v > %s" % path("keys"))
     for key, _ in KEY_CASES:
         s.srv.key(key, "Return")
-    time.sleep(0.3)
+    x11drv.settle(0.3)
     s.srv.key("ctrl+d")
     got = read("keys").split("\n")
     for i, (key, want) in enumerate(KEY_CASES):
@@ -156,12 +157,12 @@ def check_resize(s):
     s.srv.line("stty size > %s" % path("size0"))
     rows0, cols0 = [int(v) for v in read("size0").split()]
     s.srv.resize(s.wid, 700, 420)
-    time.sleep(1.0)
+    x11drv.settle(1.0)
     s.srv.line("stty size > %s" % path("size1"))
     rows1, cols1 = [int(v) for v in read("size1").split()]
     chk("resize smaller: rows and cols shrink", rows1 < rows0 and cols1 < cols0, (rows1, cols1), "< %s" % ((rows0, cols0),))
     s.srv.resize(s.wid, 1000, 700)
-    time.sleep(1.0)
+    x11drv.settle(1.0)
     s.srv.line("stty size > %s" % path("size2"))
     rows2, cols2 = [int(v) for v in read("size2").split()]
     chk("resize larger: rows and cols grow", rows2 > rows0 and cols2 > cols0, (rows2, cols2), "> %s" % ((rows0, cols0),))
@@ -171,7 +172,7 @@ def check_resize(s):
 def prepare_row_text(s):
     cell = s.calibrate()
     s.srv.line("printf '\\033[2J\\033[3;1HSELECTME1234'; read x")
-    time.sleep(0.5)
+    x11drv.settle(0.5)
     return cell
 
 
@@ -183,19 +184,19 @@ def check_selection_and_copy(s):
     x, y = s.center(3, 2)
     s.srv.click(x, y, repeat=2)
     s.srv.key("ctrl+shift+c")
-    time.sleep(0.3)
+    x11drv.settle(0.3)
     chk("double click selects a word, Ctrl+Shift+C copies", s.srv.get_clipboard() == "SELECTME1234",
         s.srv.get_clipboard(), "SELECTME1234")
     s.shot("selection")
     s.srv.click(x, y, repeat=3)
     s.srv.key("ctrl+shift+c")
-    time.sleep(0.3)
+    x11drv.settle(0.3)
     chk("triple click selects the line", s.srv.get_clipboard().strip() == "SELECTME1234", s.srv.get_clipboard(), "SELECTME1234")
     x0, y0 = s.edge(0, 2, 0.1)
     x1, y1 = s.edge(5, 2, 0.5)
     s.srv.drag(x0, y0, x1, y1)
     s.srv.key("ctrl+shift+c")
-    time.sleep(0.3)
+    x11drv.settle(0.3)
     chk("mouse drag selects the dragged cells", s.srv.get_clipboard() == "SELECT", s.srv.get_clipboard(), "SELECT")
     s.srv.key("Return")
 
@@ -204,12 +205,12 @@ def check_paste(s):
     s.srv.line("cat > %s" % path("pasted"))
     s.srv.set_clipboard("PASTE-ME-OK\n")
     s.srv.key("ctrl+shift+v")
-    time.sleep(0.5)
+    x11drv.settle(0.5)
     s.srv.key("ctrl+d")
     chk("Ctrl+Shift+V pastes the clipboard", read("pasted") == "PASTE-ME-OK\n", read("pasted"), "PASTE-ME-OK\n")
     s.srv.line("printf '\\033[?2004h'; cat -v > %s" % path("bracketed"))
     s.srv.key("ctrl+shift+v")
-    time.sleep(0.5)
+    x11drv.settle(0.5)
     s.srv.key("ctrl+d", "ctrl+d")
     s.srv.line("printf '\\033[?2004l'")
     want = "^[[200~PASTE-ME-OK\n^[[201~"
@@ -218,7 +219,7 @@ def check_paste(s):
 
 def check_mouse_reports(s):
     s.srv.line("printf '\\033[?1000h\\033[?1006h'; cat -v > %s" % path("mouse"))
-    time.sleep(0.5)
+    x11drv.settle(0.5)
     x, y = s.center(10, 5)
     s.srv.click(x, y)
     s.srv.click(x, y, mods=("ctrl",))
@@ -232,33 +233,33 @@ def check_mouse_reports(s):
 
 def check_wheel(s):
     s.srv.line("seq 1 300")
-    time.sleep(0.8)
+    x11drv.settle(0.8)
     base = s.shot("scroll_bottom")
     s.srv.move(*s.center(10, 5))
     for _ in range(10):
         s.srv.xdo("click", "4")
         time.sleep(0.05)
-    time.sleep(0.4)
+    x11drv.settle(0.4)
     up = s.shot("scroll_up")
     chk("wheel up scrolls into the scrollback", not same(base, up))
     for _ in range(10):
         s.srv.xdo("click", "5")
         time.sleep(0.05)
-    time.sleep(0.4)
+    x11drv.settle(0.4)
     chk("wheel down returns to the live screen", same(base, s.shot("scroll_back")))
 
 
 def check_alt_screen(s):
     s.srv.line("printf '\\033[2J\\033[HMARK-ROW-ZERO\\n'")
-    time.sleep(0.5)
+    x11drv.settle(0.5)
     ox, oy, cw, ch = s.cell
     row0 = (0, oy, SCREEN_W, oy + ch)
     before = s.shot("alt_before")
     s.srv.line("printf '\\033[?1049h\\033[HALT-SCREEN'; sleep 3; printf '\\033[?1049l'")
-    time.sleep(1.0)
+    x11drv.settle(1.0)
     during = s.shot("alt_during")
     chk("alternate screen replaces the content", not same(before, during, row0))
-    time.sleep(3.5)
+    x11drv.settle(3.5)
     after = s.shot("alt_after")
     chk("leaving the alternate screen restores it", same(before, after, row0))
 
@@ -266,11 +267,11 @@ def check_alt_screen(s):
 def check_pager(s):
     s.srv.line("seq 1 200 > %s" % path("lines"))
     s.srv.line("less %s" % path("lines"))
-    time.sleep(0.8)
+    x11drv.settle(0.8)
     shown = s.shot("less")
     s.srv.key("space")
     s.srv.key("q")
-    time.sleep(0.5)
+    x11drv.settle(0.5)
     s.srv.line("echo after-less > %s" % path("o2"))
     chk("pager runs and returns to the shell", read("o2") == "after-less\n", read("o2"), "after-less\n")
     chk("pager drew its own screen", len(shown.getcolors(maxcolors=1 << 20) or []) > 4)
@@ -287,7 +288,7 @@ def check_exit(s):
 
 def check_idle(s):
     before = x11drv.cpu_ticks(s.proc.pid)
-    time.sleep(3.0)
+    time.sleep(3.0)  # measurement window
     used = x11drv.cpu_ticks(s.proc.pid) - before
     chk("idle without blink costs no CPU", used <= IDLE_TICKS_MAX, used, "<= %d ticks" % IDLE_TICKS_MAX)
 
@@ -296,7 +297,7 @@ def check_blink(srv):
     s = Session(srv, [])
     try:
         s.srv.key("a")
-        time.sleep(0.6)
+        x11drv.settle(0.6)
         cell = None
         for _ in range(BLINK_PROBES):
             cell = s.cursor_box("blink")

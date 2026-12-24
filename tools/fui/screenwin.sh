@@ -9,11 +9,14 @@ trap 'rm -rf "$D"' EXIT
 APPS=${APPS:-"settings form"}
 OPT=dev bash "$R/tools/fui/screenwin/pack.sh" "$D/win" $APPS || exit 2
 export WINEPREFIX=$D/wp WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=d" DISPLAY=
+. "$R/tools/fui/wineboot.sh"
+wine_boot || exit 2
 bad=0
 for a in $APPS; do
     FIRNLIB=$R/lib $FIRNC --opt-level=dev -o "$D/$a" "$R/examples/fui_apps/$a/main.fi" || exit 2
     (cd "$D" && FIRNLIB=$R/lib ./$a --theme dark --shot "$D/$a.lin.png") || bad=1
-    (cd "$D/win" && timeout 150 /usr/lib/wine/wine64 $a.exe --theme dark --shot "$D/$a.win.png") >/dev/null 2>&1 || bad=1
+    (cd "$D/win" && timeout 150 /usr/lib/wine/wine64 $a.exe --theme dark --shot "$D/$a.win.png") >/dev/null 2>&1 \
+        || { echo "SCREENWIN $a did not finish under Wine (rc=$?)"; bad=1; continue; }
     if cmp -s "$D/$a.lin.png" "$D/$a.win.png"; then echo "SCREENWIN $a identical"; else echo "SCREENWIN $a DIFFERS"; bad=1; fi
 done
 echo "SCREENWIN bad=$bad"

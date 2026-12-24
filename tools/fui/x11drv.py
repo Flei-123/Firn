@@ -140,13 +140,22 @@ def watch(process):
     _watched.append(process)
 
 
-def _activity(process):
-    """(is running or waiting for the disk, CPU ticks); None once the program has ended."""
-    if process.poll() is not None:
-        return None
+def _family(pid):
+    """The process and everything it started (a terminal's shell and pager belong to it)."""
+    yield pid
     try:
-        state = open("/proc/%d/stat" % process.pid).read().rsplit(")", 1)[1].split()[0]
-        return state in ("R", "D"), cpu_ticks(process.pid)
+        children = open("/proc/%d/task/%d/children" % (pid, pid)).read().split()
+    except FileNotFoundError:
+        return
+    for child in children:
+        yield from _family(int(child))
+
+
+def _activity(pid):
+    """(pid, is running or waiting for the disk, CPU ticks); None once the process has ended."""
+    try:
+        state = open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[0]
+        return pid, state in ("R", "D"), cpu_ticks(pid)
     except FileNotFoundError:
         return None
 
@@ -158,13 +167,24 @@ def settle(pause):
     end = time.time() + IDLE_TIMEOUT_S
     last, since = None, time.time()
     while time.time() < end:
-        now = [a for a in map(_activity, _watched) if a is not None]
-        ticks = [t for _, t in now]
-        if any(busy for busy, _ in now) or ticks != last:
+        pids = [pid for process in _watched if process.poll() is None for pid in _family(process.pid)]
+        now = [a for a in map(_activity, pids) if a is not None]
+        ticks = [(pid, used) for pid, _, used in now]
+        if any(busy for _, busy, _ in now) or ticks != last:
             last, since = ticks, time.time()
         elif time.time() - since >= IDLE_QUIET_S:
             return
         time.sleep(0.02)
+
+
+def picture_when(capture, ready, seconds=10.0):
+    """The first picture that satisfies ready, else the last one, for the check to judge (a toast expires)."""
+    end = time.time() + seconds
+    while True:
+        image = capture()
+        if ready(image) or time.time() >= end:
+            return image
+        time.sleep(0.1)
 
 
 def wait_for(predicate, seconds=5.0, step=0.05):
