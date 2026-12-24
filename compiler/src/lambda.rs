@@ -562,6 +562,7 @@ fn ask_checker(prog: &Program) -> Probe {
     Probe {
         targets: crate::impls::log_take().into_iter().collect(),
         results: crate::fnval::log_results_take(),
+        sources: crate::forloop::take_sources(),
     }
 }
 
@@ -690,7 +691,26 @@ fn block(cx: &mut Cx, b: &mut Block) {
     cx.scopes.pop();
 }
 
+/// `for x in value`: walk the source first, then let its type pick the loop.
+fn over(cx: &mut Cx, s: &mut Stmt) {
+    let Stmt::For { start, .. } = s else { return };
+    want(cx, start, None);
+    let source = match expr_ty(cx, start) {
+        Some(t) => crate::forloop::Source::of(&strip(t)),
+        None => cx.probe.and_then(|p| p.sources.get(&start.id).cloned()).unwrap_or(crate::forloop::Source::Unknown),
+    };
+    let facts = crate::forloop::Facts { source, returns: cx.rets, vecs: cx.elems, last: cx.last_round };
+    if !crate::forloop::resolve(s, &facts, &mut cx.next) {
+        cx.unsolved = true;
+        return;
+    }
+    stmt(cx, s);
+}
+
 fn stmt(cx: &mut Cx, s: &mut Stmt) {
+    if matches!(s, Stmt::For { name, .. } if crate::forloop::is_marker(name)) {
+        return over(cx, s);
+    }
     match s {
         Stmt::Let { name, ty, init, .. } if is_coll_marker(ty) => {
             // r751: the type arrives with the push inside the loops that follow

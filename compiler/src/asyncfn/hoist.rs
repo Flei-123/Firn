@@ -21,6 +21,10 @@ impl Hoist {
         self.next_id
     }
 
+    pub(super) fn ids_mut(&mut self) -> &mut u32 {
+        &mut self.next_id
+    }
+
     /// A new expression node with an id of its own.
     pub(super) fn expr_of(&mut self, span: Span, kind: ExprKind) -> Expr {
         let id = self.next_id;

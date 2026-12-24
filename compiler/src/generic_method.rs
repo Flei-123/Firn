@@ -29,6 +29,8 @@ pub(crate) struct Probe {
     pub(crate) targets: HashMap<ExprId, String>,
     /// lambda id -> type of its result expression
     pub(crate) results: HashMap<u32, TypeExpr>,
+    /// source expression of a `for` -> its type (forloop/)
+    pub(crate) sources: HashMap<ExprId, crate::forloop::Source>,
 }
 
 pub(crate) fn register(p: &mut Parser, base: &str, mut params: Vec<TyParam>, own: Vec<TyParam>, decl: FnDecl) {

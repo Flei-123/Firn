@@ -79,7 +79,9 @@ fn methods(p: &mut Parser, base: &str, self_ty: &str, tsp: Span, params: &[TyPar
         let Some((decl, own)) = impls::method(p, base, self_ty, tsp, false) else {
             return false;
         };
-        if own.is_empty() {
+        // a method that nests its own type (`Iter[S] -> Iter[Filter[S]]`) would expand
+        // forever with the instance: it is made only when it is called
+        if own.is_empty() && !sema_generic::grows_its_type(base, &decl) {
             register(p, base, params, decl);
         } else {
             crate::generic_method::register(p, base, params.to_vec(), own, decl);

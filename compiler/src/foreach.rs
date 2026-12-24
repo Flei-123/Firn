@@ -1,47 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
-//! **ROUND REF4 -- `for x in array { ... }`** (element iteration).
+//! **Sequences under `for`** (arrays, `Vec[T]`, `str`): the intrinsic `__each_len` and
+//! the element access of the hidden loop counter. The loops themselves are built by
+//! `forloop/`, which decides how a source is walked.
 //!
-//! ```firn
-//! var sum: i64 = 0
-//! for x in values {        // values: [i64; 8]  (or a `&[i64; 8]` parameter)
-//!     sum += x
-//! }
-//! ```
+//! `x` in `for x in v` is a COPY of the element; a `str` yields its bytes. The hidden
+//! index, and ONLY it (`__each#..`), may index a `Vec` or `str`: `v[i]` written by hand
+//! stays an error, because this element access has no bounds check. Do not push to or
+//! clear the sequence inside the body.
 //!
-//! The parser turns it into the counting loop the language already has:
-//!
-//! ```firn
-//! for __each#L_C in 0 as usize..__each_len(values) {
-//!     let x = values[__each#L_C]
-//!     ...
-//! }
-//! ```
-//!
-//! `x` is an ordinary immutable `let`: a COPY of the element (so the element
-//! type must be trivial -- a value with a `drop` cannot be moved out of an
-//! array, and `moves.rs` says so). `__each_len(a)` is the one new intrinsic: the
-//! length of an array (or of an array behind a reference parameter), a
-//! constant of type `usize` -- nothing is computed at run time. Because the
-//! array expression appears twice it must be a PLACE without calls: a name,
-//! a field path, `*p`, or an index by a name / number. Anything else is a
-//! syntax error that tells the author to name the array first.
-//!
-//! **Vec and str (r664, vspy-fnc).** The same desugar also walks a
-//! `Vec[T]` (element copy, `T` scalar or plain struct) and a `str`/`Span`
-//! (the bytes, `u8`; NOT code points: decode with `str.utf8` if needed).
-//! The hidden loop index may index such a sequence -- and ONLY the hidden
-//! index (`__each#..`): `v[i]` written by hand stays an error, because this
-//! element access has no bounds check. The length is read once when the loop
-//! starts; do not push to or clear the Vec inside the body.
-//!
-//! `continue` and `break` work as in every other `for` (the hidden counter is
-//! raised in the step block of the loop).
+//! The second half is the slice sugar of `Vec[T]` (r728, r738).
 
 use crate::ast::*;
 use crate::diag::Span;
 use crate::fir::{BinOp as FBin, FTy, Op, Val};
 use crate::lower::Lower;
-use crate::parser::{Parser, TuplePat};
+use crate::parser::Parser;
 use crate::sema::Checker;
 use crate::types::Type;
 
@@ -134,182 +107,6 @@ pub(crate) fn seq_words(lo: &mut Lower, base: &Expr) -> Option<(Val, Val)> {
     Some((data, len))
 }
 
-/// Is `e` a place that may be evaluated twice (no calls, no side effects)?
-fn place_ok(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Ident(_) => true,
-        ExprKind::Field(b, ..) => place_ok(b),
-        ExprKind::Unary(UnOp::Deref, b) => place_ok(b),
-        ExprKind::Index(b, i) => {
-            place_ok(b) && matches!(i.kind, ExprKind::Ident(_) | ExprKind::Int(_))
-        }
-        _ => false,
-    }
-}
-
-/// A copy of a place with FRESH expression ids (the type table is keyed by id).
-fn reid(p: &mut Parser, e: &Expr) -> Expr {
-    let kind = match &e.kind {
-        ExprKind::Ident(n) => ExprKind::Ident(n.clone()),
-        ExprKind::Int(v) => ExprKind::Int(*v),
-        ExprKind::Field(b, f, sp) => ExprKind::Field(Box::new(reid(p, b)), f.clone(), *sp),
-        ExprKind::Unary(op, b) => ExprKind::Unary(*op, Box::new(reid(p, b))),
-        ExprKind::Index(b, i) => ExprKind::Index(Box::new(reid(p, b)), Box::new(reid(p, i))),
-        other => other.clone(),
-    };
-    p.mk(e.span, kind)
-}
-
-/// `for name in arr { body }` -- called by `Parser::for_stmt` once the body is
-/// parsed. Returns the desugared counting loop.
-pub(crate) fn build(
-    p: &mut Parser,
-    name: String,
-    name_span: Span,
-    arr: Expr,
-    body: Block,
-    start: Span,
-) -> Stmt {
-    // The loop reads the sequence twice: anything but a place (a call, a
-    // literal) is bound once around the loop first.
-    if !place_ok(&arr) {
-        return over_temporary(p, name, name_span, arr, body, start);
-    }
-    let idx = format!("{}{}_{}", HIDDEN, start.line, start.col);
-    let arr_len = reid(p, &arr);
-    let len = p.mk(arr.span, ExprKind::Call(LEN.to_string(), vec![arr_len], arr.span));
-    let lit = p.mk(arr.span, ExprKind::Int(0));
-    let zero = p.mk(
-        arr.span,
-        ExprKind::Cast(Box::new(lit), TypeExpr::Named("usize".to_string(), arr.span)),
-    );
-    let base = reid(p, &arr);
-    let at = p.mk(name_span, ExprKind::Ident(idx.clone()));
-    let elem = p.mk(arr.span, ExprKind::Index(Box::new(base), Box::new(at)));
-    let bind = Stmt::Let { name, mutable: false, ty: None, init: elem, span: name_span };
-    let mut stmts = Vec::with_capacity(body.stmts.len() + 1);
-    stmts.push(bind);
-    stmts.extend(body.stmts);
-    let body = Block { stmts, span: body.span, end: body.end };
-    Stmt::For {
-        name: idx,
-        start: zero,
-        end: len,
-        body,
-        inclusive: false,
-        name_span,
-        span: start,
-    }
-}
-
-/// `{ let __seq = arr; for name in __seq { body } }`
-fn over_temporary(p: &mut Parser, name: String, name_span: Span, arr: Expr, body: Block, start: Span) -> Stmt {
-    let tmp = format!("__seq#{}_{}", start.line, start.col);
-    let span = arr.span;
-    let held = p.mk(span, ExprKind::Ident(tmp.clone()));
-    let bind = Stmt::Let { name: tmp, mutable: false, ty: None, init: arr, span };
-    let end = body.end;
-    let walk = build(p, name, name_span, held, body, start);
-    Stmt::Block(Block { stmts: vec![bind, walk], span: start, end })
-}
-
-/// r666 / r708 -- `for (i, x) in enumerate(v)`, `for (x, y) in zip(a, b)` and
-/// `for (a, b) in vec_of_tuples`.
-///
-/// ```firn
-/// for __each#L_C in 0 as usize..__each_len(v) {
-///     let i = __each#L_C        // usize
-///     let x = v[__each#L_C]     // x may be a nested pattern: `(i, (a, b))`
-///     ...
-/// }
-/// ```
-/// `zip` walks to the SHORTER length (`if la < lb { la } else { lb }`). Without
-/// `enumerate`/`zip` the whole pattern is the pattern of the element (a
-/// tuple): `let __tup#k#n = v[__each#L_C]` then one `let` per name. Every
-/// sequence must be a place without calls, as with `for x in v`. The hidden
-/// bindings are made BEFORE the body is parsed (the `__tup#` numbers run in
-/// source order, like firnc1).
-pub(crate) fn build_pair(p: &mut Parser, pat: TuplePat, src: Expr, start: Span) -> Stmt {
-    let (fname, fargs) = match &src.kind {
-        ExprKind::Call(n, a, _) => (n.clone(), a.clone()),
-        _ => (String::new(), Vec::new()),
-    };
-    let parts: Vec<TuplePat> = match &pat {
-        TuplePat::Tuple(e, _) => e.clone(),
-        _ => Vec::new(),
-    };
-    let is_enum = fname == "enumerate" && fargs.len() == 1 && parts.len() == 2;
-    let is_zip = fname == "zip" && fargs.len() == 2 && parts.len() == 2;
-    // the sequences that are read more than once
-    let seqs: Vec<Expr> = if is_enum || is_zip { fargs.clone() } else { vec![src.clone()] };
-    let mut ok = true;
-    for a in &seqs {
-        if !place_ok(a) {
-            ok = false;
-            p.dg.error_note(
-                a.span,
-                "'for ... in' needs a sequence variable",
-                "name the sequence first (`let a = ...`): the loop reads it more than once, so it \
-                 must be a name, a field path or `*p`, never a call",
-            );
-        }
-    }
-    if !ok {
-        let _ = p.for_pair_body();
-        return Stmt::Error(start);
-    }
-    let sp = src.span;
-    let idx = format!("{}{}_{}", HIDDEN, start.line, start.col);
-    let len_of = |p: &mut Parser, a: &Expr| {
-        let r = reid(p, a);
-        p.mk(sp, ExprKind::Call(LEN.to_string(), vec![r], sp))
-    };
-    let len = if is_zip {
-        let la = len_of(p, &seqs[0]);
-        let lb = len_of(p, &seqs[1]);
-        let la2 = len_of(p, &seqs[0]);
-        let lb2 = len_of(p, &seqs[1]);
-        let cond = p.mk(sp, ExprKind::Binary(BinOp::Lt, Box::new(la), Box::new(lb)));
-        p.mk(sp, ExprKind::IfElse(Box::new(cond), Box::new(la2), Box::new(lb2)))
-    } else {
-        len_of(p, &seqs[0])
-    };
-    let lit = p.mk(sp, ExprKind::Int(0));
-    let zero = p.mk(sp, ExprKind::Cast(Box::new(lit), TypeExpr::Named("usize".to_string(), sp)));
-    let mut stmts: Vec<Stmt> = Vec::new();
-    let elem_at = |p: &mut Parser, k: usize| {
-        let base = reid(p, &seqs[k]);
-        let i2 = p.mk(sp, ExprKind::Ident(idx.clone()));
-        p.mk(sp, ExprKind::Index(Box::new(base), Box::new(i2)))
-    };
-    if is_enum {
-        let init = p.mk(sp, ExprKind::Ident(idx.clone()));
-        p.bind_pat(&parts[0], init, &mut stmts);
-        let elem = elem_at(p, 0);
-        p.bind_pat(&parts[1], elem, &mut stmts);
-    } else if is_zip {
-        for k in 0..2 {
-            let elem = elem_at(p, k);
-            p.bind_pat(&parts[k], elem, &mut stmts);
-        }
-    } else {
-        let elem = elem_at(p, 0);
-        p.bind_pat(&pat, elem, &mut stmts);
-    }
-    let body = p.for_pair_body();
-    stmts.extend(body.stmts);
-    let body = Block { stmts, span: body.span, end: body.end };
-    Stmt::For {
-        name: idx,
-        start: zero,
-        end: len,
-        body,
-        inclusive: false,
-        name_span: sp,
-        span: start,
-    }
-}
-
 /// `// HOOK foreach` in `sema::Checker::call` -- the type of `__each_len(a)`.
 pub(crate) fn hook_call(ck: &mut Checker, name: &str, args: &[Expr], espan: Span) -> Option<Type> {
     if name != LEN {
@@ -332,7 +129,7 @@ pub(crate) fn hook_call(ck: &mut Checker, name: &str, args: &[Expr], espan: Span
         ck.dg.error_note(
             args[0].span,
             format!("'for ... in' needs an array, found {}", ck.tcx.name_of(&t)),
-            "the element loop walks a fixed size array `[T; N]`; for other sequences use an index loop",
+            "`for` walks a range, an array, a `Vec`, a `str`, or a value with `next` or `iter`",
         );
         let _ = espan;
         return Some(Type::Error);

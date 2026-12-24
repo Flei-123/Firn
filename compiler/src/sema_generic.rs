@@ -272,6 +272,17 @@ pub(crate) fn add_method_template(base: &str, method: &str, key: String, tpl: Fn
 
 /// Stores a method with its own type parameters (`Vec__map` = `[T, U]`). Unlike
 /// `add_method_template` it is not expanded with the struct instance: the call decides.
+/// Does the signature of this method of `base` name `base` around another generic instance?
+pub(crate) fn grows_its_type(base: &str, decl: &FnDecl) -> bool {
+    let grows = |t: &TypeExpr| {
+        let TypeExpr::Named(n, _) = t else { return false };
+        instantiation(n).is_some_and(|i| {
+            i.base == base && i.args.iter().any(|a| matches!(a, TypeExpr::Named(a, _) if instantiation(a).is_some()))
+        })
+    };
+    decl.params.iter().map(|p| &p.ty).chain(decl.ret.iter()).any(grows)
+}
+
 pub(crate) fn add_generic_method(method: &str, key: String, tpl: FnTemplate) -> bool {
     REG.with(|r| {
         let mut reg = r.borrow_mut();

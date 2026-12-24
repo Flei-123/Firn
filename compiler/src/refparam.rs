@@ -210,6 +210,13 @@ fn stmt(cx: &mut Ctx, s: &mut Stmt) {
                 expr(cx, v);
             }
         }
+        // a marker loop walks its sources where they are: `for x in a` means `*a`
+        Stmt::For { name, start, body, .. } if crate::forloop::is_marker(name) => {
+            for walked in crate::forloop::walked_mut(start) {
+                auto_deref_base(cx, walked, false);
+            }
+            block(cx, body);
+        }
         Stmt::For { name, start, end, body, name_span, .. } => {
             shadow_check(cx, name, *name_span);
             expr(cx, start);

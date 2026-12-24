@@ -2269,7 +2269,7 @@ compute it",
             return Stmt::Error(start);
         }
         self.comp_for_pair = comp;
-        crate::foreach::build_pair(self, pat, src, start)
+        crate::forloop::over_pattern(self, pat, src, start)
     }
 
     /// The body block of a `for` with a tuple pattern (called by `foreach`
@@ -2332,7 +2332,7 @@ compute it",
             self.loop_depth += 1;
             let body = if comp { self.coll_clauses() } else { self.block("after 'for ... in array'") };
             self.loop_depth -= 1;
-            return crate::foreach::build(self, name, name_span, from, body, start);
+            return crate::forloop::over_name(self, name, name_span, from, body, start);
         }
         if !self.expect(TokKind::DotDot, "between start and end of the range") {
             self.recovering = false;

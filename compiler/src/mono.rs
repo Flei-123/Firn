@@ -45,6 +45,8 @@ pub fn expand(prog: &mut Program, dg: &mut Diags) {
         if !done.insert(mangled.clone()) {
             continue;
         }
+        // an instance found inside another one must be known to later inference, too
+        sema_generic::record_inst(&mangled, inst.clone());
         count += 1;
         if count > MAX_INSTANCES {
             dg.error(
@@ -91,6 +93,7 @@ pub fn expand_late(prog: &mut Program, dg: &mut Diags) {
         if !inst.is_fn && crate::sema_match::enum_by_name(&mangled).is_some() {
             continue;
         }
+        sema_generic::record_inst(&mangled, inst.clone());
         if inst.is_fn {
             expand_fn(prog, dg, &fnames, &mangled, &inst, &mut queue, &mut next_id);
         } else {
