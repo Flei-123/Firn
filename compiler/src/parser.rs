@@ -1306,6 +1306,9 @@ impl<'a> Parser<'a> {
                         .collect();
                     return self.mk(sp, ExprKind::StructLit(crate::ast::TUPLE_LIT.to_string(), fields, start));
                 }
+                if self.at(&TokKind::DotDot) && !self.recovering {
+                    return crate::forloop::range_value(self, start, e);
+                }
                 self.close(TokKind::RParen, "after the parenthesized expression");
                 e
             }

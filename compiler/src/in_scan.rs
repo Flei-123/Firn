@@ -40,9 +40,70 @@ fn is_word(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
 
+/// Methods and names that need `std.iter`; adapters that `Vec` has itself (`map`,
+/// `filter`) come with them through the chain that starts it.
+const CHAIN_STARTS: [&[u8]; 11] = [
+    b"iter", b"chunks", b"windows", b"enumerate", b"zip", b"rev", b"step_by", b"flat_map", b"chain",
+    b"take_while", b"skip_while",
+];
+const ITERATOR_NAME: &[u8] = b"Iterator";
+
+const HASHED_TYPES: [&[u8]; 5] = [b"Map", b"Set", b"Dict", b"BMap", b"BSet"];
+
+/// Does a source name a hashed collection and walk something? Then `std.mapiter` is loaded.
+pub(crate) fn walks_hashed(b: &[u8]) -> bool {
+    let words = || b.split(|&c| !is_word(c));
+    words().any(|w| HASHED_TYPES.contains(&w)) && (words().any(|w| w == b"for") || starts_chain(b))
+}
+
+/// Does a source start a chain (`v.iter()`, `(a..b).rev()`) or declare an `Iterator`?
+pub(crate) fn starts_chain(b: &[u8]) -> bool {
+    // one entry per open parenthesis: does it hold a range?
+    let mut parens: Vec<bool> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let skipped_quote = c == b'\'' || (c == b'"' && (i == 0 || b[i - 1] != b'f'));
+        if b[i..].starts_with(b"//") {
+            i = b[i..].iter().position(|&x| x == b'\n').map_or(b.len(), |n| i + n);
+        } else if skipped_quote {
+            i = crate::prelude::skip_quoted(b, i, c);
+        } else if is_word(c) {
+            let end = b[i..].iter().position(|&x| !is_word(x)).map_or(b.len(), |n| i + n);
+            let word = &b[i..end];
+            let method = i > 0 && b[i - 1] == b'.' && b.get(end) == Some(&b'(');
+            if word == ITERATOR_NAME || (method && CHAIN_STARTS.contains(&word)) {
+                return true;
+            }
+            i = end;
+        } else {
+            if c == b'(' {
+                parens.push(false);
+            } else if c == b')' && parens.pop() == Some(true) && b.get(i + 1) == Some(&b'.') {
+                return true;
+            } else if b[i..].starts_with(b"..") {
+                if let Some(range) = parens.last_mut() {
+                    *range = true;
+                }
+                i += 1;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
-    use super::tests_membership;
+    use super::{starts_chain, tests_membership};
+
+    #[test]
+    fn chains_are_seen() {
+        assert!(starts_chain(b"let w = v.iter().map(f)"));
+        assert!(starts_chain(b"for i in (0..3).rev() {}"));
+        assert!(starts_chain(b"impl Iterator for Nat {}"));
+        assert!(!starts_chain(b"for i in (0)..3 { a.map(f) } // v.iter()"));
+    }
 
     #[test]
     fn only_the_operator_counts() {

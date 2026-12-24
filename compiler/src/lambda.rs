@@ -691,6 +691,15 @@ fn block(cx: &mut Cx, b: &mut Block) {
     cx.scopes.pop();
 }
 
+/// `x.map(f)` on a plain iterator goes through `IterPipe` (forloop/adapt.rs).
+fn adapt(cx: &mut Cx, name: &str, args: &mut [Expr]) {
+    let Some(method) = crate::impls::method_name(name) else { return };
+    let Some(receiver) = args.first_mut().filter(|_| crate::forloop::is_adapter(method)) else { return };
+    want(cx, receiver, None);
+    let Some(TypeExpr::Named(owner, _)) = expr_ty(cx, receiver).map(strip) else { return };
+    cx.pending |= crate::forloop::wrap(method, &owner, cx.rets, receiver, &mut cx.next);
+}
+
 /// `for x in value`: walk the source first, then let its type pick the loop.
 fn over(cx: &mut Cx, s: &mut Stmt) {
     let Stmt::For { start, .. } = s else { return };
@@ -1107,6 +1116,7 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
             // argument: the type arguments come from the other arguments.
             let mut inferred: Option<Vec<TypeExpr>> = None;
             let fn_value_arg = args.iter().any(|a| generic_fn_value(cx, a).is_some());
+            adapt(cx, name, args);
             // r1746: the receiver type of a generic method decides its signature
             let generic_method = generic_method::is_call(name);
             if generic_method {

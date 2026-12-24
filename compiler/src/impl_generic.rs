@@ -79,9 +79,7 @@ fn methods(p: &mut Parser, base: &str, self_ty: &str, tsp: Span, params: &[TyPar
         let Some((decl, own)) = impls::method(p, base, self_ty, tsp, false) else {
             return false;
         };
-        // a method that nests its own type (`Iter[S] -> Iter[Filter[S]]`) would expand
-        // forever with the instance: it is made only when it is called
-        if own.is_empty() && !sema_generic::grows_its_type(base, &decl) {
+        if own.is_empty() && !sema_generic::made_on_call(base, &method_of(base, &decl), &decl) {
             register(p, base, params, decl);
         } else {
             crate::generic_method::register(p, base, params.to_vec(), own, decl);
@@ -92,9 +90,12 @@ fn methods(p: &mut Parser, base: &str, self_ty: &str, tsp: Span, params: &[TyPar
     }
 }
 
+fn method_of(base: &str, decl: &FnDecl) -> String {
+    decl.name[base.len() + impls::SEP.len()..].to_string()
+}
+
 fn register(p: &mut Parser, base: &str, params: &[TyParam], decl: FnDecl) {
-    let prefix = format!("{}__", base);
-    let method = decl.name[prefix.len()..].to_string();
+    let method = method_of(base, &decl);
     let key = decl.name.clone();
     let span = decl.span;
     let tpl = FnTemplate { params: params.to_vec(), decl };

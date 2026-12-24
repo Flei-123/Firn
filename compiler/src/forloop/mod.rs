@@ -7,6 +7,7 @@
 //! Every other pass can treat the marker as an ordinary loop. `#` keeps the names out of
 //! reach of source text.
 
+mod adapt;
 mod check;
 mod counted;
 mod drain;
@@ -14,8 +15,9 @@ mod head;
 mod resolve;
 mod source;
 
+pub(crate) use adapt::{is_adapter, wrap};
 pub(crate) use check::take_sources;
-pub(crate) use head::{over_name, over_pattern};
+pub(crate) use head::{over_name, over_pattern, range_value};
 pub(crate) use resolve::{assume_sequence, resolve};
 pub(crate) use source::{walked_mut, Facts, Source};
 

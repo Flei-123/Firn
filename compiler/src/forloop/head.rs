@@ -4,7 +4,11 @@
 use super::{item_name, MARKER};
 use crate::ast::*;
 use crate::diag::Span;
+use crate::lexer::TokKind;
 use crate::parser::{Parser, TuplePat};
+
+/// The constructor of `std.iter` behind `(a..b)`.
+const RANGE_FN: &str = "iter_range";
 
 /// `for name in source { body }`, called once the body is parsed.
 pub(crate) fn over_name(p: &mut Parser, name: String, name_span: Span, source: Expr, body: Block, start: Span) -> Stmt {
@@ -56,4 +60,17 @@ fn marker(p: &mut Parser, source: Expr, body: Block, name_span: Span, start: Spa
         name_span,
         span: start,
     }
+}
+
+/// `(a..b)` as a value: the start of a chain (`std.iter`). Called behind `( a`.
+pub(crate) fn range_value(p: &mut Parser, open: Span, from: Expr) -> Expr {
+    let dots = p.bump(); // '..'
+    if p.take_range_eq() {
+        p.dg.error_note(dots, "an inclusive range is no value", "write `(a..b + 1)`");
+    }
+    let to = p.nested_expr();
+    let end = p.span();
+    p.close(TokKind::RParen, "after the end of the range");
+    let span = Parser::join(open, end);
+    p.mk(span, ExprKind::Call(RANGE_FN.to_string(), vec![from, to], span))
 }

@@ -84,7 +84,12 @@ pub(crate) fn walk_of(facts: &Facts, tuple_pattern: bool) -> Walk {
     if yields_option(facts, name, NEXT) {
         return Walk::Next;
     }
-    let has = |m: &str| facts.returns.contains_key(&crate::impls::fn_name(name, m));
+    // a method that is made on call (`Map.iter`) is only known as a template of the base
+    let base = crate::sema_generic::instantiation(name).map(|i| i.base);
+    let has = |m: &str| {
+        let templated = |b: &String| crate::sema_generic::generic_method_keys(m).contains(&crate::impls::fn_name(b, m));
+        facts.returns.contains_key(&crate::impls::fn_name(name, m)) || base.as_ref().is_some_and(templated) || templated(name)
+    };
     if tuple_pattern && has(PAIRS) {
         return Walk::Method(PAIRS);
     }
