@@ -232,6 +232,8 @@ async fn main() {
 * **Cost.** Firn has no thread-local variables, so the loop and the running coroutine are found by thread id:
   one `gettid` each time a coroutine is entered or resumed and one as its body starts. An `.await` itself
   makes no system call.
+* **Worker threads.** Each thread has its own loop. A thread that used it calls `fut.shutdown()` before it
+  ends; at most 256 threads can hold one at the same time.
 * **Ownership.** `.await`, `block_on`, `fut_take`, `cancel` and the combinators consume the future. A future
   that is never awaited or cancelled runs to its end and keeps its memory.
 * **Cancellation.** A future that loses a race or a timeout, or that is given to `fut.cancel[T](f)`, stops at
