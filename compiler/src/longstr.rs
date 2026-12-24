@@ -22,7 +22,10 @@ fn quotes(src: &[char], at: usize, n: usize) -> bool {
     (at..at + n).all(|i| src.get(i) == Some(&'"'))
 }
 
-fn unclosed(pos: usize, end: usize, closer: &str) -> Lexed {
+/// The lexer resumes after the opening line, as for `"`: swallowing the rest of
+/// the file would add a second error about the block that never ends.
+fn unclosed(src: &[char], pos: usize, closer: &str) -> Lexed {
+    let end = src[pos..].iter().position(|&c| c == '\n').map_or(src.len(), |n| pos + n);
     let msg = format!("string literal without a closing {}", closer);
     (LitKind::Str, Err(LitError { off: 0, msg }), end - pos)
 }
@@ -38,7 +41,7 @@ fn raw(src: &[char], pos: usize) -> Option<Lexed> {
     }
     let closes = |i: usize| src[i] == '"' && (1..=hashes).all(|k| src.get(i + k) == Some(&'#'));
     let Some(end) = (open + 1..src.len()).find(|&i| closes(i)) else {
-        return Some(unclosed(pos, src.len(), &format!("\"{}", "#".repeat(hashes))));
+        return Some(unclosed(src, pos, &format!("\"{}", "#".repeat(hashes))));
     };
     // the decoder sees every backslash doubled, so none of them escapes
     let mut body = Vec::new();
@@ -70,7 +73,7 @@ fn triple(src: &[char], pos: usize) -> Option<Lexed> {
         i += if src[i] == '\\' { 2 } else { 1 };
     }
     if i >= src.len() {
-        return Some(unclosed(pos, src.len(), "\"\"\""));
+        return Some(unclosed(src, pos, "\"\"\""));
     }
     // further quotes directly before the closer belong to the text
     while src.get(i + 3) == Some(&'"') {
