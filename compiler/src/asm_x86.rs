@@ -51,7 +51,9 @@
 
 use crate::asm_dwarf::{self, DebugParams, DebugSyms, LineEntry, SourceFile};
 use crate::x86enc::{self as E, Buf, Inst, Mem, Opnd};
-use crate::fx::HashMap;
+use crate::fx::{HashMap, HashSet};
+
+mod par;
 
 // ===========================================================================
 // Result
@@ -160,6 +162,11 @@ struct PendReloc {
 // The parser
 // ===========================================================================
 
+/// Internal name of the `count`th numeric label `n:` of a parser.
+fn numeric_label(n: u32, scope: usize, count: u32) -> String {
+    format!("\u{1}L{}\u{2}{}.{}", n, scope, count)
+}
+
 pub struct Asm {
     pieces: [Vec<Piece>; N_SEC],
     cur: usize,
@@ -167,6 +174,11 @@ pub struct Asm {
     aligns: [u64; N_SEC],
     /// Counter for the numeric labels (`1:` ... `jnz 1f`).
     numeric: HashMap<u32, u32>,
+    /// Which part of a split text this is (`par.rs`): keeps numeric labels apart.
+    scope: usize,
+    /// Forward references still waiting and backward references to nothing.
+    numeric_open: HashSet<u32>,
+    numeric_missing: bool,
     line_no: usize,
     files: Vec<SourceFile>,
     pending_loc: Option<(u32, u32, u32)>,
@@ -186,6 +198,9 @@ impl Asm {
             globals: Vec::new(),
             aligns: [1; N_SEC],
             numeric: HashMap::default(),
+            scope: 0,
+            numeric_open: HashSet::default(),
+            numeric_missing: false,
             line_no: 0,
             files: Vec::new(),
             pending_loc: None,
@@ -265,7 +280,8 @@ impl Asm {
                 let n: u32 = s[..i].parse().map_err(|_| self.err("label number"))?;
                 let c = self.numeric.entry(n).or_insert(0);
                 *c += 1;
-                let name = format!("\u{1}L{}\u{2}{}", n, *c);
+                let name = numeric_label(n, self.scope, *c);
+                self.numeric_open.remove(&n);
                 self.push(Piece::Label { name });
                 s = s[i + 1..].trim();
                 if s.is_empty() {
@@ -684,15 +700,21 @@ impl Asm {
         ))
     }
 
-    fn resolve_numeric(&self, t: &str) -> String {
+    fn resolve_numeric(&mut self, t: &str) -> String {
         // `1f` = next label `1:` forwards, `1b` = the last one backwards.
         let b = t.as_bytes();
         if b.len() >= 2 && b[..b.len() - 1].iter().all(|c| c.is_ascii_digit()) {
             let n: u32 = t[..t.len() - 1].parse().unwrap_or(0);
             let seen = *self.numeric.get(&n).unwrap_or(&0);
             return match b[b.len() - 1] {
-                b'f' => format!("\u{1}L{}\u{2}{}", n, seen + 1),
-                b'b' => format!("\u{1}L{}\u{2}{}", n, seen),
+                b'f' => {
+                    self.numeric_open.insert(n);
+                    numeric_label(n, self.scope, seen + 1)
+                }
+                b'b' => {
+                    self.numeric_missing |= seen == 0;
+                    numeric_label(n, self.scope, seen)
+                }
                 _ => t.to_string(),
             };
         }
@@ -1958,8 +1980,7 @@ fn sse_table(m: &str) -> Option<(u8, u8, u8, SseForm)> {
 pub fn assemble(text: &str) -> Result<Assembled, String> {
     let timing = std::env::var_os("FIRN_STAGE_TIMINGS").is_some();
     let start = std::time::Instant::now();
-    let mut a = Asm::new();
-    a.feed(text)?;
+    let a = par::parse(text)?;
     let parsed = start.elapsed();
     let out = a.finish();
     if timing {

@@ -197,6 +197,7 @@ mod prelude_format;
 mod variadic;
 mod prune;
 mod opt;
+mod opt_late;
 mod panic_rt;
 mod panic_rt_a64;
 mod panic_table;
@@ -1600,7 +1601,7 @@ fn run(opts: &Options) -> i32 {
     if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
         if !buildcache::tainted() && !has_comptime {
             let link = buildcache::LinkInfo::capture();
-            if buildcache::store(dir, key, &link, &asm) {
+            if buildcache::store(dir, key, &link, cached_text(opts, &asm)) {
                 buildcache::log("store");
                 slot = Some(buildcache::Slot { dir: dir.clone(), key: key.clone() });
                 if let Some(rkey) = &resolve_key {
@@ -1630,7 +1631,7 @@ fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>,
     } else {
         None
     };
-    let asm = if object.is_some() { None } else { head.read_asm() };
+    let asm = if object.is_some() { None } else { head.read_asm().filter(|t| !t.is_empty()) };
     if object.is_none() && asm.is_none() {
         return None;
     }
@@ -1670,6 +1671,14 @@ fn fncache_open(opts: &Options, cli_args: &[String], manifest_paths: &[String]) 
         return;
     };
     fncache::open(&dir, identity, &opts.optcfg);
+}
+
+/// With the integrated assembler the object travels with the entry and is all
+/// a hit needs; the assembler text (tens of megabytes) is only kept for builds
+/// that read it back: `--emit=asm` and the system `as`, whose version may change.
+fn cached_text<'a>(opts: &Options, asm: &'a str) -> &'a str {
+    let object_is_enough = opts.emit == Emit::Exe && !opts.keep_asm && asm_intern::get() && !target::macos();
+    if object_is_enough { "" } else { asm }
 }
 
 fn output_path(opts: &Options, path: &Path, target_out_manifest: Option<PathBuf>) -> PathBuf {

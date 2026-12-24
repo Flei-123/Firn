@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Layer 1: memo of `opt::optimize_func`.
+//! Layer 1: memo of the per function steps of the optimizer
+//! (`opt::optimize_func` and the chain of `opt_late.rs`).
 //!
 //! `parfn.rs` documents that step as a pure function of the body, the config
 //! and four pieces of program wide state. The state is put into the key per
@@ -60,7 +61,8 @@ fn decode(data: &[u8]) -> Option<Entry> {
 
 /// Runs `step` on `f`, or replays its recorded effects: the new body, the
 /// statistics, the "did not settle" flag and the `ivsr` mark.
-pub(crate) fn optimize(
+pub(crate) fn memo(
+    tag: &[u8],
     f: &mut Func,
     stats: &mut OptStats,
     unsettled: &mut bool,
@@ -69,7 +71,7 @@ pub(crate) fn optimize(
     let Some(s) = active() else { return step(f, stats, unsettled) };
     let mut body = Vec::new();
     f.put(&mut body);
-    let key = digest(&[b"opt", &s.opt_context.to_le_bytes(), &facts(f), &body]);
+    let key = digest(&[tag, &s.opt_context.to_le_bytes(), &facts(f), &body]);
     let found = s.pack.get(key);
     if !s.verify {
         if let Some(e) = found.and_then(decode) {

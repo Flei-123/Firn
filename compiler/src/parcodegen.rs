@@ -262,7 +262,7 @@ pub(crate) fn emit_all(funcs: &[&Func], fsec: bool, pre: Vec<Option<Effects>>) -
     let ctx = Ctx::capture();
     let memo = Memo::prepare(fsec);
     let results = run_ordered(funcs.to_vec(), &order, Some(&ctx), |f| match &memo {
-        Some(m) => m.emit(f, || emit_one(f, fsec)),
+        Some(m) => m.emit(b"text", f, || emit_one(f, fsec)),
         None => emit_one(f, fsec),
     });
     let t_emit = clock.elapsed();

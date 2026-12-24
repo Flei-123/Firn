@@ -56,11 +56,16 @@ impl Memo {
     }
 
     /// The stored emission of `f`, or `compute` (errors are never stored).
-    pub(crate) fn emit<T: Wire>(&self, f: &Func, compute: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    pub(crate) fn emit<T: Wire>(
+        &self,
+        tag: &[u8],
+        f: &Func,
+        compute: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         let s = &self.session;
         let mut body = Vec::new();
         f.put(&mut body);
-        let key = digest(&[b"cg", &self.context.to_le_bytes(), &facts(f), &body]);
+        let key = digest(&[tag, &self.context.to_le_bytes(), &facts(f), &body]);
         let found = s.pack.get(key);
         if !s.verify {
             if let Some(entry) = found.and_then(decode) {
@@ -84,6 +89,34 @@ impl Memo {
             }
         }
         Ok(value)
+    }
+}
+
+/// `regalloc::frame_bytes` through the cache, for the frame budget of
+/// recursive callers. The allocation interns float constants, and the order of
+/// the pool shows in the output: the entry carries them and replays them.
+pub(crate) fn frame_bytes(f: &Func) -> u64 {
+    let Some(memo) = Memo::prepare(false) else { return crate::regalloc::frame_bytes(f) };
+    let value = memo.emit(b"frame", f, || {
+        let before = crate::fpool::take();
+        let bytes = crate::regalloc::frame_bytes(f);
+        let added = crate::fpool::take();
+        intern_all(&before);
+        intern_all(&added);
+        Ok((bytes, added))
+    });
+    match value {
+        Ok((bytes, added)) => {
+            intern_all(&added);
+            bytes
+        }
+        Err(_) => crate::regalloc::frame_bytes(f),
+    }
+}
+
+fn intern_all(constants: &[(u64, bool)]) {
+    for &(bits, single) in constants {
+        crate::fpool::intern(bits, single);
     }
 }
 
