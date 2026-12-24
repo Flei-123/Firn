@@ -39,6 +39,15 @@ build() {
     "$FIRNC" --opt-level=dev -o "$W/$1" "tools/fui/$1_main.fi"
 }
 
+echo "== 0. ONE FOCUS RING GEOMETRY: CALLERS GIVE THE BODY =="
+sh tools/fui/check_focus_ring.sh
+mkdir -p "$W/ringprobe/lib/fui"
+echo '    kit.focus_ring(c, x - kit.ln(c, 3), y, w, h, r, t)' > "$W/ringprobe/lib/fui/grown.fi"
+if sh tools/fui/check_focus_ring.sh "$W/ringprobe" > /dev/null; then
+    echo "  focus ring check accepts a grown body -- it has no teeth"
+    exit 1
+fi
+
 echo "== 0. MODULE NAMES SAY WHAT A FILE DOES =="
 sh tools/fui/check_module_names.sh
 mkdir -p "$W/nameprobe/lib/fui" "$W/nameprobe/tools/fui"
