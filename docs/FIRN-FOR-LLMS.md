@@ -1252,7 +1252,7 @@ There is no lifetime syntax; the compiler tracks moves and views inside a functi
 3. Moving inside a loop body a value that was declared outside the loop is an error ("moved inside a loop"); create it inside the loop or restructure. `x = f(x)` is fine: the same statement gives `x` a new value.
 4. No partial moves: `let it = h.items` (field out of a struct) is an error; move the whole struct or pass `&`/`inout`.
 5. Parameters: `x: T` by value (moves a `Vec`), `x: &T` read-only loan, `x: inout T` mutable loan. The call site writes `&x` for `&T` and `inout x` for `inout T`. Writing through `&T` is an error.
-6. References are second-class: you cannot return `&T`, store it in a struct, or keep it in a collection. Return the value, or an index.
+6. `&T` may be a struct field, a result or a type argument (`Vec[&Point]`); it is read-only there (no write, no `push` through it). The value keeps its owner: using it after the owner was freed, moved, could grow or left its scope is an error. No lifetime syntax; a helper's result is followed through its body.
 7. Scalars, `str`, tuples/structs of scalars and `Option` of scalars are copied freely.
 8. `str` values are views: a `str` made from a `rt.Buf` (`rt.buf_str(&b)`) is valid only while the buffer is alive and unchanged. The same holds for a slice `v[a..b]` and an address `&v[i]`. Using such a view after the owner was freed, could grow (`push`, `buf_str_push`, ..) or moved is an error (`the view 's' is used after 'v' could grow`): take the view again after the change, or copy the data out first.
 9. Strings, structs and `Vec` memory is garbage-collected or freed deterministically by the compiler: there is no `free`, `drop` call or `Box`/`Rc` to write in ordinary code.
@@ -1319,10 +1319,37 @@ fn main() {
 }
 ```
 
+```firn
+struct Point { x: i32 }
+struct Holder { p: &Point }
+
+fn larger(a: &Point, b: &Point) -> &Point {
+    if a.x > b.x { return a }
+    return b
+}
+
+fn main() {
+    let a = Point { x: 1 }
+    let b = Point { x: 2 }
+    let h = Holder { p: larger(&a, &b) }
+    println(f"{h.p.x}")
+}
+```
+
+```output
+2
+```
+
 ```firn-error
-// error: expected a type, found '&'
-fn f(a: &i32) -> &i32 { return a }
-fn main() {}
+// error: is used after 'v' could grow
+fn head(v: &Vec[i32]) -> &i32 { return &v[0] }
+fn main() {
+    var v = Vec[i32].new()
+    v.push(1)
+    let first = head(&v)
+    v.push(2)
+    println(f"{*first}")
+}
 ```
 
 `join` takes the whole `Vec[str]`. To keep the parts, rebuild them or join before moving. The rest of the std string methods (`split`, `trim`, ..) take `str` views and move nothing.

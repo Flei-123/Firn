@@ -54,10 +54,19 @@ impl Flow<'_> {
     }
 
     /// Everything the arguments look into: for a callee whose body is unknown.
-    fn all_arguments(&mut self, name: &str, args: &[Expr], st: &State) -> Vec<Origin> {
+    fn all_arguments(&mut self, name: &str, args: &[Expr], take: crate::diag::Span, st: &State) -> Vec<Origin> {
         let mut out = if st.has_root(name) { self.read(name, false, st) } else { Vec::new() };
         for a in args {
             out = unite(out, self.origins(a, st));
+            // Behind a reference the callee may also hand out a view into a buffer.
+            let Some(Type::Ptr { inner, .. }) = self.ty.of(a) else { continue };
+            let mut below = self.ty.buffer_paths(inner);
+            below.push(String::new());
+            for p in self.reached_by(a, st) {
+                for b in &below {
+                    out = unite(out, self.buffer_of(&format!("{p}{b}"), take, st));
+                }
+            }
         }
         out
     }
@@ -89,7 +98,7 @@ impl Flow<'_> {
             return Vec::new();
         }
         let Some(full) = self.target(name, args) else {
-            return if self.ty.expr_holds_view(e) { self.all_arguments(name, args, st) } else { Vec::new() };
+            return if self.ty.expr_holds_view(e) { self.all_arguments(name, args, e.span, st) } else { Vec::new() };
         };
         let summary = self.summary(&full);
         let mut out = Vec::new();

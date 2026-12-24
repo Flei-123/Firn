@@ -259,19 +259,19 @@ expensive ones have to be written down in the type.
 
 | Level | Reference | Cost | Cycles? | First class? | For what |
 |---|---|---|---|---|---|
-| **1** | ownership + `&T` / `inout T` (second class) | **zero** | no | no -- parameters only | The default. Tokenizer, rasterizer, crypto, collections, 90 % of all code |
+| **1** | ownership + `&T` / `inout T` | **zero** | no | `&T` yes, `inout T` parameters only | The default. Tokenizer, rasterizer, crypto, collections, 90 % of all code |
 | **2** | `Rc[T]` / `Weak[T]` -- counted, immutable | one counter, atomic only with `Arc[T]` | **leaks on cycles** | yes | Shared *immutable* values: computed style values, interned atoms, font data |
 | **3** | `Gc[T]` / `GcWeak[T]` -- a tracing collector | an assignment barrier + collection pauses | **yes, it resolves them** | yes | DOM nodes, JS objects, closures, observers -- and only those |
 
 **Level 1 stays the normal case and is unchanged from v0.1:** one owner,
-assignment moves (except for trivial types), references live only in the call
-frame and may neither be stored nor returned. That is why Firn needs **no
-lifetime annotations** and the checker stays intraprocedural. The details are in
-3.3.
+assignment moves (except for trivial types), and a reference never outlives its
+owner. Firn needs **no lifetime annotations**: the checker follows the owners
+through values and computes from each body what its result looks into. The
+details are in 3.3.
 
 **Level 3 is the new thing in v0.2** and is described in detail in 3.5.
 
-### 3.3 Level 1 -- ownership and second-class references (unchanged)
+### 3.3 Level 1 -- ownership and references
 
 * Every value has **exactly one owner**. Assignment and hand-over **move**,
   unless the type is *trivial* (integers, `bool`, `f32`/`f64`, raw pointers,
@@ -279,18 +279,25 @@ lifetime annotations** and the checker stays intraprocedural. The details are in
   **no** user-definable copy constructor.
 * `&T` -- shared, reading access, any number of them.
   `inout T` -- exclusive, writing access, exactly one.
-* **Second-class status:** references may only be function parameters and may
-  only be passed further down. Not in structs, not in arrays, not returned, not
-  bound to long-lived variables.
+* `&T` is also a field type, a result type and a type argument (`struct H { p:
+  &Point }`, `fn longest(a: &P, b: &P) -> &P`, `Vec[&Point]`). Nothing is
+  written through a stored or returned `&T`, and no method that changes its
+  receiver runs through one. `inout T` stays a parameter mode.
+* **Every value knows its owners.** Struct literals, field reads, tuples, enum
+  payloads, containers, closures and calls pass them on. What a result looks
+  into comes from the body of the function; for `extern fn`, `dyn` calls and
+  function values it is every reference and view argument.
+* Using a value after its owner was freed, moved, could grow or left its scope
+  is an error, and so is growing a collection while a `for` walks it. A value
+  must not go to a place that lives longer than its owner.
+* String literals and strings the program builds (`+`, f-strings) have no owner.
 
-It follows that a reference never outlives its call frame -- the reason why
-there are no `'a` parameters. The models: Hylo/Val ("mutable value semantics"),
-Swift's parameter conventions.
+There are still no `'a` parameters. The models: Hylo/Val ("mutable value
+semantics") for ownership, plus function summaries instead of lifetime syntax.
 
-**The price, unchanged and honest:** no reference fields in structs, no
-functions that return references, no self-referential structures. Iterators are
-built as an index plus an accessor or as `with_element(i, fn(inout T))`. For
-trees and graphs without a GC: `u32` handles into an arena array.
+**The price:** the checker follows owners, not types, so a program whose safety
+it cannot see is rejected (copy the value, or keep an index into an arena
+array). Self-referential structures need `u32` handles or `gc`.
 
 **Destruction:** deterministic at the end of the block, in reverse order of
 declaration. `fn drop(inout self)` is a normal call at a predictable place.

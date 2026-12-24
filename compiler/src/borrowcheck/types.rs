@@ -9,6 +9,8 @@ use crate::types::{Type, TypeCtx};
 const LENGTH_FIELDS: &[&str] = &["len", "n", "cap"];
 /// A recursive type ends here; deeper fields are assumed to hold a view.
 const MAX_DEPTH: u32 = 8;
+/// How deep the fields of an argument are searched for buffers.
+const MAX_BUFFER_PATH: usize = 3;
 
 fn is_buffer_struct(name: &str) -> bool {
     name.starts_with("Vec__") || name == "rt__Buf"
@@ -85,6 +87,25 @@ impl<'a> Types<'a> {
                     || s.fields.iter().any(|f| self.holds_view_at(&f.ty, depth + 1))
             }
             _ => false,
+        }
+    }
+
+    /// Where the buffers of a value of type `t` sit, as paths below it: `.v`, `.a.b`.
+    pub fn buffer_paths(&self, t: &Type) -> Vec<String> {
+        let mut out = Vec::new();
+        self.buffer_paths_at(t, "", &mut out);
+        out
+    }
+
+    fn buffer_paths_at(&self, t: &Type, at: &str, out: &mut Vec<String>) {
+        let Type::Struct(i) = t else { return };
+        let Some(s) = self.tcx.structs.get(*i) else { return };
+        if is_buffer_struct(&s.name) || crate::strtype::is_str_like(t) {
+            out.push(at.to_string());
+        } else if at.matches('.').count() < MAX_BUFFER_PATH {
+            for f in &s.fields {
+                self.buffer_paths_at(&f.ty, &format!("{at}.{}", f.name), out);
+            }
         }
     }
 
