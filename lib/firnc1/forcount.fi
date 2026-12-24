@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/forcount.fi -- the counting loop over sequences (arrays, `Vec`, `str`, `enumerate`,
+// `zip`): `x` is a copy of the element, and only the hidden index may index a `Vec` or `str`
+// without a bounds check, so the length is read once. Needs no types: forloop.fi calls it once
+// the source is known, asyncsplit.fi assumes it (no types exist there yet).
+// Twin of compiler/src/forloop/counted.rs.
+
+import rt
+import vec
+import intern
+import ast
+import fortree
+
+export { builtin_slots, counted, hold, become_block }
+
+const B_LT: u32 = 12 // operator code of parser.fi
+
+fn builtin_slots(b: *mut ast.Tree, it: *mut intern.Interner, src: u32) -> u32 {
+    unsafe {
+        if ast.e_kind(b, src) != ast.E_CALL { return 0 }
+        var ew: [u8; 9] = "enumerate"
+        var zw: [u8; 3] = "zip"
+        if intern.intern_equal(it, ast.e_a(b, src), (&ew[0]) as u64, 9) && ast.e_c(b, src) == 1 { return 2 }
+        if intern.intern_equal(it, ast.e_a(b, src), (&zw[0]) as u64, 3) && ast.e_c(b, src) == 2 { return 2 }
+        return 0
+    }
+}
+
+// Replaces the placeholder of `slot` in the pattern bindings of the body; `seq` NONE = the
+// index itself, else `seq[index]`.
+fn fill(b: *mut ast.Tree, it: *mut intern.Interner, body: u32, slot: u32, seq: u32, index: u32, at: u64) {
+    unsafe {
+        var prefix: [u8; 8] = "__item0#"
+        prefix[6] = ('0' + slot) as u8
+        for i in 0 as u32..ast.b_len(b, body) {
+            let st: u32 = ast.slist_at(b, ast.b_off(b, body) + i)
+            if ast.s_kind(b, st) != ast.S_LET { continue }
+            let init: u32 = ast.s_c(b, st)
+            if ast.e_kind(b, init) != ast.E_ID { continue }
+            if !intern.intern_prefix(it, ast.e_a(b, init), (&prefix[0]) as u64, 8) { continue }
+            let ipos: u64 = ast.expr_pos(b, init)
+            var value: u32 = fortree.id(b, index, ipos)
+            if seq != ast.NOTHING {
+                let elem: u32 = ast.expr_new(b, ast.E_IDX, fortree.clone_place(b, seq), value, 0, 0)
+                ast.expr_pos_set(b, elem, at)
+                value = elem
+            }
+            ast.s_c_set(b, st, value)
+        }
+    }
+}
+
+// Anything but a place is bound once in front of the loop.
+fn hold(b: *mut ast.Tree, it: *mut intern.Interner, seq: u32, prefix: u64, n: usize, at: u64, held: *mut Vec[u32]) -> u32 {
+    unsafe {
+        if fortree.place_ok(b, seq) { return seq }
+        let tmp: u32 = fortree.numbered(it, prefix, n, at)
+        let spos: u64 = ast.expr_pos(b, seq)
+        vec_push[u32](held, fortree.let_stmt(b, ast.S_LET, tmp, seq, spos))
+        return fortree.id(b, tmp, spos)
+    }
+}
+
+fn len_of(b: *mut ast.Tree, it: *mut intern.Interner, seq: u32, at: u64) -> u32 {
+    unsafe {
+        var w: [u8; 10] = "__each_len"
+        return fortree.call1(b, fortree.name(it, (&w[0]) as u64, 10), fortree.clone_place(b, seq), at)
+    }
+}
+
+fn shortest_len(b: *mut ast.Tree, it: *mut intern.Interner, a: u32, other: u32, at: u64) -> u32 {
+    unsafe {
+        if other == ast.NOTHING { return len_of(b, it, a, at) }
+        let la: u32 = len_of(b, it, a, at)
+        let lb: u32 = len_of(b, it, other, at)
+        let la2: u32 = len_of(b, it, a, at)
+        let lb2: u32 = len_of(b, it, other, at)
+        let shorter: u32 = ast.expr_new(b, ast.E_BIN, B_LT, la, lb, 0)
+        ast.expr_pos_set(b, shorter, at)
+        let e: u32 = ast.expr_new(b, ast.E_IFEX, shorter, la2, lb2, 0)
+        ast.expr_pos_set(b, e, at)
+        return e
+    }
+}
+
+// The counting loop; the statement `st` becomes it (or a block that holds temporaries first).
+fn counted(b: *mut ast.Tree, it: *mut intern.Interner, st: u32) {
+    unsafe {
+        let src: u32 = ast.s_b(b, st)
+        let body: u32 = ast.s_d(b, st)
+        let at: u64 = ast.stmt_pos(b, st)
+        let spos: u64 = ast.expr_pos(b, src)
+        var first: u32 = src
+        var second: u32 = ast.NOTHING
+        var indexed: bool = false
+        if builtin_slots(b, it, src) > 0 {
+            first = ast.child_at(b, ast.e_b(b, src))
+            if ast.e_c(b, src) == 2 { second = ast.child_at(b, ast.e_b(b, src) + 1) }
+            indexed = ast.e_c(b, src) == 1
+        }
+        var held: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&held)
+        var h0: [u8; 6] = "__seq#"
+        var h1: [u8; 7] = "__seq1#"
+        first = hold(b, it, first, (&h0[0]) as u64, 6, at, &held)
+        if second != ast.NOTHING { second = hold(b, it, second, (&h1[0]) as u64, 7, at, &held) }
+        var ew: [u8; 7] = "__each#"
+        let index: u32 = fortree.numbered(it, (&ew[0]) as u64, 7, at)
+        var slot: u32 = 0
+        if indexed {
+            fill(b, it, body, 0, ast.NOTHING, index, spos)
+            slot = 1
+        }
+        fill(b, it, body, slot, first, index, spos)
+        if second != ast.NOTHING { fill(b, it, body, slot + 1, second, index, spos) }
+        finish_counted(b, it, st, index, shortest_len(b, it, first, second, spos), &held)
+    }
+}
+
+fn finish_counted(b: *mut ast.Tree, it: *mut intern.Interner, st: u32, index: u32, end: u32, held: *mut Vec[u32]) {
+    unsafe {
+        let at: u64 = ast.stmt_pos(b, st)
+        let spos: u64 = ast.expr_pos(b, ast.s_b(b, st))
+        let body: u32 = ast.s_d(b, st)
+        var uw: [u8; 5] = "usize"
+        let uty: u32 = ast.ty_new(b, ast.T_NAME, fortree.name(it, (&uw[0]) as u64, 5), 0)
+        let zero: u32 = ast.expr_new(b, ast.E_AS, fortree.int(b, spos), uty, 0, 0)
+        ast.expr_pos_set(b, zero, spos)
+        if vec_len[u32](held) == 0 {
+            ast.s_a_set(b, st, index)
+            ast.s_b_set(b, st, zero)
+            ast.s_c_set(b, st, end)
+            return
+        }
+        vec_push[u32](held, fortree.stmt(b, ast.S_FOR, index, zero, end, body, at))
+        become_block(b, st, held, ast.block_end(b, body))
+    }
+}
+
+fn become_block(b: *mut ast.Tree, st: u32, stmts: *mut Vec[u32], end: u64) {
+    unsafe {
+        let blk: u32 = fortree.block_of(b, stmts, end)
+        ast.s_kind_set(b, st, ast.S_BLOCK)
+        ast.s_a_set(b, st, blk)
+    }
+}

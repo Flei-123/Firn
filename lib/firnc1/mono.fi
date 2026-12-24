@@ -103,6 +103,7 @@ struct Gen {
     mv_base: Vec[u32], mv_meth: Vec[u32], mv_key: Vec[u32],
     mv_own: Vec[u32], // number of type parameters the method adds to those of its `impl` (r1746)
     mv_self: Vec[u32], // default method with own parameters: the type node of `Self`, else NONE
+    mv_lazy: Vec[u32], // 1: instantiated per call although it adds no parameter (oncall.fi)
     solve: fn(u64, u64, u32, u32) -> u32, // genmethod.fi
 
     // struct templates
@@ -161,7 +162,7 @@ fn gen_new(b: u64, it: u64) -> Gen {
         cv_name: vec_new[u32](), cv_poff: vec_new[u32](), cv_plen: vec_new[u32](),
         cv_ret: vec_new[u32](), cv_body: vec_new[u32](),
         mv_base: vec_new[u32](), mv_meth: vec_new[u32](), mv_key: vec_new[u32](),
-        mv_own: vec_new[u32](), mv_self: vec_new[u32](), solve: no_solver,
+        mv_own: vec_new[u32](), mv_self: vec_new[u32](), mv_lazy: vec_new[u32](), solve: no_solver,
         sv_name: vec_new[u32](), sv_toff: vec_new[u32](), sv_tlen: vec_new[u32](),
         sv_foff: vec_new[u32](), sv_flen: vec_new[u32](),
         ev_name: vec_new[u32](), ev_toff: vec_new[u32](), ev_tlen: vec_new[u32](),
@@ -193,6 +194,7 @@ fn gen_free(g: *mut Gen) {
         vec_free[u32](&(*g).mv_key)
         vec_free[u32](&(*g).mv_own)
         vec_free[u32](&(*g).mv_self)
+        vec_free[u32](&(*g).mv_lazy)
         vec_free[u32](&(*g).qcut)
         vec_free[u32](&(*g).gfn)
         vec_free[u32](&(*g).gst)
@@ -613,7 +615,7 @@ fn gen_fn_template(g: *mut Gen, name: u32, toff: u32, tlen: u32,
 fn gen_tp_name(g: *mut Gen, i: u32) -> u32 { unsafe { return vec_at[u32](&(*g).tp_name, i as usize) } }
 
 fn gen_method_template(g: *mut Gen, base: u32, meth: u32, key: u32, own: u32, toff: u32, tlen: u32,
-    poff: u32, plen: u32, ret: u32, body: u32) {
+    poff: u32, plen: u32, ret: u32, body: u32, lazy: bool) {
     unsafe {
         if fn_template_find(g, key) != NONE {
             (*g).err = (*g).err + 1
@@ -625,7 +627,15 @@ fn gen_method_template(g: *mut Gen, base: u32, meth: u32, key: u32, own: u32, to
         vec_push[u32](&(*g).mv_key, key)
         vec_push[u32](&(*g).mv_own, own)
         vec_push[u32](&(*g).mv_self, NONE)
+        var mark: u32 = 0
+        if lazy { mark = 1 }
+        vec_push[u32](&(*g).mv_lazy, mark)
     }
+}
+
+// Is entry `k` instantiated per call instead of together with its type?
+fn per_call(g: *mut Gen, k: usize) -> bool {
+    unsafe { return vec_at[u32](&(*g).mv_own, k) > 0 || vec_at[u32](&(*g).mv_lazy, k) != 0 }
 }
 
 // The parameters toff.. of an `impl` head once more, with their bounds: the own parameters of a
@@ -658,11 +668,11 @@ fn gen_template(g: *mut Gen, ti: u32) -> Template {
     }
 }
 
-// The template of the method `meth` with type parameters of its own (NONE: there is none).
+// The template of the method `meth` that is instantiated per call (NONE: there is none).
 fn gen_own_method(g: *mut Gen, base: u32, meth: u32) -> u32 {
     unsafe {
         for k in 0 as usize..vec_len[u32](&(*g).mv_base) {
-            if vec_at[u32](&(*g).mv_own, k) > 0 && vec_at[u32](&(*g).mv_base, k) == base && vec_at[u32](&(*g).mv_meth, k) == meth {
+            if per_call(g, k) && vec_at[u32](&(*g).mv_base, k) == base && vec_at[u32](&(*g).mv_meth, k) == meth {
                 return k as u32
             }
         }
@@ -682,7 +692,7 @@ fn gen_own_self(g: *mut Gen, m: u32) -> u32 { unsafe { return vec_at[u32](&(*g).
 fn own_method_name(g: *mut Gen, meth: u32) -> bool {
     unsafe {
         for k in 0 as usize..vec_len[u32](&(*g).mv_base) {
-            if vec_at[u32](&(*g).mv_own, k) > 0 && vec_at[u32](&(*g).mv_meth, k) == meth { return true }
+            if per_call(g, k) && vec_at[u32](&(*g).mv_meth, k) == meth { return true }
         }
         return false
     }
@@ -940,7 +950,9 @@ fn register(g: *mut Gen, base: u32, args: *mut Vec[u32], isfn: bool,
 fn gen_own_instance(g: *mut Gen, key: u32, fname: u32, recv: u32, args: *mut Vec[u32]) -> u32 {
     let aoff: u32 = args_add(g, args)
     let alen: u32 = vec_len[u32](args) as u32
-    return register_as(g, spell_out(g, fname, aoff + recv, alen - recv), key, aoff, alen, true, false)
+    var name: u32 = fname
+    if alen > recv { name = spell_out(g, fname, aoff + recv, alen - recv) }
+    return register_as(g, name, key, aoff, alen, true, false)
 }
 
 fn args_add(g: *mut Gen, args: *mut Vec[u32]) -> u32 {
@@ -961,10 +973,18 @@ fn mentions_self(g: *mut Gen, aoff: u32, alen: u32) -> bool {
         var s: [u8; 4] = "Self"
         let nr: u32 = intern.intern_number(gnames(g), (&s[0]) as u64, 4) as u32
         for k in 0 as u32..alen {
-            if ty_mentions(g, vec_at[u32](&(*g).iargs, (aoff + k) as usize), nr) { return true }
+            let a: u32 = vec_at[u32](&(*g).iargs, (aoff + k) as usize)
+            if ty_mentions(g, a, nr) || is_self_member(g, a) { return true }
         }
         return false
     }
+}
+
+// `Self::Item` in an interface head is as open as `Self` itself.
+fn is_self_member(g: *mut Gen, t: u32) -> bool {
+    var m: [u8; 6] = "Self::"
+    let b: *mut ast.Tree = gtree(g)
+    return ast.t_kind(b, t) == ast.T_NAME && intern.intern_prefix(gnames(g), ast.t_a(b, t), (&m[0]) as u64, 6)
 }
 
 fn register_as(g: *mut Gen, name: u32, base: u32, aoff: u32, alen: u32, isfn: bool, work: bool) -> u32 {
@@ -1897,6 +1917,7 @@ fn default_generic_method(g: *mut Gen, m: usize, target: u32, meth: u32, self_ty
         vec_push[u32](&(*g).mv_key, vec_at[u32](&(*g).mv_key, m))
         vec_push[u32](&(*g).mv_own, vec_at[u32](&(*g).mv_own, m))
         vec_push[u32](&(*g).mv_self, self_ty)
+        vec_push[u32](&(*g).mv_lazy, vec_at[u32](&(*g).mv_lazy, m))
     }
 }
 
@@ -2007,7 +2028,7 @@ fn methods_instantiate(g: *mut Gen, ii: u32) {
         var us: [u8; 2] = "__"
         var k: usize = 0
         while k < vec_len[u32](&(*g).mv_base) {
-            if vec_at[u32](&(*g).mv_base, k) == base && vec_at[u32](&(*g).mv_own, k) == 0 {
+            if vec_at[u32](&(*g).mv_base, k) == base && !per_call(g, k) {
                 let meth: u32 = vec_at[u32](&(*g).mv_meth, k)
                 rt.buf_clear(&(*g).scratch)
                 rt.buf_push_bytes(&(*g).scratch, intern.intern_ptr(it, sname), intern.intern_length(it, sname))

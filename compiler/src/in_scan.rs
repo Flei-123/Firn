@@ -52,8 +52,17 @@ const HASHED_TYPES: [&[u8]; 5] = [b"Map", b"Set", b"Dict", b"BMap", b"BSet"];
 
 /// Does a source name a hashed collection and walk something? Then `std.mapiter` is loaded.
 pub(crate) fn walks_hashed(b: &[u8]) -> bool {
-    let words = || b.split(|&c| !is_word(c));
-    words().any(|w| HASHED_TYPES.contains(&w)) && (words().any(|w| w == b"for") || starts_chain(b))
+    b.split(|&c| !is_word(c)).any(|w| HASHED_TYPES.contains(&w)) && (walks_a_value(b) || starts_chain(b))
+}
+
+/// Is there a `for` over a value (a head without `..`)? Counting loops need nothing.
+fn walks_a_value(b: &[u8]) -> bool {
+    let mut lines = b.split(|&c| c == b'\n').map(|l| l.trim_ascii_start());
+    lines.any(|l| {
+        let l = l.split(|&c| c == b'{').next().unwrap_or(l);
+        let head = l.windows(4).position(|w| w == b" in ");
+        l.starts_with(b"for ") && head.is_some_and(|at| !l[at..].windows(2).any(|w| w == b".."))
+    })
 }
 
 /// Does a source start a chain (`v.iter()`, `(a..b).rev()`) or declare an `Iterator`?
@@ -96,6 +105,12 @@ pub(crate) fn starts_chain(b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{starts_chain, tests_membership};
+
+    #[test]
+    fn only_element_loops_load_the_hashed_walk() {
+        assert!(super::walks_hashed(b"var m: Map[u32, u32]\n    for k in m {}"));
+        assert!(!super::walks_hashed(b"var m: Map[u32, u32]\n    for i in 0..3 {}"));
+    }
 
     #[test]
     fn chains_are_seen() {
