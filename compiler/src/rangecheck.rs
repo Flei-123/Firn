@@ -557,13 +557,13 @@ impl<'a> Ana<'a> {
                     None
                 }
             }
-            Op::Bin(BinOp::Shr, _, b) if !signed => {
+            Op::Bin(BinOp::Shr, a, b) if !signed => {
                 let k = cst(*b)?;
-                if k >= 0 && k < t.bits() as i128 {
-                    Some((0, full.1 >> k))
-                } else {
-                    None
+                if k < 0 || k >= t.bits() as i128 {
+                    return None;
                 }
+                let ra = self.range_as_x(*a, t, at, depth, use_facts, ex)?;
+                Some((ra.0 >> k, ra.1 >> k))
             }
             Op::Bin(BinOp::Div, a, b) | Op::CheckedDiv { op: BinOp::Div, a, b, .. } if range_div_enabled() => {
                 let k = cst(*b)?;
@@ -625,15 +625,16 @@ impl<'a> Ana<'a> {
     /// No fixpoint. A loop-carried operand asks for the phi again, the depth
     /// runs out and that read says "the whole type" -- which makes the union
     /// the whole type and proves nothing, so it is sound. What does work is
-    /// an operand the loop guard bounds (`i + 1` under `i < 240`) and every
-    /// acyclic join of bounded values.
+    /// an operand the loop guard bounds (`i + 1` under `i < 240`), every
+    /// acyclic join of bounded values, and the start of a counter that moves
+    /// one way only (`monotone.rs`).
     fn phi_range(&self, v: Val, incoming: &[(u32, Val)], depth: u32, use_facts: bool) -> Option<Range> {
         let (home, _) = *self.site.get(&v)?;
         let n = self.f.blocks.len();
         if incoming.is_empty() || incoming.len() > 4 {
             return None;
         }
-        let mut acc: Option<Range> = None;
+        let mut entries: Vec<Range> = Vec::with_capacity(incoming.len());
         for &(pb, val) in incoming {
             let pb = pb as usize;
             if pb >= n {
@@ -655,13 +656,13 @@ impl<'a> Ana<'a> {
                     r = meet(r, cr);
                 }
             }
-            let r = reinterpret(r, self.f.val_ty(val), self.f.val_ty(v))?;
-            acc = Some(match acc {
-                None => r,
-                Some(a) => (a.0.min(r.0), a.1.max(r.1)),
-            });
+            entries.push(reinterpret(r, self.f.val_ty(val), self.f.val_ty(v))?);
         }
-        acc
+        let union = entries.iter().copied().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))?;
+        Some(match self.monotone_bound(v, incoming, &entries, depth) {
+            Some(bound) => meet(union, bound),
+            None => union,
+        })
     }
 
     /// `x` as `v + k` (mathematically), if the definition says so and the
