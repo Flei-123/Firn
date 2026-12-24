@@ -51,14 +51,11 @@ impl Flow<'_> {
         });
         let Some(en) = stale.cloned() else { return };
         let Some((at, cause)) = en.origin.dead else { return };
-        let noun = if self.ty.is_reference(e) {
-            "reference"
-        } else if self.ty.is_struct(e) || !self.ty.expr_holds_address(e) {
-            "view"
-        } else if matches!(self.ty.of(e), Some(crate::types::Type::Fn { .. })) {
-            "closure"
-        } else {
-            "raw pointer"
+        let noun = match self.ty.of(e) {
+            Some(crate::types::Type::Ptr { reference: true, .. }) => "reference",
+            Some(crate::types::Type::Ptr { .. }) => "raw pointer",
+            Some(t) if !self.ty.holds_view(t) => "raw pointer",
+            _ => "view",
         };
         let owner = self.owner_name(&en.origin.owner);
         self.report(report::stale_use(&en, &owner, e.span, at, cause, noun));

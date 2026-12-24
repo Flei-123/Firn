@@ -3,7 +3,7 @@
 
 use super::flow::Flow;
 use super::path::{arg_path, place_path, root_of, ELEMENT};
-use super::state::{Cause, Origin, State, Target};
+use super::state::{Cause, Entry, Origin, State, Target};
 use super::summary::parameter_of;
 use super::views::unite;
 use crate::ast::{Expr, ExprKind, UnOp};
@@ -113,7 +113,7 @@ impl Flow<'_> {
                 let name = self.name_of_owner(&format!("{p}{rest}"));
                 for o in &mut found {
                     o.take = e.span;
-                    st.entries.retain(|en| !(en.name == name && en.origin.owner == o.owner));
+                    st.entries.retain(|en| !(en.name == name && en.origin.owner == o.owner && en.origin.target == o.target));
                     st.add(&name, o.clone());
                 }
             }
@@ -152,7 +152,12 @@ impl Flow<'_> {
         }
         for (root, sp) in lent {
             let root = self.owner_of(root, st);
-            for en in st.entries.iter_mut().filter(|e| root_of(&e.origin.owner) == root_of(&root)) {
+            // A parameter's own seed stands for the caller's value: nothing ends it.
+            let lent_out = |e: &&mut Entry| {
+                matches!(e.origin.target, Target::Place | Target::Buffer)
+                    && root_of(&e.origin.owner) == root_of(&root)
+            };
+            for en in st.entries.iter_mut().filter(lent_out) {
                 en.origin.dead = en.origin.dead.or(Some((sp, Cause::Inout)));
             }
         }

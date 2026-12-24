@@ -3592,12 +3592,12 @@ constants declared before it, and '+ - * /'"
                     }
                 },
             },
-            TypeExpr::Ptr { mutable, inner, .. } => {
+            TypeExpr::Ptr { mutable, reference, inner, .. } => {
                 let t = self.resolve_ty_d(inner, d + 1);
                 if t.is_error() {
                     return Type::Error;
                 }
-                Type::ptr(t, *mutable)
+                Type::Ptr { mutable: *mutable, reference: *reference, inner: Box::new(t) }
             }
             TypeExpr::Array { elem, len, span } => {
                 let t = self.resolve_ty_d(elem, d + 1);
@@ -3669,8 +3669,9 @@ constants declared before it, and '+ - * /'"
                     self.tcx.lookup(crate::types::canon_name(name)).map(Type::Struct)
                 }
             },
-            TypeExpr::Ptr { mutable, inner, .. } => {
-                self.resolve_ty_quiet(inner).map(|t| Type::ptr(t, *mutable))
+            TypeExpr::Ptr { mutable, reference, inner, .. } => {
+                let (mutable, reference) = (*mutable, *reference);
+                self.resolve_ty_quiet(inner).map(|t| Type::Ptr { mutable, reference, inner: Box::new(t) })
             }
             TypeExpr::Array { elem, len, .. } => self
                 .resolve_ty_quiet(elem)

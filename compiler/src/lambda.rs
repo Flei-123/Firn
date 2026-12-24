@@ -508,6 +508,7 @@ fn infer_enum_ctor(cx: &mut Cx, id: crate::ast::ExprId, at: Span, name: &str, ar
 fn ty_key(t: &TypeExpr) -> String {
     match t {
         TypeExpr::Named(n, _) => n.clone(),
+        TypeExpr::Ptr { reference: true, inner, .. } => format!("&{}", ty_key(inner)),
         TypeExpr::Ptr { mutable, inner, .. } => format!("*{}{}", if *mutable { "mut " } else { "" }, ty_key(inner)),
         TypeExpr::Array { elem, len, .. } => format!("[{}; {}]", ty_key(elem), len),
         TypeExpr::Fn { params, ret, .. } => format!(

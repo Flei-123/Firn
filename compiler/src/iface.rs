@@ -302,6 +302,7 @@ fn names_self(te: &TypeExpr) -> bool {
 fn te_text(te: &TypeExpr) -> String {
     match te {
         TypeExpr::Named(n, _) => n.clone(),
+        TypeExpr::Ptr { reference: true, inner, .. } => format!("&{}", te_text(inner)),
         TypeExpr::Ptr { mutable, inner, .. } => {
             format!("*{}{}", if *mutable { "mut " } else { "" }, te_text(inner))
         }
@@ -885,8 +886,9 @@ fn resolve_with_self(ck: &mut Checker, te: &TypeExpr, slf: &Type) -> Type {
         TypeExpr::Named(n, sp) if crate::assoc::is_self_path(n) => {
             crate::assoc::resolve_self_path(ck, n, *sp)
         }
-        TypeExpr::Ptr { mutable, inner, .. } => {
-            Type::ptr(resolve_with_self(ck, inner, slf), *mutable)
+        TypeExpr::Ptr { mutable, reference, inner, .. } => {
+            let inner = Box::new(resolve_with_self(ck, inner, slf));
+            Type::Ptr { mutable: *mutable, reference: *reference, inner }
         }
         TypeExpr::Array { elem, len, .. } => {
             Type::Array(Box::new(resolve_with_self(ck, elem, slf)), *len)

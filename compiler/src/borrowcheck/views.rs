@@ -3,6 +3,7 @@
 use super::flow::Flow;
 use super::path::{arg_path, covers, place_path, root_of, ELEMENT};
 use super::state::{Origin, State, Target};
+use super::summary::parameter_of;
 use crate::ast::{BinOp, Expr, ExprKind, LambdaDecl, UnOp};
 use crate::diag::Span;
 use crate::refparam::walk_exprs;
@@ -50,6 +51,10 @@ impl Flow<'_> {
         out
     }
 
+    fn is_pointer_param(&self, owner: &str) -> bool {
+        parameter_of(owner).is_some_and(|(n, rest)| rest.is_empty() && self.frame.pointer.get(n) == Some(&true))
+    }
+
     /// The objects a pointer value points at, as paths.
     pub(super) fn pointees(&mut self, e: &Expr, st: &State) -> Vec<String> {
         let found = self.origins(e, st);
@@ -86,7 +91,11 @@ impl Flow<'_> {
                 Target::Place => through.push(Origin::new(en.origin.owner.clone(), Target::Buffer, take)),
                 Target::Value if en.origin.symbolic() => {
                     through.push(Origin::new(en.origin.owner.clone(), Target::Buffer, take));
-                    views.push(en.origin.clone());
+                    // A by-value parameter may itself be a view; behind a pointer only
+                    // the object's buffer is meant.
+                    if !self.is_pointer_param(&en.origin.owner) {
+                        views.push(en.origin.clone());
+                    }
                 }
                 _ => views.push(en.origin.clone()),
             }
@@ -172,14 +181,43 @@ impl Flow<'_> {
             let paths = self.pointees(base, st);
             return self.contents(&paths, e.span, st);
         }
-        let found = match place_path(base) {
+        let owns = self.ty.owns_buffer(base);
+        match place_path(base) {
+            Some(p) if owns => self.stored_elements(&p, e.span, st),
             Some(p) => self.read(&p, true, st),
-            None => self.origins(base, st),
-        };
-        if !self.ty.owns_buffer(base) {
-            return found;
+            None => {
+                let found = self.origins(base, st);
+                if owns {
+                    self.elements_of(found, e.span, st)
+                } else {
+                    found
+                }
+            }
         }
-        self.elements_of(found, e.span, st)
+    }
+
+    /// What the elements of the container at `path` look into: what was stored
+    /// in them, and for a slice what the sliced container stores.
+    fn stored_elements(&mut self, path: &str, take: Span, st: &State) -> Vec<Origin> {
+        let inside = format!("{path}{ELEMENT}");
+        let mut out = Vec::new();
+        let mut views = Vec::new();
+        for en in &st.entries {
+            if covers(&inside, &en.name) {
+                out = unite(out, vec![en.origin.clone()]);
+            } else if en.name == path {
+                views.push(en.origin.clone());
+            } else if covers(&en.name, path) {
+                let mut o = en.origin.clone();
+                if o.symbolic() {
+                    o.owner.push_str(&inside[en.name.len()..]);
+                    o.target = Target::Content;
+                }
+                out = unite(out, vec![o]);
+            }
+        }
+        let viewed = self.elements_of(views, take, st);
+        unite(out, viewed)
     }
 
     /// A slice holds `found`; its elements are copies of what the owner stores.

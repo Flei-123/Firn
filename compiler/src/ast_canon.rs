@@ -95,8 +95,9 @@ pub fn render(p: &Program) -> String {
 fn ty(t: &TypeExpr) -> String {
     match t {
         TypeExpr::Named(n, _) => n.clone(),
-        TypeExpr::Ptr { mutable, inner, .. } => {
-            format!("(ptr {} {})", if *mutable { "mut" } else { "const" }, ty(inner))
+        TypeExpr::Ptr { mutable, reference, inner, .. } => {
+            let kind = if *reference { "ref" } else if *mutable { "mut" } else { "const" };
+            format!("(ptr {kind} {})", ty(inner))
         }
         TypeExpr::Array { elem, len, .. } => format!("(arr {} {})", len, ty(elem)),
         // Round 58: a function type. `(fnty (arguments) result)`.
