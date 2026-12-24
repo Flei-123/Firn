@@ -106,7 +106,8 @@ pub(crate) fn enabled(nfuncs: usize) -> bool {
     nfuncs >= min_funcs()
         && !crate::target::windows()
         && matches!(crate::target::active(), crate::target::Target::X86_64)
-        && crate::parfn::threads_from("FIRN_CODEGEN_THREADS") > 1
+        // The function cache works on this path only; one thread is enough for it.
+        && (crate::parfn::threads_from("FIRN_CODEGEN_THREADS") > 1 || crate::fncache::is_open())
 }
 
 fn run_ordered<T, R, F>(items: Vec<T>, order: &[usize], ctx: Option<&Ctx>, work: F) -> Vec<R>

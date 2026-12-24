@@ -22,7 +22,7 @@ fn cuts(text: &str, size: usize) -> Vec<usize> {
     let mut offset = 0;
     let mut in_text = true;
     for line in text.split_inclusive('\n') {
-        let s = line.trim_start();
+        let s = line.trim_ascii_start();
         if s.starts_with('.') {
             let mut words = s.split([' ', '\t', ',', '\n']).filter(|w| !w.is_empty());
             match words.next() {

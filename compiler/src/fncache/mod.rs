@@ -90,6 +90,11 @@ pub(crate) fn open(dir: &Path, identity: String, cfg: &OptConfig) {
     }
 }
 
+/// Is a session running (layer 2 then wants the per function emitter)?
+pub(crate) fn is_open() -> bool {
+    active().is_some()
+}
+
 fn active() -> Option<Arc<Session>> {
     SESSION.read().ok()?.clone()
 }
