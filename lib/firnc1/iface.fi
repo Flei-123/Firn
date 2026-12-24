@@ -34,6 +34,7 @@ import ast
 import types
 import regerr
 import assoc
+import ifacegen
 
 export { If, if_regerr, if_new, if_free, if_error, if_count, if_has, if_names_self,
     if_add, if_method_add, if_impl_add,
@@ -42,7 +43,7 @@ export { If, if_regerr, if_new, if_free, if_error, if_count, if_has, if_names_se
     if_register, if_check, if_impl_ok, if_table,
     if_u_count, if_u_ok, if_u_if, if_u_pre, if_u_sidx,
     // round 50
-    if_m_self, if_impl_da, if_inherit,
+    if_m_self, if_impl_da, if_inherit, if_method_generic, if_m_generic, if_impl_generic,
     if_assoc_decl, if_assoc_item, if_assoc_cur, if_assoc_path, if_assoc_patch, if_assoc_subst, if_assoc_base }
 
 const NONE: u32 = 4294967295
@@ -74,6 +75,7 @@ struct If {
     par_name: Vec[u32],
     scratch: rt.Buf,
     asc: assoc.Assoc,
+    gm: ifacegen.Contracts, // generic methods, ifacegen.fi
     re: regerr.RegErr,
     err: usize,
 }
@@ -91,6 +93,7 @@ fn if_new() -> If {
         u_pchk: vec_new[u32](), par_if: vec_new[u32](), par_name: vec_new[u32](),
         scratch: rt.buf_new(),
         asc: assoc.as_new(),
+        gm: ifacegen.gc_new(),
         re: regerr.regerr_new(),
         err: 0,
     }
@@ -112,6 +115,7 @@ fn if_free(f: *mut If) {
         vec_free[u32](&(*f).m_self)
         vec_free[u32](&(*f).p_te)
         vec_free[u32](&(*f).p_ty)
+        ifacegen.gc_free(&(*f).gm)
         vec_free[u32](&(*f).u_if)
         vec_free[u32](&(*f).u_ty)
         vec_free[u64](&(*f).u_pos)
@@ -313,6 +317,19 @@ fn if_method_add(f: *mut If, i: u32, name: u32, ptypes: *mut Vec[u32],
     }
 }
 
+// The method added last has type parameters of its own.
+fn if_method_generic(f: *mut If, own: *mut Vec[u32], has_body: bool) {
+    unsafe { ifacegen.gc_method_add(&(*f).gm, (vec_len[u32](&(*f).m_name) - 1) as u32, own, has_body) }
+}
+
+fn if_m_generic(f: *mut If, i: u32, k: u32) -> bool {
+    unsafe { return ifacegen.gc_method_own(&(*f).gm, vec_at[u32](&(*f).i_moff, i as usize) + k) > 0 }
+}
+
+fn if_impl_generic(f: *mut If, ty: u32, meth: u32, own: *mut Vec[u32], poff: u32, plen: u32, ret: u32) {
+    unsafe { ifacegen.gc_impl_add(&(*f).gm, ty, meth, own, poff, plen, ret) }
+}
+
 fn if_inherit(f: *mut If, i: u32, parent: u32) -> bool {
     unsafe {
         let pi: u32 = if_index(f, parent)
@@ -339,6 +356,7 @@ fn if_inherit(f: *mut If, i: u32, parent: u32) -> bool {
             if !added {
                 return false
             }
+            ifacegen.gc_method_copy(&(*f).gm, m as u32, (vec_len[u32](&(*f).m_name) - 1) as u32)
             k = k + 1
         }
         return true
@@ -627,7 +645,7 @@ fn if_check(f2: u64, t: *mut types.Types, b: *mut ast.Tree,
             if vec_at[u32](&(*f).m_self, m) == 1 {
                 vec_set[u32](&(*f).m_on, m, 1)
             }
-            if vec_at[u32](&(*f).m_on, m) == 0 {
+            if vec_at[u32](&(*f).m_on, m) == 0 && ifacegen.gc_method_own(&(*f).gm, m as u32) == 0 {
                 let poff: u32 = vec_at[u32](&(*f).m_poff, m)
                 var k: u32 = 0
                 while k < vec_at[u32](&(*f).m_plen, m) {
@@ -676,7 +694,10 @@ fn if_names_self(f: *mut If, b: *mut ast.Tree, it: *mut intern.Interner, te: u32
         return if_names_self(f, b, it, ast.t_a(b, te))
     }
     // ROUND TUPLES: `Self` may be an element of a tuple
-    if a == ast.T_TUP {
+    if a == ast.T_TUP || a == ast.T_FN {
+        if a == ast.T_FN && if_names_self(f, b, it, ast.t_a(b, te)) {
+            return true
+        }
         let tpacked: u64 = ast.t_b(b, te)
         let toff: u32 = (tpacked >> 32) as u32
         let tcnt: u32 = (tpacked & 4294967295) as u32
@@ -693,7 +714,7 @@ fn if_names_self(f: *mut If, b: *mut ast.Tree, it: *mut intern.Interner, te: u32
     if pbase != NONE && is_self(it, pbase) {
         return true
     }
-    return is_self(it, ast.t_a(b, te))
+    return ifacegen.gc_names_self_part(it, ast.t_a(b, te))
 }
 
 // Like `types.resolve`, but `Self` is replaced by the type of the
@@ -749,6 +770,11 @@ fn resolve_self(f: *mut If, t: *mut types.Types, b: *mut ast.Tree, it: *mut inte
                 return types.new_ty(t, types.K_ERROR, 0, 0)
             }
             return types.resolve(t, b, it, vte)
+        }
+        // `Option[Self]`: the implementation wrote the concrete instance
+        if ifacegen.gc_names_self_part(it, ast.t_a(b, te)) {
+            let concrete: u32 = ifacegen.gc_bind_self(it, ast.t_a(b, te), dn)
+            return types.resolve(t, b, it, ast.ty_new(b, ast.T_NAME, concrete, 0))
         }
         return types.resolve(t, b, it, te)
     }
@@ -880,10 +906,19 @@ fn check_impl(f: *mut If, t: *mut types.Types, b: *mut ast.Tree,
         var k: u32 = 0
         while k < if_mlen(f, ii as usize) {
             let full: u32 = joined(f, it, pre, if_mname(f, ii as usize, k))
+            if if_m_generic(f, ii, k) {
+                if !check_generic_method(f, b, it, ii, k, pre, display, upos) { complete = false }
+                k = k + 1
+                continue
+            }
             let fi: i64 = fn_search(b, full)
             if fi < 0 {
                 complete = false
-                fail(f, 306, upos, display as u64, iname as u64, if_mname(f, ii as usize, k) as u64, 0, 0, 0)
+                if ifacegen.gc_find(&(*f).gm, pre, if_mname(f, ii as usize, k)) != NONE {
+                    fail(f, 314, upos, display as u64, if_mname(f, ii as usize, k) as u64, iname as u64, 0, 0, 0)
+                } else {
+                    fail(f, 306, upos, display as u64, iname as u64, if_mname(f, ii as usize, k) as u64, 0, 0, 0)
+                }
                 k = k + 1
                 continue
             }
@@ -948,6 +983,31 @@ fn check_impl(f: *mut If, t: *mut types.Types, b: *mut ast.Tree,
         if complete {
             vec_set[u32](&(*f).u_ok, u, 1)
         }
+    }
+}
+
+fn check_generic_method(f: *mut If, b: *mut ast.Tree, it: *mut intern.Interner, ii: u32, k: u32,
+    pre: u32, display: u32, upos: u64) -> bool {
+    unsafe {
+        let iname: u32 = if_name(f, ii as usize)
+        let mname: u32 = if_mname(f, ii as usize, k)
+        let m: u32 = vec_at[u32](&(*f).i_moff, ii as usize) + k
+        let found: u32 = ifacegen.gc_find(&(*f).gm, pre, mname)
+        if found == NONE && ifacegen.gc_method_body(&(*f).gm, m) { return true }
+        if found == NONE {
+            fail(f, 306, upos, display as u64, iname as u64, mname as u64, 0, 0, 0)
+            return false
+        }
+        var params: Vec[u32] = vec_new[u32]()
+        for j in 0 as u32..if_plen(f, ii as usize, k) {
+            vec_push[u32](&params, if_pte(f, ii, k, j))
+        }
+        let fit: bool = ifacegen.gc_fits(&(*f).gm, b, it, m, found, &params, if_mret(f, ii, k), display)
+        vec_free[u32](&params)
+        if !fit {
+            fail(f, 313, upos, display as u64, mname as u64, iname as u64, 0, 0, 0)
+        }
+        return fit
     }
 }
 

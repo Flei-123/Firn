@@ -14,6 +14,9 @@ Pipeline: `lexer` (text passes: `derive*`, `csalias`, `prelude`, `genspan`) ->
 `parser` (and `async*` for `async fn`) -> `mono` -> `sema` -> `lower` -> `fir` ->
 `opt*` -> `codegen` -> `outstage` (`as`, `ld`).
 
+Interfaces: `iface` (registry, checks, `dyn I`), `ifacegen` (contract of generic interface
+methods), `genmethod` (solves them per call), `assoc` (associated types).
+
 Gates: `tools/diff_c0c1.sh` (includes `tools/firnc1_debt.sh`, the ratchet of
 skipped tests), `tools/fixpoint.sh`, and the `tools/*_compare.sh` scripts that
 compare each stage with firnc0.

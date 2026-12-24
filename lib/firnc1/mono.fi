@@ -51,7 +51,7 @@ export { Gen, gen_new, gen_free, gen_upfront, gen_is_fn, gen_is_struct,
     // type aliases (`type X = T`, parser.fi): the registry shared by all files
     gen_alias_add, gen_alias_find,
     // genmethod.fi
-    NONE, Template, dargs_bind, gen_template, gen_no_template, gen_solve_set, gen_tp_repeat, gen_own_method, gen_own_instance,
+    NONE, Template, dargs_bind, gen_template, gen_no_template, gen_solve_set, gen_tp_repeat, gen_own_method, gen_own_template, gen_own_count, gen_own_self, gen_own_instance,
     satisfied_all, inst_find, unify_ty, mentions_tparam, ty_mentions, subst_ty, fn_template_find_q }
 
 const NONE: u32 = 4294967295
@@ -102,6 +102,7 @@ struct Gen {
 
     mv_base: Vec[u32], mv_meth: Vec[u32], mv_key: Vec[u32],
     mv_own: Vec[u32], // number of type parameters the method adds to those of its `impl` (r1746)
+    mv_self: Vec[u32], // default method with own parameters: the type node of `Self`, else NONE
     solve: fn(u64, u64, u32, u32) -> u32, // genmethod.fi
 
     // struct templates
@@ -160,7 +161,7 @@ fn gen_new(b: u64, it: u64) -> Gen {
         cv_name: vec_new[u32](), cv_poff: vec_new[u32](), cv_plen: vec_new[u32](),
         cv_ret: vec_new[u32](), cv_body: vec_new[u32](),
         mv_base: vec_new[u32](), mv_meth: vec_new[u32](), mv_key: vec_new[u32](),
-        mv_own: vec_new[u32](), solve: no_solver,
+        mv_own: vec_new[u32](), mv_self: vec_new[u32](), solve: no_solver,
         sv_name: vec_new[u32](), sv_toff: vec_new[u32](), sv_tlen: vec_new[u32](),
         sv_foff: vec_new[u32](), sv_flen: vec_new[u32](),
         ev_name: vec_new[u32](), ev_toff: vec_new[u32](), ev_tlen: vec_new[u32](),
@@ -191,6 +192,7 @@ fn gen_free(g: *mut Gen) {
         vec_free[u32](&(*g).mv_meth)
         vec_free[u32](&(*g).mv_key)
         vec_free[u32](&(*g).mv_own)
+        vec_free[u32](&(*g).mv_self)
         vec_free[u32](&(*g).qcut)
         vec_free[u32](&(*g).gfn)
         vec_free[u32](&(*g).gst)
@@ -622,6 +624,7 @@ fn gen_method_template(g: *mut Gen, base: u32, meth: u32, key: u32, own: u32, to
         vec_push[u32](&(*g).mv_meth, meth)
         vec_push[u32](&(*g).mv_key, key)
         vec_push[u32](&(*g).mv_own, own)
+        vec_push[u32](&(*g).mv_self, NONE)
     }
 }
 
@@ -660,12 +663,21 @@ fn gen_own_method(g: *mut Gen, base: u32, meth: u32) -> u32 {
     unsafe {
         for k in 0 as usize..vec_len[u32](&(*g).mv_base) {
             if vec_at[u32](&(*g).mv_own, k) > 0 && vec_at[u32](&(*g).mv_base, k) == base && vec_at[u32](&(*g).mv_meth, k) == meth {
-                return fn_template_find(g, vec_at[u32](&(*g).mv_key, k))
+                return k as u32
             }
         }
         return NONE
     }
 }
+
+// The parts of the entry `gen_own_method` found.
+fn gen_own_template(g: *mut Gen, m: u32) -> u32 {
+    unsafe { return fn_template_find(g, vec_at[u32](&(*g).mv_key, m as usize)) }
+}
+
+fn gen_own_count(g: *mut Gen, m: u32) -> u32 { unsafe { return vec_at[u32](&(*g).mv_own, m as usize) } }
+
+fn gen_own_self(g: *mut Gen, m: u32) -> u32 { unsafe { return vec_at[u32](&(*g).mv_self, m as usize) } }
 
 fn own_method_name(g: *mut Gen, meth: u32) -> bool {
     unsafe {
@@ -943,6 +955,18 @@ fn args_add(g: *mut Gen, args: *mut Vec[u32]) -> u32 {
     }
 }
 
+// `Self` in an interface head stands for every implementing type, like a type parameter.
+fn mentions_self(g: *mut Gen, aoff: u32, alen: u32) -> bool {
+    unsafe {
+        var s: [u8; 4] = "Self"
+        let nr: u32 = intern.intern_number(gnames(g), (&s[0]) as u64, 4) as u32
+        for k in 0 as u32..alen {
+            if ty_mentions(g, vec_at[u32](&(*g).iargs, (aoff + k) as usize), nr) { return true }
+        }
+        return false
+    }
+}
+
 fn register_as(g: *mut Gen, name: u32, base: u32, aoff: u32, alen: u32, isfn: bool, work: bool) -> u32 {
     unsafe {
         let old: u32 = inst_find(g, name)
@@ -963,7 +987,7 @@ fn register_as(g: *mut Gen, name: u32, base: u32, aoff: u32, alen: u32, isfn: bo
         vec_push[u32](&(*g).iv_aoff, aoff)
         vec_push[u32](&(*g).iv_alen, alen)
         var abs: u32 = 0
-        if (*g).depth > 0 {
+        if (*g).depth > 0 || mentions_self(g, aoff, alen) {
             abs = 1
         }
         if work {
@@ -1849,7 +1873,9 @@ fn gen_defaults_instantiate(g: *mut Gen, iface: u32, target: u32, arg: u32, firs
                 rt.buf_push_bytes(&(*g).scratch, intern.intern_ptr(it, meth), intern.intern_length(it, meth))
                 let name: u32 = intern.intern_number(it, rt.buf_ptr(&(*g).scratch),
                     rt.buf_len(&(*g).scratch)) as u32
-                if !fn_defined_from(g, name, first) {
+                if vec_at[u32](&(*g).mv_own, k) > 0 {
+                    default_generic_method(g, k, target, meth, arg)
+                } else if !fn_defined_from(g, name, first) {
                     let aoff: u32 = vec_len[u32](&(*g).iargs) as u32
                     vec_push[u32](&(*g).iargs, arg)
                     let vi: u32 = fn_template_find(g, vec_at[u32](&(*g).mv_key, k))
@@ -1858,6 +1884,19 @@ fn gen_defaults_instantiate(g: *mut Gen, iface: u32, target: u32, arg: u32, firs
             }
             k = k + 1
         }
+    }
+}
+
+// A default method with type parameters of its own is instantiated per call: the type gets
+// an entry that remembers what `Self` is, unless it declares the method itself.
+fn default_generic_method(g: *mut Gen, m: usize, target: u32, meth: u32, self_ty: u32) {
+    unsafe {
+        if gen_own_method(g, target, meth) != NONE { return }
+        vec_push[u32](&(*g).mv_base, target)
+        vec_push[u32](&(*g).mv_meth, meth)
+        vec_push[u32](&(*g).mv_key, vec_at[u32](&(*g).mv_key, m))
+        vec_push[u32](&(*g).mv_own, vec_at[u32](&(*g).mv_own, m))
+        vec_push[u32](&(*g).mv_self, self_ty)
     }
 }
 
@@ -2081,6 +2120,17 @@ fn is_tparam(g: *mut Gen, nr: u32, toff: u32, tlen: u32) -> i64 {
 // template body; the instances get their own copies.)
 fn mentions_tparam(g: *mut Gen, t: u32) -> bool { return ty_mentions(g, t, NONE) }
 
+// Is `nr` the name of a struct or enum of the program?
+fn declared_type(g: *mut Gen, nr: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = gtree(g)
+        for k in 0 as usize..ast.structure_count(b) {
+            if ast.structure_name(b, k) == nr { return true }
+        }
+        return pattern.pat_enum_find((*g).pat as *mut pattern.Pat, nr) != NONE
+    }
+}
+
 // Does the type `t` mention the type parameter `name` (NONE: any one)?
 fn ty_mentions(g: *mut Gen, t: u32, name: u32) -> bool {
     unsafe {
@@ -2112,8 +2162,10 @@ fn ty_mentions(g: *mut Gen, t: u32, name: u32) -> bool {
         if nr == name {
             return true
         }
+        // `struct A` stays a concrete type although some template has a parameter `A`
+        let any: bool = name == NONE && !declared_type(g, nr)
         var j: usize = 0
-        while name == NONE && j < vec_len[u32](&(*g).tp_name) {
+        while any && j < vec_len[u32](&(*g).tp_name) {
             if vec_at[u32](&(*g).tp_name, j) == nr {
                 return true
             }

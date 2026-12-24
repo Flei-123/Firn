@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/ifacegen.fi -- generic methods in interfaces (`fn conv[U](*self, ..)`).
+// They are instantiated per call (genmethod.fi), so there is no checked signature and no table
+// entry: interface and `impl` are compared on the written types (twin of iface_generic.rs).
+
+import vec
+import intern
+import rt
+import ast
+
+export { Contracts, gc_new, gc_free, gc_method_add, gc_method_own, gc_method_copy,
+    gc_method_body, gc_impl_add, gc_find, gc_fits, gc_names_self_part, gc_bind_self }
+
+const NONE: u32 = 4294967295
+
+struct Contracts {
+    // own parameters of the generic interface methods, keyed by the method index of iface.fi
+    m_index: Vec[u32], m_ooff: Vec[u32], m_olen: Vec[u32],
+    m_body: Vec[u32], // 1 = the interface has a default body
+    // generic methods of `impl I for T` blocks
+    g_ty: Vec[u32], g_meth: Vec[u32], g_ooff: Vec[u32], g_olen: Vec[u32],
+    g_poff: Vec[u32], g_plen: Vec[u32], g_ret: Vec[u32],
+    own: Vec[u32],
+}
+
+// What two signatures are compared with.
+struct Pair {
+    b: *mut ast.Tree,
+    it: *mut intern.Interner,
+    ty: u32, // the implementing type, what `Self` stands for
+    want_off: u32, // own names of the interface method
+    have_off: u32, // own names of the implementation
+    olen: u32,
+}
+
+fn gc_new() -> Contracts {
+    return Contracts {
+        m_index: vec_new[u32](), m_ooff: vec_new[u32](), m_olen: vec_new[u32](), m_body: vec_new[u32](),
+        g_ty: vec_new[u32](), g_meth: vec_new[u32](), g_ooff: vec_new[u32](), g_olen: vec_new[u32](),
+        g_poff: vec_new[u32](), g_plen: vec_new[u32](), g_ret: vec_new[u32](),
+        own: vec_new[u32](),
+    }
+}
+
+fn gc_free(c: *mut Contracts) {
+    unsafe {
+        vec_free[u32](&(*c).m_index)
+        vec_free[u32](&(*c).m_ooff)
+        vec_free[u32](&(*c).m_olen)
+        vec_free[u32](&(*c).m_body)
+        vec_free[u32](&(*c).g_ty)
+        vec_free[u32](&(*c).g_meth)
+        vec_free[u32](&(*c).g_ooff)
+        vec_free[u32](&(*c).g_olen)
+        vec_free[u32](&(*c).g_poff)
+        vec_free[u32](&(*c).g_plen)
+        vec_free[u32](&(*c).g_ret)
+        vec_free[u32](&(*c).own)
+    }
+}
+
+fn keep_names(c: *mut Contracts, names: *mut Vec[u32]) -> u32 {
+    unsafe {
+        let off: u32 = vec_len[u32](&(*c).own) as u32
+        for k in 0 as usize..vec_len[u32](names) {
+            vec_push[u32](&(*c).own, vec_at[u32](names, k))
+        }
+        return off
+    }
+}
+
+fn gc_method_add(c: *mut Contracts, method: u32, names: *mut Vec[u32], body: bool) {
+    unsafe {
+        var flag: u32 = 0
+        if body { flag = 1 }
+        vec_push[u32](&(*c).m_body, flag)
+        vec_push[u32](&(*c).m_index, method)
+        vec_push[u32](&(*c).m_ooff, keep_names(c, names))
+        vec_push[u32](&(*c).m_olen, vec_len[u32](names) as u32)
+    }
+}
+
+fn method_entry(c: *mut Contracts, method: u32) -> u32 {
+    unsafe {
+        for k in 0 as usize..vec_len[u32](&(*c).m_index) {
+            if vec_at[u32](&(*c).m_index, k) == method { return k as u32 }
+        }
+        return NONE
+    }
+}
+
+// Number of own type parameters of an interface method, 0 = an ordinary method.
+fn gc_method_own(c: *mut Contracts, method: u32) -> u32 {
+    unsafe {
+        let e: u32 = method_entry(c, method)
+        if e == NONE { return 0 }
+        return vec_at[u32](&(*c).m_olen, e as usize)
+    }
+}
+
+// A child interface inherits the method `from` as `to`.
+fn gc_method_copy(c: *mut Contracts, from: u32, to: u32) {
+    unsafe {
+        let e: u32 = method_entry(c, from)
+        if e == NONE { return }
+        vec_push[u32](&(*c).m_index, to)
+        vec_push[u32](&(*c).m_body, 0) // bodies are not inherited
+        vec_push[u32](&(*c).m_ooff, vec_at[u32](&(*c).m_ooff, e as usize))
+        vec_push[u32](&(*c).m_olen, vec_at[u32](&(*c).m_olen, e as usize))
+    }
+}
+
+fn gc_method_body(c: *mut Contracts, method: u32) -> bool {
+    unsafe {
+        let e: u32 = method_entry(c, method)
+        return e != NONE && vec_at[u32](&(*c).m_body, e as usize) == 1
+    }
+}
+
+fn gc_impl_add(c: *mut Contracts, ty: u32, meth: u32, names: *mut Vec[u32], poff: u32, plen: u32, ret: u32) {
+    unsafe {
+        vec_push[u32](&(*c).g_ty, ty)
+        vec_push[u32](&(*c).g_meth, meth)
+        vec_push[u32](&(*c).g_ooff, keep_names(c, names))
+        vec_push[u32](&(*c).g_olen, vec_len[u32](names) as u32)
+        vec_push[u32](&(*c).g_poff, poff)
+        vec_push[u32](&(*c).g_plen, plen)
+        vec_push[u32](&(*c).g_ret, ret)
+    }
+}
+
+fn gc_find(c: *mut Contracts, ty: u32, meth: u32) -> u32 {
+    unsafe {
+        for k in 0 as usize..vec_len[u32](&(*c).g_ty) {
+            if vec_at[u32](&(*c).g_ty, k) == ty && vec_at[u32](&(*c).g_meth, k) == meth { return k as u32 }
+        }
+        return NONE
+    }
+}
+
+// Does the implementation `found` keep the signature of the interface method? `params` holds
+// the written parameter types of the interface (without the receiver).
+fn gc_fits(c: *mut Contracts, b: *mut ast.Tree, it: *mut intern.Interner, method: u32, found: u32,
+    params: *mut Vec[u32], ret: u32, self_ty: u32) -> bool {
+    unsafe {
+        let e: usize = method_entry(c, method) as usize
+        let g: usize = found as usize
+        let olen: u32 = vec_at[u32](&(*c).m_olen, e)
+        let plen: u32 = vec_at[u32](&(*c).g_plen, g)
+        if vec_at[u32](&(*c).g_olen, g) != olen || plen as usize != vec_len[u32](params) + 1 { return false }
+        var pr: Pair = Pair { b: b, it: it, ty: self_ty,
+            want_off: vec_at[u32](&(*c).m_ooff, e), have_off: vec_at[u32](&(*c).g_ooff, g), olen: olen }
+        let poff: u32 = vec_at[u32](&(*c).g_poff, g)
+        let receiver: u32 = ast.param_ty(b, poff)
+        if ast.t_kind(b, receiver) != ast.T_PTR { return false }
+        for k in 1 as u32..plen {
+            if !same(c, &pr, vec_at[u32](params, (k - 1) as usize), ast.param_ty(b, poff + k)) { return false }
+        }
+        return same(c, &pr, ret, vec_at[u32](&(*c).g_ret, g))
+    }
+}
+
+fn same(c: *mut Contracts, pr: *mut Pair, want: u32, have: u32) -> bool {
+    unsafe {
+        if want == ast.NOTHING || have == ast.NOTHING { return want == have }
+        let b: *mut ast.Tree = (*pr).b
+        let kind: u32 = ast.t_kind(b, want)
+        if kind == ast.T_NAME {
+            return ast.t_kind(b, have) == ast.T_NAME && same_name(c, pr, ast.t_a(b, want), ast.t_a(b, have))
+        }
+        if ast.t_kind(b, have) != kind { return false }
+        if kind == ast.T_PTR { return same(c, pr, ast.t_a(b, want), ast.t_a(b, have)) }
+        if kind == ast.T_ARR {
+            return ast.t_b(b, want) == ast.t_b(b, have) && same(c, pr, ast.t_a(b, want), ast.t_a(b, have))
+        }
+        let wp: u64 = ast.t_b(b, want)
+        let hp: u64 = ast.t_b(b, have)
+        let cnt: u32 = (wp & 4294967295) as u32
+        if (hp & 4294967295) as u32 != cnt { return false }
+        for k in 0 as u32..cnt {
+            if !same(c, pr, ast.child_at(b, (wp >> 32) as u32 + k), ast.child_at(b, (hp >> 32) as u32 + k)) { return false }
+        }
+        return kind != ast.T_FN || same(c, pr, ast.t_a(b, want), ast.t_a(b, have))
+    }
+}
+
+// Instance names (`Vec__U`) are compared part by part: `Self` of the interface is the
+// implementing type, and own parameters correspond by position.
+fn same_name(c: *mut Contracts, pr: *mut Pair, want: u32, have: u32) -> bool {
+    unsafe {
+        let it: *mut intern.Interner = (*pr).it
+        let wp: *u8 = intern.intern_ptr(it, want) as *u8
+        let hp: *u8 = intern.intern_ptr(it, have) as *u8
+        let wn: usize = intern.intern_length(it, want)
+        let hn: usize = intern.intern_length(it, have)
+        var i: usize = 0
+        var j: usize = 0
+        while i < wn && j < hn {
+            let wl: usize = part_length(wp, i, wn)
+            let hl: usize = part_length(hp, j, hn)
+            var w: u32 = intern.intern_number(it, (wp as u64) + i as u64, wl) as u32
+            var h: u32 = intern.intern_number(it, (hp as u64) + j as u64, hl) as u32
+            if is_self(it, w) { w = (*pr).ty }
+            for k in 0 as u32..(*pr).olen {
+                if h == vec_at[u32](&(*c).own, ((*pr).have_off + k) as usize) {
+                    h = vec_at[u32](&(*c).own, ((*pr).want_off + k) as usize)
+                }
+            }
+            if w != h { return false }
+            i = i + wl + 2
+            j = j + hl + 2
+        }
+        return i >= wn && j >= hn
+    }
+}
+
+// Is `Self` one of the parts of an instance name (`Option__Self`)?
+fn gc_names_self_part(it: *mut intern.Interner, name: u32) -> bool {
+    unsafe {
+        let p: *u8 = intern.intern_ptr(it, name) as *u8
+        let n: usize = intern.intern_length(it, name)
+        var i: usize = 0
+        while i < n {
+            let l: usize = part_length(p, i, n)
+            if is_self(it, intern.intern_number(it, (p as u64) + i as u64, l) as u32) { return true }
+            i = i + l + 2
+        }
+        return false
+    }
+}
+
+// `Option__Self` -> `Option__<ty>`.
+fn gc_bind_self(it: *mut intern.Interner, name: u32, ty: u32) -> u32 {
+    unsafe {
+        let p: *u8 = intern.intern_ptr(it, name) as *u8
+        let n: usize = intern.intern_length(it, name)
+        var text: rt.Buf = rt.buf_new()
+        var sep: [u8; 2] = "__"
+        var i: usize = 0
+        while i < n {
+            let l: usize = part_length(p, i, n)
+            var part: u32 = intern.intern_number(it, (p as u64) + i as u64, l) as u32
+            if is_self(it, part) { part = ty }
+            if i > 0 { rt.buf_push_bytes(&text, (&sep[0]) as u64, 2) }
+            rt.buf_push_bytes(&text, intern.intern_ptr(it, part), intern.intern_length(it, part))
+            i = i + l + 2
+        }
+        let out: u32 = intern.intern_number(it, rt.buf_ptr(&text), rt.buf_len(&text)) as u32
+        rt.buf_free(&text)
+        return out
+    }
+}
+
+fn part_length(p: *u8, from: usize, n: usize) -> usize {
+    unsafe {
+        var k: usize = from + 1
+        while k + 1 < n {
+            if *((p as u64 + k as u64) as *u8) == 95 && *((p as u64 + k as u64 + 1) as *u8) == 95 {
+                return k - from
+            }
+            k = k + 1
+        }
+        return n - from
+    }
+}
+
+fn is_self(it: *mut intern.Interner, name: u32) -> bool {
+    var s: [u8; 4] = "Self"
+    return intern.intern_equal(it, name, (&s[0]) as u64, 4)
+}
