@@ -34,6 +34,9 @@ export FIRNLIB="$ROOT/lib"
 
 FIRNC="$ROOT/compiler/target/release/firnc"
 SRC=tools/phi/loops.fi
+# The measured functions must stay functions: release-fast inlines all of them
+# into main, and a count over a missing body is 0 with and without the pass.
+MEASURE=(--opt-level=release-fast --no-pass=inline)
 TMPD=$(mktemp -d)
 trap 'rm -rf "$TMPD"' EXIT
 
@@ -82,7 +85,7 @@ note "four levels plus --no-pass=mem2reg, all 0"
 
 # ------------------------------------------------------------ 2. the FIR ---
 echo "2. the counter is a phi and no longer a stack slot"
-"$FIRNC" --opt-level=release-fast --emit=fir-opt "$SRC" > "$TMPD/opt.fir" 2>/dev/null
+"$FIRNC" "${MEASURE[@]}" --emit=fir-opt "$SRC" > "$TMPD/opt.fir" 2>/dev/null
 awk '/^fn @[_A-Za-z0-9.]*sum_to\(/,/^}/' "$TMPD/opt.fir" > "$TMPD/sum_to.fir"
 if [ ! -s "$TMPD/sum_to.fir" ]; then
     bad "@sum_to is not in the FIR text"
@@ -97,7 +100,7 @@ $(cat "$TMPD/sum_to.fir")"
 fi
 # The counter-check: without the pass the cell IS there. Otherwise the line
 # above would be measuring a program that never had a variable.
-"$FIRNC" --opt-level=release-fast --no-pass=mem2reg --emit=fir-opt "$SRC" > "$TMPD/nom2r.fir" 2>/dev/null
+"$FIRNC" "${MEASURE[@]}" --no-pass=mem2reg --emit=fir-opt "$SRC" > "$TMPD/nom2r.fir" 2>/dev/null
 awk '/^fn @[_A-Za-z0-9.]*sum_to\(/,/^}/' "$TMPD/nom2r.fir" > "$TMPD/sum_to.nom2r.fir"
 mem0=$(grep -cE '(alloca|load|store)\.' "$TMPD/sum_to.nom2r.fir")
 [ "$mem0" -gt 0 ] || bad "without mem2reg @sum_to touches no memory either -- nothing is being measured"
@@ -113,14 +116,15 @@ note "without the pass: $mem0 alloca/load/store in the same function"
 # folded into the instruction that computes the value, this round makes x86
 # code longer instead of shorter.
 echo "3. x86_64: no frame access, and not one instruction more than before"
-"$FIRNC" --opt-level=release-fast --emit=asm -o "$TMPD/on.s" "$SRC" >/dev/null 2>&1
-"$FIRNC" --opt-level=release-fast --no-pass=mem2reg --emit=asm -o "$TMPD/off.s" "$SRC" >/dev/null 2>&1
+"$FIRNC" "${MEASURE[@]}" --emit=asm -o "$TMPD/on.s" "$SRC" >/dev/null 2>&1
+"$FIRNC" "${MEASURE[@]}" --no-pass=mem2reg --emit=asm -o "$TMPD/off.s" "$SRC" >/dev/null 2>&1
 on=$(body "$TMPD/on.s" sum_to | grep -c '\[rbp')
 if [ "$on" -ne 0 ]; then
     bad "sum_to has $on frame accesses:
 $(body "$TMPD/on.s" sum_to)"
 fi
 for fn in sum_to rotate swap_n; do
+    [ -n "$(body "$TMPD/on.s" "$fn")" ] || bad "$fn: no body in the assembly -- nothing is being measured"
     ion=$(body "$TMPD/on.s" "$fn" | grep -cE '^[[:space:]]+[a-z]')
     ioff=$(body "$TMPD/off.s" "$fn" | grep -cE '^[[:space:]]+[a-z]')
     if [ "$ion" -gt "$ioff" ]; then
@@ -131,14 +135,11 @@ done
 note "frame accesses in sum_to: $on"
 
 # --------------------------------------------------- 4. aarch64 assembly ---
-# The second machine has NO register allocation (`codegen_a64.rs`): every
-# value lives in the frame there, so "zero accesses" is not the right
-# question. The right one is whether the pass takes accesses AWAY, and it is
-# the machine where this round matters most, because nothing downstream was
-# rescuing the counter.
+# The question is whether the pass takes memory accesses AWAY: without
+# mem2reg the cells stay in the frame.
 echo "4. aarch64: the pass takes memory accesses out of the loop"
-if "$FIRNC" --target=aarch64 --opt-level=release-fast --emit=asm -o "$TMPD/on.a64.s" "$SRC" >/dev/null 2>&1 \
-   && "$FIRNC" --target=aarch64 --opt-level=release-fast --no-pass=mem2reg --emit=asm -o "$TMPD/off.a64.s" "$SRC" >/dev/null 2>&1
+if "$FIRNC" --target=aarch64 "${MEASURE[@]}" --emit=asm -o "$TMPD/on.a64.s" "$SRC" >/dev/null 2>&1 \
+   && "$FIRNC" --target=aarch64 "${MEASURE[@]}" --no-pass=mem2reg --emit=asm -o "$TMPD/off.a64.s" "$SRC" >/dev/null 2>&1
 then
     aon=$(body "$TMPD/on.a64.s" sum_to | grep -cE '^\s+(ldr|str)')
     aoff=$(body "$TMPD/off.a64.s" sum_to | grep -cE '^\s+(ldr|str)')

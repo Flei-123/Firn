@@ -85,8 +85,8 @@ else
             [ "$rc" -ge 21 ] && [ "$rc" -le 25 ] && skip "surfaceless EGL not available here (exit $rc)" || bad "surfaceless: exit $rc"; }
         start_xvfb egl
         if [ -n "$DISP" ]; then
-            env -u EGL_PLATFORM DISPLAY="$DISP" timeout -s KILL 60 "$D/egl"; rc=$?
-            [ "$rc" -eq 0 ] && ok "Xvfb ($DISP): red pixel read back" || bad "Xvfb: exit $rc"
+            env -u EGL_PLATFORM DISPLAY="$DISP" EGL_LOG_LEVEL=debug timeout -s KILL 60 "$D/egl" >"$D/egl.log" 2>&1; rc=$?
+            [ "$rc" -eq 0 ] && ok "Xvfb ($DISP): red pixel read back" || bad "Xvfb ($DISP): exit $rc: $(tail -8 "$D/egl.log")"
         else
             skip "Xvfb is missing"
         fi

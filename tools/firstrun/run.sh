@@ -187,13 +187,14 @@ echo
 echo "== 7. counter-check D: 'string' is the same type as 'str' =="
 # D1 -- the trigger. `source_uses_str` reads the TOKENS; a program that
 # never writes `str`, only `string`, has to pull the runtime in just the
-# same, otherwise it would end in `gc_init() was not called`.
+# same, otherwise it would end in `gc_init() was not called`. The program
+# has to allocate: the setup of a collector nobody allocates from is pruned.
 cat > "$WORK/only_string.fi" <<'EOF'
 fn take(s: string) -> u64 { return s.n as u64 }
 
 fn main() -> i32 {
     let x: string = "ab"
-    return take(x) as i32
+    return take(x + "c") as i32
 }
 EOF
 "$FIRNC" --emit=asm "$WORK/only_string.fi" -o "$WORK/only_string.s" > "$WORK/only_string.build" 2>&1
