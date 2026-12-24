@@ -160,9 +160,9 @@ class Browser:
 
     # -- the page ------------------------------------------------------------
 
-    def set_viewport(self, w, h, dpr=1):
+    def set_viewport(self, w, h, dpr=1, mobile=False):
         self.call("Emulation.setDeviceMetricsOverride", width=w, height=h,
-                  deviceScaleFactor=dpr, mobile=False)
+                  deviceScaleFactor=dpr, mobile=mobile)
 
     def navigate(self, url):
         self.call("Page.navigate", url=url)

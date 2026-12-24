@@ -167,10 +167,25 @@ self.onmessage = (ev) => {
         if (!onDemand || (r & 2)) frame();
     };
     const frame = () => { if (!raf) raf = requestAnimationFrame(tick); };
+    // the frame that is waiting, now and not at the next animation frame
+    const flushFrame = () => { if (raf) { cancelAnimationFrame(raf); tick(performance.now()); } };
     const ev = (r) => { frame(); return r; };
     let frames = 0, es = null;
     const ta = document.createElement('textarea'); // the keyboard's door
     const MARK = '​'; // the marker letter of the unmirrored field (below)
+    // Where the page wants the keyboard (CSS px, null = nowhere), and whether a finger or pen is on the glass.
+    let keyboard = null, fingerDown = false;
+    const focusField = () => { if (document.activeElement !== ta) ta.focus({ preventScroll: true }); };
+    // A phone opens its keyboard only for focus() inside the release of a finger (a press is no user
+    // activation), and only when that finger is on the field: a field that merely has the focus stays quiet.
+    const releaseFinger = (e) => {
+        flushFrame(); // the press may have moved the field's focus; only the next picture says where it is
+        fingerDown = false; // only now: the frame above must not focus the field on its own
+        const k = keyboard;
+        if (!k || e.offsetX < k.x || e.offsetX >= k.x + k.w || e.offsetY < k.y || e.offsetY >= k.y + k.h) return;
+        if (document.activeElement === ta) ta.blur(); // focus() on the focused field does not bring a closed keyboard back
+        focusField();
+    };
     // THE MIRRORED FIELD (web_edit_mode on). The field holds the page's whole
     // line; every change -- a letter, a word Gboard completed, the caret the
     // keyboard's space bar slid, a selection a finger dragged -- goes to the
@@ -220,7 +235,7 @@ self.onmessage = (ev) => {
         if (on) {
             mirror = true;
             ta.classList.add('firn-edit');
-            Object.assign(ta.style, { opacity: 1, boxSizing: 'border-box', fontFamily: 'FirnText, Inter, sans-serif',
+            Object.assign(ta.style, { opacity: 1, pointerEvents: 'auto', boxSizing: 'border-box', fontFamily: 'FirnText, Inter, sans-serif',
                 fontSize: font + 'px', lineHeight: line + 'px', paddingLeft: left + 'px', paddingTop: top + 'px',
                 paddingRight: right + 'px', paddingBottom: '0px', whiteSpace: 'pre-wrap', overflowWrap: 'break-word',
                 overflow: 'hidden', color: 'transparent', caretColor: 'transparent', background: 'transparent',
@@ -229,7 +244,7 @@ self.onmessage = (ev) => {
         } else if (mirror) {
             mirror = false; composing = false; compText = ''; lastSent = '';
             ta.classList.remove('firn-edit');
-            Object.assign(ta.style, { opacity: 0, padding: '0px', fontSize: '16px', lineHeight: 'normal' });
+            Object.assign(ta.style, { opacity: 0, pointerEvents: 'none', padding: '0px', fontSize: '16px', lineHeight: 'normal' });
             ta.value = MARK;
             ta.setSelectionRange(1, 1);
         }
@@ -295,7 +310,8 @@ self.onmessage = (ev) => {
         firn_web_navigate(up, un) { location.assign(str(up, un)); },
         firn_web_keyboard(show, cx, cy, cw, ch) {
             Object.assign(ta.style, { left: cx + 'px', top: cy + 'px', width: cw + 'px', height: ch + 'px' });
-            if (show) { if (document.activeElement !== ta) ta.focus({ preventScroll: true }); } else if (document.activeElement === ta) canvas.focus({ preventScroll: true });
+            keyboard = show ? { x: cx, y: cy, w: cw, h: ch } : null;
+            if (!show) { if (document.activeElement === ta) canvas.focus({ preventScroll: true }); } else if (!fingerDown) focusField();
         },
         firn_web_location(p, cap) { return put(location.pathname + location.search, p, cap); },
         firn_web_lang(p, cap) { return put(navigator.language || '', p, cap); },
@@ -751,9 +767,11 @@ self.onmessage = (ev) => {
     // pointerId, type, isPrimary, timeStamp -- so a second finger is a second
     // pointer and not a second mouse; an older module gets the one pointer.
     // bit 9 = the middle button, bit 10 = the right one (lib/plat/hostev.fi MOD_MIDDLE, MOD_SECONDARY)
+    // bits 11..14 = the modifier keys (lib/plat/hostev.fi KEY_MODS_AT), for Shift and Ctrl/Cmd+click
     const pressed = (e, button) => e.pointerType === 'mouse' && e.button === button && (e.type === 'pointerdown' || e.type === 'pointerup');
+    const mods = (e) => (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
     const at = (e) => [e.offsetX, e.offsetY, (e.buttons & 3) | (e.pointerType === 'mouse' ? 0 : 256)
-        | (pressed(e, 1) ? 512 : 0) | (pressed(e, 2) ? 1024 : 0)];
+        | (pressed(e, 1) ? 512 : 0) | (pressed(e, 2) ? 1024 : 0) | (mods(e) << 11)];
     const PTYPE = { mouse: 1, touch: 2, pen: 3 };
     const ptr = (kind, e) => x.firn_web_pointer_px
         ? x.firn_web_pointer_px(kind, ...at(e), e.pointerId, PTYPE[e.pointerType] || 1, e.isPrimary ? 1 : 0, e.timeStamp, e.pressure)
@@ -768,20 +786,21 @@ self.onmessage = (ev) => {
     canvas.addEventListener('pointerdown', (e) => {
         if (!document.hasFocus || document.hasFocus()) said('focus', '1');
         if (e.button === 1) e.preventDefault();
+        if (e.pointerType !== 'mouse') fingerDown = true;
         canvas.setPointerCapture(e.pointerId);
         if (document.activeElement !== ta) canvas.focus({ preventScroll: true });
         ev(ptr(1, e));
     });
-    canvas.addEventListener('pointerup', (e) => ev(ptr(2, e)));
-    canvas.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
+    canvas.addEventListener('pointerup', (e) => { ev(ptr(2, e)); if (e.pointerType !== 'mouse') releaseFinger(e); });
+    // the canvas takes the focus in pointerdown itself; the browser's own focus move would blur the text field
+    canvas.addEventListener('mousedown', (e) => e.preventDefault());
     canvas.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });
     // the browser's own menu stays away only while the page shows one of its own
     canvas.addEventListener('contextmenu', (e) => {
         if (x.firn_web_context && ev(x.firn_web_context(e.offsetX, e.offsetY))) e.preventDefault();
     });
-    canvas.addEventListener('pointercancel', (e) => ev(ptr(4, e)));
+    canvas.addEventListener('pointercancel', (e) => { fingerDown = false; ev(ptr(4, e)); });
     canvas.addEventListener('pointerleave', (e) => ev(ptr(3, e)));
-    const mods = (e) => (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
     // the wheel with the modifier keys (Ctrl is how a trackpad's pinch comes in)
     canvas.addEventListener('wheel', (e) => {
         e.preventDefault();
@@ -814,14 +833,13 @@ self.onmessage = (ev) => {
     // it, an input method composes in it, paste lands in it. It holds one
     // marker character; what stands behind the marker is new text, a
     // marker that is gone was a Backspace.
-    // Off the screen until the page places it (firn_web_keyboard puts it over
-    // the field, so the tap that follows lands on it and keeps the focus).
-    // Unplaced, the invisible box used to sit over the top left corner of the
-    // canvas and swallowed the taps there -- FirnChat's back arrow on a phone
-    // (24.09.2026).
+    // Off the screen until the page places it over the field (firn_web_keyboard),
+    // where the phone scrolls it into view. Clicks and taps pass through it to
+    // the canvas (the page places the caret, sees Shift+click); only the
+    // mirrored field takes them itself.
     Object.assign(ta.style, { position: 'fixed', opacity: 0, border: 0, padding: 0, resize: 'none',
         fontSize: '16px', background: 'transparent', color: 'transparent', caretColor: 'transparent',
-        left: '-10000px', top: '0px', width: '1px', height: '1px' });
+        left: '-10000px', top: '0px', width: '1px', height: '1px', pointerEvents: 'none' });
     ta.setAttribute('autocapitalize', 'sentences'); ta.value = MARK;
     document.body.appendChild(ta);
     const flush = () => {
