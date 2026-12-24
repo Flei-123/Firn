@@ -264,3 +264,14 @@ and dropped index checks that could fire.
 `loopver` and the value rewrites `truncmask`, `addrcopy`, `bitsel`, `bswapload`, `divrem` also run in `dev-fast`.
 They move no statement across a line, so line numbers and values at a breakpoint stay what they were.
 Instruction counts of one compiler against the next: `bench/firn_vs_c/run.sh`.
+
+## 24.12.2026: cheaper checks (r1803, r1793)
+
+A check that stays can still cost less. On x86-64 the load in front of a checked `+ -` or signed `*`
+becomes its memory operand (`regalloc/checked_load_op.rs`); on AArch64 checked `+ - *` compute on the
+registers of their operands (`a64checked.rs`). In both, the originals for the panic message are only
+fetched in the panic arm.
+
+What still costs in release-safe: overflow checks on loaded data (they also keep a loop from being
+vectorised: `vecforeign`, `vecsum`, `vecstore`), index checks whose index or bound is data (`qsort`,
+`fannkuch`, `spectral_norm`), and recursion that release-fast turns into a loop (`fib`).
