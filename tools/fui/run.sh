@@ -2089,14 +2089,9 @@ if [ ! -f "$EMOJI_TTF" ]; then EMOJI_TTF=""; echo "  SKIP emoji checks: no NotoC
 build lcd
 "$W/lcd" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 
-# Weight faces in the painter (W18, r252). SKIP without the Inter files.
-IN_DIR=/root/osum-wcursor/assets/src
-if [ -f "$IN_DIR/Inter-Regular.ttf" ] && [ -f "$IN_DIR/Inter-SemiBold.ttf" ]; then
-    build weight
-    "$W/weight" "$IN_DIR/Inter-Regular.ttf" "$IN_DIR/Inter-SemiBold.ttf"
-else
-    echo "  SKIP weight: no Inter-Regular/SemiBold in $IN_DIR"
-fi
+# Weight faces in the painter (W18, r252).
+build weight
+"$W/weight" lib/fui/fonts/Inter-Regular.ttf lib/fui/fonts/Inter-SemiBold.ttf
 
 # Ecosystem: recorder, ripple, splitter, hot-reload blocks, XRandR, component sheet (W18-E).
 # One explicit line per program: section 19 looks for the literal "$W/<name>" (a loop variable does not count).
