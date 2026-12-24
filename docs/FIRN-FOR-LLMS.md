@@ -1194,24 +1194,40 @@ fn main() {
 ### 12.7 Threads and jobs
 
 ```firn
-fn __thread_work(kind: u64, arg: u64) -> u64 {
-    return arg * 2
-}
+import std.thread
+import std.sync
+
+static HITS: Atomic[i64] = Atomic[i64].new(0)
 
 fn main() {
-    let first: u64 = thread_start(1, 21)
-    let second: u64 = thread_start(1, 50)
-    let a: u64 = thread_wait(first)
-    let b: u64 = thread_wait(second)
-    println(f"{a} {b}")
+    let answer = thread.spawn(|| 6 * 7)
+    println(f"{answer.join()}")
+    let total = Mutex[i64].new(0)
+    thread.scope(|s| {
+        for i in 0..4 {
+            s.spawn(|| {
+                for j in 0..1000 {
+                    HITS.add(1)
+                    with g = total.lock() { g.value += 1 }
+                }
+            })
+        }
+    })
+    println(f"{total.lock().value} {HITS.load()}")
 }
 ```
 
 ```output
-42 100
+42
+4000 4000
 ```
 
-`thread_start(kind, arg)` runs `__thread_work(kind, arg)` on a real thread and returns a handle; `thread_wait` joins it. Share state through atomics (`__atomic_add`), mutexes or channels (`docs/CHAN.md`); for data-parallel loops use `import jobs.jobs` (`parallel_for`, `spawn`/`join`, `docs/JOBS.md`). A `Gc[T]`, a `RefCount[T]` or a struct holding one cannot be handed to a thread, a job, a pool or a channel (`cannot be sent to another thread`): send plain values or an `Arc`.
+* `thread.spawn(body)` gives a handle, `join()` the result. `thread.scope` joins everything started with `s.spawn` before it returns, so those closures may borrow what outlives the call.
+* Write the closure at the call (or name a function). Owners are moved into a detached thread; a closure that changes a captured variable is rejected: use `Mutex[T]` or `Atomic[T]`.
+* `std.sync`: `Mutex`, `RwLock`, `Atomic`, `Once`, `Arc`, `Channel[T]` (`send`, `recv() -> Option[T]`). A guard unlocks at the end of its scope; `g.value` is the protected place.
+* A `static mut` that two threads reach without a lock is reported (`shared between threads`, `--race=warn|error|off`).
+* A `Gc[T]`, a `RefCount[T]` or a struct holding one cannot be handed to a thread, a job, a pool or a channel (`cannot be sent to another thread`): send plain values or an `Arc`.
+* For data-parallel loops there is `import jobs.jobs` (`docs/JOBS.md`); `thread_start(kind, arg)` with `__thread_work` is the raw primitive below all this. Details: `docs/THREADS.md`.
 
 ### 12.8 fUi style sheet (.fss)
 

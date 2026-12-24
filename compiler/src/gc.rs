@@ -1652,7 +1652,7 @@ pub(crate) fn source_has_thread_work(toks: &[crate::lexer::Token]) -> bool {
 }
 
 /// The empty default of the thread dispatcher.
-fn thread_work_default() -> String {
+pub(crate) fn thread_work_default() -> String {
     let mut s = String::new();
     s.push_str("// Round 49: default of the thread dispatcher. The program\n");
     s.push_str("// declares none of its own, so a thread does nothing.\n");
