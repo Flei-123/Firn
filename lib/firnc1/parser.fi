@@ -32,6 +32,7 @@ import ast
 import mono
 import pattern
 import patparse
+import patstmt
 import valueblock
 import err
 import gc
@@ -42,7 +43,11 @@ import nameidx
 import typealias
 import parse_checked
 
-export { Parser, par_new, par_new_module, par_free, par_run, par_error, par_tree,
+export {
+    // what patstmt.fi builds on
+    pos_default,
+    PatternHead, hidden_name, kind_ahead, no_q_step, loop_step, block_new_of, pattern_pending_set, expect_in,
+    cond_expr, expr, stmt_no_pre, block_in, end_stmt, complain_text, loc_on, loc_off, mn, Parser, par_new, par_new_module, par_free, par_run, par_error, par_tree,
     par_file_set, par_pend, par_import_set, par_arraylen_set, par_std_io_set,
     par_not_core, par_not_core_line, par_tree_take, par_gen_set, par_mu_set,
     par_fe_set, par_time_set, par_gc_set, par_if_set,
@@ -202,6 +207,15 @@ const U_BITNOT: u32 = 4
 // ROUND REF: `inout x` -- the address of `x`, which must be modifiable.
 const U_INOUT: u32 = 5
 
+// A `let` or `for` head whose pattern still waits for the statements it covers.
+struct PatternHead {
+    pat: u32,
+    tmp: u32,
+    els: u32,
+    pos: u64,
+    els_pos: u64,
+}
+
 struct Parser {
     lx: u64, // pointer to the lexer
     pos: usize,
@@ -262,6 +276,8 @@ struct Parser {
     // `let x = a[i]` of `for x in array`). `ast.NOTHING` = none.
     pre_stmt: u32,
     pre_stmt2: u32,
+    // the pattern of the `let` just parsed (pat NOTHING: none), patstmt.fi
+    head: PatternHead,
     // r708: the hidden bindings of `for (a, b) in ..` (any number); the NEXT `block` puts them in front
     pre_list: Vec[u32],
     // wf-py: innermost statement of the comprehension being parsed (NOTHING = none) and the
@@ -421,6 +437,7 @@ fn par_new(lx: u64) -> Parser {
             meth_defaults: 0,
             pre_stmt: ast.NOTHING,
             pre_stmt2: ast.NOTHING,
+            head: PatternHead { pat: ast.NOTHING, tmp: 0, els: 0, pos: 0, els_pos: 0 },
             pre_list: vec_new[u32](),
             comp_leaf: ast.NOTHING, comp_pre: vec_new[u32](),
             gen: 0, mu: 0, feh: 0, time: false, gcr: 0, ifr: 0, nogc_pending: 0, int_pending: 0, ph_pending: 0, mc_pending: 0, lay_pending: 0,
@@ -5543,6 +5560,130 @@ fn block_in(p: *mut Parser, ctx: u64, ctx_n: usize) -> u32 {
     return block_core(p, ctx, ctx_n, false)
 }
 
+// The statements of a block up to its '}'.
+fn block_stmts(p: *mut Parser, own: *mut Vec[u32], single: bool) {
+    unsafe {
+        var taken: bool = false
+        while true {
+            if actual(p, A_RBRACE) || (single && taken) {
+                break
+            }
+            if at_end(p) {
+                var bx1: [u8; 36] = "expected '}' at the end of the block"
+                complain_found(p, (&bx1[0]) as u64, 36)
+                break
+            }
+            if eat(p, A_SEMI) {
+                continue
+            }
+            if (*p).err > 0 {
+                break
+            }
+            let before: usize = (*p).pos
+            let s: u32 = stmt(p)
+            taken = true
+            // The hidden text segments of an interpolation go BEFORE the
+            // statement that contains it (round 39).
+            var hi: usize = 0
+            while hi < vec_len[u32](&(*p).hoist) {
+                vec_push[u32](own, vec_at[u32](&(*p).hoist, hi))
+                hi = hi + 1
+            }
+            vec_clear[u32](&(*p).hoist)
+            // r725: the `?` statements stand in front of the statement as well
+            var qj: usize = 0
+            while qj < vec_len[u32](&(*p).qpre) {
+                vec_push[u32](own, vec_at[u32](&(*p).qpre, qj))
+                qj = qj + 1
+            }
+            vec_clear[u32](&(*p).qpre)
+            vec_push[u32](own, s)
+            // ROUND TUPLES: the bindings of `let (a, b) = ..` follow it
+            var ai: usize = 0
+            while ai < vec_len[u32](&(*p).after) {
+                vec_push[u32](own, vec_at[u32](&(*p).after, ai))
+                ai = ai + 1
+            }
+            vec_clear[u32](&(*p).after)
+            if (*p).pos == before {
+                next_bump(p)
+            }
+            if (*p).head.pat != ast.NOTHING {
+                if single {
+                    refuse_pending_pattern(p)
+                } else {
+                    nest_pending(p, own)
+                }
+                break
+            }
+        }
+    }
+}
+
+// Everything behind a pattern `let` belongs to the arm of its pattern.
+fn nest_pending(p: *mut Parser, own: *mut Vec[u32]) {
+    unsafe {
+        var head: PatternHead = (*p).head
+        (*p).head.pat = ast.NOTHING
+        var rest: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&rest)
+        block_stmts(p, &rest, false)
+        vec_push[u32](own, patstmt.nest_rest(p, &head, &rest, at_pos(p, 0)))
+    }
+}
+
+// A pattern `let` outside a block has nothing to cover.
+fn refuse_pending_pattern(p: *mut Parser) {
+    unsafe {
+        if (*p).head.pat == ast.NOTHING {
+            return
+        }
+        var t: [u8; 46] = "a 'let' with a pattern needs a block around it"
+        complain_text(p, (*p).head.pos, 3, (&t[0]) as u64, 46)
+        (*p).head.pat = ast.NOTHING
+    }
+}
+
+fn pattern_pending_set(p: *mut Parser, head: PatternHead) {
+    unsafe { (*p).head = head }
+}
+
+fn block_new_of(p: *mut Parser, stmts: *mut Vec[u32], end: u64) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    unsafe {
+        let off: u32 = vec_len[u32](&(*b).slist) as u32
+        var i: usize = 0
+        while i < vec_len[u32](stmts) {
+            vec_push[u32](&(*b).slist, vec_at[u32](stmts, i))
+            i = i + 1
+        }
+        let block: u32 = ast.block_new(b, off, vec_len[u32](stmts) as u32)
+        ast.block_end_set(b, block, end)
+        return block
+    }
+}
+
+fn kind_ahead(p: *mut Parser, k: usize) -> u32 {
+    unsafe {
+        if (*p).pos + k >= (*p).n {
+            return 4294967295
+        }
+        return lexer.lex_kind(lx(p), (*p).pos + k)
+    }
+}
+
+// `?` may not be used (`while let` head); `enter` false leaves such a place.
+fn no_q_step(p: *mut Parser, enter: bool) {
+    unsafe {
+        if enter { (*p).no_q = (*p).no_q + 1 } else { (*p).no_q = (*p).no_q - 1 }
+    }
+}
+fn loop_step(p: *mut Parser, enter: bool) {
+    unsafe {
+        if enter { (*p).loop_depth = (*p).loop_depth + 1 } else { (*p).loop_depth = (*p).loop_depth - 1 }
+    }
+}
+
 // `single`: the body of a match arm without braces -- exactly one statement.
 fn block_core(p: *mut Parser, ctx: u64, ctx_n: usize, single: bool) -> u32 {
     unsafe {
@@ -5577,51 +5718,11 @@ fn block_core(p: *mut Parser, ctx: u64, ctx_n: usize, single: bool) -> u32 {
             oh = oh + 1
         }
         vec_clear[u32](&(*p).hoist)
-        var taken: bool = false
-        while true {
-            if actual(p, A_RBRACE) || (single && taken) {
-                break
-            }
-            if at_end(p) {
-                var bx1: [u8; 36] = "expected '}' at the end of the block"
-                complain_found(p, (&bx1[0]) as u64, 36)
-                break
-            }
-            if eat(p, A_SEMI) {
-                continue
-            }
-            if (*p).err > 0 {
-                break
-            }
-            let before: usize = (*p).pos
-            let s: u32 = stmt(p)
-            taken = true
-            // The hidden text segments of an interpolation go BEFORE the
-            // statement that contains it (round 39).
-            var hi: usize = 0
-            while hi < vec_len[u32](&(*p).hoist) {
-                vec_push[u32](&own, vec_at[u32](&(*p).hoist, hi))
-                hi = hi + 1
-            }
-            vec_clear[u32](&(*p).hoist)
-            // r725: the `?` statements stand in front of the statement as well
-            var qj: usize = 0
-            while qj < vec_len[u32](&(*p).qpre) {
-                vec_push[u32](&own, vec_at[u32](&(*p).qpre, qj))
-                qj = qj + 1
-            }
-            vec_clear[u32](&(*p).qpre)
-            vec_push[u32](&own, s)
-            // ROUND TUPLES: the bindings of `let (a, b) = ..` follow it
-            var ai: usize = 0
-            while ai < vec_len[u32](&(*p).after) {
-                vec_push[u32](&own, vec_at[u32](&(*p).after, ai))
-                ai = ai + 1
-            }
-            vec_clear[u32](&(*p).after)
-            if (*p).pos == before {
-                next_bump(p)
-            }
+        // the pattern of a `for` head covers the whole body
+        if !single && (*p).head.pat != ast.NOTHING {
+            nest_pending(p, &own)
+        } else {
+            block_stmts(p, &own, single)
         }
         // ROUND 79: the closing brace is where the frame of this block dies --
         // the escape analysis has to name that place.
@@ -5629,17 +5730,9 @@ fn block_core(p: *mut Parser, ctx: u64, ctx_n: usize, single: bool) -> u32 {
         if !single {
             eat(p, A_RBRACE)
         }
-        let off: u32 = vec_len[u32](&(*par_tree(p)).slist) as u32
-        var i: usize = 0
-        while i < vec_len[u32](&own) {
-            vec_push[u32](&(*par_tree(p)).slist, vec_at[u32](&own, i))
-            i = i + 1
-        }
-        let len: u32 = vec_len[u32](&own) as u32
+        let bi: u32 = block_new_of(p, &own, closing)
         vec_free[u32](&own)
         loc_off(p)
-        let bi: u32 = ast.block_new(par_tree(p), off, len)
-        ast.block_end_set(par_tree(p), bi, closing)
         vec_clear[u32](&(*p).hoist)
         var oi: usize = 0
         while oi < vec_len[u32](&outer_hoist) {
@@ -5925,7 +6018,11 @@ fn let_stmt(p: *mut Parser) -> u32 {
         if actual(p, A_KWVAR) {
             kind_s = ast.S_VAR
         }
+        let kpos: u64 = at_pos(p, 0)
         next_bump(p)
+        if patstmt.at_pattern_head(p) {
+            return patstmt.let_pattern(p, kind_s, kpos)
+        }
         // ROUND TUPLES -- `let (a, b) = f()`
         if actual(p, A_LPAREN) {
             return let_tuple(p, kind_s)
@@ -6094,56 +6191,6 @@ fn arm_body(p: *mut Parser, value: bool) -> u32 {
     }
 }
 
-// r719 (parser.rs::let_some_head) -- `let Some(<pat>) = <expr>` after `if` / `while`. Returns the
-// interned hidden name `__opt#<line>_<col>` (0 after an error) and sets `*scrut`; the pattern
-// bindings (reading `<hidden>.val`) are appended to `binds`.
-fn let_some_head(p: *mut Parser, hpos: u64, scrut: *mut u32, binds: *mut Vec[u32]) -> u32 {
-    unsafe {
-        let b: *mut ast.Tree = par_tree(p)
-        next_bump(p)
-        var sw: [u8; 4] = "Some"
-        if !actual(p, A_IDENT) || !intern.intern_equal(lexer.lex_names(lx(p)), tok_nr(p, 0), (&sw[0]) as u64, 4) {
-            complain(p)
-            return 0
-        }
-        next_bump(p)
-        if !expect(p, A_LPAREN) {
-            return 0
-        }
-        var enc: Vec[u32] = vec_new[u32]()
-        if !tuple_pattern(p, &enc) {
-            vec_free[u32](&enc)
-            return 0
-        }
-        if !expect(p, A_RPAREN) || !expect(p, A_ASSIGN) {
-            vec_free[u32](&enc)
-            return 0
-        }
-        var si: usize = 0
-        while si < vec_len[u32](&enc) {
-            if vec_at[u32](&enc, si) == 0 {
-                rp_shadow(p, vec_at[u32](&enc, si + 1))
-            }
-            si = si + 2
-        }
-        *scrut = cond_expr(p)
-        rt.buf_clear(&(*p).scratch)
-        var hw: [u8; 6] = "__opt#"
-        rt.buf_push_bytes(&(*p).scratch, (&hw[0]) as u64, 6)
-        rt.buf_push_dec_u64(&(*p).scratch, ast.pos_line(hpos) as u64)
-        rt.buf_push(&(*p).scratch, 95 as u8)
-        rt.buf_push_dec_u64(&(*p).scratch, ast.pos_col(hpos) as u64)
-        let tmp: u32 = intern.intern_number(lexer.lex_names(lx(p)), rt.buf_ptr(&(*p).scratch),
-            rt.buf_len(&(*p).scratch)) as u32
-        let val: u32 = opt_field(p, tmp, false, hpos)
-        loc_on(p)
-        var cur: usize = 0
-        bind_pat(p, &enc, &cur, val, binds)
-        vec_free[u32](&enc)
-        return tmp
-    }
-}
-
 // `<tmp>.has` / `<tmp>.val` as an expression node.
 fn opt_field(p: *mut Parser, tmp: u32, is_has: bool, hpos: u64) -> u32 {
     unsafe {
@@ -6169,7 +6216,7 @@ fn if_stmt(p: *mut Parser) -> u32 {
         let hpos: u64 = at_pos(p, 0)
         next_bump(p)
         if actual(p, A_KWLET) {
-            return if_let(p, hpos)
+            return patstmt.if_let(p, hpos)
         }
         let cond: u32 = cond_expr(p)
         var cx26: [u8; 27] = "after the condition of 'if'"
@@ -6189,97 +6236,12 @@ fn if_stmt(p: *mut Parser) -> u32 {
     }
 }
 
-// `if let Some(p) = e { A } else { B }` -> `{ let __opt#L_C = e; if __opt#L_C.has { <binds> A } else { B } }`
-fn if_let(p: *mut Parser, hpos: u64) -> u32 {
-    unsafe {
-        let b: *mut ast.Tree = par_tree(p)
-        var binds: Vec[u32] = vec_new[u32]()
-        var scrut: u32 = 0
-        let tmp: u32 = let_some_head(p, hpos, &scrut, &binds)
-        if tmp == 0 {
-            vec_free[u32](&binds)
-            return ast.stmt_new(b, ast.S_BREAK, 0, 0, 0, 0)
-        }
-        var bi: usize = 0
-        while bi < vec_len[u32](&binds) {
-            vec_push[u32](&(*p).pre_list, vec_at[u32](&binds, bi))
-            bi = bi + 1
-        }
-        vec_free[u32](&binds)
-        var cx24: [u8; 31] = "after the condition of 'if let'"
-        let then: u32 = block_in(p, (&cx24[0]) as u64, 31)
-        loc_off(p)
-        var els: u32 = ast.NOTHING
-        if actual(p, A_KWELSE) {
-            next_bump(p)
-            if actual(p, A_KWIF) {
-                els = stmt_no_pre(p)
-            } else {
-                var cx23: [u8; 12] = "after 'else'"
-                let eb: u32 = block_in(p, (&cx23[0]) as u64, 12)
-                els = ast.stmt_new(b, ast.S_BLOCK, eb, 0, 0, 0)
-            }
-        }
-        let cond: u32 = opt_field(p, tmp, true, hpos)
-        let hidden: u32 = ast.stmt_new(b, ast.S_LET, tmp, ast.NOTHING, scrut, 0)
-        let ifs: u32 = ast.stmt_new(b, ast.S_IF, cond, then, els, 0)
-        let off: u32 = vec_len[u32](&(*b).slist) as u32
-        vec_push[u32](&(*b).slist, hidden)
-        vec_push[u32](&(*b).slist, ifs)
-        let blk: u32 = ast.block_new(b, off, 2)
-        ast.block_end_set(b, blk, ast.block_end(b, then))
-        return ast.stmt_new(b, ast.S_BLOCK, blk, 0, 0, 0)
-    }
-}
-
-// `while let Some(p) = e { A }` -> `while true { let __opt#L_C = e; if !__opt#L_C.has { break }; <binds> A }`
-fn while_let(p: *mut Parser, hpos: u64) -> u32 {
-    unsafe {
-        let b: *mut ast.Tree = par_tree(p)
-        var binds: Vec[u32] = vec_new[u32]()
-        var scrut: u32 = 0
-        (*p).no_q = (*p).no_q + 1
-        let tmp: u32 = let_some_head(p, hpos, &scrut, &binds)
-        (*p).no_q = (*p).no_q - 1
-        if tmp == 0 {
-            vec_free[u32](&binds)
-            return ast.stmt_new(b, ast.S_BREAK, 0, 0, 0, 0)
-        }
-        let hidden: u32 = ast.stmt_new(b, ast.S_LET, tmp, ast.NOTHING, scrut, 0)
-        let has: u32 = opt_field(p, tmp, true, hpos)
-        let not: u32 = ast.expr_new(b, ast.E_UN, U_NOT, has, 0, 0)
-        pos_default(p, not, hpos)
-        let brk: u32 = ast.stmt_new(b, ast.S_BREAK, 0, 0, 0, 0)
-        let boff: u32 = vec_len[u32](&(*b).slist) as u32
-        vec_push[u32](&(*b).slist, brk)
-        let bblk: u32 = ast.block_new(b, boff, 1)
-        ast.block_end_set(b, bblk, hpos)
-        let ifs: u32 = ast.stmt_new(b, ast.S_IF, not, bblk, ast.NOTHING, 0)
-        vec_push[u32](&(*p).pre_list, hidden)
-        vec_push[u32](&(*p).pre_list, ifs)
-        var bi: usize = 0
-        while bi < vec_len[u32](&binds) {
-            vec_push[u32](&(*p).pre_list, vec_at[u32](&binds, bi))
-            bi = bi + 1
-        }
-        vec_free[u32](&binds)
-        (*p).loop_depth = (*p).loop_depth + 1
-        var cx43: [u8; 34] = "after the condition of 'while let'"
-        let body: u32 = block_in(p, (&cx43[0]) as u64, 34)
-        (*p).loop_depth = (*p).loop_depth - 1
-        loc_off(p)
-        let t: u32 = ast.expr_new(b, ast.E_BOOL, 1, 0, 0, 0)
-        pos_default(p, t, hpos)
-        return ast.stmt_new(b, ast.S_WHILE, t, body, 0, 0)
-    }
-}
-
 fn while_stmt(p: *mut Parser) -> u32 {
     unsafe {
         let hpos: u64 = at_pos(p, 0)
         next_bump(p)
         if actual(p, A_KWLET) {
-            return while_let(p, hpos)
+            return patstmt.while_let(p, hpos)
         }
         (*p).no_q = (*p).no_q + 1
         let cond: u32 = cond_expr(p)
@@ -6341,13 +6303,14 @@ fn fe_clone(p: *mut Parser, e: u32) -> u32 {
 
 // `for name in arr { body }` becomes
 //     for __each#L_C in 0 as usize..__each_len(arr) { let name = arr[__each#L_C]; body }
-fn for_each(p: *mut Parser, name: u32, arr: u32, fpos: u64, npos: u64, comp: bool) -> u32 {
+fn for_each(p: *mut Parser, name: u32, arr: u32, fpos: u64, npos: u64, comp: bool,
+    head: *mut PatternHead) -> u32 {
     unsafe {
         let b: *mut ast.Tree = par_tree(p)
         // The loop reads the sequence twice: anything but a place (a call, a
         // literal) is bound once around the loop first.
         if !fe_place_ok(p, arr) {
-            return for_temporary(p, name, arr, fpos, npos, comp)
+            return for_temporary(p, name, arr, fpos, npos, comp, head)
         }
         let it: *mut intern.Interner = lexer.lex_names(lx(p))
         rt.buf_clear(&(*p).scratch)
@@ -6388,7 +6351,7 @@ fn for_each(p: *mut Parser, name: u32, arr: u32, fpos: u64, npos: u64, comp: boo
         loc_add(p, name)
         loc_add(p, idx_nr)
         (*p).pre_stmt = bind
-        let body: u32 = block_c(p, comp)
+        let body: u32 = block_c(p, comp, head)
         (*p).pre_stmt = ast.NOTHING
         loc_off(p)
         return ast.stmt_new(b, ast.S_FOR, idx_nr, zero, len_call, body)
@@ -6396,7 +6359,8 @@ fn for_each(p: *mut Parser, name: u32, arr: u32, fpos: u64, npos: u64, comp: boo
 }
 
 // `{ let __seq = arr; for name in __seq { body } }` (twin of foreach.rs::over_temporary).
-fn for_temporary(p: *mut Parser, name: u32, arr: u32, fpos: u64, npos: u64, comp: bool) -> u32 {
+fn for_temporary(p: *mut Parser, name: u32, arr: u32, fpos: u64, npos: u64, comp: bool,
+    head: *mut PatternHead) -> u32 {
     unsafe {
         let b: *mut ast.Tree = par_tree(p)
         let tmp: u32 = hidden_name(p, 's', fpos)
@@ -6404,7 +6368,7 @@ fn for_temporary(p: *mut Parser, name: u32, arr: u32, fpos: u64, npos: u64, comp
         let bind: u32 = ast.stmt_new(b, ast.S_LET, tmp, ast.NOTHING, arr, 0)
         ast.stmt_pos_set(b, bind, apos)
         loc_add(p, tmp)
-        let walk: u32 = for_each(p, name, update_read(p, tmp, apos), fpos, npos, comp)
+        let walk: u32 = for_each(p, name, update_read(p, tmp, apos), fpos, npos, comp, head)
         ast.stmt_pos_set(b, walk, fpos)
         let off: u32 = vec_len[u32](&(*b).slist) as u32
         vec_push[u32](&(*b).slist, bind)
@@ -6569,7 +6533,8 @@ fn for_pair(p: *mut Parser, fpos: u64, comp: bool) -> u32 {
         }
         vec_free[u32](&binds)
         vec_free[u32](&enc)
-        let body: u32 = block_c(p, comp)
+        var head: PatternHead = PatternHead { pat: ast.NOTHING, tmp: 0, els: 0, pos: 0, els_pos: 0 }
+        let body: u32 = block_c(p, comp, &head)
         loc_off(p)
         return ast.stmt_new(b, ast.S_FOR, idx_nr, zero, len_e, body)
     }
@@ -6598,13 +6563,31 @@ fn for_stmt_c(p: *mut Parser, comp: bool) -> u32 {
         if actual(p, A_LPAREN) {
             return for_pair(p, fpos, comp)
         }
+        var head: PatternHead = PatternHead { pat: ast.NOTHING, tmp: 0, els: 0, pos: 0, els_pos: 0 }
+        var name: u32 = 0
+        var npos: u64 = at_pos(p, 0)
+        if patstmt.at_pattern_head(p) {
+            loc_on(p)
+            defer loc_off(p)
+            if !patstmt.for_pattern(p, fpos, &head) {
+                return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
+            }
+            name = head.tmp
+            return for_named(p, comp, name, fpos, head.pos, &head)
+        }
         if !actual(p, A_IDENT) {
             complain(p)
             return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
         }
-        let name: u32 = tok_nr(p, 0)
-        let npos: u64 = at_pos(p, 0)
+        name = tok_nr(p, 0)
         next_bump(p)
+        return for_named(p, comp, name, fpos, npos, &head)
+    }
+}
+
+// `for name in ..`, from `in` on; `head` is the pattern that covers the body.
+fn for_named(p: *mut Parser, comp: bool, name: u32, fpos: u64, npos: u64, head: *mut PatternHead) -> u32 {
+    unsafe {
         var cx22: [u8; 19] = "after the loop name"
         if !expect_in(p, A_KWIN, (&cx22[0]) as u64, 19) {
             return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
@@ -6613,7 +6596,7 @@ fn for_stmt_c(p: *mut Parser, comp: bool) -> u32 {
         let of: u32 = cond_expr(p)
         // ROUND REF4: `for x in array { .. }` -- no `..`, the body follows.
         if (!comp && actual(p, A_LBRACE)) || (comp && !actual(p, A_DOTDOT)) {
-            return for_each(p, name, of, fpos, npos, comp)
+            return for_each(p, name, of, fpos, npos, comp, head)
         }
         var cx21: [u8; 34] = "between start and end of the range"
         if !expect_in(p, A_DOTDOT, (&cx21[0]) as u64, 34) {
@@ -6628,7 +6611,7 @@ fn for_stmt_c(p: *mut Parser, comp: bool) -> u32 {
         let to: u32 = cond_expr(p)
         loc_on(p)
         loc_add(p, name)
-        let body: u32 = block_c(p, comp)
+        let body: u32 = block_c(p, comp, head)
         loc_off(p)
         let fs: u32 = ast.stmt_new(par_tree(p), ast.S_FOR, name, of, to, body)
         ast.s_f_set(par_tree(p), fs, incl)
@@ -6642,13 +6625,19 @@ fn for_stmt_c(p: *mut Parser, comp: bool) -> u32 {
 // `Dict[V]` with a DECLARED target type). Read the header there for the desugaring.
 
 // The body of a `for` clause: a `{ block }`, or (comprehension) the rest of the clauses.
-fn block_c(p: *mut Parser, comp: bool) -> u32 {
+// The body of a loop; `head` is the pattern of a `for` head (pat NOTHING: none).
+fn block_c(p: *mut Parser, comp: bool, head: *mut PatternHead) -> u32 {
     unsafe {
         (*p).loop_depth = (*p).loop_depth + 1
         var r: u32 = 0
         if !comp {
+            (*p).head = *head
             r = block(p)
         } else {
+            if head.pat != ast.NOTHING {
+                var t: [u8; 45] = "a pattern in a comprehension is not supported"
+                complain_text(p, head.pos, 1, (&t[0]) as u64, 45)
+            }
             r = comp_clauses(p)
         }
         (*p).loop_depth = (*p).loop_depth - 1
@@ -7207,6 +7196,7 @@ fn stmt(p: *mut Parser) -> u32 {
 fn stmt_no_pre(p: *mut Parser) -> u32 {
     unsafe {
         let s: u32 = stmt(p)
+    refuse_pending_pattern(p)
         if vec_len[u32](&(*p).qpre) > 0 {
             vec_clear[u32](&(*p).qpre)
             complain(p)

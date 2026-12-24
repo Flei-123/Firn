@@ -4206,6 +4206,9 @@ fn stmt_breaks(s: &Stmt) -> bool {
     match s {
         Stmt::Break(_) => true,
         Stmt::Block(b) => block_breaks(b),
+        Stmt::Expr(e) | Stmt::Let { init: e, .. } | Stmt::Assign { value: e, .. } => {
+            crate::match_leave::any_arm(e, block_breaks)
+        }
         Stmt::If { then, els, .. } => {
             block_breaks(then) || els.as_deref().map(stmt_breaks).unwrap_or(false)
         }
