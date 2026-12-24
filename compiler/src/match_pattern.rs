@@ -4,6 +4,7 @@
 //!
 //! Twin: the `MU_*` nodes of lib/firnc1/pattern.fi.
 
+use crate::match_seq::{Rest, SeqShape};
 use crate::diag::Span;
 
 /// The only constructor of tuples and structs; no source enum can be called like this.
@@ -34,6 +35,9 @@ pub(crate) enum Pattern {
     Tuple(Vec<Pattern>, Span),
     /// `Name { a, b: p, .. }`; only until the type check.
     Struct { name: String, fields: Vec<(String, Pattern)>, rest: bool, span: Span },
+    /// `[p, q, .., r]` over an array or `Vec`; `items` holds what stands around
+    /// the `..`, `shape` is filled by the type check (match_seq.rs).
+    Seq { items: Vec<Pattern>, rest: Option<Rest>, shape: Option<SeqShape>, span: Span },
     /// `name @ pattern`
     At { name: String, sub: Box<Pattern>, span: Span },
     /// `A | B | C`, only at the top of an arm and without bindings.
@@ -54,6 +58,7 @@ impl Pattern {
             Pattern::Range { span, .. }
             | Pattern::Variant { span, .. }
             | Pattern::Struct { span, .. }
+            | Pattern::Seq { span, .. }
             | Pattern::At { span, .. } => *span,
         }
     }
@@ -63,6 +68,7 @@ impl Pattern {
         match self {
             Pattern::Variant { subs, .. } | Pattern::Tuple(subs, _) | Pattern::Or(subs, _) => subs.iter().collect(),
             Pattern::Struct { fields, .. } => fields.iter().map(|f| &f.1).collect(),
+            Pattern::Seq { items, .. } => items.iter().collect(),
             Pattern::At { sub, .. } => vec![sub],
             _ => Vec::new(),
         }
@@ -73,6 +79,7 @@ impl Pattern {
         match self {
             Pattern::Variant { subs, .. } | Pattern::Tuple(subs, _) | Pattern::Or(subs, _) => subs.iter_mut().collect(),
             Pattern::Struct { fields, .. } => fields.iter_mut().map(|f| &mut f.1).collect(),
+            Pattern::Seq { items, .. } => items.iter_mut().collect(),
             Pattern::At { sub, .. } => vec![sub],
             _ => Vec::new(),
         }
@@ -83,6 +90,10 @@ impl Pattern {
         match self {
             Pattern::Wild(_) | Pattern::Bind(..) => true,
             Pattern::Or(alts, _) => alts.iter().any(Pattern::is_irrefutable),
+            Pattern::Seq { items, rest, shape, .. } => {
+                crate::match_seq::length_always_fits(items.len(), rest, shape)
+                    && items.iter().all(Pattern::is_irrefutable)
+            }
             Pattern::Tuple(..) | Pattern::Struct { .. } | Pattern::At { .. } => {
                 self.children().iter().all(|p| p.is_irrefutable())
             }
@@ -105,6 +116,7 @@ impl Pattern {
         match self {
             Pattern::Bind(name, span) => out.push((name, *span)),
             Pattern::At { name, span, .. } => out.push((name, *span)),
+            Pattern::Seq { rest: Some(Rest { name: Some((name, span)), .. }), .. } => out.push((name, *span)),
             _ => {}
         }
         for child in self.children() {

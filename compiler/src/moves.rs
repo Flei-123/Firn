@@ -624,6 +624,14 @@ impl<'a> Walk<'a> {
                 }
             }
             Pattern::At { sub, .. } => self.check_payload_binds(sub, ty),
+            Pattern::Seq { items, rest, shape: Some(shape), .. } => {
+                items.iter().for_each(|i| self.check_field_bind(i, &shape.elem));
+                // `..name` looks at the same elements, so it would own them a second time.
+                if let Some(name) = rest.as_ref().and_then(|r| r.name.as_ref()) {
+                    let all = crate::match_pattern::Pattern::Bind(name.0.clone(), pat.span());
+                    self.check_field_bind(&all, &shape.elem);
+                }
+            }
             Pattern::Or(alts, _) => alts.iter().for_each(|a| self.check_payload_binds(a, ty)),
             _ => {}
         }

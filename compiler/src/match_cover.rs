@@ -57,7 +57,7 @@ fn default_rows(rows: &Rows, accepts: impl Fn(&Pattern) -> bool) -> Rows {
     rows.iter().filter(|row| accepts(&row[0])).map(|row| row[1..].to_vec()).collect()
 }
 
-fn covers_all(tcx: &TypeCtx, rows: Rows, tys: &[Type]) -> bool {
+pub(crate) fn covers_all(tcx: &TypeCtx, rows: Rows, tys: &[Type]) -> bool {
     let Some((first, rest)) = tys.split_first() else {
         return !rows.is_empty();
     };
@@ -68,6 +68,9 @@ fn covers_all(tcx: &TypeCtx, rows: Rows, tys: &[Type]) -> bool {
         return true;
     }
     let rows = normalize(rows);
+    if let Some(covered) = crate::match_seq::covers(tcx, &rows, rest) {
+        return covered;
+    }
     if let Some(def) = shape_of_column(tcx, first, rows.iter().map(|r| &r[0])) {
         return def.variants.iter().all(|v| variant_covered(tcx, &rows, v, rest));
     }

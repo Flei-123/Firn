@@ -6,6 +6,7 @@
 use crate::ast::{Block, Expr, Stmt};
 use crate::lexer::TokKind;
 use crate::match_pattern::{Pattern, SOME};
+use crate::match_seq::Rest;
 use crate::parser::Parser;
 use crate::sema_match::{Arm, MatchInfo, MatchKind, MatchOrigin};
 
@@ -116,6 +117,7 @@ impl<'a> Parser<'a> {
         let sp = self.span();
         match self.kind().clone() {
             TokKind::LParen => self.tuple_match_pattern(depth),
+            TokKind::LBracket => self.seq_pattern(depth),
             TokKind::KwTrue | TokKind::KwFalse => {
                 let value = self.at(&TokKind::KwTrue);
                 self.bump();
@@ -188,6 +190,45 @@ impl<'a> Parser<'a> {
         let end = self.span();
         self.close(TokKind::RParen, "after the subpatterns");
         Some((subs, end))
+    }
+
+    /// `[..]`, the parser standing on `[`.
+    fn seq_pattern(&mut self, depth: u32) -> Option<Pattern> {
+        let start = self.bump();
+        let mut items = Vec::new();
+        let mut rest: Option<Rest> = None;
+        while !self.at(&TokKind::RBracket) {
+            if self.at(&TokKind::DotDot) {
+                self.seq_rest(items.len(), &mut rest);
+            } else {
+                items.push(self.types_pattern(depth + 1)?);
+            }
+            if !self.eat(&TokKind::Comma) {
+                break;
+            }
+        }
+        let end = self.span();
+        if !self.expect(TokKind::RBracket, "after the sequence pattern") {
+            return None;
+        }
+        Some(Pattern::Seq { items, rest, shape: None, span: Parser::join(start, end) })
+    }
+
+    /// `..` or `..name` inside a sequence pattern.
+    fn seq_rest(&mut self, at: usize, rest: &mut Option<Rest>) {
+        let sp = self.bump();
+        let name = match self.kind().clone() {
+            TokKind::Ident(n) if n != "_" => Some((n, self.bump())),
+            TokKind::Ident(_) => {
+                self.bump();
+                None
+            }
+            _ => None,
+        };
+        if rest.is_some() {
+            self.dg.error(sp, "only one '..' in a sequence pattern");
+        }
+        *rest = Some(Rest { at, name });
     }
 
     fn tuple_match_pattern(&mut self, depth: u32) -> Option<Pattern> {

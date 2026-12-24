@@ -489,6 +489,67 @@ fn main() {
 1 2 3 0
 ```
 
+The same patterns work in `match`, `if let`, `while let`, `let .. else` and, when they cannot fail, in `let` and `for` heads: text, names, `name @ pattern`, structs (`Point { x: 0, y }`, `Point { x, .. }`), nested payloads and tuples, and sequences over arrays and `Vec` (`[]`, `[a]`, `[first, ..]`, `[first, ..rest]`, `[.., last]`). `pattern if condition =>` is a guard; a guarded arm never counts for exhaustiveness. `match r` on a reference needs no `*`. The `else` block of `let .. else` must leave (`return`, `break`, `continue`).
+
+```firn
+import std.option
+
+struct Point { x: i32, y: i32 }
+
+fn place(p: Point) -> str {
+    return match p {
+        Point { x: 0, y } => f"axis {y}",
+        Point { x, .. } if x < 0 => "left",
+        Point { x, y } => f"{x},{y}",
+    }
+}
+
+fn shape(v: &Vec[i32]) -> str {
+    match v {
+        [] => { return "empty" }
+        [only] => { return f"one {only}" }
+        [first, ..rest] => { return f"{first} and {rest.len()} more" }
+    }
+}
+
+fn half(n: i32) -> Option[i32] {
+    if n % 2 == 0 { return Some(n / 2) }
+    return None
+}
+
+fn show(n: i32) -> str {
+    let Some(x) = half(n) else { return "odd" }
+    return f"half {x}"
+}
+
+fn main() {
+    println(place(Point { x: 0, y: 4 }))
+    var v = Vec[i32].new()
+    println(shape(&v))
+    v.push(4)
+    v.push(5)
+    println(shape(&v))
+    println(f"{show(10)} {show(7)}")
+    var cells = 0
+    outer: for i in 0..5 {
+        for j in 0..5 {
+            if j == 2 { continue outer }
+            if i == 3 { break outer }
+            cells += 1
+        }
+    }
+    println(f"{cells}")
+}
+```
+
+```output
+axis 4
+empty
+4 and 1 more
+half 5 odd
+6
+```
+
 ### 6.3 Interfaces and generics **[moving: generics]**
 
 Generics are monomorphized. Bounds are written with `where`. Today you must spell type arguments for generic TYPES (`Pair[i32, str].new(..)`, `Pair[A, B] { .. }` in literals); generic FUNCTIONS usually infer from their arguments.
@@ -579,7 +640,7 @@ big six
 - `if` as an expression needs `else`. A branch may hold statements followed by a final value expression (the last expression without `return` is the branch value); `match` as an expression works the same way.
 - `for x in v` walks a `Vec` (by value for scalars); `for c in s` walks the BYTES of a `str`. Use `for i in 0..v.len()` for indexes.
 - `for x in e` takes a variable, a range, a call (`for row in text.split("\n")`) or a `str` literal. A `Vec` returned by the call is not freed; bind it with `let` if you need to free it.
-- `break`/`continue` have no labels.
+- Labels: `outer: for ..` / `outer: while ..`, then `break outer` / `continue outer` (same line). Not yet inside `async fn`.
 - `x in v` tests membership in a fixed array, `Vec`, `Set`, `Map` (keys), `str` (substring) or any type with `contains`/`has`; negate as `!(x in v)` (there is no `not in`). `a.len()` also works on a fixed array.
 
 ```firn

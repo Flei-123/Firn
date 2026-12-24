@@ -85,7 +85,7 @@ impl<'a> Execution<'a> {
             Pattern::Variant { span, .. } | Pattern::Tuple(_, span) => {
                 return Err((*span, "comptime: 'match' over a tuple is not possible at compile time".to_string()))
             }
-            Pattern::Struct { span, .. } | Pattern::Text(_, span) => {
+            Pattern::Struct { span, .. } | Pattern::Seq { span, .. } | Pattern::Text(_, span) => {
                 return Err((*span, "comptime: this pattern is not possible at compile time".to_string()))
             }
         })

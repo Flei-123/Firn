@@ -635,7 +635,34 @@ hierarchy itself, `interface` for cross-cutting capabilities (`EventTarget`,
 
 ### 6.3 Enumerations and pattern matching (`L4`)
 
-`match` takes an enum, a tuple (section 12.9), an integer or a `bool`.
+`match` takes an enum, a tuple (section 12.9), a struct, an array, a `Vec`, text,
+an integer or a `bool`, or a reference to one of them (no `*` needed).
+
+**One pattern language** serves `match`, `if let`, `while let`, `let .. else`
+and, for patterns that cannot fail, `let` and `for` heads:
+
+| pattern | matches |
+|---|---|
+| `_`, `name` | everything; a name binds the value |
+| `7`, `-1`, `b'a'`, `true`, `"text"` | that value |
+| `lo..=hi`, `lo..hi` | a range of integers |
+| `Enum::V(p, q)`, `::V(p)` | a variant, payloads match nested patterns |
+| `(p, q)` | a tuple |
+| `S { x: p, y }`, `S { x, .. }` | a struct; `..` skips the other fields |
+| `[]`, `[p, q]`, `[p, ..]`, `[.., q]`, `[p, ..rest]` | an array or `Vec` by length and elements; `rest` is the sub-array or a view of the `Vec` |
+| `name @ p` | what `p` matches, bound as a whole |
+| `p \| q` | either one (outermost level, without bindings) |
+
+An arm may carry a **guard** (`p if condition =>`); a guarded arm never counts
+for exhaustiveness. Text has no finite set of values, so it needs `_` or a name.
+An element or `..rest` whose type has a `drop` cannot be bound by value.
+`let p = e else { .. }` binds the names of `p` for the rest of the block; the
+`else` block must leave (`return`, `break`, `continue`).
+
+**Loop labels:** `outer: for ..` / `outer: while ..` name a loop, `break outer`
+and `continue outer` (label on the same line) leave or restart it; `defer` and
+`drop` of every level in between run. In `async fn` a jump to an outer loop is
+not supported yet.
 
 Sum types with payload, `match` with an **exhaustiveness check at compile
 time** -- an uncovered case is an error, not a warning. The HTML tokenizer has
@@ -1387,8 +1414,10 @@ stmt        = let_stmt | var_stmt | assign | if_stmt | while_stmt
             | for_stmt | jump_stmt                 (* round 2 *)
             | return_stmt | expr_stmt | block ;
 for_stmt    = "for" ident "in" expr ".." expr block ;      (* round 2 *)
-jump_stmt   = "break" | "continue" ;                       (* round 2 *)
-let_stmt    = "let" ident [ ":" type ] "=" expr
+jump_stmt   = ( "break" | "continue" ) [ ident ] ;          (* label, section 6.3 *)
+loop_label  = ident ":" ( while_stmt | for_stmt ) ;
+let_stmt    = "let" pattern "=" expr "else" block          (* section 6.3 *)
+            | "let" ident [ ":" type ] "=" expr
             | "let" tuple_pat [ ":" type ] "=" expr ;      (* round TUPLES *)
 var_stmt    = "var" ident [ ":" type ] "=" expr
             | "var" tuple_pat [ ":" type ] "=" expr ;

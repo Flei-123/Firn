@@ -18,7 +18,9 @@ Patterns and `match`: `patparse.fi` -> `pattern.fi` (the one representation) ->
 `patcheck.fi` / `matchcheck.fi` -> `matchcover.fi` (the only exhaustiveness
 check) -> `patlower.fi` with `patplan.fi` and `pattests.fi`. `patstmt.fi` turns `if let`,
 `while let`, `let .. else`, `let` and `for` heads into a `match`. Twins of
-`compiler/src/match_*.rs` and `pattern_stmt.rs`; gate: `tools/langprobe` area `patterns`.
+`compiler/src/match_*.rs` and `pattern_stmt.rs`; sequence patterns are in `patseq.fi`,
+loop labels in `looplabel.fi`. Gates: `tools/langprobe` area `patterns`, `tests/754*.fi`,
+`tests/neg/754*.fi`, `tests/neg/755*.fi`.
 
 Error unions: `err.fi` (registry and layout), `errview.fi` (a set or union as an enum for `match`
 and `drop`), `errpat.fi` (`Ok`/`Err`), `errshape.fi` (`{e}`), `errentry.fi` (`main` returning an

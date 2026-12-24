@@ -936,7 +936,7 @@ fn subject_type(ck: &mut Checker, ty: &Type, mi: &MatchInfo) -> Type {
         );
         return Type::Error;
     }
-    let takes_apart = matches!(ty, Type::Error | Type::Bool | Type::Struct(_)) || ty.is_concrete_int();
+    let takes_apart = matches!(ty, Type::Error | Type::Bool | Type::Struct(_) | Type::Array(..)) || ty.is_concrete_int();
     if !takes_apart && !mi.arms.iter().all(|a| a.pat.is_irrefutable()) {
         let msg = format!("'match' works on enums, tuples, structs, text, integers and bool, not on {}", ck.tcx.name_of(&ty));
         ck.dg.error(mi.subject.span, msg);
