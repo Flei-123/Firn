@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/async/ambient.fi -- what async code of ONE thread shares: the running coroutine and the loop.
+//
+// Firn has no thread-local variables, so the records live in a table keyed by the thread id.
+// Only the owner thread writes its record; claiming a free one is the single contended step.
+
+export { current, set_current, loop_addr, set_loop_addr, own_loop, set_own_loop }
+
+const SLOTS: usize = 256
+// words of a record: owner thread id (0 = free), running coroutine, installed loop, owned loop
+const WORDS: usize = 4
+const W_CURRENT: usize = 1
+const W_LOOP: usize = 2
+const W_OWN: usize = 3
+const SYS_GETTID: i64 = 186
+
+static mut table: [u64; 1024] = [0 as u64; 1024]
+
+fn word(slot: usize, k: usize) -> *mut u64 {
+    unsafe {
+        return (&table[slot * WORDS + k]) as *mut u64
+    }
+}
+
+fn record() -> usize {
+    unsafe {
+        let tid: u64 = syscall(SYS_GETTID, 0, 0, 0, 0, 0, 0) as u64
+        var i: usize = 0
+        while i < SLOTS {
+            if *word(i, 0) == tid {
+                return i
+            }
+            i += 1
+        }
+        i = 0
+        while i < SLOTS {
+            let previous: u64 = __atomic_swap(word(i, 0), 0, tid)
+            if previous == 0 {
+                return i
+            }
+            i += 1
+        }
+        // more threads inside async code than the table holds
+        syscall(60, 101, 0, 0, 0, 0, 0)
+        return 0
+    }
+}
+
+// A thread with nothing left to remember gives its record back, so that short
+// lived threads cannot fill the table.
+fn put(k: usize, v: u64) {
+    unsafe {
+        let r: usize = record()
+        *word(r, k) = v
+        if v == 0 && *word(r, W_CURRENT) == 0 && *word(r, W_LOOP) == 0 && *word(r, W_OWN) == 0 {
+            *word(r, 0) = 0
+        }
+    }
+}
+
+fn get(k: usize) -> u64 {
+    unsafe {
+        return *word(record(), k)
+    }
+}
+
+fn current() -> u64 {
+    return get(W_CURRENT)
+}
+
+fn set_current(co: u64) {
+    put(W_CURRENT, co)
+}
+
+fn loop_addr() -> u64 {
+    return get(W_LOOP)
+}
+
+fn set_loop_addr(l: u64) {
+    put(W_LOOP, l)
+}
+
+fn own_loop() -> u64 {
+    return get(W_OWN)
+}
+
+fn set_own_loop(l: u64) {
+    put(W_OWN, l)
+}

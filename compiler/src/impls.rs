@@ -279,7 +279,7 @@ fn impl_decl(p: &mut Parser, prog: &mut Program, is_for: bool) {
             }
             continue;
         }
-        if !p.at(&TokKind::KwFn) && !p.at_unsafe_fn() {
+        if !p.at(&TokKind::KwFn) && !p.at_unsafe_fn() && !p.at_async_fn() {
             p.error_here(format!(
                 "expected 'fn' in an impl block, found '{}'",
                 p.kind().text()
@@ -327,6 +327,10 @@ pub(crate) fn method(
     tsp: Span,
     is_for: bool,
 ) -> Option<(FnDecl, Vec<TyParam>)> {
+    let is_async = p.at_async_fn();
+    if is_async {
+        p.bump();
+    }
     let is_unsafe = p.at_unsafe_fn();
     if is_unsafe {
         p.bump();
@@ -341,7 +345,9 @@ pub(crate) fn method(
         }
     };
     if !p.at(&TokKind::LBracket) {
-        return method_rest(p, ty, self_ty, tsp, is_for, name, start, is_unsafe).map(|d| (d, Vec::new()));
+        return method_rest(p, ty, self_ty, tsp, is_for, name, start, is_unsafe)
+            .and_then(|d| if is_async { crate::asyncfn::make_async(p, d) } else { Some(d) })
+            .map(|d| (d, Vec::new()));
     }
     if is_for {
         p.error_here("a method cannot be generic in this stage");
@@ -353,7 +359,7 @@ pub(crate) fn method(
     crate::sema_generic::enter_template();
     let decl = method_rest(p, ty, self_ty, tsp, is_for, name, start, is_unsafe);
     crate::sema_generic::leave_template();
-    decl.map(|d| (d, own))
+    decl.and_then(|d| if is_async { crate::asyncfn::make_async(p, d) } else { Some(d) }).map(|d| (d, own))
 }
 
 fn method_rest(

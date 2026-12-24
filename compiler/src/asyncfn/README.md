@@ -1,15 +1,16 @@
 # asyncfn
 
-Lowers `async fn` / `.await` to a state machine written as Firn source
-(docs/ASYNC.md). Entry: `expand`, called by the parser at the end of a module.
+`async fn` / `.await` (docs/ASYNC.md). The body is checked and lowered like any
+other function; afterwards the locals move to the heap and every await becomes a
+return with a way back in.
 
-| file | task |
-|---|---|
-| `cfg.rs` | cuts a body into states at awaits, jumps and control flow |
-| `hoist.rs` | nested awaits become temporaries in front of their statement |
-| `sigs.rs` | result types an await can be inferred from |
-| `gen.rs` | the generated source: frame, entry, driver, state functions |
-| `splice.rs` | moves the user's syntax trees into the generated functions |
+| file | task | hooked in from |
+|---|---|---|
+| `mod.rs` | parse-time rules: `Fut[T]`, the signature, `async fn main`, where `.await` may stand | `parser.rs`, `impls.rs` |
+| `check.rs` | types: what a body returns, what `.await` yields | `sema.rs` |
+| `lower.rs` | the await itself, including the way out when cancelled | `lower.rs`, `main.rs` |
+| `split.rs` | the pass on FIR: frame on the heap, suspend points, stub and resume function | `main.rs` |
 
-The firnc1 counterpart is `lib/firnc1/async*.fi`. Tests: `tests/6770`,
-`6773`, `6798`, `7190`, `tests/neg/async_await_*.fi`.
+Runtime: `lib/async/coro.fi`. firnc1 counterpart: `lib/firnc1/async*.fi`.
+Tests: `tests/766*`, `tests/767*`, `tests/6770`, `6773`, `6798`, `7190`,
+`tests/neg/async_await_*.fi`, `tools/langprobe/async.probe`.

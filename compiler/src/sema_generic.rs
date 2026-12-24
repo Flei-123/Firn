@@ -524,7 +524,7 @@ impl<'a> Parser<'a> {
         Some(out)
     }
 
-    fn generic_fn_template(&mut self) {
+    fn generic_fn_template(&mut self, is_async: bool) {
         let start = self.span();
         self.bump(); // 'fn'
         let (name, nspan) = match self.ident("after 'fn'") {
@@ -546,6 +546,8 @@ impl<'a> Parser<'a> {
         let mut tparams = tparams;
         REG.with(|r| r.borrow_mut().in_template += 1);
         let decl = self.rest_of_fn(name.clone(), start);
+        // inside the template: the `Fut[T]` of the signature is abstract, too
+        let decl = decl.and_then(|d| if is_async { crate::asyncfn::make_async(self, d) } else { Some(d) });
         REG.with(|r| r.borrow_mut().in_template -= 1);
         let clauses = REG.with(|r| std::mem::take(&mut r.borrow_mut().where_clauses));
         let decl = match decl {
@@ -852,17 +854,20 @@ pub(crate) fn hook_prescan(toks: &[Token]) {
 
 /// `// HOOK types` in `parser.rs::program` (via `sema_match::hook_item`).
 pub(crate) fn hook_item(p: &mut Parser) -> bool {
-    let name = match p.toks.get(p.pos + 1).map(|t| t.kind.clone()) {
-        Some(TokKind::Ident(n)) => n,
-        _ => return false,
-    };
-    let _ = name;
-    if !matches!(p.toks.get(p.pos + 2).map(|t| &t.kind), Some(TokKind::LBracket)) {
+    // `async fn name[T]`: the keyword follows the word `async`
+    let is_async = p.at_async_fn();
+    let keyword = p.pos + usize::from(is_async);
+    if !matches!(p.toks.get(keyword + 1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+        || !matches!(p.toks.get(keyword + 2).map(|t| &t.kind), Some(TokKind::LBracket))
+    {
         return false;
+    }
+    if is_async {
+        p.bump();
     }
     match p.kind() {
         TokKind::KwFn => {
-            p.generic_fn_template();
+            p.generic_fn_template(is_async);
             true
         }
         TokKind::KwStruct => {

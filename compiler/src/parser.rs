@@ -591,6 +591,10 @@ impl<'a> Parser<'a> {
                 if let Some(t) = crate::sema_generic::hook_qual_generic_type(self, &name, sp) {
                     return Some(t);
                 }
+                // HOOK async: `Fut[T]` is the handle of a `FutCell[T]` (asyncfn)
+                if let Some(t) = crate::asyncfn::hook_type(self, &name, sp) {
+                    return Some(t);
+                }
                 // HOOK types: generic type `Vec[i32]` (sema_generic.rs)
                 if let Some(t) = crate::sema_generic::hook_generic_type(self, &name, sp) {
                     return Some(t);
@@ -2579,8 +2583,10 @@ compute it",
             None
         };
         let mut attrs = std::mem::take(&mut self.pending_attrs);
+        let mut ret = ret;
         if is_async {
-            attrs.push(Attr { name: crate::asyncfn::MARKER.to_string(), args: Vec::new(), span: start });
+            ret = crate::asyncfn::signature(self, &name, &params, ret, start);
+            attrs.push(crate::asyncfn::marker(start));
         }
         // **Round 75** — `extern fn` (SPEC §14.5): a declaration WITHOUT a
         // body, closed with ';' instead of a block. The link name comes
@@ -3067,6 +3073,7 @@ pub fn reset_hooks() {
     // HOOK gc: the same for the gc classes (gc.rs)
     crate::gc::hook_reset();
     crate::lazy_methods::hook_reset();
+    crate::asyncfn::lower::reset();
     crate::closure_escape::hook_reset();
     // HOOK iface: the same for interfaces and their implementations (iface.rs)
     crate::iface::hook_reset();
@@ -3462,7 +3469,7 @@ pub fn parse_module(toks: &[Token], dg: &mut Diags, file: u32, base_id: u32) -> 
     crate::sema_generic::hook_prescan(toks);
     let mut p = Parser::new(toks, dg, file, base_id);
     let mut prog = p.program();
-    crate::asyncfn::expand(&mut prog, p.dg);
+    crate::asyncfn::expand(&mut prog, &mut p);
     if !p.hoist.is_empty() {
         // f"..." at ITEM level (say in a `const`): there is no
         // statement in front of which the text segments could be hoisted.

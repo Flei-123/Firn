@@ -453,6 +453,8 @@ impl<'a> Walk<'a> {
                     }
                 }
             }
+            // `f.await` hands out a new value, it moves nothing out of `f`
+            ExprKind::Field(b, name, _) if name == crate::asyncfn::AWAIT => self.read(b),
             ExprKind::Field(b, ..) if self.owns_only(b) => self.consume(b),
             ExprKind::Field(b, ..) => {
                 self.err(
