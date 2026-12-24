@@ -769,7 +769,8 @@ impl<'a> Parser<'a> {
         let lhs = self.add_expr();
         let op = match Parser::cmp_op(self.kind()) {
             Some(op) if self.cont() => op,
-            _ => return lhs,
+            // HOOK membership: `x in v` binds like a comparison (membership.rs)
+            _ => return crate::membership::parse_tail(self, lhs),
         };
         self.bump();
         let rhs = self.add_expr();
@@ -808,7 +809,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn add_expr(&mut self) -> Expr {
+    pub(crate) fn add_expr(&mut self) -> Expr {
         let mut lhs = self.mul_expr();
         while let Some(op) = Parser::add_op(self.kind()).filter(|_| self.cont()) {
             self.bump();

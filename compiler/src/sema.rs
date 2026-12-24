@@ -3505,6 +3505,9 @@ constants declared before it, and '+ - * /'"
                     if let Some(iname) = crate::impls::dyn_interface(&self.tcx, &et) {
                         return crate::iface::ret_of(&iname, m);
                     }
+                    if let Some(t) = crate::membership::probe(name, &et, args.len()) {
+                        return Some(t);
+                    }
                     if crate::foreach::is_vec_slice(&self.tcx, &self.fns, name, &et, args.len()) {
                         return crate::foreach::seq_struct(&self.tcx, &et).map(Type::Struct);
                     }

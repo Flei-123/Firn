@@ -40,6 +40,7 @@ import intern
 import ast
 import types
 import sema
+import membership
 import capture
 import fir
 import pattern
@@ -2638,6 +2639,16 @@ fn str_param_fits_l(l: *mut Lower, f: u32) -> bool {
 }
 
 fn method_target_l(l: *mut Lower, sn: u32, m: u32, et: u32) -> u32 {
+    // r677: `x in v` asks the container for `contains`, then `has`
+    if membership.is_in(names(l), m) {
+        var cw: [u8; 8] = "contains"
+        let f: u32 = method_target_l(l, sn, intern.intern_number(names(l), (&cw[0]) as u64, 8) as u32, et)
+        if fn_number(l, f) != NONE {
+            return f
+        }
+        var hw: [u8; 3] = "has"
+        return method_target_l(l, sn, intern.intern_number(names(l), (&hw[0]) as u64, 3) as u32, et)
+    }
     let direct: u32 = method_func_l(l, sn, m)
     var base: u32 = et
     if types.is_ptr(tf(l), et) {
@@ -2894,6 +2905,89 @@ fn str_call(l: *mut Lower, name: u32, args: *mut Vec[u32], dest: u32) -> u32 {
     return push(l, fir.O_CALL, fir.T_BOOL, name, 0, 0, 0, off, cnt)
 }
 
+// r677 (membership.rs::lower_array): the receiver is evaluated first, also
+// for `len`, so that a call or a bounds check in it still happens.
+fn array_member_value(l: *mut Lower, e: u32, am: u32) -> u32 {
+    let b: *mut ast.Tree = tree(l)
+    let recv: u32 = ast.child_at(b, ast.e_b(b, e))
+    let rt: u32 = sema.sema_ty(sm(l), recv)
+    var base: u32 = 0
+    if types.is_ptr(tf(l), rt) {
+        base = value(l, recv)
+    } else {
+        base = receiver_address(l, recv)
+    }
+    let n: u64 = membership.array_len(tf(l), rt)
+    if am == membership.LEN {
+        return constant(l, fir.T_U64, n)
+    }
+    return array_search(l, ast.child_at(b, ast.e_b(b, e) + 1), base, membership.array_elem(tf(l), rt), n)
+}
+
+// `i = 0; while i < n { if base[i] == x { break } i += 1 }`, the answer is
+// `i < n`.
+fn array_search(l: *mut Lower, x: u32, base: u32, elem: u32, n: u64) -> u32 {
+    let size: u64 = types.size_of(tf(l), elem) as u64
+    let text: bool = types.str_like(tf(l), elem)
+    var words: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&words)
+    var sv: u32 = 0
+    if text {
+        let tmp: u32 = alloca(l, size, 8)
+        write_after(l, tmp, x)
+        words_load(l, tmp, 16, 2, &words)
+    } else {
+        sv = value(l, x)
+    }
+    let islot: u32 = alloca(l, 8, 8)
+    store(l, fir.T_U64, islot, constant(l, fir.T_U64, 0))
+    let head: u32 = new_block(l)
+    let body: u32 = new_block(l)
+    let step: u32 = new_block(l)
+    let end: u32 = new_block(l)
+    term(l, fir.TERM_BR, head, 0, 0)
+
+    (*l).cur = head
+    term(l, fir.TERM_BRCOND, below_length(l, islot, n), body, end)
+
+    (*l).cur = body
+    let ea: u32 = elem_address(l, base, load(l, fir.T_U64, islot), fir.T_U64, size)
+    var hit: u32 = 0
+    if text {
+        hit = str_equals(l, ea, &words)
+    } else {
+        let ft: u32 = fty(l, elem)
+        hit = push(l, fir.O_CMP, fir.T_BOOL, load(l, ft, ea), sv, 0, ft as u64, 0, 0)
+    }
+    term(l, fir.TERM_BRCOND, hit, end, step)
+
+    (*l).cur = step
+    let i: u32 = load(l, fir.T_U64, islot)
+    let next: u32 = push(l, fir.O_BIN, fir.T_U64, i, constant(l, fir.T_U64, 1), 0, 0, 0, 0)
+    store(l, fir.T_U64, islot, next)
+    term(l, fir.TERM_BR, head, 0, 0)
+
+    (*l).cur = end
+    return below_length(l, islot, n)
+}
+
+fn below_length(l: *mut Lower, islot: u32, n: u64) -> u32 {
+    let i: u32 = load(l, fir.T_U64, islot)
+    return push(l, fir.O_CMP, fir.T_BOOL, i, constant(l, fir.T_U64, n), 2, fir.T_U64 as u64, 0, 0)
+}
+
+// `__str_eq` of the `str` at `addr` and the two words of the needle.
+fn str_equals(l: *mut Lower, addr: u32, words: *mut Vec[u32]) -> u32 {
+    var args: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&args)
+    words_load(l, addr, 16, 2, &args)
+    for i in 0 as usize..vec_len[u32](words) {
+        vec_push[u32](&args, vec_at[u32](words, i))
+    }
+    let off: u32 = args_store(l, &args)
+    return push(l, fir.O_CALL, fir.T_BOOL, str_fn(l, 0), 0, 0, 0, off, vec_len[u32](&args) as u32)
+}
+
 // ROUND 70 -- the runtime function of the `str` operators.
 fn str_fn(l: *mut Lower, which: u32) -> u32 {
     var eqw: [u8; 8] = "__str_eq"
@@ -2932,6 +3026,14 @@ fn call_full(l: *mut Lower, e: u32, target: u32) -> u32 {
             let wv: u32 = value(l, ast.child_at(b, ast.e_b(b, e) + 1))
             push_void(l, fir.O_MMIOST, mmio_fty(ws), ad2, wv, 0, 0, 0, 0)
             return 0
+        }
+    }
+    // r677 (membership.rs::lower_array): `len` / `in` on a fixed array
+    if is_method_call(names(l), name) && ast.e_c(b, e) > 0 {
+        let rty: u32 = sema.sema_ty(sm(l), ast.child_at(b, ast.e_b(b, e)))
+        let am: u32 = membership.member(names(l), tf(l), name, rty, ast.e_c(b, e))
+        if am != 0 {
+            return array_member_value(l, e, am)
         }
     }
     if core.name_is_dunder(names(l), name) {

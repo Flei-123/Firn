@@ -210,6 +210,8 @@ mod simd;
 mod simd_a64;
 mod sizeof;
 mod split;
+mod in_scan;
+mod membership;
 mod static_init;
 mod statics;
 mod generic_enum;

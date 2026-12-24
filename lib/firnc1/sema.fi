@@ -63,6 +63,7 @@ import fmtstr
 import capture
 import closescape
 import staticinit
+import membership
 
 export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, sema_widen32,
     sema_is_seq, sema_hidden_idx, sema_vec_slice, sema_vec_sugar, sema_seq_elem,
@@ -1872,6 +1873,9 @@ fn probe_t(s: *mut Sema, e: u32, d: u32) -> u32 {
                 }
                 return NONE
             }
+            let am: u32 = membership.member(names(s), table(s), ast.e_a(b, e), et, ast.e_c(b, e))
+            if am == membership.LEN { return (*s).t_usize }
+            if am == membership.IN { return (*s).t_bool }
             let sn: u32 = recv_struct(s, et)
             if sn == NONE {
                 return NONE
@@ -3976,6 +3980,16 @@ fn str_param_fits(s: *mut Sema, f: u32) -> bool {
 }
 
 fn method_target(s: *mut Sema, sn: u32, m: u32, et: u32) -> u32 {
+    // r677: `x in v` asks the container for `contains`, then `has`
+    if membership.is_in(names(s), m) {
+        var cw: [u8; 8] = "contains"
+        let f: u32 = method_target(s, sn, intern.intern_number(names(s), (&cw[0]) as u64, 8) as u32, et)
+        if f != NONE {
+            return f
+        }
+        var hw: [u8; 3] = "has"
+        return method_target(s, sn, intern.intern_number(names(s), (&hw[0]) as u64, 3) as u32, et)
+    }
     let direct: u32 = fn_search(s, method_func(s, sn, m))
     var base: u32 = et
     if types.is_ptr(table(s), et) {
@@ -4418,6 +4432,15 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
         say(s, ast.expr_pos(tree(s), e), elen(s, e), (&mq4010[0]) as u64, 35, (et) as u64, 0, 0, 0)
         return (*s).t_error
     }
+    // r677 (impls.rs HOOK membership): `len` / `in` on a fixed array
+    let am: u32 = membership.member(names(s), table(s), ast.e_a(b, e), et, cnt)
+    if am == membership.LEN {
+        return (*s).t_usize
+    }
+    if am == membership.IN {
+        array_in(s, e, et)
+        return (*s).t_bool
+    }
     // r728 (impls.rs HOOK vslice): `v[a:b]` on a Vec[T] -- a view.
     if cnt == 3 && sema_vec_slice(s, ast.e_a(b, e), et) {
         while k < cnt {
@@ -4453,6 +4476,10 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
             infer(s, ast.child_at(b, off + k))
             k = k + 1
         }
+        if membership.is_in(names(s), m) {
+            say_not_a_container(s, e, et)
+            return (*s).t_error
+        }
         var mq4009: [u8; 67] = "method '%n' on a value of type %t — this type cannot have methods"
         say(s, ast.expr_pos(tree(s), e), elen(s, e), (&mq4009[0]) as u64, 67, (m) as u64, (et) as u64, 0, 0)
         return (*s).t_error
@@ -4478,6 +4505,10 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
         while k < cnt {
             infer(s, ast.child_at(b, off + k))
             k = k + 1
+        }
+        if membership.is_in(names(s), m) {
+            say_not_a_container(s, e, et)
+            return (*s).t_error
         }
         var mq4008: [u8; 28] = "type '%n' has no method '%n'"
         say(s, field_name_pos(s, e), intern.intern_length(names(s), m) as u32, (&mq4008[0]) as u64, 28, (sn) as u64, (m) as u64, 0, 0)
@@ -4546,6 +4577,40 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
         k = k + 1
     }
     return types.ret_ty_the_func(table(s), f as usize)
+}
+
+fn say_not_a_container(s: *mut Sema, e: u32, t: u32) {
+    var ms: [u8; 71] = "'in' needs a fixed array or a type with 'contains' or 'has', found '%t'"
+    say(s, field_name_pos(s, e), 2, (&ms[0]) as u64, 71, t as u64, 0, 0, 0)
+}
+
+// r677 (membership.rs::check_array): the needle of `x in array`.
+fn array_in(s: *mut Sema, e: u32, et: u32) {
+    let b: *mut ast.Tree = tree(s)
+    let elem: u32 = membership.array_elem(table(s), et)
+    let arg: u32 = ast.child_at(b, ast.e_b(b, e) + 1)
+    let t: u32 = expr(s, arg, elem)
+    if is_error(s, t) || is_error(s, elem) {
+        return
+    }
+    if !types.compatible(table(s), t, elem) && !(widen_ok(s, arg) && is_int(s, t) && is_int(s, elem) && types.bits_of(table(s), elem) >= types.bits_of(table(s), t)) {
+        var ma: [u8; 38] = "argument 1 of 'in' has type %t, not %t"
+        say(s, ast.expr_pos(b, arg), elen(s, arg), (&ma[0]) as u64, 38, t as u64, elem as u64, 0, 0)
+    }
+    if str_like(s, elem) {
+        need_str_eq(s, e)
+    } else if !is_int(s, elem) && !is_bool(s, elem) && !is_float(s, elem) && !types.is_ptr(table(s), elem) {
+        var mc: [u8; 86] = "'in' on an array compares with '==', which works for numbers, bool and str; found '%t'"
+        say(s, field_name_pos(s, e), 2, (&mc[0]) as u64, 86, elem as u64, 0, 0, 0)
+    }
+}
+
+fn need_str_eq(s: *mut Sema, e: u32) {
+    var eqw: [u8; 8] = "__str_eq"
+    if fn_search(s, intern.intern_number(names(s), (&eqw[0]) as u64, 8) as u32) == NONE {
+        var mn: [u8; 52] = "the operator 'in' on str needs the collector runtime"
+        say(s, field_name_pos(s, e), 2, (&mn[0]) as u64, 52, 0, 0, 0, 0)
+    }
 }
 
 // A call through the interface. The receiver is the fat pointer ITSELF

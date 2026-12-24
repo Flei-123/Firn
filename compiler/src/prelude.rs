@@ -353,6 +353,9 @@ pub fn needed_method_modules<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<
         let aliased = crate::csalias::expand(src);
         let bytes = aliased.as_deref().unwrap_or(src).as_bytes();
         mark_method_calls(bytes, &mut wanted);
+        if crate::in_scan::tests_membership(bytes) {
+            mark_membership(&mut wanted);
+        }
         wants_parse |= crate::parse_checked::calls_type_parse(bytes);
     }
     let mut modules: Vec<&'static str> = METHOD_MODULES.iter().zip(wanted).filter(|(_, w)| *w).map(|((m, _), _)| *m).collect();
@@ -360,6 +363,15 @@ pub fn needed_method_modules<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<
         modules.push(crate::parse_checked::PARSE_MODULE);
     }
     modules
+}
+
+/// r677: `x in s` on a `str` is its method `contains` without the name standing there.
+fn mark_membership(wanted: &mut [bool]) {
+    for (k, (module, names)) in METHOD_MODULES.iter().enumerate() {
+        if *module != VEC_METHODS_MODULE && names.contains(&"contains") {
+            wanted[k] = true;
+        }
+    }
 }
 
 fn mark_method_calls(b: &[u8], wanted: &mut [bool]) {

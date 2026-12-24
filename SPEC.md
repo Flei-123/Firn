@@ -837,6 +837,22 @@ length from and have to write the number out. Both refusals are compile
 errors with line and column. The PARSER fills the length in as soon as it has
 read the initializer, so nothing after it ever sees a `_`.
 
+#### `x in v` and `.len()` on fixed arrays (r677)
+
+`x in v` is a `bool` and binds like a comparison (one per level, not
+chainable; write `!(x in v)` for the negation). It is the method call
+`v.contains(x)`, or `v.has(x)` where the type offers no `contains`: `Vec`
+and `str` (substring) answer through `contains`, `Map` (keys) and `Set`
+through `has`, and a user type through its own method of either name. The
+container is evaluated before `x`.
+
+A fixed array `[T; N]` (also behind `&`) has no methods, so the compiler
+answers two calls itself: `a.len()` is the constant `N` as `usize` (the
+receiver is still evaluated), and `x in a` compares the elements with `==`
+from the front. `T` must be a number, `bool`, a pointer or `str`.
+Tests: `tests/7404_in_and_array_len.fi`, `tests/neg/in_not_a_container.fi`,
+`tests/neg/in_wrong_element.fi`.
+
 ### 8.1 Four separate types
 
 | Type | Contents | Well formed? | For what |

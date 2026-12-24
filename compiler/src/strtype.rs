@@ -389,7 +389,7 @@ pub(crate) fn hook_binary(
 /// The runtime function has to be part of the program. It comes with the
 /// collector; whoever gets here without it gets a message that says what to
 /// do about it.
-fn need(ck: &mut Checker, fname: &str, op: &str, span: Span) {
+pub(crate) fn need(ck: &mut Checker, fname: &str, op: &str, span: Span) {
     if ck.fns.contains_key(fname) {
         return;
     }

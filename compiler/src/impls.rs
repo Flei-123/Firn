@@ -767,6 +767,11 @@ fn pick_method(
     method: &str,
     recv: &Type,
 ) -> Option<String> {
+    // r677: `x in v` asks the container
+    if method == crate::membership::IN {
+        let offered = crate::membership::CONTAINER_METHODS;
+        return offered.iter().find_map(|m| pick_method(fns, prefixes, m, recv));
+    }
     let existing: Vec<String> = prefixes
         .iter()
         .map(|p| fn_name(p, method))
@@ -907,6 +912,10 @@ pub(crate) fn hook_call(
         ck.dg.error(nspan, format!("a value of type {} cannot be called", ck.tcx.name_of(&et)));
         return Some(Type::Error);
     }
+    // HOOK membership (r677): `len` / `in` on a fixed array
+    if let Some(t) = crate::membership::check_array(ck, name, &et, args, nspan) {
+        return Some(t);
+    }
     // HOOK vslice (r728): `v[a:b]` on a `Vec[T]` -- a view, see foreach.rs.
     if crate::foreach::is_vec_slice(&ck.tcx, &ck.fns, name, &et, args.len()) {
         return Some(crate::foreach::check_vec_slice(ck, et, args));
@@ -940,6 +949,10 @@ pub(crate) fn hook_call(
         None => {
             for a in &args[1..] {
                 ck.type_out_expr(a);
+            }
+            if let Some(message) = crate::membership::not_a_container(&method, &ck.tcx.name_of(&et)) {
+                ck.dg.error(nspan, message);
+                return Some(Type::Error);
             }
             ck.dg.error_note(
                 nspan,
@@ -1051,6 +1064,10 @@ pub(crate) fn hook_call(
                         owner, sname, owner
                     ),
                 );
+                return Some(Type::Error);
+            }
+            if let Some(message) = crate::membership::not_a_container(&method, &sname) {
+                ck.dg.error(nspan, message);
                 return Some(Type::Error);
             }
             ck.dg.error_note(

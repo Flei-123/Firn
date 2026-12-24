@@ -349,7 +349,7 @@ impl<'a> Lower<'a> {
     /// the whole point -- the code generator reads the register class off
     /// the FIR type of the argument and therefore puts a `{ f32, f32 }`
     /// into `xmm0` rather than into `rdi`.
-    fn load_words(&mut self, addr: Val, size: u64, words: &[abi::Word]) -> Option<Vec<Val>> {
+    pub(crate) fn load_words(&mut self, addr: Val, size: u64, words: &[abi::Word]) -> Option<Vec<Val>> {
         let n = words.len();
         let src = if size % 8 != 0 {
             let t = self.alloca(n as u64 * 8, 8);
@@ -1534,6 +1534,10 @@ impl<'a> Lower<'a> {
         }
         if crate::ct::is_ct_call(name) && !self.info.fns.contains_key(name) {
             return crate::ct::lower_ct_call(self, name, args, span);
+        }
+        // HOOK membership (r677): `len` / `in` on a fixed array
+        if let Some(r) = crate::membership::lower_array(self, name, args) {
+            return r;
         }
         // HOOK foreach (round REF4): the length of an array is a constant.
         if name == crate::foreach::LEN && !self.info.fns.contains_key(name) {
