@@ -25,10 +25,12 @@ verdict 0 "one slow run of a fast program" \
 verdict 1 "one state slow in every run" 'echo "FRAME_MS open 4.20"; echo "FRAME_MS drag 16.01"'
 verdict 1 "a failed check of the program" 'echo "FRAME_MS open 4.20"; echo "  WRONG  x"; exit 1'
 verdict 2 "a program that measures nothing" 'echo "  ok  x"'
+verdict 0 "a state within its own budget" 'echo "FRAME_MS page 44.00 limit 45.00"'
+verdict 1 "a state over its own budget" 'echo "FRAME_MS tick 1.20 limit 1.00"'
 
-# A second judge: a script that evaluates the lines, or a program that compares its own frame with the limit.
+# A second judge: a script that evaluates the lines, or a program that judges its own times.
 second="$(grep -rnE --include='*.sh' --exclude=check_frame_budget.sh 'awk.*FRAME_MS' tools
-    grep -lx 'import frametime' tools/fui/*_main.fi | xargs grep -nE '(<=?|>=?) 16\.0\b' /dev/null)"
+    grep -lx 'import frametime' tools/fui/*_main.fi | xargs grep -nE '(<=?|>=?) 16\.0\b|WRONG[^"]*[0-9] ms' /dev/null)"
 if [ -n "$second" ]; then
     echo "frame budget: leave the verdict to tools/fui/frame_budget.sh:"
     echo "$second"

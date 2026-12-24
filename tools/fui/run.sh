@@ -543,7 +543,7 @@ FIRNC="$FIRNC" bash tools/window/focus.sh || exit 1
 echo
 echo "== 18k. fUi MDVSCROLL: LAYOUT OF A LONG CHAT (word-width cache, highlight cache) =="
 "$FIRNC" --opt-level=release-fast -o "$W/mdvscroll" tools/fui/mdvscroll_main.fi
-"$W/mdvscroll" 60
+bash tools/fui/frame_budget.sh "$W/mdvscroll" 60
 
 echo "== 18k2. ANDROID FLING CURVE VS OverScroller REFERENCE =="
 build flingsim
