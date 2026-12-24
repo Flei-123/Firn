@@ -229,6 +229,9 @@ async fn main() {
   `block_on` also serves the thread's own loop while it runs `l`.
 * **Combinators.** `fut.race(a, b) -> T` (first one wins), `fut.join(a, b) -> (A, B)`,
   `fut.join_all(Vec[Fut[T]]) -> Vec[T]`, `fut.timeout(ms, f) -> Option[T]`.
+* **Cost.** Firn has no thread-local variables, so the loop and the running coroutine are found by thread id:
+  one `gettid` each time a coroutine is entered or resumed and one as its body starts. An `.await` itself
+  makes no system call.
 * **Ownership.** `.await`, `block_on`, `fut_take`, `cancel` and the combinators consume the future. A future
   that is never awaited or cancelled runs to its end and keeps its memory.
 * **Cancellation.** A future that loses a race or a timeout, or that is given to `fut.cancel[T](f)`, stops at
