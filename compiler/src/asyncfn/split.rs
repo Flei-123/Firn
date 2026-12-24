@@ -7,7 +7,7 @@
 //!   suspend point is a `return`, and it starts with a switch on the saved state;
 //! * `f__resume`: what the runtime calls to continue.
 
-use super::lower::{take_bodies, Body, SUSPEND};
+use super::lower::{take_bodies, Body, CANCELLED, PARK, SUSPEND};
 use crate::fir::{Block, BlockId, FTy, Func, Inst, Module, Op, Term, Val};
 use crate::fx::{HashMap, HashSet};
 
@@ -77,7 +77,7 @@ fn stub_fn(coro: &Func, resume: &str, body: &Body, frame: u64) -> Func {
     }
     args.extend((0..f.params.len()).map(|i| f.param_val(i)));
     call(&mut f, ENTRY, coro.ret, &coro.name, args);
-    call_void(&mut f, ENTRY, "coro__leave", Vec::new());
+    call_void(&mut f, ENTRY, "coro__leave", vec![future]);
     f.blocks[ENTRY as usize].term = Term::Ret(Some(future));
     f
 }
@@ -104,6 +104,7 @@ impl Dispatch {
 fn transform(f: &mut Func, body: &Body) -> u64 {
     let start = move_entry(f);
     let co = call(f, ENTRY, FTy::Ptr, "coro__current", Vec::new());
+    pass_coroutine(f, co);
     let frame = f.push(ENTRY, FTy::Ptr, Op::Load { addr: co });
     let state = offset(f, ENTRY, co, STATE_OFFSET);
     let result_at = offset(f, ENTRY, co, RESULT_OFFSET);
@@ -129,6 +130,17 @@ fn move_entry(f: &mut Func) -> BlockId {
     f.blocks[start as usize].insts = insts;
     f.blocks[start as usize].term = term;
     start
+}
+
+/// `park` and `cancelled` get the coroutine the dispatch block has loaded, so
+/// that an await does not have to ask the thread for it again.
+fn pass_coroutine(f: &mut Func, co: Val) {
+    for inst in f.blocks.iter_mut().flat_map(|b| b.insts.iter_mut()) {
+        let Op::Call { name, args } = &mut inst.op else { continue };
+        if name == PARK || name == CANCELLED {
+            args.insert(0, co);
+        }
+    }
 }
 
 /// Every `alloca` becomes an address in the frame, under its old value id.

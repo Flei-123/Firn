@@ -3,8 +3,11 @@
 //
 // Firn has no thread-local variables, so the records live in a table keyed by the thread id.
 // Only the owner thread writes its record; claiming a free one is the single contended step.
+//
+// Finding the record costs a system call (`gettid`). A coroutine therefore looks it up when
+// it is pushed and keeps the index; everything else it does needs no lookup.
 
-export { current, set_current, loop_addr, set_loop_addr, own_loop, set_own_loop }
+export { record, running, settle, current, loop_addr, set_loop_addr, own_loop, set_own_loop }
 
 const SLOTS: usize = 256
 // words of a record: owner thread id (0 = free), running coroutine, installed loop, owned loop
@@ -22,6 +25,7 @@ fn word(slot: usize, k: usize) -> *mut u64 {
     }
 }
 
+// This thread's record, claimed on first use.
 fn record() -> usize {
     unsafe {
         let tid: u64 = syscall(SYS_GETTID, 0, 0, 0, 0, 0, 0) as u64
@@ -46,15 +50,26 @@ fn record() -> usize {
     }
 }
 
+// The running-coroutine word of record `r`.
+fn running(r: usize) -> *mut u64 {
+    return word(r, W_CURRENT)
+}
+
 // A thread with nothing left to remember gives its record back, so that short
 // lived threads cannot fill the table.
+fn settle(r: usize) {
+    unsafe {
+        if *word(r, W_CURRENT) == 0 && *word(r, W_LOOP) == 0 && *word(r, W_OWN) == 0 {
+            *word(r, 0) = 0
+        }
+    }
+}
+
 fn put(k: usize, v: u64) {
     unsafe {
         let r: usize = record()
         *word(r, k) = v
-        if v == 0 && *word(r, W_CURRENT) == 0 && *word(r, W_LOOP) == 0 && *word(r, W_OWN) == 0 {
-            *word(r, 0) = 0
-        }
+        settle(r)
     }
 }
 
@@ -66,10 +81,6 @@ fn get(k: usize) -> u64 {
 
 fn current() -> u64 {
     return get(W_CURRENT)
-}
-
-fn set_current(co: u64) {
-    put(W_CURRENT, co)
 }
 
 fn loop_addr() -> u64 {

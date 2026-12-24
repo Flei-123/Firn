@@ -12,7 +12,7 @@ use crate::types::Type;
 
 pub(super) const PARK: &str = "coro__park";
 pub(super) const SUSPEND: &str = "coro__suspend";
-const CANCELLED: &str = "coro__cancelled";
+pub(super) const CANCELLED: &str = "coro__cancelled";
 const RELEASE: &str = "coro__release";
 
 /// Called by the code `split` writes, not by the lowered program itself.

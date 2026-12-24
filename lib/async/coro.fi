@@ -35,7 +35,7 @@ struct Coro {
     prev: u64, // the coroutine that ran before this one
     flags: u64,
     bytes: u64,
-    pad: u64, // keeps the frame behind the record 16-aligned
+    thread: u64, // ambient record of the thread it runs on; also keeps the frame 16-aligned
 }
 
 const HEAD_BYTES: usize = 64
@@ -173,9 +173,12 @@ fn cancel_coro(addr: u64) {
 fn push(addr: u64) {
     unsafe {
         let co: *mut Coro = addr as *mut Coro
-        (*co).prev = ambient.current()
+        let r: usize = ambient.record()
+        let running: *mut u64 = ambient.running(r)
+        (*co).prev = *running
+        (*co).thread = r as u64
         (*co).flags = (*co).flags | RUNNING
-        ambient.set_current(addr)
+        *running = addr
     }
 }
 
@@ -200,18 +203,19 @@ fn enter(frame_bytes: u64, val_bytes: u64, resume: u64) -> u64 {
 }
 
 // The body returned: either it suspended, or it is finished.
-fn leave() {
+fn leave(head: u64) {
     unsafe {
-        let addr: u64 = ambient.current()
+        let h: *mut Head = head as *mut Head
+        let addr: u64 = (*h).coro
         let co: *mut Coro = addr as *mut Coro
-        ambient.set_current((*co).prev)
+        let r: usize = (*co).thread as usize
+        *ambient.running(r) = (*co).prev
+        ambient.settle(r)
         (*co).flags = (*co).flags & ~RUNNING
         if (*co).state != FINISHED {
             return
         }
-        let head: u64 = (*co).head
         let dropped: bool = ((*co).flags & CANCELLED) != 0
-        let h: *mut Head = head as *mut Head
         (*h).coro = 0
         unblock(addr, (*co).bytes as usize)
         if dropped {
@@ -228,8 +232,8 @@ fn resume_coro(addr: u64) {
         let co: *mut Coro = addr as *mut Coro
         let f: fn() = (*co).resume as fn()
         f()
+        leave((*co).head)
     }
-    leave()
 }
 
 // the waiter of an awaited future
@@ -246,9 +250,8 @@ fn current() -> u64 {
 }
 
 // true: the running coroutine has to suspend until `head` is complete.
-fn park(head: u64) -> bool {
+fn park(addr: u64, head: u64) -> bool {
     unsafe {
-        let addr: u64 = ambient.current()
         let co: *mut Coro = addr as *mut Coro
         if ((*co).flags & CANCELLED) != 0 {
             cancel(head)
@@ -263,9 +266,9 @@ fn park(head: u64) -> bool {
     }
 }
 
-fn cancelled() -> bool {
+fn cancelled(addr: u64) -> bool {
     unsafe {
-        let co: *mut Coro = ambient.current() as *mut Coro
+        let co: *mut Coro = addr as *mut Coro
         return ((*co).flags & CANCELLED) != 0
     }
 }
