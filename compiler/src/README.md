@@ -12,7 +12,7 @@ Stage 0 Firn compiler (`firnc`), implemented in Rust with zero external crates.
   - Vectoriser: `vectorize.rs` (which loops), `vectorize_ops.rs` (which operations), `vectorize_emit.rs` (the loop).
 - Code generators:
   - x86-64: `codegen_x86.rs`, `asm_x86.rs`, `x86enc.rs`; register allocator + register emission path in `regalloc/` (see its README).
-  - aarch64: `codegen_a64.rs`, `asm_a64.rs`, `a64enc.rs`; operand folding in `a64fold/`, register allocation in
+  - aarch64: `codegen_a64.rs`, `asm_a64.rs`, `a64enc.rs`, checked arithmetic in `a64checked.rs`; operand folding in `a64fold/`, register allocation in
     `regalloc_a64/`, block order in `a64layout.rs`, passes over the finished text in `a64text/`.
   - WebAssembly (`--target=wasm32-browser`): `codegen_wasm.rs`, `wasm_enc.rs`, `wasm_rt.rs`, `wasm_threads.rs`, `wasm_cfg.rs`, `wasm_locals.rs`, `wasm_outline.rs`.
 

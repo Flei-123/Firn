@@ -46,6 +46,7 @@ mod codegen_x86;
 mod x86enc;
 mod asm_intern;
 mod asm_x86;
+mod a64checked;
 mod a64fold;
 mod a64layout;
 mod a64moves;

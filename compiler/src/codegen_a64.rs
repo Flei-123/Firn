@@ -533,7 +533,7 @@ fn fname(d: &str, single: bool) -> String {
 /// of `codegen_x86::load_ext`, and it has the same duty: the upper bits of a
 /// slot are NOT guaranteed, so an 8/16/32-bit value has to be widened while
 /// it is read.
-fn load_ext(e: &mut Emitter, fr: &Frame, r: &str, v: Val, ty: FTy, to_bits: u32) {
+pub(crate) fn load_ext(e: &mut Emitter, fr: &Frame, r: &str, v: Val, ty: FTy, to_bits: u32) {
     let bits = ty.bits().max(8);
     // ROUND BILLIG: the same widening, but out of a register. The upper bits
     // of a register are as little guaranteed as those of a slot — whoever
@@ -754,7 +754,7 @@ fn commit(e: &mut Emitter, fr: &Frame, d: Val, r: &str) {
 /// ROUND BILLIG -- what a widening load leaves in the register, as a number.
 /// `to_bits == 32` means the upper half is zero (a write to a `w` register
 /// zeroes it), so the answer is always a full 64-bit pattern.
-fn widen_const(c: i64, ty: FTy, to_bits: u32) -> i64 {
+pub(crate) fn widen_const(c: i64, ty: FTy, to_bits: u32) -> i64 {
     let bits = ty.bits().max(8).min(64);
     let low = if bits >= 64 { c as u64 } else { (c as u64) & ((1u64 << bits) - 1) };
     let v: u64 = if bits >= to_bits {
@@ -2264,25 +2264,9 @@ fn emit_inst(
         // them; the check itself computes at the type's own width.
         Op::CheckedBin { op, a, b, msg } => {
             let d = i.dst.ok_or("internal error: checked binary operation without target")?;
-            // r850: 64-bit add/sub with everything in registers: `adds rd, ra, rb|#imm`, nothing else on the hot path
-            if ty.bits() == 64 && matches!(op, crate::fir::BinOp::Add | crate::fir::BinOp::Sub) && std::env::var_os("FIRN_A64_NO_DIRECT").is_none() {
-                if let (Some(rd), Some(ra)) = (fr.ra.reg(d), fr.ra.reg(*a)) {
-                    let rhs = if let Some(c) = fr.ra.imm(*b) {
-                        let c = widen_const(c, ty, 64);
-                        if (0..=4095).contains(&c) {
-                            Some(crate::panic_rt_a64::Rhs::Imm(c as u64))
-                        } else {
-                            None
-                        }
-                    } else {
-                        fr.ra.reg(*b).map(crate::panic_rt_a64::Rhs::Reg)
-                    };
-                    if let Some(rhs) = rhs {
-                        if crate::panic_rt_a64::emit_checked_addsub_direct(e, *op, ty, msg, site, rd, ra, rhs) {
-                            return Ok(());
-                        }
-                    }
-                }
+            if crate::panic_rt_a64::has_direct_form(*op, ty) && std::env::var_os("FIRN_A64_NO_DIRECT").is_none() {
+                crate::a64checked::emit(e, fr, *op, ty, (d, *a, *b), msg, site);
+                return Ok(());
             }
             load_ext(e, fr, A, *a, ty, 64);
             load_ext(e, fr, B, *b, ty, 64);

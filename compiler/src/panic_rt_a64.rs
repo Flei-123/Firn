@@ -341,17 +341,26 @@ pub(crate) fn emit_checked_bin(
     e.raw(&format!("{}:", ok));
 }
 
-/// Right operand of `emit_checked_addsub_direct`: a register, or a constant that fits the 12-bit immediate.
+/// Right operand of `emit_checked_direct`: a register, or a constant that fits the 12-bit immediate.
 pub(crate) enum Rhs<'a> {
     Reg(&'a str),
     Imm(u64),
 }
 
-/// r850: checked 64-bit `+` / `-` straight on the registers of the operands: `adds rd, ra, rb|#imm` + `b.cc`, no copies
-/// through x9/x10 and no move of the result. The panic block recomputes the two originals (exact modulo 2^64): with
-/// `rd == ra` it is `a = res -/+ b`, with `rd == rb` it is `b = res - a` (add) or `b = a - res` (sub). Returns false
-/// without emitting anything when the registers do not allow it (`rd == ra == rb`).
-pub(crate) fn emit_checked_addsub_direct(
+/// Which checked operations `emit_checked_direct` covers: `+ -` at 32 and 64 bits, `*` at 64.
+pub(crate) fn has_direct_form(op: BinOp, ty: FTy) -> bool {
+    match op {
+        BinOp::Add | BinOp::Sub => matches!(ty.bits(), 32 | 64),
+        BinOp::Mul => ty.bits() == 64,
+        _ => false,
+    }
+}
+
+/// r850: checked `+ - *` straight on the registers of the operands, no copies for the panic arm on the hot path. The
+/// panic arm fetches the two originals: a sum or difference that overwrote an operand is undone (`a = res -/+ b`,
+/// exact modulo the width), a product cannot be, so `rd` must differ from both factors there. Returns false without
+/// emitting anything when the registers do not allow it.
+pub(crate) fn emit_checked_direct(
     e: &mut Emitter,
     op: BinOp,
     ty: FTy,
@@ -361,19 +370,57 @@ pub(crate) fn emit_checked_addsub_direct(
     ra: &str,
     rhs: Rhs,
 ) -> bool {
-    if let Rhs::Reg(rb) = rhs {
-        if rd == ra && rd == rb {
-            return false;
-        }
+    let shares = |r: &str| rd == r;
+    let fits = match (op, &rhs) {
+        (BinOp::Mul, Rhs::Reg(rb)) => !shares(ra) && !shares(rb),
+        (BinOp::Mul, Rhs::Imm(_)) => false,
+        (_, Rhs::Reg(rb)) => !(shares(ra) && shares(rb)),
+        _ => true,
+    };
+    if !fits || !has_direct_form(op, ty) {
+        return false;
     }
     let uid = site.next();
     let ok = format!(".Lchkok{}", uid);
     let bad = format!(".Lchksite{}", uid);
-    let mn = if op == BinOp::Add { "adds" } else { "subs" };
-    match rhs {
-        Rhs::Reg(rb) => e.line(&format!("{} {}, {}, {}", mn, rd, ra, rb)),
-        Rhs::Imm(c) => e.line(&format!("{} {}, {}, #{}", mn, rd, ra, c)),
+    match (op, &rhs) {
+        (BinOp::Mul, Rhs::Reg(rb)) => direct_mul(e, ty, &bad, rd, ra, rb),
+        _ => direct_addsub(e, op, ty, &bad, rd, ra, &rhs),
     }
+    e.line(&format!("b {}", ok));
+    e.raw(&format!("{}:", bad));
+    fetch_originals(e, op, ty.bits(), rd, ra, &rhs);
+    if ty.bits() == 32 && ty.signed() {
+        e.line("sxtw x11, w11");
+        e.line("sxtw x13, w13");
+    }
+    trampoline_jump(e, TRAMPOLINE, panic_code_of(op), msg, "x11", "x13", !ty.signed());
+    e.raw(&format!("{}:", ok));
+    true
+}
+
+/// The upper half of a 64-bit product decides: the sign extension of the low one, or zero.
+fn direct_mul(e: &mut Emitter, ty: FTy, bad: &str, rd: &str, ra: &str, rb: &str) {
+    let high = if ty.signed() { "smulh" } else { "umulh" };
+    e.line(&format!("{} {}, {}, {}", high, U, ra, rb));
+    e.line(&format!("mul {}, {}, {}", rd, ra, rb));
+    if ty.signed() {
+        e.line(&format!("cmp {}, {}, asr #63", U, rd));
+        e.line(&format!("b.ne {}", bad));
+    } else {
+        e.line(&format!("cbnz {}, {}", U, bad));
+    }
+}
+
+fn direct_addsub(e: &mut Emitter, op: BinOp, ty: FTy, bad: &str, rd: &str, ra: &str, rhs: &Rhs) {
+    let bits = ty.bits();
+    let mn = if op == BinOp::Add { "adds" } else { "subs" };
+    let (d, a) = (rw(rd, bits), rw(ra, bits));
+    match rhs {
+        Rhs::Reg(rb) => e.line(&format!("{} {}, {}, {}", mn, d, a, rw(rb, bits))),
+        Rhs::Imm(c) => e.line(&format!("{} {}, {}, #{}", mn, d, a, c)),
+    }
+    // Signed overflow sets V, an unsigned carry sets C, an unsigned borrow clears it.
     let cond = if ty.signed() {
         "vs"
     } else if op == BinOp::Sub {
@@ -382,38 +429,36 @@ pub(crate) fn emit_checked_addsub_direct(
         "cs"
     };
     e.line(&format!("b.{} {}", cond, bad));
-    e.line(&format!("b {}", ok));
-    e.raw(&format!("{}:", bad));
+}
+
+/// First operand into x11, second into x13, at the width of the operation.
+fn fetch_originals(e: &mut Emitter, op: BinOp, bits: u32, rd: &str, ra: &str, rhs: &Rhs) {
+    let (d, a, first, second) = (rw(rd, bits), rw(ra, bits), rw("x11", bits), rw("x13", bits));
     let inv = if op == BinOp::Add { "sub" } else { "add" };
     match rhs {
         Rhs::Reg(rb) => {
+            let b = rw(rb, bits);
             if rd == ra {
-                e.line(&format!("{} x11, {}, {}", inv, rd, rb));
-                e.line(&format!("mov x13, {}", rb));
-            } else if rd == rb {
-                if op == BinOp::Add {
-                    e.line(&format!("sub x13, {}, {}", rd, ra));
-                } else {
-                    e.line(&format!("sub x13, {}, {}", ra, rd));
-                }
-                e.line(&format!("mov x11, {}", ra));
+                e.line(&format!("{} {}, {}, {}", inv, first, d, b));
+                e.line(&format!("mov {}, {}", second, b));
+            } else if rd == *rb {
+                let (x, y) = if op == BinOp::Add { (&d, &a) } else { (&a, &d) };
+                e.line(&format!("sub {}, {}, {}", second, x, y));
+                e.line(&format!("mov {}, {}", first, a));
             } else {
-                e.line(&format!("mov x11, {}", ra));
-                e.line(&format!("mov x13, {}", rb));
+                e.line(&format!("mov {}, {}", first, a));
+                e.line(&format!("mov {}, {}", second, b));
             }
         }
         Rhs::Imm(c) => {
             if rd == ra {
-                e.line(&format!("{} x11, {}, #{}", inv, rd, c));
+                e.line(&format!("{} {}, {}, #{}", inv, first, d, c));
             } else {
-                e.line(&format!("mov x11, {}", ra));
+                e.line(&format!("mov {}, {}", first, a));
             }
             e.line(&format!("movz x13, #{}", c));
         }
     }
-    trampoline_jump(e, TRAMPOLINE, panic_code_of(op), msg, "x11", "x13", !ty.signed());
-    e.raw(&format!("{}:", ok));
-    true
 }
 
 /// `x9` cut to `ty` and read back: differs from `x9` exactly when the
