@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Adds `unsafe` to test and example programs, which have no import path a wrapper could name."""
+"""Adds `unsafe` to whatever a set of programs loads; by default the test and example programs.
+
+usage: unsafe_mark_programs.py [--dir <prefix>]... [--skip <file>]... [root.fi...]
+"""
+import argparse
 import concurrent.futures
 import os
 import re
@@ -14,6 +18,7 @@ SCOPES = ("tests", "examples")
 # Frozen by sha256 (tools/stability): they prove that unmarked programs keep building.
 FROZEN = os.path.join("tests", "stable") + os.sep
 SITE = re.compile(r"^(.*?):(\d+):\d+: warning: ")
+ARROW = re.compile(r"^\s*--> (.*?):\d+:\d+")
 JOBS = int(os.environ.get("JOBS", "4"))
 
 
@@ -29,32 +34,51 @@ def compile_flags(path):
     return ["--test"] if is_test_file else ["--emit=asm"]
 
 
-def check(path):
-    """Returns (path, outcome, {file: lines}); the outcome ignores positions, which marking moves."""
+def is_target(name, dirs):
+    return name.startswith(tuple(d.rstrip(os.sep) + os.sep for d in dirs)) and not name.startswith(FROZEN)
+
+
+def real_name(shown):
+    """Repository path of a file as the compiler prints it (modules may load through symlinks)."""
+    return os.path.relpath(os.path.realpath(os.path.join(ROOT, shown)), ROOT)
+
+
+def blamed_file(rows):
+    """The file the first error points into, or None."""
+    after_error = False
+    for row in rows:
+        after_error = after_error or row.startswith("error")
+        m = ARROW.match(row)
+        if after_error and m:
+            return real_name(m.group(1))
+    return None
+
+
+def check(path, dirs=SCOPES):
+    """Returns (path, outcome, {file: lines}, blamed file); the outcome ignores positions, which marking moves."""
     env = dict(os.environ, FIRNLIB=os.path.join(ROOT, "lib"), FIRN_NO_CACHE="1")
-    scopes = ["--unsafe-scope=%s/" % s for s in SCOPES]
     with tempfile.TemporaryDirectory() as work:
-        cmd = [unsafe_mark.FIRNC, *compile_flags(path), "--unsafe=warn", *scopes, path, "-o", os.path.join(work, "out")]
+        cmd = [unsafe_mark.FIRNC, *compile_flags(path), "--unsafe=warn", path, "-o", os.path.join(work, "out")]
         try:
             proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, errors="replace", env=env, timeout=600)
         except subprocess.TimeoutExpired:
-            return path, "timeout", {}
+            return path, "timeout", {}, None
     sites = {}
     errors = []
     for row in proc.stderr.splitlines():
         m = SITE.match(row)
         if m:
-            name = os.path.relpath(os.path.realpath(os.path.join(ROOT, m.group(1))), ROOT)
-            if name.split(os.sep)[0] in SCOPES and not name.startswith(FROZEN):
+            name = real_name(m.group(1))
+            if is_target(name, dirs):
                 sites.setdefault(name, set()).add(int(m.group(2)))
         elif "error" in row:
             errors.append(re.sub(r":\d+:\d+", "", row))
-    return path, "%d %s" % (proc.returncode, "|".join(errors[:1])), sites
+    return path, "%d %s" % (proc.returncode, "|".join(errors[:1])), sites, blamed_file(proc.stderr.splitlines())
 
 
-def check_all(paths):
+def check_all(paths, dirs=SCOPES):
     with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
-        return {path: (outcome, sites) for path, outcome, sites in pool.map(check, paths)}
+        return {r[0]: r[1:] for r in pool.map(lambda p: check(p, dirs), paths)}
 
 
 def read(name):
@@ -69,19 +93,20 @@ def is_generated(name):
 
 def merge_sites(results):
     merged = {}
-    for _, sites in results.values():
+    for _, sites, _ in results.values():
         for name, lines in sites.items():
             merged.setdefault(name, set()).update(lines)
     return merged
 
 
 class Marker:
-    def __init__(self, roots):
-        self.first = check_all(roots)
+    def __init__(self, roots, dirs=SCOPES, skip=()):
+        self.dirs = dirs
+        self.first = check_all(roots, dirs)
         self.results = dict(self.first)
         self.originals = {}
         self.wide = set()
-        self.given_up = set()
+        self.given_up = set(skip)
 
     def wrap(self, sites):
         changed = set()
@@ -101,7 +126,14 @@ class Marker:
         (self.given_up if name in self.wide else self.wide).add(name)
 
     def users_of(self, names):
-        return [r for r, (_, sites) in self.first.items() if r in names or names & set(sites)]
+        return [r for r, (_, sites, _) in self.first.items() if r in names or names & set(sites)]
+
+    def suspects(self, root, touched):
+        """The changed files that can have broken this program."""
+        blamed = self.results[root][2]
+        if blamed in touched:
+            return {blamed}
+        return touched & {root, *self.first[root][1]}
 
     def run(self):
         for round_no in range(20):
@@ -118,29 +150,43 @@ class Marker:
             if not touched:
                 return
             roots = self.users_of(touched)
-            self.results.update(check_all(roots))
+            self.results.update(check_all(roots, self.dirs))
             broken = [r for r in roots if self.results[r][0] != self.first[r][0]]
-            for name in {n for r in broken for n in {r, *self.first[r][1]} if n in self.originals and n in touched}:
+            for name in set().union(*(self.suspects(r, touched & set(self.originals)) for r in broken)):
                 self.retreat(name)
             if broken:
-                self.results.update(check_all(self.users_of(touched)))
+                self.results.update(check_all(self.users_of(touched), self.dirs))
             print("round %d: %d files changed, %d roots broke" % (round_no + 1, len(changed), len(broken)), flush=True)
 
 
-def main():
-    marker = Marker(program_files())
-    before = merge_sites(marker.first)
-    print("before: %d sites in %d files" % (sum(map(len, before.values())), len(before)), flush=True)
-    marker.run()
-    final = check_all(program_files())
+def parse_args():
+    parser = argparse.ArgumentParser(usage=__doc__.split("usage: ")[1].strip())
+    parser.add_argument("--dir", action="append", help="directory whose files may be marked")
+    parser.add_argument("--skip", action="append", default=[], help="file another owner is working on")
+    parser.add_argument("roots", nargs="*", help="programs to compile")
+    return parser.parse_args()
+
+
+def report(marker, final):
     left = merge_sites(final)
-    print("after: %d sites in %d files, %d given up" % (sum(map(len, left.values())), len(left), len(marker.given_up)))
+    given_up = len(marker.given_up & set(left))
+    print("after: %d sites in %d files, %d given up" % (sum(map(len, left.values())), len(left), given_up))
     for name in sorted(left):
         print("left %s: %d (lines %s)" % (name, len(left[name]), ",".join(map(str, sorted(left[name])[:8]))))
     for root in sorted(final):
         if final[root][0] != marker.first[root][0]:
             print("changed outcome %s: '%s' -> '%s'" % (root, marker.first[root][0], final[root][0]))
     return 1 if left else 0
+
+
+def main():
+    args = parse_args()
+    roots = args.roots or program_files()
+    marker = Marker(roots, args.dir or SCOPES, args.skip)
+    before = merge_sites(marker.first)
+    print("before: %d sites in %d files" % (sum(map(len, before.values())), len(before)), flush=True)
+    marker.run()
+    return report(marker, check_all(roots, marker.dirs))
 
 
 if __name__ == "__main__":
