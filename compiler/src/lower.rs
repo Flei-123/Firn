@@ -2298,6 +2298,10 @@ impl<'a> Lower<'a> {
                     r?;
                     return crate::gc_lower::hook_assign(self, target, addr);
                 }
+                // HOOK operators: `a += b` on a struct (operators.rs)
+                if let Some(done) = crate::operators::lower_compound(self, *op, target, value, addr, *span) {
+                    return done;
+                }
                 // HOOK ptrarith: `p += n` / `p -= n` move n elements (ptrarith.rs)
                 if matches!(op, ast::BinOp::Add | ast::BinOp::Sub) && crate::ptrarith::is_arith_ptr(&t) {
                     let size = crate::ptrarith::elem_size(self, &t);

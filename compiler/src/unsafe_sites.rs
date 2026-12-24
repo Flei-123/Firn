@@ -36,7 +36,7 @@ impl Checker<'_> {
 
     /// A read or write of what `ptr` points at.
     pub(crate) fn require_unsafe_deref(&mut self, ptr: &Expr, span: Span) {
-        if !self.is_borrowed(ptr) {
+        if !self.is_borrowed(ptr) && !crate::opexpand::is_generated_place(ptr) {
             self.require_unsafe(span, "dereferencing a raw pointer");
         }
     }
