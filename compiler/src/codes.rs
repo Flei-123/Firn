@@ -61,18 +61,44 @@ pub fn headline(severity: &str, msg: &str) -> String {
 
 /// A driver report (`error: ..` lines, no source position) with codes added.
 pub fn coded_report(report: &str) -> String {
+    if crate::diag_json::on() {
+        return json_report(report);
+    }
     report
         .split_inclusive('\n')
         .map(|line| match line.strip_prefix("error: ") {
             Some(msg) => {
-                let code = match code_of(msg.trim_end()) {
-                    UNCODED => DRIVER,
-                    code => code,
-                };
-                format!("error[{}]: {}", code, msg)
+                format!("error[{}]: {}", driver_code(msg.trim_end()), msg)
             }
             None => line.to_string(),
         })
+        .collect()
+}
+
+fn driver_code(msg: &str) -> &'static str {
+    match code_of(msg) {
+        UNCODED => DRIVER,
+        code => code,
+    }
+}
+
+/// One JSON line per `error: ` line; what follows belongs to it as a note.
+fn json_report(report: &str) -> String {
+    let mut found: Vec<(&str, String)> = Vec::new();
+    for line in report.lines() {
+        match line.strip_prefix("error: ") {
+            Some(msg) => found.push((msg, String::new())),
+            None => {
+                if let Some((_, note)) = found.last_mut() {
+                    note.push_str(line.trim_start_matches("note: "));
+                    note.push('\n');
+                }
+            }
+        }
+    }
+    found
+        .iter()
+        .map(|(msg, note)| crate::diag_json::plain("error", driver_code(msg), msg, note.trim_end()))
         .collect()
 }
 

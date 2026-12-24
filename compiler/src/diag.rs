@@ -299,9 +299,20 @@ impl Diags {
             .collect()
     }
 
+    /// The `--diag=json` line of one diagnostic of this source map.
+    pub(crate) fn json_line(&self, severity: &str, d: &Diag) -> String {
+        let file = self.files.get(d.span.file as usize);
+        let lines = file.map(|f| f.lines.as_slice()).unwrap_or_default();
+        crate::diag_json::diagnostic(severity, d, self.file_name(d.span.file), lines)
+    }
+
     /// Print to stderr.
     pub fn print(&self) {
-        if self.has_errors() {
+        if crate::diag_json::on() {
+            for d in &self.items {
+                eprint!("{}", self.json_line("error", d));
+            }
+        } else if self.has_errors() {
             eprint!("{}", self.render());
         }
     }

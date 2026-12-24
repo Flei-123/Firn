@@ -7,6 +7,8 @@
 
 mod abi;
 mod codes;
+mod diag_edits;
+mod diag_json;
 use codes::driver_error;
 mod assoc;
 mod asyncfn;
@@ -435,6 +437,7 @@ fn usage() -> String {
          --emit=types       AST with the type at every expression (canonical)\n  \
          --emit=ast         AST as debug text (troubleshooting)\n  \
          --lsp              language server over standard input/output\n  \
+         --diag=text|json   diagnostics as text (default) or one JSON object per line\n  \
          -c, --object       only assemble: ELF object file, no ld\n  \
          --profile=<name>   kernel | app (SPEC 2), forces the profile\n  \
          --target=<name>    x86_64-linux (default) | aarch64-linux (round 80)\n  \
@@ -578,6 +581,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     return Err(e);
                 }
             }
+            _ if a.starts_with("--diag=") => diag_json::set_format(&a["--diag=".len()..])?,
             "--no-prelude" => prelude::disable(),
             "--no-gc" => {
                 if own::explicit() && own::mode() != own::Mode::Strict {
@@ -1934,7 +1938,7 @@ fn wasm_output(opts: &Options, path: &Path, target_out_manifest: Option<PathBuf>
 /// Prints all collected errors and yields the exit code.
 fn report(dg: &diag::Diags) -> i32 {
     dg.print();
-    if dg.is_full() {
+    if dg.is_full() && !diag_json::on() {
         eprintln!(
             "note: further errors in '{}' were suppressed ({} shown)",
             dg.file(),

@@ -671,6 +671,8 @@ impl Server {
                         ("severity", num(f.severity)),
                         ("source", text("firnc")),
                         ("message", text(&f.message)),
+                        ("code", text(&f.code)),
+                        ("data", obj(vec![("edits", Json::Arr(f.edits.clone()))])),
                     ])
                 })
                 .collect(),
@@ -851,7 +853,7 @@ impl Server {
         match method {
             "textDocument/documentSymbol" => crate::lsp_symbols::document_symbols(&src),
             "textDocument/codeAction" => match msg.path(&["params", "context", "diagnostics"]) {
-                Some(Json::Arr(list)) => crate::lsp_fixes::code_actions(&uri, &src, list),
+                Some(Json::Arr(list)) => crate::lsp_fixes::code_actions(&uri, list),
                 _ => Json::Arr(Vec::new()),
             },
             _ => {

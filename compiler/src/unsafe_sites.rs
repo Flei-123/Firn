@@ -6,7 +6,7 @@
 //! receiver or a text segment. That is decided here and nowhere else.
 
 use crate::ast::{Expr, ExprKind, Param, TypeExpr, UnOp};
-use crate::diag::Span;
+use crate::diag::{Diag, Span};
 use crate::sema::Checker;
 use crate::types::Type;
 
@@ -20,13 +20,14 @@ impl Checker<'_> {
             crate::unsafety::Mode::Warn => {
                 // A cache hit would hide the warning, so this build is not stored.
                 crate::buildcache::taint();
-                eprintln!(
-                    "{}:{}:{}: {}",
-                    self.dg.file_name(span.file),
-                    span.line,
-                    span.col,
-                    crate::codes::headline("warning", &crate::unsafety::site_message(what))
-                );
+                let msg = crate::unsafety::site_message(what);
+                if crate::diag_json::on() {
+                    let warning = Diag { msg, span, label: "here".into(), note: None, help: None };
+                    eprint!("{}", self.dg.json_line("warning", &warning));
+                } else {
+                    let file = self.dg.file_name(span.file);
+                    eprintln!("{}:{}:{}: {}", file, span.line, span.col, crate::codes::headline("warning", &msg));
+                }
             }
             crate::unsafety::Mode::Error => {
                 self.dg.error(span, crate::unsafety::site_message(what));
