@@ -9558,10 +9558,16 @@ fn is_impl_generic(p: *mut Parser) -> bool {
         if !intern.intern_equal(it, tok_nr(p, 0), (&iw[0]) as u64, 4) {
             return false
         }
-        if near(p, 1) != A_IDENT || near(p, 2) != A_LBRACKET {
+        if near(p, 1) != A_IDENT {
             return false
         }
-        return mono.gen_is_struct(gn(p), tok_nr(p, 1))
+        // `impl Box[T]` or `impl I for Box[T]`
+        var at: usize = 1
+        if near(p, 2) == A_KWFOR && near(p, 3) == A_IDENT { at = 3 }
+        if near(p, at + 1) != A_LBRACKET {
+            return false
+        }
+        return mono.gen_is_struct(gn(p), tok_nr(p, at))
     }
 }
 
@@ -9633,7 +9639,7 @@ fn is_impl_at(p: *mut Parser, i: usize) -> bool {
         if kd(p, i + 3) != A_IDENT {
             return false
         }
-        return kd(p, i + 4) == A_LBRACE
+        return kd(p, i + 4) == A_LBRACE || kd(p, i + 4) == A_LBRACKET
     }
 }
 
@@ -9884,6 +9890,13 @@ fn method_rest(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u64,
 fn impl_generic_decl(p: *mut Parser) {
     unsafe {
         next_bump(p)
+        var iname: u32 = NONE
+        if near(p, 1) == A_KWFOR {
+            iname = tok_nr(p, 0)
+            next_bump(p)
+            next_bump(p)
+        }
+        let bpos: u64 = at_pos(p, 0)
         let base: u32 = tok_nr(p, 0)
         next_bump(p)
         if !ty_param_list(p) {
@@ -9904,10 +9917,12 @@ fn impl_generic_decl(p: *mut Parser) {
         let self_name: u32 = mono.gen_instance(gn(p), base, &targs, false)
         vec_free[u32](&targs)
         (*p).meth_defaults = 1
+        if iname != NONE { (*p).meth_defaults = 0 }
         if !expect(p, A_LBRACE) {
             mono.gen_depth_off(gn(p))
             return
         }
+        if iname != NONE && has_if(p) { iface.if_assoc_block(ifr(p), base) }
         while true {
             while eat(p, A_SEMI) {}
             if actual(p, A_RBRACE) || at_end(p) {
@@ -9917,18 +9932,52 @@ fn impl_generic_decl(p: *mut Parser) {
                 break
             }
             let before: usize = (*p).pos
+            if iname != NONE && has_if(p) && at_type_item(p) {
+                if !impl_type_item(p, iname, base, true) { break }
+                continue
+            }
             unsafe_prefix(p)
             if !actual(p, A_KWFN) {
                 complain(p)
                 break
             }
+            let generic_name: u32 = if near(p, 2) == A_LBRACKET { tok_nr(p, 1) } else { NONE }
             methods_decl(p, base, self_name, true, toff, tlen)
+            if iname != NONE && generic_name != NONE && has_if(p) && (*p).err == 0 {
+                impl_generic_method_note(p, base, self_name, generic_name)
+            }
             if (*p).pos == before {
                 next_bump(p)
             }
         }
         mono.gen_depth_off(gn(p))
         expect(p, A_RBRACE)
+        if has_if(p) { iface.if_assoc_block(ifr(p), NONE) }
+        if iname != NONE && has_if(p) && (*p).err == 0 {
+            impl_block_finish(p, iname, base, toff, tlen, bpos)
+        }
+    }
+}
+
+// `impl I for Box[T]` is complete once it is read: missing methods show without any instance.
+fn impl_block_finish(p: *mut Parser, iname: u32, base: u32, toff: u32, tlen: u32, pos: u64) {
+    unsafe {
+        let ii: u32 = iface.if_index(ifr(p), iname)
+        var complete: bool = true
+        if ii != NONE {
+            for k in 0 as u32..iface.if_mlen(ifr(p), ii as usize) {
+                let meth: u32 = iface.if_mname(ifr(p), ii as usize, k)
+                // the default bodies are templates of the interface itself
+                if !mono.gen_has_method(gn(p), base, meth) && !mono.gen_has_method(gn(p), iname, meth) {
+                    iface.if_missing(ifr(p), pos, base, iname, meth)
+                    complete = false
+                }
+            }
+        }
+        // an incomplete block is not applied, or every instance would report it again
+        if complete && !mono.gen_block_add(gn(p), iname, base, toff, tlen, pos) {
+            iface.if_duplicate_impl(ifr(p), pos, base, iname)
+        }
     }
 }
 
@@ -10221,7 +10270,7 @@ fn interface_default_body(p: *mut Parser, iname: u32, self_toff: u32) {
     }
 }
 
-fn impl_generic_method_note(p: *mut Parser, tname: u32, mnr: u32) {
+fn impl_generic_method_note(p: *mut Parser, tname: u32, self_name: u32, mnr: u32) {
     unsafe {
         if (*p).gen == 0 { return }
         let k: u32 = mono.gen_own_method(gn(p), tname, mnr)
@@ -10232,7 +10281,7 @@ fn impl_generic_method_note(p: *mut Parser, tname: u32, mnr: u32) {
         for i in t.tlen - count..t.tlen {
             vec_push[u32](&own, mono.gen_tp_name(gn(p), t.toff + i))
         }
-        iface.if_impl_generic(ifr(p), tname, mnr, &own, t.poff, t.plen, t.ret)
+        iface.if_impl_generic(ifr(p), tname, self_name, mnr, &own, t.poff, t.plen, t.ret)
         vec_free[u32](&own)
     }
 }
@@ -10344,7 +10393,7 @@ fn impl_decl(p: *mut Parser) {
             let generic_name: u32 = if near(p, 2) == A_LBRACKET { tok_nr(p, 1) } else { NONE }
             methods_decl(p, tname, tname, false, 0, 0)
             if is_for && generic_name != NONE && has_if(p) && (*p).err == 0 {
-                impl_generic_method_note(p, tname, generic_name)
+                impl_generic_method_note(p, tname, tname, generic_name)
             }
             if is_unsafe_method {
                 unsafe_mark_new(p, fns_before)

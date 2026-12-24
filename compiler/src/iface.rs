@@ -159,10 +159,20 @@ thread_local! {
 /// Resets the registry (one per compilation, `parser::reset_hooks`).
 pub(crate) fn hook_reset() {
     crate::assoc::reset();
+    crate::iface_instances::reset();
     REG.with(|r| *r.borrow_mut() = Registry::default());
 }
 
 pub(crate) const SELF_TYPE: &str = "Self";
+
+/// Names of all methods of `iface`, and whether each has a default body.
+pub(crate) fn method_names(iface: &str) -> Vec<(String, bool)> {
+    REG.with(|r| {
+        let reg = r.borrow();
+        let found = reg.ifaces.iter().find(|i| i.name == iface);
+        found.map_or_else(Vec::new, |i| i.methods.iter().map(|m| (m.name.clone(), m.default.is_some())).collect())
+    })
+}
 
 pub(crate) fn default_methods(iface: &str) -> Vec<DefaultMethod> {
     REG.with(|r| {
@@ -358,8 +368,8 @@ fn is_generic_instance(ty_name: &str) -> bool {
 /// source; the type argument on the other hand already carries the name
 /// after the module renaming. Hence the same three steps as in `ty_struct`:
 /// equal, `gc <name>`, or ending in `__<name>` (a type from a module).
-fn impl_da(iface: &str, ty_name: &str) -> bool {
-    REG.with(|r| {
+pub(crate) fn implements(iface: &str, ty_name: &str) -> bool {
+    crate::iface_instances::covers(iface, ty_name) || REG.with(|r| {
         r.borrow().impls.iter().any(|u| {
             if u.iface != iface {
                 return false;
@@ -431,7 +441,7 @@ pub(crate) fn bound_check(
             return false;
         }
     };
-    if impl_da(iface, &ty_name) {
+    if implements(iface, &ty_name) {
         return true;
     }
     // No `impl I for T`. Now the useful message: which methods of the
@@ -444,7 +454,9 @@ pub(crate) fn bound_check(
             missing.push(header_signature(m));
         }
     }
-    let note = if methods.is_empty() {
+    let note = if crate::iface_instances::declared(iface, &ty_name) {
+        format!("'impl {} for ..' does not apply: its bounds are not met by '{}'", iface, ty_name)
+    } else if methods.is_empty() {
         format!("'{}' has no method; only 'impl {} for {}' is missing", iface, iface, ty_name)
     } else if missing.is_empty() {
         format!(
@@ -964,7 +976,13 @@ pub(crate) fn hook_check_impls(ck: &mut Checker) {
             });
         }
     }
-    // 2. Check every implementation.
+    // 2. Check every implementation, those of the instances of generic types included.
+    for (iface, ty, span) in crate::iface_instances::concrete() {
+        let known = REG.with(|r| r.borrow().impls.iter().any(|x| x.iface == iface && x.ty == ty));
+        if !known {
+            remember_impl(iface, ty, span);
+        }
+    }
     let cnt = REG.with(|r| r.borrow().impls.len());
     for u in 0..cnt {
         let (iface, ty, span, checked) = REG.with(|r| {

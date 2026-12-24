@@ -17,6 +17,8 @@ struct ImplItem {
     name: String,
     value: TypeExpr,
     span: Span,
+    /// type parameters of `impl I for Box[T]`, `ty` is then `Box`
+    params: Vec<String>,
 }
 
 #[derive(Default)]
@@ -121,27 +123,54 @@ pub(crate) fn impl_item(p: &mut Parser, iface: &str, ty: &str, is_for: bool) -> 
             name,
             value,
             span: sp,
+            params: Vec::new(),
         })
     });
     true
 }
 
-pub(crate) fn lookup(ty: &str, name: &str) -> Option<TypeExpr> {
+/// `type X = ..;` in `impl I for Box[T]`: bound per instance by `lookup`.
+pub(crate) fn generic_impl_item(p: &mut Parser, iface: &str, base: &str, params: Vec<String>) -> bool {
+    if !impl_item(p, iface, base, true) {
+        return false;
+    }
     REG.with(|r| {
-        r.borrow()
-            .items
-            .iter()
-            .find(|i| i.ty == ty && i.name == name)
-            .map(|i| i.value.clone())
-    })
+        if let Some(item) = r.borrow_mut().items.last_mut() {
+            item.params = params;
+        }
+    });
+    true
+}
+
+pub(crate) fn lookup(ty: &str, name: &str) -> Option<TypeExpr> {
+    let find = |ty: &str| {
+        REG.with(|r| {
+            r.borrow().items.iter().find(|i| i.ty == ty && i.name == name).map(|i| (i.value.clone(), i.params.clone()))
+        })
+    };
+    if let Some((value, _)) = find(ty) {
+        return Some(value);
+    }
+    let inst = crate::sema_generic::instantiation(ty)?;
+    let (value, params) = find(&inst.base)?;
+    let map: HashMap<String, TypeExpr> = params.into_iter().zip(inst.args).collect();
+    Some(crate::mono::subst_for_infer(&value, &map))
 }
 
 pub(crate) fn subst_path(n: &str, sp: Span, map: &HashMap<String, TypeExpr>) -> Option<TypeExpr> {
     let (base, assoc) = split(n)?;
-    let Some(TypeExpr::Named(concrete, _)) = map.get(base) else {
+    // `T::Item`, or `Box[T]::Item` written inside `impl I for Box[T]`
+    let bound = match map.get(base) {
+        Some(t) => t.clone(),
+        None => {
+            crate::sema_generic::instantiation(base)?;
+            crate::mono::subst_for_infer(&TypeExpr::Named(base.to_string(), sp), map)
+        }
+    };
+    let TypeExpr::Named(concrete, _) = bound else {
         return None;
     };
-    let concrete = crate::types::canon_name(concrete);
+    let concrete = crate::types::canon_name(&concrete);
     match lookup(concrete, assoc) {
         Some(t) => Some(t),
         None => Some(TypeExpr::Named(format!("{}{}{}", concrete, PATH_SEP, assoc), sp)),
@@ -179,6 +208,9 @@ fn resolve_entry(ck: &mut Checker, ty: &str, assoc: &str, sp: Span) -> Type {
 
 pub(crate) fn check_impl_items(ck: &mut Checker, iface: &str, ty: &str, span: Span) {
     let declared = REG.with(|r| r.borrow().declared.get(iface).cloned().unwrap_or_default());
+    // an instance of a generic type has the items of its `impl I for Box[T]` block
+    let owner = crate::sema_generic::instantiation(ty).map_or_else(|| ty.to_string(), |i| i.base);
+    let ty = owner.as_str();
     for name in &declared {
         let present = REG.with(|r| {
             r.borrow().items.iter().any(|i| i.iface == iface && i.ty == ty && &i.name == name)

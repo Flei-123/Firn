@@ -258,7 +258,11 @@ fn expand_methods(
             None => continue,
         };
         let name = format!("{}__{}", mangled, method);
-        let decl = instantiate_fn(&tpl.decl, &name, &map, queue, next_id);
+        let decl = if crate::iface_instances::is_interface_method(&inst.base, &method) {
+            substitute_fn(&tpl.decl, &name, &map, queue, next_id)
+        } else {
+            instantiate_fn(&tpl.decl, &name, &map, queue, next_id)
+        };
         prog.funcs.push(decl);
     }
 }
@@ -322,6 +326,14 @@ fn expand_enum(
     }
     if !crate::sema_match::register_enum(def) {
         dg.error(inst.span, format!("enum '{}' is already declared", mangled));
+    }
+}
+
+/// Does the type argument `a` satisfy the bound `b`? (No message; `bound_ok` reports.)
+pub(crate) fn bound_holds(a: &TypeExpr, b: &Bound) -> bool {
+    match (b, a) {
+        (Bound::Iface(i), TypeExpr::Named(n, _)) => crate::iface::implements(i, crate::types::canon_name(n)),
+        _ => satisfies(a, b),
     }
 }
 

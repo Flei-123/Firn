@@ -179,6 +179,9 @@ pub(crate) fn hook_item(p: &mut Parser, prog: &mut Program) -> bool {
             if !matches!(p.toks.get(p.pos + 3).map(|t| &t.kind), Some(TokKind::Ident(_))) {
                 return false;
             }
+            if matches!(p.toks.get(p.pos + 4).map(|t| &t.kind), Some(TokKind::LBracket)) {
+                return crate::impl_generic::hook_item(p);
+            }
             if !matches!(p.toks.get(p.pos + 4).map(|t| &t.kind), Some(TokKind::LBrace)) {
                 return false;
             }

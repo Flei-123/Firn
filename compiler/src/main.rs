@@ -108,6 +108,7 @@ mod gc_ext;
 mod iface;
 mod iface_default;
 mod iface_generic;
+mod iface_instances;
 mod impl_generic;
 mod impls;
 mod core;

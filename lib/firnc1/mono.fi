@@ -32,6 +32,7 @@ import lexer
 import ast
 import types
 import iface
+import genimpl
 import lamsugar
 import lamtypes
 import lamvalue
@@ -51,7 +52,7 @@ export { Gen, gen_new, gen_free, gen_upfront, gen_is_fn, gen_is_struct,
     // type aliases (`type X = T`, parser.fi): the registry shared by all files
     gen_alias_add, gen_alias_find,
     // genmethod.fi
-    NONE, Template, dargs_bind, gen_template, gen_no_template, gen_solve_set, gen_tp_repeat, gen_own_method, gen_own_template, gen_own_count, gen_own_self, gen_own_instance,
+    NONE, Template, dargs_bind, gen_template, gen_no_template, gen_solve_set, gen_tp_repeat, gen_own_method, gen_has_method, gen_block_add, gen_own_template, gen_own_count, gen_own_self, gen_own_instance,
     satisfied_all, inst_find, unify_ty, mentions_tparam, ty_mentions, subst_ty, fn_template_find_q }
 
 const NONE: u32 = 4294967295
@@ -103,6 +104,7 @@ struct Gen {
     mv_base: Vec[u32], mv_meth: Vec[u32], mv_key: Vec[u32],
     mv_own: Vec[u32], // number of type parameters the method adds to those of its `impl` (r1746)
     mv_self: Vec[u32], // default method with own parameters: the type node of `Self`, else NONE
+    blocks: genimpl.Blocks, // `impl I for Box[T]`
     solve: fn(u64, u64, u32, u32) -> u32, // genmethod.fi
 
     // struct templates
@@ -161,7 +163,7 @@ fn gen_new(b: u64, it: u64) -> Gen {
         cv_name: vec_new[u32](), cv_poff: vec_new[u32](), cv_plen: vec_new[u32](),
         cv_ret: vec_new[u32](), cv_body: vec_new[u32](),
         mv_base: vec_new[u32](), mv_meth: vec_new[u32](), mv_key: vec_new[u32](),
-        mv_own: vec_new[u32](), mv_self: vec_new[u32](), solve: no_solver,
+        mv_own: vec_new[u32](), mv_self: vec_new[u32](), blocks: genimpl.bl_new(), solve: no_solver,
         sv_name: vec_new[u32](), sv_toff: vec_new[u32](), sv_tlen: vec_new[u32](),
         sv_foff: vec_new[u32](), sv_flen: vec_new[u32](),
         ev_name: vec_new[u32](), ev_toff: vec_new[u32](), ev_tlen: vec_new[u32](),
@@ -193,6 +195,7 @@ fn gen_free(g: *mut Gen) {
         vec_free[u32](&(*g).mv_key)
         vec_free[u32](&(*g).mv_own)
         vec_free[u32](&(*g).mv_self)
+        genimpl.bl_free(&(*g).blocks)
         vec_free[u32](&(*g).qcut)
         vec_free[u32](&(*g).gfn)
         vec_free[u32](&(*g).gst)
@@ -1223,8 +1226,9 @@ fn satisfied_iface(g: *mut Gen, t: u32, iname: u32) -> bool {
         let name: u32 = typealias.canon_alias(gnames(g), ast.t_a(b, t))
         // A generic instance (`Vec__str`) is not a `module__Type`: without this the
         // suffix rule of `if_impl_da` reads it as `str`.
-        if inst_find(g, name) != NONE {
-            return false
+        let ii: u32 = inst_find(g, name)
+        if ii != NONE {
+            return block_covers(g, iname, ii)
         }
         return iface.if_impl_da(f, gnames(g), iname, name)
     }
@@ -1860,6 +1864,26 @@ fn fn_defined_from(g: *mut Gen, name: u32, first: usize) -> bool {
 }
 
 fn gen_defaults_instantiate(g: *mut Gen, iface: u32, target: u32, arg: u32, first: usize) {
+    defaults_instantiate(g, iface, target, arg, first, NONE)
+}
+
+// Is `meth` declared by an `impl` of `base` (with or without type parameters of its own)?
+fn gen_has_method(g: *mut Gen, base: u32, meth: u32) -> bool {
+    unsafe {
+        for k in 0 as usize..vec_len[u32](&(*g).mv_base) {
+            if vec_at[u32](&(*g).mv_base, k) == base && vec_at[u32](&(*g).mv_meth, k) == meth { return true }
+        }
+        return false
+    }
+}
+
+// `impl I for Box[T]`: `false` = `base` already implements `iface`.
+fn gen_block_add(g: *mut Gen, iface: u32, base: u32, toff: u32, tlen: u32, pos: u64) -> bool {
+    unsafe { return genimpl.bl_add(&(*g).blocks, iface, base, toff, tlen, pos) }
+}
+
+// `owner`: the generic type whose block may declare a method instead of the default (or NONE).
+fn defaults_instantiate(g: *mut Gen, iface: u32, target: u32, arg: u32, first: usize, owner: u32) {
     unsafe {
         let it: *mut intern.Interner = gnames(g)
         var us: [u8; 2] = "__"
@@ -1873,13 +1897,18 @@ fn gen_defaults_instantiate(g: *mut Gen, iface: u32, target: u32, arg: u32, firs
                 rt.buf_push_bytes(&(*g).scratch, intern.intern_ptr(it, meth), intern.intern_length(it, meth))
                 let name: u32 = intern.intern_number(it, rt.buf_ptr(&(*g).scratch),
                     rt.buf_len(&(*g).scratch)) as u32
-                if vec_at[u32](&(*g).mv_own, k) > 0 {
+                if owner != NONE && gen_has_method(g, owner, meth) {
+                    // the block has its own
+                } else if vec_at[u32](&(*g).mv_own, k) > 0 {
                     default_generic_method(g, k, target, meth, arg)
                 } else if !fn_defined_from(g, name, first) {
                     let aoff: u32 = vec_len[u32](&(*g).iargs) as u32
                     vec_push[u32](&(*g).iargs, arg)
                     let vi: u32 = fn_template_find(g, vec_at[u32](&(*g).mv_key, k))
+                    let made: usize = vec_len[u32](&(*g).made)
                     fn_instantiate_as(g, vi, name, aoff, 1)
+                    // method tables refer to defaults too: they are never lazy
+                    if vec_len[u32](&(*g).made) > made { vec_pop[u32](&(*g).made) }
                 }
             }
             k = k + 1
@@ -2019,10 +2048,88 @@ fn methods_instantiate(g: *mut Gen, ii: u32) {
                 let aoff: u32 = vec_at[u32](&(*g).iv_aoff, ii as usize)
                 let alen: u32 = vec_at[u32](&(*g).iv_alen, ii as usize)
                 if bounds_hold(g, vi, aoff, alen) {
+                    let made: usize = vec_len[u32](&(*g).made)
                     fn_instantiate_as(g, vi, name, aoff, alen)
+                    // method tables refer to the methods of an interface: they are never lazy
+                    if vec_len[u32](&(*g).made) > made && interface_method(g, base, meth) {
+                        vec_pop[u32](&(*g).made)
+                    }
                 }
             }
             k = k + 1
+        }
+        blocks_apply(g, ii)
+    }
+}
+
+// Is `base.meth` a method of an interface that `base` implements in a block?
+fn interface_method(g: *mut Gen, base: u32, meth: u32) -> bool {
+    unsafe {
+        if (*g).ifr == 0 { return false }
+        let f: *mut iface.If = (*g).ifr as *mut iface.If
+        for k in 0 as usize..genimpl.bl_count(&(*g).blocks) {
+            if genimpl.bl_base(&(*g).blocks, k) != base { continue }
+            let ii: u32 = iface.if_index(f, genimpl.bl_iface(&(*g).blocks, k))
+            if ii != NONE && iface.if_slot(f, ii as usize, meth) != NONE { return true }
+        }
+        return false
+    }
+}
+
+// Does the block `k` apply to the instance `ii` (same generic type, bounds met)?
+fn block_applies(g: *mut Gen, k: usize, ii: u32) -> bool {
+    unsafe {
+        if genimpl.bl_base(&(*g).blocks, k) != vec_at[u32](&(*g).iv_base, ii as usize) { return false }
+        let toff: u32 = genimpl.bl_toff(&(*g).blocks, k)
+        let aoff: u32 = vec_at[u32](&(*g).iv_aoff, ii as usize)
+        if genimpl.bl_tlen(&(*g).blocks, k) != vec_at[u32](&(*g).iv_alen, ii as usize) { return false }
+        for i in 0 as u32..genimpl.bl_tlen(&(*g).blocks, k) {
+            if !satisfied_all(g, vec_at[u32](&(*g).iargs, (aoff + i) as usize), toff + i) { return false }
+        }
+        return true
+    }
+}
+
+fn block_covers(g: *mut Gen, iname: u32, ii: u32) -> bool {
+    unsafe {
+        for k in 0 as usize..genimpl.bl_count(&(*g).blocks) {
+            if genimpl.bl_iface(&(*g).blocks, k) == iname && block_applies(g, k, ii) { return true }
+        }
+        return false
+    }
+}
+
+// The instance implements what its blocks say: the contract check of iface.fi sees it like any
+// other `impl`, and it gets the default methods and associated types.
+fn blocks_apply(g: *mut Gen, ii: u32) {
+    unsafe {
+        if (*g).ifr == 0 || vec_at[u32](&(*g).iv_abstract, ii as usize) != 0 { return }
+        let f: *mut iface.If = (*g).ifr as *mut iface.If
+        let sname: u32 = vec_at[u32](&(*g).iv_name, ii as usize)
+        for k in 0 as usize..genimpl.bl_count(&(*g).blocks) {
+            if !block_applies(g, k, ii) { continue }
+            let iname: u32 = genimpl.bl_iface(&(*g).blocks, k)
+            let base: u32 = genimpl.bl_base(&(*g).blocks, k)
+            iface.if_impl_instance(f, iname, sname, base, genimpl.bl_pos(&(*g).blocks, k))
+            block_assoc(g, f, k, ii)
+            let self_ty: u32 = ast.ty_new(gtree(g), ast.T_NAME, sname, 0)
+            defaults_instantiate(g, iname, sname, self_ty, ast.fn_count(gtree(g)), base)
+        }
+    }
+}
+
+// `type Item = T` of the block becomes `type Item = i32` of the instance.
+fn block_assoc(g: *mut Gen, f: *mut iface.If, k: usize, ii: u32) {
+    unsafe {
+        let iname: u32 = genimpl.bl_iface(&(*g).blocks, k)
+        let base: u32 = genimpl.bl_base(&(*g).blocks, k)
+        let sname: u32 = vec_at[u32](&(*g).iv_name, ii as usize)
+        for i in 0 as usize..iface.if_assoc_count(f) {
+            if !iface.if_assoc_of(f, i, iname, base) { continue }
+            if !bind(g, genimpl.bl_toff(&(*g).blocks, k), genimpl.bl_tlen(&(*g).blocks, k),
+                vec_at[u32](&(*g).iv_aoff, ii as usize), vec_at[u32](&(*g).iv_alen, ii as usize)) { return }
+            let te: u32 = subst_ty(g, iface.if_assoc_type(f, i))
+            iface.if_assoc_instance(f, i, sname, te)
         }
     }
 }

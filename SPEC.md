@@ -3005,7 +3005,11 @@ impl Conv for A { fn base(*self) -> i32 { return self.v }  fn conv[V](*self, g: 
 ```
 
 The implementation has the same signature up to the names of its own parameters. Generic methods are called
-statically only (on the type itself or through a bound); through `dyn Conv` the call is an error. An instance of a generic method or function that no called code
+statically only (on the type itself or through a bound); through `dyn Conv` the call is an error.
+
+An interface can be implemented for a generic type as a whole: `impl Show for Box[T]`,
+`impl Show for Vec[T] where T: Show`. Every instance that meets the bounds implements the interface (also as `dyn Show`);
+there is one such block per interface and generic type. An instance of a generic method or function that no called code
 reaches need not type-check (`Option[Vec[i32]]` is a valid type although some method could not copy its payload).
 Moving the only owning field out of a local without a `drop` (`return o.val`) ends the local; `unwrap`, `unwrap_or` and `or` of
 an `Option` with a move-only payload end their receiver the same way.

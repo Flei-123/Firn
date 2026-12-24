@@ -44,6 +44,8 @@ export { If, if_regerr, if_new, if_free, if_error, if_count, if_has, if_names_se
     if_u_count, if_u_ok, if_u_if, if_u_pre, if_u_sidx,
     // round 50
     if_m_self, if_impl_da, if_inherit, if_method_generic, if_m_generic, if_impl_generic,
+    if_impl_instance, if_missing, if_duplicate_impl, if_assoc_block,
+    if_assoc_count, if_assoc_of, if_assoc_type, if_assoc_instance,
     if_assoc_decl, if_assoc_item, if_assoc_cur, if_assoc_path, if_assoc_patch, if_assoc_subst, if_assoc_base }
 
 const NONE: u32 = 4294967295
@@ -69,12 +71,14 @@ struct If {
     u_sidx: Vec[u32], // resolved (NONE = not found)
     u_pre: Vec[u32], // prefix the methods live under (`T__m`)
     u_ok: Vec[u32], // 1 = implementation complete
+    u_base: Vec[u32], // the generic type, for an instance of `impl I for Box[T]`, else NONE
     u_checked: Vec[u32],
     u_pchk: Vec[u32],
     par_if: Vec[u32],
     par_name: Vec[u32],
     scratch: rt.Buf,
     asc: assoc.Assoc,
+    generic_block: u32, // the type of the `impl I for Box[T]` block being read, else NONE
     gm: ifacegen.Contracts, // generic methods, ifacegen.fi
     re: regerr.RegErr,
     err: usize,
@@ -90,9 +94,10 @@ fn if_new() -> If {
         p_te: vec_new[u32](), p_ty: vec_new[u32](),
         u_if: vec_new[u32](), u_ty: vec_new[u32](), u_pos: vec_new[u64](), u_sidx: vec_new[u32](),
         u_pre: vec_new[u32](), u_ok: vec_new[u32](), u_checked: vec_new[u32](),
-        u_pchk: vec_new[u32](), par_if: vec_new[u32](), par_name: vec_new[u32](),
+        u_pchk: vec_new[u32](), u_base: vec_new[u32](), par_if: vec_new[u32](), par_name: vec_new[u32](),
         scratch: rt.buf_new(),
         asc: assoc.as_new(),
+        generic_block: NONE,
         gm: ifacegen.gc_new(),
         re: regerr.regerr_new(),
         err: 0,
@@ -125,6 +130,7 @@ fn if_free(f: *mut If) {
         vec_free[u32](&(*f).u_ok)
         vec_free[u32](&(*f).u_checked)
         vec_free[u32](&(*f).u_pchk)
+        vec_free[u32](&(*f).u_base)
         vec_free[u32](&(*f).par_if)
         vec_free[u32](&(*f).par_name)
         rt.buf_free(&(*f).scratch)
@@ -326,8 +332,9 @@ fn if_m_generic(f: *mut If, i: u32, k: u32) -> bool {
     unsafe { return ifacegen.gc_method_own(&(*f).gm, vec_at[u32](&(*f).i_moff, i as usize) + k) > 0 }
 }
 
-fn if_impl_generic(f: *mut If, ty: u32, meth: u32, own: *mut Vec[u32], poff: u32, plen: u32, ret: u32) {
-    unsafe { ifacegen.gc_impl_add(&(*f).gm, ty, meth, own, poff, plen, ret) }
+// `ty`: the type the block is written for, `self_name`: what `Self` is inside it (`Box__T`).
+fn if_impl_generic(f: *mut If, ty: u32, self_name: u32, meth: u32, own: *mut Vec[u32], poff: u32, plen: u32, ret: u32) {
+    unsafe { ifacegen.gc_impl_add(&(*f).gm, ty, self_name, meth, own, poff, plen, ret) }
 }
 
 fn if_inherit(f: *mut If, i: u32, parent: u32) -> bool {
@@ -416,6 +423,41 @@ fn if_impl_add(f: *mut If, iface: u32, ty: u32, pos: u64) {
         vec_push[u32](&(*f).u_ok, 0)
         vec_push[u32](&(*f).u_checked, 0)
         vec_push[u32](&(*f).u_pchk, 0)
+        vec_push[u32](&(*f).u_base, NONE)
+    }
+}
+
+// The implementation of one instance of `impl I for Box[T]`.
+fn if_impl_instance(f: *mut If, iface: u32, ty: u32, base: u32, pos: u64) {
+    unsafe {
+        if_impl_add(f, iface, ty, pos)
+        vec_set[u32](&(*f).u_base, vec_len[u32](&(*f).u_base) - 1, base)
+    }
+}
+
+fn if_missing(f: *mut If, pos: u64, ty: u32, iface: u32, meth: u32) {
+    fail(f, 306, pos, ty as u64, iface as u64, meth as u64, 0, 0, 0)
+}
+
+fn if_duplicate_impl(f: *mut If, pos: u64, ty: u32, iface: u32) {
+    fail(f, 305, pos, ty as u64, iface as u64, 0, 0, 0, 0)
+}
+
+fn if_assoc_count(f: *mut If) -> usize { unsafe { return assoc.as_items_count(&(*f).asc) } }
+
+// Is item `i` the one of `impl iface for ty`?
+fn if_assoc_of(f: *mut If, i: usize, iface: u32, ty: u32) -> bool {
+    unsafe { return assoc.as_item_if(&(*f).asc, i) == iface && assoc.as_item_ty(&(*f).asc, i) == ty }
+}
+
+fn if_assoc_type(f: *mut If, i: usize) -> u32 {
+    unsafe { return assoc.as_item_find(&(*f).asc, assoc.as_item_ty(&(*f).asc, i), assoc.as_item_name(&(*f).asc, i)) }
+}
+
+fn if_assoc_instance(f: *mut If, i: usize, ty: u32, te: u32) {
+    unsafe {
+        assoc.as_item_add(&(*f).asc, assoc.as_item_if(&(*f).asc, i), ty, assoc.as_item_name(&(*f).asc, i),
+            te, assoc.as_item_pos(&(*f).asc, i))
     }
 }
 
@@ -433,6 +475,11 @@ fn if_assoc_cur(f: *mut If, ty: u32) { unsafe { assoc.as_cur_set(&(*f).asc, ty) 
 
 fn if_assoc_path(f: *mut If, b: *mut ast.Tree, it: *mut intern.Interner, base: u32, name: u32) -> u32 {
     unsafe {
+        // inside `impl I for Box[T]` an item is written in terms of `T`, which each instance binds
+        if (*f).generic_block != NONE && (is_self(it, base) || base == (*f).generic_block) {
+            let te: u32 = assoc.as_item_find(&(*f).asc, (*f).generic_block, name)
+            if te != NONE { return te }
+        }
         var key: u32 = base
         if is_self(it, base) && assoc.as_cur(&(*f).asc) != NONE {
             key = assoc.as_cur(&(*f).asc)
@@ -443,6 +490,8 @@ fn if_assoc_path(f: *mut If, b: *mut ast.Tree, it: *mut intern.Interner, base: u
         return node
     }
 }
+
+fn if_assoc_block(f: *mut If, base: u32) { unsafe { (*f).generic_block = base } }
 
 fn if_assoc_patch(f: *mut If, b: *mut ast.Tree) { unsafe { assoc.as_patch(&(*f).asc, b) } }
 
@@ -907,14 +956,14 @@ fn check_impl(f: *mut If, t: *mut types.Types, b: *mut ast.Tree,
         while k < if_mlen(f, ii as usize) {
             let full: u32 = joined(f, it, pre, if_mname(f, ii as usize, k))
             if if_m_generic(f, ii, k) {
-                if !check_generic_method(f, b, it, ii, k, pre, display, upos) { complete = false }
+                if !check_generic_method(f, b, it, ii, k, if_owner(f, u, pre), display, upos) { complete = false }
                 k = k + 1
                 continue
             }
             let fi: i64 = fn_search(b, full)
             if fi < 0 {
                 complete = false
-                if ifacegen.gc_find(&(*f).gm, pre, if_mname(f, ii as usize, k)) != NONE {
+                if ifacegen.gc_find(&(*f).gm, if_owner(f, u, pre), if_mname(f, ii as usize, k)) != NONE {
                     fail(f, 314, upos, display as u64, if_mname(f, ii as usize, k) as u64, iname as u64, 0, 0, 0)
                 } else {
                     fail(f, 306, upos, display as u64, iname as u64, if_mname(f, ii as usize, k) as u64, 0, 0, 0)
@@ -986,6 +1035,15 @@ fn check_impl(f: *mut If, t: *mut types.Types, b: *mut ast.Tree,
     }
 }
 
+// The type whose block declares the methods of implementation `u`.
+fn if_owner(f: *mut If, u: usize, pre: u32) -> u32 {
+    unsafe {
+        let base: u32 = vec_at[u32](&(*f).u_base, u)
+        if base != NONE { return base }
+        return pre
+    }
+}
+
 fn check_generic_method(f: *mut If, b: *mut ast.Tree, it: *mut intern.Interner, ii: u32, k: u32,
     pre: u32, display: u32, upos: u64) -> bool {
     unsafe {
@@ -1002,10 +1060,10 @@ fn check_generic_method(f: *mut If, b: *mut ast.Tree, it: *mut intern.Interner, 
         for j in 0 as u32..if_plen(f, ii as usize, k) {
             vec_push[u32](&params, if_pte(f, ii, k, j))
         }
-        let fit: bool = ifacegen.gc_fits(&(*f).gm, b, it, m, found, &params, if_mret(f, ii, k), display)
+        let fit: bool = ifacegen.gc_fits(&(*f).gm, b, it, m, found, &params, if_mret(f, ii, k))
         vec_free[u32](&params)
         if !fit {
-            fail(f, 313, upos, display as u64, mname as u64, iname as u64, 0, 0, 0)
+            fail(f, 315, upos, display as u64, mname as u64, iname as u64, 0, 0, 0)
         }
         return fit
     }

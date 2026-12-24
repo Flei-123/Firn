@@ -19,6 +19,9 @@ pub(crate) struct Head<'a> {
 
 /// The generic method `ty.method` as some `impl` block declared it.
 pub(crate) fn template_of(ty: &str, method: &str, at: Span) -> Option<FnTemplate> {
+    // an instance of a generic type gets the method from the block of the type
+    let base = generic::instantiation(ty).map(|i| i.base);
+    let ty = base.as_deref().unwrap_or(ty);
     let full = crate::impls::fn_name(ty, method);
     let mut found: Vec<FnTemplate> = generic::generic_method_keys(method)
         .into_iter()
@@ -32,6 +35,8 @@ pub(crate) fn template_of(ty: &str, method: &str, at: Span) -> Option<FnTemplate
 
 /// Does the implementation keep what the interface promises? Reports the difference.
 pub(crate) fn check(ck: &mut Checker, iface: &str, ty: &str, method: &str, head: &Head, expected: &str, at: Span) -> bool {
+    let base = generic::instantiation(ty).map(|i| i.base);
+    let ty = base.as_deref().unwrap_or(ty);
     let problem = match template_of(ty, method, at) {
         Some(tpl) => difference(&tpl, iface, ty, head),
         None => Some(format!("'{}' does not implement the method '{}.{}'", ty, iface, method)),
