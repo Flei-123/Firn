@@ -94,6 +94,7 @@ pub enum TokKind {
     Percent,
     Amp,     // &
     Pipe,    // |
+    At,      // @
     Caret,   // ^
     Shl,     // <<
     Shr,     // >>
@@ -192,6 +193,7 @@ impl TokKind {
             TokKind::Semi => ";".into(),
             TokKind::Dot => ".".into(),
             TokKind::DotDot => "..".into(),
+            TokKind::At => "@".into(),
             TokKind::Arrow => "->".into(),
             TokKind::Assign => "=".into(),
             TokKind::Plus => "+".into(),
@@ -658,6 +660,11 @@ impl<'a> Lexer<'a> {
     }
 
     /// An operator/punctuation mark. Returns false when the character is unknown.
+    /// Does the previous token, a name, stand on this line?
+    fn follows_name(&self, line: u32) -> bool {
+        matches!(self.out.last(), Some(t) if matches!(t.kind, TokKind::Ident(_)) && t.span.line == line)
+    }
+
     fn punct(&mut self) -> bool {
         let (line, col) = (self.line, self.col);
         let c = match self.peek() {
@@ -734,6 +741,9 @@ impl<'a> Lexer<'a> {
             ('|', _) => (TokKind::Pipe, 1),
             ('^', _) => (TokKind::Caret, 1),
             ('#', _) => (TokKind::Hash, 1),
+            // `name @ pattern`; anywhere else '@' stays the error with the hint
+            // about attributes.
+            ('@', _) if self.follows_name(line) => (TokKind::At, 1),
             ('!', _) => (TokKind::Not, 1),
             ('~', _) => (TokKind::Tilde, 1),
             ('?', _) => (TokKind::Question, 1),

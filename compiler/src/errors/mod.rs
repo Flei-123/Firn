@@ -57,6 +57,11 @@ const TY_PREFIX: &str = "__eu#";
 /// Size of an error value of a set without data: the code alone.
 pub(crate) const CODE_SIZE: u64 = 4;
 
+/// Where the tag of an error set or union seen as an enum lies: the code at 0.
+fn code_tag() -> Option<crate::match_shape::TagSlot> {
+    Some(crate::match_shape::TagSlot { offset: 0, ty: crate::types::Type::U32 })
+}
+
 // ----------------------------------------------------------------- Data model
 
 #[derive(Clone, Debug)]

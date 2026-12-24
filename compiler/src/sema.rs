@@ -1762,7 +1762,7 @@ constants declared before it, and '+ - * /'"
         }
     }
 
-    fn check_cond(&mut self, e: &Expr, kw: &str) {
+    pub(crate) fn check_cond(&mut self, e: &Expr, kw: &str) {
         let t = self.expr(e, Some(&Type::Bool));
         if !t.is_error() && t != Type::Bool {
             self.dg.error_note(

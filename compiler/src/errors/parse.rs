@@ -151,6 +151,7 @@ fn enum_of(name: &str, span: Span, variants: &[Variant]) -> EnumDef {
         struct_idx: usize::MAX,
         size: 0,
         align: 1,
+        tag_slot: super::code_tag(),
     }
 }
 

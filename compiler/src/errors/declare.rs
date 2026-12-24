@@ -175,6 +175,7 @@ fn plain_view(set: &ErrSet) -> EnumDef {
         struct_idx: set.struct_idx,
         size: CODE_SIZE,
         align: CODE_SIZE,
+        tag_slot: super::code_tag(),
     }
 }
 
@@ -210,6 +211,7 @@ fn union_view(u: &UnionInfo) -> Option<EnumDef> {
         struct_idx: u.struct_idx,
         size: u.size,
         align: u.align,
+        tag_slot: super::code_tag(),
     })
 }
 

@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/pattests.fi -- the code that tests a value against a pattern and
+// binds its names, twin of `emit_tests` / `bind_pattern` in
+// compiler/src/lower_match.rs. The order of instructions and blocks is part
+// of the contract with firnc0 (tools/fir_compare.sh).
+
+import vec
+import types
+import fir
+import pattern
+import lower
+
+export { Scrutinee, test_arm, bind, tag_fty }
+
+// The value being matched: where it lies and what the switch dispatches on.
+struct Scrutinee {
+    addr: u32,
+    ty: u32,
+    key: u32,
+    kft: u32,
+}
+
+const CMP_EQ: u32 = 0
+const CMP_LE: u32 = 3
+const CMP_GE: u32 = 5
+
+// The type of the constructor tag: a variant number, or the `has` of an option.
+fn tag_fty(m: *mut pattern.Pat, ei: u32) -> u32 {
+    if pattern.pat_e_is_option(m, ei) {
+        return fir.T_BOOL
+    }
+    return fir.T_U32
+}
+
+// Goes on in a new block if `cond` holds, else to `fail`.
+fn require(l: *mut lower.Lower, cond: u32, fail: u32) {
+    let next: u32 = lower.new_block(l)
+    lower.term(l, fir.TERM_BRCOND, cond, next, fail)
+    lower.set_block(l, next)
+}
+
+fn require_cmp(l: *mut lower.Lower, op: u32, ft: u32, a: u32, value: u64, fail: u32) {
+    let k: u32 = lower.constant(l, ft, value)
+    require(l, lower.push(l, fir.O_CMP, fir.T_BOOL, a, k, op, ft as u64, 0, 0), fail)
+}
+
+fn require_range(l: *mut lower.Lower, pat: u32, ft: u32, a: u32, fail: u32) {
+    let m: *mut pattern.Pat = lower.mul(l)
+    var last: i64 = pattern.pat_mu_hi(m, pat)
+    if pattern.pat_mu_a(m, pat) == 0 {
+        last = last - 1
+    }
+    require_cmp(l, CMP_GE, ft, a, pattern.pat_mu_lo(m, pat) as u64, fail)
+    require_cmp(l, CMP_LE, ft, a, last as u64, fail)
+}
+
+fn require_text(l: *mut lower.Lower, addr: u32, pat: u32, ty: u32, fail: u32) {
+    let literal: u32 = lower.address(l, pattern.pat_mu_a(lower.mul(l), pat))
+    require(l, lower.values_equal(l, addr, literal, ty), fail)
+}
+
+fn variant_of(l: *mut lower.Lower, pat: u32) -> u32 {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let vi: u32 = pattern.pat_variant_find(m, pattern.pat_mu_ei(m, pat), pattern.pat_mu_b(m, pat))
+    if vi == 4294967295 {
+        lower.fail_lowering(l)
+    }
+    return vi
+}
+
+// The refutable payload fields of a constructor pattern.
+fn test_payload(l: *mut lower.Lower, addr: u32, pat: u32, fail: u32) {
+    let vi: u32 = variant_of(l, pat)
+    if vi == 4294967295 {
+        return
+    }
+    let m: *mut pattern.Pat = lower.mul(l)
+    let soff: u32 = pattern.pat_mu_soff(m, pat)
+    let roff: u32 = pattern.pat_v_roff(m, vi)
+    var k: u32 = 0
+    while k < pattern.pat_mu_slen(m, pat) {
+        let sub: u32 = pattern.pat_mu_child(m, soff + k)
+        if !pattern.pat_irrefutable(m, sub) {
+            let at: u32 = lower.ptradd_const(l, addr, pattern.pat_rf_off(m, roff + k))
+            test_at(l, at, sub, pattern.pat_rf_ty(m, roff + k), fail)
+        }
+        k = k + 1
+    }
+}
+
+// The refutable fields of a tuple or struct pattern.
+fn test_fields(l: *mut lower.Lower, addr: u32, pat: u32, fail: u32) {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let t: *mut types.Types = lower.tf(l)
+    let first: u32 = types.st_foff(t, pattern.pat_mu_ei(m, pat) as usize)
+    let soff: u32 = pattern.pat_mu_soff(m, pat)
+    var k: u32 = 0
+    while k < pattern.pat_mu_slen(m, pat) {
+        let sub: u32 = pattern.pat_mu_child(m, soff + k)
+        if !pattern.pat_irrefutable(m, sub) {
+            let at: u32 = lower.ptradd_const(l, addr, types.sf_offset(t, first + k))
+            test_at(l, at, sub, types.sf_ty(t, first + k), fail)
+        }
+        k = k + 1
+    }
+}
+
+// Constructor number first, then the payload.
+fn test_variant(l: *mut lower.Lower, addr: u32, pat: u32, fail: u32) {
+    let vi: u32 = variant_of(l, pat)
+    if vi == 4294967295 {
+        return
+    }
+    let m: *mut pattern.Pat = lower.mul(l)
+    let ei: u32 = pattern.pat_mu_ei(m, pat)
+    let ft: u32 = tag_fty(m, ei)
+    let tag: u32 = lower.load(l, ft, lower.ptradd_const(l, addr, pattern.pat_e_tagoff(m, ei)))
+    require_cmp(l, CMP_EQ, ft, tag, pattern.pat_v_tag(m, vi) as u64, fail)
+    test_payload(l, addr, pat, fail)
+}
+
+// Test of ONE subpattern against the value of type `ty` at `addr`. On success
+// control falls through, on failure it jumps to `fail`.
+fn test_at(l: *mut lower.Lower, addr: u32, pat: u32, ty: u32, fail: u32) {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let a: u32 = pattern.pat_mu_kind(m, pat)
+    if a == pattern.MU_AT {
+        test_at(l, addr, pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat)), ty, fail)
+    } else if a == pattern.MU_TUPLE {
+        test_fields(l, addr, pat, fail)
+    } else if a == pattern.MU_VARIANT {
+        test_variant(l, addr, pat, fail)
+    } else if a == pattern.MU_TEXT {
+        require_text(l, addr, pat, ty, fail)
+    } else if a == pattern.MU_INT {
+        let ft: u32 = lower.fty(l, ty)
+        require_cmp(l, CMP_EQ, ft, lower.load(l, ft, addr), pattern.pat_mu_lo(m, pat) as u64, fail)
+    } else if a == pattern.MU_BOOL {
+        require_cmp(l, CMP_EQ, fir.T_BOOL, lower.load(l, fir.T_BOOL, addr), pattern.pat_mu_a(m, pat) as u64, fail)
+    } else if a == pattern.MU_RANGE {
+        let ft: u32 = lower.fty(l, ty)
+        require_range(l, pat, ft, lower.load(l, ft, addr), fail)
+    }
+}
+
+// The dispatch only knows that ONE alternative may match: compare its key.
+fn test_key(l: *mut lower.Lower, sc: *mut Scrutinee, pat: u32, fail: u32) {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let a: u32 = pattern.pat_mu_kind(m, pat)
+    if a == pattern.MU_AT {
+        test_key(l, sc, pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat)), fail)
+    } else if a == pattern.MU_INT {
+        require_cmp(l, CMP_EQ, sc.kft, sc.key, pattern.pat_mu_lo(m, pat) as u64, fail)
+    } else if a == pattern.MU_BOOL {
+        require_cmp(l, CMP_EQ, sc.kft, sc.key, pattern.pat_mu_a(m, pat) as u64, fail)
+    } else if a == pattern.MU_VARIANT {
+        let vi: u32 = variant_of(l, pat)
+        if vi != 4294967295 {
+            require_cmp(l, CMP_EQ, sc.kft, sc.key, pattern.pat_v_tag(m, vi) as u64, fail)
+        }
+    }
+}
+
+// Each alternative is tested in full; the first that holds wins.
+fn test_alternatives(l: *mut lower.Lower, sc: *mut Scrutinee, pat: u32, fail: u32) {
+    var alts: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&alts)
+    pattern.pat_alternatives(lower.mul(l), pat, &alts)
+    let ok: u32 = lower.new_block(l)
+    var i: usize = 0
+    while i < vec_len[u32](&alts) {
+        let next: u32 = lower.new_block(l)
+        test_key(l, sc, vec_at[u32](&alts, i), next)
+        test_arm(l, sc, vec_at[u32](&alts, i), next)
+        lower.term(l, fir.TERM_BR, ok, 0, 0)
+        lower.set_block(l, next)
+        i = i + 1
+    }
+    lower.term(l, fir.TERM_BR, fail, 0, 0)
+    lower.set_block(l, ok)
+}
+
+// Residual checks of a whole arm: what the switch on the key has not decided.
+fn test_arm(l: *mut lower.Lower, sc: *mut Scrutinee, pat: u32, fail: u32) {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let a: u32 = pattern.pat_mu_kind(m, pat)
+    if a == pattern.MU_AT {
+        test_arm(l, sc, pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat)), fail)
+    } else if a == pattern.MU_OR {
+        test_alternatives(l, sc, pat, fail)
+    } else if a == pattern.MU_TUPLE {
+        test_fields(l, sc.addr, pat, fail)
+    } else if a == pattern.MU_TEXT {
+        require_text(l, sc.addr, pat, sc.ty, fail)
+    } else if a == pattern.MU_RANGE {
+        // the key is the value itself: no load
+        require_range(l, pat, sc.kft, sc.key, fail)
+    } else if a == pattern.MU_VARIANT {
+        // the key (the variant number) has already been checked
+        test_payload(l, sc.addr, pat, fail)
+    }
+}
+
+fn bind_fields(l: *mut lower.Lower, addr: u32, pat: u32) {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let t: *mut types.Types = lower.tf(l)
+    let first: u32 = types.st_foff(t, pattern.pat_mu_ei(m, pat) as usize)
+    let soff: u32 = pattern.pat_mu_soff(m, pat)
+    var k: u32 = 0
+    while k < pattern.pat_mu_slen(m, pat) {
+        let at: u32 = lower.ptradd_const(l, addr, types.sf_offset(t, first + k))
+        bind(l, at, pattern.pat_mu_child(m, soff + k), types.sf_ty(t, first + k))
+        k = k + 1
+    }
+}
+
+fn bind_payload(l: *mut lower.Lower, addr: u32, pat: u32) {
+    let vi: u32 = variant_of(l, pat)
+    if vi == 4294967295 {
+        return
+    }
+    let m: *mut pattern.Pat = lower.mul(l)
+    let soff: u32 = pattern.pat_mu_soff(m, pat)
+    let roff: u32 = pattern.pat_v_roff(m, vi)
+    var k: u32 = 0
+    while k < pattern.pat_mu_slen(m, pat) {
+        let at: u32 = lower.ptradd_const(l, addr, pattern.pat_rf_off(m, roff + k))
+        bind(l, at, pattern.pat_mu_child(m, soff + k), pattern.pat_rf_ty(m, roff + k))
+        k = k + 1
+    }
+}
+
+// Every binding is the ADDRESS of the value that matched.
+fn bind(l: *mut lower.Lower, addr: u32, pat: u32, ty: u32) {
+    let m: *mut pattern.Pat = lower.mul(l)
+    let a: u32 = pattern.pat_mu_kind(m, pat)
+    if a == pattern.MU_BIND {
+        lower.create(l, pattern.pat_mu_a(m, pat), addr)
+    } else if a == pattern.MU_AT {
+        lower.create(l, pattern.pat_mu_a(m, pat), addr)
+        bind(l, addr, pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat)), ty)
+    } else if a == pattern.MU_TUPLE {
+        bind_fields(l, addr, pat)
+    } else if a == pattern.MU_VARIANT {
+        bind_payload(l, addr, pat)
+    }
+}

@@ -14,6 +14,11 @@ Pipeline: `lexer` (text passes: `derive*`, `csalias`, `prelude`, `genspan`) ->
 `parser` (and `async*` for `async fn`) -> `mono` -> `sema` -> `lower` -> `fir` ->
 `opt*` -> `codegen` -> `outstage` (`as`, `ld`).
 
+Patterns and `match`: `patparse.fi` -> `pattern.fi` (the one representation) ->
+`patcheck.fi` / `matchcheck.fi` -> `matchcover.fi` (the only exhaustiveness
+check) -> `patlower.fi` with `patplan.fi` and `pattests.fi`. Twins of
+`compiler/src/match_*.rs`; gate: `tools/langprobe` area `patterns`.
+
 Gates: `tools/diff_c0c1.sh` (includes `tools/firnc1_debt.sh`, the ratchet of
 skipped tests), `tools/fixpoint.sh`, and the `tools/*_compare.sh` scripts that
 compare each stage with firnc0.

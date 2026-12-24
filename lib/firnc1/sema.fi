@@ -34,7 +34,7 @@ import ast
 import types
 import pattern
 import retflow
-import matchcover
+import matchcheck
 import err
 import gc
 import iface
@@ -68,6 +68,11 @@ import errview
 import membership
 
 export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, sema_widen32,
+    // what matchcheck.fi and patcheck.fi build on
+    enum_at,
+    mu, table, names, tree, expr, stmt, cond, block_from, value_arm, value_tail, arms_differ, range_on,
+    range_off, say, complain, is_error, is_bool, is_int, var_create, const_search, const_value,
+    fits_in, tuple_elems, str_ty, str_like, fn_search, sema_error_ty, result_set, void_ty,
     sema_is_seq, sema_hidden_idx, sema_vec_slice, sema_vec_sugar, sema_seq_elem,
     sema_types, sema_ty_count, sema_const_value,
     // ROUND FIRN-ENV (compiler/src/env.rs) -- `const` with a text.
@@ -511,6 +516,12 @@ fn alloc_union(s: *mut Sema, fty: u32) -> u32 {
         }
         return err.error_union_build(fe(s), table(s), names(s), sm, fty)
     }
+}
+
+fn result_set(s: *mut Sema, t: u32) { unsafe { (*s).mres = t } }
+fn void_ty(s: *mut Sema) -> u32 { unsafe { return (*s).t_void } }
+fn arms_differ(s: *mut Sema, tail: u32, first: u32, other: u32) {
+    unsafe { say(s, ast.expr_pos(tree(s), tail), elen(s, tail), (&MX_ARMS[0]) as u64, MX_ARMS_LEN, first as u64, other as u64, 0, 0) }
 }
 
 fn sema_error(s: *mut Sema) -> usize { unsafe { return (*s).err } }
@@ -5444,7 +5455,7 @@ fn call(s: *mut Sema, e: u32) -> u32 {
         if has_mu(s) {
             if pattern.pat_is_matchname(names(s), name) {
                 let mhint: u32 = (*s).ctor_hint
-                match_check(s, pattern.pat_match_number(names(s), name), e, mhint)
+                matchcheck.match_check(s, pattern.pat_match_number(names(s), name), e, mhint)
                 return (*s).mres
             }
             if pattern.pat_is_ctorname(names(s), name) {
@@ -6615,15 +6626,16 @@ fn inferred_array(s: *mut Sema, off: u32, cnt: u32) -> u32 {
 
 // ------------------------------------------------- enum/match (sema_match.rs)
 //
-// Port of the type check for enums and pattern matching.
-// As everywhere in this file: errors are COUNTED, not described.
+// The enum of a struct: a real one, or an error set or union seen as one
+// (errview.fi).
+fn enum_at(s: *mut Sema, sidx: u32) -> u32 {
+    if has_fe(s) {
+        return errview.errview_at(fe(s), mu(s), table(s), sidx)
+    }
+    return pattern.pat_enum_at_struct(mu(s), sidx)
+}
 
-// subject kinds of the pattern match (Subject in sema_match.rs).
-const SJ_BAD: u32 = 0
-const SJ_ENUM: u32 = 1
-const SJ_BOOL: u32 = 2
-const SJ_INT: u32 = 3
-const SJ_TUPLE: u32 = 4
+// Enum constructors; patterns and `match` live in patcheck.fi / matchcheck.fi.
 
 // Check `Enum::Variant(args..)`. Yields the enum type.
 fn ctor_check(s: *mut Sema, name: u32, e: u32) -> u32 {
@@ -6733,246 +6745,6 @@ fn fits_in(s: *mut Sema, v: i64, t: u32) -> bool {
     return (v as u64) < (1 << bits as i64) as u64
 }
 
-// Checks a pattern against the expected type and creates its bindings.
-// The first name the alternative introduces (NONE: none). A name that is a
-// `const` is not one.
-fn alt_binding(s: *mut Sema, pat: u32) -> u32 {
-    let m: *mut pattern.Pat = mu(s)
-    let a: u32 = pattern.pat_mu_kind(m, pat)
-    if a == pattern.MU_BIND {
-        let b: u32 = pattern.pat_mu_b(m, pat)
-        if b == 1 || const_search(s, pattern.pat_mu_a(m, pat)) != NONE {
-            return NONE
-        }
-        if b >= 2 && const_search(s, b - 2) != NONE {
-            return NONE
-        }
-        return pat
-    }
-    if a == pattern.MU_VARIANT || a == pattern.MU_TUPLE {
-        var k: u32 = 0
-        while k < pattern.pat_mu_slen(m, pat) {
-            let found: u32 = alt_binding(s, pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat) + k))
-            if found != NONE {
-                return found
-            }
-            k = k + 1
-        }
-    }
-    return NONE
-}
-
-fn or_check(s: *mut Sema, pat: u32, ty: u32, sj_kind: u32, sj_ei: u32, top: bool) {
-    let m: *mut pattern.Pat = mu(s)
-    let off: u32 = pattern.pat_mu_soff(m, pat)
-    var k: u32 = 0
-    while k < pattern.pat_mu_slen(m, pat) {
-        let bound: u32 = alt_binding(s, pattern.pat_mu_child(m, off + k))
-        if bound != NONE {
-            var mm: [u8; 52] = "an alternative of a '|' pattern must not bind a name"
-            unsafe { say(s, pattern.pat_mu_pos(m, bound), 1, (&mm[0]) as u64, 52, 0, 0, 0, 0) }
-            return
-        }
-        k = k + 1
-    }
-    k = 0
-    while k < pattern.pat_mu_slen(m, pat) {
-        pattern_check(s, pattern.pat_mu_child(m, off + k), ty, sj_kind, sj_ei, top)
-        k = k + 1
-    }
-}
-
-// The elements of a tuple pattern against the elements of the type
-// (match_tuple.rs `check`).
-fn tuple_arm_check(s: *mut Sema, pat: u32, ty: u32, sj_kind: u32, sj_ei: u32) {
-    let m: *mut pattern.Pat = mu(s)
-    var fields: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&fields)
-    var is_tuple: bool = false
-    if types.ty_kind(table(s), ty) == types.K_STRUCT {
-        let si: usize = types.ty_a(table(s), ty) as usize
-        is_tuple = tuple_elems(s, si, &fields)
-        if is_tuple {
-            pattern.pat_mu_ei_set(m, pat, si as u32)
-        }
-    }
-    if !is_tuple {
-        if !is_error(s, ty) {
-            var mm: [u8; 38] = "tuple pattern does not fit the type %t"
-            unsafe { say(s, pattern.pat_mu_pos(m, pat), 1, (&mm[0]) as u64, 38, (ty) as u64, 0, 0, 0) }
-        }
-        // still declare the names, or every use of them is a second error
-        var j: u32 = 0
-        while j < pattern.pat_mu_slen(m, pat) {
-            let name: u32 = pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat) + j)
-            unsafe { pattern_check(s, name, (*s).t_error, sj_kind, sj_ei, false) }
-            j = j + 1
-        }
-        return
-    }
-    let off: u32 = pattern.pat_mu_soff(m, pat)
-    let cnt: u32 = pattern.pat_mu_slen(m, pat)
-    let have: u32 = vec_len[u32](&fields) as u32
-    if cnt != have {
-        var mm2: [u8; 45] = "the tuple has %d elements, the pattern has %d"
-        unsafe { say(s, pattern.pat_mu_pos(m, pat), 1, (&mm2[0]) as u64, 45, (have) as u64, (cnt) as u64, 0, 0) }
-    }
-    var k: u32 = 0
-    while k < cnt && k < have {
-        pattern_check(s, pattern.pat_mu_child(m, off + k), vec_at[u32](&fields, k as usize), sj_kind, sj_ei, false)
-        k = k + 1
-    }
-}
-
-fn pattern_check(s: *mut Sema, pat: u32, ty: u32, sj_kind: u32, sj_ei: u32,
-    top: bool) {
-    unsafe {
-        let m: *mut pattern.Pat = mu(s)
-        let a: u32 = pattern.pat_mu_kind(m, pat)
-        if a == pattern.MU_WILD {
-            return
-        }
-        if a == pattern.MU_OR {
-            or_check(s, pat, ty, sj_kind, sj_ei, top)
-            return
-        }
-        if a == pattern.MU_TUPLE {
-            tuple_arm_check(s, pat, ty, sj_kind, sj_ei)
-            return
-        }
-        if a == pattern.MU_BIND {
-            // Round GAPS: a name that names a `const` is that constant
-            // (sema_match.rs `resolve_const_patterns`, Rust's rule).
-            var bname: u32 = pattern.pat_mu_a(m, pat)
-            var kty: u32 = const_search(s, bname)
-            if kty == NONE && pattern.pat_mu_b(m, pat) >= 2 {
-                // an own top-level name of a module file: its renamed spelling
-                bname = pattern.pat_mu_b(m, pat) - 2
-                kty = const_search(s, bname)
-            }
-            if kty != NONE {
-                let kv: u64 = const_value(s, bname)
-                if is_bool(s, kty) {
-                    var bv: u32 = 0
-                    if kv != 0 {
-                        bv = 1
-                    }
-                    pattern.pat_mu_retag(m, pat, pattern.MU_BOOL, bv, 0)
-                } else {
-                    pattern.pat_mu_retag(m, pat, pattern.MU_INT, 0, kv as i64)
-                }
-                pattern_check(s, pat, ty, sj_kind, sj_ei, top)
-                return
-            }
-            if pattern.pat_mu_b(m, pat) == 1 {
-                var mm3001: [u8; 52] = "'%n' in a pattern is not an integer or bool constant"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3001[0]) as u64, 52, (pattern.pat_mu_a(m, pat)) as u64, 0, 0, 0)
-                return
-            }
-            var_create(s, pattern.pat_mu_a(m, pat), ty)
-            return
-        }
-        if a == pattern.MU_BOOL {
-            if !is_bool(s, ty) && !is_error(s, ty) {
-                var mm3002: [u8; 47] = "pattern 'true'/'false' does not fit the type %t"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3002[0]) as u64, 47, (ty) as u64, 0, 0, 0)
-            }
-            return
-        }
-        if a == pattern.MU_INT {
-            if !is_int(s, ty) && !is_error(s, ty) {
-                var mm3003: [u8; 39] = "number pattern does not fit the type %t"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3003[0]) as u64, 39, (ty) as u64, 0, 0, 0)
-                return
-            }
-            if !is_error(s, ty) {
-                if !fits_in(s, pattern.pat_mu_lo(m, pat), ty) {
-                    var mm3004: [u8; 39] = "number %i does not fit into the type %t"
-                    say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3004[0]) as u64, 39, (pattern.pat_mu_lo(m, pat)) as u64, (ty) as u64, 0, 0)
-                }
-            }
-            return
-        }
-        if a == pattern.MU_RANGE {
-            if !is_int(s, ty) && !is_error(s, ty) {
-                var mm3005: [u8; 38] = "range pattern does not fit the type %t"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3005[0]) as u64, 38, (ty) as u64, 0, 0, 0)
-                return
-            }
-            if !is_error(s, ty) {
-                if !fits_in(s, pattern.pat_mu_lo(m, pat), ty) || !fits_in(s, pattern.pat_mu_hi(m, pat), ty) {
-                    var mm3006: [u8; 44] = "the range bounds do not fit into the type %t"
-                    say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3006[0]) as u64, 44, (ty) as u64, 0, 0, 0)
-                }
-            }
-            return
-        }
-        // MU_VARIANT
-        let ename: u32 = pattern.pat_mu_a(m, pat)
-        var ei: u32 = NONE
-        if ename != ast.NOTHING {
-            ei = pattern.pat_enum_find(m, ename)
-            if ei == NONE && types.ty_kind(table(s), ty) == types.K_STRUCT {
-                let hi: u32 = enum_at(s, types.ty_a(table(s), ty))
-                if hi != NONE && pattern.pat_e_base(m, hi) == ename {
-                    ei = hi
-                }
-            }
-            if ei == NONE {
-                var mm3007: [u8; 17] = "unknown enum '%n'"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3007[0]) as u64, 17, (ename) as u64, 0, 0, 0)
-                return
-            }
-        } else {
-            // Without an explicit enum name it comes from the expected type.
-            if types.ty_kind(table(s), ty) == types.K_STRUCT {
-                ei = enum_at(s, types.ty_a(table(s), ty))
-            }
-            if ei == NONE {
-                return
-            }
-        }
-        let want: u32 = types.new_ty(table(s), types.K_STRUCT, pattern.pat_e_sidx(m, ei), 0)
-        if !is_error(s, ty) {
-            if !types.ty_equal(table(s), ty, want) {
-                var mm3008: [u8; 49] = "pattern of the enum '%n' does not fit the type %t"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3008[0]) as u64, 49, (pattern.pat_e_name(m, ei)) as u64, (ty) as u64, 0, 0)
-                return
-            }
-        }
-        if top {
-            if sj_kind == SJ_ENUM && sj_ei != ei {
-                var mm3009: [u8; 51] = "pattern of the enum '%n' does not fit the type '%n'"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3009[0]) as u64, 51, (pattern.pat_e_name(m, ei)) as u64, (pattern.pat_e_name(m, sj_ei)) as u64, 0, 0)
-                return
-            }
-        }
-        pattern.pat_mu_ei_set(m, pat, ei)
-        let vi: u32 = pattern.pat_variant_find(m, ei, pattern.pat_mu_b(m, pat))
-        if vi == NONE {
-            var mm3010: [u8; 29] = "enum '%n' has no variant '%n'"
-            say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3010[0]) as u64, 29, (pattern.pat_e_name(m, ei)) as u64, (pattern.pat_mu_b(m, pat)) as u64, 0, 0)
-            return
-        }
-        let soff: u32 = pattern.pat_mu_soff(m, pat)
-        let slen: u32 = pattern.pat_mu_slen(m, pat)
-        let roff: u32 = pattern.pat_v_roff(m, vi)
-        let flen: u32 = pattern.pat_v_tlen(m, vi)
-        if slen != flen {
-            var mm3011: [u8; 49] = "pattern '%n::%n' expects %d subpatterns, found %d"
-            say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3011[0]) as u64, 49, (pattern.pat_e_name(m, ei)) as u64, (pattern.pat_mu_b(m, pat)) as u64, (flen) as u64, (slen) as u64)
-        }
-        var k: u32 = 0
-        while k < slen {
-            if k < flen {
-                let ft: u32 = pattern.pat_rf_ty(m, roff + k)
-                pattern_check(s, pattern.pat_mu_child(m, soff + k), ft, sj_kind, sj_ei, false)
-            }
-            k = k + 1
-        }
-    }
-}
-
 // ----------------------------------------------------- blocks that yield a value
 //
 // Twin of sema_matchexpr.rs: the last statement of a match arm / `if` branch
@@ -6994,18 +6766,18 @@ fn value_tail(s: *mut Sema, bi: u32) -> u32 {
 }
 
 // The type of the value of the block; NONE when the block leaves.
-fn value_arm(s: *mut Sema, bi: u32, want: u32) -> u32 {
+fn value_arm(s: *mut Sema, bi: u32, from: u32, want: u32) -> u32 {
     unsafe {
         let b: *mut ast.Tree = tree(s)
         let n: u32 = ast.b_len(b, bi)
         if want != NONE && types.ty_kind(table(s), want) == types.K_VOID {
-            return unit_arm(s, bi, n, want)
+            return unit_arm(s, bi, from, n, want)
         }
-        if n == 0 {
+        if n == from {
             say(s, ast.block_end(b, bi), 1, (&MX_NOVAL_BLOCK[0]) as u64, MX_NOVAL_BLOCK_LEN, 0, 0, 0, 0)
             return (*s).t_error
         }
-        var k: u32 = 0
+        var k: u32 = from
         while k + 1 < n {
             stmt(s, ast.slist_at(b, ast.b_off(b, bi) + k))
             k = k + 1
@@ -7032,10 +6804,10 @@ fn value_arm(s: *mut Sema, bi: u32, want: u32) -> u32 {
 }
 
 // An arm where `()` is wanted (a handler of `f() catch {..}`): any statements.
-fn unit_arm(s: *mut Sema, bi: u32, n: u32, want: u32) -> u32 {
+fn unit_arm(s: *mut Sema, bi: u32, from: u32, n: u32, want: u32) -> u32 {
     let b: *mut ast.Tree = tree(s)
     var kind: u32 = NONE
-    var k: u32 = 0
+    var k: u32 = from
     while k < n {
         let st: u32 = ast.slist_at(b, ast.b_off(b, bi) + k)
         kind = ast.s_kind(b, st)
@@ -7069,209 +6841,6 @@ fn value_leaves(s: *mut Sema, e: u32) -> bool {
     }
     let kind: u32 = ast.s_kind(b, ast.slist_at(b, ast.b_off(b, bi) + n - 1))
     return kind == ast.S_RET || kind == ast.S_BREAK || kind == ast.S_CONT
-}
-
-// The enum of a struct: a real one, or an error set or union seen as one
-// (errview.fi).
-fn enum_at(s: *mut Sema, sidx: u32) -> u32 {
-    if has_fe(s) {
-        return errview.errview_at(fe(s), mu(s), table(s), sidx)
-    }
-    return pattern.pat_enum_at_struct(mu(s), sidx)
-}
-
-// Check the `match` with the number `mi` (check_match in sema_match.rs).
-fn match_check(s: *mut Sema, mi: u32, me: u32, hint: u32) {
-    unsafe {
-        let m: *mut pattern.Pat = mu(s)
-        (*s).mres = (*s).t_void
-        if mi as usize >= pattern.pat_match_count(m) {
-            complain(s)
-            return
-        }
-        let subj: u32 = pattern.pat_m_subj(m, mi)
-        let sty: u32 = expr(s, subj, NONE)
-        // Classify the subject: enum, bool or integer -- anything else is an error.
-        var sj_kind: u32 = SJ_BAD
-        var sj_ei: u32 = NONE
-        if is_error(s, sty) {
-            sj_kind = SJ_BAD
-        } else if types.ty_kind(table(s), sty) == types.K_STRUCT {
-            let ei: u32 = enum_at(s, types.ty_a(table(s), sty))
-            var fields: Vec[u32] = vec_new[u32]()
-            defer vec_free[u32](&fields)
-            if ei == NONE && tuple_elems(s, types.ty_a(table(s), sty) as usize, &fields) {
-                sj_kind = SJ_TUPLE
-            } else if ei == NONE {
-                var mm3012: [u8; 60] = "'match' works on enums, tuples, integers and bool, not on %t"
-                say(s, ast.expr_pos(tree(s), subj), 1, (&mm3012[0]) as u64, 60, (sty) as u64, 0, 0, 0)
-                sj_kind = SJ_BAD
-            } else {
-                sj_kind = SJ_ENUM
-                sj_ei = ei
-            }
-        } else if is_bool(s, sty) {
-            sj_kind = SJ_BOOL
-        } else if is_int(s, sty) {
-            sj_kind = SJ_INT
-        } else {
-            var mm3013: [u8; 60] = "'match' works on enums, tuples, integers and bool, not on %t"
-            say(s, ast.expr_pos(tree(s), subj), 1, (&mm3013[0]) as u64, 60, (sty) as u64, 0, 0, 0)
-            sj_kind = SJ_BAD
-        }
-        // The expected type of the patterns.
-        var mty: u32 = sty
-        if sj_kind == SJ_ENUM {
-            mty = types.new_ty(table(s), types.K_STRUCT, pattern.pat_e_sidx(m, sj_ei), 0)
-        } else if sj_kind == SJ_BOOL {
-            mty = (*s).t_bool
-        }
-        // 1. Per arm: a scope of its own, check the pattern, check the body.
-        let aoff: u32 = pattern.pat_m_aoff(m, mi)
-        let alen: u32 = pattern.pat_m_alen(m, mi)
-        var ai: u32 = 0
-        let mkind: u32 = pattern.pat_m_kind(m, mi)
-        var arm_ty: u32 = NONE
-        var arm_failed: bool = false
-        while ai < alen {
-            range_on(s)
-            pattern_check(s, pattern.pat_a_pat(m, aoff + ai), mty, sj_kind, sj_ei, true)
-            if mkind == pattern.MK_STMT {
-                block(s, pattern.pat_a_block(m, aoff + ai), true)
-            } else {
-                var want: u32 = hint
-                if arm_ty != NONE {
-                    want = arm_ty
-                }
-                let at: u32 = value_arm(s, pattern.pat_a_block(m, aoff + ai), want)
-                if at != NONE {
-                    if is_error(s, at) {
-                        arm_failed = true
-                    } else if arm_ty == NONE {
-                        arm_ty = at
-                    } else if !types.compatible(table(s), arm_ty, at) {
-                        let tail: u32 = value_tail(s, pattern.pat_a_block(m, aoff + ai))
-                        say(s, ast.expr_pos(tree(s), tail), elen(s, tail), (&MX_ARMS[0]) as u64, MX_ARMS_LEN, arm_ty as u64, at as u64, 0, 0)
-                        arm_failed = true
-                    }
-                }
-            }
-            range_off(s)
-            ai = ai + 1
-        }
-        (*s).mres = (*s).t_void
-        if mkind != pattern.MK_STMT {
-            if arm_failed {
-                (*s).mres = (*s).t_error
-            } else if arm_ty != NONE {
-                (*s).mres = arm_ty
-            } else if hint != NONE {
-                // Every arm leaves: the expression has whatever type is wanted.
-                (*s).mres = hint
-            }
-        }
-        // 2. Reachability: nothing may follow an arm that always matches.
-        var has_catch: bool = false
-        ai = 0
-        while ai < alen {
-            if has_catch {
-                var mm3014: [u8; 23] = "this arm is unreachable"
-                say(s, pattern.pat_mu_pos(m, pattern.pat_a_pat(m, aoff + ai)), 1, (&mm3014[0]) as u64, 23, 0, 0, 0, 0)
-                break
-            }
-            if pattern.pat_irrefutable(m, pattern.pat_a_pat(m, aoff + ai)) {
-                has_catch = true
-            }
-            ai = ai + 1
-        }
-        // 3. COMPLETENESS -- a missing arm is an ERROR (SPEC 6.3).
-        if sj_kind == SJ_BAD {
-            return
-        }
-        if has_catch {
-            return
-        }
-        if sj_kind == SJ_INT {
-            var mm3015: [u8; 77] = "'match' over %t is not exhaustive: an arm for all remaining values is missing"
-            say(s, ast.expr_pos(tree(s), me), 1, (&mm3015[0]) as u64, 77, (sty) as u64, 0, 0, 0)
-            return
-        }
-        if sj_kind == SJ_TUPLE {
-            if !matchcover.tuple_covered(m, aoff, alen) {
-                var mm: [u8; 81] = "'match' over a tuple is not exhaustive: some combination of values is not covered"
-                say(s, ast.expr_pos(tree(s), me), 1, (&mm[0]) as u64, 81, 0, 0, 0, 0)
-            }
-            return
-        }
-        if sj_kind == SJ_BOOL {
-            var has_w: bool = false
-            var has_f: bool = false
-            ai = 0
-            var alts: Vec[u32] = vec_new[u32]()
-            while ai < alen {
-                pattern.pat_alternatives(m, pattern.pat_a_pat(m, aoff + ai), &alts)
-                ai = ai + 1
-            }
-            var k: usize = 0
-            while k < vec_len[u32](&alts) {
-                let pat: u32 = vec_at[u32](&alts, k)
-                if pattern.pat_mu_kind(m, pat) == pattern.MU_BOOL {
-                    if pattern.pat_mu_a(m, pat) == 1 {
-                        has_w = true
-                    } else {
-                        has_f = true
-                    }
-                }
-                k = k + 1
-            }
-            vec_free[u32](&alts)
-            if !has_w && !has_f {
-                var mm3016: [u8; 60] = "'match' is not exhaustive: the arm true and false is missing"
-                say(s, ast.expr_pos(tree(s), me), 1, (&mm3016[0]) as u64, 60, 0, 0, 0, 0)
-            } else if !has_w {
-                var mm3017: [u8; 50] = "'match' is not exhaustive: the arm true is missing"
-                say(s, ast.expr_pos(tree(s), me), 1, (&mm3017[0]) as u64, 50, 0, 0, 0, 0)
-            } else if !has_f {
-                var mm3018: [u8; 51] = "'match' is not exhaustive: the arm false is missing"
-                say(s, ast.expr_pos(tree(s), me), 1, (&mm3018[0]) as u64, 51, 0, 0, 0, 0)
-            }
-            return
-        }
-        // SJ_ENUM: every variant needs an arm whose subpatterns are all
-        // irrefutable.
-        let voff: u32 = pattern.pat_e_voff(m, sj_ei)
-        let vlen: u32 = pattern.pat_e_vlen(m, sj_ei)
-        var v: u32 = 0
-        var missing: u32 = 0
-        rt.buf_clear(&(*s).scratch2)
-        while v < vlen {
-            let vname: u32 = pattern.pat_v_name(m, voff + v)
-            let covered: bool = matchcover.variant_covered(m, aoff, alen, voff + v)
-            if !covered {
-                if missing > 0 {
-                    var sep: [u8; 2] = ", "
-                    rt.buf_push_bytes(&(*s).scratch2, (&sep[0]) as u64, 2)
-                }
-                var cc: [u8; 2] = "::"
-                let en: u32 = pattern.pat_e_name(m, sj_ei)
-                rt.buf_push_bytes(&(*s).scratch2, intern.intern_ptr(names(s), en), intern.intern_length(names(s), en))
-                rt.buf_push_bytes(&(*s).scratch2, (&cc[0]) as u64, 2)
-                rt.buf_push_bytes(&(*s).scratch2, intern.intern_ptr(names(s), vname), intern.intern_length(names(s), vname))
-                missing = missing + 1
-            }
-            v = v + 1
-        }
-        if missing > 0 {
-            let lst: u32 = intern.intern_number(names(s), rt.buf_ptr(&(*s).scratch2), rt.buf_len(&(*s).scratch2)) as u32
-            if missing == 1 {
-                var mm3019: [u8; 56] = "'match' is not exhaustive: the variant %n is not covered"
-                say(s, ast.expr_pos(tree(s), me), 1, (&mm3019[0]) as u64, 56, (lst) as u64, 0, 0, 0)
-            } else {
-                var mm3020: [u8; 58] = "'match' is not exhaustive: the variants %n are not covered"
-                say(s, ast.expr_pos(tree(s), me), 1, (&mm3020[0]) as u64, 58, (lst) as u64, 0, 0, 0)
-            }
-        }
-    }
 }
 
 // -------------------------------------------------------------- statements
@@ -7906,11 +7475,16 @@ fn stmt(s: *mut Sema, i: u32) {
 }
 
 fn block(s: *mut Sema, bi: u32, range_already_open: bool) {
+    block_from(s, bi, 0, range_already_open)
+}
+
+// The statements of `bi` from number `from` on (behind the guard of an arm).
+fn block_from(s: *mut Sema, bi: u32, from: u32, range_already_open: bool) {
     let b: *mut ast.Tree = tree(s)
     if !range_already_open {
         range_on(s)
     }
-    var k: u32 = 0
+    var k: u32 = from
     while k < ast.b_len(b, bi) {
         stmt(s, ast.slist_at(b, ast.b_off(b, bi) + k))
         k = k + 1
