@@ -1890,8 +1890,8 @@ NOT supported: `{x!r}`, `#` on floats (kept point), fill outside the BMP, `f` of
 
 **r666 (`for` with `enumerate` / `zip`).** `for (i, x) in enumerate(v) { }` binds
 `i: usize` and a copy `x` of the element; `for (x, y) in zip(a, b) { }` walks to the
-SHORTER length. `v`/`a`/`b` can be a Vec, array or str and must be a place without
-calls (`foreach.rs`, firnc1 `forcount.fi`). Proof: `tests/3921_for_enumerate_zip.fi`,
+SHORTER length. `v`/`a`/`b` can be a Vec, array or str; a call is bound once around
+the loop (firnc1 `forcount.fi`). Proof: `tests/3921_for_enumerate_zip.fi`, `tests/7506`,
 `tests/3980`, `tests/3981`, `tests/neg/for_*.fi`.
 **f-string `{x!r}` (r708):** `{s!r}` shows a str like Python's `repr` (single quotes, double
 quotes if the text holds `'` but no `"`, `\\ \n \r \t \xNN` escapes); numbers and bool are
