@@ -61,6 +61,7 @@ import optsugar
 import typealias
 import fmtstr
 import capture
+import threadclos
 import closescape
 import staticinit
 import membership
@@ -379,13 +380,40 @@ fn capture_lent(s: *mut Sema, e: u32, name: u32, receiver: bool) {
     }
 }
 
+// HOOK threads (thread_closure.rs::note_call): the last argument of a thread sink is noted
+// before it is typed, so its body is checked as a thread closure.
+fn note_thread_call(s: *mut Sema, fname: u32, e: u32) {
+    let b: *mut ast.Tree = tree(s)
+    let mode: u8 = threadclos.thread_sink_mode(names(s), fname)
+    if mode == capture.T_NONE || ast.e_c(b, e) == 0 || fn_search(s, threadclos.thread_record_alloc_name(names(s))) == NONE {
+        return
+    }
+    let arg: u32 = ast.child_at(b, ast.e_b(b, e) + ast.e_c(b, e) - 1)
+    let k: u32 = ast.e_kind(b, arg)
+    if k == ast.E_LAMBDA {
+        if (ast.e_number(b, arg) & 1) == 1 {
+            var mg: [u8; 47] = "a 'gc' closure cannot be sent to another thread"
+            say(s, ast.expr_pos(b, arg), 1, (&mg[0]) as u64, 47, 0, 0, 0, 0)
+        }
+        unsafe { capture.caps_thread_note(&(*s).caps, ast.e_a(b, arg), mode) }
+        return
+    }
+    if k == ast.E_ID && var_search(s, ast.e_a(b, arg)) == NONE && fn_search(s, ast.e_a(b, arg)) != NONE {
+        return
+    }
+    var ms: [u8; 73] = "a thread takes the closure written at the call, or the name of a function"
+    say(s, ast.expr_pos(b, arg), elen(s, arg), (&ms[0]) as u64, 73, 0, 0, 0, 0)
+}
+
 // The closure literal (`fnval.rs::check_lambda`).
 fn lambda_check(s: *mut Sema, e: u32) -> u32 {
     unsafe {
         let b: *mut ast.Tree = tree(s)
         let cname: u32 = ast.e_a(b, e)
         let heap: bool = (ast.e_number(b, e) & 1) == 1
-        let stays: bool = !heap && closure_stays(s, cname)
+        let thread: u8 = capture.caps_thread_mode(&(*s).caps, cname)
+        var stays: bool = !heap && closure_stays(s, cname)
+        if thread != capture.T_NONE { stays = thread == capture.T_SCOPED }
         let fty: u32 = lambda_body(s, e, stays)
         let ci: u32 = capture.caps_close(&(*s).caps, cname)
         if capture.caps_count(&(*s).caps, ci) == 0 {
@@ -395,7 +423,8 @@ fn lambda_check(s: *mut Sema, e: u32) -> u32 {
             say(s, ast.expr_pos(b, e), 1, (&mm2002[0]) as u64, 52, 0, 0, 0, 0)
             return (*s).t_error
         }
-        if !capture_modes(s, e, ci, stays) || !capture_record(s, e, ci, stays) { return (*s).t_error }
+        let on_thread: bool = thread != capture.T_NONE
+        if !capture_modes(s, e, ci, stays, on_thread) || !capture_record(s, e, ci, stays, on_thread) { return (*s).t_error }
         if !heap { return fty }
         return alloc_union(s, fty)
     }
@@ -435,7 +464,7 @@ fn lambda_body(s: *mut Sema, e: u32, stays: bool) -> u32 {
 }
 
 // Decides how each value gets into the record. false = an error was reported.
-fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
+fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool, on_thread: bool) -> bool {
     unsafe {
         let caps: *mut capture.Caps = &(*s).caps
         for k in 0 as u32..capture.caps_count(caps, ci) {
@@ -451,7 +480,12 @@ fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
                 mode = capture.M_MOVE
             }
             capture.caps_mode_set(caps, ci, k, mode)
-            if mode == capture.M_MOVE && sema_needs_drop(s, t) {
+            if on_thread && mode == capture.M_CHANGE {
+                var ms: [u8; 72] = "'%n' is shared between threads and cannot be changed by a thread closure"
+                say(s, ast.expr_pos(tree(s), e), 1, (&ms[0]) as u64, 72, capture.caps_name(caps, ci, k) as u64, 0, 0, 0)
+                return false
+            }
+            if mode == capture.M_MOVE && !on_thread && sema_needs_drop(s, t) {
                 // its record is a GC object, and nothing would call the `drop` of the value
                 var md: [u8; 64] = "a closure that can leave its function cannot own '%n' of type %t"
                 say(s, ast.expr_pos(tree(s), e), 1, (&md[0]) as u64, 64, capture.caps_name(caps, ci, k) as u64, t as u64, 0, 0)
@@ -463,11 +497,15 @@ fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
 }
 
 // Lays the record out, for a closure that may leave as a class of the collector.
-fn capture_record(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
+fn capture_record(s: *mut Sema, e: u32, ci: u32, stays: bool, on_thread: bool) -> bool {
     unsafe {
         let caps: *mut capture.Caps = &(*s).caps
         var fields: Vec[u32] = vec_new[u32]()
         defer vec_free[u32](&fields)
+        if on_thread {
+            capture.caps_layout(caps, table(s), ci, capture.S_THREAD, &fields)
+            return true
+        }
         if stays {
             capture.caps_layout(caps, table(s), ci, capture.S_FRAME, &fields)
             return true
@@ -4739,6 +4777,7 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
             return (*s).t_error
         }
         unsafe_call_check(s, f, e)
+        note_thread_call(s, ast.fn_name(b, f as usize), e)
         let plen: u32 = ast.fn_plen(b, f as usize)
         // r717: defaults / named arguments that wait for the receiver type
         if needs_late(b, e, plen) {
@@ -5878,6 +5917,7 @@ fn call(s: *mut Sema, e: u32) -> u32 {
             return (*s).t_error
         }
         unsafe_call_check(s, f, e)
+        note_thread_call(s, name, e)
         let plen: u32 = ast.fn_plen(b, f as usize)
         if cnt != plen {
             var mm1033: [u8; 46] = "function '%n' expects %d argument(s), found %d"

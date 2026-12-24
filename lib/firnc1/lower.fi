@@ -42,6 +42,7 @@ import types
 import sema
 import membership
 import capture
+import threadclos
 import fir
 import pattern
 import err
@@ -76,7 +77,8 @@ struct Lower {
     l_cont: Vec[u32]
     l_depth: Vec[u32] // stack depth of the deferred statements per loop
     d_stmt: Vec[u32] // deferred statements, in order of declaration
-    d_err: Vec[u32] // 1 = `errdefer`
+    d_err: Vec[u32] // 1 = `errdefer`, 3 = release the thread record `d_stmt`
+    tr_size: u64 // its size
     d_limit: Vec[u32] // bounds per block level
     // ROUND OWN-3 (moves.fi): the destruction of a local that owns a value
     // with a `drop` is an entry of the same stack: `d_err` = 2, and `d_stmt`
@@ -115,7 +117,7 @@ fn low_new(b: u64, it: u64, sm: u64) -> Lower {
         dr_slot: vec_new[u32](), dr_ty: vec_new[u32](), ms: vec_new[u32](),
         sret: NONE, mu: 0, feh: 0, gcr: 0, ifr: 0, err: 0, unsuitable: false,
         pin_node: NONE, pin_addr: 0,
-        checked: true, msg: rt.buf_new(),
+        checked: true, msg: rt.buf_new(), tr_size: 0,
     }
 }
 
@@ -606,6 +608,8 @@ fn defer_level_off(l: *mut Lower) {
                 stmt(l, vec_at[u32](&(*l).d_stmt, i))
             } else if vec_at[u32](&(*l).d_err, i) == 2 {
                 run_drop(l, vec_at[u32](&(*l).d_stmt, i))
+            } else if vec_at[u32](&(*l).d_err, i) == 3 {
+                thread_record_release(l, vec_at[u32](&(*l).d_stmt, i), (*l).tr_size)
             }
         }
         while vec_len[u32](&(*l).d_stmt) > g as usize {
@@ -633,6 +637,8 @@ fn defer_to_mf(l: *mut Lower, depth: u32, with_error: bool) {
                 // `lower_defers_to(depth, with_error)` in stage 0.
                 if vec_at[u32](&(*l).d_err, i) == 2 {
                     run_drop(l, vec_at[u32](&(*l).d_stmt, i))
+                } else if vec_at[u32](&(*l).d_err, i) == 3 {
+                    thread_record_release(l, vec_at[u32](&(*l).d_stmt, i), (*l).tr_size)
                 } else if vec_at[u32](&(*l).d_err, i) == 0 || with_error {
                     stmt(l, vec_at[u32](&(*l).d_stmt, i))
                 }
@@ -2504,6 +2510,12 @@ fn closure_value(l: *mut Lower, e: u32) -> u32 {
         closure_fill(l, e, ci, rec)
         return rec
     }
+    if capture.caps_store(caps, ci) == capture.S_THREAD {
+        let rec: u32 = thread_record(l, capture.caps_size(caps, ci))
+        closure_fill(l, e, ci, rec)
+        thread_record_publish(l, rec, capture.caps_size(caps, ci))
+        return rec
+    }
     let p: u32 = closure_alloc(l, ci)
     let null: u32 = constant(l, fir.T_PTR, 0)
     let ok: u32 = push(l, fir.O_CMP, fir.T_BOOL, p, null, 1, fir.T_PTR as u64, 0, 0)
@@ -2519,6 +2531,70 @@ fn closure_value(l: *mut Lower, e: u32) -> u32 {
     unsafe { (*l).cur = fill_bb }
     closure_fill(l, e, ci, p)
     return p
+}
+
+// HOOK threads (thread_closure.rs): calls into the run time, by name; NONE = argument left out.
+fn call_named(l: *mut Lower, name: u32, ret: u32, a: u32, c: u32, d: u32) -> u32 {
+    var tmp: Vec[u32] = vec_new[u32]()
+    vec_push[u32](&tmp, a)
+    if c != NONE { vec_push[u32](&tmp, c) }
+    if d != NONE { vec_push[u32](&tmp, d) }
+    let aoff: u32 = args_store(l, &tmp)
+    let n: u32 = vec_len[u32](&tmp) as u32
+    vec_free[u32](&tmp)
+    if ret == fir.T_VOID {
+        push_void(l, fir.O_CALL, ret, name, 0, 0, 0, aoff, n)
+        return NONE
+    }
+    return push(l, fir.O_CALL, ret, name, 0, 0, 0, aoff, n)
+}
+
+// A fresh record outside the collected heap; `record_alloc` never returns 0.
+fn thread_record(l: *mut Lower, size: u64) -> u32 {
+    let n: u32 = constant(l, fir.T_U64, size)
+    return call_named(l, threadclos.thread_record_alloc_name(names(l)), fir.T_PTR, n, NONE, NONE)
+}
+
+// The name of the collector's function `text`, NONE in a build without the collector.
+fn gc_fn_name(l: *mut Lower, text: u64, n: usize) -> u32 {
+    let i: i64 = intern.intern_find(names(l), text, n)
+    if i < 0 || fn_number(l, i as u32) == NONE { return NONE }
+    return i as u32
+}
+
+// The filled record is raw memory: the collector learns what it may point to.
+fn thread_record_publish(l: *mut Lower, rec: u32, size: u64) {
+    var rn: [u8; 11] = "gc_root_add"
+    let add: u32 = gc_fn_name(l, (&rn[0]) as u64, 11)
+    if add == NONE { return }
+    let n: u32 = constant(l, fir.T_U64, size)
+    let raster: u32 = constant(l, fir.T_U64, 0)
+    call_named(l, add, fir.T_VOID, rec, n, raster)
+}
+
+fn thread_record_release(l: *mut Lower, rec: u32, size: u64) {
+    var rd: [u8; 11] = "gc_root_del"
+    let del: u32 = gc_fn_name(l, (&rd[0]) as u64, 11)
+    if del != NONE { call_named(l, del, fir.T_VOID, rec, NONE, NONE) }
+    let n: u32 = constant(l, fir.T_U64, size)
+    call_named(l, threadclos.thread_record_free_name(names(l)), fir.T_VOID, rec, n, NONE)
+}
+
+// What the body of a thread closure owes at its exits (cleanup entry 3 and drops). The
+// entries run backwards, so the moved values die before their record.
+fn thread_duties(l: *mut Lower, env: u32, ci: u32) {
+    let caps: *mut capture.Caps = sema.sema_caps(sm(l))
+    unsafe {
+        (*l).tr_size = capture.caps_size(caps, ci)
+        vec_push[u32](&(*l).d_stmt, env)
+        vec_push[u32](&(*l).d_err, 3)
+    }
+    for k in 0 as u32..capture.caps_count(caps, ci) {
+        let t: u32 = capture.caps_ty(caps, ci, k)
+        if capture.caps_mode(caps, ci, k) == capture.M_MOVE && sema.sema_needs_drop(sm(l), t) {
+            drop_push(l, ptradd_const(l, env, capture.caps_off(caps, ci, k)), t)
+        }
+    }
 }
 
 fn closure_alloc(l: *mut Lower, ci: u32) -> u32 {
@@ -5486,6 +5562,7 @@ fn low_one(l: *mut Lower, i: usize) {
         // last parameter (fnval.rs, round 58).
         let ci2: u32 = capture.caps_index(sema.sema_caps(sm(l)), ast.fn_name(b, i))
         // firnc0 (`captures_of_fn`) loads the record only for a closure WITH captures.
+        var thread_env: u32 = NONE
         if ci2 != NONE && capture.caps_count(sema.sema_caps(sm(l)), ci2) > 0 {
             var ew2: [u8; 6] = "__env#"
             let enr: u32 = intern.intern_number(names(l), (&ew2[0]) as u64, 6) as u32
@@ -5496,10 +5573,12 @@ fn low_one(l: *mut Lower, i: usize) {
             }
             let env: u32 = load(l, fir.T_PTR, eslot)
             closure_names(l, env, ci2)
+            if capture.caps_store(sema.sema_caps(sm(l)), ci2) == capture.S_THREAD { thread_env = env }
         }
-        let has_pdr: bool = vec_len[u32](&pdr_slot) > 0
+        let has_pdr: bool = vec_len[u32](&pdr_slot) > 0 || thread_env != NONE
         if has_pdr {
             defer_level_on(l)
+            if thread_env != NONE { thread_duties(l, thread_env, ci2) }
             var pk: usize = 0
             while pk < vec_len[u32](&pdr_slot) {
                 drop_push(l, vec_at[u32](&pdr_slot, pk), vec_at[u32](&pdr_ty, pk))
