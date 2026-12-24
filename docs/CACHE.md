@@ -75,6 +75,27 @@ PGO profile or `FIRN_PASS_TIMINGS`.
 The integrated assembler parses large texts on several threads (`asm_x86/par.rs`, `FIRN_ASM_THREADS`, same pieces as
 serial). With it, an executable's text entry `<key>.fc` holds only the link state; the object next to it is all a hit needs.
 
+### Measured (24.12.2026, release-safe, seconds)
+
+Base compiler of wave 25 against this cache, same session on a shared 64 core host (load 23 to 63, so read the values
+as rough). "1 line" is the median of three builds after a one-line change.
+
+| Program | cold before/after | unchanged before/after | 1 line before/after |
+|---|---|---|---|
+| `bin/firnc1.fi` | 11.2 / 8.8 | 0.08 / 0.08 | 11.2 / 6.1 |
+| `examples/fui/notes.fi` | 10.4 / 9.7 | 10.7 / 6.8 | 10.0 / 5.9 |
+| OrientOS `kernel/kmain.fi` | 152 / 98 | 92 / 53 | 111 / 60 |
+
+The goal of 1.5 s for one changed line is not reached. What is left with nearly every function hit (`--timings`):
+
+- `firnc1.fi`, 6.5 s: front end (lex, parse, mono, sema, lower) 2.1 s, assembler and linker 1.8 s, module level
+  optimizer phases and lookups 1.8 s, code generator 0.7 s. Below 1.5 s needs an incremental front end and machine code
+  stored per function.
+- `kmain.fi`, 37 s: the external `as` alone 20 s. The integrated assembler cannot take over yet: it does not know
+  `stac`.
+- Builds that read files or variables at build time (`__include_str` in `lib/fui`) or print `unsafe` warnings (the
+  kernel) get no whole build entry ("skip"), so their unchanged build costs as much as a one-line change.
+
 ### Switches and proof
 
 `--no-cache`, `FIRN_NO_CACHE`, `FIRN_CACHE_DIR`, `FIRN_CACHE_MAX_MB` stay valid. `FIRN_FNCACHE=0` switches both layers off,
