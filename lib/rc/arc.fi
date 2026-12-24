@@ -40,14 +40,11 @@
 // E3  INTERPLAY WITH THE TRACING GC (the point of this round):
 //       * The arc heap is an mmap area of its own. The collector knows it
 //         NOT -- it only finds blocks in its own chunks.
-//       * It follows that a `Gc[T]` in the VALUE of an `Arc` is invisible
-//         to the collector and its target is collected although it is
-//         still in use. That is no special case, that is the rule for ANY
-//         memory outside the GC heap.
-//       * That is why round 47 introduced `gc_root_register(p, bytes)`:
-//         whoever puts a `Gc[T]` into an `Arc` registers its value range as
-//         an external root (`arc_value_address` + `arc_size_of`) and
-//         unregisters it again when releasing. Proof in tests/834 -- WITH and WITHOUT.
+//       * A `Gc[T]` in the VALUE of an `Arc` would be invisible to it, so
+//         `arc_new` registers the value as an external root (`gc_track`) and
+//         the last strong `arc_free` (or `arc_heap_free`) removes it again.
+//         Nothing is registered for a value without GC pointers. `Rc` does
+//         the same (r502). Proof in tests/833.
 //       * NO DOUBLE RELEASE, and for a structural reason at that:
 //         the counter decides exclusively about the ARC BLOCK (which goes
 //         into the free list of the arc heap), the collector exclusively
@@ -192,9 +189,25 @@ fn arc_heap_init(h: *mut ArcHeap, bytes: usize) -> bool {
     }
 }
 
+// Values that are still alive (leaked cycles, forgotten references) must leave
+// the collector's root table before their memory is unmapped. `str` only makes
+// the compiler emit the call: it counts as a type that holds GC pointers.
+fn arc_heap_untrack_live(h: *mut ArcHeap) {
+    unsafe {
+        var addr: usize = (*h).base
+        while addr < (*h).base + (*h).next {
+            if arc_ld64(addr + 0 as usize) != 0 as u64 {
+                gc_untrack[str]((addr + ARC_HEADER) as u64)
+            }
+            addr = addr + arc_class_bytes(arc_ld64(addr + 16 as usize) as usize)
+        }
+    }
+}
+
 fn arc_heap_free(h: *mut ArcHeap) {
     unsafe {
         if (*h).base != 0 as usize {
+            arc_heap_untrack_live(h)
             syscall(ARC_SYS_MUNMAP, (*h).base as i64, (*h).capacity as i64)
         }
         (*h).base = 0 as usize
@@ -266,6 +279,8 @@ fn arc_new[T: Any](h: *mut ArcHeap, value: T, out: *mut AtomicRef[T]) -> AllocEr
     arc_st64(addr + 0 as usize, 1 as u64)
     arc_st64(addr + 8 as usize, 0 as u64)
     *((addr + ARC_HEADER) as *mut T) = value
+    // A root while a strong reference lives; nothing for a T without GC pointers.
+    gc_track[T]((addr + ARC_HEADER) as u64, size_of[T]() as u64)
     (*out).block = addr
     return true
 }
@@ -312,6 +327,7 @@ fn arc_free[T: Any](h: *mut ArcHeap, r: *mut AtomicRef[T]) {
     if old != 1 as u64 {
         return
     }
+    gc_untrack[T]((addr + ARC_HEADER) as u64)
     if arc_ld64(addr + 8 as usize) == 0 as u64 {
         arc_block_back(h, addr)
     }

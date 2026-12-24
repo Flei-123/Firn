@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MPL-2.0
+// expect_exit: 0
+
+// r502 -- THE INTERPLAY OF `Rc[T]` AND THE TRACING GC.
+//
+// The rc heap is an mmap area of its own; the collector only knows its
+// own chunks. Since r502 `rc_new` registers a value that holds GC pointers as
+// a root, so the programmer does not have to:
+//
+//   A  the target of a `Gc[T]` held only by an `Rc` survives collections.
+//   B  a second strong reference keeps the root; the LAST drop removes it
+//      and the target dies.
+//   C  a value without GC pointers registers nothing.
+//   D  `rc_heap_free` removes the roots of values that are still alive.
+//   E  NO DOUBLE RELEASE: the counter decides about the RC BLOCK,
+//      the collector about the GC OBJECTS. Both books balance.
+//
+// IMPORTANT FOR THE VALIDITY OF THE TEST: no `Gc[T]` and no copy of a
+// `Holder` may lie in the LIVE frame of `run` while collecting --
+// the stack scan is conservative (SPEC 3.5.3) and would otherwise keep the
+// object alive itself. That is why all check helpers only yield `bool`/`u64`
+// and are recursive with padding (the same technique as dom_observer_lives()
+// in lib/dom/dom.fi and as tests/820).
+
+gc class Leaf {
+    next: Gc[Leaf],
+    value: u64,
+}
+
+// The value in the rc carries a GC pointer -- exactly the case at issue.
+struct Holder {
+    node: Gc[Leaf],
+    number: u64,
+}
+
+fn padding() -> u64 {
+    var fill: [u64; 128] = [0; 128]
+    let fp: u64 = (&fill) as u64
+    var iq: u64 = 0
+    while iq < 128 {
+        *((fp + iq * 8) as *mut u64) = iq
+        iq = iq + 1
+    }
+    return *((fp + 8) as *mut u64)
+}
+
+fn store(h: *mut RcHeap, out: *mut RefCount[Holder], wo: *mut GcWeak[Leaf],
+    depth: u64) -> AllocError!bool {
+    if padding() != 1 {
+        return false
+    }
+    if depth > 0 {
+        return try store(h, out, wo, depth - 1)
+    }
+    let k: Gc[Leaf] = try gc Leaf { next: gc_null[Leaf](), value: 4711 }
+    *wo = weak(k)
+    return try rc_new[Holder](h, Holder { node: k, number: 1 as u64 }, out)
+}
+
+// Is the target still alive? Yields BOOL, never a Gc pointer.
+fn lives(w: GcWeak[Leaf], depth: u64) -> bool {
+    if padding() != 1 {
+        return false
+    }
+    if depth > 0 {
+        return lives(w, depth - 1)
+    }
+    return strong(w) != gc_null[Leaf]()
+}
+
+// Value of the target, 0 when dead. Yields U64, never a Gc pointer.
+fn value_of(w: GcWeak[Leaf], depth: u64) -> u64 {
+    if padding() != 1 {
+        return 0
+    }
+    if depth > 0 {
+        return value_of(w, depth - 1)
+    }
+    if strong(w) == gc_null[Leaf]() {
+        return 0
+    }
+    return strong(w).value
+}
+
+// The actual read through the rc, without a copy of the structure in the
+// frame of the caller: the address of the field is computed and the node is
+// only passed on as a number.
+fn value_in_rc(a: RefCount[Holder], depth: u64) -> u64 {
+    if padding() != 1 {
+        return 0
+    }
+    if depth > 0 {
+        return value_in_rc(a, depth - 1)
+    }
+    let h: Holder = rc_read[Holder](a)
+    if h.node == gc_null[Leaf]() {
+        return 0
+    }
+    return h.node.value
+}
+
+fn main() -> i32 {
+    if !gc_init() {
+        return 89
+    }
+    var h: RcHeap = RcHeap {
+        base: 0 as usize, capacity: 0 as usize, next: 0 as usize,
+        free: [0 as usize; 8], live: 0 as usize, used: 0 as usize,
+        allocations: 0 as usize, releases: 0 as usize
+    }
+    if !rc_heap_init(&h, 65536 as usize) {
+        return 90
+    }
+    let rc: i32 = run(&h) catch 91
+    return rc
+}
+
+fn run(h: *mut RcHeap) -> AllocError!i32 {
+    // --- A: the rc alone keeps the target alive -----------------------------
+    var a: RefCount[Holder] = rc_empty[Holder]()
+    var wa: GcWeak[Leaf] = weak_null[Leaf]()
+    if !(try store(h, &a, &wa, 2)) {
+        return 2
+    }
+    if gc_roots() != 1 {
+        return 3
+    }
+    // Round 49: clear the dead frames of `store` BEFORE the collection
+    // (gc.fi::gc_stack_clean), otherwise they keep the node alive by accident.
+    gc_stack_clean()
+    gc_collect()
+    gc_collect()
+    if !(try garbage_gen(2000, 2)) {
+        return 4
+    }
+    gc_collect()
+    if !lives(wa, 2) || value_of(wa, 2) != 4711 || value_in_rc(a, 2) != 4711 {
+        return 5
+    }
+
+    // --- B: the root lives as long as a strong reference does ----------------
+    var second: RefCount[Holder] = rc_clone[Holder](a)
+    rc_free[Holder](h, &a)
+    gc_stack_clean()
+    gc_collect()
+    if gc_roots() != 1 || value_in_rc(second, 2) != 4711 {
+        return 6
+    }
+    rc_free[Holder](h, &second)
+    if gc_roots() != 0 {
+        return 7
+    }
+    gc_stack_clean()
+    gc_collect()
+    gc_collect()
+    if lives(wa, 2) {
+        return 8
+    }
+
+    // --- C: nothing to register without GC pointers --------------------------
+    var plain: RefCount[u64] = rc_empty[u64]()
+    if !(try rc_new[u64](h, 5 as u64, &plain)) {
+        return 9
+    }
+    if gc_roots() != 0 {
+        return 10
+    }
+    rc_free[u64](h, &plain)
+
+    // --- E: the books of both sides balance ----------------------------------
+    if rc_heap_live(h) != 0 as usize || rc_heap_used_bytes(h) != 0 as usize {
+        return 11
+    }
+    if rc_heap_allocations(h) != rc_heap_releases(h) || gc_collections() == 0 {
+        return 12
+    }
+
+    // --- D: a value that is still alive when the heap goes -------------------
+    var kept: RefCount[Holder] = rc_empty[Holder]()
+    var wk: GcWeak[Leaf] = weak_null[Leaf]()
+    if !(try store(h, &kept, &wk, 2)) {
+        return 13
+    }
+    rc_heap_free(h)
+    if gc_roots() != 0 {
+        return 14
+    }
+    // the root table must not name the unmapped rc heap any more
+    gc_collect()
+    return 0
+}
+
+fn garbage_gen(n: u64, depth: u64) -> AllocError!bool {
+    if padding() != 1 {
+        return false
+    }
+    if depth > 0 {
+        return try garbage_gen(n, depth - 1)
+    }
+    var i: u64 = 0
+    while i < n {
+        let garbage: Gc[Leaf] = try gc Leaf { next: gc_null[Leaf](), value: i }
+        if garbage == gc_null[Leaf]() {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}

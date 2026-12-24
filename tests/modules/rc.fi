@@ -170,9 +170,25 @@ fn rc_heap_init(h: *mut RcHeap, bytes: usize) -> bool {
     }
 }
 
+// Values that are still alive (leaked cycles, forgotten references) must leave
+// the collector's root table before their memory is unmapped. `str` only makes
+// the compiler emit the call: it counts as a type that holds GC pointers.
+fn rc_heap_untrack_live(h: *mut RcHeap) {
+    unsafe {
+        var addr: usize = (*h).base
+        while addr < (*h).base + (*h).next {
+            if rc_ld64(addr + 0 as usize) != 0 as u64 {
+                gc_untrack[str]((addr + RC_HEADER) as u64)
+            }
+            addr = addr + rc_class_bytes(rc_ld64(addr + 16 as usize) as usize)
+        }
+    }
+}
+
 fn rc_heap_free(h: *mut RcHeap) {
     unsafe {
         if (*h).base != 0 as usize {
+            rc_heap_untrack_live(h)
             syscall(RC_SYS_MUNMAP, (*h).base as i64, (*h).capacity as i64)
         }
         (*h).base = 0 as usize
@@ -246,6 +262,8 @@ fn rc_new[T: Any](h: *mut RcHeap, value: T, out: *mut RefCount[T]) -> AllocError
     rc_st64(addr + 0 as usize, 1 as u64)
     rc_st64(addr + 8 as usize, 0 as u64)
     *((addr + RC_HEADER) as *mut T) = value
+    // A root while a strong reference lives; nothing for a T without GC pointers.
+    gc_track[T]((addr + RC_HEADER) as u64, size_of[T]() as u64)
     (*out).block = addr
     return true
 }
@@ -287,7 +305,11 @@ fn rc_free[T: Any](h: *mut RcHeap, r: *mut RefCount[T]) {
         return
     }
     rc_st64(addr + 0 as usize, s - 1 as u64)
-    if s - 1 as u64 == 0 as u64 && rc_ld64(addr + 8 as usize) == 0 as u64 {
+    if s - 1 as u64 != 0 as u64 {
+        return
+    }
+    gc_untrack[T]((addr + RC_HEADER) as u64)
+    if rc_ld64(addr + 8 as usize) == 0 as u64 {
         rc_block_back(h, addr)
     }
 }
