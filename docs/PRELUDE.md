@@ -8,13 +8,15 @@ per file right after `derive` and before the lexer.
 
 | You write | The compiler adds |
 |---|---|
-| `x.to_str()` | module `std.tostr` is loaded (methods on numbers and `bool`) |
+| `x.to_str()` | module `std.tostr` is loaded (methods on numbers, `bool` and `char`) |
 | `parse.to_i32(s) catch 0` | `import std.parse` |
 | `int.parse(s)`, `i64.parse(s)`, `f64.try_parse(s, &x)` (any of `int long uint ulong float double i32 i64 u32 u64 f32 f64 bool` before `.parse(`, `.parse_checked(`, `.try_parse(`) | `import std.parse` |
 | `format.format2(..)` | `import std.format` |
-| `chars.count(s)` | `import std.chars` |
+| `chars.collect(s)`, `c.is_alpha()`, `char.from_u32(n)` | `import std.chars` |
+| `for x in s` over anything but a range | `std.textiter` is loaded (the decoder a loop over text calls) |
+| `{v:?}` | `std.derive` is loaded |
 | `format("{0} and {1}", x, y)` | `import std.format`, `import std.io as __std_io`, each argument after the template goes through a file-local generic `__fmt_show[T]` (f-string formatting, so numbers, `bool`, `str` work directly) and the call becomes `format.format2(..)`; up to 8 arguments |
-| `println(s)` / `print(s)` | `import std.io as __std_io` and a file-local `fn println(s: str)` / `fn print(s: str)` |
+| `println(x)` / `print(x)` / `eprintln(x)` | `import std.io as __std_io` and a file-local `fn println(s: str)` / `fn print(s: str)` / `fn eprintln(s: str)`; an argument that is no text literal is turned into text like an f-string hole |
 | `readln()` | `import std.io as __std_io` and a file-local `fn readln() -> str` (`__std_io.read_line()`: one line without the line break, empty at end of input) |
 
 ## Option
@@ -84,7 +86,7 @@ module (rename its method) -- the loader does not look for that.
   compiles to the same assembly as before.
 * Your own name wins. A module name is added only if every occurrence of the name in the
   file is `name.member` (no `let parse`, no field `format:`, no `fn chars`), and the file does
-  not import it. `println`/`print` are added only if every occurrence is a call and the file
+  not import it. `println`/`print`/`eprintln` are added only if every occurrence is a call and the file
   declares no function of that name. `to_str` is loaded only if no file of the program
   declares a `to_str` method (`fn to_str(*self ..)`) and none imports `std.tostr`.
 * `--no-prelude` switches the pass off.
@@ -174,7 +176,7 @@ The same rules as for the other aliases: a file that declares or otherwise uses 
 
 | C# | Firn |
 |---|---|
-| `Console.WriteLine(s)`, `Console.Write(s)`, `Console.ReadLine()` | `println`, `print`, `readln` (text only: use `f"{x}"`) |
+| `Console.WriteLine(s)`, `Console.Write(s)`, `Console.ReadLine()` | `println`, `print`, `readln` |
 | `Math.Sqrt Pow Floor Ceiling Round Sin Cos Tan Atan Atan2 Exp Log` | `math.sqrt powf floor ceil round sin cos tan atan atan2 exp ln` (`f64`) |
 | `Math.Abs(x)`, `Math.Min(a, b)`, `Math.Max(a, b)`, `Math.Clamp(x, lo, hi)` | `(x).abs()`, `(a).min(b)`, `(a).max(b)`, `(x).clamp(lo, hi)`: every number type |
 | `Convert.ToString(x)` | `(x).to_str()` (numbers and `bool`) |
