@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: MPL-2.0
+// What a call does with the values around it: it ends views, keeps arguments
+// in places the caller can see and returns a view into some of them. Twin of
+// compiler/src/borrowcheck/calls.rs.
+
+import rt
+import vec
+import ast
+import sema
+import borrow_state
+import borrow_types
+import borrow_views
+import borrow_effects
+import borrow_report
+import borrow_messages
+import borrow_summary
+import borrow_cx
+
+export { call_result, call, ends_of }
+
+const NOTHING: u32 = 4294967295
+// records of the places a call ends: path, cause
+const END: usize = 2
+// records of the places lent out as `inout`: root, position, mark width
+const LENT: usize = 3
+
+fn arg(x: *mut borrow_cx.Cx, e: u32, k: u32) -> u32 {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    return ast.child_at(b, ast.e_b(b, e) + k)
+}
+
+fn argc(x: *mut borrow_cx.Cx, e: u32) -> u32 { return ast.e_c(borrow_cx.cx_tree(x), e) }
+
+// The function with a body in this program that the call reaches, or NOTHING.
+fn target(x: *mut borrow_cx.Cx, e: u32) -> u32 {
+    let fi: u32 = sema.sema_call_target(borrow_cx.cx_sem(x), e)
+    if fi == NOTHING || ast.fn_extern(borrow_cx.cx_tree(x), fi as usize) != 0 {
+        return NOTHING
+    }
+    return fi
+}
+
+// The objects an argument gives the callee access to.
+fn reached_by(x: *mut borrow_cx.Cx, a: u32, st: *mut Vec[u64], paths: *mut Vec[u32]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let k: u32 = ast.e_kind(b, a)
+        if k == ast.E_AS {
+            reached_by(x, ast.e_a(b, a), st, paths)
+            return
+        }
+        let borrowed: bool = k == ast.E_UN && (ast.e_a(b, a) == borrow_state.U_ADDR || ast.e_a(b, a) == borrow_state.U_INOUT)
+        var place: u32 = NOTHING
+        if borrowed {
+            place = borrow_state.place_path(&(*x).c, ast.e_b(b, a))
+        } else if !borrow_types.is_pointer_expr(x, a) {
+            place = borrow_state.place_path(&(*x).c, a)
+        }
+        if place != NOTHING {
+            vec_push[u32](paths, borrow_views.owner_of(x, place, st))
+        } else if borrowed || borrow_types.is_pointer_expr(x, a) {
+            borrow_views.pointees(x, a, st, paths)
+        }
+    }
+}
+
+fn extend_paths(x: *mut borrow_cx.Cx, paths: *mut Vec[u32], owner: u32, cut: usize) {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](paths) {
+            vec_set[u32](paths, i, borrow_views.suffixed(x, vec_at[u32](paths, i), owner, cut))
+            i = i + 1
+        }
+    }
+}
+
+// Turns an origin of a summary (`#1.buf`) into those of this caller.
+fn instantiate(x: *mut borrow_cx.Cx, o: *mut borrow_state.Origin, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        var cut: usize = 0
+        let n: i64 = borrow_state.parameter_of(&(*x).c, (*o).owner, &cut)
+        if n < 0 {
+            borrow_state.state_add_origin(out, o)
+            return
+        }
+        if n as u32 >= argc(x, e) {
+            return
+        }
+        let a: u32 = arg(x, e, n as u32)
+        if (*o).target == borrow_state.T_VALUE {
+            borrow_views.origins(x, a, st, out)
+            return
+        }
+        var reached: Vec[u32] = vec_new[u32]()
+        reached_by(x, a, st, &reached)
+        if vec_len[u32](&reached) == 0 {
+            borrow_views.origins(x, a, st, out)
+        } else {
+            extend_paths(x, &reached, (*o).owner, cut)
+            through_argument(x, (*o).target, &reached, ast.expr_pos(borrow_cx.cx_tree(x), e), st, out)
+        }
+        vec_free[u32](&reached)
+    }
+}
+
+fn through_argument(x: *mut borrow_cx.Cx, target: u32, reached: *mut Vec[u32], take: u64, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        if target == borrow_state.T_CONTENT {
+            borrow_views.contents(x, reached, take, st, out)
+            return
+        }
+        var i: usize = 0
+        while i < vec_len[u32](reached) {
+            let p: u32 = vec_at[u32](reached, i)
+            if target == borrow_state.T_PLACE {
+                borrow_views.add_origin(out, p, borrow_state.T_PLACE, take)
+            } else {
+                borrow_views.buffer_of(x, p, take, st, out)
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Everything the arguments look into: for a callee whose body is unknown.
+fn all_arguments(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        let name: u32 = ast.e_a(borrow_cx.cx_tree(x), e)
+        if borrow_state.state_has_root(&(*x).c, st, name) {
+            borrow_views.read(x, name, false, st, out)
+        }
+        var k: u32 = 0
+        while k < argc(x, e) {
+            borrow_views.origins(x, arg(x, e, k), st, out)
+            k = k + 1
+        }
+    }
+}
+
+fn is_view_fn(x: *mut borrow_cx.Cx, name: u32) -> bool {
+    unsafe {
+        let c: *mut borrow_state.Ctx = &(*x).c
+        return borrow_types.name_is(c, name, "rt__buf_str") || borrow_types.name_is(c, name, "rt__buf_data")
+            || borrow_types.name_is(c, name, "rt__buf_ptr") || borrow_types.name_starts(c, name, "vec_ptr__")
+            || borrow_types.name_starts(c, name, "vec_elem_ptr__")
+    }
+}
+
+// The primitives that hand out a view of their first argument.
+fn primitive_view(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) -> bool {
+    unsafe {
+        if argc(x, e) == 0 {
+            return false
+        }
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let name: u32 = ast.e_a(b, e)
+        let first: u32 = arg(x, e, 0)
+        let slices_vec: bool = argc(x, e) == 3
+            && sema.sema_vec_slice(borrow_cx.cx_sem(x), name, borrow_types.expr_ty(x, first))
+        if slices_vec || is_view_fn(x, name) {
+            let p: u32 = borrow_state.arg_path(&(*x).c, first)
+            if p != NOTHING {
+                borrow_views.buffer_of(x, p, ast.expr_pos(b, e), st, out)
+            } else {
+                borrow_views.origins(x, first, st, out)
+            }
+            return true
+        }
+        if borrow_types.name_is(&(*x).c, name, "method slice") && borrow_types.is_str(x, first) {
+            borrow_views.origins(x, first, st, out)
+            return true
+        }
+        return false
+    }
+}
+
+// The value a `match` expression evaluated to, recorded when it was walked.
+fn match_value(x: *mut borrow_cx.Cx, e: u32, out: *mut Vec[u64]) -> bool {
+    unsafe {
+        let f: *mut borrow_cx.Frame = (*x).frame
+        var i: usize = vec_len[u64](&(*f).values)
+        while i > 0 {
+            i = i - 3
+            if vec_at[u64](&(*f).values, i) == e as u64 {
+                let first: usize = vec_at[u64](&(*f).values, i + 1) as usize
+                var k: usize = 0
+                while k < vec_at[u64](&(*f).values, i + 2) as usize {
+                    borrow_state.state_record(out, &(*f).value_recs, first + k)
+                    k = k + 1
+                }
+                return true
+            }
+        }
+        return false
+    }
+}
+
+fn call_result(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    if match_value(x, e, out) || primitive_view(x, e, st, out) {
+        return
+    }
+    if !borrow_types.holds_address(x, e) {
+        return
+    }
+    let fi: u32 = target(x, e)
+    if fi != NOTHING {
+        summary_result(x, fi, e, st, out)
+    } else if borrow_types.holds_view(x, e) {
+        all_arguments(x, e, st, out)
+    }
+}
+
+fn summary_result(x: *mut borrow_cx.Cx, fi: u32, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        borrow_summary.summary(x, fi)
+        let take: u64 = ast.expr_pos(borrow_cx.cx_tree(x), e)
+        let first: usize = vec_at[u32](&(*x).res_at, fi as usize) as usize
+        var i: usize = 0
+        while i < vec_at[u32](&(*x).res_count, fi as usize) as usize {
+            var o: borrow_state.Origin = borrow_state.state_origin(&(*x).results, first + i)
+            var found: Vec[u64] = vec_new[u64]()
+            instantiate(x, &o, e, st, &found)
+            var k: usize = 0
+            while k < borrow_state.state_count(&found) {
+                var f: borrow_state.Origin = borrow_state.state_origin(&found, k)
+                f.take = take
+                borrow_state.state_add_origin(out, &f)
+                k = k + 1
+            }
+            vec_free[u64](&found)
+            i = i + 1
+        }
+    }
+}
+
+// Arguments the callee keeps in something the caller can still see.
+fn keep(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64]) {
+    unsafe {
+        let fi: u32 = target(x, e)
+        if fi == NOTHING {
+            return
+        }
+        borrow_summary.summary(x, fi)
+        let first: usize = vec_at[u32](&(*x).sto_at, fi as usize) as usize
+        var i: usize = 0
+        while i < vec_at[u32](&(*x).sto_count, fi as usize) as usize {
+            let dst: u32 = borrow_state.state_field(&(*x).stored, first + i, borrow_state.R_NAME) as u32
+            var src: borrow_state.Origin = borrow_state.state_origin(&(*x).stored, first + i)
+            keep_one(x, e, dst, &src, st)
+            i = i + 1
+        }
+    }
+}
+
+fn keep_one(x: *mut borrow_cx.Cx, e: u32, dst: u32, src: *mut borrow_state.Origin, st: *mut Vec[u64]) {
+    unsafe {
+        var cut: usize = 0
+        let n: i64 = borrow_state.parameter_of(&(*x).c, dst, &cut)
+        if n < 0 || n as u32 >= argc(x, e) {
+            return
+        }
+        var found: Vec[u64] = vec_new[u64]()
+        instantiate(x, src, e, st, &found)
+        var reached: Vec[u32] = vec_new[u32]()
+        reached_by(x, arg(x, e, n as u32), st, &reached)
+        extend_paths(x, &reached, dst, cut)
+        var i: usize = 0
+        while i < vec_len[u32](&reached) {
+            let name: u32 = borrow_cx.name_of_owner(x, vec_at[u32](&reached, i))
+            replace_entries(x, name, &found, ast.expr_pos(borrow_cx.cx_tree(x), e), st)
+            i = i + 1
+        }
+        vec_free[u32](&reached)
+        vec_free[u64](&found)
+    }
+}
+
+fn replace_entries(x: *mut borrow_cx.Cx, name: u32, found: *mut Vec[u64], take: u64, st: *mut Vec[u64]) {
+    unsafe {
+        var k: usize = 0
+        while k < borrow_state.state_count(found) {
+            var o: borrow_state.Origin = borrow_state.state_origin(found, k)
+            o.take = take
+            var i: usize = 0
+            while i < borrow_state.state_count(st) {
+                if borrow_state.state_field(st, i, borrow_state.R_NAME) == name as u64
+                && borrow_state.state_field(st, i, borrow_state.R_OWNER) == o.owner as u64
+                && borrow_state.state_field(st, i, borrow_state.R_TARGET) == o.target as u64 {
+                    borrow_state.state_remove(st, i)
+                } else {
+                    i = i + 1
+                }
+            }
+            borrow_state.state_add(&(*x).c, st, name, &o)
+            k = k + 1
+        }
+    }
+}
+
+// The `inout` arguments of a call: B2 inside the call, B1 for everything after it.
+fn lend(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64]) {
+    unsafe {
+        var lent: Vec[u64] = vec_new[u64]()
+        lent_places(x, e, &lent)
+        if vec_len[u64](&lent) > 0 {
+            pointers_beside(x, e, st, &lent)
+            var i: usize = 0
+            while i < vec_len[u64](&lent) && !(*(*x).frame).deferred {
+                let root: u32 = borrow_views.owner_of(x, vec_at[u64](&lent, i) as u32, st)
+                borrow_state.state_end_root(&(*x).c, st, borrow_state.path_root(&(*x).c, root),
+                    vec_at[u64](&lent, i + 1), vec_at[u64](&lent, i + 2) as u32)
+                i = i + LENT
+            }
+        }
+        vec_free[u64](&lent)
+    }
+}
+
+fn lent_places(x: *mut borrow_cx.Cx, e: u32, lent: *mut Vec[u64]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        var k: u32 = 0
+        while k < argc(x, e) {
+            let a: u32 = arg(x, e, k)
+            if ast.e_kind(b, a) == ast.E_UN && ast.e_a(b, a) == borrow_state.U_INOUT {
+                var deref: bool = false
+                let root: u32 = borrow_state.place_root(b, ast.e_b(b, a), &deref)
+                if root != NOTHING {
+                    vec_push[u64](lent, root as u64)
+                    vec_push[u64](lent, ast.expr_pos(b, a))
+                    vec_push[u64](lent, borrow_cx.mark_len(x, a) as u64)
+                }
+            }
+            k = k + 1
+        }
+    }
+}
+
+fn pointers_beside(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], lent: *mut Vec[u64]) {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    var k: u32 = 0
+    while k < argc(x, e) {
+        let a: u32 = arg(x, e, k)
+        if ast.e_kind(b, a) == ast.E_ID {
+            pointer_beside(x, a, st, lent)
+        }
+        k = k + 1
+    }
+}
+
+fn pointer_beside(x: *mut borrow_cx.Cx, a: u32, st: *mut Vec[u64], lent: *mut Vec[u64]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let name: u32 = ast.e_a(b, a)
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            if borrow_state.state_field(st, i, borrow_state.R_NAME) == name as u64 {
+                let o: borrow_state.Origin = borrow_state.state_origin(st, i)
+                let root: u32 = borrow_state.path_root(&(*x).c, o.owner)
+                var j: usize = 0
+                while j < vec_len[u64](lent) && vec_at[u64](lent, j) != root as u64 {
+                    j = j + LENT
+                }
+                if j < vec_len[u64](lent) {
+                    borrow_report.finding(&(*x).found, borrow_messages.K_PTR_AND_INOUT, ast.expr_pos(b, a),
+                        borrow_cx.mark_len(x, a), borrow_cx.display(x, name), root, o.take, vec_at[u64](lent, j + 1),
+                        borrow_state.C_INOUT, borrow_messages.N_POINTER)
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+// How many references a path is followed through; chains can be cyclic.
+const MAX_HOPS: u32 = 4
+
+// `let p = &b; rt.buf_free(p)` frees the buffer of `b`, and so does
+// `h.p.v.push(x)` when `h.p` looks at another value.
+fn behind_pointer(x: *mut borrow_cx.Cx, path: u32, cause: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    var paths: Vec[u32] = vec_new[u32]()
+    follow(x, path, st, &paths, MAX_HOPS)
+    var i: usize = 0
+    while i < vec_len[u32](&paths) {
+        vec_push[u64](out, vec_at[u32](&paths, i) as u64)
+        vec_push[u64](out, cause as u64)
+        i = i + 1
+    }
+    vec_free[u32](&paths)
+}
+
+// The longest part of the path that is a reference decides where it leads.
+fn follow(x: *mut borrow_cx.Cx, path: u32, st: *mut Vec[u64], out: *mut Vec[u32], hops: u32) {
+    unsafe {
+        var prefix: u32 = path
+        while hops > 0 && prefix != borrow_state.NOTHING {
+            if through_reference(x, path, prefix, st, out, hops) {
+                return
+            }
+            prefix = borrow_state.path_parent(&(*x).c, prefix)
+        }
+        vec_push[u32](out, borrow_views.owner_of(x, path, st))
+    }
+}
+
+// Follows `path` into every value the reference at `prefix` looks at.
+fn through_reference(x: *mut borrow_cx.Cx, path: u32, prefix: u32, st: *mut Vec[u64], out: *mut Vec[u32], hops: u32) -> bool {
+    unsafe {
+        let skip: usize = borrow_types.name_length(x, prefix)
+        var found: bool = false
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            let owner: u32 = borrow_state.state_field(st, i, borrow_state.R_OWNER) as u32
+            if borrow_state.state_field(st, i, borrow_state.R_NAME) == prefix as u64 && owner != prefix
+            && borrow_state.state_field(st, i, borrow_state.R_TARGET) == borrow_state.T_PLACE as u64 {
+                follow(x, borrow_views.suffixed(x, owner, path, skip), st, out, hops - 1)
+                found = true
+            }
+            i = i + 1
+        }
+        return found
+    }
+}
+
+// Appends (path, cause) of what the call frees, grows or moves away.
+fn ends_of(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        var hits: Vec[u64] = vec_new[u64]()
+        borrow_effects.effects_of_call(&(*x).c, &(*x).effects, e, &hits)
+        var i: usize = 0
+        while i < vec_len[u64](&hits) {
+            behind_pointer(x, vec_at[u64](&hits, i + 1) as u32, vec_at[u64](&hits, i + 2) as u32, st, out)
+            i = i + 3
+        }
+        vec_free[u64](&hits)
+    }
+}
+
+fn end_buffers(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64]) {
+    unsafe {
+        var ends: Vec[u64] = vec_new[u64]()
+        ends_of(x, e, st, &ends)
+        let pos: u64 = ast.expr_pos(borrow_cx.cx_tree(x), e)
+        var i: usize = 0
+        while i < vec_len[u64](&ends) {
+            borrow_state.state_end(&(*x).c, st, vec_at[u64](&ends, i) as u32, pos, borrow_cx.mark_len(x, e),
+                vec_at[u64](&ends, i + 1) as u32, false)
+            i = i + END
+        }
+        vec_free[u64](&ends)
+    }
+}
+
+fn call(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64]) {
+    unsafe {
+        if vec_len[u64](st) > 0 {
+            lend(x, e, st)
+        }
+        if (*(*x).frame).deferred {
+            return
+        }
+        if borrow_state.state_tracks_buffers(st) {
+            end_buffers(x, e, st)
+        }
+        keep(x, e, st)
+    }
+}

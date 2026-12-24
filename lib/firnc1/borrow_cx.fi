@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MPL-2.0
+// The state shared by the modules of the borrow check: the findings, the
+// function summaries and the frame of the function being walked. Twin of the
+// `Flow` and `Frame` structs in compiler/src/borrowcheck/{flow,summary}.rs.
+
+import rt
+import vec
+import intern
+import ast
+import types
+import sema
+import borrow_state
+import borrow_report
+import borrow_effects
+
+export { Cx, Frame, cx_tree, cx_names, cx_sem, cx_types, frame_new, frame_free, mark_len, name_of_owner, display,
+    owner_name }
+
+// The state of the walk that belongs to one function.
+struct Frame {
+    // parameter names, and which of them are pointers: what is stored behind them stays
+    params: Vec[u32],
+    pointer: Vec[u32],
+    // what holds where `break` and where `continue` leave the loop body
+    breaks: Vec[u64],
+    continues: Vec[u64],
+    // inside `defer`: what the statement frees is alive for everything that follows here
+    deferred: bool,
+    // (path, cause, position) of what the `defer`s of the open blocks will free
+    pending: Vec[u64],
+    // locals, and whether leaving their scope runs a `drop`
+    locals: Vec[u32],
+    drops: Vec[u32],
+    // what a `match` or value block evaluates to: (expression, first record, records)
+    values: Vec[u64],
+    value_recs: Vec[u64],
+    // B3: reference parameters and the addresses handed on to another one
+    refs: Vec[u32],
+    lent: Vec[u32],
+    fn_name: u32,
+    // the summary being built
+    result: Vec[u64],
+    stores: Vec[u64],
+}
+
+struct Cx {
+    c: borrow_state.Ctx,
+    found: borrow_report.Findings,
+    effects: borrow_effects.Effects,
+    frame: *mut Frame,
+    // per function: looked at, and where its summary records are in `results` and `stored`
+    seen: Vec[u32],
+    res_at: Vec[u32],
+    res_count: Vec[u32],
+    sto_at: Vec[u32],
+    sto_count: Vec[u32],
+    results: Vec[u64],
+    stored: Vec[u64],
+}
+
+fn cx_tree(x: *mut Cx) -> *mut ast.Tree { unsafe { return borrow_state.ctx_tree(&(*x).c) } }
+fn cx_names(x: *mut Cx) -> u64 { unsafe { return (*x).c.it } }
+fn cx_sem(x: *mut Cx) -> *mut sema.Sema { unsafe { return (*x).c.sm as *mut sema.Sema } }
+fn cx_types(x: *mut Cx) -> *mut types.Types { return sema.sema_types(cx_sem(x)) }
+
+fn frame_new(name: u32) -> Frame {
+    return Frame {
+        params: vec_new[u32](), pointer: vec_new[u32](), breaks: vec_new[u64](), continues: vec_new[u64](),
+        deferred: false, pending: vec_new[u64](), locals: vec_new[u32](), drops: vec_new[u32](),
+        values: vec_new[u64](), value_recs: vec_new[u64](), refs: vec_new[u32](), lent: vec_new[u32](),
+        fn_name: name, result: vec_new[u64](), stores: vec_new[u64](),
+    }
+}
+
+fn frame_free(f: *mut Frame) {
+    unsafe {
+        vec_free[u32](&(*f).params)
+        vec_free[u32](&(*f).pointer)
+        vec_free[u64](&(*f).breaks)
+        vec_free[u64](&(*f).continues)
+        vec_free[u64](&(*f).pending)
+        vec_free[u32](&(*f).locals)
+        vec_free[u32](&(*f).drops)
+        vec_free[u64](&(*f).values)
+        vec_free[u64](&(*f).value_recs)
+        vec_free[u32](&(*f).refs)
+        vec_free[u32](&(*f).lent)
+        vec_free[u64](&(*f).result)
+        vec_free[u64](&(*f).stores)
+    }
+}
+
+// The width of the mark under an expression.
+fn mark_len(x: *mut Cx, e: u32) -> u32 {
+    let n: u32 = ast.expr_len(cx_tree(x), e)
+    if n == 0 {
+        return 1
+    }
+    return n
+}
+
+// `#0.items` back to the name the parameter has in this function.
+fn name_of_owner(x: *mut Cx, owner: u32) -> u32 {
+    unsafe {
+        var cut: usize = 0
+        let k: i64 = borrow_state.parameter_of(&(*x).c, owner, &cut)
+        if k < 0 || k as usize >= vec_len[u32](&(*(*x).frame).params) {
+            return owner
+        }
+        let name: u32 = vec_at[u32](&(*(*x).frame).params, k as usize)
+        let below: u32 = borrow_state.path_suffix(&(*x).c, owner, cut)
+        if below == borrow_state.NOTHING {
+            return name
+        }
+        return borrow_state.path_join(&(*x).c, name, below, false)
+    }
+}
+
+// `names.[].s` as the program spells it.
+fn display(x: *mut Cx, name: u32) -> u32 {
+    unsafe {
+        let it: *mut intern.Interner = cx_names(x) as *mut intern.Interner
+        let p: u64 = intern.intern_ptr(it, name)
+        let n: usize = intern.intern_length(it, name)
+        var out: rt.Buf = rt.buf_new()
+        var i: usize = 0
+        while i < n {
+            if i + 3 <= n && rt.mem_eq(p + i as u64, ".[]".p as u64, 3) {
+                i = i + 3
+            } else {
+                rt.buf_push(&out, *((p + i as u64) as *mut u8))
+                i = i + 1
+            }
+        }
+        let nr: u32 = borrow_state.path_name(&(*x).c, rt.buf_ptr(&out), rt.buf_len(&out))
+        rt.buf_free(&out)
+        return nr
+    }
+}
+
+fn owner_name(x: *mut Cx, owner: u32) -> u32 { return display(x, name_of_owner(x, owner)) }

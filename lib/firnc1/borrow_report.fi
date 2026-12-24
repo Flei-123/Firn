@@ -8,90 +8,75 @@ import intern
 import ast
 import diag
 import borrow_state
+import borrow_messages
 
-export { Findings, K_STALE, K_PTR_AND_INOUT, K_REF_TARGET, findings_new, findings_free, finding, findings_any, findings_report, put_text }
+export { Findings, findings_new, findings_free, finding, findings_any, findings_report, put_text }
 
 const NOTHING: u32 = 4294967295
 
-const K_STALE: u32 = 1
-const K_PTR_AND_INOUT: u32 = 2
-const K_REF_TARGET: u32 = 3
+// one finding: position, mark width, kind, name of the view, name of the
+// owner, where it was taken, where the owner ended, cause, noun
+const FIND: usize = 9
+const F_POS: usize = 0
+const F_LEN: usize = 1
+const F_KIND: usize = 2
+const F_PTR: usize = 3
+const F_OWNER: usize = 4
+const F_TAKE: usize = 5
+const F_ENDED: usize = 6
+const F_CAUSE: usize = 7
+const F_NOUN: usize = 8
 
 struct Findings {
     c: borrow_state.Ctx,
-    f_pos: Vec[u64],
-    f_len: Vec[u32],
-    f_kind: Vec[u32],
-    f_ptr: Vec[u32],
-    f_root: Vec[u32],
-    f_take: Vec[u64],
-    f_lent: Vec[u64],
-    // why the target is gone (borrow_state.C_*), and whether the value is a view or a pointer
-    f_cause: Vec[u32],
-    f_view: Vec[bool],
+    recs: Vec[u64],
 }
 
 fn findings_new(sm: u64, it: u64) -> Findings {
-    return Findings {
-        c: borrow_state.Ctx { sm: sm, it: it },
-        f_pos: vec_new[u64](), f_len: vec_new[u32](), f_kind: vec_new[u32](), f_ptr: vec_new[u32](),
-        f_root: vec_new[u32](), f_take: vec_new[u64](), f_lent: vec_new[u64](), f_cause: vec_new[u32](), f_view: vec_new[bool](),
-    }
+    return Findings { c: borrow_state.Ctx { sm: sm, it: it }, recs: vec_new[u64]() }
 }
 
 fn findings_free(w: *mut Findings) {
-    unsafe {
-        vec_free[u64](&(*w).f_pos)
-        vec_free[u32](&(*w).f_len)
-        vec_free[u32](&(*w).f_kind)
-        vec_free[u32](&(*w).f_ptr)
-        vec_free[u32](&(*w).f_root)
-        vec_free[u64](&(*w).f_take)
-        vec_free[u64](&(*w).f_lent)
-        vec_free[u32](&(*w).f_cause)
-        vec_free[bool](&(*w).f_view)
-    }
+    unsafe { vec_free[u64](&(*w).recs) }
 }
 
 fn tree(w: *mut Findings) -> *mut ast.Tree { unsafe { return borrow_state.ctx_tree(&(*w).c) } }
 fn ctx_names(w: *mut Findings) -> *mut intern.Interner { unsafe { return borrow_state.ctx_names(&(*w).c) } }
 
-fn mark_len(b: *mut ast.Tree, e: u32) -> u32 {
-    let n: u32 = ast.expr_len(b, e)
-    if n == 0 {
-        return 1
+fn finding(w: *mut Findings, kind: u32, pos: u64, len: u32, ptr: u32, owner: u32, take: u64, ended: u64, cause: u32, noun: u32) {
+    unsafe {
+        let r: *mut Vec[u64] = &(*w).recs
+        vec_push[u64](r, pos)
+        vec_push[u64](r, len as u64)
+        vec_push[u64](r, kind as u64)
+        vec_push[u64](r, ptr as u64)
+        vec_push[u64](r, owner as u64)
+        vec_push[u64](r, take)
+        vec_push[u64](r, ended)
+        vec_push[u64](r, cause as u64)
+        vec_push[u64](r, noun as u64)
     }
-    return n
 }
 
-// `ptr` = the pointer or view (for K_REF_TARGET the parameter), `o` = what it points into.
-fn finding(w: *mut Findings, e: u32, kind: u32, ptr: u32, o: *mut borrow_state.Origin, view: bool) {
-    unsafe {
-        let b: *mut ast.Tree = tree(w)
-        vec_push[u64](&(*w).f_pos, ast.expr_pos(b, e))
-        vec_push[u32](&(*w).f_len, mark_len(b, e))
-        vec_push[u32](&(*w).f_kind, kind)
-        vec_push[u32](&(*w).f_ptr, ptr)
-        vec_push[u32](&(*w).f_root, (*o).owner)
-        vec_push[u64](&(*w).f_take, (*o).take)
-        vec_push[u64](&(*w).f_lent, (*o).dead)
-        vec_push[u32](&(*w).f_cause, (*o).cause)
-        vec_push[bool](&(*w).f_view, view)
-    }
-}
+fn count(w: *mut Findings) -> usize { unsafe { return vec_len[u64](&(*w).recs) / FIND } }
+
+fn part(w: *mut Findings, k: usize, field: usize) -> u64 { unsafe { return vec_at[u64](&(*w).recs, k * FIND + field) } }
 
 fn put_name(w: *mut Findings, out: *mut rt.Buf, nr: u32) {
-    rt.buf_push_bytes(out, intern.intern_ptr(ctx_names(w), nr), intern.intern_length(ctx_names(w), nr))
+    if nr != NOTHING {
+        rt.buf_push_bytes(out, intern.intern_ptr(ctx_names(w), nr), intern.intern_length(ctx_names(w), nr))
+    }
 }
 
+// `a__b` as the program spells it: `a.b`.
 fn put_dotted(w: *mut Findings, out: *mut rt.Buf, nr: u32) {
     let p: u64 = intern.intern_ptr(ctx_names(w), nr)
     let n: usize = intern.intern_length(ctx_names(w), nr)
     var i: usize = 0
     while i < n {
         unsafe {
-            if i + 1 < n && *((p + i as u64) as *mut u8) == 95 as u8 && *((p + i as u64 + 1) as *mut u8) == 95 as u8 {
-                rt.buf_push(out, 46 as u8)
+            if i + 1 < n && *((p + i as u64) as *mut u8) == '_' && *((p + i as u64 + 1) as *mut u8) == '_' {
+                rt.buf_push(out, '.')
                 i = i + 2
             } else {
                 rt.buf_push(out, *((p + i as u64) as *mut u8))
@@ -107,183 +92,92 @@ fn put_text(out: *mut rt.Buf, s: str) {
 
 fn put_at(out: *mut rt.Buf, pos: u64) {
     rt.buf_push_dec_u64(out, ast.pos_line(pos) as u64)
-    rt.buf_push(out, 58 as u8)
+    rt.buf_push(out, ':')
     rt.buf_push_dec_u64(out, ast.pos_col(pos) as u64)
 }
 
-fn is_inout(w: *mut Findings, k: usize) -> bool {
-    unsafe { return vec_at[u32](&(*w).f_kind, k) == K_PTR_AND_INOUT || vec_at[u32](&(*w).f_cause, k) == borrow_state.C_INOUT }
+fn put_placeholder(w: *mut Findings, out: *mut rt.Buf, k: usize, mark: u8) {
+    let cause: u32 = part(w, k, F_CAUSE) as u32
+    if mark == 'p' {
+        put_name(w, out, part(w, k, F_PTR) as u32)
+    } else if mark == 'o' {
+        put_name(w, out, part(w, k, F_OWNER) as u32)
+    } else if mark == 'f' {
+        put_dotted(w, out, part(w, k, F_OWNER) as u32)
+    } else if mark == 'n' {
+        put_text(out, borrow_messages.noun_text(part(w, k, F_NOUN) as u32))
+    } else if mark == 't' {
+        put_at(out, part(w, k, F_TAKE))
+    } else if mark == 'e' {
+        put_at(out, part(w, k, F_ENDED))
+    } else if mark == 'w' {
+        put_text(out, borrow_messages.what_text(cause))
+    } else if mark == 'y' {
+        put_text(out, borrow_messages.why_text(cause))
+    }
 }
 
-fn put_noun(w: *mut Findings, out: *mut rt.Buf, k: usize) {
-    unsafe {
-        if vec_at[bool](&(*w).f_view, k) {
-            put_text(out, "the view '")
-        } else {
-            put_text(out, "the raw pointer '")
+fn fill(w: *mut Findings, out: *mut rt.Buf, k: usize, template: str) {
+    rt.buf_clear(out)
+    var i: usize = 0
+    while i < template.n {
+        unsafe {
+            let ch: u8 = *((template.p as u64 + i as u64) as *mut u8)
+            if ch == '%' && i + 1 < template.n {
+                put_placeholder(w, out, k, *((template.p as u64 + i as u64 + 1) as *mut u8))
+                i = i + 2
+            } else {
+                rt.buf_push(out, ch)
+                i = i + 1
+            }
         }
     }
 }
 
-fn build_msg(w: *mut Findings, out: *mut rt.Buf, k: usize) {
-    unsafe {
-        let kind: u32 = vec_at[u32](&(*w).f_kind, k)
-        let ptr: u32 = vec_at[u32](&(*w).f_ptr, k)
-        let root: u32 = vec_at[u32](&(*w).f_root, k)
-        if kind == K_REF_TARGET {
-            put_text(out, "a raw pointer into the target of the reference parameter '")
-            put_name(w, out, ptr)
-            put_text(out, "' cannot be created")
-            return
-        }
-        put_noun(w, out, k)
-        put_name(w, out, ptr)
-        if kind == K_PTR_AND_INOUT {
-            put_text(out, "' points into '")
-            put_name(w, out, root)
-            put_text(out, "', which is also passed as 'inout' in this call")
-            return
-        }
-        put_text(out, "' is used after '")
-        put_name(w, out, root)
-        put_text(out, "' ")
-        put_text(out, cause_text(vec_at[u32](&(*w).f_cause, k)))
-    }
-}
+fn is_inout(w: *mut Findings, k: usize) -> bool { return part(w, k, F_CAUSE) as u32 == borrow_state.C_INOUT }
 
-fn cause_text(cause: u32) -> str {
-    if cause == borrow_state.C_FREED { return "was freed" }
-    if cause == borrow_state.C_GROWN { return "could grow" }
-    if cause == borrow_state.C_MOVED { return "was moved" }
-    return "was passed as 'inout'"
-}
-
-fn cause_reason(cause: u32) -> str {
-    if cause == borrow_state.C_FREED { return " gives the buffer back" }
-    if cause == borrow_state.C_GROWN { return " can move the buffer to a new address" }
-    return " hands the buffer to a new owner, who can free or move it"
-}
-
-fn build_note(w: *mut Findings, out: *mut rt.Buf, k: usize) {
-    unsafe {
-        let kind: u32 = vec_at[u32](&(*w).f_kind, k)
-        rt.buf_push(out, '\'')
-        put_name(w, out, vec_at[u32](&(*w).f_ptr, k))
-        if kind == K_REF_TARGET {
-            put_text(out, "' is a reference: the pointer would outlive the borrow and the caller's exclusivity ends with the call")
-        } else if is_inout(w, k) {
-            note_inout(w, out, k)
-        } else {
-            put_text(out, "' points into the buffer of '")
-            put_name(w, out, vec_at[u32](&(*w).f_root, k))
-            put_text(out, "' (taken at ")
-            put_at(out, vec_at[u64](&(*w).f_take, k))
-            put_text(out, "); line ")
-            put_at(out, vec_at[u64](&(*w).f_lent, k))
-            put_text(out, cause_reason(vec_at[u32](&(*w).f_cause, k)))
-        }
-    }
-}
-
-fn note_inout(w: *mut Findings, out: *mut rt.Buf, k: usize) {
-    unsafe {
-        let root: u32 = vec_at[u32](&(*w).f_root, k)
-        let stale: bool = vec_at[u32](&(*w).f_kind, k) == K_STALE
-        if stale {
-            put_text(out, "' points into '")
-            put_name(w, out, root)
-            put_text(out, "' ('&")
-        } else {
-            put_text(out, "' was taken from '&")
-        }
-        put_name(w, out, root)
-        put_text(out, "' at ")
-        put_at(out, vec_at[u64](&(*w).f_take, k))
-        if stale { put_text(out, ")") }
-        put_text(out, "; 'inout ")
-        put_name(w, out, root)
-        put_text(out, "' at ")
-        put_at(out, vec_at[u64](&(*w).f_lent, k))
-        if stale {
-            put_text(out, " lets the callee change or reuse it, so the pointer may be stale")
-        } else {
-            put_text(out, " must be the only way to reach it")
-        }
-    }
-}
-
-fn build_help(w: *mut Findings, out: *mut rt.Buf, k: usize) {
-    unsafe {
-        let kind: u32 = vec_at[u32](&(*w).f_kind, k)
-        let ptr: u32 = vec_at[u32](&(*w).f_ptr, k)
-        let root: u32 = vec_at[u32](&(*w).f_root, k)
-        if kind == K_REF_TARGET {
-            put_text(out, "pass the place on as '&' / 'inout' argument of a function with a reference parameter, or copy the value; '#[allow_escape]' on '")
-            put_dotted(w, out, root)
-            put_text(out, "' vouches for the function")
-            return
-        }
-        if kind == K_PTR_AND_INOUT {
-            put_text(out, "pass only the pointer, or only 'inout', not both")
-            return
-        }
-        put_text(out, "finish with '")
-        put_name(w, out, ptr)
-        if is_inout(w, k) {
-            put_text(out, "' before 'inout ")
-            put_name(w, out, root)
-            put_text(out, "', or take the address again after the call")
-            return
-        }
-        put_text(out, "' first, take it again afterwards, or copy the data")
+fn swap_findings(w: *mut Findings, a: usize, c: usize) {
+    var f: usize = 0
+    while f < FIND {
+        unsafe { vec_swap[u64](&(*w).recs, a * FIND + f, c * FIND + f) }
+        f = f + 1
     }
 }
 
 fn sort_findings(w: *mut Findings) {
-    unsafe {
-        var i: usize = 1
-        while i < vec_len[u64](&(*w).f_pos) {
-            var j: usize = i
-            while j > 0 && vec_at[u64](&(*w).f_pos, j - 1) > vec_at[u64](&(*w).f_pos, j) {
-                swap_findings(w, j - 1, j)
-                j = j - 1
-            }
-            i = i + 1
+    var i: usize = 1
+    while i < count(w) {
+        var j: usize = i
+        while j > 0 && part(w, j - 1, F_POS) > part(w, j, F_POS) {
+            swap_findings(w, j - 1, j)
+            j = j - 1
         }
+        i = i + 1
     }
 }
 
-fn swap_findings(w: *mut Findings, a: usize, c: usize) {
-    unsafe {
-        vec_swap[u64](&(*w).f_pos, a, c)
-        vec_swap[u32](&(*w).f_len, a, c)
-        vec_swap[u32](&(*w).f_kind, a, c)
-        vec_swap[u32](&(*w).f_ptr, a, c)
-        vec_swap[u32](&(*w).f_root, a, c)
-        vec_swap[u64](&(*w).f_take, a, c)
-        vec_swap[u64](&(*w).f_lent, a, c)
-        vec_swap[u32](&(*w).f_cause, a, c)
-        vec_swap[bool](&(*w).f_view, a, c)
+// Same position and same text.
+fn same_message(w: *mut Findings, a: usize, c: usize) -> bool {
+    return part(w, a, F_POS) == part(w, c, F_POS) && part(w, a, F_KIND) == part(w, c, F_KIND)
+        && part(w, a, F_PTR) == part(w, c, F_PTR) && part(w, a, F_OWNER) == part(w, c, F_OWNER)
+        && part(w, a, F_CAUSE) == part(w, c, F_CAUSE) && part(w, a, F_NOUN) == part(w, c, F_NOUN)
+}
+
+fn remove_finding(w: *mut Findings, k: usize) {
+    var f: usize = 0
+    while f < FIND {
+        unsafe { vec_remove[u64](&(*w).recs, k * FIND) }
+        f = f + 1
     }
 }
 
 fn drop_duplicates(w: *mut Findings) {
-    unsafe {
-        var i: usize = 1
-        while i < vec_len[u64](&(*w).f_pos) {
-            if vec_at[u64](&(*w).f_pos, i) == vec_at[u64](&(*w).f_pos, i - 1) && vec_at[u32](&(*w).f_kind, i) == vec_at[u32](&(*w).f_kind, i - 1) {
-                vec_remove[u64](&(*w).f_pos, i)
-                vec_remove[u32](&(*w).f_len, i)
-                vec_remove[u32](&(*w).f_kind, i)
-                vec_remove[u32](&(*w).f_ptr, i)
-                vec_remove[u32](&(*w).f_root, i)
-                vec_remove[u64](&(*w).f_take, i)
-                vec_remove[u64](&(*w).f_lent, i)
-                vec_remove[u32](&(*w).f_cause, i)
-                vec_remove[bool](&(*w).f_view, i)
-            } else {
-                i = i + 1
-            }
+    var i: usize = 1
+    while i < count(w) {
+        if same_message(w, i - 1, i) {
+            remove_finding(w, i)
+        } else {
+            i = i + 1
         }
     }
 }
@@ -302,8 +196,8 @@ fn print_findings(w: *mut Findings) {
         var path: rt.Buf = rt.buf_new()
         var text: rt.Buf = rt.buf_new()
         var i: usize = 0
-        while i < vec_len[u64](&(*w).f_pos) {
-            let pos: u64 = vec_at[u64](&(*w).f_pos, i)
+        while i < count(w) {
+            let pos: u64 = part(w, i, F_POS)
             let file: u32 = ast.pos_file(pos)
             var nr: u32 = NOTHING
             var k: usize = 0
@@ -341,13 +235,11 @@ fn print_findings(w: *mut Findings) {
                 vec_push[u64](&sources, sp)
                 vec_push[u64](&lengths, sn as u64)
             }
-            rt.buf_clear(&msg)
-            rt.buf_clear(&note)
-            rt.buf_clear(&help)
-            build_msg(w, &msg, i)
-            build_note(w, &note, i)
-            build_help(w, &help, i)
-            diag.diag_error_note_help(&d, nr, ast.pos_line(pos), ast.pos_col(pos), vec_at[u32](&(*w).f_len, i),
+            let kind: u32 = part(w, i, F_KIND) as u32
+            fill(w, &msg, i, borrow_messages.msg_text(kind, is_inout(w, i)))
+            fill(w, &note, i, borrow_messages.note_text(kind, is_inout(w, i)))
+            fill(w, &help, i, borrow_messages.help_text(kind, is_inout(w, i)))
+            diag.diag_error_note_help(&d, nr, ast.pos_line(pos), ast.pos_col(pos), part(w, i, F_LEN) as u32,
                 rt.buf_ptr(&msg), rt.buf_len(&msg), rt.buf_ptr(&note), rt.buf_len(&note), rt.buf_ptr(&help), rt.buf_len(&help))
             i = i + 1
         }
@@ -375,17 +267,15 @@ fn print_findings(w: *mut Findings) {
     }
 }
 
-fn findings_any(w: *mut Findings) -> bool { unsafe { return vec_len[u64](&(*w).f_pos) > 0 } }
+fn findings_any(w: *mut Findings) -> bool { return count(w) > 0 }
 
 // Prints everything that was found, in source order, and returns the number.
 fn findings_report(w: *mut Findings) -> usize {
-    unsafe {
-        sort_findings(w)
-        drop_duplicates(w)
-        let n: usize = vec_len[u64](&(*w).f_pos)
-        if n > 0 {
-            print_findings(w)
-        }
-        return n
+    sort_findings(w)
+    drop_duplicates(w)
+    let n: usize = count(w)
+    if n > 0 {
+        print_findings(w)
     }
+    return n
 }

@@ -934,7 +934,7 @@ fn unsafe_site(s: *mut Sema, e: u32, what: u64, n: usize) {
 
 // A read or write of what `ptr` points at, reported at `e`.
 fn unsafe_site_deref(s: *mut Sema, e: u32, ptr: u32) {
-    if is_lent(s, ptr) { return }
+    if is_lent(s, ptr) || types.is_reference(table(s), sema_ty(s, ptr)) { return }
     var what: [u8; 27] = "dereferencing a raw pointer"
     unsafe { unsafe_site(s, e, (&what[0]) as u64, 27) }
 }
@@ -973,8 +973,9 @@ fn unsafe_site_call(s: *mut Sema, e: u32) {
     unsafe { unsafe_site(s, e, (&what[0]) as u64, 22) }
 }
 
+// Indexing a `&T` reaches into its container; there is no pointer arithmetic.
 fn unsafe_ptr_index(s: *mut Sema, bt: u32, e: u32) {
-    if arith_ptr(s, bt) {
+    if arith_ptr(s, bt) && !types.is_reference(table(s), bt) {
         unsafe_site_index(s, e)
     }
 }
@@ -1117,6 +1118,9 @@ fn say_fixed(s: *mut Sema) {
         } else if (*s).lv_kind == 2 {
             var mm1036: [u8; 41] = "'%n' is a constant and cannot be modified"
             say(s, (*s).cur_pos, 1, (&mm1036[0]) as u64, 41, ((*s).lv_name) as u64, 0, 0, 0)
+        } else if (*s).lv_kind == 4 {
+            var shared: [u8; 53] = "cannot write through a '&' reference; it is read-only"
+            say(s, (*s).cur_pos, 1, (&shared[0]) as u64, 53, 0, 0, 0, 0)
         } else {
             var mm1037: [u8; 49] = "a str is read-only; its octets cannot be assigned"
             say(s, (*s).cur_pos, 1, (&mm1037[0]) as u64, 49, 0, 0, 0, 0)
@@ -3372,11 +3376,33 @@ fn fixed_root(s: *mut Sema, e: u32) -> u32 {
     return if types.ty_kind(table(s), sema_ty(s, base)) == part_of { fixed_root(s, base) } else { NONE }
 }
 
+// Is the place `e` reached through a `&T`? A raw or collected pointer on the way grants writes.
+fn behind_reference(s: *mut Sema, e: u32) -> bool {
+    let t: u32 = sema_ty(s, e)
+    if t != NONE && types.is_ptr(table(s), t) {
+        return types.is_reference(table(s), t)
+    }
+    let b: *mut ast.Tree = tree(s)
+    let k: u32 = ast.e_kind(b, e)
+    if k == ast.E_FIELD || k == ast.E_IDX {
+        return behind_reference(s, ast.e_a(b, e))
+    }
+    return k == ast.E_UN && ast.e_a(b, e) == 3 && behind_reference(s, ast.e_b(b, e))
+}
+
 // r1665 (mutrecv.rs): a method with `*mut self` needs a receiver that may be written.
 fn written_receiver(s: *mut Sema, recv: u32, owner: u32, m: u32) {
     unsafe {
+        if intern.intern_equal(names(s), m, "drop".p as u64, 4) {
+            return
+        }
+        if behind_reference(s, recv) {
+            var shared: [u8; 78] = "'%n' changes its receiver, but it is reached through a read-only '&' reference"
+            say(s, ast.expr_pos(tree(s), recv), elen(s, recv), (&shared[0]) as u64, 78, (display_name(s, owner, m)) as u64, 0, 0, 0)
+            return
+        }
         let root: u32 = fixed_root(s, recv)
-        if root == NONE || intern.intern_equal(names(s), m, "drop".p as u64, 4) {
+        if root == NONE {
             return
         }
         var text: [u8; 78] = "'%n' changes its receiver, but '%n' is bound with 'let' and cannot be modified"
@@ -3392,6 +3418,15 @@ fn changed_place(s: *mut Sema, e: u32) -> u32 {
     let root: u32 = place_root(s, e)
     unsafe { if root != NONE && !note_change(s, ast.e_a(tree(s), root), root) { (*s).lv_fixed = 0 } }
     return t
+}
+
+// Nothing may be written through a `&T`, however the reference was reached.
+fn through_reference(s: *mut Sema, base: u32, otherwise: u32) -> u32 {
+    if !types.is_reference(table(s), base) {
+        return otherwise
+    }
+    unsafe { (*s).lv_kind = 4 }
+    return 1
 }
 
 // Assignable expression: yields the type or NONE.
@@ -3473,6 +3508,7 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
             if struct_behind_ptr(s, bt) != NONE {
                 fx = 0
             }
+            fx = through_reference(s, bt, fx)
             let t: u32 = field_ty(s, bt, ast.e_b(b, e), e)
             remember(s, e, t)
             (*s).lv_fixed = fx
@@ -3491,6 +3527,7 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
                 fx = 1
                 (*s).lv_kind = 3
             }
+            fx = through_reference(s, bt, fx)
             (*s).lv_fixed = fx
             return t
         }
@@ -3505,7 +3542,7 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
                 say(s, ast.expr_pos(tree(s), e), elen(s, e), (&mq2019[0]) as u64, 39, (t0) as u64, 0, 0, 0)
             }
             remember(s, e, t)
-            (*s).lv_fixed = 0
+            (*s).lv_fixed = through_reference(s, t0, 0)
             return t
         }
         infer(s, e)
@@ -4759,7 +4796,7 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
                 var mq4006: [u8; 46] = "'%n' expects the receiver as a value, found %t"
                 say(s, ast.expr_pos(tree(s), recv), elen(s, recv), (&mq4006[0]) as u64, 46, (display_name(s, sn, m)) as u64, (et) as u64, 0, 0)
             }
-            if will_z && !is_z && types.ty_n(table(s), p0) != 0 {
+            if will_z && types.ty_n(table(s), p0) == 1 && (!is_z || behind_reference(s, recv)) {
                 written_receiver(s, recv, sn, m)
             }
             if will_z && !is_z && types.ty_n(table(s), p0) == 1 { capture_receiver(s, recv) }

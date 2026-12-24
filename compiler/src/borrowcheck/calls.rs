@@ -2,13 +2,15 @@
 //! in places the caller can see and returns a view into some of them.
 
 use super::flow::Flow;
-use super::path::{arg_path, place_path, root_of, ELEMENT};
+use super::path::{arg_path, place_path, prefixes, root_of, ELEMENT};
 use super::state::{Cause, Entry, Origin, State, Target};
 use super::summary::parameter_of;
 use super::views::unite;
 use crate::ast::{Expr, ExprKind, UnOp};
 use crate::types::Type;
 
+/// How many references a path is followed through; chains can be cyclic.
+const MAX_HOPS: usize = 4;
 const VIEW_FNS: &[&str] = &["rt__buf_str", "rt__buf_data", "rt__buf_ptr"];
 const VIEW_GENERIC_FNS: &[&str] = &["vec_ptr__", "vec_elem_ptr__"];
 
@@ -163,19 +165,25 @@ impl Flow<'_> {
         }
     }
 
-    /// `let p = &b; rt.buf_free(p)` frees the buffer of `b`.
+    /// `let p = &b; rt.buf_free(p)` frees the buffer of `b`, and so does
+    /// `h.p.v.push(x)` when `h.p` looks at another value.
     pub(super) fn behind_pointer(&self, path: &str, st: &State) -> Vec<String> {
-        let root = root_of(path);
-        let through: Vec<String> = st
-            .exact(root)
-            .filter(|e| e.origin.target == Target::Place)
-            .map(|e| format!("{}{}", e.origin.owner, &path[root.len()..]))
-            .collect();
-        if through.is_empty() {
-            vec![self.owner_of(path, st)]
-        } else {
-            through
+        self.follow(path, st, MAX_HOPS)
+    }
+
+    fn follow(&self, path: &str, st: &State, hops: usize) -> Vec<String> {
+        // The longest part of the path that is a reference decides where it leads.
+        for prefix in prefixes(path) {
+            let through: Vec<String> = st
+                .exact(prefix)
+                .filter(|e| e.origin.target == Target::Place && e.origin.owner != prefix)
+                .map(|e| format!("{}{}", e.origin.owner, &path[prefix.len()..]))
+                .collect();
+            if !through.is_empty() && hops > 0 {
+                return through.iter().flat_map(|p| self.follow(p, st, hops - 1)).collect();
+            }
         }
+        vec![self.owner_of(path, st)]
     }
 
     /// The paths a call frees, grows or moves away.

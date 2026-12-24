@@ -42,7 +42,9 @@ impl Checker<'_> {
     }
 
     pub(crate) fn require_unsafe_index(&mut self, base: &Type, span: Span) {
-        if base.is_ptr() && !crate::gc::is_gc_ptr(base) {
+        // Indexing a `&T` reaches into its container; there is no pointer arithmetic.
+        let reference = matches!(base, Type::Ptr { reference: true, .. });
+        if base.is_ptr() && !reference && !crate::gc::is_gc_ptr(base) {
             self.require_unsafe(span, "indexing a raw pointer");
         }
     }

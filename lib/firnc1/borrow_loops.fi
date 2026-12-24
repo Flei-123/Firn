@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: MPL-2.0
+// Loops, `for` walks over a collection and `match` arms. Twin of the loop and
+// match part of compiler/src/borrowcheck/flow.rs.
+
+import rt
+import vec
+import ast
+import sema
+import pattern
+import borrow_state
+import borrow_types
+import borrow_cx
+import borrow_views
+import borrow_report
+import borrow_messages
+import borrow_scope
+import borrow_expr
+import borrow_walk
+
+export { looped, walked_by, matched }
+
+const NOTHING: u32 = 4294967295
+// the name prefix of the hidden counter of a `for x in` loop (foreach.rs)
+const HIDDEN: str = "__each#"
+
+// The second round sees what the first one left behind; without a change it adds nothing.
+fn looped(x: *mut borrow_cx.Cx, cond: u32, body: u32, walked: u32, st: *mut Vec[u64]) {
+    var before: Vec[u64] = vec_new[u64]()
+    var start: Vec[u64] = vec_new[u64]()
+    var breaks: Vec[u64] = vec_new[u64]()
+    borrow_state.state_copy(st, &before)
+    var round: u32 = 0
+    while round < 2 {
+        borrow_state.state_copy(st, &start)
+        if cond != NOTHING {
+            borrow_expr.expr(x, cond, st)
+        }
+        loop_round(x, body, walked, &before, &breaks, st)
+        round = round + 1
+        if vec_equal[u64](st, &start) {
+            round = 2
+        }
+    }
+    borrow_state.state_merge(st, &breaks)
+    vec_free[u64](&before)
+    vec_free[u64](&start)
+    vec_free[u64](&breaks)
+}
+
+fn loop_round(x: *mut borrow_cx.Cx, body: u32, walked: u32, before: *mut Vec[u64], breaks: *mut Vec[u64], st: *mut Vec[u64]) {
+    unsafe {
+        let f: *mut borrow_cx.Frame = (*x).frame
+        var outer_breaks: Vec[u64] = vec_take[u64](&(*f).breaks)
+        var outer_continues: Vec[u64] = vec_take[u64](&(*f).continues)
+        let guard: u32 = walk_guard(x, walked, st)
+        if borrow_walk.block(x, body, st) {
+            borrow_state.state_copy(before, st)
+        }
+        borrow_state.state_merge(breaks, &(*f).breaks)
+        borrow_state.state_merge(st, &(*f).continues)
+        vec_free[u64](&(*f).breaks)
+        vec_free[u64](&(*f).continues)
+        (*f).breaks = outer_breaks
+        (*f).continues = outer_continues
+        if guard != NOTHING {
+            check_walked(x, guard, st)
+        }
+        borrow_state.state_merge(st, before)
+    }
+}
+
+// The sequence a desugared `for x in seq` reads its elements from, or NOTHING.
+fn walked_by(x: *mut borrow_cx.Cx, body: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        if ast.b_len(b, body) == 0 {
+            return NOTHING
+        }
+        let first: u32 = ast.slist_at(b, ast.b_off(b, body))
+        if ast.s_kind(b, first) != ast.S_LET {
+            return NOTHING
+        }
+        let value: u32 = ast.s_c(b, first)
+        if ast.e_kind(b, value) != ast.E_IDX {
+            return NOTHING
+        }
+        let index: u32 = ast.e_b(b, value)
+        if ast.e_kind(b, index) != ast.E_ID || !borrow_types.name_starts(&(*x).c, ast.e_a(b, index), HIDDEN) {
+            return NOTHING
+        }
+        return ast.e_a(b, value)
+    }
+}
+
+// `for x in v` looks into the buffer of `v` until the loop ends.
+fn walk_guard(x: *mut borrow_cx.Cx, seq: u32, st: *mut Vec[u64]) -> u32 {
+    unsafe {
+        if seq == NOTHING || !(borrow_types.owns_buffer(x, seq) || borrow_types.is_str(x, seq)) {
+            return NOTHING
+        }
+        let path: u32 = borrow_state.arg_path(&(*x).c, seq)
+        if path == NOTHING {
+            return NOTHING
+        }
+        let prefix: u32 = borrow_state.path_name(&(*x).c, HIDDEN.p as u64, HIDDEN.n)
+        let name: u32 = borrow_state.path_join(&(*x).c, prefix, path, false)
+        borrow_state.state_forget(&(*x).c, st, name)
+        var found: Vec[u64] = vec_new[u64]()
+        borrow_views.buffer_of(x, path, ast.expr_pos(borrow_cx.cx_tree(x), seq), st, &found)
+        var i: usize = 0
+        while i < borrow_state.state_count(&found) {
+            var o: borrow_state.Origin = borrow_state.state_origin(&found, i)
+            borrow_state.state_add(&(*x).c, st, name, &o)
+            i = i + 1
+        }
+        vec_free[u64](&found)
+        return name
+    }
+}
+
+fn check_walked(x: *mut borrow_cx.Cx, name: u32, st: *mut Vec[u64]) {
+    unsafe {
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            if borrow_state.state_field(st, i, borrow_state.R_NAME) == name as u64 {
+                let o: borrow_state.Origin = borrow_state.state_origin(st, i)
+                if o.cause != borrow_state.C_ALIVE {
+                    borrow_report.finding(&(*x).found, borrow_messages.K_WALKED, o.dead, o.len, NOTHING,
+                        borrow_cx.owner_name(x, o.owner), o.take, o.dead, o.cause, borrow_messages.N_VIEW)
+                    i = borrow_state.state_count(st)
+                }
+            }
+            i = i + 1
+        }
+        borrow_state.state_forget(&(*x).c, st, name)
+    }
+}
+
+// The names the pattern node `node` binds.
+fn pattern_names(pm: *mut pattern.Pat, node: u32, names: *mut Vec[u32]) {
+    let k: u32 = pattern.pat_mu_kind(pm, node)
+    if k == pattern.MU_BIND {
+        unsafe { vec_push[u32](names, pattern.pat_mu_a(pm, node)) }
+    } else if k == pattern.MU_VARIANT || k == pattern.MU_OR || k == pattern.MU_TUPLE {
+        var i: u32 = 0
+        while i < pattern.pat_mu_slen(pm, node) {
+            pattern_names(pm, pattern.pat_mu_child(pm, pattern.pat_mu_soff(pm, node) + i), names)
+            i = i + 1
+        }
+    }
+}
+
+// The expression a value arm ends with, or NOTHING.
+fn tail_of(x: *mut borrow_cx.Cx, bi: u32) -> u32 {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    let n: u32 = ast.b_len(b, bi)
+    if n == 0 {
+        return NOTHING
+    }
+    let last: u32 = ast.slist_at(b, ast.b_off(b, bi) + n - 1)
+    return if ast.s_kind(b, last) == ast.S_EXPR { ast.s_a(b, last) } else { NOTHING }
+}
+
+struct Arms {
+    before: Vec[u64],
+    after: Vec[u64],
+    value: Vec[u64],
+    subject: Vec[u64],
+    stays: bool,
+}
+
+fn matched(x: *mut borrow_cx.Cx, e: u32, mi: u32, st: *mut Vec[u64]) {
+    unsafe {
+        let pm: *mut pattern.Pat = sema.sema_mu(borrow_cx.cx_sem(x)) as *mut pattern.Pat
+        if mi as usize >= pattern.pat_match_count(pm) {
+            return
+        }
+        borrow_expr.expr(x, pattern.pat_m_subj(pm, mi), st)
+        var arms: Arms = Arms {
+            before: vec_new[u64](), after: vec_new[u64](), value: vec_new[u64](), subject: vec_new[u64](), stays: false,
+        }
+        borrow_views.origins(x, pattern.pat_m_subj(pm, mi), st, &arms.subject)
+        borrow_state.state_copy(st, &arms.before)
+        var i: u32 = 0
+        while i < pattern.pat_m_alen(pm, mi) {
+            arm(x, pm, pattern.pat_m_aoff(pm, mi) + i, &arms, st)
+            i = i + 1
+        }
+        keep_value(x, e, &arms.value)
+        borrow_state.state_copy(if arms.stays { &arms.after } else { &arms.before }, st)
+        vec_free[u64](&arms.before)
+        vec_free[u64](&arms.after)
+        vec_free[u64](&arms.value)
+        vec_free[u64](&arms.subject)
+    }
+}
+
+fn arm(x: *mut borrow_cx.Cx, pm: *mut pattern.Pat, ai: u32, arms: *mut Arms, st: *mut Vec[u64]) {
+    unsafe {
+        borrow_state.state_copy(&(*arms).before, st)
+        var names: Vec[u32] = vec_new[u32]()
+        let pat: u32 = pattern.pat_a_pat(pm, ai)
+        pattern_names(pm, pat, &names)
+        bind_subject(x, &names, &(*arms).subject, st)
+        let bi: u32 = pattern.pat_a_block(pm, ai)
+        if !borrow_walk.scoped(x, bi, tail_of(x, bi), st) {
+            borrow_scope.take_tail(x, pattern.pat_mu_pos(pm, pat), 1, st, &(*arms).value)
+            forget_all(x, &names, st)
+            if (*arms).stays {
+                borrow_state.state_merge(&(*arms).after, st)
+            } else {
+                borrow_state.state_copy(st, &(*arms).after)
+                (*arms).stays = true
+            }
+        }
+        vec_free[u32](&names)
+    }
+}
+
+fn forget_all(x: *mut borrow_cx.Cx, names: *mut Vec[u32], st: *mut Vec[u64]) {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](names) {
+            borrow_state.state_forget(&(*x).c, st, vec_at[u32](names, i))
+            i = i + 1
+        }
+    }
+}
+
+// What a pattern binds looks where the matched value looks.
+fn bind_subject(x: *mut borrow_cx.Cx, names: *mut Vec[u32], subject: *mut Vec[u64], st: *mut Vec[u64]) {
+    unsafe {
+        forget_all(x, names, st)
+        var i: usize = 0
+        while i < vec_len[u32](names) {
+            var k: usize = 0
+            while k < borrow_state.state_count(subject) {
+                var o: borrow_state.Origin = borrow_state.state_origin(subject, k)
+                borrow_state.state_add(&(*x).c, st, vec_at[u32](names, i), &o)
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Remembers what the `match` `e` evaluates to.
+fn keep_value(x: *mut borrow_cx.Cx, e: u32, value: *mut Vec[u64]) {
+    unsafe {
+        let f: *mut borrow_cx.Frame = (*x).frame
+        vec_push[u64](&(*f).values, e as u64)
+        vec_push[u64](&(*f).values, borrow_state.state_count(&(*f).value_recs) as u64)
+        vec_push[u64](&(*f).values, borrow_state.state_count(value) as u64)
+        vec_extend_bits[u64](&(*f).value_recs, value)
+    }
+}

@@ -47,6 +47,11 @@ pub(super) fn root_of(path: &str) -> &str {
     path.split('.').next().unwrap_or(path)
 }
 
+/// `a.b.c` -> `a.b.c`, `a.b`, `a`: longest first.
+pub(super) fn prefixes(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path), |p| p.rfind('.').map(|at| &p[..at]))
+}
+
 /// Is `inner` the place `outer` or a part of it?
 pub(super) fn covers(outer: &str, inner: &str) -> bool {
     match inner.strip_prefix(outer) {

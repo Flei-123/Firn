@@ -90,6 +90,14 @@ enum Mutability {
     Fixed(String),
 }
 
+/// The mutability of a place reached through a value of type `base`.
+fn through_reference(base: &Type, otherwise: Mutability) -> Mutability {
+    match crate::autoderef::readonly_reason(base) {
+        Some(why) => Mutability::Fixed(why.to_string()),
+        None => otherwise,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct VarInfo {
     pub(crate) ty: Type,
@@ -1842,7 +1850,7 @@ constants declared before it, and '+ - * /'"
                     let _ = self.expr(base, None);
                     let ty = self.field_type(&bt, name, *nspan, base);
                     self.record(e.id, ty.clone());
-                    return Some((ty, Mutability::Mutable));
+                    return Some((ty, through_reference(&bt, Mutability::Mutable)));
                 }
                 let (bt, m) = self.lvalue(base)?;
                 let ty = self.field_type(&bt, name, *nspan, base);
@@ -1861,12 +1869,13 @@ constants declared before it, and '+ - * /'"
                 if crate::strtype::is_str_like(&bt_inner) {
                     m = Mutability::Fixed("a str is read-only; its octets cannot be assigned".to_string());
                 }
+                m = through_reference(&bt, m);
                 self.record(e.id, ty.clone());
                 Some((ty, m))
             }
             ExprKind::Unary(UnOp::Deref, inner) => {
                 let t = self.expr(inner, None);
-                if matches!(t, Type::Ptr { .. }) {
+                if matches!(t, Type::Ptr { reference: false, .. }) {
                     self.require_unsafe_deref(inner, e.span);
                 }
                 let ty = match &t {
@@ -1884,7 +1893,7 @@ constants declared before it, and '+ - * /'"
                     }
                 };
                 self.record(e.id, ty.clone());
-                Some((ty, Mutability::Mutable))
+                Some((ty, through_reference(&t, Mutability::Mutable)))
             }
             _ => {
                 self.expr(e, Some(&Type::I64));
@@ -2044,8 +2053,10 @@ constants declared before it, and '+ - * /'"
                 }
             },
             Type::Error => Type::Error,
-            Type::Ptr { inner, .. } if matches!(**inner, Type::Struct(_)) => {
-                self.require_unsafe_deref(object, bspan);
+            Type::Ptr { reference, inner, .. } if matches!(**inner, Type::Struct(_)) => {
+                if !reference {
+                    self.require_unsafe_deref(object, bspan);
+                }
                 self.field_type(inner, name, nspan, object)
             }
             other => {
@@ -2769,7 +2780,7 @@ constants declared before it, and '+ - * /'"
             }
             UnOp::Deref => {
                 let t = self.expr(inner, None);
-                if matches!(t, Type::Ptr { .. }) {
+                if matches!(t, Type::Ptr { reference: false, .. }) {
                     self.require_unsafe_deref(inner, e.span);
                 }
                 match &t {

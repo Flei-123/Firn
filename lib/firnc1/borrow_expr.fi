@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: MPL-2.0
+// Expressions: every read of a value that may look into something that is gone,
+// moves, and the raw pointers into reference parameters (B3). Twin of the
+// expression part of compiler/src/borrowcheck/flow.rs and of refaddr.rs.
+
+import vec
+import ast
+import types
+import sema
+import pattern
+import fncalls
+import borrow_state
+import borrow_types
+import borrow_cx
+import borrow_views
+import borrow_calls
+import borrow_report
+import borrow_messages
+import borrow_loops
+
+export { expr, is_pointer }
+
+const NOTHING: u32 = 4294967295
+const B_EQ: u32 = 10
+const B_NE: u32 = 11
+
+fn is_pointer(x: *mut borrow_cx.Cx, e: u32) -> bool { return borrow_types.is_pointer_expr(x, e) }
+
+fn noun_of(x: *mut borrow_cx.Cx, e: u32) -> u32 {
+    let tt: *mut types.Types = borrow_cx.cx_types(x)
+    let t: u32 = borrow_types.expr_ty(x, e)
+    if types.is_reference(tt, t) {
+        return borrow_messages.N_REFERENCE
+    }
+    if types.ty_kind(tt, t) == types.K_PTR || !borrow_types.ty_holds_view(x, t) {
+        return borrow_messages.N_POINTER
+    }
+    return borrow_messages.N_VIEW
+}
+
+// The record of something dead that reading `path` reaches, or -1.
+fn stale_record(x: *mut borrow_cx.Cx, path: u32, holds_view: bool, st: *mut Vec[u64]) -> i64 {
+    unsafe {
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            if borrow_state.state_origin(st, i).cause != borrow_state.C_ALIVE {
+                let name: u32 = borrow_state.state_field(st, i, borrow_state.R_NAME) as u32
+                if borrow_state.covers(&(*x).c, path, name)
+                || holds_view && borrow_state.covers(&(*x).c, name, path) {
+                    return i as i64
+                }
+            }
+            i = i + 1
+        }
+        return -1
+    }
+}
+
+// `e` reads the value at `path`; `holds_view` says whether it may lead into foreign memory.
+fn use_of(x: *mut borrow_cx.Cx, e: u32, path: u32, holds_view: bool, st: *mut Vec[u64]) {
+    unsafe {
+        let at: i64 = stale_record(x, path, holds_view, st)
+        if at < 0 {
+            return
+        }
+        let name: u32 = borrow_state.state_field(st, at as usize, borrow_state.R_NAME) as u32
+        let o: borrow_state.Origin = borrow_state.state_origin(st, at as usize)
+        var owner: u32 = borrow_cx.owner_name(x, o.owner)
+        if o.cause == borrow_state.C_INOUT {
+            owner = borrow_state.path_root(&(*x).c, owner)
+        }
+        borrow_report.finding(&(*x).found, borrow_messages.K_STALE, ast.expr_pos(borrow_cx.cx_tree(x), e),
+            borrow_cx.mark_len(x, e), borrow_cx.display(x, name), owner, o.take, o.dead, o.cause, noun_of(x, e))
+        // One message per stale value: what is derived from it adds nothing new.
+        borrow_state.state_forget(&(*x).c, st, name)
+    }
+}
+
+fn consume(x: *mut borrow_cx.Cx, e: u32, path: u32, st: *mut Vec[u64]) {
+    unsafe {
+        if (*(*x).frame).deferred || !sema.sema_consumed(borrow_cx.cx_sem(x), e) {
+            return
+        }
+        let owner: u32 = borrow_views.owner_of(x, path, st)
+        borrow_state.state_end(&(*x).c, st, owner, ast.expr_pos(borrow_cx.cx_tree(x), e), borrow_cx.mark_len(x, e),
+            borrow_state.C_MOVED, true)
+    }
+}
+
+// The path of a part of a value that is held by value, not behind a pointer.
+fn value_path(x: *mut borrow_cx.Cx, e: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let k: u32 = ast.e_kind(b, e)
+        if k == ast.E_ID {
+            return ast.e_a(b, e)
+        }
+        if k != ast.E_FIELD || borrow_types.is_pointer_expr(x, ast.e_a(b, e)) {
+            return NOTHING
+        }
+        let base: u32 = value_path(x, ast.e_a(b, e))
+        if base == NOTHING {
+            return NOTHING
+        }
+        return borrow_state.path_join(&(*x).c, base, ast.e_b(b, e), true)
+    }
+}
+
+// A name or a field of a by-value aggregate; false when `e` is something else.
+fn place_use(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64]) -> bool {
+    unsafe {
+        let path: u32 = value_path(x, e)
+        if path == NOTHING {
+            return false
+        }
+        if borrow_types.name_starts(&(*x).c, path, "__each#") {
+            return true
+        }
+        let whole: bool = ast.e_kind(borrow_cx.cx_tree(x), e) == ast.E_ID
+        if borrow_types.holds_address(x, e) && !borrow_types.is_length_read(x, e) {
+            use_of(x, e, path, whole || borrow_types.holds_view(x, e), st)
+        }
+        consume(x, e, path, st)
+        return true
+    }
+}
+
+fn expr(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64]) {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    let k: u32 = ast.e_kind(b, e)
+    if k == ast.E_LAMBDA {
+        capture_use(x, e, st)
+        return
+    }
+    if (k == ast.E_ID || k == ast.E_FIELD) && place_use(x, e, st) {
+        return
+    }
+    if k == ast.E_BIN && (ast.e_a(b, e) == B_EQ || ast.e_a(b, e) == B_NE) {
+        compare_side(x, ast.e_b(b, e), st)
+        compare_side(x, ast.e_c(b, e), st)
+        return
+    }
+    if k == ast.E_CALL {
+        unsafe {
+            let it: *mut borrow_state.Ctx = &(*x).c
+            if pattern.pat_is_matchname(borrow_state.ctx_names(it), ast.e_a(b, e)) {
+                borrow_loops.matched(x, e, pattern.pat_match_number(borrow_state.ctx_names(it), ast.e_a(b, e)), st)
+                return
+            }
+        }
+        lend_args(x, e)
+    }
+    if k == ast.E_UN && (ast.e_a(b, e) == borrow_state.U_ADDR || ast.e_a(b, e) == borrow_state.U_INOUT) {
+        ref_target(x, e)
+    }
+    let n: u32 = fncalls.child_count(b, e)
+    var i: u32 = 0
+    while i < n {
+        expr(x, fncalls.child(b, e, i), st)
+        i = i + 1
+    }
+    if k == ast.E_CALL {
+        finish_call(x, e, st)
+    }
+}
+
+fn finish_call(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64]) {
+    unsafe {
+        // A call of a closure held in a local uses that local.
+        let name: u32 = ast.e_a(borrow_cx.cx_tree(x), e)
+        if borrow_state.state_has_root(&(*x).c, st, name) {
+            use_of(x, e, name, true, st)
+        }
+    }
+    borrow_calls.call(x, e, st)
+}
+
+fn capture_use(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64]) {
+    unsafe {
+        var names: Vec[u32] = vec_new[u32]()
+        borrow_views.captured_names(x, e, &names)
+        var i: usize = 0
+        while i < vec_len[u32](&names) {
+            use_of(x, e, vec_at[u32](&names, i), true, st)
+            i = i + 1
+        }
+        vec_free[u32](&names)
+    }
+}
+
+// `rt.buf_ptr(&b) != old` asks whether the buffer moved; the stale address is not followed.
+fn compare_side(x: *mut borrow_cx.Cx, side: u32, st: *mut Vec[u64]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        if ast.e_kind(b, side) == ast.E_ID && !borrow_types.is_struct_value(x, side) {
+            var i: usize = 0
+            while i < borrow_state.state_count(st) {
+                if borrow_state.state_field(st, i, borrow_state.R_NAME) == ast.e_a(b, side) as u64
+                && borrow_state.state_field(st, i, borrow_state.R_TARGET) == borrow_state.T_BUFFER as u64 {
+                    return
+                }
+                i = i + 1
+            }
+        }
+    }
+    expr(x, side, st)
+}
+
+// B3: an address handed on to another reference parameter stays a reference.
+fn lend_args(x: *mut borrow_cx.Cx, e: u32) {
+    unsafe {
+        if vec_len[u32](&(*(*x).frame).refs) == 0 {
+            return
+        }
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let callee: i64 = ast.fn_find(b, ast.e_a(b, e))
+        var k: u32 = 0
+        while k < ast.e_c(b, e) {
+            var plain: bool = false
+            if callee >= 0 {
+                plain = k >= ast.fn_plen(b, callee as usize) || ast.param_ref(b, ast.fn_poff(b, callee as usize) + k) == 0
+            }
+            if !plain {
+                vec_push[u32](&(*(*x).frame).lent, ast.child_at(b, ast.e_b(b, e) + k))
+            }
+            k = k + 1
+        }
+    }
+}
+
+fn ref_target(x: *mut borrow_cx.Cx, e: u32) {
+    unsafe {
+        let f: *mut borrow_cx.Frame = (*x).frame
+        if vec_len[u32](&(*f).refs) == 0 {
+            return
+        }
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        var deref: bool = false
+        let root: u32 = borrow_state.place_root(b, ast.e_b(b, e), &deref)
+        if root == NOTHING || !deref || !vec_contains[u32](&(*f).refs, root) || vec_contains[u32](&(*f).lent, e) {
+            return
+        }
+        borrow_report.finding(&(*x).found, borrow_messages.K_REF_TARGET, ast.expr_pos(b, e), borrow_cx.mark_len(x, e),
+            root, (*f).fn_name, 0, 0, borrow_state.C_ALIVE, borrow_messages.N_POINTER)
+    }
+}

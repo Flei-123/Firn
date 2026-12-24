@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: MPL-2.0
+// Where values end: the end of a block, `defer`, `return` and the end of a
+// function. A view must not reach a place that lives longer than its owner.
+// Twin of compiler/src/borrowcheck/scope.rs.
+
+import vec
+import ast
+import sema
+import fncalls
+import borrow_state
+import borrow_views
+import borrow_calls
+import borrow_report
+import borrow_messages
+import borrow_cx
+
+export { postpone, run_deferred, expire, hold_tail, take_tail, returned, leave }
+
+const NOTHING: u32 = 4294967295
+// records of what the open `defer`s will free: path, cause, position, mark width
+const PENDING: usize = 4
+
+// Holds the value of a block while its locals end.
+fn tail_name(x: *mut borrow_cx.Cx) -> u32 {
+    unsafe { return borrow_state.path_name(&(*x).c, "__tail".p as u64, 6) }
+}
+
+// Remembers what a `defer` will free when its block is left.
+fn postpone(x: *mut borrow_cx.Cx, inner: u32, st: *mut Vec[u64]) {
+    unsafe {
+        var calls: Vec[u32] = vec_new[u32]()
+        fncalls.stmt_calls(borrow_cx.cx_tree(x), borrow_state.ctx_names(&(*x).c), sema.sema_mu(borrow_cx.cx_sem(x)), inner, &calls)
+        var i: usize = 0
+        while i < vec_len[u32](&calls) {
+            postpone_call(x, vec_at[u32](&calls, i), st)
+            i = i + 1
+        }
+        vec_free[u32](&calls)
+    }
+}
+
+fn postpone_call(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64]) {
+    unsafe {
+        var ends: Vec[u64] = vec_new[u64]()
+        borrow_calls.ends_of(x, e, st, &ends)
+        var i: usize = 0
+        while i < vec_len[u64](&ends) {
+            vec_push[u64](&(*(*x).frame).pending, vec_at[u64](&ends, i))
+            vec_push[u64](&(*(*x).frame).pending, vec_at[u64](&ends, i + 1))
+            vec_push[u64](&(*(*x).frame).pending, ast.expr_pos(borrow_cx.cx_tree(x), e))
+            vec_push[u64](&(*(*x).frame).pending, borrow_cx.mark_len(x, e) as u64)
+            i = i + 2
+        }
+        vec_free[u64](&ends)
+    }
+}
+
+fn run_deferred(x: *mut borrow_cx.Cx, st: *mut Vec[u64], from: usize) {
+    unsafe {
+        let pending: *mut Vec[u64] = &(*(*x).frame).pending
+        var i: usize = vec_len[u64](pending)
+        while i > from {
+            i = i - PENDING
+            let cause: u32 = vec_at[u64](pending, i + 1) as u32
+            borrow_state.state_end(&(*x).c, st, vec_at[u64](pending, i) as u32, vec_at[u64](pending, i + 2),
+                vec_at[u64](pending, i + 3) as u32, cause, cause == borrow_state.C_MOVED)
+        }
+    }
+}
+
+// Does leaving the scope of the local `name` run a `drop`?
+fn is_dropped_local(x: *mut borrow_cx.Cx, name: u32) -> bool {
+    unsafe {
+        let f: *mut borrow_cx.Frame = (*x).frame
+        var i: usize = vec_len[u32](&(*f).locals)
+        while i > 0 {
+            i = i - 1
+            if vec_at[u32](&(*f).locals, i) == name {
+                return vec_at[u32](&(*f).drops, i) != 0
+            }
+        }
+        return false
+    }
+}
+
+// The local `name` goes out of scope: references to it end, and its buffer too
+// when a `drop` frees it.
+fn expire(x: *mut borrow_cx.Cx, name: u32, at: u64, st: *mut Vec[u64]) {
+    unsafe {
+        let dropped: bool = is_dropped_local(x, name)
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            let target: u64 = borrow_state.state_field(st, i, borrow_state.R_TARGET)
+            let ends: bool = target == borrow_state.T_PLACE as u64 || dropped && target == borrow_state.T_BUFFER as u64
+            if ends && borrow_state.covers(&(*x).c, name, borrow_state.state_field(st, i, borrow_state.R_OWNER) as u32) {
+                borrow_state.state_end_record(st, i, at, 1, borrow_state.C_LEFT)
+            }
+            i = i + 1
+        }
+        borrow_state.state_forget(&(*x).c, st, name)
+    }
+}
+
+// The value of a block leaves it: it must survive the block's locals.
+fn hold_tail(x: *mut borrow_cx.Cx, tail: u32, st: *mut Vec[u64]) {
+    unsafe {
+        if tail == NOTHING {
+            return
+        }
+        var found: Vec[u64] = vec_new[u64]()
+        borrow_views.origins(x, tail, st, &found)
+        var i: usize = 0
+        while i < borrow_state.state_count(&found) {
+            var o: borrow_state.Origin = borrow_state.state_origin(&found, i)
+            borrow_state.state_add(&(*x).c, st, tail_name(x), &o)
+            i = i + 1
+        }
+        vec_free[u64](&found)
+    }
+}
+
+// Appends what the held value looks into to `out` and reports what is gone.
+fn take_tail(x: *mut borrow_cx.Cx, pos: u64, len: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        let tail: u32 = tail_name(x)
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            if borrow_state.state_field(st, i, borrow_state.R_NAME) == tail as u64 {
+                var o: borrow_state.Origin = borrow_state.state_origin(st, i)
+                if o.cause != borrow_state.C_ALIVE {
+                    value_outlives(x, pos, len, o.owner, o.dead, o.cause)
+                }
+                borrow_state.state_add_origin(out, &o)
+            }
+            i = i + 1
+        }
+        borrow_state.state_forget(&(*x).c, st, tail)
+    }
+}
+
+fn value_outlives(x: *mut borrow_cx.Cx, pos: u64, len: u32, owner: u32, ended: u64, cause: u32) {
+    unsafe {
+        borrow_report.finding(&(*x).found, borrow_messages.K_OUTLIVES, pos, len, NOTHING,
+            borrow_cx.owner_name(x, owner), 0, ended, cause, borrow_messages.N_VIEW)
+    }
+}
+
+fn is_static(x: *mut borrow_cx.Cx, name: u32) -> bool {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    var i: usize = 0
+    while i < ast.static_count(b) {
+        if ast.static_name(b, i) == name {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn is_outside(x: *mut borrow_cx.Cx, owner: u32) -> bool {
+    unsafe {
+        return borrow_state.is_symbolic(&(*x).c, owner) || is_static(x, borrow_state.path_root(&(*x).c, owner))
+    }
+}
+
+// Does the buffer of a local end when the function returns?
+fn ends_here(x: *mut borrow_cx.Cx, owner: u32, target: u32) -> bool {
+    unsafe { return target == borrow_state.T_BUFFER && is_dropped_local(x, borrow_state.path_root(&(*x).c, owner)) }
+}
+
+fn returned(x: *mut borrow_cx.Cx, value: u32, st: *mut Vec[u64]) {
+    unsafe {
+        let pos: u64 = ast.expr_pos(borrow_cx.cx_tree(x), value)
+        let len: u32 = borrow_cx.mark_len(x, value)
+        var found: Vec[u64] = vec_new[u64]()
+        borrow_views.origins(x, value, st, &found)
+        var after: Vec[u64] = vec_new[u64]()
+        borrow_state.state_copy(st, &after)
+        run_deferred(x, &after, 0)
+        var i: usize = 0
+        while i < borrow_state.state_count(&found) {
+            var o: borrow_state.Origin = borrow_state.state_origin(&found, i)
+            if is_outside(x, o.owner) {
+                borrow_state.state_add_origin(&(*(*x).frame).result, &o)
+            } else {
+                returned_local(x, &o, pos, len)
+            }
+            i = i + 1
+        }
+        leave(x, &after, pos, len)
+        vec_free[u64](&after)
+        vec_free[u64](&found)
+    }
+}
+
+// The first `defer` that frees what `owner` belongs to, or -1.
+fn freed_by_defer(x: *mut borrow_cx.Cx, owner: u32) -> i64 {
+    unsafe {
+        let pending: *mut Vec[u64] = &(*(*x).frame).pending
+        var i: usize = 0
+        while i < vec_len[u64](pending) {
+            if borrow_state.covers(&(*x).c, vec_at[u64](pending, i) as u32, owner) {
+                return i as i64
+            }
+            i = i + PENDING
+        }
+        return -1
+    }
+}
+
+fn returned_local(x: *mut borrow_cx.Cx, o: *mut borrow_state.Origin, pos: u64, len: u32) {
+    unsafe {
+        let freed: i64 = freed_by_defer(x, (*o).owner)
+        if freed >= 0 && (*o).target == borrow_state.T_BUFFER {
+            let at: usize = freed as usize
+            value_outlives(x, pos, len, (*o).owner, vec_at[u64](&(*(*x).frame).pending, at + 2),
+                vec_at[u64](&(*(*x).frame).pending, at + 1) as u32)
+        } else if ends_here(x, (*o).owner, (*o).target) {
+            value_outlives(x, pos, len, (*o).owner, pos, borrow_state.C_LEFT)
+        }
+    }
+}
+
+// At a way out of the function: what is stored behind a pointer parameter or in
+// a `static` stays visible to the rest of the program.
+fn leave(x: *mut borrow_cx.Cx, st: *mut Vec[u64], pos: u64, len: u32) {
+    unsafe {
+        var after: Vec[u64] = vec_new[u64]()
+        borrow_state.state_copy(st, &after)
+        run_deferred(x, &after, 0)
+        var i: usize = 0
+        while i < borrow_state.state_count(&after) {
+            leave_entry(x, &after, i, pos, len)
+            i = i + 1
+        }
+        vec_free[u64](&after)
+    }
+}
+
+fn parameter_index(x: *mut borrow_cx.Cx, name: u32) -> i64 {
+    unsafe {
+        let f: *mut borrow_cx.Frame = (*x).frame
+        var i: usize = 0
+        while i < vec_len[u32](&(*f).params) {
+            if vec_at[u32](&(*f).params, i) == name {
+                return i as i64
+            }
+            i = i + 1
+        }
+        return -1
+    }
+}
+
+fn leave_entry(x: *mut borrow_cx.Cx, st: *mut Vec[u64], i: usize, pos: u64, len: u32) {
+    unsafe {
+        let name: u32 = borrow_state.state_field(st, i, borrow_state.R_NAME) as u32
+        var o: borrow_state.Origin = borrow_state.state_origin(st, i)
+        let root: u32 = borrow_state.path_root(&(*x).c, name)
+        let param: i64 = parameter_index(x, root)
+        let kept: bool = param >= 0 && vec_at[u32](&(*(*x).frame).pointer, param as usize) != 0
+        let seed: bool = name == root && o.target == borrow_state.T_VALUE
+        if seed || !kept && !is_static(x, root) {
+            return
+        }
+        if o.cause != borrow_state.C_ALIVE {
+            stored_outlives(x, name, &o, pos, len, o.dead, o.cause)
+        } else if ends_here(x, o.owner, o.target) {
+            stored_outlives(x, name, &o, pos, len, pos, borrow_state.C_LEFT)
+        } else if param >= 0 && is_outside(x, o.owner) {
+            record_store(x, param as u32, name, root, &o)
+        }
+    }
+}
+
+fn stored_outlives(x: *mut borrow_cx.Cx, place: u32, o: *mut borrow_state.Origin, pos: u64, len: u32, ended: u64, cause: u32) {
+    unsafe {
+        borrow_report.finding(&(*x).found, borrow_messages.K_STORED, pos, len, borrow_cx.display(x, place),
+            borrow_cx.owner_name(x, (*o).owner), 0, ended, cause, borrow_messages.N_VIEW)
+    }
+}
+
+fn record_store(x: *mut borrow_cx.Cx, param: u32, name: u32, root: u32, o: *mut borrow_state.Origin) {
+    unsafe {
+        // An object that points into itself is its own business.
+        var cut: usize = 0
+        if borrow_state.parameter_of(&(*x).c, (*o).owner, &cut) == param as i64 {
+            return
+        }
+        let skip: usize = borrow_state.path_length(&(*x).c, root)
+        let dst: u32 = borrow_views.suffixed(x, borrow_state.parameter_owner(&(*x).c, param), name, skip)
+        let stores: *mut Vec[u64] = &(*(*x).frame).stores
+        var i: usize = 0
+        while i < borrow_state.state_count(stores) {
+            if borrow_state.state_field(stores, i, borrow_state.R_NAME) == dst as u64
+            && borrow_state.state_field(stores, i, borrow_state.R_OWNER) == (*o).owner as u64
+            && borrow_state.state_field(stores, i, borrow_state.R_TARGET) == (*o).target as u64
+            && borrow_state.state_field(stores, i, borrow_state.R_TAKE) == (*o).take {
+                return
+            }
+            i = i + 1
+        }
+        borrow_state.state_push(stores, dst, o)
+    }
+}
