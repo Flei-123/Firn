@@ -493,6 +493,8 @@ fn main() {
 
 Generics are monomorphized. Bounds are written with `where`. Today you must spell type arguments for generic TYPES (`Pair[i32, str].new(..)`, `Pair[A, B] { .. }` in literals); generic FUNCTIONS usually infer from their arguments.
 
+Type aliases: `type Idx = u32`, `type V[T] = Vec[T]`. An alias is another name for a type and only usable as a type (`var v: V[i32] = Vec[i32].new()`); a generic alias is visible in its own file only.
+
 ```firn
 import std.vec
 

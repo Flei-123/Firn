@@ -47,7 +47,9 @@ What is refused, with line and column:
 |---|---|
 | `type A = B` + `type B = A` | `the type alias 'A' refers to itself` |
 | `type Idx = u32` twice | `type alias 'Idx' is already declared` |
-| `type V[T] = Vec[T]` | `a type alias cannot have type parameters` (write the alias for ONE instantiation) |
+| `type V[T] = Vec[T]`, then `V` without `[..]` | `the generic type alias 'V' needs its type arguments` |
+| `type P[A, B] = (A, B)`, then `P[i32]` | `the generic type alias 'P' takes 2 type argument(s), found 1` |
+| `type A[T] = A[T]`, then `A[i32]` | `the type alias 'A' refers to itself` (at the use) |
 | `struct Point` + `type Point = u32` | `'Point' is the name of a struct and of a type alias` |
 | `Idx[3]` | `the type alias 'Idx' takes no type arguments` |
 | `impl Bytes { .. }` with `type Bytes = *mut u8` | `methods cannot be attached to the type alias 'Bytes'` |
@@ -56,10 +58,12 @@ What is refused, with line and column:
 
 ## Limits (stated, not hidden)
 
-* **No generic aliases.** `type V[T] = Vec[T]` is refused; the alias names one
-  instantiation (`type Vi = Vec[i32]`). A generic alias needs a substitution
-  at the use site that the instantiation machinery (`mono`) would have to
-  learn; nobody has needed it yet.
+* **A generic alias stays in its file.** `type V[T] = Vec[T]` works in every
+  type position of the declaring file (also inside generic functions and
+  types); it cannot be exported. A use `V[i32]` reads the target once more
+  with `T` declared as an alias for `i32` -- there is no substitution step
+  (`alias_generic.rs`, `alias_apply`). A generic alias with a multi-line
+  target is not supported by `firnc1` unless the lines end inside brackets.
 * **An alias is a name for a type position.** In an expression it is accepted
   as the name of a struct literal and nowhere else (`P { .. }`; not `P.new()`
   -- a method is called on a value).

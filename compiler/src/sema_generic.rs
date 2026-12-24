@@ -497,7 +497,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `[i32, u8]` — type arguments at a use site.
-    fn generic_args(&mut self) -> Option<Vec<TypeExpr>> {
+    pub(crate) fn generic_args(&mut self) -> Option<Vec<TypeExpr>> {
         if !self.expect(TokKind::LBracket, "at the start of the type arguments") {
             return None;
         }

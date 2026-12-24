@@ -19,6 +19,7 @@ mod pgo;
 mod blockorder;
 mod derive;
 mod alias;
+mod alias_generic;
 mod archsel;
 mod ast;
 mod ast_canon;

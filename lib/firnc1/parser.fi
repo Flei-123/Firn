@@ -1519,6 +1519,142 @@ fn lex_has_alias(lxp: u64) -> bool {
     return false
 }
 
+// r361: `[T, U] =` from the token `open` on -- the index of the token behind
+// the `=`, or 0 for anything but a list of distinct names.
+fn alias_target_at(p: *mut Parser, open: usize) -> usize {
+    var i: usize = open + 1
+    while i + 2 < (*p).n && kd(p, i) == A_IDENT {
+        var j: usize = open + 1
+        while j < i {
+            if nr_at(p, j) == nr_at(p, i) { return 0 }
+            j = j + 2
+        }
+        if kd(p, i + 1) == A_RBRACKET {
+            if kd(p, i + 2) == A_ASSIGN { return i + 3 }
+            return 0
+        }
+        if kd(p, i + 1) != A_COMMA { return 0 }
+        i = i + 2
+    }
+    return 0
+}
+
+// Does the declaration number `i` have type parameters? (A bound template
+// parameter has no head.)
+fn alias_is_generic(p: *mut Parser, i: usize) -> bool {
+    let head: u32 = vec_at[u32](&(*p).al_head, i)
+    return head != NONE && kd(p, head as usize + 2) == A_LBRACKET
+}
+
+// r361: a generic target is not read at its declaration, so the item is left
+// by its shape: up to the next line (or `;`) outside of brackets.
+fn alias_skip_generic(p: *mut Parser, target: usize) {
+    var depth: i64 = 0
+    (*p).pos = target
+    while (*p).pos < (*p).n {
+        let k: u32 = kd(p, (*p).pos)
+        if depth == 0 && (*p).pos > target && (line_start(p) || k == A_SEMI) {
+            return
+        }
+        if k == A_LPAREN || k == A_LBRACKET || k == A_LBRACE {
+            depth = depth + 1
+        } else if k == A_RPAREN || k == A_RBRACKET || k == A_RBRACE {
+            depth = depth - 1
+        }
+        (*p).pos = (*p).pos + 1
+    }
+}
+
+fn alias_bind_entry(p: *mut Parser, name: u32, t: u32) {
+    vec_push[u32](&(*p).al_name, name)
+    vec_push[u32](&(*p).al_head, NONE)
+    vec_push[u32](&(*p).al_pos, 0)
+    vec_push[u32](&(*p).al_end, 0)
+    vec_push[u32](&(*p).al_state, 2)
+    vec_push[u32](&(*p).al_node, t)
+    vec_push[u32](&(*p).al_bad, 0)
+}
+
+fn alias_unbind(p: *mut Parser, keep: usize) {
+    while vec_len[u32](&(*p).al_name) > keep {
+        vec_pop[u32](&(*p).al_name)
+        vec_pop[u32](&(*p).al_head)
+        vec_pop[u32](&(*p).al_pos)
+        vec_pop[u32](&(*p).al_end)
+        vec_pop[u32](&(*p).al_state)
+        vec_pop[u32](&(*p).al_node)
+        vec_pop[u32](&(*p).al_bad)
+    }
+}
+
+// Reads the target of the generic alias `i` with its parameters bound to
+// `targs`; `false`: the number of arguments is wrong. Bindings of a template
+// or an outer expansion are hidden meanwhile: a target sees only its own.
+fn alias_read_bound(p: *mut Parser, i: usize, targs: *mut Vec[u32], out: *mut u32) -> bool {
+    var hidden: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&hidden)
+    let keep: usize = vec_len[u32](&(*p).al_name)
+    for j in 0 as usize..keep {
+        if vec_at[u32](&(*p).al_head, j) == NONE && vec_at[u32](&(*p).al_bad, j) == 0 {
+            vec_set[u32](&(*p).al_bad, j, 1)
+            vec_push[u32](&hidden, j as u32)
+        }
+    }
+    var at: usize = vec_at[u32](&(*p).al_head, i) as usize + 3
+    var n: usize = 0
+    while kd(p, at) == A_IDENT {
+        if n < vec_len[u32](targs) {
+            alias_bind_entry(p, nr_at(p, at), vec_at[u32](targs, n))
+        }
+        n = n + 1
+        at = at + 2
+    }
+    let fits: bool = n == vec_len[u32](targs)
+    if fits {
+        vec_set[u32](&(*p).al_state, i, 1)
+        let save_pos: usize = (*p).pos
+        let save_parens: usize = (*p).parens
+        (*p).pos = vec_at[u32](&(*p).al_pos, i) as usize
+        (*p).parens = 0
+        *out = ty(p)
+        (*p).pos = save_pos
+        (*p).parens = save_parens
+        vec_set[u32](&(*p).al_state, i, 0)
+    }
+    alias_unbind(p, keep)
+    for j in 0 as usize..vec_len[u32](&hidden) {
+        vec_set[u32](&(*p).al_bad, vec_at[u32](&hidden, j) as usize, 0)
+    }
+    return fits
+}
+
+// r361 (alias_generic.rs::expand): the use `V[..]` of a generic alias; the
+// name has been read, it stands at `name_at`.
+fn alias_apply(p: *mut Parser, i: usize, name_at: u64) -> u32 {
+    if vec_at[u32](&(*p).al_state, i) == 1 {
+        var mc: [u8; 37] = "a generic type alias refers to itself"
+        par_complain_at(p, name_at, (&mc[0]) as u64, 37)
+        return ast.NOTHING
+    }
+    if !actual(p, A_LBRACKET) {
+        var mn: [u8; 44] = "this generic type alias needs type arguments"
+        par_complain_at(p, name_at, (&mn[0]) as u64, 44)
+        return ast.NOTHING
+    }
+    var targs: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&targs)
+    if !ty_args(p, &targs) {
+        return ast.NOTHING
+    }
+    var out: u32 = ast.NOTHING
+    if !alias_read_bound(p, i, &targs, &out) {
+        var mw: [u8; 50] = "wrong number of type arguments for this type alias"
+        par_complain_at(p, name_at, (&mw[0]) as u64, 50)
+        return ast.NOTHING
+    }
+    return out
+}
+
 // Index of the alias `q` (final spelling) of THIS file, or -1. A "bad"
 // entry never answers: of two declarations the first one counts.
 fn alias_find(p: *mut Parser, q: u32) -> i64 {
@@ -1570,6 +1706,10 @@ fn alias_resolve(p: *mut Parser, i: usize) {
 // alias, `ALIAS_FAIL` = an alias that is broken (the error is counted).
 fn alias_lookup(p: *mut Parser, q: u32) -> u32 {
     let i: i64 = alias_find(p, q)
+    if i >= 0 && alias_is_generic(p, i as usize) {
+        // no type without arguments (`alias_apply` is the way to use it)
+        return NONE
+    }
     if i >= 0 {
         alias_resolve(p, i as usize)
         let st: u32 = vec_at[u32](&(*p).al_state, i as usize)
@@ -1590,14 +1730,28 @@ fn alias_lookup(p: *mut Parser, q: u32) -> u32 {
 }
 
 #[no_inline]
-fn alias_declare(p: *mut Parser, i: usize) {
+fn alias_declare(p: *mut Parser, i: usize, target: usize) {
     vec_push[u32](&(*p).al_name, renamed(p, nr_at(p, i + 1)))
     vec_push[u32](&(*p).al_head, i as u32)
-    vec_push[u32](&(*p).al_pos, (i + 3) as u32)
-    vec_push[u32](&(*p).al_end, (i + 3) as u32)
+    vec_push[u32](&(*p).al_pos, target as u32)
+    vec_push[u32](&(*p).al_end, target as u32)
     vec_push[u32](&(*p).al_state, 0)
     vec_push[u32](&(*p).al_node, ast.NOTHING)
     vec_push[u32](&(*p).al_bad, 0)
+}
+
+// Declares the alias at `i`, if one stands there.
+fn alias_found(p: *mut Parser, i: usize) {
+    let head: u32 = alias_head_at(p, i)
+    var target: usize = 0
+    if head == 1 {
+        target = i + 3
+    } else if head == 2 {
+        target = alias_target_at(p, i + 2)
+    }
+    if target != 0 {
+        alias_declare(p, i, target)
+    }
 }
 
 // Finds the declarations of this file (top level only) and reads all of
@@ -1620,8 +1774,8 @@ fn alias_search(p: *mut Parser) {
         let k: u32 = *((kinds +% i as u64 *% 4) as *mut u32)
         if k == A_IDENT {
             let wn: u32 = *((nrs +% i as u64 *% 4) as *mut u32)
-            if wn == nr_type32 && depth == 0 && alias_head_at(p, i) == 1 {
-                alias_declare(p, i)
+            if wn == nr_type32 && depth == 0 {
+                alias_found(p, i)
             }
         } else if k == A_LBRACE {
             depth = depth + 1
@@ -1660,21 +1814,22 @@ fn alias_search(p: *mut Parser) {
     }
     var r: usize = 0
     while r < cnt {
-        alias_resolve(p, r)
+        if !alias_is_generic(p, r) {
+            alias_resolve(p, r)
+        }
         r = r + 1
     }
 }
 
 // The item `type NAME = T` itself: read already, skip over it.
 fn alias_item(p: *mut Parser) {
-    if alias_head_at(p, (*p).pos) == 2 {
-        // `type V[T] = ...`: no generic aliases
-        complain(p)
-        return
-    }
     var i: usize = 0
     while i < vec_len[u32](&(*p).al_head) {
         if vec_at[u32](&(*p).al_head, i) as usize == (*p).pos {
+            if alias_is_generic(p, i) {
+                alias_skip_generic(p, vec_at[u32](&(*p).al_pos, i) as usize)
+                return
+            }
             let e: usize = vec_at[u32](&(*p).al_end, i) as usize
             if e > (*p).pos {
                 (*p).pos = e
@@ -1883,6 +2038,7 @@ fn ty_inner(p: *mut Parser) -> u32 {
         return ast.ty_new(par_tree(p), ast.T_ARR, elem, len)
     }
     if actual(p, A_IDENT) {
+        let name_at: u64 = at_pos(p, 0)
         let nr: u32 = tok_nr(p, 0)
         next_bump(p)
         if has_if(p) && actual(p, A_COLON) && near(p, 1) == A_COLON && near(p, 2) == A_IDENT {
@@ -2026,8 +2182,12 @@ fn ty_inner(p: *mut Parser) -> u32 {
                 next_bump(p)
             }
         }
-        // `Idx[3]` with `type Idx = ...`: an alias takes no type arguments
-        if actual(p, A_LBRACKET) && alias_find(p, renamed(p, gnr)) >= 0 {
+        let ai: i64 = alias_find(p, renamed(p, gnr))
+        if ai >= 0 && alias_is_generic(p, ai as usize) {
+            return alias_apply(p, ai as usize, name_at)
+        }
+        // `Idx[3]` with `type Idx = ...`: a plain alias takes no type arguments
+        if actual(p, A_LBRACKET) && ai >= 0 {
             complain(p)
             return ast.NOTHING
         }
@@ -10051,13 +10211,7 @@ fn par_alias_bind(p: *mut Parser, name: u32, t: u32) {
     if alias_find(p, name) >= 0 {
         return
     }
-    vec_push[u32](&(*p).al_name, name)
-    vec_push[u32](&(*p).al_head, NONE)
-    vec_push[u32](&(*p).al_pos, 0)
-    vec_push[u32](&(*p).al_end, 0)
-    vec_push[u32](&(*p).al_state, 2)
-    vec_push[u32](&(*p).al_node, t)
-    vec_push[u32](&(*p).al_bad, 0)
+    alias_bind_entry(p, name, t)
 }
 
 fn par_type(p: *mut Parser) -> u32 { return ty(p) }

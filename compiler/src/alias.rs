@@ -33,7 +33,8 @@
 //!
 //! ## Limits (documented, not hidden)
 //!
-//! * A generic alias (`type V[T] = Vec[T]`) is refused with an error.
+//! * A generic alias (`type V[T] = Vec[T]`, `alias_generic.rs`) is visible in
+//!   its own file only.
 //! * An alias is a name for a TYPE position. In an expression it is
 //!   accepted as a struct literal name (`P { x: 1 }` when `P` names a
 //!   struct); `impl P { ... }` on an alias is refused (write `impl Target`).
@@ -65,6 +66,8 @@ struct Entry {
     /// token index behind the target type (valid once resolved)
     end: usize,
     state: State,
+    /// type parameters of a generic alias (`alias_generic.rs`), else empty
+    params: Vec<String>,
     /// the target, with the aliases of the SAME file already replaced
     ty: Option<TypeExpr>,
     /// declared twice or clashing with a struct: still read (to know where
@@ -96,6 +99,8 @@ pub(crate) fn decls_of_file(file: u32) -> Vec<(String, TypeExpr, Span)> {
             .get(&file)
             .map(|v| {
                 v.iter()
+                    // a generic alias has no type on its own and stays in its file
+                    .filter(|e| e.params.is_empty())
                     .filter_map(|e| e.ty.clone().map(|t| (e.name.clone(), t, e.span)))
                     .collect()
             })
@@ -137,16 +142,21 @@ pub(crate) fn hook_begin(p: &mut Parser) {
             continue;
         }
         if let Some((name, span)) = alias_head_at(p.toks, i) {
-            // `type V[T] = ...` is reported when the item is reached.
-            if !matches!(p.toks.get(i + 2).map(|t| &t.kind), Some(TokKind::Assign)) {
-                continue;
-            }
+            let (params, pos) = match p.toks.get(i + 2).map(|t| &t.kind) {
+                Some(TokKind::Assign) => (Vec::new(), i + 3),
+                // a malformed list is reported when the item is reached
+                _ => match crate::alias_generic::params_at(p.toks, i + 2) {
+                    Some(x) => x,
+                    None => continue,
+                },
+            };
             found.push(Entry {
                 name,
                 span,
-                pos: i + 3,
-                end: i + 3,
+                pos,
+                end: pos,
                 state: State::New,
+                params,
                 ty: None,
                 bad: false,
             });
@@ -220,15 +230,38 @@ pub(crate) fn hook_begin(p: &mut Parser) {
 
 /// Parses the target of the alias `i` of `file` (once).
 fn resolve(p: &mut Parser, file: u32, i: usize) {
-    let (state, pos) = REG.with(|r| {
+    let (state, pos, generic) = REG.with(|r| {
         let reg = r.borrow();
         let e = &reg.files[&file][i];
-        (e.state, e.pos)
+        (e.state, e.pos, !e.params.is_empty())
     });
     if state != State::New {
         return;
     }
     set_state(file, i, State::Visiting);
+    // `Vec[T]` in a generic target is no instantiation yet
+    if generic {
+        crate::sema_generic::enter_template();
+    }
+    let (t, end) = read_type_at(p, pos);
+    if generic {
+        crate::sema_generic::leave_template();
+    }
+    REG.with(|r| {
+        let mut reg = r.borrow_mut();
+        if let Some(e) = reg.files.get_mut(&file).and_then(|v| v.get_mut(i)) {
+            // A cycle marks the entry `Failed` while it is still `Visiting`.
+            if e.state == State::Visiting {
+                e.state = if t.is_some() && !e.bad { State::Done } else { State::Failed };
+                e.ty = if e.bad { None } else { t };
+            }
+            e.end = end;
+        }
+    });
+}
+
+/// Reads a type from the token `pos` on and leaves the cursor where it was.
+fn read_type_at(p: &mut Parser, pos: usize) -> (Option<TypeExpr>, usize) {
     let saved = (
         p.pos,
         p.recovering,
@@ -249,17 +282,65 @@ fn resolve(p: &mut Parser, file: u32, i: usize) {
     p.infer_len_ok = saved.3;
     p.no_struct_lit = saved.4;
     p.paren_depth = saved.5;
+    (t, end)
+}
+
+/// Parameters, target position and "is being expanded" of a generic alias.
+pub(crate) fn generic_entry(file: u32, i: usize) -> (Vec<String>, usize, bool) {
+    REG.with(|r| {
+        let reg = r.borrow();
+        let e = &reg.files[&file][i];
+        (e.params.clone(), e.pos, e.state == State::Visiting)
+    })
+}
+
+/// Reads the target of the generic alias `i` with its parameters declared as
+/// aliases for the arguments. The bindings of an outer expansion are taken out
+/// meanwhile: a target sees only its own parameters.
+pub(crate) fn read_bound(p: &mut Parser, i: usize, pos: usize, bound: Vec<(String, TypeExpr)>) -> Option<TypeExpr> {
+    let file = p.file;
+    let before = generic_state(file, i);
+    set_state(file, i, State::Visiting);
+    let outer = swap_bindings(file, bound.into_iter().map(|(n, t)| binding(n, t)).collect());
+    let (t, _) = read_type_at(p, pos);
+    swap_bindings(file, outer);
+    set_state(file, i, before);
+    t
+}
+
+fn generic_state(file: u32, i: usize) -> State {
+    REG.with(|r| r.borrow().files[&file][i].state)
+}
+
+/// Marks the temporary entry of a bound type parameter.
+const BINDING: usize = usize::MAX;
+
+fn binding(name: String, ty: TypeExpr) -> Entry {
+    let span = Span::new(0, 0, 0);
+    Entry { name, span, pos: BINDING, end: 0, state: State::Done, params: Vec::new(), ty: Some(ty), bad: false }
+}
+
+/// Replaces the bindings of `file` with `new`, returns the old ones.
+fn swap_bindings(file: u32, new: Vec<Entry>) -> Vec<Entry> {
     REG.with(|r| {
         let mut reg = r.borrow_mut();
-        if let Some(e) = reg.files.get_mut(&file).and_then(|v| v.get_mut(i)) {
-            // A cycle marks the entry `Failed` while it is still `Visiting`.
-            if e.state == State::Visiting {
-                e.state = if t.is_some() && !e.bad { State::Done } else { State::Failed };
-                e.ty = if e.bad { None } else { t };
-            }
-            e.end = end;
-        }
-    });
+        let entries = reg.files.entry(file).or_default();
+        let at = entries.iter().position(|e| e.pos == BINDING).unwrap_or(entries.len());
+        let old = entries.split_off(at);
+        entries.extend(new);
+        old
+    })
+}
+
+/// Index of the alias `name` of `file`; a bound parameter covers a
+/// declaration of the same name.
+fn find(file: u32, name: &str) -> Option<usize> {
+    REG.with(|r| r.borrow().files.get(&file).and_then(|v| v.iter().rposition(|e| e.name == name)))
+}
+
+/// Like `find`, for the places that take a plain alias only.
+fn find_plain(file: u32, name: &str) -> Option<usize> {
+    find(file, name).filter(|&i| generic_entry(file, i).0.is_empty())
 }
 
 fn set_state(file: u32, i: usize, s: State) {
@@ -282,21 +363,19 @@ pub(crate) enum Use {
 /// type name that has just been read at `sp`.
 pub(crate) fn hook_use(p: &mut Parser, name: &str, sp: Span) -> Use {
     let file = p.file;
-    let found = REG.with(|r| {
-        r.borrow()
-            .files
-            .get(&file)
-            .and_then(|v| v.iter().position(|e| e.name == name))
-    });
+    let found = find(file, name);
     let i = match found {
         Some(i) => i,
         None => return Use::NotAlias,
     };
+    if !generic_entry(file, i).0.is_empty() {
+        return crate::alias_generic::expand(p, i, name, sp);
+    }
     if p.at(&TokKind::LBracket) {
         p.dg.error_note(
             sp,
             format!("the type alias '{}' takes no type arguments", name),
-            "a generic alias (`type V[T] = Vec[T]`) does not exist; write the alias for the instantiation (`type Vi = Vec[i32]`)",
+            "declare the parameters to pass some on: `type V[T] = Vec[T]`",
         );
         p.recovering = true;
         return Use::Failed;
@@ -332,12 +411,7 @@ pub(crate) fn hook_use(p: &mut Parser, name: &str, sp: Span) -> Use {
 /// target's (a qualified `m.Item` is left to the renamer).
 pub(crate) fn hook_struct_name(p: &mut Parser, name: String, sp: Span) -> String {
     let file = p.file;
-    let found = REG.with(|r| {
-        r.borrow()
-            .files
-            .get(&file)
-            .and_then(|v| v.iter().position(|e| e.name == name))
-    });
+    let found = find_plain(file, &name);
     let i = match found {
         Some(i) => i,
         None => return name,
@@ -368,12 +442,7 @@ pub(crate) fn hook_struct_name(p: &mut Parser, name: String, sp: Span) -> String
 /// composite type itself — `size_of[*mut u8]` does not parse either).
 pub(crate) fn hook_plain_name(p: &mut Parser, name: String, sp: Span) -> String {
     let file = p.file;
-    let found = REG.with(|r| {
-        r.borrow()
-            .files
-            .get(&file)
-            .and_then(|v| v.iter().position(|e| e.name == name))
-    });
+    let found = find_plain(file, &name);
     let i = match found {
         Some(i) => i,
         None => return name,
@@ -405,12 +474,7 @@ pub(crate) fn hook_plain_name(p: &mut Parser, name: String, sp: Span) -> String 
 /// `None` = refused, reported.
 pub(crate) fn hook_impl_name(p: &mut Parser, name: String, sp: Span) -> Option<String> {
     let file = p.file;
-    let found = REG.with(|r| {
-        r.borrow()
-            .files
-            .get(&file)
-            .and_then(|v| v.iter().position(|e| e.name == name))
-    });
+    let found = find_plain(file, &name);
     let i = match found {
         Some(i) => i,
         None => return Some(name),
@@ -441,19 +505,24 @@ pub(crate) fn hook_item(p: &mut Parser) -> bool {
     if alias_head_at(p.toks, p.pos).is_none() {
         return false;
     }
-    if !matches!(p.toks.get(p.pos + 2).map(|t| &t.kind), Some(TokKind::Assign)) {
-        let sp = p.toks[p.pos + 1].span;
-        p.dg.error_note(
-            sp,
-            "a type alias cannot have type parameters".to_string(),
-            "write the alias for one instantiation: `type Vi = Vec[i32]`".to_string(),
-        );
-        p.recovering = false;
-        p.sync_item();
-        return true;
-    }
+    let target = match p.toks.get(p.pos + 2).map(|t| &t.kind) {
+        Some(TokKind::Assign) => p.pos + 3,
+        _ => match crate::alias_generic::params_at(p.toks, p.pos + 2) {
+            Some((_, at)) => at,
+            None => {
+                let sp = p.toks[p.pos + 1].span;
+                p.dg.error_note(
+                    sp,
+                    "the type parameters of this alias are not a list of distinct names".to_string(),
+                    "write `type V[T] = Vec[T]`".to_string(),
+                );
+                p.recovering = false;
+                p.sync_item();
+                return true;
+            }
+        },
+    };
     let file = p.file;
-    let target = p.pos + 3;
     let end = REG.with(|r| {
         r.borrow()
             .files

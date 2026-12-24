@@ -1234,6 +1234,7 @@ type Row = [Idx; 4]
 type Cb = fn(Idx) -> Idx
 type Vi = Vec[i32]
 type Span2 = core.Span
+type Pair[A, B] = (A, B)
 ```
 
 `type Name = Type` is another name for the **same** type -- not a new type.
@@ -1242,9 +1243,11 @@ type Span2 = core.Span
 alias, a module may export one (`export { Idx }`, used as `m.Idx`), and
 `P { .. }` / `impl P { .. }` with `type P = Point` mean `Point`. An alias is
 replaced while the program is read, so nothing after the parser knows it.
-Refused: a cycle, a second declaration, a type parameter (`type V[T] = ..`),
-the name of a struct of the same file, type arguments at a use, methods on an
-alias for a pointer or an array. `type` is not a keyword; it starts an item
+A **generic alias** (`type V[T] = Vec[T]`, r361) is used with its arguments
+(`V[i32]`) in any type position of its own file; it is not exported.
+Refused: a cycle, a second declaration, the name of a struct of the same
+file, type arguments for a plain alias, a wrong number of them for a generic
+one, methods on an alias for a pointer or an array. `type` is not a keyword; it starts an item
 and nothing else. See `docs/TYPE_ALIASES.md`; proof in
 `tests/2400_type_alias.fi`, `tests/2401_type_alias_module.fi`,
 `tests/neg/2400..2407_alias_*.fi` and `tools/typealias/run.sh` (both compilers).
