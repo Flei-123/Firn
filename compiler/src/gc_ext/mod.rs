@@ -122,6 +122,26 @@ mod tests {
         }
     }
 
+    // One copy per item: an overlay that only repeats the core, even with
+    // wrapping operators, drifts silently when the core gets a fix (r1819).
+    #[test]
+    fn certus_overlay_has_no_copies_of_core_items() {
+        let core = include_str!("../../../lib/gc/gc.fi");
+        let core_items = overlay::items(core);
+        for m in CERTUS {
+            for item in overlay::items(m.text) {
+                let copy = core_items.iter().any(|c| c.name == item.name && plain(&core[c.start..c.end]) == plain(&m.text[item.start..item.end]));
+                assert!(!copy, "certus overlay copies {} from gc.fi", item.name);
+            }
+        }
+    }
+
+    // Source text without comments, layout and the wrapping mark of + - *.
+    fn plain(src: &str) -> String {
+        let words: Vec<&str> = src.lines().map(|l| l.split("//").next().unwrap_or("")).flat_map(str::split_whitespace).collect();
+        words.join(" ").replace("+%", "+").replace("-%", "-").replace("*%", "*")
+    }
+
     #[test]
     fn certus_overlay_keeps_core_and_adds_api() {
         let core = include_str!("../../../lib/gc/gc.fi");
