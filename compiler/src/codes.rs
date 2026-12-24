@@ -13,11 +13,11 @@ const DRIVER: &str = "F0001";
 /// What a message without a registry line gets; `tools/diagcodes` rejects it.
 pub const UNCODED: &str = "F0000";
 
-const HOLE: &str = "{}";
+const SLOT: &str = "{}";
 
 /// The fixed octets of `pattern` if it matches `msg`, else `None`.
 fn fit(pattern: &str, msg: &str) -> Option<usize> {
-    let mut parts = pattern.split(HOLE);
+    let mut parts = pattern.split(SLOT);
     let head = parts.next().unwrap_or("");
     let mut rest = msg.strip_prefix(head)?;
     let mut fixed = head.len();
@@ -115,7 +115,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn holes_match_any_text() {
+    fn slots_match_any_text() {
         assert_eq!(fit("unknown name '{}'", "unknown name 'y'"), Some(15));
         assert_eq!(fit("unknown name '{}'", "unknown field 'y'"), None);
         assert_eq!(fit("{} takes {} argument(s)", "'f' takes 2 argument(s)"), Some(19));

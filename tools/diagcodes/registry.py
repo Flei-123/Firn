@@ -11,7 +11,7 @@ REGISTRY = ROOT / "lib/diagnostics/codes.tsv"
 LOCK = ROOT / "tools/diagcodes/codes.lock"
 UNCODED = "F0000"
 DRIVER = "F0001"
-HOLE = "{}"
+SLOT = "{}"
 TITLE_MAX = 80
 
 
@@ -28,7 +28,7 @@ def entries(path=REGISTRY):
 
 def fit(pattern, msg):
     """The fixed length of `pattern` if it matches `msg`, else None."""
-    parts = pattern.split(HOLE)
+    parts = pattern.split(SLOT)
     if len(parts) == 1:
         return len(pattern) if msg == pattern else None
     if not msg.startswith(parts[0]):
@@ -61,7 +61,7 @@ def title_of(pattern):
 def generalize(msg):
     """Turns a message seen at run time into a pattern: names and numbers vary."""
     msg = re.sub(r"'[^' ]*(?: [^' ]+)?'", "'{}'", msg)
-    return re.sub(r"(?<![\w{])\d+(?![\w}])", HOLE, msg)
+    return re.sub(r"(?<![\w{])\d+(?![\w}])", SLOT, msg)
 
 
 def add(patterns):

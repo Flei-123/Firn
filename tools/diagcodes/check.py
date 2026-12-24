@@ -29,7 +29,7 @@ def format_errors(table):
             out.append("bad code %r" % code)
         if titles.setdefault(code, title) != title:
             out.append("%s has two meanings: %r and %r" % (code, titles[code], title))
-        fixed = len(pattern.replace(registry.HOLE, ""))
+        fixed = len(pattern.replace(registry.SLOT, ""))
         if fixed < MIN_FIXED:
             out.append("%s: pattern %r would match almost anything" % (code, pattern))
     return out
