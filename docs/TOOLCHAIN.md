@@ -88,4 +88,4 @@ Steps:
    whose `COMMIT` equals the pin (firnc1 is still built from `bin/firnc1.fi` of that commit).
 4. All consumers share one pin: `tools/pin/bump.sh VERSION` (docs/PIN-POLICY.md).
 4. Server: installed in `/root/.firn` from `/root/firn-publish/channels` (nightly 0.1.4808 on 03.11.), PATH via `/etc/profile.d/firn.sh`; stable needs a
-   green `tools/release/gate.sh` stamp.
+   green `tools/release/gate.sh` stamp. A run with `--stages` or `--no-fixpoint` writes `result=partial`, which does not open the channel.
