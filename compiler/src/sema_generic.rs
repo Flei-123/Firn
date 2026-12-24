@@ -662,7 +662,9 @@ impl<'a> Parser<'a> {
         self.cur_ret = saved_ret;
         self.recovering = false;
         self.finish_body(&ref_params, &mut body);
-        Some(FnDecl { name, params, ret, body, span: start, attrs: Vec::new(), extern_info: None, is_const: false })
+        // The template takes the attributes, else they would land on the next declaration.
+        let attrs = std::mem::take(&mut self.pending_attrs);
+        Some(FnDecl { name, params, ret, body, span: start, attrs, extern_info: None, is_const: false })
     }
 
     fn generic_struct_template(&mut self) {
@@ -719,7 +721,7 @@ impl<'a> Parser<'a> {
         self.recovering = false;
         REG.with(|r| r.borrow_mut().in_template -= 1);
         let decl =
-            StructDecl { name: name.clone(), fields, span: Parser::join(start, end), attrs: Vec::new() };
+            StructDecl { name: name.clone(), fields, span: Parser::join(start, end), attrs: std::mem::take(&mut self.pending_attrs) };
         let duplicate = REG.with(|r| {
             let mut reg = r.borrow_mut();
             if reg.structs.contains_key(&name) {

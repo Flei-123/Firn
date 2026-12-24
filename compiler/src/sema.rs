@@ -526,7 +526,7 @@ impl<'a> Checker<'a> {
             );
             return false;
         }
-        if a.args.len() != info.args {
+        if !crate::attrs::takes(info, a.args.len()) {
             self.dg.error(
                 a.span,
                 format!(
@@ -715,6 +715,7 @@ impl<'a> Checker<'a> {
             if crate::unsafety::is_marked(f.body.span) {
                 crate::unsafety::register_fn(&f.name);
             }
+            crate::deprecation::register(f);
             self.fns.insert(f.name.clone(), FnSig { params, ret });
         }
     }
@@ -2402,6 +2403,7 @@ constants declared before it, and '+ - * /'"
                     // value is the address of its function record; the type
                     // is read straight off the signature.
                     crate::impls::log_use(name);
+                    crate::deprecation::note_use(self.dg, name, e.span);
                     Type::Fn { params: sig.params, ret: Box::new(sig.ret) }
                 } else {
                     let hint = self.value_hint(name);
@@ -3217,6 +3219,7 @@ constants declared before it, and '+ - * /'"
         if crate::unsafety::is_unsafe_fn(name) {
             self.require_unsafe(espan, crate::unsafety::CALL_SITE);
         }
+        crate::deprecation::note_use(self.dg, name, espan);
         if args.len() != sig.params.len() {
             self.dg.error(
                 espan,

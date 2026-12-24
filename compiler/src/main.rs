@@ -72,6 +72,7 @@ mod stackguard;
 mod ct;
 mod diag;
 mod hints;
+mod deprecation;
 mod dwarf;
 mod dwarf_info;
 mod lsp;

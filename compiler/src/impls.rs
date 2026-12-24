@@ -103,6 +103,11 @@ thread_local! {
     static USES: std::cell::RefCell<(String, Vec<(String, String)>)> = Default::default();
 }
 
+/// The function whose body is being checked.
+pub(crate) fn current_function() -> String {
+    USES.with(|u| u.borrow().0.clone())
+}
+
 /// The type check of function `name` starts.
 pub(crate) fn log_enter(name: &str) {
     USES.with(|u| u.borrow_mut().0 = name.to_string());
@@ -277,6 +282,11 @@ fn impl_decl(p: &mut Parser, prog: &mut Program, is_for: bool) {
                 p.sync_item();
                 return;
             }
+            continue;
+        }
+        // Attributes of a method (attrs.rs); `fn_decl` takes them over.
+        if p.at(&TokKind::Hash) {
+            p.pending_attrs = p.attributes();
             continue;
         }
         if !p.at(&TokKind::KwFn) && !p.at_unsafe_fn() {
@@ -999,6 +1009,7 @@ pub(crate) fn hook_call(
     if crate::unsafety::is_unsafe_fn(&full) {
         ck.require_unsafe(espan, crate::unsafety::CALL_SITE);
     }
+    crate::deprecation::note_use(ck.dg, &full, espan);
     let sig = match hit.and_then(|f| ck.fns.get(&f)) {
         Some(s) => s.clone(),
         None => {

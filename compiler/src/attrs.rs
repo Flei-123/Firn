@@ -128,6 +128,13 @@ pub const ATTRS: &[AttrInfo] = &[
         what: "#[export_c] of a shared object: skip the entry guard that attaches an unattached host thread (r506); for exports that attach/detach themselves or sit on a hot path",
     },
     AttrInfo {
+        name: "deprecated",
+        target: Target::Func,
+        args: 1,
+        implemented: true,
+        what: "using the function warns: #[deprecated] or #[deprecated(\"use x\")] (deprecation.rs, docs/DEPRECATED.md)",
+    },
+    AttrInfo {
         name: "inline",
         target: Target::Func,
         args: 0,
@@ -236,6 +243,11 @@ pub const ATTRS: &[AttrInfo] = &[
 
 pub fn search(name: &str) -> Option<&'static AttrInfo> {
     ATTRS.iter().find(|a| a.name == name)
+}
+
+/// Number of arguments `a` accepts; the notice of `deprecated` may be left out.
+pub fn takes(a: &AttrInfo, count: usize) -> bool {
+    count == a.args || (count == 0 && a.name == crate::deprecation::ATTR)
 }
 
 /// Does the attribute fit this target?
@@ -347,6 +359,7 @@ mod tests {
                 "win_callback",
                 "export_c",
                 "no_host_guard",
+                "deprecated",
                 "inline",
                 "no_inline",
                 "allow_escape",

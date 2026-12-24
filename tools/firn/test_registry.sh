@@ -44,6 +44,12 @@ echo "// local" >> "$W/mathkit/src/mathkit.fi"
 check "publish refuses a dirty tree" refused "commit first" "$FI" publish "$W/mathkit"
 git -C "$W/mathkit" checkout -q .
 
+sed -i '/^edition/d' "$W/mathkit/firn.package"
+commit mathkit "drop edition" && push mathkit
+check "publish refuses a package without an edition" refused "no 'edition' line" "$FI" publish "$W/mathkit"
+sed -i 's/^version .*/&\nedition  2026/' "$W/mathkit/firn.package"
+commit mathkit "edition" && push mathkit
+
 ( cd "$W/textkit" && "$FI" add 'mathkit@^1' > /dev/null )
 check "publish a package with a registry dependency" release textkit 1.0.0
 ( cd "$W/report" && "$FI" add textkit > /dev/null )
@@ -92,7 +98,7 @@ check "a name that leaves the directory is refused" refused "bad package name" "
 printf 'keep\n' > "$W/victim"
 seed_hostile() {
     mkdir -p "$W/$1/src" && git init -q -b main "$W/$1"
-    printf 'package  %s\nversion  1.0.0\nsource   src\n' "$1" > "$W/$1/firn.package"
+    printf 'package  %s\nversion  1.0.0\nedition  2026\nsource   src\n' "$1" > "$W/$1/firn.package"
     printf 'fn nothing() {\n}\n' > "$W/$1/src/$1.fi"
 }
 seed_hostile evildeps

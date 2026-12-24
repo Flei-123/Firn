@@ -106,7 +106,7 @@ firn deps update geo              # resolves the stored requirement again (firn.
 
 `firn publish` checks before it writes:
 
-- `firn.package` has a valid `package` name and a `MAJOR.MINOR.PATCH` version, and no `needs` line leaves the package.
+- `firn.package` has a valid `package` name, a `MAJOR.MINOR.PATCH` version and an `edition` line, and no `needs` line leaves the package.
 - The working tree is clean and `HEAD` is already in the `origin` URL (`FIRN_PUBLISH_URL` overrides it). The checksum is computed from a fresh checkout of that commit, so it is the one consumers compute.
 - The version is not published yet, and the name does not belong to another URL.
 

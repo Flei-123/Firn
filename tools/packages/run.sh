@@ -295,6 +295,13 @@ else
     bad "firnc0 rc=$rc0 exit=$out0, firnc1 rc=$rc1 exit=$out1" "$(head -3 "$WORK/twoutil.0.err")" "$(head -3 "$WORK/twoutil.1.err")"
 fi
 
+# Every package keeps its own edition: a bad one in a dependency is found too.
+check "the edition of a dependency is validated (both compilers)"
+two_utils "$WORK/f_ed"
+printf 'edition  1999\n' >> "$WORK/f_ed/b/firn.package"
+beide depedition --package "$WORK/f_ed/app" -o "$WORK/f_ed.bin"
+expect_error depedition "unknown edition '1999'"
+
 # --- 14: `--package` on a library without an entry point -------------------
 
 check "a library without 'start' cannot be built"
@@ -739,6 +746,17 @@ if [ "$(cat "$WORK/repolock.0.rc")" != 0 ] || [ "$(cat "$WORK/repolock.1.rc")" !
         "run 'firnc --package demos/packages/app --lock' after a change to the demo"
 else
     good
+fi
+
+# --- `#[deprecated]` (r1548): the same warnings in both compilers ---------
+check "deprecation warnings are the same in both compilers"
+beide deprecated tests/7722_deprecated.fi -o "$WORK/deprecated.bin"
+if [ "$(cat "$WORK/deprecated.0.rc")$(cat "$WORK/deprecated.1.rc")" = 00 ] \
+    && [ "$(grep -c "warning: '.*' is deprecated" "$WORK/deprecated.0.err")" = 5 ] \
+    && cmp -s "$WORK/deprecated.0.err" "$WORK/deprecated.1.err"; then
+    good
+else
+    bad "0: $(head -3 "$WORK/deprecated.0.err")" "1: $(head -3 "$WORK/deprecated.1.err")"
 fi
 
 # --- the package commands of the `firn` driver ----------------------------
