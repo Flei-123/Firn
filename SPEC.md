@@ -1353,6 +1353,26 @@ Changing the `as` precedence would silently change the meaning of accepted
 programs such as `*a as *mut u8`, so it is a (B) item and is NOT done; the
 parenthesised spellings above are the stable forms.
 
+### 12.12 Keys, operator methods, local functions, private members (wave 25)
+
+- **Keys.** `Map[K, V]` and `Set[K]` take every `K` with equality and a hash:
+  integers, `bool`, `char`, `str`, pointers, tuples of keys and types with
+  `#[derive(Eq, Hash)]` (or hand-written `eq` and `hash`). Anything else is the
+  error `a 'Map' or 'Set' key needs eq and hash`. `V` is any type. A `str` key
+  is stored as the view it is; `std.dict` copies its keys.
+- **Access.** `m[k]` reads and panics when `k` is missing, `m[k] = v` sets,
+  `m.get_opt(k)` is an `Option[V]`. With a declared type a brace literal builds
+  the collection: `let m: Map[str, i32] = {"a": 1}`.
+- **Operator methods** (`docs/OPERATORS.md`): `% & | ^ << >>` call `rem bitand
+  bitor bitxor shl shr`; `a op= b` calls `<op>_assign` when the type has it;
+  `a[i]` calls `index` (or `index_ref`), `a[i] = v` calls `set_index`.
+- **Local functions.** `fn` may stand in a block. It captures nothing, is
+  visible from its declaration to the end of the block, may call itself and
+  takes no type parameters. A `let` of the same name is an error.
+- **Discard.** `_ = e` evaluates `e` and drops the result, also an error union.
+- **`priv`.** A struct field or a method marked `priv` is usable only in the
+  module that declares it; the default stays public.
+
 ### 12.1 The grammar of the v0 subset (EBNF)
 
 This is the grammar that `firnc0` **really** implements. The extensions from

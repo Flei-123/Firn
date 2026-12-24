@@ -60,6 +60,7 @@ pub(crate) struct Typed<'a> {
     pub(crate) fns: &'a HashMap<String, FnSig>,
     pub(crate) next: &'a mut u32,
     pub(crate) rewritten: &'a mut usize,
+    pub(crate) untyped: &'a mut usize,
     pub(crate) dg: &'a mut crate::diag::Diags,
 }
 
@@ -82,8 +83,11 @@ impl Typed<'_> {
         impls::target_of(self.tcx, self.fns, method, t).is_some()
     }
 
-    fn index_methods(&self, base: &Expr) -> Option<Methods> {
-        let t = self.ty(base)?;
+    fn index_methods(&mut self, base: &Expr) -> Option<Methods> {
+        let Some(t) = self.ty(base) else {
+            *self.untyped += 1;
+            return None;
+        };
         if !matches!(t, Type::Struct(_)) || crate::strtype::is_str_like(&t) {
             return None;
         }

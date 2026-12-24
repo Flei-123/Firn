@@ -381,6 +381,24 @@ fn map_reserve[K, V](m: *mut Map[K, V], n: usize) -> bool {
     return map_grow[K, V](m, (n + (*m).len) * 4 / 3 + 1)
 }
 
+// Adds a key that is known to be absent.
+fn map_add[K, V](m: *mut Map[K, V], k: K, v: V) -> bool {
+    unsafe {
+        // Load limit 3/4, tombstones count too: they occupy a slot the probe loop
+        // has to walk through. Without that, a table that is constantly inserted
+        // into and deleted from degenerates into a linear scan.
+        if ((*m).len + (*m).dead + 1) * 4 > (*m).cap * 3 {
+            if !map_grow[K, V](m, (*m).len * 2 + 8) {
+                return false
+            }
+        }
+        let i: u64 = map_claim[K, V](m, map_hash[K](k))
+        *(((*m).key +% i *% size_of[K]() as u64) as *mut K) = k
+        *(((*m).values +% i *% size_of[V]() as u64) as *mut V) = v
+        return true
+    }
+}
+
 // Stores or overwrites. `false` means: out of memory.
 fn map_set[K, V](m: *mut Map[K, V], k: K, v: V) -> bool {
     unsafe {
@@ -394,15 +412,7 @@ fn map_set[K, V](m: *mut Map[K, V], k: K, v: V) -> bool {
         // Load limit 3/4, tombstones count too: they occupy a slot the probe loop
         // has to walk through. Without that, a table that is constantly inserted
         // into and deleted from degenerates into a linear scan.
-        if ((*m).len + (*m).dead + 1) * 4 > (*m).cap * 3 {
-            if !map_grow[K, V](m, (*m).len * 2 + 8) {
-                return false
-            }
-        }
-        let i: u64 = map_claim[K, V](m, map_hash[K](k))
-        *(((*m).key +% i *% size_of[K]() as u64) as *mut K) = k
-        *(((*m).values +% i *% size_of[V]() as u64) as *mut V) = v
-        return true
+        return map_add[K, V](m, k, v)
     }
 }
 
@@ -520,7 +530,7 @@ fn map_set_if_new[K, V](m: *mut Map[K, V], k: K, v: V,
     if map_find[K, V](m, k) < (*m).cap {
         return true
     }
-    if !map_set[K, V](m, k, v) {
+    if !map_add[K, V](m, k, v) {
         return false
     }
     *inserted = true
@@ -721,16 +731,18 @@ fn set_slot_key[K](s: *mut Set[K], i: usize) -> K {
 
 // The octets of one `BMap` key. A stored key points into the blob of its map,
 // a lookup key at whatever the caller handed in.
+// packed: 12 bytes per slot, the length of a byte key fits in 32 bits
+#[packed]
 struct ByteKey {
     p: u64,
-    n: usize,
+    n: u32,
 }
 
 impl ByteKey {
     fn eq(*self, o: ByteKey) -> bool {
-        return self.n == o.n && (o.n == 0 || rt.mem_eq(self.p, o.p, o.n))
+        return self.n == o.n && (o.n == 0 || rt.mem_eq(self.p, o.p, o.n as usize))
     }
-    fn hash(*self) -> u64 { return hash.hash_bytes(self.p, self.n) }
+    fn hash(*self) -> u64 { return hash.hash_bytes(self.p, self.n as usize) }
 }
 
 struct BMap[V] {
@@ -801,7 +813,7 @@ fn bmap_key_len[V: Scalar](m: *mut BMap[V], i: usize) -> usize {
         if i >= (*m).m.cap {
             return 0
         }
-        return (*bmap_slot_key[V](m, i)).n
+        return (*bmap_slot_key[V](m, i)).n as usize
     }
 }
 
@@ -840,7 +852,7 @@ fn bmap_repack[V: Scalar](m: *mut BMap[V], more: usize) -> bool {
         var live: usize = 0
         var i: usize = bmap_next[V](m, 0)
         while i < (*m).m.cap {
-            live = live + (*bmap_slot_key[V](m, i)).n
+            live = live + (*bmap_slot_key[V](m, i)).n as usize
             i = bmap_next[V](m, i + 1)
         }
         var want: usize = 256
@@ -855,9 +867,9 @@ fn bmap_repack[V: Scalar](m: *mut BMap[V], more: usize) -> bool {
         i = bmap_next[V](m, 0)
         while i < (*m).m.cap {
             let k: *mut ByteKey = bmap_slot_key[V](m, i)
-            rt.mem_copy(fresh + at as u64, (*k).p, (*k).n)
+            rt.mem_copy(fresh + at as u64, (*k).p, (*k).n as usize)
             (*k).p = fresh + at as u64
-            at = at + (*k).n
+            at = at + (*k).n as usize
             i = bmap_next[V](m, i + 1)
         }
         if (*m).blob_cap > 0 {
@@ -888,7 +900,7 @@ fn bmap_reserve[V: Scalar](m: *mut BMap[V], n: usize) -> bool {
 
 // The slot of a key, `cap` if it is not there.
 fn bmap_find[V: Scalar](m: *mut BMap[V], p: u64, n: usize) -> usize {
-    unsafe { return map_find[ByteKey, V](&(*m).m, ByteKey { p: p, n: n }) }
+    unsafe { return map_find[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }) }
 }
 
 // Adds a key that is known to be new: copies its octets into the blob.
@@ -906,7 +918,7 @@ fn bmap_insert[V: Scalar](m: *mut BMap[V], p: u64, n: usize, v: V) -> bool {
         let at: u64 = (*m).blob + (*m).blob_len as u64
         rt.mem_copy(at, p, n)
         (*m).blob_len = (*m).blob_len + n
-        return map_set[ByteKey, V](&(*m).m, ByteKey { p: at, n: n }, v)
+        return map_add[ByteKey, V](&(*m).m, ByteKey { p: at, n: n as u32 }, v)
     }
 }
 
@@ -920,15 +932,15 @@ fn bmap_set[V: Scalar](m: *mut BMap[V], p: u64, n: usize, v: V) -> bool {
 }
 
 fn bmap_get[V: Scalar](m: *mut BMap[V], p: u64, n: usize) -> V {
-    unsafe { return map_get[ByteKey, V](&(*m).m, ByteKey { p: p, n: n }) }
+    unsafe { return map_get[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }) }
 }
 
 fn bmap_get_or[V: Scalar](m: *mut BMap[V], p: u64, n: usize, default: V) -> V {
-    unsafe { return map_get_or[ByteKey, V](&(*m).m, ByteKey { p: p, n: n }, default) }
+    unsafe { return map_get_or[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }, default) }
 }
 
 fn bmap_get_if[V: Scalar](m: *mut BMap[V], p: u64, n: usize, out: *mut V) -> bool {
-    unsafe { return map_get_if[ByteKey, V](&(*m).m, ByteKey { p: p, n: n }, out) }
+    unsafe { return map_get_if[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }, out) }
 }
 
 fn bmap_has[V: Scalar](m: *mut BMap[V], p: u64, n: usize) -> bool {
@@ -938,11 +950,11 @@ fn bmap_has[V: Scalar](m: *mut BMap[V], p: u64, n: usize) -> bool {
 // VALID ONLY until the table grows the next time -- same contract as
 // `map_value_address`.
 fn bmap_value_address[V: Scalar](m: *mut BMap[V], p: u64, n: usize) -> u64 {
-    unsafe { return map_value_address[ByteKey, V](&(*m).m, ByteKey { p: p, n: n }) }
+    unsafe { return map_value_address[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }) }
 }
 
 fn bmap_delete[V: Scalar](m: *mut BMap[V], p: u64, n: usize) -> bool {
-    unsafe { return map_delete[ByteKey, V](&(*m).m, ByteKey { p: p, n: n }) }
+    unsafe { return map_delete[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }) }
 }
 
 fn bmap_take[V: Scalar](m: *mut BMap[V], p: u64, n: usize, out: *mut V) -> bool {
@@ -991,7 +1003,7 @@ fn bmap_cleanup[V: Scalar](m: *mut BMap[V]) -> bool {
 // ------------------------------------------- the measurement, for BMap
 
 fn bmap_probe_of[V: Scalar](m: *mut BMap[V], p: u64, n: usize) -> usize {
-    unsafe { return map_probe_of[ByteKey, V](&(*m).m, ByteKey { p: p, n: n }) }
+    unsafe { return map_probe_of[ByteKey, V](&(*m).m, ByteKey { p: p, n: n as u32 }) }
 }
 
 fn bmap_probe_max[V: Scalar](m: *mut BMap[V]) -> usize {

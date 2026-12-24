@@ -7,6 +7,7 @@ Stage 0 Firn compiler (`firnc`), implemented in Rust with zero external crates.
 - Frontend: `lexer.rs`, `parser.rs`, `modules.rs`, `module_names.rs`, `sema.rs`, `lower.rs`.
 - Sugar: `struct_lit.rs` (literal shorthand, `..base`), `foreach.rs` (`for x in ..`), `coalesce.rs` + `optresolve.rs` (`??`, `?.`, `??=`: parsed as markers, rewritten once types are known; firnc1 twin `lib/firnc1/optsugar.fi`). Gates: `tests/700*.fi`, `tests/neg/`.
   - Tuples (r364): `tuple_sugar.rs` (assignment and parameter patterns, parser only), `match_tuple.rs` (tuple arms of `match`), `value_eq.rs` (`==`, also behind `x in array` in `membership.rs`). Gates: `tests/7404*.fi`, `tests/7406*.fi`, `tools/tuples/run.sh`.
+- Keys and small comfort: `opexpand.rs` (`a[i]`, `a[i] = v`, the `std.map` key intrinsics; rounds of `optresolve.rs`), `localfn.rs` (`fn` in `fn`, `_ = e`), `privacy.rs` (`priv`). Twins: `lib/firnc1/indexsugar.fi`, `localfn.fi`, `privacy.fi`. Gates: `tests/764*.fi`, `tests/neg/765*.fi`, `tools/langprobe/keys_and_operators.probe`.
 - Optimizer: `opt.rs` and focused pass modules (`mem2reg`, `inlining`, `blockorder/`, `superopt/`, `own/`).
   - Proofs for `bce`: `rangecheck.rs` with `constbound.rs`, `cmpfacts.rs`, `bitrange.rs`, `monotone.rs`; loop and function versions:
     `loopver.rs`, `signver.rs` on top of `region.rs`.

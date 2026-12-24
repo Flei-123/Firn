@@ -150,12 +150,16 @@ pub(crate) struct Checker<'a> {
     /// structs whose layout is not settled yet.
     pub(crate) tuple_phase: bool,
     pub(crate) tuple_pending: Vec<(usize, Vec<(String, Type)>)>,
+    probed_bodies: Option<HashSet<usize>>,
 }
 
 /// Type table of a program that may still hold unresolved sugar, errors and
 /// all (optresolve.rs).
-pub(crate) fn probe_types(prog: &Program, dg: &mut Diags) -> (TypeCtx, Vec<Type>, HashMap<String, FnSig>) {
+/// Only the function bodies in `bodies` are typed: the probe is an extra pass,
+/// and checking the rest of the program in it would double the check time.
+pub(crate) fn probe_types(prog: &Program, bodies: HashSet<usize>, dg: &mut Diags) -> (TypeCtx, Vec<Type>, HashMap<String, FnSig>) {
     let mut ck = fresh_checker(prog, dg);
+    ck.probed_bodies = Some(bodies);
     ck.run(prog);
     (ck.tcx, ck.expr_types, ck.fns)
 }
@@ -184,6 +188,7 @@ fn fresh_checker<'a>(prog: &Program, dg: &'a mut Diags) -> Checker<'a> {
         if_leaves: HashMap::default(),
         tuple_phase: false,
         tuple_pending: Vec::new(),
+        probed_bodies: None,
     }
 }
 
@@ -324,7 +329,10 @@ impl<'a> Checker<'a> {
         // and never the other way round -- a `const` is a number, a
         // `static` is a place, and a place has no value at compile time.
         self.check_statics(prog);
-        for f in &prog.funcs {
+        for (i, f) in prog.funcs.iter().enumerate() {
+            if self.probed_bodies.as_ref().is_some_and(|only| !only.contains(&i)) {
+                continue;
+            }
             self.check_fn(f);
         }
     }

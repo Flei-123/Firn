@@ -12,7 +12,7 @@ use crate::types::Type;
 
 impl Checker<'_> {
     pub(crate) fn require_unsafe(&mut self, span: Span, what: &str) {
-        if self.unsafe_depth > 0 || !crate::unsafety::in_scope(span.file, self.dg.file_name(span.file)) {
+        if self.dg.is_probe() || self.unsafe_depth > 0 || !crate::unsafety::in_scope(span.file, self.dg.file_name(span.file)) {
             return;
         }
         match crate::unsafety::mode() {

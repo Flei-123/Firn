@@ -7,6 +7,7 @@
 use crate::ast::{Block, Expr, ExprKind, Program, Stmt, TypeExpr};
 use crate::coalesce::{is_marker, CHAIN, COALESCE, FILL};
 use crate::diag::{Diags, Span};
+use crate::fx::HashSet;
 use crate::opexpand::Typed;
 use crate::sema_generic::{self, Instantiation};
 use crate::sema_match::{match_index_of, put_match, take_match};
@@ -17,6 +18,8 @@ struct Round<'a> {
     types: Vec<Type>,
     next: u32,
     rewritten: usize,
+    /// index expressions whose base the probe could not type
+    untyped: usize,
     new_instance: bool,
     dg: &'a mut Diags,
 }
@@ -26,9 +29,11 @@ pub(crate) fn apply(prog: &mut Program, dg: &mut Diags) {
         return;
     }
     while !dg.has_errors() {
-        let mut scratch = Diags::new("<probe>", "");
-        let (tcx, types, fns) = crate::gc::preserved(|| crate::sema::probe_types(prog, &mut scratch));
-        let mut round = Round { tcx, types, next: prog.expr_count, rewritten: 0, new_instance: false, dg: &mut *dg };
+        let mut scratch = Diags::probe();
+        let bodies = candidate_bodies(prog);
+        let (tcx, types, fns) = crate::gc::preserved(|| crate::sema::probe_types(prog, bodies, &mut scratch));
+        let mut round =
+            Round { tcx, types, next: prog.expr_count, rewritten: 0, untyped: 0, new_instance: false, dg: &mut *dg };
         visit_program(prog, &mut |node| match node {
             Node::Expr(e) => {
                 round.resolve(e);
@@ -36,12 +41,13 @@ pub(crate) fn apply(prog: &mut Program, dg: &mut Diags) {
             }
             Node::Stmt(s) => round.typed(&fns).stmt(s),
         });
-        let (next, rewritten, new_instance) = (round.next, round.rewritten, round.new_instance);
+        let (next, rewritten, untyped, new_instance) = (round.next, round.rewritten, round.untyped, round.new_instance);
         prog.expr_count = next;
         if new_instance {
             crate::mono::expand_late(prog, dg);
         }
-        if rewritten == 0 {
+        // another probe is only worth it when something is still waiting for a type
+        if rewritten == 0 || (untyped == 0 && !new_instance && !has_markers(prog)) {
             break;
         }
     }
@@ -54,18 +60,34 @@ pub(crate) fn apply(prog: &mut Program, dg: &mut Diags) {
     });
 }
 
+/// Does `e` wait for the probe, whatever its type turns out to be?
+fn is_pending_marker(e: &Expr) -> bool {
+    is_marker(e, COALESCE) || is_marker(e, CHAIN) || is_marker(e, FILL) || crate::opexpand::is_intrinsic(e)
+}
+
 fn has_markers(prog: &mut Program) -> bool {
     let mut found = false;
     visit_program(prog, &mut |node| {
         if let Node::Expr(e) = node {
-            found = found
-                || is_marker(e, COALESCE)
-                || is_marker(e, CHAIN)
-                || is_marker(e, FILL)
-                || crate::opexpand::is_intrinsic(e);
+            found = found || is_pending_marker(e);
         }
     });
     found
+}
+
+/// The functions the probe has to type: those with a marker or an `a[i]`.
+fn candidate_bodies(prog: &mut Program) -> HashSet<usize> {
+    let mut bodies = HashSet::default();
+    for (i, func) in prog.funcs.iter_mut().enumerate() {
+        visit_block(&mut func.body, &mut |node| {
+            if let Node::Expr(e) = node {
+                if is_pending_marker(e) || matches!(e.kind, ExprKind::Index(..)) {
+                    bodies.insert(i);
+                }
+            }
+        });
+    }
+    bodies
 }
 
 fn drop_marker(e: &mut Expr) {
@@ -206,6 +228,7 @@ impl Round<'_> {
             fns,
             next: &mut self.next,
             rewritten: &mut self.rewritten,
+            untyped: &mut self.untyped,
             dg: &mut *self.dg,
         }
     }
