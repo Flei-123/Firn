@@ -158,15 +158,6 @@ that module (`compress.zstd`) and pays for that one.
 
 ## Compiler findings (and what the library does about them)
 
-* **A miscompilation in `--opt-level=release-fast`**, found by this work's
-  test 2180 while xxHash's tail did the wrong thing there only: when a second
-  `while i < (*s).used` follows a first loop `while i + 4 <= (*s).used` over
-  the same index and both read the bound through a pointer, release-fast
-  skips the second loop. The other three levels are right.
-  `tools/compress/repro_release_fast_loop.fi` is the 40-line repro (prints
-  `f441eb8` everywhere but release-fast, which prints `ba5aa115`); copying the
-  bound into a local first (`let used = (*s).used`) makes it right again,
-  which `lib/compress/common.fi` does. It is in the Firn roadmap.
 * `static` initialisers, `#[allow_escape]` on functions that hand the address of
   a local array to a buffer helper, `size_of[T]()` not accepting a module-qualified
   type (the decoders measure themselves with a two-field struct instead) --
