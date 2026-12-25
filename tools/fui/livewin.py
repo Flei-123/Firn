@@ -5,8 +5,8 @@
 # gates (ctxlive.py, popwinlive.py).
 #
 # A program ending in .exe is a Windows build: it runs under wine on the same kind of
-# Xvfb. Wine puts the window at a place of its own, so every coordinate and screenshot
-# is shifted by the window's origin.
+# Xvfb. Wine puts the window at a place of its own, and a gate may ask for one (`place`),
+# so every coordinate and screenshot is shifted by the window's origin.
 # Without Xvfb / xdotool / xwd / PIL (/ wine): "SKIP", exit 0.
 import os
 import shutil
@@ -32,8 +32,8 @@ def _skip_unless_able(wine):
 
 
 class LiveWindow:
-    def __init__(self, prog, proof, title):
-        """title: the window's name, to find it under wine."""
+    def __init__(self, prog, proof, title, place=None):
+        """title: the window's name; place: screen position to move the X11 window to."""
         self.wine = prog.endswith(".exe")
         _skip_unless_able(self.wine)
         import xlive
@@ -50,8 +50,8 @@ class LiveWindow:
             self._boot_wine()
             cmd = ["wine", prog]
         self.app = subprocess.Popen(cmd, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        if self.wine:
-            self._find_wine_window(title)
+        if self.wine or place:
+            self._find_window(title, None if self.wine else place)
 
     def _boot_wine(self):
         prefix = tempfile.mkdtemp(prefix="livewin-wine-")
@@ -59,7 +59,7 @@ class LiveWindow:
         subprocess.run(["wineboot", "-i"], env=self.env, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=300)
 
-    def _find_wine_window(self, title):
+    def _find_window(self, title, place):
         deadline = time.time() + 90
         while time.time() < deadline:
             time.sleep(0.5)
@@ -67,6 +67,9 @@ class LiveWindow:
                                    capture_output=True, text=True).stdout.split()
             if not found:
                 continue
+            if place:
+                subprocess.run(["xdotool", "windowmove", "--sync", found[0], str(place[0]), str(place[1])],
+                               env=self.env, check=False)
             geometry = subprocess.run(["xdotool", "getwindowgeometry", found[0]], env=self.env,
                                       capture_output=True, text=True).stdout
             if "Position:" not in geometry:
@@ -75,7 +78,7 @@ class LiveWindow:
             self.origin = (int(pos[0]), int(pos[1]))
             subprocess.run(["xdotool", "windowfocus", found[0]], env=self.env, check=False)
             break
-        print("  (wine window origin %d,%d)" % self.origin)
+        print("  (window origin %d,%d)" % self.origin)
 
     def chk(self, text, ok, got="", want=""):
         self.total += 1

@@ -40,19 +40,20 @@ def decode_xwd(data):
     head = struct.unpack(">25I", data[:100])
     (hsize, version, fmt, depth, w, h, xoff, byte_order, bunit, bbo, bpad,
      bpp, bpl, vclass, rmask, gmask, bmask, bprgb, cmap_n, ncolors) = head[:20]
-    if version != 7 or fmt != 2 or bpp != 32:
+    if version != 7 or fmt != 2 or bpp not in (24, 32):
         raise ValueError("unsupported xwd: version %d format %d bpp %d" % (version, fmt, bpp))
     at = hsize + ncolors * 12
     if len(data) < at + bpl * h:
         raise ValueError("truncated xwd")
     px = data[at:at + bpl * h]
     masks = (rmask, gmask, bmask)
-    if byte_order == 0 and masks == (0xFF0000, 0xFF00, 0xFF):
-        mode = "BGRX"
-    elif byte_order == 1 and masks == (0xFF0000, 0xFF00, 0xFF):
-        mode = "XRGB"
-    else:
+    if masks != (0xFF0000, 0xFF00, 0xFF):
         raise ValueError("unsupported xwd masks")
+    # WHY 24: Xvfb hands out packed 24 bit pixels in some Wine sessions
+    if byte_order == 0:
+        mode = "BGRX" if bpp == 32 else "BGR"
+    else:
+        mode = "XRGB" if bpp == 32 else "RGB"
     return Image.frombuffer("RGB", (w, h), px, "raw", mode, bpl, 1).copy()
 
 

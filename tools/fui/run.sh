@@ -1346,11 +1346,11 @@ done
 echo "  all tools/fui/*_main.fi, demos/*/main.fi and examples/*/main.fi compile  OK"
 # W37: programs in their OWN folder (tools/fui/<name>/main.fi). Directly under tools/fui a Windows build would pick up
 # tools/fui/window/backend.fi (X11) instead of the Win32 backend -- so the Windows-capable ones live in a subfolder.
-for f in tools/fui/uialive/main.fi tools/fui/gpuhost/main.fi; do
+for f in tools/fui/uialive/main.fi tools/fui/gpuhost/main.fi tools/fui/popwinlive/main.fi; do
     "$FIRNC" --opt-level=dev -o "$W/baupruefung" "$f" >/dev/null
     "$FIRNC" --opt-level=dev --target=x86_64-windows -o "$W/baupruefung.exe" "$f" >/dev/null
 done
-echo "  tools/fui/uialive and tools/fui/gpuhost (Linux + Windows) compile  OK"
+echo "  tools/fui/uialive, gpuhost and popwinlive (Linux + Windows) compile  OK"
 missing_any=0
 for f in tools/fui/*_main.fi demos/fuidemo/main.fi; do
     n=$(basename "$f" _main.fi)
@@ -2004,11 +2004,14 @@ build appctl
 # r172: the drop-down list and the tooltip in windows of their own: against a
 # fake platform, then on a real X server and, as a Windows build, under wine
 # (the live parts SKIP without Xvfb / xdotool / xwd / PIL / wine).
+# r247: F1..F12 shortcuts, the underlined Alt+letter, the order Tab walks.
+build appkeys
+"$W/appkeys"
 build popwin
 "$W/popwin"
-"$FIRNC" --opt-level=release-safe -o "$W/popwinlive_app" tools/fui/popwinlive_app.fi
+"$FIRNC" --opt-level=release-safe -o "$W/popwinlive_app" tools/fui/popwinlive/main.fi
 python3 tools/fui/popwinlive.py "$W/popwinlive_app" "$W/popwinlive"
-"$FIRNC" --opt-level=release-safe --target=x86_64-windows -o "$W/popwinlive_app.exe" tools/fui/popwinlive_app.fi
+"$FIRNC" --opt-level=release-safe --target=x86_64-windows -o "$W/popwinlive_app.exe" tools/fui/popwinlive/main.fi
 python3 tools/fui/popwinlive.py "$W/popwinlive_app.exe" "$W/popwinlive_wine"
 
 echo

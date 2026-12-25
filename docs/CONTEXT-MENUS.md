@@ -242,8 +242,8 @@ conflicts it should not edit `action.fi`, `ctxmenu.fi`, `menuview.fi`, `ctxstd.f
   `r_origin`, `r_is_popup`).
 * **Dragging an over-tall menu with a finger** (it scrolls by presses on the hint strips).
 * **The mnemonic underline under right-to-left script**: it is measured in logical order, not visual.
-* **F-keys as shortcuts** on the host (F2 rename, Alt+F4): the host maps only F10 today; Delete / Enter /
-  Backspace and Ctrl/Alt+letter work.
+* **F-keys on Android** as shortcuts: the desktop and web hosts map F1-F12 (`editor.fkey_code`), Android
+  does not yet.
 * **Android** long press via the router is wired in the model but not in the platform glue (r171).
 * **UIA / AT-SPI bridge** (r19/r103): the data is there (a11y tree + announcements), the bridge is not.
 * **A kernel-profile variant** (u64 text instead of `str`) for the OrientOS kernel UI.
