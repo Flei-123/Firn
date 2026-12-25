@@ -1,0 +1,48 @@
+# lib/fui/app
+
+The code behind `fui.app`, "a window in ten lines". Programs, hosts
+(lib/@*/fui/apphost.fi) and the rest of fUi import `fui.app`
+(lib/fui/app.fi, the public door), never these modules directly, so the
+pinned toolchains of Certus and OrientOS keep seeing one API. A new public
+function needs an export and a forwarder there, and an entry in
+tools/doc/fui_controls.spec.
+
+| module | what it does |
+|---|---|
+| app_state | constants and the window state (`App`, `VlSlot`, `CtxApp`) |
+| app_init | the blank `App`: no-op callbacks, empty slots, size |
+| app_window | creating, running and auditing a window |
+| app_settings | quit, user data, pump, look, close guard, minimum size |
+| app_insets | safe area, root padding, text scale of the host |
+| app_host_side | activation, done, painter attach, parts for hosts |
+| app_events | root node and event handlers on nodes |
+| app_containers | rows, columns, grids, cards, separators |
+| app_widgets | labels, buttons, custom nodes, pictures, per-node style |
+| app_list | lists of rows |
+| app_node | current container, own text copy, per-node style rule |
+| app_tables | per-node tables: click handler, text length, wrapped flag |
+| app_fields | which text slot has the focus or lies under a point |
+| app_field_flags | secret, keyboard "Next", focus, invalid |
+| app_entry | creating text fields and text areas |
+| app_area | height of text areas, growing areas |
+| app_entry_draw | painting a text field |
+| app_text | reading and writing the text of nodes |
+| app_keys | keys and characters from the host |
+| app_pointer | pointer and wheel from the host |
+| app_ime | phone keyboard and input method |
+| app_input_hooks | hooks for dialogs, own controls and appctl |
+| app_shortcuts | unused keys run an action |
+| app_menu | actions and context menus |
+| app_menu_edit | the standard edit entries of text fields |
+| app_menu_select | row selection and long press for menus |
+| app_vlist | virtual list nodes and their program-facing API |
+| app_vlist_input | keys, pointer and wheel of virtual lists |
+| app_vlist_touch | finger velocity tracker and panning |
+| app_wake | window timer: flings and the extra program timer |
+| app_frame | painting one frame |
+| app_repaint | overlays and partial repaint |
+| app_fit | wrapping labels wider than the window |
+| app_stats | frame time statistics |
+
+Tests: tools/fui/app_main.fi, vlistapp_main.fi, app*_main.fi (all registered
+in tools/fui/run.sh).

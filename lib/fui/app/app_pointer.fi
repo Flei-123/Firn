@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/app/app_pointer.fi -- the pointer and wheel hook of the host
+// Part of the fui.app split; the public door is lib/fui/app.fi (see lib/fui/app/README.md).
+
+import fui.render
+import fui.scene
+import fui.widget
+import fui.editor
+import fui.textarea
+import fui.listrow
+import plat.fuiwirt
+import fui.event
+import fui.app.app_entry_draw
+import fui.app.app_fields
+import fui.app.app_list
+import fui.app.app_state
+import fui.app.app_vlist_input
+import fui.app.app_vlist_touch
+
+// The text fields' share of the mouse (fuiwirt.host_set_hook, called AFTER the
+// host did its own work, so the click has focused the field already):
+//   down   the caret goes to the click; double click = word, triple click =
+//          line (all of it in a one-line field, the paragraph in an area)
+//   move   with the button down: the selection follows
+//   up     ends the drag
+//   wheel  scrolls the text area under the pointer
+// true = something changed, paint again.
+// The mouse (or a tap) goes down in text slot `k` at (x, y): the caret goes
+// to that place; a text area takes it line by line.
+fn press_field(a: *mut app_state.App, k: usize, x: f64, y: f64) {
+    unsafe {
+        let e: *mut widget.Widget = scene.node_widget(&(*a).sc, (*a).ed_node[k])
+        let c: *mut render.Ctx = &(*a).c
+        let now: u64 = ((*c).ms as u64) * 1000
+        let extend: bool = (fuiwirt.host_mods(&(*a).w) & editor.MOD_SHIFT) != 0 as u32
+        let x0: f64 = app_entry_draw.text_x0(a, k, c, e)
+        if (*a).area[k] {
+            let y0: f64 = widget.w_y(e) + render.pady_of(c, e)
+            let r: u32 = textarea.ta_mouse_down(&(*a).lines[k], &(*a).ed[k],
+                x - x0, y - y0, now, extend)
+        } else {
+            var fm: render.FieldMeas = render.field_meas_new(c, e)
+            let r2: u32 = editor.editor_mouse_down(&(*a).ed[k], x - x0, now,
+                render.field_meas, (&fm) as u64, extend)
+        }
+    }
+}
+
+fn app_hook(ud: u64, kind: u32, x: f64, y: f64) -> bool {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        var heard: bool = false
+        if (*a).has_ptr_hook && kind != fuiwirt.HOOK_WHEEL {
+            let pf: fn(*mut app_state.App, u32, f64, f64) -> bool = (*a).ptr_hook
+            heard = pf(a, kind, x, y)
+        }
+        var extra: bool = false
+        if (*a).mo_on && kind != fuiwirt.HOOK_WHEEL {
+            (*a).ptr_x = x
+            (*a).ptr_y = y
+            let mf: fn(u64, u32, f64, f64) -> bool = (*a).mo_f
+            extra = mf((*a).kh_ud, kind, x, y)
+        }
+        var ctl: bool = false
+        if (*a).ctl_on {
+            let pf2: fn(u64, u32, f64, f64) -> bool = (*a).ctl_ptr
+            ctl = pf2((*a).ctl_ud, kind, x, y)
+        }
+        var vlp: bool = false
+        if (*a).vl_n > 0 && kind != fuiwirt.HOOK_WHEEL {
+            vlp = app_vlist_input.vl_pointer(a, kind, x, y)
+        }
+        let r: bool = app_hook_text(ud, kind, x, y)
+        return r || heard || extra || ctl || vlp
+    }
+}
+
+fn app_hook_text(ud: u64, kind: u32, x: f64, y: f64) -> bool {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        if kind == fuiwirt.HOOK_WHEEL {
+            if (*a).vl_n > 0 && app_vlist_input.vl_wheel_at(a, (*a).ptr_x, (*a).ptr_y, y) {
+                return true
+            }
+            if (*a).wh_on {
+                let wf: fn(u64, f64, f64, f64, f64) -> bool = (*a).wh_f
+                if wf((*a).kh_ud, (*a).ptr_x, (*a).ptr_y, x, y) {
+                    return true
+                }
+            }
+            let k: usize = app_fields.slot_at(a, (*a).ptr_x, (*a).ptr_y)
+            if k == app_state.NONE || !(*a).area[k] {
+                return false
+            }
+            textarea.ta_wheel(&(*a).lines[k], y * 3.0 * textarea.ta_row_h(&(*a).lines[k]))
+            return true
+        }
+        (*a).ptr_x = x
+        (*a).ptr_y = y
+        if (*a).lists_on {
+            if kind == fuiwirt.HOOK_LEAVE {
+                if app_list.lists_hover(a, 0 as u32) {
+                    return true
+                }
+            }
+            if kind == fuiwirt.HOOK_MOVE {
+                if app_list.lists_hover(a, listrow.listrow_hit(&(*a).sc, x, y)) {
+                    return true
+                }
+            }
+            if kind == fuiwirt.HOOK_DOWN {
+                let key: u32 = listrow.listrow_hit(&(*a).sc, x, y)
+                if key != 0 as u32 && app_list.lists_pick(a, key) {
+                    (*a).drag_k = app_state.NONE
+                    return true
+                }
+            }
+        }
+        if kind == fuiwirt.HOOK_UP {
+            if (*a).touch_k != app_state.NONE {
+                let tk: usize = (*a).touch_k
+                (*a).touch_k = app_state.NONE
+                if !(*a).touch_moved {
+                    press_field(a, tk, x, y)
+                    editor.editor_mouse_up(&(*a).ed[tk])
+                    return true
+                }
+                textarea.ta_touch_up(&(*a).lines[tk], fuiwirt.host_now(&(*a).w), app_vlist_touch.mono_us())
+                return false
+            }
+            if (*a).drag_k == app_state.NONE {
+                return false
+            }
+            editor.editor_mouse_up(&(*a).ed[(*a).drag_k])
+            (*a).drag_k = app_state.NONE
+            return false
+        }
+        if kind == fuiwirt.HOOK_DOWN {
+            (*a).drag_k = app_state.NONE
+            (*a).touch_k = app_state.NONE
+            let k: usize = app_fields.slot_at(a, x, y)
+            if k == app_state.NONE {
+                return false
+            }
+            // A FINGER ON A TEXT AREA scrolls it: the caret waits for the lift
+            // (a tap that did not move), so a swipe never selects a word.
+            if (*a).area[k] && fuiwirt.host_pointer_type(&(*a).w) == event.PT_TOUCH {
+                (*a).touch_k = k
+                (*a).touch_x = x
+                (*a).touch_y = y
+                (*a).touch_moved = false
+                textarea.ta_touch_down(&(*a).lines[k], app_vlist_touch.mono_us())
+                return false
+            }
+            press_field(a, k, x, y)
+            (*a).drag_k = k
+            return true
+        }
+        if kind == fuiwirt.HOOK_MOVE && (*a).touch_k != app_state.NONE {
+            let dy: f64 = y - (*a).touch_y
+            if !(*a).touch_moved && dy < app_state.TOUCH_SLOP && dy > 0.0 - app_state.TOUCH_SLOP {
+                return false
+            }
+            (*a).touch_moved = true
+            (*a).touch_y = y
+            textarea.ta_touch_move(&(*a).lines[(*a).touch_k], dy, fuiwirt.host_now(&(*a).w), app_vlist_touch.mono_us())
+            return true
+        }
+        if kind == fuiwirt.HOOK_MOVE && (*a).drag_k != app_state.NONE {
+            let k: usize = (*a).drag_k
+            let e: *mut widget.Widget = scene.node_widget(&(*a).sc, (*a).ed_node[k])
+            let c: *mut render.Ctx = &(*a).c
+            let x0: f64 = app_entry_draw.text_x0(a, k, c, e)
+            if (*a).area[k] {
+                let y0: f64 = widget.w_y(e) + render.pady_of(c, e)
+                let r: u32 = textarea.ta_mouse_drag(&(*a).lines[k], &(*a).ed[k],
+                    x - x0, y - y0)
+            } else {
+                var fm: render.FieldMeas = render.field_meas_new(c, e)
+                let r2: u32 = editor.editor_mouse_drag(&(*a).ed[k], x - x0,
+                    render.field_meas, (&fm) as u64)
+            }
+            return true
+        }
+        return false
+    }
+}

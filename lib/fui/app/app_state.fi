@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/app/app_state.fi -- constants and the window state (App, VlSlot, CtxApp)
+// Part of the fui.app split; the public door is lib/fui/app.fi (see lib/fui/app/README.md).
+
+import fui.theme
+import fui.render
+import fui.scene
+import fui.sheet
+import fui.editor
+import fui.pumpmux
+import fui.textarea
+import fui.anim
+import plat.fuiwirt
+import fui.event
+import fui.a11y
+import fui.action
+import fui.ctxmenu
+import fui.ctxstd
+import fui.menuview
+import fui.apphost
+import fui.imesink
+import fui.vlist
+
+const NONE: usize = 4294967295
+// keys beyond editor.KEY_*: F5 (a host that forwards it uses this code)
+const KEYX_F5: u32 = 100
+const KEYX_INSERT: u32 = editor.KEYX_INSERT
+const KEYX_FN_BASE: u32 = editor.KEYX_FN_BASE
+const ENTRIES_MAX: usize = 16
+const TEXT_CAP: usize = 256
+const STACK_MAX: usize = 16
+// design points: tkinter's pack() puts widgets close together; these are
+// fUi's own spacing steps (theme.fi)
+const GAP: i64 = 14
+const ROW_GAP: i64 = 10
+const PAD: i64 = 16
+const ENTRY_W: usize = 240
+const WRAP_MIN_PT: f64 = 48.0
+// a text area: its width and one row's height in design points, the text it
+// holds (bytes; undo steps are as big, so a whole text can always be undone)
+const AREA_W: usize = 320
+const AREA_ROW_PT: usize = 20
+const AREA_PAD_PT: usize = 16
+const AREA_CAP: usize = 4096
+// a finger moves this far (pixels) before it is a swipe and no longer a tap
+const TOUCH_SLOP: f64 = 8.0
+// virtual lists in one window (each is ONE scene node, whatever its row count)
+const VL_MAX: usize = 8
+// what the pointer is dragging in a virtual list
+const VD_NONE: u32 = 0
+const VD_BAR: u32 = 1
+const VD_COL: u32 = 2
+const VD_TOUCH: u32 = 3
+// a second click on the same row within this many ms is a double click
+const VL_DBL_MS: i64 = 500
+// a finger slower than this (px per ms) does not fling
+const VL_FLING_MIN: f64 = 0.05
+
+// ONE VIRTUAL LIST of the window (vlist_new): the model, the source of the rows, the three callbacks
+// and the pointer state. The scene node paints through vl_draw with a pointer to this slot as `ud`.
+struct VlSlot {
+    a: u64,
+    node: usize,
+    v: vlist.Vlist,
+    src: fn(u64, usize, *mut vlist.VRow),
+    src_ud: u64,
+    pick: fn(*mut App, usize, usize),
+    act: fn(*mut App, usize, usize),
+    sort: fn(*mut App, usize, usize),
+    // long press / tap on the right edge of a row (touch): true = handled, no click
+    lp: fn(*mut App, usize, usize) -> bool,
+    // row height in design points (0 = the theme's row height)
+    row_pt: usize,
+    // painted in the last frame: a list on a hidden page keeps a stale rectangle and must not hear the pointer
+    live: bool,
+    drag: u32,
+    last_row: usize,
+    last_ms: i64,
+    t_y0: f64,
+    t_y: f64,
+    t_ms: i64,
+    t_vy: f64,
+    // a48: velocity tracker ring (finger y in px, monotonic microseconds); the last ~100 ms decide the fling
+    tr_y: [f64; 16],
+    tr_t: [i64; 16],
+    tr_n: usize,
+    t_moved: bool,
+    t_row: usize,
+    t_x: f64,
+}
+
+struct App {
+    sc: scene.Scene,
+    sh: sheet.Sheet,
+    m: theme.Theme,
+    c: render.Ctx,
+    w: fuiwirt.Host,
+    hk: apphost.Hooks,
+    pm: pumpmux.PumpMux,
+    // the open containers, innermost last
+    stack: [usize; 16],
+    depth: usize,
+    // per node: a click handler, and the node's own text
+    // (r102: heap blocks of scene.SCENE_MAX entries, mapped in `window`;
+    // read and written through cb_get/cb_put, hcb_*, tlen_*, wrp_*)
+    cbs: u64,
+    hcbs: u64,
+    texts: u64,
+    tlens: u64,
+    // labels this frame had to wrap (fit_labels)
+    wrps: u64,
+    // the text fields: their editor, their node, their hint
+    ed: [editor.Editor; 16],
+    ed_node: [usize; 16],
+    // r444b: where the focused field's caret was painted last (x, y, height in window pixels) -> the input method's candidate window
+    spot: [f64; 3],
+    spot_ok: bool,
+    hint: [str; 16],
+    // a text area is a slot of the same table (several lines, textarea.fi)
+    area: [bool; 16],
+    lines: [textarea.Lines; 16],
+    // r385: rows of each text area, its sheet rule, and the text scale its height was last computed for
+    area_rows: [usize; 16],
+    area_row_pt: [usize; 16], // a64: per text area row height / padding in pt (0 = the AREA_ROW_PT / AREA_PAD_PT default)
+    area_pad_pt: [usize; 16],
+    area_rule: [usize; 16],
+    // textarea_auto: the smallest and largest row count of a growing text area (area_max 0 = fixed height)
+    area_min: [usize; 16],
+    area_max: [usize; 16],
+    area_ts: usize,
+    // the slot the mouse is dragging a selection in (NONE = none), and the
+    // pointer where it was last seen (the wheel has no position of its own)
+    drag_k: usize,
+    // a finger on a text area (r127): it scrolls instead of selecting; a tap
+    // that did not move puts the caret. touch_k = NONE: no finger down there
+    touch_k: usize,
+    touch_x: f64,
+    touch_y: f64,
+    touch_moved: bool,
+    ptr_x: f64,
+    ptr_y: f64,
+    n_ed: usize,
+    ed_bufs: u64,
+    quit: bool,
+    user: u64,
+    // THE EVENT ROUTER (lib/fui/event.fi), attached to the host by the first
+    // `on`; next_key numbers the nodes that get a key for their handlers
+    rt: event.Router,
+    next_key: u32,
+    rt_on: bool,
+    // the hover/press transitions of the buttons (r126), bound to c and the host
+    tr: anim.TransReg,
+    // lists with rows (list / list_item): the rules are in the sheet
+    lists_on: bool,
+    // what the program says for accessibility: a text field is named by its
+    // hint (the grey text in the empty field)
+    ax: a11y.A11y,
+    // the context menu state (CtxApp), made on first use; 0 = none (r161)
+    cs: u64,
+    // W44-c: the system bars over the window (device pixels: left, top, right, bottom), put on the root column as padding by `set_insets`
+    ins: [f64; 4],
+    // a68: the padding of the root column besides the insets (default PAD; an app that draws edge to edge sets 0 with set_root_pad)
+    rpad: i64,
+    // dialogs: a key hook that hears every key BEFORE the focused text field
+    // (true = taken) and an edit hook that hears a text field AFTER it changed
+    key_hook: fn(*mut App, u32, u32) -> bool,
+    has_key_hook: bool,
+    edit_hook: fn(*mut App, usize),
+    has_edit_hook: bool,
+    size_hook: fn(*mut App, usize, usize),
+    has_size_hook: bool,
+    size_h: usize,
+    size_w: usize,
+    // dialogs: the raw pointer (HOOK_MOVE / LEAVE / DOWN / UP) with its position
+    ptr_hook: fn(*mut App, u32, f64, f64) -> bool,
+    has_ptr_hook: bool,
+    // dialogs: a text field whose text is not valid (yet) is ringed in the
+    // error colour (set_invalid)
+    bad: [bool; 16],
+    // r177: a program's first look at keys, characters and the wheel (set_keys,
+    // set_wheel); kh_on false = nobody
+    kh_on: bool,
+    // '&' mnemonics in label/button texts (set_text_mn)
+    mn_on: bool,
+    kh_ud: u64,
+    kh_key: fn(u64, u32, u32) -> bool,
+    kh_chr: fn(u64, u32, u32) -> bool,
+    wh_on: bool,
+    wh_f: fn(u64, f64, f64, f64, f64) -> bool,
+    mo_on: bool,
+    mo_f: fn(u64, u32, f64, f64) -> bool,
+    // lib/fui/appctl.fi: ONE plug for the standard controls (checkbox, slider, menu bar,
+    // dialogs ...): their key / character / pointer / activation / overlay-paint handlers
+    ctl_on: bool,
+    ctl_ud: u64,
+    ctl_key: fn(u64, u32, u32) -> bool,
+    ctl_chr: fn(u64, u32, u32) -> bool,
+    ctl_ptr: fn(u64, u32, f64, f64) -> bool,
+    ctl_act: fn(u64, usize),
+    ctl_paint: fn(u64, *mut render.Ctx, usize, usize),
+    ctl_edit: fn(u64, usize),
+    // r631: the virtual lists
+    vl: [VlSlot; 8],
+    vl_n: usize,
+    // a63: an extra program timer (a view that scrolls/animates by itself, e.g. the chat's markdown view): tick(ud, now) = paint again, wait(ud, now) = ms to the next tick (-1: none)
+    xw_ud: u64,
+    min_w: usize,
+    min_h: usize,
+    close_guard: fn(*mut App) -> bool,
+    mono_face: bool,
+    xw_tick: fn(u64, i64) -> bool,
+    xw_wait: fn(u64, i64) -> i64,
+    last_act: usize,
+    isink: imesink.ImeSink,
+}
+
+struct CtxApp {
+    acts: action.Actions,
+    cm: ctxmenu.Ctxm,
+    set: ctxstd.StdSet,
+    cat_en: action.Catalog,
+    cat_de: action.Catalog,
+    mv: *mut menuview.MenuView,
+    edit_on: bool,
+}
