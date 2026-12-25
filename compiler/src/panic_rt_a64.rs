@@ -69,12 +69,20 @@ fn rw(r: &str, bits: u32) -> String {
 /// record (`panic_table.rs`), `x2`/`x3` = the two values. It prints the same
 /// text and exits with the same code as the x86 one: `tools/checked/run.sh`
 /// compares them octet for octet.
-pub(crate) fn trampoline_asm() -> String {
+pub(crate) fn trampoline_asm(stack: bool) -> String {
     match crate::panic_table::layout() {
         crate::panic_table::Layout::Whole => foreign_ending_asm(),
-        crate::panic_table::Layout::Parts => hosted_ending_asm(),
+        crate::panic_table::Layout::Parts => hosted_ending_asm(stack),
     }
 }
+
+const STACK_PRINTER: &str = include_str!("panic_stack/unwind_a64.s");
+
+/// The trampoline is entered by `bl` when a stack is printed: `x30` is the
+/// site, `x1` the link register of a frameless leaf (`panic_stack/`). Neither
+/// the formatter nor the kernel touches `x5`/`x6`; `x29` stays untouched.
+const KEEP_SITE: &str = "    mov x5, x30\n    mov x6, x1\n";
+const WALK_SITE: &str = "    mov x0, x5\n    mov x1, x29\n    mov x2, x6\n    bl .Lstk_a64_walk\n";
 
 /// The A64 twin of `panic_rt.rs::foreign_ending_asm`: `x0..x4` are the five
 /// arguments of a `#[panic_handler]` in AAPCS64 order, `x5` the signedness.
@@ -101,7 +109,7 @@ fn address_asm(reg: &str, label: &str) -> String {
     format!("    adrp {r}, {l}\n    add {r}, {r}, :lo12:{l}\n", r = reg, l = label)
 }
 
-fn hosted_ending_asm() -> String {
+fn hosted_ending_asm(stack: bool) -> String {
     let mut s = String::new();
     for (label, words) in crate::panic_rt::entries() {
         s.push_str(&format!("{}:\n    mov w20, #{}\n", label, words));
@@ -111,14 +119,23 @@ fn hosted_ending_asm() -> String {
     }
     // `sub sp, sp, #imm` takes 12 bits; a long path needs the register form.
     s.push_str(".Lpanic_a64_print:\n");
+    if stack {
+        s.push_str(KEEP_SITE);
+    }
     s.push_str(&format!("    mov w9, #{}\n", crate::panic_table::buffer_size().min(65520)));
     s.push_str(FORMATTER);
+    if stack {
+        s.push_str(WALK_SITE);
+    }
     s.push_str(EXIT);
     s.push_str(".Lpanic_a64_text:\n");
     s.push_str(&address_asm("x16", crate::panic_table::STRINGS));
     s.push_str("    add x16, x16, x0, lsl #3\n    ldr w17, [x16]\n    ldr w26, [x16, #4]\n");
     s.push_str(&address_asm("x16", crate::panic_table::TEXTS));
     s.push_str(APPENDERS);
+    if stack {
+        s.push_str(STACK_PRINTER);
+    }
     s
 }
 

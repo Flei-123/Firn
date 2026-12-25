@@ -3,7 +3,7 @@
 //! structural identity: the cache keys are digests of them.
 
 use super::wire::{wire_enum, wire_struct};
-use crate::fir::{BinOp, Block, CmpOp, FTy, Func, Inst, Loc, Op, Term, UnOp, WrapSatKind};
+use crate::fir::{BinOp, Block, CmpOp, FTy, Func, InlinedAt, Inst, Loc, Op, Term, UnOp, WrapSatKind};
 use crate::opt::OptStats;
 use crate::panic_table::Message;
 use crate::simd::SimdKind;
@@ -92,12 +92,13 @@ wire_enum!(Term {
     4 => Unset,
 });
 
-wire_struct!(Loc { file, line, col });
+wire_struct!(Loc { file, line, col, inl });
+wire_struct!(InlinedAt { func, call });
 wire_struct!(Inst { dst, ty, op, loc });
 wire_struct!(Block { id, insts, term });
 wire_struct!(Func {
     name, params, ret, blocks, val_types, secret, constant_time, interrupt, inline_hint,
-    loc_stamp, no_coalesce, noalias,
+    loc_stamp, no_coalesce, noalias, inlined,
 });
 wire_struct!(OptStats {
     folded, removed_insts, removed_blocks, promoted_loads, copies, cse, merged_blocks, inlined,
@@ -112,7 +113,7 @@ mod tests {
     use super::*;
 
     fn sample() -> Func {
-        let inst = |dst, op| Inst { dst, ty: FTy::I64, op, loc: Loc { file: 1, line: 9, col: 3 } };
+        let inst = |dst, op| Inst { dst, ty: FTy::I64, op, loc: Loc { file: 1, line: 9, col: 3, inl: 1 } };
         let mut secret = crate::fx::HashSet::default();
         secret.extend([9u32, 2, 5]);
         Func {
@@ -136,6 +137,7 @@ mod tests {
             loc_stamp: Loc::NONE,
             no_coalesce: Default::default(),
             noalias: Default::default(),
+            inlined: vec![InlinedAt { func: "h".to_string(), call: Loc { file: 0, line: 2, col: 1, inl: 0 } }],
         }
     }
 

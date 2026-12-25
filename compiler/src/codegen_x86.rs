@@ -173,6 +173,14 @@ pub(crate) struct Emitter {
     pub(crate) here: crate::fir::Loc,
 }
 
+/// The inline chain travels as the DWARF discriminator: the passes over the
+/// text already keep `.loc` lines, and `panic_stack/` reads them back. On
+/// Windows they are removed there, as COFF gets no line table.
+fn loc_operands(l: crate::fir::Loc) -> String {
+    let chain = if l.inl == 0 { String::new() } else { format!(" discriminator {}", l.inl) };
+    format!("{} {} {}{}", l.file + 1, l.line, l.col, chain)
+}
+
 impl Emitter {
     pub(crate) fn fresh() -> Emitter {
         Emitter { here: crate::fir::Loc::NONE, ..Default::default() }
@@ -189,16 +197,18 @@ impl Emitter {
     ///     difference to round 64, where the whole line table was switched
     ///     off as soon as the optimizer ran.
     pub(crate) fn loc_at(&mut self, l: crate::fir::Loc) {
-        // ROUND WINDOWS: no line table on the COFF target (dwarf.rs).
-        if l.is_none() || crate::target::windows() {
+        if l.is_none() {
             return;
         }
+        // Without a stack table nobody reads the inline chain, and the line
+        // program must stay what it is without inlined positions.
+        let l = if crate::panic_stack::wanted() { l } else { crate::fir::Loc { inl: 0, ..l } };
         self.here = l;
         if self.last_loc == Some(l) {
             return;
         }
         self.last_loc = Some(l);
-        let _ = writeln!(self.out, "    .loc {} {} {}", l.file + 1, l.line, l.col);
+        let _ = writeln!(self.out, "    .loc {}", loc_operands(l));
     }
     /// **ROUND 94** — the same for the cold half. The cold buffer is flushed
     /// behind the function, so its `.loc` has to be written out in full: the
@@ -208,7 +218,7 @@ impl Emitter {
         if l.is_none() {
             return;
         }
-        let _ = writeln!(self.cold, "    .loc {} {} {}", l.file + 1, l.line, l.col);
+        let _ = writeln!(self.cold, "    .loc {}", loc_operands(l));
     }
     /// **ROUND 94** — after the cold half the assembler's idea of the current
     /// line is whatever the last panic arm said. Forget ours, so the next
@@ -234,6 +244,13 @@ impl Emitter {
         // of which place in the generator sets a label next.
         if is_jump(s) || is_call(s) {
             crate::simd::xflush_free(self);
+        }
+        // AArch64 has no `.loc`: its calls and panic branches carry the
+        // position themselves (`panic_stack/`).
+        let l = self.here;
+        if !l.is_none() && (s.starts_with("bl ") || s.starts_with("blr ") || s.starts_with("b .Lpanic")) {
+            let _ = writeln!(self.out, "    {} // @{} {} {}", s, l.file + 1, l.line, l.inl);
+            return;
         }
         if self.vex {
             if let Some(v) = vexify(s) {
@@ -461,6 +478,10 @@ pub fn emit(m: &Module) -> Result<String, String> {
         }
     }
     let mut counts = (0usize, 0usize, 0usize);
+    // Everything from here to the end of the functions is rewritten for the
+    // stack table (`panic_stack/`).
+    let code_start = e.out.len();
+    let mut stack_bodies = crate::panic_stack::Bodies::default();
     if crate::parcodegen::enabled(m.funcs.len()) {
         let weights: Vec<usize> = tasks.iter().map(|(i, _, _)| crate::parfn::weight(&m.funcs[*i])).collect();
         let mut pre: Vec<Option<crate::parcodegen::Effects>> = (0..m.funcs.len()).map(|_| None).collect();
@@ -472,6 +493,7 @@ pub fn emit(m: &Module) -> Result<String, String> {
         }
         clk.mark("cg select bodies");
         let bodies: Vec<&Func> = m.funcs.iter().zip(&chosen).map(|(f, c)| c.as_ref().unwrap_or(f)).collect();
+        bodies.iter().for_each(|f| stack_bodies.add(f));
         for out in crate::parcodegen::emit_all(&bodies, fsec, pre)? {
             e.out.push_str(&out.text);
             e.debug_funcs.extend(out.debug_funcs);
@@ -487,7 +509,9 @@ pub fn emit(m: &Module) -> Result<String, String> {
                 Some((orig, mid)) => apply_pick(f, pick_body(f, orig, mid), budget_dbg, &mut counts),
                 None => None,
             };
-            emit_func(&mut e, chosen.as_ref().unwrap_or(f))?;
+            let body = chosen.as_ref().unwrap_or(f);
+            stack_bodies.add(body);
+            emit_func(&mut e, body)?;
         }
     }
     let (rec_in, rec_small, rec_out) = counts;
@@ -498,6 +522,15 @@ pub fn emit(m: &Module) -> Result<String, String> {
             rec_in, rec_small, rec_out
         );
     }
+    // A table cannot reach into sections that `--gc-sections` may drop.
+    let stack = if fsec {
+        None
+    } else {
+        let mut code = e.out.split_off(code_start);
+        let stack = crate::panic_stack::apply(&mut code, &stack_bodies, crate::target::arch());
+        e.out.push_str(&code);
+        stack
+    };
     if fsec {
         e.raw(".text");
     }
@@ -527,8 +560,10 @@ pub fn emit(m: &Module) -> Result<String, String> {
     // one checked arithmetic operation at all. A program built
     // `--opt-level=release-fast`, or one that never reached a checked path
     // in lowering, carries neither one byte of this.
-    if crate::panic_table::any_registered() {
-        e.raw(&crate::panic_table::rodata_asm(crate::panic_rt::WORDS));
+    if crate::panic_table::any_registered() || stack.is_some() {
+        let words = crate::panic_rt::words(stack.is_some());
+        let extra = stack.as_ref().map_or(&[][..], |s| s.strings());
+        e.raw(&crate::panic_table::rodata_asm(words, extra));
         // ROUND 94: the shared trampoline is RUNTIME, not program text. It
         // used to inherit the last `.loc` of the function in front of it, so
         // `gdb` attributed the panic formatter to some innocent source line.
@@ -537,7 +572,10 @@ pub fn emit(m: &Module) -> Result<String, String> {
             e.raw("    .loc 1 0 0");
             e.forget_loc();
         }
-        e.raw(&crate::panic_rt::trampoline_asm());
+        e.raw(&crate::panic_rt::trampoline_asm(stack.is_some()));
+        if let Some(s) = &stack {
+            e.raw(s.table_asm());
+        }
     }
     // ROUND TEMPO 6: the pool of the floating-point constants (`fpool.rs`). It
     // stands at the end because it only arises while generating the functions.
@@ -772,7 +810,7 @@ pub(crate) fn emit_func(e: &mut Emitter, f: &Func) -> Result<(), String> {
     e.raw(&format!("{}:", label(&f.name)));
     e.forget_loc();
     if let Some((file, line)) = dwarf::fn_line(&f.name) {
-        e.loc_at(crate::fir::Loc { file, line, col: 0 });
+        e.loc_at(crate::fir::Loc { file, line, col: 0, inl: 0 });
     }
     // ROUND 52 (SPEC §2): `#[interrupt]` — a calling convention of its own. On
     // entry the processor has rescued NOTHING except the interrupt frame

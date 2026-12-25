@@ -317,7 +317,7 @@ impl<'a> Lower<'a> {
     /// instruction takes it along wherever the optimizer later moves it.
     pub(crate) fn set_loc(&mut self, sp: Span) {
         if !sp.is_none() {
-            self.f.loc_stamp = crate::fir::Loc { file: sp.file, line: sp.line, col: sp.col };
+            self.f.loc_stamp = crate::fir::Loc { file: sp.file, line: sp.line, col: sp.col, inl: 0 };
         }
     }
 

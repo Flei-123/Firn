@@ -43,13 +43,15 @@ impl Memo {
         if crate::dwarf::with_variables() {
             return None;
         }
+        // `panic_stack::wanted` decides whether `.loc` carries the inline chain.
         let state = format!(
-            "sections={} checked={} gc={} stackguard={} handler={:?}",
+            "sections={} checked={} gc={} stackguard={} handler={:?} stacks={}",
             function_sections,
             crate::checkmode::is_checked(),
             crate::gc::runtime_active(),
             crate::stackguard::enabled(),
             crate::panic_rt::handler(),
+            crate::panic_stack::wanted(),
         );
         let context = digest(&[&session.opt_context.to_le_bytes(), state.as_bytes()]);
         Some(Memo { session, context })

@@ -100,6 +100,8 @@ enum Piece {
     Branch { word: u32, kind: FixKind, target: String, reloc: u32 },
     Align { n: u64 },
     Label { name: String },
+    /// `.uleb128`, `len` octets of it so far.
+    Uleb { value: crate::asm_uleb::Uleb, len: u8 },
 }
 
 pub struct Asm {
@@ -318,6 +320,11 @@ impl Asm {
                         }
                     }
                 }
+                Ok(())
+            }
+            ".uleb128" => {
+                let value = crate::asm_uleb::parse(rest).map_err(|e| self.err(e))?;
+                self.push(Piece::Uleb { value, len: 1 });
                 Ok(())
             }
             ".ascii" | ".string" | ".asciz" => {
@@ -567,31 +574,51 @@ pub fn assemble_to_object(text: &str) -> Result<Vec<u8>, String> {
 // ===========================================================================
 
 impl Asm {
-    pub fn finish(mut self) -> Result<Assembled, String> {
-        let mut is_global: HashMap<&str, ()> = HashMap::default();
-        for g in &self.globals {
-            is_global.insert(g.as_str(), ());
-        }
-
-        // Offsets -- one pass suffices, because no length is variable.
+    /// Label offsets. Only `.uleb128` has a variable length, so this repeats
+    /// until no number outgrows its place.
+    fn layout(&mut self) -> Result<HashMap<String, (usize, u64)>, String> {
         let mut labels: HashMap<String, (usize, u64)> = HashMap::default();
-        for sec in 0..N_SEC {
-            let mut off = 0u64;
-            for p in &self.pieces[sec] {
-                match p {
-                    Piece::Fixed { bytes, .. } => off += bytes.len() as u64,
-                    Piece::Branch { .. } => off += 4,
-                    Piece::Align { n } => {
-                        let r = off % n;
-                        if r != 0 {
-                            off += n - r;
+        loop {
+            for sec in 0..N_SEC {
+                let mut off = 0u64;
+                for p in &self.pieces[sec] {
+                    match p {
+                        Piece::Fixed { bytes, .. } => off += bytes.len() as u64,
+                        Piece::Branch { .. } => off += 4,
+                        Piece::Align { n } => {
+                            let r = off % n;
+                            if r != 0 {
+                                off += n - r;
+                            }
                         }
-                    }
-                    Piece::Label { name } => {
-                        labels.insert(name.clone(), (sec, off));
+                        Piece::Label { name } => {
+                            labels.insert(name.clone(), (sec, off));
+                        }
+                        Piece::Uleb { len, .. } => off += *len as u64,
                     }
                 }
             }
+            let mut changed = false;
+            for piece in self.pieces.iter_mut().flatten() {
+                if let Piece::Uleb { value, len } = piece {
+                    let needed = crate::asm_uleb::len_of(value.value(&labels)?);
+                    if needed > *len {
+                        *len = needed;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                return Ok(labels);
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> Result<Assembled, String> {
+        let labels = self.layout()?;
+        let mut is_global: HashMap<&str, ()> = HashMap::default();
+        for g in &self.globals {
+            is_global.insert(g.as_str(), ());
         }
 
         let secnames: [&'static str; N_SEC] = [".text", ".data", ".rodata", ".note.GNU-stack", ".bss"];
@@ -640,6 +667,10 @@ impl Asm {
                 let base = sections[sec].bytes.len() as u64;
                 match p {
                     Piece::Label { .. } => {}
+                    Piece::Uleb { value, len } => {
+                        let v = value.value(&labels)?;
+                        crate::asm_uleb::encode(v, len, &mut sections[sec].bytes);
+                    }
                     Piece::Align { n } => {
                         let r = base % n;
                         if r != 0 {

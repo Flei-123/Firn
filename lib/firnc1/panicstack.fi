@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: MPL-2.0
+// The call stack of a panic, the firnc1 half of compiler/src/panic_stack/.
+// firnc1 inlines nothing and every function keeps its frame pointer, so each
+// record has frame 0 and there are no inline contexts. The table format is
+// compiler/src/panic_stack/README.md; the unwinder is panicstack_x86.s.
+import rt
+import vec
+import intern
+import fir
+import ast
+
+export { Stack, stack_new, stack_free, stack_plan, stack_on, stack_records, stack_is_trace,
+    stack_site, stack_table, stack_runtime }
+
+// Positions of the fixed words in the string pool; the first four belong to
+// the message formatter of firnc0 and stay empty here.
+const FIRST_FILE_ID: u64 = 8
+
+struct Stack {
+    on: bool
+    trace: u32            // intern number of `rt__panic_trace`
+    may: Vec[u32]         // by name: 1 = a panic can happen below it
+    s_pos: Vec[u64]       // per site: source position
+    s_name: Vec[u32]      // per site: the function it is in
+}
+
+fn stack_new() -> Stack {
+    return Stack { on: false, trace: 0, may: vec_new[u32](), s_pos: vec_new[u64](), s_name: vec_new[u32]() }
+}
+
+fn stack_free(s: *mut Stack) {
+    unsafe {
+        vec_free[u32](&(*s).may)
+        vec_free[u64](&(*s).s_pos)
+        vec_free[u32](&(*s).s_name)
+    }
+}
+
+fn stack_on(s: *mut Stack) -> bool { unsafe { return (*s).on } }
+
+fn marked(s: *mut Stack, name: u32) -> bool {
+    unsafe {
+        if name as usize >= vec_len[u32](&(*s).may) {
+            return false
+        }
+        return vec_at[u32](&(*s).may, name as usize) != 0
+    }
+}
+
+fn mark(s: *mut Stack, name: u32) {
+    unsafe {
+        while vec_len[u32](&(*s).may) <= name as usize {
+            vec_push[u32](&(*s).may, 0 as u32)
+        }
+        vec_set[u32](&(*s).may, name as usize, 1 as u32)
+    }
+}
+
+// Is a call of `name` a place a panic can run through?
+fn stack_records(s: *mut Stack, name: u32) -> bool { return stack_on(s) && marked(s, name) }
+
+fn stack_is_trace(s: *mut Stack, name: u32) -> bool {
+    unsafe { return (*s).on && name == (*s).trace }
+}
+
+// What one function does: 0 = nothing, 1 = it can panic itself, 2 = it has a
+// panic site or the trace hook (the program has something to trace).
+fn own_effect(s: *mut Stack, f: *mut fir.Fir, fi: u32) -> u32 {
+    unsafe {
+        var effect: u32 = 0
+        var k: usize = 0
+        let n: usize = instruction_count(f, fi)
+        while k < n {
+            let i: u32 = instruction(f, fi, k)
+            let kind: u32 = fir.i_kind_of(f, i)
+            if kind == fir.O_CHECKEDBIN || kind == fir.O_CHECKEDCAST || kind == fir.O_CHECKEDIDX
+                || kind == fir.O_CHECKEDIDXV || kind == fir.O_CHECKEDDIV {
+                return 2
+            }
+            if kind == fir.O_CALL && fir.i_a_of(f, i) == (*s).trace {
+                return 2
+            }
+            if kind == fir.O_CALLI {
+                effect = 1
+            }
+            k = k + 1
+        }
+        return effect
+    }
+}
+
+fn instruction_count(f: *mut fir.Fir, fi: u32) -> usize {
+    unsafe {
+        var total: usize = 0
+        var b: u32 = 0
+        while b < fir.block_count(f, fi) {
+            total = total + vec_at[u32](&(*f).b_ilen, block_of(f, fi, b)) as usize
+            b = b + 1
+        }
+        return total
+    }
+}
+
+fn block_of(f: *mut fir.Fir, fi: u32, b: u32) -> usize {
+    unsafe { return (vec_at[u32](&(*f).f_boff, fi as usize) + b) as usize }
+}
+
+fn instruction(f: *mut fir.Fir, fi: u32, k: usize) -> u32 {
+    unsafe {
+        var left: usize = k
+        var b: u32 = 0
+        while b < fir.block_count(f, fi) {
+            let g: usize = block_of(f, fi, b)
+            let len: usize = vec_at[u32](&(*f).b_ilen, g) as usize
+            if left < len {
+                return vec_at[u32](&(*f).b_ilist, vec_at[u32](&(*f).b_ioff, g) as usize + left)
+            }
+            left = left - len
+            b = b + 1
+        }
+        return 0 as u32
+    }
+}
+
+fn calls_marked(s: *mut Stack, f: *mut fir.Fir, fi: u32) -> bool {
+    var k: usize = 0
+    let n: usize = instruction_count(f, fi)
+    while k < n {
+        let i: u32 = instruction(f, fi, k)
+        if fir.i_kind_of(f, i) == fir.O_CALL && marked(s, fir.i_a_of(f, i)) {
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+// Decides whether this program gets a stack table and which calls go into it.
+fn stack_plan(s: *mut Stack, f: *mut fir.Fir, it: *mut intern.Interner, wanted: bool) {
+    unsafe {
+        if !wanted {
+            return
+        }
+        var hook: [u8; 15] = "rt__panic_trace"
+        (*s).trace = intern.intern_number(it, (&hook[0]) as u64, 15) as u32
+        let count: u32 = fir.fn_count(f) as u32
+        var fi: u32 = 0
+        while fi < count {
+            let effect: u32 = own_effect(s, f, fi)
+            if effect != 0 {
+                mark(s, fir.f_name_of(f, fi))
+                (*s).on = (*s).on || effect == 2
+            }
+            fi = fi + 1
+        }
+        var changed: bool = (*s).on
+        while changed {
+            changed = false
+            fi = 0
+            while fi < count {
+                let name: u32 = fir.f_name_of(f, fi)
+                if !marked(s, name) && calls_marked(s, f, fi) {
+                    mark(s, name)
+                    changed = true
+                }
+                fi = fi + 1
+            }
+        }
+    }
+}
+
+fn text(out: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(out, s.p as u64, s.n) }
+}
+
+fn number(out: *mut rt.Buf, v: u64) {
+    rt.buf_push_dec_u64(out, v)
+}
+
+fn site_label(out: *mut rt.Buf, k: usize) {
+    text(out, ".Lstk")
+    number(out, k as u64)
+}
+
+// Writes the label behind a recorded call and remembers where it stands.
+fn stack_site(s: *mut Stack, out: *mut rt.Buf, pos: u64, name: u32) {
+    unsafe {
+        site_label(out, vec_len[u64](&(*s).s_pos))
+        text(out, ":\n")
+        vec_push[u64](&(*s).s_pos, pos)
+        vec_push[u32](&(*s).s_name, name)
+    }
+}
+
+fn quoted(out: *mut rt.Buf, p: u64, n: usize) {
+    var k: usize = 0
+    while k < n {
+        let c: u8 = rt.ld8(p, k)
+        if c == 34 as u8 || c == 92 as u8 {
+            rt.buf_push(out, 92 as u8)
+        }
+        rt.buf_push(out, c)
+        k = k + 1
+    }
+}
+
+// The position of `file` among the used files, added when new.
+fn file_slot(files: *mut Vec[u32], file: u32) -> u64 {
+    var k: usize = 0
+    while k < vec_len[u32](files) {
+        if vec_at[u32](files, k) == file {
+            return k as u64
+        }
+        k = k + 1
+    }
+    vec_push[u32](files, file)
+    return k as u64
+}
+
+fn uleb(out: *mut rt.Buf, v: u64) {
+    text(out, "    .uleb128 ")
+    number(out, v)
+    text(out, "\n")
+}
+
+// A specialization (`apply#0#quotient`) is named like the function it copies.
+fn display_length(p: u64, n: usize) -> usize {
+    var k: usize = 1
+    while k < n {
+        if rt.ld8(p, k) == 35 as u8 {
+            return k
+        }
+        k = k + 1
+    }
+    return n
+}
+
+// One record per site: the address delta, then line delta and flags, then a
+// header when the function changes, or the file when only that changes.
+fn records(s: *mut Stack, out: *mut rt.Buf, it: *mut intern.Interner, files: *mut Vec[u32]) {
+    unsafe {
+        var line: i64 = 0
+        var file: u64 = 0
+        var owner: u32 = 0
+        var k: usize = 0
+        while k < vec_len[u64](&(*s).s_pos) {
+            let pos: u64 = vec_at[u64](&(*s).s_pos, k)
+            let name: u32 = vec_at[u32](&(*s).s_name, k)
+            let id: u64 = FIRST_FILE_ID + file_slot(files, ast.pos_file(pos))
+            let new_function: bool = k == 0 || name != owner
+            var tag: u64 = 0
+            if new_function {
+                tag = 1
+                line = 0
+            } else if id != file {
+                tag = 4
+            }
+            let delta: i64 = ast.pos_line(pos) as i64 - line
+            var zigzag: i64 = delta * 2
+            if delta < 0 {
+                zigzag = 0 - delta * 2 - 1
+            }
+            text(out, "    .uleb128 ")
+            site_label(out, k)
+            text(out, " - ")
+            if k == 0 {
+                text(out, ".Lstk_anchor")
+            } else {
+                site_label(out, k - 1)
+            }
+            text(out, "\n")
+            uleb(out, tag + (zigzag as u64) * 8)
+            if new_function {
+                uleb(out, 0)
+                uleb(out, id)
+                let shown: usize = display_length(intern.intern_ptr(it, name), intern.intern_length(it, name))
+                uleb(out, shown as u64)
+                text(out, "    .ascii \"")
+                quoted(out, intern.intern_ptr(it, name), shown)
+                text(out, "\"\n")
+            } else if tag == 4 {
+                uleb(out, id)
+            }
+            line = ast.pos_line(pos) as i64
+            file = id
+            owner = name
+            k = k + 1
+        }
+    }
+}
+
+fn pool_entry(out: *mut rt.Buf, at: u64, len: u64) {
+    text(out, "    .long ")
+    number(out, at)
+    text(out, ", ")
+    number(out, len)
+    text(out, "\n")
+}
+
+fn word(k: u32) -> str {
+    if k == 0 {
+        return "  at "
+    }
+    if k == 1 {
+        return " ("
+    }
+    if k == 2 {
+        return "  ... "
+    }
+    return " frames omitted\n"
+}
+
+// `.Lpanicstr`/`.Lpanictext`: the words at ids 4..7, then the used files.
+fn pool(out: *mut rt.Buf, tree: *mut ast.Tree, files: *mut Vec[u32]) {
+    text(out, "    .balign 4\n.Lpanicstr:\n")
+    var at: u64 = 0
+    var k: u32 = 0
+    while k < 4 {
+        pool_entry(out, 0, 0)
+        k = k + 1
+    }
+    k = 0
+    while k < 4 {
+        pool_entry(out, at, word(k).n as u64)
+        at = at + word(k).n as u64
+        k = k + 1
+    }
+    var i: usize = 0
+    while i < vec_len[u32](files) {
+        let n: usize = ast.file_length(tree, vec_at[u32](files, i))
+        pool_entry(out, at, n as u64)
+        at = at + n as u64
+        i = i + 1
+    }
+    text(out, ".Lpanictext:\n    .ascii \"  at  (  ...  frames omitted\\n\"\n")
+    i = 0
+    while i < vec_len[u32](files) {
+        let nr: u32 = vec_at[u32](files, i)
+        text(out, "    .ascii \"")
+        quoted(out, ast.file_ptr(tree, nr), ast.file_length(tree, nr))
+        text(out, "\"\n")
+        i = i + 1
+    }
+}
+
+// The data of the unwinder, behind everything else.
+fn stack_table(s: *mut Stack, out: *mut rt.Buf, it: *mut intern.Interner, tree: *mut ast.Tree) {
+    var files: Vec[u32] = vec_new[u32]()
+    text(out, ".section .rodata\n.Lstk_table:\n")
+    records(s, out, it, &files)
+    text(out, "    .byte 0\n.Lstk_ctx:\n")
+    pool(out, tree, &files)
+    text(out, ".text\n")
+    vec_free[u32](&files)
+}
+
+// The code of the unwinder, behind the trampoline.
+fn stack_runtime(out: *mut rt.Buf) {
+    text(out, ".Lpanic_text:\n    lea rsi, [rip + .Lpanicstr]\n    mov ecx, dword ptr [rsi+rax*8+4]\n    mov eax, dword ptr [rsi+rax*8]\n    lea rsi, [rip + .Lpanictext]\n    add rsi, rax\n    mov rdi, rbx\n    rep movsb\n    mov rbx, rdi\n    ret\n")
+    text(out, ".Lpanic_colon_dec:\n    mov byte ptr [rbx], 58\n    inc rbx\n    jmp .Lpanic_i64_dec\n")
+    let walker: str = __include_str("panicstack_x86.s")
+    text(out, walker)
+}

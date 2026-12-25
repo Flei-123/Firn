@@ -1667,7 +1667,7 @@ fn compares_text() {
 | `firnc x.fi -o out` | compiler only; needs `FIRNLIB=<repo>/lib` unless started through `firn` |
 | `firnc --lsp` | language server (VS Code extension `editors/vscode-firn`) |
 
-Build levels: `dev-fast` (default of `firn run`) and `release-safe` check arithmetic overflow and array bounds and panic with a message and exit code 101; `release-fast` removes the checks. Panics (bounds, overflow, divide by zero, bad `int.parse`) exit with code 101.
+Build levels: `dev-fast` (default of `firn run`) and `release-safe` check arithmetic overflow and array bounds and panic with a message and exit code 101; `release-fast` removes the checks. Panics (bounds, overflow, divide by zero, bad `int.parse`) exit with code 101. After the message, stderr lists the call stack (`  at <function> (<file>:<line>)`, inlined functions included) in every level except `release-fast`.
 
 Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl+Enter), live compiler errors, completion for the prelude and std modules.
 
