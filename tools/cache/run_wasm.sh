@@ -19,7 +19,8 @@ mkdir -p "$W"
 cp tools/cache/cases/* "$W/"
 cd "$W"
 WA="--target=wasm32-browser"
-ev() { grep -o 'cache: [a-z]*' "$1" | grep -v 'cache: obj' | tr '\n' ' '; }
+# "cache: fn ..." counters belong to the function cache (run_fn.sh).
+ev() { grep -o 'cache: [a-z]*' "$1" | grep -v -e 'cache: obj' -e 'cache: fn' | tr '\n' ' '; }
 entries() { ls "$FIRN_CACHE_DIR/objects" 2>/dev/null | grep -c '\.wasm$'; }
 runwasm() { node "$ROOT/tools/wasm/run.mjs" "$1" > /dev/null 2>&1; echo $?; }
 

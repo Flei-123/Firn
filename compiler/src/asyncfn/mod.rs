@@ -33,7 +33,7 @@ pub(crate) fn marker(span: Span) -> Attr {
 /// The type `Fut[value]`.
 pub(crate) fn handle_of(p: &mut Parser, value: TypeExpr, span: Span) -> TypeExpr {
     let cell = p.note_inst(CELL, vec![value], span, false);
-    TypeExpr::Ptr { mutable: true, inner: Box::new(TypeExpr::Named(cell, span)), span }
+    TypeExpr::Ptr { mutable: true, inner: Box::new(TypeExpr::Named(cell, span)), span, reference: false }
 }
 
 /// `parser.rs::parse_type_inner`: `Fut[T]` and `fut.Fut[T]`. A struct `Fut` of

@@ -65,6 +65,15 @@ thread_local! {
     static TOUCHED: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::default());
 }
 
+/// The mark of one function, for the function cache (`fncache/opt_memo.rs`).
+pub(crate) fn touched_contains(name: &str) -> bool {
+    TOUCHED.with(|t| t.borrow().contains(name))
+}
+
+pub(crate) fn touched_insert(name: &str) {
+    TOUCHED.with(|t| t.borrow_mut().insert(name.to_string()));
+}
+
 /// Copy of the set for worker threads (`parfn.rs`).
 pub(crate) fn touched_get() -> HashSet<String> {
     TOUCHED.with(|t| t.borrow().clone())

@@ -624,12 +624,12 @@ fn apply_pick(f: &Func, pick: Pick, dbg: bool, counts: &mut (usize, usize, usize
 }
 
 fn pick_body(f: &Func, orig: Func, mid: Option<Func>) -> Pick {
-    let fe = crate::regalloc::frame_bytes(f);
-    let fk = crate::regalloc::frame_bytes(&orig);
+    let fe = crate::fncache::cg_memo::frame_bytes(f);
+    let fk = crate::fncache::cg_memo::frame_bytes(&orig);
     if crate::inline::rec_frame_within_budget(fe, fk) {
         return Pick::Embedded;
     }
-    let mid = mid.filter(|mid| crate::inline::rec_frame_within_budget(crate::regalloc::frame_bytes(mid), fk));
+    let mid = mid.filter(|mid| crate::inline::rec_frame_within_budget(crate::fncache::cg_memo::frame_bytes(mid), fk));
     match mid {
         Some(mid) => Pick::Small(mid, fk, fe),
         None => Pick::Original(orig, fk, fe),
