@@ -88,7 +88,7 @@ def generate(data_dir, version, pver, out_path):
          "// lib/mc/v%s/mc_rcp_v%s.fi -- crafting recipes of Minecraft Java %s (protocol %s): %d recipes (%d octets)." % (pver, pver, version, pver, n, len(blob)),
          "// Source: minecraft-data data/%s recipes.json (tags expanded; special recipes are left to the server). The reader is lib/mc/mc_craft.fi." % key,
          "", "import mc.mc_craft", "", 'const RCP_BLOB: str = "%s"' % gr.lit_string(blob), "",
-         "fn recipes_make() -> mc_craft.Recipes {", "    return mc_craft.craft_open(RCP_BLOB.p as u64)", "}"]
+         "fn recipes_make() -> mc_craft.Recipes {", "    unsafe { return mc_craft.craft_open(RCP_BLOB.p as u64) }", "}"]
     open(out_path, "w").write("\n".join(L) + "\n")
     sys.stderr.write("gen_recipes: %s: %d recipes (%d skipped) blob %d octets\n" % (version, n, skipped, len(blob)))
 
