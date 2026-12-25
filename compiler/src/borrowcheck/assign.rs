@@ -29,10 +29,10 @@ impl Flow<'_> {
                     self.parts(&format!("{name}{ELEMENT}"), v, st, out);
                 }
             }
-            // A view loaded through a pointer is what is stored there (`origins`),
-            // not a part of the pointer.
+            // What is loaded through a pointer is what is stored there (`origins`), not
+            // a part of the pointer; a number read that way is no address at all.
             _ => match place_path(value).filter(|_| {
-                !self.ty.is_length_read(value) && !(self.through_pointer(value) && self.ty.expr_holds_view(value))
+                !self.ty.is_length_read(value) && !self.through_pointer(value)
             }) {
                 Some(source) if self.ty.expr_holds_address(value) => self.copied(name, &source, st, out),
                 _ => {
