@@ -48,7 +48,8 @@ pub fn run_negative(o: &Options, work: &Path, rel: &str) -> Case {
     }
     if let Some((_, c)) = h2.split_once("expect_error_count:") {
         let want: usize = c.trim().parse().unwrap_or(0);
-        let got = text.lines().filter(|l| l.starts_with("error:")).count();
+        // The head is `error[F0123]:`; a failure without a diagnostic is plain `error:`.
+        let got = text.lines().filter(|l| l.starts_with("error[") || l.starts_with("error:")).count();
         if got != want {
             return case.failed(format!("{} errors reported, expected {}", got, want), micros);
         }

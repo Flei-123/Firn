@@ -144,7 +144,7 @@ one_case() {
     if ! "$FIRNC" $FLAGS --target=x86_64-windows -o "$WORK/$base.exe" "$file" \
             >"$WORK/$base.win.err" 2>&1; then
         local why
-        why=$(grep -m1 -E '^error: ' "$WORK/$base.win.err" | cut -c8-200)
+        why=$(grep -m1 -E '^error\[' "$WORK/$base.win.err" | sed 's/^[^:]*: //' | cut -c1-193)
         [ -z "$why" ] && why=$(head -1 "$WORK/$base.win.err" | cut -c1-200)
         case "$why" in
             *"not supported on windows"*|*"windows:"*|*"no meaning on windows"*)

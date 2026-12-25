@@ -1664,8 +1664,15 @@ fn compares_text() {
 | `firn new NAME` / `firn new cli NAME` / `firn new --list` | new project |
 | `firn doc std.time` / `firn doc --search TEXT` | API docs of a std module |
 | `firn eval 'expr'`, `firn repl` | try an expression |
+| `firn explain F0301` | cause, wrong and right example of a diagnostic code (`firn explain` lists all) |
+| `firn fix x.fi` / `--dry-run` | apply the safe edits the compiler suggests |
+| `firn mcp` | MCP server over stdio for AI tools: `check`, `run`, `explain`, `doc` |
+| `firnc --diag=json x.fi` | one JSON object per diagnostic: `code`, `message`, `spans`, `edits` |
 | `firnc x.fi -o out` | compiler only; needs `FIRNLIB=<repo>/lib` unless started through `firn` |
 | `firnc --lsp` | language server (VS Code extension `editors/vscode-firn`) |
+
+Every message starts with a stable code (`error[F0301]: unknown name 'y'`). When a message is unclear, ask
+`firn explain <code>` before guessing. An MCP client is set up with the command `firn` and the argument `mcp`.
 
 Build levels: `dev-fast` (default of `firn run`) and `release-safe` check arithmetic overflow and array bounds and panic with a message and exit code 101; `release-fast` removes the checks. Panics (bounds, overflow, divide by zero, bad `int.parse`) exit with code 101. After the message, stderr lists the call stack (`  at <function> (<file>:<line>)`, inlined functions included) in every level except `release-fast`.
 

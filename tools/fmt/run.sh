@@ -248,8 +248,8 @@ for f in tests/lexneg/*.fi; do
         refused=$((refused + 1))
         continue
     fi
-    m1=$(FIRNLIB="$ROOT/lib" "$FIRNC" -o /dev/null "$f" 2>&1 | grep -m1 '^error:')
-    m2=$(FIRNLIB="$ROOT/lib" "$FIRNC" -o /dev/null "$TMPD/neg.fi" 2>&1 | grep -m1 '^error:')
+    m1=$(FIRNLIB="$ROOT/lib" "$FIRNC" -o /dev/null "$f" 2>&1 | grep -m1 '^error\[')
+    m2=$(FIRNLIB="$ROOT/lib" "$FIRNC" -o /dev/null "$TMPD/neg.fi" 2>&1 | grep -m1 '^error\[')
     if [ -n "$m1" ] && [ "$m1" = "$m2" ]; then
         kept=$((kept + 1))
     else

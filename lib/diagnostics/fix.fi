@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/diagnostics/fix.fi -- applies the safe edits of `--diag=json` to a file.
+
+import std.fs
+import std.io
+import std.json
+import std.pystr
+import std.rt
+import std.str
+import std.strmethods
+import diagnostics.check
+import toolchain.tctools
+
+export { fix_file, Edits, edits_new, edits_collect, edits_apply, edits_count }
+
+// A later round sees the errors an earlier one uncovered.
+const ROUNDS: usize = 5
+
+// Byte ranges to replace, kept sorted by start offset.
+struct Edits {
+    starts: Vec[usize],
+    ends: Vec[usize],
+    texts: Vec[str],
+}
+
+fn edits_new() -> Edits {
+    return Edits { starts: vec_new[usize](), ends: vec_new[usize](), texts: vec_new[str]() }
+}
+
+fn edits_count(e: *Edits) -> usize {
+    unsafe { return vec_len[usize](&(*e).starts) }
+}
+
+// The byte offset of 1-based `line` and `col`; `col` counts characters.
+fn offset_of(source: str, line: i64, col: i64) -> usize {
+    var at: usize = 0
+    var row: i64 = 1
+    while at < source.n && row < line {
+        if source.chars(at) == 10 as u8 { row += 1 }
+        at += 1
+    }
+    var seen: i64 = 1
+    while at < source.n && seen < col && source.chars(at) != 10 as u8 {
+        at += 1
+        // UTF-8 continuation bytes (10xxxxxx) belong to the same character.
+        while at < source.n && (source.chars(at) & 192 as u8) == 128 as u8 {
+            at += 1
+        }
+        seen += 1
+    }
+    return at
+}
+
+// Inserts in order; an edit that overlaps one already kept is dropped, the
+// next round computes it again from the new text.
+fn keep(e: *mut Edits, start: usize, end: usize, text: str) {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[usize](&(*e).starts) && *vec_elem_ptr[usize](&(*e).starts, i) < start {
+            i += 1
+        }
+        if i > 0 && *vec_elem_ptr[usize](&(*e).ends, i - 1) > start { return }
+        if i < vec_len[usize](&(*e).starts) {
+            let next: usize = *vec_elem_ptr[usize](&(*e).starts, i)
+            if next == start || next < end { return }
+        }
+        (*e).starts.insert(i, start)
+        (*e).ends.insert(i, end)
+        (*e).texts.insert(i, text)
+    }
+}
+
+fn member(d: *mut json.Json, obj: u32, key: str) -> u32 {
+    if obj == json.JSON_NONE { return json.JSON_NONE }
+    unsafe { return json.json_get(d, obj, key.p as u64, key.n) }
+}
+
+fn member_text(d: *mut json.Json, obj: u32, key: str) -> str {
+    let at: u32 = member(d, obj, key)
+    if at == json.JSON_NONE { return "" }
+    let span: str.Span = json.json_string(d, at)
+    return __str_copy(str { p: span.p, n: span.n })
+}
+
+fn member_int(d: *mut json.Json, obj: u32, key: str) -> i64 {
+    let at: u32 = member(d, obj, key)
+    if at == json.JSON_NONE { return 0 }
+    return json.json_int(d, at)
+}
+
+// The safe edits one report line suggests for the file `path`.
+fn take_line(d: *mut json.Json, source: str, path: str, e: *mut Edits) {
+    let root: u32 = json.json_root(d)
+    if member_text(d, root, "file") != path { return }
+    let list: u32 = member(d, root, "edits")
+    if list == json.JSON_NONE { return }
+    for i in 0..json.json_count(d, list) {
+        let item: u32 = json.json_child_at(d, list, i)
+        let safe: u32 = member(d, item, "safe")
+        if safe == json.JSON_NONE || !json.json_bool(d, safe) { continue }
+        let line: i64 = member_int(d, item, "line")
+        let col: i64 = member_int(d, item, "col")
+        let len: i64 = member_int(d, item, "len")
+        let start: usize = offset_of(source, line, col)
+        let end: usize = offset_of(source, line, col + len)
+        keep(e, start, end, member_text(d, item, "text"))
+    }
+}
+
+fn edits_collect(report: str, source: str, path: str, e: *mut Edits) {
+    let lines: Vec[str] = report.split("\n")
+    var d: json.Json = json.json_new()
+    for i in 0..lines.len() {
+        let line: str = lines[i]
+        if !pystr.startswith(line, "{") { continue }
+        var parsed: bool = false
+        unsafe { parsed = json.json_parse(&d, line.p as u64, line.n) catch false }
+        if parsed { take_line(&d, source, path, e) }
+    }
+    json.json_free(&d)
+}
+
+fn edits_apply(source: str, e: *Edits) -> str {
+    var out: str = ""
+    var done: usize = 0
+    unsafe {
+        for i in 0..vec_len[usize](&(*e).starts) {
+            let start: usize = *vec_elem_ptr[usize](&(*e).starts, i)
+            out = out + source.part(done, start - done) + *vec_elem_ptr[str](&(*e).texts, i)
+            done = *vec_elem_ptr[usize](&(*e).ends, i)
+        }
+    }
+    return out + source.part(done, source.n - done)
+}
+
+fn write_back(path: str, text: str) -> FsError!i64 {
+    try fs.write_text(path, text)
+    return 0
+}
+
+// One round: the number of edits applied to the file, -1 on failure.
+fn round(t: &tctools.Tools, path: str, write: bool) -> i64 {
+    if !fs.is_file(path) { return -1 }
+    let source: str = fs.read_text(path) catch ""
+    var report: rt.Buf = rt.buf_new()
+    check.check_file(t, path, true, &report)
+    var e: Edits = edits_new()
+    edits_collect(check.buffer_text(&report), source, path, &e)
+    rt.buf_free(&report)
+    let n: i64 = edits_count(&e) as i64
+    if n == 0 { return 0 }
+    let fixed: str = edits_apply(source, &e)
+    if !write {
+        io.print(fixed)
+        return n
+    }
+    let failed: i64 = write_back(path, fixed) catch -1
+    if failed < 0 { return -1 }
+    return n
+}
+
+// Applies safe edits until none is left; `write == false` prints the result of
+// the first round instead. Returns 0 if the file checks clean afterwards.
+fn fix_file(t: &tctools.Tools, path: str, write: bool) -> i32 {
+    var total: i64 = 0
+    for r in 0..ROUNDS {
+        let n: i64 = round(t, path, write)
+        if n < 0 {
+            io.eprint_line("cannot read or write " + path)
+            return 1
+        }
+        total += n
+        if n == 0 || !write { break }
+    }
+    if !write { return 0 }
+    var report: rt.Buf = rt.buf_new()
+    let status: i32 = check.check_file(t, path, false, &report)
+    io.eprint(check.buffer_text(&report))
+    rt.buf_free(&report)
+    io.eprint_line(path + ": " + total.to_str() + " fix(es) applied")
+    if status != 0 { return 1 }
+    return 0
+}

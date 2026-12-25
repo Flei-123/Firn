@@ -5,7 +5,7 @@
 //! Output format (binding, the negative tests depend on it):
 //!
 //! ```text
-//! error: expected ')' after the argument list
+//! error[F0123]: expected ')' after the argument list
 //!   --> tests/neg/bad_call.fi:7:22
 //!    |
 //!  7 |     let x = add(1, 2 ;
@@ -254,7 +254,8 @@ impl Diags {
 
     fn render_one(&self, d: &Diag) -> String {
         let mut out = String::new();
-        out.push_str(&format!("error: {}\n", d.msg));
+        out.push_str(&crate::codes::headline("error", &d.msg));
+        out.push('\n');
         let fname = self.file_name(d.span.file);
         if d.span.is_none() {
             out.push_str(&format!("  --> {}\n", fname));
@@ -312,9 +313,20 @@ impl Diags {
             .collect()
     }
 
+    /// The `--diag=json` line of one diagnostic of this source map.
+    pub(crate) fn json_line(&self, severity: &str, d: &Diag) -> String {
+        let file = self.files.get(d.span.file as usize);
+        let lines = file.map(|f| f.lines.as_slice()).unwrap_or_default();
+        crate::diag_json::diagnostic(severity, d, self.file_name(d.span.file), lines)
+    }
+
     /// Print to stderr.
     pub fn print(&self) {
-        if self.has_errors() {
+        if crate::diag_json::on() {
+            for d in &self.items {
+                eprint!("{}", self.json_line("error", d));
+            }
+        } else if self.has_errors() {
             eprint!("{}", self.render());
         }
     }

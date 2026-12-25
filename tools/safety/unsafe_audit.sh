@@ -20,7 +20,7 @@ audit_module() {
     local module=$1 dir
     dir=$(mktemp -d "$WORK/m.XXXXXX")
     bash "$ROOT/tools/safety/unsafe_wrapper.sh" "$module" >"$dir/m.fi"
-    "$FIRNC" --emit=asm --unsafe=warn "$dir/m.fi" -o "$dir/m.s" 2>&1 | grep 'warning: ' | cut -d' ' -f1 >"$dir.sites"
+    "$FIRNC" --emit=asm --unsafe=warn "$dir/m.fi" -o "$dir/m.s" 2>&1 | grep 'warning\[' | cut -d' ' -f1 >"$dir.sites"
     rm -rf "$dir"
 }
 export -f audit_module

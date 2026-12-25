@@ -29,7 +29,11 @@ impl Flow<'_> {
                     self.parts(&format!("{name}{ELEMENT}"), v, st, out);
                 }
             }
-            _ => match place_path(value).filter(|_| !self.ty.is_length_read(value)) {
+            // A view loaded through a pointer is what is stored there (`origins`),
+            // not a part of the pointer.
+            _ => match place_path(value).filter(|_| {
+                !self.ty.is_length_read(value) && !(self.through_pointer(value) && self.ty.expr_holds_view(value))
+            }) {
                 Some(source) if self.ty.expr_holds_address(value) => self.copied(name, &source, st, out),
                 _ => {
                     let origins = self.origins(value, st);
@@ -106,7 +110,7 @@ impl Flow<'_> {
         }
     }
 
-    /// Does a write to `target` leave the locals of this function through a pointer?
+    /// Does the place `target` lead out of the locals of this function through a pointer?
     fn through_pointer(&self, target: &Expr) -> bool {
         match &target.kind {
             ExprKind::Unary(UnOp::Deref, _) => true,

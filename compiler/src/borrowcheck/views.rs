@@ -133,14 +133,23 @@ impl Flow<'_> {
         }
     }
 
+    /// `(*p).f` is a part of what `p` points at, the same place as `p.f`: the
+    /// pointer such a field is reached through.
+    fn pointer_base<'e>(&self, base: &'e Expr) -> Option<&'e Expr> {
+        match &base.kind {
+            ExprKind::Unary(UnOp::Deref, p) => Some(p),
+            _ if matches!(self.ty.of(base), Some(Type::Ptr { .. })) => Some(base),
+            _ => None,
+        }
+    }
+
     fn field_address(&mut self, base: &Expr, field: &str, take: Span, st: &State) -> Vec<Origin> {
-        // `(*p).f` is a part of what `p` points at, the same place as `p.f`.
-        let (base, explicit) = match &base.kind {
-            ExprKind::Unary(UnOp::Deref, p) => (&**p, true),
-            _ => (base, false),
+        let pointer = self.pointer_base(base);
+        let through_pointer = pointer.is_some();
+        let mut found = match pointer {
+            Some(p) => self.origins(p, st),
+            None => self.address(base, take, st),
         };
-        let through_pointer = explicit || matches!(self.ty.of(base), Some(Type::Ptr { .. }));
-        let mut found = if through_pointer { self.origins(base, st) } else { self.address(base, take, st) };
         for o in &mut found {
             if o.target == Target::Place || (through_pointer && o.target == Target::Value) {
                 o.owner = format!("{}.{field}", o.owner);
@@ -165,11 +174,13 @@ impl Flow<'_> {
             return Vec::new();
         }
         let holds_view = self.ty.expr_holds_view(e);
-        if matches!(self.ty.of(base), Some(Type::Ptr { .. })) {
+        // Loading through a pointer copies what is stored there; the value does
+        // not look into the buffer the pointer itself points into.
+        if let Some(pointer) = self.pointer_base(base) {
             if !holds_view {
                 return Vec::new();
             }
-            let paths: Vec<String> = self.pointees(base, st).iter().map(|p| format!("{p}.{field}")).collect();
+            let paths: Vec<String> = self.pointees(pointer, st).iter().map(|p| format!("{p}.{field}")).collect();
             return self.contents(&paths, e.span, st);
         }
         match place_path(e) {
