@@ -2001,6 +2001,15 @@ echo "== 18q. fui.appctl: THE STANDARD CONTROLS IN fui.app (checkbox, radio, tog
 "$FIRNC" --opt-level=dev -o "$W/appctl_example" examples/fui_controls/main.fi
 build appctl
 "$W/appctl"
+# r172: the drop-down list and the tooltip in windows of their own: against a
+# fake platform, then on a real X server and, as a Windows build, under wine
+# (the live parts SKIP without Xvfb / xdotool / xwd / PIL / wine).
+build popwin
+"$W/popwin"
+"$FIRNC" --opt-level=release-safe -o "$W/popwinlive_app" tools/fui/popwinlive_app.fi
+python3 tools/fui/popwinlive.py "$W/popwinlive_app" "$W/popwinlive"
+"$FIRNC" --opt-level=release-safe --target=x86_64-windows -o "$W/popwinlive_app.exe" tools/fui/popwinlive_app.fi
+python3 tools/fui/popwinlive.py "$W/popwinlive_app.exe" "$W/popwinlive_wine"
 
 echo
 echo "== 18q3. fui.app VIRTUAL LIST (app.vlist_new, r631) =="

@@ -39,6 +39,7 @@ import fui.painter
 import fui.render
 import fui.theme
 import fui.menuview
+import fui.popwin
 import plat.fuiwirt
 import plat.fuiwin
 import window.window
@@ -47,7 +48,7 @@ export {
     PopupHost, ph_new, ph_bind, ph_bound, ph_step, ph_wait, ph_wait_fd, ph_any_open, ph_size,
 }
 
-const LV: usize = 3
+const LV: usize = popwin.POP_SLOTS
 
 struct Pop {
     f: window.Window,
@@ -58,6 +59,9 @@ struct Pop {
     cap: usize,
     w: usize,
     h: usize,
+    // the frame on the screen (a press outside all of them closes what is open)
+    x: i64,
+    y: i64,
     on: bool,
 }
 
@@ -66,12 +70,13 @@ fn pop_blank() -> Pop {
         return Pop { f: window.window_new(), cv: canvas.canvas_new(),
             z: painter.painter_new(),
             c: render.ctx_new(0 as u64 as *mut theme.Theme, 0 as u64 as *mut painter.Painter),
-            bgrx: 0, cap: 0, w: 0, h: 0, on: false }
+            bgrx: 0, cap: 0, w: 0, h: 0, x: 0, y: 0, on: false }
     }
 }
 
 struct PopupHost {
-    pops: [Pop; 3],
+    pops: [Pop; 5], // popwin.POP_SLOTS
+    pw: popwin.PopWin,
     mv: u64, // *mut menuview.MenuView
     main: u64, // *mut fuiwin.Window
     host: u64, // *mut fuiwirt.Host
@@ -88,8 +93,8 @@ fn ph_size() -> usize {
 }
 
 fn ph_blank() -> PopupHost {
-    return PopupHost { pops: [pop_blank(); 3], mv: 0, main: 0, host: 0, m: 0, fm: 0,
-        bound: false }
+    return PopupHost { pops: [pop_blank(); 5], pw: popwin.popwin_blank(), mv: 0, main: 0, host: 0,
+        m: 0, fm: 0, bound: false }
 }
 
 // A host for the windows of a menu, on the heap; null without memory.
@@ -111,7 +116,7 @@ fn mainw(ph: *mut PopupHost) -> *mut window.Window {
     }
 }
 
-// ---------------------------------------------------------- menuview's hooks
+// ---------------------------------------------------------- the popwin hooks
 
 fn cb_screen(ud: u64, out: *mut [f64; 4]) -> bool {
     unsafe {
@@ -174,7 +179,9 @@ fn cb_open(ud: u64, lv: usize, x: i64, y: i64, w: usize, h: usize) -> bool {
         let p: *mut Pop = &(*ph).pops[lv]
         (*p).f = window.window_new()
         if !window.open_window(&(*p).f, 0) { return false }
-        if !window.popup_open(&(*p).f, x as usize, y as usize, w, h, lv == 0) {
+        // a tooltip never takes the pointer away from what it describes
+        let grab: bool = lv == popwin.POP_MENU || lv == popwin.POP_DROP
+        if !window.popup_open(&(*p).f, x as usize, y as usize, w, h, grab) {
             window.close_window(&(*p).f)
             return false
         }
@@ -182,6 +189,8 @@ fn cb_open(ud: u64, lv: usize, x: i64, y: i64, w: usize, h: usize) -> bool {
             window.close_window(&(*p).f)
             return false
         }
+        (*p).x = x
+        (*p).y = y
         (*p).on = true
         return true
     }
@@ -193,6 +202,8 @@ fn cb_place(ud: u64, lv: usize, x: i64, y: i64, w: usize, h: usize) -> bool {
         if lv >= LV || !(*ph).pops[lv].on || x < 0 || y < 0 { return false }
         let p: *mut Pop = &(*ph).pops[lv]
         if !window.popup_place(&(*p).f, x as usize, y as usize, w, h) { return false }
+        (*p).x = x
+        (*p).y = y
         if w != (*p).w || h != (*p).h {
             return pop_surfaces(ph, p, w, h)
         }
@@ -230,8 +241,8 @@ fn cb_present(ud: u64, lv: usize) {
     }
 }
 
-// Hook the menu view up to this host (and to the program's window, theme and
-// font set). Call once the view exists.
+// Hand the popup windows to the menu view and to the host (the drop-down and
+// the tooltip ask it). Call once the view exists.
 fn ph_bind(ph: *mut PopupHost, mv: *mut menuview.MenuView, main: *mut fuiwin.Window,
     host: *mut fuiwirt.Host, m: *mut theme.Theme, fm: u64) {
     unsafe {
@@ -240,9 +251,10 @@ fn ph_bind(ph: *mut PopupHost, mv: *mut menuview.MenuView, main: *mut fuiwin.Win
         (*ph).host = host as u64
         (*ph).m = m as u64
         (*ph).fm = fm
-        menuview.mv_set_surface(mv, ph as u64, cb_screen, cb_origin, cb_open, cb_place,
-            cb_close, cb_ctx, cb_present)
-        fuiwirt.host_set_popup_note(host, menuview.mv_note)
+        (*ph).pw = popwin.PopWin { ud: ph as u64, screen: cb_screen, origin: cb_origin, open: cb_open,
+            place: cb_place, close: cb_close, ctx: cb_ctx, present: cb_present, on: [false; 5] }
+        menuview.mv_set_surface(mv, &(*ph).pw)
+        fuiwirt.host_set_popwin(host, (&(*ph).pw) as u64)
         (*ph).bound = true
     }
 }
@@ -300,6 +312,22 @@ fn ph_wait_fd(ph: *mut PopupHost, f: *mut window.Window, ms: i64, xfd: i32) -> b
     }
 }
 
+// Is the screen point on one of the open popup windows?
+fn on_popup(ph: *mut PopupHost, x: i64, y: i64) -> bool {
+    unsafe {
+        var k: usize = 0
+        while k < LV {
+            let p: *mut Pop = &(*ph).pops[k]
+            if (*p).on && x >= (*p).x && y >= (*p).y && x < (*p).x + ((*p).w as i64)
+            && y < (*p).y + ((*p).h as i64) {
+                return true
+            }
+            k = k + 1
+        }
+        return false
+    }
+}
+
 // ONE TURN: the menu's windows' events go to the host (as the program's
 // window's would, shifted by where it is on the screen), then the windows that
 // are out of date are painted.
@@ -326,7 +354,12 @@ fn ph_step(ph: *mut PopupHost) {
                     let xw: f64 = xs - menuview.mv_win_x(mv)
                     let yw: f64 = ys - menuview.mv_win_y(mv)
                     if k == window.EV_EXPOSE {
-                        menuview.mv_expose(mv, lv)
+                        // a menu level repaints itself; the others are painted with the page
+                        if lv < popwin.POP_DROP {
+                            menuview.mv_expose(mv, lv)
+                        } else {
+                            fuiwirt.host_expose(host)
+                        }
                     } else if k == window.EV_MOTION {
                         let c: u32 = fuiwirt.host_pointer_move(host, xw, yw)
                     } else if k == window.EV_BUTTON {
@@ -335,18 +368,15 @@ fn ph_step(ph: *mut PopupHost) {
                         let mf: *mut window.Window = mainw(ph)
                         let inside: bool = xw >= 0.0 && yw >= 0.0
                         && xw < window.width(mf) as f64 && yw < window.height(mf) as f64
-                        if !inside && menuview.mv_hit(mv, xs, ys) == menuview.MV_NONE {
-                            menuview.mv_note((*ph).mv, 2 as u32)
+                        if !inside && !on_popup(ph, xs as i64, ys as i64) {
+                            fuiwirt.host_popup_note(host, 2 as u32)
                         } else {
                             let c: u32 = fuiwirt.host_pointer_down(host, xw, yw, a)
                         }
                     } else if k == window.EV_RELEASE {
                         let c: u32 = fuiwirt.host_pointer_up(host, xw, yw, a)
-                    } else if k == window.EV_KEY {
-                        let t: u32 = fuiwin.host_key_of(a)
-                        let c: u32 = fuiwirt.host_key(host, t, st)
-                    } else if k == window.EV_CHAR {
-                        let c: u32 = fuiwirt.host_char(host, a, st)
+                    } else if k == window.EV_KEY || k == window.EV_CHAR {
+                        let stays: bool = fuiwin.window_key((*ph).main as *mut fuiwin.Window, host, k, a, st, xw, yw)
                     }
                 }
             }
