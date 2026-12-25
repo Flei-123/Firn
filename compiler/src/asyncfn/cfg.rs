@@ -219,6 +219,11 @@ impl<'a, 'd> Builder<'a, 'd> {
             }
             Stmt::If { cond, then, els, .. } => self.if_stmt(cond, then, els),
             Stmt::While { cond, body, .. } => self.while_stmt(cond, body),
+            // `await` inside `for x in v`: types are not known yet, so only sequences work
+            Stmt::For { ref name, .. } if crate::forloop::is_marker(name) => {
+                let walk = crate::forloop::assume_sequence(s, self.hoist.ids_mut());
+                self.stmt(walk)
+            }
             Stmt::For { name, start, end, body, inclusive, name_span, .. } => {
                 self.for_stmt(name, start, end, body, inclusive, name_span)
             }

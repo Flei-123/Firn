@@ -44,6 +44,9 @@ fn what_happened(cause: Cause) -> (&'static str, &'static str) {
 /// A pointer or view is used although its target may be gone (B1, B5).
 pub(super) fn stale_use(en: &Entry, owner: &str, span: Span, ended: Span, cause: Cause, noun: &str) -> Finding {
     let p = display(&en.name);
+    if p.starts_with(crate::forloop::ITERATOR) {
+        return walked(owner, en.origin.take, ended, cause);
+    }
     if cause == Cause::Inout {
         return after_inout(&p, owner, noun, span, en.origin.take, ended);
     }

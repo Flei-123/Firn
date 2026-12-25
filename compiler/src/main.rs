@@ -177,6 +177,7 @@ mod addrcopy;
 mod addrsink;
 mod escape;
 mod foreach;
+mod forloop;
 mod collsugar;
 mod arraylen;
 mod dargs;

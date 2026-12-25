@@ -277,6 +277,27 @@ pub(crate) fn add_method_template(base: &str, method: &str, key: String, tpl: Fn
 
 /// Stores a method with its own type parameters (`Vec__map` = `[T, U]`). Unlike
 /// `add_method_template` it is not expanded with the struct instance: the call decides.
+/// The adapter type of `std.iter`: its methods build new types or need something of the
+/// items (`sum`, `join`), so each one is made only when a program calls it.
+const ADAPTER_TYPE: &str = "IterPipe";
+const ADAPTER_STEP: &str = "next";
+
+/// Must this method of a generic type wait for a call instead of expanding with every
+/// instance? A signature that nests instances (`Vec[T] -> IterPipe[IterVec[T], T]`,
+/// `IterPipe[S, T] -> IterPipe[IterFilter[S, T], T]`) would expand forever.
+pub(crate) fn made_on_call(base: &str, method: &str, decl: &FnDecl) -> bool {
+    if base == ADAPTER_TYPE && method != ADAPTER_STEP {
+        return true;
+    }
+    let nests = |t: &TypeExpr| {
+        let TypeExpr::Named(n, _) = t else { return false };
+        instantiation(n).is_some_and(|i| {
+            i.args.iter().any(|a| matches!(a, TypeExpr::Named(a, _) if instantiation(a).is_some()))
+        })
+    };
+    decl.params.iter().map(|p| &p.ty).chain(decl.ret.iter()).any(nests)
+}
+
 pub(crate) fn add_generic_method(method: &str, key: String, tpl: FnTemplate) -> bool {
     REG.with(|r| {
         let mut reg = r.borrow_mut();

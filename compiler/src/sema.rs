@@ -1701,6 +1701,9 @@ constants declared before it, and '+ - * /'"
             Stmt::Break(..) | Stmt::Continue(..) => {
                 // The parser already checks the position inside a loop.
             }
+            Stmt::For { name, start, body, .. } if crate::forloop::is_marker(name) => {
+                self.check_for_marker(start, body)
+            }
             Stmt::For { name, start, end, body, name_span, .. } => {
                 let want = self.probe(start).or_else(|| self.probe(end));
                 let st = self.expr(start, want.as_ref());

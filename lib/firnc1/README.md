@@ -35,6 +35,11 @@ Error unions: `err.fi` (registry and layout), `errview.fi` (a set or union as an
 and `drop`), `errpat.fi` (`Ok`/`Err`), `errshape.fi` (`{e}`), `errentry.fi` (`main` returning an
 error). Twin of `compiler/src/errors/`; gate: `tools/langprobe` area `errors`.
 
+`for` over a value: `forloop` (rewrites the marker once the type is known), `forcount`
+(counting loop), `fortree` (tree helpers), `chainscan` (which iteration libraries to
+load), `oncall` (methods made per call). Twin of `compiler/src/forloop/`; tests
+`tests/75??_*.fi`.
+
 Gates: `tools/diff_c0c1.sh` (includes `tools/firnc1_debt.sh`, the ratchet of
 skipped tests), `tools/fixpoint.sh`, and the `tools/*_compare.sh` scripts that
 compare each stage with firnc0.

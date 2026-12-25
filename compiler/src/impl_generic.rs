@@ -123,7 +123,7 @@ fn items(p: &mut Parser, block: &Block, defined: &mut HashSet<String>) -> bool {
             return false;
         };
         defined.insert(decl.name.clone());
-        if own.is_empty() {
+        if own.is_empty() && !sema_generic::made_on_call(block.base, &method_of(block.base, &decl), &decl) {
             register(p, block.base, &block.params, decl);
         } else {
             crate::generic_method::register(p, block.base, block.params.to_vec(), own, decl);
@@ -134,9 +134,12 @@ fn items(p: &mut Parser, block: &Block, defined: &mut HashSet<String>) -> bool {
     }
 }
 
+fn method_of(base: &str, decl: &FnDecl) -> String {
+    decl.name[base.len() + impls::SEP.len()..].to_string()
+}
+
 pub(crate) fn register(p: &mut Parser, base: &str, params: &[TyParam], decl: FnDecl) {
-    let prefix = format!("{}__", base);
-    let method = decl.name[prefix.len()..].to_string();
+    let method = method_of(base, &decl);
     let key = decl.name.clone();
     let span = decl.span;
     let tpl = FnTemplate { params: params.to_vec(), decl };

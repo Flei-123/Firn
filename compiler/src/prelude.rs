@@ -343,10 +343,14 @@ pub fn needs_tostr<'a>(sources: impl Iterator<Item = &'a str>) -> bool {
 }
 
 const VEC_METHODS_MODULE: &str = "vecmethods";
+const ITER_MODULE: &str = "iter";
+const MAPITER_MODULE: &str = "mapiter";
 
 pub fn needed_method_modules<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
     let mut wanted = vec![false; METHOD_MODULES.len()];
     let mut wants_parse = false;
+    let mut wants_iter = false;
+    let mut wants_mapiter = false;
     if DISABLED.load(Ordering::Relaxed) {
         return Vec::new();
     }
@@ -364,10 +368,18 @@ pub fn needed_method_modules<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<
             mark_membership(&mut wanted);
         }
         wants_parse |= crate::parse_checked::calls_type_parse(bytes);
+        wants_iter |= crate::in_scan::starts_chain(bytes);
+        wants_mapiter |= crate::in_scan::walks_hashed(bytes);
     }
     let mut modules: Vec<&'static str> = METHOD_MODULES.iter().zip(wanted).filter(|(_, w)| *w).map(|((m, _), _)| *m).collect();
     if wants_parse {
         modules.push(crate::parse_checked::PARSE_MODULE);
+    }
+    if wants_iter {
+        modules.push(ITER_MODULE);
+    }
+    if wants_mapiter {
+        modules.push(MAPITER_MODULE);
     }
     modules
 }

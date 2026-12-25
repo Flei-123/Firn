@@ -1320,6 +1320,9 @@ impl<'a> Parser<'a> {
                         .collect();
                     return self.mk(sp, ExprKind::StructLit(crate::ast::TUPLE_LIT.to_string(), fields, start));
                 }
+                if self.at(&TokKind::DotDot) && !self.recovering {
+                    return crate::forloop::range_value(self, start, e);
+                }
                 self.close(TokKind::RParen, "after the parenthesized expression");
                 e
             }
@@ -2210,7 +2213,7 @@ compute it",
             return Stmt::Error(start);
         }
         self.comp_for_pair = comp;
-        crate::foreach::build_pair(self, pat, src, start)
+        crate::forloop::over_pattern(self, pat, src, start)
     }
 
     /// The body block of a `for` with a tuple pattern (called by `foreach`
@@ -2306,7 +2309,7 @@ compute it",
         // ROUND REF4: `for x in array { ... }` -- no `..`, the body follows.
         if (!comp && self.at(&TokKind::LBrace)) || (comp && !self.at(&TokKind::DotDot)) {
             let body = self.for_body(comp, "after 'for ... in array'", head);
-            return crate::foreach::build(self, name, name_span, from, body, start);
+            return crate::forloop::over_name(self, name, name_span, from, body, start);
         }
         if !self.expect(TokKind::DotDot, "between start and end of the range") {
             self.recovering = false;
