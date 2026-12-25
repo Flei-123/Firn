@@ -51,7 +51,10 @@ fi
 #   because this script had been calling `--emit=ast-kanon` since the
 #   English migration -- an option that no longer exists, so it compared
 #   NOTHING and reported zeros (round 64).
-KNOWN="tests/590_f64.fi tests/911_css_parser.fi"
+#   tests/7561_error_try_wrap.fi, tests/7565_error_handlers.fi  ->  a `catch`
+#   handler block that holds one value: firnc0 keeps the block (`__match#`),
+#   firnc1 puts the value itself there. Both programs run with both compilers.
+KNOWN="tests/590_f64.fi tests/911_css_parser.fi tests/7561_error_try_wrap.fi tests/7565_error_handlers.fi"
 
 same=0
 different=0
@@ -86,8 +89,9 @@ while IFS= read -r f; do
     # interpolation); the count differs wherever the two parsers build a different
     # NUMBER of helper nodes for the same tree (e.g. `__include_str`). The tree
     # itself is compared exactly, only these names are numbered alike.
-    sed -E 's/_fseg[0-9]+/_fseg#/g' "$TMPD"/parv_a.txt > "$TMPD"/parv_a.n
-    sed -E 's/_fseg[0-9]+/_fseg#/g' "$TMPD"/parv_b.txt > "$TMPD"/parv_b.n
+    # `__match#NN` counts the same way.
+    sed -E 's/(_fseg|__match#)[0-9]+/\1#/g' "$TMPD"/parv_a.txt > "$TMPD"/parv_a.n
+    sed -E 's/(_fseg|__match#)[0-9]+/\1#/g' "$TMPD"/parv_b.txt > "$TMPD"/parv_b.n
     if [ "$rc" -eq 0 ] && cmp -s "$TMPD"/parv_a.n "$TMPD"/parv_b.n; then
         same=$((same+1))
         continue

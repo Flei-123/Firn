@@ -35,9 +35,21 @@ impl Flow<'_> {
     /// What the value stored at `path` looks into: itself, its parts and, for a
     /// view, the aggregate it is a part of.
     pub(super) fn read(&self, path: &str, holds_view: bool, st: &State) -> Vec<Origin> {
+        self.read_parts(path, holds_view, true, st)
+    }
+
+    /// What the value of `e`, stored at `path`, looks into. What lies below the
+    /// name of a pointer is stored in the object it points at: that is no target
+    /// of the pointer, and taking it for one invents paths that nest without end.
+    fn value_at(&self, e: &Expr, path: &str, holds_view: bool, st: &State) -> Vec<Origin> {
+        let is_pointer = matches!(self.ty.of(e), Some(Type::Ptr { .. }));
+        self.read_parts(path, holds_view, !is_pointer, st)
+    }
+
+    fn read_parts(&self, path: &str, holds_view: bool, with_parts: bool, st: &State) -> Vec<Origin> {
         let mut out = Vec::new();
         for en in &st.entries {
-            if covers(path, &en.name) {
+            if en.name == path || (with_parts && covers(path, &en.name)) {
                 out = unite(out, vec![en.origin.clone()]);
             } else if holds_view && covers(&en.name, path) {
                 let mut o = en.origin.clone();
@@ -184,7 +196,7 @@ impl Flow<'_> {
             return self.contents(&paths, e.span, st);
         }
         match place_path(e) {
-            Some(p) => self.read(&p, holds_view, st),
+            Some(p) => self.value_at(e, &p, holds_view, st),
             None => self.origins(base, st),
         }
     }
@@ -287,7 +299,7 @@ impl Flow<'_> {
                 let paths = self.pointees(b, st);
                 self.contents(&paths, e.span, st)
             }
-            ExprKind::Ident(q) => self.read(q, false, st),
+            ExprKind::Ident(q) => self.value_at(e, q, false, st),
             ExprKind::Field(b, f, _) => self.field(e, b, f, st),
             ExprKind::Index(b, _) => self.element(e, b, st),
             ExprKind::IfElse(_, a, b) => unite(self.origins(a, st), self.origins(b, st)),

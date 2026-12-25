@@ -2634,6 +2634,7 @@ compute it",
         self.cur_ret = saved_ret;
         self.recovering = false;
         self.finish_body(&ref_params, &mut body, ret.as_ref());
+        crate::localfn::drain(self, prog);
         prog.funcs.push(FnDecl { name, params, ret, body, span: start, attrs, extern_info: None, is_const });
     }
 

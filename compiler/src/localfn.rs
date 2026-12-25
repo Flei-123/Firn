@@ -45,7 +45,7 @@ impl LocalFns {
     }
 }
 
-/// Moves the lifted functions into the program, after all items are parsed.
+/// Moves the lifted functions into the program, in front of the function that declares them.
 pub(crate) fn drain(p: &mut Parser, prog: &mut Program) {
     prog.funcs.append(&mut p.local_fns.lifted);
 }
@@ -93,9 +93,10 @@ fn local_fn(p: &mut Parser) -> Stmt {
     p.local_fns.visible.push((name, full.clone()));
     let mut parsed = Program::default();
     p.fn_decl(&mut parsed);
-    for mut decl in parsed.funcs {
-        decl.name = full.clone();
-        p.local_fns.lifted.push(decl);
+    // what was lifted out of its own body comes first and has its name already
+    if let Some(own) = parsed.funcs.last_mut() {
+        own.name = full;
     }
+    p.local_fns.lifted.append(&mut parsed.funcs);
     empty
 }
