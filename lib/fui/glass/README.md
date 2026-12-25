@@ -6,7 +6,7 @@ The glass engine: what lies behind a rectangle, blurred and tinted, computed onc
 
 `lib/fui/glass.fi` is the only public face, and `lib/fui/glasspane.fi` is its only caller in the library. A surface that
 wants glass (a box with `backdrop-filter`, a menu, a dialog) asks `glasspane`, never the engine: the pool, the partial
-repaint and the "transparency is off" case live there. Gate: `tools/fui/glass_gate.sh`.
+repaint and the "transparency is off" case live there. Gate: `tools/fui/check_glass.sh`.
 
 ## Files
 
