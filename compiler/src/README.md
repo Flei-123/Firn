@@ -15,9 +15,10 @@ Stage 0 Firn compiler (`firnc`), implemented in Rust with zero external crates.
 - Text and `char`: `charlit.rs` + `chartype.rs` (character literals, casts), `holes.rs` (where a literal and an f-string hole end; lexer, parser and prelude ask here), `printany.rs` (`println` of any value), `textloop.rs` (`for c in text`, `lib/std/textiter.fi`). firnc1 twins: `lib/firnc1/{chartype,holes,printany,textloop,loopscan}.fi`. Gates: `tests/752*.fi`, `tests/neg/752*.fi`, `tools/langprobe/text.probe`.
 - Keys and small comfort: `opexpand.rs` (`a[i]`, `a[i] = v`, the `std.map` key intrinsics; rounds of `optresolve.rs`), `localfn.rs` (`fn` in `fn`, `_ = e`), `privacy.rs` (`priv`). Twins: `lib/firnc1/indexsugar.fi`, `localfn.fi`, `privacy.fi`. Gates: `tests/764*.fi`, `tests/neg/765*.fi`, `tools/langprobe/keys_and_operators.probe`.
 - Optimizer: `opt.rs` and focused pass modules (`mem2reg`, `inlining`, `blockorder/`, `superopt/`, `own/`).
-  - Proofs for `bce`: `rangecheck.rs` with `constbound.rs`, `cmpfacts.rs`, `bitrange.rs`, `monotone.rs`; loop and function versions:
+  - Proofs for `bce`: `rangecheck.rs` with `constbound.rs`, `cmpfacts.rs`, `bitrange.rs`, `monotone.rs`, `tripbound.rs`; loop and function versions:
     `loopver.rs`, `signver.rs` on top of `region.rs`.
-  - Vectoriser: `vectorize.rs` (which loops), `vectorize_ops.rs` (which operations), `vectorize_emit.rs` (the loop).
+  - Vectoriser: `vectorize.rs` (which loops), `vectorize_ops.rs` (which operations), `vectorize_alias.rs` (memory
+    guards), `vectorize_guard.rs` (overflow checks), `vectorize_emit.rs` (the loop), `vectorize_build.rs` (FIR writer). Tests: `tests/773*`.
 - Code generators:
   - x86-64: `codegen_x86.rs`, `asm_x86.rs`, `x86enc.rs`; register allocator + register emission path in `regalloc/` (see its README).
   - aarch64: `codegen_a64.rs`, `asm_a64.rs`, `a64enc.rs`, checked arithmetic in `a64checked.rs`; operand folding in `a64fold/`, register allocation in

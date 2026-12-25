@@ -7,6 +7,10 @@
 //! proves the checks of the copy away; if a test fails, the original loop runs, with every check
 //! and every panic exactly where it was.
 //!
+//! An index into a fixed-size array is tested the same way: the value it enters the loop with is
+//! compared with the length, which is all a counter that only goes down needs (`hi` of a
+//! reversal). The copy is kept only if the range analysis then really drops a check.
+//!
 //! Runs once, after the inliner and before partial unrolling. `FIRN_NO_LOOPVER=1` switches it off.
 
 use crate::fir::{BinOp, Block, BlockId, CmpOp, FTy, Func, Inst, Op, Term, Val};
@@ -68,9 +72,14 @@ fn is_overflow_check(i: &Inst) -> bool {
     i.ty == FTy::U64 && matches!(i.op, Op::CheckedBin { op: BinOp::Add | BinOp::Mul, .. })
 }
 
+/// The checks a version can be worth: overflow of an address, or an index into a fixed array.
+fn is_versionable_check(i: &Inst) -> bool {
+    is_overflow_check(i) || matches!(i.op, Op::CheckedIdx { .. })
+}
+
 fn checks_in(blocks: &[Block], only: Option<&[BlockId]>) -> usize {
     let counted = |b: &&Block| only.map_or(true, |o| o.contains(&b.id));
-    blocks.iter().filter(counted).flat_map(|b| &b.insts).filter(|i| is_overflow_check(i)).count()
+    blocks.iter().filter(counted).flat_map(|b| &b.insts).filter(|i| is_versionable_check(i)).count()
 }
 
 /// The loops worth a look, outermost first: one test in front of a nest beats one per inner loop.
@@ -116,27 +125,57 @@ fn shape(f: &Func, preds: &[Vec<usize>], dom: &crate::mem2reg::Dom, head: usize,
     }
 }
 
+/// A value from in front of the loop, and the bound the copy may assume it stays below.
+struct Tested {
+    value: Val,
+    below: i128,
+}
+
 /// The unknown values from outside the loop that its checks and its tests are about.
-fn deciding_values(f: &Func, region: &[BlockId]) -> Vec<Val> {
-    let inside: HashSet<Val> = region.iter().flat_map(|&b| &f.blocks[b as usize].insts).filter_map(|i| i.dst).collect();
+fn deciding_values(f: &Func, region: &[BlockId]) -> Vec<Tested> {
+    let insts = || region.iter().flat_map(|&b| &f.blocks[b as usize].insts);
+    let inside: HashSet<Val> = insts().filter_map(|i| i.dst).collect();
     let consts = crate::opt::const_map(f);
-    let mut out: Vec<Val> = Vec::new();
-    for i in region.iter().flat_map(|&b| &f.blocks[b as usize].insts) {
+    let unknown = |v: Val| !inside.contains(&v) && !consts.contains_key(&v);
+    let mut out: Vec<Tested> = Vec::new();
+    let mut add = |value: Val, below: i128| match out.iter_mut().find(|t| t.value == value) {
+        Some(t) => t.below = t.below.min(below),
+        None => out.push(Tested { value, below }),
+    };
+    for i in insts() {
         let operands = match &i.op {
             Op::CheckedBin { a, b, .. } if is_overflow_check(i) => [*a, *b],
             Op::Cmp { ty: FTy::U64, a, b, .. } => [*a, *b],
+            Op::CheckedIdx { idx, len, .. } => {
+                for v in entry_values(f, *idx, &inside).into_iter().filter(|&v| unknown(v)) {
+                    add(v, *len as i128);
+                }
+                continue;
+            }
             _ => continue,
         };
         for v in operands {
-            // Copy propagation removes the cast from `i64`, so both types occur as an address.
-            let word = matches!(f.val_ty(v), FTy::U64 | FTy::I64);
-            let unknown = word && !inside.contains(&v) && !consts.contains_key(&v);
-            if unknown && !out.contains(&v) {
-                out.push(v);
+            // Copy propagation removes casts, so an address can be an `i64` or still be a pointer.
+            let word = matches!(f.val_ty(v), FTy::U64 | FTy::I64 | FTy::Ptr);
+            if word && unknown(v) {
+                add(v, LIMIT);
             }
         }
     }
     out
+}
+
+/// What `idx` is when it comes into the region: itself if it is from outside, or the outside
+/// operands of the phi it is.
+fn entry_values(f: &Func, idx: Val, inside: &HashSet<Val>) -> Vec<Val> {
+    if !inside.contains(&idx) {
+        return vec![idx];
+    }
+    let def = f.blocks.iter().flat_map(|b| &b.insts).find(|i| i.dst == Some(idx));
+    match def.map(|i| &i.op) {
+        Some(Op::Phi { incoming }) => incoming.iter().map(|&(_, v)| v).filter(|v| !inside.contains(v)).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// A copy of the function with the loop in two versions, if that proves any check away.
@@ -147,8 +186,12 @@ fn try_version(f: &Func, l: &Loop) -> Option<(Func, Vec<BlockId>)> {
     }
     let mut g = f.clone();
     let copy = region::clone_region(&mut g, &l.region, l.before, l.head);
-    let too_large = |f: &mut Func, at: BlockId, v: Val| region::compare_with(f, at, CmpOp::Ge, FTy::U64, v, LIMIT);
-    let guards = region::emit_guards(&mut g, l.before, l.head, copy.pad, &values, &too_large);
+    let tested: Vec<Val> = values.iter().map(|t| t.value).collect();
+    let too_large = |f: &mut Func, at: BlockId, v: Val| {
+        let below = values.iter().find(|t| t.value == v).map_or(LIMIT, |t| t.below);
+        region::compare_with(f, at, CmpOp::Ge, FTy::U64, v, below)
+    };
+    let guards = region::emit_guards(&mut g, l.before, l.head, copy.pad, &tested, &too_large);
     join_exit(&mut g, l, &copy);
     crate::rangecheck::remove_provable_arith_checks(&mut g);
     let mut copied: Vec<BlockId> = l.region.iter().map(|b| copy.blocks[b]).collect();

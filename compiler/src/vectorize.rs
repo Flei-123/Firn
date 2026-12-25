@@ -2,6 +2,7 @@
 
 use crate::fir::{BinOp, CmpOp, FTy, Func, Op, Term, Val};
 use crate::fx::{HashMap, HashSet};
+use crate::vectorize_guard::Overflow;
 use crate::vectorize_ops::{lane_op, LaneOp};
 
 pub(crate) const UNROLL: u32 = 2;
@@ -33,6 +34,8 @@ pub(crate) struct Acc {
     pub init: Val,
     pub op: BinOp,
     pub ty: FTy,
+    /// The addition panics on overflow.
+    pub checked: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +57,10 @@ pub(crate) enum Step {
     Bin { dst: Val, op: LaneOp, a: Val, b: Val },
     Store { key: usize, val: Val },
     AccUpd { acc: usize, x: Val },
+    /// The check of the `Bin` before it, `r = a op b`.
+    Overflow { kind: Overflow, a: Val, b: Val, r: Val },
+    /// The check of the `AccUpd` behind it: `x` is added to the sum.
+    Bounded { acc: usize, x: Val },
 }
 
 pub(crate) struct Plan {
@@ -74,6 +81,22 @@ pub(crate) struct Plan {
     pub consts: HashMap<Val, i128>,
     pub cls: HashMap<Val, Cls>,
     pub ity: FTy,
+}
+
+impl Plan {
+    /// Whether the scalar loop has checks that the vector loop has to repeat.
+    pub(crate) fn guarded(&self) -> bool {
+        self.steps.iter().any(|st| matches!(st, Step::Overflow { .. } | Step::Bounded { .. }))
+    }
+}
+
+/// A two-operand instruction, and whether it panics on overflow.
+fn binary(op: &Op) -> Option<(BinOp, Val, Val, bool)> {
+    match op {
+        Op::Bin(op, a, b) => Some((*op, *a, *b, false)),
+        Op::CheckedBin { op, a, b, .. } => Some((*op, *a, *b, true)),
+        _ => None,
+    }
 }
 
 pub(crate) fn elem_bits(ty: FTy) -> Option<u32> {
@@ -313,16 +336,19 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
             continue;
         }
         let (pos, ii) = *defs.get(&back)?;
-        let op = match &f.blocks[ch.blocks[pos]].insts[ii].op {
-            Op::Bin(op, a, b) if reducible(*op, ty) && (*a == phi || *b == phi) && *a != *b => *op,
+        let (op, checked) = match binary(&f.blocks[ch.blocks[pos]].insts[ii].op)? {
+            (op, a, b, checked) if reducible(op, ty) && (a == phi || b == phi) && a != b => (op, checked),
             _ => return None,
         };
+        if checked && op != BinOp::Add {
+            return None;
+        }
         if defs.contains_key(&init) {
             return None;
         }
         cls.insert(phi, Cls::Acc);
         acc_back.insert(back, accs.len());
-        accs.push(Acc { phi, init, op, ty });
+        accs.push(Acc { phi, init, op, ty, checked });
     }
     let mut counts: HashMap<Val, usize> = HashMap::default();
     let mut buf = Vec::new();
@@ -419,20 +445,26 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                     let nn = canon(&rep, *b);
                     tests.push(Test { pos, n: nn, e, r, ty: ity });
                 }
-                Op::Bin(op, a, bb) => {
-                    let (ca, cb) = (get(&cls, *a), get(&cls, *bb));
+                Op::Bin(..) | Op::CheckedBin { .. } => {
+                    let (op, a, bb, checked) = binary(&i.op)?;
+                    let (ca, cb) = (get(&cls, a), get(&cls, bb));
+                    // A checked operation may only be a lane or the step of a sum.
+                    let lanes = matches!((ca, cb), (Cls::Vec, Cls::Vec | Cls::Inv) | (Cls::Inv, Cls::Vec));
+                    if checked && !lanes && !acc_back.contains_key(&d) {
+                        return None;
+                    }
                     match (op, ca, cb) {
                         (_, Cls::Inv, Cls::Inv) if i.ty != FTy::V128 => {
                             cls.insert(d, Cls::Inv);
                         }
                         (BinOp::Add, Cls::Iv(c), Cls::Inv) | (BinOp::Add, Cls::Inv, Cls::Iv(c)) if i.ty == ity => {
                             let o = if matches!(ca, Cls::Iv(_)) { bb } else { a };
-                            let Some(&k) = consts.get(o) else {
+                            let Some(&k) = consts.get(&o) else {
                                 // `p + i` on integers: the address of a byte
                                 if i.ty != FTy::U64 {
                                     return None;
                                 }
-                                cls.insert(d, Cls::Addr(canon(&rep, *o), c, 1));
+                                cls.insert(d, Cls::Addr(canon(&rep, o), c, 1));
                                 continue;
                             };
                             c_lo = c_lo.min(c + k);
@@ -440,17 +472,17 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                             cls.insert(d, Cls::Iv(c + k));
                         }
                         (BinOp::Sub, Cls::Iv(c), Cls::Inv) if i.ty == ity => {
-                            let k = *consts.get(bb)?;
+                            let k = *consts.get(&bb)?;
                             c_lo = c_lo.min(c - k);
                             c_hi = c_hi.max(c - k);
                             cls.insert(d, Cls::Iv(c - k));
                         }
                         // `p + i * 8` on integers, turned into a pointer afterwards
                         (BinOp::Add, Cls::Inv, Cls::Idx(c, e)) if i.ty == FTy::U64 => {
-                            cls.insert(d, Cls::Addr(canon(&rep, *a), c, e));
+                            cls.insert(d, Cls::Addr(canon(&rep, a), c, e));
                         }
                         (BinOp::Mul, Cls::Iv(c), Cls::Inv) if i.ty == FTy::U64 => {
-                            let k = *consts.get(bb)?;
+                            let k = *consts.get(&bb)?;
                             if k <= 0 || k > 64 {
                                 return None;
                             }
@@ -460,20 +492,27 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                             if x != Cls::Vec {
                                 return None;
                             }
-                            let xv = if ca == Cls::Acc { *bb } else { *a };
+                            let xv = if ca == Cls::Acc { bb } else { a };
                             let ai = acc_back[&d];
-                            if accs[ai].ty != i.ty || accs[ai].op != *op {
+                            if accs[ai].ty != i.ty || accs[ai].op != op {
                                 return None;
                             }
                             set_bits(i.ty, &mut ebits)?;
                             cls.insert(d, Cls::AccNext);
+                            if checked {
+                                steps.push(Step::Bounded { acc: ai, x: xv });
+                            }
                             steps.push(Step::AccUpd { acc: ai, x: xv });
                         }
                         (_, Cls::Vec | Cls::Inv, Cls::Vec | Cls::Inv) => {
-                            let lane = lane_op(*op, i.ty, consts.get(bb).copied())?;
+                            let lane = lane_op(op, i.ty, consts.get(&bb).copied())?;
                             set_bits(i.ty, &mut ebits)?;
                             cls.insert(d, Cls::Vec);
-                            steps.push(Step::Bin { dst: d, op: lane, a: *a, b: *bb });
+                            steps.push(Step::Bin { dst: d, op: lane, a: a, b: bb });
+                            if checked {
+                                let kind = Overflow::of(op, i.ty)?;
+                                steps.push(Step::Overflow { kind, a: a, b: bb, r: d });
+                            }
                         }
                         _ => return None,
                     }
