@@ -1,32 +1,55 @@
-use super::path::covers;
+//! Which value looks into which owner. A value is named by its path (`h`,
+//! `h.s`, `names.[]` for the elements of a container) and may look into several
+//! owners at once.
+
+use super::path::{covers, root_of};
 use crate::diag::Span;
 
 /// Why a tracked pointer or view may no longer be used.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Cause {
     Inout,
     Freed,
     Grown,
     Moved,
+    /// The owner left its scope.
+    Left,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Target {
-    /// Points at the place itself (`&a`): only `inout` ends it (B1).
+    /// Points at the place itself (`&a`): `inout`, a move and the end of the
+    /// scope end it (B1).
     Place,
-    /// Points into the heap buffer the place owns: free, growth and move end it too (B5).
+    /// Points into the heap buffer the place owns: free and growth end it too (B5).
     Buffer,
+    /// Only in summaries and on parameters: whatever the argument itself looks into.
+    Value,
+    /// Only in summaries: whatever is stored in what the argument points at.
+    Content,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 pub(super) struct Origin {
+    /// A path of a local or `static`, or `#<n>` (+ path) for parameter `n`.
     pub owner: String,
     pub target: Target,
     pub take: Span,
     pub dead: Option<(Span, Cause)>,
 }
 
-#[derive(Clone, PartialEq)]
+impl Origin {
+    pub fn new(owner: String, target: Target, take: Span) -> Origin {
+        Origin { owner, target, take, dead: None }
+    }
+
+    /// Stands for something the caller of the function decides.
+    pub fn symbolic(&self) -> bool {
+        self.owner.starts_with('#')
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
 pub(super) struct Entry {
     pub name: String,
     pub origin: Origin,
@@ -38,12 +61,35 @@ pub(super) struct State {
 }
 
 impl State {
-    pub fn find(&self, name: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.name == name)
+    pub fn exact<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Entry> {
+        self.entries.iter().filter(move |e| e.name == name)
+    }
+
+    /// `name` itself and everything inside it.
+    pub fn within<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Entry> {
+        self.entries.iter().filter(move |e| covers(name, &e.name))
+    }
+
+    pub fn has_root(&self, name: &str) -> bool {
+        self.entries.iter().any(|e| root_of(&e.name) == name)
     }
 
     pub fn forget(&mut self, name: &str) {
-        self.entries.retain(|e| e.name != name);
+        self.entries.retain(|e| !covers(name, &e.name));
+    }
+
+    pub fn add(&mut self, name: &str, origin: Origin) {
+        // A value does not look into itself: nothing could end such an entry.
+        if covers(name, &origin.owner) {
+            return;
+        }
+        let same = |e: &&mut Entry| {
+            e.name == name && e.origin.owner == origin.owner && e.origin.target == origin.target
+        };
+        match self.entries.iter_mut().find(same) {
+            Some(e) => e.origin.dead = e.origin.dead.or(origin.dead),
+            None => self.entries.push(Entry { name: name.to_string(), origin }),
+        }
     }
 
     /// The owner got a new value: the old buffer is no longer reachable through
@@ -56,9 +102,12 @@ impl State {
         self.entries.iter().any(|e| e.origin.target == Target::Buffer)
     }
 
-    pub fn end_buffers(&mut self, path: &str, at: Span, cause: Cause) {
+    /// Ends what looks into `path`. `places` also ends the references to the
+    /// place itself, which only a move or the end of the scope does.
+    pub fn end(&mut self, path: &str, at: Span, cause: Cause, places: bool) {
         for e in &mut self.entries {
-            if e.origin.target == Target::Buffer && covers(path, &e.origin.owner) {
+            let hit = e.origin.target == Target::Buffer || (places && e.origin.target == Target::Place);
+            if hit && covers(path, &e.origin.owner) {
                 e.origin.dead = e.origin.dead.or(Some((at, cause)));
             }
         }
@@ -66,7 +115,9 @@ impl State {
 
     pub fn merge(&mut self, other: State) {
         for o in other.entries {
-            let same = |e: &&mut Entry| e.name == o.name && e.origin.owner == o.origin.owner;
+            let same = |e: &&mut Entry| {
+                e.name == o.name && e.origin.owner == o.origin.owner && e.origin.target == o.origin.target
+            };
             match self.entries.iter_mut().find(same) {
                 Some(e) => e.origin.dead = e.origin.dead.or(o.origin.dead),
                 None => self.entries.push(o),

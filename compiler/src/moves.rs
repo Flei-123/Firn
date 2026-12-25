@@ -58,7 +58,7 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
                 Some(FnSig { params, ret }) => {
                     *ret == Type::Void
                         && params.len() == 1
-                        && matches!(&params[0], Type::Ptr { mutable: true, inner }
+                        && matches!(&params[0], Type::Ptr { mutable: true, inner, .. }
                             if matches!(**inner, Type::Struct(i) if i == idx))
                 }
                 None => true,

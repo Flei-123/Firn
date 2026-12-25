@@ -286,8 +286,8 @@ fn widen_literal(literal: TypeExpr, params: &[Option<TypeExpr>]) -> TypeExpr {
 /// The source form of a checked type; `None` for types without one (literals, errors).
 pub(crate) fn type_expr_of(tcx: &TypeCtx, t: &Type, at: Span) -> Option<TypeExpr> {
     Some(match t {
-        Type::Ptr { mutable, inner } if tcx.gc_class_name(inner).is_none() => {
-            TypeExpr::Ptr { mutable: *mutable, inner: Box::new(type_expr_of(tcx, inner, at)?), span: at }
+        Type::Ptr { mutable, reference, inner } if tcx.gc_class_name(inner).is_none() => {
+            TypeExpr::Ptr { mutable: *mutable, reference: *reference, inner: Box::new(type_expr_of(tcx, inner, at)?), span: at }
         }
         Type::Ptr { inner, .. } => {
             TypeExpr::Named(format!("{}{}", crate::gc::P_TY_PUB, tcx.gc_class_name(inner)?), at)

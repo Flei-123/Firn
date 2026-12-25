@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MPL-2.0
+// What a function does to views, seen from its caller: which arguments the
+// result looks into and which it keeps inside another argument. Computed from
+// the body, once per function, while the function itself is checked. Twin of
+// compiler/src/borrowcheck/summary.rs.
+
+import vec
+import ast
+import types
+import borrow_state
+import borrow_types
+import borrow_cx
+import borrow_scope
+import borrow_walk
+
+export { summary }
+
+// Computes the records of function `fi` if nobody asked for them yet. A
+// recursive call finds them empty: it adds nothing new.
+fn summary(x: *mut borrow_cx.Cx, fi: u32) {
+    unsafe {
+        if vec_at[u32](&(*x).seen, fi as usize) != 0 {
+            return
+        }
+        vec_set[u32](&(*x).seen, fi as usize, 1)
+        if is_checked(x, fi) {
+            analyze(x, fi)
+        }
+    }
+}
+
+fn is_checked(x: *mut borrow_cx.Cx, fi: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let name: u32 = ast.fn_name(b, fi as usize)
+        return ast.fn_extern(b, fi as usize) == 0 && ast.fn_esc(b, fi as usize) == 0
+            && !borrow_types.name_starts(&(*x).c, name, "__closure#")
+    }
+}
+
+// `frame` is a local whose address sits in the context for the walk only: the
+// caller's frame is put back before return, which the escape check cannot see.
+#[allow_escape]
+fn analyze(x: *mut borrow_cx.Cx, fi: u32) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let outer: *mut borrow_cx.Frame = (*x).frame
+        var frame: borrow_cx.Frame = borrow_cx.frame_new(ast.fn_name(b, fi as usize))
+        (*x).frame = &frame
+        var st: Vec[u64] = vec_new[u64]()
+        parameters(x, fi, &st)
+        let body: u32 = ast.fn_body(b, fi as usize)
+        if !borrow_walk.block(x, body, &st) {
+            borrow_scope.leave(x, &st, ast.fn_end(b, fi as usize), 1)
+        }
+        record(x, fi)
+        vec_free[u64](&st)
+        borrow_cx.frame_free(&frame)
+        (*x).frame = outer
+    }
+}
+
+fn parameters(x: *mut borrow_cx.Cx, fi: u32, st: *mut Vec[u64]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let tt: *mut types.Types = borrow_cx.cx_types(x)
+        let frame: *mut borrow_cx.Frame = (*x).frame
+        // Addresses given out as `&T` are references; the walk follows them.
+        let keeps: bool = borrow_types.keeps_reference(x, types.ret_ty_the_func(tt, fi as usize), 0)
+        var k: u32 = 0
+        while k < ast.fn_plen(b, fi as usize) {
+            let at: u32 = ast.fn_poff(b, fi as usize) + k
+            let name: u32 = ast.param_name(b, at)
+            let ty: u32 = types.param_ty_resolved(tt, fi as usize, k)
+            vec_push[u32](&(*frame).params, name)
+            vec_push[u32](&(*frame).pointer, types.is_ptr(tt, ty) as u32)
+            // An address passed in as a number is `unsafe`'s business (`rt.ptr_of`).
+            if types.is_ptr(tt, ty) || borrow_types.ty_holds_view(x, ty) {
+                var seed: borrow_state.Origin = borrow_state.origin_new(
+                    borrow_state.parameter_owner(&(*x).c, k), borrow_state.T_VALUE, ast.param_pos(b, at))
+                borrow_state.state_push(st, name, &seed)
+            }
+            if ast.param_ref(b, at) != 0 && !keeps {
+                vec_push[u32](&(*frame).refs, name)
+            }
+            k = k + 1
+        }
+    }
+}
+
+fn record(x: *mut borrow_cx.Cx, fi: u32) {
+    unsafe {
+        let frame: *mut borrow_cx.Frame = (*x).frame
+        vec_set[u32](&(*x).res_at, fi as usize, borrow_state.state_count(&(*x).results) as u32)
+        vec_set[u32](&(*x).res_count, fi as usize, borrow_state.state_count(&(*frame).result) as u32)
+        vec_extend_bits[u64](&(*x).results, &(*frame).result)
+        vec_set[u32](&(*x).sto_at, fi as usize, borrow_state.state_count(&(*x).stored) as u32)
+        vec_set[u32](&(*x).sto_count, fi as usize, borrow_state.state_count(&(*frame).stores) as u32)
+        vec_extend_bits[u64](&(*x).stored, &(*frame).stores)
+    }
+}

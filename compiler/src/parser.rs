@@ -486,7 +486,13 @@ impl<'a> Parser<'a> {
                 let mutable = self.eat(&TokKind::KwMut);
                 let inner = self.parse_type()?;
                 let span = Parser::join(start, inner.span());
-                Some(TypeExpr::Ptr { mutable, inner: Box::new(inner), span })
+                Some(TypeExpr::Ptr { mutable, reference: false, inner: Box::new(inner), span })
+            }
+            TokKind::Amp => {
+                let start = self.bump();
+                let inner = self.parse_type()?;
+                let span = Parser::join(start, inner.span());
+                Some(TypeExpr::Ptr { mutable: false, reference: true, inner: Box::new(inner), span })
             }
             TokKind::LBracket => {
                 let start = self.bump();
@@ -868,8 +874,9 @@ impl<'a> Parser<'a> {
         &mut self,
         refs: &[crate::refparam::RefParam],
         body: &mut Block,
+        ret: Option<&TypeExpr>,
     ) {
-        crate::refparam::desugar(refs, body, &mut self.next_id, self.dg);
+        crate::refparam::desugar(refs, body, &mut self.next_id, self.dg, ret);
         crate::refparam::check_exclusive(body, self.dg);
         let patterns = std::mem::take(&mut self.param_pats);
         crate::tuple_sugar::bind_params(self, patterns, body);
@@ -2469,7 +2476,7 @@ compute it",
                         scalar,
                     });
                     let span = ty.span();
-                    TypeExpr::Ptr { mutable: inout, inner: Box::new(ty), span }
+                    TypeExpr::Ptr { mutable: inout, reference: false, inner: Box::new(ty), span }
                 }
             };
             let refk = match ref_kind {
@@ -2634,7 +2641,7 @@ compute it",
         }
         self.cur_ret = saved_ret;
         self.recovering = false;
-        self.finish_body(&ref_params, &mut body);
+        self.finish_body(&ref_params, &mut body, ret.as_ref());
         prog.funcs.push(FnDecl { name, params, ret, body, span: start, attrs, extern_info: None, is_const });
     }
 

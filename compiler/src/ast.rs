@@ -23,7 +23,8 @@ pub const LEN_INFER: u64 = u64::MAX;
 #[derive(Clone, Debug)]
 pub enum TypeExpr {
     Named(String, Span),
-    Ptr { mutable: bool, inner: Box<TypeExpr>, span: Span },
+    /// `reference`: written `&T`; it needs no `unsafe` and is checked like a view.
+    Ptr { mutable: bool, reference: bool, inner: Box<TypeExpr>, span: Span },
     Array { elem: Box<TypeExpr>, len: u64, span: Span },
     /// **Round 58** — `fn(T1, T2) -> R`, a function as a value.
     /// `ret == None` is the function without a result (`fn(i32)`).

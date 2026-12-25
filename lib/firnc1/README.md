@@ -19,6 +19,9 @@ methods), `genmethod` (solves them per call), `assoc` (associated types), `genim
 
 Generics: `mono` (instances, literal arguments), `constparam` (`const N: usize`); `lam*` gathers the evidence
 for inferred arguments. Tests: `tests/76[23]*.fi`, `tools/langprobe/generics.probe`.
+The borrow check (twin of `compiler/src/borrowcheck/`) is `borrow.fi` (entry) with `borrow_{walk,expr,loops,assign,
+calls,scope}` for the walk, `borrow_{state,views,types,cx}` for the owner sets, `borrow_summary` for the function
+summaries, `borrow_effects` for freeing calls and `borrow_{report,messages}` for the texts.
 
 Gates: `tools/diff_c0c1.sh` (includes `tools/firnc1_debt.sh`, the ratchet of
 skipped tests), `tools/fixpoint.sh`, and the `tools/*_compare.sh` scripts that

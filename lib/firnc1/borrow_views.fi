@@ -1,255 +1,514 @@
 // SPDX-License-Identifier: MPL-2.0
-// What the value of an expression points into: a local place or the heap
-// buffer a place owns. Twin of compiler/src/borrowcheck/views.rs.
+// Which owners the value of an expression looks into. A set of origins is a
+// state without names. Twin of compiler/src/borrowcheck/views.rs.
 
 import rt
 import vec
-import intern
 import ast
-import types
+import capture
 import sema
 import borrow_state
+import borrow_types
+import borrow_cx
+import borrow_calls
 
-export { origin, name_is, name_starts, is_struct_value, is_length_read }
+export { origins, owner_of, read, pointees, contents, buffer_of, address, captured, captured_names, add_origin, suffixed, elements_of }
+
+const NOTHING: u32 = 4294967295
 
 const B_ADD: u32 = 0
 const B_SUB: u32 = 1
+const B_AND: u32 = 5
+const B_OR: u32 = 6
+const B_ADDWRAP: u32 = 18
+const B_SUBWRAP: u32 = 19
+const B_ADDSAT: u32 = 21
+const B_SUBSAT: u32 = 22
 
-fn sem(c: *mut borrow_state.Ctx) -> *mut sema.Sema { unsafe { return (*c).sm as *mut sema.Sema } }
-fn table(c: *mut borrow_state.Ctx) -> *mut types.Types { return sema.sema_types(sem(c)) }
-
-fn name_is(c: *mut borrow_state.Ctx, nr: u32, text: str) -> bool {
-    unsafe { return intern.intern_equal(borrow_state.ctx_names(c), nr, text.p as u64, text.n) }
+fn add_origin(out: *mut Vec[u64], owner: u32, target: u32, take: u64) {
+    var o: borrow_state.Origin = borrow_state.origin_new(owner, target, take)
+    borrow_state.state_add_origin(out, &o)
 }
 
-fn name_starts(c: *mut borrow_state.Ctx, nr: u32, text: str) -> bool {
-    unsafe { return intern.intern_prefix(borrow_state.ctx_names(c), nr, text.p as u64, text.n) }
-}
-
-fn is_struct_value(c: *mut borrow_state.Ctx, e: u32) -> bool {
-    return types.ty_kind(table(c), sema.sema_ty(sem(c), e)) == types.K_STRUCT
-}
-
-fn is_str(c: *mut borrow_state.Ctx, e: u32) -> bool {
-    return types.str_like(table(c), sema.sema_ty(sem(c), e))
-}
-
-fn is_kind(c: *mut borrow_state.Ctx, e: u32, kind: u32) -> bool {
-    return types.ty_kind(table(c), sema.sema_ty(sem(c), e)) == kind
-}
-
-fn owns_buffer(c: *mut borrow_state.Ctx, e: u32) -> bool {
-    let t: *mut types.Types = table(c)
-    var ty: u32 = sema.sema_ty(sem(c), e)
-    if types.ty_kind(t, ty) == types.K_PTR {
-        ty = types.ty_a(t, ty)
+// `owner` followed by what `path` has below its first `skip` bytes.
+fn suffixed(x: *mut borrow_cx.Cx, owner: u32, path: u32, skip: usize) -> u32 {
+    unsafe {
+        let below: u32 = borrow_state.path_suffix(&(*x).c, path, skip)
+        if below == NOTHING {
+            return owner
+        }
+        return borrow_state.path_join(&(*x).c, owner, below, false)
     }
-    if types.ty_kind(t, ty) != types.K_STRUCT {
-        return false
-    }
-    let name: u32 = types.st_name(t, types.ty_a(t, ty) as usize)
-    return name_starts(c, name, "Vec__") || name_is(c, name, "rt__Buf")
 }
 
-// `s.n`, `v.len`: reading the length of a stale view touches no memory.
-fn is_length_read(c: *mut borrow_state.Ctx, e: u32) -> bool {
-    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
-    if ast.e_kind(b, e) != ast.E_FIELD || !is_struct_value(c, ast.e_a(b, e)) {
-        return false
+// The owner name of a path: what a parameter leads to is named by its number.
+fn owner_of(x: *mut borrow_cx.Cx, path: u32, st: *mut Vec[u64]) -> u32 {
+    unsafe {
+        let root: u32 = borrow_state.path_root(&(*x).c, path)
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            var o: borrow_state.Origin = borrow_state.state_origin(st, i)
+            if borrow_state.state_field(st, i, borrow_state.R_NAME) == root as u64 && o.target == borrow_state.T_VALUE
+            && borrow_state.is_symbolic(&(*x).c, o.owner) {
+                return suffixed(x, o.owner, path, borrow_types.name_length(x, root))
+            }
+            i = i + 1
+        }
+        return path
     }
-    let f: u32 = ast.e_b(b, e)
-    return name_is(c, f, "len") || name_is(c, f, "n") || name_is(c, f, "cap")
 }
 
-fn buffer_of(c: *mut borrow_state.Ctx, st: *mut Vec[u64], owner: u32, take: u64, out: *mut borrow_state.Origin) -> bool {
-    if owner == borrow_state.NOTHING {
-        return false
-    }
-    let i: i64 = borrow_state.state_find(st, owner)
-    if i >= 0 {
-        let known: borrow_state.Origin = borrow_state.state_origin(st, i as usize)
-        if known.target == borrow_state.T_BUFFER {
-            unsafe { *out = known }
-            return true
+// A view of an aggregate, read through the part `path` of it: what a parameter
+// stands for is narrowed to that part.
+fn narrowed(x: *mut borrow_cx.Cx, o: *mut borrow_state.Origin, path: u32, name: u32) {
+    unsafe {
+        if borrow_state.is_symbolic(&(*x).c, (*o).owner) {
+            (*o).owner = suffixed(x, (*o).owner, path, borrow_types.name_length(x, name))
+            (*o).target = borrow_state.T_CONTENT
         }
     }
+}
+
+// What the value stored at `path` looks into: itself, its parts and, for a
+// view, the aggregate it is a part of.
+fn read(x: *mut borrow_cx.Cx, path: u32, holds_view: bool, st: *mut Vec[u64], out: *mut Vec[u64]) {
     unsafe {
-        *out = borrow_state.origin_none()
-        (*out).owner = owner
-        if i >= 0 {
-            // `let p = &b`: the buffer belongs to `b`, not to `p`.
-            (*out).owner = borrow_state.state_field(st, i as usize, borrow_state.R_OWNER) as u32
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            let name: u32 = borrow_state.state_field(st, i, borrow_state.R_NAME) as u32
+            var o: borrow_state.Origin = borrow_state.state_origin(st, i)
+            if borrow_state.covers(&(*x).c, path, name) {
+                borrow_state.state_add_origin(out, &o)
+            } else if holds_view && borrow_state.covers(&(*x).c, name, path) {
+                narrowed(x, &o, path, name)
+                borrow_state.state_add_origin(out, &o)
+            }
+            i = i + 1
         }
-        (*out).target = borrow_state.T_BUFFER
-        (*out).take = take
     }
-    return true
 }
 
-// What the address of `e` points into, when a heap buffer lies on the way.
-fn inside_buffer(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, take: u64, out: *mut borrow_state.Origin) -> bool {
-    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
-    let k: u32 = ast.e_kind(b, e)
-    if k == ast.E_UN && ast.e_a(b, e) == borrow_state.U_DEREF {
-        return origin(c, st, ast.e_b(b, e), out)
-    }
-    if k != ast.E_FIELD && k != ast.E_IDX {
-        return false
-    }
-    let base: u32 = ast.e_a(b, e)
-    if k == ast.E_IDX && owns_buffer(c, base) {
-        return buffer_of(c, st, borrow_state.arg_path(c, base), take, out)
-    }
-    if k == ast.E_IDX && !is_kind(c, base, types.K_ARR) {
-        return origin(c, st, base, out)
-    }
-    if k == ast.E_FIELD && is_kind(c, base, types.K_PTR) {
-        return origin(c, st, base, out)
-    }
-    return inside_buffer(c, st, base, take, out)
-}
-
-// `&s` of a view `s` leads into the buffer as well (`&v[a..b]` is `let s = v[a..b]` and `&s`).
-fn view_behind(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, out: *mut borrow_state.Origin) -> bool {
-    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
-    if ast.e_kind(b, e) != ast.E_ID || !is_struct_value(c, e) {
-        return false
-    }
-    let i: i64 = borrow_state.state_find(st, ast.e_a(b, e))
-    if i < 0 || borrow_state.state_origin(st, i as usize).target != borrow_state.T_BUFFER {
-        return false
-    }
-    unsafe { *out = borrow_state.state_origin(st, i as usize) }
-    return true
-}
-
-fn address_of(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, out: *mut borrow_state.Origin) -> bool {
-    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
-    let inner: u32 = ast.e_b(b, e)
-    if inside_buffer(c, st, inner, ast.expr_pos(b, e), out) || view_behind(c, st, inner, out) {
-        return true
-    }
-    var deref: bool = false
-    let root: u32 = borrow_state.place_root(b, inner, &deref)
-    if root == borrow_state.NOTHING || deref {
-        return false
-    }
-    var owner: u32 = borrow_state.place_path(c, inner)
-    if owner == borrow_state.NOTHING {
-        owner = root
-    }
+fn is_pointer_param(x: *mut borrow_cx.Cx, owner: u32) -> bool {
     unsafe {
-        *out = borrow_state.origin_none()
-        (*out).owner = owner
-        (*out).take = ast.expr_pos(b, e)
+        var cut: usize = 0
+        let k: i64 = borrow_state.parameter_of(&(*x).c, owner, &cut)
+        if k < 0 || cut != borrow_types.name_length(x, owner) || k as usize >= vec_len[u32](&(*(*x).frame).pointer) {
+            return false
+        }
+        return vec_at[u32](&(*(*x).frame).pointer, k as usize) != 0
     }
-    return true
 }
 
-fn is_view_fn(c: *mut borrow_state.Ctx, name: u32) -> bool {
-    return name_is(c, name, "rt__buf_str") || name_is(c, name, "rt__buf_data") || name_is(c, name, "rt__buf_ptr")
-    || name_starts(c, name, "vec_ptr__") || name_starts(c, name, "vec_elem_ptr__")
+// The objects a pointer value points at, as paths.
+fn pointees(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], paths: *mut Vec[u32]) {
+    unsafe {
+        var found: Vec[u64] = vec_new[u64]()
+        origins(x, e, st, &found)
+        var i: usize = 0
+        while i < borrow_state.state_count(&found) {
+            let o: borrow_state.Origin = borrow_state.state_origin(&found, i)
+            var path: u32 = o.owner
+            if o.target == borrow_state.T_BUFFER {
+                path = borrow_state.path_element(&(*x).c, path)
+            }
+            vec_push[u32](paths, path)
+            i = i + 1
+        }
+        vec_free[u64](&found)
+    }
 }
 
-fn from_call(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, out: *mut borrow_state.Origin) -> bool {
-    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
-    if ast.e_c(b, e) == 0 {
-        return false
+// What is stored in the objects at `paths`.
+fn contents(x: *mut borrow_cx.Cx, paths: *mut Vec[u32], take: u64, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](paths) {
+            let p: u32 = vec_at[u32](paths, i)
+            if borrow_state.is_symbolic(&(*x).c, p) {
+                add_origin(out, p, borrow_state.T_CONTENT, take)
+            } else {
+                read(x, p, true, st, out)
+            }
+            i = i + 1
+        }
     }
-    let name: u32 = ast.e_a(b, e)
-    let first: u32 = ast.child_at(b, ast.e_b(b, e))
-    let slices_vec: bool = ast.e_c(b, e) == 3 && sema.sema_vec_slice(sem(c), name, sema.sema_ty(sem(c), first))
-    if is_view_fn(c, name) || slices_vec {
-        return buffer_of(c, st, borrow_state.arg_path(c, first), ast.expr_pos(b, e), out)
-    }
-    if name_is(c, name, "method slice") && is_str(c, first) {
-        return origin(c, st, first, out)
-    }
-    return false
 }
 
-fn from_binary(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, out: *mut borrow_state.Origin) -> bool {
-    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
-    let op: u32 = ast.e_a(b, e)
-    // Joining two strings copies them into a new one.
-    if op != B_ADD && op != B_SUB || is_str(c, e) {
-        return false
-    }
-    let left: bool = origin(c, st, ast.e_b(b, e), out)
-    if left && op == B_ADD {
-        return true
-    }
-    var other: borrow_state.Origin = borrow_state.origin_none()
-    let right: bool = origin(c, st, ast.e_c(b, e), &other)
-    if left {
-        // The difference of two addresses is an offset, not an address.
-        return !right
-    }
-    if right {
-        unsafe { *out = other }
-    }
-    return right
+fn contents_of_path(x: *mut borrow_cx.Cx, path: u32, take: u64, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    var paths: Vec[u32] = vec_new[u32]()
+    vec_push[u32](&paths, path)
+    contents(x, &paths, take, st, out)
+    vec_free[u32](&paths)
 }
 
-fn from_field(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, out: *mut borrow_state.Origin) -> bool {
-    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
-    let base: u32 = ast.e_a(b, e)
-    if !name_is(c, ast.e_b(b, e), "ptr") && !name_is(c, ast.e_b(b, e), "p") {
-        return false
+// A view into the buffer that the place at `path` owns.
+fn buffer_of(x: *mut borrow_cx.Cx, path: u32, take: u64, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        var through: Vec[u64] = vec_new[u64]()
+        var views: Vec[u64] = vec_new[u64]()
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            if borrow_state.state_field(st, i, borrow_state.R_NAME) == path as u64 {
+                buffer_entry(x, st, i, take, &through, &views)
+            }
+            i = i + 1
+        }
+        if borrow_state.state_count(&through) == 0 && borrow_state.state_count(&views) == 0 {
+            add_origin(&through, owner_of(x, path, st), borrow_state.T_BUFFER, take)
+        }
+        borrow_state.state_unite(out, &through)
+        borrow_state.state_unite(out, &views)
+        vec_free[u64](&through)
+        vec_free[u64](&views)
     }
-    if owns_buffer(c, base) {
-        return buffer_of(c, st, borrow_state.arg_path(c, base), ast.expr_pos(b, e), out)
-    }
-    return is_str(c, base) && origin(c, st, base, out)
 }
 
-fn from_str_literal(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, out: *mut borrow_state.Origin) -> bool {
-    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
-    if !is_str(c, e) {
-        return false
+fn buffer_entry(x: *mut borrow_cx.Cx, st: *mut Vec[u64], i: usize, take: u64, through: *mut Vec[u64], views: *mut Vec[u64]) {
+    unsafe {
+        var o: borrow_state.Origin = borrow_state.state_origin(st, i)
+        // `let p = &b`: the buffer belongs to `b`, not to `p`.
+        if o.target == borrow_state.T_PLACE {
+            add_origin(through, o.owner, borrow_state.T_BUFFER, take)
+            return
+        }
+        if o.target == borrow_state.T_VALUE && borrow_state.is_symbolic(&(*x).c, o.owner) {
+            add_origin(through, o.owner, borrow_state.T_BUFFER, take)
+            // A by-value parameter may itself be a view; behind a pointer only
+            // the object's buffer is meant.
+            if is_pointer_param(x, o.owner) {
+                return
+            }
+        }
+        borrow_state.state_add_origin(views, &o)
     }
+}
+
+// What `&inner` looks into.
+fn address(x: *mut borrow_cx.Cx, inner: u32, take: u64, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let k: u32 = ast.e_kind(b, inner)
+        if k == ast.E_ID {
+            address_of_name(x, inner, take, st, out)
+        } else if k == ast.E_FIELD {
+            field_address(x, ast.e_a(b, inner), ast.e_b(b, inner), take, st, out)
+        } else if k == ast.E_IDX {
+            element_address(x, ast.e_a(b, inner), take, st, out)
+        } else if k == ast.E_UN && ast.e_a(b, inner) == borrow_state.U_DEREF {
+            origins(x, ast.e_b(b, inner), st, out)
+        }
+    }
+}
+
+fn address_of_name(x: *mut borrow_cx.Cx, inner: u32, take: u64, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        let n: u32 = ast.e_a(borrow_cx.cx_tree(x), inner)
+        add_origin(out, owner_of(x, n, st), borrow_state.T_PLACE, take)
+        // `&s` of a view `s` leads into the buffer as well (`&v[a..b]` is
+        // `let s = v[a..b]` and `&s`).
+        if !borrow_types.is_struct_value(x, inner) {
+            return
+        }
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            if borrow_state.state_field(st, i, borrow_state.R_NAME) == n as u64
+            && borrow_state.state_field(st, i, borrow_state.R_TARGET) == borrow_state.T_BUFFER as u64 {
+                var o: borrow_state.Origin = borrow_state.state_origin(st, i)
+                borrow_state.state_add_origin(out, &o)
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn element_address(x: *mut borrow_cx.Cx, base: u32, take: u64, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        if borrow_types.owns_buffer(x, base) {
+            let p: u32 = borrow_state.arg_path(&(*x).c, base)
+            if p != NOTHING {
+                buffer_of(x, p, take, st, out)
+                return
+            }
+        } else if borrow_types.is_array(x, base) {
+            address(x, base, take, st, out)
+            return
+        }
+        origins(x, base, st, out)
+    }
+}
+
+fn field_address(x: *mut borrow_cx.Cx, base: u32, field: u32, take: u64, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        // `(*p).f` is a part of what `p` points at, the same place as `p.f`.
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let explicit: bool = ast.e_kind(b, base) == ast.E_UN && ast.e_a(b, base) == 3
+        let at: u32 = if explicit { ast.e_b(b, base) } else { base }
+        let through: bool = explicit || borrow_types.is_pointer_expr(x, at)
+        var found: Vec[u64] = vec_new[u64]()
+        if through {
+            origins(x, at, st, &found)
+        } else {
+            address(x, at, take, st, &found)
+        }
+        var i: usize = 0
+        while i < borrow_state.state_count(&found) {
+            var o: borrow_state.Origin = borrow_state.state_origin(&found, i)
+            if o.target == borrow_state.T_PLACE || through && o.target == borrow_state.T_VALUE {
+                o.owner = borrow_state.path_join(&(*x).c, o.owner, field, true)
+                o.target = borrow_state.T_PLACE
+                o.take = take
+            }
+            borrow_state.state_add_origin(out, &o)
+            i = i + 1
+        }
+        vec_free[u64](&found)
+    }
+}
+
+fn is_pointer_field(x: *mut borrow_cx.Cx, field: u32) -> bool {
+    unsafe { return borrow_types.name_is(&(*x).c, field, "ptr") || borrow_types.name_is(&(*x).c, field, "p") }
+}
+
+fn field_value(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let base: u32 = ast.e_a(b, e)
+        let pointer: bool = is_pointer_field(x, ast.e_b(b, e))
+        if pointer && borrow_types.owns_buffer(x, base) {
+            let p: u32 = borrow_state.arg_path(&(*x).c, base)
+            if p != NOTHING {
+                buffer_of(x, p, ast.expr_pos(b, e), st, out)
+            } else {
+                origins(x, base, st, out)
+            }
+        } else if pointer && borrow_types.is_str(x, base) {
+            origins(x, base, st, out)
+        } else if borrow_types.holds_address(x, e) {
+            stored_field(x, e, st, out)
+        }
+    }
+}
+
+// A field that may hold a view: what was stored in it.
+fn stored_field(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let base: u32 = ast.e_a(b, e)
+        let hv: bool = borrow_types.holds_view(x, e)
+        if !borrow_types.is_pointer_expr(x, base) {
+            let p: u32 = borrow_state.place_path(&(*x).c, e)
+            if p != NOTHING {
+                read(x, p, hv, st, out)
+            } else {
+                origins(x, base, st, out)
+            }
+            return
+        }
+        if !hv {
+            return
+        }
+        var paths: Vec[u32] = vec_new[u32]()
+        pointees(x, base, st, &paths)
+        var i: usize = 0
+        while i < vec_len[u32](&paths) {
+            vec_set[u32](&paths, i, borrow_state.path_join(&(*x).c, vec_at[u32](&paths, i), ast.e_b(b, e), true))
+            i = i + 1
+        }
+        contents(x, &paths, ast.expr_pos(b, e), st, out)
+        vec_free[u32](&paths)
+    }
+}
+
+fn element(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let base: u32 = ast.e_a(b, e)
+        let take: u64 = ast.expr_pos(b, e)
+        if !borrow_types.holds_view(x, e) {
+            return
+        }
+        if borrow_types.is_pointer_expr(x, base) {
+            var paths: Vec[u32] = vec_new[u32]()
+            pointees(x, base, st, &paths)
+            contents(x, &paths, take, st, out)
+            vec_free[u32](&paths)
+            return
+        }
+        let owns: bool = borrow_types.owns_buffer(x, base)
+        let p: u32 = borrow_state.place_path(&(*x).c, base)
+        if p != NOTHING && owns {
+            stored_elements(x, p, take, st, out)
+        } else if p != NOTHING {
+            read(x, p, true, st, out)
+        } else if owns {
+            var found: Vec[u64] = vec_new[u64]()
+            origins(x, base, st, &found)
+            elements_of(x, &found, take, st, out)
+            vec_free[u64](&found)
+        } else {
+            origins(x, base, st, out)
+        }
+    }
+}
+
+// What the elements of the container at `path` look into: what was stored in
+// them, and for a slice what the sliced container stores.
+fn stored_elements(x: *mut borrow_cx.Cx, path: u32, take: u64, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        let inside: u32 = borrow_state.path_element(&(*x).c, path)
+        var views: Vec[u64] = vec_new[u64]()
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            let name: u32 = borrow_state.state_field(st, i, borrow_state.R_NAME) as u32
+            var o: borrow_state.Origin = borrow_state.state_origin(st, i)
+            if borrow_state.covers(&(*x).c, inside, name) {
+                borrow_state.state_add_origin(out, &o)
+            } else if name == path {
+                borrow_state.state_add_origin(&views, &o)
+            } else if borrow_state.covers(&(*x).c, name, path) {
+                narrowed(x, &o, inside, name)
+                borrow_state.state_add_origin(out, &o)
+            }
+            i = i + 1
+        }
+        elements_of(x, &views, take, st, out)
+        vec_free[u64](&views)
+    }
+}
+
+// A slice holds `found`; its elements are copies of what the owner stores.
+fn elements_of(x: *mut borrow_cx.Cx, found: *mut Vec[u64], take: u64, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        var i: usize = 0
+        while i < borrow_state.state_count(found) {
+            var o: borrow_state.Origin = borrow_state.state_origin(found, i)
+            if o.target == borrow_state.T_BUFFER {
+                contents_of_path(x, borrow_state.path_element(&(*x).c, o.owner), take, st, out)
+            } else if o.target == borrow_state.T_VALUE && borrow_state.is_symbolic(&(*x).c, o.owner) {
+                add_origin(out, borrow_state.path_element(&(*x).c, o.owner), borrow_state.T_CONTENT, take)
+            } else {
+                borrow_state.state_add_origin(out, &o)
+            }
+            i = i + 1
+        }
+    }
+}
+
+// The names a closure body reads from the functions around it.
+fn captured_names(x: *mut borrow_cx.Cx, e: u32, names: *mut Vec[u32]) {
+    unsafe {
+        let caps: *mut capture.Caps = sema.sema_caps(borrow_cx.cx_sem(x))
+        let ci: u32 = capture.caps_index(caps, ast.e_a(borrow_cx.cx_tree(x), e))
+        if ci == NOTHING {
+            return
+        }
+        for k in 0 as u32..capture.caps_count(caps, ci) {
+            vec_push[u32](names, capture.caps_name(caps, ci, k))
+        }
+    }
+}
+
+// A closure copies what it captures, and with that what those look into.
+fn captured(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        var names: Vec[u32] = vec_new[u32]()
+        captured_names(x, e, &names)
+        var i: usize = 0
+        while i < vec_len[u32](&names) {
+            let name: u32 = vec_at[u32](&names, i)
+            if borrow_state.state_has_root(&(*x).c, st, name) {
+                read(x, name, false, st, out)
+            }
+            i = i + 1
+        }
+        vec_free[u32](&names)
+    }
+}
+
+// Offsets and alignment masks keep pointing into the same owner.
+fn arithmetic(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let op: u32 = ast.e_a(b, e)
+        // Joining two strings copies them into a new one.
+        if op == B_ADD && borrow_types.is_str(x, e) {
+            return
+        }
+        if op == B_ADD || op == B_ADDWRAP || op == B_ADDSAT || op == B_AND || op == B_OR {
+            origins(x, ast.e_b(b, e), st, out)
+            origins(x, ast.e_c(b, e), st, out)
+        } else if op == B_SUB || op == B_SUBWRAP || op == B_SUBSAT {
+            var left: Vec[u64] = vec_new[u64]()
+            var right: Vec[u64] = vec_new[u64]()
+            origins(x, ast.e_b(b, e), st, &left)
+            origins(x, ast.e_c(b, e), st, &right)
+            // The difference of two addresses is an offset, not an address.
+            if borrow_state.state_count(&right) == 0 {
+                borrow_state.state_unite(out, &left)
+            } else if borrow_state.state_count(&left) == 0 {
+                borrow_state.state_unite(out, &right)
+            }
+            vec_free[u64](&left)
+            vec_free[u64](&right)
+        }
+    }
+}
+
+fn struct_literal(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
     var i: u32 = 0
     while i < ast.e_c(b, e) {
-        if origin(c, st, ast.child_at(b, ast.e_b(b, e) + i * 2 + 1), out) {
-            return true
+        let field: u32 = ast.child_at(b, ast.e_b(b, e) + i * 2)
+        let value: u32 = ast.child_at(b, ast.e_b(b, e) + i * 2 + 1)
+        if !borrow_types.is_handover(x, e, field, value) {
+            origins(x, value, st, out)
         }
         i = i + 1
     }
-    return false
 }
 
-// The place or buffer the value of `e` points into, if that is known.
-fn origin(c: *mut borrow_state.Ctx, st: *mut Vec[u64], e: u32, out: *mut borrow_state.Origin) -> bool {
-    let b: *mut ast.Tree = borrow_state.ctx_tree(c)
-    let k: u32 = ast.e_kind(b, e)
-    if k == ast.E_AS {
-        return origin(c, st, ast.e_a(b, e), out)
-    }
-    if k == ast.E_BIN {
-        return from_binary(c, st, e, out)
-    }
-    if k == ast.E_UN && (ast.e_a(b, e) == borrow_state.U_ADDR || ast.e_a(b, e) == borrow_state.U_INOUT) {
-        return address_of(c, st, e, out)
-    }
-    if k == ast.E_ID {
-        let i: i64 = borrow_state.state_find(st, ast.e_a(b, e))
-        if i < 0 {
-            return false
+// Adds the owners the value of `e` looks into to `out`.
+fn origins(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let k: u32 = ast.e_kind(b, e)
+        if k == ast.E_AS {
+            origins(x, ast.e_a(b, e), st, out)
+        } else if k == ast.E_BIN {
+            arithmetic(x, e, st, out)
+        } else if k == ast.E_UN && (ast.e_a(b, e) == borrow_state.U_ADDR || ast.e_a(b, e) == borrow_state.U_INOUT) {
+            address(x, ast.e_b(b, e), ast.expr_pos(b, e), st, out)
+        } else if k == ast.E_UN && ast.e_a(b, e) == borrow_state.U_DEREF && borrow_types.holds_view(x, e) {
+            var paths: Vec[u32] = vec_new[u32]()
+            pointees(x, ast.e_b(b, e), st, &paths)
+            contents(x, &paths, ast.expr_pos(b, e), st, out)
+            vec_free[u32](&paths)
+        } else if k == ast.E_ID {
+            read(x, ast.e_a(b, e), false, st, out)
+        } else if k == ast.E_FIELD {
+            field_value(x, e, st, out)
+        } else if k == ast.E_IDX {
+            element(x, e, st, out)
+        } else if k == ast.E_IFEX {
+            origins(x, ast.e_b(b, e), st, out)
+            origins(x, ast.e_c(b, e), st, out)
+        } else if k == ast.E_SLIT {
+            struct_literal(x, e, st, out)
+        } else if k == ast.E_ALIT || k == ast.E_AWDH {
+            array_items(x, e, st, out)
+        } else if k == ast.E_LAMBDA {
+            captured(x, e, st, out)
+        } else if k == ast.E_CALL {
+            borrow_calls.call_result(x, e, st, out)
         }
-        unsafe { *out = borrow_state.state_origin(st, i as usize) }
-        return true
     }
-    if k == ast.E_IFEX {
-        return origin(c, st, ast.e_b(b, e), out) || origin(c, st, ast.e_c(b, e), out)
+}
+
+fn array_items(x: *mut borrow_cx.Cx, e: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    var i: u32 = 0
+    while i < ast.e_c(b, e) {
+        origins(x, ast.child_at(b, ast.e_b(b, e) + i), st, out)
+        i = i + 1
     }
-    if k == ast.E_FIELD {
-        return from_field(c, st, e, out)
-    }
-    if k == ast.E_SLIT {
-        return from_str_literal(c, st, e, out)
-    }
-    if k == ast.E_CALL {
-        return from_call(c, st, e, out)
-    }
-    return false
 }

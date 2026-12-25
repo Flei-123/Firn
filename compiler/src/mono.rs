@@ -390,8 +390,9 @@ fn subst_ty(
     match te {
         TypeExpr::Named(n, sp) => subst_name(n, *sp, map, queue, false)
             .unwrap_or_else(|| TypeExpr::Named(n.clone(), *sp)),
-        TypeExpr::Ptr { mutable, inner, span } => TypeExpr::Ptr {
+        TypeExpr::Ptr { mutable, reference, inner, span } => TypeExpr::Ptr {
             mutable: *mutable,
+            reference: *reference,
             inner: Box::new(subst_ty(inner, map, queue)),
             span: *span,
         },
@@ -473,8 +474,9 @@ fn subst_name(
 fn with_span(t: &TypeExpr, sp: Span) -> TypeExpr {
     match t {
         TypeExpr::Named(n, _) => TypeExpr::Named(n.clone(), sp),
-        TypeExpr::Ptr { mutable, inner, .. } => TypeExpr::Ptr {
+        TypeExpr::Ptr { mutable, reference, inner, .. } => TypeExpr::Ptr {
             mutable: *mutable,
+            reference: *reference,
             inner: inner.clone(),
             span: sp,
         },

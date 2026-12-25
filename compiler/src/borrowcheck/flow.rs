@@ -1,131 +1,102 @@
-//! Walks every function in execution order and tracks which local holds a
-//! pointer or view into which place (rules B1, B2 and B5).
+//! Walks every function in execution order and tracks which value looks into
+//! which owner (rules B1, B2 and B5).
 
 use super::invalidate::Effects;
-use super::path::{place_path, place_root};
 use super::report;
-use super::state::{Cause, Entry, State, Target};
-use super::views::{origin, Types};
+use super::state::{Cause, State, Target};
+use super::summary::{Frame, Summary};
+use super::types::Types;
+use super::views::captured_names;
 use super::Finding;
 use crate::ast::walk::children;
-use crate::ast::{BinOp, Block, Expr, ExprId, ExprKind, Program, Stmt, UnOp};
-use crate::diag::Span;
-use crate::fx::HashSet;
+use crate::ast::{BinOp, Block, Expr, ExprId, ExprKind, FnDecl, Program, Stmt};
+use crate::fx::{HashMap, HashSet};
 use crate::sema::Checker;
 use crate::sema_match::{match_index_of, with_match};
+use std::rc::Rc;
 
-struct Flow<'a> {
-    ty: Types<'a>,
-    consumed: &'a HashSet<ExprId>,
-    effects: Effects<'a>,
-    /// What holds where `break` or `continue` leaves the innermost loop body.
-    exits: State,
-    /// Inside `defer`: the statement runs at the end of the block, so what it
-    /// frees is still alive for everything that follows here.
-    deferred: bool,
-    out: &'a mut Vec<Finding>,
+pub(super) struct Flow<'a> {
+    pub ty: Types<'a>,
+    pub consumed: &'a HashSet<ExprId>,
+    pub effects: Effects<'a>,
+    pub funcs: HashMap<&'a str, &'a FnDecl>,
+    pub statics: HashSet<&'a str>,
+    pub memo: HashMap<String, Rc<Summary>>,
+    pub frame: Frame,
+    pub out: &'a mut Vec<Finding>,
 }
 
-fn root_of(path: &str) -> &str {
-    path.split('.').next().unwrap_or(path)
+/// The path of a part of a value that is held by value, not behind a pointer.
+fn value_path(e: &Expr, ty: &Types) -> Option<String> {
+    match &e.kind {
+        ExprKind::Ident(n) => Some(n.clone()),
+        ExprKind::Field(b, f, _) if !matches!(ty.of(b), Some(crate::types::Type::Ptr { .. })) => {
+            value_path(b, ty).map(|p| format!("{p}.{f}"))
+        }
+        _ => None,
+    }
 }
 
 impl Flow<'_> {
-    fn use_of(&mut self, e: &Expr, name: &str, st: &mut State) {
-        let Some(en) = st.find(name) else { return };
-        let Some((at, cause)) = en.origin.dead else { return };
-        self.out.push(report::stale_use(en, e.span, at, cause, self.ty.is_struct(e)));
-        // One message per stale value: what is derived from it adds nothing new.
-        st.forget(name);
+    pub(super) fn report(&mut self, f: Finding) {
+        self.out.push(f);
     }
 
-    fn lend(&mut self, args: &[Expr], st: &mut State) {
-        let mut lent: Vec<(&str, Span)> = Vec::new();
-        for a in args {
-            if let ExprKind::Unary(UnOp::InoutOf, inner) = &a.kind {
-                lent.extend(place_root(inner).map(|(root, _)| (root, a.span)));
-            }
-        }
-        for a in args {
-            let ExprKind::Ident(q) = &a.kind else { continue };
-            let Some(en) = st.find(q) else { continue };
-            if let Some((_, sp)) = lent.iter().find(|(r, _)| *r == root_of(&en.origin.owner)) {
-                self.out.push(report::pointer_beside_inout(en, a.span, *sp));
-            }
-        }
-        if self.deferred {
-            return;
-        }
-        for (root, sp) in lent {
-            for en in st.entries.iter_mut().filter(|e| root_of(&e.origin.owner) == root) {
-                en.origin.dead = en.origin.dead.or(Some((sp, Cause::Inout)));
-            }
-        }
-    }
-
-    fn call(&mut self, e: &Expr, name: &str, args: &[Expr], st: &mut State) {
-        if st.entries.is_empty() {
-            return;
-        }
-        self.lend(args, st);
-        if self.deferred || !st.tracks_buffers() {
-            return;
-        }
-        for (path, cause) in self.effects.of_call(name, args, &self.ty) {
-            let path = self.behind_pointer(path, st);
-            st.end_buffers(&path, e.span, cause);
-        }
-    }
-
-    /// `let p = &b; rt.buf_free(p)` frees the buffer of `b`.
-    fn behind_pointer(&self, path: String, st: &State) -> String {
-        let root = root_of(&path);
-        match st.find(root) {
-            Some(en) if en.origin.target == Target::Place => format!("{}{}", en.origin.owner, &path[root.len()..]),
-            _ => path,
-        }
-    }
-
-    fn matched(&mut self, idx: usize, st: &mut State) {
-        with_match(idx, |info| {
-            self.expr(&info.subject, st);
-            let before = st.clone();
-            let mut after: Option<State> = None;
-            for arm in &info.arms {
-                let mut s = before.clone();
-                if self.block(&arm.body, &mut s) {
-                    continue;
-                }
-                match &mut after {
-                    Some(a) => a.merge(s),
-                    None => after = Some(s),
-                }
-            }
-            *st = after.unwrap_or(before);
+    /// `e` reads the value at `path`; `holds_view` says whether it may lead into foreign memory.
+    fn use_of(&mut self, e: &Expr, path: &str, holds_view: bool, st: &mut State) {
+        let stale = st.entries.iter().find(|en| {
+            let part = super::path::covers(path, &en.name);
+            let whole = holds_view && super::path::covers(&en.name, path);
+            en.origin.dead.is_some() && (part || whole)
         });
+        let Some(en) = stale.cloned() else { return };
+        let Some((at, cause)) = en.origin.dead else { return };
+        let noun = match self.ty.of(e) {
+            Some(crate::types::Type::Ptr { reference: true, .. }) => "reference",
+            Some(crate::types::Type::Ptr { .. }) => "raw pointer",
+            Some(t) if !self.ty.holds_view(t) => "raw pointer",
+            _ => "view",
+        };
+        let owner = self.owner_name(&en.origin.owner);
+        self.report(report::stale_use(&en, &owner, e.span, at, cause, noun));
+        // One message per stale value: what is derived from it adds nothing new.
+        st.forget(&en.name);
     }
 
-    fn expr(&mut self, e: &Expr, st: &mut State) {
+    fn consume(&mut self, e: &Expr, path: &str, st: &mut State) {
+        if self.consumed.contains(&e.id) && !self.frame.deferred {
+            let owner = self.owner_of(path, st);
+            st.end(&owner, e.span, Cause::Moved, true);
+        }
+    }
+
+    /// A name or a field of a by-value aggregate; false when `e` is something else.
+    fn place_use(&mut self, e: &Expr, st: &mut State) -> bool {
+        let Some(path) = value_path(e, &self.ty) else { return false };
+        if path.starts_with(crate::foreach::HIDDEN) {
+            return true;
+        }
+        let whole = matches!(e.kind, ExprKind::Ident(_));
+        if self.ty.expr_holds_address(e) && !self.ty.is_length_read(e) {
+            self.use_of(e, &path, whole || self.ty.expr_holds_view(e), st);
+        }
+        self.consume(e, &path, st);
+        true
+    }
+
+    pub(super) fn expr(&mut self, e: &Expr, st: &mut State) {
         match &e.kind {
-            ExprKind::Lambda(_) => return,
-            ExprKind::Ident(n) => {
-                self.use_of(e, n, st);
-                if self.consumed.contains(&e.id) && !self.deferred {
-                    st.end_buffers(n, e.span, Cause::Moved);
+            ExprKind::Lambda(d) => {
+                for name in captured_names(d) {
+                    self.use_of(e, &name, true, st);
                 }
                 return;
             }
+            ExprKind::Ident(_) | ExprKind::Field(..) if self.place_use(e, st) => return,
             ExprKind::Binary(BinOp::Eq | BinOp::Ne, a, b) => return self.compare(a, b, st),
             ExprKind::Call(name, ..) => {
                 if let Some(idx) = match_index_of(name) {
-                    return self.matched(idx, st);
-                }
-            }
-            _ if self.ty.is_length_read(e) => {
-                if let ExprKind::Field(b, ..) = &e.kind {
-                    if matches!(b.kind, ExprKind::Ident(_)) {
-                        return;
-                    }
+                    return self.matched(idx, e, st);
                 }
             }
             _ => {}
@@ -136,6 +107,10 @@ impl Flow<'_> {
             self.expr(c, st);
         }
         if let ExprKind::Call(name, args, _) = &e.kind {
+            // A call of a closure held in a local uses that local.
+            if st.has_root(name) {
+                self.use_of(e, name, true, st);
+            }
             self.call(e, name, args, st);
         }
     }
@@ -145,7 +120,7 @@ impl Flow<'_> {
         for side in [a, b] {
             let stale_address = match &side.kind {
                 ExprKind::Ident(n) => {
-                    !self.ty.is_struct(side) && st.find(n).is_some_and(|en| en.origin.target == Target::Buffer)
+                    !self.ty.is_struct(side) && st.exact(n).any(|en| en.origin.target == Target::Buffer)
                 }
                 _ => false,
             };
@@ -155,62 +130,130 @@ impl Flow<'_> {
         }
     }
 
-    fn bind(&mut self, name: &str, value: &Expr, st: &mut State) {
-        let found = origin(value, &self.ty, st);
-        st.forget(name);
-        st.owner_replaced(name);
-        if let Some(origin) = found {
-            st.entries.push(Entry { name: name.to_string(), origin });
-        }
+    fn matched(&mut self, idx: usize, e: &Expr, st: &mut State) {
+        with_match(idx, |info| {
+            self.expr(&info.subject, st);
+            let subject = self.origins(&info.subject, st);
+            let before = st.clone();
+            let mut after: Option<State> = None;
+            let mut value = Vec::new();
+            for arm in &info.arms {
+                let mut s = before.clone();
+                let mut names = Vec::new();
+                crate::moves::pattern_names(&arm.pat, &mut names);
+                for n in &names {
+                    s.forget(n);
+                    subject.iter().for_each(|o| s.add(n, o.clone()));
+                }
+                let tail = match arm.body.stmts.last() {
+                    Some(Stmt::Expr(t)) => Some(t),
+                    _ => None,
+                };
+                if self.scoped(&arm.body, tail, &mut s) {
+                    continue;
+                }
+                value = super::views::unite(value, self.take_tail(arm.span, &mut s));
+                names.iter().for_each(|n| s.forget(n));
+                match &mut after {
+                    Some(a) => a.merge(s),
+                    None => after = Some(s),
+                }
+            }
+            self.frame.values.insert(e.id, value);
+            *st = after.unwrap_or(before);
+        });
     }
 
     /// The second round sees what the first one left behind; without a change it adds nothing.
-    fn looped(&mut self, body: &Block, cond: Option<&Expr>, st: &mut State) {
+    fn looped(&mut self, body: &Block, cond: Option<&Expr>, walked: Option<&Expr>, st: &mut State) {
         let before = st.clone();
+        let mut breaks = State::default();
         for _ in 0..2 {
             let start = st.clone();
             if let Some(c) = cond {
                 self.expr(c, st);
             }
-            let outer = std::mem::take(&mut self.exits);
+            let outer_breaks = std::mem::take(&mut self.frame.breaks);
+            let outer_continues = std::mem::take(&mut self.frame.continues);
+            let guard = walked.and_then(|seq| self.walk_guard(seq, st));
             let leaves = self.block(body, st);
-            let exits = std::mem::replace(&mut self.exits, outer);
+            breaks.merge(std::mem::replace(&mut self.frame.breaks, outer_breaks));
+            let continues = std::mem::replace(&mut self.frame.continues, outer_continues);
             if leaves {
                 *st = before.clone();
             }
-            st.merge(exits);
+            st.merge(continues);
+            if let Some(name) = guard {
+                self.check_walked(&name, st);
+            }
             st.merge(before.clone());
             if *st == start {
                 break;
             }
         }
+        st.merge(breaks);
     }
 
-    /// Returns true when control surely leaves the block early.
-    fn block(&mut self, b: &Block, st: &mut State) -> bool {
+    /// `for x in v` looks into the buffer of `v` until the loop ends.
+    fn walk_guard(&mut self, seq: &Expr, st: &mut State) -> Option<String> {
+        if !(self.ty.owns_buffer(seq) || self.ty.is_str(seq)) {
+            return None;
+        }
+        let path = super::path::arg_path(seq)?;
+        let name = format!("{}{}", crate::foreach::HIDDEN, path);
+        st.forget(&name);
+        for o in self.buffer_of(&path, seq.span, st) {
+            st.add(&name, o);
+        }
+        Some(name)
+    }
+
+    fn check_walked(&mut self, name: &str, st: &mut State) {
+        let stale = st.exact(name).find(|e| e.origin.dead.is_some()).cloned();
+        if let Some(en) = stale {
+            let Some((at, cause)) = en.origin.dead else { return };
+            let owner = self.owner_name(&en.origin.owner);
+            self.report(report::walked(&owner, en.origin.take, at, cause));
+        }
+        st.forget(name);
+    }
+
+    /// The sequence a desugared `for x in seq` reads its elements from.
+    fn walked_by<'e>(body: &'e Block) -> Option<&'e Expr> {
+        let Some(Stmt::Let { init, .. }) = body.stmts.first() else { return None };
+        match &init.kind {
+            ExprKind::Index(seq, i) => {
+                let hidden = matches!(&i.kind, ExprKind::Ident(n) if n.starts_with(crate::foreach::HIDDEN));
+                hidden.then_some(&**seq)
+            }
+            _ => None,
+        }
+    }
+
+    /// Walks a block and ends its locals. True when control surely leaves it early.
+    fn scoped(&mut self, b: &Block, tail: Option<&Expr>, st: &mut State) -> bool {
         let mut own: Vec<&str> = Vec::new();
         let mut leaves = false;
+        let mark = self.frame.pending.len();
         for s in &b.stmts {
             if let Stmt::Let { name, .. } = s {
                 own.push(name);
             }
             leaves |= self.stmt(s, st);
         }
+        if !leaves {
+            self.hold_tail(tail, st);
+            self.run_deferred(st, mark);
+        }
+        self.frame.pending.truncate(mark);
         for name in own {
-            st.forget(name);
+            self.expire(name, b.end, st);
         }
         leaves
     }
 
-    fn assign(&mut self, target: &Expr, value: &Expr, st: &mut State) {
-        self.expr(value, st);
-        if let ExprKind::Ident(n) = &target.kind {
-            return self.bind(n, value, st);
-        }
-        self.expr(target, st);
-        if let Some(path) = place_path(target) {
-            st.owner_replaced(&path);
-        }
+    pub(super) fn block(&mut self, b: &Block, st: &mut State) -> bool {
+        self.scoped(b, None, st)
     }
 
     fn branch(&mut self, then: &Block, els: Option<&Stmt>, st: &mut State) -> bool {
@@ -229,6 +272,7 @@ impl Flow<'_> {
         match s {
             Stmt::Let { name, init, .. } => {
                 self.expr(init, st);
+                self.declare(name, init);
                 self.bind(name, init, st);
             }
             Stmt::Assign { target, value, .. } => self.assign(target, value, st),
@@ -241,26 +285,35 @@ impl Flow<'_> {
                 self.expr(cond, st);
                 return self.branch(then, els.as_deref(), st);
             }
-            Stmt::While { cond, body, .. } => self.looped(body, Some(cond), st),
+            Stmt::While { cond, body, .. } => self.looped(body, Some(cond), None, st),
             Stmt::For { start, end, body, .. } => {
                 self.expr(start, st);
                 self.expr(end, st);
-                self.looped(body, None, st);
+                self.looped(body, None, Self::walked_by(body), st);
             }
             Stmt::Return { value, .. } => {
-                if let Some(v) = value {
-                    self.expr(v, st);
+                match value {
+                    Some(v) => {
+                        self.expr(v, st);
+                        self.returned(v, st);
+                    }
+                    None => self.leave(st, s.span()),
                 }
                 return true;
             }
-            Stmt::Break(_) | Stmt::Continue(_) => {
-                self.exits.merge(st.clone());
+            Stmt::Break(_) => {
+                self.frame.breaks.merge(st.clone());
+                return true;
+            }
+            Stmt::Continue(_) => {
+                self.frame.continues.merge(st.clone());
                 return true;
             }
             Stmt::Defer(inner, _, _) => {
-                let outer = std::mem::replace(&mut self.deferred, true);
+                let outer = std::mem::replace(&mut self.frame.deferred, true);
                 self.stmt(inner, st);
-                self.deferred = outer;
+                self.frame.deferred = outer;
+                self.postpone(inner, st);
             }
             Stmt::Expr(e) => self.expr(e, st),
             Stmt::Block(b) => return self.block(b, st),
@@ -270,18 +323,23 @@ impl Flow<'_> {
     }
 }
 
-pub(super) fn check(ck: &Checker, prog: &Program, out: &mut Vec<Finding>) {
+pub(super) fn check<'a>(ck: &'a Checker, prog: &'a Program, out: &'a mut Vec<Finding>) {
+    let mut funcs: HashMap<&str, &FnDecl> = HashMap::default();
+    for f in &prog.funcs {
+        funcs.entry(f.name.as_str()).or_insert(f);
+    }
+    let drops = crate::moves::drop_types(&ck.tcx, &ck.fns);
     let mut flow = Flow {
-        ty: Types { tcx: &ck.tcx, fns: &ck.fns, tys: &ck.expr_types },
+        ty: Types { ck, tcx: &ck.tcx, fns: &ck.fns, tys: &ck.expr_types, drops },
         consumed: &ck.consumed,
         effects: Effects::new(prog),
-        exits: State::default(),
-        deferred: false,
+        funcs,
+        statics: prog.statics.iter().map(|s| s.name.as_str()).collect(),
+        memo: HashMap::default(),
+        frame: Frame::default(),
         out,
     };
     for func in &prog.funcs {
-        if !crate::escape::has_allow_escape(func) {
-            flow.block(&func.body, &mut State::default());
-        }
+        flow.summary(&func.name);
     }
 }

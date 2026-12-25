@@ -1,0 +1,82 @@
+//! What a function does to views, seen from its caller: which arguments the
+//! result looks into and which it keeps inside another argument. Computed from
+//! the body, once per function, while the function itself is checked.
+
+use super::flow::Flow;
+use super::state::{Cause, Entry, Origin, State, Target};
+use crate::ast::{ExprId, FnDecl};
+use crate::diag::Span;
+use crate::fx::HashMap;
+use std::rc::Rc;
+
+#[derive(Default)]
+pub(super) struct Summary {
+    /// Owners `#<n>..` or `static`s the result looks into.
+    pub result: Vec<Origin>,
+    /// `(#<n>.., owner)`: what ends up stored behind a pointer parameter.
+    pub stores: Vec<(String, Origin)>,
+}
+
+/// The state of the walk that belongs to one function.
+#[derive(Default)]
+pub(super) struct Frame {
+    pub params: Vec<String>,
+    /// Which parameters are pointers: what is stored behind them stays.
+    pub pointer: Vec<bool>,
+    /// What holds where `break` and where `continue` leave the loop body.
+    pub breaks: State,
+    pub continues: State,
+    /// Inside `defer`: the statement runs at the end of the block, so what it
+    /// frees is still alive for everything that follows here.
+    pub deferred: bool,
+    /// What the `defer`s of the open blocks will free.
+    pub pending: Vec<(String, Cause, Span)>,
+    /// Locals, with whether leaving their scope runs a `drop`.
+    pub locals: HashMap<String, bool>,
+    /// What a `match` or value block evaluates to.
+    pub values: HashMap<ExprId, Vec<Origin>>,
+    pub found: Summary,
+}
+
+/// `#1.buf` -> `(1, ".buf")`.
+pub(super) fn parameter_of(owner: &str) -> Option<(usize, &str)> {
+    let rest = owner.strip_prefix('#')?;
+    let end = rest.find('.').unwrap_or(rest.len());
+    Some((rest[..end].parse().ok()?, &rest[end..]))
+}
+
+impl Flow<'_> {
+    pub(super) fn summary(&mut self, name: &str) -> Rc<Summary> {
+        if let Some(known) = self.memo.get(name) {
+            return known.clone();
+        }
+        // A recursive call finds this empty entry: it adds nothing new.
+        self.memo.insert(name.to_string(), Rc::new(Summary::default()));
+        let found = match self.funcs.get(name) {
+            Some(&f) if !crate::escape::has_allow_escape(f) => Rc::new(self.analyze(f)),
+            _ => return Rc::new(Summary::default()),
+        };
+        self.memo.insert(name.to_string(), found.clone());
+        found
+    }
+
+    fn analyze(&mut self, f: &FnDecl) -> Summary {
+        let outer = std::mem::take(&mut self.frame);
+        let types: Vec<_> = self.ty.fns.get(&f.name).map(|s| s.params.clone()).unwrap_or_default();
+        let mut st = State::default();
+        for (i, p) in f.params.iter().enumerate() {
+            let ty = types.get(i);
+            self.frame.params.push(p.name.clone());
+            self.frame.pointer.push(ty.is_some_and(|t| t.is_ptr()));
+            // An address passed in as a number is `unsafe`'s business (`rt.ptr_of`).
+            if ty.is_none_or(|t| t.is_ptr() || self.ty.holds_view(t)) {
+                let origin = Origin::new(format!("#{i}"), Target::Value, p.span);
+                st.entries.push(Entry { name: p.name.clone(), origin });
+            }
+        }
+        if !self.block(&f.body, &mut st) {
+            self.leave(&st, f.body.end);
+        }
+        std::mem::replace(&mut self.frame, outer).found
+    }
+}

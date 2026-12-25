@@ -27,7 +27,8 @@ pub enum Type {
     /// be READ — 32-bit floats stand in all of them.
     F32,
     /// Pointer; `mutable` = `*mut T`.
-    Ptr { mutable: bool, inner: Box<Type> },
+    /// `reference`: a `&T`, which needs no `unsafe` to be read.
+    Ptr { mutable: bool, reference: bool, inner: Box<Type> },
     Array(Box<Type>, u64),
     /// Index into `TypeCtx::structs`.
     Struct(usize),
@@ -63,7 +64,7 @@ pub enum Type {
 
 impl Type {
     pub fn ptr(inner: Type, mutable: bool) -> Type {
-        Type::Ptr { mutable, inner: Box::new(inner) }
+        Type::Ptr { mutable, reference: false, inner: Box::new(inner) }
     }
     pub fn is_int(&self) -> bool {
         matches!(
@@ -260,7 +261,8 @@ impl TypeCtx {
                     None => "Gc[?]".into(),
                 }
             }
-            Type::Ptr { mutable, inner } => {
+            Type::Ptr { reference: true, inner, .. } => format!("&{}", self.name_of(inner)),
+            Type::Ptr { mutable, inner, .. } => {
                 if *mutable {
                     format!("*mut {}", self.name_of(inner))
                 } else {

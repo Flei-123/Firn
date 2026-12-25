@@ -299,7 +299,7 @@ pub(crate) fn expr_ty(cx: &Cx, e: &Expr) -> Option<TypeExpr> {
         ExprKind::Cast(_, t) => Some(t.clone()),
         ExprKind::Unary(UnOp::AddrOf, a) => {
             let inner = expr_ty(cx, a)?;
-            Some(TypeExpr::Ptr { mutable: true, inner: Box::new(inner), span: e.span })
+            Some(TypeExpr::Ptr { mutable: true, reference: false, inner: Box::new(inner), span: e.span })
         }
         // r742: `let x = obj.method(); x.f = |a| ..` -- the receiver type picks `Type__method`
         ExprKind::Call(n, args, _) if crate::impls::method_name(n).is_some() => {
@@ -516,6 +516,7 @@ fn infer_enum_ctor(cx: &mut Cx, id: crate::ast::ExprId, at: Span, name: &str, ar
 fn ty_key(t: &TypeExpr) -> String {
     match t {
         TypeExpr::Named(n, _) => n.clone(),
+        TypeExpr::Ptr { reference: true, inner, .. } => format!("&{}", ty_key(inner)),
         TypeExpr::Ptr { mutable, inner, .. } => format!("*{}{}", if *mutable { "mut " } else { "" }, ty_key(inner)),
         TypeExpr::Array { elem, len, .. } => format!("[{}; {}]", ty_key(elem), len),
         TypeExpr::Fn { params, ret, .. } => format!(

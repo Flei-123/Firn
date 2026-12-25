@@ -6,7 +6,7 @@
 
 use super::path::arg_path;
 use super::state::Cause;
-use super::views::Types;
+use super::types::Types;
 use crate::ast::{Expr, ExprKind, FnDecl, Program};
 use crate::fx::HashMap;
 use crate::refparam::walk_exprs;

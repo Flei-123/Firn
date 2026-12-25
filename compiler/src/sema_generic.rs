@@ -409,8 +409,9 @@ pub(crate) fn record_inst(mangled: &str, inst: Instantiation) {
 pub(crate) fn type_tag(te: &TypeExpr) -> String {
     match te {
         TypeExpr::Named(n, _) => n.clone(),
-        TypeExpr::Ptr { mutable, inner, .. } => {
-            format!("{}{}", if *mutable { "ptrmut_" } else { "ptr_" }, type_tag(inner))
+        TypeExpr::Ptr { mutable, reference, inner, .. } => {
+            let prefix = if *reference { "ref_" } else if *mutable { "ptrmut_" } else { "ptr_" };
+            format!("{prefix}{}", type_tag(inner))
         }
         TypeExpr::Array { elem, len, .. } => format!("arr{}_{}", len, type_tag(elem)),
         // Round 58: a function type in the naming scheme. Round brackets and
@@ -693,7 +694,7 @@ impl<'a> Parser<'a> {
         let mut body = self.block("at the start of the function body");
         self.cur_ret = saved_ret;
         self.recovering = false;
-        self.finish_body(&ref_params, &mut body);
+        self.finish_body(&ref_params, &mut body, ret.as_ref());
         Some(FnDecl { name, params, ret, body, span: start, attrs: Vec::new(), extern_info: None, is_const: false })
     }
 
