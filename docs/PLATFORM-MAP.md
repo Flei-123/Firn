@@ -90,7 +90,7 @@ Format: `area | entry file | purpose | call`. Import path = file path without `l
 ## Toolchain and quality
 - Playground `tools/playground/` (docs/PLAYGROUND.md): browser editor + Run, sandboxed compile/run server on 127.0.0.1:8123 | `bash tools/playground/run.sh`, test `bash tools/playground/test.sh`
 - `cbind/` + `tools/cbind/firn_bindgen.fi` | C header import (`firn-bindgen`): preprocessor, C declaration parser, SysV layout, Firn externs/structs/consts, C glue for inline/macros (docs/CBIND.md) | `firn-bindgen --lib z /usr/include/zlib.h`
-- `tools/firn/firn` (new/add/fetch/update/build/search/publish/yank, SemVer registry index; docs/PACKAGES.md), `lib/toolchain/` (installer), `tools/pin/` (PIN-POLICY.md)
+- `lib/toolchain/` (the `firn` driver: installer and projects) with `lib/toolchain/pkg/` (git dependencies, package index, SemVer, lock/pins; docs/PACKAGES.md); `tools/firn/firn` is the source-tree front door; `tools/pin/` (PIN-POLICY.md)
 - Test: `firnc --test`, `lib/test/runner.fi`, `tools/testrunner/`; gate `bash test.sh --stage N` (tools/teststages/README.md)
 - Coverage `tools/coverage/firncov` (docs/COVERAGE.md); lint `tools/lint/run.sh`; format `tools/fmt/premerge.sh`; LSP `firnc --lsp` (tools/lsp); debugger docs/DEBUGGER.md, VS Code debug adapter `tools/dap/dap_server.py` (`bash tools/dap/run.sh`)
 - Language: generics state `docs/GENERICS.md`, async plan `docs/design/async-await.md`, `docs/FIR.md`, interfaces `docs/ROUND46.md`, tuples `docs/TUPLES.md`, aliases `docs/TYPE_ALIASES.md`, errors `docs/ERROR_UNIONS.md`, closures `docs/CLOSURES.md`

@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MPL-2.0
+// The package index: static files `packages/NAME` in a directory or a git
+// repository, one line per release `VERSION GITURL COMMIT TREE-SHA256 [yanked]`.
+// `FIRN_REGISTRY` names it. It only points at commits, it hosts nothing.
+import std.fs
+import std.pystr
+import toolchain.tcargs
+import toolchain.tcpaths
+import toolchain.tcname
+import toolchain.pkg.pkgsys
+import toolchain.pkg.pkgname
+import toolchain.pkg.pkgstore
+import toolchain.pkg.semver
+
+export { Index, Release, Releases, open_index, local_dir, package_file, releases, names, resolve, ENTRIES }
+
+const ENTRIES: str = "packages"
+
+struct Index {
+    dir: str,
+    err: str,
+}
+
+struct Release {
+    version: str,
+    url: str,
+    rev: str,
+    hash: str,
+    yanked: bool,
+}
+
+struct Releases {
+    list: Vec[Release],
+    err: str,
+}
+
+fn broken(message: str) -> Index {
+    return Index { dir: "", err: message }
+}
+
+fn configured() -> str {
+    return tcname.env_get("REGISTRY")
+}
+
+// The directory of an index on this machine, "" when the setting names a remote one.
+fn local_dir(location: str) -> str {
+    var path: str = location
+    if pystr.startswith(path, "file://") {
+        path = path.part(7, path.length() - 7)
+    } else if pystr.contains(path, "://") || pystr.startswith(path, "git@") {
+        return ""
+    }
+    // A bare repository is a git source even though it is a directory.
+    if !fs.is_dir(path) || (pystr.endswith(path, ".git") && !fs.is_dir(pkgsys.join(path, ENTRIES))) {
+        return ""
+    }
+    return path
+}
+
+// Checks a remote index out into the cache, so that reading it is reading files.
+fn fetch_remote(url: str) -> Index {
+    if !pkgname.url_ok(url) {
+        return broken("registry is neither a directory nor a supported git URL: " + url)
+    }
+    let dest: str = pkgsys.join(pkgsys.join(pkgsys.cache_root(), "index"), pkgstore.url_key(url))
+    let why: str = pkgstore.sync(url)
+    if why.length() > 0 {
+        return broken("cannot fetch registry: " + why)
+    }
+    let rev: str = pkgstore.rev_of(url, "")
+    if rev.length() == 0 || !pkgstore.checkout(url, rev, dest) {
+        return broken("cannot read registry " + url)
+    }
+    return Index { dir: dest, err: "" }
+}
+
+fn open_index() -> Index {
+    let location: str = configured()
+    if location.length() == 0 {
+        return broken("no registry configured (set FIRN_REGISTRY to an index directory or git URL)")
+    }
+    let dir: str = local_dir(location)
+    if dir.length() > 0 {
+        return Index { dir: dir, err: "" }
+    }
+    return fetch_remote(location)
+}
+
+fn package_file(index_dir: str, name: str) -> str {
+    return pkgsys.join(pkgsys.join(index_dir, ENTRIES), name)
+}
+
+// One line of a package file; false when it cannot be trusted.
+fn parse_release(line: str, out: *mut Release) -> bool {
+    unsafe {
+        var w: Vec[str] = vec_new[str]()
+        pkgsys.words(line, &w)
+        *out = Release {
+            version: tcargs.arg(&w, 0), url: tcargs.arg(&w, 1), rev: tcargs.arg(&w, 2), hash: tcargs.arg(&w, 3),
+            yanked: tcargs.arg(&w, 4) == "yanked",
+        }
+        vec_free[str](&w)
+        let v: semver.Version = semver.parse_version((*out).version)
+        return v.ok && pkgname.url_ok((*out).url) && pkgname.rev_ok((*out).rev) && pkgname.hash_ok((*out).hash)
+    }
+}
+
+fn releases(index_dir: str, name: str) -> Releases {
+    var found: Releases = Releases { list: vec_new[Release](), err: "" }
+    let file: str = package_file(index_dir, name)
+    var lines: Vec[str] = vec_new[str]()
+    pkgsys.read_lines(file, &lines)
+    for i in 0..tcargs.count(&lines) {
+        let line: str = pystr.strip(tcargs.arg(&lines, i))
+        if line.length() == 0 || pystr.startswith(line, "#") {
+            continue
+        }
+        var r: Release = Release { version: "", url: "", rev: "", hash: "", yanked: false }
+        if parse_release(line, &r) {
+            vec_push[Release](&found.list, r)
+        } else {
+            found.err = "bad line in the registry entry of '" + name + "': " + line
+        }
+    }
+    vec_free[str](&lines)
+    return found
+}
+
+// Sorted names of all packages the index knows.
+fn names(index_dir: str, out: *mut Vec[str]) {
+    var all: Vec[str] = vec_new[str]()
+    tcpaths.entry_names(pkgsys.join(index_dir, ENTRIES), &all)
+    for i in 0..tcargs.count(&all) {
+        if pkgname.name_ok(tcargs.arg(&all, i)) {
+            vec_push[str](out, tcargs.arg(&all, i))
+        }
+    }
+    vec_free[str](&all)
+    pystr.sorted_set(out)
+}
+
+fn all_versions(list: *mut Vec[Release]) -> str {
+    var versions: Vec[str] = vec_new[str]()
+    for i in 0..vec_len[Release](list) {
+        let r: *mut Release = vec_elem_ptr[Release](list, i)
+        unsafe {
+            if !(*r).yanked {
+                vec_push[str](&versions, (*r).version)
+            }
+        }
+    }
+    let text: str = pystr.join(&versions, " ")
+    vec_free[str](&versions)
+    return text
+}
+
+// The position of the highest release that matches, or the number of releases.
+fn highest(list: *mut Vec[Release], wanted: *mut semver.Requirement) -> usize {
+    let n: usize = vec_len[Release](list)
+    var best: usize = n
+    var best_version: semver.Version = semver.bad_version()
+    for i in 0..n {
+        let r: *mut Release = vec_elem_ptr[Release](list, i)
+        unsafe {
+            var v: semver.Version = semver.parse_version((*r).version)
+            if !(*r).yanked && semver.satisfies(wanted, &v) && (best == n || semver.compare_versions(&v, &best_version) > 0) {
+                best = i
+                best_version = v
+            }
+        }
+    }
+    return best
+}
+
+// The highest release of `name` that matches `requirement`; `err` says why there is none.
+fn resolve(index_dir: str, name: str, requirement: str, out: *mut Release) -> str {
+    if !pkgname.name_ok(name) {
+        return "bad package name '" + name + "': " + pkgname.name_rule()
+    }
+    var all: Releases = releases(index_dir, name)
+    if all.err.length() > 0 {
+        return all.err
+    }
+    let available: str = all_versions(&all.list)
+    if available.length() == 0 {
+        return "package '" + name + "' is not in the registry (or all versions are yanked)"
+    }
+    var wanted: semver.Requirement = semver.parse_requirement(requirement)
+    if !wanted.ok {
+        return "bad version requirement '" + requirement + "'"
+    }
+    let at: usize = highest(&all.list, &wanted)
+    if at == vec_len[Release](&all.list) {
+        return "no version of '" + name + "' satisfies '" + requirement + "' (available: " + available + ")"
+    }
+    unsafe {
+        *out = *vec_elem_ptr[Release](&all.list, at)
+    }
+    return ""
+}

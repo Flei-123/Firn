@@ -246,26 +246,61 @@ sed -i 's/^package  *app$//' "$P/app/firn.package"
 beide ohnepaket --package "$P/app" -o "$WORK/f_op.bin"
 expect_error ohnepaket "the manifest needs a line 'package <name>'"
 
-# --- 13: name conflict of two modules ------------------------------------
+# --- 13: module names are unique per package (r1533), not program wide ----
 
-check "two modules of the same name are reported"
-P=$(copy_pkg f_konflikt)
-cat > "$P/geo/src/help.fi" <<'EOF'
-export { value }
-fn value() -> i32 { return 7 }
-EOF
-sed -i 's/^public  *geo dot$/public   geo dot help/' "$P/geo/firn.package"
-cat > "$P/app/src/main.fi" <<'EOF'
-import help
-import geo.help
-
-fn main() -> i32 {
-    help.sep()
-    return 0
-}
-EOF
-beide konflikt --package "$P/app" -o "$WORK/f_konf.bin"
+check "two modules of the same name in ONE package are reported"
+N=$WORK/f_konflikt
+mkdir -p "$N/app/src/sub"
+printf 'package  app\nversion  1.0.0\nsource   src\nstart    src/main.fi\n' > "$N/app/firn.package"
+printf 'export { one }\nfn one() -> i32 { return 1 }\n' > "$N/app/src/help.fi"
+printf 'export { two }\nfn two() -> i32 { return 2 }\n' > "$N/app/src/sub/help.fi"
+printf 'import help\nexport { three }\nfn three() -> i32 { return help.two() + 1 }\n' > "$N/app/src/sub/mid.fi"
+printf 'import help\nimport sub.mid\nfn main() -> i32 { return help.one() + mid.three() }\n' > "$N/app/src/main.fi"
+beide konflikt --package "$N/app" -o "$WORK/f_konf.bin"
 expect_error konflikt "name conflict: module 'help' comes from two files"
+
+# app, a and b: both packages have a private `util`, and so does the app.
+two_utils() {
+    local root=$1 p v
+    rm -rf "$root"
+    mkdir -p "$root/app/src"
+    printf 'package  app\nversion  1.0.0\nsource   src\nstart    src/main.fi\nneeds    a ../a\nneeds    b ../b\n' > "$root/app/firn.package"
+    printf 'export { val }\nfn val() -> i32 { return 3 }\n' > "$root/app/src/util.fi"
+    printf 'import a\nimport b\nimport util\nfn main() -> i32 { return a.get() * 100 + b.get() * 10 + util.val() }\n' > "$root/app/src/main.fi"
+    for p in a b; do
+        v=1
+        [ "$p" = b ] && v=2
+        mkdir -p "$root/$p/src"
+        printf 'package  %s\nversion  1.0.0\nsource   src\n' "$p" > "$root/$p/firn.package"
+        printf 'export { val }\nfn val() -> i32 { return %s }\n' "$v" > "$root/$p/src/util.fi"
+        printf 'import util\nexport { get }\nfn get() -> i32 { return util.val() }\n' > "$root/$p/src/$p.fi"
+    done
+}
+
+check "two packages may both have a module 'util' (both compilers)"
+two_utils "$WORK/f_two"
+beide twoutil --package "$WORK/f_two/app" -o "$WORK/f_two.bin"
+rc0=$(cat "$WORK/twoutil.0.rc")
+rc1=$(cat "$WORK/twoutil.1.rc")
+"$FIRNC" --package "$WORK/f_two/app" -o "$WORK/f_two0" > /dev/null 2>&1
+"$WORK/f_two0" > /dev/null 2>&1
+out0=$?
+"$FC1" --package "$WORK/f_two/app" -o "$WORK/f_two1" > /dev/null 2>&1
+"$WORK/f_two1" > /dev/null 2>&1
+out1=$?
+# 1 * 100 + 2 * 10 + 3 = 123: every package got its own util.
+if [ "$rc0$rc1" = 00 ] && [ "$out0" = 123 ] && [ "$out1" = 123 ]; then
+    good
+else
+    bad "firnc0 rc=$rc0 exit=$out0, firnc1 rc=$rc1 exit=$out1" "$(head -3 "$WORK/twoutil.0.err")" "$(head -3 "$WORK/twoutil.1.err")"
+fi
+
+# Every package keeps its own edition: a bad one in a dependency is found too.
+check "the edition of a dependency is validated (both compilers)"
+two_utils "$WORK/f_ed"
+printf 'edition  1999\n' >> "$WORK/f_ed/b/firn.package"
+beide depedition --package "$WORK/f_ed/app" -o "$WORK/f_ed.bin"
+expect_error depedition "unknown edition '1999'"
 
 # --- 14: `--package` on a library without an entry point -------------------
 
@@ -712,6 +747,28 @@ if [ "$(cat "$WORK/repolock.0.rc")" != 0 ] || [ "$(cat "$WORK/repolock.1.rc")" !
 else
     good
 fi
+
+# --- `#[deprecated]` (r1548): the same warnings in both compilers ---------
+check "deprecation warnings are the same in both compilers"
+beide deprecated tests/7722_deprecated.fi -o "$WORK/deprecated.bin"
+if [ "$(cat "$WORK/deprecated.0.rc")$(cat "$WORK/deprecated.1.rc")" = 00 ] \
+    && [ "$(grep -c "warning: '.*' is deprecated" "$WORK/deprecated.0.err")" = 5 ] \
+    && cmp -s "$WORK/deprecated.0.err" "$WORK/deprecated.1.err"; then
+    good
+else
+    bad "0: $(head -3 "$WORK/deprecated.0.err")" "1: $(head -3 "$WORK/deprecated.1.err")"
+fi
+
+# --- the package commands of the `firn` driver ----------------------------
+# git dependencies and pins (add_check) and the package index (test_registry).
+for script in add_check test_registry; do
+    check "tools/firn/$script.sh"
+    if FIRNC="$FIRNC" FIRN_CACHE="$WORK/firn-cache" bash "tools/firn/$script.sh" > "$WORK/$script.log" 2>&1; then
+        good
+    else
+        bad "$(grep -E 'FAIL|^firn:' "$WORK/$script.log" | head -8)"
+    fi
+done
 
 echo
 echo "PACKAGES: $OK passed, $BAD failed"

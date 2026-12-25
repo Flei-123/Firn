@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MPL-2.0
+// The checksum of a package: SHA-256 over the lines `sha256(file)  ./path`,
+// sorted by path, for every file except the top level `.git` and `.firn`.
+import std.fs
+import std.hashfile
+import std.pystr
+import std.rt
+import toolchain.tcargs
+import toolchain.tcpaths
+import toolchain.pkg.pkgsys
+
+export { tree_hash }
+
+// Deeper trees than this are refused instead of exhausting the stack.
+const MAX_DEPTH: usize = 64
+
+fn text_hash(text: str) -> str {
+    return hashfile.hash_bytes_hex(hashfile.HASH_SHA256, text.p as u64, text.n)
+}
+
+// KIND_OTHER also stands for "cannot be read".
+fn kind_of(path: str) -> u8 {
+    let info: fs.FileInfo = fs.lstat(path) catch |e| fs.FileInfo { kind: fs.KIND_OTHER, mode: 0, size: 0, mtime_ns: 0 }
+    return info.kind
+}
+
+fn entry_hash(path: str) -> str {
+    if kind_of(path) == fs.KIND_LINK {
+        let target: str = fs.readlink(path) catch ""
+        return text_hash("link:" + target)
+    }
+    return hashfile.hash_file_hex(path, hashfile.HASH_SHA256) catch ""
+}
+
+// Appends the relative paths of all files and links below `rel`. False when unreadable or too deep.
+fn collect(root: str, rel: str, depth: usize, out: *mut Vec[str]) -> bool {
+    if depth > MAX_DEPTH {
+        return false
+    }
+    let here: str = root + rel
+    var names: Vec[str] = vec_new[str]()
+    tcpaths.entry_names(here, &names)
+    var ok: bool = true
+    for i in 0..tcargs.count(&names) {
+        let name: str = tcargs.arg(&names, i)
+        if depth == 0 && (name == ".git" || name == ".firn") {
+            continue
+        }
+        let child: str = rel + "/" + name
+        let kind: u8 = kind_of(root + child)
+        if kind == fs.KIND_DIR {
+            ok = collect(root, child, depth + 1, out) && ok
+        } else if kind == fs.KIND_FILE || kind == fs.KIND_LINK {
+            vec_push[str](out, "." + child)
+        } else {
+            ok = false
+        }
+    }
+    vec_free[str](&names)
+    return ok
+}
+
+// "" when the directory cannot be read completely.
+fn tree_hash(root: str) -> str {
+    if !fs.is_dir(root) {
+        return ""
+    }
+    var paths: Vec[str] = vec_new[str]()
+    if !collect(root, "", 0, &paths) {
+        vec_free[str](&paths)
+        return ""
+    }
+    pystr.sorted_set(&paths)
+    var list: rt.Buf = rt.buf_new()
+    var ok: bool = true
+    for i in 0..tcargs.count(&paths) {
+        let path: str = tcargs.arg(&paths, i)
+        let digest: str = entry_hash(pkgsys.join(root, path))
+        ok = ok && digest.length() > 0
+        let line: str = digest + "  " + path + "\n"
+        rt.buf_push_bytes(&list, line.p as u64, line.n)
+    }
+    let out: str = hashfile.hash_bytes_hex(hashfile.HASH_SHA256, rt.buf_ptr(&list), rt.buf_len(&list))
+    rt.buf_free(&list)
+    vec_free[str](&paths)
+    if !ok {
+        return ""
+    }
+    return out
+}

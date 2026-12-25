@@ -103,6 +103,12 @@ pub(crate) fn set_user_files(ids: HashSet<u32>) {
     *USER_FILES.lock().unwrap_or_else(|e| e.into_inner()) = Some(ids);
 }
 
+/// Does the file belong to the program being built (libraries and dependencies do not)?
+pub(crate) fn is_user_file(file: u32) -> bool {
+    let g = USER_FILES.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().is_none_or(|s| s.contains(&file))
+}
+
 fn covered_by_default(file: u32) -> bool {
     if MODE.load(Ordering::Relaxed) != DEFAULT_WARN {
         return true;

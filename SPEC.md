@@ -1886,6 +1886,11 @@ machine a piece of source belongs to. It is deliberately NOT conditional
 compilation in general -- no `#[arch]` on a type or a constant, no negation,
 no nesting.
 
+**`#[deprecated]` / `#[deprecated("use x")]`**: in front of `fn` (also methods
+and generic functions), implemented in both compilers. A use from code that is
+not itself deprecated is a WARNING with the note, never an error; calls through
+interfaces and marks on types are not covered. Details: `docs/DEPRECATED.md`.
+
 Exactly one is implemented in stage 0: **`#[must_consume]`**, in front of `fn`
 and in front of `struct`. What is checked is the subset decidable without a move
 checker -- *the result of a call must not be discarded as a statement*. The full

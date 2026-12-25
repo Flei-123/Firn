@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: MPL-2.0
+// Semantic versions and version requirements with the meaning Cargo gives them:
+// `1.2` and `^1.2` (caret), `~1.2`, `=1.2.3`, `>=1.2, <2`, `1.*`, `*`.
+import std.pystr
+import toolchain.tcargs
+
+export { Version, Requirement, bad_version, parse_version, parse_requirement, satisfies, compare_versions }
+
+const OP_EQ: u32 = 0
+const OP_GE: u32 = 1
+const OP_GT: u32 = 2
+const OP_LE: u32 = 3
+const OP_LT: u32 = 4
+// Longer numbers are rejected, so parsing can never overflow.
+const MAX_DIGITS: usize = 9
+// `>1.*` has no version above it; this bound is never reached.
+const NO_VERSION_ABOVE: u64 = 1000000000000
+
+struct Version {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: str,
+    ok: bool,
+}
+
+struct Comparator {
+    op: u32,
+    bound: Version,
+}
+
+struct Requirement {
+    list: Vec[Comparator],
+    ok: bool,
+}
+
+// A requirement part such as `1`, `1.2.*` or `1.2.3-rc.1`; `count` says how many numbers were given.
+struct Partial {
+    version: Version,
+    count: u32,
+    wildcard: bool,
+    ok: bool,
+}
+
+fn bad_version() -> Version {
+    return Version { major: 0, minor: 0, patch: 0, pre: "", ok: false }
+}
+
+fn version_of(major: u64, minor: u64, patch: u64, pre: str) -> Version {
+    return Version { major: major, minor: minor, patch: patch, pre: pre, ok: true }
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn number(s: str, out: *mut u64) -> bool {
+    unsafe {
+        if s.length() == 0 || s.length() > MAX_DIGITS {
+            return false
+        }
+        var n: u64 = 0
+        for i in 0..s.length() {
+            if !is_digit(s.chars(i)) {
+                return false
+            }
+            n = n * 10 + (s.chars(i) - '0') as u64
+        }
+        *out = n
+        return true
+    }
+}
+
+fn identifiers_ok(s: str) -> bool {
+    for i in 0..s.length() {
+        let c: u8 = s.chars(i)
+        let letter: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && !is_digit(c) && c != '.' && c != '-' {
+            return false
+        }
+    }
+    return s.length() > 0
+}
+
+// Splits `text` at the first `-`, after dropping the build metadata behind `+`.
+fn split_pre(text: str, core: *mut str, pre: *mut str) -> bool {
+    unsafe {
+        var body: str = text
+        let plus: i64 = pystr.find(body, "+")
+        if plus >= 0 {
+            if !identifiers_ok(body.part(plus as usize + 1, body.length() - plus as usize - 1)) {
+                return false
+            }
+            body = body.part(0, plus as usize)
+        }
+        let dash: i64 = pystr.find(body, "-")
+        *core = body
+        *pre = ""
+        if dash < 0 {
+            return true
+        }
+        *core = body.part(0, dash as usize)
+        *pre = body.part(dash as usize + 1, body.length() - dash as usize - 1)
+        return identifiers_ok(*pre)
+    }
+}
+
+fn parse_partial(text: str) -> Partial {
+    var p: Partial = Partial { version: bad_version(), count: 0, wildcard: false, ok: false }
+    var core: str = ""
+    var pre: str = ""
+    if !split_pre(text, &core, &pre) {
+        return p
+    }
+    var parts: Vec[str] = vec_new[str]()
+    pystr.split(core, ".", &parts)
+    var numbers: [u64; 3] = [0; 3]
+    var good: bool = tcargs.count(&parts) >= 1 && tcargs.count(&parts) <= 3
+    for i in 0..tcargs.count(&parts) {
+        let part: str = tcargs.arg(&parts, i)
+        if part == "x" || part == "X" || part == "*" {
+            p.wildcard = true
+        } else if good && i < 3 {
+            var value: u64 = 0
+            good = number(part, &value)
+            // Numbers behind a wildcard say nothing.
+            if good && !p.wildcard {
+                numbers[i] = value
+                p.count = p.count + 1
+            }
+        }
+    }
+    vec_free[str](&parts)
+    p.version = version_of(numbers[0], numbers[1], numbers[2], pre)
+    p.ok = good
+    return p
+}
+
+// A complete `MAJOR.MINOR.PATCH` with optional pre-release and build metadata.
+fn parse_version(text: str) -> Version {
+    let p: Partial = parse_partial(pystr.strip(text))
+    if !p.ok || p.wildcard || p.count != 3 {
+        return bad_version()
+    }
+    return p.version
+}
+
+fn caret_upper(p: *Partial) -> Version {
+    unsafe {
+        let v: Version = (*p).version
+        if v.major > 0 || (*p).count < 2 {
+            return version_of(v.major + 1, 0, 0, "")
+        }
+        if v.minor > 0 || (*p).count < 3 {
+            return version_of(0, v.minor + 1, 0, "")
+        }
+        return version_of(0, 0, v.patch + 1, "")
+    }
+}
+
+fn tilde_upper(p: *Partial) -> Version {
+    unsafe {
+        let v: Version = (*p).version
+        if (*p).count < 2 {
+            return version_of(v.major + 1, 0, 0, "")
+        }
+        return version_of(v.major, v.minor + 1, 0, "")
+    }
+}
+
+// First version that no longer matches a partial such as `1.2`.
+fn wildcard_upper(p: *Partial) -> Version {
+    unsafe {
+        let v: Version = (*p).version
+        if (*p).count == 1 {
+            return version_of(v.major + 1, 0, 0, "")
+        }
+        return version_of(v.major, v.minor + 1, 0, "")
+    }
+}
+
+fn add(r: *mut Requirement, op: u32, bound: Version) {
+    unsafe {
+        vec_push[Comparator](&(*r).list, Comparator { op: op, bound: bound })
+    }
+}
+
+fn add_range(r: *mut Requirement, low: Version, high: Version) {
+    add(r, OP_GE, low)
+    add(r, OP_LT, high)
+}
+
+// `op` is one of "", "^", "~", "=", ">", ">=", "<", "<=".
+fn expand(r: *mut Requirement, op: str, p: *Partial) {
+    unsafe {
+        let low: Version = (*p).version
+        let count: u32 = (*p).count
+        // `*` matches everything whatever stands before it.
+        if count == 0 {
+            add(r, OP_GE, low)
+            return
+        }
+        let exact: bool = count == 3
+        if op == "^" || (op == "" && !(*p).wildcard) {
+            add_range(r, low, caret_upper(p))
+        } else if op == "~" {
+            add_range(r, low, tilde_upper(p))
+        } else if op == "=" || op == "" {
+            if exact {
+                add(r, OP_EQ, low)
+            } else {
+                add_range(r, low, wildcard_upper(p))
+            }
+        } else if op == ">" && !exact {
+            add(r, OP_GE, wildcard_upper(p))
+        } else if op == "<=" && !exact {
+            add(r, OP_LT, wildcard_upper(p))
+        } else if op == ">" {
+            add(r, OP_GT, low)
+        } else if op == ">=" {
+            add(r, OP_GE, low)
+        } else if op == "<" {
+            add(r, OP_LT, low)
+        } else {
+            add(r, OP_LE, low)
+        }
+    }
+}
+
+fn operator_of(token: str) -> str {
+    if pystr.startswith(token, ">=") { return ">=" }
+    if pystr.startswith(token, "<=") { return "<=" }
+    if pystr.startswith(token, ">") { return ">" }
+    if pystr.startswith(token, "<") { return "<" }
+    if pystr.startswith(token, "=") { return "=" }
+    if pystr.startswith(token, "^") { return "^" }
+    if pystr.startswith(token, "~") { return "~" }
+    return ""
+}
+
+// Comparators are separated by commas or blanks; `>= 1.2` counts as one.
+fn tokens(text: str, out: *mut Vec[str]) {
+    var raw: Vec[str] = vec_new[str]()
+    pystr.split_ws(pystr.replace(text, ",", " "), &raw)
+    var pending: str = ""
+    for i in 0..tcargs.count(&raw) {
+        let token: str = pending + tcargs.arg(&raw, i)
+        pending = ""
+        if operator_of(token).length() == token.length() {
+            pending = token
+        } else {
+            vec_push[str](out, token)
+        }
+    }
+    if pending.length() > 0 {
+        vec_push[str](out, pending)
+    }
+    vec_free[str](&raw)
+}
+
+fn parse_requirement(text: str) -> Requirement {
+    var r: Requirement = Requirement { list: vec_new[Comparator](), ok: true }
+    var parts: Vec[str] = vec_new[str]()
+    tokens(text, &parts)
+    r.ok = tcargs.count(&parts) > 0
+    for i in 0..tcargs.count(&parts) {
+        let token: str = tcargs.arg(&parts, i)
+        let op: str = operator_of(token)
+        var p: Partial = parse_partial(token.part(op.length(), token.length() - op.length()))
+        if p.ok {
+            expand(&r, op, &p)
+        }
+        r.ok = r.ok && p.ok
+    }
+    vec_free[str](&parts)
+    return r
+}
+
+fn order_u64(a: u64, b: u64) -> i32 {
+    if a < b { return -1 }
+    if a > b { return 1 }
+    return 0
+}
+
+fn order_text(a: str, b: str) -> i32 {
+    return a.compare(b)
+}
+
+// Numeric identifiers rank below words and compare as numbers.
+fn order_identifier(a: str, b: str) -> i32 {
+    var x: u64 = 0
+    var y: u64 = 0
+    let a_number: bool = number(a, &x)
+    let b_number: bool = number(b, &y)
+    if a_number && b_number { return order_u64(x, y) }
+    if a_number { return -1 }
+    if b_number { return 1 }
+    return order_text(a, b)
+}
+
+fn order_pre(a: str, b: str) -> i32 {
+    // A release ranks above all of its pre-releases.
+    if a.length() == 0 || b.length() == 0 {
+        return order_u64(b.length() as u64, a.length() as u64)
+    }
+    var x: Vec[str] = vec_new[str]()
+    var y: Vec[str] = vec_new[str]()
+    pystr.split(a, ".", &x)
+    pystr.split(b, ".", &y)
+    var result: i32 = 0
+    var i: usize = 0
+    while result == 0 && i < tcargs.count(&x) && i < tcargs.count(&y) {
+        result = order_identifier(tcargs.arg(&x, i), tcargs.arg(&y, i))
+        i = i + 1
+    }
+    if result == 0 {
+        result = order_u64(tcargs.count(&x) as u64, tcargs.count(&y) as u64)
+    }
+    vec_free[str](&x)
+    vec_free[str](&y)
+    return result
+}
+
+// -1, 0 or 1, the precedence of semver.org.
+fn compare_versions(a: *Version, b: *Version) -> i32 {
+    unsafe {
+        var result: i32 = order_u64((*a).major, (*b).major)
+        if result == 0 { result = order_u64((*a).minor, (*b).minor) }
+        if result == 0 { result = order_u64((*a).patch, (*b).patch) }
+        if result == 0 { result = order_pre((*a).pre, (*b).pre) }
+        return result
+    }
+}
+
+fn holds(op: u32, order: i32) -> bool {
+    if op == OP_EQ { return order == 0 }
+    if op == OP_GE { return order >= 0 }
+    if op == OP_GT { return order > 0 }
+    if op == OP_LE { return order <= 0 }
+    return order < 0
+}
+
+fn same_release(a: *Version, b: *Version) -> bool {
+    unsafe {
+        return (*a).major == (*b).major && (*a).minor == (*b).minor && (*a).patch == (*b).patch
+    }
+}
+
+// A pre-release matches only when the requirement names one of the same release.
+fn satisfies(r: *mut Requirement, v: *Version) -> bool {
+    unsafe {
+        var named: bool = (*v).pre.length() == 0
+        var all: bool = true
+        for i in 0..vec_len[Comparator](&(*r).list) {
+            let c: *mut Comparator = vec_elem_ptr[Comparator](&(*r).list, i)
+            let bound: *Version = &(*c).bound
+            named = named || ((*bound).pre.length() > 0 && same_release(bound, v))
+            all = all && holds((*c).op, compare_versions(v, bound))
+        }
+        return named && all
+    }
+}

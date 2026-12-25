@@ -31,13 +31,13 @@ A program that compiles and passes under an edition keeps compiling and keeps it
 - **PATCH**: bug fixes, faster code, better diagnostics. No change in accepted programs or results of correct programs.
 - **MINOR**: new language features, new std items, new experimental libraries, new targets. Everything stable stays valid. Frozen API entries are only added, never removed or changed.
 - **MAJOR**: not planned. A breaking change is only allowed through a new edition.
-- **Editions**: a project selects its edition with `edition 2026` in `firn.package` or with `--edition=2026`. The flag wins over the manifest. Without either, the newest edition counts. Unknown editions are refused with `unknown edition 'X' (supported: ...)`. An edition changes only what this file lists as edition-dependent; all editions of one compiler can be mixed in one build only through packages (the root package's edition governs the build today).
+- **Editions**: a project selects its edition with `edition 2026` in `firn.package` or with `--edition=2026`. The flag wins over the manifest. Without either, the newest edition counts. Unknown editions are refused with `unknown edition 'X' (supported: ...)`. An edition changes only what this file lists as edition-dependent; Every package keeps its own `edition` line: both compilers read and validate it for each dependency, and `firn publish` refuses a package without one. Only `2026` exists, so no rule differs by edition yet; the first change that needs a second edition has to select the rule by the package a file belongs to, not by the root package.
 - A new edition ships only with: the list of differences, an automatic migration check, and the previous edition kept working for at least 3 years.
 - Compiler bug fixes that make an incorrectly accepted program fail are allowed in a PATCH release if the program violated the written rules; the fix lists the program shape in the release notes.
 
 ## Deprecation process
 
-1. **Announce**: mark the item `#[deprecated]` (planned attribute) or list it in `docs/DEPRECATED.md` with the replacement and the first release of the notice.
+1. **Announce**: mark the item `#[deprecated("use x")]` and list it in `docs/DEPRECATED.md` with the replacement and the first release of the notice.
 2. **Warn**: from the next MINOR, the compiler warns on use. Warnings never change exit codes.
 3. **Wait**: at least 2 MINOR releases and 12 months.
 4. **Remove**: only in a new edition, never inside an edition. Experimental items may be removed after step 2.

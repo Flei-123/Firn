@@ -2878,7 +2878,7 @@ compute it",
     /// The parser checks the form here ONLY. Whether the name exists, where it
     /// belongs and whether it does anything at stage 0 is decided by `sema.rs`
     /// per the register in `attrs.rs` — with line, column and a suggestion.
-    fn attributes(&mut self) -> Vec<Attr> {
+    pub(crate) fn attributes(&mut self) -> Vec<Attr> {
         let mut out = Vec::new();
         while self.at(&TokKind::Hash) {
             let start = self.bump(); // '#'
@@ -2908,6 +2908,11 @@ compute it",
                         }
                         TokKind::Int(v) => {
                             args.push(v.to_string());
+                            self.bump();
+                        }
+                        // Only the notice of `deprecated` is free text.
+                        TokKind::Str(_, crate::strings::LitValue::Octets(text)) if name == crate::deprecation::ATTR => {
+                            args.push(String::from_utf8_lossy(text).into_owned());
                             self.bump();
                         }
                         other => {

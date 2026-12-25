@@ -30,6 +30,7 @@ import holes
 import arraylen
 import diag
 import ast
+import deprecation
 import mono
 import asyncsig
 import pattern
@@ -376,6 +377,8 @@ struct Parser {
     file: u32,
     // ROUND 79: `#[allow_escape]` in front of the next function (attrs.rs).
     esc_pending: u32,
+    // `#[deprecated]` in front of the next function: the column value of deprecation.fi, 0 = none.
+    dep_pending: u32,
     // ROUND ARM-FREESTANDING: `#[arch(...)]` in front of the next function
     // (archsel.rs in firnc0). 0 = nothing said, 1 = this machine, 2 = another
     // machine, so the declaration is parsed and THROWN AWAY. This stage
@@ -465,7 +468,7 @@ fn par_new(lx: u64) -> Parser {
             local: vec_new[u32](), llimit: vec_new[u32](),
             lf: localfn.lf_new(), local_floor: 0, rp_floor: 0, local_name: NONE,
             hoist: vec_new[u32](),
-            file: 0, esc_pending: 0, arch_pending: 0, infer_len_ok: false, len_files: 0,
+            file: 0, esc_pending: 0, dep_pending: 0, arch_pending: 0, infer_len_ok: false, len_files: 0,
             estart: 0, eallow_p: 0, eallow_n: 0, enotes: 0,
             after: vec_new[u32](), tup_seq: 0, param_binds: vec_new[u32](), async_pending: 0, in_async_main: false,
             libs_pending: vec_new[u32](), aliases: vec_new[u32](),
@@ -8225,6 +8228,26 @@ fn fn_template(p: *mut Parser, name: u32) {
         if is_async {
             mono.gen_fn_async(gn(p))
         }
+        mono.gen_fn_dep_set(gn(p), (*p).dep_pending)
+        // The template has taken what it keeps; nothing may reach the next declaration.
+        drop_attr_pending(p)
+    }
+}
+
+// Forgets the attributes read in front of the declaration just parsed.
+fn drop_attr_pending(p: *mut Parser) {
+    unsafe {
+        (*p).arch_pending = 0
+        (*p).esc_pending = 0
+        (*p).dep_pending = 0
+        (*p).nogc_pending = 0
+        (*p).mc_pending = 0
+        (*p).int_pending = 0
+        (*p).ph_pending = 0
+        (*p).export_pending = 0
+        (*p).link_pending = 0
+        (*p).link_pending_set = false
+        vec_clear[u32](&(*p).libs_pending)
     }
 }
 
@@ -8378,18 +8401,11 @@ fn fn_decl(p: *mut Parser) {
                 ast.fn_add(par_tree(p), name, poff, plen, ret, empty_body, 0, 0, 0,
                     1, (*p).link_pending, ls, 0)
                 ast.fn_esc_set(par_tree(p), ast.fn_count(par_tree(p)) - 1, (*p).esc_pending)
+                ast.fn_dep_set(par_tree(p), ast.fn_count(par_tree(p)) - 1, (*p).dep_pending)
                 libs_commit(p)
             }
             vec_clear[u32](&(*p).libs_pending)
-            (*p).arch_pending = 0
-            (*p).link_pending = 0
-            (*p).link_pending_set = false
-            (*p).nogc_pending = 0
-            (*p).mc_pending = 0
-            (*p).int_pending = 0
-            (*p).ph_pending = 0
-            (*p).export_pending = 0
-            (*p).esc_pending = 0
+            drop_attr_pending(p)
             return
         }
         if is_async {
@@ -8414,16 +8430,7 @@ fn fn_decl(p: *mut Parser) {
         // makes a syntax error in the A64 version an error on x86 too, so that
         // one machine cannot rot while the other is green.
         if (*p).arch_pending == 2 {
-            (*p).arch_pending = 0
-            (*p).esc_pending = 0
-            (*p).nogc_pending = 0
-            (*p).mc_pending = 0
-            (*p).int_pending = 0
-            (*p).ph_pending = 0
-            (*p).export_pending = 0
-            (*p).link_pending = 0
-            (*p).link_pending_set = false
-            vec_clear[u32](&(*p).libs_pending)
+            drop_attr_pending(p)
             return
         }
         (*p).arch_pending = 0
@@ -8443,6 +8450,8 @@ fn fn_decl(p: *mut Parser) {
         if is_async {
             ast.fn_async_set(par_tree(p), fi, 1)
         }
+        ast.fn_dep_set(par_tree(p), fi, (*p).dep_pending)
+        (*p).dep_pending = 0
         ast.fn_end_set(par_tree(p), fi, ast.block_end(par_tree(p), body))
         ast.fn_pos_set(par_tree(p), fi, fn_at)
         (*p).esc_pending = 0
@@ -9449,6 +9458,7 @@ fn extensions_search(p: *mut Parser) {
                             var niw: [u8; 9] = "no_inline"
                             var pkw: [u8; 6] = "packed"
                             var wcw: [u8; 12] = "win_callback"
+                            var dpw: [u8; 10] = "deprecated"
                             let anr: u32 = nr_at(p, i + 2)
                             let itn: *mut intern.Interner = lexer.lex_names(lx(p))
                             ok_attr = intern.intern_equal(itn, anr, (&an[0]) as u64, 5) ||
@@ -9462,9 +9472,13 @@ fn extensions_search(p: *mut Parser) {
                             intern.intern_equal(itn, anr, (&inw[0]) as u64, 6) ||
                             intern.intern_equal(itn, anr, (&niw[0]) as u64, 9) ||
                             intern.intern_equal(itn, anr, (&pkw[0]) as u64, 6) ||
-                            intern.intern_equal(itn, anr, (&wcw[0]) as u64, 12)
+                            intern.intern_equal(itn, anr, (&wcw[0]) as u64, 12) ||
+                            intern.intern_equal(itn, anr, (&dpw[0]) as u64, 10)
                         }
                     }
+                }
+                if !ok_attr && has_gc(p) && i + 6 < (*p).n {
+                    ok_attr = is_noted_deprecation(p, i)
                 }
                 // Round 75: `#[link_name(c_symbol)]` -- '#' '[' IDENT '(' IDENT ')' ']',
                 // six tokens instead of four.
@@ -10021,6 +10035,8 @@ fn method_rest(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u64,
             if is_async {
                 mono.gen_fn_async(gn(p))
             }
+            mono.gen_fn_dep_set(gn(p), (*p).dep_pending)
+            (*p).dep_pending = 0
             return
         }
         ast.fn_add(par_tree(p), name, poff, plen, ret, body, 0, 0, 0, 0, 0, 0, 0)
@@ -10028,6 +10044,8 @@ fn method_rest(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u64,
         if is_async {
             async_mark_new(p)
         }
+        ast.fn_dep_set(par_tree(p), ast.fn_count(par_tree(p)) - 1, (*p).dep_pending)
+        (*p).dep_pending = 0
     }
 }
 
@@ -10531,6 +10549,10 @@ fn impl_decl(p: *mut Parser) {
                 }
                 continue
             }
+            while actual(p, A_HASH) && (*p).err == 0 {
+                attr(p)
+                while eat(p, A_SEMI) {}
+            }
             let hidden: bool = eat_priv(p)
             async_prefix(p)
             let is_unsafe_method: bool = unsafe_prefix(p)
@@ -10565,6 +10587,18 @@ fn impl_decl(p: *mut Parser) {
         if is_for && (*p).err == 0 {
             impl_defaults_add(p, first, tname, first_fn)
         }
+    }
+}
+
+// `#` `[` `deprecated` `(` "text" `)` `]` at token `i`.
+fn is_noted_deprecation(p: *mut Parser, i: usize) -> bool {
+    unsafe {
+        if kd(p, i + 1) != A_LBRACKET || kd(p, i + 2) != A_IDENT || kd(p, i + 3) != A_LPAREN || kd(p, i + 4) != A_STR
+        || kd(p, i + 5) != A_RPAREN || kd(p, i + 6) != A_RBRACKET {
+            return false
+        }
+        var dpw: [u8; 10] = "deprecated"
+        return intern.intern_equal(lexer.lex_names(lx(p)), nr_at(p, i + 2), (&dpw[0]) as u64, 10)
     }
 }
 
@@ -10617,7 +10651,10 @@ fn attr(p: *mut Parser) {
         // Windows callbacks: firnc1 builds Linux images only, where the
         // attribute has no effect (as in firnc0).
         var wcw: [u8; 12] = "win_callback"
+        // `#[deprecated]` / `#[deprecated("use x")]` (attrs.rs, deprecation.fi).
+        var dpw: [u8; 10] = "deprecated"
         let it: *mut intern.Interner = lexer.lex_names(lx(p))
+        let is_dep: bool = intern.intern_equal(it, tok_nr(p, 0), (&dpw[0]) as u64, 10)
         let is_lib: bool = intern.intern_equal(it, tok_nr(p, 0), (&llw[0]) as u64, 8)
         let is_wcb: bool = intern.intern_equal(it, tok_nr(p, 0), (&wcw[0]) as u64, 12)
         let is_pk: bool = intern.intern_equal(it, tok_nr(p, 0), (&pkw[0]) as u64, 6)
@@ -10635,12 +10672,24 @@ fn attr(p: *mut Parser) {
         let is_test: bool = intern.intern_equal(it, tok_nr(p, 0), (&tw[0]) as u64, 4)
         let is_arch: bool = intern.intern_equal(it, tok_nr(p, 0), (&arw[0]) as u64, 4)
         if !is_nogc && !is_mc && !is_int && !is_fp && !is_link && !is_export && !is_esc && !is_ph
-        && !is_test && !is_arch && !is_inl && !is_pk && !is_al && !is_lib && !is_wcb {
+        && !is_test && !is_arch && !is_inl && !is_pk && !is_al && !is_lib && !is_wcb && !is_dep {
             complain(p)
             return
         }
         next_bump(p)
-        if is_arch {
+        if is_dep {
+            (*p).dep_pending = deprecation.BARE
+            if eat(p, A_LPAREN) {
+                if !actual(p, A_STR) {
+                    complain(p)
+                    return
+                }
+                (*p).dep_pending = deprecation.noted(lit_intern(p))
+                if !expect(p, A_RPAREN) {
+                    return
+                }
+            }
+        } else if is_arch {
             if !expect(p, A_LPAREN) {
                 return
             }
@@ -10718,6 +10767,8 @@ fn attr(p: *mut Parser) {
             (*p).lay_pending = (*p).lay_pending | 2
         } else if is_al {
             // recorded above
+        } else if is_dep {
+            // Recorded above.
         } else if is_int {
             (*p).int_pending = 1
         } else if is_ph {
@@ -10872,6 +10923,10 @@ fn par_run(p: *mut Parser) {
             }
             // ROUND 75: `#[link_name(...)]` and `#[export_c]` belong in front
             // of a function (or another attribute) exactly like `#[no_gc]`.
+            if (*p).dep_pending != 0 && a != A_KWFN && a != A_KWEXTERN && a != A_HASH {
+                complain(p)
+                return
+            }
             if (*p).link_pending_set && a != A_KWFN && a != A_KWEXTERN && a != A_HASH {
                 complain(p)
                 (*p).link_pending = 0

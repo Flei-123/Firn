@@ -3,7 +3,8 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
-STAGES=$(seq -s " " 1 "$(bash tools/teststages/select.sh --count)")
+ALL_STAGES=$(seq -s " " 1 "$(bash tools/teststages/select.sh --count)")
+STAGES=$ALL_STAGES
 OUT=
 KNOWN=$ROOT/tools/release/known_red.txt
 FIXPOINT=1
@@ -75,6 +76,10 @@ if [ $FIXPOINT = 1 ]; then
         RESULT=red
         NEW_RED+=("fixpoint")
     fi
+fi
+# publish.sh opens the stable channel on result=green, so a shortened run must not write it.
+if [ "$RESULT" = green ] && { [ "$STAGES" != "$ALL_STAGES" ] || [ "$FIXPOINT" != 1 ]; }; then
+    RESULT=partial
 fi
 {
     echo "commit=$COMMIT"

@@ -87,6 +87,7 @@ mod ct;
 mod diag;
 mod hints;
 mod holes;
+mod deprecation;
 mod dwarf;
 mod dwarf_info;
 mod lsp;
