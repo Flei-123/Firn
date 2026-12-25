@@ -28,12 +28,12 @@ def free_display():
 
 
 class Server:
-    def __init__(self, width, height):
+    def __init__(self, width, height, *options):
         self.n = free_display()
         self.env = dict(os.environ, DISPLAY=":%d" % self.n)
         self.env.pop("XAUTHORITY", None)
         self.proc = subprocess.Popen(
-            ["Xvfb", ":%d" % self.n, "-screen", "0", "%dx%dx24" % (width, height), "-nolisten", "tcp", "-noreset"],
+            ["Xvfb", ":%d" % self.n, "-screen", "0", "%dx%dx24" % (width, height), "-nolisten", "tcp", "-noreset", *options],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             if os.path.exists("/tmp/.X11-unix/X%d" % self.n):
