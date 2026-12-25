@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/shadowmap.fi -- THE ALPHA MAP of a soft shadow: what
+// lib/fui/softshadow.fi computes once and then only blends.
+//
+// The shadow is the card's shape moved down by `lift`, its edge softened
+// over `blur` pixels (a smoothstep of the signed distance -- the look of a
+// gaussian, not its price). Only what the card will not cover is in it: the
+// card itself is drawn over it right after.
+//
+// Away from the corners the strength repeats: between the round ends every
+// row has the same two side profiles, and over the top and bottom edge every
+// column of the middle has the same value. So a row is stored as the alphas
+// of its left and right columns plus ONE value for the run between them, and
+// the straight rows share one pair of profiles.
+//
+// Everything here is in LOCAL pixels: the card's (x, y) is only the fraction
+// of its position, the whole pixels are the anchor given to map_paint. So a
+// map depends on nothing but the card, wherever it stands (at exact half
+// pixels f64 rounding of absolute positions would otherwise decide the edge
+// of "under the card").
+//
+// Layout: width, rows (two words), one record of four u32 per row (left
+// count, right count, middle alpha, offset of the bytes), then the alphas.
+// Test: tools/fui/softshadow_main.fi (against the per-pixel formula).
+import paint.srcover
+import fui.effect
+
+export { Card, Map, map_new, map_bytes, map_build, map_paint }
+
+const HEAD: usize = 16
+const RECORD: usize = 16
+
+// What the caller asks for; `alpha` is the darkest point, 0..255.
+struct Card {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r: f64,
+    lift: f64,
+    blur: f64,
+    alpha: f64,
+}
+
+struct Map {
+    card: Card,
+    cx: f64,
+    cy: f64, // centre of the shadow's shape
+    card_cy: f64, // centre of the card
+    hx: f64,
+    hy: f64,
+    // the whole shadow: it reaches `blur` beyond the shifted shape on every
+    // side; a band that starts lower leaves a hard edge beside the card
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    // the columns of a row that lie deep inside the card: skipped
+    inx0: i64,
+    inx1: i64,
+    // a row is straight when its vertical distances are at most this
+    limit: f64,
+    profiled: bool,
+}
+
+struct Row {
+    left: i64,
+    right: i64,
+    // the run between them, and its first column (which may be negative)
+    has_middle: bool,
+    middle: i64,
+    straight: bool,
+}
+
+fn map_new(card: Card) -> Map {
+    let sy: f64 = card.y + card.lift
+    var m: Map = Map {
+        card: card, cx: card.x + card.w / 2.0, cy: sy + card.h / 2.0,
+        card_cy: card.y + card.h / 2.0,
+        hx: card.w / 2.0 - card.r, hy: card.h / 2.0 - card.r,
+        x0: effect.flo(card.x - card.blur), y0: effect.flo(sy - card.blur),
+        x1: effect.cei(card.x + card.w + card.blur), y1: effect.cei(sy + card.h + card.blur),
+        inx0: effect.cei(card.x + card.r + 1.0), inx1: effect.flo(card.x + card.w - card.r - 1.0),
+        limit: 0.0, profiled: false,
+    }
+    m.limit = column_q(&m, m.inx0 - 1)
+    let right: f64 = column_q(&m, m.inx1)
+    if right < m.limit { m.limit = right }
+    // the columns of one side must lie on one side of the centre
+    m.profiled = m.inx0 < m.inx1 && (m.inx0 as f64) - 0.5 <= m.cx && (m.inx1 as f64) + 0.5 >= m.cx
+    return m
+}
+
+// rbox_d with an octagon for the circle (max + 0.414 min, within 8 %):
+// good enough for a shadow that is soft anyway, and no root per pixel
+fn rbox_q(px: f64, py: f64, cx: f64, cy: f64, hx: f64, hy: f64, r: f64) -> f64 {
+    var qx: f64 = px - cx
+    if qx < 0.0 { qx = 0.0 - qx }
+    qx = qx - hx
+    var qy: f64 = py - cy
+    if qy < 0.0 { qy = 0.0 - qy }
+    qy = qy - hy
+    var ox: f64 = qx
+    if ox < 0.0 { ox = 0.0 }
+    var oy: f64 = qy
+    if oy < 0.0 { oy = 0.0 }
+    var inside: f64 = qx
+    if qy > inside { inside = qy }
+    if inside > 0.0 { inside = 0.0 }
+    var big: f64 = ox
+    var small: f64 = oy
+    if small > big {
+        big = oy
+        small = ox
+    }
+    return big + 0.414 * small + inside - r
+}
+
+// The shadow's alpha (0..255) on the pixel whose centre is (fx, fy).
+fn alpha_at(m: *mut Map, fx: f64, fy: f64) -> i64 {
+    unsafe {
+        let r: f64 = (*m).card.r
+        // under the card: nothing to do
+        if rbox_q(fx, fy, (*m).cx, (*m).card_cy, (*m).hx, (*m).hy, r) < 0.0 - 1.0 {
+            return 0
+        }
+        let d: f64 = rbox_q(fx, fy, (*m).cx, (*m).cy, (*m).hx, (*m).hy, r)
+        var t: f64 = (d + (*m).card.blur * 0.5) / ((*m).card.blur * 1.5)
+        if t >= 1.0 {
+            return 0
+        }
+        if t < 0.0 { t = 0.0 }
+        let cov: f64 = 1.0 - t * t * (3.0 - 2.0 * t)
+        return ((*m).card.alpha * cov + 0.5) as i64
+    }
+}
+
+// The horizontal distance of column `xx` outside the straight edges.
+fn column_q(m: *mut Map, xx: i64) -> f64 {
+    unsafe {
+        var q: f64 = (xx as f64) + 0.5 - (*m).cx
+        if q < 0.0 { q = 0.0 - q }
+        return q - (*m).hx
+    }
+}
+
+// How far a row's vertical distances to the shadow and the card reach past
+// the straight edges, negative values included.
+fn vertical_reach(m: *mut Map, pyc: f64) -> f64 {
+    unsafe {
+        var qy: f64 = pyc - (*m).cy
+        if qy < 0.0 { qy = 0.0 - qy }
+        var card: f64 = pyc - (*m).card_cy
+        if card < 0.0 { card = 0.0 - card }
+        var reach: f64 = qy - (*m).hy
+        if card - (*m).hy > reach { reach = card - (*m).hy }
+        return reach
+    }
+}
+
+// The columns [out[0], out[1]) of a row that all have the same alpha: the
+// ones so deep between the side edges that only the vertical distance counts
+// (qx <= 0 and qx <= qy for the card and the shadow). Empty: out[0] >= out[1].
+fn middle_of(m: *mut Map, pyc: f64, out: *mut i64) {
+    unsafe {
+        var lim: f64 = 0.0
+        var qy: f64 = pyc - (*m).cy
+        if qy < 0.0 { qy = 0.0 - qy }
+        if qy - (*m).hy < lim { lim = qy - (*m).hy }
+        var card: f64 = pyc - (*m).card_cy
+        if card < 0.0 { card = 0.0 - card }
+        if card - (*m).hy < lim { lim = card - (*m).hy }
+        let half: f64 = (*m).hx + lim
+        var a: i64 = 0
+        var e: i64 = 0
+        if half >= 0.0 {
+            a = effect.cei((*m).cx - half - 0.5)
+            e = effect.flo((*m).cx + half - 0.5) + 1
+        }
+        // rounding may put an end column just outside: give it back
+        while a < e && column_q(m, a) > lim { a = a + 1 }
+        while e > a && column_q(m, e - 1) > lim { e = e - 1 }
+        if a < (*m).x0 { a = (*m).x0 }
+        if e > (*m).x1 { e = (*m).x1 }
+        *out = a
+        *((out as u64 + 8) as *mut i64) = e
+    }
+}
+
+// How row `yy` is stored.
+fn row_of(m: *mut Map, yy: i64) -> Row {
+    unsafe {
+        let pyc: f64 = (yy as f64) + 0.5
+        // a row inside the card (away from its ends) skips its middle
+        let deep: bool = pyc > (*m).card.y + 1.0 && pyc < (*m).card.y + (*m).card.h - 1.0
+        if deep && (*m).inx1 > (*m).inx0 {
+            var left: i64 = (*m).inx0
+            if left > (*m).x1 { left = (*m).x1 }
+            var right: i64 = (*m).inx1
+            if right < (*m).x0 { right = (*m).x0 }
+            return Row { left: left - (*m).x0, right: (*m).x1 - right, has_middle: false, middle: 0,
+                straight: (*m).profiled && vertical_reach(m, pyc) <= (*m).limit }
+        }
+        var mid: [i64; 2] = [0; 2]
+        middle_of(m, pyc, &mid[0])
+        if mid[1] <= mid[0] {
+            return Row { left: (*m).x1 - (*m).x0, right: 0, has_middle: false, middle: 0, straight: false }
+        }
+        return Row { left: mid[0] - (*m).x0, right: (*m).x1 - mid[1], has_middle: true, middle: mid[0],
+            straight: false }
+    }
+}
+
+// Octets of the map of `m`.
+fn map_bytes(m: *mut Map) -> usize {
+    unsafe {
+        var n: usize = HEAD + ((*m).y1 - (*m).y0) as usize * RECORD
+        var shared: bool = false
+        var yy: i64 = (*m).y0
+        while yy < (*m).y1 {
+            let row: Row = row_of(m, yy)
+            if !row.straight || !shared {
+                n = n + (row.left + row.right) as usize
+            }
+            if row.straight { shared = true }
+            yy = yy + 1
+        }
+        return n
+    }
+}
+
+// The alphas of `n` columns of row `yy` from column `from` on, to `out`.
+fn alphas(m: *mut Map, yy: i64, from: i64, n: i64, out: u64) {
+    unsafe {
+        let pyc: f64 = (yy as f64) + 0.5
+        var i: i64 = 0
+        while i < n {
+            *((out + i as u64) as *mut u8) = alpha_at(m, ((from + i) as f64) + 0.5, pyc) as u8
+            i = i + 1
+        }
+    }
+}
+
+// Fill `p` (map_bytes(m) octets) with the map.
+fn map_build(m: *mut Map, p: u64) {
+    unsafe {
+        let rows: i64 = (*m).y1 - (*m).y0
+        *(p as *mut u64) = ((*m).x1 - (*m).x0) as u64
+        *((p + 8) as *mut u64) = rows as u64
+        var at: usize = HEAD + rows as usize * RECORD
+        var shared: usize = 0
+        var i: i64 = 0
+        while i < rows {
+            let yy: i64 = (*m).y0 + i
+            let row: Row = row_of(m, yy)
+            var bytes: usize = shared
+            if !row.straight || shared == 0 {
+                bytes = at
+                alphas(m, yy, (*m).x0, row.left, p + bytes as u64)
+                alphas(m, yy, (*m).x1 - row.right, row.right, p + (bytes as u64) + row.left as u64)
+                at = at + (row.left + row.right) as usize
+                if row.straight { shared = bytes }
+            }
+            var middle: i64 = 0
+            if row.has_middle {
+                middle = alpha_at(m, (row.middle as f64) + 0.5, (yy as f64) + 0.5)
+            }
+            let rec: u64 = p + (HEAD + i as usize * RECORD) as u64
+            *(rec as *mut u32) = row.left as u32
+            *((rec + 4) as *mut u32) = row.right as u32
+            *((rec + 8) as *mut u32) = middle as u32
+            *((rec + 12) as *mut u32) = bytes as u32
+            i = i + 1
+        }
+    }
+}
+
+// Columns [x0, x1) of the pixel row at `line`, alphas from `bytes` on, cut
+// to the columns [band[0], band[2]).
+fn blend_alphas(line: u64, col: u32, x0: i64, x1: i64, bytes: u64, band: *mut i64) {
+    unsafe {
+        var xx: i64 = x0
+        if xx < *band { xx = *band }
+        var end: i64 = x1
+        let limit: i64 = *((band as u64 + 16) as *mut i64)
+        if end > limit { end = limit }
+        while xx < end {
+            let a: i64 = (*((bytes + (xx - x0) as u64) as *mut u8)) as i64
+            srcover.over_alpha(line +% (xx * 4) as% u64, col, a)
+            xx = xx + 1
+        }
+    }
+}
+
+// The run [x0, x1) of one alpha, cut like blend_alphas.
+fn blend_run(line: u64, col: u32, x0: i64, x1: i64, a: i64, band: *mut i64) {
+    unsafe {
+        var lo: i64 = x0
+        if lo < *band { lo = *band }
+        var hi: i64 = x1
+        let limit: i64 = *((band as u64 + 16) as *mut i64)
+        if hi > limit { hi = limit }
+        if hi > lo && a > 0 {
+            effect.over_alpha_run(line +% (lo * 4) as% u64, col, a, (hi - lo) as usize)
+        }
+    }
+}
+
+// Blend the map `p` of `m` in `col`. `px` is the pixel at the anchor (local
+// 0, 0), `stride` the octets per row, `band` [x0, y0, x1, y1] local too.
+fn map_paint(m: *mut Map, p: u64, px: u64, stride: i64, col: u32, band: *mut i64) {
+    unsafe {
+        let x0: i64 = (*m).x0
+        let y0: i64 = (*m).y0
+        let width: i64 = (*(p as *mut u64)) as i64
+        let last: i64 = y0 + (*((p + 8) as *mut u64)) as i64
+        var yy: i64 = *((band as u64 + 8) as *mut i64)
+        var end: i64 = *((band as u64 + 24) as *mut i64)
+        if end > last { end = last }
+        while yy < end {
+            let rec: u64 = p + (HEAD + (yy - y0) as usize * RECORD) as u64
+            let left: i64 = (*(rec as *mut u32)) as i64
+            let right: i64 = (*((rec + 4) as *mut u32)) as i64
+            let bytes: u64 = p + (*((rec + 12) as *mut u32)) as u64
+            let line: u64 = px +% (yy * stride) as% u64
+            blend_alphas(line, col, x0, x0 + left, bytes, band)
+            blend_run(line, col, x0 + left, x0 + width - right, (*((rec + 8) as *mut u32)) as i64, band)
+            blend_alphas(line, col, x0 + width - right, x0 + width, bytes + left as u64, band)
+            yy = yy + 1
+        }
+    }
+}

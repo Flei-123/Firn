@@ -1,253 +1,87 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/fui/softshadow.fi -- A SOFT SHADOW of a round card (x, y, w, h, r) that
-// floats `lift` pixels over the page: the card's shape moved down by `lift`,
-// its edge softened over `blur` pixels (a smoothstep of the signed distance --
-// the look of a gaussian, not its price), in `col` (straight ARGB, its alpha
-// the darkest point). Only what the card will not cover is painted: the card
-// itself is drawn over it right after.
+// floats `lift` pixels over the page, in `col` (straight ARGB, its alpha the
+// darkest point).
 //
-// Away from the corners the strength repeats: between the round ends every row
-// has the same two side profiles, and over the top and bottom edge every
-// column of the middle has the same value. Both are computed once per call
-// (bit-equal to the per-pixel formula), so nothing needs to be kept between
-// frames. Caller: fui.render. Test: tools/fui/softshadow_main.fi (against the
-// per-pixel formula).
+// Its alpha map (lib/fui/shadowmap.fi) is kept in the picture cache
+// (lib/fui/fcache.fi): it depends on the size, the shape of the shadow, the
+// fraction of the position and the alpha, so a card that stood there last
+// frame -- or only scrolled by whole pixels -- is only blended. With the
+// cache off or the map too large for it, the same map is built for this one
+// call. Caller: fui.render. Test: tools/fui/softshadow_main.fi.
+import std.rt
 import paint.canvas
 import fui.painter
 import fui.effect
+import fui.fcache
+import fui.shadowmap
 import fui.gpu
 
 export { rrect_shadow }
 
-// widest side profile kept for one call; a wider one is computed per pixel
-const STRIP_MAX: usize = 1024
-
-struct Shadow {
-    px: u64, // the canvas pixels
-    stride: i64,
-    col: u32,
-    ca: f64, // alpha of `col`, 0..255
-    cx: f64,
-    cy: f64, // centre of the shadow's shape
-    card_cy: f64, // centre of the card
-    hx: f64,
-    hy: f64,
-    r: f64,
-    blur: f64,
+// `card` is local (see shadowmap): x and y are the fractions of its position.
+fn shadow_key(card: shadowmap.Card) -> fcache.CKey {
+    var k: fcache.CKey = fcache.ckey_new(fcache.KIND_SHADOW)
+    k.a = __bits(card.w)
+    k.b = __bits(card.h)
+    k.c = __bits(card.r)
+    k.d = __bits(card.lift)
+    k.e = __bits(card.blur)
+    k.f = __bits(card.x)
+    k.g = __bits(card.y)
+    return k
 }
 
-// rbox_d with an octagon for the circle (max + 0.414 min, within 8 %):
-// good enough for a shadow that is soft anyway, and no root per pixel
-fn rbox_q(px: f64, py: f64, cx: f64, cy: f64, hx: f64, hy: f64, r: f64) -> f64 {
-    var qx: f64 = px - cx
-    if qx < 0.0 { qx = 0.0 - qx }
-    qx = qx - hx
-    var qy: f64 = py - cy
-    if qy < 0.0 { qy = 0.0 - qy }
-    qy = qy - hy
-    var ox: f64 = qx
-    if ox < 0.0 { ox = 0.0 }
-    var oy: f64 = qy
-    if oy < 0.0 { oy = 0.0 }
-    var inside: f64 = qx
-    if qy > inside { inside = qy }
-    if inside > 0.0 { inside = 0.0 }
-    var big: f64 = ox
-    var small: f64 = oy
-    if small > big {
-        big = oy
-        small = ox
-    }
-    return big + 0.414 * small + inside - r
-}
-
-// The shadow's alpha (0..255) on the pixel whose centre is (fx, fy).
-fn alpha_at(s: *mut Shadow, fx: f64, fy: f64) -> i64 {
+// Blend the map of `m` onto the anchor pixel `px`, inside the local `band`,
+// from the cache when it is there. The colour itself is not part of the map,
+// only `col`'s alpha.
+fn paint_map(m: *mut shadowmap.Map, px: u64, stride: i64, col: u32, band: *mut i64) {
     unsafe {
-        // under the card: nothing to do
-        if rbox_q(fx, fy, (*s).cx, (*s).card_cy, (*s).hx, (*s).hy, (*s).r) < 0.0 - 1.0 {
-            return 0
-        }
-        let d: f64 = rbox_q(fx, fy, (*s).cx, (*s).cy, (*s).hx, (*s).hy, (*s).r)
-        var t: f64 = (d + (*s).blur * 0.5) / ((*s).blur * 1.5)
-        if t >= 1.0 {
-            return 0
-        }
-        if t < 0.0 { t = 0.0 }
-        let cov: f64 = 1.0 - t * t * (3.0 - 2.0 * t)
-        return ((*s).ca * cov + 0.5) as i64
-    }
-}
-
-// Pixel by pixel: the corners.
-fn paint_cells(s: *mut Shadow, yy: i64, x0: i64, x1: i64) {
-    unsafe {
-        let pyc: f64 = (yy as f64) + 0.5
-        let row: u64 = (*s).px + (yy * (*s).stride) as u64
-        var xx: i64 = x0
-        while xx < x1 {
-            effect.over_alpha(row + (xx * 4) as u64, (*s).col, alpha_at(s, (xx as f64) + 0.5, pyc))
-            xx = xx + 1
-        }
-    }
-}
-
-// How far the columns [out[0], out[1]) of row `yy` are all the same: the ones
-// so deep between the side edges that only the vertical distance counts
-// (qx <= 0 and qx <= qy for the card and the shadow). Empty: out[0] == out[1].
-fn middle_of(s: *mut Shadow, pyc: f64, out: *mut i64) {
-    unsafe {
-        var lim: f64 = 0.0
-        var qy: f64 = pyc - (*s).cy
-        if qy < 0.0 { qy = 0.0 - qy }
-        if qy - (*s).hy < lim { lim = qy - (*s).hy }
-        var card: f64 = pyc - (*s).card_cy
-        if card < 0.0 { card = 0.0 - card }
-        if card - (*s).hy < lim { lim = card - (*s).hy }
-        let half: f64 = (*s).hx + lim
-        var a: i64 = 0
-        var e: i64 = 0
-        if half >= 0.0 {
-            a = effect.cei((*s).cx - half - 0.5)
-            e = effect.flo((*s).cx + half - 0.5) + 1
-        }
-        // rounding may put an end column just outside: give it back
-        while a < e && column_q(s, a) > lim { a = a + 1 }
-        while e > a && column_q(s, e - 1) > lim { e = e - 1 }
-        *out = a
-        *((out as u64 + 8) as *mut i64) = e
-    }
-}
-
-// The horizontal distance of column `xx` outside the straight edges.
-fn column_q(s: *mut Shadow, xx: i64) -> f64 {
-    unsafe {
-        var q: f64 = (xx as f64) + 0.5 - (*s).cx
-        if q < 0.0 { q = 0.0 - q }
-        return q - (*s).hx
-    }
-}
-
-// One row that has no profile: corners pixel by pixel, the middle once.
-fn paint_row(s: *mut Shadow, yy: i64, x0: i64, x1: i64) {
-    unsafe {
-        if x1 <= x0 {
+        var alpha: u8 = (col >> 24) as u8
+        var k: fcache.CKey = shadow_key((*m).card)
+        let kept: u64 = fcache.fc_lookup(&k, (&alpha) as u64, 1)
+        if kept != 0 {
+            shadowmap.map_paint(m, fcache.fc_payload(kept), px, stride, col, band)
             return
         }
-        let pyc: f64 = (yy as f64) + 0.5
-        var mid: [i64; 2] = [0; 2]
-        middle_of(s, pyc, &mid[0])
-        var a: i64 = mid[0]
-        var e: i64 = mid[1]
-        if a < x0 { a = x0 }
-        if e > x1 { e = x1 }
-        if e <= a {
-            paint_cells(s, yy, x0, x1)
+        let n: usize = shadowmap.map_bytes(m)
+        let e: u64 = fcache.fc_reserve(&k, (&alpha) as u64, 1, n)
+        if e != 0 {
+            shadowmap.map_build(m, fcache.fc_payload(e))
+            shadowmap.map_paint(m, fcache.fc_payload(e), px, stride, col, band)
             return
         }
-        paint_cells(s, yy, x0, a)
-        let p: u64 = (*s).px + (yy * (*s).stride + a * 4) as u64
-        effect.over_alpha_run(p, (*s).col, alpha_at(s, (a as f64) + 0.5, pyc), (e - a) as usize)
-        paint_cells(s, yy, e, x1)
-    }
-}
-
-// The alphas of the columns [x0, x1) of a straight row into `prof`.
-fn side_alphas(s: *mut Shadow, yy: i64, x0: i64, x1: i64, prof: *mut u8) {
-    unsafe {
-        let pyc: f64 = (yy as f64) + 0.5
-        var xx: i64 = x0
-        while xx < x1 {
-            *((prof as u64 + (xx - x0) as u64) as *mut u8) = alpha_at(s, (xx as f64) + 0.5, pyc) as u8
-            xx = xx + 1
+        // out of memory: the card stands without its shadow
+        let p: u64 = rt.heap_alloc(n)
+        if p == 0 {
+            return
         }
+        shadowmap.map_build(m, p)
+        shadowmap.map_paint(m, p, px, stride, col, band)
+        rt.heap_free(p, n)
     }
 }
 
-fn paint_profile(s: *mut Shadow, yy: i64, x0: i64, x1: i64, prof: *mut u8) {
+// The whole pixels of the map that lie on the canvas and inside the clip, in
+// local pixels of the anchor (ax, ay).
+fn local_band(cv: *mut canvas.Canvas, m: *mut shadowmap.Map, ax: i64, ay: i64,
+    out: *mut i64) -> bool {
     unsafe {
-        let row: u64 = (*s).px + (yy * (*s).stride) as u64
-        var xx: i64 = x0
-        while xx < x1 {
-            let a: i64 = (*((prof as u64 + (xx - x0) as u64) as *mut u8)) as i64
-            effect.over_alpha(row + (xx * 4) as u64, (*s).col, a)
-            xx = xx + 1
+        if !effect.band_of(cv, (ax + (*m).x0) as f64, (ay + (*m).y0) as f64,
+            ((*m).x1 - (*m).x0) as f64, ((*m).y1 - (*m).y0) as f64, out) {
+            return false
         }
-    }
-}
-
-// The rows of the card's straight sides: two profiles for all of them. `band`
-// is [x0, x1) and the card's covered columns [inx0, inx1).
-struct Sides {
-    left0: i64,
-    left1: i64,
-    right0: i64,
-    right1: i64,
-    // a row is straight when its vertical distances are at most this
-    limit: f64,
-    usable: bool,
-}
-
-fn sides_of(s: *mut Shadow, x0: i64, x1: i64, inx0: i64, inx1: i64) -> Sides {
-    unsafe {
-        var k: Sides = Sides { left0: x0, left1: inx0, right0: inx1, right1: x1, limit: 0.0, usable: false }
-        if k.left1 > x1 { k.left1 = x1 }
-        if k.right0 < x0 { k.right0 = x0 }
-        k.limit = column_q(s, inx0 - 1)
-        let right: f64 = column_q(s, inx1)
-        if right < k.limit { k.limit = right }
-        // the columns of one side must lie on one side of the centre, and fit
-        k.usable = inx0 < inx1 && (inx0 as f64) - 0.5 <= (*s).cx && (inx1 as f64) + 0.5 >= (*s).cx &&
-        k.left1 - k.left0 <= STRIP_MAX as i64 && k.right1 - k.right0 <= STRIP_MAX as i64
-        return k
-    }
-}
-
-fn straight(s: *mut Shadow, k: *mut Sides, pyc: f64) -> bool {
-    unsafe {
-        var qy: f64 = pyc - (*s).cy
-        if qy < 0.0 { qy = 0.0 - qy }
-        var card: f64 = pyc - (*s).card_cy
-        if card < 0.0 { card = 0.0 - card }
-        return (*k).usable && qy - (*s).hy <= (*k).limit && card - (*s).hy <= (*k).limit
-    }
-}
-
-// The rows [y0, y1) of the columns [x0, x1) for the card (x, y, w, h).
-fn paint_rows(s: *mut Shadow, x: f64, y: f64, w: f64, h: f64, band: *mut i64) {
-    unsafe {
-        let x0: i64 = *band
-        let y0: i64 = *((band as u64 + 8) as *mut i64)
-        let x1: i64 = *((band as u64 + 16) as *mut i64)
-        let y1: i64 = *((band as u64 + 24) as *mut i64)
-        // the columns of a row that lie deep inside the card: skipped
-        let inx0: i64 = effect.cei(x + (*s).r + 1.0)
-        let inx1: i64 = effect.flo(x + w - (*s).r - 1.0)
-        var sides: Sides = sides_of(s, x0, x1, inx0, inx1)
-        var left: [u8; 1024] = [0; 1024]
-        var right: [u8; 1024] = [0; 1024]
-        var have: bool = false
-        var yy: i64 = y0
-        while yy < y1 {
-            let pyc: f64 = (yy as f64) + 0.5
-            // a row inside the card (away from its ends) skips its middle
-            let deep: bool = pyc > y + 1.0 && pyc < y + h - 1.0
-            if !deep || inx1 <= inx0 {
-                paint_row(s, yy, x0, x1)
-            } else if straight(s, &sides, pyc) {
-                if !have {
-                    side_alphas(s, yy, sides.left0, sides.left1, &left[0])
-                    side_alphas(s, yy, sides.right0, sides.right1, &right[0])
-                    have = true
-                }
-                paint_profile(s, yy, sides.left0, sides.left1, &left[0])
-                paint_profile(s, yy, sides.right0, sides.right1, &right[0])
+        var i: u64 = 0
+        while i < 4 {
+            let p: *mut i64 = (out as u64 + i * 8) as *mut i64
+            if i % 2 == 0 {
+                *p = *p - ax
             } else {
-                paint_row(s, yy, x0, sides.left1)
-                paint_row(s, yy, sides.right0, x1)
+                *p = *p - ay
             }
-            yy = yy + 1
+            i = i + 1
         }
+        return true
     }
 }
 
@@ -264,26 +98,19 @@ fn rrect_shadow(z: *mut painter.Painter, x: f64, y: f64, w: f64, h: f64,
             return
         }
         var r: f64 = r0
-        var m: f64 = w
-        if h < m { m = h }
-        if r > m / 2.0 { r = m / 2.0 }
-        let sy: f64 = y + lift
-        // THE WHOLE SHADOW: it reaches `blur` beyond the shifted shape on
-        // every side; a band that starts lower leaves a hard edge beside the
-        // card as soon as the blur is wide.
+        var side: f64 = w
+        if h < side { side = h }
+        if r > side / 2.0 { r = side / 2.0 }
+        let ax: i64 = effect.flo(x)
+        let ay: i64 = effect.flo(y)
+        var m: shadowmap.Map = shadowmap.map_new(shadowmap.Card { x: x - ax as f64, y: y - ay as f64,
+                w: w, h: h, r: r, lift: lift, blur: blur, alpha: ((col >> 24) & 255 as u32) as f64 })
         var band: [i64; 4] = [0; 4]
-        let fy0: i64 = effect.flo(sy - blur)
-        let fx0: i64 = effect.flo(x - blur)
-        if !effect.band_of(cv, fx0 as f64, fy0 as f64, (effect.cei(x + w + blur) - fx0) as f64,
-            (effect.cei(sy + h + blur) - fy0) as f64, &band[0]) {
+        if !local_band(cv, &m, ax, ay, &band[0]) {
             return
         }
-        var s: Shadow = Shadow {
-            px: canvas.canvas_pixels(cv) as u64, stride: (canvas.canvas_width(cv) as i64) * 4,
-            col: col, ca: ((col >> 24) & 255 as u32) as f64,
-            cx: x + w / 2.0, cy: sy + h / 2.0, card_cy: y + h / 2.0,
-            hx: w / 2.0 - r, hy: h / 2.0 - r, r: r, blur: blur,
-        }
-        paint_rows(&s, x, y, w, h, &band[0])
+        let stride: i64 = (canvas.canvas_width(cv) as i64) * 4
+        let anchor: u64 = canvas.canvas_pixels(cv) as u64 +% (ay * stride + ax * 4) as% u64
+        paint_map(&m, anchor, stride, col, &band[0])
     }
 }

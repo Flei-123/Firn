@@ -1,65 +1,30 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/fui/fcache.fi -- THE COVERAGE CACHE: what was rastered once is not
-// rastered again (fUi tempo, stage 1, 24.09.2026).
+// lib/fui/fcache.fi -- THE PICTURE CACHE: what was computed once is not
+// computed again (fUi tempo, stage 1, 24.09.2026).
 //
-// ================================================================ WHY
+// Blocks of octets under a key that says everything they depend on, within
+// a budget in octets (`fc_set_budget`, 24 MiB unless the program says
+// otherwise, 0 switches the cache off). When a new block does not fit, the
+// blocks used longest ago go first. One block is one allocation: header,
+// the octets of the text (compared in full on every hit -- a hash alone
+// could collide) and the payload.
 //
-// MEASURED (FirnChat in Chromium, 1996 x 1211, the look with glass, a new
-// line rising into the conversation): of 150 ms per picture about a third
-// went into rastering TEXT -- reading the outlines of the glyphs out of
-// the font (`ttf.outline_at`), walking every edge through the rasteriser
-// (`raster.accumulate`, `span`, `cell_add`) and summing the rows up
-// (`raster_finish`) -- for lines that stood in the same picture a frame
-// before, letter for letter, only a few rows higher. The same goes for
-// the icons of the head (a Lucide path parsed, stroked and filled per
-// picture).
-//
-// So the FINISHED COVERAGE of a text run or an icon is kept, under a key
-// that says everything it depends on: the kind of thing, the font, the
-// size and the style of the run, the octets of the text, and the fraction
-// of the position (the part the rasteriser sees -- the whole pixels only
-// move it). The next time the same thing is painted at a whole-pixel
-// offset, the kept coverage is written back by `runfill.canvas_fill_runs`
-// (lib/paint/runfill.fi) -- the same blend, the same clip, the same octets
-// as `canvas.canvas_fill_raster` for a fresh raster. Round boxes and rings
-// are kept the same way (lib/fui/shapecache.fi).
-//
-// ================================================== WHAT KEEPS IT EXACT
-//
-// The coverage of a shape does not depend on where its window lies as
-// long as the window is not CUT: the rasteriser folds whatever lies left
-// of a window onto its border column (lib/fui/painter.fi, `clip_rows`),
-// and a window that the canvas edge cut is therefore not a picture of the
-// shape alone. The callers keep only windows that lay wholly on the
-// canvas, and take a kept one only where a fresh window would not be cut
-// either. Colour is not part of the key -- coverage has none; the colour
-// comes at the write-back, so a theme change still finds every line.
-//
-// ================================================================ HOW MUCH
-//
-// A budget in octets (`fc_set_budget`, 24 MiB unless the program says
-// otherwise, 0 switches the cache off). When a new block does not fit,
-// the blocks used longest ago go first. One block is one allocation:
-// header, the octets of the text (compared in full on every hit -- a
-// hash alone could collide) and the coverage as runs of f64 cells
-// (lib/paint/covruns.fi), as the rasteriser left it.
+// The kinds: coverage of text, icons, round boxes and rings
+// (lib/fui/covcache.fi), alpha maps of soft shadows (lib/fui/softshadow.fi).
 import std.rt
-import paint.canvas
-import font.raster
-import paint.covruns
-import paint.runfill
 
 export {
     CKey, ckey_new, fc_on, fc_set_budget, fc_budget, fc_used, fc_count,
-    fc_lookup, fc_store, fc_fill, fc_clear, fc_hits, fc_misses,
-    KIND_TEXT, KIND_ICON, KIND_SHAPE,
+    fc_lookup, fc_reserve, fc_payload, fc_clear, fc_hits, fc_misses,
+    KIND_TEXT, KIND_ICON, KIND_SHAPE, KIND_SHADOW,
 }
 
 const KIND_TEXT: u64 = 1
 const KIND_ICON: u64 = 2
 const KIND_SHAPE: u64 = 3 // round boxes and rings (lib/fui/shapecache.fi)
+const KIND_SHADOW: u64 = 4 // soft shadows (lib/fui/softshadow.fi)
 
-// Everything a coverage depends on besides the octets of the text: the
+// Everything a block depends on besides the octets of the text: the
 // caller packs its parameters into the seven words (bit patterns of f64 are
 // fine -- two equal patterns are equal numbers).
 struct CKey {
@@ -82,14 +47,10 @@ const H_NEXT: u64 = 0 // the next block in the same bucket
 const H_HASH: u64 = 8
 const H_KIND: u64 = 16 // 8 words of the key: 16 .. 80
 const H_TN: u64 = 80 // octets of the text
-const H_BW: u64 = 88 // the block of coverage: columns
-const H_BH: u64 = 96 // ... rows
-const H_OX: u64 = 104 // its top left corner from the anchor, i64
-const H_OY: u64 = 112
-const H_USE: u64 = 120 // the tick of the last use
-const H_SIZE: u64 = 128 // octets of the whole allocation
-const H_PREV: u64 = 136 // the previous block in the bucket (0 = the head)
-const HDR: u64 = 144
+const H_USE: u64 = 88 // the tick of the last use
+const H_SIZE: u64 = 96 // octets of the whole allocation
+const H_PREV: u64 = 104 // the previous block in the bucket (0 = the head)
+const HDR: u64 = 112
 
 const BUCKETS: usize = 4096
 
@@ -240,7 +201,7 @@ fn same(e: u64, h: u64, k: *mut CKey, tp: u64, tn: usize) -> bool {
     }
 }
 
-// The kept coverage for this key and text, 0 when there is none. A hit
+// The kept block for this key and text, 0 when there is none. A hit
 // counts as a use (the block goes to the back of the eviction line).
 fn fc_lookup(k: *mut CKey, tp: u64, tn: usize) -> u64 {
     unsafe {
@@ -330,44 +291,48 @@ fn shrink(c: *mut Cache, need: usize) {
     }
 }
 
-// KEEP the coverage of the finished raster `ra`, whose window has its
-// top left corner at (wx, wy) on the canvas, as the picture of this key:
-// the block of cells that carries ink, placed relative to the ANCHOR
-// (ax, ay) -- the whole-pixel position the caller will give again.
-fn fc_store(k: *mut CKey, tp: u64, tn: usize, ra: *mut raster.Raster,
-    wx: f64, wy: f64, ax: i64, ay: i64) {
+// A new block of `n` payload octets under this key and text, linked in and
+// counted as used; the caller fills `fc_payload` before the next cache call.
+// 0 when it is not kept (cache off, too large, out of memory).
+fn fc_reserve(k: *mut CKey, tp: u64, tn: usize, n: usize) -> u64 {
     unsafe {
         if !fc_on() {
-            return
+            return 0
         }
         let c: *mut Cache = cache()
         if c as u64 == 0 {
-            return
+            return 0
         }
-        let x0: usize = raster.raster_used_x0(ra)
-        let x1: usize = raster.raster_used_x1(ra)
-        let y0: usize = raster.raster_used_y0(ra)
-        let y1: usize = raster.raster_used_y1(ra)
-        var bw: usize = 0
-        var bh: usize = 0
-        if x1 > x0 && y1 > y0 {
-            bw = x1 - x0
-            bh = y1 - y0
-        }
-        var cnt: [usize; 2] = [0; 2]
-        if bw > 0 && bh > 0 {
-            covruns.runs_measure(ra, x0, y0, bw, bh, &cnt[0])
-        }
-        let size: usize = (HDR as usize) + ((tn + 7) / 8) * 8 + covruns.runs_bytes(bh, cnt[0], cnt[1])
+        let size: usize = (HDR as usize) + text_room(tn) + n
         if size > (*c).budget / 8 {
-            return // one block may not push out an eighth of the cache
+            return 0 // one block may not push out an eighth of the cache
         }
         shrink(c, size)
         let e: u64 = rt.heap_alloc(size)
         if e == 0 {
-            return
+            return 0
         }
-        let h: u64 = hash_of(k, tp, tn)
+        write_key(e, k, hash_of(k, tp, tn), tn)
+        (*c).tick = (*c).tick + 1
+        st(e, H_USE, (*c).tick)
+        st(e, H_SIZE, size as u64)
+        if tn > 0 {
+            rt.mem_copy(e + HDR, tp, tn)
+        }
+        link(c, e)
+        return e
+    }
+}
+
+fn fc_payload(e: u64) -> u64 {
+    return e + HDR + text_room(ld(e, H_TN) as usize) as u64
+}
+
+// The octets of the text, padded so that the payload starts on a word.
+fn text_room(tn: usize) -> usize { return ((tn + 7) / 8) * 8 }
+
+fn write_key(e: u64, k: *mut CKey, h: u64, tn: usize) {
+    unsafe {
         st(e, H_HASH, h)
         st(e, H_KIND, (*k).kind)
         st(e, H_KIND + 8, (*k).a)
@@ -378,19 +343,12 @@ fn fc_store(k: *mut CKey, tp: u64, tn: usize, ra: *mut raster.Raster,
         st(e, H_KIND + 48, (*k).f)
         st(e, H_KIND + 56, (*k).g)
         st(e, H_TN, tn as u64)
-        st(e, H_BW, bw as u64)
-        st(e, H_BH, bh as u64)
-        st(e, H_OX, ((wx as i64) + (x0 as i64) - ax) as% u64)
-        st(e, H_OY, ((wy as i64) + (y0 as i64) - ay) as% u64)
-        (*c).tick = (*c).tick + 1
-        st(e, H_USE, (*c).tick)
-        st(e, H_SIZE, size as u64)
-        if tn > 0 {
-            rt.mem_copy(e + HDR, tp, tn)
-        }
-        let cov: u64 = e + HDR + (((tn + 7) / 8) * 8) as u64
-        covruns.runs_pack(cov, ra, x0, y0, bw, bh, cnt[0])
-        let slot: u64 = (*c).table + (h % (BUCKETS as u64)) * 8
+    }
+}
+
+fn link(c: *mut Cache, e: u64) {
+    unsafe {
+        let slot: u64 = (*c).table + (ld(e, H_HASH) % (BUCKETS as u64)) * 8
         let head: u64 = *(slot as *mut u64)
         st(e, H_NEXT, head)
         st(e, H_PREV, 0)
@@ -398,36 +356,8 @@ fn fc_store(k: *mut CKey, tp: u64, tn: usize, ra: *mut raster.Raster,
             st(head, H_PREV, e)
         }
         *(slot as *mut u64) = e
-        (*c).used = (*c).used + size
+        (*c).used = (*c).used + ld(e, H_SIZE) as usize
         (*c).count = (*c).count + 1
-    }
-}
-
-// THE WRITE-BACK of a kept block at the anchor (ax, ay) in the colour
-// `col`, with the octets a fresh raster would give. False when the block
-// would start left of or above the canvas -- then the caller rasters afresh
-// (a window cut at the canvas edge is not the picture that was kept).
-fn fc_fill(cv: *mut canvas.Canvas, e: u64, ax: i64, ay: i64, col: u32) -> bool {
-    unsafe {
-        let bw: usize = ld(e, H_BW) as usize
-        let bh: usize = ld(e, H_BH) as usize
-        let px: i64 = ax + (ld(e, H_OX) as% i64)
-        let py: i64 = ay + (ld(e, H_OY) as% i64)
-        if px < 0 || py < 0 {
-            return false
-        }
-        if bw == 0 || bh == 0 {
-            return true // nothing of it carries ink
-        }
-        // nothing of it inside the clip: done (the fill would find no pixel)
-        if (px + bw as i64) as f64 <= canvas.clip_x0(cv) || (px as f64) >= canvas.clip_x1(cv) ||
-        (py + bh as i64) as f64 <= canvas.clip_y0(cv) || (py as f64) >= canvas.clip_y1(cv) {
-            return true
-        }
-        let tn: usize = ld(e, H_TN) as usize
-        let cov: u64 = e + HDR + (((tn + 7) / 8) * 8) as u64
-        runfill.canvas_fill_runs(cv, cov, bh, px as usize, py as usize, col)
-        return true
     }
 }
 

@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/menuview/menuview_build.fi -- one scene per menu level
+// Part of the fui.menuview split; the public door is lib/fui/menuview.fi (see lib/fui/menuview/README.md).
+
+import fui.action
+import fui.ctxmenu
+import fui.scene
+import fui.style
+import fui.flex
+import fui.render
+import fui.widget
+import fui.painter
+import fui.a11y
+import fui.menuview.menuview_metrics
+import fui.menuview.menuview_model
+import fui.menuview.menuview_paint
+import fui.menuview.menuview_scroll
+
+// ============================================================ BUILDING
+
+fn shortcut_str(cm: *mut ctxmenu.Ctxm, s: usize, out: *mut u8, cap: usize) -> usize {
+    return action.shortcut_text(ctxmenu.menu_key(cm, s), ctxmenu.menu_mods(cm, s), out, cap)
+}
+
+// The role of an entry for a screen reader.
+fn role_of(cm: *mut ctxmenu.Ctxm, s: usize) -> u32 {
+    let k: u32 = ctxmenu.menu_kind(cm, s)
+    if k == ctxmenu.IK_SEP { return a11y.ROLE_SEPARATOR }
+    let fl: u32 = ctxmenu.menu_flags(cm, s)
+    if (fl & action.AF_RADIO) != 0 as u32 { return a11y.ROLE_MENUITEMRADIO }
+    if (fl & action.AF_CHECK) != 0 as u32 { return a11y.ROLE_MENUITEMCHECKBOX }
+    return a11y.ROLE_MENUITEM
+}
+
+// The frame's width: the widest label + shortcut + arrow of ALL entries, so
+// that scrolling never changes it.
+fn level_width(v: *mut menuview_model.MenuView, L: *mut menuview_model.Level) -> f64 {
+    unsafe {
+        let cm: *mut ctxmenu.Ctxm = menuview_metrics.cmo(v)
+        let c: *mut render.Ctx = menuview_metrics.ctxc(v)
+        let px: f64 = menuview_metrics.mv_text_px(c)
+        let z: *mut painter.Painter = render.ctx_painter(c)
+        var wlab: f64 = 0.0
+        var wsc: f64 = 0.0
+        var has_sub: bool = false
+        var q: usize = 0
+        while q < (*L).n_all {
+            let s: usize = ctxmenu.menu_level_at(cm, (*L).parent, q)
+            let kd: u32 = ctxmenu.menu_kind(cm, s)
+            q = q + 1
+            if kd != ctxmenu.IK_SEP {
+                let lab: str = ctxmenu.menu_label(cm, s)
+                let wl: f64 = painter.text_width(z, lab.p as u64, lab.n, px)
+                if wl > wlab { wlab = wl }
+                var sb: [u8; 40] = [0 as u8; 40]
+                let sn: usize = shortcut_str(cm, s, (&sb[0]) as *mut u8, 40)
+                if sn > 0 {
+                    let ws: f64 = painter.text_width(z, (&sb[0]) as u64, sn, px)
+                    if ws > wsc { wsc = ws }
+                }
+                if kd == ctxmenu.IK_SUB { has_sub = true }
+            }
+        }
+        (*L).arrow_px = 0.0
+        if has_sub { (*L).arrow_px = menuview_metrics.pt_px(c, menuview_model.ARROW_PT) }
+        var gap: f64 = 0.0
+        if wsc > 0.0 { gap = menuview_metrics.pt_px(c, menuview_model.GAP_PT) }
+        var w: f64 = (*L).padx * 2.0 + (*L).gut_px + wlab + gap + wsc + (*L).arrow_px
+        +2.0 * menuview_metrics.pt_px(c, (menuview_model.PAD_PT as f64)) + 2.0
+        let wmin: f64 = menuview_metrics.pt_px(c, menuview_model.MIN_W_PT)
+        let wmax: f64 = menuview_metrics.pt_px(c, menuview_model.MAX_W_PT)
+        if w < wmin { w = wmin }
+        if w > wmax { w = wmax }
+        // never wider than the bounds (a tiny window): the label gives way
+        let room_w: f64 = (*v).bw - 2.0 * menuview_metrics.pt_px(c, menuview_model.EDGE_PT)
+        if room_w > 40.0 && w > room_w { w = room_w }
+        return w
+    }
+}
+
+// Which entries are shown; returns the height they and the hint strips take.
+// A menu taller than the bounds scrolls between two strips.
+fn level_window(v: *mut menuview_model.MenuView, L: *mut menuview_model.Level) -> f64 {
+    unsafe {
+        let cm: *mut ctxmenu.Ctxm = menuview_metrics.cmo(v)
+        let c: *mut render.Ctx = menuview_metrics.ctxc(v)
+        let frame: f64 = 2.0 * menuview_metrics.pt_px(c, (menuview_model.PAD_PT as f64)) + 2.0
+        let avail: f64 = (*v).bh - 2.0 * menuview_metrics.pt_px(c, menuview_model.EDGE_PT) - frame
+        let total: f64 = menuview_scroll.total_h(cm, L)
+        (*L).strip_px = menuview_metrics.pt_px(c, menuview_model.STRIP_PT)
+        (*L).room = avail - 2.0 * (*L).strip_px
+        // (bounds too small even for one row between the strips: show it all)
+        if total <= avail || (*L).room < (*L).row_px {
+            (*L).room = 0.0
+            (*L).first = 0
+            (*L).shown = (*L).n_all
+            return total
+        }
+        let top: usize = menuview_scroll.first_ending_at(cm, L, (*L).n_all - 1)
+        if (*L).first > top { (*L).first = top }
+        (*L).shown = menuview_scroll.fit_from(cm, L, (*L).first)
+        return avail
+    }
+}
+
+// The room whole entries leave over; the bottom strip takes it, so its hint
+// sits at the edge.
+fn leftover(cm: *mut ctxmenu.Ctxm, L: *mut menuview_model.Level) -> f64 {
+    unsafe {
+        var rest: f64 = (*L).room
+        var i: usize = (*L).first
+        while i < (*L).first + (*L).shown {
+            rest = rest - menuview_scroll.entry_h(cm, L, i)
+            i = i + 1
+        }
+        if rest < 0.0 { return 0.0 }
+        return rest
+    }
+}
+
+// One "more entries" strip of a scrolling level.
+fn add_hint(v: *mut menuview_model.MenuView, lv: usize, slot: usize, inner_w: f64) {
+    unsafe {
+        let L: *mut menuview_model.Level = &(*v).lv[lv]
+        if (*L).room <= 0.0 { return }
+        let k: f64 = render.len_of(menuview_metrics.ctxc(v), 1000) / 1000.0
+        let nd: usize = scene.scene_box(&(*L).sc, (*L).root, menuview_metrics.ksep(), flex.FLEX_ROW,
+            flex.JUSTIFY_START, flex.AL_CENTER)
+        if nd == scene.SCENE_NONE { return }
+        var hi: usize = lv * 2
+        var h: f64 = (*L).strip_px
+        if slot == menuview_model.HINT_DOWN {
+            hi = hi + 1
+            h = h + leftover(menuview_metrics.cmo(v), L)
+        }
+        (*v).hints[hi] = menuview_model.RowPaint { v: v as u64, lv: lv, slot: slot }
+        scene.node_set_size(&(*L).sc, nd, inner_w, h / k)
+        scene.node_set_draw(&(*L).sc, nd, (&(*v).hints[hi]) as u64, menuview_paint.paint_hint)
+    }
+}
+
+// One entry's node: size, painter and accessibility.
+fn add_entry(v: *mut menuview_model.MenuView, lv: usize, s: usize, inner_w: f64) {
+    unsafe {
+        let cm: *mut ctxmenu.Ctxm = menuview_metrics.cmo(v)
+        let L: *mut menuview_model.Level = &(*v).lv[lv]
+        let k: f64 = render.len_of(menuview_metrics.ctxc(v), 1000) / 1000.0
+        let kd: u32 = ctxmenu.menu_kind(cm, s)
+        var cls: u32 = menuview_metrics.krow()
+        if kd == ctxmenu.IK_SEP { cls = menuview_metrics.ksep() }
+        let nd: usize = scene.scene_box(&(*L).sc, (*L).root, cls, flex.FLEX_ROW,
+            flex.JUSTIFY_START, flex.AL_CENTER)
+        if nd == scene.SCENE_NONE { return }
+        scene.node_set_id(&(*L).sc, nd, (s + 1) as u32)
+        if kd == ctxmenu.IK_SEP {
+            scene.node_set_size(&(*L).sc, nd, inner_w, menuview_model.SEP_PT)
+        } else {
+            scene.node_set_size(&(*L).sc, nd, inner_w, (*L).row_px / k)
+        }
+        (*v).rp[s] = menuview_model.RowPaint { v: v as u64, lv: lv, slot: s }
+        scene.node_set_draw(&(*L).sc, nd, (&(*v).rp[s]) as u64, menuview_paint.paint_row)
+        a11y.a11y_set_role(&(*L).ax, nd, role_of(cm, s))
+        if kd == ctxmenu.IK_SEP { return }
+        let lab: str = ctxmenu.menu_label(cm, s)
+        a11y.a11y_set_name(&(*L).ax, nd, lab.p as u64, lab.n)
+        if !ctxmenu.menu_enabled(cm, s) && kd == ctxmenu.IK_ACTION {
+            scene.node_set_state(&(*L).sc, nd, style.STATE_DISABLED)
+        }
+        if ctxmenu.menu_checked(cm, s) == action.CHK_ON {
+            widget.w_set_value(scene.node_widget(&(*L).sc, nd), 1)
+        }
+        if kd == ctxmenu.IK_SUB {
+            a11y.a11y_set_expanded(&(*L).ax, nd, a11y.EXP_COLLAPSED)
+        }
+    }
+}
+
+// Build level `lv` (the entries under `parent`) into its own scene, measure
+// and size it; the position is set by `place_level`.
+fn build_level(v: *mut menuview_model.MenuView, lv: usize, parent: usize) {
+    unsafe {
+        let cm: *mut ctxmenu.Ctxm = menuview_metrics.cmo(v)
+        let c: *mut render.Ctx = menuview_metrics.ctxc(v)
+        let L: *mut menuview_model.Level = &(*v).lv[lv]
+        scene.scene_reset(&(*L).sc)
+        a11y.a11y_reset(&(*L).ax)
+        (*L).on = true
+        (*L).stale = false
+        (*L).parent = parent
+        let k: f64 = render.len_of(c, 1000) / 1000.0
+        (*L).row_px = menuview_metrics.mv_row_h_px(c, ctxmenu.ctx_touch(cm))
+        (*L).sep_px = menuview_metrics.pt_px(c, menuview_model.SEP_PT)
+        (*L).n_all = ctxmenu.menu_level_count(cm, parent)
+        (*L).gutter = ctxmenu.menu_has_check(cm, parent) || ctxmenu.menu_has_icon(cm, parent)
+        (*L).padx = menuview_metrics.pt_px(c, menuview_model.PADX_PT)
+        (*L).gut_px = 0.0
+        if (*L).gutter { (*L).gut_px = menuview_metrics.pt_px(c, menuview_model.GUTTER_PT) }
+        var w: f64 = level_width(v, L)
+        var h: f64 = level_window(v, L) + 2.0 * menuview_metrics.pt_px(c, (menuview_model.PAD_PT as f64)) + 2.0
+        // whole pixels: a window of its own has an integer size, and so has the frame
+        w = menuview_paint.round_up(w)
+        h = menuview_paint.round_up(h)
+        (*L).w = w
+        (*L).h = h
+        (*L).fresh = true
+        // the tree: root frame, one node per shown entry
+        var fcls: u32 = menuview_metrics.kmenu()
+        if (*v).top { fcls = menuview_metrics.kmenu_top() }
+        let root: usize = scene.scene_box(&(*L).sc, scene.SCENE_NONE, fcls,
+            flex.FLEX_COLUMN, flex.JUSTIFY_START, flex.AL_START)
+        (*L).root = root
+        scene.node_set_size(&(*L).sc, root, w / k, h / k)
+        scene.node_set_padding(&(*L).sc, root, menuview_model.PAD_PT, menuview_model.PAD_PT, menuview_model.PAD_PT, menuview_model.PAD_PT)
+        scene.node_set_gap(&(*L).sc, root, 0, 0)
+        a11y.a11y_set_role(&(*L).ax, root, a11y.ROLE_MENU)
+        let inner_w: f64 = (w - 2.0 * menuview_metrics.pt_px(c, (menuview_model.PAD_PT as f64)) - 2.0) / k
+        add_hint(v, lv, menuview_model.HINT_UP, inner_w)
+        var i: usize = (*L).first
+        while i < (*L).first + (*L).shown {
+            add_entry(v, lv, ctxmenu.menu_level_at(cm, parent, i), inner_w)
+            i = i + 1
+        }
+        add_hint(v, lv, menuview_model.HINT_DOWN, inner_w)
+        scene.scene_style(&(*L).sc, &(*v).sh)
+        scene.scene_measure(&(*L).sc, c)
+        (*v).rebuilds = (*v).rebuilds + 1
+    }
+}

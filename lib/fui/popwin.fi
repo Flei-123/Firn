@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/popwin.fi -- WINDOWS OF THEIR OWN for everything that pops up (menu
+// levels, the drop-down list, the tooltip), so the program's window edge cuts
+// none of them.
+//
+// A platform with popup windows fills in a PopWin (lib/plat/fuipopup.fi: X11,
+// Win32) and hands it to the host (fuiwirt.host_set_popwin). Where there is none
+// (web, Android, OrientOS) or the platform refuses, `popwin_show` answers null
+// and the caller draws into its own canvas -- the same call either way.
+
+import fui.render
+import fui.painter
+import fui.style
+import fui.theme
+
+export {
+    PopWin, popwin_blank, popwin_screen, popwin_bounds, popwin_show, popwin_ctx, popwin_is_open,
+    popwin_present, popwin_close, popwin_clear,
+    POP_MENU, POP_DROP, POP_TIP, POP_SLOTS,
+}
+
+// One window per slot: the three menu levels first.
+const POP_MENU: usize = 0
+const POP_DROP: usize = 3
+const POP_TIP: usize = 4
+const POP_SLOTS: usize = 5
+
+// The platform's side. `screen` answers x, y, w, h of the screen, `origin` where
+// the program's window is on it; every rectangle given to `open` / `place` is in
+// SCREEN pixels.
+struct PopWin {
+    ud: u64,
+    screen: fn(u64, *mut [f64; 4]) -> bool,
+    origin: fn(u64, *mut [f64; 2]) -> bool,
+    open: fn(u64, usize, i64, i64, usize, usize) -> bool,
+    place: fn(u64, usize, i64, i64, usize, usize) -> bool,
+    close: fn(u64, usize),
+    ctx: fn(u64, usize) -> *mut render.Ctx,
+    present: fn(u64, usize),
+    on: [bool; 5],
+}
+
+fn screen_none(ud: u64, out: *mut [f64; 4]) -> bool { return false }
+fn origin_none(ud: u64, out: *mut [f64; 2]) -> bool { return false }
+fn open_none(ud: u64, slot: usize, x: i64, y: i64, w: usize, h: usize) -> bool { return false }
+fn close_none(ud: u64, slot: usize) {
+}
+fn ctx_none(ud: u64, slot: usize) -> *mut render.Ctx { unsafe { return 0 as u64 as *mut render.Ctx } }
+fn present_none(ud: u64, slot: usize) {
+}
+
+// A platform without popup windows: everything falls back.
+fn popwin_blank() -> PopWin {
+    return PopWin { ud: 0, screen: screen_none, origin: origin_none, open: open_none,
+        place: open_none, close: close_none, ctx: ctx_none, present: present_none,
+        on: [false; 5] }
+}
+
+// The screen (x, y, w, h) and where the program's window is on it; false
+// without popup windows.
+fn popwin_screen(p: *mut PopWin, scr: *mut [f64; 4], og: *mut [f64; 2]) -> bool {
+    unsafe {
+        if p as u64 == 0 { return false }
+        let fs: fn(u64, *mut [f64; 4]) -> bool = (*p).screen
+        let fo: fn(u64, *mut [f64; 2]) -> bool = (*p).origin
+        return fs((*p).ud, scr) && fo((*p).ud, og)
+    }
+}
+
+// The screen in the coordinates of the program's window: a popup may be placed
+// anywhere inside it. false (and `out` untouched) without popup windows.
+fn popwin_bounds(p: *mut PopWin, out: *mut [f64; 4]) -> bool {
+    unsafe {
+        var scr: [f64; 4] = [0.0; 4]
+        var og: [f64; 2] = [0.0; 2]
+        if !popwin_screen(p, &scr, &og) { return false }
+        (*out)[0] = scr[0] - og[0]
+        (*out)[1] = scr[1] - og[1]
+        (*out)[2] = scr[2]
+        (*out)[3] = scr[3]
+        return true
+    }
+}
+
+// Open the window of `slot` at (x, y, w, h) in WINDOW pixels, or move it there.
+// Answer: the context to paint into (at 0, 0), or null when there is no window
+// for it.
+fn popwin_show(p: *mut PopWin, slot: usize, x: f64, y: f64, w: f64, h: f64) -> *mut render.Ctx {
+    unsafe {
+        let none: *mut render.Ctx = 0 as u64 as *mut render.Ctx
+        if p as u64 == 0 || slot >= POP_SLOTS || w < 1.0 || h < 1.0 { return none }
+        var og: [f64; 2] = [0.0; 2]
+        let fo: fn(u64, *mut [f64; 2]) -> bool = (*p).origin
+        if !fo((*p).ud, &og) { return none }
+        var f: fn(u64, usize, i64, i64, usize, usize) -> bool = (*p).open
+        if (*p).on[slot] { f = (*p).place }
+        if !f((*p).ud, slot, (x + og[0]) as i64, (y + og[1]) as i64, w as usize, h as usize) {
+            popwin_close(p, slot)
+            return none
+        }
+        (*p).on[slot] = true
+        return popwin_ctx(p, slot)
+    }
+}
+
+fn popwin_is_open(p: *mut PopWin, slot: usize) -> bool {
+    unsafe {
+        return p as u64 != 0 && slot < POP_SLOTS && (*p).on[slot]
+    }
+}
+
+// The context of an open window, null otherwise.
+fn popwin_ctx(p: *mut PopWin, slot: usize) -> *mut render.Ctx {
+    unsafe {
+        if !popwin_is_open(p, slot) { return 0 as u64 as *mut render.Ctx }
+        let f: fn(u64, usize) -> *mut render.Ctx = (*p).ctx
+        return f((*p).ud, slot)
+    }
+}
+
+// A window starts opaque: what a rounded popup leaves of its corners shows the
+// raised surface, not stale pixels.
+fn popwin_clear(c: *mut render.Ctx) {
+    painter.painter_clear(render.ctx_painter(c),
+        theme.opaque(render.color_of(c, style.color_token(style.TOK_SURFACE_RAISED))))
+}
+
+// Put what was painted on the screen.
+fn popwin_present(p: *mut PopWin, slot: usize) {
+    unsafe {
+        if p as u64 == 0 || slot >= POP_SLOTS || !(*p).on[slot] { return }
+        let f: fn(u64, usize) = (*p).present
+        f((*p).ud, slot)
+    }
+}
+
+// Close the window of `slot`; nothing when it has none.
+fn popwin_close(p: *mut PopWin, slot: usize) {
+    unsafe {
+        if p as u64 == 0 || slot >= POP_SLOTS || !(*p).on[slot] { return }
+        let f: fn(u64, usize) = (*p).close
+        f((*p).ud, slot)
+        (*p).on[slot] = false
+    }
+}

@@ -11,98 +11,21 @@
 #
 #     python3 tools/fui/ctxlive.py <context program> <proof folder>
 #
-# A PROG ending in .exe is a Windows build: it runs under wine on the same kind of Xvfb
-# (r172: the Win32 popup window). Wine puts the window at a place of its own, so every
-# coordinate and screenshot below is shifted by the window's origin (OX, OY).
-# Without Xvfb / xdotool / xwd / PIL (/ wine): "SKIP", exit 0.
-import os, shutil, subprocess, sys, tempfile, time
+# A PROG ending in .exe is a Windows build (r172: the Win32 popup window), see livewin.py.
+import os, sys, time
 
-PROG = sys.argv[1]
-PROOF = sys.argv[2]
-os.makedirs(PROOF, exist_ok=True)
-HERE = os.path.dirname(os.path.abspath(__file__))
-WINE = PROG.endswith(".exe")
-OX = 0
-OY = 0
-for tool in ("Xvfb", "xdotool", "xwd") + (("wine",) if WINE else ()):
-    if shutil.which(tool) is None:
-        print("SKIP: no %s -- no real window in this run" % tool)
-        sys.exit(0)
-try:
-    from PIL import Image
-except Exception:
-    print("SKIP: no PIL (python3-pil) -- the pictures cannot be read")
-    sys.exit(0)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import livewin
 
-sys.path.insert(0, HERE)
-import xlive
-
-bad = 0
-total = 0
-
-
-def chk(text, ok, got="", want=""):
-    global bad, total
-    total += 1
-    if not ok:
-        bad += 1
-    print("  %-78s%s %s %s" % (text, "OK   " if ok else "WRONG", got, want), flush=True)
-
-
-xvfb, DISP = xlive.start_xvfb()
-env = dict(os.environ, DISPLAY=DISP)
-app = None
-
-
-def finish(code):
-    if app is not None:
-        app.terminate()
-        try:
-            app.wait(3)
-        except Exception:
-            app.kill()
-    if WINE:
-        subprocess.run(["wineserver", "-k"], env=env, check=False)
-        shutil.rmtree(env.get("WINEPREFIX", "/nonexistent-ctxlive"), ignore_errors=True)
-    xvfb.terminate()
-    try:
-        xvfb.wait(3)
-    except Exception:
-        xvfb.kill()
-    sys.exit(code)
-
-
-def xdo(*args):
-    a = list(args)
-    if a and a[0] == "mousemove" and len(a) >= 3:
-        a[1] = str(int(a[1]) + OX)
-        a[2] = str(int(a[2]) + OY)
-    subprocess.run(["xdotool"] + a, env=env, check=False)
-
-
-def grab(name="ctx-live-probe"):
-    img = xlive.capture(DISP, PROOF, name)
-    if OX or OY:
-        shifted = Image.new("RGB", img.size, (0, 0, 0))
-        shifted.paste(img.crop((OX, OY, img.size[0], img.size[1])), (0, 0))
-        img = shifted
-    return img
-
-
-def await_state(name, pred, action=None, timeout=20.0, retry_after=5.0):
-    img, ok = xlive.wait_until(grab, pred, action, timeout, retry_after)
-    img.save(os.path.join(PROOF, name + ".png"))
-    return img
+live = livewin.LiveWindow(sys.argv[1], sys.argv[2], "Context")
+WINE = live.wine
+chk, xdo, settle, await_state, diff = live.chk, live.xdo, live.settle, live.await_state, live.diff
 
 
 def cpu_ticks(pid):
     with open("/proc/%d/stat" % pid) as f:
         parts = f.read().rsplit(")", 1)[1].split()
     return int(parts[11]) + int(parts[12])
-
-
-def diff(a, b, box):
-    return xlive.count_diff(a, b, box)
 
 
 def escape():
@@ -127,50 +50,8 @@ def open_menu(ref, name, probe_box=(445, 150, 590, 395), attempts=4):
     return img
 
 
-def settle(timeout=10.0):
-    prev = grab()
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        time.sleep(0.3)
-        cur = grab()
-        if diff(prev, cur, (0, 0, xlive.SCREEN_W, xlive.SCREEN_H)) == 0:
-            return cur
-        prev = cur
-    return prev
-
-
-print("== a context menu in a real window (Xvfb %s) ==" % DISP)
-cmd = [PROG]
-if WINE:
-    wpfx = tempfile.mkdtemp(prefix="ctxlive-wine-")
-    env = dict(env, WINEPREFIX=wpfx, WINEDEBUG="-all")
-    subprocess.run(["wineboot", "-i"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
-    cmd = ["wine", PROG]
-app = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-if WINE:
-    deadline = time.time() + 90
-    while time.time() < deadline:
-        time.sleep(0.5)
-        out = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "Context"], env=env,
-                             capture_output=True, text=True).stdout.split()
-        if out:
-            g = subprocess.run(["xdotool", "getwindowgeometry", out[0]], env=env, capture_output=True,
-                               text=True).stdout
-            if "Position:" not in g:
-                continue
-            pos = g.split("Position:")[1].split()[0].split(",")
-            OX, OY = int(pos[0]), int(pos[1])
-            subprocess.run(["xdotool", "windowfocus", out[0]], env=env, check=False)
-            break
-    print("  (wine window origin %d,%d)" % (OX, OY))
-black = Image.new("RGB", (xlive.SCREEN_W, xlive.SCREEN_H), (0, 0, 0))
-A = await_state("ctx-live-0-closed", lambda i: diff(i, black, (0, 0, 420, 360)) > 5000, timeout=45.0)
-if app.poll() is not None:
-    chk("the program is running", False, "exit %s" % app.returncode, app.stderr.read().decode()[:200])
-    finish(1)
-A = settle()
-A.save(os.path.join(PROOF, "ctx-live-0-closed.png"))
-chk("the program's window is up (the root is not all black)", diff(A, black, (0, 0, 420, 360)) > 5000)
+print("== a context menu in a real window (Xvfb %s) ==" % live.disp)
+A = live.first_picture("ctx-live-0-closed", (0, 0, 420, 360))
 
 B = open_menu(A, "ctx-live-1-open")
 n_out = diff(A, B, (445, 150, 590, 395))
@@ -260,15 +141,13 @@ chk("Esc closes it", diff(H, I, (90, 250, 560, 560)) > 1500)
 I = settle()
 open_menu(I, "ctx-live-12-open")
 settle()
-t0 = cpu_ticks(app.pid)
+t0 = cpu_ticks(live.app.pid)
 time.sleep(2.0)
-t1 = cpu_ticks(app.pid)
+t1 = cpu_ticks(live.app.pid)
 chk("an open menu does not spin: under 10 clock ticks of CPU in 2 s", t1 - t0 < 10, "%d ticks" % (t1 - t0))
 escape()
 time.sleep(0.4)
 
-chk("the program is still running", app.poll() is None)
+chk("the program is still running", live.app.poll() is None)
 
-print("")
-print("CTXLIVE %s (%d of %d)" % ("PASSED" if bad == 0 else "FAILED", total - bad, total))
-finish(0 if bad == 0 else 1)
+live.finish("CTXLIVE")

@@ -56,8 +56,8 @@ action.act_danger(reg, d)                                   // last in the menu,
 * `ActCtx` (target node, key, how many selected, source, modifiers, position, row key) is what every state
   function and handler gets: the same action behaves the same from a menu, a shortcut and the bus.
 * **Labels** go through (1) a translator hook (`appkit.texts.tr` fits), (2) a built-in catalog, (3) the key
-  itself; `&` marks the mnemonic letter, `&&` a literal `&`. The standard entries' English and German texts
-  are `lib/fui/locale/ctx.en.opmsg` / `ctx.de.opmsg` (`key = text`), embedded with `__include_str`.
+  itself; `&` marks the mnemonic letter, `&&` a literal `&`. The built-in catalog is `fui.uistr`, the one
+  catalogue of the toolkit: `lib/fui/locale/ui.{en,de,ar}.opmsg` (`key = text`), embedded with `__include_str`.
 * **The bus**: `action.act_manifest(reg, "Title", buf, cap)` writes the `ACTIONS` file in the format of
   `docs/ACTION-BUS.md` section 3 (`manifest 1`, `app`, `title`, `action <app>.<verb> <read|write|critical> "..."`).
   `action.act_run_bus(reg, "notes.copy", cx)` is what the OrientOS broker calls after its rights check --
@@ -101,8 +101,12 @@ The merge (all of it in `ctx_build`, checked in `ctxmenu_main` section 2):
 
 * **Scene per level** (menu, submenu, sub-submenu): root frame (`TOK_SURFACE_RAISED`, border, radius) and one
   node per entry (key = slot + 1). Rows are the theme's row height (>= 32); a **touch** request makes them
-  >= 44. Width = widest label + shortcut + arrow, clamped to the bounds; height is cut at the bounds
-  (scrolling is roadmap).
+  >= 44. Width = widest label + shortcut + arrow, clamped to the bounds.
+* **Taller than the bounds** (r169): the level scrolls by whole entries between two hint strips (a triangle,
+  dimmed when nothing is left that way). The wheel moves three entries, a press on a strip one, and the
+  keyboard focus is kept in view. The frame keeps its size while it scrolls.
+* **Right to left** (r169): when the request's node says `direction: rtl`, rows are mirrored, menus and
+  submenus open to the left, and Left / Right swap their meaning.
 * **Painting** (`paint_row`): highlight, gutter (icon, tick, radio dot), label with the **mnemonic underlined**,
   shortcut right-aligned muted, submenu triangle; disabled = disabled colour, dangerous = error colour,
   focused+disabled = quiet highlight. All colours are theme tokens: dark, light and every theme file work.
@@ -236,9 +240,10 @@ conflicts it should not edit `action.fi`, `ctxmenu.fi`, `menuview.fi`, `ctxstd.f
   (`r_popup` answers false there, so menus stay in the page), OrientOS a window on layer `L_POPUP` in
   `lib/window/osum.fi`. Both only fill in the same four backend functions (`r_popup`, `r_popup_place`,
   `r_origin`, `r_is_popup`).
-* **Scrolling an over-tall menu** and **mirroring for right-to-left** (r169).
-* **F-keys as shortcuts** on the host (F2 rename, Alt+F4): the host maps only F10 today; Delete / Enter /
-  Backspace and Ctrl/Alt+letter work.
+* **Dragging an over-tall menu with a finger** (it scrolls by presses on the hint strips).
+* **The mnemonic underline under right-to-left script**: it is measured in logical order, not visual.
+* **F-keys on Android** as shortcuts: the desktop and web hosts map F1-F12 (`editor.fkey_code`), Android
+  does not yet.
 * **Android** long press via the router is wired in the model but not in the platform glue (r171).
 * **UIA / AT-SPI bridge** (r19/r103): the data is there (a11y tree + announcements), the bridge is not.
 * **A kernel-profile variant** (u64 text instead of `str`) for the OrientOS kernel UI.

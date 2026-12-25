@@ -562,6 +562,9 @@ build roundcache
 "$W/roundcache"
 build softshadow
 "$W/softshadow"
+# every source/backdrop/alpha triple through the one integer src-over
+"$FIRNC" --opt-level=release-fast -o "$W/srcover" tools/fui/srcover_main.fi
+"$W/srcover"
 
 echo
 echo "== 18j2. fUi PERFORMANCE: PARTIAL REPAINT = SAME PIXELS, AND THE GATE =="
@@ -741,6 +744,9 @@ for ex in hello_window counter form touchpad notes files launcher_kit context; d
         "examples/fui/$ex.fi"
 done
 echo "  examples/fui/{hello_window,counter,form,touchpad,notes,files,launcher_kit,context}.fi build native + wasm32   OK"
+# r362: captioned controls and kit settings rows wrap in a phone window
+build appfit
+"$W/appfit"
 build app
 "$W/app"
 build wrapgrow
@@ -794,6 +800,10 @@ build menuview
 "$W/menuview"
 "$FIRNC" --opt-level=release-fast -o "$W/menuview_fast" tools/fui/menuview_main.fi
 bash tools/fui/frame_budget.sh "$W/menuview_fast" speed
+# r169: a menu taller than the window scrolls (arrows, wheel, hint strips); on a
+# right-to-left page rows are mirrored and submenus open to the left.
+build menuscroll
+"$W/menuscroll"
 # r168: the menu in windows of its own, on a real X server: it reaches OUT of
 # the program's window; keys, hover, a click, Esc, a submenu window, Shift+F10.
 # (Needs Xvfb, xdotool, xwd, PIL; else SKIP.)
@@ -1274,6 +1284,8 @@ build layscroll
 # lay.scroll_v: a finger drags the area, a flick runs out, a tap and a mouse drag do not scroll
 build touchscroll
 "$W/touchscroll" | tail -n 3 | grep -q "TOUCHSCROLL PASSED"
+# every built-in text comes from fui.uistr in three languages; the selftest proves the gate has teeth
+python3 tools/fui/uistr_audit.py --selftest
 python3 tools/fui/uistr_audit.py
 build touch
 "$W/touch" | tail -n 3
@@ -1342,11 +1354,11 @@ done
 echo "  all tools/fui/*_main.fi, demos/*/main.fi and examples/*/main.fi compile  OK"
 # W37: programs in their OWN folder (tools/fui/<name>/main.fi). Directly under tools/fui a Windows build would pick up
 # tools/fui/window/backend.fi (X11) instead of the Win32 backend -- so the Windows-capable ones live in a subfolder.
-for f in tools/fui/uialive/main.fi tools/fui/gpuhost/main.fi; do
+for f in tools/fui/uialive/main.fi tools/fui/gpuhost/main.fi tools/fui/popwinlive/main.fi; do
     "$FIRNC" --opt-level=dev -o "$W/baupruefung" "$f" >/dev/null
     "$FIRNC" --opt-level=dev --target=x86_64-windows -o "$W/baupruefung.exe" "$f" >/dev/null
 done
-echo "  tools/fui/uialive and tools/fui/gpuhost (Linux + Windows) compile  OK"
+echo "  tools/fui/uialive, gpuhost and popwinlive (Linux + Windows) compile  OK"
 missing_any=0
 for f in tools/fui/*_main.fi demos/fuidemo/main.fi; do
     n=$(basename "$f" _main.fi)
@@ -1997,6 +2009,18 @@ echo "== 18q. fui.appctl: THE STANDARD CONTROLS IN fui.app (checkbox, radio, tog
 "$FIRNC" --opt-level=dev -o "$W/appctl_example" examples/fui_controls/main.fi
 build appctl
 "$W/appctl"
+# r172: the drop-down list and the tooltip in windows of their own: against a
+# fake platform, then on a real X server and, as a Windows build, under wine
+# (the live parts SKIP without Xvfb / xdotool / xwd / PIL / wine).
+# r247: F1..F12 shortcuts, the underlined Alt+letter, the order Tab walks.
+build appkeys
+"$W/appkeys"
+build popwin
+"$W/popwin"
+"$FIRNC" --opt-level=release-safe -o "$W/popwinlive_app" tools/fui/popwinlive/main.fi
+python3 tools/fui/popwinlive.py "$W/popwinlive_app" "$W/popwinlive"
+"$FIRNC" --opt-level=release-safe --target=x86_64-windows -o "$W/popwinlive_app.exe" tools/fui/popwinlive/main.fi
+python3 tools/fui/popwinlive.py "$W/popwinlive_app.exe" "$W/popwinlive_wine"
 
 echo
 echo "== 18q3. fui.app VIRTUAL LIST (app.vlist_new, r631) =="

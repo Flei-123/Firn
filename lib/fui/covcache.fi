@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/covcache.fi -- FINISHED COVERAGE in the picture cache
+// (lib/fui/fcache.fi).
+//
+// ================================================================ WHY
+//
+// MEASURED (FirnChat in Chromium, 1996 x 1211, the look with glass, a new
+// line rising into the conversation): of 150 ms per picture about a third
+// went into rastering TEXT -- reading the outlines of the glyphs out of
+// the font (`ttf.outline_at`), walking every edge through the rasteriser
+// (`raster.accumulate`, `span`, `cell_add`) and summing the rows up
+// (`raster_finish`) -- for lines that stood in the same picture a frame
+// before, letter for letter, only a few rows higher. The same goes for
+// the icons of the head (a Lucide path parsed, stroked and filled per
+// picture).
+//
+// So the FINISHED COVERAGE of a text run or an icon is kept, under a key
+// that says everything it depends on: the kind of thing, the font, the
+// size and the style of the run, the octets of the text, and the fraction
+// of the position (the part the rasteriser sees -- the whole pixels only
+// move it). The next time the same thing is painted at a whole-pixel
+// offset, the kept coverage is written back by `runfill.canvas_fill_runs`
+// (lib/paint/runfill.fi) -- the same blend, the same clip, the same octets
+// as `canvas.canvas_fill_raster` for a fresh raster. Round boxes and rings
+// are kept the same way (lib/fui/shapecache.fi).
+//
+// ================================================== WHAT KEEPS IT EXACT
+//
+// The coverage of a shape does not depend on where its window lies as
+// long as the window is not CUT: the rasteriser folds whatever lies left
+// of a window onto its border column (lib/fui/painter.fi, `clip_rows`),
+// and a window that the canvas edge cut is therefore not a picture of the
+// shape alone. The callers keep only windows that lay wholly on the
+// canvas, and take a kept one only where a fresh window would not be cut
+// either. Colour is not part of the key -- coverage has none; the colour
+// comes at the write-back, so a theme change still finds every line.
+//
+// The payload of a block: columns, rows and the offset of the top left
+// corner from the anchor (four words), then the coverage as runs of f64
+// cells (lib/paint/covruns.fi), as the rasteriser left it.
+import paint.canvas
+import font.raster
+import paint.covruns
+import paint.runfill
+import fui.fcache
+
+export { cov_store, cov_fill }
+
+const C_BW: u64 = 0 // the block of coverage: columns
+const C_BH: u64 = 8 // ... rows
+const C_OX: u64 = 16 // its top left corner from the anchor, i64
+const C_OY: u64 = 24
+const C_RUNS: u64 = 32
+
+#[inline]
+fn ld(p: u64, off: u64) -> u64 { unsafe { return *((p + off) as *mut u64) } }
+#[inline]
+fn st(p: u64, off: u64, v: u64) { unsafe { *((p + off) as *mut u64) = v } }
+
+// The cells of the raster that carry ink, as [x0, y0, columns, rows].
+fn used_box(ra: *mut raster.Raster, out: *mut usize) {
+    unsafe {
+        let x0: usize = raster.raster_used_x0(ra)
+        let x1: usize = raster.raster_used_x1(ra)
+        let y0: usize = raster.raster_used_y0(ra)
+        let y1: usize = raster.raster_used_y1(ra)
+        var bw: usize = 0
+        var bh: usize = 0
+        if x1 > x0 && y1 > y0 {
+            bw = x1 - x0
+            bh = y1 - y0
+        }
+        *out = x0
+        *((out as u64 + 8) as *mut usize) = y0
+        *((out as u64 + 16) as *mut usize) = bw
+        *((out as u64 + 24) as *mut usize) = bh
+    }
+}
+
+// KEEP the coverage of the finished raster `ra`, whose window has its
+// top left corner at (wx, wy) on the canvas, as the picture of this key,
+// placed relative to the ANCHOR (ax, ay) -- the whole-pixel position the
+// caller will give again.
+fn cov_store(k: *mut fcache.CKey, tp: u64, tn: usize, ra: *mut raster.Raster,
+    wx: f64, wy: f64, ax: i64, ay: i64) {
+    unsafe {
+        if !fcache.fc_on() {
+            return
+        }
+        var used: [usize; 4] = [0; 4]
+        used_box(ra, &used[0])
+        let bw: usize = used[2]
+        let bh: usize = used[3]
+        var cnt: [usize; 2] = [0; 2]
+        if bw > 0 && bh > 0 {
+            covruns.runs_measure(ra, used[0], used[1], bw, bh, &cnt[0])
+        }
+        let e: u64 = fcache.fc_reserve(k, tp, tn,
+            (C_RUNS as usize) + covruns.runs_bytes(bh, cnt[0], cnt[1]))
+        if e == 0 {
+            return
+        }
+        let p: u64 = fcache.fc_payload(e)
+        st(p, C_BW, bw as u64)
+        st(p, C_BH, bh as u64)
+        st(p, C_OX, ((wx as i64) + (used[0] as i64) - ax) as% u64)
+        st(p, C_OY, ((wy as i64) + (used[1] as i64) - ay) as% u64)
+        covruns.runs_pack(p + C_RUNS, ra, used[0], used[1], bw, bh, cnt[0])
+    }
+}
+
+// THE WRITE-BACK of a kept block at the anchor (ax, ay) in the colour
+// `col`, with the octets a fresh raster would give. False when the block
+// would start left of or above the canvas -- then the caller rasters afresh
+// (a window cut at the canvas edge is not the picture that was kept).
+fn cov_fill(cv: *mut canvas.Canvas, e: u64, ax: i64, ay: i64, col: u32) -> bool {
+    unsafe {
+        let p: u64 = fcache.fc_payload(e)
+        let bw: usize = ld(p, C_BW) as usize
+        let bh: usize = ld(p, C_BH) as usize
+        let px: i64 = ax + (ld(p, C_OX) as% i64)
+        let py: i64 = ay + (ld(p, C_OY) as% i64)
+        if px < 0 || py < 0 {
+            return false
+        }
+        if bw == 0 || bh == 0 {
+            return true // nothing of it carries ink
+        }
+        // nothing of it inside the clip: done (the fill would find no pixel)
+        if (px + bw as i64) as f64 <= canvas.clip_x0(cv) || (px as f64) >= canvas.clip_x1(cv) ||
+        (py + bh as i64) as f64 <= canvas.clip_y0(cv) || (py as f64) >= canvas.clip_y1(cv) {
+            return true
+        }
+        runfill.canvas_fill_runs(cv, p + C_RUNS, bh, px as usize, py as usize, col)
+        return true
+    }
+}
