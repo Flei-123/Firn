@@ -794,6 +794,10 @@ build menuview
 "$W/menuview"
 "$FIRNC" --opt-level=release-fast -o "$W/menuview_fast" tools/fui/menuview_main.fi
 bash tools/fui/frame_budget.sh "$W/menuview_fast" speed
+# r169: a menu taller than the window scrolls (arrows, wheel, hint strips); on a
+# right-to-left page rows are mirrored and submenus open to the left.
+build menuscroll
+"$W/menuscroll"
 # r168: the menu in windows of its own, on a real X server: it reaches OUT of
 # the program's window; keys, hover, a click, Esc, a submenu window, Shift+F10.
 # (Needs Xvfb, xdotool, xwd, PIL; else SKIP.)

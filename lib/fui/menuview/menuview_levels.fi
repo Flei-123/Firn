@@ -10,6 +10,14 @@ import fui.menuview.menuview_build
 import fui.menuview.menuview_metrics
 import fui.menuview.menuview_model
 import fui.menuview.menuview_paint
+import fui.menuview.menuview_scroll
+import fui.style
+
+// Right to left is laid out in a mirrored world: the x of a box of width `w`
+// there and back (its own inverse).
+fn mirrored(x: f64, w: f64, bx: f64, bw: f64) -> f64 {
+    return 2.0 * bx + bw - x - w
+}
 
 // Put level `lv` on the screen: the menu at the request's place, a submenu
 // beside the row of its header.
@@ -28,7 +36,9 @@ fn place_level(v: *mut menuview_model.MenuView, lv: usize) {
         if bh < 40.0 { by = (*v).by
             bh = (*v).bh }
         if lv == 0 {
-            let pl: ctxmenu.Place = ctxmenu.place_popup(ctxmenu.ctx_anchor_x(cm),
+            var ax: f64 = ctxmenu.ctx_anchor_x(cm)
+            if (*v).rtl { ax = mirrored(ax, 0.0, bx, bw) }
+            let pl: ctxmenu.Place = ctxmenu.place_popup(ax,
                 ctxmenu.ctx_anchor_y(cm), ctxmenu.ctx_anchor_alt(cm), (*L).w, (*L).h, bx, by, bw, bh)
             (*L).x = pl.x
             (*L).y = pl.y
@@ -39,12 +49,15 @@ fn place_level(v: *mut menuview_model.MenuView, lv: usize) {
             let hn: usize = scene.scene_find_id(&(*P).sc, (hs + 1) as u32)
             var iy: f64 = (*P).y
             if hn != scene.SCENE_NONE { iy = scene.node_y(&(*P).sc, hn) + (*P).oy }
-            let pl: ctxmenu.Place = ctxmenu.place_submenu((*P).x, (*P).w, iy,
+            var px: f64 = (*P).x
+            if (*v).rtl { px = mirrored(px, (*P).w, bx, bw) }
+            let pl: ctxmenu.Place = ctxmenu.place_submenu(px, (*P).w, iy,
                 menuview_metrics.pt_px(c, (menuview_model.PAD_PT as f64)) + 1.0, menuview_metrics.pt_px(c, menuview_model.OVERLAP_PT), (*L).w, (*L).h,
                 bx, by, bw, bh)
             (*L).x = pl.x
             (*L).y = pl.y
         }
+        if (*v).rtl { (*L).x = mirrored((*L).x, (*L).w, bx, bw) }
         (*L).x = menuview_paint.round_i((*L).x)
         (*L).y = menuview_paint.round_i((*L).y)
         (*L).ox = 0.0
@@ -112,6 +125,53 @@ fn to_overlay(v: *mut menuview_model.MenuView) {
     }
 }
 
+// Does the page say "right to left" where the menu was asked for?
+fn page_is_rtl(v: *mut menuview_model.MenuView) -> bool {
+    unsafe {
+        if (*v).psc == 0 { return false }
+        var node: usize = ctxmenu.ctx_target(menuview_metrics.cmo(v))
+        if node == scene.SCENE_NONE { node = 0 }
+        let st: *mut style.Style = scene.node_style((*v).psc as *mut scene.Scene, node)
+        return style.style_direction(st) == style.DIR_RTL
+    }
+}
+
+// Build and place level `lv`. false when the platform refused its window and
+// the menu went back into the page.
+fn level_up(v: *mut menuview_model.MenuView, lv: usize, parent: usize) -> bool {
+    unsafe {
+        menuview_build.build_level(v, lv, parent)
+        place_level(v, lv)
+        if (*v).top && !surface_level(v, lv) {
+            to_overlay(v)
+            return false
+        }
+        return true
+    }
+}
+
+// Level `lv` up to date: built when new or scrolled, and scrolled to the
+// focused entry when the focus moved.
+fn sync_level(v: *mut menuview_model.MenuView, lv: usize, parent: usize) -> bool {
+    unsafe {
+        let cm: *mut ctxmenu.Ctxm = menuview_metrics.cmo(v)
+        let L: *mut menuview_model.Level = &(*v).lv[lv]
+        if !(*L).on || (*L).parent != parent {
+            (*L).first = 0
+            (*L).foc_seen = ctxmenu.NONE
+            if !level_up(v, lv, parent) { return false }
+        } else if (*L).stale {
+            if !level_up(v, lv, parent) { return false }
+        }
+        let f: usize = ctxmenu.ctx_focus(cm, lv)
+        if f != (*L).foc_seen {
+            (*L).foc_seen = f
+            if menuview_scroll.reveal(cm, L, f) { return level_up(v, lv, parent) }
+        }
+        return true
+    }
+}
+
 // BRING THE PICTURE UP TO DATE with the model: a new menu is built from
 // scratch, an opened submenu gets its level, a closed one loses it. Cheap
 // when nothing changed.
@@ -129,6 +189,7 @@ fn mv_sync(v: *mut menuview_model.MenuView) {
         }
         if ctxmenu.ctx_open_count(cm) != (*v).stamp {
             (*v).stamp = ctxmenu.ctx_open_count(cm)
+            (*v).rtl = page_is_rtl(v)
             var k: usize = 0
             while k < 3 {
                 (*v).lv[k].on = false
@@ -140,15 +201,9 @@ fn mv_sync(v: *mut menuview_model.MenuView) {
         while lv < depth && lv < 3 {
             var parent: usize = ctxmenu.NONE
             if lv > 0 { parent = ctxmenu.ctx_open_path(cm, lv) }
-            if !(*v).lv[lv].on || (*v).lv[lv].parent != parent {
-                menuview_build.build_level(v, lv, parent)
-                place_level(v, lv)
-                if (*v).top && !surface_level(v, lv) {
-                    // no window for it: the whole menu goes back into the page
-                    to_overlay(v)
-                    mv_sync(v)
-                    return
-                }
+            if !sync_level(v, lv, parent) {
+                mv_sync(v)
+                return
             }
             lv = lv + 1
         }

@@ -2,11 +2,13 @@
 // lib/fui/menuview/menuview_input.fi -- hit test and the host glue
 // Part of the fui.menuview split; the public door is lib/fui/menuview.fi (see lib/fui/menuview/README.md).
 
+import fui.action
 import fui.ctxmenu
 import fui.scene
 import fui.menuview.menuview_levels
 import fui.menuview.menuview_metrics
 import fui.menuview.menuview_model
+import fui.menuview.menuview_scroll
 
 // ============================================================ HIT TESTING
 
@@ -85,8 +87,50 @@ fn mv_is_open(ud: u64) -> bool {
     }
 }
 
-// The popup sink's pointer: move = hover, down = press / outside press,
-// wheel and up are consumed. Answer: ctxmenu.CR_* bits.
+// The level under (x, y), the deepest first; 3 = none.
+fn level_at(v: *mut menuview_model.MenuView, x: f64, y: f64) -> usize {
+    unsafe {
+        var lv: usize = (*v).nlev
+        while lv > 0 {
+            lv = lv - 1
+            let L: *mut menuview_model.Level = &(*v).lv[lv]
+            if x >= (*L).x && x < (*L).x + (*L).w && y >= (*L).y && y < (*L).y + (*L).h { return lv }
+        }
+        return 3
+    }
+}
+
+// Scroll level `lv`; submenus hang on rows that move, so they close.
+fn scroll_level(v: *mut menuview_model.MenuView, lv: usize, delta: i64) -> u32 {
+    unsafe {
+        if lv >= 3 { return ctxmenu.CR_CONSUMED }
+        let cm: *mut ctxmenu.Ctxm = menuview_metrics.cmo(v)
+        if !menuview_scroll.scroll_by(cm, &(*v).lv[lv], delta) { return ctxmenu.CR_CONSUMED }
+        while ctxmenu.ctx_depth(cm) > lv + 1 {
+            let r: u32 = ctxmenu.ctx_close_level(cm)
+        }
+        ctxmenu.ctx_mark_changed(cm)
+        menuview_levels.mv_sync(v)
+        return ctxmenu.CR_CONSUMED | ctxmenu.CR_REPAINT
+    }
+}
+
+// A press on a hint strip scrolls one entry (the only way to scroll by touch).
+fn strip_press(v: *mut menuview_model.MenuView, x: f64, y: f64) -> u32 {
+    unsafe {
+        let lv: usize = level_at(v, x, y)
+        if lv >= 3 { return ctxmenu.CR_CONSUMED }
+        let L: *mut menuview_model.Level = &(*v).lv[lv]
+        if (*L).room <= 0.0 { return ctxmenu.CR_CONSUMED }
+        let edge: f64 = ((*L).h - (*L).room) / 2.0
+        if y < (*L).y + edge { return scroll_level(v, lv, 0 - 1) }
+        if y >= (*L).y + (*L).h - edge { return scroll_level(v, lv, 1) }
+        return ctxmenu.CR_CONSUMED
+    }
+}
+
+// The popup sink's pointer: move = hover, down = press / outside press, the
+// wheel scrolls, up is consumed. Answer: ctxmenu.CR_* bits.
 fn mv_pointer(ud: u64, kind: u32, x: f64, y: f64, btn: u32, now: i64) -> u32 {
     unsafe {
         let v: *mut menuview_model.MenuView = ud as *mut menuview_model.MenuView
@@ -102,11 +146,17 @@ fn mv_pointer(ud: u64, kind: u32, x: f64, y: f64, btn: u32, now: i64) -> u32 {
             return r
         }
         if kind == menuview_model.HIT_DOWN {
+            // buttons 4 / 5 are the wheel
+            if btn == 4 as u32 || btn == 5 as u32 {
+                var delta: i64 = menuview_model.WHEEL_ROWS
+                if btn == 4 as u32 { delta = 0 - delta }
+                return scroll_level(v, level_at(v, x + (*v).wox, y + (*v).woy), delta)
+            }
             if btn >= 4 as u32 { return ctxmenu.CR_CONSUMED }
             if s == menuview_model.MV_NONE {
                 return ctxmenu.ctx_press(cm, ctxmenu.NONE, now)
             }
-            if s == menuview_model.MV_PAD { return ctxmenu.CR_CONSUMED }
+            if s == menuview_model.MV_PAD { return strip_press(v, x + (*v).wox, y + (*v).woy) }
             // only the main button activates; another one just points
             if btn != 1 as u32 {
                 return ctxmenu.CR_CONSUMED | ctxmenu.ctx_hover(cm, s, now)
@@ -119,7 +169,12 @@ fn mv_pointer(ud: u64, kind: u32, x: f64, y: f64, btn: u32, now: i64) -> u32 {
 
 fn mv_key(ud: u64, key: u32, mods: u32, now: i64) -> u32 {
     unsafe {
-        return ctxmenu.ctx_key(menuview_metrics.cmo(ud as *mut menuview_model.MenuView), key, mods)
+        let v: *mut menuview_model.MenuView = ud as *mut menuview_model.MenuView
+        var k: u32 = key
+        // right to left: submenus lie to the left, so the arrows swap
+        if (*v).rtl && key == action.SK_LEFT { k = action.SK_RIGHT }
+        if (*v).rtl && key == action.SK_RIGHT { k = action.SK_LEFT }
+        return ctxmenu.ctx_key(menuview_metrics.cmo(v), k, mods)
     }
 }
 
