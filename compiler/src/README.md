@@ -7,6 +7,10 @@ Stage 0 Firn compiler (`firnc`), implemented in Rust with zero external crates.
 - Frontend: `lexer.rs`, `parser.rs`, `modules.rs`, `module_names.rs`, `sema.rs`, `lower.rs`.
 - Sugar: `struct_lit.rs` (literal shorthand, `..base`), `foreach.rs` (`for x in ..`), `coalesce.rs` + `optresolve.rs` (`??`, `?.`, `??=`: parsed as markers, rewritten once types are known; firnc1 twin `lib/firnc1/optsugar.fi`). Gates: `tests/700*.fi`, `tests/neg/`.
   - Tuples (r364): `tuple_sugar.rs` (assignment and parameter patterns, parser only), `match_tuple.rs` (tuple arms of `match`), `value_eq.rs` (`==`, also behind `x in array` in `membership.rs`). Gates: `tests/7404*.fi`, `tests/7406*.fi`, `tools/tuples/run.sh`.
+- Interfaces and generics: `iface.rs` (registry, `impl I for T`, `dyn I`), `iface_default.rs` (default bodies), `iface_generic.rs`
+  (contract of generic interface methods), `generic_method.rs` (solves them per call), `sema_generic.rs` + `mono.rs` (templates and instances).
+  `const_param.rs` (`const N: usize`), `struct_infer.rs` (arguments of generic struct literals), `temp_ref.rs` (`f(&[1, 2])`),
+  `impl_generic.rs` + `iface_instances.rs` (`impl I for Box[T]`). Gates: `tests/76[23]*.fi`, `tests/neg/76[23]*.fi`, `tools/langprobe/generics.probe`.
 - Optimizer: `opt.rs` and focused pass modules (`mem2reg`, `inlining`, `blockorder/`, `superopt/`, `own/`).
   - Proofs for `bce`: `rangecheck.rs` with `constbound.rs`, `cmpfacts.rs`, `bitrange.rs`, `monotone.rs`; loop and function versions:
     `loopver.rs`, `signver.rs` on top of `region.rs`.

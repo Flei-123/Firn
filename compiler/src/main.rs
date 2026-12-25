@@ -89,6 +89,8 @@ mod lsp_symbols;
 mod coalesce;
 mod optresolve;
 mod struct_lit;
+mod temp_ref;
+mod struct_infer;
 mod errors;
 mod extfn;
 mod threading;
@@ -107,6 +109,8 @@ mod gc_lower;
 mod gc_ext;
 mod iface;
 mod iface_default;
+mod iface_generic;
+mod iface_instances;
 mod impl_generic;
 mod impls;
 mod core;
@@ -142,6 +146,7 @@ mod retsink;
 mod fpomit;
 mod zextflow;
 mod bitrange;
+mod const_param;
 mod constbound;
 mod loadsink;
 mod loopentry;
@@ -1378,9 +1383,9 @@ fn run(opts: &Options) -> i32 {
         lambda::apply(&mut prog, &mut dg);
         dargs::finish(&mut prog);
         closure_escape::analyse(&prog);
-        // r742b: generic calls without type arguments that nothing inferred
+        // r742b: generic calls and literals without type arguments that nothing inferred
         if !dg.has_errors() {
-            mono::check_bare_calls(&prog, &mut dg);
+            mono::check_bare_values(&prog, &mut dg);
         }
     }
     tm.mark("mono");

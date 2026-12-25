@@ -523,7 +523,9 @@ impl<'a> Parser<'a> {
                     // r679: constants and operators (`arraylen.rs`)
                     _ => {
                         let e = self.expr();
-                        match crate::arraylen::eval(self.file, &e) {
+                        match crate::const_param::template_length(&e)
+                            .map_or_else(|| crate::arraylen::eval(self.file, &e), Ok)
+                        {
                             Ok(v) => v,
                             // go on to the `]`, or it is reported a second time
                             Err(msg) => {

@@ -68,9 +68,11 @@ use crate::fx::HashSet;
 
 use crate::ast::{Expr, FnDecl, TypeExpr};
 use crate::diag::{Diags, Span};
+use crate::iface_generic;
 use crate::lexer::TokKind;
 use crate::parser::Parser;
 use crate::sema::Checker;
+use crate::sema_generic::{self, TyParam};
 use crate::types::{Type, TypeCtx};
 
 /// Prefix of the internal struct name of an interface value.
@@ -103,7 +105,16 @@ struct Method {
     /// the implementing type and are resolved ONLY PER IMPLEMENTATION; globally
     /// they stay empty, and through `dyn I` the method is not callable.
     has_self: bool,
+    /// `fn m[U](..)`: called statically only, checked by iface_generic.rs
+    own: Vec<TyParam>,
     default: Option<FnDecl>,
+}
+
+/// A method body of an interface, waiting for the types that implement it.
+pub(crate) struct DefaultMethod {
+    pub(crate) method: String,
+    pub(crate) own: Vec<TyParam>,
+    pub(crate) decl: FnDecl,
 }
 
 #[derive(Clone, Debug)]
@@ -148,12 +159,22 @@ thread_local! {
 /// Resets the registry (one per compilation, `parser::reset_hooks`).
 pub(crate) fn hook_reset() {
     crate::assoc::reset();
+    crate::iface_instances::reset();
     REG.with(|r| *r.borrow_mut() = Registry::default());
 }
 
 pub(crate) const SELF_TYPE: &str = "Self";
 
-pub(crate) fn default_methods(iface: &str) -> Vec<(String, FnDecl)> {
+/// Names of all methods of `iface`, and whether each has a default body.
+pub(crate) fn method_names(iface: &str) -> Vec<(String, bool)> {
+    REG.with(|r| {
+        let reg = r.borrow();
+        let found = reg.ifaces.iter().find(|i| i.name == iface);
+        found.map_or_else(Vec::new, |i| i.methods.iter().map(|m| (m.name.clone(), m.default.is_some())).collect())
+    })
+}
+
+pub(crate) fn default_methods(iface: &str) -> Vec<DefaultMethod> {
     REG.with(|r| {
         let reg = r.borrow();
         reg.ifaces
@@ -162,7 +183,10 @@ pub(crate) fn default_methods(iface: &str) -> Vec<(String, FnDecl)> {
             .map(|i| {
                 i.methods
                     .iter()
-                    .filter_map(|m| m.default.clone().map(|d| (m.name.clone(), d)))
+                    .filter_map(|m| {
+                        let decl = m.default.clone()?;
+                        Some(DefaultMethod { method: m.name.clone(), own: m.own.clone(), decl })
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -271,19 +295,9 @@ pub(crate) fn is_base_ty_method(name: &str) -> bool {
     }
 }
 
-/// Does this type expression mention `Self`?
+/// Does this type expression mention `Self`, also as `Self::Item` or `Box[Self]`?
 fn names_self(te: &TypeExpr) -> bool {
-    match te {
-        TypeExpr::Named(n, _) => n == "Self" || crate::assoc::is_self_path(n),
-        TypeExpr::Ptr { inner, .. } => names_self(inner),
-        TypeExpr::Array { elem, .. } => names_self(elem),
-        // Round 58: `Self` may hide in the signature of a function value.
-        TypeExpr::Fn { params, ret, .. } => {
-            params.iter().any(names_self) || ret.as_ref().is_some_and(|t| names_self(t))
-        }
-        // Round TUPLES: `Self` may be an element of a tuple.
-        TypeExpr::Tuple(elems, _) => elems.iter().any(names_self),
-    }
+    crate::generic_method::mentions(te, SELF_TYPE)
 }
 
 // ---------------------------------------------------- Bounds (round 50)
@@ -305,7 +319,10 @@ fn te_text(te: &TypeExpr) -> String {
         TypeExpr::Ptr { mutable, inner, .. } => {
             format!("*{}{}", if *mutable { "mut " } else { "" }, te_text(inner))
         }
-        TypeExpr::Array { elem, len, .. } => format!("[{}; {}]", te_text(elem), len),
+        TypeExpr::Array { elem, len, .. } => {
+            let len = crate::const_param::length_param(*len).unwrap_or_else(|| len.to_string());
+            format!("[{}; {}]", te_text(elem), len)
+        }
         TypeExpr::Fn { params, ret, .. } => {
             let ps: Vec<String> = params.iter().map(te_text).collect();
             match ret {
@@ -330,9 +347,11 @@ fn header_signature(m: &Method) -> String {
         s.push_str(", ");
         s.push_str(&te_text(t));
     }
+    let own: Vec<&str> = m.own.iter().map(|p| p.name.as_str()).collect();
+    let name = if own.is_empty() { m.name.clone() } else { format!("{}[{}]", m.name, own.join(", ")) };
     match &m.ret {
-        None => format!("fn {}({})", m.name, s),
-        Some(r) => format!("fn {}({}) -> {}", m.name, s, te_text(r)),
+        None => format!("fn {}({})", name, s),
+        Some(r) => format!("fn {}({}) -> {}", name, s, te_text(r)),
     }
 }
 
@@ -352,8 +371,8 @@ fn is_generic_instance(ty_name: &str) -> bool {
 /// source; the type argument on the other hand already carries the name
 /// after the module renaming. Hence the same three steps as in `ty_struct`:
 /// equal, `gc <name>`, or ending in `__<name>` (a type from a module).
-fn impl_da(iface: &str, ty_name: &str) -> bool {
-    REG.with(|r| {
+pub(crate) fn implements(iface: &str, ty_name: &str) -> bool {
+    crate::iface_instances::covers(iface, ty_name) || REG.with(|r| {
         r.borrow().impls.iter().any(|u| {
             if u.iface != iface {
                 return false;
@@ -425,7 +444,7 @@ pub(crate) fn bound_check(
             return false;
         }
     };
-    if impl_da(iface, &ty_name) {
+    if implements(iface, &ty_name) {
         return true;
     }
     // No `impl I for T`. Now the useful message: which methods of the
@@ -438,7 +457,9 @@ pub(crate) fn bound_check(
             missing.push(header_signature(m));
         }
     }
-    let note = if methods.is_empty() {
+    let note = if crate::iface_instances::declared(iface, &ty_name) {
+        format!("'impl {} for ..' does not apply: its bounds are not met by '{}'", iface, ty_name)
+    } else if methods.is_empty() {
         format!("'{}' has no method; only 'impl {} for {}' is missing", iface, iface, ty_name)
     } else if missing.is_empty() {
         format!(
@@ -663,10 +684,17 @@ fn method_head(p: &mut Parser, iface: &str) -> Option<Method> {
         Some(x) => x,
         None => return None,
     };
-    if p.at(&TokKind::LBracket) {
-        p.error_here("an interface method cannot be generic in this stage");
-        return None;
+    let own = if p.at(&TokKind::LBracket) { p.generic_params()? } else { Vec::new() };
+    if own.is_empty() {
+        return method_signature(p, iface, name, nsp, own);
     }
+    sema_generic::enter_template();
+    let head = method_signature(p, iface, name, nsp, own);
+    sema_generic::leave_template();
+    head
+}
+
+fn method_signature(p: &mut Parser, iface: &str, name: String, nsp: Span, own: Vec<TyParam>) -> Option<Method> {
     if !p.expect(TokKind::LParen, "after the method name") {
         return None;
     }
@@ -721,6 +749,7 @@ fn method_head(p: &mut Parser, iface: &str) -> Option<Method> {
         rtyp: Type::Void,
         resolved: false,
         has_self,
+        own,
         default: None,
     })
 }
@@ -899,6 +928,13 @@ fn resolve_with_self(ck: &mut Checker, te: &TypeExpr, slf: &Type) -> Type {
             }
             ck.tuple_type(&tys)
         }
+        // `Option[Self]`: the implementation wrote the concrete instance
+        TypeExpr::Named(..) if names_self(te) => {
+            let mut map = crate::fx::HashMap::default();
+            map.insert(SELF_TYPE.to_string(), TypeExpr::Named(ck.tcx.name_of(slf), te.span()));
+            let concrete = crate::mono::subst_for_infer(te, &map);
+            ck.resolve_ty(&concrete)
+        }
         _ => ck.resolve_ty(te),
     }
 }
@@ -914,7 +950,8 @@ pub(crate) fn hook_check_impls(ck: &mut Checker) {
             let (done, params, ret, has_self) = REG.with(|r| {
                 let reg = r.borrow();
                 let m = &reg.ifaces[i].methods[k];
-                (m.resolved, m.params.clone(), m.ret.clone(), m.has_self)
+                // the types of `Self` and of own parameters depend on the use
+                (m.resolved, m.params.clone(), m.ret.clone(), m.has_self || !m.own.is_empty())
             });
             if done {
                 continue;
@@ -942,7 +979,13 @@ pub(crate) fn hook_check_impls(ck: &mut Checker) {
             });
         }
     }
-    // 2. Check every implementation.
+    // 2. Check every implementation, those of the instances of generic types included.
+    for (iface, ty, span) in crate::iface_instances::concrete() {
+        let known = REG.with(|r| r.borrow().impls.iter().any(|x| x.iface == iface && x.ty == ty));
+        if !known {
+            remember_impl(iface, ty, span);
+        }
+    }
     let cnt = REG.with(|r| r.borrow().impls.len());
     for u in 0..cnt {
         let (iface, ty, span, checked) = REG.with(|r| {
@@ -1102,6 +1145,11 @@ fn check_impl_am(
     crate::assoc::set_check_ty(ty);
     crate::assoc::check_impl_items(ck, iface, ty, span);
     for m in &methods {
+        if !m.own.is_empty() {
+            let head = iface_generic::Head { own: &m.own, params: &m.params, ret: &m.ret };
+            complete &= iface_generic::check(ck, iface, ty, &m.name, &head, &header_signature(m), span);
+            continue;
+        }
         // With `Self` the types hang off THIS implementation, not off the
         // interface — which is why they are resolved here and not in step 1.
         let (ptypes, rtyp): (Vec<Type>, Type) = if m.has_self {
@@ -1123,12 +1171,14 @@ fn check_impl_am(
             Some(s) => s.clone(),
             None => {
                 complete = false;
+                let generic = iface_generic::template_of(ty, &m.name, span).is_some();
                 ck.dg.error_note(
                     span,
-                    format!(
-                        "'{}' does not implement the method '{}.{}'",
-                        display, iface, m.name
-                    ),
+                    if generic {
+                        format!("'{}.{}' has type parameters, the interface '{}' declares none", display, m.name, iface)
+                    } else {
+                        format!("'{}' does not implement the method '{}.{}'", display, iface, m.name)
+                    },
                     format!("'{}' is expected in the block", signature(ck, m, &ptypes, &rtyp)),
                 );
                 continue;
@@ -1415,6 +1465,17 @@ pub(crate) fn hook_method(
             return Type::Error;
         }
     };
+    if !m.own.is_empty() {
+        for a in &args[1..] {
+            ck.type_out_expr(a);
+        }
+        ck.dg.error_note(
+            nspan,
+            format!("'{}.{}' is generic and therefore not callable via 'dyn {}'", iface, method, iface),
+            format!("call it via a bound: 'fn f[T: {}](x: *T)' — there the type is fixed", iface),
+        );
+        return Type::Error;
+    }
     // OBJECT SAFETY (round 50): a signature containing `Self` is not known to
     // the caller through `dyn I` — which type sits behind it is settled only
     // at run time, and `*Self` would be a different type for each. Such
@@ -1492,7 +1553,7 @@ pub(crate) fn table_targets() -> Vec<String> {
         let mut v = Vec::new();
         for u in reg.impls.iter().filter(|u| u.ok && u.struct_idx != usize::MAX) {
             if let Some(ii) = reg.ifaces.iter().position(|s| s.name == u.iface) {
-                for m in &reg.ifaces[ii].methods {
+                for m in reg.ifaces[ii].methods.iter().filter(|m| m.own.is_empty()) {
                     v.push(format!("{}{}{}", u.prefix, crate::impls::SEP, m.name));
                 }
             }
@@ -1511,17 +1572,18 @@ pub(crate) fn table_targets() -> Vec<String> {
 pub(crate) fn tables_asm() -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let tables: Vec<(String, Vec<String>)> = REG.with(|r| {
+    let tables: Vec<(String, Vec<Option<String>>)> = REG.with(|r| {
         let reg = r.borrow();
         reg.impls
             .iter()
             .filter(|u| u.ok && u.struct_idx != usize::MAX)
             .filter_map(|u| {
                 let ii = reg.ifaces.iter().position(|s| s.name == u.iface)?;
-                let targets: Vec<String> = reg.ifaces[ii]
+                // a generic method has no single function: its slot stays empty (never read)
+                let targets: Vec<Option<String>> = reg.ifaces[ii]
                     .methods
                     .iter()
-                    .map(|m| format!("{}{}{}", u.prefix, crate::impls::SEP, m.name))
+                    .map(|m| m.own.is_empty().then(|| format!("{}{}{}", u.prefix, crate::impls::SEP, m.name)))
                     .collect();
                 Some((table_key(&u.iface, &u.prefix), targets))
             })
@@ -1535,7 +1597,8 @@ pub(crate) fn tables_asm() -> String {
     for (key, targets) in tables {
         let _ = writeln!(out, "{}{}:", TABLE_LABEL, key);
         for z in targets {
-            let _ = writeln!(out, "    .quad {}", crate::codegen_x86::label(&z));
+            let target = z.map_or_else(|| "0".to_string(), |z| crate::codegen_x86::label(&z));
+            let _ = writeln!(out, "    .quad {}", target);
         }
     }
     out

@@ -179,6 +179,9 @@ pub(crate) fn hook_item(p: &mut Parser, prog: &mut Program) -> bool {
             if !matches!(p.toks.get(p.pos + 3).map(|t| &t.kind), Some(TokKind::Ident(_))) {
                 return false;
             }
+            if matches!(p.toks.get(p.pos + 4).map(|t| &t.kind), Some(TokKind::LBracket)) {
+                return crate::impl_generic::hook_item(p);
+            }
             if !matches!(p.toks.get(p.pos + 4).map(|t| &t.kind), Some(TokKind::LBrace)) {
                 return false;
             }
@@ -292,6 +295,7 @@ fn impl_decl(p: &mut Parser, prog: &mut Program, is_for: bool) {
         // first one — the only one that explains anything — drowns in it.
         match method(p, &ty, &ty, tsp, is_for) {
             Some((decl, own)) if !own.is_empty() => {
+                defined.insert(decl.name.clone());
                 crate::generic_method::register(p, &ty, Vec::new(), own, decl)
             }
             Some((decl, _)) => {
@@ -342,12 +346,6 @@ pub(crate) fn method(
     };
     if !p.at(&TokKind::LBracket) {
         return method_rest(p, ty, self_ty, tsp, is_for, name, start, is_unsafe).map(|d| (d, Vec::new()));
-    }
-    if is_for {
-        p.error_here("a method cannot be generic in this stage");
-        p.recovering = false;
-        p.sync_item();
-        return None;
     }
     let own = p.generic_params()?;
     crate::sema_generic::enter_template();

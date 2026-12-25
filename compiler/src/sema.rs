@@ -3248,7 +3248,7 @@ constants declared before it, and '+ - * /'"
         if crate::errors::hook_coerce(self, a, p) {
             return;
         }
-        let t = self.expr(a, Some(p));
+        let t = crate::temp_ref::check_argument(self, a, p).unwrap_or_else(|| self.expr(a, Some(p)));
         // ROUND 70: the ONE widening of the interpolation (see `fmt_target`).
         if self.widen.contains(&a.id)
             && t.is_concrete_int()

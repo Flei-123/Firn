@@ -251,10 +251,13 @@ fn settled_type(tpl: &FnTemplate, d: &TypeExpr, map: &Bindings) -> Option<TypeEx
     (!open).then(|| crate::mono::subst_for_infer(d, map))
 }
 
-fn mentions(t: &TypeExpr, param: &str) -> bool {
+/// Does `t` use the type parameter `param`, also inside `Vec[param]` or as `param::Item`?
+pub(crate) fn mentions(t: &TypeExpr, param: &str) -> bool {
     match t {
         TypeExpr::Named(n, _) => {
-            n == param || generic::instantiation(n).is_some_and(|i| i.args.iter().any(|a| mentions(a, param)))
+            n == param
+                || n.strip_prefix(param).is_some_and(|rest| rest.starts_with(crate::assoc::PATH_SEP))
+                || generic::instantiation(n).is_some_and(|i| i.args.iter().any(|a| mentions(a, param)))
         }
         TypeExpr::Ptr { inner, .. } => mentions(inner, param),
         TypeExpr::Array { elem, .. } => mentions(elem, param),
