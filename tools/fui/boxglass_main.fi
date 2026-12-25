@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/boxglass_main.fi -- GLASS ON ANY BOX: backdrop-filter in a stylesheet and lay.glass, in a window that repaints parts.
+//
+//   boxglass_main check              numbers; exit code 1 on a wrong one
+//   boxglass_main shot <file.png>    the picture of the golden boxglass-<light|opaque>.png (`shot <file> opaque`: no transparency)
+//   boxglass_main bench              BOXGLASS name=.. us=.. lines (taskset -c N)
+//
+// The backdrop is a row of buttons in the first layer of a one-cell grid, the glass boxes lie in the second layer over them.
+import std.rt
+import paint.canvas
+import paint.png
+import html.mem
+import font.metrics
+import fui.app
+import fui.appctl
+import fui.fss.fss_app
+import fui.fss.fss_load
+import fui.glasspane
+import fui.lay
+import fui.painter
+import fui.scene
+import plat.fuiwirt
+import plat.sysfont
+
+const W: usize = 640
+const H: usize = 320
+const FRONT_H: i64 = 160
+const STEP_MS: i64 = 100
+const BENCH_ROUNDS: i64 = 40
+const SHEET: str = "tools/fui/boxglass.fss"
+
+struct Stage {
+    cv: canvas.Canvas,
+    z: painter.Painter,
+    first: usize, // the button behind the pane
+    pane: usize,
+    coded: usize, // the same glass, set with lay.glass
+}
+
+static mut BAD: usize = 0
+static mut CLOCK: i64 = 0
+
+fn say(s: str) {
+    rt.write_everything(1, s.p as u64, s.n)
+}
+
+fn num(v: i64) {
+    var b: rt.Buf = rt.buf_new()
+    rt.buf_push_dec_i64(&b, v)
+    rt.write_everything(1, rt.buf_ptr(&b), rt.buf_len(&b))
+    rt.buf_free(&b)
+}
+
+fn check(ok: bool, what: str) {
+    if !ok { BAD = BAD + 1 }
+    if ok { say("  ok    ") } else { say("  WRONG ") }
+    say(what)
+    say("\n")
+}
+
+fn no_click(a: *mut app.App) {}
+
+fn build(a: *mut app.App, s: *mut Stage) {
+    unsafe {
+        lay.page(a)
+        let layers: usize = appctl.grid(a, "1fr", "1fr")
+        let back: usize = lay.hbox(a)
+        appctl.grid_cell(a, back, 0, 0, 1, 1)
+        lay.gap(a, back, 12, 12)
+        lay.align(a, back, lay.AL_CENTER)
+        (*s).first = app.button(a, "Behind the glass", no_click)
+        var i: usize = 0
+        while i < 8 {
+            fss_app.cls(a, lay.vbox(a), "strip")
+            app.end(a)
+            i = i + 1
+        }
+        app.end(a)
+        let front: usize = lay.hbox(a)
+        appctl.grid_cell(a, front, 0, 0, 1, 1)
+        lay.gap(a, front, 20, 20)
+        lay.pad_all(a, front, 40)
+        lay.size(a, front, W as i64, FRONT_H) // the lower edge of the button stays free for the pointer
+        (*s).pane = fss_app.cls(a, lay.vbox(a), "pane")
+        app.label(a, "Glass", 20)
+        app.end(a)
+        (*s).coded = lay.vbox(a)
+        lay.size(a, (*s).coded, 120, 120)
+        lay.glass(a, (*s).coded, 8, 0x14285A as u32, 89)
+        app.end(a)
+        fss_app.cls(a, lay.vbox(a), "look")
+        app.end(a)
+        fss_app.cls(a, lay.vbox(a), "clear")
+        app.end(a)
+        app.end(a)
+        app.end(a)
+    }
+}
+
+fn stage_open(a: *mut app.App, s: *mut Stage, font: u64) -> bool {
+    unsafe {
+        (*s).cv = canvas.canvas_new()
+        (*s).z = painter.painter_new()
+        if !canvas.canvas_init(&(*s).cv, W, H) || !painter.painter_init(&(*s).z, &(*s).cv, W, H) { return false }
+        painter.painter_set_font(&(*s).z, font)
+        app.app_attach(a as u64, &(*s).z)
+        var ld: fss_load.Loader = fss_load.loader_new()
+        let ok: bool = fss_load.load_file(&ld, SHEET, app.app_sheet(a))
+        fss_load.loader_free(&ld)
+        return ok
+    }
+}
+
+fn frame(a: *mut app.App) {
+    app.app_paint(a as u64, W, H)
+    fuiwirt.host_painted(app.app_host(a))
+    let c: u32 = fuiwirt.host_after_layout(app.app_host(a))
+}
+
+// The next frame of a running transition.
+fn step(a: *mut app.App) {
+    unsafe {
+        CLOCK = CLOCK + STEP_MS
+        fuiwirt.host_tick(app.app_host(a), CLOCK)
+        frame(a)
+    }
+}
+
+fn full_frame(a: *mut app.App) {
+    fuiwirt.host_touch(app.app_host(a))
+    frame(a)
+}
+
+fn pixels(s: *mut Stage) -> *mut u32 {
+    let p: *mut u32 = rt.heap_alloc(W * H * 4) as *mut u32
+    unsafe {
+        var i: usize = 0
+        while i < W * H {
+            *((p as u64 + (i * 4) as u64) as *mut u32) = canvas.canvas_get(&(*s).cv, i % W, i / W)
+            i = i + 1
+        }
+    }
+    return p
+}
+
+fn differing(a: *mut u32, b: *mut u32) -> i64 {
+    unsafe {
+        var n: i64 = 0
+        var i: usize = 0
+        while i < W * H {
+            if *((a as u64 + (i * 4) as u64) as *mut u32) != *((b as u64 + (i * 4) as u64) as *mut u32) { n = n + 1 }
+            i = i + 1
+        }
+        return n
+    }
+}
+
+// How much of the orange strips is still sharp in a row of a node: the largest step of red between two neighbours.
+fn steepest(a: *mut app.App, s: *mut Stage, id: usize) -> i64 {
+    unsafe {
+        let sc: *mut scene.Scene = app.app_scene(a)
+        let y: usize = (scene.node_y(sc, id) + scene.node_h(sc, id) - 20.0) as usize
+        var x: usize = scene.node_x(sc, id) as usize + 4
+        let end: usize = (scene.node_x(sc, id) + scene.node_w(sc, id)) as usize - 4
+        var most: i64 = 0
+        while x + 1 < end {
+            var d: i64 = ((canvas.canvas_get(&(*s).cv, x, y) >> 16) & 255 as u32) as i64 - ((canvas.canvas_get(&(*s).cv, x + 1, y) >> 16) & 255 as u32) as i64
+            if d < 0 { d = 0 - d }
+            if d > most { most = d }
+            x = x + 1
+        }
+        return most
+    }
+}
+
+// The pointer enters or leaves the button behind the glass: only a part is painted, and it must be what a whole frame gives.
+fn check_part(a: *mut app.App, s: *mut Stage, x: f64, y: f64, what: str) {
+    let before: *mut u32 = pixels(s)
+    let m: u32 = fuiwirt.host_pointer_move(app.app_host(a), x, y)
+    frame(a)
+    step(a) // into the hover's fade and past its end
+    step(a)
+    let part: *mut u32 = pixels(s)
+    glasspane.pane_free_all()
+    full_frame(a)
+    let whole: *mut u32 = pixels(s)
+    let wrong: i64 = differing(part, whole)
+    say("        changed ")
+    num(differing(before, whole))
+    say(", wrong ")
+    num(wrong)
+    say("\n")
+    check(differing(before, whole) > 0, "the backdrop changed")
+    check(wrong == 0, what)
+}
+
+fn run_check(a: *mut app.App, s: *mut Stage) {
+    unsafe {
+        full_frame(a)
+        check(glasspane.pane_count() == 2, "two boxes ask for a blur, the named look waits for the theme")
+        check(steepest(a, s, (*s).pane) < 12, "backdrop-filter in the stylesheet blurs the strips")
+        check(steepest(a, s, (*s).coded) < 12, "lay.glass blurs the strips")
+        let cold: usize = glasspane.pane_cold()
+        full_frame(a)
+        check(glasspane.pane_cold() == cold, "an unchanged backdrop is not blurred again")
+        let sc: *mut scene.Scene = app.app_scene(a)
+        let bx: f64 = scene.node_x(sc, (*s).first) + 4.0
+        let by: f64 = scene.node_y(sc, (*s).first) + scene.node_h(sc, (*s).first) - 2.0
+        check_part(a, s, bx, by, "hover behind the glass: the partial repaint equals a whole one")
+        check_part(a, s, bx, 310.0, "hover ends: the partial repaint equals a whole one")
+        glasspane.set_reduced(true)
+        glasspane.pane_free_all()
+        full_frame(a)
+        check(glasspane.pane_count() == 0, "reduced transparency: no pane is made")
+        check(steepest(a, s, (*s).pane) == 0 && steepest(a, s, (*s).coded) == 0, "reduced transparency: the tint is opaque")
+        glasspane.set_reduced(false)
+    }
+}
+
+fn now_us() -> i64 {
+    var ts: [u64; 2] = [0; 2]
+    syscall(228, 1, (&ts[0]) as u64)
+    return (ts[0] as i64) * 1000000 + (ts[1] as i64) / 1000
+}
+
+fn report(name: str, us: i64) {
+    say("BOXGLASS name=")
+    say(name)
+    say(" us=")
+    num(us)
+    say("\n")
+}
+
+fn run_bench(a: *mut app.App, s: *mut Stage) {
+    unsafe {
+        full_frame(a)
+        let sc: *mut scene.Scene = app.app_scene(a)
+        let bx: f64 = scene.node_x(sc, (*s).first) + 4.0
+        let by: f64 = scene.node_y(sc, (*s).first) + scene.node_h(sc, (*s).first) - 2.0
+        var t0: i64 = now_us()
+        var i: i64 = 0
+        while i < BENCH_ROUNDS {
+            let m: u32 = fuiwirt.host_pointer_move(app.app_host(a), bx, by + 100.0 * ((i % 2) as f64))
+            frame(a)
+            i = i + 1
+        }
+        report("hover-behind", (now_us() - t0) / BENCH_ROUNDS)
+        t0 = now_us()
+        i = 0
+        while i < BENCH_ROUNDS {
+            full_frame(a)
+            i = i + 1
+        }
+        report("full-frame-cached", (now_us() - t0) / BENCH_ROUNDS)
+        t0 = now_us()
+        i = 0
+        while i < BENCH_ROUNDS {
+            glasspane.pane_free_all()
+            full_frame(a)
+            i = i + 1
+        }
+        report("full-frame-cold", (now_us() - t0) / BENCH_ROUNDS)
+    }
+}
+
+fn write_shot(s: *mut Stage, path: u64) -> bool {
+    unsafe {
+        var out: mem.Buf = mem.buf_new()
+        mem.buf_init(&out)
+        return png.write_png(&(*s).cv, &out) && rt.write_file(path, mem.buf_ptr(&out) as u64, mem.buf_len(&out))
+    }
+}
+
+#[allow_escape]
+fn main(start: u64) -> i32 {
+    unsafe {
+        if rt.arg_count(start) < 2 {
+            say("boxglass_main check | shot <file.png> [opaque] | bench\n")
+            return 2
+        }
+        let fs: *mut metrics.FontSet = rt.heap_alloc(4096) as *mut metrics.FontSet
+        let s: *mut Stage = rt.heap_alloc(65536) as *mut Stage
+        let a: *mut app.App = app.window("Glass on any box", W, H)
+        if !sysfont.sysfont_load(fs) || !stage_open(a, s, fs as u64) {
+            say("boxglass: no font or a wrong sheet\n")
+            return 3
+        }
+        build(a, s)
+        fuiwirt.host_bind(app.app_host(a))
+        let mode: u8 = rt.ld8(rt.arg_ptr(start, 1), 0)
+        if mode == 115 as u8 && rt.arg_count(start) > 2 {
+            glasspane.set_reduced(rt.arg_count(start) > 3)
+            full_frame(a)
+            if write_shot(s, rt.arg_ptr(start, 2)) { return 0 }
+            return 1
+        }
+        if mode == 98 as u8 {
+            run_bench(a, s)
+            return 0
+        }
+        run_check(a, s)
+        if BAD == 0 {
+            say("BOXGLASS PASSED\n")
+            return 0
+        }
+        say("BOXGLASS FAILED\n")
+        return 1
+    }
+}

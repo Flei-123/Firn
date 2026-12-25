@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/glass/glass_compose.fi -- the finished pane: blurred backdrop, overlay, refraction and mask, and its copy onto the canvas
+// Part of fui.glass; callers outside this folder go through lib/fui/glass.fi (see lib/fui/glass/README.md).
+
+import std.rt
+import paint.canvas
+import fui.glass.glass_area
+import fui.glass.glass_mem
+import fui.glass.glass_look
+import fui.glass.glass_state
+
+// Bilinear sample of the small buffer at (T/16, U/16) region pixels
+// (centres of the full-resolution pixels), result as lanes.
+fn sample_small(sm: u64, sw: i64, sh: i64, flog: i64, tx: i64, ty: i64) -> u64 {
+    let sft: i64 = 4 + flog
+    let msk: i64 = (1 << sft) - 1
+    var i0: i64 = tx >> sft
+    var j0: i64 = ty >> sft
+    var fx: i64 = ((tx & msk) << 8) >> sft
+    var fy: i64 = ((ty & msk) << 8) >> sft
+    if tx < 0 { i0 = 0 - 1 }
+    if ty < 0 { j0 = 0 - 1 }
+    if i0 < 0 {
+        i0 = 0
+        fx = 0
+    }
+    if j0 < 0 {
+        j0 = 0
+        fy = 0
+    }
+    if i0 > sw - 2 {
+        i0 = sw - 2
+        fx = 255
+    }
+    if j0 > sh - 2 {
+        j0 = sh - 2
+        fy = 255
+    }
+    let p00: u64 = glass_mem.expand(glass_mem.ld32(sm + ((j0 * sw + i0) * 4) as u64))
+    let p10: u64 = glass_mem.expand(glass_mem.ld32(sm + ((j0 * sw + i0 + 1) * 4) as u64))
+    let p01: u64 = glass_mem.expand(glass_mem.ld32(sm + (((j0 + 1) * sw + i0) * 4) as u64))
+    let p11: u64 = glass_mem.expand(glass_mem.ld32(sm + (((j0 + 1) * sw + i0 + 1) * 4) as u64))
+    let top: u64 = glass_mem.lerp_lanes(p00, p10, fx as u64)
+    let bot: u64 = glass_mem.lerp_lanes(p01, p11, fx as u64)
+    return glass_mem.lerp_lanes(top, bot, fy as u64)
+}
+
+// overlay over backdrop (lanes), no coverage
+fn shade(bl: u64, o: u32) -> u64 {
+    let oa: u64 = (o >> 24) as u64
+    return glass_mem.expand(o) + glass_mem.scale255(bl, 255 - oa)
+}
+
+// The canvas pixels of the pane that show small pixels of `s`: the bilinear stretch reads one neighbour, the refraction
+// `disp` pixels more.
+fn shown_area(v: *mut glass_state.View, s: glass_area.Area, disp: i64) -> glass_area.Area {
+    unsafe {
+        let r: glass_area.Area = glass_state.region_of(v)
+        let f: i64 = 1 << (*v).flog
+        let a: glass_area.Area = glass_area.area_new(r.x0 + s.x0 * f, r.y0 + s.y0 * f, r.x0 + s.x1 * f, r.y0 + s.y1 * f)
+        return glass_area.cut(glass_area.grow(a, f + disp + 1), glass_state.pane_area(v))
+    }
+}
+
+// Which small column and which 8 bit weight every output column [x0, x1) reads.
+fn column_table(g: *mut glass_state.Glass, x0: i64, x1: i64) {
+    unsafe {
+        let v: *mut glass_state.View = &(*g).at
+        let f: i64 = 1 << (*v).flog
+        let xt: u64 = (*g).xt.p
+        var x: i64 = x0
+        while x < x1 {
+            let t2: i64 = 2 * ((*v).pad + x) + 1 - f
+            var i0: i64 = t2 / (2 * f)
+            var wx: i64 = ((t2 - i0 * 2 * f) * 256) / (2 * f)
+            if i0 > (*v).ssw - 2 {
+                i0 = (*v).ssw - 2
+                wx = 255
+            }
+            glass_mem.st32(xt + (x * 8) as u64, i0 as u32)
+            glass_mem.st32(xt + (x * 8 + 4) as u64, wx as u32)
+            x = x + 1
+        }
+    }
+}
+
+// The small row that output row `y` reads, interpolated between its two neighbours, for the small columns [i0, i1).
+fn stretch_row(g: *mut glass_state.Glass, y: i64, i0: i64, i1: i64) {
+    unsafe {
+        let v: *mut glass_state.View = &(*g).at
+        let f: i64 = 1 << (*v).flog
+        let t2: i64 = 2 * ((*v).pad + y) + 1 - f
+        var j0: i64 = t2 / (2 * f)
+        var wy: i64 = ((t2 - j0 * 2 * f) * 256) / (2 * f)
+        if j0 > (*v).ssh - 2 {
+            j0 = (*v).ssh - 2
+            wy = 255
+        }
+        let ra: u64 = (*g).sm.p + (j0 * (*v).ssw * 4) as u64
+        let rb: u64 = ra + ((*v).ssw * 4) as u64
+        let vrow: u64 = (*g).vrow.p
+        var i: i64 = i0
+        while i < i1 {
+            glass_mem.st64(vrow + (i * 8) as u64, glass_mem.lerp_lanes(glass_mem.expand(glass_mem.ld32(ra + (i * 4) as u64)),
+                    glass_mem.expand(glass_mem.ld32(rb + (i * 4) as u64)), wy as u64))
+            i = i + 1
+        }
+    }
+}
+
+fn stretched_at(g: *mut glass_state.Glass, px: i64) -> u64 {
+    unsafe {
+        let at: u64 = glass_mem.ld64((*g).xt.p + (px * 8) as u64)
+        let a: u64 = (*g).vrow.p + (at & 0xFFFFFFFF) * 8
+        return glass_mem.lerp_lanes(glass_mem.ld64(a), glass_mem.ld64(a + 8), at >> 32)
+    }
+}
+
+// The backdrop at (px, y) looked up `dd` further outside: along the rim the glass bends it, and there it is less blurred.
+fn refracted_at(g: *mut glass_state.Glass, px: i64, y: i64, dd: u32, disp16: i64) -> u64 {
+    unsafe {
+        let v: *mut glass_state.View = &(*g).at
+        let dx: i64 = ((dd & 0xFFFF) as i64) - 32768
+        let dy: i64 = ((dd >> 16) as i64) - 32768
+        let tx: i64 = 16 * ((*v).pad + px) + 8 + dx
+        let ty: i64 = 16 * ((*v).pad + y) + 8 + dy
+        let half: i64 = 8 << (*v).flog
+        let soft: u64 = sample_small((*g).sm.p, (*v).ssw, (*v).ssh, (*v).flog, tx - half, ty - half)
+        if (*v).flog < 1 { return soft }
+        let clear: u64 = sample_small((*g).sharp.p, (*v).ssw * 2, (*v).ssh * 2, (*v).flog - 1, tx - half / 2, ty - half / 2)
+        let m: i64 = glass_area.most(glass_mem.abs_i(dx), glass_mem.abs_i(dy))
+        let mix: i64 = (glass_area.least((m * 256) / (disp16 + 1), 255) * 220) >> 8
+        return glass_mem.lerp_lanes(soft, clear, mix as u64)
+    }
+}
+
+// Pixels [s0, s1) of row `y` with everything a pixel can have: overlay, refraction, soft mask.
+fn compose_soft(g: *mut glass_state.Glass, p: *mut glass_look.Params, y: i64, s0: i64, s1: i64) {
+    unsafe {
+        let plain: bool = glass_look.is_plain(p)
+        var px: i64 = s0
+        while px < s1 {
+            let idx: u64 = (y * (*g).at.w + px) as u64
+            var dd: u32 = 0
+            if !plain { dd = glass_mem.ld32((*g).dxy.p + idx * 4) }
+            var c: u64 = 0
+            if dd != 0 {
+                c = refracted_at(g, px, y, dd, (*p).disp * 16)
+            } else {
+                c = stretched_at(g, px)
+            }
+            if !plain { c = shade(c, glass_mem.ld32((*g).ov.p + idx * 4)) }
+            let cov: u64 = glass_mem.ld8((*g).cov.p + idx) as u64
+            if cov != 255 { c = glass_mem.scale255(c, cov) }
+            glass_mem.st32((*g).res.p + idx * 4, glass_mem.compress(c))
+            px = px + 1
+        }
+    }
+}
+
+// Pixels [s0, s1) of row `y` inside the opaque run: no mask, no refraction.
+fn compose_run(g: *mut glass_state.Glass, p: *mut glass_look.Params, y: i64, s0: i64, s1: i64) {
+    unsafe {
+        let xt: u64 = (*g).xt.p
+        let vrow: u64 = (*g).vrow.p
+        let row: u64 = (y * (*g).at.w * 4) as u64
+        let res: u64 = (*g).res.p + row
+        var px: i64 = s0
+        if glass_look.is_plain(p) {
+            while px < s1 {
+                let at: u64 = glass_mem.ld64(xt + (px * 8) as u64)
+                let a: u64 = vrow + (at & 0xFFFFFFFF) * 8
+                let wx: u64 = at >> 32
+                glass_mem.st32(res + (px * 4) as u64,
+                    glass_mem.compress(((glass_mem.ld64(a) * (256 - wx) + glass_mem.ld64(a + 8) * wx) >> 8) & glass_mem.LANE))
+                px = px + 1
+            }
+            return
+        }
+        let ov: u64 = (*g).ov.p + row
+        while px < s1 {
+            let at: u64 = glass_mem.ld64(xt + (px * 8) as u64)
+            let a: u64 = vrow + (at & 0xFFFFFFFF) * 8
+            let wx: u64 = at >> 32
+            let bl: u64 = ((glass_mem.ld64(a) * (256 - wx) + glass_mem.ld64(a + 8) * wx) >> 8) & glass_mem.LANE
+            glass_mem.st32(res + (px * 4) as u64, glass_mem.compress(shade(bl, glass_mem.ld32(ov + (px * 4) as u64))))
+            px = px + 1
+        }
+    }
+}
+
+// Compose the canvas pixels `a` of the pane into `res`.
+fn compose(g: *mut glass_state.Glass, p: *mut glass_look.Params, a: glass_area.Area) {
+    unsafe {
+        let v: *mut glass_state.View = &(*g).at
+        let x0: i64 = a.x0 - (*v).x
+        let x1: i64 = a.x1 - (*v).x
+        column_table(g, x0, x1)
+        let i0: i64 = glass_mem.ld32((*g).xt.p + (x0 * 8) as u64) as i64
+        let i1: i64 = glass_mem.ld32((*g).xt.p + ((x1 - 1) * 8) as u64) as i64 + 2
+        var y: i64 = a.y0 - (*v).y
+        while y < a.y1 - (*v).y {
+            stretch_row(g, y, i0, i1)
+            var xa: i64 = x1
+            var xb: i64 = x1
+            opaque_run(g, y, x0, x1, &xa, &xb)
+            compose_soft(g, p, y, x0, xa)
+            compose_run(g, p, y, xa, xb)
+            compose_soft(g, p, y, xb, x1)
+            y = y + 1
+        }
+    }
+}
+
+// The part of the opaque run of row `y` inside [x0, x1); without one xa = xb = x1.
+fn opaque_run(g: *mut glass_state.Glass, y: i64, x0: i64, x1: i64, xa: *mut i64, xb: *mut i64) {
+    unsafe {
+        let sp: u64 = (*g).span.p + (y * 8) as u64
+        let a: i64 = glass_area.most(glass_mem.ld32(sp) as i64, x0)
+        let b: i64 = glass_area.least(glass_mem.ld32(sp + 4) as i64, x1)
+        if b <= a {
+            *xa = x1
+            *xb = x1
+            return
+        }
+        *xa = a
+        *xb = b
+    }
+}
+
+// ------------------------------------------------------------------ THE BLIT
+
+// The finished pane onto `dst`, inside the canvas and its clip: a partial repaint must not cover content outside its
+// rectangle, that content is not painted again.
+fn blit(g: *mut glass_state.Glass, dst: *mut canvas.Canvas) {
+    unsafe {
+        let v: *mut glass_state.View = &(*g).at
+        var cx0: usize = 0
+        var cy0: usize = 0
+        var cx1: usize = canvas.canvas_width(dst)
+        var cy1: usize = canvas.canvas_height(dst)
+        canvas.canvas_clip_pixels(dst, &cx0, &cy0, &cx1, &cy1)
+        let a: glass_area.Area = glass_area.cut(glass_state.pane_area(v), glass_area.area_new(cx0 as i64, cy0 as i64, cx1 as i64, cy1 as i64))
+        let masked: bool = canvas.canvas_clip_masked(dst)
+        let cw: i64 = canvas.canvas_width(dst) as i64
+        var y: i64 = a.y0
+        while y < a.y1 {
+            let row: u64 = canvas.canvas_pixels(dst) as u64 + (y * cw * 4) as u64
+            var xa: i64 = 0
+            var xb: i64 = 0
+            opaque_run(g, y - (*v).y, a.x0 - (*v).x, a.x1 - (*v).x, &xa, &xb)
+            if masked {
+                blend_masked(g, dst, y, a.x0 - (*v).x, a.x1 - (*v).x)
+            } else {
+                let res: u64 = (*g).res.p + ((y - (*v).y) * (*v).w * 4) as u64
+                blend(res, row, (*v).x, a.x0 - (*v).x, xa)
+                rt.mem_copy(row + (((*v).x + xa) * 4) as u64, res + (xa * 4) as u64, ((xb - xa) * 4) as usize)
+                blend(res, row, (*v).x, xb, a.x1 - (*v).x)
+            }
+            y = y + 1
+        }
+    }
+}
+
+fn over(q: u64, src: u64, alpha: u64) {
+    glass_mem.st32(q, glass_mem.compress(src + glass_mem.scale255(glass_mem.expand(glass_mem.ld32(q)), 255 - alpha)))
+}
+
+fn blend(res: u64, row: u64, x: i64, s0: i64, s1: i64) {
+    var px: i64 = s0
+    while px < s1 {
+        let s: u32 = glass_mem.ld32(res + (px * 4) as u64)
+        if (s >> 24) != 0 { over(row + ((x + px) * 4) as u64, glass_mem.expand(s), (s >> 24) as u64) }
+        px = px + 1
+    }
+}
+
+fn blend_masked(g: *mut glass_state.Glass, dst: *mut canvas.Canvas, y: i64, s0: i64, s1: i64) {
+    unsafe {
+        let v: *mut glass_state.View = &(*g).at
+        let res: u64 = (*g).res.p + ((y - (*v).y) * (*v).w * 4) as u64
+        let row: u64 = canvas.canvas_pixels(dst) as u64 + (y * (canvas.canvas_width(dst) as i64) * 4) as u64
+        var px: i64 = s0
+        while px < s1 {
+            let x: i64 = (*v).x + px
+            let m: u64 = (canvas.clip_factor(dst, x as usize, y as usize) * 255.0 + 0.5) as u64
+            let s: u64 = glass_mem.scale255(glass_mem.expand(glass_mem.ld32(res + (px * 4) as u64)), m)
+            over(row + (x * 4) as u64, s, s >> 48)
+            px = px + 1
+        }
+    }
+}

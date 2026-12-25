@@ -1,50 +1,69 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/fui/glasspane.fi -- GLASS FOR THE SURFACES THAT FLOAT: dialog, menu,
-// title bar, tooltip.
+// lib/fui/glasspane.fi -- THE ONE WAY TO A GLASS SURFACE: every box, menu, dialog, title bar and tooltip.
 //
-// glass.fi is the engine (blur, tint, cache). THIS file is the glue the
-// widgets call, so that every surface asks the same question the same way:
+// glass.fi is the engine (blur, tint, cache). THIS file is what a painter calls, and it does not know who calls: a surface
+// says where it is and what its glass looks like (glass.Params), nothing else.
 //
-//     if glasspane.pane(c, glasspane.SLOT_TIP, x, y, w, h, r, glass.KIND_ACRYLIC) {
-//         // glass is painted: paint only the rim / content, NOT the flat fill
+//     var look: glass.Params = glasspane.style_look(m, st)                  // backdrop-filter of a box
+//     var look: glass.Params = glasspane.theme_look(m, glass.KIND_ACRYLIC)  // the theme's glass for a floating surface
+//     if glasspane.pane(z, x, y, w, h, r, &look) {
+//         // glass is painted: paint the tint / rim / content
 //     } else {
-//         // glass is off (theme token Shape.glass == 0, the default):
-//         // paint the flat fill as before
+//         // no glass (theme level 0, reduced transparency, no memory): paint an opaque fill
 //     }
 //
-// The level comes from the theme (`glass = 0|1|2` in a theme file, see
-// themefile.fi). Level 0 returns false BEFORE any memory is touched, so a
-// theme without glass costs one load and one compare per surface.
+// Something that belongs UNDER the pane but must not be seen THROUGH it (the box's own shadow) goes between `open` and
+// `close`; `pane` is both in one.
 //
-// Every slot owns one `glass.Glass` (heap, created on first use) so that
-// the cached pane of the menu is not thrown away by the tooltip.
+// WHO OWNS THE CACHE. The panes live in one pool, found again by place and look. A pane that moved or was resized since the
+// last frame takes its old entry, a new one a free entry, and beyond POOL_BYTES the pane unused for longest makes room.
+// There is no slot to name and none to add for a new kind of surface (gate: tools/fui/glass_gate.sh).
+//
+// PARTIAL REPAINT. Only the damaged rectangle is painted anew, and only there the canvas shows backdrop; everywhere else it
+// shows the finished frame. The window says so with `fresh_only`, and asks with `take_spill` which pixels outside that
+// rectangle need a repaint too (the blur carries a change further than the damage).
 import std.rt
 import paint.canvas
 import fui.theme
 import fui.glass
-import fui.render
 import fui.painter
 import fui.gpu
-import fui.effect
+import fui.style
 
 export {
-    pane, pane_cv, frost_panes, pane_active, pane_free_all, pane_cold, pane_hits,
-    set_reduced, reduced, kind_of, pane_level,
-    SLOT_MENU, SLOT_SUB, SLOT_MODAL, SLOT_TITLE, SLOT_TIP, SLOT_COUNT,
+    theme_look, style_look, look_on, open, close, pane,
+    set_reduced, reduced, frame, fresh_only, fresh_all, take_spill,
+    pane_count, pane_cold, pane_hits, pane_bytes, pane_free_all, POOL_MAX, POOL_BYTES,
 }
 
-const SLOT_MENU: usize = 0
-const SLOT_SUB: usize = 1
-const SLOT_MODAL: usize = 2
-const SLOT_TITLE: usize = 3
-const SLOT_TIP: usize = 4
-const SLOT_COUNT: usize = 5
+const POOL_MAX: usize = 64
+const POOL_BYTES: usize = 67108864
+const NO_PANE: usize = 0
+const PER_MILLE: i64 = 1000
 
-static mut G_SLOT: [u64; 5] = [0; 5]
+struct Entry {
+    g: glass.Glass,
+    live: bool,
+    radius: i64,
+    sig: u64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    frame: u64, // the frame that used it last
+    turn: u64, // its place in the order of use
+}
 
-// REDUCED TRANSPARENCY (system setting: GNOME enable-transparency off / Windows "Transparency effects" off / high contrast). While it
-// is set every surface gets the flat opaque fill: `pane`, `pane_active` and `frost_panes` answer "no glass" BEFORE any memory is touched
-// (the cached panes stay allocated, so switching back is free). The theme token stays as the user wrote it.
+static mut G_POOL: u64 = 0 // POOL_MAX entries on the heap, allocated with the first pane
+static mut G_FRAME: u64 = 1
+static mut G_TURN: u64 = 0
+static mut G_FRESH_ON: bool = false
+static mut G_FRESH: [i64; 4] = [0; 4]
+static mut G_SPILL: [i64; 4] = [0; 4]
+
+// REDUCED TRANSPARENCY (system setting: GNOME enable-transparency off / Windows "Transparency effects" off / high contrast).
+// While it is set every look is "off" BEFORE any memory is touched (the cached panes stay allocated, so switching back is
+// free). The theme token stays as the user wrote it.
 static mut G_REDUCED: bool = false
 
 fn set_reduced(on: bool) {
@@ -55,165 +74,286 @@ fn reduced() -> bool {
     return G_REDUCED
 }
 
-// The look of the dialogs and menus: theme token Shape.glass_kind (0 acrylic, 1 liquid glass). `dflt` is used for 0.
-fn kind_of(c: *mut render.Ctx, dflt: usize) -> usize {
+// ------------------------------------------------------------- THE LOOK
+
+fn look_off() -> glass.Params {
+    return glass.glass_params(glass.KIND_ACRYLIC, glass.GLASS_OFF, false)
+}
+
+fn look_on(look: *mut glass.Params) -> bool {
     unsafe {
-        if (*theme.theme_shape(render.ctx_theme(c))).glass_kind == 1 {
-            return glass.KIND_LIQUID
-        }
-        return dflt
+        return (*look).level != glass.GLASS_OFF
     }
 }
 
-// The effective level: the theme's, or 0 while transparency is reduced.
-fn pane_level(c: *mut render.Ctx) -> usize {
-    if G_REDUCED {
-        return 0
+// The glass the theme gives a floating surface: level from the token `glass`, and `glass_kind = 1` turns acrylic into
+// liquid glass. `kind` is what the surface wants by default.
+fn theme_look(m: *mut theme.Theme, kind: usize) -> glass.Params {
+    unsafe {
+        let level: usize = glass.glass_level_of(m)
+        if G_REDUCED || level == glass.GLASS_OFF { return look_off() }
+        var k: usize = kind
+        if kind == glass.KIND_ACRYLIC && (*theme.theme_shape(m)).glass_kind == 1 { k = glass.KIND_LIQUID }
+        return glass.glass_params(k, level, theme.theme_is_dark(m))
     }
-    return glass.glass_level_of(render.ctx_theme(c))
 }
 
-fn glass_size() -> usize {
+// The glass a box asks for itself (style.SF_BACKDROP). A named look follows the theme; a blur is the box's own and does not
+// need the theme token.
+fn style_look(m: *mut theme.Theme, st: *mut style.Style) -> glass.Params {
     unsafe {
-        var probe: [glass.Glass; 2] = [glass.glass_new(); 2]
+        let want: u32 = style.style_backdrop(st)
+        if want == style.BACKDROP_NONE || G_REDUCED { return look_off() }
+        if want == style.BACKDROP_ACRYLIC { return theme_look(m, glass.KIND_ACRYLIC) }
+        if want == style.BACKDROP_MICA { return theme_look(m, glass.KIND_MICA) }
+        if want == style.BACKDROP_LIQUID { return theme_look(m, glass.KIND_LIQUID) }
+        let sigma: f64 = theme.theme_px(m, (*st).bd_blur as usize) as f64
+        return glass.blur_params(sigma, ((*st).bd_sat as i64) * glass.SAT_ONE / PER_MILLE)
+    }
+}
+
+// ------------------------------------------------------------- THE POOL
+
+fn entry_size() -> usize {
+    unsafe {
+        var probe: [Entry; 2] = [entry_new(); 2]
         return ((&probe[1]) as usize) - ((&probe[0]) as usize)
     }
 }
 
-fn slot_glass(slot: usize) -> *mut glass.Glass {
+fn entry_new() -> Entry {
+    return Entry { g: glass.glass_new(), live: false, radius: 0, sig: 0, x: 0, y: 0, w: 0, h: 0, frame: 0, turn: 0 }
+}
+
+fn entry(i: usize) -> *mut Entry {
     unsafe {
-        if slot >= SLOT_COUNT {
-            return 0 as u64 as *mut glass.Glass
+        return (G_POOL + (i * entry_size()) as u64) as *mut Entry
+    }
+}
+
+fn pool_ready() -> bool {
+    unsafe {
+        if G_POOL != 0 { return true }
+        G_POOL = rt.heap_alloc(POOL_MAX * entry_size())
+        if G_POOL == 0 { return false }
+        var i: usize = 0
+        while i < POOL_MAX {
+            *entry(i) = entry_new()
+            i = i + 1
         }
-        if G_SLOT[slot] == 0 {
-            let p: u64 = rt.heap_alloc(glass_size())
-            if p == 0 {
-                return 0 as u64 as *mut glass.Glass
+        return true
+    }
+}
+
+fn is_exact(e: *mut Entry, w: *mut Entry) -> bool {
+    unsafe {
+        return (*e).x == (*w).x && (*e).y == (*w).y && (*e).w == (*w).w && (*e).h == (*w).h && (*e).sig == (*w).sig &&
+        (*e).radius == (*w).radius
+    }
+}
+
+// The same pane, moved or resized since the last frame.
+fn is_kin(e: *mut Entry, w: *mut Entry) -> bool {
+    unsafe {
+        if (*e).frame == G_FRAME || (*e).sig != (*w).sig { return false }
+        return ((*e).w == (*w).w && (*e).h == (*w).h) || ((*e).x == (*w).x && (*e).y == (*w).y)
+    }
+}
+
+// The entry for the pane described by `want`: its own, its old one, a free one, the one unused for longest -- in this order.
+fn find(want: *mut Entry) -> *mut Entry {
+    unsafe {
+        var kin: usize = POOL_MAX
+        var free: usize = POOL_MAX
+        var oldest: usize = POOL_MAX
+        var i: usize = 0
+        while i < POOL_MAX {
+            let e: *mut Entry = entry(i)
+            if !(*e).live {
+                if free == POOL_MAX { free = i }
+            } else {
+                if is_exact(e, want) { return e }
+                if kin == POOL_MAX && is_kin(e, want) { kin = i }
+                if oldest == POOL_MAX || (*e).turn < (*entry(oldest)).turn { oldest = i }
             }
-            let g: *mut glass.Glass = p as *mut glass.Glass
-            *g = glass.glass_new()
-            G_SLOT[slot] = p
+            i = i + 1
         }
-        return G_SLOT[slot] as *mut glass.Glass
+        if kin != POOL_MAX { return entry(kin) }
+        if oldest == POOL_MAX || (free != POOL_MAX && pane_bytes() < POOL_BYTES) { return entry(free) }
+        return entry(oldest)
     }
 }
 
-// The glass level of the context's theme: 0 off, 1 subtle, 2 strong.
-fn pane_active(c: *mut render.Ctx) -> usize {
-    return pane_level(c)
+fn claim(x: i64, y: i64, w: i64, h: i64, radius: i64, sig: u64) -> *mut Entry {
+    unsafe {
+        var want: Entry = entry_new()
+        want.x = x
+        want.y = y
+        want.w = w
+        want.h = h
+        want.radius = radius
+        want.sig = sig
+        let e: *mut Entry = find(&want)
+        if !(*e).live || !is_exact(e, &want) { glass.glass_invalidate(&(*e).g) }
+        (*e).live = true
+        (*e).x = x
+        (*e).y = y
+        (*e).w = w
+        (*e).h = h
+        (*e).radius = radius
+        (*e).sig = sig
+        (*e).frame = G_FRAME
+        G_TURN = G_TURN + 1
+        (*e).turn = G_TURN
+        return e
+    }
 }
 
-// Paint the glass pane at (x, y, w, h) with corner radius r (all window
-// pixels). true = the pane is there. false = paint the flat fill yourself.
-fn pane(c: *mut render.Ctx, slot: usize, x: f64, y: f64, w: f64, h: f64, r: f64, kind: usize) -> bool {
+// ------------------------------------------------- PARTIAL REPAINT AND FRAMES
+
+// A frame (or a partial repaint) begins.
+fn frame() {
+    G_FRAME = G_FRAME + 1
+}
+
+// From here on only the canvas pixels [x0, x1) x [y0, y1) are painted anew and may be read as backdrop.
+fn fresh_only(x0: i64, y0: i64, x1: i64, y1: i64) {
+    G_FRESH_ON = true
+    G_FRESH = [x0, y0, x1, y1]
+}
+
+fn fresh_all() {
+    G_FRESH_ON = false
+}
+
+fn fresh_area() -> glass.Area {
+    if !G_FRESH_ON { return glass.area_all() }
+    return glass.area_new(G_FRESH[0], G_FRESH[1], G_FRESH[2], G_FRESH[3])
+}
+
+// The pixels outside the fresh area that glass changed since the last call (x0, y0, x1, y1): paint them again. False = none.
+fn take_spill(out: *mut [i64; 4]) -> bool {
     unsafe {
-        let level: usize = pane_level(c)
-        if level == 0 {
-            return false
+        if G_SPILL[2] <= G_SPILL[0] { return false }
+        *out = G_SPILL
+        G_SPILL = [0; 4]
+        return true
+    }
+}
+
+fn note_spill(a: glass.Area) {
+    if glass.area_contains(fresh_area(), a) { return }
+    let s: glass.Area = glass.area_join(glass.area_new(G_SPILL[0], G_SPILL[1], G_SPILL[2], G_SPILL[3]), a)
+    G_SPILL = [s.x0, s.y0, s.x1, s.y1]
+}
+
+// ------------------------------------------------------------- THE PANE
+
+// Read the backdrop of the pane at (x, y, w, h) with corner radius r (canvas pixels) and make the pane ready. Nothing is
+// painted yet. 0 = no glass, paint an opaque fill. The backdrop must be painted already.
+fn open(z: *mut painter.Painter, x: f64, y: f64, w: f64, h: f64, r: f64, look: *mut glass.Params) -> u64 {
+    unsafe {
+        let cv: *mut canvas.Canvas = painter.painter_canvas(z)
+        if !look_on(look) || cv as u64 == 0 || w < 1.0 || h < 1.0 || !pool_ready() { return NO_PANE as u64 }
+        let e: *mut Entry = claim(x as i64, y as i64, w as i64, h as i64, r as i64, glass.glass_sig(look))
+        let known: usize = glass.glass_cold(&(*e).g)
+        let g: *mut gpu.Gpu = gpu.gpu_of(cv)
+        let region: glass.Area = on_canvas(cv, e, glass.glass_reach(look) + 2)
+        if g as u64 != 0 { read_back(g, cv, region) }
+        let first: bool = !glass.glass_ready(&(*e).g)
+        let ok: bool = glass.glass_prepare(&(*e).g, cv, (*e).x, (*e).y, (*e).w, (*e).h, (*e).radius, look, glass.HINT_AUTO, fresh_area())
+        if g as u64 != 0 { canvas.canvas_set_gpu(cv, g as u64) }
+        if !ok {
+            (*e).live = false
+            return NO_PANE as u64
         }
-        let cv: *mut canvas.Canvas = painter.painter_canvas(render.ctx_painter(c))
-        if cv as u64 == 0 {
-            return false
+        if glass.glass_cold(&(*e).g) != known {
+            // without a copy to fall back on, the backdrop around the fresh area was read from the finished frame
+            if first { note_spill(region) } else { note_spill(glass.glass_changed(&(*e).g)) }
         }
-        let g: *mut glass.Glass = slot_glass(slot)
+        return e as u64
+    }
+}
+
+// Lay the pane onto the canvas.
+fn close(z: *mut painter.Painter, id: u64) {
+    unsafe {
+        let e: *mut Entry = id as *mut Entry
+        let cv: *mut canvas.Canvas = painter.painter_canvas(z)
+        let g: *mut gpu.Gpu = gpu.gpu_of(cv)
         if g as u64 == 0 {
-            return false
+            glass.glass_blit(&(*e).g, cv)
+            return
         }
-        let dark: bool = theme.theme_is_dark(render.ctx_theme(c))
-        return pane_cv(cv, slot, x, y, w, h, r, kind, level, dark)
+        // the soft corners mix with what was painted since `open`, so the band comes back once more
+        let a: glass.Area = on_canvas(cv, e, 0)
+        read_back(g, cv, a)
+        glass.glass_blit(&(*e).g, cv)
+        gpu.gpu_sw_end(g, cv, a.x0 as i32, a.y0 as i32, a.x1 as i32, a.y1 as i32)
     }
 }
 
-// The pane on a canvas. On a GPU canvas (r264) the band under the pane is read back into the canvas memory, the glass engine (CPU,
-// cached) paints it there with the corners and the rim exactly as on the CPU, and the band goes back up: the same pixels as the CPU
-// path, and a pane whose backdrop did not change costs one read-back + one upload and no blur. The caller paints the backdrop first
-// (on the GPU too: the read-back waits for what was queued).
-#[allow_escape]
-fn pane_cv(cv: *mut canvas.Canvas, slot: usize, x: f64, y: f64, w: f64, h: f64, r: f64, kind: usize,
-    level: usize, dark: bool) -> bool {
+fn pane(z: *mut painter.Painter, x: f64, y: f64, w: f64, h: f64, r: f64, look: *mut glass.Params) -> bool {
+    let id: u64 = open(z, x, y, w, h, r, look)
+    if id == 0 { return false }
+    close(z, id)
+    return true
+}
+
+fn on_canvas(cv: *mut canvas.Canvas, e: *mut Entry, margin: i64) -> glass.Area {
     unsafe {
-        if level == 0 || cv as u64 == 0 {
-            return false
-        }
-        let g: *mut glass.Glass = slot_glass(slot)
-        if g as u64 == 0 {
-            return false
-        }
-        let gg: *mut gpu.Gpu = gpu.gpu_of(cv)
-        if gg as u64 == 0 {
-            return glass.glass_draw(g, cv, x as i64, y as i64, w as i64, h as i64, r as i64,
-                kind, level, dark, glass.HINT_AUTO)
-        }
-        // the glass looks up the backdrop `pad` pixels beyond the pane (blur reach, refraction): that much is read back, only the pane goes up
-        let pr: glass.Params = glass.glass_params(kind, level, dark)
-        let pad: i64 = 2 * pr.rs * ((1 as i64) << pr.flog) + pr.disp + 4 + ((1 as i64) << pr.flog)
-        let cw: i64 = canvas.canvas_width(cv) as i64
-        let ch: i64 = canvas.canvas_height(cv) as i64
-        var ux0: i64 = (x as i64) - 2
-        var uy0: i64 = (y as i64) - 2
-        var ux1: i64 = (x + w) as i64 + 3
-        var uy1: i64 = (y + h) as i64 + 3
-        if ux0 < 0 { ux0 = 0 }
-        if uy0 < 0 { uy0 = 0 }
-        if ux1 > cw { ux1 = cw }
-        if uy1 > ch { uy1 = ch }
-        if ux1 <= ux0 || uy1 <= uy0 {
-            return true
-        }
-        var rx0: i64 = ux0 - pad
-        var ry0: i64 = uy0 - pad
-        var rx1: i64 = ux1 + pad
-        var ry1: i64 = uy1 + pad
-        if rx0 < 0 { rx0 = 0 }
-        if ry0 < 0 { ry0 = 0 }
-        if rx1 > cw { rx1 = cw }
-        if ry1 > ch { ry1 = ch }
-        gpu.gpu_sw_begin(gg, cv, rx0 as i32, ry0 as i32, rx1 as i32, ry1 as i32)
-        let ok: bool = glass.glass_draw(g, cv, x as i64, y as i64, w as i64, h as i64, r as i64,
-            kind, level, dark, glass.HINT_AUTO)
-        gpu.gpu_sw_end(gg, cv, ux0 as i32, uy0 as i32, ux1 as i32, uy1 as i32)
-        return ok
+        let a: glass.Area = glass.area_new((*e).x - margin, (*e).y - margin, (*e).x + (*e).w + margin, (*e).y + (*e).h + margin)
+        return glass.area_cut(a, glass.area_new(0, 0, canvas.canvas_width(cv) as i64, canvas.canvas_height(cv) as i64))
     }
 }
 
-// SEVERAL flat frosted panes of one frame in ONE batch (r264 / W28): `rects` = n * (x, y, w, h) in window pixels, `tints` = n colours
-// (0xAARRGGBB). On a GPU canvas the panes that do not overlap share the render passes (effect.frost_rects: 12 panels 2516 -> 316 passes);
-// on the CPU it is one frost_rect each, the same pixels. Level 0 of the theme paints nothing and returns false (draw the flat fills).
-// The paint is the plain frost (box blur + tint), NOT the glass engine of `pane` (rim, noise, cache): use it for rows of cards / docks /
-// panels that need no rim; the backdrop must be painted before.
-fn frost_panes(c: *mut render.Ctx, rects: *mut f64, tints: *mut u32, n: usize, blur: i64) -> bool {
-    if pane_level(c) == 0 || n == 0 {
-        return false
-    }
-    return effect.frost_rects(render.ctx_painter(c), rects, tints, n, blur)
+// On a GPU canvas the engine works on the canvas memory: the same pixels as on the CPU, at the price of a read-back.
+fn read_back(g: *mut gpu.Gpu, cv: *mut canvas.Canvas, a: glass.Area) {
+    gpu.gpu_sw_begin(g, cv, a.x0 as i32, a.y0 as i32, a.x1 as i32, a.y1 as i32)
 }
 
-fn pane_cold(slot: usize) -> usize {
+// ------------------------------------------------------------- COUNTERS
+
+fn sum_of(what: fn(*mut glass.Glass) -> usize) -> usize {
     unsafe {
-        if slot >= SLOT_COUNT || G_SLOT[slot] == 0 {
-            return 0
+        if G_POOL == 0 { return 0 }
+        var n: usize = 0
+        var i: usize = 0
+        while i < POOL_MAX {
+            n = n + what(&(*entry(i)).g)
+            i = i + 1
         }
-        return glass.glass_cold(G_SLOT[slot] as *mut glass.Glass)
+        return n
     }
 }
 
-fn pane_hits(slot: usize) -> usize {
+// Over all panes since the last pane_free_all: how often one had to be made anew (fully or in part), how often it was taken
+// from the cache as it was, and the memory they hold.
+fn pane_cold() -> usize { return sum_of(glass.glass_cold) }
+fn pane_hits() -> usize { return sum_of(glass.glass_hits) }
+fn pane_bytes() -> usize { return sum_of(glass.glass_alloc_bytes) }
+
+fn pane_count() -> usize {
     unsafe {
-        if slot >= SLOT_COUNT || G_SLOT[slot] == 0 {
-            return 0
+        if G_POOL == 0 { return 0 }
+        var n: usize = 0
+        var i: usize = 0
+        while i < POOL_MAX {
+            if (*entry(i)).live { n = n + 1 }
+            i = i + 1
         }
-        return glass.glass_hits(G_SLOT[slot] as *mut glass.Glass)
+        return n
     }
 }
 
 // Give every cached pane back (a theme change, shutdown).
 fn pane_free_all() {
     unsafe {
+        if G_POOL == 0 { return }
         var i: usize = 0
-        while i < SLOT_COUNT {
-            if G_SLOT[i] != 0 {
-                glass.glass_free(G_SLOT[i] as *mut glass.Glass)
-            }
+        while i < POOL_MAX {
+            glass.glass_free(&(*entry(i)).g)
+            *entry(i) = entry_new()
             i = i + 1
         }
     }

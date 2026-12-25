@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/glass/glass_look.fi -- the look of a pane: presets, a plain CSS-like blur, corner radii
+// Part of fui.glass; callers outside this folder go through lib/fui/glass.fi (see lib/fui/glass/README.md).
+
+import fui.theme
+import fui.glass.glass_mem
+
+const GLASS_OFF: usize = 0
+const GLASS_SUBTLE: usize = 1
+const GLASS_STRONG: usize = 2
+const KIND_ACRYLIC: usize = 0
+const KIND_MICA: usize = 1
+const KIND_LIQUID: usize = 2
+// Blur + saturation of the backdrop and nothing on top (CSS backdrop-filter): the caller paints its own tint over it.
+const KIND_BLUR: usize = 3
+// How sure is the caller about the backdrop?
+//   AUTO    unknown -> compare it with the copy kept in the Glass
+//   SAME    guaranteed unchanged -> not even compared
+//   CHANGED guaranteed changed -> recompute without comparing
+const HINT_AUTO: usize = 0
+const HINT_SAME: usize = 1
+const HINT_CHANGED: usize = 2
+const BLUR_SIGMA_MAX: f64 = 200.0
+// Below this many small pixels per sigma the three box passes miss the wanted radius visibly.
+const SIGMA_SMALL_MIN: f64 = 8.0
+const SAT_ONE: i64 = 256
+const CORNER_COUNT: usize = 4
+
+
+struct Params {
+    kind: usize,
+    level: usize,
+    dark: bool,
+    rs: i64, // box radius at the SMALL resolution
+    flog: i64, // the backdrop is shrunk by 1 << flog
+    tint_r: i64,
+    tint_g: i64,
+    tint_b: i64,
+    tint_a: i64, // 0..255
+    sat: i64, // 256 = unchanged
+    noise: i64, // amplitude 0..255 (2-3 % = 5..8)
+    bevel: i64, // refraction band width in pixels (0 = none)
+    disp: i64, // maximal displacement in pixels
+    rim: i64, // 0..255 alpha of the 1 px rim
+    glow: i64, // 0..255 alpha of the inner highlight
+    sheen: i64, // 0..255 alpha of the top/left sheen
+    exact: bool, // true Gaussian instead of three boxes
+    corner: [i64; 4], // radius per corner in pixels (tl, tr, br, bl), < 0 = the radius of the draw call
+}
+
+fn glass_level_of(m: *mut theme.Theme) -> usize {
+    unsafe {
+        var l: usize = (*m).fo.glass
+        if l > 2 { l = 2 }
+        return l
+    }
+}
+
+fn params_zero() -> Params {
+    return Params { kind: 0, level: 0, dark: false, rs: 1, flog: 0,
+        tint_r: 255, tint_g: 255, tint_b: 255, tint_a: 0, sat: 256, noise: 0,
+        bevel: 0, disp: 0, rim: 0, glow: 0, sheen: 0, exact: false,
+        corner: [0 - 1; 4] }
+}
+
+// The presets. `dark` swaps the tint and calms the highlights.
+fn glass_params(kind: usize, level: usize, dark: bool) -> Params {
+    var p: Params = params_zero()
+    p.kind = kind
+    p.level = level
+    p.dark = dark
+    if level == 0 {
+        return p
+    }
+    let strong: bool = level >= 2
+    if kind == 1 {
+        // MICA: very smooth
+        p.flog = 3
+        p.rs = 4
+        p.tint_a = 80
+        p.sat = 230
+        p.noise = 5
+        if strong {
+            p.rs = 8
+            p.tint_a = 125
+            p.sat = 190
+        }
+    } else if kind == 0 {
+        // ACRYLIC
+        p.flog = 1
+        p.rs = 3
+        p.tint_a = 64
+        p.sat = 280
+        p.noise = 7
+        p.rim = 40
+        if strong {
+            p.flog = 2
+            p.rs = 3
+            p.tint_a = 102
+            p.sat = 320
+            p.noise = 8
+            p.rim = 56
+        }
+    } else {
+        // LIQUID glass
+        p.flog = 1
+        p.rs = 3
+        p.tint_a = 34
+        p.sat = 300
+        p.noise = 5
+        p.bevel = 8
+        p.disp = 4
+        p.rim = 150
+        p.glow = 70
+        p.sheen = 22
+        if strong {
+            p.flog = 2
+            p.rs = 3
+            p.tint_a = 46
+            p.sat = 345
+            p.noise = 6
+            p.bevel = 14
+            p.disp = 10
+            p.rim = 190
+            p.glow = 90
+            p.sheen = 34
+        }
+    }
+    if dark {
+        p.tint_r = 14
+        p.tint_g = 18
+        p.tint_b = 26
+        if kind == 1 {
+            p.tint_a = p.tint_a * 11 / 10
+        } else {
+            p.tint_a = p.tint_a * 17 / 10
+        }
+        if p.tint_a > 230 { p.tint_a = 230 }
+        p.rim = p.rim * 6 / 10
+        p.glow = p.glow * 6 / 10
+        p.sheen = p.sheen * 6 / 10
+        p.sat = p.sat * 9 / 10
+    }
+    return p
+}
+
+// Fingerprint of everything that changes the picture (not the backdrop).
+fn params_sig(p: *mut Params) -> u64 {
+    unsafe {
+        var h: u64 = 1469598103934665603
+        h = (h ^ (*p).kind as u64) *% 1099511628211
+        h = (h ^ (*p).level as u64) *% 1099511628211
+        if (*p).dark { h = (h ^ 7) *% 1099511628211 }
+        h = (h ^ (*p).rs as u64) *% 1099511628211
+        h = (h ^ (*p).flog as u64) *% 1099511628211
+        h = (h ^ (*p).tint_r as u64) *% 1099511628211
+        h = (h ^ (*p).tint_g as u64) *% 1099511628211
+        h = (h ^ (*p).tint_b as u64) *% 1099511628211
+        h = (h ^ (*p).tint_a as u64) *% 1099511628211
+        h = (h ^ (*p).sat as u64) *% 1099511628211
+        h = (h ^ (*p).noise as u64) *% 1099511628211
+        h = (h ^ (*p).bevel as u64) *% 1099511628211
+        h = (h ^ (*p).disp as u64) *% 1099511628211
+        h = (h ^ (*p).rim as u64) *% 1099511628211
+        h = (h ^ (*p).glow as u64) *% 1099511628211
+        h = (h ^ (*p).sheen as u64) *% 1099511628211
+        if (*p).exact { h = (h ^ 11) *% 1099511628211 }
+        var k: usize = 0
+        while k < CORNER_COUNT {
+            h = (h ^ ((*p).corner[k] + 1) as u64) *% 1099511628211
+            k = k + 1
+        }
+        return h
+    }
+}
+
+// A plain blur of `sigma` pixels (the number inside CSS blur()) and a saturation (256 = unchanged).
+fn blur_params(sigma: f64, sat: i64) -> Params {
+    var p: Params = params_zero()
+    p.kind = KIND_BLUR
+    p.level = GLASS_SUBTLE
+    p.sat = sat
+    var s: f64 = sigma
+    if s > BLUR_SIGMA_MAX { s = BLUR_SIGMA_MAX }
+    while p.flog < 3 && s * 0.5 >= SIGMA_SMALL_MIN {
+        s = s * 0.5
+        p.flog = p.flog + 1
+    }
+    // three boxes of width 2r+1 have the variance (2r+1)^2 - 1 over 4
+    p.rs = ((glass_mem.root(4.0 * s * s + 1.0) - 1.0) * 0.5 + 0.5) as i64
+    return p
+}
+
+// Nothing lies over the blurred backdrop: no overlay picture and no displacement map are needed.
+fn is_plain(p: *mut Params) -> bool {
+    unsafe {
+        return (*p).tint_a == 0 && (*p).noise == 0 && (*p).rim == 0 && (*p).glow == 0 && (*p).sheen == 0 && (*p).bevel == 0
+    }
+}
+
+// How far beyond the pane the backdrop is looked up (blur reach, refraction, one small pixel), in pixels.
+fn reach(p: *mut Params) -> i64 {
+    unsafe {
+        let f: i64 = 1 << (*p).flog
+        return 2 * (*p).rs * f + (*p).disp + 2 + f
+    }
+}
+
+fn corner_of(p: *mut Params, k: usize, radius: i64) -> i64 {
+    unsafe {
+        if (*p).corner[k] >= 0 { return (*p).corner[k] }
+        return radius
+    }
+}

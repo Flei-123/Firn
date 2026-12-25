@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/glass/glass_paint.fi -- one pane from backdrop to canvas: what is still right is kept, the rest is made anew
+// Part of fui.glass; callers outside this folder go through lib/fui/glass.fi (see lib/fui/glass/README.md).
+
+import paint.canvas
+import fui.glass.glass_area
+import fui.glass.glass_backdrop
+import fui.glass.glass_compose
+import fui.glass.glass_mem
+import fui.glass.glass_look
+import fui.glass.glass_shape
+import fui.glass.glass_state
+
+fn shape_ready(g: *mut glass_state.Glass, w: i64, h: i64, radius: i64, p: *mut glass_look.Params, sig: u64) -> bool {
+    unsafe {
+        if glass_shape.shape_fits(g, w, h, radius, sig) { return true }
+        (*g).res_ok = false
+        if glass_look.is_plain(p) { return glass_shape.shape_build_plain(g, w, h, radius, p, sig) }
+        return glass_shape.shape_build(g, w, h, radius, p, sig)
+    }
+}
+
+fn has_ring(p: *mut glass_look.Params) -> bool {
+    unsafe {
+        return (*p).bevel > 0 && (*p).disp > 0 && (*p).flog >= 1
+    }
+}
+
+fn buffers_ready(g: *mut glass_state.Glass, ring: bool) -> bool {
+    unsafe {
+        let v: *mut glass_state.View = &(*g).at
+        let small: usize = ((*v).ssw * (*v).ssh * 4) as usize
+        if !glass_mem.mem_need(&(*g).back, (glass_area.size_of_area((*g).seen) * 4) as usize) { return false }
+        if !glass_mem.mem_need(&(*g).raw, small) || !glass_mem.mem_need(&(*g).sm, small) { return false }
+        if !glass_mem.mem_need(&(*g).work, small) || !glass_mem.mem_need(&(*g).tmp, small) { return false }
+        if ring && !glass_mem.mem_need(&(*g).sharp, small * 4) { return false }
+        if !glass_mem.mem_need(&(*g).cols, ((*v).ssw * 8) as usize) || !glass_mem.mem_need(&(*g).vrow, ((*v).ssw * 8) as usize) { return false }
+        return glass_mem.mem_need(&(*g).xt, ((*v).w * 8) as usize) && glass_mem.mem_need(&(*g).res, ((*v).w * (*v).h * 4) as usize)
+    }
+}
+
+// Make the pane at (x, y) w x h ready in `g`, the backdrop taken from `src`. `fresh` is the part of `src` that was painted in
+// this frame and may be read as backdrop. Nothing is painted. False: no memory, or a canvas that lives on the GPU.
+fn glass_prepare(g: *mut glass_state.Glass, src: *mut canvas.Canvas, x: i64, y: i64, w: i64, h: i64, radius: i64,
+    p: *mut glass_look.Params, hint: usize, fresh: glass_area.Area) -> bool {
+    unsafe {
+        if canvas.canvas_gpu(src) != 0 || !canvas.canvas_ok(src) {
+            return false
+        }
+        var v: glass_state.View = glass_state.view_of(src, x, y, w, h, p)
+        if !shape_ready(g, w, h, radius, p, v.sig) {
+            return false
+        }
+        if !glass_state.same_view(&v, &(*g).at) {
+            (*g).res_ok = false
+        }
+        (*g).at = v
+        (*g).seen = glass_area.cut(glass_state.region_of(&v), glass_area.area_new(0, 0, v.cw, v.ch))
+        if glass_area.is_empty((*g).seen) {
+            (*g).res_ok = false
+            return true
+        }
+        let ring: bool = has_ring(p)
+        if !(*g).res_ok && !buffers_ready(g, ring) {
+            return false
+        }
+        renew(g, src, p, ring, hint, fresh)
+        return true
+    }
+}
+
+// Compare the backdrop with the kept copy and make the changed part of the pane anew.
+fn renew(g: *mut glass_state.Glass, src: *mut canvas.Canvas, p: *mut glass_look.Params, ring: bool, hint: usize,
+    fresh: glass_area.Area) {
+    unsafe {
+        let v: *mut glass_state.View = &(*g).at
+        let t0: i64 = glass_state.clock_ns()
+        let diff: glass_area.Area = glass_backdrop.capture(g, src, fresh, hint)
+        if glass_area.is_empty(diff) {
+            (*g).hits = (*g).hits + 1
+            (*g).changed = glass_area.area_none()
+            return
+        }
+        let t1: i64 = glass_state.clock_ns()
+        var small: glass_area.Area = glass_backdrop.small_area(v, (*g).seen, diff)
+        if !(*g).res_ok { small = glass_backdrop.whole_small(v) }
+        glass_backdrop.shrink(g, small, ring)
+        let t2: i64 = glass_state.clock_ns()
+        let soft: glass_area.Area = glass_backdrop.soften(g, small, p)
+        let t3: i64 = glass_state.clock_ns()
+        (*g).changed = glass_compose.shown_area(v, soft, (*p).disp)
+        if !glass_area.is_empty((*g).changed) {
+            glass_compose.compose(g, p, (*g).changed)
+        }
+        (*g).ph[0] = t1 - t0
+        (*g).ph[1] = t2 - t1
+        (*g).ph[2] = t3 - t2
+        (*g).ph[3] = glass_state.clock_ns() - t3
+        (*g).res_ok = true
+        (*g).cold = (*g).cold + 1
+    }
+}
+
+// Lay the prepared pane onto `dst`.
+fn glass_blit(g: *mut glass_state.Glass, dst: *mut canvas.Canvas) {
+    unsafe {
+        if !(*g).res_ok { return }
+        let t0: i64 = glass_state.clock_ns()
+        glass_compose.blit(g, dst)
+        (*g).ph[4] = glass_state.clock_ns() - t0
+    }
+}
+
+// The pane at (x, y) w x h with corner `radius`, the backdrop taken from
+// `src` (compositor: the desktop layer) and the pane painted onto `dst`.
+// `hint`: see HINT_*. Returns false if there is no memory or the canvas
+// belongs to a GPU context (paint a flat fallback then).
+fn glass_draw_from(g: *mut glass_state.Glass, dst: *mut canvas.Canvas, src: *mut canvas.Canvas,
+    x: i64, y: i64, w: i64, h: i64, radius: i64, p: *mut glass_look.Params, hint: usize) -> bool {
+    unsafe {
+        if (*p).level == 0 || w <= 0 || h <= 0 {
+            return true
+        }
+        if canvas.canvas_gpu(dst) != 0 || !canvas.canvas_ok(dst) {
+            return false
+        }
+        if !glass_prepare(g, src, x, y, w, h, radius, p, hint, glass_area.area_all()) {
+            return false
+        }
+        glass_blit(g, dst)
+        return true
+    }
+}
