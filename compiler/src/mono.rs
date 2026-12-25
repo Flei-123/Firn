@@ -572,7 +572,7 @@ fn subst_stmt(s: &mut Stmt, map: &HashMap<String, TypeExpr>, queue: &mut Vec<(St
         }
         Stmt::Expr(e) => subst_expr(e, map, queue),
         Stmt::Block(b) => subst_block(b, map, queue),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 
@@ -705,7 +705,7 @@ fn renumber_stmt(s: &mut Stmt, next: &mut u32) {
         }
         Stmt::Expr(e) => renumber_expr(e, next),
         Stmt::Block(b) => renumber_block(b, next),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 
@@ -872,7 +872,7 @@ fn check_bare_stmt(s: &Stmt, out: &mut BareUses) {
         }
         Stmt::Expr(e) => check_bare_expr(e, out),
         Stmt::Block(b) => check_bare_block(b, out),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 

@@ -81,7 +81,7 @@ pub(crate) fn array_ty(
 
 /// The same for `&[..]`: a reference to that array.
 pub(crate) fn reference_ty(found: (Option<TypeExpr>, Option<TypeExpr>), span: Span) -> (Option<TypeExpr>, Option<TypeExpr>) {
-    let wrap = |t: TypeExpr| TypeExpr::Ptr { mutable: false, inner: Box::new(t), span };
+    let wrap = |t: TypeExpr| TypeExpr::Ptr { mutable: false, reference: true, inner: Box::new(t), span };
     (found.0.map(wrap), found.1.map(wrap))
 }
 

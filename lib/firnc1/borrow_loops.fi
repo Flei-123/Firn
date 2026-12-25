@@ -17,9 +17,11 @@ import borrow_scope
 import borrow_expr
 import borrow_walk
 
-export { looped, walked_by, matched }
+export { looped, jumped, walked_by, matched }
 
 const NOTHING: u32 = 4294967295
+// a parked jump: its tag and the record of one value
+const FAR_ROW: usize = 1 + borrow_state.REC
 // the name prefix of the hidden counter of a `for x in` loop (foreach.rs)
 const HIDDEN: str = "__each#"
 
@@ -52,6 +54,7 @@ fn loop_round(x: *mut borrow_cx.Cx, body: u32, walked: u32, before: *mut Vec[u64
         let f: *mut borrow_cx.Frame = (*x).frame
         var outer_breaks: Vec[u64] = vec_take[u64](&(*f).breaks)
         var outer_continues: Vec[u64] = vec_take[u64](&(*f).continues)
+        var outer_far: Vec[u64] = vec_take[u64](&(*f).far)
         let guard: u32 = walk_guard(x, walked, st)
         if borrow_walk.block(x, body, st) {
             borrow_state.state_copy(before, st)
@@ -60,12 +63,62 @@ fn loop_round(x: *mut borrow_cx.Cx, body: u32, walked: u32, before: *mut Vec[u64
         borrow_state.state_merge(st, &(*f).continues)
         vec_free[u64](&(*f).breaks)
         vec_free[u64](&(*f).continues)
+        var far: Vec[u64] = vec_take[u64](&(*f).far)
         (*f).breaks = outer_breaks
         (*f).continues = outer_continues
+        (*f).far = outer_far
+        arrive(x, &far)
+        vec_free[u64](&far)
         if guard != NOTHING {
             check_walked(x, guard, st)
         }
         borrow_state.state_merge(st, before)
+    }
+}
+
+// `break`/`continue` that crosses `levels` further loops.
+fn jumped(x: *mut borrow_cx.Cx, levels: u32, is_continue: bool, st: *mut Vec[u64]) {
+    unsafe {
+        let f: *mut borrow_cx.Frame = (*x).frame
+        if levels == 0 {
+            if is_continue {
+                borrow_state.state_merge(&(*f).continues, st)
+            } else {
+                borrow_state.state_merge(&(*f).breaks, st)
+            }
+            return
+        }
+        var tag: u64 = (levels as u64) * 2
+        if is_continue {
+            tag = tag + 1
+        }
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            vec_push[u64](&(*f).far, tag)
+            var field: usize = 0
+            while field < borrow_state.REC {
+                vec_push[u64](&(*f).far, borrow_state.state_field(st, i, field))
+                field = field + 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+// The walk left one loop: its far jumps are one loop closer to their target.
+fn arrive(x: *mut borrow_cx.Cx, far: *mut Vec[u64]) {
+    var row: usize = 0
+    while row < vec_len[u64](far) / FAR_ROW {
+        let tag: u64 = vec_at[u64](far, row * FAR_ROW)
+        var one: Vec[u64] = vec_new[u64]()
+        var field: usize = 0
+        while field < borrow_state.REC {
+            vec_push[u64](&one, vec_at[u64](far, row * FAR_ROW + 1 + field))
+            field = field + 1
+        }
+        jumped(x, (tag / 2) as u32 - 1, tag % 2 == 1, &one)
+        vec_free[u64](&one)
+        row = row + 1
     }
 }
 

@@ -2,7 +2,7 @@
 use crate::ast::{Block, Expr, ExprKind, Stmt};
 use crate::diag::Span;
 use crate::sema::Checker;
-use crate::sema_match::{match_index_of, match_info, Arm, MatchKind};
+use crate::sema_match::{match_index_of, match_info, MatchKind};
 use crate::types::Type;
 
 pub(crate) struct ArmTypes {
@@ -17,9 +17,9 @@ impl ArmTypes {
         ArmTypes { kind, hint, ty: None, failed: false }
     }
 
-    pub(crate) fn add(&mut self, ck: &mut Checker, arm: &Arm) {
+    pub(crate) fn add(&mut self, ck: &mut Checker, body: &Block) {
         let want = self.ty.clone().or_else(|| self.hint.clone());
-        let (t, span) = match check_value_block(ck, &arm.body, want.as_ref()) {
+        let (t, span) = match check_value_block(ck, body, want.as_ref()) {
             Some(x) => x,
             None => return,
         };
@@ -83,7 +83,7 @@ fn check_value_block(ck: &mut Checker, body: &Block, hint: Option<&Type>) -> Opt
             }
             Some((t, e.span))
         }
-        Stmt::Return { .. } | Stmt::Break(_) | Stmt::Continue(_) => {
+        Stmt::Return { .. } | Stmt::Break(..) | Stmt::Continue(..) => {
             ck.check_stmt(last);
             None
         }
@@ -113,7 +113,7 @@ pub(crate) fn diverges(e: &Expr) -> bool {
             .arms
             .first()
             .and_then(|arm| arm.body.stmts.last())
-            .is_some_and(|s| matches!(s, Stmt::Return { .. } | Stmt::Break(_) | Stmt::Continue(_))),
+            .is_some_and(|s| matches!(s, Stmt::Return { .. } | Stmt::Break(..) | Stmt::Continue(..))),
         _ => false,
     }
 }

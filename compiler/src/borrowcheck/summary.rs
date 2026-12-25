@@ -26,6 +26,8 @@ pub(super) struct Frame {
     /// What holds where `break` and where `continue` leave the loop body.
     pub breaks: State,
     pub continues: State,
+    /// Labelled jumps still crossing loops: (loops left, is `continue`, state).
+    pub far_jumps: Vec<(u32, bool, State)>,
     /// Inside `defer`: the statement runs at the end of the block, so what it
     /// frees is still alive for everything that follows here.
     pub deferred: bool,
@@ -36,6 +38,24 @@ pub(super) struct Frame {
     /// What a `match` or value block evaluates to.
     pub values: HashMap<ExprId, Vec<Origin>>,
     pub found: Summary,
+}
+
+impl Frame {
+    /// `break`/`continue` that crosses `levels` further loops.
+    pub(super) fn jump(&mut self, levels: u32, is_continue: bool, st: &State) {
+        match levels {
+            0 if is_continue => self.continues.merge(st.clone()),
+            0 => self.breaks.merge(st.clone()),
+            _ => self.far_jumps.push((levels, is_continue, st.clone())),
+        }
+    }
+
+    /// The walk left one loop: its far jumps are one loop closer to their target.
+    pub(super) fn arrive(&mut self, far: Vec<(u32, bool, State)>) {
+        for (levels, is_continue, state) in far {
+            self.jump(levels - 1, is_continue, &state);
+        }
+    }
 }
 
 /// `#1.buf` -> `(1, ".buf")`.

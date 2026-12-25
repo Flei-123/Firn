@@ -320,8 +320,9 @@ pub enum Stmt {
         name_span: Span,
         span: Span,
     },
-    Break(Span),
-    Continue(Span),
+    /// The second field counts the loops between the jump and its target.
+    Break(Span, u32),
+    Continue(Span, u32),
     /// `defer <stmt>` or `errdefer <stmt>` — runs when the enclosing block
     /// is left, in reverse order of declaration (SPEC §5.1). The `bool`
     /// is `true` for `errdefer`: the statement then runs ONLY when the
@@ -345,8 +346,8 @@ impl Stmt {
             | Stmt::While { span, .. }
             | Stmt::Return { span, .. }
             | Stmt::For { span, .. }
-            | Stmt::Break(span)
-            | Stmt::Continue(span)
+            | Stmt::Break(span, _)
+            | Stmt::Continue(span, _)
             | Stmt::Defer(_, _, span)
             | Stmt::Error(span) => *span,
             Stmt::Expr(e) => e.span,
@@ -365,10 +366,10 @@ impl Stmt {
             Stmt::If { .. } => "if",
             Stmt::While { .. } => "while",
             Stmt::For { .. } => "for",
-            Stmt::Break(_) => "break",
+            Stmt::Break(..) => "break",
             Stmt::Defer(_, true, _) => "errdefer",
             Stmt::Defer(..) => "defer",
-            Stmt::Continue(_) => "continue",
+            Stmt::Continue(..) => "continue",
             Stmt::Return { .. } => "return",
             Stmt::Expr(_) => "expr",
             Stmt::Block(_) => "block",

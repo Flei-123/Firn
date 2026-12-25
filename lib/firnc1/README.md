@@ -23,6 +23,14 @@ The borrow check (twin of `compiler/src/borrowcheck/`) is `borrow.fi` (entry) wi
 calls,scope}` for the walk, `borrow_{state,views,types,cx}` for the owner sets, `borrow_summary` for the function
 summaries, `borrow_effects` for freeing calls and `borrow_{report,messages}` for the texts.
 
+Patterns and `match`: `patparse.fi` -> `pattern.fi` (the one representation) ->
+`patcheck.fi` / `matchcheck.fi` -> `matchcover.fi` (the only exhaustiveness
+check) -> `patlower.fi` with `patplan.fi` and `pattests.fi`. `patstmt.fi` turns `if let`,
+`while let`, `let .. else`, `let` and `for` heads into a `match`. Twins of
+`compiler/src/match_*.rs` and `pattern_stmt.rs`; sequence patterns are in `patseq.fi`,
+loop labels in `looplabel.fi`. Gates: `tools/langprobe` area `patterns`, `tests/754*.fi`,
+`tests/neg/754*.fi`, `tests/neg/755*.fi`.
+
 Gates: `tools/diff_c0c1.sh` (includes `tools/firnc1_debt.sh`, the ratchet of
 skipped tests), `tools/fixpoint.sh`, and the `tools/*_compare.sh` scripts that
 compare each stage with firnc0.

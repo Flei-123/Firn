@@ -44,12 +44,18 @@ import membership
 import capture
 import fir
 import pattern
+import patlower
 import err
 import gc
 import iface
 import core
 
 export { Lower, low_new, low_free, low_run, low_one, low_error, low_fir, low_unsuitable,
+    // what patlower.fi and pattests.fi build on
+    mul, tree, sm, tf, fty, e_fty, push, constant, load, store, alloca, new_block, term, terminated,
+    range_on, range_off, create, apply_moves, address, receiver_address, value, values_equal, stmt,
+    arm_block, q_size, q_align, ptradd_const, elem_address, current_block, set_block, fail_lowering, switch_start,
+    switch_case, switch_end,
     low_mu_set, low_fe_set, low_gc_set, low_if_set, low_checked_set }
 
 const NONE: u32 = 4294967295
@@ -528,6 +534,23 @@ fn overaligned_slot(l: *mut Lower, size: u64, align: u64) -> u32 {
         let neg: u32 = push(l, fir.O_BIN, fir.T_U64, zero, addr, 1, 0, 0, 0)
         let pad: u32 = push(l, fir.O_BIN, fir.T_U64, neg, mask, 5, 0, 0, 0)
         return push(l, fir.O_PTRADD, fir.T_PTR, raw, pad, 0, 0, 0, 0)
+    }
+}
+
+fn current_block(l: *mut Lower) -> u32 { unsafe { return (*l).cur } }
+fn set_block(l: *mut Lower, bb: u32) { unsafe { (*l).cur = bb } }
+fn fail_lowering(l: *mut Lower) { unsafe { (*l).err = (*l).err + 1 } }
+
+// A switch is collected case by case and then set as the end of `start`.
+fn switch_start(l: *mut Lower) -> u32 { unsafe { return fir.sw_start(&(*l).f) } }
+fn switch_case(l: *mut Lower, key: i64, bb: u32) { unsafe { fir.sw_add(&(*l).f, key, bb) } }
+fn switch_end(l: *mut Lower, start: u32, key: u32, kft: u32, fallback: u32, off: u32, len: u32) {
+    unsafe {
+        if len == 0 {
+            fir.term_set(&(*l).f, (*l).fi, start, fir.TERM_BR, fallback, 0, 0)
+        } else {
+            fir.term_switch(&(*l).f, (*l).fi, start, key, kft, fallback, off, len)
+        }
     }
 }
 
@@ -1299,7 +1322,7 @@ fn address_inner(l: *mut Lower, e: u32) -> u32 {
             if vmi != NONE {
                 let vt: u32 = sema.sema_ty(sm(l), e)
                 let vslot: u32 = alloca(l, q_size(l, vt), q_align(l, vt))
-                match_lower(l, vmi, vslot)
+                patlower.match_lower(l, vmi, vslot)
                 return vslot
             }
             // HOOK enum (lower_match.rs): the constructor creates the value itself.
@@ -1543,7 +1566,7 @@ fn write_after(l: *mut Lower, addr: u32, e: u32) {
         if a == ast.E_CALL && (is_aggregate(l, t) || types.ty_kind(tf(l), t) == types.K_VOID) {
             let wmi: u32 = value_match(l, e)
             if wmi != NONE {
-                match_lower(l, wmi, addr)
+                patlower.match_lower(l, wmi, addr)
                 return
             }
         }
@@ -1822,7 +1845,7 @@ fn value_inner(l: *mut Lower, e: u32) -> u32 {
         let vmi: u32 = value_match(l, e)
         if vmi != NONE {
             let vslot: u32 = alloca(l, q_size(l, t), q_align(l, t))
-            match_lower(l, vmi, vslot)
+            patlower.match_lower(l, vmi, vslot)
             return load(l, ft, vslot)
         }
         // HOOK error unions (lower_errors.rs::hook_value): the SCALAR
@@ -4103,7 +4126,7 @@ fn stmt(l: *mut Lower, i: u32) {
                 // HOOK enum/match (lower_match.rs::lower_types_stmt).
                 let nm: u32 = ast.e_a(b, e)
                 if pattern.pat_is_matchname(names(l), nm) {
-                    match_lower(l, pattern.pat_match_number(names(l), nm), NONE)
+                    patlower.match_lower(l, pattern.pat_match_number(names(l), nm), NONE)
                     return
                 }
                 if pattern.pat_is_ctorname(names(l), nm) {
@@ -4345,16 +4368,8 @@ fn stmt(l: *mut Lower, i: u32) {
             (*l).cur = end
             return
         }
-        if a == ast.S_BREAK {
-            defer_to(l, vec_last[u32](&(*l).l_depth))
-            term(l, fir.TERM_BR, vec_last[u32](&(*l).l_break), 0, 0)
-            (*l).cur = new_block(l)
-            return
-        }
-        if a == ast.S_CONT {
-            defer_to(l, vec_last[u32](&(*l).l_depth))
-            term(l, fir.TERM_BR, vec_last[u32](&(*l).l_cont), 0, 0)
-            (*l).cur = new_block(l)
+        if a == ast.S_BREAK || a == ast.S_CONT {
+            jump_out(l, ast.s_a(b, i), a == ast.S_BREAK)
             return
         }
         if a == ast.S_DEFER || a == ast.S_ERRDEFER {
@@ -4370,11 +4385,34 @@ fn stmt(l: *mut Lower, i: u32) {
     }
 }
 
+// `break` / `continue`, `levels` loops further out than the innermost.
+fn jump_out(l: *mut Lower, levels: u32, leave: bool) {
+    unsafe {
+        let n: usize = vec_len[u32](&(*l).l_depth)
+        if levels as usize >= n {
+            (*l).err = (*l).err + 1
+            return
+        }
+        let at: usize = n - 1 - levels as usize
+        defer_to(l, vec_at[u32](&(*l).l_depth, at))
+        var target: u32 = vec_at[u32](&(*l).l_cont, at)
+        if leave {
+            target = vec_at[u32](&(*l).l_break, at)
+        }
+        term(l, fir.TERM_BR, target, 0, 0)
+        (*l).cur = new_block(l)
+    }
+}
+
 fn block(l: *mut Lower, bi: u32) {
+    block_from(l, bi, 0)
+}
+
+fn block_from(l: *mut Lower, bi: u32, from: u32) {
     let b: *mut ast.Tree = tree(l)
     range_on(l)
     defer_level_on(l)
-    var k: u32 = 0
+    var k: u32 = from
     while k < ast.b_len(b, bi) {
         stmt(l, ast.slist_at(b, ast.b_off(b, bi) + k))
         k = k + 1
@@ -4386,12 +4424,12 @@ fn block(l: *mut Lower, bi: u32) {
 }
 
 // A block whose last expression is its value, written to `addr`.
-fn block_value(l: *mut Lower, bi: u32, addr: u32) {
+fn block_value(l: *mut Lower, bi: u32, from: u32, addr: u32) {
     let b: *mut ast.Tree = tree(l)
     range_on(l)
     defer_level_on(l)
     let n: u32 = ast.b_len(b, bi)
-    var k: u32 = 0
+    var k: u32 = from
     while k < n {
         let st: u32 = ast.slist_at(b, ast.b_off(b, bi) + k)
         if k + 1 == n && ast.s_kind(b, st) == ast.S_EXPR {
@@ -4423,25 +4461,17 @@ fn value_match(l: *mut Lower, e: u32) -> u32 {
     return mi
 }
 
-fn arm_block(l: *mut Lower, bi: u32, target: u32) {
+// The statements of an arm from number `from` on (behind its guard).
+fn arm_block(l: *mut Lower, bi: u32, from: u32, target: u32) {
     if target == NONE {
-        block(l, bi)
+        block_from(l, bi, from)
         return
     }
-    block_value(l, bi, target)
+    block_value(l, bi, from, target)
 }
 
-// ------------------------------------------- enum/match (lower_match.rs)
-//
-// Port of the lowering of `match` and the enum constructors.
-// The result is a `switch` on the variant number (or on the integer
-// value); subpatterns are checked as a chain of comparisons BEHIND the
-// jump. The order of the produced instructions and blocks
-// is part of the contract -- `tools/fir_compare.sh` compares byte for byte.
-
-// Range patterns up to this width are expanded into single switch
-// keys; wider ones are checked with comparisons (MAX_RANGE_KEYS).
-const MAX_RANGE_MARKS: i64 = 256
+// --------------------------------------------- enum constructors (the
+// lowering of `match` lives in patlower.fi)
 
 // Writes `Enum::Variant(a, b)` directly to the address `addr`.
 fn ctor_write(l: *mut Lower, e: u32, addr: u32) {
@@ -4486,643 +4516,6 @@ fn ctor_write(l: *mut Lower, e: u32, addr: u32) {
         let ad: u32 = ptradd_const(l, addr, off)
         write_after(l, ad, ast.child_at(b, ast.e_b(b, e) + k))
         k = k + 1
-    }
-}
-
-// `A | B`: the union of the alternatives' keys; an alternative without a key
-// sends the whole arm down the test chain.
-fn plan_or(l: *mut Lower, pat: u32, sj_ei: u32,
-    pl_has: *mut Vec[u32], pl_test: *mut Vec[u32],
-    pl_off: *mut Vec[u32], pl_len: *mut Vec[u32], pk: *mut Vec[i64]) {
-    let m: *mut pattern.Pat = mul(l)
-    var has: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&has)
-    var test: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&test)
-    var off: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&off)
-    var len: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&len)
-    var keys: Vec[i64] = vec_new[i64]()
-    defer vec_free[i64](&keys)
-    var alts: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&alts)
-    pattern.pat_alternatives(m, pat, &alts)
-    var keyed: bool = true
-    var tested: u32 = 0
-    var i: usize = 0
-    while i < vec_len[u32](&alts) {
-        plan_arm(l, vec_at[u32](&alts, i), sj_ei, &has, &test, &off, &len, &keys)
-        keyed = keyed && vec_at[u32](&has, i) == 1
-        tested = tested | vec_at[u32](&test, i)
-        i = i + 1
-    }
-    let start: usize = vec_len[i64](pk)
-    vec_push[u32](pl_off, start as u32)
-    if pattern.pat_irrefutable(m, pat) {
-        vec_push[u32](pl_has, 0)
-        vec_push[u32](pl_test, 0)
-        vec_push[u32](pl_len, 0)
-        return
-    }
-    if !keyed {
-        vec_push[u32](pl_has, 0)
-        vec_push[u32](pl_test, 1)
-        vec_push[u32](pl_len, 0)
-        return
-    }
-    push_unique(pk, start, &keys)
-    vec_push[u32](pl_has, 1)
-    vec_push[u32](pl_test, tested)
-    vec_push[u32](pl_len, (vec_len[i64](pk) - start) as u32)
-}
-
-fn push_unique(out: *mut Vec[i64], start: usize, keys: *mut Vec[i64]) {
-    var i: usize = 0
-    while i < vec_len[i64](keys) {
-        let key: i64 = vec_at[i64](keys, i)
-        var seen: bool = false
-        var j: usize = start
-        while j < vec_len[i64](out) {
-            seen = seen || vec_at[i64](out, j) == key
-            j = j + 1
-        }
-        if !seen {
-            vec_push[i64](out, key)
-        }
-        i = i + 1
-    }
-}
-
-// The key of one alternative: the dispatch only knows that ONE of them may
-// match. Ranges are compared by `pattern_tests`.
-fn key_test(l: *mut Lower, pat: u32, sj_ei: u32, sw_key: u32, kft: u32, fail: u32) {
-    let m: *mut pattern.Pat = mul(l)
-    let a: u32 = pattern.pat_mu_kind(m, pat)
-    var want: u64 = 0
-    if a == pattern.MU_INT {
-        want = pattern.pat_mu_lo(m, pat) as u64
-    } else if a == pattern.MU_BOOL {
-        want = pattern.pat_mu_a(m, pat) as u64
-    } else if a == pattern.MU_VARIANT {
-        let vi: u32 = pattern.pat_variant_find(m, sj_ei, pattern.pat_mu_b(m, pat))
-        if vi == NONE {
-            unsafe { (*l).err = (*l).err + 1 }
-            return
-        }
-        want = pattern.pat_v_tag(m, vi) as u64
-    } else {
-        return
-    }
-    let k: u32 = constant(l, kft, want)
-    let c: u32 = push(l, fir.O_CMP, fir.T_BOOL, sw_key, k, 0, kft as u64, 0, 0)
-    let nb: u32 = new_block(l)
-    term(l, fir.TERM_BRCOND, c, nb, fail)
-    unsafe { (*l).cur = nb }
-}
-
-// Each alternative is tested in full; the first that holds wins.
-fn or_tests(l: *mut Lower, base: u32, pat: u32, sj_ei: u32,
-    sw_key: u32, kft: u32, fail: u32) {
-    var alts: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&alts)
-    pattern.pat_alternatives(mul(l), pat, &alts)
-    let ok: u32 = new_block(l)
-    var i: usize = 0
-    while i < vec_len[u32](&alts) {
-        let next: u32 = new_block(l)
-        key_test(l, vec_at[u32](&alts, i), sj_ei, sw_key, kft, next)
-        pattern_tests(l, base, vec_at[u32](&alts, i), sj_ei, sw_key, kft, next)
-        term(l, fir.TERM_BR, ok, 0, 0)
-        unsafe { (*l).cur = next }
-        i = i + 1
-    }
-    term(l, fir.TERM_BR, fail, 0, 0)
-    unsafe { (*l).cur = ok }
-}
-
-// What an arm contributes to a key (ArmPlan in lower_match.rs):
-// pl_has = 0 means "a candidate for EVERY key", pl_test = 1 means
-// "more comparisons are needed after the key". The keys of an arm
-// are stored flat in `pk`.
-fn plan_arm(l: *mut Lower, pat: u32, sj_ei: u32,
-    pl_has: *mut Vec[u32], pl_test: *mut Vec[u32],
-    pl_off: *mut Vec[u32], pl_len: *mut Vec[u32], pk: *mut Vec[i64]) {
-    let m: *mut pattern.Pat = mul(l)
-    let a: u32 = pattern.pat_mu_kind(m, pat)
-    if a == pattern.MU_OR {
-        plan_or(l, pat, sj_ei, pl_has, pl_test, pl_off, pl_len, pk)
-        return
-    }
-    vec_push[u32](pl_off, vec_len[i64](pk) as u32)
-    if a == pattern.MU_WILD || a == pattern.MU_BIND {
-        vec_push[u32](pl_has, 0)
-        vec_push[u32](pl_test, 0)
-        vec_push[u32](pl_len, 0)
-        return
-    }
-    if a == pattern.MU_INT {
-        vec_push[u32](pl_has, 1)
-        vec_push[u32](pl_test, 0)
-        vec_push[i64](pk, pattern.pat_mu_lo(m, pat))
-        vec_push[u32](pl_len, 1)
-        return
-    }
-    if a == pattern.MU_BOOL {
-        vec_push[u32](pl_has, 1)
-        vec_push[u32](pl_test, 0)
-        vec_push[i64](pk, pattern.pat_mu_a(m, pat) as i64)
-        vec_push[u32](pl_len, 1)
-        return
-    }
-    if a == pattern.MU_RANGE {
-        let lo: i64 = pattern.pat_mu_lo(m, pat)
-        var last: i64 = pattern.pat_mu_hi(m, pat)
-        if pattern.pat_mu_a(m, pat) == 0 {
-            last = last - 1
-        }
-        let extent: i64 = last - lo + 1
-        if extent > 0 && extent <= MAX_RANGE_MARKS {
-            vec_push[u32](pl_has, 1)
-            vec_push[u32](pl_test, 0)
-            var v: i64 = lo
-            var n: u32 = 0
-            while v <= last {
-                vec_push[i64](pk, v)
-                n = n + 1
-                v = v + 1
-            }
-            vec_push[u32](pl_len, n)
-        } else {
-            vec_push[u32](pl_has, 0)
-            vec_push[u32](pl_test, 1)
-            vec_push[u32](pl_len, 0)
-        }
-        return
-    }
-    if a == pattern.MU_TUPLE {
-        // no key: a candidate everywhere, tested unless it always matches
-        vec_push[u32](pl_has, 0)
-        if pattern.pat_irrefutable(m, pat) {
-            vec_push[u32](pl_test, 0)
-        } else {
-            vec_push[u32](pl_test, 1)
-        }
-        vec_push[u32](pl_len, 0)
-        return
-    }
-    // MU_VARIANT: the key is the variant number; a further test if a
-    // subpattern is refutable.
-    let vi: u32 = pattern.pat_variant_find(m, sj_ei, pattern.pat_mu_b(m, pat))
-    var tag: i64 = 0 - 1
-    if vi != NONE {
-        tag = pattern.pat_v_tag(m, vi) as i64
-    }
-    vec_push[u32](pl_has, 1)
-    vec_push[i64](pk, tag)
-    vec_push[u32](pl_len, 1)
-    var test: u32 = 0
-    let soff: u32 = pattern.pat_mu_soff(m, pat)
-    let slen: u32 = pattern.pat_mu_slen(m, pat)
-    var k: u32 = 0
-    while k < slen {
-        if !pattern.pat_irrefutable(m, pattern.pat_mu_child(m, soff + k)) {
-            test = 1
-        }
-        k = k + 1
-    }
-    vec_push[u32](pl_test, test)
-}
-
-// The arms that are candidates for `key` (or for the catch all chain) --
-// in source order; after the first arm without a further test it stops.
-fn candidates(l: *mut Lower, pl_has: *mut Vec[u32], pl_test: *mut Vec[u32],
-    pl_off: *mut Vec[u32], pl_len: *mut Vec[u32], pk: *mut Vec[i64],
-    alen: u32, has_key: bool, key: i64, out: *mut Vec[u32]) {
-    var i: u32 = 0
-    while i < alen {
-        var fits: bool = false
-        if vec_at[u32](pl_has, i as usize) == 0 {
-            fits = true
-        } else if has_key {
-            let off: u32 = vec_at[u32](pl_off, i as usize)
-            let len: u32 = vec_at[u32](pl_len, i as usize)
-            var k: u32 = 0
-            while k < len {
-                if vec_at[i64](pk, (off + k) as usize) == key {
-                    fits = true
-                }
-                k = k + 1
-            }
-        }
-        if fits {
-            vec_push[u32](out, i)
-            if vec_at[u32](pl_test, i as usize) == 0 {
-                return
-            }
-        }
-        i = i + 1
-    }
-}
-
-// Test of ONE subpattern at the address `addr`. On success control
-// falls through, on failure it jumps to `fail`.
-// The refutable elements of a tuple pattern (match_tuple.rs `tests`).
-fn tuple_tests(l: *mut Lower, addr: u32, pat: u32, fail: u32) {
-    let m: *mut pattern.Pat = mul(l)
-    let first: u32 = types.st_foff(tf(l), pattern.pat_mu_ei(m, pat) as usize)
-    let soff: u32 = pattern.pat_mu_soff(m, pat)
-    var k: u32 = 0
-    while k < pattern.pat_mu_slen(m, pat) {
-        let sub: u32 = pattern.pat_mu_child(m, soff + k)
-        if !pattern.pat_irrefutable(m, sub) {
-            let sa: u32 = ptradd_const(l, addr, types.sf_offset(tf(l), first + k))
-            under_test(l, sa, sub, types.sf_ty(tf(l), first + k), fail)
-        }
-        k = k + 1
-    }
-}
-
-fn tuple_bind(l: *mut Lower, addr: u32, pat: u32) {
-    let m: *mut pattern.Pat = mul(l)
-    let first: u32 = types.st_foff(tf(l), pattern.pat_mu_ei(m, pat) as usize)
-    let soff: u32 = pattern.pat_mu_soff(m, pat)
-    var k: u32 = 0
-    while k < pattern.pat_mu_slen(m, pat) {
-        let sa: u32 = ptradd_const(l, addr, types.sf_offset(tf(l), first + k))
-        pattern_bind(l, sa, pattern.pat_mu_child(m, soff + k), types.sf_ty(tf(l), first + k), NONE)
-        k = k + 1
-    }
-}
-
-fn under_test(l: *mut Lower, addr: u32, pat: u32, ty: u32, fail: u32) {
-    unsafe {
-        let m: *mut pattern.Pat = mul(l)
-        let a: u32 = pattern.pat_mu_kind(m, pat)
-        if a == pattern.MU_WILD || a == pattern.MU_BIND {
-            return
-        }
-        if a == pattern.MU_TUPLE {
-            tuple_tests(l, addr, pat, fail)
-            return
-        }
-        if a == pattern.MU_INT {
-            let ft: u32 = fty(l, ty)
-            let av: u32 = load(l, ft, addr)
-            let bv: u32 = constant(l, ft, pattern.pat_mu_lo(m, pat) as u64)
-            let c: u32 = push(l, fir.O_CMP, fir.T_BOOL, av, bv, 0, ft as u64, 0, 0)
-            let nb: u32 = new_block(l)
-            term(l, fir.TERM_BRCOND, c, nb, fail)
-            (*l).cur = nb
-            return
-        }
-        if a == pattern.MU_BOOL {
-            let av: u32 = load(l, fir.T_BOOL, addr)
-            let bv: u32 = constant(l, fir.T_BOOL, pattern.pat_mu_a(m, pat) as u64)
-            let c: u32 = push(l, fir.O_CMP, fir.T_BOOL, av, bv, 0, fir.T_BOOL as u64, 0, 0)
-            let nb: u32 = new_block(l)
-            term(l, fir.TERM_BRCOND, c, nb, fail)
-            (*l).cur = nb
-            return
-        }
-        if a == pattern.MU_RANGE {
-            let ft: u32 = fty(l, ty)
-            var last: i64 = pattern.pat_mu_hi(m, pat)
-            if pattern.pat_mu_a(m, pat) == 0 {
-                last = last - 1
-            }
-            let av: u32 = load(l, ft, addr)
-            let k1: u32 = constant(l, ft, pattern.pat_mu_lo(m, pat) as u64)
-            let c1: u32 = push(l, fir.O_CMP, fir.T_BOOL, av, k1, 5, ft as u64, 0, 0)
-            let nb: u32 = new_block(l)
-            term(l, fir.TERM_BRCOND, c1, nb, fail)
-            (*l).cur = nb
-            let k2: u32 = constant(l, ft, last as u64)
-            let c2: u32 = push(l, fir.O_CMP, fir.T_BOOL, av, k2, 3, ft as u64, 0, 0)
-            let nb2: u32 = new_block(l)
-            term(l, fir.TERM_BRCOND, c2, nb2, fail)
-            (*l).cur = nb2
-            return
-        }
-        // MU_VARIANT: first the variant number, then the subpatterns.
-        if types.ty_kind(tf(l), ty) != types.K_STRUCT {
-            (*l).err = (*l).err + 1
-            return
-        }
-        let ei: u32 = pattern.pat_enum_at_struct(m, types.ty_a(tf(l), ty))
-        if ei == NONE {
-            (*l).err = (*l).err + 1
-            return
-        }
-        let vi: u32 = pattern.pat_variant_find(m, ei, pattern.pat_mu_b(m, pat))
-        if vi == NONE {
-            (*l).err = (*l).err + 1
-            return
-        }
-        let av: u32 = load(l, fir.T_U32, addr)
-        let bv: u32 = constant(l, fir.T_U32, pattern.pat_v_tag(m, vi) as u64)
-        let c: u32 = push(l, fir.O_CMP, fir.T_BOOL, av, bv, 0, fir.T_U32 as u64, 0, 0)
-        let nb: u32 = new_block(l)
-        term(l, fir.TERM_BRCOND, c, nb, fail)
-        (*l).cur = nb
-        let soff: u32 = pattern.pat_mu_soff(m, pat)
-        let slen: u32 = pattern.pat_mu_slen(m, pat)
-        let roff: u32 = pattern.pat_v_roff(m, vi)
-        var k: u32 = 0
-        while k < slen {
-            let sub: u32 = pattern.pat_mu_child(m, soff + k)
-            if !pattern.pat_irrefutable(m, sub) {
-                let off: u64 = pattern.pat_rf_off(m, roff + k)
-                let ft: u32 = pattern.pat_rf_ty(m, roff + k)
-                let sa: u32 = ptradd_const(l, addr, off)
-                under_test(l, sa, sub, ft, fail)
-            }
-            k = k + 1
-        }
-    }
-}
-
-// The remaining tests of a pattern at the top level (emit_tests).
-fn pattern_tests(l: *mut Lower, base: u32, pat: u32, sj_ei: u32,
-    sw_key: u32, kft: u32, fail: u32) {
-    let m: *mut pattern.Pat = mul(l)
-    let a: u32 = pattern.pat_mu_kind(m, pat)
-    if a == pattern.MU_WILD || a == pattern.MU_BIND || a == pattern.MU_INT {
-        return
-    }
-    if a == pattern.MU_BOOL {
-        return
-    }
-    if a == pattern.MU_OR {
-        or_tests(l, base, pat, sj_ei, sw_key, kft, fail)
-        return
-    }
-    if a == pattern.MU_TUPLE {
-        tuple_tests(l, base, pat, fail)
-        return
-    }
-    if a == pattern.MU_RANGE {
-        var last: i64 = pattern.pat_mu_hi(m, pat)
-        if pattern.pat_mu_a(m, pat) == 0 {
-            last = last - 1
-        }
-        // Compare the key directly (no load -- it is already there).
-        let k1: u32 = constant(l, kft, pattern.pat_mu_lo(m, pat) as u64)
-        let c1: u32 = push(l, fir.O_CMP, fir.T_BOOL, sw_key, k1, 5, kft as u64, 0, 0)
-        let nb: u32 = new_block(l)
-        term(l, fir.TERM_BRCOND, c1, nb, fail)
-        unsafe { (*l).cur = nb }
-        let k2: u32 = constant(l, kft, last as u64)
-        let c2: u32 = push(l, fir.O_CMP, fir.T_BOOL, sw_key, k2, 3, kft as u64, 0, 0)
-        let nb2: u32 = new_block(l)
-        term(l, fir.TERM_BRCOND, c2, nb2, fail)
-        unsafe { (*l).cur = nb2 }
-        return
-    }
-    // MU_VARIANT: the key (the variant number) has already been checked;
-    // here only the subpatterns that are refutable.
-    let vi: u32 = pattern.pat_variant_find(m, sj_ei, pattern.pat_mu_b(m, pat))
-    if vi == NONE {
-        unsafe { (*l).err = (*l).err + 1 }
-        return
-    }
-    let soff: u32 = pattern.pat_mu_soff(m, pat)
-    let slen: u32 = pattern.pat_mu_slen(m, pat)
-    let roff: u32 = pattern.pat_v_roff(m, vi)
-    var k: u32 = 0
-    while k < slen {
-        let sub: u32 = pattern.pat_mu_child(m, soff + k)
-        if !pattern.pat_irrefutable(m, sub) {
-            let off: u64 = pattern.pat_rf_off(m, roff + k)
-            let ft: u32 = pattern.pat_rf_ty(m, roff + k)
-            let sa: u32 = ptradd_const(l, base, off)
-            under_test(l, sa, sub, ft, fail)
-        }
-        k = k + 1
-    }
-}
-
-// The test chain for a key (emit_chain): tries the candidates in
-// source order; the last resort is `fallthrough`.
-fn chain(l: *mut Lower, mi: u32, cands: *mut Vec[u32],
-    pl_test: *mut Vec[u32], base: u32, sw_key: u32, kft: u32,
-    sj_ei: u32, body: *mut Vec[u32], fallthrough: u32) -> u32 {
-    let m: *mut pattern.Pat = mul(l)
-    let entry: u32 = new_block(l)
-    unsafe { (*l).cur = entry }
-    var ci: usize = 0
-    while ci < vec_len[u32](cands) {
-        let ai: u32 = vec_at[u32](cands, ci)
-        let body_bb: u32 = vec_at[u32](body, ai as usize)
-        if vec_at[u32](pl_test, ai as usize) == 0 {
-            term(l, fir.TERM_BR, body_bb, 0, 0)
-            return entry
-        }
-        let fail: u32 = new_block(l)
-        let aoff: u32 = pattern.pat_m_aoff(m, mi)
-        pattern_tests(l, base, pattern.pat_a_pat(m, aoff + ai), sj_ei, sw_key, kft, fail)
-        term(l, fir.TERM_BR, body_bb, 0, 0)
-        unsafe { (*l).cur = fail }
-        ci = ci + 1
-    }
-    term(l, fir.TERM_BR, fallthrough, 0, 0)
-    return entry
-}
-
-// Bindings of a pattern: every binding is the ADDRESS of the value
-// that matched (enum values live in memory).
-fn pattern_bind(l: *mut Lower, addr: u32, pat: u32, ty: u32, sj_ei: u32) {
-    let m: *mut pattern.Pat = mul(l)
-    let a: u32 = pattern.pat_mu_kind(m, pat)
-    if a == pattern.MU_BIND {
-        create(l, pattern.pat_mu_a(m, pat), addr)
-        return
-    }
-    if a == pattern.MU_TUPLE {
-        tuple_bind(l, addr, pat)
-        return
-    }
-    if a == pattern.MU_VARIANT {
-        var ei: u32 = sj_ei
-        if ei == NONE {
-            if types.ty_kind(tf(l), ty) == types.K_STRUCT {
-                ei = pattern.pat_enum_at_struct(m, types.ty_a(tf(l), ty))
-            }
-        }
-        if ei == NONE {
-            return
-        }
-        let vi: u32 = pattern.pat_variant_find(m, ei, pattern.pat_mu_b(m, pat))
-        if vi == NONE {
-            return
-        }
-        let soff: u32 = pattern.pat_mu_soff(m, pat)
-        let slen: u32 = pattern.pat_mu_slen(m, pat)
-        let roff: u32 = pattern.pat_v_roff(m, vi)
-        var k: u32 = 0
-        while k < slen {
-            let off: u64 = pattern.pat_rf_off(m, roff + k)
-            let ft: u32 = pattern.pat_rf_ty(m, roff + k)
-            let sa: u32 = ptradd_const(l, addr, off)
-            pattern_bind(l, sa, pattern.pat_mu_child(m, soff + k), ft, NONE)
-            k = k + 1
-        }
-        return
-    }
-}
-
-// Lower the `match` with the number `mi` (lower_match in lower_match.rs).
-fn match_lower(l: *mut Lower, mi: u32, target: u32) {
-    unsafe {
-        let m: *mut pattern.Pat = mul(l)
-        let b: *mut ast.Tree = tree(l)
-        if mi as usize >= pattern.pat_match_count(m) {
-            (*l).err = (*l).err + 1
-            return
-        }
-        if pattern.pat_m_kind(m, mi) == pattern.MK_BLOCK {
-            arm_block(l, pattern.pat_a_block(m, pattern.pat_m_aoff(m, mi)), target)
-            return
-        }
-        let subj: u32 = pattern.pat_m_subj(m, mi)
-        let sty: u32 = sema.sema_ty(sm(l), subj)
-        var sj_ei: u32 = NONE
-        if types.ty_kind(tf(l), sty) == types.K_STRUCT {
-            sj_ei = pattern.pat_enum_at_struct(m, types.ty_a(tf(l), sty))
-        }
-
-        // Work out the key value and the address of the subject. An enum
-        // lives in memory: the key is the loaded variant number (u32).
-        // Otherwise the value itself is the key, and the address is a
-        // scratch slot for possible bindings.
-        var base: u32 = 0
-        var sw_key: u32 = 0
-        var kft: u32 = fir.T_U32
-        if sj_ei != NONE {
-            base = address(l, subj)
-            sw_key = load(l, fir.T_U32, base)
-        } else if types.ty_kind(tf(l), sty) == types.K_STRUCT {
-            // a tuple: no key at all, every arm is decided by its tests
-            base = receiver_address(l, subj)
-            sw_key = constant(l, kft, 0)
-        } else {
-            kft = e_fty(l, subj)
-            let v: u32 = value(l, subj)
-            base = alloca(l, q_size(l, sty), q_align(l, sty))
-            store(l, kft, base, v)
-            sw_key = v
-        }
-        let start: u32 = (*l).cur
-
-        let aoff: u32 = pattern.pat_m_aoff(m, mi)
-        let alen: u32 = pattern.pat_m_alen(m, mi)
-
-        var pl_has: Vec[u32] = vec_new[u32]()
-        var pl_test: Vec[u32] = vec_new[u32]()
-        var pl_off: Vec[u32] = vec_new[u32]()
-        var pl_len: Vec[u32] = vec_new[u32]()
-        var pk: Vec[i64] = vec_new[i64]()
-        var body: Vec[u32] = vec_new[u32]()
-        defer vec_free[u32](&pl_has)
-        defer vec_free[u32](&pl_test)
-        defer vec_free[u32](&pl_off)
-        defer vec_free[u32](&pl_len)
-        defer vec_free[i64](&pk)
-        defer vec_free[u32](&body)
-
-        var ai: u32 = 0
-        while ai < alen {
-            plan_arm(l, pattern.pat_a_pat(m, aoff + ai), sj_ei,
-                &pl_has, &pl_test, &pl_off, &pl_len, &pk)
-            vec_push[u32](&body, new_block(l))
-            ai = ai + 1
-        }
-        let join: u32 = new_block(l)
-
-        // Collect the keys: ascending and without duplicates.
-        var keys: Vec[i64] = vec_new[i64]()
-        defer vec_free[i64](&keys)
-        ai = 0
-        while ai < alen {
-            if vec_at[u32](&pl_has, ai as usize) != 0 {
-                let off: u32 = vec_at[u32](&pl_off, ai as usize)
-                let len: u32 = vec_at[u32](&pl_len, ai as usize)
-                var k: u32 = 0
-                while k < len {
-                    let key: i64 = vec_at[i64](&pk, (off + k) as usize)
-                    var da: bool = false
-                    var x: usize = 0
-                    while x < vec_len[i64](&keys) {
-                        if vec_at[i64](&keys, x) == key {
-                            da = true
-                        }
-                        x = x + 1
-                    }
-                    if !da {
-                        vec_push[i64](&keys, key)
-                    }
-                    k = k + 1
-                }
-            }
-            ai = ai + 1
-        }
-        // Sort ascending (the list is short -- insertion sort).
-        var i1: usize = 1
-        while i1 < vec_len[i64](&keys) {
-            let v: i64 = vec_at[i64](&keys, i1)
-            var j: usize = i1
-            while j > 0 {
-                if vec_at[i64](&keys, j - 1) <= v {
-                    break
-                }
-                vec_set[i64](&keys, j, vec_at[i64](&keys, j - 1))
-                j = j - 1
-            }
-            vec_set[i64](&keys, j, v)
-            i1 = i1 + 1
-        }
-
-        // Catch all chain FIRST (its block numbers come before the key chains),
-        // then the candidate chain per key.
-        var cands: Vec[u32] = vec_new[u32]()
-        defer vec_free[u32](&cands)
-        candidates(l, &pl_has, &pl_test, &pl_off, &pl_len, &pk, alen, false, 0, &cands)
-        let catch_bb: u32 = chain(l, mi, &cands, &pl_test, base, sw_key, kft,
-            sj_ei, &body, join)
-
-        let sw_off: u32 = fir.sw_start(&(*l).f)
-        var sw_len: u32 = 0
-        var ki: usize = 0
-        while ki < vec_len[i64](&keys) {
-            let key: i64 = vec_at[i64](&keys, ki)
-            vec_clear[u32](&cands)
-            candidates(l, &pl_has, &pl_test, &pl_off, &pl_len, &pk, alen, true, key, &cands)
-            let bb: u32 = chain(l, mi, &cands, &pl_test, base, sw_key, kft,
-                sj_ei, &body, catch_bb)
-            fir.sw_add(&(*l).f, key, bb)
-            sw_len = sw_len + 1
-            ki = ki + 1
-        }
-        if sw_len == 0 {
-            fir.term_set(&(*l).f, (*l).fi, start, fir.TERM_BR, catch_bb, 0, 0)
-        } else {
-            fir.term_switch(&(*l).f, (*l).fi, start, sw_key, kft, catch_bb, sw_off, sw_len)
-        }
-
-        // Body of every arm.
-        ai = 0
-        while ai < alen {
-            (*l).cur = vec_at[u32](&body, ai as usize)
-            range_on(l)
-            pattern_bind(l, base, pattern.pat_a_pat(m, aoff + ai), sty, sj_ei)
-            arm_block(l, pattern.pat_a_block(m, aoff + ai), target)
-            range_off(l)
-            if !terminated(l) {
-                term(l, fir.TERM_BR, join, 0, 0)
-            }
-            ai = ai + 1
-        }
-        (*l).cur = join
     }
 }
 

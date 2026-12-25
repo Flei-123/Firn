@@ -62,8 +62,7 @@ impl Checker<'_> {
     /// `(&x) as dyn I` is how an interface value is made; the address is known
     /// to be good, unlike that of a pointer kept in a variable.
     fn makes_interface_value(&self, operand: &Expr, dst: &Type) -> bool {
-        let lent = matches!(operand.kind, ExprKind::Unary(UnOp::AddrOf, _)) || self.is_borrowed(operand);
-        lent && crate::iface::is_dyn(&self.tcx, dst)
+        self.lends(operand) && crate::iface::is_dyn(&self.tcx, dst)
     }
 
     pub(crate) fn declare_param(&mut self, p: &Param, ty: Type) {
@@ -71,6 +70,12 @@ impl Checker<'_> {
         if let Some(v) = self.scopes.last_mut().and_then(|s| s.get_mut(&p.name)) {
             v.borrowed = p.borrows();
         }
+    }
+
+    /// Is the address `e` stands for known to be good: `&x`, or a lent
+    /// parameter as it was passed in?
+    pub(crate) fn lends(&self, e: &Expr) -> bool {
+        matches!(e.kind, ExprKind::Unary(UnOp::AddrOf, _)) || self.is_borrowed(e)
     }
 
     /// Is `e` the bare name of a lent parameter (`Param::borrows`)? A copy of it

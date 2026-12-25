@@ -175,10 +175,13 @@ impl Flow<'_> {
             }
             let outer_breaks = std::mem::take(&mut self.frame.breaks);
             let outer_continues = std::mem::take(&mut self.frame.continues);
+            let outer_far = std::mem::take(&mut self.frame.far_jumps);
             let guard = walked.and_then(|seq| self.walk_guard(seq, st));
             let leaves = self.block(body, st);
             breaks.merge(std::mem::replace(&mut self.frame.breaks, outer_breaks));
             let continues = std::mem::replace(&mut self.frame.continues, outer_continues);
+            let far = std::mem::replace(&mut self.frame.far_jumps, outer_far);
+            self.frame.arrive(far);
             if leaves {
                 *st = before.clone();
             }
@@ -301,12 +304,12 @@ impl Flow<'_> {
                 }
                 return true;
             }
-            Stmt::Break(_) => {
-                self.frame.breaks.merge(st.clone());
+            Stmt::Break(_, levels) => {
+                self.frame.jump(*levels, false, st);
                 return true;
             }
-            Stmt::Continue(_) => {
-                self.frame.continues.merge(st.clone());
+            Stmt::Continue(_, levels) => {
+                self.frame.jump(*levels, true, st);
                 return true;
             }
             Stmt::Defer(inner, _, _) => {

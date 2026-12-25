@@ -363,7 +363,7 @@ impl<'a> Walk<'a> {
                 }
                 true
             }
-            Stmt::Break(_) | Stmt::Continue(_) => true,
+            Stmt::Break(..) | Stmt::Continue(..) => true,
             Stmt::Defer(inner, _, _) => {
                 self.in_defer += 1;
                 self.stmt(inner);
@@ -611,47 +611,41 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// `e` is looked at, not handed over.
-    fn check_field_binds(&mut self, def: &crate::sema_match::EnumDef, subs: &[crate::sema_match::Pattern], fields: &[Type]) {
-        use crate::sema_match::Pattern;
-        for (sub, t) in subs.iter().zip(fields) {
-            match sub {
-                Pattern::Bind(n, sp) if self.nontrivial(t) => self.err(
-                    *sp,
-                    format!("'{}' would be a second owner of a value with a 'drop'", n),
-                    "the matched value still owns it: bind it with '_' (binding a part that has a 'drop' is not supported yet)",
-                ),
-                Pattern::Tuple(..) => {
-                    if let Some(tuple) = crate::match_tuple::shape(self.tcx, t) {
-                        self.check_payload_binds(&tuple, sub);
-                    }
+    /// r200: a pattern may not bind a payload that has a `drop` by value --
+    /// the binding would be a second owner of the value the enum still owns.
+    fn check_payload_binds(&mut self, pat: &crate::match_pattern::Pattern, ty: &Type) {
+        use crate::match_pattern::Pattern;
+        match pat {
+            Pattern::Variant { vname, subs, .. } => {
+                let def = crate::match_shape::shape_for(self.tcx, ty, vname);
+                let Some(v) = def.and_then(|d| d.variant(vname).cloned()) else { return };
+                for (sub, t) in subs.iter().zip(&v.fields) {
+                    self.check_field_bind(sub, t);
                 }
-                _ => self.check_payload_binds(def, sub),
             }
+            Pattern::At { sub, .. } => self.check_payload_binds(sub, ty),
+            Pattern::Seq { items, rest, shape: Some(shape), .. } => {
+                items.iter().for_each(|i| self.check_field_bind(i, &shape.elem));
+                // `..name` looks at the same elements, so it would own them a second time.
+                if let Some(name) = rest.as_ref().and_then(|r| r.name.as_ref()) {
+                    let all = crate::match_pattern::Pattern::Bind(name.0.clone(), pat.span());
+                    self.check_field_bind(&all, &shape.elem);
+                }
+            }
+            Pattern::Or(alts, _) => alts.iter().for_each(|a| self.check_payload_binds(a, ty)),
+            _ => {}
         }
     }
 
-    /// r200: a pattern may not bind a payload that has a `drop` by value --
-    /// the binding would be a second owner of the value the enum still owns.
-    fn check_payload_binds(&mut self, def: &crate::sema_match::EnumDef, pat: &crate::sema_match::Pattern) {
-        use crate::sema_match::Pattern;
-        match pat {
-            Pattern::Variant { vname, subs, .. } => {
-                if let Some(v) = def.variants.iter().find(|v| &v.name == vname) {
-                    self.check_field_binds(def, subs, &v.fields);
-                }
-            }
-            Pattern::Tuple(subs, _) => {
-                if let Some(v) = def.variants.first() {
-                    self.check_field_binds(def, subs, &v.fields);
-                }
-            }
-            Pattern::Or(alts, _) => {
-                for a in alts {
-                    self.check_payload_binds(def, a);
-                }
-            }
-            _ => {}
+    fn check_field_bind(&mut self, sub: &crate::match_pattern::Pattern, ty: &Type) {
+        use crate::match_pattern::Pattern;
+        match sub {
+            Pattern::Bind(n, sp) | Pattern::At { name: n, span: sp, .. } if self.nontrivial(ty) => self.err(
+                *sp,
+                format!("'{}' would be a second owner of a value with a 'drop'", n),
+                "the matched value still owns it: bind it with '_' (binding a part that has a 'drop' is not supported yet)",
+            ),
+            _ => self.check_payload_binds(sub, ty),
         }
     }
 
@@ -704,17 +698,17 @@ impl<'a> Walk<'a> {
                     .and_then(crate::sema_match::match_info)
                     .unwrap();
                 self.read(&info.subject);
-                let def = match self.ty(&info.subject) {
-                    Some(t @ Type::Struct(i)) => crate::sema_match::enum_by_struct(*i).or_else(|| crate::match_tuple::shape(self.tcx, t)),
-                    _ => None,
-                };
+                let subject_ty = self.ty(&info.subject).map(|t| match t {
+                    Type::Ptr { inner, .. } => (**inner).clone(),
+                    other => other.clone(),
+                });
                 // A value block is a one-arm registry entry that always runs, so it
                 // may move what was declared outside it.
                 let branches = u32::from(info.kind != crate::sema_match::MatchKind::Block);
                 self.cond_depth += branches;
                 for arm in &info.arms {
-                    if let Some(def) = &def {
-                        self.check_payload_binds(def, &arm.pat);
+                    if let Some(ty) = &subject_ty {
+                        self.check_payload_binds(&arm.pat, ty);
                     }
                     let mark = self.vars.len();
                     let mut names = Vec::new();
@@ -841,20 +835,8 @@ impl<'a> Walk<'a> {
 }
 
 /// The names a pattern binds (r197).
-pub(crate) fn pattern_names(p: &crate::sema_match::Pattern, out: &mut Vec<String>) {
-    use crate::sema_match::Pattern;
-    match p {
-        Pattern::Bind(n, _) => out.push(n.clone()),
-        Pattern::Variant { subs, .. } | Pattern::Tuple(subs, _) => {
-            for s in subs {
-                pattern_names(s, out);
-            }
-        }
-        Pattern::Or(alts, _) => {
-            for a in alts {
-                pattern_names(a, out);
-            }
-        }
-        _ => {}
-    }
+pub(crate) fn pattern_names(p: &crate::match_pattern::Pattern, out: &mut Vec<String>) {
+    let mut names = Vec::new();
+    p.bindings(&mut names);
+    out.extend(names.into_iter().map(|n| n.0.to_string()));
 }

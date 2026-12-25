@@ -759,7 +759,7 @@ fn stmt(cx: &mut Cx, s: &mut Stmt) {
         Stmt::Defer(inner, _, _) => stmt(cx, inner),
         Stmt::Expr(e) => want(cx, e, None),
         Stmt::Block(b) => block(cx, b),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 

@@ -272,7 +272,7 @@ fn visit_stmt(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
         Stmt::Defer(inner, _, _) => visit_stmt(inner, f),
         Stmt::Expr(e) => visit(e, f),
         Stmt::Block(b) => visit_block(b, f),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 

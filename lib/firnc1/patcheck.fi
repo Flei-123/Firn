@@ -1,0 +1,496 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/patcheck.fi -- the type check of one pattern, twin of
+// compiler/src/match_check.rs. It declares the bindings and leaves the
+// pattern in the form coverage and lowering know: constants are literals,
+// tuples and structs are MU_TUPLE with one child per field, `Some`/`None`
+// are variants of the option view of their struct.
+
+import rt
+import vec
+import intern
+import types
+import pattern
+import sema
+import patseq
+
+export { pattern_check }
+
+const NONE: u32 = 4294967295
+
+fn mu(s: *mut sema.Sema) -> *mut pattern.Pat { return sema.mu(s) }
+
+fn error_ty(s: *mut sema.Sema) -> u32 { return sema.sema_error_ty(s) }
+
+fn pos(s: *mut sema.Sema, pat: u32) -> u64 { return pattern.pat_mu_pos(mu(s), pat) }
+
+fn kind_of(s: *mut sema.Sema, t: u32) -> u32 { return types.ty_kind(sema.table(s), t) }
+
+fn child(s: *mut sema.Sema, pat: u32, k: u32) -> u32 {
+    return pattern.pat_mu_child(mu(s), pattern.pat_mu_soff(mu(s), pat) + k)
+}
+
+fn word(s: *mut sema.Sema, text: u64, len: usize) -> u32 {
+    return intern.intern_number(sema.names(s), text, len) as u32
+}
+
+// Checks `pat` against a value of type `ty`.
+fn pattern_check(s: *mut sema.Sema, pat: u32, ty: u32) {
+    resolve_name(s, pat, ty)
+    let m: *mut pattern.Pat = mu(s)
+    let a: u32 = pattern.pat_mu_kind(m, pat)
+    if a == pattern.MU_BIND {
+        bind(s, pat, ty)
+    } else if a == pattern.MU_AT {
+        sema.var_create(s, pattern.pat_mu_a(m, pat), ty)
+        pattern_check(s, child(s, pat, 0), ty)
+    } else if a == pattern.MU_OR {
+        alternatives(s, pat, ty)
+    } else if a == pattern.MU_BOOL {
+        boolean(s, pat, ty)
+    } else if a == pattern.MU_INT {
+        number(s, pat, ty)
+    } else if a == pattern.MU_RANGE {
+        range(s, pat, ty)
+    } else if a == pattern.MU_TEXT {
+        text(s, pat, ty)
+    } else if a == pattern.MU_SEQ {
+        patseq.check(s, pat, ty)
+    } else if a == pattern.MU_TUPLE {
+        tuple(s, pat, ty)
+    } else if a == pattern.MU_STRUCT {
+        structure(s, pat, ty)
+    } else if a == pattern.MU_VARIANT {
+        variant(s, pat, ty)
+    }
+}
+
+// The name of the constant a binding node means (NONE: it is no constant).
+// mu_b >= 2 carries the renamed spelling of an own top-level name.
+fn const_name(s: *mut sema.Sema, pat: u32) -> u32 {
+    let name: u32 = pattern.pat_mu_a(mu(s), pat)
+    if sema.const_search(s, name) != NONE {
+        return name
+    }
+    let own: u32 = pattern.pat_mu_b(mu(s), pat)
+    if own >= 2 && sema.const_search(s, own - 2) != NONE {
+        return own - 2
+    }
+    return NONE
+}
+
+// A bare name is a constant (as in Rust), `None` of an option, or a binding.
+fn resolve_name(s: *mut sema.Sema, pat: u32, ty: u32) {
+    unsafe {
+        let m: *mut pattern.Pat = mu(s)
+        if pattern.pat_mu_kind(m, pat) != pattern.MU_BIND {
+            return
+        }
+        let constant: u32 = const_name(s, pat)
+        if constant != NONE {
+            let value: u64 = sema.const_value(s, constant)
+            if sema.is_bool(s, sema.const_search(s, constant)) {
+                var truth: u32 = 0
+                if value != 0 {
+                    truth = 1
+                }
+                pattern.pat_mu_retag(m, pat, pattern.MU_BOOL, truth, 0)
+            } else {
+                pattern.pat_mu_retag(m, pat, pattern.MU_INT, 0, value as i64)
+            }
+            return
+        }
+        var none: [u8; 4] = "None"
+        let name: u32 = pattern.pat_mu_a(m, pat)
+        if pattern.pat_mu_b(m, pat) == 1 || name != word(s, (&none[0]) as u64, 4) {
+            return
+        }
+        let ei: u32 = option_view(s, ty)
+        if ei != NONE {
+            pattern.pat_mu_set_ctor(m, pat, NONE, name, 0, 0)
+            pattern.pat_mu_ei_set(m, pat, ei)
+        }
+    }
+}
+
+fn bind(s: *mut sema.Sema, pat: u32, ty: u32) {
+    let m: *mut pattern.Pat = mu(s)
+    if pattern.pat_mu_b(m, pat) == 1 {
+        var t: [u8; 52] = "'%n' in a pattern is not an integer or bool constant"
+        unsafe { sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 52, (pattern.pat_mu_a(m, pat)) as u64, 0, 0, 0) }
+        return
+    }
+    sema.var_create(s, pattern.pat_mu_a(m, pat), ty)
+}
+
+// The first name the pattern introduces (NONE: none). A constant is none.
+fn first_binding(s: *mut sema.Sema, pat: u32) -> u32 {
+    let m: *mut pattern.Pat = mu(s)
+    let a: u32 = pattern.pat_mu_kind(m, pat)
+    if a == pattern.MU_BIND {
+        if pattern.pat_mu_b(m, pat) == 1 || const_name(s, pat) != NONE {
+            return NONE
+        }
+        return pat
+    }
+    if a == pattern.MU_AT {
+        return pat
+    }
+    if !pattern.pat_has_children(a) {
+        return NONE
+    }
+    var k: u32 = 0
+    while k < pattern.pat_mu_slen(m, pat) {
+        let found: u32 = first_binding(s, child(s, pat, k))
+        if found != NONE {
+            return found
+        }
+        k = k + 1
+    }
+    return NONE
+}
+
+fn alternatives(s: *mut sema.Sema, pat: u32, ty: u32) {
+    let n: u32 = pattern.pat_mu_slen(mu(s), pat)
+    var k: u32 = 0
+    while k < n {
+        let bound: u32 = first_binding(s, child(s, pat, k))
+        if bound != NONE {
+            var t: [u8; 52] = "an alternative of a '|' pattern must not bind a name"
+            unsafe { sema.say(s, pos(s, bound), 1, (&t[0]) as u64, 52, 0, 0, 0, 0) }
+            return
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < n {
+        pattern_check(s, child(s, pat, k), ty)
+        k = k + 1
+    }
+}
+
+fn boolean(s: *mut sema.Sema, pat: u32, ty: u32) {
+    if !sema.is_bool(s, ty) && !sema.is_error(s, ty) {
+        var t: [u8; 47] = "pattern 'true'/'false' does not fit the type %t"
+        unsafe { sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 47, (ty) as u64, 0, 0, 0) }
+    }
+}
+
+fn number(s: *mut sema.Sema, pat: u32, ty: u32) {
+    if !sema.is_int(s, ty) && !sema.is_error(s, ty) {
+        var t: [u8; 39] = "number pattern does not fit the type %t"
+        unsafe { sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 39, (ty) as u64, 0, 0, 0) }
+        return
+    }
+    let v: i64 = pattern.pat_mu_lo(mu(s), pat)
+    if !sema.is_error(s, ty) && !sema.fits_in(s, v, ty) {
+        var t: [u8; 39] = "number %i does not fit into the type %t"
+        unsafe { sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 39, v as u64, (ty) as u64, 0, 0) }
+    }
+}
+
+fn range(s: *mut sema.Sema, pat: u32, ty: u32) {
+    if !sema.is_int(s, ty) && !sema.is_error(s, ty) {
+        var t: [u8; 38] = "range pattern does not fit the type %t"
+        unsafe { sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 38, (ty) as u64, 0, 0, 0) }
+        return
+    }
+    if sema.is_error(s, ty) {
+        return
+    }
+    let m: *mut pattern.Pat = mu(s)
+    if !sema.fits_in(s, pattern.pat_mu_lo(m, pat), ty) || !sema.fits_in(s, pattern.pat_mu_hi(m, pat), ty) {
+        var t: [u8; 44] = "the range bounds do not fit into the type %t"
+        unsafe { sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 44, (ty) as u64, 0, 0, 0) }
+    }
+}
+
+fn text(s: *mut sema.Sema, pat: u32, ty: u32) {
+    unsafe {
+        // the literal is typed even after an error: lowering asks for its type
+        sema.expr(s, pattern.pat_mu_a(mu(s), pat), sema.str_ty(s))
+        if sema.is_error(s, ty) {
+            return
+        }
+        if !sema.str_like(s, ty) {
+            var t: [u8; 37] = "text pattern does not fit the type %t"
+            sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 37, (ty) as u64, 0, 0, 0)
+            return
+        }
+        var eq: [u8; 8] = "__str_eq"
+        if sema.fn_search(s, word(s, (&eq[0]) as u64, 8)) == NONE {
+            var t: [u8; 55] = "the operator 'match' on str needs the collector runtime"
+            sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 55, 0, 0, 0, 0)
+        }
+    }
+}
+
+// After an error the names are still declared, or every use of them is a
+// second error.
+fn declare_anyway(s: *mut sema.Sema, pat: u32) {
+    var k: u32 = 0
+    while k < pattern.pat_mu_slen(mu(s), pat) {
+        pattern_check(s, child(s, pat, k), error_ty(s))
+        k = k + 1
+    }
+}
+
+fn tuple(s: *mut sema.Sema, pat: u32, ty: u32) {
+    let m: *mut pattern.Pat = mu(s)
+    var fields: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&fields)
+    var is_tuple: bool = false
+    if kind_of(s, ty) == types.K_STRUCT {
+        let si: usize = types.ty_a(sema.table(s), ty) as usize
+        is_tuple = sema.tuple_elems(s, si, &fields)
+        if is_tuple {
+            pattern.pat_mu_ei_set(m, pat, si as u32)
+        }
+    }
+    if !is_tuple {
+        if !sema.is_error(s, ty) {
+            var t: [u8; 38] = "tuple pattern does not fit the type %t"
+            unsafe { sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 38, (ty) as u64, 0, 0, 0) }
+        }
+        declare_anyway(s, pat)
+        return
+    }
+    let written: u32 = pattern.pat_mu_slen(m, pat)
+    let have: u32 = vec_len[u32](&fields) as u32
+    if written != have {
+        var t: [u8; 45] = "the tuple has %d elements, the pattern has %d"
+        unsafe { sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 45, (have) as u64, (written) as u64, 0, 0) }
+    }
+    var k: u32 = 0
+    while k < written && k < have {
+        pattern_check(s, child(s, pat, k), vec_at[u32](&fields, k as usize))
+        k = k + 1
+    }
+}
+
+// Is the struct `decl` the one written as `name` (or an instance of that
+// generic struct)?
+fn names_struct(s: *mut sema.Sema, decl: u32, name: u32) -> bool {
+    if decl == name {
+        return true
+    }
+    let it: *mut intern.Interner = sema.names(s)
+    let n: usize = intern.intern_length(it, name)
+    if intern.intern_length(it, decl) < n + 2 {
+        return false
+    }
+    let d: u64 = intern.intern_ptr(it, decl)
+    unsafe {
+        return rt.mem_eq(d, intern.intern_ptr(it, name), n) && rt.ld8(d, n) == 95 as u8 && rt.ld8(d, n + 1) == 95 as u8
+    }
+}
+
+// The field `name` of the struct `si` (NONE: there is none).
+fn field_index(s: *mut sema.Sema, si: usize, name: u32) -> u32 {
+    let t: *mut types.Types = sema.table(s)
+    var k: u32 = 0
+    while k < types.st_flen(t, si) {
+        if types.sf_name(t, types.st_foff(t, si) + k) == name {
+            return k
+        }
+        k = k + 1
+    }
+    return NONE
+}
+
+// The written fields of a struct pattern into their places in `slots`.
+fn place_fields(s: *mut sema.Sema, pat: u32, si: usize, slots: *mut Vec[u32]) {
+    let m: *mut pattern.Pat = mu(s)
+    let t: *mut types.Types = sema.table(s)
+    var k: u32 = 0
+    while k < pattern.pat_mu_slen(m, pat) {
+        let sub: u32 = child(s, pat, k)
+        let name: u32 = pattern.pat_mu_child_name(m, pattern.pat_mu_soff(m, pat) + k)
+        let i: u32 = field_index(s, si, name)
+        if i != NONE && vec_at[u32](slots, i as usize) == NONE {
+            pattern_check(s, sub, types.sf_ty(t, types.st_foff(t, si) + i))
+            vec_set[u32](slots, i as usize, sub)
+        } else {
+            if i != NONE {
+                var tw: [u8; 39] = "field '%n' appears twice in the pattern"
+                unsafe { sema.say(s, pos(s, sub), 1, (&tw[0]) as u64, 39, name as u64, 0, 0, 0) }
+            } else {
+                var tn: [u8; 29] = "struct '%n' has no field '%n'"
+                unsafe { sema.say(s, pos(s, sub), 1, (&tn[0]) as u64, 29, (pattern.pat_mu_a(m, pat)) as u64, name as u64, 0, 0) }
+            }
+            pattern_check(s, sub, error_ty(s))
+        }
+        k = k + 1
+    }
+}
+
+// A field the pattern does not mention is `_`, which `..` has to say.
+fn fill_missing(s: *mut sema.Sema, pat: u32, si: usize, slots: *mut Vec[u32]) {
+    let m: *mut pattern.Pat = mu(s)
+    let t: *mut types.Types = sema.table(s)
+    var complete: bool = pattern.pat_mu_b(m, pat) == 1
+    var i: usize = 0
+    while i < vec_len[u32](slots) {
+        if vec_at[u32](slots, i) == NONE {
+            if !complete {
+                var tm: [u8; 51] = "the pattern of '%n' does not mention the field '%n'"
+                let field: u32 = types.sf_name(t, types.st_foff(t, si) + i as u32)
+                unsafe { sema.say(s, pos(s, pat), 1, (&tm[0]) as u64, 51, (pattern.pat_mu_a(m, pat)) as u64, field as u64, 0, 0) }
+                complete = true
+            }
+            vec_set[u32](slots, i, pattern.pat_mu_add(m, pattern.MU_WILD, 0, 0, 0, 0, 0, 0))
+        }
+        i = i + 1
+    }
+}
+
+fn structure(s: *mut sema.Sema, pat: u32, ty: u32) {
+    let m: *mut pattern.Pat = mu(s)
+    let name: u32 = pattern.pat_mu_a(m, pat)
+    var si: usize = 0
+    var fits: bool = false
+    if kind_of(s, ty) == types.K_STRUCT {
+        si = types.ty_a(sema.table(s), ty) as usize
+        fits = names_struct(s, types.st_name(sema.table(s), si), name)
+    }
+    if !fits {
+        if !sema.is_error(s, ty) {
+            var t: [u8; 51] = "pattern of the struct '%n' does not fit the type %t"
+            unsafe { sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 51, name as u64, (ty) as u64, 0, 0) }
+        }
+        declare_anyway(s, pat)
+        return
+    }
+    var slots: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&slots)
+    var i: u32 = 0
+    while i < types.st_flen(sema.table(s), si) {
+        vec_push[u32](&slots, NONE)
+        i = i + 1
+    }
+    place_fields(s, pat, si, &slots)
+    fill_missing(s, pat, si, &slots)
+    let off: u32 = pattern.pat_children_start(m)
+    var k: usize = 0
+    while k < vec_len[u32](&slots) {
+        pattern.pat_child_add(m, vec_at[u32](&slots, k))
+        k = k + 1
+    }
+    pattern.pat_mu_set_ctor(m, pat, 0, 0, off, vec_len[u32](&slots) as u32)
+    pattern.pat_mu_retag(m, pat, pattern.MU_TUPLE, 0, 0)
+    pattern.pat_mu_ei_set(m, pat, si as u32)
+}
+
+// The option view of `ty` (NONE: it is no struct with `has: bool` and `val`).
+fn option_view(s: *mut sema.Sema, ty: u32) -> u32 {
+    unsafe {
+        if kind_of(s, ty) != types.K_STRUCT {
+            return NONE
+        }
+        let t: *mut types.Types = sema.table(s)
+        let si: u32 = types.ty_a(t, ty)
+        let known: u32 = pattern.pat_option_at(mu(s), si)
+        if known != NONE {
+            return known
+        }
+        var has: [u8; 3] = "has"
+        var val: [u8; 3] = "val"
+        var some: [u8; 4] = "Some"
+        var none: [u8; 4] = "None"
+        let h: u32 = field_index(s, si as usize, word(s, (&has[0]) as u64, 3))
+        let v: u32 = field_index(s, si as usize, word(s, (&val[0]) as u64, 3))
+        if h == NONE || v == NONE {
+            return NONE
+        }
+        let first: u32 = types.st_foff(t, si as usize)
+        if !sema.is_bool(s, types.sf_ty(t, first + h)) {
+            return NONE
+        }
+        return pattern.pat_option_add(mu(s), si, types.sf_offset(t, first + h), types.sf_ty(t, first + v),
+            types.sf_offset(t, first + v), word(s, (&none[0]) as u64, 4), word(s, (&some[0]) as u64, 4))
+    }
+}
+
+// The constructors of a variant pattern: a named enum, or the view of the
+// type itself. NONE after an error (reported).
+fn constructors(s: *mut sema.Sema, pat: u32, ty: u32) -> u32 {
+    let m: *mut pattern.Pat = mu(s)
+    let ename: u32 = pattern.pat_mu_a(m, pat)
+    let is_struct: bool = kind_of(s, ty) == types.K_STRUCT
+    if ename != NONE {
+        var ei: u32 = pattern.pat_enum_find(m, ename)
+        if ei == NONE && is_struct {
+            let instance: u32 = pattern.pat_enum_at_struct(m, types.ty_a(sema.table(s), ty))
+            if instance != NONE && pattern.pat_e_base(m, instance) == ename {
+                ei = instance
+            }
+        }
+        if ei == NONE {
+            var t: [u8; 17] = "unknown enum '%n'"
+            unsafe { sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 17, (ename) as u64, 0, 0, 0) }
+        }
+        return ei
+    }
+    var ei: u32 = NONE
+    if is_struct {
+        ei = pattern.pat_enum_at_struct(m, types.ty_a(sema.table(s), ty))
+    }
+    if ei == NONE {
+        ei = option_view(s, ty)
+    }
+    if ei == NONE && !sema.is_error(s, ty) {
+        var t: [u8; 37] = "pattern '%n' does not fit the type %t"
+        unsafe { sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 37, (pattern.pat_mu_b(m, pat)) as u64, (ty) as u64, 0, 0) }
+    }
+    return ei
+}
+
+fn arity_error(s: *mut sema.Sema, pat: u32, ei: u32, expected: u32) {
+    unsafe {
+        let m: *mut pattern.Pat = mu(s)
+        let found: u32 = pattern.pat_mu_slen(m, pat)
+        let vname: u32 = pattern.pat_mu_b(m, pat)
+        if pattern.pat_e_is_option(m, ei) {
+            var t: [u8; 45] = "pattern '%n' expects %d subpatterns, found %d"
+            sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 45, vname as u64, expected as u64, found as u64, 0)
+            return
+        }
+        var t: [u8; 49] = "pattern '%n::%n' expects %d subpatterns, found %d"
+        sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 49, (pattern.pat_e_name(m, ei)) as u64, vname as u64,
+            expected as u64, found as u64)
+    }
+}
+
+fn variant(s: *mut sema.Sema, pat: u32, ty: u32) {
+    let m: *mut pattern.Pat = mu(s)
+    let ei: u32 = constructors(s, pat, ty)
+    if ei == NONE {
+        declare_anyway(s, pat)
+        return
+    }
+    let want: u32 = types.new_ty(sema.table(s), types.K_STRUCT, pattern.pat_e_sidx(m, ei), 0)
+    if !sema.is_error(s, ty) && !types.ty_equal(sema.table(s), ty, want) {
+        var t: [u8; 49] = "pattern of the enum '%n' does not fit the type %t"
+        unsafe { sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 49, (pattern.pat_e_name(m, ei)) as u64, (ty) as u64, 0, 0) }
+        declare_anyway(s, pat)
+        return
+    }
+    pattern.pat_mu_ei_set(m, pat, ei)
+    let vi: u32 = pattern.pat_variant_find(m, ei, pattern.pat_mu_b(m, pat))
+    if vi == NONE {
+        var t: [u8; 29] = "enum '%n' has no variant '%n'"
+        unsafe { sema.say(s, pos(s, pat), 1, (&t[0]) as u64, 29, (pattern.pat_e_name(m, ei)) as u64, (pattern.pat_mu_b(m, pat)) as u64, 0, 0) }
+        declare_anyway(s, pat)
+        return
+    }
+    let written: u32 = pattern.pat_mu_slen(m, pat)
+    let roff: u32 = pattern.pat_v_roff(m, vi)
+    let fields: u32 = pattern.pat_v_tlen(m, vi)
+    if written != fields {
+        arity_error(s, pat, ei, fields)
+    }
+    var k: u32 = 0
+    while k < written && k < fields {
+        pattern_check(s, child(s, pat, k), pattern.pat_rf_ty(m, roff + k))
+        k = k + 1
+    }
+}

@@ -44,8 +44,11 @@ import ast
 import types
 import regerr
 
-export { Pat, pat_new, pat_free, pat_error, pat_regerr,
-    MU_WILD, MU_BIND, MU_INT, MU_BOOL, MU_RANGE, MU_VARIANT, MU_OR, MU_TUPLE,
+export {
+    MU_SEQ, MO_MATCH, MO_IF_LET, MO_LET_ELSE, MO_LET, pat_m_origin, pat_m_origin_set, pat_mu_add, pat_mu_pos_set, Pat, pat_new, pat_free, pat_error, pat_regerr,
+    MU_WILD, MU_BIND, MU_INT, MU_BOOL, MU_RANGE, MU_VARIANT, MU_OR, MU_TUPLE, MU_TEXT, MU_STRUCT, MU_AT,
+    pat_child_add_named, pat_mu_child_name, pat_has_children, pat_option_add, pat_option_at,
+    pat_e_is_option, pat_e_tagoff, pat_guard_set, pat_a_guard, pat_mu_set_ctor,
     pat_alternatives,
     pat_enum_add, pat_vt_start, pat_vt_add, pat_variant_add,
     pat_match_add, pat_arm_add, pat_m_kind, pat_m_kind_set, MK_STMT, MK_VALUE, MK_BLOCK,
@@ -70,6 +73,11 @@ const MU_BIND: u32 = 1 // `x` -- binds the whole value (mu_a = name)
 const MU_INT: u32 = 2 // integer (mu_lo)
 const MU_BOOL: u32 = 3 // true/false (mu_a = 1/0)
 const MU_RANGE: u32 = 4 // `lo..hi` / `lo..=hi` (mu_lo/mu_hi, mu_a = 1 for `=`)
+const MO_MATCH: u32 = 0
+const MO_IF_LET: u32 = 1
+const MO_LET_ELSE: u32 = 2
+const MO_LET: u32 = 3
+
 const MK_STMT: u32 = 0
 const MK_VALUE: u32 = 1
 const MK_BLOCK: u32 = 2
@@ -83,6 +91,15 @@ const MU_OR: u32 = 6
 // `(p, q, ..)` -- the elements are the children; mu_ei = the struct index of
 // the tuple type (set by the type check).
 const MU_TUPLE: u32 = 7
+// `"text"` -- mu_a = the literal, an ordinary expression node of the tree.
+const MU_TEXT: u32 = 8
+// `Name { a, b: p, .. }` -- mu_a = the struct name, mu_b = 1 with `..`, the
+// children are the field patterns (their names: pat_mu_child_name). The type
+// check turns it into MU_TUPLE with one child per field, in declaration order.
+const MU_STRUCT: u32 = 9
+// `name @ pattern` -- mu_a = the name, one child.
+const MU_AT: u32 = 10
+const MU_SEQ: u32 = 11
 
 struct Pat {
     // enums
@@ -91,6 +108,9 @@ struct Pat {
     e_voff: Vec[u32], e_vlen: Vec[u32],
     e_size: Vec[u64], e_align: Vec[u64],
     e_base: Vec[u32],
+    // The constructor view of an option (`Some`/`None`) is entered as an enum
+    // of its own: e_option = 1, its tag is the `has` field at e_tagoff.
+    e_option: Vec[u32], e_tagoff: Vec[u64],
 
     // variants of all enums, one after another
     v_name: Vec[u32], v_tag: Vec[u32],
@@ -102,14 +122,19 @@ struct Pat {
     rf_off: Vec[u64], // ... and its offset
 
     // pattern matches
-    m_subj: Vec[u32], m_aoff: Vec[u32], m_alen: Vec[u32], m_kind: Vec[u32],
+    m_subj: Vec[u32], m_aoff: Vec[u32], m_alen: Vec[u32], m_kind: Vec[u32], m_origin: Vec[u32],
     a_pat: Vec[u32], a_block: Vec[u32],
+    // The first a_guard statements of a_block are the guard, the last of them
+    // its condition. Kept in the block so every pass that walks the arms also
+    // sees the guard, in the scope of the bindings.
+    a_guard: Vec[u32],
 
     // pattern nodes (flat)
     mu_kind: Vec[u32], mu_a: Vec[u32], mu_b: Vec[u32],
     mu_lo: Vec[i64], mu_hi: Vec[i64], mu_pos: Vec[u64],
     mu_soff: Vec[u32], mu_slen: Vec[u32], mu_ei: Vec[u32],
     mu_children: Vec[u32],
+    mu_fname: Vec[u32], // parallel to mu_children: the field of a struct pattern
 
     fb_node: Vec[u32], fb_name: Vec[u32],
 
@@ -123,17 +148,17 @@ fn pat_new() -> Pat {
         e_name: vec_new[u32](), e_pos: vec_new[u64](), e_sidx: vec_new[u32](),
         e_voff: vec_new[u32](), e_vlen: vec_new[u32](),
         e_size: vec_new[u64](), e_align: vec_new[u64](),
-        e_base: vec_new[u32](),
+        e_base: vec_new[u32](), e_option: vec_new[u32](), e_tagoff: vec_new[u64](),
         v_name: vec_new[u32](), v_tag: vec_new[u32](),
         v_toff: vec_new[u32](), v_tlen: vec_new[u32](), v_roff: vec_new[u32](),
         vt_ty: vec_new[u32](),
         rf_ty: vec_new[u32](), rf_off: vec_new[u64](),
-        m_subj: vec_new[u32](), m_aoff: vec_new[u32](), m_alen: vec_new[u32](), m_kind: vec_new[u32](),
-        a_pat: vec_new[u32](), a_block: vec_new[u32](),
+        m_subj: vec_new[u32](), m_aoff: vec_new[u32](), m_alen: vec_new[u32](), m_kind: vec_new[u32](), m_origin: vec_new[u32](),
+        a_pat: vec_new[u32](), a_block: vec_new[u32](), a_guard: vec_new[u32](),
         mu_kind: vec_new[u32](), mu_a: vec_new[u32](), mu_b: vec_new[u32](),
         mu_lo: vec_new[i64](), mu_hi: vec_new[i64](), mu_pos: vec_new[u64](),
         mu_soff: vec_new[u32](), mu_slen: vec_new[u32](), mu_ei: vec_new[u32](),
-        mu_children: vec_new[u32](),
+        mu_children: vec_new[u32](), mu_fname: vec_new[u32](),
         fb_node: vec_new[u32](), fb_name: vec_new[u32](),
         scratch: rt.buf_new(),
         err: 0,
@@ -151,6 +176,10 @@ fn pat_free(m: *mut Pat) {
         vec_free[u64](&(*m).e_size)
         vec_free[u64](&(*m).e_align)
         vec_free[u32](&(*m).e_base)
+        vec_free[u32](&(*m).e_option)
+        vec_free[u64](&(*m).e_tagoff)
+        vec_free[u32](&(*m).a_guard)
+        vec_free[u32](&(*m).mu_fname)
         vec_free[u32](&(*m).v_name)
         vec_free[u32](&(*m).v_tag)
         vec_free[u32](&(*m).v_toff)
@@ -163,6 +192,7 @@ fn pat_free(m: *mut Pat) {
         vec_free[u32](&(*m).m_aoff)
         vec_free[u32](&(*m).m_alen)
         vec_free[u32](&(*m).m_kind)
+        vec_free[u32](&(*m).m_origin)
         vec_free[u32](&(*m).a_pat)
         vec_free[u32](&(*m).a_block)
         vec_free[u32](&(*m).mu_kind)
@@ -223,6 +253,8 @@ fn pat_enum_add(m: *mut Pat, name: u32, pos: u64) -> u32 {
         vec_push[u64](&(*m).e_size, 0)
         vec_push[u64](&(*m).e_align, 1)
         vec_push[u32](&(*m).e_base, NONE)
+        vec_push[u32](&(*m).e_option, 0)
+        vec_push[u64](&(*m).e_tagoff, 0)
         return i
     }
 }
@@ -302,6 +334,7 @@ fn pat_match_add(m: *mut Pat, subj: u32) -> u32 {
         vec_push[u32](&(*m).m_aoff, vec_len[u32](&(*m).a_pat) as u32)
         vec_push[u32](&(*m).m_alen, 0)
         vec_push[u32](&(*m).m_kind, MK_STMT)
+        vec_push[u32](&(*m).m_origin, MO_MATCH)
         return i
     }
 }
@@ -309,14 +342,27 @@ fn pat_match_add(m: *mut Pat, subj: u32) -> u32 {
 fn pat_m_kind(m: *mut Pat, mi: u32) -> u32 { unsafe { return vec_at[u32](&(*m).m_kind, mi as usize) } }
 fn pat_m_kind_set(m: *mut Pat, mi: u32, kind: u32) { unsafe { vec_set[u32](&(*m).m_kind, mi as usize, kind) } }
 
+// What the `match` was written as (MO_*).
+fn pat_m_origin(m: *mut Pat, mi: u32) -> u32 { unsafe { return vec_at[u32](&(*m).m_origin, mi as usize) } }
+fn pat_m_origin_set(m: *mut Pat, mi: u32, origin: u32) {
+    unsafe { vec_set[u32](&(*m).m_origin, mi as usize, origin) }
+}
+
 fn pat_arm_add(m: *mut Pat, mi: u32, pat: u32, block: u32) {
     unsafe {
         vec_push[u32](&(*m).a_pat, pat)
         vec_push[u32](&(*m).a_block, block)
+        vec_push[u32](&(*m).a_guard, 0)
         let n: u32 = vec_at[u32](&(*m).m_alen, mi as usize)
         vec_set[u32](&(*m).m_alen, mi as usize, n + 1)
     }
 }
+
+// The guard of the arm added last.
+fn pat_guard_set(m: *mut Pat, statements: u32) {
+    unsafe { vec_set[u32](&(*m).a_guard, vec_len[u32](&(*m).a_guard) - 1, statements) }
+}
+fn pat_a_guard(m: *mut Pat, ai: u32) -> u32 { unsafe { return vec_at[u32](&(*m).a_guard, ai as usize) } }
 
 // Create a pattern node. Subpattern lists have to be collected first and then
 // stored in one go (pat_children_start / pat_child_add) -- the same
@@ -342,6 +388,18 @@ fn pat_mu_add(m: *mut Pat, kind: u32, a: u32, b: u32, lo: i64, hi: i64,
 // whose name is a `const` becomes that constant -- the node is turned into
 // MU_INT / MU_BOOL in place, so reachability, completeness and the
 // lowering see a plain literal.
+// A node becomes a constructor pattern: `None`, or a struct pattern whose
+// fields the type check has put in order.
+fn pat_mu_set_ctor(m: *mut Pat, i: u32, ename: u32, vname: u32, soff: u32, slen: u32) {
+    unsafe {
+        vec_set[u32](&(*m).mu_kind, i as usize, MU_VARIANT)
+        vec_set[u32](&(*m).mu_a, i as usize, ename)
+        vec_set[u32](&(*m).mu_b, i as usize, vname)
+        vec_set[u32](&(*m).mu_soff, i as usize, soff)
+        vec_set[u32](&(*m).mu_slen, i as usize, slen)
+    }
+}
+
 fn pat_mu_retag(m: *mut Pat, i: u32, kind: u32, a: u32, lo: i64) {
     unsafe { vec_set[u32](&(*m).mu_kind, i as usize, kind) }
     unsafe { vec_set[u32](&(*m).mu_a, i as usize, a) }
@@ -349,7 +407,14 @@ fn pat_mu_retag(m: *mut Pat, i: u32, kind: u32, a: u32, lo: i64) {
 }
 
 fn pat_children_start(m: *mut Pat) -> u32 { unsafe { return vec_len[u32](&(*m).mu_children) as u32 } }
-fn pat_child_add(m: *mut Pat, k: u32) { unsafe { vec_push[u32](&(*m).mu_children, k) } }
+fn pat_child_add(m: *mut Pat, k: u32) { pat_child_add_named(m, k, NONE) }
+fn pat_child_add_named(m: *mut Pat, k: u32, field: u32) {
+    unsafe {
+        vec_push[u32](&(*m).mu_children, k)
+        vec_push[u32](&(*m).mu_fname, field)
+    }
+}
+fn pat_mu_child_name(m: *mut Pat, i: u32) -> u32 { unsafe { return vec_at[u32](&(*m).mu_fname, i as usize) } }
 
 // --------------------------------------------------------------- reading
 
@@ -362,15 +427,45 @@ fn pat_e_size(m: *mut Pat, ei: u32) -> u64 { unsafe { return vec_at[u64](&(*m).e
 fn pat_e_align(m: *mut Pat, ei: u32) -> u64 { unsafe { return vec_at[u64](&(*m).e_align, ei as usize) } }
 
 fn pat_enum_at_struct(m: *mut Pat, sidx: u32) -> u32 {
+    return pat_view_at(m, sidx, 0)
+}
+
+fn pat_option_at(m: *mut Pat, sidx: u32) -> u32 {
+    return pat_view_at(m, sidx, 1)
+}
+
+fn pat_view_at(m: *mut Pat, sidx: u32, option: u32) -> u32 {
     unsafe {
         var i: usize = 0
         while i < vec_len[u32](&(*m).e_sidx) {
-            if vec_at[u32](&(*m).e_sidx, i) == sidx {
+            if vec_at[u32](&(*m).e_sidx, i) == sidx && vec_at[u32](&(*m).e_option, i) == option {
                 return i as u32
             }
             i = i + 1
         }
         return NONE
+    }
+}
+
+fn pat_e_is_option(m: *mut Pat, ei: u32) -> bool { unsafe { return vec_at[u32](&(*m).e_option, ei as usize) == 1 } }
+fn pat_e_tagoff(m: *mut Pat, ei: u32) -> u64 { unsafe { return vec_at[u64](&(*m).e_tagoff, ei as usize) } }
+
+// Enters the option view of the struct `sidx`: `None` (tag 0) and `Some(val)`
+// (tag 1). Made by the type check when it first meets `Some`/`None`.
+fn pat_option_add(m: *mut Pat, sidx: u32, has_off: u64, val_ty: u32, val_off: u64,
+    none_name: u32, some_name: u32) -> u32 {
+    unsafe {
+        let ei: u32 = pat_enum_add(m, NONE, 0)
+        vec_set[u32](&(*m).e_sidx, ei as usize, sidx)
+        vec_set[u32](&(*m).e_option, ei as usize, 1)
+        vec_set[u64](&(*m).e_tagoff, ei as usize, has_off)
+        pat_variant_add(m, ei, none_name, 0, 0)
+        pat_variant_add(m, ei, some_name, 0, 1)
+        vec_set[u32](&(*m).v_roff, (vec_len[u32](&(*m).v_name) - 2), vec_len[u32](&(*m).rf_ty) as u32)
+        vec_set[u32](&(*m).v_roff, (vec_len[u32](&(*m).v_name) - 1), vec_len[u32](&(*m).rf_ty) as u32)
+        vec_push[u32](&(*m).rf_ty, val_ty)
+        vec_push[u64](&(*m).rf_off, val_off)
+        return ei
     }
 }
 
@@ -404,11 +499,16 @@ fn pat_mu_pos(m: *mut Pat, i: u32) -> u64 { unsafe { return vec_at[u64](&(*m).mu
 fn pat_mu_pos_set(m: *mut Pat, i: u32, v: u64) { unsafe { vec_set[u64](&(*m).mu_pos, i as usize, v) } }
 fn pat_mu_child(m: *mut Pat, i: u32) -> u32 { unsafe { return vec_at[u32](&(*m).mu_children, i as usize) } }
 
+fn pat_has_children(kind: u32) -> bool {
+    return kind == MU_VARIANT || kind == MU_OR || kind == MU_TUPLE || kind == MU_STRUCT || kind == MU_AT
+    || kind == MU_SEQ
+}
+
 fn pat_mu_clone(m: *mut Pat, i: u32) -> u32 {
     let kind: u32 = pat_mu_kind(m, i)
     var soff: u32 = 0
     var slen: u32 = 0
-    if kind == MU_VARIANT || kind == MU_OR || kind == MU_TUPLE {
+    if pat_has_children(kind) {
         slen = pat_mu_slen(m, i)
         var kids: Vec[u32] = vec_new[u32]()
         var k: u32 = 0
@@ -419,7 +519,7 @@ fn pat_mu_clone(m: *mut Pat, i: u32) -> u32 {
         soff = pat_children_start(m)
         var j: usize = 0
         while j < vec_len[u32](&kids) {
-            pat_child_add(m, vec_at[u32](&kids, j))
+            pat_child_add_named(m, vec_at[u32](&kids, j), pat_mu_child_name(m, pat_mu_soff(m, i) + j as u32))
             j = j + 1
         }
         vec_free[u32](&kids)
@@ -441,7 +541,7 @@ fn pat_irrefutable(m: *mut Pat, i: u32) -> bool {
             k = k + 1
         }
     }
-    if a == MU_TUPLE {
+    if a == MU_TUPLE || a == MU_STRUCT || a == MU_AT {
         var k: u32 = 0
         while k < pat_mu_slen(m, i) {
             if !pat_irrefutable(m, pat_mu_child(m, pat_mu_soff(m, i) + k)) {
@@ -451,7 +551,35 @@ fn pat_irrefutable(m: *mut Pat, i: u32) -> bool {
         }
         return true
     }
+    if a == MU_SEQ {
+        return seq_irrefutable(m, i)
+    }
     return a == MU_WILD || a == MU_BIND
+}
+
+// Every length (the one of an array, known to the type check through mu_lo)
+// and every item is matched.
+fn seq_irrefutable(m: *mut Pat, i: u32) -> bool {
+    let count: u32 = pat_mu_slen(m, i)
+    let open: bool = pat_mu_a(m, i) != NONE
+    let len: i64 = pat_mu_lo(m, i)
+    if pat_mu_ei(m, i) == NONE {
+        return false
+    }
+    if len < 0 && !(open && count == 0) {
+        return false
+    }
+    if len >= 0 && !open && count as i64 != len {
+        return false
+    }
+    var k: u32 = 0
+    while k < count {
+        if !pat_irrefutable(m, pat_mu_child(m, pat_mu_soff(m, i) + k)) {
+            return false
+        }
+        k = k + 1
+    }
+    return true
 }
 
 // Appends the alternatives of the arm pattern `i` (itself without `|`).
