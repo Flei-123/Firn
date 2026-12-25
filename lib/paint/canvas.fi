@@ -30,6 +30,7 @@
 // allocation in the middle of painting.
 import html.mem
 import font.raster
+import paint.srcover
 
 export {
     Canvas,
@@ -426,26 +427,6 @@ fn canvas_blend(c: *mut Canvas, x: usize, y: usize, col: u32, cov: f64) {
     }
 }
 
-// FULL COVERAGE OF A TRANSLUCENT COLOUR, IN INTEGERS -- and the same
-// octets as the float blend below. With f = 1 the float path computes
-// floor(N / 255 + 0.5) for N = S a + D (255 - a) (S the straight source
-// channel, D the premultiplied backdrop, a the source alpha): that is
-// floor((2N + 255) / 510), and 2N + 255 is odd, so the exact value is at
-// least 1/510 away from every integer -- further than the float error
-// (about 1e-13) and further than the error of an f that is 1e-6 short of
-// one (at most 255e-6 of a level). Measured on FirnChat's page
-// (24.09.2026): the float blend with its two conversions per channel
-// (ldf, to255) was the largest single item of a frame.
-#[no_gc]
-fn blend_full_int(p: u64, col: u32) {
-    let a: u32 = color_a(col)
-    let inv: u32 = 255 as u32 - a
-    st8(p, ((2 as u32 * (color_r(col) * a + ld8(p) * inv) + 255 as u32) / 510 as u32) as u8)
-    st8(p + 1, ((2 as u32 * (color_g(col) * a + ld8(p + 1) * inv) + 255 as u32) / 510 as u32) as u8)
-    st8(p + 2, ((2 as u32 * (color_b(col) * a + ld8(p + 2) * inv) + 255 as u32) / 510 as u32) as u8)
-    st8(p + 3, ((2 as u32 * (255 as u32 * a + ld8(p + 3) * inv) + 255 as u32) / 510 as u32) as u8)
-}
-
 // One pixel at address p, coverage f already multiplied with the clip.
 #[no_gc]
 fn blend_px(c: *mut Canvas, p: u64, col: u32, f0: f64) {
@@ -457,24 +438,15 @@ fn blend_px(c: *mut Canvas, p: u64, col: u32, f0: f64) {
         if f > 1.0 {
             f = 1.0
         }
-        // FULL COVERAGE OF AN OPAQUE COLOUR IS A STORE. The inside of every
-        // round rectangle, every glyph stem and every icon stroke lands here
-        // with f = 1, and the blend below would compute s * 1 + d * 0 through
-        // four loads, twelve multiplications and four roundings -- per pixel.
-        // The result is the SAME octets: with sa >= 1 - 1e-6 the blend is
-        // within 255e-6 of the source channel, and the rounding (+0.5, floor)
-        // cannot tip over. Measured on FirnChat's page: see tests/fui-look.mjs.
+        // FULL COVERAGE IS THE INTEGER BLEND (a store when the colour is
+        // opaque). The inside of every round rectangle, every glyph stem and
+        // every icon stroke lands here with f = 1, and the float blend below
+        // would spend four loads, twelve multiplications and four roundings
+        // per pixel on the SAME octets: with sa >= 1 - 1e-6 it is within
+        // 255e-6 of the source channel, and the rounding (+0.5, floor) cannot
+        // tip over. Measured on FirnChat's page: see tests/fui-look.mjs.
         if f >= 0.999999 && (*c).mode == BLEND_NORMAL {
-            if (col >> 24) == 255 as u32 {
-                // the octets r g b 255 as one word (little endian), no helper
-                // per octet (engines that do not inline pay a call each)
-                *(p as *mut u32) = ((col >> 16) & 255 as u32) | (((col >> 8) & 255 as u32) << 8) |
-                ((col & 255 as u32) << 16) | 4278190080 as u32
-                return
-            }
-            if color_a(col) != 0 as u32 {
-                blend_full_int(p, col)
-            }
+            srcover.over_alpha(p, col, color_a(col) as i64)
             return
         }
         let sa: f64 = (color_a(col) as f64) / 255.0 * f
@@ -962,9 +934,9 @@ fn blend_raw(c: *mut Canvas, x: usize, y: usize, col: u32, f: f64) {
             return
         }
         let p: u64 = (*c).px as u64 + ((y * (*c).w + x) * 4) as u64
-        // f = 1: the integer blend, the same octets (see blend_full_int)
+        // f = 1: the integer blend, the same octets
         if f >= 0.999999 && f <= 1.0 && (*c).mode == BLEND_NORMAL {
-            blend_full_int(p, col)
+            srcover.over_alpha(p, col, color_a(col) as i64)
             return
         }
         let dr: f64 = ldf(p)
@@ -1107,6 +1079,9 @@ fn fill_flat(c: *mut Canvas, f: *mut Flat, q: u64, x0: usize, e: usize, v: f64) 
         var from: u32 = (*f).m_dst
         var to: u32 = (*f).m_out
         let fast: bool = (*f).tr && v < 0.999999
+        // full coverage of a translucent colour: what blend_px would do, without
+        // its checks per pixel
+        let full: bool = (*f).tr && !fast
         while x < e {
             let p: u64 = q + (x * 4) as u64
             let d: u32 = *(p as *mut u32)
@@ -1115,6 +1090,8 @@ fn fill_flat(c: *mut Canvas, f: *mut Flat, q: u64, x0: usize, e: usize, v: f64) 
             } else {
                 if fast {
                     blend_tr(p, (*f).ka, (*f).sr, (*f).sg, (*f).sb, v, (*f).tb)
+                } else if full {
+                    srcover.over_alpha(p, (*f).col, color_a((*f).col) as i64)
                 } else {
                     blend_px(c, p, (*f).col, v)
                 }
