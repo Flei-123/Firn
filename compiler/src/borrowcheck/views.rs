@@ -182,7 +182,7 @@ impl Flow<'_> {
         if POINTER_FIELDS.contains(&field) && self.ty.is_str(base) {
             return self.origins(base, st);
         }
-        if !self.ty.expr_holds_address(e) {
+        if !self.ty.expr_holds_address(e) || self.ty.is_length_read(e) {
             return Vec::new();
         }
         let holds_view = self.ty.expr_holds_view(e);
