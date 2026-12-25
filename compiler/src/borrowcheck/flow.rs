@@ -9,7 +9,8 @@ use super::types::Types;
 use super::views::captured_names;
 use super::Finding;
 use crate::ast::walk::children;
-use crate::ast::{BinOp, Block, Expr, ExprId, ExprKind, FnDecl, Program, Stmt};
+use crate::ast::{BinOp, Block, Expr, ExprId, ExprKind, FnDecl, LambdaDecl, Program, Stmt};
+use crate::diag::Span;
 use crate::fx::{HashMap, HashSet};
 use crate::sema::Checker;
 use crate::sema_match::{match_index_of, with_match};
@@ -40,6 +41,16 @@ fn value_path(e: &Expr, ty: &Types) -> Option<String> {
 impl Flow<'_> {
     pub(super) fn report(&mut self, f: Finding) {
         self.out.push(f);
+    }
+
+    /// A thread that may outlive the function must not take a view along.
+    fn sent_to_thread(&mut self, d: &LambdaDecl, at: Span, st: &State) {
+        for name in crate::thread_closure::detached_captures(d.id) {
+            if let Some(en) = st.within(&name).next() {
+                let owner = self.owner_name(&en.origin.owner);
+                self.out.push(report::sent_view(en, &owner, at));
+            }
+        }
     }
 
     /// `e` reads the value at `path`; `holds_view` says whether it may lead into foreign memory.
@@ -90,7 +101,7 @@ impl Flow<'_> {
                 for name in captured_names(d) {
                     self.use_of(e, &name, true, st);
                 }
-                return;
+                return self.sent_to_thread(d, e.span, st);
             }
             ExprKind::Ident(_) | ExprKind::Field(..) if self.place_use(e, st) => return,
             ExprKind::Binary(BinOp::Eq | BinOp::Ne, a, b) => return self.compare(a, b, st),

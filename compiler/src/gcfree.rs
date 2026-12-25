@@ -29,10 +29,13 @@ pub(crate) fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
-pub(crate) fn runtime_source(with_error_set: bool, with_threads: bool) -> String {
+pub(crate) fn runtime_source(with_error_set: bool, with_threads: bool, with_thread_work: bool) -> String {
     let mut s = String::new();
     if with_error_set {
         s.push_str("error AllocError { OutOfMemory }\n");
+    }
+    if with_threads && with_thread_work {
+        s.push_str(&crate::gc::thread_work_default());
     }
     s.push_str(RUNTIME);
     if with_threads {

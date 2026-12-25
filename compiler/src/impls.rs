@@ -1116,6 +1116,7 @@ pub(crate) fn hook_call(
             ),
         );
     }
+    crate::thread_closure::note_call(ck, &full, &args[1..]);
     for (i, a) in args[1..].iter().enumerate() {
         match sig.params.get(i + 1) {
             Some(p) => ck.check_argument(&display, i + 1, a, p),

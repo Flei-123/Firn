@@ -66,6 +66,9 @@ import chartype
 import printany
 import textloop
 import capture
+import racecheck
+import lockguard
+import threadclos
 import closescape
 import staticinit
 import errshape
@@ -84,12 +87,12 @@ export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, se
     // ROUND FIRN-ENV (compiler/src/env.rs) -- `const` with a text.
     sema_const_text_len, sema_const_text_ptr,
     sema_mu_set, sema_mu, sema_fe_set, sema_gc_set, sema_if_set, sema_generic_fns_set, sema_instances_set, sema_drop_unused,
-    sema_kernel_set, sema_mv_vec_set, sema_send_set, sema_borrow_set, sema_unsafe_mode_set, sema_unsafe_scope_add, sema_unsafe_user_file, sema_unsafe_warned, sema_has_moves, sema_move_only,
+    sema_kernel_set, sema_mv_vec_set, sema_send_set, sema_race_set, sema_user_file, sema_race_report, sema_is_method_call, sema_names, sema_borrow_set, sema_unsafe_mode_set, sema_unsafe_scope_add, sema_unsafe_user_file, sema_unsafe_warned, sema_has_moves, sema_move_only,
     sema_tree, sema_names, sema_scratch, sema_error_ty, expr, probe_t, say, remember, cond, is_error,
     sema_caps, sema_find_drops, sema_restore_source,
     sema_is_closure_name,
     // ROUND 89 (statics.rs, SPEC 14.1.statics) -- the global variables.
-    sema_static_index, sema_static_count, sema_static_name, sema_static_mut,
+    sema_static_index, sema_static_count, sema_static_name, sema_static_mut, sema_static_writable_section,
     sema_static_align, sema_static_bytes, sema_static_size, sema_static_off, sema_relocs,
     // Round GAPS (statics.rs::intern_text) -- the octets of a `str` literal.
     sema_text_static,
@@ -190,7 +193,7 @@ struct Sema {
     // 1 = this identifier MOVES a variable; per `if` condition bit 0 = the
     // `then` branch leaves, bit 1 = the `else` branch leaves.
     mv_drop: Vec[u8], mv_moved: Vec[u8], mv_leave: Vec[u8],
-    mv_ndrop: u32, mv_nmoved: u32, mv_vec: bool, send_check: bool, borrow_level: u32,
+    mv_ndrop: u32, mv_nmoved: u32, mv_vec: bool, send_check: bool, borrow_level: u32, race_mode: u32,
     uns: unsafety.Unsafety,
     pend: report.Pend,
     dmsg: rt.Buf,
@@ -226,7 +229,7 @@ fn sema_new(b: u64, it: u64) -> Sema {
             scratch2: rt.buf_new(),
             widen: vec_new[u32](),
             mv_drop: vec_new[u8](), mv_moved: vec_new[u8](), mv_leave: vec_new[u8](),
-            mv_ndrop: 0, mv_nmoved: 0, mv_vec: false, send_check: false, borrow_level: borrow.LEVEL_OFF,
+            mv_ndrop: 0, mv_nmoved: 0, mv_vec: false, send_check: false, borrow_level: borrow.LEVEL_OFF, race_mode: racecheck.RACE_OFF,
             uns: unsafety.uns_new(),
             pend: report.pend_new(), dmsg: rt.buf_new(), dhelp: rt.buf_new(), cur_pos: 0,
             ce_e: 0, ce_code: 0, ce_a: 0, ce_b: 0, ce_msg: rt.buf_new(), ce_pos: 0, ce_width: 1, gr_si: 0, gr_ptr: false,
@@ -392,13 +395,45 @@ fn capture_lent(s: *mut Sema, e: u32, name: u32, receiver: bool) {
     }
 }
 
+// HOOK threads (thread_closure.rs::note_call): the last argument of a thread sink is noted
+// before it is typed, so its body is checked as a thread closure.
+fn note_thread_call(s: *mut Sema, fname: u32, e: u32) {
+    let b: *mut ast.Tree = tree(s)
+    let mode: u8 = threadclos.thread_sink_mode(names(s), fname)
+    if mode == capture.T_NONE || ast.e_c(b, e) == 0 || fn_search(s, threadclos.thread_record_alloc_name(names(s))) == NONE {
+        return
+    }
+    let arg: u32 = ast.child_at(b, ast.e_b(b, e) + ast.e_c(b, e) - 1)
+    let k: u32 = ast.e_kind(b, arg)
+    if mode == capture.T_SCOPE_BODY {
+        if k == ast.E_LAMBDA { unsafe { capture.caps_thread_note(&(*s).caps, ast.e_a(b, arg), mode) } }
+        return
+    }
+    if k == ast.E_LAMBDA {
+        if (ast.e_number(b, arg) & 1) == 1 {
+            var mg: [u8; 47] = "a 'gc' closure cannot be sent to another thread"
+            say(s, ast.expr_pos(b, arg), 1, (&mg[0]) as u64, 47, 0, 0, 0, 0)
+        }
+        unsafe { capture.caps_thread_note(&(*s).caps, ast.e_a(b, arg), mode) }
+        return
+    }
+    if k == ast.E_ID && var_search(s, ast.e_a(b, arg)) == NONE && fn_search(s, ast.e_a(b, arg)) != NONE {
+        return
+    }
+    var ms: [u8; 73] = "a thread takes the closure written at the call, or the name of a function"
+    say(s, ast.expr_pos(b, arg), elen(s, arg), (&ms[0]) as u64, 73, 0, 0, 0, 0)
+}
+
 // The closure literal (`fnval.rs::check_lambda`).
 fn lambda_check(s: *mut Sema, e: u32) -> u32 {
     unsafe {
         let b: *mut ast.Tree = tree(s)
         let cname: u32 = ast.e_a(b, e)
         let heap: bool = (ast.e_number(b, e) & 1) == 1
-        let stays: bool = !heap && closure_stays(s, cname)
+        var thread: u8 = capture.caps_thread_mode(&(*s).caps, cname)
+        if thread == capture.T_SCOPE_BODY { thread = capture.T_NONE }
+        var stays: bool = !heap && closure_stays(s, cname)
+        if thread != capture.T_NONE { stays = thread == capture.T_SCOPED }
         let fty: u32 = lambda_body(s, e, stays)
         let ci: u32 = capture.caps_close(&(*s).caps, cname)
         if capture.caps_count(&(*s).caps, ci) == 0 {
@@ -408,7 +443,8 @@ fn lambda_check(s: *mut Sema, e: u32) -> u32 {
             say(s, ast.expr_pos(b, e), 1, (&mm2002[0]) as u64, 52, 0, 0, 0, 0)
             return (*s).t_error
         }
-        if !capture_modes(s, e, ci, stays) || !capture_record(s, e, ci, stays) { return (*s).t_error }
+        let on_thread: bool = thread != capture.T_NONE
+        if !capture_modes(s, e, ci, stays, on_thread) || !capture_record(s, e, ci, stays, on_thread) { return (*s).t_error }
         if !heap { return fty }
         return alloc_union(s, fty)
     }
@@ -432,6 +468,7 @@ fn lambda_body(s: *mut Sema, e: u32, stays: bool) -> u32 {
         let fty: u32 = types.fn_ty_new(table(s), &par, ret)
         let fi: u32 = fn_search(s, ast.e_a(b, e))
         capture.caps_open(&(*s).caps, vec_len[u32](&(*s).v_name) as u32, stays)
+        if capture.caps_thread_mode(&(*s).caps, ast.e_a(b, e)) == capture.T_SCOPE_BODY { capture.caps_mark_scope(&(*s).caps) }
         range_on(s)
         for k in 0 as u32..ast.e_c(b, e) { param_declare(s, ast.e_b(b, e) + k, vec_at[u32](&par, k as usize)) }
         vec_free[u32](&par)
@@ -448,7 +485,7 @@ fn lambda_body(s: *mut Sema, e: u32, stays: bool) -> u32 {
 }
 
 // Decides how each value gets into the record. false = an error was reported.
-fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
+fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool, on_thread: bool) -> bool {
     unsafe {
         let caps: *mut capture.Caps = &(*s).caps
         for k in 0 as u32..capture.caps_count(caps, ci) {
@@ -456,15 +493,28 @@ fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
             let owned: bool = is_aggregate_ty(s, t) && sema_move_only(s, t)
             let changed: bool = capture.caps_mode(caps, ci, k) == capture.M_CHANGE
             var mode: u8 = capture.M_COPY
-            if stays && changed {
+            // a thread of a scope may borrow only what still lives when the scope joins it
+            let scoped: bool = on_thread && stays
+            let borrows: bool = stays && (!scoped || var_index(s, capture.caps_name(caps, ci, k)) < capture.caps_scope_base(caps))
+            if scoped && !borrows && changed {
+                var mg: [u8; 89] = "'%n' ends before the threads of the scope are joined and cannot be changed by one of them"
+                say(s, ast.expr_pos(tree(s), e), 1, (&mg[0]) as u64, 89, capture.caps_name(caps, ci, k) as u64, 0, 0, 0)
+                return false
+            }
+            if borrows && changed {
                 mode = capture.M_CHANGE
-            } else if stays && owned {
+            } else if borrows && owned {
                 mode = capture.M_BORROW
             } else if owned {
                 mode = capture.M_MOVE
             }
             capture.caps_mode_set(caps, ci, k, mode)
-            if mode == capture.M_MOVE && sema_needs_drop(s, t) {
+            if on_thread && mode == capture.M_CHANGE {
+                var ms: [u8; 72] = "'%n' is shared between threads and cannot be changed by a thread closure"
+                say(s, ast.expr_pos(tree(s), e), 1, (&ms[0]) as u64, 72, capture.caps_name(caps, ci, k) as u64, 0, 0, 0)
+                return false
+            }
+            if mode == capture.M_MOVE && !on_thread && sema_needs_drop(s, t) {
                 // its record is a GC object, and nothing would call the `drop` of the value
                 var md: [u8; 64] = "a closure that can leave its function cannot own '%n' of type %t"
                 say(s, ast.expr_pos(tree(s), e), 1, (&md[0]) as u64, 64, capture.caps_name(caps, ci, k) as u64, t as u64, 0, 0)
@@ -476,11 +526,15 @@ fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
 }
 
 // Lays the record out, for a closure that may leave as a class of the collector.
-fn capture_record(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
+fn capture_record(s: *mut Sema, e: u32, ci: u32, stays: bool, on_thread: bool) -> bool {
     unsafe {
         let caps: *mut capture.Caps = &(*s).caps
         var fields: Vec[u32] = vec_new[u32]()
         defer vec_free[u32](&fields)
+        if on_thread {
+            capture.caps_layout(caps, table(s), ci, capture.S_THREAD, &fields)
+            return true
+        }
         if stays {
             capture.caps_layout(caps, table(s), ci, capture.S_FRAME, &fields)
             return true
@@ -686,6 +740,23 @@ fn sema_has_drops(s: *mut Sema) -> bool { unsafe { return (*s).mv_ndrop > 0 } }
 fn sema_mv_vec_set(s: *mut Sema, v: bool) { unsafe { (*s).mv_vec = v } }
 
 fn sema_send_set(s: *mut Sema, v: bool) { unsafe { (*s).send_check = v } }
+fn sema_race_set(s: *mut Sema, mode: u32) { unsafe { (*s).race_mode = mode } }
+fn sema_user_file(s: *mut Sema, file: u32) -> bool { unsafe { return unsafety.is_user_file(&(*s).uns, file) } }
+
+// The finding of racecheck.fi at `pos`; a warning also keeps the build out of the cache.
+fn sema_race_report(s: *mut Sema, pos: u64, name: u32, is_error: bool) {
+    var text: [u8; 57] = "'%n' is shared between threads and written without a lock"
+    if is_error {
+        say(s, pos, 1, (&text[0]) as u64, 57, name as u64, 0, 0, 0)
+        count_error(s)
+        return
+    }
+    unsafe {
+        rt.buf_clear(&(*s).dmsg)
+        msgfmt.fmt_msg(&(*s).dmsg, (&text[0]) as u64, 57, table(s), names(s), name as u64, 0, 0, 0)
+        unsafety.uns_warn(&(*s).uns, tree(s), pos, &(*s).dmsg)
+    }
+}
 fn sema_borrow_set(s: *mut Sema, level: u32) { unsafe { (*s).borrow_level = level } }
 
 fn sema_unsafe_mode_set(s: *mut Sema, mode: u32) { unsafe { unsafety.uns_mode_set(&(*s).uns, mode) } }
@@ -785,6 +856,27 @@ fn sema_needs_drop(s: *mut Sema, t: u32) -> bool {
     }
 }
 
+// HOOK threads (moveonly.rs): a field `owned_word` marks a lock, atomic or handle of
+// `std.sync` / `std.thread`: it has one owner and may not be copied.
+fn marks_owned_word(s: *mut Sema, si: usize) -> bool {
+    var field: [u8; 10] = "owned_word"
+    let name: i64 = intern.intern_find(names(s), (&field[0]) as u64, 10)
+    return name >= 0 && types.st_field_ty(table(s), si, name as u32) != NONE
+}
+
+fn has_owned_word(s: *mut Sema, t: u32, depth: u32) -> bool {
+    if depth > 32 { return false }
+    let k: u32 = types.ty_kind(table(s), t)
+    if k == types.K_ARR { return has_owned_word(s, types.ty_a(table(s), t), depth + 1) }
+    if k != types.K_STRUCT { return false }
+    let si: usize = types.ty_a(table(s), t) as usize
+    if marks_owned_word(s, si) { return true }
+    for f in 0 as u32..types.st_flen(table(s), si) {
+        if has_owned_word(s, types.sf_ty(table(s), types.st_foff(table(s), si) + f), depth + 1) { return true }
+    }
+    return false
+}
+
 fn move_only_d(s: *mut Sema, t: u32, depth: u32) -> bool {
     unsafe {
         if depth > 32 {
@@ -801,6 +893,7 @@ fn move_only_d(s: *mut Sema, t: u32, depth: u32) -> bool {
             if intern.intern_equal(names(s), types.st_name(table(s), si), (&buf_name[0]) as u64, 7) {
                 return true
             }
+            if marks_owned_word(s, si) { return true }
             var f: u32 = 0
             while f < types.st_flen(table(s), si) {
                 if move_only_d(s, types.sf_ty(table(s), types.st_foff(table(s), si) + f), depth + 1) {
@@ -1174,6 +1267,9 @@ fn say_fixed(s: *mut Sema) {
         if (*s).lv_kind == 1 {
             var mm1035: [u8; 47] = "'%n' is bound with 'let' and cannot be modified"
             say(s, (*s).cur_pos, 1, (&mm1035[0]) as u64, 47, ((*s).lv_name) as u64, 0, 0, 0)
+        } else if (*s).lv_kind == 4 {
+            var mg: [u8; 34] = "a read lock gives read access only"
+            say(s, (*s).cur_pos, 1, (&mg[0]) as u64, 34, 0, 0, 0, 0)
         } else if (*s).lv_kind == 2 {
             var mm1036: [u8; 41] = "'%n' is a constant and cannot be modified"
             say(s, (*s).cur_pos, 1, (&mm1036[0]) as u64, 41, ((*s).lv_name) as u64, 0, 0, 0)
@@ -1607,6 +1703,12 @@ fn sema_static_index(s: *mut Sema, name: u32) -> u32 {
 fn sema_static_count(s: *mut Sema) -> usize { unsafe { return vec_len[u32](&(*s).g_name) } }
 fn sema_static_name(s: *mut Sema, i: usize) -> u32 { unsafe { return vec_at[u32](&(*s).g_name, i) } }
 fn sema_static_mut(s: *mut Sema, i: usize) -> bool { unsafe { return vec_at[u32](&(*s).g_mut, i) == 1 } }
+// Locks and atomics change through `*self` even in a `static` without `mut`.
+fn sema_static_writable_section(s: *mut Sema, i: usize) -> bool {
+    var t: u32 = 0
+    unsafe { t = vec_at[u32](&(*s).g_ty, i) }
+    return sema_static_mut(s, i) || has_owned_word(s, t, 0)
+}
 fn sema_static_align(s: *mut Sema, i: usize) -> u64 { unsafe { return vec_at[u32](&(*s).g_align, i) as u64 } }
 fn sema_static_size(s: *mut Sema, i: usize) -> usize { unsafe { return vec_at[u32](&(*s).g_len, i) as usize } }
 // The first octet of the initial value of the i-th global variable.
@@ -2000,17 +2102,17 @@ fn probe_t(s: *mut Sema, e: u32, d: u32) -> u32 {
             if has_gc(s) {
                 let si: u32 = gc.gc_field_base(gcp(s), table(s), bt)
                 if si != NONE {
-                    return types.st_field_ty(table(s), si as usize, ast.e_b(b, e))
+                    return field_source_ty(s, si as usize, ast.e_b(b, e))
                 }
             }
             let pst: u32 = struct_behind_ptr(s, bt)
             if pst != NONE {
-                return types.st_field_ty(table(s), types.ty_a(table(s), pst) as usize, ast.e_b(b, e))
+                return field_source_ty(s, types.ty_a(table(s), pst) as usize, ast.e_b(b, e))
             }
             if types.ty_kind(table(s), bt) != types.K_STRUCT {
                 return NONE
             }
-            return types.st_field_ty(table(s), types.ty_a(table(s), bt) as usize, ast.e_b(b, e))
+            return field_source_ty(s, types.ty_a(table(s), bt) as usize, ast.e_b(b, e))
         }
         if a == ast.E_IDX {
             let bt: u32 = probe_t(s, ast.e_a(b, e), d + 1)
@@ -3106,6 +3208,17 @@ fn check_private_path(s: *mut Sema, path: u32, pos: u64) {
     }
 }
 
+// The type of a field as written: the stored one, or for `g.value` of a lock guard the
+// protected place (lockguard.fi).
+fn field_source_ty(s: *mut Sema, si: usize, name: u32) -> u32 {
+    let stored: u32 = types.st_field_ty(table(s), si, name)
+    if stored == NONE { return NONE }
+    let guard: u32 = types.new_ty(table(s), types.K_STRUCT, si as u32, 0)
+    let held: u32 = lockguard.guard_value_ptr(table(s), names(s), guard, name)
+    if held == NONE { return stored }
+    return types.ty_a(table(s), held)
+}
+
 fn field_ty(s: *mut Sema, bt: u32, name: u32, e: u32) -> u32 {
     unsafe {
         // HOOK gc: field access reaching through `Gc[T]` (gc.rs::hook_field_base).
@@ -3122,7 +3235,7 @@ fn field_ty(s: *mut Sema, bt: u32, name: u32, e: u32) -> u32 {
             return field_ty(s, types.ty_a(table(s), bt), name, e)
         }
         if types.ty_kind(table(s), bt) == types.K_STRUCT {
-            let ft: u32 = types.st_field_ty(table(s), types.ty_a(table(s), bt) as usize, name)
+            let ft: u32 = field_source_ty(s, types.ty_a(table(s), bt) as usize, name)
             if ft == NONE {
                 var mm1005: [u8; 29] = "struct '%n' has no field '%n'"
                 unknown_field_help(s, types.ty_a(table(s), bt) as usize, name)
@@ -3672,6 +3785,15 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
             let t: u32 = field_ty(s, bt, ast.e_b(b, e), e)
             remember(s, e, t)
             (*s).lv_fixed = fx
+            // the lock decides what `g.value` allows, not how `g` is bound
+            let held: u32 = lockguard.guard_value_ptr(table(s), names(s), bt, ast.e_b(b, e))
+            if held != NONE {
+                (*s).lv_fixed = 0
+                if types.ty_n(table(s), held) == 0 {
+                    (*s).lv_fixed = 1
+                    (*s).lv_kind = 4
+                }
+            }
             return t
         }
         if a == ast.E_IDX {
@@ -4312,6 +4434,8 @@ fn gc_weak_check(s: *mut Sema, e: u32, is_weak: bool) -> u32 {
 // `"method m"`; which function is meant is decided SOLELY by the static
 // type of the receiver. No dynamic dispatch, no vtable.
 
+fn sema_is_method_call(it: *mut intern.Interner, name: u32) -> bool { return is_method_call(it, name) }
+
 fn is_method_call(it: *mut intern.Interner, name: u32) -> bool {
     var w: [u8; 7] = "method "
     unsafe { return intern.intern_prefix(it, name, (&w[0]) as u64, 7) }
@@ -4947,6 +5071,7 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
         }
         unsafe_call_check(s, f, e)
         check_private_method(s, sn, m, field_name_pos(s, e))
+        note_thread_call(s, ast.fn_name(b, f as usize), e)
         let plen: u32 = ast.fn_plen(b, f as usize)
         // r717: defaults / named arguments that wait for the receiver type
         if needs_late(b, e, plen) {
@@ -6115,6 +6240,7 @@ fn call(s: *mut Sema, e: u32) -> u32 {
             return (*s).t_error
         }
         unsafe_call_check(s, f, e)
+        note_thread_call(s, name, e)
         let plen: u32 = ast.fn_plen(b, f as usize)
         // `fmt_shape(f, value)`: lowering adds the description, so only the
         // builder is checked against the signature.
@@ -8580,6 +8706,7 @@ fn sema_run(s: *mut Sema) {
                 bk = bk + 1
             }
         }
+        if (*s).race_mode != racecheck.RACE_OFF && (*s).err == 0 { racecheck.race_check(s as u64, (*s).race_mode) }
         // r717: the defaults are consumed here, the last stage that binds calls to
         // them (mono.fi keeps them): later printers must not show them.
         var dq: usize = 0

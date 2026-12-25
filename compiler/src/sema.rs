@@ -262,6 +262,7 @@ impl<'a> Checker<'a> {
         // round OWN-1, SPEC 3.3). Silent unless the program declares a `drop`.
         crate::moves::hook_check(self, prog);
         crate::sendcheck::hook_check(self, prog);
+        crate::race::hook_check(self, prog);
         crate::borrowcheck::hook_check(self, prog);
         // HOOK refcalls: what a reference parameter may be handed to (refparam.rs, r198/r199).
         crate::refparam::hook_calls(self, prog);
@@ -1001,9 +1002,11 @@ does not look for it in a data section. Drop the 'mut', or keep the value in a l
             let mut image = Image::default();
             match self.static_bytes(&d.value, &ty, &mut image) {
                 Ok(()) => {
+                    // a `static` lock or atomic is written through `*self` methods
+                    let writable = d.mutable || crate::moveonly::has_owned_word(&self.tcx, &ty, 0);
                     crate::statics::register(
                         &d.name,
-                        d.mutable,
+                        writable,
                         image.bytes,
                         self.tcx.align_of(&ty).max(1),
                     );
@@ -1872,9 +1875,12 @@ constants declared before it, and '+ - * /'"
                     self.record(e.id, ty.clone());
                     return Some((ty, through_reference(&bt, Mutability::Mutable)));
                 }
-                let (bt, m) = self.lvalue(base)?;
+                let (bt, mut m) = self.lvalue(base)?;
                 let ty = self.field_type(&bt, name, *nspan, base);
                 self.record(e.id, ty.clone());
+                if let Some(writable) = self.guard_place_mutability(&bt, name) {
+                    m = writable;
+                }
                 Some((ty, m))
             }
             ExprKind::Index(base, idx) => {
@@ -2036,6 +2042,17 @@ constants declared before it, and '+ - * /'"
         self.tuple_type(&tys)
     }
 
+    /// `g.value` of a lock guard: the lock decides, not how `g` is bound.
+    fn guard_place_mutability(&self, base: &Type, name: &str) -> Option<Mutability> {
+        let Type::Struct(i) = base else { return None };
+        let s = self.tcx.structs.get(*i)?;
+        let (_, writable) = crate::guard::place_type(s, name)?;
+        Some(match writable {
+            true => Mutability::Mutable,
+            false => Mutability::Fixed("a read lock gives read access only".to_string()),
+        })
+    }
+
     fn field_type(&mut self, base: &Type, name: &str, nspan: Span, object: &Expr) -> Type {
         let bspan = object.span;
         // HOOK gc: field access through a `Gc[T]` (gc.rs, SPEC 3.5.1). A Gc
@@ -2044,10 +2061,10 @@ constants declared before it, and '+ - * /'"
             return self.field_type(&Type::Struct(i), name, nspan, object);
         }
         match base {
-            Type::Struct(i) => match self.tcx.structs.get(*i).and_then(|s| s.field(name)) {
-                Some(f) => {
-                    let ty = f.ty.clone();
-                    crate::privacy::check_field(self.dg, &self.tcx.structs[*i].name, name, nspan);
+            Type::Struct(i) => match self.tcx.structs.get(*i).and_then(|s| Some((s, s.field(name)?))) {
+                Some((s, f)) => {
+                    let ty = crate::guard::field_source_type(s, name, &f.ty);
+                    crate::privacy::check_field(self.dg, &s.name, name, nspan);
                     ty
                 }
                 None => {
@@ -3318,6 +3335,7 @@ constants declared before it, and '+ - * /'"
                 ),
             );
         }
+        crate::thread_closure::note_call(self, name, args);
         for (i, a) in args.iter().enumerate() {
             match sig.params.get(i) {
                 Some(p) => self.check_argument(name, i + 1, a, p),
@@ -3530,8 +3548,7 @@ constants declared before it, and '+ - * /'"
                     ref t => crate::gc::hook_field_base(t).or_else(|| crate::autoderef::struct_of_ptr(t)),
                 };
                 idx.and_then(|i| self.tcx.structs.get(i))
-                    .and_then(|s| s.field(name))
-                    .map(|f| f.ty.clone())
+                    .and_then(|s| s.field(name).map(|f| crate::guard::field_source_type(s, name, &f.ty)))
             }
             ExprKind::Index(base, _) => match self.probe_d(base, d + 1) {
                 Some(Type::Array(el, _)) => Some((*el).clone()),

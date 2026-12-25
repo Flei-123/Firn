@@ -443,9 +443,11 @@ fn nogc_runtime(files: &[SourceFile]) -> Option<SourceFile> {
     let mut needs = false;
     let mut threads = false;
     let mut has_allocerror = false;
+    let mut has_thread_work = false;
     for f in files {
         let mut dg = Diags::new("<gc-search>", &f.src);
         let toks = lexer::lex_file_cached(&f.src, f.id, &mut dg);
+        has_thread_work |= crate::gc::source_has_thread_work(&toks);
         needs |= crate::strtype::source_uses_str(&toks);
         threads |= crate::gcfree::source_uses_threads(&toks);
         has_allocerror |= crate::gc::source_has_allocerror(&toks);
@@ -456,7 +458,7 @@ fn nogc_runtime(files: &[SourceFile]) -> Option<SourceFile> {
     Some(SourceFile {
         id: files.len() as u32,
         path: PathBuf::from(crate::gcfree::RUNTIME_PATH),
-        src: crate::gcfree::runtime_source(!has_allocerror, threads),
+        src: crate::gcfree::runtime_source(!has_allocerror, threads, !has_thread_work),
         imports: Vec::new(),
     })
 }

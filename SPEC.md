@@ -736,12 +736,20 @@ Unicode tables from the UCD, CLDR data.
   implementations: `Io.Threaded`, `Io.SingleThread` (deterministic, satisfies
   `N7`), later `Io.Evented` with stackful coroutines. The price: one stack per
   coroutine, and `Io` has to be passed through.
-* **Status of this section.** `atomic[T]`, `fence`, `#[sendable]`,
-  `#[shareable]` and `Io` are planned and NOT part of the compiler. What exists
-  and is covered by `tests/stable/t3_threads_atomic_lock.fi`: `thread_start`,
-  `thread_wait`, `thread_lock`, `thread_unlock` and `__atomic_add` over raw
-  addresses, the dispatcher `__thread_work(kind, arg)`, thread-local GC heaps,
-  and `lib/chan`. `--send-check=on` (default) rejects handing a `Gc[T]` to a thread.
+* **Threads (wave 25, `docs/THREADS.md`).** `std.thread` (`spawn`, `join`,
+  `scope` with closures) and `std.sync` (`Mutex`, `RwLock`, `Atomic`, `Once`,
+  `Arc`, `Channel`) are the surface. A closure written at a thread call gets its
+  record outside the collected heap, owns what it moved and drops it when the
+  thread ends; a detached thread takes no views and a thread closure changes a
+  captured variable only through a lock or an atomic. `--race=warn|error|off`
+  (default `warn`) reports a `static mut` that two threads reach without a lock.
+  `thread_start`, `thread_wait`, `thread_lock`, `thread_unlock`, `__atomic_*` and
+  `__thread_work(kind, arg)` stay as the primitives below
+  (`tests/stable/t3_threads_atomic_lock.fi`).
+* **Status of the rest of this section.** `fence`, a memory order argument,
+  `#[sendable]`, `#[shareable]` and `Io` are planned and NOT part of the
+  compiler; all atomic operations are sequentially consistent.
+  `--send-check=on` (default) rejects handing a `Gc[T]` to a thread.
 * **Structured concurrency** as a library pattern on top of `#[must_consume]`.
 * **A deterministic single-thread mode** for reproducible reftests (`N7`).
 

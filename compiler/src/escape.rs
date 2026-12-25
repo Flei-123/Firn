@@ -172,6 +172,8 @@ enum Route {
     Call(String, usize),
     Opaque(String, usize),
     Thread,
+    /// captured by the closure of `std.thread.spawn`
+    ThreadCapture,
 }
 
 impl Route {
@@ -187,6 +189,7 @@ impl Route {
                 format!("into '{f}', whose body is not known here (argument {n})")
             }
             Route::Thread => "into a new thread".to_string(),
+            Route::ThreadCapture => "to another thread".to_string(),
         }
     }
     fn help(&self, who: &str) -> String {
@@ -210,6 +213,10 @@ impl Route {
             ),
             Route::Thread => format!(
                 "the thread outlives this frame: hand it storage from the GC heap; {tail}"
+            ),
+            Route::ThreadCapture => format!(
+                "the thread may outlive this frame: capture a value of its own, or borrow inside \
+                 'thread.scope'; {tail}"
             ),
         }
     }
@@ -911,7 +918,13 @@ impl<'a> Pass<'a> {
             }
             // Round 58: a closure body is its own function and is checked
             // nowhere — see gap E4 in docs/ROUND79.md.
-            ExprKind::Lambda(_) => {}
+            ExprKind::Lambda(d) => {
+                // The thread may outlive this frame: what it captures must not look into it.
+                for name in crate::thread_closure::detached_captures(d.id) {
+                    let t = self.taint_under(&name);
+                    self.flow(&t, SINK_THREAD, &Route::ThreadCapture, e.span);
+                }
+            }
             ExprKind::Unary(_, a) => self.expr(a),
             ExprKind::Binary(_, a, b) => {
                 self.expr(a);

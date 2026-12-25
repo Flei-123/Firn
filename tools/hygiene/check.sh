@@ -10,6 +10,8 @@
 #      run bash tools/gen_libs_index.sh (quick, ~1 s, no heavy needed).
 #   4. Generated sources must equal their generators' output
 #      (tools/strlib/expand.py --check, lib/rc/gen_tests.sh --check).
+#   5. No hand-written spin lock in lib/: thread_lock and std.sync sleep on a
+#      futex and tell the collector, a `while __atomic_swap` loop does neither.
 # Exit 0 = clean, 1 = a guard struck. Usage: bash tools/hygiene/check.sh
 set -uo pipefail
 cd "$(dirname "$0")/../.."
@@ -51,6 +53,13 @@ GEN_OUT=$(bash lib/rc/gen_tests.sh --check 2>&1) || { echo "HYGIENE: $GEN_OUT"; 
 
 HEAP_OUT=$(python3 tools/lint/heap_gc_fields.py 2>&1) || { echo "HYGIENE: $HEAP_OUT"; echo "HYGIENE: root the struct with gc_track[T] (or fix it), see tools/lint/heap_gc_fields.py"; rc=1; }
 HEAP_TEST_OUT=$(bash tools/lint/heap_gc_fields_test.sh 2>&1) || { echo "HYGIENE: $HEAP_TEST_OUT"; rc=1; }
+
+SPIN=$(grep -rnE 'while +__atomic_swap\(' lib --include='*.fi' | grep -v '^lib/gc/')
+if [ -n "$SPIN" ]; then
+    echo "HYGIENE: hand-written spin lock, use thread_lock or std.sync:"
+    echo "$SPIN"
+    rc=1
+fi
 
 [ $rc = 0 ] && echo "HYGIENE: ok"
 exit $rc

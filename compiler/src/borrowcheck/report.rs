@@ -41,6 +41,17 @@ fn what_happened(cause: Cause) -> (&'static str, &'static str) {
     }
 }
 
+/// A closure of `std.thread.spawn` captured a view.
+pub(super) fn sent_view(en: &Entry, owner: &str, span: Span) -> Finding {
+    let p = display(&en.name);
+    Finding {
+        span,
+        msg: format!("'{p}' looks into '{owner}' and cannot be sent to another thread"),
+        note: format!("the thread may outlive '{owner}' (the view was taken at {})", at(en.origin.take)),
+        help: "give the thread a value of its own, or borrow inside 'thread.scope'".to_string(),
+    }
+}
+
 /// A pointer or view is used although its target may be gone (B1, B5).
 pub(super) fn stale_use(en: &Entry, owner: &str, span: Span, ended: Span, cause: Cause, noun: &str) -> Finding {
     let p = display(&en.name);

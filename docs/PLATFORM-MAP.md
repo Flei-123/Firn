@@ -84,7 +84,8 @@ Format: `area | entry file | purpose | call`. Import path = file path without `l
 
 ## Concurrency
 - `jobs/jobs.fi` | CPU thread pool | `jobs.parallel_for(j, begin, end, chunk, body, ctx)`; `jobs/pmap.fi` parallel map over files
-- `std/pool.fi` | IO worker pool; `chan/` channels; `async/` event loop
+- `std/thread.fi` (spawn, join, scope with closures), `std/sync.fi` (Mutex, RwLock, Atomic, Arc, Once, Channel): the way to use threads (docs/THREADS.md)
+- `std/pool.fi` | IO worker pool; `chan/` raw word channels under `Channel[T]`; `async/` event loop
 
 ## Toolchain and quality
 - Playground `tools/playground/` (docs/PLAYGROUND.md): browser editor + Run, sandboxed compile/run server on 127.0.0.1:8123 | `bash tools/playground/run.sh`, test `bash tools/playground/test.sh`
