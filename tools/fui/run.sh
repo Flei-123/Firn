@@ -2136,6 +2136,12 @@ build lcd
 build weight
 "$W/weight" lib/fui/fonts/Inter-Regular.ttf lib/fui/fonts/Inter-SemiBold.ttf
 
+# Synthetic bold grows the outline (r688): point geometry, then weight, stair steps and holes at 96 px.
+build embolden
+"$W/embolden"
+build synthbold
+"$W/synthbold" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+
 # Ecosystem: recorder, ripple, splitter, hot-reload blocks, XRandR, component sheet (W18-E).
 # One explicit line per program: section 19 looks for the literal "$W/<name>" (a loop variable does not count).
 build recorder; "$W/recorder" | tail -1
