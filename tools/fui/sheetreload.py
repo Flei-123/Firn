@@ -35,9 +35,9 @@ class Window:
         box = (at[0], at[1], at[0] + 1, at[1] + 1)
         return ImageGrab.grab(box, xdisplay=":%d" % self.server.n).convert("RGB").getpixel((0, 0))
 
-    def until(self, at, wanted):
-        """Milliseconds until the pixel satisfies `wanted`; None when it never does."""
-        start = time.monotonic()
+    def until(self, at, wanted, start=None):
+        """Milliseconds from `start` (now) until the pixel satisfies `wanted`; None when it never does."""
+        start = start or time.monotonic()
         while time.monotonic() - start < TIMEOUT_S:
             if wanted(self.pixel(at)):
                 return (time.monotonic() - start) * 1000
@@ -68,8 +68,9 @@ def colour_rounds(win, sheet, plain):
     red, times = plain.replace(NEW_RULE, RED_RULE), []
     for i in range(ROUNDS):
         for text, wanted in ((red, is_red), (plain, is_blue)):
+            start = time.monotonic()  # before the save: on a busy disk the write itself is part of the wait
             save(sheet, text)
-            times.append(win.until(NEW_BUTTON, wanted))
+            times.append(win.until(NEW_BUTTON, wanted, start))
             time.sleep(0.07 * i)  # another phase of the watcher's interval
     return times
 
