@@ -41,9 +41,7 @@ pub(crate) fn note_use(dg: &Diags, name: &str, span: Span) {
     if !REPORTED.with(|r| r.borrow_mut().insert((span.file, span.line, span.col))) {
         return;
     }
-    // A cache hit would hide the warning, so this build is not stored.
-    crate::buildcache::taint();
     let shown = name.replace(crate::impls::SEP, ".");
     let tail = if note.is_empty() { String::new() } else { format!(": {}", note) };
-    eprintln!("{}:{}:{}: warning: '{}' is deprecated{}", dg.file_name(span.file), span.line, span.col, shown, tail);
+    dg.warn(span, format!("'{}' is deprecated{}", shown, tail));
 }

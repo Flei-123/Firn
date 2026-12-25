@@ -752,7 +752,7 @@ fi
 check "deprecation warnings are the same in both compilers"
 beide deprecated tests/7722_deprecated.fi -o "$WORK/deprecated.bin"
 if [ "$(cat "$WORK/deprecated.0.rc")$(cat "$WORK/deprecated.1.rc")" = 00 ] \
-    && [ "$(grep -c "warning: '.*' is deprecated" "$WORK/deprecated.0.err")" = 5 ] \
+    && [ "$(grep -c "warning\[F[0-9]*\]: '.*' is deprecated" "$WORK/deprecated.0.err")" = 5 ] \
     && cmp -s "$WORK/deprecated.0.err" "$WORK/deprecated.1.err"; then
     good
 else

@@ -74,7 +74,5 @@ fn report(ck: &mut Checker, mode: u8, name: &str, span: Span) {
         ck.dg.error_note(span, message, help);
         return;
     }
-    // A cache hit would hide the warning, so this build is not stored.
-    crate::buildcache::taint();
-    eprintln!("{}:{}:{}: warning: {message}", ck.dg.file_name(span.file), span.line, span.col);
+    ck.dg.warn(span, message);
 }
