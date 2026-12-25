@@ -776,12 +776,18 @@ pub(crate) fn renumber_expr(e: &mut Expr, next: &mut u32) {
 
 // --------------------------------------------------- generic names without []
 
-/// Position, message, and whether type inference may still fill the arguments in.
-type BareUses = Vec<(Span, String, bool)>;
+struct BareUses {
+    /// Position, message, and whether type inference may still fill the arguments in.
+    found: Vec<(Span, String, bool)>,
+    /// Names bound around the current position: a local of function type shadows a
+    /// generic function of the same name.
+    locals: Vec<String>,
+}
 
 fn check_bare_uses(prog: &Program, dg: &mut Diags, inferable: bool) {
-    let mut err = BareUses::new();
+    let mut err = BareUses { found: Vec::new(), locals: Vec::new() };
     for f in &prog.funcs {
+        err.locals = f.params.iter().map(|p| p.name.clone()).collect();
         for p in &f.params {
             check_bare_ty(&p.ty, &mut err);
         }
@@ -795,7 +801,7 @@ fn check_bare_uses(prog: &Program, dg: &mut Diags, inferable: bool) {
             check_bare_ty(te, &mut err);
         }
     }
-    for (sp, msg, by_inference) in err {
+    for (sp, msg, by_inference) in err.found {
         if by_inference == inferable {
             dg.error(sp, msg);
         }
@@ -806,7 +812,7 @@ fn check_bare_ty(te: &TypeExpr, out: &mut BareUses) {
     match te {
         TypeExpr::Named(n, sp) => {
             if is_generic_struct(n) {
-                out.push((
+                out.found.push((
                     *sp,
                     format!("generic struct '{}' needs type arguments, e.g. '{}[i32]'", n, n),
                     false,
@@ -832,19 +838,22 @@ fn check_bare_ty(te: &TypeExpr, out: &mut BareUses) {
 }
 
 fn check_bare_block(b: &Block, out: &mut BareUses) {
+    let outer = out.locals.len();
     for s in &b.stmts {
         check_bare_stmt(s, out);
     }
+    out.locals.truncate(outer);
 }
 
 fn check_bare_stmt(s: &Stmt, out: &mut BareUses) {
     match s {
         Stmt::Defer(inner, _, _) => check_bare_stmt(inner, out),
-        Stmt::Let { ty, init, .. } => {
+        Stmt::Let { name, ty, init, .. } => {
             if let Some(t) = ty {
                 check_bare_ty(t, out);
             }
             check_bare_expr(init, out);
+            out.locals.push(name.clone());
         }
         Stmt::Assign { target, value, .. } | Stmt::AssignOp { target, value, .. } => {
             check_bare_expr(target, out);
@@ -863,10 +872,12 @@ fn check_bare_stmt(s: &Stmt, out: &mut BareUses) {
             check_bare_expr(cond, out);
             check_bare_block(body, out);
         }
-        Stmt::For { start, end, body, .. } => {
+        Stmt::For { name, start, end, body, .. } => {
             check_bare_expr(start, out);
             check_bare_expr(end, out);
+            out.locals.push(name.clone());
             check_bare_block(body, out);
+            out.locals.pop();
         }
         Stmt::Return { value, .. } => {
             if let Some(e) = value {
@@ -899,7 +910,10 @@ fn check_bare_expr(e: &Expr, out: &mut BareUses) {
             if let Some(r) = &d.ret {
                 check_bare_ty(r, out);
             }
+            let outer = out.locals.len();
+            out.locals.extend(d.params.iter().map(|p| p.name.clone()));
             check_bare_block(&d.body, out);
+            out.locals.truncate(outer);
         }
         ExprKind::Unary(_, i) => check_bare_expr(i, out),
         ExprKind::Binary(_, a, b) => {
@@ -912,8 +926,8 @@ fn check_bare_expr(e: &Expr, out: &mut BareUses) {
             check_bare_expr(i, out);
         }
         ExprKind::Call(name, args, nspan) => {
-            if is_generic_fn(name) {
-                out.push((
+            if is_generic_fn(name) && !out.locals.contains(name) {
+                out.found.push((
                     *nspan,
                     format!(
                         "generic function '{}' needs type arguments, e.g. '{}[i32](..)'",
@@ -937,7 +951,7 @@ fn check_bare_expr(e: &Expr, out: &mut BareUses) {
         }
         ExprKind::StructLit(name, fields, nspan) => {
             if is_generic_struct(name) {
-                out.push((
+                out.found.push((
                     *nspan,
                     format!("generic struct '{}' needs type arguments, e.g. '{}[i32]'", name, name),
                     true,
