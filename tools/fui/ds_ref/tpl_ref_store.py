@@ -12,6 +12,9 @@ import gen_shots
 
 NAMES = "Notes|Calculator|Browser|Mail|Calendar|Photos|Music|Videos|Terminal|Editor|Maps|Weather|Files|Camera|Clock|Contacts|Paint|Chess|Podcasts|Books|Drive|Chat|Recorder|Sketch".split("|")
 SUBS = "Productivity|Utilities|Internet|Communication|Productivity|Media|Media|Media|Developer tools|Developer tools|Utilities|Utilities|System|Media|Utilities|Communication|Creative|Games|Media|Reading|Cloud|Communication|Media|Creative".split("|")
+# symbol and tile colour per app, the same pairs as lib/fui/ds_tpl_demo_store.fi
+ICONS = "document_text grid globe mail calendar image music video terminal code pin cloud folder camera clock user color games volume_2 book hard_drive chat mic edit".split()
+TINTS = "9A5B00 546E7A 1565C0 00796B C62828 7B1FA2 C2185B BF360C 37474F 3949AB 2E7D32 0277BD 827717 6D4C41 5E35B1 00695C 00838F 616161 1F7A55 8C2F39 0D47A1 33691E D32F2F BF4500".split()
 CATS = [("home", "Home"), ("apps", "Apps"), ("games", "Games"), ("sparkle", "Create")]
 DESC = ["A fast and simple app for everyday use. It starts instantly, works offline and keeps your data on your device.",
         "Sync is optional and encrypted end to end. The interface follows your system theme and scales from phones",
@@ -73,10 +76,14 @@ def search(c, x, y, w):
             + text(x + 36, y, 38, 14, 400, c["disabled"], "Search apps"))
 
 
+def app_tile(x, y, size, radius, i):
+    glyph = size // 2
+    inset = (size - glyph) // 2
+    return box(x, y, size, size, "#" + TINTS[i], radius) + icon(ICONS[i], x + inset, y + inset, glyph, "#FFFFFF")
+
+
 def card(c, x, y, w, i, state):
-    tile = blend(c["accent"], c["raised"], 0.19)
-    o = box(x, y, w, 132, c["raised"], 8, c["sep"]) + box(x + 16, y + 16, 56, 56, tile, 8)
-    o += icon("apps", x + 16 + 16, y + 16 + 16, 24, c["accent"])
+    o = box(x, y, w, 132, c["raised"], 8, c["sep"]) + app_tile(x + 16, y + 16, 56, 8, i % 24)
     o += text(x + 84, y + 16, 20, 15, 700, c["text"], NAMES[i % 24])
     o += text(x + 84, y + 36, 18, 12, 400, c["muted"], SUBS[i % 24])
     o += text(x + 84, y + 54, 18, 12, 400, c["muted"], "4.8 stars")
@@ -101,8 +108,7 @@ def store_catalog(c, w, h):
 def store_detail(c, w, h):
     o = nav(c, h, 0, True)
     o += icon("back", 272, 32, 16, c["text"])
-    tile = blend(c["accent"], c["raised"], 0.19)
-    o += box(264, 68, 96, 96, tile, 12) + icon("apps", 264 + 24, 68 + 24, 48, c["accent"])
+    o += app_tile(264, 68, 96, 12, 1)
     o += dtext(376, 74, 40, 28, 700, c["text"], "Calculator") + dtext(376, 117, 20, 14, 400, c["muted"], "Utilities")
     o += dtext(376, 139, 20, 14, 400, c["muted"], "4.8 stars")
     o += box(264, 184, 160, 40, c["accent"], 4) + dtext(264, 184, 40, 14, 400, c["on_accent"], "Open", 160, "center")
