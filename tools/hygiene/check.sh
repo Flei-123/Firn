@@ -25,6 +25,12 @@ if ! cmp -s "$T/gctext.fi" lib/firnc1/gctext.fi; then
     rc=1
 fi
 
+bash tools/gen_nogctext.sh "$T/nogctext.fi" >/dev/null
+if ! cmp -s "$T/nogctext.fi" lib/firnc1/nogctext.fi; then
+    echo "HYGIENE: lib/firnc1/nogctext.fi is stale -- run: bash tools/gen_nogctext.sh (and cargo build)"
+    rc=1
+fi
+
 bash tools/gen_gcnames.sh "$T/gcnames.fi" >/dev/null
 if ! cmp -s "$T/gcnames.fi" lib/firnc1/gcnames.fi; then
     echo "HYGIENE: lib/firnc1/gcnames.fi is stale -- run: bash tools/gen_gcnames.sh"
