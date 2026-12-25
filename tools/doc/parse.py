@@ -39,6 +39,24 @@ def declaration(lines, index):
     return rest
 
 
+def forward_target(path, module, lines, index, name):
+    """(lines, index) of the item a facade declaration stands for, else None.
+
+    A big module keeps `type X = sub.X`, `const X: T = sub.X` and one-line forwarders, the code and its
+    documentation live in the sub-modules of its own folder.
+    """
+    forward = re.search(r"[={]\s*(?:return\s+)?(\w+)\.%s\b" % name, lines[index])
+    if not forward or "import %s.%s" % (module, forward.group(1)) not in lines:
+        return None
+    target = os.path.join(path[: -len(".fi")], forward.group(1) + ".fi")
+    target_lines = libs_index.read(target).split("\n")
+    for found, line in enumerate(target_lines):
+        match = ITEM_RE.match(line)
+        if match and match.group(2) == name:
+            return target_lines, found
+    raise SystemExit("%s:%d: forwards to %s, which has no item '%s'" % (path, index + 1, target, name))
+
+
 def parse_module(path, module):
     text = libs_index.read(path)
     lines = text.split("\n")
@@ -52,7 +70,15 @@ def parse_module(path, module):
         rest = declaration(lines, index)
         if (exported and name not in exported) or (not exported and name.startswith("_")):
             continue
-        items.append({"kind": kind, "name": name, "sig": signature(kind, name, rest), "doc": doc_above(lines, index)})
+        item = {"kind": kind, "name": name, "sig": signature(kind, name, rest), "doc": doc_above(lines, index)}
+        target = forward_target(path, module, lines, index, name)
+        if target:
+            # a comment above a forwarder only labels the group, the item's own text is at the target
+            item["doc"] = doc_above(*target)
+            if kind == "type":
+                item["kind"] = ITEM_RE.match(target[0][target[1]]).group(1)
+                item["sig"] = "%s %s" % (item["kind"], name)
+        items.append(item)
     return {"name": module, "purpose": libs_index.describe(text) or "", "items": items}
 
 

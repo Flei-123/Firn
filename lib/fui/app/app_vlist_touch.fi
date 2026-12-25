@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/app/app_vlist_touch.fi -- finger velocity tracker and touch panning of a virtual list
+// Part of the fui.app split; the public door is lib/fui/app.fi (see lib/fui/app/README.md).
+
+import std.time
+import fui.render
+import plat.fuiwirt
+import fui.vlist
+import fui.viewport
+import fui.app.app_state
+
+// a48: the finger velocity tracker. The loop's `host_now` is the TICK time: all moves of one pump batch share it, so a speed from
+// `host_now` deltas was garbage (spikes, halved by the closing zero-move). Samples carry their own monotonic microseconds; the
+// speed is (newest - oldest sample inside the last 100 ms), like Android's VelocityTracker horizon.
+const TR_HORIZON_US: i64 = 100000
+// the finger rested longer than this before the lift: no fling
+const TR_REST_US: i64 = 80000
+
+static mut CLOCK_FIXED_US: i64 = -1
+
+fn set_clock_us(us: i64) {
+    CLOCK_FIXED_US = us
+}
+
+fn mono_us() -> i64 {
+    if CLOCK_FIXED_US >= 0 { return CLOCK_FIXED_US }
+    return (time.monotonic_ns() / 1000 as u64) as i64
+}
+
+fn tr_add(s: *mut app_state.VlSlot, y: f64) {
+    unsafe {
+        let t: i64 = mono_us()
+        var n: usize = (*s).tr_n
+        if n >= 16 {
+            var i: usize = 1
+            while i < 16 {
+                (*s).tr_y[i - 1] = (*s).tr_y[i]
+                (*s).tr_t[i - 1] = (*s).tr_t[i]
+                i = i + 1
+            }
+            n = 15
+        }
+        (*s).tr_y[n] = y
+        (*s).tr_t[n] = t
+        (*s).tr_n = n + 1
+    }
+}
+
+// px per ms of the content (positive = content moves down the list = finger moved up), 0 when the finger rested or there is no span
+fn tr_velocity(s: *mut app_state.VlSlot) -> f64 {
+    unsafe {
+        let n: usize = (*s).tr_n
+        if n < 2 { return 0.0 }
+        let t_last: i64 = (*s).tr_t[n - 1]
+        let now: i64 = mono_us()
+        if now - t_last > TR_REST_US { return 0.0 }
+        var i: usize = n - 1
+        while i > 0 && t_last - (*s).tr_t[i - 1] <= TR_HORIZON_US {
+            i = i - 1
+        }
+        let span: i64 = t_last - (*s).tr_t[i]
+        if span < 4000 as i64 { return 0.0 }
+        return (0.0 - ((*s).tr_y[n - 1] - (*s).tr_y[i])) / ((span as f64) / 1000.0)
+    }
+}
+
+// A finger moved to y: scroll by the distance (1:1 with the finger), feed the velocity tracker. The slop is 8 dp (ViewConfiguration);
+// after it the list follows the finger from where the slop ended (no jump).
+fn vl_pan(a: *mut app_state.App, k: usize, y: f64) -> bool {
+    unsafe {
+        let s: *mut app_state.VlSlot = &(*a).vl[k]
+        tr_add(s, y)
+        if !(*s).t_moved {
+            let d: f64 = y - (*s).t_y0
+            let slop: f64 = render.len_of(&(*a).c, 8)
+            if d < slop && d > 0.0 - slop {
+                return false
+            }
+            (*s).t_moved = true
+            (*s).t_y = (*s).t_y0
+            if d > 0.0 { (*s).t_y = (*s).t_y0 + slop } else { (*s).t_y = (*s).t_y0 - slop }
+        }
+        let dy: f64 = y - (*s).t_y
+        let vp: *mut viewport.Viewport = vlist.vl_viewport(&(*s).v)
+        let before: f64 = viewport.viewport_off_y(vp)
+        viewport.viewport_scroll_by(vp, 0.0, 0.0 - dy)
+        (*s).t_y = y
+        (*s).t_ms = fuiwirt.host_now(&(*a).w)
+        return viewport.viewport_off_y(vp) != before
+    }
+}

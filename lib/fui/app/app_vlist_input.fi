@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/app/app_vlist_input.fi -- keys, characters, pointer and wheel of the virtual lists
+// Part of the fui.app split; the public door is lib/fui/app.fi (see lib/fui/app/README.md).
+
+import fui.render
+import plat.fuiwirt
+import fui.event
+import fui.vlist
+import fui.viewport
+import fui.app.app_fields
+import fui.app.app_state
+import fui.app.app_vlist
+import fui.app.app_vlist_touch
+
+// What the model answered (RES_* bits) becomes the program's callbacks.
+fn vl_result(a: *mut app_state.App, k: usize, r: u32) {
+    unsafe {
+        let s: *mut app_state.VlSlot = &(*a).vl[k]
+        let cur: usize = vlist.vl_cur(&(*s).v)
+        if (r & vlist.RES_MOVED) != 0 as u32 && cur != app_state.NONE {
+            let ok: bool = vlist.vl_reveal(&(*s).v, cur)
+        }
+        if (r & vlist.RES_SELECT) != 0 as u32 {
+            let f: fn(*mut app_state.App, usize, usize) = (*s).pick
+            f(a, (*s).node, cur)
+        }
+        if (r & vlist.RES_ACTIVATE) != 0 as u32 && cur != app_state.NONE {
+            let g: fn(*mut app_state.App, usize, usize) = (*s).act
+            g(a, (*s).node, cur)
+        }
+        fuiwirt.host_touch(&(*a).w)
+    }
+}
+
+// The focused list hears the key first. true = taken.
+fn vl_key_route(a: *mut app_state.App, key: u32, mods: u32) -> bool {
+    unsafe {
+        if (*a).vl_n == 0 {
+            return false
+        }
+        let k: usize = app_vlist.vl_find(a, app_fields.focus(a))
+        if k == app_state.NONE {
+            return false
+        }
+        let r: u32 = vlist.vl_key(&(*a).vl[k].v, key, mods)
+        if r == 0 as u32 {
+            return false
+        }
+        vl_result(a, k, r)
+        return true
+    }
+}
+
+fn vl_char_route(a: *mut app_state.App, cp: u32, mods: u32) -> bool {
+    unsafe {
+        if (*a).vl_n == 0 {
+            return false
+        }
+        let k: usize = app_vlist.vl_find(a, app_fields.focus(a))
+        if k == app_state.NONE {
+            return false
+        }
+        let s: *mut app_state.VlSlot = &(*a).vl[k]
+        let r: u32 = vlist.vl_char(&(*s).v, cp, mods, fuiwirt.host_now(&(*a).w), (*s).src_ud, (*s).src)
+        if r == 0 as u32 {
+            return false
+        }
+        vl_result(a, k, r)
+        return true
+    }
+}
+
+// A click (or a tap) on row `row`; a second one on the same row within VL_DBL_MS activates it.
+fn vl_click_row(a: *mut app_state.App, k: usize, row: usize, mods: u32) {
+    unsafe {
+        let s: *mut app_state.VlSlot = &(*a).vl[k]
+        var r: u32 = vlist.vl_click(&(*s).v, row, mods)
+        let now: i64 = fuiwirt.host_now(&(*a).w)
+        if row != app_state.NONE && row == (*s).last_row && now >= (*s).last_ms && now - (*s).last_ms <= app_state.VL_DBL_MS {
+            r = r | vlist.RES_ACTIVATE
+            (*s).last_row = app_state.NONE
+        } else {
+            (*s).last_row = row
+            (*s).last_ms = now
+        }
+        vl_result(a, k, r)
+    }
+}
+
+// The pointer went down in list `k` at (x, y).
+fn vl_down(a: *mut app_state.App, k: usize, x: f64, y: f64) -> bool {
+    unsafe {
+        let s: *mut app_state.VlSlot = &(*a).vl[k]
+        let v: *mut vlist.Vlist = &(*s).v
+        let c: *mut render.Ctx = &(*a).c
+        let z: u32 = vlist.vl_zone(v, x, y)
+        if z == vlist.ZONE_BAR {
+            if viewport.viewport_bar_press(c, vlist.vl_viewport(v), x, y) {
+                (*s).drag = app_state.VD_BAR
+            }
+            return true
+        }
+        if z == vlist.ZONE_HEADER {
+            let d: usize = vlist.vl_divider_at(v, x, render.len_of(c, 6))
+            if d != app_state.NONE {
+                vlist.vl_col_drag_begin(v, d, x)
+                (*s).drag = app_state.VD_COL
+                return true
+            }
+            let col: usize = vlist.vl_col_at(v, x)
+            if col != app_state.NONE && vlist.vl_header_click(v, col) {
+                let f: fn(*mut app_state.App, usize, usize) = (*s).sort
+                f(a, (*s).node, col)
+            }
+            return true
+        }
+        // the body
+        let row: usize = vlist.vl_hit(v, x, y)
+        (*s).t_x = x
+        if fuiwirt.host_pointer_type(&(*a).w) == event.PT_TOUCH {
+            // a finger: a drag scrolls, a tap that did not move clicks (on the lift)
+            viewport.viewport_scroll_by(vlist.vl_viewport(v), 0.0, 0.0)
+            (*s).drag = app_state.VD_TOUCH
+            (*s).t_y0 = y
+            (*s).t_y = y
+            (*s).t_ms = fuiwirt.host_now(&(*a).w)
+            (*s).t_vy = 0.0
+            (*s).tr_n = 0
+            app_vlist_touch.tr_add(s, y)
+            (*s).t_moved = false
+            (*s).t_row = row
+            (*s).t_x = x
+            return true
+        }
+        // a mouse: a click in the right edge strip is the row's long-press action (the "..." of a sidebar entry)
+        if row != app_state.NONE && x >= (*s).v.x + (*s).v.w - render.len_of(c, 46) {
+            let g: fn(*mut app_state.App, usize, usize) -> bool = (*s).lp
+            if g(a, (*s).node, row) {
+                fuiwirt.host_touch(&(*a).w)
+                return true
+            }
+        }
+        vl_click_row(a, k, row, fuiwirt.host_mods(&(*a).w))
+        return true
+    }
+}
+
+fn vl_up(a: *mut app_state.App, k: usize) -> bool {
+    unsafe {
+        let s: *mut app_state.VlSlot = &(*a).vl[k]
+        let d: u32 = (*s).drag
+        (*s).drag = app_state.VD_NONE
+        if d == app_state.VD_BAR {
+            viewport.viewport_bar_release(vlist.vl_viewport(&(*s).v))
+            return true
+        }
+        if d == app_state.VD_COL {
+            vlist.vl_col_drag_end(&(*s).v)
+            return true
+        }
+        if d == app_state.VD_TOUCH {
+            let now: i64 = fuiwirt.host_now(&(*a).w)
+            if !(*s).t_moved {
+                let held: bool = now - (*s).t_ms >= 500 as i64
+                let edge: bool = (*s).t_x >= (*s).v.x + (*s).v.w - render.len_of(&(*a).c, 46)
+                if (held || edge) && (*s).t_row != app_state.NONE {
+                    let g: fn(*mut app_state.App, usize, usize) -> bool = (*s).lp
+                    if g(a, (*s).node, (*s).t_row) {
+                        fuiwirt.host_touch(&(*a).w)
+                        return true
+                    }
+                }
+                vl_click_row(a, k, (*s).t_row, 0 as u32)
+                return true
+            }
+            let vy: f64 = app_vlist_touch.tr_velocity(s)
+            var avy: f64 = vy
+            if avy < 0.0 { avy = 0.0 - avy }
+            if avy >= app_state.VL_FLING_MIN {
+                viewport.viewport_fling_android(vlist.vl_viewport(&(*s).v), 0.0, vy, now, render.len_of(&(*a).c, 160))
+            }
+            return true
+        }
+        return false
+    }
+}
+
+// The raw pointer (fuiwirt.HOOK_*) for all virtual lists. true = paint again.
+fn vl_pointer(a: *mut app_state.App, kind: u32, x: f64, y: f64) -> bool {
+    unsafe {
+        var changed: bool = false
+        let c: *mut render.Ctx = &(*a).c
+        var k: usize = 0
+        if kind == fuiwirt.HOOK_DOWN {
+            var hit: usize = app_state.NONE
+            while k < (*a).vl_n {
+                (*a).vl[k].drag = app_state.VD_NONE
+                if hit == app_state.NONE && (*a).vl[k].live && vlist.vl_zone(&(*a).vl[k].v, x, y) != vlist.ZONE_NONE {
+                    hit = k
+                }
+                k = k + 1
+            }
+            if hit != app_state.NONE {
+                return vl_down(a, hit, x, y)
+            }
+            return false
+        }
+        while k < (*a).vl_n {
+            let s: *mut app_state.VlSlot = &(*a).vl[k]
+            let v: *mut vlist.Vlist = &(*s).v
+            if kind == fuiwirt.HOOK_UP {
+                if vl_up(a, k) {
+                    changed = true
+                }
+            } else if kind == fuiwirt.HOOK_LEAVE {
+                if vlist.vl_set_hover(v, app_state.NONE) {
+                    changed = true
+                }
+            } else if kind == fuiwirt.HOOK_MOVE {
+                if (*s).drag == app_state.VD_BAR {
+                    if viewport.viewport_bar_drag(c, vlist.vl_viewport(v), x, y) {
+                        changed = true
+                    }
+                } else if (*s).drag == app_state.VD_COL {
+                    if vlist.vl_col_drag(v, x) {
+                        changed = true
+                    }
+                } else if (*s).drag == app_state.VD_TOUCH {
+                    if app_vlist_touch.vl_pan(a, k, y) {
+                        changed = true
+                    }
+                } else if (*s).live && fuiwirt.host_pointer_type(&(*a).w) != event.PT_TOUCH {
+                    if vlist.vl_set_hover(v, vlist.vl_hit(v, x, y)) {
+                        changed = true
+                    }
+                }
+            }
+            k = k + 1
+        }
+        return changed
+    }
+}
+
+// The wheel over a list scrolls it. true = taken.
+fn vl_wheel_at(a: *mut app_state.App, x: f64, y: f64, notches: f64) -> bool {
+    unsafe {
+        var k: usize = 0
+        while k < (*a).vl_n {
+            let s: *mut app_state.VlSlot = &(*a).vl[k]
+            if (*s).live && vlist.vl_zone(&(*s).v, x, y) != vlist.ZONE_NONE {
+                vlist.vl_wheel(&(*s).v, notches)
+                return true
+            }
+            k = k + 1
+        }
+        return false
+    }
+}
