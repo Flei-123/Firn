@@ -752,6 +752,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let before = self.pos;
+            let private = crate::privacy::eat(self);
             let (fname, fspan) = match self.ident("for a field") {
                 Some(x) => x,
                 None => break,
@@ -763,6 +764,9 @@ impl<'a> Parser<'a> {
                 Some(t) => t,
                 None => break,
             };
+            if private {
+                crate::privacy::declare(fspan);
+            }
             fields.push((fname, ty, fspan));
             if self.pos == before {
                 self.bump();

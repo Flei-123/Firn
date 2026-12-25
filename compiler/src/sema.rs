@@ -158,14 +158,18 @@ pub(crate) struct Checker<'a> {
     /// structs whose layout is not settled yet.
     pub(crate) tuple_phase: bool,
     pub(crate) tuple_pending: Vec<(usize, Vec<(String, Type)>)>,
+    probed_bodies: Option<HashSet<usize>>,
 }
 
 /// Type table of a program that may still hold unresolved sugar, errors and
 /// all (optresolve.rs).
-pub(crate) fn probe_types(prog: &Program, dg: &mut Diags) -> (TypeCtx, Vec<Type>) {
+/// Only the function bodies in `bodies` are typed: the probe is an extra pass,
+/// and checking the rest of the program in it would double the check time.
+pub(crate) fn probe_types(prog: &Program, bodies: HashSet<usize>, dg: &mut Diags) -> (TypeCtx, Vec<Type>, HashMap<String, FnSig>) {
     let mut ck = fresh_checker(prog, dg);
+    ck.probed_bodies = Some(bodies);
     ck.run(prog);
-    (ck.tcx, ck.expr_types)
+    (ck.tcx, ck.expr_types, ck.fns)
 }
 
 fn fresh_checker<'a>(prog: &Program, dg: &'a mut Diags) -> Checker<'a> {
@@ -192,6 +196,7 @@ fn fresh_checker<'a>(prog: &Program, dg: &'a mut Diags) -> Checker<'a> {
         if_leaves: HashMap::default(),
         tuple_phase: false,
         tuple_pending: Vec::new(),
+        probed_bodies: None,
     }
 }
 
@@ -332,7 +337,10 @@ impl<'a> Checker<'a> {
         // and never the other way round -- a `const` is a number, a
         // `static` is a place, and a place has no value at compile time.
         self.check_statics(prog);
-        for f in &prog.funcs {
+        for (i, f) in prog.funcs.iter().enumerate() {
+            if self.probed_bodies.as_ref().is_some_and(|only| !only.contains(&i)) {
+                continue;
+            }
             self.check_fn(f);
         }
     }
@@ -609,6 +617,7 @@ impl<'a> Checker<'a> {
                         .error(te.span(), "a field cannot have the type '()'");
                     continue;
                 }
+                crate::privacy::note_field(&s.name, name, *span);
                 fields.push((name.clone(), ty));
             }
             resolved.push(fields);
@@ -723,6 +732,7 @@ impl<'a> Checker<'a> {
             if crate::unsafety::is_marked(f.body.span) {
                 crate::unsafety::register_fn(&f.name);
             }
+            crate::privacy::note_method(&f.name, f.span);
             self.fns.insert(f.name.clone(), FnSig { params, ret });
         }
     }
@@ -1644,6 +1654,9 @@ constants declared before it, and '+ - * /'"
                 if crate::ptrarith::check_assign_op(self, *op, &ty, value, *span) {
                     return;
                 }
+                if crate::operators::check_compound(self, *op, &ty, value, *span) {
+                    return;
+                }
                 // The right side gets the type of the left one as its hint -
                 // exactly what `binary` would give it (`probe(l)`).
                 let rt = self.expr(value, Some(&ty));
@@ -2032,7 +2045,11 @@ constants declared before it, and '+ - * /'"
         }
         match base {
             Type::Struct(i) => match self.tcx.structs.get(*i).and_then(|s| s.field(name)) {
-                Some(f) => f.ty.clone(),
+                Some(f) => {
+                    let ty = f.ty.clone();
+                    crate::privacy::check_field(self.dg, &self.tcx.structs[*i].name, name, nspan);
+                    ty
+                }
                 None => {
                     let sname = self
                         .tcx
@@ -3289,6 +3306,7 @@ constants declared before it, and '+ - * /'"
         if crate::unsafety::is_unsafe_fn(name) {
             self.require_unsafe(espan, crate::unsafety::CALL_SITE);
         }
+        crate::privacy::check_function(self.dg, name, nspan);
         if args.len() != sig.params.len() {
             self.dg.error(
                 espan,
@@ -3372,6 +3390,7 @@ constants declared before it, and '+ - * /'"
                             format!("field '{}' is given more than once", fname),
                         );
                     }
+                    crate::privacy::check_field(self.dg, name, fname, *fspan);
                     // HOOK fehlerunionen: implicit conversion (errors.rs)
                     if crate::errors::hook_coerce(self, fexpr, ft) {
                         continue;
@@ -3481,10 +3500,10 @@ constants declared before it, and '+ - * /'"
                 };
                 if op.is_cmp() || op.is_logic() {
                     Some(Type::Bool)
-                } else if matches!(op, BinOp::Shl | BinOp::Shr) {
-                    left_probe
                 } else if let Some(t) = crate::operators::probe_binary(self, *op, &left_probe) {
                     Some(t)
+                } else if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    left_probe
                 } else if let Some(lp) = left_probe.clone().filter(|t| t.is_ptr() && !crate::gc::is_gc_ptr(t)) {
                     // Round GAPS (ptrarith.rs): `p +/- n` is the pointer,
                     // `p - q` the distance in i64.
@@ -4162,7 +4181,7 @@ fn float_want(pl: Option<Type>, pr: Option<Type>) -> Option<Type> {
 /// Assignment compatibility — there are NO implicit conversions. The only
 /// leniency: the `mut` marking of a pointer is not checked (stage 0 has no
 /// mutability checker for pointer targets).
-fn assignable(got: &Type, want: &Type) -> bool {
+pub(crate) fn assignable(got: &Type, want: &Type) -> bool {
     if got.is_error() || want.is_error() {
         return true;
     }

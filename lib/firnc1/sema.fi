@@ -57,6 +57,8 @@ import regmsg
 import nameidx
 import nearest
 import opsugar
+import indexsugar
+import privacy
 import optsugar
 import typealias
 import fmtstr
@@ -77,7 +79,8 @@ export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, se
     range_off, say, complain, is_error, is_bool, is_int, is_char, var_create, const_search, const_value,
     fits_in, tuple_elems, str_ty, str_like, fn_search, sema_error_ty, result_set, void_ty, sema_lends,
     sema_is_seq, sema_hidden_idx, sema_vec_slice, sema_vec_sugar, sema_seq_elem,
-    sema_types, sema_ty_count, sema_const_value,
+    sema_types, sema_ty_count, sema_const_value, sema_method, sema_method_ret, sema_str_like, sema_grow,
+    sema_keep_source, sema_is_tuple, sema_say,
     // ROUND FIRN-ENV (compiler/src/env.rs) -- `const` with a text.
     sema_const_text_len, sema_const_text_ptr,
     sema_mu_set, sema_mu, sema_fe_set, sema_gc_set, sema_if_set, sema_generic_fns_set, sema_instances_set, sema_drop_unused,
@@ -598,6 +601,17 @@ fn has_if(s: *mut Sema) -> bool { unsafe { return (*s).ifr != 0 } }
 // The tree behind this run (for `nogc.fi`).
 fn sema_tree(s: *mut Sema) -> *mut ast.Tree { unsafe { return (*s).b as *mut ast.Tree } }
 fn sema_types(s: *mut Sema) -> *mut types.Types { unsafe { return &(*s).ty } }
+// What the sugar passes (indexsugar.fi) need from the checker.
+fn sema_method(s: *mut Sema, t: u32, name: u32) -> u32 { return method_target(s, recv_struct(s, t), name, t) }
+fn sema_method_ret(s: *mut Sema, f: u32) -> u32 { return types.ret_ty_the_func(table(s), f as usize) }
+fn sema_str_like(s: *mut Sema, t: u32) -> bool { return str_like(s, t) }
+fn sema_grow(s: *mut Sema) { grow_nodes(s) }
+fn sema_keep_source(s: *mut Sema, e: u32) { keep_source(s, e) }
+fn sema_is_tuple(s: *mut Sema, t: u32) -> bool {
+    if types.ty_kind(table(s), t) != types.K_STRUCT { return false }
+    return is_tuple_literal_type(s, types.ty_a(table(s), t) as usize)
+}
+fn sema_say(s: *mut Sema, pos: u64, length: u32, tmpl: u64, n: usize, a0: u64) { say(s, pos, length, tmpl, n, a0, 0, 0, 0) }
 fn sema_names(s: *mut Sema) -> *mut intern.Interner { return names(s) }
 fn sema_scratch(s: *mut Sema) -> *mut rt.Buf { unsafe { return &(*s).dmsg } }
 fn sema_error_ty(s: *mut Sema) -> u32 { unsafe { return (*s).t_error } }
@@ -950,7 +964,8 @@ fn unsafe_site(s: *mut Sema, e: u32, what: u64, n: usize) {
 
 // A read or write of what `ptr` points at, reported at `e`.
 fn unsafe_site_deref(s: *mut Sema, e: u32, ptr: u32) {
-    if is_lent(s, ptr) || types.is_reference(table(s), sema_ty(s, ptr)) { return }
+    // a `*p` the compiler wrote itself (indexsugar.fi)
+    if is_lent(s, ptr) || types.is_reference(table(s), sema_ty(s, ptr)) || ast.e_number(tree(s), e) == 1 { return }
     var what: [u8; 27] = "dereferencing a raw pointer"
     unsafe { unsafe_site(s, e, (&what[0]) as u64, 27) }
 }
@@ -2005,6 +2020,10 @@ fn probe_t(s: *mut Sema, e: u32, d: u32) -> u32 {
             if hidden_each_idx(s, ast.e_b(b, e)) && seq_elem(s, bt) != NONE {
                 return each_elem(s, bt)
             }
+            let by_method: u32 = indexsugar.index_probe(s, bt)
+            if by_method != NONE {
+                return by_method
+            }
             // r724: `v[i]` / `s[i]` on a Vec / str (value or pointer)
             let sqe: u32 = seq_index_elem(s, bt, ast.e_b(b, e))
             if sqe != NONE {
@@ -3053,6 +3072,40 @@ fn struct_behind_ptr(s: *mut Sema, t: u32) -> u32 {
     return pt
 }
 
+fn check_private_field(s: *mut Sema, owner: u32, field: u32, pos: u64) {
+    unsafe {
+        let t: *mut ast.Tree = tree(s)
+        if privacy.priv_find(&(*t).privacy, names(s), privacy.PRIV_FIELD, owner, field, ast.pos_file(pos)) != privacy.NO_RECORD {
+            var mm: [u8; 29] = "field '%n' of '%n' is private"
+            say(s, pos, 1, (&mm[0]) as u64, 29, field as u64, owner as u64, 0, 0)
+        }
+    }
+}
+
+fn say_private_method(s: *mut Sema, owner: u32, method: u32, pos: u64) {
+    var mm: [u8; 22] = "method '%n' is private"
+    unsafe { say(s, pos, 1, (&mm[0]) as u64, 22, display_name(s, owner, method) as u64, 0, 0, 0) }
+}
+
+fn check_private_method(s: *mut Sema, owner: u32, method: u32, pos: u64) {
+    unsafe {
+        let t: *mut ast.Tree = tree(s)
+        if privacy.priv_find(&(*t).privacy, names(s), privacy.PRIV_METHOD, owner, method, ast.pos_file(pos)) != privacy.NO_RECORD {
+            say_private_method(s, owner, method, pos)
+        }
+    }
+}
+
+fn check_private_path(s: *mut Sema, path: u32, pos: u64) {
+    unsafe {
+        let t: *mut ast.Tree = tree(s)
+        let i: usize = privacy.priv_find_path(&(*t).privacy, names(s), path, ast.pos_file(pos))
+        if i != privacy.NO_RECORD {
+            say_private_method(s, privacy.priv_owner(&(*t).privacy, i), privacy.priv_member(&(*t).privacy, i), pos)
+        }
+    }
+}
+
 fn field_ty(s: *mut Sema, bt: u32, name: u32, e: u32) -> u32 {
     unsafe {
         // HOOK gc: field access reaching through `Gc[T]` (gc.rs::hook_field_base).
@@ -3076,6 +3129,7 @@ fn field_ty(s: *mut Sema, bt: u32, name: u32, e: u32) -> u32 {
                 say(s, field_name_pos(s, e), 1, (&mm1005[0]) as u64, 29, (st_name_of(s, bt)) as u64, (name) as u64, 0, 0)
                 return (*s).t_error
             }
+            check_private_field(s, st_name_of(s, bt), name, field_name_pos(s, e))
             return ft
         }
         if is_error(s, bt) {
@@ -3621,6 +3675,9 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
             return t
         }
         if a == ast.E_IDX {
+            if indexsugar.index_rewrite(s, e, probe(s, ast.e_a(b, e))) {
+                return lvalue(s, e)
+            }
             let bt: u32 = lvalue(s, ast.e_a(b, e))
             if bt == NONE {
                 return NONE
@@ -4889,6 +4946,7 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
             return (*s).t_error
         }
         unsafe_call_check(s, f, e)
+        check_private_method(s, sn, m, field_name_pos(s, e))
         let plen: u32 = ast.fn_plen(b, f as usize)
         // r717: defaults / named arguments that wait for the receiver type
         if needs_late(b, e, plen) {
@@ -5474,6 +5532,13 @@ fn sema_type_has_gc(s: *mut Sema, t: u32) -> bool {
 fn call(s: *mut Sema, e: u32) -> u32 {
     unsafe {
         let b: *mut ast.Tree = tree(s)
+        // HOOK key intrinsics of std.map (indexsugar.fi)
+        let intrinsic: u32 = indexsugar.intrinsic_of(s, ast.e_a(b, e))
+        if intrinsic != 0 && ast.e_c(b, e) == 1 {
+            expr(s, ast.child_at(b, ast.e_b(b, e)), NONE)
+            indexsugar.intrinsic_rewrite(s, e, intrinsic)
+            return expr(s, e, NONE)
+        }
         // `size_of[T]()` -- not an ordinary call but a size fixed at compile
         // time (sizeof.rs). The parser has put the type node into `e_number`
         // (node + 1); both are resolved only here, because the struct table
@@ -6028,6 +6093,9 @@ fn call(s: *mut Sema, e: u32) -> u32 {
             }
         }
         let f: u32 = fn_search(s, name)
+        if f != NONE {
+            check_private_path(s, name, ast.expr_pos(b, e))
+        }
         if f == NONE {
             var k: u32 = 0
             while k < cnt {
@@ -6122,6 +6190,13 @@ fn is_tuple_literal(s: *mut Sema, name: u32) -> bool {
 }
 
 // The element types of the tuple struct `si`, or `false` if it is none.
+fn is_tuple_literal_type(s: *mut Sema, si: usize) -> bool {
+    unsafe {
+        let nr: u32 = types.st_name(table(s), si)
+        return intern.intern_length(names(s), nr) != 0 && *(intern.intern_ptr(names(s), nr) as *mut u8) == 40 as u8
+    }
+}
+
 fn tuple_elems(s: *mut Sema, si: usize, out: *mut Vec[u32]) -> bool {
     unsafe {
         let nr: u32 = types.st_name(table(s), si)
@@ -6353,6 +6428,9 @@ fn struct_literal(s: *mut Sema, e: u32, note: u32) -> u32 {
             let fname: u32 = ast.child_at(b, off + k * 2)
             let fexpr: u32 = ast.child_at(b, off + k * 2 + 1)
             let ft: u32 = types.st_field_ty(table(s), si as usize, fname)
+            if ft != NONE {
+                check_private_field(s, name, fname, slit_field_pos(s, e, k))
+            }
             if ft == NONE {
                 infer(s, fexpr)
                 var mm1040: [u8; 29] = "struct '%n' has no field '%n'"
@@ -6557,6 +6635,10 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
             return field_ty(s, bt, ast.e_b(b, e), e)
         }
         if a == ast.E_IDX {
+            // HOOK index methods (indexsugar.fi)
+            if indexsugar.index_rewrite(s, e, probe(s, ast.e_a(b, e))) {
+                return expr(s, e, note)
+            }
             let bt: u32 = expr(s, ast.e_a(b, e), NONE)
             unsafe_ptr_index(s, bt, e)
             return index_ty(s, bt, ast.e_b(b, e), e)
@@ -7419,6 +7501,13 @@ fn stmt(s: *mut Sema, i: u32) {
             var_create_m(s, ast.s_a(b, i), t, mu)
             return
         }
+        // HOOK index methods: a write through `a[i]` (indexsugar.fi)
+        if (a == ast.S_ZUW || a == ast.S_ZUWOP || a == ast.S_STEP) && ast.e_kind(b, ast.s_a(b, i)) == ast.E_IDX {
+            if indexsugar.index_stmt(s, i, probe(s, ast.e_a(b, ast.s_a(b, i)))) {
+                stmt(s, i)
+                return
+            }
+        }
         if a == ast.S_ZUW {
             let t: u32 = changed_place(s, ast.s_a(b, i))
             if t == NONE {
@@ -7455,6 +7544,11 @@ fn stmt(s: *mut Sema, i: u32) {
             }
             if (*s).lv_fixed != 0 {
                 say_fixed(s)
+            }
+            // HOOK operator methods: `a += b` on a struct (indexsugar.fi)
+            if indexsugar.compound_stmt(s, i, t) {
+                stmt(s, i)
+                return
             }
             // HOOK ptrarith (round GAPS): `p += n` / `p -= n`.
             if (ast.s_c(b, i) == 0 || ast.s_c(b, i) == 1) && arith_ptr(s, t) {

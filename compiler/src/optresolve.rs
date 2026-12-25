@@ -7,6 +7,8 @@
 use crate::ast::{Block, Expr, ExprKind, Program, Stmt, TypeExpr};
 use crate::coalesce::{is_marker, CHAIN, COALESCE, FILL};
 use crate::diag::{Diags, Span};
+use crate::fx::HashSet;
+use crate::opexpand::Typed;
 use crate::sema_generic::{self, Instantiation};
 use crate::sema_match::{match_index_of, put_match, take_match};
 use crate::types::{Type, TypeCtx};
@@ -16,39 +18,76 @@ struct Round<'a> {
     types: Vec<Type>,
     next: u32,
     rewritten: usize,
+    /// index expressions whose base the probe could not type
+    untyped: usize,
     new_instance: bool,
     dg: &'a mut Diags,
 }
 
 pub(crate) fn apply(prog: &mut Program, dg: &mut Diags) {
-    if !has_markers(prog) {
+    if !has_markers(prog) && !crate::opexpand::declares_index(prog) {
         return;
     }
     while !dg.has_errors() {
-        let mut scratch = Diags::new("<probe>", "");
-        let (tcx, types) = crate::gc::preserved(|| crate::sema::probe_types(prog, &mut scratch));
-        let mut round = Round { tcx, types, next: prog.expr_count, rewritten: 0, new_instance: false, dg: &mut *dg };
-        visit_program(prog, &mut |e| round.resolve(e));
-        let (next, rewritten, new_instance) = (round.next, round.rewritten, round.new_instance);
+        let mut scratch = Diags::probe();
+        let bodies = candidate_bodies(prog);
+        let (tcx, types, fns) = crate::gc::preserved(|| crate::sema::probe_types(prog, bodies, &mut scratch));
+        let mut round =
+            Round { tcx, types, next: prog.expr_count, rewritten: 0, untyped: 0, new_instance: false, dg: &mut *dg };
+        visit_program(prog, &mut |node| match node {
+            Node::Expr(e) => {
+                round.resolve(e);
+                round.typed(&fns).expr(e);
+            }
+            Node::Stmt(s) => round.typed(&fns).stmt(s),
+        });
+        let (next, rewritten, untyped, new_instance) = (round.next, round.rewritten, round.untyped, round.new_instance);
         prog.expr_count = next;
         if new_instance {
             crate::mono::expand_late(prog, dg);
         }
-        if rewritten == 0 {
+        // another probe is only worth it when something is still waiting for a type
+        if rewritten == 0 || (untyped == 0 && !new_instance && !has_markers(prog)) {
             break;
         }
     }
     // What is left could not be typed: drop the markers so that the type
     // checker reports the underlying mistake and nothing about them.
-    visit_program(prog, &mut drop_marker);
+    visit_program(prog, &mut |node| {
+        if let Node::Expr(e) = node {
+            drop_marker(e);
+        }
+    });
+}
+
+/// Does `e` wait for the probe, whatever its type turns out to be?
+fn is_pending_marker(e: &Expr) -> bool {
+    is_marker(e, COALESCE) || is_marker(e, CHAIN) || is_marker(e, FILL) || crate::opexpand::is_intrinsic(e)
 }
 
 fn has_markers(prog: &mut Program) -> bool {
     let mut found = false;
-    visit_program(prog, &mut |e| {
-        found = found || is_marker(e, COALESCE) || is_marker(e, CHAIN) || is_marker(e, FILL);
+    visit_program(prog, &mut |node| {
+        if let Node::Expr(e) = node {
+            found = found || is_pending_marker(e);
+        }
     });
     found
+}
+
+/// The functions the probe has to type: those with a marker or an `a[i]`.
+fn candidate_bodies(prog: &mut Program) -> HashSet<usize> {
+    let mut bodies = HashSet::default();
+    for (i, func) in prog.funcs.iter_mut().enumerate() {
+        visit_block(&mut func.body, &mut |node| {
+            if let Node::Expr(e) = node {
+                if is_pending_marker(e) || matches!(e.kind, ExprKind::Index(..)) {
+                    bodies.insert(i);
+                }
+            }
+        });
+    }
+    bodies
 }
 
 fn drop_marker(e: &mut Expr) {
@@ -182,6 +221,18 @@ impl Round<'_> {
         self.rewritten += 1;
     }
 
+    fn typed<'b>(&'b mut self, fns: &'b crate::fx::HashMap<String, crate::sema::FnSig>) -> Typed<'b> {
+        Typed {
+            tcx: &self.tcx,
+            types: &self.types,
+            fns,
+            next: &mut self.next,
+            rewritten: &mut self.rewritten,
+            untyped: &mut self.untyped,
+            dg: &mut *self.dg,
+        }
+    }
+
     fn node(&mut self, span: Span, kind: ExprKind) -> Expr {
         let id = self.next;
         self.next += 1;
@@ -226,21 +277,29 @@ impl Round<'_> {
     }
 }
 
-/// Every expression of every function, children first; `match` arms and value
-/// blocks live in the registry of sema_match.rs and are visited through it.
-fn visit_program(prog: &mut Program, f: &mut dyn FnMut(&mut Expr)) {
+/// What the visitor hands out.
+enum Node<'a> {
+    Expr(&'a mut Expr),
+    Stmt(&'a mut Stmt),
+}
+
+/// Every expression of every function, children first, and every statement,
+/// before its children; `match` arms and value blocks live in the registry of
+/// sema_match.rs and are visited through it.
+fn visit_program(prog: &mut Program, f: &mut dyn FnMut(Node)) {
     for func in prog.funcs.iter_mut() {
         visit_block(&mut func.body, f);
     }
 }
 
-fn visit_block(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
+fn visit_block(b: &mut Block, f: &mut dyn FnMut(Node)) {
     for s in b.stmts.iter_mut() {
         visit_stmt(s, f);
     }
 }
 
-fn visit_stmt(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
+fn visit_stmt(s: &mut Stmt, f: &mut dyn FnMut(Node)) {
+    f(Node::Stmt(s));
     match s {
         Stmt::Let { init, .. } => visit(init, f),
         Stmt::Assign { target, value, .. } | Stmt::AssignOp { target, value, .. } => {
@@ -276,7 +335,7 @@ fn visit_stmt(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
     }
 }
 
-fn visit(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+fn visit(e: &mut Expr, f: &mut dyn FnMut(Node)) {
     let registered = match &e.kind {
         ExprKind::Call(name, _, _) => match_index_of(name),
         _ => None,
@@ -292,5 +351,5 @@ fn visit(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
     } else {
         crate::ast::walk::children_mut(e, &mut |child| visit(child, f));
     }
-    f(e);
+    f(Node::Expr(e));
 }

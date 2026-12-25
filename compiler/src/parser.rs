@@ -63,6 +63,8 @@ pub(crate) struct Parser<'a> {
     /// (`__tup#<k>#<n>`); `lib/firnc1/parser.fi` counts the same way, so the
     /// two syntax trees carry the same names.
     pub(crate) tup_seq: u32,
+    /// local functions of the blocks being parsed (localfn.rs)
+    pub(crate) local_fns: crate::localfn::LocalFns,
     /// parameters written as patterns, bound at the start of the body
     pub(crate) param_pats: Vec<crate::tuple_sugar::ParamPattern>,
     /// r725 -- `e?` on an Option: hidden `let __q#L_C = e` + early `return opt_none[U]()`
@@ -1407,6 +1409,7 @@ impl<'a> Parser<'a> {
             TokKind::Ident(name) => {
                 let sp = self.bump();
                 let (name, sp) = self.qualify(name, sp);
+                let name = self.local_fns.resolve(name);
                 if self.at(&TokKind::LBrace) && !self.no_struct_lit {
                     return crate::struct_lit::parse(self, name, sp);
                 }
@@ -1440,12 +1443,14 @@ impl<'a> Parser<'a> {
         // r751: statements hoisted by the condition in front of this block (`if f(<comprehension>) {`)
         // belong in front of the statement that owns the block, not into it
         let outer_hoist = std::mem::take(&mut self.hoist);
+        let local_mark = self.local_fns.mark();
         let mut stmts = Vec::new();
         self.block_stmts(&mut stmts);
         let end = self.span();
         self.eat(&TokKind::RBrace);
         self.depth -= 1;
         self.hoist = outer_hoist;
+        self.local_fns.release(local_mark);
         Block { stmts, span: Parser::join(start, end), end }
     }
 
@@ -1662,6 +1667,10 @@ impl<'a> Parser<'a> {
         if let Some(s) = crate::sema_match::hook_stmt(self) {
             return s;
         }
+        // HOOK localfn: a local `fn`, `_ = e`
+        if let Some(s) = crate::localfn::hook_stmt(self) {
+            return s;
+        }
         match self.kind().clone() {
             TokKind::KwLet | TokKind::KwVar => self.let_stmt(),
             TokKind::KwIf => self.if_stmt(),
@@ -1869,7 +1878,10 @@ impl<'a> Parser<'a> {
             return self.let_tuple(start, mutable, &kw);
         }
         let name = match self.ident(&format!("after '{}'", kw)) {
-            Some((n, _)) => n,
+            Some((n, at)) => {
+                crate::localfn::reject_shadow(self, &n, at);
+                n
+            }
             None => {
                 self.recovering = false;
                 self.sync_stmt();
@@ -2503,7 +2515,7 @@ compute it",
             && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::KwFn))
     }
 
-    fn fn_decl(&mut self, prog: &mut Program) {
+    pub(crate) fn fn_decl(&mut self, prog: &mut Program) {
         let is_const = self.at_const_fn();
         if is_const {
             self.bump();
@@ -2636,6 +2648,7 @@ compute it",
                 break;
             }
             let before = self.pos;
+            let private = crate::privacy::eat(self);
             let (fname, fspan) = match self.ident("for a struct field") {
                 Some(x) => x,
                 None => break,
@@ -2647,6 +2660,9 @@ compute it",
                 Some(t) => t,
                 None => break,
             };
+            if private {
+                crate::privacy::declare(fspan);
+            }
             fields.push((fname, ty, fspan));
             self.eat(&TokKind::Comma);
             if self.pos == before {
@@ -3300,7 +3316,7 @@ impl<'a> Parser<'a> {
         }
         source.extend(raw.iter());
         let toks = crate::lexer::lex_fragment(&source, self.file, self.dg);
-        in_expr(&toks, self.dg, self.file, &self.modules, &mut self.next_id, &mut self.hoist)
+        in_expr(&toks, self.dg, self.file, &self.modules, &self.local_fns, &mut self.next_id, &mut self.hoist)
     }
 
     /// Help for the error message above: a span built from single parts.
@@ -3319,6 +3335,7 @@ fn in_expr(
     dg: &mut Diags,
     file: u32,
     modules: &HashSet<String>,
+    local_fns: &crate::localfn::LocalFns,
     next_id: &mut u32,
     hoist: &mut Vec<Stmt>,
 ) -> Option<Expr> {
@@ -3341,7 +3358,8 @@ fn in_expr(
         after: Vec::new(),
         pending_pattern: None,
         tup_seq: 0,
-            param_pats: Vec::new(),
+        local_fns: local_fns.names_only(),
+        param_pats: Vec::new(),
         qpend: Vec::new(),
         comp_leaf: None,
         comp_for_pair: false,
@@ -3395,6 +3413,7 @@ pub fn parse_module(toks: &[Token], dg: &mut Diags, file: u32, base_id: u32) -> 
     crate::sema_generic::hook_prescan(toks);
     let mut p = Parser::new(toks, dg, file, base_id);
     let mut prog = p.program();
+    crate::localfn::drain(&mut p, &mut prog);
     crate::asyncfn::expand(&mut prog, p.dg);
     if !p.hoist.is_empty() {
         // f"..." at ITEM level (say in a `const`): there is no
@@ -3436,7 +3455,8 @@ impl<'a> Parser<'a> {
             after: Vec::new(),
         pending_pattern: None,
             tup_seq: 0,
-            param_pats: Vec::new(),
+            local_fns: Default::default(),
+        param_pats: Vec::new(),
             qpend: Vec::new(),
             comp_leaf: None,
             comp_for_pair: false,

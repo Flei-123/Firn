@@ -43,6 +43,11 @@ load), `oncall` (methods made per call). Twin of `compiler/src/forloop/`; tests
 Text and `char`: `chartype.fi`, `holes.fi`, `printany.fi`, `textloop.fi`, `loopscan.fi` (twins of the modules of
 the same purpose in `compiler/src`, see its README); gate `tools/langprobe/text.probe`.
 
+Keys and small comfort: `indexsugar.fi` (`a[i]`, `a[i] = v`, `a op= b`, the
+`std.map` key intrinsics; called from `sema.fi`), `localfn.fi` and `privacy.fi`
+(`fn` in `fn` and `priv`; filled by `parser.fi`). Tests: `tests/764*.fi`,
+`tests/neg/765*.fi`.
+
 Gates: `tools/diff_c0c1.sh` (includes `tools/firnc1_debt.sh`, the ratchet of
 skipped tests), `tools/fixpoint.sh`, and the `tools/*_compare.sh` scripts that
 compare each stage with firnc0.

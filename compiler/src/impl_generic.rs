@@ -115,7 +115,7 @@ fn items(p: &mut Parser, block: &Block, defined: &mut HashSet<String>) -> bool {
             }
             continue;
         }
-        if !p.at(&TokKind::KwFn) && !p.at_unsafe_fn() {
+        if !p.at(&TokKind::KwFn) && !p.at_unsafe_fn() && !crate::privacy::at_priv(p) {
             p.error_here(format!("expected 'fn' in an impl block, found '{}'", p.kind().text()));
             return false;
         }

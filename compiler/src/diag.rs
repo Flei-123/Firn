@@ -86,6 +86,8 @@ pub struct Diags {
     items: Vec<Diag>,
     /// Upper bound, so that broken input cannot produce a flood of errors.
     max: usize,
+    /// A type check only asked for types: whatever it says is thrown away.
+    probe: bool,
 }
 
 const TABWIDTH: usize = 4;
@@ -105,11 +107,23 @@ fn expand_tabs(s: &str) -> String {
 }
 
 impl Diags {
+    /// The collector of a throwaway type check.
+    pub(crate) fn probe() -> Diags {
+        let mut d = Diags::new("<probe>", "");
+        d.probe = true;
+        d
+    }
+
+    pub(crate) fn is_probe(&self) -> bool {
+        self.probe
+    }
+
     pub fn new(file: &str, src: &str) -> Diags {
         let mut d = Diags {
             files: Vec::new(),
             items: Vec::new(),
             max: 40,
+            probe: false,
         };
         d.add_file(file, src);
         d

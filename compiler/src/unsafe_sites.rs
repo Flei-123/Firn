@@ -12,7 +12,7 @@ use crate::types::Type;
 
 impl Checker<'_> {
     pub(crate) fn require_unsafe(&mut self, span: Span, what: &str) {
-        if self.unsafe_depth > 0 || !crate::unsafety::in_scope(span.file, self.dg.file_name(span.file)) {
+        if self.dg.is_probe() || self.unsafe_depth > 0 || !crate::unsafety::in_scope(span.file, self.dg.file_name(span.file)) {
             return;
         }
         match crate::unsafety::mode() {
@@ -36,7 +36,7 @@ impl Checker<'_> {
 
     /// A read or write of what `ptr` points at.
     pub(crate) fn require_unsafe_deref(&mut self, ptr: &Expr, span: Span) {
-        if !self.is_borrowed(ptr) {
+        if !self.is_borrowed(ptr) && !crate::opexpand::is_generated_place(ptr) {
             self.require_unsafe(span, "dereferencing a raw pointer");
         }
     }

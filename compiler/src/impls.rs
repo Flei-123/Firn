@@ -282,7 +282,7 @@ fn impl_decl(p: &mut Parser, prog: &mut Program, is_for: bool) {
             }
             continue;
         }
-        if !p.at(&TokKind::KwFn) && !p.at_unsafe_fn() {
+        if !p.at(&TokKind::KwFn) && !p.at_unsafe_fn() && !crate::privacy::at_priv(p) {
             p.error_here(format!(
                 "expected 'fn' in an impl block, found '{}'",
                 p.kind().text()
@@ -331,11 +331,15 @@ pub(crate) fn method(
     tsp: Span,
     is_for: bool,
 ) -> Option<(FnDecl, Vec<TyParam>)> {
+    let private = crate::privacy::eat(p);
     let is_unsafe = p.at_unsafe_fn();
     if is_unsafe {
         p.bump();
     }
     let start = p.bump(); // 'fn'
+    if private {
+        crate::privacy::declare(start);
+    }
     let name = match p.ident("after 'fn' in an impl block") {
         Some((n, _)) => n,
         None => {
@@ -1083,6 +1087,7 @@ pub(crate) fn hook_call(
     };
     let display = format!("{}.{}", prefix, method);
     log_note(recv.id, &full);
+    crate::privacy::check_method(ck.dg, &full, &display, nspan);
     // Adapt the receiver — the only automatism at the call site.
     match sig.params.first() {
         Some(t) if !t.is_ptr() && is_ptr => {

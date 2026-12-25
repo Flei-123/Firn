@@ -573,7 +573,7 @@ pub fn apply(prog: &mut Program, dg: &mut Diags) {
 
 /// Runs the type checker over the unfinished program and throws its messages away.
 fn ask_checker(prog: &Program) -> Probe {
-    let mut scratch = Diags::new("<probe>", "");
+    let mut scratch = Diags::probe();
     crate::impls::log_begin();
     crate::fnval::log_results_begin();
     crate::gc::preserved(|| {

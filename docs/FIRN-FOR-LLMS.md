@@ -24,7 +24,7 @@ describe the language before the generics-inference (C2) work lands.
 13. f-string holes cannot contain `"`, `{` or `}`: compute the value first, then interpolate a plain name.
 14. Ranges are `0..n` (exclusive) and `0..=n` (inclusive); `for i in 0..n { .. }`; `for x in v { .. }` walks a `Vec`, a map, a set or an iterator (section 7.1).
 15. `Vec`, `Map`, `Set` need no import. `Vec[T].new()` then `v.push(x)`; `v.len()` is `usize`; `v.get(i)` returns `0` when out of range.
-16. Map and Set keys must be integers (scalar types). For text keys use `std.dict` (`Dict[V]`).
+16. `Map`/`Set` keys are any type with `eq` and `hash`: numbers, `bool`, `char`, `str`, tuples and `#[derive(Eq, Hash)]` types. A `str` key is stored as a view; for keys built at run time use `Dict[V]` (`std.dict`), which copies them.
 17. `Vec` and `rt.Buf` are MOVE-ONLY: `let w = v`, passing `v` by value, and `",".join(v)` consume `v`. Pass `&v` to lend it.
 18. A parameter written `x: &T` is a read-only loan, `x: inout T` is a mutable loan that the caller must write as `inout x`.
 19. Integer arithmetic overflow panics in dev and release-safe builds; use `+%` `-%` `*%` for wrapping.
@@ -235,7 +235,8 @@ ABAB
 - The last expression is NOT an implicit return: write `return`. (Only `if`/`match` used as an expression produce a value, section 7.)
 - Parameters are immutable inside the function. Default values must be constants; named arguments follow positional ones. Works for functions, methods, `Type.function(..)` and generic functions/methods (not for function values, closures or `impl I for T`).
 - Overloading does not exist: one name, one function per scope.
-- There are no nested functions; use a top-level `fn` or a closure (section 5).
+- A `fn` inside a function body is allowed and captures nothing (use a closure for that, section 5). It is visible from its declaration to the end of the block, may call itself, and takes no type parameters.
+- `_ = f()` drops a result on purpose, also an error union.
 - A function that returns nothing has no `->`. `main` takes no parameters and returns nothing, `i32`, `E!()` or `E!i32` (section 9.1).
 
 ```firn-error
@@ -396,6 +397,37 @@ fn main() {
 ```output
 32 4
 [0] []
+```
+
+### 6.1a Operators, `[]` and private members
+
+| written | method called on the left operand |
+|---|---|
+| `a + b`, `-`, `*`, `/` | `add`, `sub`, `mul`, `div` |
+| `%`, `&`, `\|`, `^`, `<<`, `>>` | `rem`, `bitand`, `bitor`, `bitxor`, `shl`, `shr` |
+| `a += b` (every operator) | `add_assign(*self, b)` if it exists, else `a = a + b` |
+| `a[i]` / `a[i] = v` | `index(i)` / `set_index(i, v)` |
+
+`priv` in front of a field or method makes it usable only inside the declaring module (the default is public).
+
+```firn
+struct Ring { priv slots: [i32; 4] }
+
+impl Ring {
+    fn index(*self, i: usize) -> i32 { return self.slots[i % 4] }
+    fn set_index(*mut self, i: usize, v: i32) { self.slots[i % 4] = v }
+}
+
+fn main() {
+    var r = Ring { slots: [0, 0, 0, 0] }
+    r[1] = 9
+    r[5] += 1
+    println(f"{r[1]}")
+}
+```
+
+```output
+10
 ```
 
 - Field syntax is `name: Type,`. Not `var x: i32;`, not `pub`.
@@ -1076,10 +1108,11 @@ fn main() {
 | `sort()`, `min()`, `max()` | `T` with `Ord`: numbers and `str` (byte order) |
 | `v[i]`, `v[i].field` | every `T` |
 
-| Map[K, V] / Set[K] (K and V scalar) | |
+| Map[K, V] / Set[K] (K: any type with `eq` and `hash`) | |
 |---|---|
 | `Map[K, V].new()`, `set(k, v)`, `get(k)`, `get_or(k, d)`, `has(k)`, `remove(k)`, `keys()`, `values()`, `len()`, `clear()` | `keys()`/`values()` return a NEW `Vec` |
 | `Set[K].new()`, `add(k)` (true if new), `has(k)`, `remove(k)`, `len()`, `clear()` | |
+| `m[k]`, `m[k] = v`, `m[k] += v`, `m.get_opt(k) -> Option[V]`, `let m: Map[str, i32] = {"a": 1}`, `let s: Set[str] = {"a"}` | `m[k]` panics when the key is missing |
 
 Helpers taking pointers (`import std.vec`/`std.vecfn`): `vec_sort_by[T](&v, less)`, `vec_filter[T](&v, pred, &out)`, `vec_map[T, U](&v, f, &out)`, `vec_sum[T](&v)`, `vec_any`, `vec_all`, `vec_min_by`. Callbacks receive POINTERS to elements (`fn(*T) -> bool`); a lambda parameter dereferences automatically.
 
@@ -1123,16 +1156,43 @@ al 41
 
 Pitfalls:
 
-- `Map[str, i32]` does not exist: keys are scalars. Use `Dict[V]` from `std.dict` for text keys.
+- A `V` that moves (`Vec`, ..) has no `get`/`get_opt`/`values()`: borrow the place with `&m[k]`. A value that is overwritten or removed is not destroyed.
+- `m.get(k)` of a missing key is `0` for numbers, `bool` and pointers and panics for every other `V`.
 - `for k in m.keys()` and `let ks = m.keys()` followed by `for` can fail with "cannot tell the element type": annotate `let keys: Vec[u32] = m.keys()`.
 - Arrays `[T; N]` have no `.len()`; remember the size in a `const`.
 - `Vec` has no `iter()`; `map`/`filter` take a closure and return a new `Vec` (section 5.1).
 - `v.push(x)` returns `bool` (false when allocation fails); you may ignore it.
 
-```firn-error
-// error: unknown function 'Map__str_i32__new'
+```firn
+#[derive(Eq, Hash)]
+struct Cell { x: i32, y: i32 }
+
 fn main() {
-    let m = Map[str, i32].new()
+    var ages: Map[str, i32] = {"ann": 30}
+    ages["bob"] = 41
+    ages["ann"] += 1
+    var walls: Set[Cell] = {}
+    walls.add(Cell { x: 1, y: 2 })
+    var hits: Map[(i32, i32), i32] = {}
+    hits[(0, 1)] = 7
+    let ann = ages["ann"]
+    let wall = walls.has(Cell { x: 1, y: 2 })
+    let at = (0, 1)
+    println(f"{ann} {ages.get_opt("eve").is_some()} {wall} {hits[at]}")
+}
+```
+
+```output
+31 false true 7
+```
+
+```firn-error
+// error: a 'Map' or 'Set' key needs eq and hash, 'Id' has none
+struct Id { n: i32 }
+
+fn main() {
+    var m: Map[Id, i32] = {}
+    m[Id { n: 1 }] = 2
 }
 ```
 
@@ -1621,7 +1681,6 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 | `s[0]` on `str` | no char indexing | `s.char_at(i)` (characters), `s.substring(start, count)` (bytes); a byte window is `s[1..3]` (section 11.2) |
 | `v.chunks(n)`, `v.windows(n)`, `v[a..b].to_vec()` | not available | a `while off < v.len()` loop with `v[off..end]` (section 11.2) |
 | `b'0'`, `b'a'..=b'z'` | works (ASCII only) | an untyped integer literal |
-| `d = {"a": 1}`, `Map[str, i32]` | map keys are scalars | `Dict[i32]` from `std.dict`, or integer keys |
 | `lambda x: x + 1` / `\|x\| x + 1` without context | an untyped parameter needs a known `fn` type | type it: `let f = \|x: i32\| x + 1` or `let f: fn(i32) -> i32 = \|x\| x + 1` |
 | `x = y = 0`, `i++` inside an expression | statements only | separate lines |
 | `a, b = b, a` | needs parentheses | `(a, b) = (b, a)` |
@@ -1638,13 +1697,6 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 // error: generic function 'opt_none' needs type arguments
 fn main() {
     let o = None
-}
-```
-
-```firn-error
-// error: is only allowed at top level
-fn main() {
-    fn inner() -> i32 { return 1 }
 }
 ```
 
