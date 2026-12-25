@@ -326,7 +326,7 @@ What running such an entry does: `f(ud, owner, verb, cx)`, `ud` the App's pointe
 
 ### `fn set_language(a: *mut App, lang: str)`
 
-"en" or "de": the language of the standard entries (the built-in catalogs).
+"en", "de" or "ar": the language of every built-in text (fui.uistr, all windows); Arabic also lays the window out right to left.
 
 ### `fn std_edit(a: *mut App)`
 

@@ -20,6 +20,11 @@ One module per control or tight family under `controls/` (see
 File names say what a module does, never which work round wrote it
 (`tools/fui/check_module_names.sh`).
 
+## Texts
+
+`uistr.fi` is the one catalogue of built-in texts (`locale/`, see `locale/README.md`); shared words are in
+`uiwords.fi`. `uistr.set_lang` switches at run time, `ar` also mirrors the layout.
+
 ## Tokens
 
 - `ds_tokens_signin.fi` — sign-in and lock screen colours (flat backdrop
