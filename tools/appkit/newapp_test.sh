@@ -146,8 +146,10 @@ if [ -d "${NDK:-/root/android-ndk-min}" ] && [ -n "$AAPT2" ] && command -v keyto
     APK6=$W/p6/oneapp/dist/android/oneapp-x86_64.apk
     if [ -s "$APK6" ]; then
         "$AAPT2" dump badging "$APK6" 2>/dev/null | grep -q "package: name='com.fleitec.fui.oneapp'" && ok "the apk carries the app id" || bad "apk package name"
-        unzip -l "$APK6" 2>/dev/null | grep -q 'lib/x86_64/libfirnapp.so' && ok "the apk has the native library" || bad "apk native library"
-        unzip -l "$APK6" 2>/dev/null | grep -q 'assets/greeting.json' && ok "the data file is an apk asset" || bad "apk asset"
+        # Read whole: `unzip | grep -q` fails under pipefail when grep leaves before unzip is done.
+        APK6_FILES=$(unzip -l "$APK6" 2>/dev/null)
+        grep -q 'lib/x86_64/libfirnapp.so' <<<"$APK6_FILES" && ok "the apk has the native library" || bad "apk native library"
+        grep -q 'assets/greeting.json' <<<"$APK6_FILES" && ok "the data file is an apk asset" || bad "apk asset"
     fi
 else
     echo "  --    no Android NDK / SDK build tools / keytool: the android target is not built"
