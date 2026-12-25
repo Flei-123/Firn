@@ -17,18 +17,13 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { Worker } from 'node:worker_threads';
+import { Exit, endProgram, newExitCell, untilProgramEnds } from './program_exit.mjs';
 import { servicesHost } from './services_host.mjs';
 
 const file = process.argv[2];
 if (!file) {
     process.stderr.write('usage: node run.mjs prog.wasm\n');
     process.exit(2);
-}
-
-// `exit` unwinds the WebAssembly stack by throwing this; nothing else
-// throws it, so a caught one is always a clean end.
-class Exit {
-    constructor(code) { this.code = code; }
 }
 
 let memory = null;
@@ -38,6 +33,7 @@ const bytes = (p, n) => new Uint8Array(memory.buffer, p >>> 0, n >>> 0);
 const isShared = () => typeof SharedArrayBuffer !== 'undefined' && memory && memory.buffer instanceof SharedArrayBuffer;
 const t0 = process.hrtime.bigint();
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
+const exitCell = newExitCell();
 
 // Reads the memory import descriptor from section 2 of a WASM binary so hosts
 // can allocate shared linear memory with the exact initial/maximum page bounds.
@@ -123,7 +119,7 @@ const firn = {
         }
     },
     exit(code) {
-        throw new Exit(code);
+        endProgram(exitCell, code);
     },
     // clock_ns(clock) -> nanoseconds. CLOCK_REALTIME (0) is the wall clock;
     // every other clock (monotonic, process and thread CPU time) is the
@@ -159,6 +155,7 @@ const firn = {
                     stackTop: stackTop >>> 0,
                     ctid: ctid >>> 0,
                     t0Ns: t0.toString(),
+                    exitCell,
                 },
             });
             activeWorkers.add(w);
@@ -210,7 +207,7 @@ try {
     }
     compiledMod = await WebAssembly.compile(raw);
     const instance = await WebAssembly.instantiate(compiledMod, {
-        firn,
+        firn: untilProgramEnds(exitCell, firn),
         env: new Proxy(envBase, {
             get(target, name) {
                 if (name in target) return target[name];
