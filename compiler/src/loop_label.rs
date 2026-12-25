@@ -40,12 +40,7 @@ impl<'a> Parser<'a> {
         let at = self.bump();
         match self.labels.iter().rev().find(|(n, _)| *n == name) {
             Some(&(_, depth)) => {
-                let levels = self.loop_depth.saturating_sub(depth);
-                // The state machine of an `async fn` knows one loop target only.
-                if levels > 0 && self.in_async {
-                    self.dg.error(at, "a jump to an outer loop is not supported in 'async fn' yet");
-                }
-                levels
+                self.loop_depth.saturating_sub(depth)
             }
             None => {
                 let note = format!("write '{}: for ..' or '{}: while ..' in front of the loop", name, name);

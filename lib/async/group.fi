@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/async/group.fi -- one future that waits for `need` of several (race, join, timeout).
+
+import std.rt
+import async.coro
+
+export { wait }
+
+// block: [group head, futures still needed, count], then one record per child
+// [block, index, child head]; a child's waiter gets the address of its record.
+const HDR_WORDS: usize = 3
+const REC_WORDS: usize = 3
+// the value of a future follows its 64 byte head
+const VAL_OFFSET: u64 = 64
+
+fn peek(p: u64, k: usize) -> u64 {
+    unsafe {
+        return *((p + (k * 8) as u64) as *mut u64)
+    }
+}
+
+fn poke(p: u64, k: usize, v: u64) {
+    unsafe {
+        *((p + (k * 8) as u64) as *mut u64) = v
+    }
+}
+
+fn record(block: u64, i: usize) -> u64 {
+    return block + ((HDR_WORDS + i * REC_WORDS) * 8) as u64
+}
+
+fn bytes_of(block: u64) -> usize {
+    return (HDR_WORDS + peek(block, 2) as usize * REC_WORDS) * 8
+}
+
+// `kids` points at `n` future addresses. The result is a `Fut[i64]`: the index
+// of the child that brought the count to `need`.
+fn wait(kids: u64, n: usize, need: usize) -> u64 {
+    let head: u64 = coro.head_alloc(8)
+    if need == 0 {
+        coro.complete(head)
+        return head
+    }
+    let block: u64 = rt.heap_alloc((HDR_WORDS + n * REC_WORDS) * 8)
+    poke(block, 0, head)
+    poke(block, 1, need as u64)
+    poke(block, 2, n as u64)
+    coro.set_hook(head, unhook as u64, block, 0)
+    var i: usize = 0
+    while i < n {
+        let r: u64 = record(block, i)
+        poke(r, 0, block)
+        poke(r, 1, i as u64)
+        poke(r, 2, peek(kids, i))
+        i += 1
+    }
+    attach(block, n)
+    return head
+}
+
+fn attach(block: u64, n: usize) {
+    var i: usize = 0
+    while i < n {
+        let r: u64 = record(block, i)
+        let child: u64 = peek(r, 2)
+        if !coro.is_done(child) {
+            coro.set_waiter(child, child_done as u64, r)
+        }
+        i += 1
+    }
+    i = 0
+    while i < n {
+        let child: u64 = peek(record(block, i), 2)
+        if coro.is_done(child) && count(block, i) {
+            return
+        }
+        i += 1
+    }
+}
+
+fn child_done(r: u64) {
+    let block: u64 = peek(r, 0)
+    let done: bool = count(block, peek(r, 1) as usize)
+}
+
+// true: that was the last one needed, the group is complete and `block` is gone.
+fn count(block: u64, index: usize) -> bool {
+    let left: u64 = peek(block, 1) - 1
+    poke(block, 1, left)
+    if left != 0 {
+        return false
+    }
+    let head: u64 = peek(block, 0)
+    detach(block)
+    rt.heap_free(block, bytes_of(block))
+    poke(head + VAL_OFFSET, 0, index as u64)
+    coro.complete(head)
+    return true
+}
+
+// The children that are still running must not call into a group that is gone.
+fn detach(block: u64) {
+    let n: usize = peek(block, 2) as usize
+    var i: usize = 0
+    while i < n {
+        let child: u64 = peek(record(block, i), 2)
+        if !coro.is_done(child) {
+            coro.set_waiter(child, 0, 0)
+        }
+        i += 1
+    }
+}
+
+fn unhook(head: u64) {
+    unsafe {
+        let h: *mut coro.Head = head as *mut coro.Head
+        let block: u64 = (*h).a
+        detach(block)
+        rt.heap_free(block, bytes_of(block))
+    }
+}

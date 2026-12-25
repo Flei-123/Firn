@@ -22,7 +22,7 @@ mod source;
 pub(crate) use adapt::{is_adapter, wrap};
 pub(crate) use check::take_sources;
 pub(crate) use head::{over_name, over_pattern, range_value};
-pub(crate) use resolve::{assume_sequence, resolve};
+pub(crate) use resolve::resolve;
 pub(crate) use source::{walked_mut, Facts, Source};
 
 use crate::ast::{Block, Expr, ExprKind, Stmt};

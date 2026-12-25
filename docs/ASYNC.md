@@ -1,8 +1,8 @@
 # Async IO (`lib/async`)
 
 One thread waits for many sockets, timers and posted work, and calls a
-function when something is ready. Callback API; `async fn` / `.await` on top
-of it (section "async fn and .await" below). Built for
+function when something is ready. `async fn` / `.await` sits on top of the callback
+API (section "async fn and .await" below). Built for
 programs like FleiLauncher: a window that must stay responsive while it
 downloads, talks to a server over TLS and keeps a WebSocket open.
 
@@ -203,61 +203,52 @@ build level; 2122 takes 17 s of the `--no-opt` level).
   `select.poll` (12 lines, 3 build stages). Loopback TCP only.
 * Capturing closures as callbacks: `async.fnpin` keeps the closure record alive (see docs/CLOSURES.md).
 
-## async fn and .await (r1563, 20.11.2026)
-
-Inventory before this round: `async.loop`, `stream`, `ahttp`, `wsc`, `adns`,
-`post` were callback-only (`fn(.., ud: u64)`); `fnpin` kept capturing closures
-alive; there was no future type. SPEC section 7 had decided against an
-`async` colour; the Boss reversed that for r1563 (additive, no existing
-program changes meaning).
+## async fn and .await (r1563, r1474)
 
 ```
-import async.loop
 import async.fut
 
-async fn add_later(l: *mut loop.Loop, a: i32, b: i32, ms: i64) -> i32 {
-    let w: bool = fut.sleep_ms(l, ms).await
+async fn add_later(a: i32, b: i32, ms: i64) -> i32 {
+    fut.sleep(ms).await
     return a + b
 }
 
-async fn total(l: *mut loop.Loop) -> i32 {
-    let fa: *mut Fut[i32] = add_later(l, 1, 2, 30)     // starts at once
-    let fb: *mut Fut[i32] = add_later(l, 3, 4, 10)     // runs in parallel
-    let x: i32 = fa.await
-    let y = fb.await                                     // type from `fb`
-    return x * 10 + y
+async fn main() {
+    let slow: Fut[i32] = add_later(1, 2, 30)          // starts at once
+    let fast = add_later(3, 4, 10)                    // runs at the same time
+    println(f"{fut.race(slow, fast).await}")          // 7; `slow` is cancelled
 }
-
-let r: i32 = fut.block_on[i32](&l, total(&l))
 ```
 
-* `async fn f(..) -> T` is a function returning `*mut Fut[T]` (`lib/async/fut.fi`). The call runs the body
-  up to the first unfinished `.await` and returns the future; later steps run from the loop (timer / watch callbacks).
-* `Fut[T]`: `done`, value, ONE waiter. `fut_new/fut_set/fut_ready/fut_wait/fut_take`, `sleep_ms(l, ms)`,
-  `block_on[T](l, f)` (runs `loop.run_once` until done), `block_on_unit`. `fut_take` / `.await` consume the future.
-  Futures start eagerly, so `let a = f(); let b = g(); a.await; b.await` is the join.
-* Lowering (both compilers: `compiler/src/asyncfn/` and `lib/firnc1/async*.fi`, at the end of module parsing,
-  before mono/sema; no backend change): the body is cut into states at every `.await`, at `break`/`continue` and
-  where control flow containing an `.await` forks or joins; each state is a function `__af_NAME_sK(fr) -> T`. The
-  frame is a tracked heap struct (`std.gcobj`, scanned by the collector) holding the parameters, the awaited
-  futures and every local that another state names; the driver `__af_NAME_run(ud)` runs states until the body
-  returns or an awaited future is unfinished, and then registers itself as its waiter. Locals are reloaded from
-  the frame at the start of a state and stored before it is left (user statements keep their spans).
-* Allowed await positions: `let|var x[: T] = e.await`, `x = e.await`, `e.await`, `return e.await`, at any depth
-  of `if` / `while` / `for` / blocks of the async body (r1619, 23.12.2026), including `while` conditions and
-  `break` / `continue`. The result type comes from the annotation, or from `e` when it is a call of an `async fn` /
-  `-> *mut Fut[T]` function of the same module, or a variable declared `*mut Fut[T]`; otherwise error with help.
-  A local used after an `.await` needs a type (`let x: T`). A split `for` needs a typed bound
-  (`0 as usize..n`, a typed local, or two integer literals).
-* Errors: `.await` outside an `async fn`; `.await` in `defer`, the right side of `&&` / `||` or another position
-  that cannot be split ("not supported in this position"); async fn without result type, with `&`/`inout`/default
-  parameters.
-* Sub-expressions (20.11.2026): an `.await` inside a call argument, operator operand, struct/array element, cast, index, the condition of an `if` / `while`, a `for` bound or nested in another `.await` is hoisted into a temporary `let __awN = e.await` before the statement (`asyncfn/hoist.rs`, `asynchoist.fi`); all awaits of one statement run first, in source order, BEFORE its other operands. Not hoisted: the right side of `&&` / `||`, `if` expression branches, lambdas.
-* HONEST limits: no `defer`/`?` across an await (a `defer` in an async body runs at the end of the state it is
-  in, not of the function); pointers to locals must not live across an await; one waiter per future (no
-  `select`/`race`/`join_all` yet); a future that is never awaited or taken leaks its cell; passing `&local` into
-  an async fn trips the escape check on purpose (the frame outlives the caller: `#[allow_escape]` on the caller);
-  the HTTP/WebSocket clients have no `Fut` adapters yet; generic and `impl` async fns are not done.
-* Tests: `tests/6770_async_basic.fi` (parallel timers, three await forms), `tests/6773_async_locals.fi`
-  (locals, `var`, assign form, discard form, early return, no-await async fn), `tests/6798_async_subexpr.fi`,
-  `tests/7190_async_control_flow.fi`, `tests/neg/async_await_{outside,position,untyped}.fi`.
+* `async fn f(..) -> T` returns a `Fut[T]`. The call runs the body up to its first unfinished `.await`;
+  the loop runs the rest. Generic `async fn` and `async fn` in `impl` blocks work.
+* `async fn main()` takes no parameters and may return `i32`. It needs `import async.fut`.
+* **The loop.** Each thread has one ambient loop (`fut.ambient()`), made on first use; `fut.sleep(ms)` and the
+  combinators use it. A worker thread frees it with `fut.shutdown()`. The forms with an explicit loop
+  (`fut.sleep_ms(l, ms)`, `fut.block_on[T](l, f)`, `block_on_unit`) are thin callers of the same code;
+  `block_on` also serves the thread's own loop while it runs `l`.
+* **Combinators.** `fut.race(a, b) -> T` (first one wins), `fut.join(a, b) -> (A, B)`,
+  `fut.join_all(Vec[Fut[T]]) -> Vec[T]`, `fut.timeout(ms, f) -> Option[T]`.
+* **Cost.** Firn has no thread-local variables, so the loop and the running coroutine are found by thread id:
+  one `gettid` each time a coroutine is entered or resumed and one as its body starts. An `.await` itself
+  makes no system call.
+* **Worker threads.** Each thread has its own loop. A thread that used it calls `fut.shutdown()` before it
+  ends; at most 256 threads can hold one at the same time.
+* **Ownership.** `.await`, `block_on`, `fut_take`, `cancel` and the combinators consume the future. A future
+  that is never awaited or cancelled runs to its end and keeps its memory.
+* **Cancellation.** A future that loses a race or a timeout, or that is given to `fut.cancel[T](f)`, stops at
+  once: the await it is waiting in cancels its own child first, then the function leaves through its `defer`
+  and `drop`. `errdefer` does not run.
+* **Hand-made futures.** `fut_new[T]()`, `fut_set(f, v)`, and `fut.on_cancel[T](f, cb, ud)`, where `cb(ud)`
+  detaches the source (a timer, a descriptor watch) when the future is cancelled.
+* **`.await`** stands anywhere an expression may stand in an `async fn`, except inside a closure or a `defer`.
+* **Arguments.** `&` and `inout` parameters are refused. A future keeps its arguments: a closure given to an
+  `async fn` gets a GC record, and a function that is not `async` cannot pass the address of a local
+  (`#[allow_escape]` on the caller vouches for it). Inside an `async fn` locals live in the coroutine.
+* **Lowering** (`compiler/src/asyncfn/`, `lib/firnc1/async*.fi`): the body is type checked and lowered like
+  any function; a FIR pass then moves its stack slots into a heap frame the collector scans and cuts it at the
+  suspend points (`lib/async/coro.fi`).
+* Not there: a detached `spawn`, more than one waiter per future, `Fut` adapters for the HTTP and WebSocket
+  clients, `.await` in closures.
+* Tests: `tests/6770`, `6773`, `6798`, `7190`, `7660` (cancellation), `7661` (await positions),
+  `7662` (nothing left after 100,000 races), `tests/neg/async_*.fi`.

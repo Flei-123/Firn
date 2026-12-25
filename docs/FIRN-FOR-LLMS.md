@@ -673,7 +673,7 @@ big six
 - `for x in v` walks a `Vec` (by value for scalars); `for c in s` walks the characters (`char`) of a `str`, `for b in s.bytes()` the bytes. Use `for i in 0..v.len()` for indexes.
 - `for x in e` takes a range, an array, a `Vec` or view, a `str`, a call (`for row in text.split("\n")`), a map or set, or an iterator (section 7.1). A `Vec` returned by the call is not freed; bind it with `let` if you need to free it.
 - A struct literal cannot stand in a `for` head: `let c = Count { n: 3 }` first, then `for x in c`.
-- Labels: `outer: for ..` / `outer: while ..`, then `break outer` / `continue outer` (same line). Not yet inside `async fn`.
+- Labels: `outer: for ..` / `outer: while ..`, then `break outer` / `continue outer` (same line).
 - `x in v` tests membership in a fixed array, `Vec`, `Set`, `Map` (keys), `str` (substring) or any type with `contains`/`has`; negate as `!(x in v)` (there is no `not in`). `a.len()` also works on a fixed array.
 
 ```firn

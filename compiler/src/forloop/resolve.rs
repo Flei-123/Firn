@@ -21,12 +21,6 @@ pub(crate) fn resolve(s: &mut Stmt, facts: &Facts, next_id: &mut u32) -> bool {
     true
 }
 
-/// For passes that run before types exist (`asyncfn`): the marker as a sequence walk.
-pub(crate) fn assume_sequence(mut s: Stmt, next_id: &mut u32) -> Stmt {
-    rewrite(&mut s, Walk::Counted, next_id);
-    s
-}
-
 fn rewrite(s: &mut Stmt, walk: Walk, next_id: &mut u32) {
     let Stmt::For { span, .. } = s else { return };
     let at = *span;

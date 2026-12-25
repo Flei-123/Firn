@@ -513,6 +513,10 @@ impl<'a> Checker<'a> {
 
     /// `true` = the attribute is valid AND implemented at stage 0.
     fn check_one_attr(&mut self, a: &crate::ast::Attr, on_func: bool) -> bool {
+        // the parser's own mark for `async fn`, not an attribute of the language
+        if a.name == crate::asyncfn::MARKER {
+            return true;
+        }
         let info = match crate::attrs::search(&a.name) {
             Some(i) => i,
             None => {
@@ -797,7 +801,8 @@ impl<'a> Checker<'a> {
             None => return, // label declared twice, reported already
         };
         crate::impls::log_enter(&f.name);
-        self.ret = sig.ret.clone();
+        let ret = crate::asyncfn::body_ret(f, &sig.ret, &self.tcx);
+        self.ret = ret.clone();
         self.scopes.clear();
         self.scopes.push(HashMap::default());
         for (p, ty) in f.params.iter().zip(sig.params.iter()) {
@@ -805,17 +810,13 @@ impl<'a> Checker<'a> {
         }
         self.check_block(&f.body, true);
         self.scopes.pop();
-        if sig.ret != Type::Void
-            && !sig.ret.is_error()
-            && !crate::errors::is_unit_union(&sig.ret)
-            && !block_returns(&f.body)
-        {
+        if ret != Type::Void && !ret.is_error() && !crate::errors::is_unit_union(&ret) && !block_returns(&f.body) {
             self.dg.error_note(
                 f.span,
                 format!(
                     "function '{}' reaches the end without 'return' (return type {})",
                     f.name,
-                    self.tcx.name_of(&sig.ret)
+                    self.tcx.name_of(&ret)
                 ),
                 "every path must end with 'return <value>'",
             );
@@ -2055,6 +2056,9 @@ constants declared before it, and '+ - * /'"
 
     fn field_type(&mut self, base: &Type, name: &str, nspan: Span, object: &Expr) -> Type {
         let bspan = object.span;
+        if name == crate::asyncfn::AWAIT {
+            return crate::asyncfn::await_type(self, base, nspan);
+        }
         // HOOK gc: field access through a `Gc[T]` (gc.rs, SPEC 3.5.1). A Gc
         // pointer is followed without `(*p).field` — it is first class.
         if let Some(i) = crate::gc::hook_field_base(base) {
@@ -3542,6 +3546,7 @@ constants declared before it, and '+ - * /'"
             }
             ExprKind::Field(base, name, _) => {
                 let bt = self.probe_d(base, d + 1)?;
+                let name = if name == crate::asyncfn::AWAIT { "val" } else { name.as_str() };
                 // HOOK gc: field access through `Gc[T]` (gc.rs)
                 let idx = match bt {
                     Type::Struct(i) => Some(i),

@@ -554,6 +554,9 @@ impl<'a> Lower<'a> {
                 }
             },
             ExprKind::Unary(ast::UnOp::Deref, inner) => self.lower_expr(inner),
+            ExprKind::Field(base, fname, fspan) if fname == crate::asyncfn::AWAIT => {
+                crate::asyncfn::lower::await_addr(self, base, e, *fspan)
+            }
             ExprKind::Field(base, fname, fspan) => {
                 let bt = self.ty_of(base);
                 let (sidx, baddr) = match &bt {
@@ -2715,7 +2718,7 @@ fn lower_fn(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Func> {
 }
 
 fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Func> {
-    let sig = match info.fns.get(&d.name) {
+    let mut sig = match info.fns.get(&d.name) {
         Some(s) => s.clone(),
         None => {
             dg.error(
@@ -2725,6 +2728,12 @@ fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Fun
             return None;
         }
     };
+    if crate::asyncfn::is_async(d) {
+        // inside the body `return` delivers the value, not the `Fut` callers see
+        sig.ret = crate::asyncfn::body_ret(d, &sig.ret, &info.tcx);
+        let sret = abi::ret_needs_sret(&sig.ret, &info.tcx);
+        crate::asyncfn::lower::note_body(&d.name, info.tcx.size_of(&sig.ret), sret);
+    }
 
     // --- translate the calling convention of abi.rs into FIR parameters ---
     let sret = abi::ret_needs_sret(&sig.ret, &info.tcx);
@@ -3124,6 +3133,10 @@ pub fn lower_reach(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Mo
                 if !own_runtime && crate::own::fir::wants_runtime(&f) {
                     own_runtime = true;
                     refs.extend(crate::own::fir::root_names().iter().filter_map(|s| by_name.get(s.as_str()).copied()));
+                }
+                if crate::asyncfn::lower::is_body(&f.name) {
+                    let used = crate::asyncfn::lower::PASS_RUNTIME;
+                    refs.extend(used.iter().filter_map(|s| by_name.get(*s).copied()));
                 }
                 for j in refs {
                     push(j, &mut queued, &mut stack);

@@ -8,7 +8,7 @@ type of the source is known the marker becomes a concrete loop.
 |---|---|
 | `head.rs` | parser side: builds the marker from `for name in e` / `for (a, b) in e` |
 | `source.rs` | decides from the type how the source is walked |
-| `resolve.rs` | rewrites one marker; called by `lambda.rs` (and `asyncfn/cfg.rs`) |
+| `resolve.rs` | rewrites one marker; called by `lambda.rs` |
 | `counted.rs` | counting loop for arrays, `Vec`, `str`, `enumerate(..)`, `zip(..)` |
 | `drain.rs` | `next` loop for iterators and values with `iter` / `pairs` |
 

@@ -55,6 +55,8 @@ import errview
 import gc
 import iface
 import core
+import asynctype
+import asynclower
 
 export { Lower, low_new, low_free, low_run, low_one, low_error, low_fir, low_unsuitable,
     // what patlower.fi and pattests.fi build on
@@ -62,7 +64,7 @@ export { Lower, low_new, low_free, low_run, low_one, low_error, low_fir, low_uns
     range_on, range_off, create, apply_moves, address, receiver_address, value, values_equal, stmt,
     arm_block, q_size, q_align, ptradd_const, elem_address, current_block, set_block, fail_lowering, switch_start,
     switch_case, switch_end,
-    low_mu_set, low_fe_set, low_gc_set, low_if_set, low_checked_set }
+    low_mu_set, low_fe_set, low_gc_set, low_if_set, low_checked_set, low_bodies }
 
 const NONE: u32 = 4294967295
 
@@ -118,6 +120,8 @@ struct Lower {
     // expression's own position (`ast.expr_pos`), so nothing needs to be
     // tracked here -- only the scratch buffer that builds the sentence.
     msg: rt.Buf
+    // (name, value size, sret) per lowered `async` body, for asyncsplit.fi
+    abodies: Vec[u32]
 }
 
 fn low_new(b: u64, it: u64, sm: u64) -> Lower {
@@ -133,7 +137,7 @@ fn low_new(b: u64, it: u64, sm: u64) -> Lower {
         dr_slot: vec_new[u32](), dr_ty: vec_new[u32](), ms: vec_new[u32](),
         sret: NONE, mu: 0, feh: 0, gcr: 0, ifr: 0, err: 0, unsuitable: false,
         pin_node: NONE, pin_addr: 0,
-        checked: true, msg: rt.buf_new(), tr_size: 0,
+        checked: true, msg: rt.buf_new(), tr_size: 0, abodies: vec_new[u32](),
     }
 }
 
@@ -157,6 +161,7 @@ fn low_free(l: *mut Lower) {
         vec_free[u32](&(*l).d_stmt)
         vec_free[u32](&(*l).d_err)
         vec_free[u32](&(*l).d_limit)
+        vec_free[u32](&(*l).abodies)
         vec_free[u32](&(*l).dr_slot)
         vec_free[u32](&(*l).dr_ty)
         vec_free[u32](&(*l).ms)
@@ -190,6 +195,7 @@ fn ifl(l: *mut Lower) -> *mut iface.If { unsafe { return (*l).ifr as *mut iface.
 fn has_if(l: *mut Lower) -> bool { unsafe { return (*l).ifr != 0 } }
 fn low_unsuitable(l: *mut Lower) -> bool { unsafe { return (*l).unsuitable } }
 fn low_fir(l: *mut Lower) -> *mut fir.Fir { unsafe { return &(*l).f } }
+fn low_bodies(l: *mut Lower) -> *mut Vec[u32] { unsafe { return &(*l).abodies } }
 
 fn tree(l: *mut Lower) -> *mut ast.Tree { unsafe { return (*l).b as *mut ast.Tree } }
 fn sm(l: *mut Lower) -> *mut sema.Sema { unsafe { return (*l).sm as *mut sema.Sema } }
@@ -1231,6 +1237,9 @@ fn address_inner(l: *mut Lower, e: u32) -> u32 {
             return value(l, ast.e_b(b, e))
         }
         if a == ast.E_FIELD {
+            if asynctype.is_await_name(names(l), ast.e_b(b, e)) {
+                return await_address(l, e)
+            }
             let bt: u32 = sema.sema_ty(sm(l), ast.e_a(b, e))
             var si: usize = 0
             var base: u32 = 0
@@ -1798,6 +1807,57 @@ fn elem_address_const(l: *mut Lower, base: u32, gr: u64, i: u64) -> u32 {
 
 fn copymem(l: *mut Lower, target: u32, source: u32, size: u64) {
     push_void(l, fir.O_COPYMEM, fir.T_VOID, target, source, 0, size, 0, 0)
+}
+
+// ----------------------------------------------------------------- async
+
+fn note_async_body(l: *mut Lower, name: u32, value_ty: u32, sret: bool) {
+    unsafe {
+        vec_push[u32](&(*l).abodies, name)
+        vec_push[u32](&(*l).abodies, types.size_of(tf(l), value_ty) as u32)
+        var flag: u32 = 0
+        if sret {
+            flag = 1
+        }
+        vec_push[u32](&(*l).abodies, flag)
+    }
+}
+
+// Leaves through the cleanup without a value of its own.
+fn leave_empty(l: *mut Lower) {
+    defer_to(l, 0)
+    unsafe {
+        let fret: u32 = fir.f_ret_of(&(*l).f, (*l).fi)
+        if (*l).sret != NONE {
+            term(l, fir.TERM_RET, (*l).sret, 0, 0)
+        } else if fret == fir.T_VOID {
+            term(l, fir.TERM_RET, NONE, 0, 0)
+        } else {
+            term(l, fir.TERM_RET, constant(l, fret, 0), 0, 0)
+        }
+    }
+}
+
+// `fut.await`: park, leave if cancelled, else take the value into a slot.
+fn await_address(l: *mut Lower, e: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = tree(l)
+        let base: u32 = ast.e_a(b, e)
+        let fut: u32 = value(l, base)
+        let at: asynclower.AwaitBlocks = asynclower.park(&(*l).f, names(l), (*l).fi, (*l).cur, fut)
+        (*l).cur = at.bail
+        leave_empty(l)
+        (*l).cur = at.ok
+        let t: u32 = sema.sema_ty(sm(l), e)
+        let slot: u32 = alloca(l, q_size(l, t), q_align(l, t))
+        let cell: u32 = types.ty_a(tf(l), sema.sema_ty(sm(l), base))
+        var val: str = "val"
+        let name: u32 = intern.intern_number(names(l), val.p as u64, val.n) as u32
+        let offset: u64 = field_offset(l, types.ty_a(tf(l), cell) as usize, name)
+        copymem(l, slot, ptradd_const(l, fut, offset), types.size_of(tf(l), t))
+        asynclower.release(&(*l).f, names(l), (*l).fi, (*l).cur, fut)
+        return slot
+    }
 }
 
 // ------------------------------------------------------------ expressions
@@ -4347,14 +4407,12 @@ fn stmt_kind(l: *mut Lower, i: u32) {
         if a == ast.S_RET {
             let wv: u32 = ast.s_a(b, i)
             if wv == ast.NOTHING {
-                defer_to(l, 0)
-                let fret: u32 = fir.f_ret_of(&(*l).f, (*l).fi)
                 if (*l).sret != NONE {
+                    // a bare `return` with an aggregate result is `E!()` success
+                    defer_to(l, 0)
                     return_unit(l)
-                } else if fret == fir.T_VOID {
-                    term(l, fir.TERM_RET, NONE, 0, 0)
                 } else {
-                    term(l, fir.TERM_RET, constant(l, fret, 0), 0, 0)
+                    leave_empty(l)
                 }
             } else {
                 // HONEST LIMIT (SPEC 14.1 F5, lower.rs): returning a FINISHED
@@ -5065,7 +5123,11 @@ fn low_one(l: *mut Lower, i: usize) {
         if ast.fn_extern(b, i) != 0 {
             return
         }
-        let rt2: u32 = types.ret_ty_the_func(tf(l), i)
+        // an `async` body returns the `T` of its `Fut[T]`
+        var rt2: u32 = types.ret_ty_the_func(tf(l), i)
+        if ast.fn_async(b, i) != 0 {
+            rt2 = asynctype.value_of(tf(l), names(l), rt2)
+        }
         var main_name: [u8; 4] = "main"
         let ret_agg: bool = is_aggregate(l, rt2)
         let sret: bool = abi_sret(l, rt2)
@@ -5128,6 +5190,9 @@ fn low_one(l: *mut Lower, i: usize) {
         }
         let plen: u32 = vec_len[u32](&(*l).f.p_ty) as u32 - poff
         (*l).fi = fir.fn_new(&(*l).f, ast.fn_name(b, i), rf, poff, plen)
+        if ast.fn_async(b, i) != 0 {
+            note_async_body(l, ast.fn_name(b, i), rt2, sret)
+        }
         // ROUND 52 (core.rs): `#[interrupt]` -- calling convention of its own.
         if ast.fn_int(b, i) != 0 {
             fir.f_int_set(&(*l).f, (*l).fi, 1)

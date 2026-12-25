@@ -1472,6 +1472,7 @@ fn run(opts: &Options) -> i32 {
     if dg.has_errors() {
         return report(&dg);
     }
+    asyncfn::split::run(&mut module);
 
     let has_comptime = !prog.comptime_blocks.is_empty();
     drop(info);

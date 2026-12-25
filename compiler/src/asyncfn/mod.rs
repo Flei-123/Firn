@@ -1,55 +1,119 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `async fn` / `.await` lowering (r1563, docs/ASYNC.md).
+//! `async fn` / `.await` (r1563, r1474, docs/ASYNC.md).
 //!
-//! The parser reads `async fn` as an ordinary function carrying the marker
-//! attribute `__async`, and `x.await` as the field access `await`. At the end
-//! of a module this pass cuts every async body into states (`cfg`), writes the
-//! state machine as Firn source (`gen`) and moves the user's statements into
-//! it as syntax trees (`splice`).
+//! The parser reads `async fn f() -> T` as a function returning `Fut[T]` with
+//! the marker attribute `__async`, and `x.await` as the field access `await`.
 
-mod cfg;
-mod gen;
-mod hoist;
-mod sigs;
-mod splice;
+mod check;
+pub(crate) mod lower;
+pub(crate) mod split;
+
+pub(crate) use check::{await_type, body_ret};
 
 use crate::ast::*;
-use crate::diag::{Diags, Span};
-use sigs::Sigs;
+use crate::diag::Span;
+use crate::lexer::TokKind;
+use crate::parser::Parser;
 
 pub const MARKER: &str = "__async";
-const AWAIT: &str = "await";
-const JUMP_PREFIX: &str = "__jump";
+pub(crate) const AWAIT: &str = "await";
+/// What a user writes; a handle (`*mut`) to the cell below.
+const HANDLE: &str = "Fut";
+const CELL: &str = "FutCell";
+const MAIN_BODY: &str = "__async_main";
 
-fn ty_text(t: &TypeExpr) -> String {
-    match t {
-        TypeExpr::Named(n, _) => n.clone(),
-        TypeExpr::Ptr { mutable, inner, .. } => {
-            format!("*{}{}", if *mutable { "mut " } else { "" }, ty_text(inner))
+pub(crate) fn is_async(f: &FnDecl) -> bool {
+    f.attrs.iter().any(|a| a.name == MARKER)
+}
+
+pub(crate) fn marker(span: Span) -> Attr {
+    Attr { name: MARKER.to_string(), args: Vec::new(), span }
+}
+
+/// The type `Fut[value]`.
+pub(crate) fn handle_of(p: &mut Parser, value: TypeExpr, span: Span) -> TypeExpr {
+    let cell = p.note_inst(CELL, vec![value], span, false);
+    TypeExpr::Ptr { mutable: true, inner: Box::new(TypeExpr::Named(cell, span)), span }
+}
+
+/// `parser.rs::parse_type_inner`: `Fut[T]` and `fut.Fut[T]`. A struct `Fut` of
+/// the program itself wins.
+pub(crate) fn hook_type(p: &mut Parser, name: &str, span: Span) -> Option<TypeExpr> {
+    if crate::sema_generic::is_generic_struct(HANDLE) || !at_handle(p, name) {
+        return None;
+    }
+    let mut args = p.generic_args()?;
+    if args.len() != 1 {
+        p.dg.error(span, format!("'Fut' takes 1 type argument, found {}", args.len()));
+        return None;
+    }
+    args.pop().map(|value| handle_of(p, value, span))
+}
+
+/// Whether `name` (just read) starts `Fut[..]`; leaves the cursor at the `[`.
+fn at_handle(p: &mut Parser, name: &str) -> bool {
+    if name == HANDLE {
+        return p.at(&TokKind::LBracket);
+    }
+    let qualified = p.modules.contains(name)
+        && p.at(&TokKind::Dot)
+        && matches!(p.toks.get(p.pos + 1).map(|t| &t.kind), Some(TokKind::Ident(m)) if m == HANDLE)
+        && matches!(p.toks.get(p.pos + 2).map(|t| &t.kind), Some(TokKind::LBracket));
+    if qualified {
+        p.bump();
+        p.bump();
+    }
+    qualified
+}
+
+/// The signature of an `async fn`: callers get `Fut[ret]`. `None` = refused.
+pub(crate) fn signature(
+    p: &mut Parser,
+    name: &str,
+    params: &[Param],
+    ret: Option<TypeExpr>,
+    span: Span,
+) -> Option<TypeExpr> {
+    if params.iter().any(|q| q.refk != 0) {
+        p.dg.error(span, format!("async fn '{}': `&` and `inout` parameters are not supported", name));
+        return None;
+    }
+    let value = match ret {
+        Some(t) => t,
+        None if name == "main" => TypeExpr::Named("i32".to_string(), span),
+        None => {
+            p.dg.error_help(span, format!("async fn '{}' needs a result type", name), "write `-> T` (use `-> bool` when there is nothing to return)");
+            return None;
         }
-        TypeExpr::Array { elem, len, .. } => format!("[{}; {}]", ty_text(elem), len),
-        TypeExpr::Fn { params, ret, .. } => {
-            let ps: Vec<String> = params.iter().map(ty_text).collect();
-            match ret {
-                Some(r) => format!("fn({}) -> {}", ps.join(", "), ty_text(r)),
-                None => format!("fn({})", ps.join(", ")),
+    };
+    Some(handle_of(p, value, span))
+}
+
+/// A method or generic `async fn` that was parsed like a plain one.
+pub(crate) fn make_async(p: &mut Parser, mut d: FnDecl) -> Option<FnDecl> {
+    d.ret = Some(signature(p, &d.name, &d.params, d.ret.take(), d.span)?);
+    d.attrs.push(marker(d.span));
+    Some(d)
+}
+
+/// End of a module: the rules about where `.await` may stand, and `async fn main`.
+pub(crate) fn expand(prog: &mut Program, p: &mut Parser) {
+    for f in &prog.funcs {
+        check_closures(&f.body, p);
+        if is_async(f) {
+            check_defers(&f.body, p);
+        } else {
+            for sp in await_spans(&f.body) {
+                p.dg.error_help(sp, "`.await` outside of an `async fn`", "mark the enclosing function `async fn`");
             }
         }
-        TypeExpr::Tuple(items, _) => {
-            let ps: Vec<String> = items.iter().map(ty_text).collect();
-            format!("({})", ps.join(", "))
-        }
     }
+    wrap_main(prog, p);
+    prog.expr_count = p.next_id;
 }
 
-fn await_inner(e: &Expr) -> Option<&Expr> {
-    match &e.kind {
-        ExprKind::Field(inner, name, _) if name == AWAIT => Some(inner),
-        _ => None,
-    }
-}
-
-fn await_spans_in_block(b: &Block) -> Vec<Span> {
+/// Every `.await` of `b` outside its closures.
+fn await_spans(b: &Block) -> Vec<Span> {
     let mut out = Vec::new();
     crate::refparam::walk_exprs(b, &mut |e| {
         if let ExprKind::Field(_, name, sp) = &e.kind {
@@ -61,70 +125,77 @@ fn await_spans_in_block(b: &Block) -> Vec<Span> {
     out
 }
 
-fn await_spans(s: &Stmt) -> Vec<Span> {
-    await_spans_in_block(&Block { stmts: vec![s.clone()], span: s.span(), end: s.span() })
+/// A closure is a plain function of its own: it cannot wait.
+fn check_closures(body: &Block, p: &mut Parser) {
+    let mut inner = Vec::new();
+    crate::refparam::walk_exprs(body, &mut |e| {
+        if let ExprKind::Lambda(l) = &e.kind {
+            inner.push(l.body.clone());
+        }
+    });
+    for b in &inner {
+        for sp in await_spans(b) {
+            p.dg.error(sp, "`.await` inside a closure is not supported");
+        }
+        check_closures(b, p);
+    }
 }
 
-fn is_async(f: &FnDecl) -> bool {
-    f.attrs.iter().any(|a| a.name == MARKER)
+/// A `defer` runs while a cancelled function is being left.
+fn check_defers(body: &Block, p: &mut Parser) {
+    for_each_defer(body, &mut |s| {
+        for sp in await_spans(&Block { stmts: vec![s.clone()], span: s.span(), end: s.span() }) {
+            p.dg.error(sp, "`.await` inside `defer` is not supported");
+        }
+    });
 }
 
-fn lower_one(prog: &mut Program, mut f: FnDecl, sigs: &Sigs, dg: &mut Diags) {
-    let span = f.span;
-    let Some(ret) = f.ret.clone() else {
-        dg.error_help(span, format!("async fn '{}' needs a result type", f.name), "write `-> T` (use `-> bool` when there is nothing to return)");
+fn for_each_defer(b: &Block, f: &mut dyn FnMut(&Stmt)) {
+    for s in &b.stmts {
+        defer_in(s, f);
+    }
+}
+
+fn defer_in(s: &Stmt, f: &mut dyn FnMut(&Stmt)) {
+    match s {
+        Stmt::Defer(inner, ..) => f(inner),
+        Stmt::If { then, els, .. } => {
+            for_each_defer(then, f);
+            if let Some(e) = els {
+                defer_in(e, f);
+            }
+        }
+        Stmt::While { body, .. } | Stmt::For { body, .. } => for_each_defer(body, f),
+        Stmt::Block(b) => for_each_defer(b, f),
+        _ => {}
+    }
+}
+
+/// `async fn main` becomes the body of a plain `main` that runs the loop.
+fn wrap_main(prog: &mut Program, p: &mut Parser) {
+    let Some(at) = prog.funcs.iter().position(|f| f.name == "main" && is_async(f)) else { return };
+    let span = prog.funcs[at].span;
+    if !prog.funcs[at].params.is_empty() {
+        p.dg.error(span, "'async fn main' takes no parameters");
+        return;
+    }
+    let Some(fut) = prog.imports.iter().find(|i| i.path == ["async", "fut"]).map(|i| i.alias.clone()) else {
+        p.dg.error_help(span, "'async fn main' needs the futures runtime", "add `import async.fut`");
         return;
     };
-    if f.params.iter().any(|p| p.refk != 0 || p.default.is_some()) {
-        dg.error(span, format!("async fn '{}': `&`, `inout` and default parameters are not supported", f.name));
-        return;
+    let body = &mut prog.funcs[at];
+    body.name = MAIN_BODY.to_string();
+    if !matches!(body.body.stmts.last(), Some(Stmt::Return { .. })) {
+        let zero = p.mk(span, ExprKind::Int(0));
+        body.body.stmts.push(Stmt::Return { value: Some(zero), span });
     }
-    let builder = cfg::Builder::new(sigs, &ret, hoist::Hoist::new(prog.expr_count), dg);
-    let (graph, next_id) = builder.build(&f.params, std::mem::take(&mut f.body.stmts));
-    prog.expr_count = next_id;
-    let Some(mut graph) = graph else { return };
-    let framed = cfg::framed(&graph, splice::mentions);
-    let Some(fields) = cfg::frame_fields(&graph, &framed, &f.name, dg) else { return };
-    let machine = gen::Machine { name: &f.name, ret: ty_text(&ret), graph: &graph, framed: &framed, fields: &fields };
-    let mut text = String::new();
-    for imp in &prog.imports {
-        text.push_str(&format!("import {}\n", imp.path.join(".")));
-    }
-    text.push_str(&machine.source(&f.params));
-    let jumps: Vec<String> = (0..graph.jumps.len()).map(|id| machine.jump_fn(id)).collect();
-    let name = format!("<async {}>", f.name);
-    let file = dg.add_file(&name, &text);
-    crate::dwarf::add_file(&name);
-    // The frame code is the compiler's; the program's statements spliced into
-    // it keep their own positions and stay checked.
-    crate::unsafety::mark_generated_file(file);
-    let toks = crate::lexer::lex_file(&text, file, dg);
-    let mut gen = crate::parser::parse_module(&toks, dg, file, prog.expr_count);
-    prog.expr_count = gen.expr_count;
-    splice::apply(prog, &mut gen.funcs, &mut graph, &jumps);
-    if let Some(entry) = gen.funcs.iter_mut().find(|g| g.name == f.name) {
-        entry.attrs = f.attrs.iter().filter(|a| a.name != MARKER).cloned().collect();
-        entry.span = span;
-    }
-    prog.funcs.extend(gen.funcs);
-    prog.structs.extend(gen.structs);
-}
-
-pub fn expand(prog: &mut Program, dg: &mut Diags) {
-    let mut misuse: Vec<Span> = Vec::new();
-    for f in prog.funcs.iter().filter(|f| !is_async(f)) {
-        misuse.extend(await_spans_in_block(&f.body));
-    }
-    for sp in misuse {
-        dg.error_help(sp, "`.await` outside of an `async fn`", "mark the enclosing function `async fn`");
-    }
-    if !prog.funcs.iter().any(is_async) {
-        return;
-    }
-    let sigs = Sigs::new(&prog.funcs);
-    let (asyncs, rest): (Vec<FnDecl>, Vec<FnDecl>) = std::mem::take(&mut prog.funcs).into_iter().partition(is_async);
-    prog.funcs = rest;
-    for f in asyncs {
-        lower_one(prog, f, &sigs, dg);
-    }
+    let call = p.mk(span, ExprKind::Call(MAIN_BODY.to_string(), Vec::new(), span));
+    let run = p.mk(span, ExprKind::Call(format!("{}.run_main", fut), vec![call], span));
+    let ret = Stmt::Return { value: Some(run), span };
+    let mut main = prog.funcs[at].clone();
+    main.name = "main".to_string();
+    main.attrs.retain(|a| a.name != MARKER);
+    main.ret = Some(TypeExpr::Named("i32".to_string(), span));
+    main.body = Block { stmts: vec![ret], span, end: span };
+    prog.funcs.push(main);
 }
