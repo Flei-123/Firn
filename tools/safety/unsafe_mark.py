@@ -10,7 +10,7 @@ import unsafe_narrow
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 FIRNC = os.environ.get("FIRNC", os.path.join(ROOT, "compiler/target/release/firnc"))
 FN_HEAD = re.compile(r"^(\s*)(unsafe\s+)?fn\s+[A-Za-z_]")
-SITE = re.compile(r"^(.*?):(\d+):\d+: warning: ")
+SITE = re.compile(r"^(.*?):(\d+):\d+: warning\[F0450\]: ")
 
 
 def module_name(path):
