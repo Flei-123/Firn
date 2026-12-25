@@ -31,7 +31,7 @@ pub(crate) fn run(m: &mut Module) {
     }
 }
 
-fn konst(f: &mut Func, b: BlockId, ty: FTy, v: i128) -> Val {
+fn emit_const(f: &mut Func, b: BlockId, ty: FTy, v: i128) -> Val {
     f.push(b, ty, Op::Const(v))
 }
 
@@ -44,13 +44,13 @@ fn call_void(f: &mut Func, b: BlockId, name: &str, args: Vec<Val>) {
 }
 
 fn offset(f: &mut Func, b: BlockId, base: Val, by: i128) -> Val {
-    let off = konst(f, b, FTy::I64, by);
+    let off = emit_const(f, b, FTy::I64, by);
     f.push(b, FTy::Ptr, Op::PtrAdd { base, off })
 }
 
 /// Zeros for the parameters: past its entry the body reads only its frame.
 fn zero_args(f: &mut Func, params: &[FTy]) -> Vec<Val> {
-    params.iter().map(|&ty| konst(f, ENTRY, ty, 0)).collect()
+    params.iter().map(|&ty| emit_const(f, ENTRY, ty, 0)).collect()
 }
 
 fn resume_fn(coro: &Func, body: &Body) -> Func {
@@ -66,14 +66,14 @@ fn stub_fn(coro: &Func, resume: &str, body: &Body, frame: u64) -> Func {
     let skip = usize::from(body.sret);
     let mut f = Func::new(&body.name, coro.params[skip..].to_vec(), FTy::Ptr);
     f.inline_hint = Some(false);
-    let frame_bytes = konst(&mut f, ENTRY, FTy::U64, frame as i128);
-    let value_bytes = konst(&mut f, ENTRY, FTy::U64, body.value_size as i128);
+    let frame_bytes = emit_const(&mut f, ENTRY, FTy::U64, frame as i128);
+    let value_bytes = emit_const(&mut f, ENTRY, FTy::U64, body.value_size as i128);
     // the value of `resume` as a Firn `fn()`: the address of its function record
     let entry_point = f.push(ENTRY, FTy::Ptr, Op::FnRef { name: crate::fnval::record_of(resume) });
     let future = call(&mut f, ENTRY, FTy::Ptr, "coro__enter", vec![frame_bytes, value_bytes, entry_point]);
     let mut args = Vec::new();
     if body.sret {
-        args.push(konst(&mut f, ENTRY, FTy::Ptr, 0));
+        args.push(emit_const(&mut f, ENTRY, FTy::Ptr, 0));
     }
     args.extend((0..f.params.len()).map(|i| f.param_val(i)));
     call(&mut f, ENTRY, coro.ret, &coro.name, args);
@@ -94,7 +94,7 @@ impl Dispatch {
     fn slot(&mut self, f: &mut Func, size: u64, align: u64) -> (Val, Val) {
         let align = align.max(1);
         self.used = self.used.div_ceil(align) * align;
-        let off = konst(f, ENTRY, FTy::I64, self.used as i128);
+        let off = emit_const(f, ENTRY, FTy::I64, self.used as i128);
         self.used += size.max(1);
         (self.frame, off)
     }
@@ -180,7 +180,7 @@ fn finish_returns(f: &mut Func, body: &Body, d: &Dispatch) {
             let ty = f.val_types[v as usize];
             f.push_void(b, ty, Op::Store { addr: d.result, val: v });
         }
-        let done = konst(f, b, FTy::U64, FINISHED);
+        let done = emit_const(f, b, FTy::U64, FINISHED);
         f.push_void(b, FTy::U64, Op::Store { addr: d.state, val: done });
     }
 }
@@ -196,9 +196,9 @@ fn cut_suspends(f: &mut Func, d: &Dispatch) -> Vec<BlockId> {
         let Term::Br(next) = block.term else { continue };
         block.insts.remove(at);
         points.push(next);
-        let k = konst(f, b, FTy::U64, points.len() as i128);
+        let k = emit_const(f, b, FTy::U64, points.len() as i128);
         f.push_void(b, FTy::U64, Op::Store { addr: d.state, val: k });
-        let zero = konst(f, b, f.ret, 0);
+        let zero = emit_const(f, b, f.ret, 0);
         f.blocks[b as usize].term = Term::Ret(Some(zero));
     }
     points

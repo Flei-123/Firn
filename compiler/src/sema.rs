@@ -4406,6 +4406,7 @@ mod tests {
             if_leaves: HashMap::default(),
             tuple_phase: false,
             tuple_pending: Vec::new(),
+            probed_bodies: None,
             prog: None,
         };
         ck.run(first);
@@ -4628,7 +4629,7 @@ mod tests {
                 ("f".to_string(), named("bool"), sp()),
                 (
                     "p".to_string(),
-                    TypeExpr::Ptr { mutable: true, inner: Box::new(named("u8")), span: sp() },
+                    TypeExpr::Ptr { mutable: true, reference: false, inner: Box::new(named("u8")), span: sp() },
                     sp(),
                 ),
                 (
@@ -4819,6 +4820,7 @@ mod tests {
                     mutable: false,
                     ty: Some(TypeExpr::Ptr {
                         mutable: true,
+                        reference: false,
                         inner: Box::new(named("u8")),
                         span: sp(),
                     }),
