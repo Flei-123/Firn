@@ -10,7 +10,7 @@ Sub-modules have no export block (fully public); cross references are qualified
 | Module | Responsibility |
 |---|---|
 | `filedlg_state` | constants, `Dlg`, `Place`, `FilterCtx` |
-| `filedlg_texts` | every shown or spoken string (the place to hook a catalogue) |
+| `filedlg_texts` | every shown or spoken string, looked up in the `fui.uistr` catalogue |
 | `filedlg_base` | handles, sizes, colours, node flags, clock |
 | `filedlg_status` | status line, name field texts |
 | `filedlg_places`, `filedlg_history`, `filedlg_crumbs` | side bar places, back/forward, breadcrumbs |

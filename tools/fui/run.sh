@@ -741,6 +741,9 @@ for ex in hello_window counter form touchpad notes files launcher_kit context; d
         "examples/fui/$ex.fi"
 done
 echo "  examples/fui/{hello_window,counter,form,touchpad,notes,files,launcher_kit,context}.fi build native + wasm32   OK"
+# r362: captioned controls and kit settings rows wrap in a phone window
+build appfit
+"$W/appfit"
 build app
 "$W/app"
 build wrapgrow
@@ -1274,6 +1277,8 @@ build layscroll
 # lay.scroll_v: a finger drags the area, a flick runs out, a tap and a mouse drag do not scroll
 build touchscroll
 "$W/touchscroll" | tail -n 3 | grep -q "TOUCHSCROLL PASSED"
+# every built-in text comes from fui.uistr in three languages; the selftest proves the gate has teeth
+python3 tools/fui/uistr_audit.py --selftest
 python3 tools/fui/uistr_audit.py
 build touch
 "$W/touch" | tail -n 3

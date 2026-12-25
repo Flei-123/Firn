@@ -1,33 +1,184 @@
 #!/usr/bin/env python3
-"""Audit of the localised standard texts (gap list #64): exit 1 on any finding.
+"""Gate of the toolkit's text catalogue (lib/fui/uistr.fi): exit 1 on any finding.
 
-  1. no `fn tr_x() -> str { return "literal" }` is left in lib/fui (every text goes through uistr.t);
-  2. every key used in `uistr.t("key", ...)` has a German entry in lib/fui/uistr.fi;
-  3. no German entry is dead (its key is used nowhere).
-Run from the repo root: python3 tools/fui/uistr_audit.py
+  1. every table line is "key = value", no key twice; German and Arabic hold the same keys;
+  2. every `uistr.t("key", ...)` in lib/fui has all three languages (English is the literal of the
+     call, or lib/fui/locale/ui.en.opmsg) and one English text per key;
+  3. no table key is dead;
+  4. no text that a user may see or hear is written past the catalogue: every literal in lib/fui that
+     looks like text, or is handed straight to a call that shows or speaks it, must go through
+     uistr.t or stand in tools/fui/uistr_allow.txt (protocols, file formats, developer messages).
+     The allow list is exact: a new literal fails, and so does an entry that no longer matches.
+
+Run from the repo root: python3 tools/fui/uistr_audit.py [--selftest]
 """
-import re, sys, glob
+import collections
+import glob
+import re
+import sys
 
-bare = re.compile(r'^fn tr_\w+\(\) -> str \{ return "')
-used = {}
-bad = 0
-for p in sorted(glob.glob("lib/fui/**/*.fi", recursive=True)):
-    if p.endswith("uistr.fi"):
-        continue
-    for n, line in enumerate(open(p, encoding="utf-8"), 1):
-        if bare.match(line):
-            print("BARE LITERAL %s:%d %s" % (p, n, line.strip()[:70]))
-            bad += 1
-        for m in re.finditer(r'uistr\.t\("([^"]+)"', line):
-            used[m.group(1)] = (p, n)
-src = open("lib/fui/uistr.fi", encoding="utf-8").read()
-de = set(re.findall(r'if same\(key, "([^"]+)"\)', src))
-for k, (p, n) in sorted(used.items()):
-    if k not in de:
-        print("NO GERMAN %s (%s:%d)" % (k, p, n))
-        bad += 1
-for k in sorted(de - set(used)):
-    print("DEAD GERMAN %s" % k)
-    bad += 1
-print("uistr audit: %d keys used, %d German entries, %d findings" % (len(used), len(de), bad))
-sys.exit(1 if bad else 0)
+ALLOW = "tools/fui/uistr_allow.txt"
+LANGS = ("en", "de", "ar")
+# generated or pure input-method data, no sentences of the toolkit
+DATA_FILES = ("lib/fui/lucide.fi", "lib/fui/pinyin.fi", "lib/fui/pywords.fi", "lib/fui/ime.fi")
+
+LITERAL = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+CALL = re.compile(r'uistr\.t\("([^"]+)",\s*(?:key|"((?:[^"\\\n]|\\.)*)")\)')
+# calls whose text argument reaches the screen or the screen reader
+SINK = re.compile(r'\b(arena_add|w8_str|w12_put|desc_str|tdesc_str|draw_label|label_in|kax_button|'
+                  r'sheet_item|a11y_set_name|a11y_set_description|kitapp\.text|app\.label|app\.button|'
+                  r'app\.set_text|screenax\.note\w*)\(')
+ENTRY = re.compile(r'^([a-z0-9_.]+) = (.+)$')
+
+
+def code_of(line):
+    """The line without its // comment (a // inside a string stays)."""
+    quoted = False
+    i = 0
+    while i < len(line):
+        if quoted and line[i] == "\\":
+            i += 2
+            continue
+        if line[i] == '"':
+            quoted = not quoted
+        elif not quoted and line.startswith("//", i):
+            return line[:i]
+        i += 1
+    return line
+
+
+def is_text(s):
+    """Does a literal read like something said to a person?"""
+    if not re.search(r"[^\W\d_]{2}", s):
+        return False
+    if any(c.isalpha() and ord(c) > 127 for c in s):
+        return True
+    return bool(re.search(r"(^|[^A-Za-z0-9_])[A-Z][a-z]", s)
+                or re.search(r"[A-Za-z]{2}[.,:]? [A-Za-z]|[A-Za-z] [A-Za-z]{2}|^[,.:;]? [a-z]{2}|[a-z]{2} $", s)
+                or s in ("OK", "AM", "PM"))
+
+
+def stray_literals(line):
+    """The literals of one source line that must be on the allow list."""
+    code = code_of(line)
+    if code.lstrip().startswith(("import ", "export ")) or "__include_str" in code:
+        return []
+    rest = CALL.sub("uistr.t()", code)
+    spoken = SINK.search(rest)
+    out = []
+    for m in LITERAL.finditer(rest):
+        s = m.group(1)
+        if is_text(s) or (spoken and re.search(r"[^\W\d_]{2}", s)):
+            out.append(s)
+    return out
+
+
+def read_table(path, findings):
+    table = {}
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.rstrip("\n")
+            if not line or line.startswith("#"):
+                continue
+            m = ENTRY.match(line)
+            if not m:
+                findings.append("BAD LINE %s:%d %s" % (path, n, line[:60]))
+            elif m.group(1) in table:
+                findings.append("DOUBLE KEY %s:%d %s" % (path, n, m.group(1)))
+            else:
+                table[m.group(1)] = m.group(2)
+    return table
+
+
+def check_keys(tables, calls):
+    """calls: (key, english or "", "file:line")."""
+    findings = []
+    english = {}
+    for key, en, at in calls:
+        for lang in ("de", "ar"):
+            if key not in tables[lang]:
+                findings.append("NO %s TEXT %s (%s)" % (lang.upper(), key, at))
+        if not en and key not in tables["en"]:
+            findings.append("NO EN TEXT %s (%s)" % (key, at))
+        if en and english.setdefault(key, en) != en:
+            findings.append("TWO ENGLISH TEXTS %s (%s): %r / %r" % (key, at, english[key], en))
+    for key in sorted(set(tables["de"]) ^ set(tables["ar"])):
+        findings.append("ONLY ONE OF DE/AR %s" % key)
+    for key in sorted(set(tables["en"]) - set(tables["de"])):
+        findings.append("NO DE TEXT %s (ui.en.opmsg)" % key)
+    return findings
+
+
+def scan(paths):
+    calls, literals, stray = [], set(), collections.Counter()
+    for path in paths:
+        with open(path, encoding="utf-8") as f:
+            for n, line in enumerate(f, 1):
+                code = code_of(line)
+                for m in CALL.finditer(code):
+                    calls.append((m.group(1), m.group(2) or "", "%s:%d" % (path, n)))
+                literals.update(m.group(1) for m in LITERAL.finditer(code))
+                if path not in DATA_FILES:
+                    stray.update((path, s) for s in stray_literals(line))
+    return calls, literals, stray
+
+
+def read_allowed():
+    allowed = collections.Counter()
+    with open(ALLOW, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if line and not line.startswith("#"):
+                count, path, literal = line.split("\t", 2)
+                allowed[(path, literal)] = int(count)
+    return allowed
+
+
+def audit():
+    findings = []
+    tables = {code: read_table("lib/fui/locale/ui.%s.opmsg" % code, findings) for code in LANGS}
+    paths = sorted(p for p in glob.glob("lib/fui/**/*.fi", recursive=True) if p != "lib/fui/uistr.fi")
+    calls, literals, stray = scan(paths)
+    findings += check_keys(tables, calls)
+    used = {key for key, _, _ in calls} | literals
+    # ctx.* is also offered to programs: they name these keys for their own entries
+    findings += ["DEAD KEY %s" % key for key in sorted(set(tables["de"]) - used) if not key.startswith("ctx.")]
+    allowed = read_allowed()
+    for (path, s), n in sorted((stray - allowed).items()):
+        findings.append("TEXT PAST THE CATALOGUE %s: \"%s\" (%dx)" % (path, s[:60], n))
+    for (path, s), n in sorted((allowed - stray).items()):
+        findings.append("STALE ALLOW ENTRY %s: \"%s\" (%dx)" % (path, s[:60], n))
+    for line in findings:
+        print(line)
+    print("uistr audit: %d calls, %d keys, %d findings" % (len(calls), len(tables["de"]), len(findings)))
+    return 1 if findings else 0
+
+
+def selftest():
+    """The gate has teeth: each of these must be caught, and the clean forms must pass."""
+    caught = [
+        'let a: usize = app.label(a, "Saved", 0)',
+        'arena_add(kx, ", selected")',
+        'arena_add(kx, "working")',
+        'return "No results"',
+        'var w: str = " items"',
+        'return "Zurück"',
+    ]
+    clean = [
+        'return uistr.t("common.back", "Back")',
+        'if eq(name, "toggle") { return 1 }  // "Not a text"',
+        'let p: str = "/.config/user-dirs.dirs"',
+    ]
+    bad = ["not caught: " + c for c in caught if not stray_literals(c)]
+    bad += ["false alarm: " + c for c in clean if stray_literals(c)]
+    tables = {"en": {}, "de": {"a.b": "x"}, "ar": {}}
+    if not any(f.startswith("NO AR TEXT") for f in check_keys(tables, [("a.b", "X", "f:1")])):
+        bad.append("a missing language is not caught")
+    for line in bad:
+        print(line)
+    print("uistr audit selftest: %d findings" % len(bad))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(selftest() if "--selftest" in sys.argv[1:] else audit())

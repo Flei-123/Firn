@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: MPL-2.0
+// wasm_skip: native-only run (Linux host check, system font)
+// tools/fui/appfit_main.fi -- r362: a captioned control wider than a phone window wraps its text.
+//
+// A switch, check box, radio button and button with long captions in a 360 px window, at the normal and
+// at the double text size: each stays inside the window, paints a second line, and is one line again once
+// the window is wide enough. A kit settings row does the same. Last line: APPFIT PASSED or APPFIT FAILED.
+//     firnc -o /tmp/appfit tools/fui/appfit_main.fi && /tmp/appfit
+import std.rt
+import paint.canvas
+import font.metrics
+import fui.painter
+import fui.scene
+import plat.fuiwirt
+import plat.sysfont
+import fui.app
+import fui.appctl
+import fui.theme
+import fui.render
+import fui.kitset
+
+const PHONE_W: usize = 360
+const WIDE_W: usize = 1600
+const TWO_COL_W: usize = 620
+const WIN_H: usize = 800
+
+static mut BAD: usize = 0
+static mut IDS: [usize; 4] = [0, 0, 0, 0]
+static mut SHORT_ID: usize = 0
+
+fn say(s: str) {
+    rt.write_everything(1, s.p as u64, s.n)
+}
+
+fn check(ok: bool, what: str) {
+    if ok {
+        say("  ok    ")
+    } else {
+        say("  WRONG ")
+        BAD = BAD + 1
+    }
+    say(what)
+    say("\n")
+}
+
+fn failures() -> usize { unsafe { return BAD } }
+
+struct Surface {
+    cv: canvas.Canvas,
+    z: painter.Painter,
+    w: usize,
+}
+
+fn surface_for(a: *mut app.App, w: usize, font: u64) -> *mut Surface {
+    let s: *mut Surface = rt.heap_alloc(65536) as *mut Surface
+    unsafe {
+        (*s).cv = canvas.canvas_new()
+        (*s).z = painter.painter_new()
+        (*s).w = w
+        let cv_ok: bool = canvas.canvas_init(&(*s).cv, w, WIN_H)
+        let z_ok: bool = painter.painter_init(&(*s).z, &(*s).cv, w, WIN_H)
+        painter.painter_set_font(&(*s).z, font)
+        app.app_attach(a as u64, &(*s).z)
+    }
+    return s
+}
+
+fn frame(a: *mut app.App, s: *mut Surface) {
+    unsafe { app.app_paint(a as u64, (*s).w, WIN_H) }
+    fuiwirt.host_painted(app.app_host(a))
+    let c: u32 = fuiwirt.host_after_layout(app.app_host(a))
+}
+
+fn changed(a: *mut app.App, id: usize) {}
+
+fn clicked(a: *mut app.App) {}
+
+fn build() -> *mut app.App {
+    let a: *mut app.App = app.window("Fit", PHONE_W, WIN_H)
+    unsafe {
+        IDS[0] = appctl.toggle(a, "Notifications from all connected devices and apps", false, changed)
+        IDS[1] = appctl.checkbox(a, "Keep a copy of every message on this computer as well", false, changed)
+        IDS[2] = appctl.radio(a, 1, "Only while the phone is plugged into its charger at home", true, changed)
+        IDS[3] = app.button(a, "Send the report to everybody who is on the distribution list", clicked)
+        SHORT_ID = appctl.toggle(a, "Wi-Fi", true, changed)
+    }
+    return a
+}
+
+fn long_id(k: usize) -> usize { unsafe { return IDS[k] } }
+
+fn short_id() -> usize { unsafe { return SHORT_ID } }
+
+fn inside(a: *mut app.App, id: usize, w: usize) -> bool {
+    let sc: *mut scene.Scene = app.app_scene(a)
+    return scene.node_x(sc, id) >= 0.0 && scene.node_w(sc, id) > 0.0
+    && scene.node_x(sc, id) + scene.node_w(sc, id) <= (w as f64) + 0.5
+}
+
+// Ink in the lower quarter of the control, right of its mark: only a second line reaches there.
+fn second_line(a: *mut app.App, s: *mut Surface, id: usize) -> bool {
+    let sc: *mut scene.Scene = app.app_scene(a)
+    let h: f64 = scene.node_h(sc, id)
+    let x0: usize = (scene.node_x(sc, id) + 70.0) as usize
+    let x1: usize = (scene.node_x(sc, id) + scene.node_w(sc, id) - 20.0) as usize
+    var y: usize = (scene.node_y(sc, id) + h * 0.66) as usize
+    let y1: usize = (scene.node_y(sc, id) + h * 0.86) as usize
+    unsafe {
+        while y < y1 {
+            let base: u32 = canvas.canvas_get(&(*s).cv, x0, y)
+            var x: usize = x0
+            while x < x1 {
+                if canvas.canvas_get(&(*s).cv, x, y) != base {
+                    return true
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    return false
+}
+
+// the kit's settings row (screen apps): a long title wraps and stays inside its card
+#[allow_escape]
+fn kit_row_checks(s: *mut Surface) {
+    var m: theme.Theme = theme.theme_new(false)
+    unsafe {
+        canvas.canvas_clear(&(*s).cv, 0 as u32)
+        var c: render.Ctx = render.ctx_new(&m, &(*s).z)
+        let set: *mut kitset.Set = kitset.set_new()
+        kitset.begin(set, &c, 16.0, 0.0, 328.0, 0.0, 0.0)
+        kitset.row_toggle(set, &c, 0, "Wi-Fi", "")
+        let short_h: f64 = (*set).y
+        kitset.row_toggle(set, &c, 1, "Notifications from all connected devices and apps",
+            "Also when the screen is locked or the phone is on silent")
+        check((*set).y - short_h > short_h + 20.0, "a settings row grows for a long title")
+        check(blank_column(s, 345, PHONE_W), "... and nothing is painted past its card")
+    }
+}
+
+fn blank_column(s: *mut Surface, x0: usize, x1: usize) -> bool {
+    unsafe {
+        var y: usize = 0
+        while y < WIN_H {
+            var x: usize = x0
+            while x < x1 {
+                if canvas.canvas_get(&(*s).cv, x, y) != 0 as u32 {
+                    return false
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    return true
+}
+
+fn phone_checks(a: *mut app.App, s: *mut Surface) {
+    var i: usize = 0
+    while i < 4 {
+        let id: usize = long_id(i)
+        check(inside(a, id, PHONE_W), "a long caption keeps its control inside the phone window")
+        check(second_line(a, s, id), "... and paints a second line")
+        i = i + 1
+    }
+    check(inside(a, short_id(), PHONE_W), "a short switch stays inside")
+}
+
+// A long button in one column must not steal the room of the label in the column beside it.
+fn neighbour_checks(font: u64) {
+    let a: *mut app.App = app.window("Columns", TWO_COL_W, WIN_H)
+    app.row(a)
+    app.column(a)
+    let b: usize = app.button(a, "Add the selected colour to the list of all of my very own custom colours, for later use", clicked)
+    app.end(a)
+    app.column(a)
+    let l: usize = app.label(a, "Saturation and lightness level", 0)
+    let e: usize = app.entry(a, "Saturation and lightness level")
+    app.set_width(a, e, 84)
+    app.end(a)
+    app.end(a)
+    let alone: usize = app.label(a, "One line", 0)
+    fuiwirt.host_bind(app.app_host(a))
+    frame(a, surface_for(a, TWO_COL_W, font))
+    let sc: *mut scene.Scene = app.app_scene(a)
+    check(scene.node_h(sc, l) == scene.node_h(sc, alone), "a label beside a long button stays on one line")
+}
+
+#[allow_escape]
+fn main(start: u64) -> i32 {
+    let fs: *mut metrics.FontSet = rt.heap_alloc(4096) as *mut metrics.FontSet
+    if !sysfont.sysfont_load(fs) {
+        say("appfit: no font\nAPPFIT FAILED\n")
+        return 1
+    }
+    let a: *mut app.App = build()
+    fuiwirt.host_bind(app.app_host(a))
+    let phone: *mut Surface = surface_for(a, PHONE_W, fs as u64)
+    frame(a, phone)
+    phone_checks(a, phone)
+    let sc: *mut scene.Scene = app.app_scene(a)
+    let one_line: f64 = scene.node_h(sc, short_id())
+    check(scene.node_h(sc, long_id(0)) > one_line, "the wrapped switch is taller than a one-line one")
+    app.set_text_scale(a, 2000)
+    frame(a, phone)
+    phone_checks(a, phone)
+    app.set_text_scale(a, 1000)
+    let wide: *mut Surface = surface_for(a, WIDE_W, fs as u64)
+    frame(a, wide)
+    check(scene.node_h(sc, long_id(0)) == one_line, "in a wide window the switch is one line again")
+    kit_row_checks(phone)
+    neighbour_checks(fs as u64)
+    if failures() != 0 {
+        say("APPFIT FAILED\n")
+        return 1
+    }
+    say("APPFIT PASSED\n")
+    return 0
+}

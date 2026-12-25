@@ -25,6 +25,7 @@ folder does not import the files here.
 | `scene_gridlayout.fi` | grid measure and layout |
 | `scene_memocache.fi` | style, box and layout memo across frames |
 | `scene_arrange.fi` | arrange pass |
+| `scene_mirror.fi` | reflects the arranged children for a right-to-left language |
 | `scene_painting.fi` | draw pass |
 | `scene_culling.fi` | ink bounds, skipping nodes outside the clip |
 | `scene_hittest.fi` | hit testing, scroll panels, lookup by id |
