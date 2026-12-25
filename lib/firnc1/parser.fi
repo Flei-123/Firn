@@ -854,6 +854,13 @@ fn actual(p: *mut Parser, a: u32) -> bool {
     }
 }
 
+// The kind of the token AFTER the current one.
+fn actual_next(p: *mut Parser, a: u32) -> bool {
+    unsafe {
+        return *((((*((*p).lx as *mut lexer.Lexer)).kind.ptr) +% ((*p).pos + 1) as u64 *% 4) as *mut u32) == a
+    }
+}
+
 fn next_bump(p: *mut Parser) {
     unsafe {
         if (*p).pos < (*p).n {
@@ -2447,9 +2454,16 @@ fn ty_inner(p: *mut Parser) -> u32 {
             // (`hook_type` runs before `hook_generic_type`).
             if has_fe(p) && actual(p, A_NOT) {
                 next_bump(p)
-                let inner: u32 = ty(p)
-                if inner == ast.NOTHING {
-                    return ast.NOTHING
+                // `E!()`: success without a value, carried as no type at all.
+                var inner: u32 = ast.NOTHING
+                if actual(p, A_LPAREN) && actual_next(p, A_RPAREN) {
+                    next_bump(p)
+                    next_bump(p)
+                } else {
+                    inner = ty(p)
+                    if inner == ast.NOTHING {
+                        return ast.NOTHING
+                    }
                 }
                 let pi: u32 = err.error_pending_add(fh(p), nr, inner)
                 let it: *mut intern.Interner = lexer.lex_names(lx(p))
@@ -2571,7 +2585,7 @@ fn expr(p: *mut Parser) -> u32 {
                     loc_on(p)
                     loc_add(p, bind)
                 }
-                let rhs: u32 = or_expr(p)
+                let rhs: u32 = catch_handler(p)
                 if bind != NONE {
                     loc_off(p)
                 }
@@ -2594,6 +2608,21 @@ fn expr(p: *mut Parser) -> u32 {
         }
         return e
     }
+}
+
+// What follows `catch` (and its binding): a block, a statement that leaves,
+// or a value.
+fn catch_handler(p: *mut Parser) -> u32 {
+    let leaves: bool = actual(p, A_KWRETURN) || actual(p, A_KWBREAK) || actual(p, A_KWCONTINUE)
+    if !leaves && !actual(p, A_LBRACE) {
+        return or_expr(p)
+    }
+    let at: u64 = at_pos(p, 0)
+    let bi: u32 = arm_body(p, false)
+    var vc: valueblock.VbCtx = value_ctx(p)
+    let e: u32 = valueblock.vb_block_expr(&vc, bi, at)
+    value_report(p, &vc)
+    return e
 }
 
 // Expression without a struct literal at the top level (conditions).
@@ -7329,7 +7358,7 @@ fn stmt(p: *mut Parser) -> u32 {
 fn stmt_no_pre(p: *mut Parser) -> u32 {
     unsafe {
         let s: u32 = stmt(p)
-    refuse_pending_pattern(p)
+        refuse_pending_pattern(p)
         if vec_len[u32](&(*p).qpre) > 0 {
             vec_clear[u32](&(*p).qpre)
             complain(p)
@@ -8666,6 +8695,34 @@ fn enum_template(p: *mut Parser, name: u32) {
     }
 }
 
+// `(T1, T2)` behind a variant name of an `enum` or an `error` set; records
+// the types and returns how many.
+fn variant_payload(p: *mut Parser) -> u32 {
+    unsafe {
+        var tlen: u32 = 0
+        if !eat(p, A_LPAREN) {
+            return tlen
+        }
+        while !actual(p, A_RPAREN) && !at_end(p) {
+            let before: usize = (*p).pos
+            let t: u32 = ty(p)
+            if t == ast.NOTHING {
+                break
+            }
+            pattern.pat_vt_add(mn(p), t)
+            tlen = tlen + 1
+            if !eat(p, A_COMMA) {
+                break
+            }
+            if (*p).pos == before {
+                next_bump(p)
+            }
+        }
+        expect(p, A_RPAREN)
+        return tlen
+    }
+}
+
 // `enum IDENT { A, B(i32), C(Point, bool) }`
 fn enum_decl(p: *mut Parser) {
     unsafe {
@@ -8704,28 +8761,7 @@ fn enum_decl(p: *mut Parser) {
             let vspan: u32 = tok_span(p)
             next_bump(p)
             let toff: u32 = pattern.pat_vt_start(mn(p))
-            var tlen: u32 = 0
-            if eat(p, A_LPAREN) {
-                while true {
-                    if actual(p, A_RPAREN) || at_end(p) {
-                        break
-                    }
-                    let vor2: usize = (*p).pos
-                    let t: u32 = ty(p)
-                    if t == ast.NOTHING {
-                        break
-                    }
-                    pattern.pat_vt_add(mn(p), t)
-                    tlen = tlen + 1
-                    if !eat(p, A_COMMA) {
-                        break
-                    }
-                    if (*p).pos == vor2 {
-                        next_bump(p)
-                    }
-                }
-                expect(p, A_RPAREN)
-            }
+            let tlen: u32 = variant_payload(p)
             if pattern.pat_variant_find(mn(p), ei, vname) != NONE {
                 var vd1: [u8; 9] = "variant '"
                 var vd2: [u8; 31] = "' is already declared in enum '"
@@ -8753,9 +8789,10 @@ fn enum_decl(p: *mut Parser) {
     }
 }
 
-// `error IDENT { A, B, C }` -- an error set (errors.rs::errors_decl).
-// The name is NOT renamed: error sets are visible program wide, just like
-// enum names (SPEC 14.1). Codes start at 1, in order of declaration.
+// `error IDENT { A, B(str) }` -- an error set (errors/parse.rs). The name is
+// NOT renamed: error sets are visible program wide, just like enum names
+// (SPEC 14.1). Codes start at 1, in order of declaration. A set with data is
+// an enum of the same name as well, with the code as tag.
 fn error_decl(p: *mut Parser) {
     unsafe {
         let kpos: u64 = at_pos(p, 0)
@@ -8774,35 +8811,75 @@ fn error_decl(p: *mut Parser) {
             // this error set is already declared
             complain(p)
         }
-        var n: u32 = 0
+        var names: Vec[u32] = vec_new[u32]()
+        var toffs: Vec[u32] = vec_new[u32]()
+        var tlens: Vec[u32] = vec_new[u32]()
+        let has_data: bool = error_variants(p, mi, &names, &toffs, &tlens)
+        expect(p, A_RBRACE)
+        if vec_len[u32](&names) == 0 {
+            // An error set without a variant is an error (as in stage 0).
+            complain(p)
+        }
+        if has_data && mi != NONE && has_mu(p) {
+            error_enum(p, name, kpos, &names, &toffs, &tlens)
+            err.error_set_data_on(fh(p), mi)
+        }
+        vec_free[u32](&names)
+        vec_free[u32](&toffs)
+        vec_free[u32](&tlens)
+    }
+}
+
+// The variants up to the closing brace; true if one of them carries data.
+fn error_variants(p: *mut Parser, mi: u32, names: *mut Vec[u32], toffs: *mut Vec[u32], tlens: *mut Vec[u32]) -> bool {
+    unsafe {
+        var has_data: bool = false
         while true {
             while eat(p, A_COMMA) {}
             if actual(p, A_RBRACE) || at_end(p) {
-                break
+                return has_data
             }
             let before: usize = (*p).pos
             if !actual(p, A_IDENT) {
                 complain(p)
-                break
+                return has_data
             }
             let vn: u32 = tok_nr(p, 0)
             next_bump(p)
-            // A variant declared twice is an error (as in stage 0).
-            if mi != NONE {
-                if !err.error_variant_add(fh(p), mi, vn) {
-                    complain(p)
-                }
+            var toff: u32 = 0
+            var tlen: u32 = 0
+            if actual(p, A_LPAREN) && has_mu(p) {
+                toff = pattern.pat_vt_start(mn(p))
+                tlen = variant_payload(p)
             }
-            n = n + 1
+            has_data = has_data || tlen > 0
+            // A variant declared twice is an error (as in stage 0).
+            if mi != NONE && !err.error_variant_add(fh(p), mi, vn) {
+                complain(p)
+            }
+            vec_push[u32](names, vn)
+            vec_push[u32](toffs, toff)
+            vec_push[u32](tlens, tlen)
             if (*p).pos == before {
                 next_bump(p)
             }
         }
-        expect(p, A_RBRACE)
-        if n == 0 {
-            // An error set without a variant is an error (as in stage 0).
+        return has_data
+    }
+}
+
+fn error_enum(p: *mut Parser, name: u32, pos: u64, names: *mut Vec[u32], toffs: *mut Vec[u32], tlens: *mut Vec[u32]) {
+    unsafe {
+        if pattern.pat_enum_find(mn(p), name) != NONE {
             complain(p)
         }
+        let ei: u32 = pattern.pat_enum_add(mn(p), name, pos)
+        var k: usize = 0
+        while k < vec_len[u32](names) {
+            pattern.pat_variant_add(mn(p), ei, vec_at[u32](names, k), vec_at[u32](toffs, k), vec_at[u32](tlens, k))
+            k = k + 1
+        }
+        pattern.pat_tags_from_one(mn(p), ei)
     }
 }
 

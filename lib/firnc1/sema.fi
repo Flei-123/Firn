@@ -63,10 +63,13 @@ import fmtstr
 import capture
 import closescape
 import staticinit
+import errshape
+import errview
 import membership
 
 export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, sema_widen32,
     // what matchcheck.fi and patcheck.fi build on
+    enum_at, fe, has_fe,
     mu, table, names, tree, expr, stmt, cond, block_from, value_arm, value_tail, arms_differ, range_on,
     range_off, say, complain, is_error, is_bool, is_int, var_create, const_search, const_value,
     fits_in, tuple_elems, str_ty, str_like, fn_search, sema_error_ty, result_set, void_ty, sema_lends,
@@ -1003,10 +1006,19 @@ fn unsafe_call_check(s: *mut Sema, f: u32, e: u32) {
 }
 
 // A function with a result has to `return` on every path. `name` NONE: a closure.
+// `E!()`: an error union whose success value is nothing.
+fn is_unit_union(s: *mut Sema, t: u32) -> bool {
+    if !has_fe(s) {
+        return false
+    }
+    let u: u32 = err.error_union_of_ty(fe(s), table(s), t)
+    return u != NONE && types.ty_kind(table(s), err.error_u_valty(fe(s), u)) == types.K_VOID
+}
+
 fn return_check(s: *mut Sema, name: u32, body: u32, pos: u64) {
     unsafe {
         let kind: u32 = types.ty_kind(table(s), (*s).ret)
-        if kind == types.K_VOID || is_error(s, (*s).ret) {
+        if kind == types.K_VOID || is_error(s, (*s).ret) || is_unit_union(s, (*s).ret) {
             return
         }
         var flow: retflow.Flow = retflow.Flow { tree: tree(s), names: names(s), mu: 0 as *mut pattern.Pat }
@@ -3790,6 +3802,10 @@ fn binary(s: *mut Sema, e: u32, note: u32) -> u32 {
                     let ls: u32 = err.error_set_of_ty(fe(s), table(s), lt2)
                     let rs: u32 = err.error_set_of_ty(fe(s), table(s), rt2)
                     if ls != NONE && rs != NONE && ls == rs {
+                        if err.error_set_data(fe(s), ls) && !is_plain_variant(s, l) && !is_plain_variant(s, r) {
+                            var mq2015: [u8; 68] = "two values of the error set '%n' cannot be compared, it carries data"
+                            say(s, ast.expr_pos(tree(s), e), elen(s, e), (&mq2015[0]) as u64, 68, (err.error_set_name(fe(s), ls)) as u64, 0, 0, 0)
+                        }
                         return (*s).t_bool
                     }
                     if !is_error(s, lt2) && !is_error(s, rt2) {
@@ -5504,7 +5520,8 @@ fn call(s: *mut Sema, e: u32) -> u32 {
             var vn: u32 = NONE
             err.error_name_split((*s).feh, names(s), name, &en, &vn)
             if en != NONE {
-                if err.error_set_find(fe(s), en) != NONE {
+                let si: u32 = err.error_set_find(fe(s), en)
+                if si != NONE && (!err.error_set_data(fe(s), si) || err.error_variant_code(fe(s), si, vn) == 0) {
                     return error_ctor_check(s, en, e)
                 }
             }
@@ -5966,14 +5983,17 @@ fn call(s: *mut Sema, e: u32) -> u32 {
         }
         unsafe_call_check(s, f, e)
         let plen: u32 = ast.fn_plen(b, f as usize)
-        if cnt != plen {
+        // `fmt_shape(f, value)`: lowering adds the description, so only the
+        // builder is checked against the signature.
+        let shows: bool = errshape.errshape_is_step(names(s), name)
+        if cnt != plen && !shows {
             var mm1033: [u8; 46] = "function '%n' expects %d argument(s), found %d"
             say(s, ast.expr_pos(tree(s), e), 1, (&mm1033[0]) as u64, 46, (name) as u64, (plen) as u64, (cnt) as u64, 0)
         }
         var k: u32 = 0
         while k < cnt {
             let arg: u32 = ast.child_at(b, off + k)
-            if k < plen {
+            if k < plen && !(shows && k == 1) {
                 let pt: u32 = types.param_ty_resolved(table(s), f as usize, k)
                 // HOOK error unions: implicit conversion of an argument
                 // (errors.rs::hook_coerce in `call`).
@@ -6683,6 +6703,15 @@ fn inferred_array(s: *mut Sema, off: u32, cnt: u32) -> u32 {
 
 // ------------------------------------------------- enum/match (sema_match.rs)
 //
+// The enum of a struct: a real one, or an error set or union seen as one
+// (errview.fi).
+fn enum_at(s: *mut Sema, sidx: u32) -> u32 {
+    if has_fe(s) {
+        return errview.errview_at(fe(s), mu(s), table(s), sidx)
+    }
+    return pattern.pat_enum_at_struct(mu(s), sidx)
+}
+
 // Enum constructors; patterns and `match` live in patcheck.fi / matchcheck.fi.
 
 // Check `Enum::Variant(args..)`. Yields the enum type.
@@ -6709,7 +6738,7 @@ fn ctor_check(s: *mut Sema, name: u32, e: u32) -> u32 {
         var ei: u32 = pattern.pat_enum_find(mu(s), ename)
         let hint: u32 = (*s).ctor_hint
         if ei == NONE && hint != NONE && types.ty_kind(table(s), hint) == types.K_STRUCT {
-            let hi: u32 = pattern.pat_enum_at_struct(mu(s), types.ty_a(table(s), hint))
+            let hi: u32 = enum_at(s, types.ty_a(table(s), hint))
             if hi != NONE && pattern.pat_e_base(mu(s), hi) == ename {
                 ei = hi
             }
@@ -6818,6 +6847,9 @@ fn value_arm(s: *mut Sema, bi: u32, from: u32, want: u32) -> u32 {
     unsafe {
         let b: *mut ast.Tree = tree(s)
         let n: u32 = ast.b_len(b, bi)
+        if want != NONE && types.ty_kind(table(s), want) == types.K_VOID {
+            return unit_arm(s, bi, from, n, want)
+        }
         if n == from {
             say(s, ast.block_end(b, bi), 1, (&MX_NOVAL_BLOCK[0]) as u64, MX_NOVAL_BLOCK_LEN, 0, 0, 0, 0)
             return (*s).t_error
@@ -6846,6 +6878,23 @@ fn value_arm(s: *mut Sema, bi: u32, from: u32, want: u32) -> u32 {
         say(s, ast.stmt_pos(b, last), 1, (&MX_NOVAL_BLOCK[0]) as u64, MX_NOVAL_BLOCK_LEN, 0, 0, 0, 0)
         return (*s).t_error
     }
+}
+
+// An arm where `()` is wanted (a handler of `f() catch {..}`): any statements.
+fn unit_arm(s: *mut Sema, bi: u32, from: u32, n: u32, want: u32) -> u32 {
+    let b: *mut ast.Tree = tree(s)
+    var kind: u32 = NONE
+    var k: u32 = from
+    while k < n {
+        let st: u32 = ast.slist_at(b, ast.b_off(b, bi) + k)
+        kind = ast.s_kind(b, st)
+        stmt(s, st)
+        k = k + 1
+    }
+    if kind == ast.S_RET || kind == ast.S_BREAK || kind == ast.S_CONT {
+        return NONE
+    }
+    return want
 }
 
 // Is `e` a block branch that always leaves (`if c { return 1 } else { 2 }`)?
@@ -6900,13 +6949,66 @@ fn try_check(s: *mut Sema, e: u32) -> u32 {
             say(s, ast.expr_pos(tree(s), e), 1, (&mm3002[0]) as u64, 88, ((*s).ret) as u64, 0, 0, 0)
             return val
         }
-        if err.error_u_set(fe(s), ru) != err.error_u_set(fe(s), u) {
-            var mm3003: [u8; 79] = "'try' yields errors of the set '%n', the function yields errors of the set '%n'"
-            say(s, ast.expr_pos(tree(s), e), 1, (&mm3003[0]) as u64, 79, (err.error_set_name(fe(s), err.error_u_set(fe(s), u))) as u64, (err.error_set_name(fe(s), err.error_u_set(fe(s), ru))) as u64, 0, 0)
-            return val
+        let outer: u32 = err.error_u_set(fe(s), ru)
+        let inner: u32 = err.error_u_set(fe(s), u)
+        var tag: u32 = 0
+        var at: u64 = 0
+        if outer != inner {
+            let found: u32 = cause_variant(s, outer, inner, &tag, &at)
+            if found != 1 {
+                say_try_sets(s, e, inner, outer, found)
+                return val
+            }
         }
+        err.error_wrap_set(fe(s), e, tag, at)
         err.error_try_set(fe(s), e, u)
         return val
+    }
+}
+
+// How many variants of the set `outer` have the set `inner` as their only
+// payload -- those can carry the cause of a `try`; `tag`/`at` describe one.
+fn cause_variant(s: *mut Sema, outer: u32, inner: u32, tag: *mut u32, at: *mut u64) -> u32 {
+    if !err.error_set_data(fe(s), outer) || !has_mu(s) {
+        return 0
+    }
+    let m: *mut pattern.Pat = mu(s)
+    let ei: u32 = pattern.pat_enum_find(m, err.error_set_name(fe(s), outer))
+    let first: u32 = pattern.pat_e_voff(m, ei)
+    var found: u32 = 0
+    var k: u32 = 0
+    while k < pattern.pat_e_vlen(m, ei) {
+        let vi: u32 = first + k
+        k = k + 1
+        if pattern.pat_v_tlen(m, vi) != 1 {
+            continue
+        }
+        let ri: u32 = pattern.pat_v_roff(m, vi)
+        if err.error_set_of_ty(fe(s), table(s), pattern.pat_rf_ty(m, ri)) == inner {
+            found = found + 1
+            unsafe {
+                *tag = pattern.pat_v_tag(m, vi)
+                *at = pattern.pat_rf_off(m, ri)
+            }
+        }
+    }
+    return found
+}
+
+fn say_try_sets(s: *mut Sema, e: u32, inner: u32, outer: u32, found: u32) {
+    unsafe {
+        let from: u64 = err.error_set_name(fe(s), inner) as u64
+        let to: u64 = err.error_set_name(fe(s), outer) as u64
+        rt.buf_clear(&(*s).dhelp)
+        if found == 0 {
+            var add: [u8; 62] = "add a variant to '%n' that carries the cause, e.g. 'Cause(%n)'"
+            msgfmt.fmt_msg(&(*s).dhelp, (&add[0]) as u64, 62, table(s), names(s), to, from, 0, 0)
+        } else {
+            var pick: [u8; 71] = "several variants of '%n' carry '%n': write 'catch |e| return %n::..(e)'"
+            msgfmt.fmt_msg(&(*s).dhelp, (&pick[0]) as u64, 71, table(s), names(s), to, from, to, 0)
+        }
+        var mm3003: [u8; 79] = "'try' yields errors of the set '%n', the function yields errors of the set '%n'"
+        say(s, ast.expr_pos(tree(s), e), 1, (&mm3003[0]) as u64, 79, from, to, 0, 0)
     }
 }
 
@@ -6963,14 +7065,14 @@ fn error_ctor_check(s: *mut Sema, en: u32, e: u32) -> u32 {
         var ctor_set: u32 = NONE
         var ctor_var: u32 = NONE
         err.error_name_split((*s).feh, names(s), ast.e_a(b, e), &ctor_set, &ctor_var)
-        if cnt > 0 {
-            var mm3006: [u8; 45] = "the error variant '%n::%n' carries no payload"
-            say(s, ast.expr_pos(tree(s), e), 1, (&mm3006[0]) as u64, 45, (ctor_set) as u64, (ctor_var) as u64, 0, 0)
-        }
-        if err.error_ctor_code((*s).feh, names(s), ast.e_a(b, e)) < 0 {
+        if err.error_variant_code(fe(s), err.error_set_find(fe(s), en), ctor_var) == 0 {
             var mm3007: [u8; 34] = "error set '%n' has no variant '%n'"
             say(s, ast.expr_pos(tree(s), e), 1, (&mm3007[0]) as u64, 34, (ctor_set) as u64, (ctor_var) as u64, 0, 0)
             return (*s).t_error
+        }
+        if cnt > 0 {
+            var mm3006: [u8; 45] = "the error variant '%n::%n' carries no payload"
+            say(s, ast.expr_pos(tree(s), e), 1, (&mm3006[0]) as u64, 45, (ctor_set) as u64, (ctor_var) as u64, 0, 0)
         }
         return err.error_set_ty(fe(s), table(s),
             err.error_set_find(fe(s), en))
@@ -7015,6 +7117,13 @@ fn coerce_check(s: *mut Sema, e: u32, want: u32) -> bool {
 
 // Is the expression RECOGNISABLY an error value (`quiet_set`, errors.rs):
 // a variant `E::V` or a variable whose type is an error set.
+// `Set::Variant` without arguments.
+fn is_plain_variant(s: *mut Sema, e: u32) -> bool {
+    let b: *mut ast.Tree = tree(s)
+    return ast.e_kind(b, e) == ast.E_CALL && ast.e_c(b, e) == 0
+    && pattern.pat_is_ctorname(names(s), ast.e_a(b, e))
+}
+
 fn error_quiet_set(s: *mut Sema, e: u32) -> u32 {
     let b: *mut ast.Tree = tree(s)
     let a: u32 = ast.e_kind(b, e)
@@ -7354,7 +7463,7 @@ fn stmt(s: *mut Sema, i: u32) {
         if a == ast.S_RET {
             let w: u32 = (*s).ret
             if ast.s_a(b, i) == ast.NOTHING {
-                if types.ty_kind(table(s), w) != types.K_VOID && !is_error(s, w) {
+                if types.ty_kind(table(s), w) != types.K_VOID && !is_error(s, w) && !is_unit_union(s, w) {
                     var mm1030: [u8; 54] = "'return' without value, a value of type %t is expected"
                     say(s, ast.stmt_pos(b, i), 1, (&mm1030[0]) as u64, 54, (w) as u64, 0, 0, 0)
                 }
@@ -7550,6 +7659,10 @@ fn fmt_target(s: *mut Sema, name: u32, e: u32) -> u32 {
         }
         var step: [u8; 10] = "fmt_number"
         let slen: usize = 10
+        if has_fe(s) && err.error_set_of_ty(fe(s), table(s), t) != NONE {
+            var w7: [u8; 9] = "fmt_shape"
+            return fmt_join(s, p, n - 9, (&w7[0]) as u64, 9)
+        }
         if str_like(s, t) {
             var w1: [u8; 7] = "fmt_str"
             return fmt_join(s, p, n - 9, (&w1[0]) as u64, 7)
@@ -7887,6 +8000,9 @@ fn sema_run(s: *mut Sema) {
         //    `__eu#<n>` placeholders.
         var fe_so_far: usize = 0
         if has_fe(s) {
+            if has_mu(s) {
+                err.error_pat(fe(s), (*s).mu)
+            }
             err.error_register((*s).feh, table(s), names(s))
             types.types_error_set(table(s), (*s).feh)
         }
@@ -7920,7 +8036,13 @@ fn sema_run(s: *mut Sema) {
         }
         // 1. Struct layout and function signatures -- the same computation as
         //    in `types.fi`, here once for everything.
-        types.types_resolve(table(s), b, names(s))
+        types.types_resolve_structs(table(s), b, names(s))
+        // Enum layouts, before any signature can ask for their size
+        // (`layout_enums` in stage 0).
+        if has_mu(s) {
+            pattern.pat_layout(mu(s), table(s), b, names(s))
+        }
+        types.types_resolve_signatures(table(s), b, names(s))
         if types.types_unknown(table(s)) != 0 {
             let ute: u32 = types.types_unknown_first(table(s))
             var mu1: [u8; 17] = "unknown type '%n'"
@@ -7967,11 +8089,8 @@ fn sema_run(s: *mut Sema) {
             // unknown sets, unions used as a field type).
             fe_so_far = drain_reg(s, err.error_regerr(fe(s)), fe_so_far)
         }
-        // 1b. Enums: record the LAYOUTS -- after the struct layout of the
-        //    handwritten structs and before any use (`layout_enums` in
-        //    stage 0). Errors from that count too.
+        // 1b. Errors from the enum layouts count too.
         if has_mu(s) {
-            pattern.pat_layout(mu(s), table(s), b, names(s))
             mu_so_far = drain_reg(s, pattern.pat_regerr(mu(s)), mu_so_far)
         }
         // 1c. gc classes: work out the field layout -- only here are the structs

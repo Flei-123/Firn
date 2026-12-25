@@ -62,8 +62,11 @@ impl ArmTypes {
 }
 
 fn check_value_block(ck: &mut Checker, body: &Block, hint: Option<&Type>) -> Option<(Type, Span)> {
+    // HOOK fehlerunionen: where `()` is wanted no value is missing.
+    let unit = hint == Some(&Type::Void);
     let (last, init) = match body.stmts.split_last() {
         Some(parts) => parts,
+        None if unit => return Some((Type::Void, body.end)),
         None => return Some((no_value(ck, body.end), body.end)),
     };
     for s in init {
@@ -72,7 +75,7 @@ fn check_value_block(ck: &mut Checker, body: &Block, hint: Option<&Type>) -> Opt
     match last {
         Stmt::Expr(e) => {
             let t = ck.expr(e, hint);
-            if matches!(t, Type::Void) {
+            if matches!(t, Type::Void) && !unit {
                 ck.dg.error_note(
                     e.span,
                     "this expression has no value".to_string(),
@@ -89,6 +92,9 @@ fn check_value_block(ck: &mut Checker, body: &Block, hint: Option<&Type>) -> Opt
         }
         other => {
             ck.check_stmt(other);
+            if unit {
+                return Some((Type::Void, other.span()));
+            }
             Some((no_value(ck, other.span()), other.span()))
         }
     }

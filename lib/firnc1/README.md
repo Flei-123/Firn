@@ -31,6 +31,10 @@ check) -> `patlower.fi` with `patplan.fi` and `pattests.fi`. `patstmt.fi` turns 
 loop labels in `looplabel.fi`. Gates: `tools/langprobe` area `patterns`, `tests/754*.fi`,
 `tests/neg/754*.fi`, `tests/neg/755*.fi`.
 
+Error unions: `err.fi` (registry and layout), `errview.fi` (a set or union as an enum for `match`
+and `drop`), `errpat.fi` (`Ok`/`Err`), `errshape.fi` (`{e}`), `errentry.fi` (`main` returning an
+error). Twin of `compiler/src/errors/`; gate: `tools/langprobe` area `errors`.
+
 Gates: `tools/diff_c0c1.sh` (includes `tools/firnc1_debt.sh`, the ratchet of
 skipped tests), `tools/fixpoint.sh`, and the `tools/*_compare.sh` scripts that
 compare each stage with firnc0.

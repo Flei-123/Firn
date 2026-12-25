@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: MPL-2.0
+// Shows a value along a description of its type: the run time half of
+// `f"{e}"` for error values. The compilers write the description
+// (compiler/src/errors/show.rs, lib/firnc1/errshape.fi), std.io calls `show`.
+//
+//   type   := 'b' | 'i' size | 'u' size | 'f' size | 's' | '?'
+//           | 'e{' name '|' { tag ':' variant '(' { field ',' } ');' } '}'
+//           | 'p{' { field ',' } '}'                      (tuple)
+//           | 't{' name '|' { offset '=' name '@' type ',' } '}'   (struct)
+//   field  := offset '@' type
+import std.rt
+import std.num
+
+export { show }
+
+// Position in the description.
+struct Cursor { at: u64, end: u64 }
+
+fn show(out: *mut rt.Buf, value: u64, desc: u64, n: usize) {
+    var c: Cursor = Cursor { at: desc, end: desc + n as u64 }
+    walk(out, &c, value, true)
+}
+
+fn peek(c: *mut Cursor) -> u8 {
+    unsafe {
+        if c.at >= c.end { return 0 as u8 }
+        return rt.ld8(c.at, 0)
+    }
+}
+
+fn take(c: *mut Cursor) -> u8 {
+    unsafe {
+        let ch = peek(c)
+        c.at += 1
+        return ch
+    }
+}
+
+// Steps over a delimiter.
+fn skip(c: *mut Cursor) {
+    if take(c) == 0 { return }
+}
+
+fn number(c: *mut Cursor) -> u64 {
+    var v: u64 = 0
+    while peek(c) >= '0' && peek(c) <= '9' {
+        v = v * 10 + (take(c) - '0') as u64
+    }
+    return v
+}
+
+// Consumes a name and the `stop` behind it; prints the name when `live`.
+fn name(out: *mut rt.Buf, c: *mut Cursor, stop: u8, live: bool) {
+    while peek(c) != stop && peek(c) != 0 {
+        let ch = take(c)
+        if live { rt.buf_push(out, ch) }
+    }
+    skip(c)
+}
+
+fn text(out: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(out, s.p as u64, s.n) }
+}
+
+// Parses one type; with `live` it also shows the value at `addr`. A variant
+// that is not stored is walked without reading memory.
+fn walk(out: *mut rt.Buf, c: *mut Cursor, addr: u64, live: bool) {
+    let kind = take(c)
+    if kind == 'e' {
+        walk_enum(out, c, addr, live)
+    } else if kind == 'p' {
+        walk_tuple(out, c, addr, live)
+    } else if kind == 't' {
+        walk_struct(out, c, addr, live)
+    } else if kind == 'i' || kind == 'u' || kind == 'f' {
+        let size = number(c)
+        if live { number_value(out, kind, size, addr) }
+    } else if live {
+        leaf_value(out, kind, addr)
+    }
+}
+
+fn leaf_value(out: *mut rt.Buf, kind: u8, addr: u64) {
+    unsafe {
+        if kind == 'b' {
+            if rt.ld8(addr, 0) != 0 { text(out, "true") } else { text(out, "false") }
+        } else if kind == 's' {
+            quoted(out, *(addr as *str))
+        } else {
+            text(out, "..")
+        }
+    }
+}
+
+fn number_value(out: *mut rt.Buf, kind: u8, size: u64, addr: u64) {
+    unsafe {
+        if kind == 'i' {
+            rt.buf_push_dec_i64(out, signed_at(addr, size))
+        } else if kind == 'u' {
+            rt.buf_push_dec_u64(out, unsigned_at(addr, size))
+        } else if size == 4 {
+            float_value(out, (*(addr as *f32)) as f64)
+        } else {
+            float_value(out, *(addr as *f64))
+        }
+    }
+}
+
+fn signed_at(addr: u64, size: u64) -> i64 {
+    unsafe {
+        if size == 1 { return (*(addr as *i8)) as i64 }
+        if size == 2 { return (*(addr as *i16)) as i64 }
+        if size == 4 { return (*(addr as *i32)) as i64 }
+        return *(addr as *i64)
+    }
+}
+
+fn unsigned_at(addr: u64, size: u64) -> u64 {
+    unsafe {
+        if size == 1 { return (*(addr as *u8)) as u64 }
+        if size == 2 { return (*(addr as *u16)) as u64 }
+        if size == 4 { return (*(addr as *u32)) as u64 }
+        return *(addr as *u64)
+    }
+}
+
+fn float_value(out: *mut rt.Buf, x: f64) {
+    var b: num.Bytes = num.bytes_new()
+    if num.write_f64(&b, x) {
+        unsafe { rt.buf_push_bytes(out, rt.addr_of(b.ptr), b.len) }
+    }
+    num.bytes_free(&b)
+}
+
+fn quoted(out: *mut rt.Buf, s: str) {
+    rt.buf_push(out, '"')
+    unsafe {
+        var i: usize = 0
+        while i < s.n {
+            escaped(out, rt.ld8(s.p as u64, i))
+            i += 1
+        }
+    }
+    rt.buf_push(out, '"')
+}
+
+fn escaped(out: *mut rt.Buf, ch: u8) {
+    if ch == '"' || ch == '\\' {
+        rt.buf_push(out, '\\')
+        rt.buf_push(out, ch)
+    } else if ch == '\n' {
+        text(out, "\\n")
+    } else if ch == '\r' {
+        text(out, "\\r")
+    } else if ch == '\t' {
+        text(out, "\\t")
+    } else {
+        rt.buf_push(out, ch)
+    }
+}
+
+// `Name::Variant(a, b)`
+fn walk_enum(out: *mut rt.Buf, c: *mut Cursor, addr: u64, live: bool) {
+    skip(c)
+    var set: Cursor = Cursor { at: 0, end: 0 }
+    unsafe {
+        set.at = c.at
+        set.end = c.end
+    }
+    name(out, c, '|', false)
+    var tag: u64 = 0
+    unsafe {
+        if live { tag = rt.ld32(addr, 0) as u64 }
+    }
+    while peek(c) != '}' && peek(c) != 0 {
+        let stored = number(c) == tag && live
+        skip(c)
+        if stored {
+            var again: Cursor = set
+            name(out, &again, '|', true)
+            text(out, "::")
+        }
+        name(out, c, '(', stored)
+        walk_fields(out, c, addr, stored)
+        skip(c)
+    }
+    skip(c)
+}
+
+// The payload of a variant up to and including its ')'.
+fn walk_fields(out: *mut rt.Buf, c: *mut Cursor, addr: u64, live: bool) {
+    var count: u64 = 0
+    while peek(c) != ')' && peek(c) != 0 {
+        if live {
+            if count == 0 { text(out, "(") } else { text(out, ", ") }
+        }
+        let off = number(c)
+        skip(c)
+        walk(out, c, addr + off, live)
+        skip(c)
+        count += 1
+    }
+    skip(c)
+    if live && count > 0 { text(out, ")") }
+}
+
+fn walk_tuple(out: *mut rt.Buf, c: *mut Cursor, addr: u64, live: bool) {
+    skip(c)
+    if live { text(out, "(") }
+    var count: u64 = 0
+    while peek(c) != '}' && peek(c) != 0 {
+        if live && count > 0 { text(out, ", ") }
+        let off = number(c)
+        skip(c)
+        walk(out, c, addr + off, live)
+        skip(c)
+        count += 1
+    }
+    skip(c)
+    if live { text(out, ")") }
+}
+
+// `Name { a: 1, b: 2 }`
+fn walk_struct(out: *mut rt.Buf, c: *mut Cursor, addr: u64, live: bool) {
+    skip(c)
+    name(out, c, '|', live)
+    if live { text(out, " {") }
+    var count: u64 = 0
+    while peek(c) != '}' && peek(c) != 0 {
+        if live {
+            if count == 0 { text(out, " ") } else { text(out, ", ") }
+        }
+        let off = number(c)
+        skip(c)
+        name(out, c, '@', live)
+        if live { text(out, ": ") }
+        walk(out, c, addr + off, live)
+        skip(c)
+        count += 1
+    }
+    skip(c)
+    if live { text(out, " }") }
+}

@@ -159,7 +159,7 @@ impl<'a> Parser<'a> {
         if self.at(&TokKind::LBrace) {
             return self.struct_pattern(name, sp, depth);
         }
-        if name == SOME && self.at(&TokKind::LParen) {
+        if (name == SOME || crate::errors::pattern::is_result_ctor(&name)) && self.at(&TokKind::LParen) {
             let (subs, end) = self.sub_patterns(depth)?;
             return Some(Pattern::Variant { ename: None, vname: name, subs, span: Parser::join(sp, end) });
         }

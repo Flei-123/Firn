@@ -794,7 +794,11 @@ impl<'a> Checker<'a> {
         }
         self.check_block(&f.body, true);
         self.scopes.pop();
-        if sig.ret != Type::Void && !sig.ret.is_error() && !block_returns(&f.body) {
+        if sig.ret != Type::Void
+            && !sig.ret.is_error()
+            && !crate::errors::is_unit_union(&sig.ret)
+            && !block_returns(&f.body)
+        {
             self.dg.error_note(
                 f.span,
                 format!(
@@ -1726,7 +1730,7 @@ constants declared before it, and '+ - * /'"
                 let want = self.ret.clone();
                 match value {
                     None => {
-                        if want != Type::Void && !want.is_error() {
+                        if want != Type::Void && !want.is_error() && !crate::errors::is_unit_union(&want) {
                             self.dg.error(
                                 *span,
                                 format!(
@@ -3076,6 +3080,7 @@ constants declared before it, and '+ - * /'"
             Type::F64 => "fmt_f64",
             Type::F32 => "fmt_f32",
             _ if crate::strtype::is_str_like(&t) => "fmt_str",
+            _ if crate::errors::show::is_showable(&t) => crate::errors::show::STEP,
             other => {
                 self.dg.error_note(
                     span,
@@ -3096,6 +3101,10 @@ constants declared before it, and '+ - * /'"
         // TYPE of x (strtype.rs / fmt_target, round 70). The name is resolved
         // here and the ordinary check runs on the resolved one.
         if let Some(real) = self.fmt_target(name, args, espan) {
+            // HOOK fehlerunionen: an error value shows itself (errors/show.rs)
+            if let Some(t) = crate::errors::show::check_call(self, &real, args, espan) {
+                return t;
+            }
             return self.call(&real, args, nspan, espan);
         }
         let is_value = |n: &str| {

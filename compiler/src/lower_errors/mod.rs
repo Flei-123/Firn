@@ -1,27 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Lowering of the error unions `E!T` to FIR (module `fehlerunionen`, SPEC §5.1).
 //!
-//! An error union is a plain struct (`errors.rs`):
-//! `{ __err: u32, __val: T }`, `__err == 0` means success. So no new FIR
-//! instruction is needed here — just `load`/`store`, one comparison and one
-//! branch.
+//! A union is a plain struct whose first `u32` is the code (`errors/mod.rs`),
+//! `0` means success. So no new FIR instruction is needed here — just
+//! `load`/`store`, one comparison and one branch.
 //!
-//! What is produced:
-//!  * `IoError::NotFound` — `store __err = code`
-//!  * implicit conversion at `return`/`let`/assignment — `__err = 0` plus the
-//!    value, respectively `__err = code`
-//!  * `try a` — `if a.__err != 0 { return error(a.__err) }`, else `a.__val`
-//!  * `a catch b` — `if a.__err == 0 { a.__val } else { b }`
+//!  * `mod.rs`  — constructors, implicit conversion at `return`/`let`, `==`
+//!  * `flow.rs` — `try` and `catch`
+//!  * `show.rs` — arguments of the step behind `f"{e}"`
+//!
+//! Constructors of a set WITH data are enum constructors (`lower_match.rs`).
+
+mod flow;
+mod show;
 
 use std::cell::RefCell;
-use crate::fx::HashSet;
 
 use crate::ast::{Expr, ExprId, ExprKind};
 use crate::errors::{
-    catch_bind, catch_of, coerce_of, error_set_of, is_error_set_name, try_of, variant_code,
+    coerce_of, error_set_of, has_data, is_error_set_name, is_unit_union, variant_code, CoerceInfo,
     CoerceKind, CATCH_NAME, TRY_NAME,
 };
-use crate::fir::{CmpOp, FTy, Op, Term, Val};
+use crate::fir::{CmpOp, FTy, Op, Val};
+use crate::fx::HashSet;
 use crate::lower::Lower;
 use crate::types::Type;
 
@@ -29,7 +30,7 @@ use crate::types::Type;
 enum Kind {
     Try,
     Catch,
-    /// `ErrorSet::Variant`
+    /// `ErrorSet::Variant` of a set without data
     Ctor(i128),
 }
 
@@ -43,7 +44,7 @@ fn busy(id: ExprId) -> bool {
     BUSY.with(|b| b.borrow().contains(&id))
 }
 
-fn pending_coerce(e: &Expr) -> Option<crate::errors::CoerceInfo> {
+fn pending_coerce(e: &Expr) -> Option<CoerceInfo> {
     if busy(e.id) {
         return None;
     }
@@ -62,7 +63,7 @@ fn kind_of(e: &Expr) -> Option<Kind> {
         return Some(Kind::Catch);
     }
     let (set, variant) = name.split_once("::")?;
-    if !is_error_set_name(set) {
+    if !is_error_set_name(set) || has_data(set) {
         return None;
     }
     Some(Kind::Ctor(variant_code(set, variant)?))
@@ -86,15 +87,12 @@ pub(crate) fn hook_addr(lo: &mut Lower, e: &Expr) -> Option<Option<Val>> {
     if let Some(c) = pending_coerce(e) {
         let (size, align) = (c.union.size.max(1), c.union.align.max(1));
         let slot = lo.alloca(size, align);
-        return Some(match write_union(lo, slot, e, &c) {
-            Some(()) => Some(slot),
-            None => None,
-        });
+        return Some(write_union(lo, slot, e, &c).map(|()| slot));
     }
     let k = kind_of(e)?;
     Some(match k {
-        Kind::Try => try_value_addr(lo, e),
-        Kind::Catch => catch_slot(lo, e),
+        Kind::Try => flow::try_value_addr(lo, e),
+        Kind::Catch => flow::catch_slot(lo, e),
         Kind::Ctor(code) => ctor_addr(lo, e, code),
     })
 }
@@ -113,8 +111,8 @@ pub(crate) fn hook_write_into(lo: &mut Lower, addr: Val, e: &Expr) -> Option<Opt
         }
         Kind::Try | Kind::Catch => {
             let src = match k {
-                Kind::Try => try_value_addr(lo, e),
-                _ => catch_slot(lo, e),
+                Kind::Try => flow::try_value_addr(lo, e),
+                _ => flow::catch_slot(lo, e),
             }?;
             let t = lo.ty_of(e);
             copy_value(lo, addr, src, &t)
@@ -130,8 +128,8 @@ pub(crate) fn hook_value(lo: &mut Lower, e: &Expr) -> Option<Option<Val>> {
         return None; // aggregates run through `hook_addr`
     }
     let addr = match k {
-        Kind::Try => try_value_addr(lo, e),
-        Kind::Catch => catch_slot(lo, e),
+        Kind::Try => flow::try_value_addr(lo, e),
+        Kind::Catch => flow::catch_slot(lo, e),
         Kind::Ctor(_) => return None,
     };
     Some(match addr {
@@ -147,15 +145,9 @@ pub(crate) fn hook_value(lo: &mut Lower, e: &Expr) -> Option<Option<Val>> {
 pub(crate) fn hook_stmt(lo: &mut Lower, e: &Expr) -> Option<Option<()>> {
     let k = kind_of(e)?;
     Some(match k {
-        Kind::Try => try_value_addr(lo, e).map(|_| ()),
-        Kind::Catch => catch_slot(lo, e).map(|_| ()),
-        Kind::Ctor(code) => {
-            let (size, align) = lo.size_align(&lo.ty_of(e));
-            let slot = lo.alloca(size, align);
-            let c = lo.constant(FTy::U32, code);
-            lo.store(FTy::U32, slot, c);
-            Some(())
-        }
+        Kind::Try => flow::try_value_addr(lo, e).map(|_| ()),
+        Kind::Catch => flow::catch_slot(lo, e).map(|_| ()),
+        Kind::Ctor(code) => ctor_addr(lo, e, code).map(|_| ()),
     })
 }
 
@@ -166,18 +158,27 @@ pub(crate) fn hook_return(lo: &mut Lower, v: &Expr) -> Option<Option<()>> {
     Some(do_return(lo, v, &c))
 }
 
+/// `// HOOK fehlerunionen`: `return` without a value and the end of the body
+/// of an `E!()` function. A union that fits a register is returned as the
+/// constant 0 by the caller of this hook; the one behind `sret` is written
+/// here.
+pub(crate) fn hook_success_without_value(lo: &mut Lower, ret: &Type) -> Option<()> {
+    if let Some(dst) = lo.sret {
+        if is_unit_union(ret) {
+            let zero = lo.constant(FTy::U32, 0);
+            lo.store(FTy::U32, dst, zero);
+            lo.ret_term(Some(dst));
+        }
+    }
+    Some(())
+}
+
 /// `// HOOK fehlerunionen` in `lower::lower_stmt` (`let x: E!T = value`).
 pub(crate) fn hook_let(lo: &mut Lower, name: &str, init: &Expr) -> Option<Option<()>> {
     let c = pending_coerce(init)?;
     let (size, align) = (c.union.size.max(1), c.union.align.max(1));
     let slot = lo.alloca(size, align);
-    Some(match write_union(lo, slot, init, &c) {
-        Some(()) => {
-            lo.declare(name, slot);
-            Some(())
-        }
-        None => None,
-    })
+    Some(write_union(lo, slot, init, &c).map(|()| lo.declare(name, slot)))
 }
 
 /// `// HOOK fehlerunionen` in `lower::lower_call`: the type of an argument
@@ -219,8 +220,8 @@ fn cmp_codes(lo: &mut Lower, cmp: CmpOp, a: &Expr, b: &Expr) -> Option<Val> {
 
 // ---------------------------------------------------------- Building blocks
 
-/// Writes the error union to `addr` — success value or error code.
-fn write_union(lo: &mut Lower, addr: Val, e: &Expr, c: &crate::errors::CoerceInfo) -> Option<()> {
+/// Writes the union to `addr` — success value or error.
+fn write_union(lo: &mut Lower, addr: Val, e: &Expr, c: &CoerceInfo) -> Option<()> {
     BUSY.with(|b| b.borrow_mut().insert(e.id));
     let r = write_union_inner(lo, addr, e, c);
     BUSY.with(|b| {
@@ -229,19 +230,21 @@ fn write_union(lo: &mut Lower, addr: Val, e: &Expr, c: &crate::errors::CoerceInf
     r
 }
 
-fn write_union_inner(
-    lo: &mut Lower,
-    addr: Val,
-    e: &Expr,
-    c: &crate::errors::CoerceInfo,
-) -> Option<()> {
+fn write_union_inner(lo: &mut Lower, addr: Val, e: &Expr, c: &CoerceInfo) -> Option<()> {
     match c.kind {
         CoerceKind::FromValue => {
             let zero = lo.constant(FTy::U32, 0);
             lo.store(FTy::U32, addr, zero);
+            if c.union.val_ty == Type::Void {
+                return lo.lower_expr_stmt(e);
+            }
             // Layer field access <-> storage location (layout.rs, DESIGN_GOALS 8)
             let va = lo.field_addr_at(addr, c.union.val_off);
             lo.write_into(va, e)
+        }
+        // An error value with data stands at the start of the union.
+        CoerceKind::FromError if c.union.err_size > crate::errors::CODE_SIZE => {
+            lo.write_into(addr, e)
         }
         CoerceKind::FromError => {
             let code = error_code(lo, e)?;
@@ -251,7 +254,7 @@ fn write_union_inner(
     }
 }
 
-/// Error code of an expression with the type of an error set.
+/// Error code of an expression with the type of a set without data.
 fn error_code(lo: &mut Lower, e: &Expr) -> Option<Val> {
     if let Some(Kind::Ctor(code)) = kind_of(e) {
         return Some(lo.constant(FTy::U32, code));
@@ -301,8 +304,8 @@ fn scalar_fty(t: &Type) -> Option<FTy> {
     }
 }
 
-/// `return` with implicit conversion into the error union of the function.
-fn do_return(lo: &mut Lower, v: &Expr, c: &crate::errors::CoerceInfo) -> Option<()> {
+/// `return` with implicit conversion into the union of the function.
+fn do_return(lo: &mut Lower, v: &Expr, c: &CoerceInfo) -> Option<()> {
     // `return E::Variant` is the error path, `return value` the success path —
     // the type checker has decided that already (`CoerceKind`).
     let error_path = matches!(c.kind, CoerceKind::FromError);
@@ -316,7 +319,7 @@ fn do_return(lo: &mut Lower, v: &Expr, c: &crate::errors::CoerceInfo) -> Option<
             }
         }
         None => {
-            // Up to 8 bytes the error union sits as one word in `rax`
+            // Up to 8 bytes the union sits as one word in `rax`
             // (abi.rs). The scratch slot is zeroed, so that the
             // padding bytes hold the same value at every build stage.
             let slot = lo.alloca(8, 8);
@@ -332,106 +335,4 @@ fn do_return(lo: &mut Lower, v: &Expr, c: &crate::errors::CoerceInfo) -> Option<
         }
     }
     Some(())
-}
-
-/// Leaves the function carrying the error code `code` (`try`).
-fn return_error(lo: &mut Lower, code: Val) -> Option<()> {
-    // ERROR PATH: the `errdefer` statements run here as well.
-    match lo.sret {
-        Some(dst) => {
-            lo.store(FTy::U32, dst, code);
-            lo.ret_term_error(Some(dst));
-        }
-        None => {
-            let slot = lo.alloca(8, 8);
-            let zero = lo.constant(FTy::I64, 0);
-            lo.store(FTy::I64, slot, zero);
-            lo.store(FTy::U32, slot, code);
-            let w = lo.load(FTy::I64, slot);
-            lo.ret_term_error(Some(w));
-        }
-    }
-    Some(())
-}
-
-/// `try a` — yields the address of the success value; on the error case the
-/// function is left carrying the same code.
-fn try_value_addr(lo: &mut Lower, e: &Expr) -> Option<Val> {
-    let ti = match try_of(e.id) {
-        Some(t) => t,
-        None => return lo.ice(e.span, "'try' without error union"),
-    };
-    let arg = match args_of(e).first() {
-        Some(a) => a.clone(),
-        None => return lo.ice(e.span, "'try' without operand"),
-    };
-    let src = lo.lower_addr(&arg)?;
-    let code = lo.load(FTy::U32, src);
-    let zero = lo.constant(FTy::U32, 0);
-    let bad = lo.push(
-        FTy::Bool,
-        Op::Cmp { op: CmpOp::Ne, ty: FTy::U32, a: code, b: zero },
-    );
-    let fail = lo.new_block();
-    let cont = lo.new_block();
-    lo.set_term(Term::BrCond { cond: bad, then_bb: fail, else_bb: cont });
-    lo.cur = fail;
-    return_error(lo, code)?;
-    lo.cur = cont;
-    // Layer field access <-> storage location (layout.rs, DESIGN_GOALS 8)
-    Some(lo.field_addr_at(src, ti.inner.val_off))
-}
-
-/// `a catch b` — yields the address of the result (success value or fallback).
-fn catch_slot(lo: &mut Lower, e: &Expr) -> Option<Val> {
-    let ci = match catch_of(e.id) {
-        Some(c) => c,
-        None => return lo.ice(e.span, "'catch' without error union"),
-    };
-    let args = args_of(e).to_vec();
-    let (lhs, rhs) = match (args.first(), args.get(1)) {
-        (Some(a), Some(b)) => (a.clone(), b.clone()),
-        _ => return lo.ice(e.span, "'catch' without two operands"),
-    };
-    let (size, align) = lo.size_align(&ci.inner.val_ty);
-    let slot = lo.alloca(size, align);
-    let src = lo.lower_addr(&lhs)?;
-    let code = lo.load(FTy::U32, src);
-    let zero = lo.constant(FTy::U32, 0);
-    let good = lo.push(
-        FTy::Bool,
-        Op::Cmp { op: CmpOp::Eq, ty: FTy::U32, a: code, b: zero },
-    );
-    let ok_bb = lo.new_block();
-    let old_bb = lo.new_block();
-    let join = lo.new_block();
-    lo.set_term(Term::BrCond { cond: good, then_bb: ok_bb, else_bb: old_bb });
-
-    lo.cur = ok_bb;
-    // Layer field access <-> storage location (layout.rs, DESIGN_GOALS 8)
-    let va = lo.field_addr_at(src, ci.inner.val_off);
-    copy_value(lo, slot, va, &ci.inner.val_ty)?;
-    if !lo.terminated() {
-        lo.set_term(Term::Br(join));
-    }
-
-    lo.cur = old_bb;
-    let bind = catch_bind(e.id);
-    if let Some(name) = &bind {
-        // `catch |e| …`: the error value appears in the fallback expression
-        lo.enter();
-        let eslot = lo.alloca(4, 4);
-        lo.store(FTy::U32, eslot, code);
-        lo.declare(name, eslot);
-    }
-    lo.write_into(slot, &rhs)?;
-    if bind.is_some() {
-        lo.leave();
-    }
-    if !lo.terminated() {
-        lo.set_term(Term::Br(join));
-    }
-
-    lo.cur = join;
-    Some(slot)
 }

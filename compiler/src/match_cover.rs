@@ -102,7 +102,7 @@ fn missing_variants(tcx: &TypeCtx, rows: &Rows, def: &EnumDef) -> Vec<String> {
         .map(|v| match v.name.as_str() {
             SOME if option => "Some(..)".to_string(),
             NONE if option => NONE.to_string(),
-            name => format!("{}::{}", def.name, name),
+            name => crate::errors::pattern::variant_label(&def.name, name),
         })
         .collect()
 }

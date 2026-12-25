@@ -556,7 +556,7 @@ fn read_all(path: &Str, alloc: inout Arena) -> IoError!Buf {
 }
 
 let buf = read_all(&p, inout a) catch |e| {
-    match e { IoError.NotFound => return default_buf(), else => return e }
+    match e { IoError::NotFound => default_buf(), _ => return e }
 }
 ```
 
@@ -2715,20 +2715,23 @@ O6. **Inlining across module boundaries** follows from the fact that the module
     (indirect recursion included) is never inlined, `#[constant_time]` functions
     and functions with `secret` values stay outside.
 
-#### 14.1.error_unions -- error unions `E!T` (round 3, module `fehlerunionen`)
+#### 14.1.error_unions -- error unions `E!T` (round 3, extended in language wave 25)
 
 With round 3, 5.1 is implemented as a language feature: the `error` declaration,
 the type syntax `E!T` (return type, variable type, field type, parameter type),
-implicit conversion at `return`, `try`, `catch` and `catch |e| fallback`. A `!T`
-value is implicitly `#[must_consume]`.
+implicit conversion at `return`, `try`, `catch`. A `!T` value is implicitly
+`#[must_consume]`. Since wave 25: variants with data, `E!()`, handler blocks,
+`catch return x` / `break` / `continue`, `try` wrapping the cause, `Ok`/`Err`
+patterns, `{e}` and `fn main() -> E!()` / `E!i32` (`docs/ERROR_UNIONS.md`).
 
 **The representation (binding).** An error union is a struct in
 `types::TypeCtx` with `__err: u32` at offset 0 (`0` = success, error codes from
 `1` on in the declaration order of the error set) and `__val: T` at
-`round_up(4, align(T))`; the pure error value `E` is the struct
-`{ __err: u32 }`. So the aggregate ABI (14.1 item 1), register allocation and
-codegen apply unchanged. The side tables and the checking are in
-`compiler/src/errors.rs`, the lowering in `compiler/src/lower_errors.rs`.
+`round_up(4, align(T))`; the pure error value `E` of a set without data is the
+struct `{ __err: u32 }`. A set with data is an enum whose tag is the code; its
+payload lies over `__val` of the union. So the aggregate ABI (14.1 item 1),
+register allocation and codegen apply unchanged. The checking is in
+`compiler/src/errors/`, the lowering in `compiler/src/lower_errors/`.
 
 Deliberately narrower than the text in 5.1 is the following:
 
@@ -2740,15 +2743,13 @@ F2. **Error set names are program-wide**, not per module -- like enumeration
     names (14.1.types). `LeseFehler::Ende` applies in every file,
     `modul.LeseFehler::Ende` does not exist. Proof:
     `tests/414_module_error.fi`.
-F3. **`try` demands the same error set.** There is no union or widening of error
-    sets and no re-keying while passing on; different sets are an error with
-    line and column (`tests/neg/err_wrong_set.fi`).
-F4. **`catch |e| ...` binds to an expression, not to a block.** The error value
-    `e` has the type of the error set and is examined with `==`/`!=`
-    (`tests/419_catch_binding.fi`); `match e { ... }` on an error value is
-    **not** implemented and reports a clean error. In its notation too, `catch`
-    is thereby narrower than the example in 5.1, which shows a block with a
-    `return` inside it.
+F3. **`try` demands the same error set, or one carrier.** A set with exactly one
+    variant whose only payload is the other set wraps the cause; there is no
+    other union or widening of error sets (`tests/neg/err_wrong_set.fi`,
+    `tests/neg/7570_try_without_carrier.fi`, `tests/7561_error_try_wrap.fi`).
+F4. **`Ok` and `Err` are patterns only.** A function writes `return v` and
+    `return E::Variant`; there is no `Ok(..)` value and no `.is_ok()`
+    (`tests/7566_error_ok_err.fi`).
 F5. **`defer` has existed since round 9, `errdefer` had not yet.**
 
     `defer <statement>` postpones the statement until the enclosing block is
@@ -2792,9 +2793,9 @@ F5. **`defer` has existed since round 9, `errdefer` had not yet.**
     `return try ...`. Proof: `tests/neg/errdefer_union_propagation.fi`.
     The run-time distinction (two cleanup paths behind a branch on the error
     code) is possible and will come when it is needed.
-F6. **No success type `()`.** `E!()` cannot be written (stage 0 does not know
-    `()` as type syntax); a function without a useful result returns for example
-    `E!i32`.
+F6. **`E!()` is the only place for `()`.** It is not a type of its own; the end
+    of the body and a bare `return` are the success value
+    (`tests/7562_error_unit.fi`).
 F7. **Where implicit conversion happens** is enumerated exhaustively: `return`,
     `let x: E!T = ...`, assignment, a field of a struct literal and an argument
     of a call. In array literals and in comparisons there is **no** conversion.
@@ -2811,7 +2812,8 @@ F10. **An error union over a struct success type is no good as the field type of
     (`tests/neg/err_union_in_struct.fi`). With a scalar success type
     (`E!i32`, `E!*mut u8`) the field type is allowed
     (`tests/408_union_field.fi`), and as a return, variable and parameter type
-    every success type is.
+    every success type is. A union over a set with data cannot be a field type
+    either.
 
 F11. **`E!f64` carries its value** -- since round 68, and not before. Up to
     round 67 the success value of an error union over `f64` was silently
