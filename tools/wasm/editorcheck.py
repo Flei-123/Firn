@@ -17,7 +17,8 @@ APP = sys.argv[2] if len(sys.argv) > 2 else "editor"
 WIDTH = 1100
 HEIGHT = 700
 STATUS_TOP = 672
-STATUS_LEFT_WIDTH = 900
+# The left text and the "modified" mark; the caret position (right of it) changes while typing.
+STATUS_LEFT_WIDTH = 990
 STATUS_BOTTOM = 696
 EDGE = 3
 TEXT_TOP = 160

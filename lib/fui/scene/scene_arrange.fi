@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/scene/scene_arrange.fi -- the arrange pass: rectangles, scroll content and memo replay
+// Part of fui.scene; callers outside this folder go through lib/fui/scene.fi (see lib/fui/scene/README.md).
+
+import fui.widget
+import fui.layout
+import fui.flex
+import fui.render
+import fui.viewport
+import fui.scene.scene_flexitems
+import fui.scene.scene_gridlayout
+import fui.scene.scene_measuring
+import fui.scene.scene_memocache
+import fui.scene.scene_model
+import fui.scene.scene_tree
+import fui.scene.scene_visibility
+
+// ======================================================================
+// PASS 3: ARRANGING
+// ======================================================================
+//
+// From the top down: the root is given the space, and
+// flex.flex_layout distributes it among the children. The rectangles that
+// come out are ABSOLUTE (window coordinates) -- also inside
+// a pane box, where the scroll position is already included.
+// That is why `scene_hit` hits without a second calculation, and that is why
+// after scrolling a renewed `scene_layout` suffices.
+// The content of a fitted scroll area is its first child's natural size in the
+// scrolling direction and the area (less the bar's gutter) in the other.
+fn fit_scroll_content(sc: *mut scene_model.Scene, nd: *mut scene_model.Node, v: *mut viewport.Viewport) {
+    let k: usize = (*nd).first
+    if (*nd).scroll_fit == 0 as u32 || k == scene_model.SCENE_NONE {
+        return
+    }
+    let bar: f64 = viewport.viewport_bar_pt(v) as f64
+    if (*nd).scroll_fit == scene_model.SCROLL_FIT_X {
+        viewport.viewport_set_content(v, (*scene_tree.nd(sc, k)).nat_w, (*nd).h - bar)
+    } else if (*nd).w > 0.0 {
+        viewport.viewport_set_content(v, (*nd).w - bar, (*scene_tree.nd(sc, k)).nat_h)
+    }
+}
+
+fn layout_node(sc: *mut scene_model.Scene, c: *mut render.Ctx, i: usize, x: f64,
+    y: f64, w: f64, h: f64) {
+    if i == scene_model.SCENE_NONE || i >= (*sc).n {
+        return
+    }
+    if scene_visibility.node_gone(sc, i) {
+        scene_visibility.collapse_tree(sc, i)
+        return
+    }
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    (*nd).x = x
+    (*nd).y = y
+    (*nd).w = w
+    (*nd).h = h
+    widget.w_place(&(*nd).e, x, y, w, h)
+    if (*nd).clip != (0 as u32) {
+        (*nd).clip_r = render.radius_of(c, &(*nd).e)
+    }
+    // THE PANE BOX ALWAYS GETS ITS RECTANGLE -- even when it is
+    // empty. Until 21.09.2026 the early return at `nkids ==
+    // 0` stood BEFORE this place, and a pane box without children therefore kept
+    // the rectangle that it got when it was created: its
+    // bars sat somewhere other than its background, `viewport_hit` calculated
+    // against an old viewport, and the clip cut off a surface
+    // that no longer existed. A list that has just been filtered to empty
+    // is no special case, but the normal case -- so
+    // this branch now stands before the early return.
+    //
+    // The children then get the CONTENT as their space, shifted by
+    // the scroll position.
+    var ox: f64 = x
+    var oy: f64 = y
+    var iw: f64 = w
+    var ih: f64 = h
+    if (*nd).kind == scene_model.N_VIEWPORT && (*nd).vp != 0 {
+        let v: *mut viewport.Viewport = (*nd).vp as *mut viewport.Viewport
+        viewport.viewport_set_rect(v, x, y, w, h)
+        fit_scroll_content(sc, nd, v)
+        ox = viewport.viewport_content_x(v)
+        oy = viewport.viewport_content_y(v)
+        iw = viewport.viewport_content_w(v)
+        ih = viewport.viewport_content_h(v)
+    }
+    // THE LAYOUT MEMO. Same key as last time (layout key + width, height
+    // and the fraction of x/y the flex pass truncates) = the same places
+    // for the whole subtree, only moved by (dx, dy).
+    var lkin: u64 = 0
+    if (*sc).memo != 0 && i < scene_model.SCENE_MAX {
+        let m: *mut scene_memocache.Memo = (*sc).memo as *mut scene_memocache.Memo
+        let slot: *mut scene_memocache.MemoSlot = &(*scene_memocache.ms(m, i))
+        let lk: u64 = (*slot).lk
+        if lk != 0 && (*nd).nkids > 0 {
+            lkin = scene_memocache.mix(lk, 0x1A70)
+            lkin = scene_memocache.mix_f64(lkin, w)
+            lkin = scene_memocache.mix_f64(lkin, h)
+            lkin = scene_memocache.mix_f64(lkin, x - ((x as i64) as f64))
+            lkin = scene_memocache.mix_f64(lkin, y - ((y as i64) as f64))
+            if lkin == 0 {
+                lkin = 1
+            }
+            if (*slot).lkin == lkin {
+                let dx: f64 = x - (*slot).ax
+                let dy: f64 = y - (*slot).ay
+                (*m).lhits = (*m).lhits + 1
+                var k0: usize = (*nd).first
+                while k0 != scene_model.SCENE_NONE {
+                    replay_node(sc, c, k0, dx, dy)
+                    k0 = (*scene_tree.nd(sc, k0)).next
+                }
+                (*slot).ax = x
+                (*slot).ay = y
+                (*slot).aw = w
+                (*slot).ah = h
+                return
+            }
+            (*m).lmisses = (*m).lmisses + 1
+        }
+        (*slot).lkin = lkin
+        (*slot).ax = x
+        (*slot).ay = y
+        (*slot).aw = w
+        (*slot).ah = h
+    }
+    if (*nd).nkids == 0 {
+        return
+    }
+    var g: usize = (*nd).first
+    while g != scene_model.SCENE_NONE {
+        if scene_visibility.node_gone(sc, g) {
+            scene_visibility.collapse_tree(sc, g)
+        }
+        g = (*scene_tree.nd(sc, g)).next
+    }
+    if (*nd).grid != (0 as u32) {
+        scene_gridlayout.layout_grid(sc, c, i, ox, oy, iw, ih)
+        return
+    }
+    var items: [flex.FlexItem; 64] = [flex.flex_item(0, 0); 64]
+    var fb: flex.FlexBox = scene_flexitems.box_px(c, &(*nd).fb)
+    let room: i64 = scene_flexitems.max_i64((iw as i64) - fb.pad_l - fb.pad_r, 0)
+    let n: usize = scene_flexitems.fill_items(sc, c, i, &items[0], room)
+    var out: [layout.Rect; 64] = [layout.rect_new(0, 0, 0, 0); 64]
+    var main_sizes: [i64; 64] = [0; 64]
+    var frozen: [i64; 64] = [0; 64]
+    flex.flex_layout(&fb,
+        layout.rect_new(ox as i64, oy as i64, iw as i64, ih as i64),
+        &items[0], n, &out[0], &main_sizes[0], &frozen[0])
+    var k: usize = scene_visibility.next_in_flow(sc, (*nd).first)
+    var j: usize = 0
+    while k != scene_model.SCENE_NONE && j < n {
+        var rx: f64 = layout.rect_x(&out[j]) as f64
+        var ry: f64 = layout.rect_y(&out[j]) as f64
+        var rw: f64 = layout.rect_w(&out[j]) as f64
+        var rh: f64 = layout.rect_h(&out[j]) as f64
+        if scene_flexitems.kid_extras(&(*scene_tree.nd(sc, k))) {
+            scene_flexitems.lay_adjust(c, &(*scene_tree.nd(sc, k)), &rx, &ry, &rw, &rh, room)
+        }
+        layout_node(sc, c, k, rx, ry, rw, rh)
+        k = scene_visibility.next_in_flow(sc, (*scene_tree.nd(sc, k)).next)
+        j = j + 1
+    }
+}
+
+// A node below a layout-memo hit: its last rectangle, moved. A node that
+// is never taken from the memo (a scroll box, a box over KIDS_MAX) is laid
+// out for real at that rectangle.
+fn replay_node(sc: *mut scene_model.Scene, c: *mut render.Ctx, i: usize, dx: f64,
+    dy: f64) {
+    if scene_visibility.node_gone(sc, i) {
+        return // collapsed already; moving it would give it a place again
+    }
+    let m: *mut scene_memocache.Memo = (*sc).memo as *mut scene_memocache.Memo
+    let slot: *mut scene_memocache.MemoSlot = &(*scene_memocache.ms(m, i))
+    let nx: f64 = (*slot).ax + dx
+    let ny: f64 = (*slot).ay + dy
+    if (*slot).lk == 0 {
+        layout_node(sc, c, i, nx, ny, (*slot).aw, (*slot).ah)
+        return
+    }
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    (*nd).x = nx
+    (*nd).y = ny
+    (*nd).w = (*slot).aw
+    (*nd).h = (*slot).ah
+    widget.w_place(&(*nd).e, nx, ny, (*slot).aw, (*slot).ah)
+    (*slot).ax = nx
+    (*slot).ay = ny
+    var k: usize = (*nd).first
+    while k != scene_model.SCENE_NONE {
+        replay_node(sc, c, k, dx, dy)
+        k = (*scene_tree.nd(sc, k)).next
+    }
+}
+
+fn scene_layout(sc: *mut scene_model.Scene, c: *mut render.Ctx, x: f64, y: f64,
+    w: f64, h: f64) {
+    if (*sc).root == scene_model.SCENE_NONE {
+        return
+    }
+    // The same bracket as when measuring, for the same reason: the four
+    // work arrays in `layout_node` are WORK_MAX long.
+    if !scene_tree.scene_limits_ok() {
+        (*sc).limof = (*sc).limof + 1
+        return
+    }
+    (*sc).kidof = 0
+    layout_node(sc, c, (*sc).root, x, y, w, h)
+    // PARAGRAPHS: their height depends on the width they got. Measure and
+    // lay out again while a width changed -- twice is the usual case (the
+    // first layout gives the widths), the third round catches a row whose
+    // widths moved because a height did.
+    (*sc).reflows = 0
+    while (*sc).reflows < 3 && scene_measuring.para_widths(sc, c) {
+        scene_measuring.measure_node(sc, c, (*sc).root)
+        (*sc).kidof = 0
+        layout_node(sc, c, (*sc).root, x, y, w, h)
+        (*sc).reflows = (*sc).reflows + 1
+    }
+    (*sc).phase = scene_model.PHASE_LAYOUT
+}

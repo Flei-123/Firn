@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/app/app_entry.fi -- creating text fields and text areas
+// Part of the fui.app split; the public door is lib/fui/app.fi (see lib/fui/app/README.md).
+
+import std.rt
+import fui.style
+import fui.scene
+import fui.sheet
+import fui.widget
+import fui.editor
+import fui.textarea
+import plat.fuiwirt
+import fui.a11y
+import fui.app.app_area
+import fui.app.app_entry_draw
+import fui.app.app_fields
+import fui.app.app_node
+import fui.app.app_state
+import fui.app.app_wake
+
+// a65: the hint (and the accessible name) of a field is held by pointer in native memory (App.hint, the a11y node), which the garbage
+// collector does not scan: a hint built with a GC string (jtexts.tp, a catalog text, a concatenation) was freed and its block reused, so
+// the empty composer showed the latest log line ("tab=3 bar_y=..." / "n=27 avg_us=..." on the device). Keep a private copy in
+// permanent (non-GC) memory; it is made once per field.
+fn hint_keep(s: str) -> str {
+    unsafe {
+        if s.n == 0 {
+            return ""
+        }
+        let m: u64 = rt.heap_alloc(s.n)
+        if m == 0 {
+            return ""
+        }
+        rt.mem_copy(m, s.p as u64, s.n)
+        return str { p: m as *mut u8, n: s.n }
+    }
+}
+
+// A one-line text field; `hint` stands in it (dimmed) while it is empty.
+fn entry(a: *mut app_state.App, hint0: str) -> usize {
+    unsafe {
+        let hint: str = hint_keep(hint0)
+        if (*a).n_ed >= app_state.ENTRIES_MAX {
+            return app_state.NONE
+        }
+        let i: usize = scene.scene_add(&(*a).sc, app_node.parent(a), scene.N_WIDGET)
+        if i == scene.SCENE_NONE {
+            return app_state.NONE
+        }
+        let k: usize = (*a).n_ed
+        scene.node_set_widget_kind(&(*a).sc, i, widget.KIND_TEXTBOX)
+        if !editor.editor_init(&(*a).ed[k],
+            (*a).ed_bufs + (k * app_state.TEXT_CAP) as u64, app_state.TEXT_CAP) {
+            return app_state.NONE
+        }
+        (*a).ed_node[k] = i
+        (*a).hint[k] = hint
+        (*a).n_ed = k + 1
+        // the hint is the field's accessible name (a screen reader says it, and
+        // the audit counts a field without a name as an error)
+        a11y.a11y_set_name(&(*a).ax, i, hint.p as u64, hint.n)
+        // an empty field measures only its padding: it gets a width here
+        app_node.node_rule(a, i, style.style_set_width(style.style_new(), app_state.ENTRY_W))
+        scene.node_set_draw(&(*a).sc, i, a as u64, app_entry_draw.draw_entry)
+        return i
+    }
+}
+
+// A text area: several lines of text that wrap at the box and scroll,
+// `rows` lines tall. Enter is a line break (Ctrl+Enter does nothing here);
+// `text` / `set_text` read and write the whole text with its LF bytes. 4096
+// bytes at most. A text area counts against the same ENTRIES_MAX slots as `entry`.
+fn textarea(a: *mut app_state.App, hint: str, rows: usize) -> usize {
+    return textarea_make(a, hint, rows, 2, app_state.AREA_CAP)
+}
+
+fn textarea_big(a: *mut app_state.App, hint: str, rows: usize, cap: usize) -> usize {
+    return textarea_make(a, hint, rows, 2, cap)
+}
+
+// A text area that grows with its text: `rows_min` lines tall while it is empty (1 is allowed), one more row per line of text
+// (wrapped lines count) up to `rows_max`, then it scrolls; it shrinks again when text is deleted. The height follows the line
+// count of the previous frame (sync_areas), so a change shows one frame late. `textarea` itself keeps its fixed height.
+fn textarea_auto(a: *mut app_state.App, hint: str, rows_min: usize, rows_max: usize) -> usize {
+    unsafe {
+        var lo: usize = rows_min
+        if lo < 1 {
+            lo = 1
+        }
+        var hi: usize = rows_max
+        if hi < lo {
+            hi = lo
+        }
+        let i: usize = textarea_make(a, hint, lo, 1, app_state.AREA_CAP)
+        if i == app_state.NONE {
+            return app_state.NONE
+        }
+        let k: usize = app_fields.slot_of(a, i)
+        if k < app_state.ENTRIES_MAX {
+            (*a).area_min[k] = lo
+            (*a).area_max[k] = hi
+        }
+        return i
+    }
+}
+
+fn textarea_make(a: *mut app_state.App, hint0: str, rows: usize, floor: usize, cap: usize) -> usize {
+    unsafe {
+        let hint: str = hint_keep(hint0)
+        if (*a).n_ed >= app_state.ENTRIES_MAX {
+            return app_state.NONE
+        }
+        let i: usize = scene.scene_add(&(*a).sc, app_node.parent(a), scene.N_WIDGET)
+        if i == scene.SCENE_NONE {
+            return app_state.NONE
+        }
+        let k: usize = (*a).n_ed
+        let buf: u64 = rt.heap_alloc(cap)
+        if buf == 0 {
+            return app_state.NONE
+        }
+        scene.node_set_widget_kind(&(*a).sc, i, widget.KIND_TEXTBOX)
+        if !editor.editor_init_cap(&(*a).ed[k], buf, cap, cap) {
+            return app_state.NONE
+        }
+        editor.editor_set_multiline(&(*a).ed[k], true)
+        if !textarea.ta_init(&(*a).lines[k], 0) {
+            return app_state.NONE
+        }
+        (*a).area[k] = true
+        (*a).ed_node[k] = i
+        if !(*a).ctl_on {
+            fuiwirt.host_set_wake(&(*a).w, a as u64, app_wake.vl_wake_tick, app_wake.vl_wake_wait)
+        }
+        (*a).hint[k] = hint
+        (*a).n_ed = k + 1
+        a11y.a11y_set_name(&(*a).ax, i, hint.p as u64, hint.n)
+        var r: usize = rows
+        if r < floor {
+            r = floor
+        }
+        (*a).area_rows[k] = r
+        scene.node_set_id(&(*a).sc, i, (i + 1) as u32)
+        (*a).area_rule[k] = sheet.sheet_rule(&(*a).sh, sheet.sel_id((i + 1) as u32), style.style_set_height(
+                style.style_set_width(style.style_new(), app_state.AREA_W),
+                app_area.area_height_slot(a, k, r)))
+        scene.node_set_draw(&(*a).sc, i, a as u64, app_entry_draw.draw_entry)
+        return i
+    }
+}

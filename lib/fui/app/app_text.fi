@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/app/app_text.fi -- reading and writing the text of nodes
+// Part of the fui.app split; the public door is lib/fui/app.fi (see lib/fui/app/README.md).
+
+import std.rt
+import fui.scene
+import fui.widget
+import fui.editor
+import fui.textbuf
+import plat.fuiwirt
+import fui.app.app_fields
+import fui.app.app_node
+import fui.app.app_state
+import fui.app.app_tables
+
+// ============================================================ TEXT
+
+// Replace the text of a label, a button or a text field.
+// a66: true when the node already shows exactly this text (a plain text node, no field, no mnemonic): setting it again changes nothing
+fn text_same(a: *mut app_state.App, id: usize, s: str) -> bool {
+    unsafe {
+        if (*a).mn_on {
+            return false
+        }
+        let e: *mut widget.Widget = scene.node_widget(&(*a).sc, id)
+        let n: usize = widget.w_text_len(e)
+        if n != s.n || n > app_state.TEXT_CAP {
+            return false
+        }
+        return rt.mem_eq(widget.w_text(e), s.p as u64, n)
+    }
+}
+
+fn set_text(a: *mut app_state.App, id: usize, s: str) {
+    unsafe {
+        if id >= scene.scene_count(&(*a).sc) {
+            return
+        }
+        let k: usize = app_fields.slot_of(a, id)
+        // a66: the same text again (a 2 s refresh that sets twenty labels) must not cost a frame: no scene edit, no repaint
+        if k == app_state.NONE && text_same(a, id, s) {
+            return
+        }
+        if k != app_state.NONE {
+            editor.editor_set_text(&(*a).ed[k], s.p as u64, s.n)
+        } else {
+            app_node.keep_text(a, id, s, 0)
+        }
+        fuiwirt.host_touch(&(*a).w)
+    }
+}
+
+// r459: set_text for a timer / pump callback: only the ink rectangle of the node is repainted (a fps label that changes once a second
+// no longer repaints the window). If the new text changes the layout, the partial paint notices (layout_stable) and paints everything.
+// Falls back to a full repaint when the node's ink bounds are not known.
+fn set_text_scoped(a: *mut app_state.App, id: usize, s: str) {
+    unsafe {
+        if id >= scene.scene_count(&(*a).sc) {
+            return
+        }
+        let k: usize = app_fields.slot_of(a, id)
+        if k == app_state.NONE && text_same(a, id, s) {
+            return
+        }
+        if k != app_state.NONE {
+            editor.editor_set_text(&(*a).ed[k], s.p as u64, s.n)
+        } else {
+            app_node.keep_text(a, id, s, 0)
+        }
+        var r: [f64; 4] = [0.0; 4]
+        if k == app_state.NONE && scene.scene_ink_rect(&(*a).sc, id, &r) {
+            fuiwirt.host_touch_scoped_text(&(*a).w, r[0], r[1], r[2], r[3])
+        } else {
+            fuiwirt.host_touch(&(*a).w)
+        }
+    }
+}
+
+// r444: node `id` (which only rotates, e.g. a spinner) changed its angle inside a timer / pump callback: repaint ONLY the square it
+// turns in, not the window. Falls back to a full repaint when the node does something else than rotate. Call it instead of relying on
+// the pump's "something happened" repaint; other changes in the same callback (set_text ...) still repaint everything.
+fn touch_rotated(a: *mut app_state.App, id: usize) {
+    unsafe {
+        var r: [f64; 4] = [0.0; 4]
+        if scene.scene_rot_bounds(&(*a).sc, &(*a).c, id, &r) {
+            fuiwirt.host_touch_scoped(&(*a).w, r[0], r[1], r[2], r[3])
+        } else {
+            fuiwirt.host_touch(&(*a).w)
+        }
+    }
+}
+
+// Add `s` to the end of the text of a label or a button.
+fn append_text(a: *mut app_state.App, id: usize, s: str) {
+    unsafe {
+        if id >= scene.scene_count(&(*a).sc) || app_fields.slot_of(a, id) != app_state.NONE {
+            return
+        }
+        app_node.keep_text(a, id, s, app_tables.tlen_get(a, id))
+        fuiwirt.host_touch(&(*a).w)
+    }
+}
+
+// The text of a label, a button or a text field. It is a view: it stays
+// valid until the text is changed.
+fn text(a: *mut app_state.App, id: usize) -> str {
+    unsafe {
+        if id >= scene.scene_count(&(*a).sc) {
+            return ""
+        }
+        let k: usize = app_fields.slot_of(a, id)
+        if k != app_state.NONE {
+            let t: *mut textbuf.TextBuf = editor.editor_buf(&(*a).ed[k])
+            return str { p: textbuf.tb_ptr(t) as *mut u8, n: textbuf.tb_len(t) }
+        }
+        return str { p: ((*a).texts + (id * app_state.TEXT_CAP) as u64) as *mut u8,
+            n: app_tables.tlen_get(a, id) }
+    }
+}
+
+// The caret and the selection anchor (byte offsets) of a text field; false for a node
+// that is not one. For the accessibility bridge (AT-SPI Text).
+fn text_caret(a: *mut app_state.App, id: usize, caret: *mut usize, anchor: *mut usize) -> bool {
+    unsafe {
+        if id >= scene.scene_count(&(*a).sc) { return false }
+        let k: usize = app_fields.slot_of(a, id)
+        if k == app_state.NONE { return false }
+        let t: *mut textbuf.TextBuf = editor.editor_buf(&(*a).ed[k])
+        *caret = textbuf.tb_caret(t)
+        *anchor = textbuf.tb_anchor(t)
+        return true
+    }
+}
+
+// Put the caret at byte offset `caret` and the anchor at `anchor` (equal = no selection).
+fn set_text_caret(a: *mut app_state.App, id: usize, anchor: usize, caret: usize) -> bool {
+    unsafe {
+        if id >= scene.scene_count(&(*a).sc) { return false }
+        let k: usize = app_fields.slot_of(a, id)
+        if k == app_state.NONE { return false }
+        let t: *mut textbuf.TextBuf = editor.editor_buf(&(*a).ed[k])
+        textbuf.tb_set_caret(t, anchor, false)
+        textbuf.tb_set_caret(t, caret, anchor != caret)
+        fuiwirt.host_touch(&(*a).w)
+        return true
+    }
+}
+
+// A whole number as the text of a label or a button.
+// `#[allow_escape]`: `d` only passes through set_text, which copies it
+// (keep_text / editor_set_text) before this frame ends.
+#[allow_escape]
+fn set_number(a: *mut app_state.App, id: usize, v: i64) {
+    unsafe {
+        var d: [u8; 24] = [0 as u8; 24]
+        var n: usize = 0
+        let neg: bool = v < 0
+        var u: u64 = v as u64
+        if neg {
+            u = (0 - v) as u64
+        }
+        if u == 0 {
+            d[23] = 48 as u8
+            n = 1
+        }
+        while u > 0 {
+            d[23 - n] = (48 + u % 10) as u8
+            u = u / 10
+            n = n + 1
+        }
+        if neg {
+            d[23 - n] = 45 as u8
+            n = n + 1
+        }
+        set_text(a, id, str { p: (&d[24 - n]) as *mut u8, n: n })
+    }
+}
+
+// The text of a node read as a whole number (0 when it is none).
+fn number(a: *mut app_state.App, id: usize) -> i64 {
+    unsafe {
+        let s: str = text(a, id)
+        var v: i64 = 0
+        var i: usize = 0
+        var neg: bool = false
+        if s.n > 0 && rt.ld8(s.p as u64, 0) == 45 as u8 {
+            neg = true
+            i = 1
+        }
+        while i < s.n && rt.ld8(s.p as u64, i) >= 48 as u8
+        && rt.ld8(s.p as u64, i) <= 57 as u8 {
+            v = v * 10 + (rt.ld8(s.p as u64, i) - 48 as u8) as i64
+            i = i + 1
+        }
+        if neg {
+            return 0 - v
+        }
+        return v
+    }
+}

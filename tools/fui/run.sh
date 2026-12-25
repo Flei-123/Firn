@@ -745,6 +745,9 @@ build app
 "$W/app"
 build wrapgrow
 "$W/wrapgrow"
+# a label whose text grew after set_text gets wider again (row, column in a row)
+build paragrow
+"$W/paragrow"
 build wrapdens
 "$W/wrapdens"
 build ttssent

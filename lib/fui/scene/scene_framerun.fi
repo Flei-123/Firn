@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/scene/scene_framerun.fi -- one whole frame and the reports derived from a finished layout
+// Part of fui.scene; callers outside this folder go through lib/fui/scene.fi (see lib/fui/scene/README.md).
+
+import fui.render
+import fui.sheet
+import fui.scene.scene_arrange
+import fui.scene.scene_cascade
+import fui.scene.scene_culling
+import fui.scene.scene_measuring
+import fui.scene.scene_model
+import fui.scene.scene_painting
+import fui.scene.scene_tree
+
+// ======================================================================
+// THE FOUR PASSES, IN THEIR ORDER
+// ======================================================================
+//
+// THE ORDER IS THE WHOLE POINT OF THIS MODULE -- and until here
+// it was a matter of courtesy: four calls that every
+// caller had to write down himself in the right sequence. Whoever
+// forgot `scene_measure` got a picture of zero sizes; whoever forgot
+// `scene_style` got a picture without a style sheet -- both without an
+// error message, both to be seen only in the proof.
+//
+// `scene_run` makes ONE sentence of the four: describe, then
+// let run. Nothing is calculated here that does not already stand above;
+// the four functions stay individually reachable, because whoever wants
+// to read something off between arranging and drawing (the proofs do
+// exactly that) needs them separately.
+fn scene_run(sc: *mut scene_model.Scene, c: *mut render.Ctx, sh: *mut sheet.Sheet,
+    x: f64, y: f64, w: f64, h: f64) {
+    scene_cascade.scene_style(sc, sh)
+    scene_measuring.scene_measure(sc, c)
+    scene_arrange.scene_layout(sc, c, x, y, w, h)
+    scene_painting.scene_draw(sc, c)
+}
+
+// ======================================================================
+// DAMAGE: WHERE DID A NODE LAST PAINT? (lib/fui/damage.fi)
+// ======================================================================
+//
+// The ink bounds of node i from the last paint (cull_bounds): its rectangle
+// grown by the reach of its shadow, focus ring and text, joined with its
+// children's. out = x0, y0, x1, y1. False when they cannot be trusted: no
+// culling, a node out of range, or a subtree with a transform / offset /
+// custom painter that did not announce its overflow -- repaint everything.
+fn scene_ink_rect(sc: *mut scene_model.Scene, i: usize, out: *mut [f64; 4]) -> bool {
+    if (*sc).cull == 0 as u32 || i >= (*sc).n || (*sc).phase != scene_model.PHASE_DRAW {
+        return false
+    }
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    if (*nd).bxf != 0 as u32 {
+        return false
+    }
+    (*out)[0] = (*nd).bx0
+    (*out)[1] = (*nd).by0
+    (*out)[2] = (*nd).bx1
+    (*out)[3] = (*nd).by1
+    return true
+}
+
+// r444: the damage rectangle of a node that ONLY ROTATES (about its centre): the square around the circle that holds the box at every
+// angle, so the same rectangle covers the old and the new picture. False for any other transform, an offset, a transformed ancestor, a
+// custom painter or a node out of range -- the caller then repaints everything. Valid after the layout of the frame.
+fn scene_rot_bounds(sc: *mut scene_model.Scene, c: *mut render.Ctx, i: usize, out: *mut [f64; 4]) -> bool {
+    if i >= (*sc).n {
+        return false
+    }
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    if !sheet.decl_has(&(*nd).d, sheet.EX_ROTATE, true) {
+        return false
+    }
+    if sheet.decl_has(&(*nd).d, sheet.EX_TRANSLATE | sheet.EX_SCALE, true) {
+        return false
+    }
+    if (*nd).off_x != 0.0 || (*nd).off_y != 0.0 || (*nd).has_dr != 0 as u32 {
+        return false
+    }
+    var p: usize = (*nd).parent
+    while p != scene_model.SCENE_NONE && p < (*sc).n {
+        let pn: *mut scene_model.Node = &(*scene_tree.nd(sc, p))
+        if (*pn).off_x != 0.0 || (*pn).off_y != 0.0
+        || sheet.decl_has(&(*pn).d, sheet.EX_TRANSLATE | sheet.EX_SCALE | sheet.EX_ROTATE, true) {
+            return false
+        }
+        p = (*pn).parent
+    }
+    var big: f64 = (*nd).w
+    var small: f64 = (*nd).h
+    if small > big {
+        big = (*nd).h
+        small = (*nd).w
+    }
+    // sqrt(a^2 + b^2) <= a + 0.4143 b for b <= a (convex in b, tight at b = a)
+    let half: f64 = 0.5 * (big + 0.4143 * small) + scene_culling.ink_margin(sc, c, nd) + 2.0
+    let cx: f64 = (*nd).x + (*nd).w / 2.0
+    let cy: f64 = (*nd).y + (*nd).h / 2.0
+    (*out)[0] = cx - half
+    (*out)[1] = cy - half
+    (*out)[2] = cx + half
+    (*out)[3] = cy + half
+    return true
+}
+
+// A fingerprint of the geometry of all nodes (x, y, w, h). A partial repaint
+// is only right if the layout did not move anything outside the damage:
+// compare the value before and after the layout of the frame.
+fn scene_geom_hash(sc: *mut scene_model.Scene) -> u64 {
+    var h: u64 = 1469598103934665603
+    var k: usize = 0
+    while k < (*sc).n {
+        let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, k))
+        h = ((h << 13) | (h >> 51)) ^ (((*nd).x * 64.0) as i64 as u64)
+        h = ((h << 13) | (h >> 51)) ^ (((*nd).y * 64.0) as i64 as u64)
+        h = ((h << 13) | (h >> 51)) ^ (((*nd).w * 64.0) as i64 as u64)
+        h = ((h << 13) | (h >> 51)) ^ (((*nd).h * 64.0) as i64 as u64)
+        k = k + 1
+    }
+    return h
+}
+
+// Style, measure and layout as scene_run does -- but report whether the
+// geometry of any node moved. True = nothing moved, so a paint under a
+// clip of the damaged rectangle gives the same picture as a full paint.
+fn scene_layout_stable(sc: *mut scene_model.Scene, c: *mut render.Ctx, sh: *mut sheet.Sheet,
+    x: f64, y: f64, w: f64, h: f64) -> bool {
+    let h0: u64 = scene_geom_hash(sc)
+    scene_cascade.scene_style(sc, sh)
+    scene_measuring.scene_measure(sc, c)
+    scene_arrange.scene_layout(sc, c, x, y, w, h)
+    return scene_geom_hash(sc) == h0
+}

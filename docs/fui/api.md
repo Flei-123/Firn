@@ -32,65 +32,13 @@ For library widgets built on the tree (file dialog): attach / remove a click han
 
 ### `fn node_clear_click(a: *mut App, i: usize)`
 
-### `fn actions(a: *mut App) -> *mut action.Actions`
+### `fn focus(a: *mut App) -> usize`
 
-The window's action registry (made on first use); null without memory.
+Who has the keyboard (NONE = nobody).
 
-### `fn context(a: *mut App) -> *mut ctxmenu.Ctxm`
+### `fn focused_field(a: *mut App) -> usize`
 
-The window's context-menu manager (providers, plugin entries, state).
-
-### `fn ctx_view(a: *mut App) -> *mut menuview.MenuView`
-
-The popup widget (menuview.fi), for a test or a program that sets bounds.
-
-### `fn action_add(a: *mut App, id: str, label: str, f: fn(u64, *mut action.ActCtx)) -> usize`
-
-DECLARE an action: id (a verb), label (catalog key or text, "&Copy" marks the mnemonic), handler `f(ud, cx)` where `ud` is the App. Returns its index in the registry (action.ACT_NONE when full).
-
-### `fn on_context(a: *mut App, node: usize, f: fn(u64, *mut ctxmenu.ProviderCtx)) -> bool`
-
-A PROVIDER for the node `node` and everything under it: it adds entries (ctxmenu.pc_add ...) when a menu is requested there. false when the node is bad or the table is full.
-
-### `fn on_context_global(a: *mut App, f: fn(u64, *mut ctxmenu.ProviderCtx)) -> bool`
-
-A PROVIDER for every request in the window.
-
-### `fn open_context(a: *mut App, node: usize) -> bool`
-
-OPEN THE MENU OF `node` from the program (source API): at the node's lower left corner. true = a menu is open.
-
-### `fn bind_action(a: *mut App, node: usize, act: usize) -> bool`
-
-BIND an element to an action (the element's DEFAULT ACTION): a click or Enter on it runs the action, and so does the screen reader's "activate" and the bus's "press this" (action.act_run_node). The element is a node (a button, a list row ...).
-
-### `fn set_locked(a: *mut App, on: bool)`
-
-THE SCREEN LOCK (OrientOS lockseal): while locked no menu opens and an open one closes -- nothing may stand above the lock.
-
-### `fn menu_manifest(a: *mut App, owner: str, text: str) -> usize`
-
-ENTRIES OTHER PROGRAMS OR PLUGINS ADD (ctxmenu.ctx_manifest_load): one `menu <verb> on <tag> [prio N] [level L] "<label>"` per line; `text` must outlive the window. Returns how many entries were taken in.
-
-### `fn set_proxy_call(a: *mut App, f: fn(u64, str, str, *mut action.ActCtx))`
-
-What running such an entry does: `f(ud, owner, verb, cx)`, `ud` the App's pointer (on OrientOS: a call on the action bus).
-
-### `fn set_language(a: *mut App, lang: str)`
-
-"en" or "de": the language of the standard entries (the built-in catalogs).
-
-### `fn std_edit(a: *mut App)`
-
-THE STANDARD ENTRIES FOR EVERY TEXT FIELD AND TEXT AREA of the window: Undo, Redo | Cut, Copy, Paste, Delete | Select all (English or German, `set_language`), with Ctrl+Z / Y / X / C / V / A. Call once.
-
-### `fn window(title: str, w: usize, h: usize) -> *mut App`
-
-A window of `w` x `h` design points (at 96 dpi: pixels) titled `title`. Nothing is shown before `run`. Returns 0 only when there is no memory.
-
-### `fn run(a: *mut App) -> i32`
-
-Show the window and run until it is closed or `quit` is called. The answer is the exit code for `main` (0 = closed normally). In the browser `run` returns at once and the page lives on in the host.
+The node of the text field that has the keyboard focus; NONE = no text field has it (a button may).
 
 ### `fn root(a: *mut App) -> usize`
 
@@ -100,85 +48,25 @@ The window's own column -- a node that every other node sits under, so a handler
 
 POINTERS AND GESTURES. `on(a, node, kinds, handler)` lets `handler` hear the events of lib/fui/event.fi that happen on `node` or below it (they bubble): fn pinched(ud: u64, e: *mut event.Ev) -> u32 { let a: *mut app.App = ud as *mut app.App ... event.ev_scale(e), event.ev_angle(e) ... return event.H_GO } app.on(a, app.root(a), event.EV_PINCH_ALL | event.ev_bit(event.EV_TAP), pinched) `kinds` is a bit mask: event.ev_bit(event.EV_TAP), or the groups event.EV_POINTER_ALL, EV_PAN_ALL, EV_PINCH_ALL. The handler's answer is event.H_GO, H_STOP, H_STOP_NOW or H_PREVENT (|). `ud` is the App. Every pointer carries its id (event.ev_pid), type (ev_ptype: mouse, touch, pen) and ev_primary; a browser's pointerId and every Android finger arrive as such (r111). False when the handler table is full or the node is bad.
 
-### `fn audit(a: *mut App) -> i32`
+### `fn vlist_moving(a: *mut App) -> bool`
 
-THE ACCESSIBILITY AUDIT (r98, lib/fui/audit.fi) of the tree built so far: every operable node named, no duplicate key, no secret in the export. Returns 0 when everything holds. `run` does this by itself, WITHOUT opening a window, when the environment variable FUI_AUDIT is set (natively), prints one line and returns the result as the exit code -- that is how tools/fui/audit.sh checks every program of examples/fui/.
+true while a list is still running out (a fling, a wheel tween): the window has to paint again
 
-### `fn quit(a: *mut App)`
+### `fn set_extra_wake(a: *mut App, ud: u64, tick: fn(u64, i64) -> bool, wait: fn(u64, i64) -> i64)`
 
-Close the window (from a callback). In the browser the page goes blank.
+a63: register the extra timer (call once, after the window exists). The window repaints when `tick` says so and wakes every `wait` ms; this is what runs a fling / animated pictures of a view that is no virtual list.
 
-### `fn set_data(a: *mut App, p: u64)`
+### `fn extra_wake_tick(a: *mut App, now: i64) -> bool`
 
-Anything the program wants to reach from its callbacks.
+the extra timer: true = paint again
 
-### `fn data(a: *mut App) -> u64`
+### `fn extra_wake_wait(a: *mut App, now: i64) -> i64`
 
-### `fn set_pump(a: *mut App, ud: u64, fd: fn(u64) -> i32, ms: fn(u64, i64) -> i64, step: fn(u64) -> bool)`
+the extra timer: ms to the next tick (-1: none)
 
-A SECOND THING THE WINDOW LOOP SERVES (fUi and the network in ONE thread). `fd` answers a descriptor that is readable while there is work (-1 = none), `ms(ud, wanted)` the longest sleep the pump allows (timers), `step(ud)` serves the work once and answers true when the picture may have changed. Most programs use lib/fui/looppump.fi, which does this for an async.loop. Call it before `run`. A browser page has its own loop: no effect there.
+### `fn frame_wait_ms(a: *mut App) -> i64`
 
-### `fn set_window_hooks(a: *mut App, ud: u64, opened: fn(u64, u64), hotkey: fn(u64, u32))`
-
-THE WINDOW AND ITS HOTKEYS (lib/window/extras.fi): `opened(ud, win)` runs once when the native window is open (`win` = the *mut window.Window as u64: topmost, place_corner, fit_height, hotkey_set ...), `hotkey(ud, id)` hears window.EV_HOTKEY. Call it before `run`. A browser page has no such window: no effect there.
-
-### `fn follow_host(a: *mut App, insets: bool, text: bool)`
-
-THE HOST'S SAFE AREA AND TEXT SIZE (W44-c, opt-in; nothing changes unless a program asks). follow_host(a, insets, text): `insets` = the system bars over the window (taskbar, panel, status bar, notch; Win32 work area, X11 _NET_WORKAREA, Android WindowInsets) become PADDING on the root column; `text` = the user's text size (Windows Text size, GNOME text-scaling-factor, Android fontScale) multiplies the FONT sizes (theme.theme_set_text_scale). Both are read at open and on every theme/settings change. FUI_INSETS=l,t,r,b and FUI_TEXT_SCALE=1.25 override the system (tests, kiosks). Call before `run`. A browser page: no effect.
-
-### `fn set_insets(a: *mut App, l: f64, t: f64, r: f64, b: f64)`
-
-Put the insets (DEVICE pixels) on the root column: padding = the root pad (PAD, see set_root_pad) + the inset in design points. All zero = back to the plain root pad. The layout runs again on the next frame.
-
-### `fn set_root_pad(a: *mut App, pad: i64)`
-
-a68: the padding of the root column without the insets (design points). Default PAD. An edge-to-edge app (the Jarvis phone app) calls set_root_pad(a, 0) once: every later set_insets (keyboard, host bars) then gives padding = inset only, instead of PAD + inset (that put a 16 pt frame around the whole app after the first keyboard).
-
-### `fn inset(a: *mut App, side: usize) -> f64`
-
-The insets last given (0 left, 1 top, 2 right, 3 bottom), device pixels.
-
-### `fn set_text_scale(a: *mut App, promille: usize)`
-
-The text scale of this app by hand (per mille, 1000 = off): the same as the host's text size, for a program that has its own setting.
-
-### `fn set_pre_open(a: *mut App, f: fn(u64))`
-
-THE WINDOW BEFORE IT OPENS (opt-in GPU painting): `f(fx)` runs once, right before the native window is opened, with the *mut fuiwin.Window as u64. A program that wants FUI_GPU=1 (fUi painted on Vulkan, automatic CPU fallback) imports plat.fuiwinvk and passes `fuiwinvk.pre_open_env`: `app.set_pre_open(a, fuiwinvk.pre_open_env)`. The import stays in the PROGRAM on purpose (it makes the image dynamically linked; lib/fui stays static). Call it before `run`. A browser page has no such window: no effect there.
-
-### `fn set_look(a: *mut App, f: fn(*mut theme.Theme, bool))`
-
-### `fn set_keys(a: *mut App, ud: u64, key: fn(u64, u32, u32) -> bool, chr: fn(u64, u32, u32) -> bool)`
-
-THE FIRST LOOK AT THE KEYBOARD (r177). A program with a control of its own (a list that is one node with its own painter) hears every key and every character BEFORE the text fields and the shortcuts do, whoever has the focus: `key(ud, key, mods)` with editor.KEY_* (and KEYX_F5), `chr(ud, cp, mods)` with the code point. true = taken. `ud` is passed back.
-
-### `fn set_wheel(a: *mut App, ud: u64, f: fn(u64, f64, f64, f64, f64) -> bool)`
-
-THE WHEEL WHERE NO SCROLL AREA IS (r177): `f(ud, x, y, nx, ny)` with the pointer and the notches (positive = down / right). true = something changed.
-
-### `fn pointer_mods() -> u32`
-
-THE POINTER FOR A CONTROL OF THE PROGRAM'S OWN (r177): `f(ud, kind, x, y)` hears every move, leave, press and release (fuiwirt.HOOK_*) with the pointer in device pixels. true = the picture changed (a hovered row of a list that is one node): paint again. Nobody else needs to know where the pointer is: `ptr_x` / `ptr_y` of the App stay where the last event put them.
-
-### `fn set_motion(a: *mut App, ud: u64, f: fn(u64, u32, f64, f64) -> bool)`
-
-### `fn set_ime_sink(a: *mut App, ud: u64, active: fn(u64) -> bool, pre: fn(u64, u64, usize, usize) -> bool, commit: fn(u64, u64, usize) -> bool, end: fn(u64), spot: fn(u64, *mut [f64; 3]) -> bool)`
-
-### `fn set_secret(a: *mut App, id: usize, on: bool)`
-
-A text field shows dots instead of its text (a password). No effect on other nodes.
-
-### `fn set_ime_next(a: *mut App, id: usize, on: bool)`
-
-A text field whose on-screen keyboard shows "Next" instead of "Done" (Android; elsewhere no effect): the first fields of a form. The action key arrives as Enter (on_key); the program then calls set_focus on the next field.
-
-### `fn set_focus(a: *mut App, id: usize)`
-
-Give the keyboard focus to node `id` (a text field or a button); no effect on a node that cannot take it.
-
-### `fn set_dark(a: *mut App, dark: bool)`
-
-Force light (false) or dark (true) instead of the system's choice.
+a48: a running list ticks at half a display frame (4 ms at 120 Hz), not a fixed 16 ms (that capped a 120 Hz screen at ~62 fps)
 
 ### `fn open_box(a: *mut App, dir: u32) -> usize`
 
@@ -202,10 +90,6 @@ Close the innermost row/column. The window itself cannot be closed so.
 
 Empty room of `w` x `h` design points.
 
-### `fn custom(a: *mut App, kind: u32, w: usize, h: usize) -> usize`
-
-A node of widget kind `kind` (widget.KIND_*) of `w` x `h` design points in the current container. NONE when the window is full.
-
 ### `fn open_kind_box(a: *mut App, kind: u32, dir: u32, pad: i64) -> usize`
 
 A container drawn as a widget of kind `kind` (card, group box): its children stand inside it, until `end`. NONE when the window or the stack is full.
@@ -224,6 +108,10 @@ A thin rule across the container (1 point high); `separator_v`: a rule down it (
 
 ### `fn separator_v(a: *mut App) -> usize`
 
+### `fn custom(a: *mut App, kind: u32, w: usize, h: usize) -> usize`
+
+A node of widget kind `kind` (widget.KIND_*) of `w` x `h` design points in the current container. NONE when the window is full.
+
 ### `fn badge(a: *mut App, s: str) -> usize`
 
 A small status pill with the text `s`.
@@ -238,18 +126,6 @@ A vector icon of `w` x `h` design points (the icon is not copied).
 
 ### `fn ax(a: *mut App) -> *mut a11y.A11y`
 
-### `fn on_key(a: *mut App, f: fn(*mut App, u32, u32) -> bool)`
-
-### `fn set_invalid(a: *mut App, id: usize, bad: bool)`
-
-Ring the text field `id` in the error colour (true) or not (false): the text in it is not a valid value (yet).
-
-### `fn on_pointer(a: *mut App, f: fn(*mut App, u32, f64, f64) -> bool)`
-
-### `fn on_size(a: *mut App, f: fn(*mut App, usize, usize))`
-
-### `fn on_edit(a: *mut App, f: fn(*mut App, usize))`
-
 ### `fn set_width(a: *mut App, id: usize, w: usize)`
 
 A fixed width (design points) for one node of the window: a text field that is not the stock 240 wide, a label that lines up with its neighbours.
@@ -258,47 +134,95 @@ A fixed width (design points) for one node of the window: a text field that is n
 
 Text alignment (style.ALIGN_*) of one text node: lay.fi uses it to make a label read like web text (start) instead of the window's centred default.
 
-### `fn set_ctl(a: *mut App, ud: u64, key: fn(u64, u32, u32) -> bool, chr: fn(u64, u32, u32) -> bool, ptr: fn(u64, u32, f64, f64) -> bool, act: fn(u64, usize), paint: fn(u64, *mut render.Ctx, usize, usize))`
-
-Plug `ud` in: the handlers hear every event BEFORE the focused text field (key, chr, ptr: true = taken) and `act` hears every activated node AFTER the program's own handler. `paint` runs last in every frame, above the page and its menus.
-
-### `fn set_ctl_edit(a: *mut App, f: fn(u64, usize))`
-
-The plug also hears every text field AFTER its text changed by the user (typing, paste, cut): `f(ud, node)`. The program's own `on_edit` stays free.
-
 ### `fn node_new(a: *mut App, kind: u32, s: str) -> usize`
 
 A widget node of kind `kind` (widget.KIND_*) with the text `s` in the current container. Its size is the text's. NONE when the window is full.
 
-### `fn app_ctx(a: *mut App) -> *mut render.Ctx`
+### `fn label(a: *mut App, s: str, size: usize) -> usize`
 
-### `fn ctl_ready(a: *mut App) -> bool`
+A line of text. `size` in POINTS like tkinter's font=("Arial", 16): 1 pt = 4/3 design points (pixels at 96 dpi), so 16 is a 21 pixel font. 0 = the theme's text size.
 
-### `fn ctl_data(a: *mut App) -> u64`
+### `fn set_text_mn(a: *mut App, on: bool)`
 
-### `fn vlist_moving(a: *mut App) -> bool`
+Read '&' in the texts of labels and buttons as a mnemonic marker ("&Save" shows "Save", Alt+S presses it; "&&" is a literal '&'). Off by default. Call BEFORE building the widgets.
 
-true while a list is still running out (a fling, a wheel tween): the window has to paint again
+### `fn button(a: *mut App, s: str, on_click: fn(*mut App)) -> usize`
 
-### `fn set_close_guard(a: *mut App, ok: fn(*mut App) -> bool)`
+A push button; `on_click(a)` runs on a click, on Enter and on the space bar while it has the focus.
 
-### `fn use_mono_face(a: *mut App)`
+### `fn list(a: *mut App) -> usize`
 
-### `fn set_extra_wake(a: *mut App, ud: u64, tick: fn(u64, i64) -> bool, wait: fn(u64, i64) -> i64)`
+A LIST OF ROWS. The rows after this stand one below the other, until `end`: app.list(a) app.list_item(a, "folder", "Documents", "12 items", "3", open_docs) app.list_item(a, "pencil", "notes.txt", "2 KB", "", open_notes) app.end(a) Every row has a symbol on the left (the name of a Lucide icon, "" = none), its text, and on the right an optional detail text and badge ("" = none). A click on a row chooses it (one at a time) and runs its handler; the row under the mouse is highlighted (lib/fui/listrow.fi describes the look and the keys). Every row takes several of the scene.SCENE_MAX nodes; long lists use vlist_new.
 
-a63: register the extra timer (call once, after the window exists). The window repaints when `tick` says so and wakes every `wait` ms; this is what runs a fling / animated pictures of a view that is no virtual list.
+### `fn list_item(a: *mut App, icon: str, text: str, detail: str, badge: str, on_pick: fn(*mut App)) -> usize`
 
-### `fn extra_wake_tick(a: *mut App, now: i64) -> bool`
+One row in the open list. Returns its node. The texts are copied into the window, so they may be temporary. `on_pick(a)` runs when the row is clicked; `chosen(a, list)` then says which one it was.
 
-the extra timer: true = paint again
+### `fn chosen(a: *mut App, l: usize) -> usize`
 
-### `fn extra_wake_wait(a: *mut App, now: i64) -> i64`
+The chosen row of a list (the node `list` returned), NONE if none.
 
-the extra timer: ms to the next tick (-1: none)
+### `fn entry(a: *mut App, hint0: str) -> usize`
 
-### `fn frame_wait_ms(a: *mut App) -> i64`
+A one-line text field; `hint` stands in it (dimmed) while it is empty.
 
-a48: a running list ticks at half a display frame (4 ms at 120 Hz), not a fixed 16 ms (that capped a 120 Hz screen at ~62 fps)
+### `fn textarea(a: *mut App, hint: str, rows: usize) -> usize`
+
+A text area: several lines of text that wrap at the box and scroll, `rows` lines tall. Enter is a line break (Ctrl+Enter does nothing here); `text` / `set_text` read and write the whole text with its LF bytes. 4096 bytes at most. A text area counts against the same ENTRIES_MAX slots as `entry`.
+
+### `fn textarea_big(a: *mut App, hint: str, rows: usize, cap: usize) -> usize`
+
+### `fn textarea_auto(a: *mut App, hint: str, rows_min: usize, rows_max: usize) -> usize`
+
+A text area that grows with its text: `rows_min` lines tall while it is empty (1 is allowed), one more row per line of text (wrapped lines count) up to `rows_max`, then it scrolls; it shrinks again when text is deleted. The height follows the line count of the previous frame (sync_areas), so a change shows one frame late. `textarea` itself keeps its fixed height.
+
+### `fn area_height_pt(a: *mut App, rows: usize) -> usize`
+
+r385: the design height of a text area of `rows` rows: the row follows the text scale (the font grows, so does the row), the padding does not. With the text scale at 1000 this is rows * AREA_ROW_PT + AREA_PAD_PT as before.
+
+### `fn area_set_metrics(a: *mut App, id: usize, row_pt: usize, pad_pt: usize)`
+
+a64: own row height / padding (pt) for one text area, e.g. the web composer (24 / 14); applied on the next frame
+
+### `fn lines_of(a: *mut App, id: usize) -> *mut textarea.Lines`
+
+The line layout of a text area (textarea.ta_line_count, ta_scroll_y ...); 0 when `id` is not a text area. Valid after the first frame.
+
+### `fn set_text(a: *mut App, id: usize, s: str)`
+
+### `fn set_text_scoped(a: *mut App, id: usize, s: str)`
+
+r459: set_text for a timer / pump callback: only the ink rectangle of the node is repainted (a fps label that changes once a second no longer repaints the window). If the new text changes the layout, the partial paint notices (layout_stable) and paints everything. Falls back to a full repaint when the node's ink bounds are not known.
+
+### `fn touch_rotated(a: *mut App, id: usize)`
+
+r444: node `id` (which only rotates, e.g. a spinner) changed its angle inside a timer / pump callback: repaint ONLY the square it turns in, not the window. Falls back to a full repaint when the node does something else than rotate. Call it instead of relying on the pump's "something happened" repaint; other changes in the same callback (set_text ...) still repaint everything.
+
+### `fn append_text(a: *mut App, id: usize, s: str)`
+
+Add `s` to the end of the text of a label or a button.
+
+### `fn text(a: *mut App, id: usize) -> str`
+
+The text of a label, a button or a text field. It is a view: it stays valid until the text is changed.
+
+### `fn text_caret(a: *mut App, id: usize, caret: *mut usize, anchor: *mut usize) -> bool`
+
+The caret and the selection anchor (byte offsets) of a text field; false for a node that is not one. For the accessibility bridge (AT-SPI Text).
+
+### `fn set_text_caret(a: *mut App, id: usize, anchor: usize, caret: usize) -> bool`
+
+Put the caret at byte offset `caret` and the anchor at `anchor` (equal = no selection).
+
+### `fn set_number(a: *mut App, id: usize, v: i64)`
+
+### `fn number(a: *mut App, id: usize) -> i64`
+
+The text of a node read as a whole number (0 when it is none).
+
+### `fn set_clock_us(us: i64)`
+
+### `fn mono_us() -> i64`
 
 ### `fn vlist_new(a: *mut App, name: str, w: usize, h: usize, n: usize, src: fn(u64, usize, *mut vlist.VRow), ud: u64) -> usize`
 
@@ -356,103 +280,141 @@ a68: where the last pointer went down in the list, in px from the list's left ed
 
 `f(a, id, column)` runs when the user clicked a header cell. The sort column and direction are already set in the model (vl_sort_col / vl_sort_desc): sort your data, then `vlist_changed`.
 
-### `fn set_clock_us(us: i64)`
+### `fn actions(a: *mut App) -> *mut action.Actions`
 
-### `fn mono_us() -> i64`
+The window's action registry (made on first use); null without memory.
 
-### `fn list(a: *mut App) -> usize`
+### `fn context(a: *mut App) -> *mut ctxmenu.Ctxm`
 
-A LIST OF ROWS. The rows after this stand one below the other, until `end`: app.list(a) app.list_item(a, "folder", "Documents", "12 items", "3", open_docs) app.list_item(a, "pencil", "notes.txt", "2 KB", "", open_notes) app.end(a) Every row has a symbol on the left (the name of a Lucide icon, "" = none), its text, and on the right an optional detail text and badge ("" = none). A click on a row chooses it (one at a time) and runs its handler; the row under the mouse is highlighted (lib/fui/listrow.fi describes the look and the keys). 24 rows are about what the 128 nodes of a window hold.
+The window's context-menu manager (providers, plugin entries, state).
 
-### `fn list_item(a: *mut App, icon: str, text: str, detail: str, badge: str, on_pick: fn(*mut App)) -> usize`
+### `fn ctx_view(a: *mut App) -> *mut menuview.MenuView`
 
-One row in the open list. Returns its node. The texts are copied into the window, so they may be temporary. `on_pick(a)` runs when the row is clicked; `chosen(a, list)` then says which one it was.
+The popup widget (menuview.fi), for a test or a program that sets bounds.
 
-### `fn chosen(a: *mut App, l: usize) -> usize`
+### `fn action_add(a: *mut App, id: str, label: str, f: fn(u64, *mut action.ActCtx)) -> usize`
 
-The chosen row of a list (the node `list` returned), NONE if none.
+DECLARE an action: id (a verb), label (catalog key or text, "&Copy" marks the mnemonic), handler `f(ud, cx)` where `ud` is the App. Returns its index in the registry (action.ACT_NONE when full).
 
-### `fn label(a: *mut App, s: str, size: usize) -> usize`
+### `fn on_context(a: *mut App, node: usize, f: fn(u64, *mut ctxmenu.ProviderCtx)) -> bool`
 
-A line of text. `size` in POINTS like tkinter's font=("Arial", 16): 1 pt = 4/3 design points (pixels at 96 dpi), so 16 is a 21 pixel font. 0 = the theme's text size.
+A PROVIDER for the node `node` and everything under it: it adds entries (ctxmenu.pc_add ...) when a menu is requested there. false when the node is bad or the table is full.
 
-### `fn set_text_mn(a: *mut App, on: bool)`
+### `fn on_context_global(a: *mut App, f: fn(u64, *mut ctxmenu.ProviderCtx)) -> bool`
 
-Read '&' in the texts of labels and buttons as a mnemonic marker ("&Save" shows "Save", Alt+S presses it; "&&" is a literal '&'). Off by default. Call BEFORE building the widgets.
+A PROVIDER for every request in the window.
 
-### `fn button(a: *mut App, s: str, on_click: fn(*mut App)) -> usize`
+### `fn open_context(a: *mut App, node: usize) -> bool`
 
-A push button; `on_click(a)` runs on a click, on Enter and on the space bar while it has the focus.
+OPEN THE MENU OF `node` from the program (source API): at the node's lower left corner. true = a menu is open.
 
-### `fn entry(a: *mut App, hint0: str) -> usize`
+### `fn bind_action(a: *mut App, node: usize, act: usize) -> bool`
 
-A one-line text field; `hint` stands in it (dimmed) while it is empty.
+BIND an element to an action (the element's DEFAULT ACTION): a click or Enter on it runs the action, and so does the screen reader's "activate" and the bus's "press this" (action.act_run_node). The element is a node (a button, a list row ...).
 
-### `fn textarea(a: *mut App, hint: str, rows: usize) -> usize`
+### `fn set_locked(a: *mut App, on: bool)`
 
-A text area: several lines of text that wrap at the box and scroll, `rows` lines tall. Enter is a line break (Ctrl+Enter does nothing here); `text` / `set_text` read and write the whole text with its LF bytes. 4096 bytes at most. A text area counts against the same eight slots as `entry`.
+THE SCREEN LOCK (OrientOS lockseal): while locked no menu opens and an open one closes -- nothing may stand above the lock.
 
-### `fn textarea_big(a: *mut App, hint: str, rows: usize, cap: usize) -> usize`
+### `fn menu_manifest(a: *mut App, owner: str, text: str) -> usize`
 
-### `fn textarea_auto(a: *mut App, hint: str, rows_min: usize, rows_max: usize) -> usize`
+ENTRIES OTHER PROGRAMS OR PLUGINS ADD (ctxmenu.ctx_manifest_load): one `menu <verb> on <tag> [prio N] [level L] "<label>"` per line; `text` must outlive the window. Returns how many entries were taken in.
 
-A text area that grows with its text: `rows_min` lines tall while it is empty (1 is allowed), one more row per line of text (wrapped lines count) up to `rows_max`, then it scrolls; it shrinks again when text is deleted. The height follows the line count of the previous frame (sync_areas), so a change shows one frame late. `textarea` itself keeps its fixed height.
+### `fn set_proxy_call(a: *mut App, f: fn(u64, str, str, *mut action.ActCtx))`
 
-### `fn area_height_pt(a: *mut App, rows: usize) -> usize`
+What running such an entry does: `f(ud, owner, verb, cx)`, `ud` the App's pointer (on OrientOS: a call on the action bus).
 
-r385: the design height of a text area of `rows` rows: the row follows the text scale (the font grows, so does the row), the padding does not. With the text scale at 1000 this is rows * AREA_ROW_PT + AREA_PAD_PT as before.
+### `fn set_language(a: *mut App, lang: str)`
 
-### `fn area_set_metrics(a: *mut App, id: usize, row_pt: usize, pad_pt: usize)`
+"en" or "de": the language of the standard entries (the built-in catalogs).
 
-a64: own row height / padding (pt) for one text area, e.g. the web composer (24 / 14); applied on the next frame
+### `fn std_edit(a: *mut App)`
 
-### `fn lines_of(a: *mut App, id: usize) -> *mut textarea.Lines`
+THE STANDARD ENTRIES FOR EVERY TEXT FIELD AND TEXT AREA of the window: Undo, Redo | Cut, Copy, Paste, Delete | Select all (English or German, `set_language`), with Ctrl+Z / Y / X / C / V / A. Call once.
 
-The line layout of a text area (textarea.ta_line_count, ta_scroll_y ...); 0 when `id` is not a text area. Valid after the first frame.
+### `fn set_keys(a: *mut App, ud: u64, key: fn(u64, u32, u32) -> bool, chr: fn(u64, u32, u32) -> bool)`
 
-### `fn set_text(a: *mut App, id: usize, s: str)`
+THE FIRST LOOK AT THE KEYBOARD (r177). A program with a control of its own (a list that is one node with its own painter) hears every key and every character BEFORE the text fields and the shortcuts do, whoever has the focus: `key(ud, key, mods)` with editor.KEY_* (and KEYX_F5), `chr(ud, cp, mods)` with the code point. true = taken. `ud` is passed back.
 
-### `fn set_text_scoped(a: *mut App, id: usize, s: str)`
+### `fn set_wheel(a: *mut App, ud: u64, f: fn(u64, f64, f64, f64, f64) -> bool)`
 
-r459: set_text for a timer / pump callback: only the ink rectangle of the node is repainted (a fps label that changes once a second no longer repaints the window). If the new text changes the layout, the partial paint notices (layout_stable) and paints everything. Falls back to a full repaint when the node's ink bounds are not known.
+THE WHEEL WHERE NO SCROLL AREA IS (r177): `f(ud, x, y, nx, ny)` with the pointer and the notches (positive = down / right). true = something changed.
 
-### `fn touch_rotated(a: *mut App, id: usize)`
+### `fn pointer_mods() -> u32`
 
-r444: node `id` (which only rotates, e.g. a spinner) changed its angle inside a timer / pump callback: repaint ONLY the square it turns in, not the window. Falls back to a full repaint when the node does something else than rotate. Call it instead of relying on the pump's "something happened" repaint; other changes in the same callback (set_text ...) still repaint everything.
+THE POINTER FOR A CONTROL OF THE PROGRAM'S OWN (r177): `f(ud, kind, x, y)` hears every move, leave, press and release (fuiwirt.HOOK_*) with the pointer in device pixels. true = the picture changed (a hovered row of a list that is one node): paint again. Nobody else needs to know where the pointer is: `ptr_x` / `ptr_y` of the App stay where the last event put them.
 
-### `fn append_text(a: *mut App, id: usize, s: str)`
+### `fn set_motion(a: *mut App, ud: u64, f: fn(u64, u32, f64, f64) -> bool)`
 
-Add `s` to the end of the text of a label or a button.
+### `fn on_key(a: *mut App, f: fn(*mut App, u32, u32) -> bool)`
 
-### `fn text(a: *mut App, id: usize) -> str`
+### `fn on_pointer(a: *mut App, f: fn(*mut App, u32, f64, f64) -> bool)`
 
-The text of a label, a button or a text field. It is a view: it stays valid until the text is changed.
+### `fn on_size(a: *mut App, f: fn(*mut App, usize, usize))`
 
-### `fn text_caret(a: *mut App, id: usize, caret: *mut usize, anchor: *mut usize) -> bool`
+### `fn on_edit(a: *mut App, f: fn(*mut App, usize))`
 
-The caret and the selection anchor (byte offsets) of a text field; false for a node that is not one. For the accessibility bridge (AT-SPI Text).
+### `fn set_ctl(a: *mut App, ud: u64, key: fn(u64, u32, u32) -> bool, chr: fn(u64, u32, u32) -> bool, ptr: fn(u64, u32, f64, f64) -> bool, act: fn(u64, usize), paint: fn(u64, *mut render.Ctx, usize, usize))`
 
-### `fn set_text_caret(a: *mut App, id: usize, anchor: usize, caret: usize) -> bool`
+Plug `ud` in: the handlers hear every event BEFORE the focused text field (key, chr, ptr: true = taken) and `act` hears every activated node AFTER the program's own handler. `paint` runs last in every frame, above the page and its menus.
 
-Put the caret at byte offset `caret` and the anchor at `anchor` (equal = no selection).
+### `fn set_ctl_edit(a: *mut App, f: fn(u64, usize))`
 
-### `fn set_number(a: *mut App, id: usize, v: i64)`
+The plug also hears every text field AFTER its text changed by the user (typing, paste, cut): `f(ud, node)`. The program's own `on_edit` stays free.
 
-### `fn number(a: *mut App, id: usize) -> i64`
+### `fn app_ctx(a: *mut App) -> *mut render.Ctx`
 
-The text of a node read as a whole number (0 when it is none).
+### `fn ctl_ready(a: *mut App) -> bool`
 
-### `fn focus(a: *mut App) -> usize`
+### `fn ctl_data(a: *mut App) -> u64`
 
-Who has the keyboard (NONE = nobody).
+### `fn set_secret(a: *mut App, id: usize, on: bool)`
 
-### `fn app_host(a: *mut App) -> *mut fuiwirt.Host`
+A text field shows dots instead of its text (a password). No effect on other nodes.
 
-### `fn app_hooks(a: *mut App) -> u64`
+### `fn set_ime_next(a: *mut App, id: usize, on: bool)`
 
-### `fn app_theme(a: *mut App) -> *mut theme.Theme`
+A text field whose on-screen keyboard shows "Next" instead of "Done" (Android; elsewhere no effect): the first fields of a form. The action key arrives as Enter (on_key); the program then calls set_focus on the next field.
 
-### `fn app_scene(a: *mut App) -> *mut scene.Scene`
+### `fn set_focus(a: *mut App, id: usize)`
+
+Give the keyboard focus to node `id` (a text field or a button); no effect on a node that cannot take it.
+
+### `fn set_invalid(a: *mut App, id: usize, bad: bool)`
+
+Ring the text field `id` in the error colour (true) or not (false): the text in it is not a valid value (yet).
+
+### `fn quit(a: *mut App)`
+
+Close the window (from a callback). In the browser the page goes blank.
+
+### `fn set_data(a: *mut App, p: u64)`
+
+Anything the program wants to reach from its callbacks.
+
+### `fn data(a: *mut App) -> u64`
+
+### `fn set_pump(a: *mut App, ud: u64, fd: fn(u64) -> i32, ms: fn(u64, i64) -> i64, step: fn(u64) -> bool)`
+
+A SECOND THING THE WINDOW LOOP SERVES (fUi and the network in ONE thread). `fd` answers a descriptor that is readable while there is work (-1 = none), `ms(ud, wanted)` the longest sleep the pump allows (timers), `step(ud)` serves the work once and answers true when the picture may have changed. Most programs use lib/fui/looppump.fi, which does this for an async.loop. Call it before `run`. A browser page has its own loop: no effect there.
+
+### `fn set_window_hooks(a: *mut App, ud: u64, opened: fn(u64, u64), hotkey: fn(u64, u32))`
+
+THE WINDOW AND ITS HOTKEYS (lib/window/extras.fi): `opened(ud, win)` runs once when the native window is open (`win` = the *mut window.Window as u64: topmost, place_corner, fit_height, hotkey_set ...), `hotkey(ud, id)` hears window.EV_HOTKEY. Call it before `run`. A browser page has no such window: no effect there.
+
+### `fn set_pre_open(a: *mut App, f: fn(u64))`
+
+THE WINDOW BEFORE IT OPENS (opt-in GPU painting): `f(fx)` runs once, right before the native window is opened, with the *mut fuiwin.Window as u64. A program that wants FUI_GPU=1 (fUi painted on Vulkan, automatic CPU fallback) imports plat.fuiwinvk and passes `fuiwinvk.pre_open_env`: `app.set_pre_open(a, fuiwinvk.pre_open_env)`. The import stays in the PROGRAM on purpose (it makes the image dynamically linked; lib/fui stays static). Call it before `run`. A browser page has no such window: no effect there.
+
+### `fn set_look(a: *mut App, f: fn(*mut theme.Theme, bool))`
+
+### `fn set_dark(a: *mut App, dark: bool)`
+
+Force light (false) or dark (true) instead of the system's choice.
+
+### `fn set_close_guard(a: *mut App, ok: fn(*mut App) -> bool)`
+
+### `fn use_mono_face(a: *mut App)`
 
 ### `fn set_min_size(a: *mut App, w: usize, h: usize)`
 
@@ -460,15 +422,25 @@ Who has the keyboard (NONE = nobody).
 
 ### `fn min_height(a: *mut App) -> usize`
 
-### `fn app_sheet(a: *mut App) -> *mut sheet.Sheet`
+### `fn follow_host(a: *mut App, insets: bool, text: bool)`
 
-### `fn app_reduced_motion(a: *mut App) -> bool`
+THE HOST'S SAFE AREA AND TEXT SIZE (W44-c, opt-in; nothing changes unless a program asks). follow_host(a, insets, text): `insets` = the system bars over the window (taskbar, panel, status bar, notch; Win32 work area, X11 _NET_WORKAREA, Android WindowInsets) become PADDING on the root column; `text` = the user's text size (Windows Text size, GNOME text-scaling-factor, Android fontScale) multiplies the FONT sizes (theme.theme_set_text_scale). Both are read at open and on every theme/settings change. FUI_INSETS=l,t,r,b and FUI_TEXT_SCALE=1.25 override the system (tests, kiosks). Call before `run`. A browser page: no effect.
 
-the system asked for reduced motion (syspref.motion_apply put it on the transition registry)
+### `fn set_insets(a: *mut App, l: f64, t: f64, r: f64, b: f64)`
 
-### `fn app_attach(ud: u64, z: *mut painter.Painter)`
+Put the insets (DEVICE pixels) on the root column: padding = the root pad (PAD, see set_root_pad) + the inset in design points. All zero = back to the plain root pad. The layout runs again on the next frame.
 
-The painter the platform paints with is known: the render context.
+### `fn set_root_pad(a: *mut App, pad: i64)`
+
+a68: the padding of the root column without the insets (design points). Default PAD. An edge-to-edge app (the Jarvis phone app) calls set_root_pad(a, 0) once: every later set_insets (keyboard, host bars) then gives padding = inset only, instead of PAD + inset (that put a 16 pt frame around the whole app after the first keyboard).
+
+### `fn inset(a: *mut App, side: usize) -> f64`
+
+The insets last given (0 left, 1 top, 2 right, 3 bottom), device pixels.
+
+### `fn set_text_scale(a: *mut App, promille: usize)`
+
+The text scale of this app by hand (per mille, 1000 = off): the same as the host's text size, for a program that has its own setting.
 
 ### `const FS_FRAMES: usize`
 
@@ -498,21 +470,17 @@ r426: the refresh rate (Hz) the host paces its frames on: the display's (Android
 
 ### `fn frame_stat(k: usize) -> i64`
 
-### `fn app_paint(ud: u64, w: usize, h: usize)`
+### `fn fit_stat(k: usize) -> i64`
 
-One frame of `w` x `h` device pixels into the attached painter.
+FIT_RUNS (0) / FIT_HITS (1): how often fit_labels ran / was skipped (since start)
 
 ### `fn rot_only_frames() -> i64`
 
 How many frames took the paint-only path (tests, bench logs).
 
-### `fn fit_stat(k: usize) -> i64`
+### `fn app_paint(ud: u64, w: usize, h: usize)`
 
-FIT_RUNS (0) / FIT_HITS (1): how often fit_labels ran / was skipped (since start)
-
-### `fn focused_field(a: *mut App) -> usize`
-
-The node of the text field that has the keyboard focus; NONE = no text field has it (a button may).
+One frame of `w` x `h` device pixels into the attached painter.
 
 ### `fn app_key(ud: u64, key: u32, mods: u32) -> bool`
 
@@ -528,11 +496,7 @@ A press at (x, y) -- only reported; focus and clicks stay the host's (the caret 
 
 ### `fn app_hook(ud: u64, kind: u32, x: f64, y: f64) -> bool`
 
-### `fn app_act(ud: u64, i: usize)`
-
-The host says node `i` was activated (click, Enter, space).
-
-### `fn app_done(ud: u64) -> bool`
+### `fn set_ime_sink(a: *mut App, ud: u64, active: fn(u64) -> bool, pre: fn(u64, u64, usize, usize) -> bool, commit: fn(u64, u64, usize) -> bool, end: fn(u64), spot: fn(u64, *mut [f64; 3]) -> bool)`
 
 ### `fn app_entry_buf(ud: u64) -> u64`
 
@@ -542,13 +506,49 @@ The focused text field's buffer (a *mut textbuf.TextBuf as u64), 0 = no text fie
 
 The focused text field's rectangle in device pixels (for a phone's keyboard); false = no text field has the focus.
 
+### `fn app_host(a: *mut App) -> *mut fuiwirt.Host`
+
+### `fn app_hooks(a: *mut App) -> u64`
+
+### `fn app_theme(a: *mut App) -> *mut theme.Theme`
+
+### `fn app_scene(a: *mut App) -> *mut scene.Scene`
+
+### `fn app_sheet(a: *mut App) -> *mut sheet.Sheet`
+
+### `fn app_reduced_motion(a: *mut App) -> bool`
+
+the system asked for reduced motion (syspref.motion_apply put it on the transition registry)
+
+### `fn app_attach(ud: u64, z: *mut painter.Painter)`
+
+The painter the platform paints with is known: the render context.
+
+### `fn app_act(ud: u64, i: usize)`
+
+The host says node `i` was activated (click, Enter, space).
+
+### `fn app_done(ud: u64) -> bool`
+
+### `fn window(title: str, w: usize, h: usize) -> *mut App`
+
+A window of `w` x `h` design points (at 96 dpi: pixels) titled `title`. Nothing is shown before `run`. Returns 0 only when there is no memory.
+
+### `fn run(a: *mut App) -> i32`
+
+Show the window and run until it is closed or `quit` is called. The answer is the exit code for `main` (0 = closed normally). In the browser `run` returns at once and the page lives on in the host.
+
+### `fn audit(a: *mut App) -> i32`
+
+THE ACCESSIBILITY AUDIT (r98, lib/fui/audit.fi) of the tree built so far: every operable node named, no duplicate key, no secret in the export. Returns 0 when everything holds. `run` does this by itself, WITHOUT opening a window, when the environment variable FUI_AUDIT is set (natively), prints one line and returns the result as the exit code -- that is how tools/fui/audit.sh checks every program of examples/fui/.
+
 ## fui.appctl
 
 THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `const ANS_OK: u32`
 
----- appctl_state: shared state: constants, Ctl, entry table, focus/paint plumbing
+the answers of a dialog
 
 ### `const ANS_CANCEL: u32`
 
@@ -560,11 +560,15 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn checkbox(a: *mut app.App, text: str, on: bool, on_change: fn(*mut app.App, usize)) -> usize`
 
----- appctl_check: check box, radio group, toggle
+A check box with its text. `on_change(a, id)` runs after a click or the space bar.
 
 ### `fn radio(a: *mut app.App, group: usize, text: str, on: bool, on_change: fn(*mut app.App, usize)) -> usize`
 
+A radio button of the group `group` (any number you pick; the buttons with the same one are exclusive). `on_change` runs for the button that BECAME selected.
+
 ### `fn toggle(a: *mut app.App, text: str, on: bool, on_change: fn(*mut app.App, usize)) -> usize`
+
+A switch (on / off) with its text.
 
 ### `fn checked(a: *mut app.App, id: usize) -> bool`
 
@@ -572,25 +576,37 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn set_enabled(a: *mut app.App, id: usize, on: bool)`
 
+Enable or disable a control (a disabled one takes neither mouse nor focus).
+
 ### `fn slider(a: *mut app.App, name: str, lo: i64, hi: i64, init: i64, on_change: fn(*mut app.App, usize)) -> usize`
 
----- appctl_slider: slider, progress bar, spin box
+A horizontal slider over `lo ..= hi`, starting at `init`; `name` is what a screen reader says. Drag it, or use the arrows / Home / End / Page keys.
 
 ### `fn progress(a: *mut app.App, name: str, lo: i64, hi: i64, init: i64) -> usize`
 
+A progress bar over `lo ..= hi`.
+
 ### `fn spinbox(a: *mut app.App, name: str, lo: i64, hi: i64, step: i64, init: i64, on_change: fn(*mut app.App, usize)) -> usize`
 
+A number box over `lo ..= hi` changing by `step`: "-" and "+" at its ends, Up / Down / Page keys.
+
 ### `fn value(a: *mut app.App, id: usize) -> i64`
+
+The value of a slider / progress / spin box in ITS units (lo ..= hi).
 
 ### `fn set_value(a: *mut app.App, id: usize, v: i64)`
 
 ### `fn dropdown(a: *mut app.App, name: str, on_change: fn(*mut app.App, usize)) -> usize`
 
----- appctl_drop: drop-down list
+A drop-down list (not editable). Add the entries with `dropdown_add`; the first is chosen. `on_change(a, id)` runs when the user picks another one.
 
 ### `fn dropdown_add(a: *mut app.App, id: usize, text: str) -> bool`
 
+Add an entry (its text must outlive the window). false when full.
+
 ### `fn selected(a: *mut app.App, id: usize) -> usize`
+
+The index chosen in a drop-down / the selected tab (0 ..).
 
 ### `fn set_selected(a: *mut app.App, id: usize, k: usize)`
 
@@ -600,17 +616,23 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn popup_rect(a: *mut app.App, out: *mut [f64; 4]) -> bool`
 
+The rectangle of the open list (x, y, w, h) in window pixels; false when none is open.
+
 ### `fn tabs(a: *mut app.App) -> usize`
 
----- appctl_tabs: tab pages and expander
+Tabs: `tabs` opens the row of the tab buttons, `tab(a, text)` adds one each, `tabs_end` closes the row. The pages follow: `tab_page(a, group)` opens a column for the page of the next tab (close it with app.end). Returns the group (use it for `tab_page`).
 
 ### `fn tab(a: *mut app.App, group: usize, text: str, on_change: fn(*mut app.App, usize)) -> usize`
 
 ### `fn tab_page(a: *mut app.App, group: usize) -> usize`
 
+the page of the next tab of the group: a column, close it with app.end
+
 ### `fn tabs_end(a: *mut app.App)`
 
 ### `fn expander(a: *mut app.App, title: str, open: bool, on_change: fn(*mut app.App, usize)) -> usize`
+
+A header that shows / hides the body below it. `expander_body` opens the body column (close it with app.end).
 
 ### `fn expander_body(a: *mut app.App, id: usize) -> usize`
 
@@ -620,7 +642,7 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn menubar(a: *mut app.App) -> usize`
 
----- appctl_menus: menu bar, popup and context menus
+The row that holds the menu headers; close it with `menubar_end`.
 
 ### `fn menubar_end(a: *mut app.App)`
 
@@ -628,17 +650,31 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn popup_menu(a: *mut app.App) -> usize`
 
+A menu without a header: for context_menu or a menu the program opens itself. Returns its id.
+
 ### `fn context_menu(a: *mut app.App, node: usize, m: usize) -> bool`
+
+Make the menu `m` the context menu of `node` (and everything inside it): right click, the menu key and Shift+F10 open it.
 
 ### `fn menu_item(a: *mut app.App, m: usize, id: str, label: str, on_select: fn(*mut app.App, usize)) -> usize`
 
+An item: `id` is the action's verb (unique in the window), `label` its text ("&Open"; the letter after '&' is the mnemonic). `on_select(a, act)` runs when it is chosen -- by mouse, keyboard, mnemonic or shortcut. Returns the action index (the item's id), NONE when full.
+
 ### `fn menu_check(a: *mut app.App, m: usize, id: str, label: str, on: bool, on_select: fn(*mut app.App, usize)) -> usize`
+
+An item with a tick; choosing it flips the tick, then calls `on_select`.
 
 ### `fn menu_sep(a: *mut app.App, m: usize) -> bool`
 
+A line between two groups of items.
+
 ### `fn menu_shortcut(a: *mut app.App, act: usize, key: u32, mods: u32)`
 
+The keyboard shortcut of an item: `key` is the capital letter (83 = 'S') or an action.SK_* key, `mods` is action.MOD_CTRL / MOD_SHIFT / MOD_ALT. It is shown in the menu and works anywhere in the window.
+
 ### `fn menu_enable(a: *mut app.App, act: usize, on: bool)`
+
+Grey an item out (it neither shows as available nor runs).
 
 ### `fn menu_checked(a: *mut app.App, act: usize) -> bool`
 
@@ -646,43 +682,61 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn open_menu_id(a: *mut app.App, m: usize) -> bool`
 
+Open the menu of the header `m` from the program (as Alt+letter does).
+
 ### `fn menu_is_open(a: *mut app.App) -> bool`
+
+Is a menu of the bar open now?
 
 ### `fn tooltip(a: *mut app.App, id: usize, text: str) -> bool`
 
----- appctl_tooltip: tooltips
+A tooltip for a control (or any node): it shows TIP_DELAY ms after the pointer came to rest on the node (or inside it) and goes away with the next move out of it, click, key or dialog.
 
 ### `fn tooltip_shown(a: *mut app.App) -> bool`
 
-### `fn message(a: *mut app.App, title: str, text: str, on_answer: fn(*mut app.App, u32)) -> bool`
+Is a tooltip showing now?
 
----- appctl_dialogs: message, confirm and input dialogs
+### `fn message(a: *mut app.App, title: str, text: str, on_answer: fn(*mut app.App, u32)) -> bool`
 
 ### `fn confirm(a: *mut app.App, title: str, text: str, on_answer: fn(*mut app.App, u32)) -> bool`
 
 ### `fn input(a: *mut app.App, title: str, prompt: str, initial: str, on_answer: fn(*mut app.App, u32)) -> bool`
 
+`prompt` is the line above the field, `initial` the text in it (selected).
+
 ### `fn dialog_open(a: *mut app.App) -> bool`
 
 ### `fn dialog_text(a: *mut app.App) -> str`
 
+The text of the input dialog (valid until the next change of it).
+
 ### `fn dialog_answer(a: *mut app.App, ans: u32)`
+
+Answer the open dialog from the program (as a click on the button would).
 
 ### `fn dialog_rect(a: *mut app.App, part: u32, out: *mut [f64; 4]) -> bool`
 
+The rectangle (x, y, w, h in window pixels) of a part of the open dialog: ANS_OK or ANS_CANCEL (a button) or 3 (the input field). false when it is not there. For tests and automation.
+
 ### `fn split_begin(a: *mut app.App, side_by_side: bool, ratio_pm: i64, name: str, on_change: fn(*mut app.App, usize)) -> usize`
 
----- appctl_splitter: splitter node
+Opens the container and pane A. `vertical` = panes side by side (the bar is vertical), as in splitter.fi splitter_new(false, ..); here `side_by_side` says it in plain words.
 
 ### `fn split_mid(a: *mut app.App) -> usize`
+
+Ends pane A, adds the bar, opens pane B. Returns the bar node (the id of the control).
 
 ### `fn split_end(a: *mut app.App)`
 
 ### `fn split_ratio(a: *mut app.App, bar: usize) -> i64`
 
+the ratio of the first pane in permille of the room both panes share
+
 ### `fn split_set_ratio(a: *mut app.App, bar: usize, pm: i64)`
 
 ### `fn split_limits(a: *mut app.App, bar: usize, min_a: i64, min_b: i64)`
+
+smallest size of pane A and pane B in pixels
 
 ### `fn split_hovered(a: *mut app.App, bar: usize) -> bool`
 
@@ -690,13 +744,11 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn ripple_on(a: *mut app.App, on: bool)`
 
----- appctl_sink: press ripple and the popup sink of the host
-
 ### `fn rating(a: *mut app.App, name: str, max: usize, half: bool, init: usize, on_change: fn(*mut app.App, usize)) -> usize`
 
----- appctl_display: rating, segmented, chips, skeleton, chart, pager
-
 ### `fn rating_value(a: *mut app.App, id: usize) -> usize`
+
+The rating in steps (half stars count 1; whole stars count `spp`): 0 .. max * (2 if half stars else 1).
 
 ### `fn set_rating_value(a: *mut app.App, id: usize, v: usize)`
 
@@ -705,6 +757,8 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 ### `fn segment_add(a: *mut app.App, id: usize, text: str) -> bool`
 
 ### `fn segmented_selected(a: *mut app.App, id: usize) -> usize`
+
+The selected segment (0 based), or the count when none.
 
 ### `fn set_segmented_selected(a: *mut app.App, id: usize, k: usize)`
 
@@ -718,15 +772,21 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn chip_changed(a: *mut app.App, id: usize) -> usize`
 
+The chip that caused the last callback, and whether it was removed (it is gone from the list then).
+
 ### `fn chip_was_removed(a: *mut app.App, id: usize) -> bool`
 
 ### `fn skeleton(a: *mut app.App, wpt: usize, hpt: usize, lines: usize) -> usize`
 
 ### `fn skeleton_on(a: *mut app.App, id: usize, on: bool)`
 
+A skeleton shimmers while `on`; off = the still placeholder (also what a theme with motion 0 gets).
+
 ### `fn chart(a: *mut app.App, name: str, kind: u32, wpt: usize, hpt: usize) -> usize`
 
 ### `fn chart_set(a: *mut app.App, id: usize, vals: *mut f64, n: usize)`
+
+Sets the data (more than 128 values are decimated: means for lines, peaks for bars).
 
 ### `fn pager(a: *mut app.App, name: str, pages: usize, wpt: usize, hpt: usize, draw_page: fn(*mut app.App, *mut render.Ctx, usize, f64, f64, f64, f64), on_change: fn(*mut app.App, usize)) -> usize`
 
@@ -736,13 +796,13 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `const PGE_COMMIT: u32`
 
----- appctl_panel_state: panel state: kinds, W6 record, sheet/property-grid lookup
-
 ### `fn sheet_setup(a: *mut app.App, name: str, modal: bool, body: fn(*mut app.App, *mut render.Ctx, f64, f64, f64, f64), on_change: fn(*mut app.App, usize)) -> bool`
 
----- appctl_sheet: bottom sheet
+The sheet of the window (one): `modal` = scrim and the page behind is shut off. `body` paints the content. The marker node (zero size, role dialog, name `name`) is made HERE: call it where the node should stand.
 
 ### `fn sheet_snaps(a: *mut app.App, f: *mut f64, n: usize) -> bool`
+
+1..4 ascending fractions of the window height (0.1 .. 1.0); false for a bad list
 
 ### `fn sheet_dismiss(a: *mut app.App, on: bool)`
 
@@ -754,27 +814,37 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn sheet_snap(a: *mut app.App) -> usize`
 
+the snap point it rests at (NONE = closed)
+
 ### `fn sheet_visible(a: *mut app.App) -> bool`
 
 ### `fn sheet_height(a: *mut app.App) -> f64`
 
+the shown height as a fraction of the window (0 .. 1)
+
 ### `fn sheet_body(a: *mut app.App, out: *mut [f64; 4]) -> bool`
+
+the content room / the grab zone in window pixels (x, y, w, h); false when nothing shows
 
 ### `fn sheet_handle(a: *mut app.App, out: *mut [f64; 4]) -> bool`
 
 ### `fn sheet_node(a: *mut app.App) -> usize`
 
+the scene node of the sheet (NONE before sheet_setup)
+
 ### `fn sheet_describe(a: *mut app.App, text: str)`
 
 ### `fn sheet_item(a: *mut app.App, role: u32, name: str, x: usize, y: usize, w: usize, h: usize) -> usize`
+
+A part of the body for the screen reader. Returns its index (0..7) or NONE. Rect in points inside the body.
 
 ### `fn sheet_item_rect(a: *mut app.App, k: usize, x: usize, y: usize, w: usize, h: usize)`
 
 ### `fn propgrid(a: *mut app.App, name: str, wpt: usize, hpt: usize, rows: *mut ctl_propgrid.PgRow, n: usize, on_change: fn(*mut app.App, usize), on_edit: fn(*mut app.App, usize)) -> usize`
 
----- appctl_propgrid: property grid
-
 ### `fn propgrid_event(a: *mut app.App, id: usize) -> u32`
+
+the PGK_* (or PGE_COMMIT) of the last event and its row
 
 ### `fn propgrid_row(a: *mut app.App, id: usize) -> usize`
 
@@ -788,15 +858,25 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn propgrid_label_pm(a: *mut app.App, id: usize) -> i64`
 
+the label column in permille of the width
+
 ### `fn propgrid_inline(a: *mut app.App, id: usize, on: bool)`
+
+the inline editor on / off (off = every edit asks the program: `edit(a, id)`)
 
 ### `fn propgrid_cell(a: *mut app.App, id: usize, row: usize, out: *mut [f64; 4]) -> bool`
 
+The value cell of row `row` in window pixels (x, y, w, h); false for a group or a row not shown.
+
 ### `fn propgrid_row_rect(a: *mut app.App, id: usize, row: usize, out: *mut [f64; 4]) -> bool`
+
+The row (any kind) at visible position `k` counted from the top, as a rectangle; for tests and automation.
 
 ### `fn propgrid_editing(a: *mut app.App) -> bool`
 
 ### `fn propgrid_edit_text(a: *mut app.App) -> str`
+
+the text in the inline editor (valid until the next change of it)
 
 ### `fn propgrid_commit(a: *mut app.App)`
 
@@ -804,9 +884,9 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn propgrid_refresh(a: *mut app.App, id: usize)`
 
-### `const TL_APP: usize`
+the description of the selected row for the screen reader, after the program changed rows itself
 
----- appctl_range_timeline: range slider and timelines
+### `const TL_APP: usize`
 
 ### `fn range_slider(a: *mut app.App, name: str, wpt: usize, min: i64, max: i64, step: i64, lo: i64, hi: i64, on_change: fn(*mut app.App, usize)) -> usize`
 
@@ -816,11 +896,19 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn set_range_values(a: *mut app.App, id: usize, lo: i64, hi: i64)`
 
+program side: does not call `changed`
+
 ### `fn range_focus_thumb(a: *mut app.App, id: usize) -> usize`
+
+which thumb the keys move: ctl_rangeslider.RANGE_LO or ctl_rangeslider.RANGE_HI
 
 ### `fn timeline(a: *mut app.App) -> usize`
 
+a new timeline of the window (NONE when TL_APP are taken)
+
 ### `fn timeline_ref(a: *mut app.App, id: usize) -> *mut timeline.Timeline`
+
+the timeline to build tracks on (timeline.seq / par / at / stagger ...); a null pointer for a bad id
 
 ### `fn timeline_play(a: *mut app.App, id: usize)`
 
@@ -836,9 +924,9 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn timeline_reduced(a: *mut app.App) -> bool`
 
-### `const BREADCRUMB_OVERFLOW: usize`
+true while the window's timelines respect reduced motion (they jump to the end)
 
----- appctl_status: spinner, time picker, breadcrumb, info bar, stepper
+### `const BREADCRUMB_OVERFLOW: usize`
 
 ### `fn spinner(a: *mut app.App, name: str, size_pt: usize) -> usize`
 
@@ -854,13 +942,19 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn set_time(a: *mut app.App, id: usize, h: i64, m: i64)`
 
+program side: does not call `changed`
+
 ### `fn breadcrumb(a: *mut app.App, name: str, wpt: usize, on_change: fn(*mut app.App, usize)) -> usize`
 
 ### `fn breadcrumb_add(a: *mut app.App, id: usize, label: str) -> bool`
 
 ### `fn breadcrumb_clear(a: *mut app.App, id: usize)`
 
+program side: drop every crumb (rebuild the path with breadcrumb_add)
+
 ### `fn breadcrumb_event(a: *mut app.App, id: usize) -> usize`
+
+the crumb the user clicked / activated last: its index or BREADCRUMB_OVERFLOW
 
 ### `fn infobar(a: *mut app.App, severity: u32, title: str, message: str, wpt: usize, on_change: fn(*mut app.App, usize)) -> usize`
 
@@ -870,9 +964,13 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn infobar_event(a: *mut app.App, id: usize) -> u32`
 
+the part the user used last: ctl_infobar.IB_PART_ACTION or IB_PART_CLOSE (the bar hides itself on close)
+
 ### `fn infobar_open(a: *mut app.App, id: usize) -> bool`
 
 ### `fn infobar_show(a: *mut app.App, id: usize, on: bool)`
+
+program side: show or hide the bar (a hidden bar gives back its role and name)
 
 ### `fn stepper(a: *mut app.App, name: str, wpt: usize, on_change: fn(*mut app.App, usize)) -> usize`
 
@@ -882,13 +980,17 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn stepper_set(a: *mut app.App, id: usize, current: usize, max_reach: usize)`
 
+program side: the active step and the furthest step the user may click to (a linear wizard: current + 1)
+
 ### `fn combobox(a: *mut app.App, hint: str, on_pick: fn(*mut app.App, usize)) -> usize`
 
----- appctl_combobox: combo box
+An editable combobox; returns the field node (NONE when the entries or controls are used up).
 
 ### `fn combobox_add(a: *mut app.App, id: usize, text: str) -> bool`
 
 ### `fn combobox_open(a: *mut app.App, id: usize) -> bool`
+
+open the list for the text in the field (all items for an empty field); true = it is open
 
 ### `fn combobox_close(a: *mut app.App, id: usize)`
 
@@ -898,11 +1000,17 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn combobox_picked(a: *mut app.App, id: usize) -> usize`
 
+the item index of the last pick, NONE = none
+
 ### `fn combobox_active(a: *mut app.App, id: usize) -> usize`
+
+the active result row, NONE = the typed text
 
 ### `fn combobox_row_text(a: *mut app.App, id: usize, row: usize) -> str`
 
 ### `fn combobox_list_node(a: *mut app.App, id: usize) -> usize`
+
+the accessible list node below the field and its row nodes (NONE = no such)
 
 ### `fn combobox_item_node(a: *mut app.App, id: usize, r: usize) -> usize`
 
@@ -910,43 +1018,65 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn combobox_rect(a: *mut app.App, id: usize, out: *mut [f64; 4]) -> bool`
 
+the popup rectangle / of a result row (window pixels); false = closed or not shown
+
 ### `fn combobox_count(a: *mut app.App, id: usize) -> usize`
 
 ### `fn combobox_top(a: *mut app.App, id: usize) -> usize`
 
+the first result row that shows (the list scrolls)
+
 ### `fn size_class(a: *mut app.App) -> u32`
 
----- appctl_sizeclass: size class
+the width class: sizeclass.SC_COMPACT / SC_MEDIUM / SC_EXPANDED
 
 ### `fn height_class(a: *mut app.App) -> u32`
 
 ### `fn nav_mode(a: *mut app.App) -> u32`
 
+the navigation that fits the width: sizeclass.NAV_BOTTOM / NAV_RAIL / NAV_SIDEBAR
+
 ### `fn on_size_class(a: *mut app.App, f: fn(*mut app.App, u32))`
+
+`f(a, width_class)` after the width OR height class changed (during a paint)
 
 ### `fn size_columns(a: *mut app.App, min_col: i64, gap: i64, max_cols: usize) -> usize`
 
+how many columns of at least `min_col` dp fit (gap dp between them, at most `max_cols`; at least 1)
+
 ### `fn size_dp_width(a: *mut app.App) -> i64`
+
+the window width in dp as of the last paint
 
 ### `fn size_changes(a: *mut app.App) -> usize`
 
+how often the class changed since the start (width or height)
+
 ### `fn dnd_source(a: *mut app.App, node: usize, kind: u32, ops: u32) -> bool`
 
----- appctl_dnd: drag and drop
+`node` can be dragged (a list: its rows). kind = dnd.KIND_*, ops = dnd.OP_* bits it allows. false = 8 are taken.
 
 ### `fn dnd_target(a: *mut app.App, node: usize, kinds: u32, ops: u32, tree: bool) -> bool`
+
+`node` takes drops of the kinds (dnd.KIND bits) with the ops it allows; `tree` = a drop may land ON a row.
 
 ### `fn dnd_on_start(a: *mut app.App, f: fn(*mut app.App, usize))`
 
 ### `fn dnd_on_drop(a: *mut app.App, f: fn(*mut app.App, usize))`
 
+`f(a, target_node)` after a drop that was accepted (read what happened with dnd_effect / dnd_from / ...)
+
 ### `fn dnd_ghost(a: *mut app.App, text: str)`
+
+the text of the ghost at the pointer (47 bytes at most)
 
 ### `fn dnd_busy(a: *mut app.App) -> bool`
 
 ### `fn dnd_cancel(a: *mut app.App)`
 
 ### `fn dnd_effect(a: *mut app.App) -> u32`
+
+the last finished drag (valid in `on_drop` and after): effect dnd.OP_*, source node and row (NONE = a plain node), target node, drop gap 0..n between the target's rows, zone dnd.SLOT_*, the row under the pointer
 
 ### `fn dnd_from(a: *mut app.App) -> usize`
 
@@ -962,31 +1092,43 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn dnd_drops(a: *mut app.App) -> usize`
 
+accepted drops since the start
+
 ### `fn dnd_keyboard(a: *mut app.App) -> bool`
 
 ### `fn grid(a: *mut app.App, cols: str, rows: str) -> usize`
 
----- appctl_grid: grid container
+Open a grid. NONE if the window is full. Close it with app.end(a).
 
 ### `fn grid_cell(a: *mut app.App, child: usize, col: i64, row: i64, cspan: i64, rspan: i64)`
 
+The cell of a child: column/row 0-based (-1 = automatic), spans >= 1.
+
 ### `fn grid_gap(a: *mut app.App, g: usize, x: i64, y: i64)`
+
+Space between columns (x) and rows (y), design points.
 
 ### `fn grid_pad(a: *mut app.App, g: usize, l: i64, t: i64, r: i64, b: i64)`
 
 ### `fn grid_rtl(a: *mut app.App, g: usize, rtl: bool)`
 
+Right-to-left: column 0 on the right.
+
 ### `fn grid_name(a: *mut app.App, g: usize, name: str)`
+
+The name a screen reader says for the group.
 
 ### `fn accordion(a: *mut app.App, name: str, exclusive: bool, on_change: fn(*mut app.App, usize)) -> usize`
 
----- appctl_accordion: accordion
-
 ### `fn accordion_section(a: *mut app.App, acc: usize, title: str, open: bool) -> usize`
+
+A section: its header node is the id of the section; its body column is open afterwards.
 
 ### `fn accordion_is_open(a: *mut app.App, acc: usize, idx: usize) -> bool`
 
 ### `fn accordion_set(a: *mut app.App, acc: usize, idx: usize, open: bool)`
+
+program side (never calls the callback); exclusive groups close the others
 
 ### `fn accordion_open_count(a: *mut app.App, acc: usize) -> usize`
 
@@ -994,15 +1136,23 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn toolbar(a: *mut app.App, name: str) -> usize`
 
----- appctl_toolbar: toolbar with overflow
+Opens the toolbar column and its bar row; fill with toolbar_item, close with toolbar_end.
 
 ### `fn toolbar_item(a: *mut app.App, tb: usize, label: str, prio: u32, cb: fn(*mut app.App)) -> usize`
 
+A button in the bar (the bar row must be the open container). prio 0 = never folds, higher = folds earlier.
+
 ### `fn toolbar_end(a: *mut app.App, tb: usize)`
+
+Adds the "..." button, builds the panel row with a copy of every item, closes the bar and the toolbar.
 
 ### `fn toolbar_width(a: *mut app.App, tb: usize, w: usize)`
 
+Fixes the toolbar's width (design points) instead of following its parent.
+
 ### `fn toolbar_folded(a: *mut app.App, tb: usize) -> usize`
+
+How many items are folded now.
 
 ### `fn toolbar_is_folded(a: *mut app.App, tb: usize, idx: usize) -> bool`
 
@@ -1010,11 +1160,13 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn toolbar_set_open(a: *mut app.App, tb: usize, open: bool)`
 
+Opens / closes the panel with the folded items (only while something is folded).
+
 ### `fn toolbar_more(a: *mut app.App, tb: usize) -> usize`
 
-### `const KEY_F2: u32`
+The "..." button of the toolbar (NONE before toolbar_end).
 
----- appctl_table: table: node, model and public API
+### `const KEY_F2: u32`
 
 ### `const TE_NONE: u32`
 
@@ -1037,6 +1189,8 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 ### `fn table_set(a: *mut app.App, id: usize, row: usize, col: usize, text: str)`
 
 ### `fn table_cell(a: *mut app.App, id: usize, row: usize, col: usize) -> str`
+
+the text of a cell (valid until the cell changes)
 
 ### `fn table_rows(a: *mut app.App, id: usize) -> usize`
 
@@ -1062,7 +1216,11 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn table_edit_text(a: *mut app.App, id: usize) -> str`
 
+the text in the cell editor (valid until the next change of it)
+
 ### `fn table_cell_rect(a: *mut app.App, id: usize, row: usize, col: usize, out: *mut [f64; 4]) -> bool`
+
+the rectangle of a cell in window pixels (x, y, w, h) while it shows; false = scrolled away
 
 ### `fn table_begin(a: *mut app.App, id: usize) -> bool`
 
@@ -1072,11 +1230,11 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn table_edit_caret(a: *mut app.App, id: usize) -> usize`
 
+the caret (byte offset) and the selection anchor in the cell editor (equal = no selection)
+
 ### `fn table_edit_anchor(a: *mut app.App, id: usize) -> usize`
 
 ### `fn datepicker(a: *mut app.App, name: str, y: i64, m: i64, d: i64, range: bool, on_change: fn(*mut app.App, usize)) -> usize`
-
----- appctl_navdate_api: date picker, navigation view, tree API
 
 ### `fn datepicker_start(a: *mut app.App, id: usize) -> i64`
 
@@ -1084,19 +1242,33 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn datepicker_month(a: *mut app.App, id: usize) -> i64`
 
+the month shown, as y*100 + m
+
 ### `fn datepicker_cursor(a: *mut app.App, id: usize) -> i64`
+
+the day with the keyboard cursor
 
 ### `fn datepicker_complete(a: *mut app.App, id: usize) -> bool`
 
+the last choice completed the day / range (false while a range waits for its end)
+
 ### `fn datepicker_set(a: *mut app.App, id: usize, start: i64, end: i64)`
+
+the program sets the day (single) or the whole range (end 0 = a single day); the month shown follows the start
 
 ### `fn datepicker_event(a: *mut app.App, id: usize) -> usize`
 
 ### `fn datepicker_day_rect(a: *mut app.App, id: usize, day: i64, out: *mut [f64; 4]) -> bool`
 
+the rectangle of a day (screen design pixels) of the month shown; false when not in the month
+
 ### `fn datepicker_arrow_rect(a: *mut app.App, id: usize, part: usize, out: *mut [f64; 4]) -> bool`
 
+the month arrows: ctl_calendar.CAL_PREV / CAL_NEXT
+
 ### `fn datepicker_limits(a: *mut app.App, id: usize, lo: i64, hi: i64) -> bool`
+
+The days that can be chosen: lo .. hi as y*10000 + m*100 + d (0 = open end). The cursor is pulled into the range.
 
 ### `fn navview(a: *mut app.App, name: str, hpt: usize, on_change: fn(*mut app.App, usize)) -> usize`
 
@@ -1104,23 +1276,35 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn navview_add_at(a: *mut app.App, id: usize, depth: usize, icon: i64, label: str, badge: usize) -> bool`
 
+A navigation item `depth` levels deep (0 = top level; at most one deeper than the item before; 3 levels).
+
 ### `fn navview_header(a: *mut app.App, id: usize, label: str) -> bool`
 
 ### `fn navview_selected(a: *mut app.App, id: usize) -> usize`
+
+the selected item (NONE = none)
 
 ### `fn navview_select(a: *mut app.App, id: usize, item: usize)`
 
 ### `fn navview_set_mode(a: *mut app.App, id: usize, mode: u32)`
 
+ctl_navview.NV_EXPANDED / NV_COMPACT / NV_MINIMAL (by the window size); the node gets the width of the pane
+
 ### `fn navview_follow(a: *mut app.App, id: usize)`
+
+the mode that fits the window (sizeclass.NAV_SIDEBAR -> expanded, NAV_RAIL -> compact, NAV_BOTTOM -> minimal)
 
 ### `fn navview_toggle(a: *mut app.App, id: usize)`
 
 ### `fn navview_open(a: *mut app.App, id: usize) -> bool`
 
+the full pane is shown
+
 ### `fn navview_mode(a: *mut app.App, id: usize) -> u32`
 
 ### `fn navview_event(a: *mut app.App, id: usize) -> usize`
+
+1 = an item was chosen, 2 = the hamburger / Esc changed the pane
 
 ### `fn navview_hamburger_rect(a: *mut app.App, id: usize, out: *mut [f64; 4]) -> bool`
 
@@ -1130,13 +1314,19 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn tree_add(a: *mut app.App, id: usize, depth: usize, label: str, open: bool) -> bool`
 
+items come in pre-order; a depth is at most one deeper than the item before; `open` for branches
+
 ### `fn tree_label(a: *mut app.App, id: usize, item: usize) -> str`
+
+the label of tree item `item` ("" when there is none)
 
 ### `fn tree_count(a: *mut app.App, id: usize) -> usize`
 
 ### `fn tree_visible(a: *mut app.App, id: usize) -> usize`
 
 ### `fn tree_selected(a: *mut app.App, id: usize) -> usize`
+
+the selected item (NONE = none)
 
 ### `fn tree_select(a: *mut app.App, id: usize, item: usize) -> bool`
 
@@ -1146,21 +1336,33 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn tree_event(a: *mut app.App, id: usize) -> usize`
 
+1 = the selection moved, 2 = a branch opened / closed, 3 = Enter on the selection
+
 ### `fn tree_item_rect(a: *mut app.App, id: usize, item: usize, out: *mut [f64; 4]) -> bool`
+
+the rectangle of a VISIBLE item (screen design pixels); false when hidden / scrolled out
 
 ### `fn flyout(a: *mut app.App, name: str, on_close: fn(*mut app.App, usize)) -> usize`
 
----- appctl_flyout: flyout and teaching tip
+A flyout (light dismiss). Returns the marker node (the id of all `flyout_*` calls), NONE when the controls are used up.
 
 ### `fn teaching_tip(a: *mut app.App, name: str, on_close: fn(*mut app.App, usize)) -> usize`
 
+A teaching tip (title, close button, the page stays live).
+
 ### `fn flyout_anchor(a: *mut app.App, id: usize, node: usize)`
+
+the element the panel points at (NONE = no anchor: the panel stands in the middle of the window)
 
 ### `fn flyout_text(a: *mut app.App, id: usize, title: str, text: str)`
 
 ### `fn flyout_action(a: *mut app.App, id: usize, label: str) -> bool`
 
+up to 3 buttons, the last one is the main one; returns false when full
+
 ### `fn flyout_side(a: *mut app.App, id: usize, side: u32)`
+
+the wanted side: ctl_flyout.FL_AUTO / FL_BOTTOM / FL_TOP / FL_START / FL_END (it flips when it does not fit)
 
 ### `fn flyout_light(a: *mut app.App, id: usize, on: bool)`
 
@@ -1168,25 +1370,45 @@ THE STANDARD CONTROLS IN THE TEN-LINE APP API.
 
 ### `fn flyout_close(a: *mut app.App, id: usize)`
 
+closing from the program does not call back
+
 ### `fn flyout_enter(a: *mut app.App, id: usize)`
+
+the keyboard goes into an open panel (a flyout has it from the start)
 
 ### `fn flyout_is_open(a: *mut app.App, id: usize) -> bool`
 
 ### `fn flyout_reason(a: *mut app.App, id: usize) -> u32`
 
+why it closed last: ctl_flyout.RS_*
+
 ### `fn flyout_picked(a: *mut app.App, id: usize) -> usize`
+
+the action that closed it last (0..2), NONE = none
 
 ### `fn flyout_dir(a: *mut app.App, id: usize) -> u32`
 
+where the panel stands from the anchor after the flip: ctl_flyout.D_*
+
 ### `fn flyout_rect(a: *mut app.App, id: usize, out: *mut [f64; 4]) -> bool`
+
+the panel rectangle in window pixels (false when closed)
 
 ### `fn flyout_part_rect(a: *mut app.App, id: usize, part: usize, out: *mut [f64; 4]) -> bool`
 
+a part: ctl_flyout.FL_BODY (the panel) / FL_CLOSE / FL_ACT0 + i
+
 ### `fn flyout_part_node(a: *mut app.App, id: usize, part: usize) -> usize`
+
+the button node for the screen reader: FL_CLOSE / FL_ACT0 + i (NONE when there is none)
 
 ### `fn flyout_focus(a: *mut app.App, id: usize) -> usize`
 
+the part with the keyboard ring: ctl_flyout.FL_NONE / FL_CLOSE / FL_ACT0 + i
+
 ### `fn flyout_event(a: *mut app.App, id: usize) -> usize`
+
+how often the user closed it
 
 ## fui.appicon
 

@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/app/app_ime.fi -- phone keyboard and input method: buffer, pre-edit, commit, caret spot
+// Part of the fui.app split; the public door is lib/fui/app.fi (see lib/fui/app/README.md).
+
+import fui.scene
+import fui.editor
+import plat.fuiwirt
+import fui.imesink
+import fui.app.app_fields
+import fui.app.app_state
+
+fn set_ime_sink(a: *mut app_state.App, ud: u64, active: fn(u64) -> bool, pre: fn(u64, u64, usize, usize) -> bool,
+    commit: fn(u64, u64, usize) -> bool, end: fn(u64), spot: fn(u64, *mut [f64; 3]) -> bool) {
+    unsafe {
+        imesink.imesink_set(&(*a).isink, ud, active, pre, commit, end, spot)
+    }
+}
+
+// The focused text field's buffer (a *mut textbuf.TextBuf as u64), 0 = no
+// text field has the focus: the phone's on-screen keyboard types into it
+// (lib/@linux/fui/apphost.fi, r114).
+fn app_entry_buf(ud: u64) -> u64 {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        if imesink.imesink_active(&(*a).isink) {
+            return imesink.imesink_id(&(*a).isink)
+        }
+        let k: usize = app_fields.focused_slot(a)
+        if k == app_state.NONE {
+            return 0
+        }
+        return editor.editor_buf(&(*a).ed[k]) as u64
+    }
+}
+
+// The phone's keyboard changed the focused field: its caret stands visible
+// again (a caret that is off at the moment somebody types looks like a field
+// that swallowed the key).
+fn app_entry_edited(ud: u64) {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        let k: usize = app_fields.focused_slot(a)
+        if k != app_state.NONE {
+            editor.editor_caret_wake(&(*a).ed[k])
+            app_fields.edit_done(a, k)
+        }
+    }
+}
+
+// The focused text field's rectangle in device pixels (for a phone's
+// keyboard); false = no text field has the focus.
+fn app_entry_box(ud: u64, out: *mut [f64; 4]) -> bool {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        let k: usize = app_fields.focused_slot(a)
+        if k == app_state.NONE {
+            return false
+        }
+        let i: usize = (*a).ed_node[k]
+        (*out)[0] = scene.node_x(&(*a).sc, i)
+        (*out)[1] = scene.node_y(&(*a).sc, i)
+        (*out)[2] = scene.node_w(&(*a).sc, i)
+        (*out)[3] = scene.node_h(&(*a).sc, i)
+        return true
+    }
+}
+
+// ---- r444b: the input method's sink (lib/plat/fuitext.fi) -- pre-edit text, commit, cancel, delete-surrounding of the FOCUSED field.
+// Each answers true when a field took it. A field that is a text area keeps its lines in step through edit_done.
+
+fn ime_field(a: *mut app_state.App) -> usize {
+    return app_fields.focused_slot(a)
+}
+
+fn ime_done(a: *mut app_state.App, k: usize, r: u32) -> bool {
+    unsafe {
+        if r == editor.RES_NONE {
+            return false
+        }
+        fuiwirt.host_touch(&(*a).w)
+        app_fields.edit_done(a, k)
+        return true
+    }
+}
+
+fn app_ime_pre(ud: u64, p: u64, n: usize, caret: usize) -> bool {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        if imesink.imesink_active(&(*a).isink) {
+            return imesink.imesink_pre(&(*a).isink, p, n, caret)
+        }
+        let k: usize = ime_field(a)
+        if k == app_state.NONE { return false }
+        return ime_done(a, k, editor.editor_ime_preedit(&(*a).ed[k], p, n, caret))
+    }
+}
+
+fn app_ime_commit(ud: u64, p: u64, n: usize) -> bool {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        if imesink.imesink_active(&(*a).isink) {
+            return imesink.imesink_commit(&(*a).isink, p, n)
+        }
+        let k: usize = ime_field(a)
+        if k == app_state.NONE { return false }
+        return ime_done(a, k, editor.editor_ime_commit(&(*a).ed[k], p, n))
+    }
+}
+
+fn app_ime_end(ud: u64) {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        if imesink.imesink_active(&(*a).isink) {
+            imesink.imesink_end(&(*a).isink)
+            return
+        }
+        let k: usize = ime_field(a)
+        if k == app_state.NONE { return }
+        let ok: bool = ime_done(a, k, editor.editor_ime_cancel(&(*a).ed[k]))
+    }
+}
+
+fn app_ime_del(ud: u64, before: usize, after: usize) -> bool {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        if imesink.imesink_active(&(*a).isink) {
+            return false
+        }
+        let k: usize = ime_field(a)
+        if k == app_state.NONE { return false }
+        return ime_done(a, k, editor.editor_delete_surrounding(&(*a).ed[k], before, after))
+    }
+}
+
+// A mouse click (or the focus moved to another field) while pre-edit text stands: the field takes the text as it is.
+fn app_ime_confirm(ud: u64) {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        if imesink.imesink_on(&(*a).isink) {
+            imesink.imesink_end(&(*a).isink)
+        }
+        let k: usize = ime_field(a)
+        if k == app_state.NONE { return }
+        editor.editor_ime_end(&(*a).ed[k])
+        fuiwirt.host_touch(&(*a).w)
+        app_fields.edit_done(a, k)
+    }
+}
+
+// The caret of the focused field; false = no field has the focus.
+fn app_ime_spot(ud: u64, out: *mut [f64; 3]) -> bool {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        if imesink.imesink_active(&(*a).isink) {
+            return imesink.imesink_spot(&(*a).isink, out)
+        }
+        if !(*a).spot_ok || ime_field(a) == app_state.NONE { return false }
+        (*out)[0] = (*a).spot[0]
+        (*out)[1] = (*a).spot[1]
+        (*out)[2] = (*a).spot[2]
+        return true
+    }
+}

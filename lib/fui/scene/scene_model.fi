@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/scene/scene_model.fi -- node kinds, fixed limits and the Node and Scene records
+// Part of fui.scene; callers outside this folder go through lib/fui/scene.fi (see lib/fui/scene/README.md).
+
+import fui.widget
+import fui.flex
+import fui.render
+import fui.sheet
+
+// ======================================================= THE KINDS
+//
+// A node is one of six things. It needs no more: a
+// button is an N_WIDGET with widget.KIND_BUTTON, a card an
+// N_WIDGET with widget.KIND_CARD -- the kinds of the widgets stand in
+// lib/fui/widget.fi and are not enumerated here a second time.
+const N_BOX: u32 = 1
+const N_TEXT: u32 = 2
+const N_IMAGE: u32 = 3
+const N_SVG: u32 = 4
+const N_WIDGET: u32 = 5
+const N_VIEWPORT: u32 = 6
+
+// HOW MANY NODES A TREE CARRIES, AND WHY IT IS 128.
+//
+// The question was whether 256 or 512 should stand here, so that
+// a list with two hundred rows fits in. The answer is no,
+// for two MEASURED reasons:
+//
+//   1. A BOX DISTRIBUTES AT MOST KIDS_MAX = 64 CHILDREN (that is
+//      flex.FLEX_MAX, see below). A list with two hundred rows
+//      as two hundred siblings does not exist in this tree at all
+//      -- it would already be cut off at the children limit,
+//      and raising SCENE_MAX would change nothing about that. A
+//      long list is built differently in fUi: the pane box paints
+//      the VISIBLE rows (viewport_visible says which those are),
+//      and at 44 points of row height on a 1080 screen those are
+//      at most twenty-five.
+//   2. A TREE ALREADY COSTS 95304 BYTES on the stack (measured
+//      on 22.09.2026, 744 bytes per node: a node carries a
+//      complete widget.Widget, a sheet.Decl and a
+//      flex.FlexBox). At 512 nodes that would be 380 KB for one
+//      window -- on a kernel stack that is no longer a number,
+//      but a crash.
+//
+// 128 nodes are a complete application surface: title, toolbar,
+// side bar, content area and a dialog together lie in
+// tools/fui/gallery9_main.fi at around seventy. Whoever needs more
+// builds two trees (one per window) -- and whoever hits the limit anyway
+// learns of it: `scene_add` returns SCENE_NONE,
+// `scene_node_overflow` counts, and `scene_overflow_reason`
+// names the reason in one number.
+const SCENE_MAX: usize = 4096
+// How many children ONE box distributes. It is exactly flex.FLEX_MAX --
+// `flex_layout` accepts no more in one call, and less would be
+// a second, quieter limit. A list with forty rows in
+// a pane box is the normal case, not the exception.
+const KIDS_MAX: usize = 64
+const SCENE_NONE: usize = 4294967295
+const HID_INVISIBLE: u32 = 1 // node_set_hidden: CSS visibility:hidden
+const HID_GONE: u32 = 2 // node_set_gone: CSS display:none
+// node_set_scroll_fit: which way a scroll area follows its content's size
+const SCROLL_FIT_Y: u32 = 1
+const SCROLL_FIT_X: u32 = 2
+
+// THE LENGTH OF THE WORK ARRAYS IN `measure_node` AND `layout_node`.
+//
+// There stand four arrays -- the FlexItems, the rectangles and the
+// two work arrays of `flex_layout` --, and their length stands there
+// as a DIGIT. That is no negligence, but the language:
+// Firn accepts no name for an array length, a
+// `[flex.FlexItem; KIDS_MAX]` is rejected with "expected an integer array
+// length, found 'KIDS_MAX'". So the digit is named here
+// ONCE, and the check `scene_limits_ok` holds against each other the three
+// numbers that must fit together:
+//
+//     KIDS_MAX <= WORK_MAX        otherwise `fill_items` would write behind
+//                                 the last array element,
+//     KIDS_MAX <= flex.FLEX_MAX   otherwise `flex_layout` does not accept the
+//                                 children at all.
+//
+// `scene_measure` and `scene_layout` ask them BEFORE the first write
+// and REPORT instead of writing (`scene_limit_break`). Whoever changes one of the
+// three numbers and forgets the others therefore gets a
+// number and no overwritten stack -- tools/fui/scene_main.fi
+// re-calculates them.
+const WORK_MAX: usize = 64
+
+// WHY A TREE IS NOT COMPLETE, as numbers. See
+// `scene_overflow_reason`.
+const OF_NONE: u32 = 0
+const OF_NODES: u32 = 1
+const OF_KIDS: u32 = 2
+const OF_DEPTH: u32 = 3
+const OF_LIMITS: u32 = 4
+
+// The passes, as numbers, so that a check can name them.
+const PHASE_BUILD: u32 = 0
+const PHASE_STYLE: u32 = 1
+const PHASE_MEASURE: u32 = 2
+const PHASE_LAYOUT: u32 = 3
+const PHASE_DRAW: u32 = 4
+
+struct Node {
+    kind: u32,
+    id: u32,
+    cls: [u32; 8],
+    ncls: usize,
+    // The tree. Children hang in a singly linked list, and
+    // `last` keeps appending at O(1) -- the order of the children
+    // is the order in which they were created, as on the web.
+    parent: usize,
+    first: usize,
+    last: usize,
+    next: usize,
+    nkids: usize,
+    // THE CARRIER. Text, image, state, value and style of a node are
+    // exactly what a widget.Widget already holds -- and render.pref_of
+    // and ctl_anydraw.draw_any accept exactly that. A node style of its own
+    // would be the second place for the style.
+    e: widget.Widget,
+    d: sheet.Decl,
+    // The box, if this node distributes children.
+    fb: flex.FlexBox,
+    // 1 = this box is a GRID (node_set_grid): its spec lives in the scene's
+    // grid pool at the node's own slot, and its children sit in cells.
+    grid: u32,
+    // The cell of THIS node in its parent grid, packed (node_set_cell):
+    // bits 0-15 column + 1 (0 = automatic), 16-31 row + 1, 32-39 column
+    // span, 40-47 row span (0 = 1), 48-55 justify-self, 56-63 align-self
+    // (flex.AL_*, 0 = what the grid says). All zero = the default cell.
+    cell: u64,
+    // What this node says about itself to its parent.
+    grow: i64,
+    shrink: i64,
+    basis: i64, // < 0 = auto (the measured size)
+    // THE LIMITS ON THE MAIN AXIS, in design points. 0 means
+    // "none" -- exactly as with flex.item_set_bounds, to which they go on
+    // unchanged. Calculation with them happens there and only
+    // there; this module clamps nothing itself.
+    min_main: i64,
+    max_main: i64,
+    align_self: u32,
+    fix_w: f64, // <= 0 = automatic
+    fix_h: f64,
+    // The result of the passes.
+    pw: f64,
+    ph: f64,
+    // WHAT CAME OUT WHEN MEASURING, recorded. `mw`/`mh` are the
+    // sizes with which pass 2 finished; `scene_draw`
+    // compares them afterwards against what stands there when painting. Without
+    // this deduction the drift guard would be a claim: it can only
+    // report what it noted beforehand.
+    mw: f64,
+    mh: f64,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    // The viewport, if kind == N_VIEWPORT. It belongs to the
+    // CALLER -- like an image at the widget, and for the same reason: it
+    // outlives the tree, because the scroll position must not
+    // be forgotten by a rebuild.
+    vp: u64,
+    scroll_fit: u32, // SCROLL_FIT_*, 0 = the program sets the content size
+    // THE PAINTER OF ITS OWN. A node may, in addition to its kind, paint something
+    // that this library does not know -- a diagram, a
+    // map, a measurement curve. It gets the drawing context and ITS
+    // widget (so its already arranged surface) and paints into it.
+    // What it must NOT do is change its size; exactly that is caught by
+    // the guard in `scene_draw`, and tools/fui/scene_main.fi proves it
+    // with a deliberately wrong painter.
+    dr: fn(u64, *mut render.Ctx, *mut widget.Widget),
+    du: u64,
+    has_dr: u32,
+    // HID_* bits: not painted, not hit, not focusable, not in the a11y
+    // tree. HID_GONE also takes the node out of the layout.
+    hidden: u32,
+    // MERGE GROUP (node_set_merge): the melt distance in design points of the
+    // group this node's children form (0 = none), and whether THIS node's
+    // surface is painted by its parent's group (set each frame by the parent)
+    merge_k: usize,
+    no_fill: u32,
+    // ---- 30.09.2026: the page look
+    // OPACITY OF THE WHOLE SUBTREE (0..255, node_set_opacity) and its
+    // OFFSET in design points (node_set_offset) -- CSS `opacity` and
+    // `transform: translate`, the two halves of every fade-in.
+    alpha: u32,
+    off_x: f64,
+    off_y: f64,
+    // LIVE (node_set_live): changes every frame; scene_draw_still leaves it
+    // out, scene_draw_live paints only it.
+    live: u32,
+    // A PARAGRAPH (node_set_text_wrap): the text breaks into lines at the
+    // width the layout gives it, at most `wrap` lines; its height follows.
+    // `avail` is that width (pixels) from the last layout, < 0 = unknown;
+    // it only answers the content whose natural width was `avail_for`.
+    wrap: usize,
+    avail: f64,
+    avail_for: f64,
+    lines: usize,
+    // ROOM FOR A TEXT NOT SHOWN YET (node_set_text_reserve): measured as
+    // if it showed `res_p`/`res_n`, painted with its own text
+    res_p: u64,
+    res_n: usize,
+    // ---- CULLING (docs/APP-TREE.md T10, 4.4)
+    // `ink`: how far a custom painter (node_set_draw) paints past the
+    // node's rectangle, design points; < 0 = it did not say, and such a
+    // node is never skipped. bx0..by1: the ink bounds of the whole
+    // subtree in pixels (cull_bounds), bxf = 1: somewhere in the subtree
+    // is a node whose ink cannot be bounded (a transform, an offset, an
+    // unannounced painter) -- then this node is always painted.
+    ink: f64,
+    bx0: f64,
+    by0: f64,
+    bx1: f64,
+    by1: f64,
+    bxf: u32,
+    // OVERFLOW HIDDEN (node_set_clip): children are painted and hit only
+    // inside this box; clip_r is its corner radius in pixels (from layout).
+    clip: u32,
+    clip_r: f64,
+    // ---- 18.10.2026: CSS-style layout extras (lib/fui/lay.fi). All zero = off,
+    // and a tree that never sets them lays out exactly as before.
+    // strict: this BOX lays its children out the CSS way (a child with an
+    // explicit cross size is not stretched; the automatic minimum of a fixed
+    // child is min(content, fixed)).
+    strict: u32,
+    fill: u32, // bit 0 = fill_w (explicit width ignored on stretch), bit 1 = fill_h
+    mg_l: i64, // margin, design points
+    mg_t: i64,
+    mg_r: i64,
+    mg_b: i64,
+    mn_w: i64, // min/max width/height, design points, 0 = none
+    mx_w: i64,
+    mx_wp: i64, // max-width in percent of the container's inner width, 0 = none
+    mn_h: i64,
+    mx_h: i64,
+    asp_w: i64, // aspect ratio (height = width * asp_h / asp_w), 0 = none
+    asp_h: i64,
+    nat_w: f64, // the measured size BEFORE any fixed size
+    nat_h: f64,
+    // MIN-CONTENT WIDTH in pixels of a box with a wrapping row in it, else
+    // -1: such a box may shrink below its preferred (one line) width.
+    minc: f64,
+}
+
+// The painter that a node has as long as nobody gives it one. It
+// paints nothing -- a field of type `fn` needs a value, and a
+// null pointer would be one that you would have to check before every call.
+fn draw_none(ud: u64, c: *mut render.Ctx, e: *mut widget.Widget) {
+}
+
+struct Scene {
+    nodes: u64,
+    // byte size of one Node (measured at the first allocation), the
+    // number of slots that were blanked so far, and the slot limit
+    nsz: u64,
+    hi: usize,
+    n: usize,
+    root: usize,
+    phase: u32,
+    drift: usize,
+    // THE TWO LIMITS THAT WOULD OTHERWISE BE SILENT. A box
+    // distributes at most KIDS_MAX children, and a chain is
+    // at most sheet.CHAIN_MAX levels deep. Both are fixed arrays
+    // and no opinion -- but a tree that silently swallows the 65th child
+    // or paints the node of the 17th level unstyled is
+    // exactly the kind of error that you see only in the picture and then
+    // have to search for. So it is COUNTED, like `drift`, and
+    // tools/fui/scene_main.fi re-calculates the number.
+    kidof: usize,
+    depthof: usize,
+    // AND THE THIRD: the tree itself is full. `scene_add` then honestly
+    // returns SCENE_NONE -- but whoever creates two hundred rows in a loop
+    // does not look at the return value.
+    // This number says afterwards HOW MANY nodes were missing, and a
+    // caller can then report, instead of showing half a picture.
+    nodeof: usize,
+    // HOW OFTEN A TRANSFORMATION WAS SKIPPED. Not every kind can
+    // be painted under a matrix (the reason stands at `draw_self`).
+    // Such a node is painted STRAIGHT instead of not at all -- and the
+    // number stands here, so that "my picture does not rotate" has an
+    // answer that you can read off.
+    xfof: usize,
+    // AND THE LAST, WHICH MUST NOT OCCUR AT ALL: the three
+    // limits from the head of this file (KIDS_MAX, WORK_MAX,
+    // flex.FLEX_MAX) no longer fit together. Then NOTHING is
+    // arranged and nothing measured, because the first write access
+    // would lie behind the array -- it is counted instead.
+    limof: usize,
+    // the view's width in design points, for fluid font sizes
+    // (style.SF_FLUID); 0 = unknown
+    view_w: usize,
+    // what scene_draw paints: 0 everything, 1 all but the live nodes
+    dmode: u32,
+    // how many extra measure + layout rounds the paragraphs cost
+    reflows: usize,
+    // culling: 1 = skip subtrees whose ink misses the clip (default);
+    // `culled` counts the skipped subtrees of the last paint
+    cull: u32,
+    culled: usize,
+    // the measure memo (scene_attach_memo), *mut Memo; 0 = none
+    memo: u64,
+    // THE GRID POOL: one GridSpec per node slot, mapped on the first
+    // node_set_grid (zero pages, so only grid nodes cost memory). `gsz` is
+    // the byte size of one spec (measured). scene_free gives it back.
+    gpool: u64,
+    gsz: u64,
+}
+
+fn node_blank() -> Node {
+    return Node {
+        kind: N_BOX, id: 0 as u32, cls: [0 as u32; 8], ncls: 0,
+        parent: SCENE_NONE, first: SCENE_NONE, last: SCENE_NONE,
+        next: SCENE_NONE, nkids: 0,
+        e: widget.widget_new(widget.KIND_NONE), d: sheet.decl_new(),
+        fb: flex.flexbox_new(flex.FLEX_COLUMN), grid: 0 as u32, cell: 0,
+        grow: 0, shrink: 1000, basis: 0 - 1,
+        min_main: 0, max_main: 0, align_self: flex.AL_AUTO,
+        fix_w: 0.0, fix_h: 0.0,
+        pw: 0.0, ph: 0.0, mw: 0.0, mh: 0.0,
+        x: 0.0, y: 0.0, w: 0.0, h: 0.0, vp: 0,
+        dr: draw_none, du: 0, has_dr: 0 as u32, hidden: 0 as u32, scroll_fit: 0 as u32, clip: 0 as u32, clip_r: 0.0, merge_k: 0, no_fill: 0 as u32,
+        alpha: 255 as u32, off_x: 0.0, off_y: 0.0, live: 0 as u32,
+        wrap: 0, avail: 0.0 - 1.0, avail_for: 0.0, lines: 1, res_p: 0, res_n: 0,
+        ink: 0.0 - 1.0, bx0: 0.0, by0: 0.0, bx1: 0.0, by1: 0.0,
+        bxf: 0 as u32,
+        strict: 0 as u32, fill: 0 as u32, mg_l: 0, mg_t: 0, mg_r: 0, mg_b: 0,
+        mn_w: 0, mx_w: 0, mx_wp: 0, mn_h: 0, mx_h: 0, asp_w: 0, asp_h: 0,
+        nat_w: 0.0, nat_h: 0.0, minc: 0.0 - 1.0,
+    }
+}

@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/app/app_menu.fi -- actions and context menus of the window
+// Part of the fui.app split; the public door is lib/fui/app.fi (see lib/fui/app/README.md).
+
+import std.rt
+import fui.scene
+import plat.fuiwirt
+import fui.event
+import fui.action
+import fui.ctxmenu
+import fui.ctxstd
+import fui.menuview
+import fui.app.app_events
+import fui.app.app_menu_select
+import fui.app.app_state
+
+// ============================================================ ACTIONS AND CONTEXT MENUS (r161)
+//
+// ONE registry of actions (lib/fui/action.fi), ONE manager (lib/fui/ctxmenu.fi)
+// and ONE popup widget (lib/fui/menuview.fi) per window, made on the first
+// use -- a program that never asks for a menu pays nothing but the pointer.
+//
+//     fn copy(ud: u64, cx: *mut action.ActCtx) {
+//         let a: *mut app.App = ud as *mut app.App
+//         ...
+//     }
+//     fn rows_menu(ud: u64, pc: *mut ctxmenu.ProviderCtx) {
+//         let e: usize = ctxmenu.pc_add(pc, action.act_find(app.actions(a), "copy"))
+//     }
+//     let c: usize = app.action(a, "copy", "&Copy", copy)
+//     action.act_set_shortcut(app.actions(a), c, 67 as u32, action.MOD_CTRL)
+//     app.on_context(a, list, rows_menu)         // right click, long press,
+//                                                // menu key, Shift+F10: one menu
+//     app.std_edit(a)                            // text fields: Cut Copy Paste ...
+//
+// The handler's `ud` is the App. The same action serves the menu, its
+// shortcut, the screen reader's default action and the action bus
+// (`action.act_manifest`, `action.act_run_bus`).
+
+// The state, made on first use. 0 when there is no memory.
+fn ctx_state(a: *mut app_state.App) -> *mut app_state.CtxApp {
+    unsafe {
+        if (*a).cs != 0 {
+            return (*a).cs as *mut app_state.CtxApp
+        }
+        var probe: [app_state.CtxApp; 2] = [ctxapp_blank(); 2]
+        let n: usize = ((&probe[1]) as usize) - ((&probe[0]) as usize)
+        let p: u64 = rt.heap_alloc(n)
+        if p == 0 {
+            return 0 as u64 as *mut app_state.CtxApp
+        }
+        let cs: *mut app_state.CtxApp = p as *mut app_state.CtxApp
+        *cs = ctxapp_blank()
+        (*a).cs = p
+        ctxmenu.ctxm_set_actions(&(*cs).cm, &(*cs).acts)
+        ctxmenu.ctxm_set_ud(&(*cs).cm, a as u64)
+        ctxstd.std_catalog_en(&(*cs).cat_en)
+        ctxstd.std_catalog_de(&(*cs).cat_de)
+        action.act_set_catalog(&(*cs).acts, &(*cs).cat_en)
+        (*cs).mv = menuview.mv_new(&(*cs).cm)
+        menuview.mv_attach((*cs).mv, &(*a).sc)
+        ctxmenu.ctx_set_sel_hooks(&(*cs).cm, ctxmenu.SelHooks { ud: a as u64,
+                item_of: app_menu_select.app_sel_item, is_selected: app_menu_select.app_sel_is, select_only: app_menu_select.app_sel_only,
+                clear: app_menu_select.app_sel_clear, count: app_menu_select.app_sel_count, on: true })
+        ctxmenu.ctx_set_on_close(&(*cs).cm, a as u64, app_menu_select.app_ctx_closed)
+        fuiwirt.host_set_context(&(*a).w, (*cs).mv as u64, menuview.mv_request)
+        fuiwirt.host_set_popup(&(*a).w, (*cs).mv as u64, menuview.mv_is_open,
+            menuview.mv_pointer, menuview.mv_key, menuview.mv_char, menuview.mv_tick,
+            menuview.mv_wait)
+        fuiwirt.host_set_popup_note(&(*a).w, menuview.mv_note)
+        // a long press on a finger or pen: the router has to be listening
+        let lp: bool = app_events.on(a, app_events.root(a), event.ev_bit(event.EV_LONG_PRESS), app_menu_select.app_long_press)
+        return cs
+    }
+}
+
+fn ctxapp_blank() -> app_state.CtxApp {
+    unsafe {
+        return app_state.CtxApp { acts: action.actions_new(), cm: ctxmenu.ctxm_new(),
+            set: ctxstd.std_set_new(), cat_en: action.catalog_new(),
+            cat_de: action.catalog_new(), mv: 0 as u64 as *mut menuview.MenuView,
+            edit_on: false }
+    }
+}
+
+// The window's action registry (made on first use); null without memory.
+fn actions(a: *mut app_state.App) -> *mut action.Actions {
+    unsafe {
+        let cs: *mut app_state.CtxApp = ctx_state(a)
+        if cs as u64 == 0 { return 0 as u64 as *mut action.Actions }
+        return &(*cs).acts
+    }
+}
+
+// The window's context-menu manager (providers, plugin entries, state).
+fn context(a: *mut app_state.App) -> *mut ctxmenu.Ctxm {
+    unsafe {
+        let cs: *mut app_state.CtxApp = ctx_state(a)
+        if cs as u64 == 0 { return 0 as u64 as *mut ctxmenu.Ctxm }
+        return &(*cs).cm
+    }
+}
+
+// The popup widget (menuview.fi), for a test or a program that sets bounds.
+fn ctx_view(a: *mut app_state.App) -> *mut menuview.MenuView {
+    unsafe {
+        let cs: *mut app_state.CtxApp = ctx_state(a)
+        if cs as u64 == 0 { return 0 as u64 as *mut menuview.MenuView }
+        return (*cs).mv
+    }
+}
+
+// DECLARE an action: id (a verb), label (catalog key or text, "&Copy" marks
+// the mnemonic), handler `f(ud, cx)` where `ud` is the App. Returns its index
+// in the registry (action.ACT_NONE when full).
+fn action_add(a: *mut app_state.App, id: str, label: str, f: fn(u64, *mut action.ActCtx)) -> usize {
+    unsafe {
+        let r: *mut action.Actions = actions(a)
+        if r as u64 == 0 { return action.ACT_NONE }
+        return action.act_add(r, id, label, f, a as u64)
+    }
+}
+
+// A PROVIDER for the node `node` and everything under it: it adds entries
+// (ctxmenu.pc_add ...) when a menu is requested there. false when the node is
+// bad or the table is full.
+fn on_context(a: *mut app_state.App, node: usize, f: fn(u64, *mut ctxmenu.ProviderCtx)) -> bool {
+    unsafe {
+        if node >= scene.scene_count(&(*a).sc) { return false }
+        let cm: *mut ctxmenu.Ctxm = context(a)
+        if cm as u64 == 0 { return false }
+        var key: u32 = scene.node_id(&(*a).sc, node)
+        if key == 0 as u32 {
+            key = (*a).next_key
+            (*a).next_key = (*a).next_key + 1 as u32
+            scene.node_set_id(&(*a).sc, node, key)
+        }
+        return ctxmenu.ctx_provider_key(cm, key, f, a as u64)
+    }
+}
+
+// A PROVIDER for every request in the window.
+fn on_context_global(a: *mut app_state.App, f: fn(u64, *mut ctxmenu.ProviderCtx)) -> bool {
+    unsafe {
+        let cm: *mut ctxmenu.Ctxm = context(a)
+        if cm as u64 == 0 { return false }
+        return ctxmenu.ctx_provider_global(cm, f, a as u64)
+    }
+}
+
+// OPEN THE MENU OF `node` from the program (source API): at the node's lower
+// left corner. true = a menu is open.
+fn open_context(a: *mut app_state.App, node: usize) -> bool {
+    unsafe {
+        if node >= scene.scene_count(&(*a).sc) { return false }
+        let y0: f64 = scene.node_y(&(*a).sc, node)
+        let ch: u32 = fuiwirt.host_context(&(*a).w, action.SRC_API, node,
+            scene.node_x(&(*a).sc, node), y0 + scene.node_h(&(*a).sc, node), y0)
+        return ctxmenu.ctx_is_open(context(a))
+    }
+}
+
+// BIND an element to an action (the element's DEFAULT ACTION): a click or
+// Enter on it runs the action, and so does the screen reader's "activate" and
+// the bus's "press this" (action.act_run_node). The element is a node
+// (a button, a list row ...).
+fn bind_action(a: *mut app_state.App, node: usize, act: usize) -> bool {
+    unsafe {
+        if node >= scene.scene_count(&(*a).sc) { return false }
+        let r: *mut action.Actions = actions(a)
+        if r as u64 == 0 { return false }
+        var key: u32 = scene.node_id(&(*a).sc, node)
+        if key == 0 as u32 {
+            key = (*a).next_key
+            (*a).next_key = (*a).next_key + 1 as u32
+            scene.node_set_id(&(*a).sc, node, key)
+        }
+        return action.act_bind_node(r, key, act)
+    }
+}
+
+// THE SCREEN LOCK (OrientOS lockseal): while locked no menu opens and an open
+// one closes -- nothing may stand above the lock.
+fn set_locked(a: *mut app_state.App, on: bool) {
+    unsafe {
+        let cm: *mut ctxmenu.Ctxm = context(a)
+        if cm as u64 == 0 { return }
+        let r: u32 = ctxmenu.ctx_set_locked(cm, on)
+        fuiwirt.host_touch(&(*a).w)
+    }
+}
+
+// ENTRIES OTHER PROGRAMS OR PLUGINS ADD (ctxmenu.ctx_manifest_load): one
+// `menu <verb> on <tag> [prio N] [level L] "<label>"` per line; `text` must
+// outlive the window. Returns how many entries were taken in.
+fn menu_manifest(a: *mut app_state.App, owner: str, text: str) -> usize {
+    unsafe {
+        let cm: *mut ctxmenu.Ctxm = context(a)
+        if cm as u64 == 0 { return 0 }
+        return ctxmenu.ctx_manifest_load(cm, owner, text)
+    }
+}
+
+// What running such an entry does: `f(ud, owner, verb, cx)`, `ud` the App's
+// pointer (on OrientOS: a call on the action bus).
+fn set_proxy_call(a: *mut app_state.App, f: fn(u64, str, str, *mut action.ActCtx)) {
+    unsafe {
+        let cm: *mut ctxmenu.Ctxm = context(a)
+        if cm as u64 == 0 { return }
+        ctxmenu.ctx_set_proxy_call(cm, a as u64, f)
+    }
+}
+
+// "en" or "de": the language of the standard entries (the built-in catalogs).
+fn set_language(a: *mut app_state.App, lang: str) {
+    unsafe {
+        let cs: *mut app_state.CtxApp = ctx_state(a)
+        if cs as u64 == 0 { return }
+        if lang.n >= 2 && *((lang.p as u64) as *mut u8) == (100 as u8)
+        && *((lang.p as u64 + 1) as *mut u8) == (101 as u8) {
+            action.act_set_catalog(&(*cs).acts, &(*cs).cat_de)
+        } else {
+            action.act_set_catalog(&(*cs).acts, &(*cs).cat_en)
+        }
+    }
+}
+
+// The menu view of this window for the platform host (0 = no menu feature used
+// yet): a desktop host gives its menus windows of their own.
+fn app_popups(ud: u64) -> u64 {
+    unsafe {
+        let a: *mut app_state.App = ud as *mut app_state.App
+        if (*a).cs == 0 { return 0 }
+        return (*((*a).cs as *mut app_state.CtxApp)).mv as u64
+    }
+}

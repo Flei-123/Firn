@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/scene/scene_cascade.fi -- the style pass: descriptors, inheritance and its memo keys
+// Part of fui.scene; callers outside this folder go through lib/fui/scene.fi (see lib/fui/scene/README.md).
+
+import fui.style
+import fui.widget
+import fui.sheet
+import fui.scene.scene_memocache
+import fui.scene.scene_model
+import fui.scene.scene_tree
+
+// ======================================================================
+// PASS 1: THE STYLE
+// ======================================================================
+//
+// For every node the CHAIN of its ancestors is built as
+// sheet.NodeDesc (root first) and sheet.sheet_resolve
+// is asked. Afterwards the node inherits from its parent what is inheritable
+// -- and ONLY that; the limit is drawn by sheet.decl_inherit.
+//
+// The result lands as style.Style on the widget of the node. From here
+// on the style of a node is nothing special any more: render.draw_base
+// reads it as with every other widget of this library.
+fn scene_desc(sc: *mut scene_model.Scene, i: usize) -> sheet.NodeDesc {
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    var d: sheet.NodeDesc = sheet.desc_new(desc_kind_of(sc, i), (*nd).id)
+    var k: usize = 0
+    while k < (*nd).ncls {
+        sheet.desc_add_class(&d, (*nd).cls[k])
+        k = k + 1
+    }
+    sheet.desc_set_state(&d, widget.w_state(&(*nd).e))
+    return d
+}
+
+// THE KIND BY WHICH A RULE SELECTS. For a widget node that
+// is the kind of the widget (button, card, tab) -- by that a style sheet wants
+// to select. For all others the kind of the node, shifted by
+// 1000, so that the two number spaces do not
+// overlap.
+fn desc_kind_of(sc: *mut scene_model.Scene, i: usize) -> u32 {
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    if (*nd).kind == scene_model.N_WIDGET {
+        return widget.w_kind(&(*nd).e)
+    }
+    return 1000 as u32 + (*nd).kind
+}
+
+fn style_walk(sc: *mut scene_model.Scene, sh: *mut sheet.Sheet, i: usize,
+    chain: *mut sheet.NodeDesc, depth: usize, pk: u64) {
+    if i == scene_model.SCENE_NONE || i >= (*sc).n {
+        return
+    }
+    // THE BREAK-OFF IS COUNTED. A chain cannot be built deeper than
+    // sheet.CHAIN_MAX, so this node together with its subtree
+    // gets no style. That may occur -- it must not occur silently:
+    // otherwise an unstyled, invisible box stands in the picture and
+    // nobody knows why.
+    if depth >= sheet.CHAIN_MAX {
+        (*sc).depthof = (*sc).depthof + 1
+        return
+    }
+    // The stride comes from sheet.fi -- there the type lies, there
+    // it is measured. A 56 at this place would be a second place
+    // for the same thing and wrong at the next field in `NodeDesc`.
+    let dp: *mut sheet.NodeDesc = (chain as u64
+        +(depth * sheet.sheet_desc_stride()) as u64) as *mut sheet.NodeDesc
+    *dp = scene_desc(sc, i)
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    // THE STYLE MEMO: a node's resolved style depends on its chain (its own
+    // description and its ancestors') and on the sheet -- nothing else. The
+    // key folds the parent's key with this node's description, so an equal
+    // key means an equal chain under an equal sheet (scene_style seeds the
+    // root with the sheet's fingerprint).
+    var sk: u64 = 0
+    var hit: bool = false
+    if pk != 0 && i < scene_model.SCENE_MAX {
+        let m: *mut scene_memocache.Memo = (*sc).memo as *mut scene_memocache.Memo
+        sk = mix_desc(pk, dp)
+        let slot: *mut scene_memocache.MemoSlot = &(*scene_memocache.ms(m, i))
+        if (*slot).skey == sk {
+            (*nd).d = (*slot).sd
+            (*m).shits = (*m).shits + 1
+            hit = true
+        }
+    }
+    if !hit {
+        var d: sheet.Decl = sheet.decl_new()
+        sheet.sheet_resolve(sh, chain, depth + 1, &d)
+        if (*nd).parent != scene_model.SCENE_NONE {
+            sheet.decl_inherit(&d, &(*scene_tree.nd(sc, (*nd).parent)).d)
+        }
+        // A FLUID FONT SIZE becomes a plain one here, against the view's
+        // width -- before the children inherit it.
+        let ds: *mut style.Style = sheet.decl_style(&d)
+        if ((*ds).set_mask & style.SF_FLUID) != 0 as u32 {
+            (*ds).font_px = style.style_fluid_px(ds, (*sc).view_w) as u16
+        }
+        (*nd).d = d
+        if sk != 0 {
+            let m2: *mut scene_memocache.Memo = (*sc).memo as *mut scene_memocache.Memo
+            (*scene_memocache.ms(m2, i)).skey = sk
+            (*scene_memocache.ms(m2, i)).sd = d
+            (*m2).smisses = (*m2).smisses + 1
+        }
+    }
+    *widget.w_style(&(*nd).e) = *sheet.decl_style(&(*nd).d)
+    var c: usize = (*nd).first
+    while c != scene_model.SCENE_NONE {
+        style_walk(sc, sh, c, chain, depth + 1, sk)
+        c = (*scene_tree.nd(sc, c)).next
+    }
+}
+
+// A description folded into a style key, field by field (the padding
+// of a NodeDesc is not part of it).
+fn mix_desc(pk: u64, d: *mut sheet.NodeDesc) -> u64 {
+    var h: u64 = scene_memocache.mix(pk, (*d).kind as u64)
+    h = scene_memocache.mix(h, (*d).id as u64)
+    h = scene_memocache.mix(h, (*d).state as u64)
+    h = scene_memocache.mix(h, (*d).ncls as u64)
+    var k: usize = 0
+    while k < (*d).ncls && k < sheet.DESC_CLASS_MAX {
+        h = scene_memocache.mix(h, (*d).cls[k] as u64)
+        k = k + 1
+    }
+    if h == 0 {
+        h = 1
+    }
+    return h
+}
+
+// The root's style key: the sheet's rules as bytes, their number, and the
+// view's width (fluid font sizes). Any edit of the sheet -- a new rule, a
+// value changed by the inspector -- changes it, and every node misses.
+fn style_root_key(sc: *mut scene_model.Scene, sh: *mut sheet.Sheet) -> u64 {
+    let n: usize = sheet.sheet_count(sh)
+    var h: u64 = scene_memocache.mix(0x5157, n as u64)
+    h = scene_memocache.mix(h, (*sc).view_w as u64)
+    if n > 0 {
+        let a: u64 = sheet.sheet_sel(sh, 0) as u64
+        var stride: usize = 0
+        if n > 1 {
+            stride = (sheet.sheet_sel(sh, 1) as u64 - a) as usize
+            h = scene_memocache.mix_bytes(h, a, n * stride)
+        } else {
+            // one rule: its selector up to the declaration, then the
+            // declaration itself
+            let m: *mut scene_memocache.Memo = (*sc).memo as *mut scene_memocache.Memo
+            let dd: u64 = sheet.sheet_decl(sh, 0) as u64
+            h = scene_memocache.mix_bytes(h, a, (dd - a) as usize)
+            h = scene_memocache.mix_bytes(h, dd, (*m).dsz)
+        }
+    }
+    if h == 0 {
+        h = 1
+    }
+    return h
+}
+
+fn scene_style(sc: *mut scene_model.Scene, sh: *mut sheet.Sheet) {
+    if (*sc).root == scene_model.SCENE_NONE {
+        return
+    }
+    var chain: [sheet.NodeDesc; 16] =
+    [sheet.desc_new(0 as u32, 0 as u32); 16]
+    (*sc).depthof = 0
+    var rk: u64 = 0
+    if (*sc).memo != 0 {
+        rk = style_root_key(sc, sh)
+    }
+    style_walk(sc, sh, (*sc).root, &chain[0], 0, rk)
+    (*sc).phase = scene_model.PHASE_STYLE
+}
