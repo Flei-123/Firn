@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/paint/canvas/cnv_raster.fi -- write-back of a finished raster. Callers go through paint.canvas.
+import font.raster
+import paint.canvas.cnv_core
+import paint.canvas.cnv_blend
+import paint.canvas.cnv_runs
+
+export {
+    canvas_fill_raster, canvas_fill_raster_row,
+}
+
+// Everything that is not a rectangle: the rasteriser has been filled and
+// finished, its window sits at (ox, oy) on the canvas.
+#[no_gc]
+fn canvas_fill_raster(c: *mut cnv_core.Canvas, r: *mut raster.Raster,
+    ox: usize, oy: usize, col: u32) {
+    fill_raster_rows(c, r, ox, oy, col, raster.raster_used_y0(r), raster.raster_used_y1(r), 0.0, true)
+}
+
+#[no_gc]
+fn canvas_fill_raster_row(c: *mut cnv_core.Canvas, r: *mut raster.Raster,
+    ox: usize, oy: usize, y: usize, col: u32, lo: f64) {
+    fill_raster_rows(c, r, ox, oy, col, y, y + 1, lo, false)
+}
+
+#[no_gc]
+fn fill_raster_rows(c: *mut cnv_core.Canvas, r: *mut raster.Raster,
+    ox: usize, oy: usize, col: u32, ya: usize, yb: usize, lo: f64, lists: bool) {
+    unsafe {
+        if !cnv_runs.canvas_cpu_ok(c) {
+            return
+        }
+        // ROUND FIRN-LUECKEN: the rasteriser knows which cells it wrote, so
+        // this walk is over the path and no longer over the window. With a
+        // window as big as the whole picture the difference is the whole
+        // difference: 2.5 million cells per ring, or the few thousand the ring
+        // really touches.
+        let rh: usize = yb
+        let rw: usize = raster.raster_used_x1(r)
+        let rx0: usize = raster.raster_used_x0(r)
+        let wc: cnv_runs.PixelRect = cnv_runs.whole_clip(c)
+        let ix0: usize = wc.x0
+        let ix1: usize = wc.x1
+        let iy0: usize = wc.y0
+        let iy1: usize = wc.y1
+        let solid: bool = (col >> 24) == 255 as u32 && (*c).mode == cnv_core.BLEND_NORMAL
+        let word: u32 = ((col >> 16) & 255 as u32) | (((col >> 8) & 255 as u32) << 8) |
+        ((col & 255 as u32) << 16) | 4278190080 as u32
+        // THE RUNS OF A REPEATED ROW (fUi tempo r23). Between the corners of
+        // a round rectangle the rasteriser hands out one row of coverage for
+        // many (`raster_finish_band`): the runs of equal coverage in it are
+        // found once, and every further row of the band is written from them
+        // -- no zero cell of a ring's hollow middle is looked at again.
+        var sl: cnv_runs.SpanList = cnv_runs.SpanList { n: cnv_runs.LIST_NONE, x0: [0 as u32; 64],
+            x1: [0 as u32; 64], v: [0.0; 64] }
+        var y: usize = ya
+        while y < rh {
+            let cy: usize = oy + y
+            if cy < (*c).h && cy >= iy0 && cy < iy1 {
+                let row: u64 = raster.raster_cov_row(r, y)
+                let prow: u64 = (*c).px as u64 + (cy * (*c).w * 4) as u64
+                // The cells whose pixel lies inside the clip columns go
+                // through `fill_span` (a small function of its own: in here
+                // the loop had no registers left and kept x on the stack --
+                // fUi tempo r23); the ones left and right of it the careful
+                // way, as before.
+                var xa: i64 = rx0 as i64
+                if (ix0 as i64) - (ox as i64) > xa {
+                    xa = (ix0 as i64) - (ox as i64)
+                }
+                var xb: i64 = rw as i64
+                if (ix1 as i64) - (ox as i64) < xb {
+                    xb = (ix1 as i64) - (ox as i64)
+                }
+                if xb < xa {
+                    xb = xa
+                }
+                if xa > rw as i64 {
+                    xa = rw as i64
+                    xb = xa
+                }
+                var x: usize = rx0
+                while x < xa as usize {
+                    let v: f64 = *((row + (x * 8) as u64) as *mut f64)
+                    if v > lo && ox + x < (*c).w {
+                        cnv_blend.canvas_blend(c, ox + x, cy, col, v)
+                    }
+                    x = x + 1
+                }
+                if raster.raster_row_repeats(r, y) && sl.n != cnv_runs.LIST_NONE {
+                    // the same cells as the row above: the runs found there
+                    cnv_runs.fill_list(c, prow + (ox * 4) as u64, &sl, col, word, solid)
+                } else {
+                    cnv_runs.fill_span(c, prow + (ox * 4) as u64, row, xa as usize, xb as usize,
+                        col, word, solid, lo)
+                    if lists && raster.raster_row_repeats(r, y + 1) {
+                        cnv_runs.list_build(&sl, row, xa as usize, xb as usize, solid)
+                    }
+                }
+                x = xb as usize
+                while x < rw {
+                    let v: f64 = *((row + (x * 8) as u64) as *mut f64)
+                    if v > lo && ox + x < (*c).w {
+                        cnv_blend.canvas_blend(c, ox + x, cy, col, v)
+                    }
+                    x = x + 1
+                }
+            } else if cy < (*c).h {
+                // The row ADDRESS, not `raster_cov` per pixel: inside a
+                // country most cells are zero, and a bounds check plus a call
+                // for each of them is what a fill of half a million pixels
+                // spends its time on.
+                let row: u64 = raster.raster_cov_row(r, y)
+                var x: usize = rx0
+                while x < rw {
+                    let v: f64 = *((row + (x * 8) as u64) as *mut f64)
+                    if v > lo {
+                        let cx: usize = ox + x
+                        if cx < (*c).w {
+                            cnv_blend.canvas_blend(c, cx, cy, col, v)
+                        }
+                    }
+                    x = x + 1
+                }
+            }
+            y = y + 1
+        }
+    }
+}

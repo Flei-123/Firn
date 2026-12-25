@@ -2045,6 +2045,8 @@ build rotpaint
 "$W/rotpaint"
 build painter_canvas
 "$W/painter_canvas"
+build canvas_repaint
+"$W/canvas_repaint"
 build painter_textapi
 "$W/painter_textapi"
 build painter_backend

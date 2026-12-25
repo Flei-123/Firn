@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/paint/canvas/cnv_blend.fi -- one blended pixel: the CSS blend modes and source over. Callers go through paint.canvas.
+import paint.srcover
+import paint.canvas.cnv_core
+import paint.canvas.cnv_surface
+import paint.canvas.cnv_clip
+
+export {
+    blend_channel, canvas_blend, blend_px, to255,
+}
+
+// The separable blend functions of css-compositing-1, on 0..1.
+#[no_gc]
+fn blend_channel(mode: u32, cs: f64, cb: f64) -> f64 {
+    if mode == cnv_core.BLEND_MULTIPLY {
+        return cs * cb
+    }
+    if mode == cnv_core.BLEND_SCREEN {
+        return cs + cb - cs * cb
+    }
+    if mode == cnv_core.BLEND_OVERLAY {
+        if cb <= 0.5 {
+            return 2.0 * cs * cb
+        }
+        return 1.0 - 2.0 * (1.0 - cs) * (1.0 - cb)
+    }
+    if mode == cnv_core.BLEND_DARKEN {
+        if cs < cb {
+            return cs
+        }
+        return cb
+    }
+    if mode == cnv_core.BLEND_LIGHTEN {
+        if cs > cb {
+            return cs
+        }
+        return cb
+    }
+    if mode == cnv_core.BLEND_DIFFERENCE {
+        let d: f64 = cs - cb
+        if d < 0.0 {
+            return 0.0 - d
+        }
+        return d
+    }
+    if mode == cnv_core.BLEND_EXCLUSION {
+        return cs + cb - 2.0 * cs * cb
+    }
+    return cs
+}
+
+// Source over, with a coverage. `col` is a STRAIGHT colour (0xAARRGGBB);
+// `cov` is 0..1 and multiplies its alpha. This is the one place that
+// writes a pixel, so it is also the one place the blend mode is applied.
+#[no_gc]
+fn canvas_blend(c: *mut cnv_core.Canvas, x: usize, y: usize, col: u32, cov: f64) {
+    unsafe {
+        if (*c).ok == 0 || x >= (*c).w || y >= (*c).h {
+            return
+        }
+        if (*c).gh != 0 {
+            cnv_core.count_stray()
+            return
+        }
+        let f: f64 = cov * cnv_clip.clip_factor(c, x, y)
+        let p: u64 = (*c).px as u64 + ((y * (*c).w + x) * 4) as u64
+        blend_px(c, p, col, f)
+    }
+}
+
+// One pixel at address p, coverage f already multiplied with the clip.
+#[no_gc]
+fn blend_px(c: *mut cnv_core.Canvas, p: u64, col: u32, f0: f64) {
+    unsafe {
+        var f: f64 = f0
+        if f <= 0.0 {
+            return
+        }
+        if f > 1.0 {
+            f = 1.0
+        }
+        // FULL COVERAGE IS THE INTEGER BLEND (a store when the colour is
+        // opaque). The inside of every round rectangle, every glyph stem and
+        // every icon stroke lands here with f = 1, and the float blend below
+        // would spend four loads, twelve multiplications and four roundings
+        // per pixel on the SAME octets: with sa >= 1 - 1e-6 it is within
+        // 255e-6 of the source channel, and the rounding (+0.5, floor) cannot
+        // tip over. Measured on FirnChat's page: see tests/fui-look.mjs.
+        if f >= 0.999999 && (*c).mode == cnv_core.BLEND_NORMAL {
+            srcover.over_alpha(p, col, cnv_core.color_a(col) as i64)
+            return
+        }
+        let sa: f64 = (cnv_core.color_a(col) as f64) / 255.0 * f
+        if sa <= 0.0 {
+            return
+        }
+        let dr: f64 = cnv_surface.ldf(p)
+        let dg: f64 = cnv_surface.ldf(p + 1)
+        let db: f64 = cnv_surface.ldf(p + 2)
+        let da: f64 = cnv_surface.ldf(p + 3)
+        var sr: f64 = (cnv_core.color_r(col) as f64) / 255.0
+        var sg: f64 = (cnv_core.color_g(col) as f64) / 255.0
+        var sb: f64 = (cnv_core.color_b(col) as f64) / 255.0
+        if (*c).mode != cnv_core.BLEND_NORMAL && da > 0.0 {
+            // The backdrop has to be un-premultiplied for the blend function
+            // and the result is mixed back in by the backdrop's own alpha --
+            // css-compositing-1, 9.1.
+            let br: f64 = dr / da
+            let bg: f64 = dg / da
+            let bb: f64 = db / da
+            sr = (1.0 - da) * sr + da * blend_channel((*c).mode, sr, br)
+            sg = (1.0 - da) * sg + da * blend_channel((*c).mode, sg, bg)
+            sb = (1.0 - da) * sb + da * blend_channel((*c).mode, sb, bb)
+        }
+        let inv: f64 = 1.0 - sa
+        let orr: f64 = sr * sa + dr * inv
+        let og: f64 = sg * sa + dg * inv
+        let ob: f64 = sb * sa + db * inv
+        let oa: f64 = sa + da * inv
+        cnv_core.st8(p, to255(orr))
+        cnv_core.st8(p + 1, to255(og))
+        cnv_core.st8(p + 2, to255(ob))
+        cnv_core.st8(p + 3, to255(oa))
+    }
+}
+
+#[no_gc]
+fn to255(v: f64) -> u8 {
+    let x: f64 = v * 255.0 + 0.5
+    if x < 0.0 {
+        return 0 as u8
+    }
+    if x > 255.0 {
+        return 255 as u8
+    }
+    return (x as i64) as u8
+}

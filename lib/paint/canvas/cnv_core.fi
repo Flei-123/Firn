@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/paint/canvas/cnv_core.fi -- the Canvas struct, its life cycle, the GPU hand-over and colour words. Callers go through paint.canvas.
+import html.mem
+
+export {
+    CLIP_MAX, BLEND_NORMAL, BLEND_MULTIPLY, BLEND_SCREEN, BLEND_OVERLAY, BLEND_DARKEN,
+    BLEND_LIGHTEN, BLEND_DIFFERENCE, BLEND_EXCLUSION, Canvas, canvas_set_gpu, canvas_gpu,
+    canvas_stray_writes, count_stray, canvas_new, canvas_init, canvas_free, canvas_ok,
+    canvas_width, canvas_height, canvas_pixels, canvas_set_blend, canvas_blend_mode,
+    canvas_mode_normal, canvas_row, ld8, st8, color_a, color_r, color_g, color_b, color_of,
+    G_INV255, G_INV255_OK, inv255_build, canvas_unit,
+}
+
+const CLIP_MAX: usize = 16
+
+// The blend modes of css-compositing-1. `normal` is what everything uses
+// until a `mix-blend-mode` says otherwise; the other seven are the
+// separable ones that can be computed channel by channel. The three
+// non-separable ones (hue, saturation, colour, luminosity) need the whole
+// colour at once and are not here -- named in docs/ROUNDB3.md.
+const BLEND_NORMAL: u32 = 0
+
+const BLEND_MULTIPLY: u32 = 1
+
+const BLEND_SCREEN: u32 = 2
+
+const BLEND_OVERLAY: u32 = 3
+
+const BLEND_DARKEN: u32 = 4
+
+const BLEND_LIGHTEN: u32 = 5
+
+const BLEND_DIFFERENCE: u32 = 6
+
+const BLEND_EXCLUSION: u32 = 7
+
+struct Canvas {
+    px: *mut u8, // w * h * 4, premultiplied RGBA
+    w: usize,
+    h: usize,
+    cap: usize,
+    ok: usize,
+    depth: usize,
+    cx0: [f64; 16],
+    cy0: [f64; 16],
+    cx1: [f64; 16],
+    cy1: [f64; 16],
+    cmask: [u64; 16], // 0 or the address of a w*h octet mask
+    mode: u32,
+    gh: u64, // 0, or the context of the GPU this canvas's pixels are on
+}
+
+// ========================================================= A CANVAS ON A GPU
+//
+// fUi tempo, stage 2 (24.09.2026). A canvas can be BACKED BY A GPU: its
+// pixels are a texture there (lib/fui/gpu.fi), and fUi's painter, icons
+// and effects send what they draw to the GPU instead of writing it here.
+// This file does not know the GPU -- lib/paint keeps no dependency on
+// fUi -- it only carries the GPU's context (`gh`, opaque) so that the
+// painter can find it, and it guards its memory: a write that reaches
+// this file on a GPU-backed canvas (canvas_fill_rect, canvas_fill_raster,
+// canvas_clear, canvas_blend, canvas_set_raw) could not reach the screen.
+// It is DROPPED and COUNTED (canvas_stray_writes) -- a caller that does
+// that has to learn the GPU, and the count is how a test finds it.
+static mut G_STRAY: u64 = 0
+
+// Hand the canvas to a GPU (its context) or take it back (0).
+fn canvas_set_gpu(c: *mut Canvas, ctx: u64) {
+    unsafe {
+        (*c).gh = ctx
+    }
+}
+
+// The GPU's context of a GPU-backed canvas, 0 for a canvas in memory.
+#[no_gc]
+fn canvas_gpu(c: *mut Canvas) -> u64 {
+    unsafe {
+        return (*c).gh
+    }
+}
+
+fn canvas_stray_writes() -> u64 {
+    return G_STRAY
+}
+
+#[no_gc]
+fn count_stray() {
+    G_STRAY = G_STRAY + 1
+}
+
+#[no_gc]
+fn canvas_new() -> Canvas {
+    unsafe {
+        return Canvas {
+            px: 0 as *mut u8,
+            w: 0,
+            h: 0,
+            cap: 0,
+            ok: 0,
+            depth: 0,
+            cx0: [0.0; 16],
+            cy0: [0.0; 16],
+            cx1: [0.0; 16],
+            cy1: [0.0; 16],
+            cmask: [0; 16],
+            mode: BLEND_NORMAL,
+            gh: 0,
+        }
+    }
+}
+
+#[no_gc]
+fn canvas_init(c: *mut Canvas, w: usize, h: usize) -> bool {
+    unsafe {
+        if !G_INV255_OK {
+            inv255_build()
+        }
+        (*c).w = w
+        (*c).h = h
+        (*c).cap = w * h * 4
+        (*c).px = mem.heap_alloc((*c).cap)
+        (*c).depth = 0
+        (*c).mode = BLEND_NORMAL
+        (*c).cx0[0] = 0.0
+        (*c).cy0[0] = 0.0
+        (*c).cx1[0] = w as f64
+        (*c).cy1[0] = h as f64
+        (*c).cmask[0] = 0
+        if (*c).px as usize == 0 {
+            (*c).ok = 0
+            return false
+        }
+        (*c).ok = 1
+        return true
+    }
+}
+
+#[no_gc]
+fn canvas_free(c: *mut Canvas) {
+    unsafe {
+        var i: usize = 0
+        while i <= (*c).depth {
+            if (*c).cmask[i] != 0 {
+                mem.heap_free((*c).cmask[i] as *mut u8, (*c).w * (*c).h)
+                (*c).cmask[i] = 0
+            }
+            i = i + 1
+        }
+        mem.heap_free((*c).px, (*c).cap)
+        (*c).px = 0 as *mut u8
+        (*c).ok = 0
+    }
+}
+
+#[no_gc]
+fn canvas_ok(c: *mut Canvas) -> bool {
+    unsafe {
+        return (*c).ok != 0
+    }
+}
+
+#[no_gc]
+fn canvas_width(c: *mut Canvas) -> usize {
+    unsafe {
+        return (*c).w
+    }
+}
+
+#[no_gc]
+fn canvas_height(c: *mut Canvas) -> usize {
+    unsafe {
+        return (*c).h
+    }
+}
+
+#[no_gc]
+fn canvas_pixels(c: *mut Canvas) -> *mut u8 {
+    unsafe {
+        return (*c).px
+    }
+}
+
+#[no_gc]
+fn canvas_set_blend(c: *mut Canvas, m: u32) {
+    unsafe {
+        (*c).mode = m
+    }
+}
+
+#[no_gc]
+fn canvas_blend_mode(c: *mut Canvas) -> u32 {
+    unsafe {
+        return (*c).mode
+    }
+}
+
+// ------------------------------------------------------------- Colours
+
+// Reading one octet out of raw memory. It is a function and not written
+// out at the point of use because `*p as u32` parses as `*(p as u32)` --
+// the postfix `as` binds tighter than the unary star (SPEC 12.1). The
+// bracketing that avoids it is unreadable in an expression with four of
+// them, and forgetting it is a type error, not a silent wrong picture.
+#[no_gc]
+fn ld8(p: u64) -> u32 {
+    unsafe {
+        let v: u8 = *(p as *mut u8)
+        return v as u32
+    }
+}
+
+#[no_gc]
+fn st8(p: u64, v: u8) {
+    unsafe {
+        *(p as *mut u8) = v
+    }
+}
+
+#[no_gc]
+fn color_a(v: u32) -> u32 {
+    return (v >> 24) & 255 as u32
+}
+
+#[no_gc]
+fn color_r(v: u32) -> u32 {
+    return (v >> 16) & 255 as u32
+}
+
+#[no_gc]
+fn color_g(v: u32) -> u32 {
+    return (v >> 8) & 255 as u32
+}
+
+#[no_gc]
+fn color_b(v: u32) -> u32 {
+    return v & 255 as u32
+}
+
+#[no_gc]
+fn color_of(a: u32, r: u32, g: u32, b: u32) -> u32 {
+    return (a << 24) | (r << 16) | (g << 8) | b
+}
+
+#[no_gc]
+fn canvas_mode_normal(c: *mut Canvas) -> bool {
+    unsafe {
+        return (*c).mode == BLEND_NORMAL
+    }
+}
+
+// The address of row `y`: a caller computes the column offset itself and
+// saves one multiplication per pixel.
+#[no_gc]
+fn canvas_row(c: *mut Canvas, y: usize) -> u64 {
+    unsafe {
+        return (*c).px as u64 + (y * (*c).w * 4) as u64
+    }
+}
+
+static mut G_INV255: [f64; 256] = [0.0; 256]
+
+static mut G_INV255_OK: bool = false
+
+#[no_gc]
+fn inv255_build() {
+    var i: usize = 0
+    while i < 256 {
+        G_INV255[i] = (i as f64) / 255.0
+        i = i + 1
+    }
+    G_INV255_OK = true
+}
+
+// v / 255 without the lazy check of `ldf`: canvas_init has filled the table, and every
+// canvas with pixels went through it. v must be below 256.
+#[no_gc]
+#[inline]
+fn canvas_unit(v: usize) -> f64 {
+    unsafe {
+        return G_INV255[v]
+    }
+}

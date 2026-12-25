@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/paint/canvas/cnv_clip.fi -- the clip stack: rectangles, masks and what they leave of a pixel. Callers go through paint.canvas.
+import html.mem
+import font.raster
+import paint.canvas.cnv_core
+import paint.canvas.cnv_surface
+import paint.canvas.cnv_blend
+
+export {
+    clip_depth, clip_x0, clip_y0, clip_x1, clip_y1, clip_rect, clip_simple, clip_inner,
+    canvas_clip_pixels, canvas_clip_masked, clip_factor, overlap, clip_push_rect, clip_push_mask,
+    clip_push_round, ilo, clip_pop,
+}
+
+// ------------------------------------------------------------- The clip
+
+#[no_gc]
+fn clip_depth(c: *mut cnv_core.Canvas) -> usize {
+    unsafe {
+        return (*c).depth
+    }
+}
+
+#[no_gc]
+fn clip_x0(c: *mut cnv_core.Canvas) -> f64 {
+    unsafe {
+        return (*c).cx0[(*c).depth]
+    }
+}
+
+#[no_gc]
+fn clip_y0(c: *mut cnv_core.Canvas) -> f64 {
+    unsafe {
+        return (*c).cy0[(*c).depth]
+    }
+}
+
+#[no_gc]
+fn clip_x1(c: *mut cnv_core.Canvas) -> f64 {
+    unsafe {
+        return (*c).cx1[(*c).depth]
+    }
+}
+
+#[no_gc]
+fn clip_y1(c: *mut cnv_core.Canvas) -> f64 {
+    unsafe {
+        return (*c).cy1[(*c).depth]
+    }
+}
+
+// How much of pixel (x, y) the current clip lets through. The rectangle
+// is treated as a real geometric rectangle, so a clip edge in the middle
+// of a pixel gives 0.5 -- without that a `overflow: hidden` box one and a
+// half pixels wide would be two pixels wide on screen.
+// The pixel rectangle that the current clip leaves of (x0, y0, x1, y1): the box is narrowed in place (whole pixels inside the clip).
+#[no_gc]
+fn canvas_clip_pixels(c: *mut cnv_core.Canvas, x0: *mut usize, y0: *mut usize, x1: *mut usize, y1: *mut usize) {
+    unsafe {
+        let d: usize = (*c).depth
+        var lo: f64 = (*c).cx0[d]
+        var a: usize = 0
+        if lo > 0.0 {
+            a = lo as usize
+            if (a as f64) < lo {
+                a = a + 1
+            }
+        }
+        if a > *x0 {
+            *x0 = a
+        }
+        lo = (*c).cy0[d]
+        a = 0
+        if lo > 0.0 {
+            a = lo as usize
+            if (a as f64) < lo {
+                a = a + 1
+            }
+        }
+        if a > *y0 {
+            *y0 = a
+        }
+        var hi: f64 = (*c).cx1[d]
+        if hi < 0.0 {
+            hi = 0.0
+        }
+        if (hi as usize) < *x1 {
+            *x1 = hi as usize
+        }
+        hi = (*c).cy1[d]
+        if hi < 0.0 {
+            hi = 0.0
+        }
+        if (hi as usize) < *y1 {
+            *y1 = hi as usize
+        }
+    }
+}
+
+// Is a clip mask (a rounded or soft clip) active? Then the clip is no plain rectangle.
+#[no_gc]
+fn canvas_clip_masked(c: *mut cnv_core.Canvas) -> bool {
+    unsafe {
+        return (*c).cmask[(*c).depth] != 0
+    }
+}
+
+#[no_gc]
+fn clip_factor(c: *mut cnv_core.Canvas, x: usize, y: usize) -> f64 {
+    unsafe {
+        let d: usize = (*c).depth
+        let px0: f64 = x as f64
+        let py0: f64 = y as f64
+        let fx: f64 = overlap(px0, px0 + 1.0, (*c).cx0[d], (*c).cx1[d])
+        if fx <= 0.0 {
+            return 0.0
+        }
+        let fy: f64 = overlap(py0, py0 + 1.0, (*c).cy0[d], (*c).cy1[d])
+        if fy <= 0.0 {
+            return 0.0
+        }
+        var f: f64 = fx * fy
+        if (*c).cmask[d] != 0 {
+            let m: u64 = (*c).cmask[d] + (y * (*c).w + x) as u64
+            f = f * cnv_surface.ldf(m)
+        }
+        return f
+    }
+}
+
+#[no_gc]
+fn overlap(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
+    var lo: f64 = a0
+    if b0 > lo {
+        lo = b0
+    }
+    var hi: f64 = a1
+    if b1 < hi {
+        hi = b1
+    }
+    if hi <= lo {
+        return 0.0
+    }
+    return hi - lo
+}
+
+// Intersect the clip with a rectangle.
+#[no_gc]
+fn clip_push_rect(c: *mut cnv_core.Canvas, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    unsafe {
+        let d: usize = (*c).depth
+        if d + 1 >= cnv_core.CLIP_MAX {
+            return false
+        }
+        var nx0: f64 = (*c).cx0[d]
+        if x0 > nx0 {
+            nx0 = x0
+        }
+        var ny0: f64 = (*c).cy0[d]
+        if y0 > ny0 {
+            ny0 = y0
+        }
+        var nx1: f64 = (*c).cx1[d]
+        if x1 < nx1 {
+            nx1 = x1
+        }
+        var ny1: f64 = (*c).cy1[d]
+        if y1 < ny1 {
+            ny1 = y1
+        }
+        (*c).cx0[d + 1] = nx0
+        (*c).cy0[d + 1] = ny0
+        (*c).cx1[d + 1] = nx1
+        (*c).cy1[d + 1] = ny1
+        // The mask is INHERITED, not copied: the level above owns it, and
+        // popping this level must not free it. A copied mask is only made
+        // where a new shape really comes in (`clip_push_mask`).
+        (*c).cmask[d + 1] = 0
+        if (*c).cmask[d] != 0 {
+            let n: usize = (*c).w * (*c).h
+            let m: *mut u8 = mem.heap_alloc(n)
+            if m as usize != 0 {
+                mem.mem_copy(m, (*c).cmask[d] as *mut u8, n)
+                (*c).cmask[d + 1] = m as u64
+            }
+        }
+        (*c).depth = d + 1
+        return true
+    }
+}
+
+// Intersect the clip with the shape a rasteriser has just finished. Used
+// for a rounded `overflow: hidden` box; the rectangle part is pushed with
+// it, so the common case still short-circuits on the rectangle.
+#[no_gc]
+fn clip_push_mask(c: *mut cnv_core.Canvas, r: *mut raster.Raster,
+    x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+    unsafe {
+        if !clip_push_rect(c, x0, y0, x1, y1) {
+            return false
+        }
+        let d: usize = (*c).depth
+        let n: usize = (*c).w * (*c).h
+        let m: *mut u8 = mem.heap_alloc(n)
+        if m as usize == 0 {
+            return false
+        }
+        let old: u64 = (*c).cmask[d]
+        let ox: usize = ilo(clip_x0(c), (*c).w)
+        let oy: usize = ilo(clip_y0(c), (*c).h)
+        var y: usize = 0
+        while y < (*c).h {
+            var x: usize = 0
+            while x < (*c).w {
+                var v: f64 = 0.0
+                if x >= ox && y >= oy {
+                    v = raster.raster_cov(r, x - ox, y - oy)
+                }
+                var o: f64 = 1.0
+                if old != 0 {
+                    o = cnv_surface.ldf(old + (y * (*c).w + x) as u64)
+                }
+                cnv_core.st8(m as u64 + (y * (*c).w + x) as u64, cnv_blend.to255(v * o))
+                x = x + 1
+            }
+            y = y + 1
+        }
+        if old != 0 {
+            mem.heap_free(old as *mut u8, n)
+        }
+        (*c).cmask[d] = m as u64
+        return true
+    }
+}
+
+// `overflow: hidden` with a border-radius: the rectangle plus its four
+// corners. Unlike clip_push_mask it needs no raster of the box, only the
+// mask (4x4 samples per corner pixel).
+#[no_gc]
+fn clip_push_round(c: *mut cnv_core.Canvas, x0: f64, y0: f64, x1: f64, y1: f64,
+    radius: f64) -> bool {
+    unsafe {
+        if !clip_push_rect(c, x0, y0, x1, y1) {
+            return false
+        }
+        var r: f64 = radius
+        if r > (x1 - x0) / 2.0 {
+            r = (x1 - x0) / 2.0
+        }
+        if r > (y1 - y0) / 2.0 {
+            r = (y1 - y0) / 2.0
+        }
+        if r < 0.5 {
+            return true
+        }
+        let d: usize = (*c).depth
+        if (*c).cmask[d] == 0 {
+            let n: usize = (*c).w * (*c).h
+            let m: *mut u8 = mem.heap_alloc(n)
+            if m as usize == 0 {
+                return true
+            }
+            var i: usize = 0
+            while i < n {
+                cnv_core.st8(m as u64 + i as u64, 255 as u8)
+                i = i + 1
+            }
+            (*c).cmask[d] = m as u64
+        }
+        mask_corner(c, x0, y0, r, x0 + r, y0 + r)
+        mask_corner(c, x1 - r, y0, r, x1 - r, y0 + r)
+        mask_corner(c, x0, y1 - r, r, x0 + r, y1 - r)
+        mask_corner(c, x1 - r, y1 - r, r, x1 - r, y1 - r)
+        return true
+    }
+}
+
+// Multiplies the mask over the r x r square at (sx, sy) by the coverage of
+// the circle of radius r around (mx, my).
+#[no_gc]
+fn mask_corner(c: *mut cnv_core.Canvas, sx: f64, sy: f64, r: f64, mx: f64, my: f64) {
+    unsafe {
+        let m: u64 = (*c).cmask[(*c).depth]
+        let xe: usize = ilo(sx + r + 1.0, (*c).w)
+        let ye: usize = ilo(sy + r + 1.0, (*c).h)
+        var y: usize = ilo(sy, (*c).h)
+        while y < ye {
+            var x: usize = ilo(sx, (*c).w)
+            while x < xe {
+                var inside: usize = 0
+                var k: usize = 0
+                while k < 16 {
+                    let dx: f64 = (x as f64) + 0.125 + 0.25 * ((k % 4) as f64) - mx
+                    let dy: f64 = (y as f64) + 0.125 + 0.25 * ((k / 4) as f64) - my
+                    // only the quadrant outside the centre is round
+                    let out_x: bool = (sx < mx && dx < 0.0) || (sx >= mx && dx > 0.0)
+                    let out_y: bool = (sy < my && dy < 0.0) || (sy >= my && dy > 0.0)
+                    if !(out_x && out_y) || dx * dx + dy * dy <= r * r {
+                        inside = inside + 1
+                    }
+                    k = k + 1
+                }
+                if inside < 16 {
+                    let at: u64 = m + (y * (*c).w + x) as u64
+                    cnv_core.st8(at, cnv_blend.to255(cnv_surface.ldf(at) * (inside as f64) / 16.0))
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+}
+
+#[no_gc]
+fn ilo(v: f64, cap: usize) -> usize {
+    if v <= 0.0 {
+        return 0
+    }
+    let i: i64 = v as i64
+    if i < 0 {
+        return 0
+    }
+    if (i as usize) > cap {
+        return cap
+    }
+    return i as usize
+}
+
+#[no_gc]
+fn clip_pop(c: *mut cnv_core.Canvas) {
+    unsafe {
+        let d: usize = (*c).depth
+        if d == 0 {
+            return
+        }
+        if (*c).cmask[d] != 0 {
+            mem.heap_free((*c).cmask[d] as *mut u8, (*c).w * (*c).h)
+            (*c).cmask[d] = 0
+        }
+        (*c).depth = d - 1
+    }
+}
+
+// The clip questions a painter asks once per shape instead of once per pixel.
+#[no_gc]
+fn clip_simple(c: *mut cnv_core.Canvas) -> bool {
+    unsafe {
+        return (*c).cmask[(*c).depth] == 0 && (*c).mode == cnv_core.BLEND_NORMAL
+    }
+}
+
+// The ACTIVE clip rectangle, so a painter can bound its pixel loop up front.
+#[no_gc]
+fn clip_rect(c: *mut cnv_core.Canvas, x0: *mut f64, y0: *mut f64, x1: *mut f64, y1: *mut f64) {
+    unsafe {
+        let d: usize = (*c).depth
+        *x0 = (*c).cx0[d]
+        *y0 = (*c).cy0[d]
+        *x1 = (*c).cx1[d]
+        *y1 = (*c).cy1[d]
+    }
+}
+
+#[no_gc]
+fn ceil_i64(v: f64) -> i64 {
+    let t: i64 = v as i64
+    if (t as f64) < v {
+        return t + 1
+    }
+    return t
+}
+
+#[no_gc]
+fn floor_i64(v: f64) -> i64 {
+    let t: i64 = v as i64
+    if (t as f64) > v {
+        return t - 1
+    }
+    return t
+}
+
+// The WHOLE pixels that lie completely inside the clip rectangle and on the
+// canvas, half-open: x0 <= x < x1.
+#[no_gc]
+fn clip_inner(c: *mut cnv_core.Canvas, x0: *mut i64, y0: *mut i64, x1: *mut i64, y1: *mut i64) {
+    unsafe {
+        let d: usize = (*c).depth
+        var a: i64 = ceil_i64((*c).cx0[d])
+        var b: i64 = floor_i64((*c).cx1[d])
+        if a < 0 {
+            a = 0
+        }
+        if b > (*c).w as i64 {
+            b = (*c).w as i64
+        }
+        var e: i64 = ceil_i64((*c).cy0[d])
+        var f: i64 = floor_i64((*c).cy1[d])
+        if e < 0 {
+            e = 0
+        }
+        if f > (*c).h as i64 {
+            f = (*c).h as i64
+        }
+        *x0 = a
+        *x1 = b
+        *y0 = e
+        *y1 = f
+    }
+}

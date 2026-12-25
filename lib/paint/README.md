@@ -5,7 +5,7 @@ and what writes coverage onto it. Callers: lib/fui (painter, effect,
 shadowmap, covcache), lib/svg, lib/docview, lib/plat, lib/mc, lib/scene3d.
 
 - `canvas.fi` — the canvas, rectangle fills and the write-back of a finished
-  raster.
+  raster; public door of `canvas/`.
 - `srcover.fi` — the integer src-over of a straight colour onto one pixel, for
   canvas fills and effects alike. Test: `tools/fui/srcover_main.fi`.
 - `covruns.fi` — coverage kept as runs of ink cells (constant runs included).

@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/paint/canvas/cnv_rect.fi -- anti-aliased axis aligned rectangles. Callers go through paint.canvas.
+import paint.srcover
+import paint.canvas.cnv_core
+import paint.canvas.cnv_surface
+import paint.canvas.cnv_blend
+import paint.canvas.cnv_clip
+
+export {
+    canvas_fill_rect, ihi,
+}
+
+// ----------------------------------------------------------- The two fills
+
+// An axis aligned rectangle, anti-aliased on all four edges, without ever
+// touching the rasteriser. This is the hot path: on an ordinary page
+// nine out of ten paint commands are exactly this.
+#[no_gc]
+fn canvas_fill_rect(c: *mut cnv_core.Canvas, x0: f64, y0: f64, x1: f64, y1: f64,
+    col: u32) {
+    unsafe {
+        if (*c).ok == 0 || x1 <= x0 || y1 <= y0 {
+            return
+        }
+        if (*c).gh != 0 {
+            cnv_core.count_stray()
+            return
+        }
+        let d: usize = (*c).depth
+        var lx: f64 = x0
+        if (*c).cx0[d] > lx {
+            lx = (*c).cx0[d]
+        }
+        var ly: f64 = y0
+        if (*c).cy0[d] > ly {
+            ly = (*c).cy0[d]
+        }
+        var rx: f64 = x1
+        if (*c).cx1[d] < rx {
+            rx = (*c).cx1[d]
+        }
+        var ry: f64 = y1
+        if (*c).cy1[d] < ry {
+            ry = (*c).cy1[d]
+        }
+        if rx <= lx || ry <= ly {
+            return
+        }
+        let px0: usize = cnv_clip.ilo(lx, (*c).w)
+        let py0: usize = cnv_clip.ilo(ly, (*c).h)
+        let px1: usize = ihi(rx, (*c).w)
+        let py1: usize = ihi(ry, (*c).h)
+        // THE INTERIOR IS NOT ANTI-ALIASED, and that is not a shortcut: a
+        // pixel that lies WHOLLY inside the rectangle has coverage exactly
+        // one, and an opaque colour on coverage one with no mask is a STORE.
+        // On a page whose background is one rectangle of 800 by 600 that is
+        // the difference between half a million blends and half a million
+        // moves -- measured, it is the single biggest item in the raster
+        // time of an ordinary page.
+        let opaque: bool = cnv_core.color_a(col) == 255 as u32 && (*c).cmask[d] == 0 &&
+        (*c).mode == cnv_core.BLEND_NORMAL
+        let ix0: usize = ihi(lx, (*c).w)
+        let ix1: usize = cnv_clip.ilo(rx, (*c).w)
+        let iy0: usize = ihi(ly, (*c).h)
+        let iy1: usize = cnv_clip.ilo(ry, (*c).h)
+        let pr: u8 = (cnv_core.color_r(col)) as u8
+        let pg: u8 = (cnv_core.color_g(col)) as u8
+        let pb: u8 = (cnv_core.color_b(col)) as u8
+        var y: usize = py0
+        while y < py1 {
+            let fy: f64 = cnv_clip.overlap(y as f64, (y as f64) + 1.0, ly, ry)
+            if fy > 0.0 {
+                let inside_row: bool = opaque && y >= iy0 && y < iy1 && ix1 > ix0
+                var x: usize = px0
+                while x < px1 {
+                    if inside_row && x == ix0 {
+                        let word: u32 = (pr as u32) | ((pg as u32) << 8) | ((pb as u32) << 16) |
+                        4278190080 as u32
+                        cnv_surface.store_words((*c).px as u64 + ((y * (*c).w + ix0) * 4) as u64, word, ix1 - ix0)
+                        x = ix1
+                        continue
+                    }
+                    let fx: f64 = cnv_clip.overlap(x as f64, (x as f64) + 1.0, lx, rx)
+                    if fx > 0.0 {
+                        canvas_blend_noclip_rect(c, x, y, col, fx * fy)
+                    }
+                    x = x + 1
+                }
+            }
+            y = y + 1
+        }
+    }
+}
+
+// `canvas_fill_rect` has already applied the rectangular part of the
+// clip; only the mask is left. Going through `canvas_blend` again would
+// compute the rectangle overlap a second time for every pixel.
+#[no_gc]
+fn canvas_blend_noclip_rect(c: *mut cnv_core.Canvas, x: usize, y: usize, col: u32,
+    cov: f64) {
+    unsafe {
+        var f: f64 = cov
+        let d: usize = (*c).depth
+        if (*c).cmask[d] != 0 {
+            let m: u64 = (*c).cmask[d] + (y * (*c).w + x) as u64
+            f = f * cnv_surface.ldf(m)
+        }
+        if f <= 0.0 {
+            return
+        }
+        blend_raw(c, x, y, col, f)
+    }
+}
+
+#[no_gc]
+fn blend_raw(c: *mut cnv_core.Canvas, x: usize, y: usize, col: u32, f: f64) {
+    unsafe {
+        let sa: f64 = (cnv_core.color_a(col) as f64) / 255.0 * f
+        if sa <= 0.0 {
+            return
+        }
+        let p: u64 = (*c).px as u64 + ((y * (*c).w + x) * 4) as u64
+        // f = 1: the integer blend, the same octets
+        if f >= 0.999999 && f <= 1.0 && (*c).mode == cnv_core.BLEND_NORMAL {
+            srcover.over_alpha(p, col, cnv_core.color_a(col) as i64)
+            return
+        }
+        let dr: f64 = cnv_surface.ldf(p)
+        let dg: f64 = cnv_surface.ldf(p + 1)
+        let db: f64 = cnv_surface.ldf(p + 2)
+        let da: f64 = cnv_surface.ldf(p + 3)
+        var sr: f64 = (cnv_core.color_r(col) as f64) / 255.0
+        var sg: f64 = (cnv_core.color_g(col) as f64) / 255.0
+        var sb: f64 = (cnv_core.color_b(col) as f64) / 255.0
+        if (*c).mode != cnv_core.BLEND_NORMAL && da > 0.0 {
+            let br: f64 = dr / da
+            let bg: f64 = dg / da
+            let bb: f64 = db / da
+            sr = (1.0 - da) * sr + da * cnv_blend.blend_channel((*c).mode, sr, br)
+            sg = (1.0 - da) * sg + da * cnv_blend.blend_channel((*c).mode, sg, bg)
+            sb = (1.0 - da) * sb + da * cnv_blend.blend_channel((*c).mode, sb, bb)
+        }
+        let inv: f64 = 1.0 - sa
+        cnv_core.st8(p, cnv_blend.to255(sr * sa + dr * inv))
+        cnv_core.st8(p + 1, cnv_blend.to255(sg * sa + dg * inv))
+        cnv_core.st8(p + 2, cnv_blend.to255(sb * sa + db * inv))
+        cnv_core.st8(p + 3, cnv_blend.to255(sa + da * inv))
+    }
+}
+
+#[no_gc]
+fn ihi(v: f64, cap: usize) -> usize {
+    if v <= 0.0 {
+        return 0
+    }
+    let i: i64 = (v + 0.9999999) as i64
+    if i < 0 {
+        return 0
+    }
+    if (i as usize) > cap {
+        return cap
+    }
+    return i as usize
+}
