@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/ctxmenu/ctxmenu_build.fi -- merging what was collected into the menu
+// Part of the fui.ctxmenu split; the public door is lib/fui/ctxmenu.fi (see lib/fui/ctxmenu/README.md).
+
+import fui.action
+import fui.scene
+import fui.widget
+import fui.ctxmenu.ctxmenu_collect
+import fui.ctxmenu.ctxmenu_model
+
+// =================================================== BUILDING THE MENU
+
+fn node_matches(m: *mut ctxmenu_model.Ctxm, sc: *mut scene.Scene, n: usize, p: *mut ctxmenu_model.Provider) -> bool {
+    unsafe {
+        if (*p).mode == ctxmenu_model.PM_KEY {
+            return scene.node_id(sc, n) == (*p).key
+        }
+        if (*p).mode == ctxmenu_model.PM_KIND {
+            if scene.node_kind(sc, n) != scene.N_WIDGET { return false }
+            return widget.w_kind(scene.node_widget(sc, n)) == (*p).key
+        }
+        return false
+    }
+}
+
+fn run_provider(m: *mut ctxmenu_model.Ctxm, p: *mut ctxmenu_model.Provider, dist: u32) {
+    unsafe {
+        (*m).cur_dist = dist
+        var pc: ctxmenu_collect.ProviderCtx = ctxmenu_collect.ProviderCtx { m: m as u64 }
+        let f: fn(u64, *mut ctxmenu_collect.ProviderCtx) = (*p).f
+        f((*p).ud, &pc)
+    }
+}
+
+// Collect from the providers, along the chain target -> root, then the
+// global ones, then the plugin entries. `sc` may be 0 (no tree: only global
+// providers and plugin entries run).
+fn collect(m: *mut ctxmenu_model.Ctxm, sc: *mut scene.Scene, target: usize) {
+    unsafe {
+        var dist: u32 = 0 as u32
+        var n: usize = target
+        if sc as u64 != 0 {
+            while n != ctxmenu_model.NONE && n < scene.scene_count(sc) {
+                var i: usize = 0
+                while i < (*m).np {
+                    if (*m).provs[i].on && (*m).provs[i].mode != ctxmenu_model.PM_GLOBAL
+                    && node_matches(m, sc, n, &(*m).provs[i]) {
+                        run_provider(m, &(*m).provs[i], dist)
+                    }
+                    i = i + 1
+                }
+                n = scene.scene_parent(sc, n)
+                dist = dist + (1 as u32)
+            }
+        }
+        var g: usize = 0
+        while g < (*m).np {
+            if (*m).provs[g].on && (*m).provs[g].mode == ctxmenu_model.PM_GLOBAL {
+                run_provider(m, &(*m).provs[g], dist)
+            }
+            g = g + 1
+        }
+        // PLUGIN ENTRIES: by tag, rights checked.
+        (*m).cur_dist = dist
+        var e: usize = 0
+        while e < (*m).ne {
+            if (*m).exts[e].on && ext_applies(m, &(*m).exts[e]) {
+                let r: *mut action.Actions = ctxmenu_model.ctxm_actions(m)
+                let lv: u32 = action.act_level(r, (*m).exts[e].act)
+                let gr: fn(u64, str, u32) -> bool = (*m).grant
+                if gr((*m).grant_ud, (*m).exts[e].owner, lv) {
+                    // an entry a provider already offers stays as the provider made it
+                    let had: bool = ctxmenu_collect.find_act(m, (*m).exts[e].act, ctxmenu_model.NONE) != ctxmenu_model.NONE
+                    let it: usize = ctxmenu_collect.add_action(m, ctxmenu_model.NONE, (*m).exts[e].act)
+                    if it != ctxmenu_model.NONE && !had {
+                        (*m).items[it].prio = (*m).exts[e].prio
+                        if lv == action.LV_CRITICAL {
+                            (*m).items[it].group = action.G_DANGER
+                            (*m).items[it].flags = (*m).items[it].flags | action.AF_DANGER
+                        } else {
+                            (*m).items[it].group = action.G_EXTENSION
+                        }
+                    }
+                } else {
+                    ctxmenu_model.bump(m, ctxmenu_model.ST_DENIED)
+                }
+            }
+            e = e + 1
+        }
+    }
+}
+
+fn ext_applies(m: *mut ctxmenu_model.Ctxm, x: *mut ctxmenu_model.Ext) -> bool {
+    unsafe {
+        if action.str_eq((*x).tag, "*") { return true }
+        var i: usize = 0
+        while i < (*m).nt {
+            if action.str_eq((*m).tags[i], (*x).tag) { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// The clean label of an item, written straight into the arena (the label
+// text lives as long as the menu), with its mnemonic position and letter.
+fn finish_label(m: *mut ctxmenu_model.Ctxm, i: usize, text: str) {
+    unsafe {
+        let at0: usize = (*m).na
+        var mp: usize = 0
+        var room: usize = 0
+        if ctxmenu_model.ARENA_MAX > at0 { room = ctxmenu_model.ARENA_MAX - at0 }
+        let n: usize = action.label_clean(text, (&(*m).arena[at0]) as *mut u8, room, &mp)
+        (*m).na = at0 + n
+        (*m).items[i].label = str { p: (&(*m).arena[at0]) as *mut u8, n: n }
+        (*m).items[i].mpos = mp
+        (*m).items[i].mnemonic = 0 as u32
+        if mp < n {
+            (*m).items[i].mnemonic = action.key_logical((*m).arena[at0 + mp] as u32)
+        }
+    }
+}
+
+// Is item a (sorts) before item b? by (group, prio, seq) at the top level,
+// by (prio, seq) inside a submenu.
+fn before(m: *mut ctxmenu_model.Ctxm, a: usize, b: usize, in_sub: bool) -> bool {
+    unsafe {
+        if !in_sub {
+            if (*m).items[a].group != (*m).items[b].group {
+                return (*m).items[a].group < (*m).items[b].group
+            }
+        }
+        if (*m).items[a].prio != (*m).items[b].prio {
+            return (*m).items[a].prio < (*m).items[b].prio
+        }
+        return (*m).items[a].seq < (*m).items[b].seq
+    }
+}
+
+fn push_fin(m: *mut ctxmenu_model.Ctxm, item: usize, pslot: usize) -> usize {
+    unsafe {
+        if (*m).nf >= ctxmenu_model.FIN_MAX {
+            ctxmenu_model.bump(m, ctxmenu_model.ST_OVERFLOW)
+            return ctxmenu_model.NONE
+        }
+        let s: usize = (*m).nf
+        (*m).fin[s] = item
+        (*m).finp[s] = pslot
+        (*m).nf = s + 1
+        if item != ctxmenu_model.NONE {
+            (*m).items[item].slot = s
+        }
+        return s
+    }
+}
+
+// Sort the children of `parent` (NONE = the top level) and append them to
+// the final list. A separator stands between two groups (top level only) or
+// where the provider asked for one -- but it is only pushed lazily, in
+// front of the next entry, so it is never first, never last and never twice.
+fn emit_level(m: *mut ctxmenu_model.Ctxm, parent: usize, pslot: usize) {
+    unsafe {
+        var idx: [usize; 96] = [0; 96]
+        var k: usize = 0
+        var i: usize = 0
+        while i < (*m).n {
+            if (*m).items[i].parent == parent && (*m).items[i].kind != (0 as u32) {
+                idx[k] = i
+                k = k + 1
+            }
+            i = i + 1
+        }
+        var a: usize = 1
+        while a < k {
+            let v: usize = idx[a]
+            var b: usize = a
+            while b > 0 && before(m, v, idx[b - 1], parent != ctxmenu_model.NONE) {
+                idx[b] = idx[b - 1]
+                b = b - 1
+            }
+            idx[b] = v
+            a = a + 1
+        }
+        var out: usize = 0
+        var last_group: u32 = 0 as u32
+        var sep: bool = false
+        var q: usize = 0
+        while q < k {
+            let it: usize = idx[q]
+            if (*m).items[it].kind == ctxmenu_model.IK_SEP {
+                if out > 0 { sep = true }
+            } else {
+                if out > 0 && parent == ctxmenu_model.NONE && (*m).items[it].group != last_group {
+                    sep = true
+                }
+                if sep && out > 0 {
+                    let z: usize = push_fin(m, ctxmenu_model.NONE, pslot)
+                    sep = false
+                }
+                let s: usize = push_fin(m, it, pslot)
+                last_group = (*m).items[it].group
+                out = out + 1
+            }
+            q = q + 1
+        }
+    }
+}
+
+// FINISH THE MENU: drop empty submenus, resolve the labels, sort, place the
+// separators. Returns how many slots the final list has (separators
+// included). `ctx_request` calls it; a test that fills the pool by hand
+// calls it itself.
+fn ctx_build(m: *mut ctxmenu_model.Ctxm) -> usize {
+    unsafe {
+        let r: *mut action.Actions = ctxmenu_model.ctxm_actions(m)
+        (*m).nf = 0
+        // empty submenus go
+        var i: usize = 0
+        while i < (*m).n {
+            if (*m).items[i].kind == ctxmenu_model.IK_SUB {
+                var c: usize = 0
+                var j: usize = 0
+                while j < (*m).n {
+                    if (*m).items[j].parent == i && (*m).items[j].kind != ctxmenu_model.IK_SEP
+                    && (*m).items[j].kind != (0 as u32) {
+                        c = c + 1
+                    }
+                    j = j + 1
+                }
+                (*m).items[i].kids = c
+                if c == 0 {
+                    (*m).items[i].kind = 0 as u32
+                    ctxmenu_model.bump(m, ctxmenu_model.ST_PRUNED)
+                }
+            }
+            i = i + 1
+        }
+        // the labels, once, into the arena
+        i = 0
+        while i < (*m).n {
+            if (*m).items[i].kind == ctxmenu_model.IK_ACTION {
+                finish_label(m, i, action.act_label(r, (*m).items[i].act))
+            } else if (*m).items[i].kind == ctxmenu_model.IK_SUB {
+                finish_label(m, i, action.act_tr(r, (*m).items[i].raw))
+            }
+            i = i + 1
+        }
+        emit_level(m, ctxmenu_model.NONE, ctxmenu_model.NONE)
+        let top: usize = (*m).nf
+        var s: usize = 0
+        while s < top {
+            let it: usize = (*m).fin[s]
+            if it != ctxmenu_model.NONE && (*m).items[it].kind == ctxmenu_model.IK_SUB {
+                emit_level(m, it, s)
+            }
+            s = s + 1
+        }
+        return (*m).nf
+    }
+}

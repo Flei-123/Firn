@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/ctxmenu/ctxmenu_state.fi -- focus, open submenus, closing, hover timing
+// Part of the fui.ctxmenu split; the public door is lib/fui/ctxmenu.fi (see lib/fui/ctxmenu/README.md).
+
+import fui.ctxmenu.ctxmenu_items
+import fui.ctxmenu.ctxmenu_model
+import fui.ctxmenu.ctxmenu_request
+
+// ============================================================ THE STATE
+
+fn ctx_selected(m: *mut ctxmenu_model.Ctxm) -> usize { unsafe { return (*m).cx.selected } }
+fn ctx_is_open(m: *mut ctxmenu_model.Ctxm) -> bool { unsafe { return (*m).open } }
+fn ctx_depth(m: *mut ctxmenu_model.Ctxm) -> usize { unsafe { return (*m).depth } }
+fn ctx_source(m: *mut ctxmenu_model.Ctxm) -> u32 { unsafe { return (*m).source } }
+fn ctx_touch(m: *mut ctxmenu_model.Ctxm) -> bool { unsafe { return (*m).touch } }
+fn ctx_anchor_x(m: *mut ctxmenu_model.Ctxm) -> f64 { unsafe { return (*m).ax } }
+fn ctx_anchor_y(m: *mut ctxmenu_model.Ctxm) -> f64 { unsafe { return (*m).ay } }
+fn ctx_anchor_alt(m: *mut ctxmenu_model.Ctxm) -> f64 { unsafe { return (*m).ay_alt } }
+
+// Move the place the menu was asked at (the menu moved from the screen into the
+// page, or the other way round).
+fn ctx_set_anchor(m: *mut ctxmenu_model.Ctxm, x: f64, y: f64, ay_alt: f64) {
+    unsafe {
+        (*m).ax = x
+        (*m).ay = y
+        (*m).ay_alt = ay_alt
+        (*m).changed = true
+    }
+}
+fn ctx_target(m: *mut ctxmenu_model.Ctxm) -> usize { unsafe { return (*m).target } }
+fn ctx_last_ran(m: *mut ctxmenu_model.Ctxm) -> usize { unsafe { return (*m).last_ran } }
+fn ctx_last_reason(m: *mut ctxmenu_model.Ctxm) -> u32 { unsafe { return (*m).last_reason } }
+fn ctx_ran_count(m: *mut ctxmenu_model.Ctxm) -> u64 { unsafe { return (*m).ran } }
+fn ctx_open_count(m: *mut ctxmenu_model.Ctxm) -> u64 { unsafe { return (*m).opened } }
+fn ctx_locked(m: *mut ctxmenu_model.Ctxm) -> bool { unsafe { return (*m).locked } }
+
+// The focused slot of level `lv` (0 = the menu), NONE for none.
+fn ctx_focus(m: *mut ctxmenu_model.Ctxm, lv: usize) -> usize {
+    unsafe {
+        if lv >= 3 { return ctxmenu_model.NONE }
+        return (*m).foc[lv]
+    }
+}
+
+// The submenu header that opened level `lv` (lv >= 1).
+fn ctx_open_path(m: *mut ctxmenu_model.Ctxm, lv: usize) -> usize {
+    unsafe {
+        if lv >= 3 || lv >= (*m).depth { return ctxmenu_model.NONE }
+        return (*m).path[lv]
+    }
+}
+
+fn ctx_set_focus(m: *mut ctxmenu_model.Ctxm, lv: usize, s: usize) {
+    unsafe {
+        if lv < 3 {
+            if (*m).foc[lv] != s {
+                (*m).foc[lv] = s
+                (*m).changed = true
+            }
+        }
+    }
+}
+
+fn ctx_mark_changed(m: *mut ctxmenu_model.Ctxm) { unsafe { (*m).changed = true } }
+fn ctx_changed(m: *mut ctxmenu_model.Ctxm) -> bool { unsafe { return (*m).changed } }
+fn ctx_clear_changed(m: *mut ctxmenu_model.Ctxm) { unsafe { (*m).changed = false } }
+
+fn level_parent(m: *mut ctxmenu_model.Ctxm, lv: usize) -> usize {
+    unsafe {
+        if lv == 0 { return ctxmenu_model.NONE }
+        return (*m).path[lv]
+    }
+}
+
+// The level a slot lives on, NONE when its level is not open.
+fn level_of(m: *mut ctxmenu_model.Ctxm, s: usize) -> usize {
+    unsafe {
+        if s >= (*m).nf { return ctxmenu_model.NONE }
+        let p: usize = (*m).finp[s]
+        if p == ctxmenu_model.NONE { return 0 }
+        var lv: usize = 1
+        while lv < (*m).depth {
+            if (*m).path[lv] == p { return lv }
+            lv = lv + 1
+        }
+        return ctxmenu_model.NONE
+    }
+}
+
+fn first_slot(m: *mut ctxmenu_model.Ctxm, parent: usize) -> usize {
+    unsafe {
+        var s: usize = 0
+        while s < (*m).nf {
+            if (*m).finp[s] == parent && ctxmenu_items.menu_kind(m, s) != ctxmenu_model.IK_SEP { return s }
+            s = s + 1
+        }
+        return ctxmenu_model.NONE
+    }
+}
+
+fn last_slot(m: *mut ctxmenu_model.Ctxm, parent: usize) -> usize {
+    unsafe {
+        var r: usize = ctxmenu_model.NONE
+        var s: usize = 0
+        while s < (*m).nf {
+            if (*m).finp[s] == parent && ctxmenu_items.menu_kind(m, s) != ctxmenu_model.IK_SEP { r = s }
+            s = s + 1
+        }
+        return r
+    }
+}
+
+// The next (dir > 0) or previous (dir < 0) entry of the level after `from`,
+// separators skipped, wrapping around. NONE when the level is empty.
+fn step_slot(m: *mut ctxmenu_model.Ctxm, parent: usize, from: usize, dir: i64) -> usize {
+    unsafe {
+        if from == ctxmenu_model.NONE {
+            if dir > 0 { return first_slot(m, parent) }
+            return last_slot(m, parent)
+        }
+        var s: usize = from
+        var guard: usize = 0
+        while guard < (*m).nf + 1 {
+            if dir > 0 {
+                s = s + 1
+                if s >= (*m).nf { s = 0 }
+            } else {
+                if s == 0 { s = (*m).nf }
+                s = s - 1
+            }
+            if (*m).finp[s] == parent && ctxmenu_items.menu_kind(m, s) != ctxmenu_model.IK_SEP { return s }
+            guard = guard + 1
+        }
+        return from
+    }
+}
+
+// CLOSE the menu. The app's on_close hook hears the reason (it gives the
+// focus back to the node the menu was about).
+fn ctx_close(m: *mut ctxmenu_model.Ctxm, reason: u32) -> u32 {
+    unsafe {
+        if !(*m).open { return ctxmenu_model.CR_NONE }
+        (*m).open = false
+        (*m).depth = 0
+        (*m).pend_open = ctxmenu_model.NONE
+        (*m).pend_close_level = ctxmenu_model.NONE
+        (*m).last_reason = reason
+        (*m).changed = true
+        let f: fn(u64, u32) = (*m).on_close
+        f((*m).close_ud, reason)
+        return ctxmenu_model.CR_CLOSED | ctxmenu_model.CR_REPAINT
+    }
+}
+
+// Close only the DEEPEST submenu (Esc, Left); the menu itself when it is the
+// only level left.
+fn ctx_close_level(m: *mut ctxmenu_model.Ctxm) -> u32 {
+    unsafe {
+        if !(*m).open { return ctxmenu_model.CR_NONE }
+        if (*m).depth > 1 {
+            (*m).depth = (*m).depth - 1
+            (*m).pend_open = ctxmenu_model.NONE
+            (*m).pend_close_level = ctxmenu_model.NONE
+            (*m).changed = true
+            return ctxmenu_model.CR_CONSUMED | ctxmenu_model.CR_REPAINT
+        }
+        return ctx_close(m, ctxmenu_model.CLOSE_ESC) | ctxmenu_model.CR_CONSUMED
+    }
+}
+
+fn ctx_focus_lost(m: *mut ctxmenu_model.Ctxm) -> u32 {
+    return ctx_close(m, ctxmenu_model.CLOSE_FOCUS)
+}
+
+// The window moved, was resized, minimised or another window came on top.
+fn ctx_window_changed(m: *mut ctxmenu_model.Ctxm) -> u32 {
+    return ctx_close(m, ctxmenu_model.CLOSE_WINDOW)
+}
+
+// THE SCREEN LOCK (OrientOS lockseal): while locked no menu opens, and one
+// that is open closes at once. Nothing may stand above the lock.
+fn ctx_set_locked(m: *mut ctxmenu_model.Ctxm, on: bool) -> u32 {
+    unsafe {
+        (*m).locked = on
+        if on { return ctx_close(m, ctxmenu_model.CLOSE_LOCK) }
+        return ctxmenu_model.CR_NONE
+    }
+}
+
+// OPEN the submenu of header slot `h`; levels below its own level are
+// replaced. `focus_first`: keyboard (Right/Enter) puts the focus in it.
+fn ctx_open_sub(m: *mut ctxmenu_model.Ctxm, h: usize, focus_first: bool) -> bool {
+    unsafe {
+        if !(*m).open || ctxmenu_items.menu_kind(m, h) != ctxmenu_model.IK_SUB || !menu_enabled_sub(m, h) {
+            return false
+        }
+        let lv: usize = level_of(m, h)
+        if lv == ctxmenu_model.NONE || lv + 1 >= ctxmenu_model.SUB_DEPTH { return false }
+        (*m).depth = lv + 2
+        (*m).path[lv + 1] = h
+        (*m).foc[lv] = h
+        (*m).foc[lv + 1] = ctxmenu_model.NONE
+        if focus_first {
+            (*m).foc[lv + 1] = first_slot(m, h)
+        }
+        (*m).pend_open = ctxmenu_model.NONE
+        (*m).pend_close_level = ctxmenu_model.NONE
+        (*m).changed = true
+        if focus_first { ctxmenu_request.say_focus(m, lv + 1) }
+        return true
+    }
+}
+
+// A submenu header is as enabled as it has an enabled child; one whose
+// children are all disabled still opens (the user sees why).
+fn menu_enabled_sub(m: *mut ctxmenu_model.Ctxm, h: usize) -> bool {
+    return true
+}
+
+// HOVER: the pointer is over slot `s` (NONE = over no entry: nothing
+// changes, as in Windows -- the highlight stays). Starts the delay of a
+// submenu and the delay of closing one the pointer has left.
+fn ctx_hover(m: *mut ctxmenu_model.Ctxm, s: usize, now: i64) -> u32 {
+    unsafe {
+        if !(*m).open || s == ctxmenu_model.NONE || ctxmenu_items.menu_kind(m, s) == ctxmenu_model.IK_SEP { return ctxmenu_model.CR_NONE }
+        let lv: usize = level_of(m, s)
+        if lv == ctxmenu_model.NONE { return ctxmenu_model.CR_NONE }
+        var ch: u32 = ctxmenu_model.CR_CONSUMED
+        if (*m).foc[lv] != s {
+            (*m).foc[lv] = s
+            (*m).changed = true
+            ch = ch | ctxmenu_model.CR_REPAINT
+        }
+        let deeper: bool = (*m).depth > lv + 1
+        let is_open_header: bool = deeper && (*m).path[lv + 1] == s
+        if deeper {
+            if is_open_header {
+                (*m).pend_close_level = ctxmenu_model.NONE
+                (*m).pend_open = ctxmenu_model.NONE
+            } else {
+                (*m).pend_close_level = lv
+                (*m).pend_close_at = now + ctxmenu_model.CLOSE_MS
+            }
+        }
+        // being in a deeper level keeps it
+        if (*m).pend_close_level != ctxmenu_model.NONE && lv > (*m).pend_close_level {
+            (*m).pend_close_level = ctxmenu_model.NONE
+        }
+        if ctxmenu_items.menu_kind(m, s) == ctxmenu_model.IK_SUB && !is_open_header {
+            (*m).pend_open = s
+            (*m).pend_open_at = now + ctxmenu_model.OPEN_MS
+        } else if (*m).pend_open != ctxmenu_model.NONE && (*m).pend_open != s {
+            (*m).pend_open = ctxmenu_model.NONE
+        }
+        return ch
+    }
+}
+
+// THE CLOCK: opens the submenu whose delay ran out, closes the levels whose
+// delay ran out.
+fn ctx_tick(m: *mut ctxmenu_model.Ctxm, now: i64) -> u32 {
+    unsafe {
+        if !(*m).open { return ctxmenu_model.CR_NONE }
+        var ch: u32 = ctxmenu_model.CR_NONE
+        if (*m).pend_close_level != ctxmenu_model.NONE && now >= (*m).pend_close_at {
+            let keep: usize = (*m).pend_close_level + 1
+            (*m).pend_close_level = ctxmenu_model.NONE
+            if (*m).depth > keep {
+                (*m).depth = keep
+                (*m).changed = true
+                ch = ch | ctxmenu_model.CR_REPAINT
+            }
+        }
+        if (*m).pend_open != ctxmenu_model.NONE && now >= (*m).pend_open_at {
+            let h: usize = (*m).pend_open
+            (*m).pend_open = ctxmenu_model.NONE
+            if ctx_open_sub(m, h, false) { ch = ch | ctxmenu_model.CR_REPAINT }
+        }
+        return ch
+    }
+}
+
+// How long the loop may sleep until a pending open/close is due; -1 = no
+// deadline. (fuiwirt's host_wait_ms takes the smaller of this and its own.)
+fn ctx_pending_ms(m: *mut ctxmenu_model.Ctxm, now: i64) -> i64 {
+    unsafe {
+        if !(*m).open { return 0 - 1 }
+        var best: i64 = 0 - 1
+        if (*m).pend_open != ctxmenu_model.NONE {
+            best = (*m).pend_open_at - now
+        }
+        if (*m).pend_close_level != ctxmenu_model.NONE {
+            let d: i64 = (*m).pend_close_at - now
+            if best < 0 || d < best { best = d }
+        }
+        if best < 0 && ((*m).pend_open != ctxmenu_model.NONE || (*m).pend_close_level != ctxmenu_model.NONE) {
+            best = 0
+        }
+        return best
+    }
+}

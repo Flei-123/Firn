@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/ctxmenu/ctxmenu_input.fi -- activation, keys and type-ahead
+// Part of the fui.ctxmenu split; the public door is lib/fui/ctxmenu.fi (see lib/fui/ctxmenu/README.md).
+
+import fui.action
+import fui.ctxmenu.ctxmenu_items
+import fui.ctxmenu.ctxmenu_model
+import fui.ctxmenu.ctxmenu_request
+import fui.ctxmenu.ctxmenu_state
+
+// ACTIVATE slot `s`: a submenu opens (focus in it), an action CLOSES the menu
+// first (so the focus is back on the target when the handler runs) and then
+// runs; a disabled entry does nothing and the menu stays.
+fn ctx_activate(m: *mut ctxmenu_model.Ctxm, s: usize) -> u32 {
+    unsafe {
+        if !(*m).open || s >= (*m).nf { return ctxmenu_model.CR_NONE }
+        let k: u32 = ctxmenu_items.menu_kind(m, s)
+        if k == ctxmenu_model.IK_SEP { return ctxmenu_model.CR_CONSUMED }
+        if k == ctxmenu_model.IK_SUB {
+            if ctxmenu_state.ctx_open_sub(m, s, true) { return ctxmenu_model.CR_CONSUMED | ctxmenu_model.CR_REPAINT }
+            return ctxmenu_model.CR_CONSUMED
+        }
+        if !ctxmenu_items.menu_enabled(m, s) { return ctxmenu_model.CR_CONSUMED }
+        let act: usize = ctxmenu_items.menu_act(m, s)
+        var cx: action.ActCtx = (*m).cx
+        let c: u32 = ctxmenu_state.ctx_close(m, ctxmenu_model.CLOSE_RAN)
+        let r: *mut action.Actions = ctxmenu_model.ctxm_actions(m)
+        var ran: u32 = ctxmenu_model.CR_NONE
+        if r as u64 != 0 && action.act_run(r, act, &cx) {
+            ran = ctxmenu_model.CR_RAN
+        }
+        (*m).last_ran = act
+        (*m).ran = (*m).ran + 1
+        return c | ran | ctxmenu_model.CR_CONSUMED
+    }
+}
+
+// A PRESS at slot `s`; NONE = outside every open level. Outside closes the
+// menu AND lets the press through (CR_PASS), so a right click on another
+// element opens ITS menu in one go -- like Windows.
+fn ctx_press(m: *mut ctxmenu_model.Ctxm, s: usize, now: i64) -> u32 {
+    unsafe {
+        if !(*m).open { return ctxmenu_model.CR_NONE }
+        if s == ctxmenu_model.NONE {
+            return ctxmenu_state.ctx_close(m, ctxmenu_model.CLOSE_OUTSIDE) | ctxmenu_model.CR_PASS
+        }
+        if ctxmenu_items.menu_kind(m, s) == ctxmenu_model.IK_SEP { return ctxmenu_model.CR_CONSUMED }
+        let lv: usize = ctxmenu_state.level_of(m, s)
+        if lv != ctxmenu_model.NONE {
+            (*m).foc[lv] = s
+        }
+        return ctx_activate(m, s)
+    }
+}
+
+fn lower(b: u8) -> u8 {
+    if b >= (65 as u8) && b <= (90 as u8) { return b + (32 as u8) }
+    return b
+}
+
+fn label_starts(m: *mut ctxmenu_model.Ctxm, s: usize, len: usize) -> bool {
+    unsafe {
+        let l: str = ctxmenu_items.menu_label(m, s)
+        if l.n < len { return false }
+        var i: usize = 0
+        while i < len {
+            if lower(*((l.p as u64 + i as u64) as *mut u8)) != (*m).ta[i] { return false }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+// A CHARACTER typed into the open menu: a MNEMONIC letter activates its
+// entry (when two entries share the letter, it cycles between them), any
+// other text TYPES AHEAD -- the first entry whose label starts with the
+// letters typed within TYPEAHEAD_MS gets the focus. (The menu always
+// consumes characters: it is modal.)
+fn ctx_char(m: *mut ctxmenu_model.Ctxm, cp: u32, now: i64) -> u32 {
+    unsafe {
+        if !(*m).open { return ctxmenu_model.CR_NONE }
+        if cp < 33 as u32 { return ctxmenu_model.CR_CONSUMED }
+        let lv: usize = (*m).depth - 1
+        let parent: usize = ctxmenu_state.level_parent(m, lv)
+        let u: u32 = action.key_logical(cp)
+        // the mnemonic
+        var hits: usize = 0
+        var first: usize = ctxmenu_model.NONE
+        var after: usize = ctxmenu_model.NONE
+        var s: usize = 0
+        while s < (*m).nf {
+            if (*m).finp[s] == parent && ctxmenu_items.menu_kind(m, s) != ctxmenu_model.IK_SEP
+            && ctxmenu_items.menu_mnemonic(m, s) == u {
+                hits = hits + 1
+                if first == ctxmenu_model.NONE { first = s }
+                if after == ctxmenu_model.NONE && (*m).foc[lv] != ctxmenu_model.NONE && s > (*m).foc[lv] { after = s }
+            }
+            s = s + 1
+        }
+        if hits == 1 {
+            (*m).foc[lv] = first
+            return ctx_activate(m, first)
+        }
+        if hits > 1 {
+            var pick: usize = after
+            if pick == ctxmenu_model.NONE { pick = first }
+            (*m).foc[lv] = pick
+            (*m).changed = true
+            ctxmenu_request.say_focus(m, lv)
+            return ctxmenu_model.CR_CONSUMED | ctxmenu_model.CR_REPAINT
+        }
+        // typeahead
+        if now - (*m).ta_at > ctxmenu_model.TYPEAHEAD_MS { (*m).nta = 0 }
+        (*m).ta_at = now
+        if cp < 128 as u32 && (*m).nta < 15 {
+            (*m).ta[(*m).nta] = lower(cp as u8)
+            (*m).nta = (*m).nta + 1
+        }
+        let from: usize = (*m).foc[lv]
+        // one letter: look AFTER the focus (so the same letter cycles);
+        // more letters: from the focus itself (so it can stay)
+        var found: usize = ctxmenu_model.NONE
+        var guard: usize = 0
+        var cur: usize = from
+        if (*m).nta > 1 && from != ctxmenu_model.NONE {
+            if label_starts(m, from, (*m).nta) { found = from }
+        }
+        while found == ctxmenu_model.NONE && guard < (*m).nf {
+            cur = ctxmenu_state.step_slot(m, parent, cur, 1)
+            if cur == ctxmenu_model.NONE { guard = (*m).nf } else if label_starts(m, cur, (*m).nta) {
+                found = cur
+            }
+            guard = guard + 1
+        }
+        if found != ctxmenu_model.NONE && found != (*m).foc[lv] {
+            (*m).foc[lv] = found
+            (*m).changed = true
+            ctxmenu_request.say_focus(m, lv)
+            return ctxmenu_model.CR_CONSUMED | ctxmenu_model.CR_REPAINT
+        }
+        return ctxmenu_model.CR_CONSUMED
+    }
+}
+
+// A KEY (an action.SK_* logical key) while the menu is open. The menu is
+// modal: every key is consumed, the page behind never sees one.
+fn ctx_key(m: *mut ctxmenu_model.Ctxm, key: u32, mods: u32) -> u32 {
+    unsafe {
+        if !(*m).open { return ctxmenu_model.CR_NONE }
+        let lv: usize = (*m).depth - 1
+        let parent: usize = ctxmenu_state.level_parent(m, lv)
+        let ch: u32 = ctxmenu_model.CR_CONSUMED
+        if key == action.SK_DOWN || key == action.SK_UP {
+            var d: i64 = 1
+            if key == action.SK_UP { d = 0 - 1 }
+            (*m).foc[lv] = ctxmenu_state.step_slot(m, parent, (*m).foc[lv], d)
+            (*m).changed = true
+            ctxmenu_request.say_focus(m, lv)
+            return ch | ctxmenu_model.CR_REPAINT
+        }
+        if key == action.SK_HOME || key == action.SK_PAGE_UP {
+            (*m).foc[lv] = ctxmenu_state.first_slot(m, parent)
+            (*m).changed = true
+            ctxmenu_request.say_focus(m, lv)
+            return ch | ctxmenu_model.CR_REPAINT
+        }
+        if key == action.SK_END || key == action.SK_PAGE_DOWN {
+            (*m).foc[lv] = ctxmenu_state.last_slot(m, parent)
+            (*m).changed = true
+            ctxmenu_request.say_focus(m, lv)
+            return ch | ctxmenu_model.CR_REPAINT
+        }
+        if key == action.SK_RIGHT {
+            let f: usize = (*m).foc[lv]
+            if f != ctxmenu_model.NONE && ctxmenu_items.menu_kind(m, f) == ctxmenu_model.IK_SUB {
+                if ctxmenu_state.ctx_open_sub(m, f, true) { return ch | ctxmenu_model.CR_REPAINT }
+            }
+            return ch
+        }
+        if key == action.SK_LEFT {
+            if (*m).depth > 1 {
+                (*m).depth = (*m).depth - 1
+                (*m).changed = true
+                return ch | ctxmenu_model.CR_REPAINT
+            }
+            return ch
+        }
+        if key == action.SK_ESCAPE {
+            return ctxmenu_state.ctx_close_level(m) | ch
+        }
+        if key == action.SK_ENTER || key == action.SK_SPACE {
+            let f: usize = (*m).foc[lv]
+            if f == ctxmenu_model.NONE { return ch }
+            return ctx_activate(m, f) | ch
+        }
+        if key == action.SK_TAB || key == action.SK_MENU || key == action.SK_F10 {
+            return ctxmenu_state.ctx_close(m, ctxmenu_model.CLOSE_TAB) | ch
+        }
+        return ch
+    }
+}
