@@ -56,8 +56,8 @@ action.act_danger(reg, d)                                   // last in the menu,
 * `ActCtx` (target node, key, how many selected, source, modifiers, position, row key) is what every state
   function and handler gets: the same action behaves the same from a menu, a shortcut and the bus.
 * **Labels** go through (1) a translator hook (`appkit.texts.tr` fits), (2) a built-in catalog, (3) the key
-  itself; `&` marks the mnemonic letter, `&&` a literal `&`. The standard entries' English and German texts
-  are `lib/fui/locale/ctx.en.opmsg` / `ctx.de.opmsg` (`key = text`), embedded with `__include_str`.
+  itself; `&` marks the mnemonic letter, `&&` a literal `&`. The built-in catalog is `fui.uistr`, the one
+  catalogue of the toolkit: `lib/fui/locale/ui.{en,de,ar}.opmsg` (`key = text`), embedded with `__include_str`.
 * **The bus**: `action.act_manifest(reg, "Title", buf, cap)` writes the `ACTIONS` file in the format of
   `docs/ACTION-BUS.md` section 3 (`manifest 1`, `app`, `title`, `action <app>.<verb> <read|write|critical> "..."`).
   `action.act_run_bus(reg, "notes.copy", cx)` is what the OrientOS broker calls after its rights check --
