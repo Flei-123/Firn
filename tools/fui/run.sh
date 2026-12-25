@@ -722,6 +722,8 @@ echo
 echo "== W1. SCREEN MOTION: hover fade, lift, focus ring, caret blink + wake-up, page fade-up =="
 build screenanim
 "$W/screenanim"
+build themefollow
+"$W/themefollow"
 
 echo
 echo "== 18g. ORPHANED TRANSITION ENTRIES ARE GIVEN BACK (r115) =="
