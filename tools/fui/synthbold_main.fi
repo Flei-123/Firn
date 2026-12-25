@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/synthbold_main.fi -- synthetic bold in the painter (r688).
+//
+//     synthbold <regular.ttf>
+//
+// Pictures at 96 px: a stem gains the wanted weight in x and in y, a slanted
+// edge stays straight, the terminals have no stair steps (what shifted copies
+// left there), and the bold ink is the regular ink grown: no holes, no spikes.
+// At 14-20 px the gaps of "i" and "=" stay open and the ink is dark enough.
+// The point geometry is tested in embolden_main.fi.
+import std.rt
+import paint.canvas
+import font.metrics
+import fui.painter
+import expect_range
+
+const FONTSET_BYTES: usize = 4096
+const CW: usize = 300
+const CH: usize = 180
+const SIZE: f64 = 96.0
+const PEN_X: f64 = 40.0
+const BASE_Y: f64 = 130.0
+const GROW_X: usize = 8 // 0.085 em at 96 px = 8.16 px
+const GROW_Y: usize = 4 // 1/24 em at 96 px, whole rows
+const SMALL_INK_MIN: i64 = 143 // 0.07 em gave 138..141
+const SMALL_INK_MAX: i64 = 153
+const REVERSAL: i64 = 45 // smallest turn of an edge that counts, 1/100 px
+
+// ---------------------------------------------------------------- pictures
+
+fn load_set(path: u64) -> u64 {
+    var fbuf: rt.Buf = rt.buf_new()
+    if !rt.read_file(path, &fbuf) {
+        return 0
+    }
+    let fsp: *mut metrics.FontSet = rt.heap_alloc(FONTSET_BYTES) as *mut metrics.FontSet
+    unsafe {
+        *fsp = metrics.fontset_new()
+        if !metrics.fontset_load(fsp, fbuf.ptr as *mut u8, fbuf.len) {
+            return 0
+        }
+    }
+    return fsp as u64
+}
+
+struct Stage { cv: canvas.Canvas, z: painter.Painter }
+
+// Draws `t` white on black and returns the coverage (0..255) per pixel.
+fn render(st: *mut Stage, t: str, weight: usize) -> u64 {
+    return render_at(st, t, weight, SIZE)
+}
+
+fn render_at(st: *mut Stage, t: str, weight: usize, size: f64) -> u64 {
+    let cov: u64 = rt.heap_alloc(CW * CH)
+    unsafe {
+        canvas.canvas_clear(&(*st).cv, 0xff000000 as u32)
+        var r: painter.TextRun = painter.run_set_weight(painter.run_new(size), weight)
+        painter.run_draw(&(*st).z, &r, PEN_X, BASE_Y, 0.0, 0xffffffff as u32, t.p as u64, t.n, 0 as u32)
+        var y: usize = 0
+        while y < CH {
+            var x: usize = 0
+            while x < CW {
+                *((cov + (y * CW + x) as u64) as *mut u8) = (canvas.canvas_get(&(*st).cv, x, y) & 255 as u32) as u8
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    return cov
+}
+
+fn at(cov: u64, x: usize, y: usize) -> i64 {
+    unsafe {
+        let v: u8 = *((cov + (y * CW + x) as u64) as *mut u8)
+        return v as i64
+    }
+}
+
+// The ink of one row / column in 1/100 pixel.
+fn row_ink(cov: u64, y: usize) -> i64 {
+    var sum: i64 = 0
+    var x: usize = 0
+    while x < CW {
+        sum = sum + at(cov, x, y)
+        x = x + 1
+    }
+    return sum * 100 / 255
+}
+
+fn column_ink(cov: u64, x: usize) -> i64 {
+    var sum: i64 = 0
+    var y: usize = 0
+    while y < CH {
+        sum = sum + at(cov, x, y)
+        y = y + 1
+    }
+    return sum * 100 / 255
+}
+
+// The widest column ink: the height of a horizontal bar.
+fn bar_height(cov: u64) -> i64 {
+    var best: i64 = 0
+    var x: usize = 0
+    while x < CW {
+        let h: i64 = column_ink(cov, x)
+        if h > best {
+            best = h
+        }
+        x = x + 1
+    }
+    return best
+}
+
+fn check_weight(st: *mut Stage) {
+    let mid: usize = (BASE_Y - SIZE * 0.3) as usize
+    let thin: u64 = render(st, "l", 400)
+    let fat: u64 = render(st, "l", 700)
+    // 0.085 * 96 = 8.16 px wider
+    expect_range.expect(10, row_ink(fat, mid) - row_ink(thin, mid), 770, 860)
+    // 4 whole rows taller
+    expect_range.expect(11, bar_height(render(st, "-", 700)) - bar_height(render(st, "-", 400)), 370, 430)
+}
+
+// Left edge of the leftmost ink in row `y`, in 1/100 pixel.
+fn left_edge(cov: u64, y: usize) -> i64 {
+    var x: usize = 0
+    while x < CW && at(cov, x, y) == 0 {
+        x = x + 1
+    }
+    var part: i64 = 0
+    while x < CW && at(cov, x, y) < 255 {
+        part = part + at(cov, x, y)
+        x = x + 1
+    }
+    return (x as i64) * 100 - part * 100 / 255
+}
+
+// Along the stroke of "/" every row advances by the same step.
+fn check_slanted_edge(st: *mut Stage) {
+    let cov: u64 = render(st, "/", 700)
+    let top: usize = (BASE_Y - SIZE * 0.6) as usize
+    let rows: usize = (SIZE * 0.5) as usize
+    let step: i64 = (left_edge(cov, top) - left_edge(cov, top + rows)) / (rows as i64)
+    var worst: i64 = 0
+    var i: usize = 0
+    while i < rows {
+        var off: i64 = left_edge(cov, top + i) - left_edge(cov, top + i + 1) - step
+        if off < 0 {
+            off = 0 - off
+        }
+        if off > worst {
+            worst = off
+        }
+        i = i + 1
+    }
+    expect_range.expect(12, step, 20, 80)
+    expect_range.expect(13, worst, 0, 25)
+}
+
+// Where the first ink run of a column ends, scanned from the top (or from the
+// bottom), in 1/100 pixel; -1 for an empty column.
+fn inner_edge(cov: u64, x: usize, from_bottom: bool) -> i64 {
+    var i: usize = 0
+    var inked: bool = false
+    while i < CH {
+        var y: usize = i
+        if from_bottom {
+            y = CH - 1 - i
+        }
+        let v: i64 = at(cov, x, y)
+        if v >= 128 {
+            inked = true
+        } else if inked {
+            return (i as i64) * 100 + v * 100 / 255
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// How often that edge turns around (by more than REVERSAL), column after
+// column. A smooth glyph turns a few times; stair steps add many turns.
+fn reversals(cov: u64, from_bottom: bool) -> i64 {
+    var turns: i64 = 0
+    var dir: i64 = 0
+    var peak: i64 = 0 - 1
+    var x: usize = 0
+    while x < CW {
+        let v: i64 = inner_edge(cov, x, from_bottom)
+        if v < 0 || peak < 0 {
+            dir = 0
+            peak = v
+        } else if dir == 0 {
+            if v > peak + REVERSAL {
+                dir = 1
+                peak = v
+            } else if v < peak - REVERSAL {
+                dir = 0 - 1
+                peak = v
+            }
+        } else if (v - peak) * dir >= 0 {
+            peak = v
+        } else if (peak - v) * dir > REVERSAL {
+            turns = turns + 1
+            dir = 0 - dir
+            peak = v
+        }
+        x = x + 1
+    }
+    return turns
+}
+
+// The arms of s, r, a and C end in shallow terminals, where shifted copies
+// left a comb of small teeth. Bold must turn no more often than regular.
+fn check_terminals(st: *mut Stage) {
+    let t: str = "sraC"
+    let thin: u64 = render(st, t, 400)
+    let fat: u64 = render(st, t, 700)
+    expect_range.expect(14, reversals(fat, false) - reversals(thin, false), 0 - 4, 3)
+    expect_range.expect(15, reversals(fat, true) - reversals(thin, true), 0 - 4, 3)
+}
+
+// The strongest coverage in row `y`.
+fn row_peak(cov: u64, y: usize) -> i64 {
+    var best: i64 = 0
+    var x: usize = 0
+    while x < CW {
+        if at(cov, x, y) > best {
+            best = at(cov, x, y)
+        }
+        x = x + 1
+    }
+    return best
+}
+
+// Small text: a row that is a gap in the regular glyph (under the dot of "i",
+// inside "=") stays a gap in bold. A bold that grows a whole row upwards there
+// turns "i" into "l".
+fn check_small_gaps(st: *mut Stage, id: i64, t: str, size: f64) {
+    let thin: u64 = render_at(st, t, 400, size)
+    let fat: u64 = render_at(st, t, 700, size)
+    var closed: i64 = 0
+    var y: usize = 0
+    while y < CH {
+        if row_peak(thin, y) < 128 && row_peak(fat, y) >= 192 {
+            closed = closed + 1
+        }
+        y = y + 1
+    }
+    expect_range.expect(id, closed, 0, 0)
+}
+
+// The sum of all coverage, in pixels.
+fn total_ink(cov: u64) -> i64 {
+    var sum: i64 = 0
+    var y: usize = 0
+    while y < CH {
+        sum = sum + row_ink(cov, y)
+        y = y + 1
+    }
+    return sum / 100
+}
+
+// Small bold text is dark enough: a floor under its ink, as a percentage of the
+// regular ink (measured with DejaVu: 146..150). The ceiling stops a weight that
+// fills counters.
+fn check_small_ink(st: *mut Stage, id: i64, size: f64) {
+    let t: str = "Quick tip: boxes 0689"
+    let thin: i64 = total_ink(render_at(st, t, 400, size))
+    let fat: i64 = total_ink(render_at(st, t, 700, size))
+    expect_range.expect(id, fat * 100 / thin, SMALL_INK_MIN, SMALL_INK_MAX)
+}
+
+// The highest regular coverage that a growth of (dx, dy) in
+// 0..GROW_X x 0..GROW_Y brings to (x, y).
+fn swept(cov: u64, x: usize, y: usize) -> i64 {
+    var best: i64 = 0
+    var dy: usize = 0
+    while dy <= GROW_Y {
+        var dx: usize = 0
+        while dx <= GROW_X {
+            if x >= dx && y + dy < CH {
+                let v: i64 = at(cov, x - dx, y + dy)
+                if v > best {
+                    best = v
+                }
+            }
+            dx = dx + 1
+        }
+        dy = dy + 1
+    }
+    return best
+}
+
+// True when every pixel around (x, y) has `inside` as its swept state.
+fn swept_around(cov: u64, x: usize, y: usize, inside: bool) -> bool {
+    var j: usize = 0
+    while j < 3 {
+        var i: usize = 0
+        while i < 3 {
+            if (swept(cov, x + i - 1, y + j - 1) > 127) != inside {
+                return false
+            }
+            i = i + 1
+        }
+        j = j + 1
+    }
+    return true
+}
+
+// Pixels well inside the swept regular glyph that the bold one leaves empty
+// (stair steps, holes), and ink well outside it (spikes).
+fn check_sweep(st: *mut Stage, id: i64, t: str) {
+    let thin: u64 = render(st, t, 400)
+    let fat: u64 = render(st, t, 700)
+    var missing: i64 = 0
+    var extra: i64 = 0
+    var y: usize = 1
+    while y < CH - GROW_Y - 2 {
+        var x: usize = GROW_X + 1
+        while x < CW - 1 {
+            if at(fat, x, y) < 64 && swept_around(thin, x, y, true) {
+                missing = missing + 1
+            }
+            if at(fat, x, y) > 191 && swept_around(thin, x, y, false) {
+                extra = extra + 1
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    expect_range.expect(id, missing, 0, 6)
+    expect_range.expect(id + 1, extra, 0, 6)
+}
+
+fn main(start: u64) -> i32 {
+    if rt.arg_count(start) < 2 {
+        return 2
+    }
+    let m: u64 = load_set(rt.arg_ptr(start, 1))
+    if m == 0 {
+        return 3
+    }
+    var st: Stage = Stage { cv: canvas.canvas_new(), z: painter.painter_new() }
+    if !canvas.canvas_init(&st.cv, CW, CH) || !painter.painter_init(&st.z, &st.cv, CW, 400) {
+        return 4
+    }
+    painter.painter_set_font(&st.z, m)
+    check_weight(&st)
+    check_slanted_edge(&st)
+    check_terminals(&st)
+    check_small_gaps(&st, 40, "i", 14.0)
+    check_small_gaps(&st, 41, "i", 16.0)
+    check_small_gaps(&st, 42, "=", 14.0)
+    check_small_gaps(&st, 43, "i", 20.0)
+    check_small_ink(&st, 50, 14.0)
+    check_small_ink(&st, 51, 16.0)
+    check_small_ink(&st, 52, 20.0)
+    check_sweep(&st, 20, "s")
+    check_sweep(&st, 22, "C")
+    check_sweep(&st, 24, "@")
+    let done: str = "synthbold checks done\n"
+    rt.write_everything(1, done.p as u64, done.n)
+    if expect_range.failures() > 0 {
+        return 1
+    }
+    return 0
+}

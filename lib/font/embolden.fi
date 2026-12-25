@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/embolden.fi -- synthetic bold: move the outline, raster it once.
+//
+// The method of FreeType's FT_Outline_EmboldenXY: every point (on and off
+// curve) moves along the bisector of its two edges. The left and bottom
+// edges stay where they were, so the pen position and the baseline do not
+// change; the glyph grows to the right and, in large text, upwards.
+//
+// Drawing shifted copies instead is NOT an alternative: their union shows
+// stair steps on every slanted edge and only thickens vertical stems.
+
+import font.outline_cells
+
+export { Affine, affine_identity, embolden_glyph, EMBOLDEN_X_EM, EMBOLDEN_Y_EM, FIXED_ONE }
+
+// Growth of stems, as a share of the em. Horizontal bars grow less than
+// vertical ones (FreeType's 1/24), as in a drawn bold face.
+//
+// Horizontal: 0.085 em puts the ink of 14-20 px text at about 92 % of DejaVu
+// Bold. From 0.09 em on a counter fills up at 14 px; advances do not change,
+// so every bit of growth also narrows the gap to the next letter.
+//
+// The vertical growth is in whole pixels, ROUNDED DOWN: none below 24 px. The
+// stem of "i" grows upwards while its dot stays, and in small text one row is
+// the whole gap ("i" reads as "l"). Whole rows also keep a hinted baseline and
+// x-height on pixel rows.
+const EMBOLDEN_X_EM: f64 = 0.085
+const EMBOLDEN_Y_EM: f64 = 1.0 / 24.0
+
+// Keeps a growth of exactly n rows (24 px: 1) from truncating to n - 1.
+const ROW_SLACK: f64 = 0.001
+
+// Points are kept in 1/64 font units while they move, so rounding is invisible.
+const FIXED_ONE: f64 = 64.0
+
+// Cosine of the turn (about 160 degrees) beyond which a miter would shoot off
+// as a spike; such a tip only takes the common offset.
+const SHARP_TURN_COS: f64 = -0.9375
+
+// The transform of `ttf.outline_at`: x' = x*m00 + y*m10 + tdx, y' likewise.
+struct Affine { m00: f64, m01: f64, m10: f64, m11: f64, tdx: f64, tdy: f64 }
+
+struct Edge { ux: f64, uy: f64 }
+
+struct Shift { x: f64, y: f64 }
+
+#[no_gc]
+fn affine_identity() -> Affine {
+    return Affine { m00: 1.0, m01: 0.0, m10: 0.0, m11: 1.0, tdx: 0.0, tdy: 0.0 }
+}
+
+// Embolden one decoded simple glyph in place. The points come out transformed
+// by `at` and scaled by FIXED_ONE: draw them with the identity and scale/64.
+// `ends` is the scratch base (contour ends), `pts` the first point cell.
+#[no_gc]
+#[allow_fp]
+fn embolden_glyph(ends: u64, pts: u64, ncont: usize, upem: f64, px_per_unit: f64, at: Affine) {
+    let npts: usize = (outline_cells.sc_geti(ends, ncont - 1) as usize) + 1
+    to_fixed(pts, npts, at)
+    let area: f64 = signed_area(ends, pts, ncont, npts)
+    if area == 0.0 {
+        return
+    }
+    // TrueType winds outer contours clockwise, PostScript (and a mirrored
+    // component) the other way round; the area tells which way is outwards.
+    let clockwise: bool = area < 0.0
+    let half_x: f64 = upem * EMBOLDEN_X_EM * FIXED_ONE * 0.5
+    let rows: f64 = (upem * EMBOLDEN_Y_EM * px_per_unit + ROW_SLACK) as i32 as f64
+    let half_y: f64 = rows / px_per_unit * FIXED_ONE * 0.5
+    var c: usize = 0
+    var first: usize = 0
+    while c < ncont {
+        let last: usize = outline_cells.sc_geti(ends, c) as usize
+        if last >= first && last < npts {
+            embolden_contour(pts, first, last - first + 1, half_x, half_y, clockwise)
+        }
+        first = last + 1
+        c = c + 1
+    }
+}
+
+#[no_gc]
+#[allow_fp]
+fn to_fixed(pts: u64, npts: usize, at: Affine) {
+    var i: usize = 0
+    while i < npts {
+        let x: f64 = outline_cells.sc_geti(pts, i * 3) as f64
+        let y: f64 = outline_cells.sc_geti(pts, i * 3 + 1) as f64
+        outline_cells.sc_seti(pts, i * 3, round_i32((x * at.m00 + y * at.m10 + at.tdx) * FIXED_ONE))
+        outline_cells.sc_seti(pts, i * 3 + 1, round_i32((x * at.m01 + y * at.m11 + at.tdy) * FIXED_ONE))
+        i = i + 1
+    }
+}
+
+#[no_gc]
+#[allow_fp]
+fn round_i32(v: f64) -> i32 {
+    if v < 0.0 {
+        return (v - 0.5) as i32
+    }
+    return (v + 0.5) as i32
+}
+
+// Twice the signed area of all contours (control polygons): > 0 counter
+// clockwise in the font's y-up space.
+#[no_gc]
+#[allow_fp]
+fn signed_area(ends: u64, pts: u64, ncont: usize, npts: usize) -> f64 {
+    var area: f64 = 0.0
+    var c: usize = 0
+    var first: usize = 0
+    while c < ncont {
+        let last: usize = outline_cells.sc_geti(ends, c) as usize
+        if last >= first && last < npts {
+            var prev: usize = last
+            var i: usize = first
+            while i <= last {
+                let dy: f64 = (outline_cells.sc_geti(pts, i * 3 + 1) as f64) -
+                (outline_cells.sc_geti(pts, prev * 3 + 1) as f64)
+                let sx: f64 = (outline_cells.sc_geti(pts, i * 3) as f64) +
+                (outline_cells.sc_geti(pts, prev * 3) as f64)
+                area = area + dy * sx
+                prev = i
+                i = i + 1
+            }
+        }
+        first = last + 1
+        c = c + 1
+    }
+    return area
+}
+
+#[no_gc]
+fn same_point(pts: u64, a: usize, b: usize) -> bool {
+    return outline_cells.sc_geti(pts, a * 3) == outline_cells.sc_geti(pts, b * 3) &&
+    outline_cells.sc_geti(pts, a * 3 + 1) == outline_cells.sc_geti(pts, b * 3 + 1)
+}
+
+// The offset (from `first`) of a point that differs from its predecessor, so
+// that no run of duplicate points wraps around the start. `n` if all coincide.
+#[no_gc]
+fn run_start(pts: u64, first: usize, n: usize) -> usize {
+    var off: usize = 0
+    while off < n {
+        if !same_point(pts, first + off, first + (off + n - 1) % n) {
+            return off
+        }
+        off = off + 1
+    }
+    return n
+}
+
+#[no_gc]
+#[allow_fp]
+fn edge_between(x0: f64, y0: f64, x1: f64, y1: f64) -> Edge {
+    let dx: f64 = x1 - x0
+    let dy: f64 = y1 - y0
+    let len: f64 = __sqrt(dx * dx + dy * dy)
+    return Edge { ux: dx / len, uy: dy / len }
+}
+
+// The points of one contour are moved in order; duplicates move together.
+// Edges are always measured on the ORIGINAL points, so the predecessor and
+// the first point are remembered before they are overwritten.
+#[no_gc]
+#[allow_fp]
+fn embolden_contour(pts: u64, first: usize, n: usize, half_x: f64, half_y: f64,
+    clockwise: bool) {
+    let start: usize = run_start(pts, first, n)
+    if start == n {
+        return
+    }
+    let before: usize = first + (start + n - 1) % n
+    var px: f64 = outline_cells.sc_geti(pts, before * 3) as f64
+    var py: f64 = outline_cells.sc_geti(pts, before * 3 + 1) as f64
+    let head: usize = first + start
+    let head_x: f64 = outline_cells.sc_geti(pts, head * 3) as f64
+    let head_y: f64 = outline_cells.sc_geti(pts, head * 3 + 1) as f64
+    var done: usize = 0
+    while done < n {
+        let cur: usize = first + (start + done) % n
+        var run: usize = 1
+        while done + run < n && same_point(pts, cur, first + (start + done + run) % n) {
+            run = run + 1
+        }
+        let x: f64 = outline_cells.sc_geti(pts, cur * 3) as f64
+        let y: f64 = outline_cells.sc_geti(pts, cur * 3 + 1) as f64
+        var nx: f64 = head_x
+        var ny: f64 = head_y
+        if done + run < n {
+            let next: usize = first + (start + done + run) % n
+            nx = outline_cells.sc_geti(pts, next * 3) as f64
+            ny = outline_cells.sc_geti(pts, next * 3 + 1) as f64
+        }
+        let s: Shift = corner_shift(edge_between(px, py, x, y), edge_between(x, y, nx, ny),
+            half_x, half_y, clockwise)
+        var k: usize = 0
+        while k < run {
+            let i: usize = first + (start + done + k) % n
+            outline_cells.sc_seti(pts, i * 3, round_i32(x + s.x))
+            outline_cells.sc_seti(pts, i * 3 + 1, round_i32(y + s.y))
+            k = k + 1
+        }
+        px = x
+        py = y
+        done = done + run
+    }
+}
+
+// How far the corner between edge `a` (arriving) and `b` (leaving) moves: the
+// miter, on top of the offset that keeps left and bottom in place.
+//
+// FreeType also cuts the miter where the shorter edge would collapse. That is
+// left out on purpose: at short joint edges (DejaVu "g" and "@", Inter "4" and
+// the yen sign) the cut leaves barbs and split counters, and the growth (0.035
+// em per side) is far narrower than any counter.
+#[no_gc]
+#[allow_fp]
+fn corner_shift(a: Edge, b: Edge, half_x: f64, half_y: f64, clockwise: bool) -> Shift {
+    let turn_cos: f64 = a.ux * b.ux + a.uy * b.uy
+    if turn_cos <= SHARP_TURN_COS {
+        return Shift { x: half_x, y: half_y }
+    }
+    var sx: f64 = a.uy + b.uy
+    var sy: f64 = a.ux + b.ux
+    if clockwise {
+        sx = 0.0 - sx
+    } else {
+        sy = 0.0 - sy
+    }
+    let d: f64 = turn_cos + 1.0
+    return Shift { x: half_x + sx * half_x / d, y: half_y + sy * half_y / d }
+}

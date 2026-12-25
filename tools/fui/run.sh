@@ -722,6 +722,8 @@ echo
 echo "== W1. SCREEN MOTION: hover fade, lift, focus ring, caret blink + wake-up, page fade-up =="
 build screenanim
 "$W/screenanim"
+build themefollow
+"$W/themefollow"
 
 echo
 echo "== 18g. ORPHANED TRANSITION ENTRIES ARE GIVEN BACK (r115) =="
@@ -931,6 +933,10 @@ build ds_tpl_touch
 python3 -I tools/fui/ds_icons_set.py --check examples/fui_apps/tpl_settings examples/fui_apps/tpl_wizard examples/fui_apps/tpl_store examples/fui_apps/tpl_files
 echo "== DS3b PAGE TEMPLATES (r576): settings + wizard vs HTML reference, SSIM >= 0.95 =="
 FIRNC="$FIRNC" bash tools/fui/ds_ref/tpl_gate.sh
+echo "== OWN LOOK: examples/fui_apps/ridgeline, interaction check + desktop/phone goldens =="
+"$FIRNC" --opt-level=release-safe -o "$W/ridgeline_check" examples/fui_apps/ridgeline/ridgeline_check_main.fi
+"$W/ridgeline_check"
+FIRNC="$FIRNC" sh tools/fui/ridgeline_golden.sh
 echo "== DS4 GALLERY (r577): every page light + dark vs goldens, design lint clean =="
 FIRNC="$FIRNC" sh tools/fui/gallery_golden.sh
 build kitspec
@@ -2135,6 +2141,12 @@ build lcd
 # Weight faces in the painter (W18, r252).
 build weight
 "$W/weight" lib/fui/fonts/Inter-Regular.ttf lib/fui/fonts/Inter-SemiBold.ttf
+
+# Synthetic bold grows the outline (r688): point geometry, then weight, stair steps and holes at 96 px.
+build embolden
+"$W/embolden"
+build synthbold
+"$W/synthbold" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 
 # Ecosystem: recorder, ripple, splitter, hot-reload blocks, XRandR, component sheet (W18-E).
 # One explicit line per program: section 19 looks for the literal "$W/<name>" (a loop variable does not count).
