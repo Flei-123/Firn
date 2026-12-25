@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/themeio/themeact.fi -- THE ACTIONS ON THEMES. The theme editor, a settings
+// page and the assistant use exactly these; there is no other way to change what
+// fUi programs look like.
+//
+//   list      act_list            ids, one per line
+//   load      act_load            an id into a document
+//   preview   act_preview         paint a document in this program only, save nothing
+//   apply     act_apply           make an id the theme of every fUi program
+//   revert    act_revert          end the preview; without one, undo the last apply
+//   save as   act_save_as         a document under a name, returns the id
+//   export    act_export          the text of a theme, to share
+//   import    act_import          a shared theme or an OrientOS preset, checked
+//
+// Every text that enters the folder is read and checked first (contrast included,
+// against both variants where the file says it serves both).
+import std.rt
+import std.fs
+import fui.theme
+import fui.themefile
+import fui.themeio.themedoc
+import fui.themeio.themetext
+import fui.themeio.themeparse
+import fui.themeio.themewrite
+import fui.themeio.themepreset
+import fui.themeio.themestore
+import fui.themeio.themefollow
+
+export {
+    act_list, act_load, act_preview, act_apply, act_revert, act_save_as, act_export, act_import,
+}
+
+static W_NAME: [u8; 4] = "name"
+
+fn view(b: *mut rt.Buf) -> str {
+    return str { p: rt.buf_data(b), n: rt.buf_len(b) }
+}
+
+// Reads and checks a theme text the way a host would apply it. `why` says why not.
+fn check_text(p: u64, n: usize, why: *mut themefile.ThemeFile) -> bool {
+    var light: theme.Theme = theme.theme_new(false)
+    return themefile.themefile_apply(&light, p, n, why)
+}
+
+fn act_list(out: *mut rt.Buf) {
+    themestore.store_list(out)
+}
+
+// The document of theme `id`. false = unknown or damaged (`r` says why).
+fn act_load(id: str, d: *mut themedoc.Doc, r: *mut themedoc.Problem) -> bool {
+    var text: rt.Buf = rt.buf_new()
+    var ok: bool = themestore.store_read(id, &text)
+    if ok {
+        ok = themeparse.theme_parse(rt.buf_ptr(&text), rt.buf_len(&text), d, r)
+    }
+    rt.buf_free(&text)
+    return ok
+}
+
+// The checked text of a document. false = refused (`why`), or it does not fit.
+fn render(d: *mut themedoc.Doc, out: *mut rt.Buf, why: *mut themefile.ThemeFile) -> bool {
+    var b: [u8; 16384] = [0 as u8; 16384]
+    let n: usize = themewrite.theme_write(d, (&b[0]) as u64, themeparse.FILE_MAX)
+    if n == 0 || !check_text((&b[0]) as u64, n, why) { return false }
+    rt.buf_push_bytes(out, (&b[0]) as u64, n)
+    return true
+}
+
+// Shows `d` in this program's windows (they pick it up on their next turn).
+fn act_preview(d: *mut themedoc.Doc, why: *mut themefile.ThemeFile) -> bool {
+    var text: rt.Buf = rt.buf_new()
+    var ok: bool = render(d, &text, why)
+    if ok {
+        ok = themefollow.preview_set(rt.buf_ptr(&text), rt.buf_len(&text))
+    }
+    rt.buf_free(&text)
+    return ok
+}
+
+// "" = no theme (the built-in look).
+fn act_apply(id: str, why: *mut themefile.ThemeFile) -> bool {
+    unsafe { *why = themefile.themefile_new() }
+    if id.n > 0 {
+        var text: rt.Buf = rt.buf_new()
+        var ok: bool = themestore.store_read(id, &text)
+        if ok {
+            ok = check_text(rt.buf_ptr(&text), rt.buf_len(&text), why)
+        }
+        rt.buf_free(&text)
+        if !ok { return false }
+    }
+    themefollow.preview_clear()
+    return themestore.store_set_active(id)
+}
+
+fn act_revert() -> bool {
+    if themefollow.preview_on() {
+        themefollow.preview_clear()
+        return true
+    }
+    var id: rt.Buf = rt.buf_new()
+    themestore.store_previous(&id)
+    let ok: bool = themestore.store_set_active(view(&id))
+    rt.buf_free(&id)
+    return ok
+}
+
+// Saves `d` under `name` (a user theme of that id is replaced) and writes the id
+// into `id_out`.
+fn act_save_as(d: *mut themedoc.Doc, name: str, id_out: *mut rt.Buf, why: *mut themefile.ThemeFile) -> bool {
+    unsafe { *why = themefile.themefile_new() }
+    if name.n == 0 || name.n > themedoc.VALUE_CAP { return false }
+    if !themedoc.doc_set(d, themedoc.LAYER_TOP, (&W_NAME[0]) as u64, 4 as usize, name.p as u64, name.n) { return false }
+    var text: rt.Buf = rt.buf_new()
+    var ok: bool = render(d, &text, why)
+    if ok {
+        var slug: rt.Buf = rt.buf_new()
+        themestore.store_slug(name.p as u64, name.n, &slug)
+        ok = themestore.store_write(view(&slug), rt.buf_ptr(&text), rt.buf_len(&text))
+        rt.buf_push_bytes(id_out, rt.buf_ptr(&slug), rt.buf_len(&slug))
+        rt.buf_free(&slug)
+    }
+    rt.buf_free(&text)
+    return ok
+}
+
+fn act_export(id: str, out: *mut rt.Buf) -> bool {
+    return themestore.store_read(id, out)
+}
+
+// The text of the scheme of one variant from `dir`; empty when there is none.
+fn scheme_text(p: u64, n: usize, dark: bool, dir: str, out: *mut rt.Buf) {
+    var name: [u8; 24] = [0 as u8; 24]
+    let k: usize = themepreset.preset_scheme_name(p, n, dark, (&name[0]) as u64)
+    if k == 0 || dir.n == 0 { return }
+    var path: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&path, dir.p as u64, dir.n)
+    rt.buf_push(&path, 47 as u8)
+    rt.buf_push_bytes(&path, (&name[0]) as u64, k)
+    let info: fs.FileInfo = fs.stat(view(&path)) catch fs.FileInfo { kind: 0 as u8, mode: 0 as u32, size: 0 as u64, mtime_ns: 0 - 1 }
+    if info.mtime_ns >= 0 && info.kind == fs.KIND_FILE && info.size <= themeparse.FILE_MAX as u64 {
+        let got: usize = fs.read_file(view(&path), out) catch 0
+    }
+    rt.buf_free(&path)
+}
+
+// A preset as theme text in `out`; the schemes are read from `schemes`.
+fn convert_preset(p: u64, n: usize, schemes: str, out: *mut rt.Buf, why: *mut themefile.ThemeFile) -> bool {
+    var light: rt.Buf = rt.buf_new()
+    var dark: rt.Buf = rt.buf_new()
+    scheme_text(p, n, false, schemes, &light)
+    scheme_text(p, n, true, schemes, &dark)
+    var d: themedoc.Doc = themedoc.doc_new()
+    var r: themedoc.Problem = themedoc.problem_new()
+    var ok: bool = themepreset.preset_convert(p, n, rt.buf_ptr(&light), rt.buf_len(&light), rt.buf_ptr(&dark),
+        rt.buf_len(&dark), &d, &r)
+    if ok {
+        ok = render(&d, out, why)
+    } else {
+        unsafe { (*why).err = r.code }
+    }
+    rt.buf_free(&light)
+    rt.buf_free(&dark)
+    return ok
+}
+
+// The name of a checked theme text, or `fallback`, as an id.
+fn id_of(why: *mut themefile.ThemeFile, fallback: str, id_out: *mut rt.Buf) {
+    let n: usize = themefile.themefile_name_len(why)
+    if n > 0 {
+        themestore.store_slug(themefile.themefile_name(why), n, id_out)
+    } else {
+        themestore.store_slug(fallback.p as u64, fallback.n, id_out)
+    }
+}
+
+// An id that does not overwrite a user theme with other content: "nord", "nord-2" ...
+fn free_id(id: *mut rt.Buf, text: *mut rt.Buf) -> bool {
+    let stem: usize = rt.buf_len(id)
+    var i: u64 = 2
+    while i < 100 {
+        if !themestore.store_is_user(view(id)) || same_content(view(id), text) { return true }
+        var num: [u8; 24] = [0 as u8; 24]
+        let k: usize = themetext.push_dec((&num[0]) as u64, i)
+        rt.buf_set_len(id, stem)
+        rt.buf_push(id, 45 as u8)
+        rt.buf_push_bytes(id, (&num[0]) as u64, k)
+        i = i + 1
+    }
+    return false
+}
+
+fn same_content(id: str, text: *mut rt.Buf) -> bool {
+    var old: rt.Buf = rt.buf_new()
+    let ok: bool = themestore.store_read(id, &old)
+    && themetext.same(rt.buf_ptr(&old), rt.buf_len(&old), rt.buf_ptr(text), rt.buf_len(text))
+    rt.buf_free(&old)
+    return ok
+}
+
+// A shared theme file, or an OrientOS preset (`schemes` = the folder with its scheme
+// files, "" = none). The id is taken from the theme's name, else `fallback`.
+fn act_import(p: u64, n: usize, fallback: str, schemes: str, id_out: *mut rt.Buf, why: *mut themefile.ThemeFile) -> bool {
+    unsafe { *why = themefile.themefile_new() }
+    if n > themeparse.FILE_MAX {
+        unsafe { (*why).err = themefile.ERR_LIMIT }
+        return false
+    }
+    var text: rt.Buf = rt.buf_new()
+    var ok: bool = false
+    if themepreset.preset_is(p, n) {
+        ok = convert_preset(p, n, schemes, &text, why)
+    } else if check_text(p, n, why) {
+        rt.buf_push_bytes(&text, p, n)
+        ok = true
+    }
+    if ok {
+        id_of(why, fallback, id_out)
+        ok = free_id(id_out, &text) && themestore.store_write(view(id_out), rt.buf_ptr(&text), rt.buf_len(&text))
+    }
+    rt.buf_free(&text)
+    return ok
+}
