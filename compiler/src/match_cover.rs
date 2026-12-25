@@ -143,7 +143,7 @@ fn report(tcx: &TypeCtx, rows: &Rows, ty: &Type, span: Span) -> Diag {
     }
     let msg = if crate::value_eq::tuple_fields(tcx, ty).is_some() {
         "'match' over a tuple is not exhaustive: some combination of values is not covered".to_string()
-    } else if ty.is_concrete_int() || crate::strtype::is_str_like(ty) {
+    } else if ty.is_concrete_int() || *ty == Type::Char || crate::strtype::is_str_like(ty) {
         format!("'match' over {} is not exhaustive: an arm for all remaining values is missing", tcx.name_of(ty))
     } else {
         format!("'match' over {} is not exhaustive: some values are not covered", tcx.name_of(ty))

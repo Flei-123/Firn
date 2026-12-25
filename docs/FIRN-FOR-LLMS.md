@@ -20,7 +20,7 @@ describe the language before the generics-inference (C2) work lands.
 9. Errors are values: `error E { A, B(str) }`, `fn f() -> E!i32` (`E!()` without a success value), `try f()` passes the error up, `f() catch 0` replaces it, `f() catch |e| { .. }` handles it, `match f() { Ok(v) => .., Err(e) => .. }` splits it.
 10. `?` only propagates `Option[T]`. It is not the error-union operator.
 11. `Option[T]` is built with `opt_some[T](v)` / `opt_none[T]()` and read with `??` or `if let Some(x) = o { .. }`.
-12. `println(s)` and `print(s)` take only `str`. Format with an f-string: `println(f"x = {x}")`. Numbers have `.to_str()`.
+12. `println`, `print` and `eprintln` take ONE value (a `str`, number, `bool`, `char` or f-string). Combine values with an f-string: `println(f"x = {x}")`.
 13. f-string holes cannot contain `"`, `{` or `}`: compute the value first, then interpolate a plain name.
 14. Ranges are `0..n` (exclusive) and `0..=n` (inclusive); `for i in 0..n { .. }`; `for x in v { .. }` walks a `Vec`, a map, a set or an iterator (section 7.1).
 15. `Vec`, `Map`, `Set` need no import. `Vec[T].new()` then `v.push(x)`; `v.len()` is `usize`; `v.get(i)` returns `0` when out of range.
@@ -28,7 +28,7 @@ describe the language before the generics-inference (C2) work lands.
 17. `Vec` and `rt.Buf` are MOVE-ONLY: `let w = v`, passing `v` by value, and `",".join(v)` consume `v`. Pass `&v` to lend it.
 18. A parameter written `x: &T` is a read-only loan, `x: inout T` is a mutable loan that the caller must write as `inout x`.
 19. Integer arithmetic overflow panics in dev and release-safe builds; use `+%` `-%` `*%` for wrapping.
-20. `int`, `long`, `double`, `float`, `string`, `byte`, `char` are C#-style aliases of `i32`, `i64`, `f64`, `f32`, `str`, `u8`, `u32`.
+20. `int`, `long`, `double`, `float`, `string`, `byte` are C#-style aliases of `i32`, `i64`, `f64`, `f32`, `str`, `u8`. `char` is a type of its own (section 8.2).
 21. `int.parse(s)` returns the number and ends the program with exit code 101 on garbage. `int.parse(s) catch 0` is the checked form.
 22. Most std modules are available without `import`: `time.millis()`, `math.sqrt(x)`, `fs.read_text(p)`, `io.read_line()`.
 23. Top level holds `fn`, `struct`, `enum`, `interface`, `impl`, `error`, `const`, `static`, `type`, `import`; `const` and `static` are not allowed inside functions.
@@ -73,7 +73,7 @@ fn main() {
 | `f32 f64` | floats; `2.0` is `f64` |
 | `bool` | `true` / `false`; operators `&& || !` |
 | `str` | immutable text view (pointer + byte length), never null |
-| `char` | alias of `u32`, a Unicode scalar; literal `'a'` |
+| `char` | one Unicode scalar (4 bytes), literal `'a'`; no arithmetic, `c as u32` is the code point |
 | `[T; N]` | fixed array: `let a: [i32; 3] = [1, 2, 3]`, `let z: [i32; 4] = [0; 4]`; `N` may be a constant expression (`const` names, `module.NAME`, operators) |
 | `(A, B)` | tuple: `let t = (1, "a")`, read `t.0`, `t.1`, unpack `let (a, b) = t`; also `(a, b) = (b, a)`, `fn f((a, b): (i32, i32))`, `match t { (0, y) => .., (x, _) => .. }`, `==` / `!=` |
 | `Vec[T]`, `Map[K, V]`, `Set[K]` | collections (section 11) |
@@ -99,10 +99,10 @@ fn main() {
 
 ```output
 300 42.857 2
-120
+x
 ```
 
-Character and byte literals: `'0'` and `b'0'` are the SAME untyped integer literal (the code point, ASCII only for `b'..'`), so they fit `u8`, `u32` and `i32` operands directly; the escapes are `\n \r \t \0 \\ \' \"`. Write `b'0'` for byte data (`c - b'0'`, `c == b'/'`) and never the magic numbers `48` or `47`.
+Character and byte literals: `b'0'` is an untyped integer literal (ASCII only); `'0'` takes the integer type its context asks for and is a `char` without one. Both fit `u8`, `u32` and `i32` operands directly; the escapes are `\n \r \t \0 \\ \' \"`. Write `b'0'` for byte data (`c - b'0'`, `c == b'/'`) and never the magic numbers `48` or `47`.
 
 ```firn
 fn digit_value(c: u8) -> i32 {
@@ -638,7 +638,7 @@ big six
 - Conditions never take parentheses and the body always takes braces.
 - No `loop`, no `do..while`, no C-style `for`. Use `while true { .. }` with `break`.
 - `if` as an expression needs `else`. A branch may hold statements followed by a final value expression (the last expression without `return` is the branch value); `match` as an expression works the same way.
-- `for x in v` walks a `Vec` (by value for scalars); `for c in s` walks the BYTES of a `str`. Use `for i in 0..v.len()` for indexes.
+- `for x in v` walks a `Vec` (by value for scalars); `for c in s` walks the characters (`char`) of a `str`, `for b in s.bytes()` the bytes. Use `for i in 0..v.len()` for indexes.
 - `for x in e` takes a range, an array, a `Vec` or view, a `str`, a call (`for row in text.split("\n")`), a map or set, or an iterator (section 7.1). A `Vec` returned by the call is not freed; bind it with `let` if you need to free it.
 - A struct literal cannot stand in a `for` head: `let c = Count { n: 3 }` first, then `for x in c`.
 - Labels: `outer: for ..` / `outer: while ..`, then `break outer` / `continue outer` (same line). Not yet inside `async fn`.
@@ -773,9 +773,9 @@ Text over several lines: `"""..."""` (escapes work, a line break right after the
 ### 8.1 f-string rules
 
 - `f"text {expr} more"`; `{{` and `}}` are literal braces. Format spec after a colon follows Python: `{x:.2f}`, `{n:>6}`, `{n:06}`, `{n:x}`.
-- The hole may contain any expression EXCEPT a string literal with `"` and anything with `{` `}` (no nested f-string, no `if x { } else { }`, no struct literal, no closure). Compute the value into a `let` first.
+- A hole takes any expression: text and character literals, `if` / `match`, struct literals, closures and nested f-strings. `{x:.2}` is `.2f` for a float, `{v:?}` prints a `#[derive(Debug)]` value.
 - An f-string is accepted wherever a `str` is expected (argument, `let s: str = f".."`, `return`, field, `+`).
-- `println(5)` and `println(x)` with a non-`str` are errors: use `println(f"{x}")` or `println(x.to_str())`.
+- `println`, `print` and `eprintln` take whatever a hole takes: `println(5)`, `println(c)`. A struct is an error: print `f"{v:?}"`.
 
 ```firn
 fn main() {
@@ -796,35 +796,56 @@ firn:007
 n=7
 ```
 
-```firn-error
-// error: unbalanced brace in an interpolation
-fn main() {
-    let x = 1
-    println(f"{ if x > 0 { 1 } else { 2 } }")
-}
-```
-
-```firn-error
-// error: the type of the integer literal cannot be inferred
-fn main() {
-    println(5)
-}
-```
-
-Characters: `for c in s` walks bytes (`u8`). For Unicode scalars use `std.chars`: `chars.count(s)`, `chars.collect(s)` returns `Vec[u32]`, `chars.iter(s)` + `chars.next(&it)`.
-
 ```firn
+#[derive(Debug)]
+struct P { x: i32, y: i32 }
+
 fn main() {
-    let s = "héllo"
-    var bytes = 0
-    for b in s { bytes += 1 }
-    let cs = chars.collect(s)
-    println(f"{bytes} {chars.count(s)} {cs.len()} {cs.get(1)}")
+    let x = 2
+    let p = P { x: 1, y: 2 }
+    println(f"{if x > 0 { "up" } else { "down" }} {f"{x}!"}")
+    println(x * 21)
+    println(f"{2.5:.2} {p:?}")
 }
 ```
 
 ```output
-6 5 5 233
+up 2!
+42
+2.50 P { x: 1, y: 2 }
+```
+
+```firn-error
+// error: cannot print a value of type P
+struct P { x: i32 }
+
+fn main() {
+    println(P { x: 1 })
+}
+```
+
+### 8.2 Characters
+
+`char` is its own type. A literal `'a'` takes the integer type its context asks for (`let b: u8 = 'a'`), otherwise it is a `char`. `c as u32` is the code point, `u8 as char` is allowed, any other number needs `char.from_u32(n)` (`Option[char]`). No arithmetic on `char`: write `c as u32 - '0' as u32` or `c.to_digit(10)`.
+
+`for c in s` yields `char`, `s.bytes()` yields `u8`, `s.char_at(i)` is an `Option[char]` that counts characters. Methods: `is_digit is_alpha is_alnum is_space is_upper is_lower to_upper to_lower to_digit(radix) len_utf8`; `chars.collect(s)` is a `Vec[char]`.
+
+```firn
+fn main() {
+    let s = "h\u{e9}7"
+    var bytes = 0
+    for b in s.bytes() { bytes += 1 }
+    for c in s {
+        print(f"{c.to_upper()} {c as u32} {c.is_digit()}; ")
+    }
+    println("")
+    println(f"{bytes} {s.char_count()} {s.char_at(1).unwrap_or('?')}")
+}
+```
+
+```output
+H 104 false; É 233 false; 7 55 true; 
+4 3 é
 ```
 
 ## 9. Error handling
@@ -1597,14 +1618,14 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 | `try { .. } catch (e) { .. }` | no exceptions | error unions, `catch` |
 | `new Foo()`, `Foo()` | no constructors | `Foo.new()` in `impl Foo`, or a struct literal |
 | `list.Count`, `s.Length` | allowed (alias) but prefer | `v.len()`, `s.length()` |
-| `s[0]` on `str` | no char indexing | `s.substring(start, count)` (bytes), `chars.collect(s)`; a byte window is `s[1..3]` (section 11.2) |
+| `s[0]` on `str` | no char indexing | `s.char_at(i)` (characters), `s.substring(start, count)` (bytes); a byte window is `s[1..3]` (section 11.2) |
 | `v.chunks(n)`, `v.windows(n)`, `v[a..b].to_vec()` | not available | a `while off < v.len()` loop with `v[off..end]` (section 11.2) |
-| `b'0'`, `b'a'..=b'z'` | works (ASCII only) | same as `'0'`: an untyped integer literal |
+| `b'0'`, `b'a'..=b'z'` | works (ASCII only) | an untyped integer literal |
 | `d = {"a": 1}`, `Map[str, i32]` | map keys are scalars | `Dict[i32]` from `std.dict`, or integer keys |
 | `lambda x: x + 1` / `\|x\| x + 1` without context | an untyped parameter needs a known `fn` type | type it: `let f = \|x: i32\| x + 1` or `let f: fn(i32) -> i32 = \|x\| x + 1` |
 | `x = y = 0`, `i++` inside an expression | statements only | separate lines |
 | `a, b = b, a` | needs parentheses | `(a, b) = (b, a)` |
-| `print(1, 2)`, `print(a + b)` with numbers | `print` takes one `str` | `print(f"{a} {b}")` |
+| `print(1, 2)` | `print` takes one value | `print(f"{a} {b}")` |
 | `import os` / `use std::..` | Firn imports | `import std.fs` (or use `fs.` directly) |
 | `sorted(v)`, `v.sort_by(..)` | `sort` only for scalars | `vec_sort_by[T](&v, \|a, b\| a.k < b.k)` |
 | `v.remove(i)` | method is `remove_at` | `v.remove_at(i)` |

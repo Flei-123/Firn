@@ -246,6 +246,8 @@ impl TokKind {
 pub struct Token {
     pub kind: TokKind,
     pub span: Span,
+    /// The `Int` was written as `'x'`.
+    pub char_literal: bool,
 }
 
 /// Keyword or identifier.
@@ -342,7 +344,7 @@ impl<'a> Lexer<'a> {
         Some(c)
     }
     fn push(&mut self, kind: TokKind, line: u32, col: u32, len: u32) {
-        self.out.push(Token { kind, span: Span::in_file(self.file, line, col, len) });
+        self.out.push(Token { kind, span: Span::in_file(self.file, line, col, len), char_literal: false });
     }
 
     fn sp(&self, line: u32, col: u32, len: u32) -> Span {
@@ -838,6 +840,11 @@ impl<'a> Lexer<'a> {
             self.bump();
         }
         self.push(TokKind::Int(value as i128), line, col, (consumed + front) as u32);
+        if front == 0 {
+            if let Some(token) = self.out.last_mut() {
+                token.char_literal = true;
+            }
+        }
         true
     }
 

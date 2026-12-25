@@ -620,6 +620,7 @@ fn dtype_rec(
         Type::U64 => DType::Base("u64".into(), 8, ATE_UNSIGNED),
         Type::Usize => DType::Base("usize".into(), 8, ATE_UNSIGNED),
         Type::Bool => DType::Base("bool".into(), 1, ATE_BOOLEAN),
+        Type::Char => DType::Base("char".into(), 4, ATE_UTF),
         Type::F64 => DType::Base("f64".into(), 8, ATE_FLOAT),
         Type::F32 => DType::Base("f32".into(), 4, ATE_FLOAT),
         // An untyped literal never reaches storage; if it does, it is an
@@ -725,4 +726,4 @@ mod tests {
 
 /// `DW_ATE_*` re-exported, so that `codegen_x86.rs` does not have to import
 /// `dwarf.rs` a second time.
-pub use crate::dwarf::{ATE_ADDRESS, ATE_BOOLEAN, ATE_FLOAT, ATE_SIGNED, ATE_UNSIGNED};
+pub use crate::dwarf::{ATE_ADDRESS, ATE_BOOLEAN, ATE_FLOAT, ATE_SIGNED, ATE_UNSIGNED, ATE_UTF};

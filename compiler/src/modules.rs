@@ -357,7 +357,10 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
         implicit.push("tostr");
     }
     let user_sources = out.iter().filter(|f| !is_library_file(&f.path)).map(|f| f.src.as_str());
-    implicit.extend(crate::prelude::needed_method_modules(user_sources));
+    implicit.extend(crate::prelude::needed_method_modules(user_sources.clone()));
+    if crate::prelude::walks_sequences(user_sources) {
+        implicit.push(crate::textloop::MODULE);
+    }
     for module in implicit {
         if let Some(p) = std_module_path(&["std".to_string(), module.to_string()]) {
             queue.push(Waiting { path: p, span: Span::none() });

@@ -40,6 +40,9 @@ error). Twin of `compiler/src/errors/`; gate: `tools/langprobe` area `errors`.
 load), `oncall` (methods made per call). Twin of `compiler/src/forloop/`; tests
 `tests/75??_*.fi`.
 
+Text and `char`: `chartype.fi`, `holes.fi`, `printany.fi`, `textloop.fi`, `loopscan.fi` (twins of the modules of
+the same purpose in `compiler/src`, see its README); gate `tools/langprobe/text.probe`.
+
 Gates: `tools/diff_c0c1.sh` (includes `tools/firnc1_debt.sh`, the ratchet of
 skipped tests), `tools/fixpoint.sh`, and the `tools/*_compare.sh` scripts that
 compare each stage with firnc0.

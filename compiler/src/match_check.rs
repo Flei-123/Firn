@@ -82,7 +82,7 @@ fn alternatives(ck: &mut Checker, alts: &mut [Pattern], ty: &Type) {
 }
 
 fn number(ck: &mut Checker, v: i128, ty: &Type, span: Span) {
-    if !ty.is_concrete_int() && !ty.is_error() {
+    if !ty.is_concrete_int() && *ty != Type::Char && !ty.is_error() {
         let msg = format!("number pattern does not fit the type {}", ck.tcx.name_of(ty));
         ck.dg.error(span, msg);
     } else if !fits(v, ty) {
@@ -92,7 +92,7 @@ fn number(ck: &mut Checker, v: i128, ty: &Type, span: Span) {
 }
 
 fn range(ck: &mut Checker, bounds: (i128, i128), ty: &Type, span: Span) {
-    if !ty.is_concrete_int() && !ty.is_error() {
+    if !ty.is_concrete_int() && *ty != Type::Char && !ty.is_error() {
         let msg = format!("range pattern does not fit the type {}", ck.tcx.name_of(ty));
         ck.dg.error(span, msg);
     } else if !fits(bounds.0, ty) || !fits(bounds.1, ty) {
@@ -110,6 +110,7 @@ fn fits(v: i128, t: &Type) -> bool {
         Type::U8 => (0, 255),
         Type::U16 => (0, 65535),
         Type::U32 => (0, 4294967295),
+        Type::Char => (0, 0x10FFFF),
         Type::U64 | Type::Usize => (0, u64::MAX as i128),
         _ => return true,
     };

@@ -353,7 +353,7 @@ fn satisfies(te: &TypeExpr, b: &Bound) -> bool {
         Bound::Plain => matches!(te, TypeExpr::Named(n, _) if crate::types::canon_name(n) == "str") || satisfies(te, &Bound::Scalar),
         Bound::Scalar => match te {
             TypeExpr::Ptr { .. } => true,
-            TypeExpr::Named(n, _) => is_int_name(n) || matches!(crate::types::canon_name(n), "bool" | "f32" | "f64"),
+            TypeExpr::Named(n, _) => is_int_name(n) || matches!(crate::types::canon_name(n), "bool" | "char" | "f32" | "f64"),
             TypeExpr::Array { .. } => false,
             // Round 58: a function value is one word wide, so it is a scalar.
             TypeExpr::Fn { .. } => true,

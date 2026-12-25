@@ -1549,23 +1549,32 @@ brackets a line break has never ended anything and still does not. Proof:
   Java and Go. It was held back in round 70 on purpose, so that it would not
   first mean `f64` and then something else.
 
-  **ROUND 89 (C# comfort): `char` and character literals.** `char` is the
-  last name of the family and means `u32`, the Unicode scalar value: an
-  **alias, not a new type** (`let c: char = 'a'` and `let c: u32 = 97` are the
-  same). A character literal is `'` + ONE character or escape + `'`:
-  `'a'`, `'\u00e9'`, `'é'`, `'\u{1F600}'`, and the escapes `\n \r \t \0 \\ \' \"`.
-  It lexes as an **untyped integer literal** with the scalar value, so the
-  context decides its width (`let b: u8 = 'x'` is 120) and `'a' < 'b'`,
-  `c - '0'`, `c == '\n'` are plain integer operations. Surrogates
-  (U+D800..U+DFFF) and values above U+10FFFF are not accepted; whatever does
-  not close as a one-character literal (`'xy'`, `''`) keeps the lexer error
-  "unknown character" with a hint. Before this round every apostrophe was
-  an error, so no accepted program changes (docs/STABILITY.md).
-  Because `char` is `u32`, `c.to_str()` prints the NUMBER (`std.tostr`);
-  the text is `c.char_str()` or `chars.to_str(c)` (`std.chars`: `iter`/`next`
-  over a `str`, `count`, `at`, `is_digit`, `to_upper`, ...). The reason is
-  the same as for `int`: a distinct primitive type would need its own kind
-  in both compilers; that decision is open (roadmap).
+  **Wave 25 (r1637, r1648): `char`, a type of its own.** `char` is 4 bytes and
+  always holds a Unicode scalar value (U+0000..U+10FFFF without the surrogates).
+  A character literal is `'` + ONE character or escape + `'`: `'a'`, `'é'`,
+  `'\u{1F600}'`, and the escapes `\n \r \t \0 \\ \' \"`; `'xy'` and `''` are lexer
+  errors. **A literal takes the integer type its context asks for** (`let b: u8 =
+  'x'` is 120, `b == '\n'` compares octets); without such a context it is a
+  `char`. A number is never a `char` by itself: `let c: char = 65` is an error.
+  * Casts: `c as u32` (or any integer type) gives the code point, `u8 as char` is
+    allowed, every other integer `as char` is an error that names
+    `char.from_u32(n) -> Option[char]`.
+  * Operators: `== != < <= > >=` between two `char`s, and `match` with character
+    and range patterns (the arms must end in a catch-all). No arithmetic:
+    write `c as u32 - '0' as u32`.
+  * `{c}`, `println(c)` and `c.to_str()` give the character.
+  * Methods (`std.chars`, loaded when `.name(` is used): `is_digit` (ASCII),
+    `is_alpha is_alnum is_space is_upper is_lower` (Unicode), `to_upper to_lower`,
+    `to_digit(radix) -> Option[u32]`, `len_utf8()`; `char.from_u32(n)`.
+    `chars.collect(s) -> Vec[char]`.
+  * Text: `for c in s` over a `str` (or a view of that shape) yields `char`, a
+    broken UTF-8 sequence yields U+FFFD; `s.bytes()` yields `u8` (`count`,
+    `get(i)`, `to_vec`); `s.char_at(i) -> Option[char]` and `s.char_count()` count
+    characters. `s[i]` stays the octet.
+  Proof: `tests/7520_char_type.fi`, `tests/7521_char_methods.fi`,
+  `tests/7522_text_iteration.fi`, `tests/neg/7520`-`7523`, and
+  `tools/langprobe/text.probe`. The change of meaning is recorded in
+  docs/STABILITY.md.
   **ROUND 90 (C# comfort): method chains and functions on type names.**
   (1) A method that takes `*self` may be called on any value, not only on a
   variable: `make(3).sum()`, `(a + b).sum()`, `count(s).to_str()`. The
@@ -1894,8 +1903,9 @@ the type of `e` is known it becomes a counting loop (array, `Vec`, `str`,
 * A counting loop reads the length once when it starts (do not push to or clear
   the `Vec` inside). `x` is a copy of the element, so it must be trivial; a
   sequence that is not a place (a call, a literal) is bound once around the loop.
-  `for c in "text"` yields the bytes. A walked `Vec` returned by a call is not
-  freed for you (as with `let`).
+  `for c in "text"` yields the characters (`char`), `for b in "text".bytes()` the
+  octets; such a loop calls `lib/std/textiter.fi`, which a hosted program loads
+  by itself. A walked `Vec` returned by a call is not freed for you (as with `let`).
 * `for k in m` walks the keys (matching `k in m`), `for (k, v) in m` the pairs.
   The keys of `BMap` / `BSet` are spans (`std.str.Span`). The order is that of the
   table; do not add to or remove from the collection inside the loop.
@@ -1916,9 +1926,15 @@ stay eager. `rev` needs `next_back`: ranges, `Vec`s, and `map` / `filter` /
 
 **r1646 (field access through a pointer, index with any integer type).** (a) `p.f` with `p: *T` / `*mut T` (a struct) is `(*p).f`, also as an assignment target (`self.n += 1`, `q.n = 3`) and nested (`pp.a.n = 9`); one level only, a `**T` is not followed; the unsafe rule is that of `(*p).f`; a pointer to a non-struct still gives "field access on the non-struct type *i32". The pointer variable may be bound with `let`: the write goes to the target. (b) An array index may have ANY integer type up to 64 bits (`v[i]` with `i: i32` / `u32` / `i64` / `u8`): the value is converted to `usize` (sign-extended for signed types), so a negative index becomes a huge `usize` and the bounds check traps (dev-fast, release-safe); `release-fast` has no check, as for every index. A literal index is still checked at compile time. A non-integer index is an error ("index must be an integer of at most 64 bits"). (`Vec` / `str` indices keep their Python negative-from-the-end rule.) Proof: `tests/6840_auto_deref_field.fi`, `tests/6841_index_any_integer.fi`, `tests/6842_index_negative_traps.fi`, `tests/neg/6840_index_float.fi`, `tests/neg/6841_field_through_int_pointer.fi`.
 
-**r664 (f-strings, stage 0 only).** `{{` and `}}` are literal braces; a text
-literal may stand inside `{ ... }` (`f"{m.get(&r, "name")}"`, braces inside it
-are fine); `"a" + f"{n}"` is a type error ("an f-string is a Fmt builder, not a
+**r664 (f-strings, stage 0 only).** `{{` and `}}` are literal braces.
+**Wave 25:** a hole `{ ... }` takes ANY expression, in both compilers: text and
+character literals, braces (`if`, `match`, struct literals, closures) and further
+f-strings (`f"{if b { "yes" } else { "no" }}"`, `f"in:{f"{x:.2}"}"`). `{v:?}`
+is `v.debug()` (`#[derive(Debug)]`, loads `std.derive`). `println`, `print` and
+`eprintln` take everything a hole takes (`println(5)`, `println(c)`); a value
+that no hole can show is the error "cannot print a value of type T". Proof:
+`tests/7523_println_any_value.fi`, `tests/7524_fstring_any_expression.fi`.
+`"a" + f"{n}"` is a type error ("an f-string is a Fmt builder, not a
 str", use `io.fmt_string(f"..")`) -- it used to compile and give garbage.
 Proof: `tests/3762`, `tests/3763` (firnfmt keeps the nested literals as
 written, `tools/fmt/cases/fstring_nested`), `tests/neg/fstring_plus_str.fi`. `firnc1` does not know the
@@ -1935,7 +1951,7 @@ type of `x` to `io.fmt_spec_i/_u/_f64/_f32/_str/_bool` (library: `lib/std/io.fi`
 floats via the exact `std.textfmt.fixed`). Rules: width counts code points; numbers
 align right and strings left by default; `0` = fill `0` with `=` (zeros after the sign);
 an integer takes `f`/`%` too (as Python); an integer takes no precision without `f`,
-a float needs a type (`f e g %`) for a precision, a str takes only `s`/precision/width --
+a precision without a type means `f` for a float (`{x:.2}`), a str takes only `s`/precision/width --
 all reported at compile time ("in a format spec of an interpolation: ...").
 r699 adds: thousands `,` / `_` (ints, floats; `_` also groups x X o b by 4; with the `0`
 fill the zeros are grouped too, as Python), `e E g G` (exact for every double:
@@ -2210,7 +2226,7 @@ T1. ~~**`match` is a statement, not an expression.**~~ **`match` is an expressio
     A `match` at the start of a statement is still the statement (arms may now be single statements
     without braces). The lowering writes every arm into one result slot (like the `if` expression;
     `mem2reg` makes the phi); in the type checker a block is a `match` over a dummy subject with one
-    `_` arm (`MatchKind::Block`). A `match` in an f-string hole stays impossible (no braces there).
+    `_` arm (`MatchKind::Block`). A `match` may stand in an f-string hole.
 T2. **An enumeration may not lie by value inside a `struct`.**
     `struct S { a: E }` reports an error with a note about `*mut E`. The reason:
     the struct layout is fixed before the enumerations are laid out.

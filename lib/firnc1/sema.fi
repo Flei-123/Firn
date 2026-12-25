@@ -60,6 +60,9 @@ import opsugar
 import optsugar
 import typealias
 import fmtstr
+import chartype
+import printany
+import textloop
 import capture
 import closescape
 import staticinit
@@ -71,7 +74,7 @@ export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, se
     // what matchcheck.fi and patcheck.fi build on
     enum_at, fe, has_fe,
     mu, table, names, tree, expr, stmt, cond, block_from, value_arm, value_tail, arms_differ, range_on,
-    range_off, say, complain, is_error, is_bool, is_int, var_create, const_search, const_value,
+    range_off, say, complain, is_error, is_bool, is_int, is_char, var_create, const_search, const_value,
     fits_in, tuple_elems, str_ty, str_like, fn_search, sema_error_ty, result_set, void_ty, sema_lends,
     sema_is_seq, sema_hidden_idx, sema_vec_slice, sema_vec_sugar, sema_seq_elem,
     sema_types, sema_ty_count, sema_const_value,
@@ -1073,6 +1076,19 @@ fn say(s: *mut Sema, pos: u64, length: u32, tmpl: u64, n: usize, a0: u64, a1: u6
     }
 }
 
+// `say` with an explaining `= note:` line.
+fn say_noted(s: *mut Sema, pos: u64, length: u32, msg: str, a0: u64, a1: u64, why: str) {
+    unsafe {
+        var note: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&note)
+        rt.buf_clear(&(*s).dmsg)
+        msgfmt.fmt_msg(&(*s).dmsg, msg.p as u64, msg.n, table(s), names(s), a0, a1, 0, 0)
+        rt.buf_push_bytes(&note, why.p as u64, why.n)
+        report.pend_add_note(&(*s).pend, pos, length, &(*s).dmsg, &note)
+        (*s).err = (*s).err + 1
+    }
+}
+
 fn offer_name(s: *mut Sema, nr: *mut nearest.Nearest, id: u32) {
     nearest.nearest_offer(nr, intern.intern_ptr(names(s), id), intern.intern_length(names(s), id))
 }
@@ -1711,6 +1727,8 @@ fn note_table_uses(s: *mut Sema, ii: u32, sname: u32) {
 fn is_int(s: *mut Sema, t: u32) -> bool { return types.is_int(table(s), t) }
 fn is_error(s: *mut Sema, t: u32) -> bool { return types.ty_kind(table(s), t) == types.K_ERROR }
 fn is_bool(s: *mut Sema, t: u32) -> bool { return types.ty_kind(table(s), t) == types.K_BOOL }
+fn is_char(s: *mut Sema, t: u32) -> bool { return chartype.is_char(table(s), t) }
+fn char_ty(s: *mut Sema) -> u32 { return types.new_ty(table(s), types.K_CHAR, 0, 0) }
 fn is_f64(s: *mut Sema, t: u32) -> bool { return types.ty_kind(table(s), t) == types.K_F64 }
 fn is_f32(s: *mut Sema, t: u32) -> bool { return types.ty_kind(table(s), t) == types.K_F32 }
 // ROUND 71: one of the two floating point types.
@@ -1735,6 +1753,21 @@ fn float_want(s: *mut Sema, pl: u32, pr: u32) -> u32 {
 // May this type take part in an `as` conversion?
 fn convertible(s: *mut Sema, t: u32) -> bool {
     return is_int(s, t) || is_bool(s, t) || types.is_ptr(table(s), t) || is_float(s, t)
+}
+
+// `x as char` and `c as T`: the result type, or the error type.
+fn char_cast(s: *mut Sema, e: u32, src: u32, dst: u32) -> u32 {
+    if chartype.cast_allowed(table(s), src, dst) {
+        return dst
+    }
+    let pos: u64 = ast.expr_pos(tree(s), e)
+    if is_char(s, dst) && is_int(s, src) {
+        say_noted(s, pos, elen(s, e), "conversion from %t to %t is not allowed", src as u64, dst as u64,
+            "not every number is a character; use 'char.from_u32(n)', which returns Option[char]")
+    } else {
+        say(s, pos, elen(s, e), (&EI_MM1042[0]) as u64, 39, src as u64, dst as u64, 0, 0)
+    }
+    unsafe { return (*s).t_error }
 }
 
 // Resolves a type expression of the tree.
@@ -1970,7 +2003,7 @@ fn probe_t(s: *mut Sema, e: u32, d: u32) -> u32 {
                 return NONE
             }
             if hidden_each_idx(s, ast.e_b(b, e)) && seq_elem(s, bt) != NONE {
-                return seq_elem(s, bt)
+                return each_elem(s, bt)
             }
             // r724: `v[i]` / `s[i]` on a Vec / str (value or pointer)
             let sqe: u32 = seq_index_elem(s, bt, ast.e_b(b, e))
@@ -3065,7 +3098,7 @@ fn seq_elem(s: *mut Sema, t0: u32) -> u32 {
     if types.ty_kind(table(s), t) != types.K_STRUCT {
         return NONE
     }
-    if types.str_like(table(s), t) {
+    if types.str_like(table(s), t) || textloop.is_byte_view(table(s), names(s), t) {
         return types.new_ty(table(s), types.K_U8, 0, 0)
     }
     let nm: u32 = types.st_name(table(s), types.ty_a(table(s), t) as usize)
@@ -3082,6 +3115,26 @@ fn seq_elem(s: *mut Sema, t0: u32) -> u32 {
         i = i + 1
     }
     return NONE
+}
+
+// What `for x in s` binds: the elements of the sequence, but the characters of a text.
+fn each_elem(s: *mut Sema, bt: u32) -> u32 {
+    if textloop.walks_characters(table(s), bt) {
+        return char_ty(s)
+    }
+    return seq_elem(s, bt)
+}
+
+// A loop over text calls into std.textiter; the lowering emits the calls, so they count as used.
+fn require_text_loop(s: *mut Sema, e: u32) {
+    let count: str = "textiter__count"
+    let next: str = "textiter__next"
+    let have_count: bool = fn_search(s, intern.intern_number(names(s), count.p as u64, count.n) as u32) != NONE
+    let have_next: bool = fn_search(s, intern.intern_number(names(s), next.p as u64, next.n) as u32) != NONE
+    if !have_count || !have_next {
+        let msg: str = "'for ... in' over a text needs 'import std.textiter'"
+        say_expr(s, e, msg.p as u64, msg.n, 0, 0, 0)
+    }
 }
 
 // r664: is `idx` the hidden loop counter `__each#L_C` of a for-in?
@@ -3236,7 +3289,7 @@ fn index_ty(s: *mut Sema, bt: u32, idx: u32, e: u32) -> u32 {
         }
         if hidden_each_idx(s, idx) {
             // r664: only the hidden counter may index a Vec / str (no bounds check)
-            let se: u32 = seq_elem(s, bt)
+            let se: u32 = each_elem(s, bt)
             if se != NONE {
                 return se
             }
@@ -3854,7 +3907,7 @@ fn binary(s: *mut Sema, e: u32, note: u32) -> u32 {
             && comparable(s, lt, op, ast.expr_pos(tree(s), e), NONE) {
                 return (*s).t_bool
             }
-            var ok: bool = is_int(s, lt) || is_float(s, lt)
+            var ok: bool = is_int(s, lt) || is_float(s, lt) || is_char(s, lt)
             if !ok && only_equal {
                 // ROUND 58: two function values compare like two pointers --
                 // `==` means "the same function record". Ordering does not
@@ -3913,6 +3966,9 @@ fn binary(s: *mut Sema, e: u32, note: u32) -> u32 {
             if note != NONE && (is_int(s, note) || is_float(s, note)) {
                 want = note
             }
+        }
+        if want != NONE && is_char(s, want) {
+            want = NONE
         }
         var lt: u32 = expr(s, l, want)
         var rt: u32 = expr(s, r, want)
@@ -4949,7 +5005,7 @@ fn comparable(s: *mut Sema, t: u32, op: u32, pos: u64, in_expr: u32) -> bool {
         }
         return true
     }
-    return is_int(s, t) || is_bool(s, t) || is_float(s, t) || types.is_ptr(table(s), t)
+    return is_int(s, t) || is_bool(s, t) || is_char(s, t) || is_float(s, t) || types.is_ptr(table(s), t)
     || types.ty_kind(table(s), t) == types.K_FN || is_error(s, t)
 }
 
@@ -5338,7 +5394,7 @@ fn raster_walk(s: *mut Sema, t: u32, off: u64, words: *mut u64, nwords: u64, dep
     let tt: *mut types.Types = table(s)
     let k: u32 = types.ty_kind(tt, t)
     if k == types.K_I8 || k == types.K_I16 || k == types.K_I32 || k == types.K_U8
-    || k == types.K_U16 || k == types.K_U32 || k == types.K_BOOL || k == types.K_F32
+    || k == types.K_U16 || k == types.K_U32 || k == types.K_BOOL || k == types.K_F32 || k == types.K_CHAR
     || k == types.K_F64 || k == types.K_VOID {
         return true
     }
@@ -5494,6 +5550,12 @@ fn call(s: *mut Sema, e: u32) -> u32 {
         let real: u32 = fmt_target(s, name, e)
         if real != NONE {
             name = real
+        }
+        if printany.is_show(names(s), name) {
+            name = show_target(s, e)
+            if name == NONE {
+                return (*s).t_error
+            }
         }
         // HOOK impl (impls.rs::hook_call): `x.m(args)` -- method call.
         if is_method_call(names(s), name) {
@@ -5792,6 +5854,9 @@ fn call(s: *mut Sema, e: u32) -> u32 {
                     say(s, ast.expr_pos(tree(s), ast.child_at(b, off + 0)), elen(s, ast.child_at(b, off + 0)), (&mq3015[0]) as u64, 37, (ta) as u64, 0, 0, 0)
                     return (*s).t_error
                 }
+                if textloop.walks_characters(table(s), ta) {
+                    require_text_loop(s, ast.child_at(b, off))
+                }
                 return (*s).t_usize
             }
             // `__atomic_add(p, delta)` (atomic.rs, ROUND 47): atomic
@@ -5989,6 +6054,10 @@ fn call(s: *mut Sema, e: u32) -> u32 {
         if cnt != plen && !shows {
             var mm1033: [u8; 46] = "function '%n' expects %d argument(s), found %d"
             say(s, ast.expr_pos(tree(s), e), 1, (&mm1033[0]) as u64, 46, (name) as u64, (plen) as u64, (cnt) as u64, 0)
+        }
+        if cnt == 1 && printany.is_wrapper(b, names(s), f as usize)
+        && printany.wrap_argument(b, names(s), ast.child_at(b, off)) {
+            grow_nodes(s)
         }
         var k: u32 = 0
         while k < cnt {
@@ -6363,6 +6432,9 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
         }
         if a == ast.E_INT {
             // An integer literal carries NO type of its own -- it comes from outside.
+            if chartype.literal_is_char(table(s), b, e, note) {
+                return char_ty(s)
+            }
             if note != NONE {
                 if is_int(s, note) {
                     if !literal_fits(s, ast.e_number(b, e) as i64, note) {
@@ -6371,6 +6443,11 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
                     return note
                 }
                 if is_error(s, note) {
+                    return (*s).t_error
+                }
+                if is_char(s, note) {
+                    say_noted(s, ast.expr_pos(tree(s), e), elen(s, e), "a char is expected here, found a number", 0, 0,
+                        "write the character as 'x', or use 'char.from_u32(n)'")
                     return (*s).t_error
                 }
                 if is_bool(s, note) {
@@ -6553,6 +6630,8 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
                 }
             } else if is_int(s, dst) {
                 ih = dst
+            } else if is_char(s, dst) && !chartype.is_char_literal(b, ast.e_a(b, e)) {
+                ih = types.new_ty(table(s), types.K_U8, 0, 0)
             } else if is_bool(s, dst) {
                 ih = (*s).t_i64
             } else if types.is_ptr(table(s), dst) {
@@ -6572,6 +6651,9 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
             if wrapping && (!is_int(s, src) || !is_int(s, dst)) {
                 say(s, ast.expr_pos(b, e), 1, (&EI_MM2008[0]) as u64, 60, src as u64, dst as u64, 0, 0)
                 return (*s).t_error
+            }
+            if is_char(s, src) || is_char(s, dst) {
+                return char_cast(s, e, src, dst)
             }
             // Round GAPS (fnaddr.rs): function value <-> u64/usize, the record
             // address both ways.
@@ -6799,6 +6881,7 @@ fn ctor_check(s: *mut Sema, name: u32, e: u32) -> u32 {
 
 // Does the pattern value fit into the type? (`fits` in sema_match.rs)
 fn fits_in(s: *mut Sema, v: i64, t: u32) -> bool {
+    if is_char(s, t) { return v >= 0 && v <= 0x10FFFF }
     let bits: u32 = types.bits_of(table(s), t)
     if bits == 0 {
         return true
@@ -7679,6 +7762,14 @@ fn fmt_target(s: *mut Sema, name: u32, e: u32) -> u32 {
             var w4: [u8; 7] = "fmt_f32"
             return fmt_join(s, p, n - 9, (&w4[0]) as u64, 7)
         }
+        if is_char(s, t) {
+            var w5: [u8; 10] = "fmt_scalar"
+            return fmt_join(s, p, n - 9, (&w5[0]) as u64, 10)
+        }
+        if printany.is_builder_type(table(s), names(s), t) {
+            var w6: [u8; 10] = "fmt_append"
+            return fmt_join(s, p, n - 9, (&w6[0]) as u64, 10)
+        }
         if !is_int(s, t) {
             say_fmt_unshowable(s, e, t, false)
             return NONE
@@ -7693,6 +7784,24 @@ fn fmt_target(s: *mut Sema, name: u32, e: u32) -> u32 {
         }
         return fmt_join(s, p, n - 9, (&step[0]) as u64, slen)
     }
+}
+
+// The step behind `io.show(x)` (printany.fi), picked by the type of `x`; NONE after an error.
+fn show_target(s: *mut Sema, e: u32) -> u32 {
+    let b: *mut ast.Tree = tree(s)
+    let arg: u32 = ast.child_at(b, ast.e_b(b, e))
+    let t: u32 = expr(s, arg, NONE)
+    if is_error(s, t) {
+        return NONE
+    }
+    let name: u32 = printany.step(table(s), names(s), t)
+    if name == NONE {
+        say_noted(s, ast.expr_pos(b, arg), elen(s, arg), "cannot print a value of type %t", t as u64, 0,
+            "integers, bool, char, f32, f64 and str print; for everything else turn it into text yourself")
+    } else if is_int(s, t) {
+        unsafe { vec_push[u32](&(*s).widen, arg) }
+    }
+    return name
 }
 
 // r665 (fmtspec.rs::check_for) -- is this spec valid for the kind of value?
@@ -7727,9 +7836,6 @@ fn fspec_why(kind: u32, spec: u64) -> u32 {
     if kind == 2 {
         if ty != 0 && ty != 110 && !float_ty {
             return 6
-        }
-        if prec != 0 && ty == 0 {
-            return 7
         }
         if ty == 110 && group != 0 {
             return 5
@@ -7767,9 +7873,6 @@ fn say_fspec(s: *mut Sema, e: u32, kind: u32, spec: u64, why: u32) {
         } else if why == 6 {
             var mm3006: [u8; 75] = "in a format spec of an interpolation: format type '%c' does not fit a float"
             say(s, pos, 1, (&mm3006[0]) as u64, 75, (ty) as u64, 0, 0, 0)
-        } else if why == 7 {
-            var mm3007: [u8; 95] = "in a format spec of an interpolation: a float precision needs the type f, e, g or %%: `{x:.2f}`"
-            say(s, pos, 1, (&mm3007[0]) as u64, 95, 0, 0, 0, 0)
         } else if why == 8 {
             var mm3008: [u8; 78] = "in a format spec of an interpolation: format type '%c' does not fit a str/bool"
             say(s, pos, 1, (&mm3008[0]) as u64, 78, (ty) as u64, 0, 0, 0)
@@ -7845,6 +7948,15 @@ fn fmt_spec_target(s: *mut Sema, name: u32, e: u32, n: usize) -> u32 {
             var w4: [u8; 12] = "fmt_spec_f32"
             return fmt_join(s, p, n - 8, (&w4[0]) as u64, 12)
         }
+        if is_char(s, t) {
+            let why: u32 = fspec_why(3, spec)
+            if why != 0 {
+                say_fspec(s, e, 3, spec, why)
+                return NONE
+            }
+            var wc: [u8; 15] = "fmt_spec_scalar"
+            return fmt_join(s, p, n - 8, (&wc[0]) as u64, 15)
+        }
         if !is_int(s, t) {
             say_fmt_unshowable(s, e, t, true)
             return NONE
@@ -7894,18 +8006,7 @@ fn str_operand_bad(s: *mut Sema, t: u32) -> bool {
 }
 
 fn str_is_fmt(s: *mut Sema, t: u32) -> bool {
-    unsafe {
-        let nr: u32 = types.st_name(table(s), types.ty_a(table(s), t) as usize)
-        let it: *mut intern.Interner = names(s)
-        let n: usize = intern.intern_length(it, nr)
-        let ptr: u64 = intern.intern_ptr(it, nr)
-        var fm: [u8; 3] = "Fmt"
-        if n == 3 && rt.mem_eq(ptr, (&fm[0]) as u64, 3) {
-            return true
-        }
-        var sfm: [u8; 5] = "__Fmt"
-        return n >= 5 && rt.mem_eq(ptr + (n - 5) as u64, (&sfm[0]) as u64, 5)
-    }
+    return printany.is_builder_type(table(s), names(s), t)
 }
 
 fn fmt_builder_node(s: *mut Sema, e: u32, t: u32) -> bool {

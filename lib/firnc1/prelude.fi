@@ -2,6 +2,8 @@ import rt
 import vec
 import derive_decl
 import errentry
+import holes
+import loopscan
 import callbackarg
 import method_modules
 import inscan
@@ -18,8 +20,9 @@ const W_CHARS: usize = 3
 const W_PRINTLN: usize = 4
 const W_PRINT: usize = 5
 const W_READLN: usize = 6
-const W_NONE: usize = 7
-const WORDS: usize = 7
+const W_EPRINTLN: usize = 7
+const W_NONE: usize = 8
+const WORDS: usize = 8
 
 const K_DOTTED: usize = 0
 const K_CALLED: usize = 1
@@ -34,12 +37,16 @@ const IM_CHARS: u32 = 8
 const MAX_FORMAT_ARGS: usize = 8
 const SCAN_WANTS_TO_STR: u32 = 1
 const SCAN_BLOCKS_TO_STR: u32 = 2
-const METHOD_PARSE_FLAG: u32 = 8
-const CHAIN_FLAG: u32 = 16 // std.iter
-const HASH_WALK_FLAG: u32 = 32 // std.mapiter
+// scan flags (bin/firnc1.fi)
+const SCAN_WALKS_SEQUENCE: u32 = 4
+const SCAN_DEBUG_HOLE: u32 = 8
+// method flags: bits above the modules of method_modules
+const METHOD_PARSE_FLAG: u32 = 16
+const CHAIN_FLAG: u32 = 32 // std.iter
+const HASH_WALK_FLAG: u32 = 64 // std.mapiter
 
 struct Scan {
-    cnt: [u32; 28],
+    cnt: [u32; 32],
     recv_s: Vec[usize],
     recv_e: Vec[usize],
     imp_s: Vec[usize],
@@ -78,6 +85,7 @@ fn word_index(src: u64, s: usize, e: usize) -> usize {
     if derive_decl.dv_eq_lit(src, s, e, "println") { return W_PRINTLN }
     if derive_decl.dv_eq_lit(src, s, e, "print") { return W_PRINT }
     if derive_decl.dv_eq_lit(src, s, e, "readln") { return W_READLN }
+    if derive_decl.dv_eq_lit(src, s, e, "eprintln") { return W_EPRINTLN }
     return W_NONE
 }
 
@@ -197,6 +205,10 @@ fn skip_quoted(src: u64, n: usize, i0: usize, quote: u8) -> usize {
     if quote == 34 {
         let long: usize = lexlong.skip(src, n, i0)
         if long > 0 { return long }
+        if holes.opens_fstring(src, n, i0) {
+            let end: usize = holes.literal_end(src, n, i0, true)
+            if end != holes.NO_END { return end }
+        }
     }
     var i: usize = i0 + 1
     while i < n && at(src, i) != quote && at(src, i) != 10 {
@@ -208,8 +220,7 @@ fn skip_quoted(src: u64, n: usize, i0: usize, quote: u8) -> usize {
     return i
 }
 
-// f-string holes are code: `f"{n.to_str()}"` needs the same std modules as the
-// bare call. A hole cannot hold braces, so the next `}` closes it.
+// f-string holes are code: `f"{n.to_str()}"` needs the same std modules as the bare call.
 fn scan_holes(src: u64, from: usize, to: usize, sc: *mut Scan) {
     var i: usize = from
     while i < to {
@@ -218,8 +229,8 @@ fn scan_holes(src: u64, from: usize, to: usize, sc: *mut Scan) {
         } else if i + 1 < to && at(src, i + 1) == 123 {
             i = i + 2
         } else {
-            var close: usize = i + 1
-            while close < to && at(src, close) != 125 { close = close + 1 }
+            var close: usize = holes.hole_end(src, to, i)
+            if close == holes.NO_END { close = to }
             scan_range(src, i + 1, close, sc)
             i = close + 1
         }
@@ -287,7 +298,7 @@ fn scan_range(src: u64, from: usize, n: usize, sc: *mut Scan) {
 }
 
 fn scan_new() -> Scan {
-    return Scan { cnt: [0 as u32; 28], recv_s: vec_new[usize](), recv_e: vec_new[usize](), imp_s: vec_new[usize](), imp_e: vec_new[usize](), declares_to_str_method: false, imported: 0, calls: vec_new[usize](), main_at: 0 }
+    return Scan { cnt: [0 as u32; 32], recv_s: vec_new[usize](), recv_e: vec_new[usize](), imp_s: vec_new[usize](), imp_e: vec_new[usize](), declares_to_str_method: false, imported: 0, calls: vec_new[usize](), main_at: 0 }
 }
 
 fn contains(src: u64, n: usize, first: u8, lit: str) -> bool {
@@ -456,8 +467,9 @@ fn expand(sc: *mut Scan, src: u64, n: usize, needs_io: bool, out: *mut rt.Buf) -
     let rewrite_calls: bool = format_ok && vec_len[usize](&(*sc).calls) > 0
     let want_println: bool = only_called(sc, W_PRINTLN)
     let want_print: bool = only_called(sc, W_PRINT)
+    let want_eprintln: bool = only_called(sc, W_EPRINTLN)
     let want_readln: bool = only_called(sc, W_READLN)
-    let want_wrappers: bool = want_println || want_print || want_readln || rewrite_calls || needs_io
+    let want_wrappers: bool = want_println || want_print || want_eprintln || want_readln || rewrite_calls || needs_io
     if !(want_parse || want_format || want_chars || want_wrappers) { return false }
     if want_parse { put(out, "import std.parse; ") }
     if want_format { put(out, "import std.format; ") }
@@ -472,6 +484,7 @@ fn expand(sc: *mut Scan, src: u64, n: usize, needs_io: bool, out: *mut rt.Buf) -
     if rewrite_calls { put_show_wrapper(out) }
     if want_println { put(out, "fn println(s: str) { __std_io.print_line(s) }\n") }
     if want_print { put(out, "fn print(s: str) { __std_io.print(s) }\n") }
+    if want_eprintln { put(out, "fn eprintln(s: str) { __std_io.eprint_line(s) }\n") }
     if want_readln { put(out, "fn readln() -> str { return __std_io.read_line() }\n") }
     return true
 }
@@ -479,6 +492,14 @@ fn expand(sc: *mut Scan, src: u64, n: usize, needs_io: bool, out: *mut rt.Buf) -
 fn pl_scan_flags(src: u64, n: usize) -> u32 {
     if PRELUDE_OFF != 0 { return SCAN_BLOCKS_TO_STR }
     if contains(src, n, 112 as u8, "profile kernel") { return 0 as u32 }
+    var flags: u32 = 0
+    if loopscan.walks_sequences(src, n) { flags = SCAN_WALKS_SEQUENCE }
+    if contains(src, n, 58 as u8, ":?}") { flags = flags | SCAN_DEBUG_HOLE }
+    return flags | to_str_flags(src, n)
+}
+
+// Does the source need std.tostr for its `.to_str()` calls, or does it forbid it?
+fn to_str_flags(src: u64, n: usize) -> u32 {
     if !contains(src, n, 116 as u8, "to_str") { return 0 as u32 }
     var sc: Scan = scan_new()
     defer scan_free(&sc)

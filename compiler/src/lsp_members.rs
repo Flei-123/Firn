@@ -30,7 +30,8 @@ fn builtin_blocks(ty: &str) -> Vec<(&'static str, &str)> {
     match ty {
         "Vec" => vec![("vec", "Vec"), ("vecmethods", "Vec")],
         "str" => vec![("strmethods", "StrMethods")],
-        "u32" => vec![("chars", "u32"), ("nummethods", "u32")],
+        "u32" => vec![("nummethods", "u32")],
+        "char" => vec![("chars", "char"), ("tostr", "char")],
         "Span" => vec![("core", "Span")],
         t if is_number(t) => vec![("nummethods", t)],
         _ => Vec::new(),
