@@ -2,7 +2,7 @@
 """Every diagnostic has a stable code.
 
     check.py                  registry format, frozen meanings, message literals
-    check.py --corpus FIRNC   also compile every negative and borrow view test: no F0000
+    check.py --corpus FIRNC   also compile every negative, borrow and escape test: no F0000
     check.py --add [..]       append the missing registry lines
     check.py --freeze         record the current meanings in codes.lock
 """
@@ -63,8 +63,9 @@ def missing_literals(table):
 def negative_tests():
     tests = registry.ROOT / "tests"
     # The borrow checker builds its texts from parts, only its own corpus shows them.
-    views = sorted(registry.ROOT.glob("tools/safety/borrow/view_*.fi"))
-    return sorted(tests.glob("neg/*.fi")) + sorted(tests.glob("stable/neg/*.fi")) + views
+    borrow = sorted(registry.ROOT.glob("tools/safety/borrow/*.fi"))
+    escape = sorted(registry.ROOT.glob("tools/escape/reject/*.fi"))
+    return sorted(tests.glob("neg/*.fi")) + sorted(tests.glob("stable/neg/*.fi")) + borrow + escape
 
 
 def uncoded_in(compiler, source, scratch):

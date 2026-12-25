@@ -227,7 +227,7 @@ def generate(data_dir, out_path):
         'const FLAT_BLOB: str = "%s"' % lit_string(blob),
         "",
         "fn flat_make() -> mc_flat.Flat {",
-        "    return mc_flat.flat_open(FLAT_BLOB.p as u64)",
+        "    unsafe { return mc_flat.flat_open(FLAT_BLOB.p as u64) }",
         "}",
         "",
     ]
