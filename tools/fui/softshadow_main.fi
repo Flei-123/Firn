@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
-// tools/fui/softshadow_main.fi -- softshadow.rrect_shadow reuses profiles and
-// runs; every octet has to equal the per-pixel formula over the WHOLE canvas
-// (so a shadow that stops short, above the card too, turns this red).
+// tools/fui/softshadow_main.fi -- softshadow.rrect_shadow keeps an alpha map
+// with shared profiles and runs; every octet has to equal the per-pixel formula
+// over the WHOLE canvas (so a shadow that stops short, above the card too,
+// turns this red). Each case is painted again moved by whole pixels: that must
+// come out of the picture cache and still equal the formula.
 //
 //     softshadow      exit 0 = pass
 import std.rt
 import paint.canvas
 import fui.painter
 import fui.effect
+import fui.fcache
 import fui.softshadow
 
 const CW: usize = 240
@@ -48,6 +51,16 @@ fn some_case() -> Case {
         lift: pick(0 - 6, 24), blur: blur, col: ((next(256) << 24) | next(16777216)) as u32 }
 }
 
+fn quarters(v: f64) -> f64 { return (effect.flo(v * 4.0) as f64) / 4.0 }
+
+// Does the shadow of `k` reach the rows [top, bottom) of the canvas (otherwise
+// there is nothing to look up)?
+fn painted(k: Case, top: i64, bottom: i64) -> bool {
+    let sy: f64 = k.y + k.lift
+    return k.x - k.blur < (CW as f64) - 1.0 && k.x + k.w + k.blur > 1.0 &&
+    sy - k.blur < (bottom as f64) - 1.0 && sy + k.h + k.blur > (top as f64) + 1.0
+}
+
 // The signed distance with an octagon for the circle: the shadow's spec.
 fn distance(px: f64, py: f64, cx: f64, cy: f64, hx: f64, hy: f64, r: f64) -> f64 {
     var qx: f64 = px - cx
@@ -71,14 +84,19 @@ fn distance(px: f64, py: f64, cx: f64, cy: f64, hx: f64, hy: f64, r: f64) -> f64
     return big + 0.414 * small + inside - r
 }
 
-// The formula on every pixel inside the clip [clip, clip + size).
+// The formula on every pixel inside the clip [clip, clip + size), measured from
+// the card's whole pixel (the shadow looks the same wherever the card stands).
 fn reference(px: u64, k: Case, clip: *mut i64) {
     unsafe {
         var r: f64 = k.r
         var m: f64 = k.w
         if k.h < m { m = k.h }
         if r > m / 2.0 { r = m / 2.0 }
-        let cx: f64 = k.x + k.w / 2.0
+        let ox: i64 = effect.flo(k.x)
+        let oy: i64 = effect.flo(k.y)
+        let x: f64 = k.x - ox as f64
+        let y: f64 = k.y - oy as f64
+        let cx: f64 = x + k.w / 2.0
         let hx: f64 = k.w / 2.0 - r
         let hy: f64 = k.h / 2.0 - r
         let ca: f64 = ((k.col >> 24) & 255 as u32) as f64
@@ -86,10 +104,10 @@ fn reference(px: u64, k: Case, clip: *mut i64) {
         while yy < *((clip as u64 + 8) as *mut i64) {
             var xx: i64 = 0
             while xx < CW as i64 {
-                let fx: f64 = (xx as f64) + 0.5
-                let fy: f64 = (yy as f64) + 0.5
-                if distance(fx, fy, cx, k.y + k.h / 2.0, hx, hy, r) >= 0.0 - 1.0 {
-                    let d: f64 = distance(fx, fy, cx, k.y + k.lift + k.h / 2.0, hx, hy, r)
+                let fx: f64 = ((xx - ox) as f64) + 0.5
+                let fy: f64 = ((yy - oy) as f64) + 0.5
+                if distance(fx, fy, cx, y + k.h / 2.0, hx, hy, r) >= 0.0 - 1.0 {
+                    let d: f64 = distance(fx, fy, cx, y + k.lift + k.h / 2.0, hx, hy, r)
                     var t: f64 = (d + k.blur * 0.5) / (k.blur * 1.5)
                     if t < 0.0 { t = 0.0 }
                     if t < 1.0 {
@@ -114,6 +132,29 @@ fn ground(px: u64) {
     }
 }
 
+// True when the shadow of `k`, painted on a fresh ground (cut to the rows of
+// `clip`), equals the formula.
+#[allow_escape]
+fn matches(z: *mut painter.Painter, want: u64, k: Case, clip: *mut i64, clipped: bool) -> bool {
+    unsafe {
+        let cv: *mut canvas.Canvas = painter.painter_canvas(z)
+        let got: u64 = canvas.canvas_pixels(cv) as u64
+        ground(got)
+        ground(want)
+        var pushed: bool = false
+        if clipped {
+            pushed = canvas.clip_push_rect(cv, 0.0, (*clip) as f64, CW as f64,
+                (*((clip as u64 + 8) as *mut i64)) as f64)
+        }
+        softshadow.rrect_shadow(z, k.x, k.y, k.w, k.h, k.r, k.lift, k.blur, k.col)
+        if pushed {
+            canvas.clip_pop(cv)
+        }
+        reference(want, k, clip)
+        return rt.mem_eq(got, want, CW * CH * 4)
+    }
+}
+
 #[allow_escape]
 fn main(start: u64) -> i32 {
     var cv: canvas.Canvas = canvas.canvas_new()
@@ -123,27 +164,29 @@ fn main(start: u64) -> i32 {
     !painter.painter_init(&z, &cv, CW, CH) {
         return 3
     }
-    let got: u64 = canvas.canvas_pixels(&cv) as u64
     let expect: u64 = canvas.canvas_pixels(&want) as u64
     var bad: u64 = 0
     var i: u64 = 0
     while i < CASES {
-        let k: Case = some_case()
-        ground(got)
-        ground(expect)
+        var k: Case = some_case()
         var clip: [i64; 2] = [0, CH as i64]
-        var pushed: bool = false
-        if next(4) == 0 {
+        let clipped: bool = next(4) == 0
+        if clipped {
             clip[0] = next(80) as i64
             clip[1] = clip[0] + 1 + next(100) as i64
-            pushed = canvas.clip_push_rect(&cv, 0.0, clip[0] as f64, CW as f64, clip[1] as f64)
         }
-        softshadow.rrect_shadow(&z, k.x, k.y, k.w, k.h, k.r, k.lift, k.blur, k.col)
-        if pushed {
-            canvas.clip_pop(&cv)
+        if !matches(&z, expect, k, &clip[0], clipped) {
+            bad = bad + 1
         }
-        reference(expect, k, &clip[0])
-        if !rt.mem_eq(got, expect, CW * CH * 4) {
+        // quarters move by whole pixels without rounding: the same map
+        k.x = quarters(k.x)
+        k.y = quarters(k.y)
+        let first: bool = matches(&z, expect, k, &clip[0], clipped)
+        let stored: bool = painted(k, clip[0], clip[1])
+        let hits: u64 = fcache.fc_hits()
+        k.x = k.x + 3.0
+        k.y = k.y + 5.0
+        if !first || !matches(&z, expect, k, &clip[0], clipped) || (stored && painted(k, clip[0], clip[1]) && fcache.fc_hits() == hits) {
             bad = bad + 1
         }
         i = i + 1

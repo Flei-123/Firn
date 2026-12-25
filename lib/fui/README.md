@@ -66,12 +66,14 @@ Counted by the osum ratchet `tools/symbols/count.sh` (target 0).
 
 ## Painting caches
 
-- `fcache.fi` — kept coverage of text runs, icons and round shapes under one
-  byte budget with LRU eviction; block format `lib/paint/covruns.fi`, write-back
-  `lib/paint/runfill.fi`.
-- `softshadow.fi` — soft card shadows (`rrect_shadow`): side profiles and the
-  flat middle are computed once per call, nothing is kept. Test:
-  `tools/fui/softshadow_main.fi`.
+- `fcache.fi` — the picture cache: blocks of octets under one byte budget with
+  LRU eviction, nothing about their content. Tests: `roundcache_main.fi`,
+  `tempo_main.fi`.
+- `covcache.fi` — kept coverage of text runs, icons and round shapes in it;
+  block format `lib/paint/covruns.fi`, write-back `lib/paint/runfill.fi`.
+- `softshadow.fi` — soft card shadows (`rrect_shadow`), alpha maps kept in the
+  picture cache; `shadowmap.fi` builds and blends one map (side profiles and the
+  flat middle once). Test: `tools/fui/softshadow_main.fi`.
 - `shapecache.fi` — keys of round boxes and rings (`painter.round_rect` /
   `round_ring`). Tests: `tools/fui/roundcache_main.fi`, `covruns_main.fi`,
   `tempo_main.fi`.
