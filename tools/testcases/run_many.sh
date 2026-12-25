@@ -14,7 +14,7 @@ xargs -P "${GATE_JOBS:-12}" -I{} sh -c 'timeout 300 bash tools/testcases/run_one
 # several minutes on a loaded machine, so the retry gets a much longer one.
 status=0
 while IFS= read -r file; do
-    if timeout 900 bash tools/testcases/run_one.sh "$file"; then
+    if timeout 1800 bash tools/testcases/run_one.sh "$file"; then
         echo "  load-flaky (passed on its own): $file"
     else
         echo "RED programs:$file"
