@@ -2,24 +2,21 @@
 # SPDX-License-Identifier: MPL-2.0
 # tools/fui/apptree.sh -- THE MEASUREMENT BEHIND docs/APP-TREE.md.
 #
-# Builds tools/fui/apptree_main.fi twice and runs each build three
-# times (15 rounds each), then prints the median of every value:
-#
-#   cap128   the library as it is (scene.SCENE_MAX = 128)
-#   big      a COPY of lib/ with SCENE_MAX = A11Y_MAX = 1024, so the
-#            synthetic trees can grow to 1009 nodes
+# Builds tools/fui/apptree_main.fi once and runs it three times (15 rounds
+# each) with trees of up to 128 and up to 1024 nodes, then prints the median of
+# every value per size (n128, n1024).
 #
 # Every run also paints each synthetic tree without culling (draw_nocull_us,
 # the library culls since r101) and measures it again with the measure memo
 # (measure_memo_us, r100). The pictures must stay the same octets (pix= is a
 # checksum of the canvas); the script says WRONG otherwise.
 #
-# Nothing in lib/ is changed; the copies live in $W (default
-# /tmp/fui-apptree). The numbers depend on the machine and its load --
-# docs/APP-TREE.md names the conditions of the run it quotes.
+# The binary lives in $W (default a temporary directory, removed afterwards).
+# The numbers depend on the machine and its load -- docs/APP-TREE.md names the
+# conditions of the run it quotes.
 #
-#     tools/fui/apptree.sh            both builds
-#     tools/fui/apptree.sh --quick    cap128 only, one run
+#     tools/fui/apptree.sh            both sizes
+#     tools/fui/apptree.sh --quick    up to 128 nodes, one run
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$(pwd)"
@@ -30,44 +27,24 @@ if [ -z "${W:-}" ]; then
 fi
 mkdir -p "$W"
 
-FIRNLIB="$ROOT/lib" "$FIRNC" --opt-level=release-fast -o "$W/cap128" \
+FIRNLIB="$ROOT/lib" "$FIRNC" --opt-level=release-fast -o "$W/apptree" \
     tools/fui/apptree_main.fi
 if [ "$1" = "--quick" ]; then
-    "$W/cap128" 128 5
+    "$W/apptree" 128 5
     exit $?
 fi
 
-# ---- the copy with room for 1024 nodes
-cp -r "$ROOT/lib" "$W/lib1024"
-sed -i 's/^const SCENE_MAX: usize = 128$/const SCENE_MAX: usize = 1024/
-s/nodes: \[Node; 128\],/nodes: [Node; 1024],/
-s/nodes: \[node_blank(); 128\]/nodes: [node_blank(); 1024]/
-s/s: \[MemoSlot; 128\],/s: [MemoSlot; 1024],/
-s/\[memo_slot_blank(); 128\]/[memo_slot_blank(); 1024]/' \
-    "$W/lib1024/fui/scene.fi"
-sed -i 's/^const A11Y_MAX: usize = 128$/const A11Y_MAX: usize = 1024/
-s/a: \[Ann; 128\],/a: [Ann; 1024],/
-s/ord: \[usize; 128\],/ord: [usize; 1024],/
-s/A11y { a: \[ann_blank(); 128\], ord: \[0; 128\], nord: 0 }/A11y { a: [ann_blank(); 1024], ord: [0; 1024], nord: 0 }/' \
-    "$W/lib1024/fui/a11y.fi"
-if grep -q '128\]' "$W/lib1024/fui/scene.fi" "$W/lib1024/fui/a11y.fi"; then
-    echo "apptree.sh: the 1024 copy still has a 128-array -- the patch no longer fits"
-    exit 1
-fi
-FIRNLIB="$W/lib1024" "$FIRNC" --opt-level=release-fast -o "$W/big" \
-    tools/fui/apptree_main.fi
-
-# ---- three runs of each, medians
+# ---- three runs of each size, medians
 # (culling is in the library since r101: every run paints with and without
 # it, draw_us / draw_nocull_us, and fails when the octets differ)
 cd "$W"
 python3 - <<'EOF'
 import re, statistics, subprocess, sys
-builds = [("cap128", "./cap128", "128"), ("big", "./big", "1024")]
+sizes = [("n128", "128"), ("n1024", "1024")]
 runs = {}
 for rep in range(3):
-    for name, exe, mx in builds:
-        r = subprocess.run([exe, mx, "15"], capture_output=True, text=True)
+    for name, mx in sizes:
+        r = subprocess.run(["./apptree", mx, "15"], capture_output=True, text=True)
         if r.returncode != 0:
             sys.exit("apptree.sh: %s exited %d\n%s" % (name, r.returncode, r.stdout))
         for line in r.stdout.splitlines():

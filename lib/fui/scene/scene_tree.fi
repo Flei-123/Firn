@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/scene/scene_tree.fi -- building the tree: slots, limits and parent/child links
+// Part of fui.scene; callers outside this folder go through lib/fui/scene.fi (see lib/fui/scene/README.md).
+
+import fui.widget
+import fui.flex
+import std.rt
+import fui.scene.scene_content
+import fui.scene.scene_flexprops
+import fui.scene.scene_model
+
+fn scene_new() -> scene_model.Scene {
+    return scene_model.Scene { nodes: 0, nsz: 0, hi: 0, n: 0, root: scene_model.SCENE_NONE,
+        phase: scene_model.PHASE_BUILD, drift: 0, kidof: 0, depthof: 0, nodeof: 0,
+        xfof: 0, limof: 0, view_w: 0, dmode: 0 as u32, reflows: 0,
+        cull: 1 as u32, culled: 0, memo: 0, gpool: 0, gsz: 0 }
+}
+
+static mut SC_EPOCH: u64 = 0
+// bumped by every call that edits the node tree or a node's layout/style (the host asks whether a timer step changed the scene)
+fn scene_epoch() -> u64 { return SC_EPOCH }
+
+fn scene_reset(sc: *mut scene_model.Scene) {
+    SC_EPOCH = SC_EPOCH +% (1 as u64)
+    (*sc).n = 0
+    (*sc).root = scene_model.SCENE_NONE
+    (*sc).phase = scene_model.PHASE_BUILD
+    (*sc).drift = 0
+    (*sc).kidof = 0
+    (*sc).depthof = 0
+    (*sc).nodeof = 0
+    (*sc).xfof = 0
+    (*sc).limof = 0
+    (*sc).dmode = 0 as u32
+}
+
+fn scene_count(sc: *mut scene_model.Scene) -> usize { return (*sc).n }
+fn scene_root(sc: *mut scene_model.Scene) -> usize { return (*sc).root }
+fn scene_phase(sc: *mut scene_model.Scene) -> u32 { return (*sc).phase }
+fn scene_size_drift(sc: *mut scene_model.Scene) -> usize { return (*sc).drift }
+
+// HOW MANY BOXES HAVE MORE CHILDREN THAN A BOX DISTRIBUTES. The
+// number applies to the LAST pass that distributed children
+// (`scene_measure` and `scene_layout` each reset it to zero) --
+// just as `scene_size_drift` applies to the last drawing. If it is
+// not zero, children are missing in the picture, and the caller knows it instead of
+// searching for it.
+fn scene_kid_overflow(sc: *mut scene_model.Scene) -> usize { return (*sc).kidof }
+
+// HOW OFTEN THE STYLE BROKE OFF AT THE DEPTH. Beyond
+// sheet.CHAIN_MAX levels there is no chain any more in which a rule
+// could select; the subtree therefore stays UNSTYLED. This number
+// says so -- before, nobody did.
+fn scene_depth_overflow(sc: *mut scene_model.Scene) -> usize { return (*sc).depthof }
+
+// HOW MANY NODES THE TREE COULD NO LONGER TAKE. The number applies
+// to the whole build since the last `scene_reset` -- unlike
+// `kidof`, which belongs to the last pass, because nodes are created in
+// pass 0. Zero means: the tree stands there complete.
+fn scene_node_overflow(sc: *mut scene_model.Scene) -> usize { return (*sc).nodeof }
+
+// HOW OFTEN A TRANSFORMATION WAS SKIPPED. Applies to the last
+// drawing, like `scene_size_drift`.
+fn scene_xform_skipped(sc: *mut scene_model.Scene) -> usize { return (*sc).xfof }
+
+// DO THE THREE LIMITS FIT TOGETHER? The reasoning stands at
+// WORK_MAX: Firn accepts no name for an array length, so there
+// is the length of the work arrays twice -- as a digit in the array and as a
+// name here. This function is the bracket around both places, and it
+// is CALLED before anything is written.
+fn scene_limits_ok() -> bool {
+    return scene_model.KIDS_MAX <= scene_model.WORK_MAX && scene_model.KIDS_MAX <= flex.FLEX_MAX
+}
+
+// The length of the work arrays, so that a check can name it
+// without writing the digit a third time.
+fn scene_work_max() -> usize { return scene_model.WORK_MAX }
+
+// HOW OFTEN A PASS DID NOT RUN BECAUSE OF THE LIMITS. Zero
+// means: `scene_measure` and `scene_layout` really calculated.
+// If it is not zero, there is no picture -- and that is the honest
+// answer to the fact that the alternative would be a write access behind the
+// array.
+fn scene_limit_break(sc: *mut scene_model.Scene) -> usize { return (*sc).limof }
+
+// ======================================================================
+// AN ANSWER TO "WHY IS SOMETHING MISSING THERE" -- IN ONE NUMBER
+// ======================================================================
+//
+// The five counters above are individually right and together unwieldy:
+// whoever wants to know after the build whether his picture is complete does not
+// want to ask five questions, but one. `scene_overflow_reason`
+// is this one question, and it answers with the MOST SERIOUS reason
+// that applies -- in this order:
+//
+//     OF_LIMITS   The limits no longer fit together. Then
+//                 nothing was arranged; everything else is a consequence.
+//     OF_NODES    The tree was full. Nodes are missing entirely.
+//     OF_KIDS     A box had more children than it distributes.
+//     OF_DEPTH    The style broke off at the depth -- the picture
+//                 stands, but a subtree is unstyled.
+//
+// A caller thereby writes ONE line ("the tree is not
+// complete, reason N") instead of none -- and exactly that is what
+// tools/fui/gallery9_main.fi and demos/fuidemo/main.fi have done since this
+// round. The number stays retrievable alongside: the reason says WHAT, the
+// counters say HOW MUCH.
+fn scene_overflow_reason(sc: *mut scene_model.Scene) -> u32 {
+    if (*sc).limof != 0 {
+        return scene_model.OF_LIMITS
+    }
+    if (*sc).nodeof != 0 {
+        return scene_model.OF_NODES
+    }
+    if (*sc).kidof != 0 {
+        return scene_model.OF_KIDS
+    }
+    if (*sc).depthof != 0 {
+        return scene_model.OF_DEPTH
+    }
+    return scene_model.OF_NONE
+}
+
+fn scene_node(sc: *mut scene_model.Scene, i: usize) -> *mut scene_model.Node {
+    return &(*nd(sc, i))
+}
+
+// THE NODE ARRAY LIVES ON THE HEAP (r102/r222). One block of SCENE_MAX
+// nodes is mapped on first use; the kernel hands out zero pages, so only
+// the part a tree really touches costs memory. The block never moves
+// (a pointer from `node_widget` stays valid while the tree grows), and a
+// slot is blanked (`node_blank`) the first time it is reached -- `hi` is
+// how many slots were. `scene_new` allocates nothing, so a Scene that is
+// copied by value (a probe, `[level; 3]`) never shares or leaks a block.
+//
+// `nd_grow` maps the block and blanks the slots up to `k`; an index past
+// SCENE_MAX is clamped to the last slot instead of reading behind the block.
+fn scene_ensure(sc: *mut scene_model.Scene) -> bool {
+    if (*sc).nodes != 0 {
+        return true
+    }
+    var probe: [scene_model.Node; 2] = [scene_model.node_blank(); 2]
+    let sz: u64 = (&probe[1]) as u64 - (&probe[0]) as u64
+    let p: u64 = rt.heap_alloc(scene_model.SCENE_MAX * sz as usize)
+    if p == 0 {
+        return false
+    }
+    (*sc).nsz = sz
+    (*sc).nodes = p
+    (*sc).hi = 0
+    return true
+}
+
+fn nd_grow(sc: *mut scene_model.Scene, k: usize) -> usize {
+    var j: usize = k
+    if j >= scene_model.SCENE_MAX {
+        j = scene_model.SCENE_MAX - 1
+    }
+    scene_ensure(sc)
+    while (*sc).hi <= j {
+        *(((*sc).nodes + ((*sc).hi as u64) * (*sc).nsz) as *mut scene_model.Node) = scene_model.node_blank()
+        (*sc).hi = (*sc).hi + 1
+    }
+    return j
+}
+
+// The pointer to node `i`. (The `sc +% (nodes -% sc + ...)` form equals nodes + k * nsz; it
+// only gives the escape analysis the fact that the result belongs to what `sc` points at: a text pointer stored
+// into a node then lands in the caller's Scene, exactly as before the nodes
+// moved to the heap, and a local text is still accepted.)
+fn nd(sc: *mut scene_model.Scene, i: usize) -> *mut scene_model.Node {
+    var k: usize = i
+    if k >= (*sc).hi {
+        k = nd_grow(sc, k)
+    }
+    return ((sc as u64) +% ((*sc).nodes -% (sc as u64) +% (k as u64) * (*sc).nsz)) as *mut scene_model.Node
+}
+
+// Give the node block back. The Scene is empty (and usable) afterwards.
+fn scene_free(sc: *mut scene_model.Scene) {
+    if (*sc).nodes != 0 {
+        rt.heap_free((*sc).nodes, scene_model.SCENE_MAX * (*sc).nsz as usize)
+    }
+    (*sc).nodes = 0
+    (*sc).hi = 0
+    if (*sc).gpool != 0 {
+        rt.heap_free((*sc).gpool, scene_model.SCENE_MAX * (*sc).gsz as usize)
+    }
+    (*sc).gpool = 0
+    scene_reset(sc)
+}
+
+// CREATE A NODE. `parent` is SCENE_NONE for the root.
+// Returned is the slot; if the tree is full, SCENE_NONE comes back
+// -- THE SAME number with which this module says "no node" everywhere.
+// Formerly SCENE_MAX stood here, so a valid-looking slot:
+// whoever called `node_set_text` with it wrote behind the last array element.
+// Now the answer is honest, and every setter checks its slot
+// (`i >= (*sc).n`) and otherwise does nothing -- a full tree loses
+// nodes, but it damages nothing.
+fn scene_add(sc: *mut scene_model.Scene, parent: usize, kind: u32) -> usize {
+    SC_EPOCH = SC_EPOCH +% (1 as u64)
+    if (*sc).n >= scene_model.SCENE_MAX || !scene_ensure(sc) {
+        // THE FEEDBACK CHANNEL TO THE LIMIT. SCENE_NONE is seen only by whoever
+        // looks; in a loop over two hundred rows nobody
+        // sees it. So every rejected node is COUNTED, like
+        // `kidof` and `drift`, and `scene_node_overflow` hands out
+        // the number.
+        (*sc).nodeof = (*sc).nodeof + 1
+        return scene_model.SCENE_NONE
+    }
+    let i: usize = (*sc).n
+    // A PARAGRAPH REMEMBERS ITS WIDTH ACROSS scene_reset. A program that
+    // describes its tree anew every frame builds the same node in the same
+    // slot; the width the last layout gave it is the best first guess, so
+    // the frame needs no extra measure + layout round (scene_reflows = 0).
+    // Only a hint: para_widths checks it after the layout like any width.
+    let hint: f64 = (*nd(sc, i)).avail
+    let hint_for: f64 = (*nd(sc, i)).avail_for
+    *nd(sc, i) = scene_model.node_blank()
+    (*nd(sc, i)).avail = hint
+    (*nd(sc, i)).avail_for = hint_for
+    (*nd(sc, i)).kind = kind
+    (*nd(sc, i)).parent = parent
+    // A kind gets its carrier: a text is a label,
+    // a box is a frameless something, a widget says its kind
+    // itself (node_set_widget_kind).
+    if kind == scene_model.N_TEXT {
+        widget.w_set_kind(&(*nd(sc, i)).e, widget.KIND_LABEL)
+    } else {
+        widget.w_set_kind(&(*nd(sc, i)).e, widget.KIND_NONE)
+    }
+    (*sc).n = i + 1
+    if parent == scene_model.SCENE_NONE {
+        if (*sc).root == scene_model.SCENE_NONE {
+            (*sc).root = i
+        }
+        return i
+    }
+    if parent >= (*sc).n {
+        return i
+    }
+    let p: *mut scene_model.Node = &(*nd(sc, parent))
+    if (*p).first == scene_model.SCENE_NONE {
+        (*p).first = i
+    } else {
+        (*nd(sc, (*p).last)).next = i
+    }
+    (*p).last = i
+    (*p).nkids = (*p).nkids + 1
+    widget.w_set_shown(&(*nd(sc, i)).e, !widget.w_is_unshown(&(*p).e))
+    return i
+}
+
+// CREATE A BOX -- node and distribution in ONE sentence. An
+// N_BOX without a flexbox practically never exists in a described surface:
+// a box IS what distributes its children. That is why
+// the direction stands here right along with it -- and the class by which
+// the style sheet later finds it likewise. If the tree hits its limit,
+// this function passes SCENE_NONE on and touches nothing.
+fn scene_box(sc: *mut scene_model.Scene, parent: usize, cls: u32, dir: u32,
+    justify: u32, align_items: u32) -> usize {
+    let i: usize = scene_add(sc, parent, scene_model.N_BOX)
+    if i == scene_model.SCENE_NONE {
+        return i
+    }
+    // 0 means "no class". A class name arises in
+    // sheet.sheet_name from a string, and the function returns
+    // expressly 1 for a hash of 0 -- so zero
+    // is free and needs no name of its own.
+    if cls != 0 as u32 {
+        scene_content.node_add_class(sc, i, cls)
+    }
+    scene_flexprops.node_set_flex(sc, i, dir, justify, align_items)
+    return i
+}
+
+// THE SAME FOR A WIDGET: kind and label belong together.
+// An N_WIDGET without `node_set_widget_kind` would be a button without a kind,
+// and a button without text is usable in no surface of this house.
+// The pointer to the text stays with the caller: a node only
+// holds it, it does not copy it (node_set_text).
+fn scene_widget(sc: *mut scene_model.Scene, parent: usize, k: u32, p: u64,
+    n: usize) -> usize {
+    let i: usize = scene_add(sc, parent, scene_model.N_WIDGET)
+    if i == scene_model.SCENE_NONE {
+        return i
+    }
+    scene_content.node_set_widget_kind(sc, i, k)
+    scene_content.node_set_text(sc, i, p, n)
+    return i
+}
+
+fn scene_parent(sc: *mut scene_model.Scene, i: usize) -> usize {
+    return (*nd(sc, i)).parent
+}
+
+fn scene_first_child(sc: *mut scene_model.Scene, i: usize) -> usize {
+    return (*nd(sc, i)).first
+}
+
+fn scene_next_sibling(sc: *mut scene_model.Scene, i: usize) -> usize {
+    return (*nd(sc, i)).next
+}
+
+fn scene_child_count(sc: *mut scene_model.Scene, i: usize) -> usize {
+    return (*nd(sc, i)).nkids
+}
+
+fn scene_child_at(sc: *mut scene_model.Scene, i: usize, k: usize) -> usize {
+    var c: usize = (*nd(sc, i)).first
+    var j: usize = 0
+    while c != scene_model.SCENE_NONE && j < k {
+        c = (*nd(sc, c)).next
+        j = j + 1
+    }
+    return c
+}

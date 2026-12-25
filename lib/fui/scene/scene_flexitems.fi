@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/scene/scene_flexitems.fi -- what a flex line is told about each child
+// Part of fui.scene; callers outside this folder go through lib/fui/scene.fi (see lib/fui/scene/README.md).
+
+import fui.style
+import fui.widget
+import fui.flex
+import fui.grid
+import fui.render
+import fui.scene.scene_gridlayout
+import fui.scene.scene_model
+import fui.scene.scene_tree
+import fui.scene.scene_visibility
+
+// FlexItems are made from the measured children. The conversion f64 ->
+// integer basis is done by flex.flex_item_from_pref, and as the
+// only place -- whoever rounds himself here gets two boxes with
+// the same text in two widths.
+// `room` = the inner width of the box in pixels when arranging, < 0 when
+// measuring (no width known yet).
+fn fill_items(sc: *mut scene_model.Scene, cx: *mut render.Ctx, i: usize,
+    items: *mut flex.FlexItem, room: i64) -> usize {
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    let line: bool = flex.flex_is_row(&(*nd).fb)
+    var c: usize = scene_visibility.next_in_flow(sc, (*nd).first)
+    var n: usize = 0
+    while c != scene_model.SCENE_NONE && n < scene_model.KIDS_MAX {
+        let kid: *mut scene_model.Node = &(*scene_tree.nd(sc, c))
+        var it: flex.FlexItem = flex.flex_item_from_pref((*kid).pw,
+            (*kid).ph, line)
+        var b: i64 = it.basis
+        if (*kid).basis >= 0 {
+            // A fixed basis is a length from the design -- so
+            // via the same way as every other (see `px_of`).
+            b = render.len_signed(cx, (*kid).basis) as i64
+        }
+        flex.item_set_flex(&it, (*kid).grow, (*kid).shrink, b)
+        // THE LIMITS OF THE NODE GO ON -- BUT ONLY IF THERE ARE ANY.
+        // `flex_item_from_pref` sets a content-based minimum size
+        // (the measured basis, like `min-width: auto` on the
+        // web): a button does not shrink below its own text.
+        // Whoever passed the two zeros of the node through here unseen would
+        // take away exactly this lower bound from it
+        // -- a narrow row would then squeeze all buttons down to twenty
+        // points, and the described bar would stand differently
+        // from the painted one. So the rule is: 0/0 means "no OWN
+        // limit", and then the content-based one stays.
+        if (*kid).min_main != 0 || (*kid).max_main != 0 {
+            flex.item_set_bounds(&it,
+                render.len_signed(cx, (*kid).min_main) as i64,
+                render.len_signed(cx, (*kid).max_main) as i64)
+        }
+        flex.item_set_align(&it, (*kid).align_self)
+        // A PARAGRAPH MAY SHRINK below its one-line width -- that is the
+        // point of it (CSS: its min-content is a word, not the line).
+        if (*kid).wrap > 0 && line && (*kid).min_main == 0 {
+            it.min_main = 0
+        }
+        if line && (*kid).minc >= 0.0 && (*kid).min_main == 0 {
+            it.min_main = flex.flex_px((*kid).minc)
+        }
+        if (*nd).strict != (0 as u32) || kid_extras(kid) {
+            item_extras(cx, nd, kid, &it, line, room)
+        }
+        if (*kid).clip != (0 as u32) && (*kid).min_main == 0
+        && (line && (*kid).mn_w == 0 || !line && (*kid).mn_h == 0) {
+            it.min_main = it.mgn
+        }
+        // a wrapping row that is not stretched is still only as wide as
+        // the room (CSS shrink-to-fit), never narrower than its widest child
+        if !line && room >= 0 && (*kid).minc >= 0.0 && (*kid).fix_w <= 0.0 && it.cross > room {
+            it.cross = max_i64(room, flex.flex_px((*kid).minc))
+        }
+        // The same rule as for the chain above: the stride of a
+        // FlexItem is known by flex.fi, not by this module.
+        *((items as u64 + (n * flex.flex_item_stride()) as u64)
+            as *mut flex.FlexItem) = it
+        n = n + 1
+        c = scene_visibility.next_in_flow(sc, (*kid).next)
+    }
+    // WHAT NO LONGER FITS IS REPORTED. A box with 65
+    // children distributes 64 of them; the 65th gets no rectangle and
+    // would stay at (0,0) with the size zero. Formerly
+    // `draw_node` painted it there (invisible, but present); now
+    // this box counts up ONCE, and drawing leaves out nodes without
+    // a surface.
+    if c != scene_model.SCENE_NONE {
+        (*sc).kidof = (*sc).kidof + 1
+    }
+    return n
+}
+
+// ======================================================================
+// CSS EXTRAS (lib/fui/lay.fi): margins, min/max, strict stretch, aspect
+// ======================================================================
+//
+// Margins are done by INFLATION: the flex item is made bigger by the margins
+// (basis, cross, bounds), flex.fi distributes as always, and `lay_adjust`
+// shrinks the finished rectangle by the margins again. Free space, grow and
+// stretch come out as in CSS. (Known difference: CSS scales the shrink share
+// by the size WITHOUT margins, flex.fi by the inflated size -- only visible
+// with margins AND shrinking children together.)
+fn kid_extras(kid: *mut scene_model.Node) -> bool {
+    return (*kid).mg_l != 0 || (*kid).mg_t != 0 || (*kid).mg_r != 0
+    || (*kid).mg_b != 0 || (*kid).mn_w != 0 || (*kid).mx_w != 0 || (*kid).mx_wp != 0
+    || (*kid).mn_h != 0 || (*kid).mx_h != 0 || (*kid).asp_w != 0
+}
+
+fn has_fixed(kid: *mut scene_model.Node, horiz: bool) -> bool {
+    let st: *mut style.Style = widget.w_style(&(*kid).e)
+    if horiz {
+        return (*kid).fix_w > 0.0 || style.style_has_width(st)
+    }
+    return (*kid).fix_h > 0.0 || style.style_has_height(st)
+}
+
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+// The kid's max-width in pixels (0 = none). A percentage only counts when the
+// container's width is known (`room` >= 0).
+fn max_w_px(cx: *mut render.Ctx, kid: *mut scene_model.Node, room: i64) -> i64 {
+    var m: i64 = render.len_signed(cx, (*kid).mx_w) as i64
+    if (*kid).mx_wp > 0 && room >= 0 {
+        let p: i64 = room * (*kid).mx_wp / 100
+        if m == 0 || p < m {
+            m = p
+        }
+    }
+    return m
+}
+
+fn item_extras(cx: *mut render.Ctx, par: *mut scene_model.Node, kid: *mut scene_model.Node,
+    it: *mut flex.FlexItem, line: bool, room: i64) {
+    let strict: bool = (*par).strict != (0 as u32)
+    let fixed_main: bool = has_fixed(kid, line)
+    let fixed_cross: bool = has_fixed(kid, !line)
+    var fill_main: bool = ((*kid).fill & 1) != (0 as u32)
+    var fill_cross: bool = ((*kid).fill & 2) != (0 as u32)
+    if !line {
+        fill_main = ((*kid).fill & 2) != (0 as u32)
+        fill_cross = ((*kid).fill & 1) != (0 as u32)
+    }
+    let max_w: i64 = max_w_px(cx, kid, room)
+    let max_h: i64 = render.len_signed(cx, (*kid).mx_h) as i64
+    var mn_m: i64 = (*kid).mn_h
+    var mn_c: i64 = (*kid).mn_w
+    var mx_m: i64 = max_h
+    var mx_c: i64 = max_w
+    var nat: f64 = (*kid).nat_h
+    var pref: f64 = (*kid).ph
+    if line {
+        mn_m = (*kid).mn_w
+        mx_m = max_w
+        mn_c = (*kid).mn_h
+        mx_c = max_h
+        nat = (*kid).nat_w
+        pref = (*kid).pw
+    }
+    if strict {
+        // css-flexbox-1 4.5: the automatic minimum is min(content, specified)
+        var mm: i64 = flex.flex_px(nat)
+        if line && (*kid).minc >= 0.0 {
+            mm = flex.flex_px((*kid).minc)
+        }
+        if fill_main {
+            mm = 0
+        } else if fixed_main {
+            mm = min_i64(mm, flex.flex_px(pref))
+        }
+        if (*kid).wrap > 0 && line {
+            mm = 0
+        }
+        (*it).min_main = mm
+        var al: u32 = (*it).align
+        if al == flex.AL_AUTO {
+            al = (*par).fb.align_items
+        }
+        if al == flex.AL_STRETCH && fixed_cross && !fill_cross {
+            (*it).align = flex.AL_START
+        }
+    }
+    if mn_m > 0 {
+        (*it).min_main = render.len_signed(cx, mn_m) as i64
+    }
+    if mx_m > 0 {
+        (*it).max_main = mx_m
+    }
+    // the cross size of the item (what makes the line high) obeys min/max too
+    if mn_c > 0 && (*it).cross < render.len_signed(cx, mn_c) as i64 {
+        (*it).cross = render.len_signed(cx, mn_c) as i64
+    }
+    if mx_c > 0 && (*it).cross > mx_c {
+        (*it).cross = mx_c
+    }
+    let ml: i64 = render.len_signed(cx, (*kid).mg_l) as i64
+    let mt: i64 = render.len_signed(cx, (*kid).mg_t) as i64
+    let mr: i64 = render.len_signed(cx, (*kid).mg_r) as i64
+    let mb: i64 = render.len_signed(cx, (*kid).mg_b) as i64
+    var mm_: i64 = mt + mb
+    var mc_: i64 = ml + mr
+    if line {
+        mm_ = ml + mr
+        mc_ = mt + mb
+    }
+    (*it).basis = (*it).basis + mm_
+    (*it).mgn = mm_
+    (*it).cross = (*it).cross + mc_
+    (*it).min_main = (*it).min_main + mm_
+    if (*it).max_main > 0 {
+        (*it).max_main = (*it).max_main + mm_
+    }
+}
+
+fn clamp_i(v: f64, lo: f64, hi: f64) -> f64 {
+    var r: f64 = v
+    if hi > 0.0 && r > hi {
+        r = hi
+    }
+    if lo > 0.0 && r < lo {
+        r = lo
+    }
+    return r
+}
+
+// The finished rectangle of a child, shrunk by its margins and clamped by
+// its min/max (and given its aspect ratio).
+fn lay_adjust(cx: *mut render.Ctx, kid: *mut scene_model.Node, x: *mut f64, y: *mut f64,
+    w: *mut f64, h: *mut f64, room: i64) {
+    let ml: f64 = render.len_signed(cx, (*kid).mg_l) as f64
+    let mt: f64 = render.len_signed(cx, (*kid).mg_t) as f64
+    let mr: f64 = render.len_signed(cx, (*kid).mg_r) as f64
+    let mb: f64 = render.len_signed(cx, (*kid).mg_b) as f64
+    let nx: f64 = *x + ml
+    let ny: f64 = *y + mt
+    var nw: f64 = *w - ml - mr
+    var nh: f64 = *h - mt - mb
+    if nw < 0.0 {
+        nw = 0.0
+    }
+    if nh < 0.0 {
+        nh = 0.0
+    }
+    nw = clamp_i(nw, render.len_signed(cx, (*kid).mn_w) as f64,
+        max_w_px(cx, kid, room) as f64)
+    if (*kid).asp_w > 0 && (*kid).asp_h > 0 && (*kid).fix_h <= 0.0 {
+        nh = (((nw as i64) * (*kid).asp_h / (*kid).asp_w) as f64)
+    }
+    nh = clamp_i(nh, render.len_signed(cx, (*kid).mn_h) as f64,
+        render.len_signed(cx, (*kid).mx_h) as f64)
+    *x = nx
+    *y = ny
+    *w = nw
+    *h = nh
+}
+
+// A FIXED SIZE INTO PIXELS. `node_set_size` takes a
+// floating-point number, because rectangles here are floating-point numbers; what is meant is nevertheless
+// a length from the design, and that goes through `render.len_of`,
+// commercially rounded to whole points as there.
+fn px_of(c: *mut render.Ctx, n: f64) -> f64 {
+    if n <= 0.0 {
+        return 0.0
+    }
+    return render.len_of(c, (n + 0.5) as usize)
+}
+
+// THE BOX, AS flex.fi IS TO SEE IT: inner margin and gaps in
+// pixels. The numbers at the node stay design points -- whoever changes
+// the scale (a window moves to another screen)
+// simply measures the same tree anew and gets the new points, without
+// anybody having to calculate the old ones back.
+fn box_px(c: *mut render.Ctx, fb: *mut flex.FlexBox) -> flex.FlexBox {
+    var b: flex.FlexBox = *fb
+    b.gap_main = render.len_signed(c, b.gap_main) as i64
+    b.gap_cross = render.len_signed(c, b.gap_cross) as i64
+    b.pad_l = render.len_signed(c, b.pad_l) as i64
+    b.pad_t = render.len_signed(c, b.pad_t) as i64
+    b.pad_r = render.len_signed(c, b.pad_r) as i64
+    b.pad_b = render.len_signed(c, b.pad_b) as i64
+    return b
+}
+
+// THE GRID, AS grid.fi IS TO SEE IT: tracks, gaps and inner margin in
+// pixels (design points through render.len_signed, like box_px).
+fn gs_px(c: *mut render.Ctx, g: *mut grid.GridSpec) -> grid.GridSpec {
+    var b: grid.GridSpec = *g
+    var j: usize = 0
+    while j < b.ncols {
+        b.cols[j] = scene_gridlayout.track_px(c, b.cols[j])
+        j = j + 1
+    }
+    j = 0
+    while j < b.nrows {
+        b.rows[j] = scene_gridlayout.track_px(c, b.rows[j])
+        j = j + 1
+    }
+    b.auto_col = scene_gridlayout.track_px(c, b.auto_col)
+    b.auto_row = scene_gridlayout.track_px(c, b.auto_row)
+    b.gap_x = render.len_signed(c, b.gap_x) as i64
+    b.gap_y = render.len_signed(c, b.gap_y) as i64
+    b.pad_l = render.len_signed(c, b.pad_l) as i64
+    b.pad_t = render.len_signed(c, b.pad_t) as i64
+    b.pad_r = render.len_signed(c, b.pad_r) as i64
+    b.pad_b = render.len_signed(c, b.pad_b) as i64
+    return b
+}

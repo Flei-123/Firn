@@ -418,9 +418,11 @@ Found on the way:
 - **Query.** A prototype `querySelectorAll`. It walks the tree like `scene_style`,
   builds the same ancestor chain and calls `sheet.sheet_match`, so it uses **no
   second selector engine**.
-- **Three builds** (`tools/fui/apptree.sh`):
-  - `cap128`: the library as it is.
-  - `big`: a *copy* of `lib/` with `SCENE_MAX = A11Y_MAX = 1024`.
+- **Three builds** (made at that time on a *copy* of `lib/`; since r102 the
+  library holds 4096 nodes and `tools/fui/apptree.sh` runs one build with trees
+  of up to 128 and 1024 nodes):
+  - `cap128`: the library as it was.
+  - `big`: the copy with `SCENE_MAX = A11Y_MAX = 1024`.
   - `cull`: `big` plus the culling experiment (§4.4).
 - **Runs.** 3 runs × 15 rounds, medians. The pixel checksums (`pix=`) of all builds
   must agree, and they did.
@@ -506,8 +508,8 @@ no visible change.
 This works because children always have higher numbers than their parents. The
 bounds are the node's rectangle plus its children's, with 40 points of margin for
 shadows and focus rings. Transformed nodes and nodes with their own painter are
-never culled. `draw_node` returns early when the bounds miss `canvas.clip_*`. See
-the patch in `tools/fui/apptree.sh`, which applies only to a copy of `lib/`.
+never culled. `draw_node` returns early when the bounds miss `canvas.clip_*`
+(in the library since r101: `lib/fui/scene/scene_culling.fi`).
 Measured 7 × alternating (9 rounds each):
 
 | nodes | visible | draw without culling, min / median | with culling, min / median | change |
@@ -930,8 +932,8 @@ complete with them.
 ## 8. How to reproduce
 
 ```
-tools/fui/apptree.sh            # cap128 and big (1024), 3 runs, medians; with/without culling, memo; checksum check
-tools/fui/apptree.sh --quick    # the library as it is, one run
+tools/fui/apptree.sh            # up to 128 and 1024 nodes, 3 runs, medians; with/without culling, memo; checksum check
+tools/fui/apptree.sh --quick    # up to 128 nodes, one run
 tools/fui/run.sh                # 18m runs apptree_main once, 18n runs dom_main (secrets, keys, queries, culling, memo, inspector)
 ```
 

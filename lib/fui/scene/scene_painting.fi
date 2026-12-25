@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/scene/scene_painting.fi -- the draw pass: whole tree, subtree, still and live layers
+// Part of fui.scene; callers outside this folder go through lib/fui/scene.fi (see lib/fui/scene/README.md).
+
+import fui.widget
+import fui.render
+import fui.transform
+import fui.controls.ctl_anydraw
+import fui.sheet
+import fui.viewport
+import fui.layer
+import fui.merge
+import fui.painter
+import paint.canvas
+import fui.scene.scene_culling
+import fui.scene.scene_model
+import fui.scene.scene_tree
+
+// ======================================================================
+// PASS 4: DRAWING
+// ======================================================================
+//
+// And HERE no size changes any more. `scene_draw` remembers before
+// painting each node its measured size and compares afterwards;
+// every deviation counts `drift` up. A check that reads this number
+// catches the relapse into "quickly get wider while painting" before it stands
+// in the picture.
+// WHAT A NODE PAINTS ITSELF -- its kind, and then its own
+// painter. The children come in `draw_node`, because a pane box puts
+// its clip between the two.
+//
+// THE TRANSFORMATION IS A PERFECTLY NORMAL STYLE VALUE. If the sheet names
+// `transform` for this node, its surface goes through the matrix --
+// it is calculated in lib/fui/transform.fi, set up in
+// sheet.decl_apply_transform_at, and painted by render.draw_widget_xf
+// or ctl_anydraw.draw_any_xf. Not a single line of
+// matrix calculation stands here. Rotation is about the CENTRE of the node; its children
+// stay where they stand -- whoever wants to rotate a whole group rotates
+// the node that paints it.
+//
+// AND THE TRANSFORMATION DOES NOT REPLACE THE KIND. Until 21.09.2026
+// there stood here a branch BEFORE the distinction of kinds: if a node had a
+// matrix, it went through `render.draw_widget_xf` -- and was thereby, no matter
+// what it was, a box with surface, border and font. A
+// rotated checkbox lost its tick, a rotated picture
+// its picture, and in the source nothing was to be seen. Now
+// FIRST the kind decides and then the path:
+//
+//     N_BOX, N_VIEWPORT, N_TEXT   render.draw_widget_xf -- their whole
+//                                 appearance IS surface, border, font.
+//     N_WIDGET                    ctl_anydraw.draw_any_xf, but only if
+//                                 `ctl_anydraw.kind_xf_ready` names the kind as ready
+//                                 for it.
+//     N_IMAGE, N_SVG              render.draw_widget_art_xf. Here there stood
+//                                 until 22.09.2026 "painted straight,
+//                                 a picture surface under a matrix
+//                                 would be a second sampling" -- that
+//                                 was no reason, but a
+//                                 missing line: the sampling exists
+//                                 in uiimage.sample_bilinear, the
+//                                 way to it is
+//                                 transform.tf_draw_image, and
+//                                 render.fi hangs both on the same
+//                                 decomposition that the straight path
+//                                 also uses.
+//
+// What can NOT be transformed is painted UNCHANGED and the
+// skipped transformation COUNTED (`scene_xform_skipped`) -- the same
+// rule as with `drift` and `kidof`: a missing element is
+// worse than an unrotated one, and a silent omission is
+// worse than both.
+fn draw_self(sc: *mut scene_model.Scene, c: *mut render.Ctx, i: usize) {
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    // a member of a merge group has no surface of its own: the group painted it
+    (*c).nobg = (*nd).no_fill
+    let e: *mut widget.Widget = &(*nd).e
+    let kind: u32 = (*nd).kind
+    let umgeformt: bool = sheet.decl_has(&(*nd).d,
+        sheet.EX_TRANSLATE | sheet.EX_SCALE | sheet.EX_ROTATE, true)
+    var xf: transform.Xform = transform.xf_new()
+    if umgeformt {
+        sheet.decl_apply_transform_at(&(*nd).d, &xf,
+            (*nd).x + (*nd).w / 2.0, (*nd).y + (*nd).h / 2.0)
+    }
+    if kind == scene_model.N_BOX || kind == scene_model.N_VIEWPORT {
+        if umgeformt {
+            render.draw_widget_xf(c, e, &xf)
+        } else {
+            render.draw_base(c, e)
+        }
+    } else if kind == scene_model.N_TEXT {
+        if umgeformt {
+            render.draw_widget_xf(c, e, &xf)
+        } else {
+            render.draw_label(c, e)
+        }
+    } else if kind == scene_model.N_IMAGE || kind == scene_model.N_SVG {
+        if umgeformt {
+            render.draw_widget_art_xf(c, e, &xf)
+        } else {
+            render.draw_widget_art(c, e)
+        }
+    } else if kind == scene_model.N_WIDGET {
+        if umgeformt && ctl_anydraw.kind_xf_ready(widget.w_kind(e)) {
+            ctl_anydraw.draw_any_xf(c, e, &xf)
+        } else {
+            if umgeformt {
+                (*sc).xfof = (*sc).xfof + 1
+            }
+            ctl_anydraw.draw_any(c, e)
+        }
+    }
+    (*c).nobg = 0 as u32
+    if (*nd).has_dr != 0 as u32 {
+        let f: fn(u64, *mut render.Ctx, *mut widget.Widget) = (*nd).dr
+        f((*nd).du, c, e)
+    }
+}
+
+// MERGE GROUP (r70). The children of a node with `node_set_merge(k)` are one
+// shape: their surfaces are painted together by lib/fui/merge.fi -- far apart
+// each looks like itself, closer than k they melt into a neck -- and then
+// each child paints only its content (text, icon) on top. COLOUR (r72):
+// each child brings the fill it would have painted itself; when they all
+// are the same the group is painted in that one colour, otherwise every
+// shape keeps its own colour and the neck mixes them by distance
+// (merge.merge_paint_colors). Borders and shadows of the members are not
+// painted, a group has one outline. More than merge.MERGE_MAX children:
+// the rest keep their own surface.
+fn draw_merge_bg(sc: *mut scene_model.Scene, c: *mut render.Ctx, i: usize) {
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    var g: merge.MergeGroup = merge.merge_new(render.len_of(c, (*nd).merge_k))
+    var col: u32 = 0 as u32
+    var same: bool = true
+    var have: bool = false
+    var k: usize = (*nd).first
+    while k != scene_model.SCENE_NONE {
+        let ch: *mut scene_model.Node = &(*scene_tree.nd(sc, k))
+        (*ch).no_fill = 0 as u32
+        if (*ch).hidden == 0 as u32 && (*ch).w > 0.0 && (*ch).h > 0.0 {
+            if merge.merge_add_rect(&g, (*ch).x, (*ch).y, (*ch).w, (*ch).h,
+                render.radius_of(c, &(*ch).e)) {
+                (*ch).no_fill = 1 as u32
+                let cc: u32 = render.fill_of(c, &(*ch).e)
+                merge.merge_set_color(&g, merge.merge_count(&g) - 1, cc)
+                if !have {
+                    col = cc
+                    have = true
+                } else if cc != col {
+                    same = false
+                }
+            }
+        }
+        k = (*ch).next
+    }
+    if have {
+        if same {
+            merge.merge_paint(render.ctx_painter(c), &g, col)
+        } else {
+            merge.merge_paint_colors(render.ctx_painter(c), &g)
+        }
+    }
+}
+
+// Make the children of `i` one merge group: shapes closer than `k` design
+// points melt together. 0 turns it off again.
+fn node_set_merge(sc: *mut scene_model.Scene, i: usize, k: usize) {
+    scene_tree.SC_EPOCH = scene_tree.SC_EPOCH +% (1 as u64)
+    if i >= (*sc).n {
+        return
+    }
+    (*scene_tree.nd(sc, i)).merge_k = k
+    if k == 0 {
+        var c: usize = (*scene_tree.nd(sc, i)).first
+        while c != scene_model.SCENE_NONE {
+            (*scene_tree.nd(sc, c)).no_fill = 0 as u32
+            c = (*scene_tree.nd(sc, c)).next
+        }
+    }
+}
+
+// A NODE WITH ITS EFFECTS: offset and opacity of its subtree around the
+// plain paint. The offset moves the rectangles of the whole subtree for
+// the length of the paint and back -- so custom painters, text and
+// children all see the moved place, and the drift guard compares like
+// with like.
+fn draw_node(sc: *mut scene_model.Scene, c: *mut render.Ctx, i: usize) {
+    if i == scene_model.SCENE_NONE || i >= (*sc).n {
+        return
+    }
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    if (*sc).dmode == 1 as u32 && (*nd).live != 0 as u32 {
+        return
+    }
+    let a: u32 = (*nd).alpha
+    if a == 0 as u32 || (*nd).hidden != 0 as u32 {
+        return
+    }
+    // NOTHING OF IT CAN BE SEEN: its ink bounds miss the clip.
+    if (*sc).cull != 0 as u32 && (*nd).bxf == 0 as u32 {
+        let cv: *mut canvas.Canvas = painter.painter_canvas(render.ctx_painter(c))
+        if (*nd).bx1 <= canvas.clip_x0(cv) || (*nd).bx0 >= canvas.clip_x1(cv)
+        || (*nd).by1 <= canvas.clip_y0(cv) || (*nd).by0 >= canvas.clip_y1(cv) {
+            (*sc).culled = (*sc).culled + 1
+            return
+        }
+    }
+    // design points to whole pixels (a text half a pixel off is blurred)
+    let k: f64 = render.len_of(c, 1000) / 1000.0
+    let dx: f64 = round_px((*nd).off_x * k)
+    let dy: f64 = round_px((*nd).off_y * k)
+    let moved: bool = dx != 0.0 || dy != 0.0
+    if moved {
+        shift_tree(sc, i, dx, dy)
+    }
+    if a >= 255 as u32 {
+        draw_plain(sc, c, i)
+    } else {
+        let z: *mut painter.Painter = render.ctx_painter(c)
+        let ok: bool = layer.group_begin(z, (*nd).x, (*nd).y, (*nd).w,
+            (*nd).h, render.len_of(c, 64))
+        draw_plain(sc, c, i)
+        layer.group_end(z, a)
+    }
+    if moved {
+        shift_tree(sc, i, 0.0 - dx, 0.0 - dy)
+    }
+}
+
+fn round_px(v: f64) -> f64 {
+    if v < 0.0 {
+        return 0.0 - round_px(0.0 - v)
+    }
+    return ((v + 0.5) as i64) as f64
+}
+
+fn shift_tree(sc: *mut scene_model.Scene, i: usize, dx: f64, dy: f64) {
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    (*nd).x = (*nd).x + dx
+    (*nd).y = (*nd).y + dy
+    // the ink bounds move with the paint, so a culled test inside a
+    // moved group compares like with like
+    (*nd).bx0 = (*nd).bx0 + dx
+    (*nd).by0 = (*nd).by0 + dy
+    (*nd).bx1 = (*nd).bx1 + dx
+    (*nd).by1 = (*nd).by1 + dy
+    widget.w_place(&(*nd).e, widget.w_x(&(*nd).e) + dx,
+        widget.w_y(&(*nd).e) + dy, widget.w_w(&(*nd).e), widget.w_h(&(*nd).e))
+    var k: usize = (*nd).first
+    while k != scene_model.SCENE_NONE {
+        shift_tree(sc, k, dx, dy)
+        k = (*scene_tree.nd(sc, k)).next
+    }
+}
+
+fn draw_plain(sc: *mut scene_model.Scene, c: *mut render.Ctx, i: usize) {
+    if i == scene_model.SCENE_NONE || i >= (*sc).n {
+        return
+    }
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    let rx: f64 = (*nd).x
+    let ry: f64 = (*nd).y
+    let rw: f64 = (*nd).w
+    let rh: f64 = (*nd).h
+    // WHAT HAS NO SURFACE IS NOT PAINTED. A node with width
+    // or height zero has got no rectangle -- either because its
+    // box could no longer distribute it (scene_kid_overflow) or
+    // because it is empty. Sending it through `draw_self` nevertheless
+    // means painting it at (0,0): a border, a focus ring, a
+    // shadow then stand in the top left corner of the window without
+    // anybody having put it there.
+    if rw <= 0.0 || rh <= 0.0 || (*nd).hidden != 0 as u32 {
+        return
+    }
+    let kind: u32 = (*nd).kind
+    if kind == scene_model.N_VIEWPORT && (*nd).vp != 0 {
+        let v: *mut viewport.Viewport = (*nd).vp as *mut viewport.Viewport
+        // The background of the viewport is painted BEFORE the clip, the bars
+        // AFTER -- otherwise the box would cut off its own bars.
+        render.draw_base(c, &(*nd).e)
+        if viewport.viewport_begin(c, v) {
+            if (*nd).has_dr != 0 as u32 {
+                let f: fn(u64, *mut render.Ctx, *mut widget.Widget) =
+                (*nd).dr
+                f((*nd).du, c, &(*nd).e)
+            }
+            var k: usize = (*nd).first
+            while k != scene_model.SCENE_NONE {
+                draw_node(sc, c, k)
+                k = (*scene_tree.nd(sc, k)).next
+            }
+            viewport.viewport_end(c, v)
+        }
+        viewport.viewport_draw_bars(c, v)
+    } else {
+        draw_self(sc, c, i)
+        if (*nd).merge_k > 0 {
+            draw_merge_bg(sc, c, i)
+        }
+        let cv: *mut canvas.Canvas = painter.painter_canvas(render.ctx_painter(c))
+        let clipped: bool = (*nd).clip != (0 as u32)
+        && canvas.clip_push_round(cv, (*nd).x, (*nd).y, (*nd).x + (*nd).w, (*nd).y + (*nd).h, (*nd).clip_r)
+        var k: usize = (*nd).first
+        while k != scene_model.SCENE_NONE {
+            draw_node(sc, c, k)
+            k = (*scene_tree.nd(sc, k)).next
+        }
+        if clipped {
+            canvas.clip_pop(cv)
+        }
+    }
+    // ================================================== THE GUARD
+    //
+    // Compared is against what passes 2 and 3 left behind:
+    // the measured size (`mw`/`mh`) and the arranged rectangle. It is asked
+    // at THREE places, because a node can make itself wider in three ways -- at the node, at
+    // the widget (`w_set_pref`, so a second measuring when painting) and at
+    // the surface (`w_place`, so a shifting when painting). Each
+    // of them makes the picture depend on the drawing order; each
+    // counts here ONCE.
+    if (*nd).pw != (*nd).mw || (*nd).ph != (*nd).mh
+    || widget.w_pref_w(&(*nd).e) != (*nd).mw
+    || widget.w_pref_h(&(*nd).e) != (*nd).mh
+    || (*nd).x != rx || (*nd).y != ry
+    || (*nd).w != rw || (*nd).h != rh
+    || widget.w_x(&(*nd).e) != rx || widget.w_y(&(*nd).e) != ry
+    || widget.w_w(&(*nd).e) != rw || widget.w_h(&(*nd).e) != rh {
+        (*sc).drift = (*sc).drift + 1
+    }
+}
+
+// ONE NODE AND WHAT IS UNDER IT, painted on its own (after scene_draw
+// laid the picture out). The drift guard counts as in scene_draw; a
+// subtree inside a scroll area is painted without that area's clip.
+fn scene_draw_subtree(sc: *mut scene_model.Scene, c: *mut render.Ctx, i: usize) {
+    if i == scene_model.SCENE_NONE || i >= (*sc).n {
+        return
+    }
+    scene_culling.cull_bounds(sc, c)
+    draw_node(sc, c, i)
+}
+
+// THE PAGE WITHOUT ITS LIVE NODES (node_set_live) -- what a program
+// bakes once (layer.Bake) and copies every frame, painting only
+// scene_draw_live over it.
+fn scene_draw_still(sc: *mut scene_model.Scene, c: *mut render.Ctx) {
+    (*sc).dmode = 1 as u32
+    scene_draw(sc, c)
+    (*sc).dmode = 0 as u32
+}
+
+// ONLY THE LIVE NODES, each with everything in it. Offset and opacity of
+// the nodes AROUND a live node are not applied (it is painted where the
+// layout put it) -- a live node inside a fading group waits until the
+// fade is over, or the page paints everything (scene_draw) meanwhile.
+fn scene_draw_live(sc: *mut scene_model.Scene, c: *mut render.Ctx) {
+    if (*sc).root == scene_model.SCENE_NONE {
+        return
+    }
+    scene_culling.cull_bounds(sc, c)
+    live_walk(sc, c, (*sc).root)
+}
+
+fn live_walk(sc: *mut scene_model.Scene, c: *mut render.Ctx, i: usize) {
+    if i == scene_model.SCENE_NONE || i >= (*sc).n {
+        return
+    }
+    let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+    if (*nd).hidden != 0 as u32 {
+        return
+    }
+    if (*nd).live != 0 as u32 {
+        draw_node(sc, c, i)
+        return
+    }
+    var k: usize = (*nd).first
+    while k != scene_model.SCENE_NONE {
+        live_walk(sc, c, k)
+        k = (*scene_tree.nd(sc, k)).next
+    }
+}
+
+fn scene_draw(sc: *mut scene_model.Scene, c: *mut render.Ctx) {
+    if (*sc).root == scene_model.SCENE_NONE {
+        return
+    }
+    (*sc).drift = 0
+    (*sc).xfof = 0
+    scene_culling.cull_bounds(sc, c)
+    draw_node(sc, c, (*sc).root)
+    (*sc).phase = scene_model.PHASE_DRAW
+}

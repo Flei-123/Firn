@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/scene/scene_culling.fi -- ink bounds and skipping nodes outside the clip
+// Part of fui.scene; callers outside this folder go through lib/fui/scene.fi (see lib/fui/scene/README.md).
+
+import fui.style
+import fui.widget
+import fui.render
+import fui.sheet
+import fui.theme
+import fui.scene.scene_model
+import fui.scene.scene_tree
+
+// ======================================================================
+// CULLING: WHAT CANNOT BE SEEN IS NOT PAINTED (docs/APP-TREE.md 4.4)
+// ======================================================================
+//
+// Before a paint every subtree gets its INK BOUNDS: its rectangle grown
+// by how far its paint may reach past it, joined with its children's.
+// draw_node skips a subtree whose bounds miss the canvas clip -- a
+// scrolled-away list row, a card below the window. The picture stays the
+// same octets (tools/fui/dom_main.fi paints both ways and compares).
+//
+// HOW FAR PAINT REACHES PAST A RECTANGLE: 40 points for the focus ring,
+// a text's overhang and the theme's drop shadow (plus twice its blur
+// radius), plus what the style adds -- a box shadow's lift and twice its
+// blur, a text shadow's offset, an outline. Some paint cannot be bounded
+// here at all: a transform (it moves the node anywhere), an offset
+// (node_set_offset; it shifts during the paint), and a custom painter
+// that did not announce its overflow (node_set_ink). Such a node is
+// always painted, and so is every ancestor of it -- its own children
+// can still be skipped.
+//
+// The fold runs from the back: a child always has a higher number than
+// its parent (scene_add appends), so one pass sees every child first.
+// Points of paint past a rectangle that every node may have (a text's overhang,
+// anti-aliasing, the offset of the focus ring) on top of focus width and shadow.
+const INK_BASE: f64 = 14.0
+// A PLAIN BUTTON (no custom painter, no box shadow) paints nothing but its box
+// and a focus ring (2 gap + focus_w): anti-aliasing 2 + that. It casts no
+// elevation shadow either, so the theme's shadow reach is not added (W6:
+// a hover repaints ~1.5x the button, not ~4x).
+const INK_FLAT: f64 = 4.0
+
+fn ink_margin(sc: *mut scene_model.Scene, c: *mut render.Ctx, nd: *mut scene_model.Node) -> f64 {
+    let fo: *mut theme.Shape = theme.theme_shape(render.ctx_theme(c))
+    var m: f64 = INK_BASE + ((*fo).focus_w as f64) + 2.0 * ((*fo).shadow_r as f64)
+    let st: *mut style.Style = widget.w_style(&(*nd).e)
+    if widget.w_kind(&(*nd).e) == widget.KIND_BUTTON && (*nd).has_dr == 0 as u32
+    && ((*st).set_mask & style.SF_BOX_SHADOW) == 0 as u32 {
+        m = INK_FLAT + ((*fo).focus_w as f64)
+    }
+    if ((*st).set_mask & style.SF_BOX_SHADOW) != 0 as u32 {
+        var lift: f64 = (*st).bs_lift as f64
+        if lift < 0.0 {
+            lift = 0.0 - lift
+        }
+        m = m + lift + 2.0 * ((*st).bs_blur as f64)
+    }
+    var sx: f64 = (*st).sh_dx as f64
+    var sy: f64 = (*st).sh_dy as f64
+    if sx < 0.0 { sx = 0.0 - sx }
+    if sy < 0.0 { sy = 0.0 - sy }
+    if sy > sx { sx = sy }
+    m = m + sx + ((*st).out_w as f64)
+    if (*nd).has_dr != 0 as u32 && (*nd).ink > 0.0 {
+        m = m + (*nd).ink
+    }
+    return m * render.len_of(c, 1000) / 1000.0
+}
+
+fn cull_bounds(sc: *mut scene_model.Scene, c: *mut render.Ctx) {
+    (*sc).culled = 0
+    if (*sc).cull == 0 as u32 {
+        return
+    }
+    var k: usize = 0
+    while k < (*sc).n {
+        let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, k))
+        let m: f64 = ink_margin(sc, c, nd)
+        (*nd).bx0 = (*nd).x - m
+        (*nd).by0 = (*nd).y - m
+        (*nd).bx1 = (*nd).x + (*nd).w + m
+        (*nd).by1 = (*nd).y + (*nd).h + m
+        (*nd).bxf = 0 as u32
+        if ((*nd).has_dr != 0 as u32 && (*nd).ink < 0.0)
+        || (*nd).off_x != 0.0 || (*nd).off_y != 0.0
+        || sheet.decl_has(&(*nd).d,
+            sheet.EX_TRANSLATE | sheet.EX_SCALE | sheet.EX_ROTATE, true) {
+            (*nd).bxf = 1 as u32
+        }
+        k = k + 1
+    }
+    var i: usize = (*sc).n
+    while i > 0 {
+        i = i - 1
+        let nd: *mut scene_model.Node = &(*scene_tree.nd(sc, i))
+        let p: usize = (*nd).parent
+        // a display:none node sits at (0,0): it must not stretch its parent's bounds
+        if p != scene_model.SCENE_NONE && p < i && ((*nd).hidden & scene_model.HID_GONE) == 0 as u32 {
+            let pn: *mut scene_model.Node = &(*scene_tree.nd(sc, p))
+            if (*nd).bx0 < (*pn).bx0 { (*pn).bx0 = (*nd).bx0 }
+            if (*nd).by0 < (*pn).by0 { (*pn).by0 = (*nd).by0 }
+            if (*nd).bx1 > (*pn).bx1 { (*pn).bx1 = (*nd).bx1 }
+            if (*nd).by1 > (*pn).by1 { (*pn).by1 = (*nd).by1 }
+            if (*nd).bxf != 0 as u32 { (*pn).bxf = 1 as u32 }
+        }
+    }
+}
+
+// HOW FAR A CUSTOM PAINTER (node_set_draw) PAINTS PAST THE NODE, design
+// points. Without this call such a node is never culled.
+fn node_set_ink(sc: *mut scene_model.Scene, i: usize, pts: f64) {
+    scene_tree.SC_EPOCH = scene_tree.SC_EPOCH +% (1 as u64)
+    if i >= (*sc).n {
+        return
+    }
+    (*scene_tree.nd(sc, i)).ink = pts
+}
+
+// Culling on (the default) or off -- off paints every node, as before.
+fn scene_set_cull(sc: *mut scene_model.Scene, on: bool) {
+    scene_tree.SC_EPOCH = scene_tree.SC_EPOCH +% (1 as u64)
+    if on { (*sc).cull = 1 as u32 } else { (*sc).cull = 0 as u32 }
+}
+
+// How many subtrees the last paint skipped.
+fn scene_culled(sc: *mut scene_model.Scene) -> usize { return (*sc).culled }
