@@ -18,6 +18,8 @@ except ImportError:
 probe = sys.argv[1]
 ROUNDS = int(sys.argv[2]) if len(sys.argv) > 2 else 400
 RUNNER = os.environ.get("RUNNER", "").split()
+# Every commit syncs: on a busy disk that wait looked like a hang. Durability is not tested here.
+SCRATCH = "/dev/shm" if os.path.isdir("/dev/shm") else None
 
 QUERIES = ["SELECT count(*) FROM t", "SELECT * FROM t ORDER BY id LIMIT 50", "SELECT count(*) FROM t WHERE b LIKE '%a%'",
            "SELECT a, count(*) FROM t GROUP BY a", "SELECT * FROM t WHERE a = 5", "SELECT * FROM t WHERE b > 'm' ORDER BY b",
@@ -116,7 +118,7 @@ def one(args):
     src, seed, qpath = args
     rnd = random.Random(seed)
     data = open(src, "rb").read()
-    d = tempfile.mkdtemp()
+    d = tempfile.mkdtemp(dir=SCRATCH)
     try:
         p = os.path.join(d, "h.db")
         open(p, "wb").write(mutate(data, rnd))
