@@ -49,8 +49,7 @@ fi
 sed -n '3p;$p' "$WORK/soak.tsv" | sed 's/^/   /'
 grep '^# created=' "$WORK/soak.tsv" | sed 's/^/   /'
 
-RSS0=$(awk '!/^#/{print $4; exit}' "$WORK/soak.tsv")
-RSS1=$(awk '!/^#/{v=$4} END{print v}' "$WORK/soak.tsv")
+read -r RSS0 RSS1 < <(awk -f tools/soak/rss_floor.awk "$WORK/soak.tsv")
 ROUND=$(awk '!/^#/{v=$2} END{print v}' "$WORK/soak.tsv")
 SECONDS_RUN=$(awk '!/^#/{v=$1} END{print int(v/1000)}' "$WORK/soak.tsv")
 LINES=$(grep -vc '^#' "$WORK/soak.tsv")
@@ -62,7 +61,7 @@ if [ -z "$RSS0" ] || [ "$LINES" -lt 5 ]; then
     exit 1
 fi
 DELTA=$((RSS1 - RSS0))
-echo "   RSS first sample: ${RSS0} KiB, last: ${RSS1} KiB, growth: ${DELTA} KiB"
+echo "   RSS floor, first half: ${RSS0} KiB, second half: ${RSS1} KiB, growth: ${DELTA} KiB"
 echo "   rounds: $ROUND in ${SECONDS_RUN} s, GC objects created: $CREATED, alive at the end: $LIVE"
 if [ "$DELTA" -gt "$DRIFT" ]; then
     echo "   FAILED: the RSS grows by $DELTA KiB (allowed: $DRIFT)"
