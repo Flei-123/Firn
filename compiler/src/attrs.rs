@@ -226,6 +226,13 @@ pub const ATTRS: &[AttrInfo] = &[
         what: "layout frozen, in exchange embeddable again (DESIGN_GOALS 4)",
     },
     AttrInfo {
+        name: "no_panic",
+        target: Target::Func,
+        args: 0,
+        implemented: true,
+        what: "every bounds, overflow and contract check has to be proven (docs/CONTRACTS.md)",
+    },
+    AttrInfo {
         name: "unchecked",
         target: Target::Func,
         args: 0,

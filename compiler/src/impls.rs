@@ -432,6 +432,7 @@ fn method_rest(
     } else {
         None
     };
+    let contracts = crate::contracts::parse::clauses(p);
     if !p.at(&TokKind::LBrace) {
         p.error_here(format!(
             "expected '{{' at the start of the method body, found '{}'",
@@ -448,6 +449,7 @@ fn method_rest(
     }
     p.cur_ret = saved_ret;
     p.recovering = false;
+    crate::contracts::parse::attach(contracts, &mut body);
     p.finish_body(&ref_params, &mut body, ret.as_ref());
     let attrs = std::mem::take(&mut p.pending_attrs);
     Some(FnDecl {

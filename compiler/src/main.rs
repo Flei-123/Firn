@@ -220,6 +220,7 @@ mod moves;
 mod mutrecv;
 mod moveonly;
 mod borrowcheck;
+mod contracts;
 mod borrowmode;
 mod sendcheck;
 mod nogc;
@@ -1431,6 +1432,9 @@ fn run(opts: &Options) -> i32 {
             mono::check_bare_values(&prog, &mut dg);
         }
     }
+    if !dg.has_errors() {
+        contracts::prepare(&mut prog, &mut dg);
+    }
     tm.mark("mono");
     if opts.emit == Emit::Ast && !dg.has_errors() {
         println!("{:#?}", prog);
@@ -1464,6 +1468,12 @@ fn run(opts: &Options) -> i32 {
         }
     };
     tm.mark("sema");
+    if dg.has_errors() {
+        return report(&dg);
+    }
+
+    contracts::prove(&mut prog, &info, &mut dg);
+    tm.mark("contracts");
     if dg.has_errors() {
         return report(&dg);
     }
