@@ -168,6 +168,21 @@ echo "== 2b. THE THEME FILE (lib/fui/themefile.fi) =="
 build themefile
 "$W/themefile"
 "$W/themefile" --builtin
+# The format (round trip, built-ins, OrientOS presets, hostile files, contrast),
+# then the shared folder, the actions and live reload -- in a folder of its own.
+build themeio
+"$W/themeio"
+build themestore
+mkdir -p "$W/theme-home"
+FUI_THEME_DIR="$W/theme-home" "$W/themestore"
+bash tools/fui/check_theme_reader.sh
+# A running window follows the shared folder (real X server).
+if command -v Xvfb >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    "$FIRNC" --opt-level=release-fast -o "$W/theme-form" examples/fui_apps/form/main.fi
+    python3 tools/fui/themelive.py "$W/theme-form"
+else
+    echo "  SKIP: no Xvfb/python3 -- live theme switching is not run"
+fi
 
 echo
 echo "== 2c. THE FLUENT MEASURES (tools/fui/fluent_main.fi) =="

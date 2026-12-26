@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/themeio_main.fi -- the theme file format (lib/fui/themeio/FORMAT.md):
+// round trip, every shipped theme and OrientOS preset, hostile files, contrast.
+// Run from the repo root (reads tools/fui/fixtures/themes).
+import std.rt
+import fui.theme
+import fui.themefile
+import fui.themelist
+import fui.themeio.themedoc
+import fui.themeio.themefill
+import fui.themeio.themeparse
+import fui.themeio.themewrite
+import fui.themeio.themepreset
+import fui.themeio.themekeys
+import fui.themeio.themeslots
+import themetest
+
+const BIG: usize = 16384
+
+fn parse_str(s: str, d: *mut themedoc.Doc, r: *mut themedoc.Problem) -> bool {
+    return themeparse.theme_parse(s.p as u64, s.n, d, r)
+}
+
+// The error code a fresh light theme refuses `s` with (0 = accepted).
+fn refusal(s: str) -> u32 {
+    var m: theme.Theme = theme.theme_new(false)
+    var r: themefile.ThemeFile = themefile.themefile_new()
+    let ok: bool = themefile.themefile_apply(&m, s.p as u64, s.n, &r)
+    return themefile.themefile_err(&r)
+}
+
+// Every colour role and every length the format knows.
+fn same_theme(a: *mut theme.Theme, b: *mut theme.Theme) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < themekeys.COLOR_COUNT {
+            if *themeslots.color_slot(theme.theme_colors(a), i) != *themeslots.color_slot(theme.theme_colors(b), i) { return false }
+            i = i + 1
+        }
+        i = 0
+        while i < themekeys.SHAPE_COUNT {
+            if *themeslots.shape_slot(theme.theme_shape(a), i) != *themeslots.shape_slot(theme.theme_shape(b), i) { return false }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+static FULL: str = "format = 1\nname = Harbour\nauthor = Mara\nmode = auto\nshape = osum\naccent = #0a5ca8\nr_button = 6\nfocus_w = 3\nmotion = 120\nglass = 1\n\n[light]\nart.water = 7aa5b0\n\n[dark]\naccent = 0x479EF5\nart.water = #123456\n\n[system]\ntaskbar_alpha = 70\nscheme = paper\n"
+
+// Parse -> write -> parse -> write: the same bytes and the same painted theme.
+fn round_trip() {
+    var d: themedoc.Doc = themedoc.doc_new()
+    var r: themedoc.Problem = themedoc.problem_new()
+    themetest.expect("round trip: the sample parses", parse_str(FULL, &d, &r))
+    var one: [u8; 16384] = [0 as u8; 16384]
+    var two: [u8; 16384] = [0 as u8; 16384]
+    let n: usize = themewrite.theme_write(&d, (&one[0]) as u64, BIG)
+    var e: themedoc.Doc = themedoc.doc_new()
+    themetest.expect("round trip: the written text parses", themeparse.theme_parse((&one[0]) as u64, n, &e, &r))
+    let k: usize = themewrite.theme_write(&e, (&two[0]) as u64, BIG)
+    var equal: bool = n > 0 && n == k
+    var i: usize = 0
+    while equal && i < n {
+        equal = one[i] == two[i]
+        i = i + 1
+    }
+    themetest.expect("round trip: the second writing is byte equal", equal)
+    var a: theme.Theme = theme.theme_new(true)
+    var b: theme.Theme = theme.theme_new(true)
+    var tf: themefile.ThemeFile = themefile.themefile_new()
+    let ok_a: bool = themefile.themefile_apply(&a, FULL.p as u64, FULL.n, &tf)
+    let ok_b: bool = themefile.themefile_apply(&b, (&two[0]) as u64, k, &tf)
+    themetest.expect("round trip: both texts paint the same theme", ok_a && ok_b && same_theme(&a, &b))
+    themetest.expect("dark section beats the top accent", (*theme.theme_colors(&a)).accent == 0x479EF5 as u32)
+    themetest.expect("the dark artwork colour is kept", themefile.themefile_art(&tf, "water") == 0x123456)
+    var light: theme.Theme = theme.theme_new(false)
+    let ok_l: bool = themefile.themefile_apply(&light, FULL.p as u64, FULL.n, &tf)
+    themetest.expect("the light variant takes the top accent", ok_l && (*theme.theme_colors(&light)).accent == 0x0A5CA8 as u32)
+    themetest.expect("lengths of the top layer apply", (*theme.theme_shape(&light)).focus_w == 3 && (*theme.theme_shape(&light)).glass == 1)
+    themetest.expect("an empty writer buffer is reported", themewrite.theme_write(&d, (&one[0]) as u64, 10 as usize) == 0)
+}
+
+fn builtins() {
+    var i: usize = 0
+    var all: bool = true
+    while i < themelist.THEME_COUNT {
+        var n: usize = 0
+        let p: u64 = themelist.builtin_text(i, &n)
+        var m: theme.Theme = theme.theme_new(false)
+        var r: themefile.ThemeFile = themefile.themefile_new()
+        all = all && themefile.themefile_apply(&m, p, n, &r)
+        i = i + 1
+    }
+    themetest.expect("all built-in themes load", all && themelist.THEME_COUNT == 6)
+}
+
+fn scheme_of(text: *mut rt.Buf, dark: bool, out: *mut rt.Buf) {
+    var name: [u8; 24] = [0 as u8; 24]
+    let n: usize = themepreset.preset_scheme_name(rt.buf_ptr(text), rt.buf_len(text), dark, (&name[0]) as u64)
+    var path: rt.Buf = rt.buf_new()
+    themetest.add(&path, "schemes/")
+    rt.buf_push_bytes(&path, (&name[0]) as u64, n)
+    let ok: bool = themetest.fixture(themetest.text_of(&path), out)
+    rt.buf_free(&path)
+}
+
+// Converts fixture preset `name`, then applies the written theme in both system modes.
+fn preset_loads(name: str) -> bool {
+    var text: rt.Buf = rt.buf_new()
+    if !themetest.fixture(name, &text) { return false }
+    if !themepreset.preset_is(rt.buf_ptr(&text), rt.buf_len(&text)) { return false }
+    var light: rt.Buf = rt.buf_new()
+    var dark: rt.Buf = rt.buf_new()
+    scheme_of(&text, false, &light)
+    scheme_of(&text, true, &dark)
+    var d: themedoc.Doc = themedoc.doc_new()
+    var r: themedoc.Problem = themedoc.problem_new()
+    var ok: bool = rt.buf_len(&light) > 0 && themepreset.preset_convert(rt.buf_ptr(&text), rt.buf_len(&text),
+        rt.buf_ptr(&light), rt.buf_len(&light), rt.buf_ptr(&dark), rt.buf_len(&dark), &d, &r)
+    var out: [u8; 16384] = [0 as u8; 16384]
+    let n: usize = themewrite.theme_write(&d, (&out[0]) as u64, BIG)
+    ok = ok && n > 0 && !themepreset.preset_is((&out[0]) as u64, n)
+    var i: usize = 0
+    while i < 2 {
+        var m: theme.Theme = theme.theme_new(i == 1)
+        var tf: themefile.ThemeFile = themefile.themefile_new()
+        ok = ok && themefile.themefile_apply(&m, (&out[0]) as u64, n, &tf)
+        if ok { ok = both_readable(&d, theme.theme_is_dark(&m)) }
+        i = i + 1
+    }
+    rt.buf_free(&text)
+    rt.buf_free(&light)
+    rt.buf_free(&dark)
+    return ok
+}
+
+// The variant a fixed-mode preset does not pick is checked as well (mode = auto).
+fn both_readable(d: *mut themedoc.Doc, dark: bool) -> bool {
+    var c: themedoc.Doc = *d
+    let set: bool = themefill.doc_set_text(&c, themedoc.LAYER_TOP, "mode", "auto")
+    var out: [u8; 16384] = [0 as u8; 16384]
+    let n: usize = themewrite.theme_write(&c, (&out[0]) as u64, BIG)
+    var m: theme.Theme = theme.theme_new(dark)
+    var tf: themefile.ThemeFile = themefile.themefile_new()
+    return set && themefile.themefile_apply(&m, (&out[0]) as u64, n, &tf)
+}
+
+fn presets() {
+    themetest.expect("preset sunset", preset_loads("sunset.preset"))
+    themetest.expect("preset contrast", preset_loads("contrast.preset"))
+    themetest.expect("preset contrast_night", preset_loads("contrast_night.preset"))
+    themetest.expect("preset midnight", preset_loads("midnight.preset"))
+    themetest.expect("preset paper", preset_loads("paper.preset"))
+    themetest.expect("preset studio", preset_loads("studio.preset"))
+    themetest.expect("preset board", preset_loads("board.preset"))
+    themetest.expect("preset daylight", preset_loads("daylight.preset"))
+    themetest.expect("preset terminal", preset_loads("terminal.preset"))
+    themetest.expect("preset workshop", preset_loads("workshop.preset"))
+}
+
+// Nothing of a preset is lost: desktop settings are kept, look settings become theme keys.
+fn preset_keeps_everything() {
+    var text: rt.Buf = rt.buf_new()
+    let got: bool = themetest.fixture("sunset.preset", &text)
+    var light: rt.Buf = rt.buf_new()
+    scheme_of(&text, false, &light)
+    var d: themedoc.Doc = themedoc.doc_new()
+    var r: themedoc.Problem = themedoc.problem_new()
+    let ok: bool = themepreset.preset_convert(rt.buf_ptr(&text), rt.buf_len(&text), rt.buf_ptr(&light), rt.buf_len(&light),
+        rt.buf_ptr(&light), rt.buf_len(&light), &d, &r)
+    var out: [u8; 16384] = [0 as u8; 16384]
+    let n: usize = themewrite.theme_write(&d, (&out[0]) as u64, BIG)
+    var all: bool = got && ok
+    all = all && has(&d, themedoc.LAYER_SYSTEM, "taskbar_alpha", "70") && has(&d, themedoc.LAYER_SYSTEM, "window_alpha", "92")
+    all = all && has(&d, themedoc.LAYER_SYSTEM, "taskbar_blur", "8") && has(&d, themedoc.LAYER_SYSTEM, "edge", "bottom")
+    all = all && has(&d, themedoc.LAYER_SYSTEM, "align", "left") && has(&d, themedoc.LAYER_SYSTEM, "scheme", "paper")
+    all = all && has(&d, themedoc.LAYER_SYSTEM, "radius", "20") && has(&d, themedoc.LAYER_TOP, "r_window", "20")
+    all = all && has(&d, themedoc.LAYER_TOP, "glass", "1") && has(&d, themedoc.LAYER_TOP, "mode", "dark") && n > 0
+    themetest.expect("a preset keeps its desktop settings, radius and glass", all)
+    rt.buf_free(&text)
+    rt.buf_free(&light)
+}
+
+fn has(d: *mut themedoc.Doc, layer: u32, key: str, want: str) -> bool {
+    let i: usize = themedoc.doc_find(d, layer, key.p as u64, key.n)
+    if i == themedoc.ENTRY_MAX || themedoc.doc_value_len(d, i) != want.n { return false }
+    var k: usize = 0
+    while k < want.n {
+        if rt.ld8(themedoc.doc_value(d, i), k) != want.chars(k) { return false }
+        k = k + 1
+    }
+    return true
+}
+
+fn hostile_bytes() {
+    var big: rt.Buf = rt.buf_new()
+    var i: usize = 0
+    while i < 20000 {
+        rt.buf_push(&big, 35 as u8)
+        i = i + 1
+    }
+    themetest.expect("a file over 16 KiB is refused", refusal(themetest.text_of(&big)) == themefile.ERR_LIMIT)
+    rt.buf_clear(&big)
+    themetest.add(&big, "name = x")
+    i = 0
+    while i < 300 {
+        rt.buf_push(&big, 120 as u8)
+        i = i + 1
+    }
+    themetest.expect("a line over 256 bytes is refused", refusal(themetest.text_of(&big)) == themefile.ERR_LIMIT)
+    rt.buf_clear(&big)
+    i = 0
+    while i < 600 {
+        themetest.add(&big, "#\n")
+        i = i + 1
+    }
+    themetest.add(&big, "name = x\n")
+    themetest.expect("over 512 lines is refused", refusal(themetest.text_of(&big)) == themefile.ERR_LIMIT)
+    rt.buf_clear(&big)
+    themetest.add(&big, "name = a")
+    rt.buf_push(&big, 0 as u8)
+    themetest.expect("a NUL byte is refused", refusal(themetest.text_of(&big)) == themefile.ERR_LIMIT)
+    rt.buf_clear(&big)
+    themetest.add(&big, "name = ")
+    rt.buf_push(&big, 195 as u8)
+    themetest.expect("broken UTF-8 is refused", refusal(themetest.text_of(&big)) == themefile.ERR_LIMIT)
+    rt.buf_clear(&big)
+    themetest.add(&big, "format = 1\n")
+    i = 0
+    while i < 300 {
+        themetest.add(&big, "art.n")
+        rt.buf_push_dec_i64(&big, i as i64)
+        themetest.add(&big, " = #000000\n")
+        i = i + 1
+    }
+    themetest.expect("more entries than a document holds is refused", refusal(themetest.text_of(&big)) == themefile.ERR_LIMIT)
+    rt.buf_free(&big)
+}
+
+fn hostile_values() {
+    themetest.expect("an unknown key is refused", refusal("acent = #000000\n") == themefile.ERR_KEY)
+    themetest.expect("an unknown key in its own version is refused", refusal("format = 1\nwallpaper = x\n") == themefile.ERR_KEY)
+    themetest.expect("an unknown section is refused", refusal("format = 1\n[scripts]\nrun = x\n") == themefile.ERR_KEY)
+    themetest.expect("a section without format is no theme", refusal("[light]\n") == themefile.ERR_SYNTAX)
+    themetest.expect("format 0 is refused", refusal("format = 0\n") == themefile.ERR_VALUE)
+    themetest.expect("format must come first", refusal("name = x\nformat = 1\n") == themefile.ERR_KEY)
+    themetest.expect("a path under [system] is refused", refusal("format = 1\n[system]\nwallpaper = /etc/passwd\n") == themefile.ERR_VALUE)
+    themetest.expect("a climbing path under [system] is refused", refusal("format = 1\n[system]\nshape = ..\n") == themefile.ERR_VALUE)
+    themetest.expect("a command under [system] is refused", refusal("format = 1\n[system]\nedge = $(reboot)\n") == themefile.ERR_VALUE)
+    themetest.expect("a huge number is refused", refusal("r_button = 99999999999999999999\n") == themefile.ERR_VALUE)
+    themetest.expect("a negative number is refused", refusal("r_button = -1\n") == themefile.ERR_VALUE)
+    themetest.expect("glass over 2 is refused", refusal("glass = 3\n") == themefile.ERR_VALUE)
+    themetest.expect("a font of 500 is refused", refusal("font = 500\n") == themefile.ERR_VALUE)
+    themetest.expect("a bad colour is refused", refusal("base = url(x)\n") == themefile.ERR_VALUE)
+    themetest.expect("name is not allowed in a variant", refusal("format = 1\n[dark]\nname = x\n") == themefile.ERR_KEY)
+}
+
+// A newer format must still load: what this reader does not know is left out.
+fn newer_versions() {
+    let text: str = "format = 2\nname = Tomorrow\nbackdrop = waves\nfocus_w = 3\n\n[motion]\ncurve = bounce\n\n[system]\nWEIRD = 1\n"
+    var m: theme.Theme = theme.theme_new(false)
+    var r: themefile.ThemeFile = themefile.themefile_new()
+    let ok: bool = themefile.themefile_apply(&m, text.p as u64, text.n, &r)
+    themetest.expect("a newer format loads, unknown keys and sections left out", ok && (*theme.theme_shape(&m)).focus_w == 3)
+    themetest.expect("a newer format still has its ranges", refusal("format = 2\nfocus_w = 99\n") == themefile.ERR_VALUE)
+    themetest.expect("a newer format still has to be readable", refusal("format = 2\nbase = #000000\ntext = #010101\n") == themefile.ERR_CONTRAST)
+}
+
+fn contrast() {
+    themetest.expect("low contrast is refused", refusal("base = #ffffff\ntext = #eeeeee\n") == themefile.ERR_CONTRAST)
+    let dark_bad: str = "format = 1\n[dark]\ntext = #222222\n"
+    themetest.expect("a bad dark variant refuses a theme that follows the system", refusal(dark_bad) == themefile.ERR_CONTRAST)
+    let fixed: str = "format = 1\nmode = light\n[dark]\ntext = #222222\n"
+    themetest.expect("a theme fixed to light ignores its dark variant", refusal(fixed) == themefile.ERR_NONE)
+    var m: theme.Theme = theme.theme_new(false)
+    var before: theme.Theme = m
+    var r: themefile.ThemeFile = themefile.themefile_new()
+    let ok: bool = themefile.themefile_apply(&m, dark_bad.p as u64, dark_bad.n, &r)
+    themetest.expect("a refused theme leaves the running one untouched", !ok && same_theme(&m, &before))
+}
+
+fn main() -> i32 {
+    round_trip()
+    builtins()
+    presets()
+    preset_keeps_everything()
+    hostile_bytes()
+    hostile_values()
+    newer_versions()
+    contrast()
+    return themetest.summary("THEME FORMAT")
+}

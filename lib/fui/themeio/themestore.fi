@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/themeio/themestore.fi -- the per-user theme folder every fUi program shares.
+//
+//   <root>/themes/<id>.theme   the user's themes
+//   <root>/active              the id every fUi program paints with ("" = none)
+//   <root>/previous            what `active` held before, for revert
+//
+// <root> is $FUI_THEME_DIR, else <config>/fui (~/.config/fui, %APPDATA%\fui). Android
+// apps are sandboxed and have no shared folder; the web has no files at all.
+//
+// Ids are [a-z0-9_-] only, so that no id can leave the folder. Writes are atomic:
+// a program that reads while another writes sees the old or the new file.
+import std.rt
+import std.fs
+import std.dir
+import std.shellos
+import plat.envvar
+import fui.themelist
+import fui.themeio.themetext
+import fui.themeio.themedoc
+import fui.themeio.themeparse
+
+export {
+    ID_MAX, store_root, store_active_path, store_theme_path, store_id_ok, store_slug,
+    store_read, store_write, store_remove, store_is_user, store_list,
+    store_active, store_set_active, store_previous,
+}
+
+const ID_MAX: usize = 48
+const DIR_CAP: usize = 512
+
+fn push_str(b: *mut rt.Buf, s: str) {
+    rt.buf_push_bytes(b, s.p as u64, s.n)
+}
+
+fn view(b: *mut rt.Buf) -> str {
+    return str { p: rt.buf_data(b), n: rt.buf_len(b) }
+}
+
+// The shared root, without a trailing slash. false = this platform has none.
+fn store_root(out: *mut rt.Buf) -> bool {
+    unsafe {
+        var b: [u8; 512] = [0 as u8; 512]
+        let n: usize = envvar.env_value_copy("FUI_THEME_DIR", (&b[0]) as u64, DIR_CAP)
+        if n > 0 {
+            rt.buf_push_bytes(out, (&b[0]) as u64, n)
+            return true
+        }
+        if !shellos.os_dir(shellos.DIR_CONFIG, out) || rt.buf_len(out) == 0 { return false }
+        push_str(out, "/fui")
+        return true
+    }
+}
+
+// <root><tail>[<id><ext>] as a path in `out`.
+fn path_in(tail: str, id: str, ext: str, out: *mut rt.Buf) -> bool {
+    if !store_root(out) { return false }
+    push_str(out, tail)
+    push_str(out, id)
+    push_str(out, ext)
+    return true
+}
+
+fn store_active_path(out: *mut rt.Buf) -> bool {
+    return path_in("/active", "", "", out)
+}
+
+fn store_id_ok(id: str) -> bool {
+    if id.n == 0 || id.n > ID_MAX { return false }
+    var i: usize = 0
+    while i < id.n {
+        let c: u8 = id.chars(i)
+        let word: bool = (c >= 97 as u8 && c <= 122 as u8) || (c >= 48 as u8 && c <= 57 as u8)
+        if !word && c != 95 as u8 && c != 45 as u8 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn store_theme_path(id: str, out: *mut rt.Buf) -> bool {
+    if !store_id_ok(id) { return false }
+    return path_in("/themes/", id, ".theme", out)
+}
+
+// An id from a theme name: lower case, every other run of bytes becomes one '-'.
+fn store_slug(p: u64, n: usize, out: *mut rt.Buf) {
+    var i: usize = 0
+    var gap: bool = false
+    while i < n && rt.buf_len(out) < ID_MAX {
+        var c: u32 = themetext.at(p, i)
+        if c >= 65 as u32 && c <= 90 as u32 { c = c + 32 as u32 }
+        if (c >= 97 as u32 && c <= 122 as u32) || (c >= 48 as u32 && c <= 57 as u32) || c == 95 as u32 {
+            if gap && rt.buf_len(out) > 0 { rt.buf_push(out, 45 as u8) }
+            gap = false
+            rt.buf_push(out, c as u8)
+        } else {
+            gap = true
+        }
+        i = i + 1
+    }
+    if rt.buf_len(out) == 0 { push_str(out, "theme") }
+}
+
+// A file of at most `max` bytes into `out`.
+fn read_small(path: str, max: usize, out: *mut rt.Buf) -> bool {
+    let info: fs.FileInfo = fs.stat(path) catch fs.FileInfo { kind: 0 as u8, mode: 0 as u32, size: 0 as u64, mtime_ns: 0 - 1 }
+    if info.mtime_ns < 0 || info.kind != fs.KIND_FILE || info.size > max as u64 { return false }
+    let got: usize = fs.read_file(path, out) catch 4294967295
+    return got != 4294967295 && got <= max
+}
+
+// The index of the built-in theme whose name slugs to `id`, or THEME_COUNT.
+fn builtin_of(id: str) -> usize {
+    var i: usize = 0
+    while i < themelist.THEME_COUNT {
+        var s: rt.Buf = rt.buf_new()
+        builtin_id(i, &s)
+        let hit: bool = themetext.same(rt.buf_ptr(&s), rt.buf_len(&s), id.p as u64, id.n)
+        rt.buf_free(&s)
+        if hit { return i }
+        i = i + 1
+    }
+    return themelist.THEME_COUNT
+}
+
+fn builtin_id(i: usize, out: *mut rt.Buf) {
+    var n: usize = 0
+    let p: u64 = themelist.builtin_text(i, &n)
+    name_slug(p, n, out)
+}
+
+// The slug of the `name =` of a theme text.
+fn name_slug(p: u64, n: usize, out: *mut rt.Buf) {
+    var d: themedoc.Doc = themedoc.doc_new()
+    var r: themedoc.Problem = themedoc.problem_new()
+    if !themeparse.theme_parse(p, n, &d, &r) { return }
+    let key: str = "name"
+    let i: usize = themedoc.doc_find(&d, themedoc.LAYER_TOP, key.p as u64, key.n)
+    if i == themedoc.ENTRY_MAX { return }
+    store_slug(themedoc.doc_value(&d, i), themedoc.doc_value_len(&d, i), out)
+}
+
+fn store_is_user(id: str) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    let yes: bool = store_theme_path(id, &path) && fs.is_file(view(&path))
+    rt.buf_free(&path)
+    return yes
+}
+
+// The text of theme `id`: the user's file, else the built-in of that name.
+fn store_read(id: str, out: *mut rt.Buf) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    var found: bool = false
+    if store_theme_path(id, &path) && fs.exists(view(&path)) {
+        found = read_small(view(&path), themeparse.FILE_MAX, out)
+    } else if store_id_ok(id) {
+        let i: usize = builtin_of(id)
+        if i < themelist.THEME_COUNT {
+            var n: usize = 0
+            let p: u64 = themelist.builtin_text(i, &n)
+            rt.buf_push_bytes(out, p, n)
+            found = true
+        }
+    }
+    rt.buf_free(&path)
+    return found
+}
+
+fn write_under(tail: str, id: str, ext: str, p: u64, n: usize) -> bool {
+    var dirp: rt.Buf = rt.buf_new()
+    var path: rt.Buf = rt.buf_new()
+    var ok: bool = path_in("/themes", "", "", &dirp) && path_in(tail, id, ext, &path)
+    if ok {
+        // mkdir_all answers false for a folder that exists already
+        let made: bool = fs.mkdir_all(view(&dirp)) catch false
+        ok = made || fs.is_dir(view(&dirp))
+    }
+    if ok {
+        ok = fs.write_atomic(view(&path), p, n) catch false
+    }
+    rt.buf_free(&dirp)
+    rt.buf_free(&path)
+    return ok
+}
+
+// Saves a theme text under `id`. The caller has validated the text (themeact).
+fn store_write(id: str, p: u64, n: usize) -> bool {
+    if !store_id_ok(id) || n > themeparse.FILE_MAX { return false }
+    return write_under("/themes/", id, ".theme", p, n)
+}
+
+fn store_remove(id: str) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    var ok: bool = false
+    if store_theme_path(id, &path) {
+        ok = fs.remove(view(&path)) catch false
+    }
+    rt.buf_free(&path)
+    return ok
+}
+
+// The id in <root>/<tail>, "" when there is none or it is not a valid id.
+fn read_id(tail: str, out: *mut rt.Buf) {
+    var path: rt.Buf = rt.buf_new()
+    var raw: rt.Buf = rt.buf_new()
+    if path_in(tail, "", "", &path) && read_small(view(&path), ID_MAX + 2, &raw) {
+        let p: u64 = rt.buf_ptr(&raw)
+        let a: usize = themetext.trim_start(p, 0, rt.buf_len(&raw))
+        var b: usize = themetext.line_end(p, rt.buf_len(&raw), a)
+        b = themetext.trim_end(p, a, b)
+        let id: str = str { p: (p + a as u64) as *u8, n: b - a }
+        if store_id_ok(id) { push_str(out, id) }
+    }
+    rt.buf_free(&path)
+    rt.buf_free(&raw)
+}
+
+fn store_active(out: *mut rt.Buf) {
+    read_id("/active", out)
+}
+
+fn store_previous(out: *mut rt.Buf) {
+    read_id("/previous", out)
+}
+
+// Makes `id` ("" = no theme) the theme of every fUi program; remembers the old one.
+fn store_set_active(id: str) -> bool {
+    if id.n > 0 && !store_id_ok(id) { return false }
+    var old: rt.Buf = rt.buf_new()
+    store_active(&old)
+    let kept: bool = write_under("/previous", "", "", rt.buf_ptr(&old), rt.buf_len(&old))
+    rt.buf_free(&old)
+    return kept && write_under("/active", "", "", id.p as u64, id.n)
+}
+
+fn list_line(id: str, out: *mut rt.Buf) {
+    push_str(out, id)
+    rt.buf_push(out, 10 as u8)
+}
+
+// The ids of the user's themes, then the built-ins they do not override: one per line.
+// allow_escape: `d.name` is a view into this frame; list_line copies its bytes.
+#[allow_escape]
+fn store_list(out: *mut rt.Buf) {
+    var path: rt.Buf = rt.buf_new()
+    if path_in("/themes", "", "", &path) {
+        var d: dir.Dir = dir.open(view(&path))
+        if dir.is_open(&d) {
+            while dir.next(&d) {
+                let n: usize = d.name.n
+                if n > 6 && themetext.same(d.name.p as u64 + (n - 6) as u64, 6 as usize, ".theme".p as u64, 6 as usize) {
+                    let id: str = str { p: d.name.p, n: n - 6 }
+                    if store_id_ok(id) { list_line(id, out) }
+                }
+            }
+            dir.close(&d)
+        }
+    }
+    rt.buf_free(&path)
+    var i: usize = 0
+    while i < themelist.THEME_COUNT {
+        var s: rt.Buf = rt.buf_new()
+        builtin_id(i, &s)
+        if !store_is_user(view(&s)) { list_line(view(&s), out) }
+        rt.buf_free(&s)
+        i = i + 1
+    }
+}

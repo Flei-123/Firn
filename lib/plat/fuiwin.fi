@@ -35,6 +35,7 @@ import paint.gl
 import fui.painter
 import fui.theme
 import fui.syspref
+import fui.themeio.themefollow
 import fui.gpu
 import window.window
 import window.pointers
@@ -138,6 +139,8 @@ struct Window {
     pres_sc: bool,
     // W40-a: the system's HIGH CONTRAST on this window (syspref.hc_sync): whether the High Contrast theme is on and the shape to give back
     hc: syspref.HcState,
+    // the user's active theme (themeio/themestore), painted on top of the system's look
+    user_theme: themefollow.Follow,
     // W44-c: OPT-IN host metrics. hm_text: the system's text size goes onto the theme (theme.theme_set_text_scale); hm_cb(hm_ud, l, t, r, b)
     // hears the insets (device pixels, all 0 when the host cannot tell). Both run at open and on every EV_THEME (window_system_look).
     hm_text: bool,
@@ -353,7 +356,7 @@ fn window_new() -> Window {
         pres_on: false, pres_ud: 0, pres: pres_none,
         prov_on: false, prov_open: prov_open_none, prov_ok: prov_ok_none, prov_close: prov_close_none, gpu_rb: false, prov_force: false, gl_fail: 0,
         psc_on: false, psc_open: psc_open_none, psc_show: psc_show_none, psc_close: prov_close_none, psc_vsync: psc_vsync_none, pres_sc: false,
-        hc: syspref.hcstate_new(), hm_text: false, hm_ins: false, hm_ud: 0, hm_cb: hm_none }
+        hc: syspref.hcstate_new(), user_theme: themefollow.follow_new(), hm_text: false, hm_ins: false, hm_ud: 0, hm_cb: hm_none }
 }
 
 // ============================================================ ON THE GPU
@@ -749,14 +752,32 @@ fn host_insets(fx: *mut Window, out: *mut [f64; 4]) -> bool {
     }
 }
 
+fn high_contrast(f: *mut window.Window) -> bool {
+    return window.contrast_known(f) && window.contrast_on(f)
+}
+
+// Repaints when the user switched or edited the theme, and bounds the next sleep so that it is noticed.
+fn user_theme_step(fx: *mut Window, w: *mut fuiwirt.Host, m: *mut theme.Theme) {
+    unsafe {
+        if high_contrast(&(*fx).f) { return }
+        if themefollow.follow_tick(&(*fx).user_theme, m, now_ms()) { fuiwirt.host_touch(w) }
+        fuiwirt.host_set_poll(w, themefollow.follow_wait_ms(&(*fx).user_theme))
+    }
+}
+
 fn window_system_look(fx: *mut Window, m: *mut theme.Theme) {
     unsafe {
         let f: *mut window.Window = &(*fx).f
+        themefollow.follow_restore(&(*fx).user_theme, m)
         if window.theme_known(f) {
             theme.theme_set_dark(m, window.dark(f))
         }
         if window.contrast_known(f) {
             let ch: bool = syspref.hc_sync(&(*fx).hc, m, window.contrast_on(f))
+        }
+        // accessibility wins: under the system's high contrast no user theme is painted
+        if !high_contrast(f) {
+            let painted: bool = themefollow.follow_apply(&(*fx).user_theme, m)
         }
         if (*fx).hm_text {
             theme.theme_set_text_scale(m, host_text_scale(fx))
@@ -919,6 +940,7 @@ fn window_clip_write(p: u64, n: usize) -> bool {
 fn window_close(fx: *mut Window) {
     unsafe {
         window_clear_present(fx)
+        themefollow.follow_close(&(*fx).user_theme)
         if (*fx).gpu_an {
             gpu.gpu_detach(&(*fx).gp, &(*fx).cv)
             if (*fx).gpu_rb {
@@ -1166,6 +1188,7 @@ fn window_step(fx: *mut Window, w: *mut fuiwirt.Host, m: *mut theme.Theme,
         var runs: bool = true
         // WHY before the events: they are handled with the host's clock, which after a long sleep is as old as the sleep
         fw_tick(w)
+        user_theme_step(fx, w, m)
         if (*fx).real {
             var pr: pointers.Pointer = pointers.ptr_blank()
             while window.next_pointer(f, (&pr) as u64) {
