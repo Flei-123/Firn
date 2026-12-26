@@ -1314,6 +1314,14 @@ else
     grep FAIL "$WORK/cache_c1_proof.log" | head -10 | sed 's/^/   /' || true
 fi
 
+echo "== 53f. firnc check: warm equals cold equals build (tools/check/run.sh, r1857) =="
+if bash tools/check/run.sh > "$WORK/check_cmd.log" 2>&1; then
+    ok
+else
+    bad "tools/check/run.sh failed (see .test-work/check_cmd.log)"
+    grep FAIL "$WORK/check_cmd.log" | head -10 | sed 's/^/   /' || true
+fi
+
 # ROUND K3. Sections 53 and 54 belong to the rounds running in parallel;
 # this one was assigned 55 and takes it whether or not those land.
 echo "== 55. a TCP/IP stack of its own, measured against Linux (tools/k3net/run.sh, ROUND K3) =="
