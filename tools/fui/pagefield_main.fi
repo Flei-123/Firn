@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/pagefield_main.fi -- text fields and program pictures of a page: typing writes the state, and text, caret,
+// selection, undo and focus survive a rebuild and a reload.
+//     pagefield_main <scratch folder>
+import std.rt
+import std.io
+import font.metrics
+import paint.canvas
+import fui.app
+import fui.editor
+import fui.painter
+import fui.scene
+import fui.uiimage
+import fui.widget
+import fui.page.pageapp
+import fui.page.pageview
+import plat.fuiwirt
+import plat.sysfont
+
+const WIDTH: usize = 640
+const HEIGHT: usize = 480
+
+static mut FAILS: u64 = 0
+
+struct Surface { cv: canvas.Canvas, z: painter.Painter }
+
+const PAGE: str = "state name = \"\"\nstate key = \"\"\nstate top = \"\"\nstate extra = false\n.page\n  if extra\n    entry top \"Above\"\n  entry name \"Name\"\n  \"hello {name}\"\n  password key \"Secret\"\n  image \"dot\"\n  image \"later\"\n"
+
+const RELOADED: str = "state name = \"\"\nstate key = \"\"\nstate top = \"\"\nstate extra = false\n.page\n  \"new title\"\n  entry name \"Name\"\n  \"hi {name}\"\n"
+
+fn check(name: str, ok: bool) {
+    if !ok {
+        io.print("  FAIL ")
+        io.print_line(name)
+        unsafe { FAILS = FAILS + 1 }
+    }
+}
+
+fn frame(a: *mut app.App) {
+    app.app_paint(a as u64, WIDTH, HEIGHT)
+    fuiwirt.host_painted(app.app_host(a))
+    let c: u32 = fuiwirt.host_after_layout(app.app_host(a))
+}
+
+fn settle(a: *mut app.App) {
+    let built: bool = pageapp.flush(a)
+    frame(a)
+}
+
+fn open_window() -> *mut app.App {
+    let a: *mut app.App = app.window("page fields", WIDTH, HEIGHT)
+    let fs: *mut metrics.FontSet = rt.heap_alloc(4096) as *mut metrics.FontSet
+    let font: bool = sysfont.sysfont_load(fs)
+    let s: *mut Surface = rt.heap_alloc(65536) as *mut Surface
+    unsafe {
+        (*s).cv = canvas.canvas_new()
+        (*s).z = painter.painter_new()
+        check("a surface", font && canvas.canvas_init(&(*s).cv, WIDTH, HEIGHT) && painter.painter_init(&(*s).z, &(*s).cv, WIDTH, HEIGHT))
+        painter.painter_set_font(&(*s).z, fs as u64)
+        app.app_attach(a as u64, &(*s).z)
+    }
+    return a
+}
+
+// The `n`th text field of the window.
+fn field(a: *mut app.App, n: usize) -> usize {
+    var seen: usize = 0
+    for i in 0..scene.scene_count(app.app_scene(a)) {
+        var caret: usize = 0
+        var anchor: usize = 0
+        if app.text_caret(a, i, &caret, &anchor) {
+            if seen == n { return i }
+            seen = seen + 1
+        }
+    }
+    return app.NONE
+}
+
+fn type_char(a: *mut app.App, c: u32) {
+    let taken: bool = app.app_char(a as u64, c, 0 as u32)
+    settle(a)
+}
+
+fn caret_is(a: *mut app.App, id: usize, caret: usize, anchor: usize) -> bool {
+    var c: usize = 0
+    var n: usize = 0
+    return app.text_caret(a, id, &c, &n) && c == caret && n == anchor
+}
+
+fn typing(a: *mut app.App) {
+    app.set_focus(a, field(a, 0))
+    settle(a)
+    type_char(a, 97 as u32)
+    type_char(a, 98 as u32)
+    type_char(a, 99 as u32)
+    check("typing writes the state", pageview.text_of(pageapp.view(a), "name") == "abc")
+    check("a text that shows the state follows", app.focused_field(a) == field(a, 0))
+    check("and the field still holds it", app.text(a, field(a, 0)) == "abc")
+}
+
+fn rebuild(a: *mut app.App) {
+    // by keys, as a user selects "b": that also ends the typed run as one undo step
+    let home: bool = app.app_key(a as u64, editor.KEY_HOME, 0 as u32)
+    let right: bool = app.app_key(a as u64, editor.KEY_RIGHT, 0 as u32)
+    let mark: bool = app.app_key(a as u64, editor.KEY_RIGHT, editor.MOD_SHIFT)
+    pageview.set_flag(pageapp.view(a), "extra", true)
+    pageapp.refresh(a)
+    settle(a)
+    let id: usize = field(a, 1)
+    check("a field moved down keeps its text", app.text(a, id) == "abc")
+    check("and caret and selection", caret_is(a, id, 2, 1))
+    check("and the focus", app.focused_field(a) == id)
+    check("the new field above is empty", app.text(a, field(a, 0)) == "")
+    pageview.set_flag(pageapp.view(a), "extra", false)
+    pageapp.refresh(a)
+    settle(a)
+    check("and moved back", app.text(a, field(a, 0)) == "abc" && app.focused_field(a) == field(a, 0))
+    type_char(a, 120 as u32)
+    check("typing replaces the kept selection", pageview.text_of(pageapp.view(a), "name") == "axc")
+    let undone: bool = app.app_char(a as u64, 122 as u32, editor.MOD_CTRL)
+    settle(a)
+    check("undo reaches back across the rebuilds", app.text(a, field(a, 0)) == "abc")
+}
+
+fn program_sets(a: *mut app.App) {
+    pageview.set_text(pageapp.view(a), "name", "given")
+    pageapp.refresh(a)
+    settle(a)
+    check("a state the program set shows in the field", app.text(a, field(a, 0)) == "given")
+}
+
+fn gone_field(a: *mut app.App) {
+    pageview.set_flag(pageapp.view(a), "extra", true)
+    pageapp.refresh(a)
+    settle(a)
+    app.set_focus(a, field(a, 0))
+    pageview.set_flag(pageapp.view(a), "extra", false)
+    pageapp.refresh(a)
+    settle(a)
+    check("focus of a removed field passes to nobody", app.focused_field(a) == app.NONE)
+}
+
+fn save(path: str, text: str) {
+    var name: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&name, path.p as u64, path.n)
+    rt.buf_push(&name, 0 as u8)
+    check("the scratch file is written", rt.write_file(rt.buf_ptr(&name), text.p as u64, text.n))
+}
+
+fn reload(a: *mut app.App, path: str) {
+    app.set_focus(a, field(a, 0))
+    let moved: bool = app.set_text_caret(a, field(a, 0), 3, 3)
+    save(path, RELOADED)
+    pageapp.watch(a, path)
+    settle(a)
+    check("a reload keeps the text", app.text(a, field(a, 0)) == "given")
+    check("the caret", caret_is(a, field(a, 0), 3, 3))
+    check("and the focus", app.focused_field(a) == field(a, 0))
+}
+
+fn has_picture(a: *mut app.App, img: *mut uiimage.Image) -> bool {
+    let sc: *mut scene.Scene = app.app_scene(a)
+    for i in 0..scene.scene_count(sc) {
+        unsafe { if (*scene.node_widget(sc, i)).art_p == img as u64 { return true } }
+    }
+    return false
+}
+
+fn pictures(a: *mut app.App) {
+    let img: *mut uiimage.Image = rt.heap_alloc(64) as *mut uiimage.Image
+    unsafe { *img = uiimage.image_wrap(rt.heap_alloc(16), 2, 2, 0) }
+    check("an unknown name is an empty box", !has_picture(a, img))
+    pageapp.image(a, "later", img, 16, 16)
+    settle(a)
+    check("a registered picture is shown", has_picture(a, img))
+}
+
+fn scratch(start: u64, name: str) -> str {
+    unsafe {
+        var out: rt.Buf = rt.buf_new()
+        let dir: u64 = rt.arg_ptr(start, 1)
+        rt.buf_push_bytes(&out, dir, rt.c_length(dir))
+        rt.buf_push_bytes(&out, name.p as u64, name.n)
+        return rt.buf_str(&out)
+    }
+}
+
+fn main(start: u64) -> i32 {
+    if rt.arg_count(start) < 2 {
+        io.print_line("usage: pagefield_main <scratch folder>")
+        return 2
+    }
+    let v: *mut pageview.View = pageview.create("f.page", PAGE)
+    check("the test page loads", pageview.load(v))
+    let a: *mut app.App = open_window()
+    pageapp.show(a, v)
+    frame(a)
+    fuiwirt.host_bind(app.app_host(a))
+    typing(a)
+    rebuild(a)
+    program_sets(a)
+    gone_field(a)
+    pictures(a)
+    reload(a, scratch(start, "/f.page"))
+    unsafe {
+        if FAILS > 0 {
+            return 1
+        }
+    }
+    io.print_line("  page text fields and pictures   OK")
+    return 0
+}

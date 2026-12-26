@@ -388,6 +388,16 @@ Give the keyboard focus to node `id` (a text field or a button); no effect on a 
 
 Ring the text field `id` in the error colour (true) or not (false): the text in it is not a valid value (yet).
 
+### `fn drop_focus(a: *mut App)`
+
+Nobody has the keyboard any more.
+
+### `fn field_keep(a: *mut App, id: usize, out: *mut app_field_keep.Kept) -> bool`
+
+---- app_field_keep: a text field that survives `reset_content`
+
+### `fn field_restore(a: *mut App, id: usize, from: *mut app_field_keep.Kept)`
+
 ### `fn quit(a: *mut App)`
 
 Close the window (from a callback). In the browser the page goes blank.
