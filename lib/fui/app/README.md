@@ -40,9 +40,12 @@ tools/doc/fui_controls.spec.
 | app_vlist_touch | finger velocity tracker and panning |
 | app_wake | window timer: flings and the extra program timer |
 | app_frame | painting one frame |
-| app_repaint | overlays and partial repaint |
+| app_repaint | frames of a damaged rectangle (hover, press, spinner) |
+| app_scene_repaint | paints only what differs from the last picture (value, text, theme changes) |
+| app_clips | the page under one clip per rectangle, overlays on top |
 | app_fit | wrapping labels wider than the window |
 | app_stats | frame time statistics |
 
 Tests: tools/fui/app_main.fi, vlistapp_main.fi, app*_main.fi (all registered
-in tools/fui/run.sh).
+in tools/fui/run.sh). Partial repaint against full repaint, pixel for pixel:
+tools/fui/scenerepaint_main.fi.
