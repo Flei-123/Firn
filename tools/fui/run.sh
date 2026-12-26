@@ -66,6 +66,9 @@ if sh tools/fui/check_module_names.sh "$W/nameprobe" > /dev/null; then
     exit 1
 fi
 
+echo "== 0. EVERY PAINTED FIELD REACHES THE PAINT KEY =="
+python3 -I tools/fui/check_paint_hash.py --selftest
+
 echo "== 0. ONE JUDGE FOR THE FRAME LIMIT, AND IT HAS TEETH =="
 sh tools/fui/check_frame_budget.sh
 

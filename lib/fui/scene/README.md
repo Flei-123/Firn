@@ -40,3 +40,5 @@ folder does not import the files here.
 `tools/fui/paragrow_main.fi` (a paragraph whose text grows gets wider),
 `tools/fui/scenerepaint_main.fi` (partial repaint equals full repaint), run
 through `tools/fui/run.sh`.
+
+Gate: `python3 -I tools/fui/check_paint_hash.py` fails when a field of a painted struct does not reach the paint key.
