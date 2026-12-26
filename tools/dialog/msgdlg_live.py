@@ -461,11 +461,8 @@ r = Run(1, 3, "msgdlg-live", "Line one\nLine two", env=dict(ENV_LIGHT))
 if r.win is not None:
     r.focus()
     xdo("key", "ctrl+c")
-    got = None
-    for _ in range(12):                         # the dialog answers for 400 ms after the key
-        got = clipboard_text(0.15)
-        if got is not None:
-            break
+    # a read with no owner yet returns at once, so wait up to a deadline for the program to take the selection
+    got = x11drv.wait_for(lambda: clipboard_text(1.0), seconds=10.0)
     check("Ctrl+C: the clipboard holds title, a line break and the text", got == "msgdlg-live\nLine one\nLine two", repr(got))
     check("Ctrl+C does not end the dialog", r.p.poll() is None)
     xdo("key", "Return")

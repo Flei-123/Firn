@@ -1,9 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
 # tools/fui/check_live_waits.sh [root] -- live tests wait for a condition, not for a time:
-# Xvfb is started by xvfb.sh only, no fixed sleep follows a program start, and the
-# converted browser checks never pause before a picture.
+# Xvfb is started by xvfb.sh only, no fixed sleep follows a program start, the
+# converted browser checks never pause before a picture, and no live test counts retries
+# instead of waiting up to a deadline (counted_polls.awk).
 root="${1:-$(dirname "$0")/../..}"
+here="$(cd "$(dirname "$0")" && pwd)"
 cd "$root" || exit 2
 bad="$(awk '
     FNR == 1 { started = 0 }
@@ -18,7 +20,9 @@ for check in tools/wasm/editorcheck.py; do
 done
 # These live tests pause through x11drv.settle; short polling steps and measurement windows stay.
 for check in tools/dialog/*_live.py tools/fui/x11shm.py tools/fui/kitlive.py tools/fui/term_x11.py tools/fui/appwin_live.py; do
-    [ -f "$check" ] && bad="$bad$(grep -HnE 'time\.sleep\(([^0]|0\.(2[5-9]|[3-9]))' "$check" | grep -v '# measurement window')"
+    [ -f "$check" ] || continue
+    bad="$bad$(grep -HnE 'time\.sleep\(([^0]|0\.(2[5-9]|[3-9]))' "$check" | grep -v '# measurement window')"
+    bad="$bad$(awk -f "$here/counted_polls.awk" "$check")"
 done
 # A fresh Wine prefix is created by wine_boot, outside the time limit of the program under test.
 for script in tools/fui/*.sh; do
