@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/themeio/themedoc.fi -- a theme as a document: the settings of a theme file
+// in their layers. The parser fills it, the writer turns it back into text, the
+// resolver paints a theme from it, the editor changes it.
+
+export {
+    Doc, doc_new, doc_count, doc_set, doc_find, doc_remove,
+    doc_layer, doc_key, doc_key_len, doc_value, doc_value_len,
+    Problem, problem_new, problem_set,
+    FORMAT_VERSION, ENTRY_MAX, KEY_CAP, VALUE_CAP, ART_PREFIX,
+    LAYER_TOP, LAYER_LIGHT, LAYER_DARK, LAYER_SYSTEM, LAYER_SKIP,
+    ERR_NONE, ERR_SYNTAX, ERR_KEY, ERR_VALUE, ERR_CONTRAST, ERR_RANK, ERR_LIMIT,
+}
+
+import fui.themeio.themetext
+
+// The format this build writes. A reader ignores unknown keys and sections only
+// in files of a HIGHER version, so that typos stay errors in its own version.
+const FORMAT_VERSION: u32 = 1
+
+const ENTRY_MAX: usize = 256
+const KEY_CAP: usize = 28 // "art." + a 24 byte artwork name
+const VALUE_CAP: usize = 48
+const ART_PREFIX: usize = 4
+
+const LAYER_TOP: u32 = 0 // applies to light and dark
+const LAYER_LIGHT: u32 = 1
+const LAYER_DARK: u32 = 2
+const LAYER_SYSTEM: u32 = 3 // for the operating system only; apps ignore it
+const LAYER_SKIP: u32 = 4 // parser state: a section of a newer format
+
+const ERR_NONE: u32 = 0
+const ERR_SYNTAX: u32 = 1 // a line without '='
+const ERR_KEY: u32 = 2 // a key or section nobody knows
+const ERR_VALUE: u32 = 3 // not a colour / not a number / out of range
+const ERR_CONTRAST: u32 = 4 // a text pair under 4.5:1
+const ERR_RANK: u32 = 5 // disabled not weaker, or surfaces equal
+const ERR_LIMIT: u32 = 6 // file, line or entry count too large, or a control byte
+
+struct Doc {
+    version: u32, // 0 = a file without `format =` (the old fUi theme file)
+    n: usize,
+    layer: [u8; 256],
+    klen: [u8; 256],
+    vlen: [u8; 256],
+    keys: [u8; 7168], // ENTRY_MAX rows of KEY_CAP bytes
+    vals: [u8; 12288], // ENTRY_MAX rows of VALUE_CAP bytes
+}
+
+// Why a theme was refused.
+struct Problem {
+    code: u32,
+    line: usize, // 1-based; 0 = not a line (contrast, rank, limits)
+    key: [u8; 32],
+    key_n: usize,
+}
+
+fn doc_new() -> Doc {
+    return Doc { version: 0, n: 0, layer: [0 as u8; 256], klen: [0 as u8; 256], vlen: [0 as u8; 256],
+        keys: [0 as u8; 7168], vals: [0 as u8; 12288] }
+}
+
+fn problem_new() -> Problem {
+    return Problem { code: ERR_NONE, line: 0, key: [0 as u8; 32], key_n: 0 }
+}
+
+// The first problem wins.
+fn problem_set(r: *mut Problem, code: u32, line: usize, k: u64, kn: usize) -> bool {
+    unsafe {
+        if (*r).code != ERR_NONE { return false }
+        var n: usize = kn
+        if n > 32 { n = 32 }
+        var i: usize = 0
+        while i < n {
+            (*r).key[i] = themetext.at(k, i) as u8
+            i = i + 1
+        }
+        (*r).key_n = n
+        (*r).code = code
+        (*r).line = line
+        return false
+    }
+}
+
+fn doc_count(d: *mut Doc) -> usize { unsafe { return (*d).n } }
+fn doc_layer(d: *mut Doc, i: usize) -> u32 { unsafe { return (*d).layer[i] as u32 } }
+fn doc_key(d: *mut Doc, i: usize) -> u64 { unsafe { return (&(*d).keys[i * KEY_CAP]) as u64 } }
+fn doc_key_len(d: *mut Doc, i: usize) -> usize { unsafe { return (*d).klen[i] as usize } }
+fn doc_value(d: *mut Doc, i: usize) -> u64 { unsafe { return (&(*d).vals[i * VALUE_CAP]) as u64 } }
+fn doc_value_len(d: *mut Doc, i: usize) -> usize { unsafe { return (*d).vlen[i] as usize } }
+
+// The entry of `key` in `layer`, or ENTRY_MAX.
+fn doc_find(d: *mut Doc, layer: u32, k: u64, kn: usize) -> usize {
+    var i: usize = 0
+    while i < doc_count(d) {
+        if doc_layer(d, i) == layer && themetext.same(doc_key(d, i), doc_key_len(d, i), k, kn) { return i }
+        i = i + 1
+    }
+    return ENTRY_MAX
+}
+
+// Adds or replaces a setting. false = key or value too long, or the document is full.
+// The values are NOT checked here: themewrite + themeparse do that (see themeact).
+fn doc_set(d: *mut Doc, layer: u32, k: u64, kn: usize, v: u64, vn: usize) -> bool {
+    unsafe {
+        if kn == 0 || kn > KEY_CAP || vn > VALUE_CAP { return false }
+        var i: usize = doc_find(d, layer, k, kn)
+        if i == ENTRY_MAX {
+            i = (*d).n
+            if i >= ENTRY_MAX { return false }
+            (*d).layer[i] = layer as u8
+            (*d).klen[i] = kn as u8
+            var j: usize = 0
+            while j < kn {
+                (*d).keys[i * KEY_CAP + j] = themetext.at(k, j) as u8
+                j = j + 1
+            }
+            (*d).n = i + 1
+        }
+        var m: usize = 0
+        while m < vn {
+            (*d).vals[i * VALUE_CAP + m] = themetext.at(v, m) as u8
+            m = m + 1
+        }
+        (*d).vlen[i] = vn as u8
+        return true
+    }
+}
+
+fn move_entry(d: *mut Doc, to: usize, from: usize) {
+    unsafe {
+        (*d).layer[to] = (*d).layer[from]
+        (*d).klen[to] = (*d).klen[from]
+        (*d).vlen[to] = (*d).vlen[from]
+        var j: usize = 0
+        while j < KEY_CAP {
+            (*d).keys[to * KEY_CAP + j] = (*d).keys[from * KEY_CAP + j]
+            j = j + 1
+        }
+        var m: usize = 0
+        while m < VALUE_CAP {
+            (*d).vals[to * VALUE_CAP + m] = (*d).vals[from * VALUE_CAP + m]
+            m = m + 1
+        }
+    }
+}
+
+// Removes a setting; the order of the others is kept. false = it was not there.
+fn doc_remove(d: *mut Doc, layer: u32, k: u64, kn: usize) -> bool {
+    unsafe {
+        var i: usize = doc_find(d, layer, k, kn)
+        if i == ENTRY_MAX { return false }
+        while i + 1 < (*d).n {
+            move_entry(d, i, i + 1)
+            i = i + 1
+        }
+        (*d).n = (*d).n - 1
+        return true
+    }
+}

@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/themeio/themefollow.fi -- keeps a running theme on the user's active theme.
+//
+// The host owns a Follow per window:
+//     themefollow.follow_restore(&f, m)      // before it puts the system's look on m
+//     ... light/dark and high contrast of the system ...
+//     themefollow.follow_apply(&f, m)        // the user's theme on top
+//     themefollow.follow_tick(&f, m, now)    // every loop turn: true = repaint
+//     themefollow.follow_wait_ms(&f)         // how long the loop may sleep at most
+//
+// follow_restore gives back exactly what was on `m` before, so switching themes or
+// back to "none" never stacks one theme on the other. A preview (themeact) is a
+// process-wide text that replaces the active theme until it is cleared.
+import std.rt
+import fui.theme
+import fui.hotreload
+import fui.themefile
+import fui.themeio.themestore
+
+export {
+    Follow, follow_new, follow_apply, follow_restore, follow_tick, follow_wait_ms, follow_close,
+    preview_set, preview_clear, preview_on,
+}
+
+// Two looks of the watcher settle a change, so it arrives after about 2 * this.
+const IDLE_MS: i64 = 500
+
+static mut PREVIEW: [u8; 16384] = [0 as u8; 16384]
+static mut PREVIEW_N: usize = 0
+static mut PREVIEW_REV: u64 = 0
+
+struct Follow {
+    watch: hotreload.Watch,
+    base: theme.Theme, // what was on the theme before the user's theme
+    applied: bool,
+    dark: bool, // light or dark as painted by follow_apply
+    watching: bool,
+    rev: u64, // the preview revision that is painted
+}
+
+fn follow_new() -> Follow {
+    return Follow { watch: hotreload.watch_new(), base: theme.theme_new(false), applied: false, dark: false,
+        watching: false, rev: 0 }
+}
+
+fn preview_set(p: u64, n: usize) -> bool {
+    unsafe {
+        if n == 0 || n > 16384 { return false }
+        rt.mem_copy((&PREVIEW[0]) as u64, p, n)
+        PREVIEW_N = n
+        PREVIEW_REV = PREVIEW_REV + 1
+        return true
+    }
+}
+
+fn preview_clear() {
+    unsafe {
+        if PREVIEW_N == 0 { return }
+        PREVIEW_N = 0
+        PREVIEW_REV = PREVIEW_REV + 1
+    }
+}
+
+fn preview_on() -> bool { unsafe { return PREVIEW_N > 0 } }
+
+fn watch_path(f: *mut Follow, path: *mut rt.Buf) {
+    unsafe {
+        let added: bool = hotreload.watch_add(&(*f).watch, str { p: rt.buf_data(path), n: rt.buf_len(path) })
+    }
+}
+
+// Watches <root>/active and the file of the active theme. The id changes with every
+// switch, so the list is rebuilt after each apply.
+fn rewatch(f: *mut Follow, id: str) {
+    unsafe {
+        hotreload.watch_free(&(*f).watch)
+        (*f).watch = hotreload.watch_new()
+        (*f).watching = false
+        var active: rt.Buf = rt.buf_new()
+        if themestore.store_active_path(&active) {
+            watch_path(f, &active)
+            (*f).watching = true
+        }
+        var file: rt.Buf = rt.buf_new()
+        if themestore.store_theme_path(id, &file) { watch_path(f, &file) }
+        rt.buf_free(&active)
+        rt.buf_free(&file)
+    }
+}
+
+// The preview, else the active theme. false = there is none.
+fn wanted_text(f: *mut Follow, out: *mut rt.Buf) -> bool {
+    unsafe {
+        var id: rt.Buf = rt.buf_new()
+        themestore.store_active(&id)
+        let name: str = str { p: rt.buf_data(&id), n: rt.buf_len(&id) }
+        rewatch(f, name)
+        (*f).rev = PREVIEW_REV
+        var found: bool = false
+        if PREVIEW_N > 0 {
+            rt.buf_push_bytes(out, (&PREVIEW[0]) as u64, PREVIEW_N)
+            found = true
+        } else if name.n > 0 {
+            found = themestore.store_read(name, out)
+        }
+        rt.buf_free(&id)
+        return found
+    }
+}
+
+// Paints the user's theme onto `m`. false = there is none or it was refused; `m`
+// is then unchanged.
+fn follow_apply(f: *mut Follow, m: *mut theme.Theme) -> bool {
+    unsafe {
+        var text: rt.Buf = rt.buf_new()
+        (*f).applied = false
+        if wanted_text(f, &text) {
+            (*f).base = *m
+            var r: themefile.ThemeFile = themefile.themefile_new()
+            (*f).applied = themefile.themefile_apply(m, rt.buf_ptr(&text), rt.buf_len(&text), &r)
+            (*m).user_look = (*f).applied
+            (*f).dark = theme.theme_is_dark(m)
+        }
+        rt.buf_free(&text)
+        return (*f).applied
+    }
+}
+
+// Takes the user's theme off `m` again. The scales stay: they belong to the device.
+fn follow_restore(f: *mut Follow, m: *mut theme.Theme) {
+    unsafe {
+        if !(*f).applied { return }
+        (*f).applied = false
+        (*m).user_look = false
+        // somebody switched light/dark since: the colours are already fresh, only the shape is ours
+        if theme.theme_is_dark(m) != (*f).dark {
+            theme.theme_set_shape(m, theme.theme_shape(&(*f).base))
+            return
+        }
+        *theme.theme_colors(m) = *theme.theme_colors(&(*f).base)
+        theme.theme_set_shape(m, theme.theme_shape(&(*f).base))
+    }
+}
+
+// Has the user's theme changed (file, preview, or a light/dark switch under it)?
+// Then `m` is repainted and the answer is true.
+fn follow_tick(f: *mut Follow, m: *mut theme.Theme, now_ms: i64) -> bool {
+    unsafe {
+        let preview: bool = (*f).rev != PREVIEW_REV
+        let flipped: bool = (*f).applied && theme.theme_is_dark(m) != (*f).dark
+        let file: bool = (*f).watching && hotreload.watch_poll(&(*f).watch, now_ms) > 0
+        if !preview && !flipped && !file { return false }
+        let had: bool = (*f).applied
+        follow_restore(f, m)
+        let has: bool = follow_apply(f, m)
+        return had || has
+    }
+}
+
+// The longest sleep of the host loop that still notices a change; -1 = no limit.
+fn follow_wait_ms(f: *mut Follow) -> i64 {
+    unsafe {
+        if (*f).watching { return IDLE_MS }
+        return 0 - 1
+    }
+}
+
+fn follow_close(f: *mut Follow) {
+    unsafe {
+        hotreload.watch_free(&(*f).watch)
+        (*f).watching = false
+    }
+}

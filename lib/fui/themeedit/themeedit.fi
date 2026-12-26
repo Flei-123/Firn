@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/themeedit/themeedit.fi -- THE THEME EDITOR: list, live sample, controls,
+// contrast and actions in one window. Wide windows show all side by side, narrow
+// ones one at a time.
+import std.rt
+import fui.app
+import fui.appctl
+import fui.lay
+import fui.theme
+import fui.themeio.themeact
+import fui.themeedit.themeedit_adjust
+import fui.themeedit.themeedit_checks
+import fui.themeedit.themeedit_commands
+import fui.themeedit.themeedit_library
+import fui.themeedit.themeedit_sample
+import fui.themeedit.themeedit_session
+import fui.themeedit.themeedit_text
+
+export { themeedit_build, PANEL_THEMES }
+
+const PANEL_THEMES: usize = 0
+const PANEL_SAMPLE: usize = 1
+const PANEL_ADJUST: usize = 2
+const PANEL_CONTRAST: usize = 3
+
+// Below this width in design points the columns do not fit side by side.
+const WIDE_MIN_PT: usize = 940
+const THEMES_W: i64 = 260
+const SIDE_W: i64 = 340
+const SAMPLE_MIN_W: i64 = 200
+
+struct Layout {
+    chooser: usize,
+    themes: usize,
+    sample: usize,
+    side: usize, // holds adjust and checks
+    adjust: usize,
+    checks: usize,
+    shown: usize, // the panel of a narrow window
+    narrow: bool,
+}
+
+static mut LAYOUT: u64 = 0
+
+fn layout() -> *mut Layout {
+    unsafe { return LAYOUT as *mut Layout }
+}
+
+// A column of `width` design points, or one that takes all there is (narrow).
+fn fixed_column(a: *mut app.App, id: usize, width: i64, grow: i64) {
+    lay.basis(a, id, width)
+    lay.min_w(a, id, width)
+    lay.grow(a, id, grow)
+    lay.shrink(a, id, 0)
+}
+
+fn arrange(a: *mut app.App) {
+    let l: *mut Layout = layout()
+    unsafe {
+        let narrow: bool = (*l).narrow
+        let k: usize = (*l).shown
+        lay.gone(a, (*l).chooser, !narrow)
+        lay.gone(a, (*l).themes, narrow && k != PANEL_THEMES)
+        lay.gone(a, (*l).sample, narrow && k != PANEL_SAMPLE)
+        lay.gone(a, (*l).side, narrow && k != PANEL_ADJUST && k != PANEL_CONTRAST)
+        lay.gone(a, (*l).adjust, narrow && k != PANEL_ADJUST)
+        lay.gone(a, (*l).checks, narrow && k != PANEL_CONTRAST)
+        var themes_w: i64 = THEMES_W
+        var side_w: i64 = SIDE_W
+        var grow: i64 = 0
+        if narrow {
+            themes_w = 0
+            side_w = 0
+            grow = 1000
+        }
+        fixed_column(a, (*l).themes, themes_w, grow)
+        fixed_column(a, (*l).side, side_w, grow)
+    }
+}
+
+fn resized(a: *mut app.App, w: usize, h: usize) {
+    let scale: usize = theme.theme_scale(app.app_theme(a))
+    var narrow: bool = w * 1000 / scale < WIDE_MIN_PT
+    unsafe { (*layout()).narrow = narrow }
+    arrange(a)
+}
+
+fn chosen(a: *mut app.App, id: usize) {
+    unsafe { (*layout()).shown = appctl.segmented_selected(a, id) }
+    arrange(a)
+}
+
+fn redraw(a: *mut app.App) {
+    themeedit_adjust.adjust_refresh(a)
+    themeedit_checks.checks_refresh(a)
+    themeedit_sample.sample_refresh(a)
+    themeedit_library.library_refresh(a)
+}
+
+// A column that scrolls on its own; the returned box can be hidden as a whole.
+fn column(a: *mut app.App, fill: fn(*mut app.App)) -> usize {
+    let outer: usize = lay.vbox(a)
+    let scroll: usize = lay.scroll_v(a)
+    lay.pad(a, scroll, 12, 8, 16, 16)
+    lay.gap(a, scroll, 0, 8)
+    fill(a)
+    app.end(a)
+    app.end(a)
+    return outer
+}
+
+fn build_side(a: *mut app.App) {
+    let l: *mut Layout = layout()
+    unsafe {
+        (*l).adjust = lay.stack(a)
+        themeedit_adjust.adjust_build(a)
+        app.end(a)
+        (*l).checks = lay.stack(a)
+        themeedit_checks.checks_build(a)
+        app.end(a)
+    }
+}
+
+fn build_chooser(a: *mut app.App) {
+    let l: *mut Layout = layout()
+    unsafe {
+        (*l).chooser = lay.line(a, false)
+        lay.pad(a, (*l).chooser, 12, 0, 12, 0)
+        let s: usize = appctl.segmented(a, themeedit_text.tr_title(), 320, chosen)
+        let one: bool = appctl.segment_add(a, s, themeedit_text.tr_themes())
+        let two: bool = appctl.segment_add(a, s, themeedit_text.tr_sample())
+        let three: bool = appctl.segment_add(a, s, themeedit_text.tr_adjust())
+        let four: bool = appctl.segment_add(a, s, themeedit_text.tr_contrast())
+        appctl.set_segmented_selected(a, s, (*l).shown)
+        lay.fill_w(a, s)
+        app.end(a)
+    }
+}
+
+fn build_body(a: *mut app.App) {
+    let l: *mut Layout = layout()
+    unsafe {
+        let body: usize = lay.hbox(a)
+        lay.grow(a, body, 1000)
+        lay.basis(a, body, 0)
+        (*l).themes = column(a, themeedit_library.library_build)
+        (*l).sample = column(a, themeedit_sample.sample_build)
+        // the sample takes what the two fixed columns leave
+        lay.grow(a, (*l).sample, 1000)
+        lay.basis(a, (*l).sample, 0)
+        lay.min_w(a, (*l).sample, SAMPLE_MIN_W)
+        (*l).side = column(a, build_side)
+        app.end(a)
+    }
+}
+
+// The first theme to edit: the applied one, else the built-in twin of the look in
+// use, so that opening the editor does not change how it looks.
+fn open_first(a: *mut app.App) {
+    var ids: rt.Buf = rt.buf_new()
+    themeact.act_active(&ids)
+    let p: u64 = rt.buf_data(&ids) as u64
+    var n: usize = 0
+    while n < rt.buf_len(&ids) && *((p + n as u64) as *u8) != 10 as u8 {
+        n = n + 1
+    }
+    let dark: bool = theme.theme_is_dark(app.app_theme(a))
+    let s: *mut themeedit_session.Session = themeedit_session.session()
+    unsafe {
+        (*s).draft.dark = dark
+    }
+    var id: str = str { p: p as *u8, n: n }
+    if n == 0 {
+        if dark { id = "fluent-dark" } else { id = "fluent-light" }
+    }
+    themeedit_session.open_theme(id)
+    rt.buf_free(&ids)
+}
+
+// Builds the editor into the window `a`. `panel` is the one a narrow window starts
+// with.
+fn themeedit_build(a: *mut app.App, panel: usize) {
+    let l: *mut Layout = rt.heap_alloc(128) as *mut Layout
+    unsafe {
+        LAYOUT = l as u64
+        (*l).shown = panel
+        (*l).narrow = false
+    }
+    let s: *mut themeedit_session.Session = themeedit_session.session_new(a, redraw,
+        themeedit_library.library_relist)
+    lay.page(a)
+    themeedit_commands.commands_build(a)
+    build_chooser(a)
+    build_body(a)
+    arrange(a)
+    app.on_size(a, resized)
+    themeedit_library.library_relist(a)
+    open_first(a)
+}

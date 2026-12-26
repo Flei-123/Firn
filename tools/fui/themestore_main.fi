@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/themestore_main.fi -- the shared theme folder, the actions and live
+// reload (lib/fui/themeio/themestore.fi, themeact.fi, themefollow.fi).
+//
+// NEEDS an empty FUI_THEME_DIR, so that it never touches the real configuration:
+//     FUI_THEME_DIR=$(mktemp -d) themestore
+import std.rt
+import std.fs
+import plat.envvar
+import fui.theme
+import fui.themefile
+import fui.kitcolor
+import fui.themeio.themedoc
+import fui.themeio.themefill
+import fui.themeio.themestore
+import fui.themeio.themefollow
+import fui.themeio.themeact
+import themetest
+
+static mut NOW: i64 = 1000
+
+fn id_is(path_of_id: fn(*mut rt.Buf), want: str) -> bool {
+    var b: rt.Buf = rt.buf_new()
+    path_of_id(&b)
+    let ok: bool = equals(&b, want)
+    rt.buf_free(&b)
+    return ok
+}
+
+fn equals(b: *mut rt.Buf, want: str) -> bool {
+    if rt.buf_len(b) != want.n { return false }
+    var i: usize = 0
+    while i < want.n {
+        if rt.ld8(rt.buf_ptr(b), i) != want.chars(i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn base_of(m: *mut theme.Theme) -> u32 {
+    unsafe { return (*theme.theme_colors(m)).base }
+}
+
+fn apply(id: str) -> bool {
+    var why: themefile.ThemeFile = themefile.themefile_new()
+    return themeact.act_apply(id, &why)
+}
+
+fn import_str(text: str, fallback: str, out: *mut rt.Buf) -> u32 {
+    var why: themefile.ThemeFile = themefile.themefile_new()
+    let ok: bool = themeact.act_import(text.p as u64, text.n, fallback, "tools/fui/fixtures/themes/schemes", out, &why)
+    if ok { return themefile.ERR_NONE }
+    return themefile.themefile_err(&why)
+}
+
+// The host loop as far as a theme change needs it: looks often enough to settle.
+fn turns(f: *mut themefollow.Follow, m: *mut theme.Theme) -> bool {
+    var changed: bool = false
+    var i: usize = 0
+    while i < 4 {
+        unsafe {
+            NOW = NOW + 300
+            if themefollow.follow_tick(f, m, NOW) { changed = true }
+        }
+        i = i + 1
+    }
+    return changed
+}
+
+fn listing() {
+    var list: rt.Buf = rt.buf_new()
+    themeact.act_list(&list)
+    themetest.expect("an empty folder lists the six built-ins", lines(&list) == 6)
+    var out: rt.Buf = rt.buf_new()
+    themetest.expect("a built-in is found by its slug", themeact.act_export("solarized-light", &out))
+    themetest.expect("an unknown id is refused", !themeact.act_export("nothing", &out))
+    themetest.expect("an id cannot leave the folder", !themeact.act_export("../active", &out) && !apply("../../etc/passwd"))
+    rt.buf_free(&list)
+    rt.buf_free(&out)
+}
+
+fn lines(b: *mut rt.Buf) -> usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < rt.buf_len(b) {
+        if rt.ld8(rt.buf_ptr(b), i) == 10 as u8 { n = n + 1 }
+        i = i + 1
+    }
+    return n
+}
+
+// kit apps re-assert their accent on every paint; under a user theme they stand back.
+fn app_accent_kept(m: *mut theme.Theme) -> bool {
+    let before: u32 = (*theme.theme_colors(m)).accent
+    kitcolor.kit_apply(m)
+    return (*theme.theme_colors(m)).accent == before
+}
+
+// Follow a running theme through apply, revert, "none" and a file edit.
+fn live_reload() {
+    var m: theme.Theme = theme.theme_new(false)
+    let plain: u32 = base_of(&m)
+    var f: themefollow.Follow = themefollow.follow_new()
+    themetest.expect("without an active theme nothing is painted", !themefollow.follow_apply(&f, &m) && base_of(&m) == plain)
+    themetest.expect("the follower asks to be woken", themefollow.follow_wait_ms(&f) > 0)
+    themetest.expect("apply nord", apply("nord"))
+    themetest.expect("a running program picks it up", turns(&f, &m) && base_of(&m) == 0x2E3440 as u32 && m.user_look)
+    themetest.expect("apply another theme", apply("fluent-dark") && turns(&f, &m) && base_of(&m) == 0x1F1F1F as u32)
+    themetest.expect("revert gives the theme before", themeact.act_revert() && turns(&f, &m) && base_of(&m) == 0x2E3440 as u32)
+    themetest.expect("nothing changed, nothing repainted", !turns(&f, &m))
+    themetest.expect("an app's own accent does not override the user's theme", app_accent_kept(&m))
+    themetest.expect("no theme again gives the old colours back",
+        apply("") && turns(&f, &m) && base_of(&m) == plain && !theme.theme_is_dark(&m) && !m.user_look)
+    let before: usize = (*theme.theme_shape(&m)).r_button
+    themetest.expect("a square theme changes the shape", apply("classic") && turns(&f, &m) && (*theme.theme_shape(&m)).r_button != before)
+    themetest.expect("and the shape comes back", apply("") && turns(&f, &m) && (*theme.theme_shape(&m)).r_button == before)
+    themefollow.follow_close(&f)
+}
+
+fn edited_file() {
+    var id: rt.Buf = rt.buf_new()
+    themetest.expect("import a shared theme", import_str("format = 1\nname = Mine\nbase = #ffeeee\n", "x", &id) == themefile.ERR_NONE)
+    themetest.expect("its id is the slug of the name", equals(&id, "mine"))
+    var m: theme.Theme = theme.theme_new(false)
+    var f: themefollow.Follow = themefollow.follow_new()
+    themetest.expect("apply it", apply("mine") && themefollow.follow_apply(&f, &m) && base_of(&m) == 0xFFEEEE as u32)
+    var path: rt.Buf = rt.buf_new()
+    let ok: bool = themestore.store_theme_path("mine", &path)
+    let text: str = "format = 1\nname = Mine\nbase = #eeffee\n"
+    let wrote: bool = fs.write_atomic(themetest.text_of(&path), text.p as u64, text.n) catch false
+    themetest.expect("an edited theme file is reloaded", ok && wrote && turns(&f, &m) && base_of(&m) == 0xEEFFEE as u32)
+    let bad: str = "format = 1\nname = Mine\ntext = #ffffff\n"
+    let broke: bool = fs.write_atomic(themetest.text_of(&path), bad.p as u64, bad.n) catch false
+    themetest.expect("an edit that is unreadable is not painted", broke && turns(&f, &m) && base_of(&m) != 0xEEFFEE as u32)
+    themetest.expect("and cannot be applied", !apply("mine"))
+    themefollow.follow_close(&f)
+    rt.buf_free(&path)
+    rt.buf_free(&id)
+}
+
+fn dark_switch() {
+    var id: rt.Buf = rt.buf_new()
+    let both: str = "format = 1\nname = Two\nglass = 1\n[light]\nbase = #eef2f8\n[dark]\nbase = #101418\n"
+    themetest.expect("import a theme with both variants", import_str(both, "x", &id) == themefile.ERR_NONE)
+    var m: theme.Theme = theme.theme_new(false)
+    var f: themefollow.Follow = themefollow.follow_new()
+    themetest.expect("light variant", apply("two") && themefollow.follow_apply(&f, &m) && base_of(&m) == 0xEEF2F8 as u32)
+    theme.theme_set_dark(&m, true)
+    themetest.expect("switching to dark paints the dark variant", turns(&f, &m) && base_of(&m) == 0x101418 as u32)
+    themefollow.follow_restore(&f, &m)
+    themetest.expect("restore leaves the dark built-in with its own shape",
+        base_of(&m) != 0x101418 as u32 && theme.theme_is_dark(&m) && (*theme.theme_shape(&m)).glass == 0)
+    themefollow.follow_close(&f)
+    rt.buf_free(&id)
+}
+
+// A preview paints this program only; revert ends it; save as keeps it.
+fn preview_and_save() {
+    var m: theme.Theme = theme.theme_new(false)
+    let plain: u32 = base_of(&m)
+    var f: themefollow.Follow = themefollow.follow_new()
+    themetest.expect("start without a theme", apply("") && !themefollow.follow_apply(&f, &m))
+    var d: themedoc.Doc = themedoc.doc_new()
+    d.version = themedoc.FORMAT_VERSION
+    let set: bool = themefill.doc_set_color(&d, themedoc.LAYER_LIGHT, "base", 0xEEFFEE as u32)
+    && themefill.doc_set_num(&d, themedoc.LAYER_TOP, "r_button", 12 as u64)
+    var why: themefile.ThemeFile = themefile.themefile_new()
+    themetest.expect("preview a document", set && themeact.act_preview(&d, &why) && turns(&f, &m) && base_of(&m) == 0xEEFFEE as u32)
+    themetest.expect("the preview saves nothing", id_is(themestore.store_active, ""))
+    themetest.expect("revert ends the preview", themeact.act_revert() && turns(&f, &m) && base_of(&m) == plain)
+    var id: rt.Buf = rt.buf_new()
+    themetest.expect("save as", themeact.act_save_as(&d, "Spring Green!", &id, &why) && equals(&id, "spring-green"))
+    themetest.expect("the saved theme loads", apply("spring-green") && turns(&f, &m) && base_of(&m) == 0xEEFFEE as u32)
+    var back: themedoc.Doc = themedoc.doc_new()
+    var r: themedoc.Problem = themedoc.problem_new()
+    themetest.expect("load gives the document back", themeact.act_load("spring-green", &back, &r) && back.n == d.n)
+    let weak: bool = themefill.doc_set_color(&d, themedoc.LAYER_TOP, "text", 0xFFFFFF as u32)
+    themetest.expect("an unreadable document is neither previewed nor saved",
+        weak && !themeact.act_preview(&d, &why) && !themeact.act_save_as(&d, "Bad", &id, &why))
+    themefollow.follow_close(&f)
+    rt.buf_free(&id)
+}
+
+fn importing() {
+    var id: rt.Buf = rt.buf_new()
+    themetest.expect("a low contrast theme is not imported",
+        import_str("base = #ffffff\ntext = #eeeeee\n", "low", &id) == themefile.ERR_CONTRAST)
+    var preset: rt.Buf = rt.buf_new()
+    let got: bool = themetest.fixture("sunset.preset", &preset)
+    rt.buf_clear(&id)
+    themetest.expect("an OrientOS preset is imported",
+        got && import_str(themetest.text_of(&preset), "x", &id) == themefile.ERR_NONE && equals(&id, "abendrot"))
+    var text: rt.Buf = rt.buf_new()
+    themetest.expect("as a theme file with its system section", themeact.act_export("abendrot", &text)
+        && contains(&text, "format = 1") && contains(&text, "[system]") && contains(&text, "taskbar_alpha = 70"))
+    themetest.expect("with the colours of its scheme", contains(&text, "[dark]") && apply("abendrot"))
+    var other: rt.Buf = rt.buf_new()
+    themetest.expect("a second theme of the same name does not overwrite the first",
+        import_str("format = 1\nname = Abendrot\nbase = #ffeeee\n", "x", &other) == themefile.ERR_NONE
+        && equals(&other, "abendrot-2"))
+    rt.buf_clear(&other)
+    themetest.expect("a preset with a scheme path reads no file outside",
+        import_str("name=Sneaky\nscheme=../../../../etc/passwd\n", "x", &other) == themefile.ERR_VALUE)
+    var list: rt.Buf = rt.buf_new()
+    themeact.act_list(&list)
+    themetest.expect("the list shows user themes and built-ins", contains(&list, "abendrot-2\n") && contains(&list, "nord\n"))
+    rt.buf_free(&id)
+    rt.buf_free(&preset)
+    rt.buf_free(&text)
+    rt.buf_free(&other)
+    rt.buf_free(&list)
+}
+
+fn contains(b: *mut rt.Buf, want: str) -> bool {
+    var i: usize = 0
+    while i + want.n <= rt.buf_len(b) {
+        var k: usize = 0
+        while k < want.n && rt.ld8(rt.buf_ptr(b), i + k) == want.chars(k) { k = k + 1 }
+        if k == want.n { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn main() -> i32 {
+    if !envvar.env_has("FUI_THEME_DIR") {
+        rt.write_everything(2, "themestore: set FUI_THEME_DIR to an empty folder\n".p as u64, 49 as usize)
+        return 2
+    }
+    listing()
+    live_reload()
+    edited_file()
+    dark_switch()
+    preview_and_save()
+    importing()
+    return themetest.summary("THEME STORE")
+}

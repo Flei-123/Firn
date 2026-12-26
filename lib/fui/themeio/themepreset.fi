@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/themeio/themepreset.fi -- an OrientOS `*.preset` as a theme document.
+//
+// A preset names a scheme, a mode, a shape, an accent, a corner radius and desktop
+// settings. The colours come from the scheme files, which the caller reads (they
+// live on the system, not here). Everything the desktop needs and apps do not is
+// kept in [system], so nothing of a preset is lost.
+import fui.themeio.themetext
+import fui.themeio.themedoc
+import fui.themeio.themefill
+import fui.themeio.themeramp
+
+export { preset_is, preset_scheme_name, preset_convert }
+
+const RADIUS_MAX: i64 = 24
+const ALPHA_MAX: i64 = 100
+const BLUR_MAX: i64 = 16
+const BLUR_STRONG: i64 = 12 // from here on the theme asks for the strong glass
+const PRESET_MAX: usize = 4095 // what OrientOS reads
+
+// Desktop settings without a meaning inside an app.
+static SYSTEM_KEYS: [u8; 89] = "scheme dark_scheme shape accent edge align radius taskbar_alpha window_alpha taskbar_blur"
+const SYSTEM_KEYS_LEN: usize = 89
+static W_FORMAT: [u8; 6] = "format"
+static W_NAME: [u8; 4] = "name"
+static W_MODE: [u8; 4] = "mode"
+static W_SCHEME: [u8; 6] = "scheme"
+static W_DSCHEME: [u8; 11] = "dark_scheme"
+static W_SHAPE: [u8; 5] = "shape"
+static W_ACCENT: [u8; 6] = "accent"
+static W_RADIUS: [u8; 6] = "radius"
+static W_BLUR: [u8; 12] = "taskbar_blur"
+static W_ALPHA_T: [u8; 13] = "taskbar_alpha"
+static W_ALPHA_W: [u8; 12] = "window_alpha"
+static W_CLASSIC: [u8; 7] = "classic"
+static W_OSUM: [u8; 4] = "osum"
+static W_MODES: [u8; 15] = "light dark auto"
+
+struct Value {
+    p: u64,
+    n: usize, // 0 = not set
+}
+
+// The value of the last `key = value` line, as the OrientOS reader takes it.
+fn value_of(p: u64, n: usize, k: *mut u8, kn: usize) -> Value {
+    var out: Value = Value { p: 0, n: 0 }
+    var i: usize = 0
+    while i < n {
+        let j: usize = themetext.line_end(p, n, i)
+        let a: usize = themetext.trim_start(p, i, j)
+        var e: usize = a
+        while e < j && themetext.at(p, e) != 61 as u32 { e = e + 1 }
+        if e < j && themetext.same_word(p + a as u64, themetext.trim_end(p, a, e) - a, k, kn) {
+            let vs: usize = themetext.trim_start(p, e + 1, j)
+            out = Value { p: p + vs as u64, n: themetext.trim_end(p, vs, j) - vs }
+        }
+        i = j + 1
+    }
+    return out
+}
+
+// A preset is recognised by its `scheme =` line and no `format =` (a theme file
+// keeps the preset's scheme under [system]).
+fn preset_is(p: u64, n: usize) -> bool {
+    return value_of(p, n, &W_SCHEME[0], 6 as usize).n > 0 && value_of(p, n, &W_FORMAT[0], 6 as usize).n == 0
+}
+
+// A scheme name becomes part of a path: letters, digits, '_' and '-' only.
+fn name_safe(p: u64, n: usize) -> bool {
+    if n == 0 || n > 23 { return false }
+    var i: usize = 0
+    while i < n {
+        let c: u32 = themetext.at(p, i)
+        let word: bool = (c >= 97 as u32 && c <= 122 as u32) || (c >= 48 as u32 && c <= 57 as u32)
+        if !word && c != 95 as u32 && c != 45 as u32 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The scheme file name of a variant, copied into `out` (24 bytes); 0 = none or unsafe.
+fn preset_scheme_name(p: u64, n: usize, dark: bool, out: u64) -> usize {
+    var v: Value = value_of(p, n, &W_SCHEME[0], 6 as usize)
+    let d: Value = value_of(p, n, &W_DSCHEME[0], 11 as usize)
+    if dark && d.n > 0 { v = d }
+    if !name_safe(v.p, v.n) { return 0 }
+    var i: usize = 0
+    while i < v.n {
+        themetext.put(out, i, themetext.at(v.p, i))
+        i = i + 1
+    }
+    return v.n
+}
+
+// A number of a preset: -1 = not set, -2 = refused (not a number or out of range).
+fn number(p: u64, n: usize, k: *mut u8, kn: usize, max: i64) -> i64 {
+    let v: Value = value_of(p, n, k, kn)
+    if v.n == 0 { return 0 - 1 }
+    let x: i64 = themetext.parse_num(v.p, v.n)
+    if x < 0 || x > max { return 0 - 2 }
+    return x
+}
+
+fn refuse(r: *mut themedoc.Problem, k: *mut u8, kn: usize) -> bool {
+    return themedoc.problem_set(r, themedoc.ERR_VALUE, 0, k as u64, kn)
+}
+
+fn copy_top(d: *mut themedoc.Doc, k: str, v: Value) -> bool {
+    return themedoc.doc_set(d, themedoc.LAYER_TOP, k.p as u64, k.n, v.p, v.n)
+}
+
+fn put_name_mode(p: u64, n: usize, d: *mut themedoc.Doc, r: *mut themedoc.Problem) -> bool {
+    let name: Value = value_of(p, n, &W_NAME[0], 4 as usize)
+    if name.n > themedoc.VALUE_CAP { return refuse(r, &W_NAME[0], 4 as usize) }
+    if name.n > 0 && !copy_top(d, "name", name) { return false }
+    let mode: Value = value_of(p, n, &W_MODE[0], 4 as usize)
+    if mode.n > 0 {
+        if themetext.word_find((&W_MODES[0]) as u64, 15 as usize, mode.p, mode.n) < 0 {
+            return refuse(r, &W_MODE[0], 4 as usize)
+        }
+        if !copy_top(d, "mode", mode) { return false }
+    }
+    return true
+}
+
+// OrientOS "modern" has no fUi twin and takes the fluent shape.
+fn put_shape(p: u64, n: usize, d: *mut themedoc.Doc) -> bool {
+    let s: Value = value_of(p, n, &W_SHAPE[0], 5 as usize)
+    if themetext.same_word(s.p, s.n, &W_CLASSIC[0], 7 as usize) {
+        return themefill.doc_set_text(d, themedoc.LAYER_TOP, "shape", "classic")
+    }
+    if themetext.same_word(s.p, s.n, &W_OSUM[0], 4 as usize) {
+        return themefill.doc_set_text(d, themedoc.LAYER_TOP, "shape", "osum")
+    }
+    return themefill.doc_set_text(d, themedoc.LAYER_TOP, "shape", "fluent")
+}
+
+// The one radius of a preset rounds windows, panels, buttons and fields; taskbar
+// blur is the preset's word for glass. The window and taskbar opacity are checked
+// here and kept in [system].
+fn put_look(p: u64, n: usize, d: *mut themedoc.Doc, r: *mut themedoc.Problem) -> bool {
+    let radius: i64 = number(p, n, &W_RADIUS[0], 6 as usize, RADIUS_MAX)
+    if radius == 0 - 2 { return refuse(r, &W_RADIUS[0], 6 as usize) }
+    if radius >= 0 {
+        let x: u64 = radius as u64
+        let top: u32 = themedoc.LAYER_TOP
+        if !(themefill.doc_set_num(d, top, "r_window", x) && themefill.doc_set_num(d, top, "r_panel", x)
+            && themefill.doc_set_num(d, top, "r_button", x) && themefill.doc_set_num(d, top, "r_field", x)) { return false }
+    }
+    let blur: i64 = number(p, n, &W_BLUR[0], 12 as usize, BLUR_MAX)
+    if blur == 0 - 2 { return refuse(r, &W_BLUR[0], 12 as usize) }
+    if number(p, n, &W_ALPHA_T[0], 13 as usize, ALPHA_MAX) == 0 - 2 { return refuse(r, &W_ALPHA_T[0], 13 as usize) }
+    if number(p, n, &W_ALPHA_W[0], 12 as usize, ALPHA_MAX) == 0 - 2 { return refuse(r, &W_ALPHA_W[0], 12 as usize) }
+    if blur <= 0 { return true }
+    var glass: u64 = 1
+    if blur >= BLUR_STRONG { glass = 2 }
+    return themefill.doc_set_num(d, themedoc.LAYER_TOP, "glass", glass)
+}
+
+fn put_system(p: u64, n: usize, d: *mut themedoc.Doc) -> bool {
+    unsafe {
+        var i: usize = 0
+        var more: bool = true
+        while more {
+            var kn: usize = 0
+            let k: u64 = themetext.word_at((&SYSTEM_KEYS[0]) as u64, SYSTEM_KEYS_LEN, i, &kn)
+            if kn == 0 {
+                more = false
+            } else {
+                let v: Value = value_of(p, n, k as *mut u8, kn)
+                if v.n > 0 && !themedoc.doc_set(d, themedoc.LAYER_SYSTEM, k, kn, v.p, v.n) { return false }
+                i = i + 1
+            }
+        }
+        return true
+    }
+}
+
+// The colours of one variant, if the caller could read its scheme (sn > 0).
+fn put_colors(p: u64, n: usize, scheme: u64, sn: usize, dark: bool, d: *mut themedoc.Doc,
+    r: *mut themedoc.Problem) -> bool {
+    var accent: i64 = 0 - 1
+    let a: Value = value_of(p, n, &W_ACCENT[0], 6 as usize)
+    if a.n > 0 {
+        accent = themetext.parse_color(a.p, a.n)
+        if accent < 0 { return refuse(r, &W_ACCENT[0], 6 as usize) }
+    }
+    if sn == 0 {
+        // no scheme at hand: the built-in colours, with the preset's accent
+        if accent < 0 { return true }
+        return themefill.doc_set_color(d, themedoc.LAYER_TOP, "accent", accent as u32)
+    }
+    var ramp: themeramp.Ramp = themeramp.Ramp { n: [0 as u32; 13], accent: 0, danger: 0, warning: 0, success: 0, have: 0 }
+    if !themeramp.ramp_parse(scheme, sn, &ramp) { return refuse(r, &W_SCHEME[0], 6 as usize) }
+    var layer: u32 = themedoc.LAYER_LIGHT
+    if dark { layer = themedoc.LAYER_DARK }
+    return themeramp.ramp_bind(&ramp, dark, accent, layer, d)
+}
+
+// Converts a preset. `light`/`dark` are the texts of its scheme files (length 0 =
+// not available). false = refused, `r` says why. The result still has to pass
+// themeresolve like every theme.
+fn preset_convert(p: u64, n: usize, light: u64, ln: usize, dark: u64, dn: usize, d: *mut themedoc.Doc,
+    r: *mut themedoc.Problem) -> bool {
+    unsafe {
+        *d = themedoc.doc_new()
+        *r = themedoc.problem_new()
+        (*d).version = themedoc.FORMAT_VERSION
+    }
+    if n > PRESET_MAX { return themedoc.problem_set(r, themedoc.ERR_LIMIT, 0, p, 0) }
+    let ok: bool = put_name_mode(p, n, d, r) && put_shape(p, n, d) && put_look(p, n, d, r)
+    && put_colors(p, n, light, ln, false, d, r) && put_colors(p, n, dark, dn, true, d, r) && put_system(p, n, d)
+    if !ok { return themedoc.problem_set(r, themedoc.ERR_LIMIT, 0, p, 0) }
+    return true
+}

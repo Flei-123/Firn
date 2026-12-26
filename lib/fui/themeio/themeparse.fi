@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/themeio/themeparse.fi -- THE ONE READER of theme files (format: FORMAT.md).
+//
+// Theme files come from strangers (shared themes, the store), so everything is
+// limited and validated here: size, line length, bytes, keys and values. No key
+// takes a path or code.
+import fui.themeio.themetext
+import fui.themeio.themekeys
+import fui.themeio.themedoc
+
+export { theme_parse, FILE_MAX, LINE_MAX, LINES_MAX }
+
+const FILE_MAX: usize = 16384
+const LINE_MAX: usize = 256
+const LINES_MAX: usize = 512
+const NAME_MAX: usize = 48
+const ART_NAME_MAX: usize = 24
+const SYSTEM_VALUE_MAX: usize = 48
+
+static W_FORMAT: [u8; 6] = "format"
+static W_NAME: [u8; 4] = "name"
+static W_AUTHOR: [u8; 6] = "author"
+static W_MODE: [u8; 4] = "mode"
+static W_SHAPE: [u8; 5] = "shape"
+static W_MODES: [u8; 15] = "light dark auto"
+static W_SHAPES: [u8; 19] = "fluent osum classic"
+static W_LIGHT: [u8; 7] = "[light]"
+static W_DARK: [u8; 6] = "[dark]"
+static W_SYSTEM: [u8; 8] = "[system]"
+static W_ART: [u8; 4] = "art."
+
+struct Line {
+    k: u64,
+    kn: usize,
+    v: u64,
+    vn: usize,
+    no: usize,
+}
+
+// Parses (p, n) into `d`. false = refused, `r` says why; `d` is then not usable.
+fn theme_parse(p: u64, n: usize, d: *mut themedoc.Doc, r: *mut themedoc.Problem) -> bool {
+    unsafe {
+        *d = themedoc.doc_new()
+        *r = themedoc.problem_new()
+    }
+    if !bytes_ok(p, n, r) { return false }
+    var i: usize = skip_bom(p, n)
+    var line: usize = 1
+    var section: u32 = themedoc.LAYER_TOP
+    var first: bool = true
+    while i < n {
+        let j: usize = themetext.line_end(p, n, i)
+        if j - i > LINE_MAX || line > LINES_MAX {
+            return themedoc.problem_set(r, themedoc.ERR_LIMIT, line, p + i as u64, 0)
+        }
+        let a: usize = themetext.trim_start(p, i, j)
+        let b: usize = themetext.trim_end(p, a, j)
+        if a < b && !is_comment(themetext.at(p, a)) {
+            if !setting_line(p, a, b, line, first, &section, d, r) { return false }
+            first = false
+        }
+        line = line + 1
+        i = j + 1
+    }
+    return true
+}
+
+// Size limit, no control bytes except tab and line ends, valid UTF-8.
+fn bytes_ok(p: u64, n: usize, r: *mut themedoc.Problem) -> bool {
+    if n > FILE_MAX { return themedoc.problem_set(r, themedoc.ERR_LIMIT, 0, p, 0) }
+    var i: usize = 0
+    var follow: usize = 0
+    while i < n {
+        let c: u32 = themetext.at(p, i)
+        if follow > 0 {
+            if (c & 192 as u32) != 128 as u32 { return themedoc.problem_set(r, themedoc.ERR_LIMIT, 0, p, 0) }
+            follow = follow - 1
+        } else if c >= 128 as u32 {
+            follow = utf8_follow(c)
+            if follow == 0 { return themedoc.problem_set(r, themedoc.ERR_LIMIT, 0, p, 0) }
+        } else if (c < 32 as u32 && c != 9 as u32 && c != 10 as u32 && c != 13 as u32) || c == 127 as u32 {
+            return themedoc.problem_set(r, themedoc.ERR_LIMIT, 0, p, 0)
+        }
+        i = i + 1
+    }
+    if follow > 0 { return themedoc.problem_set(r, themedoc.ERR_LIMIT, 0, p, 0) }
+    return true
+}
+
+// Continuation bytes after the lead byte `c`; 0 = not a lead byte.
+fn utf8_follow(c: u32) -> usize {
+    if c >= 194 as u32 && c <= 223 as u32 { return 1 }
+    if c >= 224 as u32 && c <= 239 as u32 { return 2 }
+    if c >= 240 as u32 && c <= 244 as u32 { return 3 }
+    return 0
+}
+
+fn skip_bom(p: u64, n: usize) -> usize {
+    if n >= 3 && themetext.at(p, 0) == 239 as u32 && themetext.at(p, 1) == 187 as u32 && themetext.at(p, 2) == 191 as u32 {
+        return 3
+    }
+    return 0
+}
+
+fn is_comment(c: u32) -> bool {
+    return c == 35 as u32 || c == 59 as u32
+}
+
+fn setting_line(p: u64, a: usize, b: usize, no: usize, first: bool, section: *mut u32, d: *mut themedoc.Doc,
+    r: *mut themedoc.Problem) -> bool {
+    unsafe {
+        if themetext.at(p, a) == 91 as u32 && (*d).version > 0 {
+            return open_section(p + a as u64, b - a, no, section, d, r)
+        }
+        var e: usize = a
+        while e < b && themetext.at(p, e) != 61 as u32 { e = e + 1 }
+        if e == b { return themedoc.problem_set(r, themedoc.ERR_SYNTAX, no, p + a as u64, b - a) }
+        let vs: usize = themetext.trim_start(p, e + 1, b)
+        var l: Line = Line { k: p + a as u64, kn: themetext.trim_end(p, a, e) - a, v: p + vs as u64, vn: b - vs, no: no }
+        if first && themetext.same_word(l.k, l.kn, &W_FORMAT[0], 6 as usize) {
+            return version_line(&l, d, r)
+        }
+        if *section == themedoc.LAYER_SKIP { return true }
+        if *section == themedoc.LAYER_SYSTEM { return system_entry(&l, d, r) }
+        return theme_entry(&l, *section, d, r)
+    }
+}
+
+fn version_line(l: *mut Line, d: *mut themedoc.Doc, r: *mut themedoc.Problem) -> bool {
+    unsafe {
+        let v: i64 = themetext.parse_num((*l).v, (*l).vn)
+        if v < 1 { return themedoc.problem_set(r, themedoc.ERR_VALUE, (*l).no, (*l).k, (*l).kn) }
+        (*d).version = v as u32
+        return true
+    }
+}
+
+fn open_section(p: u64, n: usize, no: usize, section: *mut u32, d: *mut themedoc.Doc, r: *mut themedoc.Problem) -> bool {
+    unsafe {
+        if themetext.same_word(p, n, &W_LIGHT[0], 7 as usize) {
+            *section = themedoc.LAYER_LIGHT
+        } else if themetext.same_word(p, n, &W_DARK[0], 6 as usize) {
+            *section = themedoc.LAYER_DARK
+        } else if themetext.same_word(p, n, &W_SYSTEM[0], 8 as usize) {
+            *section = themedoc.LAYER_SYSTEM
+        } else if (*d).version > themedoc.FORMAT_VERSION {
+            *section = themedoc.LAYER_SKIP
+        } else {
+            return themedoc.problem_set(r, themedoc.ERR_KEY, no, p, n)
+        }
+        return true
+    }
+}
+
+fn unknown_key(l: *mut Line, d: *mut themedoc.Doc, r: *mut themedoc.Problem) -> bool {
+    unsafe {
+        if (*d).version > themedoc.FORMAT_VERSION { return true }
+        return themedoc.problem_set(r, themedoc.ERR_KEY, (*l).no, (*l).k, (*l).kn)
+    }
+}
+
+fn bad_value(l: *mut Line, r: *mut themedoc.Problem) -> bool {
+    unsafe { return themedoc.problem_set(r, themedoc.ERR_VALUE, (*l).no, (*l).k, (*l).kn) }
+}
+
+fn keep(l: *mut Line, layer: u32, d: *mut themedoc.Doc, r: *mut themedoc.Problem, v: u64, vn: usize) -> bool {
+    unsafe {
+        if themedoc.doc_set(d, layer, (*l).k, (*l).kn, v, vn) { return true }
+        return themedoc.problem_set(r, themedoc.ERR_LIMIT, (*l).no, (*l).k, (*l).kn)
+    }
+}
+
+// name, author, mode, shape (top only), art.*, colour roles and lengths.
+fn theme_entry(l: *mut Line, layer: u32, d: *mut themedoc.Doc, r: *mut themedoc.Problem) -> bool {
+    unsafe {
+        let k: u64 = (*l).k
+        let kn: usize = (*l).kn
+        if layer == themedoc.LAYER_TOP {
+            if themetext.same_word(k, kn, &W_NAME[0], 4 as usize) || themetext.same_word(k, kn, &W_AUTHOR[0], 6 as usize) {
+                return keep(l, layer, d, r, (*l).v, label_len((*l).v, (*l).vn))
+            }
+            if themetext.same_word(k, kn, &W_MODE[0], 4 as usize) {
+                return word_entry(l, (&W_MODES[0]) as u64, 15 as usize, d, r)
+            }
+            if themetext.same_word(k, kn, &W_SHAPE[0], 5 as usize) {
+                return word_entry(l, (&W_SHAPES[0]) as u64, 19 as usize, d, r)
+            }
+        }
+        if kn > themedoc.ART_PREFIX && themetext.same_word(k, themedoc.ART_PREFIX, &W_ART[0], 4 as usize) {
+            if kn - themedoc.ART_PREFIX > ART_NAME_MAX { return bad_value(l, r) }
+            return color_entry(l, layer, d, r)
+        }
+        if themekeys.color_find(k, kn) >= 0 { return color_entry(l, layer, d, r) }
+        let si: i64 = themekeys.shape_find(k, kn)
+        if si >= 0 { return length_entry(l, si as usize, layer, d, r) }
+        return unknown_key(l, d, r)
+    }
+}
+
+// A name or author longer than NAME_MAX is cut at a character boundary.
+fn label_len(p: u64, n: usize) -> usize {
+    if n <= NAME_MAX { return n }
+    var m: usize = NAME_MAX
+    while m > 0 && (themetext.at(p, m) & 192 as u32) == 128 as u32 { m = m - 1 }
+    return m
+}
+
+fn word_entry(l: *mut Line, words: u64, wn: usize, d: *mut themedoc.Doc, r: *mut themedoc.Problem) -> bool {
+    unsafe {
+        if themetext.word_find(words, wn, (*l).v, (*l).vn) < 0 { return bad_value(l, r) }
+        return keep(l, themedoc.LAYER_TOP, d, r, (*l).v, (*l).vn)
+    }
+}
+
+// Stored in the one spelling "#RRGGBB".
+fn color_entry(l: *mut Line, layer: u32, d: *mut themedoc.Doc, r: *mut themedoc.Problem) -> bool {
+    unsafe {
+        let c: i64 = themetext.parse_color((*l).v, (*l).vn)
+        if c < 0 { return bad_value(l, r) }
+        var b: [u8; 8] = [0 as u8; 8]
+        themetext.push_hex6((&b[0]) as u64, c as u32)
+        return keep(l, layer, d, r, (&b[0]) as u64, 7 as usize)
+    }
+}
+
+fn length_entry(l: *mut Line, slot: usize, layer: u32, d: *mut themedoc.Doc, r: *mut themedoc.Problem) -> bool {
+    unsafe {
+        let x: i64 = themetext.parse_num((*l).v, (*l).vn)
+        if x < themekeys.shape_min(slot) || x > themekeys.shape_max(slot) { return bad_value(l, r) }
+        var b: [u8; 24] = [0 as u8; 24]
+        let n: usize = themetext.push_dec((&b[0]) as u64, x as u64)
+        return keep(l, layer, d, r, (&b[0]) as u64, n)
+    }
+}
+
+// [system] is read by the operating system. It still takes no path: words only.
+fn system_entry(l: *mut Line, d: *mut themedoc.Doc, r: *mut themedoc.Problem) -> bool {
+    unsafe {
+        if !system_key_ok((*l).k, (*l).kn) { return unknown_key(l, d, r) }
+        if !system_value_ok((*l).v, (*l).vn) { return bad_value(l, r) }
+        return keep(l, themedoc.LAYER_SYSTEM, d, r, (*l).v, (*l).vn)
+    }
+}
+
+fn is_word_byte(c: u32) -> bool {
+    return (c >= 97 as u32 && c <= 122 as u32) || (c >= 48 as u32 && c <= 57 as u32) || c == 95 as u32
+}
+
+fn system_key_ok(p: u64, n: usize) -> bool {
+    if n == 0 || n > themedoc.KEY_CAP { return false }
+    var i: usize = 0
+    while i < n {
+        if !is_word_byte(themetext.at(p, i)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// Letters, digits and "# _ . -"; no slash, no leading dot.
+fn system_value_ok(p: u64, n: usize) -> bool {
+    if n > SYSTEM_VALUE_MAX || (n > 0 && themetext.at(p, 0) == 46 as u32) { return false }
+    var i: usize = 0
+    while i < n {
+        let c: u32 = themetext.at(p, i)
+        let upper: bool = c >= 65 as u32 && c <= 90 as u32
+        if !is_word_byte(c) && !upper && c != 35 as u32 && c != 32 as u32 && c != 46 as u32 && c != 45 as u32 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}

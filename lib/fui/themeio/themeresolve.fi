@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/themeio/themeresolve.fi -- paints a theme from a document and checks it.
+//
+// A document changes colours relative to a BUILT-IN set, not relative to the theme
+// that was loaded before -- otherwise loading A then B would give "B on top of A".
+// Order: the top layer, then the layer of the variant (light or dark) on top.
+import fui.theme
+import fui.themeart
+import fui.themeio.themetext
+import fui.themeio.themekeys
+import fui.themeio.themeslots
+import fui.themeio.themedoc
+import fui.themeio.themecheck
+
+export { resolve, wants_dark, paint }
+
+static W_MODE: [u8; 4] = "mode"
+static W_SHAPE: [u8; 5] = "shape"
+static W_LIGHT: [u8; 5] = "light"
+static W_DARK: [u8; 4] = "dark"
+static W_AUTO: [u8; 4] = "auto"
+static W_OSUM: [u8; 4] = "osum"
+static W_CLASSIC: [u8; 7] = "classic"
+static W_ACCENT: [u8; 6] = "accent"
+
+struct Paint {
+    d: *mut themedoc.Doc,
+    t: *mut theme.Theme,
+    art: *mut themeart.Art,
+    layer: u32,
+    accent_seen: bool,
+    touched: bool, // a colour the accent derives from was set
+}
+
+fn top_value(d: *mut themedoc.Doc, k: *mut u8, kn: usize, vn: *mut usize) -> u64 {
+    unsafe {
+        let i: usize = themedoc.doc_find(d, themedoc.LAYER_TOP, k as u64, kn)
+        *vn = 0
+        if i == themedoc.ENTRY_MAX { return 0 }
+        *vn = themedoc.doc_value_len(d, i)
+        return themedoc.doc_value(d, i)
+    }
+}
+
+// The variant the document asks for: its own `mode`, else what the host prefers.
+fn wants_dark(d: *mut themedoc.Doc, preferred: bool) -> bool {
+    var n: usize = 0
+    let v: u64 = top_value(d, &W_MODE[0], 4 as usize, &n)
+    if themetext.same_word(v, n, &W_DARK[0], 4 as usize) { return true }
+    if themetext.same_word(v, n, &W_LIGHT[0], 5 as usize) { return false }
+    return preferred
+}
+
+// Must both variants be readable? Yes for a file that says it follows the system:
+// `mode = auto`, or a format file without a mode that has [light]/[dark] sections.
+fn checks_both(d: *mut themedoc.Doc) -> bool {
+    var n: usize = 0
+    let v: u64 = top_value(d, &W_MODE[0], 4 as usize, &n)
+    if n > 0 { return themetext.same_word(v, n, &W_AUTO[0], 4 as usize) }
+    var i: usize = 0
+    while i < themedoc.doc_count(d) {
+        let l: u32 = themedoc.doc_layer(d, i)
+        if l == themedoc.LAYER_LIGHT || l == themedoc.LAYER_DARK { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn apply_shape_preset(d: *mut themedoc.Doc, t: *mut theme.Theme) {
+    var n: usize = 0
+    let v: u64 = top_value(d, &W_SHAPE[0], 5 as usize, &n)
+    var s: theme.Shape = theme.shape_fluent()
+    if themetext.same_word(v, n, &W_OSUM[0], 4 as usize) { s = theme.shape_osum() }
+    if themetext.same_word(v, n, &W_CLASSIC[0], 7 as usize) { s = theme.shape_classic() }
+    theme.theme_set_shape(t, &s)
+}
+
+// Plain colour roles and artwork colours of one layer.
+fn paint_colors(p: *mut Paint, layer: u32) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < themedoc.doc_count((*p).d) {
+            if themedoc.doc_layer((*p).d, i) == layer {
+                let k: u64 = themedoc.doc_key((*p).d, i)
+                let kn: usize = themedoc.doc_key_len((*p).d, i)
+                if themeart.is_key(k, kn) {
+                    if !paint_art(p, i) { return false }
+                } else {
+                    paint_role(p, i)
+                }
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn color_of(d: *mut themedoc.Doc, i: usize) -> u32 {
+    return themetext.parse_color(themedoc.doc_value(d, i), themedoc.doc_value_len(d, i)) as u32
+}
+
+fn paint_art(p: *mut Paint, i: usize) -> bool {
+    unsafe {
+        let k: u64 = themedoc.doc_key((*p).d, i)
+        let kn: usize = themedoc.doc_key_len((*p).d, i)
+        return themeart.put((*p).art, k + themeart.PREFIX_LEN as u64, kn - themeart.PREFIX_LEN, color_of((*p).d, i))
+    }
+}
+
+fn paint_role(p: *mut Paint, i: usize) {
+    unsafe {
+        let ci: i64 = themekeys.color_find(themedoc.doc_key((*p).d, i), themedoc.doc_key_len((*p).d, i))
+        if ci < 0 { return }
+        let slot: usize = ci as usize
+        if slot == themekeys.ACCENT_SLOT || themekeys.color_is_derived(slot) { return }
+        *themeslots.color_slot(theme.theme_colors((*p).t), slot) = color_of((*p).d, i)
+        if slot == themekeys.BASE_SLOT || slot == themekeys.TEXT_SLOT { (*p).touched = true }
+    }
+}
+
+// The accent (the variant beats the top layer), with text_on_accent and selection
+// derived from it against the final base and text. A file that changes base or text
+// but not the accent gets the derivation redone, or a dark text on a now dark
+// accent would slip through.
+fn paint_accent(p: *mut Paint) {
+    unsafe {
+        var i: usize = themedoc.doc_find((*p).d, (*p).layer, (&W_ACCENT[0]) as u64, 6 as usize)
+        if i == themedoc.ENTRY_MAX {
+            i = themedoc.doc_find((*p).d, themedoc.LAYER_TOP, (&W_ACCENT[0]) as u64, 6 as usize)
+        }
+        if i != themedoc.ENTRY_MAX {
+            theme.theme_set_accent((*p).t, color_of((*p).d, i))
+        } else if (*p).touched {
+            theme.theme_set_accent((*p).t, (*theme.theme_colors((*p).t)).accent)
+        }
+    }
+}
+
+// The explicit derived colours and every length of one layer.
+fn paint_rest(p: *mut Paint, layer: u32) {
+    unsafe {
+        var i: usize = 0
+        while i < themedoc.doc_count((*p).d) {
+            if themedoc.doc_layer((*p).d, i) == layer {
+                let k: u64 = themedoc.doc_key((*p).d, i)
+                let kn: usize = themedoc.doc_key_len((*p).d, i)
+                let ci: i64 = themekeys.color_find(k, kn)
+                let si: i64 = themekeys.shape_find(k, kn)
+                if ci >= 0 && themekeys.color_is_derived(ci as usize) {
+                    *themeslots.color_slot(theme.theme_colors((*p).t), ci as usize) = color_of((*p).d, i)
+                } else if si >= 0 {
+                    let x: i64 = themetext.parse_num(themedoc.doc_value((*p).d, i), themedoc.doc_value_len((*p).d, i))
+                    *themeslots.shape_slot(theme.theme_shape((*p).t), si as usize) = x as usize
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+// One variant onto `t` (a copy of the running theme), without the check.
+// Paints without the promises: an editor shows a theme that is still unreadable.
+fn paint(d: *mut themedoc.Doc, t: *mut theme.Theme, art: *mut themeart.Art, dark: bool) -> bool {
+    unsafe {
+        theme.theme_set_dark(t, dark)
+        apply_shape_preset(d, t)
+        var layer: u32 = themedoc.LAYER_LIGHT
+        if dark { layer = themedoc.LAYER_DARK }
+        var p: Paint = Paint { d: d, t: t, art: art, layer: layer, accent_seen: false, touched: false }
+        *art = themeart.art_new()
+        if !paint_colors(&p, themedoc.LAYER_TOP) || !paint_colors(&p, layer) { return false }
+        paint_accent(&p)
+        paint_rest(&p, themedoc.LAYER_TOP)
+        paint_rest(&p, layer)
+        return true
+    }
+}
+
+fn paint_checked(d: *mut themedoc.Doc, t: *mut theme.Theme, art: *mut themeart.Art, dark: bool,
+    s: *mut themecheck.Score, r: *mut themedoc.Problem) -> bool {
+    if !paint(d, t, art, dark) {
+        return themedoc.problem_set(r, themedoc.ERR_LIMIT, 0, 0, 0)
+    }
+    return themecheck.score(theme.theme_colors(t), s, r)
+}
+
+// PAINT, CHECK, APPLY. `m` is changed ONLY if the result keeps every promise;
+// otherwise `m` is exactly what it was and `r` says why. The scale of `m` is never
+// touched -- it belongs to the device, not to the theme.
+fn resolve(d: *mut themedoc.Doc, m: *mut theme.Theme, art: *mut themeart.Art, s: *mut themecheck.Score,
+    r: *mut themedoc.Problem) -> bool {
+    unsafe {
+        let dark: bool = wants_dark(d, theme.theme_is_dark(m))
+        if checks_both(d) {
+            var other: theme.Theme = *m
+            if !paint_checked(d, &other, art, !dark, s, r) { return false }
+        }
+        var t: theme.Theme = *m
+        if !paint_checked(d, &t, art, dark, s, r) { return false }
+        *m = t
+        return true
+    }
+}
