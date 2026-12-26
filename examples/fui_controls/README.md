@@ -8,4 +8,5 @@ expander). What stands where is `controls.page`, the look is the theme's plus `c
 controls [--shot out.png] [--theme light|dark]
 ```
 
-Run it from the repository root, so that saving the page or the sheet changes the window. Built by `tools/fui/run.sh`.
+The sheet is built into the program; run it from the repository root so that saving the page changes the window.
+Built by `tools/fui/run.sh`, also for the browser.

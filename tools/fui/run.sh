@@ -2266,6 +2266,8 @@ mkdir -p "$W/pagedir"
 "$W/page" "$W/pagedir"
 FIRNC="$FIRNC" bash tools/fui/pages.sh --check examples
 bash tools/fui/check_explorer_size.sh
+# a page program builds for the browser: nothing on the way from a page file to the window may reach for a file
+"$FIRNC" --opt-level=release-safe --target=wasm32-browser -o "$W/controls.wasm" examples/fui_controls/main.fi
 # the explorer example: both pages, then a saved stylesheet in the running window (SKIP without Xvfb)
 "$FIRNC" --opt-level=release-fast -o "$W/explorer" examples/fui_apps/explorer/main.fi
 "$W/explorer" --shot "$W/explorer.png"
