@@ -222,6 +222,7 @@ mod moveonly;
 mod borrowcheck;
 mod borrowmode;
 mod sendcheck;
+mod sendraw;
 mod nogc;
 mod prelude;
 mod prelude_format;

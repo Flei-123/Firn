@@ -10,6 +10,7 @@ use crate::fx::HashMap;
 use crate::gc;
 use crate::refparam::walk_exprs;
 use crate::sema::Checker;
+use crate::sendraw::{is_unsafe_call, RawTypes};
 use crate::types::{Type, TypeCtx};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -102,10 +103,12 @@ struct Sinks<'a> {
     ck: &'a Checker<'a>,
     funcs: HashMap<&'a str, &'a FnDecl>,
     known: HashMap<&'a str, Vec<usize>>,
+    /// An `unsafe` helper of the program has taken over the hand-over of a raw pointer.
+    stop_at_unsafe: bool,
 }
 
 impl<'a> Sinks<'a> {
-    fn new(ck: &'a Checker<'a>, prog: &'a Program) -> Self {
+    fn new(ck: &'a Checker<'a>, prog: &'a Program, stop_at_unsafe: bool) -> Self {
         let mut known: HashMap<&'a str, Vec<usize>> = HashMap::default();
         for (name, args) in SEND_SINKS {
             known.insert(name, args.to_vec());
@@ -114,7 +117,7 @@ impl<'a> Sinks<'a> {
         for f in &prog.funcs {
             funcs.entry(f.name.as_str()).or_insert(f);
         }
-        Sinks { ck, funcs, known }
+        Sinks { ck, funcs, known, stop_at_unsafe }
     }
 
     fn of_call(&mut self, name: &str, args: &[Expr]) -> Vec<usize> {
@@ -142,6 +145,9 @@ impl<'a> Sinks<'a> {
 
     fn passed_on(&mut self, f: &FnDecl, e: &Expr, found: &mut Vec<usize>) {
         let ExprKind::Call(name, args, _) = &e.kind else { return };
+        if self.stop_at_unsafe && is_unsafe_call(e.id) && crate::unsafety::is_user_file(e.span.file) {
+            return;
+        }
         for i in self.of_call(name, args) {
             let Some(ExprKind::Ident(n)) = args.get(i).map(|a| &strip_casts(a).kind) else { continue };
             if let Some(p) = f.params.iter().position(|p| p.name == *n) {
@@ -182,16 +188,61 @@ fn check_call(ck: &Checker, sinks: &mut Sinks, name: &str, args: &[Expr], errors
     }
 }
 
+fn raw_message(tcx: &TypeCtx, t: &Type) -> String {
+    format!("'{}' holds a raw pointer and reaches another thread: hand it over inside 'unsafe'", tcx.name_of(t))
+}
+
+/// Arguments and closure captures of one call that carry a raw pointer to a thread.
+fn check_raw(ck: &Checker, raw: &RawTypes, sinks: &mut Sinks, call: &Expr, errors: &mut Vec<(Span, String)>) {
+    let ExprKind::Call(name, args, _) = &call.kind else { return };
+    if is_unsafe_call(call.id) || !crate::unsafety::is_user_file(call.span.file) {
+        return;
+    }
+    let indexes = sinks.of_call(name, args);
+    for i in &indexes {
+        let Some(source) = args.get(*i).map(strip_casts) else { continue };
+        let Some(t) = ck.expr_types.get(source.id as usize) else { continue };
+        // A collector object or counter is reported with its own reason.
+        if bound_to_thread(&ck.tcx, t, 0, 0).is_none() && raw.holds_raw(t) {
+            errors.push((source.span, raw_message(&ck.tcx, t)));
+        }
+    }
+    let closure_sink = crate::impls::call_target(&ck.tcx, &ck.fns, &ck.expr_types, name, args)
+        .is_some_and(|f| crate::thread_closure::is_sink(ck, &f));
+    for arg in args.iter().filter(|_| closure_sink || !indexes.is_empty()) {
+        if let Some(captured) = raw_capture(raw, arg) {
+            let msg = format!(
+                "this closure captures '{captured}', which holds a raw pointer, and reaches another thread: hand it over inside 'unsafe'"
+            );
+            errors.push((arg.span, msg));
+        }
+    }
+}
+
+fn raw_capture(raw: &RawTypes, e: &Expr) -> Option<String> {
+    let ExprKind::Lambda(decl) = &strip_casts(e).kind else { return None };
+    let info = crate::fnval::closure_info(decl.id)?;
+    // A `&T` capture is read-only and tied to the lifetime rules.
+    let is_reference = |t: &Type| matches!(t, Type::Ptr { reference: true, .. });
+    info.captures.iter().find(|c| !is_reference(&c.ty) && raw.holds_raw(&c.ty)).map(|c| c.name.clone())
+}
+
 pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
-    if !ENABLED.load(Ordering::Relaxed) || !has_bound_types(&ck.tcx) {
+    if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
     let mut errors: Vec<(Span, String)> = Vec::new();
-    let mut sinks = Sinks::new(ck, prog);
+    let bound = has_bound_types(&ck.tcx);
+    let raw = RawTypes::new(ck, prog);
+    let mut sinks = Sinks::new(ck, prog, false);
+    let mut raw_sinks = Sinks::new(ck, prog, true);
     for f in prog.funcs.iter().filter(|f| f.extern_info.is_none()) {
         walk_exprs(&f.body, &mut |e| {
             if let ExprKind::Call(name, args, _) = &e.kind {
-                check_call(ck, &mut sinks, name, args, &mut errors);
+                if bound {
+                    check_call(ck, &mut sinks, name, args, &mut errors);
+                }
+                check_raw(ck, &raw, &mut raw_sinks, e, &mut errors);
             }
         });
     }

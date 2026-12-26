@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MPL-2.0
+// The raw pointer side of the send check: does a value carry a raw pointer to
+// whoever receives it? Twin of compiler/src/sendraw.rs.
+
+import rt
+import intern
+import ast
+import types
+import gc
+import sema
+
+export { holds_raw }
+
+const MAX_DEPTH: u32 = 32
+
+fn names(s: *mut sema.Sema) -> *mut intern.Interner { unsafe { return (*s).it as *mut intern.Interner } }
+
+// `name` is the declared struct `base` or an instance `base__..` of it.
+fn is_instance_of(s: *mut sema.Sema, name: u32, base: u32) -> bool {
+    if name == base {
+        return true
+    }
+    unsafe {
+        let it: *mut intern.Interner = names(s)
+        var probe: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&probe, intern.intern_ptr(it, base), intern.intern_length(it, base))
+        var separator: [u8; 2] = "__"
+        rt.buf_push_bytes(&probe, (&separator[0]) as u64, 2)
+        let found: bool = intern.intern_prefix(it, name, rt.buf_ptr(&probe), rt.buf_len(&probe))
+        rt.buf_free(&probe)
+        return found
+    }
+}
+
+fn is_own_struct(s: *mut sema.Sema, name: u32) -> bool {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    var i: usize = 0
+    while i < ast.structure_count(b) {
+        if sema.sema_user_file(s, ast.pos_file(ast.structure_pos(b, i))) && is_instance_of(s, name, ast.structure_name(b, i)) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn is_gc_ref(s: *mut sema.Sema, t: u32) -> bool {
+    unsafe {
+        if (*s).gc == 0 {
+            return false
+        }
+        let g: *mut gc.Gc = (*s).gc as *mut gc.Gc
+        return gc.gc_is_gc_ptr(g, sema.sema_types(s), t) || gc.gc_is_gc_weak(g, sema.sema_types(s), t)
+    }
+}
+
+fn holds_raw(s: *mut sema.Sema, t: u32) -> bool {
+    return walk(s, t, 0)
+}
+
+fn walk(s: *mut sema.Sema, t: u32, depth: u32) -> bool {
+    let tab: *mut types.Types = sema.sema_types(s)
+    if depth > MAX_DEPTH || is_gc_ref(s, t) {
+        return false
+    }
+    let k: u32 = types.ty_kind(tab, t)
+    if k == types.K_PTR {
+        return true
+    }
+    if k == types.K_ARR {
+        return walk(s, types.ty_a(tab, t), depth + 1)
+    }
+    if k != types.K_STRUCT {
+        return false
+    }
+    let si: usize = types.ty_a(tab, t) as usize
+    let own: bool = is_own_struct(s, types.st_name(tab, si))
+    var f: u32 = 0
+    while f < types.st_flen(tab, si) {
+        var field: u32 = types.sf_ty(tab, types.st_foff(tab, si) + f)
+        // A library type answers for its own pointer, not for what the caller put behind it.
+        if !own && types.ty_kind(tab, field) == types.K_PTR {
+            field = types.ty_a(tab, field)
+        }
+        if walk(s, field, depth + 1) {
+            return true
+        }
+        f = f + 1
+    }
+    return false
+}

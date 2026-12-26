@@ -12,6 +12,8 @@ import gc
 import sema
 import capture
 import fncalls
+import threadclos
+import sendraw
 
 export { send_check }
 
@@ -30,6 +32,8 @@ const COUNTED: u32 = 2
 static EI_COLLECTED: [u8; 97] = "'%t' cannot be sent to another thread: a collector object could be changed by two threads at once"
 static EI_COUNTED: [u8; 88] = "'%t' cannot be sent to another thread: its reference counter is not atomic, use an 'Arc'"
 static EI_CLOSURE: [u8; 84] = "this closure captures '%n', a collector object, and cannot be sent to another thread"
+static EI_RAW: [u8; 81] = "'%t' holds a raw pointer and reaches another thread: hand it over inside 'unsafe'"
+static EI_RAW_CLOSURE: [u8; 111] = "this closure captures '%n', which holds a raw pointer, and reaches another thread: hand it over inside 'unsafe'"
 
 fn names(s: *mut sema.Sema) -> *mut intern.Interner { unsafe { return (*s).it as *mut intern.Interner } }
 
@@ -117,7 +121,7 @@ fn strip_casts(b: *mut ast.Tree, e: u32) -> u32 {
     return at
 }
 
-fn sinks_of_call(s: *mut sema.Sema, known: *mut Vec[u32], x: u32) -> u32 {
+fn sinks_of_call(s: *mut sema.Sema, known: *mut Vec[u32], x: u32, stop: bool) -> u32 {
     let basic: u32 = primitive(s, ast.e_a(sema.sema_tree(s), x))
     if basic != 0 {
         return basic
@@ -129,12 +133,12 @@ fn sinks_of_call(s: *mut sema.Sema, known: *mut Vec[u32], x: u32) -> u32 {
     if vec_at[u32](known, fi as usize) == 0 {
         // A recursive call finds this empty entry: it adds nothing new.
         vec_set[u32](known, fi as usize, SEEN)
-        vec_set[u32](known, fi as usize, SEEN | sinks_of_body(s, known, fi))
+        vec_set[u32](known, fi as usize, SEEN | sinks_of_body(s, known, fi, stop))
     }
     return vec_at[u32](known, fi as usize) & (SEEN - 1)
 }
 
-fn sinks_of_body(s: *mut sema.Sema, known: *mut Vec[u32], fi: u32) -> u32 {
+fn sinks_of_body(s: *mut sema.Sema, known: *mut Vec[u32], fi: u32, stop: bool) -> u32 {
     let b: *mut ast.Tree = sema.sema_tree(s)
     if ast.fn_extern(b, fi as usize) != 0 || ast.fn_plen(b, fi as usize) == 0 {
         return 0
@@ -145,7 +149,9 @@ fn sinks_of_body(s: *mut sema.Sema, known: *mut Vec[u32], fi: u32) -> u32 {
     var i: usize = 0
     while i < vec_len[u32](&calls) {
         let x: u32 = vec_at[u32](&calls, i)
-        found = found | passed_on(b, fi, x, sinks_of_call(s, known, x))
+        if !(stop && handed_over(s, x)) {
+            found = found | passed_on(b, fi, x, sinks_of_call(s, known, x, stop))
+        }
         i = i + 1
     }
     vec_free[u32](&calls)
@@ -236,30 +242,102 @@ fn has_bound_types(s: *mut sema.Sema) -> bool {
     return false
 }
 
+// A call of the program written inside `unsafe`.
+fn handed_over(s: *mut sema.Sema, x: u32) -> bool {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    return sema.sema_call_is_unsafe(s, x) && sema.sema_user_file(s, ast.pos_file(ast.expr_pos(b, x)))
+}
+
+fn is_closure_sink(s: *mut sema.Sema, x: u32) -> bool {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    let fi: u32 = sema.sema_call_target(s, x)
+    var name: u32 = ast.e_a(b, x)
+    if fi != NONE {
+        name = ast.fn_name(b, fi as usize)
+    }
+    let mode: u8 = threadclos.thread_sink_mode(names(s), name)
+    return mode == capture.T_DETACHED || mode == capture.T_SCOPED
+}
+
+// The first capture of a closure that carries a raw pointer; NONE without one.
+fn raw_capture(s: *mut sema.Sema, arg: u32) -> u32 {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    if ast.e_kind(b, arg) != ast.E_LAMBDA {
+        return NONE
+    }
+    let caps: *mut capture.Caps = sema.sema_caps(s)
+    let ci: u32 = capture.caps_index(caps, ast.e_a(b, arg))
+    if ci == NONE {
+        return NONE
+    }
+    var k: u32 = 0
+    while k < capture.caps_count(caps, ci) {
+        let t: u32 = capture.caps_ty(caps, ci, k)
+        // A `&T` capture is read-only and tied to the lifetime rules.
+        if !types.is_reference(sema.sema_types(s), t) && sendraw.holds_raw(s, t) {
+            return capture.caps_name(caps, ci, k)
+        }
+        k = k + 1
+    }
+    return NONE
+}
+
+// Arguments and closure captures of one call that carry a raw pointer to a thread.
+fn check_raw(s: *mut sema.Sema, x: u32, known: *mut Vec[u32]) {
+    let b: *mut ast.Tree = sema.sema_tree(s)
+    if handed_over(s, x) || !sema.sema_user_file(s, ast.pos_file(ast.expr_pos(b, x))) {
+        return
+    }
+    let sinks: u32 = sinks_of_call(s, known, x, true)
+    let closures: bool = sinks != 0 || is_closure_sink(s, x)
+    var i: u32 = 0
+    while i < ast.e_c(b, x) {
+        let arg: u32 = strip_casts(b, ast.child_at(b, ast.e_b(b, x) + i))
+        if i < MAX_ARGS && sinks & (1 as u32 << i) != 0 {
+            let t: u32 = sema.sema_ty(s, arg)
+            // A collector object or counter is reported with its own reason.
+            if t != NONE && bound_to_thread(s, t, 0, 0) == FREE && sendraw.holds_raw(s, t) {
+                unsafe { sema.say(s, ast.expr_pos(b, arg), sema.elen(s, arg), (&EI_RAW[0]) as u64, 81, t as u64, 0, 0, 0) }
+            }
+        }
+        if closures {
+            let name: u32 = raw_capture(s, arg)
+            if name != NONE {
+                unsafe { sema.say(s, ast.expr_pos(b, arg), sema.elen(s, arg), (&EI_RAW_CLOSURE[0]) as u64, 111, name as u64, 0, 0, 0) }
+            }
+        }
+        i = i + 1
+    }
+}
+
 fn send_check(sm: u64) {
     unsafe {
         let s: *mut sema.Sema = sm as *mut sema.Sema
-        if !has_bound_types(s) {
-            return
-        }
+        let bound: bool = has_bound_types(s)
         let b: *mut ast.Tree = sema.sema_tree(s)
         var known: Vec[u32] = vec_new[u32]()
+        var known_raw: Vec[u32] = vec_new[u32]()
         var fi: usize = 0
         while fi < ast.fn_count(b) {
             vec_push[u32](&known, 0)
+            vec_push[u32](&known_raw, 0)
             fi = fi + 1
         }
         let count: usize = sema.sema_ty_count(s)
         var e: u32 = 0
         while (e as usize) < count {
             if ast.e_kind(b, e) == ast.E_CALL && ast.e_number(b, e) == 0 {
-                let sinks: u32 = sinks_of_call(s, &known, e)
-                if sinks != 0 {
-                    check_call(s, e, sinks)
+                if bound {
+                    let sinks: u32 = sinks_of_call(s, &known, e, false)
+                    if sinks != 0 {
+                        check_call(s, e, sinks)
+                    }
                 }
+                check_raw(s, e, &known_raw)
             }
             e = e + 1
         }
         vec_free[u32](&known)
+        vec_free[u32](&known_raw)
     }
 }
