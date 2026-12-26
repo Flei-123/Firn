@@ -94,39 +94,43 @@ gc class GcVec {
 
 // Get the type id of `GcSlots` (once per process).
 fn __gcslots_tid() -> AllocError!u64 {
-    let st: u64 = __gc_state() as u64
-    let t: u64 = __gc_ld64(st + S_SLOTS_TID)
-    if t != 0 {
-        return t
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        let t: u64 = __gc_ld64(st + S_SLOTS_TID)
+        if t != 0 {
+            return t
+        }
+        let template: Gc[GcSlots] = try gc GcSlots { n: 0, desc: 0, progress: 0, cap: 0 }
+        let new: u64 = __gc_ld32((template as *mut u8 as u64) - HEADER) as u64
+        __gc_st64(st + S_SLOTS_TID, new)
+        return new
     }
-    let template: Gc[GcSlots] = try gc GcSlots { n: 0, desc: 0, progress: 0, cap: 0 }
-    let new: u64 = __gc_ld32((template as *mut u8 as u64) - HEADER) as u64
-    __gc_st64(st + S_SLOTS_TID, new)
-    return new
 }
 
 // Create a buffer for `cap` elements. `desc` determines the step width and
 // the pointer mask. The payload is nulled after `__gc_alloc_raw`, so the
 // buffer is traceable from the very first moment (n = 0, progress = 0).
 fn __gcslots_new(cap: u64, desc: u64) -> AllocError!Gc[GcSlots] {
-    let tid: u64 = try __gcslots_tid()
-    let step: u64 = desc & 255
-    let bytes: u64 = SLOT_HEADER + cap * step * 8
-    let p: *mut u8 = __gc_alloc_raw(tid, bytes)
-    let a: u64 = p as *mut u8 as u64
-    if a == 0 {
-        return AllocError::OutOfMemory
+    unsafe {
+        let tid: u64 = try __gcslots_tid()
+        let step: u64 = desc & 255
+        let bytes: u64 = SLOT_HEADER + cap * step * 8
+        let p: *mut u8 = __gc_alloc_raw(tid, bytes)
+        let a: u64 = p as *mut u8 as u64
+        if a == 0 {
+            return AllocError::OutOfMemory
+        }
+        // THE bit. From here on the collector traces this block as a slot buffer.
+        __gc_st32(a - HEADER + 4, __gc_ld32(a - HEADER + 4) | F_SLOTS)
+        __gc_st64(a + 8, desc)
+        __gc_st64(a + 24, cap)
+        return a as Gc[GcSlots]
     }
-    // THE bit. From here on the collector traces this block as a slot buffer.
-    __gc_st32(a - HEADER + 4, __gc_ld32(a - HEADER + 4) | F_SLOTS)
-    __gc_st64(a + 8, desc)
-    __gc_st64(a + 24, cap)
-    return a as Gc[GcSlots]
 }
 
 // The address of element `i` (internal only; no bounds check).
 fn __gcslots_addr(s: Gc[GcSlots], i: u64) -> u64 {
-    return (s as *mut u8 as u64) + SLOT_HEADER + i * (s.desc & 255) * 8
+    unsafe { return (s as *mut u8 as u64) + SLOT_HEADER + i * (s.desc & 255) * 8 }
 }
 
 // ------------------------------------------------------------------- GcVec
@@ -134,29 +138,33 @@ fn __gcslots_addr(s: Gc[GcSlots], i: u64) -> u64 {
 // An empty vector for Gc pointers (`GcVec[Gc[T]]`). The buffer comes into
 // being only at the first entry -- an empty vector costs one object, not two.
 fn gcvec_new() -> AllocError!Gc[GcVec] {
-    return try gc GcVec { buffer: gc_null[GcSlots](), desc: GCVEC_DESC_PTR }
+    unsafe { return try gc GcVec { buffer: gc_null[GcSlots](), desc: GCVEC_DESC_PTR } }
 }
 
 // An empty vector for RAW words (`GcVec[u64]`): the collector does NOT
 // trace the elements. For numbers, ids, atoms.
 fn gcvec_new_raw() -> AllocError!Gc[GcVec] {
-    return try gc GcVec { buffer: gc_null[GcSlots](), desc: GCVEC_DESC_RAW }
+    unsafe { return try gc GcVec { buffer: gc_null[GcSlots](), desc: GCVEC_DESC_RAW } }
 }
 
 fn gcvec_length(v: Gc[GcVec]) -> u64 {
-    let s: Gc[GcSlots] = v.buffer
-    if (s as *mut u8 as u64) == 0 {
-        return 0
+    unsafe {
+        let s: Gc[GcSlots] = v.buffer
+        if (s as *mut u8 as u64) == 0 {
+            return 0
+        }
+        return s.n
     }
-    return s.n
 }
 
 fn gcvec_capacity(v: Gc[GcVec]) -> u64 {
-    let s: Gc[GcSlots] = v.buffer
-    if (s as *mut u8 as u64) == 0 {
-        return 0
+    unsafe {
+        let s: Gc[GcSlots] = v.buffer
+        if (s as *mut u8 as u64) == 0 {
+            return 0
+        }
+        return s.cap
     }
-    return s.cap
 }
 
 // Make room for at least `n` elements. Doubling, so that `n` appends cost
@@ -166,70 +174,76 @@ fn gcvec_capacity(v: Gc[GcVec]) -> u64 {
 // allocation site a collector slice runs. See (B1)/(B2) in the top
 // comment.
 fn gcvec_slot(v: Gc[GcVec], at_least: u64) -> AllocError!bool {
-    let old: Gc[GcSlots] = v.buffer
-    var oldcap: u64 = 0
-    var n: u64 = 0
-    if (old as *mut u8 as u64) != 0 {
-        oldcap = old.cap
-        n = old.n
-    }
-    if oldcap >= at_least {
+    unsafe {
+        let old: Gc[GcSlots] = v.buffer
+        var oldcap: u64 = 0
+        var n: u64 = 0
+        if (old as *mut u8 as u64) != 0 {
+            oldcap = old.cap
+            n = old.n
+        }
+        if oldcap >= at_least {
+            return true
+        }
+        var newcap: u64 = oldcap * 2
+        if newcap < GCVEC_START {
+            newcap = GCVEC_START
+        }
+        while newcap < at_least {
+            newcap = newcap * 2
+        }
+        let new: Gc[GcSlots] = try __gcslots_new(newcap, v.desc)
+        // Copying over. Between the allocation above and the hanging in below
+        // nothing allocates, so NO slice can come in between here.
+        let step: u64 = v.desc & 255
+        let qa: u64 = (old as *mut u8 as u64) + SLOT_HEADER
+        let za: u64 = (new as *mut u8 as u64) + SLOT_HEADER
+        var i: u64 = 0
+        let words: u64 = n * step
+        while i < words {
+            __gc_st64(za + i * 8, __gc_ld64(qa + i * 8))
+            i = i + 1
+        }
+        __gc_st64((new as *mut u8 as u64), n)
+        // An assignment into a strong field: the compiler puts __gc_barrier here.
+        // That is (B1) -- without this line a black vector loses its fresh
+        // buffer.
+        v.buffer = new
         return true
     }
-    var newcap: u64 = oldcap * 2
-    if newcap < GCVEC_START {
-        newcap = GCVEC_START
-    }
-    while newcap < at_least {
-        newcap = newcap * 2
-    }
-    let new: Gc[GcSlots] = try __gcslots_new(newcap, v.desc)
-    // Copying over. Between the allocation above and the hanging in below
-    // nothing allocates, so NO slice can come in between here.
-    let step: u64 = v.desc & 255
-    let qa: u64 = (old as *mut u8 as u64) + SLOT_HEADER
-    let za: u64 = (new as *mut u8 as u64) + SLOT_HEADER
-    var i: u64 = 0
-    let words: u64 = n * step
-    while i < words {
-        __gc_st64(za + i * 8, __gc_ld64(qa + i * 8))
-        i = i + 1
-    }
-    __gc_st64((new as *mut u8 as u64), n)
-    // An assignment into a strong field: the compiler puts __gc_barrier here.
-    // That is (B1) -- without this line a black vector loses its fresh
-    // buffer.
-    v.buffer = new
-    return true
 }
 
 // Set element `i` as a raw word. It calls the insertion barrier ITSELF,
 // because the compiler does not know the buffer -- see (B3).
 fn gcvec_set_raw(v: Gc[GcVec], i: u64, w: u64) -> bool {
-    let s: Gc[GcSlots] = v.buffer
-    if (s as *mut u8 as u64) == 0 {
-        return false
+    unsafe {
+        let s: Gc[GcSlots] = v.buffer
+        if (s as *mut u8 as u64) == 0 {
+            return false
+        }
+        if i >= s.n {
+            return false
+        }
+        let a: u64 = __gcslots_addr(s, i)
+        if (s.desc >> 8) != 0 {
+            __gc_barrier(a as *mut u8, w as *mut u8)
+        }
+        __gc_st64(a, w)
+        return true
     }
-    if i >= s.n {
-        return false
-    }
-    let a: u64 = __gcslots_addr(s, i)
-    if (s.desc >> 8) != 0 {
-        __gc_barrier(a as *mut u8, w as *mut u8)
-    }
-    __gc_st64(a, w)
-    return true
 }
 
 fn gcvec_read_raw(v: Gc[GcVec], i: u64) -> u64 {
-    let s: Gc[GcSlots] = v.buffer
-    if (s as *mut u8 as u64) == 0 {
-        return 0
+    unsafe {
+        let s: Gc[GcSlots] = v.buffer
+        if (s as *mut u8 as u64) == 0 {
+            return 0
+        }
+        if i >= s.n {
+            return 0
+        }
+        return __gc_ld64(__gcslots_addr(s, i))
     }
-    if i >= s.n {
-        return 0
-    }
-    return __gc_ld64(__gcslots_addr(s, i))
 }
 
 // Appending. The order is deliberate: first the barrier and the value, THEN
@@ -244,10 +258,10 @@ fn gcvec_append_raw(v: Gc[GcVec], w: u64) -> AllocError!bool {
     let s: Gc[GcSlots] = v.buffer
     let a: u64 = __gcslots_addr(s, n)
     if (s.desc >> 8) != 0 {
-        __gc_barrier(a as *mut u8, w as *mut u8)
+        unsafe { __gc_barrier(a as *mut u8, w as *mut u8) }
     }
     __gc_st64(a, w)
-    __gc_st64((s as *mut u8 as u64), n + 1)
+    unsafe { __gc_st64((s as *mut u8 as u64), n + 1) }
     return true
 }
 
@@ -255,65 +269,71 @@ fn gcvec_append_raw(v: Gc[GcVec], w: u64) -> AllocError!bool {
 // NULLED: a pointer beyond the length is no longer traced, but it should not
 // stay behind in the buffer as a corpse either.
 fn gcvec_detach_raw(v: Gc[GcVec]) -> u64 {
-    let s: Gc[GcSlots] = v.buffer
-    if (s as *mut u8 as u64) == 0 {
-        return 0
+    unsafe {
+        let s: Gc[GcSlots] = v.buffer
+        if (s as *mut u8 as u64) == 0 {
+            return 0
+        }
+        let n: u64 = s.n
+        if n == 0 {
+            return 0
+        }
+        let a: u64 = __gcslots_addr(s, n - 1)
+        let w: u64 = __gc_ld64(a)
+        __gc_st64((s as *mut u8 as u64), n - 1)
+        __gc_st64(a, 0)
+        return w
     }
-    let n: u64 = s.n
-    if n == 0 {
-        return 0
-    }
-    let a: u64 = __gcslots_addr(s, n - 1)
-    let w: u64 = __gc_ld64(a)
-    __gc_st64((s as *mut u8 as u64), n - 1)
-    __gc_st64(a, 0)
-    return w
 }
 
 // Remove element `i`, the order is preserved (the DOM needs that:
 // `removeChild` must not shuffle the siblings).
 fn gcvec_remove(v: Gc[GcVec], i: u64) -> bool {
-    let s: Gc[GcSlots] = v.buffer
-    if (s as *mut u8 as u64) == 0 {
-        return false
+    unsafe {
+        let s: Gc[GcSlots] = v.buffer
+        if (s as *mut u8 as u64) == 0 {
+            return false
+        }
+        let n: u64 = s.n
+        if i >= n {
+            return false
+        }
+        let step: u64 = s.desc & 255
+        let base: u64 = (s as *mut u8 as u64) + SLOT_HEADER
+        var k: u64 = i * step
+        let end: u64 = (n - 1) * step
+        while k < end {
+            __gc_st64(base + k * 8, __gc_ld64(base + (k + step) * 8))
+            k = k + 1
+        }
+        __gc_move_span(base + i * step * 8, end - i * step)
+        __gc_st64((s as *mut u8 as u64), n - 1)
+        var j: u64 = 0
+        while j < step {
+            __gc_st64(base + (end + j) * 8, 0)
+            j = j + 1
+        }
+        return true
     }
-    let n: u64 = s.n
-    if i >= n {
-        return false
-    }
-    let step: u64 = s.desc & 255
-    let base: u64 = (s as *mut u8 as u64) + SLOT_HEADER
-    var k: u64 = i * step
-    let end: u64 = (n - 1) * step
-    while k < end {
-        __gc_st64(base + k * 8, __gc_ld64(base + (k + step) * 8))
-        k = k + 1
-    }
-    __gc_move_span(base + i * step * 8, end - i * step)
-    __gc_st64((s as *mut u8 as u64), n - 1)
-    var j: u64 = 0
-    while j < step {
-        __gc_st64(base + (end + j) * 8, 0)
-        j = j + 1
-    }
-    return true
 }
 
 // Everything out. The buffer STAYS -- whoever wants to be rid of it creates
 // a new vector. The slots are nulled so that no dead pointer keeps the
 // collector busy.
 fn gcvec_clear(v: Gc[GcVec]) {
-    let s: Gc[GcSlots] = v.buffer
-    if (s as *mut u8 as u64) == 0 {
-        return
-    }
-    let words: u64 = s.n * (s.desc & 255)
-    let base: u64 = (s as *mut u8 as u64) + SLOT_HEADER
-    __gc_st64((s as *mut u8 as u64), 0)
-    var i: u64 = 0
-    while i < words {
-        __gc_st64(base + i * 8, 0)
-        i = i + 1
+    unsafe {
+        let s: Gc[GcSlots] = v.buffer
+        if (s as *mut u8 as u64) == 0 {
+            return
+        }
+        let words: u64 = s.n * (s.desc & 255)
+        let base: u64 = (s as *mut u8 as u64) + SLOT_HEADER
+        __gc_st64((s as *mut u8 as u64), 0)
+        var i: u64 = 0
+        while i < words {
+            __gc_st64(base + i * 8, 0)
+            i = i + 1
+        }
     }
 }
 
@@ -338,11 +358,11 @@ fn gcvec_find_raw(v: Gc[GcVec], w: u64) -> u64 {
 // `lib/firnc1/mono.fi::subst_ty`).
 
 fn gcvec_append[T: Any](v: Gc[GcVec], x: Gc[T]) -> AllocError!bool {
-    return try gcvec_append_raw(v, x as *mut u8 as u64)
+    unsafe { return try gcvec_append_raw(v, x as *mut u8 as u64) }
 }
 
 fn gcvec_read[T: Any](v: Gc[GcVec], i: u64) -> Gc[T] {
-    return gcvec_read_raw(v, i) as Gc[T]
+    unsafe { return gcvec_read_raw(v, i) as Gc[T] }
 }
 
 fn gcvec_set[T: Any](v: Gc[GcVec], i: u64, x: Gc[T]) -> bool {

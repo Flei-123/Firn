@@ -1672,7 +1672,7 @@ fn finalizer_default() -> String {
     s.push_str("fn ");
     s.push_str(FN_FINAL);
     s.push_str("(kind: u64, p: *mut u8) {\n");
-    s.push_str("    let _unused: u64 = kind + (p as u64)\n");
+    s.push_str("    unsafe { let _unused: u64 = kind + (p as u64) }\n");
     s.push_str("}\n");
     s
 }

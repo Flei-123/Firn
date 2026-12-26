@@ -42,11 +42,13 @@ fn __gcs_ctl(st: u64) -> u64 {
 // 0 sweeps beside the program, 1 chunks the program thread swept itself, 2 waits for a helper,
 // 3 chunks that needed a second pass here (weak references, finalizers)
 fn gc_conc_sweep_diag(i: u64) -> u64 {
-    let ctl: u64 = __gc_ld64(__gc_state() as u64 +% S_GP_CTL)
-    if ctl == 0 || i > 3 {
-        return 0
+    unsafe {
+        let ctl: u64 = __gc_ld64(__gc_state() as u64 +% S_GP_CTL)
+        if ctl == 0 || i > 3 {
+            return 0
+        }
+        return __gc_ld64(ctl +% GPS_D_RUNS +% i *% 8)
     }
-    return __gc_ld64(ctl +% GPS_D_RUNS +% i *% 8)
 }
 
 fn __gcs_table(ctl: u64, n: u64) -> u64 {
@@ -69,36 +71,38 @@ fn __gcs_table(ctl: u64, n: u64) -> u64 {
 
 // One chunk per class in turn: the first few finished chunks already serve every size.
 fn __gcs_fill(st: u64, tab: u64, cap: u64) -> u64 {
-    var at: [u64; 32] = [0; 32]
-    let cursor: u64 = (&at) as u64
-    var k: u64 = 0
-    while k <= CLASSES {
-        __gc_st64(cursor +% k *% 8, __gc_ld64(st +% S_CHUNKS))
-        k = k +% 1
-    }
-    var n: u64 = 0
-    var more: bool = true
-    while more {
-        more = false
-        k = 0
+    unsafe {
+        var at: [u64; 32] = [0; 32]
+        let cursor: u64 = (&at) as u64
+        var k: u64 = 0
         while k <= CLASSES {
-            var c: u64 = __gc_ld64(cursor +% k *% 8)
-            while c != 0 && __gc_ld64(c +% 40) != k {
-                c = __gc_ld64(c)
-            }
-            if c != 0 && n < cap {
-                let rec: u64 = tab +% n *% GSR_BYTES
-                __gc_st64(rec +% GSR_CHUNK, c)
-                __gc_st64(rec +% GSR_READY, 0)
-                n = n +% 1
-                more = true
-                c = __gc_ld64(c)
-            }
-            __gc_st64(cursor +% k *% 8, c)
+            __gc_st64(cursor +% k *% 8, __gc_ld64(st +% S_CHUNKS))
             k = k +% 1
         }
+        var n: u64 = 0
+        var more: bool = true
+        while more {
+            more = false
+            k = 0
+            while k <= CLASSES {
+                var c: u64 = __gc_ld64(cursor +% k *% 8)
+                while c != 0 && __gc_ld64(c +% 40) != k {
+                    c = __gc_ld64(c)
+                }
+                if c != 0 && n < cap {
+                    let rec: u64 = tab +% n *% GSR_BYTES
+                    __gc_st64(rec +% GSR_CHUNK, c)
+                    __gc_st64(rec +% GSR_READY, 0)
+                    n = n +% 1
+                    more = true
+                    c = __gc_ld64(c)
+                }
+                __gc_st64(cursor +% k *% 8, c)
+                k = k +% 1
+            }
+        }
+        return n
     }
-    return n
 }
 
 fn __gc_sweep_beside_start(st: u64) {
@@ -139,15 +143,17 @@ fn __gc_sweep_beside_start(st: u64) {
 
 // Claim and sweep one chunk. false = nothing left to claim.
 fn __gcs_sweep_next(ctl: u64) -> bool {
-    let i: u64 = __atomic_add((ctl +% GPS_NEXT) as *mut u64, 1)
-    if i >= __gc_ld64(ctl +% GPS_N) {
-        return false
+    unsafe {
+        let i: u64 = __atomic_add((ctl +% GPS_NEXT) as *mut u64, 1)
+        if i >= __gc_ld64(ctl +% GPS_N) {
+            return false
+        }
+        let rec: u64 = __gc_ld64(ctl +% GPS_TAB) +% i *% GSR_BYTES
+        __gc_sweep_blocks(__gc_ld64(rec +% GSR_CHUNK), __gc_ld64(ctl +% GPS_WHITE) as u32, __gc_ld64(ctl +% GPS_WEAK), rec +% GSR_REPORT)
+        // publishes the report and every block written above
+        __atomic_swap((rec +% GSR_READY) as *mut u64, 0, 1)
+        return true
     }
-    let rec: u64 = __gc_ld64(ctl +% GPS_TAB) +% i *% GSR_BYTES
-    __gc_sweep_blocks(__gc_ld64(rec +% GSR_CHUNK), __gc_ld64(ctl +% GPS_WHITE) as u32, __gc_ld64(ctl +% GPS_WEAK), rec +% GSR_REPORT)
-    // publishes the report and every block written above
-    __atomic_swap((rec +% GSR_READY) as *mut u64, 0, 1)
-    return true
 }
 
 fn __gcs_run(ctl: u64) {
@@ -157,11 +163,13 @@ fn __gcs_run(ctl: u64) {
 
 // The plain read keeps the poll cheap; the atomic one orders the report behind it on weakly ordered CPUs.
 fn __gcs_finished(rec: u64) -> bool {
-    if __gc_ld64(rec +% GSR_READY) == 0 {
-        return false
+    unsafe {
+        if __gc_ld64(rec +% GSR_READY) == 0 {
+            return false
+        }
+        let ready: u64 = __atomic_add((rec +% GSR_READY) as *mut u64, 0)
+        return ready != 0
     }
-    let ready: u64 = __atomic_add((rec +% GSR_READY) as *mut u64, 0)
-    return ready != 0
 }
 
 fn __gcs_take_over(st: u64, ctl: u64, rec: u64) {

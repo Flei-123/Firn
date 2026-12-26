@@ -88,5 +88,11 @@ for f in outside uses_library; do
     FIRNLIB="$D/fixture_lib" "$FIRNC1" "$D/$f.fi" -o "$WORK/o1" 2>&1 | grep 'warning\[' >"$WORK/w1"
     check "twin default $f" "$(md5sum <"$WORK/w0")" "$(md5sum <"$WORK/w1")"
 done
+# The GC runtime is embedded in the compiler, so the lib/ audit cannot see all
+# of it: every runtime variant must build with its own sites as errors.
+for variant in "" --gc-runtime=certus --gc-cards --ownership=strict; do
+    check "gc runtime marked ${variant:-default}" 0 \
+        "$(FIRNLIB="$ROOT/lib" build $variant --unsafe=error --unsafe-scope=lib/gc/ "$ROOT/tests/842_gcmap_basic.fi")"
+done
 [ "$fail" -eq 0 ] || { echo "$fail failed"; exit 1; }
 echo "all ok"
