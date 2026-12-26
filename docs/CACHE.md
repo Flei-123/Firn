@@ -24,10 +24,14 @@ The assembler text plus the link state that the front end would otherwise provid
 
 File `objects/<key>.<id>.o` next to the text entry `<key>.fc`; `<id>` = SHA-256 (16 hex digits) of the assembler identity: first line of `as --version` (`aarch64-linux-gnu-as`, `x86_64-w64-mingw32-as` per target) plus its flags, or `intern` for `--asm-intern`. A different assembler version therefore gets its own object next to the old one. The object is written only when the text entry exists, atomically, with length and checksum; a damaged object is a miss for the object only (the text entry is used and the object is rewritten; an executable built with the integrated assembler stores no text and is rebuilt). `--keep-asm` builds never load the object (they need the `.s`). The `.s` name does not enter the object (checked: identical objects under different `-o`). Text entry and object count toward the size cap and are pruned oldest first.
 
+## Build time inputs and warnings
+
+`__include_str`, `__env_or` and `__env_has` do not disable the cache: what was read is stored with the entry (`objects/<digest>.extras`, `cacheextras.rs`, named by the entry head) and re-checked on every hit; a changed file or value is a miss, and the objects are stored under key plus digest. Warnings are stored the same way and printed again by a hit, byte for byte. Proof: `bash tools/cache/run_edits.sh` (signature, constant, generic and inline body, imports, included file: warm equals cold in binary and diagnostics).
+
 ## Not cached
 
 - `--emit` other than `exe` and `asm`, `--stats`, `--timings`, `--env-log`, `--header`, `--def`, `--deps-out`, `--target=wasm32-browser` with `--emit=asm` or `--test`/`-c`
-- a build that read a build time environment variable (`__env_or`, `__env_has`), used `__include_str`, ran a `comptime` block or a comptime file read (hidden inputs the key cannot see): logged as `cache: skip`
+- a build that ran a `comptime` block or a comptime file read (hidden inputs the key cannot see): logged as `cache: skip`
 - failed builds
 
 ## Resolve manifest (hit without reading the sources)
@@ -36,7 +40,7 @@ The key needs the content of every module, and finding the modules means lexing 
 
 ## WebAssembly
 
-`--target=wasm32-browser` (`--emit=exe`, the `.wasm`) is cached as `objects/<key>.wasm`: a header (`FIRNWASM2`, hidden inputs, length, checksum) and the module bytes. A hit writes the stored bytes to the `-o` path; the output is byte-identical to a cold build. Hidden build inputs do not disable the cache here, they are recorded and re-verified on every hit: each `__include_str` file (content hash) and each `__env_or` / `__env_has` read (name and value or presence). If any changed, the entry is a miss. `comptime` blocks and comptime file reads still skip the cache (`cache: skip`). The native targets keep treating `__include_str` and `__env_*` as a skip.
+`--target=wasm32-browser` (`--emit=exe`, the `.wasm`) is cached as `objects/<key>.wasm`: a header (`FIRNWASM3`, hidden inputs, length, checksum) and the module bytes. A hit writes the stored bytes to the `-o` path; the output is byte-identical to a cold build. Hidden build inputs do not disable the cache here, they are recorded and re-verified on every hit: each `__include_str` file (content hash) and each `__env_or` / `__env_has` read (name and value or presence). If any changed, the entry is a miss. `comptime` blocks and comptime file reads still skip the cache (`cache: skip`). The native targets keep treating `__include_str` and `__env_*` as a skip.
 
 Measured (release firnc, `--opt-level=release-safe`, busy host, `bash tools/cache/measure_wasm.sh <cwd> <src>`): FirnFont web 6.9 s cold, 0.05 s hit (12 MB RSS instead of 965 MB); fUi gallery 3.6 s / 0.02 s; MC web scene 1.2 s / 0.01 s. A change of one file is a full rebuild of the module; the function cache (below) spares the optimizer passes.
 
@@ -93,8 +97,6 @@ The goal of 1.5 s for one changed line is not reached. What is left with nearly 
   stored per function.
 - `kmain.fi`, 37 s: the external `as` alone 20 s. The integrated assembler cannot take over yet: it does not know
   `stac`.
-- Builds that read files or variables at build time (`__include_str` in `lib/fui`) or print `unsafe` warnings (the
-  kernel) get no whole build entry ("skip"), so their unchanged build costs as much as a one-line change.
 
 ### Switches and proof
 
