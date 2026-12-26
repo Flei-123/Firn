@@ -492,7 +492,7 @@ fn usage() -> String {
          --cpu=<level>      baseline (default, SSE2) | avx (three operand form)\n  \
          --no-opt           switch off the optimizer (= --opt-level=dev)\n  \
          --opt-level=<lvl>  dev | dev-fast | release-safe | release-fast\n  \
-         --unsafe=<m>       off | warn | error (raw pointer deref/cast outside 'unsafe'; default: warn for the program's own files)\n  \
+         --unsafe=<m>       off | warn | error (raw pointer deref/cast outside 'unsafe'; default: error for the program's own files)\n  \
          --unsafe-scope=<p> enforce --unsafe only in files whose path contains <p> (repeatable; default: all files)\n  \
          --edition=<year>   language edition (default: the newest; unknown ones are refused)\n  \
          --ownership=<m>    off | on | check | strict (automatic ownership, default on; off = kill switch)\n  \

@@ -33,11 +33,13 @@ Known gap: handing a raw pointer to a `&T` parameter, or calling a `*self` metho
 
 Both compilers decide this in one place: `compiler/src/unsafe_sites.rs` and `unsafe_site*` in `lib/firnc1/sema.fi`. Tests: `tools/safety/unsafe/lent.fi` (silent) and `raw.fi` (reported); the doc gates (`tools/llmdoc/check.sh`, `tools/book/run.sh`) fail on a sample that warns without spelling a raw pointer type (`tools/safety/unsafe/stray.sh`).
 
+A raw pointer handed to a `&T` parameter or to a `*self` / `&self` / `inout self` method is a site too: the callee reaches through it without `unsafe`.
+
 Not covered yet: `transmute`, MMIO, `Gc[T]` internals, `unsafe` as an expression.
 
 ## Modes
 
-`firnc --unsafe=off|warn|error`. Without the flag the compiler warns about the program's own files only: not about libraries (`$FIRNLIB`, `<compiler>/../lib`), dependency packages or the embedded runtime. The program builds and behaves as before.
+`firnc --unsafe=off|warn|error`. Without the flag every site in the program's own files is a compile error; libraries (`$FIRNLIB`, `<compiler>/../lib`), dependency packages and the embedded runtime are not checked for it. `--unsafe=warn` turns it down while unmarked code is being moved over, `--unsafe=off` silences it.
 
 - `warn`: prints `file:line:col: warning: ...` to stderr, build continues. A build that warned is not cached, otherwise a cache hit would hide the warnings.
 - `error`: every site outside `unsafe` is a compile error.
@@ -70,7 +72,7 @@ A migrated module contains `unsafe fn`, which compilers without this feature (ol
 - Round 2 (29.11.2026): every other library directory was marked with `unsafe_mark.py` (wrapped bodies, API unchanged) except `lib/rt`, `lib/compress*`, `lib/std/json*` (S2/P1/P2 are rebuilding them) and the `//#include` fragments (`lib/num`, `lib/str`, parts of `lib/audio`, `lib/window`, `lib/dom`, `lib/mem/core_alloc.fi`), which do not build on their own. Asm differs from before only in panic line numbers and paths.
 - Round 3 (23.12.2026): `lib/docview`, `lib/mc`, `lib/media`, `lib/plat`, `lib/gpu`, `lib/window`, `lib/@linux`, `lib/db`, `lib/android` and the smaller directories are marked. `--emit=asm` before and after differs only in panic positions (1047 programs and modules).
 - Round 4 (24.12.2026): `lib/firnc1` and `bin/firnc1.fi` are marked, and `lib/browser`, `lib/dom` and the `lib/mc` server, through the programs that load them (`unsafe_mark_programs.py --dir <dir> <program>...`).
-- Open: the counts per directory are in `tools/safety/unsafe_baseline.txt`; what is left is `lib/fui` and `lib/gc`, which belong to other work in progress.
+- Round 5 (26.12.2026): `lib/fui`, `lib/gc`, the platform variants `lib/@<os>` (audited under their own target), `tools/` and `bench/` are marked. `lib/` stands at 0 open sites and the default is `error`.
 - `warn` is the default for a program's own files. `examples/` and `tests/` are marked
   (`tools/safety/unsafe_mark_programs.py`). The frozen corpus `tests/stable/` stays unmarked on purpose: it shows that
   old programs still build, now with warnings.

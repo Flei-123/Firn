@@ -13,10 +13,10 @@ pub(crate) enum Mode {
 
 pub(crate) const ALLOWED: &str = "off, warn, error";
 
-// No `--unsafe=` on the command line: warn, but only about the program's own files.
-const DEFAULT_WARN: u8 = 3;
+// No `--unsafe=` on the command line: an error, but only for the program's own files.
+const DEFAULT_ERROR: u8 = 3;
 
-static MODE: AtomicU8 = AtomicU8::new(DEFAULT_WARN);
+static MODE: AtomicU8 = AtomicU8::new(DEFAULT_ERROR);
 
 static USER_FILES: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
@@ -52,8 +52,8 @@ pub(crate) fn set_mode(m: Mode) {
 
 pub(crate) fn mode() -> Mode {
     match MODE.load(Ordering::Relaxed) {
-        1 | DEFAULT_WARN => Mode::Warn,
-        2 => Mode::Error,
+        1 => Mode::Warn,
+        2 | DEFAULT_ERROR => Mode::Error,
         _ => Mode::Off,
     }
 }
@@ -128,7 +128,7 @@ pub(crate) fn is_user_file(file: u32) -> bool {
 }
 
 fn covered_by_default(file: u32) -> bool {
-    if MODE.load(Ordering::Relaxed) != DEFAULT_WARN {
+    if MODE.load(Ordering::Relaxed) != DEFAULT_ERROR {
         return true;
     }
     let g = USER_FILES.lock().unwrap_or_else(|e| e.into_inner());

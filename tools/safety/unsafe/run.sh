@@ -25,10 +25,9 @@ if [ -z "${FIRNC1:-}" ]; then
     FIRNC1=$WORK/firnc1
     "$FIRNC" "$ROOT/bin/firnc1.fi" -o "$FIRNC1" || exit 1
 fi
-check "outside, mode default" 0 "$(build "$D/outside.fi")"
-check "outside, default warns about own files" 2 "$(grep -c 'warning\[F[0-9]*\]: .* is only allowed' "$WORK/log")"
-# The second build would be a cache hit if a warning build had been stored.
-check "outside, default warns again when rebuilt" 2 "$(build "$D/outside.fi" >/dev/null; grep -c 'warning\[' "$WORK/log")"
+check "outside, mode default fails" 1 "$(build "$D/outside.fi")"
+check "outside, default rejects own files" 2 "$(grep -c '^error\[F[0-9]*\]: .* is only allowed' "$WORK/log")"
+check "outside, default rejects again when rebuilt" 1 "$(build "$D/outside.fi")"
 check "library site, default stays quiet" 0 "$(FIRNLIB="$D/fixture_lib" build "$D/uses_library.fi" >/dev/null; grep -c 'warning\[' "$WORK/log")"
 check "library site, explicit warn reports" 2 "$(FIRNLIB="$D/fixture_lib" build --unsafe=warn "$D/uses_library.fi" >/dev/null; grep -c 'warning\[' "$WORK/log")"
 for compiler in "$FIRNC" "$FIRNC1"; do
@@ -79,12 +78,12 @@ check "wrapped, runs" 10 "$("$WORK/out" >/dev/null 2>&1; echo $?)"
 check "bad mode rejected" 2 "$(build --unsafe=maybe "$D/wrapped.fi")"
 check "calls, mode warn reports 2" 2 "$(build --unsafe=warn "$D/calls.fi" >/dev/null; grep -c 'warning\[F[0-9]*\]: a call of an unsafe fn' "$WORK/log")"
 check "calls, mode error fails" 1 "$(build --unsafe=error "$D/calls.fi")"
-check "calls, mode off builds" 0 "$(build "$D/calls.fi")"
+check "calls, mode off builds" 0 "$(build --unsafe=off "$D/calls.fi")"
 check "wrapped call, mode error" 0 "$(build --unsafe=error "$D/wrapped_call.fi")"
 check "wrapped call, runs" 3 "$("$WORK/out" >/dev/null 2>&1; echo $?)"
 check "asm, mode warn reports" 1 "$(build --unsafe=warn "$D/asm.fi" >/dev/null; grep -c 'warning\[F[0-9]*\]: inline assembly is only allowed' "$WORK/log")"
 check "asm, mode error fails" 1 "$(build --unsafe=error "$D/asm.fi")"
-check "asm, mode off builds" 0 "$(build "$D/asm.fi")"
+check "asm, mode off builds" 0 "$(build --unsafe=off "$D/asm.fi")"
 check "asm wrapped, mode error" 0 "$(build --unsafe=error "$D/asm_wrapped.fi")"
 check "asm wrapped, runs" 7 "$("$WORK/out" >/dev/null 2>&1; echo $?)"
 for f in outside calls sites wrapped_call asm; do
