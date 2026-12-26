@@ -186,6 +186,15 @@ FUI_THEME_DIR="$W/theme-home" "$W/themestore"
 build themeedit
 mkdir -p "$W/editor-home"
 FUI_THEME_DIR="$W/editor-home" "$W/themeedit"
+# The editor operated by keyboard (release-fast: a dev build takes too long for its many full repaints).
+"$FIRNC" --opt-level=release-fast -o "$W/themeeditui" tools/fui/themeeditui_main.fi
+mkdir -p "$W/editorui-home"
+FUI_THEME_DIR="$W/editorui-home" "$W/themeeditui"
+# A review picture and the slider frame time: printed, without a limit.
+"$FIRNC" --opt-level=release-fast -o "$W/themeeditshot" tools/fui/themeeditshot_main.fi
+FUI_THEME_DIR="$W/editorui-home" "$W/themeeditshot" "$W" themeeditor 1180 760
+"$FIRNC" --opt-level=release-fast -o "$W/themeeditframe" tools/fui/themeeditframe_main.fi
+FUI_THEME_DIR="$W/editorui-home" "$W/themeeditframe"
 bash tools/fui/check_theme_reader.sh
 # A running window follows the shared folder (real X server).
 if command -v Xvfb >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then

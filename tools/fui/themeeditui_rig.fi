@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/themeeditui_rig.fi -- the theme editor without a window: built into a
+// surface in memory, painted like a host paints it (the theme follower included),
+// driven by keys and found by the names a screen reader hears.
+import std.rt
+import html.mem
+import paint.canvas
+import paint.png
+import font.metrics
+import fui.a11y
+import fui.app
+import fui.editor
+import fui.painter
+import fui.scene
+import fui.theme
+import fui.safeout
+import fui.themeio.themefollow
+import fui.themeedit.themeedit
+import plat.fontpick
+import plat.fuiwirt
+import plat.sysfont
+
+export { Rig, rig_open, rig_paint, rig_name_is, rig_find, rig_name_of, rig_key, rig_space, rig_tab_to, rig_shot, NAME_CAP }
+
+const NAME_CAP: usize = 192
+const TAB_LIMIT: usize = 200
+const SETTLE_FRAMES: usize = 6
+const FRAME_MS: i64 = 1000
+
+struct Rig {
+    a: *mut app.App,
+    cv: canvas.Canvas,
+    z: painter.Painter,
+    w: usize,
+    h: usize,
+    follow: themefollow.Follow,
+    clock: i64,
+}
+
+// One settled picture: the theme follower first, as the window host does it.
+fn rig_paint(r: *mut Rig) {
+    unsafe {
+        let a: *mut app.App = (*r).a
+        let h: *mut fuiwirt.Host = app.app_host(a)
+        var n: usize = 0
+        var more: bool = true
+        while more && n < SETTLE_FRAMES {
+            (*r).clock = (*r).clock + FRAME_MS
+            if themefollow.follow_tick(&(*r).follow, app.app_theme(a), (*r).clock) { fuiwirt.host_touch(h) }
+            fuiwirt.host_tick(h, (*r).clock)
+            app.app_paint(a as u64, (*r).w, (*r).h)
+            fuiwirt.host_painted(h)
+            let changed: u32 = fuiwirt.host_after_layout(h)
+            more = fuiwirt.host_dirty(h)
+            n = n + 1
+        }
+    }
+}
+
+// null = no font or no memory
+fn rig_open(dark: bool, w: usize, h: usize, panel: usize) -> *mut Rig {
+    let a: *mut app.App = app.window("Theme editor", w, h)
+    app.set_dark(a, dark)
+    themeedit.themeedit_build(a, panel)
+    fuiwirt.host_bind(app.app_host(a))
+    let fs: *mut metrics.FontSet = rt.heap_alloc(4096) as *mut metrics.FontSet
+    if !sysfont.sysfont_load(fs) { return 0 as u64 as *mut Rig }
+    let r: *mut Rig = rt.heap_alloc(131072) as *mut Rig
+    unsafe {
+        (*r).a = a
+        (*r).cv = canvas.canvas_new()
+        (*r).z = painter.painter_new()
+        (*r).w = w
+        (*r).h = h
+        (*r).follow = themefollow.follow_new()
+        (*r).clock = 0
+        if !canvas.canvas_init(&(*r).cv, w, h) || !painter.painter_init(&(*r).z, &(*r).cv, w, h) {
+            return 0 as u64 as *mut Rig
+        }
+        painter.painter_set_font(&(*r).z, fs as u64)
+        fontpick.fontpick_apply_boot(&(*r).z)
+        app.app_attach(a as u64, &(*r).z)
+    }
+    rig_paint(r)
+    return r
+}
+
+fn rig_name_of(r: *mut Rig, node: usize, out: u64) -> usize {
+    unsafe { return a11y.a11y_name(app.app_scene((*r).a), app.ax((*r).a), node, out, NAME_CAP) }
+}
+
+// Is `want` the name of `node`, up to the first ", " that starts its states?
+fn rig_name_is(r: *mut Rig, node: usize, want: str) -> bool {
+    var b: [u8; 192] = [0 as u8; 192]
+    let n: usize = rig_name_of(r, node, (&b[0]) as u64)
+    if n < want.n { return false }
+    var i: usize = 0
+    while i < want.n {
+        if b[i] != *((want.p as u64 + i as u64) as *u8) { return false }
+        i = i + 1
+    }
+    return n == want.n || (b[want.n] == 44 as u8)
+}
+
+fn operable(r: *mut Rig, i: usize) -> bool {
+    unsafe {
+        let sc: *mut scene.Scene = app.app_scene((*r).a)
+        if a11y.a11y_hidden(sc, app.ax((*r).a), i) { return false }
+        return a11y.role_is_widget(a11y.a11y_role(sc, app.ax((*r).a), i)) || a11y.a11y_focusable(sc, i)
+    }
+}
+
+// The first operable node of that name, app.NONE when there is none.
+fn rig_find(r: *mut Rig, want: str) -> usize {
+    unsafe {
+        let sc: *mut scene.Scene = app.app_scene((*r).a)
+        var i: usize = 0
+        while i < scene.scene_count(sc) {
+            if operable(r, i) && rig_name_is(r, i, want) { return i }
+            i = i + 1
+        }
+    }
+    return app.NONE
+}
+
+// What a press or a key activated reaches the application, as after a host event.
+fn deliver(r: *mut Rig) {
+    unsafe {
+        let node: usize = fuiwirt.host_take_activated(app.app_host((*r).a))
+        if node != fuiwirt.KEINER { app.app_act((*r).a as u64, node) }
+    }
+    rig_paint(r)
+}
+
+// The editing keys the window offers the application before the host sees them.
+fn edit_key(key: u32) -> u32 {
+    if key == fuiwirt.KEY_LEFT { return editor.KEY_LEFT }
+    if key == fuiwirt.KEY_RIGHT { return editor.KEY_RIGHT }
+    if key == fuiwirt.KEY_RETURN { return editor.KEY_ENTER }
+    return 0
+}
+
+fn rig_key(r: *mut Rig, key: u32) {
+    unsafe {
+        let own: u32 = edit_key(key)
+        if own == 0 || !app.app_key((*r).a as u64, own, 0 as u32) {
+            let changed: u32 = fuiwirt.host_key(app.app_host((*r).a), key, 0 as u32)
+        }
+    }
+    deliver(r)
+}
+
+fn rig_space(r: *mut Rig) {
+    unsafe {
+        if !app.app_char((*r).a as u64, 32 as u32, 0 as u32) {
+            let changed: u32 = fuiwirt.host_char(app.app_host((*r).a), 32 as u32, 0 as u32)
+        }
+    }
+    deliver(r)
+}
+
+// Tabs until the focus stands on `node`. false = the keyboard cannot reach it.
+fn rig_tab_to(r: *mut Rig, node: usize) -> bool {
+    if node == app.NONE { return false }
+    var i: usize = 0
+    unsafe {
+        while i < TAB_LIMIT {
+            if app.focus((*r).a) == node { return true }
+            let changed: u32 = fuiwirt.host_key(app.app_host((*r).a), fuiwirt.KEY_TAB, 0 as u32)
+            i = i + 1
+        }
+    }
+    return false
+}
+
+fn rig_shot(r: *mut Rig, dir: str, name: str) -> bool {
+    var path: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&path, dir.p as u64, dir.n)
+    rt.buf_push(&path, 47 as u8)
+    rt.buf_push_bytes(&path, name.p as u64, name.n)
+    rt.buf_push_bytes(&path, ".png".p as u64, 4)
+    rt.buf_push(&path, 0 as u8)
+    var out: mem.Buf = mem.buf_new()
+    mem.buf_init(&out)
+    var ok: bool = false
+    unsafe {
+        if png.write_png(&(*r).cv, &out) {
+            ok = safeout.write_file(rt.buf_ptr(&path), mem.buf_ptr(&out) as u64, mem.buf_len(&out))
+        }
+    }
+    rt.buf_free(&path)
+    return ok
+}

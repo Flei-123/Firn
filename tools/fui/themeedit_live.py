@@ -23,13 +23,12 @@ FORM_AT = (1200, 0)
 SOLARIZED_BASE = (0xEE, 0xE8, 0xD5)
 FLUENT_DARK_BASE = (0x1F, 0x1F, 0x1F)
 # Centres of the controls in the wide layout at EDITOR_SIZE, language en.
-SOLARIZED_ROW = (182, 155)
-APPLY = (211, 25)
-REVERT = (303, 25)
-IMPORT = (503, 25)
-EXPORT = (577, 25)
-# The corners slider while a status line is shown.
-CORNERS = (898, 391)
+SOLARIZED_CARD = (195, 162)
+APPLY = (1107, 28)
+REVERT = (1002, 28)
+IMPORT = (70, 85)
+EXPORT = (195, 85)
+CORNERS = (898, 475)
 # A spot of the editor that shows the page colour (between the columns).
 PAGE_SPOT = (262, 700)
 
@@ -107,7 +106,7 @@ def starts_from_look(run):
 def preview_apply_revert(run):
     form_spot = (5, 5)
     first = run.color(run.form, form_spot, None, "form-before")
-    run.click(SOLARIZED_ROW)
+    run.click(SOLARIZED_CARD)
     seen = run.color(run.editor, PAGE_SPOT, SOLARIZED_BASE, "editor-preview")
     check("selecting a theme previews it in the editor", seen == SOLARIZED_BASE)
     check("a preview leaves the other program alone", run.color(run.form, form_spot, first, "form-preview") == first)
