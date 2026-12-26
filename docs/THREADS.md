@@ -81,8 +81,15 @@ warning: 'N' is shared between threads and written without a lock
 A static written only before the first thread starts is fine. The check follows calls
 from `main` and from every thread start (`spawn`, `thread_start`, `pool`, `jobs`);
 "locked" is lexical (between `thread_lock` and `thread_unlock`, or after a guard is
-bound in the block). It does not see writes through pointers and it is not a proof:
-a clean run does not mean there is no race.
+bound in the block). Of writes through pointers it sees only those reached through a
+`static mut` itself (`*(P as *mut u64) = 1`). It is not a proof: a clean run does not
+mean there is no race.
+
+## Raw pointers
+
+A raw pointer (also inside a struct or a closure) reaches a thread only from inside
+`unsafe`: the hand-over is where the program takes responsibility for what both
+threads do with the memory.
 
 ## The primitives below
 
