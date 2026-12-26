@@ -79,7 +79,7 @@ export {
     raster_width, raster_height, raster_ok,
     raster_used_x0, raster_used_y0, raster_used_x1, raster_used_y1,
     raster_mark, raster_view, raster_finish_band, raster_row_repeats,
-    raster_add_coverage,
+    raster_add_coverage, raster_finish_hole,
 }
 
 // The window a path is rasterised into. `ox`/`oy` is its top left corner
@@ -152,6 +152,13 @@ struct Raster {
     rep0: usize,
     rep1: usize,
     rsrc: usize,
+    // THE HOLE (see `raster_finish_hole`): rows [hy0, hy1), columns
+    // [hx0, hx1) were never written, so they are neither summed nor put back
+    // to zero. hy1 == 0 = no hole.
+    hy0: usize,
+    hy1: usize,
+    hx0: usize,
+    hx1: usize,
 }
 
 // ------------------------------------------------- The arithmetic, in house
@@ -264,6 +271,10 @@ fn raster_new() -> Raster {
             rep0: 0,
             rep1: 0,
             rsrc: 0,
+            hy0: 0,
+            hy1: 0,
+            hx0: 0,
+            hx1: 0,
         }
     }
 }
@@ -307,6 +318,7 @@ fn raster_view(r: *mut Raster, p: *mut u8, w: usize, h: usize) {
         (*r).vok = 1
         (*r).rep0 = 0
         (*r).rep1 = 0
+        drop_hole(r)
     }
 }
 
@@ -327,6 +339,7 @@ fn raster_attach(r: *mut Raster, p: *mut u8, cap: usize) {
         (*r).ux1 = 0
         (*r).uy1 = 0
         (*r).vok = 0
+        drop_hole(r)
     }
 }
 
@@ -342,6 +355,17 @@ fn raster_free(r: *mut Raster) {
         (*r).ux1 = 0
         (*r).uy1 = 0
         (*r).vok = 0
+        drop_hole(r)
+    }
+}
+
+#[no_gc]
+fn drop_hole(r: *mut Raster) {
+    unsafe {
+        (*r).hy0 = 0
+        (*r).hy1 = 0
+        (*r).hx0 = 0
+        (*r).hx1 = 0
     }
 }
 
@@ -456,6 +480,8 @@ fn raster_mark(r: *mut Raster, x0: usize, y0: usize, x1: usize, y1: usize) {
         if x1 <= x0 || y1 <= y0 {
             return
         }
+        // the caller may have written inside it
+        drop_hole(r)
         var ex: usize = x1
         if ex > (*r).stride {
             ex = (*r).stride
@@ -537,6 +563,7 @@ fn reset_used(r: *mut Raster) {
         (*r).rep0 = 0
         (*r).rep1 = 0
         if (*r).uy1 <= (*r).uy0 || (*r).acc as usize == 0 {
+            drop_hole(r)
             (*r).ux0 = 0
             (*r).ux1 = 0
             (*r).uy0 = 0
@@ -545,16 +572,46 @@ fn reset_used(r: *mut Raster) {
         }
         let base: u64 = (*r).acc as u64
         let st: usize = (*r).dstride
-        let n: usize = ((*r).ux1 - (*r).ux0) * 8
         var y: usize = (*r).uy0
         while y < (*r).uy1 {
-            zero_octets(base + ((y * st + (*r).ux0) * 8) as u64, n)
+            let row: u64 = base + ((y * st) * 8) as u64
+            if y >= (*r).hy0 && y < (*r).hy1 {
+                zero_columns(row, (*r).ux0, min_cell((*r).ux1, (*r).hx0))
+                zero_columns(row, max_cell((*r).ux0, (*r).hx1), (*r).ux1)
+            } else {
+                zero_columns(row, (*r).ux0, (*r).ux1)
+            }
             y = y + 1
         }
+        drop_hole(r)
         (*r).ux0 = 0
         (*r).ux1 = 0
         (*r).uy0 = 0
         (*r).uy1 = 0
+    }
+}
+
+#[no_gc]
+fn min_cell(a: usize, b: usize) -> usize {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+#[no_gc]
+fn max_cell(a: usize, b: usize) -> usize {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+// Cells [x0, x1) of the row at `row`.
+#[no_gc]
+fn zero_columns(row: u64, x0: usize, x1: usize) {
+    if x1 > x0 {
+        zero_octets(row + (x0 * 8) as u64, (x1 - x0) * 8)
     }
 }
 
@@ -1020,24 +1077,23 @@ fn raster_finish(r: *mut Raster) {
     }
 }
 
-// ONE ROW of `raster_finish`. Returns in `*lo`/`*hi` the first and last
-// column + 1 that carry ink (`*hi` == 0: none), in `*far` the column the
-// walk stopped at. Split out of the old per-cell loop (fUi tempo r23): the
-// written part [ux0, ux1) runs without the look-ahead test, and the ink
-// is found per row instead of per cell -- the same numbers, fewer tests.
+// Columns [from, upto) of ONE ROW of `raster_finish`, `*run` being the
+// running sum that enters and leaves the span. Returns in `*lo`/`*hi` the
+// first and last column + 1 that carry ink (`*hi` == 0: none), in `*far`
+// the column the walk stopped at. Split out of the old per-cell loop (fUi
+// tempo r23): the written part (up to ux1) runs without the look-ahead
+// test, and the ink is found per row instead of per cell -- the same
+// numbers, fewer tests.
 #[no_gc]
 #[allow_fp]
-fn finish_row(r: *mut Raster, y: usize, lo: *mut usize, hi: *mut usize,
-    far: *mut usize) {
+fn finish_span(r: *mut Raster, y: usize, from: usize, upto: usize, run: *mut f64,
+    lo: *mut usize, hi: *mut usize, far: *mut usize) {
     unsafe {
         let base: u64 = (*r).acc as u64 + ((y * (*r).stride) * 8) as u64
         let w: usize = (*r).w
-        var lim: usize = (*r).ux1
-        if lim > w {
-            lim = w
-        }
-        var acc: f64 = 0.0
-        var x: usize = (*r).ux0
+        let lim: usize = min_cell((*r).ux1, upto)
+        var acc: f64 = *run
+        var x: usize = from
         var first: usize = w
         var last: usize = 0
         var inked: bool = false
@@ -1065,7 +1121,7 @@ fn finish_row(r: *mut Raster, y: usize, lo: *mut usize, hi: *mut usize,
         // runs on only while the sum has NOT come back to zero -- a contour
         // that was cut off at the right border is the one case where coverage
         // continues.
-        while x < w {
+        while x < upto {
             if acc < 0.001953125 && acc > 0.0 - 0.001953125 {
                 break
             }
@@ -1088,6 +1144,7 @@ fn finish_row(r: *mut Raster, y: usize, lo: *mut usize, hi: *mut usize,
             }
             x = x + 1
         }
+        *run = acc
         *far = x
         if inked {
             *lo = first
@@ -1096,6 +1153,33 @@ fn finish_row(r: *mut Raster, y: usize, lo: *mut usize, hi: *mut usize,
             *lo = 0
             *hi = 0
         }
+    }
+}
+
+// One row, stepping over the hole where the row crosses it: the running sum
+// leaves the hole with the value it entered it with.
+#[no_gc]
+#[allow_fp]
+fn finish_row(r: *mut Raster, y: usize, lo: *mut usize, hi: *mut usize,
+    far: *mut usize) {
+    unsafe {
+        var run: f64 = 0.0
+        if y < (*r).hy0 || y >= (*r).hy1 {
+            finish_span(r, y, (*r).ux0, (*r).w, &run, lo, hi, far)
+            return
+        }
+        finish_span(r, y, (*r).ux0, (*r).hx0, &run, lo, hi, far)
+        var lo2: usize = 0
+        var hi2: usize = 0
+        var far2: usize = 0
+        finish_span(r, y, max_cell((*r).ux0, (*r).hx1), (*r).w, &run, &lo2, &hi2, &far2)
+        if hi2 > 0 {
+            if *hi == 0 {
+                *lo = lo2
+            }
+            *hi = hi2
+        }
+        *far = max_cell(*far, far2)
     }
 }
 
@@ -1195,6 +1279,28 @@ fn raster_finish_band(r: *mut Raster, b0: usize, b1: usize) {
             (*r).vx0 = 0
             (*r).vx1 = 0
         }
+    }
+}
+
+// `raster_finish` for a path with a HOLE: the caller promises that no edge
+// lies in rows [hy0, hy1) x columns [hx0, hx1) and that it never reads those
+// cells (the inside of a border ring, the box under its own shadow). They
+// are neither summed here nor put back to zero later -- on a full-page
+// border that is most of the window. An empty or out-of-window hole is the
+// plain `raster_finish`.
+#[no_gc]
+fn raster_finish_hole(r: *mut Raster, hy0: usize, hy1: usize, hx0: usize, hx1: usize) {
+    unsafe {
+        if (*r).ok == 0 {
+            return
+        }
+        if hy1 > hy0 && hx1 > hx0 && hx1 <= (*r).w {
+            (*r).hy0 = hy0
+            (*r).hy1 = hy1
+            (*r).hx0 = hx0
+            (*r).hx1 = hx1
+        }
+        raster_finish_band(r, 0, 0)
     }
 }
 

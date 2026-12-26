@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
 // Type 2 charstring interpreter: turns a CFF glyph into a cubic path.
-import std.math
 import rt.rt
 import font.cff
+import font.cff2
 import font.gpath
 
 export {
     cffcs_outline,
 }
 
-const STACK_MAX: usize = 96
+// CFF2 allows 513 operands (blend carries all region deltas)
+const STACK_MAX: usize = 513
 const MAX_DEPTH: usize = 10
 const MAX_STEPS: usize = 400000
 
 struct Cs {
     f: *mut cff.CffFont,
     g: *mut gpath.GPath,
-    st: [f64; 96],
+    st: [f64; 513],
     n: usize,
     x: f64,
     y: f64,
@@ -30,8 +31,34 @@ struct Cs {
     done: bool,
     fail: bool,
     trans: [f64; 32],
+    vsindex: usize,
 }
 
+// std.math is not #[no_gc], and a glyph is drawn inside no_gc code.
+#[no_gc]
+fn magnitude(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x
+    }
+    return x
+}
+
+// Newton from above; only the rarely used `sqrt` operator of Type 2 asks.
+#[no_gc]
+fn root_of(x: f64) -> f64 {
+    var g: f64 = x
+    if g < 1.0 {
+        g = 1.0
+    }
+    var i: usize = 0
+    while i < 40 {
+        g = 0.5 * (g + x / g)
+        i = i + 1
+    }
+    return g
+}
+
+#[no_gc]
 fn bias_of(count: usize) -> i64 {
     if count < 1240 {
         return 107
@@ -42,6 +69,7 @@ fn bias_of(count: usize) -> i64 {
     return 32768
 }
 
+#[no_gc]
 fn push(s: *mut Cs, v: f64) {
     unsafe {
         if (*s).n < STACK_MAX {
@@ -53,6 +81,7 @@ fn push(s: *mut Cs, v: f64) {
     }
 }
 
+#[no_gc]
 fn pop(s: *mut Cs) -> f64 {
     unsafe {
         if (*s).n == 0 {
@@ -63,6 +92,7 @@ fn pop(s: *mut Cs) -> f64 {
     }
 }
 
+#[no_gc]
 fn drop_first(s: *mut Cs) {
     unsafe {
         var i: usize = 1
@@ -76,6 +106,7 @@ fn drop_first(s: *mut Cs) {
     }
 }
 
+#[no_gc]
 fn take_width_even(s: *mut Cs) {
     unsafe {
         if !(*s).wd {
@@ -87,6 +118,7 @@ fn take_width_even(s: *mut Cs) {
     }
 }
 
+#[no_gc]
 fn take_width_move(s: *mut Cs, args: usize) {
     unsafe {
         if !(*s).wd {
@@ -98,6 +130,7 @@ fn take_width_move(s: *mut Cs, args: usize) {
     }
 }
 
+#[no_gc]
 fn move_to(s: *mut Cs, dx: f64, dy: f64) {
     unsafe {
         if (*s).open {
@@ -110,6 +143,7 @@ fn move_to(s: *mut Cs, dx: f64, dy: f64) {
     }
 }
 
+#[no_gc]
 fn line_by(s: *mut Cs, dx: f64, dy: f64) {
     unsafe {
         (*s).x = (*s).x + dx
@@ -118,6 +152,7 @@ fn line_by(s: *mut Cs, dx: f64, dy: f64) {
     }
 }
 
+#[no_gc]
 fn curve_by(s: *mut Cs, d1x: f64, d1y: f64, d2x: f64, d2y: f64, d3x: f64,
     d3y: f64) {
     unsafe {
@@ -134,6 +169,7 @@ fn curve_by(s: *mut Cs, d1x: f64, d1y: f64, d2x: f64, d2y: f64, d3x: f64,
     }
 }
 
+#[no_gc]
 fn op_hvlines(s: *mut Cs, horizontal: bool) {
     unsafe {
         var h: bool = horizontal
@@ -150,6 +186,7 @@ fn op_hvlines(s: *mut Cs, horizontal: bool) {
     }
 }
 
+#[no_gc]
 fn op_hvcurves(s: *mut Cs, horizontal: bool) {
     unsafe {
         var h: bool = horizontal
@@ -172,6 +209,7 @@ fn op_hvcurves(s: *mut Cs, horizontal: bool) {
     }
 }
 
+#[no_gc]
 fn op_vvcurve(s: *mut Cs) {
     unsafe {
         var i: usize = 0
@@ -189,6 +227,7 @@ fn op_vvcurve(s: *mut Cs) {
     }
 }
 
+#[no_gc]
 fn op_hhcurve(s: *mut Cs) {
     unsafe {
         var i: usize = 0
@@ -206,6 +245,7 @@ fn op_hhcurve(s: *mut Cs) {
     }
 }
 
+#[no_gc]
 fn op_flex(s: *mut Cs, sub: u32) {
     unsafe {
         let sy: f64 = (*s).y
@@ -234,13 +274,13 @@ fn op_flex(s: *mut Cs, sub: u32) {
                 (*s).st[4], (*s).st[5])
             var ex: f64 = (*s).st[10]
             var ey: f64 = 0.0
-            if math.fabs(dx) <= math.fabs(dy) {
+            if magnitude(dx) <= magnitude(dy) {
                 ex = 0.0
                 ey = (*s).st[10]
             }
             var fx: f64 = ex
             var fy: f64 = ey
-            if math.fabs(dx) > math.fabs(dy) {
+            if magnitude(dx) > magnitude(dy) {
                 fy = sy - ((*s).y + (*s).st[7] + (*s).st[9])
             } else {
                 fx = sx - ((*s).x + (*s).st[6] + (*s).st[8])
@@ -251,10 +291,11 @@ fn op_flex(s: *mut Cs, sub: u32) {
     }
 }
 
+#[no_gc]
 fn op_arith(s: *mut Cs, sub: u32) {
     unsafe {
         if sub == 9 {
-            push(s, math.fabs(pop(s)))
+            push(s, magnitude(pop(s)))
         }
         if sub == 10 {
             let b: f64 = pop(s)
@@ -283,7 +324,7 @@ fn op_arith(s: *mut Cs, sub: u32) {
         if sub == 26 {
             let v: f64 = pop(s)
             if v > 0.0 {
-                push(s, math.sqrt(v))
+                push(s, root_of(v))
             } else {
                 push(s, 0.0)
             }
@@ -403,6 +444,7 @@ fn op_arith(s: *mut Cs, sub: u32) {
     }
 }
 
+#[no_gc]
 fn run_glyph(s: *mut Cs, gid: u32, depth: usize) {
     unsafe {
         var cs: usize = 0
@@ -412,10 +454,12 @@ fn run_glyph(s: *mut Cs, gid: u32, depth: usize) {
             return
         }
         (*s).fd = cff.cff_fd_of((*s).f, gid)
+        (*s).vsindex = (*s).f.vsdef[(*s).fd] as usize
         run(s, cs, cl, depth)
     }
 }
 
+#[no_gc]
 fn do_seac(s: *mut Cs, depth: usize) {
     unsafe {
         if depth >= MAX_DEPTH || (*s).n < 4 {
@@ -469,6 +513,7 @@ fn do_seac(s: *mut Cs, depth: usize) {
     }
 }
 
+#[no_gc]
 fn call_subr(s: *mut Cs, global: bool, depth: usize) {
     unsafe {
         var ix: *mut cff.CffIndex = cff.cff_gsubrs((*s).f)
@@ -492,6 +537,32 @@ fn call_subr(s: *mut Cs, global: bool, depth: usize) {
     }
 }
 
+// CFF2 `vsindex` (15) and `blend` (16). Only the default instance is drawn:
+// `blend` keeps its n default values and drops the n * regions deltas that
+// follow them; what lies below on the stack stays.
+#[no_gc]
+fn variation_op(s: *mut Cs, op: u32) {
+    unsafe {
+        let v: f64 = pop(s)
+        if v < 0.0 || v > STACK_MAX as f64 {
+            (*s).fail = true
+            return
+        }
+        if op == 15 {
+            (*s).vsindex = v as usize
+            (*s).n = 0
+            return
+        }
+        let deltas: usize = (v as usize) * cff2.cff2_region_count((*s).f, (*s).vsindex)
+        if deltas + (v as usize) > (*s).n {
+            (*s).fail = true
+            return
+        }
+        (*s).n = (*s).n - deltas
+    }
+}
+
+#[no_gc]
 fn run(s: *mut Cs, start: usize, len: usize, depth: usize) {
     unsafe {
         if depth > MAX_DEPTH {
@@ -540,6 +611,10 @@ fn run(s: *mut Cs, start: usize, len: usize, depth: usize) {
                 }
                 push(s, (w as f64) / 65536.0)
                 i = i + 4
+                continue
+            }
+            if (b0 == 15 || b0 == 16) && (*f).cff2 != 0 as u32 {
+                variation_op(s, b0)
                 continue
             }
             if b0 == 1 || b0 == 3 || b0 == 18 || b0 == 23 {
@@ -694,13 +769,15 @@ fn run(s: *mut Cs, start: usize, len: usize, depth: usize) {
     }
 }
 
+#[no_gc]
 fn cffcs_outline(f: *mut cff.CffFont, gid: u32, g: *mut gpath.GPath) -> bool {
     if !cff.cff_ok(f) {
         return false
     }
-    var s: Cs = Cs { f: f, g: g, st: [0.0; 96], n: 0, x: 0.0, y: 0.0,
-        tx: 0.0, ty: 0.0, open: false, nhints: 0, wd: false, fd: 0, steps: 0,
-        done: false, fail: false, trans: [0.0; 32] }
+    // CFF2 charstrings carry no advance width
+    var s: Cs = Cs { f: f, g: g, st: [0.0; 513], n: 0, x: 0.0, y: 0.0,
+        tx: 0.0, ty: 0.0, open: false, nhints: 0, wd: cff.cff_is_cff2(f), fd: 0, steps: 0,
+        done: false, fail: false, trans: [0.0; 32], vsindex: 0 }
     run_glyph(&s, gid, 0)
     if s.open {
         gpath.gp_close(g)

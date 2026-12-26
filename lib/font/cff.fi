@@ -6,17 +6,20 @@ import font.cff_data
 
 export {
     CffFont, CffIndex,
-    cff_new, cff_init, cff_free, cff_ok,
+    cff_new, cff_init, cff_free, cff_ok, cff_is_cff2,
     cff_glyph_count, cff_is_cid, cff_upem,
     cff_gid_for_name, cff_gid_for_code, cff_gid_for_cid,
     cff_name_copy, cff_byte,
     cff_cs_range, cff_fd_of, cff_fd_subrs, cff_fd_widths,
     cff_gsubrs, cff_idx_item, cff_idx_count,
     cff_std_code_gid,
+    cff_init_outlines, cff_idx_open, cff_dict_get, cff_offset, cff_read_private, cff_read_matrix,
 }
 
 const MAX_FD: usize = 32
 const MAX_GLYPHS: usize = 65535
+// bounds `count * osz` against overflow for the 4 octet counts of CFF2
+const MAX_INDEX: usize = 1048576
 
 struct CffIndex {
     count: usize,
@@ -45,18 +48,28 @@ struct CffFont {
     defw: [f64; 32],
     nomw: [f64; 32],
     enc: [u32; 256],
+    // set by font.cff2: INDEX counts are 4 octets, `vstore` is the
+    // ItemVariationStore and `vsdef` the default `vsindex` of each FD
+    cff2: u32,
+    vstore: usize,
+    vsdef: [u16; 32],
+    top: usize,
+    toplen: usize,
+    matrix_x: f64, // FontMatrix[0] of the Top DICT (or first FD); 0 = none
 }
 
+#[no_gc]
 fn idx_empty() -> CffIndex {
     return CffIndex { count: 0, osz: 0, offs: 0, base: 0, end: 0 }
 }
 
+#[no_gc]
 fn cff_new() -> CffFont {
     return CffFont { data: 0, len: 0, ok: 0, iscid: 0, nglyphs: 0, sids: 0,
         cidmap: 0, upem: 1000.0, strings: idx_empty(), gsubrs: idx_empty(),
         charstrings: idx_empty(), fdsel: 0, fdfmt: 0, nfd: 0,
         lsubrs: [idx_empty(); 32], defw: [0.0; 32], nomw: [0.0; 32],
-        enc: [0 as u32; 256] }
+        enc: [0 as u32; 256], cff2: 0, vstore: 0, vsdef: [0 as u16; 32], top: 0, toplen: 0, matrix_x: 0.0 }
 }
 
 fn cff_free(f: *mut CffFont) {
@@ -71,9 +84,17 @@ fn cff_free(f: *mut CffFont) {
     }
 }
 
+#[no_gc]
 fn cff_ok(f: *mut CffFont) -> bool {
     unsafe {
         return (*f).ok != 0 as u32
+    }
+}
+
+#[no_gc]
+fn cff_is_cff2(f: *mut CffFont) -> bool {
+    unsafe {
+        return (*f).cff2 != 0 as u32
     }
 }
 
@@ -89,12 +110,14 @@ fn cff_is_cid(f: *mut CffFont) -> bool {
     }
 }
 
+#[no_gc]
 fn cff_upem(f: *mut CffFont) -> f64 {
     unsafe {
         return (*f).upem
     }
 }
 
+#[no_gc]
 fn cb(f: *mut CffFont, off: usize) -> u32 {
     unsafe {
         if off >= (*f).len {
@@ -104,14 +127,17 @@ fn cb(f: *mut CffFont, off: usize) -> u32 {
     }
 }
 
+#[no_gc]
 fn cff_byte(f: *mut CffFont, off: usize) -> u32 {
     return cb(f, off)
 }
 
+#[no_gc]
 fn c16(f: *mut CffFont, off: usize) -> u32 {
     return (cb(f, off) << 8) | cb(f, off + 1)
 }
 
+#[no_gc]
 fn cn(f: *mut CffFont, off: usize, n: usize) -> usize {
     var v: usize = 0
     var i: usize = 0
@@ -122,23 +148,28 @@ fn cn(f: *mut CffFont, off: usize, n: usize) -> usize {
     return v
 }
 
+#[no_gc]
 fn idx_open(f: *mut CffFont, off: usize) -> CffIndex {
     unsafe {
         var ix: CffIndex = idx_empty()
-        if off >= (*f).len || off + 2 > (*f).len {
+        var head: usize = 2
+        if (*f).cff2 != 0 as u32 {
+            head = 4
+        }
+        if off >= (*f).len || off + head > (*f).len {
             return ix
         }
-        let count: usize = c16(f, off) as usize
+        let count: usize = cn(f, off, head)
         if count == 0 {
-            ix.end = off + 2
-            ix.base = off + 2
+            ix.end = off + head
+            ix.base = off + head
             return ix
         }
-        let osz: usize = cb(f, off + 2) as usize
-        if osz < 1 || osz > 4 {
+        let osz: usize = cb(f, off + head) as usize
+        if osz < 1 || osz > 4 || count > MAX_INDEX {
             return ix
         }
-        let offs: usize = off + 3
+        let offs: usize = off + head + 1
         let base: usize = offs + (count + 1) * osz - 1
         let last: usize = cn(f, offs + count * osz, osz)
         if last < 1 || base + last > (*f).len {
@@ -153,12 +184,14 @@ fn idx_open(f: *mut CffFont, off: usize) -> CffIndex {
     }
 }
 
+#[no_gc]
 fn cff_idx_count(ix: *mut CffIndex) -> usize {
     unsafe {
         return (*ix).count
     }
 }
 
+#[no_gc]
 fn cff_idx_item(f: *mut CffFont, ix: *mut CffIndex, i: usize,
     start: *mut usize, len: *mut usize) -> bool {
     unsafe {
@@ -179,6 +212,7 @@ fn cff_idx_item(f: *mut CffFont, ix: *mut CffIndex, i: usize,
     }
 }
 
+#[no_gc]
 fn real_value(f: *mut CffFont, off: usize, end: usize, used: *mut usize) -> f64 {
     unsafe {
         var i: usize = off
@@ -252,6 +286,7 @@ fn real_value(f: *mut CffFont, off: usize, end: usize, used: *mut usize) -> f64 
     }
 }
 
+#[no_gc]
 fn dict_get(f: *mut CffFont, start: usize, len: usize, want: u32,
     out: *mut f64, cap: usize) -> i32 {
     unsafe {
@@ -262,7 +297,7 @@ fn dict_get(f: *mut CffFont, start: usize, len: usize, want: u32,
         var found: i32 = -1
         while i < end && i < (*f).len {
             let b0: u32 = cb(f, i)
-            if b0 <= 21 {
+            if b0 <= 24 {
                 var op: u32 = b0
                 i = i + 1
                 if b0 == 12 {
@@ -320,6 +355,7 @@ fn dict_get(f: *mut CffFont, start: usize, len: usize, want: u32,
     }
 }
 
+#[no_gc]
 fn num_off(v: f64) -> usize {
     if v < 0.0 || v > 100000000.0 {
         return 0
@@ -327,6 +363,7 @@ fn num_off(v: f64) -> usize {
     return v as usize
 }
 
+#[no_gc]
 fn read_private(f: *mut CffFont, fd: usize, dict_start: usize, dict_len: usize) {
     unsafe {
         var pv: [f64; 4] = [0.0; 4]
@@ -351,6 +388,9 @@ fn read_private(f: *mut CffFont, fd: usize, dict_start: usize, dict_len: usize) 
             if so > 0 {
                 (*f).lsubrs[fd] = idx_open(f, poff + so)
             }
+        }
+        if dict_get(f, poff, psize, 22, &v[0], 1) >= 1 {
+            (*f).vsdef[fd] = num_off(v[0]) as u16
         }
     }
 }
@@ -398,11 +438,16 @@ fn load_charset(f: *mut CffFont, off: usize) {
     }
 }
 
+#[no_gc]
 fn gid_of_sid(f: *mut CffFont, sid: u32) -> u32 {
     unsafe {
+        // an outlines-only font has no charset
+        if (*f).sids == 0 {
+            return 0
+        }
         var g: usize = 0
         while g < (*f).nglyphs {
-            if (rt.ld16((*f).sids, g) as u32) == sid {
+            if (*(((*f).sids + (g * 2) as u64) as *mut u16)) as u32 == sid {
                 return g as u32
             }
             g = g + 1
@@ -411,6 +456,7 @@ fn gid_of_sid(f: *mut CffFont, sid: u32) -> u32 {
     }
 }
 
+#[no_gc]
 fn cff_std_code_gid(f: *mut CffFont, code: u32) -> u32 {
     let sid: u32 = cff_data.cff_std_encoding_sid(code as usize)
     if sid == 0 as u32 {
@@ -490,18 +536,57 @@ fn load_encoding(f: *mut CffFont, off: usize) {
     }
 }
 
+#[no_gc]
 fn read_matrix(f: *mut CffFont, start: usize, len: usize) -> bool {
     unsafe {
         var m: [f64; 8] = [0.0; 8]
         if dict_get(f, start, len, 1207, &m[0], 6) >= 6 && m[0] > 0.0 {
             (*f).upem = 1.0 / m[0]
+            (*f).matrix_x = m[0]
             return true
         }
         return false
     }
 }
 
-fn cff_init(f: *mut CffFont, data: u64, len: usize) -> bool {
+// The FDArray with its Private DICTs and the FDSelect of a CID font.
+#[no_gc]
+fn read_fd_array(f: *mut CffFont, ts: usize, tl: usize, gotm: bool) {
+    unsafe {
+        var v: [f64; 4] = [0.0; 4]
+        if dict_get(f, ts, tl, 1237, &v[0], 1) >= 1 {
+            (*f).fdsel = num_off(v[0])
+            (*f).fdfmt = cb(f, (*f).fdsel)
+        }
+        var fda: CffIndex = idx_empty()
+        if dict_get(f, ts, tl, 1236, &v[0], 1) >= 1 {
+            fda = idx_open(f, num_off(v[0]))
+        }
+        var nfd: usize = fda.count
+        if nfd > MAX_FD {
+            nfd = MAX_FD
+        }
+        (*f).nfd = nfd
+        var i: usize = 0
+        while i < nfd {
+            var fs: usize = 0
+            var fl: usize = 0
+            if cff_idx_item(f, &fda, i, &fs, &fl) {
+                read_private(f, i, fs, fl)
+                if i == 0 && !gotm {
+                    read_matrix(f, fs, fl)
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Everything a glyph outline needs (charstrings, subroutines, matrix),
+// without the name tables and without allocating: a font made this way
+// needs no `cff_free`.
+#[no_gc]
+fn cff_init_outlines(f: *mut CffFont, data: u64, len: usize) -> bool {
     unsafe {
         *f = cff_new()
         (*f).data = data
@@ -539,68 +624,67 @@ fn cff_init(f: *mut CffFont, data: u64, len: usize) -> bool {
             ng = MAX_GLYPHS
         }
         (*f).nglyphs = ng
-        (*f).sids = mem.heap_alloc(ng * 2) as u64
-        if (*f).sids == 0 {
-            (*f).nglyphs = 0
-            return false
-        }
-        var cso2: usize = 0
-        if dict_get(f, ts, tl, 15, &v[0], 1) >= 1 {
-            cso2 = num_off(v[0])
-        }
-        load_charset(f, cso2)
+        (*f).top = ts
+        (*f).toplen = tl
         let gotm: bool = read_matrix(f, ts, tl)
         if dict_get(f, ts, tl, 1230, &v[0], 1) >= 0 {
             (*f).iscid = 1
         }
         if (*f).iscid != 0 as u32 {
-            if dict_get(f, ts, tl, 1237, &v[0], 1) >= 1 {
-                (*f).fdsel = num_off(v[0])
-                (*f).fdfmt = cb(f, (*f).fdsel)
-            }
-            var fda: CffIndex = idx_empty()
-            if dict_get(f, ts, tl, 1236, &v[0], 1) >= 1 {
-                fda = idx_open(f, num_off(v[0]))
-            }
-            var nfd: usize = fda.count
-            if nfd > MAX_FD {
-                nfd = MAX_FD
-            }
-            (*f).nfd = nfd
-            var i: usize = 0
-            while i < nfd {
-                var fs: usize = 0
-                var fl: usize = 0
-                if cff_idx_item(f, &fda, i, &fs, &fl) {
-                    read_private(f, i, fs, fl)
-                    if i == 0 && !gotm {
-                        read_matrix(f, fs, fl)
-                    }
-                }
-                i = i + 1
-            }
-            (*f).cidmap = mem.heap_alloc(65536 * 2) as u64
-            if (*f).cidmap != 0 {
-                var g: usize = (*f).nglyphs
-                while g > 0 {
-                    g = g - 1
-                    rt.st16((*f).cidmap, rt.ld16((*f).sids, g) as usize, g as u16)
-                }
-            }
+            read_fd_array(f, ts, tl, gotm)
         } else {
             (*f).nfd = 1
             read_private(f, 0, ts, tl)
-            var eo: usize = 0
-            if dict_get(f, ts, tl, 16, &v[0], 1) >= 1 {
-                eo = num_off(v[0])
-            }
-            load_encoding(f, eo)
         }
         (*f).ok = 1
         return true
     }
 }
 
+fn map_cids(f: *mut CffFont) {
+    unsafe {
+        (*f).cidmap = mem.heap_alloc(65536 * 2) as u64
+        if (*f).cidmap != 0 {
+            var g: usize = (*f).nglyphs
+            while g > 0 {
+                g = g - 1
+                rt.st16((*f).cidmap, rt.ld16((*f).sids, g) as usize, g as u16)
+            }
+        }
+    }
+}
+
+fn cff_init(f: *mut CffFont, data: u64, len: usize) -> bool {
+    unsafe {
+        if !cff_init_outlines(f, data, len) {
+            return false
+        }
+        (*f).sids = mem.heap_alloc((*f).nglyphs * 2) as u64
+        if (*f).sids == 0 {
+            (*f).nglyphs = 0
+            (*f).ok = 0
+            return false
+        }
+        var v: [f64; 4] = [0.0; 4]
+        var charset: usize = 0
+        if dict_get(f, (*f).top, (*f).toplen, 15, &v[0], 1) >= 1 {
+            charset = num_off(v[0])
+        }
+        load_charset(f, charset)
+        if (*f).iscid != 0 as u32 {
+            map_cids(f)
+        } else {
+            var encoding: usize = 0
+            if dict_get(f, (*f).top, (*f).toplen, 16, &v[0], 1) >= 1 {
+                encoding = num_off(v[0])
+            }
+            load_encoding(f, encoding)
+        }
+        return true
+    }
+}
+
+#[no_gc]
 fn cff_cs_range(f: *mut CffFont, gid: u32, start: *mut usize, len: *mut usize) -> bool {
     unsafe {
         if (gid as usize) >= (*f).nglyphs {
@@ -610,9 +694,11 @@ fn cff_cs_range(f: *mut CffFont, gid: u32, start: *mut usize, len: *mut usize) -
     }
 }
 
+#[no_gc]
 fn cff_fd_of(f: *mut CffFont, gid: u32) -> usize {
     unsafe {
-        if (*f).iscid == 0 as u32 || (*f).fdsel == 0 {
+        // only CID fonts and CFF2 have an FDSelect
+        if (*f).fdsel == 0 {
             return 0
         }
         var fd: usize = 0
@@ -641,12 +727,14 @@ fn cff_fd_of(f: *mut CffFont, gid: u32) -> usize {
     }
 }
 
+#[no_gc]
 fn cff_fd_subrs(f: *mut CffFont, fd: usize) -> *mut CffIndex {
     unsafe {
         return &(*f).lsubrs[fd]
     }
 }
 
+#[no_gc]
 fn cff_gsubrs(f: *mut CffFont) -> *mut CffIndex {
     unsafe {
         return &(*f).gsubrs
@@ -750,4 +838,30 @@ fn cff_name_copy(f: *mut CffFont, gid: u32, out: *mut u8, cap: usize) -> usize {
         }
         return i
     }
+}
+
+// The pieces font.cff2 builds its own header parser from.
+#[no_gc]
+fn cff_idx_open(f: *mut CffFont, off: usize) -> CffIndex {
+    return idx_open(f, off)
+}
+
+#[no_gc]
+fn cff_dict_get(f: *mut CffFont, start: usize, len: usize, want: u32, out: *mut f64, cap: usize) -> i32 {
+    return dict_get(f, start, len, want, out, cap)
+}
+
+#[no_gc]
+fn cff_offset(v: f64) -> usize {
+    return num_off(v)
+}
+
+#[no_gc]
+fn cff_read_private(f: *mut CffFont, fd: usize, start: usize, len: usize) {
+    read_private(f, fd, start, len)
+}
+
+#[no_gc]
+fn cff_read_matrix(f: *mut CffFont, start: usize, len: usize) -> bool {
+    return read_matrix(f, start, len)
 }
