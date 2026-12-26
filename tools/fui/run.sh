@@ -175,11 +175,18 @@ build themeio
 build themestore
 mkdir -p "$W/theme-home"
 FUI_THEME_DIR="$W/theme-home" "$W/themestore"
+# The theme editor's model, in a folder of its own as well.
+build themeedit
+mkdir -p "$W/editor-home"
+FUI_THEME_DIR="$W/editor-home" "$W/themeedit"
 bash tools/fui/check_theme_reader.sh
 # A running window follows the shared folder (real X server).
 if command -v Xvfb >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
     "$FIRNC" --opt-level=release-fast -o "$W/theme-form" examples/fui_apps/form/main.fi
     python3 tools/fui/themelive.py "$W/theme-form"
+    # The editor next to a running program: preview, apply, revert, import, export.
+    "$FIRNC" --opt-level=release-fast -o "$W/theme-editor" examples/fui_apps/theme_editor/main.fi
+    python3 tools/fui/themeedit_live.py "$W/theme-editor" "$W/theme-form"
 else
     echo "  SKIP: no Xvfb/python3 -- live theme switching is not run"
 fi

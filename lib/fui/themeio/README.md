@@ -11,7 +11,7 @@ Theme files: one format, one reader, one writer. Format: [FORMAT.md](FORMAT.md).
 | `themeparse.fi` | the reader, with all limits |
 | `themewrite.fi` | the writer |
 | `themeslots.fi` | word -> field of `theme.Theme` |
-| `themecheck.fi` | contrast, ranking and fill rules |
+| `themecheck.fi` | contrast, ranking and fill rules; the readable correction |
 | `themeresolve.fi` | document -> theme.Theme, checked |
 | `themeramp.fi`, `themepreset.fi` | OrientOS scheme and preset conversion |
 | `themestore.fi` | per-user folder and active theme |
