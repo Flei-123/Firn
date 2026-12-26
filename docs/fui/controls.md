@@ -126,7 +126,7 @@ app.row(a)
 app.end(a)
 ```
 
-Related: `app.end`, `app.open_box`, `app.open_kind_box`, `app.set_width`
+Related: `app.end`, `app.open_box`, `app.open_kind_box`, `app.set_width`, `app.style_node`
 
 ### `app.grid_box`
 

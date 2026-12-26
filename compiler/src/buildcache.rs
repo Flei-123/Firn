@@ -10,7 +10,10 @@ const MAGIC: &str = "FIRNCACHE1";
 const OBJECT_MAGIC: &str = "FIRNOBJECT1";
 const DEFAULT_MAX_MB: u64 = 512;
 const STALE_TMP: Duration = Duration::from_secs(3600);
-const EXCLUDED_ENV: [&str; 4] = ["FIRN_CACHE_DIR", "FIRN_CACHE_MAX_MB", "FIRN_NO_CACHE", "FIRN_CACHE_LOG"];
+// Switches that change how the cache works, never what the compiler writes.
+const EXCLUDED_ENV: [&str; 6] = [
+    "FIRN_CACHE_DIR", "FIRN_CACHE_MAX_MB", "FIRN_NO_CACHE", "FIRN_CACHE_LOG", "FIRN_FNCACHE", "FIRN_FNCACHE_VERIFY",
+];
 
 static TAINT: AtomicBool = AtomicBool::new(false);
 static INPUTS: Mutex<Vec<Input>> = Mutex::new(Vec::new());
@@ -255,6 +258,15 @@ pub fn key(args: &[String], files: &[SourceFile], manifests: &[String]) -> Optio
     Some(h.hex())
 }
 
+/// Names the function cache file of a build (`fncache/pack.rs`): everything but
+/// the sources, so that an edited program finds its functions again.
+pub fn function_key(args: &[String], manifests: &[String]) -> Option<String> {
+    let mut h = base_hasher(args)?;
+    push_field(&mut h, "functions", b"1");
+    push_manifests(&mut h, manifests);
+    Some(h.hex())
+}
+
 pub fn resolve_key(args: &[String], manifests: &[String]) -> Option<String> {
     let mut h = base_hasher(args)?;
     push_field(&mut h, "resolve", b"1");
@@ -270,7 +282,7 @@ fn entry_path(dir: &Path, key: &str) -> PathBuf {
     objects_dir(dir).join(format!("{}.fc", key))
 }
 
-fn fast_sum(data: &[u8]) -> u64 {
+pub(crate) fn fast_sum(data: &[u8]) -> u64 {
     let mut h: u64 = 0x9E37_79B9_7F4A_7C15 ^ data.len() as u64;
     let mut chunks = data.chunks_exact(8);
     for c in chunks.by_ref() {

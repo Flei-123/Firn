@@ -33,6 +33,9 @@ pub fn first(text: &str) -> Option<(String, u32, u32)> {
     scan(text).into_iter().next()
 }
 
-pub fn last(text: &str) -> Option<(String, u32, u32)> {
-    scan(text).into_iter().last()
+// The call stack below a panic names a place per frame; the failing statement is in the
+// panic line itself.
+pub fn of_abort(stderr: &str) -> Option<(String, u32, u32)> {
+    let panic_line = stderr.lines().rfind(|l| l.starts_with("panic: "));
+    scan(panic_line.unwrap_or(stderr)).into_iter().last()
 }

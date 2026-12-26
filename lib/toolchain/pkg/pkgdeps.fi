@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MPL-2.0
+// `firn.deps`: one row per git dependency, `NAME URL REF COMMIT TREE-SHA256`.
+// REF is a branch, tag or commit, or `@REQ` for a dependency from the index.
+import std.fs
+import std.pystr
+import toolchain.tcargs
+import toolchain.pkg.pkgsys
+import toolchain.pkg.pkgname
+
+export { DEPS_FILE, DEPS_DIR, NO_VALUE, Row, Rows, read, find, put, drop, checkout_of }
+
+const DEPS_FILE: str = "firn.deps"
+const DEPS_DIR: str = ".firn/deps"
+const NO_VALUE: str = "-"
+
+struct Row {
+    name: str,
+    url: str,
+    reference: str,
+    rev: str,
+    hash: str,
+}
+
+struct Rows {
+    list: Vec[Row],
+    // Set when a row is not safe to use; `list` is then incomplete.
+    err: str,
+}
+
+fn checkout_of(dir: str, name: str) -> str {
+    return pkgsys.join(dir, DEPS_DIR + "/" + name)
+}
+
+fn value_or_none(w: *mut Vec[str], i: usize) -> str {
+    let v: str = tcargs.arg(w, i)
+    if v.length() == 0 {
+        return NO_VALUE
+    }
+    return v
+}
+
+fn row_problem(r: *Row) -> str {
+    unsafe {
+        if !pkgname.name_ok((*r).name) {
+            return "bad package name '" + (*r).name + "': " + pkgname.name_rule()
+        }
+        if !pkgname.url_ok((*r).url) {
+            return "unsupported URL for '" + (*r).name + "': " + (*r).url
+        }
+        var reference: str = (*r).reference
+        if pystr.startswith(reference, "@") {
+            reference = NO_VALUE
+        }
+        if reference != NO_VALUE && !pkgname.ref_ok(reference) {
+            return "bad ref for '" + (*r).name + "': " + reference
+        }
+        let pinned_ok: bool = (*r).rev == NO_VALUE || pkgname.rev_ok((*r).rev)
+        if !pinned_ok || ((*r).hash != NO_VALUE && !pkgname.hash_ok((*r).hash)) {
+            return "bad commit or checksum for '" + (*r).name + "'"
+        }
+        return ""
+    }
+}
+
+fn read(dir: str) -> Rows {
+    var rows: Rows = Rows { list: vec_new[Row](), err: "" }
+    let file: str = pkgsys.join(dir, DEPS_FILE)
+    var lines: Vec[str] = vec_new[str]()
+    pkgsys.read_lines(file, &lines)
+    for i in 0..tcargs.count(&lines) {
+        var w: Vec[str] = vec_new[str]()
+        pkgsys.words(tcargs.arg(&lines, i), &w)
+        if tcargs.count(&w) >= 2 && rows.err.length() == 0 {
+            let r: Row = Row {
+                name: tcargs.arg(&w, 0), url: tcargs.arg(&w, 1), reference: value_or_none(&w, 2),
+                rev: value_or_none(&w, 3), hash: value_or_none(&w, 4),
+            }
+            rows.err = row_problem(&r)
+            if rows.err.length() == 0 {
+                vec_push[Row](&rows.list, r)
+            } else {
+                rows.err = file + ": " + rows.err
+            }
+        }
+        vec_free[str](&w)
+    }
+    vec_free[str](&lines)
+    return rows
+}
+
+// Index of the row for `name`, or the number of rows.
+fn find(rows: *mut Rows, name: str) -> usize {
+    unsafe {
+        let n: usize = vec_len[Row](&(*rows).list)
+        for i in 0..n {
+            if (*vec_elem_ptr[Row](&(*rows).list, i)).name == name {
+                return i
+            }
+        }
+        return n
+    }
+}
+
+fn line_of(r: *Row) -> str {
+    unsafe {
+        return (*r).name + " " + (*r).url + " " + (*r).reference + " " + (*r).rev + " " + (*r).hash
+    }
+}
+
+// Writes the rows sorted, so equal dependencies give equal files; no rows, no file.
+fn save(dir: str, lines: *mut Vec[str]) -> bool {
+    let file: str = pkgsys.join(dir, DEPS_FILE)
+    if tcargs.count(lines) == 0 {
+        let gone: bool = fs.remove(file) catch false
+        return gone || !fs.exists(file)
+    }
+    pystr.sorted_set(lines)
+    return pkgsys.write_text(file, pystr.join(lines, "\n") + "\n")
+}
+
+fn rewrite(dir: str, name: str, added: str) -> bool {
+    var rows: Rows = read(dir)
+    if rows.err.length() > 0 {
+        return false
+    }
+    var lines: Vec[str] = vec_new[str]()
+    for i in 0..vec_len[Row](&rows.list) {
+        let r: *mut Row = vec_elem_ptr[Row](&rows.list, i)
+        unsafe {
+            if (*r).name != name {
+                vec_push[str](&lines, line_of(r))
+            }
+        }
+    }
+    if added.length() > 0 {
+        vec_push[str](&lines, added)
+    }
+    let ok: bool = save(dir, &lines)
+    vec_free[str](&lines)
+    vec_free[Row](&rows.list)
+    return ok
+}
+
+fn put(dir: str, r: *Row) -> bool {
+    unsafe {
+        return rewrite(dir, (*r).name, line_of(r))
+    }
+}
+
+fn drop(dir: str, name: str) -> bool {
+    return rewrite(dir, name, "")
+}

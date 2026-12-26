@@ -28,16 +28,16 @@ import ast
 import err
 import gc
 
-export { Types, types_new, types_free, types_resolve, types_unknown, types_unknown_te, types_unknown_first,
+export { Types, types_new, types_free, types_resolve, types_resolve_structs, types_resolve_signatures, types_unknown, types_unknown_te, types_unknown_first,
     K_I8, K_I16, K_I32, K_I64, K_U8, K_U16, K_U32, K_U64,
-    K_USIZE, K_ISIZE, K_BOOL, K_F64, K_F32, K_PTR, K_ARR, K_STRUCT, K_VOID, K_ERROR,
+    K_USIZE, K_ISIZE, K_BOOL, K_F64, K_F32, K_PTR, K_ARR, K_STRUCT, K_VOID, K_ERROR, K_CHAR,
     K_FN, fn_ty_new, fn_ty_len, fn_ty_param,
     ty_kind, ty_a, ty_n, size_of, alignment_of, round_up,
     class_of, needs_sret, is_aggregate, word_class, W_INT, W_SSE,
     st_count, st_name, st_size, st_alignment, st_foff, st_flen,
     sf_name, sf_ty, sf_offset, ty_the_root, ret_ty_the_func,
     param_ty_resolved, CLASS_MEM,
-    new_ty, resolve, ty_equal, compatible, is_int, is_ptr,
+    new_ty, resolve, ty_equal, compatible, is_int, is_ptr, is_reference,
     is_sign, bits_of, name_of, struct_index, base_ty,
     base_ty_name, st_field_ty,
     STR_INDEX, str_is_view, str_same_view, str_like, str_is_builtin, str_receiver_fits,
@@ -71,6 +71,8 @@ const K_ERROR: u32 = 17
 // address of a FUNCTION RECORD whose word 0 holds the code address.
 //   a = result type   n = index into `ft_off`/`ft_len` (the parameter list)
 const K_FN: u32 = 18
+// `char`: four octets like `u32`, its own kind without arithmetic (types.rs::Type::Char).
+const K_CHAR: u32 = 19
 
 // The largest aggregate that is still passed in registers.
 const MAX_REGISTER_AGGREGATE: u64 = 16
@@ -258,7 +260,7 @@ fn size_of(t: *mut Types, i: u32) -> u64 {
     let k: u32 = ty_kind(t, i)
     if k == K_I8 || k == K_U8 || k == K_BOOL { return 1 }
     if k == K_I16 || k == K_U16 { return 2 }
-    if k == K_I32 || k == K_U32 || k == K_F32 { return 4 }
+    if k == K_I32 || k == K_U32 || k == K_F32 || k == K_CHAR { return 4 }
     if k == K_I64 || k == K_U64 || k == K_USIZE || k == K_ISIZE { return 8 }
     if k == K_F64 { return 8 }
     if k == K_PTR { return 8 }
@@ -423,7 +425,7 @@ fn base_ty(it: *mut intern.Interner, nr: u32) -> i32 {
         if key == 1735290732 { return 3 }
         if key == 1702132066 { return 4 }
         if key == 1953393013 { return 6 }
-        if key == 1918986339 { return 6 }
+        if key == 1918986339 { return 19 }
         return -1
     }
     if n == 5 {
@@ -475,6 +477,10 @@ fn canon_str(it: *mut intern.Interner, nr: u32) -> u32 {
 // (`impl Ord for i32` creates `i32__less`). For that the receiver type
 // of a method call has to become a name again.
 fn base_ty_name(it: *mut intern.Interner, k: u32) -> u32 {
+    if k == K_CHAR {
+        var ch: [u8; 4] = "char"
+        unsafe { return intern.intern_number(it, (&ch[0]) as u64, 4) as u32 }
+    }
     var tab: [u8; 54] = "i8|i16|i32|i64|u8|u16|u32|u64|usize|isize|bool|f64|f32"
     var idx: usize = 0
     var nr: u32 = 0
@@ -853,6 +859,13 @@ fn size_request(t: *mut Types, b: *mut ast.Tree, it: *mut intern.Interner,
 
 // Creates layout and calling convention for the whole program.
 fn types_resolve(t: *mut Types, b: *mut ast.Tree, it: *mut intern.Interner) {
+    types_resolve_structs(t, b, it)
+    types_resolve_signatures(t, b, it)
+}
+
+// The first half. Enum layouts (`pattern.pat_layout`) have to happen between
+// the two: a signature like `E!Enum` or `(Enum, u32)` needs their size.
+fn types_resolve_structs(t: *mut Types, b: *mut ast.Tree, it: *mut intern.Interner) {
     unsafe {
         // 1. Register the structs -- only after that can a field point to one
         //    of them. The order matters: a struct may contain one that was
@@ -899,8 +912,13 @@ fn types_resolve(t: *mut Types, b: *mut ast.Tree, it: *mut intern.Interner) {
             // success type of a union may be a struct (signatures, bodies).
             err.error_structphase((*t).feh, false)
         }
-        // 3. Function signatures.
-        i = 0
+    }
+}
+
+// The second half: function signatures.
+fn types_resolve_signatures(t: *mut Types, b: *mut ast.Tree, it: *mut intern.Interner) {
+    unsafe {
+        var i: usize = 0
         while i < ast.fn_count(b) {
             let poff: u32 = vec_len[u32](&(*t).fn_ptyp) as u32
             var k: u32 = 0
@@ -932,6 +950,11 @@ fn is_ptr(t: *mut Types, i: u32) -> bool {
     return ty_kind(t, i) == K_PTR
 }
 
+// A `&T`: a pointer the borrow check follows, read without `unsafe`.
+fn is_reference(t: *mut Types, i: u32) -> bool {
+    return ty_kind(t, i) == K_PTR && ty_n(t, i) == ast.PTR_REF
+}
+
 fn is_sign(t: *mut Types, i: u32) -> bool {
     let k: u32 = ty_kind(t, i)
     return k == K_I8 || k == K_I16 || k == K_I32 || k == K_I64 || k == K_ISIZE
@@ -941,7 +964,7 @@ fn bits_of(t: *mut Types, i: u32) -> u32 {
     let k: u32 = ty_kind(t, i)
     if k == K_I8 || k == K_U8 || k == K_BOOL { return 8 }
     if k == K_I16 || k == K_U16 { return 16 }
-    if k == K_I32 || k == K_U32 { return 32 }
+    if k == K_I32 || k == K_U32 || k == K_CHAR { return 32 }
     if k == K_I64 || k == K_U64 || k == K_USIZE || k == K_ISIZE { return 64 }
     if k == K_PTR { return 64 }
     if k == K_FN { return 64 }
@@ -1160,7 +1183,11 @@ fn name_of(t: *mut Types, it: *mut intern.Interner, b: *mut rt.Buf, i: u32) {
                     return
                 }
             }
-            rt.buf_push(b, 42 as u8)
+            if ty_n(t, i) == ast.PTR_REF {
+                rt.buf_push(b, 38 as u8)
+            } else {
+                rt.buf_push(b, 42 as u8)
+            }
             if ty_n(t, i) == 1 {
                 var m: [u8; 4] = "mut "
                 rt.buf_push_bytes(b, (&m[0]) as u64, 4)
@@ -1211,6 +1238,11 @@ fn name_of(t: *mut Types, it: *mut intern.Interner, b: *mut rt.Buf, i: u32) {
         if k == K_ERROR {
             var f: [u8; 7] = "<error>"
             rt.buf_push_bytes(b, (&f[0]) as u64, 7)
+            return
+        }
+        if k == K_CHAR {
+            var cn: [u8; 4] = "char"
+            rt.buf_push_bytes(b, (&cn[0]) as u64, 4)
             return
         }
         var tab: [u8; 54] = "i8|i16|i32|i64|u8|u16|u32|u64|usize|isize|bool|f64|f32"

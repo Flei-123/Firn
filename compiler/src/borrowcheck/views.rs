@@ -1,158 +1,338 @@
-use super::path::{arg_path, place_path, place_root};
+//! Which owners the value of an expression looks into.
+
+use super::flow::Flow;
+use super::path::{arg_path, covers, place_path, root_of, ELEMENT};
 use super::state::{Origin, State, Target};
-use crate::ast::{BinOp, Expr, ExprKind, UnOp};
+use super::summary::parameter_of;
+use crate::ast::{BinOp, Expr, ExprKind, LambdaDecl, UnOp};
 use crate::diag::Span;
-use crate::fx::HashMap;
-use crate::sema::FnSig;
-use crate::types::{Type, TypeCtx};
+use crate::refparam::walk_exprs;
+use crate::types::Type;
 
-const VIEW_FNS: &[&str] = &["rt__buf_str", "rt__buf_data", "rt__buf_ptr"];
-const VIEW_GENERIC_FNS: &[&str] = &["vec_ptr__", "vec_elem_ptr__"];
 const POINTER_FIELDS: &[&str] = &["ptr", "p"];
-const LENGTH_FIELDS: &[&str] = &["len", "n", "cap"];
 
-pub(super) struct Types<'a> {
-    pub tcx: &'a TypeCtx,
-    pub fns: &'a HashMap<String, FnSig>,
-    pub tys: &'a [Type],
+/// Each owner once; the first one found names the take position.
+pub(super) fn unite(mut into: Vec<Origin>, more: Vec<Origin>) -> Vec<Origin> {
+    for o in more {
+        if !into.iter().any(|a| a.owner == o.owner && a.target == o.target) {
+            into.push(o);
+        }
+    }
+    into
 }
 
-impl<'a> Types<'a> {
-    pub fn of(&self, e: &Expr) -> Option<&'a Type> {
-        self.tys.get(e.id as usize)
+impl Flow<'_> {
+    /// The owner name of a path: what a parameter leads to is named by its number.
+    pub(super) fn owner_of(&self, path: &str, st: &State) -> String {
+        let root = root_of(path);
+        let seed = st.exact(root).find(|e| e.origin.target == Target::Value && e.origin.symbolic());
+        match seed {
+            Some(en) => format!("{}{}", en.origin.owner, &path[root.len()..]),
+            None => path.to_string(),
+        }
     }
 
-    fn struct_name(&self, e: &Expr) -> Option<&'a str> {
-        let t = match self.of(e)? {
-            Type::Ptr { inner, .. } => &**inner,
-            t => t,
-        };
-        match t {
-            Type::Struct(i) => self.tcx.structs.get(*i).map(|s| s.name.as_str()),
+    /// What the value stored at `path` looks into: itself, its parts and, for a
+    /// view, the aggregate it is a part of.
+    pub(super) fn read(&self, path: &str, holds_view: bool, st: &State) -> Vec<Origin> {
+        self.read_parts(path, holds_view, true, st)
+    }
+
+    /// What the value of `e`, stored at `path`, looks into. What lies below the
+    /// name of a pointer is stored in the object it points at: that is no target
+    /// of the pointer, and taking it for one invents paths that nest without end.
+    fn value_at(&self, e: &Expr, path: &str, holds_view: bool, st: &State) -> Vec<Origin> {
+        let is_pointer = matches!(self.ty.of(e), Some(Type::Ptr { .. }));
+        self.read_parts(path, holds_view, !is_pointer, st)
+    }
+
+    fn read_parts(&self, path: &str, holds_view: bool, with_parts: bool, st: &State) -> Vec<Origin> {
+        let mut out = Vec::new();
+        for en in &st.entries {
+            if en.name == path || (with_parts && covers(path, &en.name)) {
+                out = unite(out, vec![en.origin.clone()]);
+            } else if holds_view && covers(&en.name, path) {
+                let mut o = en.origin.clone();
+                if o.symbolic() {
+                    o.owner.push_str(&path[en.name.len()..]);
+                    o.target = Target::Content;
+                }
+                out = unite(out, vec![o]);
+            }
+        }
+        out
+    }
+
+    fn is_pointer_param(&self, owner: &str) -> bool {
+        parameter_of(owner).is_some_and(|(n, rest)| rest.is_empty() && self.frame.pointer.get(n) == Some(&true))
+    }
+
+    /// The objects a pointer value points at, as paths.
+    pub(super) fn pointees(&mut self, e: &Expr, st: &State) -> Vec<String> {
+        let found = self.origins(e, st);
+        found
+            .into_iter()
+            .map(|o| match o.target {
+                Target::Buffer => format!("{}{ELEMENT}", o.owner),
+                _ => o.owner,
+            })
+            .collect()
+    }
+
+    /// What is stored in the objects at `paths`.
+    pub(super) fn contents(&self, paths: &[String], take: Span, st: &State) -> Vec<Origin> {
+        let mut out = Vec::new();
+        for p in paths {
+            let found = if p.starts_with('#') {
+                vec![Origin::new(p.clone(), Target::Content, take)]
+            } else {
+                self.read(p, true, st)
+            };
+            out = unite(out, found);
+        }
+        out
+    }
+
+    /// A view into the buffer that the place at `path` owns.
+    pub(super) fn buffer_of(&self, path: &str, take: Span, st: &State) -> Vec<Origin> {
+        let mut through: Vec<Origin> = Vec::new();
+        let mut views: Vec<Origin> = Vec::new();
+        for en in st.exact(path) {
+            match en.origin.target {
+                // `let p = &b`: the buffer belongs to `b`, not to `p`.
+                Target::Place => through.push(Origin::new(en.origin.owner.clone(), Target::Buffer, take)),
+                Target::Value if en.origin.symbolic() => {
+                    through.push(Origin::new(en.origin.owner.clone(), Target::Buffer, take));
+                    // A by-value parameter may itself be a view; behind a pointer only
+                    // the object's buffer is meant.
+                    if !self.is_pointer_param(&en.origin.owner) {
+                        views.push(en.origin.clone());
+                    }
+                }
+                _ => views.push(en.origin.clone()),
+            }
+        }
+        if through.is_empty() && views.is_empty() {
+            through.push(Origin::new(self.owner_of(path, st), Target::Buffer, take));
+        }
+        unite(through, views)
+    }
+
+    /// What `&inner` looks into.
+    pub(super) fn address(&mut self, inner: &Expr, take: Span, st: &State) -> Vec<Origin> {
+        match &inner.kind {
+            ExprKind::Ident(n) => {
+                let mut out = vec![Origin::new(self.owner_of(n, st), Target::Place, take)];
+                // `&s` of a view `s` leads into the buffer as well (`&v[a..b]`
+                // is `let s = v[a..b]` and `&s`).
+                if self.ty.is_struct(inner) {
+                    let behind = st.exact(n).filter(|e| e.origin.target == Target::Buffer);
+                    out = unite(out, behind.map(|e| e.origin.clone()).collect());
+                }
+                out
+            }
+            ExprKind::Field(b, f, _) => self.field_address(b, f, take, st),
+            ExprKind::Index(b, _) if self.ty.owns_buffer(b) => match arg_path(b) {
+                Some(p) => self.buffer_of(&p, take, st),
+                None => self.origins(b, st),
+            },
+            ExprKind::Index(b, _) => match self.ty.of(b) {
+                Some(Type::Array(..)) => self.address(b, take, st),
+                _ => self.origins(b, st),
+            },
+            ExprKind::Unary(UnOp::Deref, b) => self.origins(b, st),
+            _ => Vec::new(),
+        }
+    }
+
+    /// `(*p).f` is a part of what `p` points at, the same place as `p.f`: the
+    /// pointer such a field is reached through.
+    fn pointer_base<'e>(&self, base: &'e Expr) -> Option<&'e Expr> {
+        match &base.kind {
+            ExprKind::Unary(UnOp::Deref, p) => Some(p),
+            _ if matches!(self.ty.of(base), Some(Type::Ptr { .. })) => Some(base),
             _ => None,
         }
     }
 
-    fn owns_buffer(&self, e: &Expr) -> bool {
-        self.struct_name(e).is_some_and(|n| n.starts_with("Vec__") || n == "rt__Buf")
-    }
-
-    fn is_str(&self, e: &Expr) -> bool {
-        self.of(e).is_some_and(crate::strtype::is_str_like)
-    }
-
-    pub fn is_struct(&self, e: &Expr) -> bool {
-        matches!(self.of(e), Some(Type::Struct(_)))
-    }
-
-    /// `s.n`, `v.len`: reading the length of a stale view touches no memory.
-    pub fn is_length_read(&self, e: &Expr) -> bool {
-        match &e.kind {
-            ExprKind::Field(b, f, _) => LENGTH_FIELDS.contains(&f.as_str()) && self.is_struct(b),
-            _ => false,
-        }
-    }
-
-    fn is_vec_slice(&self, name: &str, args: &[Expr]) -> bool {
-        match args.first().and_then(|a| self.of(a)) {
-            Some(t) => crate::foreach::is_vec_slice(self.tcx, self.fns, name, t, args.len()),
-            None => false,
-        }
-    }
-}
-
-fn buffer_of(owner: Option<String>, take: Span, st: &State) -> Option<Origin> {
-    let owner = owner?;
-    match st.find(&owner) {
-        // `let p = &b`: the buffer belongs to `b`, not to `p`.
-        Some(en) if en.origin.target == Target::Place => {
-            Some(Origin { owner: en.origin.owner.clone(), target: Target::Buffer, take, dead: None })
-        }
-        Some(en) => Some(en.origin.clone()),
-        None => Some(Origin { owner, target: Target::Buffer, take, dead: None }),
-    }
-}
-
-/// What the address of `e` points into, when a heap buffer lies on the way.
-fn inside_buffer(e: &Expr, take: Span, ty: &Types, st: &State) -> Option<Origin> {
-    match &e.kind {
-        ExprKind::Field(b, ..) => match ty.of(b) {
-            Some(Type::Ptr { .. }) => origin(b, ty, st),
-            _ => inside_buffer(b, take, ty, st),
-        },
-        ExprKind::Index(b, _) if ty.owns_buffer(b) => buffer_of(arg_path(b), take, st),
-        ExprKind::Index(b, _) => match ty.of(b) {
-            Some(Type::Array(..)) => inside_buffer(b, take, ty, st),
-            _ => origin(b, ty, st),
-        },
-        ExprKind::Unary(UnOp::Deref, b) => origin(b, ty, st),
-        _ => None,
-    }
-}
-
-/// `&s` of a view `s` leads into the buffer as well (`&v[a..b]` is `let s = v[a..b]` and `&s`).
-fn view_behind(e: &Expr, ty: &Types, st: &State) -> Option<Origin> {
-    let ExprKind::Ident(q) = &e.kind else { return None };
-    st.find(q).filter(|en| ty.is_struct(e) && en.origin.target == Target::Buffer).map(|en| en.origin.clone())
-}
-
-fn address_of(e: &Expr, inner: &Expr, ty: &Types, st: &State) -> Option<Origin> {
-    if let Some(o) = inside_buffer(inner, e.span, ty, st).or_else(|| view_behind(inner, ty, st)) {
-        return Some(o);
-    }
-    match place_root(inner) {
-        Some((_, false)) => Some(Origin {
-            owner: place_path(inner).or_else(|| place_root(inner).map(|r| r.0.to_string()))?,
-            target: Target::Place,
-            take: e.span,
-            dead: None,
-        }),
-        _ => None,
-    }
-}
-
-fn from_call(e: &Expr, name: &str, args: &[Expr], ty: &Types, st: &State) -> Option<Origin> {
-    let first = args.first()?;
-    if VIEW_FNS.contains(&name) || VIEW_GENERIC_FNS.iter().any(|p| name.starts_with(p)) {
-        return buffer_of(arg_path(first), e.span, st);
-    }
-    if ty.is_vec_slice(name, args) {
-        return buffer_of(arg_path(first), e.span, st);
-    }
-    if crate::impls::method_name(name) == Some("slice") && ty.is_str(first) {
-        return origin(first, ty, st);
-    }
-    None
-}
-
-/// The place or buffer the value of `e` points into, if that is known.
-pub(super) fn origin(e: &Expr, ty: &Types, st: &State) -> Option<Origin> {
-    match &e.kind {
-        ExprKind::Cast(inner, _) => origin(inner, ty, st),
-        // Joining two strings copies them into a new one.
-        ExprKind::Binary(BinOp::Add, ..) if ty.is_str(e) => None,
-        ExprKind::Binary(BinOp::Add, a, b) => origin(a, ty, st).or_else(|| origin(b, ty, st)),
-        ExprKind::Binary(BinOp::Sub, a, b) => match (origin(a, ty, st), origin(b, ty, st)) {
-            // The difference of two addresses is an offset, not an address.
-            (Some(_), Some(_)) => None,
-            (a, b) => a.or(b),
-        },
-        ExprKind::Unary(UnOp::AddrOf | UnOp::InoutOf, inner) => address_of(e, inner, ty, st),
-        ExprKind::Ident(q) => st.find(q).map(|en| en.origin.clone()),
-        ExprKind::IfElse(_, a, b) => origin(a, ty, st).or_else(|| origin(b, ty, st)),
-        ExprKind::Field(b, f, _) if POINTER_FIELDS.contains(&f.as_str()) => {
-            if ty.owns_buffer(b) {
-                buffer_of(arg_path(b), e.span, st)
-            } else if ty.is_str(b) {
-                origin(b, ty, st)
-            } else {
-                None
+    fn field_address(&mut self, base: &Expr, field: &str, take: Span, st: &State) -> Vec<Origin> {
+        let pointer = self.pointer_base(base);
+        let through_pointer = pointer.is_some();
+        let mut found = match pointer {
+            Some(p) => self.origins(p, st),
+            None => self.address(base, take, st),
+        };
+        for o in &mut found {
+            if o.target == Target::Place || (through_pointer && o.target == Target::Value) {
+                o.owner = format!("{}.{field}", o.owner);
+                o.target = Target::Place;
+                o.take = take;
             }
         }
-        ExprKind::StructLit(_, fields, _) if ty.is_str(e) => {
-            fields.iter().find_map(|(_, v, _)| origin(v, ty, st))
-        }
-        ExprKind::Call(name, args, _) => from_call(e, name, args, ty, st),
-        _ => None,
+        found
     }
+
+    fn field(&mut self, e: &Expr, base: &Expr, field: &str, st: &State) -> Vec<Origin> {
+        if POINTER_FIELDS.contains(&field) && self.ty.owns_buffer(base) {
+            return match arg_path(base) {
+                Some(p) => self.buffer_of(&p, e.span, st),
+                None => self.origins(base, st),
+            };
+        }
+        if POINTER_FIELDS.contains(&field) && self.ty.is_str(base) {
+            return self.origins(base, st);
+        }
+        if !self.ty.expr_holds_address(e) || self.ty.is_length_read(e) {
+            return Vec::new();
+        }
+        let holds_view = self.ty.expr_holds_view(e);
+        // Loading through a pointer copies what is stored there; the value does
+        // not look into the buffer the pointer itself points into.
+        if let Some(pointer) = self.pointer_base(base) {
+            if !holds_view {
+                return Vec::new();
+            }
+            let paths: Vec<String> = self.pointees(pointer, st).iter().map(|p| format!("{p}.{field}")).collect();
+            return self.contents(&paths, e.span, st);
+        }
+        match place_path(e) {
+            Some(p) => self.value_at(e, &p, holds_view, st),
+            None => self.origins(base, st),
+        }
+    }
+
+    fn element(&mut self, e: &Expr, base: &Expr, st: &State) -> Vec<Origin> {
+        if !self.ty.expr_holds_view(e) {
+            return Vec::new();
+        }
+        if matches!(self.ty.of(base), Some(Type::Ptr { .. })) {
+            let paths = self.pointees(base, st);
+            return self.contents(&paths, e.span, st);
+        }
+        let owns = self.ty.owns_buffer(base);
+        match place_path(base) {
+            Some(p) if owns => self.stored_elements(&p, e.span, st),
+            Some(p) => self.read(&p, true, st),
+            None => {
+                let found = self.origins(base, st);
+                if owns {
+                    self.elements_of(found, e.span, st)
+                } else {
+                    found
+                }
+            }
+        }
+    }
+
+    /// What the elements of the container at `path` look into: what was stored
+    /// in them, and for a slice what the sliced container stores.
+    fn stored_elements(&mut self, path: &str, take: Span, st: &State) -> Vec<Origin> {
+        let inside = format!("{path}{ELEMENT}");
+        let mut out = Vec::new();
+        let mut views = Vec::new();
+        for en in &st.entries {
+            if covers(&inside, &en.name) {
+                out = unite(out, vec![en.origin.clone()]);
+            } else if en.name == path {
+                views.push(en.origin.clone());
+            } else if covers(&en.name, path) {
+                let mut o = en.origin.clone();
+                if o.symbolic() {
+                    o.owner.push_str(&inside[en.name.len()..]);
+                    o.target = Target::Content;
+                }
+                out = unite(out, vec![o]);
+            }
+        }
+        let viewed = self.elements_of(views, take, st);
+        unite(out, viewed)
+    }
+
+    /// A slice holds `found`; its elements are copies of what the owner stores.
+    pub(super) fn elements_of(&mut self, found: Vec<Origin>, take: Span, st: &State) -> Vec<Origin> {
+        let mut out = Vec::new();
+        for o in found {
+            let more = match o.target {
+                Target::Buffer => self.contents(&[format!("{}{ELEMENT}", o.owner)], take, st),
+                Target::Value if o.symbolic() => {
+                    vec![Origin::new(format!("{}{ELEMENT}", o.owner), Target::Content, take)]
+                }
+                _ => vec![o],
+            };
+            out = unite(out, more);
+        }
+        out
+    }
+
+    /// A closure copies what it captures, and with that what those look into.
+    pub(super) fn captured(&mut self, d: &LambdaDecl, st: &State) -> Vec<Origin> {
+        let mut out = Vec::new();
+        for name in captured_names(d) {
+            if st.has_root(&name) {
+                out = unite(out, self.read(&name, false, st));
+            }
+        }
+        out
+    }
+
+    /// The owners the value of `e` looks into.
+    pub(super) fn origins(&mut self, e: &Expr, st: &State) -> Vec<Origin> {
+        match &e.kind {
+            ExprKind::Cast(inner, _) => self.origins(inner, st),
+            // Joining two strings copies them into a new one.
+            ExprKind::Binary(BinOp::Add, ..) if self.ty.is_str(e) => Vec::new(),
+            // Offsets and alignment masks keep pointing into the same owner.
+            ExprKind::Binary(BinOp::Add | BinOp::AddWrap | BinOp::AddSat | BinOp::And | BinOp::Or, a, b) => {
+                unite(self.origins(a, st), self.origins(b, st))
+            }
+            ExprKind::Binary(BinOp::Sub | BinOp::SubWrap | BinOp::SubSat, a, b) => {
+                let (a, b) = (self.origins(a, st), self.origins(b, st));
+                match (a.is_empty(), b.is_empty()) {
+                    // The difference of two addresses is an offset, not an address.
+                    (false, false) => Vec::new(),
+                    (false, true) => a,
+                    _ => b,
+                }
+            }
+            ExprKind::Unary(UnOp::AddrOf | UnOp::InoutOf, inner) => self.address(inner, e.span, st),
+            ExprKind::Unary(UnOp::Deref, b) if self.ty.expr_holds_view(e) => {
+                let paths = self.pointees(b, st);
+                self.contents(&paths, e.span, st)
+            }
+            ExprKind::Ident(q) => self.value_at(e, q, false, st),
+            ExprKind::Field(b, f, _) => self.field(e, b, f, st),
+            ExprKind::Index(b, _) => self.element(e, b, st),
+            ExprKind::IfElse(_, a, b) => unite(self.origins(a, st), self.origins(b, st)),
+            ExprKind::StructLit(_, fields, _) => fields.iter().fold(Vec::new(), |acc, (f, v, _)| {
+                if self.ty.is_handover(e, f, v) {
+                    return acc;
+                }
+                unite(acc, self.origins(v, st))
+            }),
+            ExprKind::ArrayLit(items) => {
+                items.iter().fold(Vec::new(), |acc, v| unite(acc, self.origins(v, st)))
+            }
+            ExprKind::ArrayRepeat(v, _) => self.origins(v, st),
+            ExprKind::Lambda(d) => self.captured(d, st),
+            ExprKind::Call(name, args, _) => self.call_result(e, name, args, st),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Names a closure body reads that are not its own parameters.
+pub(super) fn captured_names(d: &LambdaDecl) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |n: &String| {
+        if !d.params.iter().any(|p| &p.name == n) && !out.contains(n) {
+            out.push(n.clone());
+        }
+    };
+    walk_exprs(&d.body, &mut |x| match &x.kind {
+        ExprKind::Ident(n) => add(n),
+        ExprKind::Call(n, ..) => add(n),
+        ExprKind::Lambda(inner) => captured_names(inner).iter().for_each(&mut add),
+        _ => {}
+    });
+    out
 }

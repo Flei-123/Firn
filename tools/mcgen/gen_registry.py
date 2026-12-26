@@ -203,7 +203,7 @@ def generate(data_dir, version, out_path):
     w('const REG_BLOB: str = "%s"' % lit_string(blob))
     w("")
     w("fn registry_make() -> mc_registry.Registry {")
-    w("    return mc_registry.registry_open(REG_BLOB.p as u64)")
+    w("    unsafe { return mc_registry.registry_open(REG_BLOB.p as u64) }")
     w("}")
     with open(out_path, "w") as fh:
         fh.write("\n".join(L) + "\n")

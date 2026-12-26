@@ -17,7 +17,7 @@ ROOT = unsafe_mark.ROOT
 SCOPES = ("tests", "examples")
 # Frozen by sha256 (tools/stability): they prove that unmarked programs keep building.
 FROZEN = os.path.join("tests", "stable") + os.sep
-SITE = re.compile(r"^(.*?):(\d+):\d+: warning: ")
+SITE = re.compile(r"^(.*?):(\d+):\d+: warning\[F0450\]: ")
 ARROW = re.compile(r"^\s*--> (.*?):\d+:\d+")
 JOBS = int(os.environ.get("JOBS", "4"))
 

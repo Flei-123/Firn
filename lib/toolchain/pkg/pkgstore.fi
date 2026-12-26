@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MPL-2.0
+// The download cache: one bare mirror per URL under `<cache>/git`, and checkouts
+// written from it. Only this module runs `git` against package sources.
+import std.fs
+import std.fsx
+import std.hashfile
+import std.pystr
+import toolchain.tcargs
+import toolchain.pkg.pkgsys
+
+export { mirror_dir, url_key, sync, rev_of, has, checkout }
+
+// Same directory names as the earlier shell driver, so its cache stays usable.
+const KEY_LENGTH: usize = 16
+
+fn url_key(url: str) -> str {
+    unsafe { return hashfile.hash_bytes_hex(hashfile.HASH_SHA256, url.p as u64, url.n).part(0, KEY_LENGTH) }
+}
+
+fn mirror_dir(url: str) -> str {
+    return pkgsys.join(pkgsys.join(pkgsys.cache_root(), "git"), url_key(url) + ".git")
+}
+
+fn git_dir_args(url: str) -> Vec[str] {
+    var args: Vec[str] = vec_new[str]()
+    vec_push[str](&args, "--git-dir=" + mirror_dir(url))
+    return args
+}
+
+fn clone(url: str, mirror: str) -> bool {
+    let part: str = mirror + ".part"
+    let cleared: bool = fs.remove_tree(part) catch false
+    var args: Vec[str] = vec_new[str]()
+    vec_push[str](&args, "clone")
+    vec_push[str](&args, "-q")
+    vec_push[str](&args, "--bare")
+    vec_push[str](&args, "--")
+    vec_push[str](&args, url)
+    vec_push[str](&args, part)
+    let cloned: bool = pkgsys.git(&args)
+    vec_free[str](&args)
+    if !cloned {
+        let removed: bool = fs.remove_tree(part) catch false
+        return false
+    }
+    return fs.rename(part, mirror) catch false
+}
+
+fn fetch(url: str) -> bool {
+    var args: Vec[str] = git_dir_args(url)
+    vec_push[str](&args, "fetch")
+    vec_push[str](&args, "-q")
+    vec_push[str](&args, "--prune")
+    vec_push[str](&args, "origin")
+    vec_push[str](&args, "+refs/heads/*:refs/heads/*")
+    vec_push[str](&args, "+refs/tags/*:refs/tags/*")
+    let ok: bool = pkgsys.git(&args)
+    vec_free[str](&args)
+    return ok
+}
+
+// Brings the mirror of `url` up to date; offline it only has to exist. "" = ok.
+fn sync(url: str) -> str {
+    let mirror: str = mirror_dir(url)
+    let offline_note: str = if pkgsys.offline() { " (offline, not in cache)" } else { "" }
+    if fs.is_dir(mirror) {
+        if pkgsys.offline() || fetch(url) {
+            return ""
+        }
+        return "cannot fetch " + url
+    }
+    if pkgsys.offline() {
+        return "cannot fetch " + url + offline_note
+    }
+    let made: bool = fs.mkdir_all(pkgsys.join(pkgsys.cache_root(), "git")) catch false
+    if clone(url, mirror) {
+        return ""
+    }
+    return "cannot fetch " + url
+}
+
+// The commit `reference` (empty: the default branch) names, or "".
+fn rev_of(url: str, reference: str) -> str {
+    var args: Vec[str] = git_dir_args(url)
+    vec_push[str](&args, "rev-parse")
+    vec_push[str](&args, "--verify")
+    vec_push[str](&args, "-q")
+    vec_push[str](&args, (if reference.length() == 0 { "HEAD" } else { reference }) + "^{commit}")
+    var rev: str = ""
+    if pkgsys.git_text(&args, "", &rev) != 0 {
+        rev = ""
+    }
+    vec_free[str](&args)
+    return rev
+}
+
+fn has(url: str, rev: str) -> bool {
+    if !fs.is_dir(mirror_dir(url)) {
+        return false
+    }
+    var args: Vec[str] = git_dir_args(url)
+    vec_push[str](&args, "cat-file")
+    vec_push[str](&args, "-e")
+    vec_push[str](&args, rev + "^{commit}")
+    let ok: bool = pkgsys.git(&args)
+    vec_free[str](&args)
+    return ok
+}
+
+fn tree_command(url: str, dest: str, index_file: str, words: str) -> bool {
+    var args: Vec[str] = git_dir_args(url)
+    vec_push[str](&args, "--work-tree=" + dest)
+    var w: Vec[str] = vec_new[str]()
+    pkgsys.words(words, &w)
+    for i in 0..tcargs.count(&w) {
+        vec_push[str](&args, tcargs.arg(&w, i))
+    }
+    var ignored: str = ""
+    let ok: bool = pkgsys.git_text(&args, index_file, &ignored) == 0
+    vec_free[str](&args)
+    vec_free[str](&w)
+    return ok
+}
+
+// Writes the files of commit `rev` into `dest`, replacing what was there. `.firn` belongs
+// to this tool and is not part of the checksum, so a committed one is never kept.
+fn checkout(url: str, rev: str, dest: str) -> bool {
+    let cleared: bool = fs.remove_tree(dest) catch false
+    let made: bool = fs.mkdir_all(dest) catch false
+    // Absolute: git enters the work tree and would look for a relative index file there.
+    let index_file: str = pkgsys.absolute(dest) + ".index"
+    var ok: bool = tree_command(url, dest, index_file, "read-tree " + rev)
+    ok = ok && tree_command(url, dest, index_file, "checkout-index -a -f")
+    let tidy: bool = fs.remove(index_file) catch false
+    let state: str = pkgsys.join(dest, ".firn")
+    if fs.exists(state) {
+        let dropped: bool = fs.remove_tree(state) catch false
+        ok = ok && !fs.exists(state)
+    }
+    return ok
+}

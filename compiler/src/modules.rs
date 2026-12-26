@@ -235,7 +235,7 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
         span: Span::none(),
     }];
     // module name -> path seen first, for the conflict check.
-    let mut names: HashMap<String, String> = HashMap::default();
+    let mut names: HashMap<(usize, String), String> = HashMap::default();
     let mut tostr_checked = false;
     loop {
     while !queue.is_empty() {
@@ -285,20 +285,20 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
         } else {
             world.package_of(&abs_file)
         };
-        // NAME CONFLICT: two different files with the same module name
-        // would fall onto the same internal renaming `module__name` and
-        // silently cover each other. Checked with a manifest only — without
-        // a manifest everything stays as before.
-        if !world.is_empty() {
+        // NAME CONFLICT (r1533): module names are unique per package, not
+        // program wide — `module_names.rs` gives the files of two packages
+        // distinct internal names. Files outside a package (libraries) and
+        // builds without a manifest are not checked.
+        if let Some(mp) = my_package {
             let mname = package::module_name(&abs_file);
-            match names.get(&mname) {
+            match names.get(&(mp, mname.clone())) {
                 Some(before) if *before != abs_file => {
                     return Err(Error::Package(package_world::text_name_clash(
                         &mname, before, &abs_file,
                     )));
                 }
                 _ => {
-                    names.insert(mname, abs_file.clone());
+                    names.insert((mp, mname), abs_file.clone());
                 }
             }
         }
@@ -357,7 +357,10 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
         implicit.push("tostr");
     }
     let user_sources = out.iter().filter(|f| !is_library_file(&f.path)).map(|f| f.src.as_str());
-    implicit.extend(crate::prelude::needed_method_modules(user_sources));
+    implicit.extend(crate::prelude::needed_method_modules(user_sources.clone()));
+    if crate::prelude::walks_sequences(user_sources) {
+        implicit.push(crate::textloop::MODULE);
+    }
     for module in implicit {
         if let Some(p) = std_module_path(&["std".to_string(), module.to_string()]) {
             queue.push(Waiting { path: p, span: Span::none() });
@@ -440,9 +443,11 @@ fn nogc_runtime(files: &[SourceFile]) -> Option<SourceFile> {
     let mut needs = false;
     let mut threads = false;
     let mut has_allocerror = false;
+    let mut has_thread_work = false;
     for f in files {
         let mut dg = Diags::new("<gc-search>", &f.src);
         let toks = lexer::lex_file_cached(&f.src, f.id, &mut dg);
+        has_thread_work |= crate::gc::source_has_thread_work(&toks);
         needs |= crate::strtype::source_uses_str(&toks);
         threads |= crate::gcfree::source_uses_threads(&toks);
         has_allocerror |= crate::gc::source_has_allocerror(&toks);
@@ -453,7 +458,7 @@ fn nogc_runtime(files: &[SourceFile]) -> Option<SourceFile> {
     Some(SourceFile {
         id: files.len() as u32,
         path: PathBuf::from(crate::gcfree::RUNTIME_PATH),
-        src: crate::gcfree::runtime_source(!has_allocerror, threads),
+        src: crate::gcfree::runtime_source(!has_allocerror, threads, !has_thread_work),
         imports: Vec::new(),
     })
 }
@@ -1049,8 +1054,8 @@ impl<'a, 'b> Renamer<'a, 'b> {
     /// qualified value; a bare `NAME` that is a `const` of THIS module (and
     /// not a local) becomes a qualified constant, so that the type check
     /// finds it under its mangled name.
-    fn rewrite_pattern(&mut self, p: &mut crate::sema_match::Pattern) {
-        use crate::sema_match::Pattern;
+    fn rewrite_pattern(&mut self, p: &mut crate::match_pattern::Pattern) {
+        use crate::match_pattern::Pattern;
         match p {
             Pattern::Const(name, span) => {
                 if let Some(n) = self.resolve(name, *span, true) {
@@ -1063,27 +1068,28 @@ impl<'a, 'b> Renamer<'a, 'b> {
                     *p = Pattern::Const(m, *span);
                 }
             }
-            Pattern::Variant { subs, .. } | Pattern::Or(subs, _) | Pattern::Tuple(subs, _) => {
-                for s in subs.iter_mut() {
-                    self.rewrite_pattern(s);
+            Pattern::Struct { name, span, .. } => {
+                if let Some(n) = self.resolve(name, *span, false) {
+                    // HOOK alias: a pattern may name a struct through an alias (alias.rs).
+                    *name = match self.expand_alias(&n, *span) {
+                        Some(TypeExpr::Named(target, _)) => target,
+                        _ => n,
+                    };
                 }
             }
             _ => {}
         }
+        for child in p.children_mut() {
+            self.rewrite_pattern(child);
+        }
     }
 
     /// Labels that a pattern binds are local to the body of the case.
-    fn declare_pattern(&mut self, p: &crate::sema_match::Pattern) {
-        match p {
-            crate::sema_match::Pattern::Bind(n, _) => self.declare(n),
-            crate::sema_match::Pattern::Variant { subs, .. }
-            | crate::sema_match::Pattern::Or(subs, _)
-            | crate::sema_match::Pattern::Tuple(subs, _) => {
-                for s in subs {
-                    self.declare_pattern(s);
-                }
-            }
-            _ => {}
+    fn declare_pattern(&mut self, p: &crate::match_pattern::Pattern) {
+        let mut names = Vec::new();
+        p.bindings(&mut names);
+        for (name, _) in names {
+            self.declare(name);
         }
     }
 
@@ -1277,7 +1283,7 @@ impl<'a, 'b> Renamer<'a, 'b> {
             }
             Stmt::Expr(e) => self.expr(e),
             Stmt::Block(b) => self.block(b),
-            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+            Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
         }
     }
 
@@ -1335,6 +1341,7 @@ impl<'a, 'b> Renamer<'a, 'b> {
                 {
                     if let Some(mut info) = crate::sema_match::take_match(idx) {
                         self.expr(&mut info.subject);
+                        // the guard leads the arm body, so it is rewritten with it
                         for arm in info.arms.iter_mut() {
                             self.push_scope();
                             self.rewrite_pattern(&mut arm.pat);

@@ -16,7 +16,9 @@ Format: `area | entry file | purpose | call`. Import path = file path without `l
 - `std/pool.fi`, `std/scope.fi`, `std/rc.fi`, `std/mem.fi` | worker pool, scopes, refcount, memory
 - `mem/slab.fi` | fixed-size object allocator, no GC (`--no-gc`, docs/NOGC.md) | `slab.slab_new(size)`, `slab.slab_alloc(&s)`, `slab.slab_free(&s, p)`, `slab.slab_destroy(&s)`
 - `std/dialog.fi`, `std/clipboard.fi`, `std/toast.fi` | native dialogs, clipboard, notifications (use via `services` in apps)
-- `std/chars.fi` | `char` (= u32) helpers: `chars.iter`/`next` over a str, `chars.collect` (Vec of chars for `for c in cs`), `count`, `at`, `to_str`, `is_digit`, `to_upper`, `c.char_str()` | `import std.chars`
+- `std/chars.fi` | methods of the `char` type (`c.is_alpha()`, `is_digit`, `to_upper`, `to_digit(radix)`, `len_utf8`), `char.from_u32(n)`, `chars.collect(s)` | loaded without import when `.name(` or `chars.` is used
+- `std/textiter.fi` | the decoder behind `for c in s` and the byte view `s.bytes()` (`count`, `get`, `to_vec`) | loaded by the prelude for every `for .. in` that is not a range
+- `std/chartables.fi` | GENERATED Unicode 14 tables for `std.chars` (`tools/unicode_char/gen.py`) | `import std.chartables`
 - `std/tostr.fi` | `x.to_str()` on i8..i64, u8..u64, isize, usize, f32, f64, bool (shortest round-trip floats, same text as f-strings) | `import std.tostr`, `let s: str = n.to_str()`
 - `std/strmethods.fi` | C# style string methods on `str` and views: `to_upper`, `to_lower`, `replace`, `split`, `join`, `substring`, `index_of`, `repeat`, `pad_left`, `pad_right`, `char_count` (with `std.str`: `trim`, `contains`, `starts_with`, `ends_with`, `is_empty`, `length`) | loaded without import when `.name(` is used (docs/PRELUDE.md), `s.to_upper()`
 - `std/vecmethods.fi` | closure methods on `Vec[T]`: `map`, `filter`, `each`/`for_each`, `any`, `all`, `count`, `find` (-> `Option[T]`), `sum`, `sort_by`; callbacks take the element by value | loaded without import when a call passes a lambda (`v.map(|x| x * k)`, `.sum()`), C# aliases `Select`/`Where`/`ForEach`/`Any`/`All`/`Sum`, struct elements opt in with `impl Elem for Row {..}` (docs/CLOSURES.md)
@@ -82,12 +84,14 @@ Format: `area | entry file | purpose | call`. Import path = file path without `l
 
 ## Concurrency
 - `jobs/jobs.fi` | CPU thread pool | `jobs.parallel_for(j, begin, end, chunk, body, ctx)`; `jobs/pmap.fi` parallel map over files
-- `std/pool.fi` | IO worker pool; `chan/` channels; `async/` event loop
+- `std/thread.fi` (spawn, join, scope with closures), `std/sync.fi` (Mutex, RwLock, Atomic, Arc, Once, Channel): the way to use threads (docs/THREADS.md)
+- `std/pool.fi` | IO worker pool; `chan/` raw word channels under `Channel[T]`; `async/` event loop
 
 ## Toolchain and quality
 - Playground `tools/playground/` (docs/PLAYGROUND.md): browser editor + Run, sandboxed compile/run server on 127.0.0.1:8123 | `bash tools/playground/run.sh`, test `bash tools/playground/test.sh`
 - `cbind/` + `tools/cbind/firn_bindgen.fi` | C header import (`firn-bindgen`): preprocessor, C declaration parser, SysV layout, Firn externs/structs/consts, C glue for inline/macros (docs/CBIND.md) | `firn-bindgen --lib z /usr/include/zlib.h`
-- `tools/firn/firn` (new/add/fetch/update/build/search/publish/yank, SemVer registry index; docs/PACKAGES.md), `lib/toolchain/` (installer), `tools/pin/` (PIN-POLICY.md)
+- `lib/toolchain/` (the `firn` driver: installer and projects) with `lib/toolchain/pkg/` (git dependencies, package index, SemVer, lock/pins; docs/PACKAGES.md); `tools/firn/firn` is the source-tree front door; `tools/pin/` (PIN-POLICY.md)
+- `lib/diagnostics/` (diagnostic codes `codes.tsv`, `firn explain` pages, `firn fix`, `firn mcp`; gate `tools/diagcodes/run.sh`, docs/errors)
 - Test: `firnc --test`, `lib/test/runner.fi`, `tools/testrunner/`; gate `bash test.sh --stage N` (tools/teststages/README.md)
 - Coverage `tools/coverage/firncov` (docs/COVERAGE.md); lint `tools/lint/run.sh`; format `tools/fmt/premerge.sh`; LSP `firnc --lsp` (tools/lsp); debugger docs/DEBUGGER.md, VS Code debug adapter `tools/dap/dap_server.py` (`bash tools/dap/run.sh`)
 - Language: generics state `docs/GENERICS.md`, async plan `docs/design/async-await.md`, `docs/FIR.md`, interfaces `docs/ROUND46.md`, tuples `docs/TUPLES.md`, aliases `docs/TYPE_ALIASES.md`, errors `docs/ERROR_UNIONS.md`, closures `docs/CLOSURES.md`

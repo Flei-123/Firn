@@ -106,6 +106,8 @@ impl<'a> Parser<'a> {
             ("Vec", 1) => (false, false),
             ("Dict", 1) => (true, false),
             ("Set", 1) => (false, true),
+            // `Map[K, V] = {k: v}` reads like a dict literal
+            ("Map", 2) => (true, false),
             _ => return None,
         };
         self.coll_core(is_dict, is_set, Some((ty.clone(), targs)), dest)
@@ -174,7 +176,10 @@ impl<'a> Parser<'a> {
         if is_set && colon {
             return None;
         }
-        let (new_name, add_name) = if is_dict {
+        let is_map = typed.as_ref().is_some_and(|(_, targs)| targs.len() == 2);
+        let (new_name, add_name) = if is_map {
+            ("map_new", "map_set")
+        } else if is_dict {
             ("dict_new", "dict_set")
         } else if is_set {
             ("set_new", "set_put")

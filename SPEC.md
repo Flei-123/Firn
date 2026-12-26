@@ -259,19 +259,19 @@ expensive ones have to be written down in the type.
 
 | Level | Reference | Cost | Cycles? | First class? | For what |
 |---|---|---|---|---|---|
-| **1** | ownership + `&T` / `inout T` (second class) | **zero** | no | no -- parameters only | The default. Tokenizer, rasterizer, crypto, collections, 90 % of all code |
+| **1** | ownership + `&T` / `inout T` | **zero** | no | `&T` yes, `inout T` parameters only | The default. Tokenizer, rasterizer, crypto, collections, 90 % of all code |
 | **2** | `Rc[T]` / `Weak[T]` -- counted, immutable | one counter, atomic only with `Arc[T]` | **leaks on cycles** | yes | Shared *immutable* values: computed style values, interned atoms, font data |
 | **3** | `Gc[T]` / `GcWeak[T]` -- a tracing collector | an assignment barrier + collection pauses | **yes, it resolves them** | yes | DOM nodes, JS objects, closures, observers -- and only those |
 
 **Level 1 stays the normal case and is unchanged from v0.1:** one owner,
-assignment moves (except for trivial types), references live only in the call
-frame and may neither be stored nor returned. That is why Firn needs **no
-lifetime annotations** and the checker stays intraprocedural. The details are in
-3.3.
+assignment moves (except for trivial types), and a reference never outlives its
+owner. Firn needs **no lifetime annotations**: the checker follows the owners
+through values and computes from each body what its result looks into. The
+details are in 3.3.
 
 **Level 3 is the new thing in v0.2** and is described in detail in 3.5.
 
-### 3.3 Level 1 -- ownership and second-class references (unchanged)
+### 3.3 Level 1 -- ownership and references
 
 * Every value has **exactly one owner**. Assignment and hand-over **move**,
   unless the type is *trivial* (integers, `bool`, `f32`/`f64`, raw pointers,
@@ -279,18 +279,25 @@ lifetime annotations** and the checker stays intraprocedural. The details are in
   **no** user-definable copy constructor.
 * `&T` -- shared, reading access, any number of them.
   `inout T` -- exclusive, writing access, exactly one.
-* **Second-class status:** references may only be function parameters and may
-  only be passed further down. Not in structs, not in arrays, not returned, not
-  bound to long-lived variables.
+* `&T` is also a field type, a result type and a type argument (`struct H { p:
+  &Point }`, `fn longest(a: &P, b: &P) -> &P`, `Vec[&Point]`). Nothing is
+  written through a stored or returned `&T`, and no method that changes its
+  receiver runs through one. `inout T` stays a parameter mode.
+* **Every value knows its owners.** Struct literals, field reads, tuples, enum
+  payloads, containers, closures and calls pass them on. What a result looks
+  into comes from the body of the function; for `extern fn`, `dyn` calls and
+  function values it is every reference and view argument.
+* Using a value after its owner was freed, moved, could grow or left its scope
+  is an error, and so is growing a collection while a `for` walks it. A value
+  must not go to a place that lives longer than its owner.
+* String literals and strings the program builds (`+`, f-strings) have no owner.
 
-It follows that a reference never outlives its call frame -- the reason why
-there are no `'a` parameters. The models: Hylo/Val ("mutable value semantics"),
-Swift's parameter conventions.
+There are still no `'a` parameters. The models: Hylo/Val ("mutable value
+semantics") for ownership, plus function summaries instead of lifetime syntax.
 
-**The price, unchanged and honest:** no reference fields in structs, no
-functions that return references, no self-referential structures. Iterators are
-built as an index plus an accessor or as `with_element(i, fn(inout T))`. For
-trees and graphs without a GC: `u32` handles into an arena array.
+**The price:** the checker follows owners, not types, so a program whose safety
+it cannot see is rejected (copy the value, or keep an index into an arena
+array). Self-referential structures need `u32` handles or `gc`.
 
 **Destruction:** deterministic at the end of the block, in reverse order of
 declaration. `fn drop(inout self)` is a normal call at a predictable place.
@@ -549,7 +556,7 @@ fn read_all(path: &Str, alloc: inout Arena) -> IoError!Buf {
 }
 
 let buf = read_all(&p, inout a) catch |e| {
-    match e { IoError.NotFound => return default_buf(), else => return e }
+    match e { IoError::NotFound => default_buf(), _ => return e }
 }
 ```
 
@@ -635,7 +642,36 @@ hierarchy itself, `interface` for cross-cutting capabilities (`EventTarget`,
 
 ### 6.3 Enumerations and pattern matching (`L4`)
 
-`match` takes an enum, a tuple (section 12.9), an integer or a `bool`.
+`match` takes an enum, a tuple (section 12.9), a struct, an array, a `Vec`, text,
+an integer or a `bool`. A `&T` parameter and `&x` are looked through (no `*`
+needed); a raw pointer is not, write `*p`. A `match` whose arms all always fit
+(a name, `_`) accepts any other type.
+
+**One pattern language** serves `match`, `if let`, `while let`, `let .. else`
+and, for patterns that cannot fail, `let` and `for` heads:
+
+| pattern | matches |
+|---|---|
+| `_`, `name` | everything; a name binds the value |
+| `7`, `-1`, `b'a'`, `true`, `"text"` | that value |
+| `lo..=hi`, `lo..hi` | a range of integers |
+| `Enum::V(p, q)`, `::V(p)` | a variant, payloads match nested patterns |
+| `(p, q)` | a tuple |
+| `S { x: p, y }`, `S { x, .. }` | a struct; `..` skips the other fields |
+| `[]`, `[p, q]`, `[p, ..]`, `[.., q]`, `[p, ..rest]` | an array or `Vec` by length and elements; `rest` is the sub-array or a view of the `Vec` |
+| `name @ p` | what `p` matches, bound as a whole |
+| `p \| q` | either one (outermost level, without bindings) |
+
+An arm may carry a **guard** (`p if condition =>`); a guarded arm never counts
+for exhaustiveness. Text has no finite set of values, so it needs `_` or a name.
+An element or `..rest` whose type has a `drop` cannot be bound by value.
+`let p = e else { .. }` binds the names of `p` for the rest of the block; the
+`else` block must leave (`return`, `break`, `continue`).
+
+**Loop labels:** `outer: for ..` / `outer: while ..` name a loop, `break outer`
+and `continue outer` (label on the same line) leave or restart it; `defer` and
+`drop` of every level in between run. In `async fn` a jump to an outer loop is
+not supported yet.
 
 Sum types with payload, `match` with an **exhaustiveness check at compile
 time** -- an uncovered case is an error, not a warning. The HTML tokenizer has
@@ -650,9 +686,9 @@ that name). A constructor needs the instance from context: `Opt[i32]::Some(5)`
 names it, `Opt::Some(5)` / `Opt::None` take it from the expected type (declared
 `let`, argument, `return`); without either the compiler reports "cannot infer
 the type arguments". In `match` the base name works: `Opt::Some(x)` against a
-subject of type `Opt[i32]`. Exhaustiveness is checked per instance. Limits:
-`match` inside a generic function body stays refused (T4), methods on generic
-enums and recursive generic enums are not supported yet.
+subject of type `Opt[i32]`. Exhaustiveness is checked per instance. A generic
+enum has methods (`impl Opt[T] { .. }`) and `match` works inside generic bodies.
+Limit: recursive generic enums are not supported yet.
 `Option[T]` stays a struct `{ has: bool, val: T }` (`lib/std/option.fi`); that
 layout is part of the stable API. Generic enums are additive; an enum-based
 replacement would need a new name.
@@ -687,6 +723,10 @@ Unicode tables from the UCD, CLDR data.
   of the GC decision and it stands here so that it is known when the layout is
   designed, and not first while debugging.
 * **`async fn` / `.await` (added 2026-11-20, r1563, docs/ASYNC.md; overrides the next paragraph for this feature).**
+  `async fn f(..) -> T` returns `Fut[T]`. `.await` consumes the future and may stand anywhere in an `async fn`
+  except inside a closure or a `defer`. Each thread has one ambient loop; `async fn main` runs on it. A future
+  that is cancelled (`fut.cancel`, the loser of `fut.race` / `fut.timeout`) stops at once and runs its `defer`
+  and `drop` (r1474).
   **No `async`/`await` as a language colour** (revised 2026-08-14, justified in
   detail in `DESIGN_GOALS.md` 1). An `async` marking colours every caller and
   tears the ecosystem apart -- which is why there are two incompatible I/O
@@ -700,12 +740,20 @@ Unicode tables from the UCD, CLDR data.
   implementations: `Io.Threaded`, `Io.SingleThread` (deterministic, satisfies
   `N7`), later `Io.Evented` with stackful coroutines. The price: one stack per
   coroutine, and `Io` has to be passed through.
-* **Status of this section.** `atomic[T]`, `fence`, `#[sendable]`,
-  `#[shareable]` and `Io` are planned and NOT part of the compiler. What exists
-  and is covered by `tests/stable/t3_threads_atomic_lock.fi`: `thread_start`,
-  `thread_wait`, `thread_lock`, `thread_unlock` and `__atomic_add` over raw
-  addresses, the dispatcher `__thread_work(kind, arg)`, thread-local GC heaps,
-  and `lib/chan`. `--send-check=on` (default) rejects handing a `Gc[T]` to a thread.
+* **Threads (wave 25, `docs/THREADS.md`).** `std.thread` (`spawn`, `join`,
+  `scope` with closures) and `std.sync` (`Mutex`, `RwLock`, `Atomic`, `Once`,
+  `Arc`, `Channel`) are the surface. A closure written at a thread call gets its
+  record outside the collected heap, owns what it moved and drops it when the
+  thread ends; a detached thread takes no views and a thread closure changes a
+  captured variable only through a lock or an atomic. `--race=warn|error|off`
+  (default `warn`) reports a `static mut` that two threads reach without a lock.
+  `thread_start`, `thread_wait`, `thread_lock`, `thread_unlock`, `__atomic_*` and
+  `__thread_work(kind, arg)` stay as the primitives below
+  (`tests/stable/t3_threads_atomic_lock.fi`).
+* **Status of the rest of this section.** `fence`, a memory order argument,
+  `#[sendable]`, `#[shareable]` and `Io` are planned and NOT part of the
+  compiler; all atomic operations are sequentially consistent.
+  `--send-check=on` (default) rejects handing a `Gc[T]` to a thread.
 * **Structured concurrency** as a library pattern on top of `#[must_consume]`.
 * **A deterministic single-thread mode** for reproducible reftests (`N7`).
 
@@ -822,6 +870,28 @@ A length is an integer expression over literals, `const` names (of this file or
 parentheses and `as`. It is computed while parsing, so function calls,
 `size_of` and `static`s are not allowed. firnc1 cannot use a `comptime` result
 either. Proof: `tests/7401_const_array_length.fi`.
+
+#### Constant parameters
+
+```firn
+struct Ring[T, const N: usize] { data: [T; N], at: usize }
+impl Ring[T, N] { fn size(*self) -> usize { return N } }
+fn total[const N: usize](a: &[i32; N]) -> i32 { .. }
+
+var r = Ring[i32, 4] { data: [0; 4], at: 0 }
+let s = total(&[1, 2, 3])          // N = 3, taken from the argument
+```
+
+`const N: usize` in a parameter list of a struct or function; `usize` is the only
+type. The argument is a constant expression (number, `const` name, `module.NAME`,
+operators); it is inferred from array arguments. Inside the template `N` is a
+`usize` value and may be an array length or a repeat count; it hides a constant of
+the same name. An `impl` header repeats only the names. A type where a constant is
+expected (and the reverse) is an error. Each value is its own instance. Proof:
+`tests/7630_constant_parameters.fi`, `tests/neg/7631`-`7633`.
+
+An array or struct literal can be borrowed for one call: `f(&[1, 2, 3])`,
+`f(&Point { x: 1 })`. Only a call argument may do this.
 
 #### `[T; _]` -- the length comes out of the literal (round 79)
 
@@ -1353,6 +1423,26 @@ Changing the `as` precedence would silently change the meaning of accepted
 programs such as `*a as *mut u8`, so it is a (B) item and is NOT done; the
 parenthesised spellings above are the stable forms.
 
+### 12.12 Keys, operator methods, local functions, private members (wave 25)
+
+- **Keys.** `Map[K, V]` and `Set[K]` take every `K` with equality and a hash:
+  integers, `bool`, `char`, `str`, pointers, tuples of keys and types with
+  `#[derive(Eq, Hash)]` (or hand-written `eq` and `hash`). Anything else is the
+  error `a 'Map' or 'Set' key needs eq and hash`. `V` is any type. A `str` key
+  is stored as the view it is; `std.dict` copies its keys.
+- **Access.** `m[k]` reads and panics when `k` is missing, `m[k] = v` sets,
+  `m.get_opt(k)` is an `Option[V]`. With a declared type a brace literal builds
+  the collection: `let m: Map[str, i32] = {"a": 1}`.
+- **Operator methods** (`docs/OPERATORS.md`): `% & | ^ << >>` call `rem bitand
+  bitor bitxor shl shr`; `a op= b` calls `<op>_assign` when the type has it;
+  `a[i]` calls `index` (or `index_ref`), `a[i] = v` calls `set_index`.
+- **Local functions.** `fn` may stand in a block. It captures nothing, is
+  visible from its declaration to the end of the block, may call itself and
+  takes no type parameters. A `let` of the same name is an error.
+- **Discard.** `_ = e` evaluates `e` and drops the result, also an error union.
+- **`priv`.** A struct field or a method marked `priv` is usable only in the
+  module that declares it; the default stays public.
+
 ### 12.1 The grammar of the v0 subset (EBNF)
 
 This is the grammar that `firnc0` **really** implements. The extensions from
@@ -1387,8 +1477,10 @@ stmt        = let_stmt | var_stmt | assign | if_stmt | while_stmt
             | for_stmt | jump_stmt                 (* round 2 *)
             | return_stmt | expr_stmt | block ;
 for_stmt    = "for" ident "in" expr ".." expr block ;      (* round 2 *)
-jump_stmt   = "break" | "continue" ;                       (* round 2 *)
-let_stmt    = "let" ident [ ":" type ] "=" expr
+jump_stmt   = ( "break" | "continue" ) [ ident ] ;          (* label, section 6.3 *)
+loop_label  = ident ":" ( while_stmt | for_stmt ) ;
+let_stmt    = "let" pattern "=" expr "else" block          (* section 6.3 *)
+            | "let" ident [ ":" type ] "=" expr
             | "let" tuple_pat [ ":" type ] "=" expr ;      (* round TUPLES *)
 var_stmt    = "var" ident [ ":" type ] "=" expr
             | "var" tuple_pat [ ":" type ] "=" expr ;
@@ -1489,23 +1581,32 @@ brackets a line break has never ended anything and still does not. Proof:
   Java and Go. It was held back in round 70 on purpose, so that it would not
   first mean `f64` and then something else.
 
-  **ROUND 89 (C# comfort): `char` and character literals.** `char` is the
-  last name of the family and means `u32`, the Unicode scalar value: an
-  **alias, not a new type** (`let c: char = 'a'` and `let c: u32 = 97` are the
-  same). A character literal is `'` + ONE character or escape + `'`:
-  `'a'`, `'\u00e9'`, `'é'`, `'\u{1F600}'`, and the escapes `\n \r \t \0 \\ \' \"`.
-  It lexes as an **untyped integer literal** with the scalar value, so the
-  context decides its width (`let b: u8 = 'x'` is 120) and `'a' < 'b'`,
-  `c - '0'`, `c == '\n'` are plain integer operations. Surrogates
-  (U+D800..U+DFFF) and values above U+10FFFF are not accepted; whatever does
-  not close as a one-character literal (`'xy'`, `''`) keeps the lexer error
-  "unknown character" with a hint. Before this round every apostrophe was
-  an error, so no accepted program changes (docs/STABILITY.md).
-  Because `char` is `u32`, `c.to_str()` prints the NUMBER (`std.tostr`);
-  the text is `c.char_str()` or `chars.to_str(c)` (`std.chars`: `iter`/`next`
-  over a `str`, `count`, `at`, `is_digit`, `to_upper`, ...). The reason is
-  the same as for `int`: a distinct primitive type would need its own kind
-  in both compilers; that decision is open (roadmap).
+  **Wave 25 (r1637, r1648): `char`, a type of its own.** `char` is 4 bytes and
+  always holds a Unicode scalar value (U+0000..U+10FFFF without the surrogates).
+  A character literal is `'` + ONE character or escape + `'`: `'a'`, `'é'`,
+  `'\u{1F600}'`, and the escapes `\n \r \t \0 \\ \' \"`; `'xy'` and `''` are lexer
+  errors. **A literal takes the integer type its context asks for** (`let b: u8 =
+  'x'` is 120, `b == '\n'` compares octets); without such a context it is a
+  `char`. A number is never a `char` by itself: `let c: char = 65` is an error.
+  * Casts: `c as u32` (or any integer type) gives the code point, `u8 as char` is
+    allowed, every other integer `as char` is an error that names
+    `char.from_u32(n) -> Option[char]`.
+  * Operators: `== != < <= > >=` between two `char`s, and `match` with character
+    and range patterns (the arms must end in a catch-all). No arithmetic:
+    write `c as u32 - '0' as u32`.
+  * `{c}`, `println(c)` and `c.to_str()` give the character.
+  * Methods (`std.chars`, loaded when `.name(` is used): `is_digit` (ASCII),
+    `is_alpha is_alnum is_space is_upper is_lower` (Unicode), `to_upper to_lower`,
+    `to_digit(radix) -> Option[u32]`, `len_utf8()`; `char.from_u32(n)`.
+    `chars.collect(s) -> Vec[char]`.
+  * Text: `for c in s` over a `str` (or a view of that shape) yields `char`, a
+    broken UTF-8 sequence yields U+FFFD; `s.bytes()` yields `u8` (`count`,
+    `get(i)`, `to_vec`); `s.char_at(i) -> Option[char]` and `s.char_count()` count
+    characters. `s[i]` stays the octet.
+  Proof: `tests/7520_char_type.fi`, `tests/7521_char_methods.fi`,
+  `tests/7522_text_iteration.fi`, `tests/neg/7520`-`7523`, and
+  `tools/langprobe/text.probe`. The change of meaning is recorded in
+  docs/STABILITY.md.
   **ROUND 90 (C# comfort): method chains and functions on type names.**
   (1) A method that takes `*self` may be called on any value, not only on a
   variable: `make(3).sum()`, `(a + b).sum()`, `count(s).to_str()`. The
@@ -1649,6 +1750,15 @@ brackets a line break has never ended anything and still does not. Proof:
   source does not change -- it is the canonical x86-64 Linux one on every
   target, exactly as `syscalls.rs` already reads it for aarch64.
 
+### 13.0 What a panic prints
+
+A panic (a failed overflow, division, cast, shift or bounds check, `unwrap` of an empty value, a failed parse or
+testkit assert) writes its message and then its call stack, innermost first, one `  at <function> (<file>:<line>)` per
+frame, inlined functions included, and exits with 101. Every level except `release-fast` does so on x86-64 Linux,
+AArch64 Linux and Windows. A kernel and a `#[panic_handler]` get the message only, as does a build with
+`FIRN_FUNCTION_SECTIONS=1`. Of more than 32 frames the first 24 and the last 8 are shown. The table this needs stands
+beside the code (`compiler/src/panic_stack/README.md`); no instruction is added outside the panic path.
+
 ### 13.1 The result location -- a guarantee, not an optimization
 
 With `let x: T = expression`, `return expression` and a field assignment the
@@ -1776,6 +1886,11 @@ machine a piece of source belongs to. It is deliberately NOT conditional
 compilation in general -- no `#[arch]` on a type or a constant, no negation,
 no nesting.
 
+**`#[deprecated]` / `#[deprecated("use x")]`**: in front of `fn` (also methods
+and generic functions), implemented in both compilers. A use from code that is
+not itself deprecated is a WARNING with the note, never an error; calls through
+interfaces and marks on types are not covered. Details: `docs/DEPRECATED.md`.
+
 Exactly one is implemented in stage 0: **`#[must_consume]`**, in front of `fn`
 and in front of `struct`. What is checked is the subset decidable without a move
 checker -- *the result of a call must not be discarded as a statement*. The full
@@ -1822,36 +1937,50 @@ follow the `..` directly. The loop stops after the iteration with `i == b`
 `tests/2001_for_inclusive.fi`. Compile-time (`comptime`) loops and the
 self-hosted compiler (`firnc1`) know `..=` too.
 
-**Round REF4 (element loop).** `for x in array { ... }` walks the elements of a
-fixed size array: `x` is an immutable copy of the element (so the element type
-must be trivial -- a value with a `drop` cannot be moved out of an array).
-The array can be a local, a field path, `*p`, an array behind `&` / `inout`;
-the parser turns it into `for __each#N in 0 as usize..__each_len(a) { let x =
-a[__each#N]; ... }` (`compiler/src/foreach.rs`), `__each_len` being a `usize`
-constant. The loop reads the sequence twice, so anything that is not a place (a
-call, a `str` literal) is bound once around the loop: `{ let s = f(); for x in s
-{ .. } }`. A `Vec` returned by the call is not freed for you (as with `let`).
-`for c in "text"` yields the bytes. `break` and `continue` work as in every `for`. The self-hosted compiler (`firnc1`) does the
-same desugaring in its parser (`for_each`) and knows `__each_len` in the type
-checker and the lowering. Proof: `tests/2008_for_each.fi`,
-`tests/neg/for_each_*.fi`.
+**`for` over a value (one mechanism, both compilers).** `for x in e { }` takes
+apart from a range: a fixed array, a `Vec` or view, a `str`, a map or set (`Map`,
+`Set`, `Dict`, `BMap`, `BSet`), a value with `next(*mut self) -> Option[T]` (an
+iterator) and a value with `iter(*self)` that returns an iterator. Methods are
+found by name; no interface is needed. The parser only leaves a marker loop; once
+the type of `e` is known it becomes a counting loop (array, `Vec`, `str`,
+`enumerate(v)`, `zip(a, b)`) or a `next` loop (`compiler/src/forloop/`,
+`lib/firnc1/forloop.fi`).
 
-**r664 (`for` over `Vec` and `str`, stage 0 only).** The same desugar walks a
-`Vec[T]` (`x` = copy of the element, `T` scalar or plain struct) and a `str`
-(the BYTES, `u8` -- not code points). The sequence can be a local, a field path,
-`*p` or a `&` / `inout` parameter. The hidden counter is the ONLY thing that
-may index a Vec/str (no bounds check, so `v[i]` by hand stays an error "index
-on the non-array type Vec__i32"). The length is read once when the loop starts:
-do not push to / clear the Vec inside the body. `firnc1` does NOT know this yet
-(tests carry `// firnc1_skip:`, which `self_compare`/`sema_compare`/`fir_compare`/
-`types_compare` honour). Proof: `tests/3761_for_in_vec_str.fi`,
-`tests/neg/for_in_*.fi`, example `examples/vs_python/lang/for_in_vec.fi`.
+* A counting loop reads the length once when it starts (do not push to or clear
+  the `Vec` inside). `x` is a copy of the element, so it must be trivial; a
+  sequence that is not a place (a call, a literal) is bound once around the loop.
+  `for c in "text"` yields the characters (`char`), `for b in "text".bytes()` the
+  octets; such a loop calls `lib/std/textiter.fi`, which a hosted program loads
+  by itself. A walked `Vec` returned by a call is not freed for you (as with `let`).
+* `for k in m` walks the keys (matching `k in m`), `for (k, v) in m` the pairs.
+  The keys of `BMap` / `BSet` are spans (`std.str.Span`). The order is that of the
+  table; do not add to or remove from the collection inside the loop.
+* Every tuple pattern unpacks the item: `for (i, (a, b)) in v.iter().enumerate()`.
+* A struct literal cannot stand in the head (bind it first).
+* `break` and `continue` work as in every `for`.
+
+**Chains (`lib/std/iter.fi`).** `v.iter()`, `m.iter()`, a range in parentheses and
+a value of a type with `impl Iterator` offer the lazy adapters `map filter take
+skip take_while skip_while enumerate zip chain step_by rev flat_map` and the ends
+`collect fold sum count min max any all find first last join each`. `v.chunks(n)`
+and `v.windows(n)` start chains of `Vec`s. `v.map(f)` / `v.filter(f)` on a `Vec`
+stay eager. `rev` needs `next_back`: ranges, `Vec`s, and `map` / `filter` /
+`chain` over them. A chain consumed where it is built collects no intermediate
+`Vec`. Proof: `tests/75??_*.fi`, `tests/neg/751?_*.fi`, `tests/2008_for_each.fi`,
+`tests/3761_for_in_vec_str.fi`, `tests/3921_for_enumerate_zip.fi`,
+`tools/langprobe/iteration.probe`.
 
 **r1646 (field access through a pointer, index with any integer type).** (a) `p.f` with `p: *T` / `*mut T` (a struct) is `(*p).f`, also as an assignment target (`self.n += 1`, `q.n = 3`) and nested (`pp.a.n = 9`); one level only, a `**T` is not followed; the unsafe rule is that of `(*p).f`; a pointer to a non-struct still gives "field access on the non-struct type *i32". The pointer variable may be bound with `let`: the write goes to the target. (b) An array index may have ANY integer type up to 64 bits (`v[i]` with `i: i32` / `u32` / `i64` / `u8`): the value is converted to `usize` (sign-extended for signed types), so a negative index becomes a huge `usize` and the bounds check traps (dev-fast, release-safe); `release-fast` has no check, as for every index. A literal index is still checked at compile time. A non-integer index is an error ("index must be an integer of at most 64 bits"). (`Vec` / `str` indices keep their Python negative-from-the-end rule.) Proof: `tests/6840_auto_deref_field.fi`, `tests/6841_index_any_integer.fi`, `tests/6842_index_negative_traps.fi`, `tests/neg/6840_index_float.fi`, `tests/neg/6841_field_through_int_pointer.fi`.
 
-**r664 (f-strings, stage 0 only).** `{{` and `}}` are literal braces; a text
-literal may stand inside `{ ... }` (`f"{m.get(&r, "name")}"`, braces inside it
-are fine); `"a" + f"{n}"` is a type error ("an f-string is a Fmt builder, not a
+**r664 (f-strings, stage 0 only).** `{{` and `}}` are literal braces.
+**Wave 25:** a hole `{ ... }` takes ANY expression, in both compilers: text and
+character literals, braces (`if`, `match`, struct literals, closures) and further
+f-strings (`f"{if b { "yes" } else { "no" }}"`, `f"in:{f"{x:.2}"}"`). `{v:?}`
+is `v.debug()` (`#[derive(Debug)]`, loads `std.derive`). `println`, `print` and
+`eprintln` take everything a hole takes (`println(5)`, `println(c)`); a value
+that no hole can show is the error "cannot print a value of type T". Proof:
+`tests/7523_println_any_value.fi`, `tests/7524_fstring_any_expression.fi`.
+`"a" + f"{n}"` is a type error ("an f-string is a Fmt builder, not a
 str", use `io.fmt_string(f"..")`) -- it used to compile and give garbage.
 Proof: `tests/3762`, `tests/3763` (firnfmt keeps the nested literals as
 written, `tools/fmt/cases/fstring_nested`), `tests/neg/fstring_plus_str.fi`. `firnc1` does not know the
@@ -1868,7 +1997,7 @@ type of `x` to `io.fmt_spec_i/_u/_f64/_f32/_str/_bool` (library: `lib/std/io.fi`
 floats via the exact `std.textfmt.fixed`). Rules: width counts code points; numbers
 align right and strings left by default; `0` = fill `0` with `=` (zeros after the sign);
 an integer takes `f`/`%` too (as Python); an integer takes no precision without `f`,
-a float needs a type (`f e g %`) for a precision, a str takes only `s`/precision/width --
+a precision without a type means `f` for a float (`{x:.2}`), a str takes only `s`/precision/width --
 all reported at compile time ("in a format spec of an interpolation: ...").
 r699 adds: thousands `,` / `_` (ints, floats; `_` also groups x X o b by 4; with the `0`
 fill the zeros are grouped too, as Python), `e E g G` (exact for every double:
@@ -1883,14 +2012,9 @@ NOT supported: `{x!r}`, `#` on floats (kept point), fill outside the BMP, `f` of
 
 **r666 (`for` with `enumerate` / `zip`).** `for (i, x) in enumerate(v) { }` binds
 `i: usize` and a copy `x` of the element; `for (x, y) in zip(a, b) { }` walks to the
-SHORTER length. Both desugar like `for x in v` (`foreach.rs::build_pair`, firnc1
-`for_pair`): `for __each#N in 0..len { let i = __each#N; let x = v[__each#N]; .. }`.
-`v`/`a`/`b` can be a Vec, array or str and must be a place without calls. **r708:** any
-tuple pattern works too: `for (a, b) in vec_of_tuples { }`, `for (x, y, z) in v`, `_`,
-nested `for (i, (a, b)) in enumerate(v)` / `for (a, (b, c)) in v` -- the element is
-taken apart like `let (a, b) = e` (hidden `__tup#k#n`, the size is checked). Without
-`enumerate`/`zip` the whole pattern belongs to the element. `break`/`continue` work.
-Proof: `tests/3921_for_enumerate_zip.fi`, `tests/3980`, `tests/3981`, `tests/neg/for_*.fi`.
+SHORTER length. `v`/`a`/`b` can be a Vec, array or str; a call is bound once around
+the loop (firnc1 `forcount.fi`). Proof: `tests/3921_for_enumerate_zip.fi`, `tests/7506`,
+`tests/3980`, `tests/3981`, `tests/neg/for_*.fi`.
 **f-string `{x!r}` (r708):** `{s!r}` shows a str like Python's `repr` (single quotes, double
 quotes if the text holds `'` but no `"`, `\\ \n \r \t \xNN` escapes); numbers and bool are
 unchanged; `{s!r:>8}` / `{s!r:<8s}` take a spec (no other type), `{x!s}` is a no-op.
@@ -2148,17 +2272,15 @@ T1. ~~**`match` is a statement, not an expression.**~~ **`match` is an expressio
     A `match` at the start of a statement is still the statement (arms may now be single statements
     without braces). The lowering writes every arm into one result slot (like the `if` expression;
     `mem2reg` makes the phi); in the type checker a block is a `match` over a dummy subject with one
-    `_` arm (`MatchKind::Block`). A `match` in an f-string hole stays impossible (no braces there).
+    `_` arm (`MatchKind::Block`). A `match` may stand in an f-string hole.
 T2. **An enumeration may not lie by value inside a `struct`.**
     `struct S { a: E }` reports an error with a note about `*mut E`. The reason:
     the struct layout is fixed before the enumerations are laid out.
     An enumeration inside an enumeration is allowed, on the other hand (nested
     patterns).
-T3. **Generic enumerations are monomorphized** (section 6.3): no methods on
-    them, no inference of the type arguments from payload values alone.
-T4. **No `match` inside the body of a generic template.** The arm bodies lie
-    outside the AST and would not be substituted per instantiation; the compiler
-    reports that as an error instead of quietly producing wrong code.
+T3. **Generic enumerations are monomorphized** (section 6.3).
+T4. (lifted) `match` inside the body of a generic template is instantiated like
+    any other statement.
 T5. **No alternative patterns** (`A | B`) and no guards (`if`) in a pattern.
 T6. **Enumerations and generic templates are file-local.** `modul.E::V` is not
     resolved; an enumeration is used in the file in which it stands (several
@@ -2657,20 +2779,23 @@ O6. **Inlining across module boundaries** follows from the fact that the module
     (indirect recursion included) is never inlined, `#[constant_time]` functions
     and functions with `secret` values stay outside.
 
-#### 14.1.error_unions -- error unions `E!T` (round 3, module `fehlerunionen`)
+#### 14.1.error_unions -- error unions `E!T` (round 3, extended in language wave 25)
 
 With round 3, 5.1 is implemented as a language feature: the `error` declaration,
 the type syntax `E!T` (return type, variable type, field type, parameter type),
-implicit conversion at `return`, `try`, `catch` and `catch |e| fallback`. A `!T`
-value is implicitly `#[must_consume]`.
+implicit conversion at `return`, `try`, `catch`. A `!T` value is implicitly
+`#[must_consume]`. Since wave 25: variants with data, `E!()`, handler blocks,
+`catch return x` / `break` / `continue`, `try` wrapping the cause, `Ok`/`Err`
+patterns, `{e}` and `fn main() -> E!()` / `E!i32` (`docs/ERROR_UNIONS.md`).
 
 **The representation (binding).** An error union is a struct in
 `types::TypeCtx` with `__err: u32` at offset 0 (`0` = success, error codes from
 `1` on in the declaration order of the error set) and `__val: T` at
-`round_up(4, align(T))`; the pure error value `E` is the struct
-`{ __err: u32 }`. So the aggregate ABI (14.1 item 1), register allocation and
-codegen apply unchanged. The side tables and the checking are in
-`compiler/src/errors.rs`, the lowering in `compiler/src/lower_errors.rs`.
+`round_up(4, align(T))`; the pure error value `E` of a set without data is the
+struct `{ __err: u32 }`. A set with data is an enum whose tag is the code; its
+payload lies over `__val` of the union. So the aggregate ABI (14.1 item 1),
+register allocation and codegen apply unchanged. The checking is in
+`compiler/src/errors/`, the lowering in `compiler/src/lower_errors/`.
 
 Deliberately narrower than the text in 5.1 is the following:
 
@@ -2682,15 +2807,13 @@ F2. **Error set names are program-wide**, not per module -- like enumeration
     names (14.1.types). `LeseFehler::Ende` applies in every file,
     `modul.LeseFehler::Ende` does not exist. Proof:
     `tests/414_module_error.fi`.
-F3. **`try` demands the same error set.** There is no union or widening of error
-    sets and no re-keying while passing on; different sets are an error with
-    line and column (`tests/neg/err_wrong_set.fi`).
-F4. **`catch |e| ...` binds to an expression, not to a block.** The error value
-    `e` has the type of the error set and is examined with `==`/`!=`
-    (`tests/419_catch_binding.fi`); `match e { ... }` on an error value is
-    **not** implemented and reports a clean error. In its notation too, `catch`
-    is thereby narrower than the example in 5.1, which shows a block with a
-    `return` inside it.
+F3. **`try` demands the same error set, or one carrier.** A set with exactly one
+    variant whose only payload is the other set wraps the cause; there is no
+    other union or widening of error sets (`tests/neg/err_wrong_set.fi`,
+    `tests/neg/7570_try_without_carrier.fi`, `tests/7561_error_try_wrap.fi`).
+F4. **`Ok` and `Err` are patterns only.** A function writes `return v` and
+    `return E::Variant`; there is no `Ok(..)` value and no `.is_ok()`
+    (`tests/7566_error_ok_err.fi`).
 F5. **`defer` has existed since round 9, `errdefer` had not yet.**
 
     `defer <statement>` postpones the statement until the enclosing block is
@@ -2734,9 +2857,9 @@ F5. **`defer` has existed since round 9, `errdefer` had not yet.**
     `return try ...`. Proof: `tests/neg/errdefer_union_propagation.fi`.
     The run-time distinction (two cleanup paths behind a branch on the error
     code) is possible and will come when it is needed.
-F6. **No success type `()`.** `E!()` cannot be written (stage 0 does not know
-    `()` as type syntax); a function without a useful result returns for example
-    `E!i32`.
+F6. **`E!()` is the only place for `()`.** It is not a type of its own; the end
+    of the body and a bare `return` are the success value
+    (`tests/7562_error_unit.fi`).
 F7. **Where implicit conversion happens** is enumerated exhaustively: `return`,
     `let x: E!T = ...`, assignment, a field of a struct literal and an argument
     of a call. In array literals and in comparisons there is **no** conversion.
@@ -2753,7 +2876,8 @@ F10. **An error union over a struct success type is no good as the field type of
     (`tests/neg/err_union_in_struct.fi`). With a scalar success type
     (`E!i32`, `E!*mut u8`) the field type is allowed
     (`tests/408_union_field.fi`), and as a return, variable and parameter type
-    every success type is.
+    every success type is. A union over a set with data cannot be a field type
+    either.
 
 F11. **`E!f64` carries its value** -- since round 68, and not before. Up to
     round 67 the success value of an error union over `f64` was silently
@@ -2993,7 +3117,23 @@ let f = v.map(|x| x as f64)                     // Vec[i32] -> Vec[f64]
 let sum = v.fold(0.0, |a, x| a + x as f64)
 ```
 
-Interfaces and `impl Iface for T` have no generic methods. An instance of a generic method or function that no called code
+Interfaces may declare generic methods, with or without a default body:
+
+```firn
+interface Conv {
+    fn base(*self) -> i32
+    fn conv[U](*self, f: fn(i32) -> U) -> U
+    fn twice[U](*self, f: fn(i32) -> U) -> Pair[U, Self] { return Pair[U, Self] { a: f(self.base()), b: *self } }
+}
+impl Conv for A { fn base(*self) -> i32 { return self.v }  fn conv[V](*self, g: fn(i32) -> V) -> V { return g(self.v) } }
+```
+
+The implementation has the same signature up to the names of its own parameters. Generic methods are called
+statically only (on the type itself or through a bound); through `dyn Conv` the call is an error.
+
+An interface can be implemented for a generic type as a whole: `impl Show for Box[T]`,
+`impl Show for Vec[T] where T: Show`. Every instance that meets the bounds implements the interface (also as `dyn Show`);
+there is one such block per interface and generic type. An instance of a generic method or function that no called code
 reaches need not type-check (`Option[Vec[i32]]` is a valid type although some method could not copy its payload).
 Moving the only owning field out of a local without a `drop` (`return o.val`) ends the local; `unwrap`, `unwrap_or` and `or` of
 an `Option` with a move-only payload end their receiver the same way.

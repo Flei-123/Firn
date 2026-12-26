@@ -23,6 +23,7 @@
 // umlaut in the same line would be off.
 
 import rt
+import holes
 import lexlong
 import vec
 import intern
@@ -37,7 +38,7 @@ import csalias
 
 export { Lexer, lex_next_kind, lex_next_kind2, lex_new, lex_free, lex_run, lex_fragment, lex_count, lex_kind, lex_kind_ptr, lex_nr_ptr, lex_line,
     lex_col, lex_length, lex_number, lex_nr, lex_error,
-    lex_lit_kind, lex_lit_len, lex_lit_byte, lex_lit_unit,
+    lex_lit_kind, lex_lit_len, lex_lit_byte, lex_lit_ptr, lex_lit_unit,
     lex_name_ptr, lex_name_length, lex_float_slow,
     tab_build, tab_count, tab_ptr, tab_length, Table, table_new, table_free,
     lex_diags, lex_names, lex_names_set,
@@ -160,6 +161,8 @@ const A_STARPIPE: u32 = 89
 // token NAMES), so the last keyword gets a number of its own instead.
 const A_KWSTATIC: u32 = 90
 const A_QUESTIONQUESTION: u32 = 91
+// `name @ pattern`
+const A_AT: u32 = 92
 // The index of `static` in the keyword table (the last entry).
 const KW_STATIC_AT: usize = 30
 
@@ -429,6 +432,10 @@ fn m_txt(l: *mut Lexer, p: u64, n: usize) {
     unsafe { rt.buf_push_bytes(&(*l).msg, p, n) }
 }
 
+fn m_str(l: *mut Lexer, s: str) {
+    unsafe { m_txt(l, s.p as u64, s.n) }
+}
+
 fn m_number(l: *mut Lexer, v: u64) {
     unsafe { rt.buf_push_dec_u64(&(*l).msg, v) }
 }
@@ -564,6 +571,10 @@ fn lex_float_slow(l: *mut Lexer) -> usize { unsafe { return (*l).float_slow } }
 fn lex_lit_kind(l: *mut Lexer, k: usize) -> u32 { unsafe { return vec_at[u32](&(*l).lit_kind, k) } }
 fn lex_lit_len(l: *mut Lexer, k: usize) -> usize { unsafe { return vec_at[u32](&(*l).lit_len, k) as usize } }
 
+fn lex_lit_ptr(l: *mut Lexer, k: usize) -> u64 {
+    unsafe { return rt.buf_ptr(&(*l).lit) + vec_at[u32](&(*l).lit_off, k) as u64 }
+}
+
 fn lex_lit_byte(l: *mut Lexer, k: usize, i: usize) -> u8 {
     unsafe { return rt.ld8(rt.buf_ptr(&(*l).lit), vec_at[u32](&(*l).lit_off, k) as usize + i) }
 }
@@ -695,6 +706,17 @@ fn tok(l: *mut Lexer, kind: u32, line: u32, col: u32, length: u32, number: u64, 
         (*l).ln.len = n + 1
         (*l).number.len = n + 1
         (*l).nr.len = n + 1
+    }
+}
+
+// Does the previous token, a name, stand on this line?
+fn follows_name(l: *mut Lexer, line: u32) -> bool {
+    unsafe {
+        let n: usize = (*l).kind.len
+        if n == 0 {
+            return false
+        }
+        return vec_at[u32](&(*l).kind, n - 1) == A_IDENT && vec_at[u32](&(*l).zl, n - 1) == line
     }
 }
 
@@ -1805,6 +1827,7 @@ fn lex_char(l: *mut Lexer) -> bool {
             else if c == 124 { kind = A_PIPE }
             else if c == 94 { kind = A_CARET }
             else if c == 35 { kind = A_HASH }
+            else if c == 64 && follows_name(l, line) { kind = A_AT }
             else if c == 33 { kind = A_NOT }
             else if c == 126 { kind = A_TILDE }
             else if c == 63 { kind = A_QUESTION }
@@ -2208,7 +2231,11 @@ fn lex_quote(l: *mut Lexer, front: usize) -> bool {
         while (*l).p < end {
             vor1(l)
         }
-        tok(l, A_INT, line, col, body_chars + 2 + front as u32, cp as u64, 0)
+        var written_as_char: u32 = 0
+        if front == 0 {
+            written_as_char = 1
+        }
+        tok(l, A_INT, line, col, body_chars + 2 + front as u32, cp as u64, written_as_char)
         return true
     }
 }
@@ -2314,17 +2341,24 @@ fn lex_long(l: *mut Lexer) -> bool {
         let line: u32 = (*l).line
         let col: u32 = (*l).col
         let lead: usize = lg.body - (*l).p
+        // Unclosed: resume after the opening line, as for `"`. Swallowing the rest
+        // of the file would add a second error about the block that never ends.
         var chars: usize = 0
-        while (*l).p < lg.end {
+        while (*l).p < lg.end && (lg.closed || !lexlong.is_line_end((*l).q, (*l).n, (*l).p)) {
             sign(l)
             chars = chars + 1
         }
         let offset: usize = rt.buf_len(&(*l).lit)
         var good: bool = lg.closed
         if !lg.closed {
-            var u1: [u8; 34] = "string literal without a closing \""
             lit_on(l)
-            m_txt(l, (&u1[0]) as u64, 34)
+            m_str(l, "string literal without a closing ")
+            m_str(l, lexlong.closer_quotes(lg))
+            var h: usize = 0
+            while h < lg.hashes {
+                m_str(l, "#")
+                h = h + 1
+            }
             lit_report(l, line, col, 0)
         } else if lg.raw {
             push_raw(l, lg.body, lg.stop)
@@ -2346,6 +2380,29 @@ fn lex_long(l: *mut Lexer) -> bool {
 }
 
 // `false` if there is no literal at this position.
+fn line_end(l: *mut Lexer, from: usize) -> usize {
+    unsafe {
+        var i: usize = from
+        while i < (*l).n && oct(l, i) != 10 {
+            i = i + 1
+        }
+        return i
+    }
+}
+
+// How many characters (not octets) stand in `[from, to)`.
+fn characters_between(l: *mut Lexer, from: usize, to: usize) -> usize {
+    var n: usize = 0
+    var i: usize = from
+    while i < to {
+        if (oct(l, i) & 192) != 128 {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
 fn lex_text(l: *mut Lexer) -> bool {
     unsafe {
         let c0: u32 = look(l, 0)
@@ -2376,11 +2433,23 @@ fn lex_text(l: *mut Lexer) -> bool {
         var chars: usize = front + 1
         var closed: bool = false
         var be: usize = (*l).n
-        // r664 (mirror of strings.rs): inside `{ ... }` of an f-string a `"` opens
-        // a NESTED text literal (up to its own closing quote) instead of ending
-        // the f-string; `{{` / `}}` in the text part are literal braces.
-        var depth: u32 = 0
-        while i < (*l).n {
+        if kind == L_FSTR {
+            // Holes may hold quotes and braces: holes.fi finds the closing quote.
+            let end: usize = holes.literal_end((*l).q, (*l).n, bs - 1, true)
+            closed = end != holes.NO_END
+            if closed {
+                be = end - 1
+                i = end
+            } else {
+                be = line_end(l, bs)
+                i = (*l).n
+            }
+            chars = chars + characters_between(l, bs, be)
+            if closed {
+                chars = chars + 1
+            }
+        }
+        while kind != L_FSTR && i < (*l).n {
             let b: u32 = oct(l, i)
             if b == 92 {
                 i = i + 1
@@ -2394,44 +2463,6 @@ fn lex_text(l: *mut Lexer) -> bool {
                     i = i + 1
                 }
                 continue
-            }
-            if kind == L_FSTR {
-                if depth == 0 && (b == 123 || b == 125) && i + 1 < (*l).n && oct(l, i + 1) == b {
-                    i = i + 2
-                    chars = chars + 2
-                    continue
-                }
-                if b == 123 {
-                    depth = 1
-                } else if b == 125 {
-                    depth = 0
-                }
-                if b == 34 && depth > 0 {
-                    i = i + 1
-                    chars = chars + 1
-                    var shut: bool = false
-                    while i < (*l).n {
-                        let d: u32 = oct(l, i)
-                        if d == 10 { break }
-                        i = i + 1
-                        chars = chars + 1
-                        if d == 92 {
-                            if i < (*l).n && oct(l, i) != 10 {
-                                i = i + 1
-                                chars = chars + 1
-                            }
-                        } else if d == 34 {
-                            shut = true
-                        }
-                        while i < (*l).n {
-                            if (oct(l, i) & 192) != 128 { break }
-                            i = i + 1
-                        }
-                        if shut { break }
-                    }
-                    if !shut { break }
-                    continue
-                }
             }
             if b == 34 {
                 be = i
@@ -2506,9 +2537,10 @@ fn lex_derive(l: *mut Lexer) {
         var dc: derive_decl.Dc = derive_decl.dv_new()
         let r: i32 = derive.dv_run(&dc, (*l).q, (*l).n)
         if r == derive.EXPANDED {
-            (*l).q = derive_decl.dv_out_ptr(&dc)
-            (*l).n = derive_decl.dv_out_len(&dc)
-            derive_decl.dv_release(&dc, true)
+            var out: rt.Buf = derive_decl.dv_take_out(&dc)
+            (*l).q = rt.buf_ptr(&out)
+            (*l).n = rt.buf_len(&out)
+            derive_decl.dv_release(&dc)
             return
         }
         if r == derive.FAILED {
@@ -2517,7 +2549,7 @@ fn lex_derive(l: *mut Lexer) {
             let at: usize = dc.err_at
             m_report(l, derive.dv_line((*l).q, at), derive.dv_col((*l).q, at), dc.err_len as u32)
         }
-        derive_decl.dv_release(&dc, false)
+        derive_decl.dv_release(&dc)
     }
 }
 

@@ -3,10 +3,10 @@
 //!
 //! The result is a `fir::Term::Switch` over the variant number (or over the
 //! integer value) whose cases are **sorted ascending and free of duplicates**.
-//! Subpatterns (nested variants, literals, ranges) are checked as a chain of
-//! comparisons BEHIND the switch; whenever a candidate does not fit, control
-//! moves to the next candidate of the same key and finally to the catch-all
-//! chain.
+//! Subpatterns (nested constructors, literals, ranges, text) and guards are
+//! checked as a chain of tests BEHIND the switch; whenever a candidate does not
+//! fit, control moves to the next candidate of the same key and finally to the
+//! catch-all chain.
 
 use std::collections::BTreeMap;
 
@@ -14,7 +14,9 @@ use crate::ast::Expr;
 use crate::diag::Span;
 use crate::fir::{BlockId, CmpOp, FTy, Op, Term, Val};
 use crate::lower::Lower;
-use crate::sema_match::{enum_by_struct, match_info, EnumDef, MatchInfo, MatchKind, Pattern, MATCH_PREFIX};
+use crate::match_pattern::{Pattern, PLAIN};
+use crate::match_shape::{shape_for, shape_of_column};
+use crate::sema_match::{enum_by_struct, match_info, Arm, EnumDef, MatchInfo, MatchKind, VariantDef, MATCH_PREFIX};
 use crate::types::Type;
 
 /// Range patterns up to this width are resolved into separate jump labels;
@@ -37,7 +39,7 @@ fn scalar_fty(t: &Type) -> Option<FTy> {
         Type::I64 | Type::Isize => FTy::I64,
         Type::U8 => FTy::U8,
         Type::U16 => FTy::U16,
-        Type::U32 => FTy::U32,
+        Type::U32 | Type::Char => FTy::U32,
         Type::U64 | Type::Usize => FTy::U64,
         Type::Bool => FTy::Bool,
         Type::Ptr { .. } => FTy::Ptr,
@@ -125,64 +127,123 @@ struct ArmPlan {
     needs_test: bool,
 }
 
-fn plan_arm(pat: &Pattern, subject_enum: Option<&EnumDef>) -> ArmPlan {
+fn any_key(needs_test: bool) -> ArmPlan {
+    ArmPlan { keys: None, needs_test }
+}
+
+fn plan_arm(arm: &Arm, shape: Option<&EnumDef>) -> ArmPlan {
+    let mut plan = plan_pattern(&arm.pat, shape);
+    plan.needs_test |= arm.guard_len > 0;
+    plan
+}
+
+fn plan_pattern(pat: &Pattern, shape: Option<&EnumDef>) -> ArmPlan {
     match pat {
-        Pattern::Wild(_) | Pattern::Bind(..) => ArmPlan { keys: None, needs_test: false },
-        // Resolved to `Int`/`Bool` by the type check (sema_match.rs,
-        // `resolve_const_patterns`); never reaches the lowering.
-        Pattern::Const(..) => ArmPlan { keys: None, needs_test: true },
+        Pattern::Wild(_) | Pattern::Bind(..) => any_key(false),
+        // Gone after the type check (match_check.rs); never reaches the lowering.
+        Pattern::Const(..) | Pattern::Tuple(..) | Pattern::Struct { .. } | Pattern::Text(..) => any_key(true),
+        Pattern::Seq { .. } => any_key(!pat.is_irrefutable()),
+        Pattern::At { sub, .. } => plan_pattern(sub, shape),
         Pattern::Int(v, _) => ArmPlan { keys: Some(vec![*v]), needs_test: false },
-        Pattern::Bool(b, _) => {
-            ArmPlan { keys: Some(vec![if *b { 1 } else { 0 }]), needs_test: false }
-        }
+        Pattern::Bool(b, _) => ArmPlan { keys: Some(vec![i128::from(*b)]), needs_test: false },
         Pattern::Range { lo, hi, inclusive, .. } => {
             let last = if *inclusive { *hi } else { *hi - 1 };
             let extent = last - *lo + 1;
             if extent > 0 && extent <= MAX_RANGE_KEYS {
-                ArmPlan {
-                    keys: Some((*lo..=last).collect()),
-                    needs_test: false,
-                }
+                ArmPlan { keys: Some((*lo..=last).collect()), needs_test: false }
             } else {
-                ArmPlan { keys: None, needs_test: true }
+                any_key(true)
             }
         }
-        Pattern::Tuple(..) => ArmPlan { keys: None, needs_test: !pat.is_irrefutable() },
+        Pattern::Variant { vname, .. } if vname == PLAIN => any_key(!pat.is_irrefutable()),
         Pattern::Variant { vname, subs, .. } => {
-            let tag = subject_enum
-                .and_then(|d| d.variant(vname))
-                .map(|v| v.tag)
-                .unwrap_or(-1);
-            ArmPlan {
-                keys: Some(vec![tag]),
-                needs_test: subs.iter().any(|s| !s.is_irrefutable()),
-            }
+            let tag = shape.and_then(|d| d.variant(vname)).map_or(-1, |v| v.tag);
+            ArmPlan { keys: Some(vec![tag]), needs_test: subs.iter().any(|s| !s.is_irrefutable()) }
         }
         // Round GAPS: the union of the alternatives' keys. Only when every
         // alternative is decided by its key alone can the arm skip the
         // residual test -- then `1 | 2 | 7` sits in the jump table like
         // three separate arms that share one body.
-        Pattern::Or(alts, _) => {
-            if alts.iter().any(|a| a.is_irrefutable()) {
-                return ArmPlan { keys: None, needs_test: false };
+        Pattern::Or(alts, _) => plan_alternatives(alts, shape),
+    }
+}
+
+fn plan_alternatives(alts: &[Pattern], shape: Option<&EnumDef>) -> ArmPlan {
+    if alts.iter().any(Pattern::is_irrefutable) {
+        return any_key(false);
+    }
+    let plans: Vec<ArmPlan> = alts.iter().map(|a| plan_pattern(a, shape)).collect();
+    let mut keys: Vec<i128> = Vec::new();
+    for p in &plans {
+        let Some(ks) = &p.keys else { return any_key(true) };
+        for k in ks {
+            if !keys.contains(k) {
+                keys.push(*k);
             }
-            let plans: Vec<ArmPlan> = alts.iter().map(|a| plan_arm(a, subject_enum)).collect();
-            if plans.iter().any(|p| p.keys.is_none()) {
-                return ArmPlan { keys: None, needs_test: true };
-            }
-            let mut keys: Vec<i128> = Vec::new();
-            for p in &plans {
-                if let Some(ks) = &p.keys {
-                    for k in ks {
-                        if !keys.contains(k) {
-                            keys.push(*k);
-                        }
-                    }
-                }
-            }
-            ArmPlan { keys: Some(keys), needs_test: plans.iter().any(|p| p.needs_test) }
         }
     }
+    ArmPlan { keys: Some(keys), needs_test: plans.iter().any(|p| p.needs_test) }
+}
+
+/// The value under test: where it lies, its type and the key of the switch.
+struct Scrutinee {
+    addr: Val,
+    ty: Type,
+    key: Val,
+    key_fty: FTy,
+}
+
+/// Evaluates the subject once. A reference subject (`r: &T`) is matched where
+/// it points to.
+fn scrutinee(lo: &mut Lower, mi: &MatchInfo) -> Option<(Scrutinee, Option<EnumDef>)> {
+    let subject_ty = lo.ty_of(&mi.subject);
+    let (ty, reference) = match subject_ty {
+        Type::Ptr { inner, .. } => (*inner, Some(lo.lower_expr(&mi.subject)?)),
+        other => (other, None),
+    };
+    let enum_def = match &ty {
+        Type::Struct(i) => enum_by_struct(*i),
+        _ => None,
+    };
+    let is_enum = enum_def.is_some();
+    let shape = enum_def.or_else(|| shape_of_column(&lo.info.tcx, &ty, mi.arms.iter().map(|a| &a.pat)));
+    if let Some(ft) = scalar_fty(&ty).filter(|f| *f != FTy::Ptr) {
+        let (addr, key) = match reference {
+            Some(addr) => (addr, lo.load(ft, addr)),
+            None => {
+                let v = lo.lower_expr(&mi.subject)?;
+                let (size, align) = lo.size_align(&ty);
+                let slot = lo.alloca(size, align);
+                lo.store(ft, slot, v);
+                (slot, v)
+            }
+        };
+        return Some((Scrutinee { addr, ty, key, key_fty: ft }, shape));
+    }
+    let addr = match reference {
+        Some(addr) => addr,
+        None if is_enum => lo.lower_addr(&mi.subject)?,
+        None => lo.lower_receiver_addr(&mi.subject)?,
+    };
+    let (key, key_fty) = match shape.as_ref().and_then(|d| d.tag_slot.clone()) {
+        Some(slot) => {
+            let fty = scalar_fty(&slot.ty)?;
+            (load_at(lo, addr, slot.offset, fty), fty)
+        }
+        None => (lo.constant(FTy::U32, 0), FTy::U32),
+    };
+    Some((Scrutinee { addr, ty, key, key_fty }, shape))
+}
+
+fn load_at(lo: &mut Lower, addr: Val, offset: u64, fty: FTy) -> Val {
+    let at = if offset == 0 { addr } else { lo.field_addr_at(addr, offset) };
+    lo.load(fty, at)
+}
+
+/// The blocks a match jumps between.
+struct Blocks {
+    bodies: Vec<BlockId>,
+    join: BlockId,
 }
 
 pub(crate) fn lower_match_into(lo: &mut Lower, idx: usize, span: Span, value_into: Option<Val>) -> Option<()> {
@@ -194,40 +255,12 @@ pub(crate) fn lower_match_into(lo: &mut Lower, idx: usize, span: Span, value_int
         let body = mi.arms.first().map(|a| &a.body)?;
         return lo.lower_block_with_value(body, value_into);
     }
-    let sty = lo.ty_of(&mi.subject);
-    let def = match &sty {
-        Type::Struct(i) => enum_by_struct(*i),
-        _ => None,
-    };
-
-    // Determine the key value and the address of the subject
-    let (base_addr, key, key_fty) = match &def {
-        Some(_) => {
-            let a = lo.lower_addr(&mi.subject)?;
-            let k = lo.load(FTy::U32, a);
-            (a, k, FTy::U32)
-        }
-        None if crate::value_eq::tuple_fields(&lo.info.tcx, &sty).is_some() => {
-            let a = lo.lower_receiver_addr(&mi.subject)?;
-            (a, lo.constant(FTy::U32, 0), FTy::U32)
-        }
-        None => {
-            let ft = match scalar_fty(&sty) {
-                Some(f) if f != FTy::Ptr => f,
-                _ => return lo.ice(mi.subject.span, "'match' on an unsupported type"),
-            };
-            let v = lo.lower_expr(&mi.subject)?;
-            let (size, align) = lo.size_align(&sty);
-            let slot = lo.alloca(size, align);
-            lo.store(ft, slot, v);
-            (slot, v, ft)
-        }
-    };
+    let (subject, shape) = scrutinee(lo, &mi)?;
     let start_bb = lo.cur;
 
-    let plans: Vec<ArmPlan> = mi.arms.iter().map(|a| plan_arm(&a.pat, def.as_ref())).collect();
-    let arm_body: Vec<BlockId> = mi.arms.iter().map(|_| lo.new_block()).collect();
-    let join = lo.new_block();
+    let plans: Vec<ArmPlan> = mi.arms.iter().map(|a| plan_arm(a, shape.as_ref())).collect();
+    let bodies: Vec<BlockId> = mi.arms.iter().map(|_| lo.new_block()).collect();
+    let blocks = Blocks { bodies, join: lo.new_block() };
 
     // Collect the keys (ascending, free of duplicates)
     let mut keys: BTreeMap<i128, Vec<usize>> = BTreeMap::new();
@@ -242,35 +275,33 @@ pub(crate) fn lower_match_into(lo: &mut Lower, idx: usize, span: Span, value_int
     // Candidate lists per key (source text order)
     let mut cases: Vec<(i128, BlockId)> = Vec::new();
     let default_cands = candidates(&plans, None);
-    let default_bb = emit_chain(lo, &mi, &plans, &default_cands, base_addr, key, key_fty, &sty, def.as_ref(), &arm_body, join)?;
+    let default_bb = emit_chain(lo, &mi, &subject, &plans, &default_cands, &blocks, blocks.join)?;
     for k in keys.keys().copied().collect::<Vec<_>>() {
         let cands = candidates(&plans, Some(k));
-        let bb = emit_chain(lo, &mi, &plans, &cands, base_addr, key, key_fty, &sty, def.as_ref(), &arm_body, default_bb)?;
+        let bb = emit_chain(lo, &mi, &subject, &plans, &cands, &blocks, default_bb)?;
         cases.push((k, bb));
     }
 
     if cases.is_empty() {
         lo.f.set_term(start_bb, Term::Br(default_bb));
     } else {
-        lo.f.set_term(
-            start_bb,
-            Term::Switch { val: key, ty: key_fty, cases, default: default_bb },
-        );
+        let term = Term::Switch { val: subject.key, ty: subject.key_fty, cases, default: default_bb };
+        lo.f.set_term(start_bb, term);
     }
 
     // Body of every case
     for (i, arm) in mi.arms.iter().enumerate() {
-        lo.cur = arm_body[i];
+        lo.cur = blocks.bodies[i];
         lo.enter();
-        bind_pattern(lo, base_addr, &arm.pat, &sty, def.as_ref());
-        let r = lo.lower_block_with_value(&arm.body, value_into);
+        bind_pattern(lo, subject.addr, &arm.pat, &subject.ty);
+        let r = lo.lower_block_with_value(&arm.action(), value_into);
         lo.leave();
         r?;
         if !lo.terminated() {
-            lo.set_term(Term::Br(join));
+            lo.set_term(Term::Br(blocks.join));
         }
     }
-    lo.cur = join;
+    lo.cur = blocks.join;
     Some(())
 }
 
@@ -296,61 +327,77 @@ fn candidates(plans: &[ArmPlan], key: Option<i128>) -> Vec<usize> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_chain(
     lo: &mut Lower,
     mi: &MatchInfo,
+    subject: &Scrutinee,
     plans: &[ArmPlan],
     cands: &[usize],
-    base_addr: Val,
-    key: Val,
-    key_fty: FTy,
-    sty: &Type,
-    def: Option<&EnumDef>,
-    arm_body: &[BlockId],
+    blocks: &Blocks,
     fallthrough: BlockId,
 ) -> Option<BlockId> {
     let entry = lo.new_block();
     lo.cur = entry;
     for ai in cands {
-        let arm = match mi.arms.get(*ai) {
-            Some(a) => a,
-            None => continue,
-        };
-        let body = match arm_body.get(*ai) {
-            Some(b) => *b,
-            None => continue,
+        let (Some(arm), Some(body)) = (mi.arms.get(*ai), blocks.bodies.get(*ai).copied()) else {
+            continue;
         };
         if !plans[*ai].needs_test {
             lo.set_term(Term::Br(body));
             return Some(entry);
         }
         let fail = lo.new_block();
-        emit_tests(lo, base_addr, &arm.pat, sty, def, key, key_fty, fail)?;
-        lo.set_term(Term::Br(body));
+        emit_tests(lo, subject, &arm.pat, fail)?;
+        emit_guard(lo, subject, arm, body, fail)?;
         lo.cur = fail;
     }
     lo.set_term(Term::Br(fallthrough));
     Some(entry)
 }
 
-/// Residual checks of a pattern. On success control falls through to block
-/// `lo.cur` (after the return), on failure it goes to `fail`.
-#[allow(clippy::too_many_arguments)]
-fn emit_tests(
-    lo: &mut Lower,
-    base_addr: Val,
-    pat: &Pattern,
-    ty: &Type,
-    def: Option<&EnumDef>,
-    key: Val,
-    key_fty: FTy,
-    fail: BlockId,
-) -> Option<()> {
+/// Ends the tests of an arm: into the body, if there is a guard only when it holds.
+fn emit_guard(lo: &mut Lower, subject: &Scrutinee, arm: &Arm, body: BlockId, fail: BlockId) -> Option<()> {
+    let Some((prepare, cond)) = arm.guard() else {
+        lo.set_term(Term::Br(body));
+        return Some(());
+    };
+    lo.enter();
+    bind_pattern(lo, subject.addr, &arm.pat, &subject.ty);
+    let value = prepare
+        .iter()
+        .try_for_each(|s| lo.lower_stmt(s))
+        .and_then(|()| lo.lower_expr(cond));
+    lo.leave();
+    lo.set_term(Term::BrCond { cond: value?, then_bb: body, else_bb: fail });
+    Some(())
+}
+
+/// Goes on in a new block if `cond` holds, else to `fail`.
+fn require(lo: &mut Lower, cond: Val, fail: BlockId) {
+    let next = lo.new_block();
+    lo.set_term(Term::BrCond { cond, then_bb: next, else_bb: fail });
+    lo.cur = next;
+}
+
+pub(crate) fn require_cmp(lo: &mut Lower, op: CmpOp, ty: FTy, a: Val, b: i128, fail: BlockId) {
+    let k = lo.constant(ty, b);
+    let c = lo.push(FTy::Bool, Op::Cmp { op, ty, a, b: k });
+    require(lo, c, fail);
+}
+
+/// Residual checks of a whole arm: what the switch on the key has not decided.
+/// On success control falls through in `lo.cur`, on failure it goes to `fail`.
+fn emit_tests(lo: &mut Lower, subject: &Scrutinee, pat: &Pattern, fail: BlockId) -> Option<()> {
     match pat {
         Pattern::Wild(_) | Pattern::Bind(..) | Pattern::Int(..) | Pattern::Bool(..) => Some(()),
-        Pattern::Const(_, sp) => lo.ice(*sp, "unresolved constant pattern"),
-        Pattern::Tuple(subs, _) => crate::match_tuple::tests(lo, base_addr, subs, ty, fail),
+        Pattern::At { sub, .. } => emit_tests(lo, subject, sub, fail),
+        Pattern::Seq { .. } => crate::match_seq::test(lo, subject.addr, pat, fail),
+        Pattern::Range { lo: rlo, hi, inclusive, .. } => {
+            let last = if *inclusive { *hi } else { *hi - 1 };
+            require_cmp(lo, CmpOp::Ge, subject.key_fty, subject.key, *rlo, fail);
+            require_cmp(lo, CmpOp::Le, subject.key_fty, subject.key, last, fail);
+            Some(())
+        }
         // Round GAPS: the key dispatch only knows that ONE of the
         // alternatives may match -- test each one in full (key and
         // residual), the first that holds wins.
@@ -358,8 +405,8 @@ fn emit_tests(
             let ok = lo.new_block();
             for a in alts {
                 let next = lo.new_block();
-                emit_key_test(lo, a, def, key, key_fty, next)?;
-                emit_tests(lo, base_addr, a, ty, def, key, key_fty, next)?;
+                emit_key_test(lo, a, subject, next)?;
+                emit_tests(lo, subject, a, next)?;
                 lo.set_term(Term::Br(ok));
                 lo.cur = next;
             }
@@ -367,223 +414,128 @@ fn emit_tests(
             lo.cur = ok;
             Some(())
         }
-        Pattern::Range { lo: rlo, hi, inclusive, .. } => {
-            let last = if *inclusive { *hi } else { *hi - 1 };
-            let c1 = {
-                let k = lo.constant(key_fty, *rlo);
-                lo.push(FTy::Bool, Op::Cmp { op: CmpOp::Ge, ty: key_fty, a: key, b: k })
-            };
-            let next = lo.new_block();
-            lo.set_term(Term::BrCond { cond: c1, then_bb: next, else_bb: fail });
-            lo.cur = next;
-            let c2 = {
-                let k = lo.constant(key_fty, last);
-                lo.push(FTy::Bool, Op::Cmp { op: CmpOp::Le, ty: key_fty, a: key, b: k })
-            };
-            let next2 = lo.new_block();
-            lo.set_term(Term::BrCond { cond: c2, then_bb: next2, else_bb: fail });
-            lo.cur = next2;
-            Some(())
-        }
         Pattern::Variant { vname, subs, span, .. } => {
-            let d = match def {
-                Some(d) => d.clone(),
-                None => return lo.ice(*span, "variant pattern without enum"),
-            };
-            let v = match d.variant(vname) {
-                Some(v) => v.clone(),
-                None => return lo.ice(*span, "unknown variant in lowering"),
-            };
-            for (i, sub) in subs.iter().enumerate() {
-                if sub.is_irrefutable() {
-                    continue;
-                }
-                let off = match v.offsets.get(i) {
-                    Some(o) => *o,
-                    None => return lo.ice(*span, "payload field without offset"),
-                };
-                let fty = match v.fields.get(i) {
-                    Some(t) => t.clone(),
-                    None => return lo.ice(*span, "payload field without type"),
-                };
-                // Layer field access <-> storage location (layout.rs)
-                let addr = lo.field_addr_at(base_addr, off);
-                emit_sub_test(lo, addr, sub, &fty, fail)?;
-            }
-            Some(())
+            let v = constructor(lo, &subject.ty, vname, *span)?.1;
+            emit_field_tests(lo, subject.addr, &v, subs, fail)
         }
+        _ => emit_sub_test(lo, subject.addr, pat, &subject.ty, fail),
     }
 }
 
 /// Round GAPS: does the KEY of the subject fit this alternative? (For a
 /// plain arm the switch on the key answers that; inside `A | B` it must be
 /// asked per alternative.) Ranges check themselves in `emit_tests`.
-fn emit_key_test(
-    lo: &mut Lower,
-    pat: &Pattern,
-    def: Option<&EnumDef>,
-    key: Val,
-    key_fty: FTy,
-    fail: BlockId,
-) -> Option<()> {
+fn emit_key_test(lo: &mut Lower, pat: &Pattern, subject: &Scrutinee, fail: BlockId) -> Option<()> {
     let want: i128 = match pat {
         Pattern::Int(v, _) => *v,
-        Pattern::Bool(b, _) => {
-            if *b {
-                1
-            } else {
-                0
-            }
-        }
-        Pattern::Variant { vname, span, .. } => {
-            match def.and_then(|d| d.variant(vname)).map(|v| v.tag) {
-                Some(t) => t,
-                None => return lo.ice(*span, "unknown variant in an alternative"),
-            }
-        }
+        Pattern::Bool(b, _) => i128::from(*b),
+        Pattern::Variant { vname, span, .. } if vname != PLAIN => constructor(lo, &subject.ty, vname, *span)?.1.tag,
         _ => return Some(()),
     };
-    let k = lo.constant(key_fty, want);
-    let c = lo.push(FTy::Bool, Op::Cmp { op: CmpOp::Eq, ty: key_fty, a: key, b: k });
-    let next = lo.new_block();
-    lo.set_term(Term::BrCond { cond: c, then_bb: next, else_bb: fail });
-    lo.cur = next;
+    require_cmp(lo, CmpOp::Eq, subject.key_fty, subject.key, want, fail);
     Some(())
 }
 
-pub(crate) fn emit_sub_test(
-    lo: &mut Lower,
-    addr: Val,
-    pat: &Pattern,
-    ty: &Type,
-    fail: BlockId,
-) -> Option<()> {
+/// The view of `ty` in which `vname` is a constructor, and that constructor.
+fn constructor(lo: &mut Lower, ty: &Type, vname: &str, span: Span) -> Option<(EnumDef, VariantDef)> {
+    let Some(def) = shape_for(&lo.info.tcx, ty, vname) else {
+        return lo.ice(span, "constructor pattern on a type without constructors");
+    };
+    match def.variant(vname).cloned() {
+        Some(v) => Some((def, v)),
+        None => lo.ice(span, "unknown variant in lowering"),
+    }
+}
+
+/// Address, type and sub-pattern of every field of the constructor `v` at `addr`.
+fn fields<'a>(lo: &mut Lower, addr: Val, v: &VariantDef, subs: &'a [Pattern]) -> Vec<(Val, Type, &'a Pattern)> {
+    let offsets = v.offsets.iter().copied();
+    subs.iter()
+        .zip(v.fields.iter().cloned().zip(offsets))
+        // Layer field access <-> storage location (layout.rs)
+        .map(|(sub, (ty, off))| (lo.field_addr_at(addr, off), ty, sub))
+        .collect()
+}
+
+fn emit_field_tests(lo: &mut Lower, addr: Val, v: &VariantDef, subs: &[Pattern], fail: BlockId) -> Option<()> {
+    for (i, sub) in subs.iter().enumerate() {
+        if sub.is_irrefutable() {
+            continue;
+        }
+        let (Some(off), Some(ty)) = (v.offsets.get(i).copied(), v.fields.get(i).cloned()) else {
+            return lo.ice(sub.span(), "payload field without offset");
+        };
+        let at = lo.field_addr_at(addr, off);
+        emit_sub_test(lo, at, sub, &ty, fail)?;
+    }
+    Some(())
+}
+
+/// Tests the value of type `ty` at `addr` against `pat`.
+pub(crate) fn emit_sub_test(lo: &mut Lower, addr: Val, pat: &Pattern, ty: &Type, fail: BlockId) -> Option<()> {
     match pat {
         Pattern::Wild(_) | Pattern::Bind(..) => Some(()),
-        Pattern::Const(_, sp) => lo.ice(*sp, "unresolved constant pattern"),
+        Pattern::At { sub, .. } => emit_sub_test(lo, addr, sub, ty, fail),
+        Pattern::Seq { .. } => crate::match_seq::test(lo, addr, pat, fail),
+        Pattern::Const(_, sp) | Pattern::Tuple(_, sp) => lo.ice(*sp, "unresolved pattern"),
+        Pattern::Struct { span, .. } => lo.ice(*span, "unresolved struct pattern"),
         // The parser builds `A | B` only at the top of an arm.
         Pattern::Or(_, sp) => lo.ice(*sp, "nested alternatives"),
-        Pattern::Tuple(subs, _) => crate::match_tuple::tests(lo, addr, subs, ty, fail),
         Pattern::Int(v, span) => {
-            let ft = match scalar_fty(ty) {
-                Some(f) => f,
-                None => return lo.ice(*span, "number pattern on a non-scalar field"),
-            };
+            let Some(ft) = scalar_fty(ty) else { return lo.ice(*span, "number pattern on a non-scalar field") };
             let a = lo.load(ft, addr);
-            let b = lo.constant(ft, *v);
-            let c = lo.push(FTy::Bool, Op::Cmp { op: CmpOp::Eq, ty: ft, a, b });
-            let next = lo.new_block();
-            lo.set_term(Term::BrCond { cond: c, then_bb: next, else_bb: fail });
-            lo.cur = next;
+            require_cmp(lo, CmpOp::Eq, ft, a, *v, fail);
             Some(())
         }
         Pattern::Bool(v, _) => {
             let a = lo.load(FTy::Bool, addr);
-            let b = lo.constant(FTy::Bool, if *v { 1 } else { 0 });
-            let c = lo.push(FTy::Bool, Op::Cmp { op: CmpOp::Eq, ty: FTy::Bool, a, b });
-            let next = lo.new_block();
-            lo.set_term(Term::BrCond { cond: c, then_bb: next, else_bb: fail });
-            lo.cur = next;
+            require_cmp(lo, CmpOp::Eq, FTy::Bool, a, i128::from(*v), fail);
             Some(())
         }
         Pattern::Range { lo: rlo, hi, inclusive, span } => {
-            let ft = match scalar_fty(ty) {
-                Some(f) => f,
-                None => return lo.ice(*span, "range pattern on a non-scalar field"),
-            };
+            let Some(ft) = scalar_fty(ty) else { return lo.ice(*span, "range pattern on a non-scalar field") };
             let last = if *inclusive { *hi } else { *hi - 1 };
             let a = lo.load(ft, addr);
-            let k1 = lo.constant(ft, *rlo);
-            let c1 = lo.push(FTy::Bool, Op::Cmp { op: CmpOp::Ge, ty: ft, a, b: k1 });
-            let next = lo.new_block();
-            lo.set_term(Term::BrCond { cond: c1, then_bb: next, else_bb: fail });
-            lo.cur = next;
-            let k2 = lo.constant(ft, last);
-            let c2 = lo.push(FTy::Bool, Op::Cmp { op: CmpOp::Le, ty: ft, a, b: k2 });
-            let next2 = lo.new_block();
-            lo.set_term(Term::BrCond { cond: c2, then_bb: next2, else_bb: fail });
-            lo.cur = next2;
+            require_cmp(lo, CmpOp::Ge, ft, a, *rlo, fail);
+            require_cmp(lo, CmpOp::Le, ft, a, last, fail);
+            Some(())
+        }
+        Pattern::Text(text, span) => {
+            let (size, align) = lo.size_align(ty);
+            let literal = lo.alloca(size, align);
+            lo.write_str_octets(literal, ty, text, *span)?;
+            let same = crate::value_eq::lower(lo, addr, literal, ty, *span)?;
+            require(lo, same, fail);
             Some(())
         }
         Pattern::Variant { vname, subs, span, .. } => {
-            let sidx = match ty {
-                Type::Struct(i) => *i,
-                _ => return lo.ice(*span, "variant pattern on a non-enum"),
-            };
-            let d = match enum_by_struct(sidx) {
-                Some(d) => d,
-                None => return lo.ice(*span, "variant pattern on a non-enum"),
-            };
-            let v = match d.variant(vname) {
-                Some(v) => v.clone(),
-                None => return lo.ice(*span, "unknown variant in lowering"),
-            };
-            let a = lo.load(FTy::U32, addr);
-            let b = lo.constant(FTy::U32, v.tag);
-            let c = lo.push(FTy::Bool, Op::Cmp { op: CmpOp::Eq, ty: FTy::U32, a, b });
-            let next = lo.new_block();
-            lo.set_term(Term::BrCond { cond: c, then_bb: next, else_bb: fail });
-            lo.cur = next;
-            for (i, sub) in subs.iter().enumerate() {
-                if sub.is_irrefutable() {
-                    continue;
-                }
-                let off = match v.offsets.get(i) {
-                    Some(o) => *o,
-                    None => return lo.ice(*span, "payload field without offset"),
-                };
-                let ft = match v.fields.get(i) {
-                    Some(t) => t.clone(),
-                    None => return lo.ice(*span, "payload field without type"),
-                };
-                // Layer field access <-> storage location (layout.rs)
-                let sa = lo.field_addr_at(addr, off);
-                emit_sub_test(lo, sa, sub, &ft, fail)?;
+            let (def, v) = constructor(lo, ty, vname, *span)?;
+            if let Some(slot) = def.tag_slot {
+                let Some(ft) = scalar_fty(&slot.ty) else { return lo.ice(*span, "constructor tag without scalar type") };
+                let tag = load_at(lo, addr, slot.offset, ft);
+                require_cmp(lo, CmpOp::Eq, ft, tag, v.tag, fail);
             }
-            Some(())
+            emit_field_tests(lo, addr, &v, subs, fail)
         }
     }
 }
 
 /// Bindings of a pattern: every binding is the ADDRESS of the matched value
 /// (enum values live in memory, bindings are immutable).
-pub(crate) fn bind_pattern(lo: &mut Lower, addr: Val, pat: &Pattern, ty: &Type, def: Option<&EnumDef>) {
+pub(crate) fn bind_pattern(lo: &mut Lower, addr: Val, pat: &Pattern, ty: &Type) {
     match pat {
-        Pattern::Wild(_)
-        | Pattern::Const(..)
-        | Pattern::Int(..)
-        | Pattern::Bool(..)
-        | Pattern::Range { .. }
-        | Pattern::Or(..) => {}
         Pattern::Bind(name, _) => lo.declare(name, addr),
-        Pattern::Tuple(subs, _) => crate::match_tuple::bind(lo, addr, subs, ty),
+        Pattern::Seq { .. } => crate::match_seq::bind(lo, addr, pat),
+        Pattern::At { name, sub, .. } => {
+            lo.declare(name, addr);
+            bind_pattern(lo, addr, sub, ty);
+        }
         Pattern::Variant { vname, subs, .. } => {
-            let d = match (def, ty) {
-                (Some(d), _) => Some(d.clone()),
-                (None, Type::Struct(i)) => enum_by_struct(*i),
-                _ => None,
-            };
-            let d = match d {
-                Some(d) => d,
-                None => return,
-            };
-            let v = match d.variant(vname) {
-                Some(v) => v.clone(),
-                None => return,
-            };
-            for (i, sub) in subs.iter().enumerate() {
-                let off = match v.offsets.get(i) {
-                    Some(o) => *o,
-                    None => continue,
-                };
-                let ft = match v.fields.get(i) {
-                    Some(t) => t.clone(),
-                    None => continue,
-                };
-                // Layer field access <-> storage location (layout.rs)
-                let sa = lo.field_addr_at(addr, off);
-                bind_pattern(lo, sa, sub, &ft, None);
+            let Some(v) = shape_for(&lo.info.tcx, ty, vname).and_then(|d| d.variant(vname).cloned()) else { return };
+            for (at, field, sub) in fields(lo, addr, &v, subs) {
+                bind_pattern(lo, at, sub, &field);
             }
         }
+        _ => {}
     }
 }

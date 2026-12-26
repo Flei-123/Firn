@@ -41,16 +41,30 @@ import ast
 import types
 import sema
 import membership
+import printany
+import textloop
 import capture
+import lockguard
+import threadclos
 import fir
 import pattern
+import patlower
 import err
+import errshape
+import errview
 import gc
 import iface
 import core
+import asynctype
+import asynclower
 
 export { Lower, low_new, low_free, low_run, low_one, low_error, low_fir, low_unsuitable,
-    low_mu_set, low_fe_set, low_gc_set, low_if_set, low_checked_set }
+    // what patlower.fi and pattests.fi build on
+    mul, tree, sm, tf, fty, e_fty, push, constant, load, store, alloca, new_block, term, terminated,
+    range_on, range_off, create, apply_moves, address, receiver_address, value, values_equal, stmt,
+    arm_block, q_size, q_align, ptradd_const, elem_address, current_block, set_block, fail_lowering, switch_start,
+    switch_case, switch_end,
+    low_mu_set, low_fe_set, low_gc_set, low_if_set, low_checked_set, low_bodies }
 
 const NONE: u32 = 4294967295
 
@@ -76,7 +90,12 @@ struct Lower {
     l_cont: Vec[u32]
     l_depth: Vec[u32] // stack depth of the deferred statements per loop
     d_stmt: Vec[u32] // deferred statements, in order of declaration
-    d_err: Vec[u32] // 1 = `errdefer`
+    d_err: Vec[u32] // 1 = `errdefer`, 3 = release the thread record `d_stmt`
+    tr_size: u64 // its size
+    // lock guards that are only looked into (lockguard.fi): dropped after the statement
+    tg_addr: Vec[u32]
+    tg_ty: Vec[u32]
+    l_temp: Vec[u32] // number of them when each loop body begins
     d_limit: Vec[u32] // bounds per block level
     // ROUND OWN-3 (moves.fi): the destruction of a local that owns a value
     // with a `drop` is an entry of the same stack: `d_err` = 2, and `d_stmt`
@@ -101,6 +120,8 @@ struct Lower {
     // expression's own position (`ast.expr_pos`), so nothing needs to be
     // tracked here -- only the scratch buffer that builds the sentence.
     msg: rt.Buf
+    // (name, value size, sret) per lowered `async` body, for asyncsplit.fi
+    abodies: Vec[u32]
 }
 
 fn low_new(b: u64, it: u64, sm: u64) -> Lower {
@@ -111,11 +132,12 @@ fn low_new(b: u64, it: u64, sm: u64) -> Lower {
         v_name: vec_new[u32](), v_slot: vec_new[u32](), v_ty: vec_new[u32](),
         b_limit: vec_new[u32](),
         l_break: vec_new[u32](), l_cont: vec_new[u32](), l_depth: vec_new[u32](),
+        tg_addr: vec_new[u32](), tg_ty: vec_new[u32](), l_temp: vec_new[u32](),
         d_stmt: vec_new[u32](), d_err: vec_new[u32](), d_limit: vec_new[u32](),
         dr_slot: vec_new[u32](), dr_ty: vec_new[u32](), ms: vec_new[u32](),
         sret: NONE, mu: 0, feh: 0, gcr: 0, ifr: 0, err: 0, unsuitable: false,
         pin_node: NONE, pin_addr: 0,
-        checked: true, msg: rt.buf_new(),
+        checked: true, msg: rt.buf_new(), tr_size: 0, abodies: vec_new[u32](),
     }
 }
 
@@ -133,9 +155,13 @@ fn low_free(l: *mut Lower) {
         vec_free[u32](&(*l).l_break)
         vec_free[u32](&(*l).l_cont)
         vec_free[u32](&(*l).l_depth)
+        vec_free[u32](&(*l).tg_addr)
+        vec_free[u32](&(*l).tg_ty)
+        vec_free[u32](&(*l).l_temp)
         vec_free[u32](&(*l).d_stmt)
         vec_free[u32](&(*l).d_err)
         vec_free[u32](&(*l).d_limit)
+        vec_free[u32](&(*l).abodies)
         vec_free[u32](&(*l).dr_slot)
         vec_free[u32](&(*l).dr_ty)
         vec_free[u32](&(*l).ms)
@@ -169,6 +195,7 @@ fn ifl(l: *mut Lower) -> *mut iface.If { unsafe { return (*l).ifr as *mut iface.
 fn has_if(l: *mut Lower) -> bool { unsafe { return (*l).ifr != 0 } }
 fn low_unsuitable(l: *mut Lower) -> bool { unsafe { return (*l).unsuitable } }
 fn low_fir(l: *mut Lower) -> *mut fir.Fir { unsafe { return &(*l).f } }
+fn low_bodies(l: *mut Lower) -> *mut Vec[u32] { unsafe { return &(*l).abodies } }
 
 fn tree(l: *mut Lower) -> *mut ast.Tree { unsafe { return (*l).b as *mut ast.Tree } }
 fn sm(l: *mut Lower) -> *mut sema.Sema { unsafe { return (*l).sm as *mut sema.Sema } }
@@ -187,12 +214,12 @@ fn is_aggregate(l: *mut Lower, t: u32) -> bool {
 }
 
 // FIR type of a scalar source type; fir.NONE for an aggregate.
-static FTY_MAP: [u8; 19] = "012345677389:;  < ;"
+static FTY_MAP: [u8; 20] = "012345677389:;  < ;6"
 
 fn fty(l: *mut Lower, t: u32) -> u32 {
     unsafe {
         let k: u32 = types.ty_kind(tf(l), t)
-        if k < 19 {
+        if k < 20 {
             let cb: u8 = *(((&FTY_MAP[0]) as u64 +% k as u64) as *mut u8)
             let c: u32 = cb as u32
             if c != 32 { return c - 48 }
@@ -531,6 +558,23 @@ fn overaligned_slot(l: *mut Lower, size: u64, align: u64) -> u32 {
     }
 }
 
+fn current_block(l: *mut Lower) -> u32 { unsafe { return (*l).cur } }
+fn set_block(l: *mut Lower, bb: u32) { unsafe { (*l).cur = bb } }
+fn fail_lowering(l: *mut Lower) { unsafe { (*l).err = (*l).err + 1 } }
+
+// A switch is collected case by case and then set as the end of `start`.
+fn switch_start(l: *mut Lower) -> u32 { unsafe { return fir.sw_start(&(*l).f) } }
+fn switch_case(l: *mut Lower, key: i64, bb: u32) { unsafe { fir.sw_add(&(*l).f, key, bb) } }
+fn switch_end(l: *mut Lower, start: u32, key: u32, kft: u32, fallback: u32, off: u32, len: u32) {
+    unsafe {
+        if len == 0 {
+            fir.term_set(&(*l).f, (*l).fi, start, fir.TERM_BR, fallback, 0, 0)
+        } else {
+            fir.term_switch(&(*l).f, (*l).fi, start, key, kft, fallback, off, len)
+        }
+    }
+}
+
 fn new_block(l: *mut Lower) -> u32 {
     unsafe { return fir.block_new(&(*l).f, (*l).fi) }
 }
@@ -606,6 +650,8 @@ fn defer_level_off(l: *mut Lower) {
                 stmt(l, vec_at[u32](&(*l).d_stmt, i))
             } else if vec_at[u32](&(*l).d_err, i) == 2 {
                 run_drop(l, vec_at[u32](&(*l).d_stmt, i))
+            } else if vec_at[u32](&(*l).d_err, i) == 3 {
+                thread_record_release(l, vec_at[u32](&(*l).d_stmt, i), (*l).tr_size)
             }
         }
         while vec_len[u32](&(*l).d_stmt) > g as usize {
@@ -620,6 +666,8 @@ fn defer_level_off(l: *mut Lower) {
 // UNCHANGED: `defer_level_off` drops its own level. Anything produced
 // afterwards lands in the unreachable block behind the jump.
 fn defer_to_mf(l: *mut Lower, depth: u32, with_error: bool) {
+    // depth 0 leaves the function: every guard temporary dies
+    if depth == 0 { temporaries_drop_live(l, 0) }
     unsafe {
         var e: usize = vec_len[u32](&(*l).d_limit)
         var end: usize = vec_len[u32](&(*l).d_stmt)
@@ -633,6 +681,8 @@ fn defer_to_mf(l: *mut Lower, depth: u32, with_error: bool) {
                 // `lower_defers_to(depth, with_error)` in stage 0.
                 if vec_at[u32](&(*l).d_err, i) == 2 {
                     run_drop(l, vec_at[u32](&(*l).d_stmt, i))
+                } else if vec_at[u32](&(*l).d_err, i) == 3 {
+                    thread_record_release(l, vec_at[u32](&(*l).d_stmt, i), (*l).tr_size)
                 } else if vec_at[u32](&(*l).d_err, i) == 0 || with_error {
                     stmt(l, vec_at[u32](&(*l).d_stmt, i))
                 }
@@ -687,6 +737,49 @@ fn ms_remove(l: *mut Lower, slot: u32) {
             i = i + 1
         }
     }
+}
+
+// Drops the guard temporaries above `floor`, newest first. They stay listed: the code behind
+// the jump still owes them.
+fn temporaries_drop_live(l: *mut Lower, floor: u32) {
+    unsafe {
+        var k: usize = vec_len[u32](&(*l).tg_addr)
+        while k > floor as usize {
+            k = k - 1
+            emit_drop(l, vec_at[u32](&(*l).tg_addr, k), vec_at[u32](&(*l).tg_ty, k))
+        }
+    }
+}
+
+fn temporaries_mark(l: *mut Lower) -> u32 { unsafe { return vec_len[u32](&(*l).tg_addr) as u32 } }
+
+// The statement or condition that made the temporaries since `floor` is done.
+fn temporaries_release(l: *mut Lower, floor: u32) {
+    if !terminated(l) { temporaries_drop_live(l, floor) }
+    unsafe {
+        vec_shorten[u32](&(*l).tg_addr, floor as usize)
+        vec_shorten[u32](&(*l).tg_ty, floor as usize)
+    }
+}
+
+// HOOK guard: the guard struct at `addr` came out of `base`, which nobody else owns.
+fn temporary_note(l: *mut Lower, base: u32, ty: u32, addr: u32) {
+    let b: *mut ast.Tree = tree(l)
+    let k: u32 = ast.e_kind(b, base)
+    let owned: bool = k == ast.E_ID || k == ast.E_FIELD || k == ast.E_IDX || (k == ast.E_UN && ast.e_a(b, base) == 3)
+    if owned || !lockguard.guard_is(tf(l), names(l), ty) { return }
+    unsafe {
+        vec_push[u32](&(*l).tg_addr, addr)
+        vec_push[u32](&(*l).tg_ty, ty)
+    }
+}
+
+// The value of a condition; guards taken for it are released before the branch.
+fn condition(l: *mut Lower, e: u32) -> u32 {
+    let floor: u32 = temporaries_mark(l)
+    let v: u32 = value(l, e)
+    temporaries_release(l, floor)
+    return v
 }
 
 // The local at `slot` owns a value of type `t` with a `drop`: it dies with
@@ -769,6 +862,15 @@ fn run_drop(l: *mut Lower, idx: u32) {
 // Calls `drop` of the value at `addr`: the `drop` of the struct itself
 // first, then the fields in order of declaration (an array: its elements in
 // order).
+// The enum whose tag decides what is destroyed; an error union counts as one
+// (errview.fi), so only the live part of it dies.
+fn drop_view(l: *mut Lower, sidx: u32) -> u32 {
+    if has_fe(l) && has_mu(l) {
+        return errview.errview_at(fel(l), mul(l), tf(l), sidx)
+    }
+    return pattern.pat_enum_at_struct(mul(l), sidx)
+}
+
 fn emit_drop(l: *mut Lower, addr: u32, t: u32) {
     let k: u32 = types.ty_kind(tf(l), t)
     if k == types.K_STRUCT {
@@ -783,8 +885,7 @@ fn emit_drop(l: *mut Lower, addr: u32, t: u32) {
         // r200: an enum keeps the payloads of its variants on top of one
         // another; only the payload of the variant that is stored is
         // destroyed, chosen by the tag at run time.
-        let m: *mut pattern.Pat = mul(l)
-        let ei: u32 = pattern.pat_enum_at_struct(m, si as u32)
+        let ei: u32 = drop_view(l, si as u32)
         if ei != NONE {
             enum_drop(l, addr, ei)
             return
@@ -1136,12 +1237,16 @@ fn address_inner(l: *mut Lower, e: u32) -> u32 {
             return value(l, ast.e_b(b, e))
         }
         if a == ast.E_FIELD {
+            if asynctype.is_await_name(names(l), ast.e_b(b, e)) {
+                return await_address(l, e)
+            }
             let bt: u32 = sema.sema_ty(sm(l), ast.e_a(b, e))
             var si: usize = 0
             var base: u32 = 0
             if types.ty_kind(tf(l), bt) == types.K_STRUCT {
                 si = types.ty_a(tf(l), bt) as usize
                 base = address(l, ast.e_a(b, e))
+                temporary_note(l, ast.e_a(b, e), bt, base)
             } else if types.ty_kind(tf(l), bt) == types.K_PTR {
                 // `p.f` on a pointer to a struct: dereference automatically.
                 let inner: u32 = types.ty_a(tf(l), bt)
@@ -1155,7 +1260,13 @@ fn address_inner(l: *mut Lower, e: u32) -> u32 {
                 give_up(l)
                 return 0
             }
-            return ptradd_const(l, base, field_offset(l, si, ast.e_b(b, e)))
+            var field: u32 = ptradd_const(l, base, field_offset(l, si, ast.e_b(b, e)))
+            // HOOK guard: from the address of the field to the place behind it
+            let guard_ty: u32 = struct_ty_of(l, bt)
+            if lockguard.guard_value_ptr(tf(l), names(l), guard_ty, ast.e_b(b, e)) != NONE {
+                field = load(l, fir.T_PTR, field)
+            }
+            return field
         }
         if a == ast.E_IDX {
             let bt: u32 = sema.sema_ty(sm(l), ast.e_a(b, e))
@@ -1172,8 +1283,8 @@ fn address_inner(l: *mut Lower, e: u32) -> u32 {
                     saddr = address(l, ast.e_a(b, e))
                 }
                 // r774: the address of the length word comes first (foreach.rs::seq_words)
-                let slen_a: u32 = ptradd_const(l, saddr, 8)
-                let sdata: u32 = load(l, fir.T_PTR, saddr)
+                let slen_a: u32 = ptradd_const(l, saddr, textloop.length_offset(tf(l), names(l), bt))
+                let sdata: u32 = load(l, fir.T_PTR, ptradd_const(l, saddr, textloop.data_offset(tf(l), names(l), bt)))
                 let slen: u32 = load(l, fir.T_U64, slen_a)
                 let selem: u32 = sema.sema_ty(sm(l), e)
                 let sgr: u64 = q_size(l, selem)
@@ -1215,9 +1326,12 @@ fn address_inner(l: *mut Lower, e: u32) -> u32 {
                 } else {
                     haddr = address(l, ast.e_a(b, e))
                 }
-                let hla: u32 = ptradd_const(l, haddr, 8)
-                base = load(l, fir.T_PTR, haddr)
+                let hla: u32 = ptradd_const(l, haddr, textloop.length_offset(tf(l), names(l), bt))
+                base = load(l, fir.T_PTR, ptradd_const(l, haddr, textloop.data_offset(tf(l), names(l), bt)))
                 let hlen: u32 = load(l, fir.T_U64, hla)
+                if textloop.walks_characters(tf(l), bt) && types.ty_kind(tf(l), elem) == types.K_CHAR {
+                    return next_character(l, base, hlen, ast.e_b(b, e))
+                }
             } else {
                 give_up(l)
                 return 0
@@ -1299,7 +1413,7 @@ fn address_inner(l: *mut Lower, e: u32) -> u32 {
             if vmi != NONE {
                 let vt: u32 = sema.sema_ty(sm(l), e)
                 let vslot: u32 = alloca(l, q_size(l, vt), q_align(l, vt))
-                match_lower(l, vmi, vslot)
+                patlower.match_lower(l, vmi, vslot)
                 return vslot
             }
             // HOOK enum (lower_match.rs): the constructor creates the value itself.
@@ -1543,7 +1657,7 @@ fn write_after(l: *mut Lower, addr: u32, e: u32) {
         if a == ast.E_CALL && (is_aggregate(l, t) || types.ty_kind(tf(l), t) == types.K_VOID) {
             let wmi: u32 = value_match(l, e)
             if wmi != NONE {
-                match_lower(l, wmi, addr)
+                patlower.match_lower(l, wmi, addr)
                 return
             }
         }
@@ -1660,6 +1774,12 @@ fn field_offset(l: *mut Lower, si: usize, fname: u32) -> u64 {
     return 0
 }
 
+// `bt` itself, or the type it points at.
+fn struct_ty_of(l: *mut Lower, bt: u32) -> u32 {
+    if types.ty_kind(tf(l), bt) == types.K_PTR { return types.ty_a(tf(l), bt) }
+    return bt
+}
+
 fn ptradd_const(l: *mut Lower, base: u32, off: u64) -> u32 {
     if off == 0 {
         return base
@@ -1689,11 +1809,65 @@ fn copymem(l: *mut Lower, target: u32, source: u32, size: u64) {
     push_void(l, fir.O_COPYMEM, fir.T_VOID, target, source, 0, size, 0, 0)
 }
 
+// ----------------------------------------------------------------- async
+
+fn note_async_body(l: *mut Lower, name: u32, value_ty: u32, sret: bool) {
+    unsafe {
+        vec_push[u32](&(*l).abodies, name)
+        vec_push[u32](&(*l).abodies, types.size_of(tf(l), value_ty) as u32)
+        var flag: u32 = 0
+        if sret {
+            flag = 1
+        }
+        vec_push[u32](&(*l).abodies, flag)
+    }
+}
+
+// Leaves through the cleanup without a value of its own.
+fn leave_empty(l: *mut Lower) {
+    defer_to(l, 0)
+    unsafe {
+        let fret: u32 = fir.f_ret_of(&(*l).f, (*l).fi)
+        if (*l).sret != NONE {
+            term(l, fir.TERM_RET, (*l).sret, 0, 0)
+        } else if fret == fir.T_VOID {
+            term(l, fir.TERM_RET, NONE, 0, 0)
+        } else {
+            term(l, fir.TERM_RET, constant(l, fret, 0), 0, 0)
+        }
+    }
+}
+
+// `fut.await`: park, leave if cancelled, else take the value into a slot.
+fn await_address(l: *mut Lower, e: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = tree(l)
+        let base: u32 = ast.e_a(b, e)
+        let fut: u32 = value(l, base)
+        let at: asynclower.AwaitBlocks = asynclower.park(&(*l).f, names(l), (*l).fi, (*l).cur, fut)
+        (*l).cur = at.bail
+        leave_empty(l)
+        (*l).cur = at.ok
+        let t: u32 = sema.sema_ty(sm(l), e)
+        let slot: u32 = alloca(l, q_size(l, t), q_align(l, t))
+        let cell: u32 = types.ty_a(tf(l), sema.sema_ty(sm(l), base))
+        var val: str = "val"
+        let name: u32 = intern.intern_number(names(l), val.p as u64, val.n) as u32
+        let offset: u64 = field_offset(l, types.ty_a(tf(l), cell) as usize, name)
+        copymem(l, slot, ptradd_const(l, fut, offset), types.size_of(tf(l), t))
+        asynclower.release(&(*l).f, names(l), (*l).fi, (*l).cur, fut)
+        return slot
+    }
+}
+
 // ------------------------------------------------------------ expressions
 
 fn value(l: *mut Lower, e: u32) -> u32 {
     unsafe {
+        let outer: u64 = (*l).f.pos
+        place(l, ast.expr_pos(tree(l), e))
         let v: u32 = value_inner(l, e)
+        (*l).f.pos = outer
         // ROUND 71 -- the counterpart to the widening in `sema::expr`. The type
         // checker has noted THAT it happens, here it really happens:
         // `cvtss2sd`. One place for it, so that no context can lose it.
@@ -1704,6 +1878,14 @@ fn value(l: *mut Lower, e: u32) -> u32 {
             return push(l, fir.O_CAST, fir.T_F64, v, 0, fir.T_F32, 0, 0, 0)
         }
         return v
+    }
+}
+
+// Instructions from here on come from `pos`; a position without a line (a
+// generated node) keeps the surrounding one.
+fn place(l: *mut Lower, pos: u64) {
+    if ast.pos_line(pos) != 0 {
+        unsafe { (*l).f.pos = pos }
     }
 }
 
@@ -1822,7 +2004,7 @@ fn value_inner(l: *mut Lower, e: u32) -> u32 {
         let vmi: u32 = value_match(l, e)
         if vmi != NONE {
             let vslot: u32 = alloca(l, q_size(l, t), q_align(l, t))
-            match_lower(l, vmi, vslot)
+            patlower.match_lower(l, vmi, vslot)
             return load(l, ft, vslot)
         }
         // HOOK error unions (lower_errors.rs::hook_value): the SCALAR
@@ -2099,7 +2281,7 @@ fn short_circuit(l: *mut Lower, op: u32, li: u32, re: u32) -> u32 {
     }
     term(l, fir.TERM_BRCOND, av, then, els)
     unsafe { (*l).cur = rhs }
-    let bv: u32 = value(l, re)
+    let bv: u32 = condition(l, re)
     store(l, fir.T_BOOL, slot, bv)
     if !terminated(l) {
         term(l, fir.TERM_BR, join, 0, 0)
@@ -2504,6 +2686,12 @@ fn closure_value(l: *mut Lower, e: u32) -> u32 {
         closure_fill(l, e, ci, rec)
         return rec
     }
+    if capture.caps_store(caps, ci) == capture.S_THREAD {
+        let rec: u32 = thread_record(l, capture.caps_size(caps, ci))
+        closure_fill(l, e, ci, rec)
+        thread_record_publish(l, rec, capture.caps_size(caps, ci))
+        return rec
+    }
     let p: u32 = closure_alloc(l, ci)
     let null: u32 = constant(l, fir.T_PTR, 0)
     let ok: u32 = push(l, fir.O_CMP, fir.T_BOOL, p, null, 1, fir.T_PTR as u64, 0, 0)
@@ -2519,6 +2707,74 @@ fn closure_value(l: *mut Lower, e: u32) -> u32 {
     unsafe { (*l).cur = fill_bb }
     closure_fill(l, e, ci, p)
     return p
+}
+
+// HOOK threads (thread_closure.rs): calls into the run time, by name; NONE = argument left out.
+fn call_named(l: *mut Lower, name: u32, ret: u32, a: u32, c: u32, d: u32) -> u32 {
+    var tmp: Vec[u32] = vec_new[u32]()
+    vec_push[u32](&tmp, a)
+    if c != NONE { vec_push[u32](&tmp, c) }
+    if d != NONE { vec_push[u32](&tmp, d) }
+    let aoff: u32 = args_store(l, &tmp)
+    let n: u32 = vec_len[u32](&tmp) as u32
+    vec_free[u32](&tmp)
+    if ret == fir.T_VOID {
+        push_void(l, fir.O_CALL, ret, name, 0, 0, 0, aoff, n)
+        return NONE
+    }
+    return push(l, fir.O_CALL, ret, name, 0, 0, 0, aoff, n)
+}
+
+// A fresh record outside the collected heap; `record_alloc` never returns 0.
+fn thread_record(l: *mut Lower, size: u64) -> u32 {
+    let n: u32 = constant(l, fir.T_U64, size)
+    return call_named(l, threadclos.thread_record_alloc_name(names(l)), fir.T_PTR, n, NONE, NONE)
+}
+
+// The name of the collector's function `text`, NONE in a build without the collector.
+fn gc_fn_name(l: *mut Lower, text: u64, n: usize) -> u32 {
+    let i: i64 = intern.intern_find(names(l), text, n)
+    if i < 0 || fn_number(l, i as u32) == NONE { return NONE }
+    return i as u32
+}
+
+// The filled record is raw memory: the collector learns what it may point to.
+fn thread_record_publish(l: *mut Lower, rec: u32, size: u64) {
+    unsafe {
+        var rn: [u8; 11] = "gc_root_add"
+        let add: u32 = gc_fn_name(l, (&rn[0]) as u64, 11)
+        if add == NONE { return }
+        let n: u32 = constant(l, fir.T_U64, size)
+        let raster: u32 = constant(l, fir.T_U64, 0)
+        call_named(l, add, fir.T_VOID, rec, n, raster)
+    }
+}
+
+fn thread_record_release(l: *mut Lower, rec: u32, size: u64) {
+    unsafe {
+        var rd: [u8; 11] = "gc_root_del"
+        let del: u32 = gc_fn_name(l, (&rd[0]) as u64, 11)
+        if del != NONE { call_named(l, del, fir.T_VOID, rec, NONE, NONE) }
+        let n: u32 = constant(l, fir.T_U64, size)
+        call_named(l, threadclos.thread_record_free_name(names(l)), fir.T_VOID, rec, n, NONE)
+    }
+}
+
+// What the body of a thread closure owes at its exits (cleanup entry 3 and drops). The
+// entries run backwards, so the moved values die before their record.
+fn thread_duties(l: *mut Lower, env: u32, ci: u32) {
+    let caps: *mut capture.Caps = sema.sema_caps(sm(l))
+    unsafe {
+        (*l).tr_size = capture.caps_size(caps, ci)
+        vec_push[u32](&(*l).d_stmt, env)
+        vec_push[u32](&(*l).d_err, 3)
+    }
+    for k in 0 as u32..capture.caps_count(caps, ci) {
+        let t: u32 = capture.caps_ty(caps, ci, k)
+        if capture.caps_mode(caps, ci, k) == capture.M_MOVE && sema.sema_needs_drop(sm(l), t) {
+            drop_push(l, ptradd_const(l, env, capture.caps_off(caps, ci, k)), t)
+        }
+    }
 }
 
 fn closure_alloc(l: *mut Lower, ci: u32) -> u32 {
@@ -2559,6 +2815,8 @@ fn closure_fill(l: *mut Lower, e: u32, ci: u32, rec: u32) {
             let v: u32 = load(l, fty(l, t), slot)
             store(l, fty(l, t), field, v)
         }
+        // the record owns it now: the variable is not dropped a second time
+        if capture.caps_mode(caps, ci, k) == capture.M_MOVE { ms_add(l, slot) }
     }
 }
 
@@ -2576,7 +2834,8 @@ fn closure_names(l: *mut Lower, env: u32, ci: u32) {
 fn gc_barrier(l: *mut Lower, target: u32, addr: u32) {
     let b: *mut ast.Tree = tree(l)
     let t: u32 = sema.sema_ty(sm(l), target)
-    if !gc.gc_is_gc_traced(gcl(l), tf(l), t) {
+    // without the collector (--no-gc) there is no barrier to call
+    if gc.gc_runtime(gcl(l)) == 0 || !gc.gc_is_gc_traced(gcl(l), tf(l), t) {
         return
     }
     var ins_heap: bool = false
@@ -2876,6 +3135,9 @@ fn fmt_target(l: *mut Lower, name: u32, e: u32) -> u32 {
     unsafe {
         let b: *mut ast.Tree = tree(l)
         let it: *mut intern.Interner = names(l)
+        if printany.is_show(it, name) {
+            return printany.step(tf(l), it, sema.sema_ty(sm(l), ast.child_at(b, ast.e_b(b, e))))
+        }
         var vw: [u8; 9] = "fmt_value"
         let n: usize = intern.intern_length(it, name)
         // r665: the `fmt_spec` placeholder (same resolution as sema.fi::fmt_spec_target)
@@ -2897,6 +3159,10 @@ fn fmt_target(l: *mut Lower, name: u32, e: u32) -> u32 {
         }
         let arg: u32 = ast.child_at(b, ast.e_b(b, e) + 1)
         let t: u32 = sema.sema_ty(sm(l), arg)
+        if has_fe(l) && err.error_set_of_ty(fel(l), tf(l), t) != NONE {
+            var w7: [u8; 9] = "fmt_shape"
+            return fmt_join(l, p, n - 9, (&w7[0]) as u64, 9)
+        }
         if types.str_like(tf(l), t) {
             var w1: [u8; 7] = "fmt_str"
             return fmt_join(l, p, n - 9, (&w1[0]) as u64, 7)
@@ -2912,6 +3178,14 @@ fn fmt_target(l: *mut Lower, name: u32, e: u32) -> u32 {
         if types.ty_kind(tf(l), t) == types.K_F32 {
             var w6: [u8; 7] = "fmt_f32"
             return fmt_join(l, p, n - 9, (&w6[0]) as u64, 7)
+        }
+        if types.ty_kind(tf(l), t) == types.K_CHAR {
+            var w7: [u8; 10] = "fmt_scalar"
+            return fmt_join(l, p, n - 9, (&w7[0]) as u64, 10)
+        }
+        if printany.is_builder_type(tf(l), names(l), t) {
+            var w8: [u8; 10] = "fmt_append"
+            return fmt_join(l, p, n - 9, (&w8[0]) as u64, 10)
         }
         if !types.is_int(tf(l), t) {
             return NONE
@@ -2951,6 +3225,10 @@ fn fmt_spec_target(l: *mut Lower, name: u32, e: u32, n: usize) -> u32 {
             var w4: [u8; 12] = "fmt_spec_f32"
             return fmt_join(l, p, n - 8, (&w4[0]) as u64, 12)
         }
+        if types.ty_kind(tf(l), t) == types.K_CHAR {
+            var wc: [u8; 15] = "fmt_spec_scalar"
+            return fmt_join(l, p, n - 8, (&wc[0]) as u64, 15)
+        }
         if !types.is_int(tf(l), t) {
             return NONE
         }
@@ -2969,6 +3247,21 @@ fn fmt_join(l: *mut Lower, head: u64, hn: usize, step: u64, sn: usize) -> u32 {
     rt.buf_push_bytes(&b2, head, hn)
     rt.buf_push_bytes(&b2, step, sn)
     return intern.intern_number(names(l), rt.buf_ptr(&b2), rt.buf_len(&b2)) as u32
+}
+
+// The three arguments behind the builder: the address of the value, its
+// description as a constant text (errshape.fi) and the length of that text.
+fn push_shown_value(l: *mut Lower, value: u32, out: *mut Vec[u32]) {
+    let t: u32 = sema.sema_ty(sm(l), value)
+    let addr: u32 = address(l, value)
+    var text: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&text)
+    errshape.errshape_describe(fel(l), mul(l), tf(l), names(l), t, &text)
+    let n: usize = rt.buf_len(&text)
+    let tname: u32 = sema.sema_text_static(sm(l), rt.buf_ptr(&text), n)
+    vec_push[u32](out, addr)
+    vec_push[u32](out, push(l, fir.O_GLOBAL, fir.T_PTR, tname, 0, 0, 0, 0, 0))
+    vec_push[u32](out, constant(l, fir.T_U64, n as u64))
 }
 
 // ROUND 70 -- a call of a `str` runtime function.
@@ -3219,9 +3512,13 @@ fn call_full(l: *mut Lower, e: u32, target: u32) -> u32 {
                     }
                     // r774: foreach.rs::seq_words reads both words: the address of the length
                     // word, the (unused) data word, then the length.
-                    let ela: u32 = ptradd_const(l, sbase, 8)
-                    let edata: u32 = load(l, fir.T_PTR, sbase)
-                    return load(l, fir.T_U64, ela)
+                    let ela: u32 = ptradd_const(l, sbase, textloop.length_offset(tf(l), names(l), et))
+                    let edata: u32 = load(l, fir.T_PTR, ptradd_const(l, sbase, textloop.data_offset(tf(l), names(l), et)))
+                    let elen: u32 = load(l, fir.T_U64, ela)
+                    if textloop.walks_characters(tf(l), et) {
+                        return call_textiter(l, "textiter__count", fir.T_U64, edata, elen, fir.NONE, fir.NONE)
+                    }
+                    return elen
                 }
                 return constant(l, fir.T_U64, types.ty_n(tf(l), et))
             }
@@ -3503,9 +3800,16 @@ fn call_full(l: *mut Lower, e: u32, target: u32) -> u32 {
         if sret {
             vec_push[u32](&tmp, agg_slot)
         }
+        let shows: bool = errshape.errshape_is_step(names(l), name)
         var k: u32 = 0
         while k < ast.e_c(b, e) {
             let arg: u32 = ast.child_at(b, ast.e_b(b, e) + k)
+            // HOOK error unions: `io.fmt_shape(f, value, desc, n)`.
+            if k == 1 && shows {
+                push_shown_value(l, arg, &tmp)
+                k = k + 1
+                continue
+            }
             // ROUND 68: the receiver of a function value out of a field is no
             // argument -- it has already been read above.
             if k == 0 && skip_recv {
@@ -3667,6 +3971,35 @@ fn lower_vec_slice(l: *mut Lower, e: u32, target: u32, vt0: u32) {
     store(l, fir.T_U64, len_a, cnt)
     let zero: u32 = constant(l, fir.T_U64, 0)
     store(l, fir.T_U64, cap_a, zero)
+}
+
+// A loop over text: the address of a slot holding the character of this turn. The cursor keeps
+// the octet position between two turns (lib/std/textiter.fi).
+fn next_character(l: *mut Lower, data: u32, len: u32, turn: u32) -> u32 {
+    let tv: u32 = value(l, turn)
+    let cursor: u32 = alloca(l, 8, 8)
+    let ch: u32 = call_textiter(l, "textiter__next", fir.T_U32, data, len, tv, cursor)
+    let slot: u32 = alloca(l, 4, 4)
+    store(l, fir.T_U32, slot, ch)
+    return slot
+}
+
+// Calls a function of std.textiter with (data, len) and, for `next`, (turn, cursor).
+fn call_textiter(l: *mut Lower, name: str, ty: u32, data: u32, len: u32, turn: u32, cursor: u32) -> u32 {
+    unsafe {
+        var args: Vec[u32] = vec_new[u32]()
+        vec_push[u32](&args, data)
+        vec_push[u32](&args, len)
+        if turn != fir.NONE {
+            vec_push[u32](&args, turn)
+            vec_push[u32](&args, cursor)
+        }
+        let aoff: u32 = args_store(l, &args)
+        let target: u32 = lib_fn(l, name.p as u64, name.n)
+        let r: u32 = push(l, fir.O_CALL, ty, target, 0, 0, 0, aoff, vec_len[u32](&args) as u32)
+        vec_free[u32](&args)
+        return r
+    }
 }
 
 // r738: the name number of a library function `n` octets long, NONE if absent.
@@ -3909,11 +4242,18 @@ fn fn_number(l: *mut Lower, name: u32) -> u32 {
 // -------------------------------------------------------------- statements
 
 fn stmt(l: *mut Lower, i: u32) {
+    let floor: u32 = temporaries_mark(l)
+    stmt_kind(l, i)
+    temporaries_release(l, floor)
+}
+
+fn stmt_kind(l: *mut Lower, i: u32) {
     unsafe {
         if (*l).unsuitable {
             return
         }
         let b: *mut ast.Tree = tree(l)
+        place(l, ast.stmt_pos(b, i))
         let a: u32 = ast.s_kind(b, i)
         apply_moves(l, i)
 
@@ -4075,61 +4415,7 @@ fn stmt(l: *mut Lower, i: u32) {
             return
         }
         if a == ast.S_EXPR {
-            let e: u32 = ast.s_a(b, i)
-            let ea: u32 = ast.e_kind(b, e)
-            // HOOK error unions (lower_errors.rs::hook_stmt): `try`/`catch`/
-            // error value as a statement -- the value is discarded, the path
-            // to it stays.
-            if ea == ast.E_CALL && has_fe(l) && ast.e_number(b, e) == 0 {
-                let nm: u32 = ast.e_a(b, e)
-                if err.error_is_tryname(names(l), nm) {
-                    try_address(l, e)
-                    return
-                }
-                if err.error_is_catchname(names(l), nm) {
-                    catch_slot(l, e)
-                    return
-                }
-                let cc: i64 = err.error_ctor_code((*l).feh, names(l), nm)
-                if cc >= 0 {
-                    let t: u32 = sema.sema_ty(sm(l), e)
-                    let slot: u32 = alloca(l, q_size(l, t), q_align(l, t))
-                    let cv: u32 = constant(l, fir.T_U32, cc as u64)
-                    store(l, fir.T_U32, slot, cv)
-                    return
-                }
-            }
-            if ea == ast.E_CALL && has_mu(l) && ast.e_number(b, e) == 0 {
-                // HOOK enum/match (lower_match.rs::lower_types_stmt).
-                let nm: u32 = ast.e_a(b, e)
-                if pattern.pat_is_matchname(names(l), nm) {
-                    match_lower(l, pattern.pat_match_number(names(l), nm), NONE)
-                    return
-                }
-                if pattern.pat_is_ctorname(names(l), nm) {
-                    // The value is discarded but still needs a slot.
-                    let t: u32 = sema.sema_ty(sm(l), e)
-                    let slot: u32 = alloca(l, q_size(l, t), q_align(l, t))
-                    ctor_write(l, e, slot)
-                    return
-                }
-            }
-            if ea == ast.E_CALL {
-                let t: u32 = sema.sema_ty(sm(l), e)
-                if is_aggregate(l, t) {
-                    // The result is discarded but still needs a slot.
-                    let slot: u32 = alloca(l, q_size(l, t), q_align(l, t))
-                    call_with_target(l, e, slot)
-                    return
-                }
-                call(l, e, fty(l, t))
-                return
-            }
-            if ea == ast.E_SYSCALL {
-                value(l, e)
-                return
-            }
-            value(l, e)
+            discard(l, ast.s_a(b, i))
             return
         }
         if a == ast.S_BLOCK {
@@ -4139,12 +4425,12 @@ fn stmt(l: *mut Lower, i: u32) {
         if a == ast.S_RET {
             let wv: u32 = ast.s_a(b, i)
             if wv == ast.NOTHING {
-                defer_to(l, 0)
-                let fret: u32 = fir.f_ret_of(&(*l).f, (*l).fi)
-                if fret == fir.T_VOID {
-                    term(l, fir.TERM_RET, NONE, 0, 0)
+                if (*l).sret != NONE {
+                    // a bare `return` with an aggregate result is `E!()` success
+                    defer_to(l, 0)
+                    return_unit(l)
                 } else {
-                    term(l, fir.TERM_RET, constant(l, fret, 0), 0, 0)
+                    leave_empty(l)
                 }
             } else {
                 // HONEST LIMIT (SPEC 14.1 F5, lower.rs): returning a FINISHED
@@ -4203,7 +4489,7 @@ fn stmt(l: *mut Lower, i: u32) {
             return
         }
         if a == ast.S_IF {
-            let c: u32 = value(l, ast.s_a(b, i))
+            let c: u32 = condition(l, ast.s_a(b, i))
             let then: u32 = new_block(l)
             let els: u32 = new_block(l)
             let join: u32 = new_block(l)
@@ -4262,16 +4548,18 @@ fn stmt(l: *mut Lower, i: u32) {
             let end: u32 = new_block(l)
             term(l, fir.TERM_BR, header, 0, 0)
             (*l).cur = header
-            let c: u32 = value(l, ast.s_a(b, i))
+            let c: u32 = condition(l, ast.s_a(b, i))
             term(l, fir.TERM_BRCOND, c, body, end)
             (*l).cur = body
             vec_push[u32](&(*l).l_break, end)
             vec_push[u32](&(*l).l_cont, header)
             vec_push[u32](&(*l).l_depth, vec_len[u32](&(*l).d_limit) as u32)
+            vec_push[u32](&(*l).l_temp, vec_len[u32](&(*l).tg_addr) as u32)
             block(l, ast.s_b(b, i))
             vec_pop[u32](&(*l).l_break)
             vec_pop[u32](&(*l).l_cont)
             vec_pop[u32](&(*l).l_depth)
+            vec_pop[u32](&(*l).l_temp)
             if !terminated(l) {
                 term(l, fir.TERM_BR, header, 0, 0)
             }
@@ -4316,10 +4604,12 @@ fn stmt(l: *mut Lower, i: u32) {
             vec_push[u32](&(*l).l_break, end)
             vec_push[u32](&(*l).l_cont, step)
             vec_push[u32](&(*l).l_depth, vec_len[u32](&(*l).d_limit) as u32)
+            vec_push[u32](&(*l).l_temp, vec_len[u32](&(*l).tg_addr) as u32)
             block(l, ast.s_d(b, i))
             vec_pop[u32](&(*l).l_break)
             vec_pop[u32](&(*l).l_cont)
             vec_pop[u32](&(*l).l_depth)
+            vec_pop[u32](&(*l).l_temp)
             range_off(l)
             if !terminated(l) {
                 term(l, fir.TERM_BR, step, 0, 0)
@@ -4345,16 +4635,8 @@ fn stmt(l: *mut Lower, i: u32) {
             (*l).cur = end
             return
         }
-        if a == ast.S_BREAK {
-            defer_to(l, vec_last[u32](&(*l).l_depth))
-            term(l, fir.TERM_BR, vec_last[u32](&(*l).l_break), 0, 0)
-            (*l).cur = new_block(l)
-            return
-        }
-        if a == ast.S_CONT {
-            defer_to(l, vec_last[u32](&(*l).l_depth))
-            term(l, fir.TERM_BR, vec_last[u32](&(*l).l_cont), 0, 0)
-            (*l).cur = new_block(l)
+        if a == ast.S_BREAK || a == ast.S_CONT {
+            jump_out(l, ast.s_a(b, i), a == ast.S_BREAK)
             return
         }
         if a == ast.S_DEFER || a == ast.S_ERRDEFER {
@@ -4370,11 +4652,35 @@ fn stmt(l: *mut Lower, i: u32) {
     }
 }
 
+// `break` / `continue`, `levels` loops further out than the innermost.
+fn jump_out(l: *mut Lower, levels: u32, leave: bool) {
+    unsafe {
+        let n: usize = vec_len[u32](&(*l).l_depth)
+        if levels as usize >= n {
+            (*l).err = (*l).err + 1
+            return
+        }
+        let at: usize = n - 1 - levels as usize
+        temporaries_drop_live(l, vec_at[u32](&(*l).l_temp, at))
+        defer_to(l, vec_at[u32](&(*l).l_depth, at))
+        var target: u32 = vec_at[u32](&(*l).l_cont, at)
+        if leave {
+            target = vec_at[u32](&(*l).l_break, at)
+        }
+        term(l, fir.TERM_BR, target, 0, 0)
+        (*l).cur = new_block(l)
+    }
+}
+
 fn block(l: *mut Lower, bi: u32) {
+    block_from(l, bi, 0)
+}
+
+fn block_from(l: *mut Lower, bi: u32, from: u32) {
     let b: *mut ast.Tree = tree(l)
     range_on(l)
     defer_level_on(l)
-    var k: u32 = 0
+    var k: u32 = from
     while k < ast.b_len(b, bi) {
         stmt(l, ast.slist_at(b, ast.b_off(b, bi) + k))
         k = k + 1
@@ -4386,12 +4692,12 @@ fn block(l: *mut Lower, bi: u32) {
 }
 
 // A block whose last expression is its value, written to `addr`.
-fn block_value(l: *mut Lower, bi: u32, addr: u32) {
+fn block_value(l: *mut Lower, bi: u32, from: u32, addr: u32) {
     let b: *mut ast.Tree = tree(l)
     range_on(l)
     defer_level_on(l)
     let n: u32 = ast.b_len(b, bi)
-    var k: u32 = 0
+    var k: u32 = from
     while k < n {
         let st: u32 = ast.slist_at(b, ast.b_off(b, bi) + k)
         if k + 1 == n && ast.s_kind(b, st) == ast.S_EXPR {
@@ -4423,25 +4729,17 @@ fn value_match(l: *mut Lower, e: u32) -> u32 {
     return mi
 }
 
-fn arm_block(l: *mut Lower, bi: u32, target: u32) {
+// The statements of an arm from number `from` on (behind its guard).
+fn arm_block(l: *mut Lower, bi: u32, from: u32, target: u32) {
     if target == NONE {
-        block(l, bi)
+        block_from(l, bi, from)
         return
     }
-    block_value(l, bi, target)
+    block_value(l, bi, from, target)
 }
 
-// ------------------------------------------- enum/match (lower_match.rs)
-//
-// Port of the lowering of `match` and the enum constructors.
-// The result is a `switch` on the variant number (or on the integer
-// value); subpatterns are checked as a chain of comparisons BEHIND the
-// jump. The order of the produced instructions and blocks
-// is part of the contract -- `tools/fir_compare.sh` compares byte for byte.
-
-// Range patterns up to this width are expanded into single switch
-// keys; wider ones are checked with comparisons (MAX_RANGE_KEYS).
-const MAX_RANGE_MARKS: i64 = 256
+// --------------------------------------------- enum constructors (the
+// lowering of `match` lives in patlower.fi)
 
 // Writes `Enum::Variant(a, b)` directly to the address `addr`.
 fn ctor_write(l: *mut Lower, e: u32, addr: u32) {
@@ -4489,643 +4787,6 @@ fn ctor_write(l: *mut Lower, e: u32, addr: u32) {
     }
 }
 
-// `A | B`: the union of the alternatives' keys; an alternative without a key
-// sends the whole arm down the test chain.
-fn plan_or(l: *mut Lower, pat: u32, sj_ei: u32,
-    pl_has: *mut Vec[u32], pl_test: *mut Vec[u32],
-    pl_off: *mut Vec[u32], pl_len: *mut Vec[u32], pk: *mut Vec[i64]) {
-    let m: *mut pattern.Pat = mul(l)
-    var has: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&has)
-    var test: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&test)
-    var off: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&off)
-    var len: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&len)
-    var keys: Vec[i64] = vec_new[i64]()
-    defer vec_free[i64](&keys)
-    var alts: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&alts)
-    pattern.pat_alternatives(m, pat, &alts)
-    var keyed: bool = true
-    var tested: u32 = 0
-    var i: usize = 0
-    while i < vec_len[u32](&alts) {
-        plan_arm(l, vec_at[u32](&alts, i), sj_ei, &has, &test, &off, &len, &keys)
-        keyed = keyed && vec_at[u32](&has, i) == 1
-        tested = tested | vec_at[u32](&test, i)
-        i = i + 1
-    }
-    let start: usize = vec_len[i64](pk)
-    vec_push[u32](pl_off, start as u32)
-    if pattern.pat_irrefutable(m, pat) {
-        vec_push[u32](pl_has, 0)
-        vec_push[u32](pl_test, 0)
-        vec_push[u32](pl_len, 0)
-        return
-    }
-    if !keyed {
-        vec_push[u32](pl_has, 0)
-        vec_push[u32](pl_test, 1)
-        vec_push[u32](pl_len, 0)
-        return
-    }
-    push_unique(pk, start, &keys)
-    vec_push[u32](pl_has, 1)
-    vec_push[u32](pl_test, tested)
-    vec_push[u32](pl_len, (vec_len[i64](pk) - start) as u32)
-}
-
-fn push_unique(out: *mut Vec[i64], start: usize, keys: *mut Vec[i64]) {
-    var i: usize = 0
-    while i < vec_len[i64](keys) {
-        let key: i64 = vec_at[i64](keys, i)
-        var seen: bool = false
-        var j: usize = start
-        while j < vec_len[i64](out) {
-            seen = seen || vec_at[i64](out, j) == key
-            j = j + 1
-        }
-        if !seen {
-            vec_push[i64](out, key)
-        }
-        i = i + 1
-    }
-}
-
-// The key of one alternative: the dispatch only knows that ONE of them may
-// match. Ranges are compared by `pattern_tests`.
-fn key_test(l: *mut Lower, pat: u32, sj_ei: u32, sw_key: u32, kft: u32, fail: u32) {
-    let m: *mut pattern.Pat = mul(l)
-    let a: u32 = pattern.pat_mu_kind(m, pat)
-    var want: u64 = 0
-    if a == pattern.MU_INT {
-        want = pattern.pat_mu_lo(m, pat) as u64
-    } else if a == pattern.MU_BOOL {
-        want = pattern.pat_mu_a(m, pat) as u64
-    } else if a == pattern.MU_VARIANT {
-        let vi: u32 = pattern.pat_variant_find(m, sj_ei, pattern.pat_mu_b(m, pat))
-        if vi == NONE {
-            unsafe { (*l).err = (*l).err + 1 }
-            return
-        }
-        want = pattern.pat_v_tag(m, vi) as u64
-    } else {
-        return
-    }
-    let k: u32 = constant(l, kft, want)
-    let c: u32 = push(l, fir.O_CMP, fir.T_BOOL, sw_key, k, 0, kft as u64, 0, 0)
-    let nb: u32 = new_block(l)
-    term(l, fir.TERM_BRCOND, c, nb, fail)
-    unsafe { (*l).cur = nb }
-}
-
-// Each alternative is tested in full; the first that holds wins.
-fn or_tests(l: *mut Lower, base: u32, pat: u32, sj_ei: u32,
-    sw_key: u32, kft: u32, fail: u32) {
-    var alts: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&alts)
-    pattern.pat_alternatives(mul(l), pat, &alts)
-    let ok: u32 = new_block(l)
-    var i: usize = 0
-    while i < vec_len[u32](&alts) {
-        let next: u32 = new_block(l)
-        key_test(l, vec_at[u32](&alts, i), sj_ei, sw_key, kft, next)
-        pattern_tests(l, base, vec_at[u32](&alts, i), sj_ei, sw_key, kft, next)
-        term(l, fir.TERM_BR, ok, 0, 0)
-        unsafe { (*l).cur = next }
-        i = i + 1
-    }
-    term(l, fir.TERM_BR, fail, 0, 0)
-    unsafe { (*l).cur = ok }
-}
-
-// What an arm contributes to a key (ArmPlan in lower_match.rs):
-// pl_has = 0 means "a candidate for EVERY key", pl_test = 1 means
-// "more comparisons are needed after the key". The keys of an arm
-// are stored flat in `pk`.
-fn plan_arm(l: *mut Lower, pat: u32, sj_ei: u32,
-    pl_has: *mut Vec[u32], pl_test: *mut Vec[u32],
-    pl_off: *mut Vec[u32], pl_len: *mut Vec[u32], pk: *mut Vec[i64]) {
-    let m: *mut pattern.Pat = mul(l)
-    let a: u32 = pattern.pat_mu_kind(m, pat)
-    if a == pattern.MU_OR {
-        plan_or(l, pat, sj_ei, pl_has, pl_test, pl_off, pl_len, pk)
-        return
-    }
-    vec_push[u32](pl_off, vec_len[i64](pk) as u32)
-    if a == pattern.MU_WILD || a == pattern.MU_BIND {
-        vec_push[u32](pl_has, 0)
-        vec_push[u32](pl_test, 0)
-        vec_push[u32](pl_len, 0)
-        return
-    }
-    if a == pattern.MU_INT {
-        vec_push[u32](pl_has, 1)
-        vec_push[u32](pl_test, 0)
-        vec_push[i64](pk, pattern.pat_mu_lo(m, pat))
-        vec_push[u32](pl_len, 1)
-        return
-    }
-    if a == pattern.MU_BOOL {
-        vec_push[u32](pl_has, 1)
-        vec_push[u32](pl_test, 0)
-        vec_push[i64](pk, pattern.pat_mu_a(m, pat) as i64)
-        vec_push[u32](pl_len, 1)
-        return
-    }
-    if a == pattern.MU_RANGE {
-        let lo: i64 = pattern.pat_mu_lo(m, pat)
-        var last: i64 = pattern.pat_mu_hi(m, pat)
-        if pattern.pat_mu_a(m, pat) == 0 {
-            last = last - 1
-        }
-        let extent: i64 = last - lo + 1
-        if extent > 0 && extent <= MAX_RANGE_MARKS {
-            vec_push[u32](pl_has, 1)
-            vec_push[u32](pl_test, 0)
-            var v: i64 = lo
-            var n: u32 = 0
-            while v <= last {
-                vec_push[i64](pk, v)
-                n = n + 1
-                v = v + 1
-            }
-            vec_push[u32](pl_len, n)
-        } else {
-            vec_push[u32](pl_has, 0)
-            vec_push[u32](pl_test, 1)
-            vec_push[u32](pl_len, 0)
-        }
-        return
-    }
-    if a == pattern.MU_TUPLE {
-        // no key: a candidate everywhere, tested unless it always matches
-        vec_push[u32](pl_has, 0)
-        if pattern.pat_irrefutable(m, pat) {
-            vec_push[u32](pl_test, 0)
-        } else {
-            vec_push[u32](pl_test, 1)
-        }
-        vec_push[u32](pl_len, 0)
-        return
-    }
-    // MU_VARIANT: the key is the variant number; a further test if a
-    // subpattern is refutable.
-    let vi: u32 = pattern.pat_variant_find(m, sj_ei, pattern.pat_mu_b(m, pat))
-    var tag: i64 = 0 - 1
-    if vi != NONE {
-        tag = pattern.pat_v_tag(m, vi) as i64
-    }
-    vec_push[u32](pl_has, 1)
-    vec_push[i64](pk, tag)
-    vec_push[u32](pl_len, 1)
-    var test: u32 = 0
-    let soff: u32 = pattern.pat_mu_soff(m, pat)
-    let slen: u32 = pattern.pat_mu_slen(m, pat)
-    var k: u32 = 0
-    while k < slen {
-        if !pattern.pat_irrefutable(m, pattern.pat_mu_child(m, soff + k)) {
-            test = 1
-        }
-        k = k + 1
-    }
-    vec_push[u32](pl_test, test)
-}
-
-// The arms that are candidates for `key` (or for the catch all chain) --
-// in source order; after the first arm without a further test it stops.
-fn candidates(l: *mut Lower, pl_has: *mut Vec[u32], pl_test: *mut Vec[u32],
-    pl_off: *mut Vec[u32], pl_len: *mut Vec[u32], pk: *mut Vec[i64],
-    alen: u32, has_key: bool, key: i64, out: *mut Vec[u32]) {
-    var i: u32 = 0
-    while i < alen {
-        var fits: bool = false
-        if vec_at[u32](pl_has, i as usize) == 0 {
-            fits = true
-        } else if has_key {
-            let off: u32 = vec_at[u32](pl_off, i as usize)
-            let len: u32 = vec_at[u32](pl_len, i as usize)
-            var k: u32 = 0
-            while k < len {
-                if vec_at[i64](pk, (off + k) as usize) == key {
-                    fits = true
-                }
-                k = k + 1
-            }
-        }
-        if fits {
-            vec_push[u32](out, i)
-            if vec_at[u32](pl_test, i as usize) == 0 {
-                return
-            }
-        }
-        i = i + 1
-    }
-}
-
-// Test of ONE subpattern at the address `addr`. On success control
-// falls through, on failure it jumps to `fail`.
-// The refutable elements of a tuple pattern (match_tuple.rs `tests`).
-fn tuple_tests(l: *mut Lower, addr: u32, pat: u32, fail: u32) {
-    let m: *mut pattern.Pat = mul(l)
-    let first: u32 = types.st_foff(tf(l), pattern.pat_mu_ei(m, pat) as usize)
-    let soff: u32 = pattern.pat_mu_soff(m, pat)
-    var k: u32 = 0
-    while k < pattern.pat_mu_slen(m, pat) {
-        let sub: u32 = pattern.pat_mu_child(m, soff + k)
-        if !pattern.pat_irrefutable(m, sub) {
-            let sa: u32 = ptradd_const(l, addr, types.sf_offset(tf(l), first + k))
-            under_test(l, sa, sub, types.sf_ty(tf(l), first + k), fail)
-        }
-        k = k + 1
-    }
-}
-
-fn tuple_bind(l: *mut Lower, addr: u32, pat: u32) {
-    let m: *mut pattern.Pat = mul(l)
-    let first: u32 = types.st_foff(tf(l), pattern.pat_mu_ei(m, pat) as usize)
-    let soff: u32 = pattern.pat_mu_soff(m, pat)
-    var k: u32 = 0
-    while k < pattern.pat_mu_slen(m, pat) {
-        let sa: u32 = ptradd_const(l, addr, types.sf_offset(tf(l), first + k))
-        pattern_bind(l, sa, pattern.pat_mu_child(m, soff + k), types.sf_ty(tf(l), first + k), NONE)
-        k = k + 1
-    }
-}
-
-fn under_test(l: *mut Lower, addr: u32, pat: u32, ty: u32, fail: u32) {
-    unsafe {
-        let m: *mut pattern.Pat = mul(l)
-        let a: u32 = pattern.pat_mu_kind(m, pat)
-        if a == pattern.MU_WILD || a == pattern.MU_BIND {
-            return
-        }
-        if a == pattern.MU_TUPLE {
-            tuple_tests(l, addr, pat, fail)
-            return
-        }
-        if a == pattern.MU_INT {
-            let ft: u32 = fty(l, ty)
-            let av: u32 = load(l, ft, addr)
-            let bv: u32 = constant(l, ft, pattern.pat_mu_lo(m, pat) as u64)
-            let c: u32 = push(l, fir.O_CMP, fir.T_BOOL, av, bv, 0, ft as u64, 0, 0)
-            let nb: u32 = new_block(l)
-            term(l, fir.TERM_BRCOND, c, nb, fail)
-            (*l).cur = nb
-            return
-        }
-        if a == pattern.MU_BOOL {
-            let av: u32 = load(l, fir.T_BOOL, addr)
-            let bv: u32 = constant(l, fir.T_BOOL, pattern.pat_mu_a(m, pat) as u64)
-            let c: u32 = push(l, fir.O_CMP, fir.T_BOOL, av, bv, 0, fir.T_BOOL as u64, 0, 0)
-            let nb: u32 = new_block(l)
-            term(l, fir.TERM_BRCOND, c, nb, fail)
-            (*l).cur = nb
-            return
-        }
-        if a == pattern.MU_RANGE {
-            let ft: u32 = fty(l, ty)
-            var last: i64 = pattern.pat_mu_hi(m, pat)
-            if pattern.pat_mu_a(m, pat) == 0 {
-                last = last - 1
-            }
-            let av: u32 = load(l, ft, addr)
-            let k1: u32 = constant(l, ft, pattern.pat_mu_lo(m, pat) as u64)
-            let c1: u32 = push(l, fir.O_CMP, fir.T_BOOL, av, k1, 5, ft as u64, 0, 0)
-            let nb: u32 = new_block(l)
-            term(l, fir.TERM_BRCOND, c1, nb, fail)
-            (*l).cur = nb
-            let k2: u32 = constant(l, ft, last as u64)
-            let c2: u32 = push(l, fir.O_CMP, fir.T_BOOL, av, k2, 3, ft as u64, 0, 0)
-            let nb2: u32 = new_block(l)
-            term(l, fir.TERM_BRCOND, c2, nb2, fail)
-            (*l).cur = nb2
-            return
-        }
-        // MU_VARIANT: first the variant number, then the subpatterns.
-        if types.ty_kind(tf(l), ty) != types.K_STRUCT {
-            (*l).err = (*l).err + 1
-            return
-        }
-        let ei: u32 = pattern.pat_enum_at_struct(m, types.ty_a(tf(l), ty))
-        if ei == NONE {
-            (*l).err = (*l).err + 1
-            return
-        }
-        let vi: u32 = pattern.pat_variant_find(m, ei, pattern.pat_mu_b(m, pat))
-        if vi == NONE {
-            (*l).err = (*l).err + 1
-            return
-        }
-        let av: u32 = load(l, fir.T_U32, addr)
-        let bv: u32 = constant(l, fir.T_U32, pattern.pat_v_tag(m, vi) as u64)
-        let c: u32 = push(l, fir.O_CMP, fir.T_BOOL, av, bv, 0, fir.T_U32 as u64, 0, 0)
-        let nb: u32 = new_block(l)
-        term(l, fir.TERM_BRCOND, c, nb, fail)
-        (*l).cur = nb
-        let soff: u32 = pattern.pat_mu_soff(m, pat)
-        let slen: u32 = pattern.pat_mu_slen(m, pat)
-        let roff: u32 = pattern.pat_v_roff(m, vi)
-        var k: u32 = 0
-        while k < slen {
-            let sub: u32 = pattern.pat_mu_child(m, soff + k)
-            if !pattern.pat_irrefutable(m, sub) {
-                let off: u64 = pattern.pat_rf_off(m, roff + k)
-                let ft: u32 = pattern.pat_rf_ty(m, roff + k)
-                let sa: u32 = ptradd_const(l, addr, off)
-                under_test(l, sa, sub, ft, fail)
-            }
-            k = k + 1
-        }
-    }
-}
-
-// The remaining tests of a pattern at the top level (emit_tests).
-fn pattern_tests(l: *mut Lower, base: u32, pat: u32, sj_ei: u32,
-    sw_key: u32, kft: u32, fail: u32) {
-    let m: *mut pattern.Pat = mul(l)
-    let a: u32 = pattern.pat_mu_kind(m, pat)
-    if a == pattern.MU_WILD || a == pattern.MU_BIND || a == pattern.MU_INT {
-        return
-    }
-    if a == pattern.MU_BOOL {
-        return
-    }
-    if a == pattern.MU_OR {
-        or_tests(l, base, pat, sj_ei, sw_key, kft, fail)
-        return
-    }
-    if a == pattern.MU_TUPLE {
-        tuple_tests(l, base, pat, fail)
-        return
-    }
-    if a == pattern.MU_RANGE {
-        var last: i64 = pattern.pat_mu_hi(m, pat)
-        if pattern.pat_mu_a(m, pat) == 0 {
-            last = last - 1
-        }
-        // Compare the key directly (no load -- it is already there).
-        let k1: u32 = constant(l, kft, pattern.pat_mu_lo(m, pat) as u64)
-        let c1: u32 = push(l, fir.O_CMP, fir.T_BOOL, sw_key, k1, 5, kft as u64, 0, 0)
-        let nb: u32 = new_block(l)
-        term(l, fir.TERM_BRCOND, c1, nb, fail)
-        unsafe { (*l).cur = nb }
-        let k2: u32 = constant(l, kft, last as u64)
-        let c2: u32 = push(l, fir.O_CMP, fir.T_BOOL, sw_key, k2, 3, kft as u64, 0, 0)
-        let nb2: u32 = new_block(l)
-        term(l, fir.TERM_BRCOND, c2, nb2, fail)
-        unsafe { (*l).cur = nb2 }
-        return
-    }
-    // MU_VARIANT: the key (the variant number) has already been checked;
-    // here only the subpatterns that are refutable.
-    let vi: u32 = pattern.pat_variant_find(m, sj_ei, pattern.pat_mu_b(m, pat))
-    if vi == NONE {
-        unsafe { (*l).err = (*l).err + 1 }
-        return
-    }
-    let soff: u32 = pattern.pat_mu_soff(m, pat)
-    let slen: u32 = pattern.pat_mu_slen(m, pat)
-    let roff: u32 = pattern.pat_v_roff(m, vi)
-    var k: u32 = 0
-    while k < slen {
-        let sub: u32 = pattern.pat_mu_child(m, soff + k)
-        if !pattern.pat_irrefutable(m, sub) {
-            let off: u64 = pattern.pat_rf_off(m, roff + k)
-            let ft: u32 = pattern.pat_rf_ty(m, roff + k)
-            let sa: u32 = ptradd_const(l, base, off)
-            under_test(l, sa, sub, ft, fail)
-        }
-        k = k + 1
-    }
-}
-
-// The test chain for a key (emit_chain): tries the candidates in
-// source order; the last resort is `fallthrough`.
-fn chain(l: *mut Lower, mi: u32, cands: *mut Vec[u32],
-    pl_test: *mut Vec[u32], base: u32, sw_key: u32, kft: u32,
-    sj_ei: u32, body: *mut Vec[u32], fallthrough: u32) -> u32 {
-    let m: *mut pattern.Pat = mul(l)
-    let entry: u32 = new_block(l)
-    unsafe { (*l).cur = entry }
-    var ci: usize = 0
-    while ci < vec_len[u32](cands) {
-        let ai: u32 = vec_at[u32](cands, ci)
-        let body_bb: u32 = vec_at[u32](body, ai as usize)
-        if vec_at[u32](pl_test, ai as usize) == 0 {
-            term(l, fir.TERM_BR, body_bb, 0, 0)
-            return entry
-        }
-        let fail: u32 = new_block(l)
-        let aoff: u32 = pattern.pat_m_aoff(m, mi)
-        pattern_tests(l, base, pattern.pat_a_pat(m, aoff + ai), sj_ei, sw_key, kft, fail)
-        term(l, fir.TERM_BR, body_bb, 0, 0)
-        unsafe { (*l).cur = fail }
-        ci = ci + 1
-    }
-    term(l, fir.TERM_BR, fallthrough, 0, 0)
-    return entry
-}
-
-// Bindings of a pattern: every binding is the ADDRESS of the value
-// that matched (enum values live in memory).
-fn pattern_bind(l: *mut Lower, addr: u32, pat: u32, ty: u32, sj_ei: u32) {
-    let m: *mut pattern.Pat = mul(l)
-    let a: u32 = pattern.pat_mu_kind(m, pat)
-    if a == pattern.MU_BIND {
-        create(l, pattern.pat_mu_a(m, pat), addr)
-        return
-    }
-    if a == pattern.MU_TUPLE {
-        tuple_bind(l, addr, pat)
-        return
-    }
-    if a == pattern.MU_VARIANT {
-        var ei: u32 = sj_ei
-        if ei == NONE {
-            if types.ty_kind(tf(l), ty) == types.K_STRUCT {
-                ei = pattern.pat_enum_at_struct(m, types.ty_a(tf(l), ty))
-            }
-        }
-        if ei == NONE {
-            return
-        }
-        let vi: u32 = pattern.pat_variant_find(m, ei, pattern.pat_mu_b(m, pat))
-        if vi == NONE {
-            return
-        }
-        let soff: u32 = pattern.pat_mu_soff(m, pat)
-        let slen: u32 = pattern.pat_mu_slen(m, pat)
-        let roff: u32 = pattern.pat_v_roff(m, vi)
-        var k: u32 = 0
-        while k < slen {
-            let off: u64 = pattern.pat_rf_off(m, roff + k)
-            let ft: u32 = pattern.pat_rf_ty(m, roff + k)
-            let sa: u32 = ptradd_const(l, addr, off)
-            pattern_bind(l, sa, pattern.pat_mu_child(m, soff + k), ft, NONE)
-            k = k + 1
-        }
-        return
-    }
-}
-
-// Lower the `match` with the number `mi` (lower_match in lower_match.rs).
-fn match_lower(l: *mut Lower, mi: u32, target: u32) {
-    unsafe {
-        let m: *mut pattern.Pat = mul(l)
-        let b: *mut ast.Tree = tree(l)
-        if mi as usize >= pattern.pat_match_count(m) {
-            (*l).err = (*l).err + 1
-            return
-        }
-        if pattern.pat_m_kind(m, mi) == pattern.MK_BLOCK {
-            arm_block(l, pattern.pat_a_block(m, pattern.pat_m_aoff(m, mi)), target)
-            return
-        }
-        let subj: u32 = pattern.pat_m_subj(m, mi)
-        let sty: u32 = sema.sema_ty(sm(l), subj)
-        var sj_ei: u32 = NONE
-        if types.ty_kind(tf(l), sty) == types.K_STRUCT {
-            sj_ei = pattern.pat_enum_at_struct(m, types.ty_a(tf(l), sty))
-        }
-
-        // Work out the key value and the address of the subject. An enum
-        // lives in memory: the key is the loaded variant number (u32).
-        // Otherwise the value itself is the key, and the address is a
-        // scratch slot for possible bindings.
-        var base: u32 = 0
-        var sw_key: u32 = 0
-        var kft: u32 = fir.T_U32
-        if sj_ei != NONE {
-            base = address(l, subj)
-            sw_key = load(l, fir.T_U32, base)
-        } else if types.ty_kind(tf(l), sty) == types.K_STRUCT {
-            // a tuple: no key at all, every arm is decided by its tests
-            base = receiver_address(l, subj)
-            sw_key = constant(l, kft, 0)
-        } else {
-            kft = e_fty(l, subj)
-            let v: u32 = value(l, subj)
-            base = alloca(l, q_size(l, sty), q_align(l, sty))
-            store(l, kft, base, v)
-            sw_key = v
-        }
-        let start: u32 = (*l).cur
-
-        let aoff: u32 = pattern.pat_m_aoff(m, mi)
-        let alen: u32 = pattern.pat_m_alen(m, mi)
-
-        var pl_has: Vec[u32] = vec_new[u32]()
-        var pl_test: Vec[u32] = vec_new[u32]()
-        var pl_off: Vec[u32] = vec_new[u32]()
-        var pl_len: Vec[u32] = vec_new[u32]()
-        var pk: Vec[i64] = vec_new[i64]()
-        var body: Vec[u32] = vec_new[u32]()
-        defer vec_free[u32](&pl_has)
-        defer vec_free[u32](&pl_test)
-        defer vec_free[u32](&pl_off)
-        defer vec_free[u32](&pl_len)
-        defer vec_free[i64](&pk)
-        defer vec_free[u32](&body)
-
-        var ai: u32 = 0
-        while ai < alen {
-            plan_arm(l, pattern.pat_a_pat(m, aoff + ai), sj_ei,
-                &pl_has, &pl_test, &pl_off, &pl_len, &pk)
-            vec_push[u32](&body, new_block(l))
-            ai = ai + 1
-        }
-        let join: u32 = new_block(l)
-
-        // Collect the keys: ascending and without duplicates.
-        var keys: Vec[i64] = vec_new[i64]()
-        defer vec_free[i64](&keys)
-        ai = 0
-        while ai < alen {
-            if vec_at[u32](&pl_has, ai as usize) != 0 {
-                let off: u32 = vec_at[u32](&pl_off, ai as usize)
-                let len: u32 = vec_at[u32](&pl_len, ai as usize)
-                var k: u32 = 0
-                while k < len {
-                    let key: i64 = vec_at[i64](&pk, (off + k) as usize)
-                    var da: bool = false
-                    var x: usize = 0
-                    while x < vec_len[i64](&keys) {
-                        if vec_at[i64](&keys, x) == key {
-                            da = true
-                        }
-                        x = x + 1
-                    }
-                    if !da {
-                        vec_push[i64](&keys, key)
-                    }
-                    k = k + 1
-                }
-            }
-            ai = ai + 1
-        }
-        // Sort ascending (the list is short -- insertion sort).
-        var i1: usize = 1
-        while i1 < vec_len[i64](&keys) {
-            let v: i64 = vec_at[i64](&keys, i1)
-            var j: usize = i1
-            while j > 0 {
-                if vec_at[i64](&keys, j - 1) <= v {
-                    break
-                }
-                vec_set[i64](&keys, j, vec_at[i64](&keys, j - 1))
-                j = j - 1
-            }
-            vec_set[i64](&keys, j, v)
-            i1 = i1 + 1
-        }
-
-        // Catch all chain FIRST (its block numbers come before the key chains),
-        // then the candidate chain per key.
-        var cands: Vec[u32] = vec_new[u32]()
-        defer vec_free[u32](&cands)
-        candidates(l, &pl_has, &pl_test, &pl_off, &pl_len, &pk, alen, false, 0, &cands)
-        let catch_bb: u32 = chain(l, mi, &cands, &pl_test, base, sw_key, kft,
-            sj_ei, &body, join)
-
-        let sw_off: u32 = fir.sw_start(&(*l).f)
-        var sw_len: u32 = 0
-        var ki: usize = 0
-        while ki < vec_len[i64](&keys) {
-            let key: i64 = vec_at[i64](&keys, ki)
-            vec_clear[u32](&cands)
-            candidates(l, &pl_has, &pl_test, &pl_off, &pl_len, &pk, alen, true, key, &cands)
-            let bb: u32 = chain(l, mi, &cands, &pl_test, base, sw_key, kft,
-                sj_ei, &body, catch_bb)
-            fir.sw_add(&(*l).f, key, bb)
-            sw_len = sw_len + 1
-            ki = ki + 1
-        }
-        if sw_len == 0 {
-            fir.term_set(&(*l).f, (*l).fi, start, fir.TERM_BR, catch_bb, 0, 0)
-        } else {
-            fir.term_switch(&(*l).f, (*l).fi, start, sw_key, kft, catch_bb, sw_off, sw_len)
-        }
-
-        // Body of every arm.
-        ai = 0
-        while ai < alen {
-            (*l).cur = vec_at[u32](&body, ai as usize)
-            range_on(l)
-            pattern_bind(l, base, pattern.pat_a_pat(m, aoff + ai), sty, sj_ei)
-            arm_block(l, pattern.pat_a_block(m, aoff + ai), target)
-            range_off(l)
-            if !terminated(l) {
-                term(l, fir.TERM_BR, join, 0, 0)
-            }
-            ai = ai + 1
-        }
-        (*l).cur = join
-    }
-}
-
 // ---------------------------------------------------------------- the run
 
 // --------------------------------------- error unions (lower_errors.rs)
@@ -5151,7 +4812,13 @@ fn union_write(l: *mut Lower, addr: u32, e: u32, cu: u32) {
         let zero: u32 = constant(l, fir.T_U32, 0)
         store(l, fir.T_U32, addr, zero)
         let va: u32 = ptradd_const(l, addr, err.error_u_voff(fel(l), cu))
-        write_after(l, va, e)
+        if types.ty_kind(tf(l), err.error_u_valty(fel(l), cu)) == types.K_VOID {
+            value(l, e)
+        } else {
+            write_after(l, va, e)
+        }
+    } else if err.error_u_esize(fel(l), cu) > 4 {
+        write_after(l, addr, e)
     } else {
         let code: u32 = error_code(l, e)
         store(l, fir.T_U32, addr, code)
@@ -5237,12 +4904,34 @@ fn error_return(l: *mut Lower, v: u32, cu: u32) {
     }
 }
 
-// Leaves the function with the error code `code` (`return_error`) --
-// ALWAYS the error path: here the `errdefer` statements run too.
-fn error_leave(l: *mut Lower, code: u32) {
+// Writes the error at `src` (code already loaded) to `dst`: the code alone,
+// or the whole enum of a set with data.
+fn put_error(l: *mut Lower, dst: u32, src: u32, code: u32, size: u64) {
+    if size > 4 {
+        copymem(l, dst, src, size)
+    } else {
+        store(l, fir.T_U32, dst, code)
+    }
+}
+
+// Like `put_error`; with `tag` > 0 the error becomes the payload at `off` of
+// that variant of the outer set (`try` wraps the cause).
+fn put_wrapped_error(l: *mut Lower, dst: u32, src: u32, code: u32, size: u64,
+    tag: u32, off: u64) {
+    if tag == 0 {
+        put_error(l, dst, src, code, size)
+        return
+    }
+    store(l, fir.T_U32, dst, constant(l, fir.T_U32, tag as u64))
+    put_error(l, ptradd_const(l, dst, off), src, code, size)
+}
+
+// Leaves the function with the error at `src` (`return_error`) -- ALWAYS the
+// error path: here the `errdefer` statements run too.
+fn error_leave(l: *mut Lower, src: u32, code: u32, size: u64, tag: u32, off: u64) {
     unsafe {
         if (*l).sret != NONE {
-            store(l, fir.T_U32, (*l).sret, code)
+            put_wrapped_error(l, (*l).sret, src, code, size, tag, off)
             defer_to_error(l)
             term(l, fir.TERM_RET, (*l).sret, 0, 0)
             return
@@ -5250,7 +4939,7 @@ fn error_leave(l: *mut Lower, code: u32) {
         let slot: u32 = alloca(l, 8, 8)
         let zero: u32 = constant(l, fir.T_I64, 0)
         store(l, fir.T_I64, slot, zero)
-        store(l, fir.T_U32, slot, code)
+        put_wrapped_error(l, slot, src, code, size, tag, off)
         let w: u32 = load(l, fir.T_I64, slot)
         defer_to_error(l)
         term(l, fir.TERM_RET, w, 0, 0)
@@ -5258,7 +4947,7 @@ fn error_leave(l: *mut Lower, code: u32) {
 }
 
 // `try a` -- yields the address of the success value; on error the
-// function returns with the same code (`try_value_addr`).
+// function returns with the same error (`try_value_addr`).
 fn try_address(l: *mut Lower, e: u32) -> u32 {
     let b: *mut ast.Tree = tree(l)
     let u: u32 = err.error_try(fel(l), e)
@@ -5276,9 +4965,27 @@ fn try_address(l: *mut Lower, e: u32) -> u32 {
     let cont: u32 = new_block(l)
     term(l, fir.TERM_BRCOND, bad, fail, cont)
     unsafe { (*l).cur = fail }
-    error_leave(l, code)
+    let tag: u32 = err.error_wrap_tag(fel(l), e)
+    var off: u64 = 0
+    if tag != 0 {
+        off = err.error_wrap_off(fel(l), e)
+    }
+    error_leave(l, src, code, err.error_u_esize(fel(l), u), tag, off)
     unsafe { (*l).cur = cont }
     return ptradd_const(l, src, err.error_u_voff(fel(l), u))
+}
+
+// The variable of `catch |e|`: a slot of its own, the handler may outlive the
+// temporary the union stands in.
+fn bind_error(l: *mut Lower, name: u32, u: u32, src: u32, code: u32) {
+    let size: u64 = err.error_u_esize(fel(l), u)
+    var align: u64 = 4
+    if size > 4 {
+        align = 8
+    }
+    let eslot: u32 = alloca(l, size, align)
+    put_error(l, eslot, src, code, size)
+    create(l, name, eslot)
 }
 
 // `a catch b` -- yields the address of the result (success value or
@@ -5293,7 +5000,13 @@ fn catch_slot(l: *mut Lower, e: u32) -> u32 {
     let lhs: u32 = ast.child_at(b, ast.e_b(b, e))
     let rhs: u32 = ast.child_at(b, ast.e_b(b, e) + 1)
     let vt: u32 = err.error_u_valty(fel(l), u)
-    let slot: u32 = alloca(l, q_size(l, vt), q_align(l, vt))
+    let unit: bool = types.ty_kind(tf(l), vt) == types.K_VOID
+    var slot: u32 = NONE
+    if unit {
+        slot = alloca(l, 1, 1)
+    } else {
+        slot = alloca(l, q_size(l, vt), q_align(l, vt))
+    }
     let src: u32 = address(l, lhs)
     let code: u32 = load(l, fir.T_U32, src)
     let zero: u32 = constant(l, fir.T_U32, 0)
@@ -5305,8 +5018,10 @@ fn catch_slot(l: *mut Lower, e: u32) -> u32 {
     term(l, fir.TERM_BRCOND, good, ok_bb, old_bb)
 
     unsafe { (*l).cur = ok_bb }
-    let va: u32 = ptradd_const(l, src, err.error_u_voff(fel(l), u))
-    copy_value(l, slot, va, vt)
+    if !unit {
+        let va: u32 = ptradd_const(l, src, err.error_u_voff(fel(l), u))
+        copy_value(l, slot, va, vt)
+    }
     if !terminated(l) {
         term(l, fir.TERM_BR, join, 0, 0)
     }
@@ -5316,11 +5031,13 @@ fn catch_slot(l: *mut Lower, e: u32) -> u32 {
     let bind: u32 = err.error_cb(fel(l), e)
     if bind != NONE {
         range_on(l)
-        let eslot: u32 = alloca(l, 4, 4)
-        store(l, fir.T_U32, eslot, code)
-        create(l, bind, eslot)
+        bind_error(l, bind, u, src, code)
     }
-    write_after(l, slot, rhs)
+    if unit {
+        discard(l, rhs)
+    } else {
+        write_after(l, slot, rhs)
+    }
     if bind != NONE {
         range_off(l)
     }
@@ -5330,6 +5047,85 @@ fn catch_slot(l: *mut Lower, e: u32) -> u32 {
 
     unsafe { (*l).cur = join }
     return slot
+}
+
+// An expression whose value is thrown away (statement, `catch` handler of a
+// `()` union).
+fn discard(l: *mut Lower, e: u32) {
+    unsafe {
+        let b: *mut ast.Tree = tree(l)
+        let ea: u32 = ast.e_kind(b, e)
+        // HOOK error unions (lower_errors.rs::hook_stmt): `try`/`catch`/
+        // error value as a statement -- the value is discarded, the path
+        // to it stays.
+        if ea == ast.E_CALL && has_fe(l) && ast.e_number(b, e) == 0 {
+            let nm: u32 = ast.e_a(b, e)
+            if err.error_is_tryname(names(l), nm) {
+                try_address(l, e)
+                return
+            }
+            if err.error_is_catchname(names(l), nm) {
+                catch_slot(l, e)
+                return
+            }
+            let cc: i64 = err.error_ctor_code((*l).feh, names(l), nm)
+            if cc >= 0 {
+                let t: u32 = sema.sema_ty(sm(l), e)
+                let slot: u32 = alloca(l, q_size(l, t), q_align(l, t))
+                let cv: u32 = constant(l, fir.T_U32, cc as u64)
+                store(l, fir.T_U32, slot, cv)
+                return
+            }
+        }
+        if ea == ast.E_CALL && has_mu(l) && ast.e_number(b, e) == 0 {
+            // HOOK enum/match (lower_match.rs::lower_types_stmt).
+            let nm: u32 = ast.e_a(b, e)
+            if pattern.pat_is_matchname(names(l), nm) {
+                patlower.match_lower(l, pattern.pat_match_number(names(l), nm), NONE)
+                return
+            }
+            if pattern.pat_is_ctorname(names(l), nm) {
+                // The value is discarded but still needs a slot.
+                let t: u32 = sema.sema_ty(sm(l), e)
+                let slot: u32 = alloca(l, q_size(l, t), q_align(l, t))
+                ctor_write(l, e, slot)
+                return
+            }
+        }
+        if ea == ast.E_CALL {
+            let t: u32 = sema.sema_ty(sm(l), e)
+            if is_aggregate(l, t) {
+                // The result is discarded but still needs a slot.
+                let slot: u32 = alloca(l, q_size(l, t), q_align(l, t))
+                call_with_target(l, e, slot)
+                return
+            }
+            call(l, e, fty(l, t))
+            return
+        }
+        if ea == ast.E_SYSCALL {
+            value(l, e)
+            return
+        }
+        value(l, e)
+    }
+}
+
+// `return` without value and the end of `fn f() -> E!()` are the success
+// value; this writes it through the hidden pointer.
+fn return_unit(l: *mut Lower) {
+    unsafe {
+        store(l, fir.T_U32, (*l).sret, constant(l, fir.T_U32, 0))
+        term(l, fir.TERM_RET, (*l).sret, 0, 0)
+    }
+}
+
+fn is_unit_union(l: *mut Lower, t: u32) -> bool {
+    if !has_fe(l) {
+        return false
+    }
+    let u: u32 = err.error_union_of_ty(fel(l), tf(l), t)
+    return u != NONE && types.ty_kind(tf(l), err.error_u_valty(fel(l), u)) == types.K_VOID
 }
 
 // Lowers source function `i` into the FIR (appends one function; an extern
@@ -5345,7 +5141,11 @@ fn low_one(l: *mut Lower, i: usize) {
         if ast.fn_extern(b, i) != 0 {
             return
         }
-        let rt2: u32 = types.ret_ty_the_func(tf(l), i)
+        // an `async` body returns the `T` of its `Fut[T]`
+        var rt2: u32 = types.ret_ty_the_func(tf(l), i)
+        if ast.fn_async(b, i) != 0 {
+            rt2 = asynctype.value_of(tf(l), names(l), rt2)
+        }
         var main_name: [u8; 4] = "main"
         let ret_agg: bool = is_aggregate(l, rt2)
         let sret: bool = abi_sret(l, rt2)
@@ -5408,6 +5208,11 @@ fn low_one(l: *mut Lower, i: usize) {
         }
         let plen: u32 = vec_len[u32](&(*l).f.p_ty) as u32 - poff
         (*l).fi = fir.fn_new(&(*l).f, ast.fn_name(b, i), rf, poff, plen)
+        if ast.fn_async(b, i) != 0 {
+            note_async_body(l, ast.fn_name(b, i), rt2, sret)
+        }
+        // The `fn` line stands for code without a position of its own (drops).
+        (*l).f.pos = ast.fn_pos(b, i)
         // ROUND 52 (core.rs): `#[interrupt]` -- calling convention of its own.
         if ast.fn_int(b, i) != 0 {
             fir.f_int_set(&(*l).f, (*l).fi, 1)
@@ -5429,7 +5234,8 @@ fn low_one(l: *mut Lower, i: usize) {
             let pt: u32 = types.param_ty_resolved(tf(l), i, k)
             let ak: u32 = vec_at[u32](&kind, k as usize)
             let pname: u32 = ast.param_name(b, ast.fn_poff(b, i) + k)
-            let owns: bool = sema.sema_needs_drop(sm(l), pt)
+            // `bits_put` hands its argument on to raw memory, so it does not drop it
+            let owns: bool = sema.sema_needs_drop(sm(l), pt) && !threadclos.thread_takes_bits(names(l), ast.fn_name(b, i))
             if ak == NONE - 1 {
                 let pf: u32 = vec_at[u32](&(*l).f.p_ty, (poff + next) as usize)
                 var by: u64 = fir.fty_bytes(pf)
@@ -5486,6 +5292,7 @@ fn low_one(l: *mut Lower, i: usize) {
         // last parameter (fnval.rs, round 58).
         let ci2: u32 = capture.caps_index(sema.sema_caps(sm(l)), ast.fn_name(b, i))
         // firnc0 (`captures_of_fn`) loads the record only for a closure WITH captures.
+        var thread_env: u32 = NONE
         if ci2 != NONE && capture.caps_count(sema.sema_caps(sm(l)), ci2) > 0 {
             var ew2: [u8; 6] = "__env#"
             let enr: u32 = intern.intern_number(names(l), (&ew2[0]) as u64, 6) as u32
@@ -5496,10 +5303,12 @@ fn low_one(l: *mut Lower, i: usize) {
             }
             let env: u32 = load(l, fir.T_PTR, eslot)
             closure_names(l, env, ci2)
+            if capture.caps_store(sema.sema_caps(sm(l)), ci2) == capture.S_THREAD { thread_env = env }
         }
-        let has_pdr: bool = vec_len[u32](&pdr_slot) > 0
+        let has_pdr: bool = vec_len[u32](&pdr_slot) > 0 || thread_env != NONE
         if has_pdr {
             defer_level_on(l)
+            if thread_env != NONE { thread_duties(l, thread_env, ci2) }
             var pk: usize = 0
             while pk < vec_len[u32](&pdr_slot) {
                 drop_push(l, vec_at[u32](&pdr_slot, pk), vec_at[u32](&pdr_ty, pk))
@@ -5528,11 +5337,14 @@ fn low_one(l: *mut Lower, i: usize) {
             return
         }
         // Close the open (unreachable) blocks.
+        let unit_sret: bool = sret && is_unit_union(l, rt2)
         var bb: u32 = 0
         while bb < fir.block_count(&(*l).f, (*l).fi) {
             if !fir.is_terminated(&(*l).f, (*l).fi, bb) {
                 (*l).cur = bb
-                if rf == fir.T_VOID {
+                if unit_sret {
+                    return_unit(l)
+                } else if rf == fir.T_VOID {
                     term(l, fir.TERM_RET, NONE, 0, 0)
                 } else {
                     let v: u32 = constant(l, rf, 0)

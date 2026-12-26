@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/racewalk.fi -- follows the program in execution order, from `main` and then from
+// every thread start, and records each unlocked access to a watched `static mut`.
+// Twin of compiler/src/race/walk.rs.
+//
+// "Locked" is lexical: between `thread_lock` and `thread_unlock`, and in the rest of a block
+// that binds a guard of a `Mutex` or `RwLock`.
+
+import vec
+import intern
+import ast
+import types
+import sema
+import pattern
+import capture
+import threadclos
+
+export { Found, found_new, found_free, race_walk }
+
+const NONE: u32 = 4294967295
+const U_ADDR: u32 = 2
+const U_INOUT: u32 = 5
+const MAIN: u32 = 0
+
+// The unlocked accesses (parallel lists) and the instances of thread `i + 1`.
+struct Found {
+    name: Vec[u32], thread: Vec[u32], write: Vec[u8], concurrent: Vec[u8], pos: Vec[u64],
+    instances: Vec[u32],
+}
+
+struct Walk {
+    s: *mut sema.Sema, b: *mut ast.Tree, it: *mut intern.Interner,
+    watched: *mut Vec[u32],
+    found: *mut Found,
+    pending: Vec[u32], // the function each thread runs
+    // (function, thread, threads running, locked) -> threads running afterwards
+    seen_fn: Vec[u32], seen_key: Vec[u64], seen_after: Vec[u32],
+    locals: Vec[u32],
+    floor: usize, // the locals below belong to callers
+    thread: u32, running: u32, locked: u32, loops: u32,
+}
+
+fn found_new() -> Found {
+    return Found { name: vec_new[u32](), thread: vec_new[u32](), write: vec_new[u8](), concurrent: vec_new[u8](),
+        pos: vec_new[u64](), instances: vec_new[u32]() }
+}
+
+fn found_free(f: *mut Found) {
+    unsafe {
+        vec_free[u32](&(*f).name)
+        vec_free[u32](&(*f).thread)
+        vec_free[u8](&(*f).write)
+        vec_free[u8](&(*f).concurrent)
+        vec_free[u64](&(*f).pos)
+        vec_free[u32](&(*f).instances)
+    }
+}
+
+fn race_walk(s: *mut sema.Sema, watched: *mut Vec[u32], found: *mut Found) {
+    var w: Walk = Walk {
+        s: s, b: sema.sema_tree(s), it: sema.sema_names(s), watched: watched, found: found,
+        pending: vec_new[u32](), seen_fn: vec_new[u32](), seen_key: vec_new[u64](), seen_after: vec_new[u32](),
+        locals: vec_new[u32](), floor: 0, thread: MAIN, running: 0, locked: 0, loops: 0,
+    }
+    var main: str = "main"
+    function(&w, function_named(&w, main))
+    var next: usize = 0
+    while next < vec_len[u32](&w.pending) {
+        w.thread = next as u32 + 1
+        w.running = 1
+        w.locked = 0
+        w.loops = 0
+        function(&w, vec_at[u32](&w.pending, next))
+        next = next + 1
+    }
+    vec_free[u32](&w.pending)
+    vec_free[u32](&w.seen_fn)
+    vec_free[u64](&w.seen_key)
+    vec_free[u32](&w.seen_after)
+    vec_free[u32](&w.locals)
+}
+
+fn function_named(w: *mut Walk, name: str) -> u32 {
+    unsafe {
+        let n: i64 = intern.intern_find((*w).it, name.p as u64, name.n)
+        if n < 0 { return NONE }
+        return function_index(w, n as u32)
+    }
+}
+
+fn function_index(w: *mut Walk, name: u32) -> u32 {
+    unsafe {
+        let fi: i64 = ast.fn_find((*w).b, name)
+        if fi < 0 { return NONE }
+        return fi as u32
+    }
+}
+
+fn is(w: *mut Walk, name: u32, text: str) -> bool {
+    unsafe { return intern.intern_equal((*w).it, name, text.p as u64, text.n) }
+}
+
+fn starts(w: *mut Walk, name: u32, text: str) -> bool {
+    unsafe { return intern.intern_prefix((*w).it, name, text.p as u64, text.n) }
+}
+
+fn ends(w: *mut Walk, name: u32, text: str) -> bool {
+    unsafe {
+        let len: usize = intern.intern_length((*w).it, name)
+        if len < text.n { return false }
+        return intern.intern_equal((*w).it, intern.intern_ab((*w).it, name, len - text.n), text.p as u64, text.n)
+    }
+}
+
+// ----------------------------------------------------------- functions and blocks
+
+fn seen_index(w: *mut Walk, fi: u32, key: u64) -> u32 {
+    unsafe {
+        for i in 0 as usize..vec_len[u32](&(*w).seen_fn) {
+            if vec_at[u32](&(*w).seen_fn, i) == fi && vec_at[u64](&(*w).seen_key, i) == key { return i as u32 }
+        }
+        return NONE
+    }
+}
+
+fn function(w: *mut Walk, fi: u32) {
+    unsafe {
+        if fi == NONE { return }
+        var key: u64 = (*w).thread as u64 * 4
+        if (*w).running > 0 { key = key + 2 }
+        if (*w).locked > 0 { key = key + 1 }
+        var at: u32 = seen_index(w, fi, key)
+        if at != NONE {
+            let after: u32 = vec_at[u32](&(*w).seen_after, at as usize)
+            if after > (*w).running { (*w).running = after }
+            return
+        }
+        at = vec_len[u32](&(*w).seen_fn) as u32
+        vec_push[u32](&(*w).seen_fn, fi)
+        vec_push[u64](&(*w).seen_key, key)
+        vec_push[u32](&(*w).seen_after, (*w).running)
+        // the names of the caller do not reach into the callee
+        let outer: usize = (*w).floor
+        (*w).floor = vec_len[u32](&(*w).locals)
+        body(w, fi)
+        (*w).floor = outer
+        vec_set[u32](&(*w).seen_after, at as usize, (*w).running)
+    }
+}
+
+fn body(w: *mut Walk, fi: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let mark: usize = vec_len[u32](&(*w).locals)
+        let poff: u32 = ast.fn_poff(b, fi as usize)
+        for k in 0 as u32..ast.fn_plen(b, fi as usize) { vec_push[u32](&(*w).locals, ast.param_name(b, poff + k)) }
+        block(w, ast.fn_body(b, fi as usize))
+        vec_shorten[u32](&(*w).locals, mark)
+    }
+}
+
+fn block(w: *mut Walk, blk: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let locked: u32 = (*w).locked
+        let mark: usize = vec_len[u32](&(*w).locals)
+        for i in 0 as u32..ast.b_len(b, blk) { stmt(w, ast.slist_at(b, ast.b_off(b, blk) + i)) }
+        vec_shorten[u32](&(*w).locals, mark)
+        (*w).locked = locked
+    }
+}
+
+fn stmt(w: *mut Walk, st: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let k: u32 = ast.s_kind(b, st)
+        if k == ast.S_LET || k == ast.S_VAR {
+            expr(w, ast.s_c(b, st))
+            vec_push[u32](&(*w).locals, ast.s_a(b, st))
+            if takes_guard(w, ast.s_c(b, st)) { (*w).locked = (*w).locked + 1 }
+        } else if k == ast.S_ZUW || k == ast.S_ZUWOP {
+            expr(w, ast.s_b(b, st))
+            write(w, ast.s_a(b, st))
+        } else if k == ast.S_STEP {
+            write(w, ast.s_a(b, st))
+        } else if k == ast.S_IF {
+            expr(w, ast.s_a(b, st))
+            let before: u32 = (*w).running
+            block(w, ast.s_b(b, st))
+            let after: u32 = (*w).running
+            (*w).running = before
+            if ast.s_c(b, st) != ast.NOTHING { stmt(w, ast.s_c(b, st)) }
+            if after > (*w).running { (*w).running = after }
+        } else if k == ast.S_WHILE || k == ast.S_FOR {
+            loop_stmt(w, st, k)
+        } else if k == ast.S_RET || k == ast.S_EXPR {
+            expr(w, ast.s_a(b, st))
+        } else if k == ast.S_DEFER || k == ast.S_ERRDEFER {
+            stmt(w, ast.s_a(b, st))
+        } else if k == ast.S_BLOCK {
+            block(w, ast.s_a(b, st))
+        }
+    }
+}
+
+fn loop_stmt(w: *mut Walk, st: u32, k: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if k == ast.S_FOR {
+            expr(w, ast.s_b(b, st))
+            expr(w, ast.s_c(b, st))
+        }
+        (*w).loops = (*w).loops + 1
+        if k == ast.S_FOR {
+            vec_push[u32](&(*w).locals, ast.s_a(b, st))
+            block(w, ast.s_d(b, st))
+            vec_pop[u32](&(*w).locals)
+        } else {
+            expr(w, ast.s_a(b, st))
+            block(w, ast.s_b(b, st))
+        }
+        (*w).loops = (*w).loops - 1
+    }
+}
+
+// ------------------------------------------------------------------- accesses
+
+fn is_local(w: *mut Walk, name: u32) -> bool {
+    unsafe {
+        for i in (*w).floor..vec_len[u32](&(*w).locals) {
+            if vec_at[u32](&(*w).locals, i) == name { return true }
+        }
+        return false
+    }
+}
+
+fn is_watched(w: *mut Walk, name: u32) -> bool {
+    unsafe {
+        for i in 0 as usize..vec_len[u32]((*w).watched) {
+            if vec_at[u32]((*w).watched, i) == name { return !is_local(w, name) }
+        }
+        return false
+    }
+}
+
+fn touch(w: *mut Walk, e: u32, write: bool) {
+    unsafe {
+        let name: u32 = ast.e_a((*w).b, e)
+        if !is_watched(w, name) || (*w).locked > 0 { return }
+        var w8: u8 = 0
+        if write { w8 = 1 }
+        var concurrent: u8 = 0
+        if (*w).thread != MAIN || (*w).running > 0 { concurrent = 1 }
+        let f: *mut Found = (*w).found
+        vec_push[u32](&(*f).name, name)
+        vec_push[u32](&(*f).thread, (*w).thread)
+        vec_push[u8](&(*f).write, w8)
+        vec_push[u8](&(*f).concurrent, concurrent)
+        vec_push[u64](&(*f).pos, ast.expr_pos((*w).b, e))
+    }
+}
+
+fn is_pointer(w: *mut Walk, e: u32) -> bool {
+    unsafe { return types.is_ptr(sema.sema_types((*w).s), sema.sema_ty((*w).s, e)) }
+}
+
+// `place = ..`, `&place`: a write of the static at its root. Behind a pointer nothing of the
+// static itself changes.
+fn write(w: *mut Walk, place: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let k: u32 = ast.e_kind(b, place)
+        if k == ast.E_ID {
+            touch(w, place, true)
+        } else if k == ast.E_FIELD && !is_pointer(w, ast.e_a(b, place)) {
+            write(w, ast.e_a(b, place))
+        } else if k == ast.E_IDX && !is_pointer(w, ast.e_a(b, place)) {
+            expr(w, ast.e_b(b, place))
+            write(w, ast.e_a(b, place))
+        } else {
+            expr(w, place)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- expressions
+
+fn expr_list(w: *mut Walk, off: u32, cnt: u32) {
+    unsafe {
+        for q in 0 as u32..cnt { expr(w, ast.child_at((*w).b, off + q)) }
+    }
+}
+
+fn expr(w: *mut Walk, e: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if e == ast.NOTHING { return }
+        let k: u32 = ast.e_kind(b, e)
+        if k == ast.E_ID {
+            ident(w, e)
+        } else if k == ast.E_UN {
+            if ast.e_a(b, e) == U_ADDR || ast.e_a(b, e) == U_INOUT { write(w, ast.e_b(b, e)) } else { expr(w, ast.e_b(b, e)) }
+        } else if k == ast.E_LAMBDA {
+            // runs on this thread, later or now: it sees the names around it
+            let fi: u32 = function_index(w, ast.e_a(b, e))
+            if fi != NONE { body(w, fi) }
+        } else if k == ast.E_CALL {
+            call(w, e)
+        } else if k == ast.E_BIN || k == ast.E_IFEX {
+            if k == ast.E_IFEX { expr(w, ast.e_a(b, e)) }
+            expr(w, ast.e_b(b, e))
+            expr(w, ast.e_c(b, e))
+        } else if k == ast.E_FIELD || k == ast.E_AS || k == ast.E_TEXT {
+            expr(w, ast.e_a(b, e))
+        } else if k == ast.E_IDX || k == ast.E_AWDH {
+            expr(w, ast.e_a(b, e))
+            expr(w, ast.e_b(b, e))
+        } else if k == ast.E_ALIT || k == ast.E_SYSCALL {
+            expr_list(w, ast.e_b(b, e), ast.e_c(b, e))
+        } else if k == ast.E_SLIT {
+            for q in 0 as u32..ast.e_c(b, e) { expr(w, ast.child_at(b, ast.e_b(b, e) + q * 2 + 1)) }
+        }
+    }
+}
+
+fn ident(w: *mut Walk, e: u32) {
+    unsafe {
+        let name: u32 = ast.e_a((*w).b, e)
+        if is_watched(w, name) {
+            touch(w, e, false)
+            return
+        }
+        // a function used as a value may be called from here
+        if !is_local(w, name) { function(w, function_index(w, name)) }
+    }
+}
+
+// ---------------------------------------------------------------------- calls
+
+// Is the call `e` the taking of a `Mutex` or `RwLock` guard?
+fn takes_guard(w: *mut Walk, e: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if e == ast.NOTHING || ast.e_kind(b, e) != ast.E_CALL || ast.e_number(b, e) != 0 { return false }
+        let fi: u32 = sema.sema_call_target((*w).s, e)
+        if fi == NONE { return false }
+        let n: u32 = ast.fn_name(b, fi as usize)
+        if starts(w, n, "Mutex__") { return ends(w, n, "__lock") }
+        return starts(w, n, "RwLock__") && (ends(w, n, "__read") || ends(w, n, "__write"))
+    }
+}
+
+fn match_arms(w: *mut Walk, name: u32) {
+    unsafe {
+        let m: *mut pattern.Pat = sema.sema_mu((*w).s) as *mut pattern.Pat
+        let mi: u32 = pattern.pat_match_number((*w).it, name)
+        if mi as usize >= pattern.pat_match_count(m) { return }
+        expr(w, pattern.pat_m_subj(m, mi))
+        for k in 0 as u32..pattern.pat_m_alen(m, mi) { block(w, pattern.pat_a_block(m, pattern.pat_m_aoff(m, mi) + k)) }
+    }
+}
+
+fn lock_change(w: *mut Walk, target: u32) {
+    unsafe {
+        if is(w, target, "thread_lock") || is(w, target, "__thread_lock") || is(w, target, "__thread_lock_raw") {
+            (*w).locked = (*w).locked + 1
+        } else if is(w, target, "thread_unlock") || is(w, target, "__thread_unlock") || is(w, target, "__thread_unlock_raw") {
+            if (*w).locked > 0 { (*w).locked = (*w).locked - 1 }
+        }
+    }
+}
+
+// Calls whose address arguments are synchronisation words, not data.
+fn is_sync_call(w: *mut Walk, target: u32) -> bool {
+    return starts(w, target, "__atomic_") || starts(w, target, "__thread_futex") || starts(w, target, "thread_lock") || starts(w, target, "thread_unlock")
+}
+
+fn sync_arguments(w: *mut Walk, e: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        for q in 0 as u32..ast.e_c(b, e) {
+            let a: u32 = ast.child_at(b, ast.e_b(b, e) + q)
+            let k: u32 = ast.e_kind(b, a)
+            if k != ast.E_AS && !(k == ast.E_UN && ast.e_a(b, a) == U_ADDR) { expr(w, a) }
+        }
+    }
+}
+
+fn call(w: *mut Walk, e: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let name: u32 = ast.e_a(b, e)
+        if pattern.pat_is_matchname((*w).it, name) {
+            match_arms(w, name)
+            return
+        }
+        var fi: u32 = NONE
+        if ast.e_number(b, e) == 0 { fi = sema.sema_call_target((*w).s, e) }
+        var target: u32 = name
+        if fi != NONE { target = ast.fn_name(b, fi as usize) }
+        lock_change(w, target)
+        if is_sync_call(w, target) {
+            sync_arguments(w, e)
+            return
+        }
+        if thread_starts(w, e, target) { return }
+        receiver_and_arguments(w, e, fi, target)
+        if is(w, target, "thread__scope") {
+            run_scope(w, e)
+        } else if is_join(w, target) {
+            // a join in a loop collects every handle
+            if (*w).loops > 0 { (*w).running = 0 } else if (*w).running > 0 { (*w).running = (*w).running - 1 }
+        } else {
+            function(w, fi)
+        }
+    }
+}
+
+fn is_join(w: *mut Walk, target: u32) -> bool {
+    if is(w, target, "thread_wait") || is(w, target, "thread__Task__join") { return true }
+    if is(w, target, "pool__wait_idle") || is(w, target, "pool__shutdown") { return true }
+    return starts(w, target, "Thread__") && ends(w, target, "__join")
+}
+
+// A method that takes its receiver as `*mut` writes it.
+fn changes_receiver(w: *mut Walk, e: u32, fi: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if fi == NONE || !sema.sema_is_method_call((*w).it, ast.e_a(b, e)) || ast.fn_plen(b, fi as usize) == 0 { return false }
+        let t: *mut types.Types = sema.sema_types((*w).s)
+        let p0: u32 = types.param_ty_resolved(t, fi as usize, 0)
+        return types.is_ptr(t, p0) && types.ty_n(t, p0) != 0
+    }
+}
+
+fn receiver_and_arguments(w: *mut Walk, e: u32, fi: u32, target: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let changes: bool = changes_receiver(w, e, fi)
+        for q in 0 as u32..ast.e_c(b, e) {
+            let a: u32 = ast.child_at(b, ast.e_b(b, e) + q)
+            if ast.e_kind(b, a) == ast.E_LAMBDA && is(w, target, "thread__scope") { continue }
+            if q == 0 && changes { write(w, a) } else { expr(w, a) }
+        }
+    }
+}
+
+// `thread.scope` runs its body here and joins what the body started.
+fn run_scope(w: *mut Walk, e: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let running: u32 = (*w).running
+        for q in 0 as u32..ast.e_c(b, e) {
+            let a: u32 = ast.child_at(b, ast.e_b(b, e) + q)
+            if ast.e_kind(b, a) == ast.E_LAMBDA { expr(w, a) }
+        }
+        (*w).running = running
+    }
+}
+
+// --------------------------------------------------------------- thread starts
+
+// The function a thread argument runs, NONE when it is not written at the call.
+fn entry_of(w: *mut Walk, a: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let k: u32 = ast.e_kind(b, a)
+        if k == ast.E_LAMBDA || k == ast.E_ID && !is_local(w, ast.e_a(b, a)) { return function_index(w, ast.e_a(b, a)) }
+        return NONE
+    }
+}
+
+// Records the threads this call starts. `true` = nothing else to follow.
+fn thread_starts(w: *mut Walk, e: u32, target: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let cnt: u32 = ast.e_c(b, e)
+        let off: u32 = ast.e_b(b, e)
+        if threadclos.thread_sink_mode((*w).it, target) != capture.T_NONE
+        && function_index(w, threadclos.thread_record_alloc_name((*w).it)) != NONE {
+            if cnt > 0 { spawn(w, entry_of(w, ast.child_at(b, off + cnt - 1)), 1) }
+            return true
+        }
+        if is(w, target, "thread_start") || is(w, target, "thread_start_wasm") {
+            expr_list(w, off, cnt)
+            spawn(w, function_named(w, "__thread_work"), 1)
+            return true
+        }
+        if !is_worker_api(w, target) { return false }
+        for q in 0 as u32..cnt {
+            let a: u32 = ast.child_at(b, off + q)
+            let entry: u32 = entry_of(w, a)
+            if entry != NONE { spawn(w, entry, 2) } else { expr(w, a) }
+        }
+        return true
+    }
+}
+
+// Calls that run a function value they are given on another thread.
+fn is_worker_api(w: *mut Walk, target: u32) -> bool {
+    if is(w, target, "pool__submit") || is(w, target, "pool__run_all") || is(w, target, "jobs__spawn") { return true }
+    return is(w, target, "jobs__parallel_for") || is(w, target, "jobs__parallel_each") || is(w, target, "jobs__group_go")
+}
+
+fn is_pending(w: *mut Walk, fi: u32) -> bool {
+    unsafe {
+        for i in 0 as usize..vec_len[u32](&(*w).pending) {
+            if vec_at[u32](&(*w).pending, i) == fi { return true }
+        }
+        return false
+    }
+}
+
+fn spawn(w: *mut Walk, fi: u32, at_least: u32) {
+    unsafe {
+        if fi == NONE { return }
+        // Started in a loop or by a thread: more than one instance may run.
+        let many: bool = (*w).loops > 0 || (*w).thread != MAIN
+        var instances: u32 = at_least
+        if many && instances < 2 { instances = 2 }
+        // The same call site is walked once per caller state; it is one thread.
+        if !(many && is_pending(w, fi)) {
+            vec_push[u32](&(*w).pending, fi)
+            vec_push[u32](&(*(*w).found).instances, instances)
+        }
+        if (*w).running < NONE - instances { (*w).running = (*w).running + instances }
+    }
+}

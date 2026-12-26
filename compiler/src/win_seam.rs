@@ -1902,6 +1902,8 @@ fn __win_syscall_one(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i
         var opt: i64 = a3
         var val: u64 = a4 as u64
         var len: i64 = a5
+        // `val` may point here up to the call below, so it lives as long as `val` does.
+        var msb: [i64; 1] = [0; 1]
         if lvl == 1 {
             lvl = 65535
             if opt == 2 { opt = 4 }
@@ -1915,7 +1917,6 @@ fn __win_syscall_one(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i
             if opt == 20 || opt == 21 {
                 let sec: i64 = __win_ld64(val, 0)
                 let usec: i64 = __win_ld64(val, 1)
-                var msb: [i64; 1] = [0; 1]
                 let ms: u64 = (&msb[0]) as u64
                 let q: *mut u32 = ms as *mut u32
                 *q = (sec * 1000 + usec / 1000) as u32

@@ -81,6 +81,8 @@ pub(crate) struct TyParam {
     pub(crate) name: String,
     /// empty list = no bound (`[T]`)
     pub(crate) bounds: Vec<Bound>,
+    /// `const N: usize`: the argument is a number (const_param.rs)
+    pub(crate) is_const: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +129,8 @@ struct Registry {
     order: Vec<String>,
     /// nesting depth while parsing a template
     in_template: u32,
+    /// parameter names of the template being parsed
+    open_params: Vec<String>,
     /// qualified generic calls `mod.fn[T](..)`, checked by `modules.rs`
     qual_uses: Vec<QualUse>,
 }
@@ -177,6 +181,7 @@ thread_local! {
 }
 
 pub(crate) fn reset() {
+    crate::const_param::reset();
     REG.with(|r| *r.borrow_mut() = Registry::default());
 }
 
@@ -272,6 +277,27 @@ pub(crate) fn add_method_template(base: &str, method: &str, key: String, tpl: Fn
 
 /// Stores a method with its own type parameters (`Vec__map` = `[T, U]`). Unlike
 /// `add_method_template` it is not expanded with the struct instance: the call decides.
+/// The adapter type of `std.iter`: its methods build new types or need something of the
+/// items (`sum`, `join`), so each one is made only when a program calls it.
+const ADAPTER_TYPE: &str = "IterPipe";
+const ADAPTER_STEP: &str = "next";
+
+/// Must this method of a generic type wait for a call instead of expanding with every
+/// instance? A signature that nests instances (`Vec[T] -> IterPipe[IterVec[T], T]`,
+/// `IterPipe[S, T] -> IterPipe[IterFilter[S, T], T]`) would expand forever.
+pub(crate) fn made_on_call(base: &str, method: &str, decl: &FnDecl) -> bool {
+    if base == ADAPTER_TYPE && method != ADAPTER_STEP {
+        return true;
+    }
+    let nests = |t: &TypeExpr| {
+        let TypeExpr::Named(n, _) = t else { return false };
+        instantiation(n).is_some_and(|i| {
+            i.args.iter().any(|a| matches!(a, TypeExpr::Named(a, _) if instantiation(a).is_some()))
+        })
+    };
+    decl.params.iter().map(|p| &p.ty).chain(decl.ret.iter()).any(nests)
+}
+
 pub(crate) fn add_generic_method(method: &str, key: String, tpl: FnTemplate) -> bool {
     REG.with(|r| {
         let mut reg = r.borrow_mut();
@@ -315,6 +341,25 @@ pub(crate) fn method_templates(base: &str) -> Vec<(String, FnTemplate)> {
 
 pub(crate) fn struct_template(name: &str) -> Option<StructTemplate> {
     REG.with(|r| r.borrow().structs.get(name).cloned())
+}
+
+/// Is `name` a parameter of the template being parsed?
+pub(crate) fn is_open_param(name: &str) -> bool {
+    REG.with(|r| {
+        let reg = r.borrow();
+        reg.in_template > 0 && reg.open_params.iter().any(|p| p == name)
+    })
+}
+
+/// A parameter list was read: it opens a template, or extends the one being read.
+fn open_params(params: &[TyParam]) {
+    REG.with(|r| {
+        let mut reg = r.borrow_mut();
+        if reg.in_template == 0 {
+            reg.open_params.clear();
+        }
+        reg.open_params.extend(params.iter().map(|p| p.name.clone()));
+    });
 }
 
 /// Is the body of a generic template being parsed right now?
@@ -385,8 +430,9 @@ pub(crate) fn record_inst(mangled: &str, inst: Instantiation) {
 pub(crate) fn type_tag(te: &TypeExpr) -> String {
     match te {
         TypeExpr::Named(n, _) => n.clone(),
-        TypeExpr::Ptr { mutable, inner, .. } => {
-            format!("{}{}", if *mutable { "ptrmut_" } else { "ptr_" }, type_tag(inner))
+        TypeExpr::Ptr { mutable, reference, inner, .. } => {
+            let prefix = if *reference { "ref_" } else if *mutable { "ptrmut_" } else { "ptr_" };
+            format!("{prefix}{}", type_tag(inner))
         }
         TypeExpr::Array { elem, len, .. } => format!("arr{}_{}", len, type_tag(elem)),
         // Round 58: a function type in the naming scheme. Round brackets and
@@ -451,6 +497,13 @@ impl<'a> Parser<'a> {
                 break;
             }
             let before = self.pos;
+            if self.eat(&TokKind::KwConst) {
+                out.push(self.const_param()?);
+                if !self.eat(&TokKind::Comma) {
+                    break;
+                }
+                continue;
+            }
             let (name, span) = self.ident("for a type parameter")?;
             // `T: A + B + C` — the bounds stand one after another with `+` and
             // ALL hold at the same time (round 50).
@@ -478,7 +531,7 @@ impl<'a> Parser<'a> {
                     .error(span, format!("type parameter '{}' is already declared", name));
             } else {
                 let _ = span;
-                out.push(TyParam { name, bounds });
+                out.push(TyParam { name, bounds, is_const: false });
             }
             if !self.eat(&TokKind::Comma) {
                 break;
@@ -493,6 +546,7 @@ impl<'a> Parser<'a> {
             self.recovering = false;
             return None;
         }
+        open_params(&out);
         Some(out)
     }
 
@@ -507,7 +561,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let before = self.pos;
-            out.push(self.parse_type()?);
+            out.push(self.generic_arg()?);
             if !self.eat(&TokKind::Comma) {
                 break;
             }
@@ -524,7 +578,7 @@ impl<'a> Parser<'a> {
         Some(out)
     }
 
-    fn generic_fn_template(&mut self) {
+    fn generic_fn_template(&mut self, is_async: bool) {
         let start = self.span();
         self.bump(); // 'fn'
         let (name, nspan) = match self.ident("after 'fn'") {
@@ -546,6 +600,8 @@ impl<'a> Parser<'a> {
         let mut tparams = tparams;
         REG.with(|r| r.borrow_mut().in_template += 1);
         let decl = self.rest_of_fn(name.clone(), start);
+        // inside the template: the `Fut[T]` of the signature is abstract, too
+        let decl = decl.and_then(|d| if is_async { crate::asyncfn::make_async(self, d) } else { Some(d) });
         REG.with(|r| r.borrow_mut().in_template -= 1);
         let clauses = REG.with(|r| std::mem::take(&mut r.borrow_mut().where_clauses));
         let decl = match decl {
@@ -661,8 +717,10 @@ impl<'a> Parser<'a> {
         let mut body = self.block("at the start of the function body");
         self.cur_ret = saved_ret;
         self.recovering = false;
-        self.finish_body(&ref_params, &mut body);
-        Some(FnDecl { name, params, ret, body, span: start, attrs: Vec::new(), extern_info: None, is_const: false })
+        self.finish_body(&ref_params, &mut body, ret.as_ref());
+        // The template takes the attributes, else they would land on the next declaration.
+        let attrs = std::mem::take(&mut self.pending_attrs);
+        Some(FnDecl { name, params, ret, body, span: start, attrs, extern_info: None, is_const: false })
     }
 
     fn generic_struct_template(&mut self) {
@@ -698,6 +756,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let before = self.pos;
+            let private = crate::privacy::eat(self);
             let (fname, fspan) = match self.ident("for a field") {
                 Some(x) => x,
                 None => break,
@@ -709,6 +768,9 @@ impl<'a> Parser<'a> {
                 Some(t) => t,
                 None => break,
             };
+            if private {
+                crate::privacy::declare(fspan);
+            }
             fields.push((fname, ty, fspan));
             if self.pos == before {
                 self.bump();
@@ -719,7 +781,7 @@ impl<'a> Parser<'a> {
         self.recovering = false;
         REG.with(|r| r.borrow_mut().in_template -= 1);
         let decl =
-            StructDecl { name: name.clone(), fields, span: Parser::join(start, end), attrs: Vec::new() };
+            StructDecl { name: name.clone(), fields, span: Parser::join(start, end), attrs: std::mem::take(&mut self.pending_attrs) };
         let duplicate = REG.with(|r| {
             let mut reg = r.borrow_mut();
             if reg.structs.contains_key(&name) {
@@ -778,7 +840,9 @@ impl<'a> Parser<'a> {
     pub(crate) fn note_inst(&mut self, base: &str, args: Vec<TypeExpr>, span: Span, is_fn: bool) -> String {
         let args: Vec<TypeExpr> = args.into_iter().map(canonical_arg).collect();
         let mangled = mangle(base, &args);
-        let is_abstract = REG.with(|r| r.borrow().in_template > 0);
+        // `Self` in an interface stands for every implementing type, like a type parameter
+        let is_abstract = REG.with(|r| r.borrow().in_template > 0)
+            || args.iter().any(|a| crate::generic_method::mentions(a, crate::iface::SELF_TYPE));
         record_inst(
             &mangled,
             Instantiation { base: base.to_string(), args, span, is_abstract, is_fn },
@@ -852,17 +916,20 @@ pub(crate) fn hook_prescan(toks: &[Token]) {
 
 /// `// HOOK types` in `parser.rs::program` (via `sema_match::hook_item`).
 pub(crate) fn hook_item(p: &mut Parser) -> bool {
-    let name = match p.toks.get(p.pos + 1).map(|t| t.kind.clone()) {
-        Some(TokKind::Ident(n)) => n,
-        _ => return false,
-    };
-    let _ = name;
-    if !matches!(p.toks.get(p.pos + 2).map(|t| &t.kind), Some(TokKind::LBracket)) {
+    // `async fn name[T]`: the keyword follows the word `async`
+    let is_async = p.at_async_fn();
+    let keyword = p.pos + usize::from(is_async);
+    if !matches!(p.toks.get(keyword + 1).map(|t| &t.kind), Some(TokKind::Ident(_)))
+        || !matches!(p.toks.get(keyword + 2).map(|t| &t.kind), Some(TokKind::LBracket))
+    {
         return false;
+    }
+    if is_async {
+        p.bump();
     }
     match p.kind() {
         TokKind::KwFn => {
-            p.generic_fn_template();
+            p.generic_fn_template(is_async);
             true
         }
         TokKind::KwStruct => {
@@ -992,8 +1059,16 @@ pub(crate) fn unify_ty(t: &TypeExpr, c: &TypeExpr, tps: &[TyParam], map: &mut Ha
             }
         }
         (TypeExpr::Ptr { inner: a, .. }, TypeExpr::Ptr { inner: b, .. }) => unify_ty(a, b, tps, map),
-        (TypeExpr::Array { elem: a, len: la, .. }, TypeExpr::Array { elem: b, len: lb, .. }) => {
-            la == lb && unify_ty(a, b, tps, map)
+        (TypeExpr::Array { elem: a, len: la, .. }, TypeExpr::Array { elem: b, len: lb, span }) => {
+            let lengths = match crate::const_param::length_param(*la) {
+                // `[T; N]` against `[i32; 3]` settles `N`
+                Some(n) if tps.iter().any(|p| p.name == n) => {
+                    let value = TypeExpr::Named(n, *span);
+                    unify_ty(&value, &crate::const_param::value_arg(*lb, *span), tps, map)
+                }
+                _ => la == lb,
+            };
+            lengths && unify_ty(a, b, tps, map)
         }
         (TypeExpr::Fn { params: pa, ret: ra, .. }, TypeExpr::Fn { params: pb, ret: rb, .. }) => {
             pa.len() == pb.len()

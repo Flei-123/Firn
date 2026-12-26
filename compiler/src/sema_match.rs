@@ -33,8 +33,10 @@ use std::cell::RefCell;
 use crate::fx::HashMap;
 
 use crate::ast::{Block, Expr, ExprKind, Stmt, TypeExpr};
-use crate::diag::{Diag, Span};
+use crate::diag::Span;
 use crate::lexer::TokKind;
+use crate::match_pattern::Pattern;
+use crate::match_shape::TagSlot;
 use crate::parser::Parser;
 use crate::sema::Checker;
 use crate::types::{round_up, Field, StructDef, Type};
@@ -67,6 +69,8 @@ pub(crate) struct EnumDef {
     pub(crate) struct_idx: usize,
     pub(crate) size: u64,
     pub(crate) align: u64,
+    /// where the variant number lies; `None` for a type with one constructor
+    pub(crate) tag_slot: Option<TagSlot>,
 }
 
 impl EnumDef {
@@ -75,81 +79,34 @@ impl EnumDef {
     }
 }
 
-/// Pattern (SPEC §6.3): variant with binding, literal, range, `_`, nested.
-#[derive(Clone, Debug)]
-pub(crate) enum Pattern {
-    /// `_`
-    Wild(Span),
-    /// `x` — binds the whole value. Round GAPS: if `x` names an integer or
-    /// bool `const`, the type check turns it into `Int`/`Bool` instead
-    /// (`resolve_const_patterns`), as in Rust.
-    Bind(String, Span),
-    /// Round GAPS: `module.NAME` — a qualified constant. Exists only between
-    /// the parser and the type check; `resolve_const_patterns` replaces it
-    /// with `Int`/`Bool` (or reports that the name is no constant).
-    Const(String, Span),
-    Int(i128, Span),
-    Bool(bool, Span),
-    /// `lo..hi` (half open) or `lo..=hi` (inclusive)
-    Range { lo: i128, hi: i128, inclusive: bool, span: Span },
-    /// `Enum::Variant(sub, pattern)` — `ename` may be absent (`::Variant`)
-    Variant { ename: Option<String>, vname: String, subs: Vec<Pattern>, span: Span },
-    /// Round GAPS: `A | B | C` — alternatives. Only at the top of an arm and
-    /// without bindings (every alternative would have to bind the same
-    /// names with the same types; not needed so far). A dense `match` over
-    /// alternatives still becomes one jump table: every alternative adds its
-    /// keys to the same arm (lower_match.rs, `plan_arm`).
-    Or(Vec<Pattern>, Span),
-    /// `(p, q, ..)` -- the elements of a tuple (match_tuple.rs).
-    Tuple(Vec<Pattern>, Span),
-}
-
-impl Pattern {
-    pub(crate) fn span(&self) -> Span {
-        match self {
-            Pattern::Wild(s)
-            | Pattern::Bind(_, s)
-            | Pattern::Const(_, s)
-            | Pattern::Int(_, s)
-            | Pattern::Bool(_, s) => *s,
-            Pattern::Range { span, .. } => *span,
-            Pattern::Variant { span, .. } => *span,
-            Pattern::Or(_, span) | Pattern::Tuple(_, span) => *span,
-        }
-    }
-    /// Does the pattern ALWAYS match (that is, does it only bind)?
-    pub(crate) fn is_irrefutable(&self) -> bool {
-        match self {
-            Pattern::Wild(_) | Pattern::Bind(..) => true,
-            Pattern::Or(alts, _) => alts.iter().any(|a| a.is_irrefutable()),
-            Pattern::Tuple(subs, _) => subs.iter().all(|a| a.is_irrefutable()),
-            _ => false,
-        }
-    }
-    /// The alternatives of a top-level pattern (`A | B` -> [A, B]; any other
-    /// pattern -> [itself]).
-    pub(crate) fn alternatives(&self) -> Vec<&Pattern> {
-        match self {
-            Pattern::Or(alts, _) => alts.iter().collect(),
-            p => vec![p],
-        }
-    }
-    /// Does the pattern introduce a name (a binding)?
-    pub(crate) fn binds(&self) -> Option<Span> {
-        match self {
-            Pattern::Bind(_, s) => Some(*s),
-            Pattern::Variant { subs, .. } | Pattern::Tuple(subs, _) => subs.iter().find_map(|p| p.binds()),
-            Pattern::Or(alts, _) => alts.iter().find_map(|p| p.binds()),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct Arm {
     pub(crate) pat: Pattern,
     pub(crate) body: Block,
+    /// The first `guard_len` statements of `body` are the guard: the last of
+    /// them is its condition. Kept in the body so that every pass which walks
+    /// the arms also sees the guard, in the scope of the bindings.
+    pub(crate) guard_len: usize,
     pub(crate) span: Span,
+}
+
+impl Arm {
+    /// The guard: the statements that prepare it, and its condition.
+    pub(crate) fn guard(&self) -> Option<(&[Stmt], &Expr)> {
+        match self.body.stmts.get(..self.guard_len)?.split_last()? {
+            (Stmt::Expr(cond), prepare) => Some((prepare, cond)),
+            _ => None,
+        }
+    }
+
+    /// The body without the guard.
+    pub(crate) fn action(&self) -> std::borrow::Cow<'_, Block> {
+        if self.guard_len == 0 {
+            return std::borrow::Cow::Borrowed(&self.body);
+        }
+        let stmts = self.body.stmts[self.guard_len..].to_vec();
+        std::borrow::Cow::Owned(Block { stmts, span: self.body.span, end: self.body.end })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +115,19 @@ pub(crate) struct MatchInfo {
     pub(crate) arms: Vec<Arm>,
     pub(crate) span: Span,
     pub(crate) kind: MatchKind,
+    pub(crate) origin: MatchOrigin,
+}
+
+/// Which construct wrote this match: they differ in what counts as an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MatchOrigin {
+    Match,
+    /// `if let` / `while let`: the last arm takes what the pattern does not
+    IfLet,
+    /// `let p = e else { .. }`: the last arm must leave
+    LetElse,
+    /// the check of a `let p = e` or `for p in` head: the pattern must not fail
+    Let,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,18 +135,6 @@ pub(crate) enum MatchKind {
     Stmt,
     Value,
     Block,
-}
-
-/// What the pattern match examines — basis of the exhaustiveness check.
-#[derive(Clone, Debug)]
-pub(crate) enum Subject {
-    Enum(EnumDef),
-    Bool,
-    Int(Type),
-    /// The enum view of a tuple (match_tuple.rs).
-    Tuple(EnumDef),
-    /// Faulty expression — it has already been reported.
-    Bad,
 }
 
 #[derive(Default)]
@@ -225,6 +183,7 @@ pub(crate) fn enum_by_name(name: &str) -> Option<EnumDef> {
         let reg = r.borrow();
         reg.by_name.get(name).and_then(|i| reg.enums.get(*i)).cloned()
     })
+    .or_else(|| crate::errors::set_view_by_name(name))
 }
 
 pub(crate) fn enum_by_struct(idx: usize) -> Option<EnumDef> {
@@ -232,6 +191,8 @@ pub(crate) fn enum_by_struct(idx: usize) -> Option<EnumDef> {
         let reg = r.borrow();
         reg.by_struct.get(&idx).and_then(|i| reg.enums.get(*i)).cloned()
     })
+    // HOOK fehlerunionen: error sets and unions seen as enums (errors/declare.rs)
+    .or_else(|| crate::errors::enum_view(idx))
 }
 
 pub(crate) fn is_enum_name(name: &str) -> bool {
@@ -317,12 +278,7 @@ impl<'a> Parser<'a> {
         self.tk(0) == TokKind::Assign && self.tk(1) == TokKind::Gt && self.adjacent(0)
     }
 
-    /// `..`
-    fn types_at_dotdot(&self) -> bool {
-        self.tk(0) == TokKind::DotDot
-    }
-
-    fn types_eat_colon2(&mut self) {
+    pub(crate) fn types_eat_colon2(&mut self) {
         self.bump();
         self.bump();
     }
@@ -432,6 +388,7 @@ impl<'a> Parser<'a> {
             struct_idx: usize::MAX,
             size: 0,
             align: 1,
+            tag_slot: Some(TagSlot { offset: 0, ty: Type::U32 }),
         };
         let duplicate = match tparams {
             Some(params) => {
@@ -456,80 +413,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(crate) fn types_match(&mut self, kind: MatchKind) -> Option<Expr> {
-        let start = self.bump(); // 'match'
-        let saved = self.no_struct_lit;
-        self.no_struct_lit = true;
-        let subject = self.expr();
-        self.no_struct_lit = saved;
-        if !self.expect(TokKind::LBrace, "after the expression of 'match'") {
-            self.recovering = false;
-            if kind == MatchKind::Stmt {
-                self.sync_item();
-            }
-            return None;
-        }
-        let mut arms: Vec<Arm> = Vec::new();
-        loop {
-            while self.eat(&TokKind::Comma) || self.eat(&TokKind::Semi) {}
-            if self.at(&TokKind::RBrace) || self.at_eof() {
-                break;
-            }
-            let before = self.pos;
-            let pat = match self.types_pattern(0) {
-                Some(p) => p,
-                None => break,
-            };
-            // Round GAPS: `A | B | C =>` -- alternatives.
-            let pat = if self.at(&TokKind::Pipe) {
-                let mut alts = vec![pat];
-                let mut ok = true;
-                while self.eat(&TokKind::Pipe) {
-                    match self.types_pattern(0) {
-                        Some(p) => alts.push(p),
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if !ok {
-                    break;
-                }
-                let span = Parser::join(alts[0].span(), alts[alts.len() - 1].span());
-                Pattern::Or(alts, span)
-            } else {
-                pat
-            };
-            if !self.types_at_fat_arrow() {
-                self.error_here(format!(
-                    "expected '=>' after the pattern, found '{}'",
-                    self.kind().text()
-                ));
-                self.recovering = false;
-                break;
-            }
-            self.bump();
-            self.bump();
-            let body = crate::matchexpr::arm_block(self, kind != MatchKind::Stmt);
-            self.recovering = false;
-            let span = Parser::join(pat.span(), body.span);
-            arms.push(Arm { pat, body, span });
-            if self.pos == before {
-                self.bump();
-            }
-        }
-        let end = self.span();
-        self.close(TokKind::RBrace, "at the end of 'match'");
-        self.recovering = false;
-        let span = Parser::join(start, end);
-        if arms.is_empty() {
-            self.dg.error(span, "'match' needs at least one arm");
-            return None;
-        }
-        Some(self.types_match_call(MatchInfo { subject, arms, span, kind }))
-    }
-
     pub(crate) fn types_match_call(&mut self, info: MatchInfo) -> Expr {
         let span = info.span;
         let idx = REG.with(|r| {
@@ -541,115 +424,6 @@ impl<'a> Parser<'a> {
         self.mk(span, ExprKind::Call(name, Vec::new(), span))
     }
 
-    pub(crate) fn types_pattern(&mut self, depth: u32) -> Option<Pattern> {
-        if depth > 32 {
-            self.error_here("pattern is nested too deeply (more than 32 levels)");
-            self.recovering = false;
-            return None;
-        }
-        let sp = self.span();
-        match self.kind().clone() {
-            TokKind::LParen => crate::match_tuple::parse(self, depth),
-            TokKind::KwTrue => {
-                self.bump();
-                Some(Pattern::Bool(true, sp))
-            }
-            TokKind::KwFalse => {
-                self.bump();
-                Some(Pattern::Bool(false, sp))
-            }
-            TokKind::Int(_) | TokKind::Minus => {
-                let lo = self.types_pattern_int()?;
-                if self.types_at_dotdot() {
-                    self.bump();
-                    let inclusive = self.eat(&TokKind::Assign);
-                    let hisp = self.span();
-                    let hi = self.types_pattern_int()?;
-                    let span = Parser::join(sp, hisp);
-                    if (inclusive && hi < lo) || (!inclusive && hi <= lo) {
-                        self.dg
-                            .error(span, "the range in the pattern is empty (upper bound too small)");
-                        return None;
-                    }
-                    return Some(Pattern::Range { lo, hi, inclusive, span });
-                }
-                Some(Pattern::Int(lo, sp))
-            }
-            TokKind::Ident(name) => {
-                if name == "_" {
-                    self.bump();
-                    return Some(Pattern::Wild(sp));
-                }
-                self.bump();
-                // Round GAPS: `module.NAME` -- a constant of another module.
-                if self.tk(0) == TokKind::Dot {
-                    if let TokKind::Ident(rest) = self.tk(1) {
-                        self.bump();
-                        let rsp = self.span();
-                        self.bump();
-                        return Some(Pattern::Const(
-                            format!("{}.{}", name, rest),
-                            Parser::join(sp, rsp),
-                        ));
-                    }
-                }
-                if self.types_at_colon2(0) {
-                    self.types_eat_colon2();
-                    let (vname, vspan) = self.ident("after '::' in the pattern")?;
-                    let mut subs = Vec::new();
-                    let mut end = vspan;
-                    if self.eat(&TokKind::LParen) {
-                        loop {
-                            if self.at(&TokKind::RParen) || self.at_eof() {
-                                break;
-                            }
-                            let before = self.pos;
-                            let p = self.types_pattern(depth + 1)?;
-                            subs.push(p);
-                            if !self.eat(&TokKind::Comma) {
-                                break;
-                            }
-                            if self.pos == before {
-                                self.bump();
-                            }
-                        }
-                        end = self.span();
-                        self.close(TokKind::RParen, "after the subpatterns");
-                    }
-                    return Some(Pattern::Variant {
-                        ename: Some(name),
-                        vname,
-                        subs,
-                        span: Parser::join(sp, end),
-                    });
-                }
-                Some(Pattern::Bind(name, sp))
-            }
-            other => {
-                self.error_here(format!("expected a pattern, found '{}'", other.text()));
-                self.recovering = false;
-                None
-            }
-        }
-    }
-
-    fn types_pattern_int(&mut self) -> Option<i128> {
-        let neg = self.eat(&TokKind::Minus);
-        match self.kind().clone() {
-            TokKind::Int(v) => {
-                self.bump();
-                Some(if neg { -v } else { v })
-            }
-            other => {
-                self.error_here(format!(
-                    "expected an integer in the pattern, found '{}'",
-                    other.text()
-                ));
-                self.recovering = false;
-                None
-            }
-        }
-    }
 }
 
 /// `// HOOK types` in `parser.rs::program` — enums and generic
@@ -962,7 +736,7 @@ fn instance_for_hint(ename: &str, hint: Option<Type>) -> Option<EnumDef> {
     enum_by_struct(idx).filter(|d| d.base.as_deref() == Some(ename))
 }
 
-fn enum_for_pattern(name: &str, ty: &Type) -> Option<EnumDef> {
+pub(crate) fn enum_for_pattern(name: &str, ty: &Type) -> Option<EnumDef> {
     enum_by_name(name).or_else(|| instance_for_hint(name, Some(ty.clone())))
 }
 
@@ -1047,7 +821,7 @@ fn check_ctor(
     Type::Struct(def.struct_idx)
 }
 
-fn variant_list(def: &EnumDef) -> String {
+pub(crate) fn variant_list(def: &EnumDef) -> String {
     def.variants
         .iter()
         .map(|v| v.name.clone())
@@ -1066,66 +840,40 @@ fn assignable(got: &Type, want: &Type) -> bool {
 }
 
 fn check_match(ck: &mut Checker, idx: usize, espan: Span, hint: Option<Type>) -> Type {
-    let mi = match match_info(idx) {
-        Some(m) => m,
-        None => {
-            ck.dg
-                .error(espan, "internal error: unknown pattern match");
-            return Type::Error;
-        }
+    let Some(mut mi) = match_info(idx) else {
+        ck.dg.error(espan, "internal error: unknown pattern match");
+        return Type::Error;
     };
     let sty = ck.expr(&mi.subject, None);
-    let subject = classify_subject(ck, &sty, mi.subject.span);
-    // Round GAPS: named constants in patterns become literals BEFORE
-    // anything looks at the arms -- reachability, exhaustiveness and the
-    // lowering all see plain `Int`/`Bool` from here on.
-    let mut mi = mi;
-    let mut changed = false;
-    for arm in mi.arms.iter_mut() {
-        changed |= resolve_const_patterns(ck, &mut arm.pat);
-    }
-    if changed {
-        put_match(idx, mi.clone());
-    }
+    let subject = subject_type(&mut *ck, &sty, &mi);
 
-    // 1. check patterns, create bindings, check the body
+    // 1. check patterns, create bindings, check guard and body
     let mut arm_types = crate::sema_matchexpr::ArmTypes::new(mi.kind, hint);
-    for arm in &mi.arms {
+    let mut patterns_fit = true;
+    for arm in mi.arms.iter_mut() {
         ck.scopes.push(HashMap::default());
-        check_pattern(ck, &arm.pat, &subject_type(&subject, &sty), &subject, true);
+        let errors = ck.dg.count();
+        crate::match_check::check(ck, &mut arm.pat, &subject);
+        patterns_fit &= ck.dg.count() == errors;
+        if let Some((prepare, cond)) = arm.guard() {
+            prepare.iter().for_each(|s| ck.check_stmt(s));
+            ck.check_cond(cond, "a match guard");
+        }
         if mi.kind == MatchKind::Stmt {
-            ck.check_block(&arm.body, true);
+            ck.check_block(&arm.action(), true);
         } else {
-            arm_types.add(ck, arm);
+            arm_types.add(ck, &arm.action());
         }
         ck.scopes.pop();
     }
+    put_match(idx, mi.clone());
+    check_else_leaves(ck, &mi);
 
-    // 2. reachability: after a case that always matches nothing follows
-    let mut catchall: Option<Span> = None;
-    for arm in &mi.arms {
-        if let Some(prev) = catchall {
-            ck.dg.error_note(
-                arm.span,
-                "this arm is unreachable",
-                format!(
-                    "an earlier arm in line {} always matches",
-                    prev.line
-                ),
-            );
-            break;
-        }
-        if arm.pat.is_irrefutable() {
-            catchall = Some(arm.pat.span());
-        }
-    }
-
-    // 3. exhaustiveness — ERROR, not a warning (SPEC §6.3)
-    if let Err(d) = check_exhaustive(&ck.tcx, &subject, &mi.arms, mi.span) {
-        match d.note {
-            Some(note) => ck.dg.error_note(d.span, d.msg, note),
-            None => ck.dg.error(d.span, d.msg),
-        }
+    // 2. reachability and exhaustiveness -- ERRORS, not warnings (SPEC 6.3).
+    // A pattern that does not fit would only add noise here.
+    if patterns_fit && !subject.is_error() {
+        check_reachable(ck, &mi);
+        check_covered(ck, &mi, &subject);
     }
     if mi.kind == MatchKind::Stmt {
         Type::Void
@@ -1134,392 +882,68 @@ fn check_match(ck: &mut Checker, idx: usize, espan: Span, hint: Option<Type>) ->
     }
 }
 
-fn subject_type(s: &Subject, fallback: &Type) -> Type {
-    match s {
-        Subject::Enum(d) | Subject::Tuple(d) => Type::Struct(d.struct_idx),
-        Subject::Bool => Type::Bool,
-        Subject::Int(t) => t.clone(),
-        Subject::Bad => fallback.clone(),
+fn check_covered(ck: &mut Checker, mi: &MatchInfo, subject: &Type) {
+    let patterns = mi.arms.iter().filter(|a| a.guard_len == 0).map(|a| &a.pat).collect();
+    let Err(d) = crate::match_cover::check_exhaustive(&ck.tcx, subject, patterns, mi.span) else { return };
+    if mi.origin == MatchOrigin::Let {
+        ck.dg.error_note(mi.span, "this pattern can fail", "use 'let .. else' or 'match'");
+    } else {
+        ck.dg.report(d);
     }
 }
 
-fn classify_subject(ck: &mut Checker, ty: &Type, span: Span) -> Subject {
-    if ty.is_error() {
-        return Subject::Bad;
+/// The `else` block of `let .. else` has no value to go on with.
+fn check_else_leaves(ck: &mut Checker, mi: &MatchInfo) {
+    let Some(els) = mi.arms.get(1).filter(|_| mi.origin == MatchOrigin::LetElse) else { return };
+    if !crate::match_leave::block_leaves(&els.body) {
+        ck.dg.error(els.span, "the 'else' block of 'let .. else' must leave (return, break or continue)");
     }
-    if let Type::Struct(i) = ty {
-        if let Some(d) = enum_by_struct(*i) {
-            return Subject::Enum(d);
+}
+
+/// After an arm that always matches nothing follows.
+fn check_reachable(ck: &mut Checker, mi: &MatchInfo) {
+    if mi.origin != MatchOrigin::Match {
+        return;
+    }
+    let mut catchall: Option<Span> = None;
+    for arm in &mi.arms {
+        if let Some(prev) = catchall {
+            ck.dg.error_note(
+                arm.span,
+                "this arm is unreachable",
+                format!("an earlier arm in line {} always matches", prev.line),
+            );
+            return;
+        }
+        if arm.guard_len == 0 && arm.pat.is_irrefutable() {
+            catchall = Some(arm.pat.span());
         }
     }
-    if let Some(tuple) = crate::match_tuple::shape(&ck.tcx, ty) {
-        return Subject::Tuple(tuple);
-    }
-    if *ty == Type::Bool {
-        return Subject::Bool;
-    }
-    if ty.is_concrete_int() {
-        return Subject::Int(ty.clone());
-    }
-    if *ty == Type::UntypedInt {
+}
+
+/// The type the patterns are matched against: `match r` with `r: &T` needs no
+/// `*`. A raw pointer is not looked through, reading it stays visible as `*p`.
+/// Reports a type that cannot be taken apart.
+fn subject_type(ck: &mut Checker, ty: &Type, mi: &MatchInfo) -> Type {
+    let (ty, raw) = match ty {
+        Type::Ptr { inner, .. } if ck.lends(&mi.subject) => ((**inner).clone(), false),
+        other => (other.clone(), matches!(other, Type::Ptr { .. })),
+    };
+    if ty == Type::UntypedInt {
         ck.dg.error_note(
-            span,
+            mi.subject.span,
             "the type of the integer expression in 'match' cannot be inferred",
             "write e.g. 'x as i32'",
         );
-        return Subject::Bad;
+        return Type::Error;
     }
-    ck.dg.error(
-        span,
-        format!(
-            "'match' works on enums, tuples, integers and bool, not on {}",
-            ck.tcx.name_of(ty)
-        ),
-    );
-    Subject::Bad
-}
-
-/// Round GAPS -- NAMED CONSTANTS AS PATTERNS.
-///
-/// `match op { OP_ADD => ..., bc.OP_SUB => ... }` used to be impossible: a
-/// bare name bound the value (so the second arm was "unreachable"), and a
-/// qualified name was a syntax error. Code that dispatches over named
-/// opcodes (Certus `lib/js/bc.fi`, `interp.fi`) therefore wrote a chain of
-/// `if op == ...` -- and a chain never becomes a jump table
-/// (`codegen_switch.rs`), a `match` does.
-///
-/// The rule is Rust's: a bare name that names an integer or bool `const`
-/// is that constant; any other bare name binds. A qualified name
-/// (`module.NAME`) must name a constant. Returns whether anything changed.
-fn resolve_const_patterns(ck: &mut Checker, pat: &mut Pattern) -> bool {
-    match pat {
-        Pattern::Bind(name, span) => match ck.consts.get(name.as_str()) {
-            Some((ty, v)) => {
-                *pat = if matches!(ty, Type::Bool) {
-                    Pattern::Bool(*v != 0, *span)
-                } else {
-                    Pattern::Int(*v, *span)
-                };
-                true
-            }
-            None => false,
-        },
-        Pattern::Const(name, span) => {
-            let sp = *span;
-            match ck.consts.get(name.as_str()) {
-                Some((ty, v)) => {
-                    *pat = if matches!(ty, Type::Bool) {
-                        Pattern::Bool(*v != 0, sp)
-                    } else {
-                        Pattern::Int(*v, sp)
-                    };
-                }
-                None => {
-                    ck.dg.error_note(
-                        sp,
-                        format!("'{}' in a pattern is not an integer or bool constant", name),
-                        "a qualified name in a pattern must name a `const`",
-                    );
-                    *pat = Pattern::Wild(sp);
-                }
-            }
-            true
-        }
-        Pattern::Variant { subs, .. } | Pattern::Or(subs, _) | Pattern::Tuple(subs, _) => {
-            let mut c = false;
-            for s in subs.iter_mut() {
-                c |= resolve_const_patterns(ck, s);
-            }
-            c
-        }
-        _ => false,
+    let takes_apart = matches!(ty, Type::Error | Type::Bool | Type::Char | Type::Struct(_) | Type::Array(..)) || ty.is_concrete_int();
+    if raw || (!takes_apart && !mi.arms.iter().all(|a| a.pat.is_irrefutable())) {
+        let msg = format!("'match' works on enums, tuples, structs, text, integers, char and bool, not on {}", ck.tcx.name_of(&ty));
+        ck.dg.error(mi.subject.span, msg);
+        return Type::Error;
     }
-}
-
-/// Checks a pattern against the expected type and creates its bindings.
-pub(crate) fn check_pattern(ck: &mut Checker, pat: &Pattern, ty: &Type, subject: &Subject, top: bool) {
-    match pat {
-        Pattern::Wild(_) => {}
-        Pattern::Tuple(subs, span) => crate::match_tuple::check(ck, subs, *span, ty, subject),
-        Pattern::Or(alts, _) => {
-            for a in alts {
-                if let Some(bs) = a.binds() {
-                    ck.dg.error_note(
-                        bs,
-                        "an alternative of a '|' pattern must not bind a name",
-                        "use '_' here, or write the alternatives as separate arms",
-                    );
-                    return;
-                }
-            }
-            for a in alts {
-                check_pattern(ck, a, ty, subject, top);
-            }
-        }
-        Pattern::Bind(name, span) => {
-            ck.declare_var(name, ty.clone(), false, *span);
-        }
-        // Resolved by `resolve_const_patterns` before this runs.
-        Pattern::Const(..) => {}
-        Pattern::Bool(_, span) => {
-            if !matches!(ty, Type::Bool | Type::Error) {
-                ck.dg.error(
-                    *span,
-                    format!(
-                        "pattern 'true'/'false' does not fit the type {}",
-                        ck.tcx.name_of(ty)
-                    ),
-                );
-            }
-        }
-        Pattern::Int(v, span) => {
-            if !ty.is_concrete_int() && !ty.is_error() {
-                ck.dg.error(
-                    *span,
-                    format!("number pattern does not fit the type {}", ck.tcx.name_of(ty)),
-                );
-            } else if !fits(*v, ty) {
-                ck.dg.error(
-                    *span,
-                    format!("number {} does not fit into the type {}", v, ck.tcx.name_of(ty)),
-                );
-            }
-        }
-        Pattern::Range { lo, hi, span, .. } => {
-            if !ty.is_concrete_int() && !ty.is_error() {
-                ck.dg.error(
-                    *span,
-                    format!("range pattern does not fit the type {}", ck.tcx.name_of(ty)),
-                );
-            } else if !fits(*lo, ty) || !fits(*hi, ty) {
-                ck.dg.error(
-                    *span,
-                    format!("the range bounds do not fit into the type {}", ck.tcx.name_of(ty)),
-                );
-            }
-        }
-        Pattern::Variant { ename, vname, subs, span } => {
-            // determine the enum of the pattern
-            let def = match ename {
-                Some(n) => match enum_for_pattern(n, ty) {
-                    Some(d) => Some(d),
-                    None => {
-                        ck.dg.error(*span, format!("unknown enum '{}'", n));
-                        None
-                    }
-                },
-                None => match ty {
-                    Type::Struct(i) => enum_by_struct(*i),
-                    _ => None,
-                },
-            };
-            let def = match def {
-                Some(d) => d,
-                None => return,
-            };
-            let want = Type::Struct(def.struct_idx);
-            if !ty.is_error() && *ty != want {
-                ck.dg.error(
-                    *span,
-                    format!(
-                        "pattern of the enum '{}' does not fit the type {}",
-                        def.name,
-                        ck.tcx.name_of(ty)
-                    ),
-                );
-                return;
-            }
-            if top {
-                if let Subject::Enum(sd) = subject {
-                    if sd.name != def.name {
-                        ck.dg.error(
-                            *span,
-                            format!(
-                                "pattern of the enum '{}' does not fit the type '{}'",
-                                def.name, sd.name
-                            ),
-                        );
-                        return;
-                    }
-                }
-            }
-            let v = match def.variant(vname) {
-                Some(v) => v.clone(),
-                None => {
-                    ck.dg.error_note(
-                        *span,
-                        format!("enum '{}' has no variant '{}'", def.name, vname),
-                        format!("known are: {}", variant_list(&def)),
-                    );
-                    return;
-                }
-            };
-            if subs.len() != v.fields.len() {
-                ck.dg.error(
-                    *span,
-                    format!(
-                        "pattern '{}::{}' expects {} subpatterns, found {}",
-                        def.name,
-                        vname,
-                        v.fields.len(),
-                        subs.len()
-                    ),
-                );
-            }
-            for (i, sp) in subs.iter().enumerate() {
-                if let Some(ft) = v.fields.get(i) {
-                    check_pattern(ck, sp, ft, subject, false);
-                }
-            }
-        }
-    }
-}
-
-fn fits(v: i128, t: &Type) -> bool {
-    let (lo, hi): (i128, i128) = match t {
-        Type::I8 => (-128, 127),
-        Type::I16 => (-32768, 32767),
-        Type::I32 => (-2147483648, 2147483647),
-        Type::I64 | Type::Isize => (i64::MIN as i128, i64::MAX as i128),
-        Type::U8 => (0, 255),
-        Type::U16 => (0, 65535),
-        Type::U32 => (0, 4294967295),
-        Type::U64 | Type::Usize => (0, u64::MAX as i128),
-        _ => return true,
-    };
-    v >= lo && v <= hi
-}
-
-/// **Exhaustiveness check at compile time** (SPEC §6.3).
-///
-/// Yields `Err(Diag)` with line/column and the name of the missing variant
-/// when the pattern match leaves a case uncovered. That is a hard error, not
-/// a warning — the caller reports it through `Diags`.
-fn enum_of_type(t: &Type) -> Option<EnumDef> {
-    let Type::Struct(idx) = t else { return None };
-    REG.with(|r| {
-        let reg = r.borrow();
-        reg.by_struct.get(idx).map(|&k| reg.enums[k].clone())
-    })
-}
-
-pub(crate) fn check_exhaustive(tcx: &crate::types::TypeCtx, subject: &Subject, arms: &[Arm], span: Span) -> Result<(), Diag> {
-    let has_catchall = arms.iter().any(|a| a.pat.is_irrefutable());
-    let shapes = |t: &Type| enum_of_type(t).or_else(|| crate::match_tuple::shape(tcx, t));
-    match subject {
-        Subject::Bad => Ok(()),
-        Subject::Tuple(tuple) => {
-            let pats: Vec<&Pattern> = arms.iter().map(|a| &a.pat).collect();
-            if has_catchall || tuple.variants.iter().all(|v| crate::match_cover::variant_covered(&pats, v, &shapes)) {
-                return Ok(());
-            }
-            Err(Diag {
-                msg: "'match' over a tuple is not exhaustive: some combination of values is not covered".to_string(),
-                span,
-                label: "here".to_string(),
-                note: Some("add '_ => { }'".to_string()),
-                help: None,
-            })
-        }
-        Subject::Enum(def) => {
-            let misspelled = arms.iter().any(|a| crate::match_cover::names_unknown_variant(def, &a.pat));
-            if has_catchall || misspelled {
-                return Ok(());
-            }
-            let mut missing: Vec<String> = Vec::new();
-            let pats: Vec<&Pattern> = arms.iter().map(|a| &a.pat).collect();
-            for v in &def.variants {
-                if !crate::match_cover::variant_covered(&pats, v, &shapes) {
-                    missing.push(format!("{}::{}", def.name, v.name));
-                }
-            }
-            if missing.is_empty() {
-                return Ok(());
-            }
-            let list = missing.join(", ");
-            Err(Diag {
-                msg: format!(
-                    "'match' is not exhaustive: {} not covered",
-                    if missing.len() == 1 {
-                        format!("the variant {} is", list)
-                    } else {
-                        format!("the variants {} are", list)
-                    }
-                ),
-                span,
-                label: "here".to_string(),
-                note: Some(format!(
-                    "add an arm '{} => {{ }}' or '_ => {{ }}'",
-                    missing[0]
-                )),
-                help: None,
-            })
-        }
-        Subject::Bool => {
-            if has_catchall {
-                return Ok(());
-            }
-            let has = |b: bool| {
-                arms.iter().any(|a| {
-                    a.pat
-                        .alternatives()
-                        .iter()
-                        .any(|p| matches!(p, Pattern::Bool(x, _) if *x == b))
-                })
-            };
-            let mut missing = Vec::new();
-            if !has(true) {
-                missing.push("true");
-            }
-            if !has(false) {
-                missing.push("false");
-            }
-            if missing.is_empty() {
-                return Ok(());
-            }
-            Err(Diag {
-                msg: format!(
-                    "'match' is not exhaustive: the arm {} is missing",
-                    missing.join(" and ")
-                ),
-                span,
-                label: "here".to_string(),
-                note: Some("add the missing arm or '_ => { }'".to_string()),
-                help: None,
-            })
-        }
-        Subject::Int(t) => {
-            if has_catchall {
-                return Ok(());
-            }
-            Err(Diag {
-                msg: format!(
-                    "'match' over {} is not exhaustive: an arm for all remaining values is missing",
-                    type_name(t)
-                ),
-                span,
-                label: "here".to_string(),
-                note: Some("add '_ => { }'".to_string()),
-                help: None,
-            })
-        }
-    }
-}
-
-fn type_name(t: &Type) -> &'static str {
-    match t {
-        Type::I8 => "i8",
-        Type::I16 => "i16",
-        Type::I32 => "i32",
-        Type::I64 => "i64",
-        Type::U8 => "u8",
-        Type::U16 => "u16",
-        Type::U32 => "u32",
-        Type::U64 => "u64",
-        Type::Usize => "usize",
-        Type::Isize => "isize",
-        _ => "integers",
-    }
+    ty
 }
 
 #[cfg(test)]

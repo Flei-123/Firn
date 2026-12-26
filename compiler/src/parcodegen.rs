@@ -21,6 +21,8 @@
 use crate::codegen_x86::{self, Emitter};
 use crate::dwarf_info::FnInfo;
 use crate::fir::Func;
+use crate::fncache::cg_memo::Memo;
+use crate::fncache::wire::{wire_struct, Reader, Wire};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -104,7 +106,8 @@ pub(crate) fn enabled(nfuncs: usize) -> bool {
     nfuncs >= min_funcs()
         && !crate::target::windows()
         && matches!(crate::target::active(), crate::target::Target::X86_64)
-        && crate::parfn::threads_from("FIRN_CODEGEN_THREADS") > 1
+        // The function cache works on this path only; one thread is enough for it.
+        && (crate::parfn::threads_from("FIRN_CODEGEN_THREADS") > 1 || crate::fncache::is_open())
 }
 
 fn run_ordered<T, R, F>(items: Vec<T>, order: &[usize], ctx: Option<&Ctx>, work: F) -> Vec<R>
@@ -165,6 +168,21 @@ where
         let r = work(t);
         (r, Effects::collect())
     })
+}
+
+wire_struct!(Effects { pool, msgs, index_used, sites, cpuid });
+
+/// Cached emissions carry no debug records: `cg_memo` is off when the code
+/// generator collects them.
+impl Wire for Local {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.emitted.text.put(out);
+        self.fx.put(out);
+    }
+    fn get(r: &mut Reader) -> Option<Local> {
+        let text = String::get(r)?;
+        Some(Local { emitted: Emitted { text, debug_funcs: Vec::new() }, fx: Effects::get(r)? })
+    }
 }
 
 fn emit_one(f: &Func, fsec: bool) -> Result<Local, String> {
@@ -243,7 +261,11 @@ pub(crate) fn emit_all(funcs: &[&Func], fsec: bool, pre: Vec<Option<Effects>>) -
     let w: Vec<usize> = funcs.iter().map(|f| crate::parfn::weight(f)).collect();
     order.sort_by(|&a, &b| w[b].cmp(&w[a]).then(a.cmp(&b)));
     let ctx = Ctx::capture();
-    let results = run_ordered(funcs.to_vec(), &order, Some(&ctx), |f| emit_one(f, fsec));
+    let memo = Memo::prepare(fsec);
+    let results = run_ordered(funcs.to_vec(), &order, Some(&ctx), |f| match &memo {
+        Some(m) => m.emit(b"text", f, || emit_one(f, fsec)),
+        None => emit_one(f, fsec),
+    });
     let t_emit = clock.elapsed();
 
     let mut locals: Vec<Local> = Vec::with_capacity(results.len());

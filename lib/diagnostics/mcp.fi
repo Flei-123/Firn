@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/diagnostics/mcp.fi -- `firn mcp`: a Model Context Protocol server over
+// standard input and output, one JSON-RPC message per line.
+
+import std.io
+import std.json
+import std.pystr
+import std.rt
+import std.str
+import diagnostics.mcp_tools
+import toolchain.tcbrand
+import toolchain.tctools
+
+export { serve }
+
+// The tool list as the protocol wants it; embedded so it cannot go missing.
+const TOOL_LIST: str = __include_str("mcp_tools.json")
+const PROTOCOL: str = "2024-11-05"
+const METHOD_NOT_FOUND: i64 = -32601
+const PARSE_ERROR: i64 = -32700
+
+fn member(d: *mut json.Json, obj: u32, key: str) -> u32 {
+    if obj == json.JSON_NONE { return json.JSON_NONE }
+    unsafe { return json.json_get(d, obj, key.p as u64, key.n) }
+}
+
+fn member_text(d: *mut json.Json, obj: u32, key: str) -> str {
+    let at: u32 = member(d, obj, key)
+    if at == json.JSON_NONE || json.json_kind(d, at) != json.JSON_STRING { return "" }
+    let span: str.Span = json.json_string(d, at)
+    return __str_copy(str { p: span.p, n: span.n })
+}
+
+fn member_int(d: *mut json.Json, obj: u32, key: str) -> i64 {
+    let at: u32 = member(d, obj, key)
+    if at == json.JSON_NONE { return 0 }
+    return json.json_int(d, at)
+}
+
+// `text` as a JSON string with its quotes.
+fn quoted(text: str) -> str {
+    var b: rt.Buf = rt.buf_new()
+    var w: json.JsonWriter = json.jw_new(&b, false)
+    unsafe { json.jw_string(&w, text.p as u64, text.n) }
+    let out: str = __str_copy(str { p: rt.buf_data(&b), n: rt.buf_len(&b) })
+    json.jw_free(&w)
+    rt.buf_free(&b)
+    return out
+}
+
+// The request id as it must be echoed; "null" without one.
+fn id_of(d: *mut json.Json, root: u32) -> str {
+    let at: u32 = member(d, root, "id")
+    if at == json.JSON_NONE { return "null" }
+    if json.json_kind(d, at) == json.JSON_STRING { return quoted(member_text(d, root, "id")) }
+    return json.json_int(d, at).to_str()
+}
+
+fn reply(id: str, result: str) {
+    io.print_line("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + result + "}")
+}
+
+fn refuse(id: str, code: i64, message: str) {
+    io.print_line("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":" + code.to_str() + ",\"message\":" + quoted(message) + "}}")
+}
+
+fn hello(d: *mut json.Json, params: u32) -> str {
+    var version: str = member_text(d, params, "protocolVersion")
+    if version.n == 0 { version = PROTOCOL }
+    return "{\"protocolVersion\":" + quoted(version) + ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":" + quoted(tcbrand.CLI) + ",\"version\":\"1\"}}"
+}
+
+fn request_of(d: *mut json.Json, params: u32) -> mcp_tools.Request {
+    let args: u32 = member(d, params, "arguments")
+    return mcp_tools.Request {
+        tool: member_text(d, params, "name"),
+        code: member_text(d, args, "code"),
+        path: member_text(d, args, "path"),
+        module: member_text(d, args, "module"),
+        seconds: member_int(d, args, "timeout_seconds"),
+    }
+}
+
+fn tool_result(a: mcp_tools.Answer) -> str {
+    var failed: str = "false"
+    if a.failed { failed = "true" }
+    return "{\"content\":[{\"type\":\"text\",\"text\":" + quoted(a.text) + "}],\"isError\":" + failed + "}"
+}
+
+fn handle(t: &tctools.Tools, lib: str, d: *mut json.Json) {
+    let root: u32 = json.json_root(d)
+    let method: str = member_text(d, root, "method")
+    // Notifications carry no id and get no answer.
+    if member(d, root, "id") == json.JSON_NONE { return }
+    let id: str = id_of(d, root)
+    let params: u32 = member(d, root, "params")
+    if method == "initialize" {
+        reply(id, hello(d, params))
+    } else if method == "ping" {
+        reply(id, "{}")
+    } else if method == "tools/list" {
+        reply(id, "{\"tools\":" + pystr.replace(TOOL_LIST, "\n", " ") + "}")
+    } else if method == "tools/call" {
+        var r: mcp_tools.Request = request_of(d, params)
+        reply(id, tool_result(mcp_tools.call(t, lib, &r)))
+    } else {
+        refuse(id, METHOD_NOT_FOUND, "unknown method '" + method + "'")
+    }
+}
+
+// Serves until standard input ends.
+fn serve(t: &tctools.Tools, lib: str) -> i32 {
+    var d: json.Json = json.json_new()
+    while true {
+        var line: io.Text = io.read_text()
+        if !line.ok { break }
+        let n: usize = rt.buf_len(&line.b)
+        if n > 0 {
+            var parsed: bool = false
+            parsed = json.json_parse(&d, rt.buf_ptr(&line.b), n) catch false
+            if parsed {
+                handle(t, lib, &d)
+            } else {
+                refuse("null", PARSE_ERROR, "not a JSON message")
+            }
+        }
+        rt.buf_free(&line.b)
+    }
+    json.json_free(&d)
+    return 0
+}

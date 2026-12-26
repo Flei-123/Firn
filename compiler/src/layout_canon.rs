@@ -168,7 +168,9 @@ fn value_deps(t: &Type, out: &mut Vec<usize>) {
 
 fn resolve(t: &TypeExpr, idx: &HashMap<String, usize>) -> Type {
     match t {
-        TypeExpr::Ptr { mutable, inner, .. } => Type::ptr(resolve(inner, idx), *mutable),
+        TypeExpr::Ptr { mutable, reference, inner, .. } => {
+            Type::Ptr { mutable: *mutable, reference: *reference, inner: Box::new(resolve(inner, idx)) }
+        }
         TypeExpr::Array { elem, len, .. } => Type::Array(Box::new(resolve(elem, idx)), *len),
         TypeExpr::Fn { params, ret, .. } => Type::Fn {
             params: params.iter().map(|x| resolve(x, idx)).collect(),
@@ -195,6 +197,7 @@ fn resolve(t: &TypeExpr, idx: &HashMap<String, usize>) -> Type {
             "usize" => Type::Usize,
             "isize" => Type::Isize,
             "bool" => Type::Bool,
+            "char" => Type::Char,
             "f64" => Type::F64,
             "f32" => Type::F32,
             other => match idx.get(other) {
@@ -219,14 +222,15 @@ fn tyname(t: &Type, tcx: &TypeCtx) -> String {
         Type::Usize => "usize".into(),
         Type::Isize => "isize".into(),
         Type::Bool => "bool".into(),
+        Type::Char => "char".into(),
         Type::F64 => "f64".into(),
         Type::V128 => "v128".into(),
         Type::Void => "void".into(),
         Type::UntypedInt => "untyped".into(),
         Type::Error => "?".into(),
-        Type::Ptr { mutable, inner } => format!(
+        Type::Ptr { mutable, reference, inner } => format!(
             "(ptr {} {})",
-            if *mutable { "mut" } else { "const" },
+            if *reference { "ref" } else if *mutable { "mut" } else { "const" },
             tyname(inner, tcx)
         ),
         Type::Array(e, n) => format!("(arr {} {})", n, tyname(e, tcx)),

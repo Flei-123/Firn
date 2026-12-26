@@ -44,6 +44,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) modules: HashSet<String>,
     /// Nesting depth of the loops — `break`/`continue` need it.
     pub(crate) loop_depth: u32,
+    /// The labels around the current position, each with its loop depth (loop_label.rs).
+    pub(crate) labels: Vec<(String, u32)>,
     /// Attributes that stood immediately in front of the next declaration
     /// (`attrs.rs`). Taken over by `fn_decl`/`struct_decl`.
     pub(crate) pending_attrs: Vec<crate::ast::Attr>,
@@ -54,10 +56,14 @@ pub(crate) struct Parser<'a> {
     /// being parsed (`block` appends them): the bindings of
     /// `let (a, b) = f()`.
     pub(crate) after: Vec<Stmt>,
+    /// The pattern of the `let` just parsed (pattern_stmt.rs).
+    pub(crate) pending_pattern: Option<crate::pattern_stmt::PendingPattern>,
     /// **Round TUPLES** -- how many hidden tuple bindings this file has made
     /// (`__tup#<k>#<n>`); `lib/firnc1/parser.fi` counts the same way, so the
     /// two syntax trees carry the same names.
     pub(crate) tup_seq: u32,
+    /// local functions of the blocks being parsed (localfn.rs)
+    pub(crate) local_fns: crate::localfn::LocalFns,
     /// parameters written as patterns, bound at the start of the body
     pub(crate) param_pats: Vec<crate::tuple_sugar::ParamPattern>,
     /// r725 -- `e?` on an Option: hidden `let __q#L_C = e` + early `return opt_none[U]()`
@@ -73,8 +79,6 @@ pub(crate) struct Parser<'a> {
     pub(crate) arm_depth: u32,
     /// r725 -- declared result type of the function being parsed (None: no/unknown).
     pub(crate) cur_ret: Option<TypeExpr>,
-    /// > 0: an interpolation is already running — nesting does not exist yet.
-    pub(crate) interp_depth: u32,
     /// **ROUND 79** — `[T; _]` is only allowed where an initializer follows
     /// that the length can be taken from: the type of a `let`/`var`.
     /// `let_stmt` switches it on around exactly that call; everywhere else a
@@ -87,6 +91,8 @@ pub(crate) struct Parser<'a> {
     /// **r664** -- `fn_decl` allows `x: T = <const-expr>` while it parses
     /// the parameter list of a plain function (`dargs/`).
     pub(crate) allow_defaults: bool,
+    /// Inside the body of `async fn main`.
+    in_async_main: bool,
     /// wf-py -- innermost statement of the comprehension being parsed (`collsugar.rs`).
     pub(crate) comp_leaf: Option<crate::collsugar::CollLeaf>,
     /// wf-py -- the `for (a, b) in ..` being built is a comprehension clause.
@@ -199,7 +205,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Does the current token stand first on its line?
-    fn at_line_start(&self) -> bool {
+    pub(crate) fn at_line_start(&self) -> bool {
         if self.pos == 0 {
             return true;
         }
@@ -379,7 +385,7 @@ impl<'a> Parser<'a> {
 
     /// Advance to the end of the statement: swallow ';', stop in front of '}'
     /// or of a statement keyword at the start of a line.
-    fn sync_stmt(&mut self) {
+    pub(crate) fn sync_stmt(&mut self) {
         loop {
             match self.kind() {
                 TokKind::Eof | TokKind::RBrace => return,
@@ -486,7 +492,13 @@ impl<'a> Parser<'a> {
                 let mutable = self.eat(&TokKind::KwMut);
                 let inner = self.parse_type()?;
                 let span = Parser::join(start, inner.span());
-                Some(TypeExpr::Ptr { mutable, inner: Box::new(inner), span })
+                Some(TypeExpr::Ptr { mutable, reference: false, inner: Box::new(inner), span })
+            }
+            TokKind::Amp => {
+                let start = self.bump();
+                let inner = self.parse_type()?;
+                let span = Parser::join(start, inner.span());
+                Some(TypeExpr::Ptr { mutable: false, reference: true, inner: Box::new(inner), span })
             }
             TokKind::LBracket => {
                 let start = self.bump();
@@ -523,7 +535,9 @@ impl<'a> Parser<'a> {
                     // r679: constants and operators (`arraylen.rs`)
                     _ => {
                         let e = self.expr();
-                        match crate::arraylen::eval(self.file, &e) {
+                        match crate::const_param::template_length(&e)
+                            .map_or_else(|| crate::arraylen::eval(self.file, &e), Ok)
+                        {
                             Ok(v) => v,
                             // go on to the `]`, or it is reported a second time
                             Err(msg) => {
@@ -589,6 +603,10 @@ impl<'a> Parser<'a> {
                 }
                 // HOOK types: qualified generic type `mod.Vec[i32]` (r707)
                 if let Some(t) = crate::sema_generic::hook_qual_generic_type(self, &name, sp) {
+                    return Some(t);
+                }
+                // HOOK async: `Fut[T]` is the handle of a `FutCell[T]` (asyncfn)
+                if let Some(t) = crate::asyncfn::hook_type(self, &name, sp) {
                     return Some(t);
                 }
                 // HOOK types: generic type `Vec[i32]` (sema_generic.rs)
@@ -866,8 +884,9 @@ impl<'a> Parser<'a> {
         &mut self,
         refs: &[crate::refparam::RefParam],
         body: &mut Block,
+        ret: Option<&TypeExpr>,
     ) {
-        crate::refparam::desugar(refs, body, &mut self.next_id, self.dg);
+        crate::refparam::desugar(refs, body, &mut self.next_id, self.dg, ret);
         crate::refparam::check_exclusive(body, self.dg);
         let patterns = std::mem::take(&mut self.param_pats);
         crate::tuple_sugar::bind_params(self, patterns, body);
@@ -1209,7 +1228,11 @@ impl<'a> Parser<'a> {
         }
         match self.kind().clone() {
             TokKind::Int(v) => {
+                let is_char = self.toks[self.pos].char_literal;
                 let sp = self.bump();
+                if is_char {
+                    crate::charlit::note(sp);
+                }
                 self.mk(sp, ExprKind::Int(v))
             }
             TokKind::Float(bits, single) => {
@@ -1306,6 +1329,9 @@ impl<'a> Parser<'a> {
                         .collect();
                     return self.mk(sp, ExprKind::StructLit(crate::ast::TUPLE_LIT.to_string(), fields, start));
                 }
+                if self.at(&TokKind::DotDot) && !self.recovering {
+                    return crate::forloop::range_value(self, start, e);
+                }
                 self.close(TokKind::RParen, "after the parenthesized expression");
                 e
             }
@@ -1388,6 +1414,7 @@ impl<'a> Parser<'a> {
             TokKind::Ident(name) => {
                 let sp = self.bump();
                 let (name, sp) = self.qualify(name, sp);
+                let name = self.local_fns.resolve(name);
                 if self.at(&TokKind::LBrace) && !self.no_struct_lit {
                     return crate::struct_lit::parse(self, name, sp);
                 }
@@ -1421,7 +1448,19 @@ impl<'a> Parser<'a> {
         // r751: statements hoisted by the condition in front of this block (`if f(<comprehension>) {`)
         // belong in front of the statement that owns the block, not into it
         let outer_hoist = std::mem::take(&mut self.hoist);
+        let local_mark = self.local_fns.mark();
         let mut stmts = Vec::new();
+        self.block_stmts(&mut stmts);
+        let end = self.span();
+        self.eat(&TokKind::RBrace);
+        self.depth -= 1;
+        self.hoist = outer_hoist;
+        self.local_fns.release(local_mark);
+        Block { stmts, span: Parser::join(start, end), end }
+    }
+
+    /// The statements of a block up to its '}'.
+    fn block_stmts(&mut self, stmts: &mut Vec<Stmt>) {
         loop {
             if self.at(&TokKind::RBrace) {
                 break;
@@ -1460,12 +1499,21 @@ impl<'a> Parser<'a> {
             if self.pos == before {
                 self.bump();
             }
+            if let Some(head) = self.pending_pattern.take() {
+                self.nest_rest(head, stmts);
+                break;
+            }
         }
+    }
+
+    /// Everything behind a pattern `let` belongs to the arm of its pattern.
+    fn nest_rest(&mut self, head: crate::pattern_stmt::PendingPattern, stmts: &mut Vec<Stmt>) {
+        let start = self.span();
+        let mut rest = Vec::new();
+        self.block_stmts(&mut rest);
         let end = self.span();
-        self.eat(&TokKind::RBrace);
-        self.depth -= 1;
-        self.hoist = outer_hoist;
-        Block { stmts, span: Parser::join(start, end), end }
+        let body = Block { stmts: rest, span: Parser::join(start, end), end };
+        stmts.push(self.nest_pattern(head, body));
     }
 
     /// End of a statement: ';' or line break or '}'.
@@ -1537,8 +1585,9 @@ impl<'a> Parser<'a> {
     }
 
     /// r725 -- a statement parsed where nothing drains `pre` (`defer`, `else if`).
-    fn stmt_no_pre(&mut self, what: &str) -> Stmt {
+    pub(crate) fn stmt_no_pre(&mut self, what: &str) -> Stmt {
         let s = self.stmt();
+        self.refuse_pending_pattern();
         if !self.pre.is_empty() {
             let sp = s.span();
             self.pre.clear();
@@ -1613,11 +1662,18 @@ impl<'a> Parser<'a> {
     }
 
     fn stmt_inner(&mut self, start: Span) -> Stmt {
+        if self.at_loop_label() {
+            return self.labelled_loop();
+        }
         if self.at_with_stmt() {
             return self.with_stmt();
         }
         // HOOK types: `match` statement (sema_match.rs)
         if let Some(s) = crate::sema_match::hook_stmt(self) {
+            return s;
+        }
+        // HOOK localfn: a local `fn`, `_ = e`
+        if let Some(s) = crate::localfn::hook_stmt(self) {
             return s;
         }
         match self.kind().clone() {
@@ -1819,12 +1875,18 @@ impl<'a> Parser<'a> {
         let mutable = self.at(&TokKind::KwVar);
         let kw = self.kind().text();
         self.bump();
+        if self.at_pattern_head() {
+            return self.let_pattern_stmt(start, mutable);
+        }
         // ROUND TUPLES -- `let (a, b) = f()`
         if self.at(&TokKind::LParen) {
             return self.let_tuple(start, mutable, &kw);
         }
         let name = match self.ident(&format!("after '{}'", kw)) {
-            Some((n, _)) => n,
+            Some((n, at)) => {
+                crate::localfn::reject_shadow(self, &n, at);
+                n
+            }
             None => {
                 self.recovering = false;
                 self.sync_stmt();
@@ -2092,58 +2154,6 @@ compute it",
     }
 
     /// r719 -- `if let Some(p) = e { .. } else { .. }` / `while let Some(p) = e { .. }`.
-    /// Called with the current token at `let`. Parses `let Some(<pat>) = <expr>` and
-    /// returns (hidden name `__opt#<line>_<col>`, the scrutinee, the pattern bindings
-    /// reading `<hidden>.val`). `None` after an error (already reported).
-    fn let_some_head(&mut self, start: Span) -> Option<(String, Expr, Vec<Stmt>)> {
-        self.bump(); // 'let'
-        let ok = matches!(self.kind(), TokKind::Ident(n) if n == "Some");
-        if !ok {
-            self.error_here("expected 'Some(..)' after 'if let' / 'while let'");
-            self.recovering = false;
-            self.sync_stmt();
-            return None;
-        }
-        self.bump();
-        if !self.expect(TokKind::LParen, "after 'Some' in a 'let' condition") {
-            self.recovering = false;
-            self.sync_stmt();
-            return None;
-        }
-        let pat = match self.tuple_pattern() {
-            Some(p) => p,
-            None => {
-                self.recovering = false;
-                self.sync_stmt();
-                return None;
-            }
-        };
-        if !self.expect(TokKind::RParen, "after the pattern of 'Some(..)'") {
-            self.recovering = false;
-            self.sync_stmt();
-            return None;
-        }
-        if !self.expect(TokKind::Assign, "after 'Some(..)' in a 'let' condition") {
-            self.recovering = false;
-            self.sync_stmt();
-            return None;
-        }
-        let scrut = self.cond_expr();
-        if self.recovering {
-            self.recovering = false;
-            if !self.at(&TokKind::LBrace) {
-                self.sync_stmt();
-                return None;
-            }
-        }
-        let tmp = format!("__opt#{}_{}", start.line, start.col);
-        let base = self.mk(start, ExprKind::Ident(tmp.clone()));
-        let val = self.mk(start, ExprKind::Field(Box::new(base), "val".to_string(), start));
-        let mut binds = Vec::new();
-        self.bind_pat(&pat, val, &mut binds);
-        Some((tmp, scrut, binds))
-    }
-
     fn opt_has(&mut self, tmp: &str, start: Span) -> Expr {
         let base = self.mk(start, ExprKind::Ident(tmp.to_string()));
         self.mk(start, ExprKind::Field(Box::new(base), "has".to_string(), start))
@@ -2152,32 +2162,7 @@ compute it",
     fn if_stmt(&mut self) -> Stmt {
         let start = self.bump(); // 'if'
         if self.at(&TokKind::KwLet) {
-            let (tmp, scrut, binds) = match self.let_some_head(start) {
-                Some(x) => x,
-                None => return Stmt::Error(start),
-            };
-            let mut then = self.block("after the condition of 'if let'");
-            let mut stmts = binds;
-            stmts.append(&mut then.stmts);
-            then.stmts = stmts;
-            let els = if self.at(&TokKind::KwElse) {
-                self.bump();
-                if self.at(&TokKind::KwIf) {
-                    Some(Box::new(self.stmt_no_pre("an 'else if' condition")))
-                } else {
-                    Some(Box::new(Stmt::Block(self.block("after 'else'"))))
-                }
-            } else {
-                None
-            };
-            let cond = self.opt_has(&tmp, start);
-            let hidden = Stmt::Let { name: tmp, mutable: false, ty: None, init: scrut, span: start };
-            let end = then.end;
-            return Stmt::Block(Block {
-                stmts: vec![hidden, Stmt::If { cond, then, els, span: start }],
-                span: start,
-                end,
-            });
+            return self.if_let_stmt(start);
         }
         let cond = self.cond_expr();
         if self.recovering {
@@ -2204,29 +2189,7 @@ compute it",
     fn while_stmt(&mut self) -> Stmt {
         let start = self.bump(); // 'while'
         if self.at(&TokKind::KwLet) {
-            self.no_q += 1;
-            let head = self.let_some_head(start);
-            self.no_q -= 1;
-            let (tmp, scrut, binds) = match head {
-                Some(x) => x,
-                None => return Stmt::Error(start),
-            };
-            self.loop_depth += 1;
-            let mut body = self.block("after the condition of 'while let'");
-            self.loop_depth -= 1;
-            // while true { let tmp = e; if !tmp.has { break }; <binds>; <body> }
-            let has = self.opt_has(&tmp, start);
-            let not = self.mk(start, ExprKind::Unary(UnOp::Not, Box::new(has)));
-            let brk = Block { stmts: vec![Stmt::Break(start)], span: start, end: start };
-            let mut stmts = vec![
-                Stmt::Let { name: tmp, mutable: false, ty: None, init: scrut, span: start },
-                Stmt::If { cond: not, then: brk, els: None, span: start },
-            ];
-            stmts.extend(binds);
-            stmts.append(&mut body.stmts);
-            body.stmts = stmts;
-            let t = self.mk(start, ExprKind::Bool(true));
-            return Stmt::While { cond: t, body, span: start };
+            return self.while_let_stmt(start);
         }
         self.no_q += 1;
         let cond = self.cond_expr();
@@ -2269,7 +2232,7 @@ compute it",
             return Stmt::Error(start);
         }
         self.comp_for_pair = comp;
-        crate::foreach::build_pair(self, pat, src, start)
+        crate::forloop::over_pattern(self, pat, src, start)
     }
 
     /// The body block of a `for` with a tuple pattern (called by `foreach`
@@ -2313,6 +2276,13 @@ compute it",
         if self.at(&TokKind::LParen) {
             return self.for_pair(start, comp);
         }
+        if self.at_pattern_head() {
+            let at = self.span();
+            return match self.for_pattern(start) {
+                Some((name, head)) => self.for_named(start, comp, name, at, Some(head)),
+                None => Stmt::Error(start),
+            };
+        }
         let (name, name_span) = match self.ident("after 'for'") {
             Some(x) => x,
             None => {
@@ -2321,6 +2291,34 @@ compute it",
                 return Stmt::Error(start);
             }
         };
+        self.for_named(start, comp, name, name_span, None)
+    }
+
+    /// The body of a `for` over one name, covered by the pattern of the head.
+    fn for_body(&mut self, comp: bool, ctx: &str, head: Option<crate::pattern_stmt::PendingPattern>) -> Block {
+        self.loop_depth += 1;
+        let mut body = if comp { self.coll_clauses() } else { self.block(ctx) };
+        self.loop_depth -= 1;
+        if let Some(head) = head {
+            if comp {
+                self.dg.error(head.span(), "a pattern in a comprehension is not supported");
+            }
+            let (span, end) = (body.span, body.end);
+            let nested = self.nest_pattern(head, body);
+            body = Block { stmts: vec![nested], span, end };
+        }
+        body
+    }
+
+    /// `for name in ..`, from `in` on.
+    fn for_named(
+        &mut self,
+        start: Span,
+        comp: bool,
+        name: String,
+        name_span: Span,
+        head: Option<crate::pattern_stmt::PendingPattern>,
+    ) -> Stmt {
         if !self.expect(TokKind::KwIn, "after the loop name") {
             self.recovering = false;
             self.sync_stmt();
@@ -2329,10 +2327,8 @@ compute it",
         let from = self.cond_expr();
         // ROUND REF4: `for x in array { ... }` -- no `..`, the body follows.
         if (!comp && self.at(&TokKind::LBrace)) || (comp && !self.at(&TokKind::DotDot)) {
-            self.loop_depth += 1;
-            let body = if comp { self.coll_clauses() } else { self.block("after 'for ... in array'") };
-            self.loop_depth -= 1;
-            return crate::foreach::build(self, name, name_span, from, body, start);
+            let body = self.for_body(comp, "after 'for ... in array'", head);
+            return crate::forloop::over_name(self, name, name_span, from, body, start);
         }
         if !self.expect(TokKind::DotDot, "between start and end of the range") {
             self.recovering = false;
@@ -2349,9 +2345,7 @@ compute it",
                 return Stmt::Error(start);
             }
         }
-        self.loop_depth += 1;
-        let body = if comp { self.coll_clauses() } else { self.block("after the range of 'for'") };
-        self.loop_depth -= 1;
+        let body = self.for_body(comp, "after the range of 'for'", head);
         Stmt::For { name, start: from, end: to, body, inclusive, name_span, span: start }
     }
 
@@ -2360,6 +2354,7 @@ compute it",
         let is_break = self.at(&TokKind::KwBreak);
         let word = if is_break { "break" } else { "continue" };
         let sp = self.bump();
+        let levels = self.jump_levels(sp);
         if self.loop_depth == 0 {
             self.dg
                 .error(sp, format!("'{}' is outside a loop", word));
@@ -2367,9 +2362,9 @@ compute it",
         }
         self.end_stmt();
         if is_break {
-            Stmt::Break(sp)
+            Stmt::Break(sp, levels)
         } else {
-            Stmt::Continue(sp)
+            Stmt::Continue(sp, levels)
         }
     }
 
@@ -2399,6 +2394,8 @@ compute it",
             Some(e) => Parser::join(start, e.span),
             None => start,
         };
+        // a bare `return` in `async fn main` means success, as in a plain `main`
+        let value = value.or_else(|| self.in_async_main.then(|| self.mk(sp, ExprKind::Int(0))));
         self.end_stmt();
         if broken {
             Stmt::Error(start)
@@ -2467,7 +2464,7 @@ compute it",
                         scalar,
                     });
                     let span = ty.span();
-                    TypeExpr::Ptr { mutable: inout, inner: Box::new(ty), span }
+                    TypeExpr::Ptr { mutable: inout, reference: false, inner: Box::new(ty), span }
                 }
             };
             let refk = match ref_kind {
@@ -2525,7 +2522,7 @@ compute it",
             && matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokKind::KwFn))
     }
 
-    fn fn_decl(&mut self, prog: &mut Program) {
+    pub(crate) fn fn_decl(&mut self, prog: &mut Program) {
         let is_const = self.at_const_fn();
         if is_const {
             self.bump();
@@ -2579,8 +2576,10 @@ compute it",
             None
         };
         let mut attrs = std::mem::take(&mut self.pending_attrs);
+        let mut ret = ret;
         if is_async {
-            attrs.push(Attr { name: crate::asyncfn::MARKER.to_string(), args: Vec::new(), span: start });
+            ret = crate::asyncfn::signature(self, &name, &params, ret, start);
+            attrs.push(crate::asyncfn::marker(start));
         }
         // **Round 75** — `extern fn` (SPEC §14.5): a declaration WITHOUT a
         // body, closed with ';' instead of a block. The link name comes
@@ -2626,13 +2625,16 @@ compute it",
             return;
         }
         let saved_ret = std::mem::replace(&mut self.cur_ret, ret.clone());
+        self.in_async_main = is_async && name == "main";
         let mut body = self.block("at the start of the function body");
+        self.in_async_main = false;
         if is_unsafe {
             crate::unsafety::mark(body.span);
         }
         self.cur_ret = saved_ret;
         self.recovering = false;
-        self.finish_body(&ref_params, &mut body);
+        self.finish_body(&ref_params, &mut body, ret.as_ref());
+        crate::localfn::drain(self, prog);
         prog.funcs.push(FnDecl { name, params, ret, body, span: start, attrs, extern_info: None, is_const });
     }
 
@@ -2657,6 +2659,7 @@ compute it",
                 break;
             }
             let before = self.pos;
+            let private = crate::privacy::eat(self);
             let (fname, fspan) = match self.ident("for a struct field") {
                 Some(x) => x,
                 None => break,
@@ -2668,6 +2671,9 @@ compute it",
                 Some(t) => t,
                 None => break,
             };
+            if private {
+                crate::privacy::declare(fspan);
+            }
             fields.push((fname, ty, fspan));
             self.eat(&TokKind::Comma);
             if self.pos == before {
@@ -2873,7 +2879,7 @@ compute it",
     /// The parser checks the form here ONLY. Whether the name exists, where it
     /// belongs and whether it does anything at stage 0 is decided by `sema.rs`
     /// per the register in `attrs.rs` — with line, column and a suggestion.
-    fn attributes(&mut self) -> Vec<Attr> {
+    pub(crate) fn attributes(&mut self) -> Vec<Attr> {
         let mut out = Vec::new();
         while self.at(&TokKind::Hash) {
             let start = self.bump(); // '#'
@@ -2903,6 +2909,11 @@ compute it",
                         }
                         TokKind::Int(v) => {
                             args.push(v.to_string());
+                            self.bump();
+                        }
+                        // Only the notice of `deprecated` is free text.
+                        TokKind::Str(_, crate::strings::LitValue::Octets(text)) if name == crate::deprecation::ATTR => {
+                            args.push(String::from_utf8_lossy(text).into_owned());
                             self.bump();
                         }
                         other => {
@@ -3067,6 +3078,7 @@ pub fn reset_hooks() {
     // HOOK gc: the same for the gc classes (gc.rs)
     crate::gc::hook_reset();
     crate::lazy_methods::hook_reset();
+    crate::asyncfn::lower::reset();
     crate::closure_escape::hook_reset();
     // HOOK iface: the same for interfaces and their implementations (iface.rs)
     crate::iface::hook_reset();
@@ -3075,6 +3087,7 @@ pub fn reset_hooks() {
     crate::fnval::closure_reset();
     // HOOK str: the builtin type of round 70 (strtype.rs)
     crate::strtype::hook_reset();
+    crate::charlit::hook_reset();
 }
 
 /// Like `parse`, but for a file of the source map: `file` is its number,
@@ -3101,13 +3114,6 @@ impl<'a> Parser<'a> {
     /// `__std_io` (`module_names.rs`), so a user module named `io` cannot
     /// capture them; the program still has to load `std.io`.
     fn interpolation(&mut self, sp: Span, raw: &str) -> Expr {
-        if self.interp_depth > 0 {
-            self.dg.error(
-                sp,
-                "nested interpolation: an f\"...\" inside the expression of an f\"...\" is not yet".to_string(),
-            );
-            return self.broken_expr(sp);
-        }
         let chars: Vec<char> = raw.chars().collect();
         let mut chain = self.mk(sp, ExprKind::Call(crate::module_names::std_io_call("fmt_new"), Vec::new(), sp));
         let mut i: usize = 0;
@@ -3147,72 +3153,19 @@ impl<'a> Parser<'a> {
             if i > text_of {
                 chain = self.interp_text(chain, sp, &chars[text_of..i], text_of);
             }
-            // Look for the closing '}'. A '{' is an error in the expression;
-            // in the format spec (after the first `:`) one level of nested
-            // fields `{w}` / `{p}` is allowed.
-            let mut j = i + 1;
-            let mut too = false;
-            let mut depth: i32 = 0;
-            let mut in_spec = false;
-            let mut nest = false;
-            while j < chars.len() {
-                // r664: a nested text literal inside the expression is
-                // skipped as a whole (it may hold braces).
-                if chars[j] == '"' {
-                    j += 1;
-                    while j < chars.len() && chars[j] != '"' {
-                        if chars[j] == '\\' {
-                            j += 1;
-                        }
-                        j += 1;
-                    }
-                    j += 1;
-                    continue;
-                }
-                if !in_spec {
-                    if chars[j] == '(' || chars[j] == '[' {
-                        depth += 1;
-                    } else if chars[j] == ')' || chars[j] == ']' {
-                        depth -= 1;
-                    } else if chars[j] == ':' && depth == 0 {
-                        if chars.get(j + 1) == Some(&':') {
-                            j += 2;
-                            continue;
-                        }
-                        in_spec = true;
-                    }
-                }
-                if chars[j] == '{' {
-                    if in_spec && !nest {
-                        nest = true;
-                        j += 1;
-                        continue;
-                    }
-                    self.dg.error(
-                        sp,
-                        "unbalanced brace in an interpolation: '{' inside the expression".to_string(),
-                    );
-                    broken = true;
-                    break;
-                }
-                if chars[j] == '}' {
-                    if nest {
-                        nest = false;
-                        j += 1;
-                        continue;
-                    }
-                    too = true;
-                    break;
-                }
-                j += 1;
-            }
-            if broken {
-                break;
-            }
-            if !too {
+            let Some(j) = crate::holes::hole_end(&chars, i) else {
                 self.dg.error(
                     sp,
                     "unbalanced brace in an interpolation: '{' without '}'".to_string(),
+                );
+                broken = true;
+                break;
+            };
+            let spec = crate::fmtspec::split_colon(&chars[i + 1..j]);
+            if spec.is_some_and(|c| crate::holes::nests_twice(&chars[i + 1 + c..j])) {
+                self.dg.error(
+                    sp,
+                    "unbalanced brace in an interpolation: '{' inside the expression".to_string(),
                 );
                 broken = true;
                 break;
@@ -3289,7 +3242,11 @@ impl<'a> Parser<'a> {
         let mut spec: Option<u64> = None;
         let mut wf: Option<(usize, usize)> = None;
         let mut pf: Option<(usize, usize)> = None;
-        if let Some(c) = crate::fmtspec::split_colon(raw_all) {
+        // `{x:?}` shows `x.debug()`, the method `derive(Debug)` writes.
+        let debug = crate::fmtspec::split_debug(raw_all);
+        if let Some(body) = debug {
+            raw = body;
+        } else if let Some(c) = crate::fmtspec::split_colon(raw_all) {
             raw = &raw_all[..c];
             match crate::fmtspec::parse_spec(&raw_all[c + 1..]) {
                 Ok(v) => {
@@ -3314,7 +3271,13 @@ impl<'a> Parser<'a> {
             }
             spec = Some((base & !(255u64 << 48)) | (crate::fmtspec::REPR_TY << 48));
         }
-        let expr = self.interp_sub(sp, raw, of);
+        let mut expr = self.interp_sub(sp, raw, of);
+        if debug.is_some() {
+            expr = expr.map(|e| {
+                let method = format!("{}debug", crate::impls::P_CALL);
+                self.mk(sp, ExprKind::Call(method, vec![e], sp))
+            });
+        }
         match expr {
             // ROUND 70 — NO `as i64` any more. Which builder step is right
             // depends on the TYPE of the expression, and only the type check
@@ -3370,7 +3333,7 @@ impl<'a> Parser<'a> {
         }
         source.extend(raw.iter());
         let toks = crate::lexer::lex_fragment(&source, self.file, self.dg);
-        in_expr(&toks, self.dg, self.file, &self.modules, &mut self.next_id)
+        in_expr(&toks, self.dg, self.file, &self.modules, &self.local_fns, &mut self.next_id, &mut self.hoist)
     }
 
     /// Help for the error message above: a span built from single parts.
@@ -3383,14 +3346,15 @@ impl<'a> Parser<'a> {
 ///
 /// The sub-parser shares diagnostics and module knowledge with the calling
 /// parser; the `ExprId`s carry on seamlessly through `next_id`.
-/// `interp_depth = 1` bars nesting: an `f"..."` in the fragment becomes a
-/// clean error rather than silent hoist leaks.
+/// `hoist` takes the hidden `let`s of an `f"..."` inside the segment.
 fn in_expr(
     toks: &[Token],
     dg: &mut Diags,
     file: u32,
     modules: &HashSet<String>,
+    local_fns: &crate::localfn::LocalFns,
     next_id: &mut u32,
+    hoist: &mut Vec<Stmt>,
 ) -> Option<Expr> {
     let mut p = Parser {
         toks,
@@ -3404,11 +3368,14 @@ fn in_expr(
         file,
         modules: modules.clone(),
         loop_depth: 0,
+        labels: Vec::new(),
         pending_attrs: Vec::new(),
         hoist: Vec::new(),
         after: Vec::new(),
+        pending_pattern: None,
         tup_seq: 0,
-            param_pats: Vec::new(),
+        local_fns: local_fns.names_only(),
+        param_pats: Vec::new(),
         qpend: Vec::new(),
         comp_leaf: None,
         comp_for_pair: false,
@@ -3417,14 +3384,15 @@ fn in_expr(
         stmt_depth: 0,
         arm_depth: 0,
         cur_ret: None,
-        interp_depth: 1,
         allow_ref_params: false,
         allow_defaults: false,
+        in_async_main: false,
         ref_params: Vec::new(),
         infer_len_ok: false,
     };
     let e = p.nested_expr();
     *next_id = p.next_id;
+    hoist.append(&mut p.hoist);
     if p.dg.count() > 0 {
         return None;
     }
@@ -3462,7 +3430,8 @@ pub fn parse_module(toks: &[Token], dg: &mut Diags, file: u32, base_id: u32) -> 
     crate::sema_generic::hook_prescan(toks);
     let mut p = Parser::new(toks, dg, file, base_id);
     let mut prog = p.program();
-    crate::asyncfn::expand(&mut prog, p.dg);
+    crate::localfn::drain(&mut p, &mut prog);
+    crate::asyncfn::expand(&mut prog, &mut p);
     if !p.hoist.is_empty() {
         // f"..." at ITEM level (say in a `const`): there is no
         // statement in front of which the text segments could be hoisted.
@@ -3496,11 +3465,14 @@ impl<'a> Parser<'a> {
             file,
             modules: HashSet::default(),
             loop_depth: 0,
+            labels: Vec::new(),
             pending_attrs: Vec::new(),
             hoist: Vec::new(),
             after: Vec::new(),
+        pending_pattern: None,
             tup_seq: 0,
-            param_pats: Vec::new(),
+            local_fns: Default::default(),
+        param_pats: Vec::new(),
             qpend: Vec::new(),
             comp_leaf: None,
             comp_for_pair: false,
@@ -3509,9 +3481,9 @@ impl<'a> Parser<'a> {
             stmt_depth: 0,
             arm_depth: 0,
             cur_ret: None,
-            interp_depth: 0,
             allow_ref_params: false,
             allow_defaults: false,
+            in_async_main: false,
             ref_params: Vec::new(),
             infer_len_ok: false,
         }

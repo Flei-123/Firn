@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/iter.fi -- lazy iteration (design language-wave-25 section 1).
+//
+// `v.iter()` and `(a..b)` start a chain, every adapter wraps the chain in another
+// value and nothing runs before an end (`collect`, `sum`, ...) or a `for` asks for
+// items. Any type with `next(*mut self) -> Option[T]` gets the same adapters: the
+// compiler puts `IterPipe` around it (compiler/src/forloop/adapt.rs).
+//
+// Every adapter method lives on ONE type, `IterPipe`, and is made only when called.
+import std.option
+import std.vec
+import iterends
+import itersteps
+import itersources
+
+export { Iterator, IterPipe }
+
+interface Iterator {
+    type Item
+    fn next(*mut self) -> Option[Self::Item]
+}
+
+// `S` yields `T`. The one type that carries the adapters.
+struct IterPipe[S, T] { src: S }
+
+impl IterPipe[S, T] {
+    fn next(*mut self) -> Option[T] { return self.src.next() }
+
+    fn map[U](*self, f: fn(T) -> U) -> IterPipe[IterMap[S, T, U], U] {
+        return IterPipe[IterMap[S, T, U], U] { src: IterMap[S, T, U] { src: self.src, f: f } }
+    }
+
+    fn filter(*self, keep: fn(T) -> bool) -> IterPipe[IterFilter[S, T], T] {
+        return IterPipe[IterFilter[S, T], T] { src: IterFilter[S, T] { src: self.src, keep: keep } }
+    }
+
+    fn take(*self, n: usize) -> IterPipe[IterTake[S, T], T] {
+        return IterPipe[IterTake[S, T], T] { src: IterTake[S, T] { src: self.src, left: n } }
+    }
+
+    fn skip(*self, n: usize) -> IterPipe[IterSkip[S, T], T] {
+        return IterPipe[IterSkip[S, T], T] { src: IterSkip[S, T] { src: self.src, ahead: n } }
+    }
+
+    fn take_while(*self, keep: fn(T) -> bool) -> IterPipe[IterTakeWhile[S, T], T] {
+        return IterPipe[IterTakeWhile[S, T], T] { src: IterTakeWhile[S, T] { src: self.src, keep: keep, done: false } }
+    }
+
+    fn skip_while(*self, drop: fn(T) -> bool) -> IterPipe[IterSkipWhile[S, T], T] {
+        return IterPipe[IterSkipWhile[S, T], T] { src: IterSkipWhile[S, T] { src: self.src, drop: drop, started: false } }
+    }
+
+    fn enumerate(*self) -> IterPipe[IterEnumerate[S, T], (usize, T)] {
+        return IterPipe[IterEnumerate[S, T], (usize, T)] { src: IterEnumerate[S, T] { src: self.src, at: 0 } }
+    }
+
+    fn zip[J, U](*self, other: IterPipe[J, U]) -> IterPipe[IterZip[S, J, T, U], (T, U)] {
+        return IterPipe[IterZip[S, J, T, U], (T, U)] { src: IterZip[S, J, T, U] { left: self.src, right: other.src } }
+    }
+
+    fn chain[J](*self, other: IterPipe[J, T]) -> IterPipe[IterChain[S, J, T], T] {
+        return IterPipe[IterChain[S, J, T], T] { src: IterChain[S, J, T] { first: self.src, second: other.src, switched: false } }
+    }
+
+    fn step_by(*self, step: usize) -> IterPipe[IterStepBy[S, T], T] {
+        return IterPipe[IterStepBy[S, T], T] { src: IterStepBy[S, T] { src: self.src, step: step, started: false } }
+    }
+
+    // needs `next_back`: ranges, `Vec` and `map`/`filter`/`chain` over them have it
+    fn rev(*self) -> IterPipe[IterRev[S, T], T] {
+        return IterPipe[IterRev[S, T], T] { src: IterRev[S, T] { src: self.src } }
+    }
+
+    fn flat_map[J, U](*self, f: fn(T) -> IterPipe[J, U]) -> IterPipe[IterFlatMap[S, J, T, U], U] {
+        return IterPipe[IterFlatMap[S, J, T, U], U] { src: IterFlatMap[S, J, T, U] { src: self.src, f: f, inner: None } }
+    }
+
+    fn collect(*self) -> Vec[T] { return iter_collect[S, T](self.src) }
+    fn fold[A](*self, init: A, f: fn(A, T) -> A) -> A { return iter_fold[S, T, A](self.src, init, f) }
+    fn sum(*self) -> T { return iter_sum[S, T](self.src) }
+    fn count(*self) -> usize { return iter_count[S, T](self.src) }
+    fn min(*self) -> Option[T] { return iter_min[S, T](self.src) }
+    fn max(*self) -> Option[T] { return iter_max[S, T](self.src) }
+    fn any(*self, pred: fn(T) -> bool) -> bool { return iter_any[S, T](self.src, pred) }
+    fn all(*self, pred: fn(T) -> bool) -> bool { return iter_all[S, T](self.src, pred) }
+    fn find(*self, pred: fn(T) -> bool) -> Option[T] { return iter_find[S, T](self.src, pred) }
+    fn first(*self) -> Option[T] { return iter_first[S, T](self.src) }
+    fn last(*self) -> Option[T] { return iter_last[S, T](self.src) }
+    fn join[J](*self, sep: J) -> J { return iter_join[S, T, J](self.src, sep) }
+    fn each(*self, f: fn(T)) { iter_each[S, T](self.src, f) }
+}
+
+impl Vec[T] {
+    fn iter(*self) -> IterPipe[IterVec[T], T] {
+        return IterPipe[IterVec[T], T] { src: iter_over_vec[T](self) }
+    }
+
+    fn chunks(*self, size: usize) -> IterPipe[IterChunks[T], Vec[T]] {
+        return IterPipe[IterChunks[T], Vec[T]] { src: IterChunks[T] { rest: iter_over_vec[T](self), size: size } }
+    }
+
+    fn windows(*self, size: usize) -> IterPipe[IterWindows[T], Vec[T]] {
+        return IterPipe[IterWindows[T], Vec[T]] { src: IterWindows[T] { rest: iter_over_vec[T](self), size: size } }
+    }
+}
+
+// `(a..b)` as a value
+fn iter_range[T](from: T, to: T) -> IterPipe[IterRange[T], T] {
+    return IterPipe[IterRange[T], T] { src: IterRange[T] { at: from, end: to } }
+}

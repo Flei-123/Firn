@@ -885,7 +885,7 @@ fn visit_calls(ck: &mut Checker, b: &crate::ast::Block, names: &[String]) {
             ),
             Stmt::Expr(e) => visit_expr(ck, e, names),
             Stmt::Block(inner) => visit_calls(ck, inner, names),
-            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+            Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
         }
     }
 }

@@ -35,7 +35,7 @@ pub(super) fn emit_block(
     let mergeable = cmp_br_mergeable(ra, b);
     let n = if mergeable { b.insts.len() - 1 } else { b.insts.len() };
     let load_fold_at = cmp_load_fold(ra, b).map(|fold| fold.load_at);
-    let mut folded_load = false;
+    let mut folded = 0usize;
     let mut rmw_skip = 0usize;
     for (ii, i) in b.insts[..n].iter().enumerate() {
         if load_fold_at == Some(ii) {
@@ -53,13 +53,17 @@ pub(super) fn emit_block(
                 continue;
             }
         }
-        if folded_load {
-            // the arithmetic instruction after a folded load: already emitted with the memory operand
-            folded_load = false;
+        if folded > 0 {
+            // the instructions behind a folded load: already emitted with memory operands
+            folded -= 1;
+            continue;
+        }
+        if let Some(taken) = fold_checked_loads(e, ra, b, ii, site) {
+            folded = taken;
             continue;
         }
         if ii + 1 < n && (fold_load(e, ra, b, ii)? || fold_checked_load(e, ra, b, ii, site)) {
-            folded_load = true;
+            folded = 1;
             continue;
         }
         // ROUND 94 -- the register allocated path carries the line table too.

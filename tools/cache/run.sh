@@ -21,8 +21,9 @@ mkdir -p "$W"
 cp tools/cache/cases/* "$W/"
 cd "$W"
 objects() { ls "$FIRN_CACHE_DIR/objects" 2>/dev/null | grep -c '\.fc$'; }
-ev() { grep -o 'cache: [a-z]*' "$1" | grep -v 'cache: obj' | tr '\n' ' '; }
-evo() { grep -o 'cache: [a-z]*' "$1" | tr '\n' ' '; }
+# "cache: fn ..." counters belong to the function cache (run_fn.sh).
+ev() { grep -o 'cache: [a-z]*' "$1" | grep -v -e 'cache: obj' -e 'cache: fn' | tr '\n' ' '; }
+evo() { grep -o 'cache: [a-z]*' "$1" | grep -v 'cache: fn' | tr '\n' ' '; }
 objfiles() { ls "$FIRN_CACHE_DIR/objects" 2>/dev/null | grep -c '\.o$'; }
 
 echo "== 1. miss, then hit, byte-identical to uncached =="
@@ -201,15 +202,22 @@ FIRN_USE_AS=1 PATH="$T/fakebin:$PATH" "$FIRNC" main.fi -o ov2 2> ov2.log
 FIRN_USE_AS=1 "$FIRNC" main.fi -o ov3 2> ov3.log
 [ "$(evo ov3.log)" = "cache: hit cache: objload " ]; check "original assembler object still there" $?
 cmp -s ov1 ov_plain && cmp -s ov2 ov_plain && cmp -s ov3 ov_plain; check "all identical to uncached" $?
-rm -rf "$FIRN_CACHE_DIR"
-"$FIRNC" main.fi -o od0 2> /dev/null
-f=$(ls "$FIRN_CACHE_DIR"/objects/*.o | head -1)
-printf 'garbage' > "$f"
-"$FIRNC" main.fi -o od1 2> od1.log
-[ "$(evo od1.log)" = "cache: hit cache: objsave " ]; check "damaged object = rebuilt from asm" $?
-cmp -s od1 o_plain; check "rebuilt executable identical" $?
-"$FIRNC" main.fi -o od2 2> od2.log
-[ "$(evo od2.log)" = "cache: hit cache: objload " ]; check "object healed" $?
+# $1 = flags, $2 = expected events of the build after the object was damaged.
+damaged_object() {
+    rm -rf "$FIRN_CACHE_DIR"
+    "$FIRNC" $1 main.fi -o od0 2> /dev/null
+    f=$(ls "$FIRN_CACHE_DIR"/objects/*.o | head -1)
+    printf 'garbage' > "$f"
+    "$FIRNC" $1 main.fi -o od1 2> od1.log
+    [ "$(evo od1.log)" = "$2" ]; check "damaged object: $2($1)" $?
+    cmp -s od0 od1; check "rebuilt executable identical ($1)" $?
+    "$FIRNC" $1 main.fi -o od2 2> od2.log
+    [ "$(evo od2.log)" = "cache: hit cache: objload " ]; check "object healed ($1)" $?
+}
+# The system assembler keeps the text entry; the integrated one needs none.
+damaged_object --asm-as "cache: hit cache: objsave "
+damaged_object "" "cache: miss cache: store cache: objsave "
+grep -q '^len=0$' "$FIRN_CACHE_DIR"/objects/*.fc; check "executable entry holds no assembler text" $?
 "$FIRNC" env.fi -o on1 2> on1.log
 [ "$(evo on1.log)" = "cache: miss cache: skip " ]; check "uncacheable program stores no object" $?
 ls "$FIRN_CACHE_DIR/objects" | grep -q '^\.tmp-'; [ $? -ne 0 ]; check "no temporary files left" $?

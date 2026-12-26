@@ -510,7 +510,7 @@ fn accepts(p: P, got: &Type) -> bool {
     match p {
         P::V => *got == Type::V128,
         P::CPtr => matches!(got, Type::Ptr { inner, .. } if **inner == Type::U8),
-        P::MPtr => matches!(got, Type::Ptr { mutable: true, inner } if **inner == Type::U8),
+        P::MPtr => matches!(got, Type::Ptr { mutable: true, inner, .. } if **inner == Type::U8),
         P::U64 => matches!(got, Type::U64 | Type::Usize | Type::UntypedInt),
         P::U32 => matches!(got, Type::U32 | Type::UntypedInt),
         P::U8 => matches!(got, Type::U8 | Type::UntypedInt),

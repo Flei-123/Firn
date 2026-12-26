@@ -90,6 +90,14 @@ enum Mutability {
     Fixed(String),
 }
 
+/// The mutability of a place reached through a value of type `base`.
+fn through_reference(base: &Type, otherwise: Mutability) -> Mutability {
+    match crate::autoderef::readonly_reason(base) {
+        Some(why) => Mutability::Fixed(why.to_string()),
+        None => otherwise,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct VarInfo {
     pub(crate) ty: Type,
@@ -150,14 +158,18 @@ pub(crate) struct Checker<'a> {
     /// structs whose layout is not settled yet.
     pub(crate) tuple_phase: bool,
     pub(crate) tuple_pending: Vec<(usize, Vec<(String, Type)>)>,
+    probed_bodies: Option<HashSet<usize>>,
 }
 
 /// Type table of a program that may still hold unresolved sugar, errors and
 /// all (optresolve.rs).
-pub(crate) fn probe_types(prog: &Program, dg: &mut Diags) -> (TypeCtx, Vec<Type>) {
+/// Only the function bodies in `bodies` are typed: the probe is an extra pass,
+/// and checking the rest of the program in it would double the check time.
+pub(crate) fn probe_types(prog: &Program, bodies: HashSet<usize>, dg: &mut Diags) -> (TypeCtx, Vec<Type>, HashMap<String, FnSig>) {
     let mut ck = fresh_checker(prog, dg);
+    ck.probed_bodies = Some(bodies);
     ck.run(prog);
-    (ck.tcx, ck.expr_types)
+    (ck.tcx, ck.expr_types, ck.fns)
 }
 
 fn fresh_checker<'a>(prog: &Program, dg: &'a mut Diags) -> Checker<'a> {
@@ -184,6 +196,7 @@ fn fresh_checker<'a>(prog: &Program, dg: &'a mut Diags) -> Checker<'a> {
         if_leaves: HashMap::default(),
         tuple_phase: false,
         tuple_pending: Vec::new(),
+        probed_bodies: None,
     }
 }
 
@@ -249,6 +262,7 @@ impl<'a> Checker<'a> {
         // round OWN-1, SPEC 3.3). Silent unless the program declares a `drop`.
         crate::moves::hook_check(self, prog);
         crate::sendcheck::hook_check(self, prog);
+        crate::race::hook_check(self, prog);
         crate::borrowcheck::hook_check(self, prog);
         // HOOK refcalls: what a reference parameter may be handed to (refparam.rs, r198/r199).
         crate::refparam::hook_calls(self, prog);
@@ -324,7 +338,10 @@ impl<'a> Checker<'a> {
         // and never the other way round -- a `const` is a number, a
         // `static` is a place, and a place has no value at compile time.
         self.check_statics(prog);
-        for f in &prog.funcs {
+        for (i, f) in prog.funcs.iter().enumerate() {
+            if self.probed_bodies.as_ref().is_some_and(|only| !only.contains(&i)) {
+                continue;
+            }
             self.check_fn(f);
         }
     }
@@ -496,6 +513,10 @@ impl<'a> Checker<'a> {
 
     /// `true` = the attribute is valid AND implemented at stage 0.
     fn check_one_attr(&mut self, a: &crate::ast::Attr, on_func: bool) -> bool {
+        // the parser's own mark for `async fn`, not an attribute of the language
+        if a.name == crate::asyncfn::MARKER {
+            return true;
+        }
         let info = match crate::attrs::search(&a.name) {
             Some(i) => i,
             None => {
@@ -526,7 +547,7 @@ impl<'a> Checker<'a> {
             );
             return false;
         }
-        if a.args.len() != info.args {
+        if !crate::attrs::takes(info, a.args.len()) {
             self.dg.error(
                 a.span,
                 format!(
@@ -601,6 +622,7 @@ impl<'a> Checker<'a> {
                         .error(te.span(), "a field cannot have the type '()'");
                     continue;
                 }
+                crate::privacy::note_field(&s.name, name, *span);
                 fields.push((name.clone(), ty));
             }
             resolved.push(fields);
@@ -715,6 +737,8 @@ impl<'a> Checker<'a> {
             if crate::unsafety::is_marked(f.body.span) {
                 crate::unsafety::register_fn(&f.name);
             }
+            crate::privacy::note_method(&f.name, f.span);
+            crate::deprecation::register(f);
             self.fns.insert(f.name.clone(), FnSig { params, ret });
         }
     }
@@ -778,7 +802,8 @@ impl<'a> Checker<'a> {
             None => return, // label declared twice, reported already
         };
         crate::impls::log_enter(&f.name);
-        self.ret = sig.ret.clone();
+        let ret = crate::asyncfn::body_ret(f, &sig.ret, &self.tcx);
+        self.ret = ret.clone();
         self.scopes.clear();
         self.scopes.push(HashMap::default());
         for (p, ty) in f.params.iter().zip(sig.params.iter()) {
@@ -786,13 +811,13 @@ impl<'a> Checker<'a> {
         }
         self.check_block(&f.body, true);
         self.scopes.pop();
-        if sig.ret != Type::Void && !sig.ret.is_error() && !block_returns(&f.body) {
+        if ret != Type::Void && !ret.is_error() && !crate::errors::is_unit_union(&ret) && !block_returns(&f.body) {
             self.dg.error_note(
                 f.span,
                 format!(
                     "function '{}' reaches the end without 'return' (return type {})",
                     f.name,
-                    self.tcx.name_of(&sig.ret)
+                    self.tcx.name_of(&ret)
                 ),
                 "every path must end with 'return <value>'",
             );
@@ -979,9 +1004,11 @@ does not look for it in a data section. Drop the 'mut', or keep the value in a l
             let mut image = Image::default();
             match self.static_bytes(&d.value, &ty, &mut image) {
                 Ok(()) => {
+                    // a `static` lock or atomic is written through `*self` methods
+                    let writable = d.mutable || crate::moveonly::has_owned_word(&self.tcx, &ty, 0);
                     crate::statics::register(
                         &d.name,
-                        d.mutable,
+                        writable,
                         image.bytes,
                         self.tcx.align_of(&ty).max(1),
                     );
@@ -1632,6 +1659,9 @@ constants declared before it, and '+ - * /'"
                 if crate::ptrarith::check_assign_op(self, *op, &ty, value, *span) {
                     return;
                 }
+                if crate::operators::check_compound(self, *op, &ty, value, *span) {
+                    return;
+                }
                 // The right side gets the type of the left one as its hint -
                 // exactly what `binary` would give it (`probe(l)`).
                 let rt = self.expr(value, Some(&ty));
@@ -1686,8 +1716,11 @@ constants declared before it, and '+ - * /'"
                 self.check_cond(cond, "while");
                 self.check_block(body, false);
             }
-            Stmt::Break(_) | Stmt::Continue(_) => {
+            Stmt::Break(..) | Stmt::Continue(..) => {
                 // The parser already checks the position inside a loop.
+            }
+            Stmt::For { name, start, body, .. } if crate::forloop::is_marker(name) => {
+                self.check_for_marker(start, body)
             }
             Stmt::For { name, start, end, body, name_span, .. } => {
                 let want = self.probe(start).or_else(|| self.probe(end));
@@ -1718,7 +1751,7 @@ constants declared before it, and '+ - * /'"
                 let want = self.ret.clone();
                 match value {
                     None => {
-                        if want != Type::Void && !want.is_error() {
+                        if want != Type::Void && !want.is_error() && !crate::errors::is_unit_union(&want) {
                             self.dg.error(
                                 *span,
                                 format!(
@@ -1758,7 +1791,7 @@ constants declared before it, and '+ - * /'"
         }
     }
 
-    fn check_cond(&mut self, e: &Expr, kw: &str) {
+    pub(crate) fn check_cond(&mut self, e: &Expr, kw: &str) {
         let t = self.expr(e, Some(&Type::Bool));
         if !t.is_error() && t != Type::Bool {
             self.dg.error_note(
@@ -1842,11 +1875,14 @@ constants declared before it, and '+ - * /'"
                     let _ = self.expr(base, None);
                     let ty = self.field_type(&bt, name, *nspan, base);
                     self.record(e.id, ty.clone());
-                    return Some((ty, Mutability::Mutable));
+                    return Some((ty, through_reference(&bt, Mutability::Mutable)));
                 }
-                let (bt, m) = self.lvalue(base)?;
+                let (bt, mut m) = self.lvalue(base)?;
                 let ty = self.field_type(&bt, name, *nspan, base);
                 self.record(e.id, ty.clone());
+                if let Some(writable) = self.guard_place_mutability(&bt, name) {
+                    m = writable;
+                }
                 Some((ty, m))
             }
             ExprKind::Index(base, idx) => {
@@ -1861,12 +1897,13 @@ constants declared before it, and '+ - * /'"
                 if crate::strtype::is_str_like(&bt_inner) {
                     m = Mutability::Fixed("a str is read-only; its octets cannot be assigned".to_string());
                 }
+                m = through_reference(&bt, m);
                 self.record(e.id, ty.clone());
                 Some((ty, m))
             }
             ExprKind::Unary(UnOp::Deref, inner) => {
                 let t = self.expr(inner, None);
-                if matches!(t, Type::Ptr { .. }) {
+                if matches!(t, Type::Ptr { reference: false, .. }) {
                     self.require_unsafe_deref(inner, e.span);
                 }
                 let ty = match &t {
@@ -1884,7 +1921,7 @@ constants declared before it, and '+ - * /'"
                     }
                 };
                 self.record(e.id, ty.clone());
-                Some((ty, Mutability::Mutable))
+                Some((ty, through_reference(&t, Mutability::Mutable)))
             }
             _ => {
                 self.expr(e, Some(&Type::I64));
@@ -2007,16 +2044,34 @@ constants declared before it, and '+ - * /'"
         self.tuple_type(&tys)
     }
 
+    /// `g.value` of a lock guard: the lock decides, not how `g` is bound.
+    fn guard_place_mutability(&self, base: &Type, name: &str) -> Option<Mutability> {
+        let Type::Struct(i) = base else { return None };
+        let s = self.tcx.structs.get(*i)?;
+        let (_, writable) = crate::guard::place_type(s, name)?;
+        Some(match writable {
+            true => Mutability::Mutable,
+            false => Mutability::Fixed("a read lock gives read access only".to_string()),
+        })
+    }
+
     fn field_type(&mut self, base: &Type, name: &str, nspan: Span, object: &Expr) -> Type {
         let bspan = object.span;
+        if name == crate::asyncfn::AWAIT {
+            return crate::asyncfn::await_type(self, base, nspan);
+        }
         // HOOK gc: field access through a `Gc[T]` (gc.rs, SPEC 3.5.1). A Gc
         // pointer is followed without `(*p).field` — it is first class.
         if let Some(i) = crate::gc::hook_field_base(base) {
             return self.field_type(&Type::Struct(i), name, nspan, object);
         }
         match base {
-            Type::Struct(i) => match self.tcx.structs.get(*i).and_then(|s| s.field(name)) {
-                Some(f) => f.ty.clone(),
+            Type::Struct(i) => match self.tcx.structs.get(*i).and_then(|s| Some((s, s.field(name)?))) {
+                Some((s, f)) => {
+                    let ty = crate::guard::field_source_type(s, name, &f.ty);
+                    crate::privacy::check_field(self.dg, &s.name, name, nspan);
+                    ty
+                }
                 None => {
                     let sname = self
                         .tcx
@@ -2044,8 +2099,10 @@ constants declared before it, and '+ - * /'"
                 }
             },
             Type::Error => Type::Error,
-            Type::Ptr { inner, .. } if matches!(**inner, Type::Struct(_)) => {
-                self.require_unsafe_deref(object, bspan);
+            Type::Ptr { reference, inner, .. } if matches!(**inner, Type::Struct(_)) => {
+                if !reference {
+                    self.require_unsafe_deref(object, bspan);
+                }
                 self.field_type(inner, name, nspan, object)
             }
             other => {
@@ -2094,9 +2151,9 @@ constants declared before it, and '+ - * /'"
     }
 
     /// Element type of a Vec / str sequence without reporting anything.
-    fn seq_elem_quiet(&self, t: &Type) -> Option<Type> {
+    pub(crate) fn seq_elem_quiet(&self, t: &Type) -> Option<Type> {
         let sidx = crate::foreach::seq_struct(&self.tcx, t)?;
-        if crate::strtype::is_str_like(&Type::Struct(sidx)) {
+        if crate::strtype::is_str_like(&Type::Struct(sidx)) || crate::textloop::is_byte_view(&self.tcx, sidx) {
             return Some(Type::U8);
         }
         let name = self.tcx.structs[sidx].name.clone();
@@ -2161,7 +2218,12 @@ constants declared before it, and '+ - * /'"
                 if matches!(&idx.kind, ExprKind::Ident(n) if n.starts_with(crate::foreach::HIDDEN))
                     && crate::foreach::seq_struct(&self.tcx, other).is_some() =>
             {
-                match crate::foreach::seq_elem(self, other) {
+                let element = if crate::textloop::walks_characters(other) {
+                    Some(Type::Char)
+                } else {
+                    crate::foreach::seq_elem(self, other)
+                };
+                match element {
                     Some(t) => t,
                     None => {
                         self.dg.error(
@@ -2324,6 +2386,7 @@ constants declared before it, and '+ - * /'"
             },
             // The suffix decides on its own and lets no context talk it out.
             ExprKind::FloatF32(_) => Type::F32,
+            ExprKind::Int(_) if crate::chartype::literal_is_char(e.span, hint) => Type::Char,
             ExprKind::Int(v) => match hint {
                 Some(t) if t.is_concrete_int() => {
                     if !lit_fits(*v, t) {
@@ -2339,6 +2402,14 @@ constants declared before it, and '+ - * /'"
                     t.clone()
                 }
                 Some(Type::Error) => Type::Error,
+                Some(Type::Char) => {
+                    self.dg.error_note(
+                        e.span,
+                        "a char is expected here, found a number",
+                        "write the character as 'x', or use 'char.from_u32(n)'",
+                    );
+                    Type::Error
+                }
                 Some(Type::Bool) => {
                     self.dg.error_note(
                         e.span,
@@ -2402,6 +2473,7 @@ constants declared before it, and '+ - * /'"
                     // value is the address of its function record; the type
                     // is read straight off the signature.
                     crate::impls::log_use(name);
+                    crate::deprecation::note_use(self.dg, name, e.span);
                     Type::Fn { params: sig.params, ret: Box::new(sig.ret) }
                 } else {
                     let hint = self.value_hint(name);
@@ -2469,6 +2541,8 @@ constants declared before it, and '+ - * /'"
                     wrap_hint
                 } else if dst.is_concrete_int() {
                     Some(dst.clone())
+                } else if dst == Type::Char {
+                    crate::chartype::cast_source_hint(inner)
                 } else if dst == Type::Bool {
                     Some(Type::I64)
                 } else if dst.is_ptr() {
@@ -2536,6 +2610,9 @@ constants declared before it, and '+ - * /'"
                         ),
                     );
                     return Type::Error;
+                }
+                if src == Type::Char || dst == Type::Char {
+                    return crate::chartype::check_cast(self, e.span, &src, &dst);
                 }
                 let ok = cast_kind(&src) && cast_kind(&dst);
                 if !ok {
@@ -2769,7 +2846,7 @@ constants declared before it, and '+ - * /'"
             }
             UnOp::Deref => {
                 let t = self.expr(inner, None);
-                if matches!(t, Type::Ptr { .. }) {
+                if matches!(t, Type::Ptr { reference: false, .. }) {
                     self.require_unsafe_deref(inner, e.span);
                 }
                 match &t {
@@ -2856,6 +2933,7 @@ constants declared before it, and '+ - * /'"
             }
             let ok = lt.is_concrete_int()
                 || lt.is_float()
+                || lt == Type::Char
                 || (eq_only && (lt == Type::Bool || lt.is_ptr() || lt.is_fn()));
             if !ok {
                 self.dg.error(
@@ -2896,7 +2974,9 @@ constants declared before it, and '+ - * /'"
         // hint may name a floating point type as well -- that is what makes
         // `let x: f32 = 1.5 + 2.5` compute in f32.
         let want = float_want(self.probe(l), self.probe(r))
-            .or_else(|| hint.filter(|t| t.is_concrete_int() || t.is_float()).cloned());
+            .or_else(|| hint.filter(|t| t.is_concrete_int() || t.is_float()).cloned())
+            // `c + 1` is a mistake about `char`, not about the literal
+            .filter(|t| *t != Type::Char);
         let lt = self.expr(l, want.as_ref());
         let rt = self.expr(r, want.as_ref());
         if lt.is_error() || rt.is_error() {
@@ -3004,6 +3084,9 @@ constants declared before it, and '+ - * /'"
     /// lowering derives the very same target from the very same material
     /// (`lower::fmt_target`) — no side table between the phases.
     pub(crate) fn fmt_target(&mut self, name: &str, args: &[Expr], span: Span) -> Option<String> {
+        if crate::printany::is_show(name) {
+            return self.show_target(args, span);
+        }
         // r665: `io.fmt_spec(chain, x, spec)` -- the same resolution with a
         // format spec (packed literal, compiler/src/fmtspec.rs).
         if let Some(head) = fmt_spec_head(name) {
@@ -3019,6 +3102,7 @@ constants declared before it, and '+ - * /'"
                 _ if t.is_concrete_int() && t.is_signed() => ("fmt_spec_i", 'i'),
                 _ if t.is_concrete_int() => ("fmt_spec_u", 'i'),
                 Type::Bool => ("fmt_spec_bool", 's'),
+                Type::Char => ("fmt_spec_scalar", 's'),
                 Type::F64 => ("fmt_spec_f64", 'f'),
                 Type::F32 => ("fmt_spec_f32", 'f'),
                 _ if crate::strtype::is_str_like(&t) => ("fmt_spec_str", 's'),
@@ -3029,7 +3113,7 @@ constants declared before it, and '+ - * /'"
                             "an interpolation f\"{{…:spec}}\" cannot show a value of type {}",
                             self.tcx.name_of(other)
                         ),
-                        "integers, bool, f32, f64 and str work; for everything else turn it into text yourself",
+                        "integers, bool, char, f32, f64 and str work; for everything else turn it into text yourself",
                     );
                     return None;
                 }
@@ -3062,9 +3146,12 @@ constants declared before it, and '+ - * /'"
             _ if t.is_concrete_int() && t.is_signed() => "fmt_number",
             _ if t.is_concrete_int() => "fmt_u64",
             Type::Bool => "fmt_bool",
+            Type::Char => "fmt_scalar",
             Type::F64 => "fmt_f64",
             Type::F32 => "fmt_f32",
             _ if crate::strtype::is_str_like(&t) => "fmt_str",
+            _ if crate::errors::show::is_showable(&t) => crate::errors::show::STEP,
+            _ if crate::printany::is_builder(&t, &self.tcx.name_of(&t)) => "fmt_append",
             other => {
                 self.dg.error_note(
                     span,
@@ -3080,11 +3167,36 @@ constants declared before it, and '+ - * /'"
         Some(format!("{}{}", head, step))
     }
 
+    /// `io.show(x)`, the argument of `println` that is no `str` (printany.rs).
+    fn show_target(&mut self, args: &[Expr], span: Span) -> Option<String> {
+        let [value] = args else { return None };
+        let t = self.expr(value, None);
+        if t.is_error() {
+            return None;
+        }
+        if t.is_concrete_int() {
+            self.widen.insert(value.id);
+        }
+        let step = crate::printany::show_step(&t, &self.tcx.name_of(&t));
+        if step.is_none() {
+            self.dg.error_note(
+                span,
+                format!("cannot print a value of type {}", self.tcx.name_of(&t)),
+                "integers, bool, char, f32, f64 and str print; for everything else turn it into text yourself",
+            );
+        }
+        step.map(str::to_string)
+    }
+
     fn call(&mut self, name: &str, args: &[Expr], nspan: Span, espan: Span) -> Type {
         // HOOK str: `f"{x}"` — which builder step is right depends on the
         // TYPE of x (strtype.rs / fmt_target, round 70). The name is resolved
         // here and the ordinary check runs on the resolved one.
         if let Some(real) = self.fmt_target(name, args, espan) {
+            // HOOK fehlerunionen: an error value shows itself (errors/show.rs)
+            if let Some(t) = crate::errors::show::check_call(self, &real, args, espan) {
+                return t;
+            }
             return self.call(&real, args, nspan, espan);
         }
         let is_value = |n: &str| {
@@ -3217,6 +3329,8 @@ constants declared before it, and '+ - * /'"
         if crate::unsafety::is_unsafe_fn(name) {
             self.require_unsafe(espan, crate::unsafety::CALL_SITE);
         }
+        crate::privacy::check_function(self.dg, name, nspan);
+        crate::deprecation::note_use(self.dg, name, espan);
         if args.len() != sig.params.len() {
             self.dg.error(
                 espan,
@@ -3228,6 +3342,7 @@ constants declared before it, and '+ - * /'"
                 ),
             );
         }
+        crate::thread_closure::note_call(self, name, args);
         for (i, a) in args.iter().enumerate() {
             match sig.params.get(i) {
                 Some(p) => self.check_argument(name, i + 1, a, p),
@@ -3248,7 +3363,7 @@ constants declared before it, and '+ - * /'"
         if crate::errors::hook_coerce(self, a, p) {
             return;
         }
-        let t = self.expr(a, Some(p));
+        let t = crate::temp_ref::check_argument(self, a, p).unwrap_or_else(|| self.expr(a, Some(p)));
         // ROUND 70: the ONE widening of the interpolation (see `fmt_target`).
         if self.widen.contains(&a.id)
             && t.is_concrete_int()
@@ -3300,6 +3415,7 @@ constants declared before it, and '+ - * /'"
                             format!("field '{}' is given more than once", fname),
                         );
                     }
+                    crate::privacy::check_field(self.dg, name, fname, *fspan);
                     // HOOK fehlerunionen: implicit conversion (errors.rs)
                     if crate::errors::hook_coerce(self, fexpr, ft) {
                         continue;
@@ -3409,10 +3525,10 @@ constants declared before it, and '+ - * /'"
                 };
                 if op.is_cmp() || op.is_logic() {
                     Some(Type::Bool)
-                } else if matches!(op, BinOp::Shl | BinOp::Shr) {
-                    left_probe
                 } else if let Some(t) = crate::operators::probe_binary(self, *op, &left_probe) {
                     Some(t)
+                } else if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    left_probe
                 } else if let Some(lp) = left_probe.clone().filter(|t| t.is_ptr() && !crate::gc::is_gc_ptr(t)) {
                     // Round GAPS (ptrarith.rs): `p +/- n` is the pointer,
                     // `p - q` the distance in i64.
@@ -3433,14 +3549,14 @@ constants declared before it, and '+ - * /'"
             }
             ExprKind::Field(base, name, _) => {
                 let bt = self.probe_d(base, d + 1)?;
+                let name = if name == crate::asyncfn::AWAIT { "val" } else { name.as_str() };
                 // HOOK gc: field access through `Gc[T]` (gc.rs)
                 let idx = match bt {
                     Type::Struct(i) => Some(i),
                     ref t => crate::gc::hook_field_base(t).or_else(|| crate::autoderef::struct_of_ptr(t)),
                 };
                 idx.and_then(|i| self.tcx.structs.get(i))
-                    .and_then(|s| s.field(name))
-                    .map(|f| f.ty.clone())
+                    .and_then(|s| s.field(name).map(|f| crate::guard::field_source_type(s, name, &f.ty)))
             }
             ExprKind::Index(base, _) => match self.probe_d(base, d + 1) {
                 Some(Type::Array(el, _)) => Some((*el).clone()),
@@ -3592,12 +3708,12 @@ constants declared before it, and '+ - * /'"
                     }
                 },
             },
-            TypeExpr::Ptr { mutable, inner, .. } => {
+            TypeExpr::Ptr { mutable, reference, inner, .. } => {
                 let t = self.resolve_ty_d(inner, d + 1);
                 if t.is_error() {
                     return Type::Error;
                 }
-                Type::ptr(t, *mutable)
+                Type::Ptr { mutable: *mutable, reference: *reference, inner: Box::new(t) }
             }
             TypeExpr::Array { elem, len, span } => {
                 let t = self.resolve_ty_d(elem, d + 1);
@@ -3669,8 +3785,9 @@ constants declared before it, and '+ - * /'"
                     self.tcx.lookup(crate::types::canon_name(name)).map(Type::Struct)
                 }
             },
-            TypeExpr::Ptr { mutable, inner, .. } => {
-                self.resolve_ty_quiet(inner).map(|t| Type::ptr(t, *mutable))
+            TypeExpr::Ptr { mutable, reference, inner, .. } => {
+                let (mutable, reference) = (*mutable, *reference);
+                self.resolve_ty_quiet(inner).map(|t| Type::Ptr { mutable, reference, inner: Box::new(t) })
             }
             TypeExpr::Array { elem, len, .. } => self
                 .resolve_ty_quiet(elem)
@@ -3927,6 +4044,7 @@ pub(crate) fn prim_type(name: &str) -> Option<Type> {
         "usize" => Type::Usize,
         "isize" => Type::Isize,
         "bool" => Type::Bool,
+        "char" => Type::Char,
         "f64" => Type::F64,
         "f32" => Type::F32,
         // ROUND 82 (simd.rs, SPEC 8.7): the 128-bit vector register.
@@ -4088,7 +4206,7 @@ fn float_want(pl: Option<Type>, pr: Option<Type>) -> Option<Type> {
 /// Assignment compatibility — there are NO implicit conversions. The only
 /// leniency: the `mut` marking of a pointer is not checked (stage 0 has no
 /// mutability checker for pointer targets).
-fn assignable(got: &Type, want: &Type) -> bool {
+pub(crate) fn assignable(got: &Type, want: &Type) -> bool {
     if got.is_error() || want.is_error() {
         return true;
     }
@@ -4196,20 +4314,27 @@ fn value_returns(e: &Expr) -> bool {
     }
 }
 
-/// Does the block contain a `break` that leaves THIS loop (so not one from
-/// an inner loop)?
+/// Does the block contain a `break` that leaves THIS loop (so not one of an
+/// inner loop, unless it names this one by its label)?
 fn block_breaks(b: &Block) -> bool {
-    b.stmts.iter().any(stmt_breaks)
+    breaks_at(b, 0)
 }
 
-fn stmt_breaks(s: &Stmt) -> bool {
+fn breaks_at(b: &Block, depth: u32) -> bool {
+    b.stmts.iter().any(|s| stmt_breaks(s, depth))
+}
+
+fn stmt_breaks(s: &Stmt, depth: u32) -> bool {
     match s {
-        Stmt::Break(_) => true,
-        Stmt::Block(b) => block_breaks(b),
+        Stmt::Break(_, levels) => *levels == depth,
+        Stmt::Block(b) => breaks_at(b, depth),
         Stmt::If { then, els, .. } => {
-            block_breaks(then) || els.as_deref().map(stmt_breaks).unwrap_or(false)
+            breaks_at(then, depth) || els.as_deref().is_some_and(|e| stmt_breaks(e, depth))
         }
-        // A 'break' in an inner loop leaves only that one.
+        Stmt::While { body, .. } | Stmt::For { body, .. } => breaks_at(body, depth + 1),
+        Stmt::Expr(e) | Stmt::Let { init: e, .. } | Stmt::Assign { value: e, .. } => {
+            crate::match_leave::any_arm(e, |b| breaks_at(b, depth))
+        }
         _ => false,
     }
 }
@@ -4281,6 +4406,7 @@ mod tests {
             if_leaves: HashMap::default(),
             tuple_phase: false,
             tuple_pending: Vec::new(),
+            probed_bodies: None,
             prog: None,
         };
         ck.run(first);
@@ -4503,7 +4629,7 @@ mod tests {
                 ("f".to_string(), named("bool"), sp()),
                 (
                     "p".to_string(),
-                    TypeExpr::Ptr { mutable: true, inner: Box::new(named("u8")), span: sp() },
+                    TypeExpr::Ptr { mutable: true, reference: false, inner: Box::new(named("u8")), span: sp() },
                     sp(),
                 ),
                 (
@@ -4694,6 +4820,7 @@ mod tests {
                     mutable: false,
                     ty: Some(TypeExpr::Ptr {
                         mutable: true,
+                        reference: false,
                         inner: Box::new(named("u8")),
                         span: sp(),
                     }),
@@ -4751,7 +4878,6 @@ mod tests {
             ("byte", "u8"),
             ("ushort", "u16"),
             ("uint", "u32"),
-            ("char", "u32"),
             ("ulong", "u64"),
             ("double", "f64"),
             // ROUND 71: `float` is given out now, and it means `f32`.
@@ -5207,44 +5333,24 @@ mod tests {
 }
 
 /// Finds a jump (`return`/`break`/`continue`) that leads OUT of a `defer`
-/// body. Jumps inside a loop that begins within the body itself are
-/// allowed — they do not leave the body.
+/// body. A `break`/`continue` of a loop that begins within the body stays in.
 pub(crate) fn defer_jump(s: &Stmt) -> Option<(Span, &'static str)> {
-    match s {
-        Stmt::Return { span, .. } => Some((*span, "return")),
-        Stmt::Break(span) => Some((*span, "break")),
-        Stmt::Continue(span) => Some((*span, "continue")),
-        Stmt::Block(b) => b.stmts.iter().find_map(defer_jump),
-        Stmt::Defer(inner, _, _) => defer_jump(inner),
-        Stmt::If { then, els, .. } => then
-            .stmts
-            .iter()
-            .find_map(defer_jump)
-            .or_else(|| els.as_deref().and_then(defer_jump)),
-        // Inside `while`/`for` a `break`/`continue` may appear: they belong to
-        // this loop and do not leave the body. A `return` does.
-        Stmt::While { body, .. } | Stmt::For { body, .. } => {
-            body.stmts.iter().find_map(defer_return_only)
-        }
-        _ => None,
-    }
+    jump_out(s, 0)
 }
 
-/// Like `defer_jump`, but `return` only — for bodies inside a loop that
-/// begins within the `defer` itself.
-fn defer_return_only(s: &Stmt) -> Option<(Span, &'static str)> {
+/// `loops`: the number of loops of the deferred body around `s`.
+fn jump_out(s: &Stmt, loops: u32) -> Option<(Span, &'static str)> {
+    let first = |b: &Block, loops| b.stmts.iter().find_map(|s| jump_out(s, loops));
     match s {
         Stmt::Return { span, .. } => Some((*span, "return")),
-        Stmt::Block(b) => b.stmts.iter().find_map(defer_return_only),
-        Stmt::Defer(inner, _, _) => defer_return_only(inner),
-        Stmt::If { then, els, .. } => then
-            .stmts
-            .iter()
-            .find_map(defer_return_only)
-            .or_else(|| els.as_deref().and_then(defer_return_only)),
-        Stmt::While { body, .. } | Stmt::For { body, .. } => {
-            body.stmts.iter().find_map(defer_return_only)
+        Stmt::Break(span, levels) if *levels >= loops => Some((*span, "break")),
+        Stmt::Continue(span, levels) if *levels >= loops => Some((*span, "continue")),
+        Stmt::Block(b) => first(b, loops),
+        Stmt::Defer(inner, _, _) => jump_out(inner, loops),
+        Stmt::If { then, els, .. } => {
+            first(then, loops).or_else(|| els.as_deref().and_then(|e| jump_out(e, loops)))
         }
+        Stmt::While { body, .. } | Stmt::For { body, .. } => first(body, loops + 1),
         _ => None,
     }
 }

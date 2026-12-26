@@ -4,6 +4,7 @@ Node and headless-Chromium test harnesses for `--target=wasm32-browser`.
 
 ## Entry points
 - `run.mjs` / `thread_worker.mjs`: Node CLI host implementing `firn.*` (including `firn.thread_spawn` over `worker_threads` + shared `WebAssembly.Memory`) and minimal `env.*` capability stubs (`services_host.mjs`).
+- `program_exit.mjs`: exit cell shared by all threads of a program: `firn.exit` in any thread ends the whole program.
 - `apphost.mjs`: node host for fUi apps (software canvas to PPM, scripted input `click:/text:/key:`, per-app storage folder); same input script as OrientOS `wasmhost --input=`.
 - `abicheck.sh` + `app_abi_imports.txt`: the one app ABI (tiers core/ext/gpu). Gate: examples build, imports inside the list, notebook app runs in node (test.sh step 153). OrientOS half: Osum `tools/wasmhost/abi.sh`.
 - `run.sh`: Native-vs-WASM comparison gate across `tests/`, plus `wat2wasm` octet check, dispatch fallback, and `gc_soak.sh`.

@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/sync.fi -- std.sync: Mutex, RwLock, Atomic, Once, Arc and Channel
+// (docs/THREADS.md). Works with and without the collector on every thread target.
+//
+//     import std.sync
+//     static HITS: Atomic[i64] = Atomic[i64].new(0)
+//     static LOG: Mutex[Vec[i32]] = Mutex[Vec[i32]].new(Vec[i32].new())
+//     with g = LOG.lock() { g.value.push(1) }        // unlocked at the end of the block
+//
+// `value` of a guard is the protected place itself, not a copy (compiler hook,
+// compiler/src/guard.rs). Every lock below blocks through `thread_lock`, which tells
+// the collector that the thread sleeps: a spin loop of our own would stall a collection.
+
+import std.rt
+import std.vec
+import std.option
+import chan.chan
+
+export { fatal, alloc_box, Mutex, MutexGuard, RwLock, ReadGuard, WriteGuard, Atomic, Once, Arc, Channel, bits_put }
+
+const SYS_WRITE: i64 = 1
+const SYS_EXIT_GROUP: i64 = 231
+const STDERR: i64 = 2
+const PANIC_EXIT: i64 = 101
+const CHANNEL_STACK_WORDS: u64 = 16
+const MINUS_ONE: u64 = 18446744073709551615
+
+// Writes `v` over the raw octets at `target` without dropping what lies there, and
+// takes ownership of `v`. The compiler trusts the name: no `drop` runs for `v`.
+fn bits_put[T](target: *mut T, v: T) {
+    unsafe { rt.mem_copy(target as u64, (&v) as u64, size_of[T]()) }
+}
+
+// Ends the process like a panic: there is nothing a lock or channel could return.
+fn fatal(message: str) {
+    unsafe { syscall(SYS_WRITE, STDERR, message.p as i64, message.n as i64) }
+    syscall(SYS_EXIT_GROUP, PANIC_EXIT)
+}
+
+// A zeroed block of the given size; never returns 0.
+fn alloc_box(bytes: u64) -> u64 {
+    let p: u64 = rt.heap_alloc(bytes as usize)
+    if p == 0 {
+        fatal("panic: std.sync: out of memory\n")
+    }
+    rt.mem_set(p, 0 as u8, bytes as usize)
+    return p
+}
+
+// ------------------------------------------------------------------- Mutex
+
+// `owned_word` marks a type that is never copied (compiler/src/moveonly.rs),
+// `guard_word` a guard whose `value` is the place behind it (compiler/src/guard.rs).
+struct Mutex[T] {
+    owned_word: u64,
+    value: T,
+}
+
+// Holds the lock until it goes out of scope (or `close`, which `with` calls).
+struct MutexGuard[T] {
+    guard_word: u64,
+    value: *mut T,
+}
+
+impl Mutex[T] {
+    fn new(v: T) -> Mutex[T] {
+        return Mutex[T] { owned_word: 0, value: v }
+    }
+
+    fn lock(*self) -> MutexGuard[T] {
+        unsafe {
+            let m: *mut Mutex[T] = self as *Mutex[T] as *mut Mutex[T]
+            thread_lock(&m.owned_word)
+            return MutexGuard[T] { guard_word: (&m.owned_word) as u64, value: &m.value }
+        }
+    }
+}
+
+impl MutexGuard[T] {
+    fn close(*mut self) {
+        unsafe {
+            if self.guard_word != 0 {
+                thread_unlock(self.guard_word as *mut u64)
+                self.guard_word = 0
+            }
+        }
+    }
+
+    fn drop(inout self) {
+        self.close()
+    }
+}
+
+// ------------------------------------------------------------------ RwLock
+
+// Three mutexes instead of a spin lock: every wait stays visible to the collector.
+// A writer holds `owned_word` while it waits, so new readers queue behind it (no starvation).
+struct RwLock[T] {
+    owned_word: u64,
+    entry: u64,
+    room: u64,
+    readers: u64,
+    value: T,
+}
+
+struct ReadGuard[T] {
+    guard_word: u64,
+    value: *T,
+}
+
+struct WriteGuard[T] {
+    guard_word: u64,
+    value: *mut T,
+}
+
+fn rw_read_enter[T](l: *mut RwLock[T]) {
+    unsafe {
+        thread_lock(&l.owned_word)
+        thread_unlock(&l.owned_word)
+        thread_lock(&l.entry)
+        l.readers = l.readers + 1
+        if l.readers == 1 {
+            thread_lock(&l.room)
+        }
+        thread_unlock(&l.entry)
+    }
+}
+
+fn rw_read_leave[T](l: *mut RwLock[T]) {
+    unsafe {
+        thread_lock(&l.entry)
+        l.readers = l.readers - 1
+        if l.readers == 0 {
+            thread_unlock(&l.room)
+        }
+        thread_unlock(&l.entry)
+    }
+}
+
+impl RwLock[T] {
+    fn new(v: T) -> RwLock[T] {
+        return RwLock[T] { owned_word: 0, entry: 0, room: 0, readers: 0, value: v }
+    }
+
+    fn read(*self) -> ReadGuard[T] {
+        unsafe {
+            let l: *mut RwLock[T] = self as *RwLock[T] as *mut RwLock[T]
+            rw_read_enter[T](l)
+            return ReadGuard[T] { guard_word: l as u64, value: (&l.value) as *T }
+        }
+    }
+
+    fn write(*self) -> WriteGuard[T] {
+        unsafe {
+            let l: *mut RwLock[T] = self as *RwLock[T] as *mut RwLock[T]
+            thread_lock(&l.owned_word)
+            thread_lock(&l.room)
+            thread_unlock(&l.owned_word)
+            return WriteGuard[T] { guard_word: l as u64, value: &l.value }
+        }
+    }
+}
+
+impl ReadGuard[T] {
+    fn close(*mut self) {
+        unsafe {
+            if self.guard_word != 0 {
+                rw_read_leave[T](self.guard_word as *mut RwLock[T])
+                self.guard_word = 0
+            }
+        }
+    }
+
+    fn drop(inout self) {
+        self.close()
+    }
+}
+
+impl WriteGuard[T] {
+    fn close(*mut self) {
+        unsafe {
+            if self.guard_word != 0 {
+                let l: *mut RwLock[T] = self.guard_word as *mut RwLock[T]
+                thread_unlock(&l.room)
+                self.guard_word = 0
+            }
+        }
+    }
+
+    fn drop(inout self) {
+        self.close()
+    }
+}
+
+// ------------------------------------------------------------------ Atomic
+
+// The value lives in the low octets of one aligned word; every operation is a locked
+// instruction and therefore sequentially consistent.
+struct Atomic[T] {
+    owned_word: u64,
+}
+
+fn atom_read(p: *mut u64) -> u64 {
+    return __atomic_add(p, 0)
+}
+
+fn atom_swap(p: *mut u64, v: u64) -> u64 {
+    var old: u64 = atom_read(p)
+    while true {
+        let seen: u64 = __atomic_swap(p, old, v)
+        if seen == old {
+            break
+        }
+        old = seen
+    }
+    return old
+}
+
+fn atom_value[T](bits: u64) -> T {
+    var cell: u64 = bits
+    unsafe { return *((&cell) as *u64 as *T) }
+}
+
+impl Atomic[T] {
+    fn new(v: T) -> Atomic[T] {
+        return Atomic[T] { owned_word: v as u64 }
+    }
+
+    fn word(*self) -> *mut u64 {
+        unsafe { return (&self.owned_word) as *u64 as *mut u64 }
+    }
+
+    fn load(*self) -> T {
+        return atom_value[T](atom_read(self.word()))
+    }
+
+    fn store(*self, v: T) {
+        atom_swap(self.word(), v as u64)
+    }
+
+    fn swap(*self, v: T) -> T {
+        return atom_value[T](atom_swap(self.word(), v as u64))
+    }
+
+    // Returns the value before the addition; wraps around.
+    fn add(*self, d: T) -> T {
+        return atom_value[T](__atomic_add(self.word(), d as u64))
+    }
+
+    fn sub(*self, d: T) -> T {
+        return atom_value[T](__atomic_add(self.word(), 0 -% (d as u64)))
+    }
+
+    fn compare_exchange(*self, expected: T, new: T) -> bool {
+        let p: *mut u64 = self.word()
+        var raw: u64 = atom_read(p)
+        // Only the low octets of T count: `add` may have carried into the upper ones.
+        while atom_value[T](raw) == expected {
+            let seen: u64 = __atomic_swap(p, raw, new as u64)
+            if seen == raw {
+                return true
+            }
+            raw = seen
+        }
+        return false
+    }
+}
+
+// -------------------------------------------------------------------- Once
+
+// Lazily made value: the first caller of `get_or_init` computes it, the others wait.
+struct Once[T] {
+    owned_word: u64,
+    place: u64,
+}
+
+impl Once[T] {
+    fn new() -> Once[T] {
+        return Once[T] { owned_word: 0, place: 0 }
+    }
+
+    fn get_or_init(*self, make: fn() -> T) -> *T {
+        unsafe {
+            let o: *mut Once[T] = self as *Once[T] as *mut Once[T]
+            thread_lock(&o.owned_word)
+            if o.place == 0 {
+                let p: u64 = alloc_box(size_of[T]() as u64 + 8)
+                bits_put[T](p as *mut T, make())
+                gc_track[T](p, size_of[T]() as u64)
+                o.place = p
+            }
+            thread_unlock(&o.owned_word)
+            return o.place as *T
+        }
+    }
+}
+
+// --------------------------------------------------------------------- Arc
+
+// Shared owner: the value is dropped with the last clone. Read access only; put a
+// Mutex or an Atomic inside to change it.
+struct Arc[T] {
+    block: u64,
+}
+
+struct ArcBox[T] {
+    count: u64,
+    value: T,
+}
+
+impl Arc[T] {
+    fn new(v: T) -> Arc[T] {
+        unsafe {
+            let p: u64 = alloc_box(size_of[T]() as u64 + 16)
+            let b: *mut ArcBox[T] = p as *mut ArcBox[T]
+            b.count = 1
+            bits_put[T](&(*b).value, v)
+            gc_track[T]((&(*b).value) as u64, size_of[T]() as u64)
+            return Arc[T] { block: p }
+        }
+    }
+
+    fn clone(*self) -> Arc[T] {
+        __atomic_add(self.block as *mut u64, 1)
+        return Arc[T] { block: self.block }
+    }
+
+    fn get(*self) -> *T {
+        unsafe { return (&(*(self.block as *mut ArcBox[T])).value) as *T }
+    }
+
+    fn count(*self) -> u64 {
+        return atom_read(self.block as *mut u64)
+    }
+
+    fn drop(inout self) {
+        unsafe {
+            if self.block != 0 && __atomic_add(self.block as *mut u64, MINUS_ONE) == 1 as u64 {
+                let b: *mut ArcBox[T] = self.block as *mut ArcBox[T]
+                gc_untrack[T]((&(*b).value) as u64)
+                let last: T = vec.bits_take[T]((&(*b).value) as *T)
+                rt.heap_free(self.block, size_of[T]() + 16)
+            }
+            self.block = 0
+        }
+    }
+}
+
+// ----------------------------------------------------------------- Channel
+
+// A typed, bounded queue between threads on top of lib/chan. Clones share the queue;
+// it is freed, with what is still in it, when the last clone is dropped.
+struct Channel[T] {
+    block: u64,
+}
+
+struct ChanBox {
+    refs: u64,
+    ring: u64,
+}
+
+fn words_of[T]() -> u64 {
+    let n: u64 = (size_of[T]() as u64 + 7) / 8
+    if n == 0 {
+        return 1
+    }
+    return n
+}
+
+fn chan_of(block: u64) -> chan.Chan {
+    unsafe { return chan.Chan { blk: (*(block as *mut ChanBox)).ring } }
+}
+
+// The record buffer of one message: the caller's stack array if it is big enough.
+fn record_buf[T](local: *mut u64) -> u64 {
+    if words_of[T]() <= CHANNEL_STACK_WORDS {
+        return local as u64
+    }
+    return alloc_box(words_of[T]() * 8)
+}
+
+// The caller's array is only compared, never kept (no attribute on a generic function).
+#[allow_escape]
+fn record_done(local: *mut u64, buf: u64, words: u64) {
+    unsafe {
+        if buf != local as u64 {
+            rt.heap_free(buf, (words * 8) as usize)
+        }
+    }
+}
+
+impl Channel[T] {
+    fn new(cap: u64) -> Channel[T] {
+        unsafe {
+            let p: u64 = alloc_box(16)
+            let c: chan.Chan = chan.chan_new(cap, words_of[T]())
+            if c.blk == 0 {
+                fatal("panic: std.sync: cannot create a channel\n")
+            }
+            let b: *mut ChanBox = p as *mut ChanBox
+            b.refs = 1
+            b.ring = c.blk
+            return Channel[T] { block: p }
+        }
+    }
+
+    fn clone(*self) -> Channel[T] {
+        __atomic_add(self.block as *mut u64, 1)
+        return Channel[T] { block: self.block }
+    }
+
+    // Waits while the queue is full. `false`: the channel is closed, `v` is dropped.
+    fn send(*self, v: T) -> bool {
+        var local: [u64; 16] = [0; 16]
+        let buf: u64 = record_buf[T](&local[0])
+        bits_put[T](buf as *mut T, v)
+        var c: chan.Chan = chan_of(self.block)
+        let sent: bool = chan.chan_send(&c, buf as *mut u64)
+        if !sent {
+            unsafe { let back: T = vec.bits_take[T](buf as *T) }
+        }
+        record_done(&local[0], buf, words_of[T]())
+        return sent
+    }
+
+    // Waits for a message; `None` once the channel is closed and empty.
+    fn recv(*self) -> Option[T] {
+        var local: [u64; 16] = [0; 16]
+        let buf: u64 = record_buf[T](&local[0])
+        var c: chan.Chan = chan_of(self.block)
+        if !chan.chan_recv(&c, buf as *mut u64) {
+            record_done(&local[0], buf, words_of[T]())
+            return opt_none[T]()
+        }
+        unsafe {
+            let out: Option[T] = opt_some[T](vec.bits_take[T](buf as *T))
+            record_done(&local[0], buf, words_of[T]())
+            return out
+        }
+    }
+
+    fn try_recv(*self) -> Option[T] {
+        var local: [u64; 16] = [0; 16]
+        let buf: u64 = record_buf[T](&local[0])
+        var c: chan.Chan = chan_of(self.block)
+        if !chan.chan_try_recv(&c, buf as *mut u64) {
+            record_done(&local[0], buf, words_of[T]())
+            return opt_none[T]()
+        }
+        unsafe {
+            let out: Option[T] = opt_some[T](vec.bits_take[T](buf as *T))
+            record_done(&local[0], buf, words_of[T]())
+            return out
+        }
+    }
+
+    fn close(*self) {
+        var c: chan.Chan = chan_of(self.block)
+        chan.chan_close(&c)
+    }
+
+    fn len(*self) -> u64 {
+        var c: chan.Chan = chan_of(self.block)
+        return chan.chan_len(&c)
+    }
+
+    fn drop(inout self) {
+        unsafe {
+            if self.block != 0 && __atomic_add(self.block as *mut u64, MINUS_ONE) == 1 as u64 {
+                var rest: Option[T] = self.try_recv()
+                while rest.has {
+                    rest = self.try_recv()
+                }
+                var c: chan.Chan = chan_of(self.block)
+                chan.chan_free(&c)
+                rt.heap_free(self.block, 16)
+            }
+            self.block = 0
+        }
+    }
+}

@@ -103,7 +103,7 @@ use intervals::*;
 pub(crate) use linear_scan::*;
 pub(crate) use liveness::*;
 pub(crate) use loops::*;
-use checked_load_op::fold_checked_load;
+use checked_load_op::{fold_checked_load, fold_checked_loads};
 use load_op::*;
 use moves::*;
 pub(crate) use op_class::*;

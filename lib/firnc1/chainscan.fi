@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/chainscan.fi -- which iteration libraries a source needs, decided on the text like
+// the other automatic imports: `std.iter` for adapter chains, `std.mapiter` for walking a hashed
+// collection. A false "yes" only imports a module that stays unused.
+//
+// Twin of `starts_chain`/`walks_hashed` in compiler/src/in_scan.rs.
+
+import inscan
+
+export { starts_chain, walks_hashed }
+
+const MAX_PARENS: usize = 64
+
+fn at(src: u64, i: usize) -> u8 {
+    unsafe { return *((src +% i as u64) as *mut u8) }
+}
+
+fn spells_any(src: u64, from: usize, to: usize, words: str) -> bool {
+    var start: usize = 0
+    unsafe {
+        for i in 0 as usize..words.n + 1 {
+            if i < words.n && *((words.p as u64 +% i as u64) as *mut u8) != '|' as u8 { continue }
+            if to - from == i - start {
+                var same: bool = true
+                for k in 0 as usize..i - start {
+                    same = same && at(src, from + k) == *((words.p as u64 +% (start + k) as u64) as *mut u8)
+                }
+                if same { return true }
+            }
+            start = i + 1
+        }
+    }
+    return false
+}
+
+fn word_end(src: u64, n: usize, i: usize) -> usize {
+    var end: usize = i
+    while end < n && inscan.is_word(at(src, end)) { end = end + 1 }
+    return end
+}
+
+// Methods that start a chain, and the interface name. Adapters that `Vec` has itself (`map`,
+// `filter`) come with them through the chain that starts it.
+fn chain_word(src: u64, n: usize, from: usize, to: usize) -> bool {
+    if spells_any(src, from, to, "Iterator") { return true }
+    let method: bool = from > 0 && at(src, from - 1) == '.' as u8 && to < n && at(src, to) == '(' as u8
+    return method && spells_any(src, from, to,
+        "iter|chunks|windows|enumerate|zip|rev|step_by|flat_map|chain|take_while|skip_while")
+}
+
+fn is_comment(src: u64, n: usize, i: usize) -> bool {
+    return at(src, i) == '/' as u8 && i + 1 < n && at(src, i + 1) == '/' as u8
+}
+
+// The index behind a comment or a literal that starts at `i` (`i`: none does). The holes of
+// an f-string are code, so its text is scanned as well.
+fn skip_text(src: u64, n: usize, i: usize) -> usize {
+    let c: u8 = at(src, i)
+    if is_comment(src, n, i) {
+        var end: usize = i
+        while end < n && at(src, end) != 10 { end = end + 1 }
+        return end
+    }
+    if c == '\'' as u8 || (c == '"' as u8 && (i == 0 || at(src, i - 1) != 'f' as u8)) {
+        return inscan.skip_literal(src, n, i)
+    }
+    return i
+}
+
+// Does a source start a chain (`v.iter()`, `(a..b).rev()`) or declare an `Iterator`?
+fn starts_chain(src: u64, n: usize) -> bool {
+    // one entry per open parenthesis: does it hold a range?
+    var ranged: [bool; 64] = [false; 64]
+    var depth: usize = 0
+    var i: usize = 0
+    while i < n {
+        let behind: usize = skip_text(src, n, i)
+        if behind != i {
+            i = behind
+        } else if inscan.is_word(at(src, i)) {
+            let end: usize = word_end(src, n, i)
+            if chain_word(src, n, i, end) { return true }
+            i = end
+        } else {
+            let c: u8 = at(src, i)
+            if c == '(' as u8 {
+                if depth < MAX_PARENS { ranged[depth] = false }
+                depth = depth + 1
+            } else if c == ')' as u8 && depth > 0 {
+                depth = depth - 1
+                if depth < MAX_PARENS && ranged[depth] && i + 1 < n && at(src, i + 1) == '.' as u8 { return true }
+            } else if c == '.' as u8 && i + 1 < n && at(src, i + 1) == '.' as u8 {
+                if depth > 0 && depth <= MAX_PARENS { ranged[depth - 1] = true }
+                i = i + 1
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+fn line_end(src: u64, n: usize, i: usize) -> usize {
+    var end: usize = i
+    while end < n && at(src, end) != 10 { end = end + 1 }
+    return end
+}
+
+// Is `from..to` the head of a `for` over a value: `for .. in ..` without `..`?
+fn value_head(src: u64, from: usize, to: usize) -> bool {
+    var i: usize = from
+    while i < to && (at(src, i) == ' ' as u8 || at(src, i) == 9) { i = i + 1 }
+    if i + 4 > to || !spells_any(src, i, i + 4, "for ") { return false }
+    var found: bool = false
+    while i < to && at(src, i) != '{' as u8 {
+        if i + 4 <= to && spells_any(src, i, i + 4, " in ") { found = true }
+        if found && i + 1 < to && at(src, i) == '.' as u8 && at(src, i + 1) == '.' as u8 { return false }
+        i = i + 1
+    }
+    return found
+}
+
+// Is there a `for` over a value? Counting loops need nothing.
+fn walks_a_value(src: u64, n: usize) -> bool {
+    var i: usize = 0
+    while i < n {
+        let end: usize = line_end(src, n, i)
+        if value_head(src, i, end) { return true }
+        i = end + 1
+    }
+    return false
+}
+
+fn names_hashed(src: u64, n: usize) -> bool {
+    var i: usize = 0
+    while i < n {
+        if inscan.is_word(at(src, i)) {
+            let end: usize = word_end(src, n, i)
+            if spells_any(src, i, end, "Map|Set|Dict|BMap|BSet") { return true }
+            i = end
+        } else {
+            i = i + 1
+        }
+    }
+    return false
+}
+
+// Does a source name a hashed collection and walk something?
+fn walks_hashed(src: u64, n: usize) -> bool {
+    return names_hashed(src, n) && (walks_a_value(src, n) || starts_chain(src, n))
+}

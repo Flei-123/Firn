@@ -136,10 +136,10 @@ run_one() { # name, env...
         fi
         wait $pp; rc=$?
         py=$(grep -E "^mcplay: pos " "$W/$name.out" | tail -1 | grep -o " y=-\?[0-9]*" | cut -d= -f2)
-        [ -n "$py" ] && [ "$py" -ge 120 ] 2>/dev/null || ok=0
+        [ -n "$py" ] && [ "$py" -eq 170 ] 2>/dev/null || ok=0
         [ $rc -eq 0 ] || { echo "  FAIL  $name exit code $rc"; ERR=1; }
         [ $ok -eq 1 ] && break
-        echo "  retry $name (attempt $att): join / tp lost or player not up (end y=${py:-?})"
+        echo "  retry $name (attempt $att): join / tp lost or player not hovering at 170 (end y=${py:-?})"
     done
     [ $ok -eq 1 ] || { echo "  FAIL  $name: player never got up after 3 attempts"; ERR=1; }
     echo "  $name player=$pn end y=${py:-?} load=$(cut -d' ' -f1 /proc/loadavg)"

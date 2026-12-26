@@ -61,6 +61,7 @@ pub enum DType {
 /// `DW_ATE_*` (DWARF 4, table 7.11)
 pub const ATE_ADDRESS: u8 = 0x01;
 pub const ATE_BOOLEAN: u8 = 0x02;
+pub const ATE_UTF: u8 = 0x10;
 pub const ATE_FLOAT: u8 = 0x04;
 pub const ATE_SIGNED: u8 = 0x05;
 pub const ATE_UNSIGNED: u8 = 0x07;

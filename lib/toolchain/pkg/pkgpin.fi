@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MPL-2.0
+// Installing one git dependency: fetch, check out, check what arrived, hash it
+// and record the pin in `firn.deps`.
+import std.fs
+import std.pystr
+import toolchain.tcargs
+import toolchain.pkg.pkgsys
+import toolchain.pkg.pkgname
+import toolchain.pkg.pkgmanifest
+import toolchain.pkg.pkgdeps
+import toolchain.pkg.pkgstore
+import toolchain.pkg.pkghash
+
+export { Pinned, pin, install, confinement_problem, mark }
+
+struct Pinned {
+    rev: str,
+    hash: str,
+    version: str,
+    err: str,
+}
+
+fn failed(message: str) -> Pinned {
+    return Pinned { rev: "", hash: "", version: "", err: message }
+}
+
+// A downloaded package may only point at directories of its own.
+fn confinement_problem(root: str) -> str {
+    var m: pkgmanifest.Manifest = pkgmanifest.read(root)
+    var problem: str = ""
+    for i in 0..vec_len[pkgmanifest.Needs](&m.needs) {
+        let n: *mut pkgmanifest.Needs = vec_elem_ptr[pkgmanifest.Needs](&m.needs, i)
+        unsafe {
+            let path: str = (*n).path
+            if pystr.startswith(path, "/") || !pkgsys.is_inside(root, pkgsys.join(root, path)) {
+                problem = "its manifest needs '" + (*n).name + "' outside of the package: " + path
+            }
+        }
+    }
+    vec_free[pkgmanifest.Needs](&m.needs)
+    return problem
+}
+
+// The marker the compiler reads to recognise the same package in two places.
+fn mark(checkout: str, hash: str) -> bool {
+    let state: str = pkgsys.join(checkout, ".firn")
+    let made: bool = fs.mkdir_all(state) catch false
+    return pkgsys.write_text(pkgsys.join(state, "pin"), hash + "\n")
+}
+
+// Checks out `rev` of `url` as dependency `name` of the project in `dir`. "" = ok.
+fn install(dir: str, name: str, url: str, rev: str) -> str {
+    if !pkgstore.has(url, rev) {
+        let why: str = pkgstore.sync(url)
+        if why.length() > 0 {
+            return "cannot fetch " + name + " from " + url + (if pkgsys.offline() { " (offline, not in cache)" } else { "" })
+        }
+        if !pkgstore.has(url, rev) {
+            return "revision " + rev + " of " + name + " not found in " + url
+        }
+    }
+    let dest: str = pkgdeps.checkout_of(dir, name)
+    if !pkgstore.checkout(url, rev, dest) {
+        return "checkout of " + name + " failed"
+    }
+    if !pkgmanifest.exists(dest) {
+        let removed: bool = fs.remove_tree(dest) catch false
+        return "'" + name + "' (" + url + ") has no firn.package (not a Firn package)"
+    }
+    let problem: str = confinement_problem(dest)
+    if problem.length() > 0 {
+        let removed: bool = fs.remove_tree(dest) catch false
+        return "'" + name + "' (" + url + ") is refused: " + problem
+    }
+    return ""
+}
+
+// Resolves `reference` to a commit, installs it and writes the row of `firn.deps`.
+fn pin(dir: str, name: str, url: str, reference: str) -> Pinned {
+    let shown: str = if reference == pkgdeps.NO_VALUE { "" } else { reference }
+    let why: str = pkgstore.sync(url)
+    if why.length() > 0 {
+        return failed(why + (if pkgsys.offline() { " (offline, not in cache)" } else { "" }))
+    }
+    let rev: str = pkgstore.rev_of(url, shown)
+    if rev.length() == 0 {
+        return failed("unknown ref '" + (if shown.length() == 0 { "HEAD" } else { shown }) + "' in " + url)
+    }
+    let problem: str = install(dir, name, url, rev)
+    if problem.length() > 0 {
+        return failed(problem)
+    }
+    let dest: str = pkgdeps.checkout_of(dir, name)
+    let hash: str = pkghash.tree_hash(dest)
+    if hash.length() == 0 || !mark(dest, hash) {
+        return failed("cannot read the checkout of " + name)
+    }
+    let row: pkgdeps.Row = pkgdeps.Row { name: name, url: url, reference: reference, rev: rev, hash: hash }
+    if !pkgdeps.put(dir, &row) {
+        return failed("cannot write " + pkgdeps.DEPS_FILE)
+    }
+    let m: pkgmanifest.Manifest = pkgmanifest.read(dest)
+    return Pinned { rev: rev, hash: hash, version: m.version, err: "" }
+}

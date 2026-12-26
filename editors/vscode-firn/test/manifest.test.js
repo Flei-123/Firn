@@ -23,8 +23,9 @@ test("snippets are valid and every body is an array of strings", () => {
 
 test("the problem matcher parses a compiler report", () => {
   const [first, second] = pkg.contributes.problemMatchers[0].pattern.map((p) => new RegExp(p.regexp));
-  const head = first.exec("error: unknown function 'foo'");
-  assert.strictEqual(head[2], "unknown function 'foo'");
+  const head = first.exec("error[F0123]: unknown function 'foo'");
+  assert.strictEqual(head[2], "F0123");
+  assert.strictEqual(head[3], "unknown function 'foo'");
   const place = second.exec("  --> src/main.fi:3:5");
   assert.deepStrictEqual([place[1], place[2], place[3]], ["src/main.fi", "3", "5"]);
 });

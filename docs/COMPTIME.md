@@ -51,7 +51,6 @@ firnc1 runs the same interpreter (`lib/firnc1/construn.fi`, values in `cvalue.fi
 - struct values, `str`, floats inside a `const fn`
 - arrays as `const` (only `static`)
 - array length expressions in types: `[u8; N]` needs a literal; `[v; N]` repeat counts may use consts and `const fn` calls
-- const generics `[const N: usize]`
 - firnc1 values are `i64` (not `i128`): `u64` values at or above 2^63 compare and shift as signed; shifts of 64..127 give the wrapped result, outside 0..127 is an error. Statement errors in firnc1 underline one character, firnc0 the whole statement, and firnc1 omits the `= note:` that firnc0 adds to errors inside a `static` initializer
 
 ## Tests

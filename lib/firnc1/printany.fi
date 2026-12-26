@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MPL-2.0
+// `println`, `print` and `eprintln` accept whatever an f-string hole accepts (compiler/src/
+// printany.rs). The wrappers of the prelude take a `str`; any other argument is handed to the
+// placeholder `io.show(x)`, which the type check and the lowering resolve by the type of `x`.
+import intern
+import ast
+import types
+import fmtstr
+
+export { is_wrapper, wrap_argument, is_show, step, is_builder_type }
+
+// A wrapper does nothing but hand its only parameter to a sink of std.io.
+fn is_wrapper(b: *mut ast.Tree, it: *mut intern.Interner, fi: usize) -> bool {
+    if ast.fn_plen(b, fi) != 1 { return false }
+    let body: u32 = ast.fn_body(b, fi)
+    if body == ast.NOTHING || ast.b_len(b, body) != 1 { return false }
+    let st: u32 = ast.slist_at(b, ast.b_off(b, body))
+    if ast.s_kind(b, st) != ast.S_EXPR { return false }
+    let e: u32 = ast.s_a(b, st)
+    if ast.e_kind(b, e) != ast.E_CALL || ast.e_number(b, e) != 0 || ast.e_c(b, e) != 1 { return false }
+    if !is_sink(it, ast.e_a(b, e)) { return false }
+    let arg: u32 = ast.child_at(b, ast.e_b(b, e))
+    return ast.e_kind(b, arg) == ast.E_ID && ast.e_a(b, arg) == ast.param_name(b, ast.fn_poff(b, fi))
+}
+
+fn is_sink(it: *mut intern.Interner, name: u32) -> bool {
+    return is_name(it, name, "io__print_line") || is_name(it, name, "io__print")
+    || is_name(it, name, "io__eprint_line")
+}
+
+fn is_name(it: *mut intern.Interner, name: u32, text: str) -> bool {
+    unsafe { return intern.intern_equal(it, name, text.p as u64, text.n) }
+}
+
+fn is_show(it: *mut intern.Interner, name: u32) -> bool {
+    return is_name(it, name, "io__show")
+}
+
+// Turns the argument `e` into `io.show(e)`. A text literal is a `str` already.
+fn wrap_argument(b: *mut ast.Tree, it: *mut intern.Interner, e: u32) -> bool {
+    if ast.e_kind(b, e) == ast.E_TEXT { return false }
+    if ast.e_kind(b, e) == ast.E_CALL && is_show(it, ast.e_a(b, e)) { return false }
+    fmtstr.wrap_call(b, it, e, "io__show")
+    return true
+}
+
+// Is `t` the builder an f-string evaluates to?
+fn is_builder_type(tt: *mut types.Types, it: *mut intern.Interner, t: u32) -> bool {
+    if types.ty_kind(tt, t) != types.K_STRUCT { return false }
+    let name: u32 = types.st_name(tt, types.ty_a(tt, t) as usize)
+    let n: usize = intern.intern_length(it, name)
+    if n == 3 { return is_name(it, name, "Fmt") }
+    if n < 5 { return false }
+    let tail: str = "__Fmt"
+    unsafe { return rt.mem_eq(intern.intern_ptr(it, name) +% (n - 5) as u64, tail.p as u64, 5) }
+}
+
+// The step of std.io that turns a value of type `t` into a `str`, or `ast.NOTHING`.
+fn step(tt: *mut types.Types, it: *mut intern.Interner, t: u32) -> u32 {
+    let text: str = step_name(tt, it, t)
+    if text.n == 0 { return ast.NOTHING }
+    unsafe { return intern.intern_number(it, text.p as u64, text.n) as u32 }
+}
+
+fn step_name(tt: *mut types.Types, it: *mut intern.Interner, t: u32) -> str {
+    if types.str_like(tt, t) { return "io__show_str" }
+    if types.is_int(tt, t) {
+        if types.is_sign(tt, t) { return "io__show_number" }
+        return "io__show_u64"
+    }
+    let k: u32 = types.ty_kind(tt, t)
+    if k == types.K_BOOL { return "io__show_bool" }
+    if k == types.K_CHAR { return "io__show_scalar" }
+    if k == types.K_F64 { return "io__show_f64" }
+    if k == types.K_F32 { return "io__show_f32" }
+    if is_builder_type(tt, it, t) { return "io__show_builder" }
+    return ""
+}

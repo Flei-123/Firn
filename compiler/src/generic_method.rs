@@ -29,6 +29,8 @@ pub(crate) struct Probe {
     pub(crate) targets: HashMap<ExprId, String>,
     /// lambda id -> type of its result expression
     pub(crate) results: HashMap<u32, TypeExpr>,
+    /// source expression of a `for` -> its type (forloop/)
+    pub(crate) sources: HashMap<ExprId, crate::forloop::Source>,
 }
 
 pub(crate) fn register(p: &mut Parser, base: &str, mut params: Vec<TyParam>, own: Vec<TyParam>, decl: FnDecl) {
@@ -251,10 +253,13 @@ fn settled_type(tpl: &FnTemplate, d: &TypeExpr, map: &Bindings) -> Option<TypeEx
     (!open).then(|| crate::mono::subst_for_infer(d, map))
 }
 
-fn mentions(t: &TypeExpr, param: &str) -> bool {
+/// Does `t` use the type parameter `param`, also inside `Vec[param]` or as `param::Item`?
+pub(crate) fn mentions(t: &TypeExpr, param: &str) -> bool {
     match t {
         TypeExpr::Named(n, _) => {
-            n == param || generic::instantiation(n).is_some_and(|i| i.args.iter().any(|a| mentions(a, param)))
+            n == param
+                || n.strip_prefix(param).is_some_and(|rest| rest.starts_with(crate::assoc::PATH_SEP))
+                || generic::instantiation(n).is_some_and(|i| i.args.iter().any(|a| mentions(a, param)))
         }
         TypeExpr::Ptr { inner, .. } => mentions(inner, param),
         TypeExpr::Array { elem, .. } => mentions(elem, param),
@@ -283,8 +288,8 @@ fn widen_literal(literal: TypeExpr, params: &[Option<TypeExpr>]) -> TypeExpr {
 /// The source form of a checked type; `None` for types without one (literals, errors).
 pub(crate) fn type_expr_of(tcx: &TypeCtx, t: &Type, at: Span) -> Option<TypeExpr> {
     Some(match t {
-        Type::Ptr { mutable, inner } if tcx.gc_class_name(inner).is_none() => {
-            TypeExpr::Ptr { mutable: *mutable, inner: Box::new(type_expr_of(tcx, inner, at)?), span: at }
+        Type::Ptr { mutable, reference, inner } if tcx.gc_class_name(inner).is_none() => {
+            TypeExpr::Ptr { mutable: *mutable, reference: *reference, inner: Box::new(type_expr_of(tcx, inner, at)?), span: at }
         }
         Type::Ptr { inner, .. } => {
             TypeExpr::Named(format!("{}{}", crate::gc::P_TY_PUB, tcx.gc_class_name(inner)?), at)

@@ -1,0 +1,1 @@
+../lib/firnc1/panicstack_x86.s

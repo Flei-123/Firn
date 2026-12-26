@@ -20,7 +20,7 @@ pub(crate) fn target(
     fns.contains_key(&full).then_some(full)
 }
 
-const PRIMITIVES: [&str; 13] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f32", "f64", "bool"];
+const PRIMITIVES: [&str; 14] = ["char", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f32", "f64", "bool"];
 
 pub(crate) struct Missing {
     pub(crate) span: Span,

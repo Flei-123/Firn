@@ -1,11 +1,11 @@
 # Packages: manifest, dependencies, pins, lock
 
-One flow for Firn projects, built from three parts. The manifest format and the compiler side already existed (`docs/ROUND48.md`, `docs/ROUND93.md`); `tools/firn/firn` adds fetching and pinning of git dependencies on top. Registry: an index file (below), no hosting.
+One flow for Firn projects, built from three parts. The manifest format and the compiler side already existed (`docs/ROUND48.md`, `docs/ROUND93.md`); the `firn` driver (`lib/toolchain/pkg/`) adds fetching and pinning of git dependencies on top. Registry: a package index of static files (below), no hosting. `tools/firn/firn` is the same driver run from a source tree.
 
 | file | written by | says |
 |---|---|---|
 | `firn.package` | you / `firn new`, `firn add`, `firn remove` | name, version, `source`, `start`, `public`, `needs NAME PATH [VERSION]` (parsed by both compilers, unchanged) |
-| `firn.deps` | `firn add`, `firn fetch`, `firn update` | one row per git dependency: `NAME URL REF COMMIT TREE-SHA256` |
+| `firn.deps` | `firn add`, `firn fetch`, `firn deps update` | one row per git dependency: `NAME URL REF COMMIT TREE-SHA256` |
 | `firn.lock` | `firn build` (`firnc --package --lock`) | SHA-256 over every source file of every package that went into the build, one `package` line each, `total` over all |
 | `.firn/deps/NAME` | `firn fetch` | the checkout of a git dependency (not committed, `.gitignore` has `/.firn/`) |
 
@@ -27,7 +27,7 @@ firn build .  -o app                 # fetches what is missing, builds with --pa
 firn build . -o app --locked         # refuses to build when firn.lock does not match the sources
 firn test                            # fetches, then runs tests/*.fi (TAP)
 firn tree                            # dependency graph, transitive
-firn update txt                      # re-resolve REF (branch/tag), re-pin
+firn deps update txt                 # re-resolve REF (branch/tag), re-pin
 firn remove txt                      # needs line, firn.deps row and checkout
 firn verify                          # re-hash all checkouts against firn.deps
 ```
@@ -36,7 +36,7 @@ Sources of a dependency: a directory with a `firn.package` (path) or a git URL (
 
 ## Pins and hashes
 
-- `firn add` / `firn update` resolve `REF` to a full commit and write `NAME URL REF COMMIT TREE-SHA256`. `REF` is only used again by `firn update`.
+- `firn add` / `firn deps update` resolve `REF` to a full commit and write `NAME URL REF COMMIT TREE-SHA256`. `REF` is only used again by `firn deps update`. (`firn update` updates the toolchain, not the project.)
 - The tree hash is the SHA-256 of the sorted list `sha256(file)  ./path` over all files and symlinks of the checkout, without `.git/` and `.firn/`.
 - `firn fetch`: a checkout whose hash matches is kept (`have`). Otherwise it is rebuilt from the cache at the pinned commit and compared. A wrong hash is an error (`checksum mismatch for NAME`, exit 125). A row without commit/hash gets pinned, unless `--locked` is given (then it is an error).
 - Nothing is ever resolved from `REF` during `build`/`test`/`fetch` once a row is pinned, so the same `firn.deps` gives the same sources on every machine.
@@ -48,6 +48,10 @@ Every git fetch goes through a bare mirror in `$FIRN_PKG_CACHE` (default `~/.cac
 ## Transitive dependencies
 
 A dependency with its own `firn.deps` fetches its git dependencies into its own `.firn/deps` (nested; its `needs` lines point there). `firn fetch` walks the whole graph (path and git packages, every package once).
+
+## Module names
+
+A module name has to be unique inside its package only. Two packages (or a package and the project) may both have a private module `util`: each file imports the one next to it, and `import PKG.util` names the public module of another package. Two files of one name inside the same package are `name conflict: module 'util' comes from two files`. One file cannot import two modules that end in the same name.
 
 ## Diamond dependencies: one version per package
 
@@ -78,32 +82,48 @@ firn test                                                          # passed 1, f
 
 ## Not there yet
 
-Docs generator, vendoring, patch overrides, authenticated/remote publishing. See the ecosystem items in the roadmap.
+Vendoring, patch overrides, signed releases, publishing to a remote index, a default public index. See the ecosystem items in the roadmap.
 
-## Registry index and SemVer requirements
+## Package index and SemVer requirements
 
-`FIRN_REGISTRY` points to one text file (a path, `file://` or `http(s)://` URL; an HTTP index is cached in `$FIRN_PKG_CACHE/registry.index` for `FIRN_OFFLINE=1`). One line per release, sorted by name:
-
-```
-NAME VERSION GITURL COMMIT TREE-SHA256 [yanked]
-```
-
-The index only points at git commits; nothing is hosted. The tree hash is the same one `firn.deps` uses, so `firn add` refuses a checkout that differs from what the publisher indexed (`checksum mismatch for NAME VERSION`).
+The index is a directory of static files, usually a git repository: `packages/NAME`, one line per release.
 
 ```
-firn search TEXT                  # names containing TEXT, latest version, release count
-firn add geo@^1.2                 # highest non-yanked release matching the requirement
+VERSION GITURL COMMIT TREE-SHA256 [yanked]
+```
+
+It only points at git commits; nothing is hosted. `FIRN_REGISTRY` names it: a local directory (or `file://` to one), or a git URL, which is cloned into the cache. There is no built-in default index yet.
+
+```
+export FIRN_REGISTRY=https://host/firn-index.git     # or a local checkout
+firn search TEXT                  # names containing TEXT, newest version, release count
+firn add geo@^1.2                 # highest release not yanked that matches
 firn add geo                      # same as geo@*
-firn publish [DIR]                # clean git package -> index line (appended when FIRN_REGISTRY is a local file; a duplicate version is refused)
+firn publish [DIR]                # writes packages/NAME in a local index checkout; commit and push it yourself
 firn yank geo 2.0.0               # resolution skips it; existing pins keep working
-firn update geo                   # re-resolves the stored requirement (firn.deps keeps `@^1.2` in the REF column)
+firn deps update geo              # resolves the stored requirement again (firn.deps keeps `@^1.2` in the REF column)
 ```
 
-Requirements follow Cargo: `1.2.3` and `^1.2.3` (caret; `^0.2.3` = `<0.3.0`, `^0.0.3` = `<0.0.4`), `~1.2` (`<1.3.0`), `=1.2.3`, `>=1.2, <2` (comma or space), `1.*`, `*`. A pre-release is only chosen when the requirement names a pre-release of the same `x.y.z`. Precedence follows semver.org (`tools/firn/pkg/semver.py`, 59 checks in `test_semver.py`).
+`firn publish` checks before it writes:
 
-The compiler still resolves diamonds as described above (highest wins, same first number). The registry picks the version once, at `firn add` / `firn update`; the result is an ordinary pinned git dependency in `firn.deps`, and `firn.lock` stays as it is.
+- `firn.package` has a valid `package` name, a `MAJOR.MINOR.PATCH` version and an `edition` line, and no `needs` line leaves the package.
+- The working tree is clean and `HEAD` is already in the `origin` URL (`FIRN_PUBLISH_URL` overrides it). The checksum is computed from a fresh checkout of that commit, so it is the one consumers compute.
+- The version is not published yet, and the name does not belong to another URL.
 
-Tests: `bash tools/firn/test_registry.sh` (23 checks: resolve, yank, tampered hash, build against the pinned version, offline).
+Requirements follow Cargo: `1.2.3` and `^1.2.3` (caret; `^0.2.3` = `<0.3.0`, `^0.0.3` = `<0.0.4`), `~1.2` (`<1.3.0`), `=1.2.3`, `>=1.2, <2` (comma or space), `1.*`, `*`. A pre-release is only chosen when the requirement names a pre-release of the same `x.y.z`. Precedence follows semver.org (`lib/toolchain/pkg/semver.fi`, `tests/7720_pkg_semver.fi`).
+
+The compiler still resolves diamonds as described above (highest wins, same first number). The index picks the version once, at `firn add` / `firn deps update`; the result is an ordinary pinned git dependency in `firn.deps`, and `firn.lock` stays as it is. Three example packages: `examples/pkg_registry/`.
+
+## What a package cannot do while it is installed
+
+Nothing of a package is executed: there are no build scripts. Everything that comes from an index or from the `firn.deps` of a dependency is checked before it reaches a path or `git` (`lib/toolchain/pkg/pkgname.fi`, `tests/7721_pkg_names.fi`):
+
+- Names are identifiers (letters, digits, `_`, at most 64, no Windows device name), so a name cannot leave `.firn/deps`.
+- URLs are `https`, `http`, `ssh`, `git`, `file`, `git@host:path` or a path ending in `.git`; no `ext::`/`fd::` transports, nothing that starts with `-`; `git` runs with `GIT_ALLOW_PROTOCOL` set accordingly.
+- Symlinks are written as plain files (`core.symlinks=false`), a committed `.firn/` is removed, and a downloaded package whose `needs` points outside of itself is refused.
+- The SHA-256 of the checkout must match `firn.deps` (and the index), else the checkout is deleted.
+
+Tests: `bash tools/firn/test_registry.sh` (index, versions, yank, checksums, hostile input), run by `tools/packages/run.sh`.
 
 ## Templates, check, doc
 

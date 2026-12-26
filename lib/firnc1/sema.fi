@@ -34,7 +34,7 @@ import ast
 import types
 import pattern
 import retflow
-import matchcover
+import matchcheck
 import err
 import gc
 import iface
@@ -43,6 +43,7 @@ import nogc
 import escape
 import moves
 import borrow
+import diag
 import sendcheck
 import constfn
 import construn
@@ -50,6 +51,7 @@ import cencode
 import report
 import lazyinst
 import unsafety
+import deprecation
 import msgfmt
 import hints
 import regerr
@@ -57,26 +59,43 @@ import regmsg
 import nameidx
 import nearest
 import opsugar
+import indexsugar
+import privacy
 import optsugar
 import typealias
 import fmtstr
+import chartype
+import printany
+import textloop
 import capture
+import racecheck
+import lockguard
+import threadclos
 import closescape
 import staticinit
+import errshape
+import errview
 import membership
+import asynctype
 
 export { Sema, sema_new, sema_free, sema_run, sema_error, sema_pend, sema_ty, sema_widen32,
+    // what matchcheck.fi and patcheck.fi build on
+    enum_at, fe, has_fe,
+    mu, table, names, tree, expr, stmt, cond, block_from, value_arm, value_tail, arms_differ, range_on,
+    range_off, say, complain, is_error, is_bool, is_int, is_char, var_create, const_search, const_value,
+    fits_in, tuple_elems, str_ty, str_like, fn_search, sema_error_ty, result_set, void_ty, sema_lends,
     sema_is_seq, sema_hidden_idx, sema_vec_slice, sema_vec_sugar, sema_seq_elem,
-    sema_types, sema_ty_count, sema_const_value,
+    sema_types, sema_ty_count, sema_const_value, sema_method, sema_method_ret, sema_str_like, sema_grow,
+    sema_keep_source, sema_is_tuple, sema_say,
     // ROUND FIRN-ENV (compiler/src/env.rs) -- `const` with a text.
     sema_const_text_len, sema_const_text_ptr,
     sema_mu_set, sema_mu, sema_fe_set, sema_gc_set, sema_if_set, sema_generic_fns_set, sema_instances_set, sema_drop_unused,
-    sema_kernel_set, sema_mv_vec_set, sema_send_set, sema_borrow_set, sema_unsafe_mode_set, sema_unsafe_scope_add, sema_unsafe_user_file, sema_unsafe_warned, sema_has_moves, sema_move_only,
+    sema_kernel_set, sema_mv_vec_set, sema_send_set, sema_race_set, sema_user_file, sema_race_report, sema_is_method_call, sema_names, sema_borrow_set, sema_unsafe_mode_set, sema_unsafe_scope_add, sema_unsafe_user_file, sema_unsafe_warned, sema_has_moves, sema_move_only,
     sema_tree, sema_names, sema_scratch, sema_error_ty, expr, probe_t, say, remember, cond, is_error,
     sema_caps, sema_find_drops, sema_restore_source,
     sema_is_closure_name,
     // ROUND 89 (statics.rs, SPEC 14.1.statics) -- the global variables.
-    sema_static_index, sema_static_count, sema_static_name, sema_static_mut,
+    sema_static_index, sema_static_count, sema_static_name, sema_static_mut, sema_static_writable_section,
     sema_static_align, sema_static_bytes, sema_static_size, sema_static_off, sema_relocs,
     // Round GAPS (statics.rs::intern_text) -- the octets of a `str` literal.
     sema_text_static,
@@ -150,6 +169,7 @@ struct Sema {
     generic_fns: *mut Vec[u32], // names of the generic functions (null = unknown)
     uses: lazyinst.Uses, // r1734: which function uses which one
     cur_fn: u32, // the function whose body is checked (NONE = a constant or static)
+    dep_seen: Vec[u64], // places already warned about a deprecated function
     body_err: Vec[u32], // per function: `err` and the number of messages before its body
     body_pend: Vec[u32],
     // `#[must_consume]` (round 36, attrs.rs/sema.rs::check_attrs): intern numbers
@@ -177,7 +197,7 @@ struct Sema {
     // 1 = this identifier MOVES a variable; per `if` condition bit 0 = the
     // `then` branch leaves, bit 1 = the `else` branch leaves.
     mv_drop: Vec[u8], mv_moved: Vec[u8], mv_leave: Vec[u8],
-    mv_ndrop: u32, mv_nmoved: u32, mv_vec: bool, send_check: bool, borrow_level: u32,
+    mv_ndrop: u32, mv_nmoved: u32, mv_vec: bool, send_check: bool, borrow_level: u32, race_mode: u32,
     uns: unsafety.Unsafety,
     pend: report.Pend,
     dmsg: rt.Buf,
@@ -207,13 +227,13 @@ fn sema_new(b: u64, it: u64) -> Sema {
             t_bool: 0, t_i64: 0, t_usize: 0, t_void: 0, t_error: 0, t_f64: 0,
             t_f32: 0,
             t_i32: 0,
-            ret: 0, ctor_hint: 4294967295, mres: 0, mu: 0, feh: 0, gc: 0, ifr: 0, generic_fns: 0 as *mut Vec[u32], uses: lazyinst.uses_new(), cur_fn: 4294967295, body_err: vec_new[u32](), body_pend: vec_new[u32](), mc_fname: vec_new[u32](), mc_si: vec_new[u32](),
+            ret: 0, ctor_hint: 4294967295, mres: 0, mu: 0, feh: 0, gc: 0, ifr: 0, generic_fns: 0 as *mut Vec[u32], uses: lazyinst.uses_new(), cur_fn: 4294967295, dep_seen: vec_new[u64](), body_err: vec_new[u32](), body_pend: vec_new[u32](), mc_fname: vec_new[u32](), mc_si: vec_new[u32](),
             err: 0, addr_depth: 0, kernel: false,
             caps: capture.caps_new(), stay: vec_new[u8](), bound: vec_new[u32](),
             scratch2: rt.buf_new(),
             widen: vec_new[u32](),
             mv_drop: vec_new[u8](), mv_moved: vec_new[u8](), mv_leave: vec_new[u8](),
-            mv_ndrop: 0, mv_nmoved: 0, mv_vec: false, send_check: false, borrow_level: borrow.LEVEL_OFF,
+            mv_ndrop: 0, mv_nmoved: 0, mv_vec: false, send_check: false, borrow_level: borrow.LEVEL_OFF, race_mode: racecheck.RACE_OFF,
             uns: unsafety.uns_new(),
             pend: report.pend_new(), dmsg: rt.buf_new(), dhelp: rt.buf_new(), cur_pos: 0,
             ce_e: 0, ce_code: 0, ce_a: 0, ce_b: 0, ce_msg: rt.buf_new(), ce_pos: 0, ce_width: 1, gr_si: 0, gr_ptr: false,
@@ -237,6 +257,7 @@ fn sema_free(s: *mut Sema) {
         lazyinst.uses_free(&(*s).uses)
         vec_free[u32](&(*s).body_err)
         vec_free[u32](&(*s).body_pend)
+        vec_free[u64](&(*s).dep_seen)
         vec_free[u8](&(*s).w32)
         vec_free[u32](&(*s).v_name)
         vec_free[u32](&(*s).v_ty)
@@ -379,13 +400,45 @@ fn capture_lent(s: *mut Sema, e: u32, name: u32, receiver: bool) {
     }
 }
 
+// HOOK threads (thread_closure.rs::note_call): the last argument of a thread sink is noted
+// before it is typed, so its body is checked as a thread closure.
+fn note_thread_call(s: *mut Sema, fname: u32, e: u32) {
+    let b: *mut ast.Tree = tree(s)
+    let mode: u8 = threadclos.thread_sink_mode(names(s), fname)
+    if mode == capture.T_NONE || ast.e_c(b, e) == 0 || fn_search(s, threadclos.thread_record_alloc_name(names(s))) == NONE {
+        return
+    }
+    let arg: u32 = ast.child_at(b, ast.e_b(b, e) + ast.e_c(b, e) - 1)
+    let k: u32 = ast.e_kind(b, arg)
+    if mode == capture.T_SCOPE_BODY {
+        if k == ast.E_LAMBDA { unsafe { capture.caps_thread_note(&(*s).caps, ast.e_a(b, arg), mode) } }
+        return
+    }
+    if k == ast.E_LAMBDA {
+        if (ast.e_number(b, arg) & 1) == 1 {
+            var mg: [u8; 47] = "a 'gc' closure cannot be sent to another thread"
+            unsafe { say(s, ast.expr_pos(b, arg), 1, (&mg[0]) as u64, 47, 0, 0, 0, 0) }
+        }
+        unsafe { capture.caps_thread_note(&(*s).caps, ast.e_a(b, arg), mode) }
+        return
+    }
+    if k == ast.E_ID && var_search(s, ast.e_a(b, arg)) == NONE && fn_search(s, ast.e_a(b, arg)) != NONE {
+        return
+    }
+    var ms: [u8; 73] = "a thread takes the closure written at the call, or the name of a function"
+    unsafe { say(s, ast.expr_pos(b, arg), elen(s, arg), (&ms[0]) as u64, 73, 0, 0, 0, 0) }
+}
+
 // The closure literal (`fnval.rs::check_lambda`).
 fn lambda_check(s: *mut Sema, e: u32) -> u32 {
     unsafe {
         let b: *mut ast.Tree = tree(s)
         let cname: u32 = ast.e_a(b, e)
         let heap: bool = (ast.e_number(b, e) & 1) == 1
-        let stays: bool = !heap && closure_stays(s, cname)
+        var thread: u8 = capture.caps_thread_mode(&(*s).caps, cname)
+        if thread == capture.T_SCOPE_BODY { thread = capture.T_NONE }
+        var stays: bool = !heap && closure_stays(s, cname)
+        if thread != capture.T_NONE { stays = thread == capture.T_SCOPED }
         let fty: u32 = lambda_body(s, e, stays)
         let ci: u32 = capture.caps_close(&(*s).caps, cname)
         if capture.caps_count(&(*s).caps, ci) == 0 {
@@ -395,7 +448,8 @@ fn lambda_check(s: *mut Sema, e: u32) -> u32 {
             say(s, ast.expr_pos(b, e), 1, (&mm2002[0]) as u64, 52, 0, 0, 0, 0)
             return (*s).t_error
         }
-        if !capture_modes(s, e, ci, stays) || !capture_record(s, e, ci, stays) { return (*s).t_error }
+        let on_thread: bool = thread != capture.T_NONE
+        if !capture_modes(s, e, ci, stays, on_thread) || !capture_record(s, e, ci, stays, on_thread) { return (*s).t_error }
         if !heap { return fty }
         return alloc_union(s, fty)
     }
@@ -419,6 +473,7 @@ fn lambda_body(s: *mut Sema, e: u32, stays: bool) -> u32 {
         let fty: u32 = types.fn_ty_new(table(s), &par, ret)
         let fi: u32 = fn_search(s, ast.e_a(b, e))
         capture.caps_open(&(*s).caps, vec_len[u32](&(*s).v_name) as u32, stays)
+        if capture.caps_thread_mode(&(*s).caps, ast.e_a(b, e)) == capture.T_SCOPE_BODY { capture.caps_mark_scope(&(*s).caps) }
         range_on(s)
         for k in 0 as u32..ast.e_c(b, e) { param_declare(s, ast.e_b(b, e) + k, vec_at[u32](&par, k as usize)) }
         vec_free[u32](&par)
@@ -435,7 +490,7 @@ fn lambda_body(s: *mut Sema, e: u32, stays: bool) -> u32 {
 }
 
 // Decides how each value gets into the record. false = an error was reported.
-fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
+fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool, on_thread: bool) -> bool {
     unsafe {
         let caps: *mut capture.Caps = &(*s).caps
         for k in 0 as u32..capture.caps_count(caps, ci) {
@@ -443,15 +498,28 @@ fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
             let owned: bool = is_aggregate_ty(s, t) && sema_move_only(s, t)
             let changed: bool = capture.caps_mode(caps, ci, k) == capture.M_CHANGE
             var mode: u8 = capture.M_COPY
-            if stays && changed {
+            // a thread of a scope may borrow only what still lives when the scope joins it
+            let scoped: bool = on_thread && stays
+            let borrows: bool = stays && (!scoped || var_index(s, capture.caps_name(caps, ci, k)) < capture.caps_scope_base(caps))
+            if scoped && !borrows && changed {
+                var mg: [u8; 89] = "'%n' ends before the threads of the scope are joined and cannot be changed by one of them"
+                say(s, ast.expr_pos(tree(s), e), 1, (&mg[0]) as u64, 89, capture.caps_name(caps, ci, k) as u64, 0, 0, 0)
+                return false
+            }
+            if borrows && changed {
                 mode = capture.M_CHANGE
-            } else if stays && owned {
+            } else if borrows && owned {
                 mode = capture.M_BORROW
             } else if owned {
                 mode = capture.M_MOVE
             }
             capture.caps_mode_set(caps, ci, k, mode)
-            if mode == capture.M_MOVE && sema_needs_drop(s, t) {
+            if on_thread && mode == capture.M_CHANGE {
+                var ms: [u8; 72] = "'%n' is shared between threads and cannot be changed by a thread closure"
+                say(s, ast.expr_pos(tree(s), e), 1, (&ms[0]) as u64, 72, capture.caps_name(caps, ci, k) as u64, 0, 0, 0)
+                return false
+            }
+            if mode == capture.M_MOVE && !on_thread && sema_needs_drop(s, t) {
                 // its record is a GC object, and nothing would call the `drop` of the value
                 var md: [u8; 64] = "a closure that can leave its function cannot own '%n' of type %t"
                 say(s, ast.expr_pos(tree(s), e), 1, (&md[0]) as u64, 64, capture.caps_name(caps, ci, k) as u64, t as u64, 0, 0)
@@ -463,11 +531,15 @@ fn capture_modes(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
 }
 
 // Lays the record out, for a closure that may leave as a class of the collector.
-fn capture_record(s: *mut Sema, e: u32, ci: u32, stays: bool) -> bool {
+fn capture_record(s: *mut Sema, e: u32, ci: u32, stays: bool, on_thread: bool) -> bool {
     unsafe {
         let caps: *mut capture.Caps = &(*s).caps
         var fields: Vec[u32] = vec_new[u32]()
         defer vec_free[u32](&fields)
+        if on_thread {
+            capture.caps_layout(caps, table(s), ci, capture.S_THREAD, &fields)
+            return true
+        }
         if stays {
             capture.caps_layout(caps, table(s), ci, capture.S_FRAME, &fields)
             return true
@@ -509,6 +581,12 @@ fn alloc_union(s: *mut Sema, fty: u32) -> u32 {
         }
         return err.error_union_build(fe(s), table(s), names(s), sm, fty)
     }
+}
+
+fn result_set(s: *mut Sema, t: u32) { unsafe { (*s).mres = t } }
+fn void_ty(s: *mut Sema) -> u32 { unsafe { return (*s).t_void } }
+fn arms_differ(s: *mut Sema, tail: u32, first: u32, other: u32) {
+    unsafe { say(s, ast.expr_pos(tree(s), tail), elen(s, tail), (&MX_ARMS[0]) as u64, MX_ARMS_LEN, first as u64, other as u64, 0, 0) }
 }
 
 fn sema_error(s: *mut Sema) -> usize { unsafe { return (*s).err } }
@@ -582,6 +660,17 @@ fn has_if(s: *mut Sema) -> bool { unsafe { return (*s).ifr != 0 } }
 // The tree behind this run (for `nogc.fi`).
 fn sema_tree(s: *mut Sema) -> *mut ast.Tree { unsafe { return (*s).b as *mut ast.Tree } }
 fn sema_types(s: *mut Sema) -> *mut types.Types { unsafe { return &(*s).ty } }
+// What the sugar passes (indexsugar.fi) need from the checker.
+fn sema_method(s: *mut Sema, t: u32, name: u32) -> u32 { return method_target(s, recv_struct(s, t), name, t) }
+fn sema_method_ret(s: *mut Sema, f: u32) -> u32 { return types.ret_ty_the_func(table(s), f as usize) }
+fn sema_str_like(s: *mut Sema, t: u32) -> bool { return str_like(s, t) }
+fn sema_grow(s: *mut Sema) { grow_nodes(s) }
+fn sema_keep_source(s: *mut Sema, e: u32) { keep_source(s, e) }
+fn sema_is_tuple(s: *mut Sema, t: u32) -> bool {
+    if types.ty_kind(table(s), t) != types.K_STRUCT { return false }
+    return is_tuple_literal_type(s, types.ty_a(table(s), t) as usize)
+}
+fn sema_say(s: *mut Sema, pos: u64, length: u32, tmpl: u64, n: usize, a0: u64) { say(s, pos, length, tmpl, n, a0, 0, 0, 0) }
 fn sema_names(s: *mut Sema) -> *mut intern.Interner { return names(s) }
 fn sema_scratch(s: *mut Sema) -> *mut rt.Buf { unsafe { return &(*s).dmsg } }
 fn sema_error_ty(s: *mut Sema) -> u32 { unsafe { return (*s).t_error } }
@@ -656,6 +745,23 @@ fn sema_has_drops(s: *mut Sema) -> bool { unsafe { return (*s).mv_ndrop > 0 } }
 fn sema_mv_vec_set(s: *mut Sema, v: bool) { unsafe { (*s).mv_vec = v } }
 
 fn sema_send_set(s: *mut Sema, v: bool) { unsafe { (*s).send_check = v } }
+fn sema_race_set(s: *mut Sema, mode: u32) { unsafe { (*s).race_mode = mode } }
+fn sema_user_file(s: *mut Sema, file: u32) -> bool { unsafe { return unsafety.is_user_file(&(*s).uns, file) } }
+
+// The finding of racecheck.fi at `pos`; a warning also keeps the build out of the cache.
+fn sema_race_report(s: *mut Sema, pos: u64, name: u32, is_error: bool) {
+    var text: [u8; 57] = "'%n' is shared between threads and written without a lock"
+    if is_error {
+        unsafe { say(s, pos, 1, (&text[0]) as u64, 57, name as u64, 0, 0, 0) }
+        count_error(s)
+        return
+    }
+    unsafe {
+        rt.buf_clear(&(*s).dmsg)
+        msgfmt.fmt_msg(&(*s).dmsg, (&text[0]) as u64, 57, table(s), names(s), name as u64, 0, 0, 0)
+        unsafety.uns_warn(&(*s).uns, tree(s), pos, &(*s).dmsg)
+    }
+}
 fn sema_borrow_set(s: *mut Sema, level: u32) { unsafe { (*s).borrow_level = level } }
 
 fn sema_unsafe_mode_set(s: *mut Sema, mode: u32) { unsafe { unsafety.uns_mode_set(&(*s).uns, mode) } }
@@ -755,6 +861,29 @@ fn sema_needs_drop(s: *mut Sema, t: u32) -> bool {
     }
 }
 
+// HOOK threads (moveonly.rs): a field `owned_word` marks a lock, atomic or handle of
+// `std.sync` / `std.thread`: it has one owner and may not be copied.
+fn marks_owned_word(s: *mut Sema, si: usize) -> bool {
+    unsafe {
+        var field: [u8; 10] = "owned_word"
+        let name: i64 = intern.intern_find(names(s), (&field[0]) as u64, 10)
+        return name >= 0 && types.st_field_ty(table(s), si, name as u32) != NONE
+    }
+}
+
+fn has_owned_word(s: *mut Sema, t: u32, depth: u32) -> bool {
+    if depth > 32 { return false }
+    let k: u32 = types.ty_kind(table(s), t)
+    if k == types.K_ARR { return has_owned_word(s, types.ty_a(table(s), t), depth + 1) }
+    if k != types.K_STRUCT { return false }
+    let si: usize = types.ty_a(table(s), t) as usize
+    if marks_owned_word(s, si) { return true }
+    for f in 0 as u32..types.st_flen(table(s), si) {
+        if has_owned_word(s, types.sf_ty(table(s), types.st_foff(table(s), si) + f), depth + 1) { return true }
+    }
+    return false
+}
+
 fn move_only_d(s: *mut Sema, t: u32, depth: u32) -> bool {
     unsafe {
         if depth > 32 {
@@ -771,6 +900,7 @@ fn move_only_d(s: *mut Sema, t: u32, depth: u32) -> bool {
             if intern.intern_equal(names(s), types.st_name(table(s), si), (&buf_name[0]) as u64, 7) {
                 return true
             }
+            if marks_owned_word(s, si) { return true }
             var f: u32 = 0
             while f < types.st_flen(table(s), si) {
                 if move_only_d(s, types.sf_ty(table(s), types.st_foff(table(s), si) + f), depth + 1) {
@@ -934,7 +1064,8 @@ fn unsafe_site(s: *mut Sema, e: u32, what: u64, n: usize) {
 
 // A read or write of what `ptr` points at, reported at `e`.
 fn unsafe_site_deref(s: *mut Sema, e: u32, ptr: u32) {
-    if is_lent(s, ptr) { return }
+    // a `*p` the compiler wrote itself (indexsugar.fi)
+    if is_lent(s, ptr) || types.is_reference(table(s), sema_ty(s, ptr)) || ast.e_number(tree(s), e) == 1 { return }
     var what: [u8; 27] = "dereferencing a raw pointer"
     unsafe { unsafe_site(s, e, (&what[0]) as u64, 27) }
 }
@@ -958,9 +1089,15 @@ fn unsafe_site_cast(s: *mut Sema, e: u32) {
 // be good, unlike that of a pointer kept in a variable.
 fn unsafe_interface_cast(s: *mut Sema, e: u32) {
     let b: *mut ast.Tree = tree(s)
-    let from: u32 = ast.e_a(b, e)
-    let address_of: bool = ast.e_kind(b, from) == ast.E_UN && ast.e_a(b, from) == 2
-    if !address_of && !is_lent(s, from) { unsafe_site_cast(s, e) }
+    if !sema_lends(s, ast.e_a(b, e)) { unsafe_site_cast(s, e) }
+}
+
+// Is the address `e` stands for known to be good: `&x`, or a lent parameter as
+// it was passed in?
+fn sema_lends(s: *mut Sema, e: u32) -> bool {
+    let b: *mut ast.Tree = tree(s)
+    let address_of: bool = ast.e_kind(b, e) == ast.E_UN && ast.e_a(b, e) == 2
+    return address_of || is_lent(s, e)
 }
 
 fn unsafe_site_arith(s: *mut Sema, e: u32) {
@@ -973,8 +1110,9 @@ fn unsafe_site_call(s: *mut Sema, e: u32) {
     unsafe { unsafe_site(s, e, (&what[0]) as u64, 22) }
 }
 
+// Indexing a `&T` reaches into its container; there is no pointer arithmetic.
 fn unsafe_ptr_index(s: *mut Sema, bt: u32, e: u32) {
-    if arith_ptr(s, bt) {
+    if arith_ptr(s, bt) && !types.is_reference(table(s), bt) {
         unsafe_site_index(s, e)
     }
 }
@@ -983,13 +1121,29 @@ fn unsafe_call_check(s: *mut Sema, f: u32, e: u32) {
     if ast.fn_unsafe(tree(s), f as usize) == 1 {
         unsafe_site_call(s, e)
     }
+    deprecation_check(s, f, e)
+}
+
+fn deprecation_check(s: *mut Sema, f: u32, e: u32) {
+    unsafe {
+        deprecation.check(&(*s).uns, &(*s).dep_seen, tree(s), names(s), f, (*s).cur_fn, ast.expr_pos(tree(s), e))
+    }
 }
 
 // A function with a result has to `return` on every path. `name` NONE: a closure.
+// `E!()`: an error union whose success value is nothing.
+fn is_unit_union(s: *mut Sema, t: u32) -> bool {
+    if !has_fe(s) {
+        return false
+    }
+    let u: u32 = err.error_union_of_ty(fe(s), table(s), t)
+    return u != NONE && types.ty_kind(table(s), err.error_u_valty(fe(s), u)) == types.K_VOID
+}
+
 fn return_check(s: *mut Sema, name: u32, body: u32, pos: u64) {
     unsafe {
         let kind: u32 = types.ty_kind(table(s), (*s).ret)
-        if kind == types.K_VOID || is_error(s, (*s).ret) {
+        if kind == types.K_VOID || is_error(s, (*s).ret) || is_unit_union(s, (*s).ret) {
             return
         }
         var flow: retflow.Flow = retflow.Flow { tree: tree(s), names: names(s), mu: 0 as *mut pattern.Pat }
@@ -1040,6 +1194,19 @@ fn say(s: *mut Sema, pos: u64, length: u32, tmpl: u64, n: usize, a0: u64, a1: u6
         } else {
             report.pend_add(&(*s).pend, pos, length, &(*s).dmsg)
         }
+        (*s).err = (*s).err + 1
+    }
+}
+
+// `say` with an explaining `= note:` line.
+fn say_noted(s: *mut Sema, pos: u64, length: u32, msg: str, a0: u64, a1: u64, why: str) {
+    unsafe {
+        var note: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&note)
+        rt.buf_clear(&(*s).dmsg)
+        msgfmt.fmt_msg(&(*s).dmsg, msg.p as u64, msg.n, table(s), names(s), a0, a1, 0, 0)
+        rt.buf_push_bytes(&note, why.p as u64, why.n)
+        report.pend_add_note(&(*s).pend, pos, length, &(*s).dmsg, &note)
         (*s).err = (*s).err + 1
     }
 }
@@ -1114,9 +1281,15 @@ fn say_fixed(s: *mut Sema) {
         if (*s).lv_kind == 1 {
             var mm1035: [u8; 47] = "'%n' is bound with 'let' and cannot be modified"
             say(s, (*s).cur_pos, 1, (&mm1035[0]) as u64, 47, ((*s).lv_name) as u64, 0, 0, 0)
+        } else if (*s).lv_kind == 4 {
+            var mg: [u8; 34] = "a read lock gives read access only"
+            say(s, (*s).cur_pos, 1, (&mg[0]) as u64, 34, 0, 0, 0, 0)
         } else if (*s).lv_kind == 2 {
             var mm1036: [u8; 41] = "'%n' is a constant and cannot be modified"
             say(s, (*s).cur_pos, 1, (&mm1036[0]) as u64, 41, ((*s).lv_name) as u64, 0, 0, 0)
+        } else if (*s).lv_kind == 4 {
+            var shared: [u8; 53] = "cannot write through a '&' reference; it is read-only"
+            say(s, (*s).cur_pos, 1, (&shared[0]) as u64, 53, 0, 0, 0, 0)
         } else {
             var mm1037: [u8; 49] = "a str is read-only; its octets cannot be assigned"
             say(s, (*s).cur_pos, 1, (&mm1037[0]) as u64, 49, 0, 0, 0, 0)
@@ -1544,6 +1717,12 @@ fn sema_static_index(s: *mut Sema, name: u32) -> u32 {
 fn sema_static_count(s: *mut Sema) -> usize { unsafe { return vec_len[u32](&(*s).g_name) } }
 fn sema_static_name(s: *mut Sema, i: usize) -> u32 { unsafe { return vec_at[u32](&(*s).g_name, i) } }
 fn sema_static_mut(s: *mut Sema, i: usize) -> bool { unsafe { return vec_at[u32](&(*s).g_mut, i) == 1 } }
+// Locks and atomics change through `*self` even in a `static` without `mut`.
+fn sema_static_writable_section(s: *mut Sema, i: usize) -> bool {
+    var t: u32 = 0
+    unsafe { t = vec_at[u32](&(*s).g_ty, i) }
+    return sema_static_mut(s, i) || has_owned_word(s, t, 0)
+}
 fn sema_static_align(s: *mut Sema, i: usize) -> u64 { unsafe { return vec_at[u32](&(*s).g_align, i) as u64 } }
 fn sema_static_size(s: *mut Sema, i: usize) -> usize { unsafe { return vec_at[u32](&(*s).g_len, i) as usize } }
 // The first octet of the initial value of the i-th global variable.
@@ -1669,6 +1848,7 @@ fn fn_search(s: *mut Sema, name: u32) -> u32 {
 // `x as dyn I` puts every method of the interface into the table.
 fn note_table_uses(s: *mut Sema, ii: u32, sname: u32) {
     for k in 0 as u32..iface.if_mlen(ifp(s), ii as usize) {
+        if iface.if_m_generic(ifp(s), ii, k) { continue }
         fn_search(s, method_func(s, sname, iface.if_mname(ifp(s), ii as usize, k)))
     }
 }
@@ -1678,6 +1858,8 @@ fn note_table_uses(s: *mut Sema, ii: u32, sname: u32) {
 fn is_int(s: *mut Sema, t: u32) -> bool { return types.is_int(table(s), t) }
 fn is_error(s: *mut Sema, t: u32) -> bool { return types.ty_kind(table(s), t) == types.K_ERROR }
 fn is_bool(s: *mut Sema, t: u32) -> bool { return types.ty_kind(table(s), t) == types.K_BOOL }
+fn is_char(s: *mut Sema, t: u32) -> bool { return chartype.is_char(table(s), t) }
+fn char_ty(s: *mut Sema) -> u32 { return types.new_ty(table(s), types.K_CHAR, 0, 0) }
 fn is_f64(s: *mut Sema, t: u32) -> bool { return types.ty_kind(table(s), t) == types.K_F64 }
 fn is_f32(s: *mut Sema, t: u32) -> bool { return types.ty_kind(table(s), t) == types.K_F32 }
 // ROUND 71: one of the two floating point types.
@@ -1702,6 +1884,21 @@ fn float_want(s: *mut Sema, pl: u32, pr: u32) -> u32 {
 // May this type take part in an `as` conversion?
 fn convertible(s: *mut Sema, t: u32) -> bool {
     return is_int(s, t) || is_bool(s, t) || types.is_ptr(table(s), t) || is_float(s, t)
+}
+
+// `x as char` and `c as T`: the result type, or the error type.
+fn char_cast(s: *mut Sema, e: u32, src: u32, dst: u32) -> u32 {
+    if chartype.cast_allowed(table(s), src, dst) {
+        return dst
+    }
+    let pos: u64 = ast.expr_pos(tree(s), e)
+    if is_char(s, dst) && is_int(s, src) {
+        say_noted(s, pos, elen(s, e), "conversion from %t to %t is not allowed", src as u64, dst as u64,
+            "not every number is a character; use 'char.from_u32(n)', which returns Option[char]")
+    } else {
+        unsafe { say(s, pos, elen(s, e), (&EI_MM1042[0]) as u64, 39, src as u64, dst as u64, 0, 0) }
+    }
+    unsafe { return (*s).t_error }
 }
 
 // Resolves a type expression of the tree.
@@ -1914,22 +2111,25 @@ fn probe_t(s: *mut Sema, e: u32, d: u32) -> u32 {
             if bt == NONE {
                 return NONE
             }
+            if asynctype.is_await_name(names(s), ast.e_b(b, e)) {
+                return asynctype.value_of(table(s), names(s), bt)
+            }
             // HOOK gc: field access through a `Gc[T]`, without reporting
             // (sema.rs::probe_d via gc::hook_field_base).
             if has_gc(s) {
                 let si: u32 = gc.gc_field_base(gcp(s), table(s), bt)
                 if si != NONE {
-                    return types.st_field_ty(table(s), si as usize, ast.e_b(b, e))
+                    return field_source_ty(s, si as usize, ast.e_b(b, e))
                 }
             }
             let pst: u32 = struct_behind_ptr(s, bt)
             if pst != NONE {
-                return types.st_field_ty(table(s), types.ty_a(table(s), pst) as usize, ast.e_b(b, e))
+                return field_source_ty(s, types.ty_a(table(s), pst) as usize, ast.e_b(b, e))
             }
             if types.ty_kind(table(s), bt) != types.K_STRUCT {
                 return NONE
             }
-            return types.st_field_ty(table(s), types.ty_a(table(s), bt) as usize, ast.e_b(b, e))
+            return field_source_ty(s, types.ty_a(table(s), bt) as usize, ast.e_b(b, e))
         }
         if a == ast.E_IDX {
             let bt: u32 = probe_t(s, ast.e_a(b, e), d + 1)
@@ -1937,7 +2137,11 @@ fn probe_t(s: *mut Sema, e: u32, d: u32) -> u32 {
                 return NONE
             }
             if hidden_each_idx(s, ast.e_b(b, e)) && seq_elem(s, bt) != NONE {
-                return seq_elem(s, bt)
+                return each_elem(s, bt)
+            }
+            let by_method: u32 = indexsugar.index_probe(s, bt)
+            if by_method != NONE {
+                return by_method
             }
             // r724: `v[i]` / `s[i]` on a Vec / str (value or pointer)
             let sqe: u32 = seq_index_elem(s, bt, ast.e_b(b, e))
@@ -2910,6 +3114,30 @@ fn const_eval(s: *mut Sema, e: u32, good: *mut bool) -> i64 {
 // `note` is the context type or NONE. The result is always a concrete
 // type; on error, the error type.
 
+// A call argument against its parameter type. `f(&[1, 2, 3])` borrows a literal: the lowering
+// already gives a literal a stack slot when its address is wanted, and only arguments may ask,
+// so the expression itself cannot store or return the reference (temp_ref.rs in firnc0).
+fn argument(s: *mut Sema, e: u32, note: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = tree(s)
+        if ast.e_kind(b, e) != ast.E_UN || ast.e_a(b, e) != 2 || note == NONE || !types.is_ptr(table(s), note) {
+            return expr(s, e, note)
+        }
+        let lit: u32 = ast.e_b(b, e)
+        let k: u32 = ast.e_kind(b, lit)
+        if k != ast.E_ALIT && k != ast.E_AWDH && k != ast.E_SLIT {
+            return expr(s, e, note)
+        }
+        let found: u32 = expr(s, lit, types.ty_a(table(s), note))
+        var t: u32 = (*s).t_error
+        if !is_error(s, found) {
+            t = types.new_ty(table(s), types.K_PTR, found, 1)
+        }
+        remember(s, e, t)
+        return t
+    }
+}
+
 fn expr(s: *mut Sema, e: u32, note: u32) -> u32 {
     unsafe {
         (*s).cur_pos = ast.expr_pos(tree(s), e)
@@ -2963,8 +3191,85 @@ fn struct_behind_ptr(s: *mut Sema, t: u32) -> u32 {
     return pt
 }
 
+fn check_private_field(s: *mut Sema, owner: u32, field: u32, pos: u64) {
+    unsafe {
+        let t: *mut ast.Tree = tree(s)
+        if privacy.priv_find(&(*t).privacy, names(s), privacy.PRIV_FIELD, owner, field, ast.pos_file(pos)) != privacy.NO_RECORD {
+            var mm: [u8; 29] = "field '%n' of '%n' is private"
+            say(s, pos, 1, (&mm[0]) as u64, 29, field as u64, owner as u64, 0, 0)
+        }
+    }
+}
+
+fn say_private_method(s: *mut Sema, owner: u32, method: u32, pos: u64) {
+    var mm: [u8; 22] = "method '%n' is private"
+    unsafe { say(s, pos, 1, (&mm[0]) as u64, 22, display_name(s, owner, method) as u64, 0, 0, 0) }
+}
+
+fn check_private_method(s: *mut Sema, owner: u32, method: u32, pos: u64) {
+    unsafe {
+        let t: *mut ast.Tree = tree(s)
+        if privacy.priv_find(&(*t).privacy, names(s), privacy.PRIV_METHOD, owner, method, ast.pos_file(pos)) != privacy.NO_RECORD {
+            say_private_method(s, owner, method, pos)
+        }
+    }
+}
+
+fn check_private_path(s: *mut Sema, path: u32, pos: u64) {
+    unsafe {
+        let t: *mut ast.Tree = tree(s)
+        let i: usize = privacy.priv_find_path(&(*t).privacy, names(s), path, ast.pos_file(pos))
+        if i != privacy.NO_RECORD {
+            say_private_method(s, privacy.priv_owner(&(*t).privacy, i), privacy.priv_member(&(*t).privacy, i), pos)
+        }
+    }
+}
+
+// The type of a field as written: the stored one, or for `g.value` of a lock guard the
+// protected place (lockguard.fi).
+fn field_source_ty(s: *mut Sema, si: usize, name: u32) -> u32 {
+    let stored: u32 = types.st_field_ty(table(s), si, name)
+    if stored == NONE { return NONE }
+    let guard: u32 = types.new_ty(table(s), types.K_STRUCT, si as u32, 0)
+    let held: u32 = lockguard.guard_value_ptr(table(s), names(s), guard, name)
+    if held == NONE { return stored }
+    return types.ty_a(table(s), held)
+}
+
+// The type `return` has to deliver inside function `i`: what callers see,
+// except for `async fn`, whose body returns the `T` of its `Fut[T]`.
+fn body_ret(s: *mut Sema, i: usize) -> u32 {
+    let sig: u32 = types.ret_ty_the_func(table(s), i)
+    if ast.fn_async(tree(s), i) == 0 {
+        return sig
+    }
+    let value: u32 = asynctype.value_of(table(s), names(s), sig)
+    if value == NONE {
+        unsafe { return (*s).t_error }
+    }
+    return value
+}
+
+// `fut.await`: typed like a field, but it is no dereference in user code.
+fn await_ty(s: *mut Sema, bt: u32, e: u32) -> u32 {
+    let value: u32 = asynctype.value_of(table(s), names(s), bt)
+    if value != NONE {
+        return value
+    }
+    if !is_error(s, bt) {
+        var help: str = "await the result of an `async fn`"
+        unsafe { rt.buf_push_bytes(&(*s).dhelp, help.p as u64, help.n) }
+        var mm: [u8; 35] = "`.await` needs a `Fut[T]`, found %t"
+        unsafe { say(s, field_name_pos(s, e), 1, (&mm[0]) as u64, 35, bt as u64, 0, 0, 0) }
+    }
+    unsafe { return (*s).t_error }
+}
+
 fn field_ty(s: *mut Sema, bt: u32, name: u32, e: u32) -> u32 {
     unsafe {
+        if asynctype.is_await_name(names(s), name) {
+            return await_ty(s, bt, e)
+        }
         // HOOK gc: field access reaching through `Gc[T]` (gc.rs::hook_field_base).
         // A Gc pointer is followed without `(*p).field` -- it is first class.
         if has_gc(s) {
@@ -2979,13 +3284,14 @@ fn field_ty(s: *mut Sema, bt: u32, name: u32, e: u32) -> u32 {
             return field_ty(s, types.ty_a(table(s), bt), name, e)
         }
         if types.ty_kind(table(s), bt) == types.K_STRUCT {
-            let ft: u32 = types.st_field_ty(table(s), types.ty_a(table(s), bt) as usize, name)
+            let ft: u32 = field_source_ty(s, types.ty_a(table(s), bt) as usize, name)
             if ft == NONE {
                 var mm1005: [u8; 29] = "struct '%n' has no field '%n'"
                 unknown_field_help(s, types.ty_a(table(s), bt) as usize, name)
                 say(s, field_name_pos(s, e), 1, (&mm1005[0]) as u64, 29, (st_name_of(s, bt)) as u64, (name) as u64, 0, 0)
                 return (*s).t_error
             }
+            check_private_field(s, st_name_of(s, bt), name, field_name_pos(s, e))
             return ft
         }
         if is_error(s, bt) {
@@ -3008,7 +3314,7 @@ fn seq_elem(s: *mut Sema, t0: u32) -> u32 {
     if types.ty_kind(table(s), t) != types.K_STRUCT {
         return NONE
     }
-    if types.str_like(table(s), t) {
+    if types.str_like(table(s), t) || textloop.is_byte_view(table(s), names(s), t) {
         return types.new_ty(table(s), types.K_U8, 0, 0)
     }
     let nm: u32 = types.st_name(table(s), types.ty_a(table(s), t) as usize)
@@ -3025,6 +3331,28 @@ fn seq_elem(s: *mut Sema, t0: u32) -> u32 {
         i = i + 1
     }
     return NONE
+}
+
+// What `for x in s` binds: the elements of the sequence, but the characters of a text.
+fn each_elem(s: *mut Sema, bt: u32) -> u32 {
+    if textloop.walks_characters(table(s), bt) {
+        return char_ty(s)
+    }
+    return seq_elem(s, bt)
+}
+
+// A loop over text calls into std.textiter; the lowering emits the calls, so they count as used.
+fn require_text_loop(s: *mut Sema, e: u32) {
+    unsafe {
+        let count: str = "textiter__count"
+        let next: str = "textiter__next"
+        let have_count: bool = fn_search(s, intern.intern_number(names(s), count.p as u64, count.n) as u32) != NONE
+        let have_next: bool = fn_search(s, intern.intern_number(names(s), next.p as u64, next.n) as u32) != NONE
+        if !have_count || !have_next {
+            let msg: str = "'for ... in' over a text needs 'import std.textiter'"
+            say_expr(s, e, msg.p as u64, msg.n, 0, 0, 0)
+        }
+    }
 }
 
 // r664: is `idx` the hidden loop counter `__each#L_C` of a for-in?
@@ -3179,7 +3507,7 @@ fn index_ty(s: *mut Sema, bt: u32, idx: u32, e: u32) -> u32 {
         }
         if hidden_each_idx(s, idx) {
             // r664: only the hidden counter may index a Vec / str (no bounds check)
-            let se: u32 = seq_elem(s, bt)
+            let se: u32 = each_elem(s, bt)
             if se != NONE {
                 return se
             }
@@ -3372,11 +3700,33 @@ fn fixed_root(s: *mut Sema, e: u32) -> u32 {
     return if types.ty_kind(table(s), sema_ty(s, base)) == part_of { fixed_root(s, base) } else { NONE }
 }
 
+// Is the place `e` reached through a `&T`? A raw or collected pointer on the way grants writes.
+fn behind_reference(s: *mut Sema, e: u32) -> bool {
+    let t: u32 = sema_ty(s, e)
+    if t != NONE && types.is_ptr(table(s), t) {
+        return types.is_reference(table(s), t)
+    }
+    let b: *mut ast.Tree = tree(s)
+    let k: u32 = ast.e_kind(b, e)
+    if k == ast.E_FIELD || k == ast.E_IDX {
+        return behind_reference(s, ast.e_a(b, e))
+    }
+    return k == ast.E_UN && ast.e_a(b, e) == 3 && behind_reference(s, ast.e_b(b, e))
+}
+
 // r1665 (mutrecv.rs): a method with `*mut self` needs a receiver that may be written.
 fn written_receiver(s: *mut Sema, recv: u32, owner: u32, m: u32) {
     unsafe {
+        if intern.intern_equal(names(s), m, "drop".p as u64, 4) {
+            return
+        }
+        if behind_reference(s, recv) {
+            var shared: [u8; 78] = "'%n' changes its receiver, but it is reached through a read-only '&' reference"
+            say(s, ast.expr_pos(tree(s), recv), elen(s, recv), (&shared[0]) as u64, 78, (display_name(s, owner, m)) as u64, 0, 0, 0)
+            return
+        }
         let root: u32 = fixed_root(s, recv)
-        if root == NONE || intern.intern_equal(names(s), m, "drop".p as u64, 4) {
+        if root == NONE {
             return
         }
         var text: [u8; 78] = "'%n' changes its receiver, but '%n' is bound with 'let' and cannot be modified"
@@ -3392,6 +3742,15 @@ fn changed_place(s: *mut Sema, e: u32) -> u32 {
     let root: u32 = place_root(s, e)
     unsafe { if root != NONE && !note_change(s, ast.e_a(tree(s), root), root) { (*s).lv_fixed = 0 } }
     return t
+}
+
+// Nothing may be written through a `&T`, however the reference was reached.
+fn through_reference(s: *mut Sema, base: u32, otherwise: u32) -> u32 {
+    if !types.is_reference(table(s), base) {
+        return otherwise
+    }
+    unsafe { (*s).lv_kind = 4 }
+    return 1
 }
 
 // Assignable expression: yields the type or NONE.
@@ -3473,12 +3832,25 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
             if struct_behind_ptr(s, bt) != NONE {
                 fx = 0
             }
+            fx = through_reference(s, bt, fx)
             let t: u32 = field_ty(s, bt, ast.e_b(b, e), e)
             remember(s, e, t)
             (*s).lv_fixed = fx
+            // the lock decides what `g.value` allows, not how `g` is bound
+            let held: u32 = lockguard.guard_value_ptr(table(s), names(s), bt, ast.e_b(b, e))
+            if held != NONE {
+                (*s).lv_fixed = 0
+                if types.ty_n(table(s), held) == 0 {
+                    (*s).lv_fixed = 1
+                    (*s).lv_kind = 4
+                }
+            }
             return t
         }
         if a == ast.E_IDX {
+            if indexsugar.index_rewrite(s, e, probe(s, ast.e_a(b, e))) {
+                return lvalue(s, e)
+            }
             let bt: u32 = lvalue(s, ast.e_a(b, e))
             if bt == NONE {
                 return NONE
@@ -3491,6 +3863,7 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
                 fx = 1
                 (*s).lv_kind = 3
             }
+            fx = through_reference(s, bt, fx)
             (*s).lv_fixed = fx
             return t
         }
@@ -3505,7 +3878,7 @@ fn lvalue(s: *mut Sema, e: u32) -> u32 {
                 say(s, ast.expr_pos(tree(s), e), elen(s, e), (&mq2019[0]) as u64, 39, (t0) as u64, 0, 0, 0)
             }
             remember(s, e, t)
-            (*s).lv_fixed = 0
+            (*s).lv_fixed = through_reference(s, t0, 0)
             return t
         }
         infer(s, e)
@@ -3712,6 +4085,10 @@ fn binary(s: *mut Sema, e: u32, note: u32) -> u32 {
                     let ls: u32 = err.error_set_of_ty(fe(s), table(s), lt2)
                     let rs: u32 = err.error_set_of_ty(fe(s), table(s), rt2)
                     if ls != NONE && rs != NONE && ls == rs {
+                        if err.error_set_data(fe(s), ls) && !is_plain_variant(s, l) && !is_plain_variant(s, r) {
+                            var mq2015: [u8; 68] = "two values of the error set '%n' cannot be compared, it carries data"
+                            say(s, ast.expr_pos(tree(s), e), elen(s, e), (&mq2015[0]) as u64, 68, (err.error_set_name(fe(s), ls)) as u64, 0, 0, 0)
+                        }
                         return (*s).t_bool
                     }
                     if !is_error(s, lt2) && !is_error(s, rt2) {
@@ -3760,7 +4137,7 @@ fn binary(s: *mut Sema, e: u32, note: u32) -> u32 {
             && comparable(s, lt, op, ast.expr_pos(tree(s), e), NONE) {
                 return (*s).t_bool
             }
-            var ok: bool = is_int(s, lt) || is_float(s, lt)
+            var ok: bool = is_int(s, lt) || is_float(s, lt) || is_char(s, lt)
             if !ok && only_equal {
                 // ROUND 58: two function values compare like two pointers --
                 // `==` means "the same function record". Ordering does not
@@ -3819,6 +4196,9 @@ fn binary(s: *mut Sema, e: u32, note: u32) -> u32 {
             if note != NONE && (is_int(s, note) || is_float(s, note)) {
                 want = note
             }
+        }
+        if want != NONE && is_char(s, want) {
+            want = NONE
         }
         var lt: u32 = expr(s, l, want)
         var rt: u32 = expr(s, r, want)
@@ -4104,6 +4484,8 @@ fn gc_weak_check(s: *mut Sema, e: u32, is_weak: bool) -> u32 {
 // Model: compiler/src/impls.rs. `x.m(a)` sits in the tree as the call
 // `"method m"`; which function is meant is decided SOLELY by the static
 // type of the receiver. No dynamic dispatch, no vtable.
+
+fn sema_is_method_call(it: *mut intern.Interner, name: u32) -> bool { return is_method_call(it, name) }
 
 fn is_method_call(it: *mut intern.Interner, name: u32) -> bool {
     var w: [u8; 7] = "method "
@@ -4467,7 +4849,7 @@ fn fn_value_args(s: *mut Sema, e: u32, fv: u32, disp: u32) -> u32 {
                     k = k + 1
                     continue
                 }
-                let t3: u32 = expr(s, arg3, pt3)
+                let t3: u32 = argument(s, arg3, pt3)
                 if !types.compatible(table(s), t3, pt3) {
                     var fine3: bool = widen_ok(s, arg3)
                     if fine3 {
@@ -4739,6 +5121,8 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
             return (*s).t_error
         }
         unsafe_call_check(s, f, e)
+        check_private_method(s, sn, m, field_name_pos(s, e))
+        note_thread_call(s, ast.fn_name(b, f as usize), e)
         let plen: u32 = ast.fn_plen(b, f as usize)
         // r717: defaults / named arguments that wait for the receiver type
         if needs_late(b, e, plen) {
@@ -4759,7 +5143,7 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
                 var mq4006: [u8; 46] = "'%n' expects the receiver as a value, found %t"
                 say(s, ast.expr_pos(tree(s), recv), elen(s, recv), (&mq4006[0]) as u64, 46, (display_name(s, sn, m)) as u64, (et) as u64, 0, 0)
             }
-            if will_z && !is_z && types.ty_n(table(s), p0) != 0 {
+            if will_z && types.ty_n(table(s), p0) == 1 && (!is_z || behind_reference(s, recv)) {
                 written_receiver(s, recv, sn, m)
             }
             if will_z && !is_z && types.ty_n(table(s), p0) == 1 { capture_receiver(s, recv) }
@@ -4776,7 +5160,7 @@ fn methods_call(s: *mut Sema, e: u32) -> u32 {
                     k = k + 1
                     continue
                 }
-                var t: u32 = expr(s, arg, pt)
+                var t: u32 = argument(s, arg, pt)
                 if str_like(s, pt) {
                     t = fmt_operand(s, arg, t)
                 }
@@ -4855,7 +5239,7 @@ fn comparable(s: *mut Sema, t: u32, op: u32, pos: u64, in_expr: u32) -> bool {
         }
         return true
     }
-    return is_int(s, t) || is_bool(s, t) || is_float(s, t) || types.is_ptr(table(s), t)
+    return is_int(s, t) || is_bool(s, t) || is_char(s, t) || is_float(s, t) || types.is_ptr(table(s), t)
     || types.ty_kind(table(s), t) == types.K_FN || is_error(s, t)
 }
 
@@ -4890,6 +5274,15 @@ fn interfaces_call(s: *mut Sema, e: u32, ii: u32, m: u32, et: u32) -> u32 {
             say(s, ast.expr_pos(tree(s), e), elen(s, e), (&mq4005[0]) as u64, 37, (iface.if_name(ifp(s), ii as usize)) as u64, (m) as u64, 0, 0)
             return (*s).t_error
         }
+        if iface.if_m_generic(ifp(s), ii, mk) {
+            while k < cnt {
+                infer(s, ast.child_at(b, off + k))
+                k = k + 1
+            }
+            var mq4006: [u8; 55] = "'%n' is generic and therefore not callable via 'dyn %n'"
+            say(s, ast.expr_pos(tree(s), e), elen(s, e), (&mq4006[0]) as u64, 55, (display_name(s, iface.if_name(ifp(s), ii as usize), m)) as u64, (iface.if_name(ifp(s), ii as usize)) as u64, 0, 0)
+            return (*s).t_error
+        }
         // ROUND 50 -- OBJECT SAFETY: a signature with `Self` is unknown to the
         // caller through `dyn I`. Which type is behind it is fixed only at run
         // time, and `*Self` would be a different type for each. Such methods
@@ -4921,7 +5314,7 @@ fn interfaces_call(s: *mut Sema, e: u32, ii: u32, m: u32, et: u32) -> u32 {
                     k = k + 1
                     continue
                 }
-                var t: u32 = expr(s, arg, pt)
+                var t: u32 = argument(s, arg, pt)
                 if str_like(s, pt) {
                     t = fmt_operand(s, arg, t)
                 }
@@ -5235,7 +5628,7 @@ fn raster_walk(s: *mut Sema, t: u32, off: u64, words: *mut u64, nwords: u64, dep
     let tt: *mut types.Types = table(s)
     let k: u32 = types.ty_kind(tt, t)
     if k == types.K_I8 || k == types.K_I16 || k == types.K_I32 || k == types.K_U8
-    || k == types.K_U16 || k == types.K_U32 || k == types.K_BOOL || k == types.K_F32
+    || k == types.K_U16 || k == types.K_U32 || k == types.K_BOOL || k == types.K_F32 || k == types.K_CHAR
     || k == types.K_F64 || k == types.K_VOID {
         return true
     }
@@ -5315,6 +5708,13 @@ fn sema_type_has_gc(s: *mut Sema, t: u32) -> bool {
 fn call(s: *mut Sema, e: u32) -> u32 {
     unsafe {
         let b: *mut ast.Tree = tree(s)
+        // HOOK key intrinsics of std.map (indexsugar.fi)
+        let intrinsic: u32 = indexsugar.intrinsic_of(s, ast.e_a(b, e))
+        if intrinsic != 0 && ast.e_c(b, e) == 1 {
+            expr(s, ast.child_at(b, ast.e_b(b, e)), NONE)
+            indexsugar.intrinsic_rewrite(s, e, intrinsic)
+            return expr(s, e, NONE)
+        }
         // `size_of[T]()` -- not an ordinary call but a size fixed at compile
         // time (sizeof.rs). The parser has put the type node into `e_number`
         // (node + 1); both are resolved only here, because the struct table
@@ -5392,6 +5792,12 @@ fn call(s: *mut Sema, e: u32) -> u32 {
         if real != NONE {
             name = real
         }
+        if printany.is_show(names(s), name) {
+            name = show_target(s, e)
+            if name == NONE {
+                return (*s).t_error
+            }
+        }
         // HOOK impl (impls.rs::hook_call): `x.m(args)` -- method call.
         if is_method_call(names(s), name) {
             if type_call_rewrite(s, e) {
@@ -5417,7 +5823,8 @@ fn call(s: *mut Sema, e: u32) -> u32 {
             var vn: u32 = NONE
             err.error_name_split((*s).feh, names(s), name, &en, &vn)
             if en != NONE {
-                if err.error_set_find(fe(s), en) != NONE {
+                let si: u32 = err.error_set_find(fe(s), en)
+                if si != NONE && (!err.error_set_data(fe(s), si) || err.error_variant_code(fe(s), si, vn) == 0) {
                     return error_ctor_check(s, en, e)
                 }
             }
@@ -5428,7 +5835,7 @@ fn call(s: *mut Sema, e: u32) -> u32 {
         if has_mu(s) {
             if pattern.pat_is_matchname(names(s), name) {
                 let mhint: u32 = (*s).ctor_hint
-                match_check(s, pattern.pat_match_number(names(s), name), e, mhint)
+                matchcheck.match_check(s, pattern.pat_match_number(names(s), name), e, mhint)
                 return (*s).mres
             }
             if pattern.pat_is_ctorname(names(s), name) {
@@ -5684,9 +6091,12 @@ fn call(s: *mut Sema, e: u32) -> u32 {
                     arr_ok = true
                 }
                 if !arr_ok {
-                    var mq3015: [u8; 31] = "'%n' expects an array, found %t"
-                    say(s, ast.expr_pos(tree(s), ast.child_at(b, off + 0)), elen(s, ast.child_at(b, off + 0)), (&mq3015[0]) as u64, 31, (name) as u64, (ta) as u64, 0, 0)
+                    var mq3015: [u8; 37] = "'for ... in' needs an array, found %t"
+                    say(s, ast.expr_pos(tree(s), ast.child_at(b, off + 0)), elen(s, ast.child_at(b, off + 0)), (&mq3015[0]) as u64, 37, (ta) as u64, 0, 0, 0)
                     return (*s).t_error
+                }
+                if textloop.walks_characters(table(s), ta) {
+                    require_text_loop(s, ast.child_at(b, off))
                 }
                 return (*s).t_usize
             }
@@ -5845,7 +6255,7 @@ fn call(s: *mut Sema, e: u32) -> u32 {
                             k2 = k2 + 1
                             continue
                         }
-                        let t2: u32 = expr(s, arg2, pt2)
+                        let t2: u32 = argument(s, arg2, pt2)
                         if !types.compatible(table(s), t2, pt2) {
                             var mq3001: [u8; 44] = "argument %d of '%n' has type %t, expected %t"
                             say(s, ast.expr_pos(tree(s), arg2), elen(s, arg2), (&mq3001[0]) as u64, 44, (k2 + 1) as u64, (name) as u64, (t2) as u64, (pt2) as u64)
@@ -5859,6 +6269,9 @@ fn call(s: *mut Sema, e: u32) -> u32 {
             }
         }
         let f: u32 = fn_search(s, name)
+        if f != NONE {
+            check_private_path(s, name, ast.expr_pos(b, e))
+        }
         if f == NONE {
             var k: u32 = 0
             while k < cnt {
@@ -5878,15 +6291,23 @@ fn call(s: *mut Sema, e: u32) -> u32 {
             return (*s).t_error
         }
         unsafe_call_check(s, f, e)
+        note_thread_call(s, name, e)
         let plen: u32 = ast.fn_plen(b, f as usize)
-        if cnt != plen {
+        // `fmt_shape(f, value)`: lowering adds the description, so only the
+        // builder is checked against the signature.
+        let shows: bool = errshape.errshape_is_step(names(s), name)
+        if cnt != plen && !shows {
             var mm1033: [u8; 46] = "function '%n' expects %d argument(s), found %d"
             say(s, ast.expr_pos(tree(s), e), 1, (&mm1033[0]) as u64, 46, (name) as u64, (plen) as u64, (cnt) as u64, 0)
+        }
+        if cnt == 1 && printany.is_wrapper(b, names(s), f as usize)
+        && printany.wrap_argument(b, names(s), ast.child_at(b, off)) {
+            grow_nodes(s)
         }
         var k: u32 = 0
         while k < cnt {
             let arg: u32 = ast.child_at(b, off + k)
-            if k < plen {
+            if k < plen && !(shows && k == 1) {
                 let pt: u32 = types.param_ty_resolved(table(s), f as usize, k)
                 // HOOK error unions: implicit conversion of an argument
                 // (errors.rs::hook_coerce in `call`).
@@ -5894,7 +6315,7 @@ fn call(s: *mut Sema, e: u32) -> u32 {
                     k = k + 1
                     continue
                 }
-                let t: u32 = expr(s, arg, pt)
+                let t: u32 = argument(s, arg, pt)
                 if !types.compatible(table(s), t, pt) {
                     // ROUND 70: the ONE widening of the interpolation
                     // (sema.rs::check_argument).
@@ -5946,6 +6367,13 @@ fn is_tuple_literal(s: *mut Sema, name: u32) -> bool {
 }
 
 // The element types of the tuple struct `si`, or `false` if it is none.
+fn is_tuple_literal_type(s: *mut Sema, si: usize) -> bool {
+    unsafe {
+        let nr: u32 = types.st_name(table(s), si)
+        return intern.intern_length(names(s), nr) != 0 && *(intern.intern_ptr(names(s), nr) as *mut u8) == 40 as u8
+    }
+}
+
 fn tuple_elems(s: *mut Sema, si: usize, out: *mut Vec[u32]) -> bool {
     unsafe {
         let nr: u32 = types.st_name(table(s), si)
@@ -6177,6 +6605,9 @@ fn struct_literal(s: *mut Sema, e: u32, note: u32) -> u32 {
             let fname: u32 = ast.child_at(b, off + k * 2)
             let fexpr: u32 = ast.child_at(b, off + k * 2 + 1)
             let ft: u32 = types.st_field_ty(table(s), si as usize, fname)
+            if ft != NONE {
+                check_private_field(s, name, fname, slit_field_pos(s, e, k))
+            }
             if ft == NONE {
                 infer(s, fexpr)
                 var mm1040: [u8; 29] = "struct '%n' has no field '%n'"
@@ -6256,6 +6687,9 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
         }
         if a == ast.E_INT {
             // An integer literal carries NO type of its own -- it comes from outside.
+            if chartype.literal_is_char(table(s), b, e, note) {
+                return char_ty(s)
+            }
             if note != NONE {
                 if is_int(s, note) {
                     if !literal_fits(s, ast.e_number(b, e) as i64, note) {
@@ -6264,6 +6698,11 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
                     return note
                 }
                 if is_error(s, note) {
+                    return (*s).t_error
+                }
+                if is_char(s, note) {
+                    say_noted(s, ast.expr_pos(tree(s), e), elen(s, e), "a char is expected here, found a number", 0, 0,
+                        "write the character as 'x', or use 'char.from_u32(n)'")
                     return (*s).t_error
                 }
                 if is_bool(s, note) {
@@ -6308,6 +6747,7 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
             // the signature.
             let fi: u32 = fn_search(s, ast.e_a(b, e))
             if fi != NONE {
+                deprecation_check(s, fi, e)
                 return fn_value_ty(s, fi)
             }
             unknown_name_help(s, ast.e_a(b, e))
@@ -6373,6 +6813,10 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
             return field_ty(s, bt, ast.e_b(b, e), e)
         }
         if a == ast.E_IDX {
+            // HOOK index methods (indexsugar.fi)
+            if indexsugar.index_rewrite(s, e, probe(s, ast.e_a(b, e))) {
+                return expr(s, e, note)
+            }
             let bt: u32 = expr(s, ast.e_a(b, e), NONE)
             unsafe_ptr_index(s, bt, e)
             return index_ty(s, bt, ast.e_b(b, e), e)
@@ -6446,6 +6890,8 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
                 }
             } else if is_int(s, dst) {
                 ih = dst
+            } else if is_char(s, dst) && !chartype.is_char_literal(b, ast.e_a(b, e)) {
+                ih = types.new_ty(table(s), types.K_U8, 0, 0)
             } else if is_bool(s, dst) {
                 ih = (*s).t_i64
             } else if types.is_ptr(table(s), dst) {
@@ -6465,6 +6911,9 @@ fn expr_inner(s: *mut Sema, e: u32, note: u32) -> u32 {
             if wrapping && (!is_int(s, src) || !is_int(s, dst)) {
                 say(s, ast.expr_pos(b, e), 1, (&EI_MM2008[0]) as u64, 60, src as u64, dst as u64, 0, 0)
                 return (*s).t_error
+            }
+            if is_char(s, src) || is_char(s, dst) {
+                return char_cast(s, e, src, dst)
             }
             // Round GAPS (fnaddr.rs): function value <-> u64/usize, the record
             // address both ways.
@@ -6596,15 +7045,16 @@ fn inferred_array(s: *mut Sema, off: u32, cnt: u32) -> u32 {
 
 // ------------------------------------------------- enum/match (sema_match.rs)
 //
-// Port of the type check for enums and pattern matching.
-// As everywhere in this file: errors are COUNTED, not described.
+// The enum of a struct: a real one, or an error set or union seen as one
+// (errview.fi).
+fn enum_at(s: *mut Sema, sidx: u32) -> u32 {
+    if has_fe(s) {
+        return errview.errview_at(fe(s), mu(s), table(s), sidx)
+    }
+    return pattern.pat_enum_at_struct(mu(s), sidx)
+}
 
-// subject kinds of the pattern match (Subject in sema_match.rs).
-const SJ_BAD: u32 = 0
-const SJ_ENUM: u32 = 1
-const SJ_BOOL: u32 = 2
-const SJ_INT: u32 = 3
-const SJ_TUPLE: u32 = 4
+// Enum constructors; patterns and `match` live in patcheck.fi / matchcheck.fi.
 
 // Check `Enum::Variant(args..)`. Yields the enum type.
 fn ctor_check(s: *mut Sema, name: u32, e: u32) -> u32 {
@@ -6630,7 +7080,7 @@ fn ctor_check(s: *mut Sema, name: u32, e: u32) -> u32 {
         var ei: u32 = pattern.pat_enum_find(mu(s), ename)
         let hint: u32 = (*s).ctor_hint
         if ei == NONE && hint != NONE && types.ty_kind(table(s), hint) == types.K_STRUCT {
-            let hi: u32 = pattern.pat_enum_at_struct(mu(s), types.ty_a(table(s), hint))
+            let hi: u32 = enum_at(s, types.ty_a(table(s), hint))
             if hi != NONE && pattern.pat_e_base(mu(s), hi) == ename {
                 ei = hi
             }
@@ -6691,6 +7141,7 @@ fn ctor_check(s: *mut Sema, name: u32, e: u32) -> u32 {
 
 // Does the pattern value fit into the type? (`fits` in sema_match.rs)
 fn fits_in(s: *mut Sema, v: i64, t: u32) -> bool {
+    if is_char(s, t) { return v >= 0 && v <= 0x10FFFF }
     let bits: u32 = types.bits_of(table(s), t)
     if bits == 0 {
         return true
@@ -6714,246 +7165,6 @@ fn fits_in(s: *mut Sema, v: i64, t: u32) -> bool {
     return (v as u64) < (1 << bits as i64) as u64
 }
 
-// Checks a pattern against the expected type and creates its bindings.
-// The first name the alternative introduces (NONE: none). A name that is a
-// `const` is not one.
-fn alt_binding(s: *mut Sema, pat: u32) -> u32 {
-    let m: *mut pattern.Pat = mu(s)
-    let a: u32 = pattern.pat_mu_kind(m, pat)
-    if a == pattern.MU_BIND {
-        let b: u32 = pattern.pat_mu_b(m, pat)
-        if b == 1 || const_search(s, pattern.pat_mu_a(m, pat)) != NONE {
-            return NONE
-        }
-        if b >= 2 && const_search(s, b - 2) != NONE {
-            return NONE
-        }
-        return pat
-    }
-    if a == pattern.MU_VARIANT || a == pattern.MU_TUPLE {
-        var k: u32 = 0
-        while k < pattern.pat_mu_slen(m, pat) {
-            let found: u32 = alt_binding(s, pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat) + k))
-            if found != NONE {
-                return found
-            }
-            k = k + 1
-        }
-    }
-    return NONE
-}
-
-fn or_check(s: *mut Sema, pat: u32, ty: u32, sj_kind: u32, sj_ei: u32, top: bool) {
-    let m: *mut pattern.Pat = mu(s)
-    let off: u32 = pattern.pat_mu_soff(m, pat)
-    var k: u32 = 0
-    while k < pattern.pat_mu_slen(m, pat) {
-        let bound: u32 = alt_binding(s, pattern.pat_mu_child(m, off + k))
-        if bound != NONE {
-            var mm: [u8; 52] = "an alternative of a '|' pattern must not bind a name"
-            unsafe { say(s, pattern.pat_mu_pos(m, bound), 1, (&mm[0]) as u64, 52, 0, 0, 0, 0) }
-            return
-        }
-        k = k + 1
-    }
-    k = 0
-    while k < pattern.pat_mu_slen(m, pat) {
-        pattern_check(s, pattern.pat_mu_child(m, off + k), ty, sj_kind, sj_ei, top)
-        k = k + 1
-    }
-}
-
-// The elements of a tuple pattern against the elements of the type
-// (match_tuple.rs `check`).
-fn tuple_arm_check(s: *mut Sema, pat: u32, ty: u32, sj_kind: u32, sj_ei: u32) {
-    let m: *mut pattern.Pat = mu(s)
-    var fields: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&fields)
-    var is_tuple: bool = false
-    if types.ty_kind(table(s), ty) == types.K_STRUCT {
-        let si: usize = types.ty_a(table(s), ty) as usize
-        is_tuple = tuple_elems(s, si, &fields)
-        if is_tuple {
-            pattern.pat_mu_ei_set(m, pat, si as u32)
-        }
-    }
-    if !is_tuple {
-        if !is_error(s, ty) {
-            var mm: [u8; 38] = "tuple pattern does not fit the type %t"
-            unsafe { say(s, pattern.pat_mu_pos(m, pat), 1, (&mm[0]) as u64, 38, (ty) as u64, 0, 0, 0) }
-        }
-        // still declare the names, or every use of them is a second error
-        var j: u32 = 0
-        while j < pattern.pat_mu_slen(m, pat) {
-            let name: u32 = pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat) + j)
-            unsafe { pattern_check(s, name, (*s).t_error, sj_kind, sj_ei, false) }
-            j = j + 1
-        }
-        return
-    }
-    let off: u32 = pattern.pat_mu_soff(m, pat)
-    let cnt: u32 = pattern.pat_mu_slen(m, pat)
-    let have: u32 = vec_len[u32](&fields) as u32
-    if cnt != have {
-        var mm2: [u8; 45] = "the tuple has %d elements, the pattern has %d"
-        unsafe { say(s, pattern.pat_mu_pos(m, pat), 1, (&mm2[0]) as u64, 45, (have) as u64, (cnt) as u64, 0, 0) }
-    }
-    var k: u32 = 0
-    while k < cnt && k < have {
-        pattern_check(s, pattern.pat_mu_child(m, off + k), vec_at[u32](&fields, k as usize), sj_kind, sj_ei, false)
-        k = k + 1
-    }
-}
-
-fn pattern_check(s: *mut Sema, pat: u32, ty: u32, sj_kind: u32, sj_ei: u32,
-    top: bool) {
-    unsafe {
-        let m: *mut pattern.Pat = mu(s)
-        let a: u32 = pattern.pat_mu_kind(m, pat)
-        if a == pattern.MU_WILD {
-            return
-        }
-        if a == pattern.MU_OR {
-            or_check(s, pat, ty, sj_kind, sj_ei, top)
-            return
-        }
-        if a == pattern.MU_TUPLE {
-            tuple_arm_check(s, pat, ty, sj_kind, sj_ei)
-            return
-        }
-        if a == pattern.MU_BIND {
-            // Round GAPS: a name that names a `const` is that constant
-            // (sema_match.rs `resolve_const_patterns`, Rust's rule).
-            var bname: u32 = pattern.pat_mu_a(m, pat)
-            var kty: u32 = const_search(s, bname)
-            if kty == NONE && pattern.pat_mu_b(m, pat) >= 2 {
-                // an own top-level name of a module file: its renamed spelling
-                bname = pattern.pat_mu_b(m, pat) - 2
-                kty = const_search(s, bname)
-            }
-            if kty != NONE {
-                let kv: u64 = const_value(s, bname)
-                if is_bool(s, kty) {
-                    var bv: u32 = 0
-                    if kv != 0 {
-                        bv = 1
-                    }
-                    pattern.pat_mu_retag(m, pat, pattern.MU_BOOL, bv, 0)
-                } else {
-                    pattern.pat_mu_retag(m, pat, pattern.MU_INT, 0, kv as i64)
-                }
-                pattern_check(s, pat, ty, sj_kind, sj_ei, top)
-                return
-            }
-            if pattern.pat_mu_b(m, pat) == 1 {
-                var mm3001: [u8; 52] = "'%n' in a pattern is not an integer or bool constant"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3001[0]) as u64, 52, (pattern.pat_mu_a(m, pat)) as u64, 0, 0, 0)
-                return
-            }
-            var_create(s, pattern.pat_mu_a(m, pat), ty)
-            return
-        }
-        if a == pattern.MU_BOOL {
-            if !is_bool(s, ty) && !is_error(s, ty) {
-                var mm3002: [u8; 47] = "pattern 'true'/'false' does not fit the type %t"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3002[0]) as u64, 47, (ty) as u64, 0, 0, 0)
-            }
-            return
-        }
-        if a == pattern.MU_INT {
-            if !is_int(s, ty) && !is_error(s, ty) {
-                var mm3003: [u8; 39] = "number pattern does not fit the type %t"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3003[0]) as u64, 39, (ty) as u64, 0, 0, 0)
-                return
-            }
-            if !is_error(s, ty) {
-                if !fits_in(s, pattern.pat_mu_lo(m, pat), ty) {
-                    var mm3004: [u8; 39] = "number %i does not fit into the type %t"
-                    say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3004[0]) as u64, 39, (pattern.pat_mu_lo(m, pat)) as u64, (ty) as u64, 0, 0)
-                }
-            }
-            return
-        }
-        if a == pattern.MU_RANGE {
-            if !is_int(s, ty) && !is_error(s, ty) {
-                var mm3005: [u8; 38] = "range pattern does not fit the type %t"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3005[0]) as u64, 38, (ty) as u64, 0, 0, 0)
-                return
-            }
-            if !is_error(s, ty) {
-                if !fits_in(s, pattern.pat_mu_lo(m, pat), ty) || !fits_in(s, pattern.pat_mu_hi(m, pat), ty) {
-                    var mm3006: [u8; 44] = "the range bounds do not fit into the type %t"
-                    say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3006[0]) as u64, 44, (ty) as u64, 0, 0, 0)
-                }
-            }
-            return
-        }
-        // MU_VARIANT
-        let ename: u32 = pattern.pat_mu_a(m, pat)
-        var ei: u32 = NONE
-        if ename != ast.NOTHING {
-            ei = pattern.pat_enum_find(m, ename)
-            if ei == NONE && types.ty_kind(table(s), ty) == types.K_STRUCT {
-                let hi: u32 = pattern.pat_enum_at_struct(m, types.ty_a(table(s), ty))
-                if hi != NONE && pattern.pat_e_base(m, hi) == ename {
-                    ei = hi
-                }
-            }
-            if ei == NONE {
-                var mm3007: [u8; 17] = "unknown enum '%n'"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3007[0]) as u64, 17, (ename) as u64, 0, 0, 0)
-                return
-            }
-        } else {
-            // Without an explicit enum name it comes from the expected type.
-            if types.ty_kind(table(s), ty) == types.K_STRUCT {
-                ei = pattern.pat_enum_at_struct(m, types.ty_a(table(s), ty))
-            }
-            if ei == NONE {
-                return
-            }
-        }
-        let want: u32 = types.new_ty(table(s), types.K_STRUCT, pattern.pat_e_sidx(m, ei), 0)
-        if !is_error(s, ty) {
-            if !types.ty_equal(table(s), ty, want) {
-                var mm3008: [u8; 49] = "pattern of the enum '%n' does not fit the type %t"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3008[0]) as u64, 49, (pattern.pat_e_name(m, ei)) as u64, (ty) as u64, 0, 0)
-                return
-            }
-        }
-        if top {
-            if sj_kind == SJ_ENUM && sj_ei != ei {
-                var mm3009: [u8; 51] = "pattern of the enum '%n' does not fit the type '%n'"
-                say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3009[0]) as u64, 51, (pattern.pat_e_name(m, ei)) as u64, (pattern.pat_e_name(m, sj_ei)) as u64, 0, 0)
-                return
-            }
-        }
-        pattern.pat_mu_ei_set(m, pat, ei)
-        let vi: u32 = pattern.pat_variant_find(m, ei, pattern.pat_mu_b(m, pat))
-        if vi == NONE {
-            var mm3010: [u8; 29] = "enum '%n' has no variant '%n'"
-            say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3010[0]) as u64, 29, (pattern.pat_e_name(m, ei)) as u64, (pattern.pat_mu_b(m, pat)) as u64, 0, 0)
-            return
-        }
-        let soff: u32 = pattern.pat_mu_soff(m, pat)
-        let slen: u32 = pattern.pat_mu_slen(m, pat)
-        let roff: u32 = pattern.pat_v_roff(m, vi)
-        let flen: u32 = pattern.pat_v_tlen(m, vi)
-        if slen != flen {
-            var mm3011: [u8; 49] = "pattern '%n::%n' expects %d subpatterns, found %d"
-            say(s, pattern.pat_mu_pos(m, pat), 1, (&mm3011[0]) as u64, 49, (pattern.pat_e_name(m, ei)) as u64, (pattern.pat_mu_b(m, pat)) as u64, (flen) as u64, (slen) as u64)
-        }
-        var k: u32 = 0
-        while k < slen {
-            if k < flen {
-                let ft: u32 = pattern.pat_rf_ty(m, roff + k)
-                pattern_check(s, pattern.pat_mu_child(m, soff + k), ft, sj_kind, sj_ei, false)
-            }
-            k = k + 1
-        }
-    }
-}
-
 // ----------------------------------------------------- blocks that yield a value
 //
 // Twin of sema_matchexpr.rs: the last statement of a match arm / `if` branch
@@ -6975,15 +7186,18 @@ fn value_tail(s: *mut Sema, bi: u32) -> u32 {
 }
 
 // The type of the value of the block; NONE when the block leaves.
-fn value_arm(s: *mut Sema, bi: u32, want: u32) -> u32 {
+fn value_arm(s: *mut Sema, bi: u32, from: u32, want: u32) -> u32 {
     unsafe {
         let b: *mut ast.Tree = tree(s)
         let n: u32 = ast.b_len(b, bi)
-        if n == 0 {
+        if want != NONE && types.ty_kind(table(s), want) == types.K_VOID {
+            return unit_arm(s, bi, from, n, want)
+        }
+        if n == from {
             say(s, ast.block_end(b, bi), 1, (&MX_NOVAL_BLOCK[0]) as u64, MX_NOVAL_BLOCK_LEN, 0, 0, 0, 0)
             return (*s).t_error
         }
-        var k: u32 = 0
+        var k: u32 = from
         while k + 1 < n {
             stmt(s, ast.slist_at(b, ast.b_off(b, bi) + k))
             k = k + 1
@@ -7009,6 +7223,23 @@ fn value_arm(s: *mut Sema, bi: u32, want: u32) -> u32 {
     }
 }
 
+// An arm where `()` is wanted (a handler of `f() catch {..}`): any statements.
+fn unit_arm(s: *mut Sema, bi: u32, from: u32, n: u32, want: u32) -> u32 {
+    let b: *mut ast.Tree = tree(s)
+    var kind: u32 = NONE
+    var k: u32 = from
+    while k < n {
+        let st: u32 = ast.slist_at(b, ast.b_off(b, bi) + k)
+        kind = ast.s_kind(b, st)
+        stmt(s, st)
+        k = k + 1
+    }
+    if kind == ast.S_RET || kind == ast.S_BREAK || kind == ast.S_CONT {
+        return NONE
+    }
+    return want
+}
+
 // Is `e` a block branch that always leaves (`if c { return 1 } else { 2 }`)?
 fn value_leaves(s: *mut Sema, e: u32) -> bool {
     let b: *mut ast.Tree = tree(s)
@@ -7030,200 +7261,6 @@ fn value_leaves(s: *mut Sema, e: u32) -> bool {
     }
     let kind: u32 = ast.s_kind(b, ast.slist_at(b, ast.b_off(b, bi) + n - 1))
     return kind == ast.S_RET || kind == ast.S_BREAK || kind == ast.S_CONT
-}
-
-// Check the `match` with the number `mi` (check_match in sema_match.rs).
-fn match_check(s: *mut Sema, mi: u32, me: u32, hint: u32) {
-    unsafe {
-        let m: *mut pattern.Pat = mu(s)
-        (*s).mres = (*s).t_void
-        if mi as usize >= pattern.pat_match_count(m) {
-            complain(s)
-            return
-        }
-        let subj: u32 = pattern.pat_m_subj(m, mi)
-        let sty: u32 = expr(s, subj, NONE)
-        // Classify the subject: enum, bool or integer -- anything else is an error.
-        var sj_kind: u32 = SJ_BAD
-        var sj_ei: u32 = NONE
-        if is_error(s, sty) {
-            sj_kind = SJ_BAD
-        } else if types.ty_kind(table(s), sty) == types.K_STRUCT {
-            let ei: u32 = pattern.pat_enum_at_struct(m, types.ty_a(table(s), sty))
-            var fields: Vec[u32] = vec_new[u32]()
-            defer vec_free[u32](&fields)
-            if ei == NONE && tuple_elems(s, types.ty_a(table(s), sty) as usize, &fields) {
-                sj_kind = SJ_TUPLE
-            } else if ei == NONE {
-                var mm3012: [u8; 60] = "'match' works on enums, tuples, integers and bool, not on %t"
-                say(s, ast.expr_pos(tree(s), subj), 1, (&mm3012[0]) as u64, 60, (sty) as u64, 0, 0, 0)
-                sj_kind = SJ_BAD
-            } else {
-                sj_kind = SJ_ENUM
-                sj_ei = ei
-            }
-        } else if is_bool(s, sty) {
-            sj_kind = SJ_BOOL
-        } else if is_int(s, sty) {
-            sj_kind = SJ_INT
-        } else {
-            var mm3013: [u8; 60] = "'match' works on enums, tuples, integers and bool, not on %t"
-            say(s, ast.expr_pos(tree(s), subj), 1, (&mm3013[0]) as u64, 60, (sty) as u64, 0, 0, 0)
-            sj_kind = SJ_BAD
-        }
-        // The expected type of the patterns.
-        var mty: u32 = sty
-        if sj_kind == SJ_ENUM {
-            mty = types.new_ty(table(s), types.K_STRUCT, pattern.pat_e_sidx(m, sj_ei), 0)
-        } else if sj_kind == SJ_BOOL {
-            mty = (*s).t_bool
-        }
-        // 1. Per arm: a scope of its own, check the pattern, check the body.
-        let aoff: u32 = pattern.pat_m_aoff(m, mi)
-        let alen: u32 = pattern.pat_m_alen(m, mi)
-        var ai: u32 = 0
-        let mkind: u32 = pattern.pat_m_kind(m, mi)
-        var arm_ty: u32 = NONE
-        var arm_failed: bool = false
-        while ai < alen {
-            range_on(s)
-            pattern_check(s, pattern.pat_a_pat(m, aoff + ai), mty, sj_kind, sj_ei, true)
-            if mkind == pattern.MK_STMT {
-                block(s, pattern.pat_a_block(m, aoff + ai), true)
-            } else {
-                var want: u32 = hint
-                if arm_ty != NONE {
-                    want = arm_ty
-                }
-                let at: u32 = value_arm(s, pattern.pat_a_block(m, aoff + ai), want)
-                if at != NONE {
-                    if is_error(s, at) {
-                        arm_failed = true
-                    } else if arm_ty == NONE {
-                        arm_ty = at
-                    } else if !types.compatible(table(s), arm_ty, at) {
-                        let tail: u32 = value_tail(s, pattern.pat_a_block(m, aoff + ai))
-                        say(s, ast.expr_pos(tree(s), tail), elen(s, tail), (&MX_ARMS[0]) as u64, MX_ARMS_LEN, arm_ty as u64, at as u64, 0, 0)
-                        arm_failed = true
-                    }
-                }
-            }
-            range_off(s)
-            ai = ai + 1
-        }
-        (*s).mres = (*s).t_void
-        if mkind != pattern.MK_STMT {
-            if arm_failed {
-                (*s).mres = (*s).t_error
-            } else if arm_ty != NONE {
-                (*s).mres = arm_ty
-            } else if hint != NONE {
-                // Every arm leaves: the expression has whatever type is wanted.
-                (*s).mres = hint
-            }
-        }
-        // 2. Reachability: nothing may follow an arm that always matches.
-        var has_catch: bool = false
-        ai = 0
-        while ai < alen {
-            if has_catch {
-                var mm3014: [u8; 23] = "this arm is unreachable"
-                say(s, pattern.pat_mu_pos(m, pattern.pat_a_pat(m, aoff + ai)), 1, (&mm3014[0]) as u64, 23, 0, 0, 0, 0)
-                break
-            }
-            if pattern.pat_irrefutable(m, pattern.pat_a_pat(m, aoff + ai)) {
-                has_catch = true
-            }
-            ai = ai + 1
-        }
-        // 3. COMPLETENESS -- a missing arm is an ERROR (SPEC 6.3).
-        if sj_kind == SJ_BAD {
-            return
-        }
-        if has_catch {
-            return
-        }
-        if sj_kind == SJ_INT {
-            var mm3015: [u8; 77] = "'match' over %t is not exhaustive: an arm for all remaining values is missing"
-            say(s, ast.expr_pos(tree(s), me), 1, (&mm3015[0]) as u64, 77, (sty) as u64, 0, 0, 0)
-            return
-        }
-        if sj_kind == SJ_TUPLE {
-            if !matchcover.tuple_covered(m, aoff, alen) {
-                var mm: [u8; 81] = "'match' over a tuple is not exhaustive: some combination of values is not covered"
-                say(s, ast.expr_pos(tree(s), me), 1, (&mm[0]) as u64, 81, 0, 0, 0, 0)
-            }
-            return
-        }
-        if sj_kind == SJ_BOOL {
-            var has_w: bool = false
-            var has_f: bool = false
-            ai = 0
-            var alts: Vec[u32] = vec_new[u32]()
-            while ai < alen {
-                pattern.pat_alternatives(m, pattern.pat_a_pat(m, aoff + ai), &alts)
-                ai = ai + 1
-            }
-            var k: usize = 0
-            while k < vec_len[u32](&alts) {
-                let pat: u32 = vec_at[u32](&alts, k)
-                if pattern.pat_mu_kind(m, pat) == pattern.MU_BOOL {
-                    if pattern.pat_mu_a(m, pat) == 1 {
-                        has_w = true
-                    } else {
-                        has_f = true
-                    }
-                }
-                k = k + 1
-            }
-            vec_free[u32](&alts)
-            if !has_w && !has_f {
-                var mm3016: [u8; 60] = "'match' is not exhaustive: the arm true and false is missing"
-                say(s, ast.expr_pos(tree(s), me), 1, (&mm3016[0]) as u64, 60, 0, 0, 0, 0)
-            } else if !has_w {
-                var mm3017: [u8; 50] = "'match' is not exhaustive: the arm true is missing"
-                say(s, ast.expr_pos(tree(s), me), 1, (&mm3017[0]) as u64, 50, 0, 0, 0, 0)
-            } else if !has_f {
-                var mm3018: [u8; 51] = "'match' is not exhaustive: the arm false is missing"
-                say(s, ast.expr_pos(tree(s), me), 1, (&mm3018[0]) as u64, 51, 0, 0, 0, 0)
-            }
-            return
-        }
-        // SJ_ENUM: every variant needs an arm whose subpatterns are all
-        // irrefutable.
-        let voff: u32 = pattern.pat_e_voff(m, sj_ei)
-        let vlen: u32 = pattern.pat_e_vlen(m, sj_ei)
-        var v: u32 = 0
-        var missing: u32 = 0
-        rt.buf_clear(&(*s).scratch2)
-        while v < vlen {
-            let vname: u32 = pattern.pat_v_name(m, voff + v)
-            let covered: bool = matchcover.variant_covered(m, aoff, alen, voff + v)
-            if !covered {
-                if missing > 0 {
-                    var sep: [u8; 2] = ", "
-                    rt.buf_push_bytes(&(*s).scratch2, (&sep[0]) as u64, 2)
-                }
-                var cc: [u8; 2] = "::"
-                let en: u32 = pattern.pat_e_name(m, sj_ei)
-                rt.buf_push_bytes(&(*s).scratch2, intern.intern_ptr(names(s), en), intern.intern_length(names(s), en))
-                rt.buf_push_bytes(&(*s).scratch2, (&cc[0]) as u64, 2)
-                rt.buf_push_bytes(&(*s).scratch2, intern.intern_ptr(names(s), vname), intern.intern_length(names(s), vname))
-                missing = missing + 1
-            }
-            v = v + 1
-        }
-        if missing > 0 {
-            let lst: u32 = intern.intern_number(names(s), rt.buf_ptr(&(*s).scratch2), rt.buf_len(&(*s).scratch2)) as u32
-            if missing == 1 {
-                var mm3019: [u8; 56] = "'match' is not exhaustive: the variant %n is not covered"
-                say(s, ast.expr_pos(tree(s), me), 1, (&mm3019[0]) as u64, 56, (lst) as u64, 0, 0, 0)
-            } else {
-                var mm3020: [u8; 58] = "'match' is not exhaustive: the variants %n are not covered"
-                say(s, ast.expr_pos(tree(s), me), 1, (&mm3020[0]) as u64, 58, (lst) as u64, 0, 0, 0)
-            }
-        }
-    }
 }
 
 // -------------------------------------------------------------- statements
@@ -7255,13 +7292,66 @@ fn try_check(s: *mut Sema, e: u32) -> u32 {
             say(s, ast.expr_pos(tree(s), e), 1, (&mm3002[0]) as u64, 88, ((*s).ret) as u64, 0, 0, 0)
             return val
         }
-        if err.error_u_set(fe(s), ru) != err.error_u_set(fe(s), u) {
-            var mm3003: [u8; 79] = "'try' yields errors of the set '%n', the function yields errors of the set '%n'"
-            say(s, ast.expr_pos(tree(s), e), 1, (&mm3003[0]) as u64, 79, (err.error_set_name(fe(s), err.error_u_set(fe(s), u))) as u64, (err.error_set_name(fe(s), err.error_u_set(fe(s), ru))) as u64, 0, 0)
-            return val
+        let outer: u32 = err.error_u_set(fe(s), ru)
+        let inner: u32 = err.error_u_set(fe(s), u)
+        var tag: u32 = 0
+        var at: u64 = 0
+        if outer != inner {
+            let found: u32 = cause_variant(s, outer, inner, &tag, &at)
+            if found != 1 {
+                say_try_sets(s, e, inner, outer, found)
+                return val
+            }
         }
+        err.error_wrap_set(fe(s), e, tag, at)
         err.error_try_set(fe(s), e, u)
         return val
+    }
+}
+
+// How many variants of the set `outer` have the set `inner` as their only
+// payload -- those can carry the cause of a `try`; `tag`/`at` describe one.
+fn cause_variant(s: *mut Sema, outer: u32, inner: u32, tag: *mut u32, at: *mut u64) -> u32 {
+    if !err.error_set_data(fe(s), outer) || !has_mu(s) {
+        return 0
+    }
+    let m: *mut pattern.Pat = mu(s)
+    let ei: u32 = pattern.pat_enum_find(m, err.error_set_name(fe(s), outer))
+    let first: u32 = pattern.pat_e_voff(m, ei)
+    var found: u32 = 0
+    var k: u32 = 0
+    while k < pattern.pat_e_vlen(m, ei) {
+        let vi: u32 = first + k
+        k = k + 1
+        if pattern.pat_v_tlen(m, vi) != 1 {
+            continue
+        }
+        let ri: u32 = pattern.pat_v_roff(m, vi)
+        if err.error_set_of_ty(fe(s), table(s), pattern.pat_rf_ty(m, ri)) == inner {
+            found = found + 1
+            unsafe {
+                *tag = pattern.pat_v_tag(m, vi)
+                *at = pattern.pat_rf_off(m, ri)
+            }
+        }
+    }
+    return found
+}
+
+fn say_try_sets(s: *mut Sema, e: u32, inner: u32, outer: u32, found: u32) {
+    unsafe {
+        let from: u64 = err.error_set_name(fe(s), inner) as u64
+        let to: u64 = err.error_set_name(fe(s), outer) as u64
+        rt.buf_clear(&(*s).dhelp)
+        if found == 0 {
+            var add: [u8; 62] = "add a variant to '%n' that carries the cause, e.g. 'Cause(%n)'"
+            msgfmt.fmt_msg(&(*s).dhelp, (&add[0]) as u64, 62, table(s), names(s), to, from, 0, 0)
+        } else {
+            var pick: [u8; 71] = "several variants of '%n' carry '%n': write 'catch |e| return %n::..(e)'"
+            msgfmt.fmt_msg(&(*s).dhelp, (&pick[0]) as u64, 71, table(s), names(s), to, from, to, 0)
+        }
+        var mm3003: [u8; 79] = "'try' yields errors of the set '%n', the function yields errors of the set '%n'"
+        say(s, ast.expr_pos(tree(s), e), 1, (&mm3003[0]) as u64, 79, from, to, 0, 0)
     }
 }
 
@@ -7318,14 +7408,14 @@ fn error_ctor_check(s: *mut Sema, en: u32, e: u32) -> u32 {
         var ctor_set: u32 = NONE
         var ctor_var: u32 = NONE
         err.error_name_split((*s).feh, names(s), ast.e_a(b, e), &ctor_set, &ctor_var)
-        if cnt > 0 {
-            var mm3006: [u8; 45] = "the error variant '%n::%n' carries no payload"
-            say(s, ast.expr_pos(tree(s), e), 1, (&mm3006[0]) as u64, 45, (ctor_set) as u64, (ctor_var) as u64, 0, 0)
-        }
-        if err.error_ctor_code((*s).feh, names(s), ast.e_a(b, e)) < 0 {
+        if err.error_variant_code(fe(s), err.error_set_find(fe(s), en), ctor_var) == 0 {
             var mm3007: [u8; 34] = "error set '%n' has no variant '%n'"
             say(s, ast.expr_pos(tree(s), e), 1, (&mm3007[0]) as u64, 34, (ctor_set) as u64, (ctor_var) as u64, 0, 0)
             return (*s).t_error
+        }
+        if cnt > 0 {
+            var mm3006: [u8; 45] = "the error variant '%n::%n' carries no payload"
+            say(s, ast.expr_pos(tree(s), e), 1, (&mm3006[0]) as u64, 45, (ctor_set) as u64, (ctor_var) as u64, 0, 0)
         }
         return err.error_set_ty(fe(s), table(s),
             err.error_set_find(fe(s), en))
@@ -7370,6 +7460,13 @@ fn coerce_check(s: *mut Sema, e: u32, want: u32) -> bool {
 
 // Is the expression RECOGNISABLY an error value (`quiet_set`, errors.rs):
 // a variant `E::V` or a variable whose type is an error set.
+// `Set::Variant` without arguments.
+fn is_plain_variant(s: *mut Sema, e: u32) -> bool {
+    let b: *mut ast.Tree = tree(s)
+    return ast.e_kind(b, e) == ast.E_CALL && ast.e_c(b, e) == 0
+    && pattern.pat_is_ctorname(names(s), ast.e_a(b, e))
+}
+
 fn error_quiet_set(s: *mut Sema, e: u32) -> u32 {
     let b: *mut ast.Tree = tree(s)
     let a: u32 = ast.e_kind(b, e)
@@ -7429,10 +7526,10 @@ fn tuple_pattern_arity(s: *mut Sema, nr: u32) -> i64 {
     }
 }
 
-fn defer_jump_in_block(b: *mut ast.Tree, bi: u32, loop_body: bool) -> u32 {
+fn defer_jump_in_block(b: *mut ast.Tree, bi: u32, loops: u32) -> u32 {
     var k: u32 = 0
     while k < ast.b_len(b, bi) {
-        let j: u32 = defer_jump(b, ast.slist_at(b, ast.b_off(b, bi) + k), loop_body)
+        let j: u32 = defer_jump(b, ast.slist_at(b, ast.b_off(b, bi) + k), loops)
         if j != ast.NOTHING {
             return j
         }
@@ -7441,32 +7538,32 @@ fn defer_jump_in_block(b: *mut ast.Tree, bi: u32, loop_body: bool) -> u32 {
     return ast.NOTHING
 }
 
-fn defer_jump(b: *mut ast.Tree, st: u32, loop_body: bool) -> u32 {
+fn defer_jump(b: *mut ast.Tree, st: u32, loops: u32) -> u32 {
     let k: u32 = ast.s_kind(b, st)
     if k == ast.S_RET {
         return st
     }
-    if !loop_body && (k == ast.S_BREAK || k == ast.S_CONT) {
+    if (k == ast.S_BREAK || k == ast.S_CONT) && ast.s_a(b, st) >= loops {
         return st
     }
     if k == ast.S_BLOCK {
-        return defer_jump_in_block(b, ast.s_a(b, st), loop_body)
+        return defer_jump_in_block(b, ast.s_a(b, st), loops)
     }
     if k == ast.S_DEFER || k == ast.S_ERRDEFER {
-        return defer_jump(b, ast.s_a(b, st), loop_body)
+        return defer_jump(b, ast.s_a(b, st), loops)
     }
     if k == ast.S_IF {
-        let j: u32 = defer_jump_in_block(b, ast.s_b(b, st), loop_body)
+        let j: u32 = defer_jump_in_block(b, ast.s_b(b, st), loops)
         if j != ast.NOTHING || ast.s_c(b, st) == ast.NOTHING {
             return j
         }
-        return defer_jump(b, ast.s_c(b, st), loop_body)
+        return defer_jump(b, ast.s_c(b, st), loops)
     }
     if k == ast.S_WHILE {
-        return defer_jump_in_block(b, ast.s_b(b, st), true)
+        return defer_jump_in_block(b, ast.s_b(b, st), loops + 1)
     }
     if k == ast.S_FOR {
-        return defer_jump_in_block(b, ast.s_d(b, st), true)
+        return defer_jump_in_block(b, ast.s_d(b, st), loops + 1)
     }
     return ast.NOTHING
 }
@@ -7505,7 +7602,7 @@ fn say_defer_jump(s: *mut Sema, pos: u64, kind: u32, only_error: bool) {
 
 fn check_defer_jump(s: *mut Sema, inner: u32, only_error: bool) {
     let b: *mut ast.Tree = tree(s)
-    let j: u32 = defer_jump(b, inner, false)
+    let j: u32 = defer_jump(b, inner, 0)
     if j == ast.NOTHING {
         return
     }
@@ -7582,6 +7679,13 @@ fn stmt(s: *mut Sema, i: u32) {
             var_create_m(s, ast.s_a(b, i), t, mu)
             return
         }
+        // HOOK index methods: a write through `a[i]` (indexsugar.fi)
+        if (a == ast.S_ZUW || a == ast.S_ZUWOP || a == ast.S_STEP) && ast.e_kind(b, ast.s_a(b, i)) == ast.E_IDX {
+            if indexsugar.index_stmt(s, i, probe(s, ast.e_a(b, ast.s_a(b, i)))) {
+                stmt(s, i)
+                return
+            }
+        }
         if a == ast.S_ZUW {
             let t: u32 = changed_place(s, ast.s_a(b, i))
             if t == NONE {
@@ -7618,6 +7722,11 @@ fn stmt(s: *mut Sema, i: u32) {
             }
             if (*s).lv_fixed != 0 {
                 say_fixed(s)
+            }
+            // HOOK operator methods: `a += b` on a struct (indexsugar.fi)
+            if indexsugar.compound_stmt(s, i, t) {
+                stmt(s, i)
+                return
             }
             // HOOK ptrarith (round GAPS): `p += n` / `p -= n`.
             if (ast.s_c(b, i) == 0 || ast.s_c(b, i) == 1) && arith_ptr(s, t) {
@@ -7709,7 +7818,7 @@ fn stmt(s: *mut Sema, i: u32) {
         if a == ast.S_RET {
             let w: u32 = (*s).ret
             if ast.s_a(b, i) == ast.NOTHING {
-                if types.ty_kind(table(s), w) != types.K_VOID && !is_error(s, w) {
+                if types.ty_kind(table(s), w) != types.K_VOID && !is_error(s, w) && !is_unit_union(s, w) {
                     var mm1030: [u8; 54] = "'return' without value, a value of type %t is expected"
                     say(s, ast.stmt_pos(b, i), 1, (&mm1030[0]) as u64, 54, (w) as u64, 0, 0, 0)
                 }
@@ -7798,11 +7907,16 @@ fn stmt(s: *mut Sema, i: u32) {
 }
 
 fn block(s: *mut Sema, bi: u32, range_already_open: bool) {
+    block_from(s, bi, 0, range_already_open)
+}
+
+// The statements of `bi` from number `from` on (behind the guard of an arm).
+fn block_from(s: *mut Sema, bi: u32, from: u32, range_already_open: bool) {
     let b: *mut ast.Tree = tree(s)
     if !range_already_open {
         range_on(s)
     }
-    var k: u32 = 0
+    var k: u32 = from
     while k < ast.b_len(b, bi) {
         stmt(s, ast.slist_at(b, ast.b_off(b, bi) + k))
         k = k + 1
@@ -7900,6 +8014,10 @@ fn fmt_target(s: *mut Sema, name: u32, e: u32) -> u32 {
         }
         var step: [u8; 10] = "fmt_number"
         let slen: usize = 10
+        if has_fe(s) && err.error_set_of_ty(fe(s), table(s), t) != NONE {
+            var w7: [u8; 9] = "fmt_shape"
+            return fmt_join(s, p, n - 9, (&w7[0]) as u64, 9)
+        }
         if str_like(s, t) {
             var w1: [u8; 7] = "fmt_str"
             return fmt_join(s, p, n - 9, (&w1[0]) as u64, 7)
@@ -7916,6 +8034,14 @@ fn fmt_target(s: *mut Sema, name: u32, e: u32) -> u32 {
             var w4: [u8; 7] = "fmt_f32"
             return fmt_join(s, p, n - 9, (&w4[0]) as u64, 7)
         }
+        if is_char(s, t) {
+            var w5: [u8; 10] = "fmt_scalar"
+            return fmt_join(s, p, n - 9, (&w5[0]) as u64, 10)
+        }
+        if printany.is_builder_type(table(s), names(s), t) {
+            var w6: [u8; 10] = "fmt_append"
+            return fmt_join(s, p, n - 9, (&w6[0]) as u64, 10)
+        }
         if !is_int(s, t) {
             say_fmt_unshowable(s, e, t, false)
             return NONE
@@ -7930,6 +8056,24 @@ fn fmt_target(s: *mut Sema, name: u32, e: u32) -> u32 {
         }
         return fmt_join(s, p, n - 9, (&step[0]) as u64, slen)
     }
+}
+
+// The step behind `io.show(x)` (printany.fi), picked by the type of `x`; NONE after an error.
+fn show_target(s: *mut Sema, e: u32) -> u32 {
+    let b: *mut ast.Tree = tree(s)
+    let arg: u32 = ast.child_at(b, ast.e_b(b, e))
+    let t: u32 = expr(s, arg, NONE)
+    if is_error(s, t) {
+        return NONE
+    }
+    let name: u32 = printany.step(table(s), names(s), t)
+    if name == NONE {
+        say_noted(s, ast.expr_pos(b, arg), elen(s, arg), "cannot print a value of type %t", t as u64, 0,
+            "integers, bool, char, f32, f64 and str print; for everything else turn it into text yourself")
+    } else if is_int(s, t) {
+        unsafe { vec_push[u32](&(*s).widen, arg) }
+    }
+    return name
 }
 
 // r665 (fmtspec.rs::check_for) -- is this spec valid for the kind of value?
@@ -7964,9 +8108,6 @@ fn fspec_why(kind: u32, spec: u64) -> u32 {
     if kind == 2 {
         if ty != 0 && ty != 110 && !float_ty {
             return 6
-        }
-        if prec != 0 && ty == 0 {
-            return 7
         }
         if ty == 110 && group != 0 {
             return 5
@@ -8004,9 +8145,6 @@ fn say_fspec(s: *mut Sema, e: u32, kind: u32, spec: u64, why: u32) {
         } else if why == 6 {
             var mm3006: [u8; 75] = "in a format spec of an interpolation: format type '%c' does not fit a float"
             say(s, pos, 1, (&mm3006[0]) as u64, 75, (ty) as u64, 0, 0, 0)
-        } else if why == 7 {
-            var mm3007: [u8; 95] = "in a format spec of an interpolation: a float precision needs the type f, e, g or %%: `{x:.2f}`"
-            say(s, pos, 1, (&mm3007[0]) as u64, 95, 0, 0, 0, 0)
         } else if why == 8 {
             var mm3008: [u8; 78] = "in a format spec of an interpolation: format type '%c' does not fit a str/bool"
             say(s, pos, 1, (&mm3008[0]) as u64, 78, (ty) as u64, 0, 0, 0)
@@ -8082,6 +8220,15 @@ fn fmt_spec_target(s: *mut Sema, name: u32, e: u32, n: usize) -> u32 {
             var w4: [u8; 12] = "fmt_spec_f32"
             return fmt_join(s, p, n - 8, (&w4[0]) as u64, 12)
         }
+        if is_char(s, t) {
+            let why: u32 = fspec_why(3, spec)
+            if why != 0 {
+                say_fspec(s, e, 3, spec, why)
+                return NONE
+            }
+            var wc: [u8; 15] = "fmt_spec_scalar"
+            return fmt_join(s, p, n - 8, (&wc[0]) as u64, 15)
+        }
         if !is_int(s, t) {
             say_fmt_unshowable(s, e, t, true)
             return NONE
@@ -8131,18 +8278,7 @@ fn str_operand_bad(s: *mut Sema, t: u32) -> bool {
 }
 
 fn str_is_fmt(s: *mut Sema, t: u32) -> bool {
-    unsafe {
-        let nr: u32 = types.st_name(table(s), types.ty_a(table(s), t) as usize)
-        let it: *mut intern.Interner = names(s)
-        let n: usize = intern.intern_length(it, nr)
-        let ptr: u64 = intern.intern_ptr(it, nr)
-        var fm: [u8; 3] = "Fmt"
-        if n == 3 && rt.mem_eq(ptr, (&fm[0]) as u64, 3) {
-            return true
-        }
-        var sfm: [u8; 5] = "__Fmt"
-        return n >= 5 && rt.mem_eq(ptr + (n - 5) as u64, (&sfm[0]) as u64, 5)
-    }
+    return printany.is_builder_type(table(s), names(s), t)
 }
 
 fn fmt_builder_node(s: *mut Sema, e: u32, t: u32) -> bool {
@@ -8237,6 +8373,9 @@ fn sema_run(s: *mut Sema) {
         //    `__eu#<n>` placeholders.
         var fe_so_far: usize = 0
         if has_fe(s) {
+            if has_mu(s) {
+                err.error_pat(fe(s), (*s).mu)
+            }
             err.error_register((*s).feh, table(s), names(s))
             types.types_error_set(table(s), (*s).feh)
         }
@@ -8270,7 +8409,13 @@ fn sema_run(s: *mut Sema) {
         }
         // 1. Struct layout and function signatures -- the same computation as
         //    in `types.fi`, here once for everything.
-        types.types_resolve(table(s), b, names(s))
+        types.types_resolve_structs(table(s), b, names(s))
+        // Enum layouts, before any signature can ask for their size
+        // (`layout_enums` in stage 0).
+        if has_mu(s) {
+            pattern.pat_layout(mu(s), table(s), b, names(s))
+        }
+        types.types_resolve_signatures(table(s), b, names(s))
         if types.types_unknown(table(s)) != 0 {
             let ute: u32 = types.types_unknown_first(table(s))
             var mu1: [u8; 17] = "unknown type '%n'"
@@ -8317,11 +8462,8 @@ fn sema_run(s: *mut Sema) {
             // unknown sets, unions used as a field type).
             fe_so_far = drain_reg(s, err.error_regerr(fe(s)), fe_so_far)
         }
-        // 1b. Enums: record the LAYOUTS -- after the struct layout of the
-        //    handwritten structs and before any use (`layout_enums` in
-        //    stage 0). Errors from that count too.
+        // 1b. Errors from the enum layouts count too.
         if has_mu(s) {
-            pattern.pat_layout(mu(s), table(s), b, names(s))
             mu_so_far = drain_reg(s, pattern.pat_regerr(mu(s)), mu_so_far)
         }
         // 1c. gc classes: work out the field layout -- only here are the structs
@@ -8538,7 +8680,7 @@ fn sema_run(s: *mut Sema) {
                 i = i + 1
                 continue
             }
-            (*s).ret = types.ret_ty_the_func(table(s), i)
+            (*s).ret = body_ret(s, i)
             range_on(s)
             var k: u32 = 0
             while k < ast.fn_plen(b, i) {
@@ -8603,19 +8745,22 @@ fn sema_run(s: *mut Sema) {
             sendcheck.send_check(s as u64)
         }
         let mf: usize = moves.moves_check(s as u64, (*s).it)
+        var bf: usize = 0
         var mk: usize = 0
         while mk < mf {
             count_error(s)
             mk = mk + 1
         }
         if (*s).borrow_level != borrow.LEVEL_OFF {
-            let bf: usize = borrow.borrow_check(s as u64, (*s).it)
+            bf = borrow.borrow_check(s as u64, (*s).it)
             var bk: usize = 0
             while bk < bf {
                 count_error(s)
                 bk = bk + 1
             }
         }
+        diag.diag_print_footer(ef + mf + bf)
+        if (*s).race_mode != racecheck.RACE_OFF && (*s).err == 0 { racecheck.race_check(s as u64, (*s).race_mode) }
         // r717: the defaults are consumed here, the last stage that binds calls to
         // them (mono.fi keeps them): later printers must not show them.
         var dq: usize = 0

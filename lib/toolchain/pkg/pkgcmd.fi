@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: MPL-2.0
+// The package commands of the `firn` driver. `dispatch` is the only entry;
+// `ensure` is what `build`, `run` and `test` call before they compile.
+import std.fs
+import std.io
+import std.pystr
+import toolchain.tcargs
+import toolchain.tcpaths
+import toolchain.pkg.pkgsys
+import toolchain.pkg.pkgname
+import toolchain.pkg.pkgmanifest
+import toolchain.pkg.pkgdeps
+import toolchain.pkg.pkgpin
+import toolchain.pkg.pkgindex
+import toolchain.pkg.pkgpublish
+import toolchain.pkg.pkgfetch
+import toolchain.pkg.pkgtree
+
+export { dispatch, ensure, usage, NOT_A_PACKAGE_COMMAND }
+
+// Not an exit code a command can produce.
+const NOT_A_PACKAGE_COMMAND: i32 = -1000
+const HERE: str = "."
+
+fn usage() -> str {
+    return "  add NAME[@REQ]                  dependency from the package index (FIRN_REGISTRY)\n"
+    +"  add NAME PATH|GITURL [REF]      path or git dependency\n"
+    +"  remove NAME | deps [update [NAME]]\n"
+    +"  fetch [--locked] [--offline] | verify | tree\n"
+    +"  search [TEXT] | publish [DIR] | yank NAME VERSION\n"
+}
+
+fn needs_project() -> i32 {
+    return pkgsys.fail("no ./firn.package here (run inside a project; firn new NAME)")
+}
+
+fn ignore_checkouts() {
+    let text: str = tcpaths.read_text(".gitignore")
+    var lines: Vec[str] = vec_new[str]()
+    pystr.splitlines(text, &lines)
+    var present: bool = false
+    for i in 0..tcargs.count(&lines) {
+        present = present || tcargs.arg(&lines, i) == "/.firn/"
+    }
+    vec_free[str](&lines)
+    if !present {
+        let sep: str = if text.length() > 0 && !pystr.endswith(text, "\n") { "\n" } else { "" }
+        let written: bool = pkgsys.write_text(".gitignore", text + sep + "/.firn/\n")
+    }
+}
+
+// Why `name` cannot become a new dependency of the project here, or "".
+fn new_dependency_problem(name: str) -> str {
+    if !pkgname.name_ok(name) {
+        return "bad package name '" + name + "': " + pkgname.name_rule()
+    }
+    var m: pkgmanifest.Manifest = pkgmanifest.read(HERE)
+    let taken: bool = pkgmanifest.find_needs(&m, name)
+    vec_free[pkgmanifest.Needs](&m.needs)
+    if taken {
+        return "'" + name + "' is already a dependency (edit firn.package to change it)"
+    }
+    return ""
+}
+
+// Writes the needs line, fetches what the new dependency needs itself and only then reports
+// success: a reader that stops at this line must find the work done.
+fn record(name: str, path: str, version: str, report: str) -> i32 {
+    if !pkgmanifest.append_needs(HERE, name, path, version) {
+        return pkgsys.fail("cannot write " + pkgmanifest.MANIFEST)
+    }
+    if fs.is_file(pkgsys.join(path, pkgdeps.DEPS_FILE)) {
+        let code: i32 = pkgfetch.fetch(HERE, false, true)
+        if code != 0 {
+            return code
+        }
+    }
+    pkgsys.say(report)
+    return 0
+}
+
+fn add_path(name: str, path: str) -> i32 {
+    if !pkgmanifest.exists(path) {
+        return pkgsys.fail("'" + path + "' has no firn.package")
+    }
+    let m: pkgmanifest.Manifest = pkgmanifest.read(path)
+    let note: str = "added needs " + name + " " + path + (if m.version.length() > 0 { " " + m.version } else { "" })
+    return record(name, path, m.version, note)
+}
+
+fn add_git(name: str, url: str, reference: str) -> i32 {
+    if !pkgname.url_ok(url) {
+        return pkgsys.fail("unsupported git URL: " + url)
+    }
+    if reference.length() > 0 && !pkgname.ref_ok(reference) {
+        return pkgsys.fail("bad ref: " + reference)
+    }
+    let p: pkgpin.Pinned = pkgpin.pin(HERE, name, url, if reference.length() == 0 { pkgdeps.NO_VALUE } else { reference })
+    if p.err.length() > 0 {
+        return pkgsys.fail(p.err)
+    }
+    ignore_checkouts()
+    pkgsys.say("pinned " + name + " " + pkgsys.short_rev(p.rev) + " sha256:" + pkgsys.short_rev(p.hash))
+    let path: str = pkgdeps.DEPS_DIR + "/" + name
+    let note: str = "added needs " + name + " " + path + (if p.version.length() > 0 { " " + p.version } else { "" })
+    return record(name, path, p.version, note)
+}
+
+// Pins the highest release of the index that matches; the row keeps `@REQ` for later updates.
+fn pin_from_index(name: str, requirement: str, version: *mut str) -> str {
+    let index: pkgindex.Index = pkgindex.open_index()
+    if index.err.length() > 0 {
+        return index.err
+    }
+    var release: pkgindex.Release = pkgindex.Release { version: "", url: "", rev: "", hash: "", yanked: false }
+    let why: str = pkgindex.resolve(index.dir, name, requirement, &release)
+    if why.length() > 0 {
+        return why
+    }
+    let p: pkgpin.Pinned = pkgpin.pin(HERE, name, release.url, release.rev)
+    if p.err.length() > 0 {
+        return p.err
+    }
+    if p.hash != release.hash {
+        let dropped: bool = pkgdeps.drop(HERE, name)
+        let removed: bool = fs.remove_tree(pkgdeps.checkout_of(HERE, name)) catch false
+        return "checksum mismatch for " + name + " " + release.version + ": registry says " + pkgsys.short_rev(release.hash)
+        +", checkout is " + pkgsys.short_rev(p.hash)
+    }
+    // Blanks would split the column, commas mean the same.
+    let stored: str = "@" + pystr.replace(pystr.replace(requirement, ", ", ","), " ", ",")
+    let row: pkgdeps.Row = pkgdeps.Row { name: name, url: release.url, reference: stored, rev: release.rev, hash: release.hash }
+    if !pkgdeps.put(HERE, &row) {
+        return "cannot write " + pkgdeps.DEPS_FILE
+    }
+    unsafe {
+        *version = release.version
+    }
+    return ""
+}
+
+// A module of the installed library needs no dependency.
+fn bundled(name: str, lib_dir: str) -> bool {
+    let rel: str = pystr.replace(name, ".", "/")
+    if lib_dir.length() == 0 || pystr.contains(name, "/") || pystr.contains(name, "\\") {
+        return false
+    }
+    return fs.is_file(pkgsys.join(lib_dir, rel + ".fi")) || fs.is_dir(pkgsys.join(lib_dir, rel))
+}
+
+fn add_registry(spec: str, lib_dir: str) -> i32 {
+    var name: str = spec
+    var requirement: str = "*"
+    let at: i64 = pystr.find(spec, "@")
+    if at >= 0 {
+        name = spec.part(0, at as usize)
+        requirement = spec.part(at as usize + 1, spec.length() - at as usize - 1)
+    }
+    if bundled(name, lib_dir) {
+        pkgsys.say(name + " ships with Firn (lib/" + pystr.replace(name, ".", "/") + "): no 'firn add' needed, write: import " + name)
+        return 0
+    }
+    if !pkgmanifest.exists(HERE) {
+        return needs_project()
+    }
+    let problem: str = new_dependency_problem(name)
+    if problem.length() > 0 {
+        return pkgsys.fail(problem)
+    }
+    var version: str = ""
+    let why: str = pin_from_index(name, requirement, &version)
+    if why.length() > 0 {
+        return pkgsys.fail(why)
+    }
+    ignore_checkouts()
+    let note: str = "added needs " + name + " " + version + " from registry (requirement " + requirement + ")"
+    return record(name, pkgdeps.DEPS_DIR + "/" + name, version, note)
+}
+
+fn cmd_add(v: *mut Vec[str], lib_dir: str) -> i32 {
+    let name: str = tcargs.positional(v, 0)
+    let source: str = tcargs.positional(v, 1)
+    if name.length() == 0 {
+        return pkgsys.fail("usage: firn add NAME[@REQ] | NAME PATH|GITURL [REF]")
+    }
+    if source.length() == 0 {
+        return add_registry(name, lib_dir)
+    }
+    if !pkgmanifest.exists(HERE) {
+        return needs_project()
+    }
+    let problem: str = new_dependency_problem(name)
+    if problem.length() > 0 {
+        return pkgsys.fail(problem)
+    }
+    if pystr.contains(source, "://") || pystr.startswith(source, "git@") || pystr.endswith(source, ".git") {
+        return add_git(name, source, tcargs.positional(v, 2))
+    }
+    return add_path(name, source)
+}
+
+fn cmd_remove(name: str) -> i32 {
+    if !pkgmanifest.exists(HERE) {
+        return needs_project()
+    }
+    if !pkgname.name_ok(name) {
+        return pkgsys.fail("usage: firn remove NAME")
+    }
+    var m: pkgmanifest.Manifest = pkgmanifest.read(HERE)
+    let listed: bool = pkgmanifest.find_needs(&m, name)
+    vec_free[pkgmanifest.Needs](&m.needs)
+    if !listed {
+        return pkgsys.fail("'" + name + "' is not a dependency")
+    }
+    if !pkgmanifest.remove_needs(HERE, name) || !pkgdeps.drop(HERE, name) {
+        return pkgsys.fail("cannot remove '" + name + "'")
+    }
+    let removed: bool = fs.remove_tree(pkgdeps.checkout_of(HERE, name)) catch false
+    pkgsys.say("removed " + name)
+    return 0
+}
+
+// Resolves one row again and says whether the commit moved.
+fn update_row(r: *pkgdeps.Row) -> str {
+    unsafe {
+        var rev: str = ""
+        if pystr.startswith((*r).reference, "@") {
+            var version: str = ""
+            let why: str = pin_from_index((*r).name, (*r).reference.part(1, (*r).reference.length() - 1), &version)
+            if why.length() > 0 {
+                return why
+            }
+            var rows: pkgdeps.Rows = pkgdeps.read(HERE)
+            rev = (*vec_elem_ptr[pkgdeps.Row](&rows.list, pkgdeps.find(&rows, (*r).name))).rev
+            vec_free[pkgdeps.Row](&rows.list)
+        } else {
+            let p: pkgpin.Pinned = pkgpin.pin(HERE, (*r).name, (*r).url, (*r).reference)
+            if p.err.length() > 0 {
+                return p.err
+            }
+            rev = p.rev
+        }
+        if rev == (*r).rev {
+            pkgsys.say("unchanged " + (*r).name + " " + pkgsys.short_rev(rev))
+        } else {
+            pkgsys.say("updated   " + (*r).name + " " + pkgsys.short_rev((*r).rev) + " -> " + pkgsys.short_rev(rev))
+        }
+        return ""
+    }
+}
+
+fn cmd_update(only: str) -> i32 {
+    var rows: pkgdeps.Rows = pkgdeps.read(HERE)
+    if rows.err.length() > 0 {
+        return pkgsys.fail(rows.err)
+    }
+    if vec_len[pkgdeps.Row](&rows.list) == 0 {
+        return pkgsys.fail("no " + pkgdeps.DEPS_FILE + " -- nothing to update")
+    }
+    if only.length() > 0 && pkgdeps.find(&rows, only) == vec_len[pkgdeps.Row](&rows.list) {
+        return pkgsys.fail("'" + only + "' is not a git dependency")
+    }
+    var problem: str = ""
+    var i: usize = 0
+    while problem.length() == 0 && i < vec_len[pkgdeps.Row](&rows.list) {
+        let r: *mut pkgdeps.Row = vec_elem_ptr[pkgdeps.Row](&rows.list, i)
+        unsafe {
+            if only.length() == 0 || (*r).name == only {
+                problem = update_row(r)
+            }
+        }
+        i = i + 1
+    }
+    vec_free[pkgdeps.Row](&rows.list)
+    if problem.length() > 0 {
+        return pkgsys.fail(problem)
+    }
+    return pkgfetch.fetch(HERE, false, true)
+}
+
+fn list_needs() {
+    var m: pkgmanifest.Manifest = pkgmanifest.read(HERE)
+    for i in 0..vec_len[pkgmanifest.Needs](&m.needs) {
+        let n: *mut pkgmanifest.Needs = vec_elem_ptr[pkgmanifest.Needs](&m.needs, i)
+        unsafe {
+            pkgsys.say(pystr.ljust((*n).name, 16, ' ') + " " + pystr.ljust((*n).path, 28, ' ') + " " + (*n).version)
+        }
+    }
+    vec_free[pkgmanifest.Needs](&m.needs)
+}
+
+fn cmd_deps(v: *mut Vec[str]) -> i32 {
+    if !pkgmanifest.exists(HERE) {
+        return needs_project()
+    }
+    if tcargs.positional(v, 0) == "update" {
+        return cmd_update(tcargs.positional(v, 1))
+    }
+    if tcargs.positional(v, 0).length() > 0 {
+        return pkgsys.fail("usage: firn deps [update [NAME]]")
+    }
+    list_needs()
+    var rows: pkgdeps.Rows = pkgdeps.read(HERE)
+    for i in 0..vec_len[pkgdeps.Row](&rows.list) {
+        let r: *mut pkgdeps.Row = vec_elem_ptr[pkgdeps.Row](&rows.list, i)
+        unsafe {
+            pkgsys.say("git  " + pystr.ljust((*r).name, 12, ' ') + " " + (*r).url + " ref=" + (*r).reference
+                +" rev=" + pkgsys.short_rev((*r).rev) + " sha256=" + pkgsys.short_rev((*r).hash))
+        }
+    }
+    vec_free[pkgdeps.Row](&rows.list)
+    return if rows.err.length() > 0 { pkgsys.fail(rows.err) } else { 0 }
+}
+
+fn cmd_search(text: str) -> i32 {
+    let index: pkgindex.Index = pkgindex.open_index()
+    if index.err.length() > 0 {
+        return pkgsys.fail(index.err)
+    }
+    var names: Vec[str] = vec_new[str]()
+    pkgindex.names(index.dir, &names)
+    for i in 0..tcargs.count(&names) {
+        let name: str = tcargs.arg(&names, i)
+        if pystr.contains(name, text) {
+            show_hit(index.dir, name)
+        }
+    }
+    vec_free[str](&names)
+    return 0
+}
+
+fn show_hit(index_dir: str, name: str) {
+    var all: pkgindex.Releases = pkgindex.releases(index_dir, name)
+    var latest: str = ""
+    var count: usize = 0
+    for i in 0..vec_len[pkgindex.Release](&all.list) {
+        let r: *mut pkgindex.Release = vec_elem_ptr[pkgindex.Release](&all.list, i)
+        unsafe {
+            if !(*r).yanked {
+                count = count + 1
+            }
+        }
+    }
+    var top: pkgindex.Release = pkgindex.Release { version: "", url: "", rev: "", hash: "", yanked: false }
+    if count > 0 && pkgindex.resolve(index_dir, name, "*", &top).length() == 0 {
+        latest = top.version
+    }
+    if count > 0 {
+        pkgsys.say(pystr.ljust(name, 20, ' ') + " " + latest + " (" + f"{count}" + " versions)")
+    }
+    vec_free[pkgindex.Release](&all.list)
+}
+
+fn cmd_fetch(v: *mut Vec[str]) -> i32 {
+    if !pkgmanifest.exists(HERE) {
+        return needs_project()
+    }
+    if tcargs.flag(v, "--offline") {
+        pkgsys.go_offline()
+    }
+    return pkgfetch.fetch(HERE, tcargs.flag(v, "--locked"), tcargs.flag(v, "--quiet"))
+}
+
+fn graph_command(cmd: str) -> i32 {
+    if !pkgmanifest.exists(HERE) {
+        return needs_project()
+    }
+    return if cmd == "tree" { pkgtree.tree(HERE) } else { pkgfetch.verify(HERE) }
+}
+
+fn dispatch(cmd: str, v: *mut Vec[str], lib_dir: str) -> i32 {
+    if cmd == "add" { return cmd_add(v, lib_dir) }
+    if cmd == "remove" { return cmd_remove(tcargs.positional(v, 0)) }
+    if cmd == "deps" { return cmd_deps(v) }
+    if cmd == "fetch" { return cmd_fetch(v) }
+    if cmd == "tree" || cmd == "verify" { return graph_command(cmd) }
+    if cmd == "search" { return cmd_search(tcargs.positional(v, 0)) }
+    if cmd == "publish" {
+        let dir: str = tcargs.positional(v, 0)
+        return pkgpublish.publish(if dir.length() == 0 { HERE } else { dir })
+    }
+    if cmd == "yank" {
+        if tcargs.positional(v, 1).length() == 0 {
+            return pkgsys.fail("usage: firn yank NAME VERSION")
+        }
+        return pkgpublish.yank(tcargs.positional(v, 0), tcargs.positional(v, 1))
+    }
+    return NOT_A_PACKAGE_COMMAND
+}
+
+// Brings the dependencies of the project in `dir` up to date. "have" lines stay silent.
+fn ensure(dir: str) -> i32 {
+    if !pkgmanifest.exists(dir) {
+        return 0
+    }
+    return pkgfetch.fetch(dir, false, true)
+}

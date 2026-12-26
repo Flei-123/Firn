@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/racecheck.fi -- `--race=warn|error|off`: a `static mut` of the program that two
+// threads can reach while one of them writes it (docs/THREADS.md). racewalk.fi records who
+// touches which static, this file decides which of them are races.
+// Twin of compiler/src/race/{mod,verdict}.rs.
+
+import vec
+import ast
+import sema
+import racewalk
+
+export { RACE_OFF, RACE_WARN, RACE_ERROR, race_check }
+
+const RACE_OFF: u32 = 0
+const RACE_WARN: u32 = 1
+const RACE_ERROR: u32 = 2
+
+const NONE: u32 = 4294967295
+
+fn race_check(sm: u64, mode: u32) {
+    unsafe {
+        let s: *mut sema.Sema = sm as *mut sema.Sema
+        var watched: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&watched)
+        own_statics(s, &watched)
+        if vec_len[u32](&watched) == 0 { return }
+        var found: racewalk.Found = racewalk.found_new()
+        defer racewalk.found_free(&found)
+        racewalk.race_walk(s, &watched, &found)
+        report(s, mode, &watched, &found)
+    }
+}
+
+// The `static mut` declarations of the program's own files.
+fn own_statics(s: *mut sema.Sema, out: *mut Vec[u32]) {
+    unsafe {
+        let b: *mut ast.Tree = sema.sema_tree(s)
+        for i in 0 as usize..ast.static_count(b) {
+            if ast.static_mut(b, i) && sema.sema_user_file(s, ast.pos_file(ast.static_pos(b, i))) {
+                vec_push[u32](out, ast.static_name(b, i))
+            }
+        }
+    }
+}
+
+// The write to point at when the static `name` is raced, 0 when it is not: a writing thread
+// beside another instance or beside `main`, or `main` writing while threads that reach it run.
+fn racing_write(found: *mut racewalk.Found, name: u32) -> u64 {
+    unsafe {
+        var threads: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&threads)
+        var thread_write: u64 = 0
+        var main_write: u64 = 0
+        var main_beside: bool = false
+        for i in 0 as usize..vec_len[u32](&(*found).name) {
+            if vec_at[u32](&(*found).name, i) != name { continue }
+            let t: u32 = vec_at[u32](&(*found).thread, i)
+            let writes: bool = vec_at[u8](&(*found).write, i) != 0
+            let concurrent: bool = vec_at[u8](&(*found).concurrent, i) != 0
+            if t == 0 {
+                if concurrent { main_beside = true }
+                if concurrent && writes && main_write == 0 { main_write = vec_at[u64](&(*found).pos, i) }
+                continue
+            }
+            if !has(&threads, t) { vec_push[u32](&threads, t) }
+            if writes && thread_write == 0 { thread_write = vec_at[u64](&(*found).pos, i) }
+        }
+        var instances: u32 = 0
+        for k in 0 as usize..vec_len[u32](&threads) {
+            instances = instances + vec_at[u32](&(*found).instances, vec_at[u32](&threads, k) as usize - 1)
+        }
+        if thread_write != 0 && (instances >= 2 || main_beside) { return thread_write }
+        if vec_len[u32](&threads) == 0 { return 0 }
+        return main_write
+    }
+}
+
+fn has(v: *mut Vec[u32], x: u32) -> bool {
+    for i in 0 as usize..vec_len[u32](v) {
+        if vec_at[u32](v, i) == x { return true }
+    }
+    return false
+}
+
+// In the order of the source, as stage 0 prints them.
+fn report(s: *mut sema.Sema, mode: u32, watched: *mut Vec[u32], found: *mut racewalk.Found) {
+    var at: Vec[u64] = vec_new[u64]()
+    defer vec_free[u64](&at)
+    let n: usize = vec_len[u32](watched)
+    for i in 0 as usize..n { vec_push[u64](&at, racing_write(found, vec_at[u32](watched, i))) }
+    var left: usize = n
+    while left > 0 {
+        var best: u32 = NONE
+        for i in 0 as usize..n {
+            let p: u64 = vec_at[u64](&at, i)
+            if p != 0 && (best == NONE || p < vec_at[u64](&at, best as usize)) { best = i as u32 }
+        }
+        if best == NONE { return }
+        sema.sema_race_report(s, vec_at[u64](&at, best as usize), vec_at[u32](watched, best as usize), mode == RACE_ERROR)
+        vec_set[u64](&at, best as usize, 0)
+        left = left - 1
+    }
+}

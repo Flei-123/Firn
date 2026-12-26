@@ -1,0 +1,101 @@
+// expect_exit: 0
+// 100,000 races and time limits leave nothing behind: no timer, no descriptor
+// watch, no memory. The losers wait on a timer or on a socket.
+import async.fut
+import async.loop
+
+static mut detached: u64 = 0
+// one socket wait at a time: the watch of the running one
+static mut watch: u64 = 0
+
+fn readable(l: *mut loop.Loop, ud: u64, events: u32) {
+    unsafe {
+        fut.fut_set[i32](ud as Fut[i32], 1)
+    }
+}
+
+fn stop_watching(ud: u64) {
+    unsafe {
+        loop.watch_del(fut.ambient(), watch)
+        detached += 1
+    }
+}
+
+// a hand-made future over a descriptor: the adapter deregisters itself on cancel
+fn readable_on(fd: i32) -> Fut[i32] {
+    unsafe {
+        let f: Fut[i32] = fut.fut_new[i32]()
+        watch = loop.watch_add(fut.ambient(), fd, loop.EV_READ, readable, f as u64)
+        fut.on_cancel[i32](f, stop_watching, 0)
+        return f
+    }
+}
+
+async fn now(n: i32) -> i32 {
+    return n
+}
+
+async fn on_socket(fd: i32) -> i32 {
+    return readable_on(fd).await
+}
+
+async fn forever() -> i32 {
+    fut.sleep(1000000).await
+    return 0
+}
+
+// resident pages of this process
+fn pages() -> u64 {
+    unsafe {
+        var path: [u8; 17] = "/proc/self/statm\0"
+        var text: [u8; 128] = [0 as u8; 128]
+        let fd: i64 = syscall(2, (&path[0]) as i64, 0, 0, 0, 0, 0)
+        let n: i64 = syscall(0, fd, (&text[0]) as i64, 127, 0, 0, 0)
+        let closed: i64 = syscall(3, fd, 0, 0, 0, 0, 0)
+        var i: usize = 0
+        while i < n as usize && text[i] != ' ' as u8 { i += 1 }
+        i += 1
+        var v: u64 = 0
+        while i < n as usize && text[i] != ' ' as u8 {
+            v = v * 10 + (text[i] - '0' as u8) as u64
+            i += 1
+        }
+        return v
+    }
+}
+
+async fn round(fd: i32, n: i32) -> bool {
+    for i in 0..n {
+        if fut.race(forever(), now(i)).await != i { return false }
+        if fut.race(on_socket(fd), now(i)).await != i { return false }
+        if fut.timeout(0, forever()).await.is_some() { return false }
+        let both = fut.join(now(i), now(2)).await
+        let (x, y) = both
+        if x != i || y != 2 { return false }
+    }
+    return true
+}
+
+async fn main() -> i32 {
+    var fds: [i32; 2] = [0 as i32; 2]
+    unsafe {
+        // socketpair(AF_UNIX, SOCK_STREAM, 0, fds): nothing is ever written
+        if syscall(53, 1, 1, 0, (&fds[0]) as i64, 0, 0) != 0 { return 1 }
+    }
+    let l = fut.ambient()
+    if !round(fds[0], 2000).await { return 2 }
+    let early = pages()
+    if !round(fds[0], 100000).await { return 3 }
+    let grown = pages() - early
+    if loop.timer_count(l) != 0 { return 4 }
+    if loop.watch_count(l) != 0 { return 5 }
+    unsafe {
+        if detached != 102000 { return 6 }
+    }
+    // 4 KiB pages; a leak of one block per round would be 100,000 of them
+    if grown > 512 {
+        println(f"grown by {grown} pages")
+        return 7
+    }
+    return 0
+}

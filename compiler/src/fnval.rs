@@ -250,7 +250,7 @@ pub(crate) fn hook_primary(p: &mut Parser) -> Option<Expr> {
     let mut body = p.block("of a closure");
     p.cur_ret = saved_ret;
     p.no_struct_lit = saved;
-    p.finish_body(&ref_params, &mut body);
+    p.finish_body(&ref_params, &mut body, ret.as_ref());
     let span = Parser::join(start, body.span);
     let d = LambdaDecl { id: next_id(), heap, params, ret, body, span };
     Some(p.mk(span, ExprKind::Lambda(Box::new(d))))
@@ -344,6 +344,7 @@ pub(crate) fn closure_params(d: &LambdaDecl) -> Vec<Param> {
         name: ENV_PARAM.to_string(),
         ty: TypeExpr::Ptr {
             mutable: true,
+            reference: false,
             inner: Box::new(TypeExpr::Named("u8".to_string(), d.span)),
             span: d.span,
         },
@@ -416,7 +417,7 @@ fn walk_stmt(s: &crate::ast::Stmt, out: &mut Vec<LambdaDecl>) {
         Stmt::Defer(inner, _, _) => walk_stmt(inner, out),
         Stmt::Expr(e) => walk_expr(e, out),
         Stmt::Block(b) => walk_block(b, out),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 
@@ -490,6 +491,12 @@ pub(crate) fn lower_closure_value(
     if info.storage == Storage::Frame {
         let rec = lo.alloca(info.size, info.align);
         fill_record(lo, rec, d, &info, span)?;
+        return Some(rec);
+    }
+    if info.storage == Storage::Thread {
+        let rec = crate::thread_closure::alloc_record(lo, info.size);
+        fill_record(lo, rec, d, &info, span)?;
+        crate::thread_closure::publish_record(lo, rec, info.size);
         return Some(rec);
     }
     let p = alloc_record(lo, &info);

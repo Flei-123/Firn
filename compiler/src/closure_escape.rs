@@ -95,7 +95,8 @@ impl<'a> Params<'a> {
             for (at, sep) in f.name.match_indices(crate::impls::SEP) {
                 p.by_method.entry(&f.name[at + sep.len()..]).or_default().push(i);
             }
-            if f.extern_info.is_none() && f.params.iter().any(|q| is_fn(&q.ty)) {
+            // an `async fn` keeps its arguments in the coroutine, beyond the call
+            if f.extern_info.is_none() && !crate::asyncfn::is_async(f) && f.params.iter().any(|q| is_fn(&q.ty)) {
                 p.kept.insert(i, f.params.iter().map(|q| is_fn(&q.ty)).collect());
             }
         }
@@ -265,7 +266,7 @@ impl<'a> Walk<'a> {
             Stmt::Defer(inner, _, _) => self.stmt(inner),
             Stmt::Expr(e) => self.expr(e),
             Stmt::Block(b) => self.block(b),
-            Stmt::Return { value: None, .. } | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+            Stmt::Return { value: None, .. } | Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
         }
     }
 

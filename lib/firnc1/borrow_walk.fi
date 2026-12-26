@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MPL-2.0
+// Statements and blocks in execution order. Twin of the statement part of
+// compiler/src/borrowcheck/flow.rs.
+
+import vec
+import ast
+import borrow_state
+import borrow_cx
+import borrow_views
+import borrow_assign
+import borrow_scope
+import borrow_expr
+import borrow_loops
+
+export { block, scoped, stmt }
+
+const NOTHING: u32 = 4294967295
+// the width of the keyword `return`
+const RETURN_LEN: u32 = 6
+
+// Returns true when control surely leaves the block early.
+fn block(x: *mut borrow_cx.Cx, bi: u32, st: *mut Vec[u64]) -> bool {
+    return scoped(x, bi, NOTHING, st)
+}
+
+// Walks a block whose value is `tail` and ends its locals.
+fn scoped(x: *mut borrow_cx.Cx, bi: u32, tail: u32, st: *mut Vec[u64]) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let mark: usize = vec_len[u64](&(*(*x).frame).pending)
+        var own: Vec[u32] = vec_new[u32]()
+        var leaves: bool = false
+        var k: u32 = 0
+        while k < ast.b_len(b, bi) {
+            let s: u32 = ast.slist_at(b, ast.b_off(b, bi) + k)
+            if ast.s_kind(b, s) == ast.S_LET || ast.s_kind(b, s) == ast.S_VAR {
+                vec_push[u32](&own, ast.s_a(b, s))
+            }
+            if stmt(x, s, st) {
+                leaves = true
+            }
+            k = k + 1
+        }
+        if !leaves {
+            borrow_scope.hold_tail(x, tail, st)
+            borrow_scope.run_deferred(x, st, mark)
+        }
+        while vec_len[u64](&(*(*x).frame).pending) > mark {
+            vec_pop[u64](&(*(*x).frame).pending)
+        }
+        var i: usize = 0
+        while i < vec_len[u32](&own) {
+            borrow_scope.expire(x, vec_at[u32](&own, i), ast.block_end(b, bi), st)
+            i = i + 1
+        }
+        vec_free[u32](&own)
+        return leaves
+    }
+}
+
+fn let_stmt(x: *mut borrow_cx.Cx, s: u32, st: *mut Vec[u64]) {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    borrow_expr.expr(x, ast.s_c(b, s), st)
+    borrow_assign.declare(x, ast.s_a(b, s), ast.s_c(b, s))
+    borrow_assign.bind(x, ast.s_a(b, s), ast.s_c(b, s), st)
+}
+
+fn assign(x: *mut borrow_cx.Cx, target: u32, value: u32, st: *mut Vec[u64]) {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    borrow_expr.expr(x, value, st)
+    let k: u32 = ast.e_kind(b, target)
+    if k == ast.E_ID {
+        borrow_assign.bind(x, ast.e_a(b, target), value, st)
+        return
+    }
+    // Overwriting a stale field is fine; only what leads there is read.
+    if k == ast.E_FIELD {
+        if borrow_expr.is_pointer(x, ast.e_a(b, target)) {
+            borrow_expr.expr(x, ast.e_a(b, target), st)
+        }
+    } else if k == ast.E_UN && ast.e_a(b, target) == borrow_state.U_DEREF {
+        borrow_expr.expr(x, ast.e_b(b, target), st)
+    } else {
+        borrow_expr.expr(x, target, st)
+    }
+    borrow_assign.store(x, target, value, st)
+}
+
+fn branch(x: *mut borrow_cx.Cx, s: u32, st: *mut Vec[u64]) -> bool {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    borrow_expr.expr(x, ast.s_a(b, s), st)
+    var a: Vec[u64] = vec_new[u64]()
+    borrow_state.state_copy(st, &a)
+    let then_leaves: bool = block(x, ast.s_b(b, s), &a)
+    var else_leaves: bool = false
+    if ast.s_c(b, s) != NOTHING {
+        else_leaves = stmt(x, ast.s_c(b, s), st)
+    }
+    if else_leaves {
+        borrow_state.state_copy(&a, st)
+    } else if !then_leaves {
+        borrow_state.state_merge(st, &a)
+    }
+    vec_free[u64](&a)
+    return then_leaves && else_leaves
+}
+
+fn return_stmt(x: *mut borrow_cx.Cx, s: u32, st: *mut Vec[u64]) {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    let value: u32 = ast.s_a(b, s)
+    if value == NOTHING {
+        borrow_scope.leave(x, st, ast.stmt_pos(b, s), RETURN_LEN)
+        return
+    }
+    borrow_expr.expr(x, value, st)
+    borrow_scope.returned(x, value, st)
+}
+
+fn deferred_stmt(x: *mut borrow_cx.Cx, inner: u32, st: *mut Vec[u64]) {
+    unsafe {
+        let outer: bool = (*(*x).frame).deferred
+        (*(*x).frame).deferred = true
+        stmt(x, inner, st)
+        (*(*x).frame).deferred = outer
+        borrow_scope.postpone(x, inner, st)
+    }
+}
+
+// Returns true when control surely does not go on behind the statement.
+fn stmt(x: *mut borrow_cx.Cx, s: u32, st: *mut Vec[u64]) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let a: u32 = ast.s_kind(b, s)
+        if a == ast.S_LET || a == ast.S_VAR {
+            let_stmt(x, s, st)
+        } else if a == ast.S_ZUW {
+            assign(x, ast.s_a(b, s), ast.s_b(b, s), st)
+        } else if a == ast.S_ZUWOP {
+            borrow_expr.expr(x, ast.s_a(b, s), st)
+            borrow_expr.expr(x, ast.s_b(b, s), st)
+        } else if a == ast.S_STEP || a == ast.S_EXPR {
+            borrow_expr.expr(x, ast.s_a(b, s), st)
+        } else if a == ast.S_IF {
+            return branch(x, s, st)
+        } else if a == ast.S_WHILE {
+            borrow_loops.looped(x, ast.s_a(b, s), ast.s_b(b, s), NOTHING, st)
+        } else if a == ast.S_FOR {
+            borrow_expr.expr(x, ast.s_b(b, s), st)
+            borrow_expr.expr(x, ast.s_c(b, s), st)
+            borrow_loops.looped(x, NOTHING, ast.s_d(b, s), borrow_loops.walked_by(x, ast.s_d(b, s)), st)
+        } else if a == ast.S_RET {
+            return_stmt(x, s, st)
+            return true
+        } else if a == ast.S_BREAK || a == ast.S_CONT {
+            borrow_loops.jumped(x, ast.s_a(b, s), a == ast.S_CONT, st)
+            return true
+        } else if a == ast.S_BLOCK {
+            return block(x, ast.s_a(b, s), st)
+        } else if a == ast.S_DEFER || a == ast.S_ERRDEFER {
+            deferred_stmt(x, ast.s_a(b, s), st)
+        }
+        return false
+    }
+}

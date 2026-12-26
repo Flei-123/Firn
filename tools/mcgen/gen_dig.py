@@ -213,6 +213,6 @@ if __name__ == "__main__":
          "// lib/mc/v%s/mc_dig_v%s.fi -- block material, tool speeds and harvest tools of Minecraft Java %s (protocol %s):" % (pver, pver, version, pver),
          "// %d blocks, %d materials (%d octets). Source: minecraft-data data/%s%s. The reader is lib/mc/mc_dig.fi." % (nb, nm, len(blob), key, " + misode/mcmeta tool components and block tags" if int(pver) >= 766 else ""),
          "", "import mc.mc_dig", "", 'const DIG_BLOB: str = "%s"' % gr.lit_string(blob), "",
-         "fn dig_make() -> mc_dig.DigData {", "    return mc_dig.dig_open(DIG_BLOB.p as u64)", "}"]
+         "fn dig_make() -> mc_dig.DigData {", "    unsafe { return mc_dig.dig_open(DIG_BLOB.p as u64) }", "}"]
     open(out_path, "w").write("\n".join(L) + "\n")
     sys.stderr.write("gen_dig: %s: %d blocks %d materials blob %d octets\n" % (version, nb, nm, len(blob)))
