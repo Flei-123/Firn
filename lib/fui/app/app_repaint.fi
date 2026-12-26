@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/fui/app/app_repaint.fi -- overlays and the partial repaint of damaged rectangles
+// lib/fui/app/app_repaint.fi -- the frames that repaint only part of the window
 // Part of the fui.app split; the public door is lib/fui/app.fi (see lib/fui/app/README.md).
 
 import fui.theme
@@ -9,37 +9,18 @@ import fui.render
 import fui.scene
 import fui.anim
 import plat.fuiwirt
-import fui.menuview
 import paint.canvas
 import fui.app.app_area
+import fui.app.app_clips
 import fui.app.app_fit
+import fui.app.app_scene_repaint
 import fui.app.app_state
-
-// A MENU IS PAINTED ABOVE THE PAGE (r161), and the overlays of the standard
-// controls (appctl): a drop-down list, a tooltip, a dialog.
-fn paint_overlays(a: *mut app_state.App, w: usize, h: usize) {
-    unsafe {
-        if (*a).cs != 0 {
-            let cs: *mut app_state.CtxApp = (*a).cs as *mut app_state.CtxApp
-            menuview.mv_bind((*cs).mv, &(*a).c)
-            menuview.mv_set_bounds((*cs).mv, 0.0, 0.0, w as f64, h as f64)
-            menuview.mv_draw((*cs).mv, &(*a).c)
-        }
-        if (*a).ctl_on {
-            let pf: fn(u64, *mut render.Ctx, usize, usize) = (*a).ctl_paint
-            pf((*a).ctl_ud, &(*a).c, w, h)
-        }
-    }
-}
-
-// How many panes of glass over each other pass a change on within one frame; more settle in the next one.
-const SPILL_ROUNDS: usize = 4
 
 // The page painted under a clip of each damaged rectangle. False when the
 // layout moved something (a hover that changes a size): the rectangles do not
 // cover the change, the host is told "everything" and the caller paints the
 // whole window (the layout is done already, painting it again is cheap).
-fn paint_part(a: *mut app_state.App, w: usize, h: usize, rs: *mut [i64; 16], m: usize) -> bool {
+fn paint_part(a: *mut app_state.App, w: usize, h: usize, rs: *mut [i64; 128], m: usize) -> bool {
     unsafe {
         painter.bgcache_frame()
         glasspane.frame()
@@ -58,12 +39,14 @@ fn paint_part(a: *mut app_state.App, w: usize, h: usize, rs: *mut [i64; 16], m: 
         anim.transreg_new_frame(&(*a).tr)
         if !scene.scene_layout_stable(&(*a).sc, &(*a).c, &(*a).sh, 0.0, 0.0, w as f64, h as f64) {
             fuiwirt.host_touch(&(*a).w)
+            // full paint: the call only brings the keys up to date with it
+            let told: bool = app_scene_repaint.mark_changes(a, w, h, false)
             painter.painter_clear(z, theme.opaque((*theme.theme_colors(&(*a).m)).base))
             scene.scene_draw(&(*a).sc, &(*a).c)
-            paint_overlays(a, w, h)
+            app_clips.paint_overlays(a, w, h)
             return true
         }
-        paint_rects(a, w, h, rs, m)
+        app_scene_repaint.paint_noted(a, w, h, rs, m)
         return true
     }
 }
@@ -75,7 +58,7 @@ static mut ROT_ONLY_N: i64 = 0
 // How many frames took the paint-only path (tests, bench logs).
 fn rot_only_frames() -> i64 { return ROT_ONLY_N }
 
-fn paint_rot_only(a: *mut app_state.App, w: usize, h: usize, rs: *mut [i64; 16], m: usize) -> bool {
+fn paint_rot_only(a: *mut app_state.App, w: usize, h: usize, rs: *mut [i64; 128], m: usize) -> bool {
     unsafe {
         let z: *mut painter.Painter = render.ctx_painter(&(*a).c)
         let cv: *mut canvas.Canvas = painter.painter_canvas(z)
@@ -86,44 +69,9 @@ fn paint_rot_only(a: *mut app_state.App, w: usize, h: usize, rs: *mut [i64; 16],
         glasspane.frame()
         anim.transreg_new_frame(&(*a).tr)
         scene.scene_style(&(*a).sc, &(*a).sh)
-        paint_rects(a, w, h, rs, m)
+        // a rotation is not something the keys can bound
+        scene.keys_forget(&(*a).keys)
+        app_clips.paint_rects(a, w, h, rs as u64, m)
         return true
-    }
-}
-
-// The page (draw only, the layout is current) under a clip of each damaged rectangle.
-fn paint_rects(a: *mut app_state.App, w: usize, h: usize, rs: *mut [i64; 16], m: usize) {
-    unsafe {
-        let z: *mut painter.Painter = render.ctx_painter(&(*a).c)
-        let cv: *mut canvas.Canvas = painter.painter_canvas(z)
-        var k: usize = 0
-        while k < m {
-            paint_rect(a, cv, w, h, [(*rs)[k * 4], (*rs)[k * 4 + 1], (*rs)[k * 4 + 2], (*rs)[k * 4 + 3]])
-            k = k + 1
-        }
-        // GLASS CARRIES A CHANGE FURTHER than the damaged rectangle (its blur): those pixels in the same frame, and to the
-        // screen with it. Panes over panes pass it on, one round each.
-        var more: [i64; 4] = [0; 4]
-        var round: usize = 0
-        while round < SPILL_ROUNDS && glasspane.take_spill(&more) {
-            fuiwirt.host_touch_rect(&(*a).w, more[0] as f64, more[1] as f64, more[2] as f64, more[3] as f64)
-            paint_rect(a, cv, w, h, more)
-            round = round + 1
-        }
-        glasspane.fresh_all()
-    }
-}
-
-fn paint_rect(a: *mut app_state.App, cv: *mut canvas.Canvas, w: usize, h: usize, r: [i64; 4]) {
-    unsafe {
-        let base: u32 = theme.opaque((*theme.theme_colors(&(*a).m)).base)
-        let pushed: bool = canvas.clip_push_rect(cv, r[0] as f64, r[1] as f64, r[2] as f64, r[3] as f64)
-        glasspane.fresh_only(r[0], r[1], r[2], r[3])
-        canvas.canvas_fill_rect(cv, r[0] as f64, r[1] as f64, r[2] as f64, r[3] as f64, base)
-        scene.scene_draw(&(*a).sc, &(*a).c)
-        paint_overlays(a, w, h)
-        if pushed {
-            canvas.clip_pop(cv)
-        }
     }
 }

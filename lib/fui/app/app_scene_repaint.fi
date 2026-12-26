@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/app/app_scene_repaint.fi -- paint only what differs from the picture on the canvas
+// Part of the fui.app split; the public door is lib/fui/app.fi (see lib/fui/app/README.md).
+//
+// The host says THAT something changed (host_touch_content, or a rectangle); the scene says WHERE: every node's paint inputs
+// are compared with those of the last picture (scene_paintkey.fi). When that cannot be told, the whole window is painted.
+
+import fui.damagetiles
+import fui.menuview
+import fui.render
+import fui.scene
+import plat.fuiwirt
+import fui.app.app_clips
+import fui.app.app_state
+
+// Above this share of the window (percent) one full paint is cheaper than many clipped ones.
+const FULL_ABOVE: usize = 60
+
+// Frames painted from the scene comparison, and the pixels of the last one (tests, bench logs).
+static mut PARTIAL_N: i64 = 0
+static mut PARTIAL_PIXELS: i64 = 0
+fn partial_frames() -> i64 { return PARTIAL_N }
+fn partial_pixels() -> i64 { return PARTIAL_PIXELS }
+
+// A menu, a list that dropped down, a dialog: painted over the page from state no node describes.
+fn overlay_live(a: *mut app_state.App) -> bool {
+    unsafe {
+        if (*a).cs != 0 {
+            let cs: *mut app_state.CtxApp = (*a).cs as *mut app_state.CtxApp
+            if menuview.mv_open((*cs).mv) { return true }
+        }
+        if !(*a).ctl_on { return false }
+        let f: fn(u64) -> bool = (*a).ctl_live
+        return f((*a).ctl_ud)
+    }
+}
+
+// Mark what differs from the canvas into (*a).tiles. `opaque_too` = also the nodes whose key proves nothing (custom painters).
+// The layout of the frame is done. False = it cannot be told, paint everything.
+fn mark_changes(a: *mut app_state.App, w: usize, h: usize, opaque_too: bool) -> bool {
+    unsafe {
+        let live: bool = overlay_live(a)
+        let was: bool = (*a).overlay_was
+        (*a).overlay_was = live
+        if !damagetiles.tiles_reset(&(*a).tiles, w, h) {
+            scene.keys_forget(&(*a).keys)
+            return false
+        }
+        scene.scene_prepare_ink(&(*a).sc, &(*a).c)
+        let ok: bool = scene.scene_paint_changes(&(*a).sc, &(*a).c, &(*a).keys, &(*a).tiles, w, h, opaque_too)
+        return ok && !live && !was
+    }
+}
+
+// Paint the marked tiles. False = nothing was painted, the marks cover too much or are too scattered.
+fn paint_marked(a: *mut app_state.App, w: usize, h: usize) -> bool {
+    unsafe {
+        var rects: [i64; 2048] = [0; 2048]
+        var n: usize = 0
+        if !damagetiles.tiles_rects(&(*a).tiles, &rects, &n) { return false }
+        var area: i64 = 0
+        var i: usize = 0
+        while i < n {
+            area = area + (rects[i * 4 + 2] - rects[i * 4]) * (rects[i * 4 + 3] - rects[i * 4 + 1])
+            i = i + 1
+        }
+        if area as usize * 100 > w * h * FULL_ABOVE { return false }
+        PARTIAL_PIXELS = area
+        i = 0
+        while i < n {
+            fuiwirt.host_touch_rect(&(*a).w, rects[i * 4] as f64, rects[i * 4 + 1] as f64, rects[i * 4 + 2] as f64,
+                rects[i * 4 + 3] as f64)
+            i = i + 1
+        }
+        app_clips.paint_rects(a, w, h, (&rects[0]) as u64, n)
+        return true
+    }
+}
+
+// The frame after host_touch_content: something in the scene changed, the host cannot name the rectangle.
+// False = the caller paints the whole window.
+fn paint_content(a: *mut app_state.App, w: usize, h: usize) -> bool {
+    unsafe {
+        let told: bool = mark_changes(a, w, h, true)
+        if !fuiwirt.host_content_pending(&(*a).w) || !told { return false }
+        var rs: [i64; 128] = [0; 128]
+        let m: usize = fuiwirt.host_noted_rects(&(*a).w, w, h, &rs)
+        var k: usize = 0
+        while k < m {
+            damagetiles.tiles_add(&(*a).tiles, rs[k * 4] as f64, rs[k * 4 + 1] as f64, rs[k * 4 + 2] as f64, rs[k * 4 + 3] as f64)
+            k = k + 1
+        }
+        if !paint_marked(a, w, h) { return false }
+        PARTIAL_N = PARTIAL_N + 1
+        fuiwirt.host_content_painted(&(*a).w)
+        return true
+    }
+}
+
+// The frame after a hover, a press or a transition: the host's rectangles, and whatever else changed since the last paint.
+fn paint_noted(a: *mut app_state.App, w: usize, h: usize, rs: *mut [i64; 128], m: usize) {
+    unsafe {
+        if mark_changes(a, w, h, false) {
+            var k: usize = 0
+            while k < m {
+                damagetiles.tiles_add(&(*a).tiles, (*rs)[k * 4] as f64, (*rs)[k * 4 + 1] as f64, (*rs)[k * 4 + 2] as f64,
+                    (*rs)[k * 4 + 3] as f64)
+                k = k + 1
+            }
+            if paint_marked(a, w, h) { return }
+        }
+        // the keys may now describe more than what gets painted here
+        scene.keys_forget(&(*a).keys)
+        app_clips.paint_rects(a, w, h, rs as u64, m)
+    }
+}

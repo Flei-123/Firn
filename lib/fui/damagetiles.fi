@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/damagetiles.fi -- MANY SMALL CHANGES AS FEW DISJOINT RECTANGLES.
+//
+// lib/fui/damage.fi keeps four boxes: enough for a hover, useless for a change that touches the corners of every card. Here
+// the changes are marked on a tile grid and read back as disjoint rectangles; neighbours are joined when the joined box
+// costs less to paint than walking the page once more would.
+
+export { Tiles, tiles_new, tiles_reset, tiles_add, tiles_rects, MAX_RECTS }
+
+import std.rt
+
+const TILE: usize = 4
+const MAX_RECTS: usize = 128
+const MAX_RUNS: usize = 512 // runs before joining; the arrays below hold four numbers each
+// Painting one more rectangle walks the whole page under a new clip: about as much as painting this many pixels.
+const WALK_PIXELS: i64 = 1500
+const JOIN_ROUNDS: usize = 4
+
+struct Tiles {
+    mem: u64, // one byte per tile, row by row
+    cap: usize,
+    cols: usize,
+    rows: usize,
+    w: usize,
+    h: usize,
+}
+
+fn tiles_new() -> Tiles {
+    return Tiles { mem: 0, cap: 0, cols: 0, rows: 0, w: 0, h: 0 }
+}
+
+// An empty grid for a w x h window. False = no memory.
+fn tiles_reset(t: *mut Tiles, w: usize, h: usize) -> bool {
+    unsafe {
+        let cols: usize = (w + TILE - 1) / TILE
+        let rows: usize = (h + TILE - 1) / TILE
+        let need: usize = cols * rows
+        if need > (*t).cap {
+            if (*t).mem != 0 { rt.heap_free((*t).mem, (*t).cap) }
+            (*t).mem = rt.heap_alloc(need)
+            (*t).cap = need
+            if (*t).mem == 0 { (*t).cap = 0 }
+        }
+        if (*t).mem == 0 { return false }
+        rt.mem_set((*t).mem, 0 as u8, need)
+        (*t).cols = cols
+        (*t).rows = rows
+        (*t).w = w
+        (*t).h = h
+        return true
+    }
+}
+
+fn clamp_px(v: f64, hi: usize) -> usize {
+    if v <= 0.0 { return 0 }
+    if v >= hi as f64 { return hi }
+    return v as usize
+}
+
+// Mark the rectangle (x0, y0)-(x1, y1), pixels.
+fn tiles_add(t: *mut Tiles, x0: f64, y0: f64, x1: f64, y1: f64) {
+    unsafe {
+        if x1 <= x0 || y1 <= y0 { return }
+        let l: usize = clamp_px(x0, (*t).w) / TILE
+        let top: usize = clamp_px(y0, (*t).h) / TILE
+        let r: usize = (clamp_px(x1 + 0.999, (*t).w) + TILE - 1) / TILE
+        let b: usize = (clamp_px(y1 + 0.999, (*t).h) + TILE - 1) / TILE
+        var y: usize = top
+        while y < b {
+            if r > l { rt.mem_set((*t).mem + (y * (*t).cols + l) as u64, 1 as u8, r - l) }
+            y = y + 1
+        }
+    }
+}
+
+fn marked(t: *mut Tiles, x: usize, y: usize) -> bool {
+    unsafe { return *(((*t).mem + (y * (*t).cols + x) as u64) as *mut u8) != 0 as u8 }
+}
+
+// The marked runs of each tile row; a run equal to one directly above grows that rectangle downwards.
+fn collect(t: *mut Tiles, out: *mut [i64; 2048]) -> usize {
+    var n: usize = 0
+    unsafe {
+        var y: usize = 0
+        while y < (*t).rows {
+            var x: usize = 0
+            while x < (*t).cols {
+                if !marked(t, x, y) {
+                    x = x + 1
+                } else {
+                    let x0: usize = x
+                    while x < (*t).cols && marked(t, x, y) { x = x + 1 }
+                    if !grow_down(out, n, x0 as i64, x as i64, y as i64) {
+                        if n >= MAX_RUNS { return 0 }
+                        (*out)[n * 4] = x0 as i64
+                        (*out)[n * 4 + 1] = y as i64
+                        (*out)[n * 4 + 2] = x as i64
+                        (*out)[n * 4 + 3] = y as i64 + 1
+                        n = n + 1
+                    }
+                }
+            }
+            y = y + 1
+        }
+    }
+    return n
+}
+
+fn grow_down(out: *mut [i64; 2048], n: usize, x0: i64, x1: i64, y: i64) -> bool {
+    var i: usize = 0
+    unsafe {
+        while i < n {
+            if (*out)[i * 4] == x0 && (*out)[i * 4 + 2] == x1 && (*out)[i * 4 + 3] == y {
+                (*out)[i * 4 + 3] = y + 1
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+fn min_i(a: i64, b: i64) -> i64 { if a < b { return a } return b }
+fn max_i(a: i64, b: i64) -> i64 { if a > b { return a } return b }
+
+fn area(r: *mut [i64; 2048], i: usize) -> i64 {
+    unsafe { return ((*r)[i * 4 + 2] - (*r)[i * 4]) * ((*r)[i * 4 + 3] - (*r)[i * 4 + 1]) }
+}
+
+// Join j into i when the common box holds at most `slack` unmarked tiles. `real` = marked tiles per box: measuring against
+// the grown boxes instead would let a box swallow ever more empty space with every join.
+fn join(r: *mut [i64; 2048], real: *mut [i64; 512], i: usize, j: usize, slack: i64) -> bool {
+    unsafe {
+        let x0: i64 = min_i((*r)[i * 4], (*r)[j * 4])
+        let y0: i64 = min_i((*r)[i * 4 + 1], (*r)[j * 4 + 1])
+        let x1: i64 = max_i((*r)[i * 4 + 2], (*r)[j * 4 + 2])
+        let y1: i64 = max_i((*r)[i * 4 + 3], (*r)[j * 4 + 3])
+        if (x1 - x0) * (y1 - y0) > (*real)[i] + (*real)[j] + slack { return false }
+        (*r)[i * 4] = x0
+        (*r)[i * 4 + 1] = y0
+        (*r)[i * 4 + 2] = x1
+        (*r)[i * 4 + 3] = y1
+        (*real)[i] = (*real)[i] + (*real)[j]
+        return true
+    }
+}
+
+fn move_box(r: *mut [i64; 2048], real: *mut [i64; 512], from: usize, to: usize) {
+    unsafe {
+        var k: usize = 0
+        while k < 4 {
+            (*r)[to * 4 + k] = (*r)[from * 4 + k]
+            k = k + 1
+        }
+        (*real)[to] = (*real)[from]
+    }
+}
+
+fn join_all(r: *mut [i64; 2048], real: *mut [i64; 512], n: usize, slack: i64) -> usize {
+    var m: usize = n
+    var i: usize = 0
+    while i < m {
+        var j: usize = i + 1
+        while j < m {
+            if join(r, real, i, j, slack) {
+                m = m - 1
+                move_box(r, real, m, j)
+                j = i + 1
+            } else {
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    return m
+}
+
+// The marked area as pixel rectangles (x0, y0, x1, y1; x1 and y1 exclusive), 4 numbers each, at most MAX_RECTS. Joined boxes
+// may overlap: painting a pixel twice gives the same picture. False = too scattered, paint everything.
+fn tiles_rects(t: *mut Tiles, out: *mut [i64; 2048], count: *mut usize) -> bool {
+    unsafe {
+        var n: usize = collect(t, out)
+        if n == 0 {
+            *count = 0
+            return !any_marked(t)
+        }
+        var real: [i64; 512] = [0; 512]
+        var k: usize = 0
+        while k < n {
+            real[k] = area(out, k)
+            k = k + 1
+        }
+        var slack: i64 = WALK_PIXELS / (TILE * TILE) as i64
+        var round: usize = 0
+        n = join_all(out, &real, n, slack)
+        while n > MAX_RECTS && round < JOIN_ROUNDS {
+            slack = slack * 4
+            n = join_all(out, &real, n, slack)
+            round = round + 1
+        }
+        if n > MAX_RECTS { return false }
+        var i: usize = 0
+        while i < n {
+            (*out)[i * 4] = (*out)[i * 4] * TILE as i64
+            (*out)[i * 4 + 1] = (*out)[i * 4 + 1] * TILE as i64
+            (*out)[i * 4 + 2] = min_i((*out)[i * 4 + 2] * TILE as i64, (*t).w as i64)
+            (*out)[i * 4 + 3] = min_i((*out)[i * 4 + 3] * TILE as i64, (*t).h as i64)
+            i = i + 1
+        }
+        *count = n
+        return true
+    }
+}
+
+fn any_marked(t: *mut Tiles) -> bool {
+    var i: usize = 0
+    unsafe {
+        while i < (*t).cols * (*t).rows {
+            if *(((*t).mem + i as u64) as *mut u8) != 0 as u8 { return true }
+            i = i + 1
+        }
+    }
+    return false
+}

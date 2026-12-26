@@ -76,7 +76,8 @@ export {
     host_set_router, host_router, host_pointer, host_pointer_p, host_pointer_cancel,
     host_set_pointer_sink, host_has_pointer_sink,
     PE_DOWN, PE_MOVE, PE_UP, PE_CANCEL, PE_LEAVE, PE_MIDDLE_DOWN, PE_MIDDLE_UP, BTN_MIDDLE,
-    host_resize, host_expose, host_set_scale, host_touch,
+    host_resize, host_expose, host_set_scale, host_touch, host_touch_content, host_content_pending, host_noted_rects,
+    host_content_painted,
     host_tick, host_set_transitions, host_painted_at, host_set_refresh_hz, host_set_smooth_wheel, host_set_overscroll, host_pointer_x, host_pointer_y, host_refresh_hz, host_pointer_type, host_wait_ms, host_dirty, host_painted, host_frames,
     host_after_layout, host_take_activated, host_panel,
     host_kbd_viewport, host_chars, host_focus,
@@ -229,6 +230,8 @@ struct Host {
     scoped: bool,
     // r455: everything dirty since the last paint came from host_touch_scoped (a spinner turned): the page may skip fit_labels and the layout
     pure_rot: bool,
+    // The scene changed somewhere the host cannot name (a value, a callback ran): see host_touch_content.
+    content: bool,
     // the wheel glides instead of jumping (the window host switches it on)
     smooth_wheel: bool,
     popwin: u64,
@@ -529,7 +532,7 @@ fn host_new(sc: *mut scene.Scene, c: *mut render.Ctx) -> Host {
             pop_wait: pop_wait_none, pop_note: pop_note_none, has_pop: 0 as u32,
             sh_ud: 0, sh_f: shield_none, has_sh: 0 as u32, sh_press: 0 as u32, sh_now: false,
             wake_ud: 0, wake_tick: wake_tick_none, wake_wait: wake_wait_none, has_wake: 0 as u32, poll_ms: 0 - 1,
-            pace: pacing.pacer_new(60), pnow: 0, paced_dirty: false, scoped: false, pure_rot: false, popwin: 0, smooth_wheel: false, overscroll: false,
+            pace: pacing.pacer_new(60), pnow: 0, paced_dirty: false, scoped: false, pure_rot: false, content: false, popwin: 0, smooth_wheel: false, overscroll: false,
             mv_turn: 0 - 1, mv_n: 0, mv_pend: false, mv_x: 0.0, mv_y: 0.0 }
     }
 }
@@ -586,7 +589,7 @@ fn schmutzig(w: *mut Host, ch: u32) -> u32 {
             // Only a change of LOOK (hover, press, focus ring) has a known
             // rectangle. A value, an activation or a hook can change anything.
             if (ch & (control.CH_VALUE | control.CH_ACTIVATE)) != 0 as u32 {
-                damage.dmg_full(&(*w).dm)
+                (*w).content = true
             } else {
                 note_panel_damage(w)
             }
@@ -681,14 +684,16 @@ fn note_panel_damage(w: *mut Host) {
 // y1 exclusive), clipped to a w x h window. False = paint everything.
 fn host_damage(w: *mut Host, cw: usize, ch: usize, out: *mut [i64; 4]) -> bool {
     unsafe {
+        if (*w).content { return false }
         return damage.dmg_clamp(&(*w).dm, cw, ch, out)
     }
 }
 
 // The same as separate rectangles (up to DMG_MAX, 4 numbers each). Returns
 // how many; 0 = paint everything.
-fn host_damage_rects(w: *mut Host, cw: usize, ch: usize, out: *mut [i64; 16]) -> usize {
+fn host_damage_rects(w: *mut Host, cw: usize, ch: usize, out: *mut [i64; 128]) -> usize {
     unsafe {
+        if (*w).content { return 0 }
         return damage.dmg_rects(&(*w).dm, cw, ch, out)
     }
 }
@@ -697,6 +702,30 @@ fn host_damage_rects(w: *mut Host, cw: usize, ch: usize, out: *mut [i64; 16]) ->
 // has set a value, switched the theme ...).
 fn host_touch(w: *mut Host) {
     mark_full(w)
+}
+
+// Something in the SCENE changed (a text, a value, the theme) and nothing outside of it. A painter that can compare the
+// scene with its last picture repaints less (host_content_pending); for every other one this is host_touch.
+fn host_touch_content(w: *mut Host) {
+    unsafe {
+        (*w).dirty = true
+        (*w).pure_rot = false
+        (*w).content = true
+    }
+}
+
+fn host_content_pending(w: *mut Host) -> bool {
+    unsafe { return (*w).content && !damage.dmg_is_full(&(*w).dm) }
+}
+
+// The rectangles noted next to the content change.
+fn host_noted_rects(w: *mut Host, cw: usize, ch: usize, out: *mut [i64; 128]) -> usize {
+    unsafe { return damage.dmg_rects(&(*w).dm, cw, ch, out) }
+}
+
+// Everything that changed was painted and noted with host_touch_rect: only those rectangles need to reach the screen.
+fn host_content_painted(w: *mut Host) {
+    unsafe { (*w).content = false }
 }
 
 // ------------------------------------------------------------ the pointer
@@ -1524,6 +1553,7 @@ fn host_painted(w: *mut Host) {
     unsafe {
         (*w).dirty = false
         (*w).pure_rot = false
+        (*w).content = false
         damage.dmg_reset(&(*w).dm)
         (*w).paced_dirty = false
         (*w).frames = (*w).frames + 1

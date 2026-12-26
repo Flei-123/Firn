@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/scene/scene_paintkey.fi -- WHAT CHANGED SINCE THE LAST PICTURE: one key per node of everything its paint reads.
+// Part of fui.scene; callers outside this folder go through lib/fui/scene.fi (see lib/fui/scene/README.md).
+//
+// A node whose key is unchanged paints the same pixels, so only changed nodes are marked for repaint. Anything that cannot be
+// decided from the node (a custom painter, a vector picture, a merge group) is marked every time; anything that cannot even
+// be bounded (a transform, an offset, a painter that did not announce its reach) makes the whole window "changed".
+
+import std.rt
+import fui.style
+import fui.widget
+import fui.render
+import fui.theme
+import fui.uistr
+import fui.glasspane
+import fui.painter
+import fui.uiimage
+import fui.viewport
+import fui.sheet
+import fui.damagetiles
+import fui.scene.scene_model
+import fui.scene.scene_tree
+import fui.scene.scene_culling
+import fui.scene.scene_hash
+
+export { Keys, keys_new, keys_free, keys_forget, keys_update }
+
+// Pictures up to this size are compared pixel by pixel; larger ones are simply painted again.
+const HASHED_PIXELS: usize = 262144
+const F_DRAWN: u32 = 1 // the node put pixels on the window
+const F_UNBOUNDED: u32 = 2
+
+struct Key {
+    body: u64, // everything the paint reads, without the corner radius
+    radius: f64, // corner radius in pixels
+    x0: f64, // the node with the reach of its own paint
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    sx0: f64, // the same for the node with its children
+    sy0: f64,
+    sx1: f64,
+    sy1: f64,
+    flags: u32,
+}
+
+struct Keys {
+    mem: u64,
+    cap: usize,
+    n: usize,
+    look: u64, // theme, language direction, fonts and window size
+    radii: u64, // the theme's four corner radii
+    valid: bool,
+}
+
+fn keys_new() -> Keys {
+    return Keys { mem: 0, cap: 0, n: 0, look: 0, radii: 0, valid: false }
+}
+
+fn key_size() -> usize {
+    var probe: [Key; 2] = [blank(); 2]
+    return ((&probe[1]) as usize) - ((&probe[0]) as usize)
+}
+
+fn blank() -> Key {
+    return Key { body: 0, radius: 0.0, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, sx0: 0.0, sy0: 0.0, sx1: 0.0, sy1: 0.0, flags: 0 }
+}
+
+fn keys_free(k: *mut Keys) {
+    unsafe {
+        if (*k).mem != 0 { rt.heap_free((*k).mem, (*k).cap * key_size()) }
+        *k = keys_new()
+    }
+}
+
+// The picture on the canvas is not the one these keys describe any more.
+fn keys_forget(k: *mut Keys) {
+    unsafe { (*k).valid = false }
+}
+
+fn reserve(k: *mut Keys, n: usize) -> bool {
+    unsafe {
+        if n <= (*k).cap { return true }
+        keys_free(k)
+        (*k).mem = rt.heap_alloc(n * key_size())
+        if (*k).mem == 0 { return false }
+        (*k).cap = n
+        return true
+    }
+}
+
+fn key_at(k: *mut Keys, i: usize) -> *mut Key {
+    unsafe { return ((*k).mem + (i * key_size()) as u64) as *mut Key }
+}
+
+// Everything outside the tree that changes how every node looks. The radii are kept apart: they only reshape corners.
+fn look_key(c: *mut render.Ctx, w: usize, h: usize) -> u64 {
+    var v: u64 = scene_hash.SEED
+    unsafe {
+        let m: *mut theme.Theme = render.ctx_theme(c)
+        v = scene_hash.mix_span(v, (&(*m).f) as u64, (&(*m).f.dark) as u64 + 1) // the padding behind `dark` is noise
+        v = scene_hash.mix_span(v, (&(*m).fo.border_w) as u64, (&(*m).scale) as u64)
+        v = scene_hash.mix(v, (*m).scale as u64)
+        v = scene_hash.mix(v, (*m).tscale as u64)
+        if (*m).user_look { v = scene_hash.mix(v, 1) }
+        let z: *mut painter.Painter = render.ctx_painter(c)
+        v = scene_hash.mix(v, (*z).fm)
+        v = scene_hash.mix_span(v, (&(*z).fslot[0]) as u64, (&(*z).back) as u64)
+        v = scene_hash.mix(v, w as u64)
+        v = scene_hash.mix(v, h as u64)
+    }
+    if uistr.is_rtl() { v = scene_hash.mix(v, 2) }
+    if glasspane.reduced() { v = scene_hash.mix(v, 3) }
+    if painter.painter_glyph_snap() { v = scene_hash.mix(v, 4) }
+    return v
+}
+
+fn radii_key(c: *mut render.Ctx) -> u64 {
+    unsafe {
+        let fo: *mut theme.Shape = theme.theme_shape(render.ctx_theme(c))
+        return scene_hash.mix_span(scene_hash.SEED, (&(*fo).r_window) as u64, (&(*fo).border_w) as u64)
+    }
+}
+
+// A picture owned by the program may be redrawn in place. False = it cannot be compared (vector art, a huge picture).
+fn mix_art(h: *mut u64, e: *mut widget.Widget) -> bool {
+    if widget.w_art_kind(e) == widget.ART_NONE { return true }
+    if widget.w_art_kind(e) != widget.ART_IMAGE || widget.w_art_p(e) == 0 { return false }
+    unsafe {
+        let img: *mut uiimage.Image = widget.w_art_p(e) as *mut uiimage.Image
+        if (*img).w * (*img).h > HASHED_PIXELS { return false }
+        var row: usize = (*img).stride
+        if row == 0 { row = (*img).w * 4 }
+        *h = scene_hash.mix(scene_hash.mix(*h, (*img).w as u64), (*img).h as u64)
+        var y: usize = 0
+        while y < (*img).h && (*img).px != 0 {
+            let at: u64 = (*img).px + (y * row) as u64
+            *h = scene_hash.mix_span(*h, at, at + ((*img).w * 4) as u64)
+            y = y + 1
+        }
+    }
+    return true
+}
+
+fn body_of(nd: *mut scene_model.Node) -> u64 {
+    var v: u64 = scene_hash.SEED
+    unsafe {
+        v = scene_hash.mix(scene_hash.mix(v, (*nd).kind as u64), (*nd).hidden as u64)
+        v = scene_hash.mix(scene_hash.mix(v, (*nd).alpha as u64), (*nd).no_fill as u64)
+        v = scene_hash.mix(scene_hash.mix(v, (*nd).clip as u64), (*nd).has_dr as u64)
+        v = scene_hash.mix(scene_hash.mix(v, (*nd).parent as u64), (*nd).first as u64)
+        v = scene_hash.mix(scene_hash.mix(v, (*nd).next as u64), (*nd).live as u64)
+        v = scene_hash.mix_f(scene_hash.mix_f(v, (*nd).x), (*nd).y)
+        v = scene_hash.mix_f(scene_hash.mix_f(v, (*nd).w), (*nd).h)
+        v = scene_hash.mix_decl(v, &(*nd).d)
+        if (*nd).vp != 0 {
+            v = scene_hash.mix_span(v, (*nd).vp, (*nd).vp + viewport_size() as u64)
+        }
+    }
+    unsafe { return scene_hash.mix_widget(v, &(*nd).e) }
+}
+
+fn viewport_size() -> usize {
+    var probe: [viewport.Viewport; 2] = [viewport.viewport_new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0); 2]
+    return ((&probe[1]) as usize) - ((&probe[0]) as usize)
+}
+
+// Only the box itself has corners that follow the theme; other widgets and painters draw shapes of their own inside.
+fn only_outer_corners(nd: *mut scene_model.Node) -> bool {
+    unsafe {
+        if (*nd).has_dr != 0 as u32 || (*nd).merge_k > 0 { return false }
+        if (*nd).kind != scene_model.N_WIDGET { return true }
+        let k: u32 = widget.w_kind(&(*nd).e)
+        return k == widget.KIND_BUTTON || k == widget.KIND_CARD || k == widget.KIND_LABEL
+    }
+}
+
+// A pill asks for a huge radius; the painter rounds with half the short side at most, so no more of the box can change.
+fn pill_clamped(radius: f64, w: f64, h: f64) -> f64 {
+    var most: f64 = w / 2.0
+    if h < w { most = h / 2.0 }
+    if most < 0.0 { return 0.0 }
+    if radius > most { return most }
+    return radius
+}
+
+// The key of node i as it is about to be painted. `always` = the key cannot prove that the picture stayed the same.
+fn key_of(sc: *mut scene_model.Scene, c: *mut render.Ctx, i: usize, out: *mut Key, always: *mut bool) {
+    unsafe {
+        let nd: *mut scene_model.Node = scene_tree.nd(sc, i)
+        var body: u64 = body_of(nd)
+        let comparable: bool = mix_art(&body, &(*nd).e)
+        *always = !comparable || (*nd).has_dr != 0 as u32 || (*nd).merge_k > 0
+        let m: f64 = scene_culling.ink_margin(sc, c, nd)
+        var radius: f64 = render.radius_of(c, &(*nd).e)
+        if (*nd).clip_r > radius { radius = (*nd).clip_r }
+        radius = pill_clamped(radius, (*nd).w, (*nd).h)
+        var flags: u32 = 0
+        if (*nd).w > 0.0 && (*nd).h > 0.0 && (*nd).hidden == 0 as u32 { flags = F_DRAWN }
+        let transformed: bool = sheet.decl_has(&(*nd).d, sheet.EX_TRANSLATE | sheet.EX_SCALE | sheet.EX_ROTATE, true)
+        if (*nd).off_x != 0.0 || (*nd).off_y != 0.0 || transformed || ((*nd).has_dr != 0 as u32 && (*nd).ink < 0.0) {
+            flags = flags | F_UNBOUNDED
+        }
+        *out = Key { body: body, radius: radius, x0: (*nd).x - m, y0: (*nd).y - m, x1: (*nd).x + (*nd).w + m,
+            y1: (*nd).y + (*nd).h + m, sx0: (*nd).bx0, sy0: (*nd).by0, sx1: (*nd).bx1, sy1: (*nd).by1, flags: flags }
+    }
+}
+
+// The four corner squares of the box in `k`, `reach` deep.
+fn add_corners(t: *mut damagetiles.Tiles, k: *mut Key, nd: *mut scene_model.Node, reach: f64) {
+    unsafe {
+        let x: f64 = (*nd).x
+        let y: f64 = (*nd).y
+        let r: f64 = x + (*nd).w
+        let b: f64 = y + (*nd).h
+        let out: f64 = x - (*k).x0
+        damagetiles.tiles_add(t, x - out, y - out, x + reach, y + reach)
+        damagetiles.tiles_add(t, r - reach, y - out, r + out, y + reach)
+        damagetiles.tiles_add(t, x - out, b - reach, x + reach, b + out)
+        damagetiles.tiles_add(t, r - reach, b - reach, r + out, b + out)
+    }
+}
+
+fn add_box(t: *mut damagetiles.Tiles, k: *mut Key) {
+    unsafe {
+        if ((*k).flags & F_DRAWN) != 0 { damagetiles.tiles_add(t, (*k).x0, (*k).y0, (*k).x1, (*k).y1) }
+    }
+}
+
+fn add_subtree(t: *mut damagetiles.Tiles, k: *mut Key) {
+    unsafe { damagetiles.tiles_add(t, (*k).sx0, (*k).sy0, (*k).sx1, (*k).sy1) }
+}
+
+fn mark(t: *mut damagetiles.Tiles, was: *mut Key, now: *mut Key, nd: *mut scene_model.Node, always: bool, reshaped: bool) -> bool {
+    unsafe {
+        let changed: bool = (*was).body != (*now).body || (*was).flags != (*now).flags
+        let rounder: bool = (*was).radius != (*now).radius
+        let inner: bool = reshaped && !only_outer_corners(nd)
+        if !changed && !always && !rounder && !inner { return true }
+        if (((*was).flags | (*now).flags) & F_UNBOUNDED) != 0 { return false }
+        if changed {
+            add_subtree(t, was)
+            add_subtree(t, now)
+        } else if always || inner {
+            add_box(t, was)
+            add_box(t, now)
+        } else if ((*now).flags & F_DRAWN) != 0 {
+            var r: f64 = (*now).radius
+            if (*was).radius > r { r = (*was).radius }
+            add_corners(t, now, nd, r + ((*now).x1 - (*nd).x - (*nd).w))
+        }
+        return true
+    }
+}
+
+// Compare the laid out scene (its ink bounds computed) with the keys of the picture on the canvas, mark what differs into
+// `t` and remember the new keys. False = the whole window has to be painted; the keys are current either way.
+// `opaque_too` = also mark the nodes whose key proves nothing (a content frame; not needed after a mere hover).
+fn keys_update(sc: *mut scene_model.Scene, c: *mut render.Ctx, k: *mut Keys, t: *mut damagetiles.Tiles, w: usize, h: usize,
+    opaque_too: bool) -> bool {
+    unsafe {
+        let look: u64 = look_key(c, w, h)
+        let radii: u64 = radii_key(c)
+        let reshaped: bool = (*k).radii != radii
+        var ok: bool = (*sc).cull != 0 as u32 && (*k).valid && (*k).look == look && (*k).n == (*sc).n
+        if !reserve(k, (*sc).n) {
+            (*k).valid = false
+            return false
+        }
+        var i: usize = 0
+        while i < (*sc).n {
+            var now: Key = blank()
+            var always: bool = false
+            key_of(sc, c, i, &now, &always)
+            let was: *mut Key = key_at(k, i)
+            if ok && !mark(t, was, &now, scene_tree.nd(sc, i), always && opaque_too, reshaped) { ok = false }
+            *was = now
+            i = i + 1
+        }
+        (*k).n = (*sc).n
+        (*k).look = look
+        (*k).radii = radii
+        (*k).valid = true
+        return ok
+    }
+}

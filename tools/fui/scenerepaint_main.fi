@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/scenerepaint_main.fi -- PARTIAL REPAINT IS PIXEL FOR PIXEL A FULL REPAINT.
+//
+// The theme editor is dragged, hovered and typed into, in several themes, sizes and languages. Every step is painted the way
+// the window paints it, then painted whole at the same instant; the two pictures must be identical. The last part shrinks the
+// painted rectangles on purpose: the comparison has to notice.
+//
+// NEEDS an empty FUI_THEME_DIR: FUI_THEME_DIR=$(mktemp -d) scenerepaint [picture dir]
+// With a picture dir the first differing pair is saved as partial.png and full.png.
+import std.rt
+import paint.canvas
+import fui.app
+import fui.scene
+import fui.uistr
+import fui.themeedit.themeedit
+import fui.themeedit.themeedit_draft
+import fui.themeedit.themeedit_session
+import fui.themeedit.themeedit_text
+import plat.fuiwirt
+import themeeditui_rig
+import themetest
+
+const DRAG_STEPS: usize = 7
+const CHAIN_STEPS: usize = 4
+const HOVER_EVERY: usize = 9
+const KEY_STEPS: usize = 3
+const TAB_STEPS: usize = 5
+const GLASS_LEVEL: u64 = 2
+const SHRINK_PX: i64 = 8
+const SETTLE_FRAMES: usize = 4
+const NARROW_W: usize = 600
+
+struct Run {
+    r: *mut themeeditui_rig.Rig,
+    kept: u64, // the picture of the partial paint
+    bytes: usize,
+    x: f64, // where the pointer rests
+    y: f64,
+    compared: usize,
+    differed: usize,
+    quiet: bool, // the negative control expects differences and does not report them
+    pictures: str,
+}
+
+static mut SAVED: bool = false
+
+// The full picture is on the canvas; the partial one is put back for its shot and then painted whole again.
+fn save_pair(u: *mut Run) {
+    unsafe {
+        if SAVED || (*u).pictures.n == 0 { return }
+        SAVED = true
+        let full: bool = themeeditui_rig.rig_shot((*u).r, (*u).pictures, "full")
+        rt.mem_copy(pixels(u), (*u).kept, (*u).bytes)
+        let part: bool = themeeditui_rig.rig_shot((*u).r, (*u).pictures, "partial")
+        fuiwirt.host_touch(app.app_host((*(*u).r).a))
+        themeeditui_rig.rig_paint((*u).r)
+        if !full || !part { say("  the pictures could not be written\n") }
+    }
+}
+
+fn say_number(label: str, v: i64) {
+    var b: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&b, label.p as u64, label.n)
+    rt.buf_push_dec_i64(&b, v)
+    rt.write_everything(1, rt.buf_ptr(&b), rt.buf_len(&b))
+    rt.buf_free(&b)
+}
+
+fn say(label: str) {
+    unsafe { rt.write_everything(1, label.p as u64, label.n) }
+}
+
+fn pixels(u: *mut Run) -> u64 {
+    unsafe { return canvas.canvas_pixels(&(*(*u).r).cv) as u64 }
+}
+
+// The first and last row of pixels that differ, and how many pixels do.
+fn report(u: *mut Run, what: str) {
+    unsafe {
+        let w: usize = (*(*u).r).w
+        let now: u64 = pixels(u)
+        var n: i64 = 0
+        var first: i64 = 0 - 1
+        var last: i64 = 0
+        var i: usize = 0
+        var left: i64 = w as i64
+        var right: i64 = 0
+        while i < (*u).bytes / 4 {
+            if *((now + (i * 4) as u64) as *u32) != *(((*u).kept + (i * 4) as u64) as *u32) {
+                n = n + 1
+                if first < 0 { first = (i / w) as i64 }
+                last = (i / w) as i64
+                if ((i % w) as i64) < left { left = (i % w) as i64 }
+                if (i % w) as i64 > right { right = (i % w) as i64 }
+            }
+            i = i + 1
+        }
+        say("  DIFFERS after ")
+        say(what)
+        say_number(": pixels=", n)
+        say_number(" columns ", left)
+        say_number("..", right)
+        say_number(" rows ", first)
+        say_number("..", last)
+        say("\n")
+    }
+}
+
+// What the window would still paint at this instant (the layout asked for another frame).
+fn settle(u: *mut Run) {
+    unsafe {
+        let a: *mut app.App = (*(*u).r).a
+        let h: *mut fuiwirt.Host = app.app_host(a)
+        var n: usize = 0
+        while n < SETTLE_FRAMES && fuiwirt.host_dirty(h) {
+            app.app_paint(a as u64, (*(*u).r).w, (*(*u).r).h)
+            fuiwirt.host_painted(h)
+            let changed: u32 = fuiwirt.host_after_layout(h)
+            n = n + 1
+        }
+    }
+}
+
+// The picture as the window has it, against the same instant painted whole.
+fn compare(u: *mut Run, what: str) {
+    unsafe {
+        let a: *mut app.App = (*(*u).r).a
+        let h: *mut fuiwirt.Host = app.app_host(a)
+        settle(u)
+        rt.mem_copy((*u).kept, pixels(u), (*u).bytes)
+        fuiwirt.host_touch(h)
+        app.app_paint(a as u64, (*(*u).r).w, (*(*u).r).h)
+        fuiwirt.host_painted(h)
+        (*u).compared = (*u).compared + 1
+        var i: usize = 0
+        var same: bool = true
+        let now: u64 = pixels(u)
+        while same && i < (*u).bytes / 4 {
+            same = *((now + (i * 4) as u64) as *u32) == *(((*u).kept + (i * 4) as u64) as *u32)
+            i = i + 1
+        }
+        if same { return }
+        (*u).differed = (*u).differed + 1
+        if !(*u).quiet {
+            report(u, what)
+            save_pair(u)
+        }
+    }
+}
+
+fn move_to(u: *mut Run, x: f64, y: f64) {
+    unsafe {
+        (*u).x = x
+        (*u).y = y
+        themeeditui_rig.rig_turn((*u).r, x, y)
+    }
+}
+
+// Drags the corner slider: every step compared, then several steps in a row and one comparison. False = the slider did
+// not follow the pointer, so nothing was tested.
+fn drag(u: *mut Run) -> bool {
+    unsafe {
+        let r: *mut themeeditui_rig.Rig = (*u).r
+        let slider: usize = themeeditui_rig.rig_find(r, themeedit_text.tr_corners())
+        if slider == app.NONE { return false }
+        let sc: *mut scene.Scene = app.app_scene((*r).a)
+        let h: *mut fuiwirt.Host = app.app_host((*r).a)
+        let left: f64 = scene.node_x(sc, slider) + 10.0
+        let step: f64 = (scene.node_w(sc, slider) - 20.0) / (DRAG_STEPS + 1) as f64
+        let y: f64 = scene.node_y(sc, slider) + scene.node_h(sc, slider) / 2.0
+        move_to(u, left, y)
+        let started_at: i64 = scene.node_widget(sc, slider).value
+        let down: u32 = fuiwirt.host_pointer_down(h, left, y, fuiwirt.BTN_LEFT)
+        var i: usize = 0
+        var moved: bool = false
+        while i < DRAG_STEPS {
+            move_to(u, left + step * (i + 1) as f64, y)
+            compare(u, "a drag step")
+            if scene.node_widget(sc, slider).value != started_at { moved = true }
+            i = i + 1
+        }
+        while i > 0 {
+            var k: usize = 0
+            while k < CHAIN_STEPS && i > 0 {
+                i = i - 1
+                move_to(u, left + step * i as f64, y)
+                k = k + 1
+            }
+            compare(u, "several drag steps")
+        }
+        let up: u32 = fuiwirt.host_pointer_up(h, left, y, fuiwirt.BTN_LEFT)
+        themeeditui_rig.rig_paint(r)
+        compare(u, "the release")
+        return moved
+    }
+}
+
+fn hover(u: *mut Run) {
+    unsafe {
+        let sc: *mut scene.Scene = app.app_scene((*(*u).r).a)
+        var i: usize = 0
+        while i < scene.scene_count(sc) {
+            let w: f64 = scene.node_w(sc, i)
+            let h: f64 = scene.node_h(sc, i)
+            if w > 0.0 && h > 0.0 && w < 400.0 && h < 80.0 {
+                move_to(u, scene.node_x(sc, i) + w / 2.0, scene.node_y(sc, i) + h / 2.0)
+                compare(u, "a hover")
+            }
+            i = i + HOVER_EVERY
+        }
+    }
+}
+
+fn keyboard(u: *mut Run) {
+    unsafe {
+        let r: *mut themeeditui_rig.Rig = (*u).r
+        let slider: usize = themeeditui_rig.rig_find(r, themeedit_text.tr_corners())
+        if slider != app.NONE && themeeditui_rig.rig_tab_to(r, slider) {
+            themeeditui_rig.rig_paint(r)
+            var i: usize = 0
+            while i < KEY_STEPS {
+                themeeditui_rig.rig_key(r, fuiwirt.KEY_RIGHT)
+                compare(u, "an arrow key")
+                i = i + 1
+            }
+        }
+        var k: usize = 0
+        while k < TAB_STEPS {
+            themeeditui_rig.rig_key(r, fuiwirt.KEY_TAB)
+            compare(u, "a focus move")
+            k = k + 1
+        }
+    }
+}
+
+fn use_theme(u: *mut Run, id: str, glass: bool) {
+    unsafe {
+        themeedit_session.open_theme(id)
+        if glass {
+            let s: *mut themeedit_session.Session = themeedit_session.session()
+            themeedit_draft.draft_set_glass(&(*s).draft, GLASS_LEVEL)
+            themeedit_session.edited()
+        }
+        themeeditui_rig.rig_paint((*u).r)
+    }
+}
+
+fn run_new(lang: str, w: usize, h: usize, u: *mut Run) -> bool {
+    uistr.set_lang(lang)
+    // a phone shows one panel at a time: the one with the sliders
+    var panel: usize = 0
+    if w < NARROW_W { panel = themeedit.PANEL_ADJUST }
+    let r: *mut themeeditui_rig.Rig = themeeditui_rig.rig_open(true, w, h, panel)
+    if r as u64 == 0 { return false }
+    unsafe {
+        (*u).r = r
+        (*u).bytes = w * h * 4
+        (*u).kept = rt.heap_alloc((*u).bytes)
+        (*u).compared = 0
+        (*u).differed = 0
+        (*u).quiet = false
+        return (*u).kept != 0
+    }
+}
+
+// One theme: every kind of change. The drag must have taken the partial way, else the test compares nothing.
+fn check_theme(u: *mut Run, id: str, glass: bool, label: str) {
+    use_theme(u, id, glass)
+    let before: i64 = app.partial_frames()
+    themetest.expect("the corner slider follows the pointer", drag(u))
+    // on a phone the settings fill the window: a new radius there is worth a whole paint
+    unsafe {
+        if (*(*u).r).w >= NARROW_W { themetest.expect("the drag repaints only parts", app.partial_frames() > before) }
+    }
+    hover(u)
+    keyboard(u)
+    unsafe {
+        themetest.expect(label, (*u).differed == 0)
+        (*u).differed = 0
+    }
+}
+
+fn check_window(lang: str, w: usize, h: usize, label: str, pictures: str) {
+    var u: Run = Run { r: 0 as u64 as *mut themeeditui_rig.Rig, kept: 0, bytes: 0, x: 0.0, y: 0.0, compared: 0,
+        differed: 0, quiet: false,
+        pictures: pictures }
+    themetest.expect("the editor opens", run_new(lang, w, h, &u))
+    if u.r as u64 == 0 { return }
+    say(label)
+    say("\n")
+    check_theme(&u, "fluent-light", false, "light: partial equals full")
+    check_theme(&u, "fluent-dark", false, "dark: partial equals full")
+    check_theme(&u, "high-contrast", false, "high contrast: partial equals full")
+    check_theme(&u, "fluent-dark", true, "glass: partial equals full")
+    say_number("  comparisons=", u.compared as i64)
+    say("\n")
+}
+
+// With rectangles that are too small the same drag must be caught.
+fn check_negative(pictures: str) {
+    var u: Run = Run { r: 0 as u64 as *mut themeeditui_rig.Rig, kept: 0, bytes: 0, x: 0.0, y: 0.0, compared: 0,
+        differed: 0, quiet: false,
+        pictures: pictures }
+    themetest.expect("the editor opens", run_new("en", 1180, 760, &u))
+    if u.r as u64 == 0 { return }
+    use_theme(&u, "fluent-light", false)
+    u.quiet = true
+    app.repaint_shrink(SHRINK_PX)
+    let before: i64 = app.partial_frames()
+    themetest.expect("the corner slider follows the pointer", drag(&u))
+    app.repaint_shrink(0)
+    themetest.expect("negative control: a region that is too small is noticed", u.differed > 0)
+    say_number("negative control: partial frames=", app.partial_frames() - before)
+    say_number(" differing comparisons=", u.differed as i64)
+    say("\n")
+}
+
+fn main(start: u64) -> i32 {
+    var pictures: str = ""
+    if rt.arg_count(start) > 1 {
+        let p: u64 = rt.arg_ptr(start, 1)
+        unsafe { pictures = str { p: p as *mut u8, n: rt.c_length(p) } }
+    }
+    // The editor keeps its scroll positions in statics, a window starts with those of the window before: the wide ones
+    // first, a phone would leave the slider scrolled out of sight for them.
+    check_negative(pictures)
+    check_window("en", 1180, 760, "en 1180x760", pictures)
+    check_window("ar", 1180, 760, "ar 1180x760", pictures)
+    check_window("de", 390, 760, "de 390x760", pictures)
+    check_window("ar", 390, 760, "ar 390x760", pictures)
+    return themetest.summary("scenerepaint")
+}
