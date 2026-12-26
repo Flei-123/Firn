@@ -16,11 +16,13 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 | metrics | font sets: advances, kerning, fallback ids |
 | fallback, fontprov | fallback chain, font providers |
 | colr, cbdt | colour glyphs |
+| colorface | colour face questions of text layout: is it colour, bitmap advance (Certus) |
 | platglyph, platmetrics | glyphs and metrics from the platform |
 
 Tests: `tools/fui/rasterhole_main.fi` (`raster_finish_hole` against the full
 window, clean-up of the next one), `tools/docview/run_cff.sh` (CFF/CFF2 glyphs
 against fontTools), `tools/docview/run_faceinfo.sh` (faceinfo and cmap
+against fontTools), `tools/docview/run_colorface.sh` (every colour glyph
 against fontTools), `tools/fui/embolden_main.fi` (point geometry),
 `tools/fui/synthbold_main.fi` (rendered synthetic bold), registered in
 `tools/fui/run.sh`.
