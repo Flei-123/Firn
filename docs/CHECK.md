@@ -42,6 +42,7 @@ or function yet.
 ## firnc1
 
 Same command and refusals. Differences: it remembers nothing (every check runs the
-front end), and it has the message gaps of its builds.
+front end), and it has the message gaps of its builds. A missing `main` is reported
+by `check` only; a firnc1 build notices it at the linker.
 
 Gate: `bash tools/check/run.sh`.
