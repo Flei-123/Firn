@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/page/pageexpr.fi -- expressions of a page file: literals, "text {with} holes", names, `row.field`, calls,
+// `!`, `&&`, `||`, `==`, `!=`, `<`, `>`, `~message.key`, `asset("file")`.
+import fui.page.pagecursor
+import fui.page.pageerr
+import fui.page.pagemodel
+
+export { expr, string_literal, blank_expr }
+
+const QUOTE: u8 = 34
+const BACKSLASH: u8 = 92
+const BRACE_OPEN: u8 = 123
+const BRACE_CLOSE: u8 = 125
+const PAREN_OPEN: u8 = 40
+const PAREN_CLOSE: u8 = 41
+const DOT: u8 = 46
+const COMMA: u8 = 44
+const BANG: u8 = 33
+const EQUALS: u8 = 61
+const LESS: u8 = 60
+const GREATER: u8 = 62
+const AMPERSAND: u8 = 38
+const PIPE: u8 = 124
+const TILDE: u8 = 126
+const MINUS: u8 = 45
+
+fn blank_expr(kind: u32, at: pagemodel.Pos) -> pagemodel.Expr {
+    return pagemodel.Expr { kind: kind, text: "", field: "", num: 0, a: 0, b: 0, args_at: 0, args_n: 0, pos: at }
+}
+
+fn put(c: *mut pagecursor.Cursor, x: pagemodel.Expr) -> u32 {
+    unsafe {
+        return pagemodel.add_expr((*c).doc, x)
+    }
+}
+
+fn binary(c: *mut pagecursor.Cursor, kind: u32, a: u32, b: u32, at: pagemodel.Pos) -> u32 {
+    var x: pagemodel.Expr = blank_expr(kind, at)
+    x.a = a
+    x.b = b
+    return put(c, x)
+}
+
+fn text_expr(c: *mut pagecursor.Cursor, s: str, at: pagemodel.Pos) -> u32 {
+    var x: pagemodel.Expr = blank_expr(pagemodel.X_STR, at)
+    x.text = s
+    return put(c, x)
+}
+
+// Takes `a b` when both stand here (blanks before the first only).
+fn pair(c: *mut pagecursor.Cursor, a: u8, b: u8) -> bool {
+    pagecursor.skip_blanks(c)
+    if pagecursor.peek(c) != a || pagecursor.peek_at(c, 1) != b {
+        return false
+    }
+    pagecursor.advance(c)
+    pagecursor.advance(c)
+    return true
+}
+
+fn expr(c: *mut pagecursor.Cursor) -> u32 {
+    var left: u32 = conjunction(c)
+    while pair(c, PIPE, PIPE) {
+        let at: pagemodel.Pos = pagecursor.pos(c)
+        left = binary(c, pagemodel.X_OR, left, conjunction(c), at)
+    }
+    return left
+}
+
+fn conjunction(c: *mut pagecursor.Cursor) -> u32 {
+    var left: u32 = comparison(c)
+    while pair(c, AMPERSAND, AMPERSAND) {
+        let at: pagemodel.Pos = pagecursor.pos(c)
+        left = binary(c, pagemodel.X_AND, left, comparison(c), at)
+    }
+    return left
+}
+
+fn comparison(c: *mut pagecursor.Cursor) -> u32 {
+    let left: u32 = unary(c)
+    let at: pagemodel.Pos = pagecursor.pos(c)
+    if pair(c, EQUALS, EQUALS) {
+        return binary(c, pagemodel.X_EQ, left, unary(c), at)
+    }
+    if pair(c, BANG, EQUALS) {
+        return binary(c, pagemodel.X_NE, left, unary(c), at)
+    }
+    if pagecursor.eat(c, LESS) {
+        return binary(c, pagemodel.X_LT, left, unary(c), at)
+    }
+    if pagecursor.eat(c, GREATER) {
+        return binary(c, pagemodel.X_GT, left, unary(c), at)
+    }
+    return left
+}
+
+fn unary(c: *mut pagecursor.Cursor) -> u32 {
+    pagecursor.skip_blanks(c)
+    let at: pagemodel.Pos = pagecursor.pos(c)
+    if pagecursor.eat(c, BANG) {
+        return binary(c, pagemodel.X_NOT, unary(c), 0, at)
+    }
+    return primary(c, at)
+}
+
+fn primary(c: *mut pagecursor.Cursor, at: pagemodel.Pos) -> u32 {
+    let b: u8 = pagecursor.peek(c)
+    if b == QUOTE {
+        return string_literal(c)
+    }
+    if b == TILDE {
+        pagecursor.advance(c)
+        var key: pagemodel.Expr = blank_expr(pagemodel.X_KEY, at)
+        key.text = key_word(c)
+        if key.text.n == 0 { pagecursor.fail(c, "a message key is expected behind '~'") }
+        return put(c, key)
+    }
+    if (b >= 48 && b <= 57) || b == MINUS {
+        return number(c, at)
+    }
+    if b == PAREN_OPEN {
+        pagecursor.advance(c)
+        pagecursor.open_bracket(c)
+        let inner: u32 = expr(c)
+        if !pagecursor.eat(c, PAREN_CLOSE) { pagecursor.fail(c, "')' is missing") }
+        pagecursor.close_bracket(c)
+        return inner
+    }
+    return named(c, at)
+}
+
+// `a.b-c_d`: a message key may carry dots.
+fn key_word(c: *mut pagecursor.Cursor) -> str {
+    unsafe {
+        let from: usize = (*c).i
+        var more: bool = true
+        while more {
+            let w: str = pagecursor.word(c)
+            more = w.n > 0 && pagecursor.peek(c) == DOT
+            if more { pagecursor.advance(c) }
+        }
+        return pagecursor.slice(c, from, (*c).i)
+    }
+}
+
+fn number(c: *mut pagecursor.Cursor, at: pagemodel.Pos) -> u32 {
+    let negative: bool = pagecursor.eat(c, MINUS)
+    var v: i64 = 0
+    var digits: usize = 0
+    while pagecursor.peek(c) >= 48 && pagecursor.peek(c) <= 57 && digits < 15 {
+        v = v * 10 + (pagecursor.peek(c) - 48) as i64
+        digits = digits + 1
+        pagecursor.advance(c)
+    }
+    if digits == 0 { pagecursor.fail(c, "a number is expected") }
+    var x: pagemodel.Expr = blank_expr(pagemodel.X_INT, at)
+    if negative { x.num = 0 - v } else { x.num = v }
+    return put(c, x)
+}
+
+fn named(c: *mut pagecursor.Cursor, at: pagemodel.Pos) -> u32 {
+    let name: str = pagecursor.word(c)
+    if name.n == 0 {
+        pagecursor.fail(c, "a value is expected")
+        pagecursor.advance(c)
+        return text_expr(c, "", at)
+    }
+    if name == "true" || name == "false" {
+        var t: pagemodel.Expr = blank_expr(pagemodel.X_BOOL, at)
+        if name == "true" { t.num = 1 }
+        return put(c, t)
+    }
+    if pagecursor.peek(c) == PAREN_OPEN {
+        return call(c, name, at)
+    }
+    var x: pagemodel.Expr = blank_expr(pagemodel.X_NAME, at)
+    x.text = name
+    if pagecursor.peek(c) == DOT {
+        pagecursor.advance(c)
+        x.kind = pagemodel.X_FIELD
+        x.field = pagecursor.word(c)
+        if x.field.n == 0 { pagecursor.fail(c, "a field name is expected behind '.'") }
+    }
+    return put(c, x)
+}
+
+fn call(c: *mut pagecursor.Cursor, name: str, at: pagemodel.Pos) -> u32 {
+    pagecursor.advance(c)
+    pagecursor.open_bracket(c)
+    var values: [u32; 8] = [0 as u32; 8]
+    var n: usize = 0
+    while !pagecursor.eat(c, PAREN_CLOSE) {
+        let v: u32 = expr(c)
+        if n < 8 {
+            values[n] = v
+            n = n + 1
+        } else {
+            pagecursor.fail(c, "a call takes at most 8 values")
+        }
+        if !pagecursor.eat(c, COMMA) {
+            if !pagecursor.eat(c, PAREN_CLOSE) { pagecursor.fail(c, "')' is missing") }
+            break
+        }
+    }
+    pagecursor.close_bracket(c)
+    var x: pagemodel.Expr = blank_expr(pagemodel.X_CALL, at)
+    x.text = name
+    unsafe {
+        x.args_at = (*(*c).doc).n_args
+        for k in 0..n {
+            pagemodel.add_arg((*c).doc, pagemodel.Arg { name: "", expr: values[k] })
+        }
+    }
+    x.args_n = n as u32
+    if name == "asset" {
+        return asset(c, x, values[0])
+    }
+    return put(c, x)
+}
+
+// `asset("file")` names a file next to the page; it has to be a literal, the build embeds it.
+fn asset(c: *mut pagecursor.Cursor, x: pagemodel.Expr, first: u32) -> u32 {
+    var out: pagemodel.Expr = x
+    out.kind = pagemodel.X_ASSET
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        if x.args_n != 1 || (*d).exprs[first as usize].kind != pagemodel.X_STR {
+            pagecursor.fail(c, "asset() takes one file name in quotes")
+        } else {
+            out.text = (*d).exprs[first as usize].text
+        }
+    }
+    return put(c, out)
+}
+
+// "text", `\"`, `\\`, `\n`, `{expr}` inside is put in, `{{` and `}}` are plain braces.
+fn string_literal(c: *mut pagecursor.Cursor) -> u32 {
+    unsafe {
+        let start: pagemodel.Pos = pagecursor.pos(c)
+        if !pagecursor.eat(c, QUOTE) {
+            pagecursor.fail(c, "a text in quotes is expected")
+            return text_expr(c, "", start)
+        }
+        var out: u32 = 0
+        var from: usize = (*c).i
+        while !pagecursor.at_end(c) && pagecursor.peek(c) != QUOTE && pagecursor.peek(c) != 10 as u8 {
+            let b: u8 = pagecursor.peek(c)
+            if b == BACKSLASH || ((b == BRACE_OPEN || b == BRACE_CLOSE) && pagecursor.peek_at(c, 1) == b) {
+                out = join(c, out, plain(c, from, (*c).i), start)
+                pagecursor.advance(c)
+                out = join(c, out, escaped(c, b), start)
+                from = (*c).i
+            } else if b == BRACE_OPEN {
+                out = join(c, out, plain(c, from, (*c).i), start)
+                out = join(c, out, hole(c), start)
+                from = (*c).i
+            } else {
+                pagecursor.advance(c)
+            }
+        }
+        out = join(c, out, plain(c, from, (*c).i), start)
+        if pagecursor.peek(c) != QUOTE {
+            pageerr.add((*c).report, (*c).doc, start, "the text is not closed")
+        } else {
+            pagecursor.advance(c)
+        }
+        if out == 0 {
+            return text_expr(c, "", start)
+        }
+        return out
+    }
+}
+
+fn plain(c: *mut pagecursor.Cursor, from: usize, to: usize) -> u32 {
+    if to == from {
+        return 0
+    }
+    return text_expr(c, pagecursor.slice(c, from, to), pagecursor.pos(c))
+}
+
+// The byte behind `\` (or the second brace of a pair) as text.
+fn escaped(c: *mut pagecursor.Cursor, lead: u8) -> u32 {
+    unsafe {
+        let at: pagemodel.Pos = pagecursor.pos(c)
+        let from: usize = (*c).i
+        let b: u8 = pagecursor.peek(c)
+        pagecursor.advance(c)
+        if lead == BACKSLASH && b == 110 as u8 {
+            return text_expr(c, "\n", at)
+        }
+        return text_expr(c, pagecursor.slice(c, from, from + 1), at)
+    }
+}
+
+fn hole(c: *mut pagecursor.Cursor) -> u32 {
+    pagecursor.advance(c)
+    let inner: u32 = expr(c)
+    if !pagecursor.eat(c, BRACE_CLOSE) { pagecursor.fail(c, "'}' is missing in the text") }
+    return inner
+}
+
+fn join(c: *mut pagecursor.Cursor, left: u32, right: u32, at: pagemodel.Pos) -> u32 {
+    if left == 0 {
+        return right
+    }
+    if right == 0 {
+        return left
+    }
+    return binary(c, pagemodel.X_CONCAT, left, right, at)
+}

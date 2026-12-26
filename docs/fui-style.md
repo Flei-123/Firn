@@ -53,16 +53,61 @@ The same from code: `lay.glass(a, node, 24, theme_or_hex_tint, 153)` (blur in px
 
 ## A page like HTML
 
-`lib/fui/el.fi` opens elements by class name, everything else is in the sheet:
+What stands where is a page file (`.page`), the look and the layout are the stylesheet. Indentation nests, as `<div>` does:
 
 ```
-el.button(a, "tile", on_open)
-el.svg(a, "big", ICON)
-el.text(a, "name", "Documents")
-el.close(a)
+// app.page
+state tab = "files"
+list places(sign, name) = [desktop "Desktop", download "Downloads"]
+on open
+
+part tile(sign, name)
+  button.tile @open(name)
+    svg.big folder(sign)
+    "{name}"
+
+.page
+  button.tab.on?(tab == "files") "Files" @set(tab, "files")
+  if tab == "files"
+    each p in places
+      tile p.sign p.name
 ```
 
-`el.open / button / close / empty / text / svg / photo / meter`. Text and `svg` with `currentColor` take their `color` from the sheet, a photo fills its box (`object-fit: cover`). The whole example is `examples/fui_apps/explorer`: a file explorer in glass, two pages, one stylesheet. As in HTML, a transparent layer over the page takes the pointer: keep it as small as what it shows (`align-self: flex-end`).
+```
+tools/fui/pagec/pagec app.page          # checks the file and writes app_page.fi next to it
+```
+
+```
+pageapp.show(a, app_page.new_view())
+pageapp.on(a, app_page.ON_OPEN, open)   // fn open(a: *mut app.App); pageapp.value(a) is the name
+pageapp.watch(a, "app.page")            // saving the file changes the window
+```
+
+| line | means |
+|---|---|
+| `.a.b` | a box with classes; `.a.{name}` takes a class from a value, `.on?(flag)` adds it when true |
+| `"Text {value}"`, `~key` | a text; a message key of the catalog named by `messages "file.opmsg"` |
+| `button`, `text`, `svg`, `photo`, `meter` | elements; their value follows the classes: `svg.sign ICON`, `photo asset("a.jpg")`, `meter 60` |
+| `check`, `toggle`, `radio`, `slider`, `spin`, `select` | the standard controls: `check flag "label"`, `radio state "value" "label"`, `slider state 0 100 "name"`, `select state "name" "a" "b"` |
+| `@name(value)` | what a button or control does: an `on` name, or `set(state, value)` / `flip(state)` |
+| `if` / `else`, `each x in list`, `each i, x in [..]` | conditions and lists; `list name(fields) = []` is filled by the program |
+| `part name(params)`, `slot` | a reusable piece; `slot` is where the caller's lines go |
+| `state`, `const`, `use`, `on` | values the program reads and writes, texts with holes, other files, actions |
+
+- **Checked at build time**: `pagec` reports a wrong name, type or count as `file:line:col: message` and writes nothing. It also
+  writes one `set_` / `get_` function per state and one `ON_` constant per action, so the Firn side cannot misspell them.
+  `tools/fui/pages.sh <folder>` does this for every page of a folder, `fui build` runs it, and `--check` fails when a generated
+  file is stale.
+- **Live**: `watch` reads the page and its `use`d files again when they change. A file with a finding is reported and the window
+  stays. Not covered: a new `state` or `on` gets its first value and no handler until the program is rebuilt; assets and message
+  catalogs are read at build time.
+- **Keyboard and names**: only a button or a control takes `@`; its text is its accessible name.
+- **Without `fui.app`**: implement `pagehost.Host` (`put`, `close`), or use `pagebare` on a bare scene.
+- **Limits**: one page per window, the page owns the window's content, no text field element yet.
+
+Text and `svg` with `currentColor` take their `color` from the sheet, a photo fills its box (`object-fit: cover`). As in HTML, a
+transparent layer over the page takes the pointer: keep it as small as what it shows (`align-self: flex-end`). Examples:
+`examples/fui_apps/explorer` (a file explorer in glass) and `examples/fui_controls` (a settings window).
 
 ## How it fits the app
 

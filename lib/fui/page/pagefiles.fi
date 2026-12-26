@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/page/pagefiles.fi -- the page's files on disk: read them, watch them, load the view again when one changed.
+// `use` and `asset()` names are relative to the folder of the page file.
+import std.rt
+import fui.hotreload
+import fui.page.pageview
+
+export { Watched, watch, poll, wait, read, beside, load_or_say, add_named, named }
+
+const SLASH: u8 = 47
+const NEWLINE: u8 = 10
+const QUOTE: u8 = 34
+
+struct Watched {
+    on: bool,
+    path: str,
+    w: hotreload.Watch,
+}
+
+// The file at `path`, on the heap; "" when it cannot be read.
+fn read(path: str) -> str {
+    var name: rt.Buf = rt.buf_new()
+    var data: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&name, path.p as u64, path.n)
+    rt.buf_push(&name, 0 as u8)
+    let ok: bool = rt.read_file(rt.buf_ptr(&name), &data)
+    rt.buf_free(&name)
+    if !ok {
+        rt.buf_free(&data)
+        return ""
+    }
+    return rt.buf_str(&data)
+}
+
+// `name` in the folder of `path`, on the heap.
+fn beside(path: str, name: str) -> str {
+    var out: rt.Buf = rt.buf_new()
+    var cut: usize = path.n
+    unsafe {
+        while cut > 0 && *((path.p as u64 + (cut - 1) as u64) as *mut u8) != SLASH {
+            cut = cut - 1
+        }
+    }
+    rt.buf_push_bytes(&out, path.p as u64, cut)
+    rt.buf_push_bytes(&out, name.p as u64, name.n)
+    return rt.buf_str(&out)
+}
+
+// Loads the view; findings go to standard error.
+fn load_or_say(v: *mut pageview.View) -> bool {
+    if pageview.load(v) {
+        return true
+    }
+    say(pageview.errors(v))
+    return false
+}
+
+fn piece(s: str, at: usize, n: usize) -> str {
+    unsafe {
+        return str { p: (s.p as u64 + at as u64) as *mut u8, n: n }
+    }
+}
+
+// Reads every file `text` names with `marker` (`use "` or `asset("`) from the folder of `path`.
+fn add_named(v: *mut pageview.View, path: str, text: str, marker: str, asset: bool) {
+    unsafe {
+        var i: usize = 0
+        while i + marker.n < text.n {
+            if piece(text, i, marker.n) != marker {
+                i = i + 1
+            } else {
+                var end: usize = i + marker.n
+                while end < text.n && *((text.p as u64 + end as u64) as *mut u8) != QUOTE {
+                    end = end + 1
+                }
+                let name: str = piece(text, i + marker.n, end - i - marker.n)
+                if asset {
+                    add_asset_once(v, path, name)
+                } else {
+                    let used: str = read(beside(path, name))
+                    if used.n > 0 {
+                        pageview.add_source(v, name, used)
+                        add_named(v, path, used, marker, asset)
+                    }
+                }
+                i = end
+            }
+        }
+    }
+}
+
+// The first name `text` gives behind `marker`, "" when there is none.
+fn named(text: str, marker: str) -> str {
+    unsafe {
+        var i: usize = 0
+        while i + marker.n < text.n {
+            if piece(text, i, marker.n) == marker {
+                var end: usize = i + marker.n
+                while end < text.n && *((text.p as u64 + end as u64) as *mut u8) != QUOTE {
+                    end = end + 1
+                }
+                return piece(text, i + marker.n, end - i - marker.n)
+            }
+            i = i + 1
+        }
+        return ""
+    }
+}
+
+fn add_asset_once(v: *mut pageview.View, path: str, name: str) {
+    for i in 0..pageview.asset_count(v) {
+        if pageview.asset_name(v, i) == name { return }
+    }
+    let data: str = read(beside(path, name))
+    if data.n > 0 { pageview.add_asset(v, name, data) }
+}
+
+// true when the file on disk says something else than the view and was loaded.
+fn watch(f: *mut Watched, v: *mut pageview.View, path: str) -> bool {
+    unsafe {
+        (*f).on = true
+        (*f).path = path
+        (*f).w = hotreload.watch_new()
+        hotreload.watch_add(&(*f).w, path)
+        for i in 1..pageview.file_count(v) {
+            hotreload.watch_add(&(*f).w, beside(path, pageview.file_name(v, i)))
+        }
+        // the file may be newer than the text the program was built with
+        let now: str = read(path)
+        if now.n == 0 || now == pageview.page_source(v) {
+            return false
+        }
+        return load_again(f, v)
+    }
+}
+
+fn say(what: str) {
+    var out: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&out, what.p as u64, what.n)
+    rt.write_everything(2, rt.buf_ptr(&out), rt.buf_len(&out))
+    rt.buf_free(&out)
+}
+
+// false: the file has findings (they are printed) and the view keeps the page it had.
+fn load_again(f: *mut Watched, v: *mut pageview.View) -> bool {
+    unsafe {
+        let page: str = read((*f).path)
+        if page.n == 0 {
+            return false
+        }
+        pageview.set_source(v, "", page)
+        for i in 1..pageview.file_count(v) {
+            let name: str = pageview.file_name(v, i)
+            let text: str = read(beside((*f).path, name))
+            if text.n > 0 { pageview.set_source(v, name, text) }
+        }
+        for i in 0..pageview.asset_count(v) {
+            let name: str = pageview.asset_name(v, i)
+            let data: str = read(beside((*f).path, name))
+            if data.n > 0 { pageview.set_asset(v, name, data) }
+        }
+        return load_or_say(v)
+    }
+}
+
+// true when a changed file was loaded.
+fn poll(f: *mut Watched, v: *mut pageview.View, now: i64) -> bool {
+    unsafe {
+        if !(*f).on || hotreload.watch_poll(&(*f).w, now) == 0 {
+            return false
+        }
+        return load_again(f, v)
+    }
+}
+
+fn wait(f: *mut Watched) -> i64 {
+    unsafe {
+        if !(*f).on {
+            return 0 - 1
+        }
+        return hotreload.watch_wait(&(*f).w)
+    }
+}

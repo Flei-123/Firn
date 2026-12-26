@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/page/pagecontrol.fi -- what each element word puts into its `Elem`, and what the node does when it is used.
+import fui.page.pageeval
+import fui.page.pagehost
+import fui.page.pagemodel
+import fui.page.pagestate
+import fui.page.pagevalue
+
+export { kind_of, fill, remember }
+
+const FULL: i64 = 100
+
+fn arg(c: *mut pageeval.Ctx, n: *mut pagemodel.Node, i: usize) -> u32 {
+    unsafe {
+        return (*(*c).doc).args[(*n).args_at as usize + i].expr
+    }
+}
+
+// The name of the state a control is bound to (its first value).
+fn bound_name(c: *mut pageeval.Ctx, n: *mut pagemodel.Node) -> str {
+    unsafe {
+        return (*(*c).doc).exprs[arg(c, n, 0) as usize].text
+    }
+}
+
+// A box with a text is a text element.
+fn kind_of(c: *mut pageeval.Ctx, n: *mut pagemodel.Node) -> u32 {
+    unsafe {
+        let t: str = (*n).tag
+        if t == "" {
+            if (*n).args_n > 0 { return pagehost.E_TEXT }
+            return pagehost.E_BOX
+        }
+        if t == "text" { return pagehost.E_TEXT }
+        if t == "button" { return pagehost.E_BUTTON }
+        if t == "svg" { return pagehost.E_SVG }
+        if t == "photo" { return pagehost.E_PHOTO }
+        if t == "meter" { return pagehost.E_METER }
+        if t == "check" { return pagehost.E_CHECK }
+        if t == "toggle" { return pagehost.E_TOGGLE }
+        if t == "radio" { return pagehost.E_RADIO }
+        if t == "slider" { return pagehost.E_SLIDER }
+        if t == "spin" { return pagehost.E_SPIN }
+        return pagehost.E_SELECT
+    }
+}
+
+fn number_of(c: *mut pageeval.Ctx, x: u32) -> i64 {
+    return pageeval.eval(c, x).n
+}
+
+fn fill(c: *mut pageeval.Ctx, n: *mut pagemodel.Node, e: *mut pagehost.Elem) {
+    unsafe {
+        let kind: u32 = (*e).kind
+        (*e).clickable = (*n).action.n > 0
+        if kind == pagehost.E_TEXT || kind == pagehost.E_SVG || kind == pagehost.E_PHOTO {
+            (*e).text = pageeval.text_of(c, arg(c, n, 0))
+            (*e).picture = (*c).picture
+        } else if kind == pagehost.E_METER {
+            var share: i64 = number_of(c, arg(c, n, 0))
+            if share < 0 { share = 0 }
+            if share > FULL { share = FULL }
+            (*e).value = share
+        } else if kind == pagehost.E_CHECK || kind == pagehost.E_TOGGLE {
+            (*e).on = pagevalue.truthy(current(c, n))
+            if (*n).args_n > 1 { (*e).text = pageeval.text_of(c, arg(c, n, 1)) }
+        } else if kind == pagehost.E_RADIO {
+            let want: str = pageeval.text_of(c, arg(c, n, 1))
+            (*e).on = pagevalue.as_text(&(*c).arena, current(c, n)) == want
+            (*e).group = bound_name(c, n)
+            if (*n).args_n > 2 { (*e).text = pageeval.text_of(c, arg(c, n, 2)) }
+        } else if kind == pagehost.E_SLIDER || kind == pagehost.E_SPIN {
+            (*e).value = current(c, n).n
+            (*e).lo = number_of(c, arg(c, n, 1))
+            (*e).hi = number_of(c, arg(c, n, 2))
+            if (*n).args_n > 3 { (*e).text = pageeval.text_of(c, arg(c, n, 3)) }
+        } else if kind == pagehost.E_SELECT {
+            select(c, n, e)
+        }
+    }
+}
+
+fn select(c: *mut pageeval.Ctx, n: *mut pagemodel.Node, e: *mut pagehost.Elem) {
+    unsafe {
+        (*e).text = pageeval.text_of(c, arg(c, n, 1))
+        let now: str = pagevalue.as_text(&(*c).arena, current(c, n))
+        var k: u32 = 0
+        for i in 2..((*n).args_n as usize) {
+            (*e).options[k as usize] = pageeval.text_of(c, arg(c, n, i))
+            if (*e).options[k as usize] == now { (*e).value = k as i64 }
+            k = k + 1
+        }
+        (*e).n_options = k
+    }
+}
+
+// The value of the bound state, without counting it as shown: a control follows its own state by itself.
+fn current(c: *mut pageeval.Ctx, n: *mut pagemodel.Node) -> pagevalue.Val {
+    unsafe {
+        let name: str = bound_name(c, n)
+        let s: *mut pagestate.Store = (*c).store
+        let at: i64 = pagestate.slot(s, name)
+        if at >= 0 && (*s).vals[at as usize].kind != pagevalue.V_NONE {
+            return (*s).vals[at as usize]
+        }
+        let d: *mut pagemodel.Doc = (*c).doc
+        return pageeval.eval(c, (*d).states[pagemodel.find_state(d, name) as usize].def)
+    }
+}
+
+// Records what a click or a change of `node` does.
+fn remember(c: *mut pageeval.Ctx, n: *mut pagemodel.Node, e: *mut pagehost.Elem, node: usize) {
+    unsafe {
+        let kind: u32 = (*e).kind
+        let control: bool = kind >= pagehost.E_CHECK
+        if (*n).action.n == 0 && !control {
+            return
+        }
+        var b: pagestate.Binding = pagestate.Binding { node: node, kind: kind, action: (*n).action, arg: "", state: "",
+            value: "", options: (*e).options }
+        if control {
+            b.state = bound_name(c, n)
+            if kind == pagehost.E_RADIO { b.value = pageeval.text_of(c, arg(c, n, 1)) }
+        }
+        if (*n).action == "set" || (*n).action == "flip" {
+            b.state = (*(*c).doc).exprs[(*(*c).doc).args[(*n).action_at as usize].expr as usize].text
+            if (*n).action == "set" {
+                b.value = pageeval.text_of(c, (*(*c).doc).args[(*n).action_at as usize + 1].expr)
+            }
+        } else if (*n).action_n > 0 {
+            b.arg = pageeval.text_of(c, (*(*c).doc).args[(*n).action_at as usize].expr)
+        }
+        pagestate.binding_add((*c).store, b)
+    }
+}

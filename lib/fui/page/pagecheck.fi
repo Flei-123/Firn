@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/page/pagecheck.fi -- every name, field, part, action and message key of a parsed page is looked up before it
+// is shown, so that a typo is a finding with its place and never a blank on the screen.
+import fui.page.pagerules
+import fui.page.pageenv
+import fui.page.pageerr
+import fui.page.pagemodel
+import fui.page.pagetypes
+
+export { check }
+
+const PART_DEPTH_MAX: u32 = 16
+
+// `has_key(ud, key)` answers for the catalog; the findings are added to `report`.
+fn check(d: *mut pagemodel.Doc, report: *mut pageerr.Report, ud: u64, has_key: fn(u64, str) -> bool) {
+    var k: pageenv.Check = pageenv.check_new(d, report, ud, has_key)
+    unsafe {
+        if (*d).full { pageerr.add(report, d, pagemodel.Pos { file: 0, line: 1, col: 1 }, "the page is too large") }
+        states(&k)
+        cells(&k)
+        nodes(&k, (*d).root, 0)
+        unused_parts(&k)
+        unused_consts(&k)
+    }
+}
+
+fn states(k: *mut pageenv.Check) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*k).doc
+        for i in 0..((*d).n_states as usize) {
+            let t: u32 = pagetypes.of(k, (*d).states[i].def)
+            if t == pageenv.T_ROW || t == pageenv.T_LIST {
+                pageerr.add((*k).report, d, (*d).states[i].pos, "a state holds a text, a number or true/false")
+            }
+        }
+    }
+}
+
+// Values written in list rows and parameter defaults see the page's own names only.
+fn cells(k: *mut pageenv.Check) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*k).doc
+        for i in 0..((*d).n_cells as usize) {
+            pagetypes.scalar(k, (*d).cells[i])
+        }
+        for i in 0..((*d).n_params as usize) {
+            if (*d).params[i].def != 0 { pagetypes.scalar(k, (*d).params[i].def) }
+        }
+    }
+}
+
+// Parts and templates that nothing uses are still checked, with arguments of unknown type.
+fn unused_parts(k: *mut pageenv.Check) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*k).doc
+        for i in 0..((*d).n_parts as usize) {
+            if !(*k).used_part[i] {
+                part_body(k, i, 0, 0, 0)
+            }
+        }
+    }
+}
+
+fn unused_consts(k: *mut pageenv.Check) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*k).doc
+        for i in 0..((*d).n_consts as usize) {
+            if !(*k).used_const[i] {
+                pagetypes.constant_body(k, i, 0 as u32, 0)
+            }
+        }
+    }
+}
+
+fn nodes(k: *mut pageenv.Check, first: u32, depth: u32) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*k).doc
+        var i: u32 = first
+        while i != 0 {
+            let n: *mut pagemodel.Node = &(*d).nodes[i as usize]
+            if (*n).kind == pagemodel.N_IF {
+                pagetypes.scalar(k, (*n).expr)
+                nodes(k, (*n).child, depth)
+                nodes(k, (*n).other, depth)
+            } else if (*n).kind == pagemodel.N_EACH {
+                repeat(k, n, depth)
+            } else if (*n).kind == pagemodel.N_PART {
+                call(k, n, depth)
+            } else if (*n).kind == pagemodel.N_ELEMENT {
+                pagerules.element(k, n)
+                nodes(k, (*n).child, depth)
+            }
+            i = (*n).next
+        }
+    }
+}
+
+fn repeat(k: *mut pageenv.Check, n: *mut pagemodel.Node, depth: u32) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*k).doc
+        let written: bool = (*n).tag.n == 0
+        var list: i64 = 0 - 1
+        if written {
+            for i in 0..((*n).args_n as usize) {
+                pagetypes.scalar(k, (*d).args[(*n).args_at as usize + i].expr)
+            }
+        } else {
+            list = pagemodel.find_list(d, (*n).tag)
+            if list < 0 { pageerr.add_with((*k).report, d, (*n).pos, "unknown list", (*n).tag) }
+        }
+        let mark: usize = (*k).n
+        if (*n).index.n > 0 { pageenv.bind(k, (*n).index, pageenv.T_INT, 0) }
+        if written {
+            pageenv.bind(k, (*n).bind, pageenv.T_TEXT, 0)
+        } else if list < 0 {
+            pageenv.bind(k, (*n).bind, pageenv.T_ANY, 0)
+        } else {
+            pageenv.bind(k, (*n).bind, pageenv.T_ROW, list as u32)
+        }
+        nodes(k, (*n).child, depth)
+        (*k).n = mark
+    }
+}
+
+fn call(k: *mut pageenv.Check, n: *mut pagemodel.Node, depth: u32) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*k).doc
+        let found: i64 = pagemodel.find_part(d, (*n).tag)
+        if found < 0 {
+            pageerr.add_with((*k).report, d, (*n).pos, "unknown element or part", (*n).tag)
+            for a in 0..((*n).args_n as usize) {
+                pagetypes.of(k, (*d).args[(*n).args_at as usize + a].expr)
+            }
+            nodes(k, (*n).child, depth)
+            return
+        }
+        if (*n).classes_n > 0 || (*n).action.n > 0 {
+            pageerr.add_with((*k).report, d, (*n).pos, "classes and '@' go on an element inside the part, not on", (*n).tag)
+        }
+        (*k).used_part[found as usize] = true
+        nodes(k, (*n).child, depth) // the children are read in the caller's names
+        if depth < PART_DEPTH_MAX {
+            part_body(k, found as usize, (*n).args_at, (*n).args_n, depth + 1)
+        } else {
+            pageerr.add_with((*k).report, d, (*n).pos, "parts call each other without end at", (*n).tag)
+        }
+    }
+}
+
+// Checks the lines of part `at` with the types of the arguments `args_at .. args_at + args_n`.
+fn part_body(k: *mut pageenv.Check, at: usize, args_at: u32, args_n: u32, depth: u32) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*k).doc
+        let p: *mut pagemodel.Part = &(*d).parts[at]
+        var types: [u32; 8] = [pageenv.T_ANY; 8]
+        var lists: [u32; 8] = [0 as u32; 8]
+        if (*k).used_part[at] {
+            pagerules.arguments(k, p, args_at, args_n, &types, &lists)
+        }
+        let mark: usize = (*k).n
+        let base: usize = (*k).base
+        (*k).base = mark
+        for i in 0..((*p).params_n as usize) {
+            pageenv.bind(k, (*d).params[(*p).params_at as usize + i].name, types[i], lists[i])
+        }
+        nodes(k, (*p).body, depth)
+        (*k).n = mark
+        (*k).base = base
+    }
+}

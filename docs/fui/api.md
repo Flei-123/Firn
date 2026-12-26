@@ -54,15 +54,15 @@ true while a list is still running out (a fling, a wheel tween): the window has 
 
 ### `fn set_extra_wake(a: *mut App, ud: u64, tick: fn(u64, i64) -> bool, wait: fn(u64, i64) -> i64)`
 
-a63: register the extra timer (call once, after the window exists). The window repaints when `tick` says so and wakes every `wait` ms; this is what runs a fling / animated pictures of a view that is no virtual list.
+a63: register an extra timer (after the window exists). The window repaints when `tick` says so and wakes every `wait` ms. The same `tick` again replaces its entry; up to WAKES_MAX run side by side.
 
 ### `fn extra_wake_tick(a: *mut App, now: i64) -> bool`
 
-the extra timer: true = paint again
+the extra timers: true = paint again
 
 ### `fn extra_wake_wait(a: *mut App, now: i64) -> i64`
 
-the extra timer: ms to the next tick (-1: none)
+the extra timers: ms to the next tick (-1: none)
 
 ### `fn frame_wait_ms(a: *mut App) -> i64`
 
@@ -538,6 +538,10 @@ The host says node `i` was activated (click, Enter, space).
 
 A window of `w` x `h` design points (at 96 dpi: pixels) titled `title`. Nothing is shown before `run`. Returns 0 only when there is no memory.
 
+### `fn reset_content(a: *mut App)`
+
+Empties the window for a new build of its whole content. The same structure built again lands in the same node slots, so the keyboard focus stays where it was.
+
 ### `fn run(a: *mut App) -> i32`
 
 Show the window and run until it is closed or `quit` is called. The answer is the exit code for `main` (0 = closed normally). In the browser `run` returns at once and the page lives on in the host.
@@ -561,6 +565,10 @@ the answers of a dialog
 ### `const OPT_MAX: usize`
 
 ### `const NONE: usize`
+
+### `fn reset_controls(a: *mut app.App)`
+
+Forgets every control of the window, before the content is built anew (app.reset_content).
 
 ### `fn checkbox(a: *mut app.App, text: str, on: bool, on_change: fn(*mut app.App, usize)) -> usize`
 

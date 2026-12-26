@@ -46,7 +46,7 @@ Switches between the light and the dark theme.
 app.set_dark(a, true)
 ```
 
-Related: `app.set_look`, `app.app_theme`, `app.follow_host`, `app.set_text_scale`, `app.set_insets`, `app.set_root_pad`, `app.inset`, `app.set_language`, `app.app_reduced_motion`, `app.use_mono_face`
+Related: `app.set_look`, `app.app_theme`, `app.follow_host`, `app.set_text_scale`, `app.set_insets`, `app.set_root_pad`, `app.inset`, `app.reset_content`, `appctl.reset_controls`, `app.set_language`, `app.app_reduced_motion`, `app.use_mono_face`
 
 ### `app.set_data`
 

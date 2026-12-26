@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/page/pagemodel.fi -- the parsed form of a page file: fixed tables that refer to each other by index.
+import std.rt
+
+export {
+    Pos, Expr, Class, Node, Arg, Part, Param, Const, List, State, Action, Doc,
+    X_STR, X_INT, X_BOOL, X_NAME, X_FIELD, X_CALL, X_NOT, X_AND, X_OR, X_EQ, X_NE, X_LT, X_GT, X_CONCAT, X_KEY, X_ASSET,
+    N_ELEMENT, N_PART, N_IF, N_EACH, N_SLOT,
+    NONE, EXPR_MAX, NODE_MAX, CLASS_MAX, ARG_MAX, PARAM_MAX, PART_MAX, CONST_MAX, LIST_MAX, CELL_MAX, STATE_MAX, ACTION_MAX, FILE_MAX,
+    doc_new, doc_free, add_expr, add_node, add_class, add_arg, add_param, find_part, find_const, find_list, find_state, find_action,
+}
+
+// Index 0 of the expression and node tables is never used, so 0 means "none".
+const NONE: u32 = 0
+
+const X_STR: u32 = 1
+const X_INT: u32 = 2
+const X_BOOL: u32 = 3
+const X_NAME: u32 = 4
+const X_FIELD: u32 = 5
+const X_CALL: u32 = 6
+const X_NOT: u32 = 7
+const X_AND: u32 = 8
+const X_OR: u32 = 9
+const X_EQ: u32 = 10
+const X_NE: u32 = 11
+const X_LT: u32 = 12
+const X_GT: u32 = 13
+const X_CONCAT: u32 = 14
+const X_KEY: u32 = 15
+const X_ASSET: u32 = 16
+
+const N_ELEMENT: u32 = 1
+const N_PART: u32 = 2
+const N_IF: u32 = 3
+const N_EACH: u32 = 4
+const N_SLOT: u32 = 5
+
+const EXPR_MAX: usize = 4096
+const NODE_MAX: usize = 1024
+const CLASS_MAX: usize = 1536
+const ARG_MAX: usize = 2048
+const PARAM_MAX: usize = 256
+const PART_MAX: usize = 64
+const CONST_MAX: usize = 192
+const LIST_MAX: usize = 32
+const CELL_MAX: usize = 2048
+const STATE_MAX: usize = 64
+const ACTION_MAX: usize = 64
+const FILE_MAX: usize = 16
+
+struct Pos { file: u32, line: u32, col: u32 }
+
+// `text` is the string, name or key; `field` the part behind a dot; `a`, `b` are operand expressions.
+struct Expr { kind: u32, text: str, field: str, num: i64, a: u32, b: u32, args_at: u32, args_n: u32, pos: Pos }
+
+// A class of an element: a plain `name`, a computed one (`expr`), either of them only when `cond` holds.
+struct Class { name: str, expr: u32, cond: u32 }
+
+struct Node {
+    kind: u32,
+    tag: str, // element word, part name or the list of an `each`
+    bind: str, // loop variable of an `each`
+    index: str, // position variable of an `each`
+    expr: u32, // condition of an `if`
+    classes_at: u32,
+    classes_n: u32,
+    args_at: u32,
+    args_n: u32,
+    action: str, // the word behind `@`
+    action_at: u32,
+    action_n: u32, // arguments of the action
+    child: u32,
+    next: u32,
+    other: u32, // `else` branch of an `if`
+    pos: Pos,
+}
+
+struct Arg { name: str, expr: u32 }
+
+struct Part { name: str, params_at: u32, params_n: u32, body: u32, pos: Pos }
+
+struct Param { name: str, def: u32 }
+
+struct Const { name: str, params_at: u32, params_n: u32, body: u32, pos: Pos }
+
+// Rows of values under field names; `cells` holds `rows * params_n` expressions from `cells_at`.
+struct List { name: str, params_at: u32, params_n: u32, cells_at: u32, rows: u32, pos: Pos }
+
+struct State { name: str, def: u32, pos: Pos }
+
+struct Action { name: str, pos: Pos }
+
+struct Doc {
+    exprs: [Expr; 4096],
+    nodes: [Node; 1024],
+    classes: [Class; 1536],
+    args: [Arg; 2048],
+    params: [Param; 256],
+    parts: [Part; 64],
+    consts: [Const; 192],
+    lists: [List; 32],
+    cells: [u32; 2048],
+    states: [State; 64],
+    actions: [Action; 64],
+    files: [str; 16], // names for error messages, index = Pos.file
+    n_exprs: u32,
+    n_nodes: u32,
+    n_classes: u32,
+    n_args: u32,
+    n_params: u32,
+    n_parts: u32,
+    n_consts: u32,
+    n_lists: u32,
+    n_cells: u32,
+    n_states: u32,
+    n_actions: u32,
+    n_files: u32,
+    root: u32, // first element of the page
+    messages: str, // the catalog named by `messages`, "" = none
+    full: bool, // a table overflowed
+}
+
+// An empty document on the heap; 0 when there is no memory. It is never freed piecewise: drop it with `rt.heap_free`.
+fn doc_new() -> *mut Doc {
+    let n: usize = size_of[Doc]()
+    let p: u64 = rt.heap_alloc(n)
+    if p == 0 {
+        return 0 as u64 as *mut Doc
+    }
+    rt.mem_set(p, 0 as u8, n)
+    let d: *mut Doc = p as *mut Doc
+    unsafe {
+        (*d).n_exprs = 1
+        (*d).n_nodes = 1
+    }
+    return d
+}
+
+fn doc_free(d: *mut Doc) {
+    rt.heap_free(d as u64, size_of[Doc]())
+}
+
+fn add_expr(d: *mut Doc, x: Expr) -> u32 {
+    unsafe {
+        let i: u32 = (*d).n_exprs
+        if i as usize >= EXPR_MAX {
+            (*d).full = true
+            return NONE
+        }
+        (*d).exprs[i as usize] = x
+        (*d).n_exprs = i + 1
+        return i
+    }
+}
+
+fn add_node(d: *mut Doc, x: Node) -> u32 {
+    unsafe {
+        let i: u32 = (*d).n_nodes
+        if i as usize >= NODE_MAX {
+            (*d).full = true
+            return NONE
+        }
+        (*d).nodes[i as usize] = x
+        (*d).n_nodes = i + 1
+        return i
+    }
+}
+
+fn add_class(d: *mut Doc, c: Class) {
+    unsafe {
+        let i: usize = (*d).n_classes as usize
+        if i >= CLASS_MAX {
+            (*d).full = true
+        } else {
+            (*d).classes[i] = c
+            (*d).n_classes = (*d).n_classes + 1
+        }
+    }
+}
+
+fn add_arg(d: *mut Doc, a: Arg) {
+    unsafe {
+        let i: usize = (*d).n_args as usize
+        if i >= ARG_MAX {
+            (*d).full = true
+        } else {
+            (*d).args[i] = a
+            (*d).n_args = (*d).n_args + 1
+        }
+    }
+}
+
+fn add_param(d: *mut Doc, p: Param) {
+    unsafe {
+        let i: usize = (*d).n_params as usize
+        if i >= PARAM_MAX {
+            (*d).full = true
+        } else {
+            (*d).params[i] = p
+            (*d).n_params = (*d).n_params + 1
+        }
+    }
+}
+
+// The finders return the index or -1.
+fn find_part(d: *mut Doc, name: str) -> i64 {
+    unsafe {
+        for i in 0..((*d).n_parts as usize) {
+            if (*d).parts[i].name == name { return i as i64 }
+        }
+        return 0 - 1
+    }
+}
+
+fn find_const(d: *mut Doc, name: str) -> i64 {
+    unsafe {
+        for i in 0..((*d).n_consts as usize) {
+            if (*d).consts[i].name == name { return i as i64 }
+        }
+        return 0 - 1
+    }
+}
+
+fn find_list(d: *mut Doc, name: str) -> i64 {
+    unsafe {
+        for i in 0..((*d).n_lists as usize) {
+            if (*d).lists[i].name == name { return i as i64 }
+        }
+        return 0 - 1
+    }
+}
+
+fn find_state(d: *mut Doc, name: str) -> i64 {
+    unsafe {
+        for i in 0..((*d).n_states as usize) {
+            if (*d).states[i].name == name { return i as i64 }
+        }
+        return 0 - 1
+    }
+}
+
+fn find_action(d: *mut Doc, name: str) -> i64 {
+    unsafe {
+        for i in 0..((*d).n_actions as usize) {
+            if (*d).actions[i].name == name { return i as i64 }
+        }
+        return 0 - 1
+    }
+}

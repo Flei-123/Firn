@@ -59,6 +59,7 @@ verb_build() {
     build_parse_args "$@"
     fui_require_firnc
     manifest_load "$DIR"
+    FIRNC=$FIRNC "$FUI_ROOT/tools/fui/pages.sh" "$APP_DIR" || fui_die 1 "a page file has findings"
     build_select_targets
     OUT=$(realpath -m "${OUT:-$APP_DIR/dist}")
     build_check_available

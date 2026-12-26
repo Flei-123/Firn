@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/page/pageview.fi -- a page as a program holds it: load and check the file, set values, build into a host, and
+// turn clicks and changes back into actions. No fui.app: a host with its own window uses exactly this.
+//
+//     let v: *mut pageview.View = pageview.create("app.page", SOURCE)
+//     pageview.add_source(v, "icons.page", ICONS)       // every `use`
+//     pageview.add_asset(v, "logo.png", LOGO)           // every asset()
+//     if !pageview.load(v) { .. pageview.errors(v) .. }
+//     pageview.build(v, &host)
+//     let f: pageview.Fired = pageview.click(v, node)
+import std.rt
+import fui.page.pagecheck
+import fui.page.pagecursor
+import fui.page.pagedecl
+import fui.page.pageerr
+import fui.page.pageeval
+import fui.page.pagehost
+import fui.page.pagemodel
+import fui.page.pagerun
+import fui.page.pagestate
+import fui.page.pagevalue
+import fui.scene
+
+export {
+    View, Fired, create, add_source, set_source, add_asset, set_asset, set_translator, set_picture, load, errors, build, doc,
+    set_flag, set_number, set_text, flag_of, number_of, text_of, list_clear, list_row, click, change, change_text,
+    page_source, file_count, file_name, asset_count, asset_name, source_count, source_text,
+}
+
+const ASSETS_MAX: usize = 32
+
+// What the host has to do after a click or a change.
+struct Fired {
+    action: str, // the host's action, "" = none
+    arg: str,
+    rebuild: bool, // something the page shows has changed
+}
+
+struct View {
+    name: str,
+    source: str,
+    sources: pagedecl.Sources,
+    asset_names: [str; 32],
+    asset_data: [str; 32],
+    n_assets: usize,
+    doc: *mut pagemodel.Doc,
+    store: *mut pagestate.Store,
+    report: pageerr.Report,
+    ctx: pageeval.Ctx,
+    ud: u64,
+    has_key: fn(u64, str) -> bool,
+}
+
+fn no_key(ud: u64, key: str) -> bool {
+    return false
+}
+
+fn asset_of(ud: u64, name: str) -> str {
+    unsafe {
+        let v: *mut View = ud as *mut View
+        for i in 0..((*v).n_assets) {
+            if (*v).asset_names[i] == name { return (*v).asset_data[i] }
+        }
+        return ""
+    }
+}
+
+// `name` is what findings say in front of the line; `source` must stay alive as long as the view.
+fn create(name: str, source: str) -> *mut View {
+    let p: u64 = rt.heap_alloc(size_of[View]())
+    rt.mem_set(p, 0 as u8, size_of[View]())
+    let v: *mut View = p as *mut View
+    gc_track[View](p, size_of[View]() as u64) // a host in a GC program hands in texts the collector must see
+    unsafe {
+        let store: *mut pagestate.Store = pagestate.store_new()
+        *v = View { name: name, source: source, sources: pagedecl.sources_new(), asset_names: [""; 32], asset_data: [""; 32],
+            n_assets: 0, doc: 0 as u64 as *mut pagemodel.Doc, store: store, report: pageerr.report_new(),
+            ctx: pageeval.ctx_new(store), ud: 0, has_key: no_key }
+        (*v).ctx.asset_ud = p
+        (*v).ctx.asset = asset_of
+    }
+    return v
+}
+
+fn add_source(v: *mut View, name: str, text: str) {
+    unsafe {
+        pagedecl.add_source(&(*v).sources, name, text)
+    }
+}
+
+// New text for the page ("" = the page itself) or for a `use`d file, for a reload.
+fn set_source(v: *mut View, name: str, text: str) {
+    unsafe {
+        if name == "" {
+            (*v).source = text
+        }
+        for i in 0..((*v).sources.n) {
+            if (*v).sources.names[i] == name { (*v).sources.texts[i] = text }
+        }
+    }
+}
+
+fn add_asset(v: *mut View, name: str, data: str) {
+    unsafe {
+        if (*v).n_assets < ASSETS_MAX {
+            (*v).asset_names[(*v).n_assets] = name
+            (*v).asset_data[(*v).n_assets] = data
+            (*v).n_assets = (*v).n_assets + 1
+        }
+    }
+}
+
+fn set_asset(v: *mut View, name: str, data: str) {
+    unsafe {
+        for i in 0..((*v).n_assets) {
+            if (*v).asset_names[i] == name { (*v).asset_data[i] = data }
+        }
+    }
+}
+
+// How `~key` is turned into text, and whether a key exists. The default knows no key.
+fn set_translator(v: *mut View, ud: u64, has: fn(u64, str) -> bool, text: fn(u64, str) -> str) {
+    unsafe {
+        (*v).ud = ud
+        (*v).has_key = has
+        (*v).ctx.translate_ud = ud
+        (*v).ctx.translate = text
+    }
+}
+
+// What shows a `photo` (lib/fui/elphoto.fi); without one a photo leaves its room empty.
+fn set_picture(v: *mut View, show: fn(*mut scene.Scene, usize, str)) {
+    unsafe {
+        (*v).ctx.picture = show
+    }
+}
+
+// Parses and checks. On a finding the view keeps the page it had and returns false; `errors` says why.
+fn load(v: *mut View) -> bool {
+    unsafe {
+        pageerr.clear(&(*v).report)
+        let d: *mut pagemodel.Doc = pagemodel.doc_new()
+        if d as u64 == 0 {
+            return false
+        }
+        (*d).files[0] = (*v).name
+        (*d).n_files = 1
+        var c: pagecursor.Cursor = pagecursor.cursor_new((*v).source, 0, d, &(*v).report)
+        pagedecl.file(&c, &(*v).sources, 0)
+        pagecheck.check(d, &(*v).report, (*v).ud, (*v).has_key)
+        check_assets(v, d)
+        if pageerr.total(&(*v).report) > 0 {
+            pagemodel.doc_free(d)
+            return false
+        }
+        if (*v).doc as u64 != 0 {
+            pagemodel.doc_free((*v).doc)
+        }
+        (*v).doc = d
+        (*v).ctx.doc = d
+        return true
+    }
+}
+
+fn check_assets(v: *mut View, d: *mut pagemodel.Doc) {
+    unsafe {
+        for i in 1..((*d).n_exprs as usize) {
+            let e: *mut pagemodel.Expr = &(*d).exprs[i]
+            if (*e).kind == pagemodel.X_ASSET && asset_of(v as u64, (*e).text).n == 0 {
+                pageerr.add_with(&(*v).report, d, (*e).pos, "cannot read the asset", (*e).text)
+            }
+        }
+    }
+}
+
+fn errors(v: *mut View) -> str {
+    unsafe {
+        return pageerr.text(&(*v).report)
+    }
+}
+
+fn doc(v: *mut View) -> *mut pagemodel.Doc {
+    unsafe {
+        return (*v).doc
+    }
+}
+
+fn build(v: *mut View, host: *mut pagehost.Host) {
+    unsafe {
+        if (*v).doc as u64 != 0 {
+            pagerun.run(&(*v).ctx, host)
+        }
+    }
+}
+
+// ------------------------------------------------------------------ values
+
+fn set_flag(v: *mut View, name: str, on: bool) -> bool {
+    unsafe {
+        return pagestate.put((*v).store, name, pagevalue.flag(on))
+    }
+}
+
+fn set_number(v: *mut View, name: str, n: i64) -> bool {
+    unsafe {
+        return pagestate.put((*v).store, name, pagevalue.number(n))
+    }
+}
+
+fn set_text(v: *mut View, name: str, s: str) -> bool {
+    unsafe {
+        return pagestate.put((*v).store, name, pagevalue.text(s))
+    }
+}
+
+fn value_of(v: *mut View, name: str) -> pagevalue.Val {
+    unsafe {
+        let at: i64 = pagestate.slot_of((*v).store, name)
+        if at >= 0 && (*(*v).store).vals[at as usize].kind != pagevalue.V_NONE {
+            return (*(*v).store).vals[at as usize]
+        }
+        let d: *mut pagemodel.Doc = (*v).doc
+        let state: i64 = pagemodel.find_state(d, name)
+        if state < 0 {
+            return pagevalue.text("")
+        }
+        return pageeval.eval(&(*v).ctx, (*d).states[state as usize].def)
+    }
+}
+
+fn flag_of(v: *mut View, name: str) -> bool {
+    return pagevalue.truthy(value_of(v, name))
+}
+
+fn number_of(v: *mut View, name: str) -> i64 {
+    return value_of(v, name).n
+}
+
+fn text_of(v: *mut View, name: str) -> str {
+    return value_of(v, name).s
+}
+
+// The host's rows replace the ones written in the file.
+fn list_clear(v: *mut View, name: str) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*v).doc
+        if d as u64 == 0 {
+            return
+        }
+        let at: i64 = pagemodel.find_list(d, name)
+        if at >= 0 {
+            pagestate.list_clear((*v).store, name, (*d).lists[at as usize].params_n)
+        }
+    }
+}
+
+fn list_row(v: *mut View, name: str, values: *[str; 8]) {
+    unsafe {
+        pagestate.list_row((*v).store, name, values)
+    }
+}
+
+// ------------------------------------------------------------------ input
+
+fn nothing_fired() -> Fired {
+    return Fired { action: "", arg: "", rebuild: false }
+}
+
+// Writes the state a binding stands for; true when the page shows that state and has to be built again.
+fn write(v: *mut View, name: str, value: pagevalue.Val) -> bool {
+    unsafe {
+        if !pagestate.put((*v).store, name, value) {
+            return false
+        }
+        let at: i64 = pagestate.slot_of((*v).store, name)
+        return (*(*v).store).read[at as usize]
+    }
+}
+
+fn click(v: *mut View, node: usize) -> Fired {
+    unsafe {
+        let b: *mut pagestate.Binding = pagestate.binding_of((*v).store, node)
+        if b as u64 == 0 || (*b).kind >= pagehost.E_CHECK {
+            return nothing_fired()
+        }
+        if (*b).action == "set" {
+            let next: pagevalue.Val = typed(v, (*b).state, (*b).value)
+            return Fired { action: "", arg: "", rebuild: write(v, (*b).state, next) }
+        }
+        if (*b).action == "flip" {
+            return Fired { action: "", arg: "", rebuild: write(v, (*b).state, pagevalue.flag(!flag_of(v, (*b).state))) }
+        }
+        return Fired { action: (*b).action, arg: (*b).arg, rebuild: false }
+    }
+}
+
+// A text turned into the type the state started with.
+fn typed(v: *mut View, name: str, s: str) -> pagevalue.Val {
+    let now: pagevalue.Val = value_of(v, name)
+    if now.kind == pagevalue.V_BOOL {
+        return pagevalue.flag(s == "true")
+    }
+    if now.kind == pagevalue.V_INT {
+        var n: i64 = 0
+        var sign: i64 = 1
+        for i in 0..s.n {
+            unsafe {
+                let b: u8 = *((s.p as u64 + i as u64) as *mut u8)
+                if b == 45 as u8 { sign = 0 - 1 } else if b >= 48 && b <= 57 && n < 1000000000000 { n = n * 10 + (b - 48) as i64 }
+            }
+        }
+        return pagevalue.number(n * sign)
+    }
+    return pagevalue.text(s)
+}
+
+// A control was used: `n` is 0/1 for check, toggle and radio, the position of a slider or spin box, the option of a select.
+fn change(v: *mut View, node: usize, n: i64) -> Fired {
+    unsafe {
+        let b: *mut pagestate.Binding = pagestate.binding_of((*v).store, node)
+        if b as u64 == 0 || (*b).kind < pagehost.E_CHECK {
+            return nothing_fired()
+        }
+        var next: pagevalue.Val = pagevalue.number(n)
+        if (*b).kind == pagehost.E_CHECK || (*b).kind == pagehost.E_TOGGLE {
+            next = pagevalue.flag(n != 0)
+        } else if (*b).kind == pagehost.E_RADIO {
+            if n == 0 { return nothing_fired() } // the radio that was left
+            next = pagevalue.text((*b).value)
+        } else if (*b).kind == pagehost.E_SELECT {
+            if n < 0 || n >= 8 { return nothing_fired() }
+            next = pagevalue.text((*b).options[n as usize])
+        }
+        let shown: bool = write(v, (*b).state, next)
+        return Fired { action: (*b).action, arg: (*b).arg, rebuild: shown }
+    }
+}
+
+fn change_text(v: *mut View, node: usize, s: str) -> Fired {
+    unsafe {
+        let b: *mut pagestate.Binding = pagestate.binding_of((*v).store, node)
+        if b as u64 == 0 {
+            return nothing_fired()
+        }
+        let shown: bool = write(v, (*b).state, pagevalue.text(s))
+        return Fired { action: (*b).action, arg: (*b).arg, rebuild: shown }
+    }
+}
+
+// ------------------------------------------------------------------ the files behind it (for reload and the generator)
+
+// The text of the page itself.
+fn page_source(v: *mut View) -> str {
+    unsafe {
+        return (*v).source
+    }
+}
+
+// The `use`d texts registered so far.
+fn source_count(v: *mut View) -> usize {
+    unsafe {
+        return (*v).sources.n
+    }
+}
+
+fn source_text(v: *mut View, i: usize) -> str {
+    unsafe {
+        return (*v).sources.texts[i]
+    }
+}
+
+fn file_count(v: *mut View) -> usize {
+    unsafe {
+        return (*(*v).doc).n_files as usize
+    }
+}
+
+fn file_name(v: *mut View, i: usize) -> str {
+    unsafe {
+        return (*(*v).doc).files[i]
+    }
+}
+
+fn asset_count(v: *mut View) -> usize {
+    unsafe {
+        return (*v).n_assets
+    }
+}
+
+fn asset_name(v: *mut View, i: usize) -> str {
+    unsafe {
+        return (*v).asset_names[i]
+    }
+}

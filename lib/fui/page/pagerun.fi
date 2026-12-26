@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/page/pagerun.fi -- walks the parsed page and hands every element to the host.
+import fui.page.pagecontrol
+import fui.page.pageeval
+import fui.page.pagehost
+import fui.page.pagemodel
+import fui.page.pagestate
+import fui.page.pagevalue
+
+export { run }
+
+const DEPTH_MAX: u32 = 32
+
+// The children of a part call, read where the call stands.
+struct Slot { first: u32, locals: usize, base: usize, outer: u64 }
+
+fn run(c: *mut pageeval.Ctx, host: *mut pagehost.Host) {
+    unsafe {
+        pagevalue.arena_reset(&(*c).arena)
+        pagestate.bindings_clear((*c).store)
+        (*c).n = 0
+        (*c).base = 0
+        for i in 0..((*(*c).store).n) {
+            (*(*c).store).read[i] = false
+        }
+        nodes(c, host, (*(*c).doc).root, 0, 0)
+    }
+}
+
+fn nodes(c: *mut pageeval.Ctx, h: *mut pagehost.Host, first: u32, slot: u64, depth: u32) {
+    unsafe {
+        var i: u32 = first
+        while i != 0 {
+            let n: *mut pagemodel.Node = &(*(*c).doc).nodes[i as usize]
+            if (*n).kind == pagemodel.N_IF {
+                if pagevalue.truthy(pageeval.eval(c, (*n).expr)) {
+                    nodes(c, h, (*n).child, slot, depth)
+                } else {
+                    nodes(c, h, (*n).other, slot, depth)
+                }
+            } else if (*n).kind == pagemodel.N_EACH {
+                repeat(c, h, n, slot, depth)
+            } else if (*n).kind == pagemodel.N_PART {
+                part(c, h, n, slot, depth)
+            } else if (*n).kind == pagemodel.N_SLOT {
+                children(c, h, slot, depth)
+            } else {
+                element(c, h, n, slot, depth)
+            }
+            i = (*n).next
+        }
+    }
+}
+
+// `each x in [a, b]`
+fn written(c: *mut pageeval.Ctx, h: *mut pagehost.Host, n: *mut pagemodel.Node, slot: u64, depth: u32) {
+    unsafe {
+        for i in 0..((*n).args_n as usize) {
+            let v: pagevalue.Val = pageeval.eval(c, (*(*c).doc).args[(*n).args_at as usize + i].expr)
+            let mark: usize = (*c).n
+            if (*n).index.n > 0 { pageeval.bind(c, (*n).index, pagevalue.number(i as i64)) }
+            pageeval.bind(c, (*n).bind, v)
+            nodes(c, h, (*n).child, slot, depth)
+            (*c).n = mark
+        }
+    }
+}
+
+fn repeat(c: *mut pageeval.Ctx, h: *mut pagehost.Host, n: *mut pagemodel.Node, slot: u64, depth: u32) {
+    unsafe {
+        if (*n).tag.n == 0 {
+            written(c, h, n, slot, depth)
+            return
+        }
+        let list: pagevalue.Val = pageeval.list_value(c, (*n).tag)
+        if list.kind != pagevalue.V_LIST {
+            return
+        }
+        let rows: u32 = pageeval.row_count(c, list.list)
+        var i: u32 = 0
+        while i < rows {
+            let mark: usize = (*c).n
+            if (*n).index.n > 0 { pageeval.bind(c, (*n).index, pagevalue.number(i as i64)) }
+            pageeval.bind(c, (*n).bind, pagevalue.Val { kind: pagevalue.V_ROW, s: "", n: 0, list: list.list, row: i })
+            nodes(c, h, (*n).child, slot, depth)
+            (*c).n = mark
+            i = i + 1
+        }
+    }
+}
+
+fn part(c: *mut pageeval.Ctx, h: *mut pagehost.Host, n: *mut pagemodel.Node, slot: u64, depth: u32) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        let at: i64 = pagemodel.find_part(d, (*n).tag)
+        if at < 0 || depth >= DEPTH_MAX {
+            return
+        }
+        let p: *mut pagemodel.Part = &(*d).parts[at as usize]
+        var given: [pagevalue.Val; 8] = [pagevalue.number(0); 8]
+        var set: [bool; 8] = [false; 8]
+        for i in 0..((*n).args_n as usize) {
+            let a: pagemodel.Arg = (*d).args[(*n).args_at as usize + i]
+            var k: usize = i
+            if a.name.n > 0 {
+                k = 0
+                while k < 7 && !((*d).params[(*p).params_at as usize + k].name == a.name) {
+                    k = k + 1
+                }
+            }
+            if k < 8 {
+                given[k] = pageeval.eval(c, a.expr)
+                set[k] = true
+            }
+        }
+        for i in 0..((*p).params_n as usize) {
+            if !set[i] { given[i] = pageeval.eval(c, (*d).params[(*p).params_at as usize + i].def) }
+        }
+        var inner: Slot = Slot { first: (*n).child, locals: (*c).n, base: (*c).base, outer: slot }
+        let mark: usize = (*c).n
+        let base: usize = (*c).base
+        (*c).base = mark
+        for i in 0..((*p).params_n as usize) {
+            pageeval.bind(c, (*d).params[(*p).params_at as usize + i].name, given[i])
+        }
+        nodes(c, h, (*p).body, (&inner) as u64, depth + 1)
+        (*c).n = mark
+        (*c).base = base
+    }
+}
+
+// `slot`: the lines below the call of the part we are in, seen with the caller's names.
+fn children(c: *mut pageeval.Ctx, h: *mut pagehost.Host, slot: u64, depth: u32) {
+    if slot == 0 {
+        return
+    }
+    unsafe {
+        let s: *mut Slot = slot as *mut Slot
+        let base: usize = (*c).base
+        let n: usize = (*c).n
+        // the part's own locals stay below; the caller's base makes its names visible again
+        (*c).base = (*s).base
+        var kept: [str; 8] = [""; 8]
+        var kept_vals: [pagevalue.Val; 8] = [pagevalue.number(0); 8]
+        let extra: usize = n - (*s).locals
+        for i in 0..extra {
+            if i < 8 {
+                kept[i] = (*c).names[(*s).locals + i]
+                kept_vals[i] = (*c).vals[(*s).locals + i]
+            }
+        }
+        (*c).n = (*s).locals
+        nodes(c, h, (*s).first, (*s).outer, depth)
+        (*c).n = (*s).locals
+        for i in 0..extra {
+            if i < 8 { pageeval.bind(c, kept[i], kept_vals[i]) }
+        }
+        (*c).base = base
+    }
+}
+
+fn element(c: *mut pageeval.Ctx, h: *mut pagehost.Host, n: *mut pagemodel.Node, slot: u64, depth: u32) {
+    var e: pagehost.Elem = pagehost.elem_blank(pagecontrol.kind_of(c, n))
+    e.classes = classes(c, n)
+    pagecontrol.fill(c, n, &e)
+    unsafe {
+        let put: fn(u64, *pagehost.Elem) -> usize = (*h).put
+        let node: usize = put((*h).ud, &e)
+        if node != pagehost.NO_NODE {
+            pagecontrol.remember(c, n, &e, node)
+        }
+        if e.kind == pagehost.E_BOX || e.kind == pagehost.E_BUTTON {
+            if e.kind == pagehost.E_BUTTON && (*n).args_n == 1 {
+                label(c, h, n)
+            }
+            nodes(c, h, (*n).child, slot, depth)
+            let close: fn(u64) = (*h).close
+            if node != pagehost.NO_NODE { close((*h).ud) }
+        }
+    }
+}
+
+// `button.x "Save"`: the text is the button's first child.
+fn label(c: *mut pageeval.Ctx, h: *mut pagehost.Host, n: *mut pagemodel.Node) {
+    unsafe {
+        var e: pagehost.Elem = pagehost.elem_blank(pagehost.E_TEXT)
+        e.text = pageeval.text_of(c, (*(*c).doc).args[(*n).args_at as usize].expr)
+        let put: fn(u64, *pagehost.Elem) -> usize = (*h).put
+        let node: usize = put((*h).ud, &e)
+    }
+}
+
+fn classes(c: *mut pageeval.Ctx, n: *mut pagemodel.Node) -> str {
+    unsafe {
+        var out: str = ""
+        for i in 0..((*n).classes_n as usize) {
+            let k: pagemodel.Class = (*(*c).doc).classes[(*n).classes_at as usize + i]
+            if k.cond == 0 || pagevalue.truthy(pageeval.eval(c, k.cond)) {
+                var name: str = k.name
+                if k.expr != 0 { name = pageeval.text_of(c, k.expr) }
+                if name.n > 0 {
+                    if out.n > 0 { out = pagevalue.join(&(*c).arena, out, " ") }
+                    out = pagevalue.join(&(*c).arena, out, name)
+                }
+            }
+        }
+        return out
+    }
+}

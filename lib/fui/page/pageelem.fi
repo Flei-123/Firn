@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/page/pageelem.fi -- the elements of a page: one per line, children are indented below.
+//
+//     .card.lit?(on) "title"          a box (with a text it is a text element)
+//     button.tool @save               an element word, its classes, its values, the action
+//     tile "Desktop" lit=true         a part
+//     if busy / else / each i, row in files / slot
+import fui.page.pagecursor
+import fui.page.pageexpr
+import fui.page.pagemodel
+
+export { block, line, otherwise, finish_line, is_element_word }
+
+const QUOTE: u8 = 34
+const DOT: u8 = 46
+const QUESTION: u8 = 63
+const AT: u8 = 64
+const EQUALS: u8 = 61
+const COMMA: u8 = 44
+const BRACE_OPEN: u8 = 123
+const BRACE_CLOSE: u8 = 125
+const PAREN_OPEN: u8 = 40
+const PAREN_CLOSE: u8 = 41
+const NEWLINE: u8 = 10
+const BRACKET_OPEN: u8 = 91
+const BRACKET_CLOSE: u8 = 93
+const VALUES_MAX: usize = 8
+
+// Words that stand for a built-in element; every other word names a part.
+fn is_element_word(w: str) -> bool {
+    return w == "button" || w == "text" || w == "svg" || w == "photo" || w == "meter" || w == "toggle"
+    || w == "check" || w == "radio" || w == "slider" || w == "spin" || w == "select"
+}
+
+fn blank_node(kind: u32, at: pagemodel.Pos) -> pagemodel.Node {
+    return pagemodel.Node { kind: kind, tag: "", bind: "", index: "", expr: 0, classes_at: 0, classes_n: 0,
+        args_at: 0, args_n: 0, action: "", action_at: 0, action_n: 0, child: 0, next: 0, other: 0, pos: at }
+}
+
+// Nothing but blanks and a comment may be left; moves to the next line.
+fn finish_line(c: *mut pagecursor.Cursor) {
+    if !pagecursor.at_line_end(c) {
+        pagecursor.fail(c, "unexpected text at the end of the line")
+        while !pagecursor.at_end(c) && pagecursor.peek(c) != NEWLINE {
+            pagecursor.advance(c)
+        }
+    }
+    if pagecursor.peek(c) == NEWLINE {
+        pagecursor.advance(c)
+    }
+}
+
+// The lines indented further than `outer`; the first node of the chain, 0 when there is none.
+fn block(c: *mut pagecursor.Cursor, outer: i64) -> u32 {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        var first: u32 = 0
+        var last: u32 = 0
+        var level: i64 = 0 - 1
+        while true {
+            let n: i64 = pagecursor.next_indent(c)
+            if n <= outer { break }
+            if level < 0 { level = n }
+            if n != level { pagecursor.fail(c, "this line is indented differently from the line above") }
+            pagecursor.skip_blanks(c)
+            if pagecursor.eat_word(c, "else") {
+                otherwise(c, last, n)
+            } else {
+                let node: u32 = line(c, n)
+                if node == 0 { break }
+                if first == 0 {
+                    first = node
+                } else {
+                    (*d).nodes[last as usize].next = node
+                }
+                last = node
+            }
+        }
+        return first
+    }
+}
+
+// One line and its children.
+fn line(c: *mut pagecursor.Cursor, indent: i64) -> u32 {
+    if pagecursor.eat_word(c, "if") {
+        return condition(c, indent)
+    }
+    if pagecursor.eat_word(c, "each") {
+        return repeat(c, indent)
+    }
+    var node: pagemodel.Node = blank_node(pagemodel.N_ELEMENT, pagecursor.pos(c))
+    if pagecursor.eat_word(c, "slot") {
+        node.kind = pagemodel.N_SLOT
+    } else if pagecursor.peek(c) == QUOTE {
+        node.tag = "text"
+        values(c, &node)
+    } else {
+        head(c, &node)
+        values(c, &node)
+        action(c, &node)
+    }
+    finish_line(c)
+    node.child = block(c, indent)
+    unsafe {
+        return pagemodel.add_node((*c).doc, node)
+    }
+}
+
+fn head(c: *mut pagecursor.Cursor, node: *mut pagemodel.Node) {
+    unsafe {
+        let w: str = pagecursor.word(c)
+        if w.n > 0 && !is_element_word(w) {
+            (*node).kind = pagemodel.N_PART
+        }
+        (*node).tag = w
+        (*node).classes_at = (*(*c).doc).n_classes
+        while pagecursor.peek(c) == DOT {
+            pagecursor.advance(c)
+            one_class(c)
+        }
+        (*node).classes_n = (*(*c).doc).n_classes - (*node).classes_at
+        if w.n == 0 && (*node).classes_n == 0 {
+            pagecursor.fail(c, "an element, a class or a text is expected")
+        }
+    }
+}
+
+fn one_class(c: *mut pagecursor.Cursor) {
+    unsafe {
+        var cls: pagemodel.Class = pagemodel.Class { name: "", expr: 0, cond: 0 }
+        if pagecursor.peek(c) == BRACE_OPEN {
+            pagecursor.advance(c)
+            cls.expr = pageexpr.expr(c)
+            if !pagecursor.eat(c, BRACE_CLOSE) { pagecursor.fail(c, "'}' is missing") }
+        } else {
+            cls.name = pagecursor.word(c)
+            if cls.name.n == 0 { pagecursor.fail(c, "a class name is expected behind '.'") }
+        }
+        if pagecursor.peek(c) == QUESTION && pagecursor.peek_at(c, 1) == PAREN_OPEN {
+            pagecursor.advance(c)
+            pagecursor.advance(c)
+            pagecursor.open_bracket(c)
+            cls.cond = pageexpr.expr(c)
+            if !pagecursor.eat(c, PAREN_CLOSE) { pagecursor.fail(c, "')' is missing") }
+            pagecursor.close_bracket(c)
+        }
+        pagemodel.add_class((*c).doc, cls)
+    }
+}
+
+// `name=` right here (not `name ==`).
+fn named_argument(c: *mut pagecursor.Cursor) -> str {
+    unsafe {
+        let saved: pagecursor.Cursor = *c
+        let w: str = pagecursor.word(c)
+        if w.n > 0 && pagecursor.peek(c) == EQUALS && pagecursor.peek_at(c, 1) != EQUALS {
+            pagecursor.advance(c)
+            return w
+        }
+        *c = saved
+        return ""
+    }
+}
+
+fn values(c: *mut pagecursor.Cursor, node: *mut pagemodel.Node) {
+    var found: [pagemodel.Arg; 8] = [pagemodel.Arg { name: "", expr: 0 }; 8]
+    var n: usize = 0
+    while !pagecursor.at_line_end(c) && pagecursor.peek(c) != AT {
+        let name: str = named_argument(c)
+        let v: u32 = pageexpr.expr(c)
+        if n < VALUES_MAX {
+            found[n] = pagemodel.Arg { name: name, expr: v }
+            n = n + 1
+        } else {
+            pagecursor.fail(c, "an element takes at most 8 values")
+        }
+    }
+    unsafe {
+        (*node).args_at = (*(*c).doc).n_args
+        for k in 0..n {
+            pagemodel.add_arg((*c).doc, found[k])
+        }
+        (*node).args_n = n as u32
+    }
+}
+
+// `@name` or `@name(value, ..)`
+fn action(c: *mut pagecursor.Cursor, node: *mut pagemodel.Node) {
+    if !pagecursor.eat(c, AT) {
+        return
+    }
+    unsafe {
+        (*node).action = pagecursor.word(c)
+        if (*node).action.n == 0 { pagecursor.fail(c, "an action name is expected behind '@'") }
+        (*node).action_at = (*(*c).doc).n_args
+        if pagecursor.peek(c) != PAREN_OPEN {
+            return
+        }
+        pagecursor.advance(c)
+        pagecursor.open_bracket(c)
+        var found: [u32; 8] = [0 as u32; 8]
+        var n: usize = 0
+        while !pagecursor.eat(c, PAREN_CLOSE) && n < VALUES_MAX {
+            found[n] = pageexpr.expr(c)
+            n = n + 1
+            if !pagecursor.eat(c, COMMA) {
+                if !pagecursor.eat(c, PAREN_CLOSE) { pagecursor.fail(c, "')' is missing") }
+                break
+            }
+        }
+        pagecursor.close_bracket(c)
+        (*node).action_at = (*(*c).doc).n_args
+        for k in 0..n {
+            pagemodel.add_arg((*c).doc, pagemodel.Arg { name: "", expr: found[k] })
+        }
+        (*node).action_n = n as u32
+    }
+}
+
+fn condition(c: *mut pagecursor.Cursor, indent: i64) -> u32 {
+    var node: pagemodel.Node = blank_node(pagemodel.N_IF, pagecursor.pos(c))
+    node.expr = pageexpr.expr(c)
+    finish_line(c)
+    node.child = block(c, indent)
+    unsafe {
+        return pagemodel.add_node((*c).doc, node)
+    }
+}
+
+// `else` belongs to the last `if` of the chain that ends at `last`.
+fn otherwise(c: *mut pagecursor.Cursor, last: u32, indent: i64) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        var at: u32 = last
+        while at != 0 && (*d).nodes[at as usize].kind == pagemodel.N_IF && (*d).nodes[at as usize].other != 0
+        && (*d).nodes[(*d).nodes[at as usize].other as usize].kind == pagemodel.N_IF {
+            at = (*d).nodes[at as usize].other
+        }
+        let open: bool = at != 0 && (*d).nodes[at as usize].kind == pagemodel.N_IF && (*d).nodes[at as usize].other == 0
+        if !open { pagecursor.fail(c, "'else' has no 'if' above it") }
+        var branch: u32 = 0
+        if pagecursor.eat_word(c, "if") {
+            branch = condition(c, indent)
+        } else {
+            finish_line(c)
+            branch = block(c, indent)
+        }
+        if open { (*d).nodes[at as usize].other = branch }
+    }
+}
+
+// `[a, b, ..]` behind `in`: the values the loop walks, written where it stands.
+fn literal_values(c: *mut pagecursor.Cursor, node: *mut pagemodel.Node) {
+    var found: [u32; 64] = [0 as u32; 64]
+    var n: usize = 0
+    pagecursor.open_bracket(c)
+    while !pagecursor.eat(c, BRACKET_CLOSE) && !pagecursor.at_end(c) {
+        let v: u32 = pageexpr.expr(c)
+        if n < 64 {
+            found[n] = v
+            n = n + 1
+        } else {
+            pagecursor.fail(c, "a written list takes at most 64 values")
+        }
+        if !pagecursor.eat(c, COMMA) {
+            if !pagecursor.eat(c, BRACKET_CLOSE) { pagecursor.fail(c, "',' or ']' is expected") }
+            break
+        }
+    }
+    pagecursor.close_bracket(c)
+    unsafe {
+        (*node).args_at = (*(*c).doc).n_args
+        for k in 0..n {
+            pagemodel.add_arg((*c).doc, pagemodel.Arg { name: "", expr: found[k] })
+        }
+        (*node).args_n = n as u32
+    }
+}
+
+// `each row in list`, `each i, row in list`, `each x in [a, b]`
+fn repeat(c: *mut pagecursor.Cursor, indent: i64) -> u32 {
+    var node: pagemodel.Node = blank_node(pagemodel.N_EACH, pagecursor.pos(c))
+    pagecursor.skip_blanks(c)
+    node.bind = pagecursor.word(c)
+    if pagecursor.eat(c, COMMA) {
+        node.index = node.bind
+        pagecursor.skip_blanks(c)
+        node.bind = pagecursor.word(c)
+    }
+    if node.bind.n == 0 { pagecursor.fail(c, "a name is expected behind 'each'") }
+    if !pagecursor.eat_word(c, "in") { pagecursor.fail(c, "'in' is expected") }
+    if pagecursor.eat(c, BRACKET_OPEN) {
+        literal_values(c, &node)
+    } else {
+        pagecursor.skip_blanks(c)
+        node.pos = pagecursor.pos(c) // an unknown list is reported at its name
+        node.tag = pagecursor.word(c)
+        if node.tag.n == 0 { pagecursor.fail(c, "a list or '[..]' is expected behind 'in'") }
+    }
+    finish_line(c)
+    node.child = block(c, indent)
+    unsafe {
+        return pagemodel.add_node((*c).doc, node)
+    }
+}

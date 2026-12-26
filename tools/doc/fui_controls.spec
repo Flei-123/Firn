@@ -12,6 +12,7 @@ app.window | Creates the window; do this first. | let w: *mut app.App = app.wind
 + app.run app.quit app.set_close_guard app.set_min_size app.min_width app.min_height app.audit app.root
 app.set_dark | Switches between the light and the dark theme. | app.set_dark(a, true)
 + app.set_look app.app_theme app.follow_host app.set_text_scale app.set_insets app.set_root_pad app.inset
++ app.reset_content appctl.reset_controls
 + app.set_language app.app_reduced_motion app.use_mono_face
 app.set_data | Keeps your own pointer with the window; callbacks read it back. | app.set_data(a, 0 as u64)
 + app.data

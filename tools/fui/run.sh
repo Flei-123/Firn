@@ -2243,6 +2243,12 @@ echo "== FSS (lib/fui/fss): demo shot, resize sweep 400..2000 x 300..1200, inter
 echo "  fss demo shot, resize sweep, interaction audit   OK"
 build sheetlayout
 "$W/sheetlayout"
+# page files: the format, a window on it, live reload; generated modules are current; the explorer stays short
+build page
+mkdir -p "$W/pagedir"
+"$W/page" "$W/pagedir"
+FIRNC="$FIRNC" bash tools/fui/pages.sh --check examples
+bash tools/fui/check_explorer_size.sh
 # the explorer example: both pages, then a saved stylesheet in the running window (SKIP without Xvfb)
 "$FIRNC" --opt-level=release-fast -o "$W/explorer" examples/fui_apps/explorer/main.fi
 "$W/explorer" --shot "$W/explorer.png"

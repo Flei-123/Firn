@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/pagec/main.fi -- the page compiler: checks a page file and writes the Firn module that embeds it.
+//
+//     pagec settings.page            check, write settings_page.fi next to it
+//     pagec --check settings.page    check, and fail when settings_page.fi is not up to date
+//
+// Exit code: 0 good, 1 findings or a stale module, 2 usage or a file that cannot be read or written.
+import std.rt
+import fui.page.pagefiles
+import fui.page.pagegen
+import fui.page.pagemsg
+import fui.page.pageview
+
+const DOT: u8 = 46
+const SLASH: u8 = 47
+const NEWLINE: u8 = 10
+
+fn say(fd: i64, s: str) {
+    var out: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&out, s.p as u64, s.n)
+    rt.write_everything(fd, rt.buf_ptr(&out), rt.buf_len(&out))
+    rt.buf_free(&out)
+}
+
+fn argument(start: u64, i: usize) -> str {
+    unsafe {
+        let p: u64 = rt.arg_ptr(start, i)
+        return str { p: p as *mut u8, n: rt.c_length(p) }
+    }
+}
+
+// The part behind the last `/`.
+fn file_part(path: str) -> str {
+    unsafe {
+        var cut: usize = path.n
+        while cut > 0 && *((path.p as u64 + (cut - 1) as u64) as *mut u8) != SLASH {
+            cut = cut - 1
+        }
+        return str { p: (path.p as u64 + cut as u64) as *mut u8, n: path.n - cut }
+    }
+}
+
+// `dir/name.page` -> `dir/name_page.fi`
+fn module_path(path: str) -> str {
+    unsafe {
+        var cut: usize = path.n
+        while cut > 0 && *((path.p as u64 + (cut - 1) as u64) as *mut u8) != DOT {
+            cut = cut - 1
+        }
+        var out: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&out, path.p as u64, cut - 1)
+        let tail: str = "_page.fi"
+        rt.buf_push_bytes(&out, tail.p as u64, tail.n)
+        return rt.buf_str(&out)
+    }
+}
+
+fn write_file(path: str, data: *mut rt.Buf) -> bool {
+    var name: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&name, path.p as u64, path.n)
+    rt.buf_push(&name, 0 as u8)
+    return rt.write_file(rt.buf_ptr(&name), rt.buf_ptr(data), rt.buf_len(data))
+}
+
+// The view of the page at `path` with every file it names; 0 when the page cannot be read.
+fn open(path: str) -> *mut pageview.View {
+    let text: str = pagefiles.read(path)
+    if text.n == 0 {
+        return 0 as u64 as *mut pageview.View
+    }
+    let v: *mut pageview.View = pageview.create(path, text)
+    pagefiles.add_named(v, path, text, "use \"", false)
+    pagefiles.add_named(v, path, text, "asset(\"", true)
+    for i in 0..pageview.source_count(v) {
+        pagefiles.add_named(v, path, pageview.source_text(v, i), "asset(\"", true)
+    }
+    let catalog: str = pagefiles.named(text, "messages \"")
+    if catalog.n > 0 {
+        let known: bool = pagemsg.attach(v, pagefiles.read(pagefiles.beside(path, catalog)))
+    }
+    return v
+}
+
+fn main(start: u64) -> i32 {
+    var check: bool = false
+    var path: str = ""
+    for i in 1..rt.arg_count(start) {
+        if argument(start, i) == "--check" { check = true } else { path = argument(start, i) }
+    }
+    if path.n == 0 {
+        say(2, "usage: pagec [--check] <file.page>\n")
+        return 2
+    }
+    let v: *mut pageview.View = open(path)
+    if v as u64 == 0 {
+        say(2, "pagec: cannot read the page\n")
+        return 2
+    }
+    if !pageview.load(v) {
+        say(2, pageview.errors(v))
+        return 1
+    }
+    var out: rt.Buf = rt.buf_new()
+    pagegen.write(v, file_part(path), &out)
+    let target: str = module_path(path)
+    if check {
+        if pagefiles.read(target) != rt.buf_str(&out) {
+            say(2, "pagec: the generated module is stale, run pagec on the page: ")
+            say(2, path)
+            say(2, "\n")
+            return 1
+        }
+        return 0
+    }
+    if !write_file(target, &out) {
+        say(2, "pagec: cannot write the module\n")
+        return 2
+    }
+    return 0
+}

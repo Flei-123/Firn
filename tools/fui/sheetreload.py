@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""A saved stylesheet changes the running window: colour, layout, a broken file, back again -- with the time each took.
+"""A saved stylesheet or page changes the running window: colour, layout, a broken file, back again -- with the time each took.
 
 usage: sheetreload.py <explorer binary> <explorer.fss> [picture.png]
 """
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,14 +21,15 @@ NEW_BUTTON = (270, 200)  # the left edge of the button "Neu"
 SIDEBAR_EDGE = (520, 860)  # right of the sidebar, below the tiles
 TIMEOUT_S = 5.0
 ROUNDS = 5
+NEW_CLASS = "button.tool.new"  # in the page: without the class the button is not blue
 NEW_RULE = "linear-gradient(120deg, #0a78d8, #11a9c6); padding: 0 13px"
 RED_RULE = "linear-gradient(120deg, #d81e1e, #d81e1e); padding: 0 13px"
 
 
 class Window:
-    def __init__(self, server, binary, sheet, log):
+    def __init__(self, server, binary, sheet, page, log):
         self.server = server
-        self.proc = subprocess.Popen([binary, "--fss", sheet], env=server.env, stdout=log, stderr=log)
+        self.proc = subprocess.Popen([binary, "--fss", sheet, "--page", page], env=server.env, stdout=log, stderr=log)
         if not server.find_window("Explorer"):
             raise SystemExit("the window did not open")
 
@@ -75,14 +77,39 @@ def colour_rounds(win, sheet, plain):
     return times
 
 
+def page_rounds(win, page):
+    """The page file saved into the running window: a change, a broken file, back again."""
+    plain = open(page, encoding="utf-8").read()
+    assert NEW_CLASS in plain, "the page changed: adapt NEW_CLASS"
+    save(page, plain.replace(NEW_CLASS, "button.tool"))
+    good = check(win.until(NEW_BUTTON, lambda p: not is_blue(p)) is not None, "a saved page changes the window")
+    save(page, plain)
+    good &= check(win.until(NEW_BUTTON, is_blue) is not None, "and the old page brings the button back")
+    save(page, plain.replace(NEW_CLASS, "button.tool") + "\nnosuchpart\n")
+    time.sleep(1.0)
+    good &= check(is_blue(win.pixel(NEW_BUTTON)), "a page with an error keeps the last good one")
+    save(page, plain)
+    return good
+
+
+def copy_page(source_sheet, scratch):
+    """The page beside the sheet, with the files it `use`s."""
+    folder = os.path.dirname(source_sheet)
+    for name in os.listdir(folder):
+        if name.endswith(".page"):
+            shutil.copy(os.path.join(folder, name), scratch)
+    return os.path.join(scratch, "explorer.page")
+
+
 def run(server, binary, source, picture, scratch):
     plain = open(source, encoding="utf-8").read()
     assert NEW_RULE in plain, "the sheet changed: adapt NEW_RULE"
     sheet, log_path = os.path.join(scratch, "live.fss"), os.path.join(scratch, "log")
     save(sheet, plain)
+    page = copy_page(source, scratch)
     good = True
     with open(log_path, "w", encoding="utf-8") as log:
-        win = Window(server, binary, sheet, log)
+        win = Window(server, binary, sheet, page, log)
         try:
             good &= check(win.until(NEW_BUTTON, is_blue) is not None, "the window shows the sheet")
             times = colour_rounds(win, sheet, plain)
@@ -98,12 +125,17 @@ def run(server, binary, source, picture, scratch):
             save(sheet, plain.replace(NEW_RULE, RED_RULE) + "\n.broken { nonsense: 1 }\n")
             time.sleep(1.0)
             good &= check(is_blue(win.pixel(NEW_BUTTON)), "a sheet with an error keeps the last good look")
+            save(sheet, plain)
+            good &= check(win.until(NEW_BUTTON, is_blue) is not None, "the fixed sheet is taken again")
+            good &= page_rounds(win, page)
             if picture:
                 ImageGrab.grab((0, 0) + SIZE, xdisplay=":%d" % server.n).save(picture)
         finally:
             win.proc.terminate()
             win.proc.wait()
-    good &= check("nonsense" in open(log_path, encoding="utf-8").read(), "and says which line is wrong")
+    said = open(log_path, encoding="utf-8").read()
+    good &= check("nonsense" in said, "and says which line is wrong")
+    good &= check("explorer.page:" in said and "nosuchpart" in said, "the page's error names file and line")
     return good
 
 

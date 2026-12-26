@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/page/pagetypes.fi -- the type of an expression, with a finding for every name it cannot answer.
+import fui.page.pageenv
+import fui.page.pageerr
+import fui.page.pagemodel
+
+export { of, scalar, constant_body }
+
+const TEMPLATE_DEPTH_MAX: u32 = 8
+
+fn say(k: *mut pageenv.Check, at: pagemodel.Pos, what: str, name: str) {
+    unsafe {
+        pageerr.add_with((*k).report, (*k).doc, at, what, name)
+    }
+}
+
+// A value that can stand in a text, a condition or a comparison.
+fn scalar(k: *mut pageenv.Check, x: u32) {
+    let t: u32 = of(k, x)
+    if t == pageenv.T_ROW || t == pageenv.T_LIST {
+        unsafe {
+            say(k, (*(*k).doc).exprs[x as usize].pos, "a text, a number or true/false is expected, not a row or list", "")
+        }
+    }
+}
+
+fn of(k: *mut pageenv.Check, x: u32) -> u32 {
+    if x == 0 {
+        return pageenv.T_TEXT
+    }
+    unsafe {
+        let e: *mut pagemodel.Expr = &(*(*k).doc).exprs[x as usize]
+        let kind: u32 = (*e).kind
+        if kind == pagemodel.X_STR || kind == pagemodel.X_ASSET {
+            return pageenv.T_TEXT
+        }
+        if kind == pagemodel.X_INT {
+            return pageenv.T_INT
+        }
+        if kind == pagemodel.X_BOOL {
+            return pageenv.T_BOOL
+        }
+        if kind == pagemodel.X_NAME {
+            return name(k, e)
+        }
+        if kind == pagemodel.X_FIELD {
+            return field(k, e)
+        }
+        if kind == pagemodel.X_CALL {
+            return template(k, e)
+        }
+        if kind == pagemodel.X_KEY {
+            let has: fn(u64, str) -> bool = (*k).has_key
+            if !has((*k).ud, (*e).text) { say(k, (*e).pos, "no message with the key", (*e).text) }
+            return pageenv.T_TEXT
+        }
+        scalar(k, (*e).a)
+        if (*e).b != 0 { scalar(k, (*e).b) }
+        if kind == pagemodel.X_CONCAT {
+            return pageenv.T_TEXT
+        }
+        return pageenv.T_BOOL
+    }
+}
+
+fn name(k: *mut pageenv.Check, e: *mut pagemodel.Expr) -> u32 {
+    unsafe {
+        let local: i64 = pageenv.lookup(k, (*e).text)
+        if local >= 0 {
+            return (*k).types[local as usize]
+        }
+        let d: *mut pagemodel.Doc = (*k).doc
+        let state: i64 = pagemodel.find_state(d, (*e).text)
+        if state >= 0 {
+            return of_literal(d, (*d).states[state as usize].def)
+        }
+        let c: i64 = pagemodel.find_const(d, (*e).text)
+        if c >= 0 && (*d).consts[c as usize].params_n == 0 {
+            constant_body(k, c as usize, 0, 0)
+            return pageenv.T_TEXT
+        }
+        if pagemodel.find_list(d, (*e).text) >= 0 {
+            return pageenv.T_LIST
+        }
+        say(k, (*e).pos, "unknown name", (*e).text)
+        return pageenv.T_ANY
+    }
+}
+
+// The type a `state` starts with.
+fn of_literal(d: *mut pagemodel.Doc, x: u32) -> u32 {
+    unsafe {
+        let kind: u32 = (*d).exprs[x as usize].kind
+        if kind == pagemodel.X_INT { return pageenv.T_INT }
+        if kind == pagemodel.X_BOOL { return pageenv.T_BOOL }
+        return pageenv.T_TEXT
+    }
+}
+
+fn field(k: *mut pageenv.Check, e: *mut pagemodel.Expr) -> u32 {
+    unsafe {
+        let local: i64 = pageenv.lookup(k, (*e).text)
+        if local < 0 {
+            say(k, (*e).pos, "unknown name", (*e).text)
+            return pageenv.T_ANY
+        }
+        let t: u32 = (*k).types[local as usize]
+        if t == pageenv.T_ANY {
+            return pageenv.T_ANY
+        }
+        if t != pageenv.T_ROW {
+            say(k, (*e).pos, "only a row of a list has fields, not", (*e).text)
+            return pageenv.T_ANY
+        }
+        let d: *mut pagemodel.Doc = (*k).doc
+        let l: *mut pagemodel.List = &(*d).lists[(*k).lists[local as usize] as usize]
+        for i in 0..((*l).params_n as usize) {
+            if (*d).params[(*l).params_at as usize + i].name == (*e).field {
+                return pageenv.T_TEXT
+            }
+        }
+        say(k, (*e).pos, "the list has no field", (*e).field)
+        return pageenv.T_ANY
+    }
+}
+
+fn template(k: *mut pageenv.Check, e: *mut pagemodel.Expr) -> u32 {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*k).doc
+        var types: [u32; 8] = [pageenv.T_ANY; 8]
+        for i in 0..((*e).args_n as usize) {
+            let a: u32 = (*d).args[(*e).args_at as usize + i].expr
+            scalar(k, a)
+            types[i] = of(k, a)
+        }
+        let c: i64 = pagemodel.find_const(d, (*e).text)
+        if c < 0 {
+            say(k, (*e).pos, "unknown template", (*e).text)
+        } else if (*d).consts[c as usize].params_n != (*e).args_n {
+            say(k, (*e).pos, "wrong number of values for", (*e).text)
+        } else {
+            constant_body(k, c as usize, (*e).args_at, (*e).args_n)
+        }
+        return pageenv.T_TEXT
+    }
+}
+
+// Checks the text of template `at` with its parameters bound.
+fn constant_body(k: *mut pageenv.Check, at: usize, args_at: u32, args_n: u32) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*k).doc
+        let c: *mut pagemodel.Const = &(*d).consts[at]
+        (*k).used_const[at] = true
+        if (*k).const_depth >= TEMPLATE_DEPTH_MAX {
+            say(k, (*c).pos, "templates call each other without end at", (*c).name)
+            return
+        }
+        let mark: usize = (*k).n
+        let base: usize = (*k).base
+        (*k).base = mark
+        for i in 0..((*c).params_n as usize) {
+            pageenv.bind(k, (*d).params[(*c).params_at as usize + i].name, pageenv.T_TEXT, 0)
+        }
+        (*k).const_depth = (*k).const_depth + 1
+        scalar(k, (*c).body)
+        (*k).const_depth = (*k).const_depth - 1
+        (*k).n = mark
+        (*k).base = base
+    }
+}

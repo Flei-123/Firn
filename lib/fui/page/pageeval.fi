@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/page/pageeval.fi -- the value of an expression where it stands: locals, then states, texts and lists.
+import std.rt
+import fui.page.pagehost
+import fui.page.pagemodel
+import fui.page.pagestate
+import fui.page.pagevalue
+import fui.scene
+
+export { Ctx, ctx_new, eval, bind, list_value, field, row_count, text_of }
+
+const LOCAL_MAX: usize = 64
+const TEMPLATE_DEPTH_MAX: u32 = 8
+
+struct Ctx {
+    doc: *mut pagemodel.Doc,
+    store: *mut pagestate.Store,
+    arena: pagevalue.Arena,
+    names: [str; 64],
+    vals: [pagevalue.Val; 64],
+    n: usize,
+    base: usize, // locals below belong to another part
+    translate_ud: u64,
+    translate: fn(u64, str) -> str,
+    asset_ud: u64,
+    asset: fn(u64, str) -> str,
+    picture: fn(*mut scene.Scene, usize, str),
+    depth: u32,
+}
+
+fn no_text(ud: u64, key: str) -> str {
+    return key
+}
+
+fn no_asset(ud: u64, name: str) -> str {
+    return ""
+}
+
+fn ctx_new(store: *mut pagestate.Store) -> Ctx {
+    return Ctx { doc: 0 as u64 as *mut pagemodel.Doc, store: store, arena: pagevalue.arena_new(), names: [""; 64],
+        vals: [pagevalue.number(0); 64], n: 0, base: 0, translate_ud: 0, translate: no_text, asset_ud: 0, asset: no_asset, picture: pagehost.no_picture, depth: 0 }
+}
+
+fn bind(c: *mut Ctx, name: str, v: pagevalue.Val) {
+    unsafe {
+        if (*c).n < LOCAL_MAX {
+            (*c).names[(*c).n] = name
+            (*c).vals[(*c).n] = v
+            (*c).n = (*c).n + 1
+        }
+    }
+}
+
+fn text_of(c: *mut Ctx, x: u32) -> str {
+    let v: pagevalue.Val = eval(c, x)
+    unsafe {
+        return pagevalue.as_text(&(*c).arena, v)
+    }
+}
+
+fn eval(c: *mut Ctx, x: u32) -> pagevalue.Val {
+    if x == 0 {
+        return pagevalue.text("")
+    }
+    unsafe {
+        let e: *mut pagemodel.Expr = &(*(*c).doc).exprs[x as usize]
+        let kind: u32 = (*e).kind
+        if kind == pagemodel.X_STR {
+            return pagevalue.text((*e).text)
+        }
+        if kind == pagemodel.X_INT {
+            return pagevalue.number((*e).num)
+        }
+        if kind == pagemodel.X_BOOL {
+            return pagevalue.flag((*e).num != 0)
+        }
+        if kind == pagemodel.X_NAME {
+            return name(c, (*e).text)
+        }
+        if kind == pagemodel.X_FIELD {
+            return field(c, name(c, (*e).text), (*e).field)
+        }
+        if kind == pagemodel.X_CALL {
+            return call(c, e)
+        }
+        if kind == pagemodel.X_KEY {
+            let tr: fn(u64, str) -> str = (*c).translate
+            return pagevalue.text(tr((*c).translate_ud, (*e).text))
+        }
+        if kind == pagemodel.X_ASSET {
+            let load: fn(u64, str) -> str = (*c).asset
+            return pagevalue.text(load((*c).asset_ud, (*e).text))
+        }
+        return operator(c, e)
+    }
+}
+
+fn operator(c: *mut Ctx, e: *mut pagemodel.Expr) -> pagevalue.Val {
+    unsafe {
+        let kind: u32 = (*e).kind
+        let a: pagevalue.Val = eval(c, (*e).a)
+        if kind == pagemodel.X_NOT {
+            return pagevalue.flag(!pagevalue.truthy(a))
+        }
+        if kind == pagemodel.X_AND {
+            return pagevalue.flag(pagevalue.truthy(a) && pagevalue.truthy(eval(c, (*e).b)))
+        }
+        if kind == pagemodel.X_OR {
+            return pagevalue.flag(pagevalue.truthy(a) || pagevalue.truthy(eval(c, (*e).b)))
+        }
+        let b: pagevalue.Val = eval(c, (*e).b)
+        if kind == pagemodel.X_CONCAT {
+            let x: str = pagevalue.as_text(&(*c).arena, a)
+            return pagevalue.text(pagevalue.join(&(*c).arena, x, pagevalue.as_text(&(*c).arena, b)))
+        }
+        if kind == pagemodel.X_LT {
+            return pagevalue.flag(a.n < b.n)
+        }
+        if kind == pagemodel.X_GT {
+            return pagevalue.flag(a.n > b.n)
+        }
+        let equal: bool = pagevalue.same(&(*c).arena, a, b)
+        return pagevalue.flag(equal == (kind == pagemodel.X_EQ))
+    }
+}
+
+fn name(c: *mut Ctx, n: str) -> pagevalue.Val {
+    unsafe {
+        var i: usize = (*c).n
+        while i > (*c).base {
+            i = i - 1
+            if (*c).names[i] == n { return (*c).vals[i] }
+        }
+        let d: *mut pagemodel.Doc = (*c).doc
+        let state: i64 = pagemodel.find_state(d, n)
+        if state >= 0 {
+            return state_value(c, n, (*d).states[state as usize].def)
+        }
+        let k: i64 = pagemodel.find_const(d, n)
+        if k >= 0 {
+            return pagevalue.text(template(c, k as usize, 0, 0))
+        }
+        return list_value(c, n)
+    }
+}
+
+// The value a state holds now: the one set by host or user, else the first one of the file.
+fn state_value(c: *mut Ctx, n: str, def: u32) -> pagevalue.Val {
+    unsafe {
+        let s: *mut pagestate.Store = (*c).store
+        let at: i64 = pagestate.slot(s, n)
+        if at >= 0 {
+            (*s).read[at as usize] = true
+            if (*s).vals[at as usize].kind != pagevalue.V_NONE {
+                return (*s).vals[at as usize]
+            }
+        }
+        return eval(c, def)
+    }
+}
+
+fn list_value(c: *mut Ctx, n: str) -> pagevalue.Val {
+    let at: i64 = pagemodel.find_list((*c).doc, n)
+    if at < 0 {
+        return pagevalue.text("")
+    }
+    return pagevalue.Val { kind: pagevalue.V_LIST, s: "", n: 0, list: at as u32, row: 0 }
+}
+
+fn row_count(c: *mut Ctx, list: u32) -> u32 {
+    unsafe {
+        let l: *mut pagemodel.List = &(*(*c).doc).lists[list as usize]
+        let host: i64 = pagestate.list_slot((*c).store, (*l).name)
+        if host >= 0 {
+            return pagestate.list_rows((*c).store, host as usize).rows
+        }
+        return (*l).rows
+    }
+}
+
+fn field(c: *mut Ctx, row: pagevalue.Val, f: str) -> pagevalue.Val {
+    unsafe {
+        if row.kind != pagevalue.V_ROW {
+            return pagevalue.text("")
+        }
+        let d: *mut pagemodel.Doc = (*c).doc
+        let l: *mut pagemodel.List = &(*d).lists[row.list as usize]
+        var at: usize = 0
+        while at < (*l).params_n as usize && !((*d).params[(*l).params_at as usize + at].name == f) {
+            at = at + 1
+        }
+        if at >= (*l).params_n as usize {
+            return pagevalue.text("")
+        }
+        let host: i64 = pagestate.list_slot((*c).store, (*l).name)
+        if host >= 0 {
+            let rows: pagestate.ListRows = pagestate.list_rows((*c).store, host as usize)
+            let cell: u64 = rows.cells + ((row.row as usize * 8 + at) * size_of[str]()) as u64
+            return pagevalue.text(*(cell as *mut str))
+        }
+        // a cell is written at the top of the file: it sees no local of the place that reads it
+        let base: usize = (*c).base
+        (*c).base = (*c).n
+        let out: pagevalue.Val = eval(c, (*d).cells[(*l).cells_at as usize + row.row as usize * (*l).params_n as usize + at])
+        (*c).base = base
+        return out
+    }
+}
+
+fn call(c: *mut Ctx, e: *mut pagemodel.Expr) -> pagevalue.Val {
+    unsafe {
+        let k: i64 = pagemodel.find_const((*c).doc, (*e).text)
+        if k < 0 {
+            return pagevalue.text("")
+        }
+        return pagevalue.text(template(c, k as usize, (*e).args_at, (*e).args_n))
+    }
+}
+
+fn template(c: *mut Ctx, at: usize, args_at: u32, args_n: u32) -> str {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        let k: *mut pagemodel.Const = &(*d).consts[at]
+        if (*c).depth >= TEMPLATE_DEPTH_MAX {
+            return ""
+        }
+        var given: [pagevalue.Val; 8] = [pagevalue.number(0); 8]
+        for i in 0..(args_n as usize) {
+            given[i] = eval(c, (*d).args[args_at as usize + i].expr)
+        }
+        let mark: usize = (*c).n
+        let base: usize = (*c).base
+        (*c).base = mark
+        for i in 0..(args_n as usize) {
+            bind(c, (*d).params[(*k).params_at as usize + i].name, given[i])
+        }
+        (*c).depth = (*c).depth + 1
+        let out: str = text_of(c, (*k).body)
+        (*c).depth = (*c).depth - 1
+        (*c).n = mark
+        (*c).base = base
+        return out
+    }
+}

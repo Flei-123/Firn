@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/page/pagestate.fi -- what a shown page holds besides its file: the values of the states, the rows a host put
+// into a list, and which node does what when it is used. It survives a reload of the file.
+import std.rt
+import fui.page.pagevalue
+
+export { Store, Binding, ListRows, store_new, slot, slot_of, put, list_slot, list_rows, list_clear, list_row,
+    binding_add, binding_of, bindings_clear, STATE_MAX, ROWS_MAX }
+
+const STATE_MAX: usize = 64
+const HOST_LISTS: usize = 8
+const ROWS_MAX: usize = 128
+const FIELDS_MAX: usize = 8
+const BINDINGS_MAX: usize = 512
+
+// Rows a host filled in place of the ones written in the file.
+struct ListRows { name: str, cells: u64, rows: u32, fields: u32 }
+
+// What one node does: an action with its value, and the state a control writes.
+struct Binding { node: usize, kind: u32, action: str, arg: str, state: str, value: str, options: [str; 8] }
+
+struct Store {
+    names: [str; 64],
+    vals: [pagevalue.Val; 64],
+    read: [bool; 64], // a text or condition used it in the last build: a change rebuilds the page
+    n: usize,
+    lists: [ListRows; 8],
+    n_lists: usize,
+    bindings: u64,
+    n_bindings: usize,
+}
+
+fn store_new() -> *mut Store {
+    let n: usize = size_of[Store]()
+    let p: u64 = rt.heap_alloc(n)
+    rt.mem_set(p, 0 as u8, n)
+    let s: *mut Store = p as *mut Store
+    unsafe {
+        var probe: [Binding; 2] = [blank_binding(); 2]
+        let each: usize = ((&probe[1]) as usize) - ((&probe[0]) as usize)
+        (*s).bindings = rt.heap_alloc(each * BINDINGS_MAX)
+    }
+    return s
+}
+
+fn blank_binding() -> Binding {
+    return Binding { node: 0, kind: 0, action: "", arg: "", state: "", value: "", options: [""; 8] }
+}
+
+// The slot of state `name`, -1 when nobody has set it.
+fn slot_of(s: *mut Store, name: str) -> i64 {
+    unsafe {
+        for i in 0..((*s).n) {
+            if (*s).names[i] == name { return i as i64 }
+        }
+        return 0 - 1
+    }
+}
+
+// The slot of state `name`, made with no value on first use.
+fn slot(s: *mut Store, name: str) -> i64 {
+    let at: i64 = slot_of(s, name)
+    if at >= 0 {
+        return at
+    }
+    unsafe {
+        if (*s).n >= STATE_MAX {
+            return 0 - 1
+        }
+        let i: usize = (*s).n
+        (*s).names[i] = pagevalue.keep(name)
+        (*s).vals[i] = pagevalue.Val { kind: pagevalue.V_NONE, s: "", n: 0, list: 0, row: 0 }
+        (*s).read[i] = false
+        (*s).n = i + 1
+        return i as i64
+    }
+}
+
+// Sets a state; true when its value really changed. Texts are copied.
+fn put(s: *mut Store, name: str, v: pagevalue.Val) -> bool {
+    let at: i64 = slot(s, name)
+    if at < 0 {
+        return false
+    }
+    unsafe {
+        let old: pagevalue.Val = (*s).vals[at as usize]
+        if old.kind == v.kind && old.n == v.n && old.s == v.s {
+            return false
+        }
+        var fresh: pagevalue.Val = v
+        fresh.s = pagevalue.keep(v.s)
+        (*s).vals[at as usize] = fresh
+        return true
+    }
+}
+
+fn list_slot(s: *mut Store, name: str) -> i64 {
+    unsafe {
+        for i in 0..((*s).n_lists) {
+            if (*s).lists[i].name == name { return i as i64 }
+        }
+        return 0 - 1
+    }
+}
+
+fn list_rows(s: *mut Store, at: usize) -> ListRows {
+    unsafe {
+        return (*s).lists[at]
+    }
+}
+
+// Empties the host's rows of list `name`; from now on the list is the host's.
+fn list_clear(s: *mut Store, name: str, fields: u32) {
+    var at: i64 = list_slot(s, name)
+    unsafe {
+        if at < 0 {
+            if (*s).n_lists >= HOST_LISTS {
+                return
+            }
+            at = (*s).n_lists as i64
+            (*s).n_lists = (*s).n_lists + 1
+            var probe: [str; 2] = [""; 2]
+            let each: usize = ((&probe[1]) as usize) - ((&probe[0]) as usize)
+            (*s).lists[at as usize] = ListRows { name: pagevalue.keep(name), cells: rt.heap_alloc(each * ROWS_MAX * FIELDS_MAX),
+                rows: 0, fields: fields }
+        }
+        (*s).lists[at as usize].rows = 0
+    }
+}
+
+// Appends one row; `values` follows the field order of the list.
+fn list_row(s: *mut Store, name: str, values: *[str; 8]) {
+    let at: i64 = list_slot(s, name)
+    if at < 0 {
+        return
+    }
+    unsafe {
+        let l: *mut ListRows = &(*s).lists[at as usize]
+        if (*l).rows as usize >= ROWS_MAX || (*l).cells == 0 {
+            return
+        }
+        let base: *mut str = (*l).cells as *mut str
+        for f in 0..FIELDS_MAX {
+            *((base as u64 + (((*l).rows as usize * FIELDS_MAX + f) * size_of[str]()) as u64) as *mut str) = pagevalue.keep((*values)[f])
+        }
+        (*l).rows = (*l).rows + 1
+    }
+}
+
+fn bindings_clear(s: *mut Store) {
+    unsafe {
+        (*s).n_bindings = 0
+    }
+}
+
+fn binding_at(s: *mut Store, i: usize) -> *mut Binding {
+    unsafe {
+        var probe: [Binding; 2] = [blank_binding(); 2]
+        let each: usize = ((&probe[1]) as usize) - ((&probe[0]) as usize)
+        return ((*s).bindings + (i * each) as u64) as *mut Binding
+    }
+}
+
+fn binding_add(s: *mut Store, b: Binding) {
+    unsafe {
+        if (*s).n_bindings < BINDINGS_MAX && (*s).bindings != 0 {
+            *binding_at(s, (*s).n_bindings) = b
+            (*s).n_bindings = (*s).n_bindings + 1
+        }
+    }
+}
+
+// 0 when the node does nothing.
+fn binding_of(s: *mut Store, node: usize) -> *mut Binding {
+    unsafe {
+        for i in 0..((*s).n_bindings) {
+            let b: *mut Binding = binding_at(s, i)
+            if (*b).node == node { return b }
+        }
+        return 0 as u64 as *mut Binding
+    }
+}

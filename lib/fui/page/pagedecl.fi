@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/page/pagedecl.fi -- the top level of a page file.
+//
+//     use "icons.page"                          another file's declarations
+//     messages "app.en.opmsg"                   the catalog the `~keys` are checked against
+//     state volume = 40                         a value the page shows; the host reads and writes it
+//     on save                                   an action the host answers
+//     const line(sign) = "<svg>{sign}</svg>"    a text, maybe with holes
+//     list places(sign, name) = [a "Desktop", b "Downloads"]
+//     part tile(name, lit = false)              a piece of page, its lines indented below
+//     .desk                                     everything else is the page itself
+import fui.page.pagecursor
+import fui.page.pageelem
+import fui.page.pageexpr
+import fui.page.pagemodel
+
+export { file, Sources, sources_new, add_source }
+
+const QUOTE: u8 = 34
+const EQUALS: u8 = 61
+const COMMA: u8 = 44
+const PAREN_OPEN: u8 = 40
+const PAREN_CLOSE: u8 = 41
+const BRACKET_OPEN: u8 = 91
+const BRACKET_CLOSE: u8 = 93
+const PARAMS_MAX: usize = 8
+const USE_DEPTH_MAX: u32 = 4
+
+// The texts `use` may name; the host fills this (embedded in the build, read from disk while developing).
+struct Sources {
+    names: [str; 16],
+    texts: [str; 16],
+    n: usize,
+}
+
+fn sources_new() -> Sources {
+    return Sources { names: [""; 16], texts: [""; 16], n: 0 }
+}
+
+fn add_source(s: *mut Sources, name: str, text: str) {
+    unsafe {
+        if (*s).n < pagemodel.FILE_MAX {
+            (*s).names[(*s).n] = name
+            (*s).texts[(*s).n] = text
+            (*s).n = (*s).n + 1
+        }
+    }
+}
+
+// Parses one file into `c.doc`; page elements of every file form the page.
+fn file(c: *mut pagecursor.Cursor, sources: *mut Sources, depth: u32) {
+    unsafe {
+        var last: u32 = last_root((*c).doc)
+        while !pagecursor.at_end(c) {
+            let n: i64 = pagecursor.next_indent(c)
+            if n < 0 { break }
+            if n != 0 { pagecursor.fail(c, "a top level line starts in the first column") }
+            pagecursor.skip_blanks(c)
+            if declaration(c, sources, depth) {
+                // `use` may have added page elements
+                last = last_root((*c).doc)
+            } else if pagecursor.eat_word(c, "else") {
+                pageelem.otherwise(c, last, 0)
+            } else {
+                let node: u32 = pageelem.line(c, 0)
+                if last == 0 {
+                    (*(*c).doc).root = node
+                } else {
+                    (*(*c).doc).nodes[last as usize].next = node
+                }
+                if node != 0 { last = node }
+            }
+        }
+    }
+}
+
+fn last_root(d: *mut pagemodel.Doc) -> u32 {
+    unsafe {
+        var i: u32 = (*d).root
+        while i != 0 && (*d).nodes[i as usize].next != 0 {
+            i = (*d).nodes[i as usize].next
+        }
+        return i
+    }
+}
+
+// false: the line is no declaration.
+fn declaration(c: *mut pagecursor.Cursor, sources: *mut Sources, depth: u32) -> bool {
+    if pagecursor.eat_word(c, "use") {
+        use_file(c, sources, depth)
+    } else if pagecursor.eat_word(c, "messages") {
+        unsafe {
+            (*(*c).doc).messages = quoted(c)
+        }
+        pageelem.finish_line(c)
+    } else if pagecursor.eat_word(c, "state") {
+        state(c)
+    } else if pagecursor.eat_word(c, "on") {
+        action(c)
+    } else if pagecursor.eat_word(c, "const") {
+        constant(c)
+    } else if pagecursor.eat_word(c, "list") {
+        list(c)
+    } else if pagecursor.eat_word(c, "part") {
+        part(c)
+    } else {
+        return false
+    }
+    return true
+}
+
+// A plain quoted text without holes.
+fn quoted(c: *mut pagecursor.Cursor) -> str {
+    let x: u32 = pageexpr.string_literal(c)
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        if (*d).exprs[x as usize].kind != pagemodel.X_STR {
+            pagecursor.fail(c, "a plain text is expected here")
+            return ""
+        }
+        return (*d).exprs[x as usize].text
+    }
+}
+
+fn name_of(c: *mut pagecursor.Cursor) -> str {
+    pagecursor.skip_blanks(c)
+    let w: str = pagecursor.word(c)
+    if w.n == 0 { pagecursor.fail(c, "a name is expected") }
+    return w
+}
+
+fn use_file(c: *mut pagecursor.Cursor, sources: *mut Sources, depth: u32) {
+    pagecursor.skip_blanks(c)
+    let at: pagemodel.Pos = pagecursor.pos(c)
+    let name: str = quoted(c)
+    pageelem.finish_line(c)
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        for k in 1..((*d).n_files as usize) {
+            if (*d).files[k] == name { return } // read once
+        }
+        for k in 0..((*sources).n) {
+            if (*sources).names[k] == name && depth < USE_DEPTH_MAX && ((*d).n_files as usize) < pagemodel.FILE_MAX {
+                let number: u32 = (*d).n_files
+                (*d).files[number as usize] = (*sources).names[k]
+                (*d).n_files = number + 1
+                var inner: pagecursor.Cursor = pagecursor.cursor_new((*sources).texts[k], number, d, (*c).report)
+                file(&inner, sources, depth + 1)
+                return
+            }
+        }
+        (*c).line = at.line
+        (*c).col = at.col
+        pagecursor.fail_name(c, "cannot read the file", name)
+    }
+}
+
+fn duplicate(c: *mut pagecursor.Cursor, taken: bool, name: str) {
+    if taken {
+        pagecursor.fail_name(c, "declared twice:", name)
+    }
+}
+
+fn state(c: *mut pagecursor.Cursor) {
+    let at: pagemodel.Pos = pagecursor.pos(c)
+    let name: str = name_of(c)
+    if !pagecursor.eat(c, EQUALS) { pagecursor.fail(c, "a state needs a first value: state name = value") }
+    let def: u32 = pageexpr.expr(c)
+    pageelem.finish_line(c)
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        duplicate(c, pagemodel.find_state(d, name) >= 0, name)
+        if (*d).n_states as usize >= pagemodel.STATE_MAX {
+            (*d).full = true
+            return
+        }
+        (*d).states[(*d).n_states as usize] = pagemodel.State { name: name, def: def, pos: at }
+        (*d).n_states = (*d).n_states + 1
+    }
+}
+
+fn action(c: *mut pagecursor.Cursor) {
+    let at: pagemodel.Pos = pagecursor.pos(c)
+    let name: str = name_of(c)
+    pageelem.finish_line(c)
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        duplicate(c, pagemodel.find_action(d, name) >= 0, name)
+        if (*d).n_actions as usize >= pagemodel.ACTION_MAX {
+            (*d).full = true
+            return
+        }
+        (*d).actions[(*d).n_actions as usize] = pagemodel.Action { name: name, pos: at }
+        (*d).n_actions = (*d).n_actions + 1
+    }
+}
+
+// `(a, b = "x")`; false when there is no list.
+fn params(c: *mut pagecursor.Cursor, at: *mut u32, n: *mut u32) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        *at = (*d).n_params
+        *n = 0
+        if pagecursor.peek(c) != PAREN_OPEN {
+            return
+        }
+        pagecursor.advance(c)
+        pagecursor.open_bracket(c)
+        while !pagecursor.eat(c, PAREN_CLOSE) {
+            var p: pagemodel.Param = pagemodel.Param { name: name_of(c), def: 0 }
+            if pagecursor.eat(c, EQUALS) {
+                p.def = pageexpr.expr(c)
+            }
+            if (*n) as usize < PARAMS_MAX {
+                pagemodel.add_param(d, p)
+                *n = *n + 1
+            } else {
+                pagecursor.fail(c, "at most 8 parameters")
+            }
+            if !pagecursor.eat(c, COMMA) {
+                if !pagecursor.eat(c, PAREN_CLOSE) { pagecursor.fail(c, "')' is missing") }
+                break
+            }
+        }
+        pagecursor.close_bracket(c)
+    }
+}
+
+fn constant(c: *mut pagecursor.Cursor) {
+    var k: pagemodel.Const = pagemodel.Const { name: "", params_at: 0, params_n: 0, body: 0, pos: pagecursor.pos(c) }
+    k.name = name_of(c)
+    params(c, &k.params_at, &k.params_n)
+    if !pagecursor.eat(c, EQUALS) { pagecursor.fail(c, "'=' is expected") }
+    k.body = pageexpr.expr(c)
+    pageelem.finish_line(c)
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        duplicate(c, pagemodel.find_const(d, k.name) >= 0, k.name)
+        if (*d).n_consts as usize >= pagemodel.CONST_MAX {
+            (*d).full = true
+            return
+        }
+        (*d).consts[(*d).n_consts as usize] = k
+        (*d).n_consts = (*d).n_consts + 1
+    }
+}
+
+// Rows of values separated by blanks, rows separated by commas; missing last columns are "". `[]` is the host's list.
+fn list(c: *mut pagecursor.Cursor) {
+    var l: pagemodel.List = pagemodel.List { name: "", params_at: 0, params_n: 0, cells_at: 0, rows: 0, pos: pagecursor.pos(c) }
+    l.name = name_of(c)
+    params(c, &l.params_at, &l.params_n)
+    if l.params_n == 0 { pagecursor.fail(c, "a list names its fields: list name(a, b) = [..]") }
+    if !pagecursor.eat(c, EQUALS) || !pagecursor.eat(c, BRACKET_OPEN) { pagecursor.fail(c, "'= [' is expected") }
+    pagecursor.open_bracket(c)
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        l.cells_at = (*d).n_cells
+        while !pagecursor.eat(c, BRACKET_CLOSE) && !pagecursor.at_end(c) {
+            row(c, l.params_n)
+            l.rows = l.rows + 1
+            if !pagecursor.eat(c, COMMA) {
+                if !pagecursor.eat(c, BRACKET_CLOSE) { pagecursor.fail(c, "',' or ']' is expected") }
+                break
+            }
+        }
+        pagecursor.close_bracket(c)
+        pageelem.finish_line(c)
+        duplicate(c, pagemodel.find_list(d, l.name) >= 0, l.name)
+        if (*d).n_lists as usize >= pagemodel.LIST_MAX {
+            (*d).full = true
+            return
+        }
+        (*d).lists[(*d).n_lists as usize] = l
+        (*d).n_lists = (*d).n_lists + 1
+    }
+}
+
+fn row(c: *mut pagecursor.Cursor, width: u32) {
+    var n: u32 = 0
+    pagecursor.skip_blanks(c)
+    while !pagecursor.at_end(c) && pagecursor.peek(c) != COMMA && pagecursor.peek(c) != BRACKET_CLOSE {
+        let v: u32 = pageexpr.expr(c)
+        if n < width { cell(c, v) }
+        n = n + 1
+        pagecursor.skip_blanks(c)
+    }
+    if n > width { pagecursor.fail(c, "this row has more values than the list has fields") }
+    while n < width {
+        cell(c, 0)
+        n = n + 1
+    }
+}
+
+fn cell(c: *mut pagecursor.Cursor, v: u32) {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        if (*d).n_cells as usize >= pagemodel.CELL_MAX {
+            (*d).full = true
+            return
+        }
+        (*d).cells[(*d).n_cells as usize] = v
+        (*d).n_cells = (*d).n_cells + 1
+    }
+}
+
+fn part(c: *mut pagecursor.Cursor) {
+    var p: pagemodel.Part = pagemodel.Part { name: "", params_at: 0, params_n: 0, body: 0, pos: pagecursor.pos(c) }
+    p.name = name_of(c)
+    params(c, &p.params_at, &p.params_n)
+    pageelem.finish_line(c)
+    p.body = pageelem.block(c, 0)
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        duplicate(c, pagemodel.find_part(d, p.name) >= 0 || pageelem.is_element_word(p.name), p.name)
+        if p.body == 0 { pagecursor.fail_name(c, "a part without lines:", p.name) }
+        if (*d).n_parts as usize >= pagemodel.PART_MAX {
+            (*d).full = true
+            return
+        }
+        (*d).parts[(*d).n_parts as usize] = p
+        (*d).n_parts = (*d).n_parts + 1
+    }
+}

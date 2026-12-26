@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/page_main.fi -- the page format (lib/fui/page): every wrong name is a finding with its place, a shown page
+// answers pointer and keyboard, and saving the file changes the window.
+//     page_main <scratch folder>
+import std.rt
+import std.io
+import std.time
+import paint.canvas
+import font.metrics
+import fui.app
+import fui.editor
+import fui.painter
+import fui.scene
+import fui.widget
+import fui.page.pageapp
+import fui.page.pagebare
+import fui.page.pagehost
+import fui.page.pagemsg
+import fui.page.pageview
+import plat.fuiwirt
+import plat.sysfont
+
+const WIDTH: usize = 640
+const HEIGHT: usize = 480
+
+static mut FAILS: u64 = 0
+static mut PICKED: bool = false
+static mut SURFACE: u64 = 0
+
+struct Surface { cv: canvas.Canvas, z: painter.Painter }
+
+fn check(name: str, ok: bool) {
+    if !ok {
+        io.print("  FAIL ")
+        io.print_line(name)
+        unsafe { FAILS = FAILS + 1 }
+    }
+}
+
+// ------------------------------------------------------------------ findings
+
+fn piece(at: u64, n: usize) -> str {
+    unsafe {
+        return str { p: at as *mut u8, n: n }
+    }
+}
+
+fn contains(hay: str, needle: str) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i + needle.n <= hay.n {
+            if piece((hay.p as u64 + i as u64), needle.n) == needle {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// The findings of `source`, "" for a good page.
+fn findings(source: str) -> str {
+    let v: *mut pageview.View = pageview.create("t.page", source)
+    if pageview.load(v) {
+        return ""
+    }
+    return pageview.errors(v)
+}
+
+fn expect(source: str, wanted: str) {
+    let got: str = findings(source)
+    if !contains(got, wanted) {
+        io.print("  got: ")
+        io.print_line(got)
+    }
+    check(wanted, contains(got, wanted))
+}
+
+fn wrong_names() {
+    expect("state a = 1\n.box\n  \"{nmae}\"\n", "t.page:3:5: unknown name 'nmae'")
+    expect(".box\n  button.x \"Go\" @sav\n", "t.page:2:3: unknown action 'sav'")
+    expect(".box\n  tlie \"x\"\n", "t.page:2:3: unknown element or part 'tlie'")
+    expect("list l(a) = [\"1\"]\n.box\n  each r in l\n    \"{r.b}\"\n", "t.page:4:7: the list has no field 'b'")
+    expect(".box\n  each r in rows\n    .x\n", "t.page:2:13: unknown list 'rows'")
+    expect("const line(s) = \"<{s}>\"\n.box\n  svg lin(\"a\")\n", "t.page:3:7: unknown template 'lin'")
+    expect("const line(s) = \"<{s}>\"\n.box\n  svg line(\"a\", \"b\")\n", "wrong number of values for 'line'")
+    expect(".box ~greeting\n", "t.page:1:6: no message with the key 'greeting'")
+    expect("list l(a) = [lost]\n.box\n", "t.page:1:14: unknown name 'lost'")
+    expect("part p(a)\n  .x a\n.box\n  p\n", "a call leaves out a parameter without a default of part 'p'")
+    expect("part p(a)\n  .x a\n.box\n  p 1 2\n", "no free parameter for this value in part 'p'")
+    expect("part p(a)\n  .x b\np 1\n", "t.page:2:6: unknown name 'b'")
+}
+
+fn wrong_shapes() {
+    expect(".box @go\non go\n", "only a button or a control takes '@'")
+    expect(".box\n  svg.x\n", "t.page:2:3: wrong number of values for 'svg'")
+    expect("state a = true\n.box\n  slider a 0 9\n", "the state has the wrong type for 'slider'")
+    expect(".box\n  toggle a\n", "the first value of this control is the name of a state: 'toggle'")
+    expect(".box\n  \"open\n", "t.page:2:3: the text is not closed")
+    expect(".box\n    .a\n  .b\n", "this line is indented differently")
+    expect(".box\n  else\n    .a\n", "'else' has no 'if' above it")
+    expect("state a = 1\nstate a = 2\n.box\n", "declared twice: 'a'")
+    expect("use \"gone.page\"\n.box\n", "t.page:1:5: cannot read the file 'gone.page'")
+    expect(".box\n  svg asset(\"gone.svg\")\n", "cannot read the asset 'gone.svg'")
+    expect("part p()\n  p\np\n", "parts call each other without end at 'p'")
+    check("a good page has no finding", findings("state n = 2\nlist l(a) = [\"x\", \"y\"]\n.b\n  each i, r in l\n    .c.{r.a}?(i > 0 && n == 2) \"{i}: {r.a} {{}}\"\n") == "")
+}
+
+// ------------------------------------------------------------------ a window
+
+fn frame(a: *mut app.App) {
+    app.app_paint(a as u64, WIDTH, HEIGHT)
+    fuiwirt.host_painted(app.app_host(a))
+    let c: u32 = fuiwirt.host_after_layout(app.app_host(a))
+}
+
+fn settle(a: *mut app.App) {
+    let i: usize = fuiwirt.host_take_activated(app.app_host(a))
+    if i != fuiwirt.KEINER {
+        app.app_act(a as u64, i)
+    }
+    let built: bool = pageapp.flush(a)
+    frame(a)
+}
+
+// The first node whose own text is `s`, app.NONE when the window shows no such text.
+fn node_of(a: *mut app.App, s: str) -> usize {
+    let sc: *mut scene.Scene = app.app_scene(a)
+    for i in 0..scene.scene_count(sc) {
+        let w: *mut widget.Widget = scene.node_widget(sc, i)
+        unsafe {
+            if widget.w_text_len(w) == s.n && piece(widget.w_text(w), s.n) == s {
+                return i
+            }
+        }
+    }
+    return app.NONE
+}
+
+fn shows(a: *mut app.App, s: str) -> bool {
+    return node_of(a, s) != app.NONE
+}
+
+// The button that shows `s`: the text is a child node, focus and accessible name sit on the button.
+fn button_of(a: *mut app.App, s: str) -> usize {
+    let sc: *mut scene.Scene = app.app_scene(a)
+    var i: usize = node_of(a, s)
+    while i != app.NONE && i > 0 && widget.w_kind(scene.node_widget(sc, i)) != widget.KIND_BUTTON {
+        i = i - 1
+    }
+    return i
+}
+
+fn click(a: *mut app.App, s: str) {
+    let id: usize = node_of(a, s)
+    check(s, id != app.NONE)
+    if id == app.NONE {
+        return
+    }
+    let sc: *mut scene.Scene = app.app_scene(a)
+    let x: f64 = scene.node_x(sc, id) + scene.node_w(sc, id) / 2.0
+    let y: f64 = scene.node_y(sc, id) + scene.node_h(sc, id) / 2.0
+    let h: *mut fuiwirt.Host = app.app_host(a)
+    let m: u32 = fuiwirt.host_pointer_move(h, x, y)
+    let d: u32 = fuiwirt.host_pointer_down(h, x, y, fuiwirt.BTN_LEFT)
+    let u: u32 = fuiwirt.host_pointer_up(h, x, y, fuiwirt.BTN_LEFT)
+    settle(a)
+}
+
+// as the window loop does it: the app sees the editing key first, the host gets what is left
+fn key(a: *mut app.App, edit: u32, logical: u32) {
+    if !app.app_key(a as u64, edit, 0 as u32) {
+        let h: u32 = fuiwirt.host_key(app.app_host(a), logical, 0 as u32)
+    }
+    settle(a)
+}
+
+fn open_window() -> *mut app.App {
+    let a: *mut app.App = app.window("page", WIDTH, HEIGHT)
+    let fs: *mut metrics.FontSet = rt.heap_alloc(4096) as *mut metrics.FontSet
+    let font: bool = sysfont.sysfont_load(fs)
+    let s: *mut Surface = rt.heap_alloc(65536) as *mut Surface
+    unsafe {
+        SURFACE = s as u64
+        (*s).cv = canvas.canvas_new()
+        (*s).z = painter.painter_new()
+        check("a surface", font && canvas.canvas_init(&(*s).cv, WIDTH, HEIGHT) && painter.painter_init(&(*s).z, &(*s).cv, WIDTH, HEIGHT))
+        painter.painter_set_font(&(*s).z, fs as u64)
+        app.app_attach(a as u64, &(*s).z)
+    }
+    return a
+}
+
+const PAGE: str = "messages \"t.opmsg\"\nstate tab = \"first\"\nstate open = false\nstate on = false\nlist items(name) = []\non pick\n\npart row(name)\n  button.row name @pick(name)\n\npart card(title)\n  .card\n    \"{title}\"\n    slot\n\n.page\n  button \"Go A\" @set(tab, \"first\")\n  button \"Go B\" @set(tab, \"second\")\n  toggle on \"Power\"\n  button \"More\" @flip(open)\n  if open\n    \"opened\"\n  card \"Card {tab}\"\n    \"inside {tab}\"\n    each it in items\n      row it.name\n  each x in [\"u\", \"v\"]\n    \"letter {x}\"\n  .greet ~hello\n  if open\n    button \"Extra\" @set(tab, \"first\")\n"
+
+fn pick(a: *mut app.App) {
+    unsafe { PICKED = pageapp.value(a) == "alpha" }
+}
+
+fn page_view() -> *mut pageview.View {
+    let v: *mut pageview.View = pageview.create("t.page", PAGE)
+    let known: bool = pagemsg.attach(v, "@lang en\nhello = Hello there\n")
+    check("catalog", known)
+    check("the test page loads", pageview.load(v))
+    pageview.list_clear(v, "items")
+    var one: [str; 8] = [""; 8]
+    one[0] = "alpha"
+    pageview.list_row(v, "items", &one)
+    return v
+}
+
+fn shown_page(a: *mut app.App) {
+    check("a part gets its value", shows(a, "Card first"))
+    check("a slot keeps the caller's lines", shows(a, "inside first"))
+    check("a written list", shows(a, "letter u") && shows(a, "letter v"))
+    check("a message key", shows(a, "Hello there"))
+    check("a host row", shows(a, "alpha"))
+    check("a false condition shows nothing", !shows(a, "opened"))
+    click(a, "Go B")
+    check("set changes what is shown", shows(a, "Card second") && !shows(a, "Card first"))
+    click(a, "More")
+    check("flip", shows(a, "opened"))
+    click(a, "Extra")
+    check("a button the rebuild added behind all others takes a click", shows(a, "Card first"))
+    click(a, "Go B")
+    click(a, "alpha")
+    unsafe { check("an action passes its value", PICKED) }
+    click(a, "Power")
+    check("a toggle writes its state", pageview.flag_of(pageapp.view(a), "on"))
+}
+
+// Tab moves the focus, Enter presses the focused button, and a rebuild keeps it.
+fn keyboard(a: *mut app.App) {
+    var tries: usize = 0
+    while app.focus(a) != button_of(a, "More") && tries < 12 {
+        key(a, editor.KEY_TAB, fuiwirt.KEY_TAB)
+        tries = tries + 1
+    }
+    let at: usize = app.focus(a)
+    check("Tab reaches a button of the page", at != app.NONE && tries < 12)
+    key(a, editor.KEY_ENTER, fuiwirt.KEY_RETURN)
+    check("Enter presses it", !shows(a, "opened"))
+    check("the focus stays on it after the rebuild", app.focus(a) == button_of(a, "More"))
+}
+
+// ------------------------------------------------------------------ the file
+
+fn save(path: str, text: str) {
+    var name: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&name, path.p as u64, path.n)
+    rt.buf_push(&name, 0 as u8)
+    check("the scratch file is written", rt.write_file(rt.buf_ptr(&name), text.p as u64, text.n))
+}
+
+// Lets the window's timers run until `s` shows or a second has passed.
+fn wait_for(a: *mut app.App, s: str) -> bool {
+    var tries: usize = 0
+    while !shows(a, s) && tries < 100 {
+        time.sleep_ms(10)
+        let changed: bool = app.extra_wake_tick(a, fuiwirt.host_now(app.app_host(a)) + (tries as i64) * 100)
+        if changed { frame(a) }
+        tries = tries + 1
+    }
+    return shows(a, s)
+}
+
+fn hot_reload(a: *mut app.App, path: str) {
+    save(path, "state tab = \"first\"\n.page\n  \"new text {tab}\"\n")
+    pageapp.watch(a, path)
+    frame(a)
+    check("a file that differs from the built-in page is shown at once", shows(a, "new text second"))
+    save(path, "state tab = \"first\"\n.page\n  \"newer text {tab}\"\n")
+    check("saving the file changes the window", wait_for(a, "newer text second"))
+    save(path, ".page\n  \"broken {nothing}\"\n")
+    check("a broken file keeps the old page", !wait_for(a, "broken"))
+    check("and shows it still", shows(a, "newer text second"))
+}
+
+// ------------------------------------------------------------------ without fui.app
+
+fn bare_host() {
+    let v: *mut pageview.View = page_view()
+    var tree: scene.Scene = scene.scene_new()
+    let sc: *mut scene.Scene = &tree
+    let root: usize = scene.scene_add(sc, scene.SCENE_NONE, scene.N_BOX)
+    var b: pagebare.Bare = pagebare.bare_new(sc, root)
+    var h: pagehost.Host = pagebare.host(&b)
+    pageview.build(v, &h)
+    var button: usize = scene.SCENE_NONE
+    for i in 0..scene.scene_count(sc) {
+        if widget.w_kind(scene.node_widget(sc, i)) == widget.KIND_BUTTON { button = i }
+    }
+    check("a bare host builds the page", button != scene.SCENE_NONE)
+    let f: pageview.Fired = pageview.click(v, button)
+    check("and gets the action of a click", f.action == "pick" && f.arg == "alpha")
+}
+
+fn scratch(start: u64, name: str) -> str {
+    unsafe {
+        var out: rt.Buf = rt.buf_new()
+        let dir: u64 = rt.arg_ptr(start, 1)
+        rt.buf_push_bytes(&out, dir, rt.c_length(dir))
+        rt.buf_push_bytes(&out, name.p as u64, name.n)
+        return rt.buf_str(&out)
+    }
+}
+
+fn main(start: u64) -> i32 {
+    if rt.arg_count(start) < 2 {
+        io.print_line("usage: page_main <scratch folder>")
+        return 2
+    }
+    wrong_names()
+    wrong_shapes()
+    let a: *mut app.App = open_window()
+    pageapp.show(a, page_view())
+    pageapp.on(a, "pick", pick)
+    frame(a)
+    fuiwirt.host_bind(app.app_host(a)) // once, as app.run does: what a rebuild adds must take clicks too
+    shown_page(a)
+    keyboard(a)
+    hot_reload(a, scratch(start, "/t.page"))
+    bare_host()
+    unsafe {
+        if FAILS > 0 {
+            return 1
+        }
+    }
+    io.print_line("  page format, window, keyboard, reload, bare host   OK")
+    return 0
+}
