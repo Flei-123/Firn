@@ -6,6 +6,7 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 | module | what it does |
 |---|---|
 | ttf | TrueType tables, cmap, kerning, glyph outlines into the rasteriser |
+| faceinfo | face facts from OS/2 and head, through the readers of ttf only (Certus shares it) |
 | embolden | synthetic bold: grows a decoded outline |
 | outline_cells | the i32 cells of the outline scratch (ttf, embolden) |
 | cff, cff2, cffcs, cff_data | CFF and CFF2 (default instance) tables and charstrings; `cff_init_outlines` / `cff2_init` allocate nothing |
@@ -15,10 +16,13 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 | metrics | font sets: advances, kerning, fallback ids |
 | fallback, fontprov | fallback chain, font providers |
 | colr, cbdt | colour glyphs |
+| colorface | colour face questions of text layout: is it colour, bitmap advance (Certus) |
 | platglyph, platmetrics | glyphs and metrics from the platform |
 
 Tests: `tools/fui/rasterhole_main.fi` (`raster_finish_hole` against the full
 window, clean-up of the next one), `tools/docview/run_cff.sh` (CFF/CFF2 glyphs
+against fontTools), `tools/docview/run_faceinfo.sh` (faceinfo and cmap
+against fontTools), `tools/docview/run_colorface.sh` (every colour glyph
 against fontTools), `tools/fui/embolden_main.fi` (point geometry),
 `tools/fui/synthbold_main.fi` (rendered synthetic bold), registered in
 `tools/fui/run.sh`.
