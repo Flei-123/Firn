@@ -194,6 +194,7 @@ mod ivsr;
 mod addrcopy;
 mod addrsink;
 mod escape;
+mod escape_solve;
 mod foreach;
 mod forloop;
 mod collsugar;

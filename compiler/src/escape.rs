@@ -92,6 +92,7 @@ use crate::ast::{BinOp, Block, Expr, ExprKind, FnDecl, Program, Stmt, UnOp};
 use crate::diag::{Diag, Span};
 use crate::sema::Checker;
 use crate::types::Type;
+use std::cell::RefCell;
 
 /// The thread primitive of round 49 (`thread.rs`). Its first argument is
 /// handed to a NEW stack that outlives this frame.
@@ -339,43 +340,28 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
         sums.entry(f.name.clone())
             .or_insert_with(|| vec![0u64; f.params.len()]);
     }
-    for _round in 0..MAX_ROUNDS {
-        let mut fresh: Vec<(String, Vec<u64>)> = Vec::new();
-        for (fi, f) in prog.funcs.iter().enumerate() {
-            if skip(fi) {
-                continue;
-            }
+    let checked: Vec<usize> = (0..prog.funcs.len())
+        .filter(|&i| {
+            let f = &prog.funcs[i];
             // `#[allow_escape]` vouches for the whole function, its callers
             // included: its summary stays EMPTY, so no call of it is blamed
             // for what it does with the pointers it is given. Anything else
             // would make the way out useless — the author would silence the
             // function and the caller would go red instead.
-            if f.extern_info.is_some() || is_closure(&f.name) || has_allow_escape(f) {
-                continue;
-            }
-            let mut p = Pass::new(&sums, &opaque, &futures, tys, f, false);
-            p.run(f);
-            if sums.get(&f.name) != Some(&p.found) {
-                fresh.push((f.name.clone(), p.found));
-            }
-        }
-        if fresh.is_empty() {
-            break;
-        }
-        for (n, v) in fresh {
-            sums.insert(n, v);
-        }
-    }
-    // --- phase 2: the report ------------------------------------------------
-    let mut out: Vec<(Span, String, String, String)> = Vec::new();
-    for (fi, f) in prog.funcs.iter().enumerate() {
-        if skip(fi) || f.extern_info.is_some() || is_closure(&f.name) || has_allow_escape(f) {
-            continue;
-        }
-        let mut p = Pass::new(&sums, &opaque, &futures, tys, f, true);
+            !(skip(i) || f.extern_info.is_some() || is_closure(&f.name) || has_allow_escape(f))
+        })
+        .collect();
+    let mut out = crate::escape_solve::solve(&checked, &mut sums, MAX_ROUNDS, |i, sums| {
+        let f = &prog.funcs[i];
+        let mut p = Pass::new(sums, &opaque, &futures, tys, f);
         p.run(f);
-        out.append(&mut p.out);
-    }
+        crate::escape_solve::Outcome {
+            name: &f.name,
+            found: p.found,
+            consulted: p.consulted.into_inner(),
+            findings: p.out,
+        }
+    });
     out.sort_by_key(|(s, _, _, _)| (s.file, s.line, s.col));
     out.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
     out
@@ -402,7 +388,9 @@ struct Pass<'a> {
     taint: Vec<(String, Taint)>,
     /// What the parameters of THIS function do — the summary being built.
     found: Vec<u64>,
-    report: bool,
+    /// Callees whose summary was read: the only input that can change between
+    /// two runs over the same function.
+    consulted: RefCell<Vec<String>>,
     depth: u32,
     out: Vec<(Span, String, String, String)>,
 }
@@ -424,7 +412,6 @@ impl<'a> Pass<'a> {
         futures: &'a HashSet<String>,
         tys: &'a [Type],
         f: &FnDecl,
-        report: bool,
     ) -> Pass<'a> {
         Pass {
             sums,
@@ -437,7 +424,7 @@ impl<'a> Pass<'a> {
             locals: Vec::new(),
             taint: Vec::new(),
             found: vec![0u64; f.params.len()],
-            report,
+            consulted: RefCell::new(Vec::new()),
             depth: 0,
             out: Vec::new(),
         }
@@ -723,7 +710,9 @@ impl<'a> Pass<'a> {
 
     /// The summary of a callee, if there is one.
     fn summary(&self, name: &str) -> Option<&'a Vec<u64>> {
-        self.sums.get(name)
+        let (key, sum) = self.sums.get_key_value(name)?;
+        self.consulted.borrow_mut().push(key.clone());
+        Some(sum)
     }
 
     /// What a call yields: the taint of every argument that the callee passes
@@ -757,10 +746,8 @@ impl<'a> Pass<'a> {
             }
         }
         if let Some(l) = &t.local {
-            if self.report {
-                let (name, decl, take) = (l.name.clone(), l.decl, l.take);
-                self.blame(&name, decl, take, route, at);
-            }
+            let (name, decl, take) = (l.name.clone(), l.decl, l.take);
+            self.blame(&name, decl, take, route, at);
         }
     }
 
@@ -980,7 +967,7 @@ impl<'a> Pass<'a> {
         if is_internal(name) {
             return;
         }
-        if self.report && crate::borrowmode::strict() && self.opaque.contains(name) {
+        if crate::borrowmode::strict() && self.opaque.contains(name) {
             for (i, a) in args.iter().enumerate() {
                 let t = self.value(a);
                 self.flow(&t, 0, &Route::Opaque(readable(name), i + 1), sp);
