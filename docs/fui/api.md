@@ -358,7 +358,7 @@ THE POINTER FOR A CONTROL OF THE PROGRAM'S OWN (r177): `f(ud, kind, x, y)` hears
 
 ### `fn on_edit(a: *mut App, f: fn(*mut App, usize))`
 
-### `fn set_ctl(a: *mut App, ud: u64, key: fn(u64, u32, u32) -> bool, chr: fn(u64, u32, u32) -> bool, ptr: fn(u64, u32, f64, f64) -> bool, act: fn(u64, usize), paint: fn(u64, *mut render.Ctx, usize, usize))`
+### `fn set_ctl(a: *mut App, ud: u64, key: fn(u64, u32, u32) -> bool, chr: fn(u64, u32, u32) -> bool, ptr: fn(u64, u32, f64, f64) -> bool, act: fn(u64, usize), paint: fn(u64, *mut render.Ctx, usize, usize), live: fn(u64) -> bool)`
 
 Plug `ud` in: the handlers hear every event BEFORE the focused text field (key, chr, ptr: true = taken) and `act` hears every activated node AFTER the program's own handler. `paint` runs last in every frame, above the page and its menus.
 
@@ -481,6 +481,10 @@ FIT_RUNS (0) / FIT_HITS (1): how often fit_labels ran / was skipped (since start
 ### `fn rot_only_frames() -> i64`
 
 How many frames took the paint-only path (tests, bench logs).
+
+### `fn partial_frames() -> i64`
+
+### `fn repaint_shrink(px: i64)`
 
 ### `fn app_paint(ud: u64, w: usize, h: usize)`
 
