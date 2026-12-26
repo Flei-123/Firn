@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/gsublookup.fi -- one GSUB lookup applied to a glyph or a run:
+// single (type 1), multiple (type 2), ligature (type 4), each also behind the
+// extension type 7. `lk` comes from otlayout.ot_lookup.
+//
+// Nothing here writes to the table or to shared state, so any number of
+// threads may ask the same font at once; all scratch is the caller's.
+import font.otlayout
+
+export {
+    GSUB_SINGLE, GSUB_MULTIPLE, GSUB_LIGATURE,
+    gsub_lk_type, gsub_lk_subtable, gsub_lk_single, gsub_lk_sequence, gsub_lk_multiple, gsub_lk_ligature,
+}
+
+const GSUB_SINGLE: u32 = 1
+const GSUB_MULTIPLE: u32 = 2
+const GSUB_LIGATURE: u32 = 4
+const EXTENSION: u32 = 7
+
+// Subtable `s` of the lookup, the extension already followed.
+#[no_gc]
+fn gsub_lk_subtable(t: *mut otlayout.OtTable, lk: usize, s: usize) -> usize {
+    var kind: u32 = 0
+    return otlayout.ot_subtable(t, lk, s, EXTENSION, &kind)
+}
+
+// The type of the lookup; for an extension lookup the type it wraps.
+#[no_gc]
+fn gsub_lk_type(t: *mut otlayout.OtTable, lk: usize) -> u32 {
+    var kind: u32 = otlayout.ot_u16(t, lk)
+    if kind == EXTENSION && otlayout.ot_u16(t, lk + 4) > 0 as u32 {
+        otlayout.ot_subtable(t, lk, 0, EXTENSION, &kind)
+    }
+    return kind
+}
+
+#[no_gc]
+fn covered(t: *mut otlayout.OtTable, st: usize, gid: u32) -> i32 {
+    return otlayout.ot_coverage(t, st + otlayout.ot_u16(t, st + 2) as usize, gid)
+}
+
+// The substitute of `gid`, or `gid` itself when the lookup does not cover it.
+#[no_gc]
+fn gsub_lk_single(t: *mut otlayout.OtTable, lk: usize, gid: u32) -> u32 {
+    let n: usize = otlayout.ot_subtable_count(t, lk)
+    var s: usize = 0
+    while s < n {
+        let st: usize = gsub_lk_subtable(t, lk, s)
+        let fmt: u32 = otlayout.ot_u16(t, st)
+        let ci: i32 = covered(t, st, gid)
+        if ci >= 0 && fmt == 1 as u32 {
+            // deltaGlyphID is signed; modulo 65536 it is a plain addition
+            return (gid + otlayout.ot_u16(t, st + 4)) & 0xFFFF as u32
+        }
+        if ci >= 0 && fmt == 2 as u32 && (ci as u32) < otlayout.ot_u16(t, st + 4) {
+            return otlayout.ot_u16(t, st + 6 + (ci as usize) * 2)
+        }
+        s = s + 1
+    }
+    return gid
+}
+
+// The Sequence table of a multiple substitution for `gid`, 0 when the lookup
+// does not cover it. Its first u16 is the glyph count (0 deletes the glyph).
+#[no_gc]
+fn gsub_lk_sequence(t: *mut otlayout.OtTable, lk: usize, gid: u32) -> usize {
+    let n: usize = otlayout.ot_subtable_count(t, lk)
+    var s: usize = 0
+    while s < n {
+        let st: usize = gsub_lk_subtable(t, lk, s)
+        let ci: i32 = covered(t, st, gid)
+        if ci >= 0 && (ci as u32) < otlayout.ot_u16(t, st + 4) {
+            return st + otlayout.ot_u16(t, st + 6 + (ci as usize) * 2) as usize
+        }
+        s = s + 1
+    }
+    return 0
+}
+
+// Writes the glyphs that `gid` becomes to `out` (u32 each, room for `cap`) and
+// returns their number; 0 when not covered, empty or larger than `cap`.
+#[no_gc]
+fn gsub_lk_multiple(t: *mut otlayout.OtTable, lk: usize, gid: u32, out: *mut u32, cap: usize) -> usize {
+    let seq: usize = gsub_lk_sequence(t, lk, gid)
+    if seq == 0 {
+        return 0
+    }
+    let n: usize = otlayout.ot_u16(t, seq) as usize
+    if n == 0 || n > cap {
+        return 0
+    }
+    var i: usize = 0
+    while i < n {
+        unsafe { *((out as u64 + (i * 4) as u64) as *mut u32) = otlayout.ot_u16(t, seq + 2 + i * 2) }
+        i = i + 1
+    }
+    return n
+}
+
+#[no_gc]
+fn components_match(t: *mut otlayout.OtTable, lig: usize, comp: usize, gids: *mut u32) -> bool {
+    var c: usize = 1
+    while c < comp {
+        var have: u32 = 0
+        unsafe { have = *((gids as u64 + (c * 4) as u64) as *mut u32) }
+        if have != otlayout.ot_u16(t, lig + 4 + (c - 1) * 2) {
+            return false
+        }
+        c = c + 1
+    }
+    return true
+}
+
+// The ligature that the run `gids[0..n]` starts with: its glyph in `*out`,
+// the number of glyphs it swallows as result (0 = none). The first ligature of
+// the set that fits wins, as in HarfBuzz; fonts list the longer ones first.
+// Components must be adjacent (the lookup flags are not applied).
+#[no_gc]
+fn gsub_lk_ligature(t: *mut otlayout.OtTable, lk: usize, gids: *mut u32, n: usize, out: *mut u32) -> usize {
+    if n == 0 {
+        return 0
+    }
+    var first: u32 = 0
+    unsafe { first = *gids }
+    let ns: usize = otlayout.ot_subtable_count(t, lk)
+    var s: usize = 0
+    while s < ns {
+        let st: usize = gsub_lk_subtable(t, lk, s)
+        let ci: i32 = covered(t, st, first)
+        if ci >= 0 && (ci as u32) < otlayout.ot_u16(t, st + 4) {
+            let set: usize = st + otlayout.ot_u16(t, st + 6 + (ci as usize) * 2) as usize
+            let nlig: usize = otlayout.ot_u16(t, set) as usize
+            var i: usize = 0
+            while i < nlig {
+                let lig: usize = set + otlayout.ot_u16(t, set + 2 + i * 2) as usize
+                let comp: usize = otlayout.ot_u16(t, lig + 2) as usize
+                if comp >= 1 && comp <= n && components_match(t, lig, comp, gids) {
+                    unsafe { *out = otlayout.ot_u16(t, lig) }
+                    return comp
+                }
+                i = i + 1
+            }
+        }
+        s = s + 1
+    }
+    return 0
+}
