@@ -608,6 +608,10 @@ The value of a slider / progress / spin box in ITS units (lo ..= hi).
 
 ### `fn set_value(a: *mut app.App, id: usize, v: i64)`
 
+### `fn set_unit(a: *mut app.App, id: usize, unit: str)`
+
+The unit a screen reader says after the number of a slider or progress bar ("ms"); the text stays with the caller.
+
 ### `fn dropdown(a: *mut app.App, name: str, on_change: fn(*mut app.App, usize)) -> usize`
 
 A drop-down list (not editable). Add the entries with `dropdown_add`; the first is chosen. `on_change(a, id)` runs when the user picks another one.

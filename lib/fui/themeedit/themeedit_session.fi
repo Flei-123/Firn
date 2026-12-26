@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/fui/themeedit/themeedit_session.fi -- what the panels share: the draft, the
-// live preview and the status line. The look changes only through themeact.
+// live preview, revert and the status line. The look changes only through themeact.
 import std.rt
 import fui.app
+import fui.lay
 import fui.themefile
 import fui.themeio.themeact
 import fui.themeio.themedoc
@@ -11,15 +12,18 @@ import fui.themeedit.themeedit_problem
 import fui.themeedit.themeedit_text
 
 export {
-    Session, session_new, session, say, say_problem, edited, show, open_theme, end_preview, relist,
+    Session, session_new, session, say, say_problem, edited, show, open_theme, open_current, revert,
+    end_preview, relist, same,
 }
 
 const NONE: usize = 4294967295
+const NEWLINE: u8 = 10
 
 struct Session {
     a: *mut app.App,
     draft: themeedit_draft.Draft,
     live: bool,
+    start_dark: bool, // the look in use when the editor opened, without a theme
     status: usize, // the status label, NONE before it is built
     redraw: fn(*mut app.App), // every panel re-reads the draft
     relist: fn(*mut app.App), // the theme folder or the applied theme changed
@@ -32,21 +36,36 @@ fn session() -> *mut Session {
     unsafe { return SESSION as *mut Session }
 }
 
-fn session_new(a: *mut app.App, redraw: fn(*mut app.App), list: fn(*mut app.App)) -> *mut Session {
+fn session_new(a: *mut app.App, dark: bool, redraw: fn(*mut app.App), list: fn(*mut app.App)) -> *mut Session {
     unsafe {
         let p: u64 = rt.heap_alloc(65536)
         let s: *mut Session = p as *mut Session
-        *s = Session { a: a, draft: themeedit_draft.draft_new(), live: true, status: NONE, redraw: redraw,
-            relist: list }
+        *s = Session { a: a, draft: themeedit_draft.draft_new(), live: true, start_dark: dark, status: NONE,
+            redraw: redraw, relist: list }
+        s.draft.dark = dark
         SESSION = p
         return s
     }
 }
 
+fn same(a: str, b: str) -> bool {
+    if a.n != b.n { return false }
+    var i: usize = 0
+    while i < a.n {
+        unsafe {
+            if *((a.p as u64 + i as u64) as *u8) != *((b.p as u64 + i as u64) as *u8) { return false }
+        }
+        i = i + 1
+    }
+    return true
+}
+
 fn say(text: str) {
     let s: *mut Session = session()
     unsafe {
-        if (*s).status != NONE { app.set_text((*s).a, (*s).status, text) }
+        if (*s).status == NONE { return }
+        app.set_text((*s).a, (*s).status, text)
+        lay.gone((*s).a, (*s).status, text.n == 0)
     }
 }
 
@@ -109,6 +128,65 @@ fn open_theme(id: str) {
         }
     }
     edited()
+}
+
+// The theme programs show now: the applied one, else the built-in twin of the look
+// in use, so that the editor does not change how anything looks by opening it.
+fn current_id(out: *mut rt.Buf) {
+    var ids: rt.Buf = rt.buf_new()
+    themeact.act_active(&ids)
+    var n: usize = 0
+    unsafe {
+        let p: u64 = rt.buf_data(&ids) as u64
+        while n < rt.buf_len(&ids) && *((p + n as u64) as *u8) != NEWLINE {
+            n = n + 1
+        }
+        if n > 0 {
+            rt.buf_push_bytes(out, p, n)
+        } else {
+            var twin: str = "fluent-light"
+            if (*session()).start_dark { twin = "fluent-dark" }
+            rt.buf_push_bytes(out, twin.p as u64, twin.n)
+        }
+    }
+    rt.buf_free(&ids)
+}
+
+fn open_current() {
+    var id: rt.Buf = rt.buf_new()
+    current_id(&id)
+    open_theme(str { p: rt.buf_data(&id), n: rt.buf_len(&id) })
+    rt.buf_free(&id)
+}
+
+fn showing_current() -> bool {
+    var id: rt.Buf = rt.buf_new()
+    current_id(&id)
+    let s: *mut Session = session()
+    var yes: bool = false
+    unsafe { yes = same(themeedit_draft.draft_id(&(*s).draft), str { p: rt.buf_data(&id), n: rt.buf_len(&id) }) }
+    rt.buf_free(&id)
+    return yes
+}
+
+// Steps back once: unsaved changes first, then a mere preview of another theme,
+// then the last apply. Afterwards the draft, the gallery and the window agree.
+fn revert() {
+    let s: *mut Session = session()
+    unsafe {
+        if (*s).draft.dirty {
+            end_preview()
+            open_theme(themeedit_draft.draft_id(&(*s).draft))
+            return
+        }
+    }
+    let undo_apply: bool = showing_current()
+    end_preview()
+    if undo_apply {
+        let undone: bool = themeact.act_revert()
+    }
+    relist()
+    open_current()
 }
 
 fn relist() {

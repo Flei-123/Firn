@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/uiimage/uiimage_block.fi -- shrinking by a whole factor (1 included): every destination pixel covers a kx by
+// ky block of whole source pixels, so an opaque block is averaged in integers and, inside the clip, stored straight into
+// the canvas row instead of going through the sampler and the blender pixel by pixel.
+//
+// Callers: uiimage.blend_rows and uiimage.sample_at. Test: tools/fui/imageblit_main.fi.
+import paint.canvas
+
+export { block_average, BlockRun, block_run, write_blocks }
+
+// The destination pixels [x0, x1) x [y0, y1) a block may be stored at; (ax, ay) is where the picture starts.
+struct BlockRun {
+    px: u64,
+    stride: usize,
+    kx: usize,
+    ky: usize,
+    ax: i64,
+    ay: i64,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+}
+
+// The same value as the box sampler's float quotient plus one half: an exact half is representable, everything else
+// is too far from the boundary for the rounding of the quotient to matter.
+#[no_gc]
+fn rounded(sum: u32, count: u32) -> u32 {
+    return (sum * 2 + count) / (count * 2)
+}
+
+// The colour (0xAARRGGBB) of the block at (x, y) of a straight RGBA buffer, written to `out`.
+// false = a pixel is not opaque: alpha weighting then matters and the caller samples the slow way.
+#[no_gc]
+fn block_average(px: u64, stride: usize, x: usize, y: usize, kx: usize, ky: usize, out: *mut u32) -> bool {
+    var r: u32 = 0
+    var g: u32 = 0
+    var b: u32 = 0
+    var j: usize = 0
+    while j < ky {
+        var at: u64 = px + ((y + j) * stride + x * 4) as u64
+        var i: usize = 0
+        while i < kx {
+            var texel: u32 = 0
+            unsafe { texel = *(at as *u32) }
+            // the octets R G B A read as one little-endian word: alpha is the top byte
+            if texel < 0xFF000000 as u32 { return false }
+            r = r + (texel & 255)
+            g = g + ((texel >> 8) & 255)
+            b = b + ((texel >> 16) & 255)
+            at = at + 4
+            i = i + 1
+        }
+        j = j + 1
+    }
+    let n: u32 = (kx * ky) as u32
+    unsafe { *out = (255 as u32) << 24 | rounded(r, n) << 16 | rounded(g, n) << 8 | rounded(b, n) }
+    return true
+}
+
+#[no_gc]
+fn whole(v: f64) -> bool {
+    return (v as i64) as f64 == v
+}
+
+#[no_gc]
+fn larger(a: i64, b: i64) -> i64 {
+    if a > b { return a }
+    return b
+}
+
+#[no_gc]
+fn smaller(a: i64, b: i64) -> i64 {
+    if a < b { return a }
+    return b
+}
+
+// Where blocks of the w by h picture drawn into (ax, ay, aw, ah) may be stored directly: whole factor, whole position,
+// inside the picture and the clip, no mask, normal blend mode. Anywhere else the rectangle stays empty.
+fn block_run(cv: *mut canvas.Canvas, px: u64, stride: usize, w: usize, h: usize,
+    ax: f64, ay: f64, aw: f64, ah: f64) -> BlockRun {
+    var run: BlockRun = BlockRun { px: px, stride: stride, kx: 0, ky: 0, ax: 0, ay: 0, x0: 0, y0: 0, x1: 0, y1: 0 }
+    let sx: f64 = w as f64 / aw
+    let sy: f64 = h as f64 / ah
+    if sx < 1.0 || sy < 1.0 || !whole(sx) || !whole(sy) || !whole(ax) || !whole(ay) || !canvas.clip_simple(cv) {
+        return run
+    }
+    run.kx = sx as usize
+    run.ky = sy as usize
+    run.ax = ax as i64
+    run.ay = ay as i64
+    var cx0: i64 = 0
+    var cy0: i64 = 0
+    var cx1: i64 = 0
+    var cy1: i64 = 0
+    canvas.clip_inner(cv, &cx0, &cy0, &cx1, &cy1)
+    run.x0 = larger(cx0, run.ax)
+    run.y0 = larger(cy0, run.ay)
+    run.x1 = smaller(cx1, run.ax + (w / run.kx) as i64)
+    run.y1 = smaller(cy1, run.ay + (h / run.ky) as i64)
+    return run
+}
+
+// Stores the leading opaque blocks of destination row `py` from column `from` up to `to`. Returns how many it stored;
+// the caller samples the pixel after them.
+#[no_gc]
+fn write_blocks(run: *mut BlockRun, cv: *mut canvas.Canvas, from: i64, py: i64, to: i64) -> i64 {
+    unsafe {
+        if py < (*run).y0 || py >= (*run).y1 || from < (*run).x0 { return 0 }
+        let end: i64 = smaller(to, (*run).x1)
+        let row: u64 = canvas.canvas_row(cv, py as usize)
+        let sy: usize = (py - (*run).ay) as usize * (*run).ky
+        var x: i64 = from
+        while x < end {
+            let sx: usize = (x - (*run).ax) as usize * (*run).kx
+            var col: u32 = 0
+            if !block_average((*run).px, (*run).stride, sx, sy, (*run).kx, (*run).ky, &col) { break }
+            // the canvas stores the octets R G B A: red and blue change places in the word
+            *((row + (x * 4) as u64) as *mut u32) = (col & 0xFF00FF00 as u32) | ((col >> 16) & 255) | ((col & 255) << 16)
+            x = x + 1
+        }
+        return x - from
+    }
+}

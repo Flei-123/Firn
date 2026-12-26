@@ -280,7 +280,7 @@ A slider over a whole number range.
 appctl.slider(a, "Volume", 0, 100, 40, changed)
 ```
 
-Related: `appctl.value`, `appctl.set_value`
+Related: `appctl.value`, `appctl.set_value`, `appctl.set_unit`
 
 ### `appctl.progress`
 

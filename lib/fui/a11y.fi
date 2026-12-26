@@ -30,7 +30,7 @@
 //     the tree            lib/fui/scene.fi (nodes, children, id)
 //     the kinds           lib/fui/widget.fi (KIND_*)
 //     state and value     on the widget.Widget of each node
-//     value range         ctl_widgetpart.VAL_MAX, ctl_toggles.CHECK_PARTIAL
+//     value range         a11y/a11y_range.fi (set per node), ctl_toggles.CHECK_PARTIAL
 //     what can take focus control.can_focus
 //     who has the focus   control.Panel -- and ONLY there
 //     the scrolling along viewport.viewport_ensure_visible
@@ -74,7 +74,7 @@ export {
     ST_SECRET, a11y_is_secret,
     EXP_NONE, EXP_COLLAPSED, EXP_EXPANDED,
     a11y_set_expanded, a11y_set_readonly, a11y_set_toggle,
-    a11y_state, a11y_has_range, a11y_value, a11y_min, a11y_max,
+    a11y_state, a11y_has_range, a11y_set_range, a11y_value, a11y_min, a11y_max, a11y_step, a11y_unit, a11y_permille, a11y_value_text,
     a11y_pos, a11y_set_size,
     a11y_focusable, a11y_order, a11y_order_len, a11y_order_at,
     a11y_bind_panel, a11y_reveal, a11y_tab, a11y_focus_visible,
@@ -95,11 +95,11 @@ export {
 import fui.widget
 import fui.scene
 import fui.controls.ctl_toggles
-import fui.controls.ctl_widgetpart
 import fui.control
 import fui.viewport
 import fui.vlist
 import fui.announce
+import fui.a11y.a11y_range
 import std.hash
 import std.rt
 
@@ -219,6 +219,8 @@ struct Ann {
     live: u32,
     lh: u32,
     ls: u32,
+    // the real range and unit of a slider or progress bar (a11y_set_range)
+    rng: a11y_range.Range,
 }
 
 fn vsrc_none(ud: u64, i: usize, r: *mut vlist.VRow) {}
@@ -228,7 +230,7 @@ fn ann_blank() -> Ann {
         lby: 0 as u32, exp: 0 as u32, ro: 0 as u32, toggle: 0 as u32,
         level: 0 as u32, dp: 0, dn: 0, dby: 0 as u32,
         vl: 0, vsrc: vsrc_none, vud: 0, vt: 0 as u32, vcc: 0 as u32, hid: 0 as u32,
-        live: 0 as u32, lh: 0 as u32, ls: 0 as u32 }
+        live: 0 as u32, lh: 0 as u32, ls: 0 as u32, rng: a11y_range.range_none() }
 }
 
 struct A11y {
@@ -820,7 +822,7 @@ fn a11y_unnamed(sc: *mut scene.Scene, ax: *mut A11y) -> usize {
     var n: usize = 0
     var i: usize = 0
     while i < scene.scene_count(sc) {
-        if role_is_widget(a11y_role(sc, ax, i))
+        if role_is_widget(a11y_role(sc, ax, i)) && !a11y_hidden(sc, ax, i)
         && a11y_name_source(sc, ax, i) == NAME_NONE {
             n = n + 1
         }
@@ -836,7 +838,7 @@ fn a11y_widgets(sc: *mut scene.Scene, ax: *mut A11y) -> usize {
     var n: usize = 0
     var i: usize = 0
     while i < scene.scene_count(sc) {
-        if role_is_widget(a11y_role(sc, ax, i)) {
+        if role_is_widget(a11y_role(sc, ax, i)) && !a11y_hidden(sc, ax, i) {
             n = n + 1
         }
         i = i + 1
@@ -1009,24 +1011,56 @@ fn focus_bits(sc: *mut scene.Scene, i: usize) -> u32 {
 
 // ------------------------------------------------ VALUE AND VALUE RANGE
 //
-// Slider, progress and scrollbar have a value in a range. The range is
-// 0 .. ctl_widgetpart.VAL_MAX (per mille) -- the reason why it is a thousand steps
-// and not a hundred stands in control.fi, and here the number is not
-// written a third time. A screen reader calculates "62 percent" from it itself.
+// Slider, progress and scrollbar have a value in a range. The widget keeps
+// its position in per mille of the track; a control that knows its real
+// numbers names them with a11y_set_range, and everything an assistive
+// technology reads or writes is in those units. Without one the position
+// is a percentage.
 fn a11y_has_range(sc: *mut scene.Scene, ax: *mut A11y, i: usize) -> bool {
     let r: u32 = a11y_role(sc, ax, i)
     return r == ROLE_SLIDER || r == ROLE_PROGRESSBAR || r == ROLE_SCROLLBAR
 }
 
-fn a11y_value(sc: *mut scene.Scene, i: usize) -> i64 {
-    if i >= scene.scene_count(sc) {
-        return 0
+// The values run lo..hi in steps of 1/per; `unit` stays with the caller ("" = a plain number).
+fn a11y_set_range(ax: *mut A11y, i: usize, lo: i64, hi: i64, per: i64, unit: str) {
+    unsafe {
+        if !slot_ok(i) {
+            return
+        }
+        (*an(ax, i)).rng = a11y_range.range_new(lo, hi, per, unit)
     }
-    return widget.w_value(scene.node_widget(sc, i))
 }
 
-fn a11y_min() -> i64 { return 0 }
-fn a11y_max() -> i64 { return ctl_widgetpart.VAL_MAX }
+fn range_of(ax: *mut A11y, i: usize) -> a11y_range.Range {
+    unsafe {
+        if slot_ok(i) && a11y_range.range_is_set((*an(ax, i)).rng) {
+            return (*an(ax, i)).rng
+        }
+        return a11y_range.range_percent()
+    }
+}
+
+fn a11y_value(sc: *mut scene.Scene, ax: *mut A11y, i: usize) -> f64 {
+    var position: i64 = 0
+    if i < scene.scene_count(sc) {
+        position = widget.w_value(scene.node_widget(sc, i))
+    }
+    return a11y_range.range_value(range_of(ax, i), position)
+}
+
+fn a11y_min(ax: *mut A11y, i: usize) -> f64 { return range_of(ax, i).lo as f64 }
+fn a11y_max(ax: *mut A11y, i: usize) -> f64 { return range_of(ax, i).hi as f64 }
+fn a11y_step(ax: *mut A11y, i: usize) -> f64 { return 1.0 / range_of(ax, i).per as f64 }
+
+fn a11y_unit(ax: *mut A11y, i: usize) -> str {
+    let r: a11y_range.Range = range_of(ax, i)
+    return str { p: r.up as *mut u8, n: r.un }
+}
+
+// The widget position (per mille) of a value given in the node's units, held to the range.
+fn a11y_permille(ax: *mut A11y, i: usize, value: f64) -> i64 {
+    return a11y_range.range_permille(range_of(ax, i), value)
+}
 
 // ------------------------------------------------ THE POSITION IN THE ROW
 //
@@ -1448,6 +1482,34 @@ fn put_dec(o: *mut Out, v: i64) {
     put(o, (48 + v % 10) as u8)
 }
 
+// A range value: ranges count in halves or tenths at most, so one decimal is exact.
+fn put_number(o: *mut Out, v: f64) {
+    var tenths: i64 = (v * 10.0 + 0.5) as i64
+    if v < 0.0 { tenths = (v * 10.0 - 0.5) as i64 }
+    if tenths < 0 {
+        put(o, 45 as u8)
+        tenths = 0 - tenths
+    }
+    put_dec(o, tenths / 10)
+    if tenths % 10 != 0 {
+        put(o, 46 as u8)
+        put_dec(o, tenths % 10)
+    }
+}
+
+// "4 pt": the value with its unit, as a screen reader may say it. Returns the byte count (at most `cap`).
+fn a11y_value_text(sc: *mut scene.Scene, ax: *mut A11y, i: usize, p: u64, cap: usize) -> usize {
+    var o: Out = Out { p: p, cap: cap, n: 0, start: 0, pend: 0 as u32, esc: 0 as u32 }
+    put_number(&o, a11y_value(sc, ax, i))
+    let unit: str = a11y_unit(ax, i)
+    if unit.n > 0 {
+        put(&o, 32 as u8)
+        put_raw(&o, unit.p as u64, unit.n)
+    }
+    if o.n > cap { return cap }
+    return o.n
+}
+
 fn put_flags(o: *mut Out, st: u32) {
     unsafe {
         if (st & ST_FOCUSABLE) != 0 as u32 {
@@ -1536,13 +1598,19 @@ fn dump_node(sc: *mut scene.Scene, ax: *mut A11y, i: usize, o: *mut Out,
         if a11y_has_range(sc, ax, i) {
             var wv: [u8; 7] = " value="
             put_raw(o, (&wv[0]) as u64, 7)
-            put_dec(o, a11y_value(sc, i))
+            put_number(o, a11y_value(sc, ax, i))
             var wr: [u8; 7] = " range="
             put_raw(o, (&wr[0]) as u64, 7)
-            put_dec(o, a11y_min())
+            put_number(o, a11y_min(ax, i))
             put(o, 46 as u8)
             put(o, 46 as u8)
-            put_dec(o, a11y_max())
+            put_number(o, a11y_max(ax, i))
+            let unit: str = a11y_unit(ax, i)
+            if unit.n > 0 {
+                var wu: [u8; 6] = " unit="
+                put_raw(o, (&wu[0]) as u64, 6)
+                put_raw(o, unit.p as u64, unit.n)
+            }
         }
         if !own_text_names(r) && !widget.w_is_secret(e) {
             // Text field and combo box: their text is the VALUE. A secret has no
@@ -2229,11 +2297,21 @@ fn json_node(sc: *mut scene.Scene, ax: *mut A11y, i: usize, o: *mut Out, depth: 
         let e: *mut widget.Widget = scene.node_widget(sc, i)
         if a11y_has_range(sc, ax, i) {
             put_lit(o, ",\"value\":")
-            put_dec(o, a11y_value(sc, i))
+            put_number(o, a11y_value(sc, ax, i))
             put_lit(o, ",\"min\":")
-            put_dec(o, a11y_min())
+            put_number(o, a11y_min(ax, i))
             put_lit(o, ",\"max\":")
-            put_dec(o, a11y_max())
+            put_number(o, a11y_max(ax, i))
+            let unit: str = a11y_unit(ax, i)
+            if unit.n > 0 {
+                put_lit(o, ",\"unit\":\"")
+                (*o).start = (*o).n
+                (*o).pend = 0 as u32
+                (*o).esc = 1 as u32
+                put_text(o, unit.p as u64, unit.n)
+                (*o).esc = 0 as u32
+                put(o, 34 as u8)
+            }
         }
         if !own_text_names(r) && !widget.w_is_secret(e) {
             put_lit(o, ",\"text\":\"")

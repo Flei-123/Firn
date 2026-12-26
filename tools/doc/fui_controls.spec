@@ -59,7 +59,7 @@ appctl.checkbox | A check box. | let c: usize = appctl.checkbox(a, "Start with b
 appctl.radio | A radio button; the same group number is exclusive. | appctl.radio(a, 1, "Light", true, changed)
 appctl.toggle | An on/off switch. | appctl.toggle(a, "Wi-Fi", true, changed)
 appctl.slider | A slider over a whole number range. | appctl.slider(a, "Volume", 0, 100, 40, changed)
-+ appctl.value appctl.set_value
++ appctl.value appctl.set_value appctl.set_unit
 appctl.progress | A progress bar. | appctl.progress(a, "Download", 0, 100, 60)
 appctl.spinbox | A number box with step buttons. | appctl.spinbox(a, "Count", 0, 99, 1, 5, changed)
 appctl.dropdown | A drop-down list; fill it with dropdown_add. | let d: usize = appctl.dropdown(a, "Language", changed); appctl.dropdown_add(a, d, "English")
