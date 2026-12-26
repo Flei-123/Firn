@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import std.rt
+import std.time
 import term.pty
 import term.term
 import term.termstate
@@ -7,29 +8,31 @@ import term.termgrid
 import term.termtext
 
 const READ_CAP: usize = 4096
-const POLL_ROUNDS: usize = 600
+const PATIENCE_MS: u64 = 10000
+const PAUSE_MS: u64 = 5
 
 fn say(s: str) { rt.write_everything(1, s.p as u64, s.n) }
 
+// Until the child closes its side: on a loaded machine the shell may need seconds to come up.
 fn pump(p: *mut pty.Pty, t: *mut termstate.Term) {
     let buf: u64 = rt.heap_alloc(READ_CAP)
-    var rounds: usize = 0
-    var idle: usize = 0
-    while rounds < POLL_ROUNDS && idle < 40 {
-        let n: i64 = pty.pty_read(p, buf, READ_CAP)
+    let end: u64 = time.millis() + PATIENCE_MS
+    var n: i64 = 0
+    while n >= 0 && time.millis() < end {
+        n = pty.pty_read(p, buf, READ_CAP)
         if n > 0 {
             term.term_feed(t, buf, n as usize)
-            idle = 0
-        } else if n < 0 {
-            rounds = POLL_ROUNDS
-        } else {
-            idle = idle + 1
-            var ts: [i64; 2] = [0, 5000000]
-            syscall(35, (&ts[0]) as i64, 0, 0, 0, 0, 0)
+        } else if n == 0 {
+            time.sleep_ms(PAUSE_MS)
         }
-        rounds = rounds + 1
     }
     rt.heap_free(buf, READ_CAP)
+}
+
+fn wait_exit(p: *mut pty.Pty) -> bool {
+    let end: u64 = time.millis() + PATIENCE_MS
+    while pty.pty_alive(p) && time.millis() < end { time.sleep_ms(PAUSE_MS) }
+    return !pty.pty_alive(p)
 }
 
 fn screen_has(t: *mut termstate.Term, want: str) -> bool {
@@ -62,9 +65,7 @@ fn main() -> i32 {
         bad = 1 }
     if !screen_has(t, "5 40") { say("  WRONG window size seen by child\n")
         bad = 1 }
-    var tries: usize = 0
-    while pty.pty_alive(&p) && tries < 100 { tries = tries + 1 }
-    if pty.pty_alive(&p) { say("  WRONG child still alive\n")
+    if !wait_exit(&p) { say("  WRONG child still alive\n")
         bad = 1 }
     pty.pty_close(&p)
     term.term_free(t)
