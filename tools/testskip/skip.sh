@@ -48,22 +48,32 @@ ts_rule() {
     awk -F'\t' -v cmd="$1" '!/^#/ && NF >= 2 && cmd ~ $2 { print $1; exit }' "$TESTSKIP_HERE/always.tsv"
 }
 
-# ts_trace <trace file> <calls> <command...>
+# ts_trace <dir> <strict> <calls> <command...>: runs the command and leaves its inputs in <dir>/inputs.
+# The trace goes through a pipe into the parser: a corpus stage writes gigabytes of it.
 ts_trace() {
-    local out=$1 calls=$2
-    shift 2
-    TESTSKIP_ACTIVE=1 GIT_OPTIONAL_LOCKS=0 strace -f -y -qq --seccomp-bpf -e signal=none -e trace="$calls" -o "$out" -- "$@"
+    local dir=$1 strict=$2 calls=$3 parser rc=0
+    shift 3
+    mkfifo "$dir/trace" || return 2
+    awk -v start="$PWD" -v strict="$strict" -v skipre="$TESTSKIP_IGNORE" -f "$TESTSKIP_HERE/parse.awk" \
+        < "$dir/trace" > "$dir/inputs" &
+    parser=$!
+    TESTSKIP_ACTIVE=1 GIT_OPTIONAL_LOCKS=0 strace -f -y -qq --seccomp-bpf -e signal=none -e trace="$calls" \
+        -o "$dir/trace" -- "$@" || rc=$?
+    # A parser that failed leaves no list of inputs, so nothing gets recorded.
+    wait "$parser" || rm -f "$dir/inputs"
+    return "$rc"
 }
 
-# ts_record <key> <trace> <strict> <start stamp>: stores the inputs of a green run, if they are all known.
+# ts_record <key> <dir of ts_trace>: stores the inputs of a green run, if they are all known.
 ts_record() {
-    local key=$1 trace=$2 strict=$3 stamp=$4 inputs refused changed
-    inputs=$(awk -v start="$PWD" -v strict="$strict" -v skipre="$TESTSKIP_IGNORE" -f "$TESTSKIP_HERE/parse.awk" "$trace") || return 1
+    local key=$1 dir=$2 inputs refused changed
+    [ -f "$dir/inputs" ] || { TESTSKIP_WHY="the trace was not parsed"; return 1; }
+    inputs=$(cat "$dir/inputs")
     refused=$(printf '%s\n' "$inputs" | sed -n 's/^X\t//p' | head -n 1)
     if [ -n "$refused" ]; then TESTSKIP_WHY=$refused; return 1; fi
     # An input edited while the test ran would be recorded in a state the test never saw.
     changed=$(printf '%s\n' "$inputs" | sed -n 's/^R\t//p' | tr '\n' '\0' |
-        xargs -0 -r sh -c 'find "$@" -maxdepth 0 -type f -newer "$0" -print 2>/dev/null' "$stamp" | head -n 1)
+        xargs -0 -r sh -c 'find "$@" -maxdepth 0 -type f -newer "$0" -print 2>/dev/null' "$dir/stamp" | head -n 1)
     if [ -n "$changed" ]; then TESTSKIP_WHY="changed during the run: $changed"; return 1; fi
     printf '%s\n' "$inputs" | grep . | ts_portable | ts_snapshot | ts_store "$key" "$(ts_commit)"
 }
@@ -81,10 +91,10 @@ ts_green_traced() {   # $1 = key, $2 = label, rest = command; rc of the command
     shift 2
     tmp=$(mktemp -d) || return 2
     : > "$tmp/stamp"
-    ts_trace "$tmp/trace" '%file,%process,%network' "$@" || rc=$?
+    ts_trace "$tmp" 0 '%file,%process,%network' "$@" || rc=$?
     if [ "$rc" -eq 0 ]; then
         TESTSKIP_WHY=
-        ts_record "$key" "$tmp/trace" 0 "$tmp/stamp" || echo "testskip: not recorded ($label): ${TESTSKIP_WHY:-store failed}" >&2
+        ts_record "$key" "$tmp" || echo "testskip: not recorded ($label): ${TESTSKIP_WHY:-store failed}" >&2
     fi
     rm -rf "${tmp:?}"
     return "$rc"
@@ -131,7 +141,7 @@ ts_program_exec() {   # $1 = binary
     if [ -z "$TS_KEY" ]; then "$1"; return; fi
     TS_TRACE_DIR=$(mktemp -d) || return 2
     : > "$TS_TRACE_DIR/stamp"
-    ts_trace "$TS_TRACE_DIR/trace" "$TESTSKIP_PROGRAM_CALLS" "$1"
+    ts_trace "$TS_TRACE_DIR" 1 "$TESTSKIP_PROGRAM_CALLS" "$1"
 }
 
 ts_program_drop() {
@@ -142,7 +152,7 @@ ts_program_drop() {
 ts_program_done() {   # $1 = source file, $2 = mode, $3 = 0 if green
     if [ "$3" -eq 0 ]; then
         ts_count run program "$1 [$2]"
-        [ -z "${TS_TRACE_DIR:-}" ] || ts_record "$TS_KEY" "$TS_TRACE_DIR/trace" 1 "$TS_TRACE_DIR/stamp" || true
+        [ -z "${TS_TRACE_DIR:-}" ] || ts_record "$TS_KEY" "$TS_TRACE_DIR" || true
     else
         ts_count red program "$1 [$2]"
     fi
