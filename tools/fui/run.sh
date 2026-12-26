@@ -1167,6 +1167,9 @@ build displaycontrols
 # rangeslider: Range-Slider (r146): snapping, ordering, press/drag/keys, mirrored, pixels
 build rangeslider
 "$W/rangeslider" | tail -n 3
+# slider and progress bar mirrored right to left: pointer, arrow keys, thumb, fill
+build rtlscale
+"$W/rtlscale"
 # appdisplay: the display controls in the ten-line API (appctl.rating / segmented / chips / skeleton / chart / pager)
 build appdisplay
 "$W/appdisplay" | tail -n 3
