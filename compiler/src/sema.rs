@@ -2563,6 +2563,7 @@ constants declared before it, and '+ - * /'"
                     return dst;
                 }
                 self.require_unsafe_cast(inner, (&src, &dst), te, e.span);
+                crate::gcraw::check(self, (&src, &dst), te, e.span);
                 // HOOK iface: `x as dyn I` — the interface value (iface.rs)
                 if let Some(t) = crate::iface::hook_cast(self, e.span, &src, &dst) {
                     return t;
