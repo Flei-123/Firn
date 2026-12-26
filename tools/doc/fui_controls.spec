@@ -208,4 +208,4 @@ app.set_pump | Waits on your own file descriptor and runs a step: the way to do 
 + app.app_attach app.app_paint app.app_key app.app_char app.app_press app.app_hook app.app_act app.app_done
 + app.app_host app.app_hooks app.app_entry_buf app.app_entry_box app.app_scene app.app_sheet app.app_ctx
 + app.set_ctl app.set_ctl_edit app.ctl_ready app.ctl_data app.ax app.extra_wake_tick app.extra_wake_wait app.frame_wait_ms
-+ app.frame_phase app.frame_stats_on app.frame_stats_reset app.frame_stat app.refresh_hz app.rot_only_frames app.fit_stat
++ app.frame_phase app.frame_stats_on app.frame_stats_reset app.frame_stat app.refresh_hz app.rot_only_frames app.partial_frames app.repaint_shrink app.fit_stat

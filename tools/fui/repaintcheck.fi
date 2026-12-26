@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/repaintcheck.fi -- compares the picture a window has after partial paints with the same instant painted whole.
+// Shared by the parts of scenerepaint_main.fi.
+import std.rt
+import paint.canvas
+import fui.app
+import fui.scene
+import plat.fuiwirt
+import themeeditui_rig
+
+export { Run, run_open, say, say_number, compare, move_to, hover }
+
+const SETTLE_FRAMES: usize = 4
+const HOVER_EVERY_MAX_W: f64 = 400.0
+const HOVER_EVERY_MAX_H: f64 = 80.0
+
+struct Run {
+    r: *mut themeeditui_rig.Rig,
+    kept: u64, // the picture of the partial paint
+    bytes: usize,
+    compared: usize,
+    differed: usize,
+    quiet: bool, // the negative control expects differences and does not report them
+    pictures: str,
+}
+
+static mut SAVED: bool = false
+
+fn run_open(u: *mut Run, r: *mut themeeditui_rig.Rig, pictures: str) -> bool {
+    unsafe {
+        (*u).r = r
+        (*u).bytes = (*r).w * (*r).h * 4
+        (*u).kept = rt.heap_alloc((*u).bytes)
+        (*u).compared = 0
+        (*u).differed = 0
+        (*u).quiet = false
+        (*u).pictures = pictures
+        return (*u).kept != 0
+    }
+}
+
+fn say(label: str) {
+    unsafe { rt.write_everything(1, label.p as u64, label.n) }
+}
+
+fn say_number(label: str, v: i64) {
+    var b: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&b, label.p as u64, label.n)
+    rt.buf_push_dec_i64(&b, v)
+    rt.write_everything(1, rt.buf_ptr(&b), rt.buf_len(&b))
+    rt.buf_free(&b)
+}
+
+fn pixels(u: *mut Run) -> u64 {
+    unsafe { return canvas.canvas_pixels(&(*(*u).r).cv) as u64 }
+}
+
+// The full picture is on the canvas; the partial one is put back for its shot and then painted whole again.
+fn save_pair(u: *mut Run) {
+    unsafe {
+        if SAVED || (*u).pictures.n == 0 { return }
+        SAVED = true
+        let full: bool = themeeditui_rig.rig_shot((*u).r, (*u).pictures, "full")
+        rt.mem_copy(pixels(u), (*u).kept, (*u).bytes)
+        let part: bool = themeeditui_rig.rig_shot((*u).r, (*u).pictures, "partial")
+        fuiwirt.host_touch(app.app_host((*(*u).r).a))
+        themeeditui_rig.rig_paint((*u).r)
+        if !full || !part { say("  the pictures could not be written\n") }
+    }
+}
+
+// The first and last row of pixels that differ, and how many pixels do.
+fn report(u: *mut Run, what: str) {
+    unsafe {
+        let w: usize = (*(*u).r).w
+        let now: u64 = pixels(u)
+        var n: i64 = 0
+        var first: i64 = 0 - 1
+        var last: i64 = 0
+        var i: usize = 0
+        var left: i64 = w as i64
+        var right: i64 = 0
+        while i < (*u).bytes / 4 {
+            if *((now + (i * 4) as u64) as *u32) != *(((*u).kept + (i * 4) as u64) as *u32) {
+                n = n + 1
+                if first < 0 { first = (i / w) as i64 }
+                last = (i / w) as i64
+                if ((i % w) as i64) < left { left = (i % w) as i64 }
+                if (i % w) as i64 > right { right = (i % w) as i64 }
+            }
+            i = i + 1
+        }
+        say("  DIFFERS after ")
+        say(what)
+        say_number(": pixels=", n)
+        say_number(" columns ", left)
+        say_number("..", right)
+        say_number(" rows ", first)
+        say_number("..", last)
+        say("\n")
+    }
+}
+
+// What the window would still paint at this instant (the layout asked for another frame).
+fn settle(u: *mut Run) {
+    unsafe {
+        let a: *mut app.App = (*(*u).r).a
+        let h: *mut fuiwirt.Host = app.app_host(a)
+        var n: usize = 0
+        while n < SETTLE_FRAMES && fuiwirt.host_dirty(h) {
+            app.app_paint(a as u64, (*(*u).r).w, (*(*u).r).h)
+            fuiwirt.host_painted(h)
+            let changed: u32 = fuiwirt.host_after_layout(h)
+            n = n + 1
+        }
+    }
+}
+
+// The picture as the window has it, against the same instant painted whole.
+fn compare(u: *mut Run, what: str) {
+    unsafe {
+        let a: *mut app.App = (*(*u).r).a
+        let h: *mut fuiwirt.Host = app.app_host(a)
+        settle(u)
+        rt.mem_copy((*u).kept, pixels(u), (*u).bytes)
+        fuiwirt.host_touch(h)
+        app.app_paint(a as u64, (*(*u).r).w, (*(*u).r).h)
+        fuiwirt.host_painted(h)
+        (*u).compared = (*u).compared + 1
+        var i: usize = 0
+        var same: bool = true
+        let now: u64 = pixels(u)
+        while same && i < (*u).bytes / 4 {
+            same = *((now + (i * 4) as u64) as *u32) == *(((*u).kept + (i * 4) as u64) as *u32)
+            i = i + 1
+        }
+        if same { return }
+        (*u).differed = (*u).differed + 1
+        if !(*u).quiet {
+            report(u, what)
+            save_pair(u)
+        }
+    }
+}
+
+fn move_to(u: *mut Run, x: f64, y: f64) {
+    unsafe { themeeditui_rig.rig_turn((*u).r, x, y) }
+}
+
+// Moves over every `every`th small node and compares after each move.
+fn hover(u: *mut Run, every: usize) {
+    unsafe {
+        let sc: *mut scene.Scene = app.app_scene((*(*u).r).a)
+        var i: usize = 0
+        while i < scene.scene_count(sc) {
+            let w: f64 = scene.node_w(sc, i)
+            let h: f64 = scene.node_h(sc, i)
+            if w > 0.0 && h > 0.0 && w < HOVER_EVERY_MAX_W && h < HOVER_EVERY_MAX_H {
+                move_to(u, scene.node_x(sc, i) + w / 2.0, scene.node_y(sc, i) + h / 2.0)
+                compare(u, "a hover")
+            }
+            i = i + every
+        }
+    }
+}

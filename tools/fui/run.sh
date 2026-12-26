@@ -66,6 +66,9 @@ if sh tools/fui/check_module_names.sh "$W/nameprobe" > /dev/null; then
     exit 1
 fi
 
+echo "== 0. EVERY PAINTED FIELD REACHES THE PAINT KEY =="
+python3 -I tools/fui/check_paint_hash.py --selftest
+
 echo "== 0. ONE JUDGE FOR THE FRAME LIMIT, AND IT HAS TEETH =="
 sh tools/fui/check_frame_budget.sh
 
@@ -190,6 +193,10 @@ FUI_THEME_DIR="$W/editor-home" "$W/themeedit"
 "$FIRNC" --opt-level=release-fast -o "$W/themeeditui" tools/fui/themeeditui_main.fi
 mkdir -p "$W/editorui-home"
 FUI_THEME_DIR="$W/editorui-home" "$W/themeeditui"
+# Partial repaint gives byte for byte the picture of a full repaint (with its own negative control).
+"$FIRNC" --opt-level=release-fast -o "$W/scenerepaint" tools/fui/scenerepaint_main.fi
+mkdir -p "$W/repaint-home"
+FUI_THEME_DIR="$W/repaint-home" "$W/scenerepaint"
 # A review picture and the slider frame time: printed, without a limit.
 "$FIRNC" --opt-level=release-fast -o "$W/themeeditshot" tools/fui/themeeditshot_main.fi
 FUI_THEME_DIR="$W/editorui-home" "$W/themeeditshot" "$W" themeeditor 1180 760
@@ -1163,6 +1170,9 @@ build displaycontrols
 # rangeslider: Range-Slider (r146): snapping, ordering, press/drag/keys, mirrored, pixels
 build rangeslider
 "$W/rangeslider" | tail -n 3
+# slider and progress bar mirrored right to left: pointer, arrow keys, thumb, fill
+build rtlscale
+"$W/rtlscale"
 # appdisplay: the display controls in the ten-line API (appctl.rating / segmented / chips / skeleton / chart / pager)
 build appdisplay
 "$W/appdisplay" | tail -n 3
