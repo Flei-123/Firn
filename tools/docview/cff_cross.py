@@ -58,7 +58,7 @@ def parse_dump(text):
 def main():
     cffmain, otf = sys.argv[1], sys.argv[2]
     font = TTFont(otf)
-    raw = font.getTableData("CFF ")
+    raw = font.getTableData("CFF2" if "CFF2" in font else "CFF ")
     d = tempfile.mkdtemp()
     p = os.path.join(d, "f.cff")
     open(p, "wb").write(raw)

@@ -3,20 +3,22 @@
 import std.math
 import rt.rt
 import font.cff
+import font.cff2
 import font.gpath
 
 export {
     cffcs_outline,
 }
 
-const STACK_MAX: usize = 96
+// CFF2 allows 513 operands (blend carries all region deltas)
+const STACK_MAX: usize = 513
 const MAX_DEPTH: usize = 10
 const MAX_STEPS: usize = 400000
 
 struct Cs {
     f: *mut cff.CffFont,
     g: *mut gpath.GPath,
-    st: [f64; 96],
+    st: [f64; 513],
     n: usize,
     x: f64,
     y: f64,
@@ -30,6 +32,7 @@ struct Cs {
     done: bool,
     fail: bool,
     trans: [f64; 32],
+    vsindex: usize,
 }
 
 fn bias_of(count: usize) -> i64 {
@@ -412,6 +415,7 @@ fn run_glyph(s: *mut Cs, gid: u32, depth: usize) {
             return
         }
         (*s).fd = cff.cff_fd_of((*s).f, gid)
+        (*s).vsindex = (*s).f.vsdef[(*s).fd] as usize
         run(s, cs, cl, depth)
     }
 }
@@ -492,6 +496,30 @@ fn call_subr(s: *mut Cs, global: bool, depth: usize) {
     }
 }
 
+// CFF2 `vsindex` (15) and `blend` (16). Only the default instance is drawn:
+// `blend` keeps its n default values and drops the n * regions deltas that
+// follow them; what lies below on the stack stays.
+fn variation_op(s: *mut Cs, op: u32) {
+    unsafe {
+        let v: f64 = pop(s)
+        if v < 0.0 || v > STACK_MAX as f64 {
+            (*s).fail = true
+            return
+        }
+        if op == 15 {
+            (*s).vsindex = v as usize
+            (*s).n = 0
+            return
+        }
+        let deltas: usize = (v as usize) * cff2.cff2_region_count((*s).f, (*s).vsindex)
+        if deltas + (v as usize) > (*s).n {
+            (*s).fail = true
+            return
+        }
+        (*s).n = (*s).n - deltas
+    }
+}
+
 fn run(s: *mut Cs, start: usize, len: usize, depth: usize) {
     unsafe {
         if depth > MAX_DEPTH {
@@ -540,6 +568,10 @@ fn run(s: *mut Cs, start: usize, len: usize, depth: usize) {
                 }
                 push(s, (w as f64) / 65536.0)
                 i = i + 4
+                continue
+            }
+            if (b0 == 15 || b0 == 16) && (*f).cff2 != 0 as u32 {
+                variation_op(s, b0)
                 continue
             }
             if b0 == 1 || b0 == 3 || b0 == 18 || b0 == 23 {
@@ -698,9 +730,10 @@ fn cffcs_outline(f: *mut cff.CffFont, gid: u32, g: *mut gpath.GPath) -> bool {
     if !cff.cff_ok(f) {
         return false
     }
-    var s: Cs = Cs { f: f, g: g, st: [0.0; 96], n: 0, x: 0.0, y: 0.0,
-        tx: 0.0, ty: 0.0, open: false, nhints: 0, wd: false, fd: 0, steps: 0,
-        done: false, fail: false, trans: [0.0; 32] }
+    // CFF2 charstrings carry no advance width
+    var s: Cs = Cs { f: f, g: g, st: [0.0; 513], n: 0, x: 0.0, y: 0.0,
+        tx: 0.0, ty: 0.0, open: false, nhints: 0, wd: f.cff2 != 0 as u32, fd: 0, steps: 0,
+        done: false, fail: false, trans: [0.0; 32], vsindex: 0 }
     run_glyph(&s, gid, 0)
     if s.open {
         gpath.gp_close(g)

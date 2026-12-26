@@ -8,7 +8,7 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 | ttf | TrueType tables, cmap, kerning, glyph outlines into the rasteriser |
 | embolden | synthetic bold: grows a decoded outline |
 | outline_cells | the i32 cells of the outline scratch (ttf, embolden) |
-| cff, cffcs, cff_data | CFF outlines and charstrings |
+| cff, cff2, cffcs, cff_data | CFF and CFF2 (default instance) tables and charstrings; `cff_init_outlines` / `cff2_init` allocate nothing |
 | type1, t1cs | Type 1 fonts and charstrings |
 | raster | outlines to coverage |
 | gsub, gpath | glyph substitution, outlines as paths |
@@ -18,6 +18,7 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 | platglyph, platmetrics | glyphs and metrics from the platform |
 
 Tests: `tools/fui/rasterhole_main.fi` (`raster_finish_hole` against the full
-window, clean-up of the next one), `tools/fui/embolden_main.fi` (point geometry),
+window, clean-up of the next one), `tools/docview/run_cff.sh` (CFF/CFF2 glyphs
+against fontTools), `tools/fui/embolden_main.fi` (point geometry),
 `tools/fui/synthbold_main.fi` (rendered synthetic bold), registered in
 `tools/fui/run.sh`.

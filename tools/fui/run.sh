@@ -2165,6 +2165,8 @@ build weight
 # Synthetic bold grows the outline (r688): point geometry, then weight, stair steps and holes at 96 px.
 build embolden
 "$W/embolden"
+# CFF and CFF2 outlines against fontTools
+FIRNC="$FIRNC" bash tools/docview/run_cff.sh
 build synthbold
 "$W/synthbold" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 
