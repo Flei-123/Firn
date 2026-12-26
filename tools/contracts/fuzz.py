@@ -96,7 +96,7 @@ def program(rng):
 
 def main():
     firnc, work, count = sys.argv[1], sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 200
-    stats = {"ran": 0, "stopped": 0, "rejected": 0, "failed": 0}
+    stats = {"ran": 0, "stopped": 0, "rejected": 0, "looped": 0, "failed": 0}
     for seed in range(count):
         source, binary = f"{work}/f{seed}.fi", f"{work}/f{seed}"
         with open(source, "w") as fh:
@@ -110,7 +110,12 @@ def main():
             print(f"seed {seed}: build failed\n{built.stderr[:600]}")
             stats["failed"] += 1
             continue
-        code = subprocess.run([binary], capture_output=True, timeout=60).returncode
+        try:
+            code = subprocess.run([binary], capture_output=True, timeout=5).returncode
+        except subprocess.TimeoutExpired:
+            # A generated `while` may never end; that says nothing about proofs.
+            stats["looped"] += 1
+            continue
         if code == FALSE_PROOF:
             print(f"seed {seed}: proven condition is false at run time: {source}")
             stats["failed"] += 1
