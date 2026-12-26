@@ -28,6 +28,8 @@ folder does not import the files here.
 | `scene_arrange.fi` | arrange pass |
 | `scene_mirror.fi` | reflects the arranged children for a right-to-left language |
 | `scene_painting.fi` | draw pass |
+| `scene_paintkey.fi` | which nodes paint something else than in the last picture |
+| `scene_hash.fi` | hashes of the structs a node is painted from, without padding |
 | `scene_culling.fi` | ink bounds, skipping nodes outside the clip |
 | `scene_hittest.fi` | hit testing, scroll panels, lookup by id |
 | `scene_framerun.fi` | one whole frame and reports on a finished layout |
@@ -35,5 +37,6 @@ folder does not import the files here.
 ## Tests and gates
 
 `tools/fui/scene_main.fi`, `tools/fui/gridnode_main.fi` and
-`tools/fui/paragrow_main.fi` (a paragraph whose text grows gets wider), run
+`tools/fui/paragrow_main.fi` (a paragraph whose text grows gets wider),
+`tools/fui/scenerepaint_main.fi` (partial repaint equals full repaint), run
 through `tools/fui/run.sh`.
