@@ -4,7 +4,8 @@
 #      (tests/2260 also runs in the main loop); a static program stays static.
 #   2. Linux: an OpenGL ES 2 context through dlopen'd libEGL + libGLESv2,
 #      first headless (EGL_PLATFORM=surfaceless), then on an X display (Xvfb).
-#   3. Windows under Wine: LoadLibraryA/GetProcAddress and the Win64 call gate
+#   3. Linux: the dynamic image under musl's loader (OrientOS runs its Mesa there).
+#   4. Windows under Wine: LoadLibraryA/GetProcAddress and the Win64 call gate
 #      (kernel32, msvcrt floats, user32), then a real wgl context (opengl32)
 #      on Xvfb.
 # Every step whose environment is missing prints SKIP and does not fail.
@@ -72,6 +73,20 @@ echo 'fn main() -> i32 { return 7 }' >"$D/s.fi"
     bad "a program without #[link_lib] became dynamic"
 else
     ok "a program without #[link_lib] stays static"
+fi
+
+echo "-- Linux: the same image under glibc's and musl's dynamic loader"
+MUSL_LD=/lib/ld-musl-x86_64.so.1
+"$FIRNC" -o "$D/musl" "$ROOT/tools/ffi/musl_probe.fi" >"$D/c.log" 2>&1 || bad "musl_probe compile: $(head -3 "$D/c.log")"
+timeout -s KILL 30 "$D/musl"; rc=$?
+[ "$rc" -eq 42 ] && ok "glibc: exit 42" || bad "glibc: exit $rc, expected 42"
+if [ -x "$MUSL_LD" ]; then
+    for image in musl dl.release-fast; do
+        timeout -s KILL 30 "$MUSL_LD" "$D/$image"; rc=$?
+        [ "$rc" -eq 42 ] && ok "musl: $image exit 42" || bad "musl: $image exit $rc, expected 42"
+    done
+else
+    skip "$MUSL_LD is missing"
 fi
 
 echo "-- Linux: OpenGL ES 2 context through dlopen'd libEGL + libGLESv2"
