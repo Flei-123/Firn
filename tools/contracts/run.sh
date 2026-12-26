@@ -52,5 +52,6 @@ check 8 5
 
 mkdir "$WORK/fuzz"
 python3 tools/contracts/fuzz.py "$FIRNC" "$WORK/fuzz" "${CONTRACT_FUZZ_PROGRAMS:-100}" || fail=1
+FIRNC=$FIRNC bash tools/contracts/twin.sh || fail=1
 [ "$fail" = 0 ] && echo "contracts: PASS" || echo "contracts: FAIL"
 exit "$fail"

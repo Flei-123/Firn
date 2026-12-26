@@ -1,7 +1,10 @@
 # Contracts: `requires`, `ensures`, `#[no_panic]`
 
-Status: implemented in **firnc0 only**. firnc1 does not parse these words yet,
-so no file under `lib/` may use them.
+Status: firnc0 implements everything below. firnc1 parses the clauses and
+checks them at run time, but has no prover yet: it accepts a call or return
+that firnc0 rejects as false (the program then stops with exit 101), and it
+does not know `#[no_panic]`. Until the two agree, no file under `lib/` may use
+contracts. The open differences are listed in `tools/contracts/twin_gaps.txt`.
 
 ```firn
 fn at(v: &Vec[i32], i: usize) -> i32
@@ -93,5 +96,5 @@ if i < v.len() {
 }
 ```
 
-Tests: `tests/782*.fi`, `tests/783*.fi`, `tests/neg/784*.fi`, `tools/contracts/run.sh`.
-Code: `compiler/src/contracts/`.
+Tests: `tests/782*.fi`, `tests/783*.fi`, `tests/neg/784*.fi`, `tools/contracts/run.sh`,
+`tools/contracts/twin.sh`. Code: `compiler/src/contracts/`, `lib/firnc1/contract*.fi`.

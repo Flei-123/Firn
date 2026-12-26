@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: MPL-2.0
+// Splits `fn f .. requires R ensures E { body }` into `f__impl` (the body),
+// `f__post` (calls it and checks `E`) and `f` (checks `R`, then calls one of
+// them). Twin of compiler/src/contracts/desugar.rs. Runs after the
+// monomorphization and before the type checker.
+
+import ast
+import contractnodes
+import contractpure
+import contracttext
+import contracttree
+import intern
+import rt
+import vec
+
+export { run, MARK_REQUIRES, MARK_ENSURES }
+
+const MARK_REQUIRES: str = "__requires"
+const MARK_ENSURES: str = "__ensures"
+
+// One function being split.
+struct Split {
+    fi: usize,
+    requires: Vec[u32],
+    ensures: Vec[u32],
+}
+
+fn run(b: *mut ast.Tree, it: *mut intern.Interner) {
+    unsafe {
+        var c: contractnodes.Cx = contractnodes.Cx {
+            b: b, it: it,
+            requires_mark: contractnodes.word(it, MARK_REQUIRES), ensures_mark: contractnodes.word(it, MARK_ENSURES),
+            result_word: contractnodes.word(it, "result"), old_word: contractnodes.word(it, "old"), result_name: contractnodes.word(it, "__result"),
+            pos: 0,
+        }
+        let count: usize = ast.fn_count(b)
+        var marked: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&marked)
+        var i: usize = 0
+        while i < count {
+            if has_marker(&c, i) { vec_push[u32](&marked, i as u32) }
+            i = i + 1
+        }
+        if vec_len[u32](&marked) == 0 { return }
+        split_all(&c, &marked)
+    }
+}
+
+// The conditions of all functions lie in one list, as records of
+// `function, requires count, ensures count, conditions..`.
+fn split_all(c: *mut contractnodes.Cx, marked: *mut Vec[u32]) {
+    unsafe {
+        var records: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&records)
+        // Markers are taken out before the purity pass: they are not calls.
+        var i: usize = 0
+        while i < vec_len[u32](marked) {
+            take_markers(c, vec_at[u32](marked, i) as usize, &records)
+            i = i + 1
+        }
+        var pure: contractpure.Purity = contractpure.purity_new((*c).b, (*c).it)
+        defer contractpure.purity_free(&pure)
+        var at: usize = 0
+        while at < vec_len[u32](&records) {
+            var s: Split = Split { fi: vec_at[u32](&records, at) as usize, requires: vec_new[u32](), ensures: vec_new[u32]() }
+            let n_requires: usize = vec_at[u32](&records, at + 1) as usize
+            let n_ensures: usize = vec_at[u32](&records, at + 2) as usize
+            at = at + 3
+            read_list(&records, at, n_requires, &s.requires)
+            read_list(&records, at + n_requires, n_ensures, &s.ensures)
+            at = at + n_requires + n_ensures
+            split_one(c, &pure, &s)
+            vec_free[u32](&s.requires)
+            vec_free[u32](&s.ensures)
+        }
+    }
+}
+
+fn read_list(from: *mut Vec[u32], at: usize, n: usize, to: *mut Vec[u32]) {
+    unsafe {
+        var i: usize = 0
+        while i < n {
+            vec_push[u32](to, vec_at[u32](from, at + i))
+            i = i + 1
+        }
+    }
+}
+
+fn marker_of(c: *mut contractnodes.Cx, s: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        if ast.s_kind(b, s) != ast.S_EXPR { return ast.NOTHING }
+        let e: u32 = ast.s_a(b, s)
+        if ast.e_kind(b, e) != ast.E_CALL || ast.e_c(b, e) != 1 { return ast.NOTHING }
+        if ast.e_a(b, e) != (*c).requires_mark && ast.e_a(b, e) != (*c).ensures_mark { return ast.NOTHING }
+        return e
+    }
+}
+
+fn has_marker(c: *mut contractnodes.Cx, fi: usize) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        let blk: u32 = ast.fn_body(b, fi)
+        var i: u32 = 0
+        while i < ast.b_len(b, blk) {
+            if marker_of(c, ast.slist_at(b, ast.b_off(b, blk) + i)) != ast.NOTHING { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// Removes the markers from the body and records their conditions.
+fn take_markers(c: *mut contractnodes.Cx, fi: usize, records: *mut Vec[u32]) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        let blk: u32 = ast.fn_body(b, fi)
+        var requires: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&requires)
+        var ensures: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&ensures)
+        var rest: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&rest)
+        var i: u32 = 0
+        while i < ast.b_len(b, blk) {
+            let st: u32 = ast.slist_at(b, ast.b_off(b, blk) + i)
+            let m: u32 = marker_of(c, st)
+            if m == ast.NOTHING {
+                vec_push[u32](&rest, st)
+            } else if ast.e_a(b, m) == (*c).requires_mark {
+                vec_push[u32](&requires, ast.child_at(b, ast.e_b(b, m)))
+            } else {
+                vec_push[u32](&ensures, ast.child_at(b, ast.e_b(b, m)))
+            }
+            i = i + 1
+        }
+        contractnodes.set_block(b, blk, &rest)
+        vec_push[u32](records, fi as u32)
+        vec_push[u32](records, vec_len[u32](&requires) as u32)
+        vec_push[u32](records, vec_len[u32](&ensures) as u32)
+        contractnodes.append(records, &requires)
+        contractnodes.append(records, &ensures)
+    }
+}
+
+// A call without arguments: the type checker turns it into the error, at the
+// position of the condition.
+fn demand_impure(c: *mut contractnodes.Cx, cond: u32, out: *mut Vec[u32]) {
+    unsafe {
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        contracttree.push_text(&text, "a contract condition must be free of side effects: '")
+        contracttext.show((*c).b, (*c).it, cond, &text)
+        rt.buf_push(&text, 39 as u8)
+        var args: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&args)
+        let e: u32 = contractnodes.call(c, contractnodes.carrier(c, contractnodes.IMPURE, &text), &args)
+        ast.expr_len_set((*c).b, e, ast.expr_len((*c).b, cond))
+        vec_push[u32](out, contractnodes.stmt(c, ast.S_EXPR, e, 0, 0))
+    }
+}
+
+// Replaces `result` and `old(e)`; every `old` becomes a `let` before the call.
+fn rewrite_post(c: *mut contractnodes.Cx, e: u32, olds: *mut Vec[u32]) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        let k: u32 = ast.e_kind(b, e)
+        if k == ast.E_ID && ast.e_a(b, e) == (*c).result_word {
+            ast.e_a_set(b, e, (*c).result_name)
+            return
+        }
+        if k == ast.E_CALL && ast.e_a(b, e) == (*c).old_word && ast.e_c(b, e) == 1 {
+            let name: u32 = old_name(c, e)
+            let init: u32 = ast.child_at(b, ast.e_b(b, e))
+            vec_push[u32](olds, contractnodes.stmt(c, ast.S_LET, name, ast.NOTHING, init))
+            ast.e_kind_set(b, e, ast.E_ID)
+            ast.e_a_set(b, e, name)
+            return
+        }
+        var parts: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&parts)
+        contracttree.children(b, e, &parts)
+        var i: usize = 0
+        while i < vec_len[u32](&parts) {
+            rewrite_post(c, vec_at[u32](&parts, i), olds)
+            i = i + 1
+        }
+    }
+}
+
+fn old_name(c: *mut contractnodes.Cx, e: u32) -> u32 {
+    unsafe {
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        contracttree.push_text(&text, "__old")
+        rt.buf_push_dec_u64(&text, e as u64)
+        return contracttree.name_from((*c).it, &text)
+    }
+}
+
+// `"panic: contract violated: <clause> <cond> of '<name>'"`
+fn message(c: *mut contractnodes.Cx, clause: str, cond: u32, fi: usize, out: *mut rt.Buf) {
+    unsafe {
+        contracttree.push_text(out, "panic: contract violated: ")
+        contracttree.push_text(out, clause)
+        contracttext.show((*c).b, (*c).it, cond, out)
+        contracttree.push_text(out, " of '")
+        contracttree.push_name(out, (*c).it, ast.fn_name((*c).b, fi))
+        rt.buf_push(out, 39 as u8)
+    }
+}
+
+// Builds `f__post`: lets of `old`, the call, the checks, the return.
+fn build_post(c: *mut contractnodes.Cx, pure: *mut contractpure.Purity, s: *mut Split, body_name: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        let fi: usize = (*s).fi
+        var olds: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&olds)
+        var checks: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&checks)
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        contractpure.purity_allow_old(pure, (*c).old_word)
+        var i: usize = 0
+        while i < vec_len[u32](&(*s).ensures) {
+            let cond: u32 = vec_at[u32](&(*s).ensures, i)
+            (*c).pos = ast.expr_pos(b, cond)
+            if !contractpure.purity_condition(pure, cond) { demand_impure(c, cond, &checks) }
+            // the message shows the condition as written, so it comes before the rewrite
+            rt.buf_clear(&text)
+            message(c, "ensures ", cond, fi, &text)
+            rewrite_post(c, cond, &olds)
+            vec_push[u32](&checks, contractnodes.check(c, cond, &text))
+            i = i + 1
+        }
+        contractpure.purity_allow_old(pure, ast.NOTHING)
+        (*c).pos = ast.fn_pos(b, fi)
+        let inner: u32 = contractnodes.forward(c, fi, body_name)
+        if contractnodes.returns_value(c, fi) {
+            vec_push[u32](&olds, contractnodes.stmt(c, ast.S_LET, (*c).result_name, ast.fn_ret(b, fi), inner))
+            contractnodes.append(&olds, &checks)
+            vec_push[u32](&olds, contractnodes.stmt(c, ast.S_RET, contractnodes.ident(c, (*c).result_name), 0, 0))
+        } else {
+            vec_push[u32](&olds, contractnodes.stmt(c, ast.S_EXPR, inner, 0, 0))
+            contractnodes.append(&olds, &checks)
+        }
+        let post: u32 = contractnodes.suffixed(c, ast.fn_name(b, fi), "__post")
+        contractnodes.internal(c, fi, post, contractnodes.block_of(c, &olds, ast.fn_body(b, fi)))
+        return post
+    }
+}
+
+// The checked entry `f`: the `requires` checks, then `entry(params)`.
+fn build_front(c: *mut contractnodes.Cx, pure: *mut contractpure.Purity, s: *mut Split, entry: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        let fi: usize = (*s).fi
+        var stmts: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&stmts)
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        var i: usize = 0
+        while i < vec_len[u32](&(*s).requires) {
+            let cond: u32 = vec_at[u32](&(*s).requires, i)
+            (*c).pos = ast.expr_pos(b, cond)
+            if !contractpure.purity_condition(pure, cond) { demand_impure(c, cond, &stmts) }
+            rt.buf_clear(&text)
+            message(c, "requires ", cond, fi, &text)
+            contracttree.push_text(&text, " (declared at ")
+            rt.buf_push_dec_u64(&text, ast.pos_line((*c).pos) as u64)
+            rt.buf_push(&text, 58 as u8)
+            rt.buf_push_dec_u64(&text, ast.pos_col((*c).pos) as u64)
+            rt.buf_push(&text, 41 as u8)
+            vec_push[u32](&stmts, contractnodes.check(c, cond, &text))
+            i = i + 1
+        }
+        (*c).pos = ast.fn_pos(b, fi)
+        let inner: u32 = contractnodes.forward(c, fi, entry)
+        if contractnodes.returns_value(c, fi) {
+            vec_push[u32](&stmts, contractnodes.stmt(c, ast.S_RET, inner, 0, 0))
+        } else {
+            vec_push[u32](&stmts, contractnodes.stmt(c, ast.S_EXPR, inner, 0, 0))
+        }
+        return contractnodes.block_of(c, &stmts, ast.fn_body(b, fi))
+    }
+}
+
+fn split_one(c: *mut contractnodes.Cx, pure: *mut contractpure.Purity, s: *mut Split) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        let fi: usize = (*s).fi
+        let body_name: u32 = contractnodes.suffixed(c, ast.fn_name(b, fi), "__impl")
+        var entry: u32 = body_name
+        if vec_len[u32](&(*s).ensures) > 0 {
+            entry = build_post(c, pure, s, body_name)
+        }
+        let front: u32 = build_front(c, pure, s, entry)
+        contractnodes.internal(c, fi, body_name, ast.fn_body(b, fi))
+        ast.fn_body_set(b, fi, front)
+    }
+}

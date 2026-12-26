@@ -11,5 +11,6 @@
 - `env.rs` — facts and value versions; `linear.rs` — Fourier-Motzkin.
 - `purity.rs`, `text.rs`, `lower.rs` — effect-free functions, messages, check code.
 
-No firnc1 twin yet. Tests: `tests/78[234]*.fi`, `tools/contracts/run.sh`,
+firnc1 twin: `lib/firnc1/contract*.fi` (no prover yet). Tests: `tests/78[234]*.fi`, `tools/contracts/run.sh`,
+`tools/contracts/twin.sh`,
 `cargo test --release contracts`.
