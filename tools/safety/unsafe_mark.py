@@ -18,13 +18,7 @@ def module_name(path):
     return rel[: -len(".fi")].replace(os.sep, ".")
 
 
-def find_sites(path, work, use_extra=False):
-    wrapper = os.path.join(work, "m.fi")
-    script = os.path.join(ROOT, "tools/safety/unsafe_wrapper.sh")
-    module = module_name(path)
-    with open(wrapper, "w") as f:
-        subprocess.run(["bash", script, module], stdout=f, check=True)
-    target = subprocess.run(["bash", script, "--flags", module], capture_output=True, text=True, check=True).stdout.split()
+def compile_sites(path, wrapper, work, target):
     env = dict(os.environ, FIRNLIB=os.path.join(ROOT, "lib"))
     out = subprocess.run(
         # Assembly only: many platform modules type-check here but cannot be linked.
@@ -36,6 +30,22 @@ def find_sites(path, work, use_extra=False):
         m = SITE.match(row)
         if m and os.path.abspath(m.group(1)) == path:
             lines.add(int(m.group(2)))
+    return lines, out.returncode
+
+
+def find_sites(path, work, use_extra=False):
+    wrapper = os.path.join(work, "m.fi")
+    script = os.path.join(ROOT, "tools/safety/unsafe_wrapper.sh")
+    module = module_name(path)
+    with open(wrapper, "w") as f:
+        subprocess.run(["bash", script, module], stdout=f, check=True)
+    target = subprocess.run(["bash", script, "--flags", module], capture_output=True, text=True, check=True).stdout.split()
+    env = dict(os.environ, FIRNLIB=os.path.join(ROOT, "lib"))
+    lines, rc = compile_sites(path, wrapper, work, target)
+    if rc != 0 and not target:
+        # Some modules only build for Windows (window.win32): measure them there.
+        more, rc = compile_sites(path, wrapper, work, ["--target=x86_64-windows"])
+        lines |= more
     extra = os.environ.get("SITES_FILE")
     if extra and use_extra:
         with open(extra) as f:
@@ -43,7 +53,7 @@ def find_sites(path, work, use_extra=False):
                 m = re.match(r"^(.*?):(\d+):\d+:", row.strip())
                 if m and os.path.abspath(m.group(1)) == path:
                     lines.add(int(m.group(2)))
-    return sorted(lines), out.returncode
+    return sorted(lines), rc
 
 
 def body_bounds(src_lines, head_idx, indent):

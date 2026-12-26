@@ -16,6 +16,13 @@ if [ "$#" -eq 0 ]; then
     set -- $(cd "$ROOT/lib" && ls -d */ | tr -d /)
 fi
 
+compile_module() {
+    local dir=$1 rc=0
+    shift
+    "$FIRNC" "$@" --emit=asm --unsafe=warn "$dir/m.fi" -o "$dir/m.s" >"$dir/log" 2>&1 || rc=1
+    grep 'warning\[' "$dir/log" | cut -d' ' -f1 >>"$dir.sites"
+    return $rc
+}
 audit_module() {
     local module=$1 dir
     dir=$(mktemp -d "$WORK/m.XXXXXX")
@@ -23,15 +30,16 @@ audit_module() {
     # Empty for the host target, so deliberately unquoted below.
     local target
     target=$(bash "$ROOT/tools/safety/unsafe_wrapper.sh" --flags "$module")
-    "$FIRNC" $target --emit=asm --unsafe=warn "$dir/m.fi" -o "$dir/m.s" >"$dir/log" 2>&1 || echo "$module" >"$dir.broken"
-    grep 'warning\[' "$dir/log" | cut -d' ' -f1 >"$dir.sites"
+    if ! compile_module "$dir" $target; then
+        # Some modules only build for Windows (window.win32): measure them there too.
+        [ -z "$target" ] && compile_module "$dir" --target=x86_64-windows || echo "$module" >"$dir.broken"
+    fi
     rm -rf "$dir"
 }
-export -f audit_module
+export -f audit_module compile_module
 
-# Platform variants (name.target.fi) are picked by the loader, not imported by name.
 for dir in "$@"; do
-    (cd "$ROOT/lib" && find "$dir" -name '*.fi' ! -name '*.*.fi')
+    (cd "$ROOT/lib" && find "$dir" -name '*.fi')
 done | sed -e 's/\.fi$//' -e 's#/#.#g' | sort >"$WORK/modules"
 xargs -r -P "$JOBS" -I{} bash -c 'audit_module "$1"' _ {} <"$WORK/modules"
 

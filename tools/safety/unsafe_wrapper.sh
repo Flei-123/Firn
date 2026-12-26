@@ -2,7 +2,8 @@
 # usage: unsafe_wrapper.sh <module>           -- prints a program that type-checks the module.
 #        unsafe_wrapper.sh --flags <module>   -- prints the compiler flags it needs.
 # A platform variant (lib/@<os>/x.fi, module "@<os>.x") has no import path of its
-# own: the loader picks it for "x" when the program is built for that target.
+# own: the loader picks it for "x" when the program is built for that target. The
+# same holds for a suffix variant (lib/x.windows.fi, module "x.windows").
 # A method module asked for by name must not be imported twice.
 flags=
 if [ "$1" = "--flags" ]; then
@@ -12,7 +13,7 @@ fi
 case "$1" in
     @android.*) target=--target=x86_64-android ;;
     @web.*) target=--target=wasm32-browser ;;
-    @windows.*) target=--target=x86_64-windows ;;
+    @windows.* | *.windows) target=--target=x86_64-windows ;;
     *) target= ;;
 esac
 if [ -n "$flags" ]; then
@@ -21,4 +22,5 @@ if [ -n "$flags" ]; then
 fi
 module=$1
 case "$module" in @*) module=${module#*.} ;; esac
+module=${module%.windows}
 sed -e "/^import $module\$/d" -e "s/@MODULE@/$module/" "$(dirname "$0")/unsafe_wrapper.fi.in"
