@@ -17,6 +17,9 @@ fn fixed_root<'e>(ck: &Checker, e: &'e Expr) -> Option<&'e str> {
 
 /// Is the place `e` reached through a `&T`? A raw or collected pointer on the way grants writes.
 fn behind_reference(ck: &Checker, e: &Expr) -> bool {
+    if matches!(&e.kind, ExprKind::Ident(n) if ck.lookup_var(n).is_some_and(|v| v.read_only)) {
+        return true;
+    }
     match ck.expr_types.get(e.id as usize) {
         Some(Type::Ptr { reference, .. }) => *reference,
         _ => match &e.kind {

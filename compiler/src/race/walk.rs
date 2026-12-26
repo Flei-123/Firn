@@ -220,8 +220,8 @@ impl<'a> Walker<'a> {
         self.found.accesses.push(Access { name: name.to_string(), thread: self.thread, write, concurrent, span });
     }
 
-    /// `place = ..`, `&place`: a write of the static at its root. Behind a pointer
-    /// nothing of the static itself changes.
+    /// `place = ..`, `&place`: a write of the static at its root, or of the memory
+    /// behind the pointer it holds.
     fn write(&mut self, place: &'a Expr) {
         match &place.kind {
             ExprKind::Ident(n) => self.touch(n, true, place.span),
@@ -230,7 +230,27 @@ impl<'a> Walker<'a> {
                 self.expr(i);
                 self.write(b);
             }
-            _ => self.expr(place),
+            _ => {
+                if let Some((name, span)) = self.pointer_root(place) {
+                    self.touch(name, true, span);
+                }
+                self.expr(place)
+            }
+        }
+    }
+
+    /// The name a place behind a pointer is reached through: `*P`, `(*P).f`, `P[i]`.
+    fn pointer_root(&self, place: &'a Expr) -> Option<(&'a str, Span)> {
+        let (ExprKind::Unary(UnOp::Deref, base) | ExprKind::Field(base, ..) | ExprKind::Index(base, _)) = &place.kind else {
+            return None;
+        };
+        match &base.kind {
+            ExprKind::Ident(n) if self.is_pointer(base) => Some((n, base.span)),
+            ExprKind::Cast(inner, _) => match &inner.kind {
+                ExprKind::Ident(n) => Some((n, inner.span)),
+                _ => None,
+            },
+            _ => self.pointer_root(base),
         }
     }
 

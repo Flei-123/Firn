@@ -6,11 +6,22 @@ pub(crate) fn check_operands(ck: &mut Checker, op: BinOp, r: &Expr, lt: &Type) {
     if !lt.is_concrete_int() {
         return;
     }
+    if matches!(op, BinOp::Shl | BinOp::Shr) {
+        return check_shift(ck, r, lt);
+    }
     let Some(0) = ck.literal_index(r) else { return };
     match op {
         BinOp::Div => ck.dg.error(r.span, "division by the constant 0".to_string()),
         BinOp::Rem => ck.dg.error(r.span, "remainder by the constant 0".to_string()),
         _ => {}
+    }
+}
+
+/// A count written as a literal or `const` is known now, so it need not panic at run time.
+fn check_shift(ck: &mut Checker, count: &Expr, ty: &Type) {
+    let Some(value) = const_value(ck, count, ty) else { return };
+    if !(0..ty.bits() as i128).contains(&value) {
+        ck.dg.error(count.span, format!("shift count {} is outside the width of the type {}", value, ck.tcx.name_of(ty)));
     }
 }
 
@@ -20,9 +31,6 @@ pub(crate) fn check_overflow(ck: &mut Checker, e: &Expr, ty: &Type) {
     }
     let ExprKind::Binary(op, _, _) = &e.kind else { return };
     if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
-        return;
-    }
-    if ty.bits() == 64 && !ty.is_signed() {
         return;
     }
     let Some(value) = const_value(ck, e, ty) else { return };
@@ -41,9 +49,10 @@ fn const_value(ck: &Checker, e: &Expr, ty: &Type) -> Option<i128> {
         ExprKind::Binary(op, l, r) => {
             let (a, b) = (const_value(ck, l, ty)?, const_value(ck, r, ty)?);
             match op {
-                BinOp::Add => a.checked_add(b),
-                BinOp::Sub => a.checked_sub(b),
-                BinOp::Mul => a.checked_mul(b),
+                // Saturating: a product of two u64 values can leave i128, and it must stay out of range.
+                BinOp::Add => Some(a.saturating_add(b)),
+                BinOp::Sub => Some(a.saturating_sub(b)),
+                BinOp::Mul => Some(a.saturating_mul(b)),
                 _ => None,
             }
         }
