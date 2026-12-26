@@ -2087,6 +2087,7 @@ echo "== 18q. fui.appctl: THE STANDARD CONTROLS IN fui.app (checkbox, radio, tog
 # lib/fui/appctl.fi: clicks, arrow keys, tab pages, the drop-down list and the accessibility audit,
 # driven through the same entry points the hosts call. Own section (not 19).
 "$FIRNC" --opt-level=dev -o "$W/appctl_example" examples/fui_controls/main.fi
+"$FIRNC" --opt-level=release-safe --target=wasm32-browser -o "$W/explorer.wasm" examples/fui_apps/explorer/main.fi
 build appctl
 "$W/appctl"
 # r172: the drop-down list and the tooltip in windows of their own: against a

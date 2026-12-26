@@ -105,6 +105,9 @@ pageapp.watch(a, "app.page")            // saving the file changes the window
   catalogs are read at build time.
 - **Keyboard and names**: only a button or a control takes `@`; its text is its accessible name.
 - **Without `fui.app`**: implement `pagehost.Host` (`put`, `close`), or use `pagebare` on a bare scene.
+- **Size**: the standard controls come with `pagewidgets`, which the generated module imports only when the page has one. A
+  program that uses `pageview.create` itself calls `pagewidgets.install(v)`; the first control added by a live reload needs a
+  rebuild.
 - **Text fields** are those of `fui.app` (selection, clipboard, input method, screen reader). A rebuild or a reload keeps
   text, caret, selection, undo and focus: a field is found again by its state, so give two fields two states. At most 16.
   The page app uses `app.on_edit`, so a program with a page must not set it itself.

@@ -20,7 +20,7 @@ stylesheet. The format is documented in `docs/fui-style.md` ("A page like HTML")
 | tables | `pagemodel`, `pageerr` |
 | check | `pagecheck`, `pagerules`, `pageenv`, `pagetypes` |
 | run | `pagestate`, `pagevalue`, `pageeval`, `pagerun`, `pagecontrol` |
-| host side | `pageview`, `pageapp`, `pagefields` (text fields across rebuilds), `pageimages`, `pagebare`, `pagefiles` (live reload; `lib/@web` has a stub), `pagereport`, `pagemsg` |
+| host side | `pageview`, `pageapp`, `pagefields` (text fields across rebuilds), `pagewidgets` (standard controls, imported only by pages that have one), `pageimages`, `pagebare`, `pagefiles` (live reload; `lib/@web` has a stub), `pagereport`, `pagemsg` |
 
 ## Rules
 
