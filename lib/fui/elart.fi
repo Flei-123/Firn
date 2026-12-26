@@ -13,36 +13,108 @@ import fui.widget
 
 export { Mark, mark_new, mark_draw, Photo, photo_new, photo_draw }
 
-// Vector markup and its last rasterisation: a new one is made when the size or the colour changes, not per frame.
-struct Mark {
-    text: u64, // <svg ..>, a copy
-    len: usize,
+const SHOTS: usize = 4
+const MARKS_MAX: usize = 192
+
+// One rasterisation of a markup, at one size and in one colour.
+struct Shot {
     icon: uisvg.Icon,
+    w: usize,
+    h: usize,
     col: u32,
     ok: bool,
 }
 
+// Vector markup with its last rasterisations. A page shows the same sign in a few sizes and colours (tab and address bar, idle and
+// hot), so a frame rasters nothing.
+struct Mark {
+    text: u64, // <svg ..>, a copy
+    len: usize,
+    hash: u64,
+    shots: [Shot; 4],
+    next: usize, // the shot the next new size or colour takes
+}
+
+// Every markup is kept once: a page that is built again finds its signs, with their pictures.
+static mut marks: [u64; 192] = [0 as u64; 192]
+static mut marks_n: usize = 0
+
+fn shot_blank() -> Shot {
+    return Shot { icon: uisvg.icon_new(), w: 0, h: 0, col: 0 as u32, ok: false }
+}
+
 fn mark_new(src: str) -> *mut Mark {
     unsafe {
+        let hash: u64 = text_hash(src)
+        let known: u64 = mark_find(src, hash)
+        if known != 0 {
+            return known as *mut Mark
+        }
         let m: *mut Mark = rt.heap_alloc(size_of[Mark]()) as *mut Mark
         let kept: u64 = rt.heap_alloc(src.n + 1)
         if m as u64 == 0 || kept == 0 {
             return 0 as u64 as *mut Mark
         }
         rt.mem_copy(kept, src.p as u64, src.n)
-        *m = Mark { text: kept, len: src.n, icon: uisvg.icon_new(), col: 0 as u32, ok: false }
+        *m = Mark { text: kept, len: src.n, hash: hash, shots: [shot_blank(); 4], next: 0 }
+        if marks_n < MARKS_MAX {
+            marks[marks_n] = m as u64
+            marks_n = marks_n + 1
+        }
         return m
     }
 }
 
-fn mark_ready(m: *mut Mark, w: usize, h: usize, col: u32, font: u64) -> bool {
+fn mark_find(src: str, hash: u64) -> u64 {
     unsafe {
-        if !(*m).ok || uisvg.icon_w(&(*m).icon) != w || uisvg.icon_h(&(*m).icon) != h || (*m).col != col {
-            uisvg.icon_free(&(*m).icon)
-            (*m).col = col
-            (*m).ok = uisvg.icon_render(&(*m).icon, (*m).text, (*m).len, w, h, col, font)
+        var i: usize = 0
+        while i < marks_n {
+            let m: *mut Mark = marks[i] as *mut Mark
+            if (*m).hash == hash && (*m).len == src.n && rt.mem_eq((*m).text, src.p as u64, src.n) {
+                return m as u64
+            }
+            i = i + 1
         }
-        return (*m).ok
+        return 0
+    }
+}
+
+// FNV-1a
+fn text_hash(s: str) -> u64 {
+    unsafe {
+        var h: u64 = 14695981039346656037
+        var i: usize = 0
+        while i < s.n {
+            let octet: u8 = *((s.p as u64 + i as u64) as *mut u8)
+            h = (h ^ octet as u64) *% 1099511628211
+            i = i + 1
+        }
+        return h
+    }
+}
+
+// The rasterisation for this size and colour, made when there is none; 0 when the markup cannot be drawn.
+fn shot_of(m: *mut Mark, w: usize, h: usize, col: u32, font: u64) -> *mut Shot {
+    unsafe {
+        var i: usize = 0
+        while i < SHOTS {
+            let s: *mut Shot = &(*m).shots[i]
+            if (*s).ok && (*s).w == w && (*s).h == h && (*s).col == col {
+                return s
+            }
+            i = i + 1
+        }
+        let fresh: *mut Shot = &(*m).shots[(*m).next]
+        (*m).next = ((*m).next + 1) % SHOTS
+        uisvg.icon_free(&(*fresh).icon)
+        (*fresh).w = w
+        (*fresh).h = h
+        (*fresh).col = col
+        (*fresh).ok = uisvg.icon_render(&(*fresh).icon, (*m).text, (*m).len, w, h, col, font)
+        if !(*fresh).ok {
+            return 0 as u64 as *mut Shot
+        }
+        return fresh
     }
 }
 
@@ -53,10 +125,14 @@ fn mark_draw(ud: u64, c: *mut render.Ctx, e: *mut widget.Widget) {
         let w: f64 = widget.w_w(e)
         let h: f64 = widget.w_h(e)
         let col: u32 = render.color_of(c, style.resolve_fg(widget.w_styleset(e), style.STATE_NORMAL, style.color_token(style.TOK_TEXT)))
-        if w < 1.0 || h < 1.0 || !mark_ready(m, w as usize, h as usize, col, painter.painter_font(z)) {
+        if w < 1.0 || h < 1.0 {
             return
         }
-        var view: uiimage.Image = uisvg.icon_view(&(*m).icon)
+        let shot: *mut Shot = shot_of(m, w as usize, h as usize, col, painter.painter_font(z))
+        if shot as u64 == 0 {
+            return
+        }
+        var view: uiimage.Image = uisvg.icon_view(&(*shot).icon)
         uiimage.image_draw(z, &view, widget.w_x(e), widget.w_y(e), w, h, uiimage.FIT_CONTAIN, 0 as u32)
     }
 }
