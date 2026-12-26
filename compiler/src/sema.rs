@@ -1888,7 +1888,7 @@ constants declared before it, and '+ - * /'"
             }
             ExprKind::Index(base, idx) => {
                 let (bt, mut m) = self.lvalue(base)?;
-                self.require_unsafe_index(&bt, e.span);
+                self.require_unsafe_index(base, &bt, e.span);
                 let ty = self.index_type(&bt, idx, base.span);
                 // r724: a str / Span is a read-only view
                 let bt_inner = match &bt {
@@ -2491,7 +2491,7 @@ constants declared before it, and '+ - * /'"
             }
             ExprKind::Index(base, idx) => {
                 let bt = self.expr(base, None);
-                self.require_unsafe_index(&bt, e.span);
+                self.require_unsafe_index(base, &bt, e.span);
                 self.index_type(&bt, idx, base.span)
             }
             ExprKind::Call(name, args, nspan) => {

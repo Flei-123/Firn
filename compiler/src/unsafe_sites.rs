@@ -31,10 +31,13 @@ impl Checker<'_> {
         }
     }
 
-    pub(crate) fn require_unsafe_index(&mut self, base: &Type, span: Span) {
-        // Indexing a `&T` reaches into its container; there is no pointer arithmetic.
+    pub(crate) fn require_unsafe_index(&mut self, expr: &Expr, base: &Type, span: Span) {
+        // Indexing a `&T`, or a lent receiver of a container (`for x in self`),
+        // reaches into the container; there is no pointer arithmetic.
         let reference = matches!(base, Type::Ptr { reference: true, .. });
-        if base.is_ptr() && !reference && !crate::gc::is_gc_ptr(base) {
+        let lent_container = matches!(base, Type::Ptr { inner, .. } if matches!(**inner, Type::Struct(_)))
+            && self.is_borrowed(expr);
+        if base.is_ptr() && !reference && !lent_container && !crate::gc::is_gc_ptr(base) {
             self.require_unsafe(span, "indexing a raw pointer");
         }
     }
