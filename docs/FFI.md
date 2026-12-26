@@ -89,8 +89,12 @@ Measurements (this server, Debian 12, glibc 2.36):
 **Compiled only / not tested:** Windows on real hardware (Wine only); a real
 GPU (Mesa llvmpipe only); aarch64 Linux (`#[link_lib]` is ignored there: the
 loader path `/lib/ld-linux-aarch64.so.1` and an `aarch64` call gate are not
-written); musl and other non-glibc systems (`libc.so.6` is a glibc name);
-macOS; Vulkan (`libvulkan.so.1` loads the same way, no probe written).
+written); macOS.
+
+**musl.** The image also runs under musl: its loader takes `libc.so.6` for itself. Start it as
+`/lib/ld-musl-x86_64.so.1 <program>` (the image names glibc's loader). musl sets the program name only in its own
+start code, so `dynlib.open` fills it in; Mesa dereferences it. Checked with `gpu.vk` + `gpu.vk_mem` on Alpine's
+lavapipe (26.12.2026: 12 checks of `tests/3080_vk_mem.fi`); gate step 3 of `tools/ffi/run.sh`.
 
 ## Two traps found while building it
 
