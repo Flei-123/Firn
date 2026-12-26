@@ -126,6 +126,10 @@ A vector icon of `w` x `h` design points (the icon is not copied).
 
 ### `fn ax(a: *mut App) -> *mut a11y.A11y`
 
+### `fn style_node(a: *mut App, id: usize, st: style.Style)`
+
+A stylesheet rule for this one node (the setters of lib/fui/lay.fi that have a stylesheet property of the same meaning).
+
 ### `fn set_width(a: *mut App, id: usize, w: usize)`
 
 A fixed width (design points) for one node of the window: a text field that is not the stock 240 wide, a label that lines up with its neighbours.
@@ -1445,6 +1449,10 @@ the virtual list `--bench` scrolls (3 rows per frame) and times
 ### `fn opt_value(start: u64, name: str) -> u64`
 
 the C string after option `name` (0 = not given)
+
+### `fn opt_text(start: u64, name: str, other: str) -> str`
+
+The value of an option as text, `other` when it was not given.
 
 ### `fn has_flag(start: u64, name: str) -> bool`
 
