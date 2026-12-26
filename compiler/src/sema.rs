@@ -104,6 +104,8 @@ pub(crate) struct VarInfo {
     pub(crate) mutable: bool,
     /// A parameter the caller lent (`Param::borrows`).
     pub(crate) borrowed: bool,
+    /// A `&T` parameter: what it reaches may be read, never changed.
+    pub(crate) read_only: bool,
 }
 
 /// ROUND TUPLES -- `__tup#<id>#<n>` is the hidden binding that
@@ -1415,7 +1417,7 @@ constants declared before it, and '+ - * /'"
             }
         }
         if let Some(top) = self.scopes.last_mut() {
-            top.insert(name.to_string(), VarInfo { ty, mutable, borrowed: false });
+            top.insert(name.to_string(), VarInfo { ty, mutable, borrowed: false, read_only: false });
         }
     }
 

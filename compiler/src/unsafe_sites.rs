@@ -59,6 +59,7 @@ impl Checker<'_> {
         self.declare_var(&p.name, ty, false, p.span);
         if let Some(v) = self.scopes.last_mut().and_then(|s| s.get_mut(&p.name)) {
             v.borrowed = p.borrows();
+            v.read_only = p.refk == 1;
         }
     }
 

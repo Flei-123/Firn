@@ -34,7 +34,7 @@ one() {
 }
 export -f one
 xargs -P "$JOBS" -I{} bash -c 'one {}' < "$W/list"
-RULES="is used after|also passed as 'inout'|points into|into the target of the reference parameter|escapes into|cannot be sent to another thread|changes its receiver"
+RULES="is used after|also passed as 'inout'|points into|into the target of the reference parameter|escapes into|cannot be sent to another thread|changes its receiver|holds a raw pointer|shift count .* is outside|constant overflow"
 cat "$W"/*.log | awk '/^error/ {msg=$0} /^ *--> / {sub(/^ *--> /, ""); print msg " @ " $0}' | grep -E "$RULES" | sort -u > "$W/all"
 echo "target: $TARGET, scope: $SCOPE"
 echo "programs: $(wc -l < "$W/list")"
