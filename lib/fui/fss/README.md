@@ -9,7 +9,7 @@ CSS-subset style sheet reader for fUi. Text in, `fui.sheet` rules out (selector,
 | `fss_atoms.fi` | value tokens (numbers, idents, colours, functions), `--variables`, `var()` expansion on top of `css.tok` |
 | `fss_color.fi` | colour values (hex, `rgb()`, `rgba()`, names, theme roles) |
 | `fss_value.fi` | typed readers over atoms (length, time, angle, percent) |
-| `fss_props*.fi` | one handler per property (`box`, `text`, `motion`) and the name registry in `fss_props.fi` |
+| `fss_props*.fi` | one handler per property (`box`, `glass`, `space`, `layout`, `text`, `motion`) and the name registry in `fss_props.fi` |
 | `fss_sel.fi` | selector list to `sheet.Sel` |
 | `fss_env.fi` | per-load settings (font family aliases, flat-gradient flag) |
 | `fss_load.fi` | statement scanner, `load` / `load_file` |

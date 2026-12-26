@@ -94,12 +94,10 @@ geometry and is not connected to AT-SPI / UIA yet (a screen reader still cannot 
 window -- the tree is what it will read); touch is tested with synthetic pointer streams, not on a
 phone in this wave.
 
-## Glass (lib/fui/glass.fi)
+## Glass
 
-`glass.glass_draw(g, canvas, x, y, w, h, radius, kind, level, dark, hint)`
-paints backdrop blur (acrylic / mica / liquid glass; level 0 off, 1 subtle,
-2 strong; token `theme.Shape.glass`). CPU only, SWAR box blur on a shrunk
-backdrop, the finished pane is cached until the backdrop hash changes
-(`HINT_SAME` skips even the hash, `glass_backdrop_dirty` reads damage.fi).
-Compositor use: `glass_draw_from(g, dst, src, ...)` with the desktop layer
-as `src`. Checks, showcase and bench: `tools/fui/glass_main.fi`.
+For an app: `backdrop-filter` in the stylesheet or `lay.glass` (docs/fui-style.md). For a surface that paints itself:
+`glasspane.open` / `close`. The engine below (`lib/fui/glass.fi`, `lib/fui/glass/README.md`) paints backdrop blur (acrylic /
+mica / liquid glass or a plain radius; token `theme.Shape.glass`: 0 off, 1 subtle, 2 strong) on the CPU and keeps the finished
+pane until its backdrop changes. Only a compositor calls it directly: `glass_draw_from(g, dst, src, ...)` with the desktop
+layer as `src`. Checks, showcase and bench: `tools/fui/glass_main.fi`.

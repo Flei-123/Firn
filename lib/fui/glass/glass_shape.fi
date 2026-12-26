@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/glass/glass_shape.fi -- the static part of a pane: mask, overlay, displacement map, opaque runs
+// Part of fui.glass; callers outside this folder go through lib/fui/glass.fi (see lib/fui/glass/README.md).
+
+import std.rt
+import fui.glass.glass_mem
+import fui.glass.glass_look
+import fui.glass.glass_state
+
+fn clampf(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+fn absf(v: f64) -> f64 {
+    if v < 0.0 { return 0.0 - v }
+    return v
+}
+
+fn noise_at(x: i64, y: i64) -> i64 {
+    // 0..1023, a cheap integer hash (fixed pattern, same for every pane)
+    var h: u64 = ((x * 73856093) ^ (y * 19349663)) as u64
+    h = (h ^ (h >> 13)) *% 1274126177
+    h = h ^ (h >> 16)
+    return (h & 1023) as i64
+}
+
+fn quarter(left: bool, top: bool) -> usize {
+    if top {
+        if left { return 0 }
+        return 1
+    }
+    if left { return 3 }
+    return 2
+}
+
+// Is the kept shape the one of this pane?
+fn shape_fits(g: *mut glass_state.Glass, w: i64, h: i64, radius: i64, sig: u64) -> bool {
+    unsafe {
+        return (*g).shape_ok && (*g).sw == w && (*g).sh == h && (*g).srad == radius && (*g).ssig == sig
+    }
+}
+
+fn shape_keep(g: *mut glass_state.Glass, w: i64, h: i64, radius: i64, sig: u64) {
+    unsafe {
+        (*g).shape_ok = true
+        (*g).sw = w
+        (*g).sh = h
+        (*g).srad = radius
+        (*g).ssig = sig
+    }
+}
+
+// A plain blur needs only the mask, and that only in the four corner squares: a window-sized pane costs its rows, not its
+// pixels.
+fn shape_build_plain(g: *mut glass_state.Glass, w: i64, h: i64, radius: i64, p: *mut glass_look.Params, sig: u64) -> bool {
+    unsafe {
+        if !glass_mem.mem_need(&(*g).cov, (w * h) as usize) || !glass_mem.mem_need(&(*g).span, (h * 8) as usize) {
+            return false
+        }
+        rt.mem_set((*g).cov.p, 255 as u8, (w * h) as usize)
+        var small: i64 = w / 2
+        if h / 2 < small { small = h / 2 }
+        var y: i64 = 0
+        while y < h {
+            let top: bool = y < h / 2
+            let left: i64 = corner_row(g, w, h, y, true, top, clamp_i(glass_look.corner_of(p, quarter(true, top), radius), small))
+            let right: i64 = corner_row(g, w, h, y, false, top, clamp_i(glass_look.corner_of(p, quarter(false, top), radius), small))
+            glass_mem.st32((*g).span.p + (y * 8) as u64, left as u32)
+            glass_mem.st32((*g).span.p + (y * 8 + 4) as u64, (w - right) as u32)
+            y = y + 1
+        }
+        shape_keep(g, w, h, radius, sig)
+        return true
+    }
+}
+
+fn clamp_i(v: i64, hi: i64) -> i64 {
+    if v < 0 { return 0 }
+    if v > hi { return hi }
+    return v
+}
+
+// The mask of row y in one corner of radius r; returns how many pixels from the side are not fully covered.
+fn corner_row(g: *mut glass_state.Glass, w: i64, h: i64, y: i64, left: bool, top: bool, r: i64) -> i64 {
+    unsafe {
+        var dy: i64 = h - 1 - y
+        if top { dy = y }
+        if dy >= r { return 0 }
+        let rad: f64 = r as f64
+        let qy: f64 = rad - (dy as f64) - 0.5
+        var soft: i64 = 0
+        var i: i64 = 0
+        while i < r {
+            let qx: f64 = rad - (i as f64) - 0.5
+            let c8: i64 = (clampf(0.5 + rad - glass_mem.root(qx * qx + qy * qy), 0.0, 1.0) * 255.0 + 0.5) as i64
+            var x: i64 = w - 1 - i
+            if left { x = i }
+            glass_mem.st8((*g).cov.p + (y * w + x) as u64, c8 as u32)
+            if c8 != 255 { soft = i + 1 }
+            i = i + 1
+        }
+        return soft
+    }
+}
+
+// Build mask, overlay, displacement map and spans for w x h.
+fn shape_build(g: *mut glass_state.Glass, w: i64, h: i64, radius: i64, p: *mut glass_look.Params, sig: u64) -> bool {
+    unsafe {
+        let n: usize = (w * h) as usize
+        if !glass_mem.mem_need(&(*g).cov, n) || !glass_mem.mem_need(&(*g).ov, n * 4) ||
+        !glass_mem.mem_need(&(*g).dxy, n * 4) || !glass_mem.mem_need(&(*g).span, (h * 8) as usize) {
+            return false
+        }
+        let half_w: f64 = (w as f64) * 0.5
+        let half_h: f64 = (h as f64) * 0.5
+        var small: f64 = half_w
+        if half_h < small { small = half_h }
+        var rads: [f64; 4] = [0.0; 4]
+        var k: usize = 0
+        while k < glass_look.CORNER_COUNT {
+            rads[k] = clampf(glass_look.corner_of(p, k, radius) as f64, 0.0, small)
+            k = k + 1
+        }
+        let bevel: f64 = (*p).bevel as f64
+        let disp16: f64 = ((*p).disp * 16) as f64
+        var wg: f64 = 7.0
+        if (*p).level >= 2 { wg = 10.0 }
+        var wide: f64 = bevel
+        if wg > wide { wide = wg }
+        wide = wide + 2.0
+        let ta: f64 = ((*p).tint_a as f64) / 255.0
+        let tr: f64 = ((*p).tint_r as f64) / 255.0
+        let tg: f64 = ((*p).tint_g as f64) / 255.0
+        let tb: f64 = ((*p).tint_b as f64) / 255.0
+        let rimv: f64 = ((*p).rim as f64) / 255.0
+        let glowv: f64 = ((*p).glow as f64) / 255.0
+        let sheenv: f64 = ((*p).sheen as f64) / 255.0
+        let noisev: i64 = (*p).noise
+        let cov: u64 = (*g).cov.p
+        let ov: u64 = (*g).ov.p
+        let dxy: u64 = (*g).dxy.p
+        let sp: u64 = (*g).span.p
+        let fw: f64 = w as f64
+        let fh: f64 = h as f64
+        var y: i64 = 0
+        while y < h {
+            let fy: f64 = (y as f64) + 0.5
+            var xa: i64 = w
+            var xb: i64 = 0
+            var x: i64 = 0
+            while x < w {
+                let fx: f64 = (x as f64) + 0.5
+                let idx: u64 = (y * w + x) as u64
+                // distance to the rounded rectangle, with the radius of this quarter
+                let rad: f64 = rads[quarter(fx < half_w, fy < half_h)]
+                let qx: f64 = absf(fx - half_w) - (half_w - rad)
+                let qy: f64 = absf(fy - half_h) - (half_h - rad)
+                var d_in: f64 = 0.0
+                var nx: f64 = 0.0
+                var ny: f64 = 0.0
+                var sgx: f64 = 1.0
+                var sgy: f64 = 1.0
+                if fx < half_w { sgx = 0.0 - 1.0 }
+                if fy < half_h { sgy = 0.0 - 1.0 }
+                if qx > 0.0 && qy > 0.0 {
+                    let ln: f64 = glass_mem.root(qx * qx + qy * qy)
+                    d_in = rad - ln
+                    nx = sgx * qx / ln
+                    ny = sgy * qy / ln
+                } else if qx > qy {
+                    d_in = rad - qx
+                    nx = sgx
+                } else {
+                    d_in = rad - qy
+                    ny = sgy
+                }
+                // coverage (1 px anti-aliasing)
+                let cv: f64 = clampf(0.5 + d_in, 0.0, 1.0)
+                let c8: i64 = (cv * 255.0 + 0.5) as i64
+                glass_mem.st8(cov + idx, c8 as u32)
+                // --- the overlay, premultiplied: tint first
+                var ca: f64 = ta
+                var cr: f64 = tr * ta
+                var cg: f64 = tg * ta
+                var cb: f64 = tb * ta
+                // sheen: a faint white veil, strongest at the top left
+                if sheenv > 0.0 {
+                    let u: f64 = (fx / fw + fy / fh) * 0.5
+                    let s: f64 = clampf(1.0 - u * 1.7, 0.0, 1.0)
+                    let a: f64 = sheenv * s * s
+                    cr = a + cr * (1.0 - a)
+                    cg = a + cg * (1.0 - a)
+                    cb = a + cb * (1.0 - a)
+                    ca = a + ca * (1.0 - a)
+                }
+                var dir: f64 = 0.0
+                if d_in < wide {
+                    let l: f64 = 0.0 - (nx + ny) * 0.70710678
+                    if l > 0.0 {
+                        dir = l
+                    } else {
+                        dir = (0.0 - l) * 0.5
+                    }
+                }
+                // inner highlight on the lit edges
+                if glowv > 0.0 && d_in < wg {
+                    let t: f64 = clampf(1.0 - d_in / wg, 0.0, 1.0)
+                    let a: f64 = glowv * t * t * dir
+                    cr = a + cr * (1.0 - a)
+                    cg = a + cg * (1.0 - a)
+                    cb = a + cb * (1.0 - a)
+                    ca = a + ca * (1.0 - a)
+                }
+                // the 1 px rim
+                if rimv > 0.0 && d_in < 3.0 {
+                    var t: f64 = 1.0 - absf(d_in - 0.9) / 1.3
+                    t = clampf(t, 0.0, 1.0)
+                    let a: f64 = rimv * t * (0.25 + 0.75 * dir)
+                    cr = a + cr * (1.0 - a)
+                    cg = a + cg * (1.0 - a)
+                    cb = a + cb * (1.0 - a)
+                    ca = a + ca * (1.0 - a)
+                }
+                var a8: i64 = (ca * 255.0 + 0.5) as i64
+                var r8: i64 = (cr * 255.0 + 0.5) as i64
+                var g8: i64 = (cg * 255.0 + 0.5) as i64
+                var b8: i64 = (cb * 255.0 + 0.5) as i64
+                // grain: positive and negative, folded into the premultiplied colour
+                if noisev > 0 {
+                    let nz: i64 = (noise_at(x, y) * (2 * noisev + 1)) / 1024 - noisev
+                    r8 = r8 + nz
+                    g8 = g8 + nz
+                    b8 = b8 + nz
+                    if r8 < 0 { r8 = 0 }
+                    if g8 < 0 { g8 = 0 }
+                    if b8 < 0 { b8 = 0 }
+                    if r8 > 255 { r8 = 255 }
+                    if g8 > 255 { g8 = 255 }
+                    if b8 > 255 { b8 = 255 }
+                    var mx: i64 = r8
+                    if g8 > mx { mx = g8 }
+                    if b8 > mx { mx = b8 }
+                    if mx > a8 { a8 = mx }
+                }
+                if a8 > 255 { a8 = 255 }
+                if r8 > a8 { r8 = a8 }
+                if g8 > a8 { g8 = a8 }
+                if b8 > a8 { b8 = a8 }
+                glass_mem.st32(ov + idx * 4, (r8 as u32) | ((g8 as u32) << 8) | ((b8 as u32) << 16) |
+                    ((a8 as u32) << 24))
+                // --- refraction: look up from further outside, strongest at the rim
+                var dx16: i64 = 0
+                var dy16: i64 = 0
+                if bevel > 0.0 && d_in < bevel {
+                    let t: f64 = clampf(1.0 - d_in / bevel, 0.0, 1.0)
+                    let m: f64 = disp16 * t * t
+                    dx16 = (nx * m) as i64
+                    dy16 = (ny * m) as i64
+                }
+                var dpack: u32 = 0
+                if dx16 != 0 || dy16 != 0 {
+                    dpack = ((dx16 + 32768) as u32) | (((dy16 + 32768) as u32) << 16)
+                }
+                glass_mem.st32(dxy + idx * 4, dpack)
+                if c8 == 255 && dpack == 0 {
+                    if x < xa { xa = x }
+                    xb = x + 1
+                }
+                x = x + 1
+            }
+            // the span must be contiguous: shrink it to the longest run
+            // (the interior of a rounded rectangle is one run per row)
+            if xb < xa {
+                xa = 0
+                xb = 0
+            } else {
+                var q: i64 = xa
+                while q < xb {
+                    if glass_mem.ld8(cov + (y * w + q) as u64) != 255 || glass_mem.ld32(dxy + ((y * w + q) * 4) as u64) != 0 {
+                        xb = q
+                    }
+                    q = q + 1
+                }
+            }
+            glass_mem.st32(sp + (y * 8) as u64, xa as u32)
+            glass_mem.st32(sp + (y * 8 + 4) as u64, xb as u32)
+            y = y + 1
+        }
+        shape_keep(g, w, h, radius, sig)
+        return true
+    }
+}

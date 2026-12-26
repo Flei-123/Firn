@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/glass/glass_state.fi -- the kept state of one pane: shape, backdrop copy, finished pixels, counters
+// Part of fui.glass; callers outside this folder go through lib/fui/glass.fi (see lib/fui/glass/README.md).
+
+import paint.canvas
+import fui.damage
+import fui.glass.glass_area
+import fui.glass.glass_mem
+import fui.glass.glass_look
+
+// Where a pane lies and how its backdrop is cut into small pixels.
+struct View {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    flog: i64, // one small pixel is 1 << flog canvas pixels wide
+    pad: i64, // the region begins this far left of / above the pane
+    ssw: i64, // small pixels per row and column of the region
+    ssh: i64,
+    cw: i64, // size of the canvas the backdrop is read from
+    ch: i64,
+    src: u64, // that canvas
+    sig: u64, // fingerprint of the look (Params)
+}
+
+struct Glass {
+    // --- the static shape (size / radius / look)
+    shape_ok: bool,
+    sw: i64,
+    sh: i64,
+    srad: i64,
+    ssig: u64,
+    cov: glass_mem.Mem, // w*h octets: anti-aliased rounded mask
+    ov: glass_mem.Mem, // w*h pixels: premultiplied overlay (tint, sheen, rim, glow, noise)
+    dxy: glass_mem.Mem, // w*h pixels: displacement (two i16, 1/16 px), 0 = none
+    span: glass_mem.Mem, // h * 2 i32: [xa, xb) with cov = 255 and no displacement
+    // --- the finished pane
+    res_ok: bool, // `at`, `back`, `raw`, `sm` and `res` belong together
+    at: View,
+    res: glass_mem.Mem, // w*h pixels, premultiplied, mask applied
+    // --- the backdrop as it was last seen
+    seen: glass_area.Area, // the part of the region that lies on the canvas
+    back: glass_mem.Mem, // its pixels, row by row
+    raw: glass_mem.Mem, // shrunk, not blurred
+    sharp: glass_mem.Mem, // one step less shrunk and not blurred (refraction ring)
+    sm: glass_mem.Mem, // `raw` blurred and saturated
+    // --- scratch
+    work: glass_mem.Mem,
+    tmp: glass_mem.Mem,
+    cols: glass_mem.Mem,
+    vrow: glass_mem.Mem,
+    xt: glass_mem.Mem, // per output column: small index, weight
+    // --- counters
+    cold: usize,
+    hits: usize,
+    changed: glass_area.Area, // canvas pixels of the pane the last cold run painted anew
+    ph: [i64; 5], // nanoseconds of the last cold run: capture, gather, blur, compose, blit
+}
+
+fn clock_ns() -> i64 {
+    unsafe {
+        var ts: [u64; 2] = [0; 2]
+        syscall(228, 1, (&ts[0]) as u64)
+        return (ts[0] as i64) * 1000000000 + (ts[1] as i64)
+    }
+}
+
+fn view_none() -> View {
+    return View { x: 0, y: 0, w: 0, h: 0, flog: 0, pad: 0, ssw: 0, ssh: 0, cw: 0, ch: 0, src: 0, sig: 0 }
+}
+
+fn view_of(src: *mut canvas.Canvas, x: i64, y: i64, w: i64, h: i64, p: *mut glass_look.Params) -> View {
+    unsafe {
+        let f: i64 = 1 << (*p).flog
+        let pad: i64 = glass_look.reach(p)
+        // the region is a whole number of small pixels, one to spare for the bilinear stretch
+        return View { x: x, y: y, w: w, h: h, flog: (*p).flog, pad: pad, ssw: (w + 2 * pad) / f + 2, ssh: (h + 2 * pad) / f + 2,
+            cw: canvas.canvas_width(src) as i64, ch: canvas.canvas_height(src) as i64, src: src as u64,
+            sig: glass_look.params_sig(p) }
+    }
+}
+
+fn same_view(a: *mut View, b: *mut View) -> bool {
+    unsafe {
+        return (*a).x == (*b).x && (*a).y == (*b).y && (*a).w == (*b).w && (*a).h == (*b).h && (*a).cw == (*b).cw &&
+        (*a).ch == (*b).ch && (*a).src == (*b).src && (*a).sig == (*b).sig
+    }
+}
+
+fn pane_area(v: *mut View) -> glass_area.Area {
+    unsafe {
+        return glass_area.area_new((*v).x, (*v).y, (*v).x + (*v).w, (*v).y + (*v).h)
+    }
+}
+
+// The whole backdrop region, canvas pixels, not cut at the canvas edge.
+fn region_of(v: *mut View) -> glass_area.Area {
+    unsafe {
+        let x: i64 = (*v).x - (*v).pad
+        let y: i64 = (*v).y - (*v).pad
+        return glass_area.area_new(x, y, x + ((*v).ssw << (*v).flog), y + ((*v).ssh << (*v).flog))
+    }
+}
+
+fn glass_new() -> Glass {
+    return Glass { shape_ok: false, sw: 0, sh: 0, srad: 0, ssig: 0,
+        cov: glass_mem.mem_new(), ov: glass_mem.mem_new(), dxy: glass_mem.mem_new(), span: glass_mem.mem_new(),
+        res_ok: false, at: view_none(), res: glass_mem.mem_new(), seen: glass_area.area_none(),
+        back: glass_mem.mem_new(), raw: glass_mem.mem_new(), sharp: glass_mem.mem_new(), sm: glass_mem.mem_new(),
+        work: glass_mem.mem_new(), tmp: glass_mem.mem_new(), cols: glass_mem.mem_new(), vrow: glass_mem.mem_new(),
+        xt: glass_mem.mem_new(), cold: 0, hits: 0, changed: glass_area.area_none(), ph: [0; 5] }
+}
+
+fn glass_free(g: *mut Glass) {
+    unsafe {
+        glass_mem.mem_drop(&(*g).cov)
+        glass_mem.mem_drop(&(*g).ov)
+        glass_mem.mem_drop(&(*g).dxy)
+        glass_mem.mem_drop(&(*g).span)
+        glass_mem.mem_drop(&(*g).res)
+        glass_mem.mem_drop(&(*g).back)
+        glass_mem.mem_drop(&(*g).raw)
+        glass_mem.mem_drop(&(*g).sharp)
+        glass_mem.mem_drop(&(*g).sm)
+        glass_mem.mem_drop(&(*g).work)
+        glass_mem.mem_drop(&(*g).tmp)
+        glass_mem.mem_drop(&(*g).cols)
+        glass_mem.mem_drop(&(*g).vrow)
+        glass_mem.mem_drop(&(*g).xt)
+        (*g).shape_ok = false
+        (*g).res_ok = false
+    }
+}
+
+// Forget the cached pane (a theme change, a new backdrop you know about).
+fn glass_invalidate(g: *mut Glass) {
+    unsafe {
+        (*g).res_ok = false
+    }
+}
+
+// Is there a finished pane (and the backdrop it was made from)?
+fn glass_ready(g: *mut Glass) -> bool { unsafe { return (*g).res_ok } }
+fn glass_cold(g: *mut Glass) -> usize { unsafe { return (*g).cold } }
+fn glass_hits(g: *mut Glass) -> usize { unsafe { return (*g).hits } }
+fn glass_changed(g: *mut Glass) -> glass_area.Area { unsafe { return (*g).changed } }
+fn glass_phase_ns(g: *mut Glass, i: usize) -> i64 { unsafe { return (*g).ph[i] } }
+
+fn glass_alloc_bytes(g: *mut Glass) -> usize {
+    unsafe {
+        return (*g).cov.cap + (*g).ov.cap + (*g).dxy.cap + (*g).span.cap + (*g).res.cap + (*g).back.cap + (*g).raw.cap +
+        (*g).sharp.cap + (*g).sm.cap + (*g).work.cap + (*g).tmp.cap + (*g).cols.cap + (*g).vrow.cap + (*g).xt.cap
+    }
+}
+
+// Did the damage of this frame touch the backdrop of the last pane?
+// (true = recompute; false = `HINT_SAME` is safe.) Full damage or no
+// pane yet -> true.
+fn glass_backdrop_dirty(g: *mut Glass, d: *mut damage.Damage, cw: usize, ch: usize) -> bool {
+    unsafe {
+        if !(*g).res_ok || damage.dmg_is_full(d) {
+            return true
+        }
+        var rects: [i64; 16] = [0; 16]
+        let n: usize = damage.dmg_rects(d, cw, ch, &rects)
+        var i: usize = 0
+        while i < n {
+            let r: glass_area.Area = glass_area.area_new(rects[i * 4], rects[i * 4 + 1], rects[i * 4 + 2], rects[i * 4 + 3])
+            if !glass_area.is_empty(glass_area.cut(r, (*g).seen)) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}

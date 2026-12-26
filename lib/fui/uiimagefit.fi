@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/uiimagefit.fi -- A LARGE PICTURE THAT IS DRAWN EVERY FRAME: scaled once to the size of its box, then copied row by row.
+// Sampling a photo behind a whole window costs more than everything that stands on it.
+import std.rt
+import paint.canvas
+import fui.painter
+import fui.uiimage
+
+export { Fit, fit_new, fit_to, fit_draw }
+
+const OCTETS: usize = 4 // R G B A
+
+struct Fit {
+    view: uiimage.Image, // the scaled copy; no pixels until fit_to
+    solid: bool, // no transparent pixel: rows may replace what is under them
+}
+
+fn fit_new() -> Fit {
+    return Fit { view: uiimage.image_new(), solid: false }
+}
+
+// The copy of `im` for a box of w x h with this fit mode (uiimage.FIT_*). Does nothing while the size stays. false: out of memory.
+fn fit_to(f: *mut Fit, im: *mut uiimage.Image, w: usize, h: usize, mode: u32) -> bool {
+    unsafe {
+        let old: *mut uiimage.Image = &(*f).view
+        if (*old).px != 0 {
+            if (*old).w == w && (*old).h == h {
+                return true
+            }
+            rt.heap_free((*old).px, (*old).w * (*old).h * OCTETS)
+        }
+        (*f).view = uiimage.image_wrap(rt.heap_alloc(w * h * OCTETS), w, h, 0)
+        if (*f).view.px == 0 {
+            return false
+        }
+        (*f).solid = resample(im, (*f).view.px, w, h, mode)
+        return true
+    }
+}
+
+// Writes the picture as it looks in the box; true when every pixel is opaque.
+fn resample(im: *mut uiimage.Image, dst: u64, w: usize, h: usize, mode: u32) -> bool {
+    var at: uiimage.Place = uiimage.Place { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    uiimage.image_fit(im, 0.0, 0.0, w as f64, h as f64, mode, &at.x, &at.y, &at.w, &at.h)
+    var solid: bool = true
+    var y: usize = 0
+    while y < h {
+        var x: usize = 0
+        while x < w {
+            let col: u32 = uiimage.sample_at(im, &at, x as i64, y as i64)
+            uiimage.store_rgba(dst + ((y * w + x) * OCTETS) as u64, col)
+            if col >> 24 != 255 as u32 { solid = false }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return solid
+}
+
+// The copy at (x, y).
+fn fit_draw(z: *mut painter.Painter, f: *mut Fit, x: f64, y: f64) {
+    unsafe {
+        let im: *mut uiimage.Image = &(*f).view
+        let cv: *mut canvas.Canvas = painter.painter_canvas(z)
+        if (*f).solid && x >= 0.0 && y >= 0.0 && (x as usize) as f64 == x && (y as usize) as f64 == y && copyable(cv) {
+            copy_rows(cv, im, x as usize, y as usize)
+            return
+        }
+        uiimage.image_draw_rect(z, im, x, y, (*im).w as f64, (*im).h as f64, 0 as u32)
+    }
+}
+
+fn copyable(cv: *mut canvas.Canvas) -> bool {
+    return canvas.canvas_gpu(cv) == 0 && canvas.canvas_mode_normal(cv) && canvas.canvas_clip_whole(cv)
+}
+
+fn copy_rows(cv: *mut canvas.Canvas, im: *mut uiimage.Image, x: usize, y: usize) {
+    unsafe {
+        let line: usize = canvas.canvas_width(cv)
+        var x0: usize = x
+        var y0: usize = y
+        var x1: usize = x + (*im).w
+        var y1: usize = y + (*im).h
+        if x1 > line { x1 = line }
+        if y1 > canvas.canvas_height(cv) { y1 = canvas.canvas_height(cv) }
+        canvas.canvas_clip_pixels(cv, &x0, &y0, &x1, &y1)
+        while x0 < x1 && y0 < y1 {
+            let dst: u64 = canvas.canvas_pixels(cv) as u64 + ((y0 * line + x0) * OCTETS) as u64
+            let src: u64 = (*im).px + ((y0 - y) * (*im).stride + (x0 - x) * OCTETS) as u64
+            rt.mem_copy(dst, src, (x1 - x0) * OCTETS)
+            y0 = y0 + 1
+        }
+    }
+}

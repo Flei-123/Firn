@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/glass/glass_blur.fi -- box blur (three passes, running sums) and the exact Gaussian
+// Part of fui.glass; callers outside this folder go through lib/fui/glass.fi (see lib/fui/glass/README.md).
+
+import fui.glass.glass_mem
+
+//
+// Horizontal pass with a running sum (SWAR). `src` != `dst`. The edge
+// value continues past the rim.
+fn box_h(src: u64, dst: u64, w: i64, h: i64, r: i64) {
+    let n: i64 = 2 * r + 1
+    let inv: u64 = ((65536 + n / 2) / n) as u64
+    var y: i64 = 0
+    while y < h {
+        let row: u64 = src + (y * w * 4) as u64
+        let out: u64 = dst + (y * w * 4) as u64
+        var sum: u64 = glass_mem.expand(glass_mem.ld32(row)) * ((r + 1) as u64)
+        var j: i64 = 1
+        while j <= r {
+            var q: i64 = j
+            if q > w - 1 { q = w - 1 }
+            sum = sum + glass_mem.expand(glass_mem.ld32(row + (q * 4) as u64))
+            j = j + 1
+        }
+        var x: i64 = 0
+        // left part: the window still reaches past the left edge
+        while x < w {
+            glass_mem.st32(out + (x * 4) as u64, glass_mem.mean_px(sum, inv))
+            var rr: i64 = x + r + 1
+            if rr > w - 1 { rr = w - 1 }
+            var ll: i64 = x - r
+            if ll < 0 { ll = 0 }
+            sum = sum + glass_mem.expand(glass_mem.ld32(row + (rr * 4) as u64)) -
+            glass_mem.expand(glass_mem.ld32(row + (ll * 4) as u64))
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// Vertical pass, row by row (cache friendly): one running sum per column.
+// `cols` = w * 8 octets of scratch.
+fn box_v(src: u64, dst: u64, cols: u64, w: i64, h: i64, r: i64) {
+    let n: i64 = 2 * r + 1
+    let inv: u64 = ((65536 + n / 2) / n) as u64
+    let st: i64 = w * 4
+    var x: i64 = 0
+    while x < w {
+        glass_mem.st64(cols + (x * 8) as u64, glass_mem.expand(glass_mem.ld32(src + (x * 4) as u64)) * ((r + 1) as u64))
+        x = x + 1
+    }
+    var j: i64 = 1
+    while j <= r {
+        var q: i64 = j
+        if q > h - 1 { q = h - 1 }
+        let row: u64 = src + (q * st) as u64
+        x = 0
+        while x < w {
+            let c: u64 = cols + (x * 8) as u64
+            glass_mem.st64(c, glass_mem.ld64(c) + glass_mem.expand(glass_mem.ld32(row + (x * 4) as u64)))
+            x = x + 1
+        }
+        j = j + 1
+    }
+    var y: i64 = 0
+    while y < h {
+        var below: i64 = y + r + 1
+        if below > h - 1 { below = h - 1 }
+        var top: i64 = y - r
+        if top < 0 { top = 0 }
+        let rb: u64 = src + (below * st) as u64
+        let rt_: u64 = src + (top * st) as u64
+        let out: u64 = dst + (y * st) as u64
+        x = 0
+        while x < w {
+            let c: u64 = cols + (x * 8) as u64
+            let s: u64 = glass_mem.ld64(c)
+            glass_mem.st32(out + (x * 4) as u64, glass_mem.mean_px(s, inv))
+            glass_mem.st64(c, s + glass_mem.expand(glass_mem.ld32(rb + (x * 4) as u64)) -
+                glass_mem.expand(glass_mem.ld32(rt_ + (x * 4) as u64)))
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// THREE box passes per direction ~ a Gaussian (sigma^2 = 3 * ((2r+1)^2 - 1) / 12).
+// `tmp` = w*h*4, `cols` = w*8 octets of scratch. Result in `px`.
+fn blur_box_raw(px: u64, tmp: u64, cols: u64, w: i64, h: i64, r: i64) {
+    if r <= 0 || w <= 0 || h <= 0 {
+        return
+    }
+    var rr: i64 = r
+    if rr > 60 { rr = 60 }
+    box_h(px, tmp, w, h, rr)
+    box_h(tmp, px, w, h, rr)
+    box_h(px, tmp, w, h, rr)
+    box_v(tmp, px, cols, w, h, rr)
+    box_v(px, tmp, cols, w, h, rr)
+    box_v(tmp, px, cols, w, h, rr)
+}
+
+// Public: blur a free-standing premultiplied RGBA buffer (w*h*4). Needs
+// its own scratch (allocated and freed here -- use the Glass for hot paths).
+fn blur_box(px: *mut u8, w: usize, h: usize, r: i64) -> bool {
+    unsafe {
+        var t: glass_mem.Mem = glass_mem.mem_new()
+        var c: glass_mem.Mem = glass_mem.mem_new()
+        if !glass_mem.mem_need(&t, w * h * 4) || !glass_mem.mem_need(&c, w * 8) {
+            glass_mem.mem_drop(&t)
+            glass_mem.mem_drop(&c)
+            return false
+        }
+        blur_box_raw(px as u64, t.p, c.p, w as i64, h as i64, r)
+        glass_mem.mem_drop(&t)
+        glass_mem.mem_drop(&c)
+        return true
+    }
+}
+
+// ------------------------------------------------------------ THE EXACT GAUSSIAN
+//
+// Separable, kernel in 16 bit fixed point (weights sum to 65536), the edge
+// value continues. O(taps) per pixel: the reference and the "exact" mode;
+// the box blur above is what the hot path uses.
+fn gauss_expf(x: f64) -> f64 {
+    // e^-x for x >= 0 via halving and a Taylor series
+    if x <= 0.0 {
+        return 1.0
+    }
+    var k: i64 = 0
+    var v: f64 = x
+    while v > 0.5 {
+        v = v * 0.5
+        k = k + 1
+    }
+    var t: f64 = 1.0 - v + v * v * 0.5 - v * v * v / 6.0 + v * v * v * v / 24.0 -
+    v * v * v * v * v / 120.0
+    while k > 0 {
+        t = t * t
+        k = k - 1
+    }
+    return t
+}
+
+// Kernel weights for sigma into `wt` (cap 129 entries), returns the radius.
+fn gauss_kernel(sigma: f64, wt: *mut [i64; 129]) -> i64 {
+    unsafe {
+        var rad: i64 = (sigma * 3.0 + 0.999) as i64
+        if rad < 1 { rad = 1 }
+        if rad > 64 { rad = 64 }
+        var tot: f64 = 0.0
+        var i: i64 = 0 - rad
+        var fw: [f64; 129] = [0.0; 129]
+        while i <= rad {
+            let v: f64 = gauss_expf((i * i) as f64 / (2.0 * sigma * sigma))
+            fw[(i + rad) as usize] = v
+            tot = tot + v
+            i = i + 1
+        }
+        var sum: i64 = 0
+        i = 0
+        while i <= 2 * rad {
+            let q: i64 = (fw[i as usize] / tot * 65536.0 + 0.5) as i64
+            (*wt)[i as usize] = q
+            sum = sum + q
+            i = i + 1
+        }
+        (*wt)[rad as usize] = (*wt)[rad as usize] + (65536 - sum)
+        return rad
+    }
+}
+
+fn gauss_pass(src: u64, dst: u64, w: i64, h: i64, rad: i64, wt: *mut [i64; 129], vert: bool) {
+    unsafe {
+        var y: i64 = 0
+        while y < h {
+            var x: i64 = 0
+            while x < w {
+                var c: i64 = 0
+                while c < 4 {
+                    var acc: i64 = 0
+                    var k: i64 = 0 - rad
+                    while k <= rad {
+                        var sx: i64 = x
+                        var sy: i64 = y
+                        if vert { sy = y + k } else { sx = x + k }
+                        if sx < 0 { sx = 0 }
+                        if sy < 0 { sy = 0 }
+                        if sx > w - 1 { sx = w - 1 }
+                        if sy > h - 1 { sy = h - 1 }
+                        acc = acc + (glass_mem.ld8(src + ((sy * w + sx) * 4 + c) as u64) as i64) * (*wt)[(k + rad) as usize]
+                        k = k + 1
+                    }
+                    glass_mem.st8(dst + ((y * w + x) * 4 + c) as u64, ((acc + 32768) >> 16) as u32)
+                    c = c + 1
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+}
+
+// Public: true Gaussian blur of a premultiplied RGBA buffer, result in `px`.
+fn blur_gauss(px: *mut u8, w: usize, h: usize, sigma: f64) -> bool {
+    unsafe {
+        if sigma <= 0.0 {
+            return true
+        }
+        var t: glass_mem.Mem = glass_mem.mem_new()
+        if !glass_mem.mem_need(&t, w * h * 4) {
+            return false
+        }
+        var wt: [i64; 129] = [0; 129]
+        let rad: i64 = gauss_kernel(sigma, &wt)
+        gauss_pass(px as u64, t.p, w as i64, h as i64, rad, &wt, false)
+        gauss_pass(t.p, px as u64, w as i64, h as i64, rad, &wt, true)
+        glass_mem.mem_drop(&t)
+        return true
+    }
+}

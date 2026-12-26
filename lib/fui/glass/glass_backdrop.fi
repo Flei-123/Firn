@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/glass/glass_backdrop.fi -- what lies behind a pane: the kept copy, its shrunk and blurred versions
+// Part of fui.glass; callers outside this folder go through lib/fui/glass.fi (see lib/fui/glass/README.md).
+//
+// WHY A COPY AND NOT A FINGERPRINT. A partial repaint paints only the damaged rectangle; around it the canvas still shows
+// the finished frame, with the pane itself in it. Those pixels are not backdrop. So only the freshly painted area is read,
+// compared with the copy, and the copy answers for everything else. The comparison also says WHERE the backdrop changed,
+// and only that part is shrunk, blurred and composed again.
+
+import std.rt
+import paint.canvas
+import fui.glass.glass_area
+import fui.glass.glass_blur
+import fui.glass.glass_mem
+import fui.glass.glass_look
+import fui.glass.glass_state
+
+const BOX_PASSES: i64 = 3
+const LANES_ONE: u64 = 0x0001000100010001
+const LOW_WORD: u64 = 0xFFFFFFFF
+const LANE_PAIR: u64 = 0x00FF00FF
+
+// Bring the copy up to date from the canvas inside `fresh`. Returns the canvas pixels that changed (empty = nothing did).
+fn capture(g: *mut glass_state.Glass, src: *mut canvas.Canvas, fresh: glass_area.Area, hint: usize) -> glass_area.Area {
+    unsafe {
+        let base: u64 = canvas.canvas_pixels(src) as u64
+        let cw: i64 = (*g).at.cw
+        if !(*g).res_ok || hint == glass_look.HINT_CHANGED {
+            copy_rows(g, base, cw, (*g).seen)
+            return (*g).seen
+        }
+        if hint == glass_look.HINT_SAME {
+            return glass_area.area_none()
+        }
+        let look: glass_area.Area = glass_area.cut((*g).seen, fresh)
+        let diff: glass_area.Area = difference(g, base, cw, look)
+        copy_rows(g, base, cw, diff)
+        return diff
+    }
+}
+
+fn back_ptr(g: *mut glass_state.Glass, x: i64, y: i64) -> u64 {
+    unsafe {
+        return (*g).back.p + (((y - (*g).seen.y0) * ((*g).seen.x1 - (*g).seen.x0) + x - (*g).seen.x0) * 4) as u64
+    }
+}
+
+fn copy_rows(g: *mut glass_state.Glass, base: u64, cw: i64, a: glass_area.Area) {
+    var y: i64 = a.y0
+    while y < a.y1 {
+        rt.mem_copy(back_ptr(g, a.x0, y), base + ((y * cw + a.x0) * 4) as u64, ((a.x1 - a.x0) * 4) as usize)
+        y = y + 1
+    }
+}
+
+// The smallest rectangle around every pixel of `a` that differs from the copy.
+fn difference(g: *mut glass_state.Glass, base: u64, cw: i64, a: glass_area.Area) -> glass_area.Area {
+    var d: glass_area.Area = glass_area.area_none()
+    var y: i64 = a.y0
+    while y < a.y1 {
+        let p: u64 = base + ((y * cw + a.x0) * 4) as u64
+        let q: u64 = back_ptr(g, a.x0, y)
+        let n: i64 = a.x1 - a.x0
+        let first: i64 = first_diff(p, q, n)
+        if first < n {
+            var last: i64 = n - 1
+            while glass_mem.ld32(p + (last * 4) as u64) == glass_mem.ld32(q + (last * 4) as u64) {
+                last = last - 1
+            }
+            d = glass_area.join(d, glass_area.area_new(a.x0 + first, y, a.x0 + last + 1, y + 1))
+        }
+        y = y + 1
+    }
+    return d
+}
+
+// Index of the first of `n` pixels that differs, n if none does. Eight pixels per step: equal rows are the usual case.
+fn first_diff(p: u64, q: u64, n: i64) -> i64 {
+    var i: i64 = 0
+    while i + 8 <= n {
+        let o: u64 = (i * 4) as u64
+        let d: u64 = (glass_mem.ld64(p + o) ^ glass_mem.ld64(q + o)) | (glass_mem.ld64(p + o + 8) ^ glass_mem.ld64(q + o + 8)) |
+        (glass_mem.ld64(p + o + 16) ^ glass_mem.ld64(q + o + 16)) | (glass_mem.ld64(p + o + 24) ^ glass_mem.ld64(q + o + 24))
+        if d != 0 { break }
+        i = i + 8
+    }
+    while i < n && glass_mem.ld32(p + (i * 4) as u64) == glass_mem.ld32(q + (i * 4) as u64) {
+        i = i + 1
+    }
+    return i
+}
+
+// The small pixels that see canvas pixels of `d`. Beyond the canvas its edge pixels continue, so a change AT the edge
+// reaches every small pixel out there.
+fn small_area(v: *mut glass_state.View, seen: glass_area.Area, d: glass_area.Area) -> glass_area.Area {
+    unsafe {
+        let r: glass_area.Area = glass_state.region_of(v)
+        let f: i64 = 1 << (*v).flog
+        var s: glass_area.Area = glass_area.area_new((d.x0 - r.x0) / f, (d.y0 - r.y0) / f, (d.x1 - r.x0 + f - 1) / f, (d.y1 - r.y0 + f - 1) / f)
+        if d.x0 <= seen.x0 { s.x0 = 0 }
+        if d.y0 <= seen.y0 { s.y0 = 0 }
+        if d.x1 >= seen.x1 { s.x1 = (*v).ssw }
+        if d.y1 >= seen.y1 { s.y1 = (*v).ssh }
+        return glass_area.cut(s, whole_small(v))
+    }
+}
+
+fn whole_small(v: *mut glass_state.View) -> glass_area.Area {
+    unsafe {
+        return glass_area.area_new(0, 0, (*v).ssw, (*v).ssh)
+    }
+}
+
+// Shrink the small pixels `s` of the copy into `raw`; with `ring` also into the finer picture for the refraction.
+fn shrink(g: *mut glass_state.Glass, s: glass_area.Area, ring: bool) {
+    unsafe {
+        let v: *mut glass_state.View = &(*g).at
+        if !ring {
+            gather(g, (*v).flog, (*v).ssw, s, (*g).raw.p)
+            return
+        }
+        let fine: glass_area.Area = glass_area.area_new(s.x0 * 2, s.y0 * 2, s.x1 * 2, s.y1 * 2)
+        gather(g, (*v).flog - 1, (*v).ssw * 2, fine, (*g).sharp.p)
+        down2((*g).sharp.p, (*v).ssw * 2, (*g).raw.p, (*v).ssw, s)
+    }
+}
+
+// Box means of f x f canvas pixels into the rows of `dst` (stride `sw`); beyond the canvas its edge pixels continue.
+fn gather(g: *mut glass_state.Glass, flog: i64, sw: i64, s: glass_area.Area, dst: u64) {
+    unsafe {
+        let r: glass_area.Area = glass_state.region_of(&(*g).at)
+        let seen: glass_area.Area = (*g).seen
+        let f: i64 = 1 << flog
+        // the small columns whose pixels all lie on the canvas need no edge test
+        let in0: i64 = glass_area.most(s.x0, (seen.x0 - r.x0 + f - 1) / f)
+        let in1: i64 = glass_area.most(in0, glass_area.least(s.x1, (seen.x1 - r.x0) / f))
+        var j: i64 = s.y0
+        while j < s.y1 {
+            var i: i64 = s.x0
+            while i < s.x1 {
+                if i == in0 && in1 > in0 {
+                    if j * f + r.y0 >= seen.y0 && j * f + f + r.y0 <= seen.y1 {
+                        gather_inner(g, flog, r.x0 + in0 * f, r.y0 + j * f, in1 - in0, dst + ((j * sw + in0) * 4) as u64)
+                        i = in1
+                        if i >= s.x1 { break }
+                    }
+                }
+                glass_mem.st32(dst + ((j * sw + i) * 4) as u64, mean_at_edge(g, seen, flog, r.x0 + i * f, r.y0 + j * f))
+                i = i + 1
+            }
+            j = j + 1
+        }
+    }
+}
+
+fn mean_of(sum: u64, flog: i64) -> u32 {
+    if flog == 0 { return glass_mem.compress(sum) }
+    let shift: u64 = (2 * flog) as u64
+    return glass_mem.compress(((sum + (LANES_ONE << (shift - 1))) >> shift) & glass_mem.LANE)
+}
+
+fn mean_at_edge(g: *mut glass_state.Glass, seen: glass_area.Area, flog: i64, x: i64, y: i64) -> u32 {
+    let f: i64 = 1 << flog
+    var sum: u64 = 0
+    var yy: i64 = 0
+    while yy < f {
+        let sy: i64 = glass_area.least(glass_area.most(y + yy, seen.y0), seen.y1 - 1)
+        var xx: i64 = 0
+        while xx < f {
+            let sx: i64 = glass_area.least(glass_area.most(x + xx, seen.x0), seen.x1 - 1)
+            sum = sum + glass_mem.expand(glass_mem.ld32(back_ptr(g, sx, sy)))
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+    return mean_of(sum, flog)
+}
+
+// `n` small pixels side by side, all of them on the canvas. Two canvas pixels per load: a word holds r b r b and, shifted
+// by 8, g a g a in 16 bit lanes; 8 x 8 octets fit such a lane.
+fn gather_inner(g: *mut glass_state.Glass, flog: i64, x: i64, y: i64, n: i64, dst: u64) {
+    unsafe {
+        var p: u64 = back_ptr(g, x, y)
+        if flog == 0 {
+            rt.mem_copy(dst, p, (n * 4) as usize)
+            return
+        }
+        let f: i64 = 1 << flog
+        let stride: u64 = (((*g).seen.x1 - (*g).seen.x0) * 4) as u64
+        let shift: u64 = (2 * flog) as u64
+        let half: u64 = LANES_ONE << (shift - 1)
+        var i: i64 = 0
+        while i < n {
+            var rb: u64 = 0
+            var ga: u64 = 0
+            var row: u64 = p
+            var yy: i64 = 0
+            while yy < f {
+                var o: u64 = 0
+                while o < (f * 4) as u64 {
+                    let two: u64 = glass_mem.ld64(row + o)
+                    rb = rb + (two & glass_mem.LANE)
+                    ga = ga + ((two >> 8) & glass_mem.LANE)
+                    o = o + 8
+                }
+                row = row + stride
+                yy = yy + 1
+            }
+            let rb1: u64 = (((rb & LOW_WORD) + (rb >> 32) + (half & LOW_WORD)) >> shift) & LANE_PAIR
+            let ga1: u64 = (((ga & LOW_WORD) + (ga >> 32) + (half & LOW_WORD)) >> shift) & LANE_PAIR
+            glass_mem.st32(dst + (i * 4) as u64, (rb1 | (ga1 << 8)) as u32)
+            p = p + (f * 4) as u64
+            i = i + 1
+        }
+    }
+}
+
+// The small pixels `s` of `dst` (stride `dw`) as means of 2 x 2 of `src` (stride `sw` = 2 * dw).
+fn down2(src: u64, sw: i64, dst: u64, dw: i64, s: glass_area.Area) {
+    var j: i64 = s.y0
+    while j < s.y1 {
+        let ra: u64 = src + (2 * j * sw * 4) as u64
+        let rb: u64 = ra + (sw * 4) as u64
+        var i: i64 = s.x0
+        while i < s.x1 {
+            let o: u64 = (i * 8) as u64
+            let sum: u64 = glass_mem.expand(glass_mem.ld32(ra + o)) + glass_mem.expand(glass_mem.ld32(ra + o + 4)) +
+            glass_mem.expand(glass_mem.ld32(rb + o)) + glass_mem.expand(glass_mem.ld32(rb + o + 4))
+            glass_mem.st32(dst + ((j * dw + i) * 4) as u64, mean_of(sum, 1))
+            i = i + 1
+        }
+        j = j + 1
+    }
+}
+
+// Blur and saturate `raw` into `sm` where a change of the small pixels `s` can be seen. Returns the small pixels written.
+fn soften(g: *mut glass_state.Glass, s: glass_area.Area, p: *mut glass_look.Params) -> glass_area.Area {
+    unsafe {
+        let v: *mut glass_state.View = &(*g).at
+        let whole: glass_area.Area = whole_small(v)
+        let far: i64 = BOX_PASSES * (*p).rs
+        var out: glass_area.Area = glass_area.cut(glass_area.grow(s, far), whole)
+        // The box passes repeat the edge pixels of the piece they get, which is right only at the real edge: the piece is
+        // cut `far` wider than the part that is kept.
+        var piece: glass_area.Area = glass_area.cut(glass_area.grow(out, far), whole)
+        if (*p).exact {
+            out = whole
+            piece = whole
+        }
+        let w: i64 = piece.x1 - piece.x0
+        let h: i64 = piece.y1 - piece.y0
+        copy_piece((*g).raw.p, (*v).ssw, piece.x0, piece.y0, (*g).work.p, w, 0, 0, w, h)
+        if (*p).exact {
+            let width: f64 = (2 * (*p).rs + 1) as f64
+            glass_blur.blur_gauss((*g).work.p as *mut u8, w as usize, h as usize, glass_mem.root(3.0 * (width * width - 1.0) / 12.0))
+        } else {
+            glass_blur.blur_box_raw((*g).work.p, (*g).tmp.p, (*g).cols.p, w, h, (*p).rs)
+        }
+        saturate_small((*g).work.p, w * h, (*p).sat)
+        copy_piece((*g).work.p, w, out.x0 - piece.x0, out.y0 - piece.y0, (*g).sm.p, (*v).ssw, out.x0, out.y0, out.x1 - out.x0,
+            out.y1 - out.y0)
+        return out
+    }
+}
+
+fn copy_piece(src: u64, sstride: i64, sx: i64, sy: i64, dst: u64, dstride: i64, dx: i64, dy: i64, w: i64, h: i64) {
+    var y: i64 = 0
+    while y < h {
+        rt.mem_copy(dst + (((dy + y) * dstride + dx) * 4) as u64, src + (((sy + y) * sstride + sx) * 4) as u64, (w * 4) as usize)
+        y = y + 1
+    }
+}
+
+// Saturation on the small buffer: out = luma + (c - luma) * sat / 256.
+fn saturate_small(px: u64, n: i64, sat: i64) {
+    if sat == 256 {
+        return
+    }
+    var i: i64 = 0
+    while i < n {
+        let q: u64 = px + (i * 4) as u64
+        let r: i64 = glass_mem.ld8(q) as i64
+        let g: i64 = glass_mem.ld8(q + 1) as i64
+        let b: i64 = glass_mem.ld8(q + 2) as i64
+        let l: i64 = (r * 54 + g * 183 + b * 19) >> 8
+        var r2: i64 = l + (((r - l) * sat) >> 8)
+        var g2: i64 = l + (((g - l) * sat) >> 8)
+        var b2: i64 = l + (((b - l) * sat) >> 8)
+        if r2 < 0 { r2 = 0 }
+        if g2 < 0 { g2 = 0 }
+        if b2 < 0 { b2 = 0 }
+        let a: i64 = glass_mem.ld8(q + 3) as i64
+        if r2 > a { r2 = a }
+        if g2 > a { g2 = a }
+        if b2 > a { b2 = a }
+        glass_mem.st8(q, r2 as u32)
+        glass_mem.st8(q + 1, g2 as u32)
+        glass_mem.st8(q + 2, b2 as u32)
+        i = i + 1
+    }
+}

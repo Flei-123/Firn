@@ -30,9 +30,39 @@ button.primary { background: var(--accent); border-radius: 8px; transition: 120m
 - **Cascade**: the order of `sheet.fi`: id 10000, class and state 100, kind 1, ancestors count along, later rule wins a tie.
 - **Variables**: `--name: value;` (global, defined top to bottom) and `var(--name, fallback)`, expanded at load time.
 - **Values**: lengths in px (design points), `#rgb #rgba #rrggbb #rrggbbaa`, `rgb()`, `rgba()`, `transparent`, a few names, **theme roles** (`accent`, `surface`, `text`, `muted`, ... so a theme switch still restyles), `linear-gradient(<angle>|to <side>, c0, c1)` (two stops), times in `ms`/`s`, angles in `deg`.
-- **Properties**: `background`, `color`, `border` / `border-color` / `border-width`, `border-radius`, `padding` (1 or 2 values) / `padding-x` / `padding-y`, `opacity`, `box-shadow` (x is ignored: shadows are vertical), `glow` (extension: `<colour> [x% y% rx% ry% k%]`), `font-size`, `font-weight`, `font-style`, `font-family` (aliases registered with `fss_load.font_family`), `letter-spacing`, `line-height`, `text-align`, `text-shadow`, `width`, `height`, `transition` (`<time> [linear|ease|ease-in|ease-out|ease-in-out|spring]`), `transform` (`translate`, `scale`, `rotate`).
-- **Not there yet**: `margin`, `gap`, `flex`, `grid` (layout stays in `lay.fi`/`flex.fi` calls, `Style` has no such fields), `@keyframes` (use `fui.keyframes`), `!important`.
+- **Properties**: `background`, `color`, `border` / `border-color` / `border-width`, `border-radius`, `padding` / `padding-x` / `padding-y`, `opacity`, `box-shadow` (x is ignored: shadows are vertical), `glow` (extension: `<colour> [x% y% rx% ry% k%]`), `font-size`, `font-weight`, `font-style`, `font-family` (aliases registered with `fss_load.font_family`), `letter-spacing`, `line-height`, `text-align`, `text-shadow`, `width`, `height`, `transition` (`<time> [linear|ease|ease-in|ease-out|ease-in-out|spring]`), `transform` (`translate`, `scale`, `rotate`).
+- **Layout**: `display: flex | grid | block`, `flex-direction`, `flex-wrap`, `justify-content`, `align-items`, `align-self`, `gap` / `row-gap` / `column-gap`, `flex` / `flex-grow` / `flex-shrink`, `grid-template-columns` (px, `fr`, `auto`, `repeat(n, ..)`, up to 8), `grid-area: <row> / <column>`, `margin` and `padding` (1 to 4 values and per side), `min-width` / `max-width` / `min-height` / `max-height`, `overflow: visible | hidden`. The sheet wins over the program where it names a value; when the rule goes, the program's value is back (`tools/fui/sheetlayout_main.fi`).
+- **Glass**: `backdrop-filter`, see below.
+- **Not there yet**: `@keyframes` (use `fui.keyframes`), `!important`, `box-shadow: inset`, `position`, `calc()`.
 - **Errors**: `line:col: message 'name'` (`fss_report`), the broken rule is skipped, the rest loads. 
+
+## Glass: one line on any box
+
+```css
+.card { backdrop-filter: blur(24px) saturate(1.6); background: rgba(20, 32, 56, 0.6); border: 1px solid rgba(205, 228, 255, 0.24); border-radius: 18px; }
+```
+
+The same from code: `lay.glass(a, node, 24, theme_or_hex_tint, 153)` (blur in px, tint, its alpha 0..255). `backdrop-filter: acrylic | mica | liquid` takes the look of the theme instead of numbers and follows the theme's `glass` level.
+
+- `background` is the tint. Give it an alpha, an opaque one hides the glass. Gradients work.
+- **Without transparency** (the system asks for less of it) the box shows its tint opaque. Nothing to do in the app.
+- **On a GPU canvas** the pane is made on the CPU and costs a read-back: the same pixels, slower.
+- **One way**: menu, dialog, title bar, tooltip and your box all draw through `lib/fui/glasspane.fi`. There are no fixed places; a pane is found again by where it is and how it looks. `tools/fui/check_glass.sh` is red when a second way appears.
+- **Cost**: an unchanged backdrop is not blurred again. After a change only the changed area plus the reach of the blur is. A partial repaint gives the same pixels as a whole one (`tools/fui/boxglass_main.fi`).
+- **Limits**: a box inside a turned or scaled group, or in a group with `opacity`, blurs what lies at its untransformed place. One radius for all corners when the tint is a gradient, one colour for all sides of a border.
+
+## A page like HTML
+
+`lib/fui/el.fi` opens elements by class name, everything else is in the sheet:
+
+```
+el.button(a, "tile", on_open)
+el.svg(a, "big", ICON)
+el.text(a, "name", "Documents")
+el.close(a)
+```
+
+`el.open / button / close / empty / text / svg / photo / meter`. Text and `svg` with `currentColor` take their `color` from the sheet, a photo fills its box (`object-fit: cover`). The whole example is `examples/fui_apps/explorer`: a file explorer in glass, two pages, one stylesheet. As in HTML, a transparent layer over the page takes the pointer: keep it as small as what it shows (`align-self: flex-end`).
 
 ## How it fits the app
 
@@ -49,7 +79,7 @@ fn main(start: u64) -> i32 {
 ```
 
 - **No runtime parsing in the frame.** `load` turns the text into `sheet` rules once; the frame only resolves rules like before. The scene memo fingerprints the rule bytes, so a changed rule restyles exactly the nodes that match.
-- **Hot reload**: `attach` reserves the rule range of the file plus 16 spare slots at a fixed position in the app's sheet (indices of other rules stay valid). `fss_live.live_poll` runs from the app's wake tick every 250 ms, the watcher only fires after a write has settled. A file with errors is reported and the previous look stays. Source changes (layout code) go through `fui dev` (rebuild + restart); `firn run --watch` is not implemented here.
+- **Hot reload**: `attach` reserves the rule range of the file plus 16 spare slots at a fixed position in the app's sheet (indices of other rules stay valid). `fss_live.live_poll` runs from the app's wake tick every 250 ms and looks again 30 ms after it saw a change: a file counts when two looks agree. Errors go to stderr as `line:col: message`. Measured in a real window with the explorer example at 1920x1080 (`tools/fui/sheetreload.py`, server load 64): 474 and 538 ms from the save to the changed pixel (medians of two runs of 10). A file with errors is reported and the previous look stays. Source changes (layout code) go through `fui dev` (rebuild + restart); `firn run --watch` is not implemented here.
 - **Parser reuse**: `css.tok` (the Certus tokenizer, GC-free) is reused. `css.cv` was not: it builds `gc class` trees over the browser DOM string chains, which is the opposite of cold-start friendly; the statement scan, the value atoms and the property map are small (2663 lines for everything including live reload and glue, against 6982 lines of tok + cv + sel + cascade of the browser engine).
 
 ## Measurements (this server, release-fast, load was high, so only ratios are meaningful)
@@ -107,7 +137,7 @@ The first run of the demo (no floor) failed at 13 of 170 sizes (step 100) and su
 
 ## Open
 
-- margin / gap / flex properties (needs fields in `Style` or `Decl`), `@keyframes`, `firn run --watch`.
+- `@keyframes`, `firn run --watch`.
 - OS level minimum window size per backend.
 - Animation and reduced-motion probes for the toggle family.
 - FleiLauncher rebuilt with one `.fss`, the five one-line design changes with screenshots, golden screenshots of the sheet look, a64/WASM/wine samples: not done in this run.

@@ -20,6 +20,7 @@ folder does not import the files here.
 | `scene_visibility.fi` | hidden, gone, clipped and faded nodes |
 | `scene_geometry.fi` | view, rectangles, custom painters, geometry getters |
 | `scene_cascade.fi` | style pass |
+| `scene_sheetlayout.fi` | layout values of the stylesheet onto the node, and the program's values back when they go |
 | `scene_measuring.fi` | measure pass |
 | `scene_flexitems.fi` | flex items built from measured children |
 | `scene_gridlayout.fi` | grid measure and layout |

@@ -31,7 +31,7 @@ app.textarea | A text field with several lines. | let note: usize = app.textarea
 @ tools/fui/golden/grid-light.png
 app.column | A box that stacks its children; close it with end. | app.column(a); app.end(a)
 app.row | A box that puts its children side by side. | app.row(a); app.end(a)
-+ app.end app.open_box app.open_kind_box app.set_width
++ app.end app.open_box app.open_kind_box app.set_width app.style_node
 app.grid_box | A box for appctl.grid_cell placement. | app.grid_box(a); app.end(a)
 appctl.grid | A grid from column and row templates. | let g: usize = appctl.grid(a, "1fr 1fr", "auto"); app.end(a)
 + appctl.grid_cell appctl.grid_gap appctl.grid_pad appctl.grid_rtl appctl.grid_name

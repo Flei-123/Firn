@@ -48,6 +48,15 @@ if sh tools/fui/check_focus_ring.sh "$W/ringprobe" > /dev/null; then
     exit 1
 fi
 
+echo "== 0. GLASS HAS ONE WAY =="
+sh tools/fui/check_glass.sh
+mkdir -p "$W/glassprobe/lib/fui"
+echo '    let shown: bool = glass.glass_draw(&g, cv, 0.0, 0.0, w, h, 0.0, &p)' > "$W/glassprobe/lib/fui/own_pane.fi"
+if sh tools/fui/check_glass.sh "$W/glassprobe" > /dev/null; then
+    echo "  glass check accepts a pane past glasspane -- it has no teeth"
+    exit 1
+fi
+
 echo "== 0. MODULE NAMES SAY WHAT A FILE DOES =="
 sh tools/fui/check_module_names.sh
 mkdir -p "$W/nameprobe/lib/fui" "$W/nameprobe/tools/fui"
@@ -332,6 +341,13 @@ echo "== 14c. GLASS ON THE SURFACES: tooltip, title bar, modal, menu (glasspane.
 "$W/glasspane" check
 "$FIRNC" --opt-level=release-fast -o "$W/glasspane_fast" tools/fui/glasspane_main.fi
 "$W/glasspane_fast" bench
+# glass on ANY box (backdrop-filter in the sheet, lay.glass): blurred, kept while nothing changes behind it, a partial repaint
+# equals a whole one, opaque without transparency; then the pictures of all of them
+build boxglass
+"$W/boxglass" check
+"$FIRNC" --opt-level=release-fast -o "$W/boxglass_fast" tools/fui/boxglass_main.fi
+"$W/boxglass_fast" bench
+FIRNC="$FIRNC" sh tools/fui/glass_golden.sh
 
 echo "== 14d. FUZZ + SOAK: 100000 random events into a real window, memory stable (fuzz_main.fi) =="
 "$FIRNC" --opt-level=release-fast -o "$W/fuzz" tools/fui/fuzz_main.fi
@@ -2190,6 +2206,13 @@ echo "== FSS (lib/fui/fss): demo shot, resize sweep 400..2000 x 300..1200, inter
 "$FIRNC" --opt-level=dev -o "$W/interact" tools/fui/interact_main.fi
 "$W/interact" || { echo "  widget interaction audit failed"; exit 1; }
 echo "  fss demo shot, resize sweep, interaction audit   OK"
+build sheetlayout
+"$W/sheetlayout"
+# the explorer example: both pages, then a saved stylesheet in the running window (SKIP without Xvfb)
+"$FIRNC" --opt-level=release-fast -o "$W/explorer" examples/fui_apps/explorer/main.fi
+"$W/explorer" --shot "$W/explorer.png"
+"$W/explorer" --view folder --shot "$W/explorer_folder.png"
+python3 tools/fui/sheetreload.py "$W/explorer" examples/fui_apps/explorer/explorer.fss
 
 echo
 echo "== DESIGN LINT (r578): lint self-test + examples/fui_apps must be clean =="
