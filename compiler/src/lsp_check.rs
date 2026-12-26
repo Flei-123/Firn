@@ -23,7 +23,7 @@ pub fn check_buffer(real_path: &str, src: &str) -> Option<Vec<Finding>> {
     let temp = temp_beside(real_path)?;
     std::fs::write(&temp, src).ok()?;
     let output = Command::new(exe)
-        .arg("--emit=fir-raw")
+        .arg("check")
         .arg("--diag=json")
         .arg(&temp)
         .stdin(Stdio::null())
