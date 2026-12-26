@@ -52,6 +52,18 @@ for compiler in "$FIRNC" "$FIRNC1"; do
     grep -A1 '^error\[F[0-9]*\]: .* is only allowed' "$WORK/log" | grep -v '^--$' >"$WORK/raw.$name"
     rawfiles+=("$WORK/raw.$name")
 done
+lendfiles=()
+for compiler in "$FIRNC" "$FIRNC1"; do
+    name=$(basename "$compiler")
+    "$compiler" "${OWN_FILES[@]}" "$D/lend.fi" -o "$WORK/out" >"$WORK/log" 2>&1
+    check "raw pointer lent, mode error ($name)" 5 "$(grep -c '^error\[F[0-9]*\]: lending a raw pointer' "$WORK/log")"
+    grep -A1 '^error\[F[0-9]*\]: lending' "$WORK/log" | grep -v '^--$' >"$WORK/lend.$name"
+    lendfiles+=("$WORK/lend.$name")
+    "$compiler" "${OWN_FILES[@]}" "$D/lend_wrapped.fi" -o "$WORK/out" >"$WORK/log" 2>&1
+    check "vouched and safe lends ($name)" 0 "$?"
+    check "vouched and safe lends run ($name)" 51 "$("$WORK/out" >/dev/null 2>&1; echo $?)"
+done
+check "twin lend texts and positions" "$(md5sum <"${lendfiles[0]}")" "$(md5sum <"${lendfiles[1]}")"
 check "twin raw pointer texts and positions" "$(md5sum <"${rawfiles[0]}")" "$(md5sum <"${rawfiles[1]}")"
 check "outside, mode off" 0 "$(build --unsafe=off "$D/outside.fi")"
 check "outside, mode off is quiet" 0 "$(grep -c 'warning\[' "$WORK/log")"

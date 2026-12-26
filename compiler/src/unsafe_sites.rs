@@ -39,6 +39,25 @@ impl Checker<'_> {
         }
     }
 
+    /// `arg` goes to a parameter that reaches through it without `unsafe`, so a
+    /// raw pointer has to be vouched for here.
+    pub(crate) fn require_unsafe_lend(&mut self, arg: &Expr) {
+        let ty = self.expr_types.get(arg.id as usize).cloned().unwrap_or(Type::Error);
+        let raw = matches!(ty, Type::Ptr { reference: false, .. }) && !crate::gc::is_gc_ptr(&ty);
+        if raw && !self.lends(arg) && !crate::opexpand::is_generated_place(arg) {
+            self.require_unsafe(arg.span, crate::unsafety::LEND_SITE);
+        }
+    }
+
+    /// The parameters of `callee` whose pointer type hides that they are lent.
+    pub(crate) fn require_unsafe_lent_params(&mut self, callee: &str, args: &[Expr]) {
+        for (i, a) in args.iter().enumerate() {
+            if crate::unsafety::is_lent_param(callee, i) {
+                self.require_unsafe_lend(a);
+            }
+        }
+    }
+
     /// `operand as T` where one side is a raw pointer. A cast whose target type
     /// has no position was written by the compiler (`unsafety::generated_type`).
     pub(crate) fn require_unsafe_cast(&mut self, operand: &Expr, types: (&Type, &Type), target: &TypeExpr, span: Span) {
@@ -62,10 +81,10 @@ impl Checker<'_> {
         }
     }
 
-    /// Is the address `e` stands for known to be good: `&x`, or a lent
+    /// Is the address `e` stands for known to be good: `&x`, `inout x`, or a lent
     /// parameter as it was passed in?
     pub(crate) fn lends(&self, e: &Expr) -> bool {
-        matches!(e.kind, ExprKind::Unary(UnOp::AddrOf, _)) || self.is_borrowed(e)
+        matches!(e.kind, ExprKind::Unary(UnOp::AddrOf | UnOp::InoutOf, _)) || self.is_borrowed(e)
     }
 
     /// Is `e` the bare name of a lent parameter (`Param::borrows`)? A copy of it

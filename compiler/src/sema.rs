@@ -737,6 +737,7 @@ impl<'a> Checker<'a> {
             if crate::unsafety::is_marked(f.body.span) {
                 crate::unsafety::register_fn(&f.name);
             }
+            crate::unsafety::register_lent_params(&f.name, f.params.iter().map(crate::ast::Param::borrows).collect());
             crate::privacy::note_method(&f.name, f.span);
             crate::deprecation::register(f);
             self.fns.insert(f.name.clone(), FnSig { params, ret });
@@ -3351,6 +3352,7 @@ constants declared before it, and '+ - * /'"
                 }
             }
         }
+        self.require_unsafe_lent_params(name, args);
         sig.ret
     }
 
@@ -3364,6 +3366,9 @@ constants declared before it, and '+ - * /'"
             return;
         }
         let t = crate::temp_ref::check_argument(self, a, p).unwrap_or_else(|| self.expr(a, Some(p)));
+        if matches!(p, Type::Ptr { reference: true, .. }) {
+            self.require_unsafe_lend(a);
+        }
         // ROUND 70: the ONE widening of the interpolation (see `fmt_target`).
         if self.widen.contains(&a.id)
             && t.is_concrete_int()
