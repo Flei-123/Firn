@@ -34,6 +34,10 @@ if [ -n "$sumout" ]; then
 fi
 
 echo "== golden programs =="
+# The corpus is frozen with unmarked raw pointer code (sha256), so the later
+# default `--unsafe=error` is turned down for it.
+FROZEN_FLAGS=--unsafe=warn
+
 for f in "$STABLE"/*.fi; do
     base=$(basename "$f" .fi)
     hdr=$(head -1 "$f")
@@ -42,7 +46,7 @@ for f in "$STABLE"/*.fi; do
     for mode in $MODES; do
         checked=$((checked + 1))
         bin="$WORK/$base.$mode"
-        if ! "$FIRNC" --edition=2026 $moves_flag --opt-level="$mode" -o "$bin" "$f" > "$WORK/cerr" 2>&1; then
+        if ! "$FIRNC" --edition=2026 $FROZEN_FLAGS $moves_flag --opt-level="$mode" -o "$bin" "$f" > "$WORK/cerr" 2>&1; then
             report "$base [$mode]: no longer compiles" "$(cat "$WORK/cerr")"
             continue
         fi
@@ -78,7 +82,7 @@ for f in "$STABLE"/levels/*.fi; do
         [ "$mode" = dev ] && flag="--no-opt"
         checked=$((checked + 1))
         bin="$WORK/$base.$mode"
-        if ! "$FIRNC" --edition=2026 $flag -o "$bin" "$f" > "$WORK/cerr" 2>&1; then
+        if ! "$FIRNC" --edition=2026 $FROZEN_FLAGS $flag -o "$bin" "$f" > "$WORK/cerr" 2>&1; then
             report "levels/$base [$mode]: no longer compiles" "$(cat "$WORK/cerr")"
             continue
         fi
@@ -94,7 +98,7 @@ echo "== rejected programs =="
 for f in "$STABLE"/neg/*.fi; do
     base=$(basename "$f" .fi)
     checked=$((checked + 1))
-    "$FIRNC" --edition=2026 --opt-level=dev-fast -o "$WORK/neg.out" "$f" > "$WORK/nerr" 2>&1
+    "$FIRNC" --edition=2026 $FROZEN_FLAGS --opt-level=dev-fast -o "$WORK/neg.out" "$f" > "$WORK/nerr" 2>&1
     rc=$?
     if [ "$rc" -eq 0 ]; then
         report "$base: is accepted now (the rule was loosened or removed)"

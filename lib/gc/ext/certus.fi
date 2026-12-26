@@ -42,35 +42,39 @@ fn __gc_mmap_aligned(n: u64, align: u64) -> u64 {
 // arena and every fallback mapping is CHUNK_BYTES aligned, so rounding a field
 // address down to CHUNK_BYTES finds its chunk (nursery old-holder filter).
 fn __gc_chunk_arena_take(n: u64) -> u64 {
-    let st: u64 = __gc_state() as u64
-    if __gc_ld64(st + S_ARENA_OFF) != 0 {
-        return __gc_mmap_aligned(n, CHUNK_BYTES)
-    }
-    var cur: u64 = __gc_ld64(st + S_ARENA_CUR)
-    if cur == 0 || cur + n > __gc_ld64(st + S_ARENA_END) {
-        let start: u64 = __gc_mmap_aligned(GC_ARENA_BYTES, GC_ARENA_ALIGN)
-        if start == 0 {
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        if __gc_ld64(st + S_ARENA_OFF) != 0 {
             return __gc_mmap_aligned(n, CHUNK_BYTES)
         }
-        let r: i64 = syscall(GC_SYS_MADVISE, start as i64, GC_ARENA_BYTES as i64, GC_MADV_HUGEPAGE, 0, 0, 0)
-        if r != 0 {
-            __gc_st64(st + S_ARENA_OFF, 1)
-            __gc_munmap(start, GC_ARENA_BYTES)
-            return __gc_mmap_aligned(n, CHUNK_BYTES)
+        var cur: u64 = __gc_ld64(st + S_ARENA_CUR)
+        if cur == 0 || cur + n > __gc_ld64(st + S_ARENA_END) {
+            let start: u64 = __gc_mmap_aligned(GC_ARENA_BYTES, GC_ARENA_ALIGN)
+            if start == 0 {
+                return __gc_mmap_aligned(n, CHUNK_BYTES)
+            }
+            let r: i64 = syscall(GC_SYS_MADVISE, start as i64, GC_ARENA_BYTES as i64, GC_MADV_HUGEPAGE, 0, 0, 0)
+            if r != 0 {
+                __gc_st64(st + S_ARENA_OFF, 1)
+                __gc_munmap(start, GC_ARENA_BYTES)
+                return __gc_mmap_aligned(n, CHUNK_BYTES)
+            }
+            cur = start
+            __gc_st64(st + S_ARENA_END, start + GC_ARENA_BYTES)
         }
-        cur = start
-        __gc_st64(st + S_ARENA_END, start + GC_ARENA_BYTES)
+        __gc_st64(st + S_ARENA_CUR, cur + n)
+        return cur
     }
-    __gc_st64(st + S_ARENA_CUR, cur + n)
-    return cur
 }
 struct GcHookCall { f: fn(u64) }
 fn __gc_hook_call(cell: u64, a: u64) {
-    var holder: [u64; 1] = [0; 1]
-    holder[0] = cell
-    let h: *mut GcHookCall = (&holder[0]) as *mut GcHookCall
-    let f: fn(u64) = (*h).f
-    f(a)
+    unsafe {
+        var holder: [u64; 1] = [0; 1]
+        holder[0] = cell
+        let h: *mut GcHookCall = (&holder[0]) as *mut GcHookCall
+        let f: fn(u64) = (*h).f
+        f(a)
+    }
 }
 fn __gc_hook_run(st: u64, now: u64) -> u64 {
     if __gc_ld64(st +% S_HOOK_BUSY) != 0 || __gc_ld64(st +% S_MULTI) != 0 {
@@ -87,327 +91,247 @@ fn __gc_hook_run(st: u64, now: u64) -> u64 {
     return after
 }
 fn __gc_chunk_new(class: u64, payload: u64) -> u64 {
-    let st: u64 = __gc_state() as u64
-    var block: u64 = 0
-    var total: u64 = 0
-    if class < CLASSES {
-        block = HEADER + __gc_classes_bytes(class)
-        total = CHUNK_BYTES
-    } else {
-        block = HEADER + (payload + 15) / 16 * 16
-        total = CHUNK_HEADER + block
-    }
-    let max: u64 = (*((st + S_MAXHEAP) as *mut u64))
-    if max != 0 && (*((st + S_HEAP) as *mut u64)) + total > max {
-        return 0
-    }
-    var p: u64 = 0
-    if class < CLASSES {
-        p = __gc_chunk_arena_take(total)
-    } else {
-        p = __gc_mmap(total)
-    }
-    if p == 0 {
-        return 0
-    }
-    let real: u64 = (total + 4095) / 4096 * 4096
-    let count: u64 = (real - CHUNK_HEADER) / block
-    *((p) as *mut u64) = (*((st + S_CHUNKS) as *mut u64))
-    *((p + 8) as *mut u64) = real
-    *((p + 16) as *mut u64) = block
-    *((p + 24) as *mut u64) = count
-    *((p + 32) as *mut u64) = p + CHUNK_HEADER + block * count
-    *((p + 40) as *mut u64) = class
-    if class < CLASSES {
-        *((p + 56) as *mut u64) = (4294967296 + block - 1) / block
-    } else {
-        *((p + 56) as *mut u64) = 0
-    }
-    *((st + S_CHUNKS) as *mut u64) = p
-    __gc_idx_add(p)
-    *((st + S_HEAP) as *mut u64) = (*((st + S_HEAP) as *mut u64)) + real
-    if p < (*((st + S_HEAPLO) as *mut u64)) {
-        *((st + S_HEAPLO) as *mut u64) = p
-    }
-    if p + real > (*((st + S_HEAPHI) as *mut u64)) {
-        *((st + S_HEAPHI) as *mut u64) = p + real
-    }
-    if class < CLASSES {
-        let header: u64 = st + S_FREE + class * 8
-        var i: u64 = 0
-        while i < count {
-            let b: u64 = p + CHUNK_HEADER + i * block
-            *((b + HEADER) as *mut u64) = (*((header) as *mut u64))
-            *((header) as *mut u64) = b
-            i = i + 1
-        }
-    }
-    let ph: u64 = (*((st + S_PHASE) as *mut u64))
-    if ph == 0 {
-        __gc_diag_inc(S_D_CN_RUHE)
-    } else {
-        if ph == 1 {
-            __gc_diag_inc(S_D_CN_MARK)
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        var block: u64 = 0
+        var total: u64 = 0
+        if class < CLASSES {
+            block = HEADER + __gc_classes_bytes(class)
+            total = CHUNK_BYTES
         } else {
-            __gc_diag_inc(S_D_CN_SWEEP)
+            block = HEADER + (payload + 15) / 16 * 16
+            total = CHUNK_HEADER + block
         }
+        let max: u64 = (*((st + S_MAXHEAP) as *mut u64))
+        if max != 0 && (*((st + S_HEAP) as *mut u64)) + total > max {
+            return 0
+        }
+        var p: u64 = 0
+        if class < CLASSES {
+            p = __gc_chunk_arena_take(total)
+        } else {
+            p = __gc_mmap(total)
+        }
+        if p == 0 {
+            return 0
+        }
+        let real: u64 = (total + 4095) / 4096 * 4096
+        let count: u64 = (real - CHUNK_HEADER) / block
+        *((p) as *mut u64) = (*((st + S_CHUNKS) as *mut u64))
+        *((p + 8) as *mut u64) = real
+        *((p + 16) as *mut u64) = block
+        *((p + 24) as *mut u64) = count
+        *((p + 32) as *mut u64) = p + CHUNK_HEADER + block * count
+        *((p + 40) as *mut u64) = class
+        if class < CLASSES {
+            *((p + 56) as *mut u64) = (4294967296 + block - 1) / block
+        } else {
+            *((p + 56) as *mut u64) = 0
+        }
+        *((st + S_CHUNKS) as *mut u64) = p
+        __gc_idx_add(p)
+        *((st + S_HEAP) as *mut u64) = (*((st + S_HEAP) as *mut u64)) + real
+        if p < (*((st + S_HEAPLO) as *mut u64)) {
+            *((st + S_HEAPLO) as *mut u64) = p
+        }
+        if p + real > (*((st + S_HEAPHI) as *mut u64)) {
+            *((st + S_HEAPHI) as *mut u64) = p + real
+        }
+        if class < CLASSES {
+            let header: u64 = st + S_FREE + class * 8
+            var i: u64 = 0
+            while i < count {
+                let b: u64 = p + CHUNK_HEADER + i * block
+                *((b + HEADER) as *mut u64) = (*((header) as *mut u64))
+                *((header) as *mut u64) = b
+                i = i + 1
+            }
+        }
+        let ph: u64 = (*((st + S_PHASE) as *mut u64))
+        if ph == 0 {
+            __gc_diag_inc(S_D_CN_RUHE)
+        } else {
+            if ph == 1 {
+                __gc_diag_inc(S_D_CN_MARK)
+            } else {
+                __gc_diag_inc(S_D_CN_SWEEP)
+            }
+        }
+        return p
     }
-    return p
 }
 fn __gc_block_of(a: u64) -> u64 {
-    let st: u64 = __gc_state() as u64
-    if a < __gc_ld64(st +% S_HEAPLO) || a >= __gc_ld64(st +% S_HEAPHI) {
-        return 0
-    }
-    let cc: u64 = __gc_ld64(st +% S_CHUNK_CACHE)
-    let d0: u64 = cc +% CHUNK_HEADER
-    if cc != 0 && a >= d0 && a < __gc_ld64(cc +% 32) {
-        return d0 +% ((((a -% d0) *% __gc_ld64(cc +% 56)) >> 32) *% __gc_ld64(cc +% 16))
-    }
-    let bt: u64 = __gc_ld64(st +% S_BOCACHE)
-    if bt > 1 {
-        let c2: u64 = __gc_ld64(bt +% (((a >> 18) & (BOCACHE_N - 1)) *% 8))
-        let d2: u64 = c2 +% CHUNK_HEADER
-        if c2 != 0 && a >= d2 && a < __gc_ld64(c2 +% 32) {
-            __gc_st64(st +% S_CHUNK_CACHE, c2)
-            return d2 +% ((((a -% d2) *% __gc_ld64(c2 +% 56)) >> 32) *% __gc_ld64(c2 +% 16))
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        if a < __gc_ld64(st +% S_HEAPLO) || a >= __gc_ld64(st +% S_HEAPHI) {
+            return 0
         }
+        let cc: u64 = __gc_ld64(st +% S_CHUNK_CACHE)
+        let d0: u64 = cc +% CHUNK_HEADER
+        if cc != 0 && a >= d0 && a < __gc_ld64(cc +% 32) {
+            return d0 +% ((((a -% d0) *% __gc_ld64(cc +% 56)) >> 32) *% __gc_ld64(cc +% 16))
+        }
+        let bt: u64 = __gc_ld64(st +% S_BOCACHE)
+        if bt > 1 {
+            let c2: u64 = __gc_ld64(bt +% (((a >> 18) & (BOCACHE_N - 1)) *% 8))
+            let d2: u64 = c2 +% CHUNK_HEADER
+            if c2 != 0 && a >= d2 && a < __gc_ld64(c2 +% 32) {
+                __gc_st64(st +% S_CHUNK_CACHE, c2)
+                return d2 +% ((((a -% d2) *% __gc_ld64(c2 +% 56)) >> 32) *% __gc_ld64(c2 +% 16))
+            }
+        }
+        return __gc_block_of_slow(a)
     }
-    return __gc_block_of_slow(a)
 }
 fn __gc_block_of_slow(a: u64) -> u64 {
-    let st: u64 = __gc_state() as u64
-    if a < *((st +% S_HEAPLO) as *mut u64) {
-        return 0
-    }
-    if a >= *((st +% S_HEAPHI) as *mut u64) {
-        return 0
-    }
-    let cc: u64 = (*((st + S_CHUNK_CACHE) as *mut u64))
-    if cc != 0 {
-        let data0: u64 = cc + CHUNK_HEADER
-        let blk0: u64 = (*((cc + 16) as *mut u64))
-        let end0: u64 = data0 + blk0 * (*((cc + 24) as *mut u64))
-        if a >= data0 && a < end0 {
-            let m0: u64 = (*((cc + 56) as *mut u64))
-            if m0 != 0 {
-                return data0 + (((a - data0) * m0) >> 32) * blk0
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        if a < *((st +% S_HEAPLO) as *mut u64) {
+            return 0
+        }
+        if a >= *((st +% S_HEAPHI) as *mut u64) {
+            return 0
+        }
+        let cc: u64 = (*((st + S_CHUNK_CACHE) as *mut u64))
+        if cc != 0 {
+            let data0: u64 = cc + CHUNK_HEADER
+            let blk0: u64 = (*((cc + 16) as *mut u64))
+            let end0: u64 = data0 + blk0 * (*((cc + 24) as *mut u64))
+            if a >= data0 && a < end0 {
+                let m0: u64 = (*((cc + 56) as *mut u64))
+                if m0 != 0 {
+                    return data0 + (((a - data0) * m0) >> 32) * blk0
+                }
+                return data0 + (a - data0) / blk0 * blk0
             }
-            return data0 + (a - data0) / blk0 * blk0
         }
-    }
-    if a >= (*((st + S_GAPLO) as *mut u64)) && a < (*((st + S_GAPHI) as *mut u64)) {
-        return 0
-    }
-    if (*((st + S_IDXBAD) as *mut u64)) == 0 {
-        var bt: u64 = (*((st + S_BOCACHE) as *mut u64))
-        if bt == 0 {
-            bt = __gc_bocache()
+        if a >= (*((st + S_GAPLO) as *mut u64)) && a < (*((st + S_GAPHI) as *mut u64)) {
+            return 0
         }
-        var slot: u64 = 0
-        if bt > 1 {
-            slot = bt + ((a >> 18) & (BOCACHE_N - 1)) * 8
-            let c2: u64 = (*((slot) as *mut u64))
-            if c2 != 0 {
-                let data2: u64 = c2 + CHUNK_HEADER
-                let block2: u64 = (*((c2 + 16) as *mut u64))
-                if a >= data2 && a < data2 + block2 * (*((c2 + 24) as *mut u64)) {
-                    *((st + S_CHUNK_CACHE) as *mut u64) = c2
-                    let m2: u64 = (*((c2 + 56) as *mut u64))
-                    if m2 != 0 {
-                        return data2 + (((a - data2) * m2) >> 32) * block2
+        if (*((st + S_IDXBAD) as *mut u64)) == 0 {
+            var bt: u64 = (*((st + S_BOCACHE) as *mut u64))
+            if bt == 0 {
+                bt = __gc_bocache()
+            }
+            var slot: u64 = 0
+            if bt > 1 {
+                slot = bt + ((a >> 18) & (BOCACHE_N - 1)) * 8
+                let c2: u64 = (*((slot) as *mut u64))
+                if c2 != 0 {
+                    let data2: u64 = c2 + CHUNK_HEADER
+                    let block2: u64 = (*((c2 + 16) as *mut u64))
+                    if a >= data2 && a < data2 + block2 * (*((c2 + 24) as *mut u64)) {
+                        *((st + S_CHUNK_CACHE) as *mut u64) = c2
+                        let m2: u64 = (*((c2 + 56) as *mut u64))
+                        if m2 != 0 {
+                            return data2 + (((a - data2) * m2) >> 32) * block2
+                        }
+                        return data2 + (a - data2) / block2 * block2
                     }
-                    return data2 + (a - data2) / block2 * block2
+                }
+                if a >= (*((slot + BOCACHE_N * 8) as *mut u64)) && a < (*((slot + BOCACHE_N * 16) as *mut u64)) {
+                    return 0
                 }
             }
-            if a >= (*((slot + BOCACHE_N * 8) as *mut u64)) && a < (*((slot + BOCACHE_N * 16) as *mut u64)) {
+            let ci: u64 = __gc_idx_chunk(a)
+            if ci == 0 {
+                if slot != 0 {
+                    *((slot + BOCACHE_N * 8) as *mut u64) = (*((st + S_GAPLO) as *mut u64))
+                    *((slot + BOCACHE_N * 16) as *mut u64) = (*((st + S_GAPHI) as *mut u64))
+                }
                 return 0
             }
-        }
-        let ci: u64 = __gc_idx_chunk(a)
-        if ci == 0 {
-            if slot != 0 {
-                *((slot + BOCACHE_N * 8) as *mut u64) = (*((st + S_GAPLO) as *mut u64))
-                *((slot + BOCACHE_N * 16) as *mut u64) = (*((st + S_GAPHI) as *mut u64))
+            let datai: u64 = ci + CHUNK_HEADER
+            let blocki: u64 = (*((ci + 16) as *mut u64))
+            let endi: u64 = datai + blocki * (*((ci + 24) as *mut u64))
+            if a >= datai && a < endi {
+                *((st + S_CHUNK_CACHE) as *mut u64) = ci
+                if slot != 0 {
+                    *((slot) as *mut u64) = ci
+                }
+                let mi: u64 = (*((ci + 56) as *mut u64))
+                if mi != 0 {
+                    return datai + (((a - datai) * mi) >> 32) * blocki
+                }
+                return datai + (a - datai) / blocki * blocki
             }
             return 0
         }
-        let datai: u64 = ci + CHUNK_HEADER
-        let blocki: u64 = (*((ci + 16) as *mut u64))
-        let endi: u64 = datai + blocki * (*((ci + 24) as *mut u64))
-        if a >= datai && a < endi {
-            *((st + S_CHUNK_CACHE) as *mut u64) = ci
-            if slot != 0 {
-                *((slot) as *mut u64) = ci
+        var c: u64 = (*((st + S_CHUNKS) as *mut u64))
+        while c != 0 {
+            let data: u64 = c + CHUNK_HEADER
+            let block: u64 = (*((c + 16) as *mut u64))
+            let count: u64 = (*((c + 24) as *mut u64))
+            let end: u64 = data + block * count
+            if a >= data && a < end {
+                *((st + S_CHUNK_CACHE) as *mut u64) = c
+                let idx: u64 = (a - data) / block
+                return data + idx * block
             }
-            let mi: u64 = (*((ci + 56) as *mut u64))
-            if mi != 0 {
-                return datai + (((a - datai) * mi) >> 32) * blocki
-            }
-            return datai + (a - datai) / blocki * blocki
+            c = (*((c) as *mut u64))
         }
         return 0
     }
-    var c: u64 = (*((st + S_CHUNKS) as *mut u64))
-    while c != 0 {
-        let data: u64 = c + CHUNK_HEADER
-        let block: u64 = (*((c + 16) as *mut u64))
-        let count: u64 = (*((c + 24) as *mut u64))
-        let end: u64 = data + block * count
-        if a >= data && a < end {
-            *((st + S_CHUNK_CACHE) as *mut u64) = c
-            let idx: u64 = (a - data) / block
-            return data + idx * block
-        }
-        c = (*((c) as *mut u64))
-    }
-    return 0
 }
 fn __gc_mark_push(obj: u64) {
-    let st: u64 = __gc_state() as u64
-    let conc: u64 = __gcc_ctl(st)
-    if conc != 0 {
-        __gcp_push(st, conc, __gcp_ctx(conc, 0), obj)
-        return
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        let conc: u64 = __gcc_ctl(st)
+        if conc != 0 {
+            __gcp_push(st, conc, __gcp_ctx(conc, 0), obj)
+            return
+        }
+        let len: u64 = (*((st + S_MLEN) as *mut u64))
+        let cap: u64 = (*((st + S_MKAP) as *mut u64))
+        if len >= cap {
+            *((st + S_OVERFLOW) as *mut u64) = 1
+            __gcp_burst(st, 0, 1)
+            *((st + S_NOV) as *mut u64) = (*((st + S_NOV) as *mut u64)) + 1
+            return
+        }
+        *(((*((st + S_MSTACK) as *mut u64)) + len * 8) as *mut u64) = obj
+        *((st + S_MLEN) as *mut u64) = len + 1
     }
-    let len: u64 = (*((st + S_MLEN) as *mut u64))
-    let cap: u64 = (*((st + S_MKAP) as *mut u64))
-    if len >= cap {
-        *((st + S_OVERFLOW) as *mut u64) = 1
-        __gcp_burst(st, 0, 1)
-        *((st + S_NOV) as *mut u64) = (*((st + S_NOV) as *mut u64)) + 1
-        return
-    }
-    *(((*((st + S_MSTACK) as *mut u64)) + len * 8) as *mut u64) = obj
-    *((st + S_MLEN) as *mut u64) = len + 1
 }
 fn __gc_trace(obj: u64) {
-    let st: u64 = __gc_state() as u64
-    let b: u64 = obj -% HEADER
-    let zw: u32 = __gc_ld32(b +% 4)
-    let par: u64 = __gc_ld64(st +% S_PAR)
-    let black: u32 = (2 -% par) as u32
-    if (zw & F_SLOTS) != 0 {
-        if __gc_trace_slots(obj) {
-            __gc_st32(b +% 4, (zw & M_WITHOUT_MARK) | black)
-        }
-        return
-    }
-    __gc_st32(b +% 4, (zw & M_WITHOUT_MARK) | black)
-    let tid: u64 = __gc_ld32(b) as u64
-    let tab: u64 = __gc_ld64(st +% S_TABLE)
-    if tid == 0 || tid > __gc_ld64(tab) {
-        return
-    }
-    let entry: u64 = tab +% 8 +% ((tid -% 1) *% 64)
-    let n: u64 = __gc_ld64(entry +% 16)
-    let offs: u64 = __gc_ld64(entry +% 24)
-    let hlo: u64 = __gc_ld64(st +% S_HEAPLO)
-    let hhi: u64 = __gc_ld64(st +% S_HEAPHI)
-    let mst: u64 = __gc_ld64(st +% S_MSTACK)
-    let cap: u64 = __gc_ld64(st +% S_MKAP)
-    let par32: u32 = par as u32
-    var len: u64 = __gc_ld64(st +% S_MLEN)
-    var cd: u64 = 1
-    var ce: u64 = 0
-    var cm: u64 = 0
-    var cb: u64 = 0
-    let cc0: u64 = __gc_ld64(st +% S_CHUNK_CACHE)
-    if cc0 != 0 {
-        cd = cc0 +% CHUNK_HEADER
-        ce = __gc_ld64(cc0 +% 32)
-        cm = __gc_ld64(cc0 +% 56)
-        cb = __gc_ld64(cc0 +% 16)
-    }
-    var i: u64 = 0
-    while i < n {
-        let v: u64 = __gc_ld64(obj +% __gc_ld64(offs +% (i *% 8)))
-        i = i +% 1
-        if v < hlo || v >= hhi {
-            continue
-        }
-        var nb: u64 = 0
-        if v >= cd && v < ce {
-            nb = cd +% ((((v -% cd) *% cm) >> 32) *% cb)
-        } else {
-            nb = __gc_block_of(v)
-            let cc: u64 = __gc_ld64(st +% S_CHUNK_CACHE)
-            if cc != 0 {
-                cd = cc +% CHUNK_HEADER
-                ce = __gc_ld64(cc +% 32)
-                cm = __gc_ld64(cc +% 56)
-                cb = __gc_ld64(cc +% 16)
-            }
-        }
-        if nb == 0 || __gc_ld32(nb) == 0 {
-            continue
-        }
-        let z: u32 = __gc_ld32(nb +% 4)
-        if (z & M_MARK) != par32 {
-            continue
-        }
-        __gc_st32(nb +% 4, (z & M_WITHOUT_MARK) | 1)
-        if len < cap {
-            __gc_st64(mst +% (len *% 8), nb +% HEADER)
-            len = len +% 1
-        } else {
-            __gc_st64(st +% S_MLEN, len)
-            __gc_mark_push(nb +% HEADER)
-            len = __gc_ld64(st +% S_MLEN)
-        }
-    }
-    __gc_st64(st +% S_MLEN, len)
-}
-
-fn __gc_drain_run(limit: u64) -> u64 {
-    let st: u64 = __gc_state() as u64
-    let par: u64 = __gc_ld64(st +% S_PAR)
-    let par32: u32 = par as u32
-    let black: u32 = (2 -% par) as u32
-    let hlo: u64 = __gc_ld64(st +% S_HEAPLO)
-    let hhi: u64 = __gc_ld64(st +% S_HEAPHI)
-    let mst: u64 = __gc_ld64(st +% S_MSTACK)
-    let cap: u64 = __gc_ld64(st +% S_MKAP)
-    let tab: u64 = __gc_ld64(st +% S_TABLE)
-    let tabn: u64 = __gc_ld64(tab)
-    var bt: u64 = __gc_ld64(st +% S_BOCACHE)
-    var len: u64 = __gc_ld64(st +% S_MLEN)
-    var cd: u64 = 1
-    var ce: u64 = 0
-    var cm: u64 = 0
-    var cb: u64 = 0
-    let cc0: u64 = __gc_ld64(st +% S_CHUNK_CACHE)
-    if cc0 != 0 {
-        cd = cc0 +% CHUNK_HEADER
-        ce = __gc_ld64(cc0 +% 32)
-        cm = __gc_ld64(cc0 +% 56)
-        cb = __gc_ld64(cc0 +% 16)
-    }
-    var done: u64 = 0
-    while len > 0 && done < limit {
-        len = len -% 1
-        done = done +% 1
-        let obj: u64 = __gc_ld64(mst +% (len *% 8))
+    unsafe {
+        let st: u64 = __gc_state() as u64
         let b: u64 = obj -% HEADER
         let zw: u32 = __gc_ld32(b +% 4)
+        let par: u64 = __gc_ld64(st +% S_PAR)
+        let black: u32 = (2 -% par) as u32
         if (zw & F_SLOTS) != 0 {
-            __gc_st64(st +% S_MLEN, len)
             if __gc_trace_slots(obj) {
                 __gc_st32(b +% 4, (zw & M_WITHOUT_MARK) | black)
             }
-            len = __gc_ld64(st +% S_MLEN)
-            cd = 1
-            ce = 0
-            continue
+            return
         }
         __gc_st32(b +% 4, (zw & M_WITHOUT_MARK) | black)
         let tid: u64 = __gc_ld32(b) as u64
-        if tid == 0 || tid > tabn {
-            continue
+        let tab: u64 = __gc_ld64(st +% S_TABLE)
+        if tid == 0 || tid > __gc_ld64(tab) {
+            return
         }
         let entry: u64 = tab +% 8 +% ((tid -% 1) *% 64)
         let n: u64 = __gc_ld64(entry +% 16)
         let offs: u64 = __gc_ld64(entry +% 24)
+        let hlo: u64 = __gc_ld64(st +% S_HEAPLO)
+        let hhi: u64 = __gc_ld64(st +% S_HEAPHI)
+        let mst: u64 = __gc_ld64(st +% S_MSTACK)
+        let cap: u64 = __gc_ld64(st +% S_MKAP)
+        let par32: u32 = par as u32
+        var len: u64 = __gc_ld64(st +% S_MLEN)
+        var cd: u64 = 1
+        var ce: u64 = 0
+        var cm: u64 = 0
+        var cb: u64 = 0
+        let cc0: u64 = __gc_ld64(st +% S_CHUNK_CACHE)
+        if cc0 != 0 {
+            cd = cc0 +% CHUNK_HEADER
+            ce = __gc_ld64(cc0 +% 32)
+            cm = __gc_ld64(cc0 +% 56)
+            cb = __gc_ld64(cc0 +% 16)
+        }
         var i: u64 = 0
         while i < n {
             let v: u64 = __gc_ld64(obj +% __gc_ld64(offs +% (i *% 8)))
@@ -419,33 +343,13 @@ fn __gc_drain_run(limit: u64) -> u64 {
             if v >= cd && v < ce {
                 nb = cd +% ((((v -% cd) *% cm) >> 32) *% cb)
             } else {
-                var slow: bool = true
-                if bt > 1 {
-                    let c2: u64 = __gc_ld64(bt +% (((v >> 18) & (BOCACHE_N -% 1)) *% 8))
-                    if c2 != 0 {
-                        let d2: u64 = c2 +% CHUNK_HEADER
-                        let e2: u64 = __gc_ld64(c2 +% 32)
-                        if v >= d2 && v < e2 {
-                            cd = d2
-                            ce = e2
-                            cm = __gc_ld64(c2 +% 56)
-                            cb = __gc_ld64(c2 +% 16)
-                            __gc_st64(st +% S_CHUNK_CACHE, c2)
-                            nb = d2 +% ((((v -% d2) *% cm) >> 32) *% cb)
-                            slow = false
-                        }
-                    }
-                }
-                if slow {
-                    nb = __gc_block_of_slow(v)
-                    bt = __gc_ld64(st +% S_BOCACHE)
-                    let cc: u64 = __gc_ld64(st +% S_CHUNK_CACHE)
-                    if cc != 0 {
-                        cd = cc +% CHUNK_HEADER
-                        ce = __gc_ld64(cc +% 32)
-                        cm = __gc_ld64(cc +% 56)
-                        cb = __gc_ld64(cc +% 16)
-                    }
+                nb = __gc_block_of(v)
+                let cc: u64 = __gc_ld64(st +% S_CHUNK_CACHE)
+                if cc != 0 {
+                    cd = cc +% CHUNK_HEADER
+                    ce = __gc_ld64(cc +% 32)
+                    cm = __gc_ld64(cc +% 56)
+                    cb = __gc_ld64(cc +% 16)
                 }
             }
             if nb == 0 || __gc_ld32(nb) == 0 {
@@ -465,204 +369,328 @@ fn __gc_drain_run(limit: u64) -> u64 {
                 len = __gc_ld64(st +% S_MLEN)
             }
         }
+        __gc_st64(st +% S_MLEN, len)
     }
-    __gc_st64(st +% S_MLEN, len)
-    return done
+}
+
+fn __gc_drain_run(limit: u64) -> u64 {
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        let par: u64 = __gc_ld64(st +% S_PAR)
+        let par32: u32 = par as u32
+        let black: u32 = (2 -% par) as u32
+        let hlo: u64 = __gc_ld64(st +% S_HEAPLO)
+        let hhi: u64 = __gc_ld64(st +% S_HEAPHI)
+        let mst: u64 = __gc_ld64(st +% S_MSTACK)
+        let cap: u64 = __gc_ld64(st +% S_MKAP)
+        let tab: u64 = __gc_ld64(st +% S_TABLE)
+        let tabn: u64 = __gc_ld64(tab)
+        var bt: u64 = __gc_ld64(st +% S_BOCACHE)
+        var len: u64 = __gc_ld64(st +% S_MLEN)
+        var cd: u64 = 1
+        var ce: u64 = 0
+        var cm: u64 = 0
+        var cb: u64 = 0
+        let cc0: u64 = __gc_ld64(st +% S_CHUNK_CACHE)
+        if cc0 != 0 {
+            cd = cc0 +% CHUNK_HEADER
+            ce = __gc_ld64(cc0 +% 32)
+            cm = __gc_ld64(cc0 +% 56)
+            cb = __gc_ld64(cc0 +% 16)
+        }
+        var done: u64 = 0
+        while len > 0 && done < limit {
+            len = len -% 1
+            done = done +% 1
+            let obj: u64 = __gc_ld64(mst +% (len *% 8))
+            let b: u64 = obj -% HEADER
+            let zw: u32 = __gc_ld32(b +% 4)
+            if (zw & F_SLOTS) != 0 {
+                __gc_st64(st +% S_MLEN, len)
+                if __gc_trace_slots(obj) {
+                    __gc_st32(b +% 4, (zw & M_WITHOUT_MARK) | black)
+                }
+                len = __gc_ld64(st +% S_MLEN)
+                cd = 1
+                ce = 0
+                continue
+            }
+            __gc_st32(b +% 4, (zw & M_WITHOUT_MARK) | black)
+            let tid: u64 = __gc_ld32(b) as u64
+            if tid == 0 || tid > tabn {
+                continue
+            }
+            let entry: u64 = tab +% 8 +% ((tid -% 1) *% 64)
+            let n: u64 = __gc_ld64(entry +% 16)
+            let offs: u64 = __gc_ld64(entry +% 24)
+            var i: u64 = 0
+            while i < n {
+                let v: u64 = __gc_ld64(obj +% __gc_ld64(offs +% (i *% 8)))
+                i = i +% 1
+                if v < hlo || v >= hhi {
+                    continue
+                }
+                var nb: u64 = 0
+                if v >= cd && v < ce {
+                    nb = cd +% ((((v -% cd) *% cm) >> 32) *% cb)
+                } else {
+                    var slow: bool = true
+                    if bt > 1 {
+                        let c2: u64 = __gc_ld64(bt +% (((v >> 18) & (BOCACHE_N -% 1)) *% 8))
+                        if c2 != 0 {
+                            let d2: u64 = c2 +% CHUNK_HEADER
+                            let e2: u64 = __gc_ld64(c2 +% 32)
+                            if v >= d2 && v < e2 {
+                                cd = d2
+                                ce = e2
+                                cm = __gc_ld64(c2 +% 56)
+                                cb = __gc_ld64(c2 +% 16)
+                                __gc_st64(st +% S_CHUNK_CACHE, c2)
+                                nb = d2 +% ((((v -% d2) *% cm) >> 32) *% cb)
+                                slow = false
+                            }
+                        }
+                    }
+                    if slow {
+                        nb = __gc_block_of_slow(v)
+                        bt = __gc_ld64(st +% S_BOCACHE)
+                        let cc: u64 = __gc_ld64(st +% S_CHUNK_CACHE)
+                        if cc != 0 {
+                            cd = cc +% CHUNK_HEADER
+                            ce = __gc_ld64(cc +% 32)
+                            cm = __gc_ld64(cc +% 56)
+                            cb = __gc_ld64(cc +% 16)
+                        }
+                    }
+                }
+                if nb == 0 || __gc_ld32(nb) == 0 {
+                    continue
+                }
+                let z: u32 = __gc_ld32(nb +% 4)
+                if (z & M_MARK) != par32 {
+                    continue
+                }
+                __gc_st32(nb +% 4, (z & M_WITHOUT_MARK) | 1)
+                if len < cap {
+                    __gc_st64(mst +% (len *% 8), nb +% HEADER)
+                    len = len +% 1
+                } else {
+                    __gc_st64(st +% S_MLEN, len)
+                    __gc_mark_push(nb +% HEADER)
+                    len = __gc_ld64(st +% S_MLEN)
+                }
+            }
+        }
+        __gc_st64(st +% S_MLEN, len)
+        return done
+    }
 }
 fn __gc_drain() {
     __gc_drain_run(18446744073709551615)
 }
 fn __gc_catchup() {
-    let st: u64 = __gc_state() as u64
-    var next: bool = true
-    while next {
-        next = false
-        if __gc_ld64(st +% S_OVERFLOW) == 0 {
-            return
-        }
-        __gc_st64(st +% S_OVERFLOW, 0)
-        var c: u64 = __gc_ld64(st +% S_CHUNKS)
-        while c != 0 {
-            let data: u64 = c + CHUNK_HEADER
-            let block: u64 = __gc_ld64(c +% 16)
-            let count: u64 = __gc_ld64(c +% 24)
-            var i: u64 = 0
-            while i < count {
-                let b: u64 = data + i * block
-                if __gc_ld32(b) != 0 && (__gc_ld32(b +% 4) & (M_MARK | F_PERM)) == 1 {
-                    __gc_trace(b + HEADER)
-                    __gc_drain()
-                    next = true
-                }
-                i = i + 1
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        var next: bool = true
+        while next {
+            next = false
+            if __gc_ld64(st +% S_OVERFLOW) == 0 {
+                return
             }
-            c = __gc_ld64(c)
+            __gc_st64(st +% S_OVERFLOW, 0)
+            var c: u64 = __gc_ld64(st +% S_CHUNKS)
+            while c != 0 {
+                let data: u64 = c + CHUNK_HEADER
+                let block: u64 = __gc_ld64(c +% 16)
+                let count: u64 = __gc_ld64(c +% 24)
+                var i: u64 = 0
+                while i < count {
+                    let b: u64 = data + i * block
+                    if __gc_ld32(b) != 0 && (__gc_ld32(b +% 4) & (M_MARK | F_PERM)) == 1 {
+                        __gc_trace(b + HEADER)
+                        __gc_drain()
+                        next = true
+                    }
+                    i = i + 1
+                }
+                c = __gc_ld64(c)
+            }
         }
     }
 }
 fn __gc_collect_now() -> u64 {
-    let st: u64 = __gc_state() as u64
-    if __gc_ld64(st +% S_INIT) != 1 {
-        return 0
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        if __gc_ld64(st +% S_INIT) != 1 {
+            return 0
+        }
+        let t0: u64 = __gc_now_ns()
+        __gc_st64(st +% S_MLEN, 0)
+        __gc_st64(st +% S_OVERFLOW, 0)
+        __thread_lock_raw(st +% S_REGSPERRE)
+        let regs: u64 = __gc_save_regs() as u64
+        __gc_scan(regs + S_REGS, regs + S_REGS + 48)
+        __thread_unlock_raw(st +% S_REGSPERRE)
+        let sp: u64 = __gc_sp_below(0)
+        __gc_scan(sp, __gc_own_bottom(st))
+        __gc_roots_scan()
+        __gc_threads_scan()
+        __gc_drain()
+        __gc_catchup()
+        __gc_perm_finish(st)
+        __gc_sweep()
+        if __gc_ld64(st + S_CARDON) != 0 && __gc_ld64(st + S_MULTI) == 0 {
+            __gc_cards_cycle_end(st)
+        }
+        __gc_st64(st + S_PAR, 2 - __gc_ld64(st + S_PAR))
+        let t1: u64 = __gc_now_ns()
+        var duration: u64 = 0
+        if t1 > t0 {
+            duration = t1 - t0
+        }
+        __gc_st64(st + S_RUNS, __gc_ld64(st + S_RUNS) + 1)
+        __gc_st64(st + S_PAUSE_LAST, duration)
+        if duration > __gc_ld64(st + S_PAUSE_MAX) {
+            __gc_st64(st + S_PAUSE_MAX, duration)
+        }
+        __gc_st64(st + S_PAUSE_TOTAL, __gc_ld64(st + S_PAUSE_TOTAL) + duration)
+        let tf: u64 = st + S_PMAX_START + 4 * 8
+        if duration > __gc_ld64(tf) {
+            __gc_st64(tf, duration)
+        }
+        __gc_st64(st + S_TSUM_START + 4 * 8, __gc_ld64(st + S_TSUM_START + 4 * 8) + duration)
+        __gc_st64(st + S_TCNT_START + 4 * 8, __gc_ld64(st + S_TCNT_START + 4 * 8) + 1)
+        __gc_st64(st + S_FULL, __gc_ld64(st + S_FULL) + 1)
+        __gc_st64(st + S_TOTAL, __gc_ld64(st + S_TOTAL) + __gc_ld64(st + S_SINCE))
+        __gc_st64(st + S_SINCE, 0)
+        var limit: u64 = __gc_grow_limit(__gc_ld64(st + S_LIVEBYTES) + __gc_roots_bytes())
+        if limit < MIN_LIMIT {
+            limit = MIN_LIMIT
+        }
+        if limit > MAX_LIMIT {
+            limit = MAX_LIMIT
+        }
+        __gc_st64(st + S_LIMIT, limit)
+        return duration
     }
-    let t0: u64 = __gc_now_ns()
-    __gc_st64(st +% S_MLEN, 0)
-    __gc_st64(st +% S_OVERFLOW, 0)
-    __thread_lock_raw(st +% S_REGSPERRE)
-    let regs: u64 = __gc_save_regs() as u64
-    __gc_scan(regs + S_REGS, regs + S_REGS + 48)
-    __thread_unlock_raw(st +% S_REGSPERRE)
-    let sp: u64 = __gc_sp_below(0)
-    __gc_scan(sp, __gc_own_bottom(st))
-    __gc_roots_scan()
-    __gc_threads_scan()
-    __gc_drain()
-    __gc_catchup()
-    __gc_perm_finish(st)
-    __gc_sweep()
-    if __gc_ld64(st + S_CARDON) != 0 && __gc_ld64(st + S_MULTI) == 0 {
-        __gc_cards_cycle_end(st)
-    }
-    __gc_st64(st + S_PAR, 2 - __gc_ld64(st + S_PAR))
-    let t1: u64 = __gc_now_ns()
-    var duration: u64 = 0
-    if t1 > t0 {
-        duration = t1 - t0
-    }
-    __gc_st64(st + S_RUNS, __gc_ld64(st + S_RUNS) + 1)
-    __gc_st64(st + S_PAUSE_LAST, duration)
-    if duration > __gc_ld64(st + S_PAUSE_MAX) {
-        __gc_st64(st + S_PAUSE_MAX, duration)
-    }
-    __gc_st64(st + S_PAUSE_TOTAL, __gc_ld64(st + S_PAUSE_TOTAL) + duration)
-    let tf: u64 = st + S_PMAX_START + 4 * 8
-    if duration > __gc_ld64(tf) {
-        __gc_st64(tf, duration)
-    }
-    __gc_st64(st + S_TSUM_START + 4 * 8, __gc_ld64(st + S_TSUM_START + 4 * 8) + duration)
-    __gc_st64(st + S_TCNT_START + 4 * 8, __gc_ld64(st + S_TCNT_START + 4 * 8) + 1)
-    __gc_st64(st + S_FULL, __gc_ld64(st + S_FULL) + 1)
-    __gc_st64(st + S_TOTAL, __gc_ld64(st + S_TOTAL) + __gc_ld64(st + S_SINCE))
-    __gc_st64(st + S_SINCE, 0)
-    var limit: u64 = __gc_grow_limit(__gc_ld64(st + S_LIVEBYTES) + __gc_roots_bytes())
-    if limit < MIN_LIMIT {
-        limit = MIN_LIMIT
-    }
-    if limit > MAX_LIMIT {
-        limit = MAX_LIMIT
-    }
-    __gc_st64(st + S_LIMIT, limit)
-    return duration
 }
 fn __gc_cycle_end() {
-    let st: u64 = __gc_state() as u64
-    let t0: u64 = __gc_now_ns()
-    __gc_drain()
-    __gc_catchup()
-    __gc_drain()
-    if __gc_ld64(st + S_CARDON) != 0 && __gc_ld64(st + S_MULTI) == 0 {
-        __gc_cards_cycle_end(st)
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        let t0: u64 = __gc_now_ns()
+        __gc_drain()
+        __gc_catchup()
+        __gc_drain()
+        if __gc_ld64(st + S_CARDON) != 0 && __gc_ld64(st + S_MULTI) == 0 {
+            __gc_cards_cycle_end(st)
+        }
+        __gc_st64(st + S_LIVE, __gc_ld64(st + S_SWLEB))
+        __gc_st64(st + S_LIVEBYTES, __gc_ld64(st + S_SWLEBB))
+        var limit: u64 = __gc_grow_limit(__gc_ld64(st + S_LIVEBYTES) + __gc_roots_bytes())
+        if limit < MIN_LIMIT {
+            limit = MIN_LIMIT
+        }
+        if limit > MAX_LIMIT {
+            limit = MAX_LIMIT
+        }
+        __gc_st64(st + S_LIMIT, limit)
+        __gc_st64(st + S_TOTAL, __gc_ld64(st + S_TOTAL) + __gc_ld64(st + S_SINCE))
+        __gc_st64(st + S_SINCE, 0)
+        __gc_st64(st + S_SCHRT, 0)
+        __gc_st64(st + S_RUNS, __gc_ld64(st + S_RUNS) + 1)
+        __gc_st64(st + S_PAR, 2 - __gc_ld64(st + S_PAR))
+        __gc_st64(st + S_PHASE, 0)
+        __gc_pause_record(t0, 3)
+        __gc_st64(st + S_PAUSE_LAST, __gc_ld64(st + S_PZYK))
     }
-    __gc_st64(st + S_LIVE, __gc_ld64(st + S_SWLEB))
-    __gc_st64(st + S_LIVEBYTES, __gc_ld64(st + S_SWLEBB))
-    var limit: u64 = __gc_grow_limit(__gc_ld64(st + S_LIVEBYTES) + __gc_roots_bytes())
-    if limit < MIN_LIMIT {
-        limit = MIN_LIMIT
-    }
-    if limit > MAX_LIMIT {
-        limit = MAX_LIMIT
-    }
-    __gc_st64(st + S_LIMIT, limit)
-    __gc_st64(st + S_TOTAL, __gc_ld64(st + S_TOTAL) + __gc_ld64(st + S_SINCE))
-    __gc_st64(st + S_SINCE, 0)
-    __gc_st64(st + S_SCHRT, 0)
-    __gc_st64(st + S_RUNS, __gc_ld64(st + S_RUNS) + 1)
-    __gc_st64(st + S_PAR, 2 - __gc_ld64(st + S_PAR))
-    __gc_st64(st + S_PHASE, 0)
-    __gc_pause_record(t0, 3)
-    __gc_st64(st + S_PAUSE_LAST, __gc_ld64(st + S_PZYK))
 }
 fn __gc_roots_rescan() {
-    let st: u64 = __gc_state() as u64
-    __thread_lock_raw(st +% S_REGSPERRE)
-    let regs: u64 = __gc_save_regs() as u64
-    __gc_scan(regs + S_REGS, regs + S_REGS + 48)
-    __thread_unlock_raw(st +% S_REGSPERRE)
-    let sp: u64 = __gc_sp_below(0)
-    __gc_scan(sp, __gc_own_bottom(st))
-    __gc_roots_scan()
-    __gc_threads_scan()
-    __gc_drain()
-    __gc_catchup()
-    __gc_perm_finish(st)
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        __thread_lock_raw(st +% S_REGSPERRE)
+        let regs: u64 = __gc_save_regs() as u64
+        __gc_scan(regs + S_REGS, regs + S_REGS + 48)
+        __thread_unlock_raw(st +% S_REGSPERRE)
+        let sp: u64 = __gc_sp_below(0)
+        __gc_scan(sp, __gc_own_bottom(st))
+        __gc_roots_scan()
+        __gc_threads_scan()
+        __gc_drain()
+        __gc_catchup()
+        __gc_perm_finish(st)
+    }
 }
 fn __gc_perm_child(v: u64, verify: u64) {
-    if verify == 0 {
-        __gc_mark(v)
-        return
-    }
-    let b: u64 = __gc_block_of(v)
-    if b == 0 {
-        return
-    }
-    if __gc_ld32(b) == 0 {
-        return
-    }
-    let st: u64 = __gc_state() as u64
-    let zw: u32 = __gc_ld32(b +% 4)
-    if (zw & F_PERM) != 0 {
-        return
-    }
-    if (zw & M_MARK) == (__gc_ld64(st +% S_PAR) as u32) {
-        __gc_st64(st +% S_PERM_VIOL, __gc_ld64(st +% S_PERM_VIOL) + 1)
+    unsafe {
+        if verify == 0 {
+            __gc_mark(v)
+            return
+        }
+        let b: u64 = __gc_block_of(v)
+        if b == 0 {
+            return
+        }
+        if __gc_ld32(b) == 0 {
+            return
+        }
+        let st: u64 = __gc_state() as u64
+        let zw: u32 = __gc_ld32(b +% 4)
+        if (zw & F_PERM) != 0 {
+            return
+        }
+        if (zw & M_MARK) == (__gc_ld64(st +% S_PAR) as u32) {
+            __gc_st64(st +% S_PERM_VIOL, __gc_ld64(st +% S_PERM_VIOL) + 1)
+        }
     }
 }
 fn __gc_perm_walk(obj: u64, verify: u64) {
-    let st: u64 = __gc_state() as u64
-    let b: u64 = obj - HEADER
-    let zw: u32 = __gc_ld32(b +% 4)
-    let hlo: u64 = __gc_ld64(st +% S_HEAPLO)
-    let hhi: u64 = __gc_ld64(st +% S_HEAPHI)
-    if (zw & F_SLOTS) != 0 {
-        let n: u64 = __gc_ld64(obj)
-        let desc: u64 = __gc_ld64(obj +% 8)
-        let mask: u64 = desc >> 8
-        let step: u64 = desc & 255
-        if mask == 0 {
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        let b: u64 = obj - HEADER
+        let zw: u32 = __gc_ld32(b +% 4)
+        let hlo: u64 = __gc_ld64(st +% S_HEAPLO)
+        let hhi: u64 = __gc_ld64(st +% S_HEAPHI)
+        if (zw & F_SLOTS) != 0 {
+            let n: u64 = __gc_ld64(obj)
+            let desc: u64 = __gc_ld64(obj +% 8)
+            let mask: u64 = desc >> 8
+            let step: u64 = desc & 255
+            if mask == 0 {
+                return
+            }
+            let base: u64 = obj + SLOT_HEADER
+            var i: u64 = 0
+            while i < n {
+                var j: u64 = 0
+                while j < step {
+                    if ((mask >> j) & 1) != 0 {
+                        let v: u64 = __gc_ld64(base +% (i *% step +% j) *% 8)
+                        if v >= hlo && v < hhi {
+                            __gc_perm_child(v, verify)
+                        }
+                    }
+                    j = j + 1
+                }
+                i = i + 1
+            }
             return
         }
-        let base: u64 = obj + SLOT_HEADER
+        let tid: u64 = __gc_ld32(b) as u64
+        let tab: u64 = __gc_ld64(st +% S_TABLE)
+        if tid == 0 || tid > __gc_ld64(tab) {
+            return
+        }
+        let entry: u64 = tab + 8 + (tid - 1) * 64
+        let n: u64 = __gc_ld64(entry +% 16)
+        let offs: u64 = __gc_ld64(entry +% 24)
         var i: u64 = 0
         while i < n {
-            var j: u64 = 0
-            while j < step {
-                if ((mask >> j) & 1) != 0 {
-                    let v: u64 = __gc_ld64(base +% (i *% step +% j) *% 8)
-                    if v >= hlo && v < hhi {
-                        __gc_perm_child(v, verify)
-                    }
-                }
-                j = j + 1
+            let v: u64 = __gc_ld64(obj +% __gc_ld64(offs +% i *% 8))
+            if v >= hlo && v < hhi {
+                __gc_perm_child(v, verify)
             }
             i = i + 1
         }
-        return
-    }
-    let tid: u64 = __gc_ld32(b) as u64
-    let tab: u64 = __gc_ld64(st +% S_TABLE)
-    if tid == 0 || tid > __gc_ld64(tab) {
-        return
-    }
-    let entry: u64 = tab + 8 + (tid - 1) * 64
-    let n: u64 = __gc_ld64(entry +% 16)
-    let offs: u64 = __gc_ld64(entry +% 24)
-    var i: u64 = 0
-    while i < n {
-        let v: u64 = __gc_ld64(obj +% __gc_ld64(offs +% i *% 8))
-        if v >= hlo && v < hhi {
-            __gc_perm_child(v, verify)
-        }
-        i = i + 1
     }
 }
 fn __gc_perm_scan(st: u64) {
@@ -726,298 +754,318 @@ fn __gc_perm_finish(st: u64) {
     }
 }
 fn gc_perm_seal(mode: u64) -> u64 {
-    let st: u64 = __gc_state() as u64
-    if mode == 0 || mode > 2 {
-        return 0
-    }
-    if __gc_ld64(st +% S_INIT) != 1 || __gc_ld64(st +% S_PERM_MODE) != 0 || __gc_ld64(st +% S_MULTI) != 0 {
-        return 0
-    }
-    gc_collect()
-    if __gc_ld64(st +% S_PHASE) != 0 {
-        return 0
-    }
-    var n: u64 = 0
-    var bytes: u64 = 0
-    var c: u64 = __gc_ld64(st +% S_CHUNKS)
-    while c != 0 {
-        let data: u64 = c + CHUNK_HEADER
-        let block: u64 = __gc_ld64(c +% 16)
-        let count: u64 = __gc_ld64(c +% 24)
-        var i: u64 = 0
-        while i < count {
-            let b: u64 = data + i * block
-            if __gc_ld32(b) != 0 && (__gc_ld32(b +% 4) & F_WART) == 0 {
-                n = n + 1
-                bytes = bytes + block - HEADER
-            }
-            i = i + 1
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        if mode == 0 || mode > 2 {
+            return 0
         }
-        c = __gc_ld64(c)
-    }
-    if n == 0 || bytes > PERM_MAX_BYTES {
-        return 0
-    }
-    let tab: u64 = __gc_mmap(n * 16)
-    if tab == 0 {
-        return 0
-    }
-    let shd: u64 = __gc_mmap(bytes)
-    if shd == 0 {
-        __gc_munmap(tab, n * 16)
-        return 0
-    }
-    var k: u64 = 0
-    var sh: u64 = shd
-    c = __gc_ld64(st +% S_CHUNKS)
-    while c != 0 {
-        let data: u64 = c + CHUNK_HEADER
-        let block: u64 = __gc_ld64(c +% 16)
-        let count: u64 = __gc_ld64(c +% 24)
-        var i: u64 = 0
-        while i < count {
-            let b: u64 = data + i * block
-            let zw: u32 = __gc_ld32(b +% 4)
-            if __gc_ld32(b) != 0 && (zw & F_WART) == 0 {
-                __gc_st64(tab +% k *% 16, b)
-                __gc_st64(tab +% k *% 16 +% 8, block)
-                var w: u64 = 0
-                let words: u64 = (block - HEADER) / 8
-                while w < words {
-                    __gc_st64(sh +% w *% 8, __gc_ld64(b +% HEADER +% w *% 8))
-                    w = w + 1
+        if __gc_ld64(st +% S_INIT) != 1 || __gc_ld64(st +% S_PERM_MODE) != 0 || __gc_ld64(st +% S_MULTI) != 0 {
+            return 0
+        }
+        gc_collect()
+        if __gc_ld64(st +% S_PHASE) != 0 {
+            return 0
+        }
+        var n: u64 = 0
+        var bytes: u64 = 0
+        var c: u64 = __gc_ld64(st +% S_CHUNKS)
+        while c != 0 {
+            let data: u64 = c + CHUNK_HEADER
+            let block: u64 = __gc_ld64(c +% 16)
+            let count: u64 = __gc_ld64(c +% 24)
+            var i: u64 = 0
+            while i < count {
+                let b: u64 = data + i * block
+                if __gc_ld32(b) != 0 && (__gc_ld32(b +% 4) & F_WART) == 0 {
+                    n = n + 1
+                    bytes = bytes + block - HEADER
                 }
-                sh = sh + words * 8
-                __gc_st32(b +% 4, (zw & M_WITHOUT_MARK) | 1 | F_PERM)
-                k = k + 1
+                i = i + 1
             }
-            i = i + 1
+            c = __gc_ld64(c)
         }
-        c = __gc_ld64(c)
+        if n == 0 || bytes > PERM_MAX_BYTES {
+            return 0
+        }
+        let tab: u64 = __gc_mmap(n * 16)
+        if tab == 0 {
+            return 0
+        }
+        let shd: u64 = __gc_mmap(bytes)
+        if shd == 0 {
+            __gc_munmap(tab, n * 16)
+            return 0
+        }
+        var k: u64 = 0
+        var sh: u64 = shd
+        c = __gc_ld64(st +% S_CHUNKS)
+        while c != 0 {
+            let data: u64 = c + CHUNK_HEADER
+            let block: u64 = __gc_ld64(c +% 16)
+            let count: u64 = __gc_ld64(c +% 24)
+            var i: u64 = 0
+            while i < count {
+                let b: u64 = data + i * block
+                let zw: u32 = __gc_ld32(b +% 4)
+                if __gc_ld32(b) != 0 && (zw & F_WART) == 0 {
+                    __gc_st64(tab +% k *% 16, b)
+                    __gc_st64(tab +% k *% 16 +% 8, block)
+                    var w: u64 = 0
+                    let words: u64 = (block - HEADER) / 8
+                    while w < words {
+                        __gc_st64(sh +% w *% 8, __gc_ld64(b +% HEADER +% w *% 8))
+                        w = w + 1
+                    }
+                    sh = sh + words * 8
+                    __gc_st32(b +% 4, (zw & M_WITHOUT_MARK) | 1 | F_PERM)
+                    k = k + 1
+                }
+                i = i + 1
+            }
+            c = __gc_ld64(c)
+        }
+        __gc_st64(st +% S_PERM_N, n)
+        __gc_st64(st +% S_PERM_TAB, tab)
+        __gc_st64(st +% S_PERM_SHD, shd)
+        __gc_st64(st +% S_PERM_BYTES, bytes)
+        __gc_st64(st +% S_PERM_MODE, mode)
+        return n
     }
-    __gc_st64(st +% S_PERM_N, n)
-    __gc_st64(st +% S_PERM_TAB, tab)
-    __gc_st64(st +% S_PERM_SHD, shd)
-    __gc_st64(st +% S_PERM_BYTES, bytes)
-    __gc_st64(st +% S_PERM_MODE, mode)
-    return n
 }
 fn gc_perm_diag(k: u64) -> u64 {
-    let st: u64 = __gc_state() as u64
-    if k == 0 {
-        return __gc_ld64(st +% S_PERM_MODE)
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        if k == 0 {
+            return __gc_ld64(st +% S_PERM_MODE)
+        }
+        if k == 1 {
+            return __gc_ld64(st +% S_PERM_N)
+        }
+        if k == 2 {
+            return __gc_ld64(st +% S_PERM_BYTES)
+        }
+        if k == 3 {
+            return __gc_ld64(st +% S_PERM_SCANS)
+        }
+        if k == 4 {
+            return __gc_ld64(st +% S_PERM_DIRTY)
+        }
+        if k == 5 {
+            return __gc_ld64(st +% S_PERM_TRACED)
+        }
+        return __gc_ld64(st +% S_PERM_VIOL)
     }
-    if k == 1 {
-        return __gc_ld64(st +% S_PERM_N)
-    }
-    if k == 2 {
-        return __gc_ld64(st +% S_PERM_BYTES)
-    }
-    if k == 3 {
-        return __gc_ld64(st +% S_PERM_SCANS)
-    }
-    if k == 4 {
-        return __gc_ld64(st +% S_PERM_DIRTY)
-    }
-    if k == 5 {
-        return __gc_ld64(st +% S_PERM_TRACED)
-    }
-    return __gc_ld64(st +% S_PERM_VIOL)
 }
 fn __gc_cycle_step() {
-    let st: u64 = __gc_state() as u64
-    let phase: u64 = __gc_ld64(st +% S_PHASE)
-    if phase == 1 {
-        if __gcc_step(st) {
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        let phase: u64 = __gc_ld64(st +% S_PHASE)
+        if phase == 1 {
+            if __gcc_step(st) {
+                return
+            }
+            __gc_diag_inc(S_D_SCH_MARK)
+            var t0: u64 = __gc_now_ns()
+            if __gc_ld64(st +% S_HOOK) != 0 && t0 >= __gc_ld64(st +% S_HOOK_NEXT) {
+                t0 = __gc_hook_run(st, t0)
+            }
+            var n: u64 = __gc_ld64(st +% S_SLICE)
+            if n == 0 {
+                n = SLICE_TRACE
+            }
+            var budget: u64 = __gc_ld64(st +% S_ZBUDGET)
+            if budget == 0 {
+                budget = TIME_BUDGET_NS
+            }
+            __gcp_burst(st, t0, 0)
+            while __gc_ld64(st +% S_MLEN) > 0 && n > 0 {
+                var batch: u64 = TIME_PROBE
+                if batch > n {
+                    batch = n
+                }
+                n = n - __gc_drain_run(batch)
+                if __gc_now_ns() - t0 >= budget {
+                    n = 0
+                }
+            }
+            __gc_pause_record(t0, 1)
+            if __gc_ld64(st +% S_MLEN) == 0 {
+                if __gc_ld64(st +% S_OVERFLOW) != 0 {
+                    let t1: u64 = __gc_now_ns()
+                    __gc_catchup()
+                    __gc_pause_record_h(t1, 1, 5)
+                }
+                if __gc_ld64(st +% S_MLEN) == 0 {
+                    __gc_roots_rescan()
+                }
+                if __gc_ld64(st +% S_MLEN) == 0 {
+                    __gc_sweep_init()
+                    __gc_st64(st +% S_PHASE, 2)
+                }
+            }
             return
         }
-        __gc_diag_inc(S_D_SCH_MARK)
-        var t0: u64 = __gc_now_ns()
-        if __gc_ld64(st +% S_HOOK) != 0 && t0 >= __gc_ld64(st +% S_HOOK_NEXT) {
-            t0 = __gc_hook_run(st, t0)
-        }
-        var n: u64 = __gc_ld64(st +% S_SLICE)
-        if n == 0 {
-            n = SLICE_TRACE
-        }
-        var budget: u64 = __gc_ld64(st +% S_ZBUDGET)
-        if budget == 0 {
-            budget = TIME_BUDGET_NS
-        }
-        __gcp_burst(st, t0, 0)
-        while __gc_ld64(st +% S_MLEN) > 0 && n > 0 {
-            var batch: u64 = TIME_PROBE
-            if batch > n {
-                batch = n
+        if phase == 2 {
+            __gc_diag_inc(S_D_SCH_SWEEP)
+            var t0: u64 = __gc_now_ns()
+            if __gc_ld64(st +% S_HOOK) != 0 && t0 >= __gc_ld64(st +% S_HOOK_NEXT) {
+                t0 = __gc_hook_run(st, t0)
             }
-            n = n - __gc_drain_run(batch)
-            if __gc_now_ns() - t0 >= budget {
-                n = 0
+            let done: u64 = __gc_sweep_step(t0)
+            __gc_pause_record(t0, 2)
+            if done == 1 {
+                if __gc_ld64(st +% S_FINQ) != 0 {
+                    __gc_st64(st +% S_PHASE, 3)
+                } else {
+                    __gc_cycle_end()
+                }
             }
+            return
         }
-        __gc_pause_record(t0, 1)
-        if __gc_ld64(st +% S_MLEN) == 0 {
-            if __gc_ld64(st +% S_OVERFLOW) != 0 {
-                let t1: u64 = __gc_now_ns()
-                __gc_catchup()
-                __gc_pause_record_h(t1, 1, 5)
-            }
-            if __gc_ld64(st +% S_MLEN) == 0 {
-                __gc_roots_rescan()
-            }
-            if __gc_ld64(st +% S_MLEN) == 0 {
-                __gc_sweep_init()
-                __gc_st64(st +% S_PHASE, 2)
-            }
-        }
-        return
-    }
-    if phase == 2 {
-        __gc_diag_inc(S_D_SCH_SWEEP)
-        var t0: u64 = __gc_now_ns()
-        if __gc_ld64(st +% S_HOOK) != 0 && t0 >= __gc_ld64(st +% S_HOOK_NEXT) {
-            t0 = __gc_hook_run(st, t0)
-        }
-        let done: u64 = __gc_sweep_step(t0)
-        __gc_pause_record(t0, 2)
-        if done == 1 {
-            if __gc_ld64(st +% S_FINQ) != 0 {
-                __gc_st64(st +% S_PHASE, 3)
-            } else {
+        if phase == 3 {
+            if __gc_fin_slice() == 1 {
                 __gc_cycle_end()
             }
+            return
         }
-        return
-    }
-    if phase == 3 {
-        if __gc_fin_slice() == 1 {
-            __gc_cycle_end()
-        }
-        return
     }
 }
 fn __gc_cycle_done() {
-    let st: u64 = __gc_state() as u64
-    __gcc_join(st)
-    let phase: u64 = __gc_ld64(st +% S_PHASE)
-    if phase == 1 {
-        __gc_drain()
-        __gc_catchup()
-        __gc_roots_rescan()
-        __gc_sweep_init()
-        __gc_st64(st +% S_PHASE, 2)
-    }
-    if __gc_ld64(st +% S_PHASE) == 2 {
-        while __gc_sweep_step(0) == 0 {
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        __gcc_join(st)
+        let phase: u64 = __gc_ld64(st +% S_PHASE)
+        if phase == 1 {
+            __gc_drain()
+            __gc_catchup()
+            __gc_roots_rescan()
+            __gc_sweep_init()
+            __gc_st64(st +% S_PHASE, 2)
         }
-        __gc_st64(st +% S_PHASE, 3)
-    }
-    if __gc_ld64(st +% S_PHASE) == 3 {
-        __gc_fin_all()
-        __gc_cycle_end()
+        if __gc_ld64(st +% S_PHASE) == 2 {
+            while __gc_sweep_step(0) == 0 {
+            }
+            __gc_st64(st +% S_PHASE, 3)
+        }
+        if __gc_ld64(st +% S_PHASE) == 3 {
+            __gc_fin_all()
+            __gc_cycle_end()
+        }
     }
 }
 fn __gc_barrier(field: *mut u8, value: *mut u8) {
-    let st: u64 = __gc_state() as u64
-    if (field as u64) == 0 && (value as u64) == 0 {
-        return
-    }
-    __gc_st64(st + S_BARRIEREN, __gc_ld64(st + S_BARRIEREN) + 1)
-    if __gc_ld64(st + S_CARDON) != 0 {
-        __gc_card_mark(st, field as u64)
-    }
-    if __gc_ld64(st + S_PHASE) != 0 {
-        __gc_barrier_cycle(st, value)
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        if (field as u64) == 0 && (value as u64) == 0 {
+            return
+        }
+        __gc_st64(st + S_BARRIEREN, __gc_ld64(st + S_BARRIEREN) + 1)
+        if __gc_ld64(st + S_CARDON) != 0 {
+            __gc_card_mark(st, field as u64)
+        }
+        if __gc_ld64(st + S_PHASE) != 0 {
+            __gc_barrier_cycle(st, value)
+        }
     }
 }
 fn __gc_barrier_slow(field: *mut u8, value: *mut u8) {
-    let st: u64 = __gc_state() as u64
-    if __gc_ld64(st + S_CARDON) != 0 {
-        __gc_card_mark(st, field as u64)
-    }
-    if __gc_ld64(st + S_PHASE) != 0 {
-        __gc_barrier_cycle(st, value)
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        if __gc_ld64(st + S_CARDON) != 0 {
+            __gc_card_mark(st, field as u64)
+        }
+        if __gc_ld64(st + S_PHASE) != 0 {
+            __gc_barrier_cycle(st, value)
+        }
     }
 }
 fn __gc_shade_in_cycle(st: u64, value: *mut u8) {
     // sweeping: whatever the program can still store was reached by the marker
     let ph: u64 = __gc_ld64(st + S_PHASE)
     if ph != 0 && ph != 2 {
-        __gc_mark(value as u64)
+        unsafe { __gc_mark(value as u64) }
     }
 }
 fn gc_finalizer_set(p: *mut u8, kind: u64) -> bool {
-    let a: u64 = p as u64
-    if a == 0 {
-        return false
+    unsafe {
+        let a: u64 = p as u64
+        if a == 0 {
+            return false
+        }
+        if kind == 0 || kind > KIND_MAX {
+            return false
+        }
+        let b: u64 = __gc_block_of(a)
+        if b == 0 {
+            return false
+        }
+        if b + HEADER != a {
+            return false
+        }
+        if __gc_ld32(b) == 0 {
+            return false
+        }
+        let zw: u32 = __gc_ld32(b + 4)
+        if (zw & F_FIN) != 0 {
+            return false
+        }
+        __gcc_state_change(b, M_MARK | F_PERM, F_FIN | ((kind as u32) << 8))
+        let st: u64 = __gc_state() as u64
+        __gc_st64(st + S_FIN_REG, __gc_ld64(st + S_FIN_REG) + 1)
+        return true
     }
-    if kind == 0 || kind > KIND_MAX {
-        return false
-    }
-    let b: u64 = __gc_block_of(a)
-    if b == 0 {
-        return false
-    }
-    if b + HEADER != a {
-        return false
-    }
-    if __gc_ld32(b) == 0 {
-        return false
-    }
-    let zw: u32 = __gc_ld32(b + 4)
-    if (zw & F_FIN) != 0 {
-        return false
-    }
-    __gcc_state_change(b, M_MARK | F_PERM, F_FIN | ((kind as u32) << 8))
-    let st: u64 = __gc_state() as u64
-    __gc_st64(st + S_FIN_REG, __gc_ld64(st + S_FIN_REG) + 1)
-    return true
 }
 fn gc_finalizer_delete(p: *mut u8) -> bool {
-    let a: u64 = p as u64
-    if a == 0 {
-        return false
+    unsafe {
+        let a: u64 = p as u64
+        if a == 0 {
+            return false
+        }
+        let b: u64 = __gc_block_of(a)
+        if b == 0 {
+            return false
+        }
+        if b + HEADER != a {
+            return false
+        }
+        if __gc_ld32(b) == 0 {
+            return false
+        }
+        let zw: u32 = __gc_ld32(b + 4)
+        if (zw & F_FIN) == 0 {
+            return false
+        }
+        if (zw & F_WART) != 0 {
+            return false
+        }
+        __gcc_state_change(b, M_MARK | F_PERM, 0)
+        return true
     }
-    let b: u64 = __gc_block_of(a)
-    if b == 0 {
-        return false
-    }
-    if b + HEADER != a {
-        return false
-    }
-    if __gc_ld32(b) == 0 {
-        return false
-    }
-    let zw: u32 = __gc_ld32(b + 4)
-    if (zw & F_FIN) == 0 {
-        return false
-    }
-    if (zw & F_WART) != 0 {
-        return false
-    }
-    __gcc_state_change(b, M_MARK | F_PERM, 0)
-    return true
 }
 fn gc_set_step_hook(code: u64, gap_ns: u64) {
-    let st: u64 = __gc_state() as u64
-    __gc_st64(st +% S_HOOK_GAP, gap_ns)
-    __gc_st64(st +% S_HOOK_NEXT, 0)
-    __gc_st64(st +% S_HOOK, code)
+    unsafe {
+        let st: u64 = __gc_state() as u64
+        __gc_st64(st +% S_HOOK_GAP, gap_ns)
+        __gc_st64(st +% S_HOOK_NEXT, 0)
+        __gc_st64(st +% S_HOOK, code)
+    }
 }
 fn gc_step_hook_count() -> u64 {
-    return __gc_ld64(__gc_state() as u64 +% S_HOOK_N)
+    unsafe { return __gc_ld64(__gc_state() as u64 +% S_HOOK_N) }
 }
 fn __thread_entry(tcb: u64) -> i32 {
-    syscall(SYS_ARCH_PRCTL, ARCH_SET_FS, tcb as i64, 0, 0, 0, 0)
-    if __gc_ld64(tcb +% FT_KIND) == GCP_KIND {
-        return __gcp_helper_main(tcb)
+    unsafe {
+        syscall(SYS_ARCH_PRCTL, ARCH_SET_FS, tcb as i64, 0, 0, 0, 0)
+        if __gc_ld64(tcb +% FT_KIND) == GCP_KIND {
+            return __gcp_helper_main(tcb)
+        }
+        __gc_st64(tcb + FT_STATE, Z_LAUFEND)
+        let r: u64 = __thread_work(__gc_ld64(tcb + FT_KIND), __gc_ld64(tcb + FT_ARG))
+        __gc_st64(tcb + FT_RES, r)
+        __thread_lists_back_locked(tcb)
+        __thread_state_set(tcb, Z_DEAD)
+        let st: u64 = __gc_state() as u64
+        __atomic_add((st + S_THREAD_N) as *mut u64, THREAD_MINUS1)
+        return 0
     }
-    __gc_st64(tcb + FT_STATE, Z_LAUFEND)
-    let r: u64 = __thread_work(__gc_ld64(tcb + FT_KIND), __gc_ld64(tcb + FT_ARG))
-    __gc_st64(tcb + FT_RES, r)
-    __thread_lists_back_locked(tcb)
-    __thread_state_set(tcb, Z_DEAD)
-    let st: u64 = __gc_state() as u64
-    __atomic_add((st + S_THREAD_N) as *mut u64, THREAD_MINUS1)
-    return 0
 }

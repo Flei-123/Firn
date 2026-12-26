@@ -19,7 +19,8 @@ for f in "$ROOT"/tools/safety/send/*.fi; do
         if echo "$out" | grep -qF -- "$text" && echo "$out" | grep -q -- "--> .*:${pos}$"; then :; else
             echo "FAIL $n: expected '$text' at $pos"; echo "$out" | head -4; fail=$((fail + 1))
         fi
-        if ! "$FIRNC" --send-check=off -o "$W/x" "$f" >/dev/null 2>&1; then
+        # Only the send rule is under test here: the fixtures also cast pointers outside `unsafe`.
+        if ! "$FIRNC" --send-check=off --unsafe=warn -o "$W/x" "$f" >/dev/null 2>&1; then
             echo "FAIL $n: must compile with --send-check=off"; fail=$((fail + 1))
         fi
         if [ -n "${FIRNC1:-}" ]; then

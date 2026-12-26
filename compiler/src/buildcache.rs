@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+use crate::cacheextras::{self, Extras};
 use crate::keyhash::{digest_hex, KeyHasher};
 use crate::modules::SourceFile;
 use std::path::{Path, PathBuf};
@@ -26,9 +27,6 @@ pub enum Input {
 }
 
 fn record(input: Input) {
-    if !crate::target::active().is_wasm() {
-        taint();
-    }
     if let Ok(mut v) = INPUTS.lock() {
         v.push(input);
     }
@@ -56,18 +54,18 @@ pub fn inputs() -> Vec<Input> {
     INPUTS.lock().map(|v| v.clone()).unwrap_or_default()
 }
 
-fn hex(data: &[u8]) -> String {
+pub(crate) fn hex(data: &[u8]) -> String {
     data.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 {
         return None;
     }
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect()
 }
 
-fn input_line(i: &Input) -> String {
+pub(crate) fn input_line(i: &Input) -> String {
     match i {
         Input::File { path, sha } => format!("dep=file {} {}", hex(path.as_bytes()), sha),
         Input::Env { name, value: Some(v) } => format!("dep=env {} 1 {}", hex(name.as_bytes()), hex(v)),
@@ -76,7 +74,7 @@ fn input_line(i: &Input) -> String {
     }
 }
 
-fn parse_input(v: &str) -> Option<Input> {
+pub(crate) fn parse_input(v: &str) -> Option<Input> {
     let f: Vec<&str> = v.split(' ').collect();
     match f.as_slice() {
         ["file", path, sha] => Some(Input::File { path: String::from_utf8(unhex(path)?).ok()?, sha: sha.to_string() }),
@@ -87,7 +85,7 @@ fn parse_input(v: &str) -> Option<Input> {
     }
 }
 
-fn input_holds(i: &Input) -> bool {
+pub(crate) fn input_holds(i: &Input) -> bool {
     match i {
         Input::File { path, sha } => match std::fs::read(path) {
             Ok(b) => digest_hex(&b) == *sha,
@@ -144,6 +142,9 @@ pub struct Entry {
 
 pub struct Head {
     pub link: LinkInfo,
+    /// Name of the entry for its objects: the key, joined with the extras.
+    pub object_key: String,
+    pub extras: Extras,
     path: PathBuf,
     offset: usize,
     len: usize,
@@ -153,7 +154,10 @@ pub struct Head {
 #[derive(Clone)]
 pub struct Slot {
     pub dir: PathBuf,
+    /// The text entry.
     pub key: String,
+    /// The name its objects are stored under (`object_key`).
+    pub objects: String,
 }
 
 pub fn cache_dir() -> Option<PathBuf> {
@@ -296,7 +300,7 @@ pub(crate) fn fast_sum(data: &[u8]) -> u64 {
     h ^ (h >> 32)
 }
 
-fn encode_head(link: &LinkInfo, asm: &str) -> String {
+fn encode_head(link: &LinkInfo, extras: Option<&str>, asm: &str) -> String {
     let mut s = String::new();
     s.push_str(MAGIC);
     s.push('\n');
@@ -308,13 +312,24 @@ fn encode_head(link: &LinkInfo, asm: &str) -> String {
     for x in &link.exports {
         s.push_str(&format!("export={}\n", x));
     }
+    if let Some(digest) = extras {
+        s.push_str(&format!("extras={}\n", digest));
+    }
     s.push_str(&format!("len={}\n", asm.len()));
     s.push_str(&format!("sum={:016x}\n", fast_sum(asm.as_bytes())));
     s.push_str("---\n");
     s
 }
 
-fn parse_head(bytes: &[u8]) -> Option<(LinkInfo, usize, usize, String)> {
+struct ParsedHead {
+    link: LinkInfo,
+    extras: Option<String>,
+    offset: usize,
+    len: usize,
+    sum: String,
+}
+
+fn parse_head(bytes: &[u8]) -> Option<ParsedHead> {
     let marker = b"\n---\n";
     let at = bytes.windows(marker.len()).take(4096).position(|w| w == marker)?;
     let head = std::str::from_utf8(&bytes[..at]).ok()?;
@@ -325,9 +340,11 @@ fn parse_head(bytes: &[u8]) -> Option<(LinkInfo, usize, usize, String)> {
     let mut link = LinkInfo::default();
     let mut len: Option<usize> = None;
     let mut sum: Option<String> = None;
+    let mut extras: Option<String> = None;
     for l in lines {
         let (k, v) = l.split_once('=')?;
         match k {
+            "extras" => extras = Some(v.to_string()),
             "kernel" => link.kernel = v == "1",
             "statics" => link.statics = v == "1",
             "lib" => link.libs.push(v.to_string()),
@@ -337,11 +354,11 @@ fn parse_head(bytes: &[u8]) -> Option<(LinkInfo, usize, usize, String)> {
             _ => return None,
         }
     }
-    Some((link, at + marker.len(), len?, sum?))
+    Some(ParsedHead { link, extras, offset: at + marker.len(), len: len?, sum: sum? })
 }
 
 fn decode(mut bytes: Vec<u8>) -> Option<Entry> {
-    let (link, offset, len, sum) = parse_head(&bytes)?;
+    let ParsedHead { link, offset, len, sum, .. } = parse_head(&bytes)?;
     bytes.drain(..offset);
     if bytes.len() != len {
         return None;
@@ -367,6 +384,15 @@ pub fn lookup(dir: &Path, key: &str) -> Option<Entry> {
     Some(e)
 }
 
+// An object belongs to the text it was assembled from, and the text depends on
+// the files of `__include_str` as much as on the key.
+fn object_key(key: &str, extras: Option<&str>) -> String {
+    match extras {
+        Some(digest) => digest_hex(format!("{}:{}", key, digest).as_bytes()),
+        None => key.to_string(),
+    }
+}
+
 pub fn lookup_head(dir: &Path, key: &str) -> Option<Head> {
     use std::io::Read;
     let path = entry_path(dir, key);
@@ -374,12 +400,20 @@ pub fn lookup_head(dir: &Path, key: &str) -> Option<Head> {
     let total = f.metadata().ok()?.len() as usize;
     let mut buf = vec![0u8; 4096.min(total)];
     f.read_exact(&mut buf).ok()?;
-    let (link, offset, len, sum) = parse_head(&buf)?;
+    let ParsedHead { link, extras: digest, offset, len, sum } = parse_head(&buf)?;
     if offset + len != total {
         return None;
     }
+    let extras = match &digest {
+        Some(d) => cacheextras::load(dir, d)?,
+        None => Extras::default(),
+    };
+    if !extras.deps_hold() {
+        return None;
+    }
     touch(&path);
-    Some(Head { link, path, offset, len, sum })
+    let object_key = object_key(key, digest.as_deref());
+    Some(Head { link, object_key, extras, path, offset, len, sum })
 }
 
 impl Head {
@@ -438,7 +472,7 @@ pub fn object_id(assembler: &str) -> String {
 }
 
 pub fn lookup_object(slot: &Slot, id: &str) -> Option<Vec<u8>> {
-    let path = object_path(&slot.dir, &slot.key, id);
+    let path = object_path(&slot.dir, &slot.objects, id);
     let obj = decode_object(std::fs::read(&path).ok()?)?;
     touch(&path);
     Some(obj)
@@ -448,7 +482,7 @@ pub fn store_object(slot: &Slot, id: &str, obj: &[u8]) -> bool {
     if !entry_path(&slot.dir, &slot.key).is_file() {
         return false;
     }
-    write_atomic(&slot.dir, &object_path(&slot.dir, &slot.key, id), &encode_object(obj))
+    write_atomic(&slot.dir, &object_path(&slot.dir, &slot.objects, id), &encode_object(obj))
 }
 
 static TMP_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -474,25 +508,22 @@ pub(crate) fn write_atomic(dir: &Path, target: &Path, data: &[u8]) -> bool {
     true
 }
 
-const WASM_MAGIC: &str = "FIRNWASM2";
+const WASM_MAGIC: &str = "FIRNWASM3";
 
 fn wasm_path(dir: &Path, key: &str) -> PathBuf {
     objects_dir(dir).join(format!("{}.wasm", key))
 }
 
-fn encode_wasm(deps: &[Input], binary: &[u8]) -> Vec<u8> {
+fn encode_wasm(extras: &Extras, binary: &[u8]) -> Vec<u8> {
     let mut v = format!("{}\n", WASM_MAGIC);
-    for d in deps {
-        v.push_str(&input_line(d));
-        v.push('\n');
-    }
+    v.push_str(&extras.lines());
     v.push_str(&format!("len={}\nsum={:016x}\n---\n", binary.len(), fast_sum(binary)));
     let mut out = v.into_bytes();
     out.extend_from_slice(binary);
     out
 }
 
-fn decode_wasm(mut bytes: Vec<u8>) -> Option<(Vec<Input>, Vec<u8>)> {
+fn decode_wasm(mut bytes: Vec<u8>) -> Option<(Extras, Vec<u8>)> {
     let marker = b"\n---\n";
     let at = bytes.windows(marker.len()).take(1 << 20).position(|w| w == marker)?;
     let head = std::str::from_utf8(&bytes[..at]).ok()?;
@@ -500,43 +531,48 @@ fn decode_wasm(mut bytes: Vec<u8>) -> Option<(Vec<Input>, Vec<u8>)> {
     if lines.next()? != WASM_MAGIC {
         return None;
     }
-    let mut deps = Vec::new();
+    let mut extras = Extras::default();
     let mut len: Option<usize> = None;
     let mut sum: Option<String> = None;
     for l in lines {
         let (k, v) = l.split_once('=')?;
         match k {
-            "dep" => deps.push(parse_input(v)?),
             "len" => len = v.parse().ok(),
             "sum" => sum = Some(v.to_string()),
-            _ => return None,
+            _ => extras.push_line(k, v)?,
         }
     }
     bytes.drain(..at + marker.len());
     if bytes.len() != len? || format!("{:016x}", fast_sum(&bytes)) != sum? {
         return None;
     }
-    Some((deps, bytes))
+    Some((extras, bytes))
 }
 
 pub fn lookup_wasm(dir: &Path, key: &str) -> Option<Vec<u8>> {
     let path = wasm_path(dir, key);
-    let (deps, body) = decode_wasm(std::fs::read(&path).ok()?)?;
-    if !deps.iter().all(input_holds) {
+    let (extras, body) = decode_wasm(std::fs::read(&path).ok()?)?;
+    if !extras.deps_hold() {
         return None;
     }
     touch(&path);
+    extras.replay();
     Some(body)
 }
 
-pub fn store_wasm(dir: &Path, key: &str, deps: &[Input], binary: &[u8]) -> bool {
-    write_atomic(dir, &wasm_path(dir, key), &encode_wasm(deps, binary))
+pub fn store_wasm(dir: &Path, key: &str, extras: &Extras, binary: &[u8]) -> bool {
+    write_atomic(dir, &wasm_path(dir, key), &encode_wasm(extras, binary))
 }
 
-pub fn store(dir: &Path, key: &str, link: &LinkInfo, asm: &str) -> bool {
-    let mut data = encode_head(link, asm).into_bytes();
+/// Returns the key under which the objects of this entry belong.
+pub fn store(dir: &Path, key: &str, link: &LinkInfo, extras: &Extras, asm: &str) -> Option<String> {
+    let digest = match extras.is_empty() {
+        true => None,
+        false => Some(cacheextras::store(dir, extras)?),
+    };
+    let mut data = encode_head(link, digest.as_deref(), asm).into_bytes();
     data.extend_from_slice(asm.as_bytes());
-    write_atomic(dir, &entry_path(dir, key), &data)
+    write_atomic(dir, &entry_path(dir, key), &data).then(|| object_key(key, digest.as_deref()))
 }
 
 pub fn prune(dir: &Path, cap: u64) {
@@ -608,7 +644,7 @@ mod tests {
     fn roundtrip_keeps_link_info_and_text() {
         let d = tmpdir("rt");
         let e = entry("line1\n---\nline2\n");
-        assert!(store(&d, "k1", &e.link, &e.asm));
+        assert!(store(&d, "k1", &e.link, &Extras::default(), &e.asm).is_some());
         let got = lookup(&d, "k1").unwrap();
         assert_eq!(got.asm, e.asm);
         assert_eq!(got.link, e.link);
@@ -620,7 +656,7 @@ mod tests {
     fn corrupted_entry_is_a_miss() {
         let d = tmpdir("bad");
         let e = entry("hello world\n");
-        assert!(store(&d, "k1", &e.link, &e.asm));
+        assert!(store(&d, "k1", &e.link, &Extras::default(), &e.asm).is_some());
         let p = entry_path(&d, "k1");
         let mut b = std::fs::read(&p).unwrap();
         let n = b.len();
@@ -637,7 +673,7 @@ mod tests {
         let d = tmpdir("prune");
         for i in 0..6 {
             let e = entry(&"x".repeat(1000));
-            assert!(store(&d, &format!("k{}", i), &e.link, &e.asm));
+            assert!(store(&d, &format!("k{}", i), &e.link, &Extras::default(), &e.asm).is_some());
             std::thread::sleep(Duration::from_millis(20));
         }
         let one = std::fs::metadata(entry_path(&d, "k0")).unwrap().len();
@@ -658,7 +694,7 @@ mod tests {
                 std::thread::spawn(move || {
                     for _ in 0..20 {
                         let e = entry(&text);
-                        assert!(store(&d, "same", &e.link, &e.asm));
+                        assert!(store(&d, "same", &e.link, &Extras::default(), &e.asm).is_some());
                         let got = lookup(&d, "same").unwrap();
                         assert_eq!(got.asm.len(), text.len());
                     }
@@ -675,7 +711,7 @@ mod tests {
     fn head_lookup_reads_link_info_and_asm_on_demand() {
         let d = tmpdir("head");
         let e = entry("body text\n");
-        assert!(store(&d, "k1", &e.link, &e.asm));
+        assert!(store(&d, "k1", &e.link, &Extras::default(), &e.asm).is_some());
         let h = lookup_head(&d, "k1").unwrap();
         assert_eq!(h.link, e.link);
         assert_eq!(h.read_asm().unwrap(), e.asm);
@@ -695,11 +731,11 @@ mod tests {
     #[test]
     fn object_roundtrip_needs_entry_and_matching_id() {
         let d = tmpdir("obj");
-        let slot = Slot { dir: d.clone(), key: "k1".to_string() };
+        let slot = Slot { dir: d.clone(), key: "k1".to_string(), objects: "k1".to_string() };
         let obj = vec![0x7f, b'E', b'L', b'F', 0, 1, 2, 3];
         assert!(!store_object(&slot, "aa", &obj));
         let e = entry("x\n");
-        assert!(store(&d, "k1", &e.link, &e.asm));
+        assert!(store(&d, "k1", &e.link, &Extras::default(), &e.asm).is_some());
         assert!(store_object(&slot, "aa", &obj));
         assert_eq!(lookup_object(&slot, "aa").unwrap(), obj);
         assert!(lookup_object(&slot, "bb").is_none());
@@ -717,7 +753,7 @@ mod tests {
         let d = tmpdir("wasm");
         let bin = vec![0u8, b'a', b's', b'm', 1, 0, 0, 0, 255, 254];
         assert!(lookup_wasm(&d, "k1").is_none());
-        assert!(store_wasm(&d, "k1", &[], &bin));
+        assert!(store_wasm(&d, "k1", &Extras::default(), &bin));
         assert_eq!(lookup_wasm(&d, "k1").unwrap(), bin);
         let p = wasm_path(&d, "k1");
         let mut b = std::fs::read(&p).unwrap();
@@ -738,7 +774,7 @@ mod tests {
             Input::Env { name: "FIRN_TEST_DEP_UNSET".to_string(), value: None },
             Input::EnvHas { name: "FIRN_TEST_DEP_UNSET".to_string(), set: false },
         ];
-        assert!(store_wasm(&d, "k1", &deps, b"bin"));
+        assert!(store_wasm(&d, "k1", &Extras { deps, ..Extras::default() }, b"bin"));
         assert_eq!(lookup_wasm(&d, "k1").unwrap(), b"bin");
         std::fs::write(&f, b"two").unwrap();
         assert!(lookup_wasm(&d, "k1").is_none());

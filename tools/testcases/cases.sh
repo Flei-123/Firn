@@ -103,21 +103,24 @@ run_case() {          # $1 = file, $2 = "opt" | "noopt" | "devfast" | "safe"
 }
 
 # One negative program: the compiler has to refuse it with the message and
-# position named in line 1, a source marker, and no Rust panic.
+# position named in line 1, a source marker, and no Rust panic. An optional
+# `// args:` in line 2 adds compiler flags (checks that only warn by default).
 neg_fail() {          # $1 = file, $2 = reason
     bad "$1: $2"
     head -6 "$WORK/$(basename "$1" .fi).neg.out" | sed 's/^/        /' || true
 }
 
 run_neg_case() {      # $1 = file
-    local file="$1" hdr exp pos msg out rc want got
+    local file="$1" hdr exp pos msg out rc want got args
     out="$WORK/$(basename "$file" .fi).neg.out"
     hdr=$(head -1 "$file")
     exp=${hdr#*expect_error: }
     pos=${exp%% *}
     msg=${exp#* }
+    args=$(sed -n '2s|^// args: ||p' "$file")
     rc=0
-    "$FIRNC" -o "$WORK/$(basename "$file" .fi).neg.bin" "$file" >"$out" 2>&1 || rc=$?
+    # Unquoted on purpose: one word per flag.
+    "$FIRNC" $args -o "$WORK/$(basename "$file" .fi).neg.bin" "$file" >"$out" 2>&1 || rc=$?
     if [ "$rc" -eq 0 ]; then neg_fail "$file" "the compiler reported NO error (exit 0)"; return; fi
     if grep -qE "panicked at|RUST_BACKTRACE" "$out"; then neg_fail "$file" "a Rust panic instead of a clean error message"; return; fi
     if ! grep -qF ":$pos" "$out"; then neg_fail "$file" "position '$pos' is missing from the message"; return; fi

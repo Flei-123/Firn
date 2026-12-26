@@ -418,13 +418,12 @@ justification as a comment (`--deny=undocumented-unsafe`, the default in the
 `kernel` profile). Satisfies `L3` -- the rasterizer cannot be written fast
 without this exception.
 
-**Implementation status (r908, 22.10.2026).** The rule above is the target, not
-what is enforced by default today: `unsafe { }` and `unsafe fn` parse in `firnc0`/`firnc1`,
-but raw pointer dereference, pointer arithmetic and casts outside `unsafe` still
-compile. Both compilers warn about them in the program's own files by default;
-`--unsafe=error` rejects them everywhere (`docs/UNSAFE.md`; tests `4710`, `6750`,
-`tools/safety/ub/ub25`, `tools/safety/unsafe/run.sh`). Parts of the library are
-not marked yet; until then `L3` holds by convention only. `docs/SAFETY.md` N16.
+**Implementation status (26.12.2026).** `firnc0` and `firnc1` reject raw
+pointer operations outside `unsafe` in the program's own files by default
+(`--unsafe=warn|off` turns it down; `docs/UNSAFE.md`; tests `4710`, `6750`,
+`7781`, `tools/safety/unsafe/run.sh`). The library is marked. Libraries and
+dependency packages are only checked on request. The demand for a comment on
+every block is not enforced by default. `docs/SAFETY.md` N16.
 
 **What counts as a raw pointer operation.** Dereferencing (also `p.f`), indexing,
 arithmetic and casts of a `*T` / `*mut T` the program handles itself, a call of an

@@ -99,7 +99,7 @@ fn glwin_api(t: *mut gl.GlApi) -> bool {
     if wgl.proc("glGenVertexArrays") == 0 || wgl.proc("glDrawArraysInstanced") == 0 ||
     wgl.proc("glBlitFramebuffer") == 0 || wgl.proc("glClearBufferfv") == 0 ||
     wgl.proc("glVertexAttribDivisor") == 0 || wgl.proc("glCreateShader") == 0 {
-        *t = gl.gl_api_new()
+        unsafe { *t = gl.gl_api_new() }
         return false
     }
     gles_api(t)

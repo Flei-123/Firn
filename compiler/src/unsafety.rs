@@ -1,6 +1,6 @@
 use crate::ast::TypeExpr;
 use crate::diag::Span;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 
@@ -13,10 +13,10 @@ pub(crate) enum Mode {
 
 pub(crate) const ALLOWED: &str = "off, warn, error";
 
-// No `--unsafe=` on the command line: warn, but only about the program's own files.
-const DEFAULT_WARN: u8 = 3;
+// No `--unsafe=` on the command line: an error, but only for the program's own files.
+const DEFAULT_ERROR: u8 = 3;
 
-static MODE: AtomicU8 = AtomicU8::new(DEFAULT_WARN);
+static MODE: AtomicU8 = AtomicU8::new(DEFAULT_ERROR);
 
 static USER_FILES: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
@@ -25,6 +25,10 @@ static GENERATED_FILES: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 static SCOPE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 static UNSAFE_FNS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+// Callee name -> which parameters take a lent address although their type is a
+// plain pointer (`*self`, `&self`, `inout`). `&T` parameters show it in the type.
+static LENT_PARAMS: Mutex<Option<HashMap<String, Vec<bool>>>> = Mutex::new(None);
 
 static MARKED: Mutex<Option<HashSet<(u32, u32, u32)>>> = Mutex::new(None);
 
@@ -48,8 +52,8 @@ pub(crate) fn set_mode(m: Mode) {
 
 pub(crate) fn mode() -> Mode {
     match MODE.load(Ordering::Relaxed) {
-        1 | DEFAULT_WARN => Mode::Warn,
-        2 => Mode::Error,
+        1 => Mode::Warn,
+        2 | DEFAULT_ERROR => Mode::Error,
         _ => Mode::Off,
     }
 }
@@ -73,6 +77,19 @@ pub(crate) fn register_fn(name: &str) {
     g.get_or_insert_with(HashSet::new).insert(name.to_string());
 }
 
+pub(crate) fn register_lent_params(name: &str, lent: Vec<bool>) {
+    if !lent.contains(&true) {
+        return;
+    }
+    let mut g = LENT_PARAMS.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(HashMap::new).insert(name.to_string(), lent);
+}
+
+pub(crate) fn is_lent_param(name: &str, index: usize) -> bool {
+    let g = LENT_PARAMS.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().is_some_and(|m| m.get(name).is_some_and(|l| l.get(index) == Some(&true)))
+}
+
 pub(crate) fn is_unsafe_fn(name: &str) -> bool {
     let g = UNSAFE_FNS.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref().is_some_and(|s| s.contains(name))
@@ -89,6 +106,7 @@ pub(crate) fn is_generated_type(t: &TypeExpr) -> bool {
 }
 
 pub(crate) const CALL_SITE: &str = "a call of an unsafe fn";
+pub(crate) const LEND_SITE: &str = "lending a raw pointer to a reference parameter or receiver";
 
 pub(crate) fn site_message(what: &str) -> String {
     format!("{} is only allowed inside an 'unsafe' block or 'unsafe fn'", what)
@@ -110,7 +128,7 @@ pub(crate) fn is_user_file(file: u32) -> bool {
 }
 
 fn covered_by_default(file: u32) -> bool {
-    if MODE.load(Ordering::Relaxed) != DEFAULT_WARN {
+    if MODE.load(Ordering::Relaxed) != DEFAULT_ERROR {
         return true;
     }
     let g = USER_FILES.lock().unwrap_or_else(|e| e.into_inner());

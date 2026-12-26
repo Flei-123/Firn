@@ -24,10 +24,14 @@ The assembler text plus the link state that the front end would otherwise provid
 
 File `objects/<key>.<id>.o` next to the text entry `<key>.fc`; `<id>` = SHA-256 (16 hex digits) of the assembler identity: first line of `as --version` (`aarch64-linux-gnu-as`, `x86_64-w64-mingw32-as` per target) plus its flags, or `intern` for `--asm-intern`. A different assembler version therefore gets its own object next to the old one. The object is written only when the text entry exists, atomically, with length and checksum; a damaged object is a miss for the object only (the text entry is used and the object is rewritten; an executable built with the integrated assembler stores no text and is rebuilt). `--keep-asm` builds never load the object (they need the `.s`). The `.s` name does not enter the object (checked: identical objects under different `-o`). Text entry and object count toward the size cap and are pruned oldest first.
 
+## Build time inputs and warnings
+
+`__include_str`, `__env_or` and `__env_has` do not disable the cache: what was read is stored with the entry (`objects/<digest>.extras`, `cacheextras.rs`, named by the entry head) and re-checked on every hit; a changed file or value is a miss, and the objects are stored under key plus digest. Warnings are stored the same way and printed again by a hit, byte for byte. Proof: `bash tools/cache/run_edits.sh` (signature, constant, generic and inline body, imports, included file: warm equals cold in binary and diagnostics).
+
 ## Not cached
 
 - `--emit` other than `exe` and `asm`, `--stats`, `--timings`, `--env-log`, `--header`, `--def`, `--deps-out`, `--target=wasm32-browser` with `--emit=asm` or `--test`/`-c`
-- a build that read a build time environment variable (`__env_or`, `__env_has`), used `__include_str`, ran a `comptime` block or a comptime file read (hidden inputs the key cannot see): logged as `cache: skip`
+- a build that ran a `comptime` block or a comptime file read (hidden inputs the key cannot see): logged as `cache: skip`
 - failed builds
 
 ## Resolve manifest (hit without reading the sources)
@@ -36,7 +40,7 @@ The key needs the content of every module, and finding the modules means lexing 
 
 ## WebAssembly
 
-`--target=wasm32-browser` (`--emit=exe`, the `.wasm`) is cached as `objects/<key>.wasm`: a header (`FIRNWASM2`, hidden inputs, length, checksum) and the module bytes. A hit writes the stored bytes to the `-o` path; the output is byte-identical to a cold build. Hidden build inputs do not disable the cache here, they are recorded and re-verified on every hit: each `__include_str` file (content hash) and each `__env_or` / `__env_has` read (name and value or presence). If any changed, the entry is a miss. `comptime` blocks and comptime file reads still skip the cache (`cache: skip`). The native targets keep treating `__include_str` and `__env_*` as a skip.
+`--target=wasm32-browser` (`--emit=exe`, the `.wasm`) is cached as `objects/<key>.wasm`: a header (`FIRNWASM3`, hidden inputs, length, checksum) and the module bytes. A hit writes the stored bytes to the `-o` path; the output is byte-identical to a cold build. Hidden build inputs do not disable the cache here, they are recorded and re-verified on every hit: each `__include_str` file (content hash) and each `__env_or` / `__env_has` read (name and value or presence). If any changed, the entry is a miss. `comptime` blocks and comptime file reads still skip the cache (`cache: skip`). The native targets keep treating `__include_str` and `__env_*` as a skip.
 
 Measured (release firnc, `--opt-level=release-safe`, busy host, `bash tools/cache/measure_wasm.sh <cwd> <src>`): FirnFont web 6.9 s cold, 0.05 s hit (12 MB RSS instead of 965 MB); fUi gallery 3.6 s / 0.02 s; MC web scene 1.2 s / 0.01 s. A change of one file is a full rebuild of the module; the function cache (below) spares the optimizer passes.
 
@@ -51,14 +55,15 @@ Measured (release firnc, `--opt-level=release-safe`, busy host, `bash tools/cach
 ## Function cache
 
 The entries above are all or nothing: one changed line used to be a full rebuild. The function cache (`compiler/src/fncache/`)
-remembers the two per function steps that dominate such a rebuild, so only the functions that really changed are
-optimized and emitted again. It works together with the whole build cache, and also where that one is off (`--timings`,
+remembers the three per function steps that dominate such a rebuild, so only the functions that really changed are
+optimized, emitted and assembled again. It works together with the whole build cache, and also where that one is off (`--timings`,
 hidden build inputs): its keys hold the functions themselves.
 
 | Layer | What is stored | Key besides the context |
 |---|---|---|
 | 1 `opt_memo.rs` | the body after `opt::optimize_func` and after the late chain (`opt_late.rs`), the statistics, the "did not settle" and `ivsr` marks | the FIR of the input body; for each name it calls or addresses: length getter offset, immutable static size, "address is taken" |
 | 2 `cg_memo.rs` | the x86-64 text of one function with its local float constants, panic messages and label counts (`parcodegen.rs` renumbers them when it puts the file together); the frame size asked for the recursion budget | the FIR after phi elimination; symbol name of every mentioned function, its source line; checked mode, collector, stack guard, panic handler |
+| 3 `asm_memo.rs` | one function parsed, its own jumps settled, as runs of bytes with relocations, labels and line positions (`asm_x86/fold.rs`, `frag.rs`) | the assembler text of the function, program wide label numbers (panic messages, float pool, stack table) counted per function |
 
 The context is a digest of the compiler binary, working directory, command line (without `-o`), `FIRN*` environment,
 package manifests, `OptConfig`, target switches and profile. Why this is exact without a dependency graph: when callee G
@@ -69,10 +74,10 @@ file and a rename. A build writes back only the entries it used or added, so it 
 covers it. Every entry carries a checksum over key and payload: a damaged, truncated or foreign entry is a miss.
 
 Not memoized: the module level phases (inline, guard split, `promote` summary), layer 2 on the serial code generator
-(programs with fewer than 32 functions, Windows, aarch64), variable debug info in layer 2, and nothing at all with a
+(programs with fewer than 32 functions, Windows, aarch64), layer 3 outside the built-in x86-64 assembler, variable debug info in layer 2, and nothing at all with a
 PGO profile or `FIRN_PASS_TIMINGS`.
 
-The integrated assembler parses large texts on several threads (`asm_x86/par.rs`, `FIRN_ASM_THREADS`, same pieces as
+The integrated assembler parses function by function on several threads (`asm_x86/par.rs`, `FIRN_ASM_THREADS`, same bytes as
 serial). With it, an executable's text entry `<key>.fc` holds only the link state; the object next to it is all a hit needs.
 
 ### Measured (24.12.2026, release-safe, seconds)
@@ -88,19 +93,28 @@ as rough). "1 line" is the median of three builds after a one-line change.
 
 The goal of 1.5 s for one changed line is not reached. What is left with nearly every function hit (`--timings`):
 
-- `firnc1.fi`, 6.5 s: front end (lex, parse, mono, sema, lower) 2.1 s, assembler and linker 1.8 s, module level
-  optimizer phases and lookups 1.8 s, code generator 0.7 s. Below 1.5 s needs an incremental front end and machine code
-  stored per function.
-- `kmain.fi`, 37 s: the external `as` alone 20 s. The integrated assembler cannot take over yet: it does not know
-  `stac`.
-- Builds that read files or variables at build time (`__include_str` in `lib/fui`) or print `unsafe` warnings (the
-  kernel) get no whole build entry ("skip"), so their unchanged build costs as much as a one-line change.
+- `firnc1.fi`, 6.5 s before this wave: front end (lex, parse, mono, sema, lower) 2.1 s, assembler and linker 1.8 s,
+  module level optimizer phases and lookups 1.8 s, code generator 0.7 s. Below 1.5 s needs an incremental front end.
+- `kmain.fi`, 37 s with the external `as`, which alone took 20 s; the built-in assembler replaces it (see below).
+
+### Back half with assembled functions (26.12.2026, release-safe)
+
+`--timings` phases of a one-line rebuild on a shared 64 core host (load about 40, so read the values as rough).
+
+| Program | assembler + linker before/after | code generator before/after |
+|---|---|---|
+| `bin/firnc1.fi` (median of 5) | about 1.8 / 0.45 s (`ld` alone 0.04 s) | about 0.8 / 0.44 s |
+| OrientOS `kernel/kmain.fi` (2 builds) | 14 to 20 s with `as` / 2.4 to 3.6 s built in | |
+
+Not reached: 0.5 s for both together (about 0.9 s). What is left is serial work over the whole text (panic stack
+table, splitting, symbol and section pass), freeing the module, and rewriting the function cache pack.
+A cold kernel build is not faster with the built-in assembler (37.1 s either way).
 
 ### Switches and proof
 
 `--no-cache`, `FIRN_NO_CACHE`, `FIRN_CACHE_DIR`, `FIRN_CACHE_MAX_MB` stay valid. `FIRN_FNCACHE=0` switches both layers off,
 `FIRN_FNCACHE_VERIFY=1` recomputes on every hit and aborts on any difference, `FIRN_CACHE_LOG=1` prints
-`cache: fn opt hit=<n> miss=<m>` and the same for `cg`.
+`cache: fn opt hit=<n> miss=<m>` and the same for `cg` and `asm`.
 
 `bash tools/cache/run_fn.sh`: cold, one-line change, verify, asm and object output, aarch64, switches, damaged, truncated
 and foreign files, eight parallel builds; every output byte identical to `--no-cache`.

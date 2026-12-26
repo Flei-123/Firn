@@ -48,15 +48,17 @@ interface Order {
 struct Dot { x: i64 }
 
 impl Order for Dot {
-    fn less(*self, b: *Dot) -> bool { return (*self).x < (*b).x }
+    fn less(*self, b: *Dot) -> bool { unsafe { return (*self).x < (*b).x } }
 }
 
 fn count[T: Order](a: *T, b: *T, n: i64) -> i64 {
     var i: i64 = 0
     var s: i64 = 0
     while i < n {
-        if a.less(b) {
-            s = s + 1
+        unsafe {
+            if a.less(b) {
+                s = s + 1
+            }
         }
         i = i + 1
     }
@@ -81,15 +83,17 @@ interface OrderD {
 struct Dot { x: i64 }
 
 impl OrderD for Dot {
-    fn less(*self, b: *Dot) -> bool { return (*self).x < (*b).x }
+    fn less(*self, b: *Dot) -> bool { unsafe { return (*self).x < (*b).x } }
 }
 
 fn count_dyn(a: dyn OrderD, b: *Dot, n: i64) -> i64 {
     var i: i64 = 0
     var s: i64 = 0
     while i < n {
-        if a.less(b) {
-            s = s + 1
+        unsafe {
+            if a.less(b) {
+                s = s + 1
+            }
         }
         i = i + 1
     }

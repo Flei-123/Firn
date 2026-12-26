@@ -104,6 +104,8 @@ pub(crate) struct VarInfo {
     pub(crate) mutable: bool,
     /// A parameter the caller lent (`Param::borrows`).
     pub(crate) borrowed: bool,
+    /// A `&T` parameter: what it reaches may be read, never changed.
+    pub(crate) read_only: bool,
 }
 
 /// ROUND TUPLES -- `__tup#<id>#<n>` is the hidden binding that
@@ -737,6 +739,7 @@ impl<'a> Checker<'a> {
             if crate::unsafety::is_marked(f.body.span) {
                 crate::unsafety::register_fn(&f.name);
             }
+            crate::unsafety::register_lent_params(&f.name, f.params.iter().map(crate::ast::Param::borrows).collect());
             crate::privacy::note_method(&f.name, f.span);
             crate::deprecation::register(f);
             self.fns.insert(f.name.clone(), FnSig { params, ret });
@@ -1415,7 +1418,7 @@ constants declared before it, and '+ - * /'"
             }
         }
         if let Some(top) = self.scopes.last_mut() {
-            top.insert(name.to_string(), VarInfo { ty, mutable, borrowed: false });
+            top.insert(name.to_string(), VarInfo { ty, mutable, borrowed: false, read_only: false });
         }
     }
 
@@ -1887,7 +1890,7 @@ constants declared before it, and '+ - * /'"
             }
             ExprKind::Index(base, idx) => {
                 let (bt, mut m) = self.lvalue(base)?;
-                self.require_unsafe_index(&bt, e.span);
+                self.require_unsafe_index(base, &bt, e.span);
                 let ty = self.index_type(&bt, idx, base.span);
                 // r724: a str / Span is a read-only view
                 let bt_inner = match &bt {
@@ -2490,7 +2493,7 @@ constants declared before it, and '+ - * /'"
             }
             ExprKind::Index(base, idx) => {
                 let bt = self.expr(base, None);
-                self.require_unsafe_index(&bt, e.span);
+                self.require_unsafe_index(base, &bt, e.span);
                 self.index_type(&bt, idx, base.span)
             }
             ExprKind::Call(name, args, nspan) => {
@@ -2500,6 +2503,9 @@ constants declared before it, and '+ - * /'"
                 }
                 crate::generic_enum::set_hint(hint);
                 crate::generic_enum::set_site(e.id);
+                if self.unsafe_depth > 0 {
+                    crate::sendraw::note_unsafe_call(e.id);
+                }
                 let t = self.call(name, args, *nspan, e.span);
                 crate::capture::check_call(self, crate::impls::method_name(name).is_some(), args);
                 t
@@ -2558,6 +2564,7 @@ constants declared before it, and '+ - * /'"
                     return dst;
                 }
                 self.require_unsafe_cast(inner, (&src, &dst), te, e.span);
+                crate::gcraw::check(self, (&src, &dst), te, e.span);
                 // HOOK iface: `x as dyn I` — the interface value (iface.rs)
                 if let Some(t) = crate::iface::hook_cast(self, e.span, &src, &dst) {
                     return t;
@@ -2963,6 +2970,7 @@ constants declared before it, and '+ - * /'"
             if lt.is_error() || rt.is_error() {
                 return if lt.is_error() { Type::Error } else { lt };
             }
+            crate::constcheck::check_operands(self, op, r, &lt);
             return self.binop_type(op, &lt, &rt, e.span);
         }
         // Arithmetic and bit operations: the same integer type on both sides
@@ -3358,6 +3366,7 @@ constants declared before it, and '+ - * /'"
                 }
             }
         }
+        self.require_unsafe_lent_params(name, args);
         sig.ret
     }
 
@@ -3371,6 +3380,9 @@ constants declared before it, and '+ - * /'"
             return;
         }
         let t = crate::temp_ref::check_argument(self, a, p).unwrap_or_else(|| self.expr(a, Some(p)));
+        if matches!(p, Type::Ptr { reference: true, .. }) {
+            self.require_unsafe_lend(a);
+        }
         // ROUND 70: the ONE widening of the interpolation (see `fmt_target`).
         if self.widen.contains(&a.id)
             && t.is_concrete_int()

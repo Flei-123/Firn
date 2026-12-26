@@ -194,6 +194,7 @@ mod ivsr;
 mod addrcopy;
 mod addrsink;
 mod escape;
+mod escape_solve;
 mod foreach;
 mod forloop;
 mod collsugar;
@@ -223,6 +224,8 @@ mod borrowcheck;
 mod contracts;
 mod borrowmode;
 mod sendcheck;
+mod sendraw;
+mod gcraw;
 mod nogc;
 mod prelude;
 mod prelude_format;
@@ -268,6 +271,7 @@ mod ifconv;
 mod bitsel;
 mod bswapload;
 mod buildcache;
+mod cacheextras;
 mod fncache;
 mod cachemanifest;
 mod keyhash;
@@ -493,7 +497,7 @@ fn usage() -> String {
          --cpu=<level>      baseline (default, SSE2) | avx (three operand form)\n  \
          --no-opt           switch off the optimizer (= --opt-level=dev)\n  \
          --opt-level=<lvl>  dev | dev-fast | release-safe | release-fast\n  \
-         --unsafe=<m>       off | warn | error (raw pointer deref/cast outside 'unsafe'; default: warn for the program's own files)\n  \
+         --unsafe=<m>       off | warn | error (raw pointer deref/cast outside 'unsafe'; default: error for the program's own files)\n  \
          --unsafe-scope=<p> enforce --unsafe only in files whose path contains <p> (repeatable; default: all files)\n  \
          --edition=<year>   language edition (default: the newest; unknown ones are refused)\n  \
          --ownership=<m>    off | on | check | strict (automatic ownership, default on; off = kill switch)\n  \
@@ -1651,16 +1655,16 @@ fn run(opts: &Options) -> i32 {
 
     // The assembler works on the text alone and is the last memory peak.
     drop(module);
-    fncache::close();
     heaptrim::release_free_pages();
     tm.mark("codegen");
     let mut slot = None;
     if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
         if !buildcache::tainted() && !has_comptime {
             let link = buildcache::LinkInfo::capture();
-            if buildcache::store(dir, key, &link, cached_text(opts, &asm)) {
+            let extras = cacheextras::Extras::of_this_build();
+            if let Some(object_key) = buildcache::store(dir, key, &link, &extras, cached_text(opts, &asm)) {
                 buildcache::log("store");
-                slot = Some(buildcache::Slot { dir: dir.clone(), key: key.clone() });
+                slot = Some(buildcache::Slot { dir: dir.clone(), key: key.clone(), objects: object_key });
                 if let Some(rkey) = &resolve_key {
                     cachemanifest::store(dir, rkey, key);
                 }
@@ -1670,7 +1674,10 @@ fn run(opts: &Options) -> i32 {
         }
     }
     let link = buildcache::LinkInfo::capture();
-    finish(opts, path, target_out_manifest, Some(&asm), None, &link, slot.as_ref(), &mut tm)
+    let status = finish(opts, path, target_out_manifest, Some(&asm), None, &link, slot.as_ref(), &mut tm);
+    // The assembler is the last user of the function cache.
+    fncache::close();
+    status
 }
 
 fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>, dir: &PathBuf, key: &str) -> Option<i32> {
@@ -1681,8 +1688,8 @@ fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>,
         buildcache::log("hit");
         return Some(0);
     }
-    let slot = buildcache::Slot { dir: dir.clone(), key: key.to_string() };
     let head = buildcache::lookup_head(dir, key)?;
+    let slot = buildcache::Slot { dir: dir.clone(), key: key.to_string(), objects: head.object_key.clone() };
     let object = if opts.emit == Emit::Exe && !opts.keep_asm {
         objcache::load(&slot)
     } else {
@@ -1693,6 +1700,7 @@ fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>,
         return None;
     }
     buildcache::log("hit");
+    head.extras.replay();
     if object.is_some() {
         buildcache::log("objload");
     }
@@ -1989,7 +1997,7 @@ fn emit_wasm(
     }
     tm.mark("write .wasm");
     if let (Some((dir, key)), Emit::Exe) = (&store, opts.emit) {
-        if buildcache::store_wasm(dir, key, &buildcache::inputs(), &out.binary) {
+        if buildcache::store_wasm(dir, key, &cacheextras::Extras::of_this_build(), &out.binary) {
             buildcache::log("store");
             if let Some((mdir, rkey, mkey)) = &manifest {
                 cachemanifest::store(mdir, rkey, mkey);

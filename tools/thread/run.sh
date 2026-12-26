@@ -31,7 +31,7 @@ export FIRNLIB="$(pwd)/lib"
 
 # A program that uses all three primitives.
 cat > "$W/prim.fi" <<'EOF'
-fn main() -> i32 {
+unsafe fn main() -> i32 {
     var z: u64 = 5
     var t: u64 = 0
     let alt: u64 = __atomic_swap(&z, 5, 9)
@@ -60,7 +60,7 @@ EOF
 
 # Counter-check: the same shape, but ordinary.
 cat > "$W/plain.fi" <<'EOF'
-fn main() -> i32 {
+unsafe fn main() -> i32 {
     var z: u64 = 5
     let p: *mut u64 = &z
     if *p == 5 {
@@ -169,7 +169,7 @@ const L_WITHOUT: u64 = 8
 const L_MUTEX: u64 = 16
 const L_ROUNDS: u64 = 30000
 
-fn page() -> u64 {
+unsafe fn page() -> u64 {
     let r: i64 = syscall(L_SYS_MMAP, 0, 4096, 3, 34, -1, 0)
     if r < 0 {
         return 0
@@ -177,10 +177,10 @@ fn page() -> u64 {
     return r as u64
 }
 
-fn ld(a: u64, o: u64) -> u64 { return *((a + o) as *mut u64) }
-fn st(a: u64, o: u64, v: u64) { *((a + o) as *mut u64) = v }
+unsafe fn ld(a: u64, o: u64) -> u64 { return *((a + o) as *mut u64) }
+unsafe fn st(a: u64, o: u64, v: u64) { *((a + o) as *mut u64) = v }
 
-fn __thread_work(art: u64, arg: u64) -> u64 {
+unsafe fn __thread_work(art: u64, arg: u64) -> u64 {
     let _u: u64 = art
     var i: u64 = 0
     while i < L_ROUNDS {
@@ -193,7 +193,7 @@ fn __thread_work(art: u64, arg: u64) -> u64 {
     return L_ROUNDS
 }
 
-fn main() -> i32 {
+unsafe fn main() -> i32 {
     if !thread_init() {
         return 90
     }

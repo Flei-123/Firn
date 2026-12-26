@@ -82,7 +82,7 @@ fn bump(x: i32) -> i32 {
 }
 fn direct(c: *mut Ctx, a: i32, b: i32) -> i32 { return add(a, b) }
 fn through(c: *mut Ctx, a: i32, b: i32) -> i32 { return c.hook(a, b) }
-fn twice_wins(n: *mut Named, x: i32) -> i32 { return n.twice(x) }
+fn twice_wins(n: *mut Named, x: i32) -> i32 { unsafe { return n.twice(x) } }
 fn main() -> i32 {
     var c: Ctx = Ctx{ hook: add, n: 0 }
     var m: Named = Named{ twice: bump }

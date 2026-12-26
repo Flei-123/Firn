@@ -25,10 +25,9 @@ if [ -z "${FIRNC1:-}" ]; then
     FIRNC1=$WORK/firnc1
     "$FIRNC" "$ROOT/bin/firnc1.fi" -o "$FIRNC1" || exit 1
 fi
-check "outside, mode default" 0 "$(build "$D/outside.fi")"
-check "outside, default warns about own files" 2 "$(grep -c 'warning\[F[0-9]*\]: .* is only allowed' "$WORK/log")"
-# The second build would be a cache hit if a warning build had been stored.
-check "outside, default warns again when rebuilt" 2 "$(build "$D/outside.fi" >/dev/null; grep -c 'warning\[' "$WORK/log")"
+check "outside, mode default fails" 1 "$(build "$D/outside.fi")"
+check "outside, default rejects own files" 2 "$(grep -c '^error\[F[0-9]*\]: .* is only allowed' "$WORK/log")"
+check "outside, default rejects again when rebuilt" 1 "$(build "$D/outside.fi")"
 check "library site, default stays quiet" 0 "$(FIRNLIB="$D/fixture_lib" build "$D/uses_library.fi" >/dev/null; grep -c 'warning\[' "$WORK/log")"
 check "library site, explicit warn reports" 2 "$(FIRNLIB="$D/fixture_lib" build --unsafe=warn "$D/uses_library.fi" >/dev/null; grep -c 'warning\[' "$WORK/log")"
 for compiler in "$FIRNC" "$FIRNC1"; do
@@ -52,6 +51,18 @@ for compiler in "$FIRNC" "$FIRNC1"; do
     grep -A1 '^error\[F[0-9]*\]: .* is only allowed' "$WORK/log" | grep -v '^--$' >"$WORK/raw.$name"
     rawfiles+=("$WORK/raw.$name")
 done
+lendfiles=()
+for compiler in "$FIRNC" "$FIRNC1"; do
+    name=$(basename "$compiler")
+    "$compiler" "${OWN_FILES[@]}" "$D/lend.fi" -o "$WORK/out" >"$WORK/log" 2>&1
+    check "raw pointer lent, mode error ($name)" 5 "$(grep -c '^error\[F[0-9]*\]: lending a raw pointer' "$WORK/log")"
+    grep -A1 '^error\[F[0-9]*\]: lending' "$WORK/log" | grep -v '^--$' >"$WORK/lend.$name"
+    lendfiles+=("$WORK/lend.$name")
+    "$compiler" "${OWN_FILES[@]}" "$D/lend_wrapped.fi" -o "$WORK/out" >"$WORK/log" 2>&1
+    check "vouched and safe lends ($name)" 0 "$?"
+    check "vouched and safe lends run ($name)" 51 "$("$WORK/out" >/dev/null 2>&1; echo $?)"
+done
+check "twin lend texts and positions" "$(md5sum <"${lendfiles[0]}")" "$(md5sum <"${lendfiles[1]}")"
 check "twin raw pointer texts and positions" "$(md5sum <"${rawfiles[0]}")" "$(md5sum <"${rawfiles[1]}")"
 check "outside, mode off" 0 "$(build --unsafe=off "$D/outside.fi")"
 check "outside, mode off is quiet" 0 "$(grep -c 'warning\[' "$WORK/log")"
@@ -67,12 +78,12 @@ check "wrapped, runs" 10 "$("$WORK/out" >/dev/null 2>&1; echo $?)"
 check "bad mode rejected" 2 "$(build --unsafe=maybe "$D/wrapped.fi")"
 check "calls, mode warn reports 2" 2 "$(build --unsafe=warn "$D/calls.fi" >/dev/null; grep -c 'warning\[F[0-9]*\]: a call of an unsafe fn' "$WORK/log")"
 check "calls, mode error fails" 1 "$(build --unsafe=error "$D/calls.fi")"
-check "calls, mode off builds" 0 "$(build "$D/calls.fi")"
+check "calls, mode off builds" 0 "$(build --unsafe=off "$D/calls.fi")"
 check "wrapped call, mode error" 0 "$(build --unsafe=error "$D/wrapped_call.fi")"
 check "wrapped call, runs" 3 "$("$WORK/out" >/dev/null 2>&1; echo $?)"
 check "asm, mode warn reports" 1 "$(build --unsafe=warn "$D/asm.fi" >/dev/null; grep -c 'warning\[F[0-9]*\]: inline assembly is only allowed' "$WORK/log")"
 check "asm, mode error fails" 1 "$(build --unsafe=error "$D/asm.fi")"
-check "asm, mode off builds" 0 "$(build "$D/asm.fi")"
+check "asm, mode off builds" 0 "$(build --unsafe=off "$D/asm.fi")"
 check "asm wrapped, mode error" 0 "$(build --unsafe=error "$D/asm_wrapped.fi")"
 check "asm wrapped, runs" 7 "$("$WORK/out" >/dev/null 2>&1; echo $?)"
 for f in outside calls sites wrapped_call asm; do
@@ -87,6 +98,12 @@ for f in outside uses_library; do
     FIRNLIB="$D/fixture_lib" "$FIRNC" "$D/$f.fi" -o "$WORK/o0" 2>&1 | grep 'warning\[' >"$WORK/w0"
     FIRNLIB="$D/fixture_lib" "$FIRNC1" "$D/$f.fi" -o "$WORK/o1" 2>&1 | grep 'warning\[' >"$WORK/w1"
     check "twin default $f" "$(md5sum <"$WORK/w0")" "$(md5sum <"$WORK/w1")"
+done
+# The GC runtime is embedded in the compiler, so the lib/ audit cannot see all
+# of it: every runtime variant must build with its own sites as errors.
+for variant in "" --gc-runtime=certus --gc-cards --ownership=strict; do
+    check "gc runtime marked ${variant:-default}" 0 \
+        "$(FIRNLIB="$ROOT/lib" build $variant --unsafe=error --unsafe-scope=lib/gc/ "$ROOT/tests/842_gcmap_basic.fi")"
 done
 [ "$fail" -eq 0 ] || { echo "$fail failed"; exit 1; }
 echo "all ok"

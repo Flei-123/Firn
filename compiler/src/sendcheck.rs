@@ -10,6 +10,7 @@ use crate::fx::HashMap;
 use crate::gc;
 use crate::refparam::walk_exprs;
 use crate::sema::Checker;
+use crate::sendraw::{is_unsafe_call, RawTypes};
 use crate::types::{Type, TypeCtx};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -28,6 +29,9 @@ const SEND_SINKS: &[(&str, &[usize])] = &[
 
 /// Reference counters without atomics: two threads would lose updates. `Arc` is the shared form.
 const UNSYNCED_COUNTERS: &[&str] = &["RefCount__", "WeakRef__"];
+
+/// Sinks that copy the bytes behind their pointer: only those reach the other thread.
+const COPYING_SINKS: &[&str] = &["chan__chan_send", "chan__chan_try_send"];
 
 const MAX_DEPTH: u32 = 32;
 const MAX_POINTER_HOPS: u32 = 2;
@@ -102,10 +106,12 @@ struct Sinks<'a> {
     ck: &'a Checker<'a>,
     funcs: HashMap<&'a str, &'a FnDecl>,
     known: HashMap<&'a str, Vec<usize>>,
+    /// An `unsafe` helper of the program has taken over the hand-over of a raw pointer.
+    stop_at_unsafe: bool,
 }
 
 impl<'a> Sinks<'a> {
-    fn new(ck: &'a Checker<'a>, prog: &'a Program) -> Self {
+    fn new(ck: &'a Checker<'a>, prog: &'a Program, stop_at_unsafe: bool) -> Self {
         let mut known: HashMap<&'a str, Vec<usize>> = HashMap::default();
         for (name, args) in SEND_SINKS {
             known.insert(name, args.to_vec());
@@ -114,7 +120,7 @@ impl<'a> Sinks<'a> {
         for f in &prog.funcs {
             funcs.entry(f.name.as_str()).or_insert(f);
         }
-        Sinks { ck, funcs, known }
+        Sinks { ck, funcs, known, stop_at_unsafe }
     }
 
     fn of_call(&mut self, name: &str, args: &[Expr]) -> Vec<usize> {
@@ -132,6 +138,10 @@ impl<'a> Sinks<'a> {
         let Some((&key, &f)) = self.funcs.get_key_value(name) else { return Vec::new() };
         // A recursive call finds this empty entry: it adds nothing new.
         self.known.insert(key, Vec::new());
+        // A library helper answers for its own raw pointers; only the program's helpers pass the duty on.
+        if self.stop_at_unsafe && !crate::unsafety::is_user_file(f.span.file) {
+            return Vec::new();
+        }
         let mut found: Vec<usize> = Vec::new();
         if f.extern_info.is_none() && !f.params.is_empty() {
             walk_exprs(&f.body, &mut |e| self.passed_on(f, e, &mut found));
@@ -142,6 +152,9 @@ impl<'a> Sinks<'a> {
 
     fn passed_on(&mut self, f: &FnDecl, e: &Expr, found: &mut Vec<usize>) {
         let ExprKind::Call(name, args, _) = &e.kind else { return };
+        if self.stop_at_unsafe && is_unsafe_call(e.id) && crate::unsafety::is_user_file(e.span.file) {
+            return;
+        }
         for i in self.of_call(name, args) {
             let Some(ExprKind::Ident(n)) = args.get(i).map(|a| &strip_casts(a).kind) else { continue };
             if let Some(p) = f.params.iter().position(|p| p.name == *n) {
@@ -182,16 +195,69 @@ fn check_call(ck: &Checker, sinks: &mut Sinks, name: &str, args: &[Expr], errors
     }
 }
 
+fn raw_message(tcx: &TypeCtx, t: &Type) -> String {
+    format!("'{}' holds a raw pointer and reaches another thread: hand it over inside 'unsafe'", tcx.name_of(t))
+}
+
+/// Arguments and closure captures of one call that carry a raw pointer to a thread.
+fn check_raw(ck: &Checker, raw: &RawTypes, sinks: &mut Sinks, f: &FnDecl, call: &Expr, errors: &mut Vec<(Span, String)>) {
+    let ExprKind::Call(name, args, _) = &call.kind else { return };
+    if is_unsafe_call(call.id) || !crate::unsafety::is_user_file(call.span.file) {
+        return;
+    }
+    let target = crate::impls::call_target(&ck.tcx, &ck.fns, &ck.expr_types, name, args);
+    let copies = target.as_deref().is_some_and(|t| COPYING_SINKS.contains(&t));
+    let indexes = sinks.of_call(name, args);
+    for i in &indexes {
+        let Some(source) = args.get(*i).map(strip_casts) else { continue };
+        let Some(t) = ck.expr_types.get(source.id as usize) else { continue };
+        let payload = match t {
+            Type::Ptr { inner, .. } if copies => inner,
+            _ => t,
+        };
+        // A collector object or counter is reported with its own reason.
+        if bound_to_thread(&ck.tcx, t, 0, 0).is_none() && raw.holds_raw(payload) {
+            errors.push((source.span, raw_message(&ck.tcx, t)));
+        }
+    }
+    let closure_sink = target.is_some_and(|t| crate::thread_closure::is_sink(ck, &t));
+    for arg in args.iter().filter(|_| closure_sink || !indexes.is_empty()) {
+        if let Some(captured) = raw_capture(raw, f, arg) {
+            let msg = format!(
+                "this closure captures '{captured}', which holds a raw pointer, and reaches another thread: hand it over inside 'unsafe'"
+            );
+            errors.push((arg.span, msg));
+        }
+    }
+}
+
+fn raw_capture(raw: &RawTypes, f: &FnDecl, e: &Expr) -> Option<String> {
+    let ExprKind::Lambda(decl) = &strip_casts(e).kind else { return None };
+    let info = crate::fnval::closure_info(decl.id)?;
+    // A scoped thread is joined before the function goes on, so a reference parameter stays valid.
+    let scoped = crate::thread_closure::mode_of(decl.id) == Some(crate::thread_closure::Mode::Scoped);
+    let is_reference = |c: &str, t: &Type| {
+        matches!(t, Type::Ptr { reference: true, .. }) || (scoped && f.params.iter().any(|p| p.name == c && p.refk != 0))
+    };
+    info.captures.iter().find(|c| !is_reference(&c.name, &c.ty) && raw.holds_raw(&c.ty)).map(|c| c.name.clone())
+}
+
 pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
-    if !ENABLED.load(Ordering::Relaxed) || !has_bound_types(&ck.tcx) {
+    if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
     let mut errors: Vec<(Span, String)> = Vec::new();
-    let mut sinks = Sinks::new(ck, prog);
+    let bound = has_bound_types(&ck.tcx);
+    let raw = RawTypes::new(ck, prog);
+    let mut sinks = Sinks::new(ck, prog, false);
+    let mut raw_sinks = Sinks::new(ck, prog, true);
     for f in prog.funcs.iter().filter(|f| f.extern_info.is_none()) {
         walk_exprs(&f.body, &mut |e| {
             if let ExprKind::Call(name, args, _) = &e.kind {
-                check_call(ck, &mut sinks, name, args, &mut errors);
+                if bound {
+                    check_call(ck, &mut sinks, name, args, &mut errors);
+                }
+                check_raw(ck, &raw, &mut raw_sinks, f, e, &mut errors);
             }
         });
     }

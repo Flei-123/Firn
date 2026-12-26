@@ -1145,5 +1145,6 @@ pub(crate) fn hook_call(
     if matches!(sig.params.first(), Some(Type::Ptr { mutable: true, .. })) && !is_ptr {
         crate::capture::check_receiver(ck, recv);
     }
+    ck.require_unsafe_lent_params(&full, args);
     Some(sig.ret)
 }

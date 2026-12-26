@@ -39,13 +39,15 @@ gc class Node {
 
 // The dispatcher: it only counts along. Word 0 = count, word 1 = sum of the kinds.
 fn __gc_finalize(kind: u64, p: *mut u8) {
-    let k: Gc[Node] = p as Gc[Node]
-    let z: u64 = k.counter as u64
-    if z == 0 {
-        return
+    unsafe {
+        let k: Gc[Node] = p as Gc[Node]
+        let z: u64 = k.counter as u64
+        if z == 0 {
+            return
+        }
+        *(z as *mut u64) = *(z as *mut u64) + 1
+        *((z + 8) as *mut u64) = *((z + 8) as *mut u64) + kind
     }
-    *(z as *mut u64) = *(z as *mut u64) + 1
-    *((z + 8) as *mut u64) = *((z + 8) as *mut u64) + kind
 }
 
 const F_SYS_MMAP: i64 = 9
@@ -61,173 +63,179 @@ fn page() -> u64 {
 }
 
 fn ld(a: u64) -> u64 {
-    return *(a as *mut u64)
+    unsafe { return *(a as *mut u64) }
 }
 
 // One round: build a short chain, close it into a ring, set a weak
 // reference and let it fall. Exactly the case that keeps the collector
 // busy (cycle + weak reference + a finalizer where applicable).
 fn round(z: u64, id: u64, with_fin: bool, observer: Gc[Node]) -> AllocError!bool {
-    var first: Gc[Node] = gc_null[Node]()
-    var previous: Gc[Node] = gc_null[Node]()
-    var i: u64 = 0
-    while i < CHAIN {
-        let k: Gc[Node] = try gc Node {
-            next: previous,
-            view: weak_null[Node](),
-            counter: z as *mut u8,
-            id: id + i
+    unsafe {
+        var first: Gc[Node] = gc_null[Node]()
+        var previous: Gc[Node] = gc_null[Node]()
+        var i: u64 = 0
+        while i < CHAIN {
+            let k: Gc[Node] = try gc Node {
+                next: previous,
+                view: weak_null[Node](),
+                counter: z as *mut u8,
+                id: id + i
+            }
+            if i == 0 {
+                first = k
+            } else {
+                k.view = weak(previous)
+            }
+            previous = k
+            i = i + 1
         }
-        if i == 0 {
-            first = k
-        } else {
-            k.view = weak(previous)
+        // Close the ring -- without a collector that would leak.
+        first.next = previous
+        // A LIVE object gets a weak reference to a dying one:
+        // only that way does clearing the weak fields cost anything at all, and only
+        // that way is the promise 'it is cleared when collected' measured here.
+        if observer != gc_null[Node]() {
+            observer.view = weak(previous)
         }
-        previous = k
-        i = i + 1
-    }
-    // Close the ring -- without a collector that would leak.
-    first.next = previous
-    // A LIVE object gets a weak reference to a dying one:
-    // only that way does clearing the weak fields cost anything at all, and only
-    // that way is the promise 'it is cleared when collected' measured here.
-    if observer != gc_null[Node]() {
-        observer.view = weak(previous)
-    }
-    if with_fin {
-        if id % FIN_JEDER == 0 {
-            if !gc_finalizer_set(previous as *mut u8, 1 + id % 7) {
-                return false
+        if with_fin {
+            if id % FIN_JEDER == 0 {
+                if !gc_finalizer_set(previous as *mut u8, 1 + id % 7) {
+                    return false
+                }
             }
         }
+        return true
     }
-    return true
 }
 
 // Build up the live set: a long chain that stands through the whole measurement.
 fn live_set(z: u64, n: u64) -> AllocError!Gc[Node] {
-    var header: Gc[Node] = gc_null[Node]()
-    var i: u64 = 0
-    while i < n {
-        let k: Gc[Node] = try gc Node {
-            next: header,
-            view: weak_null[Node](),
-            counter: z as *mut u8,
-            id: i
+    unsafe {
+        var header: Gc[Node] = gc_null[Node]()
+        var i: u64 = 0
+        while i < n {
+            let k: Gc[Node] = try gc Node {
+                next: header,
+                view: weak_null[Node](),
+                counter: z as *mut u8,
+                id: i
+            }
+            header = k
+            i = i + 1
         }
-        header = k
-        i = i + 1
+        return header
     }
-    return header
 }
 
 fn header_line() {
     var t: [u8; 19] = "# firn-gc-final v1\n"
-    meas.meas_write((&t) as u64, 19)
+    unsafe { meas.meas_write((&t) as u64, 19) }
 }
 
 fn field(name: u64, n: i64, value: u64) {
     var h: [u8; 2] = "# "
-    meas.meas_write((&h) as u64, 2)
+    unsafe { meas.meas_write((&h) as u64, 2) }
     meas.meas_write(name, n)
     var g: [u8; 1] = "="
-    meas.meas_write((&g) as u64, 1)
+    unsafe { meas.meas_write((&g) as u64, 1) }
     meas.meas_u64(value)
     meas.meas_nl()
 }
 
 fn phase(z: u64, budget: i64, with_fin: bool, mark: u64, header: Gc[Node]) -> AllocError!u64 {
-    gc_hist_reset()
-    var ptr: Gc[Node] = header
-    let l0: u64 = gc_collections()
-    let t0: u64 = meas.meas_now_ms()
-    var cycles: u64 = 0
-    var id: u64 = mark
-    var next: u64 = 0
-    while (meas.meas_now_ms() - t0) as i64 < budget {
-        let t: u64 = meas.meas_now_ms() - t0
-        if t >= next {
-            next = t + SAMPLE_MS as u64
-            // S <phase> <t_ms> <rss_kib> <heap_bytes> <live> <runs> <fin>
-            var sm: [u8; 2] = "S\t"
-            meas.meas_write((&sm) as u64, 2)
-            meas.meas_u64(mark)
+    unsafe {
+        gc_hist_reset()
+        var ptr: Gc[Node] = header
+        let l0: u64 = gc_collections()
+        let t0: u64 = meas.meas_now_ms()
+        var cycles: u64 = 0
+        var id: u64 = mark
+        var next: u64 = 0
+        while (meas.meas_now_ms() - t0) as i64 < budget {
+            let t: u64 = meas.meas_now_ms() - t0
+            if t >= next {
+                next = t + SAMPLE_MS as u64
+                // S <phase> <t_ms> <rss_kib> <heap_bytes> <live> <runs> <fin>
+                var sm: [u8; 2] = "S\t"
+                meas.meas_write((&sm) as u64, 2)
+                meas.meas_u64(mark)
+                meas.meas_tab()
+                meas.meas_u64(t)
+                meas.meas_tab()
+                meas.meas_u64(meas.meas_rss_kib())
+                meas.meas_tab()
+                meas.meas_u64(gc_heap_bytes())
+                meas.meas_tab()
+                meas.meas_u64(gc_live_objects())
+                meas.meas_tab()
+                meas.meas_u64(gc_collections())
+                meas.meas_tab()
+                meas.meas_u64(gc_fin_runs())
+                meas.meas_nl()
+            }
+            var j: u64 = 0
+            while j < 64 {
+                if !(try round(z, id, with_fin, ptr)) {
+                    return 0
+                }
+                ptr = ptr.next
+                if ptr == gc_null[Node]() {
+                    ptr = header
+                }
+                id = id + 1
+                cycles = cycles + 1
+                j = j + 1
+            }
+        }
+        var n1: [u8; 5] = "phase"
+        field((&n1) as u64, 5, mark)
+        var n2: [u8; 6] = "cycles"
+        field((&n2) as u64, 6, cycles)
+        var n3: [u8; 12] = "sammellaeufe"
+        field((&n3) as u64, 12, gc_collections() - l0)
+        var n4: [u8; 11] = "stop_max_ns"
+        field((&n4) as u64, 11, gc_stop_max())
+        var n5: [u8; 12] = "pause_max_ns"
+        field((&n5) as u64, 12, gc_pause_ns_max())
+        var n6: [u8; 14] = "pause_total_ns"
+        field((&n6) as u64, 14, gc_pause_ns_total())
+        var n7: [u8; 7] = "rss_kib"
+        field((&n7) as u64, 7, meas.meas_rss_kib())
+        var n8: [u8; 10] = "heap_bytes"
+        field((&n8) as u64, 10, gc_heap_bytes())
+        var n9: [u8; 15] = "lebende_objekte"
+        field((&n9) as u64, 15, gc_live_objects())
+        var na: [u8; 10] = "fin_laeufe"
+        field((&na) as u64, 10, gc_fin_runs())
+        var nb: [u8; 10] = "fin_max_ns"
+        field((&nb) as u64, 10, gc_fin_ns_max())
+        var nc: [u8; 12] = "fin_total_ns"
+        field((&nc) as u64, 12, gc_fin_ns_total())
+        var nd: [u8; 15] = "fin_registriert"
+        field((&nd) as u64, 15, gc_fin_registered())
+        var ne: [u8; 12] = "weak_genullt"
+        field((&ne) as u64, 12, gc_weak_zeroed())
+        var nf: [u8; 15] = "fin_scheibe_max"
+        field((&nf) as u64, 15, gc_pause_ns_fin_max())
+        var ng: [u8; 11] = "verteiler_n"
+        field((&ng) as u64, 11, ld(z))
+        var nh: [u8; 15] = "cpu_stop_max_ns"
+        field((&nh) as u64, 15, gc_cpu_stop_max())
+        // Histogram of the WHOLE interruption (type 7), 16 buckets.
+        var i: u64 = 0
+        while i < 16 {
+            var hh: [u8; 6] = "hist7\t"
+            meas.meas_write((&hh) as u64, 6)
+            meas.meas_u64(i)
             meas.meas_tab()
-            meas.meas_u64(t)
+            meas.meas_u64(gc_hist(7, i))
             meas.meas_tab()
-            meas.meas_u64(meas.meas_rss_kib())
-            meas.meas_tab()
-            meas.meas_u64(gc_heap_bytes())
-            meas.meas_tab()
-            meas.meas_u64(gc_live_objects())
-            meas.meas_tab()
-            meas.meas_u64(gc_collections())
-            meas.meas_tab()
-            meas.meas_u64(gc_fin_runs())
+            meas.meas_u64(gc_chist(i))
             meas.meas_nl()
+            i = i + 1
         }
-        var j: u64 = 0
-        while j < 64 {
-            if !(try round(z, id, with_fin, ptr)) {
-                return 0
-            }
-            ptr = ptr.next
-            if ptr == gc_null[Node]() {
-                ptr = header
-            }
-            id = id + 1
-            cycles = cycles + 1
-            j = j + 1
-        }
+        return cycles
     }
-    var n1: [u8; 5] = "phase"
-    field((&n1) as u64, 5, mark)
-    var n2: [u8; 6] = "cycles"
-    field((&n2) as u64, 6, cycles)
-    var n3: [u8; 12] = "sammellaeufe"
-    field((&n3) as u64, 12, gc_collections() - l0)
-    var n4: [u8; 11] = "stop_max_ns"
-    field((&n4) as u64, 11, gc_stop_max())
-    var n5: [u8; 12] = "pause_max_ns"
-    field((&n5) as u64, 12, gc_pause_ns_max())
-    var n6: [u8; 14] = "pause_total_ns"
-    field((&n6) as u64, 14, gc_pause_ns_total())
-    var n7: [u8; 7] = "rss_kib"
-    field((&n7) as u64, 7, meas.meas_rss_kib())
-    var n8: [u8; 10] = "heap_bytes"
-    field((&n8) as u64, 10, gc_heap_bytes())
-    var n9: [u8; 15] = "lebende_objekte"
-    field((&n9) as u64, 15, gc_live_objects())
-    var na: [u8; 10] = "fin_laeufe"
-    field((&na) as u64, 10, gc_fin_runs())
-    var nb: [u8; 10] = "fin_max_ns"
-    field((&nb) as u64, 10, gc_fin_ns_max())
-    var nc: [u8; 12] = "fin_total_ns"
-    field((&nc) as u64, 12, gc_fin_ns_total())
-    var nd: [u8; 15] = "fin_registriert"
-    field((&nd) as u64, 15, gc_fin_registered())
-    var ne: [u8; 12] = "weak_genullt"
-    field((&ne) as u64, 12, gc_weak_zeroed())
-    var nf: [u8; 15] = "fin_scheibe_max"
-    field((&nf) as u64, 15, gc_pause_ns_fin_max())
-    var ng: [u8; 11] = "verteiler_n"
-    field((&ng) as u64, 11, ld(z))
-    var nh: [u8; 15] = "cpu_stop_max_ns"
-    field((&nh) as u64, 15, gc_cpu_stop_max())
-    // Histogram of the WHOLE interruption (type 7), 16 buckets.
-    var i: u64 = 0
-    while i < 16 {
-        var hh: [u8; 6] = "hist7\t"
-        meas.meas_write((&hh) as u64, 6)
-        meas.meas_u64(i)
-        meas.meas_tab()
-        meas.meas_u64(gc_hist(7, i))
-        meas.meas_tab()
-        meas.meas_u64(gc_chist(i))
-        meas.meas_nl()
-        i = i + 1
-    }
-    return cycles
 }
 
 fn main() -> i32 {
@@ -250,29 +258,31 @@ fn main() -> i32 {
 }
 
 fn run(z: u64) -> AllocError!i32 {
-    // The live set first -- both phases see the same heap.
-    let header: Gc[Node] = try live_set(z, LIVE)
-    if header == gc_null[Node]() {
-        return 1
+    unsafe {
+        // The live set first -- both phases see the same heap.
+        let header: Gc[Node] = try live_set(z, LIVE)
+        if header == gc_null[Node]() {
+            return 1
+        }
+        if (try phase(z, BUDGET_MS, false, 1000, header)) == 0 {
+            return 2
+        }
+        if (try phase(z, BUDGET_B_MS, true, 2000, header)) == 0 {
+            return 3
+        }
+        // The live set has to have survived both phases -- otherwise the
+        // collector has collected something live and the measurement is worthless.
+        var n: u64 = 0
+        var p: Gc[Node] = header
+        while p != gc_null[Node]() && n < LIVE + 10 {
+            n = n + 1
+            p = p.next
+        }
+        if n != LIVE {
+            return 4
+        }
+        var nz: [u8; 14] = "kette_geprueft"
+        field((&nz) as u64, 14, n)
+        return 0
     }
-    if (try phase(z, BUDGET_MS, false, 1000, header)) == 0 {
-        return 2
-    }
-    if (try phase(z, BUDGET_B_MS, true, 2000, header)) == 0 {
-        return 3
-    }
-    // The live set has to have survived both phases -- otherwise the
-    // collector has collected something live and the measurement is worthless.
-    var n: u64 = 0
-    var p: Gc[Node] = header
-    while p != gc_null[Node]() && n < LIVE + 10 {
-        n = n + 1
-        p = p.next
-    }
-    if n != LIVE {
-        return 4
-    }
-    var nz: [u8; 14] = "kette_geprueft"
-    field((&nz) as u64, 14, n)
-    return 0
 }

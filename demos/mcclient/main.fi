@@ -58,7 +58,7 @@ const CLOCK_MONOTONIC: i64 = 1
 
 fn now_ms() -> u64 {
     var ts: [i64; 2] = [0; 2]
-    syscall(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (&ts[0]) as i64, 0, 0, 0, 0)
+    unsafe { syscall(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, (&ts[0]) as i64, 0, 0, 0, 0) }
     return (ts[0] as u64) * 1000 as u64 + (ts[1] as u64) / 1000000 as u64
 }
 
@@ -126,11 +126,13 @@ fn file_value(p: u64, n: usize, key: str, out: *mut rt.Buf) -> bool {
 }
 
 fn wipe_buf(b: *mut rt.Buf) {
-    let p: u64 = rt.buf_ptr(b)
-    var i: usize = 0
-    while i < (*b).cap {
-        rt.st8(p, i, 0 as u8)
-        i = i + 1
+    unsafe {
+        let p: u64 = rt.buf_ptr(b)
+        var i: usize = 0
+        while i < (*b).cap {
+            rt.st8(p, i, 0 as u8)
+            i = i + 1
+        }
     }
 }
 
@@ -181,425 +183,437 @@ static mut g_ul_bad: u64 = 0
 
 // Stores one decoded column (or counts it as bad / partial). Takes ownership of `p`.
 fn store_chunk(w: *mut mc_world.World, st: *mut Stats, p: u64, ok: bool) {
-    let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
-    if !ok {
-        mc_chunk.chunk_release(p)
-        (*st).chunk_bad = (*st).chunk_bad + 1 as u64
-        return
+    unsafe {
+        let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
+        if !ok {
+            mc_chunk.chunk_release(p)
+            (*st).chunk_bad = (*st).chunk_bad + 1 as u64
+            return
+        }
+        // a section update (groundUp = false) is merged into its stored column, a whole column replaces
+        // the stored one; world_apply takes ownership of `p` in every case
+        let was_update: bool = (*c).ground_up == 0
+        let r: i32 = mc_world.world_apply(w, p)
+        if r == mc_world.APPLY_MERGED {
+            (*st).merged = (*st).merged + 1 as u64
+            return
+        }
+        if r == mc_world.APPLY_DROPPED {
+            (*st).partial = (*st).partial + 1 as u64
+            return
+        }
+        if r != mc_world.APPLY_STORED || was_update {
+            (*st).chunk_bad = (*st).chunk_bad + 1 as u64
+            return
+        }
+        if (*c).light != 0 {
+            // MC_KEEP_LIGHT=1: the kept light arrays must hash like the packet octets (and so like the reference client)
+            if mc_lightpkt.lightdata_hash((*c).light as *mut mc_lightpkt.LightData) == (*c).light_hash { g_lk_ok = g_lk_ok + 1 as u64 } else { g_lk_bad = g_lk_bad + 1 as u64 }
+        }
+        let t: u64 = now_ms()
+        if (*st).chunks == 0 as u64 {
+            (*st).t_first_chunk = t
+        }
+        (*st).t_last_chunk = t
+        (*st).chunks = (*st).chunks + 1 as u64
     }
-    // a section update (groundUp = false) is merged into its stored column, a whole column replaces
-    // the stored one; world_apply takes ownership of `p` in every case
-    let was_update: bool = (*c).ground_up == 0
-    let r: i32 = mc_world.world_apply(w, p)
-    if r == mc_world.APPLY_MERGED {
-        (*st).merged = (*st).merged + 1 as u64
-        return
-    }
-    if r == mc_world.APPLY_DROPPED {
-        (*st).partial = (*st).partial + 1 as u64
-        return
-    }
-    if r != mc_world.APPLY_STORED || was_update {
-        (*st).chunk_bad = (*st).chunk_bad + 1 as u64
-        return
-    }
-    if (*c).light != 0 {
-        // MC_KEEP_LIGHT=1: the kept light arrays must hash like the packet octets (and so like the reference client)
-        if mc_lightpkt.lightdata_hash((*c).light as *mut mc_lightpkt.LightData) == (*c).light_hash { g_lk_ok = g_lk_ok + 1 as u64 } else { g_lk_bad = g_lk_bad + 1 as u64 }
-    }
-    let t: u64 = now_ms()
-    if (*st).chunks == 0 as u64 {
-        (*st).t_first_chunk = t
-    }
-    (*st).t_last_chunk = t
-    (*st).chunks = (*st).chunks + 1 as u64
 }
 
 fn on_map_chunk(cl: *mut mc_client.Client, sc: *mut mc_chunk.Scratch, w: *mut mc_world.World, st: *mut Stats) {
-    let p: u64 = mc_chunk.chunk_alloc()
-    if p == 0 {
-        (*st).chunk_bad = (*st).chunk_bad + 1 as u64
-        return
+    unsafe {
+        let p: u64 = mc_chunk.chunk_alloc()
+        if p == 0 {
+            (*st).chunk_bad = (*st).chunk_bad + 1 as u64
+            return
+        }
+        let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
+        var ok: bool = mc_chunk.chunk_decode_for(&(*cl).ver, mc_client.client_body(cl), sc, c, mc_dimension.dim_sections(&(*st).dim)) catch false
+        if ok && (*cl).ver.chunk_format == mc_version.CF_LEGACY_8 && mc_chunk.chunk_is_unload_legacy8(c) {
+            // 1.8 has no unload packet: an empty ground-up column removes the chunk
+            mc_world.world_remove(w, (*c).x, (*c).z)
+            mc_chunk.chunk_release(p)
+            (*st).unloads = (*st).unloads + 1 as u64
+            return
+        }
+        if ok && g_flat_tab != 0 {
+            // MC_FLATTEN=1 (1.12.2): legacy id<<4|meta -> 1.20.1 state ids before the column is stored
+            ok = mc_chunk.chunk_remap_blocks(c, sc, g_flat_tab, mc_flat.FLAT_STATES) catch false
+        }
+        store_chunk(w, st, p, ok)
     }
-    let c: *mut mc_chunk.Chunk = p as *mut mc_chunk.Chunk
-    var ok: bool = mc_chunk.chunk_decode_for(&(*cl).ver, mc_client.client_body(cl), sc, c, mc_dimension.dim_sections(&(*st).dim)) catch false
-    if ok && (*cl).ver.chunk_format == mc_version.CF_LEGACY_8 && mc_chunk.chunk_is_unload_legacy8(c) {
-        // 1.8 has no unload packet: an empty ground-up column removes the chunk
-        mc_world.world_remove(w, (*c).x, (*c).z)
-        mc_chunk.chunk_release(p)
-        (*st).unloads = (*st).unloads + 1 as u64
-        return
-    }
-    if ok && g_flat_tab != 0 {
-        // MC_FLATTEN=1 (1.12.2): legacy id<<4|meta -> 1.20.1 state ids before the column is stored
-        ok = mc_chunk.chunk_remap_blocks(c, sc, g_flat_tab, mc_flat.FLAT_STATES) catch false
-    }
-    store_chunk(w, st, p, ok)
 }
 
 // 1.8 map_chunk_bulk: several columns in one packet
 fn on_map_chunk_bulk(cl: *mut mc_client.Client, sc: *mut mc_chunk.Scratch, w: *mut mc_world.World, st: *mut Stats) {
-    var h: mc_chunk.Legacy8Bulk = mc_chunk.Legacy8Bulk { sky: false, n: 0, next: 0, meta: 0 }
-    let b: *mut bytes.Bytes = mc_client.client_body(cl)
-    if !(mc_chunk.legacy8_bulk_open(b, &h) catch false) {
-        (*st).chunk_bad = (*st).chunk_bad + 1 as u64
-        mc_chunk.legacy8_bulk_free(&h)
-        return
-    }
-    var i: usize = 0
-    while i < h.n {
-        let p: u64 = mc_chunk.chunk_alloc()
-        if p == 0 {
+    unsafe {
+        var h: mc_chunk.Legacy8Bulk = mc_chunk.Legacy8Bulk { sky: false, n: 0, next: 0, meta: 0 }
+        let b: *mut bytes.Bytes = mc_client.client_body(cl)
+        if !(mc_chunk.legacy8_bulk_open(b, &h) catch false) {
             (*st).chunk_bad = (*st).chunk_bad + 1 as u64
             mc_chunk.legacy8_bulk_free(&h)
             return
         }
-        let ok: bool = mc_chunk.legacy8_bulk_next(b, &h, sc, p as *mut mc_chunk.Chunk) catch false
-        store_chunk(w, st, p, ok)
-        if !ok {
-            mc_chunk.legacy8_bulk_free(&h)
-            return // the cursor is lost after a bad column
+        var i: usize = 0
+        while i < h.n {
+            let p: u64 = mc_chunk.chunk_alloc()
+            if p == 0 {
+                (*st).chunk_bad = (*st).chunk_bad + 1 as u64
+                mc_chunk.legacy8_bulk_free(&h)
+                return
+            }
+            let ok: bool = mc_chunk.legacy8_bulk_next(b, &h, sc, p as *mut mc_chunk.Chunk) catch false
+            store_chunk(w, st, p, ok)
+            if !ok {
+                mc_chunk.legacy8_bulk_free(&h)
+                return // the cursor is lost after a bad column
+            }
+            i = i + 1
         }
-        i = i + 1
+        if !mc_chunk.legacy8_bulk_complete(b, &h) {
+            (*st).chunk_bad = (*st).chunk_bad + 1 as u64
+        }
+        mc_chunk.legacy8_bulk_free(&h)
     }
-    if !mc_chunk.legacy8_bulk_complete(b, &h) {
-        (*st).chunk_bad = (*st).chunk_bad + 1 as u64
-    }
-    mc_chunk.legacy8_bulk_free(&h)
 }
 
 // CF_SECTIONS_19 / CF_LEGACY_8: the sky light arrays exist only in the overworld; Join Game and Respawn say which dimension.
 fn set_sky_from_dimension(cl: *mut mc_client.Client, sc: *mut mc_chunk.Scratch, id: i32) {
-    if (*cl).ver.chunk_format != mc_version.CF_SECTIONS_19 && (*cl).ver.chunk_format != mc_version.CF_LEGACY_8 {
-        return
-    }
-    let d: i32 = mc_dimension.dim_legacy_id(&(*cl).ver, id, mc_client.client_body(cl))
-    if d != 0 - 2 {
-        mc_chunk.scratch_set_sky(sc, d == 0)
+    unsafe {
+        if (*cl).ver.chunk_format != mc_version.CF_SECTIONS_19 && (*cl).ver.chunk_format != mc_version.CF_LEGACY_8 {
+            return
+        }
+        let d: i32 = mc_dimension.dim_legacy_id(&(*cl).ver, id, mc_client.client_body(cl))
+        if d != 0 - 2 {
+            mc_chunk.scratch_set_sky(sc, d == 0)
+        }
     }
 }
 
 // Returns 0 when it ended by the idle rule (all chunks in), negative otherwise.
 fn play_loop(cl: *mut mc_client.Client, sc: *mut mc_chunk.Scratch, w: *mut mc_world.World, es: *mut mc_entity.Store, st: *mut Stats, idle_ms: u64, view: i32) -> i32 {
-    let deadline: u64 = now_ms() + PLAY_TIMEOUT_MS
-    var result: i32 = 0 - 100
-    var running: bool = true
-    while running {
-        let now: u64 = now_ms()
-        if now > deadline {
-            result = 0 - 1
-            running = false
-        } else if (*st).chunks > 0 as u64 && now - (*st).t_last_chunk >= idle_ms {
-            result = 0
-            running = false
-        } else {
-            let id: i32 = mc_client.client_next(cl)
-            if id == mc_client.CL_TIMEOUT {
-                // nothing yet
-            } else if id < 0 {
-                result = id
+    unsafe {
+        let deadline: u64 = now_ms() + PLAY_TIMEOUT_MS
+        var result: i32 = 0 - 100
+        var running: bool = true
+        while running {
+            let now: u64 = now_ms()
+            if now > deadline {
+                result = 0 - 1
+                running = false
+            } else if (*st).chunks > 0 as u64 && now - (*st).t_last_chunk >= idle_ms {
+                result = 0
                 running = false
             } else {
-                (*st).t_last_packet = now_ms()
-                // 1. the generic schema walk over EVERY packet
-                let sch: u64 = (*cl).ver.schema_of(mc_version.ST_PLAY, mc_version.DIR_S2C, id)
-                if sch != 0 {
-                    let body: *mut bytes.Bytes = mc_client.client_body(cl)
-                    let p0: usize = bytes.bytes_pos(body)
-                    if mc_schema.walk(sch, body, 0 as *mut rt.Buf) {
-                        (*st).walk_ok = (*st).walk_ok + 1 as u64
-                    } else {
-                        (*st).walk_fail = (*st).walk_fail + 1 as u64
-                        if (*st).walk_fail <= 5 as u64 {
-                            say(f"walk FAIL id={id}\n")
-                        }
-                    }
-                    bytes.bytes_set_pos(body, p0)
-                }
-                // 1b. entity tracking (spawn / move / teleport / destroy / player info); the cursor is put back
-                mc_entity.entity_on_packet(es, &(*cl).ver, id, mc_client.client_body(cl))
-                // 2. the packets this client acts on
-                if mc_client.client_auto_reply(cl, id) {
-                    // keep alive / teleport / chunk batch answered
-                } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_JOIN_GAME) {
-                    if (*st).t_join == 0 as u64 {
-                        (*st).t_join = now_ms()
-                        (*st).dim_known = mc_dimension.dim_from_join(&(*cl).ver, id, mc_client.client_body(cl), &(*st).dim)
-                        set_sky_from_dimension(cl, sc, id)
-                        // Client Information goes out only NOW: sent right after Login Success
-                        // (before the first Play packet is read) the vanilla 1.20.1 server drops
-                        // the connection with a DecoderException (measured, docs/mc/client.md).
-                        mc_client.client_send_settings(cl, view)
-                    }
-                } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_RESPAWN) {
-                    set_sky_from_dimension(cl, sc, id)
-                } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_MAP_CHUNK) {
-                    on_map_chunk(cl, sc, w, st)
-                } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_MAP_CHUNK_BULK) {
-                    on_map_chunk_bulk(cl, sc, w, st)
-                } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_UPDATE_LIGHT) {
-                    // MC_KEEP_LIGHT=1: light of 1.14 - 1.16.5 (and later light updates of 1.18+) into Chunk.light
-                    if env.has("MC_KEEP_LIGHT") {
-                        let r: i32 = mc_world.world_update_light(w, (*cl).ver.chunk_format, (*cl).ver.protocol, mc_client.client_body(cl))
-                        if r == mc_world.ULIGHT_APPLIED { g_ul_ok = g_ul_ok + 1 as u64 }
-                        else if r == mc_world.ULIGHT_PENDING { g_ul_pending = g_ul_pending + 1 as u64 }
-                        else if r == mc_world.ULIGHT_ORPHAN { g_ul_orphan = g_ul_orphan + 1 as u64 }
-                        else if r == mc_world.ULIGHT_BAD { g_ul_bad = g_ul_bad + 1 as u64 }
-                    }
-                } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_UNLOAD_CHUNK) {
-                    (*st).unloads = (*st).unloads + 1 as u64
-                } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_KICK_DISCONNECT) {
-                    (*st).kicked = true
-                    var why: rt.Buf = rt.buf_new()
-                    if mc_client.client_kick_text(cl, &why) {
-                        rt.buf_push(&why, 0 as u8)
-                        say(f"mcclient: server disconnect text: ")
-                        io.print_bytes(rt.buf_ptr(&why), rt.buf_len(&why) - 1)
-                        say(f"\n")
-                    }
-                    result = 0 - 2
+                let id: i32 = mc_client.client_next(cl)
+                if id == mc_client.CL_TIMEOUT {
+                    // nothing yet
+                } else if id < 0 {
+                    result = id
                     running = false
+                } else {
+                    (*st).t_last_packet = now_ms()
+                    // 1. the generic schema walk over EVERY packet
+                    let sch: u64 = (*cl).ver.schema_of(mc_version.ST_PLAY, mc_version.DIR_S2C, id)
+                    if sch != 0 {
+                        let body: *mut bytes.Bytes = mc_client.client_body(cl)
+                        let p0: usize = bytes.bytes_pos(body)
+                        if mc_schema.walk(sch, body, 0 as *mut rt.Buf) {
+                            (*st).walk_ok = (*st).walk_ok + 1 as u64
+                        } else {
+                            (*st).walk_fail = (*st).walk_fail + 1 as u64
+                            if (*st).walk_fail <= 5 as u64 {
+                                say(f"walk FAIL id={id}\n")
+                            }
+                        }
+                        bytes.bytes_set_pos(body, p0)
+                    }
+                    // 1b. entity tracking (spawn / move / teleport / destroy / player info); the cursor is put back
+                    mc_entity.entity_on_packet(es, &(*cl).ver, id, mc_client.client_body(cl))
+                    // 2. the packets this client acts on
+                    if mc_client.client_auto_reply(cl, id) {
+                        // keep alive / teleport / chunk batch answered
+                    } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_JOIN_GAME) {
+                        if (*st).t_join == 0 as u64 {
+                            (*st).t_join = now_ms()
+                            (*st).dim_known = mc_dimension.dim_from_join(&(*cl).ver, id, mc_client.client_body(cl), &(*st).dim)
+                            set_sky_from_dimension(cl, sc, id)
+                            // Client Information goes out only NOW: sent right after Login Success
+                            // (before the first Play packet is read) the vanilla 1.20.1 server drops
+                            // the connection with a DecoderException (measured, docs/mc/client.md).
+                            mc_client.client_send_settings(cl, view)
+                        }
+                    } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_RESPAWN) {
+                        set_sky_from_dimension(cl, sc, id)
+                    } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_MAP_CHUNK) {
+                        on_map_chunk(cl, sc, w, st)
+                    } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_MAP_CHUNK_BULK) {
+                        on_map_chunk_bulk(cl, sc, w, st)
+                    } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_UPDATE_LIGHT) {
+                        // MC_KEEP_LIGHT=1: light of 1.14 - 1.16.5 (and later light updates of 1.18+) into Chunk.light
+                        if env.has("MC_KEEP_LIGHT") {
+                            let r: i32 = mc_world.world_update_light(w, (*cl).ver.chunk_format, (*cl).ver.protocol, mc_client.client_body(cl))
+                            if r == mc_world.ULIGHT_APPLIED { g_ul_ok = g_ul_ok + 1 as u64 }
+                            else if r == mc_world.ULIGHT_PENDING { g_ul_pending = g_ul_pending + 1 as u64 }
+                            else if r == mc_world.ULIGHT_ORPHAN { g_ul_orphan = g_ul_orphan + 1 as u64 }
+                            else if r == mc_world.ULIGHT_BAD { g_ul_bad = g_ul_bad + 1 as u64 }
+                        }
+                    } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_UNLOAD_CHUNK) {
+                        (*st).unloads = (*st).unloads + 1 as u64
+                    } else if mc_client.client_is(cl, id, mc_sem.SEM_PLAY_S2C_KICK_DISCONNECT) {
+                        (*st).kicked = true
+                        var why: rt.Buf = rt.buf_new()
+                        if mc_client.client_kick_text(cl, &why) {
+                            rt.buf_push(&why, 0 as u8)
+                            say(f"mcclient: server disconnect text: ")
+                            io.print_bytes(rt.buf_ptr(&why), rt.buf_len(&why) - 1)
+                            say(f"\n")
+                        }
+                        result = 0 - 2
+                        running = false
+                    }
                 }
             }
         }
+        return result
     }
-    return result
 }
 
 fn main(start: u64) -> i32 {
-    let t0: u64 = now_ms()
-    if rt.arg_count(start) < 5 {
-        io.eprint_line("usage: mcclient <host> <port> <name> <dump-file> [view=4] [idle-ms=2500] [protocol=763]")
-        return 2
-    }
-    let host: u64 = rt.arg_ptr(start, 1)
-    let pp: u64 = rt.arg_ptr(start, 2)
-    let name: u64 = rt.arg_ptr(start, 3)
-    let out_path: u64 = rt.arg_ptr(start, 4)
-    var view: i32 = DEFAULT_VIEW
-    var idle_ms: u64 = DEFAULT_IDLE_MS
-    var proto: i32 = DEFAULT_PROTOCOL
-    if rt.arg_count(start) > 5 {
-        let p: u64 = rt.arg_ptr(start, 5)
-        view = parse_dec(p, rt.c_length(p), DEFAULT_VIEW as i64) as i32
-    }
-    if rt.arg_count(start) > 6 {
-        let p: u64 = rt.arg_ptr(start, 6)
-        idle_ms = parse_dec(p, rt.c_length(p), DEFAULT_IDLE_MS as i64) as u64
-    }
-    if rt.arg_count(start) > 7 {
-        let p: u64 = rt.arg_ptr(start, 7)
-        proto = parse_dec(p, rt.c_length(p), DEFAULT_PROTOCOL as i64) as i32
-    }
-    let port: i64 = parse_dec(pp, rt.c_length(pp), 0 - 1)
-    if !mc_hostname.host_valid(host, rt.c_length(host)) || port <= 0 || port > 65535 {
-        io.eprint_line("mcclient: bad host or port")
-        return 2
-    }
-    var ver: mc_version.Version = mc_version.version_empty()
-    if !mc_versions.version_by_protocol(proto, &ver) {
-        io.eprint_line("mcclient: this build has no tables for that protocol number")
-        return 2
-    }
+    unsafe {
+        let t0: u64 = now_ms()
+        if rt.arg_count(start) < 5 {
+            io.eprint_line("usage: mcclient <host> <port> <name> <dump-file> [view=4] [idle-ms=2500] [protocol=763]")
+            return 2
+        }
+        let host: u64 = rt.arg_ptr(start, 1)
+        let pp: u64 = rt.arg_ptr(start, 2)
+        let name: u64 = rt.arg_ptr(start, 3)
+        let out_path: u64 = rt.arg_ptr(start, 4)
+        var view: i32 = DEFAULT_VIEW
+        var idle_ms: u64 = DEFAULT_IDLE_MS
+        var proto: i32 = DEFAULT_PROTOCOL
+        if rt.arg_count(start) > 5 {
+            let p: u64 = rt.arg_ptr(start, 5)
+            view = parse_dec(p, rt.c_length(p), DEFAULT_VIEW as i64) as i32
+        }
+        if rt.arg_count(start) > 6 {
+            let p: u64 = rt.arg_ptr(start, 6)
+            idle_ms = parse_dec(p, rt.c_length(p), DEFAULT_IDLE_MS as i64) as u64
+        }
+        if rt.arg_count(start) > 7 {
+            let p: u64 = rt.arg_ptr(start, 7)
+            proto = parse_dec(p, rt.c_length(p), DEFAULT_PROTOCOL as i64) as i32
+        }
+        let port: i64 = parse_dec(pp, rt.c_length(pp), 0 - 1)
+        if !mc_hostname.host_valid(host, rt.c_length(host)) || port <= 0 || port > 65535 {
+            io.eprint_line("mcclient: bad host or port")
+            return 2
+        }
+        var ver: mc_version.Version = mc_version.version_empty()
+        if !mc_versions.version_by_protocol(proto, &ver) {
+            io.eprint_line("mcclient: this build has no tables for that protocol number")
+            return 2
+        }
 
-    var winner: usize = 0
-    var conn: net.Conn = mc_connect.connect_host(host, rt.c_length(host), port as u16, &winner)
-    if !net.conn_is_open(&conn) {
-        io.eprint_line("mcclient: connect failed")
-        return 3
-    }
-    let t_conn: u64 = now_ms()
-    net.set_no_delay(&conn, true) catch false
+        var winner: usize = 0
+        var conn: net.Conn = mc_connect.connect_host(host, rt.c_length(host), port as u16, &winner)
+        if !net.conn_is_open(&conn) {
+            io.eprint_line("mcclient: connect failed")
+            return 3
+        }
+        let t_conn: u64 = now_ms()
+        net.set_no_delay(&conn, true) catch false
 
-    var cl: mc_client.Client = mc_client.client_new(conn, ver)
-    var world: mc_world.World = mc_world.world_new()
-    var sc: mc_chunk.Scratch = mc_chunk.scratch_new()
-    if env.has("MC_KEEP_LIGHT") { mc_chunk.scratch_set_keep_light(&sc, true) }
-    var flat: mc_flat.Flat = mc_flat.Flat { tab: 0 }
-    if env.has("MC_FLATTEN") && ver.protocol == 340 {
-        flat = mc_flat_v340.flat_make()
-        if mc_flat.flat_ok(&flat) { g_flat_tab = mc_flat.flat_table(&flat) }
-    }
-    var ents: mc_entity.Store = mc_entity.store_new()
-    var st: Stats = Stats { t_first_chunk: 0, t_last_chunk: 0, t_join: 0, t_last_packet: 0, chunks: 0, unloads: 0,
-        walk_ok: 0, walk_fail: 0, chunk_bad: 0, partial: 0, merged: 0, kicked: false, dim: mc_dimension.dim_default_overworld(), dim_known: false }
-    mc_codec.wire_timeout(&cl.w, 100)
+        var cl: mc_client.Client = mc_client.client_new(conn, ver)
+        var world: mc_world.World = mc_world.world_new()
+        var sc: mc_chunk.Scratch = mc_chunk.scratch_new()
+        if env.has("MC_KEEP_LIGHT") { mc_chunk.scratch_set_keep_light(&sc, true) }
+        var flat: mc_flat.Flat = mc_flat.Flat { tab: 0 }
+        if env.has("MC_FLATTEN") && ver.protocol == 340 {
+            flat = mc_flat_v340.flat_make()
+            if mc_flat.flat_ok(&flat) { g_flat_tab = mc_flat.flat_table(&flat) }
+        }
+        var ents: mc_entity.Store = mc_entity.store_new()
+        var st: Stats = Stats { t_first_chunk: 0, t_last_chunk: 0, t_join: 0, t_last_packet: 0, chunks: 0, unloads: 0,
+            walk_ok: 0, walk_fail: 0, chunk_bad: 0, partial: 0, merged: 0, kicked: false, dim: mc_dimension.dim_default_overworld(), dim_known: false }
+        mc_codec.wire_timeout(&cl.w, 100)
 
-    // ---- online account (optional)
-    var online: bool = false
-    var acct_blob: rt.Buf = rt.buf_new()
-    var tok: rt.Buf = rt.buf_new()
-    var acct_name: rt.Buf = rt.buf_new()
-    var base_buf: rt.Buf = rt.buf_new()
-    var sess: mc_auth.SessionClient = mc_auth.session_new()
-    var acct: mc_client.OnlineAccount = mc_client.account_new("", &sess)
-    var login_name: u64 = name
-    var rc: i32 = 0
-    if env.has("MC_ONLINE") && env.get("MC_ONLINE").length() == 1 && env.get("MC_ONLINE").chars(0) == 49 as u8 {
-        online = true
-        var path: rt.Buf = rt.buf_new()
-        var fail: str = ""
-        if !env.get_into("MC_ACCOUNT_FILE", &path) {
-            fail = "MC_ONLINE=1 needs MC_ACCOUNT_FILE"
-        } else {
-            rt.buf_push(&path, 0 as u8)
-            if !rt.read_file(rt.buf_ptr(&path), &acct_blob) {
-                fail = "cannot read MC_ACCOUNT_FILE"
-            }
-        }
-        rt.buf_free(&path)
-        var uuid_txt: rt.Buf = rt.buf_new()
-        if fail.length() == 0 {
-            let bp: u64 = rt.buf_ptr(&acct_blob)
-            let bn: usize = rt.buf_len(&acct_blob)
-            if !file_value(bp, bn, "mc_token", &tok) || rt.buf_len(&tok) == 0 {
-                fail = "account file has no mc_token line"
-            } else if !file_value(bp, bn, "uuid", &uuid_txt) || !mc_auth.uuid_from_text(rt.buf_ptr(&uuid_txt), rt.buf_len(&uuid_txt), (&acct.uuid[0]) as u64) {
-                fail = "account file has no valid uuid line"
-            } else if !file_value(bp, bn, "name", &acct_name) || rt.buf_len(&acct_name) == 0 {
-                fail = "account file has no name line"
-            }
-        }
-        wipe_buf(&acct_blob)
-        rt.buf_free(&acct_blob)
-        rt.buf_free(&uuid_txt)
-        if fail.length() == 0 && !mc_auth.session_init(&sess) {
-            fail = "cannot initialise the session client (TLS)"
-        }
-        if fail.length() > 0 {
-            say(f"mcclient: online login setup failed: {fail}\n")
-            rc = 8
-        } else {
-            mc_auth.session_set_system_trust(&sess, true)
-            if env.get_into("MC_SESSION_BASE", &base_buf) && rt.buf_len(&base_buf) > 0 {
-                mc_auth.session_set_base(&sess, str { p: rt.buf_data(&base_buf), n: base_buf.len })
-            }
-            acct.token = str { p: rt.buf_data(&tok), n: tok.len }
-            rt.buf_push(&acct_name, 0 as u8)
-            login_name = rt.buf_ptr(&acct_name)
-        }
-    }
-    if rc == 0 && !mc_client.client_handshake(&cl, host, port as u16, 2) {
-        io.eprint_line("mcclient: could not send the handshake")
-        rc = 4
-    }
-    var t_login: u64 = 0
-    if rc == 0 {
-        var lr: i32 = 0
-        if online {
-            lr = mc_client.client_login_online(&cl, login_name, &acct, LOGIN_WAITS)
-        } else {
-            lr = mc_client.client_login_offline(&cl, login_name, LOGIN_WAITS)
-        }
-        if lr != 0 {
-            if online || lr == mc_client.CL_ONLINE_MODE {
-                describe_failure(&cl, lr, &sess)
+        // ---- online account (optional)
+        var online: bool = false
+        var acct_blob: rt.Buf = rt.buf_new()
+        var tok: rt.Buf = rt.buf_new()
+        var acct_name: rt.Buf = rt.buf_new()
+        var base_buf: rt.Buf = rt.buf_new()
+        var sess: mc_auth.SessionClient = mc_auth.session_new()
+        var acct: mc_client.OnlineAccount = mc_client.account_new("", &sess)
+        var login_name: u64 = name
+        var rc: i32 = 0
+        if env.has("MC_ONLINE") && env.get("MC_ONLINE").length() == 1 && env.get("MC_ONLINE").chars(0) == 49 as u8 {
+            online = true
+            var path: rt.Buf = rt.buf_new()
+            var fail: str = ""
+            if !env.get_into("MC_ACCOUNT_FILE", &path) {
+                fail = "MC_ONLINE=1 needs MC_ACCOUNT_FILE"
             } else {
-                say(f"mcclient: login failed ({lr})\n")
+                rt.buf_push(&path, 0 as u8)
+                if !rt.read_file(rt.buf_ptr(&path), &acct_blob) {
+                    fail = "cannot read MC_ACCOUNT_FILE"
+                }
             }
-            rc = 5
-        }
-        t_login = now_ms()
-    }
-    var t_play: u64 = 0
-    if rc == 0 {
-        t_play = t_login
-        let pr: i32 = play_loop(&cl, &sc, &world, &ents, &st, idle_ms, view)
-        if pr != 0 {
-            say(f"mcclient: play ended with {pr}\n")
-            if st.chunks == 0 as u64 {
-                rc = 6
+            rt.buf_free(&path)
+            var uuid_txt: rt.Buf = rt.buf_new()
+            if fail.length() == 0 {
+                let bp: u64 = rt.buf_ptr(&acct_blob)
+                let bn: usize = rt.buf_len(&acct_blob)
+                if !file_value(bp, bn, "mc_token", &tok) || rt.buf_len(&tok) == 0 {
+                    fail = "account file has no mc_token line"
+                } else if !file_value(bp, bn, "uuid", &uuid_txt) || !mc_auth.uuid_from_text(rt.buf_ptr(&uuid_txt), rt.buf_len(&uuid_txt), (&acct.uuid[0]) as u64) {
+                    fail = "account file has no valid uuid line"
+                } else if !file_value(bp, bn, "name", &acct_name) || rt.buf_len(&acct_name) == 0 {
+                    fail = "account file has no name line"
+                }
+            }
+            wipe_buf(&acct_blob)
+            rt.buf_free(&acct_blob)
+            rt.buf_free(&uuid_txt)
+            if fail.length() == 0 && !mc_auth.session_init(&sess) {
+                fail = "cannot initialise the session client (TLS)"
+            }
+            if fail.length() > 0 {
+                say(f"mcclient: online login setup failed: {fail}\n")
+                rc = 8
+            } else {
+                mc_auth.session_set_system_trust(&sess, true)
+                if env.get_into("MC_SESSION_BASE", &base_buf) && rt.buf_len(&base_buf) > 0 {
+                    mc_auth.session_set_base(&sess, str { p: rt.buf_data(&base_buf), n: base_buf.len })
+                }
+                acct.token = str { p: rt.buf_data(&tok), n: tok.len }
+                rt.buf_push(&acct_name, 0 as u8)
+                login_name = rt.buf_ptr(&acct_name)
             }
         }
-    }
-
-    // ---- dump + metrics
-    if st.chunks > 0 as u64 {
-        var out: rt.Buf = rt.buf_new()
-        var digest: [u8; 32] = [0; 32]
-        dump.dump_build_fmt(&world, ver.protocol, ver.chunk_format, &out, (&digest[0]) as u64)
-        if g_lk_ok + g_lk_bad > 0 as u64 { io.fmt_eprint_line(f"mcclient: LIGHTKEPT ok={g_lk_ok} bad={g_lk_bad}") }
-        if g_ul_ok + g_ul_orphan + g_ul_bad + g_ul_pending > 0 as u64 { io.fmt_eprint_line(f"mcclient: UPDATELIGHT applied={g_ul_ok} pending={g_ul_pending} orphan={g_ul_orphan} bad={g_ul_bad}") }
-        if !rt.write_file(out_path, rt.buf_ptr(&out), rt.buf_len(&out)) {
-            io.eprint_line("mcclient: cannot write the dump file")
-            rc = 7
+        if rc == 0 && !mc_client.client_handshake(&cl, host, port as u16, 2) {
+            io.eprint_line("mcclient: could not send the handshake")
+            rc = 4
         }
-        // entity side file `<dump>.entities` (the chunk dump and its checksum stay untouched)
-        var epath: rt.Buf = rt.buf_new()
-        rt.buf_push_bytes(&epath, out_path, rt.c_length(out_path))
-        rt.buf_push_bytes(&epath, ".entities".p as u64, 9)
-        rt.buf_push(&epath, 0 as u8)
-        var eout: rt.Buf = rt.buf_new()
-        mc_entity.entity_dump(&ents, &eout)
-        if !rt.write_file(rt.buf_ptr(&epath), rt.buf_ptr(&eout), rt.buf_len(&eout)) {
-            io.eprint_line("mcclient: cannot write the entity file")
-            rc = 7
+        var t_login: u64 = 0
+        if rc == 0 {
+            var lr: i32 = 0
+            if online {
+                lr = mc_client.client_login_online(&cl, login_name, &acct, LOGIN_WAITS)
+            } else {
+                lr = mc_client.client_login_offline(&cl, login_name, LOGIN_WAITS)
+            }
+            if lr != 0 {
+                if online || lr == mc_client.CL_ONLINE_MODE {
+                    describe_failure(&cl, lr, &sess)
+                } else {
+                    say(f"mcclient: login failed ({lr})\n")
+                }
+                rc = 5
+            }
+            t_login = now_ms()
         }
-        rt.buf_free(&eout)
-        rt.buf_free(&epath)
-        var hex: rt.Buf = rt.buf_new()
-        dump.hex_digest(&hex, (&digest[0]) as u64, 32)
-        say(f"metric checksum=")
-        io.print_bytes(rt.buf_ptr(&hex), rt.buf_len(&hex))
-        say(f"\n")
-        rt.buf_free(&hex)
-        rt.buf_free(&out)
-    }
-    let t_end: u64 = now_ms()
-    var span: u64 = st.t_last_packet - t_play
-    if st.t_last_packet == 0 as u64 || span == 0 as u64 {
-        span = 1
-    }
-    let n_packets: u64 = mc_codec.wire_stat_packets(&cl.w)
-    let pps: u64 = n_packets * 1000 as u64 / span
-    say(f"metric connect_ms={t_conn - t0}\n")
-    say(f"metric login_ms={rel(t_login, t0)}\n")
-    say(f"metric join_ms={rel(st.t_join, t0)}\n")
-    say(f"metric first_chunk_ms={rel(st.t_first_chunk, t0)}\n")
-    say(f"metric total_ms={t_end - t0}\n")
-    say(f"metric packets={n_packets}\n")
-    say(f"metric bytes_in={mc_codec.wire_stat_in(&cl.w)}\n")
-    say(f"metric bytes_decompressed={mc_codec.wire_stat_inflated(&cl.w)}\n")
-    say(f"metric compressed_packets={mc_codec.wire_stat_compressed(&cl.w)}\n")
-    say(f"metric packets_per_s={pps}\n")
-    // the burst in which the chunks arrive and are decoded: first to last chunk packet
-    var cspan: u64 = st.t_last_chunk - st.t_first_chunk
-    if st.chunks == 0 as u64 || cspan == 0 as u64 {
-        cspan = 1
-    }
-    say(f"metric chunk_span_ms={cspan}\n")
-    say(f"metric chunks_per_s={st.chunks * 1000 as u64 / cspan}\n")
-    say(f"metric decoded_kb_per_s={mc_codec.wire_stat_inflated(&cl.w) / cspan}\n")
-    say(f"metric chunks={mc_world.world_count(&world)}\n")
-    say(f"metric chunk_packets={st.chunks}\n")
-    say(f"metric chunk_bad={st.chunk_bad}\n")
-    say(f"metric unloads={st.unloads}\n")
-    say(f"metric partial_chunks={st.partial}\n")
-    say(f"metric merged_chunks={st.merged}\n")
-    say(f"metric flattened={g_flat_tab != 0}\n")
-    say(f"metric entities={mc_entity.store_count(&ents)}\n")
-    say(f"metric entity_players={mc_entity.store_player_count(&ents)}\n")
-    say(f"metric entity_spawns={ents.spawns}\n")
-    say(f"metric entity_moves={ents.moves}\n")
-    say(f"metric entity_teleports={ents.teleports}\n")
-    say(f"metric entity_destroys={ents.destroys}\n")
-    say(f"metric entity_misses={ents.misses}\n")
-    say(f"metric entity_bad={ents.bad}\n")
-    say(f"metric walk_ok={st.walk_ok}\n")
-    say(f"metric walk_fail={st.walk_fail}\n")
-    say(f"metric dimension_from_join={st.dim_known} min_y={st.dim.min_y} height={st.dim.height}\n")
+        var t_play: u64 = 0
+        if rc == 0 {
+            t_play = t_login
+            let pr: i32 = play_loop(&cl, &sc, &world, &ents, &st, idle_ms, view)
+            if pr != 0 {
+                say(f"mcclient: play ended with {pr}\n")
+                if st.chunks == 0 as u64 {
+                    rc = 6
+                }
+            }
+        }
 
-    mc_entity.store_free(&ents)
-    mc_world.world_free(&world)
-    g_flat_tab = 0
-    mc_flat.flat_free(&flat)
-    mc_chunk.scratch_free(&sc)
-    mc_client.client_free(&cl)
-    // the token must not outlive the run
-    wipe_buf(&tok)
-    rt.buf_free(&tok)
-    rt.buf_free(&acct_name)
-    mc_auth.session_free(&sess)
-    rt.buf_free(&base_buf)
-    return rc
+        // ---- dump + metrics
+        if st.chunks > 0 as u64 {
+            var out: rt.Buf = rt.buf_new()
+            var digest: [u8; 32] = [0; 32]
+            dump.dump_build_fmt(&world, ver.protocol, ver.chunk_format, &out, (&digest[0]) as u64)
+            if g_lk_ok + g_lk_bad > 0 as u64 { io.fmt_eprint_line(f"mcclient: LIGHTKEPT ok={g_lk_ok} bad={g_lk_bad}") }
+            if g_ul_ok + g_ul_orphan + g_ul_bad + g_ul_pending > 0 as u64 { io.fmt_eprint_line(f"mcclient: UPDATELIGHT applied={g_ul_ok} pending={g_ul_pending} orphan={g_ul_orphan} bad={g_ul_bad}") }
+            if !rt.write_file(out_path, rt.buf_ptr(&out), rt.buf_len(&out)) {
+                io.eprint_line("mcclient: cannot write the dump file")
+                rc = 7
+            }
+            // entity side file `<dump>.entities` (the chunk dump and its checksum stay untouched)
+            var epath: rt.Buf = rt.buf_new()
+            rt.buf_push_bytes(&epath, out_path, rt.c_length(out_path))
+            rt.buf_push_bytes(&epath, ".entities".p as u64, 9)
+            rt.buf_push(&epath, 0 as u8)
+            var eout: rt.Buf = rt.buf_new()
+            mc_entity.entity_dump(&ents, &eout)
+            if !rt.write_file(rt.buf_ptr(&epath), rt.buf_ptr(&eout), rt.buf_len(&eout)) {
+                io.eprint_line("mcclient: cannot write the entity file")
+                rc = 7
+            }
+            rt.buf_free(&eout)
+            rt.buf_free(&epath)
+            var hex: rt.Buf = rt.buf_new()
+            dump.hex_digest(&hex, (&digest[0]) as u64, 32)
+            say(f"metric checksum=")
+            io.print_bytes(rt.buf_ptr(&hex), rt.buf_len(&hex))
+            say(f"\n")
+            rt.buf_free(&hex)
+            rt.buf_free(&out)
+        }
+        let t_end: u64 = now_ms()
+        var span: u64 = st.t_last_packet - t_play
+        if st.t_last_packet == 0 as u64 || span == 0 as u64 {
+            span = 1
+        }
+        let n_packets: u64 = mc_codec.wire_stat_packets(&cl.w)
+        let pps: u64 = n_packets * 1000 as u64 / span
+        say(f"metric connect_ms={t_conn - t0}\n")
+        say(f"metric login_ms={rel(t_login, t0)}\n")
+        say(f"metric join_ms={rel(st.t_join, t0)}\n")
+        say(f"metric first_chunk_ms={rel(st.t_first_chunk, t0)}\n")
+        say(f"metric total_ms={t_end - t0}\n")
+        say(f"metric packets={n_packets}\n")
+        say(f"metric bytes_in={mc_codec.wire_stat_in(&cl.w)}\n")
+        say(f"metric bytes_decompressed={mc_codec.wire_stat_inflated(&cl.w)}\n")
+        say(f"metric compressed_packets={mc_codec.wire_stat_compressed(&cl.w)}\n")
+        say(f"metric packets_per_s={pps}\n")
+        // the burst in which the chunks arrive and are decoded: first to last chunk packet
+        var cspan: u64 = st.t_last_chunk - st.t_first_chunk
+        if st.chunks == 0 as u64 || cspan == 0 as u64 {
+            cspan = 1
+        }
+        say(f"metric chunk_span_ms={cspan}\n")
+        say(f"metric chunks_per_s={st.chunks * 1000 as u64 / cspan}\n")
+        say(f"metric decoded_kb_per_s={mc_codec.wire_stat_inflated(&cl.w) / cspan}\n")
+        say(f"metric chunks={mc_world.world_count(&world)}\n")
+        say(f"metric chunk_packets={st.chunks}\n")
+        say(f"metric chunk_bad={st.chunk_bad}\n")
+        say(f"metric unloads={st.unloads}\n")
+        say(f"metric partial_chunks={st.partial}\n")
+        say(f"metric merged_chunks={st.merged}\n")
+        say(f"metric flattened={g_flat_tab != 0}\n")
+        say(f"metric entities={mc_entity.store_count(&ents)}\n")
+        say(f"metric entity_players={mc_entity.store_player_count(&ents)}\n")
+        say(f"metric entity_spawns={ents.spawns}\n")
+        say(f"metric entity_moves={ents.moves}\n")
+        say(f"metric entity_teleports={ents.teleports}\n")
+        say(f"metric entity_destroys={ents.destroys}\n")
+        say(f"metric entity_misses={ents.misses}\n")
+        say(f"metric entity_bad={ents.bad}\n")
+        say(f"metric walk_ok={st.walk_ok}\n")
+        say(f"metric walk_fail={st.walk_fail}\n")
+        say(f"metric dimension_from_join={st.dim_known} min_y={st.dim.min_y} height={st.dim.height}\n")
+
+        mc_entity.store_free(&ents)
+        mc_world.world_free(&world)
+        g_flat_tab = 0
+        mc_flat.flat_free(&flat)
+        mc_chunk.scratch_free(&sc)
+        mc_client.client_free(&cl)
+        // the token must not outlive the run
+        wipe_buf(&tok)
+        rt.buf_free(&tok)
+        rt.buf_free(&acct_name)
+        mc_auth.session_free(&sess)
+        rt.buf_free(&base_buf)
+        return rc
+    }
 }
