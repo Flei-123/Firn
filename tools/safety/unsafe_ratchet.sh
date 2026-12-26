@@ -18,13 +18,15 @@ if [ "${1:-}" = "--update" ]; then
     exit 0
 fi
 
-# A compiler that fails on every module reports no sites and must not pass.
-if [ "$(total "$WORK/now")" -eq 0 ] && [ "$(total "$BASELINE")" -ne 0 ]; then
-    echo "FAIL audit reported no sites at all"
+# An audit that sees nothing must not pass: the fixture has raw pointer sites.
+canary=$("${FIRNC:-$ROOT/compiler/target/release/firnc}" --emit=asm --unsafe=warn \
+    "$ROOT/tools/safety/unsafe/outside.fi" -o "$WORK/canary.s" 2>&1 | grep -c 'warning\[')
+if [ "$canary" -eq 0 ]; then
+    echo "FAIL the compiler reports no raw pointer sites at all"
     exit 1
 fi
 
-awk 'NR == FNR {base[$1] = $2; next}
+awk 'FILENAME == ARGV[1] {base[$1] = $2; next}
      $2 > base[$1] + 0 {printf "FAIL %s: %d open sites, baseline %d\n", $1, $2, base[$1]; bad = 1}
      $2 < base[$1] + 0 {printf "note %s: %d open sites, baseline %d (run --update)\n", $1, $2, base[$1]}
      END {exit bad}' "$BASELINE" "$WORK/now" || exit 1
