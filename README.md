@@ -57,7 +57,7 @@ firnc -o hello hello.fi      # or build an executable
 * [The Firn Book](docs/BOOK/README.md): tutorial (Hello to errors, libraries, building, "Coming from C#") and cookbook (JSON, files, HTTP server, threads). Every example is compiled by the test suite.
 * [SPEC.md](SPEC.md): the language reference.
 * [docs/FIRN-FOR-LLMS.md](docs/FIRN-FOR-LLMS.md): a compact reference for AI assistants, every example checked by the compiler.
-* [docs/LIBS.md](docs/LIBS.md): index of every library module.
+* `docs/LIBS.md`: index of every library module (generate with `bash tools/gen_libs_index.sh`).
 
 ## Targets
 
@@ -134,7 +134,7 @@ freestanding code, and an optional incremental garbage collector
 
 ## Libraries
 
-Everything lives under `lib/` and is written in Firn. **Before writing a new library or helper, read [docs/LIBS.md](docs/LIBS.md) (generated index of every module: purpose, API, platforms, tests) or `rg` in `lib/` -- do not rebuild what exists.** After changing `lib/`, regenerate it with `bash tools/gen_libs_index.sh` (the hygiene gate fails when it is stale). For writing an application (what exists, where, what proves it) see [docs/APPLICATION_LIBS.md](docs/APPLICATION_LIBS.md); start a new one with `tools/newapp.sh`.
+Everything lives under `lib/` and is written in Firn. **Before writing a new library or helper, run `bash tools/gen_libs_index.sh` and read `docs/LIBS.md` (generated index of every module: purpose, API, platforms, tests) or `rg` in `lib/` -- do not rebuild what exists.** The index is generated locally and not committed. For writing an application (what exists, where, what proves it) see [docs/APPLICATION_LIBS.md](docs/APPLICATION_LIBS.md); start a new one with `tools/newapp.sh`.
 
 | area | modules |
 |---|---|

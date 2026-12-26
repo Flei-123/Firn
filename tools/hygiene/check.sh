@@ -5,9 +5,8 @@
 #      Same for lib/firnc1/gcnames.fi from lib/gc/runtime_names.txt.
 #   2. No NEW duplicate test numbers in tests/ (numbers listed in
 #      tools/hygiene/known_dup_testnums.txt are grandfathered).
-#   3. docs/LIBS.md (the lib/ index) must match lib/ -- stale means a module,
-#      purpose line, export or platform twin changed without regenerating:
-#      run bash tools/gen_libs_index.sh (quick, ~1 s, no heavy needed).
+#   3. docs/LIBS.md (the generated lib/ index) stays out of git: every branch
+#      that touched lib/ rewrote it and conflicted with every other one.
 #   4. Generated sources must equal their generators' output
 #      (tools/strlib/expand.py --check, lib/rc/gen_tests.sh --check).
 #   5. No hand-written spin lock in lib/: thread_lock and std.sync sleep on a
@@ -51,8 +50,10 @@ fi
 GONE=$(comm -13 "$T/dups" "$T/known")
 [ -n "$GONE" ] && echo "HYGIENE: note: resolved, remove from known_dup_testnums.txt: $(echo $GONE)"
 
-LIBS_OUT=$(bash tools/gen_libs_index.sh --check 2>&1) || { echo "HYGIENE: $LIBS_OUT"; rc=1; }
-case "$LIBS_OUT" in *note:*) echo "HYGIENE: $LIBS_OUT" ;; esac
+if git ls-files --error-unmatch docs/LIBS.md >/dev/null 2>&1; then
+    echo "HYGIENE: docs/LIBS.md is generated, do not commit it -- run: git rm --cached docs/LIBS.md"
+    rc=1
+fi
 
 EXPAND_OUT=$(python3 tools/strlib/expand.py --check 2>&1) || { echo "HYGIENE: $EXPAND_OUT"; echo "HYGIENE: run: python3 tools/strlib/expand.py --all"; rc=1; }
 GEN_OUT=$(bash lib/rc/gen_tests.sh --check 2>&1) || { echo "HYGIENE: $GEN_OUT"; echo "HYGIENE: run: bash lib/rc/gen_tests.sh"; rc=1; }

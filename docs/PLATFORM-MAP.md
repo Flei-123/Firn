@@ -1,6 +1,6 @@
 # Firn platform map (read this FIRST)
 
-RULE: Search here, then in `docs/LIBS.md` (generated, all 2340 modules) or `grep -r` in `lib/`, then the `search` tool (typ lib). Build a new lib ONLY if nothing fits. No duplicates: extend the existing module. After any `lib/` change run `bash tools/gen_libs_index.sh`.
+RULE: Search here, then in `docs/LIBS.md` (generate it first: `bash tools/gen_libs_index.sh`, not in git) or `grep -r` in `lib/`, then the `search` tool (typ lib). Build a new lib ONLY if nothing fits. No duplicates: extend the existing module.
 
 Format: `area | entry file | purpose | call`. Import path = file path without `lib/` and `.fi` (`std/fs.fi` -> `import std.fs`). Exact signatures: header comment of the entry file or `docs/LIBS.md`.
 
