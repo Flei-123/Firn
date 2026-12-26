@@ -171,12 +171,12 @@ for t in ALLT:
     for op, nm in (("<<", "shl"), (">>", "shr")):
         for amt in sorted({w - 1, w}):
             ok = amt < w
+            value = lit(t, 1 if t[0] == "u" else -1) if op == ">>" else lit(t, 3)
+            # A literal count outside the width is a compile error, so only the run time path has it.
+            literal = "    let d: %s = %s %s %d\n    %s\n" % (t, value, op, amt, shown(t, "d")) if ok else ""
             emit("shift_%s_%s_%d" % (nm, t, amt), "run", "same" if ok else "fast_differs",
                  "fn main() -> i32 {\n    var arr: [%s; 2] = [%s, %d]\n    let c: %s = arr[0] %s arr[1]\n    %s\n"
-                 "    let d: %s = %s %s %d\n    %s\n    return 0\n}\n" %
-                 (t, lit(t, 1 if t[0] == "u" else -1) if op == ">>" else lit(t, 3), amt, t, op,
-                  shown(t, "c"), t, lit(t, 1 if t[0] == "u" else -1) if op == ">>" else lit(t, 3), op, amt,
-                  shown(t, "d")))
+                 "%s    return 0\n}\n" % (t, value, amt, t, op, shown(t, "c"), literal))
 
 # ---------------------------------------------------------------- layout
 FT = ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "bool"]

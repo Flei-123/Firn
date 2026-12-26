@@ -2963,6 +2963,7 @@ constants declared before it, and '+ - * /'"
             if lt.is_error() || rt.is_error() {
                 return if lt.is_error() { Type::Error } else { lt };
             }
+            crate::constcheck::check_operands(self, op, r, &lt);
             return self.binop_type(op, &lt, &rt, e.span);
         }
         // Arithmetic and bit operations: the same integer type on both sides
