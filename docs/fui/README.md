@@ -21,6 +21,7 @@ The released Firn toolchain (`install.sh`) does not contain `fui` yet, so use a 
 | build a phone screen | [fui-mobile.md](../fui-mobile.md), [fui-screen-platforms.md](../fui-screen-platforms.md) |
 | add navigation | [fui-nav.md](../fui-nav.md) |
 | style an app | [fui-design-system.md](../fui-design-system.md), [fui-style.md](../fui-style.md), [fui-webtheme.md](../fui-webtheme.md) |
+| make or change a theme | `examples/fui_apps/theme_editor/`, [theme format](../../lib/fui/themeio/FORMAT.md) |
 | write a full-screen app with its own look | [fui-kit.md](../fui-kit.md) |
 | use files, clipboard, dialogs of the system | [fui-services.md](../fui-services.md) |
 | embed a web view or a terminal | [fui-webview.md](../fui-webview.md), [fui-terminal.md](../fui-terminal.md) |
