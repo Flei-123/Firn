@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
+use std::sync::LazyLock;
+
+use crate::fx::HashMap;
 use crate::prelude::{is_disabled, skip_block, skip_line, skip_quoted};
 use crate::std_modules::STD_MODULES;
 
@@ -25,8 +28,12 @@ fn is_ident_byte(b: u8) -> bool {
     b == b'_' || b.is_ascii_alphanumeric()
 }
 
+/// Asked for every identifier of every module, hence the hash table.
+static INDEX: LazyLock<HashMap<&str, usize>> =
+    LazyLock::new(|| STD_MODULES.iter().enumerate().map(|(i, name)| (*name, i)).collect());
+
 fn module_index(name: &str) -> Option<usize> {
-    STD_MODULES.binary_search(&name).ok()
+    INDEX.get(name).copied()
 }
 
 fn skip_spaces(b: &[u8], mut i: usize, end: usize) -> usize {

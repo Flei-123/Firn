@@ -34,6 +34,10 @@ File `objects/<key>.<id>.o` next to the text entry `<key>.fc`; `<id>` = SHA-256 
 - a build that ran a `comptime` block or a comptime file read (hidden inputs the key cannot see): logged as `cache: skip`
 - failed builds
 
+## Checks (`firnc check`)
+
+A check that passed is stored as `objects/<key>.check` (`check/verdict.rs`): the key of a build (the command line contains `check`) plus the included files, variables and warnings of the entry above. The resolve manifest below serves it too, so an unchanged program is neither read into the parser nor checked. Failed checks and programs with `comptime` blocks are never stored (docs/CHECK.md). Gate: `bash tools/check/run.sh`.
+
 ## Resolve manifest (hit without reading the sources)
 
 The key needs the content of every module, and finding the modules means lexing them for their imports (60 % of a hit on a big program). So a second small entry `objects/<rkey>.rm` maps the build identity to the full key. `rkey` = hash of compiler binary, working directory, command line (without `-o`), `FIRN*` environment, package manifests. The entry lists everything module resolution touched: every source file read (path + content hash) and every path probed with its answer (exists / does not exist, `is_file` for the platform twins and the sysroot marker). On the next build the listed files are re-hashed and the probes repeated; if all still hold, resolution would give the same file list, so the stored full key is used and the front end is skipped. A new file that shadows an import changes a probe answer and is therefore a miss. A damaged `.rm` is a miss. Written after every successful store and after every full-key hit. Off with `--lock` / `--locked` (the lock check needs the file list). Applies to every target, not only WebAssembly.

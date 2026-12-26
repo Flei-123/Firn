@@ -276,11 +276,7 @@ impl<'a> Walk<'a> {
             ExprKind::Lambda(d) => self.closure(d, false),
             ExprKind::Call(name, args, _) => self.call(name, args),
             _ => {
-                let mut kids: Vec<&Expr> = Vec::new();
-                crate::ast::walk::children(e, &mut |k| kids.push(k));
-                for k in kids {
-                    self.expr(k);
-                }
+                crate::ast::walk::children(e, &mut |k| self.expr(k));
             }
         }
     }

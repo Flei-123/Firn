@@ -112,11 +112,7 @@ impl Flow<'_> {
             }
             _ => {}
         }
-        let mut kids: Vec<&Expr> = Vec::new();
-        children(e, &mut |c| kids.push(c));
-        for c in kids {
-            self.expr(c, st);
-        }
+        children(e, &mut |c| self.expr(c, st));
         if let ExprKind::Call(name, args, _) = &e.kind {
             // A call of a closure held in a local uses that local.
             if st.has_root(name) {

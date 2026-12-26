@@ -265,11 +265,7 @@ impl<'a> Walker<'a> {
             ExprKind::Lambda(d) => self.body(&d.body, d.params.iter().map(|p| p.name.as_str()).collect()),
             ExprKind::Call(name, args, _) => self.call(name, args),
             _ => {
-                let mut kids: Vec<&'a Expr> = Vec::new();
-                crate::ast::walk::children(e, &mut |k| kids.push(k));
-                for k in kids {
-                    self.expr(k);
-                }
+                crate::ast::walk::children(e, &mut |k| self.expr(k));
             }
         }
     }

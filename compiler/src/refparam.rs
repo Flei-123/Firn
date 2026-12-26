@@ -561,12 +561,7 @@ fn visit_expr(e: &Expr, own: &mut Vec<String>, f: &mut dyn FnMut(&Expr, &[String
             return;
         }
     }
-    // `children` cannot hand `own` on, so collect first.
-    let mut kids: Vec<&Expr> = Vec::new();
-    children(e, &mut |c| kids.push(c));
-    for c in kids {
-        visit_expr(c, own, f);
-    }
+    children(e, &mut |c| visit_expr(c, own, f));
 }
 
 /// The name of a bare reference parameter in scope, also behind
