@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/matchcheck.fi -- the type check of one `match` (also of the
+// forms built on it), twin of `check_match` in compiler/src/sema_match.rs.
+
+import rt
+import vec
+import intern
+import ast
+import errpat
+import types
+import pattern
+import patcheck
+import matchcover
+import retflow
+import sema
+
+export { match_check }
+
+const NONE: u32 = 4294967295
+
+fn kind_of(s: *mut sema.Sema, t: u32) -> u32 { return types.ty_kind(sema.table(s), t) }
+
+// `match r` with `r: &T` needs no `*`. A raw pointer is not looked through,
+// reading it stays visible as `*p`.
+fn subject_of(s: *mut sema.Sema, me: u32, sty: u32, aoff: u32, alen: u32) -> u32 {
+    var ty: u32 = sty
+    var raw: bool = kind_of(s, sty) == types.K_PTR
+    if raw && sema.sema_lends(s, me) {
+        ty = types.ty_a(sema.table(s), sty)
+        raw = false
+    }
+    let takes_apart: bool = sema.is_error(s, ty) || sema.is_bool(s, ty) || sema.is_int(s, ty) || sema.is_char(s, ty)
+    || kind_of(s, ty) == types.K_STRUCT || kind_of(s, ty) == types.K_ARR
+    var all_irrefutable: bool = true
+    var ai: u32 = 0
+    while ai < alen {
+        all_irrefutable = all_irrefutable && pattern.pat_irrefutable(sema.mu(s), pattern.pat_a_pat(sema.mu(s), aoff + ai))
+        ai = ai + 1
+    }
+    if raw || (!takes_apart && !all_irrefutable) {
+        var t: [u8; 81] = "'match' works on enums, tuples, structs, text, integers, char and bool, not on %t"
+        unsafe { sema.say(s, ast.expr_pos(sema.tree(s), me), 1, (&t[0]) as u64, 81, (ty) as u64, 0, 0, 0) }
+        return sema.sema_error_ty(s)
+    }
+    return ty
+}
+
+// The guard of an arm: its hoisted statements, then the condition.
+fn guard_check(s: *mut sema.Sema, bi: u32, n: u32) {
+    if n == 0 {
+        return
+    }
+    let b: *mut ast.Tree = sema.tree(s)
+    var k: u32 = 0
+    while k + 1 < n {
+        sema.stmt(s, ast.slist_at(b, ast.b_off(b, bi) + k))
+        k = k + 1
+    }
+    let last: u32 = ast.slist_at(b, ast.b_off(b, bi) + n - 1)
+    sema.cond(s, ast.s_a(b, last))
+}
+
+// What the arms of a value `match` have yielded so far.
+struct Value {
+    want: u32,
+    ty: u32,
+    failed: bool,
+}
+
+fn value_body(s: *mut sema.Sema, bi: u32, from: u32, out: *mut Value) {
+    unsafe {
+        var want: u32 = out.want
+        if out.ty != NONE {
+            want = out.ty
+        }
+        let at: u32 = sema.value_arm(s, bi, from, want)
+        if at == NONE {
+            return
+        }
+        if sema.is_error(s, at) {
+            out.failed = true
+        } else if out.ty == NONE {
+            out.ty = at
+        } else if !types.compatible(sema.table(s), out.ty, at) {
+            sema.arms_differ(s, sema.value_tail(s, bi), out.ty, at)
+            out.failed = true
+        }
+    }
+}
+
+// Pattern, guard and body of every arm, each in a scope of its own. Yields
+// whether all patterns fit the subject.
+fn arms(s: *mut sema.Sema, mi: u32, subject: u32, out: *mut Value) -> bool {
+    let m: *mut pattern.Pat = sema.mu(s)
+    let aoff: u32 = pattern.pat_m_aoff(m, mi)
+    let kind: u32 = pattern.pat_m_kind(m, mi)
+    var fit: bool = true
+    var ai: u32 = 0
+    while ai < pattern.pat_m_alen(m, mi) {
+        sema.range_on(s)
+        let before: usize = sema.sema_error(s)
+        patcheck.pattern_check(s, pattern.pat_a_pat(m, aoff + ai), subject)
+        fit = fit && sema.sema_error(s) == before
+        let block: u32 = pattern.pat_a_block(m, aoff + ai)
+        let guard: u32 = pattern.pat_a_guard(m, aoff + ai)
+        guard_check(s, block, guard)
+        if kind == pattern.MK_STMT {
+            sema.block_from(s, block, guard, true)
+        } else {
+            value_body(s, block, guard, out)
+        }
+        sema.range_off(s)
+        ai = ai + 1
+    }
+    return fit
+}
+
+// Nothing may follow an arm that always matches.
+fn reachable(s: *mut sema.Sema, mi: u32) {
+    let m: *mut pattern.Pat = sema.mu(s)
+    let aoff: u32 = pattern.pat_m_aoff(m, mi)
+    var caught: bool = false
+    var ai: u32 = 0
+    while ai < pattern.pat_m_alen(m, mi) {
+        let pat: u32 = pattern.pat_a_pat(m, aoff + ai)
+        if caught {
+            var t: [u8; 23] = "this arm is unreachable"
+            unsafe { sema.say(s, pattern.pat_mu_pos(m, pat), 1, (&t[0]) as u64, 23, 0, 0, 0, 0) }
+            return
+        }
+        caught = pattern.pat_a_guard(m, aoff + ai) == 0 && pattern.pat_irrefutable(m, pat)
+        ai = ai + 1
+    }
+}
+
+fn push_word(s: *mut sema.Sema, out: *mut rt.Buf, nr: u32) {
+    rt.buf_push_bytes(out, intern.intern_ptr(sema.names(s), nr), intern.intern_length(sema.names(s), nr))
+}
+
+// One missing constructor as it is written: `E::V`, `Some(..)` or `None`.
+fn push_constructor(s: *mut sema.Sema, out: *mut rt.Buf, ei: u32, vi: u32) {
+    let m: *mut pattern.Pat = sema.mu(s)
+    if pattern.pat_e_is_option(m, ei) {
+        push_word(s, out, pattern.pat_v_name(m, vi))
+        if pattern.pat_v_tlen(m, vi) > 0 {
+            var dots: [u8; 4] = "(..)"
+            unsafe { rt.buf_push_bytes(out, (&dots[0]) as u64, 4) }
+        }
+        return
+    }
+    if errpat.errpat_label(s, ei, vi, out) {
+        return
+    }
+    var sep: [u8; 2] = "::"
+    push_word(s, out, pattern.pat_e_name(m, ei))
+    unsafe { rt.buf_push_bytes(out, (&sep[0]) as u64, 2) }
+    push_word(s, out, pattern.pat_v_name(m, vi))
+}
+
+fn missing_variants(s: *mut sema.Sema, me: u32, ei: u32, rows: *mut Vec[u32]) {
+    let m: *mut pattern.Pat = sema.mu(s)
+    let voff: u32 = pattern.pat_e_voff(m, ei)
+    var list: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&list)
+    var missing: u32 = 0
+    var v: u32 = 0
+    while v < pattern.pat_e_vlen(m, ei) {
+        if !matchcover.variant_covered(m, rows, voff + v) {
+            if missing > 0 {
+                var comma: [u8; 2] = ", "
+                unsafe { rt.buf_push_bytes(&list, (&comma[0]) as u64, 2) }
+            }
+            push_constructor(s, &list, ei, voff + v)
+            missing = missing + 1
+        }
+        v = v + 1
+    }
+    let names: u32 = intern.intern_number(sema.names(s), rt.buf_ptr(&list), rt.buf_len(&list)) as u32
+    let pos: u64 = ast.expr_pos(sema.tree(s), me)
+    if missing == 1 {
+        var t: [u8; 56] = "'match' is not exhaustive: the variant %n is not covered"
+        unsafe { sema.say(s, pos, 1, (&t[0]) as u64, 56, (names) as u64, 0, 0, 0) }
+    } else {
+        var t: [u8; 58] = "'match' is not exhaustive: the variants %n are not covered"
+        unsafe { sema.say(s, pos, 1, (&t[0]) as u64, 58, (names) as u64, 0, 0, 0) }
+    }
+}
+
+// The enum whose variants a value of `ty` is made of: an enum type, or the
+// option view the patterns use.
+fn enum_of_subject(s: *mut sema.Sema, ty: u32, rows: *mut Vec[u32]) -> u32 {
+    let m: *mut pattern.Pat = sema.mu(s)
+    if kind_of(s, ty) != types.K_STRUCT {
+        return NONE
+    }
+    let ei: u32 = sema.enum_at(s, types.ty_a(sema.table(s), ty))
+    if ei != NONE {
+        return ei
+    }
+    var r: usize = 0
+    while r < vec_len[u32](rows) {
+        let p: u32 = vec_at[u32](rows, r)
+        if pattern.pat_mu_kind(m, p) == pattern.MU_VARIANT {
+            return pattern.pat_mu_ei(m, p)
+        }
+        r = r + 1
+    }
+    return NONE
+}
+
+fn missing_bool(s: *mut sema.Sema, me: u32, rows: *mut Vec[u32]) {
+    let m: *mut pattern.Pat = sema.mu(s)
+    var has_true: bool = false
+    var has_false: bool = false
+    var r: usize = 0
+    while r < vec_len[u32](rows) {
+        let p: u32 = vec_at[u32](rows, r)
+        if pattern.pat_mu_kind(m, p) == pattern.MU_BOOL {
+            has_true = has_true || pattern.pat_mu_a(m, p) == 1
+            has_false = has_false || pattern.pat_mu_a(m, p) != 1
+        }
+        r = r + 1
+    }
+    let pos: u64 = ast.expr_pos(sema.tree(s), me)
+    if !has_true && !has_false {
+        var t: [u8; 60] = "'match' is not exhaustive: the arm true and false is missing"
+        unsafe { sema.say(s, pos, 1, (&t[0]) as u64, 60, 0, 0, 0, 0) }
+    } else if !has_true {
+        var t: [u8; 50] = "'match' is not exhaustive: the arm true is missing"
+        unsafe { sema.say(s, pos, 1, (&t[0]) as u64, 50, 0, 0, 0, 0) }
+    } else {
+        var t: [u8; 51] = "'match' is not exhaustive: the arm false is missing"
+        unsafe { sema.say(s, pos, 1, (&t[0]) as u64, 51, 0, 0, 0, 0) }
+    }
+}
+
+// What is missing when the rows do not cover every value of `ty`.
+fn not_covered(s: *mut sema.Sema, me: u32, ty: u32, rows: *mut Vec[u32]) {
+    let ei: u32 = enum_of_subject(s, ty, rows)
+    if ei != NONE {
+        missing_variants(s, me, ei, rows)
+        return
+    }
+    if sema.is_bool(s, ty) {
+        missing_bool(s, me, rows)
+        return
+    }
+    let pos: u64 = ast.expr_pos(sema.tree(s), me)
+    var elements: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&elements)
+    if kind_of(s, ty) == types.K_STRUCT && sema.tuple_elems(s, types.ty_a(sema.table(s), ty) as usize, &elements) {
+        var t: [u8; 81] = "'match' over a tuple is not exhaustive: some combination of values is not covered"
+        unsafe { sema.say(s, pos, 1, (&t[0]) as u64, 81, 0, 0, 0, 0) }
+    } else if sema.is_int(s, ty) || sema.is_char(s, ty) || sema.str_like(s, ty) {
+        var t: [u8; 77] = "'match' over %t is not exhaustive: an arm for all remaining values is missing"
+        unsafe { sema.say(s, pos, 1, (&t[0]) as u64, 77, (ty) as u64, 0, 0, 0) }
+    } else {
+        var t: [u8; 62] = "'match' over %t is not exhaustive: some values are not covered"
+        unsafe { sema.say(s, pos, 1, (&t[0]) as u64, 62, (ty) as u64, 0, 0, 0) }
+    }
+}
+
+// The `else` block of `let .. else` has no value to go on with.
+fn else_leaves(s: *mut sema.Sema, mi: u32) {
+    let m: *mut pattern.Pat = sema.mu(s)
+    let at: u32 = pattern.pat_m_aoff(m, mi) + 1
+    var flow: retflow.Flow = retflow.Flow { tree: sema.tree(s), names: sema.names(s), mu: m }
+    if retflow.block_leaves(&flow, pattern.pat_a_block(m, at)) {
+        return
+    }
+    var t: [u8; 72] = "the 'else' block of 'let .. else' must leave (return, break or continue)"
+    unsafe { sema.say(s, pattern.pat_mu_pos(m, pattern.pat_a_pat(m, at)), 1, (&t[0]) as u64, 72, 0, 0, 0, 0) }
+}
+
+// Nothing is matched twice and nothing is left out.
+fn coverage(s: *mut sema.Sema, mi: u32, me: u32, subject: u32) {
+    let m: *mut pattern.Pat = sema.mu(s)
+    let origin: u32 = pattern.pat_m_origin(m, mi)
+    if origin == pattern.MO_MATCH {
+        reachable(s, mi)
+    }
+    var rows: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&rows)
+    matchcover.arm_rows(m, pattern.pat_m_aoff(m, mi), pattern.pat_m_alen(m, mi), &rows)
+    if matchcover.covered(m, &rows) {
+        return
+    }
+    if origin == pattern.MO_LET {
+        var t: [u8; 21] = "this pattern can fail"
+        unsafe { sema.say(s, ast.expr_pos(sema.tree(s), me), 1, (&t[0]) as u64, 21, 0, 0, 0, 0) }
+    } else {
+        not_covered(s, me, subject, &rows)
+    }
+}
+
+// Check the `match` with the number `mi`; `me` is its expression.
+fn match_check(s: *mut sema.Sema, mi: u32, me: u32, hint: u32) {
+    let m: *mut pattern.Pat = sema.mu(s)
+    sema.result_set(s, sema.void_ty(s))
+    if mi as usize >= pattern.pat_match_count(m) {
+        sema.complain(s)
+        return
+    }
+    let subj: u32 = pattern.pat_m_subj(m, mi)
+    let sty: u32 = sema.expr(s, subj, NONE)
+    let aoff: u32 = pattern.pat_m_aoff(m, mi)
+    let alen: u32 = pattern.pat_m_alen(m, mi)
+    let subject: u32 = subject_of(s, subj, sty, aoff, alen)
+    var value: Value = Value { want: hint, ty: NONE, failed: false }
+    let fit: bool = arms(s, mi, subject, &value)
+    if pattern.pat_m_kind(m, mi) != pattern.MK_STMT {
+        if value.failed {
+            sema.result_set(s, sema.sema_error_ty(s))
+        } else if value.ty != NONE {
+            sema.result_set(s, value.ty)
+        } else if hint != NONE {
+            // every arm leaves: the expression has whatever type is wanted
+            sema.result_set(s, hint)
+        }
+    }
+    if pattern.pat_m_origin(m, mi) == pattern.MO_LET_ELSE {
+        else_leaves(s, mi)
+    }
+    // A pattern that does not fit would only add noise here.
+    if fit && !sema.is_error(s, subject) {
+        coverage(s, mi, me, subject)
+    }
+}

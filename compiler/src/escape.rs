@@ -172,6 +172,8 @@ enum Route {
     Call(String, usize),
     Opaque(String, usize),
     Thread,
+    /// captured by the closure of `std.thread.spawn`
+    ThreadCapture,
 }
 
 impl Route {
@@ -187,6 +189,7 @@ impl Route {
                 format!("into '{f}', whose body is not known here (argument {n})")
             }
             Route::Thread => "into a new thread".to_string(),
+            Route::ThreadCapture => "to another thread".to_string(),
         }
     }
     fn help(&self, who: &str) -> String {
@@ -210,6 +213,10 @@ impl Route {
             ),
             Route::Thread => format!(
                 "the thread outlives this frame: hand it storage from the GC heap; {tail}"
+            ),
+            Route::ThreadCapture => format!(
+                "the thread may outlive this frame: capture a value of its own, or borrow inside \
+                 'thread.scope'; {tail}"
             ),
         }
     }
@@ -319,6 +326,13 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
         .filter(|f| f.extern_info.is_some() && !has_allow_escape(f))
         .map(|f| f.name.clone())
         .collect();
+    // The future of an `async fn` holds on to the arguments.
+    let futures: HashSet<String> = prog
+        .funcs
+        .iter()
+        .filter(|f| crate::asyncfn::is_async(f) && !has_allow_escape(f))
+        .map(|f| f.name.clone())
+        .collect();
     for f in &prog.funcs {
         // Declared twice is an error of the type check; the first entry wins
         // here and the run stays deterministic.
@@ -339,7 +353,7 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
             if f.extern_info.is_some() || is_closure(&f.name) || has_allow_escape(f) {
                 continue;
             }
-            let mut p = Pass::new(&sums, &opaque, tys, f, false);
+            let mut p = Pass::new(&sums, &opaque, &futures, tys, f, false);
             p.run(f);
             if sums.get(&f.name) != Some(&p.found) {
                 fresh.push((f.name.clone(), p.found));
@@ -358,7 +372,7 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
         if skip(fi) || f.extern_info.is_some() || is_closure(&f.name) || has_allow_escape(f) {
             continue;
         }
-        let mut p = Pass::new(&sums, &opaque, tys, f, true);
+        let mut p = Pass::new(&sums, &opaque, &futures, tys, f, true);
         p.run(f);
         out.append(&mut p.out);
     }
@@ -370,6 +384,9 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
 struct Pass<'a> {
     sums: &'a HashMap<String, Vec<u64>>,
     opaque: &'a HashSet<String>,
+    /// Callees that keep every argument; empty inside an `async fn`, whose
+    /// locals live in the coroutine and not in a frame that dies.
+    futures: Option<&'a HashSet<String>>,
     tys: &'a [Type],
     /// Name of the function being checked, as it stands in the source.
     who: String,
@@ -404,6 +421,7 @@ impl<'a> Pass<'a> {
     fn new(
         sums: &'a HashMap<String, Vec<u64>>,
         opaque: &'a HashSet<String>,
+        futures: &'a HashSet<String>,
         tys: &'a [Type],
         f: &FnDecl,
         report: bool,
@@ -411,6 +429,7 @@ impl<'a> Pass<'a> {
         Pass {
             sums,
             opaque,
+            futures: Some(futures).filter(|_| !crate::asyncfn::is_async(f)),
             tys,
             who: readable(&f.name),
             fend: f.body.end,
@@ -893,7 +912,7 @@ impl<'a> Pass<'a> {
             }
             Stmt::Expr(e) => self.expr(e),
             Stmt::Block(b) => self.block(b),
-            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+            Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
         }
     }
 
@@ -911,7 +930,13 @@ impl<'a> Pass<'a> {
             }
             // Round 58: a closure body is its own function and is checked
             // nowhere — see gap E4 in docs/ROUND79.md.
-            ExprKind::Lambda(_) => {}
+            ExprKind::Lambda(d) => {
+                // The thread may outlive this frame: what it captures must not look into it.
+                for name in crate::thread_closure::detached_captures(d.id) {
+                    let t = self.taint_under(&name);
+                    self.flow(&t, SINK_THREAD, &Route::ThreadCapture, e.span);
+                }
+            }
             ExprKind::Unary(_, a) => self.expr(a),
             ExprKind::Binary(_, a, b) => {
                 self.expr(a);
@@ -959,6 +984,12 @@ impl<'a> Pass<'a> {
             for (i, a) in args.iter().enumerate() {
                 let t = self.value(a);
                 self.flow(&t, 0, &Route::Opaque(readable(name), i + 1), sp);
+            }
+        }
+        if self.futures.is_some_and(|f| f.contains(name)) {
+            for (i, a) in args.iter().enumerate() {
+                let t = self.value(a);
+                self.flow(&t, SINK_FOREIGN, &Route::Call(readable(name), i + 1), sp);
             }
         }
         let flows = match self.summary(name) {

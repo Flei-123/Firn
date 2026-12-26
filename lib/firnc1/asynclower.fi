@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/asynclower.fi -- the runtime calls `fut.await` is made of, the
+// firnc1 twin of compiler/src/asyncfn/lower.rs. lower.fi adds what only it
+// can: the cleanup of a cancelled function and the slot for the value.
+
+import vec
+import intern
+import fir
+import firedit
+
+export { AwaitBlocks, park, release, pass_coroutine }
+
+struct AwaitBlocks {
+    // the future was cancelled: the function has to leave
+    bail: u32
+    // the value is there
+    ok: u32
+}
+
+fn name_nr(it: *mut intern.Interner, text: str) -> u32 {
+    unsafe { return intern.intern_number(it, text.p as u64, text.n) as u32 }
+}
+
+fn call(f: *mut fir.Fir, fi: u32, bb: u32, ty: u32, name: u32, args: u32, n: u32) -> u32 {
+    return fir.inst_add(f, fi, bb, fir.O_CALL, ty, name, 0, 0, 0, args, n)
+}
+
+fn call_void(f: *mut fir.Fir, fi: u32, bb: u32, name: u32, args: u32, n: u32) {
+    fir.inst_void_add(f, fi, bb, fir.O_CALL, fir.T_VOID, name, 0, 0, 0, args, n)
+}
+
+fn one_arg(f: *mut fir.Fir, v: u32) -> u32 {
+    let at: u32 = fir.arg_start(f)
+    fir.arg_add(f, v)
+    return at
+}
+
+// Ask the runtime whether to suspend, then whether we were cancelled.
+fn park(f: *mut fir.Fir, it: *mut intern.Interner, fi: u32, cur: u32, fut: u32) -> AwaitBlocks {
+    let pending: u32 = call(f, fi, cur, fir.T_BOOL, name_nr(it, "coro__park"), one_arg(f, fut), 1)
+    let susp: u32 = fir.block_new(f, fi)
+    let cont: u32 = fir.block_new(f, fi)
+    fir.term_set(f, fi, cur, fir.TERM_BRCOND, pending, susp, cont)
+    // a marker: asyncsplit.fi turns it into "save the state and return"
+    call_void(f, fi, susp, name_nr(it, "coro__suspend"), fir.arg_start(f), 0)
+    fir.term_set(f, fi, susp, fir.TERM_BR, cont, 0, 0)
+    let gone: u32 = call(f, fi, cont, fir.T_BOOL, name_nr(it, "coro__cancelled"), fir.arg_start(f), 0)
+    let bail: u32 = fir.block_new(f, fi)
+    let ok: u32 = fir.block_new(f, fi)
+    fir.term_set(f, fi, cont, fir.TERM_BRCOND, gone, bail, ok)
+    return AwaitBlocks { bail: bail, ok: ok }
+}
+
+fn release(f: *mut fir.Fir, it: *mut intern.Interner, fi: u32, cur: u32, fut: u32) {
+    call_void(f, fi, cur, name_nr(it, "coro__release"), one_arg(f, fut), 1)
+}
+
+// `park` and `cancelled` get the coroutine the dispatch block has loaded, so
+// that an await does not have to ask the thread for it again.
+fn pass_coroutine(f: *mut fir.Fir, it: *mut intern.Interner, fi: u32, co: u32) {
+    let park_name: u32 = name_nr(it, "coro__park")
+    let cancelled_name: u32 = name_nr(it, "coro__cancelled")
+    var insts: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&insts)
+    var bb: u32 = 0
+    while bb < fir.block_count(f, fi) {
+        vec_clear[u32](&insts)
+        firedit.insts_of(f, fi, bb, &insts)
+        var k: usize = 0
+        while k < vec_len[u32](&insts) {
+            let nr: u32 = vec_at[u32](&insts, k)
+            if fir.i_kind_of(f, nr) == fir.O_CALL {
+                let callee: u32 = fir.i_a_of(f, nr)
+                if callee == park_name || callee == cancelled_name {
+                    firedit.prepend_argument(f, nr, co)
+                }
+            }
+            k = k + 1
+        }
+        bb = bb + 1
+    }
+}

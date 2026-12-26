@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-// What the borrow check knows at one point of a function: which local points
-// where, and since when it may no longer be used. Twin of
-// compiler/src/borrowcheck/state.rs and path.rs.
+// Which value looks into which owner at one point of a function. A value is
+// named by its path (`h`, `h.s`, `names.[]` for the elements of a container)
+// and may look into several owners. Twin of compiler/src/borrowcheck/state.rs
+// and path.rs.
 
 import rt
 import vec
@@ -9,30 +10,39 @@ import intern
 import ast
 import sema
 
-export { Origin, Ctx, NOTHING, U_ADDR, U_DEREF, U_INOUT, T_PLACE, T_BUFFER, C_ALIVE, C_INOUT, C_FREED, C_GROWN, C_MOVED,
-    REC, R_NAME, R_OWNER, R_TARGET, R_TAKE, R_DEAD, R_CAUSE,
-    ctx_tree, ctx_names, origin_none, state_count, state_field, state_find, state_origin, state_push, state_forget,
-    state_owner_replaced, state_tracks_buffers, state_end_buffers, state_end_root, state_merge, state_copy,
-    place_root, place_path, arg_path, path_root, path_join, covers }
+export { Origin, Ctx, NOTHING, U_ADDR, U_DEREF, U_INOUT, T_PLACE, T_BUFFER, T_VALUE, T_CONTENT,
+    C_ALIVE, C_INOUT, C_FREED, C_GROWN, C_MOVED, C_LEFT, REC, R_NAME, R_OWNER, R_TARGET, R_TAKE, R_DEAD, R_CAUSE,
+    ctx_tree, ctx_names, origin_new, state_count, state_field, state_origin, state_push, state_record,
+    state_find, state_remove, state_forget, state_add, state_add_origin, state_unite, state_has_root, state_owner_replaced,
+    state_tracks_buffers, state_end, state_end_record, state_end_root, state_merge, state_copy,
+    place_root, place_path, element_path, arg_path, path_length, path_root, path_parent, path_join, path_suffix, path_element, path_name,
+    is_symbolic, parameter_of, parameter_owner, covers }
 
 const NOTHING: u32 = 4294967295
 const U_ADDR: u32 = 2
 const U_DEREF: u32 = 3
 const U_INOUT: u32 = 5
 const DOT: u8 = 46
+const HASH: u8 = 35
 
-// points at the place itself (`&a`): only `inout` ends it (B1)
+// points at the place itself (`&a`): `inout`, a move and the end of the scope end it (B1)
 const T_PLACE: u32 = 0
-// points into the heap buffer the place owns: free, growth and move end it too (B5)
+// points into the heap buffer the place owns: free and growth end it too (B5)
 const T_BUFFER: u32 = 1
+// only on parameters and in summaries: whatever the argument itself looks into
+const T_VALUE: u32 = 2
+// only in summaries: whatever is stored in what the argument points at
+const T_CONTENT: u32 = 3
 
 const C_ALIVE: u32 = 0
 const C_INOUT: u32 = 1
 const C_FREED: u32 = 2
 const C_GROWN: u32 = 3
 const C_MOVED: u32 = 4
+const C_LEFT: u32 = 5
 
-// A state is a flat vector of records, so that copying and comparing it is one call.
+// A state is a flat vector of records, so that copying and comparing it is one
+// call. A set of origins is a state whose names are all NOTHING.
 const REC: usize = 6
 const R_NAME: usize = 0
 const R_OWNER: usize = 1
@@ -45,9 +55,14 @@ struct Origin {
     owner: u32,
     target: u32,
     take: u64,
+    // where the target ended, and the width of the mark there
     dead: u64,
+    len: u32,
     cause: u32,
 }
+
+// The cause field carries the mark width above the cause; a live record has 0 there.
+const CAUSE_BITS: u64 = 255
 
 struct Ctx {
     sm: u64,
@@ -57,13 +72,38 @@ struct Ctx {
 fn ctx_tree(c: *mut Ctx) -> *mut ast.Tree { unsafe { return sema.sema_tree((*c).sm as *mut sema.Sema) } }
 fn ctx_names(c: *mut Ctx) -> *mut intern.Interner { unsafe { return (*c).it as *mut intern.Interner } }
 
-fn origin_none() -> Origin {
-    return Origin { owner: NOTHING, target: T_PLACE, take: 0, dead: 0, cause: C_ALIVE }
+fn origin_new(owner: u32, target: u32, take: u64) -> Origin {
+    return Origin { owner: owner, target: target, take: take, dead: 0, len: 0, cause: C_ALIVE }
 }
 
 fn state_count(s: *mut Vec[u64]) -> usize { return vec_len[u64](s) / REC }
 
 fn state_field(s: *mut Vec[u64], i: usize, field: usize) -> u64 { return vec_at[u64](s, i * REC + field) }
+
+fn state_origin(s: *mut Vec[u64], i: usize) -> Origin {
+    return Origin {
+        owner: state_field(s, i, R_OWNER) as u32, target: state_field(s, i, R_TARGET) as u32,
+        take: state_field(s, i, R_TAKE), dead: state_field(s, i, R_DEAD),
+        len: (state_field(s, i, R_CAUSE) >> 8) as u32, cause: (state_field(s, i, R_CAUSE) & CAUSE_BITS) as u32,
+    }
+}
+
+fn state_push(s: *mut Vec[u64], name: u32, o: *mut Origin) {
+    unsafe {
+        vec_push[u64](s, name as u64)
+        vec_push[u64](s, (*o).owner as u64)
+        vec_push[u64](s, (*o).target as u64)
+        vec_push[u64](s, (*o).take)
+        vec_push[u64](s, (*o).dead)
+        vec_push[u64](s, (*o).cause as u64 | ((*o).len as u64) << 8)
+    }
+}
+
+// Appends record `i` of `source` as it is.
+fn state_record(s: *mut Vec[u64], source: *mut Vec[u64], i: usize) {
+    var o: Origin = state_origin(source, i)
+    state_push(s, state_field(source, i, R_NAME) as u32, &o)
+}
 
 fn state_find(s: *mut Vec[u64], name: u32) -> i64 {
     var i: usize = 0
@@ -76,24 +116,6 @@ fn state_find(s: *mut Vec[u64], name: u32) -> i64 {
     return -1
 }
 
-fn state_origin(s: *mut Vec[u64], i: usize) -> Origin {
-    return Origin {
-        owner: state_field(s, i, R_OWNER) as u32, target: state_field(s, i, R_TARGET) as u32,
-        take: state_field(s, i, R_TAKE), dead: state_field(s, i, R_DEAD), cause: state_field(s, i, R_CAUSE) as u32,
-    }
-}
-
-fn state_push(s: *mut Vec[u64], name: u32, o: *mut Origin) {
-    unsafe {
-        vec_push[u64](s, name as u64)
-        vec_push[u64](s, (*o).owner as u64)
-        vec_push[u64](s, (*o).target as u64)
-        vec_push[u64](s, (*o).take)
-        vec_push[u64](s, (*o).dead)
-        vec_push[u64](s, (*o).cause as u64)
-    }
-}
-
 fn state_remove(s: *mut Vec[u64], i: usize) {
     var k: usize = 0
     while k < REC {
@@ -102,15 +124,86 @@ fn state_remove(s: *mut Vec[u64], i: usize) {
     }
 }
 
-fn state_forget(s: *mut Vec[u64], name: u32) {
+// `name` and everything inside it.
+fn state_forget(c: *mut Ctx, s: *mut Vec[u64], name: u32) {
     var i: usize = 0
     while i < state_count(s) {
-        if state_field(s, i, R_NAME) == name as u64 {
+        if covers(c, name, state_field(s, i, R_NAME) as u32) {
             state_remove(s, i)
         } else {
             i = i + 1
         }
     }
+}
+
+fn find_same(s: *mut Vec[u64], name: u32, owner: u32, target: u32) -> i64 {
+    var i: usize = 0
+    while i < state_count(s) {
+        if state_field(s, i, R_NAME) == name as u64 && state_field(s, i, R_OWNER) == owner as u64
+        && state_field(s, i, R_TARGET) == target as u64 {
+            return i as i64
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn state_end_record(s: *mut Vec[u64], i: usize, at: u64, len: u32, cause: u32) {
+    if state_field(s, i, R_CAUSE) == C_ALIVE as u64 {
+        vec_set[u64](s, i * REC + R_DEAD, at)
+        vec_set[u64](s, i * REC + R_CAUSE, cause as u64 | (len as u64) << 8)
+    }
+}
+
+// One record per name, owner and target; a dead one stays dead.
+fn state_add_record(s: *mut Vec[u64], name: u32, o: *mut Origin) {
+    unsafe {
+        let i: i64 = find_same(s, name, (*o).owner, (*o).target)
+        if i < 0 {
+            state_push(s, name, o)
+        } else if (*o).cause != C_ALIVE {
+            state_end_record(s, i as usize, (*o).dead, (*o).len, (*o).cause)
+        }
+    }
+}
+
+// The value at `name` looks into `o`. A value does not look into itself:
+// nothing could end such an entry.
+fn state_add(c: *mut Ctx, s: *mut Vec[u64], name: u32, o: *mut Origin) {
+    unsafe {
+        if !covers(c, name, (*o).owner) {
+            state_add_record(s, name, o)
+        }
+    }
+}
+
+// Adds `o` to a set of origins. Each owner once: the first one names the take position.
+fn state_add_origin(set: *mut Vec[u64], o: *mut Origin) {
+    unsafe {
+        if find_same(set, NOTHING, (*o).owner, (*o).target) < 0 {
+            state_push(set, NOTHING, o)
+        }
+    }
+}
+
+fn state_unite(into: *mut Vec[u64], more: *mut Vec[u64]) {
+    var i: usize = 0
+    while i < state_count(more) {
+        var o: Origin = state_origin(more, i)
+        state_add_origin(into, &o)
+        i = i + 1
+    }
+}
+
+fn state_has_root(c: *mut Ctx, s: *mut Vec[u64], name: u32) -> bool {
+    var i: usize = 0
+    while i < state_count(s) {
+        if path_root(c, state_field(s, i, R_NAME) as u32) == name {
+            return true
+        }
+        i = i + 1
+    }
+    return false
 }
 
 // The owner got a new value: the old buffer is no longer reachable through it.
@@ -136,29 +229,29 @@ fn state_tracks_buffers(s: *mut Vec[u64]) -> bool {
     return false
 }
 
-fn end_entry(s: *mut Vec[u64], i: usize, at: u64, cause: u32) {
-    if state_field(s, i, R_CAUSE) == C_ALIVE as u64 {
-        vec_set[u64](s, i * REC + R_DEAD, at)
-        vec_set[u64](s, i * REC + R_CAUSE, cause as u64)
-    }
-}
-
-fn state_end_buffers(c: *mut Ctx, s: *mut Vec[u64], path: u32, at: u64, cause: u32) {
+// Ends what looks into `path`. `places` also ends the references to the place
+// itself, which only a move or the end of the scope does.
+fn state_end(c: *mut Ctx, s: *mut Vec[u64], path: u32, at: u64, len: u32, cause: u32, places: bool) {
     var i: usize = 0
     while i < state_count(s) {
-        if state_field(s, i, R_TARGET) == T_BUFFER as u64 && covers(c, path, state_field(s, i, R_OWNER) as u32) {
-            end_entry(s, i, at, cause)
+        let target: u64 = state_field(s, i, R_TARGET)
+        let hit: bool = target == T_BUFFER as u64 || places && target == T_PLACE as u64
+        if hit && covers(c, path, state_field(s, i, R_OWNER) as u32) {
+            state_end_record(s, i, at, len, cause)
         }
         i = i + 1
     }
 }
 
-// `inout a` ends everything that starts at the variable `a`.
-fn state_end_root(c: *mut Ctx, s: *mut Vec[u64], root: u32, at: u64) {
+// `inout a` ends everything that starts at the variable `a`. What a parameter
+// stands for belongs to the caller, so its seed stays.
+fn state_end_root(c: *mut Ctx, s: *mut Vec[u64], root: u32, at: u64, len: u32) {
     var i: usize = 0
     while i < state_count(s) {
-        if path_root(c, state_field(s, i, R_OWNER) as u32) == root {
-            end_entry(s, i, at, C_INOUT)
+        let target: u64 = state_field(s, i, R_TARGET)
+        let lent_out: bool = target == T_PLACE as u64 || target == T_BUFFER as u64
+        if lent_out && path_root(c, state_field(s, i, R_OWNER) as u32) == root {
+            state_end_record(s, i, at, len, C_INOUT)
         }
         i = i + 1
     }
@@ -168,21 +261,7 @@ fn state_merge(s: *mut Vec[u64], other: *mut Vec[u64]) {
     var i: usize = 0
     while i < state_count(other) {
         var o: Origin = state_origin(other, i)
-        let name: u64 = state_field(other, i, R_NAME)
-        var hit: bool = false
-        var k: usize = 0
-        while k < state_count(s) && !hit {
-            if state_field(s, k, R_NAME) == name && state_field(s, k, R_OWNER) == o.owner as u64 {
-                hit = true
-                if o.cause != C_ALIVE {
-                    end_entry(s, k, o.dead, o.cause)
-                }
-            }
-            k = k + 1
-        }
-        if !hit {
-            state_push(s, name as u32, &o)
-        }
+        state_add_record(s, state_field(other, i, R_NAME) as u32, &o)
         i = i + 1
     }
 }
@@ -234,6 +313,30 @@ fn place_path(c: *mut Ctx, e: u32) -> u32 {
     return path_join(c, base, ast.e_b(b, e), true)
 }
 
+// Like `place_path`, but every index stands for "some element".
+fn element_path(c: *mut Ctx, e: u32) -> u32 {
+    let b: *mut ast.Tree = ctx_tree(c)
+    let k: u32 = ast.e_kind(b, e)
+    if k == ast.E_IDX {
+        let base: u32 = element_path(c, ast.e_a(b, e))
+        if base == NOTHING {
+            return NOTHING
+        }
+        return path_element(c, base)
+    }
+    if k == ast.E_FIELD {
+        let base: u32 = element_path(c, ast.e_a(b, e))
+        if base == NOTHING {
+            return NOTHING
+        }
+        return path_join(c, base, ast.e_b(b, e), true)
+    }
+    if k == ast.E_UN && ast.e_a(b, e) == U_DEREF {
+        return element_path(c, ast.e_b(b, e))
+    }
+    return place_path(c, e)
+}
+
 // The place an argument hands over: `&x`, `inout x`, a pointer variable or a receiver.
 fn arg_path(c: *mut Ctx, e: u32) -> u32 {
     let b: *mut ast.Tree = ctx_tree(c)
@@ -260,6 +363,8 @@ fn first_dot(p: u64, n: usize) -> usize {
     return n
 }
 
+fn path_length(c: *mut Ctx, path: u32) -> usize { return intern.intern_length(ctx_names(c), path) }
+
 fn path_root(c: *mut Ctx, path: u32) -> u32 {
     let it: *mut intern.Interner = ctx_names(c)
     let n: usize = intern.intern_length(it, path)
@@ -279,6 +384,83 @@ fn path_join(c: *mut Ctx, left: u32, right: u32, dotted: bool) -> u32 {
     }
     rt.buf_push_bytes(&text, intern.intern_ptr(it, right), intern.intern_length(it, right))
     let nr: u32 = intern.intern_number(it, rt.buf_ptr(&text), rt.buf_len(&text)) as u32
+    rt.buf_free(&text)
+    return nr
+}
+
+fn path_name(c: *mut Ctx, p: u64, n: usize) -> u32 {
+    return intern.intern_number(ctx_names(c), p, n) as u32
+}
+
+// `a.b.c` -> `a.b`, and NOTHING for a single name.
+fn path_parent(c: *mut Ctx, path: u32) -> u32 {
+    let it: *mut intern.Interner = ctx_names(c)
+    let text: u64 = intern.intern_ptr(it, path)
+    var n: usize = intern.intern_length(it, path)
+    while n > 1 {
+        n = n - 1
+        unsafe {
+            if *((text + n as u64) as *mut u8) == DOT {
+                return intern.intern_number(it, text, n) as u32
+            }
+        }
+    }
+    return NOTHING
+}
+
+// What is below the first `skip` bytes of `path`: `.buf` of `w.buf`, or NOTHING.
+fn path_suffix(c: *mut Ctx, path: u32, skip: usize) -> u32 {
+    let it: *mut intern.Interner = ctx_names(c)
+    if intern.intern_length(it, path) <= skip {
+        return NOTHING
+    }
+    return intern.intern_ab(it, path, skip)
+}
+
+// The entry name of the elements of the container, or the target, at `path`.
+fn path_element(c: *mut Ctx, path: u32) -> u32 {
+    var w: [u8; 2] = "[]"
+    unsafe { return path_join(c, path, path_name(c, (&w[0]) as u64, 2), true) }
+}
+
+// Stands for something the caller of the function decides (`#1.buf`).
+fn is_symbolic(c: *mut Ctx, owner: u32) -> bool {
+    let it: *mut intern.Interner = ctx_names(c)
+    if intern.intern_length(it, owner) == 0 {
+        return false
+    }
+    unsafe { return *(intern.intern_ptr(it, owner) as *mut u8) == HASH }
+}
+
+// `#1.buf` -> 1, with the length of `#1` in `*cut`; -1 for anything else.
+fn parameter_of(c: *mut Ctx, owner: u32, cut: *mut usize) -> i64 {
+    if !is_symbolic(c, owner) {
+        return -1
+    }
+    let it: *mut intern.Interner = ctx_names(c)
+    let n: usize = intern.intern_length(it, owner)
+    let p: u64 = intern.intern_ptr(it, owner)
+    var i: usize = 1
+    var value: i64 = 0
+    while i < n {
+        var ch: u8 = 0
+        unsafe { ch = *((p + i as u64) as *mut u8) }
+        if ch == DOT {
+            unsafe { *cut = i }
+            return value
+        }
+        value = value * 10 + (ch - 48) as i64
+        i = i + 1
+    }
+    unsafe { *cut = n }
+    return value
+}
+
+fn parameter_owner(c: *mut Ctx, k: u32) -> u32 {
+    var text: rt.Buf = rt.buf_new()
+    rt.buf_push(&text, HASH)
+    rt.buf_push_dec_u64(&text, k as u64)
+    let nr: u32 = path_name(c, rt.buf_ptr(&text), rt.buf_len(&text))
     rt.buf_free(&text)
     return nr
 }

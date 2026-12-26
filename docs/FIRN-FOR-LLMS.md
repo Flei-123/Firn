@@ -17,18 +17,18 @@ describe the language before the generics-inference (C2) work lands.
 6. `if c { a } else { b }` and `match x { .. }` are expressions; both branches must have the same type; exactly one expression per branch (see section 7).
 7. Struct fields: `struct P { x: i32, y: i32 }` — comma separated, no `var`, no `pub`, no semicolons. Literal: `P { x: 1, y: 2 }`.
 8. Methods live in `impl P { fn len(*self) -> i32 { .. } }`; `*self` reads, `*mut self` writes. Inside, write `self.x`.
-9. Errors are values: `error E { A, B }`, `fn f() -> E!i32`, `try f()` passes the error up, `f() catch 0` replaces it, `f() catch |e| (expr)` binds the error and takes ONE expression in parentheses (not a block).
+9. Errors are values: `error E { A, B(str) }`, `fn f() -> E!i32` (`E!()` without a success value), `try f()` passes the error up, `f() catch 0` replaces it, `f() catch |e| { .. }` handles it, `match f() { Ok(v) => .., Err(e) => .. }` splits it.
 10. `?` only propagates `Option[T]`. It is not the error-union operator.
 11. `Option[T]` is built with `opt_some[T](v)` / `opt_none[T]()` and read with `??` or `if let Some(x) = o { .. }`.
-12. `println(s)` and `print(s)` take only `str`. Format with an f-string: `println(f"x = {x}")`. Numbers have `.to_str()`.
+12. `println`, `print` and `eprintln` take ONE value (a `str`, number, `bool`, `char` or f-string). Combine values with an f-string: `println(f"x = {x}")`.
 13. f-string holes cannot contain `"`, `{` or `}`: compute the value first, then interpolate a plain name.
-14. Ranges are `0..n` (exclusive) and `0..=n` (inclusive); `for i in 0..n { .. }`; `for x in v { .. }` walks a `Vec`.
+14. Ranges are `0..n` (exclusive) and `0..=n` (inclusive); `for i in 0..n { .. }`; `for x in v { .. }` walks a `Vec`, a map, a set or an iterator (section 7.1).
 15. `Vec`, `Map`, `Set` need no import. `Vec[T].new()` then `v.push(x)`; `v.len()` is `usize`; `v.get(i)` returns `0` when out of range.
-16. Map and Set keys must be integers (scalar types). For text keys use `std.dict` (`Dict[V]`).
+16. `Map`/`Set` keys are any type with `eq` and `hash`: numbers, `bool`, `char`, `str`, tuples and `#[derive(Eq, Hash)]` types. A `str` key is stored as a view; for keys built at run time use `Dict[V]` (`std.dict`), which copies them.
 17. `Vec` and `rt.Buf` are MOVE-ONLY: `let w = v`, passing `v` by value, and `",".join(v)` consume `v`. Pass `&v` to lend it.
 18. A parameter written `x: &T` is a read-only loan, `x: inout T` is a mutable loan that the caller must write as `inout x`.
 19. Integer arithmetic overflow panics in dev and release-safe builds; use `+%` `-%` `*%` for wrapping.
-20. `int`, `long`, `double`, `float`, `string`, `byte`, `char` are C#-style aliases of `i32`, `i64`, `f64`, `f32`, `str`, `u8`, `u32`.
+20. `int`, `long`, `double`, `float`, `string`, `byte` are C#-style aliases of `i32`, `i64`, `f64`, `f32`, `str`, `u8`. `char` is a type of its own (section 8.2).
 21. `int.parse(s)` returns the number and ends the program with exit code 101 on garbage. `int.parse(s) catch 0` is the checked form.
 22. Most std modules are available without `import`: `time.millis()`, `math.sqrt(x)`, `fs.read_text(p)`, `io.read_line()`.
 23. Top level holds `fn`, `struct`, `enum`, `interface`, `impl`, `error`, `const`, `static`, `type`, `import`; `const` and `static` are not allowed inside functions.
@@ -73,7 +73,7 @@ fn main() {
 | `f32 f64` | floats; `2.0` is `f64` |
 | `bool` | `true` / `false`; operators `&& || !` |
 | `str` | immutable text view (pointer + byte length), never null |
-| `char` | alias of `u32`, a Unicode scalar; literal `'a'` |
+| `char` | one Unicode scalar (4 bytes), literal `'a'`; no arithmetic, `c as u32` is the code point |
 | `[T; N]` | fixed array: `let a: [i32; 3] = [1, 2, 3]`, `let z: [i32; 4] = [0; 4]`; `N` may be a constant expression (`const` names, `module.NAME`, operators) |
 | `(A, B)` | tuple: `let t = (1, "a")`, read `t.0`, `t.1`, unpack `let (a, b) = t`; also `(a, b) = (b, a)`, `fn f((a, b): (i32, i32))`, `match t { (0, y) => .., (x, _) => .. }`, `==` / `!=` |
 | `Vec[T]`, `Map[K, V]`, `Set[K]` | collections (section 11) |
@@ -99,10 +99,10 @@ fn main() {
 
 ```output
 300 42.857 2
-120
+x
 ```
 
-Character and byte literals: `'0'` and `b'0'` are the SAME untyped integer literal (the code point, ASCII only for `b'..'`), so they fit `u8`, `u32` and `i32` operands directly; the escapes are `\n \r \t \0 \\ \' \"`. Write `b'0'` for byte data (`c - b'0'`, `c == b'/'`) and never the magic numbers `48` or `47`.
+Character and byte literals: `b'0'` is an untyped integer literal (ASCII only); `'0'` takes the integer type its context asks for and is a `char` without one. Both fit `u8`, `u32` and `i32` operands directly; the escapes are `\n \r \t \0 \\ \' \"`. Write `b'0'` for byte data (`c - b'0'`, `c == b'/'`) and never the magic numbers `48` or `47`.
 
 ```firn
 fn digit_value(c: u8) -> i32 {
@@ -235,8 +235,9 @@ ABAB
 - The last expression is NOT an implicit return: write `return`. (Only `if`/`match` used as an expression produce a value, section 7.)
 - Parameters are immutable inside the function. Default values must be constants; named arguments follow positional ones. Works for functions, methods, `Type.function(..)` and generic functions/methods (not for function values, closures or `impl I for T`).
 - Overloading does not exist: one name, one function per scope.
-- There are no nested functions; use a top-level `fn` or a closure (section 5).
-- A function that returns nothing has no `->`. `main` takes no parameters and returns nothing or `i32`; it cannot return an error union.
+- A `fn` inside a function body is allowed and captures nothing (use a closure for that, section 5). It is visible from its declaration to the end of the block, may call itself, and takes no type parameters.
+- `_ = f()` drops a result on purpose, also an error union.
+- A function that returns nothing has no `->`. `main` takes no parameters and returns nothing, `i32`, `E!()` or `E!i32` (section 9.1).
 
 ```firn-error
 // error: expected
@@ -364,7 +365,7 @@ item 1
 ```
 
 - `map` may change the element type: the result of the lambda decides (`v.map(|x| x as f64)` is a `Vec[f64]`). `fold(init, |acc, x| ..)` returns the accumulator.
-- Own generic methods: `fn map2[U](*self, f: fn(T) -> U) -> U` in any `impl` block (not in interfaces). The type arguments are inferred, never written at the call.
+- Own generic methods: `fn map2[U](*self, f: fn(T) -> U) -> U` in any `impl` block and in interfaces (also with a default body; `Self` is the implementing type). Not callable through `dyn I`. The type arguments are inferred, never written at the call.
 - `find` returns an `Option[T]` struct: check `.has` before reading `.val`.
 - `v.Select(f)`, `v.Where(f)`, `v.FirstOrDefault(f)` (= `find`), `v.OrderBy(less)` (= `sort_by`), `v.Aggregate(init, f)` (= `fold`), `v.Any(f)`, `v.All(f)`, `v.ForEach(f)`, `v.Sum()` are the C# spellings of the same methods. `Count` and `First` keep their old meaning (`len`, `first`): write `v.count(f)`.
 
@@ -396,6 +397,37 @@ fn main() {
 ```output
 32 4
 [0] []
+```
+
+### 6.1a Operators, `[]` and private members
+
+| written | method called on the left operand |
+|---|---|
+| `a + b`, `-`, `*`, `/` | `add`, `sub`, `mul`, `div` |
+| `%`, `&`, `\|`, `^`, `<<`, `>>` | `rem`, `bitand`, `bitor`, `bitxor`, `shl`, `shr` |
+| `a += b` (every operator) | `add_assign(*self, b)` if it exists, else `a = a + b` |
+| `a[i]` / `a[i] = v` | `index(i)` / `set_index(i, v)` |
+
+`priv` in front of a field or method makes it usable only inside the declaring module (the default is public).
+
+```firn
+struct Ring { priv slots: [i32; 4] }
+
+impl Ring {
+    fn index(*self, i: usize) -> i32 { return self.slots[i % 4] }
+    fn set_index(*mut self, i: usize, v: i32) { self.slots[i % 4] = v }
+}
+
+fn main() {
+    var r = Ring { slots: [0, 0, 0, 0] }
+    r[1] = 9
+    r[5] += 1
+    println(f"{r[1]}")
+}
+```
+
+```output
+10
 ```
 
 - Field syntax is `name: Type,`. Not `var x: i32;`, not `pub`.
@@ -489,9 +521,70 @@ fn main() {
 1 2 3 0
 ```
 
+The same patterns work in `match`, `if let`, `while let`, `let .. else` and, when they cannot fail, in `let` and `for` heads: text, names, `name @ pattern`, structs (`Point { x: 0, y }`, `Point { x, .. }`), nested payloads and tuples, and sequences over arrays and `Vec` (`[]`, `[a]`, `[first, ..]`, `[first, ..rest]`, `[.., last]`). `pattern if condition =>` is a guard; a guarded arm never counts for exhaustiveness. `match r` on a reference needs no `*`. The `else` block of `let .. else` must leave (`return`, `break`, `continue`).
+
+```firn
+import std.option
+
+struct Point { x: i32, y: i32 }
+
+fn place(p: Point) -> str {
+    return match p {
+        Point { x: 0, y } => f"axis {y}",
+        Point { x, .. } if x < 0 => "left",
+        Point { x, y } => f"{x},{y}",
+    }
+}
+
+fn shape(v: &Vec[i32]) -> str {
+    match v {
+        [] => { return "empty" }
+        [only] => { return f"one {only}" }
+        [first, ..rest] => { return f"{first} and {rest.len()} more" }
+    }
+}
+
+fn half(n: i32) -> Option[i32] {
+    if n % 2 == 0 { return Some(n / 2) }
+    return None
+}
+
+fn show(n: i32) -> str {
+    let Some(x) = half(n) else { return "odd" }
+    return f"half {x}"
+}
+
+fn main() {
+    println(place(Point { x: 0, y: 4 }))
+    var v = Vec[i32].new()
+    println(shape(&v))
+    v.push(4)
+    v.push(5)
+    println(shape(&v))
+    println(f"{show(10)} {show(7)}")
+    var cells = 0
+    outer: for i in 0..5 {
+        for j in 0..5 {
+            if j == 2 { continue outer }
+            if i == 3 { break outer }
+            cells += 1
+        }
+    }
+    println(f"{cells}")
+}
+```
+
+```output
+axis 4
+empty
+4 and 1 more
+half 5 odd
+6
+```
+
 ### 6.3 Interfaces and generics **[moving: generics]**
 
-Generics are monomorphized. Bounds are written with `where`. Today you must spell type arguments for generic TYPES (`Pair[i32, str].new(..)`, `Pair[A, B] { .. }` in literals); generic FUNCTIONS usually infer from their arguments.
+Generics are monomorphized. Bounds are written with `where`. Constant parameters: `struct Ring[T, const N: usize] { data: [T; N] }`, `fn total[const N: usize](a: &[i32; N])` (only `usize`); the argument is a constant expression (`Ring[i32, SIZE * 2]`), inferred from array arguments (`total(&[1, 2, 3])`); an `impl` header repeats only the names (`impl Ring[T, N]`). A literal may be borrowed for one call: `f(&[1, 2])`, `f(&Point { x: 1 })`. Struct literals infer their arguments (`Pair { first: 1, second: "x" }`) from the expected type, else from the field values. Generic functions usually infer from their arguments; calls on a generic TYPE must spell them (`Pair[i32, str].new(..)`).
 
 Type aliases: `type Idx = u32`, `type V[T] = Vec[T]`. An alias is another name for a type and only usable as a type (`var v: V[i32] = Vec[i32].new()`); a generic alias is visible in its own file only.
 
@@ -533,7 +626,7 @@ x 1
 
 ```firn-error
 // error: needs type arguments
-struct Pair[A, B] { first: A, second: B }
+struct Pair[A, B] { first: A, second: A, third: B }
 fn main() {
     let p = Pair { first: 1, second: 2 }
 }
@@ -577,9 +670,10 @@ big six
 - Conditions never take parentheses and the body always takes braces.
 - No `loop`, no `do..while`, no C-style `for`. Use `while true { .. }` with `break`.
 - `if` as an expression needs `else`. A branch may hold statements followed by a final value expression (the last expression without `return` is the branch value); `match` as an expression works the same way.
-- `for x in v` walks a `Vec` (by value for scalars); `for c in s` walks the BYTES of a `str`. Use `for i in 0..v.len()` for indexes.
-- `for x in e` takes a variable, a range, a call (`for row in text.split("\n")`) or a `str` literal. A `Vec` returned by the call is not freed; bind it with `let` if you need to free it.
-- `break`/`continue` have no labels.
+- `for x in v` walks a `Vec` (by value for scalars); `for c in s` walks the characters (`char`) of a `str`, `for b in s.bytes()` the bytes. Use `for i in 0..v.len()` for indexes.
+- `for x in e` takes a range, an array, a `Vec` or view, a `str`, a call (`for row in text.split("\n")`), a map or set, or an iterator (section 7.1). A `Vec` returned by the call is not freed; bind it with `let` if you need to free it.
+- A struct literal cannot stand in a `for` head: `let c = Count { n: 3 }` first, then `for x in c`.
+- Labels: `outer: for ..` / `outer: while ..`, then `break outer` / `continue outer` (same line).
 - `x in v` tests membership in a fixed array, `Vec`, `Set`, `Map` (keys), `str` (substring) or any type with `contains`/`has`; negate as `!(x in v)` (there is no `not in`). `a.len()` also works on a fixed array.
 
 ```firn
@@ -626,6 +720,54 @@ fn main() {
 }
 ```
 
+### 7.1 Iteration: what `for` walks, and lazy chains
+
+`for x in e` walks a range, an array, a `Vec` or view, a `str`, a map or set, a value with
+`next(*mut self) -> Option[T]` (an iterator) or a value with `iter(*self)` that returns one.
+`for k in m` walks the keys, `for (k, v) in m` the pairs; every tuple is unpacked in the loop head.
+
+A chain starts with `v.iter()`, a range in parentheses or a value of a type with `impl Iterator`.
+Adapters are lazy (`map filter take skip take_while skip_while enumerate zip chain step_by rev
+flat_map`), ends run it (`collect fold sum count min max any all find first last join each`).
+`v.map(f)` and `v.filter(f)` directly on a `Vec` stay eager and return a `Vec`. `rev` works on
+ranges, `Vec`s and `map`/`filter`/`chain` over them, not on `step_by` (write `rev().step_by(n)`).
+
+```firn
+struct Evens { n: i32 }
+impl Iterator for Evens {
+    type Item = i32
+    fn next(*mut self) -> Option[i32] {
+        self.n += 2
+        return Some(self.n)
+    }
+}
+
+fn main() {
+    var v = Vec[i32].new()
+    for i in 0..10 { v.push(i) }
+    let odd_squares = v.iter().filter(|x| x % 2 == 1).map(|x| x * x).take(3).collect()
+    for (i, x) in odd_squares.iter().enumerate() { println(f"{i}:{x}") }
+    for c in v.chunks(4) { println(f"chunk of {c.len()}") }
+    println(f"{(0..10).rev().step_by(3).count()} {v.iter().sum()}")
+    println(Evens { n: 0 }.take(3).map(|x| x.to_str()).join(" "))
+    var m = Map[u32, u32].new()
+    m.set(1, 10)
+    for (k, val) in m { println(f"{k}={val}") }
+}
+```
+
+```output
+0:1
+1:9
+2:25
+chunk of 4
+chunk of 4
+chunk of 2
+4 45
+2 4 6
+1=10
+```
+
 ## 8. Strings and f-strings
 
 `str` is an immutable view: a pointer and a byte length. A string literal is a `str`. `s + t` concatenates and returns a new `str`; `==` compares content. There is no `char` indexing: `s.length()` counts BYTES, `s.char_count()` counts characters.
@@ -663,9 +805,9 @@ Text over several lines: `"""..."""` (escapes work, a line break right after the
 ### 8.1 f-string rules
 
 - `f"text {expr} more"`; `{{` and `}}` are literal braces. Format spec after a colon follows Python: `{x:.2f}`, `{n:>6}`, `{n:06}`, `{n:x}`.
-- The hole may contain any expression EXCEPT a string literal with `"` and anything with `{` `}` (no nested f-string, no `if x { } else { }`, no struct literal, no closure). Compute the value into a `let` first.
+- A hole takes any expression: text and character literals, `if` / `match`, struct literals, closures and nested f-strings. `{x:.2}` is `.2f` for a float, `{v:?}` prints a `#[derive(Debug)]` value.
 - An f-string is accepted wherever a `str` is expected (argument, `let s: str = f".."`, `return`, field, `+`).
-- `println(5)` and `println(x)` with a non-`str` are errors: use `println(f"{x}")` or `println(x.to_str())`.
+- `println`, `print` and `eprintln` take whatever a hole takes: `println(5)`, `println(c)`. A struct is an error: print `f"{v:?}"`.
 
 ```firn
 fn main() {
@@ -686,35 +828,56 @@ firn:007
 n=7
 ```
 
-```firn-error
-// error: unbalanced brace in an interpolation
-fn main() {
-    let x = 1
-    println(f"{ if x > 0 { 1 } else { 2 } }")
-}
-```
-
-```firn-error
-// error: the type of the integer literal cannot be inferred
-fn main() {
-    println(5)
-}
-```
-
-Characters: `for c in s` walks bytes (`u8`). For Unicode scalars use `std.chars`: `chars.count(s)`, `chars.collect(s)` returns `Vec[u32]`, `chars.iter(s)` + `chars.next(&it)`.
-
 ```firn
+#[derive(Debug)]
+struct P { x: i32, y: i32 }
+
 fn main() {
-    let s = "héllo"
-    var bytes = 0
-    for b in s { bytes += 1 }
-    let cs = chars.collect(s)
-    println(f"{bytes} {chars.count(s)} {cs.len()} {cs.get(1)}")
+    let x = 2
+    let p = P { x: 1, y: 2 }
+    println(f"{if x > 0 { "up" } else { "down" }} {f"{x}!"}")
+    println(x * 21)
+    println(f"{2.5:.2} {p:?}")
 }
 ```
 
 ```output
-6 5 5 233
+up 2!
+42
+2.50 P { x: 1, y: 2 }
+```
+
+```firn-error
+// error: cannot print a value of type P
+struct P { x: i32 }
+
+fn main() {
+    println(P { x: 1 })
+}
+```
+
+### 8.2 Characters
+
+`char` is its own type. A literal `'a'` takes the integer type its context asks for (`let b: u8 = 'a'`), otherwise it is a `char`. `c as u32` is the code point, `u8 as char` is allowed, any other number needs `char.from_u32(n)` (`Option[char]`). No arithmetic on `char`: write `c as u32 - '0' as u32` or `c.to_digit(10)`.
+
+`for c in s` yields `char`, `s.bytes()` yields `u8`, `s.char_at(i)` is an `Option[char]` that counts characters. Methods: `is_digit is_alpha is_alnum is_space is_upper is_lower to_upper to_lower to_digit(radix) len_utf8`; `chars.collect(s)` is a `Vec[char]`.
+
+```firn
+fn main() {
+    let s = "h\u{e9}7"
+    var bytes = 0
+    for b in s.bytes() { bytes += 1 }
+    for c in s {
+        print(f"{c.to_upper()} {c as u32} {c.is_digit()}; ")
+    }
+    println("")
+    println(f"{bytes} {s.char_count()} {s.char_at(1).unwrap_or('?')}")
+}
+```
+
+```output
+H 104 false; É 233 false; 7 55 true; 
+4 3 é
 ```
 
 ## 9. Error handling
@@ -723,58 +886,74 @@ Firn has no exceptions. Expected failures are values.
 
 ### 9.1 Error unions `E!T`
 
-```firn
-error AppError { NotFound, Bad }
+A variant of an error set may carry data, like an enum variant. `E!()` is "success without a value".
 
-fn find(n: i32) -> AppError!i32 {
-    if n < 0 { return AppError::Bad }
-    if n == 0 { return AppError::NotFound }
+```firn
+error FileError { Denied, NotFound(str) }
+error AppError { Config, File(FileError) }
+
+fn open(n: i32) -> FileError!i32 {
+    if n == 0 { return FileError::NotFound("a.txt") }
+    if n < 0 { return FileError::Denied }
     return n * 2
 }
 
-fn chain(n: i32) -> AppError!i32 {
-    let a = try find(n)
+fn load(n: i32) -> AppError!i32 {
+    let a = try open(n)          // wraps the cause as AppError::File(..)
     return a + 1
 }
 
-fn label(e: AppError) -> str {
-    if e == AppError::Bad { return "bad" }
-    return "notfound"
+fn check(n: i32) -> FileError!() {
+    if n < 0 { return FileError::Denied }
 }
 
 fn main() {
-    let a = find(5) catch 0
-    let b = find(0) catch |e| (0 - 1)
-    let c = find(-1) catch |e| (if e == AppError::Bad { 7 } else { 8 })
-    println(f"{a} {b} {c}")
-    println(f"{chain(3) catch 0} {chain(0) catch 99}")
-    let msg = find(-5) catch |e| (0)
-    println(f"{msg}")
-    println(label(AppError::Bad))
+    println(f"{load(5) catch 0} {load(0) catch 99}")
+    let b = load(-1) catch |e| {
+        println(f"failed: {e}")
+        7
+    }
+    println(f"{b}")
+    let text = match open(0) {
+        Ok(v) => f"ok {v}",
+        Err(FileError::NotFound(path)) => f"missing {path}",
+        Err(e) => f"other {e}",
+    }
+    println(text)
+    if let Ok(v) = open(4) { println(f"{v}") }
+    check(1) catch |e| { println(f"{e}") }
+    for i in 0..3 {
+        let v = open(i) catch continue
+        println(f"{v}")
+    }
 }
 ```
 
 ```output
-10 -1 7
-7 99
-0
-bad
+11 99
+failed: AppError::File(FileError::Denied)
+7
+missing a.txt
+8
+2
+4
 ```
 
-- `return value` and `return E::Variant` both work in a function returning `E!T`; no `Ok(..)`/`Err(..)`.
-- `try expr` is only legal in a function that returns an error union of the SAME error set. `try` returns the error to the caller immediately.
-- `expr catch fallback` replaces the error by a value of type `T`. `expr catch |e| (expr2)` binds the error to `e`; the handler is ONE expression in parentheses. A block `{ .. }` after `|e|` is a syntax error.
-- There is no `match` on an error union and no `.is_ok()` / `.unwrap()`. Branch with `catch` and a sentinel, or write a small function that returns `bool`.
+- `return value` and `return E::Variant` both work in a function returning `E!T`. `Ok` and `Err` are patterns only, never values.
+- `try expr` needs a function returning an error union of the same set, or of a set with exactly ONE variant whose only payload is the other set (the cause is wrapped into it).
+- `expr catch value`, `expr catch |e| value` and `expr catch { .. }` / `catch |e| { .. }` replace the error; a block ends with a value or leaves. `catch return x`, `catch break`, `catch continue` leave directly.
+- `match` on an error union takes `Ok(v)` and `Err(..)` (`Err(E::V(x))`, `Err(e)`, `Err(_)`) and checks that all are covered; `if let` and `let .. else` work too. There is no `.is_ok()` / `.unwrap()`.
+- `{e}` prints an error with its data. A set with data compares with `==` only against a variant without data.
+- `main` may return `E!()` or `E!i32`: an error is printed as `error: ..` to stderr and the exit code is 1.
 - The result of an error-union call must not be discarded.
-- `main` cannot return an error union; handle everything with `catch`.
 
 ```firn-error
-// error: expected an expression, found '{'
-error E { A }
-fn f() -> E!i32 { return E::A }
-fn main() {
-    let a = f() catch |e| { 0 }
-}
+// error: 'try' yields errors of the set
+error A { X }
+error B { Y }
+fn f() -> A!i32 { return A::X }
+fn g() -> B!i32 { return try f() }
+fn main() { let _ = g() catch 0 }
 ```
 
 ```firn-error
@@ -929,10 +1108,11 @@ fn main() {
 | `sort()`, `min()`, `max()` | `T` with `Ord`: numbers and `str` (byte order) |
 | `v[i]`, `v[i].field` | every `T` |
 
-| Map[K, V] / Set[K] (K and V scalar) | |
+| Map[K, V] / Set[K] (K: any type with `eq` and `hash`) | |
 |---|---|
 | `Map[K, V].new()`, `set(k, v)`, `get(k)`, `get_or(k, d)`, `has(k)`, `remove(k)`, `keys()`, `values()`, `len()`, `clear()` | `keys()`/`values()` return a NEW `Vec` |
 | `Set[K].new()`, `add(k)` (true if new), `has(k)`, `remove(k)`, `len()`, `clear()` | |
+| `m[k]`, `m[k] = v`, `m[k] += v`, `m.get_opt(k) -> Option[V]`, `let m: Map[str, i32] = {"a": 1}`, `let s: Set[str] = {"a"}` | `m[k]` panics when the key is missing |
 
 Helpers taking pointers (`import std.vec`/`std.vecfn`): `vec_sort_by[T](&v, less)`, `vec_filter[T](&v, pred, &out)`, `vec_map[T, U](&v, f, &out)`, `vec_sum[T](&v)`, `vec_any`, `vec_all`, `vec_min_by`. Callbacks receive POINTERS to elements (`fn(*T) -> bool`); a lambda parameter dereferences automatically.
 
@@ -976,16 +1156,43 @@ al 41
 
 Pitfalls:
 
-- `Map[str, i32]` does not exist: keys are scalars. Use `Dict[V]` from `std.dict` for text keys.
+- A `V` that moves (`Vec`, ..) has no `get`/`get_opt`/`values()`: borrow the place with `&m[k]`. A value that is overwritten or removed is not destroyed.
+- `m.get(k)` of a missing key is `0` for numbers, `bool` and pointers and panics for every other `V`.
 - `for k in m.keys()` and `let ks = m.keys()` followed by `for` can fail with "cannot tell the element type": annotate `let keys: Vec[u32] = m.keys()`.
 - Arrays `[T; N]` have no `.len()`; remember the size in a `const`.
 - `Vec` has no `iter()`; `map`/`filter` take a closure and return a new `Vec` (section 5.1).
 - `v.push(x)` returns `bool` (false when allocation fails); you may ignore it.
 
-```firn-error
-// error: unknown function 'Map__str_i32__new'
+```firn
+#[derive(Eq, Hash)]
+struct Cell { x: i32, y: i32 }
+
 fn main() {
-    let m = Map[str, i32].new()
+    var ages: Map[str, i32] = {"ann": 30}
+    ages["bob"] = 41
+    ages["ann"] += 1
+    var walls: Set[Cell] = {}
+    walls.add(Cell { x: 1, y: 2 })
+    var hits: Map[(i32, i32), i32] = {}
+    hits[(0, 1)] = 7
+    let ann = ages["ann"]
+    let wall = walls.has(Cell { x: 1, y: 2 })
+    let at = (0, 1)
+    println(f"{ann} {ages.get_opt("eve").is_some()} {wall} {hits[at]}")
+}
+```
+
+```output
+31 false true 7
+```
+
+```firn-error
+// error: a 'Map' or 'Set' key needs eq and hash, 'Id' has none
+struct Id { n: i32 }
+
+fn main() {
+    var m: Map[Id, i32] = {}
+    m[Id { n: 1 }] = 2
 }
 ```
 
@@ -1051,7 +1258,7 @@ chunk 2 17
 hello|world
 ```
 
-There is no `chunks()`, `windows()` or iterator chain: step through a view with a `while off < n` loop as above, and build results with `[f(x) for x in w]` (declared `Vec[T]` target), `v.map(|x| ..)`, `v.filter(|x| ..)` (section 5.1) or a `for` loop.
+`v.chunks(n)` and `v.windows(n)` give the pieces as an iterator (section 7.1).
 
 ## 12. Common std modules
 
@@ -1194,24 +1401,40 @@ fn main() {
 ### 12.7 Threads and jobs
 
 ```firn
-fn __thread_work(kind: u64, arg: u64) -> u64 {
-    return arg * 2
-}
+import std.thread
+import std.sync
+
+static HITS: Atomic[i64] = Atomic[i64].new(0)
 
 fn main() {
-    let first: u64 = thread_start(1, 21)
-    let second: u64 = thread_start(1, 50)
-    let a: u64 = thread_wait(first)
-    let b: u64 = thread_wait(second)
-    println(f"{a} {b}")
+    let answer = thread.spawn(|| 6 * 7)
+    println(f"{answer.join()}")
+    let total = Mutex[i64].new(0)
+    thread.scope(|s| {
+        for i in 0..4 {
+            s.spawn(|| {
+                for j in 0..1000 {
+                    HITS.add(1)
+                    with g = total.lock() { g.value += 1 }
+                }
+            })
+        }
+    })
+    println(f"{total.lock().value} {HITS.load()}")
 }
 ```
 
 ```output
-42 100
+42
+4000 4000
 ```
 
-`thread_start(kind, arg)` runs `__thread_work(kind, arg)` on a real thread and returns a handle; `thread_wait` joins it. Share state through atomics (`__atomic_add`), mutexes or channels (`docs/CHAN.md`); for data-parallel loops use `import jobs.jobs` (`parallel_for`, `spawn`/`join`, `docs/JOBS.md`). A `Gc[T]`, a `RefCount[T]` or a struct holding one cannot be handed to a thread, a job, a pool or a channel (`cannot be sent to another thread`): send plain values or an `Arc`.
+* `thread.spawn(body)` gives a handle, `join()` the result. `thread.scope` joins everything started with `s.spawn` before it returns, so those closures may borrow what outlives the call.
+* Write the closure at the call (or name a function). Owners are moved into a detached thread; a closure that changes a captured variable is rejected: use `Mutex[T]` or `Atomic[T]`.
+* `std.sync`: `Mutex`, `RwLock`, `Atomic`, `Once`, `Arc`, `Channel[T]` (`send`, `recv() -> Option[T]`). A guard unlocks at the end of its scope; `g.value` is the protected place.
+* A `static mut` that two threads reach without a lock is reported (`shared between threads`, `--race=warn|error|off`).
+* A `Gc[T]`, a `RefCount[T]` or a struct holding one cannot be handed to a thread, a job, a pool or a channel (`cannot be sent to another thread`): send plain values or an `Arc`.
+* For data-parallel loops there is `import jobs.jobs` (`docs/JOBS.md`); `thread_start(kind, arg)` with `__thread_work` is the raw primitive below all this. Details: `docs/THREADS.md`.
 
 ### 12.8 fUi style sheet (.fss)
 
@@ -1254,7 +1477,7 @@ There is no lifetime syntax; the compiler tracks moves and views inside a functi
 3. Moving inside a loop body a value that was declared outside the loop is an error ("moved inside a loop"); create it inside the loop or restructure. `x = f(x)` is fine: the same statement gives `x` a new value.
 4. No partial moves: `let it = h.items` (field out of a struct) is an error; move the whole struct or pass `&`/`inout`.
 5. Parameters: `x: T` by value (moves a `Vec`), `x: &T` read-only loan, `x: inout T` mutable loan. The call site writes `&x` for `&T` and `inout x` for `inout T`. Writing through `&T` is an error.
-6. References are second-class: you cannot return `&T`, store it in a struct, or keep it in a collection. Return the value, or an index.
+6. `&T` may be a struct field, a result or a type argument (`Vec[&Point]`); it is read-only there (no write, no `push` through it). The value keeps its owner: using it after the owner was freed, moved, could grow or left its scope is an error. No lifetime syntax; a helper's result is followed through its body.
 7. Scalars, `str`, tuples/structs of scalars and `Option` of scalars are copied freely.
 8. `str` values are views: a `str` made from a `rt.Buf` (`rt.buf_str(&b)`) is valid only while the buffer is alive and unchanged. The same holds for a slice `v[a..b]` and an address `&v[i]`. Using such a view after the owner was freed, could grow (`push`, `buf_str_push`, ..) or moved is an error (`the view 's' is used after 'v' could grow`): take the view again after the change, or copy the data out first.
 9. Strings, structs and `Vec` memory is garbage-collected or freed deterministically by the compiler: there is no `free`, `drop` call or `Box`/`Rc` to write in ordinary code.
@@ -1321,10 +1544,37 @@ fn main() {
 }
 ```
 
+```firn
+struct Point { x: i32 }
+struct Holder { p: &Point }
+
+fn larger(a: &Point, b: &Point) -> &Point {
+    if a.x > b.x { return a }
+    return b
+}
+
+fn main() {
+    let a = Point { x: 1 }
+    let b = Point { x: 2 }
+    let h = Holder { p: larger(&a, &b) }
+    println(f"{h.p.x}")
+}
+```
+
+```output
+2
+```
+
 ```firn-error
-// error: expected a type, found '&'
-fn f(a: &i32) -> &i32 { return a }
-fn main() {}
+// error: is used after 'v' could grow
+fn head(v: &Vec[i32]) -> &i32 { return &v[0] }
+fn main() {
+    var v = Vec[i32].new()
+    v.push(1)
+    let first = head(&v)
+    v.push(2)
+    println(f"{*first}")
+}
 ```
 
 `join` takes the whole `Vec[str]`. To keep the parts, rebuild them or join before moving. The rest of the std string methods (`split`, `trim`, ..) take `str` views and move nothing.
@@ -1414,10 +1664,17 @@ fn compares_text() {
 | `firn new NAME` / `firn new cli NAME` / `firn new --list` | new project |
 | `firn doc std.time` / `firn doc --search TEXT` | API docs of a std module |
 | `firn eval 'expr'`, `firn repl` | try an expression |
+| `firn explain F0301` | cause, wrong and right example of a diagnostic code (`firn explain` lists all) |
+| `firn fix x.fi` / `--dry-run` | apply the safe edits the compiler suggests |
+| `firn mcp` | MCP server over stdio for AI tools: `check`, `run`, `explain`, `doc` |
+| `firnc --diag=json x.fi` | one JSON object per diagnostic: `code`, `message`, `spans`, `edits` |
 | `firnc x.fi -o out` | compiler only; needs `FIRNLIB=<repo>/lib` unless started through `firn` |
 | `firnc --lsp` | language server (VS Code extension `editors/vscode-firn`) |
 
-Build levels: `dev-fast` (default of `firn run`) and `release-safe` check arithmetic overflow and array bounds and panic with a message and exit code 101; `release-fast` removes the checks. Panics (bounds, overflow, divide by zero, bad `int.parse`) exit with code 101.
+Every message starts with a stable code (`error[F0301]: unknown name 'y'`). When a message is unclear, ask
+`firn explain <code>` before guessing. An MCP client is set up with the command `firn` and the argument `mcp`.
+
+Build levels: `dev-fast` (default of `firn run`) and `release-safe` check arithmetic overflow and array bounds and panic with a message and exit code 101; `release-fast` removes the checks. Panics (bounds, overflow, divide by zero, bad `int.parse`) exit with code 101. After the message, stderr lists the call stack (`  at <function> (<file>:<line>)`, inlined functions included) in every level except `release-fast`.
 
 Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl+Enter), live compiler errors, completion for the prelude and std modules.
 
@@ -1428,13 +1685,11 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 | `let x: Vec<i32> = Vec::new();` | `<` is a comparison | `let x = Vec[i32].new()` |
 | `Vec::new()`, `String::from(..)`, `Box::new(..)` | no `::` on types, no `String`/`Box` | `Vec[i32].new()`, `str` literals |
 | `fn f(x: &mut T)` | `&mut` does not exist | `fn f(x: inout T)`, call `f(inout x)` |
-| `match r { Ok(v) => .., Err(e) => .. }` | no `Ok`/`Err` | `r catch fallback`, `try r`, `r catch \|e\| (expr)` |
+| `return Ok(v)` / `return Err(e)` | `Ok`/`Err` are patterns only | `return v`, `return E::Variant` |
 | `let v = r?;` on a `Result` | `?` is for `Option[T]` only | `let v = try r` |
 | `println!("{}", x)` | no macros | `println(f"{x}")` |
 | `println(x)` with a number | `println` takes `str` | `println(f"{x}")` or `println(x.to_str())` |
 | `v.get(i)` with an `i32` variable | `get` takes `usize` | `v.get(i as usize)`, `v[i]`, or `for x in v` |
-| `for p in s.split(",")` (a call after `in`) | `for` needs a variable | `let parts = s.split(",")` then `for p in parts` |
-| `x.iter().map(..).collect()` | no iterator chain | `v.map(\|x\| ..)` / `v.filter(\|x\| ..)` (section 5.1) or a `for` loop |
 | `let o = None` | `None` needs the element type from the context | `let o: Option[i32] = None` or `opt_none[i32]()` |
 | `impl Trait for T { }` with `self` | interfaces use `*self` | `impl Shape for Sq { fn area(*self) -> f64 { .. } }` |
 | `struct P { pub x: i32; }`, `var x: i32` in a field | fields are `name: T,` | `struct P { x: i32, y: i32 }` |
@@ -1446,14 +1701,13 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 | `try { .. } catch (e) { .. }` | no exceptions | error unions, `catch` |
 | `new Foo()`, `Foo()` | no constructors | `Foo.new()` in `impl Foo`, or a struct literal |
 | `list.Count`, `s.Length` | allowed (alias) but prefer | `v.len()`, `s.length()` |
-| `s[0]` on `str` | no char indexing | `s.substring(start, count)` (bytes), `chars.collect(s)`; a byte window is `s[1..3]` (section 11.2) |
+| `s[0]` on `str` | no char indexing | `s.char_at(i)` (characters), `s.substring(start, count)` (bytes); a byte window is `s[1..3]` (section 11.2) |
 | `v.chunks(n)`, `v.windows(n)`, `v[a..b].to_vec()` | not available | a `while off < v.len()` loop with `v[off..end]` (section 11.2) |
-| `b'0'`, `b'a'..=b'z'` | works (ASCII only) | same as `'0'`: an untyped integer literal |
-| `d = {"a": 1}`, `Map[str, i32]` | map keys are scalars | `Dict[i32]` from `std.dict`, or integer keys |
+| `b'0'`, `b'a'..=b'z'` | works (ASCII only) | an untyped integer literal |
 | `lambda x: x + 1` / `\|x\| x + 1` without context | an untyped parameter needs a known `fn` type | type it: `let f = \|x: i32\| x + 1` or `let f: fn(i32) -> i32 = \|x\| x + 1` |
 | `x = y = 0`, `i++` inside an expression | statements only | separate lines |
 | `a, b = b, a` | needs parentheses | `(a, b) = (b, a)` |
-| `print(1, 2)`, `print(a + b)` with numbers | `print` takes one `str` | `print(f"{a} {b}")` |
+| `print(1, 2)` | `print` takes one value | `print(f"{a} {b}")` |
 | `import os` / `use std::..` | Firn imports | `import std.fs` (or use `fs.` directly) |
 | `sorted(v)`, `v.sort_by(..)` | `sort` only for scalars | `vec_sort_by[T](&v, \|a, b\| a.k < b.k)` |
 | `v.remove(i)` | method is `remove_at` | `v.remove_at(i)` |
@@ -1466,13 +1720,6 @@ Try snippets in the browser playground (`docs/PLAYGROUND.md`): editor, Run (Ctrl
 // error: generic function 'opt_none' needs type arguments
 fn main() {
     let o = None
-}
-```
-
-```firn-error
-// error: is only allowed at top level
-fn main() {
-    fn inner() -> i32 { return 1 }
 }
 ```
 
@@ -1491,12 +1738,6 @@ fn main() {
     let x: i32 = 1
     println(f"{v.get(x)}")
 }
-```
-
-```firn-error
-// error: 'main' must be declared without parameters
-error E { A }
-fn main() -> E!i32 { return 1 }
 ```
 
 ```firn-error

@@ -82,6 +82,10 @@ run_play() { # $1 = name, rest = env
 }
 # 3) input under Wine: xdotool drives the X11 side, Wine turns it into WM_INPUT / WM_KEYDOWN / window rects. Proves the Win32 window
 #    backend's raw mouse, mouse capture, Esc release, F11 fullscreen and DPI reporting as far as Wine goes (NOT real hardware).
+input_window() { # prints the id of the 640x360 client window
+    xdotool search --onlyvisible --name "" 2>/dev/null | while read -r id; do
+        g=$(xdotool getwindowgeometry "$id" 2>/dev/null | grep Geometry | sed 's/.*: //'); case "$g" in 64[0-9]x3[0-9][0-9]) echo "$id";; esac; done | head -1
+}
 run_input() {
     command -v xdotool >/dev/null || { echo "  skip  input test (no xdotool)"; return; }
     local nm=WinInput
@@ -89,10 +93,11 @@ run_input() {
         timeout -s KILL 170 wine "$W/mcplay.exe" 127.0.0.1 "$PORT" "$nm" > "$W/$nm.out" 2>&1 &
     local pid=$! i=0
     while [ $i -lt 90 ]; do grep -q "$nm joined the game" "$W/server.log" 2>/dev/null && break; kill -0 $pid 2>/dev/null || break; sleep 1; i=$((i+1)); done
-    sleep 6
-    local win geo0 geo1 geo2
-    win=$(xdotool search --onlyvisible --name "" 2>/dev/null | while read -r id; do
-        g=$(xdotool getwindowgeometry "$id" 2>/dev/null | grep Geometry | sed 's/.*: //'); case "$g" in 64[0-9]x3[0-9][0-9]) echo "$id";; esac; done | head -1)
+    local win="" geo0 geo1 geo2
+    # The window comes up seconds after the join, under load more than ten.
+    i=0
+    while [ -z "$win" ] && [ $i -lt 60 ]; do sleep 1; win=$(input_window); i=$((i+1)); done
+    sleep 2
     if [ -z "$win" ]; then echo "  FAIL  input: mcplay window not found"; ERR=1; wait $pid 2>/dev/null; return; fi
     xdotool windowfocus "$win" 2>/dev/null; sleep 1
     geo0=$(xdotool getwindowgeometry "$win" | grep Geometry | sed 's/.*: //')

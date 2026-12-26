@@ -28,7 +28,7 @@ Firn takes the C# names where they are free of traps: `int`, `long`, `byte`, `do
 | `string.Format("{0} + {1}", a, b)` | `format("{0} + {1}", a, b)` (long form: `format.format2("{0} + {1}", a.to_str(), b.to_str())`) |
 | `int Sum(params int[] xs)` | `fn sum(xs: ..int) -> int`, called `sum(1, 2, 3)` or `sum()` |
 | `char c = 'a';` | `let c: char = 'a'` |
-| `foreach (char c in s)` | `chars.iter(s)` + `while chars.next(&it)` (`import std.chars`) |
+| `foreach (char c in s)` | `for c in s` |
 | `$"x = {x}"` | `f"x = {x}"`, usable directly as `str` |
 | `s.Trim()` | `s.trim()` |
 | `s.ToUpper()` / `s.ToLower()` | `s.to_upper()` / `s.to_lower()` |
@@ -223,7 +223,7 @@ firn has 7 apples, 14 pears, 2.50 units
 
 ## Characters
 
-`char` is a second spelling of `u32` (the Unicode scalar value), `'a'` and `'\u{1F600}'` are character literals.
+`char` is a type of its own (one Unicode scalar value), `'a'` and `'\u{1F600}'` are character literals.
 
 ```firn run
 import std.io
@@ -232,21 +232,19 @@ import std.tostr
 
 fn main() {
     let text: string = "h\u00e9llo \u20ac"
-    var it: chars.CharIter = chars.iter(text)
     var codes: str = ""
-    while chars.next(&it) {
-        codes = codes + it.cp.to_str() + " "
+    for c in text {
+        codes = codes + (c as u32).to_str() + " "
     }
     let first: char = 'h'
     io.print_line(codes)
-    let total: usize = chars.count(text)
-    let upper: char = chars.to_upper(first)
-    let second: char = chars.at(text, 1)
-    io.print_line(total.to_str() + " " + first.char_str() + " " + upper.char_str() + " " + second.char_str())
-    let cs: Vec[u32] = chars.collect(text)
+    let total: usize = text.char_count()
+    let upper: char = first.to_upper()
+    let second: char = text.char_at(1).unwrap_or('?')
+    io.print_line(total.to_str() + " " + first.to_str() + " " + upper.to_str() + " " + second.to_str())
     var sum: u32 = 0
-    for c in cs {
-        sum += c
+    for c in chars.collect(text) {
+        sum += c as u32
     }
     io.print_line(sum.to_str())
 }
@@ -258,10 +256,10 @@ fn main() {
 9060
 ```
 
-- `char` is `u32`, so `c.to_str()` is the number; `c.char_str()` is the text.
-- `for c in s` walks the BYTES (`u8`) of a `str`. For characters: `chars.collect(s)` gives a `Vec[u32]` that `for c in cs` walks, or use `chars.iter` and `chars.next` without a copy.
-- `chars.count(s)` counts characters, `s.length()` counts bytes.
-- A method works on a call result: `chars.count(s).to_str()`.
+- `c.to_str()` is the character, `c as u32` is its number; a number becomes a `char` with `char.from_u32(n)`.
+- `for c in s` yields the characters of a `str`, `for b in s.bytes()` the octets; `s.char_at(i)` is an `Option[char]`.
+- `s.char_count()` counts characters, `s.length()` counts bytes.
+- A method works on a call result: `s.char_count().to_str()`.
 
 ## Indexes
 
@@ -327,7 +325,7 @@ fn main() {
     let m: int = parse.to_i32("8") catch 0
     println(format("{0} + {1} = {2}", n, m, n + m))
     print("chars: ")
-    let total: usize = chars.count("h\u{e9}llo")
+    let total: usize = "h\u{e9}llo".char_count()
     println(total.to_str())
     let t0: u64 = time.millis()
     let label: str = f"abs = {math.abs(0 - 3)}"

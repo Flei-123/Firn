@@ -51,7 +51,9 @@
 
 use crate::asm_dwarf::{self, DebugParams, DebugSyms, LineEntry, SourceFile};
 use crate::x86enc::{self as E, Buf, Inst, Mem, Opnd};
-use crate::fx::HashMap;
+use crate::fx::{HashMap, HashSet};
+
+mod par;
 
 // ===========================================================================
 // Result
@@ -136,6 +138,8 @@ enum Piece {
     Label { name: String },
     /// A source position (`.loc`) taking effect at this place.
     Loc { file: u32, line: u32, col: u32 },
+    /// `.uleb128`, `len` octets of it so far.
+    Uleb { value: crate::asm_uleb::Uleb, len: u8 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +164,11 @@ struct PendReloc {
 // The parser
 // ===========================================================================
 
+/// Internal name of the `count`th numeric label `n:` of a parser.
+fn numeric_label(n: u32, scope: usize, count: u32) -> String {
+    format!("\u{1}L{}\u{2}{}.{}", n, scope, count)
+}
+
 pub struct Asm {
     pieces: [Vec<Piece>; N_SEC],
     cur: usize,
@@ -167,6 +176,11 @@ pub struct Asm {
     aligns: [u64; N_SEC],
     /// Counter for the numeric labels (`1:` ... `jnz 1f`).
     numeric: HashMap<u32, u32>,
+    /// Which part of a split text this is (`par.rs`): keeps numeric labels apart.
+    scope: usize,
+    /// Forward references still waiting and backward references to nothing.
+    numeric_open: HashSet<u32>,
+    numeric_missing: bool,
     line_no: usize,
     files: Vec<SourceFile>,
     pending_loc: Option<(u32, u32, u32)>,
@@ -186,6 +200,9 @@ impl Asm {
             globals: Vec::new(),
             aligns: [1; N_SEC],
             numeric: HashMap::default(),
+            scope: 0,
+            numeric_open: HashSet::default(),
+            numeric_missing: false,
             line_no: 0,
             files: Vec::new(),
             pending_loc: None,
@@ -212,7 +229,7 @@ impl Asm {
                 }
                 let shape: String = e.split_once(": ").map_or(e.clone(), |x| x.1.to_string());
                 let key: String = shape.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
-                let ent = shapes.entry(key).or_insert((0, format!("{} | {}", e, raw.trim())));
+                let ent = shapes.entry(key).or_insert((0, format!("{} | {}", e, raw.trim_ascii())));
                 ent.0 += 1;
             }
         }
@@ -232,22 +249,22 @@ impl Asm {
         let mut s = raw;
         let mut in_str = false;
         let mut esc = false;
-        for (i, c) in raw.char_indices() {
+        for (i, c) in raw.bytes().enumerate() {
             if esc {
                 esc = false;
                 continue;
             }
             match c {
-                '\\' if in_str => esc = true,
-                '"' => in_str = !in_str,
-                '#' if !in_str => {
+                b'\\' if in_str => esc = true,
+                b'"' => in_str = !in_str,
+                b'#' if !in_str => {
                     s = &raw[..i];
                     break;
                 }
                 _ => {}
             }
         }
-        let s = s.trim();
+        let s = s.trim_ascii();
         if s.is_empty() {
             return Ok(());
         }
@@ -265,9 +282,10 @@ impl Asm {
                 let n: u32 = s[..i].parse().map_err(|_| self.err("label number"))?;
                 let c = self.numeric.entry(n).or_insert(0);
                 *c += 1;
-                let name = format!("\u{1}L{}\u{2}{}", n, *c);
+                let name = numeric_label(n, self.scope, *c);
+                self.numeric_open.remove(&n);
                 self.push(Piece::Label { name });
-                s = s[i + 1..].trim();
+                s = s[i + 1..].trim_ascii();
                 if s.is_empty() {
                     return Ok(());
                 }
@@ -284,7 +302,7 @@ impl Asm {
             if i > 0 && i < bytes.len() && bytes[i] == b':' && !s[..i].starts_with(".intel") {
                 let name = s[..i].to_string();
                 self.push(Piece::Label { name });
-                s = s[i + 1..].trim();
+                s = s[i + 1..].trim_ascii();
                 if s.is_empty() {
                     return Ok(());
                 }
@@ -310,8 +328,8 @@ impl Asm {
     // -----------------------------------------------------------------
 
     fn directive(&mut self, s: &str) -> Result<(), String> {
-        let (d, rest) = match s.find(char::is_whitespace) {
-            Some(i) => (&s[..i], s[i..].trim()),
+        let (d, rest) = match s.find(|c: char| c.is_ascii_whitespace()) {
+            Some(i) => (&s[..i], s[i..].trim_ascii()),
             None => (s, ""),
         };
         match d {
@@ -329,7 +347,7 @@ impl Asm {
                 Ok(())
             }
             ".section" => {
-                let name = rest.split(',').next().unwrap_or("").trim();
+                let name = rest.split(',').next().unwrap_or("").trim_ascii();
                 self.cur = match name {
                     ".text" => SEC_TEXT,
                     ".data" => SEC_DATA,
@@ -361,7 +379,7 @@ impl Asm {
                 Ok(())
             }
             ".p2align" => {
-                let e: u32 = rest.split(',').next().unwrap_or("0").trim().parse()
+                let e: u32 = rest.split(',').next().unwrap_or("0").trim_ascii().parse()
                     .map_err(|_| self.err("alignment number"))?;
                 let n = 1u64 << e;
                 if n > self.aligns[self.cur] {
@@ -371,9 +389,14 @@ impl Asm {
                 Ok(())
             }
             ".zero" | ".space" | ".skip" => {
-                let n: usize = rest.split(',').next().unwrap_or("0").trim().parse()
+                let n: usize = rest.split(',').next().unwrap_or("0").trim_ascii().parse()
                     .map_err(|_| self.err("size"))?;
                 self.push(Piece::Fixed { bytes: vec![0u8; n], relocs: Vec::new() });
+                Ok(())
+            }
+            ".uleb128" => {
+                let value = crate::asm_uleb::parse(rest).map_err(|e| self.err(e))?;
+                self.push(Piece::Uleb { value, len: 1 });
                 Ok(())
             }
             ".rva" => {
@@ -390,7 +413,7 @@ impl Asm {
                     _ => 8,
                 };
                 for item in split_commas(rest) {
-                    let item = item.trim();
+                    let item = item.trim_ascii();
                     if item.is_empty() {
                         continue;
                     }
@@ -435,7 +458,7 @@ impl Asm {
     }
 
     fn file_directive(&mut self, rest: &str) -> Result<(), String> {
-        let (num, name) = match rest.split_once(char::is_whitespace) {
+        let (num, name) = match rest.split_once(|c: char| c.is_ascii_whitespace()) {
             Some(x) => x,
             None => return Ok(()),
         };
@@ -443,7 +466,7 @@ impl Asm {
             Ok(n) => n,
             Err(_) => return Ok(()),
         };
-        let raw = split_commas_strings(name.trim()).into_iter().next().unwrap_or_default();
+        let raw = split_commas_strings(name.trim_ascii()).into_iter().next().unwrap_or_default();
         let bytes = unescape(&raw)?;
         let path = String::from_utf8_lossy(&bytes).into_owned();
         self.files.push(SourceFile { number, path });
@@ -479,16 +502,16 @@ impl Asm {
 
     fn instruction(&mut self, s: &str) -> Result<(), String> {
         self.flush_loc();
-        let (mut m, mut rest) = match s.find(char::is_whitespace) {
-            Some(i) => (s[..i].to_ascii_lowercase(), s[i..].trim()),
+        let (mut m, mut rest) = match s.find(|c: char| c.is_ascii_whitespace()) {
+            Some(i) => (s[..i].to_ascii_lowercase(), s[i..].trim_ascii()),
             None => (s.to_ascii_lowercase(), ""),
         };
         // A prefix (`lock`, `rep`) belongs to the instruction and not to the
         // operands: `lock cmpxchg qword ptr [rcx], rdx` has TWO operands,
         // not `cmpxchg qword ptr [rcx]` and `rdx`.
         if matches!(m.as_str(), "lock" | "rep" | "repe" | "repne" | "repz" | "repnz") {
-            let (m2, rest2) = match rest.find(char::is_whitespace) {
-                Some(i) => (rest[..i].to_ascii_lowercase(), rest[i..].trim()),
+            let (m2, rest2) = match rest.find(|c: char| c.is_ascii_whitespace()) {
+                Some(i) => (rest[..i].to_ascii_lowercase(), rest[i..].trim_ascii()),
                 None => (rest.to_ascii_lowercase(), ""),
             };
             if m2.is_empty() {
@@ -611,10 +634,10 @@ impl Asm {
             }
             SseForm::Mov(store_op) => {
                 let wa = hint_width(a);
-                let dst_is_mem = a.trim_start().starts_with('[')
+                let dst_is_mem = a.trim_ascii_start().starts_with('[')
                     || matches!(wa, Some(8) | Some(16) | Some(32) | Some(64) | Some(128))
-                        && E::gpr_by_name(a.trim()).is_none()
-                        && E::xmm_by_name(a.trim()).is_none();
+                        && E::gpr_by_name(a.trim_ascii()).is_none()
+                        && E::xmm_by_name(a.trim_ascii()).is_none();
                 if dst_is_mem {
                     let dst = parse_operand(a, 128, syms)?;
                     let sx = match parse_operand(b, 128, syms)? {
@@ -684,15 +707,21 @@ impl Asm {
         ))
     }
 
-    fn resolve_numeric(&self, t: &str) -> String {
+    fn resolve_numeric(&mut self, t: &str) -> String {
         // `1f` = next label `1:` forwards, `1b` = the last one backwards.
         let b = t.as_bytes();
         if b.len() >= 2 && b[..b.len() - 1].iter().all(|c| c.is_ascii_digit()) {
             let n: u32 = t[..t.len() - 1].parse().unwrap_or(0);
             let seen = *self.numeric.get(&n).unwrap_or(&0);
             return match b[b.len() - 1] {
-                b'f' => format!("\u{1}L{}\u{2}{}", n, seen + 1),
-                b'b' => format!("\u{1}L{}\u{2}{}", n, seen),
+                b'f' => {
+                    self.numeric_open.insert(n);
+                    numeric_label(n, self.scope, seen + 1)
+                }
+                b'b' => {
+                    self.numeric_missing |= seen == 0;
+                    numeric_label(n, self.scope, seen)
+                }
                 _ => t.to_string(),
             };
         }
@@ -1016,7 +1045,7 @@ impl Asm {
                 // the prescribed xmm0 and is NOT in the encoding.
                 // `as` takes both spellings; the octets are the same.
                 if m == "sha256rnds2" {
-                    if ops[2].trim() != "xmm0" {
+                    if ops[2].trim_ascii() != "xmm0" {
                         return Err(self.err("sha256rnds2 demands xmm0 as the third operand"));
                     }
                     return self.sse2(m, &ops[0], &ops[1], None, pfx, esc, op, form, &mut syms);
@@ -1081,6 +1110,7 @@ impl Asm {
                             labels.insert(name.clone(), (sec, off));
                         }
                         Piece::Loc { .. } => {}
+                        Piece::Uleb { len, .. } => off += *len as u64,
                     }
                 }
                 offsets[sec] = v;
@@ -1125,6 +1155,15 @@ impl Asm {
                             target: Target { name: tname },
                             long: true,
                         };
+                        changed = true;
+                    }
+                }
+            }
+            for piece in self.pieces.iter_mut().flatten() {
+                if let Piece::Uleb { value, len } = piece {
+                    let needed = crate::asm_uleb::len_of(value.value(&labels)?);
+                    if needed > *len {
+                        *len = needed;
                         changed = true;
                     }
                 }
@@ -1203,6 +1242,10 @@ impl Asm {
                 let base = sections[sec].bytes.len() as u64;
                 match p {
                     Piece::Label { .. } => {}
+                    Piece::Uleb { value, len } => {
+                        let v = value.value(&labels)?;
+                        crate::asm_uleb::encode(v, len, &mut sections[sec].bytes);
+                    }
                     Piece::Loc { file, line, col } => {
                         if sec != SEC_TEXT || line == 0 {
                             continue;
@@ -1423,18 +1466,18 @@ fn split_operands(s: &str) -> Vec<String> {
                 cur.push(c);
             }
             ',' if depth == 0 => {
-                out.push(cur.trim().to_string());
+                out.push(cur.trim_ascii().to_string());
                 cur = String::new();
             }
             _ => cur.push(c),
         }
     }
-    out.push(cur.trim().to_string());
+    out.push(cur.trim_ascii().to_string());
     out
 }
 
 fn split_commas(s: &str) -> Vec<String> {
-    s.split(',').map(|x| x.trim().to_string()).collect()
+    s.split(',').map(|x| x.trim_ascii().to_string()).collect()
 }
 
 /// Like `split_commas`, but commas in quotation marks do not separate.
@@ -1459,20 +1502,20 @@ fn split_commas_strings(s: &str) -> Vec<String> {
                 cur.push(c);
             }
             ',' if !in_str => {
-                out.push(cur.trim().to_string());
+                out.push(cur.trim_ascii().to_string());
                 cur = String::new();
             }
             _ => cur.push(c),
         }
     }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
+    if !cur.trim_ascii().is_empty() {
+        out.push(cur.trim_ascii().to_string());
     }
     out
 }
 
 fn unescape(s: &str) -> Result<Vec<u8>, String> {
-    let s = s.trim();
+    let s = s.trim_ascii();
     let inner = s
         .strip_prefix('"')
         .and_then(|x| x.strip_suffix('"'))
@@ -1527,7 +1570,7 @@ fn unescape(s: &str) -> Result<Vec<u8>, String> {
 }
 
 fn parse_int(s: &str) -> Option<i64> {
-    let s = s.trim();
+    let s = s.trim_ascii();
     if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         return i64::from_str_radix(h, 16).ok().or_else(|| {
             u64::from_str_radix(h, 16).ok().map(|v| v as i64)
@@ -1543,10 +1586,10 @@ fn parse_int(s: &str) -> Option<i64> {
 
 /// `sym + 8` / `sym - 4` / `sym`
 fn split_addend(s: &str) -> (String, i64) {
-    let s = s.trim();
+    let s = s.trim_ascii();
     for (i, c) in s.char_indices().skip(1) {
         if c == '+' || c == '-' {
-            let name = s[..i].trim().to_string();
+            let name = s[..i].trim_ascii().to_string();
             let num = s[i..].replace(' ', "");
             if let Ok(v) = num.parse::<i64>() {
                 return (name, v);
@@ -1558,7 +1601,7 @@ fn split_addend(s: &str) -> (String, i64) {
 
 /// Which width does the operand text reveal by itself?
 fn hint_width(o: &str) -> Option<u16> {
-    let l = o.trim();
+    let l = o.trim_ascii();
     if let Some((_, b)) = E::gpr_by_name(l) {
         return Some(b);
     }
@@ -1590,7 +1633,7 @@ fn width_hint_of(o: &Opnd) -> Option<u16> {
 }
 
 fn port_io_bytes(m: &str, a: &str, b: &str) -> Option<&'static [u8]> {
-    match (m, a.trim(), b.trim()) {
+    match (m, a.trim_ascii(), b.trim_ascii()) {
         ("out", "dx", "al") => Some(&[0xEE]),
         ("out", "dx", "ax") => Some(&[0x66, 0xEF]),
         ("out", "dx", "eax") => Some(&[0xEF]),
@@ -1617,7 +1660,7 @@ fn parse_operand(
     want: u16,
     syms: &mut Vec<(String, i64, u32)>,
 ) -> Result<Opnd, String> {
-    let s = o.trim();
+    let s = o.trim_ascii();
     if let Some((r, b)) = E::gpr_by_name(s) {
         return Ok(Opnd::Reg(r, b));
     }
@@ -1640,7 +1683,7 @@ fn parse_operand(
     ] {
         if low.starts_with(w) {
             bits = b;
-            rest = s[w.len()..].trim();
+            rest = s[w.len()..].trim_ascii();
             break;
         }
     }
@@ -1648,7 +1691,7 @@ fn parse_operand(
     if rest.starts_with("fs:") || rest.starts_with("gs:") {
         let seg = if rest.starts_with("fs:") { 0x64u8 } else { 0x65 };
         let after = &rest[3..];
-        let a = after.trim();
+        let a = after.trim_ascii();
         if let Some(inner) = a.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
             let mut o = parse_mem(inner, bits, syms)?;
             if let Opnd::Mem(ref mut mm) = o {
@@ -1684,11 +1727,11 @@ fn parse_mem(
     bits: u16,
     syms: &mut Vec<(String, i64, u32)>,
 ) -> Result<Opnd, String> {
-    let t = inner.trim();
+    let t = inner.trim_ascii();
     // RIP relative: `rip + name` or `rip - 4`
     if let Some(r) = t.strip_prefix("rip") {
-        let r = r.trim();
-        let r = r.strip_prefix('+').unwrap_or(r).trim();
+        let r = r.trim_ascii();
+        let r = r.strip_prefix('+').unwrap_or(r).trim_ascii();
         if let Some(v) = parse_int(r) {
             return Ok(Opnd::Mem(Mem::rip_rel(bits, v, None)));
         }
@@ -1711,8 +1754,8 @@ fn parse_mem(
     for c in t.chars() {
         match c {
             '+' | '-' => {
-                if !cur.trim().is_empty() {
-                    terms.push((sign, cur.trim().to_string()));
+                if !cur.trim_ascii().is_empty() {
+                    terms.push((sign, cur.trim_ascii().to_string()));
                 }
                 cur = String::new();
                 sign = if c == '-' { -1 } else { 1 };
@@ -1720,21 +1763,21 @@ fn parse_mem(
             _ => cur.push(c),
         }
     }
-    if !cur.trim().is_empty() {
-        terms.push((sign, cur.trim().to_string()));
+    if !cur.trim_ascii().is_empty() {
+        terms.push((sign, cur.trim_ascii().to_string()));
     }
 
     for (sg, term) in terms {
         if let Some(star) = term.find('*') {
             let (r, sc) = term.split_at(star);
             let sc = &sc[1..];
-            let (rn, _) = E::gpr_by_name(r.trim())
+            let (rn, _) = E::gpr_by_name(r.trim_ascii())
                 .ok_or_else(|| format!("not a register: {}", r))?;
             index = Some(rn);
-            scale = sc.trim().parse::<u8>().map_err(|_| format!("scale: {}", sc))?;
+            scale = sc.trim_ascii().parse::<u8>().map_err(|_| format!("scale: {}", sc))?;
             continue;
         }
-        if let Some((rn, _)) = E::gpr_by_name(term.trim()) {
+        if let Some((rn, _)) = E::gpr_by_name(term.trim_ascii()) {
             if base.is_none() && sg > 0 {
                 base = Some(rn);
             } else if index.is_none() {
@@ -1958,8 +2001,7 @@ fn sse_table(m: &str) -> Option<(u8, u8, u8, SseForm)> {
 pub fn assemble(text: &str) -> Result<Assembled, String> {
     let timing = std::env::var_os("FIRN_STAGE_TIMINGS").is_some();
     let start = std::time::Instant::now();
-    let mut a = Asm::new();
-    a.feed(text)?;
+    let a = par::parse(text)?;
     let parsed = start.elapsed();
     let out = a.finish();
     if timing {

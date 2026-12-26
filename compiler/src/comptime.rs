@@ -314,8 +314,11 @@ impl<'a> Execution<'a> {
                 }
                 Ok(Flow::Next)
             }
-            Stmt::Break(_) => Ok(Flow::Abort),
-            Stmt::Continue(_) => Ok(Flow::Resume),
+            Stmt::Break(span, 1..) | Stmt::Continue(span, 1..) => {
+                Err((*span, "comptime: a jump to an outer loop is not possible at compile time".to_string()))
+            }
+            Stmt::Break(..) => Ok(Flow::Abort),
+            Stmt::Continue(..) => Ok(Flow::Resume),
             // Deferred statements would have no effect in a pure computation;
             // they are rejected rather than silently passed over.
             Stmt::Defer(_, _, span) => Err((

@@ -52,7 +52,7 @@ mod tests {
     use crate::diag::Span;
 
     fn tok(line: u32) -> Token {
-        Token { kind: TokKind::Semi, span: Span::new(line, 20, 3) }
+        Token { kind: TokKind::Semi, span: Span::new(line, 20, 3), char_literal: false }
     }
 
     #[test]

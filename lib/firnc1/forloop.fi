@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/forloop.fi -- `for x in value`: the marker loop becomes a counting loop (arrays,
+// `Vec`, `str`, `enumerate`, `zip`) or a `next` loop (iterators and values with `iter` /
+// `pairs`), decided by the type of the source. Also `x.map(f)` on a plain iterator, which goes
+// through `IterPipe`. Twin of compiler/src/forloop/.
+
+import rt
+import vec
+import intern
+import ast
+import mono
+import lamtypes
+import lamvalue
+import fortree
+import forcount
+
+export { resolve, adapt }
+
+const WAIT: u32 = 0
+const COUNTED: u32 = 1
+const NEXT: u32 = 2
+const PAIRS: u32 = 3
+const ITER: u32 = 4
+
+// operator codes of parser.fi
+const U_DEREF: u32 = 3
+
+fn nr(c: *mut lamtypes.Cx, p: u64, n: usize) -> u32 { unsafe { return fortree.name((*c).it, p, n) } }
+
+fn gen(c: *mut lamtypes.Cx) -> *mut mono.Gen { unsafe { return (*(*c).hk).gp as *mut mono.Gen } }
+
+// The template name of an instance (`Vec__i32` -> `Vec`), or the name itself.
+fn base_of(c: *mut lamtypes.Cx, sname: u32) -> u32 {
+    unsafe {
+        let g: *mut mono.Gen = gen(c)
+        let ii: u32 = mono.inst_find(g, sname)
+        if ii == mono.NONE { return sname }
+        return vec_at[u32](&(*g).iv_base, ii as usize)
+    }
+}
+
+fn is_named(c: *mut lamtypes.Cx, sname: u32, p: u64, n: usize) -> bool {
+    unsafe { return intern.intern_equal((*c).it, sname, p, n) }
+}
+
+// The struct name behind the type of `e`, through one pointer (NONE: unknown, 0 with `other`).
+fn struct_of(c: *mut lamtypes.Cx, e: u32, other: *mut bool) -> u32 {
+    unsafe {
+        let t: u32 = lamvalue.strip_ptr((*c).b, lamvalue.ty_of(c, e))
+        if t == ast.NOTHING { return ast.NOTHING }
+        if ast.t_kind((*c).b, t) != ast.T_NAME {
+            *other = true
+            return ast.NOTHING
+        }
+        return ast.t_a((*c).b, t)
+    }
+}
+
+// The function `<owner>__<method>` (NONE: there is none).
+fn method_fn(c: *mut lamtypes.Cx, owner: u32, m: u32) -> u32 {
+    unsafe { return lamtypes.fn_index(c, lamtypes.joined((*c).it, owner, m, 0)) }
+}
+
+fn on_call_method(c: *mut lamtypes.Cx, owner: u32, m: u32) -> bool {
+    return mono.gen_own_method(gen(c), base_of(c, owner), m) != mono.NONE
+}
+
+fn has_method(c: *mut lamtypes.Cx, owner: u32, m: u32) -> bool {
+    return method_fn(c, owner, m) != lamtypes.NONE || on_call_method(c, owner, m)
+}
+
+// The `T` of `fn next(*mut self) -> Option[T]` of `owner` (NONE: it is no iterator).
+fn item_of(c: *mut lamtypes.Cx, owner: u32) -> u32 {
+    unsafe {
+        var w: [u8; 4] = "next"
+        let fi: u32 = method_fn(c, owner, nr(c, (&w[0]) as u64, 4))
+        if fi == lamtypes.NONE { return ast.NOTHING }
+        let ret: u32 = ast.fn_ret((*c).b, fi as usize)
+        if ret == ast.NOTHING || ast.t_kind((*c).b, ret) != ast.T_NAME { return ast.NOTHING }
+        let g: *mut mono.Gen = gen(c)
+        let ii: u32 = mono.inst_find(g, ast.t_a((*c).b, ret))
+        var opt: [u8; 6] = "Option"
+        if ii == mono.NONE || !is_named(c, vec_at[u32](&(*g).iv_base, ii as usize), (&opt[0]) as u64, 6) {
+            return ast.NOTHING
+        }
+        return vec_at[u32](&(*g).iargs, vec_at[u32](&(*g).iv_aoff, ii as usize) as usize)
+    }
+}
+
+fn walk_of(c: *mut lamtypes.Cx, src: u32, tuple: bool, last: bool) -> u32 {
+    unsafe {
+        var other: bool = false
+        let sname: u32 = struct_of(c, src, &other)
+        var unknown: u32 = WAIT
+        if last { unknown = COUNTED }
+        if sname == ast.NOTHING {
+            if other { return COUNTED }
+            return unknown
+        }
+        var vw: [u8; 3] = "Vec"
+        var sw: [u8; 3] = "str"
+        if is_named(c, base_of(c, sname), (&vw[0]) as u64, 3) || is_named(c, sname, (&sw[0]) as u64, 3) {
+            return COUNTED
+        }
+        if item_of(c, sname) != ast.NOTHING { return NEXT }
+        var pw: [u8; 5] = "pairs"
+        var iw: [u8; 4] = "iter"
+        if tuple && has_method(c, sname, nr(c, (&pw[0]) as u64, 5)) { return PAIRS }
+        if has_method(c, sname, nr(c, (&iw[0]) as u64, 4)) { return ITER }
+        // an instance made in this round gets its methods only with the next expansion
+        if mono.inst_find(gen(c), sname) != mono.NONE { return unknown }
+        return COUNTED
+    }
+}
+
+// Is the loop pattern a tuple? Its binding starts with a hidden `__tup#` temporary.
+fn binds_tuple(c: *mut lamtypes.Cx, body: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        if ast.b_len(b, body) == 0 { return false }
+        let st: u32 = ast.slist_at(b, ast.b_off(b, body))
+        if ast.s_kind(b, st) != ast.S_LET { return false }
+        var w: [u8; 6] = "__tup#"
+        return intern.intern_prefix((*c).it, ast.s_a(b, st), (&w[0]) as u64, 6)
+    }
+}
+
+fn method_call(c: *mut lamtypes.Cx, p: u64, n: usize, recv: u32, at: u64) -> u32 {
+    unsafe { return fortree.call1((*c).b, nr(c, p, n), recv, at) }
+}
+
+// `var __it = src [.iter()/.pairs()]`, in front of `stmts`.
+fn iterator_var(c: *mut lamtypes.Cx, st: u32, walk: u32, it_name: u32, stmts: *mut Vec[u32]) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        var src: u32 = ast.s_b(b, st)
+        let at: u64 = ast.stmt_pos(b, st)
+        let spos: u64 = ast.expr_pos(b, src)
+        var init: u32 = src
+        if walk == NEXT {
+            // `for x in *p` advances the iterator behind the pointer, not a copy of it
+            if ast.e_kind(b, src) == ast.E_UN && ast.e_a(b, src) == U_DEREF { init = ast.e_b(b, src) }
+        } else {
+            var h: [u8; 6] = "__seq#"
+            src = forcount.hold((*c).b, (*c).it, src, (&h[0]) as u64, 6, at, stmts)
+            var pw: [u8; 12] = "method pairs"
+            var iw: [u8; 11] = "method iter"
+            if walk == PAIRS {
+                init = method_call(c, (&pw[0]) as u64, 12, src, spos)
+            } else {
+                init = method_call(c, (&iw[0]) as u64, 11, src, spos)
+            }
+        }
+        vec_push[u32](stmts, fortree.let_stmt(b, ast.S_VAR, it_name, init, spos))
+    }
+}
+
+fn field_of(c: *mut lamtypes.Cx, base: u32, p: u64, n: usize, at: u64) -> u32 {
+    unsafe { return fortree.field((*c).b, (*c).it, fortree.id((*c).b, base, at), p, n, at) }
+}
+
+// The body of the drain loop: fetch, leave when empty, then the bindings and the user body.
+fn drain_body(c: *mut lamtypes.Cx, st: u32, it_name: u32, got: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        let at: u64 = ast.stmt_pos(b, st)
+        let spos: u64 = ast.expr_pos(b, ast.s_b(b, st))
+        let body: u32 = ast.s_d(b, st)
+        var vw: [u8; 3] = "val"
+        var hw: [u8; 3] = "has"
+        var nw: [u8; 11] = "method next"
+        // the placeholder becomes `__nx.val`
+        for i in 0 as u32..ast.b_len(b, body) {
+            let s: u32 = ast.slist_at(b, ast.b_off(b, body) + i)
+            var prefix: [u8; 8] = "__item0#"
+            if ast.s_kind(b, s) == ast.S_LET && ast.e_kind(b, ast.s_c(b, s)) == ast.E_ID
+            && intern.intern_prefix((*c).it, ast.e_a(b, ast.s_c(b, s)), (&prefix[0]) as u64, 8) {
+                ast.s_c_set(b, s, field_of(c, got, (&vw[0]) as u64, 3, spos))
+            }
+        }
+        var round: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&round)
+        let next: u32 = method_call(c, (&nw[0]) as u64, 11, fortree.id(b, it_name, spos), spos)
+        vec_push[u32](&round, fortree.let_stmt(b, ast.S_LET, got, next, spos))
+        var leave: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&leave)
+        vec_push[u32](&leave, fortree.stmt(b, ast.S_BREAK, 0, 0, 0, 0, at))
+        let empty: u32 = fortree.not_of(b, field_of(c, got, (&hw[0]) as u64, 3, spos), spos)
+        vec_push[u32](&round, fortree.stmt(b, ast.S_IF, empty, fortree.block_of(b, &leave, at), ast.NOTHING, 0, at))
+        for i in 0 as u32..ast.b_len(b, body) { vec_push[u32](&round, ast.slist_at(b, ast.b_off(b, body) + i)) }
+        return fortree.block_of(b, &round, ast.block_end(b, body))
+    }
+}
+
+fn drain(c: *mut lamtypes.Cx, st: u32, walk: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        let at: u64 = ast.stmt_pos(b, st)
+        let spos: u64 = ast.expr_pos(b, ast.s_b(b, st))
+        var iw: [u8; 5] = "__it#"
+        var gw: [u8; 5] = "__nx#"
+        let it_name: u32 = fortree.numbered((*c).it, (&iw[0]) as u64, 5, at)
+        let got: u32 = fortree.numbered((*c).it, (&gw[0]) as u64, 5, at)
+        var stmts: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&stmts)
+        iterator_var(c, st, walk, it_name, &stmts)
+        let round: u32 = drain_body(c, st, it_name, got)
+        let forever: u32 = fortree.boolean(b, 1, spos)
+        vec_push[u32](&stmts, fortree.stmt(b, ast.S_WHILE, forever, round, 0, 0, at))
+        forcount.become_block((*c).b, st, &stmts, ast.block_end(b, round))
+    }
+}
+
+// Rewrites the marker statement `st`. false: the source type is not known yet.
+fn resolve(c: *mut lamtypes.Cx, st: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        let src: u32 = ast.s_b(b, st)
+        var walk: u32 = COUNTED
+        if forcount.builtin_slots((*c).b, (*c).it, src) == 0 {
+            let last: bool = (*(*(*c).hk).round).last
+            walk = walk_of(c, src, binds_tuple(c, ast.s_d(b, st)), last)
+        }
+        if walk == WAIT {
+            (*(*(*c).hk).round).waiting += 1
+            return false
+        }
+        if walk == COUNTED {
+            forcount.counted((*c).b, (*c).it, st)
+        } else {
+            drain(c, st, walk)
+        }
+        return true
+    }
+}
+
+// `IterPipe[S, T]` for a plain iterator `S` of `T` (NONE: there is no std.iter).
+fn pipe_of(c: *mut lamtypes.Cx, owner: u32, item: u32) -> u32 {
+    unsafe {
+        var pw: [u8; 8] = "IterPipe"
+        var args: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&args)
+        vec_push[u32](&args, ast.ty_new((*c).b, ast.T_NAME, owner, 0))
+        vec_push[u32](&args, item)
+        return mono.gen_instance(gen(c), nr(c, (&pw[0]) as u64, 8), &args, false)
+    }
+}
+
+// `x.m(..)` on an iterator without that method: the receiver becomes `IterPipe { src: x }`.
+fn adapt(c: *mut lamtypes.Cx, e: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        if ast.e_c(b, e) == 0 || gen(c) as u64 == 0 { return }
+        let m: u32 = intern.intern_ab((*c).it, ast.e_a(b, e), 7)
+        var pw: [u8; 8] = "IterPipe"
+        let pipe: u32 = nr(c, (&pw[0]) as u64, 8)
+        if mono.gen_own_method(gen(c), pipe, m) == mono.NONE { return }
+        let recv: u32 = ast.child_at(b, ast.e_b(b, e))
+        var other: bool = false
+        let owner: u32 = struct_of(c, recv, &other)
+        if owner == ast.NOTHING || base_of(c, owner) == pipe || has_method(c, owner, m) { return }
+        let item: u32 = item_of(c, owner)
+        if item == ast.NOTHING { return }
+        var sw: [u8; 3] = "src"
+        var fields: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&fields)
+        vec_push[u32](&fields, nr(c, (&sw[0]) as u64, 3))
+        vec_push[u32](&fields, recv)
+        let off: u32 = fortree.list(b, &fields)
+        let lit: u32 = ast.expr_new(b, ast.E_SLIT, pipe_of(c, owner, item), off, 1, 0)
+        ast.expr_pos_set(b, lit, ast.expr_pos(b, recv))
+        ast.expr_aux_set(b, lit, ast.fpos_count(b) + 1)
+        ast.fpos_add(b, ast.expr_pos(b, recv))
+        ast.child_set(b, ast.e_b(b, e), lit)
+    }
+}

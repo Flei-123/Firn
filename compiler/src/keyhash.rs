@@ -47,12 +47,16 @@ impl KeyHasher {
         self.total = self.total.wrapping_add(data.len() as u64);
     }
 
-    pub fn hex(&self) -> String {
+    pub fn value(&self) -> u128 {
         let x = mix(self.a ^ self.total, K3);
         let y = mix(self.b ^ self.total.rotate_left(32), K1);
         let a = mix(x ^ K2, y ^ K4);
         let b = mix(y ^ K3, x ^ K1);
-        format!("{:016x}{:016x}", a, b)
+        (u128::from(a) << 64) | u128::from(b)
+    }
+
+    pub fn hex(&self) -> String {
+        format!("{:032x}", self.value())
     }
 }
 

@@ -12,22 +12,12 @@ use crate::types::Type;
 
 impl Checker<'_> {
     pub(crate) fn require_unsafe(&mut self, span: Span, what: &str) {
-        if self.unsafe_depth > 0 || !crate::unsafety::in_scope(span.file, self.dg.file_name(span.file)) {
+        if self.dg.is_probe() || self.unsafe_depth > 0 || !crate::unsafety::in_scope(span.file, self.dg.file_name(span.file)) {
             return;
         }
         match crate::unsafety::mode() {
             crate::unsafety::Mode::Off => {}
-            crate::unsafety::Mode::Warn => {
-                // A cache hit would hide the warning, so this build is not stored.
-                crate::buildcache::taint();
-                eprintln!(
-                    "{}:{}:{}: warning: {}",
-                    self.dg.file_name(span.file),
-                    span.line,
-                    span.col,
-                    crate::unsafety::site_message(what)
-                );
-            }
+            crate::unsafety::Mode::Warn => self.dg.warn(span, crate::unsafety::site_message(what)),
             crate::unsafety::Mode::Error => {
                 self.dg.error(span, crate::unsafety::site_message(what));
             }
@@ -36,13 +26,15 @@ impl Checker<'_> {
 
     /// A read or write of what `ptr` points at.
     pub(crate) fn require_unsafe_deref(&mut self, ptr: &Expr, span: Span) {
-        if !self.is_borrowed(ptr) {
+        if !self.is_borrowed(ptr) && !crate::opexpand::is_generated_place(ptr) {
             self.require_unsafe(span, "dereferencing a raw pointer");
         }
     }
 
     pub(crate) fn require_unsafe_index(&mut self, base: &Type, span: Span) {
-        if base.is_ptr() && !crate::gc::is_gc_ptr(base) {
+        // Indexing a `&T` reaches into its container; there is no pointer arithmetic.
+        let reference = matches!(base, Type::Ptr { reference: true, .. });
+        if base.is_ptr() && !reference && !crate::gc::is_gc_ptr(base) {
             self.require_unsafe(span, "indexing a raw pointer");
         }
     }
@@ -60,8 +52,7 @@ impl Checker<'_> {
     /// `(&x) as dyn I` is how an interface value is made; the address is known
     /// to be good, unlike that of a pointer kept in a variable.
     fn makes_interface_value(&self, operand: &Expr, dst: &Type) -> bool {
-        let lent = matches!(operand.kind, ExprKind::Unary(UnOp::AddrOf, _)) || self.is_borrowed(operand);
-        lent && crate::iface::is_dyn(&self.tcx, dst)
+        self.lends(operand) && crate::iface::is_dyn(&self.tcx, dst)
     }
 
     pub(crate) fn declare_param(&mut self, p: &Param, ty: Type) {
@@ -69,6 +60,12 @@ impl Checker<'_> {
         if let Some(v) = self.scopes.last_mut().and_then(|s| s.get_mut(&p.name)) {
             v.borrowed = p.borrows();
         }
+    }
+
+    /// Is the address `e` stands for known to be good: `&x`, or a lent
+    /// parameter as it was passed in?
+    pub(crate) fn lends(&self, e: &Expr) -> bool {
+        matches!(e.kind, ExprKind::Unary(UnOp::AddrOf, _)) || self.is_borrowed(e)
     }
 
     /// Is `e` the bare name of a lent parameter (`Param::borrows`)? A copy of it

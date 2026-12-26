@@ -6,10 +6,24 @@
 //! `as` and `ld` get used EXCLUSIVELY as assembler/linker.
 
 mod abi;
+mod codes;
+mod diag_edits;
+mod diag_json;
+use codes::driver_error;
 mod assoc;
 mod asyncfn;
 mod autoderef;
 mod match_cover;
+mod match_check;
+mod loop_label;
+mod match_leave;
+mod pattern_stmt;
+mod match_parse;
+mod match_pattern;
+mod match_seq;
+mod match_shape;
+mod localfn;
+mod privacy;
 mod darwin;
 mod layout_attrs;
 mod fx;
@@ -33,14 +47,17 @@ mod operators;
 mod tuple_sugar;
 mod typecall;
 mod value_eq;
-mod match_tuple;
 mod ptrarith;
 mod scalephi;
 mod wrapbr;
 mod wrapcast;
 mod include;
 mod thread;
+mod thread_closure;
+mod race;
+mod guard;
 mod testrun;
+mod textloop;
 mod attrs;
 mod cmpfacts;
 mod codegen_a64;
@@ -49,6 +66,7 @@ mod codegen_wasm;
 mod codegen_x86;
 mod x86enc;
 mod asm_intern;
+mod asm_uleb;
 mod asm_x86;
 mod a64checked;
 mod a64fold;
@@ -72,6 +90,8 @@ mod stackguard;
 mod ct;
 mod diag;
 mod hints;
+mod holes;
+mod deprecation;
 mod dwarf;
 mod dwarf_info;
 mod lsp;
@@ -87,8 +107,11 @@ mod lsp_outline;
 mod lsp_parse;
 mod lsp_symbols;
 mod coalesce;
+mod opexpand;
 mod optresolve;
 mod struct_lit;
+mod temp_ref;
+mod struct_infer;
 mod errors;
 mod extfn;
 mod threading;
@@ -107,10 +130,13 @@ mod gc_lower;
 mod gc_ext;
 mod iface;
 mod iface_default;
+mod iface_generic;
+mod iface_instances;
 mod impl_generic;
 mod impls;
 mod core;
 mod inline;
+mod inline_sites;
 mod inline_heat;
 mod inline_once;
 mod inline_tier;
@@ -142,6 +168,7 @@ mod retsink;
 mod fpomit;
 mod zextflow;
 mod bitrange;
+mod const_param;
 mod constbound;
 mod loadsink;
 mod loopentry;
@@ -156,7 +183,10 @@ mod storemerge;
 mod sroa;
 mod unroll;
 mod vectorize;
+mod vectorize_alias;
+mod vectorize_build;
 mod vectorize_emit;
+mod vectorize_guard;
 mod vectorize_ops;
 mod vec2reg;
 mod vec2reg_single;
@@ -165,6 +195,7 @@ mod addrcopy;
 mod addrsink;
 mod escape;
 mod foreach;
+mod forloop;
 mod collsugar;
 mod arraylen;
 mod dargs;
@@ -197,8 +228,10 @@ mod prelude_format;
 mod variadic;
 mod prune;
 mod opt;
+mod opt_late;
 mod panic_rt;
 mod panic_rt_a64;
+mod panic_stack;
 mod panic_table;
 mod lock;
 mod longstr;
@@ -206,6 +239,7 @@ mod edition;
 mod package;
 mod package_pin;
 mod package_world;
+mod printany;
 mod prof;
 mod parser;
 mod pe_image;
@@ -227,11 +261,13 @@ mod peephole;
 mod superopt;
 mod rotate;
 mod rotl;
+mod tripbound;
 mod truncmask;
 mod ifconv;
 mod bitsel;
 mod bswapload;
 mod buildcache;
+mod fncache;
 mod cachemanifest;
 mod keyhash;
 mod objcache;
@@ -251,6 +287,7 @@ mod noalias;
 mod nonneg;
 mod signver;
 mod charlit;
+mod chartype;
 mod strings;
 mod strtype;
 mod fmtspec;
@@ -433,6 +470,7 @@ fn usage() -> String {
          --emit=types       AST with the type at every expression (canonical)\n  \
          --emit=ast         AST as debug text (troubleshooting)\n  \
          --lsp              language server over standard input/output\n  \
+         --diag=text|json   diagnostics as text (default) or one JSON object per line\n  \
          -c, --object       only assemble: ELF object file, no ld\n  \
          --profile=<name>   kernel | app (SPEC 2), forces the profile\n  \
          --target=<name>    x86_64-linux (default) | aarch64-linux (round 80)\n  \
@@ -463,6 +501,7 @@ fn usage() -> String {
          --moves=<m>        off | vec (Vec and structs holding a Vec are move-only: use after move is an error; default vec)\n  \
          --borrow=<m>       off | on | strict (on: exclusivity of inout across statements, no raw pointer into a reference target, no view after its owner was freed, grown or moved; strict adds: no local address to opaque callees; default strict)\n  \
          --send-check=<m>   off | on (values holding Gc[T] or RefCount[T] cannot be handed to threads, jobs, pools or channels; default on)\n  \
+         --race=<m>         off | warn | error: a 'static mut' shared between threads without a lock (default warn, own files only)\n  \
          --gc-runtime=<p>   default | certus (Certus collector rounds: perm realm, step hook, chunk arena, parallel mark)\n  \
          --gc-cards         card-mark checks in the write barrier (implies --gc-runtime=certus)\n  \
                               (\'dev-fast\' = only debug preserving passes)\n  \
@@ -576,6 +615,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     return Err(e);
                 }
             }
+            _ if a.starts_with("--diag=") => diag_json::set_format(&a["--diag=".len()..])?,
             "--no-prelude" => prelude::disable(),
             "--no-gc" => {
                 if own::explicit() && own::mode() != own::Mode::Strict {
@@ -609,6 +649,13 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                 match borrowmode::parse(v) {
                     Some(level) => borrowmode::set_level(level),
                     None => return Err(format!("unknown borrow mode '{}' (allowed: {})", v, borrowmode::ALLOWED)),
+                }
+            }
+            _ if a.starts_with("--race=") => {
+                let v = &a["--race=".len()..];
+                match race::parse(v) {
+                    Some(mode) => race::set_mode(mode),
+                    None => return Err(format!("unknown race mode '{}' (allowed: {})", v, race::ALLOWED)),
                 }
             }
             _ if a.starts_with("--send-check=") => {
@@ -662,7 +709,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                         std::process::exit(0);
                     }
                     Err(e) => {
-                        eprintln!("error: {}", e);
+                        driver_error!("{}", e);
                         std::process::exit(1);
                     }
                 }
@@ -872,7 +919,7 @@ fn main() {
     let opts = match parse_args(&args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("error: {}", e);
+            driver_error!("{}", e);
             eprintln!("note: '{} --help' shows the options", config::compiler_name());
             std::process::exit(2);
         }
@@ -904,7 +951,7 @@ fn object_only(args: &[String]) -> i32 {
             }
             a if a.starts_with("--target=") => {
                 if let Err(e) = target::flag_set(&a["--target=".len()..]) {
-                    eprintln!("error: {}", e);
+                    driver_error!("{}", e);
                     return 2;
                 }
             }
@@ -916,7 +963,7 @@ fn object_only(args: &[String]) -> i32 {
     let (inp, out) = match (inp, out) {
         (Some(a), Some(b)) => (a, b),
         _ => {
-            eprintln!("error: --object-only needs <in.s> and -o <out.o>");
+            driver_error!("--object-only needs <in.s> and -o <out.o>");
             return 2;
         }
     };
@@ -945,7 +992,7 @@ fn run(opts: &Options) -> i32 {
     // has to write it CHARACTER FOR CHARACTER and has no `--help` remark
     // there (round 48).
     if opts.package.is_some() && opts.input.is_some() {
-        eprint!("error: --package and an input file are mutually exclusive\n");
+        driver_error!("--package and an input file are mutually exclusive");
         return 2;
     }
     // ROUND 93: `--lock`/`--locked` are options OF THE BUILD DRIVER. Without
@@ -954,7 +1001,7 @@ fn run(opts: &Options) -> i32 {
     // answers.
     if opts.package.is_none() && (opts.lock || opts.locked) {
         let which = if opts.locked { "--locked" } else { "--lock" };
-        eprint!("{}", lock::text_needs_package(which));
+        eprint!("{}", codes::coded_report(&lock::text_needs_package(which)));
         return 2;
     }
     // --- `--package-info`: read the manifest, check it, report (round 48) ---
@@ -965,7 +1012,7 @@ fn run(opts: &Options) -> i32 {
                 return 0;
             }
             Err(t) => {
-                eprint!("{}", t);
+                eprint!("{}", codes::coded_report(&t));
                 return 2;
             }
         }
@@ -978,14 +1025,14 @@ fn run(opts: &Options) -> i32 {
             let w = match package_world::World::ab_root(dir) {
                 Ok(w) => w,
                 Err(t) => {
-                    eprint!("{}", t);
+                    eprint!("{}", codes::coded_report(&t));
                     return 2;
                 }
             };
             let m = &w.packages[0].manifest;
             if m.start.is_empty() {
-                eprintln!(
-                    "error: {}: the manifest has no entry point ('start <path>')",
+                driver_error!(
+                    "{}: the manifest has no entry point ('start <path>')",
                     w.packages[0].manifestpfad
                 );
                 return 2;
@@ -998,14 +1045,14 @@ fn run(opts: &Options) -> i32 {
             let p = match &opts.input {
                 Some(p) => p.clone(),
                 None => {
-                    eprintln!("error: no input file given (.{})", config::FILE_EXT);
+                    driver_error!("no input file given (.{})", config::FILE_EXT);
                     return 2;
                 }
             };
             let w = match package_world::World::ab_file(&p.display().to_string()) {
                 Ok(w) => w,
                 Err(t) => {
-                    eprint!("{}", t);
+                    eprint!("{}", codes::coded_report(&t));
                     return 2;
                 }
             };
@@ -1017,7 +1064,7 @@ fn run(opts: &Options) -> i32 {
     }
     let path = &input;
     if let Err(e) = pgo::finish_config(opts.output.as_deref(), path).and_then(|_| pgo::check_target()) {
-        eprintln!("error: {}", e);
+        driver_error!("{}", e);
         return 2;
     }
     let cache_dir = cache_dir_for(opts);
@@ -1038,7 +1085,7 @@ fn run(opts: &Options) -> i32 {
     let files = match modules::resolve(path, &world) {
         Ok(f) => f,
         Err(modules::Error::Package(t)) => {
-            eprint!("{}", t);
+            eprint!("{}", codes::coded_report(&t));
             return 2;
         }
         Err(modules::Error::Diag(d)) => {
@@ -1057,7 +1104,7 @@ fn run(opts: &Options) -> i32 {
             text.push('\n');
         }
         if std::fs::write(out, text.as_bytes()).is_err() {
-            eprintln!("error: cannot write '{}'", out);
+            driver_error!("cannot write '{}'", out);
             return 2;
         }
     }
@@ -1073,7 +1120,7 @@ fn run(opts: &Options) -> i32 {
         let computed = match lock::text(&world, &files, &cwd) {
             Ok(t) => t,
             Err(e) => {
-                eprint!("{}", e);
+                eprint!("{}", codes::coded_report(&e));
                 return 2;
             }
         };
@@ -1082,26 +1129,26 @@ fn run(opts: &Options) -> i32 {
             match std::fs::read_to_string(&lockpath) {
                 Ok(found) => {
                     if let Some(note) = lock::difference(&found, &computed) {
-                        eprint!("{}", lock::text_mismatch(&lockpath, &note));
+                        eprint!("{}", codes::coded_report(&lock::text_mismatch(&lockpath, &note)));
                         return 2;
                     }
                 }
                 Err(_) => {
-                    eprint!("{}", lock::text_missing(&lockpath));
+                    eprint!("{}", codes::coded_report(&lock::text_missing(&lockpath)));
                     return 2;
                 }
             }
         } else if std::fs::write(&lockpath, computed.as_bytes()).is_err() {
             // Without the reason of the operating system: `firnc1` has no
             // `strerror`, and the two compilers have to say the same sentence.
-            eprint!("error: cannot write '{}'\n", lockpath);
+            driver_error!("cannot write '{}'", lockpath);
             return 2;
         }
     }
     let root = match files.first() {
         Some(f) => f,
         None => {
-            eprintln!("error: no source file");
+            driver_error!("no source file");
             return 2;
         }
     };
@@ -1203,6 +1250,7 @@ fn run(opts: &Options) -> i32 {
     // ROUND 82: from here on the phases are measured (`--timings`).
     let mut tm = Timings::new(opts.timings);
     // --- Lexer + parser per module, merged afterwards ---
+    race::set_user_files(userfiles::ids(&files, &world));
     unsafety::set_user_files(userfiles::ids(&files, &world));
     let mut prog = match modules::build_program(&files, &mut dg) {
         Some(p) => p,
@@ -1264,8 +1312,8 @@ fn run(opts: &Options) -> i32 {
     if opts.test_mode && !dg.has_errors() {
         let found = testrun::tests_of(&prog);
         if found.is_empty() {
-            eprintln!(
-                "error: no '#[test]' function in '{}' -- nothing to run",
+            driver_error!(
+                "no '#[test]' function in '{}' -- nothing to run",
                 path.display()
             );
             return 2;
@@ -1378,9 +1426,9 @@ fn run(opts: &Options) -> i32 {
         lambda::apply(&mut prog, &mut dg);
         dargs::finish(&mut prog);
         closure_escape::analyse(&prog);
-        // r742b: generic calls without type arguments that nothing inferred
+        // r742b: generic calls and literals without type arguments that nothing inferred
         if !dg.has_errors() {
-            mono::check_bare_calls(&prog, &mut dg);
+            mono::check_bare_values(&prog, &mut dg);
         }
     }
     tm.mark("mono");
@@ -1409,7 +1457,7 @@ fn run(opts: &Options) -> i32 {
         Some(i) => i,
         None => {
             if !dg.has_errors() {
-                eprintln!("error: internal error in the type checker without message");
+                driver_error!("internal error in the type checker without message");
                 return 1;
             }
             return report(&dg);
@@ -1431,7 +1479,7 @@ fn run(opts: &Options) -> i32 {
         Some(m) => m,
         None => {
             if !dg.has_errors() {
-                eprintln!("error: internal error during lowering without message");
+                driver_error!("internal error during lowering without message");
                 return 1;
             }
             return report(&dg);
@@ -1440,6 +1488,7 @@ fn run(opts: &Options) -> i32 {
     if dg.has_errors() {
         return report(&dg);
     }
+    asyncfn::split::run(&mut module);
 
     let has_comptime = !prog.comptime_blocks.is_empty();
     drop(info);
@@ -1471,6 +1520,7 @@ fn run(opts: &Options) -> i32 {
     }
 
     pgo::hash::record(&module);
+    fncache_open(opts, &cli_args, &manifest_paths);
 
     // --- Optimizer ---
     if opts.optimize {
@@ -1538,7 +1588,7 @@ fn run(opts: &Options) -> i32 {
     // every code generator below this line reads the same phi-free
     // instruction list it read before round 92.
     if let Err(e) = phi::eliminate(&mut module) {
-        eprintln!("error: {}", e);
+        driver_error!("{}", e);
         return 1;
     }
     // ROUND TK2 (r136): the same for the recursive callers kept for the frame
@@ -1546,13 +1596,13 @@ fn run(opts: &Options) -> i32 {
     {
         let mut kept = inline::rec_originals_take();
         if let Err(e) = phi::eliminate_all(kept.values_mut()) {
-            eprintln!("error: {}", e);
+            driver_error!("{}", e);
             return 1;
         }
         inline::rec_originals_put(kept);
         let mut small = inline::rec_small_take();
         if let Err(e) = phi::eliminate_all(small.values_mut()) {
-            eprintln!("error: {}", e);
+            driver_error!("{}", e);
             return 1;
         }
         inline::rec_small_put(small);
@@ -1572,6 +1622,7 @@ fn run(opts: &Options) -> i32 {
             (Some((dir, key)), Some(rkey)) => Some((dir.clone(), rkey.clone(), key.clone())),
             _ => None,
         };
+        fncache::close();
         return emit_wasm(opts, &module, path, target_out_manifest, &mut tm, store, manifest);
     }
     pgo::instrument::plan(&module);
@@ -1583,20 +1634,21 @@ fn run(opts: &Options) -> i32 {
     let asm = match emitted {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("error: {}", e);
+            driver_error!("{}", e);
             return 1;
         }
     };
 
     // The assembler works on the text alone and is the last memory peak.
     drop(module);
+    fncache::close();
     heaptrim::release_free_pages();
     tm.mark("codegen");
     let mut slot = None;
     if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
         if !buildcache::tainted() && !has_comptime {
             let link = buildcache::LinkInfo::capture();
-            if buildcache::store(dir, key, &link, &asm) {
+            if buildcache::store(dir, key, &link, cached_text(opts, &asm)) {
                 buildcache::log("store");
                 slot = Some(buildcache::Slot { dir: dir.clone(), key: key.clone() });
                 if let Some(rkey) = &resolve_key {
@@ -1626,7 +1678,7 @@ fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>,
     } else {
         None
     };
-    let asm = if object.is_some() { None } else { head.read_asm() };
+    let asm = if object.is_some() { None } else { head.read_asm().filter(|t| !t.is_empty()) };
     if object.is_none() && asm.is_none() {
         return None;
     }
@@ -1654,6 +1706,26 @@ fn cache_dir_for(opts: &Options) -> Option<PathBuf> {
         return None;
     }
     buildcache::cache_dir()
+}
+
+/// The function cache also serves builds the whole build cache skips (hidden
+/// inputs, `--timings`): its keys hold the functions themselves.
+fn fncache_open(opts: &Options, cli_args: &[String], manifest_paths: &[String]) {
+    if opts.no_cache || buildcache::disabled_by_env() || !opts.optimize {
+        return;
+    }
+    let (Some(dir), Some(identity)) = (buildcache::cache_dir(), buildcache::function_key(cli_args, manifest_paths)) else {
+        return;
+    };
+    fncache::open(&dir, identity, &opts.optcfg);
+}
+
+/// With the integrated assembler the object travels with the entry and is all
+/// a hit needs; the assembler text (tens of megabytes) is only kept for builds
+/// that read it back: `--emit=asm` and the system `as`, whose version may change.
+fn cached_text<'a>(opts: &Options, asm: &'a str) -> &'a str {
+    let object_is_enough = opts.emit == Emit::Exe && !opts.keep_asm && asm_intern::get() && !target::macos();
+    if object_is_enough { "" } else { asm }
 }
 
 fn output_path(opts: &Options, path: &Path, target_out_manifest: Option<PathBuf>) -> PathBuf {
@@ -1688,7 +1760,7 @@ fn make_object(
 ) -> Result<(), i32> {
     if let Some(bytes) = cached.take() {
         if let Err(e) = std::fs::write(obj_path, &bytes) {
-            eprintln!("error: cannot write '{}': {}", obj_path.display(), e);
+            driver_error!("cannot write '{}': {}", obj_path.display(), e);
             return Err(2);
         }
         return Ok(());
@@ -1697,7 +1769,7 @@ fn make_object(
     let direct = asm_intern::get();
     if !direct || keep_asm {
         if let Err(e) = std::fs::write(asm_path, text.as_bytes()) {
-            eprintln!("error: cannot write '{}': {}", asm_path.display(), e);
+            driver_error!("cannot write '{}': {}", asm_path.display(), e);
             return Err(2);
         }
         tm.mark("write .s");
@@ -1736,7 +1808,7 @@ fn finish(
             .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
             .collect();
         if let Err(e) = std::fs::write(h, extfn::header_text(&guard).as_bytes()) {
-            eprintln!("error: cannot write '{}': {}", h, e);
+            driver_error!("cannot write '{}': {}", h, e);
             return 2;
         }
     }
@@ -1748,14 +1820,14 @@ fn finish(
             .unwrap_or(brand::DEFAULT_DLL)
             .to_string();
         if let Err(e) = std::fs::write(d, extfn::def_text(&dll).as_bytes()) {
-            eprintln!("error: cannot write '{}': {}", d, e);
+            driver_error!("cannot write '{}': {}", d, e);
             return 2;
         }
     }
     let out = output_path(opts, path, target_out_manifest);
     if opts.emit == Emit::Asm {
         if let Err(e) = std::fs::write(&out, asm.unwrap_or("").as_bytes()) {
-            eprintln!("error: cannot write '{}': {}", out.display(), e);
+            driver_error!("cannot write '{}': {}", out.display(), e);
             return 2;
         }
         return 0;
@@ -1827,7 +1899,7 @@ fn finish(
     }
     if let Err(e) = std::fs::rename(&staged_out, &out) {
         let _ = std::fs::remove_file(&staged_out);
-        eprintln!("error: cannot write '{}': {}", out.display(), e);
+        driver_error!("cannot write '{}': {}", out.display(), e);
         return 2;
     }
     tm.mark("as + ld");
@@ -1844,7 +1916,7 @@ fn finish(
         match Command::new(&exe).status() {
             Ok(s) => return s.code().unwrap_or(70),
             Err(e) => {
-                eprintln!("error: cannot start '{}': {}", exe.display(), e);
+                driver_error!("cannot start '{}': {}", exe.display(), e);
                 return 2;
             }
         }
@@ -1868,11 +1940,11 @@ fn emit_wasm(
     manifest: Option<(PathBuf, String, String)>,
 ) -> i32 {
     if opts.test_mode {
-        eprintln!("error: --test builds and runs a native test binary; with --target=wasm32-browser build the module and run it under a host (tools/wasm/run.mjs)");
+        driver_error!("--test builds and runs a native test binary; with --target=wasm32-browser build the module and run it under a host (tools/wasm/run.mjs)");
         return 2;
     }
     if opts.only_object {
-        eprintln!("error: --target=wasm32-browser has no object files: one program is one module (leave out -c)");
+        driver_error!("--target=wasm32-browser has no object files: one program is one module (leave out -c)");
         return 2;
     }
     let outlined = wasm_outline::run(module);
@@ -1886,7 +1958,7 @@ fn emit_wasm(
     let out = match codegen_wasm::emit(module, wasm_opts) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("error: {}", e);
+            driver_error!("{}", e);
             return 1;
         }
     };
@@ -1902,7 +1974,7 @@ fn emit_wasm(
     let target = wasm_output(opts, path, target_out_manifest);
     let bytes: &[u8] = if opts.emit == Emit::Asm { out.text.as_bytes() } else { &out.binary };
     if let Err(e) = std::fs::write(&target, bytes) {
-        eprintln!("error: cannot write '{}': {}", target.display(), e);
+        driver_error!("cannot write '{}': {}", target.display(), e);
         return 2;
     }
     tm.mark("write .wasm");
@@ -1932,7 +2004,7 @@ fn wasm_output(opts: &Options, path: &Path, target_out_manifest: Option<PathBuf>
 /// Prints all collected errors and yields the exit code.
 fn report(dg: &diag::Diags) -> i32 {
     dg.print();
-    if dg.is_full() {
+    if dg.is_full() && !diag_json::on() {
         eprintln!(
             "note: further errors in '{}' were suppressed ({} shown)",
             dg.file(),
@@ -1958,12 +2030,12 @@ fn default_output(input: &Path) -> PathBuf {
 fn link_shared(obj: &Path, so: &Path, link: &buildcache::LinkInfo) -> Result<(), i32> {
     let t = target::active();
     if target::android() || matches!(t, target::Target::Wasm32Browser) {
-        eprintln!("error: --shared builds a Linux .so (x86-64, aarch64) or a Windows DLL (x86_64-windows) only");
+        driver_error!("--shared builds a Linux .so (x86-64, aarch64) or a Windows DLL (x86_64-windows) only");
         return Err(2);
     }
     let names = link.exports.clone();
     if names.is_empty() {
-        eprintln!("error: --shared: no #[export_c] function in the program");
+        driver_error!("--shared: no #[export_c] function in the program");
         return Err(2);
     }
     if target::windows() {
@@ -1972,7 +2044,7 @@ fn link_shared(obj: &Path, so: &Path, link: &buildcache::LinkInfo) -> Result<(),
     let ver = so.with_extension("ver");
     let script = format!("{{ global: {}; local: *; }};\n", names.join("; "));
     if let Err(e) = std::fs::write(&ver, script.as_bytes()) {
-        eprintln!("error: cannot write '{}': {}", ver.display(), e);
+        driver_error!("cannot write '{}': {}", ver.display(), e);
         return Err(2);
     }
     let soname = so.file_name().and_then(|x| x.to_str()).unwrap_or(brand::DEFAULT_SO).to_string();
@@ -1993,11 +2065,11 @@ fn link_shared(obj: &Path, so: &Path, link: &buildcache::LinkInfo) -> Result<(),
     match res {
         Ok(s) if s.success() => Ok(()),
         Ok(_) => {
-            eprintln!("error: the linker failed");
+            driver_error!("the linker failed");
             Err(3)
         }
         Err(e) => {
-            eprintln!("error: cannot start '{}': {}", t.linker(), e);
+            driver_error!("cannot start '{}': {}", t.linker(), e);
             Err(3)
         }
     }
@@ -2010,7 +2082,7 @@ fn link_dll(obj: &Path, dll: &Path, names: &[String]) -> Result<(), i32> {
     let libname = dll.file_name().and_then(|x| x.to_str()).unwrap_or(brand::DEFAULT_DLL);
     let text = format!("LIBRARY \"{}\"\nEXPORTS\n{}\n", libname, names.iter().map(|n| format!("    {}", n)).collect::<Vec<_>>().join("\n"));
     if let Err(e) = std::fs::write(&def, text.as_bytes()) {
-        eprintln!("error: cannot write '{}': {}", def.display(), e);
+        driver_error!("cannot write '{}': {}", def.display(), e);
         return Err(2);
     }
     let t = target::active();
@@ -2021,11 +2093,11 @@ fn link_dll(obj: &Path, dll: &Path, names: &[String]) -> Result<(), i32> {
     match res {
         Ok(s) if s.success() => Ok(()),
         Ok(_) => {
-            eprintln!("error: the linker failed");
+            driver_error!("the linker failed");
             Err(3)
         }
         Err(e) => {
-            eprintln!("error: cannot start '{}': {}", t.linker(), e);
+            driver_error!("cannot start '{}': {}", t.linker(), e);
             Err(3)
         }
     }
@@ -2035,16 +2107,16 @@ fn link_dll(obj: &Path, dll: &Path, names: &[String]) -> Result<(), i32> {
 fn write_pe(text: &str, asm_path: &Path, out: &Path, keep_asm: bool) -> Result<(), i32> {
     if keep_asm {
         if let Err(e) = std::fs::write(asm_path, text.as_bytes()) {
-            eprintln!("error: cannot write '{}': {}", asm_path.display(), e);
+            driver_error!("cannot write '{}': {}", asm_path.display(), e);
             return Err(2);
         }
     }
     let image = pe_image::image(text, win::subsystem() == "windows").map_err(|e| {
-        eprintln!("error: integrated assembler: {}", e);
+        driver_error!("integrated assembler: {}", e);
         3
     })?;
     std::fs::write(out, image).map_err(|e| {
-        eprintln!("error: cannot write '{}': {}", out.display(), e);
+        driver_error!("cannot write '{}': {}", out.display(), e);
         2
     })
 }
@@ -2068,12 +2140,12 @@ fn assemble_intern(text: &str, obj: &Path) -> Result<(), i32> {
         Ok(bytes) => match std::fs::write(obj, &bytes) {
             Ok(()) => Ok(()),
             Err(e) => {
-                eprintln!("error: cannot write '{}': {}", obj.display(), e);
+                driver_error!("cannot write '{}': {}", obj.display(), e);
                 Err(3)
             }
         },
         Err(e) => {
-            eprintln!("error: integrated assembler: {}", e);
+            driver_error!("integrated assembler: {}", e);
             Err(3)
         }
     }
@@ -2088,7 +2160,7 @@ fn assemble(asm: &Path, obj: &Path) -> Result<(), i32> {
         return match std::fs::read_to_string(asm) {
             Ok(text) => assemble_intern(&text, obj),
             Err(e) => {
-                eprintln!("error: cannot read '{}': {}", asm.display(), e);
+                driver_error!("cannot read '{}': {}", asm.display(), e);
                 Err(3)
             }
         };
@@ -2113,12 +2185,12 @@ fn assemble(asm: &Path, obj: &Path) -> Result<(), i32> {
     match st {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => {
-            eprintln!("error: '{}' failed ({})", t.assembler(), s);
+            driver_error!("'{}' failed ({})", t.assembler(), s);
             Err(3)
         }
         Err(e) => {
-            eprintln!(
-                "error: cannot run '{}': {} (binutils installed?)",
+            driver_error!(
+                "cannot run '{}': {} (binutils installed?)",
                 t.assembler(),
                 e
             );
@@ -2130,7 +2202,7 @@ fn assemble(asm: &Path, obj: &Path) -> Result<(), i32> {
 fn check_link(link: &buildcache::LinkInfo) -> Result<(), i32> {
     if target::active() == target::Target::Aarch64 && !link.libs.is_empty() {
         // Dynamic linking exists for x86_64 only; say so instead of letting `ld` fail on dlopen/dlsym.
-        eprintln!("error: `#[link_lib]` (dynamic linking, std.dynlib) is not supported on aarch64");
+        driver_error!("`#[link_lib]` (dynamic linking, std.dynlib) is not supported on aarch64");
         return Err(3);
     }
     Ok(())
@@ -2180,12 +2252,12 @@ fn link_executable(obj: &Path, out: &Path, link: &buildcache::LinkInfo) -> Resul
     match st {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => {
-            eprintln!("error: '{}' failed ({})", t.linker(), s);
+            driver_error!("'{}' failed ({})", t.linker(), s);
             Err(3)
         }
         Err(e) => {
-            eprintln!(
-                "error: cannot run '{}': {} (binutils installed?)",
+            driver_error!(
+                "cannot run '{}': {} (binutils installed?)",
                 t.linker(),
                 e
             );

@@ -36,6 +36,7 @@ pub fn default_value(ty: &str) -> Result<String, String> {
         }
         "f64" => "0.0".to_string(),
         "bool" => "false".to_string(),
+        "char" => "'\\0'".to_string(),
         STR => "\"\"".to_string(),
         _ => return default_named(ty),
     };

@@ -362,6 +362,10 @@ pub(crate) fn hook_assign(lo: &mut Lower, target: &Expr, addr: Val) -> Option<()
 /// The old runtime test `field == 0 && value == 0` is gone on purpose: the
 /// field address of a store that just happened is never 0.
 pub(crate) fn emit_barrier(lo: &mut Lower, field: Val, value: Val) {
+    // --no-gc: no collector state exists and there is nothing to grey
+    if crate::gcfree::enabled() {
+        return;
+    }
     let st = lo.push(FTy::Ptr, Op::GcAddr { regs: false });
     let ca = lo.ptradd_const(st, gc::BARRIER_COUNT_OFF);
     let c = lo.load(FTy::U64, ca);

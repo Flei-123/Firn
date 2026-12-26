@@ -1706,13 +1706,19 @@ fn stage_now() -> i64 { return (time.monotonic_ns() / 1000000 as u64) as i64 }
 // times that on a phone, and a ClientHello cannot leave without them). `tls_pregen` draws them off the request's critical path
 // (an app calls it once at start-up, `ahttp.aclient_warm` does); the next handshake takes them -- each pair is used exactly
 // once, then the slot is empty again.
-static mut G_PRE_OK: bool = false
+//
+// The slot is claimed by swapping in PRE_BUSY: with several connecting threads a pair still goes to exactly one handshake.
+const PRE_EMPTY: u64 = 0
+const PRE_BUSY: u64 = 1
+const PRE_READY: u64 = 2
+
+static mut G_PRE_STATE: u64 = 0
 static mut G_PRE_PRIV: [u8; 32] = [0; 32]
 static mut G_PRE_PUB: [u8; 32] = [0; 32]
 static mut G_PRE_P256_PRIV: [u8; 32] = [0; 32]
 static mut G_PRE_P256_PUB: [u8; 65] = [0; 65]
 
-fn tls_pregen_ready() -> bool { return G_PRE_OK }
+fn tls_pregen_ready() -> bool { return G_PRE_STATE == PRE_READY }
 
 fn draw_shares(priv: u64, pub_key: u64, p_priv: u64, p_pub: u64) -> bool {
     if !random.random_bytes(priv, 32) { return false }
@@ -1730,19 +1736,25 @@ fn draw_shares(priv: u64, pub_key: u64, p_priv: u64, p_pub: u64) -> bool {
 
 fn tls_pregen() -> bool {
     unsafe {
-        if G_PRE_OK { return true }
-        if !draw_shares((&G_PRE_PRIV[0]) as u64, (&G_PRE_PUB[0]) as u64, (&G_PRE_P256_PRIV[0]) as u64, (&G_PRE_P256_PUB[0]) as u64) {
-            return false
+        let state: *mut u64 = (&G_PRE_STATE) as *mut u64
+        let seen: u64 = __atomic_swap(state, PRE_EMPTY, PRE_BUSY)
+        if seen != PRE_EMPTY { return seen == PRE_READY }
+        let drawn: bool = draw_shares((&G_PRE_PRIV[0]) as u64, (&G_PRE_PUB[0]) as u64, (&G_PRE_P256_PRIV[0]) as u64,
+            (&G_PRE_P256_PUB[0]) as u64)
+        if drawn {
+            __atomic_swap(state, PRE_BUSY, PRE_READY)
+        } else {
+            __atomic_swap(state, PRE_BUSY, PRE_EMPTY)
         }
-        G_PRE_OK = true
-        return true
+        return drawn
     }
 }
 
 // Moves the drawn pair into `t`; false when none is waiting.
 fn take_pregen(t: *mut Tls) -> bool {
     unsafe {
-        if !G_PRE_OK { return false }
+        let state: *mut u64 = (&G_PRE_STATE) as *mut u64
+        if __atomic_swap(state, PRE_READY, PRE_BUSY) != PRE_READY { return false }
         var i: usize = 0
         while i < 32 {
             (*t).priv[i] = G_PRE_PRIV[i]
@@ -1757,7 +1769,7 @@ fn take_pregen(t: *mut Tls) -> bool {
             (*t).p256_pub[i] = G_PRE_P256_PUB[i]
             i = i + 1
         }
-        G_PRE_OK = false
+        __atomic_swap(state, PRE_BUSY, PRE_EMPTY)
         return true
     }
 }

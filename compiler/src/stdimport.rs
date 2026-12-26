@@ -4,7 +4,7 @@ use crate::std_modules::STD_MODULES;
 
 const KERNEL_MARK: &str = "profile kernel";
 const MODULE_COUNT: usize = STD_MODULES.len();
-const TYPE_MODULES: [(&str, &str); 4] = [("Vec", "vec"), ("Map", "map"), ("Set", "map"), ("Option", "option")];
+const TYPE_MODULES: [(&str, &str); 5] = [("Vec", "vec"), ("Map", "map"), ("Set", "map"), ("Option", "option"), ("IterPipe", "iter")];
 const OPTION_TYPE: &str = "Option";
 const OPTION_NAMES: [&str; 16] = [
     "Some", "None", "opt_some", "opt_none", "opt_unwrap", "opt_unwrap_or", "opt_or", "opt_is_some", "opt_is_none",

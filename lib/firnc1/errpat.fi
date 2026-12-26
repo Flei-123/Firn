@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/errpat.fi -- `Ok(..)` AND `Err(..)` IN PATTERNS.
+//
+// Twin of compiler/src/errors/pattern.rs. An error union is matched through its
+// view (errview.fi): `Ok` with tag 0 beside the variants of the set, so
+// `Err(p)` is `p` applied to those variants. The rewrite happens in place,
+// before the pattern is checked.
+import rt
+import vec
+import intern
+import types
+import pattern
+import err
+import sema
+
+export { errpat_rewrite, errpat_binding_type, errpat_label }
+
+const NONE: u32 = 4294967295
+const BANG: u8 = 33
+
+fn is_word(s: *mut sema.Sema, name: u32, text: str) -> bool {
+    let it: *mut intern.Interner = sema.names(s)
+    if intern.intern_length(it, name) != text.n {
+        return false
+    }
+    unsafe { return rt.mem_eq(intern.intern_ptr(it, name), text.p as u64, text.n) }
+}
+
+fn put(out: *mut rt.Buf, text: str) {
+    unsafe { rt.buf_push_bytes(out, text.p as u64, text.n) }
+}
+
+// How a constructor of the view of a union (named `Set!T`) reads in a message.
+// Returns false for every other enum.
+fn errpat_label(s: *mut sema.Sema, ei: u32, vi: u32, out: *mut rt.Buf) -> bool {
+    let m: *mut pattern.Pat = sema.mu(s)
+    let it: *mut intern.Interner = sema.names(s)
+    let view: u32 = pattern.pat_e_name(m, ei)
+    let p: u64 = intern.intern_ptr(it, view)
+    var set: usize = 0
+    while set < intern.intern_length(it, view) && rt.ld8(p + set as u64, 0) != BANG {
+        set = set + 1
+    }
+    if set == intern.intern_length(it, view) {
+        return false
+    }
+    if pattern.pat_v_tag(m, vi) == 0 {
+        put(out, "Ok(_)")
+        return true
+    }
+    let variant: u32 = pattern.pat_v_name(m, vi)
+    put(out, "Err(")
+    rt.buf_push_bytes(out, p, set)
+    put(out, "::")
+    rt.buf_push_bytes(out, intern.intern_ptr(it, variant), intern.intern_length(it, variant))
+    put(out, ")")
+    return true
+}
+
+// The union index when `ty` is an error union, else NONE.
+fn union_of(s: *mut sema.Sema, ty: u32) -> u32 {
+    if !sema.has_fe(s) {
+        return NONE
+    }
+    return err.error_union_of_ty(sema.fe(s), sema.table(s), ty)
+}
+
+fn node(m: *mut pattern.Pat, kind: u32, a: u32, b: u32, pos: u64,
+    kids: *mut Vec[u32]) -> u32 {
+    let soff: u32 = pattern.pat_children_start(m)
+    var k: usize = 0
+    while k < vec_len[u32](kids) {
+        pattern.pat_child_add(m, vec_at[u32](kids, k))
+        k = k + 1
+    }
+    let n: u32 = pattern.pat_mu_add(m, kind, a, b, 0, 0, soff, vec_len[u32](kids) as u32)
+    pattern.pat_mu_pos_set(m, n, pos)
+    return n
+}
+
+fn child(m: *mut pattern.Pat, pat: u32, k: u32) -> u32 {
+    return pattern.pat_mu_child(m, pattern.pat_mu_soff(m, pat) + k)
+}
+
+// One error variant of the view with any payload.
+fn any_variant(m: *mut pattern.Pat, vi: u32, pos: u64) -> u32 {
+    var subs: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&subs)
+    var empty: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&empty)
+    var k: u32 = 0
+    while k < pattern.pat_v_tlen(m, vi) {
+        vec_push[u32](&subs, node(m, pattern.MU_WILD, 0, 0, pos, &empty))
+        k = k + 1
+    }
+    return node(m, pattern.MU_VARIANT, NONE, pattern.pat_v_name(m, vi), pos, &subs)
+}
+
+// Every error variant of the view `ei` with any payload.
+fn any_error(m: *mut pattern.Pat, ei: u32, pos: u64) -> u32 {
+    var all: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&all)
+    let first: u32 = pattern.pat_e_voff(m, ei)
+    var k: u32 = 0
+    while k < pattern.pat_e_vlen(m, ei) {
+        if pattern.pat_v_tag(m, first + k) != 0 {
+            vec_push[u32](&all, any_variant(m, first + k, pos))
+        }
+        k = k + 1
+    }
+    if vec_len[u32](&all) == 1 {
+        return vec_at[u32](&all, 0)
+    }
+    return node(m, pattern.MU_OR, 0, 0, pos, &all)
+}
+
+fn lift_alternatives(s: *mut sema.Sema, m: *mut pattern.Pat, pat: u32, ei: u32, set: u32) -> u32 {
+    var flat: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&flat)
+    var k: u32 = 0
+    while k < pattern.pat_mu_slen(m, pat) {
+        let one: u32 = lift(s, m, child(m, pat, k), ei, set)
+        if pattern.pat_mu_kind(m, one) == pattern.MU_OR {
+            pattern.pat_alternatives(m, one, &flat)
+        } else {
+            vec_push[u32](&flat, one)
+        }
+        k = k + 1
+    }
+    return node(m, pattern.MU_OR, 0, 0, pattern.pat_mu_pos(m, pat), &flat)
+}
+
+fn bound(m: *mut pattern.Pat, name: u32, sub: u32, pos: u64) -> u32 {
+    var one: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&one)
+    vec_push[u32](&one, sub)
+    return node(m, pattern.MU_AT, name, 0, pos, &one)
+}
+
+// A pattern of the error set as a pattern of the union.
+fn lift(s: *mut sema.Sema, m: *mut pattern.Pat, pat: u32, ei: u32, set: u32) -> u32 {
+    let kind: u32 = pattern.pat_mu_kind(m, pat)
+    let pos: u64 = pattern.pat_mu_pos(m, pat)
+    if kind == pattern.MU_WILD {
+        return any_error(m, ei, pos)
+    }
+    if kind == pattern.MU_BIND {
+        return bound(m, pattern.pat_mu_a(m, pat), any_error(m, ei, pos), pos)
+    }
+    if kind == pattern.MU_AT {
+        return bound(m, pattern.pat_mu_a(m, pat), lift(s, m, child(m, pat, 0), ei, set), pos)
+    }
+    if kind == pattern.MU_OR {
+        return lift_alternatives(s, m, pat, ei, set)
+    }
+    let ename: u32 = pattern.pat_mu_a(m, pat)
+    if kind == pattern.MU_VARIANT && (ename == NONE || ename == set) {
+        pattern.pat_mu_retag(m, pat, pattern.MU_VARIANT, NONE, 0)
+    }
+    // a foreign set or a literal: the check of the pattern reports it
+    return pat
+}
+
+// `Ok` of a `()` union carries nothing: `Ok`, `Ok(_)`.
+fn rewrite_unit_ok(s: *mut sema.Sema, m: *mut pattern.Pat, pat: u32) {
+    let kind: u32 = pattern.pat_mu_kind(m, pat)
+    if kind == pattern.MU_BIND && is_word(s, pattern.pat_mu_a(m, pat), "Ok") {
+        let name: u32 = pattern.pat_mu_a(m, pat)
+        var empty: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&empty)
+        pattern.pat_mu_become(m, pat,
+            node(m, pattern.MU_VARIANT, NONE, name, pattern.pat_mu_pos(m, pat), &empty))
+        return
+    }
+    if kind != pattern.MU_VARIANT || pattern.pat_mu_a(m, pat) != NONE
+    || !is_word(s, pattern.pat_mu_b(m, pat), "Ok") || pattern.pat_mu_slen(m, pat) != 1 {
+        return
+    }
+    if pattern.pat_mu_kind(m, child(m, pat, 0)) == pattern.MU_WILD {
+        var empty: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&empty)
+        pattern.pat_mu_become(m, pat,
+            node(m, pattern.MU_VARIANT, NONE, pattern.pat_mu_b(m, pat), pattern.pat_mu_pos(m, pat), &empty))
+    }
+}
+
+// Rewrites `Err(p)` (and a bare `Ok` of a `()` union) before the pattern is
+// checked against `ty`; anything that is no error union stays as it is.
+fn errpat_rewrite(s: *mut sema.Sema, pat: u32, ty: u32) {
+    let u: u32 = union_of(s, ty)
+    if u == NONE {
+        return
+    }
+    let m: *mut pattern.Pat = sema.mu(s)
+    let ei: u32 = sema.enum_at(s, types.ty_a(sema.table(s), ty))
+    // A pattern `Set::V` on the union shall be told that it does not fit, so
+    // the view of the set has to exist as well.
+    let si: u32 = err.error_u_set(sema.fe(s), u)
+    let _ = sema.enum_at(s, err.error_set_sidx(sema.fe(s), si))
+    if types.ty_kind(sema.table(s), err.error_u_valty(sema.fe(s), u)) == types.K_VOID {
+        rewrite_unit_ok(s, m, pat)
+    }
+    if pattern.pat_mu_kind(m, pat) != pattern.MU_VARIANT || pattern.pat_mu_a(m, pat) != NONE
+    || !is_word(s, pattern.pat_mu_b(m, pat), "Err") || pattern.pat_mu_slen(m, pat) != 1 {
+        return
+    }
+    let set: u32 = err.error_set_name(sema.fe(s), si)
+    pattern.pat_mu_become(m, pat, lift(s, m, child(m, pat, 0), ei, set))
+}
+
+// `Err(e)` binds the error itself, not the union around it.
+fn errpat_binding_type(s: *mut sema.Sema, ty: u32, sub: u32) -> u32 {
+    let u: u32 = union_of(s, ty)
+    if u == NONE {
+        return ty
+    }
+    let m: *mut pattern.Pat = sema.mu(s)
+    var alts: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&alts)
+    pattern.pat_alternatives(m, sub, &alts)
+    var k: usize = 0
+    while k < vec_len[u32](&alts) {
+        let p: u32 = vec_at[u32](&alts, k)
+        if pattern.pat_mu_kind(m, p) != pattern.MU_VARIANT || is_word(s, pattern.pat_mu_b(m, p), "Ok") {
+            return ty
+        }
+        k = k + 1
+    }
+    return err.error_set_ty(sema.fe(s), sema.table(s), err.error_u_set(sema.fe(s), u))
+}

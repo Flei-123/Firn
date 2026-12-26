@@ -26,11 +26,17 @@ import rt
 import vec
 import intern
 import lexer
+import holes
 import arraylen
 import diag
 import ast
+import deprecation
 import mono
+import asyncsig
 import pattern
+import patparse
+import patstmt
+import looplabel
 import valueblock
 import err
 import gc
@@ -39,9 +45,22 @@ import report
 import tokname
 import nameidx
 import typealias
+import localfn
+import privacy
 import parse_checked
+import fortree
+import oncall
 
-export { Parser, par_new, par_new_module, par_free, par_run, par_error, par_tree,
+export {
+    // what patparse.fi builds on
+    is_word, loc_add,
+    // what looplabel.fi builds on
+    stmt, actual, next_bump, tok_nr, at_pos, tok_span, line_start, label_push, label_pop, label_levels,
+    push_name,
+    // what patstmt.fi builds on
+    pos_default,
+    PatternHead, hidden_name, kind_ahead, no_q_step, loop_step, block_new_of, pattern_pending_set, expect_in,
+    cond_expr, expr, stmt_no_pre, block_in, end_stmt, complain_text, loc_on, loc_off, mn, Parser, par_new, par_new_module, par_free, par_run, par_error, par_tree,
     par_file_set, par_pend, par_import_set, par_arraylen_set, par_std_io_set,
     par_not_core, par_not_core_line, par_tree_take, par_gen_set, par_mu_set,
     par_fe_set, par_time_set, par_gc_set, par_if_set,
@@ -49,10 +68,13 @@ export { Parser, par_new, par_new_module, par_free, par_run, par_error, par_tree
     par_env_set,
     // type aliases: does a lexer declare one (the module order depends on it)
     lex_has_alias,
-    // r1591 -- what asyncrun.fi needs to read the generated state machine
-    par_fragment_enter, par_fragment_leave, par_alias_bind, par_type, par_block, par_item,
-    par_complain_at, par_locals_open, par_local_add, par_locals_close, par_lex, Fragment,
-    par_fragment_lexer, free_fragment_lexer }
+    // what asyncfn.fi needs to read source the compiler writes
+    par_fragment_enter, par_fragment_leave, par_item, par_complain_at, par_lex, Fragment,
+    par_fragment_lexer, free_fragment_lexer,
+    // what patparse.fi builds on
+    mn, lx, near, actual, eat, expect, colon, complain, at_pos, at_end, next_bump, tok_nr,
+    position, pattern_int, text_literal, renamed, qualify, loc_add, loc_on, loc_off,
+    cond_expr, arm_body, guard_stmts, block_prepend, match_call }
 
 // token kinds from lexer.fi (in the same order as in compiler/src/lexer.rs)
 // "no value"
@@ -197,6 +219,15 @@ const U_BITNOT: u32 = 4
 // ROUND REF: `inout x` -- the address of `x`, which must be modifiable.
 const U_INOUT: u32 = 5
 
+// A `let` or `for` head whose pattern still waits for the statements it covers.
+struct PatternHead {
+    pat: u32,
+    tmp: u32,
+    els: u32,
+    pos: u64,
+    els_pos: u64,
+}
+
 struct Parser {
     lx: u64, // pointer to the lexer
     pos: usize,
@@ -249,6 +280,8 @@ struct Parser {
     qpre: Vec[u32],
     no_q: u32,
     loop_depth: u32,
+    label_names: Vec[u32],
+    label_depths: Vec[u32],
     stmt_depth: u32,
     arm_depth: u32,
     // r704: 1 inside `impl T {..}` (methods take defaults), 0 in `impl I for T`.
@@ -257,6 +290,8 @@ struct Parser {
     // `let x = a[i]` of `for x in array`). `ast.NOTHING` = none.
     pre_stmt: u32,
     pre_stmt2: u32,
+    // the pattern of the `let` just parsed (pat NOTHING: none), patstmt.fi
+    head: PatternHead,
     // r708: the hidden bindings of `for (a, b) in ..` (any number); the NEXT `block` puts them in front
     pre_list: Vec[u32],
     // wf-py: innermost statement of the comprehension being parsed (NOTHING = none) and the
@@ -326,11 +361,15 @@ struct Parser {
     // SHADOWS an entry of the same name in the same file.
     local: Vec[u32],
     llimit: Vec[u32],
+    // `fn` inside `fn` (localfn.fi): the body sees no variable of the
+    // enclosing function, so lookups stop at these floors.
+    lf: localfn.LocalFns,
+    local_floor: usize,
+    rp_floor: usize,
+    local_name: u32,
     // ROUND 39, interpolation: the hidden `let _fsegK_N` bindings for the
     // text segments -- `block` hoists them in front of the next statement.
     hoist: Vec[u32],
-    // > 0: an interpolation is already running -- nesting is not supported yet.
-    interp: u32,
     // ROUND 79: the number of the file being parsed, in the file table of
     // the TREE (`ast.file_add`). It goes into the packed position of every
     // node this parser makes, so that a message out of a module names the
@@ -338,6 +377,8 @@ struct Parser {
     file: u32,
     // ROUND 79: `#[allow_escape]` in front of the next function (attrs.rs).
     esc_pending: u32,
+    // `#[deprecated]` in front of the next function: the column value of deprecation.fi, 0 = none.
+    dep_pending: u32,
     // ROUND ARM-FREESTANDING: `#[arch(...)]` in front of the next function
     // (archsel.rs in firnc0). 0 = nothing said, 1 = this machine, 2 = another
     // machine, so the declaration is parsed and THROWN AWAY. This stage
@@ -393,8 +434,10 @@ struct Parser {
     al_state: Vec[u32],
     al_node: Vec[u32],
     al_bad: Vec[u32],
-    // r1591: the `async fn`s of this file (fn numbers), lowered by asyncrun.fi
-    asyncs: Vec[u32],
+    // the `fn` being read was introduced by `async` (asyncfn.fi)
+    async_pending: u32,
+    // inside the body of `async fn main`
+    in_async_main: bool,
 }
 
 fn par_new(lx: u64) -> Parser {
@@ -412,19 +455,22 @@ fn par_new(lx: u64) -> Parser {
             rp_name: vec_new[u32](), rp_flag: vec_new[u32](), rp_mark: vec_new[u32](), rp_keep: false,
             defaults_ok: 0,
             cur_ret: 0,
-            qpend: vec_new[u32](), qpre: vec_new[u32](), no_q: 0, loop_depth: 0, stmt_depth: 0, arm_depth: 0,
+            qpend: vec_new[u32](), qpre: vec_new[u32](), no_q: 0, loop_depth: 0, label_names: vec_new[u32](),
+            label_depths: vec_new[u32](), stmt_depth: 0, arm_depth: 0,
             meth_defaults: 0,
             pre_stmt: ast.NOTHING,
             pre_stmt2: ast.NOTHING,
+            head: PatternHead { pat: ast.NOTHING, tmp: 0, els: 0, pos: 0, els_pos: 0 },
             pre_list: vec_new[u32](),
             comp_leaf: ast.NOTHING, comp_pre: vec_new[u32](),
             gen: 0, mu: 0, feh: 0, time: false, gcr: 0, ifr: 0, nogc_pending: 0, int_pending: 0, ph_pending: 0, mc_pending: 0, lay_pending: 0,
             link_pending: 0, link_pending_set: false, export_pending: 0, tpoff: 0, sonr: -1, hgnr: -1, gtnr: -1, gunr: -1,
             local: vec_new[u32](), llimit: vec_new[u32](),
-            hoist: vec_new[u32](), interp: 0,
-            file: 0, esc_pending: 0, arch_pending: 0, infer_len_ok: false, len_files: 0,
+            lf: localfn.lf_new(), local_floor: 0, rp_floor: 0, local_name: NONE,
+            hoist: vec_new[u32](),
+            file: 0, esc_pending: 0, dep_pending: 0, arch_pending: 0, infer_len_ok: false, len_files: 0,
             estart: 0, eallow_p: 0, eallow_n: 0, enotes: 0,
-            after: vec_new[u32](), tup_seq: 0, param_binds: vec_new[u32](), asyncs: vec_new[u32](),
+            after: vec_new[u32](), tup_seq: 0, param_binds: vec_new[u32](), async_pending: 0, in_async_main: false,
             libs_pending: vec_new[u32](), aliases: vec_new[u32](),
             al_name: vec_new[u32](), al_head: vec_new[u32](), al_pos: vec_new[u32](),
             al_end: vec_new[u32](), al_state: vec_new[u32](), al_node: vec_new[u32](),
@@ -600,6 +646,7 @@ fn par_free(p: *mut Parser) {
         report.pend_free(&(*p).pend)
         rt.buf_free(&(*p).dmsg)
         vec_free[u32](&(*p).local)
+        localfn.lf_free(&(*p).lf)
         vec_free[u32](&(*p).llimit)
         vec_free[u32](&(*p).hoist)
         vec_free[u32](&(*p).qpend)
@@ -608,7 +655,8 @@ fn par_free(p: *mut Parser) {
         vec_free[u32](&(*p).rp_flag)
         vec_free[u32](&(*p).rp_mark)
         vec_free[u32](&(*p).after)
-        vec_free[u32](&(*p).asyncs)
+        vec_free[u32](&(*p).label_names)
+        vec_free[u32](&(*p).label_depths)
         vec_free[u32](&(*p).libs_pending)
         vec_free[u32](&(*p).aliases)
         vec_free[u32](&(*p).pre_list)
@@ -817,6 +865,13 @@ fn at_end(p: *mut Parser) -> bool { return actual(p, A_EOF) }
 fn actual(p: *mut Parser, a: u32) -> bool {
     unsafe {
         return *((((*((*p).lx as *mut lexer.Lexer)).kind.ptr) +% (*p).pos as u64 *% 4) as *mut u32) == a
+    }
+}
+
+// The kind of the token AFTER the current one.
+fn actual_next(p: *mut Parser, a: u32) -> bool {
+    unsafe {
+        return *((((*((*p).lx as *mut lexer.Lexer)).kind.ptr) +% ((*p).pos + 1) as u64 *% 4) as *mut u32) == a
     }
 }
 
@@ -1108,7 +1163,7 @@ fn loc_off(p: *mut Parser) {
 fn rp_find(p: *mut Parser, nr: u32) -> i64 {
     unsafe {
         var i: usize = vec_len[u32](&(*p).rp_name)
-        while i > 0 {
+        while i > (*p).rp_floor {
             i = i - 1
             if vec_at[u32](&(*p).rp_name, i) == nr {
                 return i as i64
@@ -1141,17 +1196,103 @@ fn at_async(p: *mut Parser) -> bool {
     }
 }
 
-// r1591: an ordinary function that asyncrun.fi turns into a state machine
-// once the whole file has been read.
+// ------------------------------------------------------------ async fn
+// An `async fn` is read like any function; only its signature says `Fut[T]`
+// and the tree marks it (asyncfn.fi has the rules for the whole file).
+
 fn async_fn_decl(p: *mut Parser) {
     unsafe {
         next_bump(p) // async
-        let before: usize = ast.fn_count(par_tree(p))
+        (*p).async_pending = 1
         fn_decl(p)
-        if ast.fn_count(par_tree(p)) > before {
-            vec_push[u32](&(*p).asyncs, (ast.fn_count(par_tree(p)) - 1) as u32)
-        }
     }
+}
+
+// `async` in front of a method
+fn async_prefix(p: *mut Parser) {
+    let found: bool = actual(p, A_IDENT) && at_async(p)
+    && (near(p, 1) == A_KWFN || near(p, 2) == A_KWFN)
+    if found {
+        next_bump(p)
+        unsafe { (*p).async_pending = 1 }
+    }
+}
+
+fn async_take(p: *mut Parser) -> bool {
+    unsafe {
+        let v: u32 = (*p).async_pending
+        (*p).async_pending = 0
+        return v != 0
+    }
+}
+
+fn name_nr_of(p: *mut Parser, text: str) -> u32 {
+    unsafe { return intern.intern_number(lexer.lex_names(lx(p)), text.p as u64, text.n) as u32 }
+}
+
+fn name_is(p: *mut Parser, nr: u32, text: str) -> bool {
+    unsafe { return intern.intern_equal(lexer.lex_names(lx(p)), nr, text.p as u64, text.n) }
+}
+
+// Whether `nr` (just read) starts `Fut[..]`; leaves the cursor at the `[`.
+// A struct `Fut` of the program itself wins.
+fn at_future_type(p: *mut Parser, nr: u32) -> bool {
+    if !has_gen(p) {
+        return false
+    }
+    if name_is(p, nr, "Fut") {
+        return actual(p, A_LBRACKET) && !mono.gen_is_struct(gn(p), nr)
+    }
+    if !is_module(p, nr) || !actual(p, A_DOT) || near(p, 1) != A_IDENT || near(p, 2) != A_LBRACKET {
+        return false
+    }
+    if !name_is(p, tok_nr(p, 1), "Fut") {
+        return false
+    }
+    next_bump(p)
+    next_bump(p)
+    return true
+}
+
+fn future_type(p: *mut Parser) -> u32 {
+    var targs: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&targs)
+    if !ty_args(p, &targs) {
+        return ast.NOTHING
+    }
+    if vec_len[u32](&targs) != 1 {
+        complain(p)
+        return ast.NOTHING
+    }
+    return asyncsig.future_of(par_tree(p), gn(p), lexer.lex_names(lx(p)), vec_at[u32](&targs, 0))
+}
+
+// "async fn 'name'" + tail
+fn async_complain(p: *mut Parser, at: u64, name: u32, tail: str) {
+    let it: *mut intern.Interner = lexer.lex_names(lx(p))
+    var m: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&m)
+    var head: str = "async fn '"
+    unsafe { rt.buf_push_bytes(&m, head.p as u64, head.n) }
+    rt.buf_push_bytes(&m, intern.intern_ptr(it, name), intern.intern_length(it, name))
+    unsafe { rt.buf_push_bytes(&m, tail.p as u64, tail.n) }
+    par_complain_at(p, at, rt.buf_ptr(&m), rt.buf_len(&m))
+}
+
+// What callers of an `async fn` get (asyncsig.fi).
+fn async_signature(p: *mut Parser, name: u32, poff: u32, plen: u32, ret: u32, at: u64) -> u32 {
+    let it: *mut intern.Interner = lexer.lex_names(lx(p))
+    let why: str = asyncsig.refusal(par_tree(p), it, name, poff, plen, ret)
+    if why.n != 0 {
+        async_complain(p, at, name, why)
+        return ret
+    }
+    return asyncsig.result_type(par_tree(p), gn(p), it, ret)
+}
+
+// the function added last is an `async fn`
+fn async_mark_new(p: *mut Parser) {
+    ast.fn_async_set(par_tree(p), ast.fn_count(par_tree(p)) - 1, 1)
 }
 
 fn at_unsafe(p: *mut Parser) -> bool {
@@ -1351,7 +1492,7 @@ fn loc_add(p: *mut Parser, nr: u32) { unsafe { vec_push[u32](&(*p).local, nr) } 
 
 fn is_local(p: *mut Parser, nr: u32) -> bool {
     unsafe {
-        var i: usize = 0
+        var i: usize = (*p).local_floor
         while i < vec_len[u32](&(*p).local) {
             if vec_at[u32](&(*p).local, i) == nr {
                 return true
@@ -1458,6 +1599,32 @@ fn maybe_qualified(p: *mut Parser, nr: u32, value: bool) -> u32 {
 
 // Type parameter list of a template. The parameters go into the registry;
 // all that is returned here is whether it worked.
+// `const N: usize` in a parameter list.
+fn const_param(p: *mut Parser, off: u32) -> bool {
+    unsafe {
+        next_bump(p)
+        if !actual(p, A_IDENT) {
+            complain(p)
+            return false
+        }
+        let name: u32 = tok_nr(p, 0)
+        next_bump(p)
+        if !expect(p, A_COLON) || !actual(p, A_IDENT) || mono.gen_tp_duplicate(gn(p), off, name) {
+            complain(p)
+            return false
+        }
+        var usize_text: [u8; 5] = "usize"
+        if !intern.intern_equal(lexer.lex_names(lx(p)), tok_nr(p, 0), (&usize_text[0]) as u64, 5) {
+            var message: [u8; 41] = "a constant parameter has the type 'usize'"
+            complain_text(p, at_pos(p, 0), 1, (&message[0]) as u64, 41)
+        }
+        next_bump(p)
+        mono.gen_tp_add(gn(p), name)
+        mono.gen_tp_const(gn(p), name)
+        return true
+    }
+}
+
 fn ty_param_list(p: *mut Parser) -> bool {
     unsafe {
         if !expect(p, A_LBRACKET) {
@@ -1470,6 +1637,15 @@ fn ty_param_list(p: *mut Parser) -> bool {
                 break
             }
             let before: usize = (*p).pos
+            if actual(p, A_KWCONST) {
+                if !const_param(p, off) {
+                    return false
+                }
+                if !eat(p, A_COMMA) {
+                    break
+                }
+                continue
+            }
             if !actual(p, A_IDENT) {
                 complain(p)
                 return false
@@ -1523,8 +1699,53 @@ fn ty_param_list(p: *mut Parser) -> bool {
 }
 
 // Type arguments at a use site: `[i32, *mut u8]`.
+// Is the next type argument a number or the name of a constant?
+fn at_constant(p: *mut Parser) -> bool {
+    unsafe {
+        if actual(p, A_INT) {
+            return true
+        }
+        if !actual(p, A_IDENT) || (*p).len_files == 0 {
+            return false
+        }
+        let files: *mut arraylen.Files = (*p).len_files as *mut arraylen.Files
+        if near(p, 1) == A_DOT && near(p, 2) == A_IDENT {
+            return arraylen.names_constant(files, (*p).alias, tok_nr(p, 0), tok_nr(p, 2))
+        }
+        return arraylen.names_constant(files, (*p).alias, arraylen.NO_ALIAS, tok_nr(p, 0))
+    }
+}
+
+// One argument of `Name[..]`: a constant expression or a type.
+fn generic_arg(p: *mut Parser) -> u32 {
+    unsafe {
+        if !at_constant(p) {
+            return ty(p)
+        }
+        var v: u64 = 0
+        if !const_length(p, &v) {
+            complain(p)
+            return ast.NOTHING
+        }
+        return ast.ty_new(par_tree(p), ast.T_NAME, mono.gen_value_name(gn(p), v), 0)
+    }
+}
+
+// The instance that follows is reported at the name in front of the `[`.
+fn note_use(p: *mut Parser) {
+    unsafe {
+        if (*p).pos == 0 {
+            return
+        }
+        (*p).pos = (*p).pos - 1
+        mono.gen_use_at(gn(p), at_pos(p, 0))
+        (*p).pos = (*p).pos + 1
+    }
+}
+
 fn ty_args(p: *mut Parser, out: *mut Vec[u32]) -> bool {
     unsafe {
+        note_use(p)
         if !expect(p, A_LBRACKET) {
             return false
         }
@@ -1533,7 +1754,7 @@ fn ty_args(p: *mut Parser, out: *mut Vec[u32]) -> bool {
                 break
             }
             let before: usize = (*p).pos
-            let t: u32 = ty(p)
+            let t: u32 = generic_arg(p)
             if t == ast.NOTHING {
                 return false
             }
@@ -2036,6 +2257,23 @@ fn ty(p: *mut Parser) -> u32 {
     return r
 }
 
+// `[T; N]` in a template with the parameter `N` (which hides a constant of that name).
+fn param_length(p: *mut Parser, len: *mut u64) -> bool {
+    unsafe {
+        if !has_gen(p) || !mono.gen_in_template(gn(p)) || !actual(p, A_IDENT) || near(p, 1) != A_RBRACKET {
+            return false
+        }
+        for i in (*p).tpoff..mono.gen_tp_start(gn(p)) {
+            if mono.gen_tp_name(gn(p), i) == tok_nr(p, 0) {
+                *len = mono.gen_length_code(gn(p), tok_nr(p, 0))
+                next_bump(p)
+                return true
+            }
+        }
+        return false
+    }
+}
+
 fn ty_inner(p: *mut Parser) -> u32 {
     unsafe {
         // ROUND TUPLES (parser.rs::parse_type_inner): `(T1, T2, ..)`, at least
@@ -2152,6 +2390,14 @@ fn ty_inner(p: *mut Parser) -> u32 {
             }
             return ast.ty_new(par_tree(p), ast.T_PTR, inner, m)
         }
+        if actual(p, A_AMP) {
+            next_bump(p)
+            let target: u32 = ty(p)
+            if target == ast.NOTHING {
+                return ast.NOTHING
+            }
+            return ast.ty_new(par_tree(p), ast.T_PTR, target, ast.PTR_REF)
+        }
         if actual(p, A_LBRACKET) {
             next_bump(p)
             let elem: u32 = ty(p)
@@ -2176,7 +2422,7 @@ fn ty_inner(p: *mut Parser) -> u32 {
                     return ast.NOTHING
                 }
                 next_bump(p)
-            } else if !const_length(p, &len) {
+            } else if !param_length(p, &len) && !const_length(p, &len) {
                 complain(p)
                 return ast.NOTHING
             }
@@ -2306,9 +2552,16 @@ fn ty_inner(p: *mut Parser) -> u32 {
             // (`hook_type` runs before `hook_generic_type`).
             if has_fe(p) && actual(p, A_NOT) {
                 next_bump(p)
-                let inner: u32 = ty(p)
-                if inner == ast.NOTHING {
-                    return ast.NOTHING
+                // `E!()`: success without a value, carried as no type at all.
+                var inner: u32 = ast.NOTHING
+                if actual(p, A_LPAREN) && actual_next(p, A_RPAREN) {
+                    next_bump(p)
+                    next_bump(p)
+                } else {
+                    inner = ty(p)
+                    if inner == ast.NOTHING {
+                        return ast.NOTHING
+                    }
                 }
                 let pi: u32 = err.error_pending_add(fh(p), nr, inner)
                 let it: *mut intern.Interner = lexer.lex_names(lx(p))
@@ -2323,6 +2576,9 @@ fn ty_inner(p: *mut Parser) -> u32 {
             // r707: `mod.Box[i32]` -- the generic names hold program wide, so
             // the module part is dropped (firnc0: sema_generic.rs::
             // hook_qual_generic_type).
+            if at_future_type(p, nr) {
+                return future_type(p)
+            }
             var gnr: u32 = nr
             if has_gen(p) && is_module(p, nr) && actual(p, A_DOT) && near(p, 1) == A_IDENT && near(p, 2) == A_LBRACKET {
                 if mono.gen_is_struct(gn(p), tok_nr(p, 1)) {
@@ -2430,7 +2686,7 @@ fn expr(p: *mut Parser) -> u32 {
                     loc_on(p)
                     loc_add(p, bind)
                 }
-                let rhs: u32 = or_expr(p)
+                let rhs: u32 = catch_handler(p)
                 if bind != NONE {
                     loc_off(p)
                 }
@@ -2453,6 +2709,21 @@ fn expr(p: *mut Parser) -> u32 {
         }
         return e
     }
+}
+
+// What follows `catch` (and its binding): a block, a statement that leaves,
+// or a value.
+fn catch_handler(p: *mut Parser) -> u32 {
+    let leaves: bool = actual(p, A_KWRETURN) || actual(p, A_KWBREAK) || actual(p, A_KWCONTINUE)
+    if !leaves && !actual(p, A_LBRACE) {
+        return or_expr(p)
+    }
+    let at: u64 = at_pos(p, 0)
+    let bi: u32 = arm_body(p, false)
+    var vc: valueblock.VbCtx = value_ctx(p)
+    let e: u32 = valueblock.vb_block_expr(&vc, bi, at)
+    value_report(p, &vc)
+    return e
 }
 
 // Expression without a struct literal at the top level (conditions).
@@ -2584,7 +2855,7 @@ fn subject_of(p: *mut Parser, lhs: u32, op: u64, out: *mut Subject) {
         var second: u32 = 0
         (*out).bind = NONE
         if coalesce_path(b, lhs) {
-            second = fe_clone(p, lhs)
+            second = fortree.clone_place(par_tree(p), lhs)
         } else {
             let tmp: u32 = hidden_name(p, 'c', op)
             // `var`: `a()?.bump()` may call a method that takes `*mut self`.
@@ -2671,7 +2942,7 @@ fn fill_stmt(p: *mut Parser, target: u32) -> u32 {
             complain_text(p, op, 3, (&tm[0]) as u64, 43)
             return ast.stmt_new(b, ast.S_EXPR, target, 0, 0, 0)
         }
-        let has: u32 = coalesce_field(p, fe_clone(p, target), true, op)
+        let has: u32 = coalesce_field(p, fortree.clone_place(par_tree(p), target), true, op)
         // The guard carries the operator as its field name so that the checker
         // can reject a non-Option target in the user's words (optsugar.fi).
         var w: [u8; 3] = "??="
@@ -2679,7 +2950,7 @@ fn fill_stmt(p: *mut Parser, target: u32) -> u32 {
         let empty: u32 = ast.expr_new(b, ast.E_UN, U_NOT, has, 0, 0)
         ast.expr_pos_set(b, empty, pos)
         var args: Vec[u32] = vec_new[u32]()
-        vec_push[u32](&args, fe_clone(p, target))
+        vec_push[u32](&args, fortree.clone_place(par_tree(p), target))
         vec_push[u32](&args, value)
         let stored: u32 = marker_call(p, (&w[0]) as u64, 3, &args, pos)
         vec_free[u32](&args)
@@ -4256,6 +4527,37 @@ fn interp_text(p: *mut Parser, chain: u32, io_nr: u32, k: usize, of: usize, to: 
     }
 }
 
+// A format spec holds a field inside a field (`{x:{{w}}}`).
+fn spec_nests_twice(p: *mut Parser, k: usize, from: usize, to: usize) -> bool {
+    var i: usize = fspec_split(p, k, from, to)
+    var depth: i32 = 0
+    while i < to {
+        let c: u8 = lexer.lex_lit_byte(lx(p), k, i)
+        if c == '{' {
+            depth = depth + 1
+        } else if c == '}' {
+            depth = depth - 1
+        }
+        if depth > 1 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// `x.debug()` as a tree node.
+fn debug_call(p: *mut Parser, receiver: u32) -> u32 {
+    unsafe {
+        var name: [u8; 5] = "debug"
+        let it: *mut intern.Interner = lexer.lex_names(lx(p))
+        let nr: u32 = intern.intern_number(it, (&name[0]) as u64, 5) as u32
+        let off: u32 = ast.child_start(par_tree(p))
+        ast.child_add(par_tree(p), receiver)
+        return ast.expr_new(par_tree(p), ast.E_CALL, method_call_name(p, nr), off, 1, 0)
+    }
+}
+
 // r665 -- index of the spec colon in lit bytes [from, to): the first `:`
 // outside brackets, quotes and `::`; `to` when there is none.
 fn fspec_split(p: *mut Parser, k: usize, from: usize, to: usize) -> usize {
@@ -4264,19 +4566,16 @@ fn fspec_split(p: *mut Parser, k: usize, from: usize, to: usize) -> usize {
     while i < to {
         let c: u32 = lexer.lex_lit_byte(lx(p), k, i) as u32
         if c == 34 {
-            i = i + 1
-            while i < to && (lexer.lex_lit_byte(lx(p), k, i) as u32) != 34 {
-                if (lexer.lex_lit_byte(lx(p), k, i) as u32) == 92 {
-                    i = i + 1
-                }
-                i = i + 1
+            let body: u64 = lexer.lex_lit_ptr(lx(p), k)
+            i = holes.literal_end(body, to, i, holes.opens_fstring(body, to, i))
+            if i == holes.NO_END {
+                return to
             }
-            i = i + 1
             continue
         }
-        if c == 40 || c == 91 {
+        if c == 40 || c == 91 || c == 123 {
             depth = depth + 1
-        } else if c == 41 || c == 93 {
+        } else if c == 41 || c == 93 || c == 125 {
             depth = depth - 1
         } else if c == 58 && depth == 0 {
             if i + 1 < to && (lexer.lex_lit_byte(lx(p), k, i + 1) as u32) == 58 {
@@ -4633,14 +4932,12 @@ fn expr_in_fragment(p: *mut Parser, l2: *mut lexer.Lexer, whole: *mut bool) -> u
         let saved_n: usize = (*p).n
         let saved_parens: usize = (*p).parens
         let saved_no_slit: usize = (*p).no_slit
-        let saved_interp: u32 = (*p).interp
         (*p).foreign = par_tree(p) as u64
         (*p).lx = l2 as u64
         (*p).pos = 0
         (*p).n = lexer.lex_count(l2)
         (*p).parens = 0
         (*p).no_slit = 0
-        (*p).interp = 1
         let e: u32 = inner_expr(p)
         if !actual(p, A_EOF) && (*p).err == 0 {
             var ip6: [u8; 51] = "expected exactly one expression in an interpolation"
@@ -4653,7 +4950,6 @@ fn expr_in_fragment(p: *mut Parser, l2: *mut lexer.Lexer, whole: *mut bool) -> u
         (*p).n = saved_n
         (*p).parens = saved_parens
         (*p).no_slit = saved_no_slit
-        (*p).interp = saved_interp
         return e
     }
 }
@@ -4705,7 +5001,7 @@ fn interp_sub(p: *mut Parser, k: usize, of: usize, to: usize) -> u32 {
             return ast.NOTHING
         }
         // The copy shares everything that expressions need (tree, registries,
-        // modules, local names); `interp = 1` blocks nesting.
+        // modules, local names).
         // The tree is shared THROUGH `foreign`: in root mode (foreign == 0, the
         // dump tools) `par_tree` would otherwise point at the COPY's own tree --
         // the expression nodes would sit in a stack frame and be dead after the
@@ -4733,7 +5029,11 @@ fn interp_expr(p: *mut Parser, chain: u32, io_nr: u32, k: usize, of: usize, to_a
         var spec: u64 = 0
         var fr: FSpecF = FSpecF { wa: 0, wb: 0, pa: 0, pb: 0, code: 0, from: 0 }
         let colon: usize = fspec_split(p, k, of, to_all)
-        if colon < to_all {
+        // `{x:?}` shows `x.debug()`, the method `derive(Debug)` writes.
+        let debug: bool = colon + 2 == to_all && lexer.lex_lit_byte(lx(p), k, colon + 1) == '?'
+        if debug {
+            to = colon
+        } else if colon < to_all {
             to = colon
             has_spec = true
             if !fspec_parse(p, k, colon + 1, to_all, &spec, &fr) {
@@ -4764,9 +5064,12 @@ fn interp_expr(p: *mut Parser, chain: u32, io_nr: u32, k: usize, of: usize, to_a
             has_spec = true
         }
         to = conv_to
-        let e: u32 = interp_sub(p, k, of, to)
+        var e: u32 = interp_sub(p, k, of, to)
         if e == ast.NOTHING {
             return chain
+        }
+        if debug {
+            e = debug_call(p, e)
         }
         let it: *mut intern.Interner = lexer.lex_names(lx(p))
         // ROUND 70 -- NO `as i64` any more. Which builder step is right depends
@@ -4856,13 +5159,6 @@ fn interpolation_core(p: *mut Parser) -> u32 {
         let k: usize = tok_nr(p, 0) as usize
         let n: usize = lexer.lex_lit_len(lx(p), k)
         let it: *mut intern.Interner = lexer.lex_names(lx(p))
-        if (*p).interp > 0 {
-            // An f"..." inside the expression of an f"..." -- not yet (round 39).
-            var ip1: [u8; 77] = "nested interpolation: an f\"...\" inside the expression of an f\"...\" is not yet"
-            complain_text(p, at_pos(p, 0), tok_span(p), (&ip1[0]) as u64, 77)
-            next_bump(p)
-            return ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, 0)
-        }
         var io_t: [u8; 8] = "__std_io"
         let io_nr: u32 = intern.intern_number(it, (&io_t[0]) as u64, 8) as u32
         if !is_module(p, io_nr) {
@@ -4904,63 +5200,15 @@ fn interpolation_core(p: *mut Parser) -> u32 {
             if i > text_of {
                 chain = interp_text(p, chain, io_nr, k, text_of, i)
             }
-            var j: usize = i + 1
-            var closed: bool = false
-            var depth: i32 = 0
-            var in_spec: bool = false
-            var nest: bool = false
-            while j < n {
-                let b2: u32 = lexer.lex_lit_byte(lx(p), k, j) as u32
-                if b2 == 34 {
-                    // r664: a nested text literal is skipped as a whole (it may hold braces)
-                    j = j + 1
-                    while j < n && (lexer.lex_lit_byte(lx(p), k, j) as u32) != 34 {
-                        if (lexer.lex_lit_byte(lx(p), k, j) as u32) == 92 {
-                            j = j + 1
-                        }
-                        j = j + 1
-                    }
-                    j = j + 1
-                    continue
-                }
-                if !in_spec {
-                    if b2 == 40 || b2 == 91 {
-                        depth = depth + 1
-                    } else if b2 == 41 || b2 == 93 {
-                        depth = depth - 1
-                    } else if b2 == 58 && depth == 0 {
-                        if j + 1 < n && (lexer.lex_lit_byte(lx(p), k, j + 1) as u32) == 58 {
-                            j = j + 2
-                            continue
-                        }
-                        in_spec = true
-                    }
-                }
-                if b2 == 123 {
-                    // r699: one level of nested `{w}` / `{p}` fields in the spec only
-                    if in_spec && !nest {
-                        nest = true
-                        j = j + 1
-                        continue
-                    }
-                    var ip4: [u8; 63] = "unbalanced brace in an interpolation: '{' inside the expression"
-                    complain_text(p, at_pos(p, 0), tok_span(p), (&ip4[0]) as u64, 63)
-                    break
-                }
-                if b2 == 125 {
-                    if nest {
-                        nest = false
-                        j = j + 1
-                        continue
-                    }
-                    closed = true
-                    break
-                }
-                j = j + 1
-            }
-            if !closed {
+            let j: usize = holes.hole_end(lexer.lex_lit_ptr(lx(p), k), n, i)
+            if j == holes.NO_END {
                 var ip5: [u8; 53] = "unbalanced brace in an interpolation: '{' without '}'"
                 complain_text(p, at_pos(p, 0), tok_span(p), (&ip5[0]) as u64, 53)
+                break
+            }
+            if spec_nests_twice(p, k, i + 1, j) {
+                var ip4: [u8; 63] = "unbalanced brace in an interpolation: '{' inside the expression"
+                complain_text(p, at_pos(p, 0), tok_span(p), (&ip4[0]) as u64, 63)
                 break
             }
             chain = interp_expr(p, chain, io_nr, k, i + 1, j)
@@ -5054,6 +5302,26 @@ fn paren_close(p: *mut Parser) -> bool {
     unsafe {
         var cx7: [u8; 34] = "after the parenthesized expression"
         return expect_in(p, A_RPAREN, (&cx7[0]) as u64, 34)
+    }
+}
+
+// `(a..b)` as a value: the start of a chain (std.iter). Called behind `( a`.
+#[no_inline]
+fn range_value(p: *mut Parser, from: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = par_tree(p)
+        let it: *mut intern.Interner = lexer.lex_names(lx(p))
+        next_bump(p)
+        if actual(p, A_ASSIGN) && continues_dd(p) { complain(p) }
+        let to: u32 = inner_expr(p)
+        var cx: [u8; 26] = "after the end of the range"
+        expect_in(p, A_RPAREN, (&cx[0]) as u64, 26)
+        var w: [u8; 10] = "iter_range"
+        var args: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&args)
+        vec_push[u32](&args, from)
+        vec_push[u32](&args, to)
+        return fortree.call(b, fortree.name(it, (&w[0]) as u64, 10), &args, ast.expr_pos(b, from))
     }
 }
 
@@ -5403,6 +5671,10 @@ fn ident_primary(p: *mut Parser) -> u32 {
         // `x = kind` followed by a line that starts with `(*p).f = 0` is
         // a plain value, and a parameter `kind` must still hide the
         // function `kind` there.
+        let hidden: u32 = localfn.lf_lookup(&(*p).lf, nr)
+        if hidden != localfn.LF_NONE {
+            return ast.expr_new(par_tree(p), ast.E_ID, hidden, 0, 0, 0)
+        }
         let q: u32 = maybe_qualified(p, nr, !(next(p) && actual(p, A_LPAREN)))
         if actual(p, A_LBRACE) && (*p).no_slit == 0 {
             return struct_literal(p, q)
@@ -5435,8 +5707,10 @@ fn basic_expr_at(p: *mut Parser) -> u32 {
         }
         if a == A_INT {
             let v: u64 = number(p)
+            // field `a`: 1 = written as a character literal, so it may be a `char`
+            let written_as_char: u32 = tok_nr(p, 0)
             next_bump(p)
-            return ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, v)
+            return ast.expr_new(par_tree(p), ast.E_INT, written_as_char, 0, 0, v)
         }
         if a == A_FLOAT {
             let v: u64 = number(p)
@@ -5474,6 +5748,9 @@ fn basic_expr_at(p: *mut Parser) -> u32 {
             // (parser.rs, ast::TUPLE_LIT).
             if actual(p, A_COMMA) {
                 return tuple_literal(p, e)
+            }
+            if actual(p, A_DOTDOT) {
+                return range_value(p, e)
             }
             paren_close(p)
             return e
@@ -5538,6 +5815,130 @@ fn block_in(p: *mut Parser, ctx: u64, ctx_n: usize) -> u32 {
     return block_core(p, ctx, ctx_n, false)
 }
 
+// The statements of a block up to its '}'.
+fn block_stmts(p: *mut Parser, own: *mut Vec[u32], single: bool) {
+    unsafe {
+        var taken: bool = false
+        while true {
+            if actual(p, A_RBRACE) || (single && taken) {
+                break
+            }
+            if at_end(p) {
+                var bx1: [u8; 36] = "expected '}' at the end of the block"
+                complain_found(p, (&bx1[0]) as u64, 36)
+                break
+            }
+            if eat(p, A_SEMI) {
+                continue
+            }
+            if (*p).err > 0 {
+                break
+            }
+            let before: usize = (*p).pos
+            let s: u32 = stmt(p)
+            taken = true
+            // The hidden text segments of an interpolation go BEFORE the
+            // statement that contains it (round 39).
+            var hi: usize = 0
+            while hi < vec_len[u32](&(*p).hoist) {
+                vec_push[u32](own, vec_at[u32](&(*p).hoist, hi))
+                hi = hi + 1
+            }
+            vec_clear[u32](&(*p).hoist)
+            // r725: the `?` statements stand in front of the statement as well
+            var qj: usize = 0
+            while qj < vec_len[u32](&(*p).qpre) {
+                vec_push[u32](own, vec_at[u32](&(*p).qpre, qj))
+                qj = qj + 1
+            }
+            vec_clear[u32](&(*p).qpre)
+            vec_push[u32](own, s)
+            // ROUND TUPLES: the bindings of `let (a, b) = ..` follow it
+            var ai: usize = 0
+            while ai < vec_len[u32](&(*p).after) {
+                vec_push[u32](own, vec_at[u32](&(*p).after, ai))
+                ai = ai + 1
+            }
+            vec_clear[u32](&(*p).after)
+            if (*p).pos == before {
+                next_bump(p)
+            }
+            if (*p).head.pat != ast.NOTHING {
+                if single {
+                    refuse_pending_pattern(p)
+                } else {
+                    nest_pending(p, own)
+                }
+                break
+            }
+        }
+    }
+}
+
+// Everything behind a pattern `let` belongs to the arm of its pattern.
+fn nest_pending(p: *mut Parser, own: *mut Vec[u32]) {
+    unsafe {
+        var head: PatternHead = (*p).head
+        (*p).head.pat = ast.NOTHING
+        var rest: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&rest)
+        block_stmts(p, &rest, false)
+        vec_push[u32](own, patstmt.nest_rest(p, &head, &rest, at_pos(p, 0)))
+    }
+}
+
+// A pattern `let` outside a block has nothing to cover.
+fn refuse_pending_pattern(p: *mut Parser) {
+    unsafe {
+        if (*p).head.pat == ast.NOTHING {
+            return
+        }
+        var t: [u8; 46] = "a 'let' with a pattern needs a block around it"
+        complain_text(p, (*p).head.pos, 3, (&t[0]) as u64, 46)
+        (*p).head.pat = ast.NOTHING
+    }
+}
+
+fn pattern_pending_set(p: *mut Parser, head: PatternHead) {
+    unsafe { (*p).head = head }
+}
+
+fn block_new_of(p: *mut Parser, stmts: *mut Vec[u32], end: u64) -> u32 {
+    let b: *mut ast.Tree = par_tree(p)
+    unsafe {
+        let off: u32 = vec_len[u32](&(*b).slist) as u32
+        var i: usize = 0
+        while i < vec_len[u32](stmts) {
+            vec_push[u32](&(*b).slist, vec_at[u32](stmts, i))
+            i = i + 1
+        }
+        let block: u32 = ast.block_new(b, off, vec_len[u32](stmts) as u32)
+        ast.block_end_set(b, block, end)
+        return block
+    }
+}
+
+fn kind_ahead(p: *mut Parser, k: usize) -> u32 {
+    unsafe {
+        if (*p).pos + k >= (*p).n {
+            return 4294967295
+        }
+        return lexer.lex_kind(lx(p), (*p).pos + k)
+    }
+}
+
+// `?` may not be used (`while let` head); `enter` false leaves such a place.
+fn no_q_step(p: *mut Parser, enter: bool) {
+    unsafe {
+        if enter { (*p).no_q = (*p).no_q + 1 } else { (*p).no_q = (*p).no_q - 1 }
+    }
+}
+fn loop_step(p: *mut Parser, enter: bool) {
+    unsafe {
+        if enter { (*p).loop_depth = (*p).loop_depth + 1 } else { (*p).loop_depth = (*p).loop_depth - 1 }
+    }
+}
+
 // `single`: the body of a match arm without braces -- exactly one statement.
 fn block_core(p: *mut Parser, ctx: u64, ctx_n: usize, single: bool) -> u32 {
     unsafe {
@@ -5545,6 +5946,7 @@ fn block_core(p: *mut Parser, ctx: u64, ctx_n: usize, single: bool) -> u32 {
             return ast.block_new(par_tree(p), 0, 0)
         }
         loc_on(p)
+        let lf_scope: usize = localfn.lf_mark(&(*p).lf)
         // The statement numbers are collected first and moved into `slist` only
         // at the end -- nested blocks would otherwise cut in between.
         var own: Vec[u32] = vec_new[u32]()
@@ -5572,51 +5974,11 @@ fn block_core(p: *mut Parser, ctx: u64, ctx_n: usize, single: bool) -> u32 {
             oh = oh + 1
         }
         vec_clear[u32](&(*p).hoist)
-        var taken: bool = false
-        while true {
-            if actual(p, A_RBRACE) || (single && taken) {
-                break
-            }
-            if at_end(p) {
-                var bx1: [u8; 36] = "expected '}' at the end of the block"
-                complain_found(p, (&bx1[0]) as u64, 36)
-                break
-            }
-            if eat(p, A_SEMI) {
-                continue
-            }
-            if (*p).err > 0 {
-                break
-            }
-            let before: usize = (*p).pos
-            let s: u32 = stmt(p)
-            taken = true
-            // The hidden text segments of an interpolation go BEFORE the
-            // statement that contains it (round 39).
-            var hi: usize = 0
-            while hi < vec_len[u32](&(*p).hoist) {
-                vec_push[u32](&own, vec_at[u32](&(*p).hoist, hi))
-                hi = hi + 1
-            }
-            vec_clear[u32](&(*p).hoist)
-            // r725: the `?` statements stand in front of the statement as well
-            var qj: usize = 0
-            while qj < vec_len[u32](&(*p).qpre) {
-                vec_push[u32](&own, vec_at[u32](&(*p).qpre, qj))
-                qj = qj + 1
-            }
-            vec_clear[u32](&(*p).qpre)
-            vec_push[u32](&own, s)
-            // ROUND TUPLES: the bindings of `let (a, b) = ..` follow it
-            var ai: usize = 0
-            while ai < vec_len[u32](&(*p).after) {
-                vec_push[u32](&own, vec_at[u32](&(*p).after, ai))
-                ai = ai + 1
-            }
-            vec_clear[u32](&(*p).after)
-            if (*p).pos == before {
-                next_bump(p)
-            }
+        // the pattern of a `for` head covers the whole body
+        if !single && (*p).head.pat != ast.NOTHING {
+            nest_pending(p, &own)
+        } else {
+            block_stmts(p, &own, single)
         }
         // ROUND 79: the closing brace is where the frame of this block dies --
         // the escape analysis has to name that place.
@@ -5624,17 +5986,10 @@ fn block_core(p: *mut Parser, ctx: u64, ctx_n: usize, single: bool) -> u32 {
         if !single {
             eat(p, A_RBRACE)
         }
-        let off: u32 = vec_len[u32](&(*par_tree(p)).slist) as u32
-        var i: usize = 0
-        while i < vec_len[u32](&own) {
-            vec_push[u32](&(*par_tree(p)).slist, vec_at[u32](&own, i))
-            i = i + 1
-        }
-        let len: u32 = vec_len[u32](&own) as u32
+        let bi: u32 = block_new_of(p, &own, closing)
         vec_free[u32](&own)
         loc_off(p)
-        let bi: u32 = ast.block_new(par_tree(p), off, len)
-        ast.block_end_set(par_tree(p), bi, closing)
+        localfn.lf_release(&(*p).lf, lf_scope)
         vec_clear[u32](&(*p).hoist)
         var oi: usize = 0
         while oi < vec_len[u32](&outer_hoist) {
@@ -5920,7 +6275,11 @@ fn let_stmt(p: *mut Parser) -> u32 {
         if actual(p, A_KWVAR) {
             kind_s = ast.S_VAR
         }
+        let kpos: u64 = at_pos(p, 0)
         next_bump(p)
+        if patstmt.at_pattern_head(p) {
+            return patstmt.let_pattern(p, kind_s, kpos)
+        }
         // ROUND TUPLES -- `let (a, b) = f()`
         if actual(p, A_LPAREN) {
             return let_tuple(p, kind_s)
@@ -5936,6 +6295,12 @@ fn let_stmt(p: *mut Parser) -> u32 {
             return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
         }
         let name: u32 = tok_nr(p, 0)
+        if localfn.lf_lookup(&(*p).lf, name) != localfn.LF_NONE {
+            var s1: [u8; 1] = "'"
+            var s2: [u8; 41] = "' is already the name of a local function"
+            complain_named(p, at_pos(p, 0), tok_span(p), (&s1[0]) as u64, 1, name,
+                (&s2[0]) as u64, 41, NONE, 0, 0)
+        }
         next_bump(p)
         rp_shadow(p, name)
         var t: u32 = ast.NOTHING
@@ -6089,56 +6454,6 @@ fn arm_body(p: *mut Parser, value: bool) -> u32 {
     }
 }
 
-// r719 (parser.rs::let_some_head) -- `let Some(<pat>) = <expr>` after `if` / `while`. Returns the
-// interned hidden name `__opt#<line>_<col>` (0 after an error) and sets `*scrut`; the pattern
-// bindings (reading `<hidden>.val`) are appended to `binds`.
-fn let_some_head(p: *mut Parser, hpos: u64, scrut: *mut u32, binds: *mut Vec[u32]) -> u32 {
-    unsafe {
-        let b: *mut ast.Tree = par_tree(p)
-        next_bump(p)
-        var sw: [u8; 4] = "Some"
-        if !actual(p, A_IDENT) || !intern.intern_equal(lexer.lex_names(lx(p)), tok_nr(p, 0), (&sw[0]) as u64, 4) {
-            complain(p)
-            return 0
-        }
-        next_bump(p)
-        if !expect(p, A_LPAREN) {
-            return 0
-        }
-        var enc: Vec[u32] = vec_new[u32]()
-        if !tuple_pattern(p, &enc) {
-            vec_free[u32](&enc)
-            return 0
-        }
-        if !expect(p, A_RPAREN) || !expect(p, A_ASSIGN) {
-            vec_free[u32](&enc)
-            return 0
-        }
-        var si: usize = 0
-        while si < vec_len[u32](&enc) {
-            if vec_at[u32](&enc, si) == 0 {
-                rp_shadow(p, vec_at[u32](&enc, si + 1))
-            }
-            si = si + 2
-        }
-        *scrut = cond_expr(p)
-        rt.buf_clear(&(*p).scratch)
-        var hw: [u8; 6] = "__opt#"
-        rt.buf_push_bytes(&(*p).scratch, (&hw[0]) as u64, 6)
-        rt.buf_push_dec_u64(&(*p).scratch, ast.pos_line(hpos) as u64)
-        rt.buf_push(&(*p).scratch, 95 as u8)
-        rt.buf_push_dec_u64(&(*p).scratch, ast.pos_col(hpos) as u64)
-        let tmp: u32 = intern.intern_number(lexer.lex_names(lx(p)), rt.buf_ptr(&(*p).scratch),
-            rt.buf_len(&(*p).scratch)) as u32
-        let val: u32 = opt_field(p, tmp, false, hpos)
-        loc_on(p)
-        var cur: usize = 0
-        bind_pat(p, &enc, &cur, val, binds)
-        vec_free[u32](&enc)
-        return tmp
-    }
-}
-
 // `<tmp>.has` / `<tmp>.val` as an expression node.
 fn opt_field(p: *mut Parser, tmp: u32, is_has: bool, hpos: u64) -> u32 {
     unsafe {
@@ -6164,7 +6479,7 @@ fn if_stmt(p: *mut Parser) -> u32 {
         let hpos: u64 = at_pos(p, 0)
         next_bump(p)
         if actual(p, A_KWLET) {
-            return if_let(p, hpos)
+            return patstmt.if_let(p, hpos)
         }
         let cond: u32 = cond_expr(p)
         var cx26: [u8; 27] = "after the condition of 'if'"
@@ -6184,97 +6499,12 @@ fn if_stmt(p: *mut Parser) -> u32 {
     }
 }
 
-// `if let Some(p) = e { A } else { B }` -> `{ let __opt#L_C = e; if __opt#L_C.has { <binds> A } else { B } }`
-fn if_let(p: *mut Parser, hpos: u64) -> u32 {
-    unsafe {
-        let b: *mut ast.Tree = par_tree(p)
-        var binds: Vec[u32] = vec_new[u32]()
-        var scrut: u32 = 0
-        let tmp: u32 = let_some_head(p, hpos, &scrut, &binds)
-        if tmp == 0 {
-            vec_free[u32](&binds)
-            return ast.stmt_new(b, ast.S_BREAK, 0, 0, 0, 0)
-        }
-        var bi: usize = 0
-        while bi < vec_len[u32](&binds) {
-            vec_push[u32](&(*p).pre_list, vec_at[u32](&binds, bi))
-            bi = bi + 1
-        }
-        vec_free[u32](&binds)
-        var cx24: [u8; 31] = "after the condition of 'if let'"
-        let then: u32 = block_in(p, (&cx24[0]) as u64, 31)
-        loc_off(p)
-        var els: u32 = ast.NOTHING
-        if actual(p, A_KWELSE) {
-            next_bump(p)
-            if actual(p, A_KWIF) {
-                els = stmt_no_pre(p)
-            } else {
-                var cx23: [u8; 12] = "after 'else'"
-                let eb: u32 = block_in(p, (&cx23[0]) as u64, 12)
-                els = ast.stmt_new(b, ast.S_BLOCK, eb, 0, 0, 0)
-            }
-        }
-        let cond: u32 = opt_field(p, tmp, true, hpos)
-        let hidden: u32 = ast.stmt_new(b, ast.S_LET, tmp, ast.NOTHING, scrut, 0)
-        let ifs: u32 = ast.stmt_new(b, ast.S_IF, cond, then, els, 0)
-        let off: u32 = vec_len[u32](&(*b).slist) as u32
-        vec_push[u32](&(*b).slist, hidden)
-        vec_push[u32](&(*b).slist, ifs)
-        let blk: u32 = ast.block_new(b, off, 2)
-        ast.block_end_set(b, blk, ast.block_end(b, then))
-        return ast.stmt_new(b, ast.S_BLOCK, blk, 0, 0, 0)
-    }
-}
-
-// `while let Some(p) = e { A }` -> `while true { let __opt#L_C = e; if !__opt#L_C.has { break }; <binds> A }`
-fn while_let(p: *mut Parser, hpos: u64) -> u32 {
-    unsafe {
-        let b: *mut ast.Tree = par_tree(p)
-        var binds: Vec[u32] = vec_new[u32]()
-        var scrut: u32 = 0
-        (*p).no_q = (*p).no_q + 1
-        let tmp: u32 = let_some_head(p, hpos, &scrut, &binds)
-        (*p).no_q = (*p).no_q - 1
-        if tmp == 0 {
-            vec_free[u32](&binds)
-            return ast.stmt_new(b, ast.S_BREAK, 0, 0, 0, 0)
-        }
-        let hidden: u32 = ast.stmt_new(b, ast.S_LET, tmp, ast.NOTHING, scrut, 0)
-        let has: u32 = opt_field(p, tmp, true, hpos)
-        let not: u32 = ast.expr_new(b, ast.E_UN, U_NOT, has, 0, 0)
-        pos_default(p, not, hpos)
-        let brk: u32 = ast.stmt_new(b, ast.S_BREAK, 0, 0, 0, 0)
-        let boff: u32 = vec_len[u32](&(*b).slist) as u32
-        vec_push[u32](&(*b).slist, brk)
-        let bblk: u32 = ast.block_new(b, boff, 1)
-        ast.block_end_set(b, bblk, hpos)
-        let ifs: u32 = ast.stmt_new(b, ast.S_IF, not, bblk, ast.NOTHING, 0)
-        vec_push[u32](&(*p).pre_list, hidden)
-        vec_push[u32](&(*p).pre_list, ifs)
-        var bi: usize = 0
-        while bi < vec_len[u32](&binds) {
-            vec_push[u32](&(*p).pre_list, vec_at[u32](&binds, bi))
-            bi = bi + 1
-        }
-        vec_free[u32](&binds)
-        (*p).loop_depth = (*p).loop_depth + 1
-        var cx43: [u8; 34] = "after the condition of 'while let'"
-        let body: u32 = block_in(p, (&cx43[0]) as u64, 34)
-        (*p).loop_depth = (*p).loop_depth - 1
-        loc_off(p)
-        let t: u32 = ast.expr_new(b, ast.E_BOOL, 1, 0, 0, 0)
-        pos_default(p, t, hpos)
-        return ast.stmt_new(b, ast.S_WHILE, t, body, 0, 0)
-    }
-}
-
 fn while_stmt(p: *mut Parser) -> u32 {
     unsafe {
         let hpos: u64 = at_pos(p, 0)
         next_bump(p)
         if actual(p, A_KWLET) {
-            return while_let(p, hpos)
+            return patstmt.while_let(p, hpos)
         }
         (*p).no_q = (*p).no_q + 1
         let cond: u32 = cond_expr(p)
@@ -6287,126 +6517,25 @@ fn while_stmt(p: *mut Parser) -> u32 {
     }
 }
 
-// ROUND REF4 (foreach.rs) -- may the array expression be evaluated twice? A
-// name, a field path, `*p`, or an index by a name / number.
-fn fe_place_ok(p: *mut Parser, e: u32) -> bool {
-    let b: *mut ast.Tree = par_tree(p)
-    let k: u32 = ast.e_kind(b, e)
-    if k == ast.E_ID {
-        return true
-    }
-    if k == ast.E_FIELD {
-        return fe_place_ok(p, ast.e_a(b, e))
-    }
-    if k == ast.E_UN && ast.e_a(b, e) == U_DEREF {
-        return fe_place_ok(p, ast.e_b(b, e))
-    }
-    if k == ast.E_IDX {
-        let ik: u32 = ast.e_kind(b, ast.e_b(b, e))
-        return fe_place_ok(p, ast.e_a(b, e)) && (ik == ast.E_ID || ik == ast.E_INT)
-    }
-    return false
-}
-
-// A copy of such a place with fresh node numbers.
-fn fe_clone(p: *mut Parser, e: u32) -> u32 {
-    let b: *mut ast.Tree = par_tree(p)
-    let k: u32 = ast.e_kind(b, e)
-    var n: u32 = e
-    if k == ast.E_ID {
-        n = ast.expr_new(b, ast.E_ID, ast.e_a(b, e), 0, 0, 0)
-    } else if k == ast.E_INT {
-        n = ast.expr_new(b, ast.E_INT, ast.e_a(b, e), ast.e_b(b, e), ast.e_c(b, e), ast.e_number(b, e))
-    } else if k == ast.E_FIELD {
-        let base: u32 = fe_clone(p, ast.e_a(b, e))
-        n = ast.expr_new(b, ast.E_FIELD, base, ast.e_b(b, e), 0, 0)
-    } else if k == ast.E_UN {
-        let inner: u32 = fe_clone(p, ast.e_b(b, e))
-        n = ast.expr_new(b, ast.E_UN, ast.e_a(b, e), inner, 0, 0)
-    } else if k == ast.E_IDX {
-        let base2: u32 = fe_clone(p, ast.e_a(b, e))
-        let idx: u32 = fe_clone(p, ast.e_b(b, e))
-        n = ast.expr_new(b, ast.E_IDX, base2, idx, 0, 0)
-    }
-    if n != e {
-        ast.expr_pos_set(b, n, ast.expr_pos(b, e))
-    }
-    return n
-}
-
-// `for name in arr { body }` becomes
-//     for __each#L_C in 0 as usize..__each_len(arr) { let name = arr[__each#L_C]; body }
-fn for_each(p: *mut Parser, name: u32, arr: u32, fpos: u64, npos: u64, comp: bool) -> u32 {
+// `for name in source { body }`: a marker loop, `forloop.fi` rewrites it once the type of the
+// source is known (twin of compiler/src/forloop/head.rs). `head`: the pattern over `name`.
+fn for_name(p: *mut Parser, name: u32, source: u32, fpos: u64, npos: u64, comp: bool,
+    head: *mut PatternHead) -> u32 {
     unsafe {
         let b: *mut ast.Tree = par_tree(p)
-        // The loop reads the sequence twice: anything but a place (a call, a
-        // literal) is bound once around the loop first.
-        if !fe_place_ok(p, arr) {
-            return for_temporary(p, name, arr, fpos, npos, comp)
-        }
         let it: *mut intern.Interner = lexer.lex_names(lx(p))
-        rt.buf_clear(&(*p).scratch)
-        var hw: [u8; 7] = "__each#"
-        rt.buf_push_bytes(&(*p).scratch, (&hw[0]) as u64, 7)
-        rt.buf_push_dec_u64(&(*p).scratch, ast.pos_line(fpos) as u64)
-        rt.buf_push(&(*p).scratch, 95 as u8)
-        rt.buf_push_dec_u64(&(*p).scratch, ast.pos_col(fpos) as u64)
-        let idx_nr: u32 = intern.intern_number(it, rt.buf_ptr(&(*p).scratch),
-            rt.buf_len(&(*p).scratch)) as u32
-        var lw: [u8; 10] = "__each_len"
-        let len_nr: u32 = intern.intern_number(it, (&lw[0]) as u64, 10) as u32
-        let arr_len: u32 = fe_clone(p, arr)
-        var tmp: Vec[u32] = vec_new[u32]()
-        vec_push[u32](&tmp, arr_len)
-        let off: u32 = list_store(p, &tmp)
-        vec_free[u32](&tmp)
-        let len_call: u32 = ast.expr_new(b, ast.E_CALL, len_nr, off, 1, 0)
-        let lit: u32 = ast.expr_new(b, ast.E_INT, 0, 0, 0, 0)
-        var uw: [u8; 5] = "usize"
-        let un: u32 = intern.intern_number(it, (&uw[0]) as u64, 5) as u32
-        let uty: u32 = ast.ty_new(b, ast.T_NAME, un, 0)
-        let zero: u32 = ast.expr_new(b, ast.E_AS, lit, uty, 0, 0)
-        let apos: u64 = ast.expr_pos(b, arr)
-        pos_default(p, len_call, apos)
-        pos_default(p, lit, apos)
-        pos_default(p, zero, apos)
-        // r664: indexing=false -- the hidden counter walks any sequence behind a reference parameter
-        let base: u32 = rp_base(p, fe_clone(p, arr), false)
-        let at: u32 = ast.expr_new(b, ast.E_ID, idx_nr, 0, 0, 0)
-        pos_default(p, at, npos)
-        let elem: u32 = ast.expr_new(b, ast.E_IDX, base, at, 0, 0)
-        pos_default(p, elem, apos)
+        // indexing=false: a marker walks its source where it is (`for x in a` means `*a`)
+        let walked: u32 = rp_base(p, source, false)
         rp_shadow(p, name)
-        let bind: u32 = ast.stmt_new(b, ast.S_LET, name, ast.NOTHING, elem, 0)
-        ast.stmt_pos_set(b, bind, npos)
+        let item: u32 = fortree.item_read(b, it, 0, fpos, npos)
+        let bind: u32 = fortree.let_stmt(b, ast.S_LET, name, item, npos)
         loc_on(p)
         loc_add(p, name)
-        loc_add(p, idx_nr)
         (*p).pre_stmt = bind
-        let body: u32 = block_c(p, comp)
+        let body: u32 = block_c(p, comp, head)
         (*p).pre_stmt = ast.NOTHING
         loc_off(p)
-        return ast.stmt_new(b, ast.S_FOR, idx_nr, zero, len_call, body)
-    }
-}
-
-// `{ let __seq = arr; for name in __seq { body } }` (twin of foreach.rs::over_temporary).
-fn for_temporary(p: *mut Parser, name: u32, arr: u32, fpos: u64, npos: u64, comp: bool) -> u32 {
-    unsafe {
-        let b: *mut ast.Tree = par_tree(p)
-        let tmp: u32 = hidden_name(p, 's', fpos)
-        let apos: u64 = ast.expr_pos(b, arr)
-        let bind: u32 = ast.stmt_new(b, ast.S_LET, tmp, ast.NOTHING, arr, 0)
-        ast.stmt_pos_set(b, bind, apos)
-        loc_add(p, tmp)
-        let walk: u32 = for_each(p, name, update_read(p, tmp, apos), fpos, npos, comp)
-        ast.stmt_pos_set(b, walk, fpos)
-        let off: u32 = vec_len[u32](&(*b).slist) as u32
-        vec_push[u32](&(*b).slist, bind)
-        vec_push[u32](&(*b).slist, walk)
-        let blk: u32 = ast.block_new(b, off, 2)
-        ast.block_end_set(b, blk, fpos)
-        return ast.stmt_new(b, ast.S_BLOCK, blk, 0, 0, 0)
+        return fortree.marker(b, it, walked, body, fpos)
     }
 }
 
@@ -6434,21 +6563,45 @@ fn bind_pat(p: *mut Parser, enc: *mut Vec[u32], cur: *mut usize, init: u32, out:
 }
 
 // `v[__each#L_C]` of a clone of `arr`.
-fn fe_elem(p: *mut Parser, arr: u32, idx_nr: u32, apos: u64) -> u32 {
-    let b: *mut ast.Tree = par_tree(p)
-    let base: u32 = rp_base(p, fe_clone(p, arr), false)
-    let at: u32 = ast.expr_new(b, ast.E_ID, idx_nr, 0, 0, 0)
-    pos_default(p, at, apos)
-    let elem: u32 = ast.expr_new(b, ast.E_IDX, base, at, 0, 0)
-    pos_default(p, elem, apos)
-    return elem
+// `for (a, b) in source`. `enumerate(v)` / `zip(a, b)` yield no tuple value: each part of the
+// pattern then has an item of its own.
+fn builtin_head(p: *mut Parser, source: u32, two: bool) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = par_tree(p)
+        let it: *mut intern.Interner = lexer.lex_names(lx(p))
+        if ast.e_kind(b, source) != ast.E_CALL || !two { return false }
+        var ew: [u8; 9] = "enumerate"
+        var zw: [u8; 3] = "zip"
+        let n: u32 = ast.e_c(b, source)
+        let callee: u32 = ast.e_a(b, source)
+        return intern.intern_equal(it, callee, (&ew[0]) as u64, 9) && n == 1
+        || intern.intern_equal(it, callee, (&zw[0]) as u64, 3) && n == 2
+    }
 }
 
-// r666 / r708 (foreach.rs::build_pair) -- `for (a, b) in enumerate(v) { body }`,
-// `for (a, b) in zip(x, y) { body }` and `for (a, b) in vec_of_tuples { body }`:
-//     for __each#L_C in 0 as usize..__each_len(v) { let a = __each#L_C; let b = v[__each#L_C]; body }
-// zip walks to the shorter length: `if la < lb { la } else { lb }`. Any part may be a nested
-// pattern; without enumerate/zip the whole pattern belongs to the element.
+// The pattern bindings against the placeholders, and the source with references resolved.
+fn pair_items(p: *mut Parser, enc: *mut Vec[u32], source: u32, fpos: u64, walked: *mut u32, out: *mut Vec[u32]) {
+    unsafe {
+        let b: *mut ast.Tree = par_tree(p)
+        let it: *mut intern.Interner = lexer.lex_names(lx(p))
+        let apos: u64 = ast.expr_pos(b, source)
+        var cur: usize = 0
+        *walked = source
+        if builtin_head(p, source, vec_at[u32](enc, 1) == 2) {
+            for k in 0 as u32..ast.e_c(b, source) {
+                let slot: u32 = ast.e_b(b, source) + k
+                ast.child_set(b, slot, rp_base(p, ast.child_at(b, slot), false))
+            }
+            cur = 2
+            bind_pat(p, enc, &cur, fortree.item_read(b, it, 0, fpos, apos), out)
+            bind_pat(p, enc, &cur, fortree.item_read(b, it, 1, fpos, apos), out)
+        } else {
+            *walked = rp_base(p, source, false)
+            bind_pat(p, enc, &cur, fortree.item_read(b, it, 0, fpos, apos), out)
+        }
+    }
+}
+
 fn for_pair(p: *mut Parser, fpos: u64, comp: bool) -> u32 {
     unsafe {
         let b: *mut ast.Tree = par_tree(p)
@@ -6475,88 +6628,10 @@ fn for_pair(p: *mut Parser, fpos: u64, comp: bool) -> u32 {
             complain(p)
             return ast.stmt_new(b, ast.S_BREAK, 0, 0, 0, 0)
         }
-        let it: *mut intern.Interner = lexer.lex_names(lx(p))
-        var ew: [u8; 9] = "enumerate"
-        var zw: [u8; 3] = "zip"
-        let enum_nr: u32 = intern.intern_number(it, (&ew[0]) as u64, 9) as u32
-        let zip_nr: u32 = intern.intern_number(it, (&zw[0]) as u64, 3) as u32
-        let two: bool = vec_at[u32](&enc, 1) == 2
-        var is_enum: bool = false
-        var is_zip: bool = false
-        var arg0: u32 = src
-        var arg1: u32 = 0
-        if ast.e_kind(b, src) == ast.E_CALL && two {
-            let cnr: u32 = ast.e_a(b, src)
-            let coff: u32 = ast.e_b(b, src)
-            let ccount: u32 = ast.e_c(b, src)
-            if cnr == enum_nr && ccount == 1 {
-                is_enum = true
-                arg0 = ast.child_at(b, coff)
-            }
-            if cnr == zip_nr && ccount == 2 {
-                is_zip = true
-                arg0 = ast.child_at(b, coff)
-                arg1 = ast.child_at(b, coff + 1)
-            }
-        }
-        if !fe_place_ok(p, arg0) || (is_zip && !fe_place_ok(p, arg1)) {
-            vec_free[u32](&enc)
-            complain(p)
-            return ast.stmt_new(b, ast.S_BREAK, 0, 0, 0, 0)
-        }
-        rt.buf_clear(&(*p).scratch)
-        var hw: [u8; 7] = "__each#"
-        rt.buf_push_bytes(&(*p).scratch, (&hw[0]) as u64, 7)
-        rt.buf_push_dec_u64(&(*p).scratch, ast.pos_line(fpos) as u64)
-        rt.buf_push(&(*p).scratch, 95 as u8)
-        rt.buf_push_dec_u64(&(*p).scratch, ast.pos_col(fpos) as u64)
-        let idx_nr: u32 = intern.intern_number(it, rt.buf_ptr(&(*p).scratch),
-            rt.buf_len(&(*p).scratch)) as u32
-        var lw: [u8; 10] = "__each_len"
-        let len_nr: u32 = intern.intern_number(it, (&lw[0]) as u64, 10) as u32
-        let apos: u64 = ast.expr_pos(b, src)
-        var len_e: u32 = fe_len_call(p, len_nr, arg0, apos)
-        if is_zip {
-            let la: u32 = len_e
-            let lb: u32 = fe_len_call(p, len_nr, arg1, apos)
-            let la2: u32 = fe_len_call(p, len_nr, arg0, apos)
-            let lb2: u32 = fe_len_call(p, len_nr, arg1, apos)
-            let cond: u32 = ast.expr_new(b, ast.E_BIN, B_LT, la, lb, 0)
-            pos_default(p, cond, apos)
-            len_e = ast.expr_new(b, ast.E_IFEX, cond, la2, lb2, 0)
-            pos_default(p, len_e, apos)
-        }
-        let lit: u32 = ast.expr_new(b, ast.E_INT, 0, 0, 0, 0)
-        var uw: [u8; 5] = "usize"
-        let un: u32 = intern.intern_number(it, (&uw[0]) as u64, 5) as u32
-        let uty: u32 = ast.ty_new(b, ast.T_NAME, un, 0)
-        let zero: u32 = ast.expr_new(b, ast.E_AS, lit, uty, 0, 0)
-        pos_default(p, lit, apos)
-        pos_default(p, zero, apos)
-        // the value expressions first (they name the sequences OUTSIDE the body scope)
-        var e0: u32 = 0
-        var e1: u32 = 0
-        if is_enum {
-            e0 = ast.expr_new(b, ast.E_ID, idx_nr, 0, 0, 0)
-            pos_default(p, e0, apos)
-            e1 = fe_elem(p, arg0, idx_nr, apos)
-        } else if is_zip {
-            e0 = fe_elem(p, arg0, idx_nr, apos)
-            e1 = fe_elem(p, arg1, idx_nr, apos)
-        } else {
-            e0 = fe_elem(p, arg0, idx_nr, apos)
-        }
-        loc_on(p)
-        loc_add(p, idx_nr)
         var binds: Vec[u32] = vec_new[u32]()
-        var cur: usize = 0
-        if is_enum || is_zip {
-            cur = 2
-            bind_pat(p, &enc, &cur, e0, &binds)
-            bind_pat(p, &enc, &cur, e1, &binds)
-        } else {
-            bind_pat(p, &enc, &cur, e0, &binds)
-        }
+        var walked: u32 = src
+        loc_on(p)
+        pair_items(p, &enc, src, fpos, &walked, &binds)
         var bi: usize = 0
         while bi < vec_len[u32](&binds) {
             vec_push[u32](&(*p).pre_list, vec_at[u32](&binds, bi))
@@ -6564,23 +6639,11 @@ fn for_pair(p: *mut Parser, fpos: u64, comp: bool) -> u32 {
         }
         vec_free[u32](&binds)
         vec_free[u32](&enc)
-        let body: u32 = block_c(p, comp)
+        var head: PatternHead = PatternHead { pat: ast.NOTHING, tmp: 0, els: 0, pos: 0, els_pos: 0 }
+        let body: u32 = block_c(p, comp, &head)
         loc_off(p)
-        return ast.stmt_new(b, ast.S_FOR, idx_nr, zero, len_e, body)
+        return fortree.marker(b, lexer.lex_names(lx(p)), walked, body, fpos)
     }
-}
-
-// `__each_len(clone of arr)` as an expression node.
-fn fe_len_call(p: *mut Parser, len_nr: u32, arr: u32, apos: u64) -> u32 {
-    let b: *mut ast.Tree = par_tree(p)
-    let c: u32 = fe_clone(p, arr)
-    var tmp: Vec[u32] = vec_new[u32]()
-    vec_push[u32](&tmp, c)
-    let off: u32 = list_store(p, &tmp)
-    vec_free[u32](&tmp)
-    let call: u32 = ast.expr_new(b, ast.E_CALL, len_nr, off, 1, 0)
-    pos_default(p, call, apos)
-    return call
 }
 
 fn for_stmt(p: *mut Parser) -> u32 { return for_stmt_c(p, false) }
@@ -6593,13 +6656,31 @@ fn for_stmt_c(p: *mut Parser, comp: bool) -> u32 {
         if actual(p, A_LPAREN) {
             return for_pair(p, fpos, comp)
         }
+        var head: PatternHead = PatternHead { pat: ast.NOTHING, tmp: 0, els: 0, pos: 0, els_pos: 0 }
+        var name: u32 = 0
+        var npos: u64 = at_pos(p, 0)
+        if patstmt.at_pattern_head(p) {
+            loc_on(p)
+            defer loc_off(p)
+            if !patstmt.for_pattern(p, fpos, &head) {
+                return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
+            }
+            name = head.tmp
+            return for_named(p, comp, name, fpos, head.pos, &head)
+        }
         if !actual(p, A_IDENT) {
             complain(p)
             return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
         }
-        let name: u32 = tok_nr(p, 0)
-        let npos: u64 = at_pos(p, 0)
+        name = tok_nr(p, 0)
         next_bump(p)
+        return for_named(p, comp, name, fpos, npos, &head)
+    }
+}
+
+// `for name in ..`, from `in` on; `head` is the pattern that covers the body.
+fn for_named(p: *mut Parser, comp: bool, name: u32, fpos: u64, npos: u64, head: *mut PatternHead) -> u32 {
+    unsafe {
         var cx22: [u8; 19] = "after the loop name"
         if !expect_in(p, A_KWIN, (&cx22[0]) as u64, 19) {
             return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
@@ -6608,7 +6689,7 @@ fn for_stmt_c(p: *mut Parser, comp: bool) -> u32 {
         let of: u32 = cond_expr(p)
         // ROUND REF4: `for x in array { .. }` -- no `..`, the body follows.
         if (!comp && actual(p, A_LBRACE)) || (comp && !actual(p, A_DOTDOT)) {
-            return for_each(p, name, of, fpos, npos, comp)
+            return for_name(p, name, of, fpos, npos, comp, head)
         }
         var cx21: [u8; 34] = "between start and end of the range"
         if !expect_in(p, A_DOTDOT, (&cx21[0]) as u64, 34) {
@@ -6623,7 +6704,7 @@ fn for_stmt_c(p: *mut Parser, comp: bool) -> u32 {
         let to: u32 = cond_expr(p)
         loc_on(p)
         loc_add(p, name)
-        let body: u32 = block_c(p, comp)
+        let body: u32 = block_c(p, comp, head)
         loc_off(p)
         let fs: u32 = ast.stmt_new(par_tree(p), ast.S_FOR, name, of, to, body)
         ast.s_f_set(par_tree(p), fs, incl)
@@ -6637,13 +6718,19 @@ fn for_stmt_c(p: *mut Parser, comp: bool) -> u32 {
 // `Dict[V]` with a DECLARED target type). Read the header there for the desugaring.
 
 // The body of a `for` clause: a `{ block }`, or (comprehension) the rest of the clauses.
-fn block_c(p: *mut Parser, comp: bool) -> u32 {
+// The body of a loop; `head` is the pattern of a `for` head (pat NOTHING: none).
+fn block_c(p: *mut Parser, comp: bool, head: *mut PatternHead) -> u32 {
     unsafe {
         (*p).loop_depth = (*p).loop_depth + 1
         var r: u32 = 0
         if !comp {
+            (*p).head = *head
             r = block(p)
         } else {
+            if head.pat != ast.NOTHING {
+                var t: [u8; 45] = "a pattern in a comprehension is not supported"
+                complain_text(p, head.pos, 1, (&t[0]) as u64, 45)
+            }
             r = comp_clauses(p)
         }
         (*p).loop_depth = (*p).loop_depth - 1
@@ -7132,6 +7219,44 @@ fn coll_core(p: *mut Parser, is_dict: bool, is_set: bool, has_for: bool, t0: u32
     }
 }
 
+fn returns_reference(p: *mut Parser) -> bool {
+    unsafe {
+        if (*p).cur_ret == 0 {
+            return false
+        }
+        let t: u32 = (*p).cur_ret - 1
+        return ast.t_kind(par_tree(p), t) == ast.T_PTR && ast.t_b(par_tree(p), t) == ast.PTR_REF
+    }
+}
+
+fn success_return(p: *mut Parser) -> u32 {
+    unsafe {
+        let zero: u32 = ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, 0)
+        let rs: u32 = ast.stmt_new(par_tree(p), ast.S_RET, zero, 0, 0, 0)
+        ast.s_b_set(par_tree(p), rs, (*p).cur_ret)
+        return rs
+    }
+}
+
+// `async fn main` may end without `return`
+fn close_async_main(p: *mut Parser, bi: u32) {
+    let b: *mut ast.Tree = par_tree(p)
+    let off: u32 = ast.b_off(b, bi)
+    let n: u32 = ast.b_len(b, bi)
+    if n > 0 && ast.s_kind(b, ast.slist_at(b, off + n - 1)) == ast.S_RET {
+        return
+    }
+    let ret: u32 = success_return(p)
+    let start: u32 = ast.slist_start(b)
+    var i: u32 = 0
+    while i < n {
+        ast.slist_add(b, ast.slist_at(b, off + i))
+        i = i + 1
+    }
+    ast.slist_add(b, ret)
+    ast.block_set(b, bi, start, n + 1)
+}
+
 fn return_stmt(p: *mut Parser) -> u32 {
     unsafe {
         next_bump(p)
@@ -7140,6 +7265,11 @@ fn return_stmt(p: *mut Parser) -> u32 {
         if actual(p, A_SEMI) || actual(p, A_RBRACE) || at_end(p) || line_start(p) {
             has = false
         }
+        // a bare `return` in `async fn main` means success, as in a plain `main`
+        if !has && (*p).in_async_main {
+            end_stmt(p)
+            return success_return(p)
+        }
         if has && (*p).cur_ret != 0 && (*p).err == 0 {
             var cs: u32 = 0
             if coll_init(p, (*p).cur_ret - 1, false, 0, at_pos(p, 0), &cs) {
@@ -7147,6 +7277,10 @@ fn return_stmt(p: *mut Parser) -> u32 {
             }
         }
         if has {
+            // A function that gives out `&T` hands a reference parameter on as it is.
+            if returns_reference(p) {
+                rp_keep_if_name(p)
+            }
             value = expr(p)
         }
         end_stmt(p)
@@ -7202,6 +7336,7 @@ fn stmt(p: *mut Parser) -> u32 {
 fn stmt_no_pre(p: *mut Parser) -> u32 {
     unsafe {
         let s: u32 = stmt(p)
+        refuse_pending_pattern(p)
         if vec_len[u32](&(*p).qpre) > 0 {
             vec_clear[u32](&(*p).qpre)
             complain(p)
@@ -7367,6 +7502,148 @@ fn with_stmt(p: *mut Parser) -> u32 {
     }
 }
 
+// `break` / `continue`, with an optional label; `s_a` counts the loops crossed.
+fn jump_stmt(p: *mut Parser, is_break: bool) -> u32 {
+    unsafe {
+        let jpos: u64 = at_pos(p, 0)
+        let jspan: u32 = tok_span(p)
+        next_bump(p)
+        let levels: u32 = looplabel.jump_levels(p, jpos, jspan)
+        if (*p).loop_depth == 0 {
+            if is_break {
+                var bw: [u8; 5] = "break"
+                complain_outside_loop(p, jpos, jspan, (&bw[0]) as u64, 5)
+            } else {
+                var cw: [u8; 8] = "continue"
+                complain_outside_loop(p, jpos, jspan, (&cw[0]) as u64, 8)
+            }
+        }
+        end_stmt(p)
+        var kind: u32 = ast.S_CONT
+        if is_break {
+            kind = ast.S_BREAK
+        }
+        return ast.stmt_new(par_tree(p), kind, levels, 0, 0, 0)
+    }
+}
+
+// The labels around the current position, each with its loop depth.
+fn label_push(p: *mut Parser, name: u32) {
+    unsafe {
+        vec_push[u32](&(*p).label_names, name)
+        vec_push[u32](&(*p).label_depths, (*p).loop_depth + 1)
+    }
+}
+fn label_pop(p: *mut Parser) {
+    unsafe {
+        vec_shorten[u32](&(*p).label_names, vec_len[u32](&(*p).label_names) - 1)
+        vec_shorten[u32](&(*p).label_depths, vec_len[u32](&(*p).label_depths) - 1)
+    }
+}
+
+// The loops between here and the innermost loop labelled `name` (NOTHING: none).
+fn label_levels(p: *mut Parser, name: u32) -> u32 {
+    unsafe {
+        var i: usize = vec_len[u32](&(*p).label_names)
+        while i > 0 {
+            i = i - 1
+            if vec_at[u32](&(*p).label_names, i) == name {
+                return (*p).loop_depth - vec_at[u32](&(*p).label_depths, i)
+            }
+        }
+        return ast.NOTHING
+    }
+}
+
+fn is_word(p: *mut Parser, name: u32, text: u64, n: usize) -> bool {
+    return intern.intern_equal(lexer.lex_names(lx(p)), name, text, n)
+}
+
+fn push_name(p: *mut Parser, out: *mut rt.Buf, name: u32) {
+    let it: *mut intern.Interner = lexer.lex_names(lx(p))
+    rt.buf_push_bytes(out, intern.intern_ptr(it, name), intern.intern_length(it, name))
+}
+
+fn at_underscore(p: *mut Parser) -> bool {
+    unsafe {
+        var w: [u8; 1] = "_"
+        return intern.intern_equal(lexer.lex_names(lx(p)), tok_nr(p, 0), (&w[0]) as u64, 1)
+    }
+}
+
+// `_ = e`: a `let _` in its own block, so that every one is a new binding.
+fn discard_stmt(p: *mut Parser) -> u32 {
+    unsafe {
+        let at: u64 = at_pos(p, 0)
+        let name: u32 = tok_nr(p, 0)
+        next_bump(p)
+        next_bump(p)
+        let value: u32 = expr(p)
+        end_stmt(p)
+        let b: *mut ast.Tree = par_tree(p)
+        let binding: u32 = ast.stmt_new(b, ast.S_LET, name, ast.NOTHING, value, 0)
+        ast.stmt_pos_set(b, binding, at)
+        let off: u32 = vec_len[u32](&(*b).slist) as u32
+        vec_push[u32](&(*b).slist, binding)
+        let blk: u32 = ast.block_new(b, off, 1)
+        ast.block_end_set(b, blk, at)
+        return ast.stmt_new(b, ast.S_BLOCK, blk, 0, 0, 0)
+    }
+}
+
+// `local_<line>_<column>_<name>`, as firnc0 names it: call stacks show it. The
+// module alias goes in front, the position alone is not unique.
+fn local_fn_name(p: *mut Parser, at: u64, written: u32) -> u32 {
+    unsafe {
+        let names: *mut intern.Interner = lexer.lex_names(lx(p))
+        let text: *mut rt.Buf = &(*p).scratch
+        let prefix: str = "local_"
+        rt.buf_clear(text)
+        rt.buf_push_bytes(text, prefix.p as u64, prefix.n)
+        rt.buf_push_dec_u64(text, ast.pos_line(at) as u64)
+        rt.buf_push(text, '_')
+        rt.buf_push_dec_u64(text, ast.pos_col(at) as u64)
+        rt.buf_push(text, '_')
+        rt.buf_push_bytes(text, intern.intern_ptr(names, written), intern.intern_length(names, written))
+        let name: u32 = intern.intern_number(names, rt.buf_ptr(text), rt.buf_len(text)) as u32
+        if (*p).alias == NONE {
+            return name
+        }
+        var tr: [u8; 2] = "__"
+        return join(p, (*p).alias, (&tr[0]) as u64, 2, name)
+    }
+}
+
+// `fn name(..)` inside a body. The function goes to the top level under a
+// hidden name; the statement itself does nothing.
+fn local_fn_stmt(p: *mut Parser) -> u32 {
+    unsafe {
+        let full: u32 = local_fn_name(p, at_pos(p, 0), tok_nr(p, 1))
+        if near(p, 2) == A_LBRACKET {
+            var msg: [u8; 41] = "a local function takes no type parameters"
+            par_complain_at(p, at_pos(p, 0), (&msg[0]) as u64, 41)
+        }
+        // visible before the body is parsed, so that it can call itself
+        localfn.lf_declare(&(*p).lf, tok_nr(p, 1), full)
+        let outer_local: usize = (*p).local_floor
+        let outer_rp: usize = (*p).rp_floor
+        let outer_loop: u32 = (*p).loop_depth
+        let outer_arm: u32 = (*p).arm_depth
+        (*p).local_floor = vec_len[u32](&(*p).local)
+        (*p).rp_floor = vec_len[u32](&(*p).rp_name)
+        (*p).loop_depth = 0
+        (*p).arm_depth = 0
+        (*p).local_name = full
+        fn_decl(p)
+        (*p).local_floor = outer_local
+        (*p).rp_floor = outer_rp
+        (*p).loop_depth = outer_loop
+        (*p).arm_depth = outer_arm
+        let empty: u32 = ast.block_new(par_tree(p), 0, 0)
+        return ast.stmt_new(par_tree(p), ast.S_BLOCK, empty, 0, 0, 0)
+    }
+}
+
 fn stmt_inner(p: *mut Parser) -> u32 {
     unsafe {
         if at_with(p) {
@@ -7376,8 +7653,17 @@ fn stmt_inner(p: *mut Parser) -> u32 {
         if a == A_KWLET || a == A_KWVAR {
             return let_stmt(p)
         }
+        if a == A_KWFN && near(p, 1) == A_IDENT {
+            return local_fn_stmt(p)
+        }
+        if a == A_IDENT && near(p, 1) == A_ASSIGN && at_underscore(p) {
+            return discard_stmt(p)
+        }
         if a == A_KWIF {
             return if_stmt(p)
+        }
+        if looplabel.at_loop_label(p) {
+            return looplabel.labelled_loop(p)
         }
         if a == A_KWWHILE {
             return while_stmt(p)
@@ -7385,27 +7671,8 @@ fn stmt_inner(p: *mut Parser) -> u32 {
         if a == A_KWFOR {
             return for_stmt(p)
         }
-        if a == A_KWBREAK {
-            let jpos: u64 = at_pos(p, 0)
-            let jspan: u32 = tok_span(p)
-            next_bump(p)
-            if (*p).loop_depth == 0 {
-                var jw: [u8; 5] = "break"
-                complain_outside_loop(p, jpos, jspan, (&jw[0]) as u64, 5)
-            }
-            end_stmt(p)
-            return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
-        }
-        if a == A_KWCONTINUE {
-            let jpos: u64 = at_pos(p, 0)
-            let jspan: u32 = tok_span(p)
-            next_bump(p)
-            if (*p).loop_depth == 0 {
-                var jw: [u8; 8] = "continue"
-                complain_outside_loop(p, jpos, jspan, (&jw[0]) as u64, 8)
-            }
-            end_stmt(p)
-            return ast.stmt_new(par_tree(p), ast.S_CONT, 0, 0, 0, 0)
+        if a == A_KWBREAK || a == A_KWCONTINUE {
+            return jump_stmt(p, a == A_KWBREAK)
         }
         if a == A_KWDEFER || a == A_KWERRDEFER {
             var kind_s: u32 = ast.S_DEFER
@@ -7924,6 +8191,8 @@ fn where_clause(p: *mut Parser, toff: u32, tlen: u32) -> bool {
 
 fn fn_template(p: *mut Parser, name: u32) {
     unsafe {
+        let is_async: bool = async_take(p)
+        let at: u64 = at_pos(p, 0)
         if !ty_param_list(p) {
             return
         }
@@ -7955,6 +8224,9 @@ fn fn_template(p: *mut Parser, name: u32) {
             mono.gen_depth_off(gn(p))
             return
         }
+        if is_async {
+            ret = async_signature(p, name, poff, plen, ret, at)
+        }
         let saved_ret: u32 = (*p).cur_ret
         (*p).cur_ret = 0
         if ret != ast.NOTHING {
@@ -7966,10 +8238,53 @@ fn fn_template(p: *mut Parser, name: u32) {
         loc_off(p)
         mono.gen_depth_off(gn(p))
         mono.gen_fn_template(gn(p), name, toff, tlen, poff, plen, ret, body)
+        if is_async {
+            mono.gen_fn_async(gn(p))
+        }
+        mono.gen_fn_dep_set(gn(p), (*p).dep_pending)
+        // The template has taken what it keeps; nothing may reach the next declaration.
+        drop_attr_pending(p)
+    }
+}
+
+// Forgets the attributes read in front of the declaration just parsed.
+fn drop_attr_pending(p: *mut Parser) {
+    unsafe {
+        (*p).arch_pending = 0
+        (*p).esc_pending = 0
+        (*p).dep_pending = 0
+        (*p).nogc_pending = 0
+        (*p).mc_pending = 0
+        (*p).int_pending = 0
+        (*p).ph_pending = 0
+        (*p).export_pending = 0
+        (*p).link_pending = 0
+        (*p).link_pending_set = false
+        vec_clear[u32](&(*p).libs_pending)
     }
 }
 
 // `struct IDENT[T] { field: T, .. }`
+// Takes the modifier `priv` if it stands here (and is no field of that name).
+fn eat_priv(p: *mut Parser) -> bool {
+    unsafe {
+        if !actual(p, A_IDENT) || (near(p, 1) != A_IDENT && near(p, 1) != A_KWFN) {
+            return false
+        }
+        var w: [u8; 4] = "priv"
+        if !intern.intern_equal(lexer.lex_names(lx(p)), tok_nr(p, 0), (&w[0]) as u64, 4) {
+            return false
+        }
+        next_bump(p)
+        return true
+    }
+}
+
+fn note_private(p: *mut Parser, kind: u32, owner: u32, member: u32, at: u64) {
+    let b: *mut ast.Tree = par_tree(p)
+    unsafe { privacy.priv_add(&(*b).privacy, kind, owner, member, ast.pos_file(at)) }
+}
+
 fn struct_template(p: *mut Parser, name: u32) {
     unsafe {
         if !ty_param_list(p) {
@@ -7991,6 +8306,7 @@ fn struct_template(p: *mut Parser, name: u32) {
                 break
             }
             let before: usize = (*p).pos
+            let hidden: bool = eat_priv(p)
             if !actual(p, A_IDENT) {
                 complain(p)
                 break
@@ -7998,6 +8314,9 @@ fn struct_template(p: *mut Parser, name: u32) {
             let fpos: u64 = at_pos(p, 0)
             let fname: u32 = tok_nr(p, 0)
             next_bump(p)
+            if hidden {
+                note_private(p, privacy.PRIV_FIELD, name, fname, fpos)
+            }
             if !expect(p, A_COLON) {
                 break
             }
@@ -8054,7 +8373,12 @@ fn fn_decl(p: *mut Parser) {
             fn_template(p, raw)
             return
         }
-        let name: u32 = renamed(p, raw)
+        let is_async: bool = async_take(p)
+        var name: u32 = (*p).local_name
+        if name == NONE {
+            name = renamed(p, raw)
+        }
+        (*p).local_name = NONE
         var cx16: [u8; 23] = "after the function name"
         if !expect_in(p, A_LPAREN, (&cx16[0]) as u64, 23) {
             return
@@ -8090,19 +8414,15 @@ fn fn_decl(p: *mut Parser) {
                 ast.fn_add(par_tree(p), name, poff, plen, ret, empty_body, 0, 0, 0,
                     1, (*p).link_pending, ls, 0)
                 ast.fn_esc_set(par_tree(p), ast.fn_count(par_tree(p)) - 1, (*p).esc_pending)
+                ast.fn_dep_set(par_tree(p), ast.fn_count(par_tree(p)) - 1, (*p).dep_pending)
                 libs_commit(p)
             }
             vec_clear[u32](&(*p).libs_pending)
-            (*p).arch_pending = 0
-            (*p).link_pending = 0
-            (*p).link_pending_set = false
-            (*p).nogc_pending = 0
-            (*p).mc_pending = 0
-            (*p).int_pending = 0
-            (*p).ph_pending = 0
-            (*p).export_pending = 0
-            (*p).esc_pending = 0
+            drop_attr_pending(p)
             return
+        }
+        if is_async {
+            ret = async_signature(p, raw, poff, plen, ret, fn_at)
         }
         let saved_ret: u32 = (*p).cur_ret
         (*p).cur_ret = 0
@@ -8110,7 +8430,12 @@ fn fn_decl(p: *mut Parser) {
             (*p).cur_ret = ret + 1
         }
         var cx14: [u8; 33] = "at the start of the function body"
+        (*p).in_async_main = is_async && name_is(p, raw, "main")
         let body: u32 = block_in(p, (&cx14[0]) as u64, 33)
+        if (*p).in_async_main {
+            close_async_main(p, body)
+            (*p).in_async_main = false
+        }
         (*p).cur_ret = saved_ret
         loc_off(p)
         // ROUND ARM-FREESTANDING: the body of another machine's variant is
@@ -8118,16 +8443,7 @@ fn fn_decl(p: *mut Parser) {
         // makes a syntax error in the A64 version an error on x86 too, so that
         // one machine cannot rot while the other is green.
         if (*p).arch_pending == 2 {
-            (*p).arch_pending = 0
-            (*p).esc_pending = 0
-            (*p).nogc_pending = 0
-            (*p).mc_pending = 0
-            (*p).int_pending = 0
-            (*p).ph_pending = 0
-            (*p).export_pending = 0
-            (*p).link_pending = 0
-            (*p).link_pending_set = false
-            vec_clear[u32](&(*p).libs_pending)
+            drop_attr_pending(p)
             return
         }
         (*p).arch_pending = 0
@@ -8144,6 +8460,11 @@ fn fn_decl(p: *mut Parser) {
         // ROUND 79 (escape.fi): the way out and the place the frame dies.
         let fi: usize = ast.fn_count(par_tree(p)) - 1
         ast.fn_esc_set(par_tree(p), fi, (*p).esc_pending)
+        if is_async {
+            ast.fn_async_set(par_tree(p), fi, 1)
+        }
+        ast.fn_dep_set(par_tree(p), fi, (*p).dep_pending)
+        (*p).dep_pending = 0
         ast.fn_end_set(par_tree(p), fi, ast.block_end(par_tree(p), body))
         ast.fn_pos_set(par_tree(p), fi, fn_at)
         (*p).esc_pending = 0
@@ -8215,6 +8536,7 @@ fn struct_decl(p: *mut Parser) {
                 break
             }
             let before: usize = (*p).pos
+            let hidden: bool = eat_priv(p)
             if !actual(p, A_IDENT) {
                 complain(p)
                 break
@@ -8222,6 +8544,9 @@ fn struct_decl(p: *mut Parser) {
             let fpos: u64 = at_pos(p, 0)
             let fname: u32 = tok_nr(p, 0)
             next_bump(p)
+            if hidden {
+                note_private(p, privacy.PRIV_FIELD, name, fname, fpos)
+            }
             var cx32: [u8; 20] = "after the field name"
             if !expect_in(p, A_COLON, (&cx32[0]) as u64, 20) {
                 break
@@ -8490,6 +8815,34 @@ fn enum_template(p: *mut Parser, name: u32) {
     }
 }
 
+// `(T1, T2)` behind a variant name of an `enum` or an `error` set; records
+// the types and returns how many.
+fn variant_payload(p: *mut Parser) -> u32 {
+    unsafe {
+        var tlen: u32 = 0
+        if !eat(p, A_LPAREN) {
+            return tlen
+        }
+        while !actual(p, A_RPAREN) && !at_end(p) {
+            let before: usize = (*p).pos
+            let t: u32 = ty(p)
+            if t == ast.NOTHING {
+                break
+            }
+            pattern.pat_vt_add(mn(p), t)
+            tlen = tlen + 1
+            if !eat(p, A_COMMA) {
+                break
+            }
+            if (*p).pos == before {
+                next_bump(p)
+            }
+        }
+        expect(p, A_RPAREN)
+        return tlen
+    }
+}
+
 // `enum IDENT { A, B(i32), C(Point, bool) }`
 fn enum_decl(p: *mut Parser) {
     unsafe {
@@ -8528,28 +8881,7 @@ fn enum_decl(p: *mut Parser) {
             let vspan: u32 = tok_span(p)
             next_bump(p)
             let toff: u32 = pattern.pat_vt_start(mn(p))
-            var tlen: u32 = 0
-            if eat(p, A_LPAREN) {
-                while true {
-                    if actual(p, A_RPAREN) || at_end(p) {
-                        break
-                    }
-                    let vor2: usize = (*p).pos
-                    let t: u32 = ty(p)
-                    if t == ast.NOTHING {
-                        break
-                    }
-                    pattern.pat_vt_add(mn(p), t)
-                    tlen = tlen + 1
-                    if !eat(p, A_COMMA) {
-                        break
-                    }
-                    if (*p).pos == vor2 {
-                        next_bump(p)
-                    }
-                }
-                expect(p, A_RPAREN)
-            }
+            let tlen: u32 = variant_payload(p)
             if pattern.pat_variant_find(mn(p), ei, vname) != NONE {
                 var vd1: [u8; 9] = "variant '"
                 var vd2: [u8; 31] = "' is already declared in enum '"
@@ -8577,9 +8909,10 @@ fn enum_decl(p: *mut Parser) {
     }
 }
 
-// `error IDENT { A, B, C }` -- an error set (errors.rs::errors_decl).
-// The name is NOT renamed: error sets are visible program wide, just like
-// enum names (SPEC 14.1). Codes start at 1, in order of declaration.
+// `error IDENT { A, B(str) }` -- an error set (errors/parse.rs). The name is
+// NOT renamed: error sets are visible program wide, just like enum names
+// (SPEC 14.1). Codes start at 1, in order of declaration. A set with data is
+// an enum of the same name as well, with the code as tag.
 fn error_decl(p: *mut Parser) {
     unsafe {
         let kpos: u64 = at_pos(p, 0)
@@ -8598,35 +8931,75 @@ fn error_decl(p: *mut Parser) {
             // this error set is already declared
             complain(p)
         }
-        var n: u32 = 0
+        var names: Vec[u32] = vec_new[u32]()
+        var toffs: Vec[u32] = vec_new[u32]()
+        var tlens: Vec[u32] = vec_new[u32]()
+        let has_data: bool = error_variants(p, mi, &names, &toffs, &tlens)
+        expect(p, A_RBRACE)
+        if vec_len[u32](&names) == 0 {
+            // An error set without a variant is an error (as in stage 0).
+            complain(p)
+        }
+        if has_data && mi != NONE && has_mu(p) {
+            error_enum(p, name, kpos, &names, &toffs, &tlens)
+            err.error_set_data_on(fh(p), mi)
+        }
+        vec_free[u32](&names)
+        vec_free[u32](&toffs)
+        vec_free[u32](&tlens)
+    }
+}
+
+// The variants up to the closing brace; true if one of them carries data.
+fn error_variants(p: *mut Parser, mi: u32, names: *mut Vec[u32], toffs: *mut Vec[u32], tlens: *mut Vec[u32]) -> bool {
+    unsafe {
+        var has_data: bool = false
         while true {
             while eat(p, A_COMMA) {}
             if actual(p, A_RBRACE) || at_end(p) {
-                break
+                return has_data
             }
             let before: usize = (*p).pos
             if !actual(p, A_IDENT) {
                 complain(p)
-                break
+                return has_data
             }
             let vn: u32 = tok_nr(p, 0)
             next_bump(p)
-            // A variant declared twice is an error (as in stage 0).
-            if mi != NONE {
-                if !err.error_variant_add(fh(p), mi, vn) {
-                    complain(p)
-                }
+            var toff: u32 = 0
+            var tlen: u32 = 0
+            if actual(p, A_LPAREN) && has_mu(p) {
+                toff = pattern.pat_vt_start(mn(p))
+                tlen = variant_payload(p)
             }
-            n = n + 1
+            has_data = has_data || tlen > 0
+            // A variant declared twice is an error (as in stage 0).
+            if mi != NONE && !err.error_variant_add(fh(p), mi, vn) {
+                complain(p)
+            }
+            vec_push[u32](names, vn)
+            vec_push[u32](toffs, toff)
+            vec_push[u32](tlens, tlen)
             if (*p).pos == before {
                 next_bump(p)
             }
         }
-        expect(p, A_RBRACE)
-        if n == 0 {
-            // An error set without a variant is an error (as in stage 0).
+        return has_data
+    }
+}
+
+fn error_enum(p: *mut Parser, name: u32, pos: u64, names: *mut Vec[u32], toffs: *mut Vec[u32], tlens: *mut Vec[u32]) {
+    unsafe {
+        if pattern.pat_enum_find(mn(p), name) != NONE {
             complain(p)
         }
+        let ei: u32 = pattern.pat_enum_add(mn(p), name, pos)
+        var k: usize = 0
+        while k < vec_len[u32](names) {
+            pattern.pat_variant_add(mn(p), ei, vec_at[u32](names, k), vec_at[u32](toffs, k), vec_at[u32](tlens, k))
+            k = k + 1
+        }
+        pattern.pat_tags_from_one(mn(p), ei)
     }
 }
 
@@ -8651,202 +9024,10 @@ fn pattern_int(p: *mut Parser, good: *mut bool) -> i64 {
     }
 }
 
-// A pattern (SPEC 6.3). Bindings are registered as local names right
-// away -- the body of the arm is parsed afterwards and has to see them.
-fn pattern(p: *mut Parser, depth: u32) -> u32 {
-    let ppos: u64 = at_pos(p, 0)
-    let node: u32 = pattern_node(p, depth)
-    if node != ast.NOTHING {
-        pattern.pat_mu_pos_set(mn(p), node, ppos)
-    }
-    return node
-}
-
-// `(p, q, ..)` in a `match` arm (match_tuple.rs `parse`).
-fn tuple_arm_pattern(p: *mut Parser, depth: u32) -> u32 {
-    next_bump(p)
-    var subs: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&subs)
-    while !actual(p, A_RPAREN) && !at_end(p) {
-        let sub: u32 = pattern(p, depth + 1)
-        if sub == ast.NOTHING {
-            return ast.NOTHING
-        }
-        vec_push[u32](&subs, sub)
-        if !eat(p, A_COMMA) {
-            break
-        }
-    }
-    if !expect(p, A_RPAREN) {
-        return ast.NOTHING
-    }
-    if vec_len[u32](&subs) < 2 {
-        complain(p)
-        return ast.NOTHING
-    }
-    let off: u32 = pattern.pat_children_start(mn(p))
-    var k: usize = 0
-    while k < vec_len[u32](&subs) {
-        pattern.pat_child_add(mn(p), vec_at[u32](&subs, k))
-        k = k + 1
-    }
-    return pattern.pat_mu_add(mn(p), pattern.MU_TUPLE, 0, 0, 0, 0, off,
-        vec_len[u32](&subs) as u32)
-}
-
-fn pattern_node(p: *mut Parser, depth: u32) -> u32 {
-    unsafe {
-        if depth > 32 {
-            complain(p)
-            return ast.NOTHING
-        }
-        let a: u32 = near(p, 0)
-        if a == A_LPAREN {
-            return tuple_arm_pattern(p, depth)
-        }
-        if a == A_KWTRUE {
-            next_bump(p)
-            return pattern.pat_mu_add(mn(p), pattern.MU_BOOL, 1, 0, 0, 0, 0, 0)
-        }
-        if a == A_KWFALSE {
-            next_bump(p)
-            return pattern.pat_mu_add(mn(p), pattern.MU_BOOL, 0, 0, 0, 0, 0, 0)
-        }
-        if a == A_INT || a == A_MINUS {
-            var good: bool = true
-            let lo: i64 = pattern_int(p, &good)
-            if !good {
-                return ast.NOTHING
-            }
-            if actual(p, A_DOTDOT) {
-                next_bump(p)
-                var incl: u32 = 0
-                if eat(p, A_ASSIGN) {
-                    incl = 1
-                }
-                let hi: i64 = pattern_int(p, &good)
-                if !good {
-                    return ast.NOTHING
-                }
-                // An empty range is an error (as in stage 0).
-                if incl == 1 {
-                    if hi < lo {
-                        complain(p)
-                        return ast.NOTHING
-                    }
-                } else {
-                    if hi <= lo {
-                        complain(p)
-                        return ast.NOTHING
-                    }
-                }
-                return pattern.pat_mu_add(mn(p), pattern.MU_RANGE, incl, 0, lo, hi, 0, 0)
-            }
-            return pattern.pat_mu_add(mn(p), pattern.MU_INT, 0, 0, lo, 0, 0, 0)
-        }
-        if a == A_IDENT {
-            let nr: u32 = tok_nr(p, 0)
-            let ipos: u64 = at_pos(p, 0)
-            next_bump(p)
-            let it: *mut intern.Interner = lexer.lex_names(lx(p))
-            var us: [u8; 1] = "_"
-            if intern.intern_equal(it, nr, (&us[0]) as u64, 1) {
-                return pattern.pat_mu_add(mn(p), pattern.MU_WILD, 0, 0, 0, 0, 0, 0)
-            }
-            if colon(p, 0) {
-                next_bump(p)
-                next_bump(p)
-                return variants_pattern(p, nr, depth)
-            }
-            // Round GAPS: `module.NAME` -- a qualified constant as a pattern
-            // (sema_match.rs `Pattern::Const`). A BIND with the qualified name and
-            // mu_b = 1: sema turns it into the constant's value (`pattern_check`)
-            // and reports a qualified name that is no constant (it never binds).
-            if actual(p, A_DOT) && near(p, 1) == A_IDENT {
-                let member: u32 = tok_nr(p, 1)
-                next_bump(p)
-                next_bump(p)
-                let q: u32 = qualify(p, nr, member)
-                let cp: u32 = pattern.pat_mu_add(mn(p), pattern.MU_BIND, q, 1, 0, 0, 0, 0)
-                pattern.pat_mu_pos_set(mn(p), cp, ipos)
-                return cp
-            }
-            // binding of the whole value
-            loc_add(p, nr)
-            // mu_b = renamed spelling + 2 when the name is one of this module's own
-            // top-level names: a constant of the module is written bare in its
-            // patterns (modules.rs rewrites it), so sema looks that name up too.
-            var bind_b: u32 = 0
-            let rn: u32 = renamed(p, nr)
-            if rn != nr {
-                bind_b = rn + 2
-            }
-            let bind: u32 = pattern.pat_mu_add(mn(p), pattern.MU_BIND, nr, bind_b, 0, 0, 0, 0)
-            pattern.pat_mu_pos_set(mn(p), bind, ipos)
-            return bind
-        }
-        if colon(p, 0) {
-            // `::Variant` -- the enum part is missing and is taken from the
-            // type of the subject.
-            next_bump(p)
-            next_bump(p)
-            return variants_pattern(p, ast.NOTHING, depth)
-        }
-        complain(p)
-        return ast.NOTHING
-    }
-}
-
-// `Variant(subpattern, ..)` -- the variant name has not been consumed yet.
-fn variants_pattern(p: *mut Parser, ename: u32, depth: u32) -> u32 {
-    unsafe {
-        if !actual(p, A_IDENT) {
-            complain(p)
-            return ast.NOTHING
-        }
-        let vname: u32 = tok_nr(p, 0)
-        next_bump(p)
-        var soff: u32 = 0
-        var slen: u32 = 0
-        if eat(p, A_LPAREN) {
-            var tmp: Vec[u32] = vec_new[u32]()
-            while true {
-                if actual(p, A_RPAREN) || at_end(p) {
-                    break
-                }
-                let before: usize = (*p).pos
-                let sub: u32 = pattern(p, depth + 1)
-                if sub == ast.NOTHING {
-                    break
-                }
-                vec_push[u32](&tmp, sub)
-                if !eat(p, A_COMMA) {
-                    break
-                }
-                if (*p).pos == before {
-                    next_bump(p)
-                }
-            }
-            expect(p, A_RPAREN)
-            // COLLECT first, then store in one go -- the inner patterns have
-            // already stored children of their own.
-            soff = pattern.pat_children_start(mn(p))
-            var i: usize = 0
-            while i < vec_len[u32](&tmp) {
-                pattern.pat_child_add(mn(p), vec_at[u32](&tmp, i))
-                i = i + 1
-            }
-            slen = vec_len[u32](&tmp) as u32
-            vec_free[u32](&tmp)
-        }
-        return pattern.pat_mu_add(mn(p), pattern.MU_VARIANT, ename, vname, 0, 0, soff, slen)
-    }
-}
-
 // `match subject { pattern => { .. } .. }` as a statement. It becomes the
 // call `__match#<number>` without arguments; the arms live in the registry.
 fn match_stmt(p: *mut Parser) -> u32 {
-    let e: u32 = match_any(p, pattern.MK_STMT)
+    let e: u32 = patparse.match_any(p, pattern.MK_STMT)
     if e == ast.NOTHING {
         return ast.stmt_new(par_tree(p), ast.S_BREAK, 0, 0, 0, 0)
     }
@@ -8855,99 +9036,71 @@ fn match_stmt(p: *mut Parser) -> u32 {
 
 // `match` as a value: every arm yields the value of its last expression.
 fn match_expr(p: *mut Parser) -> u32 {
-    let e: u32 = match_any(p, pattern.MK_VALUE)
+    let e: u32 = patparse.match_any(p, pattern.MK_VALUE)
     if e == ast.NOTHING {
         return ast.expr_new(par_tree(p), ast.E_INT, 0, 0, 0, 0)
     }
     return e
 }
 
-// `first | B | C` as one pattern (sema_match.rs Pattern::Or).
-fn alternatives(p: *mut Parser, first: u32) -> u32 {
-    let pos: u64 = pattern.pat_mu_pos(mn(p), first)
-    var alts: Vec[u32] = vec_new[u32]()
-    defer vec_free[u32](&alts)
-    vec_push[u32](&alts, first)
-    while actual(p, A_PIPE) {
+// The statements of `pattern if condition =>`: what the condition hoists,
+// then the condition itself as an expression statement (patparse.fi).
+fn guard_stmts(p: *mut Parser, out: *mut Vec[u32]) {
+    unsafe {
+        let at: u64 = at_pos(p, 0)
         next_bump(p)
-        let next_alt: u32 = pattern(p, 0)
-        if next_alt == ast.NOTHING {
-            break
+        let outer: usize = vec_len[u32](&(*p).hoist)
+        let pending: usize = vec_len[u32](&(*p).qpend)
+        let c: u32 = expr(p)
+        if vec_len[u32](&(*p).qpend) > pending {
+            (*p).qpend.len = pending
+            var tm: [u8; 35] = "'?' is not allowed in a match guard"
+            complain_text(p, at, 2, (&tm[0]) as u64, 35)
         }
-        vec_push[u32](&alts, next_alt)
+        var i: usize = outer
+        while i < vec_len[u32](&(*p).hoist) {
+            vec_push[u32](out, vec_at[u32](&(*p).hoist, i))
+            i = i + 1
+        }
+        (*p).hoist.len = outer
+        let b: *mut ast.Tree = par_tree(p)
+        let st: u32 = ast.stmt_new(b, ast.S_EXPR, c, 0, 0, 0)
+        ast.stmt_pos_set(b, st, ast.expr_pos(b, c))
+        vec_push[u32](out, st)
     }
-    let off: u32 = pattern.pat_children_start(mn(p))
-    var i: usize = 0
-    while i < vec_len[u32](&alts) {
-        pattern.pat_child_add(mn(p), vec_at[u32](&alts, i))
-        i = i + 1
-    }
-    let node: u32 = pattern.pat_mu_add(mn(p), pattern.MU_OR, 0, 0, 0, 0, off,
-        vec_len[u32](&alts) as u32)
-    pattern.pat_mu_pos_set(mn(p), node, pos)
-    return node
 }
 
-fn match_any(p: *mut Parser, kind: u32) -> u32 {
+// The block `bi` with the statements `lead` in front.
+fn block_prepend(p: *mut Parser, lead: *mut Vec[u32], bi: u32) -> u32 {
     unsafe {
-        let match_pos: u64 = at_pos(p, 0)
-        next_bump(p)
-        // The subject may not contain a struct literal at the top level --
-        // otherwise `match X { .. }` could not be told from the block.
-        let subj: u32 = cond_expr(p)
-        if !expect(p, A_LBRACE) {
-            return ast.NOTHING
+        let b: *mut ast.Tree = par_tree(p)
+        var rest: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&rest)
+        var i: u32 = 0
+        while i < ast.b_len(b, bi) {
+            vec_push[u32](&rest, ast.slist_at(b, ast.b_off(b, bi) + i))
+            i = i + 1
         }
-        // The arms are collected first and entered into the registry in one go:
-        // a `match` inside an arm would otherwise cut into the arm list.
-        var apats: Vec[u32] = vec_new[u32]()
-        var ablocks: Vec[u32] = vec_new[u32]()
-        while true {
-            while eat(p, A_COMMA) || eat(p, A_SEMI) {}
-            if actual(p, A_RBRACE) || at_end(p) {
-                break
-            }
-            let before: usize = (*p).pos
-            // The bindings of the pattern are visible in the body -- and only there.
-            loc_on(p)
-            var pat: u32 = pattern(p, 0)
-            if pat == ast.NOTHING {
-                loc_off(p)
-                break
-            }
-            if actual(p, A_PIPE) {
-                pat = alternatives(p, pat)
-            }
-            // `=>` is two tokens: `=` and `>`.
-            if !(actual(p, A_ASSIGN) && near(p, 1) == A_GT) {
-                complain(p)
-                loc_off(p)
-                break
-            }
-            next_bump(p)
-            next_bump(p)
-            let body: u32 = arm_body(p, kind != pattern.MK_STMT)
-            loc_off(p)
-            vec_push[u32](&apats, pat)
-            vec_push[u32](&ablocks, body)
-            if (*p).pos == before {
-                next_bump(p)
-            }
+        let off: u32 = vec_len[u32](&(*b).slist) as u32
+        var k: usize = 0
+        while k < vec_len[u32](lead) {
+            vec_push[u32](&(*b).slist, vec_at[u32](lead, k))
+            k = k + 1
         }
-        expect(p, A_RBRACE)
-        if vec_len[u32](&apats) == 0 {
-            complain(p)
+        k = 0
+        while k < vec_len[u32](&rest) {
+            vec_push[u32](&(*b).slist, vec_at[u32](&rest, k))
+            k = k + 1
         }
-        let mi: u32 = pattern.pat_match_add(mn(p), subj)
-        var ai: usize = 0
-        while ai < vec_len[u32](&apats) {
-            pattern.pat_arm_add(mn(p), mi, vec_at[u32](&apats, ai), vec_at[u32](&ablocks, ai))
-            ai = ai + 1
-        }
-        vec_free[u32](&apats)
-        vec_free[u32](&ablocks)
-        pattern.pat_m_kind_set(mn(p), mi, kind)
-        // The callee name carries the number: `__match#<mi>`.
+        let n: u32 = ast.block_new(b, off, (vec_len[u32](lead) + vec_len[u32](&rest)) as u32)
+        ast.block_end_set(b, n, ast.block_end(b, bi))
+        return n
+    }
+}
+
+// The call `__match#<mi>` that stands in the tree for a `match`.
+fn match_call(p: *mut Parser, mi: u32, pos: u64) -> u32 {
+    unsafe {
         let it: *mut intern.Interner = lexer.lex_names(lx(p))
         rt.buf_clear(&(*p).scratch)
         var pfx: [u8; 8] = "__match#"
@@ -8956,10 +9109,12 @@ fn match_any(p: *mut Parser, kind: u32) -> u32 {
         let name: u32 = intern.intern_number(it, rt.buf_ptr(&(*p).scratch),
             rt.buf_len(&(*p).scratch)) as u32
         let e: u32 = ast.expr_new(par_tree(p), ast.E_CALL, name, 0, 0, 0)
-        ast.expr_pos_set(par_tree(p), e, match_pos)
+        ast.expr_pos_set(par_tree(p), e, pos)
         return e
     }
 }
+
+fn position(p: *mut Parser) -> usize { unsafe { return (*p).pos } }
 
 // Prescan: collect all `import` aliases so that `module.x` is recognised
 // from the FIRST line onwards. `firnc0` does the same.
@@ -9316,6 +9471,7 @@ fn extensions_search(p: *mut Parser) {
                             var niw: [u8; 9] = "no_inline"
                             var pkw: [u8; 6] = "packed"
                             var wcw: [u8; 12] = "win_callback"
+                            var dpw: [u8; 10] = "deprecated"
                             let anr: u32 = nr_at(p, i + 2)
                             let itn: *mut intern.Interner = lexer.lex_names(lx(p))
                             ok_attr = intern.intern_equal(itn, anr, (&an[0]) as u64, 5) ||
@@ -9329,9 +9485,13 @@ fn extensions_search(p: *mut Parser) {
                             intern.intern_equal(itn, anr, (&inw[0]) as u64, 6) ||
                             intern.intern_equal(itn, anr, (&niw[0]) as u64, 9) ||
                             intern.intern_equal(itn, anr, (&pkw[0]) as u64, 6) ||
-                            intern.intern_equal(itn, anr, (&wcw[0]) as u64, 12)
+                            intern.intern_equal(itn, anr, (&wcw[0]) as u64, 12) ||
+                            intern.intern_equal(itn, anr, (&dpw[0]) as u64, 10)
                         }
                     }
+                }
+                if !ok_attr && has_gc(p) && i + 6 < (*p).n {
+                    ok_attr = is_noted_deprecation(p, i)
                 }
                 // Round 75: `#[link_name(c_symbol)]` -- '#' '[' IDENT '(' IDENT ')' ']',
                 // six tokens instead of four.
@@ -9558,10 +9718,16 @@ fn is_impl_generic(p: *mut Parser) -> bool {
         if !intern.intern_equal(it, tok_nr(p, 0), (&iw[0]) as u64, 4) {
             return false
         }
-        if near(p, 1) != A_IDENT || near(p, 2) != A_LBRACKET {
+        if near(p, 1) != A_IDENT {
             return false
         }
-        return mono.gen_is_struct(gn(p), tok_nr(p, 1))
+        // `impl Box[T]` or `impl I for Box[T]`
+        var at: usize = 1
+        if near(p, 2) == A_KWFOR && near(p, 3) == A_IDENT { at = 3 }
+        if near(p, at + 1) != A_LBRACKET {
+            return false
+        }
+        return mono.gen_is_struct(gn(p), tok_nr(p, at))
     }
 }
 
@@ -9633,7 +9799,7 @@ fn is_impl_at(p: *mut Parser, i: usize) -> bool {
         if kd(p, i + 3) != A_IDENT {
             return false
         }
-        return kd(p, i + 4) == A_LBRACE
+        return kd(p, i + 4) == A_LBRACE || kd(p, i + 4) == A_LBRACKET
     }
 }
 
@@ -9801,7 +9967,7 @@ fn methods_decl(p: *mut Parser, tname: u32, self_name: u32, template: bool, toff
 // list; the template is instantiated per call (genmethod.fi), not with the type.
 fn generic_method(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u64, template: bool, toff: u32, tlen: u32) {
     unsafe {
-        if (*p).gen == 0 || (*p).meth_defaults == 0 {
+        if (*p).gen == 0 {
             complain(p)
             return
         }
@@ -9823,6 +9989,7 @@ fn generic_method(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u
 fn method_rest(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u64, template: bool, own: u32,
     toff: u32, tlen: u32) {
     unsafe {
+        let is_async: bool = async_take(p)
         var tr: [u8; 2] = "__"
         let name: u32 = join(p, tname, (&tr[0]) as u64, 2, mnr)
         if !expect(p, A_LPAREN) {
@@ -9856,6 +10023,9 @@ fn method_rest(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u64,
                 return
             }
         }
+        if is_async {
+            ret = async_signature(p, mnr, poff, plen, ret, fn_at)
+        }
         let saved_ret: u32 = (*p).cur_ret
         (*p).cur_ret = 0
         if ret != ast.NOTHING {
@@ -9873,17 +10043,35 @@ fn method_rest(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u64,
                 complain_named(p, fn_at, 2, (&dm1[0]) as u64, 8, mnr, (&dm2[0]) as u64, 6, tname, (&dm3[0]) as u64, 21)
                 return
             }
-            mono.gen_method_template(gn(p), tname, mnr, name, own, toff, tlen, poff, plen, ret, body)
+            let lazy: bool = oncall.made_on_call(gn(p), par_tree(p), lexer.lex_names(lx(p)), tname, mnr, poff, plen, ret)
+            mono.gen_method_template(gn(p), tname, mnr, name, own, toff, tlen, poff, plen, ret, body, lazy)
+            if is_async {
+                mono.gen_fn_async(gn(p))
+            }
+            mono.gen_fn_dep_set(gn(p), (*p).dep_pending)
+            (*p).dep_pending = 0
             return
         }
         ast.fn_add(par_tree(p), name, poff, plen, ret, body, 0, 0, 0, 0, 0, 0, 0)
         ast.fn_pos_set(par_tree(p), ast.fn_count(par_tree(p)) - 1, fn_at)
+        if is_async {
+            async_mark_new(p)
+        }
+        ast.fn_dep_set(par_tree(p), ast.fn_count(par_tree(p)) - 1, (*p).dep_pending)
+        (*p).dep_pending = 0
     }
 }
 
 fn impl_generic_decl(p: *mut Parser) {
     unsafe {
         next_bump(p)
+        var iname: u32 = NONE
+        if near(p, 1) == A_KWFOR {
+            iname = tok_nr(p, 0)
+            next_bump(p)
+            next_bump(p)
+        }
+        let bpos: u64 = at_pos(p, 0)
         let base: u32 = tok_nr(p, 0)
         next_bump(p)
         if !ty_param_list(p) {
@@ -9904,10 +10092,12 @@ fn impl_generic_decl(p: *mut Parser) {
         let self_name: u32 = mono.gen_instance(gn(p), base, &targs, false)
         vec_free[u32](&targs)
         (*p).meth_defaults = 1
+        if iname != NONE { (*p).meth_defaults = 0 }
         if !expect(p, A_LBRACE) {
             mono.gen_depth_off(gn(p))
             return
         }
+        if iname != NONE && has_if(p) { iface.if_assoc_block(ifr(p), base) }
         while true {
             while eat(p, A_SEMI) {}
             if actual(p, A_RBRACE) || at_end(p) {
@@ -9917,18 +10107,57 @@ fn impl_generic_decl(p: *mut Parser) {
                 break
             }
             let before: usize = (*p).pos
+            if iname != NONE && has_if(p) && at_type_item(p) {
+                if !impl_type_item(p, iname, base, true) { break }
+                continue
+            }
+            let hidden: bool = eat_priv(p)
+            async_prefix(p)
             unsafe_prefix(p)
             if !actual(p, A_KWFN) {
                 complain(p)
                 break
             }
+            let generic_name: u32 = if near(p, 2) == A_LBRACKET { tok_nr(p, 1) } else { NONE }
+            if hidden {
+                note_private(p, privacy.PRIV_METHOD, renamed(p, base), tok_nr(p, 1), at_pos(p, 0))
+            }
             methods_decl(p, base, self_name, true, toff, tlen)
+            if iname != NONE && generic_name != NONE && has_if(p) && (*p).err == 0 {
+                impl_generic_method_note(p, base, self_name, generic_name)
+            }
             if (*p).pos == before {
                 next_bump(p)
             }
         }
         mono.gen_depth_off(gn(p))
         expect(p, A_RBRACE)
+        if has_if(p) { iface.if_assoc_block(ifr(p), NONE) }
+        if iname != NONE && has_if(p) && (*p).err == 0 {
+            impl_block_finish(p, iname, base, toff, tlen, bpos)
+        }
+    }
+}
+
+// `impl I for Box[T]` is complete once it is read: missing methods show without any instance.
+fn impl_block_finish(p: *mut Parser, iname: u32, base: u32, toff: u32, tlen: u32, pos: u64) {
+    unsafe {
+        let ii: u32 = iface.if_index(ifr(p), iname)
+        var complete: bool = true
+        if ii != NONE {
+            for k in 0 as u32..iface.if_mlen(ifr(p), ii as usize) {
+                let meth: u32 = iface.if_mname(ifr(p), ii as usize, k)
+                // the default bodies are templates of the interface itself
+                if !mono.gen_has_method(gn(p), base, meth) && !mono.gen_has_method(gn(p), iname, meth) {
+                    iface.if_missing(ifr(p), pos, base, iname, meth)
+                    complete = false
+                }
+            }
+        }
+        // an incomplete block is not applied, or every instance would report it again
+        if complete && !mono.gen_block_add(gn(p), iname, base, toff, tlen, pos) {
+            iface.if_duplicate_impl(ifr(p), pos, base, iname)
+        }
     }
 }
 
@@ -10063,10 +10292,40 @@ fn interfaces_method(p: *mut Parser, ii: u32, iname: u32, self_toff: u32) -> boo
         }
         let mnr: u32 = tok_nr(p, 0)
         next_bump(p)
+        var own: Vec[u32] = vec_new[u32]()
+        var ok: bool = true
         if actual(p, A_LBRACKET) {
+            ok = interface_own_params(p, &own)
+        }
+        let generic: bool = vec_len[u32](&own) > 0
+        // types that mention an own parameter stay templates
+        if generic { mono.gen_depth_on(gn(p)) }
+        if ok {
+            ok = interface_signature(p, ii, iname, self_toff, head_pos, mnr, &own)
+        }
+        if generic { mono.gen_depth_off(gn(p)) }
+        vec_free[u32](&own)
+        return ok
+    }
+}
+
+fn interface_own_params(p: *mut Parser, own: *mut Vec[u32]) -> bool {
+    unsafe {
+        if (*p).gen == 0 {
             complain(p)
             return false
         }
+        if !ty_param_list(p) { return false }
+        for i in (*p).tpoff..mono.gen_tp_start(gn(p)) {
+            vec_push[u32](own, mono.gen_tp_name(gn(p), i))
+        }
+        return true
+    }
+}
+
+fn interface_signature(p: *mut Parser, ii: u32, iname: u32, self_toff: u32, head_pos: usize, mnr: u32,
+    own: *mut Vec[u32]) -> bool {
+    unsafe {
         if !expect(p, A_LPAREN) {
             return false
         }
@@ -10160,6 +10419,9 @@ fn interfaces_method(p: *mut Parser, ii: u32, iname: u32, self_toff: u32) -> boo
                 vec_free[u32](&ptypes)
                 return false
             }
+            if vec_len[u32](own) > 0 {
+                iface.if_method_generic(ifr(p), own, actual(p, A_LBRACE))
+            }
         }
         vec_free[u32](&ptypes)
         if has_body {
@@ -10185,6 +10447,24 @@ fn interface_default_body(p: *mut Parser, iname: u32, self_toff: u32) {
         methods_decl(p, iname, self_name_nr(p), true, self_toff, 1)
         mono.gen_depth_off(gn(p))
         (*p).meth_defaults = saved_defaults
+    }
+}
+
+fn impl_generic_method_note(p: *mut Parser, tname: u32, self_name: u32, mnr: u32) {
+    unsafe {
+        if (*p).gen == 0 { return }
+        let k: u32 = mono.gen_own_method(gn(p), tname, mnr)
+        if k == mono.NONE { return }
+        let t: mono.Template = mono.gen_template(gn(p), mono.gen_own_template(gn(p), k))
+        let count: u32 = mono.gen_own_count(gn(p), k)
+        // made on call without parameters of its own: nothing for the interface check
+        if count == 0 { return }
+        var own: Vec[u32] = vec_new[u32]()
+        for i in t.tlen - count..t.tlen {
+            vec_push[u32](&own, mono.gen_tp_name(gn(p), t.toff + i))
+        }
+        iface.if_impl_generic(ifr(p), tname, self_name, mnr, &own, t.poff, t.plen, t.ret)
+        vec_free[u32](&own)
     }
 }
 
@@ -10282,6 +10562,12 @@ fn impl_decl(p: *mut Parser) {
                 }
                 continue
             }
+            while actual(p, A_HASH) && (*p).err == 0 {
+                attr(p)
+                while eat(p, A_SEMI) {}
+            }
+            let hidden: bool = eat_priv(p)
+            async_prefix(p)
             let is_unsafe_method: bool = unsafe_prefix(p)
             if !actual(p, A_KWFN) {
                 if at_type_item(p) {
@@ -10291,7 +10577,15 @@ fn impl_decl(p: *mut Parser) {
                 break
             }
             let fns_before: usize = ast.fn_count(par_tree(p))
+            // `fn name[` -- a generic method of an implementation is checked against the interface
+            let generic_name: u32 = if near(p, 2) == A_LBRACKET { tok_nr(p, 1) } else { NONE }
+            if hidden {
+                note_private(p, privacy.PRIV_METHOD, tname, tok_nr(p, 1), at_pos(p, 0))
+            }
             methods_decl(p, tname, tname, false, 0, 0)
+            if is_for && generic_name != NONE && has_if(p) && (*p).err == 0 {
+                impl_generic_method_note(p, tname, tname, generic_name)
+            }
             if is_unsafe_method {
                 unsafe_mark_new(p, fns_before)
             }
@@ -10306,6 +10600,18 @@ fn impl_decl(p: *mut Parser) {
         if is_for && (*p).err == 0 {
             impl_defaults_add(p, first, tname, first_fn)
         }
+    }
+}
+
+// `#` `[` `deprecated` `(` "text" `)` `]` at token `i`.
+fn is_noted_deprecation(p: *mut Parser, i: usize) -> bool {
+    unsafe {
+        if kd(p, i + 1) != A_LBRACKET || kd(p, i + 2) != A_IDENT || kd(p, i + 3) != A_LPAREN || kd(p, i + 4) != A_STR
+        || kd(p, i + 5) != A_RPAREN || kd(p, i + 6) != A_RBRACKET {
+            return false
+        }
+        var dpw: [u8; 10] = "deprecated"
+        return intern.intern_equal(lexer.lex_names(lx(p)), nr_at(p, i + 2), (&dpw[0]) as u64, 10)
     }
 }
 
@@ -10358,7 +10664,10 @@ fn attr(p: *mut Parser) {
         // Windows callbacks: firnc1 builds Linux images only, where the
         // attribute has no effect (as in firnc0).
         var wcw: [u8; 12] = "win_callback"
+        // `#[deprecated]` / `#[deprecated("use x")]` (attrs.rs, deprecation.fi).
+        var dpw: [u8; 10] = "deprecated"
         let it: *mut intern.Interner = lexer.lex_names(lx(p))
+        let is_dep: bool = intern.intern_equal(it, tok_nr(p, 0), (&dpw[0]) as u64, 10)
         let is_lib: bool = intern.intern_equal(it, tok_nr(p, 0), (&llw[0]) as u64, 8)
         let is_wcb: bool = intern.intern_equal(it, tok_nr(p, 0), (&wcw[0]) as u64, 12)
         let is_pk: bool = intern.intern_equal(it, tok_nr(p, 0), (&pkw[0]) as u64, 6)
@@ -10376,12 +10685,24 @@ fn attr(p: *mut Parser) {
         let is_test: bool = intern.intern_equal(it, tok_nr(p, 0), (&tw[0]) as u64, 4)
         let is_arch: bool = intern.intern_equal(it, tok_nr(p, 0), (&arw[0]) as u64, 4)
         if !is_nogc && !is_mc && !is_int && !is_fp && !is_link && !is_export && !is_esc && !is_ph
-        && !is_test && !is_arch && !is_inl && !is_pk && !is_al && !is_lib && !is_wcb {
+        && !is_test && !is_arch && !is_inl && !is_pk && !is_al && !is_lib && !is_wcb && !is_dep {
             complain(p)
             return
         }
         next_bump(p)
-        if is_arch {
+        if is_dep {
+            (*p).dep_pending = deprecation.BARE
+            if eat(p, A_LPAREN) {
+                if !actual(p, A_STR) {
+                    complain(p)
+                    return
+                }
+                (*p).dep_pending = deprecation.noted(lit_intern(p))
+                if !expect(p, A_RPAREN) {
+                    return
+                }
+            }
+        } else if is_arch {
             if !expect(p, A_LPAREN) {
                 return
             }
@@ -10459,6 +10780,8 @@ fn attr(p: *mut Parser) {
             (*p).lay_pending = (*p).lay_pending | 2
         } else if is_al {
             // recorded above
+        } else if is_dep {
+            // Recorded above.
         } else if is_int {
             (*p).int_pending = 1
         } else if is_ph {
@@ -10613,6 +10936,10 @@ fn par_run(p: *mut Parser) {
             }
             // ROUND 75: `#[link_name(...)]` and `#[export_c]` belong in front
             // of a function (or another attribute) exactly like `#[no_gc]`.
+            if (*p).dep_pending != 0 && a != A_KWFN && a != A_KWEXTERN && a != A_HASH {
+                complain(p)
+                return
+            }
             if (*p).link_pending_set && a != A_KWFN && a != A_KWEXTERN && a != A_HASH {
                 complain(p)
                 (*p).link_pending = 0
@@ -10779,7 +11106,7 @@ fn include_str(p: *mut Parser) -> u32 {
 
 // ------------------------------------------------------- generated items
 //
-// r1591 (asyncrun.fi): source text written by the compiler is read by the
+// asyncfn.fi: source text written by the compiler is read by the
 // parser of the module it belongs to -- same tree, registries and renaming.
 
 struct Fragment {
@@ -10824,18 +11151,6 @@ fn par_fragment_lexer(p: *mut Parser, source: *mut rt.Buf, label: *mut rt.Buf) -
     }
 }
 
-// `name` stands for the type node `t` from here on, like `type name = ..`.
-fn par_alias_bind(p: *mut Parser, name: u32, t: u32) {
-    if alias_find(p, name) >= 0 {
-        return
-    }
-    alias_bind_entry(p, name, t)
-}
-
-fn par_type(p: *mut Parser) -> u32 { return ty(p) }
-
-fn par_block(p: *mut Parser) -> u32 { return block(p) }
-
 // The next generated `struct` or `fn`; false: something else stands here.
 fn par_item(p: *mut Parser) -> bool {
     unsafe {
@@ -10854,7 +11169,3 @@ fn par_item(p: *mut Parser) -> bool {
 fn par_complain_at(p: *mut Parser, pos: u64, text: u64, n: usize) {
     complain_text(p, pos, 1, text, n)
 }
-
-fn par_locals_open(p: *mut Parser) { loc_on(p) }
-fn par_local_add(p: *mut Parser, nr: u32) { loc_add(p, nr) }
-fn par_locals_close(p: *mut Parser) { loc_off(p) }

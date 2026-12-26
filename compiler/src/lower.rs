@@ -44,7 +44,7 @@ fn scalar_fty(t: &Type) -> Option<FTy> {
         Type::Isize => FTy::I64,
         Type::U8 => FTy::U8,
         Type::U16 => FTy::U16,
-        Type::U32 => FTy::U32,
+        Type::U32 | Type::Char => FTy::U32,
         Type::U64 => FTy::U64,
         Type::Usize => FTy::U64,
         Type::Bool => FTy::Bool,
@@ -195,6 +195,8 @@ pub(crate) enum Deferred {
     Drop(Val, Type),
     /// r506: end of the host-thread guard of an `#[export_c]` function (slot holding the token `thread_host_guard` returned).
     HostGuard(Val),
+    /// the record of a thread closure and its size: released by the body (thread_closure.rs)
+    ThreadRecord(Val, u64),
 }
 
 pub(crate) struct Local {
@@ -315,7 +317,7 @@ impl<'a> Lower<'a> {
     /// instruction takes it along wherever the optimizer later moves it.
     pub(crate) fn set_loc(&mut self, sp: Span) {
         if !sp.is_none() {
-            self.f.loc_stamp = crate::fir::Loc { file: sp.file, line: sp.line, col: sp.col };
+            self.f.loc_stamp = crate::fir::Loc { file: sp.file, line: sp.line, col: sp.col, inl: 0 };
         }
     }
 
@@ -552,6 +554,9 @@ impl<'a> Lower<'a> {
                 }
             },
             ExprKind::Unary(ast::UnOp::Deref, inner) => self.lower_expr(inner),
+            ExprKind::Field(base, fname, fspan) if fname == crate::asyncfn::AWAIT => {
+                crate::asyncfn::lower::await_addr(self, base, e, *fspan)
+            }
             ExprKind::Field(base, fname, fspan) => {
                 let bt = self.ty_of(base);
                 let (sidx, baddr) = match &bt {
@@ -563,8 +568,15 @@ impl<'a> Lower<'a> {
                     },
                     _ => return self.ice(*fspan, "field access on a non-struct"),
                 };
+                crate::guard::note_temporary(self, base, baddr);
                 // Layer field access <-> storage location (layout.rs, DESIGN_GOALS 8)
-                self.field_addr(baddr, sidx, fname, *fspan)
+                let addr = self.field_addr(baddr, sidx, fname, *fspan)?;
+                Some(crate::guard::lower_place(self, addr, sidx, fname))
+            }
+            ExprKind::Index(base, idx)
+                if crate::textloop::walks_characters(&self.ty_of(base)) && self.ty_of(e) == Type::Char =>
+            {
+                crate::textloop::lower_element(self, base, idx)
             }
             ExprKind::Index(base, idx)
                 if crate::foreach::seq_struct(&self.info.tcx, &self.ty_of(base)).is_some() =>
@@ -697,6 +709,27 @@ impl<'a> Lower<'a> {
 
     /// Writes the value of `e` to the address `addr` (scalar: `store`,
     /// literal: field or element wise, other aggregate: `copymem`).
+    /// Writes the `str` view of constant text to `addr`; the octets live in
+    /// `.rodata` like those of a literal (statics.rs::intern_text).
+    pub(crate) fn write_str_octets(&mut self, addr: Val, ty: &Type, octets: &[u8], at: Span) -> Option<()> {
+        let sidx = match ty {
+            Type::Struct(i) => *i,
+            _ => return self.ice(at, "text constant without str type"),
+        };
+        let pa = self.field_addr(addr, sidx, crate::strtype::F_PTR, at)?;
+        let na = self.field_addr(addr, sidx, crate::strtype::F_LEN, at)?;
+        let p = if octets.is_empty() {
+            self.constant(FTy::Ptr, 0)
+        } else {
+            let name = crate::statics::intern_text(octets);
+            self.push(FTy::Ptr, Op::GlobalAddr { name })
+        };
+        self.store(FTy::Ptr, pa, p);
+        let len = self.constant(FTy::U64, octets.len() as i128);
+        self.store(FTy::U64, na, len);
+        Some(())
+    }
+
     pub(crate) fn write_into(&mut self, addr: Val, e: &Expr) -> Option<()> {
         if self.depth > MAX_DEPTH {
             return self.err(e.span, "expression nested too deeply");
@@ -794,23 +827,7 @@ impl<'a> Lower<'a> {
                     Some(b) => b.clone(),
                     None => return self.ice(e.span, "text constant without octets"),
                 };
-                let sidx = match t {
-                    Type::Struct(i) => i,
-                    _ => return self.ice(e.span, "text constant without str type"),
-                };
-                let pa = self.field_addr(addr, sidx, crate::strtype::F_PTR, e.span)?;
-                let na = self.field_addr(addr, sidx, crate::strtype::F_LEN, e.span)?;
-                // Round GAPS: in `.rodata` like a literal (statics.rs::intern_text).
-                let p = if octets.is_empty() {
-                    self.constant(FTy::Ptr, 0)
-                } else {
-                    let name = crate::statics::intern_text(&octets);
-                    self.push(FTy::Ptr, Op::GlobalAddr { name })
-                };
-                self.store(FTy::Ptr, pa, p);
-                let len = self.constant(FTy::U64, octets.len() as i128);
-                self.store(FTy::U64, na, len);
-                Some(())
+                self.write_str_octets(addr, &t, &octets, e.span)
             }
             // HOOK str: `a + b` on `str` — the result comes from the
             // collector (strtype.rs, round 70).
@@ -1190,7 +1207,7 @@ impl<'a> Lower<'a> {
             // not the one the left side started out with.
             let ty = self.out_fty(a)?;
             let av = self.lower_expr(a)?;
-            let bv = self.lower_expr(b)?;
+            let bv = self.lower_condition(b)?;
             let c = match op {
                 B::Eq => CmpOp::Eq,
                 B::Ne => CmpOp::Ne,
@@ -1437,6 +1454,10 @@ impl<'a> Lower<'a> {
     /// **ROUND 70** — the same resolution as `sema::fmt_target`, derived
     /// from the same material: the type of the interpolated expression.
     fn fmt_target(&mut self, name: &str, args: &[Expr]) -> Option<String> {
+        if crate::printany::is_show(name) {
+            let t = self.ty_of(args.first()?);
+            return crate::printany::show_step(&t, &self.info.tcx.name_of(&t)).map(str::to_string);
+        }
         if let Some(head) = crate::sema::fmt_spec_head(name) {
             if args.len() != 3 {
                 return None;
@@ -1450,6 +1471,8 @@ impl<'a> Lower<'a> {
                 "fmt_spec_u"
             } else if t == Type::Bool {
                 "fmt_spec_bool"
+            } else if t == Type::Char {
+                "fmt_spec_scalar"
             } else if t == Type::F64 {
                 "fmt_spec_f64"
             } else if t == Type::F32 {
@@ -1464,14 +1487,20 @@ impl<'a> Lower<'a> {
             return None;
         }
         let t = self.ty_of(&args[1]);
-        let step = if crate::strtype::is_str_like(&t) {
+        let step = if crate::errors::show::is_showable(&t) {
+            crate::errors::show::STEP
+        } else if crate::strtype::is_str_like(&t) {
             "fmt_str"
         } else if t.is_concrete_int() && t.is_signed() {
             "fmt_number"
         } else if t.is_concrete_int() {
             "fmt_u64"
+        } else if crate::printany::is_builder(&t, &self.info.tcx.name_of(&t)) {
+            "fmt_append"
         } else if t == Type::Bool {
             "fmt_bool"
+        } else if t == Type::Char {
+            "fmt_scalar"
         } else if t == Type::F64 {
             "fmt_f64"
         } else if t == Type::F32 {
@@ -1753,6 +1782,12 @@ impl<'a> Lower<'a> {
                 vals.push(addr);
                 continue;
             }
+            // HOOK fehlerunionen: a shown error goes in by address, with its
+            // description (lower_errors/show.rs)
+            if i == 1 && name.ends_with(crate::errors::show::STEP) {
+                self.push_shown_value(a, &mut vals)?;
+                continue;
+            }
             // HOOK fehlerunionen: implicit conversion of one argument (lower_errors.rs)
             let t = match crate::lower_errors::hook_arg_type(a) {
                 Some(t) => t,
@@ -1996,6 +2031,7 @@ impl<'a> Lower<'a> {
                 }
                 Deferred::Drop(slot, ty) => self.run_drop(*slot, ty),
                 Deferred::HostGuard(tok) => self.run_host_guard_end(*tok),
+                Deferred::ThreadRecord(rec, size) => crate::thread_closure::release_record(self, *rec, *size),
             }
         }
         self.leave();
@@ -2032,6 +2068,7 @@ impl<'a> Lower<'a> {
     /// level. If cleanup happens once more further down after a `return`,
     /// that happens in an unreachable block.
     pub(crate) fn lower_defers_to(&mut self, depth: usize, with_error: bool) -> Option<()> {
+        crate::guard::release_on_exit(self);
         let mut r = Some(());
         let mut i = self.defers.len();
         while i > depth {
@@ -2047,6 +2084,7 @@ impl<'a> Lower<'a> {
                     }
                     Deferred::Drop(slot, ty) => self.run_drop(*slot, ty),
                     Deferred::HostGuard(tok) => self.run_host_guard_end(*tok),
+                    Deferred::ThreadRecord(rec, size) => crate::thread_closure::release_record(self, *rec, *size),
                 }
             }
         }
@@ -2197,7 +2235,28 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn lower_stmt(&mut self, s: &Stmt) -> Option<()> {
+    /// `break` / `continue`, `levels` loops further out than the innermost.
+    fn lower_jump(&mut self, span: Span, levels: u32, leave: bool) -> Option<()> {
+        let at = self.loops.len().checked_sub(levels as usize + 1);
+        let Some(&(brk, cont, depth)) = at.and_then(|i| self.loops.get(i)) else {
+            return self.ice(span, "jump outside a loop");
+        };
+        // Clean up first, then jump.
+        self.lower_defers_to(depth, false);
+        self.set_term(Term::Br(if leave { brk } else { cont }));
+        let dead = self.new_block();
+        self.cur = dead;
+        Some(())
+    }
+
+    pub(crate) fn lower_stmt(&mut self, s: &Stmt) -> Option<()> {
+        let temporaries = crate::guard::mark();
+        let done = self.lower_stmt_kind(s);
+        crate::guard::release_since(self, temporaries);
+        done
+    }
+
+    fn lower_stmt_kind(&mut self, s: &Stmt) -> Option<()> {
         self.begin_stmt(s);
         match s {
             Stmt::Error(_) => Some(()),
@@ -2298,6 +2357,10 @@ impl<'a> Lower<'a> {
                     r?;
                     return crate::gc_lower::hook_assign(self, target, addr);
                 }
+                // HOOK operators: `a += b` on a struct (operators.rs)
+                if let Some(done) = crate::operators::lower_compound(self, *op, target, value, addr, *span) {
+                    return done;
+                }
                 // HOOK ptrarith: `p += n` / `p -= n` move n elements (ptrarith.rs)
                 if matches!(op, ast::BinOp::Add | ast::BinOp::Sub) && crate::ptrarith::is_arith_ptr(&t) {
                     let size = crate::ptrarith::elem_size(self, &t);
@@ -2392,7 +2455,14 @@ impl<'a> Lower<'a> {
                             self.ret_term(Some(rv));
                         }
                     }
-                    None => self.ret_term(None),
+                    None => {
+                        // HOOK fehlerunionen: `return` in an `E!()` function
+                        let ret = self.info.fns.get(&self.fname).map(|s| s.ret.clone());
+                        if let Some(ret) = ret {
+                            crate::lower_errors::hook_success_without_value(self, &ret)?;
+                        }
+                        self.ret_term(None)
+                    }
                 }
                 // Everything after it is unreachable: open a new block, so that
                 // the invariant "one terminator per block" holds.
@@ -2415,33 +2485,12 @@ impl<'a> Lower<'a> {
             Stmt::For { name, start, end, body, inclusive, .. } => {
                 self.lower_for(name, start, end, body, *inclusive)
             }
-            Stmt::Break(span) => {
-                let (target, depth) = match self.loops.last() {
-                    Some((brk, _, t)) => (*brk, *t),
-                    None => return self.ice(*span, "'break' outside a loop"),
-                };
-                // Clean up first, then jump.
-                self.lower_defers_to(depth, false);
-                self.set_term(Term::Br(target));
-                let dead = self.new_block();
-                self.cur = dead;
-                Some(())
-            }
-            Stmt::Continue(span) => {
-                let (target, depth) = match self.loops.last() {
-                    Some((_, cont, t)) => (*cont, *t),
-                    None => return self.ice(*span, "'continue' outside a loop"),
-                };
-                self.lower_defers_to(depth, false);
-                self.set_term(Term::Br(target));
-                let dead = self.new_block();
-                self.cur = dead;
-                Some(())
-            }
+            Stmt::Break(span, levels) => self.lower_jump(*span, *levels, true),
+            Stmt::Continue(span, levels) => self.lower_jump(*span, *levels, false),
         }
     }
 
-    fn lower_expr_stmt(&mut self, e: &Expr) -> Option<()> {
+    pub(crate) fn lower_expr_stmt(&mut self, e: &Expr) -> Option<()> {
         // HOOK fehlerunionen: `try`/`catch`/error value as statement (lower_errors.rs)
         if let Some(r) = crate::lower_errors::hook_stmt(self, e) {
             return r;
@@ -2474,8 +2523,16 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// An expression whose temporaries die before the code behind it runs.
+    pub(crate) fn lower_condition(&mut self, e: &Expr) -> Option<Val> {
+        let temporaries = crate::guard::mark();
+        let v = self.lower_expr(e);
+        crate::guard::release_since(self, temporaries);
+        v
+    }
+
     fn lower_if(&mut self, cond: &Expr, then: &ast::Block, els: Option<&Stmt>) -> Option<()> {
-        let c = self.lower_expr(cond)?;
+        let c = self.lower_condition(cond)?;
         let then_bb = self.new_block();
         let else_bb = self.new_block();
         let join_bb = self.new_block();
@@ -2528,7 +2585,7 @@ impl<'a> Lower<'a> {
         self.set_term(Term::Br(head_bb));
 
         self.cur = head_bb;
-        let c = self.lower_expr(cond)?;
+        let c = self.lower_condition(cond)?;
         self.set_term(Term::BrCond { cond: c, then_bb: body_bb, else_bb: end_bb });
 
         self.cur = body_bb;
@@ -2661,7 +2718,7 @@ fn lower_fn(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Func> {
 }
 
 fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Func> {
-    let sig = match info.fns.get(&d.name) {
+    let mut sig = match info.fns.get(&d.name) {
         Some(s) => s.clone(),
         None => {
             dg.error(
@@ -2671,6 +2728,12 @@ fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Fun
             return None;
         }
     };
+    if crate::asyncfn::is_async(d) {
+        // inside the body `return` delivers the value, not the `Fut` callers see
+        sig.ret = crate::asyncfn::body_ret(d, &sig.ret, &info.tcx);
+        let sret = abi::ret_needs_sret(&sig.ret, &info.tcx);
+        crate::asyncfn::lower::note_body(&d.name, info.tcx.size_of(&sig.ret), sret);
+    }
 
     // --- translate the calling convention of abi.rs into FIR parameters ---
     let sret = abi::ret_needs_sret(&sig.ret, &info.tcx);
@@ -2827,7 +2890,7 @@ fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Fun
                 lo.store(ft, slot, pv);
                 lo.declare_ty(&p.name, slot, ty.clone());
             }
-            Some(ParamKind::Words(n)) if lo.needs_drop(&ty) => {
+            Some(ParamKind::Words(n)) if lo.needs_drop(&ty) && !crate::moveonly::puts_bits(&d.name) => {
                 let n = *n;
                 let (size, align) = lo.size_align(&ty);
                 let slot = lo.alloca(size.max(n as u64 * 8), align.max(8));
@@ -2840,7 +2903,7 @@ fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Fun
                 lo.declare_ty(&p.name, slot, ty.clone());
                 param_drops.push(Deferred::Drop(slot, ty.clone()));
             }
-            Some(ParamKind::Ref) if lo.needs_drop(&ty) => {
+            Some(ParamKind::Ref) if lo.needs_drop(&ty) && !crate::moveonly::puts_bits(&d.name) => {
                 let pv = lo.f.param_val(next);
                 next += 1;
                 lo.declare_ty(&p.name, pv, ty.clone());
@@ -2893,6 +2956,7 @@ fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Fun
             }
         };
         crate::capture::declare_names(&mut lo, env, caps);
+        crate::thread_closure::exit_duties(&mut lo, &d.name, env, &mut param_drops);
     }
     // r506: a host thread that never called `thread_attach` is registered by the first export it calls (the guard
     // lives in lib/gc/gc.fi). Only shared objects with the runtime, and only where a thread block exists to attach.
@@ -2916,6 +2980,10 @@ fn lower_fn_body(d: &ast::FnDecl, info: &TypeInfo, dg: &mut Diags) -> Option<Fun
     if ok && has_param_drops && !lo.terminated() {
         // falling off the end: the parameters die here
         ok = lo.lower_defers_to(0, false).is_some();
+    }
+    // HOOK fehlerunionen: the end of an `E!()` function is success
+    if ok && !lo.terminated() {
+        ok = crate::lower_errors::hook_success_without_value(&mut lo, &sig.ret).is_some();
     }
     lo.leave();
     if !ok {
@@ -3065,6 +3133,10 @@ pub fn lower_reach(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Mo
                 if !own_runtime && crate::own::fir::wants_runtime(&f) {
                     own_runtime = true;
                     refs.extend(crate::own::fir::root_names().iter().filter_map(|s| by_name.get(s.as_str()).copied()));
+                }
+                if crate::asyncfn::lower::is_body(&f.name) {
+                    let used = crate::asyncfn::lower::PASS_RUNTIME;
+                    refs.extend(used.iter().filter_map(|s| by_name.get(*s).copied()));
                 }
                 for j in refs {
                     push(j, &mut queued, &mut stack);

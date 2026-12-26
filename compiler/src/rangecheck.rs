@@ -92,7 +92,11 @@ thread_local! {
     static LEN_GETTERS: std::cell::RefCell<HashMap<String, i128>> = std::cell::RefCell::new(HashMap::default());
 }
 
-/// Copy of the table for worker threads (`parfn.rs`).
+/// The table entry of one function, for the function cache.
+pub(crate) fn len_getter(name: &str) -> Option<i128> {
+    LEN_GETTERS.with(|g| g.borrow().get(name).copied())
+}
+
 fn range_div_enabled() -> bool {
     std::env::var_os("FIRN_NO_RANGEDIV").is_none()
 }
@@ -105,6 +109,7 @@ fn checked_index_facts_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("FIRN_NO_CHECKED_INDEX_FACTS").is_none())
 }
 
+/// Copy of the table for worker threads (`parfn.rs`).
 pub(crate) fn len_getters_get() -> HashMap<String, i128> {
     LEN_GETTERS.with(|g| g.borrow().clone())
 }
@@ -217,6 +222,16 @@ pub(crate) fn ty_range(t: FTy) -> Option<Range> {
     }
 }
 
+/// A pointer is read as the unsigned word it is: copy propagation removes the cast of an address,
+/// and a test in front of a loop (`loopver.rs`) bounds the pointer itself.
+fn number_type(t: FTy) -> FTy {
+    if t == FTy::Ptr {
+        FTy::U64
+    } else {
+        t
+    }
+}
+
 fn fits(r: Range, t: Range) -> bool {
     r.0 >= t.0 && r.1 <= t.1
 }
@@ -230,6 +245,7 @@ fn meet(a: Range, b: Range) -> Range {
 /// `i64` value can be the operand of a `u64` operation, where -3 is a huge
 /// number. Only an interval of numbers that both types represent carries over.
 pub(crate) fn reinterpret(r: Range, from: FTy, to: FTy) -> Option<Range> {
+    let (from, to) = (number_type(from), number_type(to));
     if from == to {
         return Some(r);
     }
@@ -258,7 +274,7 @@ pub(crate) struct Ana<'a> {
     /// per block: the conditions that hold on every way in, with their truth
     pub(crate) facts: Vec<Vec<(Val, bool)>>,
     /// predecessors per block (for the memory-clean chain walk)
-    preds: Vec<Vec<usize>>,
+    pub(crate) preds: Vec<Vec<usize>>,
     /// r797: `dom[b][a]` = block `a` dominates block `b` (empty when the function is too big)
     dom: crate::mem2reg::Dom,
     /// r797: what a CHECK that did not trap proves about its operand, with the block of the check: a checked
@@ -429,6 +445,11 @@ impl<'a> Ana<'a> {
         }
     }
 
+    /// Whether block `d` dominates block `b`; false in functions too big to have the tree.
+    pub(crate) fn dominates(&self, d: usize, b: usize) -> bool {
+        b < self.dom.len() && self.dom.has(b, d)
+    }
+
     pub(crate) fn op_of(&self, v: Val) -> Option<&'a Op> {
         let (b, i) = self.site.get(&v)?;
         Some(&self.f.blocks[*b].insts[*i].op)
@@ -483,7 +504,7 @@ impl<'a> Ana<'a> {
         ex: Option<(Val, bool)>,
     ) -> Option<Range> {
         let t = self.f.val_ty(v);
-        let full = ty_range(t)?;
+        let full = ty_range(number_type(t))?;
         let mut r = full;
         if depth > 0 {
             if let Some(s) = self.structural(v, at, depth - 1, full, use_facts, ex) {
@@ -627,7 +648,7 @@ impl<'a> Ana<'a> {
     /// the whole type and proves nothing, so it is sound. What does work is
     /// an operand the loop guard bounds (`i + 1` under `i < 240`), every
     /// acyclic join of bounded values, and the start of a counter that moves
-    /// one way only (`monotone.rs`).
+    /// one way only (`monotone.rs`), and the end of a counter in a counted loop (`tripbound.rs`).
     fn phi_range(&self, v: Val, incoming: &[(u32, Val)], depth: u32, use_facts: bool) -> Option<Range> {
         let (home, _) = *self.site.get(&v)?;
         let n = self.f.blocks.len();
@@ -659,10 +680,8 @@ impl<'a> Ana<'a> {
             entries.push(reinterpret(r, self.f.val_ty(val), self.f.val_ty(v))?);
         }
         let union = entries.iter().copied().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))?;
-        Some(match self.monotone_bound(v, incoming, &entries, depth) {
-            Some(bound) => meet(union, bound),
-            None => union,
-        })
+        let bounds = [self.monotone_bound(v, incoming, &entries, depth), self.trip_bound(v, incoming, &entries, depth)];
+        Some(bounds.into_iter().flatten().fold(union, meet))
     }
 
     /// `x` as `v + k` (mathematically), if the definition says so and the

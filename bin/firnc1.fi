@@ -17,9 +17,11 @@
 // 6 = the code generator cannot do this FIR (floating point, > 6 arguments).
 
 import rt
+import diagnostics.codes
 import vec
 import intern
 import lexer
+import modorder
 import lexhold
 import arraylen
 import importerr
@@ -36,7 +38,8 @@ import package
 import edition
 import lock
 import parser
-import asyncrun
+import asyncfn
+import asyncsplit
 import diag
 import report
 import types
@@ -57,6 +60,7 @@ import nogctext
 import prelude
 import csalias
 import modnames
+import racecheck
 
 // ---------------------------------------------------------- module system
 //
@@ -562,32 +566,33 @@ fn complain_std_module(it: *mut intern.Interner, alias: u32) {
     }
     unsafe { rt.buf_push_bytes(&out, (&b[0]) as u64, 75) }
     unsafe { rt.buf_push_bytes(&out, (&c[0]) as u64, 125) }
-    rt.write_everything(2, rt.buf_ptr(&out), rt.buf_len(&out))
+    codes.code_report(rt.buf_ptr(&out), rt.buf_len(&out))
     rt.buf_free(&out)
 }
 
-// NAME CLASH (round 48): two DIFFERENT files with the same module name
-// were merged onto the same renaming `module__name` and would quietly
-// shadow each other. The search runs over the absolute paths, so that
-// two spellings of the same file are not a clash. Returns the index of
-// the older entry, or -1.
-fn ml_name_dup(ml: *mut ModuleList, cwd: *mut rt.Buf, new: u64, nn: usize) -> i64 {
+// NAME CLASH (round 48, r1533): module names are unique per package. Two
+// DIFFERENT files of ONE package with the same name are an error; files of two
+// packages get distinct internal names (`ml_assign_names`), libraries are not
+// checked. The search runs over the absolute paths, so that two spellings of
+// the same file are not a clash. Returns the index of the older entry, or -1.
+fn ml_name_dup(w: *mut package.World, ml: *mut ModuleList, cwd: *mut rt.Buf, new: u64, nn: usize) -> i64 {
     var an: rt.Buf = rt.buf_new()
     var bn: rt.Buf = rt.buf_new()
     var xa: rt.Buf = rt.buf_new()
     var xb: rt.Buf = rt.buf_new()
     package.absolute(&xa, new, nn, rt.buf_ptr(cwd), rt.buf_len(cwd))
     package.module_name(&an, rt.buf_ptr(&xa), rt.buf_len(&xa))
+    let mine: i64 = package.world_package_of(w, rt.buf_ptr(&xa), rt.buf_len(&xa))
     var r: i64 = 0 - 1
     var i: usize = 0
-    while i < ml_count(ml) {
+    while mine >= 0 && i < ml_count(ml) {
         package.absolute(&xb, ml_ptr(ml, i), ml_length(ml, i),
             rt.buf_ptr(cwd), rt.buf_len(cwd))
         var same_file: bool = false
         if rt.buf_len(&xa) == rt.buf_len(&xb) {
             same_file = rt.mem_eq(rt.buf_ptr(&xa), rt.buf_ptr(&xb), rt.buf_len(&xa))
         }
-        if !same_file {
+        if !same_file && package.world_package_of(w, rt.buf_ptr(&xb), rt.buf_len(&xb)) == mine {
             package.module_name(&bn, rt.buf_ptr(&xb), rt.buf_len(&xb))
             if rt.buf_len(&an) == rt.buf_len(&bn) {
                 if rt.mem_eq(rt.buf_ptr(&an), rt.buf_ptr(&bn), rt.buf_len(&an)) {
@@ -664,7 +669,7 @@ fn unreadable_root(name: u64, name_n: usize) -> i32 {
     var out: rt.Buf = rt.buf_new()
     defer rt.buf_free(&out)
     diag.diag_render(&dg, &out)
-    rt.write_everything(2, rt.buf_ptr(&out), rt.buf_len(&out))
+    codes.code_report(rt.buf_ptr(&out), rt.buf_len(&out))
     return 1
 }
 
@@ -873,7 +878,7 @@ fn imports_collect(l: *mut lexer.Lexer, s: *mut SearchSpace, w: *mut package.Wor
             }
             if target < 0 {
                 if !package.world_is_empty(w) {
-                    let double: i64 = ml_name_dup(ml, &(*s).cwd, rt.buf_ptr(&path), n)
+                    let double: i64 = ml_name_dup(w, ml, &(*s).cwd, rt.buf_ptr(&path), n)
                     if double >= 0 {
                         package.absolute(&abs, rt.buf_ptr(&path), n,
                             rt.buf_ptr(&(*s).cwd), rt.buf_len(&(*s).cwd))
@@ -949,12 +954,15 @@ fn ml_find_alias(ml: *mut ModuleList, alias: u32) -> i64 {
 // lexer prints full diagnostics): say WHICH stage said no, then exit 1.
 // Before this, exit code 1 came out of `sema` without a single word.
 static IMPORT_STD: [u8; 11] = "import std."
-static IMPLICIT_NAMES: [u8; 44] = "tostr|nummethods|strmethods|parse|vecmethods"
+static IMPLICIT_NAMES: [u8; 72] = "tostr|nummethods|strmethods|parse|vecmethods|chars|textiter|iter|mapiter"
 
 const METHOD_NUM_BIT: u32 = 256
 const METHOD_STR_BIT: u32 = 512
 const METHOD_VEC_BIT: u32 = 1024
-const METHOD_PARSE_BIT: u32 = 2048
+const METHOD_CHARS_BIT: u32 = 2048
+const METHOD_PARSE_BIT: u32 = 4096
+const METHOD_CHAIN_BIT: u32 = 8192
+const METHOD_HASH_WALK_BIT: u32 = 16384
 
 fn implicit_import(l: *mut lexer.Lexer, s: *mut SearchSpace, w: *mut package.World,
     ml: *mut ModuleList, name: u64, name_n: usize) -> bool {
@@ -993,8 +1001,20 @@ fn tostr_more(l: *mut lexer.Lexer, s: *mut SearchSpace, w: *mut package.World,
         if (flags & METHOD_VEC_BIT) != 0 {
             if implicit_import(l, s, w, ml, (&IMPLICIT_NAMES[34]) as u64, 10) { added = true }
         }
+        if (flags & METHOD_CHARS_BIT) != 0 {
+            if implicit_import(l, s, w, ml, (&IMPLICIT_NAMES[45]) as u64, 5) { added = true }
+        }
+        if (flags & prelude.SCAN_WALKS_SEQUENCE) != 0 {
+            if implicit_import(l, s, w, ml, (&IMPLICIT_NAMES[51]) as u64, 8) { added = true }
+        }
         if (flags & METHOD_PARSE_BIT) != 0 {
             if implicit_import(l, s, w, ml, (&IMPLICIT_NAMES[28]) as u64, 5) { added = true }
+        }
+        if (flags & METHOD_CHAIN_BIT) != 0 {
+            if implicit_import(l, s, w, ml, (&IMPLICIT_NAMES[60]) as u64, 4) { added = true }
+        }
+        if (flags & METHOD_HASH_WALK_BIT) != 0 {
+            if implicit_import(l, s, w, ml, (&IMPLICIT_NAMES[65]) as u64, 7) { added = true }
         }
         return added
     }
@@ -1037,9 +1057,12 @@ fn is_user_file(w: *mut package.World, s: *mut SearchSpace, path: *mut rt.Buf, r
 fn stage_failed(what: u64, what_n: usize) -> i32 {
     var head: [u8; 7] = "error: "
     var tail: [u8; 51] = " reported errors; stage 1 prints no details for it\n"
-    unsafe { rt.write_everything(2, (&head[0]) as u64, 7) }
-    rt.write_everything(2, what, what_n)
-    unsafe { rt.write_everything(2, (&tail[0]) as u64, 51) }
+    var out: rt.Buf = rt.buf_new()
+    unsafe { rt.buf_push_bytes(&out, (&head[0]) as u64, 7) }
+    rt.buf_push_bytes(&out, what, what_n)
+    unsafe { rt.buf_push_bytes(&out, (&tail[0]) as u64, 51) }
+    codes.code_report(rt.buf_ptr(&out), rt.buf_len(&out))
+    rt.buf_free(&out)
     return 1
 }
 
@@ -1055,7 +1078,7 @@ fn not_core_stop(line: u32, file: u64, file_n: usize) -> i32 {
     }
     unsafe { rt.buf_push_bytes(&out, (&m1[0]) as u64, 8) }
     unsafe { rt.buf_push_bytes(&out, (&m2[0]) as u64, 218) }
-    rt.write_everything(2, rt.buf_ptr(&out), rt.buf_len(&out))
+    codes.code_report(rt.buf_ptr(&out), rt.buf_len(&out))
     rt.buf_free(&out)
     return 3
 }
@@ -1063,7 +1086,7 @@ fn not_core_stop(line: u32, file: u64, file_n: usize) -> i32 {
 fn render_lex(l: *mut lexer.Lexer) -> i32 {
     var out: rt.Buf = rt.buf_new()
     diag.diag_render(lexer.lex_diags(l), &out)
-    rt.write_everything(2, rt.buf_ptr(&out), rt.buf_len(&out))
+    codes.code_report(rt.buf_ptr(&out), rt.buf_len(&out))
     rt.buf_free(&out)
     return 1
 }
@@ -1074,7 +1097,7 @@ fn render_pend(pd: *mut report.Pend, tree: *mut ast.Tree) -> bool {
     }
     var out: rt.Buf = rt.buf_new()
     report.pend_render(pd, tree, &out)
-    rt.write_everything(2, rt.buf_ptr(&out), rt.buf_len(&out))
+    codes.code_report(rt.buf_ptr(&out), rt.buf_len(&out))
     rt.buf_free(&out)
     return true
 }
@@ -1145,7 +1168,7 @@ fn tm_print() {
         tm_line(&b, (&n8[0]) as u64, 18, tm_acc[8])
         var t: [u8; 18] = "  total           "
         tm_line(&b, (&t[0]) as u64, 18, tm_now() - tm_start)
-        rt.write_everything(2, rt.buf_ptr(&b), rt.buf_len(&b))
+        codes.code_report(rt.buf_ptr(&b), rt.buf_len(&b))
     }
 }
 
@@ -1381,6 +1404,11 @@ fn main(start: u64) -> i32 {
         var uns_opt: [u8; 10] = "--unsafe=\0"
         var send_on: bool = true
         var send_on_opt: [u8; 16] = "--send-check=on\0"
+        var race_mode: u32 = racecheck.RACE_WARN
+        var race_opt: [u8; 8] = "--race=\0"
+        var race_off: [u8; 11] = "--race=off\0"
+        var race_warn: [u8; 12] = "--race=warn\0"
+        var race_error: [u8; 13] = "--race=error\0"
         var send_opt: [u8; 14] = "--send-check=\0"
         var moves_opt: [u8; 9] = "--moves=\0"
         var moves_vec_opt: [u8; 12] = "--moves=vec\0"
@@ -1445,7 +1473,7 @@ fn main(start: u64) -> i32 {
                     package.ptext(&ed_msg, (&ed_front[0]) as u64)
                     rt.buf_push_bytes(&ed_msg, a + 10, an - 10)
                     package.ptext(&ed_msg, (&ed_back[0]) as u64)
-                    rt.write_everything(2, rt.buf_ptr(&ed_msg), rt.buf_len(&ed_msg))
+                    codes.code_report(rt.buf_ptr(&ed_msg), rt.buf_len(&ed_msg))
                     rt.buf_free(&ed_msg)
                     return 2
                 }
@@ -1469,10 +1497,20 @@ fn main(start: u64) -> i32 {
                     package.ptext(&um_msg, (&um_front[0]) as u64)
                     rt.buf_push_bytes(&um_msg, a + 9, an - 9)
                     package.ptext(&um_msg, (&um_back[0]) as u64)
-                    rt.write_everything(2, rt.buf_ptr(&um_msg), rt.buf_len(&um_msg))
+                    codes.code_report(rt.buf_ptr(&um_msg), rt.buf_len(&um_msg))
                     rt.buf_free(&um_msg)
                     return 2
                 }
+            } else if arg_is(a, an, (&race_off[0]) as u64) {
+                race_mode = racecheck.RACE_OFF
+            } else if arg_is(a, an, (&race_warn[0]) as u64) {
+                race_mode = racecheck.RACE_WARN
+            } else if arg_is(a, an, (&race_error[0]) as u64) {
+                race_mode = racecheck.RACE_ERROR
+            } else if arg_starts(a, an, (&race_opt[0]) as u64) {
+                var bad: str = "error: --race expects off, warn, error\n"
+                rt.write_everything(2, bad.p as u64, bad.n)
+                return 2
             } else if arg_is(a, an, (&send_on_opt[0]) as u64) {
                 send_on = true
             } else if arg_starts(a, an, (&send_opt[0]) as u64) {
@@ -1509,7 +1547,7 @@ fn main(start: u64) -> i32 {
                 kernel_flag = true
             } else if arg_is(a, an, (&t_a64[0]) as u64) || arg_is(a, an, (&t_a64n[0]) as u64) {
                 var m_a64: [u8; 218] = "error: firnc1 cannot generate aarch64 yet\n  note: the Rust bootstrap can (firnc --target=aarch64-linux, docs/ROUND80.md);\n  what is missing here is the A64 code generator in Firn -- see docs/ROUND-ARM-FREESTANDING.md\n\0"
-                rt.write_everything(2, (&m_a64[0]) as u64, rt.c_length((&m_a64[0]) as u64))
+                codes.code_report((&m_a64[0]) as u64, rt.c_length((&m_a64[0]) as u64))
                 return 2
             } else {
                 if arg_is(a, an, (&pk_opt[0]) as u64) {
@@ -1558,14 +1596,14 @@ fn main(start: u64) -> i32 {
 
         if no_gc && own_not_strict {
             var m_ngo: [u8; 84] = "error: '--no-gc' requires --ownership=strict\nnote: 'firnc --help' shows the options\n"
-            rt.write_everything(2, (&m_ngo[0]) as u64, 84)
+            codes.code_report((&m_ngo[0]) as u64, 84)
             return 2
         }
 
         if pak != 0 {
             if inp != 0 {
                 var m_both: [u8; 59] = "error: --package and an input file are mutually exclusive\n\0"
-                rt.write_everything(2, (&m_both[0]) as u64, rt.c_length((&m_both[0]) as u64))
+                codes.code_report((&m_both[0]) as u64, rt.c_length((&m_both[0]) as u64))
                 return 2
             }
         }
@@ -1580,7 +1618,7 @@ fn main(start: u64) -> i32 {
                     which = (&lkd_opt[0]) as u64
                 }
                 lock.lock_error_needs_package(&lk0, which)
-                rt.write_everything(2, rt.buf_ptr(lock.lock_error(&lk0)),
+                codes.code_report(rt.buf_ptr(lock.lock_error(&lk0)),
                     rt.buf_len(lock.lock_error(&lk0)))
                 return 2
             }
@@ -1596,7 +1634,7 @@ fn main(start: u64) -> i32 {
 
         if info != 0 {
             if !package.world_ab_root(&w, info, info_n) {
-                rt.write_everything(2, rt.buf_ptr(package.world_error(&w)),
+                codes.code_report(rt.buf_ptr(package.world_error(&w)),
                     rt.buf_len(package.world_error(&w)))
                 return 2
             }
@@ -1611,14 +1649,14 @@ fn main(start: u64) -> i32 {
 
         if pak != 0 {
             if !package.world_ab_root(&w, pak, pak_n) {
-                rt.write_everything(2, rt.buf_ptr(package.world_error(&w)),
+                codes.code_report(rt.buf_ptr(package.world_error(&w)),
                     rt.buf_len(package.world_error(&w)))
                 return 2
             }
             let sp: u64 = package.world_start_ptr(&w, 0)
             if sp == 0 {
                 package.world_text_no_start(&w, 0)
-                rt.write_everything(2, rt.buf_ptr(package.world_error(&w)),
+                codes.code_report(rt.buf_ptr(package.world_error(&w)),
                     rt.buf_len(package.world_error(&w)))
                 return 2
             }
@@ -1650,6 +1688,7 @@ fn main(start: u64) -> i32 {
         defer rt.buf_free(&source)
         var name: u64 = 0
         var name_n: usize = 0
+        var stdin_name: [u8; 7] = "<stdin>"
         if inp != 0 {
             name = inp
             name_n = in_n
@@ -1660,8 +1699,7 @@ fn main(start: u64) -> i32 {
                 return unreadable_root(name, name_n)
             }
         } else {
-            var sn: [u8; 7] = "<stdin>"
-            name = (&sn[0]) as u64
+            name = (&stdin_name[0]) as u64
             name_n = 7
             if !rt.read_stdin(&source) {
                 return 2
@@ -1671,7 +1709,7 @@ fn main(start: u64) -> i32 {
         if pak == 0 {
             if inp != 0 {
                 if !package.world_ab_file(&w, name, name_n) {
-                    rt.write_everything(2, rt.buf_ptr(package.world_error(&w)),
+                    codes.code_report(rt.buf_ptr(package.world_error(&w)),
                         rt.buf_len(package.world_error(&w)))
                     return 2
                 }
@@ -1829,7 +1867,7 @@ fn main(start: u64) -> i32 {
         ml.cur = 0
         let wrc: i32 = imports_collect(l, &sr, &w, &ml)
         if wrc == 9 {
-            rt.write_everything(2, rt.buf_ptr(package.world_error(&w)),
+            codes.code_report(rt.buf_ptr(package.world_error(&w)),
                 rt.buf_len(package.world_error(&w)))
             return 2
         }
@@ -1928,7 +1966,7 @@ fn main(start: u64) -> i32 {
             ml.cur = mi
             let irc: i32 = imports_collect(vl, &sr, &w, &ml)
             if irc == 9 {
-                rt.write_everything(2, rt.buf_ptr(package.world_error(&w)),
+                codes.code_report(rt.buf_ptr(package.world_error(&w)),
                     rt.buf_len(package.world_error(&w)))
                 return 2
             }
@@ -1955,7 +1993,7 @@ fn main(start: u64) -> i32 {
             var lfile: [u8; 10] = "firn.lock\0"
             package.join(&lpath, pak, pak_n, (&lfile[0]) as u64, 9)
             if !lock.lock_finish(&lk, &w, rt.buf_ptr(&sr.cwd), rt.buf_len(&sr.cwd)) {
-                rt.write_everything(2, rt.buf_ptr(lock.lock_error(&lk)),
+                codes.code_report(rt.buf_ptr(lock.lock_error(&lk)),
                     rt.buf_len(lock.lock_error(&lk)))
                 return 2
             }
@@ -1963,13 +2001,13 @@ fn main(start: u64) -> i32 {
                 var lfound: rt.Buf = rt.buf_new()
                 if !rt.read_file(rt.buf_ptr(&lpath), &lfound) {
                     lock.lock_error_missing(&lk, rt.buf_ptr(&lpath), rt.buf_len(&lpath))
-                    rt.write_everything(2, rt.buf_ptr(lock.lock_error(&lk)),
+                    codes.code_report(rt.buf_ptr(lock.lock_error(&lk)),
                         rt.buf_len(lock.lock_error(&lk)))
                     return 2
                 }
                 if !lock.lock_error_mismatch(&lk, rt.buf_ptr(&lpath), rt.buf_len(&lpath),
                     rt.buf_ptr(&lfound), rt.buf_len(&lfound)) {
-                    rt.write_everything(2, rt.buf_ptr(lock.lock_error(&lk)),
+                    codes.code_report(rt.buf_ptr(lock.lock_error(&lk)),
                         rt.buf_len(lock.lock_error(&lk)))
                     return 2
                 }
@@ -1983,7 +2021,7 @@ fn main(start: u64) -> i32 {
                     package.ptext(&eb, (&m_w1[0]) as u64)
                     rt.buf_push_bytes(&eb, rt.buf_ptr(&lpath), rt.buf_len(&lpath))
                     package.ptext(&eb, (&m_w2[0]) as u64)
-                    rt.write_everything(2, rt.buf_ptr(&eb), rt.buf_len(&eb))
+                    codes.code_report(rt.buf_ptr(&eb), rt.buf_len(&eb))
                     return 2
                 }
             }
@@ -2037,59 +2075,17 @@ fn main(start: u64) -> i32 {
         }
 
         // --- The order of the second pass. Without a type alias anywhere it is
-        // the order of the queue, as always. With one, a module comes after the
-        // modules it imports (a cycle is broken at the first module that is
-        // left), because an alias is published when its module has been parsed.
+        // the order of the queue, as always; with one, imports come first.
         var order: Vec[u32] = vec_new[u32]()
         defer vec_free[u32](&order)
-        var placed: Vec[u32] = vec_new[u32]()
-        defer vec_free[u32](&placed)
-        var oq: usize = 0
-        while oq < ml_count(&ml) {
-            vec_push[u32](&placed, 0)
-            oq = oq + 1
+        if !alias_any { vec_clear[u32](&dep_from) }
+        var dep_to: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&dep_to)
+        for d in 0..vec_len[u32](&dep_from) {
+            let found: i64 = ml_find_alias(&ml, vec_at[u32](&dep_alias, d))
+            vec_push[u32](&dep_to, if found > 0 { found as u32 } else { modorder.NO_MODULE })
         }
-        var round: usize = 1
-        while round < ml_count(&ml) {
-            var pick: usize = 0
-            var cand: usize = 1
-            while cand < ml_count(&ml) && pick == 0 {
-                if vec_at[u32](&placed, cand) == 0 {
-                    var blocked: bool = false
-                    if alias_any {
-                        var de: usize = 0
-                        while de < vec_len[u32](&dep_from) && !blocked {
-                            if vec_at[u32](&dep_from, de) as usize == cand {
-                                let dj: i64 = ml_find_alias(&ml, vec_at[u32](&dep_alias, de))
-                                if dj > 0 && dj as usize != cand {
-                                    if vec_at[u32](&placed, dj as usize) == 0 {
-                                        blocked = true
-                                    }
-                                }
-                            }
-                            de = de + 1
-                        }
-                    }
-                    if !blocked {
-                        pick = cand
-                    }
-                }
-                cand = cand + 1
-            }
-            if pick == 0 {
-                // a cycle of imports: take the first module that is left
-                cand = 1
-                while cand < ml_count(&ml) && pick == 0 {
-                    if vec_at[u32](&placed, cand) == 0 {
-                        pick = cand
-                    }
-                    cand = cand + 1
-                }
-            }
-            vec_set[u32](&placed, pick, 1)
-            vec_push[u32](&order, pick as u32)
-            round = round + 1
-        }
+        modorder.imports_first(ml_count(&ml), &dep_from, &dep_to, &order)
 
         // r679: array lengths may name a constant of any file, also of one that
         // is parsed later.
@@ -2136,7 +2132,7 @@ fn main(start: u64) -> i32 {
             parser.par_if_set(&mp, (&ifreg) as u64)
             parser.par_env_set(&mp, start, rt.buf_ptr(&env_allow), rt.buf_len(&env_allow), (&env_notes) as u64)
             parser.par_time_set(&mp)
-            asyncrun.run(&mp)
+            asyncfn.run(&mp)
             let bad: bool = parser.par_not_core(&mp)
             let bad_line: u32 = parser.par_not_core_line(&mp)
             let fail: usize = parser.par_error(&mp)
@@ -2183,7 +2179,7 @@ fn main(start: u64) -> i32 {
         parser.par_env_set(&p, start, rt.buf_ptr(&env_allow), rt.buf_len(&env_allow), (&env_notes) as u64)
         parser.par_time_set(&p)
         gc.gc_root_begin(&gcreg)
-        asyncrun.run(&p)
+        asyncfn.run(&p)
         gc.gc_root_end(&gcreg)
         // ROUND FIRN-ENV: the manifest of `--env-log`. It is printed as soon as
         // the root file is read, because `__env_or` is resolved WHILE parsing
@@ -2193,9 +2189,9 @@ fn main(start: u64) -> i32 {
         if env_log {
             if rt.buf_len(&env_notes) == 0 {
                 var enone: [u8; 49] = "env: no build time environment variable was read\n"
-                rt.write_everything(2, (&enone[0]) as u64, 49)
+                codes.code_report((&enone[0]) as u64, 49)
             } else {
-                rt.write_everything(2, rt.buf_ptr(&env_notes), rt.buf_len(&env_notes))
+                codes.code_report(rt.buf_ptr(&env_notes), rt.buf_len(&env_notes))
             }
         }
         if parser.par_not_core(&p) {
@@ -2235,6 +2231,11 @@ fn main(start: u64) -> i32 {
                 rt.buf_push_bytes(&gq, (&aeo[0]) as u64, 48)
             }
             if no_gc {
+                // a run time with threads (bit 64) dispatches `thread_start` too
+                if gc_scan & 64 != 0 && gc_scan & 16 == 0 {
+                    var fnt: [u8; 198] = "// Round 49: default of the thread dispatcher. The program\n// declares none of its own, so a thread does nothing.\nfn __thread_work(kind: u64, arg: u64) -> u64 {\n    return kind + arg - kind - arg\n}\n"
+                    rt.buf_push_bytes(&gq, (&fnt[0]) as u64, 198)
+                }
                 nogctext.nogctext_write(&gq, gc_scan & 64 != 0)
             } else {
                 // Round 47: the empty default of the finalizer dispatcher -- only
@@ -2388,6 +2389,7 @@ fn main(start: u64) -> i32 {
         sema.sema_kernel_set(&sm, kernel)
         sema.sema_mv_vec_set(&sm, moves_vec)
         sema.sema_send_set(&sm, send_on)
+        sema.sema_race_set(&sm, race_mode)
         sema.sema_unsafe_mode_set(&sm, unsafe_mode)
         var uf_i: usize = 0
         while uf_i < vec_len[u32](&user_files) {
@@ -2451,6 +2453,8 @@ fn main(start: u64) -> i32 {
             var stg: [u8; 12] = "the lowering"
             return stage_failed((&stg[0]) as u64, 12)
         }
+
+        asyncsplit.run(lower.low_fir(&lo), it, lower.low_bodies(&lo))
 
         if eager && !lower.low_unsuitable(&lo) {
             prune.prune_fir(lower.low_fir(&lo), it, tree as u64, (&ifreg) as u64)

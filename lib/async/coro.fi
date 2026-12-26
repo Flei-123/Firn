@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/async/coro.fi -- futures and coroutines without their value types (docs/ASYNC.md).
+//
+// The compiler calls `enter`, `leave`, `current`, `park`, `cancelled`, `release` and `suspend`
+// (compiler/src/asyncfn); the offsets of `Coro.frame`, `state` and `result` are compiled in.
+
+import std.rt
+import std.gcobj
+import async.ambient
+
+export {
+    Head, head_alloc, release, complete, cancel, is_done, is_abandoned, set_waiter, set_hook,
+    enter, leave, current, park, cancelled, suspend,
+}
+
+// The value of a future follows its head directly: 64 bytes keep every value type aligned.
+struct Head {
+    flags: u64,
+    waiter: u64, // fn(u64), called once when the value is there
+    waiter_arg: u64,
+    hook: u64, // fn(u64 head): detaches whatever would complete a future that no coroutine computes
+    a: u64, // ... and its two words
+    b: u64,
+    coro: u64, // the coroutine computing the value, 0 = none or finished
+    bytes: u64,
+}
+
+struct Coro {
+    frame: u64, // the locals of the async fn (offset 0)
+    state: u64, // suspend point to continue at, 0 = entry (offset 8)
+    result: u64, // where the returned value goes (offset 16)
+    head: u64,
+    resume: u64, // fn()
+    waiting_on: u64,
+    prev: u64, // the coroutine that ran before this one
+    flags: u64,
+    bytes: u64,
+    thread: u64, // ambient record of the thread it runs on; also keeps the frame 16-aligned
+}
+
+const HEAD_BYTES: usize = 64
+const CORO_BYTES: usize = 80
+const DONE: u64 = 1
+const ABANDONED: u64 = 2
+const RUNNING: u64 = 1
+const CANCELLED: u64 = 2
+// `state` after the body has returned
+const FINISHED: u64 = 18446744073709551615
+
+// one word the collector takes for a pointer; the type of a block's scan pattern
+struct Scanned {
+    word: fn(),
+}
+
+// Zeroed and scanned conservatively: a value or a local may hold `str` / `Gc` pointers.
+fn block(n: usize) -> u64 {
+    let p: u64 = rt.heap_alloc(n)
+    rt.mem_set(p, 0, n)
+    gc_track[Scanned](p, n)
+    return p
+}
+
+fn unblock(p: u64, n: usize) {
+    gc_untrack[Scanned](p)
+    rt.heap_free(p, n)
+}
+
+fn head_alloc(val_bytes: usize) -> u64 {
+    let n: usize = HEAD_BYTES + (val_bytes + 7) / 8 * 8
+    let p: u64 = block(n)
+    unsafe {
+        let h: *mut Head = p as *mut Head
+        (*h).bytes = n as u64
+    }
+    return p
+}
+
+fn release(head: u64) {
+    unsafe {
+        let h: *mut Head = head as *mut Head
+        unblock(head, (*h).bytes as usize)
+    }
+}
+
+fn is_done(head: u64) -> bool {
+    unsafe {
+        let h: *mut Head = head as *mut Head
+        return ((*h).flags & DONE) != 0
+    }
+}
+
+fn is_abandoned(head: u64) -> bool {
+    unsafe {
+        let h: *mut Head = head as *mut Head
+        return ((*h).flags & ABANDONED) != 0
+    }
+}
+
+fn set_waiter(head: u64, f: u64, arg: u64) {
+    unsafe {
+        let h: *mut Head = head as *mut Head
+        (*h).waiter = f
+        (*h).waiter_arg = arg
+    }
+}
+
+fn set_hook(head: u64, hook: u64, a: u64, b: u64) {
+    unsafe {
+        let h: *mut Head = head as *mut Head
+        (*h).hook = hook
+        (*h).a = a
+        (*h).b = b
+    }
+}
+
+// The value is stored: wake the waiter. The waiter may consume and free the
+// future, so calling it is the last thing that happens here.
+fn complete(head: u64) {
+    unsafe {
+        let h: *mut Head = head as *mut Head
+        (*h).flags = (*h).flags | DONE
+        (*h).hook = 0
+        if (*h).waiter != 0 {
+            let f: fn(u64) = (*h).waiter as fn(u64)
+            (*h).waiter = 0
+            f((*h).waiter_arg)
+        }
+    }
+}
+
+// Gives the future up. A running coroutine stops at its next await; a suspended
+// one runs its `defer`s and `drop`s before this returns. A value that is already
+// there is NOT destroyed here (`fut.cancel` knows its type).
+fn cancel(head: u64) {
+    unsafe {
+        let h: *mut Head = head as *mut Head
+        if (*h).coro != 0 {
+            cancel_coro((*h).coro)
+        } else if ((*h).flags & DONE) != 0 {
+            release(head)
+        } else if (*h).hook != 0 {
+            let f: fn(u64) = (*h).hook as fn(u64)
+            f(head)
+            release(head)
+        } else {
+            // nothing to detach: whoever delivers the value later frees it
+            (*h).flags = (*h).flags | ABANDONED
+            (*h).waiter = 0
+        }
+    }
+}
+
+fn cancel_coro(addr: u64) {
+    unsafe {
+        let co: *mut Coro = addr as *mut Coro
+        if ((*co).flags & CANCELLED) != 0 {
+            return
+        }
+        (*co).flags = (*co).flags | CANCELLED
+        if ((*co).flags & RUNNING) != 0 {
+            return
+        }
+        // innermost first, like unwinding: the awaited future runs its cleanup before the awaiting one
+        let child: u64 = (*co).waiting_on
+        (*co).waiting_on = 0
+        if child != 0 {
+            cancel(child)
+        }
+        resume_coro(addr)
+    }
+}
+
+fn push(addr: u64) {
+    unsafe {
+        let co: *mut Coro = addr as *mut Coro
+        let r: usize = ambient.record()
+        let running: *mut u64 = ambient.running(r)
+        (*co).prev = *running
+        (*co).thread = r as u64
+        (*co).flags = (*co).flags | RUNNING
+        *running = addr
+    }
+}
+
+// Starts a coroutine and returns its future; the caller runs the body up to the
+// first suspension and then calls `leave`.
+fn enter(frame_bytes: u64, val_bytes: u64, resume: u64) -> u64 {
+    let head: u64 = head_alloc(val_bytes as usize)
+    let n: usize = CORO_BYTES + frame_bytes as usize
+    let addr: u64 = block(n)
+    unsafe {
+        let co: *mut Coro = addr as *mut Coro
+        (*co).frame = addr + CORO_BYTES as u64
+        (*co).result = head + HEAD_BYTES as u64
+        (*co).head = head
+        (*co).resume = resume
+        (*co).bytes = n as u64
+        let h: *mut Head = head as *mut Head
+        (*h).coro = addr
+    }
+    push(addr)
+    return head
+}
+
+// The body returned: either it suspended, or it is finished.
+fn leave(head: u64) {
+    unsafe {
+        let h: *mut Head = head as *mut Head
+        let addr: u64 = (*h).coro
+        let co: *mut Coro = addr as *mut Coro
+        let r: usize = (*co).thread as usize
+        *ambient.running(r) = (*co).prev
+        ambient.settle(r)
+        (*co).flags = (*co).flags & ~RUNNING
+        if (*co).state != FINISHED {
+            return
+        }
+        let dropped: bool = ((*co).flags & CANCELLED) != 0
+        (*h).coro = 0
+        unblock(addr, (*co).bytes as usize)
+        if dropped {
+            release(head)
+        } else {
+            complete(head)
+        }
+    }
+}
+
+fn resume_coro(addr: u64) {
+    push(addr)
+    unsafe {
+        let co: *mut Coro = addr as *mut Coro
+        let f: fn() = (*co).resume as fn()
+        f()
+        leave((*co).head)
+    }
+}
+
+// the waiter of an awaited future
+fn wake(addr: u64) {
+    unsafe {
+        let co: *mut Coro = addr as *mut Coro
+        (*co).waiting_on = 0
+    }
+    resume_coro(addr)
+}
+
+fn current() -> u64 {
+    return ambient.current()
+}
+
+// true: the running coroutine has to suspend until `head` is complete.
+fn park(addr: u64, head: u64) -> bool {
+    unsafe {
+        let co: *mut Coro = addr as *mut Coro
+        if ((*co).flags & CANCELLED) != 0 {
+            cancel(head)
+            return false
+        }
+        if is_done(head) {
+            return false
+        }
+        set_waiter(head, wake as u64, addr)
+        (*co).waiting_on = head
+        return true
+    }
+}
+
+fn cancelled(addr: u64) -> bool {
+    unsafe {
+        let co: *mut Coro = addr as *mut Coro
+        return ((*co).flags & CANCELLED) != 0
+    }
+}
+
+// Marks a suspend point for the compiler, which replaces every call by a return.
+fn suspend() {
+}

@@ -127,7 +127,7 @@ run_neg_case() {      # $1 = file
         *expect_error_count:*)
             want=$(sed -n '2p' "$file")
             want=${want#*expect_error_count: }
-            got=$(grep -c '^error:' "$out")
+            got=$(grep -cE '^error(\[F[0-9]+\])?:' "$out")
             if [ "$got" -ne "$want" ]; then neg_fail "$file" "$got errors reported, expected $want"; return; fi
             ;;
     esac

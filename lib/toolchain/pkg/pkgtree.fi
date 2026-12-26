@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: MPL-2.0
+// `tree`: the dependency graph, and for a package that sits in several
+// directories which copy the compiler takes (docs/PACKAGES.md, diamonds).
+import std.fs
+import std.pystr
+import toolchain.tcargs
+import toolchain.tcpaths
+import toolchain.pkg.pkgsys
+import toolchain.pkg.pkgmanifest
+import toolchain.pkg.pkgdeps
+import toolchain.pkg.semver
+
+export { tree }
+
+const NO_PIN: str = "-"
+
+struct Line {
+    indent: str,
+    name: str,
+    version: str,
+    dir: str,
+    pin: str,
+    source: str,
+    missing: bool,
+    // Shown before; its own dependencies are not repeated.
+    seen: bool,
+}
+
+fn describe(dir: str, rows: *mut pkgdeps.Rows, name: str, shown: str) -> str {
+    let at: usize = pkgdeps.find(rows, name)
+    unsafe {
+        let path: str = pkgsys.join(dir, shown)
+        if at < vec_len[pkgdeps.Row](&(*rows).list) && pkgsys.absolute(path) == pkgsys.absolute(pkgdeps.checkout_of(dir, name)) {
+            let r: *mut pkgdeps.Row = vec_elem_ptr[pkgdeps.Row](&(*rows).list, at)
+            return "git " + (*r).url + "@" + pkgsys.short_rev((*r).rev)
+        }
+        return "path " + shown
+    }
+}
+
+fn pin_of(dir: str) -> str {
+    let pin: str = pystr.strip(tcpaths.read_text(pkgsys.join(dir, ".firn/pin")))
+    if pin.length() == 0 {
+        return NO_PIN
+    }
+    return pin
+}
+
+fn contains(list: *mut Vec[str], text: str) -> bool {
+    for i in 0..tcargs.count(list) {
+        if tcargs.arg(list, i) == text {
+            return true
+        }
+    }
+    return false
+}
+
+fn collect(dir: str, indent: str, visited: *mut Vec[str], out: *mut Vec[Line]) {
+    var m: pkgmanifest.Manifest = pkgmanifest.read(dir)
+    var rows: pkgdeps.Rows = pkgdeps.read(dir)
+    for i in 0..vec_len[pkgmanifest.Needs](&m.needs) {
+        let n: *mut pkgmanifest.Needs = vec_elem_ptr[pkgmanifest.Needs](&m.needs, i)
+        unsafe {
+            let path: str = pkgsys.join(dir, (*n).path)
+            var line: Line = Line {
+                indent: indent, name: (*n).name, version: "", dir: "", pin: NO_PIN,
+                source: describe(dir, &rows, (*n).name, (*n).path), missing: !fs.is_dir(path), seen: false,
+            }
+            if !line.missing {
+                let child: pkgmanifest.Manifest = pkgmanifest.read(path)
+                line.version = child.version
+                line.dir = pkgsys.absolute(path)
+                line.pin = pin_of(path)
+                line.seen = contains(visited, line.dir)
+            }
+            vec_push[Line](out, line)
+            if !line.missing && !line.seen {
+                vec_push[str](visited, line.dir)
+                collect(path, indent + "  ", visited, out)
+            }
+        }
+    }
+    vec_free[pkgmanifest.Needs](&m.needs)
+    vec_free[pkgdeps.Row](&rows.list)
+}
+
+fn newer(a: str, b: str) -> bool {
+    var x: semver.Version = semver.parse_version(a)
+    var y: semver.Version = semver.parse_version(b)
+    return semver.compare_versions(&x, &y) > 0
+}
+
+// What the copies of one package have in common.
+struct Choice {
+    copies: usize,
+    best: str,
+    // "" when copies of the best version differ in content.
+    winner: str,
+}
+
+// Every directory counts once, however often the tree shows it.
+fn first_of_its_dir(all: *mut Vec[Line], at: usize) -> bool {
+    unsafe {
+        let line: *mut Line = vec_elem_ptr[Line](all, at)
+        for i in 0..at {
+            let other: *mut Line = vec_elem_ptr[Line](all, i)
+            if !(*other).missing && (*other).name == (*line).name && (*other).dir == (*line).dir {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+fn choose(all: *mut Vec[Line], name: str) -> Choice {
+    var c: Choice = Choice { copies: 0, best: "", winner: "" }
+    var first_pin: str = ""
+    var same: bool = true
+    for i in 0..vec_len[Line](all) {
+        let line: *mut Line = vec_elem_ptr[Line](all, i)
+        unsafe {
+            if (*line).missing || (*line).name != name || !first_of_its_dir(all, i) {
+                continue
+            }
+            c.copies = c.copies + 1
+            if c.best.length() == 0 || newer((*line).version, c.best) {
+                c.best = (*line).version
+                c.winner = (*line).dir
+                first_pin = (*line).pin
+                same = true
+            } else if (*line).version == c.best {
+                same = same && (*line).pin == first_pin && first_pin != NO_PIN
+                if (*line).dir.compare(c.winner) < 0 {
+                    c.winner = (*line).dir
+                }
+            }
+        }
+    }
+    if !same {
+        c.winner = ""
+    }
+    return c
+}
+
+fn mark_of(all: *mut Vec[Line], line: *Line) -> str {
+    unsafe {
+        let c: Choice = choose(all, (*line).name)
+        if c.copies <= 1 {
+            return ""
+        }
+        if (*line).version != c.best {
+            return " [not used: " + c.best + " wins]"
+        }
+        if c.winner.length() == 0 {
+            return " [conflict: same version, different content]"
+        }
+        if (*line).dir == c.winner {
+            return " [used]"
+        }
+        return " [not used: same package as the used copy]"
+    }
+}
+
+fn print(all: *mut Vec[Line]) {
+    for i in 0..vec_len[Line](all) {
+        let line: *mut Line = vec_elem_ptr[Line](all, i)
+        unsafe {
+            if (*line).missing {
+                pkgsys.say((*line).indent + (*line).name + " (" + (*line).source + ") [missing: run firn fetch]")
+                continue
+            }
+            pkgsys.say((*line).indent + (*line).name + " " + (*line).version + " (" + (*line).source + ")" + mark_of(all, line))
+            if (*line).seen {
+                pkgsys.say((*line).indent + "  (*)")
+            }
+        }
+    }
+}
+
+fn tree(dir: str) -> i32 {
+    let m: pkgmanifest.Manifest = pkgmanifest.read(dir)
+    pkgsys.say(m.name + " " + m.version)
+    var visited: Vec[str] = vec_new[str]()
+    vec_push[str](&visited, pkgsys.absolute(dir))
+    var all: Vec[Line] = vec_new[Line]()
+    collect(dir, "  ", &visited, &all)
+    print(&all)
+    vec_free[Line](&all)
+    vec_free[str](&visited)
+    return 0
+}

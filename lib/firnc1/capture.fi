@@ -10,7 +10,8 @@ import types
 export { Caps, caps_new, caps_free, caps_open, caps_close, caps_stays, caps_use, caps_change, caps_is_captured,
     caps_index, caps_count, caps_name, caps_ty, caps_mode, caps_mode_set, caps_off, caps_store, caps_layout,
     caps_tid, caps_tid_set, caps_size, caps_align,
-    M_COPY, M_BORROW, M_CHANGE, M_MOVE, S_STATIC, S_FRAME, S_HEAP, is_borrow }
+    M_COPY, M_BORROW, M_CHANGE, M_MOVE, S_STATIC, S_FRAME, S_HEAP, S_THREAD, is_borrow,
+    T_NONE, T_DETACHED, T_SCOPED, T_SCOPE_BODY, caps_thread_note, caps_thread_mode, caps_mark_scope, caps_scope_base }
 
 const NONE: u32 = 4294967295
 
@@ -22,6 +23,15 @@ const M_MOVE: u8 = 3
 const S_STATIC: u8 = 0 // no captures: one word in `.rodata`
 const S_FRAME: u8 = 1
 const S_HEAP: u8 = 2
+const S_THREAD: u8 = 3 // outside the collected heap, released by the one run of the closure
+
+// A closure written at a call of a thread sink (threadclos.fi).
+const T_NONE: u8 = 0
+const T_DETACHED: u8 = 1 // the thread may outlive the function: captures are copied or moved in
+const T_SCOPED: u8 = 2 // joined before the function goes on: owners are borrowed
+const T_SCOPE_BODY: u8 = 3 // not on a thread: the body of `thread.scope`
+
+const FRAME_SCOPE_BODY: u8 = 2 // value in `stays`: the closure stays and is a scope body
 
 struct Caps {
     // the closure bodies being checked, innermost last
@@ -44,6 +54,9 @@ struct Caps {
     c_ty: Vec[u32],
     c_mode: Vec[u8],
     c_off: Vec[u64],
+    // closures that run on another thread, noted before their bodies are checked
+    t_name: Vec[u32],
+    t_mode: Vec[u8],
 }
 
 fn caps_new() -> Caps {
@@ -53,6 +66,7 @@ fn caps_new() -> Caps {
         k_name: vec_new[u32](), k_first: vec_new[u32](), k_count: vec_new[u32](), k_store: vec_new[u8](),
         k_tid: vec_new[u64](), k_size: vec_new[u64](), k_align: vec_new[u64](),
         c_name: vec_new[u32](), c_ty: vec_new[u32](), c_mode: vec_new[u8](), c_off: vec_new[u64](),
+        t_name: vec_new[u32](), t_mode: vec_new[u8](),
     }
 }
 
@@ -75,6 +89,42 @@ fn caps_free(c: *mut Caps) {
         vec_free[u32](&(*c).c_ty)
         vec_free[u8](&(*c).c_mode)
         vec_free[u64](&(*c).c_off)
+        vec_free[u32](&(*c).t_name)
+        vec_free[u8](&(*c).t_mode)
+    }
+}
+
+fn caps_thread_note(c: *mut Caps, name: u32, mode: u8) {
+    unsafe {
+        vec_push[u32](&(*c).t_name, name)
+        vec_push[u8](&(*c).t_mode, mode)
+    }
+}
+
+fn caps_thread_mode(c: *mut Caps, name: u32) -> u8 {
+    unsafe {
+        for i in 0 as usize..vec_len[u32](&(*c).t_name) {
+            if vec_at[u32](&(*c).t_name, i) == name { return vec_at[u8](&(*c).t_mode, i) }
+        }
+        return T_NONE
+    }
+}
+
+// The closure just opened is the body of `thread.scope`.
+fn caps_mark_scope(c: *mut Caps) {
+    unsafe { vec_set[u8](&(*c).stays, vec_len[u8](&(*c).stays) - 1, FRAME_SCOPE_BODY) }
+}
+
+// The variables below this number outlive the innermost scope body around the closure
+// checked last; 0 (none do) when its threads are not started in one.
+fn caps_scope_base(c: *mut Caps) -> u32 {
+    unsafe {
+        var i: usize = vec_len[u8](&(*c).stays)
+        while i > 0 {
+            i = i - 1
+            if vec_at[u8](&(*c).stays, i) == FRAME_SCOPE_BODY { return vec_at[u32](&(*c).base, i) }
+        }
+        return 0
     }
 }
 

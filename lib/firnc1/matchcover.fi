@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/matchcover.fi -- the one exhaustiveness check: a pattern matrix,
+// one row per unguarded arm (twin of compiler/src/match_cover.rs).
 
 import vec
 import pattern
+import patseq
 
-export { variant_covered, tuple_covered }
+export { arm_rows, covered, variant_covered, cover_all }
 
 const NONE: u32 = 4294967295
 
@@ -115,13 +118,43 @@ fn cover_enum(m: *mut pattern.Pat, rows: *mut Vec[u32], n: usize, w: usize, ei: 
     return true
 }
 
+// `name @ p` covers what `p` covers: the first column loses its names.
+fn strip_names(m: *mut pattern.Pat, rows: *mut Vec[u32], n: usize, w: usize) {
+    var r: usize = 0
+    while r < n {
+        var p: u32 = vec_at[u32](rows, r * w)
+        while p != NONE && pattern.pat_mu_kind(m, p) == pattern.MU_AT {
+            p = pattern.pat_mu_child(m, pattern.pat_mu_soff(m, p))
+        }
+        vec_set[u32](rows, r * w, p)
+        r = r + 1
+    }
+}
+
+// Is there a row that accepts whatever is left?
+fn has_catch_all(m: *mut pattern.Pat, rows: *mut Vec[u32], n: usize, w: usize) -> bool {
+    var r: usize = 0
+    while r < n {
+        var c: usize = 0
+        while c < w && is_wild(m, vec_at[u32](rows, r * w + c)) {
+            c = c + 1
+        }
+        if c == w {
+            return true
+        }
+        r = r + 1
+    }
+    return false
+}
+
 fn cover_all(m: *mut pattern.Pat, rows: *mut Vec[u32], n: usize, w: usize) -> bool {
     if n == 0 {
         return false
     }
-    if w == 0 {
+    if w == 0 || has_catch_all(m, rows, n, w) {
         return true
     }
+    strip_names(m, rows, n, w)
     var first: u32 = NONE
     var r: usize = 0
     while r < n && first == NONE {
@@ -138,6 +171,9 @@ fn cover_all(m: *mut pattern.Pat, rows: *mut Vec[u32], n: usize, w: usize) -> bo
     if k == pattern.MU_VARIANT && pattern.pat_mu_ei(m, first) != NONE {
         return cover_enum(m, rows, n, w, pattern.pat_mu_ei(m, first))
     }
+    if k == pattern.MU_SEQ {
+        return patseq.cover_seq(m, rows, n, w)
+    }
     if k == pattern.MU_TUPLE {
         return cover_ctor_rows(m, rows, n, w, NONE, pattern.pat_mu_slen(m, first) as usize)
     }
@@ -147,27 +183,43 @@ fn cover_all(m: *mut pattern.Pat, rows: *mut Vec[u32], n: usize, w: usize) -> bo
     return cover_default(m, rows, n, w)
 }
 
-fn variant_covered(m: *mut pattern.Pat, aoff: u32, alen: u32, vi: u32) -> bool {
-    var rows: Vec[u32] = vec_new[u32]()
-    var ai: u32 = 0
-    while ai < alen {
-        pattern.pat_alternatives(m, pattern.pat_a_pat(m, aoff + ai), &rows)
-        ai = ai + 1
+// One row per alternative; `name @ (A | B)` (what `Err(e)` becomes, errpat.fi)
+// splits like `A | B`.
+fn push_rows(m: *mut pattern.Pat, p: u32, rows: *mut Vec[u32]) {
+    let kind: u32 = pattern.pat_mu_kind(m, p)
+    if kind == pattern.MU_AT {
+        push_rows(m, pattern.pat_mu_child(m, pattern.pat_mu_soff(m, p)), rows)
+        return
     }
-    let ok: bool = cover_variant_rows(m, &rows, vec_len[u32](&rows), 1, vi)
-    vec_free[u32](&rows)
-    return ok
+    if kind != pattern.MU_OR {
+        vec_push[u32](rows, p)
+        return
+    }
+    var k: u32 = 0
+    while k < pattern.pat_mu_slen(m, p) {
+        push_rows(m, pattern.pat_mu_child(m, pattern.pat_mu_soff(m, p) + k), rows)
+        k = k + 1
+    }
 }
 
-// Do the arms cover every value of the tuple they match?
-fn tuple_covered(m: *mut pattern.Pat, aoff: u32, alen: u32) -> bool {
-    var rows: Vec[u32] = vec_new[u32]()
+// The rows of the matrix: the alternatives of every arm without a guard (an
+// arm with a guard never counts).
+fn arm_rows(m: *mut pattern.Pat, aoff: u32, alen: u32, rows: *mut Vec[u32]) {
     var ai: u32 = 0
     while ai < alen {
-        pattern.pat_alternatives(m, pattern.pat_a_pat(m, aoff + ai), &rows)
+        if pattern.pat_a_guard(m, aoff + ai) == 0 {
+            push_rows(m, pattern.pat_a_pat(m, aoff + ai), rows)
+        }
         ai = ai + 1
     }
-    let ok: bool = cover_all(m, &rows, vec_len[u32](&rows), 1)
-    vec_free[u32](&rows)
-    return ok
+}
+
+// Do the rows cover every value?
+fn covered(m: *mut pattern.Pat, rows: *mut Vec[u32]) -> bool {
+    return cover_all(m, rows, vec_len[u32](rows), 1)
+}
+
+// Do they cover every value built by the variant `vi`?
+fn variant_covered(m: *mut pattern.Pat, rows: *mut Vec[u32], vi: u32) -> bool {
+    return cover_variant_rows(m, rows, vec_len[u32](rows), 1, vi)
 }

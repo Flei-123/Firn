@@ -19,6 +19,8 @@ pub enum Type {
     Usize,
     Isize,
     Bool,
+    /// One Unicode scalar value: four bytes like `u32`, but its own type without arithmetic.
+    Char,
     /// IEEE-754 binary64 (SPEC §8.6).
     F64,
     /// **ROUND 71** — IEEE-754 binary32, the second floating point type.
@@ -27,7 +29,8 @@ pub enum Type {
     /// be READ — 32-bit floats stand in all of them.
     F32,
     /// Pointer; `mutable` = `*mut T`.
-    Ptr { mutable: bool, inner: Box<Type> },
+    /// `reference`: a `&T`, which needs no `unsafe` to be read.
+    Ptr { mutable: bool, reference: bool, inner: Box<Type> },
     Array(Box<Type>, u64),
     /// Index into `TypeCtx::structs`.
     Struct(usize),
@@ -63,7 +66,7 @@ pub enum Type {
 
 impl Type {
     pub fn ptr(inner: Type, mutable: bool) -> Type {
-        Type::Ptr { mutable, inner: Box::new(inner) }
+        Type::Ptr { mutable, reference: false, inner: Box::new(inner) }
     }
     pub fn is_int(&self) -> bool {
         matches!(
@@ -104,7 +107,7 @@ impl Type {
         match self {
             Type::I8 | Type::U8 => 8,
             Type::I16 | Type::U16 => 16,
-            Type::I32 | Type::U32 => 32,
+            Type::I32 | Type::U32 | Type::Char => 32,
             Type::I64 | Type::U64 | Type::Usize | Type::Isize => 64,
             Type::UntypedInt => 64,
             Type::F32 => 32,
@@ -201,7 +204,7 @@ impl TypeCtx {
         match t {
             Type::I8 | Type::U8 | Type::Bool => 1,
             Type::I16 | Type::U16 => 2,
-            Type::I32 | Type::U32 | Type::F32 => 4,
+            Type::I32 | Type::U32 | Type::Char | Type::F32 => 4,
             Type::I64 | Type::U64 | Type::Usize | Type::Isize | Type::UntypedInt => 8,
             Type::F64 => 8,
             // ROUND 82: sixteen octets, and sixteen byte aligned (align_of
@@ -249,6 +252,7 @@ impl TypeCtx {
             Type::Usize => "usize".into(),
             Type::Isize => "isize".into(),
             Type::Bool => "bool".into(),
+            Type::Char => "char".into(),
             Type::F64 => "f64".into(),
             Type::F32 => "f32".into(),
             Type::V128 => "v128".into(),
@@ -260,7 +264,8 @@ impl TypeCtx {
                     None => "Gc[?]".into(),
                 }
             }
-            Type::Ptr { mutable, inner } => {
+            Type::Ptr { reference: true, inner, .. } => format!("&{}", self.name_of(inner)),
+            Type::Ptr { mutable, inner, .. } => {
                 if *mutable {
                     format!("*mut {}", self.name_of(inner))
                 } else {
@@ -318,7 +323,6 @@ pub fn alias_of(name: &str) -> Option<&'static str> {
         "byte" => "u8",
         "ushort" => "u16",
         "uint" => "u32",
-        "char" => "u32",
         "ulong" => "u64",
         "double" => "f64",
         "float" => "f32",

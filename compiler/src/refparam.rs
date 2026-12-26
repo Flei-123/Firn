@@ -55,14 +55,17 @@ struct Ctx<'a> {
     refs: &'a [RefParam],
     next_id: &'a mut u32,
     dg: &'a mut Diags,
+    /// The function gives out a reference: `return a` hands it on.
+    lends: bool,
 }
 
 /// Rewrites `body` in place. `next_id` is the parser's expression counter.
-pub fn desugar(refs: &[RefParam], body: &mut Block, next_id: &mut u32, dg: &mut Diags) {
+pub fn desugar(refs: &[RefParam], body: &mut Block, next_id: &mut u32, dg: &mut Diags, ret: Option<&TypeExpr>) {
     if refs.is_empty() {
         return;
     }
-    let mut cx = Ctx { refs, next_id, dg };
+    let lends = matches!(ret, Some(TypeExpr::Ptr { reference: true, .. }));
+    let mut cx = Ctx { refs, next_id, dg, lends };
     block(&mut cx, body);
 }
 
@@ -206,9 +209,16 @@ fn stmt(cx: &mut Ctx, s: &mut Stmt) {
             block(cx, body);
         }
         Stmt::Return { value, .. } => {
-            if let Some(v) = value {
+            if let Some(v) = value.as_mut().filter(|v| !(cx.lends && is_ref_name(cx, v))) {
                 expr(cx, v);
             }
+        }
+        // a marker loop walks its sources where they are: `for x in a` means `*a`
+        Stmt::For { name, start, body, .. } if crate::forloop::is_marker(name) => {
+            for walked in crate::forloop::walked_mut(start) {
+                auto_deref_base(cx, walked, false);
+            }
+            block(cx, body);
         }
         Stmt::For { name, start, end, body, name_span, .. } => {
             shadow_check(cx, name, *name_span);
@@ -219,7 +229,7 @@ fn stmt(cx: &mut Ctx, s: &mut Stmt) {
         Stmt::Defer(inner, _, _) => stmt(cx, inner),
         Stmt::Expr(e) => expr(cx, e),
         Stmt::Block(b) => block(cx, b),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 
@@ -430,7 +440,7 @@ fn ex_stmt(s: &Stmt, dg: &mut Diags) {
         Stmt::Defer(inner, _, _) => ex_stmt(inner, dg),
         Stmt::Expr(e) => ex_expr(e, dg),
         Stmt::Block(b) => ex_block(b, dg),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 
@@ -522,7 +532,7 @@ fn visit_stmt(s: &Stmt, own: &mut Vec<String>, f: &mut dyn FnMut(&Expr, &[String
         Stmt::Defer(inner, _, _) => visit_stmt(inner, own, f),
         Stmt::Expr(e) => visit_expr(e, own, f),
         Stmt::Block(b) => visit_block(b, own, f),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 

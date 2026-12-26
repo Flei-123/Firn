@@ -1,3 +1,25 @@
+use crate::diag::Span;
+use std::cell::RefCell;
+
+thread_local! {
+    // The literal is an integer node in the AST; where it stood is what makes it a `char`.
+    // Spans survive the cloning of generic bodies, expression ids do not.
+    static NOTED: RefCell<crate::fx::HashSet<(u32, u32, u32)>> = RefCell::new(Default::default());
+}
+
+pub(crate) fn hook_reset() {
+    NOTED.with(|n| n.borrow_mut().clear());
+}
+
+/// Records that the integer node at `span` was written as a character literal.
+pub(crate) fn note(span: Span) {
+    NOTED.with(|n| n.borrow_mut().insert((span.file, span.line, span.col)));
+}
+
+pub(crate) fn is_noted(span: Span) -> bool {
+    NOTED.with(|n| n.borrow().contains(&(span.file, span.line, span.col)))
+}
+
 const MAX_SCALAR: u32 = 0x10FFFF;
 const SURROGATE_LOW: u32 = 0xD800;
 const SURROGATE_HIGH: u32 = 0xDFFF;

@@ -25,7 +25,7 @@ for f in "$ROOT"/tools/safety/borrow/*.fi; do
         ;;
     *expect_exit:*)
         want=${hdr#*expect_exit: }
-        if ! "$FIRNC" -o "$W/x" "$f" >"$W/log" 2>&1; then
+        if ! timeout 60 "$FIRNC" -o "$W/x" "$f" >"$W/log" 2>&1; then
             echo "FAIL $n: does not compile"; head -4 "$W/log"; fail=$((fail + 1)); continue
         fi
         timeout 30 "$W/x" >/dev/null 2>&1
@@ -53,7 +53,7 @@ if [ -n "${FIRNC1:-}" ]; then
             ;;
         *expect_exit:*)
             want=${hdr#*expect_exit: }
-            if ! "$FIRNC1" -o "$W/x1" "$f" >"$W/log1" 2>&1; then
+            if ! timeout 60 "$FIRNC1" -o "$W/x1" "$f" >"$W/log1" 2>&1; then
                 echo "FAIL firnc1 $n: does not compile"; head -4 "$W/log1"; fail=$((fail + 1)); continue
             fi
             timeout 30 "$W/x1" >/dev/null 2>&1

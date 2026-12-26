@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: MPL-2.0
+// `publish` and `yank`: they edit the files of a local index checkout. Making
+// the change visible (commit and push of the index) stays with the maintainer.
+import std.fs
+import std.fsx
+import std.pystr
+import std.rt
+import toolchain.tcargs
+import toolchain.tcpaths
+import toolchain.tcname
+import toolchain.pkg.pkgsys
+import toolchain.pkg.pkgname
+import toolchain.pkg.pkgmanifest
+import toolchain.pkg.pkgpin
+import toolchain.pkg.pkgstore
+import toolchain.pkg.pkghash
+import toolchain.pkg.pkgindex
+import toolchain.pkg.semver
+
+export { publish, yank }
+
+struct Entry {
+    name: str,
+    version: str,
+    line: str,
+    url: str,
+    err: str,
+}
+
+fn refused(message: str) -> Entry {
+    return Entry { name: "", version: "", line: "", url: "", err: message }
+}
+
+fn git_in(dir: str, words: str, out: *mut str) -> i32 {
+    var args: Vec[str] = vec_new[str]()
+    vec_push[str](&args, "-C")
+    vec_push[str](&args, dir)
+    var w: Vec[str] = vec_new[str]()
+    pkgsys.words(words, &w)
+    for i in 0..tcargs.count(&w) {
+        vec_push[str](&args, tcargs.arg(&w, i))
+    }
+    let code: i32 = pkgsys.git_text(&args, "", out)
+    vec_free[str](&args)
+    vec_free[str](&w)
+    return code
+}
+
+fn source_url(dir: str) -> str {
+    let named: str = tcname.env_get("PUBLISH_URL")
+    if named.length() > 0 {
+        return named
+    }
+    var url: str = ""
+    if git_in(dir, "remote get-url origin", &url) != 0 {
+        return ""
+    }
+    return url
+}
+
+fn manifest_problem(dir: str, m: *mut pkgmanifest.Manifest) -> str {
+    unsafe {
+        if !pkgname.name_ok((*m).name) {
+            return "bad package name '" + (*m).name + "': " + pkgname.name_rule()
+        }
+        let v: semver.Version = semver.parse_version((*m).version)
+        if !v.ok {
+            return "version '" + (*m).version + "' is not MAJOR.MINOR.PATCH"
+        }
+        // Without the line a later compiler would move the package to its newest edition.
+        if (*m).edition.length() == 0 {
+            return "firn.package has no 'edition' line: add 'edition 2026' so that users keep compiling the package the same way"
+        }
+        return pkgpin.confinement_problem(dir)
+    }
+}
+
+// The checksum consumers will compute: of the pushed commit, not of the working directory.
+fn published_hash(url: str, rev: str) -> str {
+    var work: fsx.TempDir = fsx.temp_dir("firn-publish") catch tcpaths.no_temp()
+    if rt.buf_len(&work.path) == 0 {
+        return ""
+    }
+    let dest: str = pkgsys.join(fsx.temp_dir_path(&work), "tree")
+    let hash: str = if pkgstore.checkout(url, rev, dest) { pkghash.tree_hash(dest) } else { "" }
+    fsx.temp_dir_drop(&work)
+    return hash
+}
+
+// Checks the package in `dir` and builds its index line.
+fn entry_of(dir: str) -> Entry {
+    if !pkgmanifest.exists(dir) {
+        return refused("no firn.package in " + dir)
+    }
+    var m: pkgmanifest.Manifest = pkgmanifest.read(dir)
+    let problem: str = manifest_problem(dir, &m)
+    if problem.length() > 0 {
+        return refused(problem)
+    }
+    var status: str = ""
+    if git_in(dir, "status --porcelain", &status) != 0 {
+        return refused(dir + " is not a git checkout")
+    }
+    if status.length() > 0 {
+        return refused("working tree not clean: commit first")
+    }
+    let url: str = source_url(dir)
+    if !pkgname.url_ok(url) {
+        return refused("no usable git remote 'origin' (or set FIRN_PUBLISH_URL)")
+    }
+    var rev: str = ""
+    if git_in(dir, "rev-parse HEAD", &rev) != 0 || !pkgname.rev_ok(rev) {
+        return refused("no commit to publish in " + dir)
+    }
+    if pkgstore.sync(url).length() > 0 || !pkgstore.has(url, rev) {
+        return refused("commit " + pkgsys.short_rev(rev) + " is not in " + url + ": push it first")
+    }
+    let hash: str = published_hash(url, rev)
+    if hash.length() == 0 {
+        return refused("cannot check out " + pkgsys.short_rev(rev) + " from " + url)
+    }
+    let line: str = m.version + " " + url + " " + rev + " " + hash
+    return Entry { name: m.name, version: m.version, line: line, url: url, err: "" }
+}
+
+// A name belongs to the source that registered it first; a version is published once.
+fn conflict_with(index_dir: str, e: *Entry) -> str {
+    unsafe {
+        var all: pkgindex.Releases = pkgindex.releases(index_dir, (*e).name)
+        if all.err.length() > 0 {
+            return all.err
+        }
+        for i in 0..vec_len[pkgindex.Release](&all.list) {
+            let r: *mut pkgindex.Release = vec_elem_ptr[pkgindex.Release](&all.list, i)
+            if (*r).version == (*e).version {
+                return (*e).name + " " + (*e).version + " is already published"
+            }
+            if (*r).url != (*e).url {
+                return "the name '" + (*e).name + "' is taken by " + (*r).url + " (yours is " + (*e).url + ")"
+            }
+        }
+        return ""
+    }
+}
+
+fn append_line(file: str, line: str) -> bool {
+    var text: str = tcpaths.read_text(file)
+    if text.length() > 0 && !pystr.endswith(text, "\n") {
+        text = text + "\n"
+    }
+    return pkgsys.write_text(file, text + line + "\n")
+}
+
+// A local index checkout, or "" when `FIRN_REGISTRY` is unset or remote.
+fn writable_index() -> str {
+    let location: str = tcname.env_get("REGISTRY")
+    if location.length() == 0 {
+        return ""
+    }
+    return pkgindex.local_dir(location)
+}
+
+fn publish(dir: str) -> i32 {
+    var e: Entry = entry_of(dir)
+    if e.err.length() > 0 {
+        return pkgsys.fail(e.err)
+    }
+    let index_dir: str = writable_index()
+    if index_dir.length() == 0 {
+        pkgsys.say("add this line to " + pkgindex.ENTRIES + "/" + e.name + " of the index:")
+        pkgsys.say(e.line)
+        return pkgsys.fail("publish writes only into a local index checkout (set FIRN_REGISTRY to it)")
+    }
+    let clash: str = conflict_with(index_dir, &e)
+    if clash.length() > 0 {
+        return pkgsys.fail(clash)
+    }
+    let made: bool = fs.mkdir_all(pkgsys.join(index_dir, pkgindex.ENTRIES)) catch false
+    if !append_line(pkgindex.package_file(index_dir, e.name), e.line) {
+        return pkgsys.fail("cannot write the index entry of " + e.name)
+    }
+    pkgsys.say("published " + e.name + " " + e.version)
+    pkgsys.say("commit and push " + index_dir + " to make it visible to others")
+    return 0
+}
+
+fn yank(name: str, version: str) -> i32 {
+    let index_dir: str = writable_index()
+    if index_dir.length() == 0 {
+        return pkgsys.fail("yank needs FIRN_REGISTRY to be a local index checkout")
+    }
+    if !pkgname.name_ok(name) {
+        return pkgsys.fail("bad package name '" + name + "': " + pkgname.name_rule())
+    }
+    let file: str = pkgindex.package_file(index_dir, name)
+    var lines: Vec[str] = vec_new[str]()
+    pkgsys.read_lines(file, &lines)
+    var text: str = ""
+    var found: bool = false
+    for i in 0..tcargs.count(&lines) {
+        var line: str = tcargs.arg(&lines, i)
+        var w: Vec[str] = vec_new[str]()
+        pkgsys.words(line, &w)
+        if tcargs.arg(&w, 0) == version {
+            found = true
+            if tcargs.arg(&w, 4) != "yanked" {
+                line = line + " yanked"
+            }
+        }
+        vec_free[str](&w)
+        text = text + line + "\n"
+    }
+    vec_free[str](&lines)
+    if !found {
+        return pkgsys.fail(name + " " + version + " is not in the registry")
+    }
+    if !pkgsys.write_text(file, text) {
+        return pkgsys.fail("cannot write " + file)
+    }
+    pkgsys.say("yanked " + name + " " + version)
+    return 0
+}

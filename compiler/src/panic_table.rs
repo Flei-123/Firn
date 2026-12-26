@@ -149,20 +149,21 @@ impl<'a> Pool<'a> {
 }
 
 /// The table in `.rodata`. `words` come first in the string table, so their
-/// ids are their positions in the slice (the trampoline names them).
-pub(crate) fn rodata_asm(words: &[&str]) -> String {
+/// ids are their positions in the slice (the trampoline names them); `extra`
+/// follows them (the stack table refers to it by position).
+pub(crate) fn rodata_asm(words: &[&str], extra: &[String]) -> String {
     let mut out = format!("{}\n    .balign 4\n", crate::target::rodata());
     TABLE.with(|t| match layout() {
-        Layout::Parts => parts_asm(&t.borrow().msgs, words, &mut out),
+        Layout::Parts => parts_asm(&t.borrow().msgs, words, extra, &mut out),
         Layout::Whole => whole_asm(&t.borrow().msgs, &mut out),
     });
     out.push_str(".text\n");
     out
 }
 
-fn parts_asm(msgs: &[Message], words: &[&str], out: &mut String) {
+fn parts_asm(msgs: &[Message], words: &[&str], extra: &[String], out: &mut String) {
     let mut pool = Pool::default();
-    for w in words {
+    for w in words.iter().copied().chain(extra.iter().map(String::as_str)) {
         pool.id(w);
     }
     for (i, m) in msgs.iter().enumerate() {
@@ -225,7 +226,7 @@ mod tests {
         for (l, op) in [(1, '+'), (2, '+'), (3, '-')] {
             intern(&format!("panic: overflow in 'u8 {} u8' at lib/a.fi:{}:9", op, l), 1, true);
         }
-        let s = rodata_asm(&[" (a="]);
+        let s = rodata_asm(&[" (a="], &[]);
         reset();
         assert_eq!(s.matches("lib/a.fi").count(), 1, "{}", s);
         assert_eq!(s.matches("'u8 + u8'").count(), 1, "{}", s);

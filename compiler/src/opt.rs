@@ -493,7 +493,7 @@ impl PassClock {
     /// ROUND 87: and whether the pass found anything. A pass that runs and
     /// changes nothing has still cost its full run time, and THAT is the
     /// number this round is about.
-    fn add2(&mut self, name: &'static str, t: std::time::Instant, useful: bool) {
+    pub(crate) fn add2(&mut self, name: &'static str, t: std::time::Instant, useful: bool) {
         if !self.on {
             return;
         }
@@ -825,188 +825,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
         clk.add("promote", t);
         stage.mark("promote");
     }
-    if cfg.runs("loopver") {
-        let t = std::time::Instant::now();
-        let mut changed = false;
-        for f in m.funcs.iter_mut() {
-            if crate::loopver::run(f) {
-                phi_check(f, "loopver");
-                optimize_func(f, &mut st, cfg, &mut clk);
-                changed = true;
-            }
-        }
-        clk.add2("loopver", t, changed);
-    }
-    if cfg.runs("unroll") {
-        let t = std::time::Instant::now();
-        let mut n = 0usize;
-        for f in m.funcs.iter_mut() {
-            let k = crate::unroll::run_partial(f);
-            if k > 0 {
-                phi_check(f, "unroll");
-                optimize_func(f, &mut st, cfg, &mut clk);
-            }
-            n += k;
-        }
-        clk.add2("unroll", t, n > 0);
-    }
-    // r837: 32-bit rotate recognition. After the fixpoint and the inliner (the shift counts are
-    // constants by now), before `fuse-checks`; the five operations of the old expression die in `dce`.
-    // x86-64: `ror r32` also covers the plain `u32` form (`rotate::run_u32`), so the pass runs there too.
-    if cfg.runs("rotate") && crate::target::native_machine() {
-        let t = std::time::Instant::now();
-        let mut n = 0usize;
-        let x86 = crate::target::x86_64_machine();
-        for f in m.funcs.iter_mut() {
-            if f.constant_time || !f.secret.is_empty() {
-                continue;
-            }
-            let k = crate::rotate::run(f) + if x86 { crate::rotate::run_u32(f) } else { 0 };
-            if k > 0 {
-                remove_dead_insts(f, &mut st);
-                phi_check(f, "rotate");
-            }
-            n += k;
-        }
-        clk.add2("rotate", t, n > 0);
-    }
-    if cfg.runs("rotl") && crate::rotl::enabled() && crate::target::native_machine() {
-        let t = std::time::Instant::now();
-        let mut n = 0usize;
-        for f in m.funcs.iter_mut() {
-            if f.constant_time || !f.secret.is_empty() {
-                continue;
-            }
-            let k = crate::rotl::run(f);
-            if k > 0 {
-                remove_dead_insts(f, &mut st);
-                phi_check(f, "rotl");
-            }
-            n += k;
-        }
-        clk.add2("rotl", t, n > 0);
-    }
-    if cfg.runs("truncmask") && crate::truncmask::enabled() && crate::target::native_machine() {
-        let t = std::time::Instant::now();
-        let mut n = 0usize;
-        for f in m.funcs.iter_mut() {
-            if f.constant_time || !f.secret.is_empty() {
-                continue;
-            }
-            let k = crate::truncmask::run(f);
-            if k > 0 {
-                remove_dead_insts(f, &mut st);
-                phi_check(f, "truncmask");
-            }
-            n += k;
-        }
-        clk.add2("truncmask", t, n > 0);
-    }
-    if cfg.runs("ifconv") && crate::ifconv::enabled() && crate::target::native_machine() {
-        let t = std::time::Instant::now();
-        let mut n = 0usize;
-        for f in m.funcs.iter_mut() {
-            if f.constant_time || !f.secret.is_empty() {
-                continue;
-            }
-            let k = crate::ifconv::run(f);
-            if k > 0 {
-                remove_unreachable_blocks(f, &mut st);
-                remove_dead_insts(f, &mut st);
-                phi_check(f, "ifconv");
-            }
-            n += k;
-        }
-        clk.add2("ifconv", t, n > 0);
-    }
-    // GAPS: bit-select / majority identities (SHA-2 `ch` and `maj`).
-    if cfg.runs("bitsel") && crate::target::native_machine() {
-        let t = std::time::Instant::now();
-        let mut n = 0usize;
-        for f in m.funcs.iter_mut() {
-            if f.constant_time || !f.secret.is_empty() {
-                continue;
-            }
-            let k = crate::bitsel::run(f);
-            if k > 0 {
-                remove_dead_insts(f, &mut st);
-                phi_check(f, "bitsel");
-            }
-            n += k;
-        }
-        clk.add2("bitsel", t, n > 0);
-    }
-    if cfg.runs("bswapload") && crate::target::native_machine() {
-        let t = std::time::Instant::now();
-        let mut n = 0usize;
-        for f in m.funcs.iter_mut() {
-            if f.constant_time || !f.secret.is_empty() {
-                continue;
-            }
-            let k = crate::bswapload::run(f);
-            if k > 0 {
-                remove_dead_insts(f, &mut st);
-                phi_check(f, "bswapload");
-            }
-            n += k;
-        }
-        clk.add2("bswapload", t, n > 0);
-    }
-    if cfg.runs("wrapbr") && crate::target::native_machine() {
-        let t = std::time::Instant::now();
-        let mut n = 0usize;
-        for f in m.funcs.iter_mut() {
-            if crate::wrapbr::run(f) {
-                remove_dead_insts(f, &mut st);
-                phi_check(f, "wrapbr");
-                n += 1;
-            }
-        }
-        clk.add2("wrapbr", t, n > 0);
-    }
-    if cfg.runs("scalephi") && crate::target::native_machine() {
-        let t = std::time::Instant::now();
-        let mut n = 0usize;
-        for f in m.funcs.iter_mut() {
-            if crate::scalephi::run(f) {
-                remove_dead_insts(f, &mut st);
-                phi_check(f, "scalephi");
-                n += 1;
-            }
-        }
-        clk.add2("scalephi", t, n > 0);
-    }
-    if cfg.runs("addrcopy") && crate::target::x86_64_machine() {
-        let t = std::time::Instant::now();
-        let mut n = 0usize;
-        for f in m.funcs.iter_mut() {
-            if crate::addrcopy::run(f) {
-                remove_dead_insts(f, &mut st);
-                phi_check(f, "addrcopy");
-                n += 1;
-            }
-        }
-        clk.add2("addrcopy", t, n > 0);
-    }
-    if cfg.runs("loadsink") && crate::target::x86_64_machine() {
-        let t = std::time::Instant::now();
-        let n: usize = m.funcs.iter_mut().map(crate::loadsink::run).sum();
-        clk.add2("loadsink", t, n > 0);
-    }
-    // r806: the very last step, once per function. Earlier it would hide the checks from `bce`
-    // and the range analysis, and from the inliner's size heuristic.
-    if cfg.runs("fuse-checks") {
-        let t = std::time::Instant::now();
-        let mut n = 0usize;
-        for f in m.funcs.iter_mut() {
-            if f.constant_time || !f.secret.is_empty() {
-                continue;
-            }
-            n += fuse_checks(f);
-            phi_check(f, "fuse-checks");
-        }
-        clk.add2("fuse-checks", t, n > 0);
-    }
+    crate::opt_late::run_all(&mut m.funcs, &mut st, cfg, &mut clk);
     stage.mark("late passes");
     clk.print();
     st
@@ -1080,7 +899,7 @@ impl Fix {
 /// `simplify-term` removes an edge and the next `mem2reg` round trims the
 /// entry that stood for it -- so what matters there is whether it survives
 /// the next `mem2reg`.
-fn phi_check(f: &Func, pass: &str) {
+pub(crate) fn phi_check(f: &Func, pass: &str) {
     if std::env::var_os("FIRN_VERIFY_PHI").map(|v| v == "2").unwrap_or(false) {
         if let Err(e) = f.verify_phis() {
             eprintln!("PHI BROKEN after '{}': {}", pass, e);
@@ -1138,9 +957,11 @@ fn unsettled_take() -> HashSet<String> {
     std::mem::take(&mut *g).into_iter().collect()
 }
 
-fn optimize_func(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &mut PassClock) {
+pub(crate) fn optimize_func(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &mut PassClock) {
     let mut unsettled = false;
-    optimize_func_inner(f, st, cfg, clk, &mut unsettled);
+    crate::fncache::opt_memo::memo(b"opt", f, st, &mut unsettled, |f, st, unsettled| {
+        optimize_func_inner(f, st, cfg, clk, unsettled)
+    });
     if unsettled {
         UNSETTLED.lock().unwrap().push(f.name.clone());
     }
@@ -2375,7 +2196,7 @@ fn collect_uses(f: &Func, blocks: &[usize]) -> HashSet<Val> {
     collect_uses_filtered(f, blocks, &|_| true)
 }
 
-fn remove_unreachable_blocks(f: &mut Func, st: &mut OptStats) -> bool {
+pub(crate) fn remove_unreachable_blocks(f: &mut Func, st: &mut OptStats) -> bool {
     if f.blocks.is_empty() {
         return false;
     }
@@ -2501,7 +2322,7 @@ fn remove_unreachable_blocks(f: &mut Func, st: &mut OptStats) -> bool {
     true
 }
 
-fn remove_dead_insts(f: &mut Func, st: &mut OptStats) -> bool {
+pub(crate) fn remove_dead_insts(f: &mut Func, st: &mut OptStats) -> bool {
     let mut changed = false;
     let mut round = 0;
     loop {
@@ -2915,7 +2736,7 @@ fn bits32(a: i128) -> u32 {
 /// `checked_mul.u64 v, 2^k` becomes ONE unsigned compare `v >= 2^(64-k)` on the fast path. The failing branch goes to a cold block
 /// that repeats the original checked multiply (it panics there, with the original message and
 /// operand values), so behaviour is unchanged. The fast path then multiplies unchecked.
-fn fuse_checks(f: &mut Func) -> usize {
+pub(crate) fn fuse_checks(f: &mut Func) -> usize {
     let cm = const_map(f);
     let n0 = f.blocks.len();
     // A checked multiply whose result nobody reads is the body of an earlier cold block: leave it alone.

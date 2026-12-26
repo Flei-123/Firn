@@ -18,6 +18,9 @@ commit_repo() { ( cd "$1" && git init -q -b main && ensure_identity && git add -
 
 cd "$T"
 "$FIRN" new app --console > /dev/null && "$FIRN" new --lib geo > /dev/null && "$FIRN" new --lib txt > /dev/null && "$FIRN" new --lib util > /dev/null || { echo "FAIL new"; exit 1; }
+# The sources are written here: the `lib` template is free to change.
+write_adder() { printf 'export { add }\n\nfn add(a: i32, b: i32) -> i32 {\n    return a + b\n}\n' > "$1/src/$1.fi"; rm -f "$1/tests/"*.fi; }
+write_adder geo; write_adder txt
 commit_repo txt init v1
 ( cd txt && printf 'fn add(a: i32, b: i32) -> i32 {\n    return a + b + 100\n}\n' > src/txt.fi && git commit -qam second && git tag v2 ) > /dev/null
 ( cd util && "$FIRN" add txt "file://$T/txt" v1 > /dev/null && printf 'import txt\n\nfn twice(a: i32) -> i32 {\n    return txt.add(a, a)\n}\n' > src/util.fi ) && commit_repo util init v1
@@ -54,8 +57,8 @@ mv "$T/util.gone" "$T/util"; mv "$T/txt.gone" "$T/txt"
 ck "fetch --locked restores from the lock" '"$FIRN" fetch --locked >/dev/null && "$FIRN" verify >/dev/null'
 
 ck "fetch --locked refuses an unpinned row" 'printf "txt file://$T/txt v1\n" >> firn.deps && ! "$FIRN" fetch --locked >/dev/null 2>&1; cp good.deps firn.deps'
-ck "update NAME keeps pins of the others" '( cd "$T/util" && git commit -q --allow-empty -m next && git tag -f v1 >/dev/null ) && before=$(grep "^util " firn.deps) && out=$("$FIRN" update util) && grep -q "updated   util" <<< "$out" && [ "$(grep "^util " firn.deps)" != "$before" ]'
-ck "update of an unknown name fails" '! "$FIRN" update nope >/dev/null 2>&1'
+ck "update NAME keeps pins of the others" '( cd "$T/util" && git commit -q --allow-empty -m next && git tag -f v1 >/dev/null ) && before=$(grep "^util " firn.deps) && out=$("$FIRN" deps update util) && grep -q "updated   util" <<< "$out" && [ "$(grep "^util " firn.deps)" != "$before" ]'
+ck "update of an unknown name fails" '! "$FIRN" deps update nope >/dev/null 2>&1'
 
 ck "conflicting revisions are reported" '"$FIRN" add txt "file://$T/txt" v2 >/dev/null && ! "$FIRN" fetch >/dev/null 2>"$T/err" && grep -q "conflict\|checked out twice" "$T/err"'
 ck "remove drops needs, row and checkout" '"$FIRN" remove txt >/dev/null && ! grep -q "^needs    txt" firn.package && ! grep -q "^txt " firn.deps && [ ! -e .firn/deps/txt ]'

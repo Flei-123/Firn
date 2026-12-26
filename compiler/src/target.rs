@@ -375,7 +375,7 @@ pub fn align(bytes: u64) -> String {
 
 /// Copy of every per-compilation switch of this module, for threads that
 /// work on behalf of the compiling thread (`parfn.rs`).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct State {
     active: Target,
     avx: bool,

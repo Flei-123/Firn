@@ -89,7 +89,7 @@ pub fn run_program(o: &Options, work: &Path, rel: &str, level: &str) -> Case {
     }
     let hdr = header(o, rel);
     let stderr = run.stderr_text();
-    let at_panic = |c: Case| match location::last(&stderr) {
+    let at_panic = |c: Case| match location::of_abort(&stderr) {
         Some((_, l, col)) => c.at(l, col),
         None => c,
     };

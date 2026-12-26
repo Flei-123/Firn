@@ -1161,6 +1161,14 @@ else
     grep -E '  FAIL|CHECKS' "$WORK/checked.log" | head -12 | sed 's/^/   /' || true
 fi
 
+echo "== 44b. the call stack of a panic (tools/panicstack/run.sh) =="
+if bash tools/panicstack/run.sh > "$WORK/panicstack.log" 2>&1; then
+    ok
+else
+    bad "tools/panicstack/run.sh failed (see .test-work/panicstack.log)"
+    grep -E '  FAIL|^panicstack' "$WORK/panicstack.log" | head -12 | sed 's/^/   /' || true
+fi
+
 echo "== 45. the first five minutes with the language (tools/firstrun/run.sh, ROUND 88) =="
 # Every other section here proves that something DIFFICULT works. This one
 # proves that the EASY thing works: the programs anybody writes first. Round

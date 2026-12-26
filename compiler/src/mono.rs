@@ -45,6 +45,8 @@ pub fn expand(prog: &mut Program, dg: &mut Diags) {
         if !done.insert(mangled.clone()) {
             continue;
         }
+        // an instance found inside another one must be known to later inference, too
+        sema_generic::record_inst(&mangled, inst.clone());
         count += 1;
         if count > MAX_INSTANCES {
             dg.error(
@@ -62,13 +64,13 @@ pub fn expand(prog: &mut Program, dg: &mut Diags) {
     prog.expr_count = next_id;
 
     // Generic names without type arguments are an error with line/column.
-    // Bare CALLS are reported later (`check_bare_calls`): lambda.rs may still
-    // infer their type arguments from a generic fn passed as a value (r742b).
+    // Bare calls and struct literals are reported later (`check_bare_values`):
+    // lambda.rs may still infer their type arguments.
     check_bare_uses(prog, dg, false);
 }
 
-/// r742b: bare calls of generic functions that lambda.rs did not rewrite.
-pub fn check_bare_calls(prog: &Program, dg: &mut Diags) {
+/// Bare calls (r742b) and struct literals that lambda.rs could not complete.
+pub fn check_bare_values(prog: &Program, dg: &mut Diags) {
     check_bare_uses(prog, dg, true);
 }
 
@@ -91,6 +93,7 @@ pub fn expand_late(prog: &mut Program, dg: &mut Diags) {
         if !inst.is_fn && crate::sema_match::enum_by_name(&mangled).is_some() {
             continue;
         }
+        sema_generic::record_inst(&mangled, inst.clone());
         if inst.is_fn {
             expand_fn(prog, dg, &fnames, &mangled, &inst, &mut queue, &mut next_id);
         } else {
@@ -101,6 +104,8 @@ pub fn expand_late(prog: &mut Program, dg: &mut Diags) {
 }
 
 // ------------------------------------------------------------ Instantiations
+
+const IMPL_SITE: &str = "generic impl";
 
 fn bind_params(
     dg: &mut Diags,
@@ -127,6 +132,10 @@ fn bind_params(
         // EVERY bound must hold. What is reported is the FIRST violated one —
         // a cascade of follow-up messages about the same type argument says
         // nothing new.
+        // an `impl` header only repeats the names: the type declares what they are
+        if what != IMPL_SITE && !crate::const_param::check_kind(dg, p, a, &inst.base, inst.span) {
+            return None;
+        }
         for b in &p.bounds {
             if !bound_ok(dg, fnames, a, b, &p.name, inst) {
                 return None;
@@ -212,6 +221,17 @@ fn instantiate_fn(
     next_id: &mut u32,
 ) -> FnDecl {
     crate::lazy_methods::note(name);
+    substitute_fn(template, name, map, queue, next_id)
+}
+
+/// The template under `name` with `map` applied to signature and body.
+pub(crate) fn substitute_fn(
+    template: &FnDecl,
+    name: &str,
+    map: &HashMap<String, TypeExpr>,
+    queue: &mut Vec<(String, Instantiation)>,
+    next_id: &mut u32,
+) -> FnDecl {
     let mut decl: FnDecl = template.clone();
     decl.name = name.to_string();
     for p in decl.params.iter_mut() {
@@ -242,12 +262,16 @@ fn expand_methods(
 ) {
     for (method, tpl) in sema_generic::method_templates(&inst.base) {
         let mut probe = Diags::new("", "");
-        let map = match bind_params(&mut probe, fnames, &tpl.params, inst, "generic impl") {
+        let map = match bind_params(&mut probe, fnames, &tpl.params, inst, IMPL_SITE) {
             Some(m) => m,
             None => continue,
         };
         let name = format!("{}__{}", mangled, method);
-        let decl = instantiate_fn(&tpl.decl, &name, &map, queue, next_id);
+        let decl = if crate::iface_instances::is_interface_method(&inst.base, &method) {
+            substitute_fn(&tpl.decl, &name, &map, queue, next_id)
+        } else {
+            instantiate_fn(&tpl.decl, &name, &map, queue, next_id)
+        };
         prog.funcs.push(decl);
     }
 }
@@ -314,6 +338,14 @@ fn expand_enum(
     }
 }
 
+/// Does the type argument `a` satisfy the bound `b`? (No message; `bound_ok` reports.)
+pub(crate) fn bound_holds(a: &TypeExpr, b: &Bound) -> bool {
+    match (b, a) {
+        (Bound::Iface(i), TypeExpr::Named(n, _)) => crate::iface::implements(i, crate::types::canon_name(n)),
+        _ => satisfies(a, b),
+    }
+}
+
 fn satisfies(te: &TypeExpr, b: &Bound) -> bool {
     match b {
         Bound::Any => true,
@@ -321,7 +353,7 @@ fn satisfies(te: &TypeExpr, b: &Bound) -> bool {
         Bound::Plain => matches!(te, TypeExpr::Named(n, _) if crate::types::canon_name(n) == "str") || satisfies(te, &Bound::Scalar),
         Bound::Scalar => match te {
             TypeExpr::Ptr { .. } => true,
-            TypeExpr::Named(n, _) => is_int_name(n) || matches!(crate::types::canon_name(n), "bool" | "f32" | "f64"),
+            TypeExpr::Named(n, _) => is_int_name(n) || matches!(crate::types::canon_name(n), "bool" | "char" | "f32" | "f64"),
             TypeExpr::Array { .. } => false,
             // Round 58: a function value is one word wide, so it is a scalar.
             TypeExpr::Fn { .. } => true,
@@ -361,14 +393,15 @@ fn subst_ty(
     match te {
         TypeExpr::Named(n, sp) => subst_name(n, *sp, map, queue, false)
             .unwrap_or_else(|| TypeExpr::Named(n.clone(), *sp)),
-        TypeExpr::Ptr { mutable, inner, span } => TypeExpr::Ptr {
+        TypeExpr::Ptr { mutable, reference, inner, span } => TypeExpr::Ptr {
             mutable: *mutable,
+            reference: *reference,
             inner: Box::new(subst_ty(inner, map, queue)),
             span: *span,
         },
         TypeExpr::Array { elem, len, span } => TypeExpr::Array {
             elem: Box::new(subst_ty(elem, map, queue)),
-            len: *len,
+            len: crate::const_param::bind_length(*len, map),
             span: *span,
         },
         TypeExpr::Fn { params, ret, span } => TypeExpr::Fn {
@@ -444,8 +477,9 @@ fn subst_name(
 fn with_span(t: &TypeExpr, sp: Span) -> TypeExpr {
     match t {
         TypeExpr::Named(n, _) => TypeExpr::Named(n.clone(), sp),
-        TypeExpr::Ptr { mutable, inner, .. } => TypeExpr::Ptr {
+        TypeExpr::Ptr { mutable, reference, inner, .. } => TypeExpr::Ptr {
             mutable: *mutable,
+            reference: *reference,
             inner: inner.clone(),
             span: sp,
         },
@@ -491,8 +525,15 @@ fn subst_call_name(
 }
 
 pub(crate) fn subst_block(b: &mut Block, map: &HashMap<String, TypeExpr>, queue: &mut Vec<(String, Instantiation)>) {
+    let mut inner: Option<HashMap<String, TypeExpr>> = None;
     for s in b.stmts.iter_mut() {
-        subst_stmt(s, map, queue);
+        subst_stmt(s, inner.as_ref().unwrap_or(map), queue);
+        // a local of the same name hides a constant parameter from here on
+        if let Stmt::Let { name, .. } = s {
+            if map.get(name).and_then(crate::const_param::value_of).is_some() {
+                inner.get_or_insert_with(|| map.clone()).remove(name);
+            }
+        }
     }
 }
 
@@ -534,7 +575,7 @@ fn subst_stmt(s: &mut Stmt, map: &HashMap<String, TypeExpr>, queue: &mut Vec<(St
         }
         Stmt::Expr(e) => subst_expr(e, map, queue),
         Stmt::Block(b) => subst_block(b, map, queue),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 
@@ -551,7 +592,9 @@ pub(crate) fn subst_expr(e: &mut Expr, map: &HashMap<String, TypeExpr>, queue: &
         ExprKind::Int(_) | ExprKind::Float(..) | ExprKind::FloatF32(_) | ExprKind::Bool(_) => {}
         // r718: `id[T]` as a value is the Ident of the mangled instance.
         ExprKind::Ident(name) => {
-            if instantiation(name).is_some() {
+            if let Some(v) = map.get(name.as_str()).and_then(crate::const_param::value_of) {
+                crate::const_param::bind_value(e, v);
+            } else if instantiation(name).is_some() {
                 *name = subst_call_name(name, sp, map, queue);
             }
         }
@@ -609,9 +652,17 @@ pub(crate) fn subst_expr(e: &mut Expr, map: &HashMap<String, TypeExpr>, queue: &
                 subst_expr(el, map, queue);
             }
         }
-        ExprKind::ArrayRepeat(v, n) => {
-            subst_expr(v, map, queue);
-            subst_expr(n, map, queue);
+        ExprKind::ArrayRepeat(value, count) => {
+            subst_expr(value, map, queue);
+            let constant = match &count.kind {
+                ExprKind::Ident(n) => map.get(n).and_then(crate::const_param::value_of),
+                _ => None,
+            };
+            // a repeat count stays a plain number
+            match constant {
+                Some(v) => count.kind = ExprKind::Int(v.into()),
+                None => subst_expr(count, map, queue),
+            }
         }
     }
 }
@@ -657,7 +708,7 @@ fn renumber_stmt(s: &mut Stmt, next: &mut u32) {
         }
         Stmt::Expr(e) => renumber_expr(e, next),
         Stmt::Block(b) => renumber_block(b, next),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 
@@ -725,9 +776,18 @@ pub(crate) fn renumber_expr(e: &mut Expr, next: &mut u32) {
 
 // --------------------------------------------------- generic names without []
 
-fn check_bare_uses(prog: &Program, dg: &mut Diags, calls: bool) {
-    let mut err: Vec<(Span, String)> = Vec::new();
+struct BareUses {
+    /// Position, message, and whether type inference may still fill the arguments in.
+    found: Vec<(Span, String, bool)>,
+    /// Names bound around the current position: a local of function type shadows a
+    /// generic function of the same name.
+    locals: Vec<String>,
+}
+
+fn check_bare_uses(prog: &Program, dg: &mut Diags, inferable: bool) {
+    let mut err = BareUses { found: Vec::new(), locals: Vec::new() };
     for f in &prog.funcs {
+        err.locals = f.params.iter().map(|p| p.name.clone()).collect();
         for p in &f.params {
             check_bare_ty(&p.ty, &mut err);
         }
@@ -741,20 +801,21 @@ fn check_bare_uses(prog: &Program, dg: &mut Diags, calls: bool) {
             check_bare_ty(te, &mut err);
         }
     }
-    for (sp, msg) in err {
-        if msg.starts_with("generic function ") == calls {
+    for (sp, msg, by_inference) in err.found {
+        if by_inference == inferable {
             dg.error(sp, msg);
         }
     }
 }
 
-fn check_bare_ty(te: &TypeExpr, out: &mut Vec<(Span, String)>) {
+fn check_bare_ty(te: &TypeExpr, out: &mut BareUses) {
     match te {
         TypeExpr::Named(n, sp) => {
             if is_generic_struct(n) {
-                out.push((
+                out.found.push((
                     *sp,
                     format!("generic struct '{}' needs type arguments, e.g. '{}[i32]'", n, n),
+                    false,
                 ));
             }
         }
@@ -776,20 +837,23 @@ fn check_bare_ty(te: &TypeExpr, out: &mut Vec<(Span, String)>) {
     }
 }
 
-fn check_bare_block(b: &Block, out: &mut Vec<(Span, String)>) {
+fn check_bare_block(b: &Block, out: &mut BareUses) {
+    let outer = out.locals.len();
     for s in &b.stmts {
         check_bare_stmt(s, out);
     }
+    out.locals.truncate(outer);
 }
 
-fn check_bare_stmt(s: &Stmt, out: &mut Vec<(Span, String)>) {
+fn check_bare_stmt(s: &Stmt, out: &mut BareUses) {
     match s {
         Stmt::Defer(inner, _, _) => check_bare_stmt(inner, out),
-        Stmt::Let { ty, init, .. } => {
+        Stmt::Let { name, ty, init, .. } => {
             if let Some(t) = ty {
                 check_bare_ty(t, out);
             }
             check_bare_expr(init, out);
+            out.locals.push(name.clone());
         }
         Stmt::Assign { target, value, .. } | Stmt::AssignOp { target, value, .. } => {
             check_bare_expr(target, out);
@@ -808,10 +872,12 @@ fn check_bare_stmt(s: &Stmt, out: &mut Vec<(Span, String)>) {
             check_bare_expr(cond, out);
             check_bare_block(body, out);
         }
-        Stmt::For { start, end, body, .. } => {
+        Stmt::For { name, start, end, body, .. } => {
             check_bare_expr(start, out);
             check_bare_expr(end, out);
+            out.locals.push(name.clone());
             check_bare_block(body, out);
+            out.locals.pop();
         }
         Stmt::Return { value, .. } => {
             if let Some(e) = value {
@@ -820,11 +886,11 @@ fn check_bare_stmt(s: &Stmt, out: &mut Vec<(Span, String)>) {
         }
         Stmt::Expr(e) => check_bare_expr(e, out),
         Stmt::Block(b) => check_bare_block(b, out),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 
-fn check_bare_expr(e: &Expr, out: &mut Vec<(Span, String)>) {
+fn check_bare_expr(e: &Expr, out: &mut BareUses) {
     match &e.kind {
         ExprKind::Named(_, v, _) => check_bare_expr(v, out),
         // ROUND IFEXPR
@@ -844,7 +910,10 @@ fn check_bare_expr(e: &Expr, out: &mut Vec<(Span, String)>) {
             if let Some(r) = &d.ret {
                 check_bare_ty(r, out);
             }
+            let outer = out.locals.len();
+            out.locals.extend(d.params.iter().map(|p| p.name.clone()));
             check_bare_block(&d.body, out);
+            out.locals.truncate(outer);
         }
         ExprKind::Unary(_, i) => check_bare_expr(i, out),
         ExprKind::Binary(_, a, b) => {
@@ -857,13 +926,14 @@ fn check_bare_expr(e: &Expr, out: &mut Vec<(Span, String)>) {
             check_bare_expr(i, out);
         }
         ExprKind::Call(name, args, nspan) => {
-            if is_generic_fn(name) {
-                out.push((
+            if is_generic_fn(name) && !out.locals.contains(name) {
+                out.found.push((
                     *nspan,
                     format!(
                         "generic function '{}' needs type arguments, e.g. '{}[i32](..)'",
                         name, name
                     ),
+                    true,
                 ));
             }
             for a in args {
@@ -881,9 +951,10 @@ fn check_bare_expr(e: &Expr, out: &mut Vec<(Span, String)>) {
         }
         ExprKind::StructLit(name, fields, nspan) => {
             if is_generic_struct(name) {
-                out.push((
+                out.found.push((
                     *nspan,
                     format!("generic struct '{}' needs type arguments, e.g. '{}[i32]'", name, name),
+                    true,
                 ));
             }
             for (_, fe, _) in fields {

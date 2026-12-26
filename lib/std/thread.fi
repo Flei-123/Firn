@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/thread.fi -- std.thread: a closure on a new thread (docs/THREADS.md).
+//
+//     import std.thread
+//     let t = thread.spawn(|| heavy(k))       // takes `k` over
+//     let r = t.join()
+//     thread.scope(|s| {                      // may borrow locals
+//         s.spawn(|| work(&total))
+//     })                                      // every thread of `s` is joined here
+//
+// The compiler knows `spawn`, `spawn_unit` and `ThreadScope.spawn` (compiler/src/thread_closure.rs):
+// a closure written at such a call gets its record from `record_alloc` instead of the
+// collected heap and releases it itself when its body is done.
+//
+// The runtime starts every one of these threads with the kind `CLOSURE_KIND`;
+// `__thread_entry` (lib/gc/gc.fi, lib/gc/nogc_thread.fi) then calls the function in
+// word 0 of the job block, so `__thread_work` stays free for the program.
+
+import std.rt
+import std.vec
+import std.sync
+
+export { Thread, Task, ThreadScope, spawn, spawn_unit, scope, record_alloc, record_free }
+
+// Must match THREAD_CLOSURE_KIND in the two thread runtimes ("thrd_cls").
+const CLOSURE_KIND: u64 = 0x746872645F636C73
+
+// `owned_word` (the runtime's thread handle) marks a type that is never copied: a
+// thread is joined once.
+struct Thread[R] {
+    owned_word: u64,
+    job: u64,
+}
+
+struct Task {
+    owned_word: u64,
+    job: u64,
+}
+
+struct ThreadScope {
+    lock: u64,
+    head: u64,
+}
+
+// Word 0 of every job is the function the new thread runs on the job itself.
+struct ValueJob[R] {
+    run: fn(u64),
+    body: fn() -> R,
+    result: R,
+}
+
+struct UnitJob {
+    run: fn(u64),
+    body: fn(),
+    handle: u64,
+    next: u64,
+}
+
+fn record_alloc(bytes: u64) -> u64 {
+    return sync.alloc_box(bytes)
+}
+
+fn record_free(p: u64, bytes: u64) {
+    rt.heap_free(p, bytes as usize)
+}
+
+// `size_of` takes no nested generic type; the pointer argument names it instead.
+fn size_behind[X](p: *mut X) -> usize {
+    return size_of[X]()
+}
+
+fn run_value[R](job: u64) {
+    unsafe {
+        let j: *mut ValueJob[R] = job as *mut ValueJob[R]
+        sync.bits_put[R](&(*j).result, j.body())
+        // The result waits in raw memory: the collector must see what it points to.
+        gc_track[R]((&(*j).result) as u64, size_of[R]() as u64)
+    }
+}
+
+fn run_unit(job: u64) {
+    unsafe {
+        let j: *mut UnitJob = job as *mut UnitJob
+        j.body()
+    }
+}
+
+fn start(job: u64) -> u64 {
+    let h: u64 = thread_start(CLOSURE_KIND, job)
+    if h == 0 {
+        sync.fatal("panic: std.thread: cannot start a thread\n")
+    }
+    return h
+}
+
+fn start_unit(body: fn()) -> u64 {
+    let p: u64 = sync.alloc_box(size_of[UnitJob]() as u64)
+    unsafe {
+        let j: *mut UnitJob = p as *mut UnitJob
+        j.run = run_unit
+        j.body = body
+        j.handle = start(p)
+    }
+    return p
+}
+
+fn join_unit(job: u64) {
+    unsafe {
+        let j: *mut UnitJob = job as *mut UnitJob
+        thread_wait(j.handle)
+    }
+    rt.heap_free(job, size_of[UnitJob]())
+}
+
+fn spawn[R](body: fn() -> R) -> Thread[R] {
+    var h: u64 = 0
+    let p: u64 = sync.alloc_box(size_behind(0 as *mut ValueJob[R]) as u64)
+    unsafe {
+        let j: *mut ValueJob[R] = p as *mut ValueJob[R]
+        j.run = run_value[R]
+        j.body = body
+        h = start(p)
+    }
+    return Thread[R] { owned_word: h, job: p }
+}
+
+// `spawn` of a closure without a result; the compiler picks it.
+fn spawn_unit(body: fn()) -> Task {
+    let p: u64 = start_unit(body)
+    unsafe { return Task { owned_word: (*(p as *mut UnitJob)).handle, job: p } }
+}
+
+impl Thread[R] {
+    // Waits for the thread and takes its result. A handle can be joined once.
+    fn join(self) -> R {
+        thread_wait(self.owned_word)
+        unsafe {
+            let j: *mut ValueJob[R] = self.job as *mut ValueJob[R]
+            gc_untrack[R]((&(*j).result) as u64)
+            let out: R = vec.bits_take[R]((&(*j).result) as *R)
+            rt.heap_free(self.job, size_behind(j))
+            return out
+        }
+    }
+}
+
+impl Task {
+    fn join(self) {
+        join_unit(self.job)
+    }
+}
+
+impl ThreadScope {
+    fn spawn(*self, body: fn()) {
+        let p: u64 = start_unit(body)
+        unsafe {
+            let s: *mut ThreadScope = self as *ThreadScope as *mut ThreadScope
+            thread_lock(&s.lock)
+            (*(p as *mut UnitJob)).next = s.head
+            s.head = p
+            thread_unlock(&s.lock)
+        }
+    }
+}
+
+// The next job to join, 0 when none is left. A running thread of the scope may still
+// add jobs, which is why the list is taken one by one.
+fn scope_take(s: *mut ThreadScope) -> u64 {
+    unsafe {
+        thread_lock(&s.lock)
+        let p: u64 = s.head
+        if p != 0 {
+            s.head = (*(p as *mut UnitJob)).next
+        }
+        thread_unlock(&s.lock)
+        return p
+    }
+}
+
+fn scope(body: fn(*ThreadScope)) {
+    var s: ThreadScope = ThreadScope { lock: 0, head: 0 }
+    body(&s)
+    var job: u64 = scope_take(&s)
+    while job != 0 {
+        join_unit(job)
+        job = scope_take(&s)
+    }
+}

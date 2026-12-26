@@ -31,11 +31,11 @@ fn run(mut cmd: Command, name: &str) -> Result<(), i32> {
     match cmd.status() {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => {
-            eprintln!("error: '{}' failed ({})", name, s);
+            crate::codes::driver_error!("'{}' failed ({})", name, s);
             Err(3)
         }
         Err(e) => {
-            eprintln!("error: cannot run '{}': {} (clang and lld installed?)", name, e);
+            crate::codes::driver_error!("cannot run '{}': {} (clang and lld installed?)", name, e);
             Err(3)
         }
     }
@@ -59,7 +59,7 @@ fn stub_dir() -> Result<PathBuf, i32> {
     match made {
         Ok(()) => Ok(dir),
         Err(e) => {
-            eprintln!("error: cannot write the libSystem stub: {}", e);
+            crate::codes::driver_error!("cannot write the libSystem stub: {}", e);
             Err(3)
         }
     }

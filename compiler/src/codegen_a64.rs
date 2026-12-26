@@ -1110,9 +1110,15 @@ pub fn emit(m: &Module) -> Result<String, String> {
     // r845: which functions can never reach a safepoint (the register allocation may keep values in x25-x28 across
     // a call of them).
     regalloc_a64::compute_silent(m);
+    let code_start = e.out.len();
+    let mut stack_bodies = crate::panic_stack::Bodies::default();
     for f in &m.funcs {
+        stack_bodies.add(f);
         emit_func(&mut e, f)?;
     }
+    let mut code = e.out.split_off(code_start);
+    let stack = crate::panic_stack::apply(&mut code, &stack_bodies, crate::target::Arch::Aarch64);
+    e.out.push_str(&code);
     // The data blocks are machine independent (`.quad` labels and numbers);
     // only the alignment directive means something different in the two
     // ports of GNU as, and `target::align` answers that.
@@ -1129,9 +1135,14 @@ pub fn emit(m: &Module) -> Result<String, String> {
     // arithmetic, once per object file and only when the program contains
     // a checked operation at all (`panic_table::any_registered`) -- the same
     // guard the x86 path uses, so `release-fast` still pays nothing.
-    if crate::panic_table::any_registered() {
-        e.raw(&crate::panic_table::rodata_asm(crate::panic_rt::WORDS));
-        e.raw(&crate::panic_rt_a64::trampoline_asm());
+    if crate::panic_table::any_registered() || stack.is_some() {
+        let words = crate::panic_rt::words(stack.is_some());
+        let extra = stack.as_ref().map_or(&[][..], |s| s.strings());
+        e.raw(&crate::panic_table::rodata_asm(words, extra));
+        e.raw(&crate::panic_rt_a64::trampoline_asm(stack.is_some()));
+        if let Some(s) = &stack {
+            e.raw(s.table_asm());
+        }
     }
     // ROUND 89 (statics.rs): the data section of the global variables. The
     // text is identical to the x86-64 one -- `.byte`/`.zero` in
@@ -1216,6 +1227,10 @@ fn emit_func(e: &mut Emitter, f: &Func) -> Result<(), String> {
     e.raw("");
     e.raw(&format!(".globl {}", label(&f.name)));
     e.raw(&format!("{}:", label(&f.name)));
+    e.forget_loc();
+    if let Some((file, line)) = crate::dwarf::fn_line(&f.name) {
+        e.here = crate::fir::Loc { file, line, col: 0, inl: 0 };
+    }
     if f.interrupt {
         e.raw("    // interrupt: A64 saves nothing by itself — every");
         e.raw("    // corruptible register belongs to the interrupted thread.");
@@ -1574,6 +1589,9 @@ fn emit_block(
     let fused_at = if fused { fusable_cmp_index(b) } else { None };
     let mut deferred: Vec<&'static str> = Vec::new();
     for (ii, i) in b.insts.iter().enumerate() {
+        if !i.loc.is_none() {
+            e.here = i.loc;
+        }
         if fr.folds.is_folded(i.dst) {
             deferred.extend(fr.ra.clear_after(bi, ii).iter().copied());
             continue;

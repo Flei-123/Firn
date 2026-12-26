@@ -1,100 +1,302 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/async/fut.fi -- futures for `async fn` / `.await` (docs/ASYNC.md, r1563).
-import std.gcobj
+// lib/async/fut.fi -- futures for `async fn` / `.await` (docs/ASYNC.md, r1563, r1474).
+//
+// `Fut[T]` in a type position is the handle of a `FutCell[T]` (the compiler expands it).
+// Awaiting or cancelling a future consumes it.
+
+import std.option
+import std.vec
 import async.loop
+import async.ambient
+import async.coro
+import async.group
 
 export {
-    Fut, fut_new, fut_set, fut_ready, fut_wait, fut_take, fut_discard,
-    fut_frame_new, fut_frame_free, fut_value,
-    sleep_ms, block_on, block_on_unit,
+    FutCell, fut_new, fut_set, fut_ready, fut_wait, fut_take, fut_discard, fut_value,
+    on_cancel, cancel,
+    ambient, shutdown, sleep, sleep_ms, block_on, block_on_unit, run_main,
+    race, join, join_all, timeout,
 }
 
-struct Fut[T] {
-    done: bool,
-    waiting: bool,
+struct FutCell[T] {
+    head: coro.Head,
     val: T,
-    cb: fn(u64),
-    ud: u64,
 }
 
-fn fut_bytes[T]() -> usize {
-    return size_of[T]() + 64
-}
+// ------------------------------------------------------------ Hand-made futures
 
-fn fut_new[T]() -> *mut Fut[T] {
+fn fut_new[T]() -> Fut[T] {
     unsafe {
-        return gcobj.alloc[Fut[T]](fut_bytes[T]()) as *mut Fut[T]
+        return coro.head_alloc(size_of[T]()) as Fut[T]
     }
 }
 
-fn fut_set[T](f: *mut Fut[T], v: T) {
+fn fut_set[T](f: Fut[T], v: T) {
     unsafe {
+        if coro.is_abandoned(f as u64) {
+            coro.release(f as u64)
+            return
+        }
         (*f).val = v
-        (*f).done = true
-        if (*f).waiting {
-            (*f).waiting = false
-            let cb: fn(u64) = (*f).cb
-            cb((*f).ud)
+        coro.complete(f as u64)
+    }
+}
+
+fn fut_ready[T](f: Fut[T]) -> bool {
+    unsafe {
+        return coro.is_done(f as u64)
+    }
+}
+
+// `cb(ud)` runs once, when the value is there.
+fn fut_wait[T](f: Fut[T], cb: fn(u64), ud: u64) {
+    coro.set_waiter(f as u64, cb as u64, ud)
+}
+
+fn fut_value[T](f: Fut[T]) -> T {
+    return (*f).val
+}
+
+fn fut_take[T](f: Fut[T]) -> T {
+    unsafe {
+        let v: T = (*f).val
+        coro.release(f as u64)
+        return v
+    }
+}
+
+fn fut_discard[T](f: Fut[T]) {
+    unsafe {
+        coro.release(f as u64)
+    }
+}
+
+// For a hand-made future: `cb(ud)` detaches its source (a watch, a request)
+// when the future is cancelled.
+fn on_cancel[T](f: Fut[T], cb: fn(u64), ud: u64) {
+    unsafe {
+        coro.set_hook(f as u64, run_on_cancel as u64, cb as u64, ud)
+    }
+}
+
+fn run_on_cancel(head: u64) {
+    unsafe {
+        let h: *mut coro.Head = head as *mut coro.Head
+        let cb: fn(u64) = (*h).a as fn(u64)
+        cb((*h).b)
+    }
+}
+
+// a value that is already there ends here, with its `drop`
+async fn consume[T](f: Fut[T]) -> bool {
+    let v: T = f.await
+    return true
+}
+
+// Stops the computation behind `f`: its `defer`s and `drop`s run before this returns.
+fn cancel[T](f: Fut[T]) {
+    unsafe {
+        if fut_ready[T](f) {
+            fut_discard[bool](consume[T](f))
+        } else {
+            coro.cancel(f as u64)
         }
     }
 }
 
-fn fut_ready[T](f: *mut Fut[T]) -> bool {
-    return (*f).done
-}
+// ------------------------------------------------------------ The loop
 
-fn fut_wait[T](f: *mut Fut[T], cb: fn(u64), ud: u64) {
-    (*f).cb = cb
-    (*f).ud = ud
-    (*f).waiting = true
-}
-
-fn fut_value[T](f: *mut Fut[T]) -> T {
-    return (*f).val
-}
-
-fn fut_take[T](f: *mut Fut[T]) -> T {
-    let v: T = (*f).val
-    gcobj.free[Fut[T]](f as u64, fut_bytes[T]())
-    return v
-}
-
-fn fut_discard[T](f: *mut Fut[T]) {
-    gcobj.free[Fut[T]](f as u64, fut_bytes[T]())
-}
-
-fn fut_frame_new[F]() -> *mut F {
-    return gcobj.alloc[F](size_of[F]()) as *mut F
-}
-
-fn fut_frame_free[F](p: *mut F) {
-    gcobj.free[F](p as u64, size_of[F]())
-}
-
-fn sleep_fired(l: *mut loop.Loop, ud: u64) {
+// The loop of this thread; made on first use. Hand it to `stream_open` and the
+// like, so that they and `sleep` are served by the same rounds.
+fn ambient() -> *mut loop.Loop {
     unsafe {
-        fut_set[bool](ud as *mut Fut[bool], true)
+        let have: u64 = ambient.loop_addr()
+        if have != 0 {
+            return have as *mut loop.Loop
+        }
+        let l: *mut loop.Loop = loop.loop_create()
+        ambient.set_own_loop(l as u64)
+        ambient.set_loop_addr(l as u64)
+        return l
     }
 }
 
-fn sleep_ms(l: *mut loop.Loop, ms: i64) -> *mut Fut[bool] {
+// Frees the loop this thread made (worker threads, before they end).
+fn shutdown() {
     unsafe {
-        let f: *mut Fut[bool] = fut_new[bool]()
-        loop.timer_after(l, ms, sleep_fired, f as u64)
+        let own: u64 = ambient.own_loop()
+        if own == 0 {
+            return
+        }
+        loop.loop_destroy(own as *mut loop.Loop)
+        ambient.set_loop_addr(0)
+        ambient.set_own_loop(0)
+    }
+}
+
+// Runs `l` until `head` is complete. What ran before the call may be waiting on
+// the thread's own loop, which is therefore served as well.
+fn drive(l: *mut loop.Loop, head: u64) {
+    unsafe {
+        let prev: u64 = ambient.loop_addr()
+        ambient.set_loop_addr(l as u64)
+        while !coro.is_done(head) {
+            var cap: i64 = 50
+            let own: u64 = ambient.own_loop()
+            if own != 0 && own != l as u64 {
+                loop.run_once(own as *mut loop.Loop, 0)
+                cap = loop.embed_wait_ms(own as *mut loop.Loop, cap)
+            }
+            if !coro.is_done(head) {
+                loop.run_once(l, cap)
+            }
+        }
+        ambient.set_loop_addr(prev)
+    }
+}
+
+fn block_on[T](l: *mut loop.Loop, f: Fut[T]) -> T {
+    unsafe {
+        drive(l, f as u64)
+        return fut_take[T](f)
+    }
+}
+
+fn block_on_unit[T](l: *mut loop.Loop, f: Fut[T]) {
+    drive(l, f as u64)
+    fut_discard[T](f)
+}
+
+// `async fn main` compiles to a call of this.
+fn run_main(f: Fut[i32]) -> i32 {
+    return block_on[i32](ambient(), f)
+}
+
+// ------------------------------------------------------------ Timers
+
+fn sleep_fired(l: *mut loop.Loop, ud: u64) {
+    unsafe {
+        fut_set[bool](ud as Fut[bool], true)
+    }
+}
+
+fn stop_timer(head: u64) {
+    unsafe {
+        let h: *mut coro.Head = head as *mut coro.Head
+        loop.timer_cancel((*h).a as *mut loop.Loop, (*h).b)
+    }
+}
+
+fn sleep_ms(l: *mut loop.Loop, ms: i64) -> Fut[bool] {
+    unsafe {
+        let f: Fut[bool] = fut_new[bool]()
+        let timer: u64 = loop.timer_after(l, ms, sleep_fired, f as u64)
+        coro.set_hook(f as u64, stop_timer as u64, l as u64, timer)
         return f
     }
 }
 
-fn block_on[T](l: *mut loop.Loop, f: *mut Fut[T]) -> T {
-    while !(*f).done {
-        loop.run_once(l, 50)
-    }
-    return fut_take[T](f)
+fn sleep(ms: i64) -> Fut[bool] {
+    return sleep_ms(ambient(), ms)
 }
 
-fn block_on_unit[T](l: *mut loop.Loop, f: *mut Fut[T]) {
-    while !(*f).done {
-        loop.run_once(l, 50)
+// ------------------------------------------------------------ Combinators
+
+// a `Fut[i64]` that is complete when `need` of the two are: the index of the deciding one
+fn two[A, B](a: Fut[A], b: Fut[B], need: usize) -> Fut[i64] {
+    unsafe {
+        var kids: [u64; 2] = [a as u64, b as u64]
+        return group.wait((&kids[0]) as u64, 2, need) as Fut[i64]
     }
-    fut_discard[T](f)
+}
+
+// The value of whichever is first; the other one is cancelled.
+async fn race[T](a: Fut[T], b: Fut[T]) -> T {
+    var settled: bool = false
+    defer {
+        if !settled {
+            cancel[T](a)
+            cancel[T](b)
+        }
+    }
+    let first: i64 = two[T, T](a, b, 1).await
+    settled = true
+    if first == 0 {
+        cancel[T](b)
+        return a.await
+    }
+    cancel[T](a)
+    return b.await
+}
+
+// Both values, once both are there.
+async fn join[A, B](a: Fut[A], b: Fut[B]) -> (A, B) {
+    var settled: bool = false
+    defer {
+        if !settled {
+            cancel[A](a)
+            cancel[B](b)
+        }
+    }
+    let last: i64 = two[A, B](a, b, 2).await
+    settled = true
+    let x: A = a.await
+    let y: B = b.await
+    return (x, y)
+}
+
+fn every[T](all: *mut Vec[Fut[T]]) -> Fut[i64] {
+    unsafe {
+        let n: usize = vec_len(all)
+        return group.wait(vec_ptr(all) as u64, n, n) as Fut[i64]
+    }
+}
+
+fn cancel_all[T](all: *mut Vec[Fut[T]]) {
+    var i: usize = 0
+    while i < vec_len(all) {
+        cancel[T](vec_at(all, i))
+        i += 1
+    }
+}
+
+// The values in the order of the futures; they all run at the same time.
+async fn join_all[T](all: Vec[Fut[T]]) -> Vec[T] {
+    var settled: bool = false
+    defer {
+        if !settled {
+            cancel_all[T](&all)
+        }
+        vec_free(&all)
+    }
+    let last: i64 = every[T](&all).await
+    settled = true
+    var out: Vec[T] = vec_new[T]()
+    var i: usize = 0
+    while i < vec_len(&all) {
+        let one: Fut[T] = vec_at(&all, i)
+        vec_push(&out, one.await)
+        i += 1
+    }
+    return out
+}
+
+// `f`'s value, or nothing when `ms` milliseconds pass first (`f` is then cancelled).
+async fn timeout[T](ms: i64, f: Fut[T]) -> Option[T] {
+    let limit: Fut[bool] = sleep(ms)
+    var settled: bool = false
+    defer {
+        if !settled {
+            cancel[T](f)
+            cancel[bool](limit)
+        }
+    }
+    let first: i64 = two[T, bool](f, limit, 1).await
+    settled = true
+    cancel[bool](limit)
+    if first == 0 {
+        return opt_some[T](f.await)
+    }
+    cancel[T](f)
+    return opt_none[T]()
 }

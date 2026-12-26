@@ -20,7 +20,8 @@ audit_module() {
     local module=$1 dir
     dir=$(mktemp -d "$WORK/m.XXXXXX")
     bash "$ROOT/tools/safety/unsafe_wrapper.sh" "$module" >"$dir/m.fi"
-    "$FIRNC" --emit=asm --unsafe=warn "$dir/m.fi" -o "$dir/m.s" 2>&1 | grep 'warning: ' | cut -d' ' -f1 >"$dir.sites"
+    "$FIRNC" --emit=asm --unsafe=warn "$dir/m.fi" -o "$dir/m.s" >"$dir/log" 2>&1 || echo "$module" >"$dir.broken"
+    grep 'warning\[' "$dir/log" | cut -d' ' -f1 >"$dir.sites"
     rm -rf "$dir"
 }
 export -f audit_module
@@ -30,6 +31,10 @@ for dir in "$@"; do
     (cd "$ROOT/lib" && find "$dir" -name '*.fi' ! -name '*.*.fi')
 done | sed -e 's/\.fi$//' -e 's#/#.#g' | sort >"$WORK/modules"
 xargs -r -P "$JOBS" -I{} bash -c 'audit_module "$1"' _ {} <"$WORK/modules"
+
+# The sites of a module that does not compile are missing from the count.
+find "$WORK" -maxdepth 1 -name '*.broken' -exec cat {} + | sort >"$WORK/broken"
+sed 's/^/unsafe_audit: does not compile, not counted: /' "$WORK/broken" >&2
 
 # Imports pull in sites of other directories; only the requested ones are reported.
 pattern=$(printf '%s|' "$@")

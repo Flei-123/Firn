@@ -3,8 +3,25 @@ use super::Finding;
 use crate::ast::{ExprKind, Program, UnOp};
 use crate::fx::{HashMap, HashSet};
 use crate::refparam::walk_exprs;
+use crate::sema::Checker;
+use crate::types::{Type, TypeCtx};
 
-pub(super) fn check(prog: &Program, out: &mut Vec<Finding>) {
+const MAX_DEPTH: u32 = 8;
+
+/// Does a value of this type keep a `&T` somewhere inside?
+fn keeps_reference(tcx: &TypeCtx, t: &Type, depth: u32) -> bool {
+    match t {
+        Type::Ptr { reference: true, .. } => true,
+        Type::Array(e, _) => keeps_reference(tcx, e, depth),
+        Type::Struct(i) if depth < MAX_DEPTH => tcx
+            .structs
+            .get(*i)
+            .is_some_and(|s| s.fields.iter().any(|f| keeps_reference(tcx, &f.ty, depth + 1))),
+        _ => false,
+    }
+}
+
+pub(super) fn check(ck: &Checker, prog: &Program, out: &mut Vec<Finding>) {
     let mut sigs: HashMap<&str, &[crate::ast::Param]> = HashMap::default();
     for f in &prog.funcs {
         sigs.entry(f.name.as_str()).or_insert(f.params.as_slice());
@@ -32,6 +49,10 @@ pub(super) fn check(prog: &Program, out: &mut Vec<Finding>) {
                 }
             }
         });
+        // Addresses given out as `&T` are references; the flow check follows them.
+        if ck.fns.get(&func.name).is_some_and(|s| keeps_reference(&ck.tcx, &s.ret, 0)) {
+            continue;
+        }
         walk_exprs(&func.body, &mut |e| {
             let inner = match &e.kind {
                 ExprKind::Unary(UnOp::AddrOf | UnOp::InoutOf, inner) => inner,

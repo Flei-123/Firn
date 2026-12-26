@@ -15,6 +15,7 @@ Implementation: a text pass in the lexer entry, firnc0 `compiler/src/derive/`, f
 | `Default` | `Name.default()` and the free function `default_Name() -> Name` | ints, floats, bool, `str`, `Vec[X]`, or a type with its own `default_Type()` |
 
 Rules and limits:
+- `Eq` and `Hash` together make a type usable as a `Map`/`Set` key (`Map[Point, i32]`); tuples of such types are keys without a derive.
 - A field without the method gives `type 'Inner' has no method 'debug'` (derive `Debug` on `Inner` too).
 - Unknown name: `unknown derive 'Debog', known: ...`; wrong target: `derive attribute must stand before a struct or an enum`.
 - Generic structs work (`#[derive(Debug, Eq, Clone)] struct Pair[A, B]`), every instance is checked as usual.

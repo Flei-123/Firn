@@ -19,18 +19,19 @@
 // struct fields) sit one after another in `children`; the node only keeps
 // offset and length. That way the whole tree gets by with thirteen `Vec`.
 
+import privacy
 import rt
 import vec
 
 export { Tree, tree_new, tree_free, lib_add, lib_count, lib_at,
     NOTHING,
-    T_NAME, T_PTR, T_ARR, T_FN, T_TUP,
+    T_NAME, T_PTR, PTR_REF, T_ARR, T_FN, T_TUP,
     E_INT, E_FLOAT, E_FLOAT32, E_BOOL, E_ID, E_UN, E_BIN, E_FIELD, E_IDX, E_CALL,
     E_SYSCALL, E_AS, E_SLIT, E_ALIT, E_AWDH, E_LAMBDA, E_TEXT, E_IFEX, E_NAMED,
     S_LET, S_VAR, S_ZUW, S_IF, S_WHILE, S_RET, S_FOR, S_BREAK, S_CONT,
     S_DEFER, S_ERRDEFER, S_EXPR, S_BLOCK, S_ZUWOP, S_STEP,
     ty_new, ty_b_set, ty_set, LEN_INFER, expr_new, stmt_new, block_new,
-    child_start, child_add, child_count, expr_count,
+    child_start, child_add, child_set, child_count, expr_count, stmt_count,
     param_start, field_start, slist_start, slist_add,
     t_kind, t_a, t_b, e_kind, e_a, e_b, e_c, e_number,
     s_kind, s_a, s_b, s_c, s_d, s_f, s_f_set, b_off, b_len, child_at, slist_at,
@@ -38,7 +39,7 @@ export { Tree, tree_new, tree_free, lib_add, lib_count, lib_at,
     // ROUND 79 (escape.fi) -- source positions and the closing brace.
     pos_pack, pos_file, pos_line, pos_col,
     expr_pos, expr_pos_set, expr_aux, expr_aux_set, fpos_add, fpos_count, fpos_at, expr_len, expr_len_set, stmt_pos, stmt_pos_set,
-    block_end, block_end_set, fn_end, fn_end_set, fn_esc, fn_esc_set, fn_const, fn_const_set,
+    block_end, block_end_set, fn_end, fn_end_set, fn_dep, fn_dep_set, fn_esc, fn_esc_set, fn_const, fn_const_set, fn_async, fn_async_set, fn_name_set,
     // ROUND OWN-3 (moves.fi) -- where the `fn` keyword of a function stands.
     fn_pos, fn_pos_set,
     file_add, file_count, file_ptr, file_length, file_generated_add, file_generated,
@@ -76,6 +77,8 @@ const LEN_INFER: u64 = 18446744073709551615
 // type kinds
 const T_NAME: u32 = 0
 const T_PTR: u32 = 1
+// `t_b` of a T_PTR: 0 `*T`, 1 `*mut T`, PTR_REF `&T` (a checked reference).
+const PTR_REF: u64 = 2
 const T_ARR: u32 = 2
 // ROUND 58 (fnval.rs): `fn(T1, T2) -> R` -- a function as a VALUE.
 //   t_a = the result type node, NOTHING for a function without a result
@@ -210,6 +213,7 @@ struct Tree {
     st_name: Vec[u32], st_off: Vec[u32], st_len: Vec[u32], st_mc: Vec[u32],
     st_elem: Vec[u32], // r664: element type node of a `Vec[T]` instance (NOTHING for every other struct)
     fd_name: Vec[u32], fd_ty: Vec[u32], fd_pos: Vec[u64],
+    privacy: privacy.Privacy,
     f_name: Vec[u32], f_poff: Vec[u32], f_plen: Vec[u32], f_ret: Vec[u32], f_body: Vec[u32],
     f_nogc: Vec[u32], f_mc: Vec[u32],
     // ROUND 52: 1 = the function has `#[interrupt]` (SPEC 2, core.rs).
@@ -228,7 +232,11 @@ struct Tree {
     // this frame (escape.fi, attrs.rs). The closing brace of the body, so
     // that the message can say where the frame dies.
     f_esc: Vec[u32], f_end: Vec[u64],
+    // `#[deprecated]` (deprecation.fi): 0 = not marked.
+    f_dep: Vec[u32],
     f_const: Vec[u32],
+    // 1 = `async fn`: callers get the `Fut[T]` of the signature, the body returns `T`
+    f_async: Vec[u32],
     // ROUND OWN-3: the place of the `fn` keyword (0 = unknown) -- the message
     // about the shape of a `drop` points at it.
     f_pos: Vec[u64],
@@ -304,13 +312,13 @@ fn tree_new() -> Tree {
         g_mut: vec_new[u32](),
         st_name: vec_new[u32](), st_off: vec_new[u32](), st_len: vec_new[u32](),
         st_mc: vec_new[u32](), st_elem: vec_new[u32](),
-        fd_name: vec_new[u32](), fd_ty: vec_new[u32](), fd_pos: vec_new[u64](),
+        fd_name: vec_new[u32](), fd_ty: vec_new[u32](), fd_pos: vec_new[u64](), privacy: privacy.priv_new(),
         f_name: vec_new[u32](), f_poff: vec_new[u32](), f_plen: vec_new[u32](),
         f_ret: vec_new[u32](), f_body: vec_new[u32](), f_nogc: vec_new[u32](),
         f_mc: vec_new[u32](), f_int: vec_new[u32](), f_unsafe: vec_new[u32](),
         f_extern: vec_new[u32](), f_link: vec_new[u32](), f_link_set: vec_new[u32](),
         f_export: vec_new[u32](),
-        f_esc: vec_new[u32](), f_const: vec_new[u32](), f_end: vec_new[u64](), f_pos: vec_new[u64](),
+        f_esc: vec_new[u32](), f_dep: vec_new[u32](), f_const: vec_new[u32](), f_async: vec_new[u32](), f_end: vec_new[u64](), f_pos: vec_new[u64](),
         fitext: rt.buf_new(), fi_off: vec_new[u32](), fi_generated: vec_new[u32](), fi_len: vec_new[u32](),
         fx_tab: vec_new[u32](), fx_next: vec_new[u32](), fx_n: 0,
         pa_name: vec_new[u32](), pa_ty: vec_new[u32](),
@@ -447,6 +455,7 @@ fn tree_free(b: *mut Tree) {
         vec_free[u32](&(*b).fd_name)
         vec_free[u32](&(*b).fd_ty)
         vec_free[u64](&(*b).fd_pos)
+        privacy.priv_free(&(*b).privacy)
         vec_free[u32](&(*b).f_name)
         vec_free[u32](&(*b).fx_tab)
         vec_free[u32](&(*b).fx_next)
@@ -463,7 +472,9 @@ fn tree_free(b: *mut Tree) {
         vec_free[u32](&(*b).f_link_set)
         vec_free[u32](&(*b).f_export)
         vec_free[u32](&(*b).f_esc)
+        vec_free[u32](&(*b).f_dep)
         vec_free[u32](&(*b).f_const)
+        vec_free[u32](&(*b).f_async)
         vec_free[u64](&(*b).f_end)
         vec_free[u64](&(*b).f_pos)
         rt.buf_free(&(*b).fitext)
@@ -578,7 +589,9 @@ fn block_new(b: *mut Tree, off: u32, len: u32) -> u32 {
 
 fn child_start(b: *mut Tree) -> u32 { unsafe { return vec_len[u32](&(*b).children) as u32 } }
 fn child_add(b: *mut Tree, v: u32) { unsafe { vec_push[u32](&(*b).children, v) } }
+fn child_set(b: *mut Tree, i: u32, v: u32) { unsafe { vec_set[u32](&(*b).children, i as usize, v) } }
 fn child_count(b: *mut Tree) -> u32 { unsafe { return vec_len[u32](&(*b).children) as u32 } }
+fn stmt_count(b: *mut Tree) -> usize { unsafe { return vec_len[u32](&(*b).s_kind) } }
 fn expr_count(b: *mut Tree) -> usize { unsafe { return vec_len[u32](&(*b).e_kind) } }
 fn child_at(b: *mut Tree, i: u32) -> u32 { unsafe { return vec_at[u32](&(*b).children, i as usize) } }
 
@@ -758,7 +771,6 @@ fn fn_ret_set(b: *mut Tree, i: usize, t: u32) { unsafe { vec_set[u32](&(*b).f_re
 fn e_number_set(b: *mut Tree, i: u32, v: u64) { unsafe { vec_set[u64](&(*b).e_number, i as usize, v) } }
 fn s_kind_set(b: *mut Tree, i: u32, k: u32) { unsafe { vec_set[u32](&(*b).s_kind, i as usize, k) } }
 fn s_b_set(b: *mut Tree, i: u32, v: u32) { unsafe { vec_set[u32](&(*b).s_b, i as usize, v) } }
-// r1591 (asyncfn.fi) -- the state machine moves user code into generated statements.
 fn s_a_set(b: *mut Tree, i: u32, v: u32) { unsafe { vec_set[u32](&(*b).s_a, i as usize, v) } }
 fn s_c_set(b: *mut Tree, i: u32, v: u32) { unsafe { vec_set[u32](&(*b).s_c, i as usize, v) } }
 fn fn_body_set(b: *mut Tree, i: usize, bi: u32) { unsafe { vec_set[u32](&(*b).f_body, i, bi) } }
@@ -798,7 +810,9 @@ fn fn_add(b: *mut Tree, n: u32, poff: u32, plen: u32, ret: u32, body: u32,
         vec_push[u32](&(*b).f_link_set, link_set)
         vec_push[u32](&(*b).f_export, is_export)
         vec_push[u32](&(*b).f_esc, 0)
+        vec_push[u32](&(*b).f_dep, 0)
         vec_push[u32](&(*b).f_const, 0)
+        vec_push[u32](&(*b).f_async, 0)
         vec_push[u64](&(*b).f_end, 0)
         vec_push[u64](&(*b).f_pos, 0)
     }
@@ -939,6 +953,11 @@ fn fn_end_set(b: *mut Tree, i: usize, p: u64) { unsafe { vec_set[u64](&(*b).f_en
 fn fn_pos(b: *mut Tree, i: usize) -> u64 { unsafe { return vec_at[u64](&(*b).f_pos, i) } }
 fn fn_pos_set(b: *mut Tree, i: usize, p: u64) { unsafe { vec_set[u64](&(*b).f_pos, i, p) } }
 // ROUND 79: 1 = the function has `#[allow_escape]` (attrs.rs).
+fn fn_async(b: *mut Tree, i: usize) -> u32 { unsafe { return vec_at[u32](&(*b).f_async, i) } }
+fn fn_async_set(b: *mut Tree, i: usize, v: u32) { unsafe { vec_set[u32](&(*b).f_async, i, v) } }
+fn fn_name_set(b: *mut Tree, i: usize, v: u32) { unsafe { vec_set[u32](&(*b).f_name, i, v) } }
+fn fn_dep(b: *mut Tree, i: usize) -> u32 { unsafe { return vec_at[u32](&(*b).f_dep, i) } }
+fn fn_dep_set(b: *mut Tree, i: usize, v: u32) { unsafe { vec_set[u32](&(*b).f_dep, i, v) } }
 fn fn_esc(b: *mut Tree, i: usize) -> u32 { unsafe { return vec_at[u32](&(*b).f_esc, i) } }
 fn fn_esc_set(b: *mut Tree, i: usize, v: u32) { unsafe { vec_set[u32](&(*b).f_esc, i, v) } }
 fn fn_const(b: *mut Tree, i: usize) -> u32 { unsafe { return vec_at[u32](&(*b).f_const, i) } }

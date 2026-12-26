@@ -3,6 +3,7 @@
 // variables in scope: it hands every expression the type expected at its place and settles
 // lambdas, generic calls and `Some` / `None` (twin of `want` in compiler/src/lambda.rs).
 
+import threadclos
 import rt
 import vec
 import intern
@@ -13,6 +14,8 @@ import pattern
 import lamtypes
 import lamvalue
 import lambody
+import forloop
+import fortree
 
 export { run_functions, lambda_body_type, option_ctor_name }
 
@@ -105,14 +108,27 @@ fn infer_call(c: *mut lamtypes.Cx, e: u32, want: u32) {
     unsafe {
         let b: *mut ast.Tree = (*c).b
         let cnt: u32 = ast.e_c(b, e)
+        var values: Vec[u32] = vec_new[u32]()
+        for q in 0 as u32..cnt { vec_push[u32](&values, ast.child_at(b, ast.e_b(b, e) + q)) }
+        var atys: Vec[u32] = evidence(c, &values, want)
+        lamtypes.use_call_hook((*c).hk, e, &atys)
+        vec_free[u32](&values)
+        vec_free[u32](&atys)
+    }
+}
+
+// The evident types of `values`: strong types, the expected type, then the literal defaults
+// (left out while an unknown type may still arrive).
+fn evidence(c: *mut lamtypes.Cx, values: *mut Vec[u32], want: u32) -> Vec[u32] {
+    unsafe {
         var atys: Vec[u32] = vec_new[u32]()
         var weak: Vec[u32] = vec_new[u32]()
         var vague: bool = false
         var defaults: bool = false
-        for q in 0 as u32..cnt {
+        for q in 0 as usize..vec_len[u32](values) {
             var sd: u32 = ast.NOTHING
             var wk: u32 = ast.NOTHING
-            lamvalue.val_ty(c, ast.child_at(b, ast.e_b(b, e) + q), &sd, &wk)
+            lamvalue.val_ty(c, vec_at[u32](values, q), &sd, &wk)
             vague = vague || lamvalue.is_unknown(sd, wk)
             defaults = defaults || sd == ast.NOTHING && wk != ast.NOTHING
             vec_push[u32](&atys, sd)
@@ -120,11 +136,55 @@ fn infer_call(c: *mut lamtypes.Cx, e: u32, want: u32) {
         }
         vec_push[u32](&atys, want)
         if !(vague && defaults && lamtypes.waits((*c).hk)) {
-            for q in 0 as usize..cnt as usize { vec_push[u32](&atys, vec_at[u32](&weak, q)) }
+            for q in 0 as usize..vec_len[u32](&weak) { vec_push[u32](&atys, vec_at[u32](&weak, q)) }
         }
-        lamtypes.use_call_hook((*c).hk, e, &atys)
         vec_free[u32](&weak)
+        return atys
+    }
+}
+
+// `Pair { first: 1, second: "x" }`: the values name the instance (struct_infer.rs).
+fn infer_struct_lit(c: *mut lamtypes.Cx, e: u32, want: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        var values: Vec[u32] = vec_new[u32]()
+        for q in 0 as u32..ast.e_c(b, e) {
+            let value: u32 = ast.child_at(b, ast.e_b(b, e) + q * 2 + 1)
+            if ast.e_kind(b, value) != ast.E_LAMBDA { expr(c, value, ast.NOTHING) }
+            vec_push[u32](&values, value)
+        }
+        var atys: Vec[u32] = evidence(c, &values, want)
+        if lamtypes.use_slit_hook((*c).hk, e, lamtypes.SLIT_MODE, (&atys) as u64) == 2 && !lamtypes.waits((*c).hk) {
+            lamtypes.use_slit_hook((*c).hk, e, lamtypes.SLIT_FAIL_MODE, 0)
+        }
+        vec_free[u32](&values)
         vec_free[u32](&atys)
+    }
+}
+
+// HOOK threads (lambda.rs::use_unit_variant): `spawn` of a closure or function without a result
+// is `spawn_unit`, which needs no type argument.
+fn unit_spawn(c: *mut lamtypes.Cx, e: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        if ast.e_c(b, e) != 1 || !threadclos.thread_is_spawn_call((*c).it, ast.e_a(b, e)) { return }
+        let unit: u32 = threadclos.thread_unit_spawn_name((*c).it)
+        if lamtypes.fn_index(c, unit) == lamtypes.NONE { return }
+        let a: u32 = ast.child_at(b, ast.e_b(b, e))
+        var nothing: bool = false
+        if ast.e_kind(b, a) == ast.E_LAMBDA {
+            var sd: u32 = ast.NOTHING
+            var wk: u32 = ast.NOTHING
+            lambda_body_type(c, a, &sd, &wk)
+            nothing = sd == ast.NOTHING && wk == ast.NOTHING
+        } else {
+            // a function name without a result; anything else is refused by the type checker,
+            // which needs an instance to check the call against
+            var fi: u32 = lamtypes.NONE
+            if ast.e_kind(b, a) == ast.E_ID { fi = lamtypes.fn_index(c, ast.e_a(b, a)) }
+            nothing = fi == lamtypes.NONE || ast.fn_ret(b, fi as usize) == ast.NOTHING
+        }
+        if nothing { ast.e_a_set(b, e, unit) }
     }
 }
 
@@ -138,10 +198,13 @@ fn call(c: *mut lamtypes.Cx, e: u32, want: u32) {
         if cnt == 1 && is_try {
             lamcoll.bound_method(c, ast.child_at(b, off))
         }
+        if !is_try { unit_spawn(c, e) }
         for q in 0 as u32..cnt {
             let a: u32 = ast.child_at(b, off + q)
             if ast.e_kind(b, a) != ast.E_LAMBDA { expr(c, a, param_want(c, e, q)) }
         }
+        // `x.m(f)` on a plain iterator goes through `IterPipe`
+        if lamvalue.is_method(it, ast.e_a(b, e)) { forloop.adapt(c, e) }
         if !is_try && !lamtypes.solve_generic(c, e, want) && !lamvalue.is_method(it, ast.e_a(b, e))
         && lamtypes.fn_index(c, ast.e_a(b, e)) == lamtypes.NONE {
             infer_call(c, e, want)
@@ -189,6 +252,8 @@ fn expr(c: *mut lamtypes.Cx, e: u32, want: u32) {
             expr(c, ast.e_b(b, e), want)
             expr(c, ast.e_c(b, e), want)
         } else if k == ast.E_SLIT {
+            // no declared struct of that name: the literal of a generic one (`Pair { .. }`)
+            if !lamtypes.has_struct(b, ast.e_a(b, e)) { infer_struct_lit(c, e, want) }
             for q in 0 as u32..ast.e_c(b, e) {
                 let field: u32 = ast.child_at(b, ast.e_b(b, e) + q * 2)
                 expr(c, ast.child_at(b, ast.e_b(b, e) + q * 2 + 1), lamtypes.field_type(b, ast.e_a(b, e), field))
@@ -317,9 +382,21 @@ fn let_stmt(c: *mut lamtypes.Cx, st: u32) {
     }
 }
 
+// `for x in value`: walk the source first, then let its type pick the loop.
+fn over_stmt(c: *mut lamtypes.Cx, st: u32) {
+    unsafe {
+        expr(c, ast.s_b((*c).b, st), ast.NOTHING)
+        if forloop.resolve(c, st) { stmt(c, st) }
+    }
+}
+
 fn for_stmt(c: *mut lamtypes.Cx, st: u32) {
     unsafe {
         let b: *mut ast.Tree = (*c).b
+        if fortree.is_marker((*c).it, ast.s_a(b, st)) {
+            over_stmt(c, st)
+            return
+        }
         // r742: the loop variable shadows an outer name of another type
         let mark: usize = vec_len[u32]((*c).names)
         // r751: the loop variable has the type of its range (a literal range is i32)

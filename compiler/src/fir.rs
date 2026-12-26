@@ -749,13 +749,23 @@ pub struct Loc {
     pub file: u32,
     pub line: u32,
     pub col: u32,
+    /// 0 = written in this function; `n` = inlined, see `Func::inlined[n-1]`.
+    pub inl: u32,
 }
 
 impl Loc {
-    pub const NONE: Loc = Loc { file: 0, line: 0, col: 0 };
+    pub const NONE: Loc = Loc { file: 0, line: 0, col: 0, inl: 0 };
     pub fn is_none(&self) -> bool {
         self.line == 0
     }
+}
+
+/// One inlined call: the callee and the position of the call in the body it
+/// was embedded into (which may itself be inlined: `call.inl`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlinedAt {
+    pub func: String,
+    pub call: Loc,
 }
 
 #[derive(Clone, Debug)]
@@ -888,6 +898,8 @@ pub struct Func {
     /// functions are lowered one after another, and a stale stamp would
     /// attribute the prologue of the second to the last line of the first.
     pub loc_stamp: Loc,
+    /// The inlined calls this body came from, referenced by `Loc::inl`.
+    pub inlined: Vec<InlinedAt>,
     /// **ROUND TEMPO 10** — values that must NOT be merged.
     ///
     /// `split::nach_zuteilung` cuts up a lifetime by putting a
@@ -919,6 +931,7 @@ impl Func {
             interrupt: false,
             inline_hint: None,
             loc_stamp: Loc::NONE,
+            inlined: Vec::new(),
             no_coalesce: crate::fx::HashSet::default(),
             noalias: crate::fx::HashSet::default(),
         }

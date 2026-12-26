@@ -609,7 +609,7 @@ mod tests {
         let mut need = Vec::new();
         let u = TypeExpr::Named("u32".into(), crate::diag::Span::none());
         assert_eq!(c_type(&u, &mut need), "uint32_t");
-        let p = TypeExpr::Ptr { mutable: false, inner: Box::new(u), span: crate::diag::Span::none() };
+        let p = TypeExpr::Ptr { mutable: false, reference: false, inner: Box::new(u), span: crate::diag::Span::none() };
         assert_eq!(c_type(&p, &mut need), "const uint32_t*");
         assert!(need.is_empty());
     }

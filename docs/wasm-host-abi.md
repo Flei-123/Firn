@@ -103,6 +103,8 @@ Imported additionally when the module uses threads (`Op::ThreadSpawn`):
 5. **Host safety net:** If `__thread_start_wasm` traps abnormally before its
    epilogue, the host should store `0` to `*(u32*)ctid` atomically and notify
    `ctid` so a joining parent in `thread_wait` cannot deadlock.
+   `firn.exit(code)` ends the whole program from any thread (a panic in a thread
+   exits with 101); the host must not let the other threads run on.
 6. **Main-thread wait note:** Browser window main threads forbid blocking
    `Atomics.wait` / `memory.atomic.wait32`. Browser apps that blockingly join
    workers should run their coordinator in a worker or poll/yield; OrientOS

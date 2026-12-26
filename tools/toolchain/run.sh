@@ -34,6 +34,13 @@ expect "tcbrand.fi matches brand.toml" bash tools/brand.sh --check-fi
 expect "installer keeps the user PATH a list" grep -qF '$entries = @(' tools/release/windows/install.ps1
 expect "publish 0.1.1" publish 0.1.1
 expect_fail "stable without green stamp is refused" bash tools/release/publish.sh --out "$PUB" --channel stable --firnc "$FIRNC" --lib-dirs std --version 0.1.9
+# gate.sh refuses a dirty tree, so this part needs a clean one.
+if [ -z "$(git status --porcelain --untracked-files=no)" ]; then
+    expect_fail "a shortened gate run is not green" bash tools/release/gate.sh --stages '' --no-fixpoint --out "$D/partial"
+    expect "its stamp says partial" grep -qx result=partial "$D/partial"
+else
+    echo "skip shortened gate run (working tree not clean)"
+fi
 expect_fail "publishing an older version is refused" publish 0.1.0
 expect "manifest is valid JSON with sha256" python3 -I -c "import json,sys; m=json.load(open('$PUB/stable/manifest.json')); assert len(m['platforms']['linux-x86_64']['sha256'])==64"
 expect "bootstrap install.sh (file://)" sh tools/release/install.sh "file://$PUB" stable

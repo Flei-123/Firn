@@ -103,6 +103,11 @@ thread_local! {
     static USES: std::cell::RefCell<(String, Vec<(String, String)>)> = Default::default();
 }
 
+/// The function whose body is being checked.
+pub(crate) fn current_function() -> String {
+    USES.with(|u| u.borrow().0.clone())
+}
+
 /// The type check of function `name` starts.
 pub(crate) fn log_enter(name: &str) {
     USES.with(|u| u.borrow_mut().0 = name.to_string());
@@ -178,6 +183,9 @@ pub(crate) fn hook_item(p: &mut Parser, prog: &mut Program) -> bool {
         Some(TokKind::KwFor) => {
             if !matches!(p.toks.get(p.pos + 3).map(|t| &t.kind), Some(TokKind::Ident(_))) {
                 return false;
+            }
+            if matches!(p.toks.get(p.pos + 4).map(|t| &t.kind), Some(TokKind::LBracket)) {
+                return crate::impl_generic::hook_item(p);
             }
             if !matches!(p.toks.get(p.pos + 4).map(|t| &t.kind), Some(TokKind::LBrace)) {
                 return false;
@@ -279,7 +287,12 @@ fn impl_decl(p: &mut Parser, prog: &mut Program, is_for: bool) {
             }
             continue;
         }
-        if !p.at(&TokKind::KwFn) && !p.at_unsafe_fn() {
+        // Attributes of a method (attrs.rs); `fn_decl` takes them over.
+        if p.at(&TokKind::Hash) {
+            p.pending_attrs = p.attributes();
+            continue;
+        }
+        if !p.at(&TokKind::KwFn) && !p.at_unsafe_fn() && !crate::privacy::at_priv(p) && !p.at_async_fn() {
             p.error_here(format!(
                 "expected 'fn' in an impl block, found '{}'",
                 p.kind().text()
@@ -292,6 +305,7 @@ fn impl_decl(p: &mut Parser, prog: &mut Program, is_for: bool) {
         // first one — the only one that explains anything — drowns in it.
         match method(p, &ty, &ty, tsp, is_for) {
             Some((decl, own)) if !own.is_empty() => {
+                defined.insert(decl.name.clone());
                 crate::generic_method::register(p, &ty, Vec::new(), own, decl)
             }
             Some((decl, _)) => {
@@ -327,11 +341,19 @@ pub(crate) fn method(
     tsp: Span,
     is_for: bool,
 ) -> Option<(FnDecl, Vec<TyParam>)> {
+    let private = crate::privacy::eat(p);
+    let is_async = p.at_async_fn();
+    if is_async {
+        p.bump();
+    }
     let is_unsafe = p.at_unsafe_fn();
     if is_unsafe {
         p.bump();
     }
     let start = p.bump(); // 'fn'
+    if private {
+        crate::privacy::declare(start);
+    }
     let name = match p.ident("after 'fn' in an impl block") {
         Some((n, _)) => n,
         None => {
@@ -341,19 +363,15 @@ pub(crate) fn method(
         }
     };
     if !p.at(&TokKind::LBracket) {
-        return method_rest(p, ty, self_ty, tsp, is_for, name, start, is_unsafe).map(|d| (d, Vec::new()));
-    }
-    if is_for {
-        p.error_here("a method cannot be generic in this stage");
-        p.recovering = false;
-        p.sync_item();
-        return None;
+        return method_rest(p, ty, self_ty, tsp, is_for, name, start, is_unsafe)
+            .and_then(|d| if is_async { crate::asyncfn::make_async(p, d) } else { Some(d) })
+            .map(|d| (d, Vec::new()));
     }
     let own = p.generic_params()?;
     crate::sema_generic::enter_template();
     let decl = method_rest(p, ty, self_ty, tsp, is_for, name, start, is_unsafe);
     crate::sema_generic::leave_template();
-    decl.map(|d| (d, own))
+    decl.and_then(|d| if is_async { crate::asyncfn::make_async(p, d) } else { Some(d) }).map(|d| (d, own))
 }
 
 fn method_rest(
@@ -430,7 +448,7 @@ fn method_rest(
     }
     p.cur_ret = saved_ret;
     p.recovering = false;
-    p.finish_body(&ref_params, &mut body);
+    p.finish_body(&ref_params, &mut body, ret.as_ref());
     let attrs = std::mem::take(&mut p.pending_attrs);
     Some(FnDecl {
         name: fn_name(ty, &name),
@@ -504,6 +522,7 @@ fn self_param(p: &mut Parser, ty: &str, tsp: Span) -> Option<Param> {
                 name: "self".to_string(),
                 ty: TypeExpr::Ptr {
                     mutable,
+                    reference: false,
                     inner: Box::new(TypeExpr::Named(tname, tsp)),
                     span: Parser::join(star, sp),
                 },
@@ -535,6 +554,7 @@ fn self_param(p: &mut Parser, ty: &str, tsp: Span) -> Option<Param> {
             name: "self".to_string(),
             ty: TypeExpr::Ptr {
                 mutable: io,
+                reference: false,
                 inner: Box::new(TypeExpr::Named(tname, tsp)),
                 span: Parser::join(start, sp),
             },
@@ -999,6 +1019,7 @@ pub(crate) fn hook_call(
     if crate::unsafety::is_unsafe_fn(&full) {
         ck.require_unsafe(espan, crate::unsafety::CALL_SITE);
     }
+    crate::deprecation::note_use(ck.dg, &full, espan);
     let sig = match hit.and_then(|f| ck.fns.get(&f)) {
         Some(s) => s.clone(),
         None => {
@@ -1083,6 +1104,7 @@ pub(crate) fn hook_call(
     };
     let display = format!("{}.{}", prefix, method);
     log_note(recv.id, &full);
+    crate::privacy::check_method(ck.dg, &full, &display, nspan);
     // Adapt the receiver — the only automatism at the call site.
     match sig.params.first() {
         Some(t) if !t.is_ptr() && is_ptr => {
@@ -1111,6 +1133,7 @@ pub(crate) fn hook_call(
             ),
         );
     }
+    crate::thread_closure::note_call(ck, &full, &args[1..]);
     for (i, a) in args[1..].iter().enumerate() {
         match sig.params.get(i + 1) {
             Some(p) => ck.check_argument(&display, i + 1, a, p),

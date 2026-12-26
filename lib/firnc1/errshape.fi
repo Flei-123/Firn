@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/errshape.fi -- THE DESCRIPTION OF A VALUE FOR `f"{e}"`.
+//
+// Twin of compiler/src/errors/show.rs: the text is the input of
+// lib/std/errshow.fi, where its grammar stands. Both compilers have to write
+// the same text for the same type.
+import rt
+import intern
+import types
+import pattern
+import err
+import errview
+
+export { errshape_describe, errshape_is_step }
+
+const NONE: u32 = 4294967295
+const PAREN: u8 = 40
+
+fn put(out: *mut rt.Buf, c: u8) { rt.buf_push(out, c) }
+
+fn put_number(out: *mut rt.Buf, v: u64) { rt.buf_push_dec_u64(out, v) }
+
+fn put_name(it: *mut intern.Interner, out: *mut rt.Buf, name: u32) {
+    rt.buf_push_bytes(out, intern.intern_ptr(it, name), intern.intern_length(it, name))
+}
+
+// The name without the module prefix of the compiler (`geo__Point`).
+fn put_short_name(it: *mut intern.Interner, out: *mut rt.Buf, name: u32) {
+    let p: u64 = intern.intern_ptr(it, name)
+    let n: usize = intern.intern_length(it, name)
+    var from: usize = 0
+    var i: usize = 0
+    while i + 1 < n {
+        if rt.ld8(p + i as u64, 0) == 95 && rt.ld8(p + i as u64, 1) == 95 {
+            from = i + 2
+        }
+        i = i + 1
+    }
+    rt.buf_push_bytes(out, p + from as u64, n - from)
+}
+
+// Is `name` the builder step that shows an error value (`..fmt_shape`)?
+fn errshape_is_step(it: *mut intern.Interner, name: u32) -> bool {
+    let n: usize = intern.intern_length(it, name)
+    if n < 9 {
+        return false
+    }
+    var w: [u8; 9] = "fmt_shape"
+    unsafe { return rt.mem_eq(intern.intern_ptr(it, name) + (n - 9) as u64, (&w[0]) as u64, 9) }
+}
+
+// Appends the description of the type `ty` to `out`.
+fn errshape_describe(fe: *mut err.Error, m: *mut pattern.Pat, t: *mut types.Types,
+    it: *mut intern.Interner, ty: u32, out: *mut rt.Buf) {
+    let k: u32 = types.ty_kind(t, ty)
+    if k == types.K_BOOL {
+        put(out, 98)
+    } else if k == types.K_F32 || k == types.K_F64 {
+        put(out, 102)
+        put_number(out, types.size_of(t, ty))
+    } else if types.is_int(t, ty) {
+        var kind: u8 = 117
+        if types.is_sign(t, ty) {
+            kind = 105
+        }
+        put(out, kind)
+        put_number(out, types.size_of(t, ty))
+    } else if types.str_like(t, ty) {
+        put(out, 115)
+    } else if k == types.K_STRUCT {
+        describe_struct(fe, m, t, it, types.ty_a(t, ty), out)
+    } else {
+        put(out, 63)
+    }
+}
+
+fn describe_struct(fe: *mut err.Error, m: *mut pattern.Pat, t: *mut types.Types,
+    it: *mut intern.Interner, sidx: u32, out: *mut rt.Buf) {
+    let ei: u32 = errview.errview_at(fe, m, t, sidx)
+    if ei != NONE {
+        describe_enum(fe, m, t, it, ei, out)
+        return
+    }
+    let name: u32 = types.st_name(t, sidx as usize)
+    let tuple: bool = rt.ld8(intern.intern_ptr(it, name), 0) == PAREN
+    if tuple {
+        put(out, 112)
+        put(out, 123)
+    } else {
+        put(out, 116)
+        put(out, 123)
+        put_short_name(it, out, name)
+        put(out, 124)
+    }
+    describe_fields(fe, m, t, it, sidx, tuple, out)
+    put(out, 125)
+}
+
+// `off@type,` per field, with `name` in front of the type for a struct.
+fn describe_fields(fe: *mut err.Error, m: *mut pattern.Pat, t: *mut types.Types,
+    it: *mut intern.Interner, sidx: u32, tuple: bool, out: *mut rt.Buf) {
+    var k: u32 = 0
+    while k < types.st_flen(t, sidx as usize) {
+        let at: u32 = types.st_foff(t, sidx as usize) + k
+        put_number(out, types.sf_offset(t, at))
+        if !tuple {
+            put(out, 61)
+            put_name(it, out, types.sf_name(t, at))
+        }
+        put(out, 64)
+        errshape_describe(fe, m, t, it, types.sf_ty(t, at), out)
+        put(out, 44)
+        k = k + 1
+    }
+}
+
+// `e{Name|tag:Variant(off@type,);...}`
+fn describe_enum(fe: *mut err.Error, m: *mut pattern.Pat, t: *mut types.Types,
+    it: *mut intern.Interner, ei: u32, out: *mut rt.Buf) {
+    put(out, 101)
+    put(out, 123)
+    put_short_name(it, out, pattern.pat_e_name(m, ei))
+    put(out, 124)
+    let voff: u32 = pattern.pat_e_voff(m, ei)
+    var k: u32 = 0
+    while k < pattern.pat_e_vlen(m, ei) {
+        describe_variant(fe, m, t, it, voff + k, out)
+        k = k + 1
+    }
+    put(out, 125)
+}
+
+fn describe_variant(fe: *mut err.Error, m: *mut pattern.Pat, t: *mut types.Types,
+    it: *mut intern.Interner, vi: u32, out: *mut rt.Buf) {
+    put_number(out, pattern.pat_v_tag(m, vi) as u64)
+    put(out, 58)
+    put_name(it, out, pattern.pat_v_name(m, vi))
+    put(out, PAREN)
+    let roff: u32 = pattern.pat_v_roff(m, vi)
+    var k: u32 = 0
+    while k < pattern.pat_v_tlen(m, vi) {
+        put_number(out, pattern.pat_rf_off(m, roff + k))
+        put(out, 64)
+        errshape_describe(fe, m, t, it, pattern.pat_rf_ty(m, roff + k), out)
+        put(out, 44)
+        k = k + 1
+    }
+    put(out, 41)
+    put(out, 59)
+}

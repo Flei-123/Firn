@@ -172,6 +172,8 @@ pub(crate) struct Cx<'a> {
     rets: &'a HashMap<String, TypeExpr>,
     /// element type per instantiated `Vec__..` (r740: `v[i] = |x| ..`)
     elems: &'a HashMap<String, TypeExpr>,
+    /// the print wrappers of the prelude (printany.rs)
+    printers: &'a HashSet<String>,
     /// type per static / const (r742: `s.f = |x| ..` on a module static)
     globals: &'a HashMap<String, TypeExpr>,
     /// functions whose first parameter is `self` (r742: `Type.m` as a value)
@@ -299,7 +301,7 @@ pub(crate) fn expr_ty(cx: &Cx, e: &Expr) -> Option<TypeExpr> {
         ExprKind::Cast(_, t) => Some(t.clone()),
         ExprKind::Unary(UnOp::AddrOf, a) => {
             let inner = expr_ty(cx, a)?;
-            Some(TypeExpr::Ptr { mutable: true, inner: Box::new(inner), span: e.span })
+            Some(TypeExpr::Ptr { mutable: true, reference: false, inner: Box::new(inner), span: e.span })
         }
         // r742: `let x = obj.method(); x.f = |a| ..` -- the receiver type picks `Type__method`
         ExprKind::Call(n, args, _) if crate::impls::method_name(n).is_some() => {
@@ -329,7 +331,11 @@ pub(crate) fn expr_ty(cx: &Cx, e: &Expr) -> Option<TypeExpr> {
             _ => None,
         },
         ExprKind::Field(a, f, _) => match strip(expr_ty(cx, a)?) {
-            TypeExpr::Named(s, _) => cx.fields.get(&s)?.get(f).cloned(),
+            // an instance inferred in this round is not expanded yet: ask its template
+            TypeExpr::Named(s, _) => match cx.fields.get(&s) {
+                Some(fields) => fields.get(f).cloned(),
+                None => crate::struct_infer::field_types(&s).remove(f),
+            },
             _ => None,
         },
         ExprKind::Index(a, _) => match strip(expr_ty(cx, a)?) {
@@ -372,7 +378,20 @@ fn val_ty(cx: &Cx, e: &Expr) -> (Option<TypeExpr>, Option<TypeExpr>) {
             let (s2, w2) = val_ty(cx, b);
             (s1.or(s2), w1.or(w2))
         }
+        ExprKind::Unary(UnOp::AddrOf, a) if matches!(a.kind, ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(..)) => {
+            crate::const_param::reference_ty(val_ty(cx, a), e.span)
+        }
+        ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(..) => crate::const_param::array_ty(e, |first| val_ty(cx, first)),
         _ => (expr_ty(cx, e), None),
+    }
+}
+
+/// `let n = 5` fixes the type at once (`i32`, `f64`), so later inference may rely on it.
+fn literal_default(cx: &Cx, e: &Expr) -> Option<TypeExpr> {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(..) => val_ty(cx, e).1,
+        ExprKind::Unary(UnOp::Neg, a) => literal_default(cx, a),
+        _ => None,
     }
 }
 
@@ -508,6 +527,7 @@ fn infer_enum_ctor(cx: &mut Cx, id: crate::ast::ExprId, at: Span, name: &str, ar
 fn ty_key(t: &TypeExpr) -> String {
     match t {
         TypeExpr::Named(n, _) => n.clone(),
+        TypeExpr::Ptr { reference: true, inner, .. } => format!("&{}", ty_key(inner)),
         TypeExpr::Ptr { mutable, inner, .. } => format!("*{}{}", if *mutable { "mut " } else { "" }, ty_key(inner)),
         TypeExpr::Array { elem, len, .. } => format!("[{}; {}]", ty_key(elem), len),
         TypeExpr::Fn { params, ret, .. } => format!(
@@ -553,7 +573,7 @@ pub fn apply(prog: &mut Program, dg: &mut Diags) {
 
 /// Runs the type checker over the unfinished program and throws its messages away.
 fn ask_checker(prog: &Program) -> Probe {
-    let mut scratch = Diags::new("<probe>", "");
+    let mut scratch = Diags::probe();
     crate::impls::log_begin();
     crate::fnval::log_results_begin();
     crate::gc::preserved(|| {
@@ -562,6 +582,7 @@ fn ask_checker(prog: &Program) -> Probe {
     Probe {
         targets: crate::impls::log_take().into_iter().collect(),
         results: crate::fnval::log_results_take(),
+        sources: crate::forloop::take_sources(),
     }
 }
 
@@ -607,12 +628,14 @@ fn round(
     for s in &prog.statics {
         globals.insert(s.name.clone(), s.ty.clone());
     }
+    let printers = crate::printany::wrappers(prog);
     let mut cx = Cx {
         sigs: &sigs,
         msigs: &msigs,
         fields: &fields,
         rets: &rets,
         elems: &elems,
+        printers: &printers,
         globals: &globals,
         methods: &methods,
         scopes: Vec::new(),
@@ -690,7 +713,35 @@ fn block(cx: &mut Cx, b: &mut Block) {
     cx.scopes.pop();
 }
 
+/// `x.map(f)` on a plain iterator goes through `IterPipe` (forloop/adapt.rs).
+fn adapt(cx: &mut Cx, name: &str, args: &mut [Expr]) {
+    let Some(method) = crate::impls::method_name(name) else { return };
+    let Some(receiver) = args.first_mut().filter(|_| crate::forloop::is_adapter(method)) else { return };
+    want(cx, receiver, None);
+    let Some(TypeExpr::Named(owner, _)) = expr_ty(cx, receiver).map(strip) else { return };
+    cx.pending |= crate::forloop::wrap(method, &owner, cx.rets, receiver, &mut cx.next);
+}
+
+/// `for x in value`: walk the source first, then let its type pick the loop.
+fn over(cx: &mut Cx, s: &mut Stmt) {
+    let Stmt::For { start, .. } = s else { return };
+    want(cx, start, None);
+    let source = match expr_ty(cx, start) {
+        Some(t) => crate::forloop::Source::of(&strip(t)),
+        None => cx.probe.and_then(|p| p.sources.get(&start.id).cloned()).unwrap_or(crate::forloop::Source::Unknown),
+    };
+    let facts = crate::forloop::Facts { source, returns: cx.rets, vecs: cx.elems, last: cx.last_round };
+    if !crate::forloop::resolve(s, &facts, &mut cx.next) {
+        cx.unsolved = true;
+        return;
+    }
+    stmt(cx, s);
+}
+
 fn stmt(cx: &mut Cx, s: &mut Stmt) {
+    if matches!(s, Stmt::For { name, .. } if crate::forloop::is_marker(name)) {
+        return over(cx, s);
+    }
     match s {
         Stmt::Let { name, ty, init, .. } if is_coll_marker(ty) => {
             // r751: the type arrives with the push inside the loops that follow
@@ -700,7 +751,7 @@ fn stmt(cx: &mut Cx, s: &mut Stmt) {
         Stmt::Let { name, ty, init, .. } => {
             let t = ty.clone();
             want(cx, init, t.as_ref());
-            let known = t.or_else(|| expr_ty(cx, init));
+            let known = t.or_else(|| expr_ty(cx, init)).or_else(|| literal_default(cx, init));
             declare(cx, name, known);
         }
         Stmt::AssignOp { target, op, value, .. } => {
@@ -750,7 +801,7 @@ fn stmt(cx: &mut Cx, s: &mut Stmt) {
         Stmt::Defer(inner, _, _) => stmt(cx, inner),
         Stmt::Expr(e) => want(cx, e, None),
         Stmt::Block(b) => block(cx, b),
-        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
+        Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
     }
 }
 
@@ -924,6 +975,29 @@ fn body_result_ty(cx: &mut Cx, d: &LambdaDecl) -> Option<Option<TypeExpr>> {
     }
 }
 
+/// `thread.spawn` of a closure or function without a result is `spawn_unit`, which
+/// needs no type argument.
+fn use_unit_variant(cx: &mut Cx, name: &mut String, args: &[Expr]) {
+    let Some(unit) = crate::thread_closure::unit_variant(name).filter(|u| cx.sigs.contains_key(*u)) else { return };
+    let returns_nothing = match args.first().map(|a| &a.kind) {
+        Some(ExprKind::Lambda(d)) => matches!(body_result_ty(cx, d), Some(None)) || result_expr(d).is_some_and(|e| is_void_method(cx, e)),
+        Some(ExprKind::Ident(n)) if cx.sigs.contains_key(n) => !cx.rets.contains_key(n),
+        // anything else is refused by the type checker, which needs an instance for that
+        other => other.is_some(),
+    };
+    if returns_nothing {
+        *name = unit.to_string();
+    }
+}
+
+fn is_void_method(cx: &Cx, e: &Expr) -> bool {
+    let ExprKind::Call(name, args, _) = &e.kind else { return false };
+    let Some(method) = crate::impls::method_name(name) else { return false };
+    let Some(TypeExpr::Named(s, _)) = args.first().and_then(|r| expr_ty(cx, r)).map(strip) else { return false };
+    let full = format!("{}__{}", s, method);
+    cx.sigs.contains_key(&full) && !cx.rets.contains_key(&full)
+}
+
 fn infer_from_body(cx: &mut Cx, d: &mut LambdaDecl, sp: Span) {
     let untyped = d.params.iter().any(|p| is_infer(&p.ty));
     let marker = match is_marker_ret(&d.ret) {
@@ -986,7 +1060,11 @@ fn resolve(cx: &mut Cx, d: &mut LambdaDecl, t: Option<&TypeExpr>, sp: Span) {
             _ => infer_from_body(cx, d, sp),
         }
     }
-    // the body: its own `return` is checked against the lambda result
+    walk_body(cx, d);
+}
+
+/// The body with the parameters in scope; its own `return` is checked against the lambda result.
+fn walk_body(cx: &mut Cx, d: &mut LambdaDecl) {
     let saved = cx.ret.take();
     cx.ret = d.ret.clone();
     let ps: HashMap<String, Option<TypeExpr>> = d
@@ -1059,6 +1137,9 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
                 want(cx, x, None);
             }
         }
+        ExprKind::StructLit(name, fs, nspan) if crate::sema_generic::is_generic_struct(name) => {
+            infer_struct_lit(cx, name, fs, want_ty, *nspan);
+        }
         ExprKind::StructLit(name, fs, _) => {
             let ftys = cx.fields.get(name.as_str());
             let tys: Vec<Option<TypeExpr>> =
@@ -1087,6 +1168,7 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
             // argument: the type arguments come from the other arguments.
             let mut inferred: Option<Vec<TypeExpr>> = None;
             let fn_value_arg = args.iter().any(|a| generic_fn_value(cx, a).is_some());
+            adapt(cx, name, args);
             // r1746: the receiver type of a generic method decides its signature
             let generic_method = generic_method::is_call(name);
             if generic_method {
@@ -1101,6 +1183,7 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
                 && crate::impls::method_name(name).is_none()
                 && lookup(cx, name).is_none()
             {
+                use_unit_variant(cx, name, args);
                 inferred = infer_bare_call(cx, name, args, want_ty, e.span, fn_value_arg);
             }
             let asked = std::mem::take(&mut cx.unsolved);
@@ -1133,11 +1216,19 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
                 None => cx.sigs.get(name.as_str()).cloned(),
             } };
             for (i, a) in args.iter_mut().enumerate().skip(generic_method as usize) {
-                if open && !cx.last_round && matches!(a.kind, ExprKind::Lambda(_)) {
-                    continue; // its types arrive with the next round
+                if let (true, false, ExprKind::Lambda(l)) = (open, cx.last_round, &mut a.kind) {
+                    // The result type arrives with the next round. The type checker can only
+                    // tell it once the generic calls inside the body have their instances.
+                    if l.params.iter().all(|p| !is_infer(&p.ty)) {
+                        walk_body(cx, l);
+                    }
+                    continue;
                 }
                 let t = tys.as_ref().and_then(|v| v.get(i)).filter(|_| i != 1 || !is_interpolation(name));
                 want(cx, a, t);
+            }
+            if cx.printers.contains(name.as_str()) {
+                crate::printany::wrap_argument(&mut cx.next, cx.rets, args);
             }
         }
     }
@@ -1174,6 +1265,31 @@ fn visit_generic_args_first(cx: &mut Cx, args: &mut [Expr], strong_only: bool) {
         want(cx, a, None);
     }
     cx.strong_only = saved;
+}
+
+/// The values are visited before and after: first they name the instance, then they get its
+/// field types (struct_infer.rs).
+fn infer_struct_lit(cx: &mut Cx, name: &mut String, fields: &mut [(String, Expr, Span)], want_ty: Option<&TypeExpr>, at: Span) {
+    for (_, value, _) in fields.iter_mut().filter(|(_, v, _)| !matches!(v.kind, ExprKind::Lambda(_))) {
+        want(cx, value, None);
+    }
+    let evidence: Vec<crate::struct_infer::FieldEvidence> = fields
+        .iter()
+        .map(|(field, value, _)| {
+            let (strong, weak) = arg_ty(cx, value);
+            (field.as_str(), strong, weak)
+        })
+        .collect();
+    let Some(instance) = crate::struct_infer::infer(name, &evidence, want_ty, at) else {
+        cx.unsolved |= !cx.last_round;
+        return;
+    };
+    let types = crate::struct_infer::field_types(&instance);
+    *name = instance;
+    cx.pending = true;
+    for (field, value, _) in fields.iter_mut() {
+        want(cx, value, types.get(field));
+    }
 }
 
 fn try_infer_call(

@@ -67,6 +67,10 @@ else
 fi
 
 # One program, all levels. Writes $W/res/<id>: first line the verdict.
+# The call stack below a panic exists on x86-64 and aarch64 only; the panic line itself is compared.
+drop_call_stack() { sed -i -E '/^  at .+ \(.+:[0-9]+\)$/d; /^  \.\.\. [0-9]+ frames omitted$/d' "$1"; }
+export -f drop_call_stack
+
 one() {
     local f="$1" id base lvl nd wd flags
     id=$(echo "$f" | tr '/' '_')
@@ -77,6 +81,9 @@ one() {
     # the reason class "skipped", so it stays visible in the report.
     local skip
     skip=$(head -5 "$f" | sed -n 's|^// wasm_skip: *||p' | head -1)
+    local target
+    target=$(head -5 "$f" | sed -n 's|^// only_target: *||p' | head -1)
+    [ -n "$target" ] && [ "$target" != wasm32 ] && skip="only for $target"
     # "// wasm_nostderr: <reason>" (first 5 lines): stdout and exit code are compared, stderr is not
     # (timing-dependent diagnostics, e.g. hole counts that depend on wall-clock budgets).
     local nostderr=0
@@ -138,6 +145,7 @@ one() {
         fi
         timeout "$RUN_TIMEOUT" "$base.$lvl.nat" < /dev/null > "$base.$lvl.nout" 2> "$base.$lvl.nerr"
         echo $? > "$base.$lvl.nrc"
+        drop_call_stack "$base.$lvl.nerr"
         timeout "$RUN_TIMEOUT" node --stack-size=7800 "$ROOT/tools/wasm/run.mjs" "$base.$lvl.wasm" < /dev/null > "$base.$lvl.wout" 2> "$base.$lvl.werr"
         echo $? > "$base.$lvl.wrc"
         # A program that imports env.dlopen (GL/dynamic-library tests) cannot be loaded by the browser
@@ -235,6 +243,7 @@ for f in $(grep '^SAME' "$W/results.tsv" | cut -f2); do
         "$FIRNC" --opt-level=$lvl -o "$W/$id.$lvl.nat" "$f" > /dev/null 2>&1 || { bad="$bad $f"; continue; }
         timeout "$RUN_TIMEOUT" "$W/$id.$lvl.nat" < /dev/null > "$W/$id.$lvl.nout" 2> "$W/$id.$lvl.nerr"
         echo $? > "$W/$id.$lvl.nrc"
+        drop_call_stack "$W/$id.$lvl.nerr"
         rm -f "$W/$id.$lvl.nat"
     fi
     FIRN_WASM_DISPATCH=1 "$FIRNC" --opt-level=$lvl --target=wasm32-browser -o "$W/$id.disp.wasm" "$f" 2>/dev/null || { bad="$bad $f"; continue; }

@@ -23,14 +23,14 @@ fn build() -> Option<Weights> {
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("warning: profile {}: {}", path.display(), e);
+            eprintln!("{}", crate::codes::headline("warning", &format!("profile {}: {}", path.display(), e)));
             return None;
         }
     };
     let prof = match super::format::parse(&bytes) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("warning: {} ({}), profile ignored", e, path.display());
+            eprintln!("{}", crate::codes::headline("warning", &format!("{} ({}), profile ignored", e, path.display())));
             return None;
         }
     };

@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: MPL-2.0
+// What the types say about views: which values can look into memory somebody
+// else owns, and which own a buffer. Twin of compiler/src/borrowcheck/types.rs.
+
+import vec
+import intern
+import ast
+import types
+import sema
+import borrow_state
+import borrow_cx
+
+export { is_int_expr, name_is, name_starts, name_length, expr_ty, ty_holds_view, ty_holds_address, holds_view, holds_address,
+    owns_buffer, is_array, is_str, is_struct_value, is_length_read, elements_hold_views, is_dropped, is_pointer_expr,
+    keeps_reference, is_handover, buffer_paths,
+    holds_safe_view }
+
+// A recursive type ends here; deeper fields are assumed to hold a view.
+const MAX_DEPTH: u32 = 8
+// How deep the fields of an argument are searched for buffers.
+const MAX_BUFFER_PATH: u32 = 3
+
+fn name_is(c: *mut borrow_state.Ctx, nr: u32, text: str) -> bool {
+    unsafe { return intern.intern_equal(borrow_state.ctx_names(c), nr, text.p as u64, text.n) }
+}
+
+fn name_starts(c: *mut borrow_state.Ctx, nr: u32, text: str) -> bool {
+    unsafe { return intern.intern_prefix(borrow_state.ctx_names(c), nr, text.p as u64, text.n) }
+}
+
+fn name_length(x: *mut borrow_cx.Cx, name: u32) -> usize {
+    unsafe { return borrow_state.path_length(&(*x).c, name) }
+}
+
+fn expr_ty(x: *mut borrow_cx.Cx, e: u32) -> u32 { return sema.sema_ty(borrow_cx.cx_sem(x), e) }
+
+fn is_buffer_name(x: *mut borrow_cx.Cx, name: u32) -> bool {
+    unsafe { return name_starts(&(*x).c, name, "Vec__") || name_is(&(*x).c, name, "rt__Buf") }
+}
+
+// `Vec`, `rt.Buf` and `str` keep their address in an integer or raw word; a
+// slice of them is a view.
+fn struct_holds_view(x: *mut borrow_cx.Cx, t: u32, depth: u32) -> bool {
+    let tt: *mut types.Types = borrow_cx.cx_types(x)
+    let si: usize = types.ty_a(tt, t) as usize
+    if depth >= MAX_DEPTH || is_buffer_name(x, types.st_name(tt, si)) || types.str_like(tt, t) {
+        return true
+    }
+    var k: u32 = 0
+    while k < types.st_flen(tt, si) {
+        if holds_view_at(x, types.sf_ty(tt, types.st_foff(tt, si) + k), depth + 1) {
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+fn holds_view_at(x: *mut borrow_cx.Cx, t: u32, depth: u32) -> bool {
+    let tt: *mut types.Types = borrow_cx.cx_types(x)
+    let k: u32 = types.ty_kind(tt, t)
+    // The collector keeps what a handle points at alive (docs/SAFETY.md, N8).
+    if k == types.K_PTR && struct_name_starts(x, types.ty_a(tt, t), "gc ") {
+        return false
+    }
+    if k == types.K_PTR || k == types.K_FN || k == types.K_ERROR {
+        return true
+    }
+    if k == types.K_ARR {
+        return holds_view_at(x, types.ty_a(tt, t), depth)
+    }
+    if k == types.K_STRUCT {
+        return struct_holds_view(x, t, depth)
+    }
+    return false
+}
+
+// Appends the paths at and below `base`, a value of type `t`, that own a buffer.
+fn buffer_paths(x: *mut borrow_cx.Cx, base: u32, t: u32, depth: u32, out: *mut Vec[u32]) {
+    let tt: *mut types.Types = borrow_cx.cx_types(x)
+    if types.ty_kind(tt, t) != types.K_STRUCT {
+        return
+    }
+    unsafe {
+        let si: usize = types.ty_a(tt, t) as usize
+        if is_buffer_name(x, types.st_name(tt, si)) || types.str_like(tt, t) {
+            vec_push[u32](out, base)
+            return
+        }
+        var k: u32 = 0
+        while depth < MAX_BUFFER_PATH && k < types.st_flen(tt, si) {
+            let f: u32 = types.st_foff(tt, si) + k
+            let below: u32 = borrow_state.path_join(&(*x).c, base, types.sf_name(tt, f), true)
+            buffer_paths(x, below, types.sf_ty(tt, f), depth + 1, out)
+            k = k + 1
+        }
+    }
+}
+
+fn struct_name_starts(x: *mut borrow_cx.Cx, t: u32, prefix: str) -> bool {
+    let tt: *mut types.Types = borrow_cx.cx_types(x)
+    if types.ty_kind(tt, t) != types.K_STRUCT {
+        return false
+    }
+    unsafe { return name_starts(&(*x).c, types.st_name(tt, types.ty_a(tt, t) as usize), prefix) }
+}
+
+// Can a value of this type hold a view that safe code may read: `str`, `&T`, a
+// closure, a `dyn` value, or a container of those?
+fn holds_safe_view_at(x: *mut borrow_cx.Cx, t: u32, depth: u32) -> bool {
+    let tt: *mut types.Types = borrow_cx.cx_types(x)
+    let k: u32 = types.ty_kind(tt, t)
+    if k == types.K_PTR {
+        return types.is_reference(tt, t)
+    }
+    if k == types.K_FN {
+        return true
+    }
+    if k == types.K_ARR {
+        return holds_safe_view_at(x, types.ty_a(tt, t), depth)
+    }
+    if k != types.K_STRUCT || struct_name_starts(x, t, "gc ") {
+        return false
+    }
+    unsafe {
+        let si: usize = types.ty_a(tt, t) as usize
+        if depth >= MAX_DEPTH || types.str_like(tt, t) || struct_name_starts(x, t, "dyn ") {
+            return true
+        }
+        if is_buffer_name(x, types.st_name(tt, si)) {
+            let el: u32 = sema.sema_seq_elem(borrow_cx.cx_sem(x), t)
+            return el != borrow_state.NOTHING && holds_safe_view_at(x, el, depth + 1)
+        }
+        var k2: u32 = 0
+        while k2 < types.st_flen(tt, si) {
+            if holds_safe_view_at(x, types.sf_ty(tt, types.st_foff(tt, si) + k2), depth + 1) {
+                return true
+            }
+            k2 = k2 + 1
+        }
+    }
+    return false
+}
+
+fn holds_safe_view(x: *mut borrow_cx.Cx, e: u32) -> bool { return holds_safe_view_at(x, expr_ty(x, e), 0) }
+
+// Can a value of this type hold a pointer: a view, a reference, a closure?
+fn ty_holds_view(x: *mut borrow_cx.Cx, t: u32) -> bool { return holds_view_at(x, t, 0) }
+
+// A view, or an integer wide enough to carry an address.
+fn ty_holds_address(x: *mut borrow_cx.Cx, t: u32) -> bool {
+    let k: u32 = types.ty_kind(borrow_cx.cx_types(x), t)
+    if k == types.K_I64 || k == types.K_U64 || k == types.K_USIZE || k == types.K_ISIZE {
+        return true
+    }
+    return ty_holds_view(x, t)
+}
+
+fn is_int_expr(x: *mut borrow_cx.Cx, e: u32) -> bool { return types.is_int(borrow_cx.cx_types(x), expr_ty(x, e)) }
+
+fn holds_view(x: *mut borrow_cx.Cx, e: u32) -> bool { return ty_holds_view(x, expr_ty(x, e)) }
+fn holds_address(x: *mut borrow_cx.Cx, e: u32) -> bool { return ty_holds_address(x, expr_ty(x, e)) }
+
+// The struct behind the type of `e`, through one pointer; NOTHING otherwise.
+fn struct_name(x: *mut borrow_cx.Cx, e: u32) -> u32 {
+    let tt: *mut types.Types = borrow_cx.cx_types(x)
+    var t: u32 = expr_ty(x, e)
+    if types.ty_kind(tt, t) == types.K_PTR {
+        t = types.ty_a(tt, t)
+    }
+    if types.ty_kind(tt, t) != types.K_STRUCT {
+        return borrow_state.NOTHING
+    }
+    return types.st_name(tt, types.ty_a(tt, t) as usize)
+}
+
+fn owns_buffer(x: *mut borrow_cx.Cx, e: u32) -> bool {
+    let name: u32 = struct_name(x, e)
+    return name != borrow_state.NOTHING && is_buffer_name(x, name)
+}
+
+fn is_str(x: *mut borrow_cx.Cx, e: u32) -> bool {
+    return types.str_like(borrow_cx.cx_types(x), expr_ty(x, e))
+}
+
+fn is_struct_value(x: *mut borrow_cx.Cx, e: u32) -> bool {
+    return types.ty_kind(borrow_cx.cx_types(x), expr_ty(x, e)) == types.K_STRUCT
+}
+
+fn is_array(x: *mut borrow_cx.Cx, e: u32) -> bool {
+    return types.ty_kind(borrow_cx.cx_types(x), expr_ty(x, e)) == types.K_ARR
+}
+
+fn is_pointer_expr(x: *mut borrow_cx.Cx, e: u32) -> bool {
+    return types.ty_kind(borrow_cx.cx_types(x), expr_ty(x, e)) == types.K_PTR
+}
+
+// `s.n`, `v.len`: reading the length of a stale view touches no memory.
+fn is_length_read(x: *mut borrow_cx.Cx, e: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        if ast.e_kind(b, e) != ast.E_FIELD || !is_struct_value(x, ast.e_a(b, e)) {
+            return false
+        }
+        let f: u32 = ast.e_b(b, e)
+        return name_is(&(*x).c, f, "len") || name_is(&(*x).c, f, "n") || name_is(&(*x).c, f, "cap")
+    }
+}
+
+// Is `e` a `Vec` whose elements are views themselves?
+fn elements_hold_views(x: *mut borrow_cx.Cx, e: u32) -> bool {
+    if !is_struct_value(x, e) {
+        return false
+    }
+    let el: u32 = sema.sema_seq_elem(borrow_cx.cx_sem(x), expr_ty(x, e))
+    return el != borrow_state.NOTHING && ty_holds_view(x, el)
+}
+
+fn is_dropped(x: *mut borrow_cx.Cx, e: u32) -> bool {
+    return sema.sema_needs_drop(borrow_cx.cx_sem(x), expr_ty(x, e))
+}
+
+// Does a value of this type keep a `&T` somewhere inside?
+fn keeps_reference(x: *mut borrow_cx.Cx, t: u32, depth: u32) -> bool {
+    let tt: *mut types.Types = borrow_cx.cx_types(x)
+    let k: u32 = types.ty_kind(tt, t)
+    if types.is_reference(tt, t) {
+        return true
+    }
+    if k == types.K_ARR {
+        return keeps_reference(x, types.ty_a(tt, t), depth)
+    }
+    if k != types.K_STRUCT || depth >= MAX_DEPTH {
+        return false
+    }
+    let si: usize = types.ty_a(tt, t) as usize
+    var f: u32 = 0
+    while f < types.st_flen(tt, si) {
+        if keeps_reference(x, types.sf_ty(tt, types.st_foff(tt, si) + f), depth + 1) {
+            return true
+        }
+        f = f + 1
+    }
+    return false
+}
+
+// The `ptr` word of one `Vec`/`rt.Buf` copied verbatim into that of another
+// hands the buffer over; anything computed from it is a view.
+fn is_handover(x: *mut borrow_cx.Cx, owner: u32, field: u32, value: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        var source: u32 = value
+        if ast.e_kind(b, source) == ast.E_AS {
+            source = ast.e_a(b, source)
+        }
+        if !name_is(&(*x).c, field, "ptr") || !owns_buffer(x, owner) || ast.e_kind(b, source) != ast.E_FIELD {
+            return false
+        }
+        return name_is(&(*x).c, ast.e_b(b, source), "ptr") && owns_buffer(x, ast.e_a(b, source))
+    }
+}

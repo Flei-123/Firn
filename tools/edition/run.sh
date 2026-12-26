@@ -28,7 +28,7 @@ check() {
 mkdir -p "$WORK/p"
 printf 'fn main() -> i32 { return 7 }\n' > "$WORK/p/a.fi"
 manifest() { printf 'package demo\nversion 0.1.0\n%sstart a.fi\n' "$1" > "$WORK/p/firn.package"; }
-first_error() { grep -m1 '^error:' | sed "s#$WORK#W#g"; }
+first_error() { grep -m1 '^error\[' | sed "s/^error\[F[0-9]*\]:/error:/; s#$WORK#W#g"; }
 
 for pair in "firnc0:$FIRNC" "firnc1:$FC1"; do
     name=${pair%%:*}

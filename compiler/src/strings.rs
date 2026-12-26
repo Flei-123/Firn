@@ -128,77 +128,11 @@ pub fn lex_fstring_literal(src: &[char], pos: usize) -> Option<(Result<String, L
     if src.get(pos) != Some(&'f') || src.get(pos + 1) != Some(&'"') {
         return None;
     }
-    // Body up to the unescaped quote — the same loop as in
-    // `lex_string_literal`, just without decoding.
-    let mut body: Vec<char> = Vec::new();
-    let mut i = pos + 2;
-    let mut closed = false;
-    // r664: inside `{ ... }` a `"` opens a NESTED text literal (up to its own
-    // closing quote) instead of ending the f-string, and `{{` / `}}` in the
-    // text part are literal braces (the parser splits them).
-    let mut depth: u32 = 0;
-    while let Some(&c) = src.get(i) {
-        if c == '\\' {
-            body.push(c);
-            i += 1;
-            match src.get(i) {
-                Some(&n) if n != '\n' => {
-                    body.push(n);
-                    i += 1;
-                }
-                _ => break,
-            }
-            continue;
-        }
-        if depth == 0 && (c == '{' || c == '}') && src.get(i + 1) == Some(&c) {
-            body.push(c);
-            body.push(c);
-            i += 2;
-            continue;
-        }
-        if c == '{' {
-            depth = 1;
-        } else if c == '}' {
-            depth = 0;
-        }
-        if c == '"' && depth > 0 {
-            body.push(c);
-            i += 1;
-            let mut shut = false;
-            while let Some(&d) = src.get(i) {
-                if d == '\n' {
-                    break;
-                }
-                body.push(d);
-                i += 1;
-                if d == '\\' {
-                    if let Some(&n) = src.get(i) {
-                        if n != '\n' {
-                            body.push(n);
-                            i += 1;
-                        }
-                    }
-                } else if d == '"' {
-                    shut = true;
-                    break;
-                }
-            }
-            if !shut {
-                break;
-            }
-            continue;
-        }
-        if c == '"' {
-            closed = true;
-            i += 1;
-            break;
-        }
-        if c == '\n' {
-            break;
-        }
-        body.push(c);
-        i += 1;
-    }
+    // Body up to the closing quote, not decoded. Holes may hold quotes and braces (holes.rs).
+    let end = crate::holes::literal_end(src, pos + 1, true);
+    let closed = end.is_some();
+    let i = end.unwrap_or_else(|| (pos + 2..src.len()).find(|&k| src[k] == '\n').unwrap_or(src.len()));
+    let body: Vec<char> = src[pos + 2..if closed { i - 1 } else { i }].to_vec();
     let used = i - pos;
     if !closed {
         let e = LitError::new(body.len() + 2, "string literal without a closing \"");

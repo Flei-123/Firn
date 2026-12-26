@@ -742,7 +742,7 @@ def generate(data_dir, version, out_path):
     w("")
     nk = len(STATES) * len(DIRS)
     w("""fn blob_base() -> u64 {
-    return SCHEMA_BLOB.p as u64
+    unsafe { return SCHEMA_BLOB.p as u64 }
 }
 
 // Offset of the 6 octet table entry of (state, dir, id), or 0.
@@ -821,7 +821,7 @@ fn packet_id_limit(state: i32, dir: i32) -> i32 {
     w("    v.protocol = %d" % pver)
     w("    v.flags = %s" % (" | ".join("mc_version.%s" % f for f in flags) if flags else "0 as u64"))
     w("    v.chunk_format = mc_version.%s" % vinfo["chunk_format"])
-    w('    v.name = VERSION_NAME.p as u64')
+    w('    unsafe { v.name = VERSION_NAME.p as u64 }')
     w('    v.name_len = %d' % len(version))
     w("    v.id_limit = packet_id_limit")
     w("    v.name_of = packet_name")
@@ -903,12 +903,14 @@ def write_registry(path, entries):
     out.append("")
     out.append("// Fills `out` and returns true when the protocol number is known.")
     out.append("fn version_by_protocol(p: i32, out: *mut mc_version.Version) -> bool {")
+    out.append("    unsafe {")
     for pver, vkey in entries:
-        out.append("    if p == %d {" % pver)
-        out.append("        *out = mc_proto_v%d.version_make()" % pver)
-        out.append("        return true")
-        out.append("    }")
-    out.append("    return false")
+        out.append("        if p == %d {" % pver)
+        out.append("            *out = mc_proto_v%d.version_make()" % pver)
+        out.append("            return true")
+        out.append("        }")
+    out.append("        return false")
+    out.append("    }")
     out.append("}")
     with open(path, "w") as fh:
         fh.write("\n".join(out) + "\n")

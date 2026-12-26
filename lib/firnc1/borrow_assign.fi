@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: MPL-2.0
+// `let` and assignment: the written value takes its owners along, part by part
+// where the value is built on the spot. Twin of
+// compiler/src/borrowcheck/assign.rs.
+
+import vec
+import ast
+import borrow_state
+import borrow_types
+import borrow_views
+import borrow_scope
+import borrow_cx
+
+export { declare, bind, store }
+
+const NOTHING: u32 = 4294967295
+
+fn declare(x: *mut borrow_cx.Cx, name: u32, value: u32) {
+    unsafe {
+        vec_push[u32](&(*(*x).frame).locals, name)
+        vec_push[u32](&(*(*x).frame).drops, borrow_types.is_dropped(x, value) as u32)
+    }
+}
+
+fn bind(x: *mut borrow_cx.Cx, name: u32, value: u32, st: *mut Vec[u64]) {
+    unsafe {
+        var found: Vec[u64] = vec_new[u64]()
+        // An address kept as a number in a `static` is unsafe's business, like
+        // one written through a pointer.
+        if !(borrow_scope.is_static(x, name) && borrow_types.is_int_expr(x, value)) {
+            parts(x, name, value, st, &found)
+        }
+        borrow_state.state_forget(&(*x).c, st, name)
+        borrow_state.state_owner_replaced(&(*x).c, st, name)
+        var i: usize = 0
+        while i < borrow_state.state_count(&found) {
+            var o: borrow_state.Origin = borrow_state.state_origin(&found, i)
+            borrow_state.state_add(&(*x).c, st, borrow_state.state_field(&found, i, borrow_state.R_NAME) as u32, &o)
+            i = i + 1
+        }
+        vec_free[u64](&found)
+    }
+}
+
+// The entries a value gives to the name `name` and its parts.
+fn parts(x: *mut borrow_cx.Cx, name: u32, value: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    let k: u32 = ast.e_kind(b, value)
+    if k == ast.E_SLIT && !borrow_types.is_str(x, value) {
+        struct_parts(x, name, value, st, out)
+    } else if k == ast.E_ALIT {
+        var i: u32 = 0
+        while i < ast.e_c(b, value) {
+            unsafe {
+                parts(x, borrow_state.path_element(&(*x).c, name), ast.child_at(b, ast.e_b(b, value) + i), st, out)
+            }
+            i = i + 1
+        }
+    } else {
+        whole_value(x, name, value, st, out)
+    }
+}
+
+fn struct_parts(x: *mut borrow_cx.Cx, name: u32, value: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    var i: u32 = 0
+    while i < ast.e_c(b, value) {
+        let field: u32 = ast.child_at(b, ast.e_b(b, value) + i * 2)
+        let v: u32 = ast.child_at(b, ast.e_b(b, value) + i * 2 + 1)
+        if !borrow_types.is_handover(x, value, field, v) {
+            unsafe { parts(x, borrow_state.path_join(&(*x).c, name, field, true), v, st, out) }
+        }
+        i = i + 1
+    }
+}
+
+fn whole_value(x: *mut borrow_cx.Cx, name: u32, value: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        var source: u32 = NOTHING
+        // What is loaded through a pointer is what is stored there (`origins`), not
+        // a part of the pointer; a number read that way is no address at all.
+        if !borrow_types.is_length_read(x, value) && !leaves_through_pointer(x, value) {
+            source = borrow_state.place_path(&(*x).c, value)
+        }
+        if source != NOTHING && borrow_types.holds_address(x, value) {
+            copied(x, name, source, st, out)
+            return
+        }
+        var found: Vec[u64] = vec_new[u64]()
+        borrow_views.origins(x, value, st, &found)
+        let at: u32 = slot(x, name, value)
+        var i: usize = 0
+        while i < borrow_state.state_count(&found) {
+            var o: borrow_state.Origin = borrow_state.state_origin(&found, i)
+            borrow_state.state_push(out, at, &o)
+            i = i + 1
+        }
+        vec_free[u64](&found)
+    }
+}
+
+// What a returned container holds belongs to its elements, not to its own buffer.
+fn slot(x: *mut borrow_cx.Cx, name: u32, value: u32) -> u32 {
+    if ast.e_kind(borrow_cx.cx_tree(x), value) == ast.E_CALL && borrow_types.elements_hold_views(x, value) {
+        unsafe { return borrow_state.path_element(&(*x).c, name) }
+    }
+    return name
+}
+
+// A copy of a place keeps which part looks where.
+fn copied(x: *mut borrow_cx.Cx, name: u32, source: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        let skip: usize = borrow_types.name_length(x, source)
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            let held: u32 = borrow_state.state_field(st, i, borrow_state.R_NAME) as u32
+            if borrow_state.covers(&(*x).c, source, held) {
+                var o: borrow_state.Origin = borrow_state.state_origin(st, i)
+                borrow_state.state_push(out, borrow_views.suffixed(x, name, held, skip), &o)
+            }
+            i = i + 1
+        }
+        of_the_whole(x, name, source, st, out)
+    }
+}
+
+// A part of a larger view looks where the whole looks.
+fn of_the_whole(x: *mut borrow_cx.Cx, name: u32, source: u32, st: *mut Vec[u64], out: *mut Vec[u64]) {
+    unsafe {
+        var i: usize = 0
+        while i < borrow_state.state_count(st) {
+            let held: u32 = borrow_state.state_field(st, i, borrow_state.R_NAME) as u32
+            if held != source && borrow_state.covers(&(*x).c, held, source) {
+                var o: borrow_state.Origin = borrow_state.state_origin(st, i)
+                if borrow_state.is_symbolic(&(*x).c, o.owner) {
+                    o.owner = borrow_views.suffixed(x, o.owner, source, borrow_types.name_length(x, held))
+                    o.target = borrow_state.T_CONTENT
+                }
+                borrow_state.state_push(out, name, &o)
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn through_pointer(x: *mut borrow_cx.Cx, p: u32, st: *mut Vec[u64], names: *mut Vec[u32]) {
+    unsafe {
+        var paths: Vec[u32] = vec_new[u32]()
+        borrow_views.pointees(x, p, st, &paths)
+        var i: usize = 0
+        while i < vec_len[u32](&paths) {
+            vec_push[u32](names, borrow_cx.name_of_owner(x, vec_at[u32](&paths, i)))
+            i = i + 1
+        }
+        vec_free[u32](&paths)
+    }
+}
+
+// The names a write through `target` can reach; true when it replaces the
+// whole value there.
+fn places(x: *mut borrow_cx.Cx, target: u32, st: *mut Vec[u64], names: *mut Vec[u32]) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let k: u32 = ast.e_kind(b, target)
+        if k == ast.E_ID {
+            vec_push[u32](names, ast.e_a(b, target))
+            return true
+        }
+        if k == ast.E_UN && ast.e_a(b, target) == borrow_state.U_DEREF {
+            through_pointer(x, ast.e_b(b, target), st, names)
+        } else if k == ast.E_FIELD {
+            return field_places(x, target, st, names)
+        } else if k == ast.E_IDX {
+            element_places(x, ast.e_a(b, target), st, names)
+        } else if k == ast.E_AS {
+            return places(x, ast.e_a(b, target), st, names)
+        }
+        return false
+    }
+}
+
+fn field_places(x: *mut borrow_cx.Cx, target: u32, st: *mut Vec[u64], names: *mut Vec[u32]) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+        let base: u32 = ast.e_a(b, target)
+        var strong: bool = false
+        if borrow_types.is_pointer_expr(x, base) {
+            through_pointer(x, base, st, names)
+        } else {
+            strong = places(x, base, st, names)
+        }
+        var i: usize = 0
+        while i < vec_len[u32](names) {
+            vec_set[u32](names, i, borrow_state.path_join(&(*x).c, vec_at[u32](names, i), ast.e_b(b, target), true))
+            i = i + 1
+        }
+        return strong
+    }
+}
+
+fn element_places(x: *mut borrow_cx.Cx, base: u32, st: *mut Vec[u64], names: *mut Vec[u32]) {
+    unsafe {
+        if borrow_types.is_pointer_expr(x, base) {
+            through_pointer(x, base, st, names)
+            return
+        }
+        places(x, base, st, names)
+        var i: usize = 0
+        while i < vec_len[u32](names) {
+            vec_set[u32](names, i, borrow_state.path_element(&(*x).c, vec_at[u32](names, i)))
+            i = i + 1
+        }
+    }
+}
+
+fn is_handed_over(x: *mut borrow_cx.Cx, target: u32, value: u32) -> bool {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    return ast.e_kind(b, target) == ast.E_FIELD && borrow_types.is_handover(x, ast.e_a(b, target), ast.e_b(b, target), value)
+}
+
+// Does the place `target` lead out of the locals of this function through a pointer?
+fn leaves_through_pointer(x: *mut borrow_cx.Cx, target: u32) -> bool {
+    let b: *mut ast.Tree = borrow_cx.cx_tree(x)
+    let k: u32 = ast.e_kind(b, target)
+    if k == ast.E_UN && ast.e_a(b, target) == borrow_state.U_DEREF {
+        return true
+    }
+    if k == ast.E_FIELD || k == ast.E_IDX {
+        let base: u32 = ast.e_a(b, target)
+        return borrow_types.is_pointer_expr(x, base) || leaves_through_pointer(x, base)
+    }
+    return k == ast.E_AS && leaves_through_pointer(x, ast.e_a(b, target))
+}
+
+// The effect of `target = value` for a target that is not a plain name; the
+// walker has already read what leads there.
+fn store(x: *mut borrow_cx.Cx, target: u32, value: u32, st: *mut Vec[u64]) {
+    unsafe {
+        var found: Vec[u64] = vec_new[u64]()
+        // Behind a pointer only what safe code may read is followed: raw pointers and
+        // addresses in integers are answered for with `unsafe`. Following them
+        // too multiplies without end in pointer-rich programs.
+        let raw: bool = leaves_through_pointer(x, target) && !borrow_types.holds_safe_view(x, value)
+        if !raw && !is_handed_over(x, target, value) {
+            borrow_views.origins(x, value, st, &found)
+        }
+        var names: Vec[u32] = vec_new[u32]()
+        let strong: bool = places(x, target, st, &names)
+        var i: usize = 0
+        while i < vec_len[u32](&names) {
+            let name: u32 = vec_at[u32](&names, i)
+            if strong && vec_len[u32](&names) == 1 {
+                borrow_state.state_forget(&(*x).c, st, name)
+            }
+            write_origins(x, name, &found, ast.expr_pos(borrow_cx.cx_tree(x), value), st)
+            i = i + 1
+        }
+        let path: u32 = borrow_state.place_path(&(*x).c, target)
+        if path != NOTHING {
+            borrow_state.state_owner_replaced(&(*x).c, st, borrow_views.owner_of(x, path, st))
+        }
+        vec_free[u32](&names)
+        vec_free[u64](&found)
+    }
+}
+
+fn write_origins(x: *mut borrow_cx.Cx, name: u32, found: *mut Vec[u64], take: u64, st: *mut Vec[u64]) {
+    unsafe {
+        var k: usize = 0
+        while k < borrow_state.state_count(found) {
+            var o: borrow_state.Origin = borrow_state.state_origin(found, k)
+            o.take = take
+            borrow_state.state_add(&(*x).c, st, name, &o)
+            k = k + 1
+        }
+    }
+}

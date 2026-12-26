@@ -5,7 +5,7 @@
 //! Output format (binding, the negative tests depend on it):
 //!
 //! ```text
-//! error: expected ')' after the argument list
+//! error[F0123]: expected ')' after the argument list
 //!   --> tests/neg/bad_call.fi:7:22
 //!    |
 //!  7 |     let x = add(1, 2 ;
@@ -86,6 +86,8 @@ pub struct Diags {
     items: Vec<Diag>,
     /// Upper bound, so that broken input cannot produce a flood of errors.
     max: usize,
+    /// A type check only asked for types: whatever it says is thrown away.
+    probe: bool,
 }
 
 const TABWIDTH: usize = 4;
@@ -105,11 +107,23 @@ fn expand_tabs(s: &str) -> String {
 }
 
 impl Diags {
+    /// The collector of a throwaway type check.
+    pub(crate) fn probe() -> Diags {
+        let mut d = Diags::new("<probe>", "");
+        d.probe = true;
+        d
+    }
+
+    pub(crate) fn is_probe(&self) -> bool {
+        self.probe
+    }
+
     pub fn new(file: &str, src: &str) -> Diags {
         let mut d = Diags {
             files: Vec::new(),
             items: Vec::new(),
             max: 40,
+            probe: false,
         };
         d.add_file(file, src);
         d
@@ -240,7 +254,8 @@ impl Diags {
 
     fn render_one(&self, d: &Diag) -> String {
         let mut out = String::new();
-        out.push_str(&format!("error: {}\n", d.msg));
+        out.push_str(&crate::codes::headline("error", &d.msg));
+        out.push('\n');
         let fname = self.file_name(d.span.file);
         if d.span.is_none() {
             out.push_str(&format!("  --> {}\n", fname));
@@ -298,9 +313,34 @@ impl Diags {
             .collect()
     }
 
+    /// The `--diag=json` line of one diagnostic of this source map.
+    pub(crate) fn json_line(&self, severity: &str, d: &Diag) -> String {
+        let file = self.files.get(d.span.file as usize);
+        let lines = file.map(|f| f.lines.as_slice()).unwrap_or_default();
+        crate::diag_json::diagnostic(severity, d, self.file_name(d.span.file), lines)
+    }
+
+    /// A warning never stops the build, so it is printed at once instead of collected.
+    /// Every warning goes through here: one head with its stable code, one JSON form.
+    pub fn warn(&self, span: Span, msg: String) {
+        // A cache hit would hide the warning, so this build is not stored.
+        crate::buildcache::taint();
+        if crate::diag_json::on() {
+            let warning = Diag { msg, span, label: "here".into(), note: None, help: None };
+            eprint!("{}", self.json_line("warning", &warning));
+            return;
+        }
+        let head = crate::codes::headline("warning", &msg);
+        eprintln!("{}:{}:{}: {}", self.file_name(span.file), span.line, span.col, head);
+    }
+
     /// Print to stderr.
     pub fn print(&self) {
-        if self.has_errors() {
+        if crate::diag_json::on() {
+            for d in &self.items {
+                eprint!("{}", self.json_line("error", d));
+            }
+        } else if self.has_errors() {
             eprint!("{}", self.render());
         }
     }

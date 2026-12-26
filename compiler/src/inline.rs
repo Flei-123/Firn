@@ -530,6 +530,7 @@ pub(crate) fn embed_body(caller: &mut Func, callee: &Func, bi: usize, mut ii: us
     }
 
     // 6. Copy the body.
+    let mut positions = crate::inline_sites::Embedding::new(&mut f.inlined, &callee.name, &callee.inlined, call_loc);
     for b in &callee.blocks {
         let nb = blockmap[&b.id] as usize;
         for i in &b.insts {
@@ -542,7 +543,7 @@ pub(crate) fn embed_body(caller: &mut Func, callee: &Func, bi: usize, mut ii: us
             // debugger reports the caller's line for code that stands
             // somewhere else entirely, which is exactly the lie that started
             // this round (`fir::Loc`).
-            f.blocks[nb].insts.push(Inst::like(i.dst.map(&mv), i.ty, op, i.loc));
+            f.blocks[nb].insts.push(Inst::like(i.dst.map(&mv), i.ty, op, positions.loc(i.loc)));
         }
         f.blocks[nb].term = match &b.term {
             Term::Br(t) => Term::Br(blockmap[t]),
@@ -565,7 +566,7 @@ pub(crate) fn embed_body(caller: &mut Func, callee: &Func, bi: usize, mut ii: us
                         None,
                         ret_ty,
                         Op::Store { addr: slot, val: mv(*v) },
-                        b.insts.last().map(|x| x.loc).unwrap_or(call_loc),
+                        b.insts.last().map(|x| positions.loc(x.loc)).unwrap_or(call_loc),
                     ));
                 }
                 Term::Br(cont)

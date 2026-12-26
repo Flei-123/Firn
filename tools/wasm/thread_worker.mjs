@@ -4,14 +4,11 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { Worker, workerData } from 'node:worker_threads';
+import { Exit, endProgram, untilProgramEnds } from './program_exit.mjs';
 
-const { mod, memory, arg, stackTop, ctid, t0Ns } = workerData;
+const { mod, memory, arg, stackTop, ctid, t0Ns, exitCell } = workerData;
 const t0 = BigInt(t0Ns);
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
-
-class Exit {
-    constructor(code) { this.code = code; }
-}
 
 const bytesCopy = (p, n) => new Uint8Array(memory.buffer, p >>> 0, n >>> 0).slice();
 
@@ -46,7 +43,7 @@ const firn = {
         }
     },
     exit(code) {
-        throw new Exit(code);
+        endProgram(exitCell, code);
     },
     clock_ns(clk) {
         if (clk === 0) return BigInt(Date.now()) * 1000000n;
@@ -73,6 +70,7 @@ const firn = {
                     stackTop: childStack >>> 0,
                     ctid: childCtid >>> 0,
                     t0Ns: t0.toString(),
+                    exitCell,
                 },
             });
             w.unref();
@@ -93,7 +91,7 @@ const env = new Proxy({ memory }, {
 });
 
 try {
-    const instance = new WebAssembly.Instance(mod, { firn, env });
+    const instance = new WebAssembly.Instance(mod, { firn: untilProgramEnds(exitCell, firn), env });
     instance.exports.__thread_start_wasm(arg >>> 0, stackTop >>> 0, ctid >>> 0);
 } catch (e) {
     if (!(e instanceof Exit)) {
