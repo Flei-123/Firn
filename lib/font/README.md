@@ -12,7 +12,9 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 | cff, cff2, cffcs, cff_data | CFF and CFF2 (default instance) tables and charstrings; `cff_init_outlines` / `cff2_init` allocate nothing |
 | type1, t1cs | Type 1 fonts and charstrings |
 | raster | outlines to coverage |
-| gsub, gpath | glyph substitution, outlines as paths |
+| otlayout | what GSUB and GPOS share: script/language/feature selection, FeatureVariations, lookups, coverage, class tables (bounded reads over the file octets) |
+| gsub, gpos | glyph substitution; pair and single kerning (`kern`, `dist`) |
+| gpath | outlines as paths |
 | metrics | font sets: advances, kerning, fallback ids |
 | fallback, fontprov | fallback chain, font providers |
 | colr, cbdt | colour glyphs |
@@ -23,6 +25,7 @@ Tests: `tools/fui/rasterhole_main.fi` (`raster_finish_hole` against the full
 window, clean-up of the next one), `tools/docview/run_cff.sh` (CFF/CFF2 glyphs
 against fontTools), `tools/docview/run_faceinfo.sh` (faceinfo and cmap
 against fontTools), `tools/docview/run_colorface.sh` (every colour glyph
-against fontTools), `tools/fui/embolden_main.fi` (point geometry),
+against fontTools), `tools/docview/run_layout.sh` (GSUB/GPOS against
+HarfBuzz and on damaged fonts), `tools/fui/embolden_main.fi` (point geometry),
 `tools/fui/synthbold_main.fi` (rendered synthetic bold), registered in
 `tools/fui/run.sh`.

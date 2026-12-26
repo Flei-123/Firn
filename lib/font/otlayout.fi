@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/otlayout.fi -- what GSUB and GPOS share: the script / language /
+// feature selection, FeatureVariations, the lookup list, coverage and class
+// tables. Pure over the octets of a font (no allocation, no font struct), so
+// that every reader of a layout table answers the same way.
+//
+// A damaged table must never stop the program: every read is checked against
+// the end of the FILE (never against a length the file supplies) and gives 0
+// outside it; counts that drive nested loops are capped.
+
+export {
+    OtTable, OtLookups, OT_MAX_LOOKUPS,
+    ot_table, ot_tag, ot_u16, ot_s16, ot_u32,
+    ot_coverage, ot_class, ot_lookup, ot_subtable, ot_subtable_count,
+    ot_lookups_none, ot_variations, ot_collect, ot_collect_all_scripts,
+    ot_script, ot_script_exact, ot_feature_count,
+}
+
+const OT_MAX_LOOKUPS: usize = 96
+// Caps for counts read from the file: the selection walks scripts x features
+// x lookups, so a damaged font must not turn that into billions of steps.
+// Real fonts stay far below (Noto: some 100 scripts, 200 features).
+const MAX_SCRIPTS: usize = 256
+const MAX_FEATURES: u32 = 512
+const MAX_FEATURE_LOOKUPS: usize = 256
+const MAX_SUBTABLES: usize = 1024
+const MAX_VARIATION_RECORDS: u32 = 1024
+const MAX_CONDITIONS: u32 = 64
+const NO_FEATURE: u32 = 0xFFFF
+
+struct OtTable {
+    base: u64, // start of the font file
+    len: usize, // length of the font file
+    off: usize, // start of the table in the file
+}
+
+// Lookups chosen for a set of features: ascending (= order of application),
+// `mask` says which of the asked features want each one.
+struct OtLookups {
+    n: usize,
+    idx: [u16; 96],
+    mask: [u32; 96],
+}
+
+#[no_gc]
+fn ot_table(base: u64, len: usize, off: usize) -> OtTable {
+    return OtTable { base: base, len: len, off: off }
+}
+
+#[no_gc]
+fn ot_tag(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    return (a << 24) | (b << 16) | (c << 8) | d
+}
+
+#[no_gc]
+fn ot_u8(t: *mut OtTable, at: usize) -> u32 {
+    unsafe {
+        if at >= (*t).len {
+            return 0
+        }
+        return (*(((*t).base + at as u64) as *mut u8)) as u32
+    }
+}
+
+#[no_gc]
+fn ot_u16(t: *mut OtTable, at: usize) -> u32 {
+    unsafe {
+        // one bounds test for both octets on the common path
+        if at < (*t).len && (*t).len - at >= 2 {
+            let p: u64 = (*t).base + at as u64
+            return (((*(p as *mut u8)) as u32) << 8) | ((*((p + 1) as *mut u8)) as u32)
+        }
+    }
+    return (ot_u8(t, at) << 8) | ot_u8(t, at + 1)
+}
+
+#[no_gc]
+fn ot_s16(t: *mut OtTable, at: usize) -> i32 {
+    let v: u32 = ot_u16(t, at)
+    if v >= 32768 as u32 {
+        return (v as i32) - 65536
+    }
+    return v as i32
+}
+
+#[no_gc]
+fn ot_u32(t: *mut OtTable, at: usize) -> u32 {
+    return (ot_u16(t, at) << 16) | ot_u16(t, at + 2)
+}
+
+// ------------------------------------------------------------ Coverage, ClassDef
+
+// The position of a glyph in the coverage table at `cov`, -1 if not in it.
+#[no_gc]
+fn ot_coverage(t: *mut OtTable, cov: usize, gid: u32) -> i32 {
+    let fmt: u32 = ot_u16(t, cov)
+    var lo: usize = 0
+    var hi: usize = ot_u16(t, cov + 2) as usize
+    if fmt == 1 as u32 {
+        while lo < hi {
+            let mid: usize = (lo + hi) / 2
+            let v: u32 = ot_u16(t, cov + 4 + mid * 2)
+            if v == gid {
+                return mid as i32
+            }
+            if v < gid {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return 0 - 1
+    }
+    if fmt == 2 as u32 {
+        while lo < hi {
+            let mid: usize = (lo + hi) / 2
+            let r: usize = cov + 4 + mid * 6
+            let s: u32 = ot_u16(t, r)
+            if gid < s {
+                hi = mid
+            } else if gid > ot_u16(t, r + 2) {
+                lo = mid + 1
+            } else {
+                return (ot_u16(t, r + 4) + (gid - s)) as i32
+            }
+        }
+    }
+    return 0 - 1
+}
+
+// The class of a glyph in the ClassDef at `cd`; everything not listed is 0.
+#[no_gc]
+fn ot_class(t: *mut OtTable, cd: usize, gid: u32) -> u32 {
+    let fmt: u32 = ot_u16(t, cd)
+    if fmt == 1 as u32 {
+        let first: u32 = ot_u16(t, cd + 2)
+        if gid < first || gid - first >= ot_u16(t, cd + 4) {
+            return 0
+        }
+        return ot_u16(t, cd + 6 + ((gid - first) as usize) * 2)
+    }
+    if fmt == 2 as u32 {
+        var lo: usize = 0
+        var hi: usize = ot_u16(t, cd + 2) as usize
+        while lo < hi {
+            let mid: usize = (lo + hi) / 2
+            let r: usize = cd + 4 + mid * 6
+            if gid < ot_u16(t, r) {
+                hi = mid
+            } else if gid > ot_u16(t, r + 2) {
+                lo = mid + 1
+            } else {
+                return ot_u16(t, r + 4)
+            }
+        }
+    }
+    return 0
+}
+
+// ------------------------------------------------------------ Lookups
+
+// The lookup table number `li`, 0 when the list has no such entry.
+#[no_gc]
+fn ot_lookup(t: *mut OtTable, li: u32) -> usize {
+    unsafe {
+        let list: usize = (*t).off + ot_u16(t, (*t).off + 8) as usize
+        if li >= ot_u16(t, list) {
+            return 0
+        }
+        return list + ot_u16(t, list + 2 + (li as usize) * 2) as usize
+    }
+}
+
+#[no_gc]
+fn ot_subtable_count(t: *mut OtTable, lk: usize) -> usize {
+    let n: usize = ot_u16(t, lk + 4) as usize
+    if n > MAX_SUBTABLES {
+        return MAX_SUBTABLES
+    }
+    return n
+}
+
+// Subtable `s` of the lookup at `lk`, followed through the extension type
+// (7 in GSUB, 9 in GPOS). `*kind` gets the type of what is returned.
+#[no_gc]
+fn ot_subtable(t: *mut OtTable, lk: usize, s: usize, ext_type: u32, kind: *mut u32) -> usize {
+    var st: usize = lk + ot_u16(t, lk + 6 + s * 2) as usize
+    var ty: u32 = ot_u16(t, lk)
+    if ty == ext_type {
+        ty = ot_u16(t, st + 2)
+        st = st + ot_u32(t, st + 4) as usize
+    }
+    unsafe { *kind = ty }
+    return st
+}
+
+// ------------------------------------------------------------ Script and language
+
+#[no_gc]
+fn script_list(t: *mut OtTable) -> usize {
+    unsafe { return (*t).off + ot_u16(t, (*t).off + 4) as usize }
+}
+
+// The record with `tag` in a list of (tag, offset16) at `list` whose count
+// stands at `count_at`; the address the offset points to from `list`, else 0.
+#[no_gc]
+fn tagged_child(t: *mut OtTable, list: usize, count_at: usize, tag: u32) -> usize {
+    let n: usize = ot_u16(t, count_at) as usize
+    var i: usize = 0
+    while i < n {
+        let rec: usize = count_at + 2 + i * 6
+        if ot_u32(t, rec) == tag {
+            return list + ot_u16(t, rec + 4) as usize
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// The script table of exactly `tag`, 0 when the font does not name it.
+#[no_gc]
+fn ot_script_exact(t: *mut OtTable, tag: u32) -> usize {
+    let list: usize = script_list(t)
+    return tagged_child(t, list, list, tag)
+}
+
+// The script table for `tag` with the fallbacks HarfBuzz uses: DFLT, dflt
+// (a misspelling some fonts carry), latn.
+#[no_gc]
+fn ot_script(t: *mut OtTable, tag: u32) -> usize {
+    var st: usize = ot_script_exact(t, tag)
+    if st == 0 {
+        st = ot_script_exact(t, ot_tag(68, 70, 76, 84)) // DFLT
+    }
+    if st == 0 {
+        st = ot_script_exact(t, ot_tag(100, 102, 108, 116)) // dflt
+    }
+    if st == 0 {
+        st = ot_script_exact(t, ot_tag(108, 97, 116, 110)) // latn
+    }
+    return st
+}
+
+// The LangSys of `lang` in a script table; else the `dflt` record, else the
+// DefaultLangSys. 0 when the script has none.
+#[no_gc]
+fn langsys(t: *mut OtTable, script: usize, lang: u32) -> usize {
+    var ls: usize = 0
+    if lang != 0 as u32 {
+        ls = tagged_child(t, script, script + 2, lang)
+    }
+    if ls == 0 {
+        ls = tagged_child(t, script, script + 2, ot_tag(100, 102, 108, 116)) // dflt
+    }
+    let def: u32 = ot_u16(t, script)
+    if ls == 0 && def != 0 as u32 {
+        ls = script + def as usize
+    }
+    return ls
+}
+
+// ------------------------------------------------------------ FeatureVariations
+
+#[no_gc]
+fn conditions_hold(t: *mut OtTable, set: usize, coords: *mut i64, ncoords: usize) -> bool {
+    let n: u32 = ot_u16(t, set)
+    if n > MAX_CONDITIONS {
+        return false
+    }
+    var i: usize = 0
+    while i < n as usize {
+        let c: usize = set + ot_u32(t, set + 2 + i * 4) as usize
+        if ot_u16(t, c) != 1 as u32 {
+            return false
+        }
+        let axis: usize = ot_u16(t, c + 2) as usize
+        var v: i64 = 0
+        if axis < ncoords {
+            unsafe { v = *((coords as u64 + (axis * 8) as u64) as *mut i64) }
+        }
+        if v < ot_s16(t, c + 4) as i64 || v > ot_s16(t, c + 6) as i64 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// The FeatureTableSubstitution of the first variation record that holds at
+// these normalised coordinates (F2Dot14), 0 for none or a default instance.
+#[no_gc]
+fn ot_variations(t: *mut OtTable, coords: *mut i64, ncoords: usize) -> usize {
+    var head: usize = 0
+    unsafe { head = (*t).off }
+    if ncoords == 0 || ot_u16(t, head) != 1 as u32 || ot_u16(t, head + 2) < 1 as u32 {
+        return 0
+    }
+    let off: u32 = ot_u32(t, head + 10)
+    if off == 0 as u32 {
+        return 0
+    }
+    let fv: usize = head + off as usize
+    let n: u32 = ot_u32(t, fv + 4)
+    if n > MAX_VARIATION_RECORDS {
+        return 0
+    }
+    var i: usize = 0
+    while i < n as usize {
+        let rec: usize = fv + 8 + i * 8
+        let set: u32 = ot_u32(t, rec)
+        // a null condition set is universally true
+        if set == 0 as u32 || conditions_hold(t, fv + set as usize, coords, ncoords) {
+            return fv + ot_u32(t, rec + 4) as usize
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// ------------------------------------------------------------ Features
+
+#[no_gc]
+fn feature_list(t: *mut OtTable) -> usize {
+    unsafe { return (*t).off + ot_u16(t, (*t).off + 6) as usize }
+}
+
+#[no_gc]
+fn ot_feature_count(t: *mut OtTable) -> u32 {
+    let n: u32 = ot_u16(t, feature_list(t))
+    if n > MAX_FEATURES {
+        return MAX_FEATURES
+    }
+    return n
+}
+
+// The feature table of feature `fi`, replaced by the one of `subst` (from
+// ot_variations) when that names it.
+#[no_gc]
+fn feature_table(t: *mut OtTable, subst: usize, fi: u32) -> usize {
+    if subst != 0 {
+        let n: usize = ot_u16(t, subst + 4) as usize
+        var i: usize = 0
+        while i < n {
+            let rec: usize = subst + 6 + i * 6
+            if ot_u16(t, rec) == fi {
+                return subst + ot_u32(t, rec + 2) as usize
+            }
+            i = i + 1
+        }
+    }
+    let list: usize = feature_list(t)
+    return list + ot_u16(t, list + 2 + (fi as usize) * 6 + 4) as usize
+}
+
+#[no_gc]
+fn ot_lookups_none() -> OtLookups {
+    return OtLookups { n: 0, idx: [0; 96], mask: [0; 96] }
+}
+
+// Insert keeping the list ascending; a second feature for the same lookup is
+// OR-ed into its mask.
+#[no_gc]
+fn add_lookup(set: *mut OtLookups, li: u32, bit: u32) {
+    unsafe {
+        var k: usize = 0
+        while k < (*set).n && ((*set).idx[k] as u32) < li {
+            k = k + 1
+        }
+        if k < (*set).n && (*set).idx[k] as u32 == li {
+            (*set).mask[k] = (*set).mask[k] | bit
+            return
+        }
+        if (*set).n >= OT_MAX_LOOKUPS {
+            return
+        }
+        var q: usize = (*set).n
+        while q > k {
+            (*set).idx[q] = (*set).idx[q - 1]
+            (*set).mask[q] = (*set).mask[q - 1]
+            q = q - 1
+        }
+        (*set).idx[k] = li as u16
+        (*set).mask[k] = bit
+        (*set).n = (*set).n + 1
+    }
+}
+
+#[no_gc]
+fn add_feature(t: *mut OtTable, subst: usize, fi: u32, bit: u32, set: *mut OtLookups) {
+    let ft: usize = feature_table(t, subst, fi)
+    let n: usize = ot_u16(t, ft + 2) as usize
+    var i: usize = 0
+    while i < n && i < MAX_FEATURE_LOOKUPS {
+        add_lookup(set, ot_u16(t, ft + 4 + i * 2), bit)
+        i = i + 1
+    }
+}
+
+// The bit of feature `fi`: 1 << k where tags[k] is its tag, 0 if not asked.
+#[no_gc]
+fn feature_bit(t: *mut OtTable, fi: u32, tags: *mut u32, ntags: usize) -> u32 {
+    let tag: u32 = ot_u32(t, feature_list(t) + 2 + (fi as usize) * 6)
+    var k: usize = 0
+    while k < ntags {
+        var want: u32 = 0
+        unsafe { want = *((tags as u64 + (k * 4) as u64) as *mut u32) }
+        if want == tag && want != 0 as u32 {
+            return (1 as u32) << (k as u32)
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+// The lookups of one LangSys. The required feature is always taken and gets
+// `required_bit`.
+#[no_gc]
+fn collect_langsys(t: *mut OtTable, ls: usize, subst: usize, tags: *mut u32, ntags: usize, required_bit: u32,
+    set: *mut OtLookups) {
+    let nf: u32 = ot_feature_count(t)
+    let required: u32 = ot_u16(t, ls + 2)
+    if required != NO_FEATURE && required < nf {
+        add_feature(t, subst, required, required_bit, set)
+    }
+    let n: usize = ot_u16(t, ls + 4) as usize
+    var i: usize = 0
+    while i < n && i < MAX_FEATURES as usize {
+        let fi: u32 = ot_u16(t, ls + 6 + i * 2)
+        if fi < nf {
+            let bit: u32 = feature_bit(t, fi, tags, ntags)
+            if bit != 0 as u32 {
+                add_feature(t, subst, fi, bit, set)
+            }
+        }
+        i = i + 1
+    }
+}
+
+// Add the lookups of the features in `tags` for one script table (from
+// ot_script / ot_script_exact) and language (0 = default). false when the
+// script has no language system to read.
+#[no_gc]
+fn ot_collect(t: *mut OtTable, script: usize, lang: u32, subst: usize, tags: *mut u32, ntags: usize,
+    required_bit: u32, set: *mut OtLookups) -> bool {
+    if script == 0 {
+        return false
+    }
+    let ls: usize = langsys(t, script, lang)
+    if ls == 0 {
+        return false
+    }
+    collect_langsys(t, ls, subst, tags, ntags, required_bit, set)
+    return true
+}
+
+// For callers that do not know the script of their glyphs: the union over
+// the default language systems of every script.
+#[no_gc]
+fn ot_collect_all_scripts(t: *mut OtTable, subst: usize, tags: *mut u32, ntags: usize, required_bit: u32,
+    set: *mut OtLookups) {
+    let list: usize = script_list(t)
+    let n: usize = ot_u16(t, list) as usize
+    var i: usize = 0
+    while i < n && i < MAX_SCRIPTS {
+        let script: usize = list + ot_u16(t, list + 2 + i * 6 + 4) as usize
+        ot_collect(t, script, 0 as u32, subst, tags, ntags, required_bit, set)
+        i = i + 1
+    }
+}

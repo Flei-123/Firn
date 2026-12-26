@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MPL-2.0
+// Layout questions to one font for tools/docview/layout_cross.py.
+// Arguments: font file, command file. A command line is `op a b c d`
+// (decimal), one answer line each:
+//   1 script            kerning of that script from now on
+//   2 left right        pair kerning
+//   3 script tag gid    glyph after the single/alternate lookups of one feature
+//   4 script tag g1 g2  ligature glyph of one feature, 0 for none
+//   5 gid               GPOS single adjustment (advance, placement)
+//   6 g1 g2             Arabic selection: every lookup asked at both glyphs
+// Answers of 3 and 4 are `-` when the feature needs another lookup type.
+import html.mem
+import rt.rt
+import font.ttf
+import font.gsub
+import font.gpos
+import font.otlayout
+
+fn number(b: *mut rt.Buf, v: i64) {
+    rt.buf_push(b, 32 as u8)
+    if v < 0 {
+        rt.buf_push(b, 45 as u8)
+        rt.buf_push_dec_u64(b, (0 - v) as u64)
+        return
+    }
+    rt.buf_push_dec_u64(b, v as u64)
+}
+
+// The next decimal number on the current line, false at its end.
+fn next(p: u64, n: usize, at: *mut usize, out: *mut u32) -> bool {
+    unsafe {
+        while *at < n && *((p + (*at) as u64) as *mut u8) == 32 as u8 {
+            *at = *at + 1
+        }
+        var v: u32 = 0
+        var any: bool = false
+        while *at < n && *((p + (*at) as u64) as *mut u8) >= 48 as u8 && *((p + (*at) as u64) as *mut u8) <= 57 as u8 {
+            v = v *% 10 +% (*((p + (*at) as u64) as *mut u8) - 48 as u8) as u32
+            any = true
+            *at = *at + 1
+        }
+        *out = v
+        return any
+    }
+}
+
+fn single(f: *mut ttf.Font, g: *mut gsub.Gsub, script: u32, tag: u32, gid: u32, out: *mut rt.Buf) {
+    var tags: [u32; 1] = [tag]
+    var cur: u32 = gid
+    if gsub.gsub_init_features(f, g, script, 0 as u32, &tags[0], 1) {
+        var k: usize = 0
+        while k < gsub.gsub_count(g) {
+            let kind: u32 = gsub.gsub_lookup_type(f, g, k)
+            if kind == 1 as u32 {
+                cur = gsub.gsub_single(f, g, k, cur)
+            } else if kind == 3 as u32 {
+                cur = gsub.gsub_alternate(f, g, k, cur, 1)
+            } else {
+                rt.buf_push(out, 32 as u8)
+                rt.buf_push(out, 45 as u8)
+                return
+            }
+            k = k + 1
+        }
+    }
+    number(out, cur as i64)
+}
+
+#[allow_escape]
+fn ligature(f: *mut ttf.Font, g: *mut gsub.Gsub, script: u32, tag: u32, a: u32, b: u32, out: *mut rt.Buf) {
+    var tags: [u32; 1] = [tag]
+    var gids: [u32; 2] = [a, b]
+    var skip: [u8; 2] = [0; 2]
+    var used: [u32; 8] = [0; 8]
+    var nused: usize = 0
+    var lig: u32 = 0
+    if gsub.gsub_init_features(f, g, script, 0 as u32, &tags[0], 1) {
+        var k: usize = 0
+        while k < gsub.gsub_count(g) && lig == 0 as u32 {
+            if gsub.gsub_lookup_type(f, g, k) != 4 as u32 {
+                rt.buf_push(out, 32 as u8)
+                rt.buf_push(out, 45 as u8)
+                return
+            }
+            lig = gsub.gsub_ligature(f, g, k, (&gids[0]) as u64, (&skip[0]) as u64, 2, 0, (&used[0]) as u64, 8, &nused)
+            k = k + 1
+        }
+    }
+    number(out, lig as i64)
+}
+
+fn adjustment(f: *mut ttf.Font, gid: u32, out: *mut rt.Buf) {
+    var off: usize = 0
+    var len: usize = 0
+    var r: gpos.GposSingle = gpos.GposSingle { adv: 0, place: 0, adv_dev: 0, place_dev: 0 }
+    if ttf.font_table(f, 71, 80, 79, 83, &off, &len) { // GPOS
+        var t: otlayout.OtTable = otlayout.ot_table(ttf.font_data_ptr(f, 0), ttf.font_data_len(f), off)
+        var k: gpos.GposKerning = gpos.gpos_none()
+        gpos.gpos_select_any(&t, 0 as u64 as *mut i64, 0, &k)
+        gpos.gpos_single(&t, &k, gid, &r)
+    }
+    number(out, r.adv as i64)
+    number(out, r.place as i64)
+}
+
+// gsub_context keeps the two arrays only for the duration of the call
+#[allow_escape]
+fn arabic(f: *mut ttf.Font, g: *mut gsub.Gsub, a: u32, b: u32, out: *mut rt.Buf) {
+    var gids: [u32; 2] = [a, b]
+    var skip: [u8; 2] = [0; 2]
+    var used: [u32; 8] = [0; 8]
+    var nused: usize = 0
+    var seen: u64 = 0
+    if gsub.gsub_init(f, g) {
+        var k: usize = 0
+        while k < gsub.gsub_count(g) {
+            seen = seen + gsub.gsub_single(f, g, k, a) as u64
+            seen = seen + gsub.gsub_ligature(f, g, k, (&gids[0]) as u64, (&skip[0]) as u64, 2, 0, (&used[0]) as u64, 8, &nused) as u64
+            gsub.gsub_x_reset(g)
+            seen = seen + gsub.gsub_context(f, g, k, (&gids[0]) as u64, (&skip[0]) as u64, 2, 0) as u64
+            k = k + 1
+        }
+    }
+    number(out, (seen & 65535) as i64)
+}
+
+fn answer(f: *mut ttf.Font, g: *mut gsub.Gsub, op: u32, a: *mut [u32; 4], out: *mut rt.Buf) {
+    unsafe {
+        if op == 1 as u32 {
+            ttf.font_kern_select(f, (*a)[0], 0 as u32)
+            number(out, 0)
+        } else if op == 2 as u32 {
+            number(out, ttf.font_kern_raw(f, (*a)[0], (*a)[1]) as i64)
+        } else if op == 3 as u32 {
+            single(f, g, (*a)[0], (*a)[1], (*a)[2], out)
+        } else if op == 4 as u32 {
+            ligature(f, g, (*a)[0], (*a)[1], (*a)[2], (*a)[3], out)
+        } else if op == 5 as u32 {
+            adjustment(f, (*a)[0], out)
+        } else if op == 6 as u32 {
+            arabic(f, g, (*a)[0], (*a)[1], out)
+        }
+    }
+}
+
+fn main(start: u64) -> i32 {
+    var data: rt.Buf = rt.buf_new()
+    var cmds: rt.Buf = rt.buf_new()
+    if rt.arg_count(start) < 3 || !rt.read_file(rt.arg_ptr(start, 1), &data)
+    || !rt.read_file(rt.arg_ptr(start, 2), &cmds) {
+        return 2
+    }
+    var f: ttf.Font = ttf.font_new()
+    if !ttf.font_init(&f, rt.buf_data(&data), rt.buf_len(&data)) {
+        return 3
+    }
+    var g: gsub.Gsub = gsub.gsub_new()
+    var out: rt.Buf = rt.buf_new()
+    let p: u64 = rt.buf_data(&cmds) as u64
+    let n: usize = rt.buf_len(&cmds)
+    var at: usize = 0
+    while at < n {
+        var op: u32 = 0
+        var a: [u32; 4] = [0; 4]
+        if next(p, n, &at, &op) {
+            var i: usize = 0
+            while i < 4 && next(p, n, &at, &a[i]) {
+                i = i + 1
+            }
+            answer(&f, &g, op, &a, &out)
+            rt.buf_push(&out, 10 as u8)
+        }
+        at = at + 1
+    }
+    mem.write_all(1, rt.buf_data(&out), rt.buf_len(&out))
+    return 0
+}

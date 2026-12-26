@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/gpos.fi -- GPOS positioning as far as horizontal text needs it:
+// pair adjustment (type 2, formats 1 and 2) of the `kern` and `dist`
+// features, single adjustment (type 1) of the same, extension (type 9), and
+// the VariationIndex references of a variable font. The caller owns the
+// GDEF ItemVariationStore and turns a reference into a delta.
+//
+// Not read: mark attachment, cursive attachment, contextual positioning,
+// y values.
+import font.otlayout
+
+export {
+    GposKerning, GposPair, GposSingle, GPOS_MAX_DEVICES,
+    gpos_none, gpos_select, gpos_select_any, gpos_pair, gpos_single,
+}
+
+const EXTENSION: u32 = 9
+const SINGLE: u32 = 1
+const PAIR: u32 = 2
+const BIT_KERN: u32 = 1
+// ValueFormat bits
+const X_PLACEMENT: u32 = 1
+const X_ADVANCE: u32 = 4
+const X_PLACEMENT_DEVICE: u32 = 16
+const X_ADVANCE_DEVICE: u32 = 64
+const VARIATION_INDEX: u32 = 0x8000
+const NO_DEVICE: i32 = 0 - 1
+const GPOS_MAX_DEVICES: usize = 4
+
+// The lookups chosen for a font, plus what the choice contains.
+struct GposKerning {
+    lookups: otlayout.OtLookups,
+    has_kern: u32, // a `kern` feature was found: the legacy `kern` table is then ignored
+    has_single: u32, // some lookup is a single adjustment
+}
+
+// The x advance of a pair in font units, and the variation references
+// ((outer << 16) | inner) whose deltas belong on top of it.
+struct GposPair {
+    adv: i32,
+    ndev: u32,
+    dev: [i32; 4],
+}
+
+// Extra advance and x placement of one glyph; a reference of -1 is none.
+struct GposSingle {
+    adv: i32,
+    place: i32,
+    adv_dev: i32,
+    place_dev: i32,
+}
+
+#[no_gc]
+fn gpos_none() -> GposKerning {
+    return GposKerning { lookups: otlayout.ot_lookups_none(), has_kern: 0, has_single: 0 }
+}
+
+#[no_gc]
+fn supported(t: *mut otlayout.OtTable) -> bool {
+    unsafe { return otlayout.ot_u16(t, (*t).off) == 1 as u32 }
+}
+
+// Note what the collected lookups contain.
+#[no_gc]
+fn classify(t: *mut otlayout.OtTable, k: *mut GposKerning) {
+    unsafe {
+        var i: usize = 0
+        while i < (*k).lookups.n {
+            if ((*k).lookups.mask[i] & BIT_KERN) != 0 as u32 {
+                (*k).has_kern = 1
+            }
+            let lk: usize = otlayout.ot_lookup(t, (*k).lookups.idx[i] as u32)
+            if lk != 0 && otlayout.ot_u16(t, lk + 4) > 0 as u32 {
+                var kind: u32 = 0
+                let st: usize = otlayout.ot_subtable(t, lk, 0, EXTENSION, &kind)
+                if kind == SINGLE {
+                    (*k).has_single = 1
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+// The kerning of one script and language (with HarfBuzz's script fallbacks).
+#[no_gc]
+fn gpos_select(t: *mut otlayout.OtTable, script: u32, lang: u32, coords: *mut i64, ncoords: usize,
+    k: *mut GposKerning) {
+    unsafe {
+        *k = gpos_none()
+        if !supported(t) {
+            return
+        }
+        var tags: [u32; 2] = [otlayout.ot_tag(107, 101, 114, 110), otlayout.ot_tag(100, 105, 115, 116)] // kern, dist
+        let subst: usize = otlayout.ot_variations(t, coords, ncoords)
+        let found: bool = otlayout.ot_collect(t, otlayout.ot_script(t, script), lang, subst, &tags[0], 2, 0, &(*k).lookups)
+        if found {
+            classify(t, k)
+        }
+    }
+}
+
+// The kerning for callers that do not know the script of a pair.
+#[no_gc]
+fn gpos_select_any(t: *mut otlayout.OtTable, coords: *mut i64, ncoords: usize, k: *mut GposKerning) {
+    unsafe {
+        *k = gpos_none()
+        if !supported(t) {
+            return
+        }
+        var tags: [u32; 2] = [otlayout.ot_tag(107, 101, 114, 110), otlayout.ot_tag(100, 105, 115, 116)] // kern, dist
+        let subst: usize = otlayout.ot_variations(t, coords, ncoords)
+        otlayout.ot_collect_all_scripts(t, subst, &tags[0], 2, 0, &(*k).lookups)
+        classify(t, k)
+    }
+}
+
+// ------------------------------------------------------------ Value records
+
+// Octets of the fields of `vf` that stand before the field `bit`.
+#[no_gc]
+fn field_at(vf: u32, bit: u32) -> usize {
+    var v: u32 = vf & (bit - 1)
+    var n: usize = 0
+    while v != 0 as u32 {
+        n = n + ((v & 1 as u32) as usize) * 2
+        v = v >> 1
+    }
+    return n
+}
+
+#[no_gc]
+fn value_size(vf: u32) -> usize {
+    return field_at(vf & 255 as u32, 256)
+}
+
+#[no_gc]
+fn value_field(t: *mut otlayout.OtTable, at: usize, vf: u32, bit: u32) -> i32 {
+    if (vf & bit) == 0 as u32 {
+        return 0
+    }
+    return otlayout.ot_s16(t, at + field_at(vf, bit))
+}
+
+// The VariationIndex a device field points to; `parent` is the table the
+// offset counts from.
+#[no_gc]
+fn value_device(t: *mut otlayout.OtTable, parent: usize, at: usize, vf: u32, bit: u32) -> i32 {
+    if (vf & bit) == 0 as u32 {
+        return NO_DEVICE
+    }
+    let off: u32 = otlayout.ot_u16(t, at + field_at(vf, bit))
+    if off == 0 as u32 {
+        return NO_DEVICE
+    }
+    let dt: usize = parent + off as usize
+    let outer: u32 = otlayout.ot_u16(t, dt)
+    // other delta formats are pixel hinting tables; an outer index above 0x7FFF would not fit the packing
+    if otlayout.ot_u16(t, dt + 4) != VARIATION_INDEX || outer >= 0x8000 as u32 {
+        return NO_DEVICE
+    }
+    return ((outer << 16) | otlayout.ot_u16(t, dt + 2)) as i32
+}
+
+#[no_gc]
+fn take_pair(t: *mut otlayout.OtTable, parent: usize, at: usize, vf: u32, out: *mut GposPair) {
+    unsafe {
+        (*out).adv = (*out).adv + value_field(t, at, vf, X_ADVANCE)
+        let dev: i32 = value_device(t, parent, at, vf, X_ADVANCE_DEVICE)
+        if dev != NO_DEVICE && (*out).ndev < GPOS_MAX_DEVICES as u32 {
+            (*out).dev[(*out).ndev as usize] = dev
+            (*out).ndev = (*out).ndev + 1
+        }
+    }
+}
+
+// ------------------------------------------------------------ PairPos
+
+// Format 1: the record of `b` in the PairSet of `a`.
+#[no_gc]
+fn pair_by_glyph(t: *mut otlayout.OtTable, st: usize, ci: usize, b: u32, out: *mut GposPair) -> bool {
+    if ci >= otlayout.ot_u16(t, st + 8) as usize {
+        return false
+    }
+    let vf1: u32 = otlayout.ot_u16(t, st + 4)
+    let set: usize = st + otlayout.ot_u16(t, st + 10 + ci * 2) as usize
+    let rec: usize = 2 + value_size(vf1) + value_size(otlayout.ot_u16(t, st + 6))
+    var lo: usize = 0
+    var hi: usize = otlayout.ot_u16(t, set) as usize
+    while lo < hi {
+        let mid: usize = (lo + hi) / 2
+        let g: u32 = otlayout.ot_u16(t, set + 2 + mid * rec)
+        if g < b {
+            lo = mid + 1
+        } else if g > b {
+            hi = mid
+        } else {
+            take_pair(t, set, set + 4 + mid * rec, vf1, out)
+            return true
+        }
+    }
+    return false
+}
+
+// Format 2: the cell of the two glyph classes.
+#[no_gc]
+fn pair_by_class(t: *mut otlayout.OtTable, st: usize, a: u32, b: u32, out: *mut GposPair) -> bool {
+    let c1: u32 = otlayout.ot_class(t, st + otlayout.ot_u16(t, st + 8) as usize, a)
+    let c2: u32 = otlayout.ot_class(t, st + otlayout.ot_u16(t, st + 10) as usize, b)
+    let n2: u32 = otlayout.ot_u16(t, st + 14)
+    // a class outside the matrix ends the lookup without a value, as before
+    if c1 >= otlayout.ot_u16(t, st + 12) || c2 >= n2 {
+        return true
+    }
+    let vf1: u32 = otlayout.ot_u16(t, st + 4)
+    let rec: usize = value_size(vf1) + value_size(otlayout.ot_u16(t, st + 6))
+    take_pair(t, st, st + 16 + ((c1 as usize) * (n2 as usize) + c2 as usize) * rec, vf1, out)
+    return true
+}
+
+// true = this subtable handled the pair and the lookup is done.
+#[no_gc]
+fn pair_subtable(t: *mut otlayout.OtTable, st: usize, a: u32, b: u32, out: *mut GposPair) -> bool {
+    let ci: i32 = otlayout.ot_coverage(t, st + otlayout.ot_u16(t, st + 2) as usize, a)
+    if ci < 0 {
+        return false
+    }
+    let fmt: u32 = otlayout.ot_u16(t, st)
+    if fmt == 1 as u32 {
+        return pair_by_glyph(t, st, ci as usize, b, out)
+    }
+    if fmt == 2 as u32 {
+        return pair_by_class(t, st, a, b, out)
+    }
+    return false
+}
+
+// ------------------------------------------------------------ SinglePos
+
+#[no_gc]
+fn single_subtable(t: *mut otlayout.OtTable, st: usize, gid: u32, out: *mut GposSingle) -> bool {
+    let ci: i32 = otlayout.ot_coverage(t, st + otlayout.ot_u16(t, st + 2) as usize, gid)
+    if ci < 0 {
+        return false
+    }
+    let fmt: u32 = otlayout.ot_u16(t, st)
+    let vf: u32 = otlayout.ot_u16(t, st + 4)
+    var at: usize = st + 6
+    if fmt == 2 as u32 {
+        if ci as u32 >= otlayout.ot_u16(t, st + 6) {
+            return false
+        }
+        at = st + 8 + (ci as usize) * value_size(vf)
+    } else if fmt != 1 as u32 {
+        return false
+    }
+    unsafe {
+        (*out).adv = (*out).adv + value_field(t, at, vf, X_ADVANCE)
+        (*out).place = (*out).place + value_field(t, at, vf, X_PLACEMENT)
+        (*out).adv_dev = value_device(t, st, at, vf, X_ADVANCE_DEVICE)
+        (*out).place_dev = value_device(t, st, at, vf, X_PLACEMENT_DEVICE)
+    }
+    return true
+}
+
+// ------------------------------------------------------------ Lookups
+
+// The first subtable of the lookup that handles the glyph or pair wins.
+#[no_gc]
+fn pair_lookup(t: *mut otlayout.OtTable, lk: usize, a: u32, b: u32, out: *mut GposPair) {
+    let n: usize = otlayout.ot_subtable_count(t, lk)
+    var s: usize = 0
+    var done: bool = false
+    while s < n && !done {
+        var kind: u32 = 0
+        let st: usize = otlayout.ot_subtable(t, lk, s, EXTENSION, &kind)
+        if kind == PAIR {
+            done = pair_subtable(t, st, a, b, out)
+        }
+        s = s + 1
+    }
+}
+
+#[no_gc]
+fn single_lookup(t: *mut otlayout.OtTable, lk: usize, gid: u32, out: *mut GposSingle) {
+    let n: usize = otlayout.ot_subtable_count(t, lk)
+    var s: usize = 0
+    var done: bool = false
+    while s < n && !done {
+        var kind: u32 = 0
+        let st: usize = otlayout.ot_subtable(t, lk, s, EXTENSION, &kind)
+        if kind == SINGLE {
+            done = single_subtable(t, st, gid, out)
+        }
+        s = s + 1
+    }
+}
+
+// The pair adjustment of all chosen lookups, added up.
+#[no_gc]
+fn gpos_pair(t: *mut otlayout.OtTable, k: *mut GposKerning, a: u32, b: u32, out: *mut GposPair) {
+    unsafe {
+        *out = GposPair { adv: 0, ndev: 0, dev: [NO_DEVICE; 4] }
+        var i: usize = 0
+        while i < (*k).lookups.n {
+            let lk: usize = otlayout.ot_lookup(t, (*k).lookups.idx[i] as u32)
+            if lk != 0 {
+                pair_lookup(t, lk, a, b, out)
+            }
+            i = i + 1
+        }
+    }
+}
+
+// The single adjustment of all chosen lookups for one glyph.
+#[no_gc]
+fn gpos_single(t: *mut otlayout.OtTable, k: *mut GposKerning, gid: u32, out: *mut GposSingle) {
+    unsafe {
+        *out = GposSingle { adv: 0, place: 0, adv_dev: NO_DEVICE, place_dev: NO_DEVICE }
+        if (*k).has_single == 0 as u32 {
+            return
+        }
+        var i: usize = 0
+        while i < (*k).lookups.n {
+            let lk: usize = otlayout.ot_lookup(t, (*k).lookups.idx[i] as u32)
+            if lk != 0 {
+                single_lookup(t, lk, gid, out)
+            }
+            i = i + 1
+        }
+    }
+}

@@ -18,11 +18,11 @@
 //
 // ============================================================ WHAT IS READ
 //
-//   ScriptList    the script `arab`, its DefaultLangSys (languages are
-//                 not distinguished -- a surface does not know whether
-//                 a word is Urdu or Arabic)
-//   FeatureList   isol, fina, init, medi, rlig, liga and the required
-//                 feature of the LangSys
+//   selection     script, language and feature tags, with FeatureVariations
+//                 and the required feature (lib/font/otlayout.fi).
+//                 `gsub_init` asks the Arabic features of the script `arab`
+//                 with its default language (a surface does not know whether
+//                 a word is Urdu or Arabic); `gsub_init_features` asks any.
 //   LookupList    type 1 (single substitution, format 1 and 2), type 4
 //                 (ligature) and type 7 (the extension that points to one of
 //                 the two)
@@ -67,16 +67,18 @@
 //                 context lookup shifts the outer records and the end too.
 //
 // WHAT IS NOT READ, and it is said here instead of silently missing: GPOS
-// (the position of the vowel signs). How vowel signs nevertheless end up in
-// the right place is stated in lib/fui/painter.fi at the bidi path.
+// mark positioning (the position of the vowel signs; lib/font/gpos.fi reads
+// kerning only). How vowel signs nevertheless end up in the right place is
+// stated in lib/fui/painter.fi at the bidi path.
 //
 // No allocation, no copy of the table: everything is read with every question
 // from the octets of the font, exactly as in ttf.fi. `gsub_init`
 // remembers only WHICH lookups apply for which feature.
 import font.ttf
+import font.otlayout
 
 export {
-    Gsub, gsub_new, gsub_init, gsub_ok, gsub_count,
+    Gsub, gsub_new, gsub_init, gsub_init_features, gsub_set_coords, gsub_ok, gsub_count,
     gsub_lookup_index, gsub_lookup_mask, gsub_lookup_type,
     gsub_lookup_ignores_marks, gsub_single, gsub_ligature,
     gsub_is_mark, gsub_context, gsub_act_count, gsub_act_pos,
@@ -106,9 +108,8 @@ const F_LIGA: u32 = 32
 const F_RQD: u32 = 64
 const F_CCMP: u32 = 128
 
-// This many lookups `gsub_init` remembers at most. DejaVu Sans needs
-// nine for `arab`.
-const MAX_LOOKUPS: usize = 48
+// The size of the lookup selection (otlayout.OT_MAX_LOOKUPS).
+const MAX_LOOKUPS: usize = 96
 
 // The table of EXTRA glyphs (see `gsub_x_insert`) holds this many entries.
 const MAX_EXTRA: usize = 64
@@ -127,9 +128,9 @@ struct Gsub {
     base: usize, // start of the GSUB table in the file
     lookups: usize, // start of the LookupList
     classdef: usize, // start of the glyph classes in GDEF, 0 = none
-    n: usize,
-    idx: [u16; 48], // Lookup-Nummern, aufsteigend (= Anwendungsfolge)
-    mask: [u32; 48], // which features they apply to
+    set: otlayout.OtLookups, // the chosen lookups, masks = F_*
+    coords: u64, // normalised variation coordinates ([i64]), 0 = default instance
+    ncoords: usize,
     // Scratch of gsub_context (the question parameters and the answer).
     c_gids: u64,
     c_skip: u64,
@@ -171,8 +172,7 @@ const MAX_ELOG: usize = 128
 #[no_gc]
 fn gsub_new() -> Gsub {
     return Gsub {
-        ok: 0, base: 0, lookups: 0, classdef: 0, n: 0,
-        idx: [0; 48], mask: [0; 48],
+        ok: 0, base: 0, lookups: 0, classdef: 0, set: otlayout.ot_lookups_none(), coords: 0, ncoords: 0,
         c_gids: 0, c_skip: 0, c_n: 0, c_ign: 0, c_mode: 0, c_st: 0,
         c_cdb: 0, c_cdi: 0, c_cda: 0, ipos: [0; 16],
         act_pos: [0; 8], act_li: [0; 8], nact: 0,
@@ -186,19 +186,19 @@ fn gsub_new() -> Gsub {
 fn gsub_ok(g: *mut Gsub) -> bool { unsafe { return (*g).ok != 0 } }
 
 #[no_gc]
-fn gsub_count(g: *mut Gsub) -> usize { unsafe { return (*g).n } }
+fn gsub_count(g: *mut Gsub) -> usize { unsafe { return (*g).set.n } }
 
 #[no_gc]
 fn gsub_lookup_index(g: *mut Gsub, k: usize) -> u32 {
     unsafe {
-        return (*g).idx[k] as u32
+        return (*g).set.idx[k] as u32
     }
 }
 
 #[no_gc]
 fn gsub_lookup_mask(g: *mut Gsub, k: usize) -> u32 {
     unsafe {
-        return (*g).mask[k]
+        return (*g).set.mask[k]
     }
 }
 
@@ -207,144 +207,34 @@ fn u16at(f: *mut ttf.Font, off: usize) -> u32 {
     return ttf.font_u16(f, off)
 }
 
+// The GSUB table as the shared layout reader sees it.
 #[no_gc]
-fn tag_is(f: *mut ttf.Font, off: usize, a: u32, b: u32, c: u32,
-    d: u32) -> bool {
-    return u16at(f, off) == (a << 8 | b) && u16at(f, off + 2) == (c << 8 | d)
+fn table_of(f: *mut ttf.Font, base: usize) -> otlayout.OtTable {
+    return otlayout.ot_table(ttf.font_data_ptr(f, 0), ttf.font_data_len(f), base)
 }
 
-// Which feature bit does the entry at `rec` have (tag in four octets)?
+// GDEF glyph classes, for IgnoreMarks. Without them no glyph counts as a
+// mark -- then a ligature matches only without a vowel in between.
 #[no_gc]
-fn feature_bit(f: *mut ttf.Font, rec: usize) -> u32 {
-    if tag_is(f, rec, 105, 115, 111, 108) { return F_ISOL } // isol
-    if tag_is(f, rec, 102, 105, 110, 97) { return F_FINA } // fina
-    if tag_is(f, rec, 105, 110, 105, 116) { return F_INIT } // init
-    if tag_is(f, rec, 109, 101, 100, 105) { return F_MEDI } // medi
-    if tag_is(f, rec, 114, 108, 105, 103) { return F_RLIG } // rlig
-    if tag_is(f, rec, 108, 105, 103, 97) { return F_LIGA } // liga
-    if tag_is(f, rec, 99, 99, 109, 112) { return F_CCMP } // ccmp
-    return 0
-}
-
-// Take up a lookup with feature `bit`; the list stays sorted
-// ascending, a second feature for the same lookup is OR-ed in.
-#[no_gc]
-fn add_lookup(g: *mut Gsub, li: u32, bit: u32) {
-    unsafe {
-        var k: usize = 0
-        while k < (*g).n {
-            if (*g).idx[k] as u32 == li {
-                (*g).mask[k] = (*g).mask[k] | bit
-                return
-            }
-            k = k + 1
-        }
-        if (*g).n >= MAX_LOOKUPS {
-            return
-        }
-        var q: usize = (*g).n
-        while q > 0 && (*g).idx[q - 1] as u32 > li {
-            (*g).idx[q] = (*g).idx[q - 1]
-            (*g).mask[q] = (*g).mask[q - 1]
-            q = q - 1
-        }
-        (*g).idx[q] = li as u16
-        (*g).mask[q] = bit
-        (*g).n = (*g).n + 1
+fn mark_classes(f: *mut ttf.Font) -> usize {
+    var go: usize = 0
+    var gl: usize = 0
+    if !ttf.font_table(f, 71, 68, 69, 70, &go, &gl) { // GDEF
+        return 0
     }
+    let cd: u32 = u16at(f, go + 4)
+    if cd == 0 as u32 {
+        return 0
+    }
+    return go + cd as usize
 }
 
-#[no_gc]
-fn add_feature(f: *mut ttf.Font, g: *mut Gsub, flist: usize, fi: u32,
-    bit: u32) {
-    let nfeat: u32 = u16at(f, flist)
-    if fi >= nfeat {
-        return
-    }
-    let rec: usize = flist + 2 + (fi as usize) * 6
-    let feat: usize = flist + u16at(f, rec + 4) as usize
-    let nl: u32 = u16at(f, feat + 2)
-    var k: u32 = 0
-    while k < nl {
-        add_lookup(g, u16at(f, feat + 4 + (k as usize) * 2), bit)
-        k = k + 1
-    }
-}
-
-// THE LIST OF LOOKUPS FOR THE SCRIPT `arab`. false if the font
-// has no GSUB table or no `arab` in it -- then
-// lib/fui/shape.fi takes the approximation via the presentation forms.
-#[no_gc]
-fn gsub_init(f: *mut ttf.Font, g: *mut Gsub) -> bool {
-    unsafe {
-        (*g).ok = 0
-        (*g).n = 0
-        var o: usize = 0
-        var l: usize = 0
-        if !ttf.font_table(f, 71, 83, 85, 66, &o, &l) { // GSUB
-            return false
-        }
-        (*g).base = o
-        let slist: usize = o + u16at(f, o + 4) as usize
-        let flist: usize = o + u16at(f, o + 6) as usize
-        (*g).lookups = o + u16at(f, o + 8) as usize
-        let ns: u32 = u16at(f, slist)
-        var script: usize = 0
-        var k: u32 = 0
-        while k < ns {
-            let rec: usize = slist + 2 + (k as usize) * 6
-            if tag_is(f, rec, 97, 114, 97, 98) { // arab
-                script = slist + u16at(f, rec + 4) as usize
-            }
-            k = k + 1
-        }
-        if script == 0 {
-            return false
-        }
-        let dls: u32 = u16at(f, script)
-        if dls == 0 as u32 {
-            return false
-        }
-        let ls: usize = script + dls as usize
-        let req: u32 = u16at(f, ls + 2)
-        if req != 0xFFFF as u32 {
-            add_feature(f, g, flist, req, F_RQD)
-        }
-        let nfi: u32 = u16at(f, ls + 4)
-        var j: u32 = 0
-        while j < nfi {
-            let fi: u32 = u16at(f, ls + 6 + (j as usize) * 2)
-            if fi < u16at(f, flist) {
-                let rec2: usize = flist + 2 + (fi as usize) * 6
-                let bit: u32 = feature_bit(f, rec2)
-                if bit != 0 as u32 {
-                    add_feature(f, g, flist, fi, bit)
-                }
-            }
-            j = j + 1
-        }
-        // GDEF, for IgnoreMarks. If it is missing, no glyph counts as a mark --
-        // then a ligature matches only without a vowel in between.
-        (*g).classdef = 0
-        var go: usize = 0
-        var gl: usize = 0
-        if ttf.font_table(f, 71, 68, 69, 70, &go, &gl) { // GDEF
-            let cd: u32 = u16at(f, go + 4)
-            if cd != 0 as u32 {
-                (*g).classdef = go + cd as usize
-            }
-        }
-        (*g).ok = 1
-        return (*g).n > 0
-    }
-}
-
-// Open the GSUB and GDEF tables WITHOUT choosing a script: the lookups can
-// then be asked by number (gsub_li_*, gsub_context_li). false if there is
-// no GSUB.
+// Open the tables and choose no lookup yet.
 #[no_gc]
 fn gsub_open(f: *mut ttf.Font, g: *mut Gsub) -> bool {
     unsafe {
+        (*g).ok = 0
+        (*g).set.n = 0
         var o: usize = 0
         var l: usize = 0
         if !ttf.font_table(f, 71, 83, 85, 66, &o, &l) { // GSUB
@@ -352,17 +242,73 @@ fn gsub_open(f: *mut ttf.Font, g: *mut Gsub) -> bool {
         }
         (*g).base = o
         (*g).lookups = o + u16at(f, o + 8) as usize
-        (*g).classdef = 0
-        var go: usize = 0
-        var gl: usize = 0
-        if ttf.font_table(f, 71, 68, 69, 70, &go, &gl) { // GDEF
-            let cd: u32 = u16at(f, go + 4)
-            if cd != 0 as u32 {
-                (*g).classdef = go + cd as usize
-            }
-        }
+        (*g).classdef = mark_classes(f)
         (*g).ok = 1
         return true
+    }
+}
+
+// Variation coordinates for the FeatureVariations of the next selection.
+#[no_gc]
+fn gsub_set_coords(g: *mut Gsub, coords: u64, ncoords: usize) {
+    unsafe {
+        (*g).coords = coords
+        (*g).ncoords = ncoords
+    }
+}
+
+// The lookups of the features `tags` (bit k of a mask = tags[k]; index 6 is
+// the required feature and must be 0) for one script table and language.
+#[no_gc]
+fn select_in(g: *mut Gsub, t: *mut otlayout.OtTable, script: usize, lang: u32, tags: *mut u32, ntags: usize) -> bool {
+    unsafe {
+        let subst: usize = otlayout.ot_variations(t, (*g).coords as *mut i64, (*g).ncoords)
+        return otlayout.ot_collect(t, script, lang, subst, tags, ntags, F_RQD, &(*g).set)
+    }
+}
+
+// Choose lookups by script, language (0 = default) and feature tags, with
+// HarfBuzz's script fallbacks. false if nothing applies.
+#[no_gc]
+fn gsub_init_features(f: *mut ttf.Font, g: *mut Gsub, script: u32, lang: u32, tags: *mut u32,
+    ntags: usize) -> bool {
+    if !gsub_open(f, g) {
+        return false
+    }
+    unsafe {
+        var t: otlayout.OtTable = table_of(f, (*g).base)
+        let found: bool = select_in(g, &t, otlayout.ot_script(&t, script), lang, tags, ntags)
+        return found && (*g).set.n > 0
+    }
+}
+
+// THE LIST OF LOOKUPS FOR THE SCRIPT `arab`. false if the font has no GSUB
+// table or no `arab` in it (no fallback script: lib/fui/shape.fi then takes
+// the approximation via the presentation forms).
+#[no_gc]
+fn gsub_init(f: *mut ttf.Font, g: *mut Gsub) -> bool {
+    if !gsub_open(f, g) {
+        return false
+    }
+    // in the order of the F_* bits
+    var tags: [u32; 8] = [
+        otlayout.ot_tag(105, 115, 111, 108), // isol
+        otlayout.ot_tag(102, 105, 110, 97), // fina
+        otlayout.ot_tag(105, 110, 105, 116), // init
+        otlayout.ot_tag(109, 101, 100, 105), // medi
+        otlayout.ot_tag(114, 108, 105, 103), // rlig
+        otlayout.ot_tag(108, 105, 103, 97), // liga
+        0, // required feature
+        otlayout.ot_tag(99, 99, 109, 112), // ccmp
+    ]
+    unsafe {
+        var t: otlayout.OtTable = table_of(f, (*g).base)
+        let arab: usize = otlayout.ot_script_exact(&t, otlayout.ot_tag(97, 114, 97, 98))
+        if !select_in(g, &t, arab, 0 as u32, &tags[0], 8) {
+            (*g).ok = 0
+            return false
+        }
+        return (*g).set.n > 0
     }
 }
 
@@ -371,41 +317,8 @@ fn gsub_open(f: *mut ttf.Font, g: *mut Gsub) -> bool {
 // The position of a glyph in a coverage table, -1 if not in it.
 #[no_gc]
 fn coverage(f: *mut ttf.Font, cov: usize, gid: u32) -> i32 {
-    let fmt: u32 = u16at(f, cov)
-    let cnt: usize = u16at(f, cov + 2) as usize
-    var lo: usize = 0
-    var hi: usize = cnt
-    if fmt == 1 as u32 {
-        while lo < hi {
-            let mid: usize = (lo + hi) / 2
-            let v: u32 = u16at(f, cov + 4 + mid * 2)
-            if v == gid {
-                return mid as i32
-            }
-            if v < gid {
-                lo = mid + 1
-            } else {
-                hi = mid
-            }
-        }
-        return 0 - 1
-    }
-    if fmt == 2 as u32 {
-        while lo < hi {
-            let mid: usize = (lo + hi) / 2
-            let r: usize = cov + 4 + mid * 6
-            let s: u32 = u16at(f, r)
-            let e: u32 = u16at(f, r + 2)
-            if gid < s {
-                hi = mid
-            } else if gid > e {
-                lo = mid + 1
-            } else {
-                return (u16at(f, r + 4) + (gid - s)) as i32
-            }
-        }
-    }
-    return 0 - 1
+    var t: otlayout.OtTable = table_of(f, 0)
+    return otlayout.ot_coverage(&t, cov, gid)
 }
 
 // ------------------------------------------------------------ GDEF
@@ -453,7 +366,7 @@ fn gsub_is_mark(f: *mut ttf.Font, g: *mut Gsub, gid: u32) -> bool {
 #[no_gc]
 fn lookup_at(f: *mut ttf.Font, g: *mut Gsub, k: usize) -> usize {
     unsafe {
-        let li: usize = (*g).idx[k] as usize
+        let li: usize = (*g).set.idx[k] as usize
         return (*g).lookups + u16at(f, (*g).lookups + 2 + li * 2) as usize
     }
 }
@@ -910,33 +823,8 @@ fn classdef_of(f: *mut ttf.Font, cd: usize, gid: u32) -> u32 {
     if cd == 0 {
         return 0
     }
-    let fmt: u32 = u16at(f, cd)
-    if fmt == 1 as u32 {
-        let start: u32 = u16at(f, cd + 2)
-        let cnt: u32 = u16at(f, cd + 4)
-        if gid < start || gid >= start + cnt {
-            return 0
-        }
-        return u16at(f, cd + 6 + ((gid - start) as usize) * 2)
-    }
-    if fmt == 2 as u32 {
-        var lo: usize = 0
-        var hi: usize = u16at(f, cd + 2) as usize
-        while lo < hi {
-            let mid: usize = (lo + hi) / 2
-            let r: usize = cd + 4 + mid * 6
-            let s: u32 = u16at(f, r)
-            let e: u32 = u16at(f, r + 2)
-            if gid < s {
-                hi = mid
-            } else if gid > e {
-                lo = mid + 1
-            } else {
-                return u16at(f, r + 4)
-            }
-        }
-    }
-    return 0
+    var t: otlayout.OtTable = table_of(f, 0)
+    return otlayout.ot_class(&t, cd, gid)
 }
 
 #[no_gc]

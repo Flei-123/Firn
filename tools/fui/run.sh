@@ -2217,6 +2217,7 @@ build embolden
 FIRNC="$FIRNC" bash tools/docview/run_cff.sh
 FIRNC="$FIRNC" bash tools/docview/run_faceinfo.sh
 FIRNC="$FIRNC" bash tools/docview/run_colorface.sh
+FIRNC="$FIRNC" bash tools/docview/run_layout.sh
 build synthbold
 "$W/synthbold" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 
