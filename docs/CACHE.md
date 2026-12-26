@@ -73,7 +73,7 @@ Not memoized: the module level phases (inline, guard split, `promote` summary), 
 (programs with fewer than 32 functions, Windows, aarch64), layer 3 outside the built-in x86-64 assembler, variable debug info in layer 2, and nothing at all with a
 PGO profile or `FIRN_PASS_TIMINGS`.
 
-The integrated assembler parses large texts on several threads (`asm_x86/par.rs`, `FIRN_ASM_THREADS`, same pieces as
+The integrated assembler parses function by function on several threads (`asm_x86/par.rs`, `FIRN_ASM_THREADS`, same bytes as
 serial). With it, an executable's text entry `<key>.fc` holds only the link state; the object next to it is all a hit needs.
 
 ### Measured (24.12.2026, release-safe, seconds)
@@ -89,13 +89,24 @@ as rough). "1 line" is the median of three builds after a one-line change.
 
 The goal of 1.5 s for one changed line is not reached. What is left with nearly every function hit (`--timings`):
 
-- `firnc1.fi`, 6.5 s: front end (lex, parse, mono, sema, lower) 2.1 s, assembler and linker 1.8 s, module level
-  optimizer phases and lookups 1.8 s, code generator 0.7 s. Below 1.5 s needs an incremental front end and machine code
-  stored per function.
-- `kmain.fi`, 37 s: the external `as` alone 20 s. The integrated assembler cannot take over yet: it does not know
-  `stac`.
+- `firnc1.fi`, 6.5 s: front end 2.1 s, assembler and linker 1.8 s, module level optimizer phases and lookups 1.8 s,
+  code generator 0.7 s. Below 1.5 s needs an incremental front end.
+- `kmain.fi`, 37 s: the external `as` alone 20 s.
 - Builds that read files or variables at build time (`__include_str` in `lib/fui`) or print `unsafe` warnings (the
   kernel) get no whole build entry ("skip"), so their unchanged build costs as much as a one-line change.
+
+### Back half with assembled functions (26.12.2026, release-safe)
+
+`--timings` phases of a one-line rebuild on a shared 64 core host (load about 40, so read the values as rough).
+
+| Program | assembler + linker before/after | code generator before/after |
+|---|---|---|
+| `bin/firnc1.fi` (median of 5) | about 1.8 / 0.45 s (`ld` alone 0.04 s) | about 0.8 / 0.44 s |
+| OrientOS `kernel/kmain.fi` (2 builds) | 14 to 20 s with `as` / 2.4 to 3.6 s built in | |
+
+Not reached: 0.5 s for both together (about 0.9 s). What is left is serial work over the whole text (panic stack
+table, splitting, symbol and section pass), freeing the module, and rewriting the function cache pack.
+A cold kernel build is not faster with the built-in assembler (37.1 s either way).
 
 ### Switches and proof
 
