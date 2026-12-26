@@ -48,63 +48,21 @@ fn round_rect_grad(z: *mut painter_core.Painter, x: f64, y: f64, w: f64, h: f64,
         }
         painter_path.path_round(&(*z).ra, x, y, w, h, r)
         raster.raster_finish(&(*z).ra)
-        let a: u32 = painter_helpers.mit_alpha(c0)
-        let b: u32 = painter_helpers.mit_alpha(c1)
-        // the length of the box along the direction: t runs 0..1 over it
-        var ax: f64 = dx
-        if ax < 0.0 {
-            ax = 0.0 - ax
-        }
-        var ay: f64 = dy
-        if ay < 0.0 {
-            ay = 0.0 - ay
-        }
-        var span: f64 = w * ax + h * ay
-        if span <= 0.0 {
-            span = 1.0
-        }
-        // the corner the ramp starts in
-        var ox: f64 = x
-        if dx < 0.0 {
-            ox = x + w
-        }
-        var oy: f64 = y
-        if dy < 0.0 {
-            oy = y + h
-        }
+        let ramp: Ramp = ramp_new(x, y, w, h, painter_helpers.mit_alpha(c0), painter_helpers.mit_alpha(c1), dx, dy)
         let cv: *mut canvas.Canvas = painter_core.painter_canvas(z)
         let ra: *mut raster.Raster = &(*z).ra
         let rh: usize = raster.raster_used_y1(ra)
         let rw: usize = raster.raster_used_x1(ra)
-        let rx0: usize = raster.raster_used_x0(ra)
+        let left: usize = wx as usize
+        let top: usize = wy as usize
         var yy: usize = raster.raster_used_y0(ra)
         while yy < rh {
-            let row: u64 = raster.raster_cov_row(ra, yy)
-            let py: f64 = wy + (yy as f64) + 0.5
-            // a ramp that runs straight down has ONE colour per row: mixed
-            // once here, not once per pixel
-            var rowcol: u32 = 0 as u32
-            if dx == 0.0 {
-                rowcol = mix_argb(a, b, clamp01(((py - oy) * dy) / span))
-            }
-            var xx: usize = rx0
+            var xx: usize = raster.raster_used_x0(ra)
             while xx < rw {
-                let v: f64 = *((row + (xx * 8) as u64) as *mut f64)
-                if v > 0.0 {
-                    var col: u32 = rowcol
-                    if dx != 0.0 {
-                        let px: f64 = wx + (xx as f64) + 0.5
-                        col = mix_argb(a, b,
-                            clamp01(((px - ox) * dx + (py - oy) * dy) / span))
-                    }
-                    var cov: f64 = v
-                    if cov > 1.0 {
-                        cov = 1.0
-                    }
-                    canvas.canvas_blend(cv, (wx as usize) + xx, (wy as usize) + yy,
-                        col, cov)
-                }
-                xx = xx + 1
+                let col: u32 = ramp_at(&ramp, left + xx, top + yy)
+                let end: usize = ramp_run(&ramp, left + xx, left + rw, top + yy, col) - left
+                canvas.canvas_fill_raster_part(cv, ra, left, top, yy, xx, end, col)
+                xx = end
             }
             yy = yy + 1
         }
@@ -122,44 +80,96 @@ fn grad_rect(cv: *mut canvas.Canvas, x: f64, y: f64, w: f64, h: f64,
     if !painter_helpers.px_span(cv, x, y, w, h, &x0, &y0, &x1, &y1) {
         return
     }
-    var ax: f64 = dx
-    if ax < 0.0 {
-        ax = 0.0 - ax
-    }
-    var ay: f64 = dy
-    if ay < 0.0 {
-        ay = 0.0 - ay
-    }
-    var span: f64 = w * ax + h * ay
-    if span <= 0.0 {
-        span = 1.0
-    }
-    var ox: f64 = x
-    if dx < 0.0 {
-        ox = x + w
-    }
-    var oy: f64 = y
-    if dy < 0.0 {
-        oy = y + h
-    }
+    let ramp: Ramp = ramp_new(x, y, w, h, a, b, dx, dy)
     var yy: usize = y0
     while yy < y1 {
-        let py: f64 = (yy as f64) + 0.5
-        if dx == 0.0 {
-            let col: u32 = mix_argb(a, b, clamp01(((py - oy) * dy) / span))
-            canvas.canvas_fill_rect(cv, x0 as f64, yy as f64, x1 as f64,
-                (yy + 1) as f64, col)
-        } else {
-            var xx: usize = x0
-            while xx < x1 {
-                let px: f64 = (xx as f64) + 0.5
-                canvas.canvas_blend(cv, xx, yy, mix_argb(a, b,
-                        clamp01(((px - ox) * dx + (py - oy) * dy) / span)), 1.0)
-                xx = xx + 1
-            }
+        var xx: usize = x0
+        while xx < x1 {
+            let col: u32 = ramp_at(&ramp, xx, yy)
+            let end: usize = ramp_run(&ramp, xx, x1, yy, col)
+            canvas.canvas_fill_rect(cv, xx as f64, yy as f64, end as f64, (yy + 1) as f64, col)
+            xx = end
         }
         yy = yy + 1
     }
+}
+
+// The colours of a box along a direction.
+struct Ramp {
+    a: u32,
+    b: u32,
+    ox: f64, // the corner the ramp starts in
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    span: f64, // the length of the box along the direction: t runs 0..1 over it
+}
+
+fn ramp_new(x: f64, y: f64, w: f64, h: f64, a: u32, b: u32, dx: f64, dy: f64) -> Ramp {
+    var r: Ramp = Ramp { a: a, b: b, ox: x, oy: y, dx: dx, dy: dy, span: 0.0 }
+    var ax: f64 = dx
+    if dx < 0.0 {
+        ax = 0.0 - dx
+        r.ox = x + w
+    }
+    var ay: f64 = dy
+    if dy < 0.0 {
+        ay = 0.0 - dy
+        r.oy = y + h
+    }
+    r.span = w * ax + h * ay
+    if r.span <= 0.0 {
+        r.span = 1.0
+    }
+    return r
+}
+
+// The colour of a canvas pixel, taken at its middle.
+fn ramp_at(r: *mut Ramp, x: usize, y: usize) -> u32 {
+    unsafe {
+        let px: f64 = (x as f64) + 0.5
+        let py: f64 = (y as f64) + 0.5
+        return mix_argb((*r).a, (*r).b, clamp01(((px - (*r).ox) * (*r).dx + (py - (*r).oy) * (*r).dy) / (*r).span))
+    }
+}
+
+const RUN_STEP: usize = 32
+
+// The first pixel after x that has another colour than `col`, x1 at most. Every channel only rises or only falls along a row, so two
+// equal ends mean an equal stretch: a large soft gradient asks for a colour a few times per run instead of once per pixel.
+fn ramp_run(r: *mut Ramp, x: usize, x1: usize, y: usize, col: u32) -> usize {
+    unsafe {
+        if (*r).dx == 0.0 {
+            return x1
+        }
+    }
+    var same: usize = x
+    while same + 1 < x1 {
+        var far: usize = same + RUN_STEP
+        if far >= x1 {
+            far = x1 - 1
+        }
+        if ramp_at(r, far, y) != col {
+            return ramp_edge(r, same, far, y, col)
+        }
+        same = far
+    }
+    return x1
+}
+
+// Between `same`, which has the colour, and `far`, which has not: the first pixel without it.
+fn ramp_edge(r: *mut Ramp, same: usize, far: usize, y: usize, col: u32) -> usize {
+    var lo: usize = same
+    var hi: usize = far
+    while hi - lo > 1 {
+        let mid: usize = (lo + hi) / 2
+        if ramp_at(r, mid, y) == col {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return hi
 }
 
 fn clamp01(t: f64) -> f64 {

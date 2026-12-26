@@ -12,7 +12,7 @@ pinned toolchains of Certus and OrientOS keep seeing one API.
 | painter_path | round-rectangle outlines into the rasteriser |
 | painter_window | raster window, clip cut, corner band |
 | painter_shapes | rectangles, lines, rounded boxes, rings |
-| painter_gradient | linear gradients |
+| painter_gradient | linear gradients, written in stretches of one colour (gate `gradrun`) |
 | painter_bg_cache | cache of painted page grounds |
 | painter_radial | soft radial lights (CPU and GPU) |
 | painter_run | `TextRun` and its setters |
