@@ -142,6 +142,13 @@ impl Scope<'_> {
                 let non_negative = atoms.entails(env, &Lin::default().add_scaled(&l, -1)?);
                 non_negative.then(|| atoms.unknown("remainder", (0, (k - 1).min(range.1))))
             }
+            // A non-negative value shifted or divided by a constant only shrinks.
+            BinOp::Shr | BinOp::Div => {
+                let k = r.as_constant().filter(|k| *k > 0 && *k < 64)?;
+                let non_negative = atoms.entails(env, &Lin::default().add_scaled(&l, -1)?);
+                let top = if op == BinOp::Shr { range.1 >> k } else { range.1 / k };
+                non_negative.then(|| atoms.unknown("quotient", (0, top)))
+            }
             // `x & mask` with a constant mask lies within it.
             BinOp::And => {
                 let mask = r.as_constant().or(l.as_constant()).filter(|m| *m >= 0)?;

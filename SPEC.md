@@ -3138,3 +3138,15 @@ reaches need not type-check (`Option[Vec[i32]]` is a valid type although some me
 Moving the only owning field out of a local without a `drop` (`return o.val`) ends the local; `unwrap`, `unwrap_or` and `or` of
 an `Option` with a move-only payload end their receiver the same way.
 
+
+## Contracts (`requires`, `ensures`, `#[no_panic]`) — firnc0 only
+
+```
+fn-decl := attr* "fn" name "(" params ")" ["->" type] contract* block
+contract := ("requires" | "ensures") expr
+```
+
+The words are contextual. A condition is a `bool` expression without effects;
+`result` and `old(e)` exist in `ensures`. A condition that is not proven at
+compile time is checked at run time in `dev`, `dev-fast` and `release-safe`;
+one proven false is a compile error. Semantics and limits: docs/CONTRACTS.md.
