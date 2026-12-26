@@ -162,7 +162,7 @@ for stage in $STAGES; do
     # had 64 entries). Without this the endurance run above would prove nothing --
     # it would pass with a server that leaks thread table entries, as long as
     # the leak is not RSS. This is the bug round 76 found.
-    sed 's/^                reap(base)$//' demos/mcserver/main.fi > "$W/noreap.fi"
+    sed 's/^ *reap(base)$//' demos/mcserver/main.fi > "$W/noreap.fi"
     cp demos/mcserver/proto.fi demos/mcserver/registry.fi demos/mcserver/world.fi "$W/"
     if $FIRNC $opt -o "$W/noreap" "$W/noreap.fi" 2>"$W/err"; then
         "$W/noreap" 0 1 60 > "$W/noreap.log" 2>&1 &
@@ -188,7 +188,7 @@ for stage in $STAGES; do
     fi
 
     # COUNTER-CHECK B: without the `bytes_free` the RSS HAS to climb.
-    sed 's/^    bytes.bytes_free(&\(body\|frame\|scratch\|json\))$//' \
+    sed 's/^ *bytes.bytes_free(&\(body\|frame\|scratch\|json\))$//' \
         demos/mcserver/main.fi > "$W/leak.fi"
     if $FIRNC $opt -o "$W/leak" "$W/leak.fi" 2>"$W/err"; then
         "$W/leak" 0 1 60 > "$W/leak.log" 2>&1 &
