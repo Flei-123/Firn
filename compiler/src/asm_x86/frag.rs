@@ -100,6 +100,12 @@ pub(super) fn parse(text: &str, scope: u64, section: usize, last: bool) -> Optio
 
 /// `parse` and fold one function, through the cache when there is one.
 pub(super) fn function(text: &str, memo: Option<&Memo>) -> Option<Asm> {
+    // A table of label distances, not a function: on Windows the runtime's
+    // `.globl` thunks follow the stack table, so it lands between two of them.
+    // Its expressions keep the real label numbers.
+    if text.contains(".uleb128") {
+        return parse(text, Memo::key(text) as u64, SEC_TEXT, false);
+    }
     let (local, real) = normalize(text);
     let key = Memo::key(&local);
     let scope = key as u64;
@@ -205,6 +211,13 @@ pub(crate) fn storable(a: &Asm) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_between_two_functions_keeps_its_labels() {
+        let text = ".globl f\nf:\n.Lstk7:\n    ret\n.Lstk8:\n.section .rodata\n    .uleb128 .Lstk8 - .Lstk7\n";
+        let done = function(text, None).expect("parses").finish().expect("finds both labels");
+        assert_eq!(done.sections[crate::asm_x86::SEC_RODATA].bytes, [1]);
+    }
 
     #[test]
     fn numbered_labels_are_counted_per_function_and_restored() {
