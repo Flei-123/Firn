@@ -1641,7 +1641,6 @@ fn run(opts: &Options) -> i32 {
 
     // The assembler works on the text alone and is the last memory peak.
     drop(module);
-    fncache::close();
     heaptrim::release_free_pages();
     tm.mark("codegen");
     let mut slot = None;
@@ -1660,7 +1659,10 @@ fn run(opts: &Options) -> i32 {
         }
     }
     let link = buildcache::LinkInfo::capture();
-    finish(opts, path, target_out_manifest, Some(&asm), None, &link, slot.as_ref(), &mut tm)
+    let status = finish(opts, path, target_out_manifest, Some(&asm), None, &link, slot.as_ref(), &mut tm);
+    // The assembler is the last user of the function cache.
+    fncache::close();
+    status
 }
 
 fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>, dir: &PathBuf, key: &str) -> Option<i32> {

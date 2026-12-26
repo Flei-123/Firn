@@ -51,14 +51,15 @@ Measured (release firnc, `--opt-level=release-safe`, busy host, `bash tools/cach
 ## Function cache
 
 The entries above are all or nothing: one changed line used to be a full rebuild. The function cache (`compiler/src/fncache/`)
-remembers the two per function steps that dominate such a rebuild, so only the functions that really changed are
-optimized and emitted again. It works together with the whole build cache, and also where that one is off (`--timings`,
+remembers the three per function steps that dominate such a rebuild, so only the functions that really changed are
+optimized, emitted and assembled again. It works together with the whole build cache, and also where that one is off (`--timings`,
 hidden build inputs): its keys hold the functions themselves.
 
 | Layer | What is stored | Key besides the context |
 |---|---|---|
 | 1 `opt_memo.rs` | the body after `opt::optimize_func` and after the late chain (`opt_late.rs`), the statistics, the "did not settle" and `ivsr` marks | the FIR of the input body; for each name it calls or addresses: length getter offset, immutable static size, "address is taken" |
 | 2 `cg_memo.rs` | the x86-64 text of one function with its local float constants, panic messages and label counts (`parcodegen.rs` renumbers them when it puts the file together); the frame size asked for the recursion budget | the FIR after phi elimination; symbol name of every mentioned function, its source line; checked mode, collector, stack guard, panic handler |
+| 3 `asm_memo.rs` | one function parsed, its own jumps settled, as runs of bytes with relocations, labels and line positions (`asm_x86/fold.rs`, `frag.rs`) | the assembler text of the function, program wide label numbers (panic messages, float pool, stack table) counted per function |
 
 The context is a digest of the compiler binary, working directory, command line (without `-o`), `FIRN*` environment,
 package manifests, `OptConfig`, target switches and profile. Why this is exact without a dependency graph: when callee G
@@ -69,7 +70,7 @@ file and a rename. A build writes back only the entries it used or added, so it 
 covers it. Every entry carries a checksum over key and payload: a damaged, truncated or foreign entry is a miss.
 
 Not memoized: the module level phases (inline, guard split, `promote` summary), layer 2 on the serial code generator
-(programs with fewer than 32 functions, Windows, aarch64), variable debug info in layer 2, and nothing at all with a
+(programs with fewer than 32 functions, Windows, aarch64), layer 3 outside the built-in x86-64 assembler, variable debug info in layer 2, and nothing at all with a
 PGO profile or `FIRN_PASS_TIMINGS`.
 
 The integrated assembler parses large texts on several threads (`asm_x86/par.rs`, `FIRN_ASM_THREADS`, same pieces as
@@ -100,7 +101,7 @@ The goal of 1.5 s for one changed line is not reached. What is left with nearly 
 
 `--no-cache`, `FIRN_NO_CACHE`, `FIRN_CACHE_DIR`, `FIRN_CACHE_MAX_MB` stay valid. `FIRN_FNCACHE=0` switches both layers off,
 `FIRN_FNCACHE_VERIFY=1` recomputes on every hit and aborts on any difference, `FIRN_CACHE_LOG=1` prints
-`cache: fn opt hit=<n> miss=<m>` and the same for `cg`.
+`cache: fn opt hit=<n> miss=<m>` and the same for `cg` and `asm`.
 
 `bash tools/cache/run_fn.sh`: cold, one-line change, verify, asm and object output, aarch64, switches, damaged, truncated
 and foreign files, eight parallel builds; every output byte identical to `--no-cache`.

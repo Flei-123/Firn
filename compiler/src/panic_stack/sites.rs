@@ -45,10 +45,17 @@ pub(super) struct Symbols {
     pub(super) thread_entry: String,
 }
 
-pub(super) fn scan(lines: &[&str], arch: Arch, syms: &Symbols, is_function: &dyn Fn(&str) -> bool) -> Vec<Function> {
+/// The functions that start in `range`; site lines are indices into `lines`.
+pub(super) fn scan(
+    lines: &[&str],
+    range: std::ops::Range<usize>,
+    arch: Arch,
+    syms: &Symbols,
+    is_function: &dyn Fn(&str) -> bool,
+) -> Vec<Function> {
     let mut out: Vec<Function> = Vec::new();
     let mut pos = Pos::default();
-    for (i, line) in lines.iter().enumerate() {
+    for (i, line) in lines.iter().enumerate().take(range.end).skip(range.start) {
         let t = line.trim();
         if let Some(label) = t.strip_suffix(':').filter(|l| is_function(l)) {
             pos = Pos::default();
@@ -139,7 +146,7 @@ mod tests {
         let asm = "f:\n    push rbp\n    mov rbp, rsp\n    .loc 1 4 2 discriminator 3\n    call g\n    jmp .Lpanic_index\n\
                    g:\n    push rax\n    push rbx\n.Lg__bb0:\n    call rax\n    call .Llocal\n    call _F0.__thread_entry\n";
         let lines: Vec<&str> = asm.lines().collect();
-        let fs = scan(&lines, Arch::X86_64, &syms(), &|l| l == "f" || l == "g");
+        let fs = scan(&lines, 0..lines.len(), Arch::X86_64, &syms(), &|l| l == "f" || l == "g");
         assert_eq!((fs[0].frame, fs[1].frame), (0, 3));
         assert_eq!(fs[0].sites[0].kind, Kind::Direct("g".to_string()));
         assert_eq!((&fs[0].sites[1].kind, fs[0].sites[1].pos), (&Kind::Panic, Pos { file: 1, line: 4, inl: 3 }));
@@ -151,7 +158,7 @@ mod tests {
     fn an_aarch64_call_carries_its_position() {
         let asm = "f:\n    ret\n    blr x9 // @2 7 0\n";
         let lines: Vec<&str> = asm.lines().collect();
-        let fs = scan(&lines, Arch::Aarch64, &syms(), &|l| l == "f");
+        let fs = scan(&lines, 0..lines.len(), Arch::Aarch64, &syms(), &|l| l == "f");
         assert_eq!((fs[0].frame, fs[0].sites[0].pos), (1, Pos { file: 2, line: 7, inl: 0 }));
     }
 }

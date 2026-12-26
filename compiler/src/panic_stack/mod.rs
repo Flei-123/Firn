@@ -5,6 +5,7 @@
 //! and writes the table the unwinder in `panic_stack/README.md` reads. The hot path does
 //! not change by one octet.
 
+mod ranges;
 mod sites;
 mod table;
 
@@ -53,14 +54,18 @@ impl Stack {
 /// Rewrites `text` (all functions of the object, in one section) and returns
 /// the table, or `None` when this program has no panic to trace.
 pub(crate) fn apply(text: &mut String, bodies: &Bodies, arch: Arch) -> Option<Stack> {
-    let out = if wanted() { trace(text, bodies, arch) } else { None };
+    let (rewritten, stack) = match if wanted() { trace(text, bodies, arch) } else { None } {
+        Some((rewritten, stack)) => (Some(rewritten), Some(stack)),
+        None => (None, None),
+    };
+    if let Some(rewritten) = rewritten {
+        *text = rewritten;
+    }
     // COFF gets no line table: the positions were only meant for the table.
     if crate::target::windows() {
-        *text = without_positions(out.as_ref().map_or(text.as_str(), |o| o.0.as_str()));
-    } else if let Some((rewritten, _)) = &out {
-        *text = rewritten.clone();
+        *text = without_positions(text);
     }
-    out.map(|o| o.1)
+    stack
 }
 
 fn without_positions(text: &str) -> String {
@@ -73,7 +78,14 @@ fn trace(text: &str, bodies: &Bodies, arch: Arch) -> Option<(String, Stack)> {
         trace: crate::codegen_x86::label(TRACE_FN),
         thread_entry: crate::codegen_x86::label(crate::thread::ENTRY),
     };
-    let functions = sites::scan(&lines, arch, &syms, &|l| bodies.0.contains_key(l));
+    let starts_function = |line: &str| line.trim().strip_suffix(':').is_some_and(|l| bodies.0.contains_key(l));
+    let ranges = ranges::split(&lines, starts_function);
+    let functions: Vec<Function> = ranges::map(&ranges, |r| {
+        sites::scan(&lines, r, arch, &syms, &|l| bodies.0.contains_key(l))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
     let may_panic = may_panic(&functions)?;
     let files = crate::dwarf::files();
     let mut table = table::Table::new(ANCHOR, &files, crate::panic_rt::words(true).len());
@@ -89,7 +101,9 @@ fn trace(text: &str, bodies: &Bodies, arch: Arch) -> Option<(String, Stack)> {
         }
     }
     let first = functions.first().map(|f| format!("{}:", f.label))?;
-    let rewritten = rewrite(&lines, &edits, &first, arch);
+    let anchor = lines.iter().position(|l| l.trim() == first);
+    let rewritten =
+        ranges::map(&ranges, |r| rewrite(&lines, r, &edits, anchor, arch)).concat();
     let asm = table.asm();
     Some((rewritten, Stack { strings: table.strings.list, table: asm }))
 }
@@ -142,15 +156,19 @@ impl Edit {
     }
 }
 
-fn rewrite(lines: &[&str], edits: &HashMap<usize, (Edit, String)>, first: &str, arch: Arch) -> String {
+fn rewrite(
+    lines: &[&str],
+    range: std::ops::Range<usize>,
+    edits: &HashMap<usize, (Edit, String)>,
+    anchor: Option<usize>,
+    arch: Arch,
+) -> String {
     let a64 = arch == Arch::Aarch64;
     let mut out = String::new();
-    let mut anchored = false;
-    for (i, line) in lines.iter().enumerate() {
-        if !anchored && line.trim() == first {
+    for (i, line) in lines.iter().enumerate().take(range.end).skip(range.start) {
+        if anchor == Some(i) {
             out.push_str(ANCHOR);
             out.push_str(":\n");
-            anchored = true;
         }
         let Some((kind, label)) = edits.get(&i) else {
             out.push_str(line);

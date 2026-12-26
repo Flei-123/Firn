@@ -7,6 +7,7 @@
 //! exact because a key holds the whole input of the step: the function itself,
 //! the build identity and every program wide fact the step asks about it.
 
+pub(crate) mod asm_memo;
 pub(crate) mod cg_memo;
 mod fir_codec;
 pub(crate) mod opt_memo;
@@ -45,6 +46,7 @@ pub(crate) struct Session {
     verify: bool,
     opt: Counters,
     cg: Counters,
+    asm: Counters,
 }
 
 fn switched_on(var: &str) -> bool {
@@ -84,6 +86,7 @@ pub(crate) fn open(dir: &Path, identity: String, cfg: &OptConfig) {
         verify: switched_on("FIRN_FNCACHE_VERIFY"),
         opt: Counters::default(),
         cg: Counters::default(),
+        asm: Counters::default(),
     };
     if let Ok(mut s) = SESSION.write() {
         *s = Some(Arc::new(session));
@@ -104,6 +107,7 @@ pub(crate) fn close() {
     let Some(session) = SESSION.write().ok().and_then(|mut s| s.take()) else { return };
     session.opt.report("opt");
     session.cg.report("cg");
+    session.asm.report("asm");
     session.pack.save();
 }
 

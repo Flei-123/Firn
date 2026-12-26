@@ -8,6 +8,7 @@ runs outside the panic path.
 - `mod.rs` (entry, called by `codegen_x86::emit` and `codegen_a64::emit`), `sites.rs` (reads the assembler text),
   `table.rs` (writes the table). Positions of inlined code: `../inline_sites.rs`. The inline chain reaches
   `sites.rs` as the DWARF discriminator of `.loc`, which is written only when a table is built.
+- `ranges.rs`: the text in ranges of whole functions; `sites.rs` and the rewrite run over them in parallel.
 - Unwinders: `lib/firnc1/panicstack_x86.s` (both compilers, also Windows), `unwind_a64.s` (firnc0).
 - firnc1 writes the same format in `lib/firnc1/panicstack.fi`.
 - Library panics call `rt.panic_trace()` (`lib/std/rt.fi`), an empty function the compiler redirects to

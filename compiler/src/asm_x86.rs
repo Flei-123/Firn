@@ -53,7 +53,14 @@ use crate::asm_dwarf::{self, DebugParams, DebugSyms, LineEntry, SourceFile};
 use crate::x86enc::{self as E, Buf, Inst, Mem, Opnd};
 use crate::fx::{HashMap, HashSet};
 
+mod fold;
+mod frag;
+mod layout;
 mod par;
+mod system;
+mod vector;
+pub(crate) use frag::storable;
+use layout::{br_len, encode_rel};
 
 // ===========================================================================
 // Result
@@ -140,6 +147,8 @@ enum Piece {
     Loc { file: u32, line: u32, col: u32 },
     /// `.uleb128`, `len` octets of it so far.
     Uleb { value: crate::asm_uleb::Uleb, len: u8 },
+    /// A folded stretch of one function (`fold.rs`).
+    Run(Box<fold::Run>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,7 +174,7 @@ struct PendReloc {
 // ===========================================================================
 
 /// Internal name of the `count`th numeric label `n:` of a parser.
-fn numeric_label(n: u32, scope: usize, count: u32) -> String {
+fn numeric_label(n: u32, scope: u64, count: u32) -> String {
     format!("\u{1}L{}\u{2}{}.{}", n, scope, count)
 }
 
@@ -177,7 +186,7 @@ pub struct Asm {
     /// Counter for the numeric labels (`1:` ... `jnz 1f`).
     numeric: HashMap<u32, u32>,
     /// Which part of a split text this is (`par.rs`): keeps numeric labels apart.
-    scope: usize,
+    scope: u64,
     /// Forward references still waiting and backward references to nothing.
     numeric_open: HashSet<u32>,
     numeric_missing: bool,
@@ -260,6 +269,11 @@ impl Asm {
                 b'#' if !in_str => {
                     s = &raw[..i];
                     break;
+                }
+                // As in `as`: a second statement on the same line.
+                b';' if !in_str => {
+                    self.line(&raw[..i])?;
+                    return self.line(&raw[i + 1..]);
                 }
                 _ => {}
             }
@@ -741,6 +755,14 @@ impl Asm {
         let mut syms: Vec<(String, i64, u32)> = Vec::new();
         let mut p = |o: &str, want: u16| -> Result<Opnd, String> { parse_operand(o, want, &mut syms) };
 
+        if let Some(i) = system::instruction(m, ops, &mut |o| p(o, 64)) {
+            return i.map(|i| (i, syms));
+        }
+
+        if let Some(i) = vector::instruction(m, ops, &mut |o| p(o, 64)) {
+            return i.map(|i| (i, syms));
+        }
+
         // Prefix instructions without operands: `rep movsb`, `rep stosb`
         if let Some(r) = m.strip_prefix("rep ") {
             let i = match r {
@@ -752,6 +774,12 @@ impl Asm {
                 "stosw" => Inst::RepString(&[0xF3, 0x66, 0xAB]),
                 "stosd" => Inst::RepString(&[0xF3, 0xAB]),
                 "stosq" => Inst::RepString(&[0xF3, 0x48, 0xAB]),
+                "insb" => Inst::RepString(&[0xF3, 0x6C]),
+                "insw" => Inst::RepString(&[0x66, 0xF3, 0x6D]),
+                "insd" => Inst::RepString(&[0xF3, 0x6D]),
+                "outsb" => Inst::RepString(&[0xF3, 0x6E]),
+                "outsw" => Inst::RepString(&[0x66, 0xF3, 0x6F]),
+                "outsd" => Inst::RepString(&[0xF3, 0x6F]),
                 other => return Err(self.err(format!("rep {}", other))),
             };
             return Ok((i, syms));
@@ -1073,322 +1101,8 @@ impl Asm {
     // Resolving: labels, relaxation, relocations
     // -----------------------------------------------------------------
 
-    /// Computes lengths and offsets until nothing changes any more, and
-    /// builds the finished sections from them.
-    pub fn finish(mut self) -> Result<Assembled, String> {
-        // Which names are global?
-        let mut is_global: HashMap<&str, ()> = HashMap::default();
-        for g in &self.globals {
-            is_global.insert(g.as_str(), ());
-        }
-
-        // --- fixed point of the relaxation ----------------------------
-        // `as` starts short and only lets jumps grow. That makes the fixed
-        // point unique and it is reached in a few passes.
-        let mut offsets: [Vec<u64>; N_SEC] = Default::default();
-        let mut labels: HashMap<String, (usize, u64)> = HashMap::default();
-        for _round in 0..64 {
-            // 1. offsets from the current lengths
-            labels.clear();
-            for sec in 0..N_SEC {
-                let mut off = 0u64;
-                let mut v = Vec::with_capacity(self.pieces[sec].len());
-                for p in &self.pieces[sec] {
-                    v.push(off);
-                    match p {
-                        Piece::Fixed { bytes, .. } => off += bytes.len() as u64,
-                        Piece::Branch { kind, long, .. } => {
-                            off += br_len(*kind, *long) as u64
-                        }
-                        Piece::Align { n } => {
-                            let r = off % n;
-                            if r != 0 {
-                                off += n - r;
-                            }
-                        }
-                        Piece::Label { name } => {
-                            labels.insert(name.clone(), (sec, off));
-                        }
-                        Piece::Loc { .. } => {}
-                        Piece::Uleb { len, .. } => off += *len as u64,
-                    }
-                }
-                offsets[sec] = v;
-            }
-            // 2. check the jumps
-            let mut changed = false;
-            for sec in 0..N_SEC {
-                for idx in 0..self.pieces[sec].len() {
-                    let (kind, tname, long) = match &self.pieces[sec][idx] {
-                        Piece::Branch { kind, target, long } => {
-                            (*kind, target.name.clone(), *long)
-                        }
-                        _ => continue,
-                    };
-                    if long {
-                        continue;
-                    }
-                    let resolvable = match labels.get(&tname) {
-                        Some((tsec, _)) => {
-                            *tsec == sec
-                                && (kind != BrKind::Call || !is_global.contains_key(tname.as_str()))
-                        }
-                        None => false,
-                    };
-                    if !resolvable {
-                        // extern/global -> always long
-                        self.pieces[sec][idx] = Piece::Branch {
-                            kind,
-                            target: Target { name: tname },
-                            long: true,
-                        };
-                        changed = true;
-                        continue;
-                    }
-                    let here = offsets[sec][idx];
-                    let (_, tgt) = labels[&tname];
-                    let end = here + br_len(kind, false) as u64;
-                    let disp = tgt as i64 - end as i64;
-                    if !(-128..=127).contains(&disp) {
-                        self.pieces[sec][idx] = Piece::Branch {
-                            kind,
-                            target: Target { name: tname },
-                            long: true,
-                        };
-                        changed = true;
-                    }
-                }
-            }
-            for piece in self.pieces.iter_mut().flatten() {
-                if let Piece::Uleb { value, len } = piece {
-                    let needed = crate::asm_uleb::len_of(value.value(&labels)?);
-                    if needed > *len {
-                        *len = needed;
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        // --- symbol table --------------------------------------------
-        // `as` writes the section symbols first, then the local ones, then
-        // the global ones. We need the section symbols anyway: relocations
-        // against local labels go through them.
-        let secnames: [&'static str; N_SEC] =
-            [
-            ".text",
-            ".data",
-            ".rodata",
-            ".note.GNU-stack",
-            ".bss",
-            ".debug_abbrev",
-            ".debug_info",
-            ".idata$2",
-            ".idata$4",
-            ".idata$5",
-            ".idata$6",
-            ".idata$7",
-        ];
-        let mut symbols: Vec<Sym> = Vec::new();
-        let mut symidx: HashMap<String, usize> = HashMap::default();
-        for (i, n) in secnames.iter().enumerate() {
-            if i >= SEC_DEBUG_ABBREV && self.pieces[i].is_empty() {
-                continue;
-            }
-            symidx.insert(format!("\u{3}sec{}", i), symbols.len());
-            symbols.push(Sym {
-                name: (*n).to_string(),
-                section: Some(i),
-                value: 0,
-                global: false,
-                is_section: true,
-            });
-        }
-        for g in &self.globals {
-            if symidx.contains_key(g.as_str()) {
-                continue;
-            }
-            let (sec, val) = match labels.get(g.as_str()) {
-                Some((s, v)) => (Some(*s), *v),
-                None => (None, 0),
-            };
-            symidx.insert(g.clone(), symbols.len());
-            symbols.push(Sym {
-                name: g.clone(),
-                section: sec,
-                value: val,
-                global: true,
-                is_section: false,
-            });
-        }
-
-        // --- write the octets ----------------------------------------
-        let mut sections: Vec<Section> = (0..N_SEC)
-            .map(|i| Section {
-                name: secnames[i],
-                bytes: Vec::new(),
-                relocs: Vec::new(),
-                align: self.aligns[i],
-            })
-            .collect();
-
-        let mut lines: Vec<LineEntry> = Vec::new();
-        for sec in 0..N_SEC {
-            let pieces = std::mem::take(&mut self.pieces[sec]);
-            for p in pieces {
-                let base = sections[sec].bytes.len() as u64;
-                match p {
-                    Piece::Label { .. } => {}
-                    Piece::Uleb { value, len } => {
-                        let v = value.value(&labels)?;
-                        crate::asm_uleb::encode(v, len, &mut sections[sec].bytes);
-                    }
-                    Piece::Loc { file, line, col } => {
-                        if sec != SEC_TEXT || line == 0 {
-                            continue;
-                        }
-                        lines.push(LineEntry { addr: base, file, line, col });
-                    }
-                    Piece::Align { n } => {
-                        let r = base % n;
-                        if r != 0 {
-                            let pad = (n - r) as usize;
-                            if sec == SEC_TEXT {
-                                push_nops(&mut sections[sec].bytes, pad);
-                            } else {
-                                sections[sec].bytes.extend(std::iter::repeat(0u8).take(pad));
-                            }
-                        }
-                    }
-                    Piece::Fixed { bytes, relocs } => {
-                        sections[sec].bytes.extend_from_slice(&bytes);
-                        for r in relocs {
-                            let (si, extra) = sym_for(
-                                &r.name,
-                                &labels,
-                                &is_global,
-                                &mut symbols,
-                                &mut symidx,
-                            );
-                            sections[sec].relocs.push(Reloc {
-                                offset: base + r.at as u64,
-                                sym: si,
-                                kind: r.kind,
-                                addend: r.addend + extra,
-                            });
-                        }
-                    }
-                    Piece::Branch { kind, target, long } => {
-                        let resolvable = match labels.get(&target.name) {
-                            Some((tsec, _)) => {
-                                *tsec == sec
-                                    && (kind != BrKind::Call
-                                        || !is_global.contains_key(target.name.as_str()))
-                            }
-                            None => false,
-                        };
-                        let mut buf = Buf::new();
-                        if resolvable {
-                            let (_, tgt) = labels[&target.name];
-                            let end = base + br_len(kind, long) as u64;
-                            let disp = tgt as i64 - end as i64;
-                            let o = Opnd::Rel { disp, fix: None, short: !long };
-                            let inst = match kind {
-                                BrKind::Jmp => Inst::Jmp(o),
-                                BrKind::Call => Inst::Call(o),
-                                BrKind::Jcc(cc) => Inst::Jcc { cc, target: o },
-                            };
-                            E::encode(&mut buf, &inst)?;
-                            sections[sec].bytes.extend_from_slice(&buf.code);
-                        } else {
-                            let o = Opnd::Rel { disp: 0, fix: Some(0), short: false };
-                            let inst = match kind {
-                                BrKind::Jmp => Inst::Jmp(o),
-                                BrKind::Call => Inst::Call(o),
-                                BrKind::Jcc(cc) => Inst::Jcc { cc, target: o },
-                            };
-                            E::encode(&mut buf, &inst)?;
-                            let f = buf.fixups[0];
-                            sections[sec].bytes.extend_from_slice(&buf.code);
-                            let (si, extra) = sym_for(
-                                &target.name,
-                                &labels,
-                                &is_global,
-                                &mut symbols,
-                                &mut symidx,
-                            );
-                            // jump/call to a symbol: PLT32, addend -4.
-                            sections[sec].relocs.push(Reloc {
-                                offset: base + f.at as u64,
-                                sym: si,
-                                kind: R_X86_64_PLT32,
-                                addend: extra - 4,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(Assembled { sections, symbols, files: std::mem::take(&mut self.files), lines })
-    }
 }
 
-/// Finds (or creates) the symbol a relocation runs against.
-///
-/// The rule `as` applies is in here: a **local** label gets no row of its own
-/// in the symbol table; the relocation runs against the **section symbol**
-/// and the label's offset moves into the addend. A **global** symbol stands
-/// for itself.
-fn sym_for(
-    name: &str,
-    labels: &HashMap<String, (usize, u64)>,
-    is_global: &HashMap<&str, ()>,
-    symbols: &mut Vec<Sym>,
-    symidx: &mut HashMap<String, usize>,
-) -> (usize, i64) {
-    if is_global.contains_key(name) {
-        if let Some(i) = symidx.get(name) {
-            return (*i, 0);
-        }
-    }
-    if let Some((sec, off)) = labels.get(name) {
-        if !is_global.contains_key(name) {
-            let key = format!("\u{3}sec{}", sec);
-            return (symidx[&key], *off as i64);
-        }
-        let i = *symidx.get(name).unwrap();
-        let _ = off;
-        return (i, 0);
-    }
-    // unknown → external symbol
-    if let Some(i) = symidx.get(name) {
-        return (*i, 0);
-    }
-    let i = symbols.len();
-    symidx.insert(name.to_string(), i);
-    symbols.push(Sym {
-        name: name.to_string(),
-        section: None,
-        value: 0,
-        global: true,
-        is_section: false,
-    });
-    (i, 0)
-}
-
-fn br_len(kind: BrKind, long: bool) -> usize {
-    match (kind, long) {
-        (BrKind::Call, _) => 5,
-        (BrKind::Jmp, false) => 2,
-        (BrKind::Jmp, true) => 5,
-        (BrKind::Jcc(_), false) => 2,
-        (BrKind::Jcc(_), true) => 6,
-    }
-}
 
 /// Padding in the code section: `as` writes multi-octet `nop`s, not 0x90.
 fn push_nops(out: &mut Vec<u8>, mut n: usize) {
@@ -1927,6 +1641,9 @@ fn sse_table(m: &str) -> Option<(u8, u8, u8, SseForm)> {
         "punpcklbw" => (0x66, 0, 0x60, Rm),
         "punpckhbw" => (0x66, 0, 0x68, Rm),
         "pmullw" => (0x66, 0, 0xD5, Rm),
+        "pmulhuw" => (0x66, 0, 0xE4, Rm),
+        "pmaddwd" => (0x66, 0, 0xF5, Rm),
+        "paddsw" => (0x66, 0, 0xED, Rm),
         "pminub" => (0x66, 0, 0xDA, Rm),
         "pmaxub" => (0x66, 0, 0xDE, Rm),
         "paddusb" => (0x66, 0, 0xDC, Rm),

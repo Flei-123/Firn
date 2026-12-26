@@ -23,11 +23,14 @@ pub(crate) fn parse(text: &str) -> Result<Uleb, String> {
 
 impl Uleb {
     /// `labels` maps a name to (section, offset).
-    pub(crate) fn value(&self, labels: &HashMap<String, (usize, u64)>) -> Result<u64, String> {
+    pub(crate) fn value<K>(&self, labels: &HashMap<K, (usize, u64)>) -> Result<u64, String>
+    where
+        K: std::borrow::Borrow<str> + std::hash::Hash + Eq,
+    {
         match self {
             Uleb::Const(v) => Ok(*v),
             Uleb::Distance { to, from } => {
-                let at = |n: &String| labels.get(n).copied().ok_or_else(|| format!("unknown label '{}'", n));
+                let at = |n: &String| labels.get(n.as_str()).copied().ok_or_else(|| format!("unknown label '{}'", n));
                 let ((ts, to), (fs, from)) = (at(to)?, at(from)?);
                 if ts != fs || to < from {
                     return Err("'.uleb128 A - B' needs B before A in one section".to_string());
