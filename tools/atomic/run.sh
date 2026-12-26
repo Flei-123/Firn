@@ -76,7 +76,7 @@ cat > "$W/nonatomic.fi" <<'EOF'
 fn main() -> i32 {
     var z: u64 = 5
     let p: *mut u64 = &z
-    *p = *p + 7
+    unsafe { *p = *p + 7 }
     if z != 12 {
         return 1
     }

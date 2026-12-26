@@ -31,7 +31,9 @@ def compile_flags(path):
     with open(os.path.join(ROOT, path), errors="replace") as f:
         src = f.read()
     is_test_file = re.search(r"^#\[test\]", src, re.M) and not re.search(r"^fn main", src, re.M)
-    return ["--test"] if is_test_file else ["--emit=asm"]
+    # Windows probes only type-check for their own target.
+    target = ["--target=x86_64-windows"] if os.path.basename(path).startswith("win_") else []
+    return target + (["--test"] if is_test_file else ["--emit=asm"])
 
 
 def is_target(name, dirs):
