@@ -15,18 +15,20 @@ SITE = re.compile(r"^(.*?):(\d+):\d+: warning\[F0450\]: ")
 
 def module_name(path):
     rel = os.path.relpath(path, os.path.join(ROOT, "lib"))
-    # A platform variant has no import path of its own: the loader picks it for the facade name.
-    return rel[: -len(".fi")].removeprefix("@linux" + os.sep).replace(os.sep, ".")
+    return rel[: -len(".fi")].replace(os.sep, ".")
 
 
 def find_sites(path, work, use_extra=False):
     wrapper = os.path.join(work, "m.fi")
+    script = os.path.join(ROOT, "tools/safety/unsafe_wrapper.sh")
+    module = module_name(path)
     with open(wrapper, "w") as f:
-        subprocess.run(["bash", os.path.join(ROOT, "tools/safety/unsafe_wrapper.sh"), module_name(path)], stdout=f, check=True)
+        subprocess.run(["bash", script, module], stdout=f, check=True)
+    target = subprocess.run(["bash", script, "--flags", module], capture_output=True, text=True, check=True).stdout.split()
     env = dict(os.environ, FIRNLIB=os.path.join(ROOT, "lib"))
     out = subprocess.run(
         # Assembly only: many platform modules type-check here but cannot be linked.
-        [FIRNC, "--emit=asm", "--unsafe=warn", "--unsafe-scope=" + os.path.relpath(path, ROOT), wrapper, "-o", os.path.join(work, "m.s")],
+        [FIRNC, *target, "--emit=asm", "--unsafe=warn", "--unsafe-scope=" + os.path.relpath(path, ROOT), wrapper, "-o", os.path.join(work, "m.s")],
         capture_output=True, text=True, env=env,
     )
     lines = set()

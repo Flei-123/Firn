@@ -1,4 +1,24 @@
 #!/usr/bin/env bash
-# usage: unsafe_wrapper.sh <module>  -- prints a program that type-checks the module.
+# usage: unsafe_wrapper.sh <module>           -- prints a program that type-checks the module.
+#        unsafe_wrapper.sh --flags <module>   -- prints the compiler flags it needs.
+# A platform variant (lib/@<os>/x.fi, module "@<os>.x") has no import path of its
+# own: the loader picks it for "x" when the program is built for that target.
 # A method module asked for by name must not be imported twice.
-sed -e "/^import $1\$/d" -e "s/@MODULE@/$1/" "$(dirname "$0")/unsafe_wrapper.fi.in"
+flags=
+if [ "$1" = "--flags" ]; then
+    flags=1
+    shift
+fi
+case "$1" in
+    @android.*) target=--target=x86_64-android ;;
+    @web.*) target=--target=wasm32-browser ;;
+    @windows.*) target=--target=x86_64-windows ;;
+    *) target= ;;
+esac
+if [ -n "$flags" ]; then
+    echo "$target"
+    exit 0
+fi
+module=$1
+case "$module" in @*) module=${module#*.} ;; esac
+sed -e "/^import $module\$/d" -e "s/@MODULE@/$module/" "$(dirname "$0")/unsafe_wrapper.fi.in"

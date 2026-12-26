@@ -20,7 +20,10 @@ audit_module() {
     local module=$1 dir
     dir=$(mktemp -d "$WORK/m.XXXXXX")
     bash "$ROOT/tools/safety/unsafe_wrapper.sh" "$module" >"$dir/m.fi"
-    "$FIRNC" --emit=asm --unsafe=warn "$dir/m.fi" -o "$dir/m.s" >"$dir/log" 2>&1 || echo "$module" >"$dir.broken"
+    # Empty for the host target, so deliberately unquoted below.
+    local target
+    target=$(bash "$ROOT/tools/safety/unsafe_wrapper.sh" --flags "$module")
+    "$FIRNC" $target --emit=asm --unsafe=warn "$dir/m.fi" -o "$dir/m.s" >"$dir/log" 2>&1 || echo "$module" >"$dir.broken"
     grep 'warning\[' "$dir/log" | cut -d' ' -f1 >"$dir.sites"
     rm -rf "$dir"
 }
