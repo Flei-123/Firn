@@ -30,6 +30,9 @@ const SEND_SINKS: &[(&str, &[usize])] = &[
 /// Reference counters without atomics: two threads would lose updates. `Arc` is the shared form.
 const UNSYNCED_COUNTERS: &[&str] = &["RefCount__", "WeakRef__"];
 
+/// Sinks that copy the bytes behind their pointer: only those reach the other thread.
+const COPYING_SINKS: &[&str] = &["chan__chan_send", "chan__chan_try_send"];
+
 const MAX_DEPTH: u32 = 32;
 const MAX_POINTER_HOPS: u32 = 2;
 
@@ -135,6 +138,10 @@ impl<'a> Sinks<'a> {
         let Some((&key, &f)) = self.funcs.get_key_value(name) else { return Vec::new() };
         // A recursive call finds this empty entry: it adds nothing new.
         self.known.insert(key, Vec::new());
+        // A library helper answers for its own raw pointers; only the program's helpers pass the duty on.
+        if self.stop_at_unsafe && !crate::unsafety::is_user_file(f.span.file) {
+            return Vec::new();
+        }
         let mut found: Vec<usize> = Vec::new();
         if f.extern_info.is_none() && !f.params.is_empty() {
             walk_exprs(&f.body, &mut |e| self.passed_on(f, e, &mut found));
@@ -193,24 +200,29 @@ fn raw_message(tcx: &TypeCtx, t: &Type) -> String {
 }
 
 /// Arguments and closure captures of one call that carry a raw pointer to a thread.
-fn check_raw(ck: &Checker, raw: &RawTypes, sinks: &mut Sinks, call: &Expr, errors: &mut Vec<(Span, String)>) {
+fn check_raw(ck: &Checker, raw: &RawTypes, sinks: &mut Sinks, f: &FnDecl, call: &Expr, errors: &mut Vec<(Span, String)>) {
     let ExprKind::Call(name, args, _) = &call.kind else { return };
     if is_unsafe_call(call.id) || !crate::unsafety::is_user_file(call.span.file) {
         return;
     }
+    let target = crate::impls::call_target(&ck.tcx, &ck.fns, &ck.expr_types, name, args);
+    let copies = target.as_deref().is_some_and(|t| COPYING_SINKS.contains(&t));
     let indexes = sinks.of_call(name, args);
     for i in &indexes {
         let Some(source) = args.get(*i).map(strip_casts) else { continue };
         let Some(t) = ck.expr_types.get(source.id as usize) else { continue };
+        let payload = match t {
+            Type::Ptr { inner, .. } if copies => inner,
+            _ => t,
+        };
         // A collector object or counter is reported with its own reason.
-        if bound_to_thread(&ck.tcx, t, 0, 0).is_none() && raw.holds_raw(t) {
+        if bound_to_thread(&ck.tcx, t, 0, 0).is_none() && raw.holds_raw(payload) {
             errors.push((source.span, raw_message(&ck.tcx, t)));
         }
     }
-    let closure_sink = crate::impls::call_target(&ck.tcx, &ck.fns, &ck.expr_types, name, args)
-        .is_some_and(|f| crate::thread_closure::is_sink(ck, &f));
+    let closure_sink = target.is_some_and(|t| crate::thread_closure::is_sink(ck, &t));
     for arg in args.iter().filter(|_| closure_sink || !indexes.is_empty()) {
-        if let Some(captured) = raw_capture(raw, arg) {
+        if let Some(captured) = raw_capture(raw, f, arg) {
             let msg = format!(
                 "this closure captures '{captured}', which holds a raw pointer, and reaches another thread: hand it over inside 'unsafe'"
             );
@@ -219,12 +231,15 @@ fn check_raw(ck: &Checker, raw: &RawTypes, sinks: &mut Sinks, call: &Expr, error
     }
 }
 
-fn raw_capture(raw: &RawTypes, e: &Expr) -> Option<String> {
+fn raw_capture(raw: &RawTypes, f: &FnDecl, e: &Expr) -> Option<String> {
     let ExprKind::Lambda(decl) = &strip_casts(e).kind else { return None };
     let info = crate::fnval::closure_info(decl.id)?;
-    // A `&T` capture is read-only and tied to the lifetime rules.
-    let is_reference = |t: &Type| matches!(t, Type::Ptr { reference: true, .. });
-    info.captures.iter().find(|c| !is_reference(&c.ty) && raw.holds_raw(&c.ty)).map(|c| c.name.clone())
+    // A scoped thread is joined before the function goes on, so a reference parameter stays valid.
+    let scoped = crate::thread_closure::mode_of(decl.id) == Some(crate::thread_closure::Mode::Scoped);
+    let is_reference = |c: &str, t: &Type| {
+        matches!(t, Type::Ptr { reference: true, .. }) || (scoped && f.params.iter().any(|p| p.name == c && p.refk != 0))
+    };
+    info.captures.iter().find(|c| !is_reference(&c.name, &c.ty) && raw.holds_raw(&c.ty)).map(|c| c.name.clone())
 }
 
 pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
@@ -242,7 +257,7 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
                 if bound {
                     check_call(ck, &mut sinks, name, args, &mut errors);
                 }
-                check_raw(ck, &raw, &mut raw_sinks, e, &mut errors);
+                check_raw(ck, &raw, &mut raw_sinks, f, e, &mut errors);
             }
         });
     }
