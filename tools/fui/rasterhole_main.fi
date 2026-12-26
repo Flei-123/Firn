@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/rasterhole_main.fi -- `raster_finish_hole` sums the same coverage
+// as `raster_finish` outside the hole, and the next window on the same buffer
+// finds it clean (also after an outside writer marked cells in the hole).
+//
+//     rasterhole     prints `diff <n>` differing cells over all cases, 0 = pass
+import std.rt
+import font.raster
+
+const SIDE: usize = 96
+const ROUNDS: u64 = 400
+
+static mut SEED: u64 = 4242
+
+fn next() -> u64 {
+    SEED = SEED *% 6364136223846793005 +% 1442695040888963407
+    return SEED >> 33
+}
+
+fn coord(lo: f64, span: u64) -> f64 {
+    return lo + ((next() % (span * 8)) as f64) / 8.0
+}
+
+fn box_path(r: *mut raster.Raster, x0: f64, y0: f64, x1: f64, y1: f64) {
+    raster.raster_line(r, x0, y0, x1, y0)
+    raster.raster_line(r, x1, y0, x1, y1)
+    raster.raster_line(r, x1, y1, x0, y1)
+    raster.raster_line(r, x0, y1, x0, y0)
+}
+
+struct Case {
+    w: usize,
+    h: usize,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    hy0: usize,
+    hy1: usize,
+    hx0: usize,
+    hx1: usize,
+}
+
+// An edge coordinate as a whole cell, clamped to the window.
+fn cell_of(edge: f64, n: usize) -> usize {
+    let v: i64 = edge as i64
+    if v < 0 {
+        return 0
+    }
+    if v > n as i64 {
+        return n
+    }
+    return v as usize
+}
+
+// A box that may reach beyond the window on every side, and a hole inside it.
+fn random_case() -> Case {
+    let w: usize = 8 + (next() % (SIDE as u64 - 8)) as usize
+    let h: usize = 8 + (next() % (SIDE as u64 - 8)) as usize
+    let x0: f64 = coord(0.0 - 10.0, 30)
+    let y0: f64 = coord(0.0 - 10.0, 30)
+    let x1: f64 = x0 + coord(6.0, 90)
+    let y1: f64 = y0 + coord(6.0, 90)
+    // Two cells clear of the left edge, one of the top and bottom: the edges
+    // write up to one cell to their right.
+    var c: Case = Case { w: w, h: h, x0: x0, y0: y0, x1: x1, y1: y1,
+        hy0: cell_of(y0, h) + 2, hy1: cell_of(y1, h), hx0: cell_of(x0, w) + 3, hx1: cell_of(x1, w) }
+    if c.hy1 > 0 {
+        c.hy1 = c.hy1 - 1
+    }
+    return c
+}
+
+fn in_hole(c: *Case, x: usize, y: usize) -> bool {
+    unsafe {
+        return y >= (*c).hy0 && y < (*c).hy1 && x >= (*c).hx0 && x < (*c).hx1
+    }
+}
+
+// Cells where the reused rasteriser differs from one on fresh memory.
+fn differences(got: *mut raster.Raster, want: *mut raster.Raster, c: *Case, skip_hole: bool) -> u64 {
+    unsafe {
+        var n: u64 = 0
+        var y: usize = 0
+        while y < (*c).h {
+            var x: usize = 0
+            while x < (*c).w {
+                if !(skip_hole && in_hole(c, x, y)) && raster.raster_cov(got, x, y) != raster.raster_cov(want, x, y) {
+                    n = n + 1
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        return n
+    }
+}
+
+fn draw(r: *mut raster.Raster, c: *Case) {
+    unsafe {
+        if raster.raster_begin(r, 0.0, 0.0, (*c).w, (*c).h) {
+            box_path(r, (*c).x0, (*c).y0, (*c).x1, (*c).y1)
+        }
+    }
+}
+
+fn run_case(got: *mut raster.Raster, want: *mut raster.Raster, fresh: *mut u8, cap: usize) -> u64 {
+    unsafe {
+        var c: Case = random_case()
+        raster.raster_attach(want, fresh, cap)
+        draw(want, &c)
+        raster.raster_finish(want)
+        draw(got, &c)
+        raster.raster_finish_hole(got, c.hy0, c.hy1, c.hx0, c.hx1)
+        var bad: u64 = differences(got, want, &c, true)
+        // Now and then an outside writer inks the hole and says so.
+        if next() % 4 == 0 && c.hx1 > c.hx0 && c.hy1 > c.hy0 {
+            let row: u64 = raster.raster_cov_row(got, c.hy0)
+            *((row + (c.hx0 * 8) as u64) as *mut f64) = 0.75
+            raster.raster_mark(got, c.hx0, c.hy0, c.hx0 + 1, c.hy0 + 1)
+        }
+        // The next window, without a hole, on whatever the last one left behind.
+        var n: Case = random_case()
+        raster.raster_attach(want, fresh, cap)
+        draw(want, &n)
+        raster.raster_finish(want)
+        draw(got, &n)
+        raster.raster_finish(got)
+        return bad + differences(got, want, &n, false)
+    }
+}
+
+fn main() -> i32 {
+    unsafe {
+        let cap: usize = raster.raster_bytes_needed(SIDE, SIDE)
+        let reused: *mut u8 = rt.heap_alloc(cap) as *mut u8
+        let fresh: *mut u8 = rt.heap_alloc(cap) as *mut u8
+        var got: raster.Raster = raster.raster_new()
+        var want: raster.Raster = raster.raster_new()
+        raster.raster_attach(&got, reused, cap)
+        var bad: u64 = 0
+        var i: u64 = 0
+        while i < ROUNDS {
+            bad = bad + run_case(&got, &want, fresh, cap)
+            i = i + 1
+        }
+        var t: rt.Buf = rt.buf_new()
+        var label: [u8; 5] = "diff "
+        rt.buf_push_bytes(&t, (&label[0]) as u64, 5)
+        rt.buf_push_dec_i64(&t, bad as i64)
+        rt.buf_push(&t, 10 as u8)
+        rt.write_everything(1, rt.buf_ptr(&t), rt.buf_len(&t))
+        if bad != 0 {
+            return 1
+        }
+        return 0
+    }
+}

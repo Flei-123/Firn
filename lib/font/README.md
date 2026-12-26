@@ -17,6 +17,7 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 | colr, cbdt | colour glyphs |
 | platglyph, platmetrics | glyphs and metrics from the platform |
 
-Tests: `tools/fui/embolden_main.fi` (point geometry),
+Tests: `tools/fui/rasterhole_main.fi` (`raster_finish_hole` against the full
+window, clean-up of the next one), `tools/fui/embolden_main.fi` (point geometry),
 `tools/fui/synthbold_main.fi` (rendered synthetic bold), registered in
 `tools/fui/run.sh`.

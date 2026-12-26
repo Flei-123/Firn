@@ -578,6 +578,8 @@ build roundcache
 "$W/roundcache"
 build softshadow
 "$W/softshadow"
+build rasterhole
+"$W/rasterhole"
 # every source/backdrop/alpha triple through the one integer src-over
 "$FIRNC" --opt-level=release-fast -o "$W/srcover" tools/fui/srcover_main.fi
 "$W/srcover"
