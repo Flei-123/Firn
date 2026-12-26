@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MPL-2.0
 """The theme editor on a real X server, next to a second fUi program.
 
-Usage: themeedit_live.py <editor binary> <form binary> [<folder for screenshots>]
-(examples/fui_apps/theme_editor and examples/fui_apps/form; needs Xvfb, xwd, xdotool, Pillow)
+Usage: themeedit_live.py <editor binary> <form binary> <themeeditwhere binary> [<folder for screenshots>]
+(examples/fui_apps/theme_editor, examples/fui_apps/form and tools/fui/themeeditwhere_main.fi; needs Xvfb, xwd, xdotool,
+Pillow). The controls are found by their names, never by fixed click positions.
 
 Selecting a theme previews it in the editor only, Apply changes the other program,
 Revert restores it, and a damaged or unreadable file is refused.
@@ -22,13 +23,8 @@ EDITOR_SIZE = (1180, 760)
 FORM_AT = (1200, 0)
 SOLARIZED_BASE = (0xEE, 0xE8, 0xD5)
 FLUENT_DARK_BASE = (0x1F, 0x1F, 0x1F)
-# Centres of the controls in the wide layout at EDITOR_SIZE, language en.
-SOLARIZED_CARD = (195, 162)
-APPLY = (1107, 28)
-REVERT = (1002, 28)
-IMPORT = (70, 85)
-EXPORT = (195, 85)
-CORNERS = (898, 475)
+# The names a screen reader hears (language en); themeeditwhere turns them into click positions.
+CONTROLS = ("Solarized Light", "Apply", "Revert", "Import", "Export", "Rounded corners")
 # A spot of the editor that shows the page colour (between the columns).
 PAGE_SPOT = (262, 700)
 
@@ -45,14 +41,24 @@ def check(name, ok):
         failures.append(name)
 
 
+def locate(where, folder):
+    """The centre of every control of CONTROLS in the editor as it opens at EDITOR_SIZE with no theme of the user's."""
+    env = dict(os.environ, FUI_THEME_DIR=folder)
+    size = [str(n) for n in EDITOR_SIZE]
+    out = subprocess.run([where, *size, *CONTROLS], env=env, capture_output=True, text=True, check=True).stdout
+    centres = [tuple(int(n) for n in line.split()) for line in out.splitlines()]
+    return dict(zip(CONTROLS, centres, strict=True))
+
+
 class Run:
-    def __init__(self, editor, form, shots):
+    def __init__(self, editor, form, where, shots):
         self.work = tempfile.mkdtemp()
         self.themes = os.path.join(self.work, "config")
         self.shots = shots or self.work
         self.server = x11drv.Server(1600, 900)
         self.env = dict(self.server.env, FUI_THEME_DIR=self.themes, HOME=self.work)
         self.programs = []
+        self.at = locate(where, os.path.join(self.work, "locate"))
         self.form = self.start([form], "Form")
         self.server.xdo("windowmove", str(self.form), str(FORM_AT[0]), str(FORM_AT[1]))
         self.editor = self.start([editor, "--lang", "en"], "Theme editor")
@@ -106,16 +112,16 @@ def starts_from_look(run):
 def preview_apply_revert(run):
     form_spot = (5, 5)
     first = run.color(run.form, form_spot, None, "form-before")
-    run.click(SOLARIZED_CARD)
+    run.click(run.at["Solarized Light"])
     seen = run.color(run.editor, PAGE_SPOT, SOLARIZED_BASE, "editor-preview")
     check("selecting a theme previews it in the editor", seen == SOLARIZED_BASE)
     check("a preview leaves the other program alone", run.color(run.form, form_spot, first, "form-preview") == first)
     check("a preview stores nothing", run.read("active") == "")
-    run.click(APPLY)
+    run.click(run.at["Apply"])
     seen = run.color(run.form, form_spot, SOLARIZED_BASE, "form-applied")
     check("apply changes the running program", seen == SOLARIZED_BASE)
     check("apply stores the id", run.read("active") == "solarized-light")
-    run.click(REVERT)
+    run.click(run.at["Revert"])
     check("revert restores the running program", run.color(run.form, form_spot, first, "form-reverted") == first)
     check("revert clears the active theme", run.read("active") == "")
 
@@ -126,7 +132,7 @@ def import_file(run, text, name):
     path = os.path.join(run.work, "in", name)
     with open(path, "w") as f:
         f.write(text)
-    run.click(IMPORT)
+    run.click(run.at["Import"])
     dialog = run.server.find_window("Import")
     run.server.focus(dialog)
     run.server.key("ctrl+l")
@@ -153,18 +159,18 @@ def refused_and_accepted(run):
 
 
 def edit_save_export(run):
-    run.click(CORNERS)
+    run.click(run.at["Rounded corners"])
     for _ in range(3):
         run.server.key("Right")
     x11drv.settle(0.6)
     check("an edit is not stored by itself", "r_button" not in run.read("themes/shared.theme"))
-    run.click(APPLY)
+    run.click(run.at["Apply"])
     run.picture(run.editor, "editor-save-dialog")
     run.server.key("Return")
     x11drv.settle(1.2)
     check("apply saves the edit under the offered name", "r_button" in run.read("themes/shared.theme"))
     check("and makes it the active theme", run.read("active") == "shared")
-    run.click(EXPORT)
+    run.click(run.at["Export"])
     dialog = run.server.find_window("Export")
     run.server.focus(dialog)
     run.server.key("Return")
@@ -172,7 +178,7 @@ def edit_save_export(run):
     exported = os.path.join(run.work, "shared.theme")
     check("export writes the stored text", os.path.exists(exported)
           and open(exported).read() == run.read("themes/shared.theme"))
-    run.click(REVERT)
+    run.click(run.at["Revert"])
     check("revert undoes that apply", run.read("active") == "")
 
 
@@ -181,7 +187,7 @@ def main():
     if missing:
         print("  SKIP: missing", " ".join(missing))
         return 0
-    run = Run(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
+    run = Run(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "")
     try:
         check("both windows open", bool(run.editor) and bool(run.form))
         starts_from_look(run)

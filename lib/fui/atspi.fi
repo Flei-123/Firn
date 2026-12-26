@@ -824,35 +824,6 @@ fn is_operable(br: *mut Bridge, r: Ref) -> bool {
     }
 }
 
-// An integer as the bits of an IEEE 754 double (the language has no float bit cast).
-fn double_bits(v: i64) -> u64 {
-    if v == 0 {
-        return 0
-    }
-    var neg: bool = false
-    var m: u64 = 0
-    if v < 0 {
-        neg = true
-        m = (0 - v) as u64
-    } else {
-        m = v as u64
-    }
-    var e: u64 = 0
-    var t: u64 = m
-    while t > 1 {
-        t = t / 2
-        e = e + 1
-    }
-    // mantissa: m without its leading bit, shifted so that it fills 52 bits (m < 2^52)
-    var frac: u64 = m - (1 as u64) * pow2(e)
-    frac = frac * pow2(52 - e)
-    var bits: u64 = ((1023 + e) * pow2(52)) + frac
-    if neg {
-        bits = bits + pow2(63)
-    }
-    return bits
-}
-
 fn pow2(n: u64) -> u64 {
     var r: u64 = 1
     var k: u64 = 0
@@ -863,9 +834,37 @@ fn pow2(n: u64) -> u64 {
     return r
 }
 
-fn w_double(b: *mut rt.Buf, v: i64) {
+fn w_double(b: *mut rt.Buf, v: f64) {
+    var cell: [f64; 1] = [v]
     dbus.w_pad(b, 8)
-    dbus.w_u64(b, double_bits(v))
+    dbus.w_u64(b, *((&cell[0]) as *mut u64))
+}
+
+// ------------------------------------------------- Value
+// Real units: the range, the step and "4 pt" as text all come from the a11y node.
+fn value_prop(br: *mut Bridge, r: Ref, name: str, b: *mut rt.Buf) -> bool {
+    unsafe {
+        if name == "Text" {
+            var text: [u8; 64] = [0 as u8; 64]
+            let n: usize = a11y.a11y_value_text((*br).sc, (*br).ax, r.node, (&text[0]) as u64, 64)
+            dbus.w_variant(b, "s")
+            w_raw_str(b, (&text[0]) as u64, n)
+            return true
+        }
+        dbus.w_variant(b, "d")
+        if name == "CurrentValue" {
+            w_double(b, a11y.a11y_value((*br).sc, (*br).ax, r.node))
+        } else if name == "MinimumValue" {
+            w_double(b, a11y.a11y_min((*br).ax, r.node))
+        } else if name == "MaximumValue" {
+            w_double(b, a11y.a11y_max((*br).ax, r.node))
+        } else if name == "MinimumIncrement" {
+            w_double(b, a11y.a11y_step((*br).ax, r.node))
+        } else {
+            return false
+        }
+        return true
+    }
 }
 
 // ------------------------------------------------- Table / TableCell (W42)
@@ -1245,18 +1244,7 @@ fn prop_write(br: *mut Bridge, r: Ref, iface: str, name: str, b: *mut rt.Buf) ->
                 ok = false
             }
         } else if iface == IF_VAL && has_value(br, r) {
-            dbus.w_variant(b, "d")
-            if name == "CurrentValue" {
-                w_double(b, a11y.a11y_value((*br).sc, r.node))
-            } else if name == "MinimumValue" {
-                w_double(b, a11y.a11y_min())
-            } else if name == "MaximumValue" {
-                w_double(b, a11y.a11y_max())
-            } else if name == "MinimumIncrement" {
-                w_double(b, 1)
-            } else {
-                ok = false
-            }
+            ok = value_prop(br, r, name, b)
         } else if iface == IF_TABLE && is_table(br, r) {
             ok = table_prop(br, r, name, b)
         } else if iface == IF_TCELL && r.kind == K_CELL {
@@ -1314,6 +1302,7 @@ fn prop_name(iface: str, k: usize) -> str {
         if k == 1 { return "MinimumValue" }
         if k == 2 { return "MaximumValue" }
         if k == 3 { return "MinimumIncrement" }
+        if k == 4 { return "Text" }
     } else if iface == IF_TABLE {
         if k == 0 { return "NRows" }
         if k == 1 { return "NColumns" }
@@ -1410,10 +1399,7 @@ fn handle_props(br: *mut Bridge, m: *mut dbus.Msg, r: Ref) {
 fn value_set(br: *mut Bridge, r: Ref, v: f64) -> bool {
     unsafe {
         if (a11y.a11y_state((*br).sc, (*br).ax, r.node) & a11y.ST_DISABLED) != 0 as u32 { return false }
-        var q: f64 = v
-        if q < 0.0 { q = 0.0 }
-        if q > a11y.a11y_max() as f64 { q = a11y.a11y_max() as f64 }
-        return ((*br).setnum)((*br).ud, r.node, q as i64)
+        return ((*br).setnum)((*br).ud, r.node, a11y.a11y_permille((*br).ax, r.node, v))
     }
 }
 
@@ -2170,7 +2156,7 @@ fn emit_value(br: *mut Bridge, r: Ref) {
         var body: rt.Buf = rt.buf_new()
         emit_head(br, r, "PropertyChange", "accessible-value", 0, 0, &body)
         dbus.w_variant(&body, "d")
-        w_double(&body, a11y.a11y_value((*br).sc, r.node))
+        w_double(&body, a11y.a11y_value((*br).sc, (*br).ax, r.node))
         emit_end(br, r, "PropertyChange", &body)
         rt.buf_free(&body)
     }
@@ -2287,7 +2273,7 @@ fn bridge_poll(br: *mut Bridge) -> usize {
             let nh: u32 = hash.fnv1a32(rt.buf_ptr(&nb), rt.buf_len(&nb))
             rt.buf_free(&nb)
             var vl: u32 = 0 as u32
-            if has_value(br, r) { vl = a11y.a11y_value((*br).sc, i) as u32 }
+            if has_value(br, r) { vl = widget.w_value(scene.node_widget((*br).sc, i)) as u32 }
             let kc: u32 = kid_count(br, r) as u32
             var th: u32 = 0 as u32
             var cc: u32 = 0 as u32

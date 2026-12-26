@@ -29,7 +29,8 @@ Tests (the two window-less ones need an empty `FUI_THEME_DIR`):
 
 - `tools/fui/themeedit_main.fi` -- model
 - `tools/fui/themeeditui_main.fi` -- keyboard, screen reader names, revert, every theme
-- `tools/fui/themeedit_live.py` -- real X server, next to a second program (click positions)
+- `tools/fui/themeedit_live.py` -- real X server, next to a second program; finds the controls by name
+  (`tools/fui/themeeditwhere_main.fi`)
 
 Tools: `tools/fui/themeeditshot_main.fi` (review pictures),
 `tools/fui/themeeditframe_main.fi` (frame time while a slider is dragged).

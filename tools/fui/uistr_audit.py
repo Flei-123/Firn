@@ -8,12 +8,15 @@
   4. no text that a user may see or hear is written past the catalogue: every literal in lib/fui that
      looks like text, or is handed straight to a call that shows or speaks it, must go through
      uistr.t or stand in tools/fui/uistr_allow.txt (protocols, file formats, developer messages).
+     A literal made only of class names of a stylesheet (*.fss) in the same folder is not text.
      The allow list is exact: a new literal fails, and so does an entry that no longer matches.
 
 Run from the repo root: python3 tools/fui/uistr_audit.py [--selftest]
 """
 import collections
+import functools
 import glob
+import os
 import re
 import sys
 
@@ -28,6 +31,7 @@ CALL = re.compile(r'uistr\.t\("([^"]+)",\s*(?:key|"((?:[^"\\\n]|\\.)*)")\)')
 SINK = re.compile(r'\b(arena_add|w8_str|w12_put|desc_str|tdesc_str|draw_label|label_in|kax_button|'
                   r'sheet_item|a11y_set_name|a11y_set_description|kitapp\.text|app\.label|app\.button|'
                   r'app\.set_text|screenax\.note\w*)\(')
+CLASS_SELECTOR = re.compile(r'\.([a-z][a-z0-9_-]*)')
 ENTRY = re.compile(r'^([a-z0-9_.]+) = (.+)$')
 
 
@@ -58,7 +62,28 @@ def is_text(s):
                 or s in ("OK", "AM", "PM"))
 
 
-def stray_literals(line):
+def stylesheet_classes(sheet):
+    """The class names the selectors of a stylesheet define."""
+    rules = re.sub(r"/\*.*?\*/", "", sheet, flags=re.S)
+    selectors = re.findall(r"([^{}]+)\{", rules)
+    return frozenset(name for s in selectors for name in CLASS_SELECTOR.findall(s))
+
+
+@functools.lru_cache(maxsize=None)
+def folder_classes(folder):
+    names = frozenset()
+    for path in glob.glob(os.path.join(folder, "*.fss")):
+        with open(path, encoding="utf-8") as f:
+            names |= stylesheet_classes(f.read())
+    return names
+
+
+def is_class_list(s, classes):
+    words = s.split()
+    return bool(words) and classes.issuperset(words)
+
+
+def stray_literals(line, classes=frozenset()):
     """The literals of one source line that must be on the allow list."""
     code = code_of(line)
     if code.lstrip().startswith(("import ", "export ")) or "__include_str" in code:
@@ -68,6 +93,8 @@ def stray_literals(line):
     out = []
     for m in LITERAL.finditer(rest):
         s = m.group(1)
+        if is_class_list(s, classes):
+            continue
         if is_text(s) or (spoken and re.search(r"[^\W\d_]{2}", s)):
             out.append(s)
     return out
@@ -119,7 +146,8 @@ def scan(paths):
                     calls.append((m.group(1), m.group(2) or "", "%s:%d" % (path, n)))
                 literals.update(m.group(1) for m in LITERAL.finditer(code))
                 if path not in DATA_FILES:
-                    stray.update((path, s) for s in stray_literals(line))
+                    classes = folder_classes(os.path.dirname(path))
+                    stray.update((path, s) for s in stray_literals(line, classes))
     return calls, literals, stray
 
 
@@ -171,6 +199,12 @@ def selftest():
     ]
     bad = ["not caught: " + c for c in caught if not stray_literals(c)]
     bad += ["false alarm: " + c for c in clean if stray_literals(c)]
+    classes = stylesheet_classes("/* .gone */ .nav { a: 1.5px; } .nav.on:hover, .apptitle { }")
+    styled = 'nav_item(a, "nav on", tr_first()) + app.label(a, "apptitle", 0)'
+    if classes != {"nav", "on", "apptitle"} or stray_literals(styled, classes):
+        bad.append("stylesheet class names are not recognised")
+    if not stray_literals('app.label(a, "Nav on", 0)', classes) or not stray_literals(styled):
+        bad.append("text passes as a class name")
     tables = {"en": {}, "de": {"a.b": "x"}, "ar": {}}
     if not any(f.startswith("NO AR TEXT") for f in check_keys(tables, [("a.b", "X", "f:1")])):
         bad.append("a missing language is not caught")

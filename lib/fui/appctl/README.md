@@ -18,7 +18,7 @@ and some imports are cyclic on purpose.
 | `appctl_tabs`, `appctl_accordion` | tab pages / expander, accordion |
 | `appctl_menus`, `appctl_tooltip`, `appctl_dialogs` | menu bar + popup menus, tooltips, message/confirm/input |
 | `appctl_sink` | press ripple, popup sink of the host |
-| `appctl_display`, `appctl_display_input` | rating, segmented, chips, skeleton, chart, pager |
+| `appctl_display`, `appctl_display_views`, `appctl_display_input` | rating and segmented (with the shared `W5` entry); chips, skeleton, chart, pager; their keys, pointer and paint |
 | `appctl_panel_state`, `appctl_sheet`, `appctl_propgrid` | panel state (`W6` record), bottom sheet, property grid |
 | `appctl_range_timeline` | range slider, timelines |
 | `appctl_status`, `appctl_status_input` | spinner, time picker, breadcrumb, info bar, stepper |

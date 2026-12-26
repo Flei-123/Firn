@@ -85,11 +85,12 @@ def main():
     quit_ = c.find("Quit")
 
     check(VAL in c.ifaces(size), "slider offers Value")
-    check(float(c.get(size, VAL, "CurrentValue")) == 200.0, "slider reads per mille")
-    c.set(size, VAL, "CurrentValue", dbus.Double(500.0))
-    check(until(lambda: float(c.get(size, VAL, "CurrentValue")) == 500.0), "Set CurrentValue 500 lands")
+    check(float(c.get(size, VAL, "CurrentValue")) == 40.0, "slider reads its own value")
+    check(float(c.get(size, VAL, "MaximumValue")) == 200.0, "slider reads its own range")
+    c.set(size, VAL, "CurrentValue", dbus.Double(150.0))
+    check(until(lambda: float(c.get(size, VAL, "CurrentValue")) == 150.0), "Set CurrentValue 150 lands")
     c.set(size, VAL, "CurrentValue", dbus.Double(9000.0))
-    check(until(lambda: float(c.get(size, VAL, "CurrentValue")) == 1000.0), "Set CurrentValue is clamped")
+    check(until(lambda: float(c.get(size, VAL, "CurrentValue")) == 200.0), "Set CurrentValue is clamped")
     check(refused(lambda: c.set(size, VAL, "MaximumValue", dbus.Double(5.0))), "other Value properties stay read only")
     check(refused(lambda: c.set(quit_, VAL, "CurrentValue", dbus.Double(5.0))), "Set on a button is refused")
 

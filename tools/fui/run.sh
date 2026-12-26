@@ -202,7 +202,8 @@ if command -v Xvfb >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
     python3 tools/fui/themelive.py "$W/theme-form"
     # The editor next to a running program: preview, apply, revert, import, export.
     "$FIRNC" --opt-level=release-fast -o "$W/theme-editor" examples/fui_apps/theme_editor/main.fi
-    python3 tools/fui/themeedit_live.py "$W/theme-editor" "$W/theme-form"
+    "$FIRNC" --opt-level=release-fast -o "$W/themeeditwhere" tools/fui/themeeditwhere_main.fi
+    python3 tools/fui/themeedit_live.py "$W/theme-editor" "$W/theme-form" "$W/themeeditwhere"
 else
     echo "  SKIP: no Xvfb/python3 -- live theme switching is not run"
 fi
@@ -285,6 +286,9 @@ echo "== 10b. PICTURES AT THE PIXEL =="
 # box sampling that keeps a shrunk icon free of stairs.
 build image
 "$W/image"
+# whole-factor shortcuts of the blitter against sampling and blending every pixel
+build imageblit
+"$W/imageblit"
 
 echo
 echo "== 10c. DAS PORTIERTE lib/svg IM FIRN-BAUM =="
@@ -1197,6 +1201,10 @@ build appdark
 # a11yhide: hidden nodes (scene flag + explicit a11y flag) are not in the dump / JSON / AT-SPI / UIA / tab order
 build a11yhide
 "$W/a11yhide" | tail -n 3 | grep -q "A11YHIDE PASSED"
+
+# a11yrange: sliders and progress bars report real values with units (tree, dumps, fui.appctl controls)
+build a11yrange
+"$W/a11yrange" | grep -q "a11yrange: passed"
 
 # a11ylive: live regions (announcement ring, node live modes, screen tree forwarding, toast titles)
 build a11ylive
