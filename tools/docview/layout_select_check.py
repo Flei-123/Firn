@@ -10,6 +10,7 @@ import tempfile
 import uharfbuzz as hb
 from fontTools.fontBuilder import FontBuilder
 from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+from fontTools.ttLib.tables import otTables
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import newTable
 from fontTools.ttLib.tables._k_e_r_n import KernTable_format_0
@@ -39,6 +40,30 @@ feature dist {
 # the legacy table disagrees on purpose: GPOS `kern` must win over it where the script has one
 KERN_TABLE = {("A", "V"): -10}
 HALF = 8192  # 0.5 in F2Dot14
+PADDING_FEATURES = 600
+
+
+def pad_features(font, count):
+    """Put `count` empty features in front: large families index far beyond the first few hundred."""
+    for tag_name in ("GSUB", "GPOS"):
+        table = font[tag_name].table
+        records = table.FeatureList.FeatureRecord
+        dummies = []
+        for _ in range(count):
+            record = otTables.FeatureRecord()
+            record.FeatureTag, record.Feature = "aaaa", otTables.Feature()
+            record.Feature.FeatureParams, record.Feature.LookupListIndex, record.Feature.LookupCount = None, [], 0
+            dummies.append(record)
+        records[:0] = dummies
+        table.FeatureList.FeatureCount = len(records)
+        for script in table.ScriptList.ScriptRecord:
+            for system in [script.Script.DefaultLangSys] + [r.LangSys for r in script.Script.LangSysRecord]:
+                if system:
+                    system.FeatureIndex = [i + count for i in system.FeatureIndex]
+        variations = getattr(table, "FeatureVariations", None)
+        for variation in variations.FeatureVariationRecord if variations else []:
+            for substitution in variation.FeatureTableSubstitution.SubstitutionRecord:
+                substitution.FeatureIndex += count
 
 
 def build():
@@ -59,6 +84,7 @@ def build():
     sub = KernTable_format_0(apple=False)
     sub.coverage, sub.format, sub.kernTable = 1, 0, KERN_TABLE
     kern.kernTables = [sub]
+    pad_features(fb.font, PADDING_FEATURES)
     out = io.BytesIO()
     fb.font.save(out)
     return out.getvalue()
