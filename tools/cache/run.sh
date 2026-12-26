@@ -91,11 +91,24 @@ cmp -s s1 s2; check "static program identical (page aligned link kept)" $?
 "$FIRNC" --no-cache statics.fi -o s3 2> /dev/null
 cmp -s s1 s3; check "static program identical to uncached" $?
 
-echo "== 6. not cacheable: build time environment, include =="
-"$FIRNC" env.fi -o e1 2> e1.log
-[ "$(ev e1.log)" = "cache: miss cache: skip " ]; check "__env_or program is not stored" $?
-"$FIRNC" inc.fi -o i1 2> i1.log
-[ "$(ev i1.log)" = "cache: miss cache: skip " ]; check "__include_str program is not stored" $?
+echo "== 6. build time inputs (environment, include) are part of the entry =="
+printf 'comptime {\n    emit_raw("fn made() -> i32 { return 0 }")\n}\n\nfn main() -> i32 { return made() }\n' > comptime.fi
+for p in env inc; do
+    "$FIRNC" $p.fi -o ${p}1 2> ${p}1.log
+    [ "$(ev ${p}1.log)" = "cache: miss cache: store " ]; check "$p: cold build is stored" $?
+    "$FIRNC" $p.fi -o ${p}2 2> ${p}2.log
+    [ "$(ev ${p}2.log)" = "cache: hit " ]; check "$p: unchanged input hits" $?
+    cmp -s ${p}1 ${p}2; check "$p: hit identical" $?
+done
+FIRN_CACHE_PROOF=other "$FIRNC" env.fi -o e3 2> e3.log
+[ "$(ev e3.log)" = "cache: miss cache: store " ]; check "changed environment value misses" $?
+printf 'another text, longer than before\n' > data.txt
+"$FIRNC" inc.fi -o i3 2> i3.log
+[ "$(ev i3.log)" = "cache: miss cache: store " ]; check "changed included file misses" $?
+"$FIRNC" --no-cache inc.fi -o i4 2> /dev/null
+cmp -s i3 i4; check "changed included file: identical to uncached" $?
+"$FIRNC" comptime.fi -o c1 2> c1.log
+[ "$(ev c1.log)" = "cache: miss cache: skip " ]; check "comptime program is not stored" $?
 
 echo "== 7. errors are never cached =="
 n=$(objects)
@@ -218,7 +231,7 @@ damaged_object() {
 damaged_object --asm-as "cache: hit cache: objsave "
 damaged_object "" "cache: miss cache: store cache: objsave "
 grep -q '^len=0$' "$FIRN_CACHE_DIR"/objects/*.fc; check "executable entry holds no assembler text" $?
-"$FIRNC" env.fi -o on1 2> on1.log
+"$FIRNC" comptime.fi -o on1 2> on1.log
 [ "$(evo on1.log)" = "cache: miss cache: skip " ]; check "uncacheable program stores no object" $?
 ls "$FIRN_CACHE_DIR/objects" | grep -q '^\.tmp-'; [ $? -ne 0 ]; check "no temporary files left" $?
 rm -rf "$FIRN_CACHE_DIR"

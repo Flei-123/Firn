@@ -268,6 +268,7 @@ mod ifconv;
 mod bitsel;
 mod bswapload;
 mod buildcache;
+mod cacheextras;
 mod fncache;
 mod cachemanifest;
 mod keyhash;
@@ -1649,9 +1650,10 @@ fn run(opts: &Options) -> i32 {
     if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
         if !buildcache::tainted() && !has_comptime {
             let link = buildcache::LinkInfo::capture();
-            if buildcache::store(dir, key, &link, cached_text(opts, &asm)) {
+            let extras = cacheextras::Extras::of_this_build();
+            if let Some(object_key) = buildcache::store(dir, key, &link, &extras, cached_text(opts, &asm)) {
                 buildcache::log("store");
-                slot = Some(buildcache::Slot { dir: dir.clone(), key: key.clone() });
+                slot = Some(buildcache::Slot { dir: dir.clone(), key: key.clone(), objects: object_key });
                 if let Some(rkey) = &resolve_key {
                     cachemanifest::store(dir, rkey, key);
                 }
@@ -1672,8 +1674,8 @@ fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>,
         buildcache::log("hit");
         return Some(0);
     }
-    let slot = buildcache::Slot { dir: dir.clone(), key: key.to_string() };
     let head = buildcache::lookup_head(dir, key)?;
+    let slot = buildcache::Slot { dir: dir.clone(), key: key.to_string(), objects: head.object_key.clone() };
     let object = if opts.emit == Emit::Exe && !opts.keep_asm {
         objcache::load(&slot)
     } else {
@@ -1684,6 +1686,7 @@ fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>,
         return None;
     }
     buildcache::log("hit");
+    head.extras.replay();
     if object.is_some() {
         buildcache::log("objload");
     }
@@ -1980,7 +1983,7 @@ fn emit_wasm(
     }
     tm.mark("write .wasm");
     if let (Some((dir, key)), Emit::Exe) = (&store, opts.emit) {
-        if buildcache::store_wasm(dir, key, &buildcache::inputs(), &out.binary) {
+        if buildcache::store_wasm(dir, key, &cacheextras::Extras::of_this_build(), &out.binary) {
             buildcache::log("store");
             if let Some((mdir, rkey, mkey)) = &manifest {
                 cachemanifest::store(mdir, rkey, mkey);
