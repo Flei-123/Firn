@@ -55,6 +55,12 @@ drop_whole
 FIRN_FNCACHE_VERIFY=1 same verified2 $SAFE p.fi; check "verify, everything hits" $?
 [ "$(count verified2.log opt 2)" = "0" ]; check "nothing missed" $?
 
+echo "== 2b. assembled functions =="
+[ "$(count changed.log asm 1)" -gt 0 ]; check "assembler layer hits after a change" $?
+[ "$(count verified2.log asm 2)" = "0" ]; check "assembler layer misses nothing" $?
+FIRN_ASM_THREADS=1 FIRN_FNCACHE=0 FIRN_CACHE_LOG= "$FIRNC" --no-cache $SAFE p.fi -o serial 2> /dev/null
+cmp -s serial verified2; check "identical to the serial assembler" $?
+
 echo "== 3. other outputs and targets =="
 for args in "--emit=asm $SAFE p.fi" "--emit=asm --target=aarch64-linux $SAFE p.fi" \
     "--emit=asm --opt-level=release-fast p.fi" "--emit=asm --opt-level=dev-fast p.fi" "--emit=asm --opt-level=dev p.fi" \

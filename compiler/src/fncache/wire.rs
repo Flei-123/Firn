@@ -84,6 +84,26 @@ impl Wire for i128 {
     }
 }
 
+/// Zigzag: small negative numbers stay short.
+impl Wire for i64 {
+    fn put(&self, out: &mut Vec<u8>) {
+        (((self << 1) ^ (self >> 63)) as u64).put(out);
+    }
+    fn get(r: &mut Reader) -> Option<i64> {
+        let v = u64::get(r)?;
+        Some((v >> 1) as i64 ^ -((v & 1) as i64))
+    }
+}
+
+impl<T: Wire> Wire for Box<T> {
+    fn put(&self, out: &mut Vec<u8>) {
+        (**self).put(out);
+    }
+    fn get(r: &mut Reader) -> Option<Box<T>> {
+        T::get(r).map(Box::new)
+    }
+}
+
 impl Wire for bool {
     fn put(&self, out: &mut Vec<u8>) {
         out.push(u8::from(*self));
