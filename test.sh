@@ -2380,6 +2380,15 @@ else
     grep -E '^(RED|STAGE1)' "$WORK/stage1_154.log" | head -20 | sed 's/^/   /' || true
 fi
 
+echo "== 155. contracts: cache and differential test of the prover (tools/contracts/run.sh) =="
+if FIRNC="$FIRNC" bash tools/contracts/run.sh > "$WORK/contracts.log" 2>&1; then
+    ok
+    tail -2 "$WORK/contracts.log" | sed 's/^/   /' || true
+else
+    bad "tools/contracts/run.sh failed (see .test-work/contracts.log)"
+    grep -E 'FAIL|seed' "$WORK/contracts.log" | head -10 | sed 's/^/   /' || true
+fi
+
 TOTAL=$((PASS + FAIL))
 echo
 if [ "$FAIL" -eq 0 ]; then
