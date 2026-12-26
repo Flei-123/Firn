@@ -49,7 +49,6 @@ def shape(font, text, script, features):
     buf = hb.Buffer()
     buf.add_str(text)
     buf.script = script
-    buf.language = "und"
     buf.direction = "rtl" if script == "Arab" else "ltr"
     hb.shape(font, buf, features)
     glyphs = [i.codepoint for i in buf.glyph_infos]
