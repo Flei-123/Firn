@@ -6,16 +6,19 @@ ROOT=${ROOT:-$(cd "$TESTSKIP_HERE/../.." && pwd)}
 . "$TESTSKIP_HERE/store.sh"
 
 # Never part of an input: kernel views and caches that are keyed by content themselves.
-TESTSKIP_IGNORE='^/(proc|sys|dev)(/|$)|^/(tmp|dev/shm)$|^/tmp/heavy-run\.[^/]*$|/__pycache__(/|$)|\.pyc$|/\.cache/firn(/|$)|/\.cache/firn-test-records(/|$)|/\.cargo/\.(package-cache|global-cache)|/\.cargo-lock$'
+TESTSKIP_IGNORE='^/(proc|sys|dev)(/|$)|^/(tmp|dev/shm)$|^/tmp/heavy-run\.[^/]*$|/__pycache__(/|$)|\.pyc$|/\.cache/firn(/|$)|/\.cache/firn-test-records(/|$)|/\.cargo/\.(package-cache|global-cache)|/\.cargo-(build-)?lock$'
 # Variables that differ between sessions without changing what a test does.
 TESTSKIP_VOLATILE='^(PWD|OLDPWD|SHLVL|_|TMPDIR|WORK|TEST_WORK|TEST_STAGE|TEST_STAGE_ACTIVE|HEAVY_.*|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|CLAUDE.*|.*_API_KEY|TESTSKIP.*|STAGE_LOG_DIR|GATE_LOGS)='
-TESTSKIP_PROGRAM_CALLS='%file,%process,%network,getrandom,clock_gettime,gettimeofday,time,times,nanosleep,clock_nanosleep'
+# No receiving calls: they tell the parser nothing and a transfer would stop on every packet.
+TESTSKIP_NETWORK_CALLS='socket,connect,bind,sendto,sendmsg,sendmmsg'
+TESTSKIP_PROGRAM_CALLS="%file,%process,$TESTSKIP_NETWORK_CALLS,getrandom,clock_gettime,gettimeofday,time,times,nanosleep,clock_nanosleep"
 
 ts_can_trace() {
     [ "${TESTSKIP:-}" != off ] && [ -z "${TESTSKIP_ACTIVE:-}" ] && command -v strace >/dev/null 2>&1
 }
 
 ts_commit() {
+    [ -z "${TESTSKIP_COMMIT:-}" ] || { echo "$TESTSKIP_COMMIT"; return; }
     local c
     c=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null) || { echo unknown; return; }
     git -C "$ROOT" diff --quiet HEAD 2>/dev/null || c="$c+local"
@@ -91,7 +94,7 @@ ts_green_traced() {   # $1 = key, $2 = label, rest = command; rc of the command
     shift 2
     tmp=$(mktemp -d) || return 2
     : > "$tmp/stamp"
-    ts_trace "$tmp" 0 '%file,%process,%network' "$@" || rc=$?
+    ts_trace "$tmp" 0 "%file,%process,$TESTSKIP_NETWORK_CALLS" "$@" || rc=$?
     if [ "$rc" -eq 0 ]; then
         TESTSKIP_WHY=
         ts_record "$key" "$tmp" || echo "testskip: not recorded ($label): ${TESTSKIP_WHY:-store failed}" >&2
@@ -130,6 +133,8 @@ ts_program_skip() {   # $1 = binary, $2 = source file, $3 = mode
     TS_KEY=
     ts_can_trace || return 1
     TS_KEY=$(ts_key program "$PWD" "$2" "$3" "$(sha256sum < "$1")" "$(head -n 5 -- "$2")")
+    # These very bytes were refused before (clock, sockets, threads): tracing them again is waste.
+    if [ -e "$TESTSKIP_STORE/$TS_KEY/never" ]; then TS_KEY=; return 1; fi
     [ -z "${TESTSKIP_ALL:-}" ] || return 1
     TS_SINCE=$(ts_lookup "$TS_KEY") || return 1
     ts_count skip program "$2 [$3]" "$TS_SINCE"
@@ -144,6 +149,11 @@ ts_program_exec() {   # $1 = binary
     ts_trace "$TS_TRACE_DIR" 1 "$TESTSKIP_PROGRAM_CALLS" "$1"
 }
 
+ts_never() {   # $1 = key, $2 = trace dir; only a property of the program is remembered
+    grep -q '^X' "$2/inputs" 2>/dev/null || return 0
+    mkdir -p "$TESTSKIP_STORE/$1" && : > "$TESTSKIP_STORE/$1/never"
+}
+
 ts_program_drop() {
     [ -z "${TS_TRACE_DIR:-}" ] || rm -rf "${TS_TRACE_DIR:?}"
     TS_TRACE_DIR=
@@ -152,7 +162,10 @@ ts_program_drop() {
 ts_program_done() {   # $1 = source file, $2 = mode, $3 = 0 if green
     if [ "$3" -eq 0 ]; then
         ts_count run program "$1 [$2]"
-        [ -z "${TS_TRACE_DIR:-}" ] || ts_record "$TS_KEY" "$TS_TRACE_DIR" || true
+        if [ -n "${TS_TRACE_DIR:-}" ]; then
+            TESTSKIP_WHY=
+            ts_record "$TS_KEY" "$TS_TRACE_DIR" || ts_never "$TS_KEY" "$TS_TRACE_DIR"
+        fi
     else
         ts_count red program "$1 [$2]"
     fi

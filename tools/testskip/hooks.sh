@@ -8,6 +8,7 @@ TESTSKIP_SAY_FD=3
 
 TESTSKIP_STATS=$(mktemp "${TMPDIR:-/tmp}/testskip-stats.XXXXXX")
 export TESTSKIP_STATS
+export TESTSKIP_COMMIT=$(ts_commit)
 trap 'ts_summary; rm -f "$TESTSKIP_STATS"; ts_prune' EXIT
 
 # Only calls of repository test scripts are tests; `python3 -c` helpers pass through.

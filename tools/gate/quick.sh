@@ -31,6 +31,8 @@ fi
 
 export TESTSKIP_STATS=$GATE_LOGS/testskip.stats
 : > "$TESTSKIP_STATS"
+. tools/testskip/skip.sh
+export TESTSKIP_COMMIT=$(ts_commit)
 
 ran=()
 if [ "$#" -gt 0 ]; then
@@ -42,7 +44,6 @@ printf '%s\n' "${ran[@]}" | GATE_LOGS=$GATE_LOGS xargs -P "${GATE_PARALLEL:-4}" 
 
 bash "$GATE/verdict.sh" "$GATE_LOGS" "${ran[@]}"
 rc=$?
-. tools/testskip/skip.sh
 ts_summary
 ts_prune
 echo "gate time: $((SECONDS - started)) s"

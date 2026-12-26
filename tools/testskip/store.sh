@@ -16,7 +16,7 @@ ts_intact() {
 # Prints the commit of the first intact record of $1 whose inputs are all unchanged.
 ts_lookup() {
     local rec body now
-    for rec in $(ls -t -- "$TESTSKIP_STORE/$1" 2>/dev/null | grep -v '^tmp' | head -n "$TESTSKIP_VARIANTS"); do
+    for rec in $(ls -t -- "$TESTSKIP_STORE/$1" 2>/dev/null | grep -vE '^(tmp|never$)' | head -n "$TESTSKIP_VARIANTS"); do
         rec=$TESTSKIP_STORE/$1/$rec
         ts_intact "$rec" || continue
         body=$(sed -e '1d' -e '$d' -- "$rec")
