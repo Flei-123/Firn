@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The two kinds of test programs, shared by test.sh and tools/gate/quick.sh.
 # The caller provides FIRNC, WORK, ok() and bad().
+. "$(dirname "${BASH_SOURCE[0]}")/../testskip/skip.sh"
 
 # ROUND 90: `safe` is the fourth mode, and it is not decoration. The bug of
 # that round (regalloc.rs::inst_clobbers) made 117 of these programs fail
@@ -68,38 +69,52 @@ run_case() {          # $1 = file, $2 = "opt" | "noopt" | "devfast" | "safe"
         sed 's/^/        /' "$WORK/$base.$mode.cerr" | head -8 || true
         return
     fi
+    if ts_program_skip "$bin" "$file" "$mode"; then ok; return 0; fi
+    judge_case "$bin" "$file" "$mode"
+}
+
+# Runs a built program and holds it against line 1; a green run is recorded.
+judge_case() {        # $1 = binary, $2 = file, $3 = mode
+    local bin="$1" file="$2" mode="$3" hdr exp out rc why=""
     hdr=$(head -1 "$file")
     case "$hdr" in
         *expect_out:*)
             exp=${hdr#*expect_out: }
             set +e
-            out=$("$bin")
-            rc=$?
+            out=$(ts_program_exec "$bin"; printf '\n%s %s' "$?" "$TS_TRACE_DIR")
             set -e
-            if [ "$rc" -ne 0 ]; then
-                bad "$file [$mode]: program ended with exit code $rc (expected 0)"
-            elif [ "$out" = "$exp" ]; then
-                ok
-            else
-                bad "$file [$mode]: output '$out', expected '$exp'"
-            fi
+            read -r rc TS_TRACE_DIR <<< "${out##*$'\n'}"
+            out=${out%$'\n'*}
+            out=${out%"${out##*[!$'\n']}"}
+            if [ "$rc" -ne 0 ]; then why="program ended with exit code $rc (expected 0)"
+            elif [ "$out" != "$exp" ]; then why="output '$out', expected '$exp'"; fi
             ;;
         *expect_exit:*)
             exp=${hdr#*expect_exit: }
             set +e
-            "$bin" >/dev/null
+            ts_program_exec "$bin" >/dev/null
             rc=$?
             set -e
-            if [ "$rc" = "$exp" ]; then
-                ok
-            else
-                bad "$file [$mode]: exit code $rc, expected $exp"
-            fi
+            [ "$rc" = "$exp" ] || why="exit code $rc, expected $exp"
             ;;
         *)
             bad "$file: no expectation in line 1 (// expect_exit: / // expect_out:)"
+            return 0
             ;;
     esac
+    # A red run under tracing is judged again without it: the tracer must never decide a test.
+    if [ -n "$why" ] && [ -n "$TS_KEY" ]; then
+        ts_program_drop
+        TESTSKIP=off TS_KEY= judge_case "$bin" "$file" "$mode"
+        return 0
+    fi
+    if [ -z "$why" ]; then
+        ok
+        ts_program_done "$file" "$mode" 0
+    else
+        bad "$file [$mode]: $why"
+        ts_program_done "$file" "$mode" 1
+    fi
 }
 
 # One negative program: the compiler has to refuse it with the message and

@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # The complete test suite for firnc0.
 #
+# Usage: test.sh [--all] [--stage N]
+#   A test whose inputs equal those of its last green run is skipped
+#   ("skipped, unchanged since <commit>"; tools/testskip/README.md).
+#   --all runs everything and refreshes the records. TESTSKIP=off disables both.
+#
 # Sequence:
 #   1. Build the compiler (cargo build --release) -- warnings are reported.
 #   2. Module tests of the compiler (cargo test --release).
@@ -243,9 +248,14 @@ ROOT=$(pwd)
 FIRNC="$ROOT/compiler/target/release/$BRAND_COMPILER"
 WORK="${TEST_WORK:-$ROOT/.test-work}"
 
-if [ "${1:-}" = "--stage" ]; then
-    TEST_STAGE="${2:?usage: test.sh [--stage N]}"
-fi
+usage="usage: test.sh [--all] [--stage N]"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --all) export TESTSKIP_ALL=1; shift ;;
+        --stage) TEST_STAGE="${2:?$usage}"; shift 2 ;;
+        *) echo "$usage" >&2; exit 2 ;;
+    esac
+done
 if [ -n "${TEST_STAGE:-}" ] && [ -z "${TEST_STAGE_ACTIVE:-}" ]; then
     STAGE_SCRIPT=$(mktemp "$ROOT/.test-stage.XXXXXX")
     trap 'rm -f "$STAGE_SCRIPT"' EXIT
@@ -259,6 +269,7 @@ fi
 # Module search path (round 39): `import std.*` resolves over $FIRNLIB to
 # <repo>/lib -- no matter which directory a test project calls from.
 export "$BRAND_SYSROOT_ENV=$ROOT/lib"
+. "$ROOT/tools/testskip/hooks.sh"
 
 PASS=0
 FAIL=0
@@ -283,8 +294,11 @@ cargo build --release --manifest-path compiler/Cargo.toml
 echo "== 1b. repository hygiene: gctext.fi fresh, no new duplicate test numbers (tools/hygiene/check.sh, r574) =="
 if bash tools/hygiene/check.sh; then ok; else bad "tools/hygiene/check.sh"; fi
 
+echo "== 1c. skipping is sound: after every kind of edit the affected test runs (tools/testskip/gate.sh, r1858) =="
+if bash tools/testskip/gate.sh; then ok; else bad "tools/testskip/gate.sh"; fi
+
 echo "== 2. module tests of the compiler =="
-RUST_MIN_STACK=${RUST_MIN_STACK:-268435456} cargo test --release --manifest-path compiler/Cargo.toml -- --test-threads=4 >/dev/null
+RUST_MIN_STACK=${RUST_MIN_STACK:-268435456} testskip_run cargo test --release --manifest-path compiler/Cargo.toml -- --test-threads=4 >/dev/null
 echo "   cargo test: ok"
 
 rm -rf "$WORK"

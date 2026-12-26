@@ -2,13 +2,15 @@
 # The merge checks of a worker, in one run. Run it through heavy:
 #     /root/jarvis/bin/heavy bash tools/gate/quick.sh
 # Exit 0 = nothing is red that known_red.txt does not list.
-# Usage: quick.sh [check ...]   (no argument = every check of checks.list)
+# Usage: quick.sh [--all] [check ...]   (no check = every check of checks.list)
+#        Unchanged checks and test programs are skipped (tools/testskip/README.md); --all runs everything.
 # Env:   GATE_PARALLEL (checks at once, 4), GATE_JOBS (test programs at once, 12),
 #        GATE_LOGS (keep the logs there), TEST_LEVELS (see tools/testcases/run_one.sh)
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
 GATE=tools/gate
+if [ "${1:-}" = --all ]; then export TESTSKIP_ALL=1; shift; fi
 export FIRNC=$ROOT/compiler/target/release/firnc FIRNLIB=$ROOT/lib
 export GATE_JOBS=${GATE_JOBS:-12} TEST_LEVELS=${TEST_LEVELS:-"devfast opt"}
 unset CARGO_TARGET_DIR   # most tools expect the compiler below compiler/target
@@ -27,6 +29,9 @@ if ! cargo build --release --manifest-path compiler/Cargo.toml > "$GATE_LOGS/bui
     exit 1
 fi
 
+export TESTSKIP_STATS=$GATE_LOGS/testskip.stats
+: > "$TESTSKIP_STATS"
+
 ran=()
 if [ "$#" -gt 0 ]; then
     ran=("$@")
@@ -37,5 +42,8 @@ printf '%s\n' "${ran[@]}" | GATE_LOGS=$GATE_LOGS xargs -P "${GATE_PARALLEL:-4}" 
 
 bash "$GATE/verdict.sh" "$GATE_LOGS" "${ran[@]}"
 rc=$?
+. tools/testskip/skip.sh
+ts_summary
+ts_prune
 echo "gate time: $((SECONDS - started)) s"
 exit "$rc"
