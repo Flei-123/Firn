@@ -21,6 +21,7 @@ import x11drv  # noqa: E402
 EDITOR_SIZE = (1180, 760)
 FORM_AT = (1200, 0)
 SOLARIZED_BASE = (0xEE, 0xE8, 0xD5)
+FLUENT_DARK_BASE = (0x1F, 0x1F, 0x1F)
 # Centres of the controls in the wide layout at EDITOR_SIZE, language en.
 SOLARIZED_ROW = (182, 155)
 APPLY = (211, 25)
@@ -96,6 +97,11 @@ class Run:
             program.wait()
         self.server.close()
         shutil.rmtree(self.work, ignore_errors=True)
+
+
+def starts_from_look(run):
+    seen = run.color(run.editor, PAGE_SPOT, FLUENT_DARK_BASE, "editor-start")
+    check("without an active theme it starts from the look in use", seen == FLUENT_DARK_BASE)
 
 
 def preview_apply_revert(run):
@@ -179,6 +185,7 @@ def main():
     run = Run(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
     try:
         check("both windows open", bool(run.editor) and bool(run.form))
+        starts_from_look(run)
         preview_apply_revert(run)
         refused_and_accepted(run)
         edit_save_export(run)
