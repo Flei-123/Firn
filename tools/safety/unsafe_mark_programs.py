@@ -104,6 +104,11 @@ def merge_sites(results):
     return merged
 
 
+def expects_error(name):
+    # A negative test proves that the unmarked site is rejected.
+    return any(line.startswith("// expect_error") for line in read(name)[:8])
+
+
 class Marker:
     def __init__(self, roots, dirs=SCOPES, skip=(), target=None):
         self.dirs = dirs
@@ -117,7 +122,7 @@ class Marker:
     def wrap(self, sites):
         changed = set()
         for name, lines in sites.items():
-            if name in self.given_up or is_generated(name):
+            if name in self.given_up or is_generated(name) or expects_error(name):
                 continue
             src = read(name)
             self.originals.setdefault(name, list(src))
