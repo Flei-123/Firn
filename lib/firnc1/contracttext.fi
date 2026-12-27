@@ -6,8 +6,9 @@ import ast
 import contracttree
 import intern
 import rt
+import vec
 
-export { show }
+export { show, show_bound, resolved }
 
 // Operator spellings in the numbering of `parser.B_*` and `parser.U_*`.
 fn binary_text(op: u32) -> str {
@@ -47,7 +48,40 @@ fn unary_text(op: u32) -> str {
 }
 
 fn show(b: *mut ast.Tree, it: *mut intern.Interner, e: u32, out: *mut rt.Buf) {
+    var none: Vec[u32] = vec_new[u32]()
+    show_bound(b, it, e, &none, &none, out)
+}
+
+// The argument a callee's parameter stands for (auto-deref and `&` removed),
+// otherwise `e` itself. 2/3/5 = `parser.U_ADDR/U_DEREF/U_INOUT`.
+fn resolved(b: *mut ast.Tree, e: u32, names: *mut Vec[u32], args: *mut Vec[u32]) -> u32 {
     unsafe {
+        if ast.e_kind(b, e) != ast.E_ID { return e }
+        var i: usize = 0
+        while i < vec_len[u32](names) {
+            if vec_at[u32](names, i) == ast.e_a(b, e) {
+                var arg: u32 = vec_at[u32](args, i)
+                while ast.e_kind(b, arg) == ast.E_UN && (ast.e_a(b, arg) == 2 || ast.e_a(b, arg) == 3 || ast.e_a(b, arg) == 5) {
+                    arg = ast.e_b(b, arg)
+                }
+                return arg
+            }
+            i = i + 1
+        }
+        return e
+    }
+}
+
+// `show` with the parameters of a callee replaced by the arguments of a call;
+// the names inside an argument are the caller's and are not replaced again.
+fn show_bound(b: *mut ast.Tree, it: *mut intern.Interner, e0: u32, names: *mut Vec[u32], args: *mut Vec[u32],
+    out: *mut rt.Buf) {
+    unsafe {
+        let e: u32 = resolved(b, e0, names, args)
+        if e != e0 {
+            show(b, it, e, out)
+            return
+        }
         let k: u32 = ast.e_kind(b, e)
         if k == ast.E_INT {
             rt.buf_push_dec_u64(out, ast.e_number(b, e))
@@ -57,42 +91,44 @@ fn show(b: *mut ast.Tree, it: *mut intern.Interner, e: u32, out: *mut rt.Buf) {
             source_name(it, ast.e_a(b, e), out)
         } else if k == ast.E_UN {
             contracttree.push_text(out, unary_text(ast.e_a(b, e)))
-            operand(b, it, ast.e_b(b, e), out)
+            operand(b, it, ast.e_b(b, e), names, args, out)
         } else if k == ast.E_BIN {
-            operand(b, it, ast.e_b(b, e), out)
+            operand(b, it, ast.e_b(b, e), names, args, out)
             rt.buf_push(out, 32 as u8)
             contracttree.push_text(out, binary_text(ast.e_a(b, e)))
             rt.buf_push(out, 32 as u8)
-            operand(b, it, ast.e_c(b, e), out)
+            operand(b, it, ast.e_c(b, e), names, args, out)
         } else if k == ast.E_FIELD {
-            operand(b, it, ast.e_a(b, e), out)
+            operand(b, it, ast.e_a(b, e), names, args, out)
             rt.buf_push(out, 46 as u8)
             contracttree.push_name(out, it, ast.e_b(b, e))
         } else if k == ast.E_IDX {
-            operand(b, it, ast.e_a(b, e), out)
+            operand(b, it, ast.e_a(b, e), names, args, out)
             rt.buf_push(out, 91 as u8)
-            show(b, it, ast.e_b(b, e), out)
+            show_bound(b, it, ast.e_b(b, e), names, args, out)
             rt.buf_push(out, 93 as u8)
         } else if k == ast.E_CALL {
-            call(b, it, e, out)
+            call(b, it, e, names, args, out)
         } else if k == ast.E_AS {
-            show(b, it, ast.e_a(b, e), out)
+            show_bound(b, it, ast.e_a(b, e), names, args, out)
         } else {
             contracttree.push_text(out, "..")
         }
     }
 }
 
-fn operand(b: *mut ast.Tree, it: *mut intern.Interner, e: u32, out: *mut rt.Buf) {
+fn operand(b: *mut ast.Tree, it: *mut intern.Interner, e: u32, names: *mut Vec[u32], args: *mut Vec[u32],
+    out: *mut rt.Buf) {
     unsafe {
-        let wrap: bool = ast.e_kind(b, e) == ast.E_BIN
+        let wrap: bool = ast.e_kind(b, resolved(b, e, names, args)) == ast.E_BIN
         if wrap { rt.buf_push(out, 40 as u8) }
-        show(b, it, e, out)
+        show_bound(b, it, e, names, args, out)
         if wrap { rt.buf_push(out, 41 as u8) }
     }
 }
 
-fn call(b: *mut ast.Tree, it: *mut intern.Interner, e: u32, out: *mut rt.Buf) {
+fn call(b: *mut ast.Tree, it: *mut intern.Interner, e: u32, names: *mut Vec[u32], args: *mut Vec[u32],
+    out: *mut rt.Buf) {
     unsafe {
         let name: u32 = ast.e_a(b, e)
         let off: u32 = ast.e_b(b, e)
@@ -100,7 +136,7 @@ fn call(b: *mut ast.Tree, it: *mut intern.Interner, e: u32, out: *mut rt.Buf) {
         var prefix: [u8; 7] = "method "
         var first: u32 = 0
         if len > 0 && intern.intern_prefix(it, name, (&prefix[0]) as u64, 7) {
-            operand(b, it, ast.child_at(b, off), out)
+            operand(b, it, ast.child_at(b, off), names, args, out)
             rt.buf_push(out, 46 as u8)
             rt.buf_push_bytes(out, intern.intern_ptr(it, name) + 7, intern.intern_length(it, name) - 7)
             first = 1
@@ -111,7 +147,7 @@ fn call(b: *mut ast.Tree, it: *mut intern.Interner, e: u32, out: *mut rt.Buf) {
         var i: u32 = first
         while i < len {
             if i > first { contracttree.push_text(out, ", ") }
-            show(b, it, ast.child_at(b, off + i), out)
+            show_bound(b, it, ast.child_at(b, off + i), names, args, out)
             i = i + 1
         }
         rt.buf_push(out, 41 as u8)

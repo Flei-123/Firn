@@ -12,7 +12,7 @@ use super::linear::Lin;
 use super::purity::READING_METHODS;
 use super::term::{type_range, Binding};
 use super::text;
-use super::walk::{each_expr, Outcome, Walker};
+use super::walk::{callee_of, each_expr, Outcome, Walker};
 use super::CHECK;
 
 enum Effect {
@@ -37,7 +37,7 @@ impl Walker<'_> {
         let reads = READING_METHODS.contains(&n.as_str())
             && args.first().is_some_and(|r| crate::foreach::seq_struct(&self.scope.info.tcx, &self.scope.ty(r)).is_some()
                 || matches!(self.scope.ty(r), Type::Array(..)));
-        if reads || n == CHECK || self.table.pure.contains(n) {
+        if reads || n == CHECK || callee_of(self.scope.info, e).is_some_and(|c| self.table.pure.contains(&c)) {
             return Effect::None;
         }
         Effect::Writes
@@ -280,8 +280,9 @@ impl Walker<'_> {
 
     fn call(&mut self, env: &mut Env, e: &Expr, name: &str, args: &[Expr], span: Span) {
         let table = self.table;
-        let Some(contract) = table.contracts.get(name) else {
-            self.plain_call(e, name);
+        let callee = callee_of(self.scope.info, e).unwrap_or_else(|| name.to_string());
+        let Some(contract) = table.contracts.get(&callee) else {
+            self.plain_call(e, name, &callee);
             return;
         };
         let binding = Binding { args: contract.params.iter().cloned().zip(args.iter()).collect(), result: None };
@@ -299,35 +300,36 @@ impl Walker<'_> {
                 let at = format!("{}:{}", cond.span.line, cond.span.col);
                 self.dg.error(
                     span,
-                    format!("this call breaks 'requires {shown}' of '{name}' (declared at {at}); known here: {known}"),
+                    format!("this call breaks 'requires {shown}' of '{callee}' (declared at {at}); known here: {known}"),
                 );
             } else {
-                self.open(span, &format!("'requires {shown}' of '{name}'"), &known);
+                self.open(span, &format!("'requires {shown}' of '{callee}'"), &known);
             }
         }
         if !open {
-            self.out.redirect.insert(e.id, contract.unchecked_entry.clone());
-        } else if !contract.requires.is_empty() {
-            self.out.open_calls.push((e.id, name.to_string(), span));
+            // The suffix is added to the spelling, so `x.m()` stays a method call.
+            let entry = format!("{name}{}", &contract.unchecked_entry[callee.len()..]);
+            self.out.redirect.insert(e.id, entry);
         }
-        let safe = table.no_panic.contains(&format!("{name}__impl")) || table.no_panic.contains(name);
+        let safe = table.no_panic.contains(&format!("{callee}__impl")) || table.no_panic.contains(&callee);
         if !safe {
-            self.open(span, &format!("that '{name}' cannot panic"), "it is not marked #[no_panic]");
+            self.open(span, &format!("that '{callee}' cannot panic"), "it is not marked #[no_panic]");
         }
     }
 
-    fn plain_call(&mut self, e: &Expr, name: &str) {
+    fn plain_call(&mut self, e: &Expr, name: &str, callee: &str) {
         let builtin = READING_METHODS.contains(&name) || name.starts_with("__match");
-        if !builtin && !self.table.no_panic.contains(name) {
-            self.open(e.span, &format!("that '{name}' cannot panic"), "it is not marked #[no_panic]");
+        if !builtin && !self.table.no_panic.contains(callee) {
+            self.open(e.span, &format!("that '{callee}' cannot panic"), "it is not marked #[no_panic]");
         }
     }
 
     /// `let x = f(..)`: the `ensures` of `f` hold for `x`.
     pub fn learn_result(&mut self, env: &mut Env, name: &str, init: &Expr) {
-        let ExprKind::Call(callee, args, _) = &init.kind else { return };
+        let ExprKind::Call(_, args, _) = &init.kind else { return };
         let table = self.table;
-        let Some(contract) = table.contracts.get(callee) else { return };
+        let Some(callee) = callee_of(self.scope.info, init) else { return };
+        let Some(contract) = table.contracts.get(&callee) else { return };
         let place = Expr { id: init.id, span: init.span, kind: ExprKind::Ident(name.to_string()) };
         let result = self.scope.term(env, &mut self.atoms, &place, &Binding::default());
         // A parameter stands for the argument's value after the call, which

@@ -25,8 +25,6 @@ pub(super) struct Outcome {
     pub proven: HashSet<ExprId>,
     /// Call sites to redirect: call id -> new callee.
     pub redirect: HashMap<ExprId, String>,
-    /// Call sites that keep their check: call id, callee, position.
-    pub open_calls: Vec<(ExprId, String, Span)>,
 }
 
 pub(super) struct Walker<'a> {
@@ -44,7 +42,7 @@ pub(super) struct Walker<'a> {
 pub(super) fn run(prog: &mut Program, info: &TypeInfo, table: &Table, dg: &mut Diags) -> HashSet<ExprId> {
     let mut out = Outcome::default();
     for f in &prog.funcs {
-        if !table.wrappers.contains(&f.name) && concerns(f, table) {
+        if !table.wrappers.contains(&f.name) && concerns(f, info, table) {
             walk_function(f, info, table, dg, &mut out);
         }
     }
@@ -52,15 +50,29 @@ pub(super) fn run(prog: &mut Program, info: &TypeInfo, table: &Table, dg: &mut D
     out.proven
 }
 
-fn concerns(f: &FnDecl, table: &Table) -> bool {
-    table.no_panic.contains(&f.name) || table.bodies.contains_key(&f.name) || calls_contract(&f.body, table)
+fn concerns(f: &FnDecl, info: &TypeInfo, table: &Table) -> bool {
+    table.no_panic.contains(&f.name) || table.bodies.contains_key(&f.name) || calls_contract(&f.body, info, table)
 }
 
-fn calls_contract(b: &Block, table: &Table) -> bool {
+fn calls_contract(b: &Block, info: &TypeInfo, table: &Table) -> bool {
+    let mut found = false;
+    each_expr(b, &mut |e| found |= callee_of(info, e).is_some_and(|n| table.contracts.contains_key(&n)));
+    found
+}
+
+/// The function a call reaches: `x.m()` resolves to the method of the
+/// receiver's type; anything unresolved keeps its spelling.
+pub(super) fn callee_of(info: &TypeInfo, e: &Expr) -> Option<String> {
+    let ExprKind::Call(n, args, _) = &e.kind else { return None };
+    Some(crate::impls::call_target(&info.tcx, &info.fns, &info.expr_types, n, args).unwrap_or_else(|| n.clone()))
+}
+
+/// Code that may return from the function without the walk seeing where.
+fn leaves_early(b: &Block) -> bool {
     let mut found = false;
     each_expr(b, &mut |e| {
         if let ExprKind::Call(n, _, _) = &e.kind {
-            found |= table.contracts.contains_key(n);
+            found |= ["__match", "__try", "__catch"].iter().any(|p| n.starts_with(p));
         }
     });
     found
@@ -189,7 +201,9 @@ fn walk_function(f: &FnDecl, info: &TypeInfo, table: &Table, dg: &mut Diags, out
     if !w.diverged {
         w.at_return(&env, None, f.body.end);
     }
-    let proven: Vec<ExprId> = posts.iter().zip(&w.returns).filter(|(_, r)| r.proven).map(|(p, _)| p.check).collect();
+    // A way out the walk does not see may break any `ensures`.
+    let early = leaves_early(&f.body);
+    let proven: Vec<ExprId> = posts.iter().zip(&w.returns).filter(|(_, r)| r.proven && !early).map(|(p, _)| p.check).collect();
     w.out.proven.extend(proven);
 }
 

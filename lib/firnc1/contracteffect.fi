@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MPL-2.0
+// What an expression or block may change (the effect half of
+// compiler/src/contracts/walk_call.rs). Code the walk does not look into
+// (`match`, closures) may also assign any local.
+
+import ast
+import astwalk
+import contractcond
+import contractctx
+import contractenv
+import contracttable
+import contracttree
+import sema
+import types
+import vec
+
+export { EFFECT_NONE, EFFECT_WRITES, EFFECT_HIDDEN, effect_of, expr_has_effects, has_effects, keeps_lengths,
+    is_reading_method, is_hidden_code, leaves_early, assume_tested }
+
+const EFFECT_NONE: u32 = 0
+const EFFECT_WRITES: u32 = 1
+const EFFECT_HIDDEN: u32 = 2
+
+fn is_reading_method(w: *mut contractctx.Walker, name: u32) -> bool {
+    return contractctx.name_is(w, name, "method len") || contractctx.name_is(w, name, "method is_empty")
+        || contractctx.name_is(w, name, "method get") || contractctx.name_is(w, name, "method cap")
+}
+
+fn is_hidden_code(w: *mut contractctx.Walker, e: u32) -> bool {
+    unsafe {
+        let k: u32 = ast.e_kind((*w).b, e)
+        return k == ast.E_LAMBDA || k == ast.E_CALL && contractctx.name_starts(w, ast.e_a((*w).b, e), "__match")
+    }
+}
+
+// Code that may return from the function without the walk seeing where.
+fn leaves_early(w: *mut contractctx.Walker, e: u32) -> bool {
+    unsafe {
+        if ast.e_kind((*w).b, e) != ast.E_CALL { return false }
+        let name: u32 = ast.e_a((*w).b, e)
+        return contractctx.name_starts(w, name, "__match") || contractctx.name_starts(w, name, "__try")
+            || contractctx.name_starts(w, name, "__catch")
+    }
+}
+
+fn reads_sequence(w: *mut contractctx.Walker, e: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if !is_reading_method(w, ast.e_a(b, e)) || ast.e_c(b, e) == 0 { return false }
+        let tt: *mut types.Types = sema.sema_types((*w).s)
+        let t: u32 = contractctx.ty_of(w, ast.child_at(b, ast.e_b(b, e)))
+        return sema.sema_is_seq((*w).s, t) || types.ty_kind(tt, t) == types.K_ARR
+    }
+}
+
+fn effect_of(w: *mut contractctx.Walker, e: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let k: u32 = ast.e_kind(b, e)
+        if is_hidden_code(w, e) { return EFFECT_HIDDEN }
+        if k == ast.E_SYSCALL { return EFFECT_WRITES }
+        // `e_number` of a call marks `size_of`, which runs no code.
+        if k != ast.E_CALL || ast.e_number(b, e) != 0 { return EFFECT_NONE }
+        if reads_sequence(w, e) || contractctx.name_starts(w, ast.e_a(b, e), "__contract_check ") { return EFFECT_NONE }
+        if contracttable.has(&(*(*w).table).pure, contractctx.callee_of(w, e)) { return EFFECT_NONE }
+        return EFFECT_WRITES
+    }
+}
+
+fn expr_has_effects(w: *mut contractctx.Walker, e: u32) -> bool {
+    unsafe {
+        if effect_of(w, e) != EFFECT_NONE { return true }
+        var parts: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&parts)
+        contracttree.children((*w).b, e, &parts)
+        var i: usize = 0
+        while i < vec_len[u32](&parts) {
+            if expr_has_effects(w, vec_at[u32](&parts, i)) { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// May the block change anything reachable through memory?
+fn has_effects(w: *mut contractctx.Walker, blk: u32) -> bool {
+    unsafe {
+        var exprs: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&exprs)
+        astwalk.block_exprs((*w).b, blk, &exprs)
+        var i: usize = 0
+        while i < vec_len[u32](&exprs) {
+            if effect_of(w, vec_at[u32](&exprs, i)) != EFFECT_NONE { return true }
+            i = i + 1
+        }
+        return block_writes_place(w, blk)
+    }
+}
+
+// A store through a field, pointer or non-integer element in the block.
+fn block_writes_place(w: *mut contractctx.Walker, blk: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        var i: u32 = 0
+        while i < ast.b_len(b, blk) {
+            if stmt_writes_place(w, ast.slist_at(b, ast.b_off(b, blk) + i)) { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn stmt_writes_place(w: *mut contractctx.Walker, s: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if s == ast.NOTHING { return false }
+        let k: u32 = ast.s_kind(b, s)
+        if k == ast.S_ZUW || k == ast.S_ZUWOP || k == ast.S_STEP { return writes_place(w, ast.s_a(b, s)) }
+        if k == ast.S_IF { return block_writes_place(w, ast.s_b(b, s)) || stmt_writes_place(w, ast.s_c(b, s)) }
+        if k == ast.S_WHILE { return block_writes_place(w, ast.s_b(b, s)) }
+        if k == ast.S_FOR { return block_writes_place(w, ast.s_d(b, s)) }
+        if k == ast.S_BLOCK { return block_writes_place(w, ast.s_a(b, s)) }
+        if k == ast.S_DEFER || k == ast.S_ERRDEFER { return stmt_writes_place(w, ast.s_a(b, s)) }
+        return false
+    }
+}
+
+fn writes_place(w: *mut contractctx.Walker, target: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let k: u32 = ast.e_kind(b, target)
+        if k == ast.E_FIELD || k == ast.E_UN && ast.e_a(b, target) == 3 { return true }
+        return k == ast.E_IDX && !keeps_lengths(w, target, ast.e_a(b, target))
+    }
+}
+
+// An integer element of an array or vector holds no length and no field.
+fn keeps_lengths(w: *mut contractctx.Walker, element: u32, base: u32) -> bool {
+    unsafe {
+        let tt: *mut types.Types = sema.sema_types((*w).s)
+        var t: u32 = contractctx.ty_of(w, base)
+        if types.ty_kind(tt, t) == types.K_PTR {
+            let inner: u32 = types.ty_a(tt, t)
+            if types.ty_kind(tt, inner) == types.K_ARR || types.ty_kind(tt, inner) == types.K_STRUCT { t = inner }
+        }
+        let sequence: bool = types.ty_kind(tt, t) == types.K_ARR || sema.sema_is_seq((*w).s, t)
+        return sequence && types.is_int(tt, contractctx.ty_of(w, element))
+    }
+}
+
+// Adds `cond` as a fact, unless evaluating it changed what it read.
+fn assume_tested(w: *mut contractctx.Walker, env: *mut contractenv.Env, cond: u32, want: bool) {
+    if expr_has_effects(w, cond) { return }
+    var none: contractctx.Binding = contractctx.binding_new()
+    defer contractctx.binding_free(&none)
+    contractcond.assume(w, env, cond, want, &none)
+}

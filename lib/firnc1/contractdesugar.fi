@@ -7,6 +7,7 @@
 import ast
 import contractnodes
 import contractpure
+import contracttable
 import contracttext
 import contracttree
 import intern
@@ -25,7 +26,7 @@ struct Split {
     ensures: Vec[u32],
 }
 
-fn run(b: *mut ast.Tree, it: *mut intern.Interner) {
+fn run(b: *mut ast.Tree, it: *mut intern.Interner, table: *mut contracttable.Table) {
     unsafe {
         var c: contractnodes.Cx = contractnodes.Cx {
             b: b, it: it,
@@ -41,14 +42,42 @@ fn run(b: *mut ast.Tree, it: *mut intern.Interner) {
             if has_marker(&c, i) { vec_push[u32](&marked, i as u32) }
             i = i + 1
         }
-        if vec_len[u32](&marked) == 0 { return }
-        split_all(&c, &marked)
+        note_no_panic(b, table)
+        if vec_len[u32](&marked) == 0 {
+            if vec_len[u32](&(*table).no_panic) > 0 {
+                var pure: contractpure.Purity = contractpure.purity_new(b, it)
+                defer contractpure.purity_free(&pure)
+                note_pure(b, &pure, table)
+            }
+            return
+        }
+        split_all(&c, &marked, table)
     }
 }
 
 // The conditions of all functions lie in one list, as records of
 // `function, requires count, ensures count, conditions..`.
-fn split_all(c: *mut contractnodes.Cx, marked: *mut Vec[u32]) {
+fn note_no_panic(b: *mut ast.Tree, table: *mut contracttable.Table) {
+    unsafe {
+        var i: usize = 0
+        while i < ast.fn_count(b) {
+            if ast.fn_no_panic(b, i) { vec_push[u32](&(*table).no_panic, ast.fn_name(b, i)) }
+            i = i + 1
+        }
+    }
+}
+
+fn note_pure(b: *mut ast.Tree, pure: *mut contractpure.Purity, table: *mut contracttable.Table) {
+    unsafe {
+        var i: usize = 0
+        while i < ast.fn_count(b) {
+            if contractpure.purity_of(pure, i) { vec_push[u32](&(*table).pure, ast.fn_name(b, i)) }
+            i = i + 1
+        }
+    }
+}
+
+fn split_all(c: *mut contractnodes.Cx, marked: *mut Vec[u32], table: *mut contracttable.Table) {
     unsafe {
         var records: Vec[u32] = vec_new[u32]()
         defer vec_free[u32](&records)
@@ -60,6 +89,7 @@ fn split_all(c: *mut contractnodes.Cx, marked: *mut Vec[u32]) {
         }
         var pure: contractpure.Purity = contractpure.purity_new((*c).b, (*c).it)
         defer contractpure.purity_free(&pure)
+        note_pure((*c).b, &pure, table)
         var at: usize = 0
         while at < vec_len[u32](&records) {
             var s: Split = Split { fi: vec_at[u32](&records, at) as usize, requires: vec_new[u32](), ensures: vec_new[u32]() }
@@ -69,7 +99,7 @@ fn split_all(c: *mut contractnodes.Cx, marked: *mut Vec[u32]) {
             read_list(&records, at, n_requires, &s.requires)
             read_list(&records, at + n_requires, n_ensures, &s.ensures)
             at = at + n_requires + n_ensures
-            split_one(c, &pure, &s)
+            split_one(c, &pure, &s, table)
             vec_free[u32](&s.requires)
             vec_free[u32](&s.ensures)
         }
@@ -246,7 +276,7 @@ fn build_post(c: *mut contractnodes.Cx, pure: *mut contractpure.Purity, s: *mut 
             contractnodes.append(&olds, &checks)
         }
         let post: u32 = contractnodes.suffixed(c, ast.fn_name(b, fi), "__post")
-        contractnodes.internal(c, fi, post, contractnodes.block_of(c, &olds, ast.fn_body(b, fi)))
+        contractnodes.internal(c, fi, post, contractnodes.block_of(c, &olds, ast.fn_body(b, fi)), 0)
         return post
     }
 }
@@ -286,17 +316,32 @@ fn build_front(c: *mut contractnodes.Cx, pure: *mut contractpure.Purity, s: *mut
     }
 }
 
-fn split_one(c: *mut contractnodes.Cx, pure: *mut contractpure.Purity, s: *mut Split) {
+fn split_one(c: *mut contractnodes.Cx, pure: *mut contractpure.Purity, s: *mut Split, table: *mut contracttable.Table) {
     unsafe {
         let b: *mut ast.Tree = (*c).b
         let fi: usize = (*s).fi
-        let body_name: u32 = contractnodes.suffixed(c, ast.fn_name(b, fi), "__impl")
+        let name: u32 = ast.fn_name(b, fi)
+        let body_name: u32 = contractnodes.suffixed(c, name, "__impl")
         var entry: u32 = body_name
         if vec_len[u32](&(*s).ensures) > 0 {
             entry = build_post(c, pure, s, body_name)
+            vec_push[u32](&(*table).wrappers, entry)
         }
         let front: u32 = build_front(c, pure, s, entry)
-        contractnodes.internal(c, fi, body_name, ast.fn_body(b, fi))
+        vec_push[u32](&(*table).wrappers, name)
+        contractnodes.internal(c, fi, body_name, ast.fn_body(b, fi), ast.fn_attrs(b, fi) & ast.FN_UNCHECKED)
+        // the obligation of `#[no_panic]` moves to the body, the front only checks
+        if ast.fn_no_panic(b, fi) { rename(&(*table).no_panic, name, body_name) }
+        ast.fn_attrs_set(b, fi, 0)
         ast.fn_body_set(b, fi, front)
+        contracttable.add_contract(table, name, body_name, entry, fi as u32, &(*s).requires, &(*s).ensures)
+    }
+}
+
+fn rename(list: *mut Vec[u32], from: u32, to: u32) {
+    var i: usize = 0
+    while i < vec_len[u32](list) {
+        if vec_at[u32](list, i) == from { vec_set[u32](list, i, to) }
+        i = i + 1
     }
 }

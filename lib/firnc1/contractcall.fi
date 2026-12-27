@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MPL-2.0
+// Calls: what the callee `requires` (proven calls skip the checks) and what
+// its `ensures` teach about the result.
+
+import ast
+import contractcond
+import contractctx
+import contracteffect
+import contractenv
+import contractlinear
+import contracttable
+import contractterm
+import contracttext
+import intern
+import rt
+import vec
+
+export { call, learn_result }
+
+// The parameter names of entry `ci` bound to the arguments of the call `e`.
+fn bind_args(w: *mut contractctx.Walker, ci: u32, e: u32, bound: *mut contractctx.Binding) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let fi: usize = vec_at[u32](&(*(*w).table).fns, ci as usize) as usize
+        var i: u32 = 0
+        while i < ast.fn_plen(b, fi) && i < ast.e_c(b, e) {
+            vec_push[u32](&(*bound).names, ast.param_name(b, ast.fn_poff(b, fi) + i))
+            vec_push[u32](&(*bound).args, ast.child_at(b, ast.e_b(b, e) + i))
+            i = i + 1
+        }
+    }
+}
+
+fn args_have_effects(w: *mut contractctx.Walker, e: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        var i: u32 = 0
+        while i < ast.e_c(b, e) {
+            if contracteffect.expr_has_effects(w, ast.child_at(b, ast.e_b(b, e) + i)) { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn open_panic(w: *mut contractctx.Walker, e: u32, name: u32) {
+    unsafe {
+        var what: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&what)
+        contractctx.push_text(&what, "that '")
+        contractctx.push_name(w, &what, name)
+        contractctx.push_text(&what, "' cannot panic")
+        var known: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&known)
+        contractctx.push_text(&known, "it is not marked #[no_panic]")
+        contractctx.open(w, ast.expr_pos((*w).b, e), ast.expr_len((*w).b, e), &what, &known)
+    }
+}
+
+fn plain_call(w: *mut contractctx.Walker, e: u32, name: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let builtin: bool = ast.e_number(b, e) != 0 || contracteffect.is_reading_method(w, ast.e_a(b, e))
+            || contractctx.name_starts(w, name, "__match")
+        if !builtin && !contracttable.has(&(*(*w).table).no_panic, name) { open_panic(w, e, name) }
+    }
+}
+
+// "this call breaks 'requires X' of 'f' (declared at L:C); known here: .."
+fn report_broken(w: *mut contractctx.Walker, e: u32, name: u32, cond: u32, known: *mut rt.Buf) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        var m: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&m)
+        contractctx.push_text(&m, "this call breaks 'requires ")
+        contractctx.push_show(w, &m, cond)
+        contractctx.push_text(&m, "' of '")
+        contractctx.push_name(w, &m, name)
+        contractctx.push_text(&m, "' (declared at ")
+        rt.buf_push_dec_u64(&m, ast.pos_line(ast.expr_pos(b, cond)) as u64)
+        rt.buf_push(&m, 58 as u8)
+        rt.buf_push_dec_u64(&m, ast.pos_col(ast.expr_pos(b, cond)) as u64)
+        contractctx.push_text(&m, "); known here: ")
+        rt.buf_push_bytes(&m, rt.buf_ptr(known), rt.buf_len(known))
+        contractctx.report_error(w, ast.expr_pos(b, e), ast.expr_len(b, e), &m)
+    }
+}
+
+// False when the `requires` stays a run-time check.
+fn demand(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, name: u32, cond: u32, stable: bool,
+    bound: *mut contractctx.Binding) -> bool {
+    unsafe {
+        if stable && contractcond.prove(w, env, cond, true, bound) { return true }
+        var known: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&known)
+        contractcond.known(w, env, cond, bound, &known)
+        if stable && contractcond.prove(w, env, cond, false, bound) {
+            report_broken(w, e, name, cond, &known)
+        } else {
+            var what: rt.Buf = rt.buf_new()
+            defer rt.buf_free(&what)
+            contractctx.push_text(&what, "'requires ")
+            contractctx.push_show(w, &what, cond)
+            contractctx.push_text(&what, "' of '")
+            contractctx.push_name(w, &what, name)
+            rt.buf_push(&what, 39 as u8)
+            contractctx.open(w, ast.expr_pos((*w).b, e), ast.expr_len((*w).b, e), &what, &known)
+        }
+        return false
+    }
+}
+
+// The new spelling of the call: the suffix of the unchecked entry is added to
+// it, so that `x.m()` stays a method call and keeps its receiver handling.
+fn entry_spelling(w: *mut contractctx.Walker, e: u32, name: u32, entry: u32) -> u32 {
+    unsafe {
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        contractctx.push_name(w, &text, ast.e_a((*w).b, e))
+        let base: usize = intern.intern_length((*w).it, name)
+        rt.buf_push_bytes(&text, intern.intern_ptr((*w).it, entry) + base as u64,
+            intern.intern_length((*w).it, entry) - base)
+        return intern.intern_number((*w).it, rt.buf_ptr(&text), rt.buf_len(&text)) as u32
+    }
+}
+
+fn call(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32) {
+    unsafe {
+        let name: u32 = contractctx.callee_of(w, e)
+        let t: *mut contracttable.Table = (*w).table
+        let ci: u32 = contracttable.contract_of(t, name)
+        if ci == ast.NOTHING {
+            plain_call(w, e, name)
+            return
+        }
+        var bound: contractctx.Binding = contractctx.binding_new()
+        defer contractctx.binding_free(&bound)
+        bind_args(w, ci, e, &bound)
+        // An argument that changes something may leave another one outdated.
+        let stable: bool = !args_have_effects(w, e)
+        let off: u32 = vec_at[u32](&(*t).req_off, ci as usize)
+        let count: u32 = vec_at[u32](&(*t).req_len, ci as usize)
+        var proven: bool = true
+        var i: u32 = 0
+        while i < count {
+            let cond: u32 = vec_at[u32](&(*t).conds, (off + i) as usize)
+            if !demand(w, env, e, name, cond, stable, &bound) { proven = false }
+            i = i + 1
+        }
+        if proven {
+            contractctx.redirect_call(w, e, entry_spelling(w, e, name, vec_at[u32](&(*t).entries, ci as usize)))
+        }
+        let body: u32 = vec_at[u32](&(*t).bodies, ci as usize)
+        if !contracttable.has(&(*t).no_panic, body) && !contracttable.has(&(*t).no_panic, name) {
+            open_panic(w, e, name)
+        }
+    }
+}
+
+// A parameter stands for the argument's value after the call, which is only
+// the same if the argument is not the name just bound.
+fn args_unsettled(w: *mut contractctx.Walker, e: u32, name: u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        var i: u32 = 0
+        while i < ast.e_c(b, e) {
+            let a: u32 = ast.child_at(b, ast.e_b(b, e) + i)
+            if contractctx.root_name(w, a) == name || contracteffect.expr_has_effects(w, a) { return true }
+            // 5 = `parser.U_INOUT`
+            if ast.e_kind(b, a) == ast.E_UN && ast.e_a(b, a) == 5 { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// `let x = f(..)`: the `ensures` of `f` hold for `x` (`result` is its term).
+fn learn_result(w: *mut contractctx.Walker, env: *mut contractenv.Env, name: u32, init: u32, result: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if ast.e_kind(b, init) != ast.E_CALL { return }
+        let t: *mut contracttable.Table = (*w).table
+        let ci: u32 = contracttable.contract_of(t, contractctx.callee_of(w, init))
+        if ci == ast.NOTHING || args_unsettled(w, init, name) { return }
+        var bound: contractctx.Binding = contractctx.binding_new()
+        defer contractctx.binding_free(&bound)
+        bind_args(w, ci, init, &bound)
+        bound.result = result
+        let off: u32 = vec_at[u32](&(*t).req_off, ci as usize) + vec_at[u32](&(*t).req_len, ci as usize)
+        let count: u32 = vec_at[u32](&(*t).ens_len, ci as usize)
+        var i: u32 = 0
+        while i < count {
+            let cond: u32 = vec_at[u32](&(*t).conds, (off + i) as usize)
+            if !mentions_old(w, cond) { contractcond.assume(w, env, cond, true, &bound) }
+            i = i + 1
+        }
+    }
+}
+
+fn mentions_old(w: *mut contractctx.Walker, cond: u32) -> bool {
+    unsafe {
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        contracttext.show((*w).b, (*w).it, cond, &text)
+        var i: usize = 0
+        while i + 5 <= rt.buf_len(&text) {
+            let p: u64 = rt.buf_ptr(&text) + i as u64
+            if rt.ld8(p, 0) == 95 as u8 && rt.ld8(p, 1) == 95 as u8 && rt.ld8(p, 2) == 111 as u8
+                && rt.ld8(p, 3) == 108 as u8 && rt.ld8(p, 4) == 100 as u8 {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
