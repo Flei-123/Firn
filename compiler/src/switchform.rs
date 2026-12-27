@@ -95,7 +95,7 @@ fn same_phi_values(f: &Func, target: BlockId, a: BlockId, b: BlockId) -> bool {
     })
 }
 
-fn phis_match_links(f: &Func, links: &[(BlockId, i128, BlockId)], from: BlockId, target: BlockId) -> bool {
+fn phis_match_chain(f: &Func, links: &[(BlockId, i128, BlockId)], from: BlockId, target: BlockId) -> bool {
     links.iter().filter(|l| l.2 == target).all(|l| same_phi_values(f, target, l.0, from))
 }
 
@@ -110,7 +110,7 @@ fn chain_at(f: &Func, info: &Info, head: usize) -> Option<Chain> {
         if next.value != first.value || next.ty != first.ty || !cases.insert(next.case) {
             break;
         }
-        if at as usize == head || !phis_match_links(f, &links, at, next.hit) {
+        if at as usize == head || !phis_match_chain(f, &links, at, next.hit) {
             break;
         }
         links.push((at, next.case, next.hit));
@@ -119,7 +119,7 @@ fn chain_at(f: &Func, info: &Info, head: usize) -> Option<Chain> {
     // The default edge leaves from the last link and may land on a case target as well.
     while links.len() >= MIN_CASES {
         let last = links[links.len() - 1].0;
-        if phis_match_links(f, &links, last, default) {
+        if phis_match_chain(f, &links, last, default) {
             return Some(Chain { head, value: first.value, ty: first.ty, links, default });
         }
         links.pop();
