@@ -1,29 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/fui/themeedit/themeedit_library.fi -- the theme gallery: one card per theme
-// with a picture of it; the whole card selects. The cards are built once and filled
-// from the store (the window's tree is retained).
+// with a picture of it; the whole card selects. The pictures are painted when the
+// store changes; the page's card list is rewritten on every change.
 import std.rt
-import fui.a11y
 import fui.app
 import fui.appctl
-import fui.elapp
-import fui.lay
-import fui.scene
+import fui.page.pageapp
+import fui.page.pageview
 import fui.theme
 import fui.themeio.themeact
 import fui.themeio.themedoc
 import fui.themeedit.themeedit_draft
-import fui.themeedit.themeedit_look
+import fui.themeedit.themeedit_page
 import fui.themeedit.themeedit_picture
 import fui.themeedit.themeedit_session
 import fui.themeedit.themeedit_text
 
-export { library_build, library_refresh, library_relist }
+export { library_bind, library_refresh, library_relist }
 
 const SLOTS: usize = 24
-const SLOT_BYTES: usize = 256
 const ID_CAP: usize = 48
-const SPOKEN_CAP: usize = 128
+const NAME_CAP: usize = 96
 const THUMB_W: usize = 100
 const THUMB_H: usize = 62
 // the picture is painted at twice its size, so it stays sharp on a dense screen
@@ -32,59 +29,34 @@ const THUMB_DENSITY: usize = 2
 struct Slot {
     id: [u8; 48],
     id_n: usize,
-    card: usize,
-    picture_node: usize,
-    name: usize,
-    tag: usize,
+    name: [u8; 96],
+    name_n: usize,
     picture: *mut themeedit_picture.Picture,
-    spoken: [u8; 128], // the accessible name; a11y keeps the pointer
 }
 
 static mut SLOT: u64 = 0 // SLOTS records
 static mut USED: usize = 0
-static mut MORE: usize = 0 // the "there are more" line
 static mut PENDING: usize = 0 // the card asked for while changes are unsaved
 
 fn slot(k: usize) -> *mut Slot {
-    unsafe { return (SLOT + (k * SLOT_BYTES) as u64) as *mut Slot }
+    unsafe { return (SLOT + (k * size_of[Slot]()) as u64) as *mut Slot }
 }
 
 fn slot_id(k: usize) -> str {
     unsafe { return str { p: (&(*slot(k)).id[0]) as *u8, n: (*slot(k)).id_n } }
 }
 
-fn centred_text(a: *mut app.App, name: str) -> usize {
-    let id: usize = elapp.classes(a, app.label(a, "-", 0), name)
-    lay.text_wrap(a, id)
-    return id
+fn slot_name(k: usize) -> str {
+    unsafe { return str { p: (&(*slot(k)).name[0]) as *u8, n: (*slot(k)).name_n } }
 }
 
-fn build_card(a: *mut app.App, k: usize) {
+fn keep_name(k: usize, name: str) {
     let s: *mut Slot = slot(k)
     unsafe {
-        (*s).card = elapp.button(a, "theme")
-        app.node_set_click(a, (*s).card, pick)
-        (*s).picture = themeedit_picture.picture_new(THUMB_W * THUMB_DENSITY, THUMB_H * THUMB_DENSITY)
-        (*s).picture_node = app.image(a, themeedit_picture.picture_image((*s).picture), THUMB_W, THUMB_H)
-        (*s).name = centred_text(a, "name")
-        (*s).tag = centred_text(a, "tag")
-        app.end(a)
-        lay.gone(a, (*s).card, true)
-    }
-}
-
-fn library_build(a: *mut app.App) {
-    unsafe { SLOT = rt.heap_alloc(SLOTS * SLOT_BYTES) }
-    elapp.open(a, "gallery")
-    var k: usize = 0
-    while k < SLOTS {
-        build_card(a, k)
-        k = k + 1
-    }
-    app.end(a)
-    unsafe {
-        MORE = themeedit_look.caption(a, themeedit_text.tr_more_themes())
-        lay.gone(a, MORE, true)
+        var n: usize = name.n
+        if n > NAME_CAP { n = NAME_CAP }
+        rt.mem_copy((&(*s).name[0]) as u64, name.p as u64, n)
+        (*s).name_n = n
     }
 }
 
@@ -95,68 +67,61 @@ fn push_part(b: *mut rt.Buf, s: str) {
     unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) }
 }
 
-// What a screen reader says: the name and everything the card shows by looks alone.
-fn speak(a: *mut app.App, k: usize, editing: bool, in_use: bool, own: bool) {
-    let s: *mut Slot = slot(k)
-    var b: rt.Buf = rt.buf_new()
-    unsafe {
-        push_part(&b, app.text(a, (*s).name))
-        if editing { push_part(&b, themeedit_text.tr_selected()) }
-        if in_use { push_part(&b, themeedit_text.tr_active()) }
-        if own { push_part(&b, themeedit_text.tr_own()) } else { push_part(&b, themeedit_text.tr_built_in()) }
-        var n: usize = rt.buf_len(&b)
-        if n > SPOKEN_CAP { n = SPOKEN_CAP }
-        rt.mem_copy((&(*s).spoken[0]) as u64, rt.buf_ptr(&b), n)
-        a11y.a11y_set_name(app.ax(a), (*s).card, (&(*s).spoken[0]) as u64, n)
-    }
-    rt.buf_free(&b)
-}
-
-fn mark(a: *mut app.App, k: usize, active: str) {
+// One card: what it shows, and in `spoken` everything it shows by looks alone too.
+fn add_card(v: *mut pageview.View, k: usize, active: str) {
     let id: str = slot_id(k)
-    let s: *mut Slot = slot(k)
     let session: *mut themeedit_session.Session = themeedit_session.session()
     let own: bool = themeact.act_is_own(id)
     let in_use: bool = themeedit_session.same(id, active)
     var editing: bool = false
     unsafe { editing = themeedit_session.same(id, themeedit_draft.draft_id(&(*session).draft)) }
-    var b: rt.Buf = rt.buf_new()
-    if in_use { push_part(&b, themeedit_text.tr_active()) }
-    if own { push_part(&b, themeedit_text.tr_own()) }
+    var tag: rt.Buf = rt.buf_new()
+    var spoken: rt.Buf = rt.buf_new()
+    var pic: rt.Buf = rt.buf_new()
+    if in_use { push_part(&tag, themeedit_text.tr_active()) }
+    if own { push_part(&tag, themeedit_text.tr_own()) }
+    push_part(&spoken, slot_name(k))
+    if editing { push_part(&spoken, themeedit_text.tr_selected()) }
+    if in_use { push_part(&spoken, themeedit_text.tr_active()) }
+    if own { push_part(&spoken, themeedit_text.tr_own()) } else { push_part(&spoken, themeedit_text.tr_built_in()) }
+    var on: str = ""
+    if editing { on = "yes" }
     unsafe {
-        themeedit_look.set_class(a, (*s).card, "on", editing)
-        app.set_text(a, (*s).tag, str { p: rt.buf_data(&b), n: rt.buf_len(&b) })
-        lay.gone(a, (*s).tag, rt.buf_len(&b) == 0)
+        themeedit_page.add_cards(v, id, themeedit_picture.picture_name("card", k, &pic), slot_name(k),
+            str { p: rt.buf_data(&tag), n: rt.buf_len(&tag) }, on,
+            str { p: rt.buf_data(&spoken), n: rt.buf_len(&spoken) })
     }
-    rt.buf_free(&b)
-    speak(a, k, editing, in_use, own)
+    rt.buf_free(&tag)
+    rt.buf_free(&spoken)
+    rt.buf_free(&pic)
 }
 
 fn library_refresh(a: *mut app.App) {
+    let v: *mut pageview.View = pageapp.view(a)
     var active: rt.Buf = rt.buf_new()
     themeact.act_active(&active)
+    var n: usize = 0
+    unsafe {
+        let p: u64 = rt.buf_data(&active) as u64
+        while n < rt.buf_len(&active) && *((p + n as u64) as *u8) != 10 as u8 {
+            n = n + 1
+        }
+    }
+    themeedit_page.clear_cards(v)
     var k: usize = 0
     unsafe {
         while k < USED {
-            mark(a, k, str { p: rt.buf_data(&active), n: rt.buf_len(&active) })
+            add_card(v, k, str { p: rt.buf_data(&active), n: n })
             k = k + 1
         }
     }
     rt.buf_free(&active)
 }
 
-// set_text keeps what it is given as far as the compiler knows, so a name that
-// lives in this frame goes through a heap buffer.
-fn set_copied(a: *mut app.App, node: usize, text: str) {
-    var b: rt.Buf = rt.buf_new()
-    unsafe { rt.buf_push_bytes(&b, text.p as u64, text.n) }
-    app.set_text(a, node, str { p: rt.buf_data(&b), n: rt.buf_len(&b) })
-    rt.buf_free(&b)
-}
-
 // Name and picture of card `k`, from the stored theme.
-fn fill_card(a: *mut app.App, k: usize) {
-    let s: *mut Slot = slot(k)
+// keep_name copies the bytes; the checker only sees the length of a str into the frame being stored.
+#[allow_escape]
+fn fill_card(k: usize) {
     var d: themeedit_draft.Draft = themeedit_draft.draft_new()
     let session: *mut themeedit_session.Session = themeedit_session.session()
     var why: themedoc.Problem = themedoc.problem_new()
@@ -165,59 +130,47 @@ fn fill_card(a: *mut app.App, k: usize) {
         var t: theme.Theme = theme.theme_new(d.dark)
         if themeedit_draft.draft_load(&d, slot_id(k), &why) {
             themeedit_draft.draft_theme(&d, &t)
-            set_copied(a, (*s).name, themeedit_draft.draft_name(&d))
+            keep_name(k, themeedit_draft.draft_name(&d))
         } else {
-            app.set_text(a, (*s).name, slot_id(k))
+            keep_name(k, slot_id(k))
         }
-        themeedit_picture.picture_thumbnail((*s).picture, &t)
-        scene.node_set_image(app.app_scene(a), (*s).picture_node, themeedit_picture.picture_image((*s).picture),
-            THUMB_W, THUMB_H)
-        lay.gone(a, (*s).card, false)
+        themeedit_picture.picture_thumbnail((*slot(k)).picture, &t)
     }
 }
 
 // Takes one id of the list into the next card.
-fn take_id(a: *mut app.App, p: u64, n: usize) {
+fn take_id(p: u64, n: usize) {
     unsafe {
         if n == 0 || n > ID_CAP || USED >= SLOTS { return }
         let s: *mut Slot = slot(USED)
         rt.mem_copy((&(*s).id[0]) as u64, p, n)
         (*s).id_n = n
-        fill_card(a, USED)
+        fill_card(USED)
         USED = USED + 1
     }
 }
 
 fn library_relist(a: *mut app.App) {
-    unsafe {
-        var ids: rt.Buf = rt.buf_new()
-        themeact.act_list(&ids)
-        let p: u64 = rt.buf_data(&ids) as u64
-        let n: usize = rt.buf_len(&ids)
-        var start: usize = 0
-        var total: usize = 0
-        var i: usize = 0
-        unsafe { USED = 0 }
-        while i < n {
-            if *((p + i as u64) as *u8) == 10 as u8 {
-                take_id(a, p + start as u64, i - start)
-                total = total + 1
-                start = i + 1
-            }
-            i = i + 1
+    var ids: rt.Buf = rt.buf_new()
+    themeact.act_list(&ids)
+    let p: u64 = rt.buf_data(&ids) as u64
+    let n: usize = rt.buf_len(&ids)
+    var start: usize = 0
+    var total: usize = 0
+    var i: usize = 0
+    unsafe { USED = 0 }
+    while i < n {
+        if *((p + i as u64) as *u8) == 10 as u8 {
+            take_id(p + start as u64, i - start)
+            total = total + 1
+            start = i + 1
         }
-        rt.buf_free(&ids)
-        var k: usize = 0
-        unsafe {
-            k = USED
-            lay.gone(a, MORE, total <= SLOTS)
-        }
-        while k < SLOTS {
-            unsafe { lay.gone(a, (*slot(k)).card, true) }
-            k = k + 1
-        }
-        library_refresh(a)
+        i = i + 1
     }
+    rt.buf_free(&ids)
+    let more: bool = themeedit_page.set_more(pageapp.view(a), total > SLOTS)
+    library_refresh(a)
+    pageapp.refresh(a)
 }
 
 fn answered(a: *mut app.App, answer: u32) {
@@ -226,11 +179,11 @@ fn answered(a: *mut app.App, answer: u32) {
 }
 
 fn pick(a: *mut app.App) {
-    let node: usize = app.activated(a)
+    let id: str = pageapp.value(a)
     let s: *mut themeedit_session.Session = themeedit_session.session()
     var k: usize = 0
     unsafe {
-        while k < USED && (*slot(k)).card != node {
+        while k < USED && slot_id(k) != id {
             k = k + 1
         }
         if k >= USED { return }
@@ -241,4 +194,20 @@ fn pick(a: *mut app.App) {
         }
     }
     themeedit_session.open_theme(slot_id(k))
+}
+
+fn library_bind(a: *mut app.App) {
+    unsafe { SLOT = rt.heap_alloc(SLOTS * size_of[Slot]()) }
+    var name: rt.Buf = rt.buf_new()
+    var k: usize = 0
+    while k < SLOTS {
+        unsafe {
+            (*slot(k)).picture = themeedit_picture.picture_new(THUMB_W * THUMB_DENSITY, THUMB_H * THUMB_DENSITY)
+            pageapp.image(a, themeedit_picture.picture_name("card", k, &name),
+                themeedit_picture.picture_image((*slot(k)).picture), THUMB_W, THUMB_H)
+        }
+        k = k + 1
+    }
+    rt.buf_free(&name)
+    pageapp.on(a, themeedit_page.ON_PICK, pick)
 }

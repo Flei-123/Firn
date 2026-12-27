@@ -200,6 +200,11 @@ FUI_THEME_DIR="$W/repaint-home" "$W/scenerepaint"
 # A review picture and the slider frame time: printed, without a limit.
 "$FIRNC" --opt-level=release-fast -o "$W/themeeditshot" tools/fui/themeeditshot_main.fi
 FUI_THEME_DIR="$W/editorui-home" "$W/themeeditshot" "$W" themeeditor 1180 760
+# a theme id that does not exist is an error, not a picture of another theme
+if FUI_THEME_DIR="$W/editorui-home" "$W/themeeditshot" "$W" unknown 1180 760 dark en 0 no-such-theme; then
+    echo "  themeeditshot accepted an unknown theme id"
+    exit 1
+fi
 "$FIRNC" --opt-level=release-fast -o "$W/themeeditframe" tools/fui/themeeditframe_main.fi
 FUI_THEME_DIR="$W/editorui-home" "$W/themeeditframe"
 bash tools/fui/check_theme_reader.sh
@@ -2280,8 +2285,15 @@ mkdir -p "$W/pagedir"
 "$W/page" "$W/pagedir"
 build pagefield
 "$W/pagefield" "$W/pagedir"
+build pagecarry
+"$W/pagecarry"
+build pageprops
+"$W/pageprops"
+build pagetoolkit
+"$W/pagetoolkit"
 FIRNC="$FIRNC" bash tools/fui/pages.sh --check examples
 bash tools/fui/check_explorer_size.sh
+FIRNC="$FIRNC" bash tools/fui/check_themeedit_page.sh
 # a page program builds for the browser: nothing on the way from a page file to the window may reach for a file
 "$FIRNC" --opt-level=release-safe --target=wasm32-browser -o "$W/controls.wasm" examples/fui_controls/main.fi
 # the explorer example: both pages, then a saved stylesheet in the running window (SKIP without Xvfb)
