@@ -12,6 +12,9 @@ import font.gposmark
 import font.otlayout
 import fui.shape
 import fui.shapethai
+import fui.syllabic.engine
+import fui.syllabic.syllabic
+import fui.syllabic.place
 
 export {
     RunShaper, RunGlyph, RUN_MAX, RUN_GLYPHS,
@@ -37,6 +40,8 @@ struct RunShaper {
     script: u32,
     has_gsub: bool,
     has_marks: bool,
+    syl: engine.Engine,       // Indic, Khmer and Myanmar take their own path
+    syl_place: place.Placement,
 }
 
 // Working state of one run.
@@ -65,7 +70,7 @@ struct Pen {
 fn runshaper_new() -> RunShaper {
     return RunShaper {
         gs: gsub.gsub_new(), gpos: otlayout.ot_table(0, 0, 0), gdef: otlayout.ot_table(0, 0, 0), marks: otlayout.ot_lookups_none(),
-        face: 0, script: 0, has_gsub: false, has_marks: false,
+        face: 0, script: 0, has_gsub: false, has_marks: false, syl: engine.engine_new(), syl_place: place.placement_new(),
     }
 }
 
@@ -79,6 +84,41 @@ fn open_gsub(g: *mut gsub.Gsub, f: *mut ttf.Font, script: u32) -> bool {
     return gsub.gsub_init_features(f, g, script, 0 as u32, &tags[0], 2)
 }
 
+#[no_gc]
+fn bind_syllabic(s: *mut RunShaper, f: *mut ttf.Font, script: u32) {
+    unsafe {
+        (*s).has_gsub = syllabic.syllabic_bind(&(*s).syl, f, &(*s).gs, script)
+        var off: usize = 0
+        var len: usize = 0
+        var tag: u32 = script
+        if ttf.font_table(f, 71, 80, 79, 83, &off, &len) { // GPOS
+            var t: otlayout.OtTable = otlayout.ot_table(ttf.font_data_ptr(f, 0), ttf.font_data_len(f), off)
+            tag = syllabic.ot_tag_of_font(&t, script)
+        }
+        place.placement_bind(&(*s).syl_place, f, tag, script == otlayout.ot_tag(109, 121, 109, 114)) // mymr
+    }
+}
+
+#[no_gc]
+fn shape_syllabic(s: *mut RunShaper, f: *mut ttf.Font, cps: *mut u32, n: usize, out: *mut RunGlyph, count: *mut usize) -> i32 {
+    var gids: [u32; 192] = [0; 192]
+    var xs: [i32; 192] = [0; 192]
+    var ys: [i32; 192] = [0; 192]
+    unsafe {
+        // the engine keeps a pointer into this shaper, which the caller may have moved since it was bound
+        (*s).syl.face.g = &(*s).gs
+        let m: usize = syllabic.syllabic_shape(&(*s).syl, cps, n, &gids[0], RUN_GLYPHS)
+        let width: i32 = place.placement_run(&(*s).syl_place, f, &gids[0], m, &xs[0], &ys[0])
+        var i: usize = 0
+        while i < m {
+            *((out as u64 + (i as u64) * 12) as *mut RunGlyph) = RunGlyph { gid: gids[i], x: xs[i], y: ys[i] }
+            i = i + 1
+        }
+        *count = m
+        return width
+    }
+}
+
 // `script` is the OpenType script tag of the run (arab, hebr, thai, ...).
 #[no_gc]
 fn runshaper_bind(s: *mut RunShaper, f: *mut ttf.Font, script: u32) {
@@ -88,6 +128,10 @@ fn runshaper_bind(s: *mut RunShaper, f: *mut ttf.Font, script: u32) {
         }
         (*s).face = f as u64
         (*s).script = script
+        if syllabic.is_syllabic(script) {
+            bind_syllabic(s, f, script)
+            return
+        }
         (*s).has_gsub = open_gsub(&(*s).gs, f, script)
         (*s).has_marks = false
         var off: usize = 0
@@ -239,6 +283,9 @@ fn run_shape(s: *mut RunShaper, t: u64, text: *mut u32, chars: usize, rtl: bool,
             return 0
         }
         let f: *mut ttf.Font = (*s).face as *mut ttf.Font
+        if (*s).has_gsub && syllabic.is_syllabic((*s).script) {
+            return shape_syllabic(s, f, cps, n, out, count)
+        }
         var r: Run = Run {
             cp: [0; 128], cls: [0; 128], lev: [0; 128], gid: [0; 128],
             del: [0; 128], form: [0; 128], used: [0; 16],

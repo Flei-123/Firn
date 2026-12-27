@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/syllabic/place.fi -- GPOS of a shaped syllabic run: distance adjustments (dist, abvm, blwm, kern) and
+// mark attachment. A mark is what GDEF calls a mark, not what Unicode does: many vowel signs are spacing.
+
+import font.ttf
+import font.gpos
+import font.gposmark
+import font.otlayout
+
+export {
+    Placement, placement_new, placement_bind, placement_run,
+}
+
+const GDEF_MARK: u32 = 3
+
+struct Placement {
+    t: otlayout.OtTable,    // GPOS
+    gdef: otlayout.OtTable,
+    adjust: gpos.GposKerning,
+    attach: otlayout.OtLookups,
+    has_gpos: bool,
+    has_marks: bool,
+    zero_marks: bool,       // Myanmar marks take no room, whatever their hmtx says
+}
+
+#[no_gc]
+fn placement_new() -> Placement {
+    return Placement {
+        t: otlayout.ot_table(0, 0, 0), gdef: otlayout.ot_table(0, 0, 0), adjust: gpos.gpos_none(),
+        attach: otlayout.ot_lookups_none(), has_gpos: false, has_marks: false, zero_marks: false,
+    }
+}
+
+#[no_gc]
+fn table_of(f: *mut ttf.Font, a: u32, b: u32, c: u32, d: u32, out: *mut otlayout.OtTable) -> bool {
+    var off: usize = 0
+    var len: usize = 0
+    unsafe {
+        *out = otlayout.ot_table(0, 0, 0)
+        if !ttf.font_table(f, a, b, c, d, &off, &len) {
+            return false
+        }
+        *out = otlayout.ot_table(ttf.font_data_ptr(f, 0), ttf.font_data_len(f), off)
+    }
+    return true
+}
+
+// `script` is the tag under which GPOS holds the script.
+#[no_gc]
+fn placement_bind(p: *mut Placement, f: *mut ttf.Font, script: u32, zero_marks: bool) {
+    unsafe {
+        (*p).zero_marks = zero_marks
+        (*p).adjust = gpos.gpos_none()
+        (*p).has_marks = false
+        table_of(f, 71, 68, 69, 70, &(*p).gdef) // GDEF
+        (*p).has_gpos = table_of(f, 71, 80, 79, 83, &(*p).t) // GPOS
+        if !(*p).has_gpos {
+            return
+        }
+        var tags: [u32; 4] = [
+            otlayout.ot_tag(100, 105, 115, 116), otlayout.ot_tag(97, 98, 118, 109), // dist abvm
+            otlayout.ot_tag(98, 108, 119, 109), otlayout.ot_tag(107, 101, 114, 110), // blwm kern
+        ]
+        if otlayout.ot_collect(&(*p).t, otlayout.ot_script(&(*p).t, script), 0 as u32, 0, &tags[0], 4, 0, &(*p).adjust.lookups) {
+            (*p).adjust.has_single = 1
+        }
+        (*p).has_marks = gposmark.mark_select(&(*p).t, script, &(*p).attach)
+    }
+}
+
+#[no_gc]
+fn is_mark(p: *mut Placement, gid: u32) -> bool {
+    unsafe {
+        if (*p).gdef.base == 0 {
+            return false
+        }
+        let at: u32 = otlayout.ot_u16(&(*p).gdef, (*p).gdef.off + 4)
+        if at == 0 {
+            return false
+        }
+        return otlayout.ot_class(&(*p).gdef, (*p).gdef.off + at as usize, gid) == GDEF_MARK
+    }
+}
+
+// The advance of a glyph with the adjustments that concern it and its neighbour; `shift` gets its own offset.
+#[no_gc]
+fn advance_of(p: *mut Placement, f: *mut ttf.Font, gid: u32, next: u32, shift: *mut i32) -> i32 {
+    unsafe {
+        *shift = 0
+        var adv: i32 = ttf.font_advance(f, gid)
+        if (*p).zero_marks && is_mark(p, gid) {
+            adv = 0
+        }
+        if !(*p).has_gpos || (*p).adjust.lookups.n == 0 {
+            return adv
+        }
+        var one: gpos.GposSingle = gpos.GposSingle { adv: 0, place: 0, nadv: 0, nplace: 0, adv_dev: [0; 4], place_dev: [0; 4] }
+        gpos.gpos_single(&(*p).t, &(*p).adjust, gid, &one)
+        *shift = one.place
+        adv = adv + one.adv
+        if next != 0 {
+            var pair: gpos.GposPair = gpos.GposPair { adv: 0, ndev: 0, dev: [0; 4] }
+            gpos.gpos_pair(&(*p).t, &(*p).adjust, gid, next, &pair)
+            adv = adv + pair.adv
+        }
+        return adv
+    }
+}
+
+struct Cursor {
+    pen: i32,
+    base_x: i32,
+    base_gid: u32,
+    mark_x: i32,
+    mark_y: i32,
+    mark_gid: u32, // 0 = no mark on the current base yet
+}
+
+#[no_gc]
+fn attach(p: *mut Placement, c: *mut Cursor, gid: u32, x: *mut i32, y: *mut i32) {
+    var off: gposmark.MarkAnchorOffset = gposmark.MarkAnchorOffset { dx: 0, dy: 0 }
+    unsafe {
+        if !(*p).has_marks {
+            return
+        }
+        if (*c).mark_gid != 0 && gposmark.mark_attach(&(*p).t, &(*p).gdef, &(*p).attach, (*c).mark_gid, gid, true, &off) {
+            *x = (*c).mark_x + off.dx
+            *y = (*c).mark_y + off.dy
+        } else if (*c).base_gid != 0 && gposmark.mark_attach(&(*p).t, &(*p).gdef, &(*p).attach, (*c).base_gid, gid, false, &off) {
+            *x = (*c).base_x + off.dx
+            *y = off.dy
+        }
+    }
+}
+
+// Places `n` glyphs from left to right; writes their origins to `xs`/`ys` and returns the run width.
+#[no_gc]
+fn placement_run(p: *mut Placement, f: *mut ttf.Font, gids: *mut u32, n: usize, xs: *mut i32, ys: *mut i32) -> i32 {
+    var c: Cursor = Cursor { pen: 0, base_x: 0, base_gid: 0, mark_x: 0, mark_y: 0, mark_gid: 0 }
+    var i: usize = 0
+    while i < n {
+        unsafe {
+            let at: u64 = (i * 4) as u64
+            let gid: u32 = *((gids as u64 + at) as *mut u32)
+            var next: u32 = 0
+            if i + 1 < n {
+                next = *((gids as u64 + at + 4) as *mut u32)
+            }
+            var shift: i32 = 0
+            let adv: i32 = advance_of(p, f, gid, next, &shift)
+            var x: i32 = c.pen + shift
+            var y: i32 = 0
+            if is_mark(p, gid) {
+                attach(p, &c, gid, &x, &y)
+                c.mark_x = x
+                c.mark_y = y
+                c.mark_gid = gid
+            } else {
+                c.base_x = x
+                c.base_gid = gid
+                c.mark_gid = 0
+            }
+            *((xs as u64 + at) as *mut i32) = x
+            *((ys as u64 + at) as *mut i32) = y
+            c.pen = c.pen + adv
+        }
+        i = i + 1
+    }
+    return c.pen
+}

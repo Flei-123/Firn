@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/syllabic/syllabic.fi -- entry of the syllabic scripts: text of one script and face to glyph ids in
+// visual order. Caller: fui.runshape, which then positions them.
+
+import font.ttf
+import font.gsub
+import font.otlayout
+import fui.syllabic.chars
+import fui.syllabic.glyphs
+import fui.syllabic.lookups
+import fui.syllabic.engine
+import fui.syllabic.indic
+import fui.syllabic.khmer
+import fui.syllabic.myanmar
+
+export {
+    is_syllabic, ot_tag_of_font, syllabic_bind, syllabic_shape,
+}
+
+const TEXT_MAX: usize = 128
+const MODEL_INDIC: u32 = 1
+const MODEL_KHMER: u32 = 2
+const MODEL_MYANMAR: u32 = 3
+
+#[no_gc]
+fn model_of(script: u32) -> u32 {
+    if script == otlayout.ot_tag(107, 104, 109, 114) { // khmr
+        return MODEL_KHMER
+    }
+    if script == otlayout.ot_tag(109, 121, 109, 114) { // mymr
+        return MODEL_MYANMAR
+    }
+    let indic_tags: [u32; 10] = [
+        otlayout.ot_tag(100, 101, 118, 97), otlayout.ot_tag(98, 101, 110, 103), // deva beng
+        otlayout.ot_tag(103, 117, 114, 117), otlayout.ot_tag(103, 117, 106, 114), // guru gujr
+        otlayout.ot_tag(111, 114, 121, 97), otlayout.ot_tag(116, 97, 109, 108), // orya taml
+        otlayout.ot_tag(116, 101, 108, 117), otlayout.ot_tag(107, 110, 100, 97), // telu knda
+        otlayout.ot_tag(109, 108, 121, 109), otlayout.ot_tag(115, 105, 110, 104), // mlym sinh
+    ]
+    var i: usize = 0
+    while i < 10 {
+        if indic_tags[i] == script {
+            return MODEL_INDIC
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+#[no_gc]
+fn is_syllabic(script: u32) -> bool {
+    return model_of(script) != 0
+}
+
+// The newer version of a script tag (dev2, mym2, ...), 0 when there is none.
+#[no_gc]
+fn newer_tag(script: u32) -> u32 {
+    let old: [u32; 10] = [
+        otlayout.ot_tag(100, 101, 118, 97), otlayout.ot_tag(98, 101, 110, 103), otlayout.ot_tag(103, 117, 114, 117),
+        otlayout.ot_tag(103, 117, 106, 114), otlayout.ot_tag(111, 114, 121, 97), otlayout.ot_tag(116, 97, 109, 108),
+        otlayout.ot_tag(116, 101, 108, 117), otlayout.ot_tag(107, 110, 100, 97), otlayout.ot_tag(109, 108, 121, 109),
+        otlayout.ot_tag(109, 121, 109, 114),
+    ]
+    let new: [u32; 10] = [
+        otlayout.ot_tag(100, 101, 118, 50), otlayout.ot_tag(98, 110, 103, 50), otlayout.ot_tag(103, 117, 114, 50),
+        otlayout.ot_tag(103, 106, 114, 50), otlayout.ot_tag(111, 114, 121, 50), otlayout.ot_tag(116, 109, 108, 50),
+        otlayout.ot_tag(116, 101, 108, 50), otlayout.ot_tag(107, 110, 100, 50), otlayout.ot_tag(109, 108, 109, 50),
+        otlayout.ot_tag(109, 121, 109, 50),
+    ]
+    var i: usize = 0
+    while i < 10 {
+        if old[i] == script {
+            return new[i]
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// The tag under which the layout table `t` holds the script.
+#[no_gc]
+fn ot_tag_of_font(t: *mut otlayout.OtTable, script: u32) -> u32 {
+    let new: u32 = newer_tag(script)
+    if new != 0 && otlayout.ot_script_exact(t, new) != 0 {
+        return new
+    }
+    return script
+}
+
+// Compiles the plan of a face and script; false when the face has no GSUB to work with.
+#[no_gc]
+fn syllabic_bind(e: *mut engine.Engine, f: *mut ttf.Font, g: *mut gsub.Gsub, script: u32) -> bool {
+    unsafe {
+        (*e).script = script
+        (*e).plan = lookups.plan_new()
+        if !gsub.gsub_open(f, g) {
+            return false
+        }
+        var off: usize = 0
+        var len: usize = 0
+        if !ttf.font_table(f, 71, 83, 85, 66, &off, &len) { // GSUB
+            return false
+        }
+        (*e).face = lookups.Face {
+            f: f, g: g, t: otlayout.ot_table(ttf.font_data_ptr(f, 0), ttf.font_data_len(f), off),
+            gdef: otlayout.ot_table(0, 0, 0),
+        }
+        if ttf.font_table(f, 71, 68, 69, 70, &off, &len) { // GDEF
+            (*e).face.gdef = otlayout.ot_table(ttf.font_data_ptr(f, 0), ttf.font_data_len(f), off)
+        }
+        let table: usize = otlayout.ot_script(&(*e).face.t, ot_tag_of_font(&(*e).face.t, script))
+        let model: u32 = model_of(script)
+        if model == MODEL_KHMER {
+            khmer.khmer_plan(e, table)
+        } else if model == MODEL_MYANMAR {
+            myanmar.myanmar_plan(e, table)
+        } else {
+            indic.indic_plan(e, table)
+        }
+    }
+    return true
+}
+
+#[no_gc]
+fn cp_at(cps: *mut u32, i: usize) -> u32 {
+    unsafe { return *((cps as u64 + (i * 4) as u64) as *mut u32) }
+}
+
+#[no_gc]
+fn syllable_end(model: u32, cats: *mut u8, n: usize, from: usize) -> usize {
+    if model == MODEL_KHMER {
+        return khmer.khmer_end(cats, n, from)
+    }
+    if model == MODEL_MYANMAR {
+        return myanmar.myanmar_end(cats, n, from)
+    }
+    return indic.indic_end(cats, n, from)
+}
+
+#[no_gc]
+fn load_char(e: *mut engine.Engine, c: u32) {
+    unsafe {
+        var parts: [u32; 3] = [0; 3]
+        var count: usize = chars.split_matra(c, &parts[0])
+        if count == 0 {
+            parts[0] = c
+            count = 1
+        }
+        var k: usize = 0
+        while k < count {
+            glyphs.syl_push(&(*e).syl, ttf.font_glyph_for((*e).face.f, parts[k]), chars.glyph_category(parts[k], k), 0xFFFF)
+            k = k + 1
+        }
+    }
+}
+
+// Loads the character at `k` and returns how many code points it consumed.
+#[no_gc]
+fn load_at(e: *mut engine.Engine, cps: *mut u32, k: usize, end: usize) -> usize {
+    let c: u32 = cp_at(cps, k)
+    // Unicode excludes U+09DF from composition, but fonts draw it and may lack the ya + nukta ligature.
+    if c == 0x09AF && k + 1 < end && cp_at(cps, k + 1) == 0x09BC {
+        unsafe {
+            if ttf.font_glyph_for((*e).face.f, 0x09DF) != 0 {
+                load_char(e, 0x09DF)
+                return 2
+            }
+        }
+    }
+    load_char(e, c)
+    return 1
+}
+
+// Joiners have done their work once the features ran; they are never painted.
+#[no_gc]
+fn emit(e: *mut engine.Engine, out: *mut u32, cap: usize, at: usize) -> usize {
+    var m: usize = at
+    unsafe {
+        var i: usize = 0
+        while i < (*e).syl.n && m < cap {
+            let cat: u8 = (*e).syl.cat[i]
+            if cat != chars.CAT_ZWJ && cat != chars.CAT_ZWNJ {
+                *((out as u64 + (m * 4) as u64) as *mut u32) = (*e).syl.gid[i]
+                m = m + 1
+            }
+            i = i + 1
+        }
+    }
+    return m
+}
+
+// Writes the glyph ids of `n` (<= 128) code points to `out` and returns their number.
+#[no_gc]
+fn syllabic_shape(e: *mut engine.Engine, cps: *mut u32, n: usize, out: *mut u32, cap: usize) -> usize {
+    var cats: [u8; 128] = [0; 128]
+    var m: usize = 0
+    if n > TEXT_MAX {
+        return 0
+    }
+    var i: usize = 0
+    while i < n {
+        cats[i] = chars.category(cp_at(cps, i))
+        i = i + 1
+    }
+    unsafe {
+        let model: u32 = model_of((*e).script)
+        var from: usize = 0
+        while from < n {
+            let end: usize = syllable_end(model, &cats[0], n, from)
+            glyphs.syl_reset(&(*e).syl)
+            var k: usize = from
+            while k < end {
+                k = k + load_at(e, cps, k, end)
+            }
+            (*e).word_start = from == 0 || cats[from - 1] == chars.CAT_X
+            if model == MODEL_KHMER {
+                khmer.khmer_run(e)
+            } else if model == MODEL_MYANMAR {
+                myanmar.myanmar_run(e)
+            } else {
+                indic.indic_run(e)
+            }
+            m = emit(e, out, cap, m)
+            from = end
+        }
+    }
+    return m
+}
