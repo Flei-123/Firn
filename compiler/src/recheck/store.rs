@@ -3,10 +3,9 @@
 //! manifest of its files (`cachemanifest.rs`).
 
 use super::driver::Job;
-use super::session;
 use super::state::{self, State};
-use super::verify;
-use crate::fx::HashMap;
+use super::{session, verify};
+use crate::cacheextras::Extras;
 use crate::modules::SourceFile;
 use crate::package_world::World;
 use crate::{buildcache, Options};
@@ -16,11 +15,27 @@ use std::rc::Rc;
 /// Checks that end with a partial check of every n-th function (`tools/check/run.sh`).
 const VERIFY: &str = "FIRN_RECHECK_VERIFY";
 
-fn path(dir: &Path, rkey: &str) -> PathBuf {
-    buildcache::objects_dir(dir).join(format!("{rkey}.rc"))
+/// The cache directory and the `buildcache::resolve_key` of a check.
+#[derive(Clone, Copy)]
+pub(crate) struct Slot<'a> {
+    pub dir: &'a Path,
+    pub key: &'a str,
 }
 
-/// Can a later check be answered in part? Some rules look at the whole program.
+impl Slot<'_> {
+    fn path(&self) -> PathBuf {
+        buildcache::objects_dir(self.dir).join(format!("{}.rc", self.key))
+    }
+
+    pub(super) fn load(&self) -> Option<State> {
+        let path = self.path();
+        let state = state::load(std::fs::read(&path).ok()?)?;
+        buildcache::touch(&path);
+        Some(state)
+    }
+}
+
+/// Can a later check be answered in part? Some modes add code of their own to the program.
 pub(crate) fn can_follow(opts: &Options) -> bool {
     !opts.test_mode && !crate::target::windows()
 }
@@ -31,28 +46,21 @@ pub(crate) fn listen() {
 }
 
 /// The full check passed.
-pub(crate) fn remember(dir: &Path, rkey: &str, opts: &Options, world: &World, root: &Path, files: &[SourceFile]) {
+pub(crate) fn remember(slot: Slot, opts: &Options, world: &World, root: &Path, files: &[SourceFile]) {
     let (found, _) = session::end();
-    if crate::contracts::are_used() {
+    let extras = Extras::of_this_build();
+    if crate::contracts::are_used() || !extras.warnings.is_empty() {
         return;
     }
-    let Some(bytes) = state::build(files, found, &[]) else { return };
-    buildcache::write_atomic(dir, &path(dir, rkey), &bytes);
+    let Some(bytes) = state::build(files, found, &extras.lines()) else { return };
+    buildcache::write_atomic(slot.dir, &slot.path(), &bytes);
     let step = std::env::var(VERIFY).ok().and_then(|n| n.parse().ok());
     if let (Some(step), Some(state)) = (step, state::load(bytes)) {
-        let job = Job { opts, world, path: root, files: without_text(&state), texts: HashMap::default() };
+        let job = Job::new(opts, world, root, &state);
         let (report, is_fine) = verify::run(&job, &Rc::new(state), step);
         eprint!("{report}");
         if !is_fine {
             std::process::exit(1);
         }
     }
-}
-
-fn without_text(state: &State) -> Vec<SourceFile> {
-    let path = |file: u32| PathBuf::from(&state.files[file as usize].path);
-    let imports = |i: usize| state.files[i].imports.iter().map(|(name, file)| (name.clone(), path(*file))).collect();
-    (0..state.files.len())
-        .map(|i| SourceFile { id: i as u32, path: path(i as u32), src: String::new(), imports: imports(i) })
-        .collect()
 }

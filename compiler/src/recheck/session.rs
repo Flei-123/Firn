@@ -68,6 +68,10 @@ pub(super) struct FoundFunction {
 pub(super) struct Found {
     pub functions: Vec<FoundFunction>,
     pub facts: Facts,
+    /// no file had a syntax error
+    pub is_parsed: bool,
+    /// of a partial run, which can still turn out to need another round
+    pub warnings: Vec<(Span, String)>,
 }
 
 /// What a partial run needs on top of what it was given.
@@ -149,6 +153,18 @@ pub(crate) fn noting() -> bool {
 /// Does this run see only a part of the program?
 pub(crate) fn partial() -> bool {
     PARTIAL.get()
+}
+
+pub(crate) fn parsed() {
+    with(|s| s.found.is_parsed = true);
+}
+
+/// The warnings of a partial run come out when it is the last one.
+pub(crate) fn keep_warning(span: Span, msg: &str) -> bool {
+    if partial() {
+        with(|s| s.found.warnings.push((span, msg.to_string())));
+    }
+    partial()
 }
 
 /// The type check starts (again): only what its last run finds out counts.

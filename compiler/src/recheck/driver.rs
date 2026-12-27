@@ -4,23 +4,24 @@
 
 use super::edit::Full;
 use super::plan::Plan;
-use super::session::{self, Wants};
-use crate::diag::Diags;
+use super::session::{self, Found, Wants};
+use super::state::State;
+use crate::diag::{Diags, Span};
 use crate::frontend::{self, Stop};
 use crate::fx::HashMap;
 use crate::modules::SourceFile;
 use crate::package_world::World;
 use crate::timings::Timings;
 use crate::Options;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A changed function deep in the program needs two or three rounds.
 const MOST_ROUNDS: usize = 16;
 
-pub(super) enum Answer {
-    Green,
-    /// the messages of a full check
-    Red(Diags),
+/// The messages of a full check.
+pub(super) struct Answer {
+    pub errors: Diags,
+    pub warnings: Vec<(Span, String)>,
 }
 
 pub(super) struct Job<'a> {
@@ -34,7 +35,17 @@ pub(super) struct Job<'a> {
     pub texts: HashMap<u32, String>,
 }
 
+type Round = (Diags, Found, Wants);
+
 impl Job<'_> {
+    pub fn new<'a>(opts: &'a Options, world: &'a World, path: &'a Path, state: &State) -> Job<'a> {
+        let path_of = |file: u32| PathBuf::from(&state.files[file as usize].path);
+        let imports = |i: usize| state.files[i].imports.iter().map(|(name, file)| (name.clone(), path_of(*file))).collect();
+        let file = |i: usize| SourceFile { id: i as u32, path: path_of(i as u32), src: String::new(), imports: imports(i) };
+        let files = (0..state.files.len()).map(file).collect();
+        Job { opts, world, path, files, texts: HashMap::default() }
+    }
+
     fn messages(&self) -> Diags {
         let mut dg = Diags::nameless();
         for f in &self.files {
@@ -48,41 +59,56 @@ impl Job<'_> {
     }
 
     pub fn run(&self, plan: &mut Plan) -> Result<Answer, Full> {
+        if plan.is_broken() {
+            return self.syntax_errors(plan);
+        }
         for _ in 0..MOST_ROUNDS {
-            let mut left_out = Vec::with_capacity(self.files.len());
-            for f in &self.files {
-                let (tokens, lacking) = plan.tokens(f.id).ok_or("the stored state is damaged")?;
-                crate::token_cache::preset(f.id, tokens);
-                left_out.push(lacking);
-            }
-            let mut dg = self.messages();
-            let names = self.files.iter().map(|f| f.path.display().to_string()).collect();
-            crate::dwarf::reset(names, !self.opts.optimize);
-            session::begin(Some(plan.partial(left_out)));
-            let input = frontend::Input { opts: self.opts, files: &self.files, world: self.world, path: self.path };
-            let front = frontend::run(&input, &mut dg, &mut Timings::new(false));
-            let (found, wants) = session::end();
-            if let Err(Stop::Exit(_)) = front {
-                return Err("the front end stopped on its own");
-            }
-            // The process ends soon, so freeing the program only costs time.
-            std::mem::forget(front);
+            let (errors, found, wants) = self.round(plan, self.messages())?;
             if plan.grant(&wants)? || plan.spread(&found)? {
                 continue;
             }
-            return answer(dg, &wants);
+            if !wants.is_empty() {
+                return Err("a declaration that is needed cannot be added");
+            }
+            return match wants.doubt.filter(|_| errors.has_errors()) {
+                Some(why) => Err(why),
+                None => Ok(Answer { errors, warnings: found.warnings }),
+            };
         }
         Err("it takes too many rounds")
     }
-}
 
-fn answer(dg: Diags, wants: &Wants) -> Result<Answer, Full> {
-    if !wants.is_empty() {
-        return Err("a declaration that is needed cannot be added");
+    /// The files that did not change have none, and nothing behind the parser runs.
+    fn syntax_errors(&self, plan: &Plan) -> Result<Answer, Full> {
+        let mut dg = self.messages();
+        for (&file, text) in &self.texts {
+            crate::lexer::lex_file(text, file, &mut dg);
+        }
+        let (errors, found, _) = self.round(plan, dg)?;
+        match found.is_parsed || !errors.has_errors() {
+            true => Err("the edited file cannot be cut into declarations"),
+            false => Ok(Answer { errors, warnings: found.warnings }),
+        }
     }
-    match (dg.has_errors(), wants.doubt) {
-        (true, Some(why)) => Err(why),
-        (true, None) => Ok(Answer::Red(dg)),
-        (false, _) => Ok(Answer::Green),
+
+    fn round(&self, plan: &Plan, mut dg: Diags) -> Result<Round, Full> {
+        let mut left_out = Vec::with_capacity(self.files.len());
+        for f in &self.files {
+            let (tokens, lacking) = plan.tokens(f.id).ok_or("the stored state is damaged")?;
+            crate::token_cache::preset(f.id, tokens);
+            left_out.push(lacking);
+        }
+        let names = self.files.iter().map(|f| f.path.display().to_string()).collect();
+        crate::dwarf::reset(names, !self.opts.optimize);
+        session::begin(Some(plan.partial(left_out)));
+        let input = frontend::Input { opts: self.opts, files: &self.files, world: self.world, path: self.path };
+        let front = frontend::run(&input, &mut dg, &mut Timings::new(false));
+        let (found, wants) = session::end();
+        if let Err(Stop::Exit(_)) = front {
+            return Err("the front end stopped on its own");
+        }
+        // The process ends soon, so freeing the program only costs time.
+        std::mem::forget(front);
+        Ok((dg, found, wants))
     }
 }

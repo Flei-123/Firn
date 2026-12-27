@@ -56,7 +56,7 @@ pub(super) fn compare(state: &State, file: u32, toks: Rc<Vec<Token>>, items: Vec
             return Err("a declaration other than a function is gone");
         }
     }
-    Ok(Edit { toks, items, changes, now })
+    Ok(Edit { toks, items, changes, now, is_broken: false })
 }
 
 fn difference(state: &State, before: &StoredItem, item: &Item, toks: &[Token]) -> Option<Change> {

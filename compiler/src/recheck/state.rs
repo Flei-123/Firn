@@ -67,7 +67,7 @@ pub(super) struct StoredFile {
     /// `digest_hex` of the text
     pub digest: String,
     /// what it makes the compiler load on its own (`demands.rs`)
-    pub demands: String,
+    pub demands: Vec<String>,
     /// `a.b` of `import a.b` and the number of the file
     pub imports: Vec<(String, u32)>,
     pub items: Vec<StoredItem>,
@@ -82,14 +82,6 @@ pub(super) struct Function {
     facts: Vec<(u8, Range<usize>)>,
 }
 
-/// A warning of the last full check.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct StoredWarning {
-    pub function: String,
-    pub span: Span,
-    pub text: String,
-}
-
 pub(super) struct State {
     bytes: Vec<u8>,
     words: Vec<String>,
@@ -100,7 +92,8 @@ pub(super) struct State {
     groups: Vec<Vec<u32>>,
     /// function -> its group
     group: HashMap<u32, usize>,
-    pub warnings: Vec<StoredWarning>,
+    /// What the check read besides the sources, as `Extras::lines`.
+    pub inputs: String,
 }
 
 impl StoredItem {
@@ -199,10 +192,13 @@ impl Homes {
 }
 
 /// The bytes of a state, or `None` for a program whose files cannot be cut.
-pub(super) fn build(files: &[SourceFile], found: Found, warnings: &[StoredWarning]) -> Option<Vec<u8>> {
+pub(super) fn build(files: &[SourceFile], found: Found, inputs: &str) -> Option<Vec<u8>> {
     let cut: Vec<(Vec<Token>, Vec<Item>)> = files.iter().map(cut_file).collect::<Option<_>>()?;
     let homes = Homes::new(&cut);
     let numbers = file_numbers(files);
+    if numbers.len() != files.len() {
+        return None;
+    }
     let mut words = Words::default();
     let mut body = Writer::default();
     body.length(files.len());
@@ -210,12 +206,7 @@ pub(super) fn build(files: &[SourceFile], found: Found, warnings: &[StoredWarnin
         write_file(file, &numbers, toks, items, &mut words, &mut body)?;
     }
     write_functions(found, &homes, &mut words, &mut body);
-    body.length(warnings.len());
-    for w in warnings {
-        body.text(&w.function);
-        write_span(w.span, &mut body);
-        body.text(&w.text);
-    }
+    body.text(inputs);
     let mut out = Writer::default();
     out.length(words.list.len());
     words.list.iter().for_each(|w| out.text(w));
@@ -236,7 +227,7 @@ fn cut_file(file: &SourceFile) -> Option<(Vec<Token>, Vec<Item>)> {
 }
 
 fn file_numbers(files: &[SourceFile]) -> HashMap<PathBuf, u32> {
-    files.iter().map(|f| (crate::module_names::canonical(&f.path), f.id)).collect()
+    files.iter().map(|f| (crate::disk::canonical(&f.path), f.id)).collect()
 }
 
 fn write_file(
@@ -249,11 +240,13 @@ fn write_file(
 ) -> Option<()> {
     out.text(&file.path.display().to_string());
     out.text(&crate::keyhash::digest_hex(file.src.as_bytes()));
-    out.text(&crate::demands::of(&file.src, toks, crate::modules::is_library_file(&file.path)));
+    let demands = crate::demands::of(&file.src, toks, file.id == 0, crate::modules::is_library_file(&file.path));
+    out.length(demands.len());
+    demands.iter().for_each(|d| out.text(d));
     out.length(file.imports.len());
     for (name, path) in &file.imports {
         out.text(name);
-        out.number((*numbers.get(&crate::module_names::canonical(path))?).into());
+        out.number((*numbers.get(&crate::disk::canonical(path))?).into());
     }
     out.length(items.len());
     for item in items {
@@ -326,10 +319,6 @@ fn facts_by_function(facts: Facts) -> HashMap<String, Vec<(Topic, Vec<u8>)>> {
     out
 }
 
-fn write_span(span: Span, out: &mut Writer) {
-    [span.file, span.line, span.col, span.len].iter().for_each(|&n| out.number(n.into()));
-}
-
 // ------------------------------------------------------------------ Reading
 
 pub(super) fn load(bytes: Vec<u8>) -> Option<State> {
@@ -344,16 +333,16 @@ pub(super) fn load(bytes: Vec<u8>) -> Option<State> {
     let functions = r.list(read_function)?;
     let groups = r.list(|r| r.list(Reader::small))?;
     let group = groups.iter().enumerate().flat_map(|(i, g)| g.iter().map(move |&f| (f, i))).collect();
-    let warnings = r.list(read_warning)?;
+    let inputs = r.text()?.to_string();
     r.at_end().then_some(())?;
-    Some(State { words, files, functions, groups, group, warnings, bytes })
+    Some(State { words, files, functions, groups, group, inputs, bytes })
 }
 
 fn read_file(r: &mut Reader) -> Option<StoredFile> {
     Some(StoredFile {
         path: r.text()?.to_string(),
         digest: r.text()?.to_string(),
-        demands: r.text()?.to_string(),
+        demands: r.list(|r| Some(r.text()?.to_string()))?,
         imports: r.list(|r| Some((r.text()?.to_string(), r.small()?)))?,
         items: r.list(read_item)?,
     })
@@ -380,12 +369,6 @@ fn read_function(r: &mut Reader) -> Option<Function> {
     Some(Function { name, home, arity, callees, facts })
 }
 
-fn read_warning(r: &mut Reader) -> Option<StoredWarning> {
-    let function = r.text()?.to_string();
-    let span = Span { file: r.small()?, line: r.small()?, col: r.small()?, len: r.small()? };
-    Some(StoredWarning { function, span, text: r.text()?.to_string() })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,8 +392,7 @@ mod tests {
         let functions = vec![function("b", 3, vec![]), function("a", 5, vec![0])];
         let mut facts = Facts::default();
         facts.insert((Topic::Escape, "b".to_string()), vec![7, 8]);
-        let warning = StoredWarning { function: "a".to_string(), span: functions[1].span, text: "w".to_string() };
-        build(&[file], Found { functions, facts }, &[warning]).unwrap()
+        build(&[file], Found { functions, facts, ..Found::default() }, "in").unwrap()
     }
 
     #[test]
@@ -423,7 +405,7 @@ mod tests {
         assert_eq!(s.fact(b, Topic::Escape), Some(&[7, 8][..]));
         assert_eq!(s.fact(a, Topic::Escape), None);
         assert_eq!(s.function("c"), None);
-        assert_eq!(s.warnings[0].text, "w");
+        assert_eq!(s.inputs, "in");
         let mut toks = Vec::new();
         let item = &s.files[0].items[3];
         s.head(item, 0, &mut toks).unwrap();

@@ -353,6 +353,9 @@ impl Diags {
     /// A warning never stops the build, so it is printed at once instead of collected.
     /// Every warning goes through here: one head with its stable code, one JSON form.
     pub fn warn(&self, span: Span, msg: String) {
+        if crate::recheck::keep_warning(span, &msg) {
+            return;
+        }
         // Through the cache, so that a later hit prints it again.
         if crate::diag_json::on() {
             let warning = Diag { msg, span, label: "here".into(), note: None, help: None };

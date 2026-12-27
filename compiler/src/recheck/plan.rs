@@ -241,6 +241,9 @@ impl Plan {
 
     /// The tokens of a file for this run, and which names it lacks.
     pub fn tokens(&self, file: u32) -> Option<(Vec<Token>, HashSet<String>)> {
+        if let Some(edit) = self.view.edits.get(&file).filter(|e| e.is_broken) {
+            return Some((edit.toks.to_vec(), HashSet::default()));
+        }
         let mut out = Vec::new();
         let mut left_out = HashSet::default();
         for at in self.view.places(file) {
@@ -290,6 +293,11 @@ impl Plan {
     pub fn suspect(&mut self, function: u32) -> Result<(), Full> {
         self.open(function);
         self.settle()
+    }
+
+    /// Does a file have syntax errors?
+    pub fn is_broken(&self) -> bool {
+        self.view.edits.values().any(|e| e.is_broken)
     }
 
     pub fn open_count(&self) -> usize {

@@ -39,10 +39,5 @@ fn parse(text: &str) -> Option<Extras> {
     if !body.is_empty() && !body.ends_with('\n') {
         return None;
     }
-    let mut extras = Extras::default();
-    for line in body.lines() {
-        let (key, value) = line.split_once('=')?;
-        extras.push_line(key, value)?;
-    }
-    Some(extras)
+    Extras::parse(body)
 }

@@ -28,6 +28,14 @@ pub(super) struct Edit {
     pub changes: Vec<Change>,
     /// where the declarations of the last full check are now
     pub now: Vec<Option<u32>>,
+    /// Syntax errors: the file is not cut, and the run only finds these errors.
+    pub is_broken: bool,
+}
+
+impl Edit {
+    pub fn broken(toks: Rc<Vec<Token>>) -> Edit {
+        Edit { toks, items: Vec::new(), changes: Vec::new(), now: Vec::new(), is_broken: true }
+    }
 }
 
 pub(super) struct View {

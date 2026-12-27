@@ -9,6 +9,7 @@ mod abi;
 mod codes;
 mod diag_edits;
 mod diag_json;
+use cachemanifest::Lookup;
 use codes::driver_error;
 mod assoc;
 mod asyncfn;
@@ -92,7 +93,9 @@ mod ct;
 mod diag;
 mod hints;
 mod holes;
+mod compiler_id;
 mod demands;
+mod disk;
 mod deprecation;
 mod dwarf;
 mod dwarf_info;
@@ -1039,10 +1042,16 @@ fn run(opts: &Options) -> i32 {
         _ => None,
     };
     if let (Some(dir), Some(rkey)) = (&cache_dir, &resolve_key) {
-        if let Some(key) = cachemanifest::lookup(dir, rkey) {
-            if let Some(code) = cache_hit(opts, path, &target_out_manifest, dir, &key) {
-                return code;
+        let answer = match cachemanifest::lookup(dir, rkey) {
+            Lookup::Same(key) => cache_hit(opts, path, &target_out_manifest, dir, &key),
+            Lookup::Edited(seen) if opts.emit == Emit::Check && recheck::can_follow(opts) => {
+                let slot = recheck::Slot { dir, key: rkey };
+                recheck::Edited { slot, opts, world: &world, root: path, seen }.check()
             }
+            _ => None,
+        };
+        if let Some(code) = answer {
+            return code;
         }
     }
     // --- Resolve modules (root file + all 'import' modules) ---
@@ -1236,7 +1245,8 @@ fn run(opts: &Options) -> i32 {
                 if let Some(rkey) = &resolve_key {
                     cachemanifest::store(dir, rkey, key);
                     if is_followed {
-                        recheck::remember(dir, rkey, opts, &world, path, &files);
+                        let slot = recheck::Slot { dir, key: rkey };
+                        recheck::remember(slot, opts, &world, path, &files);
                     }
                 }
             }

@@ -5,7 +5,7 @@
 //! each run has to pass, and to find the facts of the full check again: a fact that
 //! came out different would open the callers.
 
-use super::driver::{Answer, Job};
+use super::driver::Job;
 use super::edit::Full;
 use super::plan::Plan;
 use super::state::State;
@@ -41,9 +41,9 @@ fn one(job: &Job, state: &Rc<State>, function: usize, tally: &mut Tally) {
     });
     let time = start.elapsed();
     match answer {
-        Ok((Answer::Green, expected, open)) if expected == open => tally.passed += 1,
-        Ok((Answer::Green, expected, open)) => tally.wrong.push(format!("{name}: {open} open functions instead of {expected}")),
-        Ok((Answer::Red(dg), ..)) => tally.wrong.push(format!("{name}: {}", dg.render())),
+        Ok((answer, ..)) if answer.errors.has_errors() => tally.wrong.push(format!("{name}: {}", answer.errors.render())),
+        Ok((_, expected, open)) if expected == open => tally.passed += 1,
+        Ok((_, expected, open)) => tally.wrong.push(format!("{name}: {open} open functions instead of {expected}")),
         Err(why) => *tally.full.entry(why).or_default() += 1,
     }
     tally.time += time;

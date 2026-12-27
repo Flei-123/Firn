@@ -68,7 +68,7 @@ pub(crate) fn import_names(
     names: &[String],
     imports: &[Vec<(String, String)>],
 ) -> Vec<HashMap<String, String>> {
-    let by_key: HashMap<PathBuf, usize> = files.iter().enumerate().map(|(i, f)| (canonical(&f.path), i)).collect();
+    let by_key: HashMap<PathBuf, usize> = files.iter().enumerate().map(|(i, f)| (crate::disk::canonical(&f.path), i)).collect();
     files
         .iter()
         .zip(imports)
@@ -79,7 +79,7 @@ pub(crate) fn import_names(
                     .imports
                     .iter()
                     .find(|(p, _)| p == path)
-                    .and_then(|(_, file)| by_key.get(&canonical(file)))
+                    .and_then(|(_, file)| by_key.get(&crate::disk::canonical(file)))
                     .map(|i| names[*i].clone())
                     .unwrap_or_else(|| path.rsplit('.').next().unwrap_or_default().to_string());
                 map.insert(alias.clone(), target);
@@ -87,10 +87,6 @@ pub(crate) fn import_names(
             map
         })
         .collect()
-}
-
-pub(crate) fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Internal name of the std module that generated code reaches through

@@ -1,4 +1,4 @@
-use crate::diag::Diags;
+use crate::diag::{Diags, Span};
 use crate::lexer::{self, TokKind, Token};
 use crate::modules::SourceFile;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,14 +78,16 @@ pub(crate) fn scan(files: &[SourceFile]) -> Result<(), String> {
     for f in files {
         let mut dg = Diags::new(&f.path.display().to_string(), &f.src);
         let toks = crate::token_cache::lex_file_cached(&f.src, f.id, &mut dg);
-        for i in 0..toks.len() {
-            if let Some(what) = forbidden(&toks, i) {
-                dg.error_help(toks[i].span, message(what), help());
-                return Err(dg.render());
-            }
+        if let Some((at, what)) = first_forbidden(&toks) {
+            dg.error_help(at, message(what), help());
+            return Err(dg.render());
         }
     }
     Ok(())
+}
+
+pub(crate) fn first_forbidden(toks: &[Token]) -> Option<(Span, &'static str)> {
+    (0..toks.len()).find_map(|i| Some((toks[i].span, forbidden(toks, i)?)))
 }
 
 pub(crate) fn ownership_error() -> String {
