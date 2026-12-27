@@ -199,7 +199,7 @@ fn emit_table(
 
 /// Unique label for a table inside the output.
 fn table_label(e: &Emitter, fname: &str) -> String {
-    let base = format!(".Ltbl_{}", fname);
+    let base = format!(".Ltbl_{}", crate::modules::asm_name(fname));
     let n = e.out.matches(&format!("{}_", base)).count();
     format!("{}_{}", base, n)
 }
