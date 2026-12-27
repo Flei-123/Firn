@@ -77,7 +77,7 @@ fn forbidden(toks: &[Token], i: usize) -> Option<&'static str> {
 pub(crate) fn scan(files: &[SourceFile]) -> Result<(), String> {
     for f in files {
         let mut dg = Diags::new(&f.path.display().to_string(), &f.src);
-        let toks = lexer::lex_file_cached(&f.src, f.id, &mut dg);
+        let toks = crate::token_cache::lex_file_cached(&f.src, f.id, &mut dg);
         for i in 0..toks.len() {
             if let Some(what) = forbidden(&toks, i) {
                 dg.error_help(toks[i].span, message(what), help());

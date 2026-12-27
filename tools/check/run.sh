@@ -7,5 +7,5 @@ export FIRNC=${FIRNC:-$ROOT/compiler/target/release/firnc}
 STATUS=0
 bash "$ROOT/tools/cache/run_edits.sh" || STATUS=1
 bash "$ROOT/tools/check/neg_identity.sh" || STATUS=1
-python3 "$ROOT/tools/check/random_edits.py" "$FIRNC" || STATUS=1
+python3 "$ROOT/tools/check/random_edits.py" "$FIRNC" 300 || STATUS=1
 exit $STATUS
