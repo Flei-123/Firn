@@ -163,6 +163,7 @@ mod mem2reg;
 mod heapstat;
 mod heaptrim;
 mod memcpy_idiom;
+mod switchform;
 mod memset;
 mod divnonneg;
 mod retsink;

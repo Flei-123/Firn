@@ -13,7 +13,8 @@ export FIRNLIB=${FIRNLIB:-$PWD/lib}
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 
 outcome() { # <level> : what the program printed, its panic message and its exit code
-    timeout 60 "$FIRNC" --target="$TARGET" --opt-level="$1" "$D/p.fi" -o "$D/x" > "$D/build" 2>&1 || { echo "no build: $(head -3 "$D/build")"; return; }
+    # The generated programs use raw pointers freely; the unsafe audit is not under test here.
+    timeout 60 "$FIRNC" --unsafe=off --target="$TARGET" --opt-level="$1" "$D/p.fi" -o "$D/x" > "$D/build" 2>&1 || { echo "no build: $(head -3 "$D/build")"; return; }
     timeout 20 $emulator "$D/x" 2>&1; echo "exit $?"
 }
 
@@ -22,6 +23,8 @@ for ((seed = FIRST; seed < FIRST + COUNT; seed++)); do
     python3 -I tools/optfuzz/gen.py "$seed" > "$D/p.fi" || exit 2
     # The reference keeps MMIO functions on the base path, so FIRN_RA_MMIO=1 is compared with it.
     want=$(FIRN_RA_MMIO=0 outcome dev | tr -d '\0')
+    # Four equal build failures would otherwise count as agreement.
+    [[ $want == "no build"* ]] && { echo "NO BUILD seed=$seed: $want"; exit 2; }
     levels="dev-fast release-safe release-fast"
     # Without checks a program that should have panicked may do anything.
     [[ $want == *"exit 0" ]] || { levels="dev-fast release-safe"; panics=$((panics + 1)); }
