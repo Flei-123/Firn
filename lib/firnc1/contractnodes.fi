@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MPL-2.0
+// The nodes contractdesugar.fi writes into the tree: expressions, statements,
+// blocks and the copies of a function.
+
+import ast
+import contracttree
+import intern
+import rt
+import vec
+
+export { Cx, CHECK, IMPURE, word, set_block, expr, stmt, ident, call, forward, message_of, carrier, check, suffixed, internal, returns_value, block_of, append }
+
+// The names of the two calls carry their message behind the prefix: every
+// other slot of a call node already has a meaning.
+const CHECK: str = "__contract_check "
+const IMPURE: str = "__contract_impure "
+
+struct Cx {
+    b: *mut ast.Tree,
+    it: *mut intern.Interner,
+    requires_mark: u32,
+    ensures_mark: u32,
+    result_word: u32,
+    old_word: u32,
+    result_name: u32, // what `result` is renamed to
+    pos: u64, // position for the statements being built
+}
+
+fn word(it: *mut intern.Interner, text: str) -> u32 {
+    unsafe { return contracttree.name_of(it, text.p as u64, text.n) }
+}
+
+fn set_block(b: *mut ast.Tree, blk: u32, stmts: *mut Vec[u32]) {
+    unsafe {
+        let off: u32 = ast.slist_start(b)
+        var i: usize = 0
+        while i < vec_len[u32](stmts) {
+            ast.slist_add(b, vec_at[u32](stmts, i))
+            i = i + 1
+        }
+        ast.block_set(b, blk, off, vec_len[u32](stmts) as u32)
+    }
+}
+
+fn expr(c: *mut Cx, kind: u32, a: u32, off: u32, len: u32) -> u32 {
+    unsafe {
+        let e: u32 = ast.expr_new((*c).b, kind, a, off, len, 0)
+        ast.expr_pos_set((*c).b, e, (*c).pos)
+        return e
+    }
+}
+
+fn stmt(c: *mut Cx, kind: u32, a: u32, x: u32, y: u32) -> u32 {
+    unsafe {
+        let s: u32 = ast.stmt_new((*c).b, kind, a, x, y, 0)
+        ast.stmt_pos_set((*c).b, s, (*c).pos)
+        return s
+    }
+}
+
+fn ident(c: *mut Cx, name: u32) -> u32 {
+    unsafe {
+        return expr(c, ast.E_ID, name, 0, 0)
+    }
+}
+
+fn call(c: *mut Cx, name: u32, args: *mut Vec[u32]) -> u32 {
+    unsafe {
+        let off: u32 = ast.child_start((*c).b)
+        var i: usize = 0
+        while i < vec_len[u32](args) {
+            ast.child_add((*c).b, vec_at[u32](args, i))
+            i = i + 1
+        }
+        return expr(c, ast.E_CALL, name, off, vec_len[u32](args) as u32)
+    }
+}
+
+// `target(params..)`
+fn forward(c: *mut Cx, fi: usize, target: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        var args: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&args)
+        var i: u32 = 0
+        while i < ast.fn_plen(b, fi) {
+            vec_push[u32](&args, ident(c, ast.param_name(b, ast.fn_poff(b, fi) + i)))
+            i = i + 1
+        }
+        return call(c, target, &args)
+    }
+}
+
+// The message behind `prefix` in the name of a call; NOTHING for other calls.
+fn message_of(it: *mut intern.Interner, name: u32, prefix: str) -> u32 {
+    unsafe {
+        if !intern.intern_prefix(it, name, prefix.p as u64, prefix.n) { return ast.NOTHING }
+        return contracttree.name_of(it, intern.intern_ptr(it, name) + prefix.n as u64,
+            intern.intern_length(it, name) - prefix.n)
+    }
+}
+
+fn carrier(c: *mut Cx, prefix: str, message: *mut rt.Buf) -> u32 {
+    unsafe {
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        contracttree.push_text(&text, prefix)
+        rt.buf_push_bytes(&text, rt.buf_ptr(message), rt.buf_len(message))
+        return contracttree.name_from((*c).it, &text)
+    }
+}
+
+// The statement that checks `cond` with the panic message `text`.
+fn check(c: *mut Cx, cond: u32, text: *mut rt.Buf) -> u32 {
+    unsafe {
+        var args: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&args)
+        vec_push[u32](&args, cond)
+        let e: u32 = call(c, carrier(c, CHECK, text), &args)
+        return stmt(c, ast.S_EXPR, e, 0, 0)
+    }
+}
+
+fn suffixed(c: *mut Cx, name: u32, suffix: str) -> u32 {
+    unsafe {
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        contracttree.push_name(&text, (*c).it, name)
+        contracttree.push_text(&text, suffix)
+        return contracttree.name_from((*c).it, &text)
+    }
+}
+
+// A new function with the signature of `fi`. Only the names a user wrote are
+// exported, so the copies never are.
+fn internal(c: *mut Cx, fi: usize, name: u32, body: u32, attrs: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        ast.fn_add(b, name, ast.fn_poff(b, fi), ast.fn_plen(b, fi), ast.fn_ret(b, fi), body,
+            ast.fn_nogc(b, fi), ast.fn_mc(b, fi), 0, 0, 0, 0, 0)
+        let ni: usize = ast.fn_count(b) - 1
+        ast.fn_unsafe_set(b, ni, ast.fn_unsafe(b, fi))
+        ast.fn_esc_set(b, ni, ast.fn_esc(b, fi))
+        ast.fn_dep_set(b, ni, ast.fn_dep(b, fi))
+        ast.fn_end_set(b, ni, ast.fn_end(b, fi))
+        // only the body itself may be `#[unchecked]`; the checks never are
+        ast.fn_attrs_set(b, ni, attrs)
+        ast.fn_pos_set(b, ni, ast.fn_pos(b, fi))
+    }
+}
+
+fn returns_value(c: *mut Cx, fi: usize) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        let t: u32 = ast.fn_ret(b, fi)
+        if t == ast.NOTHING { return false }
+        return ast.t_kind(b, t) != ast.T_NAME || ast.t_a(b, t) != word((*c).it, "void")
+    }
+}
+
+fn block_of(c: *mut Cx, stmts: *mut Vec[u32], like: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*c).b
+        let blk: u32 = ast.block_new(b, 0, 0)
+        set_block(b, blk, stmts)
+        ast.block_end_set(b, blk, ast.block_end(b, like))
+        return blk
+    }
+}
+
+fn append(to: *mut Vec[u32], from: *mut Vec[u32]) {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](from) {
+            vec_push[u32](to, vec_at[u32](from, i))
+            i = i + 1
+        }
+    }
+}

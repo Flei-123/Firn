@@ -22,6 +22,7 @@
 //     - b
 // parses as two statements, not as a subtraction.
 
+import contractdesugar
 import rt
 import vec
 import intern
@@ -377,6 +378,7 @@ struct Parser {
     file: u32,
     // ROUND 79: `#[allow_escape]` in front of the next function (attrs.rs).
     esc_pending: u32,
+    attrs_pending: u32, // ast.FN_* bits for the next function
     // `#[deprecated]` in front of the next function: the column value of deprecation.fi, 0 = none.
     dep_pending: u32,
     // ROUND ARM-FREESTANDING: `#[arch(...)]` in front of the next function
@@ -468,7 +470,7 @@ fn par_new(lx: u64) -> Parser {
             local: vec_new[u32](), llimit: vec_new[u32](),
             lf: localfn.lf_new(), local_floor: 0, rp_floor: 0, local_name: NONE,
             hoist: vec_new[u32](),
-            file: 0, esc_pending: 0, dep_pending: 0, arch_pending: 0, infer_len_ok: false, len_files: 0,
+            file: 0, esc_pending: 0, attrs_pending: 0, dep_pending: 0, arch_pending: 0, infer_len_ok: false, len_files: 0,
             estart: 0, eallow_p: 0, eallow_n: 0, enotes: 0,
             after: vec_new[u32](), tup_seq: 0, param_binds: vec_new[u32](), async_pending: 0, in_async_main: false,
             libs_pending: vec_new[u32](), aliases: vec_new[u32](),
@@ -2734,6 +2736,56 @@ fn cond_expr(p: *mut Parser) -> u32 {
         (*p).no_slit = (*p).no_slit - 1
         return e
     }
+}
+
+// `requires COND` / `ensures COND` between result type and body (both words are
+// contextual): each becomes a marker statement that contractdesugar.fi takes
+// out again, so the monomorphization copies conditions like any other code.
+fn contract_clauses(p: *mut Parser, markers: *mut Vec[u32]) {
+    unsafe {
+        while actual(p, A_IDENT) {
+            let it: *mut intern.Interner = lexer.lex_names(lx(p))
+            var word: str = contractdesugar.MARK_REQUIRES
+            if !contract_word(it, tok_nr(p, 0), word) {
+                word = contractdesugar.MARK_ENSURES
+                if !contract_word(it, tok_nr(p, 0), word) { return }
+            }
+            let at: u64 = at_pos(p, 0)
+            next_bump(p)
+            var args: Vec[u32] = vec_new[u32]()
+            defer vec_free[u32](&args)
+            vec_push[u32](&args, cond_expr(p))
+            let off: u32 = list_store(p, &args)
+            let name: u32 = intern.intern_number(it, word.p as u64, word.n) as u32
+            let call: u32 = ast.expr_new(par_tree(p), ast.E_CALL, name, off, 1, 0)
+            ast.expr_pos_set(par_tree(p), call, at)
+            let st: u32 = ast.stmt_new(par_tree(p), ast.S_EXPR, call, 0, 0, 0)
+            ast.stmt_pos_set(par_tree(p), st, at)
+            vec_push[u32](markers, st)
+        }
+    }
+}
+
+// Does the identifier spell `mark` without its two leading underscores?
+fn contract_word(it: *mut intern.Interner, name: u32, mark: str) -> bool {
+    unsafe { return intern.intern_equal(it, name, mark.p as u64 + 2, mark.n - 2) }
+}
+
+fn contract_attach(p: *mut Parser, body: u32, markers: *mut Vec[u32]) {
+    if vec_len[u32](markers) == 0 { return }
+    let b: *mut ast.Tree = par_tree(p)
+    let off: u32 = ast.slist_start(b)
+    var i: usize = 0
+    while i < vec_len[u32](markers) {
+        ast.slist_add(b, vec_at[u32](markers, i))
+        i = i + 1
+    }
+    var k: u32 = 0
+    while k < ast.b_len(b, body) {
+        ast.slist_add(b, ast.slist_at(b, ast.b_off(b, body) + k))
+        k = k + 1
+    }
+    ast.block_set(b, body, off, ast.b_len(b, body) + vec_len[u32](markers) as u32)
 }
 
 // Expression in parentheses or arguments: struct literals are allowed there.
@@ -8234,7 +8286,11 @@ fn fn_template(p: *mut Parser, name: u32) {
             (*p).cur_ret = ret + 1
         }
         var cx19: [u8; 33] = "at the start of the function body"
+        var markers: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&markers)
+        contract_clauses(p, &markers)
         let body: u32 = block_in(p, (&cx19[0]) as u64, 33)
+        contract_attach(p, body, &markers)
         (*p).cur_ret = saved_ret
         loc_off(p)
         mono.gen_depth_off(gn(p))
@@ -8243,6 +8299,7 @@ fn fn_template(p: *mut Parser, name: u32) {
             mono.gen_fn_async(gn(p))
         }
         mono.gen_fn_dep_set(gn(p), (*p).dep_pending)
+        mono.gen_fn_attrs_set(gn(p), (*p).attrs_pending)
         // The template has taken what it keeps; nothing may reach the next declaration.
         drop_attr_pending(p)
     }
@@ -8253,6 +8310,7 @@ fn drop_attr_pending(p: *mut Parser) {
     unsafe {
         (*p).arch_pending = 0
         (*p).esc_pending = 0
+        (*p).attrs_pending = 0
         (*p).dep_pending = 0
         (*p).nogc_pending = 0
         (*p).mc_pending = 0
@@ -8432,7 +8490,11 @@ fn fn_decl(p: *mut Parser) {
         }
         var cx14: [u8; 33] = "at the start of the function body"
         (*p).in_async_main = is_async && name_is(p, raw, "main")
+        var markers: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&markers)
+        contract_clauses(p, &markers)
         let body: u32 = block_in(p, (&cx14[0]) as u64, 33)
+        contract_attach(p, body, &markers)
         if (*p).in_async_main {
             close_async_main(p, body)
             (*p).in_async_main = false
@@ -8465,7 +8527,9 @@ fn fn_decl(p: *mut Parser) {
             ast.fn_async_set(par_tree(p), fi, 1)
         }
         ast.fn_dep_set(par_tree(p), fi, (*p).dep_pending)
+        ast.fn_attrs_set(par_tree(p), fi, (*p).attrs_pending)
         (*p).dep_pending = 0
+        (*p).attrs_pending = 0
         ast.fn_end_set(par_tree(p), fi, ast.block_end(par_tree(p), body))
         ast.fn_pos_set(par_tree(p), fi, fn_at)
         (*p).esc_pending = 0
@@ -9475,7 +9539,7 @@ fn extensions_search(p: *mut Parser) {
                             var dpw: [u8; 10] = "deprecated"
                             let anr: u32 = nr_at(p, i + 2)
                             let itn: *mut intern.Interner = lexer.lex_names(lx(p))
-                            ok_attr = intern.intern_equal(itn, anr, (&an[0]) as u64, 5) ||
+                            ok_attr = contract_attr(itn, anr) != 0 || intern.intern_equal(itn, anr, (&an[0]) as u64, 5) ||
                             intern.intern_equal(itn, anr, (&mc[0]) as u64, 12) ||
                             intern.intern_equal(itn, anr, (&iw[0]) as u64, 9) ||
                             intern.intern_equal(itn, anr, (&fw[0]) as u64, 8) ||
@@ -10033,7 +10097,11 @@ fn method_rest(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u64,
             (*p).cur_ret = ret + 1
         }
         var cx27: [u8; 33] = "at the start of the function body"
+        var markers: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&markers)
+        contract_clauses(p, &markers)
         let body: u32 = block_in(p, (&cx27[0]) as u64, 33)
+        contract_attach(p, body, &markers)
         (*p).cur_ret = saved_ret
         loc_off(p)
         if template {
@@ -10050,7 +10118,9 @@ fn method_rest(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u64,
                 mono.gen_fn_async(gn(p))
             }
             mono.gen_fn_dep_set(gn(p), (*p).dep_pending)
+            mono.gen_fn_attrs_set(gn(p), (*p).attrs_pending)
             (*p).dep_pending = 0
+            (*p).attrs_pending = 0
             return
         }
         ast.fn_add(par_tree(p), name, poff, plen, ret, body, 0, 0, 0, 0, 0, 0, 0)
@@ -10059,7 +10129,9 @@ fn method_rest(p: *mut Parser, tname: u32, self_name: u32, mnr: u32, fn_at: u64,
             async_mark_new(p)
         }
         ast.fn_dep_set(par_tree(p), ast.fn_count(par_tree(p)) - 1, (*p).dep_pending)
+        ast.fn_attrs_set(par_tree(p), ast.fn_count(par_tree(p)) - 1, (*p).attrs_pending)
         (*p).dep_pending = 0
+        (*p).attrs_pending = 0
     }
 }
 
@@ -10616,6 +10688,17 @@ fn is_noted_deprecation(p: *mut Parser, i: usize) -> bool {
     }
 }
 
+// The `ast.FN_*` bit of `#[no_panic]` / `#[unchecked]`, 0 for any other name.
+fn contract_attr(it: *mut intern.Interner, name: u32) -> u32 {
+    var np: [u8; 8] = "no_panic"
+    var un: [u8; 9] = "unchecked"
+    unsafe {
+        if intern.intern_equal(it, name, (&np[0]) as u64, 8) { return ast.FN_NO_PANIC }
+        if intern.intern_equal(it, name, (&un[0]) as u64, 9) { return ast.FN_UNCHECKED }
+    }
+    return 0
+}
+
 // `#[no_gc]`, `#[must_consume]`, `#[link_name(...)]` and `#[export_c]` --
 // the implemented attributes (attrs.rs). `no_gc`/`must_consume`/
 // `interrupt`/`allow_fp` take 0 arguments (parentheses are an error);
@@ -10685,7 +10768,8 @@ fn attr(p: *mut Parser) {
         let is_ph: bool = intern.intern_equal(it, tok_nr(p, 0), (&phw[0]) as u64, 13)
         let is_test: bool = intern.intern_equal(it, tok_nr(p, 0), (&tw[0]) as u64, 4)
         let is_arch: bool = intern.intern_equal(it, tok_nr(p, 0), (&arw[0]) as u64, 4)
-        if !is_nogc && !is_mc && !is_int && !is_fp && !is_link && !is_export && !is_esc && !is_ph
+        let contract_bit: u32 = contract_attr(it, tok_nr(p, 0))
+        if contract_bit == 0 && !is_nogc && !is_mc && !is_int && !is_fp && !is_link && !is_export && !is_esc && !is_ph
         && !is_test && !is_arch && !is_inl && !is_pk && !is_al && !is_lib && !is_wcb && !is_dep {
             complain(p)
             return
@@ -10803,6 +10887,8 @@ fn attr(p: *mut Parser) {
             (*p).export_pending = 1
         } else if is_esc {
             (*p).esc_pending = 1
+        } else if contract_bit != 0 {
+            (*p).attrs_pending = (*p).attrs_pending | contract_bit
         } else {
             (*p).nogc_pending = 1
         }
@@ -10926,6 +11012,10 @@ fn par_run(p: *mut Parser) {
             if (*p).nogc_pending == 1 && a != A_KWFN && a != A_KWEXTERN && a != A_HASH {
                 complain(p)
                 (*p).nogc_pending = 0
+            }
+            if (*p).attrs_pending != 0 && a != A_KWFN && a != A_HASH {
+                complain(p)
+                (*p).attrs_pending = 0
             }
             if (*p).lay_pending != 0 && a != A_KWSTRUCT && a != A_HASH {
                 complain(p)

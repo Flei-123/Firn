@@ -91,6 +91,14 @@ const PASSES: &[Late] = &[
         tidy: Tidy::DeadInsts,
     },
     Late { name: "loadsink", applies: x86, skips_secret: false, run: |f| crate::loadsink::run(f), tidy: Tidy::Nothing },
+    // Late: every range and check analysis reads branches, not switches.
+    Late {
+        name: "switchform",
+        applies: native,
+        skips_secret: true,
+        run: |f| crate::switchform::run(f),
+        tidy: Tidy::BlocksAndInsts,
+    },
     // r806: the very last step, once per function. Earlier it would hide the checks from `bce`
     // and the range analysis, and from the inliner's size heuristic.
     Late {

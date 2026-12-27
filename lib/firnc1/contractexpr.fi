@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MPL-2.0
+// One expression in evaluation order: its parts, its obligations, then what
+// it changes (twin of `Walker::expr` in walk_call.rs).
+
+import ast
+import contractcall
+import contractctx
+import contracteffect
+import contractenv
+import contractoblige
+import contracttree
+import rt
+import vec
+
+export { expr }
+
+fn walk_parts(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32) {
+    unsafe {
+        var parts: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&parts)
+        contracttree.children((*w).b, e, &parts)
+        var i: usize = 0
+        while i < vec_len[u32](&parts) {
+            expr(w, env, vec_at[u32](&parts, i))
+            i = i + 1
+        }
+    }
+}
+
+// `&&` / `||`: the right side only runs under what the left one says.
+fn short_circuit(w: *mut contractctx.Walker, env: *mut contractenv.Env, l: u32, r: u32, when: bool) {
+    expr(w, env, l)
+    var right: contractenv.Env = contractenv.env_new()
+    defer contractenv.env_free(&right)
+    contractenv.env_copy(&right, env)
+    contracteffect.assume_tested(w, &right, l, when)
+    expr(w, &right, r)
+    var other: contractenv.Env = contractenv.env_new()
+    defer contractenv.env_free(&other)
+    contractenv.env_copy(&other, env)
+    unsafe { contractenv.join(env, &right, &other, &(*w).atoms) }
+}
+
+fn if_expr(w: *mut contractctx.Walker, env: *mut contractenv.Env, c: u32, a: u32, b: u32) {
+    expr(w, env, c)
+    var yes: contractenv.Env = contractenv.env_new()
+    defer contractenv.env_free(&yes)
+    contractenv.env_copy(&yes, env)
+    var no: contractenv.Env = contractenv.env_new()
+    defer contractenv.env_free(&no)
+    contractenv.env_copy(&no, env)
+    contracteffect.assume_tested(w, &yes, c, true)
+    contracteffect.assume_tested(w, &no, c, false)
+    expr(w, &yes, a)
+    expr(w, &no, b)
+    unsafe { contractenv.join(env, &yes, &no, &(*w).atoms) }
+}
+
+fn obligations(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let k: u32 = ast.e_kind(b, e)
+        if k == ast.E_IDX {
+            contractoblige.index(w, env, e, ast.e_a(b, e), ast.e_b(b, e))
+        } else if k == ast.E_BIN {
+            contractoblige.binary(w, env, e)
+        } else if k == ast.E_AS {
+            contractoblige.cast(w, env, e, ast.e_a(b, e))
+        } else if k == ast.E_UN && ast.e_a(b, e) == 0 {
+            contractoblige.negation(w, env, e, ast.e_b(b, e))
+        } else if k == ast.E_CALL {
+            contractcall.call(w, env, e)
+        }
+    }
+}
+
+fn apply_effect(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32) {
+    unsafe {
+        let effect: u32 = contracteffect.effect_of(w, e)
+        if effect == contracteffect.EFFECT_WRITES {
+            contractenv.memory_written(env, &(*w).atoms)
+        } else if effect == contracteffect.EFFECT_HIDDEN {
+            contractenv.havoc(env, &(*w).locals, &(*w).atoms)
+            var what: rt.Buf = rt.buf_new()
+            defer rt.buf_free(&what)
+            contractctx.push_text(&what, "what a 'match' or closure does")
+            var known: rt.Buf = rt.buf_new()
+            defer rt.buf_free(&known)
+            contractctx.push_text(&known, "nothing is looked into")
+            contractctx.open(w, ast.expr_pos((*w).b, e), ast.expr_len((*w).b, e), &what, &known)
+        }
+    }
+}
+
+fn expr(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if e == ast.NOTHING { return }
+        let k: u32 = ast.e_kind(b, e)
+        if k == ast.E_BIN && (ast.e_a(b, e) == 16 || ast.e_a(b, e) == 17) {
+            short_circuit(w, env, ast.e_b(b, e), ast.e_c(b, e), ast.e_a(b, e) == 16)
+            return
+        }
+        if k == ast.E_IFEX {
+            if_expr(w, env, ast.e_a(b, e), ast.e_b(b, e), ast.e_c(b, e))
+            return
+        }
+        if k == ast.E_CALL && contractctx.name_starts(w, ast.e_a(b, e), "__contract_check ") {
+            if ast.e_c(b, e) > 0 { contractoblige.ensure_here(w, env, e, ast.child_at(b, ast.e_b(b, e))) }
+            return
+        }
+        walk_parts(w, env, e)
+        obligations(w, env, e)
+        apply_effect(w, env, e)
+    }
+}

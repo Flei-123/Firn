@@ -31,6 +31,14 @@ check) -> `patlower.fi` with `patplan.fi` and `pattests.fi`. `patstmt.fi` turns 
 loop labels in `looplabel.fi`. Gates: `tools/langprobe` area `patterns`, `tests/754*.fi`,
 `tests/neg/754*.fi`, `tests/neg/755*.fi`.
 
+Contracts (`requires` / `ensures` / `#[no_panic]`, twin of `compiler/src/contracts/`): `parser.fi`
+writes marker statements, `contractdesugar.fi` (with `contractnodes`, `contractpure`, `contracttext`,
+`contracttree`) splits the function after `mono` and fills `contracttable`; `sema.fi` and `lower.fi`
+handle the check call. The prover runs between them: `contractprove` (entry) -> `contractwalk`
+(statements, loops; `contractwrites`) -> `contractexpr` -> `contractoblige` / `contractcall` ->
+`contracteffect` / `contractcond` -> `contractterm` -> `contractenv` -> `contractlinear` over `int128`;
+`contractctx` holds the walk state. Gate: `tools/contracts/run.sh`.
+
 Error unions: `err.fi` (registry and layout), `errview.fi` (a set or union as an enum for `match`
 and `drop`), `errpat.fi` (`Ok`/`Err`), `errshape.fi` (`{e}`), `errentry.fi` (`main` returning an
 error). Twin of `compiler/src/errors/`; gate: `tools/langprobe` area `errors`.

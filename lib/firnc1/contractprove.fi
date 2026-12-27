@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MPL-2.0
+// Entry of the contract prover (twin of `walk::run`): walks every function
+// that has or meets a contract, then redirects the calls it proved past the
+// run-time checks. Runs after the type checker, before the lowering.
+
+import ast
+import astwalk
+import contractcond
+import contractctx
+import contracteffect
+import contractenv
+import contracttable
+import contractwalk
+import intern
+import sema
+import vec
+
+export { run }
+
+// Does the body call a function with a contract?
+fn calls_contract(w: *mut contractctx.Walker, exprs: *mut Vec[u32]) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](exprs) {
+            let e: u32 = vec_at[u32](exprs, i)
+            if ast.e_kind((*w).b, e) == ast.E_CALL
+            && contracttable.contract_of((*w).table, contractctx.callee_of(w, e)) != ast.NOTHING {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn collect_locals(w: *mut contractctx.Walker, blk: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        var i: u32 = 0
+        while i < ast.b_len(b, blk) {
+            stmt_locals(w, ast.slist_at(b, ast.b_off(b, blk) + i))
+            i = i + 1
+        }
+    }
+}
+
+fn stmt_locals(w: *mut contractctx.Walker, s: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if s == ast.NOTHING { return }
+        let k: u32 = ast.s_kind(b, s)
+        if k == ast.S_LET || k == ast.S_VAR || k == ast.S_FOR { vec_push[u32](&(*w).locals, ast.s_a(b, s)) }
+        if k == ast.S_IF {
+            collect_locals(w, ast.s_b(b, s))
+            stmt_locals(w, ast.s_c(b, s))
+        } else if k == ast.S_WHILE {
+            collect_locals(w, ast.s_b(b, s))
+        } else if k == ast.S_FOR {
+            collect_locals(w, ast.s_d(b, s))
+        } else if k == ast.S_BLOCK {
+            collect_locals(w, ast.s_a(b, s))
+        } else if k == ast.S_DEFER || k == ast.S_ERRDEFER {
+            stmt_locals(w, ast.s_a(b, s))
+        }
+    }
+}
+
+// Locals that can change behind the walker's back: address taken, used as a
+// method receiver, or the function contains code it does not look into.
+fn collect_aliased(w: *mut contractctx.Walker, exprs: *mut Vec[u32]) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        var hidden: bool = false
+        var i: usize = 0
+        while i < vec_len[u32](exprs) {
+            let e: u32 = vec_at[u32](exprs, i)
+            let k: u32 = ast.e_kind(b, e)
+            var target: u32 = ast.NOTHING
+            // 2/5 = `parser.U_ADDR/U_INOUT`
+            if k == ast.E_UN && (ast.e_a(b, e) == 2 || ast.e_a(b, e) == 5) {
+                target = ast.e_b(b, e)
+            } else if k == ast.E_CALL && ast.e_c(b, e) > 0 && sema.sema_is_method_call((*w).it, ast.e_a(b, e)) {
+                target = ast.child_at(b, ast.e_b(b, e))
+            }
+            if target != ast.NOTHING {
+                let root: u32 = contractctx.root_name(w, target)
+                if root != ast.NOTHING { vec_push[u32](&(*w).aliased, root) }
+            }
+            if contracteffect.is_hidden_code(w, e) { hidden = true }
+            i = i + 1
+        }
+        if !hidden { return }
+        i = 0
+        while i < vec_len[u32](&(*w).locals) {
+            vec_push[u32](&(*w).aliased, vec_at[u32](&(*w).locals, i))
+            i = i + 1
+        }
+    }
+}
+
+fn any_early_exit(w: *mut contractctx.Walker, exprs: *mut Vec[u32]) -> bool {
+    var i: usize = 0
+    while i < vec_len[u32](exprs) {
+        if contracteffect.leaves_early(w, vec_at[u32](exprs, i)) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// Every way into `f__impl` has checked or proven the `requires`.
+fn assume_requires(w: *mut contractctx.Walker, env: *mut contractenv.Env, ci: u32) {
+    unsafe {
+        let t: *mut contracttable.Table = (*w).table
+        var none: contractctx.Binding = contractctx.binding_new()
+        defer contractctx.binding_free(&none)
+        let off: u32 = vec_at[u32](&(*t).req_off, ci as usize)
+        var i: u32 = 0
+        while i < vec_at[u32](&(*t).req_len, ci as usize) {
+            contractcond.assume(w, env, vec_at[u32](&(*t).conds, (off + i) as usize), true, &none)
+            i = i + 1
+        }
+    }
+}
+
+// The `ensures` that hold at every return need no check in `f__post`.
+fn mark_ensures(w: *mut contractctx.Walker, ci: u32) {
+    unsafe {
+        let t: *mut contracttable.Table = (*w).table
+        let off: u32 = vec_at[u32](&(*t).req_off, ci as usize) + vec_at[u32](&(*t).req_len, ci as usize)
+        var i: usize = 0
+        while i < vec_len[u8](&(*w).returns) {
+            if vec_at[u8](&(*w).returns, i) != 0 as u8 {
+                contractctx.mark_proven(w, vec_at[u32](&(*t).conds, off as usize + i))
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn walk_body(w: *mut contractctx.Walker, fi: usize, ci: u32, early: bool) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        var env: contractenv.Env = contractenv.env_new()
+        defer contractenv.env_free(&env)
+        if ci != ast.NOTHING {
+            assume_requires(w, &env, ci)
+            var i: u32 = 0
+            while i < vec_at[u32](&(*(*w).table).ens_len, ci as usize) {
+                vec_push[u8](&(*w).returns, 1 as u8)
+                i = i + 1
+            }
+        }
+        let body: u32 = ast.fn_body(b, fi)
+        contractwalk.block(w, &env, body)
+        if !(*w).diverged { contractwalk.at_return(w, &env, ast.NOTHING, ast.block_end(b, body)) }
+        // A way out the walk does not see may break any `ensures`.
+        if ci != ast.NOTHING && !early { mark_ensures(w, ci) }
+    }
+}
+
+fn prepare_function(w: *mut contractctx.Walker, fi: usize, exprs: *mut Vec[u32]) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        var i: u32 = 0
+        while i < ast.fn_plen(b, fi) {
+            vec_push[u32](&(*w).locals, ast.param_name(b, ast.fn_poff(b, fi) + i))
+            i = i + 1
+        }
+        collect_locals(w, ast.fn_body(b, fi))
+        collect_aliased(w, exprs)
+        (*w).unchecked = ast.fn_unchecked(b, fi)
+    }
+}
+
+fn walk_function(w: *mut contractctx.Walker, fi: usize) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let t: *mut contracttable.Table = (*w).table
+        let name: u32 = ast.fn_name(b, fi)
+        if contracttable.has(&(*t).wrappers, name) || ast.fn_extern(b, fi) != 0 { return }
+        var exprs: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&exprs)
+        astwalk.block_exprs(b, ast.fn_body(b, fi), &exprs)
+        let ci: u32 = contracttable.contract_of_body(t, name)
+        let no_panic: bool = contracttable.has(&(*t).no_panic, name)
+        if !no_panic && ci == ast.NOTHING && !calls_contract(w, &exprs) { return }
+        (*w).function = name
+        if ci != ast.NOTHING { (*w).function = vec_at[u32](&(*t).names, ci as usize) }
+        (*w).no_panic = no_panic
+        (*w).diverged = false
+        prepare_function(w, fi, &exprs)
+        walk_body(w, fi, ci, any_early_exit(w, &exprs))
+    }
+}
+
+// Proves what can be proven; returns the number of errors. `proven` gets a 1
+// for every expression whose run-time check needs no code. `keep_checks`
+// (test hook) proves and rejects as usual but drops no check.
+fn run(s: *mut sema.Sema, b: *mut ast.Tree, it: *mut intern.Interner, table: *mut contracttable.Table,
+    proven: *mut Vec[u8], keep_checks: bool) -> u32 {
+    unsafe {
+        if contracttable.table_is_empty(table) { return 0 }
+        var at: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&at)
+        var to: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&to)
+        var errors: u32 = 0
+        let count: usize = ast.fn_count(b)
+        var fi: usize = 0
+        while fi < count {
+            // fresh state per function: atoms and constraints are local to it
+            var w: contractctx.Walker = contractctx.walker_new(s, b, it, table, proven, &at, &to)
+            walk_function(&w, fi)
+            errors = errors + w.errors
+            contractctx.walker_free(&w)
+            fi = fi + 1
+        }
+        if keep_checks {
+            vec_clear[u8](proven)
+            return errors
+        }
+        var i: usize = 0
+        while i < vec_len[u32](&at) {
+            ast.e_a_set(b, vec_at[u32](&at, i), vec_at[u32](&to, i))
+            i = i + 1
+        }
+        return errors
+    }
+}

@@ -142,6 +142,7 @@ mod inline_once;
 mod inline_tier;
 mod layout;
 mod lexer;
+mod token_cache;
 mod licm;
 mod tailrec;
 mod guardsplit;
@@ -164,6 +165,7 @@ mod mem2reg;
 mod heapstat;
 mod heaptrim;
 mod memcpy_idiom;
+mod switchform;
 mod memset;
 mod divnonneg;
 mod retsink;
@@ -223,6 +225,7 @@ mod moves;
 mod mutrecv;
 mod moveonly;
 mod borrowcheck;
+mod contracts;
 mod borrowmode;
 mod sendcheck;
 mod sendraw;
@@ -1448,6 +1451,9 @@ fn run(opts: &Options) -> i32 {
             mono::check_bare_values(&prog, &mut dg);
         }
     }
+    if !dg.has_errors() {
+        contracts::prepare(&mut prog, &mut dg);
+    }
     tm.mark("mono");
     if opts.emit == Emit::Ast && !dg.has_errors() {
         println!("{:#?}", prog);
@@ -1485,6 +1491,12 @@ fn run(opts: &Options) -> i32 {
         return report(&dg);
     }
 
+    contracts::prove(&mut prog, &info, &mut dg);
+    tm.mark("contracts");
+    if dg.has_errors() {
+        return report(&dg);
+    }
+
     // --- Lowering to FIR ---
     let pruning = prune::applicable(opts.only_object, matches!(opts.emit, Emit::Exe | Emit::Asm | Emit::Check));
     let lowered = if pruning {
@@ -1508,11 +1520,11 @@ fn run(opts: &Options) -> i32 {
     asyncfn::split::run(&mut module);
 
     let has_comptime = !prog.comptime_blocks.is_empty();
-    drop(info);
-    drop(prog);
-    heaptrim::release_free_pages();
-    tm.mark("lower");
     if opts.emit == Emit::Check {
+        // The process ends right after a check, so freeing the program only
+        // costs time.
+        std::mem::forget((info, prog, module));
+        tm.mark("lower");
         tm.print();
         if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
             if !buildcache::tainted() && !has_comptime && check::verdict::store(dir, key) {
@@ -1523,6 +1535,10 @@ fn run(opts: &Options) -> i32 {
         }
         return 0;
     }
+    drop(info);
+    drop(prog);
+    heaptrim::release_free_pages();
+    tm.mark("lower");
     if opts.stats {
         eprintln!(
             "target:     {}\nprofile:    {}{}",
@@ -1732,6 +1748,7 @@ fn cache_dir_for(opts: &Options) -> Option<PathBuf> {
     let cacheable = matches!(opts.emit, Emit::Exe | Emit::Asm | Emit::Check)
         && !opts.no_cache
         && !buildcache::disabled_by_env()
+        && !contracts::keep_checks()
         && !opts.stats
         && !pgo::active()
         && !opts.timings

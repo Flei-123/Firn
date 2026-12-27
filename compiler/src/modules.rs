@@ -446,7 +446,7 @@ fn nogc_runtime(files: &[SourceFile]) -> Option<SourceFile> {
     let mut has_thread_work = false;
     for f in files {
         let mut dg = Diags::new("<gc-search>", &f.src);
-        let toks = lexer::lex_file_cached(&f.src, f.id, &mut dg);
+        let toks = crate::token_cache::lex_file_cached(&f.src, f.id, &mut dg);
         has_thread_work |= crate::gc::source_has_thread_work(&toks);
         needs |= crate::strtype::source_uses_str(&toks);
         threads |= crate::gcfree::source_uses_threads(&toks);
@@ -478,7 +478,7 @@ pub(crate) fn gc_runtime(files: &[SourceFile]) -> Option<SourceFile> {
     let mut has_thread_work = false;
     for f in files {
         let mut dg = Diags::new("<gc-search>", &f.src);
-        let toks = lexer::lex_file_cached(&f.src, f.id, &mut dg);
+        let toks = crate::token_cache::lex_file_cached(&f.src, f.id, &mut dg);
         needs |= crate::gc::source_needs_gc(&toks);
         has_allocerror |= crate::gc::source_has_allocerror(&toks);
         needs_collections |= crate::gc::source_needs_collections(&toks);
@@ -506,7 +506,7 @@ pub(crate) fn gc_runtime(files: &[SourceFile]) -> Option<SourceFile> {
 /// Looks for `import a.b` declarations without parsing the file fully.
 fn scan_imports(src: &str, file: u32) -> Vec<(Vec<String>, Span)> {
     let mut dg = Diags::new("<import-search>", src);
-    let toks = lexer::lex_file_cached(src, file, &mut dg);
+    let toks = crate::token_cache::lex_file_cached(src, file, &mut dg);
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
@@ -663,7 +663,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
     // compilation, and after that all files get scanned up front.
     parser::reset_hooks();
     let mut all: Vec<std::rc::Rc<Vec<lexer::Token>>> =
-        files.iter().map(|f| lexer::lex_file_cached(&f.src, f.id, dg)).collect();
+        files.iter().map(|f| crate::token_cache::lex_file_cached(&f.src, f.id, dg)).collect();
     // MODULE IDENTITY (module_names.rs): a unique internal name per file.
     let stems: Vec<String> = files.iter().map(module_name).collect();
     let library_dirs: Vec<PathBuf> = extra_search_paths().iter().map(|d| module_names::canonical(d)).collect();

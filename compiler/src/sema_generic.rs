@@ -704,6 +704,7 @@ impl<'a> Parser<'a> {
             None
         };
         self.where_clause();
+        let contracts = crate::contracts::parse::clauses(self);
         if !self.at(&TokKind::LBrace) {
             self.error_here(format!(
                 "expected '{{' at the start of the function body, found '{}'",
@@ -717,6 +718,7 @@ impl<'a> Parser<'a> {
         let mut body = self.block("at the start of the function body");
         self.cur_ret = saved_ret;
         self.recovering = false;
+        crate::contracts::parse::attach(contracts, &mut body);
         self.finish_body(&ref_params, &mut body, ret.as_ref());
         // The template takes the attributes, else they would land on the next declaration.
         let attrs = std::mem::take(&mut self.pending_attrs);

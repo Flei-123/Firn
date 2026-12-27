@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: MPL-2.0
+// Linear integer constraints and Fourier-Motzkin elimination (twin of
+// compiler/src/contracts/linear.rs). A constraint is `sum(coef * atom) +
+// constant`, read as `<= 0`. It only ever answers "these cannot all hold";
+// giving up is always sound.
+
+import int128
+import vec
+
+export { Pool, NO_LIN, pool_new, pool_free, constant, atom, add_scaled, scaled, as_constant,
+    term_count, term_atom, term_coef, constant_of, entails, contradicts }
+
+const NO_LIN: u32 = 4294967295
+// Elimination can grow quadratically; beyond this the answer is "unknown".
+const MAX_CONSTRAINTS: usize = 300
+
+// All constraints of one function live here; a handle is an index into `off`.
+// The terms of a constraint are sorted by atom.
+struct Pool {
+    atoms: Vec[u32],
+    coef_hi: Vec[u64],
+    coef_lo: Vec[u64],
+    off: Vec[u32],
+    len: Vec[u32],
+    const_hi: Vec[u64],
+    const_lo: Vec[u64],
+}
+
+fn pool_new() -> Pool {
+    return Pool { atoms: vec_new[u32](), coef_hi: vec_new[u64](), coef_lo: vec_new[u64](),
+        off: vec_new[u32](), len: vec_new[u32](), const_hi: vec_new[u64](), const_lo: vec_new[u64]() }
+}
+
+fn pool_free(p: *mut Pool) {
+    unsafe {
+        vec_free[u32](&(*p).atoms)
+        vec_free[u64](&(*p).coef_hi)
+        vec_free[u64](&(*p).coef_lo)
+        vec_free[u32](&(*p).off)
+        vec_free[u32](&(*p).len)
+        vec_free[u64](&(*p).const_hi)
+        vec_free[u64](&(*p).const_lo)
+    }
+}
+
+fn term_count(p: *mut Pool, l: u32) -> u32 {
+    unsafe { return vec_at[u32](&(*p).len, l as usize) }
+}
+
+fn term_atom(p: *mut Pool, l: u32, i: u32) -> u32 {
+    unsafe { return vec_at[u32](&(*p).atoms, (vec_at[u32](&(*p).off, l as usize) + i) as usize) }
+}
+
+fn term_coef(p: *mut Pool, l: u32, i: u32) -> int128.I128 {
+    unsafe {
+        let at: usize = (vec_at[u32](&(*p).off, l as usize) + i) as usize
+        return int128.I128 { hi: vec_at[u64](&(*p).coef_hi, at), lo: vec_at[u64](&(*p).coef_lo, at) }
+    }
+}
+
+fn constant_of(p: *mut Pool, l: u32) -> int128.I128 {
+    unsafe {
+        return int128.I128 { hi: vec_at[u64](&(*p).const_hi, l as usize), lo: vec_at[u64](&(*p).const_lo, l as usize) }
+    }
+}
+
+fn push_term(p: *mut Pool, a: u32, c: int128.I128) {
+    unsafe {
+        vec_push[u32](&(*p).atoms, a)
+        vec_push[u64](&(*p).coef_hi, c.hi)
+        vec_push[u64](&(*p).coef_lo, c.lo)
+    }
+}
+
+// Closes a constraint whose terms were pushed since `start`.
+fn seal(p: *mut Pool, start: usize, k: int128.I128) -> u32 {
+    unsafe {
+        let handle: u32 = vec_len[u32](&(*p).off) as u32
+        vec_push[u32](&(*p).off, start as u32)
+        vec_push[u32](&(*p).len, (vec_len[u32](&(*p).atoms) - start) as u32)
+        vec_push[u64](&(*p).const_hi, k.hi)
+        vec_push[u64](&(*p).const_lo, k.lo)
+        return handle
+    }
+}
+
+fn start_of(p: *mut Pool) -> usize {
+    unsafe { return vec_len[u32](&(*p).atoms) }
+}
+
+fn constant(p: *mut Pool, k: int128.I128) -> u32 {
+    return seal(p, start_of(p), k)
+}
+
+fn atom(p: *mut Pool, a: u32) -> u32 {
+    let start: usize = start_of(p)
+    push_term(p, a, int128.from_u64(1))
+    return seal(p, start, int128.from_u64(0))
+}
+
+// `x + factor * y`; NO_LIN when an operand is or a value leaves 128 bits.
+fn add_scaled(p: *mut Pool, x: u32, y: u32, factor: int128.I128) -> u32 {
+    if x == NO_LIN || y == NO_LIN { return NO_LIN }
+    var ok: bool = true
+    let k: int128.I128 = int128.add(constant_of(p, x), int128.mul(constant_of(p, y), factor, &ok), &ok)
+    let start: usize = start_of(p)
+    var i: u32 = 0
+    var j: u32 = 0
+    while ok && (i < term_count(p, x) || j < term_count(p, y)) {
+        var ax: u32 = NO_LIN
+        var ay: u32 = NO_LIN
+        if i < term_count(p, x) { ax = term_atom(p, x, i) }
+        if j < term_count(p, y) { ay = term_atom(p, y, j) }
+        var a: u32 = ax
+        if ay < ax { a = ay }
+        var c: int128.I128 = int128.from_u64(0)
+        if ax == a {
+            c = term_coef(p, x, i)
+            i = i + 1
+        }
+        if ay == a {
+            c = int128.add(c, int128.mul(term_coef(p, y, j), factor, &ok), &ok)
+            j = j + 1
+        }
+        if !int128.is_zero(c) { push_term(p, a, c) }
+    }
+    if !ok { return NO_LIN }
+    return seal(p, start, k)
+}
+
+// `factor * x`
+fn scaled(p: *mut Pool, x: u32, factor: int128.I128) -> u32 {
+    return add_scaled(p, constant(p, int128.from_u64(0)), x, factor)
+}
+
+// True and the value in `out` when `l` has no atom.
+fn as_constant(p: *mut Pool, l: u32, out: *mut int128.I128) -> bool {
+    if l == NO_LIN || term_count(p, l) != 0 { return false }
+    unsafe { *out = constant_of(p, l) }
+    return true
+}
+
+// Divides by the gcd of the coefficients. Atoms are integers, so the
+// constant may be rounded towards the stronger bound.
+fn tighten(p: *mut Pool, l: u32) -> u32 {
+    var g: int128.I128 = int128.from_u64(0)
+    var i: u32 = 0
+    while i < term_count(p, l) {
+        g = int128.gcd(g, term_coef(p, l, i))
+        i = i + 1
+    }
+    if !int128.less(int128.from_u64(1), g) { return l }
+    let start: usize = start_of(p)
+    i = 0
+    while i < term_count(p, l) {
+        let c: int128.I128 = term_coef(p, l, i)
+        var r: int128.I128 = int128.from_u64(0)
+        var q: int128.I128 = int128.divmod(int128.magnitude(c), g, &r)
+        var ok: bool = true
+        if int128.is_negative(c) { q = int128.neg(q, &ok) }
+        push_term(p, term_atom(p, l, i), q)
+        i = i + 1
+    }
+    return seal(p, start, int128.ceil_div(constant_of(p, l), g))
+}
+
+fn mark(seen: *mut Vec[u8], a: u32) {
+    while vec_len[u8](seen) <= a as usize {
+        vec_push[u8](seen, 0 as u8)
+    }
+    vec_set[u8](seen, a as usize, 1 as u8)
+}
+
+fn marked(seen: *mut Vec[u8], a: u32) -> bool {
+    return (a as usize) < vec_len[u8](seen) && vec_at[u8](seen, a as usize) != 0 as u8
+}
+
+fn mark_atoms(p: *mut Pool, seen: *mut Vec[u8], l: u32) {
+    var i: u32 = 0
+    while i < term_count(p, l) {
+        mark(seen, term_atom(p, l, i))
+        i = i + 1
+    }
+}
+
+fn touches(p: *mut Pool, seen: *mut Vec[u8], l: u32) -> bool {
+    var i: u32 = 0
+    while i < term_count(p, l) {
+        if marked(seen, term_atom(p, l, i)) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// Appends the facts connected to `seed` through shared atoms, in order.
+fn relevant(p: *mut Pool, facts: *mut Vec[u32], seed: u32, out: *mut Vec[u32]) {
+    unsafe {
+        var atoms: Vec[u8] = vec_new[u8]()
+        defer vec_free[u8](&atoms)
+        var used: Vec[u8] = vec_new[u8]()
+        defer vec_free[u8](&used)
+        var i: usize = 0
+        while i < vec_len[u32](facts) {
+            vec_push[u8](&used, 0 as u8)
+            i = i + 1
+        }
+        mark_atoms(p, &atoms, seed)
+        var grew: bool = true
+        while grew {
+            grew = false
+            i = 0
+            while i < vec_len[u32](facts) {
+                let f: u32 = vec_at[u32](facts, i)
+                if vec_at[u8](&used, i) == 0 as u8 && touches(p, &atoms, f) {
+                    vec_set[u8](&used, i, 1 as u8)
+                    grew = true
+                    mark_atoms(p, &atoms, f)
+                }
+                i = i + 1
+            }
+        }
+        i = 0
+        while i < vec_len[u32](facts) {
+            if vec_at[u8](&used, i) != 0 as u8 { vec_push[u32](out, vec_at[u32](facts, i)) }
+            i = i + 1
+        }
+    }
+}
+
+// The coefficient of `x` in `l`, zero when it does not occur.
+fn coef_of(p: *mut Pool, l: u32, x: u32) -> int128.I128 {
+    var i: u32 = 0
+    while i < term_count(p, l) {
+        if term_atom(p, l, i) == x { return term_coef(p, l, i) }
+        i = i + 1
+    }
+    return int128.from_u64(0)
+}
+
+// The atom whose elimination creates the fewest new constraints (the lowest
+// one on a tie), NO_LIN when there is none left.
+fn cheapest_atom(p: *mut Pool, set: *mut Vec[u32]) -> u32 {
+    unsafe {
+        var up: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&up)
+        var down: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&down)
+        var i: usize = 0
+        while i < vec_len[u32](set) {
+            let l: u32 = vec_at[u32](set, i)
+            var t: u32 = 0
+            while t < term_count(p, l) {
+                let a: usize = term_atom(p, l, t) as usize
+                while vec_len[u32](&up) <= a {
+                    vec_push[u32](&up, 0)
+                    vec_push[u32](&down, 0)
+                }
+                if int128.is_negative(term_coef(p, l, t)) {
+                    vec_set[u32](&down, a, vec_at[u32](&down, a) + 1)
+                } else {
+                    vec_set[u32](&up, a, vec_at[u32](&up, a) + 1)
+                }
+                t = t + 1
+            }
+            i = i + 1
+        }
+        var best: u32 = NO_LIN
+        var cost: u64 = 0
+        i = 0
+        while i < vec_len[u32](&up) {
+            let n: u64 = vec_at[u32](&up, i) as u64
+            let m: u64 = vec_at[u32](&down, i) as u64
+            if n + m > 0 && (best == NO_LIN || n * m < cost) {
+                best = i as u32
+                cost = n * m
+            }
+            i = i + 1
+        }
+        return best
+    }
+}
+
+// Replaces `set` by the constraints that follow from it without `x`.
+fn eliminate(p: *mut Pool, set: *mut Vec[u32], x: u32) {
+    unsafe {
+        var upper: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&upper)
+        var lower: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&lower)
+        var rest: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&rest)
+        var i: usize = 0
+        while i < vec_len[u32](set) {
+            let l: u32 = vec_at[u32](set, i)
+            let c: int128.I128 = coef_of(p, l, x)
+            if int128.is_zero(c) {
+                vec_push[u32](&rest, l)
+            } else if int128.is_negative(c) {
+                vec_push[u32](&lower, l)
+            } else {
+                vec_push[u32](&upper, l)
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < vec_len[u32](&upper) {
+            let u: u32 = vec_at[u32](&upper, i)
+            var j: usize = 0
+            while j < vec_len[u32](&lower) {
+                let d: u32 = vec_at[u32](&lower, j)
+                var ok: bool = true
+                let cd: int128.I128 = int128.neg(coef_of(p, d, x), &ok)
+                // A combination that overflows is dropped, which only weakens.
+                let both: u32 = add_scaled(p, scaled(p, u, cd), d, coef_of(p, u, x))
+                if ok && both != NO_LIN && vec_len[u32](&rest) < MAX_CONSTRAINTS {
+                    vec_push[u32](&rest, tighten(p, both))
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        replace(set, &rest)
+    }
+}
+
+fn replace(to: *mut Vec[u32], from: *mut Vec[u32]) {
+    vec_clear[u32](to)
+    var i: usize = 0
+    while i < vec_len[u32](from) {
+        vec_push[u32](to, vec_at[u32](from, i))
+        i = i + 1
+    }
+}
+
+// Drops constraints without atoms; true when one of them is violated.
+fn settle(p: *mut Pool, set: *mut Vec[u32]) -> bool {
+    var kept: usize = 0
+    var i: usize = 0
+    while i < vec_len[u32](set) {
+        let l: u32 = vec_at[u32](set, i)
+        if term_count(p, l) != 0 {
+            vec_set[u32](set, kept, l)
+            kept = kept + 1
+        } else if int128.less(int128.from_u64(0), constant_of(p, l)) {
+            return true
+        }
+        i = i + 1
+    }
+    vec_shorten[u32](set, kept)
+    return false
+}
+
+// Can `facts` together with `extra <= 0` never hold at the same time?
+fn contradicts(p: *mut Pool, facts: *mut Vec[u32], extra: u32) -> bool {
+    unsafe {
+        var set: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&set)
+        relevant(p, facts, extra, &set)
+        vec_push[u32](&set, tighten(p, extra))
+        while true {
+            if settle(p, &set) { return true }
+            let x: u32 = cheapest_atom(p, &set)
+            if x == NO_LIN { return false }
+            eliminate(p, &set, x)
+        }
+        return false
+    }
+}
+
+// Do the facts imply `goal <= 0`? (Its negation is `goal >= 1`.)
+fn entails(p: *mut Pool, facts: *mut Vec[u32], goal: u32) -> bool {
+    if goal == NO_LIN { return false }
+    var c: int128.I128 = int128.from_u64(0)
+    if as_constant(p, goal, &c) {
+        return !int128.less(int128.from_u64(0), c)
+    }
+    let one: u32 = constant(p, int128.from_u64(1))
+    let negated: u32 = add_scaled(p, one, goal, int128.from_i64(0 - 1))
+    if negated == NO_LIN { return false }
+    return contradicts(p, facts, negated)
+}
