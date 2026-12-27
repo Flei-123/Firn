@@ -32,7 +32,7 @@ import gpu.vkplat
 
 export {
     Vk, Target, Pipe, Buf, Sc, vk_new, target_new_blank, pipe_blank, buf_blank, sc_blank,
-    open, close, idle, device_name, is_cpu, device_type, api_version, has_surface_ext, has_swapchain, validation_on, mem_type,
+    open, close, idle, device_name, is_cpu, device_type, api_version, has_surface_ext, has_swapchain, has_dmabuf, validation_on, mem_type,
     target_new, target_free, read_pixels, pipeline_tri, pipeline_new, pipeline_free, shader_make, shader_free,
     buf_new, buf_write, buf_free, draw,
     sc_open, sc_resize, sc_set_vsync, sc_set_mailbox, sc_set_images, sc_frame, sc_close, window_pixels, sc_acquire, sc_present, sc_image,
@@ -42,6 +42,11 @@ export {
     DEV_OTHER, DEV_INTEGRATED, DEV_DISCRETE, DEV_VIRTUAL, DEV_CPU,
     FRAME_OK, FRAME_RESIZE, FRAME_ERROR,
 }
+
+const API_1_0: u64 = 4194304
+const API_1_1: u64 = 4198400
+const EXT_MEMORY_FD: str = "VK_KHR_external_memory_fd"
+const EXT_MEMORY_DMA_BUF: str = "VK_EXT_external_memory_dma_buf"
 
 const STEP_NO_LOADER: i32 = 1
 const STEP_NO_SYMBOL: i32 = 2
@@ -164,6 +169,7 @@ struct Vk {
     mprops: u64, // VkPhysicalDeviceMemoryProperties (520 octets)
     ext_mask: u64, // instance surface extensions enabled (bit i = vkplat.surface_ext_name(i))
     swapchain: bool, // VK_KHR_swapchain enabled on the device
+    dmabuf: bool, // dma-buf import enabled on the device (gpu.vk_dmabuf)
     validation: bool, // VK_LAYER_KHRONOS_validation is on the instance (opt-in FUI_GPU_VALIDATE=1, W42-b)
     plat: vkplat.PlatState,
     cache: u64, // VkPipelineCache used by pipeline_new (0 = none), owned by gpu.vk_life
@@ -229,7 +235,7 @@ struct Sc {
 
 fn vk_new() -> Vk {
     return Vk { ok: false, step: 0, lib: 0, gipa: 0, ft: 0, scratch: 0, top: 0, inst: 0, phys: 0, dev: 0, queue: 0, qfam: 0,
-        pool: 0, cmd: 0, fence: 0, dev_type: 0, api_ver: 0, vendor: 0, name: 0, mprops: 0, ext_mask: 0, swapchain: false, validation: false,
+        pool: 0, cmd: 0, fence: 0, dev_type: 0, api_ver: 0, vendor: 0, name: 0, mprops: 0, ext_mask: 0, swapchain: false, dmabuf: false, validation: false,
         plat: vkplat.plat_new(), cache: 0, last_res: 0, inj_site: 0, inj_res: 0 }
 }
 
@@ -396,6 +402,18 @@ fn ext_found(props: u64, n: u64, name: str) -> bool {
     return false
 }
 
+// 1.1 makes external memory core; a 1.0 loader has no vkEnumerateInstanceVersion and rejects anything newer.
+fn instance_api(v: *mut Vk) -> u64 {
+    unsafe {
+        var a: [u64; 2] = [0; 2]
+        a[1] = cstr(v, "vkEnumerateInstanceVersion")
+        if dynlib.callx((*v).gipa, "ii", (&a[0]) as u64, false) == 0 {
+            return API_1_0
+        }
+        return API_1_1
+    }
+}
+
 // ---- open ----------------------------------------------------------------------------------------------------
 fn load_instance_level(v: *mut Vk) -> bool {
     var ok: bool = true
@@ -520,7 +538,7 @@ fn make_instance(v: *mut Vk, want_surface: bool) -> bool {
             w32(app, 24, 1)
             w64(app, 32, cstr(v, "firn gpu.vk"))
             w32(app, 40, 1)
-            w32(app, 44, 4194304) // VK_API_VERSION_1_0
+            w32(app, 44, instance_api(v))
             let names: u64 = sa(v, 8 * 4)
             var cnt: u64 = 0
             var i: i32 = 0
@@ -630,23 +648,33 @@ fn pick_device(v: *mut Vk, allow_cpu: bool) -> bool {
     }
 }
 
+// swapchain (only with a surface) and dma-buf import (needs a 1.1 device for external memory + dedicated allocations)
+fn find_device_extensions(v: *mut Vk) {
+    unsafe {
+        (*v).swapchain = false
+        (*v).dmabuf = false
+        (*v).top = 0
+        let pc: u64 = sa(v, 8)
+        c(v, F_ENUM_DEV_EXT, (*v).phys, 0, pc, 0, 0, 0)
+        let n: u64 = r32(pc, 0)
+        if n == 0 || n >= 1024 {
+            return
+        }
+        let props: u64 = rt.heap_alloc((n as usize) * 260)
+        if props == 0 {
+            return
+        }
+        c(v, F_ENUM_DEV_EXT, (*v).phys, 0, pc, props, 0, 0)
+        let got: u64 = r32(pc, 0)
+        (*v).swapchain = (*v).ext_mask != 0 && ext_found(props, got, "VK_KHR_swapchain")
+        (*v).dmabuf = (*v).api_ver >= API_1_1 && ext_found(props, got, EXT_MEMORY_FD) && ext_found(props, got, EXT_MEMORY_DMA_BUF)
+        rt.heap_free(props, (n as usize) * 260)
+    }
+}
+
 fn make_device(v: *mut Vk) -> bool {
     unsafe {
-        (*v).top = 0
-        var use_swap: bool = false
-        if (*v).ext_mask != 0 {
-            let pc: u64 = sa(v, 8)
-            c(v, F_ENUM_DEV_EXT, (*v).phys, 0, pc, 0, 0, 0)
-            let n: u64 = r32(pc, 0)
-            if n > 0 && n < 1024 {
-                let props: u64 = rt.heap_alloc((n as usize) * 260)
-                if props != 0 {
-                    c(v, F_ENUM_DEV_EXT, (*v).phys, 0, pc, props, 0, 0)
-                    use_swap = ext_found(props, r32(pc, 0), "VK_KHR_swapchain")
-                    rt.heap_free(props, (n as usize) * 260)
-                }
-            }
-        }
+        find_device_extensions(v)
         (*v).top = 0
         let prio: u64 = sa(v, 4)
         wf(prio, 0, 1.0)
@@ -655,11 +683,16 @@ fn make_device(v: *mut Vk) -> bool {
         w32(qci, 20, (*v).qfam)
         w32(qci, 24, 1)
         w64(qci, 32, prio)
-        let names: u64 = sa(v, 8)
+        let names: u64 = sa(v, 8 * 3)
         var cnt: u64 = 0
-        if use_swap {
+        if (*v).swapchain {
             rt.st64(names, 0, cstr(v, "VK_KHR_swapchain"))
             cnt = 1
+        }
+        if (*v).dmabuf {
+            rt.st64(names, cnt as usize, cstr(v, EXT_MEMORY_FD))
+            rt.st64(names, (cnt + 1) as usize, cstr(v, EXT_MEMORY_DMA_BUF))
+            cnt = cnt + 2
         }
         let dci: u64 = sa(v, 72)
         w32(dci, 0, 3) // DEVICE_CREATE_INFO
@@ -673,7 +706,6 @@ fn make_device(v: *mut Vk) -> bool {
             return false
         }
         (*v).dev = r64(out, 0)
-        (*v).swapchain = use_swap
         return true
     }
 }
@@ -840,6 +872,12 @@ fn has_surface_ext(v: *mut Vk) -> bool {
 fn validation_on(v: *mut Vk) -> bool {
     unsafe {
         return (*v).validation
+    }
+}
+
+fn has_dmabuf(v: *mut Vk) -> bool {
+    unsafe {
+        return (*v).dmabuf
     }
 }
 
