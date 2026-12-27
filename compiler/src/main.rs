@@ -1229,7 +1229,10 @@ fn run(opts: &Options) -> i32 {
     // ROUND 82: from here on the phases are measured (`--timings`).
     let mut tm = Timings::new(opts.timings);
     let input = frontend::Input { opts, files: &files, world: &world, path };
-    let frontend::Lowered { prog, info, mut module } = match frontend::run(&input, &mut dg, &mut tm) {
+    recheck::hold_warnings();
+    let front = frontend::run(&input, &mut dg, &mut tm);
+    recheck::held_warnings().into_iter().for_each(|(span, msg)| dg.warn(span, msg));
+    let frontend::Lowered { prog, info, mut module } = match front {
         Ok(front) => front,
         Err(frontend::Stop::Errors) => return report(&dg),
         Err(frontend::Stop::Exit(code)) => return code,

@@ -48,7 +48,7 @@ mod tests {
         let plain = "fn main() -> i32 { return 1 }";
         assert_eq!(of(plain), of("fn main() -> i32 { return 1 + 2 }"));
         for src in [
-            "fn main() -> i32 { let v = xs.map(f) return 1 }",
+            "fn main() -> i32 { let v = xs.map(|x| x) return 1 }",
             "fn main() -> i32 { for c in text { } return 1 }",
             "gc class A { }",
             "fn main() -> i32 { let s = x.to_str() return 1 }",

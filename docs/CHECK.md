@@ -36,8 +36,14 @@ the included files and variables read. A hit prints the warnings again and does 
 parse. A failed check is never remembered. Programs with `comptime` blocks are
 always checked again, like they are always built again.
 
-After a change anything is checked from the start; there is no reuse per module
-or function yet.
+## After a small edit
+
+A passed full check also stores what it learned about each declaration. After an
+edit inside function bodies only the changed functions, and whatever their new
+facts touch, are checked again; the stored warnings of the rest are reported with
+them. Whenever that cannot give the answer of a full check (a changed import or
+type, an error that decides which warnings are reached, ...) the whole program is
+checked; `FIRN_CACHE_LOG=1` names the reason.
 
 ## firnc1
 

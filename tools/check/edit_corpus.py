@@ -5,12 +5,16 @@ Each program is checked in full once, then edited again and again. After every e
 check with the remembered state (compiler/src/recheck) and one without a cache have to
 agree in every byte of stderr and in the exit code.
 
-Usage: python3 tools/check/edit_corpus.py <firnc> [programs] [edits per program] [seed]
+With `--warnings` the programs lose their `unsafe` markers and are checked with
+`--unsafe=warn`, so that nearly every one of them gives warnings.
+
+Usage: python3 tools/check/edit_corpus.py [--warnings] <firnc> [programs] [edits per program] [seed]
 """
 
 import collections
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,6 +26,7 @@ import mutations
 ROOT = Path(__file__).resolve().parents[2]
 JOBS = 8
 LOG = b"cache: "
+UNSAFE_MARKER = re.compile(r"\bunsafe (?=\{|fn\b)")
 
 
 def check(firnc, work, name, env, *flags):
@@ -37,23 +42,25 @@ def way_of(log):
     return next((line for line in known if line not in ("miss", "hit")), known[-1] if known else "")
 
 
-def edit_program(firnc, work, source, edits, seed):
+def edit_program(firnc, work, source, edits, seed, flags):
     """(edits, ways, complaints) of one program."""
     rng = random.Random(seed)
     name = f"edited_{source.stem}.fi"
     env = dict(os.environ, FIRNLIB=str(ROOT / "lib"), FIRN_CACHE_DIR=str(work / f"cache_{source.stem}"), FIRN_CACHE_LOG="1")
     env.pop("FIRN_NO_CACHE", None)
     good = source.read_text()
+    if flags:
+        good = UNSAFE_MARKER.sub("", good)
     (work / name).write_text(good)
     ways, complaints = collections.Counter(), []
-    if check(firnc, work, name, env)[0][0] != 0:
+    if check(firnc, work, name, env, *flags)[0][0] != 0:
         return ways, complaints
     for step in range(edits):
         mutate = rng.choice(mutations.ALL)
         text = "\n".join(mutate(good.split("\n"), rng))
         (work / name).write_text(text)
-        warm, log = check(firnc, work, name, env)
-        cold, _ = check(firnc, work, name, env, "--no-cache")
+        warm, log = check(firnc, work, name, env, *flags)
+        cold, _ = check(firnc, work, name, env, "--no-cache", *flags)
         ways[way_of(log)] += 1
         if warm != cold:
             kept = work / f"{source.stem}_{step}.fi"
@@ -74,11 +81,15 @@ def show(complaint, directory):
 
 
 def main():
-    firnc = str(Path(sys.argv[1]).resolve())
-    count, edits, seed = (int(sys.argv[i]) if len(sys.argv) > i else default
-                          for i, default in ((2, 200), (3, 5), (4, 1861)))
+    args = [a for a in sys.argv[1:] if a != "--warnings"]
+    flags = ["--unsafe=warn"] if "--warnings" in sys.argv else []
+    firnc = str(Path(args[0]).resolve())
+    count, edits, seed = (int(args[i]) if len(args) > i else default
+                          for i, default in ((1, 200), (2, 5), (3, 1861)))
     rng = random.Random(seed)
     programs = sorted((ROOT / "tests").glob("*.fi"))
+    if flags:
+        programs = [p for p in programs if re.search(r"\bunsafe\b|static mut|#\[deprecated", p.read_text())]
     chosen = rng.sample(programs, min(count, len(programs)))
     ways, complaints = collections.Counter(), []
     with tempfile.TemporaryDirectory() as tmp:
@@ -87,7 +98,7 @@ def main():
             if entry.is_dir():
                 (work / entry.name).symlink_to(entry)
         with ThreadPoolExecutor(JOBS) as pool:
-            runs = [pool.submit(edit_program, firnc, work, p, edits, seed + i) for i, p in enumerate(chosen)]
+            runs = [pool.submit(edit_program, firnc, work, p, edits, seed + i, flags) for i, p in enumerate(chosen)]
             for run in runs:
                 ways.update(run.result()[0])
                 complaints += run.result()[1]

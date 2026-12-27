@@ -69,9 +69,11 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
     let mut traces = traces::collect(ck, prog, &statics);
     let is_new = traces::note(prog, &traces);
     if recheck::partial() {
-        // the last full run found no race
         if !is_new {
             return;
+        }
+        if recheck::had_global_warning() {
+            return recheck::want_full("a race that was found may be gone");
         }
         traces::complete(&mut traces);
     }
@@ -90,5 +92,6 @@ fn report(ck: &mut Checker, mode: u8, name: &str, span: Span) {
         ck.dg.error_note(span, message, help);
         return;
     }
+    recheck::note_global_warning(&message);
     ck.dg.warn(span, message);
 }

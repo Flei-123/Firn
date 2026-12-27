@@ -6,6 +6,7 @@
 //! bodies and names it needs after all; the driver then adds them and starts over.
 
 use super::state::State;
+use super::warnings::{self, Warning};
 use crate::ast::{FnDecl, Program};
 use crate::callgraph::CallGraph;
 use crate::diag::Span;
@@ -78,8 +79,10 @@ pub(super) struct Found {
     pub facts: Facts,
     /// no file had a syntax error
     pub is_parsed: bool,
-    /// of a partial run, which can still turn out to need another round
-    pub warnings: Vec<(Span, String)>,
+    /// held back until the front end is done
+    pub warnings: Vec<Warning>,
+    /// messages of those that an analysis of the whole program gave
+    pub global_warnings: HashSet<String>,
 }
 
 /// What a partial run needs on top of what it was given.
@@ -136,6 +139,7 @@ thread_local! {
     static SESSION: RefCell<Session> = RefCell::new(Session::default());
     static NOTING: Cell<bool> = const { Cell::new(false) };
     static PARTIAL: Cell<bool> = const { Cell::new(false) };
+    static HOLDING: Cell<bool> = const { Cell::new(false) };
 }
 
 fn with<T>(f: impl FnOnce(&mut Session) -> T) -> T {
@@ -169,12 +173,37 @@ pub(crate) fn parsed() {
     with(|s| s.found.is_parsed = true);
 }
 
+/// From here to `held_warnings` nothing is printed: a full check shows its warnings in the
+/// order of the source, because a partial one has no other order to put them in.
+pub(crate) fn hold_warnings() {
+    HOLDING.set(true);
+}
+
+pub(crate) fn held_warnings() -> Vec<Warning> {
+    HOLDING.set(false);
+    with(|s| {
+        warnings::sort(&mut s.found.warnings);
+        s.found.warnings.clone()
+    })
+}
+
 /// The warnings of a partial run come out when it is the last one.
 pub(crate) fn keep_warning(span: Span, msg: &str) -> bool {
-    if partial() {
+    let is_kept = partial() || HOLDING.get();
+    if is_kept {
         with(|s| s.found.warnings.push((span, msg.to_string())));
     }
-    partial()
+    is_kept
+}
+
+/// An analysis of the whole program is about to give this warning.
+pub(crate) fn note_global_warning(msg: &str) {
+    with(|s| s.found.global_warnings.insert(msg.to_string()));
+}
+
+/// Did the last full run give such a warning?
+pub(crate) fn had_global_warning() -> bool {
+    with(|s| s.partial.as_ref().is_some_and(|p| p.state.warnings.iter().any(|w| w.is_global)))
 }
 
 /// The type check starts (again): only what its last run finds out counts.

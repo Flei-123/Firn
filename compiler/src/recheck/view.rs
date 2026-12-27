@@ -131,6 +131,14 @@ impl View {
         }
     }
 
+    /// The line a declaration starts in.
+    pub fn line(&self, at: Place) -> u32 {
+        match self.edits.get(&at.file) {
+            Some(edit) => edit.toks[edit.items[at.item as usize].start].span.line,
+            None => self.state.item(at).line,
+        }
+    }
+
     /// The other way round.
     pub fn before(&self, now: Place) -> Option<Place> {
         match self.edits.get(&now.file) {

@@ -10,6 +10,7 @@ use super::names;
 use super::session::{Facts, Found, Topic};
 use super::split::{split, Item, Kind};
 use super::tokens::{self, Words};
+use super::warnings::{self, Stored};
 use crate::buildcache::fast_sum;
 use crate::callgraph::groups_of;
 use crate::diag::{Diags, Span};
@@ -19,7 +20,7 @@ use crate::modules::SourceFile;
 use std::ops::Range;
 use std::path::PathBuf;
 
-const MAGIC: &[u8; 8] = b"FIRNRE01";
+const MAGIC: &[u8; 8] = b"FIRNRE02";
 const HEAD: usize = MAGIC.len() + size_of::<u64>();
 
 pub(super) const KINDS: [Kind; 12] = [
@@ -98,6 +99,7 @@ pub(super) struct State {
     groups: Vec<Vec<u32>>,
     /// function -> its group
     group: HashMap<u32, usize>,
+    pub warnings: Vec<Stored>,
     /// What the check read besides the sources, as `Extras::lines`.
     pub inputs: String,
 }
@@ -132,6 +134,10 @@ impl State {
 
     pub fn function_name(&self, function: usize) -> &str {
         self.word(self.functions[function].name)
+    }
+
+    pub fn function_name_of(&self, function: &Function) -> &str {
+        self.word(function.name)
     }
 
     pub fn function_names(&self) -> Vec<String> {
@@ -195,6 +201,12 @@ impl Homes {
         let behind = starts.partition_point(|&s| s <= (span.line, span.col));
         Some(Place { file: span.file, item: behind.checked_sub(1)? as u32 })
     }
+
+    /// The declaration around a place, and the line it starts in.
+    fn start_of(&self, span: Span) -> Option<(Place, u32)> {
+        let home = self.of(span)?;
+        Some((home, self.starts[home.file as usize][home.item as usize].0))
+    }
 }
 
 /// The bytes of a state, or `None` for a program whose files cannot be cut.
@@ -211,6 +223,7 @@ pub(super) fn build(files: &[SourceFile], found: Found, inputs: &str) -> Option<
     for (file, (toks, items)) in files.iter().zip(&cut) {
         write_file(file, &numbers, toks, items, &mut words, &mut body)?;
     }
+    warnings::write(&found, |span| homes.start_of(span), &mut body)?;
     write_functions(found, &homes, &mut words, &mut body);
     body.text(inputs);
     let mut out = Writer::default();
@@ -340,12 +353,13 @@ pub(super) fn load(bytes: Vec<u8>) -> Option<State> {
     r.skip(HEAD)?;
     let words = r.list(|r| Some(r.text()?.to_string()))?;
     let files = r.list(read_file)?;
+    let warnings = r.list(warnings::read)?;
     let functions = r.list(read_function)?;
     let groups = r.list(|r| r.list(Reader::small))?;
     let group = groups.iter().enumerate().flat_map(|(i, g)| g.iter().map(move |&f| (f, i))).collect();
     let inputs = r.text()?.to_string();
     r.at_end().then_some(())?;
-    Some(State { words, files, functions, groups, group, inputs, bytes })
+    Some(State { words, files, warnings, functions, groups, group, inputs, bytes })
 }
 
 fn read_file(r: &mut Reader) -> Option<StoredFile> {

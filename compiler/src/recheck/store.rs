@@ -48,10 +48,13 @@ pub(crate) fn listen() {
 /// The full check passed.
 pub(crate) fn remember(slot: Slot, opts: &Options, world: &World, root: &Path, files: &[SourceFile]) {
     let (found, _) = session::end();
-    let extras = Extras::of_this_build();
-    if crate::contracts::are_used() || !extras.warnings.is_empty() {
+    let mut extras = Extras::of_this_build();
+    // The module resolver warns before the front end listens.
+    let is_early = extras.warnings.len() != found.warnings.len();
+    if crate::contracts::are_used() || is_early {
         return;
     }
+    extras.warnings.clear();
     let Some(bytes) = state::build(files, found, &extras.lines()) else { return };
     buildcache::write_atomic(slot.dir, &slot.path(), &bytes);
     let step = std::env::var(VERIFY).ok().and_then(|n| n.parse().ok());

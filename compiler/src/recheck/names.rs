@@ -112,7 +112,7 @@ mod tests {
     #[test]
     fn names_with_their_module() {
         let text = "fn a() { io.print(x) y.z.w() f\"{b} {m.c}\" }";
-        let toks = crate::lexer::lex_file(text, 0, &mut crate::diag::Diags::new("", text));
+        let toks = crate::lexer::lex_fragment(text, 0, &mut crate::diag::Diags::new("", text));
         let mut seen = Vec::new();
         each(&toks, &mut |m, n| seen.push(m.map_or(n.to_string(), |m| format!("{m}.{n}"))));
         assert_eq!(seen, ["a", "io", "io.print", "x", "y", "y.z", "z.w", "b", "m", "m.c"]);

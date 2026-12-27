@@ -18,12 +18,13 @@ mod store;
 mod tokens;
 mod verify;
 mod view;
+mod warnings;
 
 pub(crate) use codec::{Reader, Writer};
 pub(crate) use edited::Edited;
 pub(crate) use store::{can_follow, listen, remember, Slot};
 pub(crate) use session::{
-    check_starts, doubt, each_other_function, each_passed_function, fact, fact_of, keep_warning, left_out, missed_function,
-    missed_name, note, note_functions, note_instance, note_uses, other_functions, parsed, partial, passed, reached,
+    check_starts, doubt, each_other_function, each_passed_function, fact, fact_of, had_global_warning, held_warnings, hold_warnings, keep_warning, left_out, missed_function,
+    missed_name, note, note_functions, note_global_warning, note_instance, note_uses, other_functions, parsed, partial, passed, reached,
     sort_functions, want_body, want_full, want_template, wanted_instances, was_lowered, Topic,
 };

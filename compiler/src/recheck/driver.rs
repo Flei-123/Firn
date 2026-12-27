@@ -74,7 +74,10 @@ impl Job<'_> {
             plan.is_covered(&found, errors.has_errors())?;
             return match wants.doubt.filter(|_| errors.has_errors()) {
                 Some(why) => Err(why),
-                None => self.answer(errors, found.warnings),
+                None => {
+                    let warnings = plan.warnings(&found, errors.has_errors())?;
+                    self.answer(errors, warnings)
+                }
             };
         }
         Err("it takes too many rounds")

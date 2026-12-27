@@ -8,10 +8,11 @@
 use super::edit::Full;
 use super::instance;
 use super::names::{self, Files};
-use super::session::{Found, Partial, Topic, Wants, TOPICS};
+use super::session::{Found, FoundFunction, Partial, Topic, Wants, TOPICS};
 use super::split::Kind;
 use super::state::{Place, State};
 use super::view::{Change, Edit, View};
+use super::warnings::{self, Stored, Warning, GLOBAL_CHANGED};
 use crate::diag::Span;
 use crate::fx::{HashMap, HashSet};
 use crate::lexer::{TokKind, Token};
@@ -323,6 +324,51 @@ impl Plan {
         }
     }
 
+    /// The warnings of the whole program: those of the run and the stored ones it did not look for.
+    pub fn warnings(&self, found: &Found, errors: bool) -> Result<Vec<Warning>, Full> {
+        let state = &self.view.state;
+        if errors && !state.warnings.is_empty() {
+            return Err("an error decides which warnings a full check gets to");
+        }
+        if state.warnings.iter().any(|w| self.comes_with_use(w)) && self.lost_a_use(found) {
+            return Err("a function with a warning may no longer be part of the program");
+        }
+        let mut out = found.warnings.clone();
+        for w in &state.warnings {
+            let Some(now) = self.view.now(w.home) else { continue };
+            match (self.is_renewed(w.home, now), w.is_global) {
+                (true, true) => return Err(GLOBAL_CHANGED),
+                (true, false) => {}
+                (false, _) => out.push(w.at_line(self.view.line(now))),
+            }
+        }
+        warnings::sort(&mut out);
+        Ok(out)
+    }
+
+    /// Did the run check everything that is made of this declaration?
+    fn is_renewed(&self, before: Place, now: Place) -> bool {
+        let made = self.by_home.get(&before).map_or(&[][..], Vec::as_slice);
+        self.whole.contains(&now) && made.iter().all(|f| self.open.contains(f))
+    }
+
+    /// Is the warning in a template or in something else that only counts while it is used?
+    fn comes_with_use(&self, w: &Stored) -> bool {
+        let state = &self.view.state;
+        let is_optional = |&f: &u32| state.functions[f as usize].is_lazy || state.fact(f as usize, Topic::Instance).is_some();
+        self.by_home.get(&w.home).is_some_and(|made| made.iter().any(is_optional))
+    }
+
+    fn lost_a_use(&self, found: &Found) -> bool {
+        let state = &self.view.state;
+        let used: HashMap<&str, HashSet<&str>> = found.functions.iter().filter(|f| f.open).map(|f| (f.name.as_str(), used_by(found, f))).collect();
+        self.open.iter().chain(&self.gone).any(|&f| {
+            let f = &state.functions[f as usize];
+            let now = used.get(state.function_name_of(f));
+            f.callees.iter().chain(&f.uses).any(|&c| now.is_none_or(|now| !now.contains(state.function_name(c as usize))))
+        })
+    }
+
     /// An instance the run made because the last full one had it, although no unchanged function uses it.
     fn may_be_gone(&self, function: u32) -> bool {
         let is_unchanged = |c: &u32| !self.open.contains(c) && !self.gone.contains(c);
@@ -343,6 +389,10 @@ impl Plan {
     pub fn open_count(&self) -> usize {
         self.open.len()
     }
+}
+
+fn used_by<'a>(found: &'a Found, f: &FoundFunction) -> HashSet<&'a str> {
+    f.callees.iter().chain(&f.uses).map(|&c| found.functions[c as usize].name.as_str()).collect()
 }
 
 /// The compiler calls it, so nothing in the source has to.
