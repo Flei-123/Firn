@@ -226,6 +226,13 @@ pub const ATTRS: &[AttrInfo] = &[
         what: "layout frozen, in exchange embeddable again (DESIGN_GOALS 4)",
     },
     AttrInfo {
+        name: "no_panic",
+        target: Target::Func,
+        args: 0,
+        implemented: true,
+        what: "every bounds, overflow and contract check has to be proven (docs/CONTRACTS.md)",
+    },
+    AttrInfo {
         name: "unchecked",
         target: Target::Func,
         args: 0,
@@ -345,6 +352,7 @@ mod tests {
         // Round WINDOWS: plus #[win_callback] -- the Win64 -> System V thunk.
         // Plus #[unchecked] -- no overflow/index/shift checks in one function
         // body (lower.rs::lower_fn, checkmode.rs, SPEC 14.2).
+        // Plus #[no_panic] -- every check has to be proven (docs/CONTRACTS.md).
         let u: Vec<&str> = ATTRS.iter().filter(|a| a.implemented).map(|a| a.name).collect();
         assert_eq!(
             u,
@@ -367,6 +375,7 @@ mod tests {
                 "allow_fp",
                 "packed",
                 "align",
+                "no_panic",
                 "unchecked"
             ]
         );

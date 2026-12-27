@@ -10,25 +10,32 @@
 # `release-safe` at all and had been green the last time somebody ran it
 # before the round that broke it. A build level nobody runs is a build level
 # nobody can ship.
+# `opt` names release-fast on purpose: when it meant "no flag", a changed default
+# silently stopped the suite from testing release-fast at all (ROUND 72).
+level_flag() {        # $1 = "opt" | "noopt" | "devfast" | "safe"
+    case "$1" in
+        noopt)   echo "--no-opt" ;;
+        devfast) echo "--opt-level=dev-fast" ;;
+        safe)    echo "--opt-level=release-safe" ;;
+        *)       echo "--opt-level=release-fast" ;;
+    esac
+}
+
+# Line 2 can name levels. `// only_mode: opt`: the program casts a value that goes out of
+# range on purpose, which only release-fast lets through (SPEC section 13, `L9`).
+# `// not_mode: opt`: it proves a run-time check, and release-fast has none (r724).
+level_applies() {     # $1 = file, $2 = mode
+    case "$2" in
+        opt) ! head -5 "$1" | grep -q '^// not_mode: opt$' ;;
+        *)   ! head -5 "$1" | grep -q '^// only_mode: opt$' ;;
+    esac
+}
+
 run_case() {          # $1 = file, $2 = "opt" | "noopt" | "devfast" | "safe"
     local file="$1" mode="$2"
     local base ext bin flags hdr exp out rc
     base=$(basename "$file" .fi)
-    # ROUND 72: a handful of programs exist SPECIFICALLY to prove that
-    # `--opt-level=release-fast` wraps/truncates instead of checking (SPEC
-    # section 13, `L9`) -- by construction they cast a value that DOES go
-    # out of range, which is exactly what dev/dev-fast/release-safe now
-    # correctly panic on. `// only_mode: opt` on line 2 opts a program out
-    # of the other two modes instead of hiding the truncation it exists
-    # to demonstrate behind some other operator.
-    if [ "$mode" != "opt" ] && head -5 "$file" | grep -q '^// only_mode: opt$'; then
-        return
-    fi
-    # r724: `// not_mode: opt` on line 2 = a program that proves a run-time check
-    # (panic) and therefore cannot run in release-fast, where nothing is checked.
-    if [ "$mode" = "opt" ] && head -5 "$file" | grep -q '^// not_mode: opt$'; then
-        return
-    fi
+    level_applies "$file" "$mode" || return 0
     # r736: a file with `#[test]` functions and NO `fn main` is a testkit file for
     # `firnc --test` (it must not declare main): run it once (dev-fast) as such.
     if grep -q '^#\[test\]' "$file" && ! grep -q '^fn main' "$file"; then
@@ -43,20 +50,7 @@ run_case() {          # $1 = file, $2 = "opt" | "noopt" | "devfast" | "safe"
         return
     fi
     bin="$WORK/${base}.${mode}"
-    # ROUND 72: `mode=opt` used to mean "no flag at all", which quietly
-    # meant `release-fast` ONLY as long as `OptConfig::default()` itself
-    # happened to be `release-fast` -- the very default this round found
-    # wrong and fixed to `dev-fast` (DESIGN_GOALS.md line 554, `opt.rs`).
-    # After that fix "no flag" stopped exercising `release-fast` at all,
-    # silently leaving this suite's own header comment (line 8: "--opt-
-    # level=release-fast, --no-opt and --opt-level=dev-fast") untrue and
-    # `release-fast`'s unchecked-arithmetic promise (SPEC section 13, `L9`)
-    # completely untested by `mode=opt` -- made explicit here instead of
-    # relying on whatever the CLI default happens to be today.
-    flags="--opt-level=release-fast"
-    [ "$mode" = "noopt" ]   && flags="--no-opt"
-    [ "$mode" = "devfast" ] && flags="--opt-level=dev-fast"
-    [ "$mode" = "safe" ]    && flags="--opt-level=release-safe"
+    flags=$(level_flag "$mode")
 
     rc=0
     "$FIRNC" $flags -o "$bin" "$file" >"$WORK/$base.$mode.cerr" 2>&1 || rc=$?

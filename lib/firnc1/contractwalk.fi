@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: MPL-2.0
+// One forward pass over a function body (twin of compiler/src/contracts/
+// walk.rs and the loops of walk_loop.rs). No fixpoint: a loop first gives
+// everything its body writes a new name, then is walked once.
+
+import ast
+import astwalk
+import contractcall
+import contractcond
+import contractctx
+import contracteffect
+import contractenv
+import contractexpr
+import contractlinear
+import contractoblige
+import contracttable
+import contractterm
+import contractwrites
+import int128
+import rt
+import vec
+
+export { block, at_return }
+
+// The term for the current value of the local `name`, typed like `at`.
+fn name_value(w: *mut contractctx.Walker, env: *mut contractenv.Env, name: u32, at: u32) -> u32 {
+    var low: int128.I128 = int128.from_u64(0)
+    var high: int128.I128 = int128.from_u64(0)
+    if !contractterm.type_range(w, contractctx.ty_of(w, at), &low, &high) { return contractlinear.NO_LIN }
+    if !contractctx.is_local(w, name) { return contractlinear.NO_LIN }
+    return contractterm.place_atom(w, env, name, name, false, low, high)
+}
+
+fn value_of(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32) -> u32 {
+    var none: contractctx.Binding = contractctx.binding_new()
+    defer contractctx.binding_free(&none)
+    return contractterm.term(w, env, e, &none)
+}
+
+fn bind_value(w: *mut contractctx.Walker, env: *mut contractenv.Env, name: u32, value: u32, at: u32) {
+    unsafe {
+        contractenv.assigned(env, name, &(*w).atoms)
+        if value == contractlinear.NO_LIN { return }
+        let now: u32 = name_value(w, env, name, at)
+        // 10 = `parser.B_EQ`
+        if now != contractlinear.NO_LIN { contractcond.compare(w, env, 10, now, value) }
+    }
+}
+
+// `name = value`: the value is read before the name changes. A value whose
+// evaluation changes something may have read older state.
+fn bind(w: *mut contractctx.Walker, env: *mut contractenv.Env, name: u32, value: u32) {
+    unsafe {
+        var v: u32 = contractlinear.NO_LIN
+        if !contracteffect.expr_has_effects(w, value) { v = value_of(w, env, value) }
+        bind_value(w, env, name, v, value)
+        // A static is reachable by every function that reads it.
+        if !contractctx.is_local(w, name) { contractenv.memory_written(env, &(*w).atoms) }
+    }
+}
+
+fn define(w: *mut contractctx.Walker, env: *mut contractenv.Env, name: u32, init: u32) {
+    unsafe {
+        if init == ast.NOTHING {
+            contractenv.assigned(env, name, &(*w).atoms)
+            return
+        }
+        contractexpr.expr(w, env, init)
+        bind(w, env, name, init)
+        contractcall.learn_result(w, env, name, init, name_value(w, env, name, init))
+    }
+}
+
+// `target += value` / `target++` (`value` is NOTHING for a step).
+fn update(w: *mut contractctx.Walker, env: *mut contractenv.Env, target: u32, op: u32, value: u32, pos: u64) {
+    unsafe {
+        let old: u32 = value_of(w, env, target)
+        var step: u32 = contractlinear.constant(&(*w).pool, int128.from_u64(1))
+        if value != ast.NOTHING { step = value_of(w, env, value) }
+        let stable: bool = value == ast.NOTHING || !contracteffect.expr_has_effects(w, value)
+        var new: u32 = contractoblige.arithmetic_result(w, env, target, op, old, step, pos)
+        if !stable { new = contractlinear.NO_LIN }
+        if ast.e_kind((*w).b, target) == ast.E_ID {
+            bind_value(w, env, ast.e_a((*w).b, target), new, target)
+        } else {
+            write(w, env, target)
+        }
+    }
+}
+
+// A store through a field, index or pointer.
+fn write(w: *mut contractctx.Walker, env: *mut contractenv.Env, target: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        contractexpr.expr(w, env, target)
+        // An element of an array or vector of integers cannot hold a length
+        // or a field, so facts survive the store.
+        if ast.e_kind(b, target) == ast.E_IDX && contracteffect.keeps_lengths(w, target, ast.e_a(b, target)) { return }
+        contractenv.memory_written(env, &(*w).atoms)
+        let root: u32 = contractctx.root_name(w, target)
+        if root != ast.NOTHING { contractenv.assigned(env, root, &(*w).atoms) }
+    }
+}
+
+fn branch(w: *mut contractctx.Walker, env: *mut contractenv.Env, cond: u32, then: u32, els: u32) {
+    unsafe {
+        contractexpr.expr(w, env, cond)
+        var yes: contractenv.Env = contractenv.env_new()
+        defer contractenv.env_free(&yes)
+        contractenv.env_copy(&yes, env)
+        var no: contractenv.Env = contractenv.env_new()
+        defer contractenv.env_free(&no)
+        contractenv.env_copy(&no, env)
+        contracteffect.assume_tested(w, &yes, cond, true)
+        contracteffect.assume_tested(w, &no, cond, false)
+        block(w, &yes, then)
+        let yes_left: bool = (*w).diverged
+        (*w).diverged = false
+        if els != ast.NOTHING { stmt(w, &no, els) }
+        let no_left: bool = (*w).diverged
+        (*w).diverged = false
+        if !yes_left && !no_left {
+            contractenv.join(env, &yes, &no, &(*w).atoms)
+        } else if yes_left && !no_left {
+            contractenv.env_copy(env, &no)
+        } else if !yes_left && no_left {
+            contractenv.env_copy(env, &yes)
+        } else {
+            (*w).diverged = true
+        }
+    }
+}
+
+// The terms the written names had on entry (NO_LIN if the name is no number).
+fn values_before(w: *mut contractctx.Walker, env: *mut contractenv.Env, body: u32, x: *mut contractwrites.Writes,
+    old: *mut Vec[u32], places: *mut Vec[u32]) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        var exprs: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&exprs)
+        astwalk.block_exprs(b, body, &exprs)
+        var i: usize = 0
+        while i < vec_len[u32](&(*x).names) {
+            let n: u32 = vec_at[u32](&(*x).names, i)
+            var place: u32 = ast.NOTHING
+            var j: usize = 0
+            while j < vec_len[u32](&exprs) && place == ast.NOTHING {
+                let e: u32 = vec_at[u32](&exprs, j)
+                if ast.e_kind(b, e) == ast.E_ID && ast.e_a(b, e) == n { place = e }
+                j = j + 1
+            }
+            var value: u32 = contractlinear.NO_LIN
+            if place != ast.NOTHING { value = value_of(w, env, place) }
+            vec_push[u32](old, value)
+            vec_push[u32](places, place)
+            i = i + 1
+        }
+    }
+}
+
+fn writes_static(w: *mut contractctx.Walker, x: *mut contractwrites.Writes) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](&(*x).names) {
+            if !contractctx.is_local(w, vec_at[u32](&(*x).names, i)) { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// A variable the body only ever raises (or lowers) stays above (below) its
+// value at entry. Holds because the arithmetic traps instead of wrapping.
+fn keep_trend(w: *mut contractctx.Walker, env: *mut contractenv.Env, name: u32, trend: u32, old: u32, place: u32) {
+    unsafe {
+        if old == contractlinear.NO_LIN || trend == contractwrites.TREND_ANY { return }
+        if (*w).unchecked || contractctx.is_aliased(w, name) { return }
+        let new: u32 = value_of(w, env, place)
+        if new == contractlinear.NO_LIN { return }
+        // 15 = `parser.B_GE`, 13 = `parser.B_LE`
+        var op: u32 = 13
+        if trend == contractwrites.TREND_UP { op = 15 }
+        contractcond.compare(w, env, op, new, old)
+    }
+}
+
+// Gives everything the body writes a new name; returns whether it may leave
+// early through `break`.
+fn enter_loop(w: *mut contractctx.Walker, env: *mut contractenv.Env, body: u32, cond: u32) -> bool {
+    unsafe {
+        var x: contractwrites.Writes = contractwrites.writes_new()
+        defer contractwrites.writes_free(&x)
+        contractwrites.writes_block(w, &x, body)
+        var old: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&old)
+        var places: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&places)
+        values_before(w, env, body, &x, &old, &places)
+        if writes_static(w, &x) || contracteffect.has_effects(w, body)
+        || cond != ast.NOTHING && contracteffect.expr_has_effects(w, cond) {
+            contractenv.memory_written(env, &(*w).atoms)
+        }
+        var i: usize = 0
+        while i < vec_len[u32](&x.names) {
+            let n: u32 = vec_at[u32](&x.names, i)
+            contractenv.assigned(env, n, &(*w).atoms)
+            keep_trend(w, env, n, vec_at[u32](&x.trends, i), vec_at[u32](&old, i), vec_at[u32](&places, i))
+            i = i + 1
+        }
+        return x.breaks
+    }
+}
+
+fn while_loop(w: *mut contractctx.Walker, env: *mut contractenv.Env, cond: u32, body: u32) {
+    unsafe {
+        let breaks: bool = enter_loop(w, env, body, cond)
+        contractexpr.expr(w, env, cond)
+        var inside: contractenv.Env = contractenv.env_new()
+        defer contractenv.env_free(&inside)
+        contractenv.env_copy(&inside, env)
+        contracteffect.assume_tested(w, &inside, cond, true)
+        block(w, &inside, body)
+        (*w).diverged = false
+        if !breaks { contracteffect.assume_tested(w, env, cond, false) }
+    }
+}
+
+fn written_in(w: *mut contractctx.Walker, body: u32, name: u32) -> bool {
+    var x: contractwrites.Writes = contractwrites.writes_new()
+    defer contractwrites.writes_free(&x)
+    contractwrites.writes_block(w, &x, body)
+    return contracttable.has(&x.names, name)
+}
+
+// The bounds are evaluated once, before the body can change anything.
+fn for_loop(w: *mut contractctx.Walker, env: *mut contractenv.Env, s: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let name: u32 = ast.s_a(b, s)
+        let start: u32 = ast.s_b(b, s)
+        let end: u32 = ast.s_c(b, s)
+        let body: u32 = ast.s_d(b, s)
+        contractexpr.expr(w, env, start)
+        contractexpr.expr(w, env, end)
+        var from: u32 = contractlinear.NO_LIN
+        var to: u32 = contractlinear.NO_LIN
+        if !contracteffect.expr_has_effects(w, start) && !contracteffect.expr_has_effects(w, end) {
+            from = value_of(w, env, start)
+            to = value_of(w, env, end)
+        }
+        enter_loop(w, env, body, ast.NOTHING)
+        var inside: contractenv.Env = contractenv.env_new()
+        defer contractenv.env_free(&inside)
+        contractenv.env_copy(&inside, env)
+        contractenv.assigned(&inside, name, &(*w).atoms)
+        if !written_in(w, body, name) {
+            let i: u32 = name_value(w, &inside, name, start)
+            // 15 = `>=`, 13 = `<=`, 12 = `<`
+            if i != contractlinear.NO_LIN && from != contractlinear.NO_LIN { contractcond.compare(w, &inside, 15, i, from) }
+            var op: u32 = 12
+            if ast.s_f(b, s) != 0 { op = 13 }
+            if i != contractlinear.NO_LIN && to != contractlinear.NO_LIN { contractcond.compare(w, &inside, op, i, to) }
+        }
+        block(w, &inside, body)
+        (*w).diverged = false
+    }
+}
+
+// Checks every `ensures` of the function at one way out (`value` is what it
+// returns, NOTHING at the end of the body).
+fn at_return(w: *mut contractctx.Walker, env: *mut contractenv.Env, value: u32, pos: u64) {
+    unsafe {
+        let t: *mut contracttable.Table = (*w).table
+        let ci: u32 = contracttable.contract_of(t, (*w).function)
+        if ci == ast.NOTHING || vec_len[u8](&(*w).returns) == 0 { return }
+        var bound: contractctx.Binding = contractctx.binding_new()
+        defer contractctx.binding_free(&bound)
+        if value != ast.NOTHING { bound.result = value_of(w, env, value) }
+        let off: u32 = vec_at[u32](&(*t).req_off, ci as usize) + vec_at[u32](&(*t).req_len, ci as usize)
+        var i: usize = 0
+        while i < vec_len[u8](&(*w).returns) {
+            let cond: u32 = vec_at[u32](&(*t).conds, off as usize + i)
+            if !contractcond.prove(w, env, cond, true, &bound) {
+                vec_set[u8](&(*w).returns, i, 0 as u8)
+                return_unproven(w, env, cond, &bound, pos)
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn return_unproven(w: *mut contractctx.Walker, env: *mut contractenv.Env, cond: u32, bound: *mut contractctx.Binding,
+    pos: u64) {
+    unsafe {
+        var known: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&known)
+        contractcond.known(w, env, cond, bound, &known)
+        var m: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&m)
+        contractctx.push_text(&m, "'ensures ")
+        contractctx.push_show(w, &m, cond)
+        rt.buf_push(&m, 39 as u8)
+        if contractcond.prove(w, env, cond, false, bound) {
+            contractctx.push_text(&m, " of '")
+            contractctx.push_name(w, &m, (*w).function)
+            contractctx.push_text(&m, "' is false at this return; known here: ")
+            rt.buf_push_bytes(&m, rt.buf_ptr(&known), rt.buf_len(&known))
+            contractctx.report_error(w, pos, 6, &m)
+        } else {
+            contractctx.open(w, pos, 6, &m, &known)
+        }
+    }
+}
+
+fn return_stmt(w: *mut contractctx.Walker, env: *mut contractenv.Env, s: u32) {
+    unsafe {
+        let v: u32 = ast.s_a((*w).b, s)
+        if v != ast.NOTHING { contractexpr.expr(w, env, v) }
+        at_return(w, env, v, ast.stmt_pos((*w).b, s))
+        (*w).diverged = true
+    }
+}
+
+// Runs later, in a state nothing is known about.
+fn deferred(w: *mut contractctx.Walker, env: *mut contractenv.Env, inner: u32) {
+    unsafe {
+        var later: contractenv.Env = contractenv.env_new()
+        defer contractenv.env_free(&later)
+        contractenv.env_copy(&later, env)
+        contractenv.havoc(&later, &(*w).locals, &(*w).atoms)
+        stmt(w, &later, inner)
+        (*w).diverged = false
+    }
+}
+
+fn stmt(w: *mut contractctx.Walker, env: *mut contractenv.Env, s: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let k: u32 = ast.s_kind(b, s)
+        if k == ast.S_LET || k == ast.S_VAR {
+            define(w, env, ast.s_a(b, s), ast.s_c(b, s))
+        } else if k == ast.S_ZUW {
+            let target: u32 = ast.s_a(b, s)
+            contractexpr.expr(w, env, ast.s_b(b, s))
+            if ast.e_kind(b, target) == ast.E_ID {
+                bind(w, env, ast.e_a(b, target), ast.s_b(b, s))
+            } else {
+                write(w, env, target)
+            }
+        } else if k == ast.S_ZUWOP {
+            contractexpr.expr(w, env, ast.s_b(b, s))
+            update(w, env, ast.s_a(b, s), ast.s_c(b, s), ast.s_b(b, s), ast.stmt_pos(b, s))
+        } else if k == ast.S_STEP {
+            var op: u32 = 1
+            if ast.s_b(b, s) == 1 { op = 0 }
+            update(w, env, ast.s_a(b, s), op, ast.NOTHING, ast.stmt_pos(b, s))
+        } else if k == ast.S_IF {
+            branch(w, env, ast.s_a(b, s), ast.s_b(b, s), ast.s_c(b, s))
+        } else if k == ast.S_WHILE {
+            while_loop(w, env, ast.s_a(b, s), ast.s_b(b, s))
+        } else if k == ast.S_FOR {
+            for_loop(w, env, s)
+        } else if k == ast.S_RET {
+            return_stmt(w, env, s)
+        } else if k == ast.S_BREAK || k == ast.S_CONT {
+            (*w).diverged = true
+        } else if k == ast.S_DEFER || k == ast.S_ERRDEFER {
+            deferred(w, env, ast.s_a(b, s))
+        } else if k == ast.S_EXPR {
+            contractexpr.expr(w, env, ast.s_a(b, s))
+        } else if k == ast.S_BLOCK {
+            block(w, env, ast.s_a(b, s))
+        }
+    }
+}
+
+fn block(w: *mut contractctx.Walker, env: *mut contractenv.Env, blk: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        var outer: contractenv.Env = contractenv.env_new()
+        defer contractenv.env_free(&outer)
+        contractenv.env_copy(&outer, env)
+        var declared: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&declared)
+        var has_defer: bool = false
+        var i: u32 = 0
+        while i < ast.b_len(b, blk) && !(*w).diverged {
+            let s: u32 = ast.slist_at(b, ast.b_off(b, blk) + i)
+            let k: u32 = ast.s_kind(b, s)
+            if k == ast.S_LET || k == ast.S_VAR { vec_push[u32](&declared, ast.s_a(b, s)) }
+            if k == ast.S_DEFER || k == ast.S_ERRDEFER { has_defer = true }
+            stmt(w, env, s)
+            i = i + 1
+        }
+        if has_defer { contractenv.havoc(env, &(*w).locals, &(*w).atoms) }
+        // Leaving the block brings shadowed names back.
+        var d: usize = 0
+        while d < vec_len[u32](&declared) {
+            let n: u32 = vec_at[u32](&declared, d)
+            contractenv.set_version(env, n, contractenv.version_of(&outer, n))
+            d = d + 1
+        }
+    }
+}

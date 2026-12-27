@@ -3221,6 +3221,13 @@ constants declared before it, and '+ - * /'"
             }
             return Type::Error;
         }
+        // HOOK contracts: the run-time check intrinsic (contracts/desugar.rs)
+        if name == crate::contracts::CHECK {
+            for a in args {
+                self.expr(a, Some(&Type::Bool));
+            }
+            return Type::Void;
+        }
         // HOOK impl: `x.m(args)` — method call (impls.rs, round 45)
         if let Some(t) = crate::impls::hook_call(self, name, args, nspan, espan) {
             return t;

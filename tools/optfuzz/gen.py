@@ -128,11 +128,44 @@ class Program:
             out += ["} else {"] + ["    " + s for s in self.block(depth - 1, 1)]
         return out + ["}"]
 
+    def compare_chain(self, depth):
+        """Six and more `x == K` branches on one value, which `switchform` turns into a jump table."""
+        self.fresh += 1
+        name, t = f"c{self.fresh}", self.r.choice(TYPES)
+        spread = [self.literal(t) for _ in range(self.r.randrange(4, 8))] + [str(k) for k in range(self.r.randrange(2, 8))]
+        keys = sorted(set(spread), key=lambda _: self.r.random())
+        out = [f"var {name}: {t} = {self.expr(t, 1)}", f"if {name} == {keys[0]} {{"]
+        for k in keys[1:]:
+            out += ["    " + s for s in self.block(0, 1)]
+            joined = f"}} else if {name} == {k} {{"
+            out += [joined]
+        out += ["    " + s for s in self.block(0, 1)]
+        if self.r.random() < 0.7:
+            out += ["} else {"] + ["    " + s for s in self.block(min(depth, 1) - 1, 1)]
+        return out + ["}"]
+
+    def copy_loop(self):
+        """A copy loop whose source or destination starts at a running offset (`memcpy_idiom`)."""
+        self.fresh += 1
+        name, t = f"m{self.fresh}", self.r.choice(["u8", "u32", "u64"])
+        start = self.r.randrange(CELLS // 2)
+        count = f"(({self.leaf('u64')} & 7) as usize)"
+        a, b = self.r.choice("pq"), self.r.choice("pq")
+        to, source = (f"{name}k", f"{name}i") if self.r.random() < 0.5 else (f"{name}i", f"{name}k")
+        return [f"var {name}k: usize = {start}", f"var {name}i: usize = 0", f"let {name}n: usize = {count}",
+                f"while {name}i < {name}n {{", f"    (*{a}_{t})[{to}] = (*{b}_{t})[{source}]",
+                f"    {name}k = {name}k + 1", f"    {name}i = {name}i + 1", "}",
+                f"z_u64 = z_u64 +% ({name}k as u64)"]
+
     def block(self, depth, count):
         out = []
         for _ in range(count):
             pick = self.r.random()
-            if depth > 0 and pick < 0.07:
+            if depth > 0 and pick > 0.97:
+                out += self.compare_chain(depth)
+            elif depth > 0 and pick > 0.94:
+                out += self.copy_loop()
+            elif depth > 0 and pick < 0.07:
                 out += self.split_loop(depth)
             elif depth > 0 and pick < 0.35:
                 out += self.loop(depth)

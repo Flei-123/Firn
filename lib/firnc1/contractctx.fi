@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: MPL-2.0
+// The state of one function walk and the helpers every prover module needs
+// (twin of `walk::Walker`).
+
+import ast
+import contractenv
+import contractlinear
+import contracttable
+import contracttext
+import contracttree
+import intern
+import report
+import rt
+import sema
+import types
+import vec
+
+export { Walker, Binding, walker_new, walker_free, binding_new, binding_free, ty_of, is_local,
+    is_aliased, mark_proven, redirect_call, report_error, open, push_text, push_name, push_show,
+    name_is, name_starts, strip_deref, root_name, callee_of, const_of }
+
+struct Walker {
+    s: *mut sema.Sema,
+    b: *mut ast.Tree,
+    it: *mut intern.Interner,
+    table: *mut contracttable.Table,
+    // expression ids whose run-time check needs no code
+    proven: *mut Vec[u8],
+    // calls to rename, as parallel lists
+    redirect_at: *mut Vec[u32],
+    redirect_to: *mut Vec[u32],
+    errors: u32,
+    pool: contractlinear.Pool,
+    atoms: contractenv.Atoms,
+    locals: Vec[u32],
+    // locals that can change without being assigned by name
+    aliased: Vec[u32],
+    unchecked: bool,
+    // public name of the function being walked
+    function: u32,
+    no_panic: bool,
+    // one flag per `ensures`: proven at every return so far
+    returns: Vec[u8],
+    diverged: bool,
+}
+
+// How the callee's names read at a call: parameters stand for the caller's
+// argument expressions, `result` for the value the call was bound to.
+struct Binding {
+    names: Vec[u32],
+    args: Vec[u32],
+    result: u32,
+}
+
+fn walker_new(s: *mut sema.Sema, b: *mut ast.Tree, it: *mut intern.Interner, table: *mut contracttable.Table,
+    proven: *mut Vec[u8], at: *mut Vec[u32], to: *mut Vec[u32]) -> Walker {
+    return Walker { s: s, b: b, it: it, table: table, proven: proven, redirect_at: at, redirect_to: to, errors: 0,
+        pool: contractlinear.pool_new(), atoms: contractenv.atoms_new(), locals: vec_new[u32](),
+        aliased: vec_new[u32](), unchecked: false, function: 0, no_panic: false, returns: vec_new[u8](),
+        diverged: false }
+}
+
+fn walker_free(w: *mut Walker) {
+    unsafe {
+        contractlinear.pool_free(&(*w).pool)
+        contractenv.atoms_free(&(*w).atoms)
+        vec_free[u32](&(*w).locals)
+        vec_free[u32](&(*w).aliased)
+        vec_free[u8](&(*w).returns)
+    }
+}
+
+fn binding_new() -> Binding {
+    return Binding { names: vec_new[u32](), args: vec_new[u32](), result: contractlinear.NO_LIN }
+}
+
+fn binding_free(b: *mut Binding) {
+    unsafe {
+        vec_free[u32](&(*b).names)
+        vec_free[u32](&(*b).args)
+    }
+}
+
+fn ty_of(w: *mut Walker, e: u32) -> u32 {
+    unsafe {
+        if e as usize >= sema.sema_ty_count((*w).s) { return sema.sema_error_ty((*w).s) }
+        return sema.sema_ty((*w).s, e)
+    }
+}
+
+fn is_local(w: *mut Walker, name: u32) -> bool {
+    unsafe { return contracttable.has(&(*w).locals, name) }
+}
+
+fn is_aliased(w: *mut Walker, name: u32) -> bool {
+    unsafe { return contracttable.has(&(*w).aliased, name) }
+}
+
+fn mark_proven(w: *mut Walker, e: u32) {
+    unsafe {
+        while vec_len[u8]((*w).proven) <= e as usize {
+            vec_push[u8]((*w).proven, 0 as u8)
+        }
+        vec_set[u8]((*w).proven, e as usize, 1 as u8)
+    }
+}
+
+fn redirect_call(w: *mut Walker, e: u32, name: u32) {
+    unsafe {
+        vec_push[u32]((*w).redirect_at, e)
+        vec_push[u32]((*w).redirect_to, name)
+    }
+}
+
+fn report_error(w: *mut Walker, pos: u64, length: u32, message: *mut rt.Buf) {
+    unsafe {
+        report.pend_add(sema.sema_pend((*w).s), pos, length, message)
+        (*w).errors = (*w).errors + 1
+    }
+}
+
+fn push_text(out: *mut rt.Buf, text: str) {
+    contracttree.push_text(out, text)
+}
+
+fn push_name(w: *mut Walker, out: *mut rt.Buf, name: u32) {
+    unsafe { contracttree.push_name(out, (*w).it, name) }
+}
+
+fn push_show(w: *mut Walker, out: *mut rt.Buf, e: u32) {
+    unsafe { contracttext.show((*w).b, (*w).it, e, out) }
+}
+
+// An obligation that stays a run-time check; an error under `#[no_panic]`.
+fn open(w: *mut Walker, pos: u64, length: u32, what: *mut rt.Buf, known: *mut rt.Buf) {
+    unsafe {
+        if !(*w).no_panic { return }
+        var m: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&m)
+        push_text(&m, "#[no_panic] on '")
+        push_name(w, &m, (*w).function)
+        push_text(&m, "': cannot prove ")
+        rt.buf_push_bytes(&m, rt.buf_ptr(what), rt.buf_len(what))
+        push_text(&m, "; known here: ")
+        rt.buf_push_bytes(&m, rt.buf_ptr(known), rt.buf_len(known))
+        push_text(&m, ". A 'requires' stating it would close this")
+        report_error(w, pos, length, &m)
+    }
+}
+
+fn name_is(w: *mut Walker, name: u32, text: str) -> bool {
+    unsafe { return intern.intern_equal((*w).it, name, text.p as u64, text.n) }
+}
+
+fn name_starts(w: *mut Walker, name: u32, text: str) -> bool {
+    unsafe { return intern.intern_prefix((*w).it, name, text.p as u64, text.n) }
+}
+
+// 2/3/5 = `parser.U_ADDR/U_DEREF/U_INOUT`.
+fn strip_deref(w: *mut Walker, e0: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        var e: u32 = e0
+        while ast.e_kind(b, e) == ast.E_UN && (ast.e_a(b, e) == 2 || ast.e_a(b, e) == 3 || ast.e_a(b, e) == 5) {
+            e = ast.e_b(b, e)
+        }
+        return e
+    }
+}
+
+// The variable a place starts at, `ast.NOTHING` if it has none.
+fn root_name(w: *mut Walker, e0: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let e: u32 = strip_deref(w, e0)
+        let k: u32 = ast.e_kind(b, e)
+        if k == ast.E_ID { return ast.e_a(b, e) }
+        if k == ast.E_FIELD || k == ast.E_IDX { return root_name(w, ast.e_a(b, e)) }
+        return ast.NOTHING
+    }
+}
+
+// The function a call reaches: `x.m()` resolves to the method of the
+// receiver's type; anything unresolved keeps its spelling.
+fn callee_of(w: *mut Walker, e: u32) -> u32 {
+    unsafe {
+        let name: u32 = ast.e_a((*w).b, e)
+        if !sema.sema_is_method_call((*w).it, name) { return name }
+        let target: u32 = sema.sema_call_target((*w).s, e)
+        if target == ast.NOTHING { return name }
+        return ast.fn_name((*w).b, target as usize)
+    }
+}
+
+// The value of the integer constant `name` as (bits, is it signed); false if
+// there is no such constant.
+fn const_of(w: *mut Walker, name: u32, bits: *mut u64, signed: *mut bool) -> bool {
+    unsafe {
+        let t: u32 = sema.const_search((*w).s, name)
+        if t == ast.NOTHING { return false }
+        let k: u32 = types.ty_kind(sema.sema_types((*w).s), t)
+        *bits = sema.const_value((*w).s, name)
+        *signed = k == types.K_I8 || k == types.K_I16 || k == types.K_I32 || k == types.K_I64 || k == types.K_ISIZE
+        return true
+    }
+}

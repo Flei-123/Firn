@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: MPL-2.0
+// Boolean conditions: proving them from the facts and adding them as facts
+// (twin of compiler/src/contracts/walk_cond.rs).
+
+import ast
+import astwalk
+import contractctx
+import contractenv
+import contractlinear
+import contractterm
+import contracttext
+import contracttree
+import int128
+import intern
+import rt
+import vec
+
+export { prove, assume, compare, known }
+
+// `l < r` as `lin <= 0` (`slack` 1) or `l <= r` (`slack` 0).
+fn below(w: *mut contractctx.Walker, l: u32, r: u32, slack: u64) -> u32 {
+    unsafe {
+        let pool: *mut contractlinear.Pool = &(*w).pool
+        let diff: u32 = contractlinear.add_scaled(pool, l, r, int128.from_i64(0 - 1))
+        return contractlinear.add_scaled(pool, diff, contractlinear.constant(pool, int128.from_u64(slack)),
+            int128.from_u64(1))
+    }
+}
+
+// The comparison that holds when `op` does not (10..15 are == != < <= > >=).
+fn negated(op: u32) -> u32 {
+    if op == 10 { return 11 }
+    if op == 11 { return 10 }
+    if op == 12 { return 15 }
+    if op == 13 { return 14 }
+    if op == 14 { return 13 }
+    return 12
+}
+
+fn holds(w: *mut contractctx.Walker, env: *mut contractenv.Env, goal: u32) -> bool {
+    unsafe { return contractenv.holds(&(*w).atoms, &(*w).pool, env, goal) }
+}
+
+// The one or two linear goals whose conjunction means `l op r` (not `!=`).
+fn goals(w: *mut contractctx.Walker, op: u32, l: u32, r: u32, second: *mut u32) -> u32 {
+    unsafe {
+        *second = contractlinear.NO_LIN
+        if op == 12 { return below(w, l, r, 1) }
+        if op == 13 { return below(w, l, r, 0) }
+        if op == 14 { return below(w, r, l, 1) }
+        if op == 15 { return below(w, r, l, 0) }
+        *second = below(w, r, l, 0)
+        return below(w, l, r, 0)
+    }
+}
+
+fn is_comparison(w: *mut contractctx.Walker, e: u32) -> bool {
+    unsafe {
+        return ast.e_kind((*w).b, e) == ast.E_BIN && ast.e_a((*w).b, e) >= 10 && ast.e_a((*w).b, e) <= 15
+    }
+}
+
+// Every identifier the condition reads once the parameters are replaced.
+fn idents(w: *mut contractctx.Walker, e: u32, bound: *mut contractctx.Binding, out: *mut Vec[u32]) {
+    unsafe {
+        var exprs: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&exprs)
+        astwalk.expr_exprs((*w).b, e, &exprs)
+        var i: usize = 0
+        while i < vec_len[u32](&exprs) {
+            let x: u32 = vec_at[u32](&exprs, i)
+            if ast.e_kind((*w).b, x) == ast.E_ID {
+                let arg: u32 = contracttext.resolved((*w).b, x, &(*bound).names, &(*bound).args)
+                if arg == x {
+                    vec_push[u32](out, ast.e_a((*w).b, x))
+                } else {
+                    var none: contractctx.Binding = contractctx.binding_new()
+                    defer contractctx.binding_free(&none)
+                    idents(w, arg, &none, out)
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+// A condition that is no arithmetic, identified by spelling and state. The
+// callee's parameters are replaced first: its names mean nothing here.
+fn spelled(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, bound: *mut contractctx.Binding) -> u32 {
+    unsafe {
+        var key: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&key)
+        contracttext.show_bound((*w).b, (*w).it, e, &(*bound).names, &(*bound).args, &key)
+        rt.buf_push(&key, 35 as u8)
+        rt.buf_push_dec_u64(&key, (*env).epoch as u64)
+        var names: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&names)
+        idents(w, e, bound, &names)
+        var i: usize = 0
+        while i < vec_len[u32](&names) {
+            rt.buf_push(&key, 64 as u8)
+            rt.buf_push_dec_u64(&key, contractenv.version_of(env, vec_at[u32](&names, i)) as u64)
+            i = i + 1
+        }
+        return intern.intern_number((*w).it, rt.buf_ptr(&key), rt.buf_len(&key)) as u32
+    }
+}
+
+// Is `e == want` on every path that reaches `env`?
+fn prove(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, want: bool, bound: *mut contractctx.Binding) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let k: u32 = ast.e_kind(b, e)
+        if k == ast.E_BOOL { return (ast.e_a(b, e) != 0) == want }
+        if k == ast.E_UN && ast.e_a(b, e) == 1 { return prove(w, env, ast.e_b(b, e), !want, bound) }
+        if k == ast.E_BIN && (ast.e_a(b, e) == 16 || ast.e_a(b, e) == 17) {
+            // `a && b` true and `a || b` false need both sides.
+            if (ast.e_a(b, e) == 16) == want {
+                return prove(w, env, ast.e_b(b, e), want, bound) && prove(w, env, ast.e_c(b, e), want, bound)
+            }
+            return prove_either(w, env, ast.e_b(b, e), ast.e_c(b, e), want, bound)
+        }
+        if !is_comparison(w, e) { return contractenv.truth_known(env, spelled(w, env, e, bound), want) }
+        var op: u32 = ast.e_a(b, e)
+        if !want { op = negated(op) }
+        let l: u32 = contractterm.term(w, env, ast.e_b(b, e), bound)
+        let r: u32 = contractterm.term(w, env, ast.e_c(b, e), bound)
+        if l == contractlinear.NO_LIN || r == contractlinear.NO_LIN {
+            return contractenv.truth_known(env, spelled(w, env, e, bound), want)
+        }
+        if op == 11 { return holds(w, env, below(w, l, r, 1)) || holds(w, env, below(w, r, l, 1)) }
+        var second: u32 = contractlinear.NO_LIN
+        let first: u32 = goals(w, op, l, r, &second)
+        if !holds(w, env, first) { return false }
+        return op != 10 || holds(w, env, second)
+    }
+}
+
+fn prove_either(w: *mut contractctx.Walker, env: *mut contractenv.Env, l: u32, r: u32, want: bool,
+    bound: *mut contractctx.Binding) -> bool {
+    if prove(w, env, l, want, bound) { return true }
+    var rest: contractenv.Env = contractenv.env_new()
+    defer contractenv.env_free(&rest)
+    contractenv.env_copy(&rest, env)
+    assume(w, &rest, l, !want, bound)
+    return prove(w, &rest, r, want, bound)
+}
+
+fn assume(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, want: bool, bound: *mut contractctx.Binding) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let k: u32 = ast.e_kind(b, e)
+        if k == ast.E_UN && ast.e_a(b, e) == 1 {
+            assume(w, env, ast.e_b(b, e), !want, bound)
+            return
+        }
+        if k == ast.E_BIN && (ast.e_a(b, e) == 16 || ast.e_a(b, e) == 17) {
+            if (ast.e_a(b, e) == 16) == want {
+                assume(w, env, ast.e_b(b, e), want, bound)
+                assume(w, env, ast.e_c(b, e), want, bound)
+            }
+            return
+        }
+        if is_comparison(w, e) {
+            var op: u32 = ast.e_a(b, e)
+            if !want { op = negated(op) }
+            let l: u32 = contractterm.term(w, env, ast.e_b(b, e), bound)
+            let r: u32 = contractterm.term(w, env, ast.e_c(b, e), bound)
+            if l != contractlinear.NO_LIN && r != contractlinear.NO_LIN {
+                compare(w, env, op, l, r)
+                return
+            }
+        }
+        contractenv.truth_add(env, spelled(w, env, e, bound), want)
+    }
+}
+
+fn add_fact(env: *mut contractenv.Env, fact: u32) {
+    unsafe {
+        if fact != contractlinear.NO_LIN { vec_push[u32](&(*env).facts, fact) }
+    }
+}
+
+fn compare(w: *mut contractctx.Walker, env: *mut contractenv.Env, op: u32, l: u32, r: u32) {
+    if op != 11 {
+        var second: u32 = contractlinear.NO_LIN
+        add_fact(env, goals(w, op, l, r, &second))
+        add_fact(env, second)
+        return
+    }
+    // `!=` is only usable once one order is already excluded.
+    if holds(w, env, below(w, r, l, 0)) {
+        add_fact(env, below(w, r, l, 1))
+    } else if holds(w, env, below(w, l, r, 0)) {
+        add_fact(env, below(w, l, r, 1))
+    }
+}
+
+fn values(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, bound: *mut contractctx.Binding, out: *mut Vec[u32]) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if is_comparison(w, e) {
+            let l: u32 = contractterm.term(w, env, ast.e_b(b, e), bound)
+            let r: u32 = contractterm.term(w, env, ast.e_c(b, e), bound)
+            if l != contractlinear.NO_LIN { vec_push[u32](out, l) }
+            if r != contractlinear.NO_LIN { vec_push[u32](out, r) }
+            return
+        }
+        var parts: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&parts)
+        contracttree.children(b, e, &parts)
+        var i: usize = 0
+        while i < vec_len[u32](&parts) {
+            values(w, env, vec_at[u32](&parts, i), bound, out)
+            i = i + 1
+        }
+    }
+}
+
+// `name = 5` for every parameter of the condition that got a literal.
+fn literal_args(w: *mut contractctx.Walker, e: u32, bound: *mut contractctx.Binding, out: *mut rt.Buf) {
+    unsafe {
+        var exprs: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&exprs)
+        astwalk.expr_exprs((*w).b, e, &exprs)
+        var i: usize = 0
+        while i < vec_len[u32](&exprs) {
+            let x: u32 = vec_at[u32](&exprs, i)
+            let arg: u32 = contracttext.resolved((*w).b, x, &(*bound).names, &(*bound).args)
+            if arg != x && ast.e_kind((*w).b, arg) == ast.E_INT {
+                if rt.buf_len(out) > 0 { contractctx.push_text(out, ", ") }
+                contractctx.push_name(w, out, ast.e_a((*w).b, x))
+                contractctx.push_text(out, " = ")
+                rt.buf_push_dec_u64(out, ast.e_number((*w).b, arg))
+            }
+            i = i + 1
+        }
+    }
+}
+
+// What is known about the values of a condition, for a message.
+fn known(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, bound: *mut contractctx.Binding, out: *mut rt.Buf) {
+    unsafe {
+        var found: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&found)
+        values(w, env, e, bound, &found)
+        literal_args(w, e, bound, out)
+        var facts: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&facts)
+        contractenv.describe(&(*w).atoms, &(*w).pool, (*w).it, env, &found, &facts)
+        var none: [u8; 7] = "nothing"
+        let is_nothing: bool = rt.buf_len(&facts) == 7 && rt.ld8(rt.buf_ptr(&facts), 0) == none[0]
+        if is_nothing && rt.buf_len(out) > 0 { return }
+        if rt.buf_len(out) > 0 { contractctx.push_text(out, ", ") }
+        rt.buf_push_bytes(out, rt.buf_ptr(&facts), rt.buf_len(&facts))
+    }
+}
