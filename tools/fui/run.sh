@@ -2293,6 +2293,7 @@ build pagetoolkit
 "$W/pagetoolkit"
 FIRNC="$FIRNC" bash tools/fui/pages.sh --check examples
 bash tools/fui/check_explorer_size.sh
+FIRNC="$FIRNC" bash tools/fui/check_themeedit_page.sh
 # a page program builds for the browser: nothing on the way from a page file to the window may reach for a file
 "$FIRNC" --opt-level=release-safe --target=wasm32-browser -o "$W/controls.wasm" examples/fui_controls/main.fi
 # the explorer example: both pages, then a saved stylesheet in the running window (SKIP without Xvfb)

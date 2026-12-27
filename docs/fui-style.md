@@ -93,7 +93,8 @@ pageapp.watch(a, "app.page")            // saving the file changes the window
 | `scroll` | a column that scrolls on its own, with the lines below it as content (at most 8 per page) |
 | `progress` | a progress bar: `progress percent "name"` |
 | `segments` | a segmented switch on a text state: `segments state "name" "a" "b"` |
-| `name=value` | properties behind the values and before `@`: `disabled=cond`, `tooltip="text"`, `label="accessible name"`, `unit="px"` (slider, progress), `full=true` (as wide as its line), `min_height=120` |
+| `name=value` | properties behind the values and before `@`: `disabled=cond`, `tooltip="text"`, `label="accessible name"`, `unit="px"` (slider, progress), `full=true` (as wide as its line), `wrap=true` (a text that breaks into lines; `wrap="center"` keeps it centred), `min_height=120` |
+| `push` | the standard button, with the theme's padding and density: `push "Save" @save`. `button` is a free box the stylesheet shapes |
 | `check`, `toggle`, `radio`, `slider`, `spin`, `select` | the standard controls: `check flag "label"`, `radio state "value" "label"`, `slider state 0 100 "name"`, `select state "name" "a" "b"` |
 | `@name(value)` | what a button or control does: an `on` name, or `set(state, value)` / `flip(state)` |
 | `if` / `else`, `each x in list`, `each i, x in [..]` | conditions and lists; `list name(fields) = []` is filled by the program |
