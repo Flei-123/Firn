@@ -6,6 +6,7 @@
 //! body) when it changed or when something it depends on did.
 
 use super::edit::Full;
+use super::instance;
 use super::names::{self, Files};
 use super::session::{Found, Partial, Topic, Wants, TOPICS};
 use super::split::Kind;
@@ -14,6 +15,7 @@ use super::view::{Change, Edit, View};
 use crate::diag::Span;
 use crate::fx::{HashMap, HashSet};
 use crate::lexer::{TokKind, Token};
+use crate::sema_generic::Instantiation;
 use std::rc::Rc;
 
 /// More open functions than this are not faster than a full check.
@@ -45,7 +47,7 @@ impl Plan {
             if let Some(home) = f.home {
                 by_home.entry(home).or_default().push(i as u32);
             }
-            f.callees.iter().for_each(|&c| callers[c as usize].push(i as u32));
+            f.callees.iter().chain(&f.uses).for_each(|&c| callers[c as usize].push(i as u32));
         }
         let view = View { state, edits };
         let files = Files::new(&view).ok_or(DAMAGED)?;
@@ -224,7 +226,12 @@ impl Plan {
             let Some(i) = state.function(&f.name) else { continue };
             let is_same = |topic: &Topic| {
                 let new = found.facts.get(&(*topic, f.name.clone())).map(Vec::as_slice);
-                *topic == Topic::Lowered || new == state.fact(i, *topic)
+                match topic {
+                    Topic::Lowered => true,
+                    // a caller only notes that there is something to follow
+                    Topic::Steps => new.is_some() == state.fact(i, *topic).is_some(),
+                    _ => new == state.fact(i, *topic),
+                }
             };
             if !TOPICS.iter().all(is_same) {
                 self.callers[i].clone().into_iter().for_each(|c| self.open(c));
@@ -286,7 +293,40 @@ impl Plan {
     pub fn partial(&self, left_out: Vec<HashSet<String>>) -> Partial {
         let state = &self.view.state;
         let names = |of: &HashSet<u32>| of.iter().map(|&f| state.function_name(f as usize).to_string()).collect();
-        Partial { state: state.clone(), open: names(&self.open), gone: names(&self.gone), left_out }
+        Partial { state: state.clone(), open: names(&self.open), gone: names(&self.gone), left_out, instances: self.instances() }
+    }
+
+    fn instances(&self) -> Vec<(String, Instantiation)> {
+        let state = &self.view.state;
+        let mut open: Vec<u32> = self.open.iter().copied().collect();
+        open.sort_unstable_by_key(|&f| state.functions[f as usize].order);
+        let mut known = HashSet::default();
+        let made_for = |f: u32| instance::from_bytes(state.fact(f as usize, Topic::Instance)?);
+        open.into_iter().filter_map(made_for).filter(|(mangled, _)| known.insert(mangled.clone())).collect()
+    }
+
+    /// Did the last run look at everything that is open? If not, its silence would mean nothing.
+    pub fn is_covered(&self, found: &Found, errors: bool) -> Result<(), Full> {
+        let state = &self.view.state;
+        if errors && self.open.iter().any(|&f| self.may_be_gone(f) && (found.functions.is_empty() || is_drop(state.function_name(f as usize)))) {
+            return Err("an instance with an error may no longer be part of the program");
+        }
+        if errors && found.functions.is_empty() {
+            return Ok(()); // stopped in front of the type check
+        }
+        let removed = crate::lazy_methods::removed();
+        let mut looked_at: HashSet<&str> = found.functions.iter().filter(|f| f.open).map(|f| f.name.as_str()).collect();
+        looked_at.extend(removed.iter().map(String::as_str));
+        match self.open.iter().all(|&f| looked_at.contains(state.function_name(f as usize))) {
+            true => Ok(()),
+            false => Err("a function that changed is not part of the run"),
+        }
+    }
+
+    /// An instance the run made because the last full one had it, although no unchanged function uses it.
+    fn may_be_gone(&self, function: u32) -> bool {
+        let is_unchanged = |c: &u32| !self.open.contains(c) && !self.gone.contains(c);
+        self.view.state.fact(function as usize, Topic::Instance).is_some() && !self.callers[function as usize].iter().any(is_unchanged)
     }
 
     /// Treats a function as if it had changed.
@@ -303,6 +343,11 @@ impl Plan {
     pub fn open_count(&self) -> usize {
         self.open.len()
     }
+}
+
+/// The compiler calls it, so nothing in the source has to.
+fn is_drop(function: &str) -> bool {
+    function.ends_with("__drop")
 }
 
 /// At the place of the last token.

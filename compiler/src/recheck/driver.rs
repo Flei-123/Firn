@@ -12,6 +12,7 @@ use crate::fx::HashMap;
 use crate::modules::SourceFile;
 use crate::package_world::World;
 use crate::timings::Timings;
+use crate::userfiles::is_runtime;
 use crate::Options;
 use std::path::{Path, PathBuf};
 
@@ -70,9 +71,10 @@ impl Job<'_> {
             if !wants.is_empty() {
                 return Err("a declaration that is needed cannot be added");
             }
+            plan.is_covered(&found, errors.has_errors())?;
             return match wants.doubt.filter(|_| errors.has_errors()) {
                 Some(why) => Err(why),
-                None => Ok(Answer { errors, warnings: found.warnings }),
+                None => self.answer(errors, found.warnings),
             };
         }
         Err("it takes too many rounds")
@@ -87,7 +89,17 @@ impl Job<'_> {
         let (errors, found, _) = self.round(plan, dg)?;
         match found.is_parsed || !errors.has_errors() {
             true => Err("the edited file cannot be cut into declarations"),
-            false => Ok(Answer { errors, warnings: found.warnings }),
+            false => self.answer(errors, found.warnings),
+        }
+    }
+
+    /// The text of the embedded runtime is not at hand here, so no message can show a line of it.
+    fn answer(&self, errors: Diags, warnings: Vec<(Span, String)>) -> Result<Answer, Full> {
+        let is_there = |span: Span| self.files.get(span.file as usize).is_some_and(|f| is_runtime(&f.path));
+        let shows_runtime = errors.spans().chain(warnings.iter().map(|w| w.0)).any(is_there);
+        match shows_runtime {
+            true => Err("a message shows the embedded runtime"),
+            false => Ok(Answer { errors, warnings }),
         }
     }
 

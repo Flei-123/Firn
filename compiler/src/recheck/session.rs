@@ -10,6 +10,7 @@ use crate::ast::{FnDecl, Program};
 use crate::callgraph::CallGraph;
 use crate::diag::Span;
 use crate::fx::{HashMap, HashSet};
+use crate::sema_generic::Instantiation;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -29,28 +30,31 @@ pub(crate) enum Topic {
     Ends,
     /// `borrowcheck`: what the result and the arguments look into afterwards
     Views,
-    /// `race`: touches a watched `static`, a lock or a thread, itself or through a call
-    Shares,
+    /// `race`: what it does with watched statics, locks and threads
+    Steps,
     /// the lowering translated it
     Lowered,
     /// `printany`: a print wrapper, its argument may have any type
     Prints,
+    /// `mono`: the instance of a generic that it belongs to (`instance.rs`)
+    Instance,
 }
 
-pub(super) const TOPICS: [Topic; 9] = [
+pub(super) const TOPICS: [Topic; 10] = [
     Topic::Callbacks,
     Topic::Escape,
     Topic::Sends,
     Topic::RawSends,
     Topic::Ends,
     Topic::Views,
-    Topic::Shares,
+    Topic::Steps,
     Topic::Lowered,
     Topic::Prints,
+    Topic::Instance,
 ];
 
 /// What is known before the type check.
-const EARLY: [Topic; 2] = [Topic::Callbacks, Topic::Prints];
+const EARLY: [Topic; 3] = [Topic::Callbacks, Topic::Prints, Topic::Instance];
 
 pub(super) type Facts = HashMap<(Topic, String), Vec<u8>>;
 
@@ -60,7 +64,11 @@ pub(super) struct FoundFunction {
     pub span: Span,
     pub arity: usize,
     pub open: bool,
+    /// made from a template; counts only while something uses it (`lazy_methods`)
+    pub is_lazy: bool,
     pub callees: Vec<u32>,
+    /// used without a plain call: as a value, by an operator
+    pub uses: Vec<u32>,
 }
 
 /// Everything a run found out.
@@ -106,6 +114,8 @@ pub(super) struct Partial {
     pub gone: HashSet<String>,
     /// per file: names of declarations that are not part of the reduced text
     pub left_out: Vec<HashSet<String>>,
+    /// open instances of generics; whoever uses them is not here to ask for them
+    pub instances: Vec<(String, Instantiation)>,
 }
 
 impl Partial {
@@ -213,10 +223,70 @@ pub(crate) fn note_functions(prog: &Program, calls: &CallGraph) {
         span: f.span,
         arity: f.params.len(),
         open: f.has_body(),
+        is_lazy: crate::lazy_methods::is_instance(&f.name),
         callees: callees.iter().map(|&c| c as u32).collect(),
+        uses: Vec::new(),
     });
     let functions = functions.collect();
     with(|s| s.found.functions = functions);
+}
+
+/// Everything the type check saw a function use: (user, used).
+pub(crate) fn note_uses(uses: &[(String, String)]) {
+    if !noting() || partial() {
+        return;
+    }
+    with(|s| {
+        let functions = &mut s.found.functions;
+        let numbers: HashMap<&str, u32> = functions.iter().enumerate().map(|(i, f)| (f.name.as_str(), i as u32)).collect();
+        let number = |name: &str| numbers.get(name).copied();
+        let known: Vec<(u32, u32)> = uses.iter().filter_map(|(a, b)| Some((number(a)?, number(b)?))).collect();
+        for (user, used) in known {
+            let user = &mut functions[user as usize];
+            if !user.callees.contains(&used) && !user.uses.contains(&used) {
+                user.uses.push(used);
+            }
+        }
+    });
+}
+
+/// `function` is made for the instance `mangled` of a generic.
+pub(crate) fn note_instance(function: &str, mangled: &str, inst: &Instantiation) {
+    note(Topic::Instance, function, || super::instance::as_bytes(mangled, inst));
+}
+
+/// Instances this run has to make although nothing in it asks for them.
+pub(crate) fn wanted_instances() -> Vec<(String, Instantiation)> {
+    with(|s| s.partial.as_ref().map(|p| p.instances.clone()).unwrap_or_default())
+}
+
+/// Puts functions into the order of the last full run, and with them the messages about them.
+/// A new one stays behind the one in front of it.
+pub(crate) fn sort_functions(functions: &mut [FnDecl]) {
+    let state = with(|s| s.partial.as_ref().map(|p| p.state.clone()));
+    let Some(state) = state else { return };
+    let mut last = 0;
+    let places: HashMap<String, u32> = functions
+        .iter()
+        .map(|f| {
+            last = state.function(&f.name).map_or(last, |i| state.functions[i].order);
+            (f.name.clone(), last)
+        })
+        .collect();
+    functions.sort_by_key(|f| places[&f.name]);
+}
+
+/// The functions whose bodies this run leaves out: name, `is_lazy`, what they use.
+pub(crate) fn each_passed_function(mut look: impl FnMut(&str, bool, &[&str])) {
+    let read = |s: &mut Session| s.partial.as_ref().map(|p| (p.state.clone(), p.open.clone(), p.gone.clone()));
+    let Some((state, open, gone)) = with(read) else { return };
+    for (i, f) in state.functions.iter().enumerate() {
+        let name = state.function_name(i);
+        if !open.contains(name) && !gone.contains(name) {
+            let used: Vec<&str> = f.callees.iter().chain(&f.uses).map(|&u| state.function_name(u as usize)).collect();
+            look(name, f.is_lazy, &used);
+        }
+    }
 }
 
 /// Passed this function the last full run, and did nothing it depends on change?

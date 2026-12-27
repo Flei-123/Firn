@@ -35,6 +35,10 @@ pub(crate) fn note(name: &str) {
     INSTANCES.with(|s| s.borrow_mut().insert(name.to_string()));
 }
 
+pub(crate) fn is_instance(name: &str) -> bool {
+    INSTANCES.with(|s| s.borrow().contains(name))
+}
+
 /// `sema::check` for the final program.
 pub(crate) fn check(prog: &mut Program, dg: &mut Diags) -> Option<TypeInfo> {
     if INSTANCES.with(|s| s.borrow().is_empty()) {
@@ -45,7 +49,11 @@ pub(crate) fn check(prog: &mut Program, dg: &mut Diags) -> Option<TypeInfo> {
     crate::impls::log_begin();
     let info = crate::sema::check(prog, dg);
     let uses = crate::impls::log_take_uses();
-    if dg.count() == messages || !remove_unused(prog, uses) {
+    if dg.count() == messages {
+        crate::recheck::note_uses(&uses);
+        return info;
+    }
+    if !remove_unused(prog, uses) {
         return info;
     }
     dg.keep_first(messages);
@@ -59,10 +67,14 @@ fn remove_unused(prog: &mut Program, uses: Vec<(String, String)>) -> bool {
     for (user, used) in uses {
         edges.entry(user).or_default().push(used);
     }
-    let lazy = INSTANCES.with(|s| s.borrow().clone());
     // a destructor is called by the compiler, no call in the source names it
-    let is_root = |n: &String| !lazy.contains(n) || n.ends_with("__drop");
-    let mut queue: Vec<String> = prog.funcs.iter().map(|f| f.name.clone()).filter(is_root).collect();
+    let is_root = |n: &str, is_lazy: bool| !is_lazy || n.ends_with("__drop");
+    let roots = prog.funcs.iter().filter(|f| is_root(&f.name, is_instance(&f.name)));
+    let mut queue: Vec<String> = roots.map(|f| f.name.clone()).collect();
+    crate::recheck::each_passed_function(|name, is_lazy, used| {
+        queue.extend(is_root(name, is_lazy).then(|| name.to_string()));
+        edges.entry(name.to_string()).or_default().extend(used.iter().map(|u| u.to_string()));
+    });
     queue.push(String::new()); // constants and statics
     let mut reached: HashSet<String> = queue.iter().cloned().collect();
     while let Some(user) = queue.pop() {

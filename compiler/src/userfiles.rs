@@ -21,6 +21,6 @@ pub(crate) fn ids(files: &[SourceFile], world: &World) -> HashSet<u32> {
 }
 
 // The embedded runtimes carry repository-relative paths that may exist on disk.
-fn is_runtime(path: &Path) -> bool {
+pub(crate) fn is_runtime(path: &Path) -> bool {
     path == Path::new(gc::RUNTIME_PATH) || path == Path::new(gcfree::RUNTIME_PATH)
 }

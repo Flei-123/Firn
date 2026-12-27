@@ -37,7 +37,9 @@ pub fn expand(prog: &mut Program, dg: &mut Diags) {
         .into_iter()
         .filter(|(_, i)| !i.is_abstract)
         .collect();
+    queue.extend(recheck::wanted_instances());
     queue.reverse();
+    let written = prog.funcs.len();
     let mut done: HashSet<String> = HashSet::default();
     let mut next_id = prog.expr_count;
     let mut count = 0usize;
@@ -63,6 +65,7 @@ pub fn expand(prog: &mut Program, dg: &mut Diags) {
         }
     }
     prog.expr_count = next_id;
+    recheck::sort_functions(&mut prog.funcs[written..]);
 
     // Generic names without type arguments are an error with line/column.
     // Bare calls and struct literals are reported later (`check_bare_values`):
@@ -211,6 +214,7 @@ fn expand_fn(
         None => return,
     };
     let decl = instantiate_fn(&tpl.decl, mangled, &map, queue, next_id);
+    recheck::note_instance(mangled, mangled, inst);
     prog.funcs.push(decl);
 }
 
@@ -287,6 +291,7 @@ fn expand_methods(
         } else {
             instantiate_fn(&tpl.decl, &name, &map, queue, next_id)
         };
+        recheck::note_instance(&name, mangled, inst);
         prog.funcs.push(decl);
     }
 }

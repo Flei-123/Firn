@@ -242,6 +242,11 @@ impl Diags {
         }
     }
 
+    /// Where the errors are.
+    pub(crate) fn spans(&self) -> impl Iterator<Item = Span> + '_ {
+        self.items.iter().map(|d| d.span)
+    }
+
     pub fn has_errors(&self) -> bool {
         !self.items.is_empty()
     }

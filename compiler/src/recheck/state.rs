@@ -7,7 +7,7 @@
 
 use super::codec::{Reader, Writer};
 use super::names;
-use super::session::{Facts, Found, FoundFunction, Topic};
+use super::session::{Facts, Found, Topic};
 use super::split::{split, Item, Kind};
 use super::tokens::{self, Words};
 use crate::buildcache::fast_sum;
@@ -77,8 +77,14 @@ pub(super) struct Function {
     name: u32,
     pub home: Option<Place>,
     pub arity: usize,
+    /// place among the functions of the program
+    pub order: u32,
+    /// as in `FoundFunction`
+    pub is_lazy: bool,
     /// sorted
     pub callees: Vec<u32>,
+    /// as in `FoundFunction`, sorted
+    pub uses: Vec<u32>,
     facts: Vec<(u8, Range<usize>)>,
 }
 
@@ -274,14 +280,15 @@ fn write_functions(found: Found, homes: &Homes, words: &mut Words, out: &mut Wri
     order.sort_by(|&a, &b| found.functions[a].name.cmp(&found.functions[b].name));
     let mut number = vec![0u32; order.len()];
     order.iter().enumerate().for_each(|(new, &old)| number[old] = new as u32);
-    let callees_of = |f: &FoundFunction| {
-        let mut callees: Vec<usize> = f.callees.iter().map(|&c| number[c as usize] as usize).collect();
-        callees.sort_unstable();
-        callees
+    let sorted = |functions: &[u32]| {
+        let mut new: Vec<usize> = functions.iter().map(|&f| number[f as usize] as usize).collect();
+        new.sort_unstable();
+        new
     };
-    let callees: Vec<Vec<usize>> = order.iter().map(|&i| callees_of(&found.functions[i])).collect();
+    let callees: Vec<Vec<usize>> = order.iter().map(|&i| sorted(&found.functions[i].callees)).collect();
     out.length(order.len());
-    for (f, callees) in order.iter().map(|&i| &found.functions[i]).zip(&callees) {
+    for (&place, callees) in order.iter().zip(&callees) {
+        let f = &found.functions[place];
         out.number(words.number_of(&f.name).into());
         match homes.of(f.span) {
             Some(home) => {
@@ -291,7 +298,10 @@ fn write_functions(found: Found, homes: &Homes, words: &mut Words, out: &mut Wri
             None => out.byte(0),
         }
         out.length(f.arity);
+        out.length(place);
+        out.byte(u8::from(f.is_lazy));
         write_numbers(callees, out);
+        write_numbers(&sorted(&f.uses), out);
         let facts = facts.remove(&f.name).unwrap_or_default();
         out.length(facts.len());
         for (topic, fact) in facts {
@@ -364,14 +374,15 @@ fn read_function(r: &mut Reader) -> Option<Function> {
         file => Some(Place { file: file - 1, item: r.small()? }),
     };
     let arity = r.length()?;
-    let callees = r.list(Reader::small)?;
+    let (order, is_lazy) = (r.small()?, r.byte()? != 0);
+    let (callees, uses) = (r.list(Reader::small)?, r.list(Reader::small)?);
     let facts = r.list(|r| Some((r.byte()?, r.range()?)))?;
-    Some(Function { name, home, arity, callees, facts })
+    Some(Function { name, home, arity, order, is_lazy, callees, uses, facts })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::session::TOPICS;
+    use super::super::session::{FoundFunction, TOPICS};
     use super::*;
 
     const TEXT: &str = "import std.io\nconst N: i32 = 3\nfn b() -> i32 { return N }\n\nfn a() {\n  b()\n}\n";
@@ -388,7 +399,9 @@ mod tests {
             span: Span { file: 0, line, col: 1, len: 2 },
             arity: 0,
             open: true,
+            is_lazy: false,
             callees,
+            uses: Vec::new(),
         };
         let functions = vec![function("b", 3, vec![]), function("a", 5, vec![0])];
         let mut facts = Facts::default();

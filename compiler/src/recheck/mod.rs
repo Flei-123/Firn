@@ -8,6 +8,7 @@ mod cycles;
 mod driver;
 mod edit;
 mod edited;
+mod instance;
 mod names;
 mod plan;
 mod session;
@@ -22,6 +23,7 @@ pub(crate) use codec::{Reader, Writer};
 pub(crate) use edited::Edited;
 pub(crate) use store::{can_follow, listen, remember, Slot};
 pub(crate) use session::{
-    check_starts, doubt, each_other_function, fact, fact_of, keep_warning, left_out, missed_function, missed_name, note, note_functions, noting, other_functions, parsed, partial, passed,
-    reached, want_body, want_full, want_template, was_lowered, Topic,
+    check_starts, doubt, each_other_function, each_passed_function, fact, fact_of, keep_warning, left_out, missed_function,
+    missed_name, note, note_functions, note_instance, note_uses, other_functions, parsed, partial, passed, reached,
+    sort_functions, want_body, want_full, want_template, wanted_instances, was_lowered, Topic,
 };

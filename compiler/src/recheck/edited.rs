@@ -6,7 +6,7 @@ use super::driver::{Answer, Job};
 use super::edit::{self, Full};
 use super::plan::Plan;
 use super::split::split;
-use super::state::{State, StoredFile};
+use super::state::State;
 use super::store::Slot;
 use super::view::Edit;
 use crate::cacheextras::Extras;
@@ -16,6 +16,7 @@ use crate::disk::Seen;
 use crate::fx::{HashMap, HashSet};
 use crate::keyhash::digest_hex;
 use crate::package_world::{self, World};
+use crate::userfiles::is_runtime;
 use crate::{buildcache, Options};
 use std::path::Path;
 use std::rc::Rc;
@@ -84,7 +85,7 @@ impl Edited<'_> {
         for (i, f) in state.files.iter().enumerate() {
             let now = match digests.get(&f.path) {
                 Some(now) => now,
-                None if is_generated(f) => continue,
+                None if is_runtime(Path::new(&f.path)) => continue,
                 None => return Err("the program is made of other files"),
             };
             if **now != f.digest {
@@ -141,9 +142,4 @@ impl Edited<'_> {
             cachemanifest::store_seen(self.slot.dir, self.slot.key, &key, &self.seen);
         }
     }
-}
-
-/// The runtime of the collector is part of the compiler and not on disk.
-fn is_generated(f: &StoredFile) -> bool {
-    f.path == crate::gc::RUNTIME_PATH || f.path == crate::gcfree::RUNTIME_PATH
 }

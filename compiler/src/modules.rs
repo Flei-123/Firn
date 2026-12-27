@@ -546,7 +546,7 @@ pub(crate) fn module_name(f: &SourceFile) -> String {
     }
     // The GC runtime lives in the root namespace: `gc_init()` is called
     // `gc_init()` in every module, without `import` and without a prefix.
-    if f.path == Path::new(crate::gc::RUNTIME_PATH) || f.path == Path::new(crate::gcfree::RUNTIME_PATH) {
+    if crate::userfiles::is_runtime(&f.path) {
         return String::new();
     }
     // `backend.windows.fi` is module `backend` (see `module_path`).
