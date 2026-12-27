@@ -11,15 +11,10 @@ export FIRNC1="$OUT/firnc2"
 HEAVY=${FIXPOINT_HEAVY:-/root/jarvis/bin/heavy}
 [ -x "$HEAVY" ] || HEAVY=
 k=0
-running=0
 while [ "$k" -lt "$SHARDS" ]; do
+    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
     SELF_COMPARE_SHARD=$k/$SHARDS $HEAVY bash tools/self_compare.sh > "$OUT/shard$k.txt" 2>&1 &
     k=$((k+1))
-    running=$((running+1))
-    if [ "$running" -ge "$JOBS" ]; then
-        wait -n
-        running=$((running-1))
-    fi
 done
 wait
 rc=0

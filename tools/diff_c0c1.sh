@@ -17,7 +17,7 @@
 # Verdicts: SAME, DEVIATION (hard: counted, exit 1), KNOWN (listed in tools/diff_c0c1.known),
 #           UNSUPPORTED (firnc1 answers 3/4/5/6 = not core language yet; not a deviation).
 #
-# Environment: DIFF_DIR (corpus), DIFF_ONLY (name filter), DIFF_JOBS (parallel shards, default 4),
+# Environment: DIFF_DIR (corpus), DIFF_ONLY (name filter), DIFF_JOBS (parallel shards, default 12),
 #              DIFF_VERBOSE=1, FIRNC, FIRNC1, DIFF_A64=1 (extra: firnc0 aarch64 under qemu for the
 #              "abi_"/"ovf_"/"wrap_" programs against firnc0 x86-64).
 # Heavy use: /root/jarvis/bin/heavy bash tools/diff_c0c1.sh
@@ -53,7 +53,7 @@ if [ -z "${DIFF_SHARD:-}" ]; then
         "$FIRNC" --opt-level="${FIRNC1_OPT:-release-fast}" bin/firnc1.fi -o "$WORK/firnc1.new" || { echo "cannot build firnc1"; exit 2; }
         mv -f "$WORK/firnc1.new" "$FC1" || exit 2
     fi
-    n=${DIFF_JOBS:-4}
+    n=${DIFF_JOBS:-12}
     pids=""
     k=0
     while [ "$k" -lt "$n" ]; do

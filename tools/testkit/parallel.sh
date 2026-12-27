@@ -22,14 +22,11 @@ par_jobs() {
     echo "$jobs"
 }
 
-# Is this file one that must not run beside others?
-par_is_serial() {
-    local pattern reason
-    while IFS=$'\t' read -r pattern reason; do
-        case $pattern in ''|'#'*) continue ;; esac
-        grep -qE -- "$pattern" "$1" 2>/dev/null && return 0
-    done < "$2"
-    return 1
+# The items on stdin (one per line) that must not run beside others, by the patterns of $1.
+par_serial_items() {
+    local patterns
+    patterns=$(cut -f1 "$1" | grep -vE '^(#|$)' | paste -sd'|')
+    [ -z "$patterns" ] || tr '\n' '\0' | xargs -0 -r grep -lsE -- "$patterns"
 }
 
 par_one() {   # $1 = function, $2 = work folder, $3 = index, $4 = item
@@ -41,16 +38,23 @@ par_one() {   # $1 = function, $2 = work folder, $3 = index, $4 = item
 }
 
 par_each() {
-    local fn=$1 table=${2:-} work jobs running=0 i=0 status=0
-    local -a items serial=()
+    local fn=$1 table=${2:-} work jobs i=0 status=0 item
+    local -a items live serial=()
+    local -A alone=()
     jobs=$(par_jobs)
     work=$(mktemp -d) || return 1
     mapfile -t items
+    if [ -n "$table" ]; then
+        while IFS= read -r item; do alone[$item]=1; done < <(printf '%s\n' "${items[@]}" | par_serial_items "$table")
+    fi
     for i in "${!items[@]}"; do
-        if [ -n "$table" ] && par_is_serial "${items[i]}" "$table"; then serial+=("$i"); continue; fi
-        if [ "$running" -ge "$jobs" ]; then wait -n || true; running=$((running - 1)); fi
+        if [ -n "${alone[${items[i]:-.}]:-}" ]; then serial+=("$i"); continue; fi
+        # Asked anew every time: bash forgets a job that ended during another command, so a
+        # counter lowered per `wait -n` only ever grows and the run ends up one at a time.
+        while jobs -pr > "$work/live"; mapfile -t live < "$work/live"; [ "${#live[@]}" -ge "$jobs" ]; do
+            wait -n || true
+        done
         par_one "$fn" "$work" "$i" "${items[i]}" < /dev/null &
-        running=$((running + 1))
     done
     wait
     for i in "${serial[@]}"; do par_one "$fn" "$work" "$i" "${items[i]}" < /dev/null; done

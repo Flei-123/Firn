@@ -3,7 +3,7 @@
 #     /root/jarvis/bin/heavy bash tools/gate/quick.sh
 # Exit 0 = nothing is red that known_red.txt does not list.
 # Usage: quick.sh [--all] [check ...]   (no check = every check of checks.list)
-#        Unchanged checks and test programs are skipped (tools/testskip/README.md); --all runs everything.
+#        Unchanged checks and test programs are skipped (tools/testskip/README.md); --all runs everything, each program on its own.
 # Env:   GATE_PARALLEL (checks at once, 4), GATE_JOBS (test programs at once, 12),
 #        GATE_LOGS (keep the logs there), TEST_LEVELS (see tools/testcases/run_one.sh)
 set -uo pipefail

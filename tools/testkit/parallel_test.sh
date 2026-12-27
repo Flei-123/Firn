@@ -57,6 +57,16 @@ printf 'alone\ttest\n' > "$D/table"
 seen_live=$(items | TEST_JOBS=4 par_each live_worker "$D/table")
 check "a serial item runs alone" [ "$(grep -c '^alone 1$' <<< "$seen_live")" -eq 2 ]
 check "the job limit holds" [ "$(awk '$2 > 4' <<< "$seen_live" | wc -l)" -eq 0 ]
+# Items of uneven length with a table: the second half still has to run side by side.
+uneven_worker() {
+    : > "$D/live/${1##*/}"
+    sleep "0.$((RANDOM % 4 + 1))"
+    ls "$D/live" | wc -l
+    rm "$D/live/${1##*/}"
+}
+for i in $(seq 1 100); do echo green > "$D/$i"; done
+late=$(seq 1 100 | sed "s|^|$D/|" | TEST_JOBS=8 par_each uneven_worker "$D/table" | sed -n '51,90p' | awk '{ s += $1 } END { print int(s / NR) }')
+check "the items stay parallel to the end (late average: $late)" [ "$late" -ge 4 ]
 check "the cap bounds TEST_JOBS" [ "$(TEST_JOBS=999 par_jobs)" -eq "$PAR_JOBS_MAX" ]
 
 echo "parallel.sh: $failures failure(s)"

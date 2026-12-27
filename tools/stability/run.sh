@@ -2,7 +2,10 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
+. tools/testkit/parallel.sh
+
 export FIRNLIB="$(pwd)/lib"
+export TEST_JOBS=${GATE_JOBS:-12}
 FIRNC=${FIRNC:-compiler/target/release/firnc}
 MODES=${STABLE_MODES:-"dev-fast release-fast"}
 STABLE=tests/stable
@@ -33,79 +36,82 @@ if [ -n "$sumout" ]; then
     report "frozen golden program changed (a golden may only change with a new edition)" "$sumout"
 fi
 
-echo "== golden programs =="
 # The corpus is frozen with unmarked raw pointer code (sha256), so the later
 # default `--unsafe=error` is turned down for it.
-FROZEN_FLAGS=--unsafe=warn
+FROZEN_FLAGS="--edition=2026 --unsafe=warn"
 
-for f in "$STABLE"/*.fi; do
-    base=$(basename "$f" .fi)
-    hdr=$(head -1 "$f")
-    moves_flag=""
+# The workers below run in processes of their own (tools/testkit/parallel.sh counts for them).
+bad() { report "$1"; }
+worker_report() {   # $1 = finding, $2 = excerpt
+    echo "@bad $1"
+    [ -z "${2:-}" ] || head -4 <<< "$2" | sed 's/^/      /'
+}
+
+golden_worker() {   # $1 = file, $2 = work folder: line 1 holds the output or the exit code
+    local base header mode want got rc moves_flag=""
+    base=$(basename "$1" .fi)
+    header=$(head -1 "$1")
     grep -qx "$base" tools/stability/moves_off.txt && moves_flag="--moves=off"
     for mode in $MODES; do
-        checked=$((checked + 1))
-        bin="$WORK/$base.$mode"
-        if ! "$FIRNC" --edition=2026 $FROZEN_FLAGS $moves_flag --opt-level="$mode" -o "$bin" "$f" > "$WORK/cerr" 2>&1; then
-            report "$base [$mode]: no longer compiles" "$(cat "$WORK/cerr")"
+        echo "+checked 1"
+        if ! "$FIRNC" $FROZEN_FLAGS $moves_flag --opt-level="$mode" -o "$2/program" "$1" > "$2/errors" 2>&1; then
+            worker_report "$base [$mode]: no longer compiles" "$(cat "$2/errors")"
             continue
         fi
-        case "$hdr" in
+        case "$header" in
             *expect_out:*)
-                want=${hdr#*expect_out: }
-                { got=$(timeout 20 "$bin" 2>/dev/null); rc=$?; } 2>/dev/null
+                want=${header#*expect_out: }
+                { got=$(timeout 20 "$2/program" 2> /dev/null); rc=$?; } 2> /dev/null
                 if [ "$rc" -ne 0 ] || [ "$got" != "$want" ]; then
-                    report "$base [$mode]: output '$got' (exit $rc), wanted '$want'"
+                    worker_report "$base [$mode]: output '$got' (exit $rc), wanted '$want'"
                 fi
                 ;;
             *expect_exit:*)
-                want=${hdr#*expect_exit: }
-                { timeout 20 "$bin" > /dev/null 2>&1; rc=$?; } 2>/dev/null
-                if [ "$rc" != "$want" ]; then
-                    report "$base [$mode]: exit code $rc, wanted $want"
-                fi
+                want=${header#*expect_exit: }
+                { timeout 20 "$2/program" > /dev/null 2>&1; rc=$?; } 2> /dev/null
+                [ "$rc" = "$want" ] || worker_report "$base [$mode]: exit code $rc, wanted $want"
                 ;;
         esac
-        rm -f "$bin"
     done
-done
+}
 
-echo "== level semantics =="
-for f in "$STABLE"/levels/*.fi; do
-    base=$(basename "$f" .fi)
-    spec=$(head -1 "$f")
-    spec=${spec#*expect_levels: }
-    for pair in $spec; do
+levels_worker() {   # $1 = file, $2 = work folder: line 1 holds one exit code per level
+    local base spec pair mode flag rc
+    base=$(basename "$1" .fi)
+    spec=$(head -1 "$1")
+    for pair in ${spec#*expect_levels: }; do
         mode=${pair%%=*}
-        want=${pair#*=}
         flag="--opt-level=$mode"
         [ "$mode" = dev ] && flag="--no-opt"
-        checked=$((checked + 1))
-        bin="$WORK/$base.$mode"
-        if ! "$FIRNC" --edition=2026 $FROZEN_FLAGS $flag -o "$bin" "$f" > "$WORK/cerr" 2>&1; then
-            report "levels/$base [$mode]: no longer compiles" "$(cat "$WORK/cerr")"
+        echo "+checked 1"
+        if ! "$FIRNC" $FROZEN_FLAGS $flag -o "$2/program" "$1" > "$2/errors" 2>&1; then
+            worker_report "levels/$base [$mode]: no longer compiles" "$(cat "$2/errors")"
             continue
         fi
-        { timeout 20 "$bin" > /dev/null 2>&1; rc=$?; } 2>/dev/null
-        if [ "$rc" != "$want" ]; then
-            report "levels/$base [$mode]: exit code $rc, wanted $want"
-        fi
-        rm -f "$bin"
+        { timeout 20 "$2/program" > /dev/null 2>&1; rc=$?; } 2> /dev/null
+        [ "$rc" = "${pair#*=}" ] || worker_report "levels/$base [$mode]: exit code $rc, wanted ${pair#*=}"
     done
-done
+}
 
-echo "== rejected programs =="
-for f in "$STABLE"/neg/*.fi; do
-    base=$(basename "$f" .fi)
-    checked=$((checked + 1))
-    "$FIRNC" --edition=2026 $FROZEN_FLAGS --opt-level=dev-fast -o "$WORK/neg.out" "$f" > "$WORK/nerr" 2>&1
+rejected_worker() {   # $1 = file, $2 = work folder
+    local base rc
+    base=$(basename "$1" .fi)
+    echo "+checked 1"
+    "$FIRNC" $FROZEN_FLAGS --opt-level=dev-fast -o "$2/program" "$1" > "$2/errors" 2>&1
     rc=$?
     if [ "$rc" -eq 0 ]; then
-        report "$base: is accepted now (the rule was loosened or removed)"
-    elif [ "$rc" -ge 100 ] || grep -q panicked "$WORK/nerr"; then
-        report "$base: compiler crashed instead of rejecting (exit $rc)" "$(head -3 "$WORK/nerr")"
+        worker_report "$base: is accepted now (the rule was loosened or removed)"
+    elif [ "$rc" -ge 100 ] || grep -q panicked "$2/errors"; then
+        worker_report "$base: compiler crashed instead of rejecting (exit $rc)" "$(head -3 "$2/errors")"
     fi
-done
+}
+
+echo "== golden programs =="
+par_tally < <(ls "$STABLE"/*.fi | par_each golden_worker "$PAR_SERIAL_TABLE")
+echo "== level semantics =="
+par_tally < <(ls "$STABLE"/levels/*.fi | par_each levels_worker)
+echo "== rejected programs =="
+par_tally < <(ls "$STABLE"/neg/*.fi | par_each rejected_worker)
 
 echo "== std API =="
 if ! bash tools/stability/api_check.sh; then
