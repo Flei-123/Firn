@@ -15,6 +15,7 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 | otlayout | what GSUB and GPOS share: script/language/feature selection, FeatureVariations, lookups, coverage, class tables (bounded reads over the file octets) |
 | gsublookup | one GSUB lookup (single, multiple, ligature) over the read-only table; thread safe, used by `gsub` and by Certus |
 | gsub, gpos | glyph substitution; pair and single kerning (`kern`, `dist`) |
+| gposmark | mark attachment (GPOS mark-to-base/ligature/mark); used by `fui.runshape` |
 | gpath | outlines as paths |
 | metrics | font sets: advances, kerning, fallback ids |
 | fallback, fontprov | fallback chain, font providers |

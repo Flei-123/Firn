@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/runshape.fi -- one run of a single face and a single bidi level
+// to positioned glyphs: Arabic forms and mirroring (fui.shape), mark
+// attachment (font.gposmark). Measuring and painting must both take their
+// numbers from here. All state is in the caller's RunShaper, so every
+// thread brings its own.
+
+import str.ucd_bidi
+import font.ttf
+import font.gsub
+import font.gposmark
+import font.otlayout
+import fui.shape
+
+export {
+    RunShaper, RunGlyph, RUN_MAX, RUN_GLYPHS,
+    runshaper_new, runshaper_bind, run_shape,
+}
+
+const RUN_MAX: usize = 128
+// room for the extra glyphs of multiple substitutions
+const RUN_GLYPHS: usize = 192
+
+struct RunGlyph {
+    gid: u32,
+    x: i32,   // font units from the left edge of the run
+    y: i32,   // font units above the baseline
+}
+
+struct RunShaper {
+    gs: gsub.Gsub,
+    gpos: otlayout.OtTable,
+    gdef: otlayout.OtTable,
+    marks: otlayout.OtLookups,
+    face: u64,     // the bound face; rebinding the same face is free
+    script: u32,
+    has_gsub: bool,
+    has_marks: bool,
+}
+
+// Working state of one run.
+struct Run {
+    cp: [u32; 128],
+    cls: [u8; 128],
+    lev: [u8; 128],
+    gid: [u32; 128],
+    del: [u8; 128],
+    form: [u8; 128],
+    used: [u32; 16],
+}
+
+struct Pen {
+    pen: i32,
+    base_x: i32,
+    base_gid: u32,
+    mark_x: i32,
+    mark_y: i32,
+    mark_gid: u32, // 0 = no mark on the current base yet
+    n: usize,
+    rtl: bool,
+}
+
+#[no_gc]
+fn runshaper_new() -> RunShaper {
+    return RunShaper {
+        gs: gsub.gsub_new(), gpos: otlayout.ot_table(0, 0, 0), gdef: otlayout.ot_table(0, 0, 0), marks: otlayout.ot_lookups_none(),
+        face: 0, script: 0, has_gsub: false, has_marks: false,
+    }
+}
+
+// `script` is the OpenType script tag of the run (arab, hebr, thai, ...).
+#[no_gc]
+fn runshaper_bind(s: *mut RunShaper, f: *mut ttf.Font, script: u32) {
+    unsafe {
+        if (*s).face == f as u64 && (*s).script == script {
+            return
+        }
+        (*s).face = f as u64
+        (*s).script = script
+        (*s).has_gsub = gsub.gsub_init(f, &(*s).gs)
+        (*s).has_marks = false
+        var off: usize = 0
+        var len: usize = 0
+        (*s).gdef = otlayout.ot_table(0, 0, 0)
+        if ttf.font_table(f, 71, 68, 69, 70, &off, &len) { // GDEF
+            (*s).gdef = otlayout.ot_table(ttf.font_data_ptr(f, 0), ttf.font_data_len(f), off)
+        }
+        if ttf.font_table(f, 71, 80, 79, 83, &off, &len) { // GPOS
+            (*s).gpos = otlayout.ot_table(ttf.font_data_ptr(f, 0), ttf.font_data_len(f), off)
+            (*s).has_marks = gposmark.mark_select(&(*s).gpos, script, &(*s).marks)
+        }
+    }
+}
+
+#[no_gc]
+fn load_run(r: *mut Run, t: u64, cps: *mut u32, n: usize, rtl: bool) {
+    unsafe {
+        var i: usize = 0
+        while i < n {
+            let c: u32 = *((cps as u64 + (i * 4) as u64) as *mut u32)
+            (*r).cp[i] = c
+            (*r).cls[i] = ucd_bidi.ucd_bidi_class(t, c)
+            (*r).lev[i] = 0 as u8
+            if rtl {
+                (*r).lev[i] = 1 as u8
+            }
+            (*r).del[i] = 0 as u8
+            i = i + 1
+        }
+    }
+}
+
+#[no_gc]
+fn emit(out: *mut RunGlyph, p: *mut Pen, gid: u32, x: i32, y: i32) {
+    unsafe {
+        if (*p).n >= RUN_GLYPHS {
+            return
+        }
+        *((out as u64 + ((*p).n as u64) * 12) as *mut RunGlyph) = RunGlyph { gid: gid, x: x, y: y }
+        (*p).n = (*p).n + 1
+    }
+}
+
+// A glyph with an advance: it becomes the base of following marks.
+#[no_gc]
+fn place_base(f: *mut ttf.Font, out: *mut RunGlyph, p: *mut Pen, gid: u32) {
+    unsafe {
+        let adv: i32 = ttf.font_advance(f, gid)
+        var x: i32 = (*p).pen
+        if (*p).rtl {
+            (*p).pen = (*p).pen - adv
+            x = (*p).pen
+        } else {
+            (*p).pen = (*p).pen + adv
+        }
+        (*p).base_x = x
+        (*p).base_gid = gid
+        (*p).mark_gid = 0
+        emit(out, p, gid, x, 0)
+    }
+}
+
+#[no_gc]
+fn place_mark(s: *mut RunShaper, out: *mut RunGlyph, p: *mut Pen, gid: u32) {
+    unsafe {
+        var off: gposmark.MarkAnchorOffset = gposmark.MarkAnchorOffset { dx: 0, dy: 0 }
+        var x: i32 = (*p).pen
+        var y: i32 = 0
+        if (*s).has_marks && (*p).mark_gid != 0 && gposmark.mark_attach(&(*s).gpos, &(*s).gdef, &(*s).marks, (*p).mark_gid, gid, true, &off) {
+            x = (*p).mark_x + off.dx
+            y = (*p).mark_y + off.dy
+        } else if (*s).has_marks && (*p).base_gid != 0 && gposmark.mark_attach(&(*s).gpos, &(*s).gdef, &(*s).marks, (*p).base_gid, gid, false, &off) {
+            x = (*p).base_x + off.dx
+            y = off.dy
+        }
+        (*p).mark_x = x
+        (*p).mark_y = y
+        (*p).mark_gid = gid
+        emit(out, p, gid, x, y)
+    }
+}
+
+// The advance width of the run, which right-to-left layout counts down from.
+#[no_gc]
+fn total_advance(s: *mut RunShaper, f: *mut ttf.Font, r: *mut Run, n: usize) -> i32 {
+    unsafe {
+        var w: i32 = 0
+        var i: usize = 0
+        while i < n {
+            if (*r).del[i] == 0 as u8 && (*r).cls[i] != ucd_bidi.BIDI_NSM {
+                w = w + ttf.font_advance(f, (*r).gid[i])
+                let extra: usize = gsub.gsub_x_cnt(&(*s).gs, i)
+                var k: usize = 1
+                while k <= extra {
+                    w = w + ttf.font_advance(f, gsub.gsub_x_gid(&(*s).gs, gsub.gsub_x_index(&(*s).gs, i, k)))
+                    k = k + 1
+                }
+            }
+            i = i + 1
+        }
+        return w
+    }
+}
+
+#[no_gc]
+fn position(s: *mut RunShaper, f: *mut ttf.Font, r: *mut Run, n: usize, out: *mut RunGlyph, p: *mut Pen) {
+    unsafe {
+        var i: usize = 0
+        while i < n {
+            if (*r).del[i] == 0 as u8 {
+                if (*r).cls[i] == ucd_bidi.BIDI_NSM {
+                    place_mark(s, out, p, (*r).gid[i])
+                } else {
+                    place_base(f, out, p, (*r).gid[i])
+                    let extra: usize = gsub.gsub_x_cnt(&(*s).gs, i)
+                    var k: usize = 1
+                    while k <= extra {
+                        place_base(f, out, p, gsub.gsub_x_gid(&(*s).gs, gsub.gsub_x_index(&(*s).gs, i, k)))
+                        k = k + 1
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Shapes `n` (<= RUN_MAX) code points in logical order with the bound face.
+// `out` (room for RUN_GLYPHS) gets `*count` glyphs; returns the advance width
+// in font units. `t` is ucd_bidi.ucd_bidi_map().
+// shape_run keeps the scratch pointers only for the duration of the call.
+#[allow_escape]
+#[no_gc]
+fn run_shape(s: *mut RunShaper, t: u64, cps: *mut u32, n: usize, rtl: bool, out: *mut RunGlyph, count: *mut usize) -> i32 {
+    unsafe {
+        *count = 0
+        if t == 0 || n == 0 || n > RUN_MAX || (*s).face == 0 {
+            return 0
+        }
+        let f: *mut ttf.Font = (*s).face as *mut ttf.Font
+        var r: Run = Run {
+            cp: [0; 128], cls: [0; 128], lev: [0; 128], gid: [0; 128],
+            del: [0; 128], form: [0; 128], used: [0; 16],
+        }
+        load_run(&r, t, cps, n, rtl)
+        var missing: usize = 0
+        let how: u32 = shape.shape_run(t, f, &(*s).gs, (*s).has_gsub,
+            (&r.cp[0]) as u64, (&r.cls[0]) as u64, (&r.lev[0]) as u64, n,
+            (&r.gid[0]) as u64, (&r.del[0]) as u64, (&r.form[0]) as u64, (&r.used[0]) as u64, &missing)
+        let width: i32 = total_advance(s, f, &r, n)
+        var p: Pen = Pen { pen: 0, base_x: 0, base_gid: 0, mark_x: 0, mark_y: 0, mark_gid: 0, n: 0, rtl: rtl }
+        if rtl {
+            p.pen = width
+        }
+        position(s, f, &r, n, out, &p)
+        *count = p.n
+        return width
+    }
+}
