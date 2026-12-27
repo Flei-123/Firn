@@ -6,15 +6,18 @@
 //! partial one, so mistakes cannot add up from edit to edit.
 
 use super::codec::{Reader, Writer};
-use super::session::{Facts, Found, Topic, TOPICS};
+use super::names;
+use super::session::{Facts, Found, FoundFunction, Topic, TOPICS};
 use super::split::{split, Item, Kind};
 use super::tokens::{self, Words};
 use crate::buildcache::fast_sum;
+use crate::callgraph::groups_of;
 use crate::diag::{Diags, Span};
-use crate::fx::HashMap;
+use crate::fx::{HashMap, HashSet};
 use crate::lexer::Token;
 use crate::modules::SourceFile;
 use std::ops::Range;
+use std::path::PathBuf;
 
 const MAGIC: &[u8; 8] = b"FIRNRE01";
 const HEAD: usize = MAGIC.len() + size_of::<u64>();
@@ -34,6 +37,9 @@ pub(super) const KINDS: [Kind; 12] = [
     Kind::Method,
 ];
 
+/// Added to the code of the kind.
+const EVALUATED: u8 = 0x80;
+
 /// Place of a declaration: file and number of the item in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) struct Place {
@@ -44,9 +50,12 @@ pub(super) struct Place {
 /// A declaration whose tokens are still bytes.
 pub(super) struct StoredItem {
     pub kind: Kind,
+    /// as in `Item`
+    pub evaluated: bool,
     name: u32,
     owner: u32,
     pub line: u32,
+    pub col: u32,
     head: Range<usize>,
     /// line of the `{`; without a body the bytes are empty
     body_line: u32,
@@ -57,8 +66,10 @@ pub(super) struct StoredFile {
     pub path: String,
     /// `digest_hex` of the text
     pub digest: String,
-    /// as in `SourceFile::imports`
-    pub imports: Vec<(String, String)>,
+    /// what it makes the compiler load on its own (`demands.rs`)
+    pub demands: String,
+    /// `a.b` of `import a.b` and the number of the file
+    pub imports: Vec<(String, u32)>,
     pub items: Vec<StoredItem>,
 }
 
@@ -66,6 +77,7 @@ pub(super) struct Function {
     name: u32,
     pub home: Option<Place>,
     pub arity: usize,
+    /// sorted
     pub callees: Vec<u32>,
     facts: Vec<(u8, Range<usize>)>,
 }
@@ -84,10 +96,25 @@ pub(super) struct State {
     pub files: Vec<StoredFile>,
     /// sorted by name
     pub functions: Vec<Function>,
+    /// functions that call each other in a circle
+    groups: Vec<Vec<u32>>,
+    /// function -> its group
+    group: HashMap<u32, usize>,
     pub warnings: Vec<StoredWarning>,
 }
 
+impl StoredItem {
+    /// Bytes of all its tokens.
+    pub fn size(&self) -> usize {
+        self.head.len() + self.body.len()
+    }
+}
+
 impl State {
+    pub fn item(&self, at: Place) -> &StoredItem {
+        &self.files[at.file as usize].items[at.item as usize]
+    }
+
     pub fn word(&self, number: u32) -> &str {
         self.words.get(number as usize).map_or("", String::as_str)
     }
@@ -130,6 +157,24 @@ impl State {
     pub fn has_body(&self, item: &StoredItem) -> bool {
         !item.body.is_empty()
     }
+
+    /// The functions that call each other in a circle with this one.
+    pub fn group_of(&self, function: u32) -> &[u32] {
+        self.group.get(&function).map_or(&[], |&g| &self.groups[g])
+    }
+
+    /// The numbers of these words.
+    pub fn numbers_of(&self, names: &HashSet<String>) -> HashSet<u32> {
+        let named = self.words.iter().enumerate().filter(|(_, w)| names.contains(*w));
+        named.map(|(i, _)| i as u32).collect()
+    }
+
+    /// Does the declaration use one of `names` anywhere? `numbers` are those of the same names.
+    pub fn mentions(&self, item: &StoredItem, names: &HashSet<String>, numbers: &HashSet<u32>) -> Option<bool> {
+        let in_text = |text: &str| names.iter().any(|n| names::is_in_text(text, n));
+        let any = |part: &Range<usize>| tokens::mention(self.bytes.get(part.clone())?, numbers, &in_text);
+        Some(any(&item.head)? || any(&item.body)?)
+    }
 }
 
 // ------------------------------------------------------------------ Writing
@@ -157,11 +202,12 @@ impl Homes {
 pub(super) fn build(files: &[SourceFile], found: Found, warnings: &[StoredWarning]) -> Option<Vec<u8>> {
     let cut: Vec<(Vec<Token>, Vec<Item>)> = files.iter().map(cut_file).collect::<Option<_>>()?;
     let homes = Homes::new(&cut);
+    let numbers = file_numbers(files);
     let mut words = Words::default();
     let mut body = Writer::default();
     body.length(files.len());
     for (file, (toks, items)) in files.iter().zip(&cut) {
-        write_file(file, toks, items, &mut words, &mut body);
+        write_file(file, &numbers, toks, items, &mut words, &mut body)?;
     }
     write_functions(found, &homes, &mut words, &mut body);
     body.length(warnings.len());
@@ -189,22 +235,36 @@ fn cut_file(file: &SourceFile) -> Option<(Vec<Token>, Vec<Item>)> {
     Some((toks.to_vec(), items))
 }
 
-fn write_file(file: &SourceFile, toks: &[Token], items: &[Item], words: &mut Words, out: &mut Writer) {
+fn file_numbers(files: &[SourceFile]) -> HashMap<PathBuf, u32> {
+    files.iter().map(|f| (crate::module_names::canonical(&f.path), f.id)).collect()
+}
+
+fn write_file(
+    file: &SourceFile,
+    numbers: &HashMap<PathBuf, u32>,
+    toks: &[Token],
+    items: &[Item],
+    words: &mut Words,
+    out: &mut Writer,
+) -> Option<()> {
     out.text(&file.path.display().to_string());
     out.text(&crate::keyhash::digest_hex(file.src.as_bytes()));
+    out.text(&crate::demands::of(&file.src, toks, crate::modules::is_library_file(&file.path)));
     out.length(file.imports.len());
     for (name, path) in &file.imports {
         out.text(name);
-        out.text(&path.display().to_string());
+        out.number((*numbers.get(&crate::module_names::canonical(path))?).into());
     }
     out.length(items.len());
     for item in items {
-        out.byte(item.kind as u8);
+        out.byte(item.kind as u8 | if item.evaluated { EVALUATED } else { 0 });
         out.number(words.number_of(&item.name).into());
         out.number(words.number_of(&item.owner).into());
+        out.number(toks[item.start].span.col.into());
         write_tokens(&toks[item.start..item.body], words, out);
         write_tokens(&toks[item.body..item.end], words, out);
     }
+    Some(())
 }
 
 fn write_tokens(toks: &[Token], words: &mut Words, out: &mut Writer) {
@@ -221,8 +281,14 @@ fn write_functions(found: Found, homes: &Homes, words: &mut Words, out: &mut Wri
     order.sort_by(|&a, &b| found.functions[a].name.cmp(&found.functions[b].name));
     let mut number = vec![0u32; order.len()];
     order.iter().enumerate().for_each(|(new, &old)| number[old] = new as u32);
+    let callees_of = |f: &FoundFunction| {
+        let mut callees: Vec<usize> = f.callees.iter().map(|&c| number[c as usize] as usize).collect();
+        callees.sort_unstable();
+        callees
+    };
+    let callees: Vec<Vec<usize>> = order.iter().map(|&i| callees_of(&found.functions[i])).collect();
     out.length(order.len());
-    for f in order.iter().map(|&i| &found.functions[i]) {
+    for (f, callees) in order.iter().map(|&i| &found.functions[i]).zip(&callees) {
         out.number(words.number_of(&f.name).into());
         match homes.of(f.span) {
             Some(home) => {
@@ -232,8 +298,7 @@ fn write_functions(found: Found, homes: &Homes, words: &mut Words, out: &mut Wri
             None => out.byte(0),
         }
         out.length(f.arity);
-        out.length(f.callees.len());
-        f.callees.iter().for_each(|&c| out.number(number[c as usize].into()));
+        write_numbers(callees, out);
         let facts = facts.remove(&f.name).unwrap_or_default();
         out.length(facts.len());
         for (topic, fact) in facts {
@@ -241,6 +306,14 @@ fn write_functions(found: Found, homes: &Homes, words: &mut Words, out: &mut Wri
             out.raw(&fact);
         }
     }
+    let circles: Vec<Vec<usize>> = groups_of(&callees).into_iter().filter(|g| g.len() > 1).collect();
+    out.length(circles.len());
+    circles.iter().for_each(|c| write_numbers(c, out));
+}
+
+fn write_numbers(numbers: &[usize], out: &mut Writer) {
+    out.length(numbers.len());
+    numbers.iter().for_each(|&n| out.length(n));
 }
 
 fn facts_by_function(facts: Facts) -> HashMap<String, Vec<(Topic, Vec<u8>)>> {
@@ -269,26 +342,30 @@ pub(super) fn load(bytes: Vec<u8>) -> Option<State> {
     let words = r.list(|r| Some(r.text()?.to_string()))?;
     let files = r.list(read_file)?;
     let functions = r.list(read_function)?;
+    let groups = r.list(|r| r.list(Reader::small))?;
+    let group = groups.iter().enumerate().flat_map(|(i, g)| g.iter().map(move |&f| (f, i))).collect();
     let warnings = r.list(read_warning)?;
     r.at_end().then_some(())?;
-    Some(State { words, files, functions, warnings, bytes })
+    Some(State { words, files, functions, groups, group, warnings, bytes })
 }
 
 fn read_file(r: &mut Reader) -> Option<StoredFile> {
     Some(StoredFile {
         path: r.text()?.to_string(),
         digest: r.text()?.to_string(),
-        imports: r.list(|r| Some((r.text()?.to_string(), r.text()?.to_string())))?,
+        demands: r.text()?.to_string(),
+        imports: r.list(|r| Some((r.text()?.to_string(), r.small()?)))?,
         items: r.list(read_item)?,
     })
 }
 
 fn read_item(r: &mut Reader) -> Option<StoredItem> {
-    let kind = *KINDS.get(usize::from(r.byte()?))?;
-    let (name, owner) = (r.small()?, r.small()?);
+    let code = r.byte()?;
+    let kind = *KINDS.get(usize::from(code & !EVALUATED))?;
+    let (name, owner, col) = (r.small()?, r.small()?, r.small()?);
     let (line, head) = (r.small()?, r.range()?);
     let (body_line, body) = (r.small()?, r.range()?);
-    Some(StoredItem { kind, name, owner, line, head, body_line, body })
+    Some(StoredItem { kind, evaluated: code & EVALUATED != 0, name, owner, line, col, head, body_line, body })
 }
 
 fn read_function(r: &mut Reader) -> Option<Function> {
@@ -312,7 +389,6 @@ fn read_warning(r: &mut Reader) -> Option<StoredWarning> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recheck::session::FoundFunction;
 
     const TEXT: &str = "import std.io\nconst N: i32 = 3\nfn b() -> i32 { return N }\n\nfn a() {\n  b()\n}\n";
 
@@ -321,7 +397,7 @@ mod tests {
             id: 0,
             path: "a.fi".into(),
             src: TEXT.to_string(),
-            imports: vec![("std.io".to_string(), "lib/std/io.fi".into())],
+            imports: vec![("self".to_string(), "a.fi".into())],
         };
         let function = |name: &str, line, callees| FoundFunction {
             name: name.to_string(),
@@ -340,7 +416,7 @@ mod tests {
     #[test]
     fn a_state_comes_back() {
         let s = load(state()).unwrap();
-        assert_eq!(s.files[0].imports[0].1, "lib/std/io.fi");
+        assert_eq!(s.files[0].imports[0], ("self".to_string(), 0));
         let (a, b) = (s.function("a").unwrap(), s.function("b").unwrap());
         assert_eq!(s.functions[a].callees, vec![b as u32]);
         assert_eq!(s.functions[a].home, Some(Place { file: 0, item: 3 }));

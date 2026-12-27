@@ -92,6 +92,7 @@ mod ct;
 mod diag;
 mod hints;
 mod holes;
+mod demands;
 mod deprecation;
 mod dwarf;
 mod dwarf_info;
@@ -1210,6 +1211,10 @@ fn run(opts: &Options) -> i32 {
         return if dg.has_errors() { 1 } else { 0 };
     }
 
+    let is_followed = opts.emit == Emit::Check && resolve_key.is_some() && recheck::can_follow(opts);
+    if is_followed {
+        recheck::listen();
+    }
     // ROUND 82: from here on the phases are measured (`--timings`).
     let mut tm = Timings::new(opts.timings);
     let input = frontend::Input { opts, files: &files, world: &world, path };
@@ -1230,6 +1235,9 @@ fn run(opts: &Options) -> i32 {
             if !buildcache::tainted() && !has_comptime && check::verdict::store(dir, key) {
                 if let Some(rkey) = &resolve_key {
                     cachemanifest::store(dir, rkey, key);
+                    if is_followed {
+                        recheck::remember(dir, rkey, opts, &world, path, &files);
+                    }
                 }
             }
         }

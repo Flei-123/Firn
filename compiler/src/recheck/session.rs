@@ -33,9 +33,11 @@ pub(crate) enum Topic {
     Shares,
     /// the lowering translated it
     Lowered,
+    /// `printany`: a print wrapper, its argument may have any type
+    Prints,
 }
 
-pub(super) const TOPICS: [Topic; 8] = [
+pub(super) const TOPICS: [Topic; 9] = [
     Topic::Callbacks,
     Topic::Escape,
     Topic::Sends,
@@ -44,7 +46,11 @@ pub(super) const TOPICS: [Topic; 8] = [
     Topic::Views,
     Topic::Shares,
     Topic::Lowered,
+    Topic::Prints,
 ];
+
+/// What is known before the type check.
+const EARLY: [Topic; 2] = [Topic::Callbacks, Topic::Prints];
 
 pub(super) type Facts = HashMap<(Topic, String), Vec<u8>>;
 
@@ -77,6 +83,14 @@ pub(super) struct Wants {
     pub templates: Vec<Span>,
     /// why only a full run can answer
     pub full: Option<&'static str>,
+    /// why a message of this run could be worded differently than that of a full one
+    pub doubt: Option<&'static str>,
+}
+
+impl Wants {
+    pub fn is_empty(&self) -> bool {
+        self.functions.is_empty() && self.names.is_empty() && self.bodies.is_empty() && self.templates.is_empty()
+    }
 }
 
 /// What a partial run was given.
@@ -84,8 +98,17 @@ pub(super) struct Partial {
     pub state: Rc<State>,
     /// functions whose stored facts no longer count
     pub open: HashSet<String>,
-    /// names of declarations that are not part of the reduced text
-    pub left_out: HashSet<(u32, String)>,
+    /// functions that are no longer part of the program
+    pub gone: HashSet<String>,
+    /// per file: names of declarations that are not part of the reduced text
+    pub left_out: Vec<HashSet<String>>,
+}
+
+impl Partial {
+    /// Did the last full run have this function, and is it still there?
+    fn knows(&self, function: &str) -> bool {
+        self.state.function(function).is_some() && !self.gone.contains(function)
+    }
 }
 
 #[derive(Default)]
@@ -131,7 +154,7 @@ pub(crate) fn partial() -> bool {
 /// The type check starts (again): only what its last run finds out counts.
 pub(crate) fn check_starts() {
     if noting() {
-        with(|s| s.found.facts.retain(|(topic, _), _| *topic == Topic::Callbacks));
+        with(|s| s.found.facts.retain(|(topic, _), _| EARLY.contains(topic)));
     }
 }
 
@@ -183,16 +206,14 @@ pub(crate) fn note_functions(prog: &Program, calls: &CallGraph) {
 /// Passed this function the last full run, and did nothing it depends on change?
 pub(crate) fn passed(function: &str) -> bool {
     partial()
-        && with(|s| {
-            s.partial.as_ref().is_some_and(|p| p.state.function(function).is_some() && !p.open.contains(function))
-        })
+        && with(|s| s.partial.as_ref().is_some_and(|p| p.knows(function) && !p.open.contains(function)))
 }
 
 /// A lookup found no function of this name. Is that only because it was left out?
 pub(crate) fn missed_function(name: &str) {
     if partial() {
         with(|s| {
-            if s.partial.as_ref().is_some_and(|p| p.state.function(name).is_some()) {
+            if s.partial.as_ref().is_some_and(|p| p.knows(name)) {
                 s.wants.functions.insert(name.to_string());
             }
         });
@@ -203,9 +224,9 @@ pub(crate) fn missed_function(name: &str) {
 pub(crate) fn missed_name(file: u32, name: &str) {
     if partial() {
         with(|s| {
-            let key = (file, name.to_string());
-            if s.partial.as_ref().is_some_and(|p| p.left_out.contains(&key)) {
-                s.wants.names.insert(key);
+            let left_out = s.partial.as_ref().and_then(|p| p.left_out.get(file as usize));
+            if left_out.is_some_and(|names| names.contains(name)) {
+                s.wants.names.insert((file, name.to_string()));
             }
         });
     }
@@ -245,6 +266,13 @@ pub(crate) fn want_full(why: &'static str) {
     }
 }
 
+/// The run goes on, but its messages may differ from those of a full run.
+pub(crate) fn doubt(why: &'static str) {
+    if partial() {
+        with(|s| s.wants.doubt = s.wants.doubt.or(Some(why)));
+    }
+}
+
 /// Every function of the last full run: name, number of parameters, its facts.
 pub(crate) fn each_other_function(mut look: impl FnMut(&str, usize, &dyn Fn(Topic) -> Vec<u8>)) {
     let state = with(|s| s.partial.as_ref().map(|p| p.state.clone()));
@@ -259,5 +287,10 @@ pub(crate) fn other_functions() -> Vec<String> {
     if !partial() {
         return Vec::new();
     }
-    with(|s| s.partial.as_ref().map(|p| p.state.function_names()).unwrap_or_default())
+    let names = |p: &Partial| {
+        let mut names = p.state.function_names();
+        names.retain(|n| !p.gone.contains(n));
+        names
+    };
+    with(|s| s.partial.as_ref().map(names).unwrap_or_default())
 }

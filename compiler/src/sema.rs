@@ -736,7 +736,7 @@ impl<'a> Checker<'a> {
                 None => Type::Void,
                 Some(te) => self.resolve_ty(te),
             };
-            if self.fns.contains_key(&f.name) {
+            if self.fns.is_taken(&f.name) {
                 self.dg.error(
                     f.span,
                     format!("function '{}' is already declared", f.name),

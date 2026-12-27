@@ -66,6 +66,7 @@ pub(crate) fn prove(prog: &mut Program, info: &TypeInfo, dg: &mut Diags) {
         if state.table.is_empty() {
             return;
         }
+        crate::recheck::want_full("a proof needs the bodies of other functions");
         let outcome = walk::run(prog, info, &state.table, dg);
         if !keep_checks() {
             walk_call::redirect(prog, &outcome);
@@ -73,6 +74,11 @@ pub(crate) fn prove(prog: &mut Program, info: &TypeInfo, dg: &mut Diags) {
         }
         desugar::drop_unused(prog, &state.table);
     });
+}
+
+/// Does a function of this program have a contract?
+pub(crate) fn are_used() -> bool {
+    STATE.with(|s| !s.borrow().table.is_empty())
 }
 
 pub(crate) fn is_proven(id: ExprId) -> bool {

@@ -1066,10 +1066,12 @@ impl<'a, 'b> Renamer<'a, 'b> {
                     *name = n;
                 }
             }
-            Pattern::Bind(name, span) => {
-                if !self.is_local(name) && self.infos[self.me].consts.contains(name.as_str()) {
-                    let m = mangle(&self.infos[self.me].name, name);
-                    *p = Pattern::Const(m, *span);
+            Pattern::Bind(name, span) if !self.is_local(name) => {
+                let me = &self.infos[self.me];
+                if me.consts.contains(name.as_str()) {
+                    *p = Pattern::Const(mangle(&me.name, name), *span);
+                } else {
+                    crate::recheck::missed_name(me.file, name);
                 }
             }
             Pattern::Struct { name, span, .. } => {

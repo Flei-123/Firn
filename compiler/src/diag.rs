@@ -19,6 +19,9 @@
 //! to be identical octet for octet, and `tools/lex_compare.sh` checks
 //! exactly that over the whole corpus.
 
+use std::cell::OnceCell;
+use std::path::PathBuf;
+
 /// Source position. `line`/`col` are 1-based, `col` and `len` count
 /// CHARACTERS (not bytes), so that the marker sits right under UTF-8.
 /// `file` is the number of the source file in the source map of `Diags`
@@ -76,7 +79,32 @@ pub struct Diag {
 /// One source file of the source map.
 struct SourceFileEntry {
     name: String,
-    lines: Vec<String>,
+    text: Text,
+    /// cut on the first look: most runs never show a line
+    lines: OnceCell<Vec<String>>,
+}
+
+enum Text {
+    Here(String),
+    /// read when a message needs it (`recheck/`: the file did not change since the last check)
+    OnDisk(PathBuf),
+}
+
+impl SourceFileEntry {
+    fn new(name: &str, text: Text) -> SourceFileEntry {
+        SourceFileEntry { name: name.to_string(), text, lines: OnceCell::new() }
+    }
+
+    fn lines(&self) -> &[String] {
+        self.lines.get_or_init(|| match &self.text {
+            Text::Here(text) => cut(text),
+            Text::OnDisk(path) => cut(&std::fs::read_to_string(path).unwrap_or_default()),
+        })
+    }
+}
+
+fn cut(text: &str) -> Vec<String> {
+    text.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect()
 }
 
 /// Collects diagnostics for one compilation. Since the module system a
@@ -119,27 +147,29 @@ impl Diags {
     }
 
     pub fn new(file: &str, src: &str) -> Diags {
-        let mut d = Diags {
-            files: Vec::new(),
-            items: Vec::new(),
-            max: 40,
-            probe: false,
-        };
+        let mut d = Diags::nameless();
         d.add_file(file, src);
         d
     }
 
+    /// Without a file yet; the root file has to be added first.
+    pub(crate) fn nameless() -> Diags {
+        Diags { files: Vec::new(), items: Vec::new(), max: 40, probe: false }
+    }
+
     /// Takes one more source file into the map and yields its number.
     pub fn add_file(&mut self, file: &str, src: &str) -> u32 {
-        let id = self.files.len() as u32;
-        self.files.push(SourceFileEntry {
-            name: file.to_string(),
-            lines: src
-                .split('\n')
-                .map(|l| l.trim_end_matches('\r').to_string())
-                .collect(),
-        });
-        id
+        self.push_file(SourceFileEntry::new(file, Text::Here(src.to_string())))
+    }
+
+    /// Like `add_file` for a file whose text is read only when a message shows a line of it.
+    pub(crate) fn add_file_on_disk(&mut self, file: &str) -> u32 {
+        self.push_file(SourceFileEntry::new(file, Text::OnDisk(PathBuf::from(file))))
+    }
+
+    fn push_file(&mut self, file: SourceFileEntry) -> u32 {
+        self.files.push(file);
+        self.files.len() as u32 - 1
     }
 
     /// Name of the source file carrying the number `file`.
@@ -235,7 +265,7 @@ impl Diags {
             return "";
         }
         match self.files.get(file as usize) {
-            Some(f) => f.lines.get((line - 1) as usize).map(|s| s.as_str()).unwrap_or(""),
+            Some(f) => f.lines().get((line - 1) as usize).map(|s| s.as_str()).unwrap_or(""),
             None => "",
         }
     }
@@ -316,7 +346,7 @@ impl Diags {
     /// The `--diag=json` line of one diagnostic of this source map.
     pub(crate) fn json_line(&self, severity: &str, d: &Diag) -> String {
         let file = self.files.get(d.span.file as usize);
-        let lines = file.map(|f| f.lines.as_slice()).unwrap_or_default();
+        let lines = file.map(SourceFileEntry::lines).unwrap_or_default();
         crate::diag_json::diagnostic(severity, d, self.file_name(d.span.file), lines)
     }
 

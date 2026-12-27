@@ -269,7 +269,7 @@ fn quick_reject(src: &str) -> bool {
 }
 
 pub fn expand(src: &str) -> Option<String> {
-    if DISABLED.load(Ordering::Relaxed) || src.contains(KERNEL_MARK) {
+    if DISABLED.load(Ordering::Relaxed) || is_kernel_source(src) {
         return None;
     }
     // HOOK fehlerunionen: `fn main() -> E!()` (errors/entry.rs)
@@ -332,31 +332,52 @@ pub fn expand(src: &str) -> Option<String> {
     Some(out)
 }
 
-pub fn needs_tostr<'a>(sources: impl Iterator<Item = &'a str>) -> bool {
-    if DISABLED.load(Ordering::Relaxed) {
-        return false;
+/// What a file does with the method `to_str`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToStr {
+    Unused,
+    Called,
+    /// It declares the method or imports the module: nothing has to be added.
+    Declared,
+}
+
+pub(crate) fn tostr_in(src: &str) -> ToStr {
+    let aliased = crate::csalias::expand(src);
+    let src = aliased.as_deref().unwrap_or(src);
+    if DISABLED.load(Ordering::Relaxed) || is_kernel_source(src) || !src.contains("to_str") {
+        return ToStr::Unused;
     }
+    let scan = scan_source(src);
+    if scan.declares_to_str_method || scan.imported.iter().any(|x| x == "tostr") {
+        ToStr::Declared
+    } else if scan.calls_to_str_method() {
+        ToStr::Called
+    } else {
+        ToStr::Unused
+    }
+}
+
+pub fn needs_tostr<'a>(sources: impl Iterator<Item = &'a str>) -> bool {
     let mut wanted = false;
     for src in sources {
-        let aliased = crate::csalias::expand(src);
-        let src = aliased.as_deref().unwrap_or(src);
-        if src.contains(KERNEL_MARK) || !src.contains("to_str") {
-            continue;
+        match tostr_in(src) {
+            ToStr::Declared => return false,
+            ToStr::Called => wanted = true,
+            ToStr::Unused => {}
         }
-        let scan = scan_source(src);
-        if scan.declares_to_str_method || scan.imported.iter().any(|x| x == "tostr") {
-            return false;
-        }
-        wanted |= scan.calls_to_str_method();
     }
     wanted
+}
+
+pub(crate) fn is_kernel_source(src: &str) -> bool {
+    src.contains(KERNEL_MARK)
 }
 
 /// Does a hosted program walk anything but a range? Such a loop may walk a text, whose
 /// decoder lives in a module of its own.
 pub(crate) fn walks_sequences<'a>(sources: impl Iterator<Item = &'a str>) -> bool {
     let sources: Vec<&str> = sources.collect();
-    if DISABLED.load(Ordering::Relaxed) || sources.iter().any(|s| s.contains(KERNEL_MARK)) {
+    if DISABLED.load(Ordering::Relaxed) || sources.iter().any(|s| is_kernel_source(s)) {
         return false;
     }
     sources.iter().any(|s| has_sequence_loop(s.as_bytes()))
@@ -437,7 +458,7 @@ pub fn needed_method_modules<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<
     let sources: Vec<&str> = sources.collect();
     // A kernel build is one freestanding unit: its modules need not repeat
     // `profile kernel`, so one marked source keeps std out of the whole build.
-    if sources.iter().any(|s| s.contains(KERNEL_MARK)) {
+    if sources.iter().any(|s| is_kernel_source(s)) {
         return Vec::new();
     }
     for src in sources {

@@ -35,6 +35,12 @@ impl<V> FnMap<V> {
         self.get(name).is_some()
     }
 
+    /// Is there an entry already? For the declaration of a function itself,
+    /// where a miss is no hint that something was left out.
+    pub fn is_taken(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
     pub fn insert(&mut self, name: String, value: V) {
         self.entries.insert(name, value);
     }

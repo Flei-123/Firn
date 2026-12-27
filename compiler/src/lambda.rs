@@ -1200,6 +1200,9 @@ fn walk(cx: &mut Cx, e: &mut Expr, want_ty: Option<&TypeExpr>) {
             let target_sig = method_target_sig(cx, name, args).or_else(|| receiver_sig(cx, name, args));
             let tys: Option<Vec<TypeExpr>> = if inferred.is_some() { inferred } else if target_sig.is_some() { target_sig } else { match crate::impls::method_name(name) {
                 Some(m) => cx.msigs.get(m).and_then(|v| {
+                    if args.iter().any(|a| matches!(a.kind, ExprKind::Lambda(_))) {
+                        crate::recheck::want_full("a closure typed by all methods of one name");
+                    }
                     let c: Vec<&Vec<TypeExpr>> = v.iter().filter(|s| s.len() == args.len()).collect();
                     let first = c.first()?;
                     // all candidates must agree on every fn-typed position

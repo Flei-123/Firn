@@ -3,7 +3,7 @@
 
 use super::codec::{Reader, Writer};
 use crate::diag::Span;
-use crate::fx::HashMap;
+use crate::fx::{HashMap, HashSet};
 use crate::lexer::{TokKind, Token};
 use crate::strings::{LitKind, LitValue};
 
@@ -157,6 +157,24 @@ pub(super) fn read(bytes: &[u8], file: u32, first_line: u32, words: &[String], o
     Some(())
 }
 
+/// Do these tokens name one of `words`, or does `in_text` accept an interpolated text?
+pub(super) fn mention(bytes: &[u8], words: &HashSet<u32>, in_text: &dyn Fn(&str) -> bool) -> Option<bool> {
+    let mut r = Reader::new(bytes);
+    while !r.at_end() {
+        let found = match r.byte()? & !CHARACTER {
+            IDENT => words.contains(&r.small()?),
+            INTERPOLATION => in_text(r.text()?),
+            code => read_kind(code, &[], &mut r).map(|_| false)?,
+        };
+        if found {
+            return Some(true);
+        }
+        // line, column, length
+        (r.signed()?, r.small()?, r.small()?);
+    }
+    Some(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +190,20 @@ mod tests {
         read(&out.bytes, 7, 100, &words.list, &mut back).unwrap();
         let view = |t: &Token| (t.kind.clone(), t.span, t.char_literal);
         assert_eq!(toks.iter().map(view).collect::<Vec<_>>(), back.iter().map(view).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_mention_is_found_everywhere() {
+        let text = "fn a() { let b = 1.5 + 'x' + \"d\" return f\"{c} e\" }";
+        let toks = crate::lexer::lex_file(text, 0, &mut Diags::new("test", text));
+        let (mut words, mut out) = (Words::default(), Writer::default());
+        write(&toks, 1, &mut words, &mut out);
+        let finds = |name: &str| {
+            let numbers = words.list.iter().position(|w| w == name).map(|n| n as u32).into_iter().collect();
+            mention(&out.bytes, &numbers, &|text| super::super::names::is_in_text(text, name)).unwrap()
+        };
+        assert!(finds("a") && finds("b") && finds("c"));
+        assert!(!finds("d") && !finds("x"));
     }
 
     #[test]

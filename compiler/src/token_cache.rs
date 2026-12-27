@@ -42,6 +42,11 @@ fn insert(file: u32, len: usize, hash: u64, tokens: Rc<Vec<Token>>) {
     CACHE.with(|c| c.borrow_mut().insert(file, Entry { len, hash, tokens }));
 }
 
+/// `recheck/`: the next look at file number `file`, given without a text, finds these tokens.
+pub(crate) fn preset(file: u32, tokens: Vec<Token>) {
+    insert(file, 0, content_hash(""), Rc::new(tokens));
+}
+
 /// Like `lex_file`, but remembers error-free results. A run WITH errors is
 /// never stored, so the real diagnostics still come out of the one real run.
 pub fn lex_file_cached(src: &str, file: u32, dg: &mut Diags) -> Rc<Vec<Token>> {

@@ -30,6 +30,13 @@ pub(crate) enum Kind {
     Method,
 }
 
+impl Kind {
+    /// Does only a line break or a `;` part it from the next declaration?
+    pub(crate) fn ends_open(self) -> bool {
+        matches!(self, Kind::Import | Kind::Export | Kind::Profile | Kind::Const | Kind::Static | Kind::Alias)
+    }
+}
+
 /// One declaration. The items of a file, one after the other, are its tokens
 /// without the semicolons between the declarations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +51,8 @@ pub(crate) struct Item {
     /// a `static`. `end` if there is none.
     pub body: usize,
     pub end: usize,
+    /// `const fn`: other declarations may be computed with its body.
+    pub evaluated: bool,
 }
 
 struct Cutter<'a> {
@@ -136,7 +145,7 @@ impl Cutter<'_> {
     }
 
     fn push_with_body(&mut self, kind: Kind, name: String, start: usize, body: usize, end: usize) {
-        self.out.push(Item { kind, name, owner: self.owner.clone(), start, body, end });
+        self.out.push(Item { kind, name, owner: self.owner.clone(), start, body, end, evaluated: false });
         self.pos = end;
     }
 
@@ -251,8 +260,10 @@ impl Cutter<'_> {
         if is_extern {
             self.push(kind, name, start, at + 1);
         } else {
+            let evaluated = (0..word).any(|i| matches!(self.kind(i), TokKind::KwConst));
             let end = self.behind_bracket(at)?;
             self.push_with_body(kind, name, start, at, end);
+            self.out.last_mut()?.evaluated = evaluated;
         }
         Some(())
     }
