@@ -30,7 +30,7 @@ All libs: no native-only calls in model layers, must build for `wasm32-browser`,
 | Vorbis/Ogg | Firn `ton/vorbis*.fi`, `ton/ogg.fi` AND Certus `media/vorbis.fi`, `ogg.fi` | duplicate; keep Firn |
 | FLAC, AAC, Opus (SILK+CELT), WAV | Certus `media/flac.fi`, `aac.fi`, `opus*.fi`/`celt*`/`silk*`, `player.fi` (WAV) | not in Firn; Firn `audio.engine` has `engine_load_wav` only |
 | MP4 / WebM / EBML demux | Certus `media/mp4.fi`, `webm.fi`, `ebml.fi`, `webm_ogg.fi` | not in Firn |
-| H.264 | Certus `media/h264.fi` (9.2k lines, CAVLC+CABAC, I/P/B, no interlace); Firn `cast/h264dec.fi` (244 lines) | Certus one is the real decoder |
+| H.264 | Certus `media/h264.fi` (9.2k lines, CAVLC+CABAC, I/P/B, no interlace); Firn `media/video/h264/*` | lifted into Firn |
 | VP8/VP9 | Firn `media.video.vp8.*`, `vp9.*`, sources `vidvp8`/`vidvp9` (registered in `vidmulti`) | done; VP9: WASM 221/920 KB (fast/safe), 720p inter 226 M instr/frame |
 | AV1 video | Firn `av1` = still image (AVIF) only | GAP (inter frames exist in tables: av1interm; check) |
 | A/V sync + audio out | Certus `media/player.fi` (audio engine), `audio_*.fi` backends; Firn `audio.sink`, `audio.player` | unify on `audio.sink` |
@@ -69,7 +69,7 @@ All libs: no native-only calls in model layers, must build for `wasm32-browser`,
 | `lib/media/video/sync.fi` | pure model `sync_decide(frame_pts, clock_us, early, late)` -> SHOW / WAIT / DROP, driven by the audio clock (`lib/media/clock.fi`) |
 | `lib/media/video/h264/*.fi` | H.264 decoder (CAVLC+CABAC, I/P/B, 8x8, weighted, direct, multi-slice, cropping; no interlace) split into 28 modules; public API in `params` (`H264`, `h264_new`), `nal` (`h264_config_avcc/decode/flush/output/reset`), `pics` (`h264_free`), `types` (`Frame`) |
 
-Division with `lib/cast/h264dec.fi` (244 lines): the cast decoder is the tiny baseline-only decoder paired with `cast/h264enc` (RTP/RTSP round trip tests). It stays; real files (any profile, B-frames) go through `media.video.vidsource`. Pointing cast at the lifted decoder is a roadmap item.
+The encoder counterpart is `media.video.h264enc`; its round trip tests use this decoder.
 
 Lifted from Certus `lib/media/h264.fi` (9.2k lines): the helper threads (deblock/recon, futex), the breath hook and `thr.*` were removed (single thread, no platform dependency), so it builds for `wasm32-browser`; comments stripped; code tables in `h264/tables.fi`.
 

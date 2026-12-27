@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MPL-2.0
+// encode <frames.bgra> <w> <h> <fps> <kbps> <threads> <out.h264> <out.yuv>
+// Encodes raw BGRA pictures and dumps what the encoder believes the decoder shows.
+import std.rt
+import std.time
+import jobs.jobs
+import media.video.h264enc.h264enc
+
+fn __thread_work(kind: u64, arg: u64) -> u64 {
+    if kind == jobs.WORKER_KIND { return jobs.worker_main(arg) }
+    return 0
+}
+
+fn number(p: u64) -> usize {
+    var v: usize = 0
+    var i: usize = 0
+    while rt.ld8(p, i) >= 48 as u8 && rt.ld8(p, i) <= 57 as u8 {
+        v = v * 10 + (rt.ld8(p, i) - 48 as u8) as usize
+        i = i + 1
+    }
+    return v
+}
+
+fn field(line: *mut rt.Buf, name: str, v: u64) {
+    unsafe { rt.buf_push_bytes(line, name.p as u64, name.n) }
+    rt.buf_push_dec_u64(line, v)
+}
+
+fn push_plane(out: *mut rt.Buf, p: u64, stride: usize, w: usize, h: usize) {
+    var y: usize = 0
+    while y < h {
+        rt.buf_push_bytes(out, p + (y * stride) as u64, w)
+        y = y + 1
+    }
+}
+
+fn dump_picture(e: *mut h264enc.Encoder, w: usize, h: usize, out: *mut rt.Buf) {
+    var pw: usize = 0
+    var ph: usize = 0
+    var y: u64 = 0
+    var u: u64 = 0
+    var v: u64 = 0
+    h264enc.enc_picture(e, &pw, &ph, &y, &u, &v)
+    push_plane(out, y, pw, w, h)
+    push_plane(out, u, pw / 2, w / 2, h / 2)
+    push_plane(out, v, pw / 2, w / 2, h / 2)
+}
+
+fn main(start: u64) -> i32 {
+    if rt.arg_count(start) < 9 { return 2 }
+    let w: usize = number(rt.arg_ptr(start, 2))
+    let h: usize = number(rt.arg_ptr(start, 3))
+    let fps: usize = number(rt.arg_ptr(start, 4))
+    var data: rt.Buf = rt.buf_new()
+    if !rt.read_file(rt.arg_ptr(start, 1), &data) { return 3 }
+    var pool: jobs.Jobs = jobs.create(number(rt.arg_ptr(start, 6)) as u64)
+    var e: h264enc.Encoder = h264enc.enc_new(w, h, fps as u32, number(rt.arg_ptr(start, 5)) as u32)
+    if jobs.worker_count(&pool) > 0 { unsafe { h264enc.enc_set_jobs(&e, (&pool) as u64) } }
+    var stream: rt.Buf = rt.buf_new()
+    var shown: rt.Buf = rt.buf_new()
+    var au: rt.Buf = rt.buf_new()
+    let bytes: usize = w * h * 4
+    var i: usize = 0
+    while (i + 1) * bytes <= data.len {
+        let t0: u64 = time.monotonic_ns()
+        let kind: u32 = h264enc.enc_encode(&e, data.ptr + (i * bytes) as u64, w * 4, h264enc.PX_BGRA, 1000 / fps as u64, &au)
+        let us: u64 = (time.monotonic_ns() - t0) / 1000
+        var line: rt.Buf = rt.buf_new()
+        field(&line, "frame=", i as u64)
+        field(&line, " kind=", kind as u64)
+        field(&line, " us=", us)
+        field(&line, " bytes=", au.len as u64)
+        field(&line, " qp=", h264enc.enc_last_qp(&e) as u64)
+        field(&line, " changed=", h264enc.enc_last_changed(&e) as u64)
+        rt.buf_push(&line, 10 as u8)
+        rt.write_everything(1, line.ptr, line.len)
+        rt.buf_free(&line)
+        if kind != h264enc.EN_NONE {
+            rt.buf_push_bytes(&stream, au.ptr, au.len)
+            dump_picture(&e, w, h, &shown)
+        }
+        i = i + 1
+    }
+    let ok: bool = rt.write_file(rt.arg_ptr(start, 7), stream.ptr, stream.len) && rt.write_file(rt.arg_ptr(start, 8), shown.ptr, shown.len)
+    jobs.destroy(&pool)
+    if ok { return 0 }
+    return 4
+}

@@ -2406,6 +2406,18 @@ else
     grep -E 'FAIL|seed' "$WORK/contracts.log" | head -10 | sed 's/^/   /' || true
 fi
 
+echo "== 156. H.264 encoder: every clip decoded by ffmpeg is bit-identical to the encoder's own picture (tools/h264enc/check.sh, tools/cast/check.sh) =="
+if ! command -v ffmpeg >/dev/null 2>&1 || ! python3 -c 'import PIL' 2>/dev/null; then
+    ok
+    echo "   SKIP (ffmpeg or python3-pil missing)"
+elif FIRNC="$FIRNC" bash tools/h264enc/check.sh > "$WORK/h264enc.log" 2>&1 && FIRNC="$FIRNC" bash tools/cast/check.sh >> "$WORK/h264enc.log" 2>&1; then
+    ok
+    tail -2 "$WORK/h264enc.log" | sed 's/^/   /'
+else
+    bad "tools/h264enc/check.sh or tools/cast/check.sh failed (see .test-work/h264enc.log)"
+    tail -12 "$WORK/h264enc.log" | sed 's/^/   /' || true
+fi
+
 TOTAL=$((PASS + FAIL))
 echo
 if [ "$FAIL" -eq 0 ]; then

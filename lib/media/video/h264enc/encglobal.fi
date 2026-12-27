@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: MPL-2.0
+// Movement of whole areas between two pictures: scrolling (hash of pixel rows, any distance)
+// and dragged windows (coarse search of a few sample blocks).
+import std.rt
+import media.video.h264enc.encstate
+import media.video.h264enc.encpix
+
+export { find_global }
+
+const STRIPS: usize = 8
+const TABLE: usize = 8192
+const AMBIGUOUS: u32 = 65535
+const MIN_VOTES: u32 = 12
+const MIN_CHANGED: usize = 12
+const SAMPLES: usize = 8
+const DRAG_X: i32 = 192
+const DRAG_Y: i32 = 128
+const WINDOW: usize = 8
+const HASH_MUL: u64 = 11400714819323198485
+
+fn row_hash(p: u64, n: usize) -> u64 {
+    var h: u64 = 1469598103934665603
+    var i: usize = 0
+    while i < n {
+        h = (h ^ rt.ld64(p + i as u64, 0)) *% HASH_MUL
+        h = h ^ (h >> 29)
+        i = i + 8
+    }
+    return h
+}
+
+fn strip_width(e: *mut encstate.Enc) -> usize {
+    unsafe { return ((*e).mbw / STRIPS) * 16 }
+}
+
+fn row_changed(e: *mut encstate.Enc, mby: usize) -> bool {
+    unsafe {
+        var x: usize = 0
+        while x < (*e).mbw {
+            if encstate.flag_get(e, mby * (*e).mbw + x, encstate.F_CHANGED) { return true }
+            x = x + 1
+        }
+        return false
+    }
+}
+
+fn update_hashes(e: *mut encstate.Enc) {
+    unsafe {
+        let width: usize = strip_width(e)
+        var y: usize = 0
+        while y < (*e).ph {
+            if (y & 15) == 0 && !row_changed(e, y / 16) {
+                y = y + 16
+            } else {
+                var s: usize = 0
+                while s < STRIPS {
+                    let p: u64 = (*e).cur.y.ptr + (y * (*e).pw + s * width) as u64
+                    rt.st64((*e).hashes.ptr, y * STRIPS + s, row_hash(p, width))
+                    s = s + 1
+                }
+                y = y + 1
+            }
+        }
+    }
+}
+
+fn hash_at(b: *mut rt.Buf, y: usize, s: usize) -> u64 {
+    unsafe { return rt.ld64((*b).ptr, y * STRIPS + s) }
+}
+
+// Hash of WINDOW rows from y on: single rows repeat within letters and lines, eight in a row hardly do.
+fn window_at(b: *mut rt.Buf, y: usize, s: usize) -> u64 {
+    var h: u64 = 0
+    var k: usize = 0
+    while k < WINDOW {
+        h = (h ^ hash_at(b, y + k, s)) *% HASH_MUL
+        h = h ^ (h >> 31)
+        k = k + 1
+    }
+    return h
+}
+
+// Windows are entered by hash; a hash that occurs twice (blank areas) says nothing about movement.
+fn index_strip(e: *mut encstate.Enc, s: usize, table: u64) {
+    unsafe {
+        rt.mem_set(table, 0 as u8, TABLE * 16)
+        var y: usize = 0
+        while y + WINDOW <= (*e).ph {
+            let h: u64 = window_at(&(*e).old_hashes, y, s)
+            var k: usize = (h as usize) & (TABLE - 1)
+            while rt.ld32(table, k * 4 + 2) != 0 as u32 && rt.ld64(table, k * 2) != h {
+                k = (k + 1) & (TABLE - 1)
+            }
+            if rt.ld32(table, k * 4 + 2) == 0 as u32 {
+                rt.st64(table, k * 2, h)
+                rt.st32(table, k * 4 + 2, y as u32 + 1 as u32)
+            } else {
+                rt.st32(table, k * 4 + 2, AMBIGUOUS)
+            }
+            y = y + 1
+        }
+    }
+}
+
+fn vote_strip(e: *mut encstate.Enc, s: usize, table: u64, votes: u64) {
+    unsafe {
+        var y: usize = 0
+        while y + WINDOW <= (*e).ph {
+            let h: u64 = window_at(&(*e).hashes, y, s)
+            if h != window_at(&(*e).old_hashes, y, s) {
+                var k: usize = (h as usize) & (TABLE - 1)
+                while rt.ld32(table, k * 4 + 2) != 0 as u32 && rt.ld64(table, k * 2) != h {
+                    k = (k + 1) & (TABLE - 1)
+                }
+                let v: u32 = rt.ld32(table, k * 4 + 2)
+                if v != 0 as u32 && v != AMBIGUOUS {
+                    let slot: usize = (v as usize - 1 + (*e).ph) - y
+                    rt.st32(votes, slot, rt.ld32(votes, slot) + 1 as u32)
+                }
+            }
+            y = y + 1
+        }
+    }
+}
+
+fn add_global(e: *mut encstate.Enc, x: i32, y: i32) {
+    unsafe {
+        var i: usize = 0
+        while i < (*e).nglobal {
+            if (*e).gx[i] == x && (*e).gy[i] == y { return }
+            i = i + 1
+        }
+        if (*e).nglobal < encstate.MAX_GLOBAL {
+            (*e).gx[(*e).nglobal] = x
+            (*e).gy[(*e).nglobal] = y
+            (*e).nglobal = (*e).nglobal + 1
+        }
+    }
+}
+
+fn find_scroll(e: *mut encstate.Enc) {
+    unsafe {
+        let slots: usize = (*e).ph * 2
+        var mem: rt.Buf = rt.buf_new()
+        rt.buf_reserve_or_die(&mem, TABLE * 16 + slots * 4)
+        let votes: u64 = mem.ptr + (TABLE * 16) as u64
+        rt.mem_set(votes, 0 as u8, slots * 4)
+        var s: usize = 0
+        while s < STRIPS {
+            index_strip(e, s, mem.ptr)
+            vote_strip(e, s, mem.ptr, votes)
+            s = s + 1
+        }
+        var round: usize = 0
+        while round < 3 {
+            var top: usize = 0
+            var i: usize = 1
+            while i < slots {
+                if rt.ld32(votes, i) > rt.ld32(votes, top) { top = i }
+                i = i + 1
+            }
+            if rt.ld32(votes, top) >= MIN_VOTES {
+                add_global(e, 0, top as i32 - (*e).ph as i32)
+                rt.st32(votes, top, 0 as u32)
+            }
+            round = round + 1
+        }
+        rt.buf_free(&mem)
+    }
+}
+
+// A row of eight samples inside the block that is not one flat colour, 16 * 9 if there is none.
+fn textured_spot(p: u64, stride: u64) -> usize {
+    var r: usize = 0
+    while r < 16 {
+        var c: usize = 0
+        while c < 9 {
+            let v: u64 = rt.ld64(p + r as u64 * stride + c as u64, 0)
+            if v != (v & 255) *% 72340172838076673 { return r * 9 + c }
+            c = c + 4
+        }
+        r = r + 1
+    }
+    return 16 * 9
+}
+
+// Moved pixels are identical in the source, so one exact look-up of eight samples per position
+// replaces a search by similarity; a hit is confirmed on the whole block.
+fn find_drag(e: *mut encstate.Enc, mbx: usize, mby: usize) -> bool {
+    unsafe {
+        let s: u64 = (*e).pw as u64
+        let bx: i32 = mbx as i32 * 16
+        let by: i32 = mby as i32 * 16
+        let here: u64 = (*e).cur.y.ptr + by as u64 * s + bx as u64
+        let spot: usize = textured_spot(here, s)
+        if spot == 16 * 9 { return false }
+        let shift: u64 = (spot / 9) as u64 * s + (spot % 9) as u64
+        let key: u64 = rt.ld64(here + shift, 0)
+        let x0: i32 = clamp(bx - DRAG_X, 0, (*e).pw as i32 - 16)
+        let x1: i32 = clamp(bx + DRAG_X, 0, (*e).pw as i32 - 16)
+        var y: i32 = clamp(by - DRAG_Y, 0, (*e).ph as i32 - 16)
+        let y1: i32 = clamp(by + DRAG_Y, 0, (*e).ph as i32 - 16)
+        while y <= y1 {
+            let row: u64 = (*e).old.y.ptr + y as u64 * s
+            var p: u64 = row + x0 as u64
+            let end: u64 = row + x1 as u64
+            while p <= end {
+                if rt.ld64(p + shift, 0) == key {
+                    if encpix.sad16(here, s, p, s, 1 as u32) == 0 as u32 {
+                        add_global(e, (p - row) as i32 - bx, y - by)
+                        return true
+                    }
+                }
+                p = p + 1
+            }
+            y = y + 1
+        }
+        return false
+    }
+}
+
+fn clamp(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+fn sample_drags(e: *mut encstate.Enc, changed: usize) {
+    unsafe {
+        let stride: usize = changed / SAMPLES + 1
+        var found: usize = 0
+        var seen: usize = 0
+        var mb: usize = 0
+        while mb < (*e).mbw * (*e).mbh && found < 2 {
+            if encstate.flag_get(e, mb, encstate.F_CHANGED) {
+                if seen % stride == stride / 2 && find_drag(e, mb % (*e).mbw, mb / (*e).mbw) { found = found + 1 }
+                seen = seen + 1
+            }
+            mb = mb + 1
+        }
+    }
+}
+
+// Needs `cur` complete and the F_CHANGED flags set.
+fn find_global(e: *mut encstate.Enc, changed: usize) {
+    unsafe {
+        (*e).nglobal = 0
+        if strip_width(e) == 0 { return }
+        if (*e).idr {
+            update_hashes(e)
+        } else {
+            if changed == 0 { return }
+            update_hashes(e)
+            if changed >= MIN_CHANGED {
+                find_scroll(e)
+                if (*e).nglobal == 0 { sample_drags(e, changed) }
+            }
+        }
+        rt.mem_copy((*e).old_hashes.ptr, (*e).hashes.ptr, (*e).ph * STRIPS * 8)
+    }
+}

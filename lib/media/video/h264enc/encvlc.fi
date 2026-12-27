@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MPL-2.0
+// CAVLC writer (H.264 9.2): one block of quantised levels in raster order -> bits.
+import std.rt
+import media.video.h264enc.encmem
+import media.video.h264.tables as h264_tables
+import media.video.h264enc.encbits
+
+export { SCAN_FULL, SCAN_AC, SCAN_CHROMA_DC, write_block }
+
+const SCAN_FULL: u32 = 0
+const SCAN_AC: u32 = 1
+const SCAN_CHROMA_DC: u32 = 2
+
+const ESCAPE_LIMIT: i32 = 4095
+
+struct Runs {
+    level: [i32; 16],
+    run: [u32; 16],
+    total: usize,
+    zeros: u32,
+}
+
+fn collect(level: u64, mask: u32, scan: u32, r: *mut Runs) {
+    unsafe {
+        var first: usize = 0
+        var last: usize = 16
+        if scan == SCAN_AC { first = 1 }
+        if scan == SCAN_CHROMA_DC { last = 4 }
+        (*r).total = 0
+        (*r).zeros = 0 as u32
+        let zz: u64 = h264_tables.h264_zz4_addr()
+        var k: usize = last
+        var gap: u32 = 0 as u32
+        while k > first {
+            k = k - 1
+            var pos: usize = k
+            if scan != SCAN_CHROMA_DC { pos = rt.ld8(zz, k) as usize }
+            if ((mask >> pos as u32) & 1 as u32) != 0 as u32 {
+                let n: usize = (*r).total
+                if n > 0 { (*r).run[n - 1] = gap }
+                gap = 0 as u32
+                (*r).level[n] = encmem.load_s16(level, pos)
+                (*r).total = n + 1
+            } else if (*r).total > 0 {
+                gap = gap + 1 as u32
+                (*r).zeros = (*r).zeros + 1 as u32
+            }
+        }
+    }
+}
+
+fn token_table(nc: u32) -> usize {
+    if nc < 2 as u32 { return 0 }
+    if nc < 4 as u32 { return 68 }
+    if nc < 8 as u32 { return 136 }
+    return 204
+}
+
+fn write_token(b: *mut encbits.Bits, scan: u32, nc: u32, total: usize, ones: usize) {
+    if scan == SCAN_CHROMA_DC {
+        let i: usize = total * 4 + ones
+        encbits.put(b, h264_tables.h264_cdc_token_bits(i) as u32, h264_tables.h264_cdc_token_len(i) as u32)
+        return
+    }
+    let j: usize = token_table(nc) + total * 4 + ones
+    encbits.put(b, h264_tables.h264_coeff_token_bits(j) as u32, h264_tables.h264_coeff_token_len(j) as u32)
+}
+
+fn write_level(b: *mut encbits.Bits, code: i32, suffix: u32) {
+    if suffix == 0 as u32 {
+        if code < 14 {
+            encbits.put(b, 1 as u32, code as u32 + 1 as u32)
+        } else if code < 30 {
+            encbits.put(b, 16 as u32 | (code - 14) as u32, 19 as u32)
+        } else {
+            encbits.put(b, 4096 as u32 | (code - 30) as u32, 28 as u32)
+        }
+        return
+    }
+    let limit: i32 = 15 << suffix
+    if code < limit {
+        let one: u32 = (1 as u32) << suffix
+        encbits.put(b, one | (code as u32 & (one - 1 as u32)), ((code as u32) >> suffix) + 1 as u32 + suffix)
+    } else {
+        encbits.put(b, 4096 as u32 | (code - limit) as u32, 28 as u32)
+    }
+}
+
+fn write_levels(b: *mut encbits.Bits, r: *mut Runs, ones: usize) {
+    unsafe {
+        var suffix: u32 = 0 as u32
+        if (*r).total > 10 && ones < 3 { suffix = 1 as u32 }
+        var i: usize = ones
+        while i < (*r).total {
+            let v: i32 = (*r).level[i]
+            var code: i32 = 2 * v - 2
+            var mag: i32 = v
+            if v < 0 {
+                code = -2 * v - 1
+                mag = -v
+            }
+            if i == ones && ones < 3 { code = code - 2 }
+            if code > ESCAPE_LIMIT { code = ESCAPE_LIMIT }
+            write_level(b, code, suffix)
+            if suffix == 0 as u32 { suffix = 1 as u32 }
+            if mag > (3 << (suffix - 1 as u32)) && suffix < 6 as u32 { suffix = suffix + 1 as u32 }
+            i = i + 1
+        }
+    }
+}
+
+fn write_runs(b: *mut encbits.Bits, r: *mut Runs) {
+    unsafe {
+        var left: u32 = (*r).zeros
+        var i: usize = 0
+        while i + 1 < (*r).total && left > 0 as u32 {
+            var row: usize = 6
+            if left < 7 as u32 { row = left as usize - 1 }
+            let k: usize = row * 16 + (*r).run[i] as usize
+            encbits.put(b, h264_tables.h264_run_bits(k) as u32, h264_tables.h264_run_len(k) as u32)
+            left = left - (*r).run[i]
+            i = i + 1
+        }
+    }
+}
+
+fn write_zeros(b: *mut encbits.Bits, scan: u32, total: usize, zeros: u32) {
+    if scan == SCAN_CHROMA_DC {
+        if total < 4 {
+            let i: usize = (total - 1) * 4 + zeros as usize
+            encbits.put(b, h264_tables.h264_cdc_zeros_bits(i) as u32, h264_tables.h264_cdc_zeros_len(i) as u32)
+        }
+        return
+    }
+    var maxn: usize = 16
+    if scan == SCAN_AC { maxn = 15 }
+    if total < maxn {
+        let j: usize = (total - 1) * 16 + zeros as usize
+        encbits.put(b, h264_tables.h264_total_zeros_bits(j) as u32, h264_tables.h264_total_zeros_len(j) as u32)
+    }
+}
+
+// mask: bit i set = raster level i is not zero. Returns the number of coded coefficients.
+fn write_block(b: *mut encbits.Bits, level: u64, mask: u32, scan: u32, nc: u32) -> u32 {
+    if mask == 0 as u32 {
+        write_token(b, scan, nc, 0, 0)
+        return 0 as u32
+    }
+    var r: Runs = Runs { level: [0; 16], run: [0 as u32; 16], total: 0, zeros: 0 as u32 }
+    collect(level, mask, scan, &r)
+    var ones: usize = 0
+    while ones < 3 && ones < r.total && (r.level[ones] == 1 || r.level[ones] == -1) {
+        ones = ones + 1
+    }
+    write_token(b, scan, nc, r.total, ones)
+    var i: usize = 0
+    while i < ones {
+        var s: u32 = 0 as u32
+        if r.level[i] < 0 { s = 1 as u32 }
+        encbits.put1(b, s)
+        i = i + 1
+    }
+    write_levels(b, &r, ones)
+    write_zeros(b, scan, r.total, r.zeros)
+    write_runs(b, &r)
+    return r.total as u32
+}

@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MPL-2.0
+// Rate control for live screens: a leaky bucket decides how many bits a picture may take, a
+// learned bits-per-cost factor turns that into a QP before the picture is coded.
+import media.video.h264enc.enctab
+
+export { Rate, rate_new, rate_set, rate_tick, choose_qp, refine_room, rate_done }
+
+const QP_BEST: u32 = 20
+const QP_WORST: u32 = 42
+const BURST_MS: u64 = 250
+const FACTOR_ONE: u64 = 256
+const FACTOR_START: u64 = 384
+const FACTOR_MIN: u64 = 32
+const FACTOR_MAX: u64 = 4096
+const MIN_COST_TO_LEARN: u64 = 20000
+
+struct Rate {
+    kbps: u64,
+    fps: u64,
+    debt: u64,
+    factor: u64,
+}
+
+fn rate_new(kbps: u32, fps: u32) -> Rate {
+    return Rate { kbps: kbps as u64, fps: fps as u64, debt: 0, factor: FACTOR_START }
+}
+
+fn rate_set(r: *mut Rate, kbps: u32, fps: u32) {
+    unsafe {
+        (*r).kbps = kbps as u64
+        (*r).fps = fps as u64
+    }
+}
+
+// kbit/s = bit/ms.
+fn rate_tick(r: *mut Rate, elapsed_ms: u64) {
+    unsafe {
+        let paid: u64 = (*r).kbps * elapsed_ms
+        if paid >= (*r).debt { (*r).debt = 0 } else { (*r).debt = (*r).debt - paid }
+    }
+}
+
+fn allowed_bits(r: *mut Rate) -> u64 {
+    unsafe {
+        let burst: u64 = (*r).kbps * BURST_MS
+        let floor: u64 = (*r).kbps * 1000 / (*r).fps / 2
+        if burst > (*r).debt + floor { return burst - (*r).debt }
+        return floor
+    }
+}
+
+fn estimate(r: *mut Rate, cost: u64, qp: u32) -> u64 {
+    unsafe { return cost * 16 / enctab.qstep_x16(qp) as u64 * (*r).factor / FACTOR_ONE }
+}
+
+fn choose_qp(r: *mut Rate, cost: u64) -> u32 {
+    let room: u64 = allowed_bits(r)
+    var qp: u32 = QP_BEST
+    while qp < QP_WORST && estimate(r, cost, qp) > room {
+        qp = qp + 1 as u32
+    }
+    return qp
+}
+
+// Bits left for sharpening static areas: half the bucket, so a sudden change still fits.
+fn refine_room(r: *mut Rate, cost: u64, qp: u32) -> u64 {
+    unsafe {
+        let used: u64 = (*r).debt + estimate(r, cost, qp)
+        let half: u64 = (*r).kbps * BURST_MS / 2
+        if used >= half { return 0 }
+        return half - used
+    }
+}
+
+fn rate_done(r: *mut Rate, bits: u64, refine_bits: u64, cost: u64, qp: u32) {
+    unsafe {
+        (*r).debt = (*r).debt + bits
+        if cost < MIN_COST_TO_LEARN || bits < refine_bits { return }
+        var f: u64 = (bits - refine_bits) * FACTOR_ONE * enctab.qstep_x16(qp) as u64 / (cost * 16)
+        if f < FACTOR_MIN { f = FACTOR_MIN }
+        if f > FACTOR_MAX { f = FACTOR_MAX }
+        (*r).factor = ((*r).factor * 3 + f) / 4
+    }
+}

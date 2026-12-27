@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MPL-2.0
+// Intra 4x4 macroblocks: every block picks one of nine directions from its own neighbours.
+// Text and thin lines need this; a 16x16 prediction leaves all of them in the residual.
+import std.rt
+import media.video.h264enc.enctab
+import media.video.h264enc.encbits
+import media.video.h264enc.encvlc
+import media.video.h264enc.encpix
+import media.video.h264enc.encdct
+import media.video.h264enc.encintra
+import media.video.h264enc.encresid
+import media.video.h264enc.encpos
+import media.video.h264enc.encstate
+
+export { build_i4, write_i4 }
+
+const MODE_COST: u32 = 4
+const GOOD_ENOUGH: u32 = 24
+const S_BEST: u64 = encresid.S_TMP
+const S_TRY: u64 = encresid.S_TMP + 16
+const S_OUT: u64 = encresid.S_TMP + 64
+const S_CODE: u64 = encresid.S_TMP + 128
+const KEEP_PREDICTED: u8 = 255
+
+fn smaller(a: u8, b: u8) -> u32 {
+    if a < b { return a as u32 }
+    return b as u32
+}
+
+// Mode the decoder expects for a block: the smaller one of left and top.
+fn expected_mode(e: *mut encstate.Enc, b: *mut encpos.Mb, r: usize) -> u32 {
+    unsafe {
+        if ((r & 3) == 0 && !(*b).left) || (r < 4 && !(*b).top) { return encintra.I4_DC }
+        let own: u64 = (*e).modes.ptr + ((*b).i * 16) as u64
+        var a: u8 = 0 as u8
+        var t: u8 = 0 as u8
+        if (r & 3) != 0 {
+            a = rt.ld8(own, r - 1)
+        } else {
+            a = rt.ld8(own - 16, r + 3)
+        }
+        if r >= 4 {
+            t = rt.ld8(own, r - 4)
+        } else {
+            t = rt.ld8(own - ((*e).mbw * 16) as u64, r + 12)
+        }
+        return smaller(a, t)
+    }
+}
+
+// Whether the four samples right above are already decoded.
+fn right_known(e: *mut encstate.Enc, b: *mut encpos.Mb, r: usize) -> bool {
+    unsafe {
+        if r == 3 { return (*b).top && (*b).x + 1 < (*e).mbw }
+        if r < 3 { return (*b).top }
+        return r != 5 && r != 7 && r != 11 && r != 13 && r != 15
+    }
+}
+
+fn pick(b: *mut encpos.Mb, r: usize, right: bool, expected: u32, weight: u32, src: u64, dst: u64) -> encpos.Choice {
+    unsafe {
+        let left: bool = (*b).left || (r & 3) != 0
+        let top: bool = (*b).top || r > 3
+        let edge: encintra.Edge4 = encintra.edge4_load(dst, (*b).luma.ds, left, top, left && top, right)
+        var best: encpos.Choice = encpos.Choice { mode: encintra.I4_DC, cost: 4294967295 as u32 }
+        let m: u64 = (*b).m
+        var mode: u32 = 0 as u32
+        while mode < encintra.I4_MODES {
+            if encintra.edge4_usable(&edge, mode) {
+                encintra.pred4(&edge, mode, m + S_TRY)
+                var c: u32 = encpix.sad4x4(src, (*b).luma.ss, m + S_TRY)
+                if mode != expected { c = c + MODE_COST * weight }
+                if c < best.cost {
+                    best.mode = mode
+                    best.cost = c
+                    rt.mem_copy(m + S_BEST, m + S_TRY, 16)
+                }
+            }
+            mode = mode + 1 as u32
+            if mode > encintra.I4_DC && best.cost < GOOD_ENOUGH { mode = encintra.I4_MODES }
+        }
+        return best
+    }
+}
+
+fn mode_code(mode: u32, expected: u32) -> u8 {
+    if mode == expected { return KEEP_PREDICTED }
+    if mode < expected { return mode as u8 }
+    return (mode - 1 as u32) as u8
+}
+
+// The transform works on pairs; the second half lands in scratch and is dropped.
+fn rebuild_one(m: u64, r: usize, nz: u32, dq: u64, dst: u64, ds: u64) {
+    var from: u64 = m + S_BEST
+    var step: u64 = 4
+    if nz != 0 as u32 {
+        let c: u64 = m + encresid.S_COEF + r as u64 * 32
+        encdct.dequant_block(m + encresid.S_LEVEL + r as u64 * 32, c, dq)
+        encdct.add_pair(c, m + S_BEST, 4, m + S_OUT, 8)
+        from = m + S_OUT
+        step = 8
+    }
+    var y: u64 = 0
+    while y < 4 {
+        rt.st32(dst + y * ds, 0, rt.ld32(from + y * step, 0))
+        y = y + 1
+    }
+}
+
+// Chooses, quantises and rebuilds all blocks. Gives up (returns 255) once the cost passes `limit`.
+fn build_i4(e: *mut encstate.Enc, b: *mut encpos.Mb, qp: u32, limit: u32) -> u32 {
+    unsafe {
+        let m: u64 = (*b).m
+        let weight: u32 = enctab.lambda_of(qp)
+        let mf: u64 = enctab.qt_mf(&(*e).tab, qp)
+        let bias: u64 = enctab.qt_bias_intra(&(*e).tab, qp)
+        let dq: u64 = enctab.qt_dq(&(*e).tab, qp)
+        var cbp: u32 = 0 as u32
+        var total: u32 = 0 as u32
+        var i: usize = 0
+        while i < 16 {
+            let r: usize = encresid.block_raster(i)
+            let ox: u64 = (r as u64 & 3) * 4
+            let oy: u64 = (r as u64 >> 2) * 4
+            let src: u64 = (*b).luma.src + oy * (*b).luma.ss + ox
+            let dst: u64 = (*b).luma.dst + oy * (*b).luma.ds + ox
+            let expected: u32 = expected_mode(e, b, r)
+            let c: encpos.Choice = pick(b, r, right_known(e, b, r), expected, weight, src, dst)
+            total = total + c.cost
+            if total > limit { return 255 as u32 }
+            rt.st8((*e).modes.ptr, (*b).i * 16 + r, c.mode as u8)
+            rt.st8(m + S_CODE, i, mode_code(c.mode, expected))
+            let nz: u32 = encresid.quant_one(m, r, src, (*b).luma.ss, m + S_BEST, 4, mf, bias)
+            if nz != 0 as u32 { cbp = cbp | (1 as u32) << (i as u32 >> 2) }
+            rebuild_one(m, r, nz, dq, dst, (*b).luma.ds)
+            i = i + 1
+        }
+        return cbp
+    }
+}
+
+// Writes the macroblock build_i4 has prepared.
+fn write_i4(e: *mut encstate.Enc, s: *mut encstate.Slice, b: *mut encpos.Mb, cl: u32, qp: u32) {
+    unsafe {
+        let m: u64 = (*b).m
+        let out: *mut encbits.Bits = &(*s).bits
+        encpos.predict_chroma(b)
+        encresid.nz_clear((*b).nz)
+        let cc: u32 = encpos.chroma_both(e, b, qp, true)
+        encpos.write_skip_run(e, s)
+        encbits.ue(out, encpos.intra_type_offset(e))
+        var i: usize = 0
+        while i < 16 {
+            let code: u8 = rt.ld8(m + S_CODE, i)
+            if code == KEEP_PREDICTED {
+                encbits.put1(out, 1 as u32)
+            } else {
+                encbits.put(out, code as u32, 4 as u32)
+            }
+            i = i + 1
+        }
+        encbits.ue(out, encpos.CHROMA_DC_MODE)
+        let cbp: u32 = cl | (cc << 4)
+        encbits.ue(out, enctab.cbp_code_intra(&(*e).tab, cbp))
+        if cbp != 0 as u32 {
+            encpos.write_qp_delta(s, qp)
+            encresid.write_luma(out, m, cl, encvlc.SCAN_FULL, (*b).nz, (*b).nzrow, (*b).left, (*b).top)
+            encresid.write_chroma(out, m, cc, (*b).nz, (*b).nzrow, (*b).left, (*b).top)
+        }
+        encpos.mark(e, b, encstate.T_I4, 0, 0)
+        encpos.rebuild_chroma(e, b, qp, cc)
+    }
+}

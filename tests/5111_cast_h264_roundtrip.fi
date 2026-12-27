@@ -1,120 +1,186 @@
 // expect_exit: 0
 // SPDX-License-Identifier: MPL-2.0
+// Screen encoder against the independent decoder: every picture must decode to exactly the
+// encoder's own reconstruction, and the cheap cases (nothing, typing, scrolling) must stay cheap.
 import std.rt
-import cast.h264enc
-import cast.h264dec
-import cast.nal
-import cast.yuv
+import jobs.jobs
+import h264check.h264check
+import media.video.h264enc.h264enc
 
-const W: usize = 100
-const H: usize = 62
+const W: usize = 306
+const H: usize = 222
+const STEP_MS: u64 = 33
 
-fn paint(pix: u64, frame: usize, box_x: usize) {
+fn __thread_work(kind: u64, arg: u64) -> u64 {
+    if kind == jobs.WORKER_KIND { return jobs.worker_main(arg) }
+    return 0
+}
+
+fn mix(a: usize, b: usize) -> usize {
+    var v: u64 = (a as u64 *% 2654435761) ^ (b as u64 *% 40503)
+    v = (v ^ (v >> 15)) *% 2246822519
+    return ((v >> 8) & 255) as usize
+}
+
+fn set_px(pix: u64, x: usize, y: usize, r: usize, g: usize, b: usize) {
+    rt.st32(pix, y * W + x, (b | (g << 8) | (r << 16) | 4278190080) as u32)
+}
+
+// Glyph-like blocks on a light page; `top` scrolls the content.
+fn page(pix: u64, top: usize) {
     var y: usize = 0
     while y < H {
         var x: usize = 0
         while x < W {
-            let o: usize = (y * W + x) * 4
-            var r: u8 = ((x * 255) / W) as u8
-            var g: u8 = ((y * 255) / H) as u8
-            var b: u8 = 40 as u8
-            if x >= box_x && x < box_x + 20 && y >= 10 && y < 30 {
-                r = 250 as u8
-                g = (frame * 20) as u8
-                b = 10 as u8
-            }
-            rt.st8(pix, o, b)
-            rt.st8(pix, o + 1, g)
-            rt.st8(pix, o + 2, r)
-            rt.st8(pix, o + 3, 255 as u8)
+            let row: usize = (y + top) / 3
+            var v: usize = 245
+            if row % 6 < 4 && x > 12 && mix(x / 3, row) > 150 { v = 30 }
+            set_px(pix, x, y, v, v, v)
             x = x + 1
         }
         y = y + 1
     }
 }
 
-fn planes_equal(a: *mut yuv.Yuv, b: *mut yuv.Yuv) -> bool {
-    unsafe { if !rt.mem_eq((*a).y.ptr, (*b).y.ptr, (*a).w * (*a).h) { return false } }
-    unsafe { if !rt.mem_eq((*a).u.ptr, (*b).u.ptr, (*a).cw * (*a).ch) { return false } }
-    unsafe { return rt.mem_eq((*a).v.ptr, (*b).v.ptr, (*a).cw * (*a).ch) }
+fn box(pix: u64, x0: usize, y0: usize, shade: usize) {
+    var y: usize = y0
+    while y < y0 + 20 {
+        var x: usize = x0
+        while x < x0 + 30 {
+            set_px(pix, x, y, 250, shade, 10)
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+fn noise(pix: u64, seed: usize) {
+    var i: usize = 0
+    while i < W * H {
+        rt.st32(pix, i, (mix(i, seed) | (mix(i + 7, seed) << 8) | (mix(i / 5, seed) << 16)) as u32)
+        i = i + 1
+    }
+}
+
+struct Rig {
+    pix: rt.Buf,
+    au: rt.Buf,
+    enc: h264enc.Encoder,
+    dec: h264check.Check,
+}
+
+fn rig_new(kbps: u32) -> Rig {
+    var pix: rt.Buf = rt.buf_new()
+    rt.buf_reserve_or_die(&pix, W * H * 4)
+    rt.buf_set_len(&pix, W * H * 4)
+    return Rig { pix: pix, au: rt.buf_new(), enc: h264enc.enc_new(W, H, 30 as u32, kbps), dec: h264check.check_new() }
+}
+
+fn rig_free(r: *mut Rig) {
+    unsafe {
+        rt.buf_free(&(*r).pix)
+        rt.buf_free(&(*r).au)
+        h264enc.enc_free(&(*r).enc)
+        h264check.check_free(&(*r).dec)
+    }
+}
+
+// Encodes the current picture; 99 = decoder disagrees.
+fn step(r: *mut Rig) -> u32 {
+    unsafe {
+        let kind: u32 = h264enc.enc_encode(&(*r).enc, (*r).pix.ptr, W * 4, h264enc.PX_BGRA, STEP_MS, &(*r).au)
+        if kind == h264enc.EN_NONE { return kind }
+        if !h264check.decode(&(*r).dec, &(*r).au) || !h264check.matches(&(*r).dec, &(*r).enc) { return 99 as u32 }
+        return kind
+    }
+}
+
+fn desktop(r: *mut Rig) -> i32 {
+    unsafe {
+        page((*r).pix.ptr, 0)
+        if step(r) != h264enc.EN_KEY { return 1 }
+        if !h264check.size_is(&(*r).dec, W, H) { return 2 }
+        let key: usize = (*r).au.len
+        if step(r) != h264enc.EN_NONE { return 3 }
+        box((*r).pix.ptr, 40, 40, 90)
+        if step(r) != h264enc.EN_DELTA { return 4 }
+        if (*r).au.len > key / 8 { return 5 }
+        if h264enc.enc_last_changed(&(*r).enc) > 9 { return 6 }
+        // scrolling by even and odd distances
+        var top: usize = 0
+        var i: usize = 0
+        while i < 8 {
+            top = top + 9 + i * 3
+            page((*r).pix.ptr, top)
+            if step(r) != h264enc.EN_DELTA { return 10 }
+            if (*r).au.len > key / 2 { return 11 }
+            i = i + 1
+        }
+        return sharpen(r)
+    }
+}
+
+// A resting picture gets sharper and then costs nothing.
+fn sharpen(r: *mut Rig) -> i32 {
+    unsafe {
+        var i: usize = 0
+        while i < 60 {
+            if step(r) == 99 as u32 { return 20 }
+            i = i + 1
+        }
+        if !h264enc.enc_sharp(&(*r).enc) { return 21 }
+        if step(r) != h264enc.EN_NONE { return 22 }
+        h264enc.enc_request_key(&(*r).enc)
+        if step(r) != h264enc.EN_KEY { return 23 }
+        return 0
+    }
+}
+
+fn video(r: *mut Rig, kbps: usize) -> i32 {
+    unsafe {
+        var total: usize = 0
+        var i: usize = 0
+        while i < 30 {
+            noise((*r).pix.ptr, i)
+            if step(r) == 99 as u32 { return 30 }
+            total = total + (*r).au.len
+            i = i + 1
+        }
+        if h264enc.enc_last_qp(&(*r).enc) < 40 as u32 { return 31 }
+        // pure noise at the coarsest QP: the target cannot be met, but stay within reach of it
+        if total * 8 / 1000 > kbps * 8 { return 32 }
+        return 0
+    }
+}
+
+fn threads_agree() -> i32 {
+    var pool: jobs.Jobs = jobs.create(3)
+    var a: Rig = rig_new(4000 as u32)
+    var b: Rig = rig_new(4000 as u32)
+    unsafe { h264enc.enc_set_jobs(&b.enc, (&pool) as u64) }
+    var bad: i32 = 0
+    var i: usize = 0
+    while i < 6 {
+        page(a.pix.ptr, i * 14)
+        page(b.pix.ptr, i * 14)
+        if step(&a) != step(&b) { bad = 40 }
+        if a.au.len != b.au.len || !rt.mem_eq(a.au.ptr, b.au.ptr, a.au.len) { bad = 41 }
+        i = i + 1
+    }
+    rig_free(&a)
+    rig_free(&b)
+    jobs.destroy(&pool)
+    return bad
 }
 
 fn main() -> i32 {
-    var pix: rt.Buf = rt.buf_new()
-    rt.buf_reserve(&pix, W * H * 4)
-    rt.buf_set_len(&pix, W * H * 4)
-    var e: h264enc.Enc = h264enc.enc_new(W, H, 30 as u32)
-    var d: h264dec.Dec = h264dec.dec_new()
-    var au: rt.Buf = rt.buf_new()
-
-    paint(pix.ptr, 0, 10)
-    let idr0: bool = h264enc.enc_encode(&e, pix.ptr, W * 4, yuv.PF_BGRA, &au)
-    if !idr0 { return 1 }
-    let idr_len: usize = au.len
-    if h264dec.dec_annexb(&d, au.ptr, au.len) != h264dec.DEC_OK { return 2 }
-    if !h264dec.dec_ready(&d) { return 3 }
-    if h264dec.dec_width(&d) != W || h264dec.dec_height(&d) != H { return 4 }
-    if !planes_equal(h264dec.dec_frame(&d), &e.prev) { return 5 }
-    if h264enc.enc_last_changed(&e) != 7 * 4 { return 6 }
-
-    paint(pix.ptr, 1, 10)
-    let idr1: bool = h264enc.enc_encode(&e, pix.ptr, W * 4, yuv.PF_BGRA, &au)
-    if idr1 { return 10 }
-    if h264enc.enc_last_changed(&e) != 2 * 2 { return 11 }
-    if au.len > idr_len / 3 { return 12 }
-    if h264dec.dec_annexb(&d, au.ptr, au.len) != h264dec.DEC_OK { return 13 }
-    if !planes_equal(h264dec.dec_frame(&d), &e.prev) { return 14 }
-
-    paint(pix.ptr, 1, 10)
-    h264enc.enc_encode(&e, pix.ptr, W * 4, yuv.PF_BGRA, &au)
-    if h264enc.enc_last_changed(&e) != 0 { return 20 }
-    if h264dec.dec_annexb(&d, au.ptr, au.len) != h264dec.DEC_OK { return 21 }
-    if !planes_equal(h264dec.dec_frame(&d), &e.prev) { return 22 }
-
-    var f: usize = 2
-    while f < 9 {
-        paint(pix.ptr, f, 10 + f * 7)
-        h264enc.enc_encode(&e, pix.ptr, W * 4, yuv.PF_BGRA, &au)
-        if h264dec.dec_annexb(&d, au.ptr, au.len) != h264dec.DEC_OK { return 30 }
-        if !planes_equal(h264dec.dec_frame(&d), &e.prev) { return 31 }
-        f = f + 1
-    }
-
-    h264enc.enc_request_idr(&e)
-    if !h264enc.enc_encode(&e, pix.ptr, W * 4, yuv.PF_BGRA, &au) { return 40 }
-    if h264dec.dec_annexb(&d, au.ptr, au.len) != h264dec.DEC_OK { return 41 }
-    if !planes_equal(h264dec.dec_frame(&d), &e.prev) { return 42 }
-    if h264dec.dec_pictures(&d) != 11 as u64 { return 43 }
-
-    var rgb: rt.Buf = rt.buf_new()
-    rt.buf_reserve(&rgb, W * H * 4)
-    rt.buf_set_len(&rgb, W * H * 4)
-    h264dec.dec_to_rgb(&d, rgb.ptr, W * 4, yuv.PF_BGRA)
-    var worst: i32 = 0
-    var i: usize = 0
-    while i < W * H * 4 {
-        var df: i32 = rt.ld8(rgb.ptr, i) as i32 - rt.ld8(pix.ptr, i) as i32
-        if df < 0 { df = -df }
-        if i % 4 != 3 && df > worst { worst = df }
-        i = i + 1
-    }
-    if worst > 12 { return 50 }
-
-    var bad: rt.Buf = rt.buf_new()
-    rt.buf_push_bytes(&bad, au.ptr, 20)
-    h264dec.dec_annexb(&d, bad.ptr, bad.len)
-    var junk: h264dec.Dec = h264dec.dec_new()
-    var sl: rt.Buf = rt.buf_new()
-    nal.nal_write(&sl, 2 as u32, 1 as u32, pix.ptr, 30)
-    if h264dec.dec_annexb(&junk, sl.ptr, sl.len) == h264dec.DEC_OK { return 60 }
-
-    h264enc.enc_free(&e)
-    h264dec.dec_free(&d)
-    h264dec.dec_free(&junk)
-    rt.buf_free(&pix)
-    rt.buf_free(&au)
-    rt.buf_free(&rgb)
-    rt.buf_free(&bad)
-    rt.buf_free(&sl)
-    return 0
+    var r: Rig = rig_new(8000 as u32)
+    var rc: i32 = desktop(&r)
+    rig_free(&r)
+    if rc != 0 { return rc }
+    r = rig_new(1000 as u32)
+    rc = video(&r, 1000)
+    rig_free(&r)
+    if rc != 0 { return rc }
+    return threads_agree()
 }
