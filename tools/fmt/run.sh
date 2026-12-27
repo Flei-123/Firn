@@ -26,6 +26,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
+. "$ROOT/tools/testkit/parallel.sh"
 
 FIRNC="$ROOT/compiler/target/release/firnc"
 FAST=0
@@ -112,37 +113,33 @@ mrc=$?
 sed 's/^.*: //' "$TMPD/refused.txt" | sort > "$TMPD/refused_names.txt"
 
 files=0; tokdiff=0; astdiff=0; nonidem=0; astcases=0; changed=0
-first=""
-while IFS= read -r f; do
-    if grep -qxF "$f" "$TMPD/refused_names.txt"; then
-        continue
-    fi
-    files=$((files + 1))
-    cmp -s "$f" "$MIRROR/$f" || changed=$((changed + 1))
+first=""; differing=""
+check_one() {
+    local f=$1 d=$2 r1 r2
+    grep -qxF "$f" "$TMPD/refused_names.txt" && return 0
+    echo "+files 1"
+    cmp -s "$f" "$MIRROR/$f" || echo "+changed 1"
     # a) the token stream
-    FIRNLIB="$ROOT/lib" "$FIRNC" --emit=tokens "$f" 2>/dev/null | cut -c11- > "$TMPD/t1"
+    FIRNLIB="$ROOT/lib" "$FIRNC" --emit=tokens "$f" 2>/dev/null | cut -c11- > "$d/t1"
     r1=${PIPESTATUS[0]}
-    FIRNLIB="$MIRROR/lib" "$FIRNC" --emit=tokens "$MIRROR/$f" 2>/dev/null | cut -c11- > "$TMPD/t2"
+    FIRNLIB="$MIRROR/lib" "$FIRNC" --emit=tokens "$MIRROR/$f" 2>/dev/null | cut -c11- > "$d/t2"
     r2=${PIPESTATUS[0]}
-    if [ "$r1" -eq 0 ] && [ "$r2" -eq 0 ]; then
-        if ! cmp -s "$TMPD/t1" "$TMPD/t2"; then
-            tokdiff=$((tokdiff + 1)); [ -z "$first" ] && first="$f (tokens)"
-        fi
+    if [ "$r1" -eq 0 ] && [ "$r2" -eq 0 ] && ! cmp -s "$d/t1" "$d/t2"; then
+        echo "+tokdiff 1"; echo "!differing $f (tokens)"
     fi
     # b) the syntax tree
-    if FIRNLIB="$ROOT/lib" "$FIRNC" --emit=ast-canon "$f" > "$TMPD/a1" 2>/dev/null; then
-        astcases=$((astcases + 1))
-        FIRNLIB="$MIRROR/lib" "$FIRNC" --emit=ast-canon "$MIRROR/$f" > "$TMPD/a2" 2>/dev/null
-        if ! cmp -s "$TMPD/a1" "$TMPD/a2"; then
-            astdiff=$((astdiff + 1)); [ -z "$first" ] && first="$f (syntax tree)"
-        fi
+    if FIRNLIB="$ROOT/lib" "$FIRNC" --emit=ast-canon "$f" > "$d/a1" 2>/dev/null; then
+        echo "+astcases 1"
+        FIRNLIB="$MIRROR/lib" "$FIRNC" --emit=ast-canon "$MIRROR/$f" > "$d/a2" 2>/dev/null
+        cmp -s "$d/a1" "$d/a2" || { echo "+astdiff 1"; echo "!differing $f (syntax tree)"; }
     fi
     # c) idempotence
-    "$FMT" "$MIRROR/$f" > "$TMPD/two" 2>/dev/null
-    if ! cmp -s "$MIRROR/$f" "$TMPD/two"; then
-        nonidem=$((nonidem + 1)); [ -z "$first" ] && first="$f (idempotence)"
-    fi
-done < <(sources)
+    "$FMT" "$MIRROR/$f" > "$d/two" 2>/dev/null
+    cmp -s "$MIRROR/$f" "$d/two" || { echo "+nonidem 1"; echo "!differing $f (idempotence)"; }
+    return 0
+}
+bad() { note "$1"; }
+par_tally < <(sources | par_each check_one)
 echo "   files formatted:        $files  (of them changed by the shape: $changed)"
 echo "   refused (deliberately broken): $(wc -l < "$TMPD/refused_names.txt")"
 echo "   token stream differs:   $tokdiff"

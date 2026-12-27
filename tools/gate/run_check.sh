@@ -12,11 +12,12 @@ if [ -z "$command" ]; then
     rc=2
 else
     # Only a hang guard: a loaded server multiplies run times (900 s killed "programs").
-    timeout "${GATE_CHECK_TIMEOUT:-4800}" bash -c "$command" > "$log" 2>&1
+    timeout "${GATE_CHECK_TIMEOUT:-4800}" bash -c '. tools/testskip/skip.sh; testskip_run bash -c "$0"' "$command" > "$log" 2>&1
     rc=$?
 fi
 sed -n 's/^RED //p' "$log" > "$GATE_LOGS/$name.red"
 if [ "$rc" -ne 0 ] && [ ! -s "$GATE_LOGS/$name.red" ]; then
     echo "$name" > "$GATE_LOGS/$name.red"
 fi
+grep -m1 '^skipped, unchanged since' "$log" | sed "s/^/  $name: /"
 echo "  $name: exit $rc, $((SECONDS - started)) s"

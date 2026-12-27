@@ -20,6 +20,7 @@
 # different inputs.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. tools/testkit/parallel.sh
 # A temp directory of its own per run: two simultaneous runs (e.g. the main
 # repo and a worktree) otherwise used THE SAME /tmp files and
 # overwrote each other's comparison output -- which looked like a
@@ -98,44 +99,55 @@ instructions=0
 first=""
 differing=""
 
+corpus() { find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/stable/*' | sort; }
+
+declare -A sampled=()
+position=0
 while IFS= read -r f; do
+    head -n 3 "$f" | grep -q '^// firnc1_skip' && continue
+    grep -qE '^[[:space:]]*import[[:space:]]' "$f" || continue
+    position=$((position + 1))
+    if [ "$IMPORTS_STEP" -gt 0 ] && [ $((position % IMPORTS_STEP)) -eq 0 ] \
+        && [ $((position % IMPORTS_SHARD_N)) -eq "$IMPORTS_SHARD_I" ]; then sampled[$f]=1; fi
+done < <(corpus)
+
+compare_one() {
+    local f=$1 TMPD=$2
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
     if head -n 3 "$f" | grep -q '^// firnc1_skip'; then
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     if grep -qE '^[[:space:]]*import[[:space:]]' "$f"; then
-        imports=$((imports+1))
-        if [ "$IMPORTS_STEP" -gt 0 ] && [ $((imports % IMPORTS_STEP)) -eq 0 ] \
-            && [ $((imports % IMPORTS_SHARD_N)) -eq "$IMPORTS_SHARD_I" ]; then
+        echo "+imports 1"
+        if [ -n "${sampled[$f]:-}" ]; then
             if ! "$FIRNC" --emit=fir-raw "$f" > "$TMPD"/imp_a.txt 2>/dev/null; then
-                imp_skip0=$((imp_skip0+1))
+                echo "+imp_skip0 1"
             elif ! FIRN_EMIT_FIR_RAW=1 FIRNLIB=lib "$FIRNC1" "$f" -o "$TMPD"/imp_x > "$TMPD"/imp_b.txt 2>/dev/null; then
                 # firnc0 lowers it but firnc1 does not: a real gap, listed (r787)
-                imp_skip1=$((imp_skip1+1))
-                imp_skip1_all="$imp_skip1_all\n    $f"
+                echo "+imp_skip1 1"
+                echo "!imp_skip1_all $f"
             else
                 if why=$(python3 tools/fir_norm.py "$TMPD"/imp_a.txt "$TMPD"/imp_b.txt); then
-                    imp_same=$((imp_same+1))
+                    echo "+imp_same 1"
                 else
-                    imp_diff=$((imp_diff+1))
-                    [ -z "$imp_first" ] && imp_first="$f: $why"
-                    imp_all="$imp_all\n    $f: $why"
+                    echo "+imp_diff 1"
+                    echo "!imp_all $f: $why"
                 fi
             fi
         fi
-        continue
+        return 0
     fi
     if [ "$IMPORTS_ONLY" -eq 1 ]; then
-        continue
+        return 0
     fi
     if ! "$FIRNC" --emit=types "$f" >/dev/null 2>&1; then
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     if ! "$FIRNC" --emit=fir-raw "$f" > "$TMPD"/firv_a.txt 2>/dev/null; then
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     "$DUMP" "$f" > "$TMPD"/firv_b.txt 2>/dev/null
     rc=$?
@@ -143,30 +155,32 @@ while IFS= read -r f; do
         # r936: a file that uses `str` pulls the whole gc runtime into firnc0's merged program; the
         # one-file dump has no module loader. Compare the functions the file defines itself.
         if python3 tools/fir_subset.py "$TMPD"/firv_a.txt "$TMPD"/firv_b.txt > "$TMPD"/firm_n.txt; then
-            same=$((same+1))
-            instructions=$((instructions + $(cat "$TMPD"/firm_n.txt)))
-            continue
+            echo "+same 1"
+            echo "+instructions $(cat "$TMPD"/firm_n.txt)"
+            return 0
         fi
     fi
     case "$rc" in
-        3) noncore=$((noncore+1)); continue;;
-        4) comptime=$((comptime+1)); continue;;
-        5) defer_count=$((defer_count+1)); continue;;
+        3) echo "+noncore 1"; return 0;;
+        4) echo "+comptime 1"; return 0;;
+        5) echo "+defer_count 1"; return 0;;
     esac
     if [ "$rc" -eq 0 ] && cmp -s "$TMPD"/firv_a.txt "$TMPD"/firv_b.txt; then
-        same=$((same+1))
+        echo "+same 1"
         n=$(grep -c '^  ' "$TMPD"/firv_a.txt)
-        instructions=$((instructions + n))
-        continue
+        echo "+instructions $n"
+        return 0
     fi
-    different=$((different+1))
+    echo "+different 1"
     if echo "$KNOWN" | tr ' ' '\n' | grep -qxF "$f"; then
-        known=$((known+1))
+        echo "+known 1"
     else
-        differing="$differing\n    $f (rc=$rc)"
-        [ -z "$first" ] && first="$f (rc=$rc)"
+        echo "!differing $f (rc=$rc)"
     fi
-done < <(find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/stable/*' | sort)
+    return 0
+}
+par_compare compare_one < <(corpus)
+imp_first=$(printf '%b' "$imp_all" | sed -n '2s/^ *//p')
 
 echo "SAME:          $same"
 echo "DIFFERENT:     $different   (known and named: $known)"
