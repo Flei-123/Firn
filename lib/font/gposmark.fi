@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/gposmark.fi -- GPOS mark attachment (lookup types 4, 5 and 6).
+// Stateless: the table and the selected lookups belong to the caller, so
+// several raster threads may share one face.
+import font.otlayout
+
+export {
+    MarkAnchorOffset, mark_select, mark_attach,
+}
+
+const EXTENSION: u32 = 9
+const USE_MARK_FILTERING_SET: u32 = 0x10
+const MARK_TO_BASE: u32 = 4
+const MARK_TO_LIGATURE: u32 = 5
+const MARK_TO_MARK: u32 = 6
+
+// Where the mark's origin goes, relative to the origin of its base (font
+// units, y up).
+struct MarkAnchorOffset {
+    dx: i32,
+    dy: i32,
+}
+
+// The `mark` and `mkmk` lookups of one script; false when the font has none.
+#[no_gc]
+fn mark_select(t: *mut otlayout.OtTable, script: u32, set: *mut otlayout.OtLookups) -> bool {
+    unsafe {
+        (*set).n = 0
+        var tags: [u32; 2] = [otlayout.ot_tag(109, 97, 114, 107), otlayout.ot_tag(109, 107, 109, 107)]
+        let found: bool = otlayout.ot_collect(t, otlayout.ot_script(t, script), 0 as u32, 0, &tags[0], 2, 0, set)
+        return found && (*set).n > 0
+    }
+}
+
+// Both anchor tables share the layout format, x, y; contour points (format 2)
+// and device tables (format 3) only refine hinted sizes.
+#[no_gc]
+fn anchor_delta(t: *mut otlayout.OtTable, base: usize, mark: usize, out: *mut MarkAnchorOffset) {
+    unsafe {
+        (*out).dx = otlayout.ot_s16(t, base + 2) as i32 - otlayout.ot_s16(t, mark + 2) as i32
+        (*out).dy = otlayout.ot_s16(t, base + 4) as i32 - otlayout.ot_s16(t, mark + 4) as i32
+    }
+}
+
+// The anchor offsets of one base-side record: a BaseRecord, a Mark2Record or
+// (for ligatures) the record of the last component, where a trailing mark sits.
+#[no_gc]
+fn base_record(t: *mut otlayout.OtTable, ty: u32, array: usize, index: usize, classes: usize, holder: *mut usize) -> usize {
+    unsafe {
+        if ty != MARK_TO_LIGATURE {
+            *holder = array
+            return array + 2 + index * classes * 2
+        }
+        let lig: usize = array + otlayout.ot_u16(t, array + 2 + index * 2) as usize
+        let parts: usize = otlayout.ot_u16(t, lig) as usize
+        *holder = lig
+        if parts == 0 {
+            return 0
+        }
+        return lig + 2 + (parts - 1) * classes * 2
+    }
+}
+
+#[no_gc]
+fn attach_subtable(t: *mut otlayout.OtTable, st: usize, ty: u32, base: u32, mark: u32, out: *mut MarkAnchorOffset) -> bool {
+    if otlayout.ot_u16(t, st) != 1 as u32 {
+        return false
+    }
+    let mi: i32 = otlayout.ot_coverage(t, st + otlayout.ot_u16(t, st + 2) as usize, mark)
+    let bi: i32 = otlayout.ot_coverage(t, st + otlayout.ot_u16(t, st + 4) as usize, base)
+    if mi < 0 || bi < 0 {
+        return false
+    }
+    let classes: usize = otlayout.ot_u16(t, st + 6) as usize
+    let marks: usize = st + otlayout.ot_u16(t, st + 8) as usize
+    let bases: usize = st + otlayout.ot_u16(t, st + 10) as usize
+    if (mi as u32) >= otlayout.ot_u16(t, marks) || (bi as u32) >= otlayout.ot_u16(t, bases) {
+        return false
+    }
+    let rec: usize = marks + 2 + (mi as usize) * 4
+    let class: usize = otlayout.ot_u16(t, rec) as usize
+    if class >= classes {
+        return false
+    }
+    var holder: usize = 0
+    let row: usize = base_record(t, ty, bases, bi as usize, classes, &holder)
+    if row == 0 {
+        return false
+    }
+    let off: usize = otlayout.ot_u16(t, row + class * 2) as usize
+    if off == 0 {
+        return false
+    }
+    anchor_delta(t, holder + off, marks + otlayout.ot_u16(t, rec + 2) as usize, out)
+    return true
+}
+
+#[no_gc]
+fn attach_lookup(t: *mut otlayout.OtTable, lk: usize, base: u32, mark: u32, onto_mark: bool, out: *mut MarkAnchorOffset) -> bool {
+    let n: usize = otlayout.ot_subtable_count(t, lk)
+    var s: usize = 0
+    while s < n {
+        var ty: u32 = 0
+        let st: usize = otlayout.ot_subtable(t, lk, s, EXTENSION, &ty)
+        let wanted: bool = (ty == MARK_TO_MARK) == onto_mark && ty >= MARK_TO_BASE && ty <= MARK_TO_MARK
+        if wanted && attach_subtable(t, st, ty, base, mark, out) {
+            return true
+        }
+        s = s + 1
+    }
+    return false
+}
+
+// A mark-to-mark lookup only sees the marks its flags let through (GDEF mark
+// filtering sets, mark attachment classes); ignoring that stacks vowels onto
+// dots they must not touch.
+#[no_gc]
+fn lets_through(t: *mut otlayout.OtTable, gdef: *mut otlayout.OtTable, lk: usize, gid: u32) -> bool {
+    unsafe {
+        let flags: u32 = otlayout.ot_u16(t, lk + 2)
+        let head: usize = (*gdef).off
+        if head == 0 {
+            return true
+        }
+        if (flags & USE_MARK_FILTERING_SET) != 0 as u32 && otlayout.ot_u16(gdef, head + 2) >= 2 as u32 {
+            let at: usize = lk + 6 + (otlayout.ot_u16(t, lk + 4) as usize) * 2
+            let sets: usize = head + otlayout.ot_u16(gdef, head + 12) as usize
+            let set: u32 = otlayout.ot_u16(t, at)
+            if sets == head || set >= otlayout.ot_u16(gdef, sets + 2) {
+                return true
+            }
+            let cov: usize = sets + otlayout.ot_u32(gdef, sets + 4 + (set as usize) * 4) as usize
+            return otlayout.ot_coverage(gdef, cov, gid) >= 0
+        }
+        let want: u32 = flags >> 8
+        let classes: usize = otlayout.ot_u16(gdef, head + 10) as usize
+        if want == 0 as u32 || classes == 0 {
+            return true
+        }
+        return otlayout.ot_class(gdef, head + classes, gid) == want
+    }
+}
+
+// Attach `mark` to `base` (`onto_mark`: the base is itself a mark, stacked
+// vowels and tones). Later lookups override earlier ones, as in application.
+#[no_gc]
+fn mark_attach(t: *mut otlayout.OtTable, gdef: *mut otlayout.OtTable, set: *mut otlayout.OtLookups, base: u32, mark: u32, onto_mark: bool, out: *mut MarkAnchorOffset) -> bool {
+    var hit: bool = false
+    unsafe {
+        var i: usize = 0
+        while i < (*set).n {
+            let lk: usize = otlayout.ot_lookup(t, (*set).idx[i] as u32)
+            var seen: bool = lk != 0
+            if seen && onto_mark {
+                seen = lets_through(t, gdef, lk, base) && lets_through(t, gdef, lk, mark)
+            }
+            if seen && attach_lookup(t, lk, base, mark, onto_mark, out) {
+                hit = true
+            }
+            i = i + 1
+        }
+    }
+    return hit
+}

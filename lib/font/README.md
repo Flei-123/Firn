@@ -15,10 +15,14 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 | otlayout | what GSUB and GPOS share: script/language/feature selection, FeatureVariations, lookups, coverage, class tables (bounded reads over the file octets) |
 | gsublookup | one GSUB lookup (single, multiple, ligature) over the read-only table; thread safe, used by `gsub` and by Certus |
 | gsub, gpos | glyph substitution; pair and single kerning (`kern`, `dist`) |
+| gposmark | mark attachment (GPOS mark-to-base/ligature/mark); used by `fui.runshape` |
 | gpath | outlines as paths |
 | metrics | font sets: advances, kerning, fallback ids |
 | fallback, fontprov | fallback chain, font providers |
 | colr, cbdt | colour glyphs |
+| facemetrics | one face at one size: ascent, descent, line gap, x-height, advance, field width (font.metrics, Certus) |
+| cssfonts | css-fonts-4 rules without a font file: family-name hash, weight ladder (Certus) |
+| emoji_data | GENERATED Unicode tables (tools/font/gen_emoji_data.py): emoji presentation, default ignorable |
 | colorface | colour face questions of text layout: is it colour, bitmap advance (Certus) |
 | platglyph, platmetrics | glyphs and metrics from the platform |
 
