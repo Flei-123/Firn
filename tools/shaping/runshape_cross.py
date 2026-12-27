@@ -33,7 +33,6 @@ CASES = [
 # only here, every other word has to match exactly.
 KNOWN = {
     "שָׁלוֹם": "HarfBuzz leaves the second mark of a shin stack unattached",
-    "עִבְרִית": "no `ccmp` composition for the Hebrew script yet",
 }
 
 
