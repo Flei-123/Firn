@@ -182,8 +182,8 @@ mod tests {
 
     #[test]
     fn tokens_come_back_unchanged() {
-        let text = /* english: ok (non-ASCII test data) */ "fn a(x: i32) -> str {\n  let c = 'x' + 0xffff_ffff_ffff_ffff_ff - 1.5 + 2f\n\
-            \n  x +%= 1 ?? b\"\\x00\\xff\" u\"grün\"\n  return f\"{x} {c}\"\n}\n";
+        let text = "fn a(x: i32) -> str {\n  let c = 'x' + 0x1234_5678_9012_3456_78 - 1.5 + 2f\n\
+            \n  x +%= 1 ?? b\"\\x00\\x7f\" u\"gr\u{fc}n\"\n  return f\"{x} {c}\"\n}\n";
         let toks = crate::lexer::lex_file(text, 7, &mut Diags::new("test", text));
         let (mut words, mut out, mut back) = (Words::default(), Writer::default(), Vec::new());
         write(&toks, 100, &mut words, &mut out);

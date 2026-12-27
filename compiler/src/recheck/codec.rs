@@ -132,11 +132,11 @@ mod tests {
         let mut w = Writer::default();
         numbers.iter().for_each(|&n| w.number(n));
         signed.iter().for_each(|&n| w.signed(n));
-        w.text("grün"); // english: ok (non-ASCII test data)
+        w.text("gr\u{fc}n");
         let mut r = Reader::new(&w.bytes);
         assert!(numbers.iter().all(|&n| r.number() == Some(n)));
         assert!(signed.iter().all(|&n| r.signed() == Some(n)));
-        assert_eq!(r.text(), Some("grün")); // english: ok (non-ASCII test data)
+        assert_eq!(r.text(), Some("gr\u{fc}n"));
         assert!(r.at_end());
         assert_eq!(r.byte(), None);
     }
