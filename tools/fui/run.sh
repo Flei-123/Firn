@@ -2212,6 +2212,13 @@ EMOJI_TTF=/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf
 if [ ! -f "$EMOJI_TTF" ]; then EMOJI_TTF=""; echo "  SKIP emoji checks: no NotoColorEmoji.ttf"; fi
 "$W/fallback" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf $EMOJI_TTF
 
+# Font numbers and css-fonts rules shared with Certus, and COLR glyphs with more than 32 layers.
+build cssfonts
+"$W/cssfonts"
+build colrlayers
+python3 tools/fui/colr_layers_font.py /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf "$W/colr40.ttf"
+"$W/colrlayers" "$W/colr40.ttf"
+
 # LCD subpixel text, opt-in (W18, r256).
 build lcd
 "$W/lcd" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf

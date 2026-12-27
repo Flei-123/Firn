@@ -19,6 +19,9 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 | metrics | font sets: advances, kerning, fallback ids |
 | fallback, fontprov | fallback chain, font providers |
 | colr, cbdt | colour glyphs |
+| facemetrics | one face at one size: ascent, descent, line gap, x-height, advance, field width (font.metrics, Certus) |
+| cssfonts | css-fonts-4 rules without a font file: family-name hash, weight ladder (Certus) |
+| emoji_data | GENERATED Unicode tables (tools/font/gen_emoji_data.py): emoji presentation, default ignorable |
 | colorface | colour face questions of text layout: is it colour, bitmap advance (Certus) |
 | platglyph, platmetrics | glyphs and metrics from the platform |
 
