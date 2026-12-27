@@ -1,5 +1,5 @@
 use crate::diag::{Diags, Span};
-use crate::lexer::{self, TokKind, Token};
+use crate::lexer::{TokKind, Token};
 use crate::modules::SourceFile;
 use std::sync::atomic::{AtomicBool, Ordering};
 

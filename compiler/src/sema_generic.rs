@@ -993,6 +993,8 @@ pub(crate) fn hook_generic_call(p: &mut Parser, base: &Expr) -> Option<Expr> {
     // `fn[T](..)` or the qualified `mod.fn[T](..)` (the parser reads the
     // latter as the identifier "mod.fn" when `mod` is an imported module).
     let (qual, name) = match &base.kind {
+        // a local value of the same name is indexed, not instantiated
+        ExprKind::Ident(_) if crate::scoped_names::is_local_value(base.span) => return None,
         ExprKind::Ident(n) if is_generic_fn(n) => (None, n.clone()),
         ExprKind::Ident(n) => match n.split_once('.') {
             Some((m, f)) if p.modules.contains(m) && (p.bracket_then_paren() || is_generic_fn(f)) => {

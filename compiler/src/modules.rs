@@ -663,12 +663,23 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
     // That is why the reset of the hooks belongs here, ONCE for the whole
     // compilation, and after that all files get scanned up front.
     parser::reset_hooks();
-    let mut all: Vec<std::rc::Rc<Vec<lexer::Token>>> = Vec::new();
-    for f in files {
-        let toks = crate::token_cache::lex_file_cached(&f.src, f.id, dg);
-        crate::sema_generic::hook_prescan(&toks);
-        crate::arraylen::prescan(f.id, &module_name(f), &toks);
-        all.push(toks);
+    let mut all: Vec<std::rc::Rc<Vec<lexer::Token>>> =
+        files.iter().map(|f| crate::token_cache::lex_file_cached(&f.src, f.id, dg)).collect();
+    // MODULE IDENTITY (module_names.rs): a unique internal name per file.
+    let stems: Vec<String> = files.iter().map(module_name).collect();
+    let library_dirs: Vec<PathBuf> = extra_search_paths().iter().map(|d| crate::disk::canonical(d)).collect();
+    let library: Vec<bool> = files
+        .iter()
+        .map(|f| {
+            let file = crate::disk::canonical(&f.path);
+            library_dirs.iter().any(|d| file.starts_with(d))
+        })
+        .collect();
+    let names = module_names::unique_names(files, &stems, &library);
+    crate::scoped_names::apply(files, &names, &library, &mut all);
+    for (f, toks) in files.iter().zip(&all) {
+        crate::sema_generic::hook_prescan(toks);
+        crate::arraylen::prescan(f.id, &module_name(f), toks);
     }
     for (i, f) in files.iter().enumerate() {
         let p = parser::parse_module(&all[i], dg, f.id, base_id);
@@ -697,18 +708,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
         .map(|p| p.profile.as_ref().map(|(n, _)| n == "kernel").unwrap_or(false))
         .collect();
 
-    // MODULE IDENTITY (module_names.rs): a unique internal name per file and
-    // every import resolved to the file it loaded, not to a stem.
-    let stems: Vec<String> = files.iter().map(module_name).collect();
-    let library_dirs: Vec<PathBuf> = extra_search_paths().iter().map(|d| crate::disk::canonical(d)).collect();
-    let library: Vec<bool> = files
-        .iter()
-        .map(|f| {
-            let file = crate::disk::canonical(&f.path);
-            library_dirs.iter().any(|d| file.starts_with(d))
-        })
-        .collect();
-    let names = module_names::unique_names(files, &stems, &library);
+    // every import resolved to the file it loaded, not to a stem
     let import_lists: Vec<Vec<(String, String)>> = progs
         .iter()
         .map(|p| p.imports.iter().map(|i| (i.alias.clone(), i.path.join("."))).collect())
@@ -721,7 +721,8 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
     for (f, p) in files.iter().zip(progs.iter()) {
         let mut items: HashSet<String> = HashSet::default();
         let consts: HashSet<String> = p.consts.iter().map(|c| c.name.clone()).collect();
-        for x in &p.funcs {
+        let enums = crate::sema_match::enum_names_of_file(f.id);
+        for x in p.funcs.iter().filter(|x| !crate::side_decls::is_method_of(&x.name, &enums)) {
             items.insert(x.name.clone());
         }
         for x in &p.structs {
@@ -849,6 +850,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
         };
         // First rename the own declarations ...
         let m = infos[idx].name.clone();
+        let enums = crate::sema_match::enum_names_of_file(files[idx].id);
         for f in p.funcs.iter_mut() {
             // METHODS OF A BASE TYPE STAY UNTOUCHED (round 50).
             // `impl Ord for i32` creates `i32__less`; the type `i32`
@@ -856,7 +858,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
             // that became `vec__i32__less`, `x.less(..)` would keep
             // looking for `i32__less` and find nothing — the same rule
             // as for interfaces, gc classes and generic templates.
-            if crate::iface::is_base_ty_method(&f.name) {
+            if crate::iface::is_base_ty_method(&f.name) || crate::side_decls::is_method_of(&f.name, &enums) {
                 continue;
             }
             f.name = mangle(&m, &f.name);
@@ -872,20 +874,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
         }
         // ... then all references in the bodies.
         for f in p.funcs.iter_mut() {
-            r.locals.clear();
-            r.push_scope();
-            for prm in f.params.iter_mut() {
-                r.ty(&mut prm.ty);
-                if let Some(d) = prm.default.as_mut() {
-                    r.expr(d); // r704: a default names consts of its module
-                }
-                r.declare(&prm.name);
-            }
-            if let Some(t) = f.ret.as_mut() {
-                r.ty(t);
-            }
-            r.block(&mut f.body);
-            r.pop_scope();
+            r.func(f);
         }
         for s in p.structs.iter_mut() {
             for (_, t, _) in s.fields.iter_mut() {
@@ -905,22 +894,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
         // `Instantiation::base`), and generic names hold program wide.
         let file_id = files[idx].id;
         for name in crate::sema_generic::fn_templates_the_file(file_id) {
-            crate::sema_generic::with_fn_template(&name, |decl| {
-                r.locals.clear();
-                r.push_scope();
-                for prm in decl.params.iter_mut() {
-                    r.ty(&mut prm.ty);
-                    if let Some(d) = prm.default.as_mut() {
-                        r.expr(d);
-                    }
-                    r.declare(&prm.name);
-                }
-                if let Some(t) = decl.ret.as_mut() {
-                    r.ty(t);
-                }
-                r.block(&mut decl.body);
-                r.pop_scope();
-            });
+            crate::sema_generic::with_fn_template(&name, |decl| r.func(decl));
         }
         for name in crate::sema_generic::struct_templates_the_file(file_id) {
             crate::sema_generic::with_struct_template(&name, |decl| {
@@ -929,6 +903,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
                 }
             });
         }
+        crate::side_decls::visit_file(file_id, &mut r);
         for c in p.consts.iter_mut() {
             r.ty(&mut c.ty);
             r.expr(&mut c.value);
@@ -1200,6 +1175,16 @@ impl<'a, 'b> Renamer<'a, 'b> {
                     crate::errors::set_pending_inner(idx, inner);
                     return;
                 }
+                if let Some((base, item)) = crate::assoc::split(name) {
+                    // `Point::Item`: only the type in front belongs to a module
+                    let mut head = TypeExpr::Named(base.to_string(), *span);
+                    let item = item.to_string();
+                    self.ty(&mut head);
+                    if let TypeExpr::Named(base, _) = head {
+                        *name = format!("{}{}{}", base, crate::assoc::PATH_SEP, item);
+                    }
+                    return;
+                }
                 if let Some(n) = self.inst(name) {
                     *name = n;
                     return;
@@ -1235,6 +1220,24 @@ impl<'a, 'b> Renamer<'a, 'b> {
         if let Some(r) = repl {
             *t = r;
         }
+    }
+
+    /// Signature and body of a function, a template or a default method.
+    fn func(&mut self, f: &mut crate::ast::FnDecl) {
+        self.locals.clear();
+        self.push_scope();
+        for prm in f.params.iter_mut() {
+            self.ty(&mut prm.ty);
+            if let Some(d) = prm.default.as_mut() {
+                self.expr(d); // r704: a default names consts of its module
+            }
+            self.declare(&prm.name);
+        }
+        if let Some(t) = f.ret.as_mut() {
+            self.ty(t);
+        }
+        self.block(&mut f.body);
+        self.pop_scope();
     }
 
     fn block(&mut self, b: &mut Block) {
@@ -1413,6 +1416,15 @@ impl<'a, 'b> Renamer<'a, 'b> {
                 self.expr(n);
             }
         }
+    }
+}
+
+impl crate::side_decls::DeclVisitor for Renamer<'_, '_> {
+    fn ty(&mut self, t: &mut TypeExpr) {
+        Renamer::ty(self, t);
+    }
+    fn func(&mut self, decl: &mut crate::ast::FnDecl) {
+        Renamer::func(self, decl);
     }
 }
 

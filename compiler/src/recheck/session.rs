@@ -248,6 +248,12 @@ pub(crate) fn missed_name(file: u32, name: &str) {
     }
 }
 
+/// Names file number `file` declares although they are not in its reduced text.
+pub(crate) fn left_out(file: u32) -> HashSet<String> {
+    let names = |s: &mut Session| s.partial.as_ref()?.left_out.get(file as usize).cloned();
+    with(names).unwrap_or_default()
+}
+
 /// The body of `function` is needed here, not only its declaration.
 pub(crate) fn want_body(function: &str) {
     if partial() {

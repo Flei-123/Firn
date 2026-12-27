@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use crate::ast::{Expr, ExprKind};
 use crate::diag::Span;
-use crate::fx::HashMap;
 use crate::impls;
-use crate::sema::FnSig;
 
 pub(crate) fn target(
     fns: &crate::fntable::FnTable,

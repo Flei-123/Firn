@@ -61,6 +61,7 @@ import nogctext
 import prelude
 import csalias
 import modnames
+import scopednames
 import racecheck
 import contractdesugar
 import contractprove
@@ -476,6 +477,29 @@ fn ml_assign_names(m: *mut ModuleList, it: *mut intern.Interner, cwd: *mut rt.Bu
         }
         pass = pass + 1
     }
+}
+
+// Module scope for enum, generic, class, interface and error names
+// (`scopednames.fi`). The root file and library files keep the bare spelling.
+fn ml_scope_names(scope: *mut scopednames.Scoped, m: *mut ModuleList, hold: *mut lexhold.LexHold,
+    s: *mut SearchSpace, root: *mut lexer.Lexer) {
+    scopednames.sn_file(scope, root, scopednames.SN_KEEPS_NAME)
+    var path: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&path)
+    for i in 1 as usize..ml_count(m) {
+        rt.buf_clear(&path)
+        rt.buf_push_bytes(&path, ml_ptr(m, i), ml_length(m, i))
+        rt.buf_push(&path, 0 as u8)
+        let module: u32 = if is_library_path(s, &path) { scopednames.SN_KEEPS_NAME } else { ml_uname(m, i) }
+        unsafe { scopednames.sn_file(scope, &(*lexhold.hold_get(hold, i)).lx, module) }
+    }
+    unsafe {
+        for k in 0 as usize..vec_len[u32](&(*m).imp_from) {
+            scopednames.sn_import(scope, vec_at[u32](&(*m).imp_from, k), vec_at[u32](&(*m).imp_alias, k),
+                vec_at[u32](&(*m).imp_target, k))
+        }
+    }
+    scopednames.sn_apply(scope)
 }
 
 // The internal name of the loaded `std.io`, or 4294967295 when the program
@@ -1879,7 +1903,6 @@ fn main(start: u64) -> i32 {
         // lexing every module source a second time; that is cheaper than
         // keeping all lexers open at once, and it makes the order of the
         // `import` lines irrelevant.
-        mono.gen_upfront(&g, l as u64)
         buf_set(&sr.dir, rt.buf_ptr(&dir), rt.buf_len(&dir))
         sr.my_package = package_of_file(&w, &sr.cwd, name, name_n)
         ml.cur = 0
@@ -1948,7 +1971,6 @@ fn main(start: u64) -> i32 {
                     }
                 }
             }
-            mono.gen_upfront(&g, vl as u64)
             if parser.lex_has_alias(vl as u64) {
                 alias_any = true
             }
@@ -1995,6 +2017,14 @@ fn main(start: u64) -> i32 {
         }
         ml_assign_names(&ml, it, &sr.cwd)
         let std_io: u32 = ml_std_io(&ml, it)
+        var scope: scopednames.Scoped = scopednames.sn_new(it)
+        defer scopednames.sn_free(&scope)
+        ml_scope_names(&scope, &ml, &hold, &sr, l)
+        // the generic names are collected from the tokens in their final spelling
+        mono.gen_upfront(&g, l as u64)
+        for gi in 1 as usize..ml_count(&ml) {
+            mono.gen_upfront(&g, (&(*lexhold.hold_get(&hold, gi)).lx) as u64)
+        }
 
         // --- ROUND 93: the lock file. The queue is complete here -- every
         // module is found and read -- and nothing has been parsed yet. That is
@@ -2135,6 +2165,7 @@ fn main(start: u64) -> i32 {
             let mlx: *mut lexer.Lexer = &(*lexhold.hold_get(&hold, mi)).lx
             var mp: parser.Parser = parser.par_new_module(mlx as u64, tree as u64, alias)
             ml_parser_setup(&ml, &mp, mi, std_io)
+            parser.par_scope_set(&mp, (&scope) as u64, mi as u32)
             parser.par_arraylen_set(&mp, (&len_files) as u64)
             // ROUND 79 (escape.fi): every node of this file carries its number,
             // so that a message names the MODULE and not the root file.
@@ -2177,6 +2208,7 @@ fn main(start: u64) -> i32 {
         var p: parser.Parser = parser.par_new_module(l as u64, tree as u64, 4294967295)
         defer parser.par_free(&p)
         ml_parser_setup(&ml, &p, 0, std_io)
+        parser.par_scope_set(&p, (&scope) as u64, 0)
         parser.par_arraylen_set(&p, (&len_files) as u64)
         // ROUND 79 (escape.fi): the root file, under the name it was given on
         // the command line -- `firnc0` names it the same way.

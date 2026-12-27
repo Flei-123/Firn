@@ -7,7 +7,7 @@
 
 use super::codec::{Reader, Writer};
 use super::names;
-use super::session::{Facts, Found, FoundFunction, Topic, TOPICS};
+use super::session::{Facts, Found, FoundFunction, Topic};
 use super::split::{split, Item, Kind};
 use super::tokens::{self, Words};
 use crate::buildcache::fast_sum;
@@ -371,6 +371,7 @@ fn read_function(r: &mut Reader) -> Option<Function> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::session::TOPICS;
     use super::*;
 
     const TEXT: &str = "import std.io\nconst N: i32 = 3\nfn b() -> i32 { return N }\n\nfn a() {\n  b()\n}\n";

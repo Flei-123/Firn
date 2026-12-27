@@ -90,3 +90,14 @@ pub(crate) fn infer_ctor(
     );
     true
 }
+
+/// Payload types of the generic enums of `file` (`side_decls.rs`).
+pub(crate) fn visit_decls(file: u32, v: &mut dyn crate::side_decls::DeclVisitor) {
+    let own: Vec<(String, EnumTemplate)> = TEMPLATES.with(|t| {
+        t.borrow().iter().filter(|(_, e)| e.def.span.file == file).map(|(n, e)| (n.clone(), e.clone())).collect()
+    });
+    for (name, mut tpl) in own {
+        tpl.def.variants.iter_mut().flat_map(|x| x.field_tys.iter_mut()).for_each(|t| v.ty(t));
+        TEMPLATES.with(|t| t.borrow_mut().insert(name, tpl));
+    }
+}

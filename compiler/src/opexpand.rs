@@ -8,9 +8,8 @@
 
 use crate::ast::{BinOp, Block, Expr, ExprKind, Program, Stmt, UnOp};
 use crate::diag::Span;
-use crate::fx::{HashMap, HashSet};
+use crate::fx::HashSet;
 use crate::impls;
-use crate::sema::FnSig;
 use crate::types::{Type, TypeCtx};
 use crate::unsafety::generated_type;
 use std::cell::RefCell;

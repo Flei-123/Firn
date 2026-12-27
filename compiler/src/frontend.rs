@@ -54,7 +54,7 @@ pub(crate) fn run(input: &Input, dg: &mut Diags, tm: &mut Timings) -> Step<Lower
     tm.mark("lex+parse");
     add_generated_code(input, &mut prog, dg)?;
     tm.mark("comptime");
-    expand(input, &mut prog, dg)?;
+    expand(&mut prog, dg)?;
     tm.mark("mono");
     if input.opts.emit == Emit::Ast {
         stop_on_errors(dg)?;
@@ -162,7 +162,7 @@ fn add_test_runner(input: &Input, prog: &mut Program, dg: &mut Diags) -> Step<()
 
 /// Everything between the parser and the type check: machine selection, generics, default
 /// arguments, lambda sugar, contracts.
-fn expand(input: &Input, prog: &mut Program, dg: &mut Diags) -> Step<()> {
+fn expand(prog: &mut Program, dg: &mut Diags) -> Step<()> {
     // `#[arch(...)]` first, before anything looks at a type or a register name (archsel.rs).
     crate::archsel::select(prog, dg);
     stop_on_errors(dg)?;
