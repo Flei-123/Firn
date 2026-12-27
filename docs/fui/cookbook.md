@@ -151,7 +151,7 @@ fn tick(ud: u64, now: i64) -> bool {
     }
     DONE += 1
     RUNNING = DONE < STEPS
-    appctl.set_value(ud as *mut app.App, BAR, DONE)
+    unsafe { appctl.set_value(ud as *mut app.App, BAR, DONE) }
     return true
 }
 
@@ -171,7 +171,7 @@ fn main() -> i32 {
     let a: *mut app.App = app.window("Background work", 360, 200)
     BAR = appctl.progress(a, "Progress", 0, STEPS, 0)
     app.button(a, "Start", start)
-    app.set_extra_wake(a, a as u64, tick, wait)
+    unsafe { app.set_extra_wake(a, a as u64, tick, wait) }
     return app.run(a)
 }
 ```
