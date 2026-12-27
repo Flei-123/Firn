@@ -29,7 +29,7 @@ button.primary { background: var(--accent); border-radius: 8px; transition: 120m
 - **Selectors**: widget kind (`button`, `label`, `card`, `toggle`, `box`, `text`, ...), `.class` (up to 4 per rule), `#id`, `*`, states `:hover :active :focus :disabled :selected`, one descendant part (`#a .b`, `.a .b`, `card button`), comma groups. Not supported (error, never ignored): `>`, `+`, `~`, attribute selectors, chains of three, `@` rules.
 - **Cascade**: the order of `sheet.fi`: id 10000, class and state 100, kind 1, ancestors count along, later rule wins a tie.
 - **Variables**: `--name: value;` (global, defined top to bottom) and `var(--name, fallback)`, expanded at load time.
-- **Values**: lengths in px (design points), `#rgb #rgba #rrggbb #rrggbbaa`, `rgb()`, `rgba()`, `transparent`, a few names, **theme roles** (`accent`, `surface`, `text`, `muted`, ... so a theme switch still restyles), `linear-gradient(<angle>|to <side>, c0, c1)` (two stops), times in `ms`/`s`, angles in `deg`.
+- **Values**: lengths in px (design points), `#rgb #rgba #rrggbb #rrggbbaa`, `rgb()`, `rgba()` (also `rgba(surface, 0.8)`: a name or theme role with its own alpha), `transparent`, a few names, **theme roles** (`accent`, `surface`, `text`, `muted`, ... so a theme switch still restyles), `linear-gradient(<angle>|to <side>, c0, c1)` (two stops), times in `ms`/`s`, angles in `deg`.
 - **Properties**: `background`, `color`, `border` / `border-color` / `border-width`, `border-radius`, `padding` / `padding-x` / `padding-y`, `opacity`, `box-shadow` (x is ignored: shadows are vertical), `glow` (extension: `<colour> [x% y% rx% ry% k%]`), `font-size`, `font-weight`, `font-style`, `font-family` (aliases registered with `fss_load.font_family`), `letter-spacing`, `line-height`, `text-align`, `text-shadow`, `width`, `height`, `transition` (`<time> [linear|ease|ease-in|ease-out|ease-in-out|spring]`), `transform` (`translate`, `scale`, `rotate`).
 - **Layout**: `display: flex | grid | block`, `flex-direction`, `flex-wrap`, `justify-content`, `align-items`, `align-self`, `gap` / `row-gap` / `column-gap`, `flex` / `flex-grow` / `flex-shrink`, `grid-template-columns` (px, `fr`, `auto`, `repeat(n, ..)`, up to 8), `grid-area: <row> / <column>`, `margin` and `padding` (1 to 4 values and per side), `min-width` / `max-width` / `min-height` / `max-height`, `overflow: visible | hidden`. The sheet wins over the program where it names a value; when the rule goes, the program's value is back (`tools/fui/sheetlayout_main.fi`).
 - **Glass**: `backdrop-filter`, see below.
@@ -86,7 +86,7 @@ pageapp.watch(a, "app.page")            // saving the file changes the window
 | line | means |
 |---|---|
 | `.a.b` | a box with classes; `.a.{name}` takes a class from a value, `.on?(flag)` adds it when true |
-| `"Text {value}"`, `~key` | a text; a message key of the catalog named by `messages "file.opmsg"` |
+| `"Text {value}"`, `~key` | a text; a message key of the catalog named by `messages "file.opmsg"`; `messages toolkit` takes fUi's own catalog (`fui.uistr`) in the current language |
 | `button`, `text`, `svg`, `photo`, `meter` | elements; their value follows the classes: `svg.sign ICON`, `photo asset("a.jpg")`, `meter 60` |
 | `entry`, `password` | a one-line text field on a text state: `entry name "hint"`; typing writes the state (and fires `@name`) |
 | `image` | pixels the program draws: `image "name"` shows what `pageapp.image(a, "name", img, w, h)` registered |
@@ -107,7 +107,7 @@ pageapp.watch(a, "app.page")            // saving the file changes the window
 - **Live**: `watch` reads the page and its `use`d files again when they change. A file with a finding is reported and the window
   stays. Not covered: a new `state` or `on` gets its first value and no handler until the program is rebuilt; assets and message
   catalogs are read at build time.
-- **Keyboard and names**: only a button or a control takes `@`; its text is its accessible name.
+- **Keyboard and names**: only a button or a control takes `@`; its text is its accessible name. A clickable picture is a button around an `image`, named by `label=`.
 - **Without `fui.app`**: implement `pagehost.Host` (`put`, `close`), or use `pagebare` on a bare scene.
 - **Size**: the standard controls come with `pagewidgets`, which the generated module imports only when the page has one. A
   program that uses `pageview.create` itself calls `pagewidgets.install(v)`; the first control added by a live reload needs a
