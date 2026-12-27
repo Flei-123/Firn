@@ -719,7 +719,8 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
     for (f, p) in files.iter().zip(progs.iter()) {
         let mut items: HashSet<String> = HashSet::default();
         let consts: HashSet<String> = p.consts.iter().map(|c| c.name.clone()).collect();
-        for x in &p.funcs {
+        let enums = crate::sema_match::enum_names_of_file(f.id);
+        for x in p.funcs.iter().filter(|x| !crate::side_decls::is_method_of(&x.name, &enums)) {
             items.insert(x.name.clone());
         }
         for x in &p.structs {
@@ -846,6 +847,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
         };
         // First rename the own declarations ...
         let m = infos[idx].name.clone();
+        let enums = crate::sema_match::enum_names_of_file(files[idx].id);
         for f in p.funcs.iter_mut() {
             // METHODS OF A BASE TYPE STAY UNTOUCHED (round 50).
             // `impl Ord for i32` creates `i32__less`; the type `i32`
@@ -853,7 +855,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
             // that became `vec__i32__less`, `x.less(..)` would keep
             // looking for `i32__less` and find nothing — the same rule
             // as for interfaces, gc classes and generic templates.
-            if crate::iface::is_base_ty_method(&f.name) {
+            if crate::iface::is_base_ty_method(&f.name) || crate::side_decls::is_method_of(&f.name, &enums) {
                 continue;
             }
             f.name = mangle(&m, &f.name);
@@ -1164,6 +1166,16 @@ impl<'a, 'b> Renamer<'a, 'b> {
                 if let Some((idx, mut inner)) = crate::errors::pending_inner(name) {
                     self.ty(&mut inner);
                     crate::errors::set_pending_inner(idx, inner);
+                    return;
+                }
+                if let Some((base, item)) = crate::assoc::split(name) {
+                    // `Point::Item`: only the type in front belongs to a module
+                    let mut head = TypeExpr::Named(base.to_string(), *span);
+                    let item = item.to_string();
+                    self.ty(&mut head);
+                    if let TypeExpr::Named(base, _) = head {
+                        *name = format!("{}{}{}", base, crate::assoc::PATH_SEP, item);
+                    }
                     return;
                 }
                 if let Some(n) = self.inst(name) {

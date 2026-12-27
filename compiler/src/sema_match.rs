@@ -1053,3 +1053,8 @@ pub(crate) fn visit_decls(file: u32, v: &mut dyn crate::side_decls::DeclVisitor)
         REG.with(|r| r.borrow_mut().enums[i] = def);
     }
 }
+
+/// Names of the enums declared in `file`.
+pub(crate) fn enum_names_of_file(file: u32) -> Vec<String> {
+    (0..enum_count()).filter_map(enum_at).filter(|d| d.span.file == file).map(|d| d.name).collect()
+}

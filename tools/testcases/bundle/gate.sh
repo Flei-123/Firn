@@ -22,6 +22,10 @@ program exit_code green <<< $'// expect_exit: 7\nfn main() -> i32 { return 7 }'
 program output green <<< $'// expect_out: hello\nfn main() -> i32 {\n    print("hello\\n")\n    return 0\n}'
 program same_helper_a green <<< $'// expect_exit: 1\nfn helper() -> i32 { return 1 }\nfn main() -> i32 { return helper() }'
 program same_helper_b green <<< $'// expect_exit: 2\nfn helper() -> i32 { return 2 }\nfn main() -> i32 { return helper() }'
+names=$'struct P { x: i32 }\nenum Kind { Dot(P) }\ngc class Node { v: i32 }\nfn pick[T](x: T) -> i32 { return 1 }\nfn main() -> i32 {\n    let k = Kind::Dot(P { x: 2 })\n    match k { Kind::Dot(p) => { return p.x + pick[i32](0) } }\n}'
+program same_names_a green <<< $'// expect_exit: 3\n'"$names"
+program same_names_b green <<< $'// expect_exit: 3\n'"$names"
+program local_over_generic green <<< $'// expect_exit: 5\nfn main() -> i32 {\n    let pick: [i32; 2] = [5, 5]\n    let k: usize = 1\n    return pick[k]\n}'
 program start_block green <<< $'// expect_exit: 1\nimport std.rt\nfn main(start: u64) -> i32 { return rt.arg_count(start) as i32 }'
 program wrong_exit back <<< $'// expect_exit: 3\nfn main() -> i32 { return 4 }'
 program wrong_output back <<< $'// expect_out: right\nfn main() -> i32 {\n    print("wrong\\n")\n    return 0\n}'
