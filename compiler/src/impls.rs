@@ -876,9 +876,9 @@ fn nearest_note(sname: &str, method: &str, mut present: Vec<String>) -> String {
 /// All methods of a type, alphabetically — for the error message.
 fn methods_of(ck: &Checker, prefix: &str) -> Vec<String> {
     let prefix = format!("{}{}", prefix, SEP);
-    let mut out: Vec<String> = ck
-        .fns
-        .names()
+    let mut names = ck.fns.names();
+    names.extend(crate::lazy_methods::removed());
+    let mut out: Vec<String> = names
         .iter()
         .filter_map(|k| k.strip_prefix(&prefix).map(|s| s.to_string()))
         .filter(|s| !s.is_empty())

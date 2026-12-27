@@ -16,10 +16,18 @@ use std::cell::RefCell;
 
 thread_local! {
     static INSTANCES: RefCell<HashSet<String>> = RefCell::new(HashSet::default());
+    static REMOVED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn hook_reset() {
     INSTANCES.with(|s| s.borrow_mut().clear());
+    REMOVED.with(|r| r.borrow_mut().clear());
+}
+
+/// Functions the type check no longer sees. They exist all the same, so a list of what a
+/// type offers has to name them.
+pub(crate) fn removed() -> Vec<String> {
+    REMOVED.with(|r| r.borrow().clone())
 }
 
 /// `mono.rs` generated the function `name` from a template.
@@ -64,7 +72,10 @@ fn remove_unused(prog: &mut Program, uses: Vec<(String, String)>) -> bool {
             }
         }
     }
-    let before = prog.funcs.len();
-    prog.funcs.retain(|f| reached.contains(&f.name));
-    prog.funcs.len() < before
+    let unused = |f: &crate::ast::FnDecl| !reached.contains(&f.name);
+    let names: Vec<String> = prog.funcs.iter().filter(|f| unused(f)).map(|f| f.name.clone()).collect();
+    prog.funcs.retain(|f| !unused(f));
+    let is_one = !names.is_empty();
+    REMOVED.with(|r| *r.borrow_mut() = names);
+    is_one
 }
