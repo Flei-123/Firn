@@ -36,6 +36,17 @@ use std::cell::Cell;
 
 thread_local! {
     static CHECKED: Cell<bool> = const { Cell::new(true) };
+    /// The build level alone, untouched by `#[unchecked]` bodies.
+    static LEVEL: Cell<bool> = const { Cell::new(true) };
+}
+
+pub(crate) fn level_checked() -> bool {
+    LEVEL.with(|c| c.get())
+}
+
+/// `is_checked`, unless the contract prover showed that `expr` cannot fail.
+pub(crate) fn needed(expr: crate::ast::ExprId) -> bool {
+    is_checked() && !crate::contracts::is_proven(expr)
 }
 
 /// Sets the mode for the rest of this compilation, from the resolved
@@ -43,6 +54,7 @@ thread_local! {
 pub fn set_from_level(level: crate::opt::Level) {
     let checked = !matches!(level, crate::opt::Level::ReleaseFast);
     CHECKED.with(|c| c.set(checked));
+    LEVEL.with(|c| c.set(checked));
 }
 
 pub(crate) fn set_checked(on: bool) {

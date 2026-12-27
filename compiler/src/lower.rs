@@ -604,7 +604,7 @@ impl<'a> Lower<'a> {
                     iv = self.push(FTy::U64, Op::Cast { src: iv, from: ift });
                 }
                 ift = FTy::U64;
-                if crate::checkmode::is_checked() {
+                if crate::checkmode::needed(e.id) {
                     let bt = self.ty_of(base);
                     let msg = self.index_msg(idx.span, &bt);
                     iv = self.push(ift, Op::CheckedIdxV { idx: iv, len, msg });
@@ -633,7 +633,7 @@ impl<'a> Lower<'a> {
                 // the compiler generates for itself (whose indices it just
                 // computed and knows to be inside) do not pay for it.
                 if let Type::Array(_, n) = &bt {
-                    if crate::checkmode::is_checked() {
+                    if crate::checkmode::needed(e.id) {
                         let msg = self.index_msg(idx.span, &bt);
                         iv = self.push(ift, Op::CheckedIdx { idx: iv, len: *n, msg });
                     }
@@ -1109,7 +1109,7 @@ impl<'a> Lower<'a> {
                 // can fail at run time. It must not be a CHECKED cast: the
                 // range analysis would take it as proof that the value fits
                 // (`i64 as usize` as "not negative") and drop real checks.
-                let narrowing_int_cast = crate::checkmode::is_checked()
+                let narrowing_int_cast = crate::checkmode::needed(e.id)
                     && !from.is_float()
                     && !to.is_float()
                     && from != FTy::Bool
@@ -1141,7 +1141,7 @@ impl<'a> Lower<'a> {
             ast::UnOp::Neg => {
                 let ft = self.fty_of(e)?;
                 let v = self.lower_expr(inner)?;
-                if crate::checkmode::is_checked() && ft.signed() && !matches!(inner.kind, ExprKind::Int(_)) {
+                if crate::checkmode::needed(e.id) && ft.signed() && !matches!(inner.kind, ExprKind::Int(_)) {
                     let zero = self.constant(ft, 0);
                     let msg = self.neg_msg(e.span, ft);
                     return Some(self.push(ft, Op::CheckedBin { op: FBin::Sub, a: zero, b: v, msg }));
@@ -1234,7 +1234,7 @@ impl<'a> Lower<'a> {
         // `Mul`/`Div`/`Rem` through the parser in the first place; floating
         // point overflow is a defined IEEE-754 value -- infinity -- and
         // stays exactly as SPEC section 14.1.f64 always described it).
-        if crate::checkmode::is_checked() && ft != FTy::Bool && ft != FTy::Ptr && !ft.is_float() {
+        if crate::checkmode::needed(e.id) && ft != FTy::Bool && ft != FTy::Ptr && !ft.is_float() {
             match op {
                 B::Add | B::Sub | B::Mul => {
                     let av = self.lower_expr(a)?;
@@ -1530,6 +1530,11 @@ impl<'a> Lower<'a> {
                 || self.info.const_texts.contains_key(n)
                 || self.info.fns.contains_key(n)
         };
+        // HOOK contracts: the run-time check (contracts/lower.rs)
+        if name == crate::contracts::CHECK {
+            crate::contracts::lower::lower_check(self, args.first()?)?;
+            return Some(None);
+        }
         if let Some(full) = crate::typecall::target(&self.info.fns, name, args, is_value) {
             return self.lower_call(&full, &args[1..], dest, span);
         }

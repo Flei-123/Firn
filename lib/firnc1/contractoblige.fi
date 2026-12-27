@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MPL-2.0
+// What has to hold to evaluate an expression: bounds, arithmetic, casts and
+// the checks the desugaring placed (the obligation half of
+// compiler/src/contracts/walk_call.rs).
+
+import ast
+import contractcond
+import contractctx
+import contracteffect
+import contractenv
+import contractlinear
+import contractterm
+import int128
+import rt
+import sema
+import types
+import vec
+
+export { index, in_range, negation, binary, cast, arithmetic_result, ensure_here }
+
+fn holds(w: *mut contractctx.Walker, env: *mut contractenv.Env, goal: u32) -> bool {
+    unsafe { return contractenv.holds(&(*w).atoms, &(*w).pool, env, goal) }
+}
+
+fn value_of(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32) -> u32 {
+    var none: contractctx.Binding = contractctx.binding_new()
+    defer contractctx.binding_free(&none)
+    return contractterm.term(w, env, e, &none)
+}
+
+fn open_at(w: *mut contractctx.Walker, e: u32, what: *mut rt.Buf, known: *mut rt.Buf) {
+    unsafe { contractctx.open(w, ast.expr_pos((*w).b, e), ast.expr_len((*w).b, e), what, known) }
+}
+
+fn describe_one(w: *mut contractctx.Walker, env: *mut contractenv.Env, a: u32, b: u32, out: *mut rt.Buf) {
+    unsafe {
+        var goals: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&goals)
+        if a != contractlinear.NO_LIN { vec_push[u32](&goals, a) }
+        if b != contractlinear.NO_LIN { vec_push[u32](&goals, b) }
+        contractenv.describe(&(*w).atoms, &(*w).pool, (*w).it, env, &goals, out)
+    }
+}
+
+// An obligation about `e`, phrased as `<before>'<e>'<after>`.
+fn open_about(w: *mut contractctx.Walker, e: u32, before: str, after: str, known: *mut rt.Buf) {
+    var what: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&what)
+    contractctx.push_text(&what, before)
+    rt.buf_push(&what, 39 as u8)
+    contractctx.push_show(w, &what, e)
+    rt.buf_push(&what, 39 as u8)
+    contractctx.push_text(&what, after)
+    open_at(w, e, &what, known)
+}
+
+fn open_plain(w: *mut contractctx.Walker, e: u32, text: str) {
+    var what: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&what)
+    var known: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&known)
+    contractctx.push_text(&what, text)
+    contractctx.push_text(&known, "nothing")
+    open_at(w, e, &what, &known)
+}
+
+fn index(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, base: u32, idx: u32) {
+    unsafe {
+        if contracteffect.expr_has_effects(w, e) {
+            open_plain(w, e, "an index with side effects")
+            return
+        }
+        var none: contractctx.Binding = contractctx.binding_new()
+        defer contractctx.binding_free(&none)
+        let len: u32 = contractterm.len_of(w, env, base, &none)
+        if len == contractlinear.NO_LIN {
+            if types.ty_kind(sema.sema_types((*w).s), contractctx.ty_of(w, base)) != types.K_PTR {
+                open_plain(w, e, "that this index is in bounds")
+            }
+            return
+        }
+        let i: u32 = value_of(w, env, idx)
+        if i == contractlinear.NO_LIN { return }
+        let pool: *mut contractlinear.Pool = &(*w).pool
+        let diff: u32 = contractlinear.add_scaled(pool, i, len, int128.from_i64(0 - 1))
+        let below: u32 = contractlinear.add_scaled(pool, diff, contractlinear.constant(pool, int128.from_u64(1)),
+            int128.from_u64(1))
+        let non_negative: u32 = contractlinear.scaled(pool, i, int128.from_i64(0 - 1))
+        if holds(w, env, below) && holds(w, env, non_negative) {
+            contractctx.mark_proven(w, e)
+            return
+        }
+        var known: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&known)
+        describe_one(w, env, i, len, &known)
+        open_about(w, e, "that ", " is in bounds", &known)
+    }
+}
+
+// Is `low <= value <= high` of the type of `e` known?
+fn fits(w: *mut contractctx.Walker, env: *mut contractenv.Env, t: u32, value: u32) -> bool {
+    unsafe {
+        var low: int128.I128 = int128.from_u64(0)
+        var high: int128.I128 = int128.from_u64(0)
+        if value == contractlinear.NO_LIN || !contractterm.type_range(w, t, &low, &high) { return false }
+        let pool: *mut contractlinear.Pool = &(*w).pool
+        let minus: int128.I128 = int128.from_i64(0 - 1)
+        let under: u32 = contractlinear.add_scaled(pool, contractlinear.constant(pool, low), value, minus)
+        let over: u32 = contractlinear.add_scaled(pool, value, contractlinear.constant(pool, high), minus)
+        return holds(w, env, under) && holds(w, env, over)
+    }
+}
+
+// Does `value` fit the type of `e`? If so the check of `e` can go.
+fn in_range(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, value: u32) {
+    var low: int128.I128 = int128.from_u64(0)
+    var high: int128.I128 = int128.from_u64(0)
+    if !contractterm.type_range(w, contractctx.ty_of(w, e), &low, &high) { return }
+    if fits(w, env, contractctx.ty_of(w, e), value) {
+        contractctx.mark_proven(w, e)
+        return
+    }
+    var known: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&known)
+    describe_one(w, env, value, contractlinear.NO_LIN, &known)
+    open_about(w, e, "that ", " does not overflow", &known)
+}
+
+fn negation(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, operand: u32) {
+    unsafe {
+        let v: u32 = value_of(w, env, operand)
+        in_range(w, env, e, contractlinear.scaled(&(*w).pool, v, int128.from_i64(0 - 1)))
+    }
+}
+
+// Positive is enough; a negative divisor would need the MIN case too.
+fn non_zero(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, divisor: u32) {
+    unsafe {
+        let d: u32 = value_of(w, env, divisor)
+        if d == contractlinear.NO_LIN { return }
+        let pool: *mut contractlinear.Pool = &(*w).pool
+        let positive: u32 = contractlinear.add_scaled(pool, contractlinear.constant(pool, int128.from_u64(1)), d,
+            int128.from_i64(0 - 1))
+        if holds(w, env, positive) { return }
+        var known: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&known)
+        describe_one(w, env, d, contractlinear.NO_LIN, &known)
+        open_about(w, e, "that ", " divides by a positive value", &known)
+    }
+}
+
+// The result of `+ - *` (`parser.B_*` 0..2) on two terms.
+fn combine(w: *mut contractctx.Walker, op: u32, l: u32, r: u32) -> u32 {
+    unsafe {
+        if l == contractlinear.NO_LIN || r == contractlinear.NO_LIN { return contractlinear.NO_LIN }
+        let pool: *mut contractlinear.Pool = &(*w).pool
+        if op == 0 { return contractlinear.add_scaled(pool, l, r, int128.from_u64(1)) }
+        if op == 1 { return contractlinear.add_scaled(pool, l, r, int128.from_i64(0 - 1)) }
+        if op != 2 { return contractlinear.NO_LIN }
+        var k: int128.I128 = int128.from_u64(0)
+        if contractlinear.as_constant(pool, l, &k) { return contractlinear.scaled(pool, r, k) }
+        if contractlinear.as_constant(pool, r, &k) { return contractlinear.scaled(pool, l, k) }
+        return contractlinear.NO_LIN
+    }
+}
+
+fn shift(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, amount: u32) {
+    unsafe {
+        let bits: u32 = types.bits_of(sema.sema_types((*w).s), contractctx.ty_of(w, e))
+        let a: u32 = value_of(w, env, amount)
+        let pool: *mut contractlinear.Pool = &(*w).pool
+        let limit: u32 = contractlinear.constant(pool, int128.from_u64((bits - 1) as u64))
+        let over: u32 = contractlinear.add_scaled(pool, a, limit, int128.from_i64(0 - 1))
+        if !holds(w, env, over) { open_shift(w, e) }
+    }
+}
+
+fn open_shift(w: *mut contractctx.Walker, e: u32) {
+    var known: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&known)
+    contractctx.push_text(&known, "nothing")
+    open_about(w, e, "that the shift in ", " is in range", &known)
+}
+
+// Only `#[no_panic]` asks for proofs about arithmetic.
+fn binary(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if !(*w).no_panic || !types.is_int(sema.sema_types((*w).s), contractctx.ty_of(w, e)) { return }
+        if contracteffect.expr_has_effects(w, e) {
+            open_plain(w, e, "arithmetic on operands with side effects")
+            return
+        }
+        let op: u32 = ast.e_a(b, e)
+        if op <= 2 {
+            let l: u32 = value_of(w, env, ast.e_b(b, e))
+            let r: u32 = value_of(w, env, ast.e_c(b, e))
+            in_range(w, env, e, combine(w, op, l, r))
+        } else if op == 3 || op == 4 {
+            non_zero(w, env, e, ast.e_c(b, e))
+        } else if op == 8 || op == 9 {
+            shift(w, env, e, ast.e_c(b, e))
+        }
+    }
+}
+
+// The value `target op= step` stores; checked like the plain operator.
+fn arithmetic_result(w: *mut contractctx.Walker, env: *mut contractenv.Env, target: u32, op: u32, old: u32,
+    step: u32, pos: u64) -> u32 {
+    unsafe {
+        if (*w).unchecked { return contractlinear.NO_LIN }
+        let value: u32 = combine(w, op, old, step)
+        let t: u32 = contractctx.ty_of(w, target)
+        if (*w).no_panic && types.is_int(sema.sema_types((*w).s), t) && !fits(w, env, t, value) {
+            var what: rt.Buf = rt.buf_new()
+            defer rt.buf_free(&what)
+            contractctx.push_text(&what, "that '")
+            contractctx.push_show(w, &what, target)
+            contractctx.push_text(&what, "' does not overflow")
+            var known: rt.Buf = rt.buf_new()
+            defer rt.buf_free(&known)
+            describe_one(w, env, value, contractlinear.NO_LIN, &known)
+            contractctx.open(w, pos, 1, &what, &known)
+        }
+        return value
+    }
+}
+
+fn cast(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, from: u32) {
+    unsafe {
+        var to_low: int128.I128 = int128.from_u64(0)
+        var to_high: int128.I128 = int128.from_u64(0)
+        var low: int128.I128 = int128.from_u64(0)
+        var high: int128.I128 = int128.from_u64(0)
+        if !contractterm.type_range(w, contractctx.ty_of(w, e), &to_low, &to_high) { return }
+        if !contractterm.type_range(w, contractctx.ty_of(w, from), &low, &high) { return }
+        if !(*w).no_panic || int128.less_equal(to_low, low) && int128.less_equal(high, to_high) { return }
+        in_range(w, env, e, value_of(w, env, from))
+    }
+}
+
+// A check the desugaring placed in this body.
+fn ensure_here(w: *mut contractctx.Walker, env: *mut contractenv.Env, check: u32, cond: u32) {
+    var none: contractctx.Binding = contractctx.binding_new()
+    defer contractctx.binding_free(&none)
+    if contractcond.prove(w, env, cond, true, &none) {
+        contractctx.mark_proven(w, cond)
+    } else {
+        var known: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&known)
+        contractcond.known(w, env, cond, &none, &known)
+        var what: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&what)
+        rt.buf_push(&what, 39 as u8)
+        contractctx.push_show(w, &what, cond)
+        rt.buf_push(&what, 39 as u8)
+        open_at(w, check, &what, &known)
+    }
+    contractcond.assume(w, env, cond, true, &none)
+}

@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MPL-2.0
+// What a loop body may change, and in which direction (the analysis half of
+// compiler/src/contracts/walk_loop.rs).
+
+import ast
+import contractctx
+import vec
+
+export { Writes, writes_new, writes_free, writes_block, TREND_UP, TREND_DOWN, TREND_ANY }
+
+const TREND_UP: u32 = 0
+const TREND_DOWN: u32 = 1
+const TREND_ANY: u32 = 2
+
+struct Writes {
+    names: Vec[u32],
+    trends: Vec[u32],
+    breaks: bool,
+}
+
+fn writes_new() -> Writes {
+    return Writes { names: vec_new[u32](), trends: vec_new[u32](), breaks: false }
+}
+
+fn writes_free(x: *mut Writes) {
+    unsafe {
+        vec_free[u32](&(*x).names)
+        vec_free[u32](&(*x).trends)
+    }
+}
+
+fn note(w: *mut contractctx.Walker, x: *mut Writes, target: u32, direct: u32) {
+    unsafe {
+        var trend: u32 = direct
+        if ast.e_kind((*w).b, target) != ast.E_ID { trend = TREND_ANY }
+        let n: u32 = contractctx.root_name(w, target)
+        if n == ast.NOTHING { return }
+        var i: usize = 0
+        while i < vec_len[u32](&(*x).names) {
+            if vec_at[u32](&(*x).names, i) == n {
+                if vec_at[u32](&(*x).trends, i) != trend { vec_set[u32](&(*x).trends, i, TREND_ANY) }
+                return
+            }
+            i = i + 1
+        }
+        vec_push[u32](&(*x).names, n)
+        vec_push[u32](&(*x).trends, trend)
+    }
+}
+
+fn positive_literal(w: *mut contractctx.Walker, e: u32) -> bool {
+    unsafe { return ast.e_kind((*w).b, e) == ast.E_INT }
+}
+
+// `op` is a `parser.B_*` number: 0 = `+`, 1 = `-`.
+fn op_trend(w: *mut contractctx.Walker, op: u32, value: u32) -> u32 {
+    if op == 0 && positive_literal(w, value) { return TREND_UP }
+    if op == 1 && positive_literal(w, value) { return TREND_DOWN }
+    return TREND_ANY
+}
+
+// `x = x + k` counts like `x += k`.
+fn assign_trend(w: *mut contractctx.Walker, target: u32, value: u32) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if ast.e_kind(b, target) != ast.E_ID || ast.e_kind(b, value) != ast.E_BIN { return TREND_ANY }
+        let l: u32 = ast.e_b(b, value)
+        if ast.e_kind(b, l) != ast.E_ID || ast.e_a(b, l) != ast.e_a(b, target) { return TREND_ANY }
+        return op_trend(w, ast.e_a(b, value), ast.e_c(b, value))
+    }
+}
+
+fn writes_block(w: *mut contractctx.Walker, x: *mut Writes, blk: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        var i: u32 = 0
+        while i < ast.b_len(b, blk) {
+            writes_stmt(w, x, ast.slist_at(b, ast.b_off(b, blk) + i))
+            i = i + 1
+        }
+    }
+}
+
+fn writes_stmt(w: *mut contractctx.Walker, x: *mut Writes, s: u32) {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if s == ast.NOTHING { return }
+        let k: u32 = ast.s_kind(b, s)
+        if k == ast.S_ZUW {
+            note(w, x, ast.s_a(b, s), assign_trend(w, ast.s_a(b, s), ast.s_b(b, s)))
+        } else if k == ast.S_ZUWOP {
+            note(w, x, ast.s_a(b, s), op_trend(w, ast.s_c(b, s), ast.s_b(b, s)))
+        } else if k == ast.S_STEP {
+            var trend: u32 = TREND_DOWN
+            if ast.s_b(b, s) == 1 { trend = TREND_UP }
+            note(w, x, ast.s_a(b, s), trend)
+        } else if k == ast.S_BREAK {
+            (*x).breaks = true
+        } else if k == ast.S_IF {
+            writes_block(w, x, ast.s_b(b, s))
+            writes_stmt(w, x, ast.s_c(b, s))
+        } else if k == ast.S_WHILE {
+            writes_block(w, x, ast.s_b(b, s))
+        } else if k == ast.S_FOR {
+            writes_block(w, x, ast.s_d(b, s))
+        } else if k == ast.S_BLOCK {
+            writes_block(w, x, ast.s_a(b, s))
+        } else if k == ast.S_DEFER || k == ast.S_ERRDEFER {
+            writes_stmt(w, x, ast.s_a(b, s))
+        }
+    }
+}

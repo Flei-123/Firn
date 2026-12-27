@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: MPL-2.0
+// Which functions only compute (twin of compiler/src/contracts/purity.rs):
+// start with everything that has a body and remove until nothing changes.
+
+import ast
+import contracttree
+import intern
+import rt
+import vec
+
+export { Purity, purity_new, purity_free, purity_condition, purity_allow_old, purity_of }
+
+struct Purity {
+    b: *mut ast.Tree,
+    it: *mut intern.Interner,
+    pure: Vec[u8],        // per function index: 1 = only computes
+    reading: [u32; 4],    // `method len/is_empty/get/cap`
+    blocked: Vec[u32],    // method names that an impure `..__m` may stand behind
+    old_word: u32,        // `old` while an `ensures` is judged, else NOTHING
+}
+
+fn purity_new(b: *mut ast.Tree, it: *mut intern.Interner) -> Purity {
+    unsafe {
+        var p: Purity = Purity { b: b, it: it, pure: vec_new[u8](), reading: [0 as u32; 4], blocked: vec_new[u32](), old_word: ast.NOTHING }
+        var l: [u8; 10] = "method len"
+        var e: [u8; 15] = "method is_empty"
+        var g: [u8; 10] = "method get"
+        var c: [u8; 10] = "method cap"
+        p.reading[0] = contracttree.name_of(it, (&l[0]) as u64, 10)
+        p.reading[1] = contracttree.name_of(it, (&e[0]) as u64, 15)
+        p.reading[2] = contracttree.name_of(it, (&g[0]) as u64, 10)
+        p.reading[3] = contracttree.name_of(it, (&c[0]) as u64, 10)
+        var i: usize = 0
+        while i < ast.fn_count(b) {
+            var has_body: u8 = 1
+            if ast.fn_extern(b, i) != 0 { has_body = 0 }
+            vec_push[u8](&p.pure, has_body)
+            i = i + 1
+        }
+        fixpoint(&p)
+        return p
+    }
+}
+
+fn purity_free(p: *mut Purity) {
+    unsafe {
+        vec_free[u8](&(*p).pure)
+        vec_free[u32](&(*p).blocked)
+    }
+}
+
+fn fixpoint(p: *mut Purity) {
+    unsafe {
+        var changed: bool = true
+        while changed {
+            changed = false
+            block_methods(p)
+            var i: usize = 0
+            while i < vec_len[u8](&(*p).pure) {
+                if vec_at[u8](&(*p).pure, i) != 0 && !body_pure(p, i) {
+                    vec_set[u8](&(*p).pure, i, 0)
+                    changed = true
+                }
+                i = i + 1
+            }
+        }
+    }
+}
+
+// A call `x.m()` may reach any `..__m`; the type is not known yet.
+fn block_methods(p: *mut Purity) {
+    unsafe {
+        vec_clear[u32](&(*p).blocked)
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        var i: usize = 0
+        while i < vec_len[u8](&(*p).pure) {
+            if vec_at[u8](&(*p).pure, i) == 0 {
+                let name: u32 = ast.fn_name((*p).b, i)
+                let at: usize = method_part((*p).it, name)
+                if at > 0 {
+                    rt.buf_clear(&text)
+                    contracttree.push_text(&text, "method ")
+                    rt.buf_push_bytes(&text, intern.intern_ptr((*p).it, name) + at as u64,
+                        intern.intern_length((*p).it, name) - at)
+                    vec_push[u32](&(*p).blocked, contracttree.name_from((*p).it, &text))
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Start of the text after the last `__` (0 = the name has none).
+fn method_part(it: *mut intern.Interner, name: u32) -> usize {
+    unsafe {
+        let n: usize = intern.intern_length(it, name)
+        let text: u64 = intern.intern_ptr(it, name)
+        var i: usize = n
+        while i >= 2 {
+            if rt.ld8(text, i - 1) == 95 as u8 && rt.ld8(text, i - 2) == 95 as u8 {
+                return i
+            }
+            i = i - 1
+        }
+        return 0
+    }
+}
+
+fn may_call(p: *mut Purity, name: u32) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < 4 {
+            if (*p).reading[i] == name {
+                return !listed(&(*p).blocked, name)
+            }
+            i = i + 1
+        }
+        let fi: i64 = ast.fn_find((*p).b, name)
+        return fi >= 0 && vec_at[u8](&(*p).pure, fi as usize) != 0
+    }
+}
+
+fn listed(v: *mut Vec[u32], x: u32) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](v) {
+            if vec_at[u32](v, i) == x { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn purity_of(p: *mut Purity, fi: usize) -> bool {
+    unsafe { return vec_at[u8](&(*p).pure, fi) != 0 }
+}
+
+// `old(e)` is no function: inside an `ensures` only what it wraps counts.
+fn purity_allow_old(p: *mut Purity, old_word: u32) {
+    unsafe { (*p).old_word = old_word }
+}
+
+// May `e` stand in a condition? Reading methods are always allowed here.
+fn purity_condition(p: *mut Purity, e: u32) -> bool {
+    unsafe {
+        return expr_pure(p, e, true)
+    }
+}
+
+fn expr_pure(p: *mut Purity, e: u32, condition: bool) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*p).b
+        let k: u32 = ast.e_kind(b, e)
+        if k == ast.E_LAMBDA || k == ast.E_SYSCALL { return false }
+        // 5 = `parser.U_INOUT`
+        if k == ast.E_UN && ast.e_a(b, e) == 5 { return false }
+        let is_old: bool = k == ast.E_CALL && ast.e_a(b, e) == (*p).old_word && ast.e_c(b, e) == 1
+        if k == ast.E_CALL && !is_old {
+            let name: u32 = ast.e_a(b, e)
+            if !(condition && is_reading(p, name)) && !may_call(p, name) { return false }
+        }
+        var parts: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&parts)
+        contracttree.children(b, e, &parts)
+        var i: usize = 0
+        while i < vec_len[u32](&parts) {
+            if !expr_pure(p, vec_at[u32](&parts, i), condition) { return false }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn is_reading(p: *mut Purity, name: u32) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < 4 {
+            if (*p).reading[i] == name { return true }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn body_pure(p: *mut Purity, fi: usize) -> bool {
+    unsafe {
+        var locals: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&locals)
+        return block_pure(p, ast.fn_body((*p).b, fi), &locals)
+    }
+}
+
+fn block_pure(p: *mut Purity, blk: u32, locals: *mut Vec[u32]) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*p).b
+        var i: u32 = 0
+        while i < ast.b_len(b, blk) {
+            if !stmt_pure(p, ast.slist_at(b, ast.b_off(b, blk) + i), locals) { return false }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn opt_pure(p: *mut Purity, e: u32) -> bool {
+    unsafe {
+        return e == ast.NOTHING || expr_pure(p, e, false)
+    }
+}
+
+fn is_local(p: *mut Purity, target: u32, locals: *mut Vec[u32]) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*p).b
+        return ast.e_kind(b, target) == ast.E_ID && listed(locals, ast.e_a(b, target))
+    }
+}
+
+fn stmt_pure(p: *mut Purity, s: u32, locals: *mut Vec[u32]) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*p).b
+        let k: u32 = ast.s_kind(b, s)
+        if k == ast.S_LET || k == ast.S_VAR {
+            vec_push[u32](locals, ast.s_a(b, s))
+            return opt_pure(p, ast.s_c(b, s))
+        }
+        if k == ast.S_ZUW || k == ast.S_ZUWOP {
+            return is_local(p, ast.s_a(b, s), locals) && opt_pure(p, ast.s_b(b, s))
+        }
+        if k == ast.S_STEP { return is_local(p, ast.s_a(b, s), locals) }
+        if k == ast.S_EXPR || k == ast.S_RET { return opt_pure(p, ast.s_a(b, s)) }
+        if k == ast.S_IF {
+            let other: u32 = ast.s_c(b, s)
+            return opt_pure(p, ast.s_a(b, s)) && block_pure(p, ast.s_b(b, s), locals)
+                && (other == ast.NOTHING || stmt_pure(p, other, locals))
+        }
+        if k == ast.S_WHILE {
+            return opt_pure(p, ast.s_a(b, s)) && block_pure(p, ast.s_b(b, s), locals)
+        }
+        if k == ast.S_FOR {
+            vec_push[u32](locals, ast.s_a(b, s))
+            return opt_pure(p, ast.s_b(b, s)) && opt_pure(p, ast.s_c(b, s)) && block_pure(p, ast.s_d(b, s), locals)
+        }
+        if k == ast.S_BLOCK { return block_pure(p, ast.s_a(b, s), locals) }
+        return k != ast.S_DEFER && k != ast.S_ERRDEFER
+    }
+}

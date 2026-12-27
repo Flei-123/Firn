@@ -2575,6 +2575,7 @@ compute it",
         } else {
             None
         };
+        let contracts = crate::contracts::parse::clauses(self);
         let mut attrs = std::mem::take(&mut self.pending_attrs);
         let mut ret = ret;
         if is_async {
@@ -2586,6 +2587,9 @@ compute it",
         // from `#[link_name(c_symbol)]` if present, otherwise the bare
         // Firn name (no `_F0.` mangling — `modules::symbol`).
         if is_extern {
+            if !contracts.is_empty() {
+                self.error_here("'extern fn' cannot carry 'requires' or 'ensures'".to_string());
+            }
             if self.at(&TokKind::LBrace) {
                 self.error_here(
                     "'extern fn' has no body; end the declaration with ';' instead of '{'"
@@ -2633,6 +2637,7 @@ compute it",
         }
         self.cur_ret = saved_ret;
         self.recovering = false;
+        crate::contracts::parse::attach(contracts, &mut body);
         self.finish_body(&ref_params, &mut body, ret.as_ref());
         crate::localfn::drain(self, prog);
         prog.funcs.push(FnDecl { name, params, ret, body, span: start, attrs, extern_info: None, is_const });
