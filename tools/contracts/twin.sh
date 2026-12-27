@@ -24,13 +24,31 @@ verdict() {
     rm -f "$WORK/out"
 }
 
+# A proof must not change behaviour: the same run with every check kept. Only
+# dev is compared, `#[unchecked]` and release-fast have no checks to keep.
+false_proof() { # $1 = compiler, $2 = program, $3 = its normal verdict
+    local kept
+    kept=$(FIRN_CONTRACT_KEEP_CHECKS=1 verdict "$1" "$2" dev)
+    [ "$kept" = "$3" ] || echo "FALSE PROOF $(basename "$1") $(basename "$2" .fi): $3 / kept: $kept" >> "$WORK/unsound"
+}
+
+: > "$WORK/unsound"
 for program in tests/78[234]*.fi tests/neg/784*.fi; do
     for level in dev release-fast; do
         a=$(verdict "$FIRNC" "$program" "$level")
         b=$(verdict "$FIRNC1" "$program" "$level")
         [ "$a" = "$b" ] || echo "$(basename "$program" .fi) $level"
+        if [ "$level" = dev ]; then
+            false_proof "$FIRNC" "$program" "$a"
+            false_proof "$FIRNC1" "$program" "$b"
+        fi
     done
 done > "$WORK/gaps"
+if [ -s "$WORK/unsound" ]; then
+    cat "$WORK/unsound"
+    echo "twin: FAIL (dropping proven checks changes a run)"
+    exit 1
+fi
 
 if diff <(grep -v '^#' tools/contracts/twin_gaps.txt) "$WORK/gaps"; then
     echo "twin: PASS ($(wc -l < "$WORK/gaps") known deviations)"

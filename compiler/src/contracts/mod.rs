@@ -53,6 +53,12 @@ pub(crate) fn prepare(prog: &mut Program, dg: &mut Diags) {
     });
 }
 
+/// Test hook: proofs still reject programs, but no check is dropped, so a wrong
+/// proof shows up as a difference in behaviour (tools/contracts/fuzz.py).
+pub(crate) fn keep_checks() -> bool {
+    std::env::var_os("FIRN_CONTRACT_KEEP_CHECKS").is_some()
+}
+
 /// Decides every contract obligation the compiler can see.
 pub(crate) fn prove(prog: &mut Program, info: &TypeInfo, dg: &mut Diags) {
     STATE.with(|s| {
@@ -60,7 +66,11 @@ pub(crate) fn prove(prog: &mut Program, info: &TypeInfo, dg: &mut Diags) {
         if state.table.is_empty() {
             return;
         }
-        state.proven = walk::run(prog, info, &state.table, dg);
+        let outcome = walk::run(prog, info, &state.table, dg);
+        if !keep_checks() {
+            walk_call::redirect(prog, &outcome);
+            state.proven = outcome.proven;
+        }
         desugar::drop_unused(prog, &state.table);
     });
 }

@@ -1,10 +1,7 @@
 # Contracts: `requires`, `ensures`, `#[no_panic]`
 
-Status: firnc0 implements everything below. firnc1 parses the clauses and
-checks them at run time, but has no prover yet: it accepts a call or return
-that firnc0 rejects as false (the program then stops with exit 101), and it
-does not know `#[no_panic]`. Until the two agree, no file under `lib/` may use
-contracts. The open differences are listed in `tools/contracts/twin_gaps.txt`.
+Status: firnc0 and firnc1 implement everything below and have to agree
+(`tools/contracts/twin.sh`).
 
 ```firn
 fn at(v: &Vec[i32], i: usize) -> i32
@@ -38,11 +35,13 @@ assumption there, so a broken contract adds no undefined behaviour of its own.
 
 ## Ways in that are always checked
 
-Function values, `dyn`, interface methods, method calls `x.m(..)`, calls inside
-`match` arms and closures go through the checked entry `f`. Only a direct call
-that was proven uses the unchecked one (`f__impl`; these names show up in panic
-traces). Method calls are therefore never elided yet, and a method call that is
-provably wrong is found only at run time.
+Function values, `dyn`, interface methods, calls inside `match` arms and
+closures go through the checked entry `f`. Only a direct call or a method call
+`x.m(..)` whose target is known that was proven uses the unchecked one
+(`f__impl`; these names show up in panic traces).
+
+A function with a `match`, `try` or `catch` in its body keeps every `ensures`
+check: such code can return where the prover does not look.
 
 ## What the prover can and cannot do
 
@@ -96,5 +95,9 @@ if i < v.len() {
 }
 ```
 
-Tests: `tests/782*.fi`, `tests/783*.fi`, `tests/neg/784*.fi`, `tools/contracts/run.sh`,
-`tools/contracts/twin.sh`. Code: `compiler/src/contracts/`, `lib/firnc1/contract*.fi`.
+`FIRN_CONTRACT_KEEP_CHECKS=1` is a test hook: the compiler proves and rejects
+as usual but drops no check. The gate compares such a build with a normal one;
+a difference is a wrong proof.
+
+Tests: `tests/782*.fi`, `tests/783*.fi`, `tests/784*.fi`, `tests/neg/784*.fi`,
+`tools/contracts/run.sh`, `tools/contracts/twin.sh`. Code: `compiler/src/contracts/`, `lib/firnc1/contract*.fi`.

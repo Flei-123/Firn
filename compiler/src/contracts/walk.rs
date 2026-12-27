@@ -39,15 +39,14 @@ pub(super) struct Walker<'a> {
     pub diverged: bool,
 }
 
-pub(super) fn run(prog: &mut Program, info: &TypeInfo, table: &Table, dg: &mut Diags) -> HashSet<ExprId> {
+pub(super) fn run(prog: &Program, info: &TypeInfo, table: &Table, dg: &mut Diags) -> Outcome {
     let mut out = Outcome::default();
     for f in &prog.funcs {
         if !table.wrappers.contains(&f.name) && concerns(f, info, table) {
             walk_function(f, info, table, dg, &mut out);
         }
     }
-    super::walk_call::redirect(prog, &out);
-    out.proven
+    out
 }
 
 fn concerns(f: &FnDecl, info: &TypeInfo, table: &Table) -> bool {

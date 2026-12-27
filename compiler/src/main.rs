@@ -1740,6 +1740,7 @@ fn cache_dir_for(opts: &Options) -> Option<PathBuf> {
     let cacheable = matches!(opts.emit, Emit::Exe | Emit::Asm | Emit::Check)
         && !opts.no_cache
         && !buildcache::disabled_by_env()
+        && !contracts::keep_checks()
         && !opts.stats
         && !pgo::active()
         && !opts.timings
