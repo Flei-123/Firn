@@ -200,6 +200,11 @@ FUI_THEME_DIR="$W/repaint-home" "$W/scenerepaint"
 # A review picture and the slider frame time: printed, without a limit.
 "$FIRNC" --opt-level=release-fast -o "$W/themeeditshot" tools/fui/themeeditshot_main.fi
 FUI_THEME_DIR="$W/editorui-home" "$W/themeeditshot" "$W" themeeditor 1180 760
+# a theme id that does not exist is an error, not a picture of another theme
+if FUI_THEME_DIR="$W/editorui-home" "$W/themeeditshot" "$W" unknown 1180 760 dark en 0 no-such-theme; then
+    echo "  themeeditshot accepted an unknown theme id"
+    exit 1
+fi
 "$FIRNC" --opt-level=release-fast -o "$W/themeeditframe" tools/fui/themeeditframe_main.fi
 FUI_THEME_DIR="$W/editorui-home" "$W/themeeditframe"
 bash tools/fui/check_theme_reader.sh
