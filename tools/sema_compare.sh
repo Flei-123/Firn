@@ -16,6 +16,7 @@
 # -- almost all of them import a module whose names are unknown on their own.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. tools/testkit/parallel.sh
 # A temp directory of its own per run: two simultaneous runs (e.g. the main
 # repo and a worktree) otherwise used THE SAME /tmp files and
 # overwrote each other's comparison output -- which looked like a
@@ -46,41 +47,43 @@ exprs=0
 first=""
 differing=""
 
-while IFS= read -r f; do
+compare_one() {
+    local f=$1 TMPD=$2
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
     if head -n 3 "$f" | grep -q '^// firnc1_skip'; then
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     if ! "$FIRNC" --emit=types "$f" > "$TMPD"/semv_a.txt 2>/dev/null; then
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     "$DUMP" "$f" > "$TMPD"/semv_b.txt 2>/dev/null
     rc=$?
     if [ "$rc" -eq 3 ]; then
-        noncore=$((noncore+1))
-        continue
+        echo "+noncore 1"
+        return 0
     fi
     if [ "$rc" -eq 4 ]; then
-        comptime=$((comptime+1))
-        continue
+        echo "+comptime 1"
+        return 0
     fi
     if [ "$rc" -eq 0 ] && cmp -s "$TMPD"/semv_a.txt "$TMPD"/semv_b.txt; then
-        same=$((same+1))
+        echo "+same 1"
         # Every " :" is a typed expression.
         n=$(grep -o ' :' "$TMPD"/semv_a.txt | wc -l)
-        exprs=$((exprs + n))
-        continue
+        echo "+exprs $n"
+        return 0
     fi
-    different=$((different+1))
+    echo "+different 1"
     if echo "$KNOWN" | tr ' ' '\n' | grep -qxF "$f"; then
-        known=$((known+1))
+        echo "+known 1"
     else
-        differing="$differing\n    $f (rc=$rc)"
-        [ -z "$first" ] && first="$f (rc=$rc)"
+        echo "!differing $f (rc=$rc)"
     fi
-done < <(find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/stable/*' | sort)
+    return 0
+}
+par_compare compare_one < <(find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/stable/*' | sort)
 
 echo "SAME:          $same"
 echo "DIFFERENT:     $different   (known and named: $known)"

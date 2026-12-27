@@ -305,31 +305,18 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 
 . "$ROOT/tools/testcases/cases.sh"
+. "$ROOT/tools/testcases/parallel_cases.sh"
 
 echo "== 3. positive tests (in every build level) =="
 PROGS=$(ls tests/*.fi tests/opt/*.fi examples/*.fi)
-NPROG=0
 SHARD_INDEX=${TEST_SHARD_INDEX:-0}
 SHARD_COUNT=${TEST_SHARD_COUNT:-1}
-PROG_ID=0
-for f in $PROGS; do
-    PROG_ID=$((PROG_ID + 1))
-    [ $(((PROG_ID - 1) % SHARD_COUNT)) -eq "$SHARD_INDEX" ] || continue
-    NPROG=$((NPROG + 1))
-    printf '  %-40s' "$f"
-    run_case "$f" opt
-    run_case "$f" noopt
-    run_case "$f" devfast
-    run_case "$f" safe
-    echo "  [opt+noopt+devfast+safe]"
-done
-echo "   $NPROG programs x 4 runs (release-fast / no-opt / dev-fast / release-safe)"
+mapfile -t SHARD_PROGS < <(printf '%s\n' $PROGS | awk -v i="$SHARD_INDEX" -v n="$SHARD_COUNT" '(NR - 1) % n == i')
+par_tally < <(printf '%s\n' "${SHARD_PROGS[@]}" | par_each positive_case_worker "$PAR_SERIAL_TABLE")
+echo "   ${#SHARD_PROGS[@]} programs x 4 runs (release-fast / no-opt / dev-fast / release-safe)"
 
 echo "== 4. negative tests (error messages) =="
-for f in tests/neg/*.fi; do
-    echo "  $f"
-    run_neg_case "$f"
-done
+par_tally < <(printf '%s\n' tests/neg/*.fi | par_each negative_case_worker)
 
 echo "== 5. proof of the optimiser =="
 bash test_opt.sh > "$WORK/opt.log" 2>&1 && OPTRC=0 || OPTRC=$?
@@ -713,6 +700,14 @@ if bash tools/testkit/selftest.sh > "$WORK/testkit.log" 2>&1; then
 else
     bad "tools/testkit/selftest.sh failed (see .test-work/testkit.log)"
     tail -20 "$WORK/testkit.log" | sed 's/^/   /' || true
+fi
+
+if bash tools/testkit/parallel_test.sh > "$WORK/parallel.log" 2>&1; then
+    ok
+    tail -1 "$WORK/parallel.log" | sed 's/^/   /' || true
+else
+    bad "tools/testkit/parallel_test.sh failed (see .test-work/parallel.log)"
+    grep FAIL "$WORK/parallel.log" | head -10 | sed 's/^/   /' || true
 fi
 
 echo "== 21c2. pin tools: check_all + blobs.sh (tools/pin/check_all_test.sh); fleet state is reported, not gated =="

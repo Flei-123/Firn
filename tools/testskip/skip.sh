@@ -6,9 +6,9 @@ ROOT=${ROOT:-$(cd "$TESTSKIP_HERE/../.." && pwd)}
 . "$TESTSKIP_HERE/store.sh"
 
 # Never part of an input: kernel views and caches that are keyed by content themselves.
-TESTSKIP_IGNORE='^/(proc|sys|dev)(/|$)|^/(tmp|dev/shm)$|^/tmp/heavy-run\.[^/]*$|/__pycache__(/|$)|\.pyc$|/\.cache/firn(/|$)|/\.cache/firn-test-records(/|$)|/\.cargo/\.(package-cache|global-cache)|/\.cargo-(build-)?lock$'
+TESTSKIP_IGNORE='^/(proc|sys|dev)(/|$)|^/(tmp|dev/shm)$|^/tmp/heavy-run\.[^/]*$|/__pycache__(/|$)|\.pyc$|/\.cache/firn(/|$)|/\.cache/firn-test-records(/|$)|/\.cargo/\.(package-cache|global-cache)|/\.cargo[a-z-]*-lock$'
 # Variables that differ between sessions without changing what a test does.
-TESTSKIP_VOLATILE='^(PWD|OLDPWD|SHLVL|_|TMPDIR|WORK|TEST_WORK|TEST_STAGE|TEST_STAGE_ACTIVE|HEAVY_.*|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|CLAUDE.*|.*_API_KEY|TESTSKIP.*|STAGE_LOG_DIR|GATE_LOGS)='
+TESTSKIP_VOLATILE='^(PWD|OLDPWD|SHLVL|_|TMPDIR|WORK|TEST_WORK|TEST_STAGE|TEST_STAGE_ACTIVE|HEAVY_.*|INVOCATION_ID|JOURNAL_STREAM|SYSTEMD_EXEC_PID|CLAUDE.*|.*_API_KEY|TESTSKIP.*|STAGE_LOG_DIR|GATE_LOGS|TEST_JOBS|GATE_JOBS)='
 # No receiving calls: they tell the parser nothing and a transfer would stop on every packet.
 TESTSKIP_NETWORK_CALLS='socket,connect,bind,sendto,sendmsg,sendmmsg'
 TESTSKIP_PROGRAM_CALLS="%file,%process,$TESTSKIP_NETWORK_CALLS,getrandom,clock_gettime,gettimeofday,time,times,nanosleep,clock_nanosleep"

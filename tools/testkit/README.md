@@ -14,6 +14,11 @@ Python (`testkit.py`):
     sys.path.insert(0, os.path.join(os.environ.get("FIRN", "/root/firn"), "tools/testkit"))
     from testkit import Kit, read_ppm, parse_ppm, parse_ppm_np, ppm_diff, ppm_crop, ppm_to_png
 
+Many files at once (`parallel.sh`): `par_each <worker> [serial table]` runs one worker per input line with a folder
+of its own, prints the results in input order and turns a dead worker into a red run; `par_tally` adds up what the
+workers report. `TEST_JOBS` (8, at most 16) is the one setting for how many run at once. `serial.tsv` lists, with the
+reason, what never runs beside another program. Proof: `parallel_test.sh` (test.sh section 21c).
+
 `adopt.py FILE.sh ...` switches scripts that carry the exact old pair of definitions (counters `pass`/`fail`) to the kit
 (`--dry-run` shows which); scripts with another form are reported and left alone (Certus `CHECKS`/`FAILS`, OpenPlan
 `check(ok, what)` are not covered yet: 100+ files, see the roadmap).

@@ -14,6 +14,7 @@
 # every diagnostic.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. tools/testkit/parallel.sh
 # A temp directory of its own per run: two simultaneous runs (e.g. the main
 # repo and a worktree) otherwise used THE SAME /tmp files and
 # overwrote each other's comparison output -- which looked like a
@@ -53,11 +54,12 @@ slow=0
 first=""
 differing=""
 
-while IFS= read -r f; do
+compare_one() {
+    local f=$1 TMPD=$2
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
     if head -n 3 "$f" | grep -q '^// firnc1_skip'; then
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     "$FIRNC" --emit=tokens "$f" > "$TMPD"/lexv_a.txt 2>"$TMPD"/lexv_ae.txt
     # Module fragments (`tests/modules/*.fi`) cannot be compiled
@@ -65,8 +67,8 @@ while IFS= read -r f; do
     # lexer. That is no question of the lexer -- such files are counted and
     # skipped.
     if grep -q "cannot read" "$TMPD"/lexv_ae.txt; then
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     "$DUMP" "$f" > "$TMPD"/lexv_b.txt 2>"$TMPD"/lexv_be.txt
     # The counts are only on the error output when there were NO
@@ -74,25 +76,26 @@ while IFS= read -r f; do
     if grep -q '^; tokens ' "$TMPD"/lexv_be.txt; then
         t=$(awk '{print $3}' "$TMPD"/lexv_be.txt)
         g=$(awk '{print $5}' "$TMPD"/lexv_be.txt)
-        tokens=$((tokens + ${t:-0}))
-        slow=$((slow + ${g:-0}))
+        echo "+tokens ${t:-0}"
+        echo "+slow ${g:-0}"
         : > "$TMPD"/lexv_be.txt
     else
-        with_diag=$((with_diag+1))
+        echo "+with_diag 1"
     fi
     if cmp -s "$TMPD"/lexv_a.txt "$TMPD"/lexv_b.txt && cmp -s "$TMPD"/lexv_ae.txt "$TMPD"/lexv_be.txt; then
-        same=$((same+1))
+        echo "+same 1"
     else
-        different=$((different+1))
+        echo "+different 1"
         if echo "$KNOWN" | tr ' ' '\n' | grep -qxF "$f"; then
-            known=$((known+1))
+            echo "+known 1"
         else
-            unexpected=$((unexpected+1))
-            differing="$differing\n    $f"
-            [ -z "$first" ] && first="$f"
+            echo "+unexpected 1"
+            echo "!differing $f"
         fi
     fi
-done < <(find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/stable/*' | sort)
+    return 0
+}
+par_compare compare_one < <(find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/stable/*' | sort)
 
 echo "SAME:          $same"
 echo "DIFFERENT:     $different   (known and named: $known)"

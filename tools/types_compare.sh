@@ -13,6 +13,7 @@
 # System V class of every argument and of the return value including `sret`.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. tools/testkit/parallel.sh
 # A temp directory of its own per run: two simultaneous runs (e.g. the main
 # repo and a worktree) otherwise used THE SAME /tmp files and
 # overwrote each other's comparison output -- which looked like a
@@ -38,33 +39,35 @@ with_structs=0
 first=""
 differing=""
 
-while IFS= read -r f; do
+compare_one() {
+    local f=$1 TMPD=$2
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
     if head -n 3 "$f" | grep -q '^// firnc1_skip'; then
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     if ! "$FIRNC" --emit=layout "$f" > "$TMPD"/typv_a.txt 2>/dev/null; then
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     "$DUMP" "$f" > "$TMPD"/typv_b.txt 2>/dev/null
     rc=$?
     if [ "$rc" -eq 3 ]; then
-        noncore=$((noncore+1))
-        continue
+        echo "+noncore 1"
+        return 0
     fi
-    grep -q '^  (struct' "$TMPD"/typv_a.txt && with_structs=$((with_structs+1))
+    grep -q '^  (struct' "$TMPD"/typv_a.txt && echo "+with_structs 1"
     if [ "$rc" -eq 0 ] && cmp -s "$TMPD"/typv_a.txt "$TMPD"/typv_b.txt; then
-        same=$((same+1))
+        echo "+same 1"
     elif head -n 3 "$f" | grep -q '^// diff: neg'; then
-        invalid=$((invalid+1))
+        echo "+invalid 1"
     else
-        different=$((different+1))
-        differing="$differing\n    $f (rc=$rc)"
-        [ -z "$first" ] && first="$f (rc=$rc)"
+        echo "+different 1"
+        echo "!differing $f (rc=$rc)"
     fi
-done < <(find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/stable/*' | sort)
+    return 0
+}
+par_compare compare_one < <(find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/stable/*' | sort)
 
 echo "SAME:          $same"
 echo "DIFFERENT:     $different"
