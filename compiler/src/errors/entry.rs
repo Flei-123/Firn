@@ -60,6 +60,11 @@ fn word_end(b: &[u8], mut i: usize) -> usize {
 }
 
 fn find_main(src: &str) -> Option<Signature<'_>> {
+    // Every module passes here; walking all its bytes only pays when some
+    // `main` could have such a signature (comments may still be among them).
+    if !src.match_indices("main").any(|(at, _)| signature(src, at).is_some()) {
+        return None;
+    }
     let b = src.as_bytes();
     let mut i = 0;
     while i < b.len() {

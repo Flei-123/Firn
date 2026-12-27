@@ -20,7 +20,7 @@ stylesheet. The format is documented in `docs/fui-style.md` ("A page like HTML")
 | tables | `pagemodel`, `pageerr` |
 | check | `pagecheck`, `pagerules`, `pageenv`, `pagetypes` |
 | run | `pagestate`, `pagevalue`, `pageeval`, `pagerun`, `pagecontrol` |
-| host side | `pageview`, `pageapp`, `pagebare`, `pagefiles` (live reload; `lib/@web` has a stub), `pagereport`, `pagemsg` |
+| host side | `pageview`, `pageapp`, `pagefields` (text fields across rebuilds), `pagewidgets` (standard controls, imported only by pages that have one), `pageimages`, `pagebare`, `pagefiles` (live reload; `lib/@web` has a stub), `pagereport`, `pagemsg` |
 
 ## Rules
 
@@ -30,5 +30,5 @@ stylesheet. The format is documented in `docs/fui-style.md` ("A page like HTML")
 
 ## Tests
 
-`tools/fui/page_main.fi` (format, clicks, keyboard, reload, bare host), `tools/fui/pages.sh --check examples` (generated modules
+`tools/fui/page_main.fi` (format, clicks, keyboard, reload, bare host), `tools/fui/pagefield_main.fi` (text fields, pictures), `tools/fui/pages.sh --check examples` (generated modules
 are current), `tools/fui/check_explorer_size.sh` (the explorer does not grow). All run from `tools/fui/run.sh`.

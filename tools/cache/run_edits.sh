@@ -31,6 +31,20 @@ compare() { # <label>
     if [ "$c" = "0" ]; then
         cmp -s warm cold && cmp -s again cold; check "$1: binaries" $?
     fi
+    compare_check "$1" "$c"
+}
+
+# `check` answers like the build: from scratch, fresh and remembered.
+compare_check() { # <label> <build exit code>
+    "$FIRNC" check main.fi 2> fresh.err
+    local f=$?
+    "$FIRNC" check main.fi 2> kept.err
+    local k=$?
+    "$FIRNC" check --no-cache main.fi 2> scratch.err
+    local s=$?
+    [ "$f" = "$2" ] && [ "$k" = "$2" ] && [ "$s" = "$2" ]; check "$1: check exit codes" $?
+    cmp -s fresh.err cold.err && cmp -s kept.err cold.err && cmp -s scratch.err cold.err
+    check "$1: check diagnostics" $?
 }
 
 edit() { # <file> <from> <to>
@@ -44,6 +58,9 @@ compare "first build"
 grep -q '^main.fi\|shapes.fi' cold.err; check "the fixture has a warning" $?
 FIRN_CACHE_LOG=1 "$FIRNC" main.fi -o hit 2> hit.log
 grep -q '^cache: hit' hit.log; check "warnings and include still hit" $?
+FIRN_CACHE_LOG=1 "$FIRNC" check main.fi 2> /dev/null
+FIRN_CACHE_LOG=1 "$FIRNC" check main.fi 2> hit.log
+grep -q '^cache: hit' hit.log; check "a repeated check is remembered" $?
 edit shapes.fi "const SIDES: i64 = 4" "const SIDES: i64 = 6"
 compare "constant"
 edit shapes.fi "return x * 1" "return x * 10"

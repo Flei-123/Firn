@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/firnc1/checkcli.fi -- the command line of `firnc1 check FILE...`, the
+// counterpart of compiler/src/check/cli.rs. The check itself is the pipeline of
+// a build in bin/firnc1.fi, which stops after the lowering.
+
+import rt
+import ast
+import intern
+import diagnostics.codes
+
+export { check_is_command, check_refused, check_file_count, check_each, check_missing_main }
+
+// Room for the options of one child; a command line beyond it is refused.
+const MAX_ARGS: usize = 256
+
+fn has_prefix(a: u64, prefix: u64) -> bool {
+    let n: usize = rt.c_length(prefix)
+    return rt.c_length(a) >= n && rt.mem_eq(a, prefix, n)
+}
+
+fn is_word(a: u64, word: u64) -> bool {
+    return rt.c_length(a) == rt.c_length(word) && has_prefix(a, word)
+}
+
+fn is_source_file(a: u64) -> bool {
+    unsafe {
+        var dash: [u8; 2] = "-\0"
+        var suffix: [u8; 4] = ".fi\0"
+        let n: usize = rt.c_length(a)
+        if n < 3 || has_prefix(a, (&dash[0]) as u64) {
+            return false
+        }
+        return rt.mem_eq(a + ((n - 3) as u64), (&suffix[0]) as u64, 3)
+    }
+}
+
+fn check_is_command(start: u64) -> bool {
+    unsafe {
+        var word: [u8; 6] = "check\0"
+        return rt.arg_count(start) > 1 && is_word(rt.arg_ptr(start, 1), (&word[0]) as u64)
+    }
+}
+
+// Options that write a file contradict `check`; the first one is reported.
+fn check_refused(start: u64) -> bool {
+    var i: usize = 2
+    while i < rt.arg_count(start) {
+        let a: u64 = rt.arg_ptr(start, i)
+        if writes_a_file(a) {
+            say_refused(a)
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn writes_a_file(a: u64) -> bool {
+    unsafe {
+        var out: [u8; 3] = "-o\0"
+        var emit: [u8; 8] = "--emit=\0"
+        var lock: [u8; 7] = "--lock\0"
+        var locked: [u8; 9] = "--locked\0"
+        var header: [u8; 9] = "--header\0"
+        var def: [u8; 6] = "--def\0"
+        var deps: [u8; 11] = "--deps-out\0"
+        // `--locked` only reads the lock file.
+        if is_word(a, (&locked[0]) as u64) {
+            return false
+        }
+        return has_prefix(a, (&out[0]) as u64) || has_prefix(a, (&emit[0]) as u64)
+        || has_prefix(a, (&lock[0]) as u64) || has_prefix(a, (&header[0]) as u64)
+        || has_prefix(a, (&def[0]) as u64) || has_prefix(a, (&deps[0]) as u64)
+    }
+}
+
+fn say_refused(a: u64) {
+    unsafe {
+        var front: [u8; 55] = "error: 'check' writes no output file, so it takes no '\0"
+        var back: [u8; 42] = "'\nnote: 'firnc --help' shows the options\n\0"
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        rt.buf_push_bytes(&text, (&front[0]) as u64, 54)
+        rt.buf_push_bytes(&text, a, rt.c_length(a))
+        rt.buf_push_bytes(&text, (&back[0]) as u64, 41)
+        codes.code_report(rt.buf_ptr(&text), rt.buf_len(&text))
+    }
+}
+
+fn check_file_count(start: u64) -> usize {
+    var n: usize = 0
+    var i: usize = 2
+    while i < rt.arg_count(start) {
+        if is_source_file(rt.arg_ptr(start, i)) {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// One process per root file, like firnc0; the worst exit status wins.
+fn check_each(start: u64) -> i32 {
+    if rt.arg_count(start) >= MAX_ARGS {
+        return 2
+    }
+    var worst: i64 = 0
+    var i: usize = 2
+    while i < rt.arg_count(start) {
+        if is_source_file(rt.arg_ptr(start, i)) {
+            let code: i64 = check_one(start, i)
+            if code < 0 {
+                return 2
+            }
+            if code > worst {
+                worst = code
+            }
+        }
+        i = i + 1
+    }
+    return worst as i32
+}
+
+fn check_one(start: u64, file: usize) -> i64 {
+    unsafe {
+        var exe: [u8; 15] = "/proc/self/exe\0"
+        var argv: [u64; 256] = [0; 256]
+        var n: usize = 0
+        var i: usize = 0
+        while i < rt.arg_count(start) {
+            let a: u64 = rt.arg_ptr(start, i)
+            // Arguments 0 and 1 are the program and `check` itself.
+            if i < 2 || i == file || !is_source_file(a) {
+                argv[n] = a
+                n = n + 1
+            }
+            i = i + 1
+        }
+        argv[n] = 0
+        return rt.run((&exe[0]) as u64, (&argv[0]) as u64)
+    }
+}
+
+// A build of firnc1 only notices a missing `main` at the linker, which `check`
+// never reaches; the message is the one of firnc0's type checker.
+fn check_missing_main(tree: *mut ast.Tree, it: *mut intern.Interner, path: u64, path_n: usize) -> bool {
+    unsafe {
+        var main_word: [u8; 4] = "main"
+        let main_name: i64 = intern.intern_find(it, (&main_word[0]) as u64, 4)
+        var i: usize = 0
+        while i < ast.fn_count(tree) {
+            if ast.fn_name(tree, i) as i64 == main_name {
+                return false
+            }
+            i = i + 1
+        }
+        var front: [u8; 49] = "error: the program has no function 'main'\n  --> \0"
+        var back: [u8; 41] = "\n  note: 'fn main() -> i32' is expected\n\0"
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        rt.buf_push_bytes(&text, (&front[0]) as u64, rt.c_length((&front[0]) as u64))
+        rt.buf_push_bytes(&text, path, path_n)
+        rt.buf_push_bytes(&text, (&back[0]) as u64, rt.c_length((&back[0]) as u64))
+        codes.code_report(rt.buf_ptr(&text), rt.buf_len(&text))
+        return true
+    }
+}

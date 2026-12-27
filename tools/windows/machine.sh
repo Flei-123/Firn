@@ -10,6 +10,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
+. "$ROOT/tools/testkit/parallel.sh"
 export FIRNLIB="$ROOT/lib"
 FIRNC="$ROOT/compiler/target/release/firnc"
 WORK="$ROOT/.win-machine"
@@ -121,14 +122,17 @@ echo "== 3b. no program of the corpus keeps a syscall instruction =="
 # written runtime text (panic_rt.rs) that no ordinary test touches until
 # something goes wrong. So the whole corpus is SCANNED rather than sampled.
 left=0; built=0
-for f in tests/*.fi examples/*.fi; do
-    b=$(basename "$f" .fi)
-    "$FIRNC" --target=x86_64-windows -o "$WORK/win/scan.exe" --keep-asm "$f" >/dev/null 2>&1 || continue
-    built=$((built + 1))
-    if grep -qE '^    syscall$' "$WORK/win/scan.s" 2>/dev/null; then
-        left=$((left + 1)); echo "      $b"
+scan_one() {
+    local f=$1 d=$2
+    "$FIRNC" --target=x86_64-windows -o "$d/scan.exe" --keep-asm "$f" >/dev/null 2>&1 || return 0
+    echo "+built 1"
+    if grep -qE '^    syscall$' "$d/scan.s" 2>/dev/null; then
+        echo "+left 1"; echo "      $(basename "$f" .fi)"
     fi
-done
+    return 0
+}
+# A dead worker means a program nobody scanned.
+par_tally < <(printf '%s\n' tests/*.fi examples/*.fi | par_each scan_one)
 [ "$left" -eq 0 ]; chk $? "$built Windows builds, $left of them with a syscall instruction"
 
 echo

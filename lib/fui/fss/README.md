@@ -15,6 +15,6 @@ CSS-subset style sheet reader for fUi. Text in, `fui.sheet` rules out (selector,
 | `fss_load.fi` | statement scanner, `load` / `load_file` |
 | `fss_live.fi` | hot reload: watcher plus fixed rule range in the sheet |
 | `fss_embed.fi` | a sheet built into the program (`__include_str`), every target |
-| `fss_app.fi` | `fui.app` glue: `attach`, `cls`, `ident` |
+| `fss_app.fi` | `fui.app` glue: `attach`, `attach_built_in` (web variant: lib/@web/fui/fss), `cls`, `ident` |
 
 Callers: `examples/fui_apps/fss_demo`, `lib/fui/appshot.fi` (`--resize-check`). Tests: `tests/6960..6963_fui_fss_*.fi`, `tools/fui/run.sh` section FSS. Format and decision: `docs/fui-style.md`.

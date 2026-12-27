@@ -91,7 +91,7 @@ A one line text field; the argument is the hint.
 let name: usize = app.entry(a, "Your name")
 ```
 
-Related: `app.set_secret`, `app.set_ime_next`, `app.set_focus`, `app.focus`, `app.focused_field`, `app.set_invalid`, `app.text_caret`, `app.set_text_caret`
+Related: `app.set_secret`, `app.set_ime_next`, `app.set_focus`, `app.focus`, `app.focused_field`, `app.set_invalid`, `app.text_caret`, `app.set_text_caret`, `app.drop_focus`, `app.field_keep`, `app.field_restore`
 
 ### `app.textarea`
 

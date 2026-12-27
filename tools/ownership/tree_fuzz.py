@@ -2,6 +2,7 @@
 import argparse
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -218,7 +219,8 @@ class Gen:
         main.append('    io.fmt_print_line(f"total {total}")')
         main += ["    return 0", "}"]
         src.append("\n".join(main) + "\n")
-        return "\n".join(src)
+        # The programs poke raw pointers and collector internals all over.
+        return re.sub(r"^fn ", "unsafe fn ", "\n".join(src), flags=re.M)
 
 
 VARIANTS = [("off", {}), ("on", {}), ("strict", {}), ("check", {}), ("on", {"FIRN_OWN_NO_REUSE": "1"})]

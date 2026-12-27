@@ -2087,6 +2087,7 @@ echo "== 18q. fui.appctl: THE STANDARD CONTROLS IN fui.app (checkbox, radio, tog
 # lib/fui/appctl.fi: clicks, arrow keys, tab pages, the drop-down list and the accessibility audit,
 # driven through the same entry points the hosts call. Own section (not 19).
 "$FIRNC" --opt-level=dev -o "$W/appctl_example" examples/fui_controls/main.fi
+"$FIRNC" --opt-level=release-safe --target=wasm32-browser -o "$W/explorer.wasm" examples/fui_apps/explorer/main.fi
 build appctl
 "$W/appctl"
 # r172: the drop-down list and the tooltip in windows of their own: against a
@@ -2277,6 +2278,8 @@ build sheetlayout
 build page
 mkdir -p "$W/pagedir"
 "$W/page" "$W/pagedir"
+build pagefield
+"$W/pagefield" "$W/pagedir"
 FIRNC="$FIRNC" bash tools/fui/pages.sh --check examples
 bash tools/fui/check_explorer_size.sh
 # a page program builds for the browser: nothing on the way from a page file to the window may reach for a file

@@ -14,6 +14,7 @@
 #      `comptime`) -- such files are COUNTED, not passed over.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. tools/testkit/parallel.sh
 # A temp directory of its own per run: two simultaneous runs (e.g. the main
 # repo and a worktree) otherwise used THE SAME /tmp files and
 # overwrote each other's comparison output -- which looked like a
@@ -64,26 +65,27 @@ skipped=0
 first=""
 differing=""
 
-while IFS= read -r f; do
+compare_one() {
+    local f=$1 TMPD=$2
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
     if head -n 3 "$f" | grep -q '^// firnc1_skip'; then
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     if ! "$FIRNC" --emit=ast-canon "$f" > "$TMPD"/parv_a.txt 2>/dev/null; then
         # firnc0 does not get through itself (module fragment, negative test).
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     "$DUMP" "$f" > "$TMPD"/parv_b.txt 2>/dev/null
     rc=$?
     if [ "$rc" -eq 1 ] && head -n 3 "$f" | grep -q '^// diff: neg'; then
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     if [ "$rc" -eq 3 ]; then
-        noncore=$((noncore+1))
-        continue
+        echo "+noncore 1"
+        return 0
     fi
     # `_fsegNN` are temporaries the parser names after a running node count (text
     # interpolation); the count differs wherever the two parsers build a different
@@ -93,17 +95,18 @@ while IFS= read -r f; do
     sed -E 's/(_fseg|__match#)[0-9]+/\1#/g' "$TMPD"/parv_a.txt > "$TMPD"/parv_a.n
     sed -E 's/(_fseg|__match#)[0-9]+/\1#/g' "$TMPD"/parv_b.txt > "$TMPD"/parv_b.n
     if [ "$rc" -eq 0 ] && cmp -s "$TMPD"/parv_a.n "$TMPD"/parv_b.n; then
-        same=$((same+1))
-        continue
+        echo "+same 1"
+        return 0
     fi
-    different=$((different+1))
+    echo "+different 1"
     if echo "$KNOWN" | tr ' ' '\n' | grep -qxF "$f"; then
-        known=$((known+1))
+        echo "+known 1"
     else
-        differing="$differing\n    $f (rc=$rc)"
-        [ -z "$first" ] && first="$f (rc=$rc)"
+        echo "!differing $f (rc=$rc)"
     fi
-done < <(find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/stable/*' | sort)
+    return 0
+}
+par_compare compare_one < <(find tests lib bin bench -name '*.fi' -not -type l -not -path 'tests/stable/*' | sort)
 
 echo "SAME:          $same"
 echo "DIFFERENT:     $different   (known and named: $known)"

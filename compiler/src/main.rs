@@ -271,6 +271,7 @@ mod ifconv;
 mod bitsel;
 mod bswapload;
 mod buildcache;
+mod check;
 mod cacheextras;
 mod fncache;
 mod cachemanifest;
@@ -328,6 +329,8 @@ enum Emit {
     FirOpt,
     /// print the source text produced by `comptime` only
     Comptime,
+    /// `check`: the front end of a build, no output
+    Check,
 }
 
 struct Options {
@@ -455,7 +458,8 @@ fn usage() -> String {
     format!(
         "{name} {ver} — compiler for {lang} (.{ext})\n\
          \n\
-         Usage: {c} [OPTIONS] file.{ext}\n\
+         Usage: {c} [OPTIONS] file.{ext}\n       \
+                {c} check [OPTIONS] file.{ext}...   (errors only, no output)\n\
          \n\
          Options:\n  \
          -o <path>          output file (default: input name without extension)\n  \
@@ -913,6 +917,9 @@ fn main() {
     if args[0] == "--lsp" && args[1..].iter().all(|a| a == "--stdio") {
         std::process::exit(lsp::serve());
     }
+    if args[0] == "check" {
+        std::process::exit(check::cli::run(&args[1..]));
+    }
     // ROUND KODIERER: `--object-only` takes a finished .s file and makes an
     // object file out of it -- the way `tools/kodierer/compare.py` sends the
     // same text once through `as` and once through the own encoder. Without
@@ -929,7 +936,11 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let rc = run(&opts);
+    std::process::exit(run_and_report(&opts));
+}
+
+fn run_and_report(opts: &Options) -> i32 {
+    let rc = run(opts);
     // ROUND FIRN-ENV: the manifest stands HERE and not inside `run`, so that
     // it is printed on every path -- also when the translation stops with an
     // error. Which variables were read is exactly the question one asks when
@@ -937,7 +948,7 @@ fn main() {
     if opts.env_log {
         eprint!("{}", env::manifest());
     }
-    std::process::exit(rc);
+    rc
 }
 
 /// `--object-only [--asm-intern] [--target=…] -o <out.o> <in.s>`
@@ -1483,7 +1494,7 @@ fn run(opts: &Options) -> i32 {
     }
 
     // --- Lowering to FIR ---
-    let pruning = prune::applicable(opts.only_object, matches!(opts.emit, Emit::Exe | Emit::Asm));
+    let pruning = prune::applicable(opts.only_object, matches!(opts.emit, Emit::Exe | Emit::Asm | Emit::Check));
     let lowered = if pruning {
         lower::lower_reach(&prog, &info, &mut dg)
     } else {
@@ -1509,6 +1520,17 @@ fn run(opts: &Options) -> i32 {
     drop(prog);
     heaptrim::release_free_pages();
     tm.mark("lower");
+    if opts.emit == Emit::Check {
+        tm.print();
+        if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
+            if !buildcache::tainted() && !has_comptime && check::verdict::store(dir, key) {
+                if let Some(rkey) = &resolve_key {
+                    cachemanifest::store(dir, rkey, key);
+                }
+            }
+        }
+        return 0;
+    }
     if opts.stats {
         eprintln!(
             "target:     {}\nprofile:    {}{}",
@@ -1681,6 +1703,12 @@ fn run(opts: &Options) -> i32 {
 }
 
 fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>, dir: &PathBuf, key: &str) -> Option<i32> {
+    if opts.emit == Emit::Check {
+        return check::verdict::replay(dir, key).then(|| {
+            buildcache::log("hit");
+            0
+        });
+    }
     if target::active().is_wasm() {
         let binary = buildcache::lookup_wasm(dir, key)?;
         let out = wasm_output(opts, path, target_out_manifest.clone());
@@ -1709,7 +1737,7 @@ fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>,
 }
 
 fn cache_dir_for(opts: &Options) -> Option<PathBuf> {
-    let cacheable = matches!(opts.emit, Emit::Exe | Emit::Asm)
+    let cacheable = matches!(opts.emit, Emit::Exe | Emit::Asm | Emit::Check)
         && !opts.no_cache
         && !buildcache::disabled_by_env()
         && !opts.stats

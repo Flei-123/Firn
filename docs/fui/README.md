@@ -16,7 +16,7 @@ The released Firn toolchain (`install.sh`) does not contain `fui` yet, so use a 
 | find a control | [controls.md](controls.md) |
 | copy a complete program | [cookbook.md](cookbook.md) |
 | look up a signature | [api.md](api.md) |
-| search the whole library | `firn doc lib/fui --html -o fui.html` (needs python3), [LIBS.md](../LIBS.md) |
+| search the whole library | `firn doc lib/fui --html -o fui.html` (needs python3), `docs/LIBS.md` (generated: `bash tools/gen_libs_index.sh`) |
 | use flexbox-like layout | [fui-lay.md](../fui-lay.md) |
 | build a phone screen | [fui-mobile.md](../fui-mobile.md), [fui-screen-platforms.md](../fui-screen-platforms.md) |
 | add navigation | [fui-nav.md](../fui-nav.md) |

@@ -19,6 +19,7 @@
 # more than six arguments).
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. tools/testkit/parallel.sh
 
 # Module search path (round 39): the std facade for both sides of the comparison.
 export FIRNLIB="$(pwd)/lib"
@@ -95,16 +96,17 @@ faulty=0
 first=""
 differing=""
 
-while IFS= read -r f; do
+compare_one() {
+    local f=$1 WORK=$2
     # r664: `// firnc1_skip: <why>` in the first lines = a stage-0-only feature (not yet in firnc1).
     if head -n 3 "$f" | grep -q '^// firnc1_skip'; then
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     # r936: `// self_compare_skip: <why>` = the output holds timings, so two correct builds never print the same.
     if head -n 3 "$f" | grep -q '^// self_compare_skip'; then
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     # Only files that `firnc0` can compile -- otherwise they would be two
     # different inputs. Since round 29 files with `import` count
@@ -114,29 +116,27 @@ while IFS= read -r f; do
             echo "ABORT: compiler binary vanished mid-run (worktree or target dir removed): $FIRNC / $FC1"
             exit 2
         fi
-        skipped=$((skipped+1))
-        continue
+        echo "+skipped 1"
+        return 0
     fi
     rm -f "$WORK/a.bin" "$WORK/a.bin.s" "$WORK/a.bin.o"
     "$FC1" "$f" -o "$WORK/a.bin" >/dev/null 2>&1
     rc=$?
     case "$rc" in
-        3) noncore=$((noncore+1)); continue;;
-        4) comptime=$((comptime+1)); continue;;
-        5) defer_count=$((defer_count+1)); continue;;
-        6) codegen=$((codegen+1)); continue;;
+        3) echo "+noncore 1"; return 0;;
+        4) echo "+comptime 1"; return 0;;
+        5) echo "+defer_count 1"; return 0;;
+        6) echo "+codegen 1"; return 0;;
     esac
     if [ "$rc" -ne 0 ]; then
-        faulty=$((faulty+1))
-        differing="$differing\n    $f (firnc1 rc=$rc)"
-        [ -z "$first" ] && first="$f (firnc1 rc=$rc)"
-        continue
+        echo "+faulty 1"
+        echo "!differing $f (firnc1 rc=$rc)"
+        return 0
     fi
     if [ ! -x "$WORK/a.bin" ]; then
-        faulty=$((faulty+1))
-        differing="$differing\n    $f (no executable file)"
-        [ -z "$first" ] && first="$f (no executable file)"
-        continue
+        echo "+faulty 1"
+        echo "!differing $f (no executable file)"
+        return 0
     fi
     tmo=$(run_timeout)
     ref_tmo=$((tmo * REF_TIMEOUT_FACTOR))
@@ -153,13 +153,14 @@ while IFS= read -r f; do
     { timeout "$tmo" "$WORK/a.bin" > "$WORK/a.out" 2>/dev/null; } 2>/dev/null
     ra=$?
     if [ "$rref" -eq "$ra" ] && cmp -s "$WORK/ref.out" "$WORK/a.out"; then
-        same=$((same+1))
+        echo "+same 1"
     else
-        different=$((different+1))
-        differing="$differing\n    $f (firnc0: $rref, firnc1: $ra)"
-        [ -z "$first" ] && first="$f (firnc0: $rref, firnc1: $ra)"
+        echo "+different 1"
+        echo "!differing $f (firnc0: $rref, firnc1: $ra)"
     fi
-done < <(find tests bench -name '*.fi' -not -type l -not -path 'tests/neg/*' -not -path 'tests/stable/*' -not -path 'tests/lexneg/*' | sort \
+    return 0
+}
+par_compare compare_one "$PAR_SERIAL_TABLE" < <(find tests bench -name '*.fi' -not -type l -not -path 'tests/neg/*' -not -path 'tests/stable/*' -not -path 'tests/lexneg/*' | sort \
     | awk -v k="$SHARD_K" -v n="$SHARD_N" 'NR % n == k')
 
 echo "SAME BEHAVIOUR:     $same"

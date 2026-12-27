@@ -23,7 +23,7 @@ fn main() {
 firn
 ```
 
-- `lib/` holds the standard library; `docs/LIBS.md` lists every module, `tools/firn/firn doc std.args` (source tree) prints one API.
+- `lib/` holds the standard library; `docs/LIBS.md` lists every module (generate it with `bash tools/gen_libs_index.sh`), `tools/firn/firn doc std.args` (source tree) prints one API.
 - Your own library: `firn new lib geo`, then in the app `firn add geo ../geo` and `import geo`.
 - Registry packages: `tools/firn/firn add NAME` (source tree, see `docs/PACKAGES.md`).
 - Search before writing: `tools/firn/firn doc std.json --search parse`.

@@ -8,7 +8,11 @@ export WORK
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-xargs -P "${GATE_JOBS:-12}" -I{} sh -c 'timeout 300 bash tools/testcases/run_one.sh "$1" > /dev/null || echo "$1"' _ {} > "$WORK/suspects"
+. tools/testkit/parallel.sh
+suspect_worker() {   # prints the file if it is red
+    timeout 300 bash tools/testcases/run_one.sh "$1" > /dev/null || echo "$1"
+}
+TEST_JOBS=${GATE_JOBS:-12} par_each suspect_worker "$PAR_SERIAL_TABLE" | sed 's/^@crash //' > "$WORK/suspects"
 
 # No time limit is a verdict here: the few heavy programs (photo stacks) need
 # several minutes on a loaded machine, so the retry gets a much longer one.
