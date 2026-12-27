@@ -8,6 +8,7 @@
 //! keeps its spelling, so symbols and messages of other programs do not move.
 //! Twin of `lib/firnc1/scopednames.fi`.
 
+mod binding;
 mod decls;
 mod roles;
 
@@ -17,14 +18,16 @@ use std::rc::Rc;
 
 use crate::diag::Span;
 use crate::fx::{HashMap, HashSet};
-use crate::lexer::{TokKind, Token};
+use crate::lexer::Token;
 use crate::modules::SourceFile;
+use binding::{FileScope, Member};
 use decls::{FileDecls, Kind};
 use roles::Role;
 
 thread_local! {
     /// (file, line, column) of every identifier that stands for a local value
     static LOCALS: RefCell<HashSet<(u32, u32, u32)>> = RefCell::new(HashSet::default());
+    static SCOPES: RefCell<HashMap<u32, FileScope>> = RefCell::new(HashMap::default());
 }
 
 /// Does the identifier at `span` stand for a local value? Then no generic
@@ -53,11 +56,30 @@ pub(crate) fn apply(files: &[SourceFile], modules: &[String], library: &[bool], 
     };
     let clashing = program.clashing_names();
     LOCALS.with(|l| l.borrow_mut().clear());
+    SCOPES.with(|s| s.borrow_mut().clear());
     for (file, stream) in streams.iter_mut().enumerate() {
-        let roles = roles::roles(stream);
-        remember_locals(stream, &roles);
-        program.rewrite(file, stream, &roles, &clashing);
+        let found = roles::scan(stream, &HashSet::default());
+        remember_locals(stream, &found.roles);
+        let mut scope = program.scope_of(file, &clashing);
+        scope.holes = found.holes;
+        if !scope.bare.is_empty() || !scope.members.is_empty() {
+            scope.rewrite(Rc::make_mut(stream), &found.roles);
+        }
+        SCOPES.with(|s| s.borrow_mut().insert(files[file].id, scope));
     }
+}
+
+/// The same binding for the tokens of an f-string hole, lexed while parsing;
+/// `string` is the span of the f-string.
+pub(crate) fn rewrite_hole(string: Span, toks: &mut Vec<Token>) {
+    SCOPES.with(|s| {
+        let scopes = s.borrow();
+        let Some(scope) = scopes.get(&string.file) else { return };
+        let outer = scope.holes.get(&(string.line, string.col)).cloned().unwrap_or_default();
+        let roles = roles::scan(toks, &outer).roles;
+        remember_locals(toks, &roles);
+        scope.rewrite(toks, &roles);
+    });
 }
 
 fn remember_locals(toks: &[Token], roles: &[Role]) {
@@ -80,14 +102,6 @@ fn alias_targets(files: &[SourceFile], file: &SourceFile, decls: &FileDecls) -> 
         }
     }
     out
-}
-
-/// One edit of a token stream: the identifier at `at` gets `name`, and the
-/// `drop` tokens in front of it (`mod` and `.`) disappear.
-struct Edit {
-    at: usize,
-    name: String,
-    drop: usize,
 }
 
 impl Program<'_> {
@@ -124,26 +138,31 @@ impl Program<'_> {
         owners.next().is_none().then_some(first)
     }
 
-    /// `alias . name` at `at`, with `name` a scoped declaration of that module.
-    fn qualified(&self, file: usize, toks: &[Token], roles: &[Role], at: usize, clashing: &HashSet<String>) -> Option<Edit> {
-        if at < 2 || toks[at - 1].kind != TokKind::Dot || roles[at - 2] != Role::Plain {
-            return None;
+    /// What the names written in `file` stand for.
+    fn scope_of(&self, file: usize, clashing: &HashSet<String>) -> FileScope {
+        let mut scope = FileScope::default();
+        for name in self.decls.iter().flat_map(|d| d.scoped.keys()) {
+            if let Some(to) = self.bare_target(file, name, clashing) {
+                scope.bare.insert(name.clone(), to);
+            }
         }
-        let name = roles::ident_at(toks, at)?;
-        let target = *self.aliases[file].get(roles::ident_at(toks, at - 2)?)?;
-        let kind = *self.decls[target].scoped.get(name)?;
-        let unique = self.unique(target, name, clashing);
-        match kind {
-            // generic functions and structs keep `mod.`: `modules.rs` checks the export there
-            Kind::GenericFn => Some(Edit { at, name: unique, drop: 0 }),
-            Kind::Type if is_generic_use(toks, at) => Some(Edit { at, name: unique, drop: 0 }),
-            Kind::Type if self.decls[target].exported(name) => Some(Edit { at, name: unique, drop: 2 }),
-            Kind::Type => None,
+        for (alias, target) in &self.aliases[file] {
+            let decls = &self.decls[*target];
+            for (name, kind) in &decls.scoped {
+                let joins = *kind == Kind::Type && decls.exported(name);
+                let unique = self.unique(*target, name, clashing);
+                // nothing to do when the name keeps both its spelling and `alias.`
+                if joins || unique != *name {
+                    scope.members.insert((alias.clone(), name.clone()), Member { name: unique, joins });
+                }
+            }
         }
+        scope
     }
 
-    fn bare(&self, file: usize, toks: &[Token], at: usize, clashing: &HashSet<String>) -> Option<Edit> {
-        let name = roles::ident_at(toks, at)?;
+    /// The final name of a bare `name` in `file`, if it is not the name itself:
+    /// the file's own declaration, else the only one of another file.
+    fn bare_target(&self, file: usize, name: &str, clashing: &HashSet<String>) -> Option<String> {
         let own = &self.decls[file];
         let owner = if own.scoped.contains_key(name) {
             file
@@ -153,38 +172,6 @@ impl Program<'_> {
             self.only_owner(name)?
         };
         let unique = self.unique(owner, name, clashing);
-        (unique != name).then_some(Edit { at, name: unique, drop: 0 })
+        (unique != name).then_some(unique)
     }
-
-    fn rewrite(&self, file: usize, stream: &mut Rc<Vec<Token>>, roles: &[Role], clashing: &HashSet<String>) {
-        let edits: Vec<Edit> = (0..stream.len())
-            .filter_map(|i| match roles[i] {
-                Role::Plain => self.bare(file, stream, i, clashing),
-                Role::Member => self.qualified(file, stream, roles, i, clashing),
-                Role::Local => None,
-            })
-            .collect();
-        if edits.is_empty() {
-            return;
-        }
-        let toks = Rc::make_mut(stream);
-        // back to front: dropping tokens must not move the edits still to come
-        for e in edits.into_iter().rev() {
-            toks[e.at].kind = TokKind::Ident(e.name);
-            toks[e.at].span = widened(toks[e.at - e.drop].span, toks[e.at].span);
-            toks.drain(e.at - e.drop..e.at);
-        }
-    }
-}
-
-fn widened(from: Span, to: Span) -> Span {
-    if from.line != to.line {
-        return to;
-    }
-    Span { len: to.col + to.len - from.col, col: from.col, ..to }
-}
-
-/// `mod.Box[..]`: a generic struct, which the parser reads together with `mod.`.
-fn is_generic_use(toks: &[Token], at: usize) -> bool {
-    matches!(toks.get(at + 1).map(|t| &t.kind), Some(TokKind::LBracket))
 }

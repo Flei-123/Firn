@@ -4,7 +4,8 @@ Purpose: module scope for enum, generic, `gc class`, interface and error set
 names, which the compiler keeps in program wide tables. Runs on the token
 streams before parsing.
 
-Entry point: `apply`, called by `modules::build_program`. The parser asks
+Entry points: `apply`, called by `modules::build_program`, and `rewrite_hole` for
+f-string holes (`binding.rs` holds the per file table both use). The parser asks
 `is_local_value` before it reads `name[..]` as a generic instance.
 
 Twin in stage 1: `lib/firnc1/scopednames.fi` + `scopedroles.fi`.

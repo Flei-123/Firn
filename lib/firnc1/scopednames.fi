@@ -7,7 +7,8 @@
 // refer to a declaration; a name without a clash keeps its spelling.
 //
 // Use: `sn_new`, one `sn_file` per file (file 0 = root), `sn_import` per
-// import, `sn_apply`, `sn_free`.
+// import, `sn_apply`, `sn_fragment` for every f-string hole the parser lexes,
+// `sn_free`.
 
 import rt
 import vec
@@ -16,7 +17,7 @@ import lexer
 import nameidx
 import scopedroles
 
-export { Scoped, sn_new, sn_free, sn_file, sn_import, sn_apply, SN_KEEPS_NAME }
+export { sn_fragment, Scoped, sn_new, sn_free, sn_file, sn_import, sn_apply, SN_KEEPS_NAME }
 
 // the module name of a file whose declarations keep the bare spelling
 const SN_KEEPS_NAME: u32 = 4294967295
@@ -63,6 +64,8 @@ struct Scoped {
     owners: Vec[u32],
     own: Vec[u32], // per name: the kind in the file being rewritten
     scratch: rt.Buf,
+    hole_file: Vec[u32], // per entry of `holes`: its file
+    holes: Vec[u32], // line, column, local name (scopedroles.fi)
 }
 
 fn sn_new(it: *mut intern.Interner) -> Scoped {
@@ -72,7 +75,7 @@ fn sn_new(it: *mut intern.Interner) -> Scoped {
         export_file: vec_new[u32](), export_name: vec_new[u32](),
         imp_file: vec_new[u32](), imp_alias: vec_new[u32](), imp_target: vec_new[u32](),
         files_of: vec_new[u32](), last_file: vec_new[u32](), owner: vec_new[u32](), owners: vec_new[u32](),
-        own: vec_new[u32](), scratch: rt.buf_new(),
+        own: vec_new[u32](), scratch: rt.buf_new(), hole_file: vec_new[u32](), holes: vec_new[u32](),
     }
 }
 
@@ -94,6 +97,8 @@ fn sn_free(s: *mut Scoped) {
         vec_free[u32](&(*s).owners)
         vec_free[u32](&(*s).own)
         rt.buf_free(&(*s).scratch)
+        vec_free[u32](&(*s).hole_file)
+        vec_free[u32](&(*s).holes)
     }
 }
 
@@ -331,11 +336,14 @@ fn mark_own(s: *mut Scoped, file: u32, clear: bool) {
     }
 }
 
-fn rewrite(s: *mut Scoped, file: u32) {
+// Binds the names in the tokens of `l`, written in file `file`.
+fn rewrite(s: *mut Scoped, file: u32, l: *mut lexer.Lexer, outer: *mut Vec[u32]) {
     var roles: Vec[u32] = vec_new[u32]()
     unsafe {
-        let l: *mut lexer.Lexer = vec_at[u64](&(*s).lexers, file as usize) as *mut lexer.Lexer
-        scopedroles.scopedroles_of(l, &roles)
+        scopedroles.scopedroles_of(l, outer, &roles, &(*s).holes)
+        while vec_len[u32](&(*s).hole_file) < vec_len[u32](&(*s).holes) / 3 {
+            vec_push[u32](&(*s).hole_file, file)
+        }
         mark_own(s, file, false)
         // back to front: joining tokens must not move the ones still to come
         var i: usize = lexer.lex_count(l)
@@ -354,14 +362,32 @@ fn rewrite(s: *mut Scoped, file: u32) {
     vec_free[u32](&roles)
 }
 
+// The same binding for the tokens of an f-string hole of the f-string at
+// `line`:`col`, lexed only while parsing.
+fn sn_fragment(s: *mut Scoped, file: u32, line: u32, col: u32, l: *mut lexer.Lexer) {
+    var outer: Vec[u32] = vec_new[u32]()
+    unsafe {
+        for i in 0..vec_len[u32](&(*s).hole_file) {
+            if vec_at[u32](&(*s).hole_file, i) != file { continue }
+            if vec_at[u32](&(*s).holes, i * 3) == line && vec_at[u32](&(*s).holes, i * 3 + 1) == col {
+                vec_push[u32](&outer, vec_at[u32](&(*s).holes, i * 3 + 2))
+            }
+        }
+        rewrite(s, file, l, &outer)
+    }
+    vec_free[u32](&outer)
+}
+
 fn sn_apply(s: *mut Scoped) {
+    var outer: Vec[u32] = vec_new[u32]()
     unsafe {
         let files: u32 = vec_len[u64](&(*s).lexers) as u32
         for file in 0..files {
             read_file_decls(s, file)
         }
         for file in 0..files {
-            rewrite(s, file)
+            rewrite(s, file, vec_at[u64](&(*s).lexers, file as usize) as *mut lexer.Lexer, &outer)
         }
     }
+    vec_free[u32](&outer)
 }
