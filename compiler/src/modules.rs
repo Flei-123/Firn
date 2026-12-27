@@ -208,25 +208,6 @@ pub(crate) fn locate_import(
     p
 }
 
-/// Lexes everything waiting in the queue in parallel, under the file ids
-/// `resolve` is about to hand out (the queue is first in, first out). Returns
-/// how many files that covers.
-fn lex_ahead(queue: &[Waiting], seen: &HashSet<PathBuf>, first_id: u32) -> usize {
-    let mut wave: HashSet<PathBuf> = HashSet::default();
-    let mut files: Vec<(u32, String)> = Vec::new();
-    for w in queue {
-        let key = std::fs::canonicalize(&w.path).unwrap_or_else(|_| w.path.clone());
-        if seen.contains(&key) || !wave.insert(key) {
-            continue;
-        }
-        // An unreadable file is reported by `resolve` itself.
-        let Ok(src) = std::fs::read_to_string(&w.path) else { break };
-        files.push((first_id + files.len() as u32, src));
-    }
-    crate::token_cache::prefetch(&files);
-    wave.len()
-}
-
 /// Finds the root file and all modules reachable through `import`.
 /// The root file always has the number 0.
 ///
@@ -256,12 +237,8 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
     // module name -> path seen first, for the conflict check.
     let mut names: HashMap<(usize, String), String> = HashMap::default();
     let mut tostr_checked = false;
-    let mut lexed_ahead = 0;
     loop {
     while !queue.is_empty() {
-        if out.len() >= lexed_ahead {
-            lexed_ahead = out.len() + lex_ahead(&queue, &seen, out.len() as u32);
-        }
         let entry = queue.remove(0);
         let path = entry.path;
         let span = entry.span;

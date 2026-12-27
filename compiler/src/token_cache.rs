@@ -6,7 +6,6 @@
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::diag::Diags;
 use crate::fx::HashMap;
@@ -58,50 +57,6 @@ pub fn lex_file_cached(src: &str, file: u32, dg: &mut Diags) -> Rc<Vec<Token>> {
     tokens
 }
 
-/// Lexing scales badly beyond this: the threads then fight over the allocator.
-const MAX_WORKERS: usize = 8;
-
-struct Lexed {
-    file: u32,
-    len: usize,
-    hash: u64,
-    tokens: Vec<Token>,
-}
-
-fn lex_one(file: u32, src: &str) -> Option<Lexed> {
-    let mut dg = Diags::new("<lex-ahead>", src);
-    let tokens = lex_file(src, file, &mut dg);
-    (dg.count() == 0).then(|| Lexed { file, len: src.len(), hash: content_hash(src), tokens })
-}
-
-/// Lexes `(file id, source)` pairs on several threads and caches the results.
-/// Purely a head start: a file that is missing here or has errors is lexed by
-/// `lex_file_cached` as usual, which also reports its diagnostics.
-pub fn prefetch(files: &[(u32, String)]) {
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let workers = cores.min(MAX_WORKERS).min(files.len());
-    if workers < 2 {
-        return;
-    }
-    let next = AtomicUsize::new(0);
-    let work = || {
-        let mut done = Vec::new();
-        while let Some((file, src)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-            done.extend(lex_one(*file, src));
-        }
-        done
-    };
-    let lexed: Vec<Lexed> = std::thread::scope(|sc| {
-        let handles: Vec<_> = (0..workers).map(|_| sc.spawn(work)).collect();
-        // A panicking worker only loses its head start; the normal path lexes
-        // the same file again and fails there, on the main thread.
-        handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
-    });
-    for l in lexed {
-        insert(l.file, l.len, l.hash, Rc::new(l.tokens));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,16 +86,12 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_matches_serial_lexing_and_skips_broken_files() {
-        let mut files: Vec<(u32, String)> = (0..40).map(|i| (i, source(i))).collect();
-        files.push((40, "fn x() { \"open".to_string()));
-        prefetch(&files);
-        for (i, src) in &files[..40] {
-            let serial = lex_file(src, *i, &mut Diags::new("test", src));
-            assert_eq!(format!("{:?}", serial), format!("{:?}", cached(*i, src)));
+    fn runs_with_errors_are_not_stored() {
+        let broken = "fn x() { \"open";
+        for _ in 0..2 {
+            let mut dg = Diags::new("test", broken);
+            lex_file_cached(broken, 1, &mut dg);
+            assert!(dg.count() > 0);
         }
-        let mut dg = Diags::new("test", &files[40].1);
-        lex_file_cached(&files[40].1, 40, &mut dg);
-        assert!(dg.count() > 0);
     }
 }
