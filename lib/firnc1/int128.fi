@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MPL-2.0
+// Signed 128-bit integers (two's complement) with checked arithmetic: the
+// prover's coefficients reach u64::MAX, which i64 cannot hold. Twin of the
+// native i128 the Rust prover uses; `ok = false` means "left the range".
+
+import rt
+
+export { I128, from_u64, from_i64, add, sub, neg, mul, less, less_equal, is_zero, is_negative,
+    equal, magnitude, divmod, gcd, ceil_div, shift_right, push_dec }
+
+struct I128 {
+    hi: u64,
+    lo: u64,
+}
+
+const TOP: u64 = 9223372036854775808
+const LOW_HALF: u64 = 4294967295
+
+fn from_u64(x: u64) -> I128 {
+    return I128 { hi: 0, lo: x }
+}
+
+fn from_i64(x: i64) -> I128 {
+    if x < 0 {
+        return I128 { hi: 0 -% 1, lo: x as% u64 }
+    }
+    return I128 { hi: 0, lo: x as u64 }
+}
+
+fn is_negative(a: I128) -> bool { return a.hi >= TOP }
+fn is_zero(a: I128) -> bool { return a.hi == 0 && a.lo == 0 }
+fn equal(a: I128, b: I128) -> bool { return a.hi == b.hi && a.lo == b.lo }
+
+// Flipping the sign bit turns the signed order into the unsigned one.
+fn less(a: I128, b: I128) -> bool {
+    let ah: u64 = a.hi ^ TOP
+    let bh: u64 = b.hi ^ TOP
+    return ah < bh || ah == bh && a.lo < b.lo
+}
+
+fn less_equal(a: I128, b: I128) -> bool { return !less(b, a) }
+
+fn wrapping_add(a: I128, b: I128) -> I128 {
+    let lo: u64 = a.lo +% b.lo
+    var carry: u64 = 0
+    if lo < a.lo { carry = 1 }
+    return I128 { hi: a.hi +% b.hi +% carry, lo: lo }
+}
+
+fn wrapping_neg(a: I128) -> I128 {
+    return wrapping_add(I128 { hi: ~a.hi, lo: ~a.lo }, from_u64(1))
+}
+
+fn add(a: I128, b: I128, ok: *mut bool) -> I128 {
+    let sum: I128 = wrapping_add(a, b)
+    if is_negative(a) == is_negative(b) && is_negative(sum) != is_negative(a) {
+        unsafe { *ok = false }
+    }
+    return sum
+}
+
+fn neg(a: I128, ok: *mut bool) -> I128 {
+    if a.hi == TOP && a.lo == 0 {
+        unsafe { *ok = false }
+    }
+    return wrapping_neg(a)
+}
+
+fn sub(a: I128, b: I128, ok: *mut bool) -> I128 {
+    return add(a, neg(b, ok), ok)
+}
+
+// The absolute value read as unsigned (MIN maps to 2^127, which fits).
+fn magnitude(a: I128) -> I128 {
+    if is_negative(a) { return wrapping_neg(a) }
+    return a
+}
+
+// 64 x 64 -> 128
+fn mul_wide(a: u64, b: u64) -> I128 {
+    let al: u64 = a & LOW_HALF
+    let ah: u64 = a >> 32
+    let bl: u64 = b & LOW_HALF
+    let bh: u64 = b >> 32
+    let ll: u64 = al *% bl
+    let lh: u64 = al *% bh
+    let hl: u64 = ah *% bl
+    let mid: u64 = (ll >> 32) +% (lh & LOW_HALF) +% (hl & LOW_HALF)
+    let hi: u64 = ah *% bh +% (lh >> 32) +% (hl >> 32) +% (mid >> 32)
+    return I128 { hi: hi, lo: (ll & LOW_HALF) | (mid << 32) }
+}
+
+fn mul(a: I128, b: I128, ok: *mut bool) -> I128 {
+    let x: I128 = magnitude(a)
+    let y: I128 = magnitude(b)
+    let low: I128 = mul_wide(x.lo, y.lo)
+    var fits: bool = x.hi == 0 || y.hi == 0
+    var cross: I128 = mul_wide(x.hi, y.lo)
+    if x.hi == 0 { cross = mul_wide(y.hi, x.lo) }
+    let hi: u64 = low.hi +% cross.lo
+    if cross.hi != 0 || hi < low.hi { fits = false }
+    let negative: bool = is_negative(a) != is_negative(b)
+    // only MIN itself may use the top bit
+    if hi >= TOP && !(negative && hi == TOP && low.lo == 0) { fits = false }
+    if !fits {
+        unsafe { *ok = false }
+    }
+    let result: I128 = I128 { hi: hi, lo: low.lo }
+    if negative { return wrapping_neg(result) }
+    return result
+}
+
+fn unsigned_less(a: I128, b: I128) -> bool {
+    return a.hi < b.hi || a.hi == b.hi && a.lo < b.lo
+}
+
+fn shift_right(a: I128, n: u64) -> I128 {
+    if n == 0 { return a }
+    if n >= 64 { return I128 { hi: 0, lo: a.hi >> (n - 64) } }
+    return I128 { hi: a.hi >> n, lo: (a.lo >> n) | (a.hi << (64 - n)) }
+}
+
+// Unsigned division; `d` is not zero. The remainder goes through `rem`.
+fn divmod(n: I128, d: I128, rem: *mut I128) -> I128 {
+    unsafe {
+        if n.hi == 0 && d.hi == 0 {
+            *rem = from_u64(n.lo % d.lo)
+            return from_u64(n.lo / d.lo)
+        }
+        var q: I128 = from_u64(0)
+        var r: I128 = from_u64(0)
+        var i: u64 = 128
+        while i > 0 {
+            i = i - 1
+            r = wrapping_add(r, r)
+            r.lo = r.lo | (shift_right(n, i).lo & 1)
+            if !unsigned_less(r, d) {
+                r = wrapping_add(r, wrapping_neg(d))
+                if i >= 64 {
+                    q.hi = q.hi | (1 << (i - 64))
+                } else {
+                    q.lo = q.lo | (1 << i)
+                }
+            }
+        }
+        *rem = r
+        return q
+    }
+}
+
+fn gcd(a: I128, b: I128) -> I128 {
+    var x: I128 = magnitude(a)
+    var y: I128 = magnitude(b)
+    while !is_zero(y) {
+        var r: I128 = from_u64(0)
+        let q: I128 = divmod(x, y, &r)
+        x = y
+        y = r
+    }
+    return x
+}
+
+// `c / d` rounded up, for `d > 0`.
+fn ceil_div(c: I128, d: I128) -> I128 {
+    var r: I128 = from_u64(0)
+    let q: I128 = divmod(magnitude(c), d, &r)
+    if is_negative(c) { return wrapping_neg(q) }
+    if is_zero(r) { return q }
+    return wrapping_add(q, from_u64(1))
+}
+
+fn push_digits(out: *mut rt.Buf, v: I128) {
+    var r: I128 = from_u64(0)
+    let q: I128 = divmod(v, from_u64(10), &r)
+    if !is_zero(q) { push_digits(out, q) }
+    rt.buf_push(out, (48 + r.lo) as u8)
+}
+
+fn push_dec(out: *mut rt.Buf, v: I128) {
+    if is_negative(v) { rt.buf_push(out, 45 as u8) }
+    push_digits(out, magnitude(v))
+}

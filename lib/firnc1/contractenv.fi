@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: MPL-2.0
+// What is known at one program point (twin of compiler/src/contracts/env.rs).
+// A value that may change is never forgotten fact by fact: it gets a new
+// name, and the old facts keep talking about the old value.
+
+import contractlinear
+import int128
+import intern
+import rt
+import vec
+
+export { Env, Atoms, env_new, env_free, env_copy, atoms_new, atoms_free, fresh_version,
+    intern_atom, unknown, holds, describe, version_of, set_version, assigned, memory_written, havoc, join,
+    truth_add, truth_known }
+
+struct Env {
+    // current version of every name that has been written
+    names: Vec[u32],
+    versions: Vec[u32],
+    // version of everything reachable through memory (fields, lengths,
+    // address-taken locals): any write or unknown call replaces it
+    epoch: u32,
+    // each a constraint `<= 0`
+    facts: Vec[u32],
+    // conditions that are no linear arithmetic, by spelling and polarity
+    truth_keys: Vec[u32],
+    truth_wants: Vec[u8],
+}
+
+// Atoms and their type bounds, shared by all program points.
+struct Atoms {
+    keys: Vec[u32],
+    shown: Vec[u32],
+    bounds: Vec[u32],
+    version: u32,
+}
+
+fn env_new() -> Env {
+    return Env { names: vec_new[u32](), versions: vec_new[u32](), epoch: 0, facts: vec_new[u32](),
+        truth_keys: vec_new[u32](), truth_wants: vec_new[u8]() }
+}
+
+fn env_free(e: *mut Env) {
+    unsafe {
+        vec_free[u32](&(*e).names)
+        vec_free[u32](&(*e).versions)
+        vec_free[u32](&(*e).facts)
+        vec_free[u32](&(*e).truth_keys)
+        vec_free[u8](&(*e).truth_wants)
+    }
+}
+
+fn copy_list(to: *mut Vec[u32], from: *mut Vec[u32]) {
+    vec_clear[u32](to)
+    var i: usize = 0
+    while i < vec_len[u32](from) {
+        vec_push[u32](to, vec_at[u32](from, i))
+        i = i + 1
+    }
+}
+
+fn env_copy(to: *mut Env, from: *mut Env) {
+    unsafe {
+        copy_list(&(*to).names, &(*from).names)
+        copy_list(&(*to).versions, &(*from).versions)
+        (*to).epoch = (*from).epoch
+        copy_list(&(*to).facts, &(*from).facts)
+        copy_list(&(*to).truth_keys, &(*from).truth_keys)
+        vec_clear[u8](&(*to).truth_wants)
+        var i: usize = 0
+        while i < vec_len[u8](&(*from).truth_wants) {
+            vec_push[u8](&(*to).truth_wants, vec_at[u8](&(*from).truth_wants, i))
+            i = i + 1
+        }
+    }
+}
+
+fn atoms_new() -> Atoms {
+    return Atoms { keys: vec_new[u32](), shown: vec_new[u32](), bounds: vec_new[u32](), version: 0 }
+}
+
+fn atoms_free(a: *mut Atoms) {
+    unsafe {
+        vec_free[u32](&(*a).keys)
+        vec_free[u32](&(*a).shown)
+        vec_free[u32](&(*a).bounds)
+    }
+}
+
+fn fresh_version(a: *mut Atoms) -> u32 {
+    unsafe {
+        (*a).version = (*a).version + 1
+        return (*a).version
+    }
+}
+
+// The constraint `atom` for `key`; a new one is bounded by its type's range.
+fn intern_atom(a: *mut Atoms, p: *mut contractlinear.Pool, key: u32, shown: u32,
+    low: int128.I128, high: int128.I128) -> u32 {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](&(*a).keys) {
+            if vec_at[u32](&(*a).keys, i) == key { return contractlinear.atom(p, i as u32) }
+            i = i + 1
+        }
+        let id: u32 = vec_len[u32](&(*a).keys) as u32
+        vec_push[u32](&(*a).keys, key)
+        vec_push[u32](&(*a).shown, shown)
+        let x: u32 = contractlinear.atom(p, id)
+        let minus: int128.I128 = int128.from_i64(0 - 1)
+        let below: u32 = contractlinear.add_scaled(p, contractlinear.constant(p, low), x, minus)
+        let above: u32 = contractlinear.add_scaled(p, x, contractlinear.constant(p, high), minus)
+        if below != contractlinear.NO_LIN { vec_push[u32](&(*a).bounds, below) }
+        if above != contractlinear.NO_LIN { vec_push[u32](&(*a).bounds, above) }
+        return x
+    }
+}
+
+// A value nothing is known about beyond its type.
+fn unknown(a: *mut Atoms, p: *mut contractlinear.Pool, it: *mut intern.Interner, shown: u32,
+    low: int128.I128, high: int128.I128) -> u32 {
+    var text: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&text)
+    rt.buf_push(&text, 63 as u8)
+    rt.buf_push_dec_u64(&text, fresh_version(a) as u64)
+    let key: u32 = intern.intern_number(it, rt.buf_ptr(&text), rt.buf_len(&text)) as u32
+    return intern_atom(a, p, key, shown, low, high)
+}
+
+// Do the facts of `e` imply `goal <= 0`?
+fn holds(a: *mut Atoms, p: *mut contractlinear.Pool, e: *mut Env, goal: u32) -> bool {
+    unsafe {
+        var known: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&known)
+        copy_list(&known, &(*e).facts)
+        var i: usize = 0
+        while i < vec_len[u32](&(*a).bounds) {
+            vec_push[u32](&known, vec_at[u32](&(*a).bounds, i))
+            i = i + 1
+        }
+        return contractlinear.entails(p, &known, goal)
+    }
+}
+
+fn mentions_any(p: *mut contractlinear.Pool, fact: u32, goals: *mut Vec[u32]) -> bool {
+    var i: u32 = 0
+    while i < contractlinear.term_count(p, fact) {
+        let a: u32 = contractlinear.term_atom(p, fact, i)
+        var g: usize = 0
+        while g < vec_len[u32](goals) {
+            let goal: u32 = vec_at[u32](goals, g)
+            var j: u32 = 0
+            while goal != contractlinear.NO_LIN && j < contractlinear.term_count(p, goal) {
+                if contractlinear.term_atom(p, goal, j) == a { return true }
+                j = j + 1
+            }
+            g = g + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn push_name(out: *mut rt.Buf, it: *mut intern.Interner, name: u32) {
+    rt.buf_push_bytes(out, intern.intern_ptr(it, name), intern.intern_length(it, name))
+}
+
+// One side of a fact: the terms whose sign is `negative`.
+fn show_side(a: *mut Atoms, p: *mut contractlinear.Pool, it: *mut intern.Interner, fact: u32,
+    negative: bool, out: *mut rt.Buf) {
+    unsafe {
+        var written: bool = false
+        var i: u32 = 0
+        while i < contractlinear.term_count(p, fact) {
+            let c: int128.I128 = contractlinear.term_coef(p, fact, i)
+            if int128.is_negative(c) == negative {
+                if written { push_plus(out) }
+                let m: int128.I128 = int128.magnitude(c)
+                if !int128.equal(m, int128.from_u64(1)) {
+                    int128.push_dec(out, m)
+                    rt.buf_push(out, 32 as u8)
+                    rt.buf_push(out, 42 as u8)
+                    rt.buf_push(out, 32 as u8)
+                }
+                push_name(out, it, vec_at[u32](&(*a).shown, contractlinear.term_atom(p, fact, i) as usize))
+                written = true
+            }
+            i = i + 1
+        }
+        let k: int128.I128 = contractlinear.constant_of(p, fact)
+        let mine: bool = !int128.is_zero(k) && int128.is_negative(k) == negative
+        if mine {
+            if written { push_plus(out) }
+            int128.push_dec(out, int128.magnitude(k))
+        } else if !written {
+            rt.buf_push(out, 48 as u8)
+        }
+    }
+}
+
+fn push_plus(out: *mut rt.Buf) {
+    rt.buf_push(out, 32 as u8)
+    rt.buf_push(out, 43 as u8)
+    rt.buf_push(out, 32 as u8)
+}
+
+fn push_fact(a: *mut Atoms, p: *mut contractlinear.Pool, it: *mut intern.Interner, fact: u32, out: *mut rt.Buf) {
+    show_side(a, p, it, fact, false, out)
+    rt.buf_push(out, 32 as u8)
+    rt.buf_push(out, 60 as u8)
+    rt.buf_push(out, 61 as u8)
+    rt.buf_push(out, 32 as u8)
+    show_side(a, p, it, fact, true, out)
+}
+
+// The facts that mention a value of `goals`, spelled out for a message.
+fn describe(a: *mut Atoms, p: *mut contractlinear.Pool, it: *mut intern.Interner, e: *mut Env,
+    goals: *mut Vec[u32], out: *mut rt.Buf) {
+    unsafe {
+        var seen: Vec[u32] = vec_new[u32]()
+        defer vec_free[u32](&seen)
+        var one: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&one)
+        var i: usize = 0
+        while i < vec_len[u32](&(*e).facts) && vec_len[u32](&seen) < 6 {
+            let fact: u32 = vec_at[u32](&(*e).facts, i)
+            if mentions_any(p, fact, goals) {
+                rt.buf_clear(&one)
+                push_fact(a, p, it, fact, &one)
+                let text: u32 = intern.intern_number(it, rt.buf_ptr(&one), rt.buf_len(&one)) as u32
+                if !listed(&seen, text) {
+                    if vec_len[u32](&seen) > 0 {
+                        rt.buf_push(out, 44 as u8)
+                        rt.buf_push(out, 32 as u8)
+                    }
+                    push_name(out, it, text)
+                    vec_push[u32](&seen, text)
+                }
+            }
+            i = i + 1
+        }
+        if vec_len[u32](&seen) == 0 {
+            var none: [u8; 7] = "nothing"
+            rt.buf_push_bytes(out, (&none[0]) as u64, 7)
+        }
+    }
+}
+
+fn listed(v: *mut Vec[u32], x: u32) -> bool {
+    var i: usize = 0
+    while i < vec_len[u32](v) {
+        if vec_at[u32](v, i) == x { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn version_of(e: *mut Env, name: u32) -> u32 {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](&(*e).names) {
+            if vec_at[u32](&(*e).names, i) == name { return vec_at[u32](&(*e).versions, i) }
+            i = i + 1
+        }
+        return 0
+    }
+}
+
+fn set_version(e: *mut Env, name: u32, version: u32) {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](&(*e).names) {
+            if vec_at[u32](&(*e).names, i) == name {
+                vec_set[u32](&(*e).versions, i, version)
+                return
+            }
+            i = i + 1
+        }
+        vec_push[u32](&(*e).names, name)
+        vec_push[u32](&(*e).versions, version)
+    }
+}
+
+fn assigned(e: *mut Env, name: u32, a: *mut Atoms) {
+    set_version(e, name, fresh_version(a))
+}
+
+fn memory_written(e: *mut Env, a: *mut Atoms) {
+    unsafe { (*e).epoch = fresh_version(a) }
+}
+
+// Everything may have changed (code the walk does not look into).
+fn havoc(e: *mut Env, names: *mut Vec[u32], a: *mut Atoms) {
+    var i: usize = 0
+    while i < vec_len[u32](names) {
+        assigned(e, vec_at[u32](names, i), a)
+        i = i + 1
+    }
+    memory_written(e, a)
+}
+
+// State after two branches that both continue: facts from before the branch,
+// and new names for whatever either of them changed.
+fn join(e: *mut Env, x: *mut Env, y: *mut Env, a: *mut Atoms) {
+    unsafe {
+        join_names(e, x, y, a)
+        join_names(e, y, x, a)
+        if (*x).epoch != (*e).epoch || (*y).epoch != (*e).epoch { memory_written(e, a) }
+    }
+}
+
+fn join_names(e: *mut Env, x: *mut Env, y: *mut Env, a: *mut Atoms) {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](&(*x).names) {
+            let n: u32 = vec_at[u32](&(*x).names, i)
+            let before: u32 = version_of(e, n)
+            if version_of(x, n) != before || version_of(y, n) != before { assigned(e, n, a) }
+            i = i + 1
+        }
+    }
+}
+
+fn truth_add(e: *mut Env, key: u32, want: bool) {
+    unsafe {
+        vec_push[u32](&(*e).truth_keys, key)
+        var w: u8 = 0 as u8
+        if want { w = 1 as u8 }
+        vec_push[u8](&(*e).truth_wants, w)
+    }
+}
+
+fn truth_known(e: *mut Env, key: u32, want: bool) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](&(*e).truth_keys) {
+            if vec_at[u32](&(*e).truth_keys, i) == key && (vec_at[u8](&(*e).truth_wants, i) != 0 as u8) == want {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}

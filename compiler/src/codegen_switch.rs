@@ -61,6 +61,8 @@ pub(crate) const MIN_DENSITY: usize = 40;
 /// Upper bound for the size of a table (entries), so that frugal programs
 /// do not get much `.rodata` unintentionally.
 const MAX_TABLE_ENTRIES: i128 = 65536;
+/// Up to here (2 KiB of table) a table pays even when sparse: byte dispatch such as punctuation in a lexer.
+const SMALL_TABLE_ENTRIES: i128 = 256;
 
 pub(crate) fn emit_switch(
     e: &mut Emitter,
@@ -97,7 +99,13 @@ pub(crate) fn emit_switch(
         return Ok(());
     }
     for (k, target) in cases.iter() {
-        e.line(&format!("cmp {}, {}", reg("rax", bits), *k as i64));
+        // `cmp r64, imm` takes 32 bits and sign extends them; the assembler cuts off anything wider.
+        if bits == 64 && i32::try_from(*k as i64).is_err() {
+            e.line(&format!("mov rcx, {}", *k as i64));
+            e.line("cmp rax, rcx");
+        } else {
+            e.line(&format!("cmp {}, {}", reg("rax", bits), *k as i64));
+        }
         e.line(&format!("je {}", block_label(&f.name, *target)));
     }
     e.line(&format!("jmp {}", block_label(&f.name, default)));
@@ -116,7 +124,7 @@ fn table_range(cases: &[(i128, crate::fir::BlockId)]) -> Option<(i128, i128)> {
         return None;
     }
     let density = (cases.len() as i128) * 100 / extent;
-    if density < MIN_DENSITY as i128 {
+    if density < MIN_DENSITY as i128 && extent > SMALL_TABLE_ENTRIES {
         return None;
     }
     Some((min, max))
@@ -191,7 +199,7 @@ fn emit_table(
 
 /// Unique label for a table inside the output.
 fn table_label(e: &Emitter, fname: &str) -> String {
-    let base = format!(".Ltbl_{}", fname);
+    let base = format!(".Ltbl_{}", crate::modules::asm_name(fname));
     let n = e.out.matches(&format!("{}_", base)).count();
     format!("{}_{}", base, n)
 }

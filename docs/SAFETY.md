@@ -68,6 +68,7 @@ skipped in release-fast by `// not_mode: opt`, except the guard tests 4732-4739)
 | G29 | A raw pointer (bare, in a struct of the program, behind a library container such as `Vec[*T]`, or captured by a thread closure) reaches a thread only from inside `unsafe`: `'T' holds a raw pointer and reaches another thread: hand it over inside 'unsafe'`. Also through helpers of the program; a helper that hands over inside `unsafe` has taken it on. Not reported: library helpers (they answer for their own pointers), the buffer of `chan_send` (its bytes are copied), a `&T` captured in a scoped thread. Part of `--send-check=on` | C | `tools/safety/send/*raw*` |
 | G30 | A shift by a literal or `const` count outside `0 .. bits-1` (also `<<=`), in every build level | C | neg `7794`, `7795` |
 | G31 | A method that changes its receiver cannot be called on anything reached through a `&T` parameter (`a.v.push(1)`, `a.bump()`); a `&T` is not accepted where a plain `*T` / `*mut T` parameter is expected | C | neg `7798`, `7799`, ok `7800` |
+| G32 | A `requires` / `ensures` that was not proven is checked at run time (both compilers; only firnc0 proves, docs/CONTRACTS.md) | C or P | `7823`-`7838`, neg `7840`-`7843`, `tools/contracts/run.sh` |
 
 ## Non-guarantees (nothing catches these)
 

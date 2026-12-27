@@ -34,6 +34,7 @@
 //     later cleanup pass removes it. Leaving it out gives a
 //     different text.
 
+import contractnodes
 import rt
 import vec
 import intern
@@ -64,7 +65,7 @@ export { Lower, low_new, low_free, low_run, low_one, low_error, low_fir, low_uns
     range_on, range_off, create, apply_moves, address, receiver_address, value, values_equal, stmt,
     arm_block, q_size, q_align, ptradd_const, elem_address, current_block, set_block, fail_lowering, switch_start,
     switch_case, switch_end,
-    low_mu_set, low_fe_set, low_gc_set, low_if_set, low_checked_set, low_bodies }
+    low_mu_set, low_fe_set, low_gc_set, low_if_set, low_checked_set, low_proven_set, low_bodies }
 
 const NONE: u32 = 4294967295
 
@@ -116,6 +117,8 @@ struct Lower {
     // `release-safe` do, `release-fast` does not. Set once by the driver
     // before lowering starts, read for every arithmetic expression.
     checked: bool
+    level_checked: bool, // the build level alone, untouched by `#[unchecked]`
+    proven: u64, // *mut Vec[u8] of the contract prover, 0 = none
     // The current file, for the panic message. It comes out of the
     // expression's own position (`ast.expr_pos`), so nothing needs to be
     // tracked here -- only the scratch buffer that builds the sentence.
@@ -137,13 +140,29 @@ fn low_new(b: u64, it: u64, sm: u64) -> Lower {
         dr_slot: vec_new[u32](), dr_ty: vec_new[u32](), ms: vec_new[u32](),
         sret: NONE, mu: 0, feh: 0, gcr: 0, ifr: 0, err: 0, unsuitable: false,
         pin_node: NONE, pin_addr: 0,
-        checked: true, msg: rt.buf_new(), tr_size: 0, abodies: vec_new[u32](),
+        checked: true, level_checked: true, proven: 0, msg: rt.buf_new(), tr_size: 0, abodies: vec_new[u32](),
     }
 }
 
 // ROUND 72: `firnc1 --opt-level=release-fast` switches the checks off, every
 // other level leaves them on -- the same table as `checkmode.rs`.
-fn low_checked_set(l: *mut Lower, v: bool) { unsafe { (*l).checked = v } }
+fn low_checked_set(l: *mut Lower, v: bool) {
+    unsafe {
+        (*l).checked = v
+        (*l).level_checked = v
+    }
+}
+
+fn low_proven_set(l: *mut Lower, p: u64) { unsafe { (*l).proven = p } }
+
+// Did the contract prover show that the check of expression `e` cannot fail?
+fn is_proven(l: *mut Lower, e: u32) -> bool {
+    unsafe {
+        if (*l).proven == 0 { return false }
+        let p: *mut Vec[u8] = (*l).proven as *mut Vec[u8]
+        return (e as usize) < vec_len[u8](p) && vec_at[u8](p, e as usize) != 0 as u8
+    }
+}
 
 fn low_free(l: *mut Lower) {
     unsafe {
@@ -1302,7 +1321,7 @@ fn address_inner(l: *mut Lower, e: u32) -> u32 {
                     siv = push(l, fir.O_CAST, fir.T_U64, siv, 0, sift, 0, 0, 0)
                 }
                 sift = fir.T_U64
-                if (*l).checked {
+                if (*l).checked && !is_proven(l, e) {
                     let sm2: u32 = index_msg(l, ast.expr_pos(b, ast.e_b(b, e)), bt)
                     siv = push(l, fir.O_CHECKEDIDXV, sift, siv, slen, 0, sm2 as u64, 0, 0)
                 }
@@ -1350,7 +1369,7 @@ fn address_inner(l: *mut Lower, e: u32) -> u32 {
             // array literals and struct copies the compiler builds for itself
             // (whose indices it just computed and knows to be inside) do not
             // pay for it.
-            if types.ty_kind(tf(l), bt) == types.K_ARR && (*l).checked {
+            if types.ty_kind(tf(l), bt) == types.K_ARR && (*l).checked && !is_proven(l, e) {
                 let m: u32 = index_msg(l, ast.expr_pos(b, ast.e_b(b, e)), bt)
                 iv = push(l, fir.O_CHECKEDIDX, ift, iv, 0,
                     types.ty_n(tf(l), bt) as u32, m as u64, 0, 0)
@@ -1980,7 +1999,7 @@ fn value_inner(l: *mut Lower, e: u32) -> u32 {
             return load(l, ft, addr)
         }
         let v: u32 = value(l, ast.e_b(b, e))
-        if op == 0 && checkable(l, ft) && ft <= fir.T_I64 && ast.e_kind(b, ast.e_b(b, e)) != ast.E_INT {
+        if op == 0 && checkable(l, ft) && ft <= fir.T_I64 && ast.e_kind(b, ast.e_b(b, e)) != ast.E_INT && !is_proven(l, e) {
             let zero: u32 = constant(l, ft, 0)
             let nm: u32 = neg_msg(l, ast.expr_pos(b, e), ft)
             return push(l, fir.O_CHECKEDBIN, ft, zero, v, 1, nm as u64, 0, 0)
@@ -2062,7 +2081,7 @@ fn value_inner(l: *mut Lower, e: u32) -> u32 {
         // side (SPEC 14.1 defines that one as truncating, not checked).
         // Round GAPS (wrapcast.rs): `as%` (flag in `c`) is never checked.
         // A 64-bit target keeps every bit: no check that could never fail.
-        if checkable(l, of) && checkable(l, after) && ast.e_c(b, e) != 1
+        if checkable(l, of) && checkable(l, after) && ast.e_c(b, e) != 1 && !is_proven(l, e)
         && fir.fty_bits(after) < 64 && fir.fty_bits(after) <= fir.fty_bits(of) {
             let m: u32 = cast_msg(l, ast.expr_pos(b, e), of, after)
             return push(l, fir.O_CHECKEDCAST, after, src, 0, of, m as u64, 0, 0)
@@ -2232,7 +2251,7 @@ fn binary(l: *mut Lower, e: u32) -> u32 {
         return push(l, fir.O_BINWRAPSAT, ft, av, bv, fbop, wkind, 0, 0)
     }
     // ROUND 72 -- checked `+ - *` and `/ %`.
-    if checkable(l, ft) {
+    if checkable(l, ft) && !is_proven(l, e) {
         let pos: u64 = ast.expr_pos(b, e)
         if op <= 2 {
             let m: u32 = overflow_msg(l, pos, op, ft)
@@ -3378,6 +3397,21 @@ fn values_equal(l: *mut Lower, a: u32, b: u32, t: u32) -> u32 {
     return all
 }
 
+// A false condition trips the bounds-check trap with its own message, so no
+// backend needs a new instruction (twin of contracts/lower.rs).
+fn contract_check(l: *mut Lower, e: u32, message: u32) -> u32 {
+    unsafe {
+        // follows the build level, not `#[unchecked]`: the callee relies on it
+        let b: *mut ast.Tree = tree(l)
+        if !(*l).level_checked || is_proven(l, ast.child_at(b, ast.e_b(b, e))) { return NONE }
+        let holds: u32 = value(l, ast.child_at(b, ast.e_b(b, e)))
+        let wide: u32 = push(l, fir.O_CAST, fir.T_U64, holds, 0, fir.T_BOOL, 0, 0, 0)
+        // 7 = `parser.B_XOR`
+        let failed: u32 = push(l, fir.O_BIN, fir.T_U64, wide, constant(l, fir.T_U64, 1), 7, 0, 0, 0)
+        return push(l, fir.O_CHECKEDIDX, fir.T_U64, failed, 0, 1, message as u64, 0, 0)
+    }
+}
+
 // ROUND 70 -- the runtime function of the `str` operators.
 fn str_fn(l: *mut Lower, which: u32) -> u32 {
     var eqw: [u8; 8] = "__str_eq"
@@ -3436,6 +3470,8 @@ fn call_full(l: *mut Lower, e: u32, target: u32) -> u32 {
                 let arg2: u32 = value(l, ast.child_at(b, ast.e_b(b, e) + 2))
                 return push(l, fir.O_SPAWN, fir.T_I64, arg0, arg1, arg2, 0, 0, 0)
             }
+            let contract: u32 = contractnodes.message_of(names(l), name, contractnodes.CHECK)
+            if contract != ast.NOTHING { return contract_check(l, e, contract) }
             var fslw: [u8; 13] = "__thread_self"
             if intern.intern_equal(names(l), name, (&fslw[0]) as u64, 13) && fn_number(l, name) == NONE {
                 return push(l, fir.O_TLS, fir.T_PTR, 0, 0, 0, 0, 0, 0)
@@ -5133,6 +5169,7 @@ fn is_unit_union(l: *mut Lower, t: u32) -> bool {
 fn low_one(l: *mut Lower, i: usize) {
     unsafe {
         let b: *mut ast.Tree = tree(l)
+        (*l).checked = (*l).level_checked && !ast.fn_unchecked(b, i)
         // **Round 75** (SPEC 14.5) -- `extern fn` has no Firn body: there
         // is nothing to lower to FIR. Its signature is still registered by
         // `sema` (so every CALLER of it type-checks normally); codegen

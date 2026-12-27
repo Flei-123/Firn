@@ -42,3 +42,43 @@ pub(crate) fn children_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
         ExprKind::Float(..) | ExprKind::FloatF32(_) | ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Ident(_) | ExprKind::Lambda(_) => {}
     }
 }
+
+/// Every top-level expression of a block and of the blocks nested in it.
+pub(crate) fn each_in_block(b: &mut super::Block, f: &mut dyn FnMut(&mut Expr)) {
+    for s in b.stmts.iter_mut() {
+        each_in_stmt(s, f);
+    }
+}
+
+fn each_in_stmt(s: &mut super::Stmt, f: &mut dyn FnMut(&mut Expr)) {
+    use super::Stmt;
+    match s {
+        Stmt::Let { init, .. } => f(init),
+        Stmt::Assign { target, value, .. } | Stmt::AssignOp { target, value, .. } => {
+            f(target);
+            f(value);
+        }
+        Stmt::Step { target, .. } => f(target),
+        Stmt::If { cond, then, els, .. } => {
+            f(cond);
+            each_in_block(then, f);
+            if let Some(e) = els {
+                each_in_stmt(e, f);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            f(cond);
+            each_in_block(body, f);
+        }
+        Stmt::Return { value: Some(v), .. } => f(v),
+        Stmt::For { start, end, body, .. } => {
+            f(start);
+            f(end);
+            each_in_block(body, f);
+        }
+        Stmt::Defer(inner, ..) => each_in_stmt(inner, f),
+        Stmt::Expr(e) => f(e),
+        Stmt::Block(b) => each_in_block(b, f),
+        Stmt::Return { value: None, .. } | Stmt::Break(..) | Stmt::Continue(..) | Stmt::Error(_) => {}
+    }
+}

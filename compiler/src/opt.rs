@@ -207,6 +207,12 @@ pub const PASSES: &[PassInfo] = &[
         what: "runs of constant byte/halfword stores into one stack slot become 8/4/2 byte stores",
     },
     PassInfo {
+        name: "switchform",
+        scope: Scope::Func,
+        debug_preserving: false,
+        what: "six or more `x == K` branches in a row become one switch (jump table); late pass",
+    },
+    PassInfo {
         name: "fuse-checks",
         scope: Scope::Func,
         debug_preserving: false,

@@ -316,3 +316,20 @@ What still costs in release-safe: the x86-64 vector loops are 128 bits wide (no 
 index checks whose operands are data (`matmul`, `qsort`, `spectral_norm`), and recursion that release-fast
 turns into a loop (`fib`). `jsonscan` now runs at the speed of release-fast; what is left is code generation
 (a byte copy loop that `rustc` turns into a memory copy).
+
+## 27.12.2026: two gaps that had nothing to do with checks
+
+- `memcpy_idiom/`: a copy loop may carry further counters (`at = at + 1` next to `j`). Copies of 16 to 256
+  bytes between disjoint ranges move 16 byte blocks, tested at run time.
+- `switchform.rs` (late pass, native targets): six or more `x == K` branches in a row become a switch. A
+  switch over at most 256 values now always gets a jump table.
+
+| instructions, safe vs `rustc -O`, 37 pairs | before | after |
+|---|---:|---:|
+| `jsonscan` | 1.83x | 1.00x |
+| geometric mean | 1.064x | 1.046x |
+| worst (`vecforeign`) | 2.27x | 2.27x |
+
+Comparison base: `rustc -O` uses SSE2 only on x86-64. What keeps the vector loops behind it: the checked
+lane addition costs an overflow test per block (`rustc -O` wraps), and `vecsub` `smear` reloads the `Vec`
+header every round because nothing proves that its stores miss the header.

@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: MPL-2.0
+// Expressions as linear terms over named values (twin of
+// compiler/src/contracts/term.rs). Arithmetic is read as mathematical
+// arithmetic, which is only right where it traps on overflow: in
+// `#[unchecked]` bodies and for the `+%`/`+|` forms the result is unknown.
+
+import ast
+import contractctx
+import contractenv
+import contractlinear
+import contracttext
+import int128
+import intern
+import rt
+import sema
+import types
+import vec
+
+export { type_range, term, len_of, place_atom, entails_non_negative }
+
+// A vector cannot hold more elements than the address space has bytes.
+const MAX_LEN: u64 = 9223372036854775807
+
+// False for anything but an integer type.
+fn type_range(w: *mut contractctx.Walker, t: u32, low: *mut int128.I128, high: *mut int128.I128) -> bool {
+    unsafe {
+        let k: u32 = types.ty_kind(sema.sema_types((*w).s), t)
+        var bits: u64 = 0
+        var signed: bool = false
+        if k == types.K_I8 || k == types.K_U8 {
+            bits = 8
+        } else if k == types.K_I16 || k == types.K_U16 {
+            bits = 16
+        } else if k == types.K_I32 || k == types.K_U32 {
+            bits = 32
+        } else if k == types.K_I64 || k == types.K_U64 || k == types.K_USIZE || k == types.K_ISIZE {
+            bits = 64
+        } else {
+            return false
+        }
+        signed = k == types.K_I8 || k == types.K_I16 || k == types.K_I32 || k == types.K_I64 || k == types.K_ISIZE
+        var max: u64 = 0 -% 1
+        max = max >> (64 - bits)
+        if signed {
+            max = max >> 1
+            *low = int128.from_i64(0 - (max as i64) - 1)
+        } else {
+            *low = int128.from_u64(0)
+        }
+        *high = int128.from_u64(max)
+        return true
+    }
+}
+
+fn constant_u64(w: *mut contractctx.Walker, v: u64) -> u32 {
+    unsafe { return contractlinear.constant(&(*w).pool, int128.from_u64(v)) }
+}
+
+// The atom for the value currently stored at `path` below the name `root`.
+fn place_atom(w: *mut contractctx.Walker, env: *mut contractenv.Env, root: u32, path: u32, through_memory: bool,
+    low: int128.I128, high: int128.I128) -> u32 {
+    unsafe {
+        var key: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&key)
+        contractctx.push_name(w, &key, path)
+        rt.buf_push(&key, 64 as u8)
+        rt.buf_push_dec_u64(&key, contractenv.version_of(env, root) as u64)
+        if through_memory || contractctx.is_aliased(w, root) {
+            rt.buf_push(&key, 35 as u8)
+            rt.buf_push_dec_u64(&key, (*env).epoch as u64)
+        }
+        let id: u32 = intern.intern_number((*w).it, rt.buf_ptr(&key), rt.buf_len(&key)) as u32
+        return contractenv.intern_atom(&(*w).atoms, &(*w).pool, id, path, low, high)
+    }
+}
+
+// `a.b.c` and the root name, for a place reached through fields.
+fn path_of(w: *mut contractctx.Walker, e0: u32, bound: *mut contractctx.Binding, root: *mut u32, path: *mut u32) -> bool {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let e: u32 = contractctx.strip_deref(w, e0)
+        let k: u32 = ast.e_kind(b, e)
+        if k == ast.E_ID {
+            let n: u32 = ast.e_a(b, e)
+            let arg: u32 = bound_arg(bound, n)
+            if arg != ast.NOTHING {
+                var none: contractctx.Binding = contractctx.binding_new()
+                defer contractctx.binding_free(&none)
+                return path_of(w, arg, &none, root, path)
+            }
+            if !contractctx.is_local(w, n) { return false }
+            *root = n
+            *path = n
+            return true
+        }
+        if k != ast.E_FIELD || !path_of(w, ast.e_a(b, e), bound, root, path) { return false }
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        contractctx.push_name(w, &text, *path)
+        rt.buf_push(&text, 46 as u8)
+        contractctx.push_name(w, &text, ast.e_b(b, e))
+        *path = intern.intern_number((*w).it, rt.buf_ptr(&text), rt.buf_len(&text)) as u32
+        return true
+    }
+}
+
+fn bound_arg(bound: *mut contractctx.Binding, name: u32) -> u32 {
+    unsafe {
+        var i: usize = 0
+        while i < vec_len[u32](&(*bound).names) {
+            if vec_at[u32](&(*bound).names, i) == name { return vec_at[u32](&(*bound).args, i) }
+            i = i + 1
+        }
+        return ast.NOTHING
+    }
+}
+
+// The length of a vector, text or array named by a path.
+fn len_of(w: *mut contractctx.Walker, env: *mut contractenv.Env, base: u32, bound: *mut contractctx.Binding) -> u32 {
+    unsafe {
+        let tt: *mut types.Types = sema.sema_types((*w).s)
+        var t: u32 = contractctx.ty_of(w, base)
+        if types.ty_kind(tt, t) == types.K_PTR { t = types.ty_a(tt, t) }
+        if types.ty_kind(tt, t) == types.K_ARR { return constant_u64(w, types.ty_n(tt, t)) }
+        var root: u32 = 0
+        var path: u32 = 0
+        if !sema.sema_is_seq((*w).s, t) || !path_of(w, base, bound, &root, &path) {
+            return contractlinear.NO_LIN
+        }
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        contractctx.push_name(w, &text, path)
+        contractctx.push_text(&text, ".len()")
+        let full: u32 = intern.intern_number((*w).it, rt.buf_ptr(&text), rt.buf_len(&text)) as u32
+        return place_atom(w, env, root, full, true, int128.from_u64(0), int128.from_u64(MAX_LEN))
+    }
+}
+
+// The value of an integer expression; NO_LIN for anything else.
+fn term(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, bound: *mut contractctx.Binding) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        if ast.e_kind(b, e) == ast.E_INT { return constant_u64(w, ast.e_number(b, e)) }
+        var low: int128.I128 = int128.from_u64(0)
+        var high: int128.I128 = int128.from_u64(0)
+        if !type_range(w, contractctx.ty_of(w, e), &low, &high) { return contractlinear.NO_LIN }
+        let known: u32 = structural(w, env, e, bound, low, high)
+        if known != contractlinear.NO_LIN { return known }
+        var text: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&text)
+        contractctx.push_show(w, &text, e)
+        let shown: u32 = intern.intern_number((*w).it, rt.buf_ptr(&text), rt.buf_len(&text)) as u32
+        return contractenv.unknown(&(*w).atoms, &(*w).pool, (*w).it, shown, low, high)
+    }
+}
+
+fn structural(w: *mut contractctx.Walker, env: *mut contractenv.Env, e: u32, bound: *mut contractctx.Binding,
+    low: int128.I128, high: int128.I128) -> u32 {
+    unsafe {
+        let b: *mut ast.Tree = (*w).b
+        let k: u32 = ast.e_kind(b, e)
+        if k == ast.E_ID { return name_term(w, env, ast.e_a(b, e), bound, low, high) }
+        if k == ast.E_FIELD || k == ast.E_UN && ast.e_a(b, e) == 3 {
+            var root: u32 = 0
+            var path: u32 = 0
+            if !path_of(w, e, bound, &root, &path) { return contractlinear.NO_LIN }
+            return place_atom(w, env, root, path, true, low, high)
+        }
+        if k == ast.E_CALL && ast.e_c(b, e) == 1 && contractctx.name_is(w, ast.e_a(b, e), "method len") {
+            return len_of(w, env, ast.child_at(b, ast.e_b(b, e)), bound)
+        }
+        if k == ast.E_AS { return cast_term(w, env, ast.e_a(b, e), bound, low, high) }
+        if (*w).unchecked { return contractlinear.NO_LIN }
+        if k == ast.E_UN && ast.e_a(b, e) == 0 {
+            return contractlinear.scaled(&(*w).pool, term(w, env, ast.e_b(b, e), bound), int128.from_i64(0 - 1))
+        }
+        if k == ast.E_BIN {
+            let l: u32 = term(w, env, ast.e_b(b, e), bound)
+            let r: u32 = term(w, env, ast.e_c(b, e), bound)
+            if l == contractlinear.NO_LIN || r == contractlinear.NO_LIN { return contractlinear.NO_LIN }
+            return arithmetic(w, env, ast.e_a(b, e), l, r, high)
+        }
+        return contractlinear.NO_LIN
+    }
+}
+
+fn name_term(w: *mut contractctx.Walker, env: *mut contractenv.Env, n: u32, bound: *mut contractctx.Binding,
+    low: int128.I128, high: int128.I128) -> u32 {
+    unsafe {
+        if (*bound).result != contractlinear.NO_LIN && contractctx.name_is(w, n, "__result") { return (*bound).result }
+        let arg: u32 = bound_arg(bound, n)
+        if arg != ast.NOTHING {
+            var none: contractctx.Binding = contractctx.binding_new()
+            defer contractctx.binding_free(&none)
+            return term(w, env, arg, &none)
+        }
+        if contractctx.is_local(w, n) { return place_atom(w, env, n, n, false, low, high) }
+        var bits: u64 = 0
+        var signed: bool = false
+        if !contractctx.const_of(w, n, &bits, &signed) { return contractlinear.NO_LIN }
+        if signed { return contractlinear.constant(&(*w).pool, int128.from_i64(bits as% i64)) }
+        return constant_u64(w, bits)
+    }
+}
+
+// A narrowing cast either traps or wraps depending on the level.
+fn cast_term(w: *mut contractctx.Walker, env: *mut contractenv.Env, from: u32, bound: *mut contractctx.Binding,
+    low: int128.I128, high: int128.I128) -> u32 {
+    var from_low: int128.I128 = int128.from_u64(0)
+    var from_high: int128.I128 = int128.from_u64(0)
+    if !type_range(w, contractctx.ty_of(w, from), &from_low, &from_high) { return contractlinear.NO_LIN }
+    if !int128.less_equal(low, from_low) || !int128.less_equal(from_high, high) { return contractlinear.NO_LIN }
+    return term(w, env, from, bound)
+}
+
+fn entails_non_negative(w: *mut contractctx.Walker, env: *mut contractenv.Env, l: u32) -> bool {
+    unsafe {
+        let negated: u32 = contractlinear.scaled(&(*w).pool, l, int128.from_i64(0 - 1))
+        return contractenv.holds(&(*w).atoms, &(*w).pool, env, negated)
+    }
+}
+
+fn fresh(w: *mut contractctx.Walker, shown: str, high: int128.I128) -> u32 {
+    unsafe {
+        let n: u32 = intern.intern_number((*w).it, shown.p as u64, shown.n) as u32
+        return contractenv.unknown(&(*w).atoms, &(*w).pool, (*w).it, n, int128.from_u64(0), high)
+    }
+}
+
+// `op` numbers are `parser.B_*`: + - * / % & are 0..5, `>>` is 9.
+fn arithmetic(w: *mut contractctx.Walker, env: *mut contractenv.Env, op: u32, l: u32, r: u32,
+    high: int128.I128) -> u32 {
+    unsafe {
+        let pool: *mut contractlinear.Pool = &(*w).pool
+        if op == 0 { return contractlinear.add_scaled(pool, l, r, int128.from_u64(1)) }
+        if op == 1 { return contractlinear.add_scaled(pool, l, r, int128.from_i64(0 - 1)) }
+        var lk: int128.I128 = int128.from_u64(0)
+        var rk: int128.I128 = int128.from_u64(0)
+        let l_const: bool = contractlinear.as_constant(pool, l, &lk)
+        let r_const: bool = contractlinear.as_constant(pool, r, &rk)
+        if op == 2 {
+            if l_const { return contractlinear.scaled(pool, r, lk) }
+            if r_const { return contractlinear.scaled(pool, l, rk) }
+            return contractlinear.NO_LIN
+        }
+        if op == 5 {
+            // `x & mask` with a constant mask lies within it.
+            if r_const && !int128.is_negative(rk) { return fresh(w, "masked", rk) }
+            if !r_const && l_const && !int128.is_negative(lk) { return fresh(w, "masked", lk) }
+            return contractlinear.NO_LIN
+        }
+        if !r_const || !int128.less(int128.from_u64(0), rk) { return contractlinear.NO_LIN }
+        if op == 4 {
+            // A non-negative value modulo a positive constant stays below it.
+            if !entails_non_negative(w, env, l) { return contractlinear.NO_LIN }
+            var ok: bool = true
+            var top: int128.I128 = int128.sub(rk, int128.from_u64(1), &ok)
+            if int128.less(high, top) { top = high }
+            return fresh(w, "remainder", top)
+        }
+        // A non-negative value shifted or divided by a constant only shrinks.
+        if (op != 9 && op != 3) || !int128.less(rk, int128.from_u64(64)) { return contractlinear.NO_LIN }
+        if !entails_non_negative(w, env, l) { return contractlinear.NO_LIN }
+        var rem: int128.I128 = int128.from_u64(0)
+        if op == 9 { return fresh(w, "quotient", int128.shift_right(high, rk.lo)) }
+        return fresh(w, "quotient", int128.divmod(high, rk, &rem))
+    }
+}
