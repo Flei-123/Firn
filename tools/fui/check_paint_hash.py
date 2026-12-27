@@ -43,6 +43,8 @@ NODE_NOT_PAINTED = {
     # a custom painter and its data: a node with one (has_dr) is painted again every time
     "dr", "du",
 }
+# Widget fields that are never drawn: `id` only routes events, and a rebuilt page numbers its nodes afresh
+WIDGET_NOT_PAINTED = {"id"}
 SIZES = {"bool": 1, "u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "u64": 8, "i64": 8, "usize": 8, "f64": 8}
 
 
@@ -133,6 +135,8 @@ def find_problems(sources):
         covered.update(("Shape", name) for name in names[names.index("border_w"):])
     for struct in ("Style", "Override", "Decl", "Layout", "Widget", "Colors", "Shape"):
         for name, _ in declared[struct]:
+            if struct == "Widget" and name in WIDGET_NOT_PAINTED:
+                continue
             other = ELSEWHERE.get(struct, {}).get(name)
             if other and other[1] in sources[other[0]]:
                 continue
