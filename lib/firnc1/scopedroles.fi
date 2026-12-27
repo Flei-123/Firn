@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// What an identifier token stands for, judged from the tokens alone: a local
+// value, the name of a member, or a name that may mean a declaration. Twin of
+// `compiler/src/scoped_names/roles.rs`.
+
+import rt
+import vec
+import lexer
+
+export { scopedroles_of, is_path_sep, ROLE_LOCAL, ROLE_MEMBER, ROLE_PLAIN }
+
+const ROLE_PLAIN: u32 = 0
+const ROLE_LOCAL: u32 = 1
+const ROLE_MEMBER: u32 = 2
+
+const T_IDENT: u32 = 1
+const T_KWFN: u32 = 4
+const T_KWLET: u32 = 5
+const T_KWVAR: u32 = 6
+const T_KWFOR: u32 = 25
+const T_KWIN: u32 = 26
+const T_KWENUM: u32 = 29
+const T_KWCATCH: u32 = 33
+const T_LPAREN: u32 = 34
+const T_RPAREN: u32 = 35
+const T_LBRACE: u32 = 36
+const T_RBRACE: u32 = 37
+const T_LBRACKET: u32 = 38
+const T_RBRACKET: u32 = 39
+const T_COMMA: u32 = 40
+const T_COLON: u32 = 41
+const T_DOT: u32 = 43
+const T_ASSIGN: u32 = 46
+const T_PIPE: u32 = 53
+const T_GT: u32 = 66
+const T_EOF: u32 = 68
+
+// how far the `enum` keyword may stand in front of the brace of its body
+const ENUM_HEAD: usize = 8
+
+struct Scanner {
+    lx: *mut lexer.Lexer,
+    n: usize,
+    locals: Vec[u32], // names of the open scopes
+    marks: Vec[u32], // where each scope starts in `locals`
+    pending: Vec[u32], // parameters, loop and pattern names of the next block
+    enum_depth: usize, // scope depth of the enum body being read, 0 = none
+    parens: u32,
+    roles: *mut Vec[u32],
+}
+
+fn kind_at(s: *mut Scanner, i: usize) -> u32 {
+    unsafe { return lexer.lex_kind((*s).lx, i) }
+}
+
+// `::` and `=>` are two tokens each; only adjacent ones count.
+fn adjacent(l: *mut lexer.Lexer, i: usize) -> bool {
+    return lexer.lex_line(l, i) == lexer.lex_line(l, i + 1) &&
+        lexer.lex_col(l, i) + lexer.lex_length(l, i) == lexer.lex_col(l, i + 1)
+}
+
+fn is_path_sep(l: *mut lexer.Lexer, i: usize) -> bool {
+    return lexer.lex_kind(l, i) == T_COLON && lexer.lex_kind(l, i + 1) == T_COLON && adjacent(l, i)
+}
+
+fn follows_dot_or_path(s: *mut Scanner, i: usize) -> bool {
+    if i >= 1 && kind_at(s, i - 1) == T_DOT { return true }
+    unsafe { return i >= 2 && is_path_sep((*s).lx, i - 2) }
+}
+
+fn set_role(s: *mut Scanner, i: usize, role: u32) {
+    unsafe { vec_set[u32]((*s).roles, i, role) }
+}
+
+fn role_of(s: *mut Scanner, i: usize) -> u32 {
+    unsafe { return vec_at[u32]((*s).roles, i) }
+}
+
+fn is_bound(s: *mut Scanner, name: u32) -> bool {
+    unsafe {
+        for i in 0..vec_len[u32](&(*s).locals) {
+            if vec_at[u32](&(*s).locals, i) == name { return true }
+        }
+    }
+    return false
+}
+
+fn bind(s: *mut Scanner, i: usize, later: bool) {
+    if kind_at(s, i) != T_IDENT { return }
+    set_role(s, i, ROLE_LOCAL)
+    unsafe {
+        let name: u32 = lexer.lex_nr((*s).lx, i)
+        if later {
+            vec_push[u32](&(*s).pending, name)
+        } else {
+            vec_push[u32](&(*s).locals, name)
+        }
+    }
+}
+
+fn open_scope(s: *mut Scanner, at: usize) {
+    unsafe {
+        vec_push[u32](&(*s).marks, vec_len[u32](&(*s).locals) as u32)
+        for i in 0..vec_len[u32](&(*s).pending) {
+            vec_push[u32](&(*s).locals, vec_at[u32](&(*s).pending, i))
+        }
+        vec_clear[u32](&(*s).pending)
+        if (*s).enum_depth != 0 { return }
+        var back: usize = 1
+        while back <= ENUM_HEAD && back <= at {
+            if kind_at(s, at - back) == T_KWENUM {
+                (*s).enum_depth = vec_len[u32](&(*s).marks)
+                return
+            }
+            back = back + 1
+        }
+    }
+}
+
+fn close_scope(s: *mut Scanner) {
+    unsafe {
+        let depth: usize = vec_len[u32](&(*s).marks)
+        if depth == 0 { return }
+        if (*s).enum_depth == depth { (*s).enum_depth = 0 }
+        let mark: usize = vec_at[u32](&(*s).marks, depth - 1) as usize
+        while vec_len[u32](&(*s).locals) > mark {
+            vec_pop[u32](&(*s).locals)
+        }
+        vec_pop[u32](&(*s).marks)
+    }
+}
+
+// `let a`, `var (a, b)`: every name up to the type or the value.
+fn let_binders(s: *mut Scanner, at: usize) {
+    unsafe {
+        var i: usize = at + 1
+        while i < (*s).n {
+            let k: u32 = kind_at(s, i)
+            if k == T_ASSIGN || k == T_COLON { return }
+            if k == T_IDENT && kind_at(s, i + 1) != T_LBRACE {
+                bind(s, i, false)
+            } else if lexer.lex_line((*s).lx, i) != lexer.lex_line((*s).lx, at) {
+                return
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn for_binders(s: *mut Scanner, at: usize) {
+    unsafe {
+        var i: usize = at + 1
+        while i < (*s).n {
+            let k: u32 = kind_at(s, i)
+            if k == T_KWIN || k == T_LBRACE { return }
+            bind(s, i, true)
+            i = i + 1
+        }
+    }
+}
+
+// The parameters of a function, method or lambda: `name:` at depth one.
+fn fn_params(s: *mut Scanner, at: usize) {
+    var brackets: i32 = 0
+    var parens: i32 = 0
+    unsafe {
+        var i: usize = at + 1
+        while i < (*s).n {
+            let k: u32 = kind_at(s, i)
+            if k == T_LBRACKET {
+                brackets = brackets + 1
+            } else if k == T_RBRACKET {
+                brackets = brackets - 1
+            } else if k == T_LPAREN {
+                parens = parens + 1
+            } else if k == T_RPAREN {
+                parens = parens - 1
+                if parens == 0 && brackets == 0 { return }
+            } else if k == T_IDENT && parens == 1 && brackets == 0 {
+                if kind_at(s, i + 1) == T_COLON && !is_path_sep((*s).lx, i + 1) { bind(s, i, true) }
+            } else if k == T_LBRACE || k == T_EOF {
+                return
+            }
+            i = i + 1
+        }
+    }
+}
+
+// `Shape::Dot(p) =>`: the names the pattern in front of the arrow binds.
+fn arm_binders(s: *mut Scanner, arrow: usize) {
+    unsafe {
+        let line: u32 = lexer.lex_line((*s).lx, arrow)
+        let into_block: bool = kind_at(s, arrow + 2) == T_LBRACE
+        var i: usize = arrow
+        while i > 0 {
+            i = i - 1
+            if lexer.lex_line((*s).lx, i) != line || kind_at(s, i) == T_RBRACE { return }
+            let k: u32 = kind_at(s, i + 1)
+            let ends_binding: bool = i + 1 == arrow || k == T_COMMA || k == T_RPAREN || k == T_RBRACE
+            if ends_binding && !follows_dot_or_path(s, i) { bind(s, i, into_block) }
+        }
+    }
+}
+
+fn is_member_declaration(s: *mut Scanner, i: usize) -> bool {
+    unsafe {
+        if kind_at(s, i + 1) == T_COLON && !is_path_sep((*s).lx, i + 1) { return true }
+        let depth: usize = vec_len[u32](&(*s).marks)
+        if i >= 1 && kind_at(s, i - 1) == T_KWFN && depth > 0 { return true }
+        return (*s).enum_depth != 0 && (*s).enum_depth == depth && (*s).parens == 0
+    }
+}
+
+fn classify(s: *mut Scanner, i: usize) {
+    if role_of(s, i) == ROLE_LOCAL { return }
+    if follows_dot_or_path(s, i) || is_member_declaration(s, i) {
+        set_role(s, i, ROLE_MEMBER)
+        return
+    }
+    unsafe {
+        if is_bound(s, lexer.lex_nr((*s).lx, i)) { set_role(s, i, ROLE_LOCAL) }
+    }
+}
+
+fn step(s: *mut Scanner, i: usize) {
+    let k: u32 = kind_at(s, i)
+    unsafe {
+        if k == T_IDENT {
+            classify(s, i)
+        } else if k == T_LBRACE {
+            open_scope(s, i)
+        } else if k == T_RBRACE {
+            close_scope(s)
+        } else if k == T_LPAREN {
+            (*s).parens = (*s).parens + 1
+        } else if k == T_RPAREN && (*s).parens > 0 {
+            (*s).parens = (*s).parens - 1
+        } else if k == T_KWLET || k == T_KWVAR {
+            let_binders(s, i)
+        } else if k == T_KWFOR {
+            for_binders(s, i)
+        } else if k == T_KWFN {
+            fn_params(s, i)
+        } else if k == T_KWCATCH && kind_at(s, i + 1) == T_PIPE {
+            bind(s, i + 2, false)
+        } else if k == T_ASSIGN && kind_at(s, i + 1) == T_GT && adjacent((*s).lx, i) {
+            arm_binders(s, i)
+        }
+    }
+}
+
+// The role of every token of `l`, written into `roles`.
+fn scopedroles_of(l: *mut lexer.Lexer, roles: *mut Vec[u32]) {
+    var s: Scanner = Scanner {
+        lx: l, n: lexer.lex_count(l),
+        locals: vec_new[u32](), marks: vec_new[u32](), pending: vec_new[u32](),
+        enum_depth: 0, parens: 0, roles: roles,
+    }
+    vec_clear[u32](roles)
+    for i in 0..s.n {
+        vec_push[u32](roles, ROLE_PLAIN)
+    }
+    for i in 0..s.n {
+        step(&s, i)
+    }
+    vec_free[u32](&s.locals)
+    vec_free[u32](&s.marks)
+    vec_free[u32](&s.pending)
+}

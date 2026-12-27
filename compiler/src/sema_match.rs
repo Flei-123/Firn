@@ -1043,3 +1043,13 @@ fn main() -> i32 { return 0 as i32 }
         assert_eq!(sd.align, 8);
     }
 }
+
+/// Payload types of the enums of `file` (`side_decls.rs`). Each definition is
+/// copied out, so that the visitor may consult the registry.
+pub(crate) fn visit_decls(file: u32, v: &mut dyn crate::side_decls::DeclVisitor) {
+    for i in 0..enum_count() {
+        let Some(mut def) = enum_at(i).filter(|d| d.span.file == file) else { continue };
+        def.variants.iter_mut().flat_map(|x| x.field_tys.iter_mut()).for_each(|t| v.ty(t));
+        REG.with(|r| r.borrow_mut().enums[i] = def);
+    }
+}

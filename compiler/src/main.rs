@@ -155,6 +155,8 @@ mod lower_match;
 mod generated_span;
 mod modules;
 mod module_names;
+mod scoped_names;
+mod side_decls;
 mod mono;
 mod monotone;
 mod mono_match;

@@ -1704,3 +1704,25 @@ pub(crate) fn lower_cast_into(
 pub(crate) fn table_label(key: &str) -> String {
     format!("{}{}", TABLE_LABEL, key)
 }
+
+/// Method signatures and default bodies of `file` (`side_decls.rs`).
+pub(crate) fn visit_decls(file: u32, v: &mut dyn crate::side_decls::DeclVisitor) {
+    let mut ifaces = REG.with(|r| r.borrow().ifaces.clone());
+    for m in ifaces.iter_mut().flat_map(|i| i.methods.iter_mut()).filter(|m| m.span.file == file) {
+        m.params.iter_mut().chain(m.ret.iter_mut()).for_each(|t| v.ty(t));
+        if let Some(d) = m.default.as_mut() {
+            v.func(d);
+        }
+    }
+    REG.with(|r| r.borrow_mut().ifaces = ifaces);
+    // `impl I for P` names the `P` of its own module, like any other type use
+    let mut impls = REG.with(|r| r.borrow().impls.clone());
+    for u in impls.iter_mut().filter(|u| u.span.file == file) {
+        let mut ty = TypeExpr::Named(u.ty.clone(), u.span);
+        v.ty(&mut ty);
+        if let TypeExpr::Named(name, _) = ty {
+            u.ty = name;
+        }
+    }
+    REG.with(|r| r.borrow_mut().impls = impls);
+}
