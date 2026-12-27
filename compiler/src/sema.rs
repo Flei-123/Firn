@@ -4493,7 +4493,7 @@ mod tests {
         assert!(ck.fns.contains_key("later"), "the new function is missing");
         // The call really did get a type — the table grew along with it.
         assert_eq!(ck.expr_types.len(), b.next as usize);
-        assert_eq!(ck.fns["later"].ret, Type::I32);
+        assert_eq!(ck.fns.get("later").unwrap().ret, Type::I32);
     }
 
     #[test]
