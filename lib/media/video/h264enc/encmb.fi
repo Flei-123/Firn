@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MPL-2.0
+// Codes one macroblock: chooses between skip, moved copy, inter and intra, writes the syntax
+// (H.264 7.3.5) and leaves the reconstruction in `rec`.
+import std.rt
+import media.video.h264enc.enctab
+import media.video.h264enc.encbits
+import media.video.h264enc.encvlc
+import media.video.h264enc.encpix
+import media.video.h264enc.encintra
+import media.video.h264enc.encresid
+import media.video.h264enc.encmotion
+import media.video.h264enc.encpos
+import media.video.h264enc.enci4
+import media.video.h264enc.encstate
+
+export { code_mb }
+
+const I16_FIRST_TYPE: u32 = 1
+const I4_WORTH_TRYING: u32 = 512
+const I4_HEAD_BITS: u32 = 24
+const I4_TOO_DEAR: u32 = 255
+const COPIED_QP: u32 = 40
+
+fn moved(base: u64, stride: u64, mbx: usize, mby: usize, size: i64, x: i32, y: i32) -> u64 {
+    return base + ((mby as i64 * size + y as i64) * stride as i64 + mbx as i64 * size + x as i64) as u64
+}
+
+fn floor_half(v: i32) -> i32 {
+    return v >> 1
+}
+
+// Points the prediction into the reference picture; only odd vectors need interpolated chroma.
+fn predict_inter(e: *mut encstate.Enc, b: *mut encpos.Mb, x: i32, y: i32) {
+    unsafe {
+        let ys: u64 = (*e).pw as u64
+        let cs: u64 = ys / 2
+        (*b).luma.pred = moved((*e).ref.y.ptr, ys, (*b).x, (*b).y, 16, x, y)
+        (*b).luma.ps = ys
+        let pu: u64 = moved((*e).ref.u.ptr, cs, (*b).x, (*b).y, 8, floor_half(x), floor_half(y))
+        let pv: u64 = moved((*e).ref.v.ptr, cs, (*b).x, (*b).y, 8, floor_half(x), floor_half(y))
+        let hx: u64 = (x & 1) as u64
+        let hy: u64 = (y & 1) as u64
+        if (hx | hy) != 0 {
+            encpix.chroma_half(pu, cs, hx, hy, (*b).m + encresid.S_PRED_U, 8)
+            encpix.chroma_half(pv, cs, hx, hy, (*b).m + encresid.S_PRED_V, 8)
+            return
+        }
+        (*b).u.pred = pu
+        (*b).u.ps = cs
+        (*b).v.pred = pv
+        (*b).v.ps = cs
+    }
+}
+
+fn copy_prediction(b: *mut encpos.Mb) {
+    unsafe {
+        encpix.copy_block((*b).luma.pred, (*b).luma.ps, (*b).luma.dst, (*b).luma.ds, 16)
+        encpix.copy_block((*b).u.pred, (*b).u.ps, (*b).u.dst, (*b).u.ds, 8)
+        encpix.copy_block((*b).v.pred, (*b).v.ps, (*b).v.dst, (*b).v.ds, 8)
+    }
+}
+
+fn code_inter(e: *mut encstate.Enc, s: *mut encstate.Slice, b: *mut encpos.Mb, x: i32, y: i32, qp: u32, residual: bool) {
+    unsafe {
+        let skip: encmotion.Vec2 = encmotion.skip_mv(e, (*s).row0, (*b).x, (*b).y)
+        predict_inter(e, b, x, y)
+        encresid.nz_clear((*b).nz)
+        var cl: u32 = 0 as u32
+        var cc: u32 = 0 as u32
+        if residual {
+            cl = encresid.luma_quant((*b).m, &(*b).luma, enctab.qt_mf(&(*e).tab, qp), enctab.qt_bias_inter(&(*e).tab, qp), false)
+            cc = encpos.chroma_both(e, b, qp, false)
+        }
+        let cbp: u32 = cl | (cc << 4)
+        if cbp == 0 as u32 && skip.x == x && skip.y == y {
+            (*s).skip = (*s).skip + 1 as u32
+        } else {
+            let want: encmotion.Vec2 = encmotion.predict_mv(e, (*s).row0, (*b).x, (*b).y)
+            encpos.write_skip_run(e, s)
+            encbits.ue(&(*s).bits, 0 as u32)
+            encbits.se(&(*s).bits, (x - want.x) * 4)
+            encbits.se(&(*s).bits, (y - want.y) * 4)
+            encbits.ue(&(*s).bits, enctab.cbp_code_inter(&(*e).tab, cbp))
+            if cbp != 0 as u32 {
+                encpos.write_qp_delta(s, qp)
+                encresid.write_luma(&(*s).bits, (*b).m, cl, encvlc.SCAN_FULL, (*b).nz, (*b).nzrow, (*b).left, (*b).top)
+                encresid.write_chroma(&(*s).bits, (*b).m, cc, (*b).nz, (*b).nzrow, (*b).left, (*b).top)
+            }
+        }
+        encpos.mark(e, b, encstate.T_INTER, x, y)
+        if cbp == 0 as u32 && x == 0 && y == 0 {
+            if encstate.flag_get(e, (*b).i, encstate.F_REC_STALE) { copy_prediction(b) }
+            encstate.flag_clear(e, (*b).i, encstate.F_REC_STALE)
+            return
+        }
+        encstate.flag_set(e, (*b).i, encstate.F_REC_STALE)
+        if cbp == 0 as u32 {
+            copy_prediction(b)
+            return
+        }
+        encresid.luma_rebuild((*b).m, &(*b).luma, enctab.qt_dq(&(*e).tab, qp), false)
+        encpos.rebuild_chroma(e, b, qp, cc)
+    }
+}
+
+fn best_square(b: *mut encpos.Mb) -> encpos.Choice {
+    unsafe {
+        var best: encpos.Choice = encpos.Choice { mode: encintra.P_DC, cost: 4294967295 as u32 }
+        var mode: u32 = 0 as u32
+        while mode <= encintra.P_DC {
+            if encintra.usable_square(mode, (*b).left, (*b).top) {
+                encintra.pred_square((*b).luma.dst, (*b).luma.ds, 16, mode, (*b).left, (*b).top, (*b).m + encresid.S_TMP, 16)
+                let c: u32 = encpix.sad16((*b).luma.src, (*b).luma.ss, (*b).m + encresid.S_TMP, 16, best.cost)
+                if c < best.cost { best = encpos.Choice { mode: mode, cost: c } }
+            }
+            mode = mode + 1 as u32
+        }
+        return best
+    }
+}
+
+fn code_i16(e: *mut encstate.Enc, s: *mut encstate.Slice, b: *mut encpos.Mb, mode: u32, qp: u32) {
+    unsafe {
+        let m: u64 = (*b).m
+        encintra.pred_square((*b).luma.dst, (*b).luma.ds, 16, mode, (*b).left, (*b).top, (*b).luma.pred, 16)
+        encpos.predict_chroma(b)
+        encresid.nz_clear((*b).nz)
+        let any: u32 = encresid.luma_quant(m, &(*b).luma, enctab.qt_mf(&(*e).tab, qp), enctab.qt_bias_intra(&(*e).tab, qp), true)
+        let dc: u32 = encresid.dc16_quant(m, qp)
+        let cc: u32 = encpos.chroma_both(e, b, qp, true)
+        var kind: u32 = I16_FIRST_TYPE + mode + 4 as u32 * cc
+        var cl: u32 = 0 as u32
+        if any != 0 as u32 {
+            kind = kind + 12 as u32
+            cl = 15 as u32
+        }
+        encpos.write_skip_run(e, s)
+        encbits.ue(&(*s).bits, encpos.intra_type_offset(e) + kind)
+        encbits.ue(&(*s).bits, encpos.CHROMA_DC_MODE)
+        encpos.write_qp_delta(s, qp)
+        encvlc.write_block(&(*s).bits, m + encresid.S_DCY, dc, encvlc.SCAN_FULL, encresid.nc_luma((*b).nz, (*b).nzrow, (*b).left, (*b).top, 0))
+        encresid.write_luma(&(*s).bits, m, cl, encvlc.SCAN_AC, (*b).nz, (*b).nzrow, (*b).left, (*b).top)
+        encresid.write_chroma(&(*s).bits, m, cc, (*b).nz, (*b).nzrow, (*b).left, (*b).top)
+        encpos.mark(e, b, encstate.T_I16, 0, 0)
+        encresid.luma_rebuild(m, &(*b).luma, enctab.qt_dq(&(*e).tab, qp), true)
+        encpos.rebuild_chroma(e, b, qp, cc)
+    }
+}
+
+fn code_intra(e: *mut encstate.Enc, s: *mut encstate.Slice, b: *mut encpos.Mb, qp: u32) {
+    let whole: encpos.Choice = best_square(b)
+    if whole.cost > I4_WORTH_TRYING {
+        let head: u32 = I4_HEAD_BITS * enctab.lambda_of(qp)
+        if whole.cost > head {
+            let cbp: u32 = enci4.build_i4(e, b, qp, whole.cost - head)
+            if cbp != I4_TOO_DEAR {
+                enci4.write_i4(e, s, b, cbp, qp)
+                return
+            }
+        }
+    }
+    code_i16(e, s, b, whole.mode, qp)
+}
+
+fn code_static(e: *mut encstate.Enc, s: *mut encstate.Slice, b: *mut encpos.Mb) {
+    unsafe {
+        if !encstate.flag_get(e, (*b).i, encstate.F_REFINE) {
+            code_inter(e, s, b, 0, 0, (*e).qp, false)
+            return
+        }
+        code_inter(e, s, b, 0, 0, (*e).refine_qp, true)
+        encstate.set8(&(*e).qpmap, (*b).i, (*e).refine_qp)
+    }
+}
+
+fn code_mb(e: *mut encstate.Enc, s: *mut encstate.Slice, x: usize, y: usize) {
+    unsafe {
+        var b: encpos.Mb = encpos.locate(e, s, x, y)
+        let kind: u32 = encstate.plan_kind(e, b.i)
+        if kind == encstate.K_STATIC {
+            code_static(e, s, &b)
+            return
+        }
+        encstate.set8(&(*e).qpmap, b.i, (*e).qp)
+        if kind == encstate.K_INTRA {
+            code_intra(e, s, &b, (*e).qp)
+            encstate.flag_set(e, b.i, encstate.F_REC_STALE)
+            return
+        }
+        // A moved copy keeps the quality of its origin, which is not known here: let the refinement look again.
+        if kind == encstate.K_COPY { encstate.set8(&(*e).qpmap, b.i, COPIED_QP) }
+        code_inter(e, s, &b, encstate.plan_x(e, b.i), encstate.plan_y(e, b.i), (*e).qp, kind == encstate.K_INTER)
+    }
+}

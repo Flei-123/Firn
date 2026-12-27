@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: MPL-2.0
+// Residual of one macroblock: transform and quantise against a prediction, write the levels,
+// rebuild the picture the decoder will have.
+//
+// Scratch layout (bytes): COEF/LEVEL hold 24 blocks of 32 bytes, 0..15 luma in raster order,
+// 16..19 U, 20..23 V. MASKS holds one u32 per block, bit = raster level not zero.
+import std.rt
+import media.video.h264enc.encmem
+import media.video.h264enc.enctab
+import media.video.h264enc.encdct
+import media.video.h264enc.encvlc
+import media.video.h264enc.encbits
+import media.video.h264enc.encstate
+
+export {
+    Target, S_PRED, S_PRED_U, S_PRED_V, S_COEF, S_LEVEL, S_MASK, S_DCY, S_DCU, S_DCV, S_TMP,
+    mask_at, block_raster, quant_one, luma_quant, luma_rebuild, chroma_quant, chroma_rebuild,
+    dc16_quant, nc_luma, write_luma, write_chroma, nz_clear,
+}
+
+const S_PRED: u64 = 0
+const S_PRED_U: u64 = 256
+const S_PRED_V: u64 = 320
+const S_COEF: u64 = 512
+const S_LEVEL: u64 = 1280
+const S_MASK: u64 = 2048
+const S_DCY: u64 = 2176
+const S_DCU: u64 = 2240
+const S_DCV: u64 = 2272
+const S_TMP: u64 = 2560
+
+const BLOCK: u64 = 32
+// The mask of a chroma DC block follows its four i16 levels (index in u32).
+const DC_MASK_AT: usize = 2
+
+struct Target {
+    src: u64,
+    pred: u64,
+    dst: u64,
+    ss: u64,
+    ps: u64,
+    ds: u64,
+}
+
+fn mask_at(m: u64, i: usize) -> u32 {
+    return rt.ld32(m + S_MASK, i)
+}
+
+fn set_mask(m: u64, i: usize, v: u32) {
+    rt.st32(m + S_MASK, i, v)
+}
+
+// Coding order of luma blocks -> raster index.
+fn block_raster(i: usize) -> usize {
+    let x: usize = (i & 1) + ((i >> 1) & 2)
+    let y: usize = ((i >> 1) & 1) + ((i >> 2) & 2)
+    return y * 4 + x
+}
+
+// Quantises all 16 luma blocks and returns the coded block pattern (one bit per 8x8).
+// With `split_dc` the DC coefficients go to S_DCY and only AC counts.
+fn luma_quant(m: u64, t: *Target, mf: u64, bias: u64, split_dc: bool) -> u32 {
+    unsafe {
+        var cbp: u32 = 0 as u32
+        var i: usize = 0
+        while i < 16 {
+            let x: u64 = (i as u64 & 3) * 4
+            let y: u64 = (i as u64 >> 2) * 4
+            let c: u64 = m + S_COEF + i as u64 * BLOCK
+            encdct.fwd_pair((*t).src + y * (*t).ss + x, (*t).ss, (*t).pred + y * (*t).ps + x, (*t).ps, c)
+            var k: usize = 0
+            while k < 2 {
+                let b: u64 = c + k as u64 * BLOCK
+                if split_dc {
+                    rt.st16(m + S_DCY, i + k, rt.ld16(b, 0))
+                    rt.st16(b, 0, 0 as u16)
+                }
+                let nz: u32 = encdct.quant_block(b, m + S_LEVEL + (i + k) as u64 * BLOCK, mf, bias)
+                set_mask(m, i + k, nz)
+                if nz != 0 as u32 { cbp = cbp | (1 as u32) << ((((i >> 3) << 1) | (((i + k) >> 1) & 1)) as u32) }
+                k = k + 1
+            }
+            i = i + 2
+        }
+        return cbp
+    }
+}
+
+// One 4x4 block; the pair transform also reads (and ignores) the four samples to its right.
+fn quant_one(m: u64, r: usize, src: u64, ss: u64, pred: u64, ps: u64, mf: u64, bias: u64) -> u32 {
+    encdct.fwd_pair(src, ss, pred, ps, m + S_COEF + 24 * BLOCK - 64)
+    rt.mem_copy(m + S_COEF + r as u64 * BLOCK, m + S_COEF + 24 * BLOCK - 64, 32)
+    let nz: u32 = encdct.quant_block(m + S_COEF + r as u64 * BLOCK, m + S_LEVEL + r as u64 * BLOCK, mf, bias)
+    set_mask(m, r, nz)
+    return nz
+}
+
+fn hadamard4(p: u64, d: *mut [i32; 16]) {
+    unsafe {
+        var i: usize = 0
+        while i < 4 {
+            let a: i32 = encmem.load_s16(p, i * 4) + encmem.load_s16(p, i * 4 + 3)
+            let b: i32 = encmem.load_s16(p, i * 4 + 1) + encmem.load_s16(p, i * 4 + 2)
+            let c: i32 = encmem.load_s16(p, i * 4 + 1) - encmem.load_s16(p, i * 4 + 2)
+            let e: i32 = encmem.load_s16(p, i * 4) - encmem.load_s16(p, i * 4 + 3)
+            (*d)[i * 4] = a + b
+            (*d)[i * 4 + 1] = e + c
+            (*d)[i * 4 + 2] = a - b
+            (*d)[i * 4 + 3] = e - c
+            i = i + 1
+        }
+        i = 0
+        while i < 4 {
+            let a: i32 = (*d)[i] + (*d)[i + 12]
+            let b: i32 = (*d)[i + 4] + (*d)[i + 8]
+            let c: i32 = (*d)[i + 4] - (*d)[i + 8]
+            let e: i32 = (*d)[i] - (*d)[i + 12]
+            (*d)[i] = a + b
+            (*d)[i + 4] = e + c
+            (*d)[i + 8] = a - b
+            (*d)[i + 12] = e - c
+            i = i + 1
+        }
+    }
+}
+
+fn quant_dc(v: i32, qp: u32) -> i32 {
+    let shift: u32 = 16 as u32 + qp / 6 as u32
+    var mag: i32 = v
+    if v < 0 { mag = -v }
+    let q: i32 = ((mag as i64 * enctab.qt_mf0(qp) as i64 + ((1 as i64) << shift) / 3) >> shift) as i32
+    if v < 0 { return -q }
+    return q
+}
+
+// Luma DC of an Intra16x16 block: levels replace the coefficients in S_DCY, the values for the
+// inverse transform go into the DC position of every block. Returns the level mask.
+fn dc16_quant(m: u64, qp: u32) -> u32 {
+    var d: [i32; 16] = [0; 16]
+    hadamard4(m + S_DCY, &d)
+    var mask: u32 = 0 as u32
+    var i: usize = 0
+    while i < 16 {
+        let q: i32 = quant_dc(d[i] >> 1, qp)
+        encmem.store_s16(m + S_DCY, i, q)
+        if q != 0 { mask = mask | (1 as u32) << i as u32 }
+        i = i + 1
+    }
+    hadamard4(m + S_DCY, &d)
+    let scale: i32 = enctab.qt_v0(qp) << (qp / 6 as u32 - 2 as u32)
+    i = 0
+    while i < 16 {
+        encmem.store_s16(m + S_COEF + i as u64 * BLOCK, 0, d[i] * scale)
+        i = i + 1
+    }
+    return mask
+}
+
+// Replaces quantised coefficients by dequantised ones; the DC written by dc16_quant stays.
+fn dequant(m: u64, i: usize, dq: u64, keep_dc: bool) {
+    let c: u64 = m + S_COEF + i as u64 * BLOCK
+    let dc: u16 = rt.ld16(c, 0)
+    encdct.dequant_block(m + S_LEVEL + i as u64 * BLOCK, c, dq)
+    if keep_dc { rt.st16(c, 0, dc) }
+}
+
+fn rebuild_pair(m: u64, i: usize, dq: u64, keep_dc: bool, pred: u64, ps: u64, dst: u64, ds: u64) {
+    let c: u64 = m + S_COEF + i as u64 * BLOCK
+    if !keep_dc && (mask_at(m, i) | mask_at(m, i + 1)) == 0 as u32 {
+        encdct.copy_pair(pred, ps, dst, ds)
+        return
+    }
+    dequant(m, i, dq, keep_dc)
+    dequant(m, i + 1, dq, keep_dc)
+    if encdct.is_zero_block(c) && encdct.is_zero_block(c + BLOCK) {
+        encdct.copy_pair(pred, ps, dst, ds)
+        return
+    }
+    encdct.add_pair(c, pred, ps, dst, ds)
+}
+
+fn luma_rebuild(m: u64, t: *Target, dq: u64, keep_dc: bool) {
+    unsafe {
+        var i: usize = 0
+        while i < 16 {
+            let x: u64 = (i as u64 & 3) * 4
+            let y: u64 = (i as u64 >> 2) * 4
+            rebuild_pair(m, i, dq, keep_dc, (*t).pred + y * (*t).ps + x, (*t).ps, (*t).dst + y * (*t).ds + x, (*t).ds)
+            i = i + 2
+        }
+    }
+}
+
+fn chroma_dc(m: u64, first: usize, dc: u64, qp: u32) -> u32 {
+    let a: i32 = encmem.load_s16(m + S_COEF + first as u64 * BLOCK, 0)
+    let b: i32 = encmem.load_s16(m + S_COEF + (first + 1) as u64 * BLOCK, 0)
+    let c: i32 = encmem.load_s16(m + S_COEF + (first + 2) as u64 * BLOCK, 0)
+    let d: i32 = encmem.load_s16(m + S_COEF + (first + 3) as u64 * BLOCK, 0)
+    let l0: i32 = quant_dc(a + b + c + d, qp)
+    let l1: i32 = quant_dc(a - b + c - d, qp)
+    let l2: i32 = quant_dc(a + b - c - d, qp)
+    let l3: i32 = quant_dc(a - b - c + d, qp)
+    encmem.store_s16(dc, 0, l0)
+    encmem.store_s16(dc, 1, l1)
+    encmem.store_s16(dc, 2, l2)
+    encmem.store_s16(dc, 3, l3)
+    let scale: i32 = enctab.qt_v0(qp) << (qp / 6 as u32)
+    encmem.store_s16(m + S_COEF + first as u64 * BLOCK, 0, ((l0 + l1 + l2 + l3) * scale) >> 1)
+    encmem.store_s16(m + S_COEF + (first + 1) as u64 * BLOCK, 0, ((l0 - l1 + l2 - l3) * scale) >> 1)
+    encmem.store_s16(m + S_COEF + (first + 2) as u64 * BLOCK, 0, ((l0 + l1 - l2 - l3) * scale) >> 1)
+    encmem.store_s16(m + S_COEF + (first + 3) as u64 * BLOCK, 0, ((l0 - l1 - l2 + l3) * scale) >> 1)
+    return (l0 != 0) as u32 | ((l1 != 0) as u32) << 1 | ((l2 != 0) as u32) << 2 | ((l3 != 0) as u32) << 3
+}
+
+// One chroma plane, blocks first..first+3. Returns bit 0 = DC coded, bit 1 = AC coded.
+fn chroma_quant(m: u64, first: usize, t: *Target, dc: u64, qp: u32, mf: u64, bias: u64) -> u32 {
+    unsafe {
+        var ac: u32 = 0 as u32
+        encdct.fwd_pair((*t).src, (*t).ss, (*t).pred, (*t).ps, m + S_COEF + first as u64 * BLOCK)
+        encdct.fwd_pair((*t).src + 4 * (*t).ss, (*t).ss, (*t).pred + 4 * (*t).ps, (*t).ps, m + S_COEF + (first + 2) as u64 * BLOCK)
+        let mask: u32 = chroma_dc(m, first, dc, qp)
+        rt.st32(dc, DC_MASK_AT, mask)
+        var i: usize = first
+        while i < first + 4 {
+            let nz: u32 = encdct.quant_block(m + S_COEF + i as u64 * BLOCK, m + S_LEVEL + i as u64 * BLOCK, mf, bias) & 65534 as u32
+            set_mask(m, i, nz)
+            ac = ac | nz
+            i = i + 1
+        }
+        return (mask != 0 as u32) as u32 | ((ac != 0 as u32) as u32) << 1
+    }
+}
+
+fn clear_ac(m: u64, i: usize) {
+    let l: u64 = m + S_LEVEL + i as u64 * BLOCK
+    rt.mem_set(l, 0 as u8, 32)
+    set_mask(m, i, 0 as u32)
+}
+
+fn chroma_rebuild(m: u64, first: usize, t: *Target, cbp: u32, dq: u64) {
+    unsafe {
+        if cbp == 0 as u32 {
+            encdct.copy_pair((*t).pred, (*t).ps, (*t).dst, (*t).ds)
+            encdct.copy_pair((*t).pred + 4 * (*t).ps, (*t).ps, (*t).dst + 4 * (*t).ds, (*t).ds)
+            return
+        }
+        if cbp == 1 as u32 {
+            var i: usize = first
+            while i < first + 4 {
+                clear_ac(m, i)
+                i = i + 1
+            }
+        }
+        rebuild_pair(m, first, dq, true, (*t).pred, (*t).ps, (*t).dst, (*t).ds)
+        rebuild_pair(m, first + 2, dq, true, (*t).pred + 4 * (*t).ps, (*t).ps, (*t).dst + 4 * (*t).ds, (*t).ds)
+    }
+}
+
+fn nz_clear(nz: u64) {
+    rt.st64(nz, 0, 0)
+    rt.st64(nz, 1, 0)
+    rt.st64(nz, 2, 0)
+}
+
+fn context(left: i32, top: i32) -> u32 {
+    if left >= 0 && top >= 0 { return ((left + top + 1) >> 1) as u32 }
+    if left >= 0 { return left as u32 }
+    if top >= 0 { return top as u32 }
+    return 0 as u32
+}
+
+// nz: 24 coefficient counts of this macroblock; `row` is the distance to the one above.
+fn nc_luma(nz: u64, row: u64, left: bool, top: bool, r: usize) -> u32 {
+    var a: i32 = -1
+    var b: i32 = -1
+    if (r & 3) != 0 {
+        a = rt.ld8(nz, r - 1) as i32
+    } else if left {
+        a = rt.ld8(nz - 24, r + 3) as i32
+    }
+    if r > 3 {
+        b = rt.ld8(nz, r - 4) as i32
+    } else if top {
+        b = rt.ld8(nz - row, r + 12) as i32
+    }
+    return context(a, b)
+}
+
+fn nc_chroma(nz: u64, row: u64, left: bool, top: bool, first: usize, k: usize) -> u32 {
+    var a: i32 = -1
+    var b: i32 = -1
+    if (k & 1) != 0 {
+        a = rt.ld8(nz, first + k - 1) as i32
+    } else if left {
+        a = rt.ld8(nz - 24, first + k + 1) as i32
+    }
+    if k > 1 {
+        b = rt.ld8(nz, first + k - 2) as i32
+    } else if top {
+        b = rt.ld8(nz - row, first + k + 2) as i32
+    }
+    return context(a, b)
+}
+
+fn write_luma(b: *mut encbits.Bits, m: u64, cbp: u32, scan: u32, nz: u64, row: u64, left: bool, top: bool) {
+    var i: usize = 0
+    while i < 16 {
+        if ((cbp >> (i as u32 >> 2)) & 1 as u32) != 0 as u32 {
+            let r: usize = block_raster(i)
+            let n: u32 = encvlc.write_block(b, m + S_LEVEL + r as u64 * BLOCK, mask_at(m, r), scan, nc_luma(nz, row, left, top, r))
+            rt.st8(nz, r, n as u8)
+        }
+        i = i + 1
+    }
+}
+
+fn write_chroma(b: *mut encbits.Bits, m: u64, cbp: u32, nz: u64, row: u64, left: bool, top: bool) {
+    if cbp == 0 as u32 { return }
+    encvlc.write_block(b, m + S_DCU, rt.ld32(m + S_DCU, DC_MASK_AT), encvlc.SCAN_CHROMA_DC, 0 as u32)
+    encvlc.write_block(b, m + S_DCV, rt.ld32(m + S_DCV, DC_MASK_AT), encvlc.SCAN_CHROMA_DC, 0 as u32)
+    if cbp != 2 as u32 { return }
+    var i: usize = 16
+    while i < 24 {
+        let first: usize = i & ~3
+        let n: u32 = encvlc.write_block(b, m + S_LEVEL + i as u64 * BLOCK, mask_at(m, i), encvlc.SCAN_AC, nc_chroma(nz, row, left, top, first, i - first))
+        rt.st8(nz, i, n as u8)
+        i = i + 1
+    }
+}

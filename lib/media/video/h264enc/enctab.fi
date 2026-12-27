@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MPL-2.0
+// Quantiser tables of the encoder, expanded once per QP so the block loops only load vectors.
+import std.rt
+import media.video.h264.tables as h264_tables
+
+export {
+    QTab, QP_MIN, QP_MAX,
+    qtab_new, qtab_free, qt_mf, qt_bias_intra, qt_bias_inter, qt_dq, qt_mf0, qt_v0,
+    chroma_qp, lambda_of, cbp_code_intra, cbp_code_inter, qstep_x16,
+}
+
+// Below QP 12 a level can exceed what CAVLC codes without the High profile escape,
+// and the fixed 16-bit quantiser would need a wider product.
+const QP_MIN: u32 = 12
+const QP_MAX: u32 = 51
+const QPS: usize = 52
+const ROW: usize = 32
+const PLANES: usize = 4
+
+static MF: [u16; 18] = [
+    13107, 5243, 8066, 11916, 4660, 7490, 10082, 4194, 6554,
+    9362, 3647, 5825, 8192, 3355, 5243, 7282, 2893, 4559,
+]
+
+static V: [u8; 18] = [
+    10, 16, 13, 11, 18, 14, 13, 20, 16, 14, 23, 18, 16, 25, 20, 18, 29, 23,
+]
+
+static CHROMA_QP: [u8; 22] = [
+    29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
+]
+
+static QSTEP_X16: [u16; 6] = [10, 11, 13, 14, 16, 18]
+
+struct QTab {
+    mem: rt.Buf,
+    cbp_intra: [u8; 48],
+    cbp_inter: [u8; 48],
+}
+
+// Position class of a coefficient: 0 = both even, 1 = both odd, 2 = mixed.
+fn pos_class(i: usize) -> usize {
+    let odd: usize = (i & 1) + ((i >> 2) & 1)
+    if odd == 0 { return 0 }
+    if odd == 2 { return 1 }
+    return 2
+}
+
+fn fill_qp(mem: u64, qp: usize) {
+    let row: u64 = mem + (qp * ROW * PLANES) as u64
+    var i: usize = 0
+    while i < 16 {
+        let k: usize = (qp % 6) * 3 + pos_class(i)
+        var mf: u32 = MF[k] as u32
+        if qp >= 6 { mf = mf >> ((qp / 6 - 1) as u32) }
+        rt.st16(row, i, mf as u16)
+        rt.st16(row, ROW / 2 + i, (21845 as u32 / mf) as u16)
+        rt.st16(row, ROW + i, (10923 as u32 / mf) as u16)
+        rt.st16(row, 3 * ROW / 2 + i, ((V[k] as u32) << ((qp / 6) as u32)) as u16)
+        i = i + 1
+    }
+}
+
+fn qtab_new() -> QTab {
+    var t: QTab = QTab { mem: rt.buf_new(), cbp_intra: [0 as u8; 48], cbp_inter: [0 as u8; 48] }
+    rt.buf_reserve_or_die(&t.mem, QPS * ROW * PLANES)
+    rt.buf_set_len(&t.mem, QPS * ROW * PLANES)
+    var qp: usize = 0
+    while qp < QPS {
+        fill_qp(t.mem.ptr, qp)
+        qp = qp + 1
+    }
+    var c: usize = 0
+    while c < 48 {
+        t.cbp_intra[h264_tables.h264_cbp_intra(c) as usize] = c as u8
+        t.cbp_inter[h264_tables.h264_cbp_inter(c) as usize] = c as u8
+        c = c + 1
+    }
+    return t
+}
+
+fn qtab_free(t: *mut QTab) {
+    unsafe { rt.buf_free(&(*t).mem) }
+}
+
+fn plane(t: *mut QTab, qp: u32, which: usize) -> u64 {
+    unsafe { return (*t).mem.ptr + ((qp as usize * PLANES + which) * ROW) as u64 }
+}
+
+fn qt_mf(t: *mut QTab, qp: u32) -> u64 { return plane(t, qp, 0) }
+
+// Rounding offsets 1/3 (intra) and 1/6 (inter), already divided by the multiplier.
+fn qt_bias_intra(t: *mut QTab, qp: u32) -> u64 { return plane(t, qp, 1) }
+
+fn qt_bias_inter(t: *mut QTab, qp: u32) -> u64 { return plane(t, qp, 2) }
+
+fn qt_dq(t: *mut QTab, qp: u32) -> u64 { return plane(t, qp, 3) }
+
+fn qt_mf0(qp: u32) -> i32 { return MF[(qp % 6 as u32) as usize * 3] as i32 }
+
+fn qt_v0(qp: u32) -> i32 { return V[(qp % 6 as u32) as usize * 3] as i32 }
+
+fn chroma_qp(qp: u32) -> u32 {
+    if qp < 30 as u32 { return qp }
+    return CHROMA_QP[(qp - 30 as u32) as usize] as u32
+}
+
+// Quantiser step times 16.
+fn qstep_x16(qp: u32) -> u32 {
+    return (QSTEP_X16[(qp % 6 as u32) as usize] as u32) << (qp / 6 as u32)
+}
+
+// Weight of one bit against one unit of SAD, about 2^((qp-12)/6).
+fn lambda_of(qp: u32) -> u32 {
+    if qp < 18 as u32 { return 1 as u32 }
+    return qstep_x16(qp) / 40 as u32
+}
+
+fn cbp_code_intra(t: *mut QTab, cbp: u32) -> u32 {
+    unsafe { return (*t).cbp_intra[cbp as usize] as u32 }
+}
+
+fn cbp_code_inter(t: *mut QTab, cbp: u32) -> u32 {
+    unsafe { return (*t).cbp_inter[cbp as usize] as u32 }
+}

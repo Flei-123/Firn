@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MPL-2.0
+// Pixel work of the encoder: BT.709 colour conversion, change detection, block copies, SAD.
+import std.rt
+import std.simd
+
+export { PX_BGRA, PX_RGBA, convert_mb, same_rows, copy_rows, sad16, sad4x4, copy_block, chroma_half }
+
+const PX_BGRA: u32 = 0
+const PX_RGBA: u32 = 1
+
+fn splat16(v: u64) -> v128 {
+    let w: u64 = v | (v << 16) | (v << 32) | (v << 48)
+    return __v128_from_u64(w, w)
+}
+
+struct Rgb {
+    r: v128,
+    g: v128,
+    b: v128,
+}
+
+// Eight pixels as three registers of i16 lanes.
+fn split8(p: u64, fmt: u32, low: v128) -> Rgb {
+    let a: v128 = simd.ld(p)
+    let c: v128 = simd.ld(p + 16)
+    let c0: v128 = __v128_packs32(__v128_and(a, low), __v128_and(c, low))
+    let c1: v128 = __v128_packs32(__v128_and(__v128_shr32(a, 8), low), __v128_and(__v128_shr32(c, 8), low))
+    let c2: v128 = __v128_packs32(__v128_and(__v128_shr32(a, 16), low), __v128_and(__v128_shr32(c, 16), low))
+    if fmt == PX_BGRA { return Rgb { r: c2, g: c1, b: c0 } }
+    return Rgb { r: c0, g: c1, b: c2 }
+}
+
+fn luma8(c: *Rgb) -> v128 {
+    unsafe {
+        let sum: v128 = __v128_add16(__v128_add16(__v128_mullo16((*c).r, splat16(47)), __v128_mullo16((*c).g, splat16(157))), __v128_mullo16((*c).b, splat16(16)))
+        return __v128_add16(__v128_srl16(__v128_add16(sum, splat16(128)), 8), splat16(16))
+    }
+}
+
+fn pair_sum(x: v128, y: v128, low16: v128) -> v128 {
+    let a: v128 = __v128_add32(__v128_and(x, low16), __v128_shr32(x, 16))
+    let b: v128 = __v128_add32(__v128_and(y, low16), __v128_shr32(y, 16))
+    return __v128_srl16(__v128_add16(__v128_packs32(a, b), splat16(2)), 2)
+}
+
+// cr * r + cg * g + cb * b in 1/256, offset 128. The weights are i16 bit patterns; adding
+// 128 << 8 makes the sum unsigned, so the logical shift is exact.
+fn chroma8(r: v128, g: v128, b: v128, wr: u64, wg: u64, wb: u64) -> v128 {
+    let sum: v128 = __v128_add16(__v128_add16(__v128_mullo16(r, splat16(wr)), __v128_mullo16(g, splat16(wg))), __v128_mullo16(b, splat16(wb)))
+    return __v128_srl16(__v128_add16(sum, splat16(32896)), 8)
+}
+
+// One 16x16 macroblock of 32-bit pixels -> Y, U, V.
+fn convert_mb(pix: u64, ps: u64, fmt: u32, y: u64, ys: u64, u: u64, v: u64, cs: u64) {
+    let low: v128 = simd.splat_u32(255 as u32)
+    let low16: v128 = simd.splat_u32(65535 as u32)
+    var row: u64 = 0
+    while row < 8 {
+        let p0: u64 = pix + 2 * row * ps
+        let p1: u64 = p0 + ps
+        var a0: Rgb = split8(p0, fmt, low)
+        var a1: Rgb = split8(p0 + 32, fmt, low)
+        var b0: Rgb = split8(p1, fmt, low)
+        var b1: Rgb = split8(p1 + 32, fmt, low)
+        simd.st(y + 2 * row * ys, __v128_packus16(luma8(&a0), luma8(&a1)))
+        simd.st(y + (2 * row + 1) * ys, __v128_packus16(luma8(&b0), luma8(&b1)))
+        let r: v128 = pair_sum(__v128_add16(a0.r, b0.r), __v128_add16(a1.r, b1.r), low16)
+        let g: v128 = pair_sum(__v128_add16(a0.g, b0.g), __v128_add16(a1.g, b1.g), low16)
+        let b: v128 = pair_sum(__v128_add16(a0.b, b0.b), __v128_add16(a1.b, b1.b), low16)
+        // -26, -87, 112 / 112, -102, -10 as u16
+        let cu: v128 = chroma8(r, g, b, 65510, 65449, 112)
+        let cv: v128 = chroma8(r, g, b, 112, 65434, 65526)
+        rt.st64(u + row * cs, 0, __v128_get_u64(__v128_packus16(cu, cu), 0))
+        rt.st64(v + row * cs, 0, __v128_get_u64(__v128_packus16(cv, cv), 0))
+        row = row + 1
+    }
+}
+
+fn same64(a: u64, b: u64) -> bool {
+    let x0: v128 = __v128_xor(simd.ld(a), simd.ld(b))
+    let x1: v128 = __v128_xor(simd.ld(a + 16), simd.ld(b + 16))
+    let x2: v128 = __v128_xor(simd.ld(a + 32), simd.ld(b + 32))
+    let x3: v128 = __v128_xor(simd.ld(a + 48), simd.ld(b + 48))
+    let all: v128 = __v128_or(__v128_or(x0, x1), __v128_or(x2, x3))
+    let bits: u64 = __v128_get_u64(all, 0) | __v128_get_u64(all, 1)
+    return bits == 0
+}
+
+fn same_rows(a: u64, sa: u64, b: u64, sb: u64, n: usize, rows: usize) -> bool {
+    var r: u64 = 0
+    while r < rows as u64 {
+        if n == 64 {
+            if !same64(a + r * sa, b + r * sb) { return false }
+        } else if !rt.mem_eq(a + r * sa, b + r * sb, n) {
+            return false
+        }
+        r = r + 1
+    }
+    return true
+}
+
+// Copies rows of n bytes; the right and lower part of a block outside the picture repeats the edge pixel.
+fn copy_rows(src: u64, ss: u64, dst: u64, ds: u64, n: usize, rows: usize) {
+    var r: usize = 0
+    while r < 16 {
+        var from: usize = r
+        if from >= rows { from = rows - 1 }
+        let d: u64 = dst + r as u64 * ds
+        rt.mem_copy(d, src + from as u64 * ss, n)
+        if n < 64 {
+            let edge: u32 = rt.ld32(d, n / 4 - 1)
+            var k: usize = n
+            while k < 64 {
+                rt.st32(d, k / 4, edge)
+                k = k + 4
+            }
+        }
+        r = r + 1
+    }
+}
+
+fn abs_diff(a: v128, b: v128) -> v128 {
+    return __v128_or(__v128_subsat_u8(a, b), __v128_subsat_u8(b, a))
+}
+
+fn hsum_u16(v: v128) -> u32 {
+    let a: u64 = __v128_get_u64(v, 0)
+    let b: u64 = __v128_get_u64(v, 1)
+    let mask: u64 = 281470681808895
+    let s: u64 = (a & mask) + ((a >> 16) & mask) + (b & mask) + ((b >> 16) & mask)
+    return ((s & 4294967295) + (s >> 32)) as u32
+}
+
+// Stops early once the sum passes `limit`.
+fn sad16(a: u64, sa: u64, b: u64, sb: u64, limit: u32) -> u32 {
+    let zero: v128 = __v128_zero()
+    var total: u32 = 0 as u32
+    var half: u64 = 0
+    while half < 2 {
+        var acc: v128 = zero
+        var r: u64 = half * 8
+        while r < half * 8 + 8 {
+            let d: v128 = abs_diff(simd.ld(a + r * sa), simd.ld(b + r * sb))
+            acc = __v128_add16(acc, __v128_add16(__v128_unpacklo8(d, zero), __v128_unpackhi8(d, zero)))
+            r = r + 1
+        }
+        total = total + hsum_u16(acc)
+        if total >= limit { return total }
+        half = half + 1
+    }
+    return total
+}
+
+fn four_rows(p: u64, s: u64) -> v128 {
+    let lo: u64 = rt.ld32(p, 0) as u64 | (rt.ld32(p + s, 0) as u64 << 32)
+    let hi: u64 = rt.ld32(p + 2 * s, 0) as u64 | (rt.ld32(p + 3 * s, 0) as u64 << 32)
+    return __v128_from_u64(lo, hi)
+}
+
+// pred is 16 packed bytes.
+fn sad4x4(src: u64, ss: u64, pred: u64) -> u32 {
+    let zero: v128 = __v128_zero()
+    let d: v128 = abs_diff(four_rows(src, ss), simd.ld(pred))
+    return hsum_u16(__v128_add16(__v128_unpacklo8(d, zero), __v128_unpackhi8(d, zero)))
+}
+
+fn copy_block(src: u64, ss: u64, dst: u64, ds: u64, size: u64) {
+    var r: u64 = 0
+    while r < size {
+        if size == 16 {
+            simd.st(dst + r * ds, simd.ld(src + r * ss))
+        } else {
+            rt.st64(dst + r * ds, 0, rt.ld64(src + r * ss, 0))
+        }
+        r = r + 1
+    }
+}
+
+fn wide8(p: u64) -> v128 {
+    return __v128_unpacklo8(__v128_from_u64(rt.ld64(p, 0), 0), __v128_zero())
+}
+
+// 8x8 chroma prediction for a luma vector that is odd in x and/or y: half a chroma sample.
+fn chroma_half(ref: u64, rs: u64, hx: u64, hy: u64, dst: u64, ds: u64) {
+    let two: v128 = splat16(2)
+    var r: u64 = 0
+    while r < 8 {
+        let p: u64 = ref + r * rs
+        let top: v128 = __v128_add16(wide8(p), wide8(p + hx))
+        let bottom: v128 = __v128_add16(wide8(p + hy * rs), wide8(p + hy * rs + hx))
+        let v: v128 = __v128_srl16(__v128_add16(__v128_add16(top, bottom), two), 2)
+        rt.st64(dst + r * ds, 0, __v128_get_u64(__v128_packus16(v, v), 0))
+        r = r + 1
+    }
+}
