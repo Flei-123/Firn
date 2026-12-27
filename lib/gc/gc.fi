@@ -203,6 +203,8 @@ const S_WEAKMASK: u64 = 1952
 // tools/thread/run.sh.
 const S_REGS: u64 = 3968
 const S_REUSE_EPOCH: u64 = 2664
+// Threads that were caught by a stop and do not count as running again yet.
+const S_RESUMING: u64 = 2672
 // The thread table: pointer, number of slots, live threads, threads started.
 const S_THREAD_TAB: u64 = 1960
 const S_THREAD_MAX: u64 = 1968
@@ -5316,17 +5318,26 @@ fn __thread_blocked_out() {
 // read): publish RUNNING FIRST, THEN look for a stop. A stop that began in
 // between either sees us running or is seen by us -- never neither, also when
 // it is the next stop right after the one we just waited for.
+//
+// A caught thread registers in S_RESUMING so the next stop cannot begin before
+// it ran: back-to-back collections would otherwise close the gap before the
+// woken thread is scheduled, and it would starve.
 fn __thread_resume(z: u64) {
     unsafe {
         let st: u64 = __gc_state() as u64
         let tcb: u64 = __thread_tcb()
         var running: bool = false
+        var registered: bool = false
         while !running {
+            if !registered && __gc_ld64(st + S_STOPP) != 0 {
+                __atomic_add((st + S_RESUMING) as *mut u64, 1)
+                registered = true
+            }
             while __gc_ld64(st + S_STOPP) != 0 {
                 __thread_futex_wait(st + S_STOPP, 1)
             }
             if tcb == 0 {
-                return
+                break
             }
             __thread_state_set(tcb, Z_LAUFEND)
             let stop: u64 = __atomic_add((st + S_STOPP) as *mut u64, 0)
@@ -5334,6 +5345,9 @@ fn __thread_resume(z: u64) {
             if !running {
                 __thread_state_set(tcb, z)
             }
+        }
+        if registered {
+            __atomic_add((st + S_RESUMING) as *mut u64, THREAD_MINUS1)
         }
     }
 }
@@ -5400,6 +5414,7 @@ fn __gc_stw_an() {
             return
         }
         let t0: u64 = __gc_now_ns()
+        __gc_stw_wait_resumed(st)
         __thread_swap(st + S_STOPP, 1)
         let slf: u64 = __thread_tcb()
         // Repeat until a whole pass found nobody running: a thread that still ran
@@ -5418,6 +5433,20 @@ fn __gc_stw_an() {
             __gc_st64(st + S_STW_MAX, d)
         }
         __gc_st64(st + S_STW_T0, t1)
+    }
+}
+
+// Lets every thread the previous stop caught run again first (see
+// __thread_resume). They only wait for S_STOPP == 0, which holds here.
+fn __gc_stw_wait_resumed(st: u64) {
+    var n: u64 = 0
+    unsafe {
+        while __atomic_add((st + S_RESUMING) as *mut u64, 0) != 0 as u64 {
+            n = n + 1
+            if n > 16 {
+                __thread_yield()
+            }
+        }
     }
 }
 

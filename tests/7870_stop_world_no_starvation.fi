@@ -1,0 +1,62 @@
+// expect_exit: 0
+// Back-to-back collections must not starve the other threads: a thread that a stop caught
+// runs again before the next stop begins.
+
+const WORKERS: u64 = 3
+const COLLECTIONS: u64 = 100
+// A live list this long makes a stop much longer than the gap between two stops, so a
+// woken thread is still asleep when the next stop begins.
+const LIVE_CELLS: u64 = 20000
+
+static mut quit: u64 = 0
+static mut progress: [u64; 3] = [0; 3]
+
+gc class Cell {
+    next: Gc[Cell],
+}
+
+fn passed(w: u64) -> u64 {
+    unsafe { return __atomic_add((&progress[w as usize]) as *mut u64, 0) }
+}
+
+fn __thread_work(kind: u64, w: u64) -> u64 {
+    unsafe {
+        while __atomic_add((&quit) as *mut u64, 0) == 0 as u64 {
+            __atomic_add((&progress[w as usize]) as *mut u64, 1)
+            thread_safepoint()
+        }
+    }
+    return kind
+}
+
+fn main() -> i32 {
+    unsafe {
+        var handles: [u64; 3] = [0; 3]
+        for w in 0..WORKERS { handles[w as usize] = thread_start(1, w) }
+        for w in 0..WORKERS { while passed(w) == 0 {} }
+        var kept: Gc[Cell] = gc_null[Cell]()
+        for i in 0..LIVE_CELLS {
+            kept = gc Cell { next: kept } catch gc_null[Cell]()
+            if kept == gc_null[Cell]() { return 1 }
+        }
+        // Every collection stops a worker once and lets it run again, so it passes its loop
+        // at least once within any two of them. One collection is not enough: the reading
+        // after a collection may already include the step that followed it.
+        var last: [u64; 3] = [0; 3]
+        var older: [u64; 3] = [0; 3]
+        var starved: i32 = 0
+        for i in 0..COLLECTIONS {
+            gc_collect()
+            for w in 0..WORKERS {
+                let now: u64 = passed(w)
+                if i >= 2 && now == older[w as usize] { starved = 2 }
+                older[w as usize] = last[w as usize]
+                last[w as usize] = now
+            }
+        }
+        __atomic_add((&quit) as *mut u64, 1)
+        for w in 0..WORKERS { let r: u64 = thread_wait(handles[w as usize]) }
+        if kept == gc_null[Cell]() { return 3 }
+        return starved
+    }
+}
