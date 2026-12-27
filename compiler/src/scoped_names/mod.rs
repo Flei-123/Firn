@@ -61,7 +61,7 @@ pub(crate) fn apply(files: &[SourceFile], modules: &[String], library: &[bool], 
         let found = roles::scan(stream, &HashSet::default());
         remember_locals(stream, &found.roles);
         let mut scope = program.scope_of(file, &clashing);
-        scope.holes = found.holes;
+        scope.fstrings = found.fstrings;
         if !scope.bare.is_empty() || !scope.members.is_empty() {
             scope.rewrite(Rc::make_mut(stream), &found.roles);
         }
@@ -71,11 +71,11 @@ pub(crate) fn apply(files: &[SourceFile], modules: &[String], library: &[bool], 
 
 /// The same binding for the tokens of an f-string hole, lexed while parsing;
 /// `string` is the span of the f-string.
-pub(crate) fn rewrite_hole(string: Span, toks: &mut Vec<Token>) {
+pub(crate) fn rewrite_fragment(string: Span, toks: &mut Vec<Token>) {
     SCOPES.with(|s| {
         let scopes = s.borrow();
         let Some(scope) = scopes.get(&string.file) else { return };
-        let outer = scope.holes.get(&(string.line, string.col)).cloned().unwrap_or_default();
+        let outer = scope.fstrings.get(&(string.line, string.col)).cloned().unwrap_or_default();
         let roles = roles::scan(toks, &outer).roles;
         remember_locals(toks, &roles);
         scope.rewrite(toks, &roles);

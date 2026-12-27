@@ -14,7 +14,7 @@ pub(super) struct FileScope {
     /// (import alias, name) -> what `alias.name` becomes
     pub(super) members: HashMap<(String, String), Member>,
     /// (line, column) of an f-string -> the locals its holes can see
-    pub(super) holes: HashMap<(u32, u32), HashSet<String>>,
+    pub(super) fstrings: HashMap<(u32, u32), HashSet<String>>,
 }
 
 pub(super) struct Member {

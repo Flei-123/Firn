@@ -52,13 +52,13 @@ struct Scanner<'a> {
     enum_depth: Option<usize>,
     paren_depth: u32,
     roles: Vec<Role>,
-    holes: HashMap<(u32, u32), HashSet<String>>,
+    fstrings: HashMap<(u32, u32), HashSet<String>>,
 }
 
 pub(super) struct Scan {
     pub(super) roles: Vec<Role>,
     /// (line, column) of an f-string -> the locals in scope there
-    pub(super) holes: HashMap<(u32, u32), HashSet<String>>,
+    pub(super) fstrings: HashMap<(u32, u32), HashSet<String>>,
 }
 
 /// `outer` are locals bound outside these tokens (the fragment of an f-string).
@@ -70,12 +70,12 @@ pub(super) fn scan<'a>(toks: &'a [Token], outer: &'a HashSet<String>) -> Scan {
         enum_depth: None,
         paren_depth: 0,
         roles: vec![Role::Plain; toks.len()],
-        holes: HashMap::default(),
+        fstrings: HashMap::default(),
     };
     for i in 0..toks.len() {
         s.step(i);
     }
-    Scan { roles: s.roles, holes: s.holes }
+    Scan { roles: s.roles, fstrings: s.fstrings }
 }
 
 impl<'a> Scanner<'a> {
@@ -93,15 +93,15 @@ impl<'a> Scanner<'a> {
                 self.arm_binders(i)
             }
             TokKind::Ident(n) => self.classify(i, n),
-            TokKind::FStr(_) => self.note_hole(i),
+            TokKind::FStr(_) => self.note_fstring(i),
             _ => {}
         }
     }
 
-    fn note_hole(&mut self, i: usize) {
+    fn note_fstring(&mut self, i: usize) {
         let visible = self.scopes.iter().flatten().map(|n| n.to_string()).collect();
         let span = self.toks[i].span;
-        self.holes.insert((span.line, span.col), visible);
+        self.fstrings.insert((span.line, span.col), visible);
     }
 
     fn open(&mut self, i: usize) {

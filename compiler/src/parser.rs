@@ -3338,7 +3338,7 @@ impl<'a> Parser<'a> {
         }
         source.extend(raw.iter());
         let mut toks = crate::lexer::lex_fragment(&source, self.file, self.dg);
-        crate::scoped_names::rewrite_hole(sp, &mut toks);
+        crate::scoped_names::rewrite_fragment(sp, &mut toks);
         in_expr(&toks, self.dg, self.file, &self.modules, &self.local_fns, &mut self.next_id, &mut self.hoist)
     }
 
