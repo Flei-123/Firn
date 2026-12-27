@@ -324,7 +324,7 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
     let opaque: HashSet<String> = prog
         .funcs
         .iter()
-        .filter(|f| f.extern_info.is_some() && !has_allow_escape(f))
+        .filter(|f| f.foreign().is_some() && !has_allow_escape(f))
         .map(|f| f.name.clone())
         .collect();
     // The future of an `async fn` holds on to the arguments.
@@ -348,7 +348,7 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
             // for what it does with the pointers it is given. Anything else
             // would make the way out useless — the author would silence the
             // function and the caller would go red instead.
-            !(skip(i) || f.extern_info.is_some() || is_closure(&f.name) || has_allow_escape(f))
+            !(skip(i) || !f.has_body() || is_closure(&f.name) || has_allow_escape(f))
         })
         .collect();
     let mut out = crate::escape_solve::solve(&checked, &mut sums, MAX_ROUNDS, |i, sums| {
@@ -1175,7 +1175,7 @@ mod tests {
             body: Block { stmts, span: sp(1, 1), end: sp(9, 1) },
             span: sp(1, 1),
             attrs,
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         }
     }
 

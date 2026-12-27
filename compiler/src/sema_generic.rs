@@ -722,7 +722,7 @@ impl<'a> Parser<'a> {
         self.finish_body(&ref_params, &mut body, ret.as_ref());
         // The template takes the attributes, else they would land on the next declaration.
         let attrs = std::mem::take(&mut self.pending_attrs);
-        Some(FnDecl { name, params, ret, body, span: start, attrs, extern_info: None, is_const: false })
+        Some(FnDecl { name, params, ret, body, span: start, attrs, body_at: crate::ast::BodyAt::Here, is_const: false })
     }
 
     fn generic_struct_template(&mut self) {

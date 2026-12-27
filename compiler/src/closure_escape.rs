@@ -96,7 +96,7 @@ impl<'a> Params<'a> {
                 p.by_method.entry(&f.name[at + sep.len()..]).or_default().push(i);
             }
             // an `async fn` keeps its arguments in the coroutine, beyond the call
-            if f.extern_info.is_none() && !crate::asyncfn::is_async(f) && f.params.iter().any(|q| is_fn(&q.ty)) {
+            if f.has_body() && !crate::asyncfn::is_async(f) && f.params.iter().any(|q| is_fn(&q.ty)) {
                 p.kept.insert(i, f.params.iter().map(|q| is_fn(&q.ty)).collect());
             }
         }

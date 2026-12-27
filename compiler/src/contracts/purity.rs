@@ -13,7 +13,7 @@ pub(super) const READING_METHODS: [&str; 4] = ["method len", "method is_empty", 
 /// has a body and remove until nothing changes.
 pub(super) fn pure_functions(prog: &Program) -> HashSet<String> {
     let mut pure: HashSet<String> =
-        prog.funcs.iter().filter(|f| f.extern_info.is_none()).map(|f| f.name.clone()).collect();
+        prog.funcs.iter().filter(|f| f.has_body()).map(|f| f.name.clone()).collect();
     loop {
         // A call `x.m()` may reach any `..__m`; the type is not known yet.
         let blocked: HashSet<String> = prog

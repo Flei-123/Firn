@@ -81,7 +81,7 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
     let mut consumed: HashSet<ExprId> = HashSet::default();
     let mut if_leaves: HashMap<ExprId, (bool, bool)> = HashMap::default();
     for f in &prog.funcs {
-        if f.extern_info.is_some() || crate::moveonly::takes_bits(&f.name) {
+        if !f.has_body() || crate::moveonly::takes_bits(&f.name) {
             continue;
         }
         let sig = ck.fns.get(&f.name);

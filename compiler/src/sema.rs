@@ -418,7 +418,7 @@ impl<'a> Checker<'a> {
             // channel that the runner does not read, so it is refused here
             // rather than ignored.
             if attrs.iter().any(|a| a.name == "test") {
-                if f.extern_info.is_some() {
+                if f.foreign().is_some() {
                     self.dg.error(f.span, "'#[test]' needs a body ('extern fn' has none)");
                 } else if !f.params.is_empty() || f.ret.is_some() {
                     self.dg.error_note(
@@ -430,19 +430,19 @@ impl<'a> Checker<'a> {
             }
             let has_link_name = attrs.iter().any(|a| a.name == "link_name");
             let has_export_c = attrs.iter().any(|a| a.name == "export_c");
-            if has_link_name && f.extern_info.is_none() {
+            if has_link_name && f.foreign().is_none() {
                 self.dg.error(
                     f.span,
                     "'#[link_name(...)]' only belongs on an 'extern fn' declaration",
                 );
             }
-            if attrs.iter().any(|a| a.name == "link_lib") && f.extern_info.is_none() {
+            if attrs.iter().any(|a| a.name == "link_lib") && f.foreign().is_none() {
                 self.dg.error(
                     f.span,
                     "'#[link_lib(...)]' only belongs on an 'extern fn' declaration",
                 );
             }
-            if has_export_c && f.extern_info.is_some() {
+            if has_export_c && f.foreign().is_some() {
                 self.dg.error(
                     f.span,
                     "'#[export_c]' does not belong on 'extern fn' (it has no body to export)",
@@ -466,7 +466,7 @@ impl<'a> Checker<'a> {
     /// ROUND 89 — the one function a program may mark `#[panic_handler]`,
     /// and what its signature has to be.
     fn check_panic_handler(&mut self, f: &crate::ast::FnDecl) {
-        if f.extern_info.is_some() {
+        if f.foreign().is_some() {
             self.dg.error(
                 f.span,
                 "'#[panic_handler]' needs a body ('extern fn' has none)",
@@ -797,7 +797,7 @@ impl<'a> Checker<'a> {
         // **Round 75** (SPEC §14.5) — `extern fn` has no body: nothing to
         // type-check and no "reaches the end without return" to report
         // (there IS no end here, the function is defined elsewhere).
-        if f.extern_info.is_some() {
+        if !f.has_body() {
             return;
         }
         let sig = match self.fns.get(&f.name) {
@@ -4444,7 +4444,7 @@ mod tests {
             body: blk(vec![Stmt::Return { value: Some(ret_base), span: sp() }]),
             span: sp(),
             attrs: Vec::new(),
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         };
         let ret_main = b.int(0);
         let first = Program {
@@ -4471,7 +4471,7 @@ mod tests {
                 body: blk(vec![Stmt::Return { value: Some(call), span: sp() }]),
                 span: sp(),
                 attrs: Vec::new(),
-                extern_info: None, is_const: false,
+                body_at: crate::ast::BodyAt::Here, is_const: false,
             }],
             expr_count: b.next,
             ..Default::default()
@@ -4509,7 +4509,7 @@ mod tests {
                 body: blk(vec![Stmt::Return { value: Some(call), span: sp() }]),
                 span: sp(),
                 attrs: Vec::new(),
-                extern_info: None, is_const: false,
+                body_at: crate::ast::BodyAt::Here, is_const: false,
             }],
             expr_count: b.next,
             ..Default::default()
@@ -4555,7 +4555,7 @@ mod tests {
             params: Vec::new(),
             ret: Some(named("i32")),
             body: blk(body),
-            span: sp(), attrs: Vec::new(), extern_info: None, is_const: false,
+            span: sp(), attrs: Vec::new(), body_at: crate::ast::BodyAt::Here, is_const: false,
         }
     }
 
@@ -4940,7 +4940,7 @@ mod tests {
             body: blk(vec![Stmt::Return { value: Some(fret), span: sp() }]),
             span: sp(),
             attrs: Vec::new(),
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         };
         let prog = Program {
             profile: None,
@@ -5159,7 +5159,7 @@ mod tests {
             body: blk(Vec::new()),
             span: sp(),
             attrs: Vec::new(),
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         };
         let prog = Program {
             profile: None,

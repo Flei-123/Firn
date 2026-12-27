@@ -3008,7 +3008,7 @@ pub fn lower(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Module> 
         // CALLER of it type-checks and lowers normally; `codegen_x86::label`
         // resolves the call name through `extfn.rs` instead of expecting a
         // `Func` with this name to exist in `m.funcs`.
-        if d.extern_info.is_some() {
+        if !d.has_body() {
             continue;
         }
         match lower_fn(d, info, dg) {
@@ -3026,7 +3026,7 @@ pub fn lower(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Module> 
             body: d.body.clone(),
             span: d.span,
             attrs: Vec::new(),
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         };
         match lower_fn(&fd, info, dg) {
             Some(f) => m.funcs.push(f),
@@ -3076,7 +3076,7 @@ pub fn lower_reach(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Mo
     let mut by_name: HashMap<String, usize> = HashMap::with_capacity_and_hasher(total, Default::default());
     let mut by_label: HashMap<String, usize> = HashMap::with_capacity_and_hasher(total, Default::default());
     for (i, d) in prog.funcs.iter().enumerate() {
-        if d.extern_info.is_some() {
+        if !d.has_body() {
             continue;
         }
         by_name.entry(d.name.clone()).or_insert(i);
@@ -3096,7 +3096,7 @@ pub fn lower_reach(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Mo
         }
     };
     for (i, d) in prog.funcs.iter().enumerate() {
-        if d.extern_info.is_none()
+        if d.has_body()
             && (crate::core::has_interrupt(d) || crate::prune::is_entry(&d.name))
         {
             push(i, &mut queued, &mut stack);
@@ -3122,7 +3122,7 @@ pub fn lower_reach(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Mo
                 body: d.body.clone(),
                 span: d.span,
                 attrs: Vec::new(),
-                extern_info: None, is_const: false,
+                body_at: crate::ast::BodyAt::Here, is_const: false,
             };
             lower_fn(&fd, info, dg)
         };
@@ -3259,7 +3259,7 @@ mod tests {
             body: blk(vec![Stmt::Return { value: Some(sum), span: Span::new(1, 1, 1) }]),
             span: Span::new(1, 1, 1),
             attrs: Vec::new(),
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         };
         let prog = Program { funcs: vec![f], expr_count: b.next, ..Default::default() };
         let info = info_of(
@@ -3298,7 +3298,7 @@ mod tests {
             ]),
             span: Span::none(),
             attrs: Vec::new(),
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         };
         let prog = Program { funcs: vec![f], expr_count: b.next, ..Default::default() };
         let info = info_of(
@@ -3368,7 +3368,7 @@ mod tests {
             ]),
             span: Span::none(),
             attrs: Vec::new(),
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         };
 
         // --- fn main() -> i32 ---
@@ -3418,7 +3418,7 @@ mod tests {
             ]),
             span: Span::none(),
             attrs: Vec::new(),
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         };
 
         let prog = Program { funcs: vec![sum_decl, mainf], expr_count: b.next, ..Default::default() };
@@ -3491,7 +3491,7 @@ mod tests {
             ]),
             span: Span::none(),
             attrs: Vec::new(),
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         };
         let prog = Program { funcs: vec![f], expr_count: b.next, ..Default::default() };
         let info = info_of(

@@ -143,7 +143,7 @@ impl<'a> Sinks<'a> {
             return Vec::new();
         }
         let mut found: Vec<usize> = Vec::new();
-        if f.extern_info.is_none() && !f.params.is_empty() {
+        if f.has_body() && !f.params.is_empty() {
             walk_exprs(&f.body, &mut |e| self.passed_on(f, e, &mut found));
         }
         self.known.insert(key, found.clone());
@@ -251,7 +251,7 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
     let raw = RawTypes::new(ck, prog);
     let mut sinks = Sinks::new(ck, prog, false);
     let mut raw_sinks = Sinks::new(ck, prog, true);
-    for f in prog.funcs.iter().filter(|f| f.extern_info.is_none()) {
+    for f in prog.funcs.iter().filter(|f| f.has_body()) {
         walk_exprs(&f.body, &mut |e| {
             if let ExprKind::Call(name, args, _) = &e.kind {
                 if bound {

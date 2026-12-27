@@ -79,7 +79,7 @@ impl<'a> Effects<'a> {
 
     fn of_body(&mut self, f: &FnDecl, ty: &Types) -> Vec<Effect> {
         let mut out: Vec<Effect> = Vec::new();
-        if f.extern_info.is_some() || !takes_pointer(f, ty) {
+        if !f.has_body() || !takes_pointer(f, ty) {
             return out;
         }
         walk_exprs(&f.body, &mut |e| {

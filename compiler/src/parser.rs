@@ -2615,7 +2615,8 @@ compute it",
                 body,
                 span: start,
                 attrs,
-                extern_info: Some(ExternInfo { link_name }), is_const: false,
+                body_at: crate::ast::BodyAt::Foreign(ExternInfo { link_name }),
+                is_const: false,
             });
             return;
         }
@@ -2640,7 +2641,7 @@ compute it",
         crate::contracts::parse::attach(contracts, &mut body);
         self.finish_body(&ref_params, &mut body, ret.as_ref());
         crate::localfn::drain(self, prog);
-        prog.funcs.push(FnDecl { name, params, ret, body, span: start, attrs, extern_info: None, is_const });
+        prog.funcs.push(FnDecl { name, params, ret, body, span: start, attrs, body_at: crate::ast::BodyAt::Here, is_const });
     }
 
     fn struct_decl(&mut self, prog: &mut Program) {
@@ -3747,8 +3748,7 @@ mod tests {
         let ext = &p.funcs[0];
         assert_eq!(ext.name, "write");
         assert!(ext.body.stmts.is_empty());
-        assert!(ext.extern_info.is_some());
-        assert_eq!(ext.extern_info.as_ref().unwrap().link_name, None);
+        assert_eq!(ext.foreign().unwrap().link_name, None);
     }
 
     #[test]
@@ -3756,7 +3756,7 @@ mod tests {
         let p = ok("#[link_name(exit)]\nextern fn c_exit(code: i32) -> i32;\nfn main() -> i32 { return 0 }");
         let ext = &p.funcs[0];
         assert_eq!(ext.name, "c_exit");
-        assert_eq!(ext.extern_info.as_ref().unwrap().link_name.as_deref(), Some("exit"));
+        assert_eq!(ext.foreign().unwrap().link_name.as_deref(), Some("exit"));
     }
 
     #[test]
