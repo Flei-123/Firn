@@ -208,6 +208,25 @@ pub(crate) fn locate_import(
     p
 }
 
+/// Lexes everything waiting in the queue in parallel, under the file ids
+/// `resolve` is about to hand out (the queue is first in, first out). Returns
+/// how many files that covers.
+fn lex_ahead(queue: &[Waiting], seen: &HashSet<PathBuf>, first_id: u32) -> usize {
+    let mut wave: HashSet<PathBuf> = HashSet::default();
+    let mut files: Vec<(u32, String)> = Vec::new();
+    for w in queue {
+        let key = std::fs::canonicalize(&w.path).unwrap_or_else(|_| w.path.clone());
+        if seen.contains(&key) || !wave.insert(key) {
+            continue;
+        }
+        // An unreadable file is reported by `resolve` itself.
+        let Ok(src) = std::fs::read_to_string(&w.path) else { break };
+        files.push((first_id + files.len() as u32, src));
+    }
+    crate::token_cache::prefetch(&files);
+    wave.len()
+}
+
 /// Finds the root file and all modules reachable through `import`.
 /// The root file always has the number 0.
 ///
@@ -237,8 +256,12 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
     // module name -> path seen first, for the conflict check.
     let mut names: HashMap<(usize, String), String> = HashMap::default();
     let mut tostr_checked = false;
+    let mut lexed_ahead = 0;
     loop {
     while !queue.is_empty() {
+        if out.len() >= lexed_ahead {
+            lexed_ahead = out.len() + lex_ahead(&queue, &seen, out.len() as u32);
+        }
         let entry = queue.remove(0);
         let path = entry.path;
         let span = entry.span;
@@ -446,7 +469,7 @@ fn nogc_runtime(files: &[SourceFile]) -> Option<SourceFile> {
     let mut has_thread_work = false;
     for f in files {
         let mut dg = Diags::new("<gc-search>", &f.src);
-        let toks = lexer::lex_file_cached(&f.src, f.id, &mut dg);
+        let toks = crate::token_cache::lex_file_cached(&f.src, f.id, &mut dg);
         has_thread_work |= crate::gc::source_has_thread_work(&toks);
         needs |= crate::strtype::source_uses_str(&toks);
         threads |= crate::gcfree::source_uses_threads(&toks);
@@ -478,7 +501,7 @@ pub(crate) fn gc_runtime(files: &[SourceFile]) -> Option<SourceFile> {
     let mut has_thread_work = false;
     for f in files {
         let mut dg = Diags::new("<gc-search>", &f.src);
-        let toks = lexer::lex_file_cached(&f.src, f.id, &mut dg);
+        let toks = crate::token_cache::lex_file_cached(&f.src, f.id, &mut dg);
         needs |= crate::gc::source_needs_gc(&toks);
         has_allocerror |= crate::gc::source_has_allocerror(&toks);
         needs_collections |= crate::gc::source_needs_collections(&toks);
@@ -506,7 +529,7 @@ pub(crate) fn gc_runtime(files: &[SourceFile]) -> Option<SourceFile> {
 /// Looks for `import a.b` declarations without parsing the file fully.
 fn scan_imports(src: &str, file: u32) -> Vec<(Vec<String>, Span)> {
     let mut dg = Diags::new("<import-search>", src);
-    let toks = lexer::lex_file_cached(src, file, &mut dg);
+    let toks = crate::token_cache::lex_file_cached(src, file, &mut dg);
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
@@ -664,7 +687,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
     parser::reset_hooks();
     let mut all: Vec<std::rc::Rc<Vec<lexer::Token>>> = Vec::new();
     for f in files {
-        let toks = lexer::lex_file_cached(&f.src, f.id, dg);
+        let toks = crate::token_cache::lex_file_cached(&f.src, f.id, dg);
         crate::sema_generic::hook_prescan(&toks);
         crate::arraylen::prescan(f.id, &module_name(f), &toks);
         all.push(toks);

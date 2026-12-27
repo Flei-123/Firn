@@ -65,7 +65,45 @@ def edit_line(lines, rng, pattern, replace):
     return lines
 
 
-MUTATIONS = [change_number, change_type, rename_use, drop_line, add_comment]
+def change_signature(lines, rng):
+    return edit_match(lines, rng, r"^(\s*fn \w+(?:\[[^\]]*\])?\()",
+                      lambda m: m.group() + "extra: u64, ")
+
+
+def change_return_type(lines, rng):
+    return edit_match(lines, rng, r"^\s*fn .*-> (?:u64|i64|i32|usize|bool)\b",
+                      lambda m: m.group().rsplit(" ", 1)[0] + " u8")
+
+
+def change_generics(lines, rng):
+    return edit_match(lines, rng, r"\[(?:u8|u32|u64|i32|T)\]",
+                      lambda m: rng.choice(["[i64]", "[bool]", "[u16]"]))
+
+
+def drop_import(lines, rng):
+    hits = [i for i, line in enumerate(lines) if line.startswith("import ")]
+    if hits:
+        del lines[rng.choice(hits)]
+    return lines
+
+
+def add_import(lines, rng):
+    lines.insert(0, rng.choice(["import std.text", "import std.vec", "import std.no_such"]))
+    return lines
+
+
+MUTATIONS = [change_number, change_type, rename_use, drop_line, add_comment,
+             change_signature, change_return_type, change_generics, drop_import,
+             add_import]
+
+
+def edit_match(lines, rng, pattern, replace):
+    """Like `edit_line`, for lines at any indentation."""
+    hits = [i for i, line in enumerate(lines) if re.search(pattern, line)]
+    if hits:
+        i = rng.choice(hits)
+        lines[i] = re.sub(pattern, replace, lines[i], count=1)
+    return lines
 
 
 def compile_run(firnc, env, work, args):

@@ -142,6 +142,7 @@ mod inline_once;
 mod inline_tier;
 mod layout;
 mod lexer;
+mod token_cache;
 mod licm;
 mod tailrec;
 mod guardsplit;
@@ -1506,11 +1507,11 @@ fn run(opts: &Options) -> i32 {
     asyncfn::split::run(&mut module);
 
     let has_comptime = !prog.comptime_blocks.is_empty();
-    drop(info);
-    drop(prog);
-    heaptrim::release_free_pages();
-    tm.mark("lower");
     if opts.emit == Emit::Check {
+        // The process ends right after a check, so freeing the program only
+        // costs time.
+        std::mem::forget((info, prog, module));
+        tm.mark("lower");
         tm.print();
         if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
             if !buildcache::tainted() && !has_comptime && check::verdict::store(dir, key) {
@@ -1521,6 +1522,10 @@ fn run(opts: &Options) -> i32 {
         }
         return 0;
     }
+    drop(info);
+    drop(prog);
+    heaptrim::release_free_pages();
+    tm.mark("lower");
     if opts.stats {
         eprintln!(
             "target:     {}\nprofile:    {}{}",
