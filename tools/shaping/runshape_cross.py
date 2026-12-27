@@ -27,6 +27,8 @@ CASES = [
     (FREESERIF, "thai", False, "ภาษาไทย"),
     (FREESERIF, "thai", False, "ที่นี่"),
     (FREESERIF, "thai", False, "ปู่ป้า"),
+    (FREESERIF, "thai", False, "น้ำ"),
+    (FREESERIF, "thai", False, "กำ"),
 ]
 
 # Words that deviate for a known reason; they must stay different-or-equal
