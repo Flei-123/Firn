@@ -249,3 +249,33 @@ All outputs identical.
 
 ## Raw tables, run 1 (for the spread)
 
+- firn: firnc 0.1.0 (stage 0) — compiler for Firn (.fi) | load 70 -> 121 | generated project 28367 lines
+- rust: rustc 1.100.0-nightly (a36d05efa 2026-09-09) | load 123 -> 88 | generated project 28285 lines
+- blood: blood 0.0.25 (store vintage #e480e909) | load 86 -> 72 | generated project 28326 lines
+
+### Wall time (ms, median of 7)
+| program | Firn safe | Firn fast | Rust -O | Rust +ovf | Blood | safe / Rust+ovf | fast / Rust | lowest |
+|---|---|---|---|---|---|---|---|---|
+| hello | 2.4 | 2.1 | 4.6 | 3.4 | 1.9 | 0.69x | 0.45x | Blood |
+| vecsum | 148.7 | 113.7 | 110.5 | 217.6 | 183.1 | 0.68x | 1.03x | Rust -O |
+| sort | 158.3 | 153.6 | 160.0 | 189.2 | 812.9 | 0.84x | 0.96x | Firn fast |
+| hashtable | 365.6 | 528.7 | 186.6 | 188.7 | 481.1 | 1.94x | 2.83x | Rust -O |
+| textscan | 229.5 | 207.3 | 177.6 | 187.5 | 161.4 | 1.22x | 1.17x | Blood |
+| matmul | 159.0 | 125.3 | 72.2 | 50.0 | 266.3 | 3.18x | 1.74x | Rust +ovf |
+| recursion | 44.0 | 30.3 | 39.0 | 63.6 | 49.9 | 0.69x | 0.78x | Firn fast |
+| fileread | 97.6 | 117.3 | 53.1 | 68.5 | 110.3 | 1.42x | 2.21x | Rust -O |
+| jsonscan | 68.4 | 52.8 | 40.3 | 31.3 | 48.0 | 2.19x | 1.31x | Rust +ovf |
+
+### Compile wall time (s)
+| command | state | firn | rust | blood | lowest | Firn / best other |
+|---|---|---|---|---|---|---|
+| check | cold | 0.89 | 3.65 | 3.31 | firn | 0.27x |
+| check | warm | 0.93 | 0.80 | 0.17 | blood | 5.57x |
+| check | unchanged | 0.03 | 0.04 | 0.03 | blood | 1.29x |
+| dev | cold | 1.81 | 8.09 | 5.80 | firn | 0.31x |
+| dev | warm | 1.79 | 3.00 | 3.00 | firn | 0.60x |
+| dev | unchanged | 0.07 | 0.05 | 0.04 | blood | 1.80x |
+| release | cold | 2.44 | 5.55 | 6.70 | firn | 0.44x |
+| release | warm | 1.97 | 5.35 | 2.32 | firn | 0.85x |
+| release | unchanged | 0.06 | 0.04 | 0.03 | blood | 1.75x |
+
