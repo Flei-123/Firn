@@ -36,7 +36,7 @@ ELSEWHERE = {
 }
 # Node fields that only steer layout or bookkeeping: their effect arrives in the box, style or widget that is hashed.
 NODE_NOT_PAINTED = {
-    "id", "cls", "ncls", "last", "nkids", "fb", "grid", "cell", "grow", "shrink", "basis", "min_main", "max_main",
+    "id", "ident", "cls", "ncls", "last", "nkids", "fb", "grid", "cell", "grow", "shrink", "basis", "min_main", "max_main",
     "align_self", "fix_w", "fix_h", "pw", "ph", "mw", "mh", "scroll_fit", "wrap", "avail", "avail_for", "lines", "res_p",
     "res_n", "bxf", "strict", "fill", "mg_l", "mg_t", "mg_r", "mg_b", "mn_w", "mx_w", "mx_wp", "mn_h", "mx_h", "asp_w",
     "asp_h", "nat_w", "nat_h", "minc", "sheet_l", "code_l",

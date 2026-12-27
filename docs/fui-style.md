@@ -90,6 +90,10 @@ pageapp.watch(a, "app.page")            // saving the file changes the window
 | `button`, `text`, `svg`, `photo`, `meter` | elements; their value follows the classes: `svg.sign ICON`, `photo asset("a.jpg")`, `meter 60` |
 | `entry`, `password` | a one-line text field on a text state: `entry name "hint"`; typing writes the state (and fires `@name`) |
 | `image` | pixels the program draws: `image "name"` shows what `pageapp.image(a, "name", img, w, h)` registered |
+| `scroll` | a column that scrolls on its own, with the lines below it as content (at most 8 per page) |
+| `progress` | a progress bar: `progress percent "name"` |
+| `segments` | a segmented switch on a text state: `segments state "name" "a" "b"` |
+| `name=value` | properties behind the values and before `@`: `disabled=cond`, `tooltip="text"`, `label="accessible name"`, `unit="px"` (slider, progress), `full=true` (as wide as its line), `min_height=120` |
 | `check`, `toggle`, `radio`, `slider`, `spin`, `select` | the standard controls: `check flag "label"`, `radio state "value" "label"`, `slider state 0 100 "name"`, `select state "name" "a" "b"` |
 | `@name(value)` | what a button or control does: an `on` name, or `set(state, value)` / `flip(state)` |
 | `if` / `else`, `each x in list`, `each i, x in [..]` | conditions and lists; `list name(fields) = []` is filled by the program |
@@ -108,8 +112,12 @@ pageapp.watch(a, "app.page")            // saving the file changes the window
 - **Size**: the standard controls come with `pagewidgets`, which the generated module imports only when the page has one. A
   program that uses `pageview.create` itself calls `pagewidgets.install(v)`; the first control added by a live reload needs a
   rebuild.
-- **Text fields** are those of `fui.app` (selection, clipboard, input method, screen reader). A rebuild or a reload keeps
-  text, caret, selection, undo and focus: a field is found again by its state, so give two fields two states. At most 16.
+- **A rebuild keeps what the user holds**: focus, hover, a running transition, a dragged slider, an open drop-down, the
+  scroll position, and in text fields text, caret, selection, undo and input-method composition. An element is known by
+  what its line says (word, first value, action, fixed classes) among the equal lines beside it; a list row by its field
+  `id` or `key`, else by its first field. So give lists a field that names the row. A window built in code gets the same
+  with `app.rebuild_begin` / `app.rebuild_end` and `scene.node_set_ident`.
+- **Text fields** are those of `fui.app` (selection, clipboard, input method, screen reader). At most 16.
   The page app uses `app.on_edit`, so a program with a page must not set it itself.
 - **Limits**: one page per window, the page owns the window's content.
 

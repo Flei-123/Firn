@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/app/app_carry.fi -- what the user holds survives a rebuild of the window's content: focus, hover, press and
+// drag, text fields, scroll positions and an open drop-down. Nodes are found again by identity (scene.node_set_ident,
+// else the id, both as a key path: lib/fui/query.fi); a node without one is let go.
+//
+//     let kept = app.rebuild_begin(a)      // empties the content
+//     ... build ...
+//     app.rebuild_end(a, kept)
+//
+// Part of the fui.app split; the public door is lib/fui/app.fi (see lib/fui/app/README.md).
+import std.rt
+import fui.control
+import fui.query
+import fui.scene
+import fui.viewport
+import fui.app.app_area
+import fui.app.app_field_keep
+import fui.app.app_fields
+import fui.app.app_state
+import fui.app.app_text
+import fui.app.app_window
+import plat.fuiwirt
+
+export { Carry, begin, end }
+
+const FIELDS_MAX: usize = 16 // app_state.ENTRIES_MAX
+const SCROLLS_MAX: usize = 16
+
+struct Field {
+    ident: u64,
+    kept: app_field_keep.Kept,
+}
+
+struct Scrolled {
+    ident: u64,
+    view: viewport.Viewport,
+}
+
+struct Carry {
+    panel: query.Kept,
+    fields: [Field; 16], // FIELDS_MAX
+    n_fields: usize,
+    scrolls: [Scrolled; 16],
+    n_scrolls: usize,
+    // node identities of what else is held as a node number: a text selection drag, a finger on a text, the scroll bar
+    // being dragged, the area the arrow keys scroll, the control with an open list
+    drag: u64,
+    touch: u64,
+    bar: u64,
+    keys: u64,
+    popup: u64,
+    popup_hot: usize,
+}
+
+fn ident_of(a: *mut app_state.App, node: usize) -> u64 {
+    unsafe {
+        return query.query_key_hash(&(*a).sc, node)
+    }
+}
+
+fn node_of(a: *mut app_state.App, ident: u64) -> usize {
+    unsafe {
+        return query.query_find_hash(&(*a).sc, ident)
+    }
+}
+
+// The node of text field slot `k`, as an identity.
+fn slot_ident(a: *mut app_state.App, k: usize) -> u64 {
+    unsafe {
+        if k == app_state.NONE || k >= (*a).n_ed {
+            return 0
+        }
+        return ident_of(a, (*a).ed_node[k])
+    }
+}
+
+// Only what holds state is asked for its identity: the key path costs a walk to the root.
+fn keep_nodes(a: *mut app_state.App, c: *mut Carry) {
+    unsafe {
+        for k in 0..((*a).n_ed) {
+            keep_field(a, c, (*a).ed_node[k])
+        }
+        for i in 0..scene.scene_count(&(*a).sc) {
+            keep_scroll(a, c, i)
+        }
+    }
+}
+
+fn keep_field(a: *mut app_state.App, c: *mut Carry, node: usize) {
+    let ident: u64 = ident_of(a, node)
+    unsafe {
+        if ident != 0 && (*c).n_fields < FIELDS_MAX && app_field_keep.keep(a, node, &(*c).fields[(*c).n_fields].kept) {
+            (*c).fields[(*c).n_fields].ident = ident
+            (*c).n_fields = (*c).n_fields + 1
+        }
+    }
+}
+
+fn keep_scroll(a: *mut app_state.App, c: *mut Carry, node: usize) {
+    unsafe {
+        let v: *mut viewport.Viewport = scene.node_viewport(&(*a).sc, node)
+        if v as u64 == 0 || (*c).n_scrolls >= SCROLLS_MAX {
+            return
+        }
+        let ident: u64 = ident_of(a, node)
+        if ident != 0 {
+            (*c).scrolls[(*c).n_scrolls].ident = ident
+            (*c).scrolls[(*c).n_scrolls].view = *v
+            (*c).n_scrolls = (*c).n_scrolls + 1
+        }
+    }
+}
+
+fn keep_pointers(a: *mut app_state.App, c: *mut Carry) {
+    unsafe {
+        (*c).drag = slot_ident(a, (*a).drag_k)
+        (*c).touch = slot_ident(a, (*a).touch_k)
+        var bar: usize = scene.SCENE_NONE
+        var keys: usize = scene.SCENE_NONE
+        fuiwirt.host_scroll_nodes(&(*a).w, &bar, &keys)
+        (*c).bar = ident_of(a, bar)
+        (*c).keys = ident_of(a, keys)
+        let popup: fn(u64, *mut usize) -> usize = (*a).ctl_popup
+        let owner: usize = popup((*a).ctl_ud, &(*c).popup_hot)
+        (*c).popup = ident_of(a, owner)
+    }
+}
+
+// Takes note of everything and empties the content; `end` gives it back and frees the note.
+fn begin(a: *mut app_state.App) -> *mut Carry {
+    let p: u64 = rt.heap_alloc(size_of[Carry]())
+    rt.mem_set(p, 0 as u8, size_of[Carry]())
+    let c: *mut Carry = p as *mut Carry
+    unsafe {
+        (*c).panel = query.query_keep(&(*a).sc, fuiwirt.host_panel(&(*a).w))
+        keep_pointers(a, c)
+        keep_nodes(a, c)
+        app_window.reset_content(a)
+    }
+    return c
+}
+
+fn restore_scrolls(a: *mut app_state.App, c: *mut Carry) {
+    unsafe {
+        for i in 0..((*c).n_scrolls) {
+            let node: usize = node_of(a, (*c).scrolls[i].ident)
+            if node != scene.SCENE_NONE {
+                let v: *mut viewport.Viewport = scene.node_viewport(&(*a).sc, node)
+                if v as u64 != 0 {
+                    *v = (*c).scrolls[i].view
+                }
+            }
+        }
+    }
+}
+
+// The field gets its editor back; a text the program has set since wins over the kept one.
+fn restore_field(a: *mut app_state.App, node: usize, f: *mut Field) {
+    var want: rt.Buf = rt.buf_new()
+    let now: str = app_text.text(a, node)
+    rt.buf_push_bytes(&want, now.p as u64, now.n)
+    unsafe {
+        app_field_keep.restore(a, node, &(*f).kept)
+    }
+    if app_text.text(a, node) != rt.buf_str(&want) {
+        app_text.set_text(a, node, rt.buf_str(&want))
+    }
+    rt.buf_free(&want)
+}
+
+fn restore_fields(a: *mut app_state.App, c: *mut Carry) {
+    unsafe {
+        for i in 0..((*c).n_fields) {
+            let node: usize = node_of(a, (*c).fields[i].ident)
+            if node != scene.SCENE_NONE && app_fields.slot_of(a, node) != app_state.NONE {
+                restore_field(a, node, &(*c).fields[i])
+            }
+            app_field_keep.discard(&(*c).fields[i].kept)
+        }
+    }
+}
+
+fn slot_at(a: *mut app_state.App, ident: u64) -> usize {
+    let node: usize = node_of(a, ident)
+    if node == scene.SCENE_NONE {
+        return app_state.NONE
+    }
+    return app_fields.slot_of(a, node)
+}
+
+fn restore_pointers(a: *mut app_state.App, c: *mut Carry) {
+    unsafe {
+        (*a).drag_k = slot_at(a, (*c).drag)
+        (*a).touch_k = slot_at(a, (*c).touch)
+        fuiwirt.host_set_scroll_nodes(&(*a).w, node_of(a, (*c).bar), node_of(a, (*c).keys))
+        if (*c).popup != 0 {
+            let reopen: fn(u64, usize, usize) = (*a).ctl_reopen
+            reopen((*a).ctl_ud, node_of(a, (*c).popup), (*c).popup_hot)
+        }
+    }
+}
+
+fn end(a: *mut app_state.App, c: *mut Carry) {
+    unsafe {
+        let pn: *mut control.Panel = fuiwirt.host_panel(&(*a).w)
+        control.panel_resize(pn, scene.scene_count(&(*a).sc))
+        restore_scrolls(a, c)
+        let found: usize = query.query_restore(&(*a).sc, pn, &(*c).panel)
+        restore_fields(a, c)
+        restore_pointers(a, c)
+        fuiwirt.host_touch_content(&(*a).w)
+        rt.heap_free(c as u64, size_of[Carry]())
+    }
+}

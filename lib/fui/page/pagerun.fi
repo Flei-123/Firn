@@ -3,13 +3,16 @@
 import fui.page.pagecontrol
 import fui.page.pageeval
 import fui.page.pagehost
+import fui.page.pagekeys
 import fui.page.pagemodel
+import fui.page.pageprops
 import fui.page.pagestate
 import fui.page.pagevalue
 
 export { run }
 
 const DEPTH_MAX: u32 = 32
+const KEYS_MAX: u32 = 128 // pagestate.ROWS_MAX
 
 // The children of a part call, read where the call stands.
 struct Slot { first: u32, locals: usize, base: usize, outer: u64 }
@@ -20,6 +23,7 @@ fn run(c: *mut pageeval.Ctx, host: *mut pagehost.Host) {
         pagestate.bindings_clear((*c).store)
         (*c).n = 0
         (*c).base = 0
+        (*c).scope = 0 as u32
         for i in 0..((*(*c).store).n) {
             (*(*c).store).read[i] = false
         }
@@ -60,9 +64,34 @@ fn written(c: *mut pageeval.Ctx, h: *mut pagehost.Host, n: *mut pagemodel.Node, 
             let mark: usize = (*c).n
             if (*n).index.n > 0 { pageeval.bind(c, (*n).index, pagevalue.number(i as i64)) }
             pageeval.bind(c, (*n).bind, v)
-            nodes(c, h, (*n).child, slot, depth)
+            row(c, h, n, slot, depth, pagekeys.mix(pagekeys.mix_text(0 as u32, pagevalue.as_text(&(*c).arena, v)), i as u32))
             (*c).n = mark
         }
+    }
+}
+
+// What names a list row when rows move: its field `id` or `key`, else its first one.
+fn row_key(c: *mut pageeval.Ctx, v: pagevalue.Val) -> u32 {
+    unsafe {
+        let d: *mut pagemodel.Doc = (*c).doc
+        let l: *mut pagemodel.List = &(*d).lists[v.list as usize]
+        var name: str = (*d).params[(*l).params_at as usize].name
+        for i in 0..((*l).params_n as usize) {
+            let at: str = (*d).params[(*l).params_at as usize + i].name
+            if at == "id" || at == "key" {
+                name = at
+            }
+        }
+        return pagekeys.mix_text(0 as u32, pagevalue.as_text(&(*c).arena, pageeval.field(c, v, name)))
+    }
+}
+
+fn row(c: *mut pageeval.Ctx, h: *mut pagehost.Host, n: *mut pagemodel.Node, slot: u64, depth: u32, key: u32) {
+    unsafe {
+        let outer: u32 = (*c).scope
+        (*c).scope = pagekeys.mix(pagekeys.mix(outer, (*n).key), key)
+        nodes(c, h, (*n).child, slot, depth)
+        (*c).scope = outer
     }
 }
 
@@ -77,12 +106,24 @@ fn repeat(c: *mut pageeval.Ctx, h: *mut pagehost.Host, n: *mut pagemodel.Node, s
             return
         }
         let rows: u32 = pageeval.row_count(c, list.list)
+        var keys: [u32; 128] = [0 as u32; 128] // of the rows so far, to tell equal ones apart
         var i: u32 = 0
         while i < rows {
             let mark: usize = (*c).n
             if (*n).index.n > 0 { pageeval.bind(c, (*n).index, pagevalue.number(i as i64)) }
-            pageeval.bind(c, (*n).bind, pagevalue.Val { kind: pagevalue.V_ROW, s: "", n: 0, list: list.list, row: i })
-            nodes(c, h, (*n).child, slot, depth)
+            let now: pagevalue.Val = pagevalue.Val { kind: pagevalue.V_ROW, s: "", n: 0, list: list.list, row: i }
+            pageeval.bind(c, (*n).bind, now)
+            let key: u32 = row_key(c, now)
+            var same: u32 = 0
+            for earlier in 0..i {
+                if earlier < KEYS_MAX && keys[earlier as usize] == key {
+                    same = same + 1
+                }
+            }
+            if i < KEYS_MAX {
+                keys[i as usize] = key
+            }
+            row(c, h, n, slot, depth, pagekeys.mix(key, same))
             (*c).n = mark
             i = i + 1
         }
@@ -123,7 +164,10 @@ fn part(c: *mut pageeval.Ctx, h: *mut pagehost.Host, n: *mut pagemodel.Node, slo
         for i in 0..((*p).params_n as usize) {
             pageeval.bind(c, (*d).params[(*p).params_at as usize + i].name, given[i])
         }
+        let outer: u32 = (*c).scope
+        (*c).scope = pagekeys.mix(outer, (*n).key)
         nodes(c, h, (*p).body, (&inner) as u64, depth + 1)
+        (*c).scope = outer
         (*c).n = mark
         (*c).base = base
     }
@@ -163,17 +207,23 @@ fn element(c: *mut pageeval.Ctx, h: *mut pagehost.Host, n: *mut pagemodel.Node, 
     var e: pagehost.Elem = pagehost.elem_blank(pagecontrol.kind_of(c, n))
     e.classes = classes(c, n)
     pagecontrol.fill(c, n, &e)
+    pageprops.fill(c, n, &e)
     unsafe {
+        // never 0: that would mean "no identity"
+        e.ident = pagekeys.mix((*c).scope, (*n).key) | (1 as u32)
         let put: fn(u64, *pagehost.Elem) -> usize = (*h).put
         let node: usize = put((*h).ud, &e)
         if node != pagehost.NO_NODE {
             pagecontrol.remember(c, n, &e, node)
         }
-        if e.kind == pagehost.E_BOX || e.kind == pagehost.E_BUTTON {
+        if e.kind == pagehost.E_BOX || e.kind == pagehost.E_BUTTON || e.kind == pagehost.E_SCROLL {
             if e.kind == pagehost.E_BUTTON && (*n).args_n == 1 {
                 label(c, h, n)
             }
+            let outer: u32 = (*c).scope
+            (*c).scope = 0 as u32
             nodes(c, h, (*n).child, slot, depth)
+            (*c).scope = outer
             let close: fn(u64) = (*h).close
             if node != pagehost.NO_NODE { close((*h).ud) }
         }

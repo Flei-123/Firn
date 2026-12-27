@@ -2280,6 +2280,10 @@ mkdir -p "$W/pagedir"
 "$W/page" "$W/pagedir"
 build pagefield
 "$W/pagefield" "$W/pagedir"
+build pagecarry
+"$W/pagecarry"
+build pageprops
+"$W/pageprops"
 FIRNC="$FIRNC" bash tools/fui/pages.sh --check examples
 bash tools/fui/check_explorer_size.sh
 # a page program builds for the browser: nothing on the way from a page file to the window may reach for a file
