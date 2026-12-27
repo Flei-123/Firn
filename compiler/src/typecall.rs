@@ -6,7 +6,7 @@ use crate::impls;
 use crate::sema::FnSig;
 
 pub(crate) fn target(
-    fns: &HashMap<String, FnSig>,
+    fns: &crate::fntable::FnTable,
     name: &str,
     args: &[Expr],
     is_value: impl Fn(&str) -> bool,
@@ -29,7 +29,7 @@ pub(crate) struct Missing {
 }
 
 pub(crate) fn missing(
-    fns: &HashMap<String, FnSig>,
+    fns: &crate::fntable::FnTable,
     name: &str,
     args: &[Expr],
     is_value: impl Fn(&str) -> bool,
@@ -43,7 +43,8 @@ pub(crate) fn missing(
         return None;
     }
     let prefix = impls::fn_name(canon, "");
-    let own = fns.keys().filter_map(|k| k.strip_prefix(prefix.as_str()));
+    let names = fns.names();
+    let own = names.iter().filter_map(|k| k.strip_prefix(prefix.as_str()));
     Some(Missing {
         span: first.span,
         message: format!("type '{}' has no function '{}'", ty, method),

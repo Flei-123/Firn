@@ -165,7 +165,7 @@ pub(crate) fn hook_primary(p: &mut Parser) -> Option<Expr> {
 // -------------------------------------------------------------------- pass
 
 pub(crate) struct Cx<'a> {
-    pub(crate) sigs: &'a HashMap<String, Vec<TypeExpr>>,
+    pub(crate) sigs: &'a crate::fntable::FnMap<Vec<TypeExpr>>,
     msigs: &'a HashMap<String, Vec<Vec<TypeExpr>>>,
     fields: &'a HashMap<String, HashMap<String, TypeExpr>>,
     /// result type per function name (for `let x = f()`)
@@ -596,7 +596,7 @@ fn round(
     last_round: bool,
     probe: Option<&Probe>,
 ) -> (bool, Vec<usize>) {
-    let mut sigs: HashMap<String, Vec<TypeExpr>> = HashMap::default();
+    let mut sigs: crate::fntable::FnMap<Vec<TypeExpr>> = Default::default();
     let mut msigs: HashMap<String, Vec<Vec<TypeExpr>>> = HashMap::default();
     let mut methods: HashSet<String> = HashSet::default();
     for f in &prog.funcs {

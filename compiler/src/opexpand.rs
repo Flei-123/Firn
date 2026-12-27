@@ -57,7 +57,7 @@ pub(crate) fn is_intrinsic(e: &Expr) -> bool {
 pub(crate) struct Typed<'a> {
     pub(crate) tcx: &'a TypeCtx,
     pub(crate) types: &'a [Type],
-    pub(crate) fns: &'a HashMap<String, FnSig>,
+    pub(crate) fns: &'a crate::fntable::FnTable,
     pub(crate) next: &'a mut u32,
     pub(crate) rewritten: &'a mut usize,
     pub(crate) untyped: &'a mut usize,

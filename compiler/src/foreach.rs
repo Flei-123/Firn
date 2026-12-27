@@ -242,7 +242,7 @@ pub(crate) enum VecSugar {
     AssignStep,
 }
 
-pub(crate) fn vec_sugar(tcx: &crate::types::TypeCtx, fns: &crate::fx::HashMap<String, crate::sema::FnSig>, name: &str, recv: &Type, nargs: usize) -> Option<VecSugar> {
+pub(crate) fn vec_sugar(tcx: &crate::types::TypeCtx, fns: &crate::fntable::FnTable, name: &str, recv: &Type, nargs: usize) -> Option<VecSugar> {
     let m = crate::impls::method_name(name)?;
     let k = match (m, nargs) {
         (crate::parser::SLICE_STEP, 5) => VecSugar::Step,
@@ -380,7 +380,7 @@ pub(crate) fn lower_vec_sugar(
 /// result is a non-owning VIEW (`Vec[T]` with `cap = 0`, same element
 /// storage, Python bound rules: negative from the end, clamped). `str` and
 /// `Span` keep their own `slice` method (strtype / lib).
-pub(crate) fn is_vec_slice(tcx: &crate::types::TypeCtx, fns: &crate::fx::HashMap<String, crate::sema::FnSig>, name: &str, recv: &Type, nargs: usize) -> bool {
+pub(crate) fn is_vec_slice(tcx: &crate::types::TypeCtx, fns: &crate::fntable::FnTable, name: &str, recv: &Type, nargs: usize) -> bool {
     if crate::impls::method_name(name) != Some(SLICE) || nargs != 3 {
         return false;
     }

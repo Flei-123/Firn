@@ -7,6 +7,7 @@
 //!
 //! Twin: `lib/firnc1/racecheck.fi`.
 
+mod shares;
 mod verdict;
 mod walk;
 
@@ -14,6 +15,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use crate::ast::Program;
+use crate::callgraph::CallGraph;
 use crate::diag::Span;
 use crate::fx::HashSet;
 use crate::sema::Checker;
@@ -51,7 +53,7 @@ fn is_own(file: u32) -> bool {
     files.as_ref().is_none_or(|f| f.contains(&file))
 }
 
-pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
+pub(crate) fn hook_check(ck: &mut Checker, prog: &Program, calls: &CallGraph) {
     let mode = MODE.load(Ordering::Relaxed);
     if mode == OFF {
         return;
@@ -59,6 +61,12 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
     let statics: HashSet<&str> =
         prog.statics.iter().filter(|s| s.mutable && is_own(s.span.file)).map(|s| s.name.as_str()).collect();
     if statics.is_empty() {
+        return;
+    }
+    if crate::recheck::noting() {
+        shares::note(prog, calls, &statics);
+    }
+    if crate::recheck::partial() {
         return;
     }
     let found = walk::walk_program(ck, prog, &statics);

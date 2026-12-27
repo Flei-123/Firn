@@ -12,6 +12,7 @@
 //! Aggregates (structs, arrays) are never FIR values but always addresses
 //! only; copies run through `copymem`.
 
+use crate::recheck::{self, Topic};
 use crate::fx::{HashMap, HashSet};
 
 use crate::ast::{self, Expr, ExprKind, Program, Stmt};
@@ -3097,7 +3098,7 @@ pub fn lower_reach(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Mo
     };
     for (i, d) in prog.funcs.iter().enumerate() {
         if d.has_body()
-            && (crate::core::has_interrupt(d) || crate::prune::is_entry(&d.name))
+            && (crate::core::has_interrupt(d) || crate::prune::is_entry(&d.name) || recheck::was_lowered(&d.name))
         {
             push(i, &mut queued, &mut stack);
         }
@@ -3128,10 +3129,17 @@ pub fn lower_reach(prog: &Program, info: &TypeInfo, dg: &mut Diags) -> Option<Mo
         };
         match lowered {
             Some(f) => {
+                recheck::note(Topic::Lowered, &f.name, || vec![1]);
                 let mut refs: Vec<usize> = Vec::new();
                 crate::prune::direct_refs(
                     &f,
-                    &|nm| by_name.get(nm).copied(),
+                    &|nm| {
+                        let here = by_name.get(nm).copied();
+                        if here.is_none() {
+                            recheck::reached(nm);
+                        }
+                        here
+                    },
                     &|nm| by_label.get(nm).copied(),
                     &mut refs,
                 );
@@ -3228,7 +3236,7 @@ mod tests {
             consts: HashMap::default(),
             const_texts: HashMap::default(),
             statics: HashMap::default(),
-            fns: HashMap::default(),
+            fns: crate::fntable::FnTable::default(),
             widen_f32: crate::fx::HashSet::default(),
             ..Default::default()
         };

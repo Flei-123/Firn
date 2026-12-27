@@ -7,6 +7,7 @@ use super::state::{Cause, Entry, Origin, State, Target};
 use crate::ast::{ExprId, FnDecl};
 use crate::diag::Span;
 use crate::fx::HashMap;
+use crate::recheck::{self, Reader, Topic, Writer};
 use std::rc::Rc;
 
 #[derive(Default)]
@@ -15,6 +16,33 @@ pub(super) struct Summary {
     pub result: Vec<Origin>,
     /// `(#<n>.., owner)`: what ends up stored behind a pointer parameter.
     pub stores: Vec<(String, Origin)>,
+}
+
+impl Summary {
+    fn as_bytes(&self) -> Vec<u8> {
+        let mut out = Writer::default();
+        if self.result.is_empty() && self.stores.is_empty() {
+            return out.bytes;
+        }
+        out.length(self.result.len());
+        self.result.iter().for_each(|o| o.write(&mut out));
+        out.length(self.stores.len());
+        for (place, origin) in &self.stores {
+            out.text(place);
+            origin.write(&mut out);
+        }
+        out.bytes
+    }
+
+    /// What the last full check found out about a function that is left out here.
+    fn stored(f: &FnDecl) -> Summary {
+        let fact = recheck::fact(Topic::Views, &f.name);
+        let mut r = Reader::new(&fact);
+        Summary {
+            result: r.list(Origin::read).unwrap_or_default(),
+            stores: r.list(|r| Some((r.text()?.to_string(), Origin::read(r)?))).unwrap_or_default(),
+        }
+    }
 }
 
 /// The state of the walk that belongs to one function.
@@ -70,12 +98,14 @@ impl Flow<'_> {
         if let Some(known) = self.memo.get(name) {
             return known.clone();
         }
-        // A recursive call finds this empty entry: it adds nothing new.
+        // A call back into its own group finds this empty entry: it adds nothing new.
         self.memo.insert(name.to_string(), Rc::new(Summary::default()));
         let found = match self.funcs.get(name) {
+            Some(&f) if f.passed() => Rc::new(Summary::stored(f)),
             Some(&f) if !crate::escape::has_allow_escape(f) => Rc::new(self.analyze(f)),
             _ => return Rc::new(Summary::default()),
         };
+        recheck::note(Topic::Views, name, || found.as_bytes());
         self.memo.insert(name.to_string(), found.clone());
         found
     }

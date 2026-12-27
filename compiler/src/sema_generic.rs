@@ -705,7 +705,7 @@ impl<'a> Parser<'a> {
         };
         self.where_clause();
         let contracts = crate::contracts::parse::clauses(self);
-        if !self.at(&TokKind::LBrace) {
+        if !self.at_body() {
             self.error_here(format!(
                 "expected '{{' at the start of the function body, found '{}'",
                 self.kind().text()
@@ -715,14 +715,14 @@ impl<'a> Parser<'a> {
             return None;
         }
         let saved_ret = std::mem::replace(&mut self.cur_ret, ret.clone());
-        let mut body = self.block("at the start of the function body");
+        let (mut body, body_at) = self.fn_body("at the start of the function body");
         self.cur_ret = saved_ret;
         self.recovering = false;
         crate::contracts::parse::attach(contracts, &mut body);
         self.finish_body(&ref_params, &mut body, ret.as_ref());
         // The template takes the attributes, else they would land on the next declaration.
         let attrs = std::mem::take(&mut self.pending_attrs);
-        Some(FnDecl { name, params, ret, body, span: start, attrs, body_at: crate::ast::BodyAt::Here, is_const: false })
+        Some(FnDecl { name, params, ret, body, span: start, attrs, body_at, is_const: false })
     }
 
     fn generic_struct_template(&mut self) {

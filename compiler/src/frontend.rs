@@ -167,7 +167,7 @@ fn expand(input: &Input, prog: &mut Program, dg: &mut Diags) -> Step<()> {
     crate::archsel::select(prog, dg);
     stop_on_errors(dg)?;
     crate::mono::expand(prog, dg);
-    place_arguments(input, prog, dg);
+    place_arguments(prog, dg);
     // r715: lambda sugar `|x| e` -> `fn(x: T) -> R { return e }` (lambda.rs)
     if !dg.has_errors() {
         crate::lambda::apply(prog, dg);
@@ -189,11 +189,10 @@ fn expand(input: &Input, prog: &mut Program, dg: &mut Diags) -> Step<()> {
 /// r705: some method calls need the receiver type for their defaults: a first type check
 /// (diagnostics thrown away) records which method each call reaches, then the calls are finished.
 /// A call inside the arguments of another one shows up in a later round.
-fn place_arguments(input: &Input, prog: &mut Program, dg: &mut Diags) {
+fn place_arguments(prog: &mut Program, dg: &mut Diags) {
     let mut pending = crate::dargs::apply(prog, dg);
     while !pending.is_empty() && !dg.has_errors() {
-        let root = &input.files[0];
-        let mut scratch = Diags::new(&root.path.display().to_string(), &root.src);
+        let mut scratch = Diags::probe();
         crate::impls::log_begin();
         let _ = crate::sema::check(prog, &mut scratch);
         let resolved: HashMap<ExprId, String> = crate::impls::log_take().into_iter().collect();

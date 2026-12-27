@@ -35,6 +35,8 @@ pub enum TokKind {
     /// String literal: `"..."`, `b"..."` or `u"..."`.
     /// The content is already decoded (`compiler/src/strings.rs`).
     Str(crate::strings::LitKind, crate::strings::LitValue),
+    /// Stands for the `{ … }` of a function that passed an earlier check. Only `recheck/` makes it.
+    PassedBody,
     /// `f"..."` — string interpolation (round 39). The content is the RAW
     /// body; splitting it into text and expression segments is the parser's job.
     FStr(String),
@@ -237,6 +239,7 @@ impl TokKind {
             TokKind::Le => "<=".into(),
             TokKind::Gt => ">".into(),
             TokKind::Ge => ">=".into(),
+            TokKind::PassedBody => "{".into(),
             TokKind::Eof => "end of file".into(),
         }
     }

@@ -89,7 +89,9 @@
 use crate::fx::{HashMap, HashSet};
 
 use crate::ast::{BinOp, Block, Expr, ExprKind, FnDecl, Program, Stmt, UnOp};
+use crate::callgraph::CallGraph;
 use crate::diag::{Diag, Span};
+use crate::recheck::{self, Reader, Topic, Writer};
 use crate::sema::Checker;
 use crate::types::Type;
 use std::cell::RefCell;
@@ -97,11 +99,6 @@ use std::cell::RefCell;
 /// The thread primitive of round 49 (`thread.rs`). Its first argument is
 /// handed to a NEW stack that outlives this frame.
 const THREAD_START: &str = "__thread_start";
-
-/// Upper bound for the fixed point over the call graph. Every round can only
-/// ADD sink bits and there are finitely many, so the loop ends by itself;
-/// the bound is the second safeguard, exactly like `MAX_DEPTH` in `nogc.rs`.
-const MAX_ROUNDS: u32 = 12;
 
 /// Deepest nesting of `match` bodies that is still walked.
 const MAX_DEPTH: u32 = 256;
@@ -256,8 +253,8 @@ fn readable(name: &str) -> String {
 }
 
 /// `// HOOK escape` in `sema::Checker::run`.
-pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
-    let findings = collect_findings(prog, &ck.expr_types);
+pub(crate) fn hook_check(ck: &mut Checker, prog: &Program, calls: &CallGraph) {
+    let findings = collect_findings(prog, &ck.expr_types, calls.order());
     for (span, msg, note, help) in findings {
         ck.dg.report(Diag {
             msg,
@@ -314,7 +311,11 @@ fn reachable(prog: &Program) -> Option<Vec<bool>> {
 }
 
 /// The pass proper, without `Checker` — testable on its own that way.
-fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, String)> {
+fn collect_findings(
+    prog: &Program,
+    tys: &[Type],
+    order: impl Iterator<Item = usize>,
+) -> Vec<(Span, String, String, String)> {
     let reach: Option<Vec<bool>> = if reach_enabled() { reachable(prog) } else { None };
     let skip = |i: usize| reach.as_ref().map(|r| !r[i]).unwrap_or(false);
     // --- phase 1: the summaries, to a fixed point ---------------------------
@@ -337,10 +338,9 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
     for f in &prog.funcs {
         // Declared twice is an error of the type check; the first entry wins
         // here and the run stays deterministic.
-        sums.entry(f.name.clone())
-            .or_insert_with(|| vec![0u64; f.params.len()]);
+        sums.entry(f.name.clone()).or_insert_with(|| known_sinks(f));
     }
-    let checked: Vec<usize> = (0..prog.funcs.len())
+    let checked: Vec<usize> = order
         .filter(|&i| {
             let f = &prog.funcs[i];
             // `#[allow_escape]` vouches for the whole function, its callers
@@ -351,7 +351,7 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
             !(skip(i) || !f.has_body() || is_closure(&f.name) || has_allow_escape(f))
         })
         .collect();
-    let mut out = crate::escape_solve::solve(&checked, &mut sums, MAX_ROUNDS, |i, sums| {
+    let mut out = crate::escape_solve::solve(&checked, &mut sums, |i, sums| {
         let f = &prog.funcs[i];
         let mut p = Pass::new(sums, &opaque, &futures, tys, f);
         p.run(f);
@@ -362,9 +362,30 @@ fn collect_findings(prog: &Program, tys: &[Type]) -> Vec<(Span, String, String, 
             findings: p.out,
         }
     });
+    for f in checked.iter().map(|&i| &prog.funcs[i]) {
+        recheck::note(Topic::Escape, &f.name, || sinks_as_bytes(&sums[&f.name]));
+    }
     out.sort_by_key(|(s, _, _, _)| (s.file, s.line, s.col));
     out.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
     out
+}
+
+/// What is known about the parameters before the first run: nothing, or what the last
+/// full check found out.
+fn known_sinks(f: &FnDecl) -> Vec<u64> {
+    let fact = recheck::fact_of(Topic::Escape, f);
+    let mut r = Reader::new(&fact);
+    let mut sinks: Vec<u64> = std::iter::from_fn(|| r.number()).collect();
+    sinks.resize(f.params.len(), 0);
+    sinks
+}
+
+fn sinks_as_bytes(sinks: &[u64]) -> Vec<u8> {
+    let mut out = Writer::default();
+    if sinks.iter().any(|&s| s != 0) {
+        sinks.iter().for_each(|&s| out.number(s));
+    }
+    out.bytes
 }
 
 struct Pass<'a> {
@@ -1217,7 +1238,7 @@ mod tests {
         );
         let prog = program(vec![f], b.next);
         let tys = vec![Type::I64; b.next as usize];
-        let out = collect_findings(&prog, &tys);
+        let out = collect_findings(&prog, &tys, 0..prog.funcs.len());
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(
             out[0].1,
@@ -1255,7 +1276,7 @@ mod tests {
         );
         let prog = program(vec![f], b.next);
         let tys = vec![Type::I64; b.next as usize];
-        assert!(collect_findings(&prog, &tys).is_empty());
+        assert!(collect_findings(&prog, &tys, 0..prog.funcs.len()).is_empty());
     }
 
     /// A pointer PARAMETER may be handed through — that is the counter-check
@@ -1272,7 +1293,7 @@ mod tests {
         );
         let prog = program(vec![f], b.next);
         let tys = vec![Type::ptr(Type::I64, true); b.next as usize];
-        assert!(collect_findings(&prog, &tys).is_empty());
+        assert!(collect_findings(&prog, &tys, 0..prog.funcs.len()).is_empty());
     }
 
     /// Two functions: `keep` stores its argument in the heap, `caller` hands
@@ -1322,7 +1343,7 @@ mod tests {
         );
         let prog = program(vec![keep, caller], b.next);
         let tys = vec![Type::ptr(Type::I64, true); b.next as usize];
-        let out = collect_findings(&prog, &tys);
+        let out = collect_findings(&prog, &tys, 0..prog.funcs.len());
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(
             out[0].1,

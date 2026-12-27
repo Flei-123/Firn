@@ -631,6 +631,7 @@ fn mangle(module: &str, name: &str) -> String {
 
 /// What a module offers to the outside.
 struct ModuleInfo {
+    file: u32,
     name: String,
     /// all names declared in the module (functions, structs, constants)
     items: HashSet<String>,
@@ -762,6 +763,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
             }
         }
         infos.push(ModuleInfo {
+            file: f.id,
             name: names[infos.len()].clone(),
             items,
             consts,
@@ -1019,6 +1021,7 @@ impl<'a, 'b> Renamer<'a, 'b> {
             };
             let generic = info.generics.contains(rest) && !info.items.contains(rest);
             if !info.items.contains(rest) && !generic {
+                crate::recheck::missed_name(info.file, rest);
                 self.dg.error(
                     span,
                     format!("module '{}' has no element '{}'", m, rest),
@@ -1046,6 +1049,7 @@ impl<'a, 'b> Renamer<'a, 'b> {
         if me.items.contains(name) {
             return Some(mangle(&me.name, name));
         }
+        crate::recheck::missed_name(me.file, name);
         None
     }
 

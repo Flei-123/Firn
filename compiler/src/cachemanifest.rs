@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
+//! What the module search saw: every source file with its hash and every path
+//! it probed. As long as all of that still holds, the last result is valid.
 use crate::buildcache;
+use crate::fx::HashMap;
 use crate::keyhash::digest_hex;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
-const MAGIC: &str = "FIRNRESOLVE1";
+const MAGIC: &str = "FIRNRESOLVE2";
+
+/// Marks the probes that ask for a regular file, not for any directory entry.
+const FILE_PROBE: &str = "file:";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seen {
@@ -12,44 +18,66 @@ pub enum Seen {
     Probe { path: String, exists: bool },
 }
 
-static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+#[derive(Default)]
+struct Record {
+    seen: Vec<Seen>,
+    /// The search asks for the same path once per importing file: the first answer counts.
+    probes: HashMap<String, bool>,
+}
 
-fn push(item: Seen) {
-    if let Ok(mut v) = SEEN.lock() {
-        v.push(item);
+static RECORD: LazyLock<Mutex<Record>> = LazyLock::new(Mutex::default);
+
+fn probe(path: String, look: impl FnOnce() -> bool) -> bool {
+    let Ok(mut record) = RECORD.lock() else { return look() };
+    if let Some(known) = record.probes.get(&path) {
+        return *known;
     }
+    let exists = look();
+    record.probes.insert(path.clone(), exists);
+    record.seen.push(Seen::Probe { path, exists });
+    exists
 }
 
 pub fn exists(p: &Path) -> bool {
-    let found = p.exists();
-    push(Seen::Probe { path: p.display().to_string(), exists: found });
-    found
+    probe(p.display().to_string(), || p.exists())
 }
 
 pub fn is_file(p: &Path) -> bool {
-    let found = p.is_file();
-    push(Seen::Probe { path: format!("file:{}", p.display()), exists: found });
-    found
+    probe(format!("{}{}", FILE_PROBE, p.display()), || p.is_file())
 }
 
 pub fn read_source(p: &Path, text: &str) {
-    push(Seen::File { path: p.display().to_string(), sha: digest_hex(text.as_bytes()) });
+    let file = Seen::File { path: p.display().to_string(), sha: digest_hex(text.as_bytes()) };
+    if let Ok(mut record) = RECORD.lock() {
+        record.seen.push(file);
+    }
 }
 
 fn recorded() -> Vec<Seen> {
-    SEEN.lock().map(|v| v.clone()).unwrap_or_default()
+    RECORD.lock().map(|r| r.seen.clone()).unwrap_or_default()
 }
 
-fn hex(s: &str) -> String {
-    s.bytes().map(|b| format!("{:02x}", b)).collect()
+/// A path is the rest of its line, so a line break inside it has to go.
+fn escape(path: &str) -> String {
+    path.replace('\\', "\\\\").replace('\n', "\\n")
 }
 
-fn unhex(s: &str) -> Option<String> {
-    if s.len() % 2 != 0 {
-        return None;
+fn unescape(text: &str) -> String {
+    if !text.contains('\\') {
+        return text.to_string();
     }
-    let bytes: Option<Vec<u8>> = (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect();
-    String::from_utf8(bytes?).ok()
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+        } else if chars.next() == Some('n') {
+            out.push('\n');
+        } else {
+            out.push('\\');
+        }
+    }
+    out
 }
 
 fn encode(key: &str, seen: Vec<Seen>) -> Vec<u8> {
@@ -57,8 +85,8 @@ fn encode(key: &str, seen: Vec<Seen>) -> Vec<u8> {
     body.push_str(&format!("key={}\n", key));
     for s in seen {
         match s {
-            Seen::File { path, sha } => body.push_str(&format!("file {} {}\n", hex(&path), sha)),
-            Seen::Probe { path, exists } => body.push_str(&format!("probe {} {}\n", hex(&path), exists as u8)),
+            Seen::File { path, sha } => body.push_str(&format!("file {} {}\n", sha, escape(&path))),
+            Seen::Probe { path, exists } => body.push_str(&format!("probe {} {}\n", exists as u8, escape(&path))),
         }
     }
     format!("{}\nsum={}\n---\n{}", MAGIC, digest_hex(body.as_bytes()), body).into_bytes()
@@ -79,10 +107,12 @@ fn decode(bytes: &[u8]) -> Option<(String, Vec<Seen>)> {
     let key = lines.next()?.strip_prefix("key=")?.to_string();
     let mut seen = Vec::new();
     for l in lines {
-        let f: Vec<&str> = l.split(' ').collect();
-        match f.as_slice() {
-            ["file", p, sha] => seen.push(Seen::File { path: unhex(p)?, sha: sha.to_string() }),
-            ["probe", p, e] => seen.push(Seen::Probe { path: unhex(p)?, exists: *e == "1" }),
+        let (kind, rest) = l.split_once(' ')?;
+        let (value, path) = rest.split_once(' ')?;
+        let path = unescape(path);
+        match kind {
+            "file" => seen.push(Seen::File { path, sha: value.to_string() }),
+            "probe" => seen.push(Seen::Probe { path, exists: value == "1" }),
             _ => return None,
         }
     }
@@ -95,7 +125,7 @@ fn holds(s: &Seen) -> bool {
             Ok(b) => digest_hex(&b) == *sha,
             Err(_) => false,
         },
-        Seen::Probe { path, exists } => match path.strip_prefix("file:") {
+        Seen::Probe { path, exists } => match path.strip_prefix(FILE_PROBE) {
             Some(p) => PathBuf::from(p).is_file() == *exists,
             None => PathBuf::from(path).exists() == *exists,
         },
@@ -157,6 +187,29 @@ mod tests {
         std::fs::write(&f, "two").unwrap();
         assert!(lookup(&d, "m1").is_none());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unusual_paths_come_back_unchanged() {
+        for path in ["a b/c.fi", "back\\slash", "line\nbreak", "\\n", "x\\\n"] {
+            assert_eq!(unescape(&escape(path)), path);
+            assert!(!escape(path).contains('\n'));
+        }
+    }
+
+    #[test]
+    fn a_path_is_probed_once() {
+        let mut calls = 0;
+        for _ in 0..3 {
+            let mut look = || {
+                calls += 1;
+                true
+            };
+            assert!(probe("only once".to_string(), &mut look));
+        }
+        assert_eq!(calls, 1);
+        let times = recorded().iter().filter(|s| matches!(s, Seen::Probe { path, .. } if path == "only once")).count();
+        assert_eq!(times, 1);
     }
 
     #[test]

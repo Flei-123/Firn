@@ -433,7 +433,7 @@ fn method_rest(
         None
     };
     let contracts = crate::contracts::parse::clauses(p);
-    if !p.at(&TokKind::LBrace) {
+    if !p.at_body() {
         p.error_here(format!(
             "expected '{{' at the start of the method body, found '{}'",
             p.kind().text()
@@ -443,7 +443,7 @@ fn method_rest(
         return None;
     }
     let saved_ret = std::mem::replace(&mut p.cur_ret, ret.clone());
-    let mut body = p.block("at the start of the method body");
+    let (mut body, body_at) = p.fn_body("at the start of the method body");
     if is_unsafe {
         crate::unsafety::mark(body.span);
     }
@@ -459,7 +459,8 @@ fn method_rest(
         body,
         span: start,
         attrs,
-        body_at: crate::ast::BodyAt::Here, is_const: false,
+        body_at,
+        is_const: false,
     })
 }
 
@@ -667,7 +668,7 @@ pub(crate) fn dyn_interface(tcx: &TypeCtx, t: &Type) -> Option<String> {
 /// this, so that they cannot drift apart.
 pub(crate) fn target_of(
     tcx: &TypeCtx,
-    fns: &HashMap<String, FnSig>,
+    fns: &crate::fntable::FnTable,
     method: &str,
     recv: &Type,
 ) -> Option<(String, bool)> {
@@ -693,7 +694,7 @@ pub(crate) fn target_of(
 /// The function a checked call reaches, also through a method name.
 pub(crate) fn call_target(
     tcx: &TypeCtx,
-    fns: &HashMap<String, FnSig>,
+    fns: &crate::fntable::FnTable,
     tys: &[Type],
     name: &str,
     args: &[Expr],
@@ -787,7 +788,7 @@ fn receiver_prefixes(tcx: &TypeCtx, t: &Type) -> Option<(Vec<String>, bool)> {
 /// string; the search goes on, and only when nothing fits does the first
 /// existing name stay, so that the old messages do not change.
 fn pick_method(
-    fns: &HashMap<String, FnSig>,
+    fns: &crate::fntable::FnTable,
     prefixes: &[String],
     method: &str,
     recv: &Type,
@@ -807,7 +808,7 @@ fn pick_method(
         other => other.clone(),
     };
     if crate::strtype::is_str_like(&bare) {
-        if let Some(fit) = existing.iter().find(|f| first_param_fits_str(&fns[*f])) {
+        if let Some(fit) = existing.iter().find(|f| fns.get(f).is_some_and(first_param_fits_str)) {
             return Some(fit.clone());
         }
     }
@@ -877,7 +878,8 @@ fn methods_of(ck: &Checker, prefix: &str) -> Vec<String> {
     let prefix = format!("{}{}", prefix, SEP);
     let mut out: Vec<String> = ck
         .fns
-        .keys()
+        .names()
+        .iter()
         .filter_map(|k| k.strip_prefix(&prefix).map(|s| s.to_string()))
         .filter(|s| !s.is_empty())
         .collect();

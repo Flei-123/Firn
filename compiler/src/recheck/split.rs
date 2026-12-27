@@ -7,7 +7,8 @@
 
 use crate::lexer::{TokKind, Token};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub(crate) enum Kind {
     Import,
     Export,
@@ -15,41 +16,47 @@ pub(crate) enum Kind {
     Comptime,
     /// `fn` in all its forms outside of an `impl` block
     Function,
+    /// `fn name[T](..)`
+    GenericFunction,
     /// `struct`, `enum`, `interface`, `gc class`, `error`
     Type,
-    /// `const`, `static`
-    Value,
+    Const,
+    /// `body` is its initial value
+    Static,
     /// `type X = T`
     Alias,
-    /// Head and closing brace of an `impl` block; its methods follow as items of their own
-    Impl,
-    /// a method of the closest `Impl` before it
+    /// What an `impl` block holds besides its methods: head, `type X = T`, closing brace
+    ImplPart,
     Method,
 }
 
-/// One declaration as half open token ranges.
+/// One declaration. The items of a file, one after the other, are its tokens
+/// without the semicolons between the declarations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Item {
     pub kind: Kind,
-    /// What it declares; empty for `import`, `export`, `profile`, `comptime`. The type for `Impl`.
+    /// What it declares; empty where nothing has a name.
     pub name: String,
-    pub start: u32,
-    pub end: u32,
-    /// The braces of a function body, `start..end`.
-    pub body: Option<(u32, u32)>,
-    /// `impl I for T`: `I`.
-    pub interface: Option<String>,
+    /// `T` or `I for T` for everything inside of an `impl` block.
+    pub owner: String,
+    pub start: usize,
+    /// Where the part starts that nobody else needs: the `{` of a function, the initial value of
+    /// a `static`. `end` if there is none.
+    pub body: usize,
+    pub end: usize,
 }
 
 struct Cutter<'a> {
     toks: &'a [Token],
     pos: usize,
+    /// `Item::owner` of the `impl` block the cutter is in
+    owner: String,
     out: Vec<Item>,
 }
 
 /// The declarations of a file in source order; the `Eof` token belongs to none.
 pub(crate) fn split(toks: &[Token]) -> Option<Vec<Item>> {
-    let mut c = Cutter { toks, pos: 0, out: Vec::new() };
+    let mut c = Cutter { toks, pos: 0, owner: String::new(), out: Vec::new() };
     loop {
         c.skip_semicolons();
         if c.at(&TokKind::Eof) {
@@ -125,7 +132,11 @@ impl Cutter<'_> {
     }
 
     fn push(&mut self, kind: Kind, name: String, start: usize, end: usize) {
-        self.out.push(Item { kind, name, start: start as u32, end: end as u32, body: None, interface: None });
+        self.push_with_body(kind, name, start, end, end);
+    }
+
+    fn push_with_body(&mut self, kind: Kind, name: String, start: usize, body: usize, end: usize) {
+        self.out.push(Item { kind, name, owner: self.owner.clone(), start, body, end });
         self.pos = end;
     }
 
@@ -198,7 +209,12 @@ impl Cutter<'_> {
         let name_at = 1 + usize::from(matches!(self.kind(1), TokKind::KwMut));
         let name = self.name(name_at)?;
         let end = self.end_of_value(self.pos + name_at + 1);
-        self.push(Kind::Value, name, start, end);
+        if matches!(self.kind(0), TokKind::KwConst) {
+            self.push(Kind::Const, name, start, end);
+        } else {
+            let equals = self.find_outside(self.pos + name_at, |c, i| c.is(i, &TokKind::Assign))?;
+            self.push_with_body(Kind::Static, name, start, equals + 1, end);
+        }
         Some(())
     }
 
@@ -227,42 +243,139 @@ impl Cutter<'_> {
         // `const`, `extern`, `async`, `unsafe`, `priv` in front of `fn`
         let word = (0..4).find(|&i| matches!(self.kind(i), TokKind::KwFn))?;
         let name = self.name(word + 1)?;
+        let generic = kind == Kind::Function && matches!(self.kind(word + 2), TokKind::LBracket);
+        let kind = if generic { Kind::GenericFunction } else { kind };
         let is_extern = matches!(self.kind(0), TokKind::KwExtern);
-        let head = self.pos + word + 2;
         let stop = if is_extern { TokKind::Semi } else { TokKind::LBrace };
-        let at = self.find_outside(head, |c, i| c.is(i, &stop))?;
-        let end = if is_extern { at + 1 } else { self.behind_bracket(at)? };
-        self.push(kind, name, start, end);
-        if !is_extern {
-            self.out.last_mut()?.body = Some((at as u32, end as u32));
+        let at = self.find_outside(self.pos + word + 2, |c, i| c.is(i, &stop))?;
+        if is_extern {
+            self.push(kind, name, start, at + 1);
+        } else {
+            let end = self.behind_bracket(at)?;
+            self.push_with_body(kind, name, start, at, end);
         }
         Some(())
     }
 
+    /// Methods become items of their own, everything between them an `ImplPart`.
     fn impl_block(&mut self, start: usize) -> Option<()> {
         let open = self.find_outside(self.pos + 1, |c, i| c.is(i, &TokKind::LBrace))?;
-        let end = self.behind_bracket(open)?;
+        let close = self.behind_bracket(open)? - 1;
         let for_at = (self.pos..open).find(|&i| self.is(i, &TokKind::KwFor));
-        let interface = for_at.and_then(|_| self.name(1));
-        let name = self.name(for_at.map_or(1, |at| at + 1 - self.pos))?;
-        let head = self.out.len();
-        self.push(Kind::Impl, name, start, end);
-        self.out[head].interface = interface;
-        self.pos = open + 1;
+        let first = self.name(1)?;
+        self.owner = match for_at {
+            Some(at) => format!("{} for {}", first, self.name(at + 1 - self.pos)?),
+            None => first,
+        };
+        self.push(Kind::ImplPart, String::new(), start, open + 1);
         loop {
             self.skip_semicolons();
-            if self.at(&TokKind::RBrace) {
+            let start = self.pos;
+            if start >= close {
                 break;
             }
-            let start = self.pos;
             self.attributes()?;
             if self.word(0) == Some("type") {
-                self.pos = self.end_of_value(self.pos + 2).min(end - 1);
+                let end = self.end_of_value(self.pos + 2).min(close);
+                self.push(Kind::ImplPart, String::new(), start, end);
+            } else {
+                self.function(Kind::Method, start)?;
+            }
+        }
+        self.push(Kind::ImplPart, String::new(), close, close + 1);
+        self.owner.clear();
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diag::Diags;
+    use std::path::Path;
+
+    fn tokens(text: &str) -> Vec<Token> {
+        crate::lexer::lex_file(text, 0, &mut Diags::new("test", text))
+    }
+
+    fn overview(text: &str) -> Vec<(Kind, String, String)> {
+        split(&tokens(text)).unwrap().into_iter().map(|i| (i.kind, i.owner, i.name)).collect()
+    }
+
+    #[test]
+    fn every_kind_of_declaration() {
+        let text = "import std.io\nexport { a }\nconst N: usize = 3 + 1\nstatic mut S: u8 = 0;\n\
+            type Idx = u32\nstruct P { x: i32 }\nerror E { Bad }\n#[inline]\nfn a(x: [u8; 2]) -> i32 { return 1 }\n\
+            fn g[T](x: T) -> T { return x }\nextern fn puts(s: *u8) -> i32;\n\
+            impl Show for P { type Out = u8\n fn show(self) { } unsafe fn raw(self) { { } } }";
+        let of = |kind, owner: &str, name: &str| (kind, owner.to_string(), name.to_string());
+        let expected = vec![
+            of(Kind::Import, "", ""),
+            of(Kind::Export, "", ""),
+            of(Kind::Const, "", "N"),
+            of(Kind::Static, "", "S"),
+            of(Kind::Alias, "", "Idx"),
+            of(Kind::Type, "", "P"),
+            of(Kind::Type, "", "E"),
+            of(Kind::Function, "", "a"),
+            of(Kind::GenericFunction, "", "g"),
+            of(Kind::Function, "", "puts"),
+            of(Kind::ImplPart, "Show for P", ""),
+            of(Kind::ImplPart, "Show for P", ""),
+            of(Kind::Method, "Show for P", "show"),
+            of(Kind::Method, "Show for P", "raw"),
+            of(Kind::ImplPart, "Show for P", ""),
+        ];
+        assert_eq!(overview(text), expected);
+    }
+
+    #[test]
+    fn an_open_brace_is_not_cut() {
+        assert_eq!(split(&tokens("fn a() { if x { }")), None);
+    }
+
+    fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == crate::config::FILE_EXT) {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The items cover every token of every library file, and the parser finds the same functions.
+    #[test]
+    fn the_library_is_cut_like_the_parser_reads_it() {
+        let mut files = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../lib"), &mut files);
+        let mut compared = 0;
+        for path in files {
+            let toks = tokens(&std::fs::read_to_string(&path).unwrap());
+            let items = split(&toks).unwrap_or_else(|| panic!("{} cannot be cut", path.display()));
+            let mut at = 0;
+            for item in &items {
+                while toks[at].kind == TokKind::Semi {
+                    at += 1;
+                }
+                assert_eq!(item.start, at, "{}: gap in front of '{}'", path.display(), item.name);
+                assert!(item.start < item.end && item.body <= item.end);
+                at = item.end;
+            }
+            assert!(toks[at..].iter().all(|t| matches!(t.kind, TokKind::Semi | TokKind::Eof)), "{}", path.display());
+            // Alone, a file does not know the generics of other modules and may not parse.
+            let mut dg = Diags::new("test", "");
+            let prog = crate::parser::parse(&toks, &mut dg);
+            if dg.has_errors() {
                 continue;
             }
-            self.function(Kind::Method, start)?;
+            compared += 1;
+            let parsed: Vec<_> = prog.funcs.iter().filter(|f| !f.name.contains("__")).map(|f| f.name.clone()).collect();
+            let plain = |i: &&Item| i.kind == Kind::Function && !i.name.contains("__");
+            let cut: Vec<_> = items.iter().filter(plain).map(|i| i.name.clone()).collect();
+            assert_eq!(parsed, cut, "{}", path.display());
         }
-        self.pos = end;
-        Some(())
+        assert!(compared > 500, "only {compared} files compared");
     }
 }

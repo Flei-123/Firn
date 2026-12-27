@@ -12,8 +12,9 @@
 
 use crate::fx::{HashMap, HashSet};
 
-use crate::ast::{Block, Expr, ExprKind, FnDecl, Program, Stmt, StructDecl, TypeExpr};
+use crate::ast::{Block, BodyAt, Expr, ExprKind, FnDecl, Program, Stmt, StructDecl, TypeExpr};
 use crate::diag::{Diags, Span};
+use crate::recheck;
 use crate::sema_generic::{
     self, instantiation, is_generic_fn, is_generic_struct, mangle, Bound, Instantiation,
 };
@@ -224,6 +225,20 @@ fn instantiate_fn(
     substitute_fn(template, name, map, queue, next_id)
 }
 
+/// The template to make the instance `name` of. In a partial check (`recheck/`) an instance
+/// that passed the last full run has no body; for every other one the template needs its own.
+fn template_of(name: &str, template: &FnDecl) -> FnDecl {
+    let mut template = template.clone();
+    if recheck::passed(name) {
+        let at = template.body.span;
+        template.body = Block { stmts: Vec::new(), span: at, end: at };
+        template.body_at = BodyAt::Passed;
+    } else if template.passed() {
+        recheck::want_template(template.span);
+    }
+    template
+}
+
 /// The template under `name` with `map` applied to signature and body.
 pub(crate) fn substitute_fn(
     template: &FnDecl,
@@ -232,7 +247,7 @@ pub(crate) fn substitute_fn(
     queue: &mut Vec<(String, Instantiation)>,
     next_id: &mut u32,
 ) -> FnDecl {
-    let mut decl: FnDecl = template.clone();
+    let mut decl = template_of(name, template);
     decl.name = name.to_string();
     for p in decl.params.iter_mut() {
         p.ty = subst_ty(&p.ty, map, queue);

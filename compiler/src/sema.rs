@@ -54,7 +54,7 @@ pub struct TypeInfo {
     /// not live here but in `statics.rs`, already turned into octets.
     pub statics: HashMap<String, (Type, bool)>,
     /// Signatures of all functions.
-    pub fns: HashMap<String, FnSig>,
+    pub fns: crate::fntable::FnTable,
     /// **ROUND 71** — expressions of type `f32` that stand in a place where
     /// an `f64` is wanted. The type checker has already written `f64` into
     /// `expr_types` for them; the lowering puts the `cvtss2sd` in
@@ -128,7 +128,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) widen_f32: HashSet<crate::ast::ExprId>,
     pub(crate) dg: &'a mut Diags,
     pub(crate) tcx: TypeCtx,
-    pub(crate) fns: HashMap<String, FnSig>,
+    pub(crate) fns: crate::fntable::FnTable,
     pub(crate) consts: HashMap<String, (Type, i128)>,
     /// **ROUND FIRN-ENV** — see `TypeInfo::const_texts`.
     pub(crate) const_texts: HashMap<String, Vec<u8>>,
@@ -167,7 +167,7 @@ pub(crate) struct Checker<'a> {
 /// all (optresolve.rs).
 /// Only the function bodies in `bodies` are typed: the probe is an extra pass,
 /// and checking the rest of the program in it would double the check time.
-pub(crate) fn probe_types(prog: &Program, bodies: HashSet<usize>, dg: &mut Diags) -> (TypeCtx, Vec<Type>, HashMap<String, FnSig>) {
+pub(crate) fn probe_types(prog: &Program, bodies: HashSet<usize>, dg: &mut Diags) -> (TypeCtx, Vec<Type>, crate::fntable::FnTable) {
     let mut ck = fresh_checker(prog, dg);
     ck.probed_bodies = Some(bodies);
     ck.run(prog);
@@ -180,7 +180,7 @@ fn fresh_checker<'a>(prog: &Program, dg: &'a mut Diags) -> Checker<'a> {
         widen_f32: HashSet::default(),
         dg,
         tcx: TypeCtx::new(),
-        fns: HashMap::default(),
+        fns: crate::fntable::FnTable::default(),
         consts: HashMap::default(),
         const_texts: HashMap::default(),
         statics: HashMap::default(),
@@ -239,6 +239,7 @@ impl<'a> Checker<'a> {
         // have burdened `check` and every one of its callers with one more
         // lifetime parameter.
         self.prog = Some(prog as *const Program);
+        crate::recheck::check_starts();
         self.check_profile(prog);
         // HOOK str: the builtin type `str` — declared BEFORE everything else,
         // so that its index is the same in every program (strtype.rs).
@@ -251,6 +252,10 @@ impl<'a> Checker<'a> {
         // the type tag and the ancestor chain (gc.rs, SPEC 3.5.1)
         crate::gc::declare_classes(self);
         self.add_items_inner(prog, true);
+        if self.dg.is_probe() {
+            // Only the types were asked for.
+            return;
+        }
         // HOOK nogc: check `#[no_gc]` transitively (nogc.rs, SPEC 3.5.4).
         // Runs AFTER the type check, because rule 3 (writing into a
         // Gc[T] field) needs the type table.
@@ -259,13 +264,15 @@ impl<'a> Checker<'a> {
         // (escape.rs, round 79, gap 9 of docs/ROUND66.md). Runs AFTER the
         // type check as well: it has to tell `a[i]` on an ARRAY from `p[i]`
         // on a pointer, and only the type table knows which is which.
-        crate::escape::hook_check(self, prog);
+        let calls = crate::callgraph::CallGraph::new(self, prog);
+        crate::recheck::note_functions(prog, &calls);
+        crate::escape::hook_check(self, prog, &calls);
         // HOOK moves: the move checker for values with a `drop` (moves.rs,
         // round OWN-1, SPEC 3.3). Silent unless the program declares a `drop`.
         crate::moves::hook_check(self, prog);
-        crate::sendcheck::hook_check(self, prog);
-        crate::race::hook_check(self, prog);
-        crate::borrowcheck::hook_check(self, prog);
+        crate::sendcheck::hook_check(self, prog, &calls);
+        crate::race::hook_check(self, prog, &calls);
+        crate::borrowcheck::hook_check(self, prog, &calls);
         // HOOK refcalls: what a reference parameter may be handed to (refparam.rs, r198/r199).
         crate::refparam::hook_calls(self, prog);
         // HOOK kern: `#[interrupt]` — check the form and forbid calls
@@ -948,6 +955,10 @@ stage 0",
                 self.type_out_expr(&d.value);
                 continue;
             }
+            if d.value_passed {
+                self.statics.insert(d.name.clone(), (ty, d.mutable));
+                continue;
+            }
             if let Some(what) = self.gc_reachable(&ty) {
                 self.dg.error_note(
                     d.ty.span(),
@@ -1432,7 +1443,7 @@ constants declared before it, and '+ - * /'"
         }
         out.extend(self.consts.keys().cloned());
         out.extend(self.statics.keys().cloned());
-        out.extend(self.fns.keys().cloned());
+        out.extend(self.fns.names());
         out
     }
 
@@ -4408,7 +4419,7 @@ mod tests {
         widen_f32: HashSet::default(),
             dg,
             tcx: TypeCtx::new(),
-            fns: HashMap::default(),
+            fns: crate::fntable::FnTable::default(),
             consts: HashMap::default(),
             const_texts: HashMap::default(),
             statics: HashMap::default(),

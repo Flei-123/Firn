@@ -8,7 +8,9 @@ use super::path::arg_path;
 use super::state::Cause;
 use super::types::Types;
 use crate::ast::{Expr, ExprKind, FnDecl, Program};
+use crate::callgraph::CallGraph;
 use crate::fx::HashMap;
+use crate::recheck::{self, Reader, Topic, Writer};
 use crate::refparam::walk_exprs;
 use std::rc::Rc;
 
@@ -40,12 +42,16 @@ fn is_slice_assign(name: &str) -> bool {
 }
 
 impl<'a> Effects<'a> {
-    pub fn new(prog: &'a Program) -> Self {
+    pub fn new(prog: &'a Program, calls: &CallGraph, ty: &Types) -> Self {
         let mut funcs: HashMap<&'a str, &'a FnDecl> = HashMap::default();
         for f in &prog.funcs {
             funcs.entry(f.name.as_str()).or_insert(f);
         }
-        Effects { funcs, known: HashMap::default() }
+        let mut effects = Effects { funcs, known: HashMap::default() };
+        for i in calls.order() {
+            effects.of_fn(&prog.funcs[i].name, ty);
+        }
+        effects
     }
 
     /// The effects of a call on the places its arguments name.
@@ -70,9 +76,10 @@ impl<'a> Effects<'a> {
             return known.clone();
         }
         let Some((&key, &f)) = self.funcs.get_key_value(name) else { return Rc::new(Vec::new()) };
-        // A recursive call finds this empty entry: it adds nothing new.
+        // A call back into its own group finds this empty entry: it adds nothing new.
         self.known.insert(key, Rc::new(Vec::new()));
-        let found = Rc::new(self.of_body(f, ty));
+        let found = Rc::new(if f.passed() { stored(f) } else { self.of_body(f, ty) });
+        recheck::note(Topic::Ends, key, || as_bytes(&found));
         self.known.insert(key, found.clone());
         found
     }
@@ -95,6 +102,26 @@ impl<'a> Effects<'a> {
         });
         out
     }
+}
+
+fn as_bytes(effects: &[Effect]) -> Vec<u8> {
+    let mut out = Writer::default();
+    for e in effects {
+        out.length(e.arg);
+        out.text(&e.below);
+        out.byte(e.cause as u8);
+    }
+    out.bytes
+}
+
+/// What the last full check found out about a function that is left out here.
+fn stored(f: &FnDecl) -> Vec<Effect> {
+    let fact = recheck::fact(Topic::Ends, &f.name);
+    let mut r = Reader::new(&fact);
+    let one = |r: &mut Reader| {
+        Some(Effect { arg: r.length()?, below: r.text()?.to_string(), cause: Cause::of_byte(r.byte()?)? })
+    };
+    std::iter::from_fn(|| one(&mut r)).collect()
 }
 
 fn takes_pointer(f: &FnDecl, ty: &Types) -> bool {

@@ -24,6 +24,11 @@ const SYNC_PREFIXES: &[&str] = &["__atomic_", "__thread_futex", "thread_lock", "
 const WORKER_APIS: &[&str] = &["pool__submit", "pool__run_all", "jobs__spawn", "jobs__parallel_for", "jobs__parallel_each", "jobs__group_go"];
 const JOINS: &[&str] = &["thread_wait", "thread__Task__join", "pool__wait_idle", "pool__shutdown"];
 
+/// Does a call of this name change which threads run?
+pub(super) fn starts_or_joins(name: &str) -> bool {
+    matches!(name, "thread_start" | "thread_start_wasm") || WORKER_APIS.contains(&name) || JOINS.contains(&name)
+}
+
 pub(super) struct Access {
     pub(super) name: String,
     pub(super) thread: usize,

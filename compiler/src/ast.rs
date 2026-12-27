@@ -452,6 +452,11 @@ impl FnDecl {
         matches!(self.body_at, BodyAt::Here)
     }
 
+    /// Left out of a partial check?
+    pub fn passed(&self) -> bool {
+        matches!(self.body_at, BodyAt::Passed)
+    }
+
     /// `extern fn`?
     pub fn foreign(&self) -> Option<&ExternInfo> {
         match &self.body_at {
@@ -478,7 +483,10 @@ pub struct StructDecl {
 pub struct StaticDecl {
     pub name: String,
     pub ty: TypeExpr,
+    /// Any number if `value_passed`.
     pub value: Expr,
+    /// The value passed an earlier check and was left out (`recheck/`).
+    pub value_passed: bool,
     /// `static mut` — may be assigned to.
     pub mutable: bool,
     pub span: Span,

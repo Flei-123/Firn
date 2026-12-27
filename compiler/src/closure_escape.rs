@@ -10,11 +10,13 @@
 //!
 //! A parameter of type `fn(..)` stays when the body of its function does nothing else with it
 //! either. That is a fixpoint over the program: `for_each` may hand its callback to `each`.
-//! A method call is resolved by name only, so EVERY method of that name has to agree.
+//! A method call is resolved by name only, so EVERY method of that name has to agree, those a
+//! partial check (`recheck/`) does not see included.
 
 use crate::ast::*;
 use crate::fx::{HashMap, HashSet};
-use std::cell::RefCell;
+use crate::recheck::{self, Topic};
+use std::cell::{OnceCell, RefCell};
 
 thread_local! {
     static STAYS: RefCell<HashSet<u32>> = RefCell::new(HashSet::default());
@@ -55,6 +57,7 @@ pub(crate) fn analyse(prog: &Program) {
             break;
         }
     }
+    params.note_kept(prog);
     let mut found: HashSet<u32> = HashSet::default();
     let mut bound: HashMap<ExprId, u32> = HashMap::default();
     for f in &prog.funcs {
@@ -76,6 +79,14 @@ struct Params<'a> {
     kept: HashMap<usize, Vec<bool>>,
     /// names of struct fields with a `fn(..)` type: `x.f(..)` may call one of them
     fn_fields: HashSet<&'a str>,
+    /// functions a partial check left out, by method name
+    elsewhere: OnceCell<HashMap<String, Vec<Elsewhere>>>,
+}
+
+struct Elsewhere {
+    arity: usize,
+    /// numbers of the parameters that stay
+    kept: Vec<u8>,
 }
 
 impl<'a> Params<'a> {
@@ -87,6 +98,7 @@ impl<'a> Params<'a> {
             arity: prog.funcs.iter().map(|f| f.params.len()).collect(),
             kept: HashMap::default(),
             fn_fields: HashSet::default(),
+            elsewhere: OnceCell::new(),
         };
         for (i, f) in prog.funcs.iter().enumerate() {
             p.by_name.insert(&f.name, i);
@@ -96,8 +108,14 @@ impl<'a> Params<'a> {
                 p.by_method.entry(&f.name[at + sep.len()..]).or_default().push(i);
             }
             // an `async fn` keeps its arguments in the coroutine, beyond the call
-            if f.has_body() && !crate::asyncfn::is_async(f) && f.params.iter().any(|q| is_fn(&q.ty)) {
+            if crate::asyncfn::is_async(f) || !f.params.iter().any(|q| is_fn(&q.ty)) {
+                continue;
+            }
+            if f.has_body() {
                 p.kept.insert(i, f.params.iter().map(|q| is_fn(&q.ty)).collect());
+            } else if f.passed() {
+                let kept = recheck::fact(Topic::Callbacks, &f.name);
+                p.kept.insert(i, (0..f.params.len()).map(|n| kept.contains(&(n as u8))).collect());
             }
         }
         for (name, t, _) in prog.structs.iter().flat_map(|s| &s.fields) {
@@ -106,6 +124,30 @@ impl<'a> Params<'a> {
             }
         }
         p
+    }
+
+    fn note_kept(&self, prog: &Program) {
+        for (&i, kept) in &self.kept {
+            let numbers = || (0..kept.len()).filter(|&n| kept[n]).map(|n| n as u8).collect();
+            recheck::note(Topic::Callbacks, &prog.funcs[i].name, numbers);
+        }
+    }
+
+    fn elsewhere(&self, method: &str) -> &[Elsewhere] {
+        let all = self.elsewhere.get_or_init(|| {
+            let mut all: HashMap<String, Vec<Elsewhere>> = HashMap::default();
+            recheck::each_other_function(|name, arity, state| {
+                if self.by_name.contains_key(name) {
+                    return;
+                }
+                for (at, sep) in name.match_indices(crate::impls::SEP) {
+                    let kept = state(Topic::Callbacks).to_vec();
+                    all.entry(name[at + sep.len()..].to_string()).or_default().push(Elsewhere { arity, kept });
+                }
+            });
+            all
+        });
+        all.get(method).map_or(&[], Vec::as_slice)
     }
 
     fn release(&mut self, function: usize, leaked: &[usize]) -> bool {
@@ -129,11 +171,15 @@ impl<'a> Params<'a> {
         if self.fn_fields.contains(method) {
             return false;
         }
-        let Some(all) = self.by_method.get(method) else { return false };
         // `Type.m(..)` parses as a method call whose first argument is the type name
-        let fits = |f: &&usize| self.arity[**f] == n || self.arity[**f] + 1 == n;
-        let mut hits = all.iter().filter(fits).peekable();
-        hits.peek().is_some() && hits.all(|&f| i + self.arity[f] >= n && self.keeps(f, i + self.arity[f] - n))
+        let fits = |arity: usize| arity == n || arity + 1 == n;
+        let here = self.by_method.get(method).map_or(&[][..], Vec::as_slice);
+        let here = here.iter().filter(|&&f| fits(self.arity[f]));
+        let here = here.map(|&f| i + self.arity[f] >= n && self.keeps(f, i + self.arity[f] - n));
+        let there = self.elsewhere(method).iter().filter(|f| fits(f.arity));
+        let there = there.map(|f| i + f.arity >= n && f.kept.contains(&((i + f.arity - n) as u8)));
+        let mut hits = here.chain(there).peekable();
+        hits.peek().is_some() && hits.all(|stays| stays)
     }
 }
 
@@ -173,7 +219,8 @@ impl<'a> Walk<'a> {
             bound: Vec::new(),
         };
         for (i, p) in f.params.iter().enumerate() {
-            w.declare(&p.name, Origin::Param(i));
+            let callback = matches!(p.ty, TypeExpr::Fn { .. });
+            w.declare(&p.name, if callback { Origin::Param(i) } else { Origin::Other });
         }
         w.block(&f.body);
         w
@@ -289,13 +336,18 @@ impl<'a> Walk<'a> {
         self.mention(name, false);
         for (i, a) in args.iter().enumerate() {
             self.note_bound(a);
-            let stays = !through_value && self.params.argument_stays(name, i, args.len());
+            let stays = || !through_value && self.params.argument_stays(name, i, args.len());
             match &a.kind {
-                ExprKind::Ident(n) if stays => self.mention(n, false),
-                ExprKind::Lambda(d) => self.closure(d, stays),
+                ExprKind::Ident(n) if self.is_callback(n) && stays() => self.mention(n, false),
+                ExprKind::Lambda(d) => self.closure(d, stays()),
                 _ => self.expr(a),
             }
         }
+    }
+
+    fn is_callback(&self, name: &str) -> bool {
+        let origin = self.lookup(name).map(|i| &self.bindings[i].origin);
+        matches!(origin, Some(Origin::Param(_) | Origin::Closure(_)))
     }
 
     fn note_bound(&mut self, a: &Expr) {
