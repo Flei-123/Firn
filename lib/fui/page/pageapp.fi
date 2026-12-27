@@ -8,20 +8,20 @@
 //     pageapp.watch(a, "apps/demo/settings.page")          // saving the file changes the window
 import std.rt
 import fui.app
-import fui.appctl
 import fui.elapp
 import fui.elnode
 import fui.lay
+import fui.page.pagefields
 import fui.page.pagefiles
 import fui.page.pagehost
+import fui.page.pageimages
 import fui.page.pageview
 import fui.scene
+import fui.uiimage
 
-export { show, on, value, refresh, flush, watch, view }
+export { show, on, value, refresh, flush, watch, view, image }
 
 const HANDLERS_MAX: usize = 64
-const SPIN_STEP: i64 = 1
-const SELECT_WIDTH: usize = 180
 
 struct Shown {
     a: *mut app.App,
@@ -32,6 +32,8 @@ struct Shown {
     arg: str,
     dirty: bool, // the page has to be built again, done between two events and never inside one
     files: pagefiles.Watched,
+    fields: pagefields.Fields,
+    images: pageimages.Images,
 }
 
 static mut SHOWN: u64 = 0
@@ -55,6 +57,7 @@ fn show(a: *mut app.App, v: *mut pageview.View) {
         (*s).calls = [nothing; 64]
         SHOWN = p
         app.set_extra_wake(a, p, tick, wait)
+        app.on_edit(a, edited)
         build(s)
     }
 }
@@ -103,6 +106,16 @@ fn flush(a: *mut app.App) -> bool {
     }
 }
 
+// The pixels behind `image "name"`, drawn by the program; `w` x `h` design points unless the stylesheet says otherwise.
+// `img` must stay alive while the page shows it. Calling again for a name replaces it.
+fn image(a: *mut app.App, name: str, img: *mut uiimage.Image, w: usize, h: usize) {
+    unsafe {
+        let s: *mut Shown = shown()
+        pageimages.set(&(*s).images, name, img, w, h)
+        (*s).dirty = true
+    }
+}
+
 fn watch(a: *mut app.App, path: str) {
     unsafe {
         let s: *mut Shown = shown()
@@ -135,11 +148,14 @@ fn wait(ud: u64, now: i64) -> i64 {
 fn build(s: *mut Shown) {
     unsafe {
         let a: *mut app.App = (*s).a
+        pagefields.keep(&(*s).fields, a)
         app.reset_content(a)
-        appctl.reset_controls(a)
+        let reset: fn(u64) = pageview.controls((*s).v).reset
+        reset(a as u64)
         lay.page(a)
         var host: pagehost.Host = pagehost.Host { ud: s as u64, put: put, close: close }
         pageview.build((*s).v, &host)
+        pagefields.finish(&(*s).fields, a)
         (*s).dirty = false
     }
 }
@@ -176,26 +192,13 @@ fn clicked(a: *mut app.App) {
     }
 }
 
-fn switched(a: *mut app.App, node: usize) {
-    let s: *mut Shown = shown()
-    var on: i64 = 0
-    if appctl.checked(a, node) { on = 1 }
-    unsafe {
-        fired(s, pageview.change((*s).v, node, on))
-    }
-}
-
-fn slid(a: *mut app.App, node: usize) {
+// A text field changed: typing, paste, cut or the input method.
+fn edited(a: *mut app.App, node: usize) {
     let s: *mut Shown = shown()
     unsafe {
-        fired(s, pageview.change((*s).v, node, appctl.value(a, node)))
-    }
-}
-
-fn chosen(a: *mut app.App, node: usize) {
-    let s: *mut Shown = shown()
-    unsafe {
-        fired(s, pageview.change((*s).v, node, appctl.selected(a, node) as i64))
+        if pagefields.has(&(*s).fields, node) {
+            fired(s, pageview.change_text((*s).v, node, app.text(a, node)))
+        }
     }
 }
 
@@ -221,10 +224,16 @@ fn put(ud: u64, e: *pagehost.Elem) -> usize {
                 let paint: fn(*mut scene.Scene, usize, str) = (*e).picture
                 paint(app.app_scene(a), id, (*e).text)
             }
+        } else if kind == pagehost.E_IMAGE {
+            id = pageimages.place(&(*s).images, a, (*e).text)
+        } else if kind == pagehost.E_ENTRY || kind == pagehost.E_SECRET {
+            id = pagefields.place(&(*s).fields, a, pagehost.state_key((*e).state), (*e).text, (*e).input, kind == pagehost.E_SECRET)
         } else if kind == pagehost.E_METER {
             id = meter(a, (*e).value)
         } else {
-            id = control(a, e)
+            let make: fn(u64, *pagehost.Elem, fn(u64, usize, i64)) -> usize = pageview.controls((*s).v).make
+            id = make(a as u64, e, changed)
+            if id == pagehost.NO_NODE { id = app.NONE }
         }
         elapp.classes(a, id, (*e).classes)
         if id == app.NONE {
@@ -249,45 +258,10 @@ fn meter(a: *mut app.App, percent: i64) -> usize {
     return id
 }
 
-fn control(a: *mut app.App, e: *pagehost.Elem) -> usize {
+// A control the program changed: the same report for every kind.
+fn changed(a: u64, node: usize, n: i64) {
+    let s: *mut Shown = shown()
     unsafe {
-        let kind: u32 = (*e).kind
-        let label: str = (*e).text
-        if kind == pagehost.E_CHECK {
-            return appctl.checkbox(a, label, (*e).on, switched)
-        }
-        if kind == pagehost.E_TOGGLE {
-            return appctl.toggle(a, label, (*e).on, switched)
-        }
-        if kind == pagehost.E_RADIO {
-            return appctl.radio(a, group_of((*e).group), label, (*e).on, switched)
-        }
-        if kind == pagehost.E_SLIDER {
-            return appctl.slider(a, label, (*e).lo, (*e).hi, (*e).value, slid)
-        }
-        if kind == pagehost.E_SPIN {
-            return appctl.spinbox(a, label, (*e).lo, (*e).hi, SPIN_STEP, (*e).value, slid)
-        }
-        let id: usize = appctl.dropdown(a, label, chosen)
-        if id == appctl.NONE {
-            return app.NONE
-        }
-        for i in 0..((*e).n_options as usize) {
-            let added: bool = appctl.dropdown_add(a, id, (*e).options[i])
-        }
-        appctl.set_selected(a, id, (*e).value as usize)
-        app.set_width(a, id, SELECT_WIDTH)
-        return id
-    }
-}
-
-// The radios of one state form one group.
-fn group_of(state: str) -> usize {
-    unsafe {
-        var h: usize = 1
-        for i in 0..state.n {
-            h = (h * 31 + (*((state.p as u64 + i as u64) as *mut u8)) as usize) % 1000003
-        }
-        return h
+        fired(s, pageview.change((*s).v, node, n))
     }
 }

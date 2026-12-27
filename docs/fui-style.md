@@ -88,6 +88,8 @@ pageapp.watch(a, "app.page")            // saving the file changes the window
 | `.a.b` | a box with classes; `.a.{name}` takes a class from a value, `.on?(flag)` adds it when true |
 | `"Text {value}"`, `~key` | a text; a message key of the catalog named by `messages "file.opmsg"` |
 | `button`, `text`, `svg`, `photo`, `meter` | elements; their value follows the classes: `svg.sign ICON`, `photo asset("a.jpg")`, `meter 60` |
+| `entry`, `password` | a one-line text field on a text state: `entry name "hint"`; typing writes the state (and fires `@name`) |
+| `image` | pixels the program draws: `image "name"` shows what `pageapp.image(a, "name", img, w, h)` registered |
 | `check`, `toggle`, `radio`, `slider`, `spin`, `select` | the standard controls: `check flag "label"`, `radio state "value" "label"`, `slider state 0 100 "name"`, `select state "name" "a" "b"` |
 | `@name(value)` | what a button or control does: an `on` name, or `set(state, value)` / `flip(state)` |
 | `if` / `else`, `each x in list`, `each i, x in [..]` | conditions and lists; `list name(fields) = []` is filled by the program |
@@ -103,7 +105,13 @@ pageapp.watch(a, "app.page")            // saving the file changes the window
   catalogs are read at build time.
 - **Keyboard and names**: only a button or a control takes `@`; its text is its accessible name.
 - **Without `fui.app`**: implement `pagehost.Host` (`put`, `close`), or use `pagebare` on a bare scene.
-- **Limits**: one page per window, the page owns the window's content, no text field element yet.
+- **Size**: the standard controls come with `pagewidgets`, which the generated module imports only when the page has one. A
+  program that uses `pageview.create` itself calls `pagewidgets.install(v)`; the first control added by a live reload needs a
+  rebuild.
+- **Text fields** are those of `fui.app` (selection, clipboard, input method, screen reader). A rebuild or a reload keeps
+  text, caret, selection, undo and focus: a field is found again by its state, so give two fields two states. At most 16.
+  The page app uses `app.on_edit`, so a program with a page must not set it itself.
+- **Limits**: one page per window, the page owns the window's content.
 
 Text and `svg` with `currentColor` take their `color` from the sheet, a photo fills its box (`object-fit: cover`). As in HTML, a
 transparent layer over the page takes the pointer: keep it as small as what it shows (`align-self: flex-end`). Examples:

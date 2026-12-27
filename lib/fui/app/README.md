@@ -23,6 +23,7 @@ tools/doc/fui_controls.spec.
 | app_tables | per-node tables: click handler, text length, wrapped flag |
 | app_fields | which text slot has the focus or lies under a point |
 | app_field_flags | secret, keyboard "Next", focus, invalid |
+| `app_field_keep.fi` | a text field that survives `reset_content` |
 | app_entry | creating text fields and text areas |
 | app_area | height of text areas, growing areas |
 | app_entry_draw | painting a text field |
