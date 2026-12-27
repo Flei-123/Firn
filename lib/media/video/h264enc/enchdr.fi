@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MPL-2.0
+// Parameter sets and slice headers: Constrained Baseline, CAVLC, one reference picture, output
+// order = coding order, deblocking off, BT.709 limited range.
+import std.rt
+import cast.nal
+import media.video.h264enc.encbits
+import media.video.h264enc.encstate
+
+export { write_headers, write_aud, slice_header, FRAME_NUM_BITS }
+
+const FRAME_NUM_BITS: u32 = 8
+const PROFILE_BASELINE: u32 = 66
+const CONSTRAINED: u32 = 192
+const PIC_INIT_QP: i32 = 26
+const NAL_AUD: u32 = 9
+const BT709: u32 = 1
+const HEADER_CAP: usize = 128
+
+struct Level {
+    idc: u32,
+    frame_mbs: usize,
+    mbs_per_second: usize,
+}
+
+static LEVELS: [Level; 7] = [
+    Level { idc: 30, frame_mbs: 1620, mbs_per_second: 40500 },
+    Level { idc: 31, frame_mbs: 3600, mbs_per_second: 108000 },
+    Level { idc: 40, frame_mbs: 8192, mbs_per_second: 245760 },
+    Level { idc: 42, frame_mbs: 8704, mbs_per_second: 522240 },
+    Level { idc: 50, frame_mbs: 22080, mbs_per_second: 589824 },
+    Level { idc: 51, frame_mbs: 36864, mbs_per_second: 983040 },
+    Level { idc: 52, frame_mbs: 36864, mbs_per_second: 2073600 },
+]
+
+fn level_for(mbs: usize, fps: usize) -> u32 {
+    var i: usize = 0
+    while i < 7 {
+        if mbs <= LEVELS[i].frame_mbs && mbs * fps <= LEVELS[i].mbs_per_second { return LEVELS[i].idc }
+        i = i + 1
+    }
+    return 52 as u32
+}
+
+fn write_vui(b: *mut encbits.Bits, fps: u32) {
+    encbits.put(b, 0 as u32, 2 as u32)
+    encbits.put1(b, 1 as u32)
+    encbits.put(b, 5 as u32, 3 as u32)
+    encbits.put1(b, 0 as u32)
+    encbits.put1(b, 1 as u32)
+    encbits.put(b, BT709, 8 as u32)
+    encbits.put(b, BT709, 8 as u32)
+    encbits.put(b, BT709, 8 as u32)
+    encbits.put1(b, 0 as u32)
+    encbits.put1(b, 1 as u32)
+    encbits.put(b, 1 as u32, 32 as u32)
+    encbits.put(b, fps * 2 as u32, 32 as u32)
+    encbits.put1(b, 0 as u32)
+    encbits.put(b, 0 as u32, 3 as u32)
+    // bitstream_restriction: no reordering, one frame held; without it decoders may buffer pictures.
+    encbits.put1(b, 1 as u32)
+    encbits.put1(b, 1 as u32)
+    encbits.ue(b, 0 as u32)
+    encbits.ue(b, 0 as u32)
+    encbits.ue(b, 11 as u32)
+    encbits.ue(b, 11 as u32)
+    encbits.ue(b, 0 as u32)
+    encbits.ue(b, 1 as u32)
+}
+
+fn write_sps(e: *mut encstate.Enc, b: *mut encbits.Bits) {
+    unsafe {
+        encbits.put(b, PROFILE_BASELINE, 8 as u32)
+        encbits.put(b, CONSTRAINED, 8 as u32)
+        encbits.put(b, level_for((*e).mbw * (*e).mbh, (*e).fps as usize), 8 as u32)
+        encbits.ue(b, 0 as u32)
+        encbits.ue(b, FRAME_NUM_BITS - 4 as u32)
+        encbits.ue(b, 2 as u32)
+        encbits.ue(b, 1 as u32)
+        encbits.put1(b, 0 as u32)
+        encbits.ue(b, ((*e).mbw - 1) as u32)
+        encbits.ue(b, ((*e).mbh - 1) as u32)
+        encbits.put1(b, 1 as u32)
+        encbits.put1(b, 1 as u32)
+        let right: u32 = (((*e).pw - (*e).w) / 2) as u32
+        let bottom: u32 = (((*e).ph - (*e).h) / 2) as u32
+        if (right | bottom) != 0 as u32 {
+            encbits.put1(b, 1 as u32)
+            encbits.ue(b, 0 as u32)
+            encbits.ue(b, right)
+            encbits.ue(b, 0 as u32)
+            encbits.ue(b, bottom)
+        } else {
+            encbits.put1(b, 0 as u32)
+        }
+        encbits.put1(b, 1 as u32)
+        write_vui(b, (*e).fps)
+        encbits.trailing(b)
+    }
+}
+
+fn write_pps(b: *mut encbits.Bits) {
+    encbits.ue(b, 0 as u32)
+    encbits.ue(b, 0 as u32)
+    encbits.put(b, 0 as u32, 2 as u32)
+    encbits.ue(b, 0 as u32)
+    encbits.ue(b, 0 as u32)
+    encbits.ue(b, 0 as u32)
+    encbits.put(b, 0 as u32, 3 as u32)
+    encbits.se(b, 0)
+    encbits.se(b, 0)
+    encbits.se(b, 0)
+    // deblocking control present, constrained intra off, no redundant pictures
+    encbits.put(b, 4 as u32, 3 as u32)
+    encbits.trailing(b)
+}
+
+fn write_headers(e: *mut encstate.Enc, out: *mut rt.Buf) {
+    var mem: [u8; 128] = [0 as u8; 128]
+    unsafe {
+        let p: u64 = (&mem[0]) as u64
+        var sps: encbits.Bits = encbits.bits_new(p)
+        write_sps(e, &sps)
+        nal.nal_write(out, 3 as u32, nal.NAL_SPS, p, sps.n)
+        var pps: encbits.Bits = encbits.bits_new(p)
+        write_pps(&pps)
+        nal.nal_write(out, 3 as u32, nal.NAL_PPS, p, pps.n)
+    }
+}
+
+fn write_aud(out: *mut rt.Buf) {
+    var any_type: [u8; 1] = [240 as u8]
+    unsafe { nal.nal_write(out, 0 as u32, NAL_AUD, (&any_type[0]) as u64, 1) }
+}
+
+fn slice_header(e: *mut encstate.Enc, s: *mut encstate.Slice) {
+    unsafe {
+        let b: *mut encbits.Bits = &(*s).bits
+        encbits.ue(b, ((*s).row0 * (*e).mbw) as u32)
+        if (*e).idr {
+            encbits.ue(b, 7 as u32)
+        } else {
+            encbits.ue(b, 5 as u32)
+        }
+        encbits.ue(b, 0 as u32)
+        encbits.put(b, (*e).frame_num, FRAME_NUM_BITS)
+        if (*e).idr {
+            encbits.ue(b, (*e).idr_id)
+            encbits.put(b, 0 as u32, 2 as u32)
+        } else {
+            encbits.put(b, 0 as u32, 3 as u32)
+        }
+        encbits.se(b, (*e).qp as i32 - PIC_INIT_QP)
+        encbits.ue(b, 1 as u32)
+    }
+}

@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MPL-2.0
+// Forward 4x4 transform, quantiser and the reconstruction of the decoder, two neighbouring
+// blocks per call. A block is 16 i16 in raster order (32 bytes).
+import std.rt
+import std.simd
+
+export { fwd_pair, quant_block, dequant_block, add_pair, copy_pair, is_zero_block }
+
+// Arithmetic shift right of i16 lanes: the instruction set of `__v128_*` only has the logical one.
+fn sra1(x: v128, top: v128, half: v128) -> v128 {
+    return __v128_sub16(__v128_srl16(__v128_xor(x, top), 1), half)
+}
+
+fn sign16(x: v128, one: v128) -> v128 {
+    return __v128_mulhi16(x, one)
+}
+
+fn splat16(v: u64) -> v128 {
+    let w: u64 = v | (v << 16) | (v << 32) | (v << 48)
+    return __v128_from_u64(w, w)
+}
+
+fn load8(p: u64) -> v128 {
+    return __v128_from_u64(rt.ld64(p, 0), 0)
+}
+
+fn diff_row(src: u64, pred: u64, zero: v128) -> v128 {
+    return __v128_sub16(__v128_unpacklo8(load8(src), zero), __v128_unpacklo8(load8(pred), zero))
+}
+
+// src - pred of an 8x4 area, transformed; block 0 goes to out, block 1 to out + 32.
+fn fwd_pair(src: u64, ss: u64, pred: u64, ps: u64, out: u64) {
+    let zero: v128 = __v128_zero()
+    let r0: v128 = diff_row(src, pred, zero)
+    let r1: v128 = diff_row(src + ss, pred + ps, zero)
+    let r2: v128 = diff_row(src + 2 * ss, pred + 2 * ps, zero)
+    let r3: v128 = diff_row(src + 3 * ss, pred + 3 * ps, zero)
+
+    let s03: v128 = __v128_add16(r0, r3)
+    let d03: v128 = __v128_sub16(r0, r3)
+    let s12: v128 = __v128_add16(r1, r2)
+    let d12: v128 = __v128_sub16(r1, r2)
+    let a0: v128 = __v128_add16(s03, s12)
+    let a1: v128 = __v128_add16(__v128_add16(d03, d03), d12)
+    let a2: v128 = __v128_sub16(s03, s12)
+    let a3: v128 = __v128_sub16(d03, __v128_add16(d12, d12))
+
+    let t0: v128 = __v128_unpacklo16(a0, a1)
+    let t1: v128 = __v128_unpackhi16(a0, a1)
+    let t2: v128 = __v128_unpacklo16(a2, a3)
+    let t3: v128 = __v128_unpackhi16(a2, a3)
+    let u0: v128 = __v128_unpacklo32(t0, t2)
+    let u1: v128 = __v128_unpackhi32(t0, t2)
+    let u2: v128 = __v128_unpacklo32(t1, t3)
+    let u3: v128 = __v128_unpackhi32(t1, t3)
+    let c0: v128 = __v128_unpacklo64(u0, u2)
+    let c1: v128 = __v128_unpackhi64(u0, u2)
+    let c2: v128 = __v128_unpacklo64(u1, u3)
+    let c3: v128 = __v128_unpackhi64(u1, u3)
+
+    let e03: v128 = __v128_add16(c0, c3)
+    let f03: v128 = __v128_sub16(c0, c3)
+    let e12: v128 = __v128_add16(c1, c2)
+    let f12: v128 = __v128_sub16(c1, c2)
+    store_transposed(__v128_add16(e03, e12), __v128_add16(__v128_add16(f03, f03), f12), __v128_sub16(e03, e12), __v128_sub16(f03, __v128_add16(f12, f12)), out)
+}
+
+// Columns k0..k3 of two blocks side by side -> two raster blocks.
+fn store_transposed(k0: v128, k1: v128, k2: v128, k3: v128, out: u64) {
+    let t0: v128 = __v128_unpacklo16(k0, k1)
+    let t1: v128 = __v128_unpackhi16(k0, k1)
+    let t2: v128 = __v128_unpacklo16(k2, k3)
+    let t3: v128 = __v128_unpackhi16(k2, k3)
+    simd.st(out, __v128_unpacklo32(t0, t2))
+    simd.st(out + 16, __v128_unpackhi32(t0, t2))
+    simd.st(out + 32, __v128_unpacklo32(t1, t3))
+    simd.st(out + 48, __v128_unpackhi32(t1, t3))
+}
+
+fn quant8(c: v128, mf: u64, bias: u64, one: v128, zero: v128) -> v128 {
+    let mag: v128 = __v128_maxi16(c, __v128_sub16(zero, c))
+    let q: v128 = __v128_mulhi16(__v128_add16(mag, simd.ld(bias)), simd.ld(mf))
+    let s: v128 = sign16(c, one)
+    return __v128_sub16(__v128_xor(q, s), s)
+}
+
+// Bit i of the result is set when raster coefficient i is not zero.
+fn quant_block(coef: u64, level: u64, mf: u64, bias: u64) -> u32 {
+    let zero: v128 = __v128_zero()
+    let one: v128 = splat16(1)
+    let lo: v128 = quant8(simd.ld(coef), mf, bias, one, zero)
+    let hi: v128 = quant8(simd.ld(coef + 16), mf + 16, bias + 16, one, zero)
+    simd.st(level, lo)
+    simd.st(level + 16, hi)
+    return __v128_movemask8(__v128_packs16(__v128_cmpeq16(lo, zero), __v128_cmpeq16(hi, zero))) ^ 65535 as u32
+}
+
+fn dequant_block(level: u64, coef: u64, dq: u64) {
+    simd.st(coef, __v128_mullo16(simd.ld(level), simd.ld(dq)))
+    simd.st(coef + 16, __v128_mullo16(simd.ld(level + 16), simd.ld(dq + 16)))
+}
+
+fn is_zero_block(coef: u64) -> bool {
+    return (rt.ld64(coef, 0) | rt.ld64(coef, 1) | rt.ld64(coef, 2) | rt.ld64(coef, 3)) == 0
+}
+
+fn round6(x: v128, bias: v128, off: v128) -> v128 {
+    return __v128_sub16(__v128_srl16(__v128_add16(x, bias), 6), off)
+}
+
+fn add_row(dst: u64, pred: u64, res: v128, zero: v128) {
+    let sum: v128 = __v128_add16(__v128_unpacklo8(load8(pred), zero), res)
+    rt.st64(dst, 0, __v128_get_u64(__v128_packus16(sum, sum), 0))
+}
+
+// Inverse transform of two blocks added to pred (8x4), written to dst.
+fn add_pair(coef: u64, pred: u64, ps: u64, dst: u64, ds: u64) {
+    let zero: v128 = __v128_zero()
+    let top: v128 = splat16(32768)
+    let half: v128 = splat16(16384)
+    let a0: v128 = simd.ld(coef)
+    let a1: v128 = simd.ld(coef + 16)
+    let b0: v128 = simd.ld(coef + 32)
+    let b1: v128 = simd.ld(coef + 48)
+
+    // rows of both blocks -> columns
+    let r0: v128 = __v128_unpacklo64(a0, b0)
+    let r1: v128 = __v128_unpackhi64(a0, b0)
+    let r2: v128 = __v128_unpacklo64(a1, b1)
+    let r3: v128 = __v128_unpackhi64(a1, b1)
+    let t0: v128 = __v128_unpacklo16(r0, r1)
+    let t1: v128 = __v128_unpackhi16(r0, r1)
+    let t2: v128 = __v128_unpacklo16(r2, r3)
+    let t3: v128 = __v128_unpackhi16(r2, r3)
+    let u0: v128 = __v128_unpacklo32(t0, t2)
+    let u1: v128 = __v128_unpackhi32(t0, t2)
+    let u2: v128 = __v128_unpacklo32(t1, t3)
+    let u3: v128 = __v128_unpackhi32(t1, t3)
+    let c0: v128 = __v128_unpacklo64(u0, u2)
+    let c1: v128 = __v128_unpackhi64(u0, u2)
+    let c2: v128 = __v128_unpacklo64(u1, u3)
+    let c3: v128 = __v128_unpackhi64(u1, u3)
+
+    let e0: v128 = __v128_add16(c0, c2)
+    let e1: v128 = __v128_sub16(c0, c2)
+    let e2: v128 = __v128_sub16(sra1(c1, top, half), c3)
+    let e3: v128 = __v128_add16(c1, sra1(c3, top, half))
+    let f0: v128 = __v128_add16(e0, e3)
+    let f1: v128 = __v128_add16(e1, e2)
+    let f2: v128 = __v128_sub16(e1, e2)
+    let f3: v128 = __v128_sub16(e0, e3)
+
+    // back to rows
+    let g0: v128 = __v128_unpacklo16(f0, f1)
+    let g1: v128 = __v128_unpackhi16(f0, f1)
+    let g2: v128 = __v128_unpacklo16(f2, f3)
+    let g3: v128 = __v128_unpackhi16(f2, f3)
+    let h0: v128 = __v128_unpacklo32(g0, g2)
+    let h1: v128 = __v128_unpackhi32(g0, g2)
+    let h2: v128 = __v128_unpacklo32(g1, g3)
+    let h3: v128 = __v128_unpackhi32(g1, g3)
+    let w0: v128 = __v128_unpacklo64(h0, h2)
+    let w1: v128 = __v128_unpackhi64(h0, h2)
+    let w2: v128 = __v128_unpacklo64(h1, h3)
+    let w3: v128 = __v128_unpackhi64(h1, h3)
+
+    let m0: v128 = __v128_add16(w0, w2)
+    let m1: v128 = __v128_sub16(w0, w2)
+    let m2: v128 = __v128_sub16(sra1(w1, top, half), w3)
+    let m3: v128 = __v128_add16(w1, sra1(w3, top, half))
+    let bias: v128 = splat16(32800)
+    let off: v128 = splat16(512)
+    add_row(dst, pred, round6(__v128_add16(m0, m3), bias, off), zero)
+    add_row(dst + ds, pred + ps, round6(__v128_add16(m1, m2), bias, off), zero)
+    add_row(dst + 2 * ds, pred + 2 * ps, round6(__v128_sub16(m1, m2), bias, off), zero)
+    add_row(dst + 3 * ds, pred + 3 * ps, round6(__v128_sub16(m0, m3), bias, off), zero)
+}
+
+fn copy_pair(pred: u64, ps: u64, dst: u64, ds: u64) {
+    rt.st64(dst, 0, rt.ld64(pred, 0))
+    rt.st64(dst + ds, 0, rt.ld64(pred + ps, 0))
+    rt.st64(dst + 2 * ds, 0, rt.ld64(pred + 2 * ps, 0))
+    rt.st64(dst + 3 * ds, 0, rt.ld64(pred + 3 * ps, 0))
+}

@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MPL-2.0
+// State of one encoder: picture planes, per macroblock maps and slice contexts.
+//
+// Two pictures of each kind are kept. `cur`/`old` are the source as YUV, `rec`/`ref` what the
+// decoder shows. After a frame they swap, so a buffer is stale only where the macroblock changed
+// one frame ago; F_SRC_STALE / F_REC_STALE mark those and only those are copied.
+import std.rt
+import media.video.h264enc.encmem
+import media.video.h264enc.enctab
+import media.video.h264enc.encbits
+
+export {
+    Enc, Planes, Slice,
+    F_CHANGED, F_SRC_STALE, F_REC_STALE, F_REFINE,
+    K_STATIC, K_COPY, K_INTER, K_INTRA,
+    T_INTER, T_I16, T_I4,
+    MAX_GLOBAL, MB_BITS_BYTES,
+    state_new, state_free, planes_swap, slice_of_row, mb_of,
+    flag_get, flag_set, flag_clear, map8, set8, mv_x, mv_y, set_mv, plan_x, plan_y, plan_set, plan_kind, plan_cost,
+}
+
+const F_CHANGED: u8 = 1
+const F_SRC_STALE: u8 = 2
+const F_REC_STALE: u8 = 4
+const F_REFINE: u8 = 8
+
+// What the analysis found for a macroblock.
+const K_STATIC: u32 = 0
+const K_COPY: u32 = 1
+const K_INTER: u32 = 2
+const K_INTRA: u32 = 3
+
+const T_INTER: u8 = 1
+const T_I16: u8 = 2
+const T_I4: u8 = 3
+
+const MAX_GLOBAL: usize = 6
+const MB_BITS_BYTES: usize = 1536
+const SLICE_HEAD_BYTES: usize = 64
+const PLAN_BYTES: usize = 12
+const NZ_BYTES: usize = 24
+const NEVER_CODED_QP: u8 = 51
+
+struct Planes {
+    y: rt.Buf,
+    u: rt.Buf,
+    v: rt.Buf,
+}
+
+struct Slice {
+    bits: encbits.Bits,
+    row0: usize,
+    row1: usize,
+    skip: u32,
+    qp: u32,
+    scratch: rt.Buf,
+}
+
+struct Enc {
+    w: usize,
+    h: usize,
+    pw: usize,
+    ph: usize,
+    mbw: usize,
+    mbh: usize,
+    fps: u32,
+    tab: enctab.QTab,
+    pix: rt.Buf,
+    cur: Planes,
+    old: Planes,
+    rec: Planes,
+    ref: Planes,
+    flags: rt.Buf,
+    age: rt.Buf,
+    qpmap: rt.Buf,
+    kinds: rt.Buf,
+    nz: rt.Buf,
+    modes: rt.Buf,
+    mv: rt.Buf,
+    plan: rt.Buf,
+    bitmem: rt.Buf,
+    slices: [Slice; 16],
+    nslices: usize,
+    rows_per_slice: usize,
+    gx: [i32; 6],
+    gy: [i32; 6],
+    nglobal: usize,
+    hashes: rt.Buf,
+    old_hashes: rt.Buf,
+    jobs: u64,
+    in_pix: u64,
+    in_stride: usize,
+    in_fmt: u32,
+    idr: bool,
+    want_idr: bool,
+    started: bool,
+    frame_num: u32,
+    idr_id: u32,
+    qp: u32,
+    refine_qp: u32,
+    changed: usize,
+}
+
+fn zeroed(n: usize, fill: u8) -> rt.Buf {
+    var b: rt.Buf = rt.buf_new()
+    rt.buf_reserve_or_die(&b, n)
+    rt.buf_set_len(&b, n)
+    rt.mem_set(b.ptr, fill, n)
+    return b
+}
+
+fn planes_new(pw: usize, ph: usize) -> Planes {
+    return Planes { y: zeroed(pw * ph, 16 as u8), u: zeroed(pw * ph / 4, 128 as u8), v: zeroed(pw * ph / 4, 128 as u8) }
+}
+
+fn planes_free(p: *mut Planes) {
+    unsafe {
+        rt.buf_free(&(*p).y)
+        rt.buf_free(&(*p).u)
+        rt.buf_free(&(*p).v)
+    }
+}
+
+fn planes_swap(a: *mut Planes, b: *mut Planes) {
+    unsafe {
+        rt.buf_swap(&(*a).y, &(*b).y)
+        rt.buf_swap(&(*a).u, &(*b).u)
+        rt.buf_swap(&(*a).v, &(*b).v)
+    }
+}
+
+fn empty_slice() -> Slice {
+    return Slice { bits: encbits.bits_new(0), row0: 0, row1: 0, skip: 0 as u32, qp: 0 as u32, scratch: rt.buf_new() }
+}
+
+const HASH_STRIPS: usize = 8
+const SCRATCH_BYTES: usize = 4096
+const MAX_SLICES: usize = 16
+
+fn state_new(width: usize, height: usize, fps: u32) -> Enc {
+    let w: usize = (width + 1) & ~1
+    let h: usize = (height + 1) & ~1
+    let pw: usize = (w + 15) & ~15
+    let ph: usize = (h + 15) & ~15
+    let mbs: usize = pw / 16 * (ph / 16)
+    var e: Enc = Enc {
+        w: w, h: h, pw: pw, ph: ph, mbw: pw / 16, mbh: ph / 16, fps: fps,
+        tab: enctab.qtab_new(), pix: zeroed(pw * ph * 4, 0 as u8),
+        cur: planes_new(pw, ph), old: planes_new(pw, ph), rec: planes_new(pw, ph), ref: planes_new(pw, ph),
+        flags: zeroed(mbs, 0 as u8), age: zeroed(mbs, 0 as u8), qpmap: zeroed(mbs, NEVER_CODED_QP),
+        kinds: zeroed(mbs, 0 as u8), nz: zeroed(mbs * NZ_BYTES, 0 as u8), modes: zeroed(mbs * 16, 2 as u8),
+        mv: zeroed(mbs * 4, 0 as u8), plan: zeroed(mbs * PLAN_BYTES, 0 as u8), bitmem: rt.buf_new(),
+        slices: [empty_slice(); 16], nslices: 0, rows_per_slice: 0,
+        gx: [0; 6], gy: [0; 6], nglobal: 0,
+        hashes: zeroed(ph * HASH_STRIPS * 8, 0 as u8), old_hashes: zeroed(ph * HASH_STRIPS * 8, 0 as u8),
+        jobs: 0, in_pix: 0, in_stride: 0, in_fmt: 0 as u32,
+        idr: true, want_idr: true, started: false, frame_num: 0 as u32, idr_id: 0 as u32,
+        qp: 26 as u32, refine_qp: 18 as u32, changed: 0,
+    }
+    layout_slices(&e)
+    return e
+}
+
+// Slices are the unit of parallel work and of loss; fewer than 4 rows each would cost prediction.
+fn layout_slices(e: *mut Enc) {
+    unsafe {
+        var n: usize = (*e).mbh / 4
+        if n < 1 { n = 1 }
+        if n > MAX_SLICES { n = MAX_SLICES }
+        (*e).rows_per_slice = ((*e).mbh + n - 1) / n
+        (*e).nslices = ((*e).mbh + (*e).rows_per_slice - 1) / (*e).rows_per_slice
+        let bytes: usize = (*e).rows_per_slice * (*e).mbw * MB_BITS_BYTES + SLICE_HEAD_BYTES
+        rt.buf_reserve_or_die(&(*e).bitmem, bytes * (*e).nslices)
+        var i: usize = 0
+        while i < (*e).nslices {
+            (*e).slices[i].row0 = i * (*e).rows_per_slice
+            var last: usize = (i + 1) * (*e).rows_per_slice
+            if last > (*e).mbh { last = (*e).mbh }
+            (*e).slices[i].row1 = last
+            (*e).slices[i].bits = encbits.bits_new((*e).bitmem.ptr + (i * bytes) as u64)
+            (*e).slices[i].scratch = zeroed(SCRATCH_BYTES, 0 as u8)
+            i = i + 1
+        }
+    }
+}
+
+fn state_free(e: *mut Enc) {
+    unsafe {
+        enctab.qtab_free(&(*e).tab)
+        planes_free(&(*e).cur)
+        planes_free(&(*e).old)
+        planes_free(&(*e).rec)
+        planes_free(&(*e).ref)
+        rt.buf_free(&(*e).pix)
+        rt.buf_free(&(*e).flags)
+        rt.buf_free(&(*e).age)
+        rt.buf_free(&(*e).qpmap)
+        rt.buf_free(&(*e).kinds)
+        rt.buf_free(&(*e).nz)
+        rt.buf_free(&(*e).modes)
+        rt.buf_free(&(*e).mv)
+        rt.buf_free(&(*e).plan)
+        rt.buf_free(&(*e).bitmem)
+        rt.buf_free(&(*e).hashes)
+        rt.buf_free(&(*e).old_hashes)
+        var i: usize = 0
+        while i < (*e).nslices {
+            rt.buf_free(&(*e).slices[i].scratch)
+            i = i + 1
+        }
+    }
+}
+
+fn slice_of_row(e: *mut Enc, row: usize) -> usize {
+    unsafe { return row / (*e).rows_per_slice }
+}
+
+fn mb_of(e: *mut Enc, mbx: usize, mby: usize) -> usize {
+    unsafe { return mby * (*e).mbw + mbx }
+}
+
+fn map8(b: *mut rt.Buf, i: usize) -> u32 {
+    unsafe { return rt.ld8((*b).ptr, i) as u32 }
+}
+
+fn set8(b: *mut rt.Buf, i: usize, v: u32) {
+    unsafe { rt.st8((*b).ptr, i, v as u8) }
+}
+
+fn flag_get(e: *mut Enc, mb: usize, f: u8) -> bool {
+    unsafe { return (rt.ld8((*e).flags.ptr, mb) & f) != 0 as u8 }
+}
+
+fn flag_set(e: *mut Enc, mb: usize, f: u8) {
+    unsafe { rt.st8((*e).flags.ptr, mb, rt.ld8((*e).flags.ptr, mb) | f) }
+}
+
+fn flag_clear(e: *mut Enc, mb: usize, f: u8) {
+    unsafe { rt.st8((*e).flags.ptr, mb, rt.ld8((*e).flags.ptr, mb) & (255 as u8 ^ f)) }
+}
+
+fn mv_x(e: *mut Enc, mb: usize) -> i32 {
+    unsafe { return encmem.load_s16((*e).mv.ptr, mb * 2) }
+}
+
+fn mv_y(e: *mut Enc, mb: usize) -> i32 {
+    unsafe { return encmem.load_s16((*e).mv.ptr, mb * 2 + 1) }
+}
+
+fn set_mv(e: *mut Enc, mb: usize, x: i32, y: i32) {
+    unsafe {
+        encmem.store_s16((*e).mv.ptr, mb * 2, x)
+        encmem.store_s16((*e).mv.ptr, mb * 2 + 1, y)
+    }
+}
+
+// Plan entry: kind u32, vector 2 x i16, cost u32.
+fn plan_set(e: *mut Enc, mb: usize, kind: u32, x: i32, y: i32, cost: u32) {
+    unsafe {
+        let p: u64 = (*e).plan.ptr + (mb * PLAN_BYTES) as u64
+        rt.st32(p, 0, kind)
+        encmem.store_s16(p, 2, x)
+        encmem.store_s16(p, 3, y)
+        rt.st32(p, 2, cost)
+    }
+}
+
+fn plan_kind(e: *mut Enc, mb: usize) -> u32 {
+    unsafe { return rt.ld32((*e).plan.ptr, mb * PLAN_BYTES / 4) }
+}
+
+fn plan_x(e: *mut Enc, mb: usize) -> i32 {
+    unsafe { return encmem.load_s16((*e).plan.ptr, mb * PLAN_BYTES / 2 + 2) }
+}
+
+fn plan_y(e: *mut Enc, mb: usize) -> i32 {
+    unsafe { return encmem.load_s16((*e).plan.ptr, mb * PLAN_BYTES / 2 + 3) }
+}
+
+fn plan_cost(e: *mut Enc, mb: usize) -> u32 {
+    unsafe { return rt.ld32((*e).plan.ptr, mb * PLAN_BYTES / 4 + 2) }
+}

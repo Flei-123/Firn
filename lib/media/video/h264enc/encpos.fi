@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MPL-2.0
+// Position of one macroblock and the syntax and chroma steps all macroblock types share.
+import std.rt
+import media.video.h264enc.enctab
+import media.video.h264enc.encbits
+import media.video.h264enc.encintra
+import media.video.h264enc.encresid
+import media.video.h264enc.encstate
+
+export {
+    Mb, Choice, CHROMA_DC_MODE,
+    locate, write_skip_run, write_qp_delta, mark, chroma_both, rebuild_chroma, predict_chroma, intra_type_offset,
+}
+
+const P_INTRA_OFFSET: u32 = 5
+const CHROMA_DC_MODE: u32 = 0
+
+// Everything about the position that the syntax and the prediction need.
+struct Mb {
+    x: usize,
+    y: usize,
+    i: usize,
+    left: bool,
+    top: bool,
+    m: u64,
+    nz: u64,
+    nzrow: u64,
+    luma: encresid.Target,
+    u: encresid.Target,
+    v: encresid.Target,
+}
+
+fn locate(e: *mut encstate.Enc, s: *mut encstate.Slice, x: usize, y: usize) -> Mb {
+    unsafe {
+        let i: usize = y * (*e).mbw + x
+        let ys: u64 = (*e).pw as u64
+        let cs: u64 = ys / 2
+        let oy: u64 = y as u64 * 16 * ys + x as u64 * 16
+        let oc: u64 = y as u64 * 8 * cs + x as u64 * 8
+        let m: u64 = (*s).scratch.ptr
+        return Mb {
+            x: x, y: y, i: i, left: x > 0, top: y > (*s).row0, m: m,
+            nz: (*e).nz.ptr + (i * 24) as u64, nzrow: ((*e).mbw * 24) as u64,
+            luma: encresid.Target { src: (*e).cur.y.ptr + oy, pred: m, dst: (*e).rec.y.ptr + oy, ss: ys, ps: 16, ds: ys },
+            u: encresid.Target { src: (*e).cur.u.ptr + oc, pred: m + encresid.S_PRED_U, dst: (*e).rec.u.ptr + oc, ss: cs, ps: 8, ds: cs },
+            v: encresid.Target { src: (*e).cur.v.ptr + oc, pred: m + encresid.S_PRED_V, dst: (*e).rec.v.ptr + oc, ss: cs, ps: 8, ds: cs },
+        }
+    }
+}
+
+fn write_skip_run(e: *mut encstate.Enc, s: *mut encstate.Slice) {
+    unsafe {
+        if (*e).idr { return }
+        encbits.ue(&(*s).bits, (*s).skip)
+        (*s).skip = 0 as u32
+    }
+}
+
+fn write_qp_delta(s: *mut encstate.Slice, qp: u32) {
+    unsafe {
+        encbits.se(&(*s).bits, qp as i32 - (*s).qp as i32)
+        (*s).qp = qp
+    }
+}
+
+fn mark(e: *mut encstate.Enc, b: *mut Mb, kind: u8, x: i32, y: i32) {
+    unsafe {
+        encstate.set8(&(*e).kinds, (*b).i, kind as u32)
+        encstate.set_mv(e, (*b).i, x, y)
+        if kind != encstate.T_I4 { rt.mem_set((*e).modes.ptr + ((*b).i * 16) as u64, encintra.I4_DC as u8, 16) }
+    }
+}
+
+fn chroma_both(e: *mut encstate.Enc, b: *mut Mb, qp: u32, intra: bool) -> u32 {
+    unsafe {
+        let cq: u32 = enctab.chroma_qp(qp)
+        let mf: u64 = enctab.qt_mf(&(*e).tab, cq)
+        var bias: u64 = enctab.qt_bias_inter(&(*e).tab, cq)
+        if intra { bias = enctab.qt_bias_intra(&(*e).tab, cq) }
+        let c: u32 = encresid.chroma_quant((*b).m, 16, &(*b).u, (*b).m + encresid.S_DCU, cq, mf, bias)
+        | encresid.chroma_quant((*b).m, 20, &(*b).v, (*b).m + encresid.S_DCV, cq, mf, bias)
+        if (c & 2 as u32) != 0 as u32 { return 2 as u32 }
+        return c
+    }
+}
+
+fn rebuild_chroma(e: *mut encstate.Enc, b: *mut Mb, qp: u32, cbp: u32) {
+    unsafe {
+        let dq: u64 = enctab.qt_dq(&(*e).tab, enctab.chroma_qp(qp))
+        encresid.chroma_rebuild((*b).m, 16, &(*b).u, cbp, dq)
+        encresid.chroma_rebuild((*b).m, 20, &(*b).v, cbp, dq)
+    }
+}
+
+struct Choice {
+    mode: u32,
+    cost: u32,
+}
+
+fn predict_chroma(b: *mut Mb) {
+    unsafe {
+        encintra.pred_chroma_dc((*b).u.dst, (*b).u.ds, (*b).left, (*b).top, (*b).u.pred, (*b).u.ps)
+        encintra.pred_chroma_dc((*b).v.dst, (*b).v.ds, (*b).left, (*b).top, (*b).v.pred, (*b).v.ps)
+    }
+}
+
+fn intra_type_offset(e: *mut encstate.Enc) -> u32 {
+    unsafe {
+        if (*e).idr { return 0 as u32 }
+        return P_INTRA_OFFSET
+    }
+}

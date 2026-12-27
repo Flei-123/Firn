@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MPL-2.0
+// Motion search in whole pixels against the previous source picture, and the vector prediction
+// of the standard (8.4.1). Searching the clean source instead of the coded reference is what
+// recognises scrolled or moved content exactly, so it costs a vector and no residual.
+import std.rt
+import media.video.h264enc.encstate
+import media.video.h264enc.encpix
+import media.video.h264enc.encintra
+
+export { Vec2, analyse_mb, predict_mv, skip_mv, inside }
+
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+struct Best {
+    x: i32,
+    y: i32,
+    cost: u32,
+}
+
+const GOOD_SAD: u32 = 256
+const VECTOR_COST: u32 = 48
+const INTRA_COST: u32 = 160
+const FIRST_STEP: i32 = 8
+const MOVES_PER_STEP: i32 = 4
+
+struct Near {
+    ok: bool,
+    inter: bool,
+    x: i32,
+    y: i32,
+}
+
+fn near(e: *mut encstate.Enc, ok: bool, mb: usize) -> Near {
+    if !ok { return Near { ok: false, inter: false, x: 0, y: 0 } }
+    unsafe {
+        if encstate.map8(&(*e).kinds, mb) != encstate.T_INTER as u32 { return Near { ok: true, inter: false, x: 0, y: 0 } }
+    }
+    return Near { ok: true, inter: true, x: encstate.mv_x(e, mb), y: encstate.mv_y(e, mb) }
+}
+
+fn median(a: i32, b: i32, c: i32) -> i32 {
+    var lo: i32 = a
+    var hi: i32 = b
+    if a > b {
+        lo = b
+        hi = a
+    }
+    if c < lo { return lo }
+    if c > hi { return hi }
+    return c
+}
+
+// Vector prediction from left, top and top right (else top left) inside the slice.
+fn predict_mv(e: *mut encstate.Enc, row0: usize, mbx: usize, mby: usize) -> Vec2 {
+    unsafe {
+        let mbw: usize = (*e).mbw
+        let mb: usize = mby * mbw + mbx
+        let top: bool = mby > row0
+        var above: usize = 0
+        if top { above = mb - mbw }
+        let a: Near = near(e, mbx > 0, mb - (mbx > 0) as usize)
+        let b: Near = near(e, top, above)
+        var c: Near = near(e, top && mbx + 1 < mbw, above + 1)
+        if !c.ok && top && mbx > 0 { c = near(e, true, above - 1) }
+        if a.ok && !b.ok && !c.ok { return Vec2 { x: a.x, y: a.y } }
+        let n: i32 = a.inter as i32 + b.inter as i32 + c.inter as i32
+        if n == 1 {
+            if a.inter { return Vec2 { x: a.x, y: a.y } }
+            if b.inter { return Vec2 { x: b.x, y: b.y } }
+            return Vec2 { x: c.x, y: c.y }
+        }
+        return Vec2 { x: median(a.x, b.x, c.x), y: median(a.y, b.y, c.y) }
+    }
+}
+
+// Vector of a P_Skip macroblock.
+fn skip_mv(e: *mut encstate.Enc, row0: usize, mbx: usize, mby: usize) -> Vec2 {
+    let zero: Vec2 = Vec2 { x: 0, y: 0 }
+    if mbx == 0 || mby == row0 { return zero }
+    unsafe {
+        let mb: usize = mby * (*e).mbw + mbx
+        let a: Near = near(e, true, mb - 1)
+        if a.inter && a.x == 0 && a.y == 0 { return zero }
+        let b: Near = near(e, true, mb - (*e).mbw)
+        if b.inter && b.x == 0 && b.y == 0 { return zero }
+    }
+    return predict_mv(e, row0, mbx, mby)
+}
+
+fn inside(e: *mut encstate.Enc, mbx: usize, mby: usize, x: i32, y: i32) -> bool {
+    unsafe {
+        let px: i32 = mbx as i32 * 16 + x
+        let py: i32 = mby as i32 * 16 + y
+        return px >= 0 && py >= 0 && px + 16 <= (*e).pw as i32 && py + 16 <= (*e).ph as i32
+    }
+}
+
+fn try_vector(e: *mut encstate.Enc, mbx: usize, mby: usize, x: i32, y: i32, best: *mut Best) {
+    unsafe {
+        if x == (*best).x && y == (*best).y && (*best).cost != 4294967295 as u32 { return }
+        if !inside(e, mbx, mby, x, y) { return }
+        let s: u64 = (*e).pw as u64
+        let cur: u64 = (*e).cur.y.ptr + mby as u64 * 16 * s + mbx as u64 * 16
+        let at: i64 = (mby as i64 * 16 + y as i64) * s as i64 + mbx as i64 * 16 + x as i64
+        var extra: u32 = VECTOR_COST
+        if x == 0 && y == 0 { extra = 0 as u32 }
+        if (*best).cost <= extra { return }
+        let sad: u32 = encpix.sad16(cur, s, (*e).old.y.ptr + at as u64, s, (*best).cost - extra)
+        if sad + extra < (*best).cost {
+            (*best).x = x
+            (*best).y = y
+            (*best).cost = sad + extra
+        }
+    }
+}
+
+fn try_plan_of(e: *mut encstate.Enc, mbx: usize, mby: usize, mb: usize, best: *mut Best) {
+    let k: u32 = encstate.plan_kind(e, mb)
+    if k == encstate.K_COPY || k == encstate.K_INTER {
+        try_vector(e, mbx, mby, encstate.plan_x(e, mb), encstate.plan_y(e, mb), best)
+    }
+}
+
+fn walk(e: *mut encstate.Enc, mbx: usize, mby: usize, best: *mut Best) {
+    unsafe {
+        var step: i32 = FIRST_STEP
+        while step > 0 {
+            var moves: i32 = 0
+            while moves < MOVES_PER_STEP {
+                let x: i32 = (*best).x
+                let y: i32 = (*best).y
+                try_vector(e, mbx, mby, x - step, y, best)
+                try_vector(e, mbx, mby, x + step, y, best)
+                try_vector(e, mbx, mby, x, y - step, best)
+                try_vector(e, mbx, mby, x, y + step, best)
+                moves = moves + 1
+                if (*best).x == x && (*best).y == y { moves = MOVES_PER_STEP }
+            }
+            step = step >> 1
+        }
+    }
+}
+
+fn search(e: *mut encstate.Enc, row0: usize, mbx: usize, mby: usize) -> Best {
+    unsafe {
+        let mb: usize = mby * (*e).mbw + mbx
+        var best: Best = Best { x: 0, y: 0, cost: 4294967295 as u32 }
+        try_vector(e, mbx, mby, 0, 0, &best)
+        if best.cost == 0 as u32 { return best }
+        if mbx > 0 { try_plan_of(e, mbx, mby, mb - 1, &best) }
+        if mby > row0 {
+            try_plan_of(e, mbx, mby, mb - (*e).mbw, &best)
+            if mbx + 1 < (*e).mbw { try_plan_of(e, mbx, mby, mb - (*e).mbw + 1, &best) }
+        }
+        var i: usize = 0
+        while i < (*e).nglobal {
+            try_vector(e, mbx, mby, (*e).gx[i], (*e).gy[i], &best)
+            i = i + 1
+        }
+        if best.cost > GOOD_SAD { walk(e, mbx, mby, &best) }
+        return best
+    }
+}
+
+fn chroma_same(e: *mut encstate.Enc, mbx: usize, mby: usize, x: i32, y: i32) -> bool {
+    unsafe {
+        if (x & 1) != 0 || (y & 1) != 0 { return false }
+        let s: u64 = (*e).pw as u64 / 2
+        let here: u64 = mby as u64 * 8 * s + mbx as u64 * 8
+        let there: u64 = ((mby as i64 * 8 + (y / 2) as i64) * s as i64 + mbx as i64 * 8 + (x / 2) as i64) as u64
+        return encpix.same_rows((*e).cur.u.ptr + here, s, (*e).old.u.ptr + there, s, 8, 8)
+        && encpix.same_rows((*e).cur.v.ptr + here, s, (*e).old.v.ptr + there, s, 8, 8)
+    }
+}
+
+// Cost of coding the block from its own neighbours, estimated on the source picture.
+fn intra_estimate(e: *mut encstate.Enc, row0: usize, mbx: usize, mby: usize, tmp: u64) -> u32 {
+    unsafe {
+        let s: u64 = (*e).pw as u64
+        let cur: u64 = (*e).cur.y.ptr + mby as u64 * 16 * s + mbx as u64 * 16
+        var best: u32 = 4294967295 as u32
+        var m: u32 = 0 as u32
+        while m <= encintra.P_DC {
+            if encintra.usable_square(m, mbx > 0, mby > row0) {
+                encintra.pred_square(cur, s, 16, m, mbx > 0, mby > row0, tmp, 16)
+                let c: u32 = encpix.sad16(cur, s, tmp, 16, best)
+                if c < best { best = c }
+            }
+            m = m + 1 as u32
+        }
+        return best
+    }
+}
+
+// Fills the plan of one macroblock. `tmp` is 256 bytes of scratch.
+fn analyse_mb(e: *mut encstate.Enc, row0: usize, mbx: usize, mby: usize, tmp: u64) {
+    unsafe {
+        let mb: usize = mby * (*e).mbw + mbx
+        if (*e).idr {
+            encstate.plan_set(e, mb, encstate.K_INTRA, 0, 0, intra_estimate(e, row0, mbx, mby, tmp))
+            return
+        }
+        if !encstate.flag_get(e, mb, encstate.F_CHANGED) {
+            encstate.plan_set(e, mb, encstate.K_STATIC, 0, 0, 0 as u32)
+            return
+        }
+        let best: Best = search(e, row0, mbx, mby)
+        var exact: u32 = VECTOR_COST
+        if best.x == 0 && best.y == 0 { exact = 0 as u32 }
+        if best.cost == exact && chroma_same(e, mbx, mby, best.x, best.y) {
+            encstate.plan_set(e, mb, encstate.K_COPY, best.x, best.y, 0 as u32)
+            return
+        }
+        if best.cost > GOOD_SAD {
+            let intra: u32 = intra_estimate(e, row0, mbx, mby, tmp)
+            if intra + INTRA_COST < best.cost {
+                encstate.plan_set(e, mb, encstate.K_INTRA, 0, 0, intra)
+                return
+            }
+        }
+        encstate.plan_set(e, mb, encstate.K_INTER, best.x, best.y, best.cost)
+    }
+}

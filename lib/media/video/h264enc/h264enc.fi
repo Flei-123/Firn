@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: MPL-2.0
+// H.264 encoder for live screens (Constrained Baseline, no delay, one picture in, one out).
+//
+//     var e: h264enc.Encoder = h264enc.enc_new(1920, 1080, 30, 8000)
+//     let r: u32 = h264enc.enc_encode(&e, pixels, stride, h264enc.PX_BGRA, elapsed_ms, &out)
+//     // EN_NONE: nothing to send. EN_DELTA / EN_KEY: `out` holds one access unit (Annex B).
+//
+// A picture goes through three passes over slices: find changed blocks, search movement, code.
+// With `enc_set_jobs` the slices of a pass run on the workers of a jobs pool.
+import std.rt
+import cast.nal
+import jobs.jobs
+import media.video.h264enc.encstate
+import media.video.h264enc.encbits
+import media.video.h264enc.encpix
+import media.video.h264enc.encmotion
+import media.video.h264enc.encglobal
+import media.video.h264enc.encmb
+import media.video.h264enc.enchdr
+import media.video.h264enc.encrate
+import media.video.h264enc.encresid
+
+export {
+    Encoder, EN_NONE, EN_DELTA, EN_KEY, PX_BGRA, PX_RGBA,
+    enc_new, enc_free, enc_encode, enc_request_key, enc_set_rate, enc_set_jobs,
+    enc_last_changed, enc_last_qp, enc_headers, enc_sharp, enc_picture,
+}
+
+const EN_NONE: u32 = 0
+const EN_DELTA: u32 = 1
+const EN_KEY: u32 = 2
+const PX_BGRA: u32 = encpix.PX_BGRA
+const PX_RGBA: u32 = encpix.PX_RGBA
+
+// Blocks at rest for this many pictures are sharpened to the refinement QP.
+const REFINE_AGE: u32 = 6
+const REFINE_BITS_START: u64 = 400
+const REFINE_SHARE: usize = 8
+
+struct Encoder {
+    st: encstate.Enc,
+    rate: encrate.Rate,
+    refine_at: usize,
+    refine_bits: u64,
+}
+
+fn enc_new(width: usize, height: usize, fps: u32, kbps: u32) -> Encoder {
+    return Encoder { st: encstate.state_new(width, height, fps), rate: encrate.rate_new(kbps, fps), refine_at: 0, refine_bits: REFINE_BITS_START }
+}
+
+fn enc_free(e: *mut Encoder) {
+    unsafe { encstate.state_free(&(*e).st) }
+}
+
+fn enc_request_key(e: *mut Encoder) {
+    unsafe { (*e).st.want_idr = true }
+}
+
+fn enc_set_rate(e: *mut Encoder, kbps: u32, fps: u32) {
+    unsafe {
+        encrate.rate_set(&(*e).rate, kbps, fps)
+        (*e).st.fps = fps
+    }
+}
+
+// `pool` is the address of a jobs.Jobs that outlives the encoder, 0 = single thread.
+fn enc_set_jobs(e: *mut Encoder, pool: u64) {
+    unsafe { (*e).st.jobs = pool }
+}
+
+fn enc_last_changed(e: *mut Encoder) -> usize {
+    unsafe { return (*e).st.changed }
+}
+
+fn enc_last_qp(e: *mut Encoder) -> u32 {
+    unsafe { return (*e).st.qp }
+}
+
+fn enc_headers(e: *mut Encoder, out: *mut rt.Buf) {
+    unsafe { enchdr.write_headers(&(*e).st, out) }
+}
+
+// True once every block has reached the refinement quality.
+fn enc_sharp(e: *mut Encoder) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < (*e).st.mbw * (*e).st.mbh {
+            if encstate.map8(&(*e).st.qpmap, i) > (*e).st.refine_qp { return false }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+// The picture the decoder shows now, as I420 with padded dimensions (for tests and previews).
+fn enc_picture(e: *mut Encoder, w: *mut usize, h: *mut usize, y: *mut u64, u: *mut u64, v: *mut u64) {
+    unsafe {
+        *w = (*e).st.pw
+        *h = (*e).st.ph
+        *y = (*e).st.ref.y.ptr
+        *u = (*e).st.ref.u.ptr
+        *v = (*e).st.ref.v.ptr
+    }
+}
+
+// parallel_for returns only after every slice is done, so the state never outlives this call.
+#[allow_escape]
+fn each_slice(st: *mut encstate.Enc, body: fn(u64, u64, u64)) {
+    unsafe {
+        let n: u64 = (*st).nslices as u64
+        if (*st).jobs == 0 {
+            body(st as u64, 0, n)
+        } else {
+            jobs.parallel_for((*st).jobs as *mut jobs.Jobs, 0, n, 1, body, st as u64)
+        }
+    }
+}
+
+fn refresh_source(st: *mut encstate.Enc, mbx: usize, mby: usize, i: usize) {
+    unsafe {
+        let ys: u64 = (*st).pw as u64
+        let cs: u64 = ys / 2
+        let oy: u64 = mby as u64 * 16 * ys + mbx as u64 * 16
+        let oc: u64 = mby as u64 * 8 * cs + mbx as u64 * 8
+        encpix.copy_block((*st).old.y.ptr + oy, ys, (*st).cur.y.ptr + oy, ys, 16)
+        encpix.copy_block((*st).old.u.ptr + oc, cs, (*st).cur.u.ptr + oc, cs, 8)
+        encpix.copy_block((*st).old.v.ptr + oc, cs, (*st).cur.v.ptr + oc, cs, 8)
+        encstate.flag_clear(st, i, encstate.F_SRC_STALE)
+    }
+}
+
+fn detect_mb(st: *mut encstate.Enc, mbx: usize, mby: usize) {
+    unsafe {
+        let i: usize = mby * (*st).mbw + mbx
+        let ps: u64 = (*st).pw as u64 * 4
+        let kept: u64 = (*st).pix.ptr + mby as u64 * 16 * ps + mbx as u64 * 64
+        let from: u64 = (*st).in_pix + (mby * 16 * (*st).in_stride) as u64 + mbx as u64 * 64
+        var cols: usize = (*st).w - mbx * 16
+        if cols > 16 { cols = 16 }
+        var rows: usize = (*st).h - mby * 16
+        if rows > 16 { rows = 16 }
+        encstate.flag_clear(st, i, encstate.F_CHANGED | encstate.F_REFINE)
+        if (*st).started && encpix.same_rows(from, (*st).in_stride as u64, kept, ps, cols * 4, rows) {
+            let age: u32 = encstate.map8(&(*st).age, i)
+            if age < 255 as u32 { encstate.set8(&(*st).age, i, age + 1 as u32) }
+            if encstate.flag_get(st, i, encstate.F_SRC_STALE) { refresh_source(st, mbx, mby, i) }
+            return
+        }
+        encpix.copy_rows(from, (*st).in_stride as u64, kept, ps, cols * 4, rows)
+        let ys: u64 = (*st).pw as u64
+        let cs: u64 = ys / 2
+        let oc: u64 = mby as u64 * 8 * cs + mbx as u64 * 8
+        encpix.convert_mb(kept, ps, (*st).in_fmt, (*st).cur.y.ptr + mby as u64 * 16 * ys + mbx as u64 * 16, ys, (*st).cur.u.ptr + oc, (*st).cur.v.ptr + oc, cs)
+        encstate.flag_set(st, i, encstate.F_CHANGED | encstate.F_SRC_STALE)
+        encstate.set8(&(*st).age, i, 0 as u32)
+    }
+}
+
+const PASS_DETECT: u32 = 0
+const PASS_ANALYSE: u32 = 1
+const PASS_CODE: u32 = 2
+
+fn run_slice(st: *mut encstate.Enc, k: usize, pass: u32) {
+    unsafe {
+        let s: *mut encstate.Slice = &(*st).slices[k]
+        if pass == PASS_CODE { start_slice(st, s) }
+        var y: usize = (*s).row0
+        while y < (*s).row1 {
+            var x: usize = 0
+            while x < (*st).mbw {
+                if pass == PASS_DETECT {
+                    detect_mb(st, x, y)
+                } else if pass == PASS_ANALYSE {
+                    encmotion.analyse_mb(st, (*s).row0, x, y, (*s).scratch.ptr + encresid.S_TMP)
+                } else {
+                    encmb.code_mb(st, s, x, y)
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        if pass == PASS_CODE { end_slice(s) }
+    }
+}
+
+fn start_slice(st: *mut encstate.Enc, s: *mut encstate.Slice) {
+    unsafe {
+        (*s).bits = encbits.bits_new((*s).bits.p)
+        (*s).skip = 0 as u32
+        (*s).qp = (*st).qp
+        enchdr.slice_header(st, s)
+    }
+}
+
+fn end_slice(s: *mut encstate.Slice) {
+    unsafe {
+        if (*s).skip > 0 as u32 { encbits.ue(&(*s).bits, (*s).skip) }
+        encbits.trailing(&(*s).bits)
+    }
+}
+
+fn pass_over(ctx: u64, lo: u64, hi: u64, pass: u32) {
+    unsafe {
+        var k: u64 = lo
+        while k < hi {
+            run_slice(ctx as *mut encstate.Enc, k as usize, pass)
+            k = k + 1
+        }
+    }
+}
+
+fn body_detect(ctx: u64, lo: u64, hi: u64) { pass_over(ctx, lo, hi, PASS_DETECT) }
+
+fn body_analyse(ctx: u64, lo: u64, hi: u64) { pass_over(ctx, lo, hi, PASS_ANALYSE) }
+
+fn body_code(ctx: u64, lo: u64, hi: u64) { pass_over(ctx, lo, hi, PASS_CODE) }
+
+fn count_changed(st: *mut encstate.Enc) -> usize {
+    unsafe {
+        var n: usize = 0
+        var i: usize = 0
+        while i < (*st).mbw * (*st).mbh {
+            if encstate.flag_get(st, i, encstate.F_CHANGED) { n = n + 1 }
+            i = i + 1
+        }
+        return n
+    }
+}
+
+fn total_cost(st: *mut encstate.Enc) -> u64 {
+    unsafe {
+        var c: u64 = 0
+        var i: usize = 0
+        while i < (*st).mbw * (*st).mbh {
+            c = c + encstate.plan_cost(st, i) as u64
+            i = i + 1
+        }
+        return c
+    }
+}
+
+// Marks resting blocks for sharpening, as many as the free bits allow, continuing where the last picture stopped.
+fn mark_refine(e: *mut Encoder, room: u64) -> usize {
+    unsafe {
+        let st: *mut encstate.Enc = &(*e).st
+        let mbs: usize = (*st).mbw * (*st).mbh
+        var most: usize = mbs / REFINE_SHARE + 1
+        if (room / (*e).refine_bits) < most as u64 { most = (room / (*e).refine_bits) as usize }
+        var n: usize = 0
+        var seen: usize = 0
+        while seen < mbs && n < most {
+            let i: usize = (*e).refine_at
+            if encstate.map8(&(*st).age, i) >= REFINE_AGE && encstate.map8(&(*st).qpmap, i) > (*st).refine_qp {
+                encstate.flag_set(st, i, encstate.F_REFINE)
+                n = n + 1
+            }
+            (*e).refine_at = i + 1
+            if (*e).refine_at == mbs { (*e).refine_at = 0 }
+            seen = seen + 1
+        }
+        return n
+    }
+}
+
+fn collect(st: *mut encstate.Enc, out: *mut rt.Buf) {
+    unsafe {
+        enchdr.write_aud(out)
+        var ref_idc: u32 = 2 as u32
+        var kind: u32 = nal.NAL_SLICE
+        if (*st).idr {
+            enchdr.write_headers(st, out)
+            ref_idc = 3 as u32
+            kind = nal.NAL_IDR
+        }
+        var i: usize = 0
+        while i < (*st).nslices {
+            nal.nal_write(out, ref_idc, kind, (*st).slices[i].bits.p, (*st).slices[i].bits.n)
+            i = i + 1
+        }
+    }
+}
+
+fn finish_picture(st: *mut encstate.Enc) {
+    unsafe {
+        encstate.planes_swap(&(*st).cur, &(*st).old)
+        encstate.planes_swap(&(*st).rec, &(*st).ref)
+        (*st).started = true
+        (*st).want_idr = false
+        (*st).frame_num = ((*st).frame_num + 1 as u32) & ((1 as u32 << enchdr.FRAME_NUM_BITS) - 1 as u32)
+    }
+}
+
+fn learn_refine(e: *mut Encoder, bits: u64, refined: usize) {
+    unsafe {
+        if refined < 16 || (*e).st.changed > refined / 4 { return }
+        var each: u64 = bits / refined as u64
+        if each < 16 { each = 16 }
+        (*e).refine_bits = ((*e).refine_bits + each) / 2
+    }
+}
+
+// Encodes one picture. `elapsed_ms` is the time since the previous call (drives the bitrate).
+// `pix` must hold width x height 32-bit pixels, `stride` bytes per row.
+fn enc_encode(e: *mut Encoder, pix: u64, stride: usize, fmt: u32, elapsed_ms: u64, out: *mut rt.Buf) -> u32 {
+    unsafe {
+        let st: *mut encstate.Enc = &(*e).st
+        (*st).in_pix = pix
+        (*st).in_stride = stride
+        (*st).in_fmt = fmt
+        (*st).idr = (*st).want_idr || !(*st).started
+        rt.buf_clear(out)
+        encrate.rate_tick(&(*e).rate, elapsed_ms)
+        each_slice(st, body_detect)
+        (*st).changed = count_changed(st)
+        encglobal.find_global(st, (*st).changed)
+        each_slice(st, body_analyse)
+        let cost: u64 = total_cost(st)
+        (*st).qp = encrate.choose_qp(&(*e).rate, cost)
+        var refined: usize = 0
+        if !(*st).idr { refined = mark_refine(e, encrate.refine_room(&(*e).rate, cost, (*st).qp)) }
+        if !(*st).idr && (*st).changed == 0 && refined == 0 { return EN_NONE }
+        if (*st).idr {
+            (*st).frame_num = 0 as u32
+            (*st).idr_id = ((*st).idr_id + 1 as u32) & 65535 as u32
+        }
+        each_slice(st, body_code)
+        collect(st, out)
+        let bits: u64 = rt.buf_len(out) as u64 * 8
+        encrate.rate_done(&(*e).rate, bits, refined as u64 * (*e).refine_bits, cost, (*st).qp)
+        learn_refine(e, bits, refined)
+        finish_picture(st)
+        if (*st).idr { return EN_KEY }
+        return EN_DELTA
+    }
+}
