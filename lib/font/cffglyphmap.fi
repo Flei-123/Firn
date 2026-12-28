@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MPL-2.0
+// CFF charset, encoding and CID map. Kept apart from font.cff because these tables live on the hosted heap,
+// while the outline reader must also build for freestanding targets (font.ttf is part of a kernel).
+import html.mem
+import rt.rt
+import font.cff
+import font.cff_data
+
+export {
+    cff_init, cff_free,
+}
+
+#[no_gc]
+fn word_at(f: *mut cff.CffFont, off: usize) -> u32 {
+    return (cff.cff_byte(f, off) << 8) | cff.cff_byte(f, off + 1)
+}
+
+fn cff_free(f: *mut cff.CffFont) {
+    unsafe {
+        if (*f).sids != 0 {
+            mem.heap_free((*f).sids as *mut u8, (*f).nglyphs * 2)
+        }
+        if (*f).cidmap != 0 {
+            mem.heap_free((*f).cidmap as *mut u8, 65536 * 2)
+        }
+        *f = cff.cff_new()
+    }
+}
+
+fn load_charset(f: *mut cff.CffFont, off: usize) {
+    unsafe {
+        let n: usize = (*f).nglyphs
+        let sp: u64 = (*f).sids
+        if off <= 2 {
+            var g: usize = 0
+            while g < n {
+                rt.st16(sp, g, g as u16)
+                g = g + 1
+            }
+            return
+        }
+        let fmt: u32 = cff.cff_byte(f, off)
+        var p: usize = off + 1
+        var g2: usize = 1
+        if fmt == 0 {
+            while g2 < n && p + 1 < (*f).len {
+                rt.st16(sp, g2, word_at(f, p) as u16)
+                p = p + 2
+                g2 = g2 + 1
+            }
+            return
+        }
+        if fmt == 1 || fmt == 2 {
+            while g2 < n && p + 2 < (*f).len {
+                let first: u32 = word_at(f, p)
+                var left: u32 = cff.cff_byte(f, p + 2)
+                p = p + 3
+                if fmt == 2 {
+                    left = (left << 8) | cff.cff_byte(f, p)
+                    p = p + 1
+                }
+                var k: u32 = 0
+                while k <= left && g2 < n {
+                    rt.st16(sp, g2, (first + k) as u16)
+                    g2 = g2 + 1
+                    k = k + 1
+                }
+            }
+        }
+    }
+}
+
+fn load_encoding(f: *mut cff.CffFont, off: usize) {
+    unsafe {
+        if off == 0 {
+            var rev: [u32; 391] = [0 as u32; 391]
+            var c: usize = 0
+            while c < 256 {
+                let sid: u32 = cff_data.cff_std_encoding_sid(c)
+                if sid != 0 as u32 && sid < 391 as u32 {
+                    rev[sid as usize] = (c as u32) + 1
+                }
+                c = c + 1
+            }
+            var g: usize = 1
+            while g < (*f).nglyphs {
+                let sid2: u32 = rt.ld16((*f).sids, g) as u32
+                if sid2 < 391 as u32 && rev[sid2 as usize] != 0 as u32 {
+                    (*f).enc[(rev[sid2 as usize] - 1) as usize] = g as u32
+                }
+                g = g + 1
+            }
+            return
+        }
+        if off == 1 {
+            return
+        }
+        let fmt: u32 = cff.cff_byte(f, off)
+        var p: usize = off + 1
+        if (fmt & 127) == 0 {
+            let nc: usize = cff.cff_byte(f, p) as usize
+            p = p + 1
+            var i: usize = 0
+            while i < nc {
+                (*f).enc[cff.cff_byte(f, p + i) as usize] = (i + 1) as u32
+                i = i + 1
+            }
+            p = p + nc
+        }
+        if (fmt & 127) == 1 {
+            let nr: usize = cff.cff_byte(f, p) as usize
+            p = p + 1
+            var gid: u32 = 1
+            var r: usize = 0
+            while r < nr {
+                let first: u32 = cff.cff_byte(f, p)
+                let left: u32 = cff.cff_byte(f, p + 1)
+                p = p + 2
+                var k: u32 = 0
+                while k <= left {
+                    if first + k < 256 as u32 {
+                        (*f).enc[(first + k) as usize] = gid
+                    }
+                    gid = gid + 1
+                    k = k + 1
+                }
+                r = r + 1
+            }
+        }
+        if (fmt & 128) != 0 as u32 {
+            let ns: usize = cff.cff_byte(f, p) as usize
+            p = p + 1
+            var s: usize = 0
+            while s < ns {
+                let code: u32 = cff.cff_byte(f, p + s * 3)
+                let sid3: u32 = word_at(f, p + s * 3 + 1)
+                (*f).enc[code as usize] = cff.cff_gid_of_sid(f, sid3)
+                s = s + 1
+            }
+        }
+    }
+}
+
+fn map_cids(f: *mut cff.CffFont) {
+    unsafe {
+        (*f).cidmap = mem.heap_alloc(65536 * 2) as u64
+        if (*f).cidmap != 0 {
+            var g: usize = (*f).nglyphs
+            while g > 0 {
+                g = g - 1
+                rt.st16((*f).cidmap, rt.ld16((*f).sids, g) as usize, g as u16)
+            }
+        }
+    }
+}
+
+fn cff_init(f: *mut cff.CffFont, data: u64, len: usize) -> bool {
+    unsafe {
+        if !cff.cff_init_outlines(f, data, len) {
+            return false
+        }
+        (*f).sids = mem.heap_alloc((*f).nglyphs * 2) as u64
+        if (*f).sids == 0 {
+            (*f).nglyphs = 0
+            (*f).ok = 0
+            return false
+        }
+        var v: [f64; 4] = [0.0; 4]
+        var charset: usize = 0
+        if cff.cff_dict_get(f, (*f).top, (*f).toplen, 15, &v[0], 1) >= 1 {
+            charset = cff.cff_offset(v[0])
+        }
+        load_charset(f, charset)
+        if (*f).iscid != 0 as u32 {
+            map_cids(f)
+        } else {
+            var encoding: usize = 0
+            if cff.cff_dict_get(f, (*f).top, (*f).toplen, 16, &v[0], 1) >= 1 {
+                encoding = cff.cff_offset(v[0])
+            }
+            load_encoding(f, encoding)
+        }
+        return true
+    }
+}
