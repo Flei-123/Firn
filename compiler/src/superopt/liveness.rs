@@ -19,6 +19,29 @@ const FLAG_NEUTRAL: [&str; 14] = [
     "movapd", "bswap",
 ];
 
+/// Lane operations, without the `v` of their AVX form. The few vector instructions that set flags
+/// (`comisd`, `ptest`, `pcmpistri`) are not among them.
+const LANE_PREFIXES: [&str; 20] = [
+    "movdq", "movu", "movhl", "movlh", "movmsk", "padd", "psub", "pmul", "pmadd", "pand", "por", "pxor", "psll",
+    "psrl", "psra", "pcmpeq", "pcmpgt", "punpck", "pshuf", "pmovmskb",
+];
+const LANE_ENDINGS: [&str; 4] = ["ps", "pd", "ss", "sd"];
+const ARITHMETIC: [&str; 9] = ["add", "sub", "mul", "div", "min", "max", "sqrt", "and", "xor"];
+
+pub(crate) fn keeps_flags(mn: &str) -> bool {
+    if FLAG_NEUTRAL.contains(&mn) {
+        return true;
+    }
+    let base = mn.strip_prefix('v').unwrap_or(mn);
+    let on_floats = LANE_ENDINGS
+        .iter()
+        .filter_map(|end| base.strip_suffix(end))
+        .any(|op| ARITHMETIC.contains(&op));
+    on_floats
+        || LANE_PREFIXES.iter().any(|p| base.starts_with(p))
+        || matches!(mn, "vzeroupper" | "vextracti128" | "vinserti128" | "vpbroadcastq" | "vmovq")
+}
+
 const JCC: [&str; 30] = [
     "jo", "jno", "jb", "jc", "jnae", "jae", "jnb", "jnc", "je", "jz", "jne", "jnz", "jbe", "jna", "ja", "jnbe",
     "js", "jns", "jp", "jpe", "jnp", "jpo", "jl", "jnge", "jge", "jnl", "jle", "jng", "jg", "jnle",
@@ -134,7 +157,7 @@ fn flags_step(mn: &str, _ops: &[&str]) -> Step {
     if JCC.contains(&mn) {
         return Step::Live;
     }
-    if FLAG_NEUTRAL.contains(&mn) || mn == "jmp" {
+    if keeps_flags(mn) || mn == "jmp" {
         return Step::Next;
     }
     Step::Live

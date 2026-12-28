@@ -33,7 +33,7 @@ pub fn run(f: &mut Func) -> usize {
         }
     }
     let usable = |ty: FTy, c: i128| -> bool {
-        if ty.is_float() || ty == FTy::Bool || ty == FTy::V128 || ty.bits() > 64 {
+        if ty.is_float() || ty == FTy::Bool || ty.is_vector() || ty.bits() > 64 {
             return false;
         }
         let m = c.unsigned_abs();

@@ -1250,6 +1250,7 @@ fn tyk(t: FTy) -> u8 {
         FTy::Ptr => 10,
         FTy::Void => 11,
         FTy::V128 => 14,
+        FTy::V256 => 15,
     }
 }
 

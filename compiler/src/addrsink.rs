@@ -30,7 +30,6 @@
 //! `FIRN_NO_ADDRSINK=1` switches it off.
 
 use crate::fir::{BinOp, FTy, Func, Inst, Op, Term, Val};
-use crate::simd::SimdKind;
 use crate::fx::HashMap;
 
 /// The copy with sunk addresses, or `None` when there is nothing to sink.
@@ -229,8 +228,8 @@ fn sink_consts(f: &Func) -> Option<Func> {
                 let ok = match &i.op {
                     Op::Load { addr } => addr == u,
                     Op::Store { addr, val } => addr == u && val != u,
-                    Op::Simd { kind: SimdKind::Load, args, .. } => args.len() == 1 && args[0] == *u,
-                    Op::Simd { kind: SimdKind::Store | SimdKind::Store64, args, .. } => {
+                    Op::Simd { kind, args, .. } if kind.loads() => args.len() == 1 && args[0] == *u,
+                    Op::Simd { kind, args, .. } if kind.stores() => {
                         args.len() == 2 && args[0] == *u && args[1] != *u
                     }
                     _ => false,
@@ -286,7 +285,7 @@ fn sink_consts(f: &Func) -> Option<Func> {
             let addr_slot: Option<&mut Val> = match &mut i.op {
                 Op::Load { addr } => Some(addr),
                 Op::Store { addr, .. } => Some(addr),
-                Op::Simd { kind: SimdKind::Load | SimdKind::Store | SimdKind::Store64, args, .. } => {
+                Op::Simd { kind, args, .. } if kind.loads() || kind.stores() => {
                     args.get_mut(0)
                 }
                 _ => None,

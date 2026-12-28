@@ -15,7 +15,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 fn speculatable(i: &Inst) -> bool {
-    if i.ty.is_float() || i.ty == FTy::V128 {
+    if i.ty.is_float() || i.ty.is_vector() {
         return false;
     }
     match &i.op {
@@ -27,7 +27,7 @@ fn speculatable(i: &Inst) -> bool {
 }
 
 fn selectable(ty: FTy) -> bool {
-    !ty.is_float() && ty != FTy::V128
+    !ty.is_float() && !ty.is_vector()
 }
 
 struct Cfg {

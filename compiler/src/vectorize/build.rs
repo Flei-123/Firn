@@ -7,6 +7,30 @@ use crate::fx::HashMap;
 use crate::simd::SimdKind;
 use crate::vectorize::Plan;
 
+/// How wide the vectors of a loop are, and how many of them one pass handles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Shape {
+    pub bits: u32,
+    pub unroll: u32,
+}
+
+impl Shape {
+    pub(crate) const SSE2: Shape = Shape { bits: 128, unroll: 2 };
+
+    pub(crate) fn vector(self) -> FTy {
+        if self.bits == 256 { FTy::V256 } else { FTy::V128 }
+    }
+
+    /// Elements per pass.
+    pub(crate) fn elements(self, ebits: u32) -> u32 {
+        self.bits / ebits * self.unroll
+    }
+
+    fn is_wide(self) -> bool {
+        self.bits == 256
+    }
+}
+
 pub(crate) struct Em<'a> {
     pub f: &'a mut Func,
     pub cur: BlockId,
@@ -14,11 +38,14 @@ pub(crate) struct Em<'a> {
     /// Blocks that leave for the scalar loop with its values untouched.
     pub fails: Vec<BlockId>,
     pub h: BlockId,
+    /// Where a failed test goes: the scalar loop, or the narrower loop in front of it.
+    pub fail: BlockId,
+    pub shape: Shape,
 }
 
 impl<'a> Em<'a> {
-    pub(crate) fn new(f: &'a mut Func, cur: BlockId, h: BlockId) -> Self {
-        Em { f, cur, memo: HashMap::default(), fails: Vec::new(), h }
+    pub(crate) fn new(f: &'a mut Func, cur: BlockId, h: BlockId, fail: BlockId, shape: Shape) -> Self {
+        Em { f, cur, memo: HashMap::default(), fails: Vec::new(), h, fail, shape }
     }
 
     pub(crate) fn op(&mut self, ty: FTy, op: Op) -> Val {
@@ -34,7 +61,16 @@ impl<'a> Em<'a> {
     }
 
     pub(crate) fn vector(&mut self, kind: SimdKind, a: Val, b: Val) -> Val {
-        self.simd(kind, vec![a, b], 0, FTy::V128)
+        self.simd(kind, vec![a, b], 0, self.shape.vector())
+    }
+
+    pub(crate) fn load(&mut self, ptr: Val) -> Val {
+        let kind = if self.shape.is_wide() { SimdKind::LoadWide } else { SimdKind::Load };
+        self.simd(kind, vec![ptr], 0, self.shape.vector())
+    }
+
+    pub(crate) fn zero(&mut self) -> Val {
+        self.simd(SimdKind::Zero, vec![], 0, self.shape.vector())
     }
 
     /// Sign- or zero-extends a scalar to 64 bits, as its type says.
@@ -55,8 +91,8 @@ impl<'a> Em<'a> {
     /// Goes on where `cond` holds, and to the untouched scalar loop where it does not.
     pub(crate) fn require(&mut self, cond: Val) {
         let next = self.f.add_block();
-        let h = self.h;
-        self.branch(cond, next, h);
+        let fail = self.fail;
+        self.branch(cond, next, fail);
         self.cur = next;
     }
 
@@ -64,10 +100,14 @@ impl<'a> Em<'a> {
         self.f.blocks[self.cur as usize].term = Term::Br(to);
     }
 
+    /// The value of `v` in the first iteration, computed in front of the loop.
     pub(crate) fn mat(&mut self, plan: &Plan, v: Val) -> Option<Val> {
         let c = plan.rep.get(&v).copied().unwrap_or(v);
         if let Some(&m) = self.memo.get(&c) {
             return Some(m);
+        }
+        if let Some(iv) = plan.ivs.iter().find(|iv| iv.phi == c) {
+            return self.mat(plan, iv.init);
         }
         let (pos, ii) = match plan.defs.get(&c) {
             Some(&d) => d,
@@ -102,15 +142,23 @@ impl<'a> Em<'a> {
 
     pub(crate) fn splat(&mut self, plan: &Plan, v: Val) -> Option<Val> {
         let c = plan.rep.get(&v).copied().unwrap_or(v);
-        let lane = if let Some(k) = plan.consts.get(&c) {
-            let word = (*k as u64 & lane_mask(plan.ebits)).wrapping_mul(lane_copies(plan.ebits));
-            self.make_const(FTy::U64, word as i128)
-        } else {
-            let x = self.mat(plan, c)?;
-            let word = self.lane_word(x);
-            self.copy_to_lanes(word, plan.ebits)
-        };
-        Some(self.simd(SimdKind::FromU64, vec![lane, lane], 0, FTy::V128))
+        if let Some(k) = plan.consts.get(&c) {
+            return Some(self.splat_const(*k as u64, plan.ebits));
+        }
+        let x = self.mat(plan, c)?;
+        let word = self.lane_word(x);
+        let lane = self.copy_to_lanes(word, plan.ebits);
+        Some(self.splat_word(lane))
+    }
+
+    pub(crate) fn splat_const(&mut self, k: u64, ebits: u32) -> Val {
+        let word = (k & lane_mask(ebits)).wrapping_mul(lane_copies(ebits));
+        let word = self.make_const(FTy::U64, i128::from(word));
+        self.splat_word(word)
+    }
+
+    pub(crate) fn splat_word(&mut self, word: Val) -> Val {
+        self.simd(SimdKind::FromU64, vec![word, word], 0, self.shape.vector())
     }
 
     /// The bits of a scalar in a `u64`; whatever is above its width does not count.
@@ -137,6 +185,9 @@ impl<'a> Em<'a> {
         let ident: u64 = if op == BinOp::And { u64::MAX } else { 0 };
         let x = self.mat(plan, init)?;
         let u = self.widen(x, ty);
+        if self.shape.is_wide() {
+            return self.lowest_lane(u, plan.ebits, ident);
+        }
         if plan.ebits == 32 {
             let mask = self.make_const(FTy::U64, 0xffff_ffff);
             let lo = self.op(FTy::U64, Op::Bin(BinOp::And, u, mask));
@@ -150,31 +201,45 @@ impl<'a> Em<'a> {
         }
     }
 
+    fn lowest_lane(&mut self, word: Val, ebits: u32, ident: u64) -> Option<Val> {
+        if ident != 0 {
+            return None;
+        }
+        let mask = self.make_const(FTy::U64, i128::from(lane_mask(ebits)));
+        let low = self.op(FTy::U64, Op::Bin(BinOp::And, word, mask));
+        Some(self.simd(SimdKind::LowU64, vec![low], 0, self.shape.vector()))
+    }
+
     pub(crate) fn ident_vec(&mut self, op: BinOp) -> Val {
         if op == BinOp::And {
             let m = self.make_const(FTy::U64, u64::MAX as i128);
-            self.simd(SimdKind::FromU64, vec![m, m], 0, FTy::V128)
+            self.splat_word(m)
         } else {
-            self.simd(SimdKind::Zero, vec![], 0, FTy::V128)
+            self.zero()
         }
     }
 
     pub(crate) fn store(&mut self, ptr: Val, v: Val) {
-        let loc = self.f.loc_stamp;
-        self.f.blocks[self.cur as usize].insts.push(Inst {
-            dst: None,
-            ty: FTy::Void,
-            op: Op::Simd { kind: SimdKind::Store, args: vec![ptr, v], imm: 0 },
-            loc,
-        });
+        let kind = if self.shape.is_wide() { SimdKind::StoreWide } else { SimdKind::Store };
+        self.effect(kind, vec![ptr, v]);
     }
 
-    /// `ptr + j * 16`, the address of the `j`th vector of a chunk.
+    pub(crate) fn zero_upper(&mut self) {
+        self.effect(SimdKind::ZeroUpper, vec![]);
+    }
+
+    fn effect(&mut self, kind: SimdKind, args: Vec<Val>) {
+        let loc = self.f.loc_stamp;
+        let op = Op::Simd { kind, args, imm: 0 };
+        self.f.blocks[self.cur as usize].insts.push(Inst { dst: None, ty: FTy::Void, op, loc });
+    }
+
+    /// `ptr + j * the size of a vector`, the address of the `j`th vector of a chunk.
     pub(crate) fn vector_at(&mut self, ptr: Val, j: u32) -> Val {
         if j == 0 {
             return ptr;
         }
-        let o = self.make_const(FTy::I64, i128::from(j * 16));
+        let o = self.make_const(FTy::I64, i128::from(j * self.shape.bits / 8));
         self.op(FTy::Ptr, Op::PtrAdd { base: ptr, off: o })
     }
 }

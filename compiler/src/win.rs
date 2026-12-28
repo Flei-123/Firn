@@ -1186,7 +1186,13 @@ fn idata_asm(used: &[String]) -> String {
 /// `and rsp, -16` first: the alignment `_start` is entered with is
 /// documented, but a program that comes out one word off dies inside the
 /// first `movaps` of some system DLL, and that is a very expensive hour.
-pub fn start_asm(gc_init: Option<&str>, seam_init: &str, argv_sym: &str, main_sym: &str) -> String {
+pub fn start_asm(
+    gc_init: Option<&str>,
+    seam_init: &str,
+    argv_sym: &str,
+    main_sym: &str,
+    cpu_probe: Option<&str>,
+) -> String {
     let mut s = String::new();
     s.push_str(".globl _start\n_start:\n");
     s.push_str("    and rsp, -16\n");
@@ -1201,6 +1207,9 @@ pub fn start_asm(gc_init: Option<&str>, seam_init: &str, argv_sym: &str, main_sy
         s.push_str(&crate::stackguard::windows_start_asm(
             &note("AddVectoredExceptionHandler").expect("known import"),
         ));
+    }
+    if let Some(probe) = cpu_probe {
+        s.push_str(&format!("    call {}\n", probe));
     }
     if let Some(g) = gc_init {
         s.push_str(&format!("    call {}\n", g));

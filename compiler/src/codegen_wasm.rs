@@ -240,7 +240,7 @@ fn class(t: FTy) -> Option<VT> {
                 None
             }
         }
-        FTy::Void => None,
+        FTy::V256 | FTy::Void => None,
     }
 }
 

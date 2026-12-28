@@ -335,9 +335,7 @@ pub(super) fn unsupported_basic(f: &Func) -> Option<String> {
                 }
                 match &i.op {
                     Op::Simd { kind, .. } => {
-                        if !v128_ra_kind(*kind)
-                            && !matches!(kind, crate::simd::SimdKind::GetU32 | crate::simd::SimdKind::GetU16 | crate::simd::SimdKind::GetU64)
-                        {
+                        if !v128_ra_kind(*kind) && !vector_to_scalar(*kind) {
                             return Some("vector instruction outside the narrow set".into());
                         }
                     }
@@ -396,10 +394,10 @@ pub(super) fn unsupported_basic(f: &Func) -> Option<String> {
                         crate::simd::SimdKind::Crc32U8
                             | crate::simd::SimdKind::Crc32U64
                             | crate::simd::SimdKind::CpuFeatures
-                            | crate::simd::SimdKind::GetU32
-                            | crate::simd::SimdKind::GetU16
-                            | crate::simd::SimdKind::GetU64
-                    ) && !v128_ra_kind(*kind)
+                            | crate::simd::SimdKind::HasAvx2
+                            | crate::simd::SimdKind::ZeroUpper
+                    ) && !vector_to_scalar(*kind)
+                        && !v128_ra_kind(*kind)
                     {
                         return Some("vector instruction".into());
                     }

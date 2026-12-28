@@ -1,17 +1,50 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The VEX and EVEX instructions `lib/` writes by hand: unaligned vector moves
-//! and lane additions on `ymm` (AVX2) and `zmm` (AVX-512) registers.
+//! The VEX and EVEX instructions on `ymm` (AVX2) and `zmm` (AVX-512) registers: what `lib/`
+//! writes by hand and what the wide loops of the vectorizer need (`wide/`).
 
 use crate::x86enc::{Inst, Mem, Opnd};
 
+const NO_PREFIX: u8 = 0;
 const PREFIX_66: u8 = 1;
 const PREFIX_F3: u8 = 2;
 const LOAD: u8 = 0x6F;
 const STORE: u8 = 0x7F;
 const ADD_QUADS: u8 = 0xD4;
 
+const MAP_0F: u8 = 1;
+const MAP_0F38: u8 = 2;
+const MAP_0F3A: u8 = 3;
+
+/// `op to, first, second/m256`: name, mandatory prefix, opcode.
+const LANEWISE: [(&str, u8, u8); 19] = [
+    ("vpaddb", PREFIX_66, 0xFC),
+    ("vpaddd", PREFIX_66, 0xFE),
+    ("vpaddq", PREFIX_66, ADD_QUADS),
+    ("vpsubd", PREFIX_66, 0xFA),
+    ("vpsubq", PREFIX_66, 0xFB),
+    ("vpand", PREFIX_66, 0xDB),
+    ("vpandn", PREFIX_66, 0xDF),
+    ("vpor", PREFIX_66, 0xEB),
+    ("vpxor", PREFIX_66, 0xEF),
+    ("vaddps", NO_PREFIX, 0x58),
+    ("vmulps", NO_PREFIX, 0x59),
+    ("vsubps", NO_PREFIX, 0x5C),
+    ("vdivps", NO_PREFIX, 0x5E),
+    ("vaddpd", PREFIX_66, 0x58),
+    ("vmulpd", PREFIX_66, 0x59),
+    ("vsubpd", PREFIX_66, 0x5C),
+    ("vdivpd", PREFIX_66, 0x5E),
+    ("vpcmpgtd", PREFIX_66, 0x66),
+    ("vpmulld", PREFIX_66, 0x40),
+];
+
+/// `op to, from, imm8`: name, opcode, the digit in the ModRM register field.
+const SHIFTS: [(&str, u8, u8); 4] =
+    [("vpslld", 0x72, 6), ("vpsrld", 0x72, 2), ("vpsllq", 0x73, 6), ("vpsrlq", 0x73, 2)];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Width {
+    Xmm,
     Ymm,
     Zmm,
 }
@@ -21,15 +54,17 @@ enum Rm {
     Memory(Mem),
 }
 
-/// One encoding: opcode in map `0F`, ModRM register, second source, ModRM rm.
+/// One encoding: opcode in its map, ModRM register, second source, ModRM rm.
 struct Vector {
     width: Width,
+    map: u8,
     prefix: u8,
     opcode: u8,
     register: u8,
     /// 0 when the instruction has no second source.
     source: u8,
     rm: Rm,
+    immediate: Option<u8>,
 }
 
 fn register(name: &str) -> Option<(Width, u8)> {
@@ -52,14 +87,16 @@ impl Vector {
     }
 
     /// VEX, in the two byte form when it can say everything (as `as` does).
-    fn vex(&self, out: &mut Vec<u8>) {
+    fn vex(&self, wide: bool, out: &mut Vec<u8>) {
         let (x, b) = self.extension_bits();
         let r = (self.register >> 3 & 1) ^ 1;
-        let tail = (!self.source & 15) << 3 | 1 << 2 | self.prefix;
-        if x == 0 && b == 0 {
+        let long = u8::from(self.width != Width::Xmm);
+        let tail = (!self.source & 15) << 3 | long << 2 | self.prefix;
+        if x == 0 && b == 0 && self.map == MAP_0F && !wide {
             out.extend_from_slice(&[0xC5, r << 7 | tail]);
         } else {
-            out.extend_from_slice(&[0xC4, r << 7 | (x ^ 1) << 6 | (b ^ 1) << 5 | 1, tail]);
+            let first = r << 7 | (x ^ 1) << 6 | (b ^ 1) << 5 | self.map;
+            out.extend_from_slice(&[0xC4, first, u8::from(wide) << 7 | tail]);
         }
     }
 
@@ -116,11 +153,14 @@ impl Vector {
             }
         }
         match self.width {
-            Width::Ymm => self.vex(&mut out),
+            // The W bit of these is only set for a 64-bit general purpose operand.
+            Width::Xmm => self.vex(wide_elements, &mut out),
+            Width::Ymm => self.vex(false, &mut out),
             Width::Zmm => self.evex(wide_elements, &mut out),
         }
         out.push(self.opcode);
         self.modrm(&mut out)?;
+        out.extend(self.immediate);
         Ok(Inst::Raw(out))
     }
 }
@@ -143,7 +183,95 @@ fn vector_move(a: &str, b: &str, operand: &mut dyn FnMut(&str) -> Result<Opnd, S
         Some((_, n)) => Ok(Rm::Register(n)),
         None => memory(other, operand).map(Rm::Memory),
     };
-    Some(rm.map(|rm| Vector { width, prefix: PREFIX_F3, opcode, register: register_number, source: 0, rm }))
+    Some(rm.map(|rm| Vector { prefix: PREFIX_F3, ..plain(width, opcode, register_number, rm) }))
+}
+
+/// A `66 0F` instruction with two operands; the callers change what is different.
+fn plain(width: Width, opcode: u8, register: u8, rm: Rm) -> Vector {
+    Vector { width, map: MAP_0F, prefix: PREFIX_66, opcode, register, source: 0, rm, immediate: None }
+}
+
+fn number(text: &str, limit: u8) -> Result<u8, String> {
+    match text.parse::<u8>() {
+        Ok(n) if n < limit => Ok(n),
+        _ => Err(format!("'{text}' is not a number below {limit}")),
+    }
+}
+
+fn lanewise(
+    name: &str,
+    [a, b, c]: [&str; 3],
+    operand: &mut dyn FnMut(&str) -> Result<Opnd, String>,
+) -> Option<Result<Inst, String>> {
+    let &(_, prefix, opcode) = LANEWISE.iter().find(|entry| entry.0 == name)?;
+    let ((width, to), (_, first)) = (register(a)?, register(b)?);
+    // Of the table only this addition is written with `zmm` registers.
+    if width == Width::Zmm && opcode != ADD_QUADS {
+        return Some(Err(format!("{name} is not available on this register")));
+    }
+    let map = if name == "vpmulld" { MAP_0F38 } else { MAP_0F };
+    let rm = match register(c) {
+        Some((_, n)) => Ok(Rm::Register(n)),
+        None => memory(c, operand).map(Rm::Memory),
+    };
+    Some(rm.and_then(|rm| Vector { map, prefix, source: first, ..plain(width, opcode, to, rm) }.encode(true)))
+}
+
+fn shift(name: &str, [a, b, c]: [&str; 3]) -> Option<Result<Inst, String>> {
+    let &(_, opcode, digit) = SHIFTS.iter().find(|entry| entry.0 == name)?;
+    let ((width, to), (_, from)) = (register(a)?, register(b)?);
+    let shifted = |n| Vector { source: to, immediate: Some(n), ..plain(width, opcode, digit, Rm::Register(from)) };
+    Some(number(c, 64).and_then(|n| shifted(n).encode(true)))
+}
+
+fn narrow(name: &str) -> Option<u8> {
+    crate::x86enc::xmm_by_name(name)
+}
+
+fn general(text: &str, operand: &mut dyn FnMut(&str) -> Result<Opnd, String>) -> Option<u8> {
+    match operand(text) {
+        Ok(Opnd::Reg(r, _)) => Some(r),
+        _ => None,
+    }
+}
+
+/// The instructions between a `ymm` register and an `xmm` or general purpose one.
+fn between_widths(
+    name: &str,
+    ops: &[String],
+    operand: &mut dyn FnMut(&str) -> Result<Opnd, String>,
+) -> Option<Result<Inst, String>> {
+    let v = match (name, ops) {
+        ("vpbroadcastq", [a, b]) => {
+            let ((width, to), from) = (register(a)?, narrow(b)?);
+            Vector { map: MAP_0F38, ..plain(width, 0x59, to, Rm::Register(from)) }
+        }
+        ("vextracti128", [a, b, half]) => {
+            let (to, (width, from)) = (narrow(a)?, register(b)?);
+            let half = match number(half, 2) {
+                Ok(n) => n,
+                Err(e) => return Some(Err(e)),
+            };
+            Vector { map: MAP_0F3A, immediate: Some(half), ..plain(width, 0x39, from, Rm::Register(to)) }
+        }
+        ("vinserti128", [a, b, c, half]) => {
+            let ((width, to), (_, low), high) = (register(a)?, register(b)?, narrow(c)?);
+            let half = match number(half, 2) {
+                Ok(n) => n,
+                Err(e) => return Some(Err(e)),
+            };
+            let rm = Rm::Register(high);
+            Vector { map: MAP_0F3A, source: low, immediate: Some(half), ..plain(width, 0x38, to, rm) }
+        }
+        ("vmovq", [a, b]) => plain(Width::Xmm, 0x6E, narrow(a)?, Rm::Register(general(b, operand)?)),
+        ("vmovmskps" | "vmovmskpd", [a, b]) => {
+            let (to, (width, from)) = (general(a, operand)?, register(b)?);
+            let prefix = if name == "vmovmskps" { NO_PREFIX } else { PREFIX_66 };
+            Vector { prefix, ..plain(width, 0x50, to, Rm::Register(from)) }
+        }
+        _ => return None,
+    };
+    Some(v.encode(true))
 }
 
 /// `None` when `name` with these operands is none of these instructions.
@@ -152,6 +280,9 @@ pub(super) fn instruction(
     ops: &[String],
     operand: &mut dyn FnMut(&str) -> Result<Opnd, String>,
 ) -> Option<Result<Inst, String>> {
+    if !name.starts_with('v') {
+        return None;
+    }
     match (name, ops) {
         // `vmovdqu` has no AVX-512 form, `vmovdqu64` is only written for one.
         ("vmovdqu" | "vmovdqu64", [a, b]) => {
@@ -163,12 +294,10 @@ pub(super) fn instruction(
                 v.encode(true)
             }))
         }
-        ("vpaddq", [a, b, c]) => {
-            let ((width, to), (_, first), (_, second)) = (register(a)?, register(b)?, register(c)?);
-            let rm = Rm::Register(second);
-            let v = Vector { width, prefix: PREFIX_66, opcode: ADD_QUADS, register: to, source: first, rm };
-            Some(v.encode(true))
-        }
-        _ => None,
+        ("vzeroupper", []) => Some(Ok(Inst::Raw(vec![0xC5, 0xF8, 0x77]))),
+        (_, [a, b, c]) => lanewise(name, [a, b, c], operand)
+            .or_else(|| shift(name, [a, b, c]))
+            .or_else(|| between_widths(name, ops, operand)),
+        _ => between_widths(name, ops, operand),
     }
 }

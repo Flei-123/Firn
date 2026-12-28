@@ -160,7 +160,7 @@ pub(crate) fn run(f: &mut Func) -> usize {
     // question.
     for b in f.blocks.iter_mut() {
         for i in b.insts.iter_mut() {
-            if i.ty.is_float() || i.ty == crate::fir::FTy::V128 {
+            if i.ty.is_float() || i.ty.is_vector() {
                 continue;
             }
             let (op, x, y) = match &i.op {
@@ -245,7 +245,32 @@ pub(crate) fn run(f: &mut Func) -> usize {
         }
     }
 
-    changed + doubling_by_addition(f, &consts)
+    changed + doubling_by_addition(f, &consts) + casts_past_masks(f, &consts)
+}
+
+/// `(x & 255) as u8` -> `x as u8`: the cast drops the same bits, and a loop that stores the bytes
+/// needs no wider lanes for the mask.
+fn casts_past_masks(f: &mut Func, consts: &HashMap<Val, i128>) -> usize {
+    let mut masked: HashMap<Val, (Val, i128)> = HashMap::default();
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let (Some(d), Op::Bin(BinOp::And, x, m)) = (i.dst, &i.op) {
+            if let Some(&mask) = consts.get(m) {
+                masked.insert(d, (*x, mask));
+            }
+        }
+    }
+    let mut changed = 0;
+    for i in f.blocks.iter_mut().flat_map(|b| b.insts.iter_mut()) {
+        let Op::Cast { src, from } = &mut i.op else { continue };
+        let integers = i.ty.is_int() && from.is_int() && i.ty.bits() < from.bits();
+        let Some(&(x, mask)) = masked.get(src) else { continue };
+        let kept = (1i128 << i.ty.bits().min(64)) - 1;
+        if integers && mask & kept == kept {
+            *src = x;
+            changed += 1;
+        }
+    }
+    changed
 }
 
 /// `2.0 * x` -> `x + x`: the same result bit for bit (NaN, infinities and subnormals included),
@@ -318,6 +343,21 @@ mod tests {
         assert_eq!(one(&mut f), 1);
         assert!(f.blocks[0].insts.iter().any(|i| matches!(i.op, Op::Bin(BinOp::Shr, ..))));
         assert!(!f.blocks[0].insts.iter().any(|i| matches!(i.op, Op::Bin(BinOp::Div, ..))));
+    }
+
+    #[test]
+    fn a_mask_goes_when_the_cast_drops_the_same_bits() {
+        for (mask, goes) in [(255, true), (0xfff, true), (127, false)] {
+            let mut f = Func::new("t", vec![FTy::U64], FTy::U8);
+            let a = f.param_val(0);
+            let m = f.push(0, FTy::U64, Op::Const(mask));
+            let low = f.push(0, FTy::U64, Op::Bin(BinOp::And, a, m));
+            let c = f.push(0, FTy::U8, Op::Cast { src: low, from: FTy::U64 });
+            f.set_term(0, Term::Ret(Some(c)));
+            one(&mut f);
+            let src = if goes { a } else { low };
+            assert!(matches!(f.blocks[0].insts[2].op, Op::Cast { src: s, .. } if s == src));
+        }
     }
 
     #[test]

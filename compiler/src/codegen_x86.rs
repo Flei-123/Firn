@@ -23,6 +23,8 @@ use crate::dwarf;
 use crate::fir::{BinOp, Block, CmpOp, FTy, Func, Inst, Module, Op, Term, UnOp, Val, WrapSatKind};
 use std::fmt::Write as _;
 
+mod wide;
+
 /// Argument registers of the System V AMD64 calling convention.
 pub(crate) const ARG_REGS: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
 /// **ROUND 71** — argument registers of the SSE class. `f32` and `f64` travel
@@ -100,6 +102,8 @@ fn layout(f: &Func) -> Frame {
         // 16-aligned, so an offset that is a multiple of sixteen suffices.
         if f.val_types.get(idx) == Some(&FTy::V128) {
             cursor = align_up(cursor + 16, 16);
+        } else if f.val_types.get(idx) == Some(&FTy::V256) {
+            cursor += 32;
         } else {
             cursor += 8;
         }
@@ -375,6 +379,9 @@ pub fn emit(m: &Module) -> Result<String, String> {
     let freestanding = crate::prof::is_kernel();
     // `--shared` without a `fn main`: no `_start` (nothing would call `main`).
     let no_start = crate::target::shared() && !m.funcs.iter().any(|f| f.name == "main");
+    let mut kept = crate::inline::rec_originals_take();
+    let mut small = crate::inline::rec_small_take();
+    let wide_loops = m.funcs.iter().chain(kept.values()).chain(small.values()).any(crate::wide::used_by);
     // ROUND WINDOWS: the entry point is a different one. The loader hands
     // over no stack block, `exit` is not a system call, and the standard
     // handles have to be fetched before anything can report an error --
@@ -394,6 +401,7 @@ pub fn emit(m: &Module) -> Result<String, String> {
             &label(crate::win_seam::INIT_FN),
             &label(crate::win_seam::ARGV_FN),
             &label("main"),
+            wide_loops.then_some(crate::wide::PROBE),
         ));
     }
     if !freestanding && !no_start && !crate::target::windows() {
@@ -424,6 +432,9 @@ pub fn emit(m: &Module) -> Result<String, String> {
     // there at all (`freestanding` above), and hence no collector.
     if crate::gc::runtime_active() {
         e.line(&format!("call {}", label(crate::gc::FN_INIT)));
+    }
+    if wide_loops {
+        e.line(&format!("call {}", crate::wide::PROBE));
     }
     // START BLOCK AT `main`: at process start `rsp` points to
     //   [argc][argv0]..[argvN][0][envp0]..[0][auxv..]
@@ -472,8 +483,6 @@ pub fn emit(m: &Module) -> Result<String, String> {
     // size-ordered phase goes out embedded only while its frame stays in the
     // budget (inline.rs, REC_ORIGINALS); otherwise as it was before, or as the
     // middle version with the small bodies only.
-    let mut kept = crate::inline::rec_originals_take();
-    let mut small = crate::inline::rec_small_take();
     let budget_dbg = std::env::var_os("FIRNC_INLINE_STATS").is_some();
     let mut tasks: Vec<(usize, Func, Option<Func>)> = Vec::new();
     for (i, f) in m.funcs.iter().enumerate() {
@@ -617,6 +626,9 @@ pub fn emit(m: &Module) -> Result<String, String> {
         e.raw(&abbrev);
         e.raw(&info);
         e.raw(".text");
+    }
+    if wide_loops {
+        e.raw(&crate::wide::runtime_asm());
     }
     if crate::target::windows() {
         // The thunks, the stack probe and the import table -- everything the
@@ -1240,6 +1252,9 @@ fn emit_inst(
     site: &mut crate::panic_rt::SiteCounter,
 ) -> Result<(), String> {
     let ty = i.ty;
+    if crate::wide::is_wide(f, i) {
+        return wide::emit_wide(e, fr, i);
+    }
     match &i.op {
         Op::Const(c) => {
             let d = i.dst.ok_or("internal error: const without target")?;

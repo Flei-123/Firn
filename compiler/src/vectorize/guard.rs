@@ -5,7 +5,7 @@
 
 use crate::fir::{BinOp, CmpOp, FTy, Op, Val};
 use crate::simd::SimdKind;
-use crate::vectorize_build::Em;
+use crate::vectorize::build::Em;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Overflow {
@@ -117,13 +117,13 @@ pub(crate) fn sum_bound(em: &mut Em, ty: FTy, ebits: u32, count: Val, init: Val)
     let outside = em.copy_to_lanes(outside, ebits);
     let bias = signed.then(|| {
         let word = em.copy_to_lanes(bound, ebits);
-        em.simd(SimdKind::FromU64, vec![word, word], 0, FTy::V128)
+        em.splat_word(word)
     });
     SumBound { bias, outside }
 }
 
 /// The top bit of every lane, as one 64-bit half of a vector.
-pub(crate) fn top_bits(ebits: u32) -> u64 {
+fn top_bits(ebits: u32) -> u64 {
     if ebits == 64 {
         1 << 63
     } else {
@@ -131,19 +131,43 @@ pub(crate) fn top_bits(ebits: u32) -> u64 {
     }
 }
 
-/// True when some lane of a mask has one of the bits of its word set. `GetU64` rather than
-/// `movmskps`, because the register allocator takes a function with it.
-pub(crate) fn failed(em: &mut Em, masks: &[(Val, Val)]) -> Val {
+/// Not zero when some lane of the mask has its top bit set.
+pub(crate) fn top_bit_somewhere(em: &mut Em, mask: Val, ebits: u32) -> Val {
+    // The aarch64 allocator does not take a function with a move mask.
+    if !crate::target::x86_64_machine() {
+        let top = em.make_const(FTy::U64, i128::from(top_bits(ebits)));
+        return forbidden_bits(em, mask, top);
+    }
+    let kind = if ebits == 64 { SimdKind::MoveMaskF64 } else { SimdKind::MoveMaskF32 };
+    em.simd(kind, vec![mask], 0, FTy::U64)
+}
+
+/// Not zero when some 64-bit word of the mask has a bit of `forbidden`.
+pub(crate) fn forbidden_bits(em: &mut Em, mask: Val, forbidden: Val) -> Val {
+    let halves = match em.f.val_ty(mask) {
+        FTy::V256 => vec![0, 1].into_iter().map(|h| em.simd(SimdKind::Half, vec![mask], h, FTy::V128)).collect(),
+        _ => vec![mask],
+    };
+    let mut both: Option<Val> = None;
+    for half in halves {
+        for lane in 0..2 {
+            let word = em.simd(SimdKind::GetU64, vec![half], lane, FTy::U64);
+            both = Some(either(em, both, word));
+        }
+    }
+    let zero = em.make_const(FTy::U64, 0);
+    em.op(FTy::U64, Op::Bin(BinOp::And, both.unwrap_or(zero), forbidden))
+}
+
+fn either(em: &mut Em, a: Option<Val>, b: Val) -> Val {
+    a.map_or(b, |a| em.op(FTy::U64, Op::Bin(BinOp::Or, a, b)))
+}
+
+/// True when one of the words is not zero.
+pub(crate) fn failed(em: &mut Em, hits: &[Val]) -> Val {
     let mut all: Option<Val> = None;
-    for &(mask, forbidden) in masks {
-        let low = em.simd(SimdKind::GetU64, vec![mask], 0, FTy::U64);
-        let high = em.simd(SimdKind::GetU64, vec![mask], 1, FTy::U64);
-        let both = em.op(FTy::U64, Op::Bin(BinOp::Or, low, high));
-        let hit = em.op(FTy::U64, Op::Bin(BinOp::And, both, forbidden));
-        all = Some(match all {
-            None => hit,
-            Some(a) => em.op(FTy::U64, Op::Bin(BinOp::Or, a, hit)),
-        });
+    for &hit in hits {
+        all = Some(either(em, all, hit));
     }
     let zero = em.make_const(FTy::U64, 0);
     let all = all.unwrap_or(zero);

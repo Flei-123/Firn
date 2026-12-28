@@ -3,25 +3,26 @@
 //! is and finishes what the vector loop does not cover.
 
 use crate::fir::{BinOp, BlockId, CmpOp, FTy, Func, Inst, Op, Term, UnOp, Val};
-use crate::vectorize_build::Em;
+use crate::vectorize::build::{Em, Shape};
 use crate::fx::HashMap;
 use crate::simd::SimdKind;
-use crate::vectorize::{Cls, Plan, Step, UNROLL};
-use crate::vectorize_alias::guard_overlaps;
-use crate::vectorize_guard::{failed, sum_bound, top_bits, SumBound};
-use crate::vectorize_ops::{pair_kind, shift_add_kinds, LaneOp};
+use crate::vectorize::exit::{leave_mid_loop, rejoin_scalar, values_after, Exit};
+use crate::vectorize::linear::{self, lane_type, Start};
+use crate::vectorize::{wide, Cls, Plan, Step};
+use crate::vectorize::alias::guard_overlaps;
+use crate::vectorize::guard::{failed, forbidden_bits, sum_bound, top_bit_somewhere, SumBound};
+use crate::vectorize::ops::{pair_kind, shift_add_kinds, LaneOp};
 
 /// How many chunks the vector loop runs, and how many elements that is.
-struct Trip {
-    chunks: Val,
-    covered: Val,
+pub(crate) struct Trip {
+    pub chunks: Val,
+    pub covered: Val,
 }
 
 /// The loop tests of the scalar loop, once for the whole vector loop: it stops at least one
 /// element before the first test that would end the loop.
 fn trip_count(em: &mut Em, plan: &Plan) -> Option<Trip> {
-    let lanes = 128 / plan.ebits;
-    let shift = (lanes * UNROLL).trailing_zeros() as i128;
+    let shift = em.shape.elements(plan.ebits).trailing_zeros() as i128;
     let mut lim: Option<Val> = None;
     for t in &plan.tests {
         let n = em.mat(plan, t.n)?;
@@ -44,9 +45,13 @@ fn trip_count(em: &mut Em, plan: &Plan) -> Option<Trip> {
     let lm1 = em.op(FTy::U64, Op::Bin(BinOp::Sub, lim, one));
     let sh = em.make_const(FTy::U64, shift);
     let chunks = em.op(FTy::U64, Op::Bin(BinOp::Shr, lm1, sh));
-    let zero = em.make_const(FTy::U64, 0);
-    let nz = em.op(FTy::Bool, Op::Cmp { op: CmpOp::Ne, ty: FTy::U64, a: chunks, b: zero });
-    em.require(nz);
+    if em.shape == Shape::SSE2 {
+        let zero = em.make_const(FTy::U64, 0);
+        let nz = em.op(FTy::Bool, Op::Cmp { op: CmpOp::Ne, ty: FTy::U64, a: chunks, b: zero });
+        em.require(nz);
+    } else {
+        wide::enter(em, chunks);
+    }
     let covered = em.op(FTy::U64, Op::Bin(BinOp::Shl, chunks, sh));
     Some(Trip { chunks, covered })
 }
@@ -56,6 +61,8 @@ struct Setup {
     /// The first address of every key.
     first: Vec<Val>,
     splats: HashMap<Val, Val>,
+    /// For every entry of `plan.linear`.
+    starts: Vec<Start>,
     sums: Vec<Option<SumBound>>,
     acc_inits: Vec<Val>,
     acc_idents: Vec<Val>,
@@ -80,7 +87,8 @@ fn splats(em: &mut Em, plan: &Plan) -> Option<HashMap<Val, Val>> {
     }
     for v in wanted {
         let c = plan.rep.get(&v).copied().unwrap_or(v);
-        if plan.cls.get(&c) != Some(&Cls::Vec) && !splats.contains_key(&c) {
+        let changes = plan.cls.get(&c) == Some(&Cls::Vec) || plan.linear.iter().any(|l| l.val == c);
+        if !changes && !splats.contains_key(&c) {
             let s = em.splat(plan, c)?;
             splats.insert(c, s);
         }
@@ -89,6 +97,9 @@ fn splats(em: &mut Em, plan: &Plan) -> Option<HashMap<Val, Val>> {
 }
 
 fn setup(em: &mut Em, plan: &Plan, covered: Val) -> Option<Setup> {
+    let mid_exit = plan.guarded() && !plan.store_keys.is_empty();
+    // The last tests, so that no vector is made before the loop is certain to run.
+    let first = guard_overlaps(em, plan, covered, !mid_exit)?;
     let mut sums: Vec<Option<SumBound>> = Vec::new();
     for a in &plan.accs {
         sums.push(match a.checked {
@@ -99,19 +110,18 @@ fn setup(em: &mut Em, plan: &Plan, covered: Val) -> Option<Setup> {
             false => None,
         });
     }
-    let mid_exit = plan.guarded() && !plan.store_keys.is_empty();
-    let first = guard_overlaps(em, plan, covered, !mid_exit)?;
     let splats = splats(em, plan)?;
+    let starts = plan.linear.iter().map(|&l| linear::start(em, plan, l)).collect::<Option<Vec<_>>>()?;
     let mut acc_inits: Vec<Val> = Vec::new();
     let mut acc_idents: Vec<Val> = Vec::new();
     for a in &plan.accs {
         acc_inits.push(em.lane_vec(plan, a.init, a.ty, a.op)?);
         acc_idents.push(em.ident_vec(a.op));
     }
-    Some(Setup { first, splats, sums, acc_inits, acc_idents, mid_exit })
+    Some(Setup { first, splats, starts, sums, acc_inits, acc_idents, mid_exit })
 }
 
-/// The collected bits of the checks, see `vectorize_guard`.
+/// The collected bits of the checks, see `vectorize/guard.rs`.
 #[derive(Clone)]
 struct Masks {
     overflow: Option<Val>,
@@ -126,23 +136,23 @@ fn collect(em: &mut Em, mask: &mut Option<Val>, bits: Val) {
 }
 
 fn masks_failed(em: &mut Em, plan: &Plan, s: &Setup, masks: &Masks) -> Val {
-    let mut pairs: Vec<(Val, Val)> = Vec::new();
+    let mut hits: Vec<Val> = Vec::new();
     if let Some(m) = masks.overflow {
-        let top = em.make_const(FTy::U64, i128::from(top_bits(plan.ebits)));
-        pairs.push((m, top));
+        hits.push(top_bit_somewhere(em, m, plan.ebits));
     }
     for (m, sum) in masks.ranges.iter().zip(&s.sums) {
         if let (Some(m), Some(sum)) = (m, sum) {
-            pairs.push((*m, sum.outside));
+            hits.push(forbidden_bits(em, *m, sum.outside));
         }
     }
-    failed(em, &pairs)
+    failed(em, &hits)
 }
 
 /// The phis at the top of the vector loop.
-struct Heads {
+pub(crate) struct Heads {
     ptrs: Vec<Val>,
-    accs: Vec<Vec<Val>>,
+    linear: Vec<Val>,
+    pub accs: Vec<Vec<Val>>,
 }
 
 /// One chunk of the vector loop as far as it is computed.
@@ -166,7 +176,7 @@ impl Chunk {
                     Some(&v) => v,
                     None => {
                         let ptr = em.vector_at(heads.ptrs[*key], j);
-                        let v = em.simd(SimdKind::Load, vec![ptr], 0, FTy::V128);
+                        let v = em.load(ptr);
                         if self.forward {
                             self.known.insert((*key, j), v);
                         }
@@ -182,10 +192,10 @@ impl Chunk {
                         let vb = get(&self.vmap, *b)?;
                         em.vector(*kind, va, vb)
                     }
-                    LaneOp::Shift(kind, k) => em.simd(*kind, vec![va], *k, FTy::V128),
+                    LaneOp::Shift(kind, k) => em.simd(*kind, vec![va], *k, em.shape.vector()),
                     LaneOp::ShiftAdd(k) => {
                         let (shl, add) = shift_add_kinds(plan.ebits);
-                        let scaled = em.simd(shl, vec![va], *k, FTy::V128);
+                        let scaled = em.simd(shl, vec![va], *k, em.shape.vector());
                         em.vector(add, scaled, va)
                     }
                 };
@@ -219,6 +229,21 @@ impl Chunk {
         Some(())
     }
 
+    /// All vectors of the linear values, and the first ones of the next chunk.
+    fn linear(&mut self, em: &mut Em, plan: &Plan, s: &Setup, heads: &Heads) -> Option<Vec<Val>> {
+        let add = pair_kind(BinOp::Add, lane_type(plan.ebits))?;
+        let mut next = Vec::new();
+        for ((l, start), &head) in plan.linear.iter().zip(&s.starts).zip(&heads.linear) {
+            let mut v = head;
+            for j in 0..em.shape.unroll {
+                self.vmap.insert((l.val, j), v);
+                v = em.vector(add, v, start.step);
+            }
+            next.push(v);
+        }
+        Some(next)
+    }
+
     fn store(&mut self, em: &mut Em, plan: &Plan, s: &Setup, (key, j, ptr, v): (usize, u32, Val, Val)) {
         if self.forward {
             // Where two keys may be the same memory, a store makes the other one's copy stale.
@@ -237,13 +262,7 @@ impl Chunk {
     }
 }
 
-/// What the vector loop leaves behind: `cur` is the block behind it.
-struct Exit {
-    covered: Val,
-    accs: Vec<Vec<Val>>,
-}
-
-fn phi(dst: Val, ty: FTy, incoming: Vec<(BlockId, Val)>) -> Inst {
+pub(crate) fn phi(dst: Val, ty: FTy, incoming: Vec<(BlockId, Val)>) -> Inst {
     Inst::new(Some(dst), ty, Op::Phi { incoming })
 }
 
@@ -252,13 +271,13 @@ fn vector_loop(em: &mut Em, plan: &Plan, s: &Setup, trip: &Trip) -> Option<Exit>
     // scalar code, so the checks are read once, behind it.
     let replay = plan.guarded() && !s.mid_exit;
     let mut zero_masks = Masks { overflow: None, ranges: vec![None; plan.accs.len()] };
+    let vector = em.shape.vector();
     let mut zero = None;
     if replay {
-        let z = em.simd(SimdKind::Zero, vec![], 0, FTy::V128);
-        zero = Some(z);
+        zero = Some(em.zero());
         let has_overflow = plan.steps.iter().any(|st| matches!(st, Step::Overflow { .. }));
-        zero_masks.overflow = has_overflow.then(|| em.f.new_val_pub(FTy::V128));
-        zero_masks.ranges = s.sums.iter().map(|sum| sum.as_ref().map(|_| em.f.new_val_pub(FTy::V128))).collect();
+        zero_masks.overflow = has_overflow.then(|| em.f.new_val_pub(vector));
+        zero_masks.ranges = s.sums.iter().map(|sum| sum.as_ref().map(|_| em.f.new_val_pub(vector))).collect();
     }
     let pre = em.cur;
     let vl = em.f.add_block();
@@ -267,7 +286,8 @@ fn vector_loop(em: &mut Em, plan: &Plan, s: &Setup, trip: &Trip) -> Option<Exit>
     let cnt = em.f.new_val_pub(FTy::U64);
     let heads = Heads {
         ptrs: plan.keys.iter().map(|_| em.f.new_val_pub(FTy::Ptr)).collect(),
-        accs: plan.accs.iter().map(|_| (0..UNROLL).map(|_| em.f.new_val_pub(FTy::V128)).collect()).collect(),
+        linear: plan.linear.iter().map(|_| em.f.new_val_pub(vector)).collect(),
+        accs: plan.accs.iter().map(|_| (0..em.shape.unroll).map(|_| em.f.new_val_pub(vector)).collect()).collect(),
     };
     let forward = s.mid_exit || std::env::var_os("FIRN_NO_VEC_FORWARD").is_none();
     let mut chunk = Chunk {
@@ -278,7 +298,8 @@ fn vector_loop(em: &mut Em, plan: &Plan, s: &Setup, trip: &Trip) -> Option<Exit>
         masks: zero_masks.clone(),
         forward,
     };
-    for j in 0..UNROLL {
+    let linear_next = chunk.linear(em, plan, s, &heads)?;
+    for j in 0..em.shape.unroll {
         for st in &plan.steps {
             chunk.step(em, plan, s, &heads, st, j)?;
         }
@@ -294,7 +315,7 @@ fn vector_loop(em: &mut Em, plan: &Plan, s: &Setup, trip: &Trip) -> Option<Exit>
             em.store(ptr, v);
         }
     }
-    let size = i128::from(128 / plan.ebits * UNROLL);
+    let size = i128::from(em.shape.elements(plan.ebits));
     let mut pnext: Vec<Val> = Vec::new();
     for (i, k) in plan.keys.iter().enumerate() {
         let o = em.make_const(FTy::I64, size * k.e as i128);
@@ -315,121 +336,42 @@ fn vector_loop(em: &mut Em, plan: &Plan, s: &Setup, trip: &Trip) -> Option<Exit>
     for (ai, ps) in heads.accs.iter().enumerate() {
         for (j, &p) in ps.iter().enumerate() {
             let init = if j == 0 { s.acc_inits[ai] } else { s.acc_idents[ai] };
-            phis.push(phi(p, FTy::V128, vec![(pre, init), (latch, chunk.acc_next[ai][j])]));
+            phis.push(phi(p, vector, vec![(pre, init), (latch, chunk.acc_next[ai][j])]));
         }
+    }
+    for ((&p, start), &n) in heads.linear.iter().zip(&s.starts).zip(&linear_next) {
+        phis.push(phi(p, vector, vec![(pre, start.first), (latch, n)]));
     }
     if let Some(z) = zero {
         let next = &chunk.masks;
         let firsts = zero_masks.overflow.iter().chain(zero_masks.ranges.iter().flatten());
         let lasts = next.overflow.iter().chain(next.ranges.iter().flatten());
         for (&p, &n) in firsts.zip(lasts) {
-            phis.push(phi(p, FTy::V128, vec![(pre, z), (latch, n)]));
+            phis.push(phi(p, vector, vec![(pre, z), (latch, n)]));
         }
     }
     let body = std::mem::take(&mut em.f.blocks[vl as usize].insts);
     em.f.blocks[vl as usize].insts = phis.into_iter().chain(body).collect();
 
     em.cur = vx;
-    let exit = match bail {
-        Some(out) => leave_mid_loop(em, plan, trip, (out, latch), cnt, &heads, chunk.acc_next),
-        None => {
-            if replay {
-                let bad = masks_failed(em, plan, s, &chunk.masks);
-                let no = em.op(FTy::Bool, Op::Un(UnOp::Not, bad));
-                em.require(no);
-            }
-            Exit { covered: trip.covered, accs: chunk.acc_next }
-        }
-    };
-    Some(exit)
+    if let Some(out) = bail {
+        let exit = leave_mid_loop(em, plan, trip, (out, latch), cnt, &heads, chunk.acc_next);
+        return Some(Exit { accs: behind(em, plan, exit.accs)?, ..exit });
+    }
+    let bad = replay.then(|| masks_failed(em, plan, s, &chunk.masks));
+    let accs = behind(em, plan, chunk.acc_next)?;
+    if let Some(bad) = bad {
+        let no = em.op(FTy::Bool, Op::Un(UnOp::Not, bad));
+        em.require(no);
+    }
+    Some(Exit { covered: trip.covered, accs })
 }
 
-/// Joins the regular end of the vector loop with the bail out in front of a failing chunk.
-fn leave_mid_loop(
-    em: &mut Em,
-    plan: &Plan,
-    trip: &Trip,
-    (out, latch): (BlockId, BlockId),
-    cnt: Val,
-    heads: &Heads,
-    acc_next: Vec<Vec<Val>>,
-) -> Exit {
-    let join = em.cur;
-    em.cur = out;
-    let done = em.op(FTy::U64, Op::Bin(BinOp::Sub, trip.chunks, cnt));
-    let shift = (128 / plan.ebits * UNROLL).trailing_zeros();
-    let sh = em.make_const(FTy::U64, i128::from(shift));
-    let done = em.op(FTy::U64, Op::Bin(BinOp::Shl, done, sh));
-    em.jump(join);
-    em.cur = join;
-    let covered = em.f.new_val_pub(FTy::U64);
-    let mut phis = vec![phi(covered, FTy::U64, vec![(latch, trip.covered), (out, done)])];
-    let mut accs = Vec::new();
-    for (ai, nexts) in acc_next.iter().enumerate() {
-        let mut joined = Vec::new();
-        for (j, &n) in nexts.iter().enumerate() {
-            let p = em.f.new_val_pub(FTy::V128);
-            phis.push(phi(p, FTy::V128, vec![(latch, n), (out, heads.accs[ai][j])]));
-            joined.push(p);
-        }
-        accs.push(joined);
+fn behind(em: &mut Em, plan: &Plan, accs: Vec<Vec<Val>>) -> Option<Vec<Vec<Val>>> {
+    if em.shape == Shape::SSE2 {
+        return Some(accs);
     }
-    em.f.blocks[join as usize].insts = phis;
-    Exit { covered, accs }
-}
-
-/// The values of the loop phis behind the vector loop.
-fn values_after(em: &mut Em, plan: &Plan, exit: &Exit) -> Option<HashMap<Val, Val>> {
-    let mut new_vals: HashMap<Val, Val> = HashMap::default();
-    for iv in &plan.ivs {
-        let init = em.mat(plan, iv.init)?;
-        let step = match plan.ity {
-            FTy::U64 => exit.covered,
-            ity => em.op(ity, Op::Cast { src: exit.covered, from: FTy::U64 }),
-        };
-        let nv = em.op(plan.ity, Op::Bin(BinOp::Add, init, step));
-        new_vals.insert(iv.phi, nv);
-    }
-    for (ai, a) in plan.accs.iter().enumerate() {
-        let kind = pair_kind(a.op, a.ty)?;
-        let mut v = exit.accs[ai][0];
-        for &x in &exit.accs[ai][1..] {
-            v = em.vector(kind, v, x);
-        }
-        let (lane_n, lane_k, lty) =
-            if plan.ebits == 64 { (2u8, SimdKind::GetU64, FTy::U64) } else { (4u8, SimdKind::GetU32, FTy::U32) };
-        let mut r = em.simd(lane_k, vec![v], 0, lty);
-        for l in 1..lane_n {
-            let x = em.simd(lane_k, vec![v], l, lty);
-            r = em.op(lty, Op::Bin(a.op, r, x));
-        }
-        if lty != a.ty {
-            r = em.op(a.ty, Op::Cast { src: r, from: lty });
-        }
-        new_vals.insert(a.phi, r);
-    }
-    Some(new_vals)
-}
-
-/// Gives the phis of the scalar loop their new ways in: untouched values from every failed test,
-/// the values behind the vector loop from its end.
-fn rejoin_scalar(em: &mut Em, plan: &Plan, new_vals: &HashMap<Val, Val>) {
-    let end = em.cur;
-    em.jump(em.h);
-    let mut fails = std::mem::take(&mut em.fails);
-    fails.sort();
-    fails.dedup();
-    let p = plan.p as BlockId;
-    for i in &mut em.f.blocks[plan.h].insts {
-        let dst = i.dst;
-        let Op::Phi { incoming } = &mut i.op else { continue };
-        let Some(pos) = incoming.iter().position(|(bb, _)| *bb == p) else { continue };
-        let (_, init) = incoming.remove(pos);
-        incoming.extend(fails.iter().map(|&fb| (fb, init)));
-        if let Some(&nv) = dst.and_then(|d| new_vals.get(&d)) {
-            incoming.push((end, nv));
-        }
-    }
+    wide::leave(em, plan, accs)
 }
 
 fn build(em: &mut Em, plan: &Plan) -> Option<()> {
@@ -441,19 +383,24 @@ fn build(em: &mut Em, plan: &Plan) -> Option<()> {
     Some(())
 }
 
+/// The loop on 128-bit vectors, and in front of it one on 256-bit vectors where that pays off.
 pub(crate) fn apply(f: &mut Func, plan: &Plan) -> bool {
-    let nb_before = f.blocks.len();
-    let nv_before = f.val_types.len();
-    let h = plan.h as BlockId;
+    let Some(narrow) = build_loop(f, plan, Shape::SSE2, plan.h as BlockId) else { return false };
+    let wide = wide::shape(plan).and_then(|shape| build_loop(f, plan, shape, narrow));
+    f.blocks[plan.p].term = Term::Br(wide.unwrap_or(narrow));
+    true
+}
+
+/// Its first block. `fail` is where the loop goes when one of its tests does not hold.
+fn build_loop(f: &mut Func, plan: &Plan, shape: Shape, fail: BlockId) -> Option<BlockId> {
+    let (blocks, values) = (f.blocks.len(), f.val_types.len());
     let first = f.add_block();
-    let mut em = Em::new(f, first, h);
-    let built = build(&mut em, plan).is_some();
-    if !built {
-        f.blocks.truncate(nb_before);
-        f.val_types.truncate(nv_before);
+    let built = build(&mut Em::new(f, first, plan.h as BlockId, fail, shape), plan);
+    if built.is_none() {
+        f.blocks.truncate(blocks);
+        f.val_types.truncate(values);
     }
-    f.blocks[plan.p].term = Term::Br(if built { first } else { h });
-    built
+    built.map(|()| first)
 }
 
 fn operand(

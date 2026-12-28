@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
 
+mod alias;
+mod build;
+mod emit;
+mod exit;
+mod guard;
+mod linear;
+mod ops;
+mod wide;
+
 use crate::fir::{BinOp, CmpOp, FTy, Func, Op, Term, Val};
 use crate::fx::{HashMap, HashSet};
-use crate::vectorize_guard::Overflow;
-use crate::vectorize_ops::{lane_op, LaneOp};
+use crate::vectorize::guard::Overflow;
+use crate::vectorize::linear::Linear;
+use crate::vectorize::ops::{lane_op, LaneOp};
 
-pub(crate) const UNROLL: u32 = 2;
 const MAX_CHAIN: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -14,6 +23,8 @@ pub(crate) enum Cls {
     Iv(i128),
     Idx(i128, u64),
     Addr(Val, i128, u64),
+    /// Grows by this factor per iteration, see `linear.rs`.
+    Linear(u64),
     Vec,
     Acc,
     AccNext,
@@ -74,6 +85,8 @@ pub(crate) struct Plan {
     pub steps: Vec<Step>,
     pub keys: Vec<Key>,
     pub store_keys: Vec<usize>,
+    /// The linear values that are used in lanes.
+    pub linear: Vec<Linear>,
     pub inv_loads: Vec<Val>,
     pub ebits: u32,
     pub rep: HashMap<Val, Val>,
@@ -154,7 +167,7 @@ pub fn run(f: &mut Func) -> usize {
         }
         match found {
             Some(plan) => {
-                if crate::vectorize_emit::apply(f, &plan) {
+                if crate::vectorize::emit::apply(f, &plan) {
                     count += 1;
                 }
             }
@@ -371,6 +384,7 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
     let mut steps: Vec<Step> = Vec::new();
     let mut store_keys: Vec<usize> = Vec::new();
     let mut tests: Vec<Test> = Vec::new();
+    let mut linear: Vec<Linear> = Vec::new();
     let mut inv_loads: Vec<Val> = Vec::new();
     let mut rep: HashMap<Val, Val> = HashMap::default();
     let mut load_canon: HashMap<(Val, u32, bool), Val> = HashMap::default();
@@ -399,7 +413,7 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                 None => {
                     if let Op::Store { addr, val } = &i.op {
                         let ak = get(&cls, *addr);
-                        let vc = get(&cls, *val);
+                        let vc = linear::as_lanes(&mut linear, *val, get(&cls, *val));
                         let (base, c, e) = match ak {
                             Cls::Addr(b, c, e) => (b, c, e),
                             _ => return None,
@@ -447,23 +461,30 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                 }
                 Op::Bin(..) | Op::CheckedBin { .. } => {
                     let (op, a, bb, checked) = binary(&i.op)?;
-                    let (ca, cb) = (get(&cls, a), get(&cls, bb));
+                    let known = consts.get(&bb).copied();
+                    let (mut ca, mut cb) = (get(&cls, a), get(&cls, bb));
+                    let grows = if checked || !i.ty.is_int() { None } else { linear::combine(op, ca, cb, known) };
+                    if grows.is_none() {
+                        ca = linear::as_lanes(&mut linear, a, ca);
+                        cb = linear::as_lanes(&mut linear, bb, cb);
+                    }
                     // A checked operation may only be a lane or the step of a sum.
                     let lanes = matches!((ca, cb), (Cls::Vec, Cls::Vec | Cls::Inv) | (Cls::Inv, Cls::Vec));
                     if checked && !lanes && !acc_back.contains_key(&d) {
                         return None;
                     }
                     match (op, ca, cb) {
-                        (_, Cls::Inv, Cls::Inv) if i.ty != FTy::V128 => {
+                        (_, Cls::Inv, Cls::Inv) if !i.ty.is_vector() => {
                             cls.insert(d, Cls::Inv);
                         }
                         (BinOp::Add, Cls::Iv(c), Cls::Inv) | (BinOp::Add, Cls::Inv, Cls::Iv(c)) if i.ty == ity => {
                             let o = if matches!(ca, Cls::Iv(_)) { bb } else { a };
                             let Some(&k) = consts.get(&o) else {
-                                // `p + i` on integers: the address of a byte
                                 if i.ty != FTy::U64 {
-                                    return None;
+                                    cls.insert(d, grows?);
+                                    continue;
                                 }
+                                // `p + i` on integers: the address of a byte
                                 cls.insert(d, Cls::Addr(canon(&rep, o), c, 1));
                                 continue;
                             };
@@ -471,8 +492,8 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                             c_hi = c_hi.max(c + k);
                             cls.insert(d, Cls::Iv(c + k));
                         }
-                        (BinOp::Sub, Cls::Iv(c), Cls::Inv) if i.ty == ity => {
-                            let k = *consts.get(&bb)?;
+                        (BinOp::Sub, Cls::Iv(c), Cls::Inv) if i.ty == ity && known.is_some() => {
+                            let k = known?;
                             c_lo = c_lo.min(c - k);
                             c_hi = c_hi.max(c - k);
                             cls.insert(d, Cls::Iv(c - k));
@@ -481,12 +502,8 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                         (BinOp::Add, Cls::Inv, Cls::Idx(c, e)) if i.ty == FTy::U64 => {
                             cls.insert(d, Cls::Addr(canon(&rep, a), c, e));
                         }
-                        (BinOp::Mul, Cls::Iv(c), Cls::Inv) if i.ty == FTy::U64 => {
-                            let k = *consts.get(&bb)?;
-                            if k <= 0 || k > 64 {
-                                return None;
-                            }
-                            cls.insert(d, Cls::Idx(c, k as u64));
+                        (BinOp::Mul, Cls::Iv(c), Cls::Inv) if i.ty == FTy::U64 && known.is_some_and(|k| (1..=64).contains(&k)) => {
+                            cls.insert(d, Cls::Idx(c, known? as u64));
                         }
                         (_, Cls::Acc, x) | (_, x, Cls::Acc) if acc_back.contains_key(&d) => {
                             if x != Cls::Vec {
@@ -505,7 +522,7 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                             steps.push(Step::AccUpd { acc: ai, x: xv });
                         }
                         (_, Cls::Vec | Cls::Inv, Cls::Vec | Cls::Inv) => {
-                            let lane = lane_op(op, i.ty, consts.get(&bb).copied())?;
+                            let lane = lane_op(op, i.ty, known)?;
                             set_bits(i.ty, &mut ebits)?;
                             cls.insert(d, Cls::Vec);
                             steps.push(Step::Bin { dst: d, op: lane, a: a, b: bb });
@@ -514,7 +531,9 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                                 steps.push(Step::Overflow { kind, a: a, b: bb, r: d });
                             }
                         }
-                        _ => return None,
+                        _ => {
+                            cls.insert(d, grows?);
+                        }
                     }
                 }
                 Op::Cast { src, from } => match get(&cls, *src) {
@@ -530,7 +549,9 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
                     Cls::Inv => {
                         cls.insert(d, Cls::Inv);
                     }
-                    _ => return None,
+                    c => {
+                        cls.insert(d, linear::cast(c, *from, i.ty)?);
+                    }
                 },
                 Op::PtrAdd { base, off } => match (get(&cls, *base), get(&cls, *off)) {
                     (Cls::Inv, Cls::Idx(c, e)) => {
@@ -639,6 +660,7 @@ fn analyze(f: &Func, preds: &[Vec<usize>], h: usize) -> Option<Plan> {
         steps,
         keys,
         store_keys,
+        linear,
         inv_loads,
         ebits,
         rep,
