@@ -18,6 +18,11 @@ impl<'a> Reader<'a> {
         self.data.is_empty()
     }
 
+    /// How many bytes are left?
+    pub(crate) fn rest(&self) -> usize {
+        self.data.len()
+    }
+
     pub(crate) fn byte(&mut self) -> Option<u8> {
         let (b, rest) = self.data.split_first()?;
         self.data = rest;

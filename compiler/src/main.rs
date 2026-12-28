@@ -143,6 +143,7 @@ mod core;
 mod inline;
 mod inline_sites;
 mod inline_heat;
+mod inline_reach;
 mod inline_once;
 mod inline_tier;
 mod layout;
@@ -284,6 +285,7 @@ mod bitsel;
 mod bswapload;
 mod buildcache;
 mod check;
+mod rebuild;
 mod recheck;
 mod cacheextras;
 mod fncache;
@@ -1046,9 +1048,27 @@ fn run(opts: &Options) -> i32 {
     if let (Some(dir), Some(rkey)) = (&cache_dir, &resolve_key) {
         let answer = match cachemanifest::lookup(dir, rkey) {
             Lookup::Same(key) => cache_hit(opts, path, &target_out_manifest, dir, &key),
-            Lookup::Edited(seen) if opts.emit == Emit::Check && recheck::can_follow(opts) => {
-                let slot = recheck::Slot { dir, key: rkey };
-                recheck::Edited { slot, opts, world: &world, root: path, seen }.check()
+            Lookup::Edited(seen) => {
+                let edited = recheck::Edited { slot: recheck::Slot { dir, key: rkey }, opts, world: &world, root: path, seen };
+                match opts.emit {
+                    Emit::Check if recheck::can_follow(opts) => edited.check(),
+                    _ if rebuild::can_follow(opts) => {
+                        let mut tm = Timings::new(phase_timings(opts));
+                        match rebuild::follow(&edited) {
+                            Some(rebuild::Outcome::Failed(code)) => Some(code),
+                            Some(rebuild::Outcome::Done(rebuild::Program { module, key })) => {
+                                tm.mark("partial front end");
+                                let note = |key: &str| edited.finished(key);
+                                let entry = Some(CacheEntry { dir, key: &key, note: &note, is_open: true });
+                                let out = target_out_manifest.clone();
+                                let back = BackEnd { opts, path, out, cli_args: &cli_args, manifest_paths: &manifest_paths, entry };
+                                Some(back_end(back, module, tm))
+                            }
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                }
             }
             _ => None,
         };
@@ -1222,12 +1242,13 @@ fn run(opts: &Options) -> i32 {
         return if dg.has_errors() { 1 } else { 0 };
     }
 
-    let is_followed = opts.emit == Emit::Check && resolve_key.is_some() && recheck::can_follow(opts);
+    let is_check = opts.emit == Emit::Check;
+    let is_followed = resolve_key.is_some() && if is_check { recheck::can_follow(opts) } else { rebuild::can_follow(opts) };
     if is_followed {
         recheck::listen();
     }
     // ROUND 82: from here on the phases are measured (`--timings`).
-    let mut tm = Timings::new(opts.timings);
+    let mut tm = Timings::new(phase_timings(opts));
     let input = frontend::Input { opts, files: &files, world: &world, path };
     recheck::hold_warnings();
     let front = frontend::run(&input, &mut dg, &mut tm);
@@ -1281,13 +1302,64 @@ fn run(opts: &Options) -> i32 {
         );
     }
 
+    if is_followed && !has_comptime && !buildcache::tainted() {
+        if let (Some(dir), Some(rkey)) = (&cache_dir, &resolve_key) {
+            rebuild::remember(recheck::Slot { dir, key: rkey }, opts, &world, path, &files, &module);
+            tm.mark("keep program");
+        }
+    }
+
     if opts.emit == Emit::FirRaw {
         print!("{}", module.to_text());
         return 0;
     }
 
+    let note = |key: &str| {
+        if let (Some(dir), Some(rkey)) = (&cache_dir, &resolve_key) {
+            cachemanifest::store(dir, rkey, key);
+        }
+    };
+    let entry = match (&cache_dir, &cache_key) {
+        (Some(dir), Some(key)) => Some(CacheEntry { dir, key, note: &note, is_open: !has_comptime }),
+        _ => None,
+    };
+    let back = BackEnd { opts, path, out: target_out_manifest, cli_args: &cli_args, manifest_paths: &manifest_paths, entry };
+    back_end(back, module, tm)
+}
+
+/// Where the result of this build goes in the build cache.
+struct CacheEntry<'a> {
+    dir: &'a PathBuf,
+    key: &'a str,
+    /// tells the resolve manifest that the entry is there
+    note: &'a dyn Fn(&str),
+    /// the key holds everything the build depends on
+    is_open: bool,
+}
+
+/// Can the result be stored?
+fn open_entry(entry: Option<CacheEntry>) -> Option<CacheEntry> {
+    let is_open = |e: &CacheEntry| e.is_open && !buildcache::tainted();
+    if entry.as_ref().is_some_and(|e| !is_open(e)) {
+        buildcache::log("skip");
+    }
+    entry.filter(is_open)
+}
+
+struct BackEnd<'a> {
+    opts: &'a Options,
+    path: &'a Path,
+    out: Option<PathBuf>,
+    cli_args: &'a [String],
+    manifest_paths: &'a [String],
+    entry: Option<CacheEntry<'a>>,
+}
+
+/// From raw FIR to the finished file.
+fn back_end(job: BackEnd, mut module: fir::Module, mut tm: Timings) -> i32 {
+    let BackEnd { opts, path, out: target_out_manifest, cli_args, manifest_paths, entry } = job;
     pgo::hash::record(&module);
-    fncache_open(opts, &cli_args, &manifest_paths);
+    fncache_open(opts, cli_args, manifest_paths);
 
     // --- Optimizer ---
     if opts.optimize {
@@ -1377,20 +1449,9 @@ fn run(opts: &Options) -> i32 {
     // ROUND WASM: the third target writes no assembler text. Its module is
     // finished in memory, so it leaves the pipeline here, before `as`/`ld`.
     if target::active().is_wasm() {
-        let store = match (&cache_dir, &cache_key) {
-            (Some(dir), Some(key)) if !buildcache::tainted() && !has_comptime => Some((dir.clone(), key.clone())),
-            (Some(_), Some(_)) => {
-                buildcache::log("skip");
-                None
-            }
-            _ => None,
-        };
-        let manifest = match (&store, &resolve_key) {
-            (Some((dir, key)), Some(rkey)) => Some((dir.clone(), rkey.clone(), key.clone())),
-            _ => None,
-        };
+        let entry = open_entry(entry);
         fncache::close();
-        return emit_wasm(opts, &module, path, target_out_manifest, &mut tm, store, manifest);
+        return emit_wasm(opts, &module, path, target_out_manifest, &mut tm, entry);
     }
     pgo::instrument::plan(&module);
     let emitted = match target::arch() {
@@ -1411,19 +1472,13 @@ fn run(opts: &Options) -> i32 {
     heaptrim::release_free_pages();
     tm.mark("codegen");
     let mut slot = None;
-    if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
-        if !buildcache::tainted() && !has_comptime {
-            let link = buildcache::LinkInfo::capture();
-            let extras = cacheextras::Extras::of_this_build();
-            if let Some(object_key) = buildcache::store(dir, key, &link, &extras, cached_text(opts, &asm)) {
-                buildcache::log("store");
-                slot = Some(buildcache::Slot { dir: dir.clone(), key: key.clone(), objects: object_key });
-                if let Some(rkey) = &resolve_key {
-                    cachemanifest::store(dir, rkey, key);
-                }
-            }
-        } else {
-            buildcache::log("skip");
+    if let Some(CacheEntry { dir, key, note, .. }) = open_entry(entry) {
+        let link = buildcache::LinkInfo::capture();
+        let extras = cacheextras::Extras::of_this_build();
+        if let Some(object_key) = buildcache::store(dir, key, &link, &extras, cached_text(opts, &asm)) {
+            buildcache::log("store");
+            slot = Some(buildcache::Slot { dir: dir.clone(), key: key.to_string(), objects: object_key });
+            note(key);
         }
     }
     let link = buildcache::LinkInfo::capture();
@@ -1465,6 +1520,11 @@ fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>,
     }
     let mut tm = Timings::new(false);
     Some(finish(opts, path, target_out_manifest.clone(), asm.as_deref(), object, &head.link, Some(&slot), &mut tm))
+}
+
+/// `FIRN_PHASE_TIMINGS=1` measures like `--timings` but leaves the build cache on.
+fn phase_timings(opts: &Options) -> bool {
+    opts.timings || std::env::var_os("FIRN_PHASE_TIMINGS").is_some()
 }
 
 fn cache_dir_for(opts: &Options) -> Option<PathBuf> {
@@ -1714,8 +1774,7 @@ fn emit_wasm(
     path: &Path,
     target_out_manifest: Option<PathBuf>,
     tm: &mut Timings,
-    store: Option<(PathBuf, String)>,
-    manifest: Option<(PathBuf, String, String)>,
+    entry: Option<CacheEntry>,
 ) -> i32 {
     if opts.test_mode {
         driver_error!("--test builds and runs a native test binary; with --target=wasm32-browser build the module and run it under a host (tools/wasm/run.mjs)");
@@ -1756,12 +1815,10 @@ fn emit_wasm(
         return 2;
     }
     tm.mark("write .wasm");
-    if let (Some((dir, key)), Emit::Exe) = (&store, opts.emit) {
+    if let (Some(CacheEntry { dir, key, note, .. }), Emit::Exe) = (entry, opts.emit) {
         if buildcache::store_wasm(dir, key, &cacheextras::Extras::of_this_build(), &out.binary) {
             buildcache::log("store");
-            if let Some((mdir, rkey, mkey)) = &manifest {
-                cachemanifest::store(mdir, rkey, mkey);
-            }
+            note(key);
         }
     }
     tm.print();

@@ -3,6 +3,7 @@
 //! was checked in full.
 
 use super::driver::{Answer, Job};
+use super::renewed::{Renewed, Translation};
 use super::edit::{self, Full};
 use super::plan::Plan;
 use super::split::split;
@@ -35,12 +36,12 @@ impl Edited<'_> {
     /// The exit code, or `None` if only a full check can tell.
     pub(crate) fn check(self) -> Option<i32> {
         match self.answer() {
-            Ok((answer, state)) => {
+            Ok((answer, plan)) => {
                 answer.warnings.into_iter().for_each(|(span, msg)| answer.errors.warn(span, msg));
                 if answer.errors.has_errors() {
                     return Some(crate::report(&answer.errors));
                 }
-                self.store(&state);
+                self.store(plan.state());
                 buildcache::log("partial check");
                 Some(0)
             }
@@ -51,7 +52,36 @@ impl Edited<'_> {
         }
     }
 
-    fn answer(&self) -> Result<(Answer, Rc<State>), Full> {
+    /// The changed functions, translated for a build.
+    pub(crate) fn translate(&self) -> Result<Translation, Full> {
+        let (answer, plan) = self.answer()?;
+        let Answer { errors, warnings, module, lost_instance } = answer;
+        if !errors.has_errors() {
+            plan.builds()?;
+            if lost_instance {
+                return Err("an instance of a generic may no longer be part of the program");
+            }
+        }
+        if errors.has_errors() {
+            warnings.into_iter().for_each(|(span, msg)| errors.warn(span, msg));
+            return Ok(Translation::Failed(crate::report(&errors)));
+        }
+        let module = module.ok_or("the front end gave no module")?;
+        Ok(Translation::Done(Renewed { module, key: self.key(plan.state()), plan, messages: errors, warnings }))
+    }
+
+    /// The build goes on with what `translate` found.
+    pub(crate) fn accept(&self, renewed: &Renewed) {
+        self.record_inputs(renewed.plan.state());
+        renewed.warnings.iter().for_each(|(span, msg)| renewed.messages.warn(*span, msg.clone()));
+    }
+
+    /// The result for the edited program is stored under `key`: the next run finds it.
+    pub(crate) fn finished(&self, key: &str) {
+        cachemanifest::store_seen(self.slot.dir, self.slot.key, key, &self.seen);
+    }
+
+    fn answer(&self) -> Result<(Answer, Plan), Full> {
         let state = Rc::new(self.slot.load().ok_or("there is no state of a full check")?);
         let inputs = Extras::parse(&state.inputs).ok_or("the stored state is damaged")?;
         if !inputs.deps_hold() {
@@ -74,7 +104,7 @@ impl Edited<'_> {
             return Err("the edit makes the compiler load other modules");
         }
         let mut plan = Plan::new(state.clone(), edits)?;
-        Ok((job.run(&mut plan)?, state))
+        Ok((job.run(&mut plan)?, plan))
     }
 
     /// Number and text of the files that are not as in the last full check. That one can be older
@@ -132,14 +162,22 @@ impl Edited<'_> {
         if buildcache::tainted() {
             return;
         }
+        self.record_inputs(state);
+        let key = self.key(state);
+        if crate::check::verdict::store(self.slot.dir, &key) {
+            self.finished(&key);
+        }
+    }
+
+    fn record_inputs(&self, state: &State) {
         if let Some(inputs) = Extras::parse(&state.inputs) {
             inputs.deps.into_iter().for_each(buildcache::record);
         }
+    }
+
+    fn key(&self, state: &State) -> String {
         let digests = self.digests();
         let files = state.files.iter().map(|f| (f.path.as_str(), digests.get(&f.path).map_or(f.digest.as_str(), |d| d.as_str())));
-        let key = buildcache::edited_key(self.slot.key, files);
-        if crate::check::verdict::store(self.slot.dir, &key) {
-            cachemanifest::store_seen(self.slot.dir, self.slot.key, &key, &self.seen);
-        }
+        buildcache::edited_key(self.slot.key, files)
     }
 }

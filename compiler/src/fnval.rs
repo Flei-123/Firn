@@ -42,6 +42,7 @@
 //! value (proof: `tools/fnval/run.sh`).
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 
 /// Prefix of every function record in `.rodata`. It is file local (`.L`) and
 /// contains a dot, so it can never collide with a symbol of the source text.
@@ -49,9 +50,8 @@ const RECORD_LABEL: &str = ".L__fnv.";
 
 #[derive(Default)]
 struct Registry {
-    /// Symbol names for which a static record has to be emitted, in the
-    /// order in which they were first needed (deterministic output).
-    records: Vec<String>,
+    /// Symbol names for which a static record has to be emitted.
+    records: BTreeSet<String>,
 }
 
 thread_local! {
@@ -65,10 +65,7 @@ pub(crate) fn hook_reset() {
 /// Registers a static record for the function `name` and yields its key.
 pub(crate) fn record_of(name: &str) -> String {
     REG.with(|r| {
-        let mut reg = r.borrow_mut();
-        if !reg.records.iter().any(|x| x == name) {
-            reg.records.push(name.to_string());
-        }
+        r.borrow_mut().records.insert(name.to_string());
     });
     name.to_string()
 }
@@ -77,6 +74,12 @@ pub(crate) fn record_of(name: &str) -> String {
 /// that would have used the others).
 pub(crate) fn retain_records(keep: impl Fn(&str) -> bool) {
     REG.with(|r| r.borrow_mut().records.retain(|k| keep(k)));
+}
+
+/// By name: the order of the lowering differs between a full build and one of
+/// the changed functions only.
+pub(crate) fn records() -> BTreeSet<String> {
+    REG.with(|r| r.borrow().records.clone())
 }
 
 pub(crate) fn has_records() -> bool {
@@ -92,7 +95,7 @@ pub(crate) fn record_label(key: &str) -> String {
 pub(crate) fn records_asm() -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let recs: Vec<String> = REG.with(|r| r.borrow().records.clone());
+    let recs = records();
     if recs.is_empty() {
         return out;
     }

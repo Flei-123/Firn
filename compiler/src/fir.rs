@@ -725,6 +725,18 @@ impl Op {
     }
 }
 
+impl Op {
+    /// The texts a failed check of this operation prints.
+    pub(crate) fn messages(&mut self) -> impl Iterator<Item = &mut String> {
+        let (first, second) = match self {
+            Op::CheckedBin { msg, .. } | Op::CheckedCast { msg, .. } | Op::CheckedIdx { msg, .. } | Op::CheckedIdxV { msg, .. } => (Some(msg), None),
+            Op::CheckedDiv { msg_zero, msg_range, .. } => (Some(msg_zero), Some(msg_range)),
+            _ => (None, None),
+        };
+        first.into_iter().chain(second)
+    }
+}
+
 /// **ROUND 94** -- the source position of ONE instruction.
 ///
 /// Until this round FIR carried no positions at all: `dwarf.rs` kept a side

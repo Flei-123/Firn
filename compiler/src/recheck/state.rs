@@ -21,7 +21,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 const MAGIC: &[u8; 8] = b"FIRNRE02";
-const HEAD: usize = MAGIC.len() + size_of::<u64>();
+pub(super) const HEAD: usize = MAGIC.len() + size_of::<u64>();
 
 pub(super) const KINDS: [Kind; 12] = [
     Kind::Import,
@@ -344,9 +344,13 @@ fn facts_by_function(facts: Facts) -> HashMap<String, Vec<(Topic, Vec<u8>)>> {
 
 // ------------------------------------------------------------------ Reading
 
+/// The checksum in the head of a state.
+pub(super) fn sum_of(bytes: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(*bytes.strip_prefix(MAGIC)?.first_chunk::<8>()?))
+}
+
 pub(super) fn load(bytes: Vec<u8>) -> Option<State> {
-    let sum = bytes.strip_prefix(MAGIC)?.first_chunk::<8>()?;
-    if u64::from_le_bytes(*sum) != fast_sum(&bytes[HEAD..]) {
+    if sum_of(&bytes)? != fast_sum(&bytes[HEAD..]) {
         return None;
     }
     let mut r = Reader::new(&bytes);

@@ -33,6 +33,7 @@
 
 use crate::fir::{FTy, Func, Inst, Module, Op, Term, Val};
 use crate::fx::{HashMap, HashSet};
+use crate::inline_reach::Reach;
 
 const MAX_CALLEE_INSTS: usize = 40;
 const MAX_CALLEE_BLOCKS: usize = 8;
@@ -1214,6 +1215,11 @@ impl CallGraph {
         found
     }
 
+    /// Per function, what it calls directly.
+    pub(crate) fn callees(&self) -> &[Vec<usize>] {
+        &self.succ
+    }
+
     pub(crate) fn shareable(&self) -> bool {
         !self.sets.is_empty()
     }
@@ -1392,6 +1398,7 @@ fn inline_by_size_with(
     let idx: HashMap<String, usize> =
         m.funcs.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
     let mut cg = CallGraph::new(m, &idx);
+    let mut reach = Reach::new(m, &cg);
     let nf = m.funcs.len();
     let mut self_rec: Vec<Option<bool>> = vec![None; nf];
     let base = growth_base(m);
@@ -1446,10 +1453,14 @@ fn inline_by_size_with(
             }
             let mut start_b = 0usize;
             loop {
+                // the budget first: running out of it decides whether the heat phase follows
                 if n >= budget || grown >= max_growth {
                     per_tier.push(n - at_start);
                     stopped_by_growth = n < budget;
                     break 'tiers;
+                }
+                if !reach.may_have_site(ci, tier) {
+                    break;
                 }
                 let caller = &m.funcs[ci];
                 if caller.inst_count() > MAX_CALLER_INSTS {
@@ -1472,10 +1483,10 @@ fn inline_by_size_with(
                         if gi == ci {
                             continue;
                         }
-                        let callee = &m.funcs[gi];
-                        if callee.inst_count() > tier || !inlinable(callee) {
+                        if !reach.fits(gi, tier) {
                             continue;
                         }
+                        let callee = &m.funcs[gi];
                         if callee.params.len() != args.len() {
                             continue;
                         }
@@ -1531,6 +1542,7 @@ fn inline_by_size_with(
                             kept.insert(m.funcs[ci].name.clone(), m.funcs[ci].clone());
                         }
                         inline_one(m, ci, bi, ii, gi);
+                        reach.embedded(m, ci, gi);
                         changed.push(ci);
                         n += 1;
                         start_b = bi;

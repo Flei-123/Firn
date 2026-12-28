@@ -150,6 +150,16 @@ struct Impl {
 struct Registry {
     ifaces: Vec<Interface>,
     impls: Vec<Impl>,
+    /// Tables of an earlier build of the program; they replace the own ones.
+    restored: Option<Vec<MethodTable>>,
+}
+
+/// A method table: its key and the function in every slot.
+#[derive(Clone)]
+pub(crate) struct MethodTable {
+    pub(crate) key: String,
+    /// a generic method has no single function: its slot stays empty (never read)
+    pub(crate) targets: Vec<Option<String>>,
 }
 
 thread_local! {
@@ -199,7 +209,7 @@ fn iface_index(name: &str) -> Option<usize> {
 
 /// Is there any interface at all in this compilation?
 pub(crate) fn has_interfaces() -> bool {
-    REG.with(|r| !r.borrow().ifaces.is_empty())
+    REG.with(|r| !r.borrow().ifaces.is_empty() || r.borrow().restored.is_some())
 }
 
 /// Is `sname` the internal name of an interface value? Yields the
@@ -1549,18 +1559,26 @@ pub(crate) fn table_of(iface: &str, sidx: usize) -> Option<String> {
 
 /// Every function a method table names (roots for FIR pruning).
 pub(crate) fn table_targets() -> Vec<String> {
+    method_tables().into_iter().flat_map(|t| t.targets).flatten().collect()
+}
+
+pub(crate) fn method_tables() -> Vec<MethodTable> {
     REG.with(|r| {
         let reg = r.borrow();
-        let mut v = Vec::new();
-        for u in reg.impls.iter().filter(|u| u.ok && u.struct_idx != usize::MAX) {
-            if let Some(ii) = reg.ifaces.iter().position(|s| s.name == u.iface) {
-                for m in reg.ifaces[ii].methods.iter().filter(|m| m.own.is_empty()) {
-                    v.push(format!("{}{}{}", u.prefix, crate::impls::SEP, m.name));
-                }
-            }
+        if let Some(tables) = &reg.restored {
+            return tables.clone();
         }
-        v
+        let of = |u: &Impl| {
+            let iface = reg.ifaces.iter().find(|s| s.name == u.iface)?;
+            let target = |m: &Method| m.own.is_empty().then(|| format!("{}{}{}", u.prefix, crate::impls::SEP, m.name));
+            Some(MethodTable { key: table_key(&u.iface, &u.prefix), targets: iface.methods.iter().map(target).collect() })
+        };
+        reg.impls.iter().filter(|u| u.ok && u.struct_idx != usize::MAX).filter_map(of).collect()
     })
+}
+
+pub(crate) fn restore_tables(tables: Vec<MethodTable>) {
+    REG.with(|r| r.borrow_mut().restored = Some(tables));
 }
 
 /// All method tables as one `.rodata` block.
@@ -1573,29 +1591,13 @@ pub(crate) fn table_targets() -> Vec<String> {
 pub(crate) fn tables_asm() -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    let tables: Vec<(String, Vec<Option<String>>)> = REG.with(|r| {
-        let reg = r.borrow();
-        reg.impls
-            .iter()
-            .filter(|u| u.ok && u.struct_idx != usize::MAX)
-            .filter_map(|u| {
-                let ii = reg.ifaces.iter().position(|s| s.name == u.iface)?;
-                // a generic method has no single function: its slot stays empty (never read)
-                let targets: Vec<Option<String>> = reg.ifaces[ii]
-                    .methods
-                    .iter()
-                    .map(|m| m.own.is_empty().then(|| format!("{}{}{}", u.prefix, crate::impls::SEP, m.name)))
-                    .collect();
-                Some((table_key(&u.iface, &u.prefix), targets))
-            })
-            .collect()
-    });
+    let tables = method_tables();
     if tables.is_empty() {
         return out;
     }
     let _ = writeln!(out, "{}", crate::target::reloc_rodata());
     let _ = writeln!(out, "{}", crate::target::align(8));
-    for (key, targets) in tables {
+    for MethodTable { key, targets } in tables {
         let _ = writeln!(out, "{}{}:", TABLE_LABEL, key);
         for z in targets {
             let target = z.map_or_else(|| "0".to_string(), |z| crate::codegen_x86::label(&z));

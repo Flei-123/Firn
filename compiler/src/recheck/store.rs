@@ -9,6 +9,7 @@ use crate::cacheextras::Extras;
 use crate::modules::SourceFile;
 use crate::package_world::World;
 use crate::{buildcache, Options};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -45,17 +46,25 @@ pub(crate) fn listen() {
     session::begin(None);
 }
 
-/// The full check passed.
-pub(crate) fn remember(slot: Slot, opts: &Options, world: &World, root: &Path, files: &[SourceFile]) {
+/// The checksum of the stored state; `None` if there is none.
+pub(crate) fn state_sum(slot: &Slot) -> Option<u64> {
+    let mut head = Vec::new();
+    std::fs::File::open(slot.path()).ok()?.take(state::HEAD as u64).read_to_end(&mut head).ok()?;
+    state::sum_of(&head)
+}
+
+/// The full check passed. Yields the checksum of what this stores.
+pub(crate) fn remember(slot: Slot, opts: &Options, world: &World, root: &Path, files: &[SourceFile]) -> Option<u64> {
     let (found, _) = session::end();
     let mut extras = Extras::of_this_build();
     // The module resolver warns before the front end listens.
     let is_early = extras.warnings.len() != found.warnings.len();
     if crate::contracts::are_used() || is_early {
-        return;
+        return None;
     }
     extras.warnings.clear();
-    let Some(bytes) = state::build(files, found, &extras.lines()) else { return };
+    let bytes = state::build(files, found, &extras.lines())?;
+    let sum = state::sum_of(&bytes);
     buildcache::write_atomic(slot.dir, &slot.path(), &bytes);
     let step = std::env::var(VERIFY).ok().and_then(|n| n.parse().ok());
     if let (Some(step), Some(state)) = (step, state::load(bytes)) {
@@ -66,4 +75,5 @@ pub(crate) fn remember(slot: Slot, opts: &Options, world: &World, root: &Path, f
             std::process::exit(1);
         }
     }
+    sum
 }
