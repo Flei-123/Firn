@@ -41,8 +41,8 @@
 //! reads `out` afterwards. Allowed are exclusively the **caller-saved**
 //! registers (`rax rcx rdx rsi rdi r8..r11` together with their narrow
 //! names) — exactly those that any ordinary `call` destroys as well. That
-//! way the register allocation needs no special rule: it treats `Op::Asm`
-//! like a call. `rbx`, `rbp`, `rsp` and `r12`–`r15` are rejected, with a message.
+//! way a block destroys at most what a call destroys; `regalloc/inline_asm.rs`
+//! reads from the template which of them it really is. `rbx`, `rbp`, `rsp` and `r12`–`r15` are rejected, with a message.
 //!
 //! ## 2. MMIO
 //!

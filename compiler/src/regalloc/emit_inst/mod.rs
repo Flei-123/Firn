@@ -110,14 +110,9 @@ pub(super) fn emit_inst(
             ra.load_full(e, "rcx", *n);
             crate::memcpy_idiom::emit_rep(e, *esz);
         }
-        // ROUND 52: unreachable — `unsupported_basic` sends every function
-        // containing inline assembler or MMIO to the base path. As an error
-        // rather than a silent branch, so that a later loosening flies up.
         Op::MmioLoad { addr } => emit_mmio_load(e, ra, i, *addr)?,
         Op::MmioStore { addr, val } => emit_mmio_store(e, ra, ty, *addr, *val),
-        Op::Asm { .. } => {
-            return Err("internal error: inline assembler in the register-allocating path".to_string())
-        }
+        Op::Asm { .. } => emit_asm(e, ra, i)?,
     }
     Ok(())
 }

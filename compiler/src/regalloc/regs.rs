@@ -242,6 +242,8 @@ pub(super) fn inst_clobbers(i: &Inst) -> RegMask {
                 0
             }
         }
+        // The template and its operands (`inline_asm.rs`).
+        Op::Asm { .. } => asm_clobbers(&i.op),
         // Everything else computes in rax/rcx or in the target register.
         // `lock xadd [rcx], rax`, `crc32 eax, cl`, `setcc al`, the shifts
         // (count in cl), `Op::Cmp`, loads, stores, `lea` — none of them
@@ -303,6 +305,11 @@ pub(super) fn op_pins(op: &Op, out: &mut Vec<Val>) {
             out.push(*b);
         }
         Op::CheckedCast { src, .. } => out.push(*src),
+        // Inputs are loaded one after the other, output pointers are read behind the template.
+        Op::Asm { ins, outs, .. } => {
+            out.extend_from_slice(ins);
+            out.extend_from_slice(outs);
+        }
         Op::BinWrapSat { a, b, .. } => {
             out.push(*a);
             out.push(*b);

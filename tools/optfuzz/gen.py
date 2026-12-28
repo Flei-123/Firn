@@ -4,8 +4,8 @@
 Aimed at what the optimizer rewrites: counted loops over arrays that may be the same array, counters, updates
 `a[i] = x op a[i]`, products and remainders by constants, shifts, mixed widths, many parameters.
 Checked operations may panic; the levels with checks have to agree on that as well.
-With FIRN_RA_MMIO=1 the programs also make volatile accesses through inline helpers. They are off
-otherwise, because one such access keeps a whole function away from the register allocator.
+Every second program also makes volatile accesses and, on x86-64, runs inline assembler through inline
+helpers. The templates write registers they do not declare, as kernel sources do.
 """
 import os
 import random
@@ -22,7 +22,8 @@ class Program:
         self.r = random.Random(seed)
         self.counters = []
         self.fresh = 0
-        self.devices = os.environ.get("FIRN_RA_MMIO") == "1"
+        self.devices = seed % 2 == 0
+        self.asm = self.devices and os.environ.get("TARGET", "x86_64-linux").startswith("x86_64")
 
     def signed(self, t):
         return t[0] == "i"
@@ -75,7 +76,9 @@ class Program:
         return f"{self.expr(t, 1)} {self.r.choice(['<', '<=', '>', '>=', '==', '!='])} {right}"
 
     def assignment(self):
-        if self.devices and self.r.random() < 0.2:
+        if self.asm and self.r.random() < 0.15:
+            return self.asm_block()
+        if self.devices and self.r.random() < 0.15:
             return self.device_access()
         t = self.r.choice(TYPES)
         if self.r.random() < 0.5:
@@ -90,6 +93,19 @@ class Program:
         if self.r.random() < 0.5:
             return [f"io_store({cell}, {self.expr('u64', 1)})"]
         return [f"{self.r.choice('xyz')}_u64 = io_load({cell})"]
+
+    def asm_block(self):
+        target, a, b = f"{self.r.choice('xyz')}_u64", self.expr("u64", 1), self.leaf("u64")
+        cell = f"(&(*{self.r.choice('pq')}_u64)[{self.index()}]) as u64"
+        return [self.r.choice([
+            f"{target} = asm_mix({a}, {b})",
+            f"{target} = asm_wide({a}, {b})",
+            f"{target} = asm_sum({a})",
+            f"{target} = asm_three({a}, {b})",
+            f"{target} = asm_vector({a})",
+            f"asm_store({cell}, {a})",
+            "asm_burn()",
+        ])]
 
     def loop(self, depth):
         self.fresh += 1
@@ -223,10 +239,52 @@ fn io_store(p: *mut u64, v: u64) {
 }
 """
 
+ASM_HELPERS = r"""#[inline]
+fn asm_mix(a: u64, b: u64) -> u64 {
+    return asm("mov r8, rdi\nxor r8, rsi\nmov r9d, 5\nlea rax, [r8+r9]", out("rax"), in("rdi") a, in("rsi") b)
+}
+
+#[inline]
+fn asm_wide(a: u64, b: u64) -> u64 {
+    var lo: u64 = 0
+    var hi: u64 = 0
+    asm("mul rcx", out("rax") & lo, out("rdx") & hi, in("rax") a, in("rcx") b)
+    return lo ^ (hi *% 3)
+}
+
+#[inline]
+fn asm_sum(n: u64) -> u64 {
+    return asm("xor eax, eax\n1:\nadd rax, rcx\ndec rcx\njnz 1b", out("rax"), in("rcx") (n & 7) + 1)
+}
+
+#[inline]
+fn asm_three(a: u64, b: u64) -> u64 {
+    var x: u64 = 0
+    var y: u64 = 0
+    let z: u64 = asm("mov r10, rsi\nnot r10\nmov r11, rdi\nneg r11\nmov rdx, 9", out("rdx"), in("rsi") a, in("rdi") b, out("r10") & x, out("r11") & y)
+    return (x ^ y) +% z
+}
+
+#[inline]
+fn asm_vector(a: u64) -> u64 {
+    return asm("movq xmm4, rdi\nmovq xmm15, xmm4\nmovq rax, xmm15", out("rax"), in("rdi") a)
+}
+
+#[inline]
+fn asm_store(at: u64, v: u64) {
+    asm("mov qword ptr [rdi], rsi", in("rdi") at, in("rsi") v, clobber("memory"))
+}
+
+#[inline]
+fn asm_burn() {
+    asm("mov edx, 1; mov esi, 2; mov edi, 3\nmov r8, 4\nmov r9, 5\nmov r10, 6\nmov r11, 7\nmov ecx, 8\nmov eax, 9")
+}
+"""
+
 
 def main():
     p = Program(int(sys.argv[1]))
-    lines = [PRINT, DEVICE_HELPERS] if p.devices else [PRINT]
+    lines = [PRINT] + [DEVICE_HELPERS] * p.devices + [ASM_HELPERS] * p.asm
     names = [f"f{k}" for k in range(p.r.randrange(1, 4))]
     for n in names:
         lines += p.function(n)
