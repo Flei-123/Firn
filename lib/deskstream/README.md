@@ -16,4 +16,5 @@ remote control. Windows only so far. User documentation: `docs/DESKSTREAM.md`.
 | `fault.fi` | text of the last failure |
 
 Input goes through `lib/input/sendinput.fi`, COM through `lib/plat/com.windows.fi`.
-Tests: `tools/deskstream/run.sh` (Wine: build, exports, failures), `host.exe run` on a real Windows, `tests/7872`.
+Tests: `tools/deskstream/run.sh` (Wine: build, exports, failures), `host.exe run` and
+`tools/deskstream/codec.fi` on a real Windows, `tests/7872`.

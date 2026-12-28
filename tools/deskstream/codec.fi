@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/deskstream/codec.fi -- encoder fed from memory -> decoder, on a real Windows. Needs no desktop, so it also runs
+// from a service session. Prints the encoder, the times and the mean luma difference; exit 0 = all pictures came back.
+import deskstream.fault
+import deskstream.h264dec
+import deskstream.h264enc
+import plat.com
+import std.io
+import std.rt
+import std.time
+
+const W: usize = 1280
+const H: usize = 720
+const ROUNDS: usize = 90
+const FPS: u32 = 60
+
+// A soft gradient with a bright bar that moves 8 pixels per picture.
+fn paint(p: u64, step: usize) {
+    var y: usize = 0
+    while y < H {
+        var x: usize = 0
+        while x < W {
+            let bar: bool = (x + W - (step * 8) % W) % W < 64
+            rt.st8(p, y * W + x, if bar { 220 as u8 } else { (40 + (x + y) / 16) as u8 })
+            x = x + 1
+        }
+        y = y + 1
+    }
+    rt.mem_set(p + (W * H) as u64, 128 as u8, W * H / 2)
+}
+
+fn difference(a: u64, b: *mut h264dec.Decoder) -> f64 {
+    unsafe {
+        let p: u64 = rt.buf_ptr(&(*b).nv12)
+        var sum: u64 = 0
+        var y: usize = 0
+        while y < H {
+            var x: usize = 0
+            while x < W {
+                let d: i64 = rt.ld8(a, y * W + x) as i64 - rt.ld8(p, y * (*b).stride as usize + x) as i64
+                sum = sum + (if d < 0 { 0 - d } else { d }) as u64
+                x = x + 1
+            }
+            y = y + 1
+        }
+        return sum as f64 / (W * H) as f64
+    }
+}
+
+fn number(what: str, v: u64) {
+    var b: rt.Buf = rt.buf_new()
+    rt.buf_push_dec_u64(&b, v)
+    io.print(what)
+    io.print_line(rt.buf_str(&b))
+    rt.buf_free(&b)
+}
+
+fn round_trip(e: *mut h264enc.Encoder, d: *mut h264dec.Decoder) -> bool {
+    unsafe {
+        let pixels: u64 = rt.heap_alloc(W * H * 3 / 2)
+        var unit: rt.Buf = rt.buf_new()
+        var units: usize = 0
+        var pictures: usize = 0
+        var spent: u64 = 0
+        var i: usize = 0
+        while i < ROUNDS {
+            paint(pixels, i)
+            let t: u64 = time.micros()
+            var key: bool = false
+            if !h264enc.put_bytes(e, pixels, t) {
+                break
+            }
+            if h264enc.poll(e, &unit, &key, 50000) == 1 {
+                units = units + 1
+                spent = spent + time.micros() - t
+                pictures = pictures + (if h264dec.decode(d, rt.buf_ptr(&unit), rt.buf_len(&unit)) == 1 { 1 } else { 0 })
+            }
+            i = i + 1
+        }
+        number("units: ", units as u64)
+        number("pictures: ", pictures as u64)
+        number("memory to unit, mean us: ", if units > 0 { spent / units as u64 } else { 0 })
+        if units != ROUNDS || pictures + 2 < ROUNDS || (*d).w as usize != W || (*d).h as usize != H {
+            return false
+        }
+        let diff: f64 = difference(pixels, d)
+        number("mean luma difference, hundredths: ", (diff * 100.0) as u64)
+        return diff < 4.0
+    }
+}
+
+fn main() -> i32 {
+    unsafe {
+        com.begin()
+        var e: h264enc.Encoder = h264enc.encoder_none()
+        let d: *mut h264dec.Decoder = h264dec.decoder_open(W as u32, H as u32)
+        var done: bool = false
+        if h264enc.encoder_open(&e, 0, W as u32, H as u32, FPS, 8000000) && d as u64 != 0 {
+            io.print_line(str { p: &e.name[0], n: rt.c_length((&e.name[0]) as u64) })
+            done = round_trip(&e, d)
+        }
+        if !done {
+            io.print_line(fault.text())
+        }
+        io.print_line(if done { "codec ok" } else { "FAIL codec" })
+        return if done { 0 } else { 1 }
+    }
+}

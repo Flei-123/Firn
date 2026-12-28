@@ -72,9 +72,12 @@ Windows 11, RTX 3060, 28.12.2026, a CUDA training running beside it:
 | NV12 to RGBA (CPU, one thread) | 2.2 ms | 4.5 ms |
 | mean difference to the screen | 2.0 of 255 | 4.9 of 255 |
 
+`tools/deskstream/codec.fi` checks the way through memory (1280x720 NV12 octets in, unit out, decoded again); it needs no
+desktop. Same machine: 90 of 90 pictures, 2.4 ms from memory to unit, mean luma difference 0.03 of 255.
+
 ## Honest limits
 
-* D1 Measured on one real machine (NVIDIA). Intel, AMD, rotated screens and the way through memory are written but not run.
+* D1 Measured on one real machine (NVIDIA). Intel, AMD, rotated screens and the software encoder are written but not run.
 * D2 Windows only. Linux, macOS and Android need their own `host`; the C interface stays the same.
 * D3 The decoder works in memory: no DXVA, no texture output. At 2560x1440 that is the slowest step.
 * D4 No sound, no pointer picture (only its position), no HEVC or AV1, no packet loss recovery: the transport is the caller's.
