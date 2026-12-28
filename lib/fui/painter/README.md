@@ -26,7 +26,8 @@ pinned toolchains of Certus and OrientOS keep seeing one API.
 | painter_kept | runs from the glyph and line caches |
 | painter_text | plain text calls, baseline, caret bar |
 | painter_bidi_store | bidi work area and accessors |
-| painter_bidi_prepare | levels, shaping, advances |
+| painter_bidi_prepare | whether a text needs shaping; levels, spacing |
+| painter_bidi_shape | runs of one level, face and script to glyphs and clusters |
 | painter_bidi_layout | measuring, wrapping and painting bidi lines |
 | painter_bidi_caret | caret, hit test, selection |
 | painter_field | measuring for the text field, password mask |

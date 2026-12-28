@@ -562,6 +562,9 @@ build bidi
 # and the ccmp lookups of DejaVu (tools/fui/gsubctx_main.fi).
 build gsubctx
 "$W/gsubctx"
+# Caret, hit test, selection and wrapping in shaped Hindi and Arabic (tools/fui/shapedtext_main.fi).
+build shapedtext
+"$W/shapedtext"
 echo "== 18h. DIE PLATTFORMSCHICHT OHNE BILDSCHIRM (X11 + WIRT) =="
 # lib/window/x11.fi speaks the X11 protocol itself (no Xlib, no
 # xcb), lib/plat/fuiwirt.fi hands the events to lib/fui/control.fi.

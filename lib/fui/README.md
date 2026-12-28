@@ -74,6 +74,9 @@ Counted by the osum ratchet `tools/symbols/count.sh` (target 0).
 - `fcache.fi` — the picture cache: blocks of octets under one byte budget with
   LRU eviction, nothing about their content. Tests: `roundcache_main.fi`,
   `tempo_main.fi`.
+- `runshape.fi` — the one way text is shaped (glyphs, positions, the character each glyph stands for);
+  `shaping/` and `syllabic/` are its insides, `runshapers.fi` keeps a few bound ones, `shapethai.fi` splits SARA AM, `scripts.fi` names the script of a
+  character; `scriptfaces.fi` loads the system face of a script on first use. Gate `tools/shaping/run.sh`.
 - `covcache.fi` — kept coverage of text runs, icons and round shapes in it;
   block format `lib/paint/covruns.fi`, write-back `lib/paint/runfill.fi`.
 - `softshadow.fi` — soft card shadows (`rrect_shadow`), alpha maps kept in the

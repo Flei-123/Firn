@@ -3,10 +3,12 @@
 """Glyph ids and positions of fui.runshape against HarfBuzz (installed fonts)."""
 import os
 import subprocess
+import tempfile
 import sys
 
 import uharfbuzz as hb
 
+import fixture_fonts
 import syllabic_cases
 
 DEJAVU = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
@@ -65,7 +67,13 @@ def ours(binary, path, script, rtl, word):
 def main():
     binary, failed, run = sys.argv[1], 0, 0
     missing = set()
-    for path, script, rtl, word in CASES + list(syllabic_cases.cases()):
+    fixtures = tempfile.TemporaryDirectory()
+    old_myanmar = os.path.join(fixtures.name, "oldmymr.ttf")
+    many_lookups = os.path.join(fixtures.name, "manylookups.ttf")
+    fixture_fonts.old_myanmar(old_myanmar)
+    fixture_fonts.many_lookups(many_lookups)
+    extra = [(old_myanmar, "mymr", False, "\u1019\u103c"), (many_lookups, "deva", False, "\u0915\u0902")]
+    for path, script, rtl, word in CASES + extra + list(syllabic_cases.cases()):
         if not os.path.exists(path):
             if path not in missing:
                 print("SKIP (no font):", path)

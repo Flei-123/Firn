@@ -3,10 +3,7 @@
 // Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
 
 import font.metrics
-import font.ttf
-import font.gsub
 import fui.bidi
-import fui.painter.painter_bidi_prepare
 import fui.painter.painter_bidi_store
 import fui.painter.painter_core
 import fui.painter.painter_draw
@@ -22,11 +19,13 @@ fn bw_range(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, a: usize,
     unsafe {
         var x: f64 = 0.0
         var nv: usize = 0
+        var last: u32 = 0
         var i: usize = a
         while i < b {
             x = x + painter_bidi_store.brf(z, painter_bidi_store.bo_adv(z), i)
-            if !painter_bidi_store.bidi_hidden(z, i) {
+            if !painter_bidi_store.bidi_hidden(z, i) && (nv == 0 || painter_bidi_store.cluster_of(z, i) != last) {
                 nv = nv + 1
+                last = painter_bidi_store.cluster_of(z, i)
             }
             i = i + 1
         }
@@ -43,11 +42,22 @@ fn bw_range(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, a: usize,
 fn bidi_step(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, i: usize, b: usize) -> f64 {
     unsafe {
         var s: f64 = painter_bidi_store.brf(z, painter_bidi_store.bo_adv(z), i)
-        if !painter_bidi_store.bidi_hidden(z, i) && i + 1 < b {
+        if !painter_bidi_store.bidi_hidden(z, i) && i + 1 < b
+        && painter_bidi_store.cluster_of(z, i + 1) != painter_bidi_store.cluster_of(z, i) {
             s = s + (*r).tracking
         }
         return s
     }
+}
+
+// Where a line cut before character `i` really falls: before its cluster, unless that would leave the line empty.
+#[no_gc]
+fn cluster_break(z: *mut painter_core.Painter, a: usize, i: usize) -> usize {
+    let c: usize = painter_bidi_store.cluster_of(z, i) as usize
+    if c > a {
+        return c
+    }
+    return i
 }
 
 // How many characters from a fit into `room`? Return: the end (a..b).
@@ -62,7 +72,7 @@ fn bidi_fits(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, a: usize
     while i < b {
         let st: f64 = bidi_step(z, r, i, b)
         if !painter_bidi_store.bidi_hidden(z, i) && x + st > room {
-            return i
+            return cluster_break(z, a, i)
         }
         x = x + st
         i = i + 1
@@ -100,8 +110,9 @@ fn bidi_line_break(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, a:
                     *to = e
                     return e
                 }
-                *to = i
-                return i
+                let e: usize = cluster_break(z, a, i)
+                *to = e
+                return e
             }
             x = x + st
             i = i + 1
@@ -125,28 +136,23 @@ fn bidi_layout(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, a: usi
         var bp: bidi.BidiPara = painter_bidi_store.bidi_para(z)
         bidi.bidi_line_levels(&bp, a, b, painter_bidi_store.bq(z, painter_bidi_store.bo_ll(z)))
         bidi.bidi_reorder(painter_bidi_store.bq(z, painter_bidi_store.bo_ll(z)), b - a, painter_bidi_store.bq(z, painter_bidi_store.bo_ord(z)))
-        var tv: usize = 0
-        var i: usize = a
-        while i < b {
-            if !painter_bidi_store.bidi_hidden(z, i) {
-                tv = tv + 1
-            }
-            i = i + 1
-        }
         var x: f64 = 0.0
-        var seen: usize = 0
+        var last: u32 = 0
         var k: usize = 0
         while k < b - a {
             let j: usize = a + painter_bidi_store.br32(z, painter_bidi_store.bo_ord(z), k) as usize
-            painter_bidi_store.bwf(z, painter_bidi_store.bo_x(z), j, x)
             if !painter_bidi_store.bidi_hidden(z, j) {
-                painter_bidi_store.bw32(z, painter_bidi_store.bo_vis(z), (*z).bvn, j as u32)
-                (*z).bvn = (*z).bvn + 1
-                x = x + painter_bidi_store.brf(z, painter_bidi_store.bo_adv(z), j)
-                seen = seen + 1
-                if seen < tv {
+                let c: u32 = painter_bidi_store.cluster_of(z, j)
+                if (*z).bvn > 0 && c != last {
                     x = x + (*r).tracking
                 }
+                last = c
+                painter_bidi_store.bw32(z, painter_bidi_store.bo_vis(z), (*z).bvn, j as u32)
+                (*z).bvn = (*z).bvn + 1
+            }
+            painter_bidi_store.bwf(z, painter_bidi_store.bo_x(z), j, x)
+            if !painter_bidi_store.bidi_hidden(z, j) {
+                x = x + painter_bidi_store.brf(z, painter_bidi_store.bo_adv(z), j)
             }
             k = k + 1
         }
@@ -159,21 +165,20 @@ fn bidi_layout(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, a: usi
 fn bidi_into_raster(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, sx: f64,
     base_y: f64, dx: f64, dy: f64) {
     unsafe {
-        let f: *mut ttf.Font = metrics.fontset_font((*z).fm)
-        let sc: f64 = (*r).size / metrics.fm_upem((*z).fm)
         var k: usize = 0
         while k < (*z).bvn {
             let j: usize = painter_bidi_store.br32(z, painter_bidi_store.bo_vis(z), k) as usize
-            var cn: usize = 0
-            if gsub.gsub_x_count(&(*z).gs) > 0 {
-                cn = painter_bidi_prepare.xg_count(z, j)
-            }
-            var gi: usize = 0
-            while gi <= cn {
-                painter_glyph.glyph_into(z, r, f, painter_bidi_prepare.xg_gid(z, j, gi),
-                    sx + dx + painter_bidi_store.brf(z, painter_bidi_store.bo_x(z), j) + painter_bidi_prepare.xg_dx(z, f, sc, j, gi, cn),
-                    base_y + dy, sc)
-                gi = gi + 1
+            let n: usize = painter_bidi_store.br32(z, painter_bidi_store.bo_gcount(z), j) as usize
+            if n > 0 {
+                let left: f64 = sx + dx + painter_bidi_store.cluster_left(z, j)
+                let first: usize = painter_bidi_store.br32(z, painter_bidi_store.bo_gfirst(z), j) as usize
+                var gi: usize = first
+                while gi < first + n {
+                    let g: painter_bidi_store.ShapedGlyph = painter_bidi_store.glyph_at(z, gi)
+                    painter_glyph.glyph_into(z, r, metrics.fontset_font(g.face), g.gid as u32, left + g.dx,
+                        base_y + dy - g.y, (*r).size / metrics.fm_upem(g.face))
+                    gi = gi + 1
+                }
             }
             k = k + 1
         }

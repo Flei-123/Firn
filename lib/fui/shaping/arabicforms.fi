@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/shaping/arabicforms.fi -- ARABIC SHAPES: which form every position
+// takes, and the approximation for fonts without GSUB.
+//
+// ========================================================= WHY IT EXISTS
+//
+// lib/fui/bidi.fi says in what ORDER the characters stand. That
+// suffices for Hebrew, but not for Arabic: there the SHAPE of every letter
+// depends on its neighbours. "بسم" are in the text three
+// code points in their base form; what has to be painted is beh at the start,
+// seen in the middle and meem at the end. Whoever paints the base forms side by side
+// shows three single letters that a reader recognises as a spelling alphabet
+// and not as a word -- in the picture "the right way round" and nevertheless
+// wrong.
+//
+// In addition comes rule L4 of UAX #9: a bracket in a stretch that runs from
+// right to left is painted MIRRORED -- "(" becomes ")" --,
+// otherwise it points in the wrong direction.
+//
+// ================================================================ THE PATH
+//
+//   1. the glyph of every character from the font (cmap), at an odd
+//      level that of the mirror image from the UCD (L4)
+//   2. the SHAPE of every Arabic position from the joining types
+//      (ArabicShaping.txt, via lib/str/ucd_bidi.fi): can the
+//      character bind to its predecessor on the right and to its
+//      successor on the left? Transparent characters (the vowel signs,
+//      joining type T) are skipped when looking for the neighbour.
+//   3a. IF THE FONT HAS GSUB for `arab`: the lookups of the features
+//      isol/fina/init/medi at the positions with this shape, rlig and
+//      liga at every Arabic position, in the order of the
+//      LookupList (lib/font/gsub.fi). That is the right way, and the
+//      font of this house (DejaVu Sans) goes it.
+//   3b. IF IT HAS NONE -- THE APPROXIMATION: the shape is chosen via the
+//      Arabic presentation forms of the Unicode standard
+//      (U+FB50..U+FDFF, U+FE70..U+FEFF). They stand in UnicodeData.txt
+//      as a decomposition (`FE91;...;<initial> 0628`), and the generator of the
+//      bidi table has collected them per base letter.
+//
+// ===================================== WHY 3b IS AN APPROXIMATION, OPENLY
+//
+// The presentation forms exist only for reasons of compatibility
+// with old character sets, and they cover only a part:
+//
+//   * only the letters for which Unicode keeps a form (76
+//     base letters). Newer letters for Urdu, Persian, Kurdish
+//     etc. without a form of their own stay in the base shape.
+//   * of the ligatures only lam-alif. That one is REQUIRED (Unicode standard,
+//     chapter 9.2 "Arabic", section Ligatures: the lam-alif ligature
+//     is mandatory in every rendering), all others are ornament and
+//     are not formed in 3b.
+//   * the font must carry the forms itself. If it lacks one,
+//     the base glyph stays -- and the approximation COUNTS such positions
+//     (`missing`), instead of pretending that everything was shaped.
+//   * no position of the vowel signs (that would be GPOS; that is missing in 3a
+//     just the same, see gsub.fi).
+//
+// 3b is therefore readable and right for the base letters, but not
+// what a typesetter would deliver. That is why the painter goes 3a whenever
+// the font allows it, and tools/fui/bidi_main.fi re-calculates
+// that both ways yield THE SAME glyphs with DejaVu Sans.
+
+import str.ucd_bidi
+import font.ttf
+import fui.shaping.words
+
+export {
+    shape_forms, present_forms,
+    FORM_NONE, FORM_OTHER, LAM,
+}
+
+// In the shape array: 0..3 are ucd_bidi.FORM_*, plus these two.
+const FORM_NONE: u8 = 255 // no Arabic position
+const FORM_OTHER: u8 = 254 // Arabic, but without a shape (vowel, hamza)
+
+// The one letter that may form a ligature in the approximation (see above).
+const LAM: u32 = 0x644
+
+#[no_gc]
+fn joins_left_side(j: u8) -> bool {
+    // These joining types can accept a SUCCESSOR.
+    return j == ucd_bidi.JOIN_L || j == ucd_bidi.JOIN_D
+    || j == ucd_bidi.JOIN_C
+}
+
+#[no_gc]
+fn joins_right_side(j: u8) -> bool {
+    // These can bind to a PREDECESSOR.
+    return j == ucd_bidi.JOIN_R || j == ucd_bidi.JOIN_D
+    || j == ucd_bidi.JOIN_C
+}
+
+// THE SHAPES. `form[i]` gets ucd_bidi.FORM_* for every Arabic
+// position with a shape, FORM_OTHER for Arabic positions without and
+// FORM_NONE for everything else. Calculation is in LOGICAL order
+// -- before and after means in the text, not on the screen.
+#[no_gc]
+fn shape_forms(t: u64, cp: u64, cls0: u64, n: usize, form: u64) -> usize {
+    var arabic: usize = 0
+    var base_arab: bool = false
+    var i: usize = 0
+    while i < n {
+        let c: u32 = words.r32(cp, i)
+        let j: u8 = ucd_bidi.ucd_joining(t, c)
+        if words.r8(cls0, i) == ucd_bidi.BIDI_AL {
+            words.w8(form, i, FORM_OTHER)
+            base_arab = true
+            arabic = arabic + 1
+        } else if j == ucd_bidi.JOIN_T && base_arab {
+            words.w8(form, i, FORM_OTHER)
+        } else {
+            words.w8(form, i, FORM_NONE)
+            if j != ucd_bidi.JOIN_T {
+                base_arab = false
+            }
+        }
+        i = i + 1
+    }
+    if arabic == 0 {
+        return 0
+    }
+    i = 0
+    while i < n {
+        let jt: u8 = ucd_bidi.ucd_joining(t, words.r32(cp, i))
+        if words.r8(form, i) != FORM_NONE && (jt == ucd_bidi.JOIN_R
+            || jt == ucd_bidi.JOIN_D || jt == ucd_bidi.JOIN_L) {
+            // the predecessor, across transparent characters
+            var prev: u8 = ucd_bidi.JOIN_U
+            var k: usize = i
+            while k > 0 {
+                k = k - 1
+                let pj: u8 = ucd_bidi.ucd_joining(t, words.r32(cp, k))
+                if pj != ucd_bidi.JOIN_T {
+                    prev = pj
+                    break
+                }
+            }
+            var next: u8 = ucd_bidi.JOIN_U
+            var q: usize = i + 1
+            while q < n {
+                let nj: u8 = ucd_bidi.ucd_joining(t, words.r32(cp, q))
+                if nj != ucd_bidi.JOIN_T {
+                    next = nj
+                    break
+                }
+                q = q + 1
+            }
+            let jp: bool = joins_right_side(jt) && joins_left_side(prev)
+            let jn: bool = joins_left_side(jt) && joins_right_side(next)
+            var fm: u32 = ucd_bidi.FORM_ISOL
+            if jp && jn {
+                fm = ucd_bidi.FORM_MEDI
+            } else if jp {
+                fm = ucd_bidi.FORM_FINA
+            } else if jn {
+                fm = ucd_bidi.FORM_INIT
+            }
+            words.w8(form, i, fm as u8)
+        }
+        i = i + 1
+    }
+    return arabic
+}
+
+// The approximation via the presentation forms, for a font without GSUB (see head). `missing` counts the positions
+// for which the font has no such glyph.
+#[no_gc]
+fn present_forms(t: u64, f: *mut ttf.Font, cp: u64, n: usize, gid: u64, del: u64, form: u64, missing: *mut usize) {
+    unsafe {
+        var i: usize = 0
+        while i < n {
+            let fm2: u8 = words.r8(form, i)
+            if fm2 <= ucd_bidi.FORM_MEDI as u8 && words.r8(del, i) == 0 as u8 {
+                let c2: u32 = words.r32(cp, i)
+                var done: bool = false
+                // Lam-alif, the one mandatory ligature. The ligature stands there
+                // where the lam stands; its form is "final" if the lam
+                // binds to its predecessor, otherwise "isolated" -- the
+                // alif never binds to a successor.
+                if c2 == LAM && (fm2 == ucd_bidi.FORM_INIT as u8
+                    || fm2 == ucd_bidi.FORM_MEDI as u8) {
+                    var q: usize = i + 1
+                    while q < n && ucd_bidi.ucd_joining(t, words.r32(cp, q))
+                    == ucd_bidi.JOIN_T {
+                        q = q + 1
+                    }
+                    if q < n {
+                        var lf: u32 = ucd_bidi.FORM_ISOL
+                        if fm2 == ucd_bidi.FORM_MEDI as u8 {
+                            lf = ucd_bidi.FORM_FINA
+                        }
+                        let lig: u32 = ucd_bidi.ucd_arabic_ligature(t, c2,
+                            words.r32(cp, q), lf)
+                        if lig != 0 as u32 {
+                            let lg2: u32 = ttf.font_glyph_for(f, lig)
+                            if lg2 != 0 as u32 {
+                                words.w32(gid, i, lg2)
+                                words.w8(del, q, 1 as u8)
+                                done = true
+                            } else {
+                                *missing = *missing + 1
+                            }
+                        }
+                    }
+                }
+                // ISOLATED IS THE BASE FORM. The base glyph of the font is
+                // the isolated shape; setting U+FE8D (ALEF ISOLATED FORM)
+                // changes no picture, only the glyph number -- and
+                // then deviates without reason from path 3a, which for `isol` with
+                // DejaVu has no lookup at all.
+                if !done && fm2 == ucd_bidi.FORM_ISOL as u8 {
+                    done = true
+                }
+                if !done {
+                    let pf: u32 = ucd_bidi.ucd_arabic_form(t, c2, fm2 as u32)
+                    if pf != 0 as u32 {
+                        let pg: u32 = ttf.font_glyph_for(f, pf)
+                        if pg != 0 as u32 {
+                            words.w32(gid, i, pg)
+                        } else {
+                            *missing = *missing + 1
+                        }
+                    } else {
+                        // No entry for a connected shape: the
+                        // letter stays in the base form, and that is
+                        // counted.
+                        *missing = *missing + 1
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+}

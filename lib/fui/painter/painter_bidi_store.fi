@@ -10,6 +10,9 @@ import fui.painter.painter_core
 // THE BIDI PATH
 // ======================================================================
 //
+// It serves right-to-left text and every script that cannot be set one
+// character at a time (fui.scripts).
+//
 // WHY IT STANDS HERE. Every label, every button, every table and
 // every text field measures and paints via `run_width`, `run_fits_upto`,
 // `run_draw`, `run_draw_ellipsis` and `run_draw_wrapped`. Whoever forgets
@@ -27,8 +30,9 @@ import fui.painter.painter_core
 //     2. levels (bidi.bidi_run) -- for the whole paragraph, not for the
 //        line: whether a wrapped piece runs from right to left
 //        is decided by its paragraph
-//     3. glyphs (shape.shape_run): mirrored images, Arabic shapes
-//     4. advances per character from the font
+//     3. glyphs (fui.runshape, one run per level, face and script): each
+//        cluster of characters gets its glyphs and a width
+//     4. advances per character from the cluster widths
 //
 //   and everything further -- measuring, wrapping, shortening, painting, the
 //   caret -- calculates with the same prepared numbers.
@@ -40,19 +44,9 @@ import fui.painter.painter_core
 //     neighbours on the screen can differ from those in the text, and a
 //     kerning that sees a different pair when measuring (logical) from
 //     when painting (visual) makes exactly the deviation that is forbidden
-//     here. So only pairs that are neighbours in BOTH orders get kerned:
-//     both on the same even level (see the advance loop of `bidi_prepare`).
-//     DejaVu Sans does not kern Arabic and Hebrew anyway.
-//   * THE LETTER SPACING (tracking) stands between VISIBLE glyphs --
-//     an alif that has been absorbed into the lam-alif gets none.
-//   * THE VOWEL SIGNS. Without GPOS there are no anchor points. DejaVu Sans
-//     draws Arabic and Hebrew vowels with advance 0 and the
-//     ink to the RIGHT of the origin, so for the position BEFORE their
-//     base letter on the screen -- and exactly there they stand after
-//     L2, because the reversal turns "base letter, vowel" into "vowel,
-//     base letter". Rule L3 (reverse the order again) is meant for
-//     fonts that expect the opposite; it is therefore
-//     NOT applied here.
+//     here. So only pairs that are neighbours in BOTH orders get kerned.
+//   * THE LETTER SPACING (tracking) stands between CLUSTERS -- never inside
+//     a ligature or a syllable.
 //
 // THE LIMIT: the work area starts with room for `BIDI_CAP` characters and
 // GROWS (doubling) when a longer text comes, up to `BIDI_MAX`. Only a text
@@ -61,6 +55,17 @@ import fui.painter.painter_core
 
 const BIDI_CAP: usize = 4096
 const BIDI_MAX: usize = 262144
+// multiple substitutions and split vowels make more glyphs than characters
+const GLYPHS_PER_CHAR: usize = 2
+const GLYPH_BYTES: usize = 32
+
+// One painted glyph of a cluster: `dx` from the cluster's left edge, `y` above the baseline, in pixels.
+struct ShapedGlyph {
+    face: u64, // the font set it is drawn with
+    dx: f64,
+    y: f64,
+    gid: u64,
+}
 
 // Make room for a text of `n` octets (so at most `n` characters). The work
 // area is rebuilt from scratch with every `bidi_prepare`, so a new, larger
@@ -93,8 +98,8 @@ fn bidi_reserve(z: *mut painter_core.Painter, n: usize) -> bool {
 }
 
 // The sub-arrays of the work area, in this order from `bx`:
-//   cp u32, boff u32 (CAP + 2), cls0/cls/lev/pl/del/form/ll u8,
-//   gid/ord/vis u32, used u32[16], adv/x f64, work (bidi.fi)
+//   cp u32, boff u32 (CAP + 2), cls0/cls/lev/pl/ll u8, ord/vis/clu/gfirst/gcount u32,
+//   adv/x f64, glyphs (GLYPHS_PER_CHAR * CAP), work (bidi.fi)
 #[no_gc]
 fn bo_cp(z: *mut painter_core.Painter) -> usize { return 0 }
 #[no_gc]
@@ -108,25 +113,27 @@ fn bo_lev(z: *mut painter_core.Painter) -> usize { unsafe { return bo_cls(z) + (
 #[no_gc]
 fn bo_pl(z: *mut painter_core.Painter) -> usize { unsafe { return bo_lev(z) + (*z).bcap } }
 #[no_gc]
-fn bo_del(z: *mut painter_core.Painter) -> usize { unsafe { return bo_pl(z) + (*z).bcap } }
+fn bo_ll(z: *mut painter_core.Painter) -> usize { unsafe { return bo_pl(z) + (*z).bcap } }
 #[no_gc]
-fn bo_form(z: *mut painter_core.Painter) -> usize { unsafe { return bo_del(z) + (*z).bcap } }
-#[no_gc]
-fn bo_ll(z: *mut painter_core.Painter) -> usize { unsafe { return bo_form(z) + (*z).bcap } }
-#[no_gc]
-fn bo_gid(z: *mut painter_core.Painter) -> usize { unsafe { return bo_ll(z) + (*z).bcap } }
-#[no_gc]
-fn bo_ord(z: *mut painter_core.Painter) -> usize { unsafe { return bo_gid(z) + (*z).bcap * 4 } }
+fn bo_ord(z: *mut painter_core.Painter) -> usize { unsafe { return bo_ll(z) + (*z).bcap } }
 #[no_gc]
 fn bo_vis(z: *mut painter_core.Painter) -> usize { unsafe { return bo_ord(z) + (*z).bcap * 4 } }
 #[no_gc]
-fn bo_used(z: *mut painter_core.Painter) -> usize { unsafe { return bo_vis(z) + (*z).bcap * 4 } }
+fn bo_clu(z: *mut painter_core.Painter) -> usize { unsafe { return bo_vis(z) + (*z).bcap * 4 } }
 #[no_gc]
-fn bo_adv(z: *mut painter_core.Painter) -> usize { return bo_used(z) + 64 }
+fn bo_gfirst(z: *mut painter_core.Painter) -> usize { unsafe { return bo_clu(z) + (*z).bcap * 4 } }
+#[no_gc]
+fn bo_gcount(z: *mut painter_core.Painter) -> usize { unsafe { return bo_gfirst(z) + (*z).bcap * 4 } }
+#[no_gc]
+fn bo_adv(z: *mut painter_core.Painter) -> usize { unsafe { return bo_gcount(z) + (*z).bcap * 4 + 8 } }
 #[no_gc]
 fn bo_x(z: *mut painter_core.Painter) -> usize { unsafe { return bo_adv(z) + (*z).bcap * 8 } }
 #[no_gc]
-fn bo_work(z: *mut painter_core.Painter) -> usize { unsafe { return bo_x(z) + (*z).bcap * 8 } }
+fn bo_glyphs(z: *mut painter_core.Painter) -> usize { unsafe { return bo_x(z) + (*z).bcap * 8 } }
+#[no_gc]
+fn glyph_cap(z: *mut painter_core.Painter) -> usize { unsafe { return (*z).bcap * GLYPHS_PER_CHAR } }
+#[no_gc]
+fn bo_work(z: *mut painter_core.Painter) -> usize { unsafe { return bo_glyphs(z) + glyph_cap(z) * GLYPH_BYTES } }
 #[no_gc]
 fn bidi_bytes(z: *mut painter_core.Painter) -> usize { unsafe { return bo_work(z) + bidi.bidi_work_bytes((*z).bcap) } }
 
@@ -189,12 +196,54 @@ fn bidi_para(z: *mut painter_core.Painter) -> bidi.BidiPara {
     }
 }
 
-// A character without a glyph: absorbed into a ligature, or a
-// control character that X9 takes out (LRM, RLE, ZWJ ...).
+#[no_gc]
+fn glyph_at(z: *mut painter_core.Painter, g: usize) -> ShapedGlyph {
+    unsafe {
+        return *((bq(z, bo_glyphs(z)) + (g * GLYPH_BYTES) as u64) as *mut ShapedGlyph)
+    }
+}
+#[no_gc]
+fn glyph_put(z: *mut painter_core.Painter, g: usize, v: ShapedGlyph) {
+    unsafe {
+        *((bq(z, bo_glyphs(z)) + (g * GLYPH_BYTES) as u64) as *mut ShapedGlyph) = v
+    }
+}
+
+// A control character that X9 takes out (LRM, RLE, ZWJ ...): no width, nothing painted.
 #[no_gc]
 fn bidi_hidden(z: *mut painter_core.Painter, i: usize) -> bool {
-    return br8(z, bo_del(z), i) != 0 as u8
-    || bidi.bidi_is_removed(br8(z, bo_cls0(z), i))
+    return bidi.bidi_is_removed(br8(z, bo_cls0(z), i))
+}
+
+#[no_gc]
+fn cluster_of(z: *mut painter_core.Painter, i: usize) -> u32 {
+    return br32(z, bo_clu(z), i)
+}
+
+// Does the caret never stand before character `i`: inside a syllable, or between a letter and its mark.
+#[no_gc]
+fn inside_cluster(z: *mut painter_core.Painter, i: usize) -> bool {
+    unsafe {
+        return i > 0 && i < (*z).bn && cluster_of(z, i) == cluster_of(z, i - 1) && brf(z, bo_adv(z), i) == 0.0
+    }
+}
+
+// The left edge of the cluster of character `j` in the line last laid out.
+#[no_gc]
+fn cluster_left(z: *mut painter_core.Painter, j: usize) -> f64 {
+    unsafe {
+        let c: u32 = cluster_of(z, j)
+        var x: f64 = brf(z, bo_x(z), j)
+        var i: usize = c as usize
+        while i < (*z).bn && cluster_of(z, i) == c {
+            let v: f64 = brf(z, bo_x(z), i)
+            if v < x {
+                x = v
+            }
+            i = i + 1
+        }
+        return x
+    }
 }
 
 // Is a text currently prepared on the bidi path? For the check.

@@ -87,7 +87,15 @@ fn ot_tag_of_font(t: *mut otlayout.OtTable, script: u32) -> u32 {
     return script
 }
 
-// Compiles the plan of a face and script; false when the face has no GSUB to work with.
+// Myanmar fonts made before the `mym2` model draw their glyphs in logical order; reordering them would move an
+// overhanging mark (Unifont's medial ra) out of its syllable. HarfBuzz leaves such fonts alone too.
+#[no_gc]
+fn built_for_reordering(t: *mut otlayout.OtTable, script: u32) -> bool {
+    return model_of(script) != MODEL_MYANMAR || otlayout.ot_script_exact(t, newer_tag(script)) != 0
+}
+
+// Compiles the plan of a face and script; false when the face is not shaped by syllables: no GSUB to work with, or
+// a font that expects no reordering.
 #[no_gc]
 fn syllabic_bind(e: *mut engine.Engine, f: *mut ttf.Font, g: *mut gsub.Gsub, script: u32) -> bool {
     unsafe {
@@ -104,6 +112,9 @@ fn syllabic_bind(e: *mut engine.Engine, f: *mut ttf.Font, g: *mut gsub.Gsub, scr
         (*e).face = lookups.Face {
             f: f, g: g, t: otlayout.ot_table(ttf.font_data_ptr(f, 0), ttf.font_data_len(f), off),
             gdef: otlayout.ot_table(0, 0, 0),
+        }
+        if !built_for_reordering(&(*e).face.t, script) {
+            return false
         }
         if ttf.font_table(f, 71, 68, 69, 70, &off, &len) { // GDEF
             (*e).face.gdef = otlayout.ot_table(ttf.font_data_ptr(f, 0), ttf.font_data_len(f), off)
@@ -173,7 +184,7 @@ fn load_at(e: *mut engine.Engine, cps: *mut u32, k: usize, end: usize) -> usize 
 
 // Joiners have done their work once the features ran; they are never painted.
 #[no_gc]
-fn emit(e: *mut engine.Engine, out: *mut u32, cap: usize, at: usize) -> usize {
+fn emit(e: *mut engine.Engine, out: *mut u32, clusters: *mut u16, cap: usize, at: usize, from: usize) -> usize {
     var m: usize = at
     unsafe {
         var i: usize = 0
@@ -181,6 +192,7 @@ fn emit(e: *mut engine.Engine, out: *mut u32, cap: usize, at: usize) -> usize {
             let cat: u8 = (*e).syl.cat[i]
             if cat != chars.CAT_ZWJ && cat != chars.CAT_ZWNJ {
                 *((out as u64 + (m * 4) as u64) as *mut u32) = (*e).syl.gid[i]
+                *((clusters as u64 + (m * 2) as u64) as *mut u16) = from as u16
                 m = m + 1
             }
             i = i + 1
@@ -189,9 +201,10 @@ fn emit(e: *mut engine.Engine, out: *mut u32, cap: usize, at: usize) -> usize {
     return m
 }
 
-// Writes the glyph ids of `n` (<= 128) code points to `out` and returns their number.
+// Writes the glyph ids of `n` (<= 128) code points to `out` and returns their number. `clusters` gets per glyph the
+// index of the first code point of its syllable: glyphs move inside a syllable, never out of it.
 #[no_gc]
-fn syllabic_shape(e: *mut engine.Engine, cps: *mut u32, n: usize, out: *mut u32, cap: usize) -> usize {
+fn syllabic_shape(e: *mut engine.Engine, cps: *mut u32, n: usize, out: *mut u32, clusters: *mut u16, cap: usize) -> usize {
     var cats: [u8; 128] = [0; 128]
     var m: usize = 0
     if n > TEXT_MAX {
@@ -220,7 +233,7 @@ fn syllabic_shape(e: *mut engine.Engine, cps: *mut u32, n: usize, out: *mut u32,
             } else {
                 indic.indic_run(e)
             }
-            m = emit(e, out, cap, m)
+            m = emit(e, out, clusters, cap, m, from)
             from = end
         }
     }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 // lib/fui/runshape.fi -- one run of a single face and a single bidi level
-// to positioned glyphs: Arabic forms and mirroring (fui.shape), mark
-// attachment (font.gposmark). Measuring and painting must both take their
-// numbers from here. All state is in the caller's RunShaper, so every
+// to positioned glyphs: Arabic forms and mirroring (fui.shaping), the
+// syllabic scripts (fui.syllabic), mark attachment (font.gposmark). The only
+// way text is shaped: measuring and painting must both take their numbers from
+// here. Callers: fui.painter, Certus lib/font/complextext.fi. All state is in the caller's RunShaper, so every
 // thread brings its own.
 
 import str.ucd_bidi
@@ -10,7 +11,7 @@ import font.ttf
 import font.gsub
 import font.gposmark
 import font.otlayout
-import fui.shape
+import fui.shaping.select
 import fui.shapethai
 import fui.syllabic.engine
 import fui.syllabic.syllabic
@@ -18,7 +19,8 @@ import fui.syllabic.place
 
 export {
     RunShaper, RunGlyph, RUN_MAX, RUN_GLYPHS,
-    runshaper_new, runshaper_bind, run_shape,
+    runshaper_new, runshaper_bind, run_shape, runshaper_without_gsub,
+    glyph_cluster, glyph_left, glyph_advance, runshaper_bytes,
 }
 
 const RUN_MAX: usize = 128
@@ -40,8 +42,14 @@ struct RunShaper {
     script: u32,
     has_gsub: bool,
     has_marks: bool,
+    by_syllables: bool, // the bound face is shaped by fui.syllabic
     syl: engine.Engine, // Indic, Khmer and Myanmar take their own path
     syl_place: place.Placement,
+    // Per glyph of the last run, beside the RunGlyph triples so their layout stays what callers know:
+    cluster: [u16; 192], // index of the first character it stands for
+    left: [i32; 192], // pen position, font units from the left edge of the run
+    adv: [i32; 192], // advance; 0 for attached marks
+    missing: usize, // Arabic forms a font without GSUB did not have
 }
 
 // Working state of one run.
@@ -64,14 +72,47 @@ struct Pen {
     mark_gid: u32, // 0 = no mark on the current base yet
     n: usize,
     rtl: bool,
+    cluster: usize, // of the position being placed
+    s: *mut RunShaper,
 }
 
 #[no_gc]
 fn runshaper_new() -> RunShaper {
     return RunShaper {
         gs: gsub.gsub_new(), gpos: otlayout.ot_table(0, 0, 0), gdef: otlayout.ot_table(0, 0, 0), marks: otlayout.ot_lookups_none(),
-        face: 0, script: 0, has_gsub: false, has_marks: false, syl: engine.engine_new(), syl_place: place.placement_new(),
+        face: 0, script: 0, has_gsub: false, has_marks: false, by_syllables: false, syl: engine.engine_new(), syl_place: place.placement_new(),
+        cluster: [0; 192], left: [0; 192], adv: [0; 192], missing: 0,
     }
+}
+
+// For callers that keep shapers on the heap (fui.runshapers).
+#[no_gc]
+fn runshaper_bytes() -> usize {
+    return size_of[RunShaper]()
+}
+
+// Character index (into the text given to `run_shape`) of glyph `i`. A cluster reaches to the next larger index;
+// the characters in between have no glyph of their own (ligature, syllable, mark on its base).
+#[no_gc]
+fn glyph_cluster(s: *mut RunShaper, i: usize) -> usize {
+    unsafe { return (*s).cluster[i] as usize }
+}
+
+#[no_gc]
+fn glyph_left(s: *mut RunShaper, i: usize) -> i32 {
+    unsafe { return (*s).left[i] }
+}
+
+#[no_gc]
+fn glyph_advance(s: *mut RunShaper, i: usize) -> i32 {
+    unsafe { return (*s).adv[i] }
+}
+
+// Takes the approximation for fonts without GSUB although this one has it; only for the proof that both agree
+// (tools/fui/bidi_main.fi). Holds until the next binding of another face or script.
+#[no_gc]
+fn runshaper_without_gsub(s: *mut RunShaper) {
+    unsafe { (*s).has_gsub = false }
 }
 
 // Arabic picks forms per position (gsub_init); every other script only takes what applies everywhere.
@@ -85,9 +126,11 @@ fn open_gsub(g: *mut gsub.Gsub, f: *mut ttf.Font, script: u32) -> bool {
 }
 
 #[no_gc]
-fn bind_syllabic(s: *mut RunShaper, f: *mut ttf.Font, script: u32) {
+fn bind_syllabic(s: *mut RunShaper, f: *mut ttf.Font, script: u32) -> bool {
     unsafe {
-        (*s).has_gsub = syllabic.syllabic_bind(&(*s).syl, f, &(*s).gs, script)
+        if !syllabic.syllabic_bind(&(*s).syl, f, &(*s).gs, script) {
+            return false
+        }
         var off: usize = 0
         var len: usize = 0
         var tag: u32 = script
@@ -96,6 +139,7 @@ fn bind_syllabic(s: *mut RunShaper, f: *mut ttf.Font, script: u32) {
             tag = syllabic.ot_tag_of_font(&t, script)
         }
         place.placement_bind(&(*s).syl_place, f, tag, script == otlayout.ot_tag(109, 121, 109, 114)) // mymr
+        return true
     }
 }
 
@@ -107,8 +151,8 @@ fn shape_syllabic(s: *mut RunShaper, f: *mut ttf.Font, cps: *mut u32, n: usize, 
     unsafe {
         // the engine keeps a pointer into this shaper, which the caller may have moved since it was bound
         (*s).syl.face.g = &(*s).gs
-        let m: usize = syllabic.syllabic_shape(&(*s).syl, cps, n, &gids[0], RUN_GLYPHS)
-        let width: i32 = place.placement_run(&(*s).syl_place, f, &gids[0], m, &xs[0], &ys[0])
+        let m: usize = syllabic.syllabic_shape(&(*s).syl, cps, n, &gids[0], &(*s).cluster[0], RUN_GLYPHS)
+        let width: i32 = place.placement_run(&(*s).syl_place, f, &gids[0], m, &xs[0], &ys[0], &(*s).left[0], &(*s).adv[0])
         var i: usize = 0
         while i < m {
             *((out as u64 + (i as u64) * 12) as *mut RunGlyph) = RunGlyph { gid: gids[i], x: xs[i], y: ys[i] }
@@ -128,8 +172,9 @@ fn runshaper_bind(s: *mut RunShaper, f: *mut ttf.Font, script: u32) {
         }
         (*s).face = f as u64
         (*s).script = script
-        if syllabic.is_syllabic(script) {
-            bind_syllabic(s, f, script)
+        (*s).by_syllables = syllabic.is_syllabic(script) && bind_syllabic(s, f, script)
+        if (*s).by_syllables {
+            (*s).has_gsub = true
             return
         }
         (*s).has_gsub = open_gsub(&(*s).gs, f, script)
@@ -166,12 +211,16 @@ fn load_run(r: *mut Run, t: u64, cps: *mut u32, n: usize, rtl: bool) {
 }
 
 #[no_gc]
-fn emit(out: *mut RunGlyph, p: *mut Pen, gid: u32, x: i32, y: i32) {
+fn emit(out: *mut RunGlyph, p: *mut Pen, gid: u32, x: i32, y: i32, adv: i32) {
     unsafe {
         if (*p).n >= RUN_GLYPHS {
             return
         }
         *((out as u64 + ((*p).n as u64) * 12) as *mut RunGlyph) = RunGlyph { gid: gid, x: x, y: y }
+        let sh: *mut RunShaper = (*p).s
+        (*sh).cluster[(*p).n] = (*p).cluster as u16
+        (*sh).left[(*p).n] = (*p).pen
+        (*sh).adv[(*p).n] = adv
         (*p).n = (*p).n + 1
     }
 }
@@ -191,7 +240,11 @@ fn place_base(f: *mut ttf.Font, out: *mut RunGlyph, p: *mut Pen, gid: u32) {
         (*p).base_x = x
         (*p).base_gid = gid
         (*p).mark_gid = 0
-        emit(out, p, gid, x, 0)
+        emit(out, p, gid, x, 0, adv)
+        if (*p).n > 0 {
+            let sh: *mut RunShaper = (*p).s
+            (*sh).left[(*p).n - 1] = x
+        }
     }
 }
 
@@ -211,7 +264,7 @@ fn place_mark(s: *mut RunShaper, out: *mut RunGlyph, p: *mut Pen, gid: u32) {
         (*p).mark_x = x
         (*p).mark_y = y
         (*p).mark_gid = gid
-        emit(out, p, gid, x, y)
+        emit(out, p, gid, x, y, 0)
     }
 }
 
@@ -237,13 +290,19 @@ fn total_advance(s: *mut RunShaper, f: *mut ttf.Font, r: *mut Run, n: usize) -> 
     }
 }
 
+// A mark and a position absorbed into a ligature belong to the cluster before them: ligatures and base-plus-mark
+// stacks are one cluster even when the mark sits between the components.
 #[no_gc]
-fn position(s: *mut RunShaper, f: *mut ttf.Font, r: *mut Run, n: usize, out: *mut RunGlyph, p: *mut Pen) {
+fn position(s: *mut RunShaper, f: *mut ttf.Font, r: *mut Run, n: usize, origin: *mut u16, out: *mut RunGlyph, p: *mut Pen) {
     unsafe {
         var i: usize = 0
         while i < n {
+            let mark: bool = (*r).cls[i] == ucd_bidi.BIDI_NSM
+            if i == 0 || (!mark && (*r).del[i] == 0 as u8) {
+                (*p).cluster = (*((origin as u64 + (i * 2) as u64) as *mut u16)) as usize
+            }
             if (*r).del[i] == 0 as u8 {
-                if (*r).cls[i] == ucd_bidi.BIDI_NSM {
+                if mark {
                     place_mark(s, out, p, (*r).gid[i])
                 } else {
                     place_base(f, out, p, (*r).gid[i])
@@ -261,49 +320,59 @@ fn position(s: *mut RunShaper, f: *mut ttf.Font, r: *mut Run, n: usize, out: *mu
 }
 
 // Shapes `n` (<= RUN_MAX) code points in logical order with the bound face.
-// `out` (room for RUN_GLYPHS) gets `*count` glyphs; returns the advance width
-// in font units. `t` is ucd_bidi.ucd_bidi_map().
-// shape_run keeps the scratch pointers only for the duration of the call.
+// `out` (room for RUN_GLYPHS) gets `*count` glyphs, in logical order for the
+// plain scripts and in visual order for the syllabic ones; `glyph_cluster`,
+// `glyph_left` and `glyph_advance` tell the rest about each. Returns the
+// advance width in font units. `t` is ucd_bidi.ucd_bidi_map().
+// The work arrays are lent to fui.shaping only for the duration of the call.
 #[allow_escape]
 #[no_gc]
 fn run_shape(s: *mut RunShaper, t: u64, text: *mut u32, chars: usize, rtl: bool, out: *mut RunGlyph, count: *mut usize) -> i32 {
     unsafe {
         *count = 0
+        (*s).missing = 0
         var cps: *mut u32 = text
         var n: usize = chars
         var parts: [u32; 128] = [0; 128]
+        var origin: [u16; 128] = [0; 128]
+        var split: usize = 0
         if chars <= RUN_MAX {
-            let m: usize = shapethai.sara_am_split(text, chars, &parts[0], RUN_MAX)
-            if m > 0 {
-                cps = &parts[0]
-                n = m
-            }
+            split = shapethai.sara_am_split(text, chars, &parts[0], &origin[0], RUN_MAX)
+        }
+        if split > 0 {
+            cps = &parts[0]
+            n = split
         }
         if t == 0 || n == 0 || n > RUN_MAX || (*s).face == 0 {
             return 0
         }
         let f: *mut ttf.Font = (*s).face as *mut ttf.Font
-        if (*s).has_gsub && syllabic.is_syllabic((*s).script) {
+        if (*s).by_syllables && (*s).has_gsub {
             return shape_syllabic(s, f, cps, n, out, count)
+        }
+        if split == 0 {
+            var i: usize = 0
+            while i < n {
+                origin[i] = i as u16
+                i = i + 1
+            }
         }
         var r: Run = Run {
             cp: [0; 128], cls: [0; 128], lev: [0; 128], gid: [0; 128],
             del: [0; 128], form: [0; 128], used: [0; 16],
         }
         load_run(&r, t, cps, n, rtl)
-        var missing: usize = 0
-        let how: u32 = shape.shape_run(t, f, &(*s).gs, (*s).has_gsub,
-            (&r.cp[0]) as u64, (&r.cls[0]) as u64, (&r.lev[0]) as u64, n,
-            (&r.gid[0]) as u64, (&r.del[0]) as u64, (&r.form[0]) as u64, (&r.used[0]) as u64, &missing)
-        if how == shape.SHAPE_NONE && (*s).has_gsub {
-            shape.shape_common(f, &(*s).gs, (&r.gid[0]) as u64, (&r.del[0]) as u64, (&r.form[0]) as u64, (&r.used[0]) as u64, n)
+        var pos: select.Positions = select.Positions {
+            cp: (&r.cp[0]) as u64, cls0: (&r.cls[0]) as u64, lev: (&r.lev[0]) as u64, gid: (&r.gid[0]) as u64,
+            del: (&r.del[0]) as u64, form: (&r.form[0]) as u64, used: (&r.used[0]) as u64, n: n,
         }
+        select.select_glyphs(t, f, &(*s).gs, (*s).has_gsub, &pos, &(*s).missing)
         let width: i32 = total_advance(s, f, &r, n)
-        var p: Pen = Pen { pen: 0, base_x: 0, base_gid: 0, mark_x: 0, mark_y: 0, mark_gid: 0, n: 0, rtl: rtl }
+        var p: Pen = Pen { pen: 0, base_x: 0, base_gid: 0, mark_x: 0, mark_y: 0, mark_gid: 0, n: 0, rtl: rtl, cluster: 0, s: s }
         if rtl {
             p.pen = width
         }
-        position(s, f, &r, n, out, &p)
+        position(s, f, &r, n, &origin[0], out, &p)
         *count = p.n
         return width
     }

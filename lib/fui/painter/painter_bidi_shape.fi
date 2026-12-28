@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/painter/painter_bidi_shape.fi -- cuts a prepared text into runs of one level, face and script, shapes
+// each with fui.runshape and turns its clusters into advances per character and glyphs per cluster.
+// Part of the fui.painter split; the public door is lib/fui/painter.fi (see lib/fui/painter/README.md).
+
+import str.ucd_bidi
+import font.metrics
+import font.ttf
+import fui.bidi
+import fui.runshape
+import fui.runshapers
+import fui.scripts
+import fui.syllabic.syllabic
+import fui.painter.painter_bidi_store
+import fui.painter.painter_core
+import fui.painter.painter_faces
+import fui.painter.painter_run
+
+const UNSET: u32 = 4294967295
+const ZWNJ: u32 = 0x200C
+const ZWJ: u32 = 0x200D
+
+// A run being shaped: the characters a..b-1 with one face and script.
+struct Piece {
+    a: usize,
+    b: usize,
+    face: u64,
+    script: u32,
+}
+
+#[no_gc]
+fn cp_of(z: *mut painter_core.Painter, i: usize) -> u32 {
+    return painter_bidi_store.br32(z, painter_bidi_store.bo_cp(z), i)
+}
+
+#[no_gc]
+fn is_mark(z: *mut painter_core.Painter, i: usize) -> bool {
+    return painter_bidi_store.br8(z, painter_bidi_store.bo_cls0(z), i) == ucd_bidi.BIDI_NSM
+}
+
+// Joiners and marks stay in the face of what they belong to, or a syllable would fall apart between two fonts.
+#[no_gc]
+fn face_of_char(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, i: usize, prev: u64) -> u64 {
+    let c: u32 = cp_of(z, i)
+    if prev != 0 {
+        if c == ZWNJ || c == ZWJ {
+            return prev
+        }
+        if is_mark(z, i) && ttf.font_glyph_for(metrics.fontset_font(prev), c) != 0 as u32 {
+            return prev
+        }
+    }
+    return painter_faces.fb_pick(z, r, c)
+}
+
+// A run longer than one shaping call is cut behind a space, else at least not between a base and its marks.
+#[no_gc]
+fn cut_long(z: *mut painter_core.Painter, a: usize) -> usize {
+    var i: usize = a + runshape.RUN_MAX
+    while i > a + 1 {
+        if cp_of(z, i - 1) == 32 as u32 {
+            return i
+        }
+        i = i - 1
+    }
+    i = a + runshape.RUN_MAX
+    while i > a + 1 && is_mark(z, i) {
+        i = i - 1
+    }
+    return i
+}
+
+#[no_gc]
+fn next_piece(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, a: usize, n: usize) -> Piece {
+    let level: u8 = painter_bidi_store.br8(z, painter_bidi_store.bo_lev(z), a)
+    let face: u64 = face_of_char(z, r, a, 0)
+    var script: u32 = scripts.script_of(cp_of(z, a))
+    var i: usize = a + 1
+    while i < n {
+        if painter_bidi_store.br8(z, painter_bidi_store.bo_lev(z), i) != level || face_of_char(z, r, i, face) != face {
+            break
+        }
+        let s: u32 = scripts.script_of(cp_of(z, i))
+        if s != 0 && script != 0 && s != script {
+            break
+        }
+        if script == 0 {
+            script = s
+        }
+        if i - a == runshape.RUN_MAX {
+            i = cut_long(z, a)
+            break
+        }
+        i = i + 1
+    }
+    return Piece { a: a, b: i, face: face, script: script }
+}
+
+#[no_gc]
+fn shaper_of(z: *mut painter_core.Painter) -> *mut runshape.RunShaper {
+    unsafe { return (*z).shaper as *mut runshape.RunShaper }
+}
+
+// Every character learns the first character of its cluster.
+#[no_gc]
+fn mark_clusters(z: *mut painter_core.Painter, p: *mut Piece, glyphs: usize) {
+    unsafe {
+        var i: usize = (*p).a
+        while i < (*p).b {
+            painter_bidi_store.bw32(z, painter_bidi_store.bo_clu(z), i, UNSET)
+            painter_bidi_store.bw32(z, painter_bidi_store.bo_gcount(z), i, 0)
+            painter_bidi_store.bwf(z, painter_bidi_store.bo_adv(z), i, 0.0)
+            i = i + 1
+        }
+        var g: usize = 0
+        while g < glyphs {
+            let c: usize = (*p).a + runshape.glyph_cluster(shaper_of(z), g)
+            painter_bidi_store.bw32(z, painter_bidi_store.bo_clu(z), c, c as u32)
+            g = g + 1
+        }
+        var last: u32 = (*p).a as u32
+        i = (*p).a
+        while i < (*p).b {
+            if painter_bidi_store.br32(z, painter_bidi_store.bo_clu(z), i) == UNSET {
+                painter_bidi_store.bw32(z, painter_bidi_store.bo_clu(z), i, last)
+            }
+            last = painter_bidi_store.br32(z, painter_bidi_store.bo_clu(z), i)
+            i = i + 1
+        }
+    }
+}
+
+// The width of a cluster goes to its characters: in equal parts to the letters of a ligature, so the caret can
+// stand inside it, and whole to the first character of a syllable, which the caret never enters. Returns the
+// carrier: the first visible character, which also owns the glyphs; `b` when the cluster has none.
+#[no_gc]
+fn share_width(z: *mut painter_core.Painter, c: usize, b: usize, whole: bool, width: f64) -> usize {
+    var carrier: usize = b
+    var letters: usize = 0
+    var i: usize = c
+    while i < b && painter_bidi_store.br32(z, painter_bidi_store.bo_clu(z), i) == c as u32 {
+        if !painter_bidi_store.bidi_hidden(z, i) {
+            if carrier == b {
+                carrier = i
+            }
+            if !is_mark(z, i) {
+                letters = letters + 1
+            }
+        }
+        i = i + 1
+    }
+    if carrier == b {
+        return b
+    }
+    if whole || letters < 2 {
+        painter_bidi_store.bwf(z, painter_bidi_store.bo_adv(z), carrier, width)
+        return carrier
+    }
+    var k: usize = carrier
+    while k < i {
+        if !painter_bidi_store.bidi_hidden(z, k) && !is_mark(z, k) {
+            painter_bidi_store.bwf(z, painter_bidi_store.bo_adv(z), k, width / (letters as f64))
+        }
+        k = k + 1
+    }
+    return carrier
+}
+
+// Stores the glyphs first..end-1 of one cluster relative to the cluster's left edge.
+#[no_gc]
+fn store_cluster(z: *mut painter_core.Painter, p: *mut Piece, out: *mut runshape.RunGlyph, first: usize, end: usize) {
+    unsafe {
+        let sc: f64 = (*z).run_scale
+        var left: i32 = runshape.glyph_left(shaper_of(z), first)
+        var width: i32 = 0
+        var g: usize = first
+        while g < end {
+            let l: i32 = runshape.glyph_left(shaper_of(z), g)
+            if l < left {
+                left = l
+            }
+            width = width + runshape.glyph_advance(shaper_of(z), g)
+            g = g + 1
+        }
+        let c: usize = (*p).a + runshape.glyph_cluster(shaper_of(z), first)
+        let carrier: usize = share_width(z, c, (*p).b, syllabic.is_syllabic((*p).script), (width as f64) * sc)
+        if carrier == (*p).b {
+            return
+        }
+        painter_bidi_store.bw32(z, painter_bidi_store.bo_gfirst(z), carrier, (*z).gn as u32)
+        var stored: u32 = 0
+        g = first
+        while g < end && (*z).gn < painter_bidi_store.glyph_cap(z) {
+            let rg: runshape.RunGlyph = *((out as u64 + (g * 12) as u64) as *mut runshape.RunGlyph)
+            painter_bidi_store.glyph_put(z, (*z).gn, painter_bidi_store.ShapedGlyph {
+                    face: (*p).face, dx: ((rg.x - left) as f64) * sc, y: (rg.y as f64) * sc, gid: rg.gid as u64,
+                })
+            (*z).gn = (*z).gn + 1
+            stored = stored + 1
+            g = g + 1
+        }
+        painter_bidi_store.bw32(z, painter_bidi_store.bo_gcount(z), carrier, stored)
+    }
+}
+
+// The shaper keeps no pointer into `part` after the call.
+#[allow_escape]
+#[no_gc]
+fn shape_piece(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, p: *mut Piece) {
+    unsafe {
+        var part: [u32; 576] = [0; 576] // runshape.RunGlyph triples
+        let out: *mut runshape.RunGlyph = (&part[0]) as u64 as *mut runshape.RunGlyph
+        var tag: u32 = (*p).script
+        if tag == 0 {
+            tag = scripts.DEFAULT_SCRIPT
+        }
+        (*z).shaper = runshapers.runshapers_bind(&(*z).shapers, metrics.fontset_font((*p).face), tag) as u64
+        (*z).run_scale = (*r).size / metrics.fm_upem((*p).face)
+        let cps: *mut u32 = (painter_bidi_store.bq(z, painter_bidi_store.bo_cp(z)) + ((*p).a * 4) as u64) as *mut u32
+        let level: u8 = painter_bidi_store.br8(z, painter_bidi_store.bo_lev(z), (*p).a)
+        var count: usize = 0
+        // without a shaper (no memory) the run keeps zero glyphs and no width
+        if (*z).shaper != 0 {
+            let width: i32 = runshape.run_shape(shaper_of(z), (*z).bt, cps, (*p).b - (*p).a, (level & 1 as u8) != 0 as u8, out, &count)
+        }
+        mark_clusters(z, p, count)
+        var first: usize = 0
+        while first < count {
+            var end: usize = first + 1
+            while end < count && runshape.glyph_cluster(shaper_of(z), end) == runshape.glyph_cluster(shaper_of(z), first) {
+                end = end + 1
+            }
+            store_cluster(z, p, out, first, end)
+            first = end
+        }
+    }
+}
+
+// Shapes the `n` characters of the prepared text, whose levels are resolved.
+#[no_gc]
+fn shape_paragraph(z: *mut painter_core.Painter, r: *mut painter_run.TextRun, n: usize) {
+    unsafe {
+        (*z).gn = 0
+        var a: usize = 0
+        while a < n {
+            var p: Piece = next_piece(z, r, a, n)
+            shape_piece(z, r, &p)
+            a = p.b
+        }
+    }
+}

@@ -5,6 +5,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."
 FIRNC="${FIRNC:-$(pwd)/compiler/target/release/firnc}"
 export FIRNLIB="$(pwd)/lib"
+bash tools/shaping/check_single_path.sh || exit 1
 if ! python3 -c 'import uharfbuzz' 2>/dev/null; then
     echo "  SKIP: uharfbuzz missing"
     exit 0

@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/shapedtext_main.fi -- caret, hit test, selection, wrapping and tracking in shaped Hindi and Arabic
+// text: the caret never stands inside a syllable and stands proportionally inside a ligature.
+import std.rt
+import font.metrics
+import paint.canvas
+import fui.painter
+
+static mut G_ERRORS: usize = 0
+static mut G_CHECKS: usize = 0
+
+const FONTSET_BYTES: usize = 4096
+const WIDTH: usize = 400
+const HEIGHT: usize = 64
+const SELECTION: u32 = 0xFF0000FF
+
+fn say(id: i64, ok: bool, got: i64, want: i64) {
+    G_CHECKS = G_CHECKS + 1
+    var t: rt.Buf = rt.buf_new()
+    if !ok {
+        G_ERRORS = G_ERRORS + 1
+        var bad: [u8; 6] = "WRONG "
+        unsafe { rt.buf_push_bytes(&t, (&bad[0]) as u64, 6) }
+    } else {
+        var good: [u8; 6] = "ok    "
+        unsafe { rt.buf_push_bytes(&t, (&good[0]) as u64, 6) }
+    }
+    rt.buf_push_dec_i64(&t, id)
+    rt.buf_push(&t, 32 as u8)
+    rt.buf_push_dec_i64(&t, got)
+    rt.buf_push(&t, 32 as u8)
+    rt.buf_push_dec_i64(&t, want)
+    rt.buf_push(&t, 10 as u8)
+    rt.write_everything(1, rt.buf_ptr(&t), rt.buf_len(&t))
+    rt.buf_free(&t)
+}
+
+fn equal(id: i64, got: i64, want: i64) {
+    say(id, got == want, got, want)
+}
+
+// Widths and positions in hundredths of a pixel, which compares exactly enough.
+fn hundredths(v: f64) -> i64 {
+    return (v * 100.0 + 0.5) as i64
+}
+
+fn close(id: i64, got: f64, want: f64) {
+    let a: i64 = hundredths(got)
+    let b: i64 = hundredths(want)
+    say(id, a - b <= 1 && b - a <= 1, a, b)
+}
+
+fn load_font(path: u64) -> u64 {
+    var buf: rt.Buf = rt.buf_new()
+    if !rt.read_file(path, &buf) {
+        return 0
+    }
+    unsafe {
+        let fs: *mut metrics.FontSet = rt.heap_alloc(FONTSET_BYTES) as *mut metrics.FontSet
+        *fs = metrics.fontset_new()
+        if !metrics.fontset_load(fs, buf.ptr as *mut u8, buf.len) {
+            return 0
+        }
+        return fs as u64
+    }
+}
+
+// Columns of the middle row the selection a..b painted.
+fn selected_columns(z: *mut painter.Painter, r: *mut painter.TextRun, cv: *mut canvas.Canvas, p: u64, n: usize,
+    a: usize, b: usize) -> i64 {
+    canvas.canvas_clear(cv, 0 as u32)
+    painter.run_sel_draw(z, r, 0.0, 0.0, 40.0, p, n, a, b, SELECTION)
+    var count: i64 = 0
+    var x: usize = 0
+    while x < WIDTH {
+        if canvas.canvas_get(cv, x, 20) != 0 as u32 {
+            count = count + 1
+        }
+        x = x + 1
+    }
+    return count
+}
+
+// Every click along the line lands on one of the `stops` caret positions.
+fn hits_only_stops(z: *mut painter.Painter, r: *mut painter.TextRun, p: u64, n: usize, width: f64,
+    stops: u64) -> i64 {
+    var wrong: i64 = 0
+    var x: f64 = -5.0
+    while x < width + 5.0 {
+        let at: usize = painter.run_hit(z, r, p, n, x)
+        if (stops >> (at as u64)) & 1 == 0 {
+            wrong = wrong + 1
+        }
+        x = x + 1.0
+    }
+    return wrong
+}
+
+fn hindi(z: *mut painter.Painter, r: *mut painter.TextRun, cv: *mut canvas.Canvas) {
+    // ka + vowel i (drawn on the left), ta + aa, ba: three syllables of 6, 6 and 3 octets.
+    var text: [u8; 15] = "किताब"
+    var p: u64 = 0
+    unsafe { p = (&text[0]) as u64 }
+    let w: f64 = painter.run_width(z, r, p, 15)
+    equal(101, painter.run_is_bidi(z) as i64, 1)
+    close(102, painter.run_caret_x(z, r, p, 15, 0), 0.0)
+    close(103, painter.run_caret_x(z, r, p, 15, 15), w)
+    let first: f64 = painter.run_caret_x(z, r, p, 15, 6)
+    let second: f64 = painter.run_caret_x(z, r, p, 15, 12)
+    say(104, first > 0.0 && second > first && w > second, hundredths(first), hundredths(second))
+    // inside a syllable the caret waits at its end
+    close(105, painter.run_caret_x(z, r, p, 15, 3), first)
+    close(106, painter.run_caret_x(z, r, p, 15, 9), second)
+    // stops: 0, 6, 12, 15
+    equal(107, hits_only_stops(z, r, p, 15, w, (1 << 0) | (1 << 6) | (1 << 12) | (1 << 15)), 0)
+    equal(108, painter.run_hit(z, r, p, 15, first - 1.0) as i64, 6)
+    // selecting any part of a syllable highlights the whole syllable
+    let whole: i64 = selected_columns(z, r, cv, p, 15, 0, 6)
+    say(109, whole >= (first as i64) - 1 && whole <= (first as i64) + 2, whole, first as i64)
+    equal(110, selected_columns(z, r, cv, p, 15, 3, 6), whole)
+    // no break inside a syllable
+    equal(111, painter.run_fits_upto(z, r, p, 15, second - 1.0) as i64, 6)
+    // letter spacing stands between the syllables only
+    var spaced: painter.TextRun = painter.run_new(32.0)
+    spaced = painter.run_set_tracking(spaced, 5.0)
+    close(112, painter.run_width(z, &spaced, p, 15), w + 10.0)
+}
+
+fn arabic(z: *mut painter.Painter, r: *mut painter.TextRun, cv: *mut canvas.Canvas) {
+    // lam alef: one glyph, two letters
+    var lig: [u8; 4] = "لا"
+    var p: u64 = 0
+    unsafe { p = (&lig[0]) as u64 }
+    let w: f64 = painter.run_width(z, r, p, 4)
+    close(201, painter.run_caret_x(z, r, p, 4, 0), w)
+    close(202, painter.run_caret_x(z, r, p, 4, 2), w / 2.0)
+    close(203, painter.run_caret_x(z, r, p, 4, 4), 0.0)
+    equal(204, painter.run_hit(z, r, p, 4, w / 2.0 + 0.5) as i64, 2)
+    let half: i64 = selected_columns(z, r, cv, p, 4, 0, 2)
+    let all: i64 = selected_columns(z, r, cv, p, 4, 0, 4)
+    say(205, half * 2 >= all - 2 && half * 2 <= all + 2, half, all)
+    // beh fatha alef: the mark shares the place of its letter
+    var marked: [u8; 6] = "بَا"
+    var q: u64 = 0
+    unsafe { q = (&marked[0]) as u64 }
+    let mw: f64 = painter.run_width(z, r, q, 6)
+    close(206, painter.run_caret_x(z, r, q, 6, 2), painter.run_caret_x(z, r, q, 6, 4))
+    // stops: 0, 4, 6
+    equal(207, hits_only_stops(z, r, q, 6, mw, (1 << 0) | (1 << 4) | (1 << 6)), 0)
+}
+
+fn main() -> i32 {
+    var main_path: [u8; 48] = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf\0"
+    var deva_path: [u8; 49] = "/usr/share/fonts/truetype/freefont/FreeSerif.ttf\0"
+    var dejavu: u64 = 0
+    var serif: u64 = 0
+    unsafe {
+        dejavu = load_font((&main_path[0]) as u64)
+        serif = load_font((&deva_path[0]) as u64)
+    }
+    if dejavu == 0 || serif == 0 {
+        var gone: [u8; 38] = "shapedtext_main: SKIP, fonts missing \n"
+        unsafe { rt.write_everything(1, (&gone[0]) as u64, 38) }
+        return 0
+    }
+    var cv: canvas.Canvas = canvas.canvas_new()
+    if !canvas.canvas_init(&cv, WIDTH, HEIGHT) {
+        return 4
+    }
+    var z: painter.Painter = painter.painter_new()
+    if !painter.painter_init(&z, &cv, WIDTH, HEIGHT) {
+        return 5
+    }
+    painter.painter_set_font(&z, dejavu)
+    painter.painter_set_fallback(&z, 0, serif)
+    var r: painter.TextRun = painter.run_new(32.0)
+    hindi(&z, &r, &cv)
+    arabic(&z, &r, &cv)
+    painter.painter_free(&z)
+    var t: rt.Buf = rt.buf_new()
+    var s1: [u8; 8] = "checks: "
+    var s2: [u8; 8] = " wrong: "
+    unsafe { rt.buf_push_bytes(&t, (&s1[0]) as u64, 8) }
+    rt.buf_push_dec_u64(&t, G_CHECKS as u64)
+    unsafe { rt.buf_push_bytes(&t, (&s2[0]) as u64, 8) }
+    rt.buf_push_dec_u64(&t, G_ERRORS as u64)
+    rt.buf_push(&t, 10 as u8)
+    rt.write_everything(1, rt.buf_ptr(&t), rt.buf_len(&t))
+    rt.buf_free(&t)
+    if G_ERRORS != 0 {
+        return 1
+    }
+    return 0
+}
