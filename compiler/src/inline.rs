@@ -33,6 +33,7 @@
 
 use crate::fir::{FTy, Func, Inst, Module, Op, Term, Val};
 use crate::fx::{HashMap, HashSet};
+use crate::inline_graph::CallGraph;
 use crate::inline_reach::Reach;
 use crate::inline_session::Session;
 
@@ -164,7 +165,7 @@ pub(crate) fn name_index(m: &Module) -> HashMap<String, usize> {
 /// module for every function, with a linear search of the function list at
 /// every step: 16 seconds for the 400 000 instructions of the Certus JavaScript
 /// engine. With the index and the memoised graph it is a fraction of a second.)
-fn self_recursive_all(cg: &mut CallGraph, n: usize) -> Vec<bool> {
+fn self_recursive_all(cg: &CallGraph, n: usize) -> Vec<bool> {
     (0..n).map(|i| cg.self_recursive(i)).collect()
 }
 
@@ -280,7 +281,7 @@ fn find_site_x(
     leaves: Option<&HashSet<String>>,
     idx: &HashMap<String, usize>,
     from_block: usize,
-    reach: &mut dyn FnMut(usize, usize) -> bool,
+    cg: &CallGraph,
 ) -> Option<(usize, usize, usize)> {
     let caller = &m.funcs[ci];
     if caller.constant_time || !caller.secret.is_empty() {
@@ -352,7 +353,7 @@ fn find_site_x(
                     continue;
                 }
                 // Recursion (indirect one too) is not embedded.
-                if reach(gi, ci) {
+                if cg.calls_back(gi, ci) {
                     continue;
                 }
                 // Self reachable bodies neither (see above).
@@ -1180,187 +1181,6 @@ fn inline_flagged_leaves_par(
     Some(stats.inlined)
 }
 
-/// Call graph on function indices, taken once before the size-ordered phase.
-/// Embedding only ever REMOVES reachability (the edge f->g becomes
-/// f->callees(g), which f reached through g anyway), so a graph taken before
-/// is a superset of the current one: every "reaches" answer from it is
-/// conservative, and a cached `false` stays true.
-pub(crate) struct CallGraph {
-    succ: Vec<Vec<usize>>,
-    memo: HashMap<(usize, usize), bool>,
-    mark: Vec<u32>,
-    epoch: u32,
-    sets: Vec<std::sync::OnceLock<Vec<u64>>>,
-    on_cycle: Option<Vec<bool>>,
-}
-
-const REACH_SET_MAX_FUNCS: usize = 16384;
-
-impl CallGraph {
-    pub(crate) fn new(m: &Module, idx: &HashMap<String, usize>) -> CallGraph {
-        let succ = m
-            .funcs
-            .iter()
-            .map(|f| {
-                let mut v: Vec<usize> = Vec::new();
-                for b in &f.blocks {
-                    for i in &b.insts {
-                        if let Op::Call { name, .. } = &i.op {
-                            if let Some(&g) = idx.get(name) {
-                                v.push(g);
-                            }
-                        }
-                    }
-                }
-                v.sort_unstable();
-                v.dedup();
-                v
-            })
-            .collect();
-        let sets = if m.funcs.len() <= REACH_SET_MAX_FUNCS { (0..m.funcs.len()).map(|_| std::sync::OnceLock::new()).collect() } else { Vec::new() };
-        CallGraph { succ, memo: HashMap::default(), mark: vec![0; m.funcs.len()], epoch: 0, sets, on_cycle: None }
-    }
-
-    /// Can `from` reach `to` through calls (`from == to` counts)?
-    pub(crate) fn reaches(&mut self, from: usize, to: usize) -> bool {
-        if from == to {
-            return true;
-        }
-        if !self.sets.is_empty() {
-            return self.reaches_shared(from, to);
-        }
-        if let Some(&r) = self.memo.get(&(from, to)) {
-            return r;
-        }
-        self.epoch += 1;
-        let ep = self.epoch;
-        let mut stack = vec![from];
-        let mut found = false;
-        while let Some(cur) = stack.pop() {
-            if cur == to {
-                found = true;
-                break;
-            }
-            if self.mark[cur] == ep {
-                continue;
-            }
-            self.mark[cur] = ep;
-            stack.extend(self.succ[cur].iter().copied());
-        }
-        self.memo.insert((from, to), found);
-        found
-    }
-
-    /// Per function, what it calls directly.
-    pub(crate) fn callees(&self) -> &[Vec<usize>] {
-        &self.succ
-    }
-
-    pub(crate) fn shareable(&self) -> bool {
-        !self.sets.is_empty()
-    }
-
-    pub(crate) fn reaches_shared(&self, from: usize, to: usize) -> bool {
-        if from == to {
-            return true;
-        }
-        let set = self.sets[from].get_or_init(|| self.reach_set(from));
-        set[to >> 6] >> (to & 63) & 1 == 1
-    }
-
-    pub(crate) fn callers_of(&self) -> Vec<Vec<usize>> {
-        let mut rev: Vec<Vec<usize>> = vec![Vec::new(); self.succ.len()];
-        for (c, ss) in self.succ.iter().enumerate() {
-            for &g in ss {
-                rev[g].push(c);
-            }
-        }
-        rev
-    }
-
-    fn reach_set(&self, from: usize) -> Vec<u64> {
-        let mut set = vec![0u64; (self.succ.len() + 63) >> 6];
-        let mut stack = vec![from];
-        while let Some(cur) = stack.pop() {
-            let (w, b) = (cur >> 6, cur & 63);
-            if set[w] >> b & 1 == 1 {
-                continue;
-            }
-            set[w] |= 1 << b;
-            stack.extend(self.succ[cur].iter().copied());
-        }
-        set
-    }
-
-    /// Can `g` reach itself through at least one call?
-    pub(crate) fn self_recursive(&mut self, g: usize) -> bool {
-        if self.on_cycle.is_none() {
-            self.on_cycle = Some(self.cycle_flags());
-        }
-        self.on_cycle.as_ref().expect("cycle flags")[g]
-    }
-
-    fn cycle_flags(&self) -> Vec<bool> {
-        let n = self.succ.len();
-        let mut flags = vec![false; n];
-        let mut index = vec![usize::MAX; n];
-        let mut low = vec![0usize; n];
-        let mut on_stack = vec![false; n];
-        let mut stack: Vec<usize> = Vec::new();
-        let mut counter = 0usize;
-        let mut work: Vec<(usize, usize)> = Vec::new();
-        for root in 0..n {
-            if index[root] != usize::MAX {
-                continue;
-            }
-            work.push((root, 0));
-            while let Some(&(v, k)) = work.last() {
-                if k == 0 {
-                    index[v] = counter;
-                    low[v] = counter;
-                    counter += 1;
-                    stack.push(v);
-                    on_stack[v] = true;
-                }
-                if k < self.succ[v].len() {
-                    work.last_mut().expect("frame").1 = k + 1;
-                    let w = self.succ[v][k];
-                    if w == v {
-                        flags[v] = true;
-                    }
-                    if index[w] == usize::MAX {
-                        work.push((w, 0));
-                    } else if on_stack[w] {
-                        low[v] = low[v].min(index[w]);
-                    }
-                } else {
-                    work.pop();
-                    if let Some(&(parent, _)) = work.last() {
-                        low[parent] = low[parent].min(low[v]);
-                    }
-                    if low[v] == index[v] {
-                        let mut members: Vec<usize> = Vec::new();
-                        loop {
-                            let w = stack.pop().expect("scc member");
-                            on_stack[w] = false;
-                            members.push(w);
-                            if w == v {
-                                break;
-                            }
-                        }
-                        if members.len() > 1 {
-                            for w in members {
-                                flags[w] = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        flags
-    }
-}
-
 fn growth_base(m: &Module) -> usize {
     m.funcs.iter().map(|f| f.inst_count()).filter(|&n| n <= MAX_CALLER_INSTS).sum()
 }
@@ -1433,10 +1253,9 @@ fn inline_by_size_with(
 ) -> usize {
     let idx: HashMap<String, usize> =
         m.funcs.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
-    let mut cg = CallGraph::new(m, &idx);
+    let cg = CallGraph::new(m, &idx);
     let mut reach = Reach::new(m, &cg);
     let nf = m.funcs.len();
-    let mut self_rec: Vec<Option<bool>> = vec![None; nf];
     let base = growth_base(m);
     let max_growth = base * growth_pct / 100;
     let mut grown = 0usize;
@@ -1457,14 +1276,7 @@ fn inline_by_size_with(
                     continue;
                 }
             }
-            let caller_rec = match self_rec[ci] {
-                Some(v) => v,
-                None => {
-                    let v = cg.self_recursive(ci);
-                    self_rec[ci] = Some(v);
-                    v
-                }
-            };
+            let caller_rec = cg.self_recursive(ci);
             if caller_rec && (rec_mode == 0 || (rec_mode == 1 && tier > REC_CALLER_TIER)) {
                 continue;
             }
@@ -1517,18 +1329,7 @@ fn inline_by_size_with(
                         {
                             continue;
                         }
-                        if cg.reaches(gi, ci) {
-                            continue;
-                        }
-                        let sr = match self_rec[gi] {
-                            Some(v) => v,
-                            None => {
-                                let v = cg.self_recursive(gi);
-                                self_rec[gi] = Some(v);
-                                v
-                            }
-                        };
-                        if sr {
+                        if cg.calls_back(gi, ci) || cg.self_recursive(gi) {
                             continue;
                         }
                         site = Some((at, ii, gi));
@@ -1595,8 +1396,7 @@ fn inline_by_size_with(
     if stopped_by_growth && heat_pct > 0 {
         let mut ctx = crate::inline_heat::HeatContext {
             idx: &idx,
-            cg: &mut cg,
-            self_rec: &mut self_rec,
+            cg: &cg,
             kept: &mut kept,
             rec_mode,
             max_sites: budget - n,
@@ -1714,11 +1514,11 @@ fn inline_module_track_x(
     // leaves only and skips this walk over the whole call graph (it was the
     // bigger half of that round's cost on `bin/firnc1.fi`).
     let idx = name_index(m);
-    let mut cg = CallGraph::new(m, &idx);
+    let cg = CallGraph::new(m, &idx);
     let self_rec: Vec<bool> = if hot_only {
         vec![false; m.funcs.len()]
     } else {
-        self_recursive_all(&mut cg, m.funcs.len())
+        self_recursive_all(&cg, m.funcs.len())
     };
     // TEMPO 15: an embedding changes the CALLER only, so a caller that had
     // no site left keeps having none -- the scan stays at `ci` until it is
@@ -1730,20 +1530,18 @@ fn inline_module_track_x(
     let mut budgeted = 0usize;
     let nf = m.funcs.len();
     let nthreads = crate::parfn::threads();
-    let parallel = nthreads > 1 && nf >= 128 && cg.shareable();
+    let parallel = nthreads > 1 && nf >= 128;
     let mut cache: Vec<Option<Option<(usize, usize, usize)>>> = Vec::new();
     let mut callers_of: Vec<Vec<usize>> = Vec::new();
     if parallel {
         let all: Vec<usize> = (0..nf).collect();
         let shared: &Module = m;
-        let cgr: &CallGraph = &cg;
         let ctx = crate::target::state();
         cache = crate::parfn::map_slice_with(nthreads, &all, |&ci| {
             crate::target::set_state(ctx);
-            let mut reach = |a: usize, b: usize| cgr.reaches_shared(a, b);
-            Some(find_site_x(shared, ci, &self_rec, requested_only, hot_only, leaves.as_ref(), &idx, 0, &mut reach))
+            Some(find_site_x(shared, ci, &self_rec, requested_only, hot_only, leaves.as_ref(), &idx, 0, &cg))
         });
-        callers_of = cg.callers_of();
+        callers_of = cg.callers();
     }
     let mut resume: Vec<usize> = vec![0; nf];
     'outer: loop {
@@ -1752,13 +1550,13 @@ fn inline_module_track_x(
                 match cache[ci] {
                     Some(r) => r,
                     None => {
-                        let r = find_site_x(m, ci, &self_rec, requested_only, hot_only, leaves.as_ref(), &idx, resume[ci], &mut |a, b| cg.reaches(a, b));
+                        let r = find_site_x(m, ci, &self_rec, requested_only, hot_only, leaves.as_ref(), &idx, resume[ci], &cg);
                         cache[ci] = Some(r);
                         r
                     }
                 }
             } else {
-                find_site_x(m, ci, &self_rec, requested_only, hot_only, leaves.as_ref(), &idx, 0, &mut |a, b| cg.reaches(a, b))
+                find_site_x(m, ci, &self_rec, requested_only, hot_only, leaves.as_ref(), &idx, 0, &cg)
             };
             if let Some((bi, ii, gi)) = found {
                 if parallel {
@@ -2284,37 +2082,5 @@ mod tests {
         let mut changed = Vec::new();
         let n = inline_by_size_with(&mut m, false, &mut changed, 1000, 100, 0, 0);
         assert_eq!(n, 0);
-    }
-
-    fn calling_fn(name: &str, callees: &[&str]) -> Func {
-        let mut f = Func::new(name, vec![], FTy::I32);
-        for c in callees {
-            f.push(0, FTy::I32, Op::Call { name: (*c).into(), args: vec![] });
-        }
-        let z = f.push(0, FTy::I32, Op::Const(0));
-        f.set_term(0, Term::Ret(Some(z)));
-        f
-    }
-
-    #[test]
-    fn cycle_flags_match_reachability() {
-        let mut m = Module::new();
-        m.funcs.push(calling_fn("a", &["b"]));
-        m.funcs.push(calling_fn("b", &["c", "a"]));
-        m.funcs.push(calling_fn("c", &[]));
-        m.funcs.push(calling_fn("d", &["d"]));
-        m.funcs.push(calling_fn("e", &["a", "f"]));
-        m.funcs.push(calling_fn("f", &["g"]));
-        m.funcs.push(calling_fn("g", &["f"]));
-        let idx = name_index(&m);
-        let mut cg = CallGraph::new(&m, &idx);
-        let flags: Vec<bool> = (0..m.funcs.len()).map(|g| cg.self_recursive(g)).collect();
-        let mut reference = CallGraph::new(&m, &idx);
-        for g in 0..m.funcs.len() {
-            let succ = reference.succ[g].clone();
-            let want = succ.into_iter().any(|c| reference.reaches(c, g));
-            assert_eq!(flags[g], want, "function {}", m.funcs[g].name);
-        }
-        assert_eq!(flags, vec![true, true, false, true, false, true, true]);
     }
 }

@@ -54,6 +54,7 @@ use crate::x86enc::{self as E, Buf, Inst, Mem, Opnd};
 use crate::asm_uleb::Uleb;
 use crate::fx::{HashMap, HashSet};
 
+mod exits;
 mod fold;
 mod frag;
 mod layout;
@@ -140,7 +141,7 @@ enum Piece {
     /// to the start of the piece.
     Fixed { bytes: Vec<u8>, relocs: Vec<PendReloc> },
     /// A jump whose length depends on the distance.
-    Branch { kind: BrKind, target: Target, long: bool },
+    Branch { kind: BrKind, target: Target },
     /// Alignment: pad up to a multiple of `n`.
     Align { n: u64 },
     /// A label at this place.
@@ -555,7 +556,7 @@ impl Asm {
                 if ops.len() == 1 && is_symbolish(&ops[0]) {
                     let t = self.resolve_numeric(&ops[0]);
                     let kind = if m == "jmp" { BrKind::Jmp } else { BrKind::Call };
-                    self.push(Piece::Branch { kind, target: Target { name: t }, long: m == "call" });
+                    self.push(Piece::Branch { kind, target: Target { name: t } });
                     return Ok(());
                 }
             }
@@ -566,7 +567,6 @@ impl Asm {
                         self.push(Piece::Branch {
                             kind: BrKind::Jcc(cc),
                             target: Target { name: t },
-                            long: false,
                         });
                         return Ok(());
                     }
@@ -1733,7 +1733,9 @@ pub fn assemble(text: &str) -> Result<Assembled, String> {
     let start = std::time::Instant::now();
     let a = par::parse(text)?;
     let parsed = start.elapsed();
-    let out = a.finish();
+    // Folding may have thrown away a label some table needs, and errors come
+    // with their line only from the serial path.
+    let out = a.finish().or_else(|_| par::serial(text)?.finish());
     if timing {
         eprintln!(
             "assembler: parse {:.1} ms, layout+encode {:.1} ms",

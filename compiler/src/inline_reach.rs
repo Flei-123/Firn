@@ -6,7 +6,8 @@
 //! is stays known here, so only the callers with a possible site are read.
 
 use crate::fir::Module;
-use crate::inline::{inlinable, CallGraph};
+use crate::inline::inlinable;
+use crate::inline_graph::CallGraph;
 
 /// A function some caller calls; may be one it no longer does.
 struct Callee {

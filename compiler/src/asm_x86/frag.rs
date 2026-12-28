@@ -5,7 +5,7 @@
 //! function renames them in all later ones. A fragment is parsed and stored
 //! with these numbers counted per function, and gets the real ones back on use.
 
-use super::fold::{self, Loc, Run};
+use super::fold::{self, Exit, Loc, Run};
 use super::{Asm, BrKind, PendReloc, Piece, Target, N_SEC, SEC_TEXT};
 use crate::fncache::asm_memo::Memo;
 use crate::fncache::wire::{wire_enum, wire_struct, Reader, Wire};
@@ -22,7 +22,7 @@ const NUMBERED: [&str; 8] = [
     ".Lcpuid_done_",
     ".Lcpuid_no7_",
 ];
-const PLACEHOLDER: &str = "__n";
+pub(super) const PLACEHOLDER: &str = "__n";
 
 /// The text with local numbers, and the real label of each.
 fn normalize(text: &str) -> (String, Vec<String>) {
@@ -78,6 +78,7 @@ fn restore_all(a: &mut Asm, real: &[String]) {
             Piece::Run(run) => {
                 run.labels.iter_mut().for_each(|l| restore(&mut l.0, real));
                 run.relocs.iter_mut().for_each(|r| restore(&mut r.name, real));
+                run.exits.iter_mut().for_each(|e| restore(&mut e.target.name, real));
             }
             _ => {}
         }
@@ -124,7 +125,8 @@ pub(super) fn function(text: &str, memo: Option<&Memo>) -> Option<Asm> {
 
 wire_struct!(Target { name });
 wire_struct!(PendReloc { at, name, kind, addend });
-wire_struct!(Run { bytes, relocs, labels, locs });
+wire_struct!(Run { bytes, relocs, exits, labels, locs });
+wire_struct!(Exit { at, kind, target });
 wire_struct!(Loc { at, file, line, col });
 wire_enum!(BrKind { 0 => Jmp, 1 => Jcc(cc), 2 => Call });
 /// Written by hand: `Uleb` has no stored form (`storable`).
@@ -136,11 +138,10 @@ impl Wire for Piece {
                 bytes.put(out);
                 relocs.put(out);
             }
-            Piece::Branch { kind, target, long } => {
+            Piece::Branch { kind, target } => {
                 out.push(1);
                 kind.put(out);
                 target.put(out);
-                long.put(out);
             }
             Piece::Align { n } => {
                 out.push(2);
@@ -167,7 +168,7 @@ impl Wire for Piece {
     fn get(r: &mut Reader) -> Option<Piece> {
         Some(match r.byte()? {
             0 => Piece::Fixed { bytes: Wire::get(r)?, relocs: Wire::get(r)? },
-            1 => Piece::Branch { kind: Wire::get(r)?, target: Wire::get(r)?, long: Wire::get(r)? },
+            1 => Piece::Branch { kind: Wire::get(r)?, target: Wire::get(r)? },
             2 => Piece::Align { n: Wire::get(r)? },
             3 => Piece::Label { name: Wire::get(r)? },
             4 => Piece::Loc { file: Wire::get(r)?, line: Wire::get(r)?, col: Wire::get(r)? },

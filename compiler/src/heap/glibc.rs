@@ -11,6 +11,7 @@ mod sys {
     /// `M_MMAP_THRESHOLD` of <malloc.h>.
     pub const MMAP_THRESHOLD: i32 = -3;
     pub const MMAP_THRESHOLD_BYTES: i32 = 128 * 1024;
+    pub const PAGE: usize = 4096;
     /// `MADV_HUGEPAGE` of <sys/mman.h>.
     pub const HUGE_PAGES: i32 = 14;
 
@@ -41,12 +42,14 @@ pub fn release_free_pages() {
     }
 }
 
-/// Asks for huge pages behind `start`; a system without them ignores it.
+/// Asks for huge pages behind the whole pages of the range; a system without
+/// them ignores it.
 #[allow(unused_variables)]
 pub(super) fn prefer_huge_pages(start: *mut u8, bytes: usize) {
     // SAFETY: the advice changes how the range is backed, not what it holds.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
-        sys::madvise(start.cast(), bytes, sys::HUGE_PAGES);
+        let skipped = start.align_offset(sys::PAGE);
+        sys::madvise(start.add(skipped).cast(), bytes - skipped, sys::HUGE_PAGES);
     }
 }

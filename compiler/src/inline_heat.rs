@@ -9,7 +9,8 @@
 
 use crate::fir::{FTy, Func, Module, Op};
 use crate::fx::HashMap;
-use crate::inline::{forward_only, hot_after_embed, inlinable, loop_blocks, CallGraph};
+use crate::inline::{forward_only, hot_after_embed, inlinable, loop_blocks};
+use crate::inline_graph::CallGraph;
 use crate::inline_session::Session;
 
 const LOOP_WEIGHT: f64 = 8.0;
@@ -19,8 +20,7 @@ const MAX_CALLER_INSTS: usize = 24000;
 
 pub(crate) struct HeatContext<'a> {
     pub idx: &'a HashMap<String, usize>,
-    pub cg: &'a mut CallGraph,
-    pub self_rec: &'a mut Vec<Option<bool>>,
+    pub cg: &'a CallGraph,
     pub kept: &'a mut HashMap<String, Func>,
     pub rec_mode: usize,
     pub max_sites: usize,
@@ -143,7 +143,7 @@ pub(crate) fn run(m: &mut Module, ctx: &mut HeatContext, changed: &mut Vec<usize
         if !eligible_caller(&m.funcs[ci]) {
             continue;
         }
-        let caller_rec = ctx.is_self_recursive(ci);
+        let caller_rec = ctx.cg.self_recursive(ci);
         if caller_rec && ctx.rec_mode < 2 {
             continue;
         }
@@ -207,24 +207,13 @@ fn next_site(
             let Some(gi) = call_target(m, ctx.idx, ci, inst) else { continue };
             let w = crate::pgo::weights::site_scale(w, inst.loc);
             let cost = m.funcs[gi].inst_count().max(1);
-            if w == 0.0 || limit.heat * w / (cost as f64) < limit.threshold || ctx.cg.reaches(gi, ci) {
+            if w == 0.0 || limit.heat * w / (cost as f64) < limit.threshold || ctx.cg.calls_back(gi, ci) {
                 continue;
             }
-            if !ctx.is_self_recursive(gi) {
+            if !ctx.cg.self_recursive(gi) {
                 return Some((at, ii, gi));
             }
         }
     }
     None
-}
-
-impl HeatContext<'_> {
-    fn is_self_recursive(&mut self, func: usize) -> bool {
-        if let Some(known) = self.self_rec[func] {
-            return known;
-        }
-        let answer = self.cg.self_recursive(func);
-        self.self_rec[func] = Some(answer);
-        answer
-    }
 }

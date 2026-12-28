@@ -143,6 +143,7 @@ mod core;
 mod inline;
 mod inline_sites;
 mod inline_heat;
+mod inline_graph;
 mod inline_reach;
 mod inline_session;
 mod inline_once;

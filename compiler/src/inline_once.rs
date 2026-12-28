@@ -8,7 +8,8 @@
 
 use crate::fir::{Module, Op, Term};
 use crate::fx::HashMap;
-use crate::inline::{allowed_at_all, inline_one, loop_blocks, name_index, CallGraph};
+use crate::inline::{allowed_at_all, inline_one, loop_blocks, name_index};
+use crate::inline_graph::CallGraph;
 
 const MAX_BODY_INSTS: usize = 160;
 const MAX_BODY_BLOCKS: usize = 24;
@@ -102,11 +103,11 @@ pub fn run(m: &mut Module) -> Vec<usize> {
         return Vec::new();
     }
     cands.sort_by_key(|&g| m.funcs[g].inst_count());
-    let mut cg = CallGraph::new(m, &idx);
+    let cg = CallGraph::new(m, &idx);
     let mut changed: Vec<usize> = Vec::new();
     for g in cands {
         let ci = home[g];
-        if ci == usize::MAX || ci == g || cg.reaches(g, ci) || cg.self_recursive(ci) {
+        if ci == usize::MAX || ci == g || cg.calls_back(g, ci) || cg.self_recursive(ci) {
             continue;
         }
         let name = m.funcs[g].name.clone();

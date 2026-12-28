@@ -101,7 +101,7 @@ fn find_elastic(pieces: &Pieces, labels: &Labels, is_global: &HashSet<&str>) -> 
     for (section, list) in pieces.iter().enumerate() {
         for (piece, p) in list.iter().enumerate() {
             let need = match p {
-                Piece::Branch { kind, target, long: false } => {
+                Piece::Branch { kind, target } => {
                     let name = target.name.as_str();
                     let settled = *kind != BrKind::Call || !is_global.contains(name);
                     let near = labels.ids.get(name).copied().filter(|&l| settled && labels.places[l].0 == section);
@@ -125,7 +125,7 @@ fn first_size(p: &Piece) -> u64 {
     match p {
         Piece::Fixed { bytes, .. } => bytes.len() as u64,
         Piece::Run(run) => run.bytes.len() as u64,
-        Piece::Branch { kind, long, .. } => br_len(*kind, *long) as u64,
+        Piece::Branch { kind, .. } => br_len(*kind, false) as u64,
         Piece::Uleb { value: Uleb::Const(v), .. } => u64::from(asm_uleb::len_of(*v)),
         Piece::Uleb { .. } => 1,
         Piece::Align { .. } | Piece::Label { .. } | Piece::Loc { .. } => 0,

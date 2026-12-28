@@ -8,7 +8,7 @@
 //! text through the serial parser, which also reports errors with their lines.
 //! Every function is a chunk of its own, so that it can be cached (`frag.rs`).
 
-use super::{frag, Asm, SEC_BSS, SEC_DATA, SEC_RODATA, SEC_TEXT};
+use super::{exits, frag, Asm, SEC_BSS, SEC_DATA, SEC_RODATA, SEC_TEXT};
 use crate::fncache::asm_memo::Memo;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -24,45 +24,98 @@ struct Cut {
     section: usize,
 }
 
-/// The parts of the text: every function, then the tail in pieces.
-fn cuts(text: &str) -> (Vec<Cut>, usize) {
-    let mut at = vec![Cut { at: 0, section: SEC_TEXT }];
-    let mut offset = 0;
-    let mut section = SEC_TEXT;
-    // Index of the last function: only behind it may a part end elsewhere.
-    let mut functions = 0;
-    let tail = text.rfind("\n.globl ").map_or(text.len(), |p| p + 1);
-    for line in text.split_inclusive('\n') {
-        let s = line.trim_ascii_start();
-        // nearly every directive in code is a position or a local label
-        let common = s.starts_with(".loc ") || (section == SEC_TEXT && s.starts_with(".L"));
-        if s.starts_with('.') && !common {
-            let mut words = s.split([' ', '\t', ',', '\n']).filter(|w| !w.is_empty());
-            let first = words.next();
-            match first {
-                Some(".text") => section = SEC_TEXT,
-                Some(".data") => section = SEC_DATA,
-                Some(".bss") => section = SEC_BSS,
-                Some(".rodata") => section = SEC_RODATA,
-                Some(".section") => section = section_of(words.next()).unwrap_or(section),
-                Some(".globl") if section == SEC_TEXT && offset > 0 => {
-                    at.push(Cut { at: offset, section });
-                    functions = at.len() - 1;
-                }
-                // Code keeps numeric labels and a pending `.loc` across its
-                // local labels, data does not.
-                Some(l) if section != SEC_TEXT && offset > tail && line.starts_with(".L") && l.ends_with(':') => {
-                    if offset - at[at.len() - 1].at >= TAIL_BYTES {
-                        at.push(Cut { at: offset, section });
+/// Finds the cuts while walking over the lines of the text.
+struct Cutter {
+    at: Vec<Cut>,
+    section: usize,
+    /// Index of the last function: only behind it may a part end elsewhere.
+    functions: usize,
+}
+
+impl Cutter {
+    fn function(&mut self, offset: usize) {
+        if self.section == SEC_TEXT && offset > 0 {
+            self.at.push(Cut { at: offset, section: self.section });
+            self.functions = self.at.len() - 1;
+        }
+    }
+
+    /// The tables behind the last function: a cut before a label now and then.
+    /// Code keeps numeric labels and a pending `.loc` across its local labels,
+    /// data does not.
+    fn tail(&mut self, text: &str, start: usize) {
+        let mut offset = start;
+        for line in text[start..].split_inclusive('\n') {
+            match directive(line) {
+                Some(Directive::Section(section)) => self.section = section,
+                Some(Directive::Function) => self.function(offset),
+                None => {
+                    let is_label = line.starts_with(".L") && line.trim_ascii_end().ends_with(':');
+                    let far = offset - self.at[self.at.len() - 1].at >= TAIL_BYTES;
+                    if self.section != SEC_TEXT && offset > start && is_label && far {
+                        self.at.push(Cut { at: offset, section: self.section });
                     }
                 }
-                _ => {}
             }
+            offset += line.len();
         }
-        offset += line.len();
     }
-    at.push(Cut { at: text.len(), section });
-    (at, functions)
+}
+
+/// The lines that decide where to cut.
+enum Directive {
+    Section(usize),
+    Function,
+}
+
+fn directive(line: &str) -> Option<Directive> {
+    let s = line.trim_ascii_start();
+    // nearly every directive in code is a position or a local label
+    if !s.starts_with('.') || s.starts_with(".L") || s.starts_with(".loc ") {
+        return None;
+    }
+    let mut words = s.split([' ', '\t', ',', '\n']).filter(|w| !w.is_empty());
+    let section = match words.next()? {
+        ".globl" => return Some(Directive::Function),
+        ".section" => section_of(words.next()),
+        name => section_of(Some(name)),
+    };
+    section.map(Directive::Section)
+}
+
+/// The directives of `text`, which starts at `offset` of the whole.
+fn directives(text: &str, offset: usize) -> Vec<(usize, Directive)> {
+    let mut found = Vec::new();
+    let mut at = offset;
+    for line in text.split_inclusive('\n') {
+        found.extend(directive(line).map(|d| (at, d)));
+        at += line.len();
+    }
+    found
+}
+
+/// The parts of the text: every function, then the tail in pieces.
+fn cuts(text: &str, threads: usize) -> (Vec<Cut>, usize) {
+    let tail = text.rfind("\n.globl ").map_or(0, |p| p + 1);
+    let mut stretches = Vec::new();
+    let mut from = 0;
+    while from < tail {
+        let least = (from + tail / threads + 1).min(tail);
+        let to = text[least..tail].find('\n').map_or(tail, |p| least + p + 1);
+        stretches.push((from, to));
+        from = to;
+    }
+    let found = crate::parfn::map_weighted(&stretches, |_| 1, |&(from, to)| directives(&text[from..to], from));
+    let mut c = Cutter { at: vec![Cut { at: 0, section: SEC_TEXT }], section: SEC_TEXT, functions: 0 };
+    for (offset, d) in found.into_iter().flatten() {
+        match d {
+            Directive::Section(section) => c.section = section,
+            Directive::Function => c.function(offset),
+        }
+    }
+    c.tail(text, tail);
+    c.at.push(Cut { at: text.len(), section: c.section });
+    (c.at, c.functions)
 }
 
 fn section_of(name: Option<&str>) -> Option<usize> {
@@ -86,8 +139,8 @@ fn append(into: &mut Asm, from: Asm) {
     into.files.extend(from.files);
 }
 
-fn parallel(text: &str, threads: usize) -> Option<Asm> {
-    let (at, last_function) = cuts(text);
+pub(super) fn parallel(text: &str, threads: usize) -> Option<Asm> {
+    let (at, last_function) = cuts(text, threads);
     let memo = Memo::prepare();
     let n = at.len() - 1;
     let done: Vec<Mutex<Option<Asm>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -113,11 +166,13 @@ fn parallel(text: &str, threads: usize) -> Option<Asm> {
             });
         }
     });
-    let mut parts = done.into_iter().map(|m| m.into_inner().ok().flatten());
-    let mut whole = parts.next()??;
-    for part in parts {
-        append(&mut whole, part?);
+    let mut parts: Vec<Asm> = done.into_iter().map(|m| m.into_inner().ok().flatten()).collect::<Option<_>>()?;
+    for k in exits::within_reach(&parts) {
+        parts[k] = frag::parse(&text[at[k].at..at[k + 1].at], k as u64, at[k].section, k + 1 == n)?;
     }
+    let mut parts = parts.into_iter();
+    let mut whole = parts.next()?;
+    parts.for_each(|part| append(&mut whole, part));
     Some(whole)
 }
 
@@ -132,6 +187,11 @@ pub(super) fn parse(text: &str) -> Result<Asm, String> {
             return Ok(a);
         }
     }
+    serial(text)
+}
+
+/// The reference: no folding, no cache.
+pub(super) fn serial(text: &str) -> Result<Asm, String> {
     let mut a = Asm::new();
     a.feed(text)?;
     Ok(a)

@@ -9,6 +9,7 @@
 //! A build that changes little appends its few entries; the last entry of a
 //! key counts. Once too much of the file is unused it is written anew.
 
+use super::mapped::FileBytes;
 use crate::buildcache;
 use crate::fx::HashMap;
 use std::io::Write;
@@ -33,7 +34,7 @@ struct Old {
 pub(crate) struct Pack {
     dir: PathBuf,
     path: PathBuf,
-    data: Vec<u8>,
+    data: FileBytes,
     old: HashMap<u128, Old>,
     /// `false`: `data` ends in the middle of an entry.
     whole: bool,
@@ -73,7 +74,7 @@ fn append(out: &mut Vec<u8>, body: &[u8], sum: u64) {
 impl Pack {
     pub(crate) fn load(dir: &Path, identity: &str) -> Pack {
         let path = buildcache::objects_dir(dir).join(format!("{}.fnp", identity));
-        let data = std::fs::read(&path).unwrap_or_default();
+        let data = FileBytes::open(&path);
         let (old, whole) = index(&data);
         Pack { dir: dir.to_path_buf(), path, data, old, whole, fresh: Mutex::new(HashMap::default()) }
     }

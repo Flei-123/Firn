@@ -11,6 +11,7 @@ pub(crate) mod asm_memo;
 pub(crate) mod cg_memo;
 mod fir_codec;
 pub(crate) mod opt_memo;
+mod mapped;
 mod pack;
 pub(crate) mod wire;
 
