@@ -2245,6 +2245,7 @@ FIRNC="$FIRNC" bash tools/docview/run_faceinfo.sh
 FIRNC="$FIRNC" bash tools/docview/run_colorface.sh
 FIRNC="$FIRNC" bash tools/docview/run_layout.sh
 FIRNC="$FIRNC" bash tools/shaping/run.sh
+FIRNC="$FIRNC" bash tools/font/run.sh
 build synthbold
 "$W/synthbold" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 

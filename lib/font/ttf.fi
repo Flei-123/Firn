@@ -20,8 +20,8 @@
 //   glyf   the outlines themselves, simple and COMPOSITE
 //   kern   format 0 pair kerning
 //
-// WHAT IS NOT READ HERE, and it is named rather than hidden: `CFF ` outlines
-// (lib/font/cff.fi). `GPOS` kerning is read by lib/font/gpos.fi and `GSUB` by
+// `CFF `/`CFF2` outlines go through lib/font/ttfcff.fi.
+// `GPOS` kerning is read by lib/font/gpos.fi and `GSUB` by
 // lib/font/gsub.fi, through `font_table`/`font_u16` below. No hinting: the
 // instructions in `fpgm`/`prep`/`glyf` are skipped. Hinting moves outlines
 // onto the pixel grid at small sizes and nothing else here depends on it.
@@ -46,10 +46,11 @@ import font.outline_cells
 import font.gpos
 import font.otlayout
 import font.raster
+import font.ttfcff
 
 export {
     Font,
-    font_new, font_init, font_ok,
+    font_new, font_init, font_ok, font_is_cubic,
     font_upem, font_ascent, font_descent, font_line_gap, font_num_glyphs,
     font_glyph_for, font_glyph_cmap, font_set_faces, font_set_vhint, font_vhint, font_set_yfit, font_advance, font_lsb, font_kern, font_has_kern, font_kern_release, font_kern_raw, font_kerning_select, font_kerning_cache_attach, font_kerning_cache_size,
     font_glyph_bbox, font_outline, font_outline_m,
@@ -82,6 +83,9 @@ struct Font {
     loca_long: usize,
     glyf_off: usize,
     glyf_len: usize,
+    cff_off: usize, // the `CFF ` or `CFF2` table of an 'OTTO' font, else length 0
+    cff_len: usize,
+    cff2: bool,
     hmtx_off: usize,
     hmtx_len: usize,
     num_hmetrics: u32,
@@ -229,6 +233,9 @@ fn font_new() -> Font {
             loca_long: 0,
             glyf_off: 0,
             glyf_len: 0,
+            cff_off: 0,
+            cff_len: 0,
+            cff2: false,
             hmtx_off: 0,
             hmtx_len: 0,
             num_hmetrics: 0,
@@ -384,6 +391,33 @@ fn find_table(f: *mut Font, a: u32, b: u32, c: u32, d: u32,
     }
 }
 
+const SFNT_OTTO: u32 = 0x4F54544F
+
+// A CFF table that runs past the end of the file is cut there; the reader checks every access against it.
+#[no_gc]
+fn find_cff(f: *mut Font, cubic: bool) {
+    var o: usize = 0
+    var l: usize = 0
+    unsafe {
+        (*f).cff_len = 0
+        (*f).cff2 = false
+        if !cubic {
+            return
+        }
+        if !find_table(f, 67, 70, 70, 32, &o, &l) { // "CFF "
+            if !find_table(f, 67, 70, 70, 50, &o, &l) { // "CFF2"
+                return
+            }
+            (*f).cff2 = true
+        }
+        (*f).cff_off = o
+        (*f).cff_len = l
+        if l > (*f).len - o {
+            (*f).cff_len = (*f).len - o
+        }
+    }
+}
+
 #[no_gc]
 fn font_init(f: *mut Font, data: *mut u8, len: usize) -> bool {
     unsafe {
@@ -395,10 +429,9 @@ fn font_init(f: *mut Font, data: *mut u8, len: usize) -> bool {
             return false
         }
         let ver: u32 = rd32(f, 0)
-        // 0x00010000 = TrueType outlines, 'true' = the old Apple spelling.
-        // 'OTTO' is CFF and is refused: those outlines are cubic and live in
-        // a completely different table.
-        if ver != 0x00010000 as u32 && ver != 0x74727565 as u32 {
+        // 0x00010000 = TrueType outlines, 'true' = the old Apple spelling,
+        // 'OTTO' = cubic outlines in `CFF `/`CFF2` (font.ttfcff).
+        if ver != 0x00010000 as u32 && ver != 0x74727565 as u32 && ver != SFNT_OTTO {
             return false
         }
         var o: usize = 0
@@ -439,7 +472,8 @@ fn font_init(f: *mut Font, data: *mut u8, len: usize) -> bool {
             (*f).glyf_off = o
             (*f).glyf_len = l
         }
-        if !has_loca || !has_glyf {
+        find_cff(f, ver == SFNT_OTTO)
+        if (*f).cff_len == 0 && (!has_loca || !has_glyf) {
             var bo: usize = 0
             var bl: usize = 0
             if !find_table(f, 67, 66, 68, 84, &bo, &bl) {
@@ -972,6 +1006,34 @@ fn glyph_range(f: *mut Font, gid: u32, off: *mut usize,
     }
 }
 
+// Cubic (`CFF `) outlines: there is no `glyf` to cut, as a PDF subset would.
+#[no_gc]
+fn font_is_cubic(f: *mut Font) -> bool {
+    unsafe {
+        return (*f).cff_len != 0
+    }
+}
+
+// The box of a cubic glyph, rounded outwards.
+#[no_gc]
+#[allow_fp]
+fn cff_bbox(f: *mut Font, gid: u32, x0: *mut i32, y0: *mut i32, x1: *mut i32, y1: *mut i32) -> bool {
+    var a: f64 = 0.0
+    var b: f64 = 0.0
+    var c: f64 = 0.0
+    var d: f64 = 0.0
+    unsafe {
+        if gid >= (*f).num_glyphs || !ttfcff.ttfcff_bounds((*f).data as u64 + (*f).cff_off as u64, (*f).cff_len, (*f).cff2, gid, &a, &b, &c, &d) {
+            return false
+        }
+        *x0 = a as i32 - 1
+        *y0 = b as i32 - 1
+        *x1 = c as i32 + 1
+        *y1 = d as i32 + 1
+    }
+    return true
+}
+
 // The bounding box in font units. `false` for a glyph without an outline.
 #[no_gc]
 fn font_glyph_bbox(f: *mut Font, gid: u32, x0: *mut i32, y0: *mut i32,
@@ -983,6 +1045,9 @@ fn font_glyph_bbox(f: *mut Font, gid: u32, x0: *mut i32, y0: *mut i32,
                 return false
             }
             return font_glyph_bbox(fo, gid & 16777215 as u32, x0, y0, x1, y1)
+        }
+        if (*f).ok != 0 && (*f).cff_len != 0 {
+            return cff_bbox(f, gid, x0, y0, x1, y1)
         }
         var o: usize = 0
         var l: usize = 0
@@ -1068,6 +1133,11 @@ fn outline_weighted_at(f: *mut Font, gid: u32, r: *mut raster.Raster,
             }
             return outline_weighted_at(fo, gid & 16777215 as u32, r, ox, oy, scale,
                 m00, m01, m10, m11, tdx, tdy, sc, cap, depth, bold)
+        }
+        if (*f).ok != 0 && (*f).cff_len != 0 {
+            // no synthetic bold here: font.embolden works on TrueType points
+            return gid < (*f).num_glyphs && ttfcff.ttfcff_outline((*f).data as u64 + (*f).cff_off as u64, (*f).cff_len, (*f).cff2, gid, r,
+                ox + tdx * scale, oy - tdy * scale, m00 * scale, m01 * scale, m10 * scale, m11 * scale, sc, cap)
         }
         var o: usize = 0
         var l: usize = 0
