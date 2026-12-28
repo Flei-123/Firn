@@ -1246,21 +1246,13 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         SimdKind::GetU64 => {
             let d = need(dst)?;
             let ra = xget(e, fr, args[0]);
-            if imm == 0 {
-                e.line(&format!("movq rax, {}", ra));
-            } else {
-                e.line(&format!("pextrq rax, {}, {}", ra, imm));
-            }
+            emit_get_u64(e, "rax", ra, imm);
             store_dst(e, fr, d, "rax");
         }
         SimdKind::GetU32 => {
             let d = need(dst)?;
             let ra = xget(e, fr, args[0]);
-            if imm == 0 {
-                e.line(&format!("movd eax, {}", ra));
-            } else {
-                e.line(&format!("pextrd eax, {}, {}", ra, imm));
-            }
+            emit_get_u32(e, "eax", ra, imm);
             store_dst(e, fr, d, "rax");
         }
         SimdKind::GetU16 => {
@@ -1450,6 +1442,26 @@ pub(crate) fn emit_copy_v128(e: &mut Emitter, fr: &Frame, d: Val, src: Val) {
         e.line(&format!("movdqa {}, {}", rd, r));
     }
     xstore(e, fr, d, rd);
+}
+
+// The baseline is SSE2, `pextrq`/`pextrd` are SSE4.1: an upper lane is shuffled to the bottom of the
+// scratch register xmm0 and moved out from there. The vectorizer reads its results through these two.
+pub(crate) fn emit_get_u64(e: &mut Emitter, target: &str, vector: &str, lane: u8) {
+    let source = lane_at_bottom(e, vector, if lane == 0 { 0 } else { 0xEE });
+    e.line(&format!("movq {}, {}", target, source));
+}
+
+pub(crate) fn emit_get_u32(e: &mut Emitter, target: &str, vector: &str, lane: u8) {
+    let source = lane_at_bottom(e, vector, lane);
+    e.line(&format!("movd {}, {}", target, source));
+}
+
+fn lane_at_bottom<'a>(e: &mut Emitter, vector: &'a str, order: u8) -> &'a str {
+    if order == 0 {
+        return vector;
+    }
+    e.line(&format!("pshufd xmm0, {}, {}", vector, order));
+    "xmm0"
 }
 
 /// `__cpu_features()` — the `cpuid` sequence, result in `rax`.

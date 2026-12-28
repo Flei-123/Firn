@@ -715,6 +715,8 @@ impl Server {
     }
 
     fn handle(&mut self, msg: &Json) -> bool {
+        // files come and go while the server runs
+        crate::disk::forget();
         let method = msg.get("method").map(|m| m.text().to_string()).unwrap_or_default();
         let id = msg.get("id").cloned();
         match method.as_str() {

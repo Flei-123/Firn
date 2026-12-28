@@ -119,6 +119,10 @@ impl Checker<'_> {
         // SAFETY: the program outlives the check that set the pointer
         let prog = unsafe { &*self.prog? };
         let callee = prog.funcs.iter().find(|f| f.name == full)?;
+        if callee.passed() {
+            crate::recheck::want_body(&full);
+            return None;
+        }
         if callee.params.len() != rest.len() {
             return None;
         }

@@ -5,9 +5,11 @@
 //! top of the table need no entry of their own.
 
 use crate::ast::{Expr, ExprKind, FnDecl, Program};
+use crate::callgraph::CallGraph;
 use crate::diag::Span;
 use crate::fx::HashMap;
 use crate::gc;
+use crate::recheck::{self, Topic};
 use crate::refparam::walk_exprs;
 use crate::sema::Checker;
 use crate::sendraw::{is_unsafe_call, RawTypes};
@@ -111,7 +113,7 @@ struct Sinks<'a> {
 }
 
 impl<'a> Sinks<'a> {
-    fn new(ck: &'a Checker<'a>, prog: &'a Program, stop_at_unsafe: bool) -> Self {
+    fn new(ck: &'a Checker<'a>, prog: &'a Program, calls: &CallGraph, stop_at_unsafe: bool) -> Self {
         let mut known: HashMap<&'a str, Vec<usize>> = HashMap::default();
         for (name, args) in SEND_SINKS {
             known.insert(name, args.to_vec());
@@ -120,7 +122,11 @@ impl<'a> Sinks<'a> {
         for f in &prog.funcs {
             funcs.entry(f.name.as_str()).or_insert(f);
         }
-        Sinks { ck, funcs, known, stop_at_unsafe }
+        let mut sinks = Sinks { ck, funcs, known, stop_at_unsafe };
+        for i in calls.order() {
+            sinks.of(&prog.funcs[i].name);
+        }
+        sinks
     }
 
     fn of_call(&mut self, name: &str, args: &[Expr]) -> Vec<usize> {
@@ -136,16 +142,18 @@ impl<'a> Sinks<'a> {
             return k.clone();
         }
         let Some((&key, &f)) = self.funcs.get_key_value(name) else { return Vec::new() };
-        // A recursive call finds this empty entry: it adds nothing new.
+        // A call back into its own group finds this empty entry: it adds nothing new.
         self.known.insert(key, Vec::new());
         // A library helper answers for its own raw pointers; only the program's helpers pass the duty on.
         if self.stop_at_unsafe && !crate::unsafety::is_user_file(f.span.file) {
             return Vec::new();
         }
-        let mut found: Vec<usize> = Vec::new();
-        if f.extern_info.is_none() && !f.params.is_empty() {
+        let topic = if self.stop_at_unsafe { Topic::RawSends } else { Topic::Sends };
+        let mut found: Vec<usize> = recheck::fact_of(topic, f).iter().map(|&i| i.into()).collect();
+        if f.has_body() && !f.params.is_empty() {
             walk_exprs(&f.body, &mut |e| self.passed_on(f, e, &mut found));
         }
+        recheck::note(topic, key, || found.iter().map(|&i| i as u8).collect());
         self.known.insert(key, found.clone());
         found
     }
@@ -242,16 +250,16 @@ fn raw_capture(raw: &RawTypes, f: &FnDecl, e: &Expr) -> Option<String> {
     info.captures.iter().find(|c| !is_reference(&c.name, &c.ty) && raw.holds_raw(&c.ty)).map(|c| c.name.clone())
 }
 
-pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
+pub(crate) fn hook_check(ck: &mut Checker, prog: &Program, calls: &CallGraph) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
     let mut errors: Vec<(Span, String)> = Vec::new();
     let bound = has_bound_types(&ck.tcx);
     let raw = RawTypes::new(ck, prog);
-    let mut sinks = Sinks::new(ck, prog, false);
-    let mut raw_sinks = Sinks::new(ck, prog, true);
-    for f in prog.funcs.iter().filter(|f| f.extern_info.is_none()) {
+    let mut sinks = Sinks::new(ck, prog, calls, false);
+    let mut raw_sinks = Sinks::new(ck, prog, calls, true);
+    for f in prog.funcs.iter().filter(|f| f.has_body()) {
         walk_exprs(&f.body, &mut |e| {
             if let ExprKind::Call(name, args, _) = &e.kind {
                 if bound {

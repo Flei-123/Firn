@@ -54,7 +54,7 @@ pub struct TypeInfo {
     /// not live here but in `statics.rs`, already turned into octets.
     pub statics: HashMap<String, (Type, bool)>,
     /// Signatures of all functions.
-    pub fns: HashMap<String, FnSig>,
+    pub fns: crate::fntable::FnTable,
     /// **ROUND 71** — expressions of type `f32` that stand in a place where
     /// an `f64` is wanted. The type checker has already written `f64` into
     /// `expr_types` for them; the lowering puts the `cvtss2sd` in
@@ -128,7 +128,7 @@ pub(crate) struct Checker<'a> {
     pub(crate) widen_f32: HashSet<crate::ast::ExprId>,
     pub(crate) dg: &'a mut Diags,
     pub(crate) tcx: TypeCtx,
-    pub(crate) fns: HashMap<String, FnSig>,
+    pub(crate) fns: crate::fntable::FnTable,
     pub(crate) consts: HashMap<String, (Type, i128)>,
     /// **ROUND FIRN-ENV** — see `TypeInfo::const_texts`.
     pub(crate) const_texts: HashMap<String, Vec<u8>>,
@@ -167,7 +167,7 @@ pub(crate) struct Checker<'a> {
 /// all (optresolve.rs).
 /// Only the function bodies in `bodies` are typed: the probe is an extra pass,
 /// and checking the rest of the program in it would double the check time.
-pub(crate) fn probe_types(prog: &Program, bodies: HashSet<usize>, dg: &mut Diags) -> (TypeCtx, Vec<Type>, HashMap<String, FnSig>) {
+pub(crate) fn probe_types(prog: &Program, bodies: HashSet<usize>, dg: &mut Diags) -> (TypeCtx, Vec<Type>, crate::fntable::FnTable) {
     let mut ck = fresh_checker(prog, dg);
     ck.probed_bodies = Some(bodies);
     ck.run(prog);
@@ -180,7 +180,7 @@ fn fresh_checker<'a>(prog: &Program, dg: &'a mut Diags) -> Checker<'a> {
         widen_f32: HashSet::default(),
         dg,
         tcx: TypeCtx::new(),
-        fns: HashMap::default(),
+        fns: crate::fntable::FnTable::default(),
         consts: HashMap::default(),
         const_texts: HashMap::default(),
         statics: HashMap::default(),
@@ -239,6 +239,7 @@ impl<'a> Checker<'a> {
         // have burdened `check` and every one of its callers with one more
         // lifetime parameter.
         self.prog = Some(prog as *const Program);
+        crate::recheck::check_starts();
         self.check_profile(prog);
         // HOOK str: the builtin type `str` — declared BEFORE everything else,
         // so that its index is the same in every program (strtype.rs).
@@ -251,6 +252,10 @@ impl<'a> Checker<'a> {
         // the type tag and the ancestor chain (gc.rs, SPEC 3.5.1)
         crate::gc::declare_classes(self);
         self.add_items_inner(prog, true);
+        if self.dg.is_probe() {
+            // Only the types were asked for.
+            return;
+        }
         // HOOK nogc: check `#[no_gc]` transitively (nogc.rs, SPEC 3.5.4).
         // Runs AFTER the type check, because rule 3 (writing into a
         // Gc[T] field) needs the type table.
@@ -259,13 +264,15 @@ impl<'a> Checker<'a> {
         // (escape.rs, round 79, gap 9 of docs/ROUND66.md). Runs AFTER the
         // type check as well: it has to tell `a[i]` on an ARRAY from `p[i]`
         // on a pointer, and only the type table knows which is which.
-        crate::escape::hook_check(self, prog);
+        let calls = crate::callgraph::CallGraph::new(self, prog);
+        crate::recheck::note_functions(prog, &calls);
+        crate::escape::hook_check(self, prog, &calls);
         // HOOK moves: the move checker for values with a `drop` (moves.rs,
         // round OWN-1, SPEC 3.3). Silent unless the program declares a `drop`.
         crate::moves::hook_check(self, prog);
-        crate::sendcheck::hook_check(self, prog);
+        crate::sendcheck::hook_check(self, prog, &calls);
         crate::race::hook_check(self, prog);
-        crate::borrowcheck::hook_check(self, prog);
+        crate::borrowcheck::hook_check(self, prog, &calls);
         // HOOK refcalls: what a reference parameter may be handed to (refparam.rs, r198/r199).
         crate::refparam::hook_calls(self, prog);
         // HOOK kern: `#[interrupt]` — check the form and forbid calls
@@ -418,7 +425,7 @@ impl<'a> Checker<'a> {
             // channel that the runner does not read, so it is refused here
             // rather than ignored.
             if attrs.iter().any(|a| a.name == "test") {
-                if f.extern_info.is_some() {
+                if f.foreign().is_some() {
                     self.dg.error(f.span, "'#[test]' needs a body ('extern fn' has none)");
                 } else if !f.params.is_empty() || f.ret.is_some() {
                     self.dg.error_note(
@@ -430,19 +437,19 @@ impl<'a> Checker<'a> {
             }
             let has_link_name = attrs.iter().any(|a| a.name == "link_name");
             let has_export_c = attrs.iter().any(|a| a.name == "export_c");
-            if has_link_name && f.extern_info.is_none() {
+            if has_link_name && f.foreign().is_none() {
                 self.dg.error(
                     f.span,
                     "'#[link_name(...)]' only belongs on an 'extern fn' declaration",
                 );
             }
-            if attrs.iter().any(|a| a.name == "link_lib") && f.extern_info.is_none() {
+            if attrs.iter().any(|a| a.name == "link_lib") && f.foreign().is_none() {
                 self.dg.error(
                     f.span,
                     "'#[link_lib(...)]' only belongs on an 'extern fn' declaration",
                 );
             }
-            if has_export_c && f.extern_info.is_some() {
+            if has_export_c && f.foreign().is_some() {
                 self.dg.error(
                     f.span,
                     "'#[export_c]' does not belong on 'extern fn' (it has no body to export)",
@@ -466,7 +473,7 @@ impl<'a> Checker<'a> {
     /// ROUND 89 — the one function a program may mark `#[panic_handler]`,
     /// and what its signature has to be.
     fn check_panic_handler(&mut self, f: &crate::ast::FnDecl) {
-        if f.extern_info.is_some() {
+        if f.foreign().is_some() {
             self.dg.error(
                 f.span,
                 "'#[panic_handler]' needs a body ('extern fn' has none)",
@@ -729,7 +736,7 @@ impl<'a> Checker<'a> {
                 None => Type::Void,
                 Some(te) => self.resolve_ty(te),
             };
-            if self.fns.contains_key(&f.name) {
+            if self.fns.is_taken(&f.name) {
                 self.dg.error(
                     f.span,
                     format!("function '{}' is already declared", f.name),
@@ -797,7 +804,7 @@ impl<'a> Checker<'a> {
         // **Round 75** (SPEC §14.5) — `extern fn` has no body: nothing to
         // type-check and no "reaches the end without return" to report
         // (there IS no end here, the function is defined elsewhere).
-        if f.extern_info.is_some() {
+        if !f.has_body() {
             return;
         }
         let sig = match self.fns.get(&f.name) {
@@ -946,6 +953,10 @@ stage 0",
             let ty = self.resolve_ty(&d.ty);
             if ty.is_error() {
                 self.type_out_expr(&d.value);
+                continue;
+            }
+            if d.value_passed {
+                self.statics.insert(d.name.clone(), (ty, d.mutable));
                 continue;
             }
             if let Some(what) = self.gc_reachable(&ty) {
@@ -1432,7 +1443,7 @@ constants declared before it, and '+ - * /'"
         }
         out.extend(self.consts.keys().cloned());
         out.extend(self.statics.keys().cloned());
-        out.extend(self.fns.keys().cloned());
+        out.extend(self.fns.names());
         out
     }
 
@@ -4408,7 +4419,7 @@ mod tests {
         widen_f32: HashSet::default(),
             dg,
             tcx: TypeCtx::new(),
-            fns: HashMap::default(),
+            fns: crate::fntable::FnTable::default(),
             consts: HashMap::default(),
             const_texts: HashMap::default(),
             statics: HashMap::default(),
@@ -4444,7 +4455,7 @@ mod tests {
             body: blk(vec![Stmt::Return { value: Some(ret_base), span: sp() }]),
             span: sp(),
             attrs: Vec::new(),
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         };
         let ret_main = b.int(0);
         let first = Program {
@@ -4471,7 +4482,7 @@ mod tests {
                 body: blk(vec![Stmt::Return { value: Some(call), span: sp() }]),
                 span: sp(),
                 attrs: Vec::new(),
-                extern_info: None, is_const: false,
+                body_at: crate::ast::BodyAt::Here, is_const: false,
             }],
             expr_count: b.next,
             ..Default::default()
@@ -4482,7 +4493,7 @@ mod tests {
         assert!(ck.fns.contains_key("later"), "the new function is missing");
         // The call really did get a type — the table grew along with it.
         assert_eq!(ck.expr_types.len(), b.next as usize);
-        assert_eq!(ck.fns["later"].ret, Type::I32);
+        assert_eq!(ck.fns.get("later").unwrap().ret, Type::I32);
     }
 
     #[test]
@@ -4509,7 +4520,7 @@ mod tests {
                 body: blk(vec![Stmt::Return { value: Some(call), span: sp() }]),
                 span: sp(),
                 attrs: Vec::new(),
-                extern_info: None, is_const: false,
+                body_at: crate::ast::BodyAt::Here, is_const: false,
             }],
             expr_count: b.next,
             ..Default::default()
@@ -4555,7 +4566,7 @@ mod tests {
             params: Vec::new(),
             ret: Some(named("i32")),
             body: blk(body),
-            span: sp(), attrs: Vec::new(), extern_info: None, is_const: false,
+            span: sp(), attrs: Vec::new(), body_at: crate::ast::BodyAt::Here, is_const: false,
         }
     }
 
@@ -4940,7 +4951,7 @@ mod tests {
             body: blk(vec![Stmt::Return { value: Some(fret), span: sp() }]),
             span: sp(),
             attrs: Vec::new(),
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         };
         let prog = Program {
             profile: None,
@@ -5159,7 +5170,7 @@ mod tests {
             body: blk(Vec::new()),
             span: sp(),
             attrs: Vec::new(),
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         };
         let prog = Program {
             profile: None,

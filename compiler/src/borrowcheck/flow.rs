@@ -10,6 +10,7 @@ use super::views::captured_names;
 use super::Finding;
 use crate::ast::walk::children;
 use crate::ast::{BinOp, Block, Expr, ExprId, ExprKind, FnDecl, LambdaDecl, Program, Stmt};
+use crate::callgraph::CallGraph;
 use crate::diag::Span;
 use crate::fx::{HashMap, HashSet};
 use crate::sema::Checker;
@@ -333,23 +334,25 @@ impl Flow<'_> {
     }
 }
 
-pub(super) fn check<'a>(ck: &'a Checker, prog: &'a Program, out: &'a mut Vec<Finding>) {
+pub(super) fn check<'a>(ck: &'a Checker, prog: &'a Program, calls: &CallGraph, out: &'a mut Vec<Finding>) {
     let mut funcs: HashMap<&str, &FnDecl> = HashMap::default();
     for f in &prog.funcs {
         funcs.entry(f.name.as_str()).or_insert(f);
     }
     let drops = crate::moves::drop_types(&ck.tcx, &ck.fns);
+    let ty = Types { ck, tcx: &ck.tcx, fns: &ck.fns, tys: &ck.expr_types, drops };
+    let effects = Effects::new(prog, calls, &ty);
     let mut flow = Flow {
-        ty: Types { ck, tcx: &ck.tcx, fns: &ck.fns, tys: &ck.expr_types, drops },
+        ty,
         consumed: &ck.consumed,
-        effects: Effects::new(prog),
+        effects,
         funcs,
         statics: prog.statics.iter().map(|s| s.name.as_str()).collect(),
         memo: HashMap::default(),
         frame: Frame::default(),
         out,
     };
-    for func in &prog.funcs {
-        flow.summary(&func.name);
+    for i in calls.order() {
+        flow.summary(&prog.funcs[i].name);
     }
 }

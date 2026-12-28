@@ -12,8 +12,9 @@
 
 use crate::fx::{HashMap, HashSet};
 
-use crate::ast::{Block, Expr, ExprKind, FnDecl, Program, Stmt, StructDecl, TypeExpr};
+use crate::ast::{Block, BodyAt, Expr, ExprKind, FnDecl, Program, Stmt, StructDecl, TypeExpr};
 use crate::diag::{Diags, Span};
+use crate::recheck;
 use crate::sema_generic::{
     self, instantiation, is_generic_fn, is_generic_struct, mangle, Bound, Instantiation,
 };
@@ -36,7 +37,9 @@ pub fn expand(prog: &mut Program, dg: &mut Diags) {
         .into_iter()
         .filter(|(_, i)| !i.is_abstract)
         .collect();
+    queue.extend(recheck::wanted_instances());
     queue.reverse();
+    let written = prog.funcs.len();
     let mut done: HashSet<String> = HashSet::default();
     let mut next_id = prog.expr_count;
     let mut count = 0usize;
@@ -62,6 +65,7 @@ pub fn expand(prog: &mut Program, dg: &mut Diags) {
         }
     }
     prog.expr_count = next_id;
+    recheck::sort_functions(&mut prog.funcs[written..]);
 
     // Generic names without type arguments are an error with line/column.
     // Bare calls and struct literals are reported later (`check_bare_values`):
@@ -210,6 +214,7 @@ fn expand_fn(
         None => return,
     };
     let decl = instantiate_fn(&tpl.decl, mangled, &map, queue, next_id);
+    recheck::note_instance(mangled, mangled, inst);
     prog.funcs.push(decl);
 }
 
@@ -224,6 +229,20 @@ fn instantiate_fn(
     substitute_fn(template, name, map, queue, next_id)
 }
 
+/// The template to make the instance `name` of. In a partial check (`recheck/`) an instance
+/// that passed the last full run has no body; for every other one the template needs its own.
+fn template_of(name: &str, template: &FnDecl) -> FnDecl {
+    let mut template = template.clone();
+    if recheck::passed(name) {
+        let at = template.body.span;
+        template.body = Block { stmts: Vec::new(), span: at, end: at };
+        template.body_at = BodyAt::Passed;
+    } else if template.passed() {
+        recheck::want_template(template.span);
+    }
+    template
+}
+
 /// The template under `name` with `map` applied to signature and body.
 pub(crate) fn substitute_fn(
     template: &FnDecl,
@@ -232,7 +251,7 @@ pub(crate) fn substitute_fn(
     queue: &mut Vec<(String, Instantiation)>,
     next_id: &mut u32,
 ) -> FnDecl {
-    let mut decl: FnDecl = template.clone();
+    let mut decl = template_of(name, template);
     decl.name = name.to_string();
     for p in decl.params.iter_mut() {
         p.ty = subst_ty(&p.ty, map, queue);
@@ -272,6 +291,7 @@ fn expand_methods(
         } else {
             instantiate_fn(&tpl.decl, &name, &map, queue, next_id)
         };
+        recheck::note_instance(&name, mangled, inst);
         prog.funcs.push(decl);
     }
 }

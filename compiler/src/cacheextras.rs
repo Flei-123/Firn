@@ -60,6 +60,16 @@ impl Extras {
         Some(())
     }
 
+    /// Reads what `lines` wrote.
+    pub(crate) fn parse(lines: &str) -> Option<Extras> {
+        let mut extras = Extras::default();
+        for line in lines.lines() {
+            let (key, value) = line.split_once('=')?;
+            extras.push_line(key, value)?;
+        }
+        Some(extras)
+    }
+
     pub(crate) fn deps_hold(&self) -> bool {
         self.deps.iter().all(buildcache::input_holds)
     }
@@ -97,15 +107,7 @@ pub(crate) fn load(dir: &Path, digest: &str) -> Option<Extras> {
     if digest_hex(body.as_bytes()) != digest {
         return None;
     }
-    let mut lines = body.lines();
-    if lines.next()? != MAGIC {
-        return None;
-    }
-    let mut extras = Extras::default();
-    for l in lines {
-        let (k, v) = l.split_once('=')?;
-        extras.push_line(k, v)?;
-    }
+    let extras = Extras::parse(body.strip_prefix(MAGIC)?.strip_prefix('\n')?)?;
     buildcache::touch(&file);
     Some(extras)
 }

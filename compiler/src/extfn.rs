@@ -28,7 +28,7 @@
 //! `sema::Checker::run` (the `// HOOK extfn` line) — at that point every
 //! function of the compilation unit, imported modules included, is known
 //! under its FINAL internal name (`modules.rs` has already rewritten
-//! `module__name`). For every `FnDecl` with `extern_info: Some(_)`:
+//! `module__name`). For every `FnDecl` with `BodyAt::Foreign`:
 //!
 //!   * `link_name` = the `#[link_name(...)]` argument if present,
 //!     otherwise the bare Firn name — UNMANGLED. A name from an imported
@@ -231,7 +231,7 @@ pub fn register(prog: &crate::ast::Program) {
                 });
             }
         }
-        if let Some(info) = &f.extern_info {
+        if let Some(info) = f.foreign() {
             let link = info.link_name.clone().unwrap_or_else(|| source_name(&f.name));
             mark_extern(&f.name, &link);
         } else if f.attrs.iter().any(|a| a.name == "export_c") {

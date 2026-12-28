@@ -1,64 +1,43 @@
 // SPDX-License-Identifier: MPL-2.0
+//! What the module search saw (`disk.rs`): every source file with its hash and every path
+//! it probed. As long as all of that still holds, the last result is valid.
 use crate::buildcache;
+use crate::disk::{self, Seen};
 use crate::keyhash::digest_hex;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
-const MAGIC: &str = "FIRNRESOLVE1";
+const MAGIC: &str = "FIRNRESOLVE2";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Seen {
-    File { path: String, sha: String },
-    Probe { path: String, exists: bool },
+/// A path is the rest of its line, so a line break inside it has to go.
+fn escape(path: &str) -> String {
+    path.replace('\\', "\\\\").replace('\n', "\\n")
 }
 
-static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
-
-fn push(item: Seen) {
-    if let Ok(mut v) = SEEN.lock() {
-        v.push(item);
+fn unescape(text: &str) -> String {
+    if !text.contains('\\') {
+        return text.to_string();
     }
-}
-
-pub fn exists(p: &Path) -> bool {
-    let found = p.exists();
-    push(Seen::Probe { path: p.display().to_string(), exists: found });
-    found
-}
-
-pub fn is_file(p: &Path) -> bool {
-    let found = p.is_file();
-    push(Seen::Probe { path: format!("file:{}", p.display()), exists: found });
-    found
-}
-
-pub fn read_source(p: &Path, text: &str) {
-    push(Seen::File { path: p.display().to_string(), sha: digest_hex(text.as_bytes()) });
-}
-
-fn recorded() -> Vec<Seen> {
-    SEEN.lock().map(|v| v.clone()).unwrap_or_default()
-}
-
-fn hex(s: &str) -> String {
-    s.bytes().map(|b| format!("{:02x}", b)).collect()
-}
-
-fn unhex(s: &str) -> Option<String> {
-    if s.len() % 2 != 0 {
-        return None;
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+        } else if chars.next() == Some('n') {
+            out.push('\n');
+        } else {
+            out.push('\\');
+        }
     }
-    let bytes: Option<Vec<u8>> = (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect();
-    String::from_utf8(bytes?).ok()
+    out
 }
 
-fn encode(key: &str, seen: Vec<Seen>) -> Vec<u8> {
+fn encode(key: &str, seen: &[Seen]) -> Vec<u8> {
     let mut body = String::new();
     body.push_str(&format!("key={}\n", key));
     for s in seen {
         match s {
-            Seen::File { path, sha } => body.push_str(&format!("file {} {}\n", hex(&path), sha)),
-            Seen::Probe { path, exists } => body.push_str(&format!("probe {} {}\n", hex(&path), exists as u8)),
+            Seen::File { path, sha } => body.push_str(&format!("file {} {}\n", sha, escape(path))),
+            Seen::Probe { path, exists } => body.push_str(&format!("probe {} {}\n", *exists as u8, escape(path))),
         }
     }
     format!("{}\nsum={}\n---\n{}", MAGIC, digest_hex(body.as_bytes()), body).into_bytes()
@@ -79,26 +58,38 @@ fn decode(bytes: &[u8]) -> Option<(String, Vec<Seen>)> {
     let key = lines.next()?.strip_prefix("key=")?.to_string();
     let mut seen = Vec::new();
     for l in lines {
-        let f: Vec<&str> = l.split(' ').collect();
-        match f.as_slice() {
-            ["file", p, sha] => seen.push(Seen::File { path: unhex(p)?, sha: sha.to_string() }),
-            ["probe", p, e] => seen.push(Seen::Probe { path: unhex(p)?, exists: *e == "1" }),
+        let (kind, rest) = l.split_once(' ')?;
+        let (value, path) = rest.split_once(' ')?;
+        let path = unescape(path);
+        match kind {
+            "file" => seen.push(Seen::File { path, sha: value.to_string() }),
+            "probe" => seen.push(Seen::Probe { path, exists: value == "1" }),
             _ => return None,
         }
     }
     Some((key, seen))
 }
 
-fn holds(s: &Seen) -> bool {
+/// What became of a program since its last result.
+pub enum Lookup {
+    /// Nothing changed; the key of that result.
+    Same(String),
+    /// The same files at the same places, but some have another text: all of them with the
+    /// digest they have now.
+    Edited(Vec<Seen>),
+    Unknown,
+}
+
+/// `None` if the file list can be another one now, else whether the text is the same.
+fn bring_up_to_date(s: &mut Seen) -> Option<bool> {
     match s {
-        Seen::File { path, sha } => match std::fs::read(path) {
-            Ok(b) => digest_hex(&b) == *sha,
-            Err(_) => false,
-        },
-        Seen::Probe { path, exists } => match path.strip_prefix("file:") {
-            Some(p) => PathBuf::from(p).is_file() == *exists,
-            None => PathBuf::from(path).exists() == *exists,
-        },
+        Seen::File { path, sha } => {
+            let now = digest_hex(&std::fs::read(path).ok()?);
+            let is_same = now == *sha;
+            *sha = now;
+            Some(is_same)
+        }
+        Seen::Probe { path, exists } => (disk::look(path) == *exists).then_some(true),
     }
 }
 
@@ -106,21 +97,29 @@ fn manifest_path(dir: &Path, mkey: &str) -> PathBuf {
     buildcache::objects_dir(dir).join(format!("{}.rm", mkey))
 }
 
-pub fn lookup(dir: &Path, mkey: &str) -> Option<String> {
+pub fn lookup(dir: &Path, mkey: &str) -> Lookup {
     let p = manifest_path(dir, mkey);
-    let (key, seen) = decode(&std::fs::read(&p).ok()?)?;
-    if !seen.iter().all(holds) {
-        return None;
+    let Some((key, mut seen)) = std::fs::read(&p).ok().and_then(|b| decode(&b)) else { return Lookup::Unknown };
+    let mut is_same = true;
+    for s in &mut seen {
+        match bring_up_to_date(s) {
+            Some(same) => is_same &= same,
+            None => return Lookup::Unknown,
+        }
     }
     buildcache::touch(&p);
-    Some(key)
+    if is_same {
+        Lookup::Same(key)
+    } else {
+        Lookup::Edited(seen)
+    }
 }
 
 pub fn store(dir: &Path, mkey: &str, key: &str) -> bool {
-    store_seen(dir, mkey, key, recorded())
+    store_seen(dir, mkey, key, &disk::seen())
 }
 
-fn store_seen(dir: &Path, mkey: &str, key: &str, seen: Vec<Seen>) -> bool {
+pub(crate) fn store_seen(dir: &Path, mkey: &str, key: &str, seen: &[Seen]) -> bool {
     buildcache::write_atomic(dir, &manifest_path(dir, mkey), &encode(key, seen))
 }
 
@@ -148,15 +147,27 @@ mod tests {
             Seen::File { path: f.display().to_string(), sha: digest_hex(b"one") },
             Seen::Probe { path: ghost.display().to_string(), exists: false },
         ];
-        assert!(store_seen(&d, "m1", "keyA", seen));
-        assert_eq!(lookup(&d, "m1").as_deref(), Some("keyA"));
+        assert!(store_seen(&d, "m1", "keyA", &seen));
+        let is_same = || matches!(lookup(&d, "m1"), Lookup::Same(key) if key == "keyA");
+        assert!(is_same());
         std::fs::write(&ghost, "x").unwrap();
-        assert!(lookup(&d, "m1").is_none());
+        assert!(matches!(lookup(&d, "m1"), Lookup::Unknown));
         std::fs::remove_file(&ghost).unwrap();
-        assert_eq!(lookup(&d, "m1").as_deref(), Some("keyA"));
+        assert!(is_same());
         std::fs::write(&f, "two").unwrap();
-        assert!(lookup(&d, "m1").is_none());
+        let Lookup::Edited(seen) = lookup(&d, "m1") else { panic!("the text differs") };
+        assert!(matches!(&seen[0], Seen::File { sha, .. } if *sha == digest_hex(b"two")));
+        std::fs::remove_file(&f).unwrap();
+        assert!(matches!(lookup(&d, "m1"), Lookup::Unknown));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unusual_paths_come_back_unchanged() {
+        for path in ["a b/c.fi", "back\\slash", "line\nbreak", "\\n", "x\\\n"] {
+            assert_eq!(unescape(&escape(path)), path);
+            assert!(!escape(path).contains('\n'));
+        }
     }
 
     #[test]
@@ -165,13 +176,13 @@ mod tests {
         let f = d.join("b.fi");
         std::fs::write(&f, "q").unwrap();
         let seen = vec![Seen::File { path: f.display().to_string(), sha: digest_hex(b"q") }];
-        assert!(store_seen(&d, "m2", "keyB", seen));
+        assert!(store_seen(&d, "m2", "keyB", &seen));
         let p = manifest_path(&d, "m2");
         let mut b = std::fs::read(&p).unwrap();
         let n = b.len();
         b[n - 3] ^= 1;
         std::fs::write(&p, &b).unwrap();
-        assert!(lookup(&d, "m2").is_none());
+        assert!(matches!(lookup(&d, "m2"), Lookup::Unknown));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

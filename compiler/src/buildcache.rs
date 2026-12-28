@@ -26,7 +26,7 @@ pub enum Input {
     EnvHas { name: String, set: bool },
 }
 
-fn record(input: Input) {
+pub(crate) fn record(input: Input) {
     if let Ok(mut v) = INPUTS.lock() {
         v.push(input);
     }
@@ -217,10 +217,8 @@ fn key_args(args: &[String]) -> Vec<&str> {
 }
 
 fn base_hasher(args: &[String]) -> Option<KeyHasher> {
-    let exe = std::env::current_exe().ok()?;
-    let exe_bytes = std::fs::read(exe).ok()?;
     let mut h = KeyHasher::new();
-    push_field(&mut h, "compiler", digest_hex(&exe_bytes).as_bytes());
+    push_field(&mut h, "compiler", crate::compiler_id::get()?.as_bytes());
     push_field(&mut h, "cwd", crate::package_world::cwd().as_bytes());
     for a in key_args(args) {
         push_field(&mut h, "arg", a.as_bytes());
@@ -276,6 +274,18 @@ pub fn resolve_key(args: &[String], manifests: &[String]) -> Option<String> {
     push_field(&mut h, "resolve", b"1");
     push_manifests(&mut h, manifests);
     Some(h.hex())
+}
+
+/// The key of a check that `recheck/` answered: `resolve` is the `resolve_key`, `files` the
+/// paths and digests of all sources.
+pub(crate) fn edited_key<'a>(resolve: &str, files: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let mut h = KeyHasher::new();
+    push_field(&mut h, "edited", resolve.as_bytes());
+    for (path, digest) in files {
+        push_field(&mut h, "path", path.as_bytes());
+        push_field(&mut h, "digest", digest.as_bytes());
+    }
+    h.hex()
 }
 
 pub(crate) fn objects_dir(dir: &Path) -> PathBuf {

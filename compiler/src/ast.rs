@@ -426,16 +426,44 @@ pub struct FnDecl {
     pub name: String,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
-    /// Empty for `extern fn` (`extern` below is `Some`) — the parser
-    /// enforces that syntactically (no `{ ... }` after an `extern fn`
-    /// header, a `;` closes it instead).
+    /// Empty unless `body_at` is `Here`.
     pub body: Block,
     pub span: Span,
     pub attrs: Vec<Attr>,
-    /// **Round 75** — `Some` marks the declaration as `extern fn`
-    /// (SPEC §14.5). `None` is an ordinary Firn function with a real body.
-    pub extern_info: Option<ExternInfo>,
+    pub body_at: BodyAt,
     pub is_const: bool,
+}
+
+/// Where the body of a function is.
+#[derive(Clone, Debug)]
+pub enum BodyAt {
+    /// in `FnDecl::body`
+    Here,
+    /// **Round 75** — `extern fn` (SPEC §14.5): not written in Firn. The parser enforces that
+    /// a `;` closes the header.
+    Foreign(ExternInfo),
+    /// Left out: the function passed an earlier check and nothing it depends on changed
+    /// (`recheck/`). What other functions need to know about the body is in its facts.
+    Passed,
+}
+
+impl FnDecl {
+    pub fn has_body(&self) -> bool {
+        matches!(self.body_at, BodyAt::Here)
+    }
+
+    /// Left out of a partial check?
+    pub fn passed(&self) -> bool {
+        matches!(self.body_at, BodyAt::Passed)
+    }
+
+    /// `extern fn`?
+    pub fn foreign(&self) -> Option<&ExternInfo> {
+        match &self.body_at {
+            BodyAt::Foreign(info) => Some(info),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -455,7 +483,10 @@ pub struct StructDecl {
 pub struct StaticDecl {
     pub name: String,
     pub ty: TypeExpr,
+    /// Any number if `value_passed`.
     pub value: Expr,
+    /// The value passed an earlier check and was left out (`recheck/`).
+    pub value_passed: bool,
     /// `static mut` — may be assigned to.
     pub mutable: bool,
     pub span: Span,

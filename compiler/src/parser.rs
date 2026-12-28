@@ -13,6 +13,7 @@
 //! The semicolon is optional: a line break ends a statement.
 
 use crate::ast::{
+    BodyAt,
     Attr, Block, ConstDecl, Expr, ExprKind, BinOp, ExternInfo, FnDecl, ImportDecl, Param, Program, Stmt,
     StructDecl, TypeExpr, UnOp,
 };
@@ -880,6 +881,19 @@ impl<'a> Parser<'a> {
 
     /// **ROUND REF** -- after a body: rewrite the reference parameters and
     /// check that no `inout` is shared inside one call (exactly one).
+    pub(crate) fn at_body(&self) -> bool {
+        self.at(&TokKind::LBrace) || self.at(&TokKind::PassedBody)
+    }
+
+    /// The body of a function, or the mark that `recheck/` left in its place.
+    pub(crate) fn fn_body(&mut self, ctx: &str) -> (Block, BodyAt) {
+        if self.at(&TokKind::PassedBody) {
+            let span = self.bump();
+            return (Block { stmts: Vec::new(), span, end: span }, BodyAt::Passed);
+        }
+        (self.block(ctx), BodyAt::Here)
+    }
+
     pub(crate) fn finish_body(
         &mut self,
         refs: &[crate::refparam::RefParam],
@@ -2615,11 +2629,12 @@ compute it",
                 body,
                 span: start,
                 attrs,
-                extern_info: Some(ExternInfo { link_name }), is_const: false,
+                body_at: crate::ast::BodyAt::Foreign(ExternInfo { link_name }),
+                is_const: false,
             });
             return;
         }
-        if !self.at(&TokKind::LBrace) {
+        if !self.at_body() {
             self.error_here(format!(
                 "expected '{{' at the start of the function body, found '{}'",
                 self.kind().text()
@@ -2630,7 +2645,7 @@ compute it",
         }
         let saved_ret = std::mem::replace(&mut self.cur_ret, ret.clone());
         self.in_async_main = is_async && name == "main";
-        let mut body = self.block("at the start of the function body");
+        let (mut body, body_at) = self.fn_body("at the start of the function body");
         self.in_async_main = false;
         if is_unsafe {
             crate::unsafety::mark(body.span);
@@ -2640,7 +2655,7 @@ compute it",
         crate::contracts::parse::attach(contracts, &mut body);
         self.finish_body(&ref_params, &mut body, ret.as_ref());
         crate::localfn::drain(self, prog);
-        prog.funcs.push(FnDecl { name, params, ret, body, span: start, attrs, extern_info: None, is_const });
+        prog.funcs.push(FnDecl { name, params, ret, body, span: start, attrs, body_at, is_const });
     }
 
     fn struct_decl(&mut self, prog: &mut Program) {
@@ -2766,7 +2781,13 @@ compute it",
             self.sync_item();
             return;
         }
-        let value = self.expr();
+        let value_passed = self.at(&TokKind::PassedBody);
+        let value = if value_passed {
+            let at = self.bump();
+            self.mk(at, ExprKind::Int(0))
+        } else {
+            self.expr()
+        };
         let broken = self.recovering;
         self.end_stmt();
         self.recovering = false;
@@ -2775,6 +2796,7 @@ compute it",
                 name,
                 ty,
                 value,
+                value_passed,
                 mutable,
                 span: start,
             });
@@ -3337,7 +3359,8 @@ impl<'a> Parser<'a> {
             source.push(' ');
         }
         source.extend(raw.iter());
-        let toks = crate::lexer::lex_fragment(&source, self.file, self.dg);
+        let mut toks = crate::lexer::lex_fragment(&source, self.file, self.dg);
+        crate::scoped_names::rewrite_fragment(sp, &mut toks);
         in_expr(&toks, self.dg, self.file, &self.modules, &self.local_fns, &mut self.next_id, &mut self.hoist)
     }
 
@@ -3747,8 +3770,7 @@ mod tests {
         let ext = &p.funcs[0];
         assert_eq!(ext.name, "write");
         assert!(ext.body.stmts.is_empty());
-        assert!(ext.extern_info.is_some());
-        assert_eq!(ext.extern_info.as_ref().unwrap().link_name, None);
+        assert_eq!(ext.foreign().unwrap().link_name, None);
     }
 
     #[test]
@@ -3756,7 +3778,7 @@ mod tests {
         let p = ok("#[link_name(exit)]\nextern fn c_exit(code: i32) -> i32;\nfn main() -> i32 { return 0 }");
         let ext = &p.funcs[0];
         assert_eq!(ext.name, "c_exit");
-        assert_eq!(ext.extern_info.as_ref().unwrap().link_name.as_deref(), Some("exit"));
+        assert_eq!(ext.foreign().unwrap().link_name.as_deref(), Some("exit"));
     }
 
     #[test]

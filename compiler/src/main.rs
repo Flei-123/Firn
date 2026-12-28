@@ -9,6 +9,7 @@ mod abi;
 mod codes;
 mod diag_edits;
 mod diag_json;
+use cachemanifest::Lookup;
 use codes::driver_error;
 mod assoc;
 mod asyncfn;
@@ -39,6 +40,7 @@ mod ast;
 mod ast_canon;
 mod layout_canon;
 mod atomic;
+mod frontend;
 mod fsqrt;
 mod fbits;
 mod fnaddr;
@@ -91,6 +93,9 @@ mod ct;
 mod diag;
 mod hints;
 mod holes;
+mod compiler_id;
+mod demands;
+mod disk;
 mod deprecation;
 mod dwarf;
 mod dwarf_info;
@@ -142,6 +147,7 @@ mod inline_once;
 mod inline_tier;
 mod layout;
 mod lexer;
+mod timings;
 mod token_cache;
 mod licm;
 mod tailrec;
@@ -156,6 +162,8 @@ mod lower_match;
 mod generated_span;
 mod modules;
 mod module_names;
+mod scoped_names;
+mod side_decls;
 mod mono;
 mod monotone;
 mod mono_match;
@@ -204,6 +212,8 @@ mod arraylen;
 mod dargs;
 mod generic_method;
 mod callback_arg;
+mod callgraph;
+mod fntable;
 mod capture;
 mod closure_escape;
 mod closure_spec;
@@ -274,6 +284,7 @@ mod bitsel;
 mod bswapload;
 mod buildcache;
 mod check;
+mod recheck;
 mod cacheextras;
 mod fncache;
 mod cachemanifest;
@@ -313,7 +324,7 @@ mod win;
 mod win_seam;
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use timings::Timings;
 use std::process::Command;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -392,68 +403,8 @@ struct Options {
     wasm_max_memory_pages: u32,
 }
 
-/// **ROUND 82** — the wall clock per compiler phase (`--timings`).
-///
-/// The round asked where the time of the self compile goes. `perf` answers a
-/// different question (which instruction), is not installed everywhere, and
-/// needs permissions that a container does not always have. The question here
-/// is about the PIPELINE, and one `Instant` per phase answers it exactly,
-/// costs nothing and needs no tool.
-///
-/// The output goes to stderr, sorted by cost, so that
-/// `tools/bench82/run.sh` can grep it and a regression limit can hang on it.
 #[global_allocator]
 static HEAP: heapstat::Counting = heapstat::Counting;
-
-struct Timings {
-    on: bool,
-    start: Instant,
-    last: Instant,
-    rows: Vec<(&'static str, f64)>,
-    heap: Vec<(&'static str, usize, usize)>,
-}
-
-impl Timings {
-    fn new(on: bool) -> Timings {
-        let now = Instant::now();
-        if on {
-            heapstat::enable();
-        }
-        Timings { on, start: now, last: now, rows: Vec::new(), heap: Vec::new() }
-    }
-    /// Closes the phase that has just run. Several passes through the same
-    /// name add up — that is what makes `as`/`ld` comparable with the rest.
-    fn mark(&mut self, what: &'static str) {
-        if !self.on {
-            return;
-        }
-        let now = Instant::now();
-        let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
-        self.last = now;
-        self.heap.push((what, heapstat::live(), heapstat::take_peak()));
-        match self.rows.iter_mut().find(|r| r.0 == what) {
-            Some(r) => r.1 += ms,
-            None => self.rows.push((what, ms)),
-        }
-    }
-    fn print(&self) {
-        if !self.on {
-            return;
-        }
-        let total = self.start.elapsed().as_secs_f64() * 1000.0;
-        let mut rows = self.rows.clone();
-        rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        eprintln!("phase timings (milliseconds, sorted by cost)");
-        for (name, ms) in &rows {
-            eprintln!("  {:<18} {:9.1} ms  {:5.1} %", name, ms, ms / total * 100.0);
-        }
-        eprintln!("total {:.1} ms", total);
-        eprintln!("heap after each phase (MB live / MB peak inside the phase)");
-        for (name, live, peak) in &self.heap {
-            eprintln!("  {:<18} {:8.1} {:8.1}", name, *live as f64 / 1048576.0, *peak as f64 / 1048576.0);
-        }
-    }
-}
 
 fn usage() -> String {
     let c = config::compiler_name();
@@ -1093,10 +1044,16 @@ fn run(opts: &Options) -> i32 {
         _ => None,
     };
     if let (Some(dir), Some(rkey)) = (&cache_dir, &resolve_key) {
-        if let Some(key) = cachemanifest::lookup(dir, rkey) {
-            if let Some(code) = cache_hit(opts, path, &target_out_manifest, dir, &key) {
-                return code;
+        let answer = match cachemanifest::lookup(dir, rkey) {
+            Lookup::Same(key) => cache_hit(opts, path, &target_out_manifest, dir, &key),
+            Lookup::Edited(seen) if opts.emit == Emit::Check && recheck::can_follow(opts) => {
+                let slot = recheck::Slot { dir, key: rkey };
+                recheck::Edited { slot, opts, world: &world, root: path, seen }.check()
             }
+            _ => None,
+        };
+        if let Some(code) = answer {
+            return code;
         }
     }
     // --- Resolve modules (root file + all 'import' modules) ---
@@ -1265,257 +1222,21 @@ fn run(opts: &Options) -> i32 {
         return if dg.has_errors() { 1 } else { 0 };
     }
 
+    let is_followed = opts.emit == Emit::Check && resolve_key.is_some() && recheck::can_follow(opts);
+    if is_followed {
+        recheck::listen();
+    }
     // ROUND 82: from here on the phases are measured (`--timings`).
     let mut tm = Timings::new(opts.timings);
-    // --- Lexer + parser per module, merged afterwards ---
-    race::set_user_files(userfiles::ids(&files, &world));
-    unsafety::set_user_files(userfiles::ids(&files, &world));
-    let mut prog = match modules::build_program(&files, &mut dg) {
-        Some(p) => p,
-        None => return report(&dg),
+    let input = frontend::Input { opts, files: &files, world: &world, path };
+    recheck::hold_warnings();
+    let front = frontend::run(&input, &mut dg, &mut tm);
+    recheck::held_warnings().into_iter().for_each(|(span, msg)| dg.warn(span, msg));
+    let frontend::Lowered { prog, info, mut module } = match front {
+        Ok(front) => front,
+        Err(frontend::Stop::Errors) => return report(&dg),
+        Err(frontend::Stop::Exit(code)) => return code,
     };
-    // --- comptime: compile the produced source text in the SAME run (SPEC §6.4)
-    //
-    // The `comptime { … }` blocks run BEFORE the type check. What they write
-    // through `emit_*` is lexed here, parsed and appended to the program —
-    // after that the type checker sees no difference to hand written source
-    // text. Exactly that is what acceptance point 6 demands for the Unicode,
-    // Web IDL and CSS tables of a browser.
-    tm.mark("lex+parse");
-    let base = root
-        .path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let generated = comptime::run_blocks_out(&prog, &mut dg, &base);
-    if !generated.is_empty() && !dg.has_errors() {
-        let file = dg.add_file("<comptime>", &generated);
-        // The line table has to know that same file too, otherwise the code
-        // generator produces `.loc` directives with a number that `as` does
-        // not know ("unassigned file number").
-        dwarf::add_file("<comptime>");
-        let toks = lexer::lex_file(&generated, file, &mut dg);
-        // `parse_module`, not `parse`: `parse` resets every registry of this
-        // compilation (generic templates and instantiations, gc classes,
-        // `str`, error sets) -- the injected text would wipe out what the
-        // program's own files registered (round MODGEN).
-        let mut extra = parser::parse_module(&toks, &mut dg, file, 0);
-        // The expression ids of the addition start at 0 and have to move behind
-        // those of the main program.
-        let mut next = prog.expr_count;
-        for f in extra.funcs.iter_mut() {
-            crate::mono::renumber_block(&mut f.body, &mut next);
-        }
-        for c in extra.consts.iter_mut() {
-            crate::mono::renumber_expr(&mut c.value, &mut next);
-        }
-        prog.expr_count = next;
-        prog.funcs.extend(extra.funcs);
-        prog.structs.extend(extra.structs);
-        prog.consts.extend(extra.consts);
-        if opts.emit == Emit::Comptime {
-            print!("{}", generated);
-            return if dg.has_errors() { report(&dg) } else { 0 };
-        }
-    }
-
-    // --- ROUND 94: `--test` -- the runner becomes the entry point --------
-    //
-    // The same shape as the `comptime` injection above, and for the same
-    // reason: source text that arises DURING the compilation is lexed,
-    // parsed and appended, after which the type checker sees no difference
-    // to hand written text. What is generated here is the runtime half
-    // (`lib/test/runner.fi`, embedded) plus one `main` that names every
-    // `#[test]` function with its position.
-    if opts.test_mode && !dg.has_errors() {
-        let found = testrun::tests_of(&prog);
-        if found.is_empty() {
-            driver_error!(
-                "no '#[test]' function in '{}' -- nothing to run",
-                path.display()
-            );
-            return 2;
-        }
-        // Only cases with the right signature; a wrong one is reported by
-        // the type checker below, and generating a call to it would produce a
-        // SECOND error about generated text the programmer never wrote.
-        let cases: Vec<&crate::ast::FnDecl> = found
-            .into_iter()
-            .filter(|f| f.params.is_empty() && f.ret.is_none() && f.extern_info.is_none())
-            .collect();
-        if let Some(m) = prog.funcs.iter().find(|f| f.name == "main") {
-            // The runner IS the entry point. Two of them would be a linker
-            // error a hundred lines further down, with no mention of --test.
-            dg.error(
-                m.span,
-                "with '--test' the entry point is the test runner -- this file must not declare 'main' itself",
-            );
-            return report(&dg);
-        }
-        let names: Vec<String> = cases
-            .iter()
-            .map(|c| dg.file_name(c.span.file).to_string())
-            .collect();
-        let src = testrun::harness(&cases, &names, opts.test_format, opts.test_limit);
-        let count = cases.len();
-        let file = dg.add_file("<test runner>", &src);
-        dwarf::add_file("<test runner>");
-        let toks = lexer::lex_file(&src, file, &mut dg);
-        // `parse_module`, not `parse` -- see the comptime injection above:
-        // a reset here made every generic (`Vec[T]`) and every `str` method
-        // of the tested files unknown under `--test` (round MODGEN).
-        let mut extra = parser::parse_module(&toks, &mut dg, file, 0);
-        let mut next = prog.expr_count;
-        for f in extra.funcs.iter_mut() {
-            crate::mono::renumber_block(&mut f.body, &mut next);
-        }
-        for c in extra.consts.iter_mut() {
-            crate::mono::renumber_expr(&mut c.value, &mut next);
-        }
-        prog.expr_count = next;
-        prog.funcs.extend(extra.funcs);
-        prog.structs.extend(extra.structs);
-        prog.consts.extend(extra.consts);
-        prog.statics.extend(extra.statics);
-        if opts.stats {
-            eprintln!("test: {} cases", count);
-        }
-    }
-
-    // --- ROUND WINDOWS (r33): the system seam --------------------------
-    //
-    // The same shape as the `comptime` injection above and the `--test`
-    // one: source text that arises DURING the compilation is lexed, parsed
-    // and appended. What is injected is `win_seam.rs` -- the layer that
-    // answers a `syscall(...)` over Win32, written in Firn. It goes in
-    // whenever the target is Windows, because `_start` itself calls into
-    // it (standard handles, command line) even in a program that never
-    // says `syscall`.
-    if target::windows() && !dg.has_errors() {
-        let src = win_seam::source();
-        let file = dg.add_file("<windows seam>", &src);
-        dwarf::add_file("<windows seam>");
-        let toks = lexer::lex_file(&src, file, &mut dg);
-        let mut extra = parser::parse_module(&toks, &mut dg, file, 0);
-        let mut next = prog.expr_count;
-        for f in extra.funcs.iter_mut() {
-            crate::mono::renumber_block(&mut f.body, &mut next);
-        }
-        for c in extra.consts.iter_mut() {
-            crate::mono::renumber_expr(&mut c.value, &mut next);
-        }
-        prog.expr_count = next;
-        prog.funcs.extend(extra.funcs);
-        prog.structs.extend(extra.structs);
-        prog.consts.extend(extra.consts);
-        prog.statics.extend(extra.statics);
-        win::note_baseline();
-    }
-
-    tm.mark("comptime");
-    // --- #[arch(...)]: keep the definitions of the active machine only.
-    // Before anything looks at a type or a register name (archsel.rs).
-    archsel::select(&mut prog, &mut dg);
-    if dg.has_errors() {
-        return report(&dg);
-    }
-    // --- Monomorphization of generic templates (module types) ---
-    mono::expand(&mut prog, &mut dg);
-    // r664: default + named arguments -> plain positional calls (dargs/)
-    let mut dargs_pending = dargs::apply(&mut prog, &mut dg);
-    while !dargs_pending.is_empty() && !dg.has_errors() {
-        // r705: some method calls need the receiver type for their defaults:
-        // a first type check (diagnostics thrown away) records which method
-        // each call reaches, then the calls are finished (dargs/). A call
-        // inside the arguments of another one shows up in a later round.
-        let mut scratch = diag::Diags::new(&root.path.display().to_string(), &root.src);
-        impls::log_begin();
-        let _ = sema::check(&prog, &mut scratch);
-        let resolved: crate::fx::HashMap<ast::ExprId, String> = impls::log_take().into_iter().collect();
-        let rest = dargs::apply_late(&mut prog, &mut dg, &dargs_pending, &resolved, false);
-        if rest.len() >= dargs_pending.len() {
-            dargs::apply_late(&mut prog, &mut dg, &rest, &resolved, true);
-            break;
-        }
-        dargs_pending = rest;
-    }
-    // r715: lambda sugar `|x| e` -> `fn(x: T) -> R { return e }` (lambda.rs)
-    if !dg.has_errors() {
-        lambda::apply(&mut prog, &mut dg);
-        dargs::finish(&mut prog);
-        closure_escape::analyse(&prog);
-        // r742b: generic calls and literals without type arguments that nothing inferred
-        if !dg.has_errors() {
-            mono::check_bare_values(&prog, &mut dg);
-        }
-    }
-    if !dg.has_errors() {
-        contracts::prepare(&mut prog, &mut dg);
-    }
-    tm.mark("mono");
-    if opts.emit == Emit::Ast && !dg.has_errors() {
-        println!("{:#?}", prog);
-        println!("\n// statement overview (line:column kind)");
-        for f in &prog.funcs {
-            println!("fn {}:", f.name);
-            for s in &f.body.stmts {
-                let sp = s.span();
-                println!("  {}:{} {}", sp.line, sp.col, s.kind_name());
-            }
-        }
-        return 0;
-    }
-    if dg.has_errors() {
-        return report(&dg);
-    }
-
-    // --- Type checker ---
-    optresolve::apply(&mut prog, &mut dg);
-    if dg.has_errors() {
-        return report(&dg);
-    }
-    let info = match lazy_methods::check(&mut prog, &mut dg) {
-        Some(i) => i,
-        None => {
-            if !dg.has_errors() {
-                driver_error!("internal error in the type checker without message");
-                return 1;
-            }
-            return report(&dg);
-        }
-    };
-    tm.mark("sema");
-    if dg.has_errors() {
-        return report(&dg);
-    }
-
-    contracts::prove(&mut prog, &info, &mut dg);
-    tm.mark("contracts");
-    if dg.has_errors() {
-        return report(&dg);
-    }
-
-    // --- Lowering to FIR ---
-    let pruning = prune::applicable(opts.only_object, matches!(opts.emit, Emit::Exe | Emit::Asm | Emit::Check));
-    let lowered = if pruning {
-        lower::lower_reach(&prog, &info, &mut dg)
-    } else {
-        lower::lower(&prog, &info, &mut dg)
-    };
-    let mut module = match lowered {
-        Some(m) => m,
-        None => {
-            if !dg.has_errors() {
-                driver_error!("internal error during lowering without message");
-                return 1;
-            }
-            return report(&dg);
-        }
-    };
-    if dg.has_errors() {
-        return report(&dg);
-    }
-    asyncfn::split::run(&mut module);
 
     let has_comptime = !prog.comptime_blocks.is_empty();
     if opts.emit == Emit::Check {
@@ -1528,6 +1249,10 @@ fn run(opts: &Options) -> i32 {
             if !buildcache::tainted() && !has_comptime && check::verdict::store(dir, key) {
                 if let Some(rkey) = &resolve_key {
                     cachemanifest::store(dir, rkey, key);
+                    if is_followed {
+                        let slot = recheck::Slot { dir, key: rkey };
+                        recheck::remember(slot, opts, &world, path, &files);
+                    }
                 }
             }
         }
@@ -1606,7 +1331,7 @@ fn run(opts: &Options) -> i32 {
         return 0;
     }
 
-    if pruning {
+    if frontend::prunes(opts) {
         let dropped = prune::before_codegen(&mut module);
         if opts.stats {
             eprintln!("prune:      {} functions dropped after the optimizer", dropped);

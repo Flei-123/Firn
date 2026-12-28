@@ -221,7 +221,7 @@ impl Round<'_> {
         self.rewritten += 1;
     }
 
-    fn typed<'b>(&'b mut self, fns: &'b crate::fx::HashMap<String, crate::sema::FnSig>) -> Typed<'b> {
+    fn typed<'b>(&'b mut self, fns: &'b crate::fntable::FnTable) -> Typed<'b> {
         Typed {
             tcx: &self.tcx,
             types: &self.types,

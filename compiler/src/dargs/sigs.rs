@@ -29,7 +29,7 @@ impl Sig {
 #[derive(Default)]
 pub(super) struct Table {
     /// by final function name
-    pub(super) fns: HashMap<String, Sig>,
+    pub(super) fns: crate::fntable::FnMap<Sig>,
     /// r704: by bare method name (`x.m(..)` does not know the receiver type
     /// here): every function whose first parameter is `self`
     pub(super) methods: HashMap<String, Vec<Sig>>,

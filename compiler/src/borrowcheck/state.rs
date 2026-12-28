@@ -4,6 +4,7 @@
 
 use super::path::{covers, root_of};
 use crate::diag::Span;
+use crate::recheck::{Reader, Writer};
 
 /// Why a tracked pointer or view may no longer be used.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -14,6 +15,13 @@ pub(super) enum Cause {
     Moved,
     /// The owner left its scope.
     Left,
+}
+
+impl Cause {
+    pub fn of_byte(b: u8) -> Option<Cause> {
+        const ALL: [Cause; 5] = [Cause::Inout, Cause::Freed, Cause::Grown, Cause::Moved, Cause::Left];
+        ALL.get(usize::from(b)).copied()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -29,6 +37,13 @@ pub(super) enum Target {
     Content,
 }
 
+impl Target {
+    fn of_byte(b: u8) -> Option<Target> {
+        const ALL: [Target; 4] = [Target::Place, Target::Buffer, Target::Value, Target::Content];
+        ALL.get(usize::from(b)).copied()
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub(super) struct Origin {
     /// A path of a local or `static`, or `#<n>` (+ path) for parameter `n`.
@@ -41,6 +56,17 @@ pub(super) struct Origin {
 impl Origin {
     pub fn new(owner: String, target: Target, take: Span) -> Origin {
         Origin { owner, target, take, dead: None }
+    }
+
+    /// For `recheck/`: what a caller reads of an origin in a summary. Its place in the
+    /// callee is none of that; the caller puts in the place of the call.
+    pub fn write(&self, out: &mut Writer) {
+        out.text(&self.owner);
+        out.byte(self.target as u8);
+    }
+
+    pub fn read(r: &mut Reader) -> Option<Origin> {
+        Some(Origin::new(r.text()?.to_string(), Target::of_byte(r.byte()?)?, Span::none()))
     }
 
     /// Stands for something the caller of the function decides.

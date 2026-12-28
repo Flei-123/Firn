@@ -2,11 +2,15 @@
 //! `--race=warn|error|off`: a `static mut` of the program that two threads can reach
 //! while one of them writes it (docs/THREADS.md).
 //!
-//! `walk` follows the calls from `main` and from every thread start and records who
-//! touches which static; `verdict` decides which of them are races.
+//! `trace` reads off each function what it does with these statics, `walk` follows the
+//! calls from `main` and from every thread start and records who touches which static;
+//! `verdict` decides which of them are races.
 //!
 //! Twin: `lib/firnc1/racecheck.fi`.
 
+mod steps;
+mod trace;
+mod traces;
 mod verdict;
 mod walk;
 
@@ -16,6 +20,7 @@ use std::sync::Mutex;
 use crate::ast::Program;
 use crate::diag::Span;
 use crate::fx::HashSet;
+use crate::recheck;
 use crate::sema::Checker;
 
 pub(crate) const ALLOWED: &str = "off, warn, error";
@@ -61,8 +66,21 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
     if statics.is_empty() {
         return;
     }
-    let found = walk::walk_program(ck, prog, &statics);
-    for race in verdict::races(&found) {
+    let mut traces = traces::collect(ck, prog, &statics);
+    let is_new = traces::note(prog, &traces);
+    if recheck::partial() {
+        if !is_new {
+            return;
+        }
+        if recheck::had_global_warning() {
+            return recheck::want_full("a race that was found may be gone");
+        }
+        traces::complete(&mut traces);
+    }
+    for race in verdict::races(&walk::walk(&traces)) {
+        if recheck::partial() {
+            return recheck::want_full("a race that an unchanged function may be part of");
+        }
         report(ck, mode, &race.name, race.span);
     }
 }
@@ -74,5 +92,6 @@ fn report(ck: &mut Checker, mode: u8, name: &str, span: Span) {
         ck.dg.error_note(span, message, help);
         return;
     }
+    recheck::note_global_warning(&message);
     ck.dg.warn(span, message);
 }

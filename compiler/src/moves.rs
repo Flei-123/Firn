@@ -81,7 +81,7 @@ pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
     let mut consumed: HashSet<ExprId> = HashSet::default();
     let mut if_leaves: HashMap<ExprId, (bool, bool)> = HashMap::default();
     for f in &prog.funcs {
-        if f.extern_info.is_some() || crate::moveonly::takes_bits(&f.name) {
+        if !f.has_body() || crate::moveonly::takes_bits(&f.name) {
             continue;
         }
         let sig = ck.fns.get(&f.name);
@@ -142,7 +142,7 @@ pub(crate) fn nontrivial_in(tcx: &TypeCtx, drops: &HashSet<usize>, t: &Type, dep
 }
 
 /// The structs that have a `drop` of their own.
-pub(crate) fn drop_types(tcx: &TypeCtx, fns: &HashMap<String, FnSig>) -> HashSet<usize> {
+pub(crate) fn drop_types(tcx: &TypeCtx, fns: &crate::fntable::FnTable) -> HashSet<usize> {
     let mut out = HashSet::default();
     for (i, s) in tcx.structs.iter().enumerate() {
         let prefix = s.name.strip_prefix("gc ").unwrap_or(&s.name);
@@ -176,7 +176,7 @@ struct Var {
 
 struct Walk<'a> {
     tcx: &'a TypeCtx,
-    fns: &'a HashMap<String, FnSig>,
+    fns: &'a crate::fntable::FnTable,
     tys: &'a [Type],
     drops: &'a HashSet<usize>,
     vars: Vec<Var>,

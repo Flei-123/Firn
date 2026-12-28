@@ -9,12 +9,13 @@ Usage: python3 tools/check/random_edits.py <firnc> [rounds] [seed]
 
 import os
 import random
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import mutations
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = """import std.io
@@ -30,80 +31,6 @@ fn main() -> i32 {
 # Most edits are undone again, so that later rounds meet a program that passes
 # and therefore gets remembered.
 UNDO_CHANCE = 0.7
-
-
-def change_number(lines, rng):
-    return edit_line(lines, rng, r"\b\d+\b", lambda m: str(int(m.group()) + 1))
-
-
-def change_type(lines, rng):
-    return edit_line(lines, rng, r"\b(u64|i64|usize)\b", lambda m: "u32")
-
-
-def rename_use(lines, rng):
-    return edit_line(lines, rng, r"\b[a-z_]{4,}\b", lambda m: m.group() + "_x")
-
-
-def drop_line(lines, rng):
-    body = [i for i, line in enumerate(lines) if line.startswith("    ")]
-    if body:
-        del lines[rng.choice(body)]
-    return lines
-
-
-def add_comment(lines, rng):
-    lines.insert(rng.randrange(len(lines) + 1), "// edited")
-    return lines
-
-
-def edit_line(lines, rng, pattern, replace):
-    hits = [i for i, line in enumerate(lines)
-            if line.startswith("    ") and re.search(pattern, line)]
-    if hits:
-        i = rng.choice(hits)
-        lines[i] = re.sub(pattern, replace, lines[i], count=1)
-    return lines
-
-
-def change_signature(lines, rng):
-    return edit_match(lines, rng, r"^(\s*fn \w+(?:\[[^\]]*\])?\()",
-                      lambda m: m.group() + "extra: u64, ")
-
-
-def change_return_type(lines, rng):
-    return edit_match(lines, rng, r"^\s*fn .*-> (?:u64|i64|i32|usize|bool)\b",
-                      lambda m: m.group().rsplit(" ", 1)[0] + " u8")
-
-
-def change_generics(lines, rng):
-    return edit_match(lines, rng, r"\[(?:u8|u32|u64|i32|T)\]",
-                      lambda m: rng.choice(["[i64]", "[bool]", "[u16]"]))
-
-
-def drop_import(lines, rng):
-    hits = [i for i, line in enumerate(lines) if line.startswith("import ")]
-    if hits:
-        del lines[rng.choice(hits)]
-    return lines
-
-
-def add_import(lines, rng):
-    lines.insert(0, rng.choice(["import std.text", "import std.vec", "import std.no_such"]))
-    return lines
-
-
-MUTATIONS = [change_number, change_type, rename_use, drop_line, add_comment,
-             change_signature, change_return_type, change_generics, drop_import,
-             add_import]
-
-
-def edit_match(lines, rng, pattern, replace):
-    """Like `edit_line`, for lines at any indentation."""
-    hits = [i for i, line in enumerate(lines) if re.search(pattern, line)]
-    if hits:
-        i = rng.choice(hits)
-        lines[i] = re.sub(pattern, replace, lines[i], count=1)
-    return lines
 
 
 def compile_run(firnc, env, work, args):
@@ -148,7 +75,7 @@ def main():
         for step in range(rounds):
             module = rng.choice(modules)
             before = module.read_text()
-            mutate = rng.choice(MUTATIONS)
+            mutate = rng.choice(mutations.ALL)
             module.write_text("\n".join(mutate(before.split("\n"), rng)))
             same, code = compare(firnc, env, work)
             rejected += code != 0

@@ -54,15 +54,6 @@ fn main(start: u64) -> i32 {{
 }}
 """
 
-# The compiler loads these on its own, so a test that reuses one of their names is on its own too.
-IMPLICIT = imports.Names(
-    os.path.join(folder, name)
-    for folder in ("lib/std", "lib/rt", "lib/gc")
-    for name in os.listdir(folder)
-    if name.endswith(".fi")
-)
-
-
 def alone_patterns():
     with open(os.path.join(os.path.dirname(__file__), "alone.tsv")) as table:
         rows = [line.split("\t")[0] for line in table if line.strip() and not line.startswith("#")]
@@ -79,18 +70,14 @@ class Case:
         self.main = MAIN.search(self.text)
         self.hooks = set(HOOK.findall(self.text))
         self.modules = imports.closure(path) - {path}
-        self.names = imports.Names(self.modules | {path})
 
     def can_share(self):
         header = self.text.split("\n", 1)[0]
-        shared = imports.scan(self.path).shared
         return bool(
             self.main
             and EXPECTATION.match(header)
             and self.hooks <= HOOKS.keys()
             and not ALONE.search(self.text)
-            and shared.isdisjoint(IMPLICIT.shared)
-            and shared.isdisjoint(IMPLICIT.scoped)
         )
 
     def dispatch(self, number):
@@ -117,20 +104,18 @@ class Bundle:
     def __init__(self, case):
         self.cases = [case]
         self.modules = set(case.modules)
-        self.names = imports.Names(self.modules | {case.path})
         self.lines = imports.lines(self.modules)
         self.limit = max(MAX_LINES, self.lines * ROOM)
 
     def cost(self, case):
         """Library lines the case adds, None if it does not fit."""
-        if len(self.cases) >= MAX_CASES or self.names.clashes(case.names):
+        if len(self.cases) >= MAX_CASES:
             return None
         added = imports.lines(case.modules - self.modules)
         return added if self.lines + added <= self.limit else None
 
     def add(self, case, added):
         self.cases.append(case)
-        self.names.add(case.names)
         self.modules |= case.modules
         self.lines += added
 

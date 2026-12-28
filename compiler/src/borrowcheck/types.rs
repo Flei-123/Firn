@@ -2,8 +2,8 @@
 //! memory somebody else owns, and which own a buffer.
 
 use crate::ast::{Expr, ExprKind};
-use crate::fx::{HashMap, HashSet};
-use crate::sema::{Checker, FnSig};
+use crate::fx::HashSet;
+use crate::sema::Checker;
 use crate::types::{Type, TypeCtx};
 
 const LENGTH_FIELDS: &[&str] = &["len", "n", "cap"];
@@ -19,7 +19,7 @@ fn is_buffer_struct(name: &str) -> bool {
 pub(super) struct Types<'a> {
     pub ck: &'a Checker<'a>,
     pub tcx: &'a TypeCtx,
-    pub fns: &'a HashMap<String, FnSig>,
+    pub fns: &'a crate::fntable::FnTable,
     pub tys: &'a [Type],
     pub drops: HashSet<usize>,
 }

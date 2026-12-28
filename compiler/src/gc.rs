@@ -1889,3 +1889,12 @@ mod tests {
         assert!(q.contains("gc_root_register"));
     }
 }
+
+/// Field types of the classes of `file` (`side_decls.rs`).
+pub(crate) fn visit_decls(file: u32, v: &mut dyn crate::side_decls::DeclVisitor) {
+    let mut classes = REG.with(|r| r.borrow().classes.clone());
+    for c in classes.iter_mut().filter(|c| c.span.file == file) {
+        c.fields.iter_mut().for_each(|f| v.ty(&mut f.ty));
+    }
+    REG.with(|r| r.borrow_mut().classes = classes);
+}

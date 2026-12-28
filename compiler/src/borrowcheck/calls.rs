@@ -18,7 +18,7 @@ impl Flow<'_> {
     /// The function with a body in this program that the call reaches.
     fn target(&self, name: &str, args: &[Expr]) -> Option<String> {
         let full = crate::impls::call_target(self.ty.tcx, self.ty.fns, self.ty.tys, name, args)?;
-        let known = self.funcs.get(full.as_str()).is_some_and(|f| f.extern_info.is_none());
+        let known = self.funcs.get(full.as_str()).is_some_and(|f| f.foreign().is_none());
         known.then_some(full)
     }
 

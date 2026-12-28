@@ -11,6 +11,7 @@ mod summary;
 mod types;
 mod views;
 
+use crate::callgraph::CallGraph;
 use crate::diag::{Diag, Span};
 use crate::sema::Checker;
 use crate::ast::Program;
@@ -22,13 +23,13 @@ pub(crate) struct Finding {
     pub help: String,
 }
 
-pub(crate) fn hook_check(ck: &mut Checker, prog: &Program) {
+pub(crate) fn hook_check(ck: &mut Checker, prog: &Program, calls: &CallGraph) {
     if !crate::borrowmode::enabled() {
         return;
     }
     let mut found: Vec<Finding> = Vec::new();
     refaddr::check(ck, prog, &mut found);
-    flow::check(ck, prog, &mut found);
+    flow::check(ck, prog, calls, &mut found);
     found.sort_by_key(|f| (f.span.file, f.span.line, f.span.col));
     found.dedup_by(|a, b| a.span.line == b.span.line && a.span.col == b.span.col && a.msg == b.msg);
     for f in found {

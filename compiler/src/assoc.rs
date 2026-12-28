@@ -241,3 +241,18 @@ pub(crate) fn replace_self(name: &str, self_name: &str) -> Option<String> {
     name.strip_prefix(SELF_PREFIX)
         .map(|assoc| format!("{}{}{}", self_name, PATH_SEP, assoc))
 }
+
+/// `type X = ..;` items of `file` (`side_decls.rs`): the implementing type and
+/// the target are both names as their module sees them.
+pub(crate) fn visit_decls(file: u32, v: &mut dyn crate::side_decls::DeclVisitor) {
+    let mut items = REG.with(|r| std::mem::take(&mut r.borrow_mut().items));
+    for item in items.iter_mut().filter(|i| i.span.file == file) {
+        let mut ty = TypeExpr::Named(item.ty.clone(), item.span);
+        v.ty(&mut ty);
+        if let TypeExpr::Named(name, _) = ty {
+            item.ty = name;
+        }
+        v.ty(&mut item.value);
+    }
+    REG.with(|r| r.borrow_mut().items = items);
+}

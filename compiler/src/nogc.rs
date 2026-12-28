@@ -441,7 +441,7 @@ mod tests {
             } else {
                 Vec::new()
             },
-            extern_info: None, is_const: false,
+            body_at: crate::ast::BodyAt::Here, is_const: false,
         }
     }
 

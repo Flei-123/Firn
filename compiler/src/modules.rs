@@ -25,6 +25,7 @@
 use std::cell::RefCell;
 use crate::fx::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use crate::ast::{Block, Expr, ExprKind, Program, Stmt, TypeExpr};
 use crate::config;
@@ -60,7 +61,7 @@ fn module_path(base: &Path, parts: &[String]) -> PathBuf {
     if crate::target::windows() {
         let mut alt = p.clone();
         alt.set_extension(format!("windows.{}", config::FILE_EXT));
-        if crate::cachemanifest::is_file(&alt) {
+        if crate::disk::is_file(&alt) {
             return alt;
         }
     }
@@ -106,9 +107,8 @@ const SYSROOT_MARKER: &str = "std/io.fi";
 /// existing resolutions do not change. `firnc1` (`exe_search_path`) keeps
 /// the same order and the same spelling of the path.
 pub fn sysroot_lib() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    sysroot_lib_in(dir)
+    static EXE: LazyLock<Option<PathBuf>> = LazyLock::new(|| std::env::current_exe().ok());
+    sysroot_lib_in(EXE.as_ref()?.parent()?)
 }
 
 fn sysroot_lib_in(dir: &Path) -> Option<PathBuf> {
@@ -117,7 +117,7 @@ fn sysroot_lib_in(dir: &Path) -> Option<PathBuf> {
     for _ in 0..3 {
         up.push("..");
         let cand = up.join("lib");
-        if crate::cachemanifest::is_file(&cand.join(SYSROOT_MARKER)) {
+        if crate::disk::is_file(&cand.join(SYSROOT_MARKER)) {
             return Some(cand);
         }
         if first.is_none() {
@@ -170,14 +170,14 @@ pub(crate) fn locate_import(
     parts: &[String],
 ) -> PathBuf {
     let mut p = module_path(own, parts);
-    if !crate::cachemanifest::exists(&p) {
+    if !crate::disk::exists(&p) {
         let q = module_path(base, parts);
-        if crate::cachemanifest::exists(&q) {
+        if crate::disk::exists(&q) {
             p = q;
         }
     }
     // (3) and (4): the view of the package to which this file belongs.
-    if !crate::cachemanifest::exists(&p) {
+    if !crate::disk::exists(&p) {
         if let Some(pi) = my_package {
             if let Some(q) = package_candidate(world, pi, parts) {
                 p = q;
@@ -187,19 +187,19 @@ pub(crate) fn locate_import(
     // (5a) the platform directory of the target inside every
     // library directory (`lib/@web/`, `lib/@linux/`, ...), before
     // the directory itself -- see `target::platform_dir`.
-    if !crate::cachemanifest::exists(&p) {
+    if !crate::disk::exists(&p) {
         for z in extras {
             let q = module_path(&z.join(crate::target::platform_dir()), parts);
-            if crate::cachemanifest::exists(&q) {
+            if crate::disk::exists(&q) {
                 p = q;
                 break;
             }
         }
     }
-    if !crate::cachemanifest::exists(&p) {
+    if !crate::disk::exists(&p) {
         for z in extras {
             let q = module_path(z, parts);
-            if crate::cachemanifest::exists(&q) {
+            if crate::disk::exists(&q) {
                 p = q;
                 break;
             }
@@ -242,7 +242,7 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
         let entry = queue.remove(0);
         let path = entry.path;
         let span = entry.span;
-        let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let key = crate::disk::canonical(&path);
         if !seen.insert(key) {
             continue;
         }
@@ -265,7 +265,7 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
                 }));
             }
         };
-        crate::cachemanifest::read_source(&path, &src);
+        crate::disk::read_source(&path, &src);
         let id = out.len() as u32;
         let abs_file = package_world::absolute(&path.display().to_string(), &work_dir);
         // ROUND 93: from here on the file is known under the spelling that
@@ -390,22 +390,19 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
 }
 
 pub(crate) fn is_library_file(path: &Path) -> bool {
-    let file = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    extra_search_paths().iter().any(|dir| {
-        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-        file.starts_with(dir)
-    })
+    let file = crate::disk::canonical(path);
+    extra_search_paths().iter().any(|dir| file.starts_with(crate::disk::canonical(dir)))
 }
 
 fn std_module_path(parts: &[String]) -> Option<PathBuf> {
     let extras = extra_search_paths();
     for z in &extras {
         let q = module_path(&z.join(crate::target::platform_dir()), parts);
-        if crate::cachemanifest::exists(&q) {
+        if crate::disk::exists(&q) {
             return Some(q);
         }
     }
-    extras.iter().map(|z| module_path(z, parts)).find(|q| crate::cachemanifest::exists(q))
+    extras.iter().map(|z| module_path(z, parts)).find(|q| crate::disk::exists(q))
 }
 
 /// Steps 3 and 4 of the search: project sources, then dependencies.
@@ -416,7 +413,7 @@ fn package_candidate(world: &World, pi: usize, parts: &[String]) -> Option<PathB
     for q in &p.manifest.sources {
         let base = package::join(&p.root, q);
         let cand = module_path(Path::new(&base), parts);
-        if crate::cachemanifest::exists(&cand) {
+        if crate::disk::exists(&cand) {
             return Some(cand);
         }
     }
@@ -432,7 +429,7 @@ fn package_candidate(world: &World, pi: usize, parts: &[String]) -> Option<PathB
     for q in &dp.manifest.sources {
         let base = package::join(&dp.root, q);
         let cand = module_path(Path::new(&base), &rest);
-        if crate::cachemanifest::exists(&cand) {
+        if crate::disk::exists(&cand) {
             return Some(cand);
         }
     }
@@ -506,7 +503,10 @@ pub(crate) fn gc_runtime(files: &[SourceFile]) -> Option<SourceFile> {
 /// Looks for `import a.b` declarations without parsing the file fully.
 fn scan_imports(src: &str, file: u32) -> Vec<(Vec<String>, Span)> {
     let mut dg = Diags::new("<import-search>", src);
-    let toks = crate::token_cache::lex_file_cached(src, file, &mut dg);
+    imports_in(&crate::token_cache::lex_file_cached(src, file, &mut dg))
+}
+
+pub(crate) fn imports_in(toks: &[lexer::Token]) -> Vec<(Vec<String>, Span)> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
@@ -546,7 +546,7 @@ pub(crate) fn module_name(f: &SourceFile) -> String {
     }
     // The GC runtime lives in the root namespace: `gc_init()` is called
     // `gc_init()` in every module, without `import` and without a prefix.
-    if f.path == Path::new(crate::gc::RUNTIME_PATH) || f.path == Path::new(crate::gcfree::RUNTIME_PATH) {
+    if crate::userfiles::is_runtime(&f.path) {
         return String::new();
     }
     // `backend.windows.fi` is module `backend` (see `module_path`).
@@ -631,6 +631,7 @@ fn mangle(module: &str, name: &str) -> String {
 
 /// What a module offers to the outside.
 struct ModuleInfo {
+    file: u32,
     name: String,
     /// all names declared in the module (functions, structs, constants)
     items: HashSet<String>,
@@ -662,12 +663,23 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
     // That is why the reset of the hooks belongs here, ONCE for the whole
     // compilation, and after that all files get scanned up front.
     parser::reset_hooks();
-    let mut all: Vec<std::rc::Rc<Vec<lexer::Token>>> = Vec::new();
-    for f in files {
-        let toks = crate::token_cache::lex_file_cached(&f.src, f.id, dg);
-        crate::sema_generic::hook_prescan(&toks);
-        crate::arraylen::prescan(f.id, &module_name(f), &toks);
-        all.push(toks);
+    let mut all: Vec<std::rc::Rc<Vec<lexer::Token>>> =
+        files.iter().map(|f| crate::token_cache::lex_file_cached(&f.src, f.id, dg)).collect();
+    // MODULE IDENTITY (module_names.rs): a unique internal name per file.
+    let stems: Vec<String> = files.iter().map(module_name).collect();
+    let library_dirs: Vec<PathBuf> = extra_search_paths().iter().map(|d| crate::disk::canonical(d)).collect();
+    let library: Vec<bool> = files
+        .iter()
+        .map(|f| {
+            let file = crate::disk::canonical(&f.path);
+            library_dirs.iter().any(|d| file.starts_with(d))
+        })
+        .collect();
+    let names = module_names::unique_names(files, &stems, &library);
+    crate::scoped_names::apply(files, &names, &library, &mut all);
+    for (f, toks) in files.iter().zip(&all) {
+        crate::sema_generic::hook_prescan(toks);
+        crate::arraylen::prescan(f.id, &module_name(f), toks);
     }
     for (i, f) in files.iter().enumerate() {
         let p = parser::parse_module(&all[i], dg, f.id, base_id);
@@ -677,6 +689,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
     if dg.has_errors() {
         return None;
     }
+    crate::recheck::parsed();
     // HOOK profil (prof.rs, round 52): the profile stands in the FIRST file
     // (the root file); `--profile=` wins. It has to be settled here already,
     // because the `import` rule right below asks for it — the type checker
@@ -695,18 +708,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
         .map(|p| p.profile.as_ref().map(|(n, _)| n == "kernel").unwrap_or(false))
         .collect();
 
-    // MODULE IDENTITY (module_names.rs): a unique internal name per file and
-    // every import resolved to the file it loaded, not to a stem.
-    let stems: Vec<String> = files.iter().map(module_name).collect();
-    let library_dirs: Vec<PathBuf> = extra_search_paths().iter().map(|d| module_names::canonical(d)).collect();
-    let library: Vec<bool> = files
-        .iter()
-        .map(|f| {
-            let file = module_names::canonical(&f.path);
-            library_dirs.iter().any(|d| file.starts_with(d))
-        })
-        .collect();
-    let names = module_names::unique_names(files, &stems, &library);
+    // every import resolved to the file it loaded, not to a stem
     let import_lists: Vec<Vec<(String, String)>> = progs
         .iter()
         .map(|p| p.imports.iter().map(|i| (i.alias.clone(), i.path.join("."))).collect())
@@ -719,7 +721,8 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
     for (f, p) in files.iter().zip(progs.iter()) {
         let mut items: HashSet<String> = HashSet::default();
         let consts: HashSet<String> = p.consts.iter().map(|c| c.name.clone()).collect();
-        for x in &p.funcs {
+        let enums = crate::sema_match::enum_names_of_file(f.id);
+        for x in p.funcs.iter().filter(|x| !crate::side_decls::is_method_of(&x.name, &enums)) {
             items.insert(x.name.clone());
         }
         for x in &p.structs {
@@ -762,6 +765,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
             }
         }
         infos.push(ModuleInfo {
+            file: f.id,
             name: names[infos.len()].clone(),
             items,
             consts,
@@ -846,6 +850,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
         };
         // First rename the own declarations ...
         let m = infos[idx].name.clone();
+        let enums = crate::sema_match::enum_names_of_file(files[idx].id);
         for f in p.funcs.iter_mut() {
             // METHODS OF A BASE TYPE STAY UNTOUCHED (round 50).
             // `impl Ord for i32` creates `i32__less`; the type `i32`
@@ -853,7 +858,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
             // that became `vec__i32__less`, `x.less(..)` would keep
             // looking for `i32__less` and find nothing — the same rule
             // as for interfaces, gc classes and generic templates.
-            if crate::iface::is_base_ty_method(&f.name) {
+            if crate::iface::is_base_ty_method(&f.name) || crate::side_decls::is_method_of(&f.name, &enums) {
                 continue;
             }
             f.name = mangle(&m, &f.name);
@@ -869,20 +874,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
         }
         // ... then all references in the bodies.
         for f in p.funcs.iter_mut() {
-            r.locals.clear();
-            r.push_scope();
-            for prm in f.params.iter_mut() {
-                r.ty(&mut prm.ty);
-                if let Some(d) = prm.default.as_mut() {
-                    r.expr(d); // r704: a default names consts of its module
-                }
-                r.declare(&prm.name);
-            }
-            if let Some(t) = f.ret.as_mut() {
-                r.ty(t);
-            }
-            r.block(&mut f.body);
-            r.pop_scope();
+            r.func(f);
         }
         for s in p.structs.iter_mut() {
             for (_, t, _) in s.fields.iter_mut() {
@@ -902,22 +894,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
         // `Instantiation::base`), and generic names hold program wide.
         let file_id = files[idx].id;
         for name in crate::sema_generic::fn_templates_the_file(file_id) {
-            crate::sema_generic::with_fn_template(&name, |decl| {
-                r.locals.clear();
-                r.push_scope();
-                for prm in decl.params.iter_mut() {
-                    r.ty(&mut prm.ty);
-                    if let Some(d) = prm.default.as_mut() {
-                        r.expr(d);
-                    }
-                    r.declare(&prm.name);
-                }
-                if let Some(t) = decl.ret.as_mut() {
-                    r.ty(t);
-                }
-                r.block(&mut decl.body);
-                r.pop_scope();
-            });
+            crate::sema_generic::with_fn_template(&name, |decl| r.func(decl));
         }
         for name in crate::sema_generic::struct_templates_the_file(file_id) {
             crate::sema_generic::with_struct_template(&name, |decl| {
@@ -926,6 +903,7 @@ pub fn build_program(files: &[SourceFile], dg: &mut Diags) -> Option<Program> {
                 }
             });
         }
+        crate::side_decls::visit_file(file_id, &mut r);
         for c in p.consts.iter_mut() {
             r.ty(&mut c.ty);
             r.expr(&mut c.value);
@@ -1019,6 +997,7 @@ impl<'a, 'b> Renamer<'a, 'b> {
             };
             let generic = info.generics.contains(rest) && !info.items.contains(rest);
             if !info.items.contains(rest) && !generic {
+                crate::recheck::missed_name(info.file, rest);
                 self.dg.error(
                     span,
                     format!("module '{}' has no element '{}'", m, rest),
@@ -1046,6 +1025,7 @@ impl<'a, 'b> Renamer<'a, 'b> {
         if me.items.contains(name) {
             return Some(mangle(&me.name, name));
         }
+        crate::recheck::missed_name(me.file, name);
         None
     }
 
@@ -1062,10 +1042,12 @@ impl<'a, 'b> Renamer<'a, 'b> {
                     *name = n;
                 }
             }
-            Pattern::Bind(name, span) => {
-                if !self.is_local(name) && self.infos[self.me].consts.contains(name.as_str()) {
-                    let m = mangle(&self.infos[self.me].name, name);
-                    *p = Pattern::Const(m, *span);
+            Pattern::Bind(name, span) if !self.is_local(name) => {
+                let me = &self.infos[self.me];
+                if me.consts.contains(name.as_str()) {
+                    *p = Pattern::Const(mangle(&me.name, name), *span);
+                } else {
+                    crate::recheck::missed_name(me.file, name);
                 }
             }
             Pattern::Struct { name, span, .. } => {
@@ -1193,6 +1175,16 @@ impl<'a, 'b> Renamer<'a, 'b> {
                     crate::errors::set_pending_inner(idx, inner);
                     return;
                 }
+                if let Some((base, item)) = crate::assoc::split(name) {
+                    // `Point::Item`: only the type in front belongs to a module
+                    let mut head = TypeExpr::Named(base.to_string(), *span);
+                    let item = item.to_string();
+                    self.ty(&mut head);
+                    if let TypeExpr::Named(base, _) = head {
+                        *name = format!("{}{}{}", base, crate::assoc::PATH_SEP, item);
+                    }
+                    return;
+                }
                 if let Some(n) = self.inst(name) {
                     *name = n;
                     return;
@@ -1228,6 +1220,24 @@ impl<'a, 'b> Renamer<'a, 'b> {
         if let Some(r) = repl {
             *t = r;
         }
+    }
+
+    /// Signature and body of a function, a template or a default method.
+    fn func(&mut self, f: &mut crate::ast::FnDecl) {
+        self.locals.clear();
+        self.push_scope();
+        for prm in f.params.iter_mut() {
+            self.ty(&mut prm.ty);
+            if let Some(d) = prm.default.as_mut() {
+                self.expr(d); // r704: a default names consts of its module
+            }
+            self.declare(&prm.name);
+        }
+        if let Some(t) = f.ret.as_mut() {
+            self.ty(t);
+        }
+        self.block(&mut f.body);
+        self.pop_scope();
     }
 
     fn block(&mut self, b: &mut Block) {
@@ -1406,6 +1416,15 @@ impl<'a, 'b> Renamer<'a, 'b> {
                 self.expr(n);
             }
         }
+    }
+}
+
+impl crate::side_decls::DeclVisitor for Renamer<'_, '_> {
+    fn ty(&mut self, t: &mut TypeExpr) {
+        Renamer::ty(self, t);
+    }
+    fn func(&mut self, decl: &mut crate::ast::FnDecl) {
+        Renamer::func(self, decl);
     }
 }
 

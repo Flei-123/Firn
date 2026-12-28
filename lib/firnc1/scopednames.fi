@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// Module scope for the names the compiler keeps in program wide tables, twin of
+// `compiler/src/scoped_names/mod.rs`: before anything parses, a name that two
+// modules would share gets the name of its module (`a__Kind`), and every
+// reference is bound to one declaration. Local values, fields and members never
+// refer to a declaration; a name without a clash keeps its spelling.
+//
+// Use: `sn_new`, one `sn_file` per file (file 0 = root), `sn_import` per
+// import, `sn_apply`, `sn_fragment` for every f-string hole the parser lexes,
+// `sn_free`.
+
+import rt
+import vec
+import intern
+import lexer
+import nameidx
+import byfile
+import scopedroles
+
+export { sn_fragment, Scoped, sn_new, sn_free, sn_file, sn_import, sn_apply, SN_KEEPS_NAME }
+
+// the module name of a file whose declarations keep the bare spelling
+const SN_KEEPS_NAME: u32 = 4294967295
+
+const T_IDENT: u32 = 1
+const T_KWFN: u32 = 4
+const T_KWSTRUCT: u32 = 11
+const T_KWCONST: u32 = 12
+const T_KWEXPORT: u32 = 28
+const T_KWENUM: u32 = 29
+const T_KWERROR: u32 = 31
+const T_LBRACE: u32 = 36
+const T_RBRACE: u32 = 37
+const T_LBRACKET: u32 = 38
+const T_RBRACKET: u32 = 39
+const T_DOT: u32 = 43
+const T_STAR: u32 = 49
+const T_AMP: u32 = 52
+const T_KWMUT: u32 = 15
+const T_KWSTATIC: u32 = 90
+
+const NOT_DECLARED: u32 = 0
+const DECL_PLAIN: u32 = 1
+const DECL_TYPE: u32 = 2
+const DECL_GENERIC_FN: u32 = 3
+
+struct Scoped {
+    it: *mut intern.Interner,
+    lexers: Vec[u64], // per file
+    modules: Vec[u32], // per file: internal module name or SN_KEEPS_NAME
+    // declarations, parallel vectors
+    decl_file: Vec[u32],
+    decl_name: Vec[u32],
+    decl_kind: Vec[u32],
+    export_file: Vec[u32],
+    export_name: Vec[u32],
+    // imports, parallel vectors: (file, alias) -> target file
+    imp_file: Vec[u32],
+    imp_alias: Vec[u32],
+    imp_target: Vec[u32],
+    // per name: files declaring it, last of them, scoped owner + 1, scoped owners
+    files_of: Vec[u32],
+    last_file: Vec[u32],
+    owner: Vec[u32],
+    owners: Vec[u32],
+    own: Vec[u32], // per name: the kind in the file being rewritten
+    scratch: rt.Buf,
+    fstring_file: Vec[u32], // per entry of `fstrings`: its file
+    fstrings: Vec[u32], // line, column, local name (scopedroles.fi)
+    fstrings_applied: usize, // entries `sn_apply` found; f-strings inside of holes add more
+    decls_by: byfile.ByFile,
+    exports_by: byfile.ByFile,
+    imports_by: byfile.ByFile,
+    fstrings_by: byfile.ByFile,
+}
+
+fn sn_new(it: *mut intern.Interner) -> Scoped {
+    return Scoped {
+        it: it, lexers: vec_new[u64](), modules: vec_new[u32](),
+        decl_file: vec_new[u32](), decl_name: vec_new[u32](), decl_kind: vec_new[u32](),
+        export_file: vec_new[u32](), export_name: vec_new[u32](),
+        imp_file: vec_new[u32](), imp_alias: vec_new[u32](), imp_target: vec_new[u32](),
+        files_of: vec_new[u32](), last_file: vec_new[u32](), owner: vec_new[u32](), owners: vec_new[u32](),
+        own: vec_new[u32](), scratch: rt.buf_new(), fstring_file: vec_new[u32](), fstrings: vec_new[u32](),
+        fstrings_applied: 0,
+        decls_by: byfile.byfile_new(), exports_by: byfile.byfile_new(), imports_by: byfile.byfile_new(), fstrings_by: byfile.byfile_new(),
+    }
+}
+
+fn sn_free(s: *mut Scoped) {
+    unsafe {
+        vec_free[u64](&(*s).lexers)
+        vec_free[u32](&(*s).modules)
+        vec_free[u32](&(*s).decl_file)
+        vec_free[u32](&(*s).decl_name)
+        vec_free[u32](&(*s).decl_kind)
+        vec_free[u32](&(*s).export_file)
+        vec_free[u32](&(*s).export_name)
+        vec_free[u32](&(*s).imp_file)
+        vec_free[u32](&(*s).imp_alias)
+        vec_free[u32](&(*s).imp_target)
+        vec_free[u32](&(*s).files_of)
+        vec_free[u32](&(*s).last_file)
+        vec_free[u32](&(*s).owner)
+        vec_free[u32](&(*s).owners)
+        vec_free[u32](&(*s).own)
+        byfile.byfile_free(&(*s).decls_by)
+        byfile.byfile_free(&(*s).exports_by)
+        byfile.byfile_free(&(*s).imports_by)
+        byfile.byfile_free(&(*s).fstrings_by)
+        rt.buf_free(&(*s).scratch)
+        vec_free[u32](&(*s).fstring_file)
+        vec_free[u32](&(*s).fstrings)
+    }
+}
+
+fn sn_file(s: *mut Scoped, l: *mut lexer.Lexer, module: u32) {
+    unsafe {
+        vec_push[u64](&(*s).lexers, l as u64)
+        vec_push[u32](&(*s).modules, module)
+    }
+}
+
+fn sn_import(s: *mut Scoped, file: u32, alias: u32, target: u32) {
+    unsafe {
+        vec_push[u32](&(*s).imp_file, file)
+        vec_push[u32](&(*s).imp_alias, alias)
+        vec_push[u32](&(*s).imp_target, target)
+    }
+}
+
+fn word_is(s: *mut Scoped, l: *mut lexer.Lexer, i: usize, text: u64, n: usize) -> bool {
+    unsafe {
+        return lexer.lex_kind(l, i) == T_IDENT && intern.intern_equal((*s).it, lexer.lex_nr(l, i), text, n)
+    }
+}
+
+// `fn map[U](*self, ..)`: a method, its name is no free generic function.
+fn is_method(s: *mut Scoped, l: *mut lexer.Lexer, open: usize) -> bool {
+    unsafe {
+        var depth: i32 = 0
+        var i: usize = open
+        while i < lexer.lex_count(l) {
+            let k: u32 = lexer.lex_kind(l, i)
+            if k == T_LBRACKET { depth = depth + 1 }
+            if k == T_RBRACKET {
+                depth = depth - 1
+                if depth == 0 { break }
+            }
+            i = i + 1
+        }
+        var at: usize = i + 2 // behind `]` and `(`
+        if lexer.lex_kind(l, at) == T_STAR || lexer.lex_kind(l, at) == T_AMP { at = at + 1 }
+        if lexer.lex_kind(l, at) == T_KWMUT { at = at + 1 }
+        var self_word: [u8; 4] = "self"
+        var inout_word: [u8; 5] = "inout"
+        if word_is(s, l, at, (&inout_word[0]) as u64, 5) { at = at + 1 }
+        return word_is(s, l, at, (&self_word[0]) as u64, 4)
+    }
+}
+
+fn declared_kind(s: *mut Scoped, l: *mut lexer.Lexer, i: usize) -> u32 {
+    unsafe {
+        let k: u32 = lexer.lex_kind(l, i)
+        let generic: bool = lexer.lex_kind(l, i + 2) == T_LBRACKET
+        if k == T_KWENUM || k == T_KWERROR { return DECL_TYPE }
+        if k == T_KWSTRUCT { return if generic { DECL_TYPE } else { DECL_PLAIN } }
+        if k == T_KWFN {
+            if generic && !is_method(s, l, i + 2) { return DECL_GENERIC_FN }
+            return DECL_PLAIN
+        }
+        if k == T_KWCONST || k == T_KWSTATIC { return DECL_PLAIN }
+        var iface_word: [u8; 9] = "interface"
+        if word_is(s, l, i, (&iface_word[0]) as u64, 9) { return DECL_TYPE }
+        var class_word: [u8; 5] = "class"
+        var gc_word: [u8; 2] = "gc"
+        if i >= 1 && word_is(s, l, i, (&class_word[0]) as u64, 5) && word_is(s, l, i - 1, (&gc_word[0]) as u64, 2) {
+            return DECL_TYPE
+        }
+        return NOT_DECLARED
+    }
+}
+
+fn read_export(s: *mut Scoped, l: *mut lexer.Lexer, at: usize, file: u32) {
+    var i: usize = at + 1
+    while i < lexer.lex_count(l) && lexer.lex_kind(l, i) != T_RBRACE {
+        if lexer.lex_kind(l, i) == T_IDENT {
+            unsafe {
+                vec_push[u32](&(*s).export_file, file)
+                vec_push[u32](&(*s).export_name, lexer.lex_nr(l, i))
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn read_file_decls(s: *mut Scoped, file: u32) {
+    unsafe {
+        let l: *mut lexer.Lexer = vec_at[u64](&(*s).lexers, file as usize) as *mut lexer.Lexer
+        var depth: i32 = 0
+        for i in 0..lexer.lex_count(l) {
+            let k: u32 = lexer.lex_kind(l, i)
+            if k == T_LBRACE {
+                depth = depth + 1
+            } else if k == T_RBRACE {
+                depth = depth - 1
+            } else if k == T_KWEXPORT {
+                read_export(s, l, i, file)
+            } else if depth == 0 {
+                // `static mut X`
+                let name: usize = if lexer.lex_kind(l, i + 1) == T_KWMUT { i + 2 } else { i + 1 }
+                let kind: u32 = if lexer.lex_kind(l, name) == T_IDENT { declared_kind(s, l, i) } else { NOT_DECLARED }
+                if kind != NOT_DECLARED { add_decl(s, file, lexer.lex_nr(l, name), kind) }
+            }
+        }
+    }
+}
+
+fn count_of(v: *mut Vec[u32], name: u32) -> u32 {
+    let n: u32 = nameidx.nameidx_get(v, name)
+    return if n == nameidx.NAMEIDX_NONE { 0 as u32 } else { n }
+}
+
+// `nameidx_put` keeps the first value of a name.
+fn overwrite(v: *mut Vec[u32], name: u32, value: u32) {
+    nameidx.nameidx_reset(v, name)
+    nameidx.nameidx_put(v, name, value)
+}
+
+fn add_decl(s: *mut Scoped, file: u32, name: u32, kind: u32) {
+    unsafe {
+        vec_push[u32](&(*s).decl_file, file)
+        vec_push[u32](&(*s).decl_name, name)
+        vec_push[u32](&(*s).decl_kind, kind)
+        if nameidx.nameidx_get(&(*s).last_file, name) != file {
+            overwrite(&(*s).last_file, name, file)
+            overwrite(&(*s).files_of, name, count_of(&(*s).files_of, name) + 1)
+        }
+        if kind == DECL_PLAIN { return }
+        if count_of(&(*s).owner, name) != file + 1 {
+            overwrite(&(*s).owner, name, file + 1)
+            overwrite(&(*s).owners, name, count_of(&(*s).owners, name) + 1)
+        }
+    }
+}
+
+fn kind_in(s: *mut Scoped, file: u32, name: u32) -> u32 {
+    unsafe {
+        for k in byfile.byfile_first(&(*s).decls_by, file)..byfile.byfile_behind(&(*s).decls_by, file) {
+            let i: usize = byfile.byfile_at(&(*s).decls_by, k)
+            if vec_at[u32](&(*s).decl_name, i) == name && vec_at[u32](&(*s).decl_kind, i) != DECL_PLAIN {
+                return vec_at[u32](&(*s).decl_kind, i)
+            }
+        }
+    }
+    return NOT_DECLARED
+}
+
+fn exported(s: *mut Scoped, file: u32, name: u32) -> bool {
+    unsafe {
+        let first: usize = byfile.byfile_first(&(*s).exports_by, file)
+        let behind: usize = byfile.byfile_behind(&(*s).exports_by, file)
+        for k in first..behind {
+            if vec_at[u32](&(*s).export_name, byfile.byfile_at(&(*s).exports_by, k)) == name { return true }
+        }
+        return first == behind // without an `export` everything is exported
+    }
+}
+
+// The final spelling of the declaration `name` of file `file`.
+fn unique(s: *mut Scoped, file: u32, name: u32) -> u32 {
+    unsafe {
+        let module: u32 = vec_at[u32](&(*s).modules, file as usize)
+        if module == SN_KEEPS_NAME || count_of(&(*s).files_of, name) < 2 { return name }
+        rt.buf_clear(&(*s).scratch)
+        rt.buf_push_bytes(&(*s).scratch, intern.intern_ptr((*s).it, module), intern.intern_length((*s).it, module))
+        rt.buf_push(&(*s).scratch, '_')
+        rt.buf_push(&(*s).scratch, '_')
+        rt.buf_push_bytes(&(*s).scratch, intern.intern_ptr((*s).it, name), intern.intern_length((*s).it, name))
+        return intern.intern_number((*s).it, rt.buf_ptr(&(*s).scratch), rt.buf_len(&(*s).scratch)) as u32
+    }
+}
+
+fn target_of(s: *mut Scoped, file: u32, alias: u32) -> u32 {
+    unsafe {
+        for k in byfile.byfile_first(&(*s).imports_by, file)..byfile.byfile_behind(&(*s).imports_by, file) {
+            let i: usize = byfile.byfile_at(&(*s).imports_by, k)
+            if vec_at[u32](&(*s).imp_alias, i) == alias { return vec_at[u32](&(*s).imp_target, i) }
+        }
+    }
+    return nameidx.NAMEIDX_NONE
+}
+
+// `alias . name` at `at`, with `name` a scoped declaration of that module.
+// Returns the number of tokens joined into the name.
+fn qualified(s: *mut Scoped, file: u32, l: *mut lexer.Lexer, roles: *mut Vec[u32], at: usize) -> usize {
+    if at < 2 || lexer.lex_kind(l, at - 1) != T_DOT { return 0 }
+    if vec_at[u32](roles, at - 2) != scopedroles.ROLE_PLAIN || lexer.lex_kind(l, at - 2) != T_IDENT { return 0 }
+    // most members are plain functions, which nobody declares in a scoped kind
+    unsafe { if count_of(&(*s).owners, lexer.lex_nr(l, at)) == 0 { return 0 } }
+    let target: u32 = target_of(s, file, lexer.lex_nr(l, at - 2))
+    if target == nameidx.NAMEIDX_NONE { return 0 }
+    let name: u32 = lexer.lex_nr(l, at)
+    let kind: u32 = kind_in(s, target, name)
+    if kind == NOT_DECLARED { return 0 }
+    // generic functions and structs keep `mod.`: the parser reads it itself
+    if kind == DECL_GENERIC_FN || lexer.lex_kind(l, at + 1) == T_LBRACKET {
+        lexer.lex_ident_set(l, at, unique(s, target, name))
+    } else if exported(s, target, name) {
+        lexer.lex_ident_set(l, at, unique(s, target, name))
+        lexer.lex_join_front(l, at, 2)
+        return 2
+    }
+    return 0
+}
+
+fn bare(s: *mut Scoped, file: u32, l: *mut lexer.Lexer, at: usize) {
+    let name: u32 = lexer.lex_nr(l, at)
+    var from: u32 = file
+    unsafe {
+        let own: u32 = count_of(&(*s).own, name)
+        if own == DECL_PLAIN { return }
+        if own == NOT_DECLARED {
+            if count_of(&(*s).owners, name) != 1 { return }
+            from = count_of(&(*s).owner, name) - 1
+        }
+    }
+    let to: u32 = unique(s, from, name)
+    if to != name { lexer.lex_ident_set(l, at, to) }
+}
+
+// The kinds this file declares itself, for `bare`; `clear` takes them out.
+fn mark_own(s: *mut Scoped, file: u32, clear: bool) {
+    unsafe {
+        for k in byfile.byfile_first(&(*s).decls_by, file)..byfile.byfile_behind(&(*s).decls_by, file) {
+            let i: usize = byfile.byfile_at(&(*s).decls_by, k)
+            let name: u32 = vec_at[u32](&(*s).decl_name, i)
+            let kind: u32 = vec_at[u32](&(*s).decl_kind, i)
+            if clear {
+                nameidx.nameidx_reset(&(*s).own, name)
+            } else if count_of(&(*s).own, name) < kind {
+                // a scoped declaration outranks a plain one of the same file
+                overwrite(&(*s).own, name, kind)
+            }
+        }
+    }
+}
+
+// Binds the names in the tokens of `l`, written in file `file`.
+fn rewrite(s: *mut Scoped, file: u32, l: *mut lexer.Lexer, outer: *mut Vec[u32]) {
+    var roles: Vec[u32] = vec_new[u32]()
+    unsafe {
+        scopedroles.scopedroles_of(l, outer, &roles, &(*s).fstrings)
+        while vec_len[u32](&(*s).fstring_file) < vec_len[u32](&(*s).fstrings) / 3 {
+            vec_push[u32](&(*s).fstring_file, file)
+        }
+        mark_own(s, file, false)
+        // back to front: joining tokens must not move the ones still to come
+        var i: usize = lexer.lex_count(l)
+        while i > 0 {
+            i = i - 1
+            if lexer.lex_kind(l, i) != T_IDENT { continue }
+            let role: u32 = vec_at[u32](&roles, i)
+            if role == scopedroles.ROLE_PLAIN {
+                bare(s, file, l, i)
+            } else if role == scopedroles.ROLE_MEMBER {
+                i = i - qualified(s, file, l, &roles, i)
+            }
+        }
+        mark_own(s, file, true)
+    }
+    vec_free[u32](&roles)
+}
+
+// The locals entry `i` of `fstrings` adds to those of the f-string at `line`:`col`.
+fn add_visible(s: *mut Scoped, i: usize, line: u32, col: u32, out: *mut Vec[u32]) {
+    unsafe {
+        if vec_at[u32](&(*s).fstrings, i * 3) == line && vec_at[u32](&(*s).fstrings, i * 3 + 1) == col {
+            vec_push[u32](out, vec_at[u32](&(*s).fstrings, i * 3 + 2))
+        }
+    }
+}
+
+// The same binding for the tokens of an f-string hole of the f-string at
+// `line`:`col`, lexed only while parsing.
+fn sn_fragment(s: *mut Scoped, file: u32, line: u32, col: u32, l: *mut lexer.Lexer) {
+    var outer: Vec[u32] = vec_new[u32]()
+    unsafe {
+        for k in byfile.byfile_first(&(*s).fstrings_by, file)..byfile.byfile_behind(&(*s).fstrings_by, file) {
+            add_visible(s, byfile.byfile_at(&(*s).fstrings_by, k), line, col, &outer)
+        }
+        for i in (*s).fstrings_applied..vec_len[u32](&(*s).fstring_file) {
+            if vec_at[u32](&(*s).fstring_file, i) == file { add_visible(s, i, line, col, &outer) }
+        }
+        rewrite(s, file, l, &outer)
+    }
+    vec_free[u32](&outer)
+}
+
+fn sn_apply(s: *mut Scoped) {
+    var outer: Vec[u32] = vec_new[u32]()
+    unsafe {
+        let files: u32 = vec_len[u64](&(*s).lexers) as u32
+        for file in 0..files {
+            read_file_decls(s, file)
+        }
+        byfile.byfile_fill(&(*s).decls_by, files as usize, &(*s).decl_file)
+        byfile.byfile_fill(&(*s).exports_by, files as usize, &(*s).export_file)
+        byfile.byfile_fill(&(*s).imports_by, files as usize, &(*s).imp_file)
+        for file in 0..files {
+            rewrite(s, file, vec_at[u64](&(*s).lexers, file as usize) as *mut lexer.Lexer, &outer)
+        }
+        (*s).fstrings_applied = vec_len[u32](&(*s).fstring_file)
+        byfile.byfile_fill(&(*s).fstrings_by, files as usize, &(*s).fstring_file)
+    }
+    vec_free[u32](&outer)
+}

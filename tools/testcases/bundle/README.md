@@ -4,8 +4,8 @@ Purpose: build many test programs as one, so that the library is compiled once p
 instead of once per test. Building was 98 % of the time of the test programs.
 
 - `run.sh`: files on stdin, prints those that are not proven green. Caller: `../run_many.sh`.
-- `plan.py`: which programs share a bundle (few added library lines, no clashing names).
-- `imports.py`: imports and declared names of a source file.
+- `plan.py`: which programs share a bundle (few added library lines).
+- `imports.py`: the files a source file imports.
 - `alone.tsv`: patterns of programs that never join a bundle, with the reason.
 - `affected.py`: the programs a change can break. Caller: `tools/gate/fast.sh`.
 - `gate.sh`: proof, in `tools/gate/checks.list` as `bundle`.
@@ -18,5 +18,5 @@ again alone by `../run_one.sh`, and only that run can make a test red. What a bu
 a test that is green in company and red alone; `test.sh` (every night) and `quick.sh --all` run
 each program on its own.
 
-The clashes that `imports.py` avoids are limits of the compiler: some names hold program-wide
-although they stand in different modules. When one of them is fixed, its rule goes away.
+Every module has its own names, so any two programs may share a bundle; `gate.sh`
+holds that with two programs that declare the same ones.

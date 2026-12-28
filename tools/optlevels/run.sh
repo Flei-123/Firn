@@ -213,6 +213,19 @@ for f in tests/1900_mul_clobbers_rdx.fi tests/1613_crypto.fi tests/1611_deflate.
 done
 note "exact and coarse crossings agree on three programs x two levels"
 
+# ------------------------------------------------------------ 5. baseline ----
+echo "5. vectorized code stays inside the SSE2 baseline"
+# Later instructions stop a baseline CPU (QEMU's default model) with an invalid opcode.
+BEYOND_SSE2='pextr[bdq]|pinsr[bdq]|pmulld|pminu[dw]|pmaxu[dw]|pminsd|pmaxsd|ptest|pshufb|pblend[a-z]*|round[ps][sd]|pabs[bwd]|pmov[sz]x[a-z]*'
+for lvl in release-safe release-fast; do
+    "$FIRNC" --opt-level="$lvl" -o "$TMPD/vec.$lvl" tools/optlevels/cases/checked_vector_add.fi || { bad "checked_vector_add.fi [$lvl] does not build"; continue; }
+    objdump -d --no-show-raw-insn "$TMPD/vec.$lvl" > "$TMPD/vec.$lvl.s"
+    grep -qw paddq "$TMPD/vec.$lvl.s" || bad "checked_vector_add.fi [$lvl] is not vectorized, the check sees nothing"
+    beyond=$({ grep -owE "$BEYOND_SSE2" "$TMPD/vec.$lvl.s" || true; } | sort -u | tr '\n' ' ')
+    [ -z "$beyond" ] || bad "checked_vector_add.fi [$lvl] uses instructions beyond SSE2: $beyond"
+done
+note "two release levels checked"
+
 echo
 if [ "$FAIL" -gt 0 ]; then
     echo "optlevels: $FAIL FAILURES"

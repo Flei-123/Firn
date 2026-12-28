@@ -5,6 +5,7 @@
 
 use crate::ast::*;
 use crate::fx::{HashMap, HashSet};
+use crate::recheck::{self, Topic};
 use crate::types::Type;
 
 const SHOW: &str = "io__show";
@@ -13,6 +14,7 @@ const SINKS: [&str; 3] = ["io__print_line", "io__print", "io__eprint_line"];
 /// The names of the print wrappers: functions that only hand their parameter to a sink.
 pub(crate) fn wrappers(prog: &Program) -> HashSet<String> {
     let is_wrapper = |f: &&FnDecl| match (f.params.as_slice(), f.body.stmts.as_slice()) {
+        _ if f.passed() => !recheck::fact(Topic::Prints, &f.name).is_empty(),
         ([param], [Stmt::Expr(e)]) => match &e.kind {
             ExprKind::Call(name, args, _) => {
                 SINKS.contains(&name.as_str())
@@ -22,7 +24,9 @@ pub(crate) fn wrappers(prog: &Program) -> HashSet<String> {
         },
         _ => false,
     };
-    prog.funcs.iter().filter(is_wrapper).map(|f| f.name.clone()).collect()
+    let names: HashSet<String> = prog.funcs.iter().filter(is_wrapper).map(|f| f.name.clone()).collect();
+    names.iter().for_each(|name| recheck::note(Topic::Prints, name, || vec![1]));
+    names
 }
 
 /// Wraps the argument of a call to a wrapper in `io.show(..)`. Text literals and f-strings are

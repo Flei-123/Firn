@@ -79,7 +79,11 @@ fn target<'a>(cx: &mut Cx, table: &'a super::sigs::Table, name: &str, args: &[Ex
     let Some(candidates) = table.methods.get(method) else {
         return if generic { Target::Leave } else { Target::Unknown };
     };
-    match pick_method(candidates, args.len(), has_named) {
+    let pick = pick_method(candidates, args.len(), has_named);
+    if !matches!(pick, Pick::Unchanged) {
+        crate::recheck::doubt("defaults of a method chosen by its name among all types");
+    }
+    match pick {
         Pick::Unchanged => Target::Leave,
         _ if generic && !has_named && !needs_fill(candidates, args.len()) => Target::Leave,
         _ if generic => Target::Defer,

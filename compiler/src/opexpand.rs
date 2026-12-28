@@ -8,9 +8,8 @@
 
 use crate::ast::{BinOp, Block, Expr, ExprKind, Program, Stmt, UnOp};
 use crate::diag::Span;
-use crate::fx::{HashMap, HashSet};
+use crate::fx::HashSet;
 use crate::impls;
-use crate::sema::FnSig;
 use crate::types::{Type, TypeCtx};
 use crate::unsafety::generated_type;
 use std::cell::RefCell;
@@ -57,7 +56,7 @@ pub(crate) fn is_intrinsic(e: &Expr) -> bool {
 pub(crate) struct Typed<'a> {
     pub(crate) tcx: &'a TypeCtx,
     pub(crate) types: &'a [Type],
-    pub(crate) fns: &'a HashMap<String, FnSig>,
+    pub(crate) fns: &'a crate::fntable::FnTable,
     pub(crate) next: &'a mut u32,
     pub(crate) rewritten: &'a mut usize,
     pub(crate) untyped: &'a mut usize,
