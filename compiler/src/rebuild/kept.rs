@@ -42,6 +42,10 @@ fn path(slot: &Slot) -> PathBuf {
 
 /// `state`: the checksum of the state of `recheck/`.
 pub(super) fn store(slot: &Slot, state: u64, module: &Module) {
+    buildcache::write_atomic(slot.dir, &path(slot), &encode(state, module));
+}
+
+fn encode(state: u64, module: &Module) -> Vec<u8> {
     let bodies = crate::parfn::map_slice(&module.funcs, |f| {
         let mut out = Vec::new();
         f.put(&mut out);
@@ -59,19 +63,24 @@ pub(super) fn store(slot: &Slot, state: u64, module: &Module) {
     let sum = fast_sum(&out[HEAD..]);
     out[..MAGIC.len()].copy_from_slice(MAGIC);
     out[MAGIC.len()..HEAD].copy_from_slice(&sum.to_le_bytes());
-    buildcache::write_atomic(slot.dir, &path(slot), &out);
+    out
 }
 
 pub(super) fn load(slot: &Slot) -> Option<Kept> {
     let path = path(slot);
-    let bytes = std::fs::read(&path).ok()?;
+    let kept = decode(std::fs::read(&path).ok()?, || crate::recheck::state_sum(slot))?;
+    buildcache::touch(&path);
+    Some(kept)
+}
+
+/// `None` if the bytes are damaged or belong to another state than `state()`.
+fn decode(bytes: Vec<u8>, state: impl FnOnce() -> Option<u64>) -> Option<Kept> {
     let sum = bytes.strip_prefix(MAGIC)?.first_chunk::<8>()?;
     if u64::from_le_bytes(*sum) != fast_sum(&bytes[HEAD..]) {
         return None;
     }
-    buildcache::touch(&path);
     let mut r = Reader::new(&bytes[HEAD..]);
-    if u64::get(&mut r)? != crate::recheck::state_sum(slot)? {
+    if u64::get(&mut r)? != state()? {
         return None;
     }
     let tables = Tables::get(&mut r)?;
@@ -86,4 +95,43 @@ pub(super) fn load(slot: &Slot) -> Option<Kept> {
     }
     r.done().then_some(())?;
     Some(Kept { tables, functions: Functions { names, bytes, bodies } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fir::{FTy, Op, Term};
+
+    fn function(name: &str, value: i128) -> Func {
+        let mut f = Func::new(name, Vec::new(), FTy::I64);
+        let v = f.push(0, FTy::I64, Op::Const(value));
+        f.set_term(0, Term::Ret(Some(v)));
+        f
+    }
+
+    fn program() -> Module {
+        Module { funcs: vec![function("first", 1), function("second", 2)] }
+    }
+
+    #[test]
+    fn keeps_every_function() {
+        let module = program();
+        let kept = decode(encode(7, &module), || Some(7)).expect("readable");
+        assert_eq!(kept.functions.names, ["first", "second"]);
+        for (i, f) in module.funcs.iter().enumerate() {
+            assert_eq!(format!("{:?}", kept.functions.read(i).expect("whole")), format!("{f:?}"));
+        }
+    }
+
+    #[test]
+    fn rejects_damage_and_foreign_states() {
+        let bytes = encode(7, &program());
+        assert!(decode(bytes.clone(), || Some(8)).is_none());
+        assert!(decode(bytes[..bytes.len() - 1].to_vec(), || Some(7)).is_none());
+        for at in 0..bytes.len() {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 1;
+            assert!(decode(damaged, || Some(7)).is_none(), "byte {at}");
+        }
+    }
 }

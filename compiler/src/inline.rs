@@ -257,7 +257,8 @@ pub(crate) fn loop_blocks(f: &Func) -> Vec<bool> {
         }
         for s in blk.term.successors() {
             let h = s as usize;
-            if h < n && dominates(h, b) {
+            // A dominator comes first in reverse postorder: only an edge back can close a loop.
+            if h < n && dt.rpo_num[h] <= dt.rpo_num[b] && dominates(h, b) {
                 for x in crate::licm::natural_loop(h, b, &dt.preds) {
                     on[x] = true;
                 }

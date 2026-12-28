@@ -7,7 +7,7 @@ exit 0 = same after normalising, 1 = different (the names of the different funct
 What is normalised (all of it is order or spelling, never behaviour):
   * the function ORDER (firnc0 lowers the root file first, firnc1 the root file last), so functions are sorted by name;
   * the build path in panic messages (firnc0 spells `<exe dir>/../../../lib/..`, firnc1 `lib/..`);
-  * the numbering of `@text#N` (assigned in lowering order): renumbered by first use in the sorted text.
+  * the names of static texts (`@text#<k>` in lowering order in firnc1, `@text#<hash>` in firnc0): renumbered by first use in the sorted text.
 Nothing is ignored any more: r767 (`gc T { .. } catch ..` numbering, slot = the `__val` cell) and r768
 (`ARCH_GET_TCB` -> `ARCH_GET_FS` in the lowering) are the same in firnc1 now.
 """
@@ -32,7 +32,7 @@ def norm(path):
     def renumber(m):
         return names.setdefault(m.group(0), "@text#%d" % len(names))
 
-    body = re.sub(r"@text#\d+", renumber, body)
+    body = re.sub(r"@text#[0-9a-f]+x*", renumber, body)
     return head, split(body)[1], len(fns)
 
 
