@@ -144,7 +144,7 @@ impl Scan<'_> {
             };
             // A call destroys every SSE register: then the slot stays --
             // unless storing at the call is cheaper (ROUND TEMPO 12).
-            if killed & M_CALL != 0 {
+            if destroys_xmm(killed) {
                 if !(self.callsave.on && self.clob.call_cost(sp, ep).saturating_mul(self.callsave.k) < self.spans.weight[v]) {
                     continue;
                 }
@@ -173,7 +173,7 @@ impl Scan<'_> {
                 continue;
             }
             let e_end = self.spans.end[cv];
-            if self.clob.rough(0, e_end) & M_CALL != 0 {
+            if destroys_xmm(self.clob.rough(0, e_end)) {
                 continue;
             }
             if self.holes {

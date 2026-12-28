@@ -443,3 +443,10 @@ fn a_value_across_a_checked_mul_loses_rdx() {
         add
     );
 }
+
+#[test]
+fn a_division_keeps_the_float_registers() {
+    assert!(!destroys_xmm(M_RDX));
+    assert!(!destroys_xmm(M_MEMOP | M_RDX));
+    assert!(destroys_xmm(M_CALL | M_RBX));
+}

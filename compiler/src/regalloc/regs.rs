@@ -149,6 +149,12 @@ pub(super) const M_RDX: RegMask = 1 << 11;
 /// here and why an interval that crosses a call can still get one.
 pub(super) const M_CALL: RegMask = M_R11 | M_R10 | M_R9 | M_R8 | M_RSI | M_RDI | M_RDX;
 
+/// Only a call loses the `xmm` registers. A division or `rep movsb` takes single integer registers out of
+/// `M_CALL`, so "any bit of `M_CALL`" would keep floats in the frame around every one of them.
+pub(super) fn destroys_xmm(killed: RegMask) -> bool {
+    killed & M_CALL == M_CALL
+}
+
 /// `rep movsb`/`rep stosb`: `rdi`, `rsi` (and `rcx`, which is not in the pool).
 pub(super) const M_MEMOP: RegMask = M_RDI | M_RSI;
 
