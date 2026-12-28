@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: MPL-2.0
+// Picks for every band whether time or frequency gets the finer resolution: the one that makes the band sparser,
+// with a price on changing from band to band (Viterbi).
+import media.audio.opus.opus
+import media.audio.opus.range_enc
+import media.audio.opus.celt_side
+import media.audio.opusenc.fmem
+import media.audio.opusenc.energy
+import media.audio.opusenc.lattice
+
+export { tf_choose, tf_write, TfAsk }
+
+struct TfAsk {
+    x: u64,         // the channel to judge by
+    lm: i32,
+    transient: i32,
+    strength: f32,  // of the attack
+    lambda: i32,    // price of a change
+    importance: u64,
+}
+
+fn spread_of(p: u64, n: i32, level: i32, bias: f32) -> f32 {
+    var sum: f32 = 0.0
+    var i: i32 = 0
+    while i < n {
+        sum = sum + fmem.fabs(fmem.ld(p, i))
+        i = i + 1
+    }
+    return sum + (level as f32) * bias * sum
+}
+
+// Best level of one band, in half steps.
+fn band_metric(a: *mut TfAsk, i: i32, bias: f32) -> i32 {
+    unsafe {
+        let lm: i32 = (*a).lm
+        let transient: i32 = (*a).transient
+        let width: i32 = energy.eb(i + 1) - energy.eb(i)
+        let n: i32 = width << (lm as% u32)
+        var tmp: [f32; 184] = [0.0; 184]
+        let t: u64 = (&tmp[0]) as u64
+        fmem.copy(t, fmem.off((*a).x, energy.eb(i) << (lm as% u32)), n)
+        var best: f32 = spread_of(t, n, lm * transient, bias)
+        var level: i32 = 0
+        if transient != 0 && width > 1 {
+            var one: [f32; 184] = [0.0; 184]
+            let o: u64 = (&one[0]) as u64
+            fmem.copy(o, t, n)
+            lattice.haar(o, n >> (lm as% u32), 1 << (lm as% u32))
+            let l1: f32 = spread_of(o, n, lm + 1, bias)
+            if l1 < best {
+                best = l1
+                level = -1
+            }
+        }
+        var steps: i32 = lm
+        if transient == 0 && width > 1 { steps = lm + 1 }
+        var k: i32 = 0
+        while k < steps {
+            var b: i32 = k + 1
+            if transient != 0 { b = lm - k - 1 }
+            lattice.haar(t, n >> (k as% u32), 1 << (k as% u32))
+            let l1: f32 = spread_of(t, n, b, bias)
+            if l1 < best {
+                best = l1
+                level = k + 1
+            }
+            k = k + 1
+        }
+        var m: i32 = -2 * level
+        if transient != 0 { m = 2 * level }
+        // One bin wide: no finer split exists, so sit half way instead of pulling the decision.
+        if width == 1 && (m == 0 || m == -2 * lm) { m = m - 1 }
+        return m
+    }
+}
+
+fn cost(a: *mut TfAsk, metric: u64, i: i32, sel: i32, flag: i32) -> i32 {
+    unsafe {
+        let want: i32 = 2 * celt_side.tf_entry((*a).lm, 4 * (*a).transient + 2 * sel + flag)
+        return fmem.ldi((*a).importance, i) * fmem.iabs(fmem.ldi(metric, i) - want)
+    }
+}
+
+// Fills `out` with the cheapest path of flags, returns its cost.
+fn walk(a: *mut TfAsk, metric: u64, sel: i32, out: u64) -> i32 {
+    unsafe {
+        let lambda: i32 = (*a).lambda
+        var from0: [i32; 21] = [0; 21]
+        var from1: [i32; 21] = [0; 21]
+        var c0: i32 = cost(a, metric, 0, sel, 0)
+        var c1: i32 = cost(a, metric, 0, sel, 1)
+        if (*a).transient == 0 { c1 = c1 + lambda }
+        var i: i32 = 1
+        while i < energy.NB {
+            let at: usize = i as% usize
+            var n0: i32 = c0
+            var n1: i32 = c1
+            if c0 >= c1 + lambda {
+                n0 = c1 + lambda
+                from0[at] = 1
+            }
+            from1[at] = 1
+            if c0 + lambda < c1 {
+                n1 = c0 + lambda
+                from1[at] = 0
+            }
+            c0 = n0 + cost(a, metric, i, sel, 0)
+            c1 = n1 + cost(a, metric, i, sel, 1)
+            i = i + 1
+        }
+        var flag: i32 = 1
+        if c0 < c1 { flag = 0 }
+        i = energy.NB - 1
+        while i >= 0 {
+            fmem.sti(out, i, flag)
+            if flag == 1 { flag = from1[i as% usize] } else { flag = from0[i as% usize] }
+            i = i - 1
+        }
+        return fmem.imin(c0, c1)
+    }
+}
+
+// Returns tf_select, `out` gets the flag of every band.
+fn tf_choose(a: *mut TfAsk, out: u64) -> i32 {
+    unsafe {
+        var metric: [i32; 21] = [0; 21]
+        let bias: f32 = 0.04 * fmem.fmax(-0.25, 0.5 - (*a).strength)
+        var i: i32 = 0
+        while i < energy.NB {
+            metric[i as% usize] = band_metric(a, i, bias)
+            i = i + 1
+        }
+        let m: u64 = (&metric[0]) as u64
+        let c0: i32 = walk(a, m, 0, out)
+        if (*a).transient == 0 { return 0 }
+        var other: [i32; 21] = [0; 21]
+        if walk(a, m, 1, (&other[0]) as u64) >= c0 { return 0 }
+        fmem.copy(out, (&other[0]) as u64, energy.NB)
+        return 1
+    }
+}
+
+// Sends the flags and turns them into the resolution change of each band, as the decoder will.
+fn tf_write(e: *mut opus.Ec, flags: u64, sel0: i32, transient: i32, lm: i32) {
+    unsafe {
+        var budget: i32 = (*e).storage * 8
+        var logp: i32 = 4
+        if transient != 0 { logp = 2 }
+        var reserved: i32 = 0
+        if lm > 0 && opus.ec_tell(e) + logp + 1 <= budget { reserved = 1 }
+        budget = budget - reserved
+        var curr: i32 = 0
+        var changed: i32 = 0
+        var i: i32 = 0
+        while i < energy.NB {
+            if opus.ec_tell(e) + logp <= budget {
+                range_enc.enc_bit_logp(e, fmem.ldi(flags, i) ^ curr, logp)
+                curr = fmem.ldi(flags, i)
+                changed = changed | curr
+            } else {
+                fmem.sti(flags, i, curr)
+            }
+            logp = 5 - transient
+            i = i + 1
+        }
+        let row: i32 = 4 * transient
+        var sel: i32 = 0
+        if reserved != 0 && celt_side.tf_entry(lm, row + changed) != celt_side.tf_entry(lm, row + 2 + changed) {
+            sel = sel0
+            range_enc.enc_bit_logp(e, sel, 1)
+        }
+        i = 0
+        while i < energy.NB {
+            fmem.sti(flags, i, celt_side.tf_entry(lm, row + 2 * sel + fmem.ldi(flags, i)))
+            i = i + 1
+        }
+    }
+}

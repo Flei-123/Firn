@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: MPL-2.0
+// Sends the shape of every band: splits it (left/right, first/second half) by an angle until the bits for a part fit
+// one pulse vector. The mirror of celt_bands on the encoder's side, without rebuilding the signal.
+import media.audio.opus.opus
+import media.audio.opus.range_enc
+import media.audio.opus.celt
+import media.audio.opus.celt_bands
+import media.audio.opus.celt_fix
+import media.audio.opus.celt_math
+import media.audio.opus.celt_tables
+import media.audio.opusenc.fmem
+import media.audio.opusenc.energy
+import media.audio.opusenc.lattice
+import media.audio.opusenc.stereo
+
+export { Shape, shape_write }
+
+const NB: i32 = 21
+const HALF_PI: i32 = 16384
+
+struct Shape {
+    ec: *mut opus.Ec,
+    table: u64,     // of the pulse index
+    x: u64,
+    y: u64,         // 0 = mono
+    energy: u64,
+    pulses: u64,
+    tf: u64,
+    blocks: i32,    // 1 = one long transform
+    spread: i32,
+    dual: i32,
+    intensity: i32,
+    total: i32,     // 1/8 bits
+    balance: i32,
+    lm: i32,
+    coded: i32,
+    band: i32,
+    left: i32,      // 1/8 bits left in the frame
+    keep_quiet: i32, // the first band of a transient: no noise where a part gets no bits
+}
+
+struct Split {
+    delta: i32,
+    itheta: i32,
+    cost: i32,
+}
+
+fn angle_tilt(itheta: i32, n: i32) -> i32 {
+    if itheta == 0 { return 0 - HALF_PI }
+    if itheta == HALF_PI { return HALF_PI }
+    let mid: i32 = celt_math.bitexact_cos(itheta)
+    let side: i32 = celt_math.bitexact_cos(HALF_PI - itheta)
+    return celt_math.frac_mul16((n - 1) << 7, celt_math.bitexact_log2tan(side, mid))
+}
+
+fn write_angle(e: *mut opus.Ec, q: i32, qn: i32, two: i32, n: i32, blocks: i32) {
+    if two != 0 && n > 2 {
+        // Three times as likely up to 45 degrees as beyond.
+        let x0: i32 = qn / 2
+        var fl: i32 = 3 * q
+        var fh: i32 = 3 * (q + 1)
+        if q > x0 {
+            fl = (q - 1 - x0) + 3 * (x0 + 1)
+            fh = fl + 1
+        }
+        range_enc.enc_encode(e, fl as% u32, fh as% u32, (3 * (x0 + 1) + x0) as% u32)
+        return
+    }
+    if blocks > 1 || two != 0 {
+        range_enc.enc_uint(e, q as% u32, (qn + 1) as% u32)
+        return
+    }
+    let half: i32 = qn >> 1
+    let ft: i32 = (half + 1) * (half + 1)
+    var fs: i32 = q + 1
+    var fl: i32 = (q * (q + 1)) >> 1
+    if q > half {
+        fs = qn + 1 - q
+        fl = ft - (((qn + 1 - q) * (qn + 2 - q)) >> 1)
+    }
+    range_enc.enc_encode(e, fl as% u32, (fl + fs) as% u32, ft as% u32)
+}
+
+// `two`: x and y are channels, not halves. `parts`: blocks before the split. Leaves mid/side (or the one common signal) in x and y.
+fn split(s: *mut Shape, x: u64, y: u64, n: i32, b: i32, parts: i32, lm: i32, two: i32) -> Split {
+    unsafe {
+        let e: *mut opus.Ec = (*s).ec
+        let i: i32 = (*s).band
+        let cap: i32 = (celt_tables.celt_logn(i as% usize) as% i32) + lm * 8
+        var offset: i32 = (cap >> 1) - 4
+        if two != 0 && n == 2 { offset = (cap >> 1) - 16 }
+        var qn: i32 = celt_bands.compute_qn(n, b, offset, cap, two)
+        if two != 0 && i >= (*s).intensity { qn = 1 }
+        let raw: i32 = stereo.split_angle(x, y, two, n)
+        let tell: i32 = opus.ec_tell_frac(e)
+        var itheta: i32 = 0
+        if qn != 1 {
+            var q: i32 = (raw * qn + 8192) >> 14
+            if two == 0 && (*s).keep_quiet != 0 && q > 0 && q < qn {
+                let d: i32 = angle_tilt(q * HALF_PI / qn, n)
+                if d > b { q = qn } else if d < 0 - b { q = 0 }
+            }
+            write_angle(e, q, qn, two, n, parts)
+            itheta = q * HALF_PI / qn
+            if two != 0 && itheta != 0 { stereo.to_mid_side(x, y, n) }
+        }
+        if two != 0 && itheta == 0 {
+            if qn == 1 { write_inversion(s, y, n, raw, b) }
+            stereo.to_one(x, y, n, fmem.ld((*s).energy, i), fmem.ld((*s).energy, NB + i))
+        }
+        return Split { delta: angle_tilt(itheta, n), itheta: itheta, cost: opus.ec_tell_frac(e) - tell }
+    }
+}
+
+fn write_inversion(s: *mut Shape, y: u64, n: i32, raw: i32, b: i32) {
+    unsafe {
+        var inv: i32 = 0
+        if raw > 8192 {
+            inv = 1
+            fmem.scale(y, y, n, -1.0)
+        }
+        if b > 16 && (*s).left > 16 { range_enc.enc_bit_logp((*s).ec, inv, 2) }
+    }
+}
+
+fn write_sign(s: *mut Shape, negative: bool) {
+    unsafe {
+        if (*s).left < 8 { return }
+        var bit: u32 = 0
+        if negative { bit = 1 }
+        range_enc.enc_bits((*s).ec, bit, 1)
+        (*s).left = (*s).left - 8
+    }
+}
+
+struct Halves { mid: i32, side: i32 }
+
+fn share(b: i32, delta: i32) -> Halves {
+    let m: i32 = fmem.imax(0, fmem.imin(b, (b - delta) / 2))
+    return Halves { mid: m, side: b - m }
+}
+
+// Bits the first half left over, beyond what it may waste, go to the second one.
+fn returned(given: i32, before: i32, now: i32, itheta: i32, silent: i32) -> i32 {
+    let rest: i32 = given - (before - now)
+    if rest > 24 && itheta != silent { return rest - 24 }
+    return 0
+}
+
+fn write_part(s: *mut Shape, x: u64, n: i32, b: i32, blocks: i32, lm: i32) {
+    unsafe {
+        let i: i32 = (*s).band
+        let base: usize = celt_tables.celt_cindex(((lm + 1) * NB + i) as% usize) as% usize
+        let most: i32 = celt_tables.celt_cbits(base + (celt_tables.celt_cbits(base) as% usize)) as% i32
+        if lm != -1 && b > most + 12 && n > 2 {
+            write_halves(s, x, n >> 1, b, blocks, lm - 1)
+            return
+        }
+        var q: i32 = celt.celt_bits2pulses(i, lm, b)
+        var used: i32 = celt.celt_pulses2bits(i, lm, q)
+        while (*s).left < used && q > 0 {
+            q = q - 1
+            used = celt.celt_pulses2bits(i, lm, q)
+        }
+        (*s).left = (*s).left - used
+        if q != 0 { lattice.quant_pulses((*s).ec, (*s).table, x, n, celt.celt_get_pulses(q), (*s).spread, blocks) }
+    }
+}
+
+fn write_halves(s: *mut Shape, x: u64, n: i32, b: i32, parts: i32, lm: i32) {
+    unsafe {
+        let y: u64 = fmem.off(x, n)
+        let blocks: i32 = (parts + 1) >> 1
+        let t: Split = split(s, x, y, n, b, parts, lm, 0)
+        var delta: i32 = t.delta
+        // Later blocks hide behind earlier ones, so a quiet part gets more than its energy alone would earn.
+        if parts > 1 && (t.itheta & 16383) != 0 {
+            if t.itheta > 8192 {
+                delta = delta - (delta >> ((4 - lm) as% u32))
+            } else {
+                delta = fmem.imin(0, delta + ((n << 3) >> ((5 - lm) as% u32)))
+            }
+        }
+        let h: Halves = share(b - t.cost, delta)
+        (*s).left = (*s).left - t.cost
+        let before: i32 = (*s).left
+        if h.mid >= h.side {
+            write_part(s, x, n, h.mid, blocks, lm)
+            write_part(s, y, n, h.side + returned(h.mid, before, (*s).left, t.itheta, 0), blocks, lm)
+        } else {
+            write_part(s, y, n, h.side, blocks, lm)
+            write_part(s, x, n, h.mid + returned(h.side, before, (*s).left, t.itheta, HALF_PI), blocks, lm)
+        }
+    }
+}
+
+// Sorts interleaved blocks into one after the other, the way the decoder expects them.
+fn deinterleave(x: u64, n0: i32, stride: i32, ordered: i32) {
+    unsafe {
+        var tmp: [f32; 184] = [0.0; 184]
+        let t: u64 = (&tmp[0]) as u64
+        var i: i32 = 0
+        while i < stride {
+            var to: i32 = i
+            if ordered != 0 { to = celt_bands.hadamard_order(stride, i) }
+            var j: i32 = 0
+            while j < n0 {
+                fmem.st(t, to * n0 + j, fmem.ld(x, j * stride + i))
+                j = j + 1
+            }
+            i = i + 1
+        }
+        fmem.copy(x, t, n0 * stride)
+    }
+}
+
+fn write_mono(s: *mut Shape, x: u64, n: i32, b: i32) {
+    unsafe {
+        if n == 1 {
+            write_sign(s, fmem.ld(x, 0) < 0.0)
+            return
+        }
+        var blocks: i32 = (*s).blocks
+        var per: i32 = n / blocks
+        var tf: i32 = fmem.ldi((*s).tf, (*s).band)
+        let merge: i32 = fmem.imax(0, tf)
+        var ordered: i32 = 0
+        if blocks == 1 { ordered = 1 }
+        var k: i32 = 0
+        while k < merge {
+            lattice.haar(x, n >> (k as% u32), 1 << (k as% u32))
+            k = k + 1
+        }
+        blocks = blocks >> (merge as% u32)
+        per = per << (merge as% u32)
+        while (per & 1) == 0 && tf < 0 {
+            lattice.haar(x, per, blocks)
+            blocks = blocks << 1
+            per = per >> 1
+            tf = tf + 1
+        }
+        if blocks > 1 { deinterleave(x, per >> (merge as% u32), blocks << (merge as% u32), ordered) }
+        write_part(s, x, n, b, blocks, (*s).lm)
+    }
+}
+
+// Two values per channel: the side is orthogonal to the mid, so one bit says all of it.
+fn write_pair(s: *mut Shape, x: u64, y: u64, b: i32, t: *mut Split) {
+    unsafe {
+        var side: i32 = 0
+        if (*t).itheta != 0 && (*t).itheta != HALF_PI { side = 8 }
+        (*s).left = (*s).left - (*t).cost - side
+        var a: u64 = x
+        var c: u64 = y
+        if (*t).itheta > 8192 {
+            a = y
+            c = x
+        }
+        if side != 0 {
+            var bit: u32 = 0
+            if fmem.ld(a, 0) * fmem.ld(c, 1) - fmem.ld(a, 1) * fmem.ld(c, 0) < 0.0 { bit = 1 }
+            range_enc.enc_bits((*s).ec, bit, 1)
+        }
+        write_mono(s, a, 2, b - (*t).cost - side)
+    }
+}
+
+fn write_stereo(s: *mut Shape, x: u64, y: u64, n: i32, b: i32) {
+    unsafe {
+        if n == 1 {
+            write_sign(s, fmem.ld(x, 0) < 0.0)
+            write_sign(s, fmem.ld(y, 0) < 0.0)
+            return
+        }
+        var t: Split = split(s, x, y, n, b, (*s).blocks, (*s).lm, 1)
+        if n == 2 {
+            write_pair(s, x, y, b, &t)
+            return
+        }
+        let h: Halves = share(b - t.cost, t.delta)
+        (*s).left = (*s).left - t.cost
+        let before: i32 = (*s).left
+        if h.mid >= h.side {
+            write_mono(s, x, n, h.mid)
+            write_mono(s, y, n, h.side + returned(h.mid, before, (*s).left, t.itheta, 0))
+        } else {
+            write_mono(s, y, n, h.side)
+            write_mono(s, x, n, h.mid + returned(h.side, before, (*s).left, t.itheta, HALF_PI))
+        }
+    }
+}
+
+fn band_bits(s: *mut Shape, i: i32) -> i32 {
+    unsafe {
+        if i >= (*s).coded { return 0 }
+        let share: i32 = celt_fix.celt_sudiv((*s).balance, fmem.imin(3, (*s).coded - i))
+        let want: i32 = fmem.imin((*s).left + 1, fmem.ldi((*s).pulses, i) + share)
+        return fmem.imax(0, fmem.imin(16383, want))
+    }
+}
+
+fn shape_write(s: *mut Shape) {
+    unsafe {
+        let lm: u32 = (*s).lm as% u32
+        var i: i32 = 0
+        while i < NB {
+            let from: i32 = energy.eb(i) << lm
+            let n: i32 = (energy.eb(i + 1) << lm) - from
+            let tell: i32 = opus.ec_tell_frac((*s).ec)
+            if i > 0 { (*s).balance = (*s).balance - tell }
+            (*s).left = (*s).total - tell - 1
+            (*s).band = i
+            let b: i32 = band_bits(s, i)
+            let x: u64 = fmem.off((*s).x, from)
+            let y: u64 = fmem.off((*s).y, from)
+            if (*s).y == 0 {
+                write_mono(s, x, n, b)
+            } else if (*s).dual != 0 && i < (*s).intensity {
+                write_mono(s, x, n, b / 2)
+                write_mono(s, y, n, b / 2)
+            } else {
+                write_stereo(s, x, y, n, b)
+            }
+            (*s).balance = (*s).balance + fmem.ldi((*s).pulses, i) + tell
+            (*s).keep_quiet = 0
+            i = i + 1
+        }
+    }
+}

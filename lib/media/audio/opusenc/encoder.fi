@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: MPL-2.0
+// Opus encoder for live sound: 48 kHz, one or two channels, 5, 10 or 20 ms per packet, full bandwidth.
+//
+//     var enc: encoder.OpusEnc = encoder.opus_enc_open(2, 960, 128000)
+//     let n: i32 = encoder.opus_encode(&enc, pcm, out, 1276)   // 960 frames of f32, interleaved -> one packet
+//     encoder.opus_enc_close(&enc)
+//
+// Only the CELT layer, which is what Opus itself uses for music and system sound from about 64 kbit/s up. The
+// signal comes out PRE_SKIP frames later than it went in.
+import std.rt
+import media.audio.opus.opus
+import media.audio.opus.range_enc
+import media.audio.opus.celt
+import media.audio.opus.celt_side
+import media.audio.opusenc.boost
+import media.audio.opusenc.energy
+import media.audio.opusenc.fmem
+import media.audio.opusenc.input
+import media.audio.opusenc.lattice
+import media.audio.opusenc.mdct
+import media.audio.opusenc.pitch
+import media.audio.opusenc.prefilter
+import media.audio.opusenc.rate
+import media.audio.opusenc.shape
+import media.audio.opusenc.spread
+import media.audio.opusenc.stereo
+import media.audio.opusenc.tf
+import media.audio.opusenc.transient
+
+export { OpusEnc, opus_enc_open, opus_enc_close, opus_encode, opus_enc_set_bitrate, opus_enc_final_range, PRE_SKIP, MAX_PACKET, ENC_E_ARG, ENC_E_SPACE }
+
+const NB: i32 = 21
+const PRE_SKIP: i32 = 120
+const MAX_PACKET: i32 = 1276
+const ENC_E_ARG: i32 = -1
+const ENC_E_SPACE: i32 = -2
+const MAX_FRAME: i32 = 960
+// Values per buffer, for two channels.
+const INPUT_LEN: i32 = 2 * (MAX_FRAME + 120)
+const SPECTRUM_LEN: i32 = 2 * MAX_FRAME
+const HISTORY_LEN: i32 = 2 * 1024
+const PRE_LEN: i32 = 2 * (1024 + MAX_FRAME)
+const TOTAL: i32 = INPUT_LEN + 2 * SPECTRUM_LEN + HISTORY_LEN + PRE_LEN + 240
+
+struct OpusEnc {
+    channels: i32,
+    frame: i32,
+    lm: i32,
+    transform: mdct.Mdct,
+    pulses: u64,        // table of the pulse index
+    mem: u64,
+    input: u64,
+    freq: u64,
+    x: u64,
+    history: u64,       // for the pitch filter
+    pre: u64,           // its scratch
+    tail: u64,          // the filtered end of the last frame
+    old: [f32; 42],     // band levels as the decoder has them
+    miss: [f32; 42],   // and how far they are off
+    front: input.Front,
+    comb: prefilter.Comb,
+    spreader: spread.Spreader,
+    rate: rate.Rate,
+    intensity: i32,
+    coded: i32,
+    saving: f32,
+    attacks: i32,       // in a row
+    range: u32,
+}
+
+fn opus_enc_open(channels: i32, frame: i32, bitrate: i32) -> OpusEnc {
+    var lm: i32 = 3
+    if frame == 240 { lm = 1 }
+    if frame == 480 { lm = 2 }
+    let mem: u64 = rt.heap_alloc((TOTAL * 4) as% usize)
+    fmem.clear(mem, TOTAL)
+    let freq: u64 = fmem.off(mem, INPUT_LEN)
+    let x: u64 = fmem.off(freq, SPECTRUM_LEN)
+    let history: u64 = fmem.off(x, SPECTRUM_LEN)
+    let pre: u64 = fmem.off(history, HISTORY_LEN)
+    return OpusEnc { channels: channels, frame: frame, lm: lm, transform: mdct.mdct_new(), pulses: lattice.lattice_new(), mem: mem,
+        input: mem, freq: freq, x: x, history: history, pre: pre, tail: fmem.off(pre, PRE_LEN), old: [0.0; 42], miss: [0.0; 42],
+        front: input.front_new(), comb: prefilter.comb_new(), spreader: spread.spreader_new(), rate: rate.rate_new(bitrate, frame),
+        intensity: 0, coded: 0, saving: 0.0, attacks: 0, range: 0 }
+}
+
+fn opus_enc_close(s: *mut OpusEnc) {
+    unsafe {
+        if (*s).mem == 0 { return }
+        mdct.mdct_free(&(*s).transform)
+        lattice.lattice_free((*s).pulses)
+        rt.heap_free((*s).mem, (TOTAL * 4) as% usize)
+        (*s).mem = 0
+    }
+}
+
+// Takes effect with the next packet.
+fn opus_enc_set_bitrate(s: *mut OpusEnc, bitrate: i32) {
+    unsafe {
+        let fresh: rate.Rate = rate.rate_new(bitrate, (*s).frame)
+        (*s).rate.per_frame = fresh.per_frame
+        (*s).rate.bitrate = bitrate
+    }
+}
+
+// State of the range coder after the last packet; a decoder that got the packet right has the same.
+fn opus_enc_final_range(s: *mut OpusEnc) -> u32 { unsafe { return (*s).range } }
+
+// Everything about one frame that more than one step needs.
+struct Look {
+    transient: i32,
+    attack: transient.Attack,
+    energy: [f32; 42],
+    level: [f32; 42],
+    level_long: [f32; 42],
+    offsets: [i32; 21],
+    importance: [i32; 21],
+    weight: [i32; 21],
+    tf: [i32; 21],
+    cap: [i32; 21],
+}
+
+fn transform(s: *mut OpusEnc, short: i32) {
+    unsafe {
+        let n: i32 = (*s).frame
+        var c: i32 = 0
+        while c < (*s).channels {
+            let input: u64 = fmem.off((*s).input, c * (n + mdct.OVERLAP))
+            let out: u64 = fmem.off((*s).freq, c * n)
+            var blocks: i32 = 1
+            if short != 0 { blocks = 1 << ((*s).lm as% u32) }
+            var b: i32 = 0
+            while short != 0 && b < blocks {
+                mdct.mdct_forward(&(*s).transform, fmem.off(input, 120 * b), fmem.off(out, b), 3, blocks)
+                b = b + 1
+            }
+            if short == 0 { mdct.mdct_forward(&(*s).transform, input, out, 3 - (*s).lm, 1) }
+            c = c + 1
+        }
+    }
+}
+
+fn measure(s: *mut OpusEnc, k: *mut Look, short: i32) {
+    unsafe {
+        transform(s, short)
+        energy.band_energies((*s).freq, (&(*k).energy[0]) as u64, (*s).channels, (*s).lm)
+        energy.band_levels((&(*k).energy[0]) as u64, (&(*k).level[0]) as u64, (*s).channels)
+    }
+}
+
+// A long transform collects sqrt(2^lm) times the amplitude of a short one.
+fn keep_long_levels(s: *mut OpusEnc, k: *mut Look, lift: f32) {
+    unsafe {
+        var i: i32 = 0
+        while i < 2 * NB {
+            (*k).level_long[i as% usize] = (*k).level[i as% usize] + lift
+            i = i + 1
+        }
+    }
+}
+
+// Transforms with the block length that fits, leaves spectrum, energies and levels.
+fn analyse(s: *mut OpusEnc, k: *mut Look, may_be_short: i32) {
+    unsafe {
+        let lift: f32 = 0.5 * ((*s).lm as f32)
+        (*k).attack = transient.find_attack((*s).input, (*s).frame + mdct.OVERLAP, (*s).channels)
+        (*k).transient = (*k).attack.on & may_be_short
+        measure(s, k, 0)
+        if (*k).transient == 0 && may_be_short != 0 {
+            keep_long_levels(s, k, 0.0)
+            if transient.sudden_rise((&(*k).level[0]) as u64, (&(*s).old[0]) as u64, (*s).channels) != 0 {
+                (*k).transient = 1
+                (*k).attack.strength = 0.2
+            }
+        }
+        if (*k).transient != 0 {
+            keep_long_levels(s, k, lift)
+            measure(s, k, 1)
+        }
+    }
+}
+
+fn louder_than_usual(s: *mut OpusEnc, k: *mut Look) -> f32 {
+    unsafe {
+        let level: u64 = (&(*k).level[0]) as u64
+        let lift: f32 = 0.5 * (((*s).lm * (*k).transient) as f32)
+        var follow: f32 = -10.0
+        var sum: f32 = 0.0
+        var i: i32 = 0
+        while i < NB {
+            follow = fmem.fmax(follow - 1.0, fmem.ld(level, i) - lift)
+            if (*s).channels == 2 { follow = fmem.fmax(follow, fmem.ld(level, NB + i) - lift) }
+            sum = sum + follow
+            i = i + 1
+        }
+        let d: f32 = fmem.fmin(3.0, fmem.fmax(-1.5, sum / (NB as f32) - (*s).rate.loudness))
+        (*s).rate.loudness = (*s).rate.loudness + 0.02 * d
+        return d
+    }
+}
+
+fn choose_tf(s: *mut OpusEnc, k: *mut Look, bytes: i32) -> i32 {
+    unsafe {
+        var ask: tf.TfAsk = tf.TfAsk { x: fmem.off((*s).x, (*k).attack.chan * (*s).frame), lm: (*s).lm, transient: (*k).transient,
+            strength: (*k).attack.strength, lambda: fmem.imax(80, 20480 / fmem.imax(1, bytes) + 2), importance: (&(*k).importance[0]) as u64 }
+        return tf.tf_choose(&ask, (&(*k).tf[0]) as u64)
+    }
+}
+
+// A constant miss in a steady band is less audible than one that flickers: lean towards the last one.
+fn steady_levels(s: *mut OpusEnc, k: *mut Look) {
+    unsafe {
+        var i: i32 = 0
+        while i < (*s).channels * NB {
+            let at: usize = i as% usize
+            if fmem.fabs((*k).level[at] - (*s).old[at]) < 2.0 { (*k).level[at] = (*k).level[at] - 0.25 * (*s).miss[at] }
+            i = i + 1
+        }
+    }
+}
+
+fn write_spread(s: *mut OpusEnc, e: *mut opus.Ec, k: *mut Look, pitched: i32, room: i32) {
+    unsafe {
+        if opus.ec_tell(e) + 4 > (*e).storage * 8 { return }
+        if (*k).transient != 0 || room < 10 * (*s).channels {
+            (*s).spreader.choice = 2
+        } else {
+            spread.spread_choose(&(*s).spreader, (*s).x, (*s).channels, (*s).lm, (&(*k).weight[0]) as u64, pitched)
+        }
+        range_enc.enc_icdf(e, (*s).spreader.choice, celt_side.spread_icdf(), 5)
+    }
+}
+
+fn write_trim(s: *mut OpusEnc, e: *mut opus.Ec, k: *mut Look, total: i32, kbit: i32) -> i32 {
+    unsafe {
+        if opus.ec_tell_frac(e) + 48 > total { return 5 }
+        let t: stereo.Trim = stereo.choose_trim((*s).x, fmem.off((*s).x, (*s).frame), (&(*k).level[0]) as u64, (*s).channels, (*s).lm,
+            (*s).saving, (*k).attack.strength, (*s).intensity, kbit)
+        (*s).saving = t.saving
+        range_enc.enc_icdf(e, t.index, celt_side.trim_icdf(), 7)
+        return t.index
+    }
+}
+
+struct Plan {
+    trim: i32,
+    dual: i32,
+    fine: [i32; 21],
+    priority: [i32; 21],
+    pulses: [i32; 21],
+}
+
+fn write_shape(s: *mut OpusEnc, e: *mut opus.Ec, k: *mut Look, p: *mut Plan) {
+    unsafe {
+        let bytes: i32 = (*e).storage
+        let old: u64 = (&(*s).old[0]) as u64
+        let miss: u64 = (&(*s).miss[0]) as u64
+        var bits: i32 = (bytes << 6) - opus.ec_tell_frac(e) - 1
+        // One bit for the decoder's repair of blocks that got no pulse.
+        var repair: i32 = 0
+        if (*k).transient != 0 && (*s).lm >= 2 && bits >= ((*s).lm + 2) << 3 { repair = 8 }
+        bits = bits - repair
+        var balance: i32 = 0
+        let coded: i32 = celt.celt_compute_allocation(e, 0, NB, (&(*k).offsets[0]) as u64, (&(*k).cap[0]) as u64, (*p).trim, &(*s).intensity, &(*p).dual,
+            bits, &balance, (&(*p).pulses[0]) as u64, (&(*p).fine[0]) as u64, (&(*p).priority[0]) as u64, (*s).channels, (*s).lm, (*s).coded)
+        if (*s).coded == 0 { (*s).coded = coded }
+        (*s).coded = fmem.imin((*s).coded + 1, fmem.imax((*s).coded - 1, coded))
+        energy.quant_fine(e, old, miss, (&(*p).fine[0]) as u64, (*s).channels)
+        var blocks: i32 = 1
+        if (*k).transient != 0 { blocks = 1 << ((*s).lm as% u32) }
+        var y: u64 = 0
+        if (*s).channels == 2 { y = fmem.off((*s).x, (*s).frame) }
+        var w: shape.Shape = shape.Shape { ec: e, table: (*s).pulses, x: (*s).x, y: y, energy: (&(*k).energy[0]) as u64,
+            pulses: (&(*p).pulses[0]) as u64, tf: (&(*k).tf[0]) as u64, blocks: blocks, spread: (*s).spreader.choice, dual: (*p).dual,
+            intensity: (*s).intensity, total: (bytes << 6) - repair, balance: balance, lm: (*s).lm, coded: coded, band: 0, left: 0,
+            keep_quiet: (*k).transient }
+        shape.shape_write(&w)
+        if repair != 0 {
+            var on: u32 = 0
+            if (*s).attacks < 2 { on = 1 }
+            range_enc.enc_bits(e, on, 1)
+        }
+        energy.quant_final(e, old, miss, (&(*p).fine[0]) as u64, (&(*p).priority[0]) as u64, bytes * 8 - opus.ec_tell(e), (*s).channels)
+    }
+}
+
+fn finish(s: *mut OpusEnc, k: *mut Look, silent: i32) {
+    unsafe {
+        var i: i32 = 0
+        while i < 2 * NB {
+            let at: usize = i as% usize
+            (*s).miss[at] = fmem.fmax(-0.5, fmem.fmin(0.5, (*s).miss[at]))
+            if silent != 0 { (*s).old[at] = -28.0 }
+            i = i + 1
+        }
+        if (*k).transient != 0 { (*s).attacks = (*s).attacks + 1 } else { (*s).attacks = 0 }
+    }
+}
+
+// Rate the thresholds are made for: 20 ms packets, the side information of shorter ones taken off.
+fn comparable_rate(s: *mut OpusEnc, bytes: i32) -> i32 {
+    unsafe {
+        let extra: i32 = (40 * (*s).channels + 20) * ((400 >> ((*s).lm as% u32)) - 50)
+        return fmem.imin((bytes * 400) << ((3 - (*s).lm) as% u32), (*s).rate.bitrate) - extra
+    }
+}
+
+fn encode_celt(s: *mut OpusEnc, e: *mut opus.Ec, silent: i32) {
+    unsafe {
+        let chans: i32 = (*s).channels
+        let room: i32 = (*e).storage
+        let average: i32 = (*s).rate.per_frame >> 6
+        let kbit: i32 = comparable_rate(s, room)
+        range_enc.enc_bit_logp(e, silent, 15)
+        if silent != 0 {
+            range_enc.enc_shrink(e, 2)
+            (*e).nbits_total = (*e).nbits_total + 16 - opus.ec_tell(e)
+        }
+        var filter: i32 = 0
+        if room > 12 * chans && silent == 0 { filter = 1 }
+        var comb: prefilter.CombChoice = prefilter.comb_run(&(*s).comb, (*s).input, (*s).tail, (*s).history, (*s).pre, (*s).frame, chans,
+            (*s).spreader.tapset, room, filter, mdct.mdct_window(&(*s).transform))
+        if silent == 0 { prefilter.comb_write(e, &comb) }
+
+        var k: Look = Look { transient: 0, attack: transient.Attack { on: 0, strength: 0.0, chan: 0 }, energy: [0.0; 42], level: [0.0; 42],
+            level_long: [0.0; 42], offsets: [0; 21], importance: [0; 21], weight: [0; 21], tf: [0; 21], cap: [0; 21] }
+        var short_ok: i32 = 0
+        if opus.ec_tell(e) + 3 <= (*e).storage * 8 { short_ok = 1 }
+        analyse(s, &k, short_ok)
+        if short_ok != 0 { range_enc.enc_bit_logp(e, k.transient, 3) }
+        let louder: f32 = louder_than_usual(s, &k)
+        energy.normalise((*s).freq, (*s).x, (&k.energy[0]) as u64, chans, (*s).lm)
+        var ask: boost.BoostAsk = boost.BoostAsk { level: (&k.level[0]) as u64, level_long: (&k.level_long[0]) as u64, chans: chans,
+            lm: (*s).lm, transient: k.transient, bytes: average }
+        let extra: boost.Boost = boost.boost_choose(&ask, (&k.offsets[0]) as u64, (&k.importance[0]) as u64, (&k.weight[0]) as u64)
+        let sel: i32 = choose_tf(s, &k, average)
+        steady_levels(s, &k)
+        energy.quant_coarse(e, (&k.level[0]) as u64, (&(*s).old[0]) as u64, (&(*s).miss[0]) as u64, (*e).storage * 8, chans, (*s).lm, room)
+        tf.tf_write(e, (&k.tf[0]) as u64, sel, k.transient, (*s).lm)
+        write_spread(s, e, &k, comb.on & (1 - k.transient), room)
+        celt_side.init_caps((&k.cap[0]) as u64, (*s).lm, chans)
+        let total: i32 = (*e).storage << 6
+        let granted: i32 = boost.boost_write(e, (&k.offsets[0]) as u64, (&k.cap[0]) as u64, total, chans, (*s).lm)
+        var plan: Plan = Plan { trim: 5, dual: 0, fine: [0; 21], priority: [0; 21], pulses: [0; 21] }
+        if chans == 2 {
+            plan.dual = stereo.prefer_dual((*s).x, fmem.off((*s).x, (*s).frame), (*s).lm)
+            (*s).intensity = stereo.intensity_start(kbit / 1000, (*s).intensity)
+        }
+        plan.trim = write_trim(s, e, &k, total - granted, kbit)
+        var look: rate.FrameLook = rate.FrameLook { chans: chans, lm: (*s).lm, coded: (*s).coded, intensity: (*s).intensity, saving: (*s).saving,
+            boost: extra.bits, attack: k.attack.strength, depth: extra.depth, louder: louder, silent: silent }
+        let most: i32 = fmem.imin((*e).storage, 1275 >> ((3 - (*s).lm) as% u32))
+        range_enc.enc_shrink(e, rate.rate_frame(&(*s).rate, &look, opus.ec_tell_frac(e), granted, most))
+        write_shape(s, e, &k, &plan)
+        finish(s, &k, silent)
+    }
+}
+
+// pcm: `frame` frames of interleaved f32, 1.0 = full scale. Returns the length of the packet or ENC_E_*.
+fn opus_encode(s: *mut OpusEnc, pcm: u64, out: u64, capacity: i32) -> i32 {
+    unsafe {
+        if (*s).channels < 1 || (*s).channels > 2 || (240 << (((*s).lm - 1) as% u32)) != (*s).frame || pcm == 0 { return ENC_E_ARG }
+        let room: i32 = rate.rate_limit(&(*s).rate, fmem.imin(capacity, MAX_PACKET) - 1)
+        if room < 2 || capacity < 3 { return ENC_E_SPACE }
+        let silent: i32 = input.front_take(&(*s).front, pcm, (*s).input, (*s).frame, (*s).channels)
+        *(out as *mut u8) = (((28 + (*s).lm) << 3) | (((*s).channels - 1) << 2)) as% u8
+        var e: opus.Ec = opus.ec_new()
+        range_enc.enc_init(&e, out +% 1, room)
+        encode_celt(s, &e, silent)
+        (*s).range = e.rng
+        range_enc.enc_done(&e)
+        if e.err != 0 { return ENC_E_SPACE }
+        return e.storage + 1
+    }
+}

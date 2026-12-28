@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MPL-2.0
+// Decides whether a frame needs short blocks: an attack that long blocks would smear backwards in time.
+import std.math
+import media.audio.opusenc.fmem
+
+export { Attack, find_attack, sudden_rise }
+
+const NB: i32 = 21
+const MAX_LEN: i32 = 1080
+
+struct Attack {
+    on: i32,
+    strength: f32, // 0 .. 1, steers bit rate and resolution
+    chan: i32,     // the channel it was found in
+}
+
+// 6 * 64 / x
+static INVERSE: [u8; 128] = [
+    255, 255, 156, 110, 86, 70, 59, 51, 45, 40, 37, 33, 31, 28, 26, 25,
+    23, 22, 21, 20, 19, 18, 17, 16, 16, 15, 15, 14, 13, 13, 12, 12,
+    12, 12, 11, 11, 11, 10, 10, 10, 9, 9, 9, 9, 9, 9, 8, 8,
+    8, 8, 8, 7, 7, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2,
+]
+
+// (1 - 2 z^-1 + z^-2) / (1 - z^-1 + 0.5 z^-2)
+fn highpass(x: u64, y: u64, n: i32) {
+    var m0: f32 = 0.0
+    var m1: f32 = 0.0
+    var i: i32 = 0
+    while i < n {
+        let v: f32 = fmem.ld(x, i)
+        let old: f32 = m0
+        fmem.st(y, i, m0 + v)
+        m0 = m0 - v + 0.5 * m1
+        m1 = v - old
+        i = i + 1
+    }
+    fmem.clear(y, 12) // the filter starts without memory
+}
+
+// Turns the pairs of `y` into the masking threshold at each of them; returns the energy to compare it with.
+fn mask(y: u64, half: i32) -> f32 {
+    var mean: f32 = 0.0
+    var m: f32 = 0.0
+    var i: i32 = 0
+    while i < half {
+        let a: f32 = fmem.ld(y, 2 * i)
+        let b: f32 = fmem.ld(y, 2 * i + 1)
+        let e: f32 = a * a + b * b
+        mean = mean + e
+        m = e + 0.9375 * m
+        fmem.st(y, i, 0.0625 * m)
+        i = i + 1
+    }
+    m = 0.0
+    var top: f32 = 0.0
+    i = half - 1
+    while i >= 0 {
+        m = fmem.ld(y, i) + 0.875 * m
+        fmem.st(y, i, 0.125 * m)
+        top = fmem.fmax(top, 0.125 * m)
+        i = i - 1
+    }
+    return math.sqrt32(mean * top * 0.5 * (half as f32))
+}
+
+fn unmasked(x: u64, tmp: u64, n: i32) -> i32 {
+    unsafe {
+        let half: i32 = n / 2
+        highpass(x, tmp, n)
+        let mean: f32 = mask(tmp, half)
+        let norm: f32 = 64.0 * (half as f32) / (0.000000000000001 + mean)
+        var sum: i32 = 0
+        var i: i32 = 12
+        while i < half - 5 {
+            let v: f32 = fmem.fmin(127.0, norm * (fmem.ld(tmp, i) + 0.000000000000001))
+            sum = sum + (INVERSE[(v as i32) as% usize] as% i32)
+            i = i + 4
+        }
+        return 64 * sum * 4 / (6 * (half - 17))
+    }
+}
+
+fn find_attack(input: u64, n: i32, chans: i32) -> Attack {
+    unsafe {
+        var tmp: [f32; 1080] = [0.0; 1080]
+        var a: Attack = Attack { on: 0, strength: 0.0, chan: 0 }
+        var metric: i32 = 0
+        var c: i32 = 0
+        while c < chans {
+            let u: i32 = unmasked(fmem.off(input, c * n), (&tmp[0]) as u64, n)
+            if u > metric {
+                metric = u
+                a.chan = c
+            }
+            c = c + 1
+        }
+        if metric > 200 { a.on = 1 }
+        let peak: f32 = fmem.fmax(0.0, math.sqrt32(27.0 * (metric as f32)) - 42.0)
+        a.strength = math.sqrt32(fmem.fmax(0.0, 0.0069 * fmem.fmin(163.0, peak) - 0.139))
+        return a
+    }
+}
+
+// The second look, on band energies: a rise of 6 dB over the (spread) last frame on average.
+fn sudden_rise(new: u64, old: u64, chans: i32) -> i32 {
+    unsafe {
+        var spread: [f32; 21] = [0.0; 21]
+        let s: u64 = (&spread[0]) as u64
+        var i: i32 = 0
+        while i < NB {
+            var v: f32 = fmem.ld(old, i)
+            if chans == 2 { v = fmem.fmax(v, fmem.ld(old, NB + i)) }
+            if i > 0 { v = fmem.fmax(v, fmem.ld(s, i - 1) - 1.0) }
+            fmem.st(s, i, v)
+            i = i + 1
+        }
+        i = NB - 2
+        while i >= 0 {
+            fmem.st(s, i, fmem.fmax(fmem.ld(s, i), fmem.ld(s, i + 1) - 1.0))
+            i = i - 1
+        }
+        var sum: f32 = 0.0
+        i = 2
+        while i < NB - 1 {
+            var c: i32 = 0
+            while c < chans {
+                sum = sum + fmem.fmax(0.0, fmem.fmax(0.0, fmem.ld(new, c * NB + i)) - fmem.fmax(0.0, fmem.ld(s, i)))
+                c = c + 1
+            }
+            i = i + 1
+        }
+        if sum > ((chans * (NB - 3)) as f32) { return 1 }
+        return 0
+    }
+}

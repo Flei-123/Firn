@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MPL-2.0
+// From interleaved samples to one planar, pre-emphasised signal per channel.
+import media.audio.opusenc.fmem
+import media.audio.opusenc.mdct
+
+export { Front, front_new, front_take }
+
+const FULL_SCALE: f32 = 32768.0
+const EMPHASIS: f32 = 0.8500061035
+// Removes a constant offset: first-order high-pass at 3 Hz.
+const DC_STEP: f32 = 0.00039375
+const QUIET: f32 = 0.000000059604645 // 2^-24
+
+struct Front {
+    offset: [f32; 2],
+    last: [f32; 2],
+    tail_peak: f32,
+}
+
+fn front_new() -> Front { return Front { offset: [0.0; 2], last: [0.0; 2], tail_peak: 0.0 } }
+
+// A single NaN or infinity would stay in the filters forever.
+fn clean(v: f32) -> f32 {
+    if v > -64.0 && v < 64.0 { return v }
+    return 0.0
+}
+
+fn take_channel(f: *mut Front, pcm: u64, out: u64, n: i32, chans: i32, c: i32) {
+    unsafe {
+        let at: usize = c as% usize
+        var offset: f32 = (*f).offset[at]
+        var last: f32 = (*f).last[at]
+        var i: i32 = 0
+        while i < n {
+            let v: f32 = clean(fmem.ld(pcm, i * chans + c))
+            let x: f32 = FULL_SCALE * (v - offset)
+            offset = offset + DC_STEP * (v - offset) + 0.000000000000001
+            fmem.st(out, i, x - last)
+            last = EMPHASIS * x
+            i = i + 1
+        }
+        (*f).offset[at] = offset
+        (*f).last[at] = last
+    }
+}
+
+// Writes `n` new values behind the first OVERLAP of every channel. Returns 1 when the whole window is silent.
+fn front_take(f: *mut Front, pcm: u64, input: u64, n: i32, chans: i32) -> i32 {
+    unsafe {
+        var c: i32 = 0
+        while c < chans {
+            take_channel(f, pcm, fmem.off(input, c * (n + mdct.OVERLAP) + mdct.OVERLAP), n, chans, c)
+            c = c + 1
+        }
+        let start: i32 = chans * (n - mdct.OVERLAP)
+        let peak: f32 = fmem.fmax((*f).tail_peak, fmem.max_abs(pcm, start))
+        (*f).tail_peak = fmem.max_abs(fmem.off(pcm, start), chans * mdct.OVERLAP)
+        if fmem.fmax(peak, (*f).tail_peak) <= QUIET { return 1 }
+        return 0
+    }
+}

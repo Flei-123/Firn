@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: MPL-2.0
+// Which bands stick out of their surroundings and get extra bits, and how much each band counts for the
+// decisions on resolution and spreading.
+import std.math
+import media.audio.opus.opus
+import media.audio.opus.range_enc
+import media.audio.opus.celt_tables
+import media.audio.opusenc.fmem
+import media.audio.opusenc.energy
+
+export { Boost, boost_choose, boost_write, BoostAsk }
+
+const NB: i32 = 21
+// The input is float, taken as 24 bits deep.
+const DEPTH: f32 = -15.0
+
+struct BoostAsk {
+    level: u64,     // band levels of this frame
+    level_long: u64, // the same, measured with the long transform
+    chans: i32,
+    lm: i32,
+    transient: i32,
+    bytes: i32,     // of an average frame
+}
+
+struct Boost {
+    bits: i32,      // total, in 1/8 bits
+    depth: f32,     // loudest band over the noise floor
+}
+
+fn noise_floor(out: u64) {
+    var i: i32 = 0
+    while i < NB {
+        let mean: f32 = (celt_tables.celt_emeans(i as% usize) as f32) / 16.0
+        let logn: f32 = celt_tables.celt_logn(i as% usize) as f32
+        fmem.st(out, i, 0.0625 * logn + 0.5 + DEPTH - mean + 0.0062 * (((i + 5) * (i + 5)) as f32))
+        i = i + 1
+    }
+}
+
+fn over_floor(a: *mut BoostAsk, floor: u64, out: u64) -> f32 {
+    unsafe {
+        var depth: f32 = -31.9
+        var i: i32 = 0
+        while i < NB {
+            var v: f32 = fmem.ld((*a).level, i)
+            if (*a).chans == 2 { v = fmem.fmax(v, fmem.ld((*a).level, NB + i)) }
+            fmem.st(out, i, v - fmem.ld(floor, i))
+            depth = fmem.fmax(depth, fmem.ld(out, i))
+            i = i + 1
+        }
+        return depth
+    }
+}
+
+// A simple masking curve; a band far below it does not matter for the spreading decision.
+fn weigh(sig: u64, depth: f32, weight: u64) {
+    unsafe {
+        var mask: [f32; 21] = [0.0; 21]
+        let m: u64 = (&mask[0]) as u64
+        fmem.copy(m, sig, NB)
+        var i: i32 = 1
+        while i < NB {
+            fmem.st(m, i, fmem.fmax(fmem.ld(m, i), fmem.ld(m, i - 1) - 2.0))
+            i = i + 1
+        }
+        i = NB - 2
+        while i >= 0 {
+            fmem.st(m, i, fmem.fmax(fmem.ld(m, i), fmem.ld(m, i + 1) - 3.0))
+            i = i - 1
+        }
+        i = 0
+        while i < NB {
+            let smr: f32 = fmem.ld(sig, i) - fmem.fmax(fmem.fmax(0.0, depth - 12.0), fmem.ld(m, i))
+            let shift: i32 = fmem.imin(5, fmem.imax(0, 0 - fmem.round_down(0.5 + smr)))
+            fmem.sti(weight, i, 32 >> (shift as% u32))
+            i = i + 1
+        }
+    }
+}
+
+fn median3(p: u64) -> f32 {
+    let a: f32 = fmem.ld(p, 0)
+    let b: f32 = fmem.ld(p, 1)
+    let c: f32 = fmem.ld(p, 2)
+    return fmem.fmax(fmem.fmin(a, b), fmem.fmin(fmem.fmax(a, b), c))
+}
+
+fn median5(p: u64) -> f32 {
+    let a: f32 = fmem.ld(p, 0)
+    let b: f32 = fmem.ld(p, 1)
+    let c: f32 = fmem.ld(p, 3)
+    let d: f32 = fmem.ld(p, 4)
+    // Without the largest and the smallest of the four, the median of the remaining three.
+    let lo: f32 = fmem.fmax(fmem.fmin(a, b), fmem.fmin(c, d))
+    let hi: f32 = fmem.fmin(fmem.fmax(a, b), fmem.fmax(c, d))
+    let mid: f32 = fmem.ld(p, 2)
+    return fmem.fmax(fmem.fmin(lo, hi), fmem.fmin(fmem.fmax(lo, hi), mid))
+}
+
+// The level a band would have if it followed its neighbours.
+fn follow(a: *mut BoostAsk, c: i32, floor: u64, f: u64) {
+    unsafe {
+        var lev: [f32; 21] = [0.0; 21]
+        let l: u64 = (&lev[0]) as u64
+        fmem.copy(l, fmem.off((*a).level_long, c * NB), NB)
+        var last: i32 = 0
+        fmem.st(f, 0, fmem.ld(l, 0))
+        var i: i32 = 1
+        while i < NB {
+            // Beyond the last rise the spectrum only falls, as in a band-limited signal: nothing to compare with.
+            if fmem.ld(l, i) > fmem.ld(l, i - 1) + 0.5 { last = i }
+            fmem.st(f, i, fmem.fmin(fmem.ld(f, i - 1) + 1.5, fmem.ld(l, i)))
+            i = i + 1
+        }
+        i = last - 1
+        while i >= 0 {
+            fmem.st(f, i, fmem.fmin(fmem.ld(f, i), fmem.fmin(fmem.ld(f, i + 1) + 2.0, fmem.ld(l, i))))
+            i = i - 1
+        }
+        i = 0
+        while i < NB {
+            var m: f32 = 0.0
+            if i < 2 { m = median3(l) } else if i >= NB - 2 { m = median3(fmem.off(l, NB - 3)) } else { m = median5(fmem.off(l, i - 2)) }
+            fmem.st(f, i, fmem.fmax(fmem.fmax(fmem.ld(f, i), m - 1.0), fmem.ld(floor, i)))
+            i = i + 1
+        }
+    }
+}
+
+fn excess(a: *mut BoostAsk, floor: u64, out: u64) {
+    unsafe {
+        var left: [f32; 21] = [0.0; 21]
+        var right: [f32; 21] = [0.0; 21]
+        follow(a, 0, floor, (&left[0]) as u64)
+        if (*a).chans == 2 { follow(a, 1, floor, (&right[0]) as u64) }
+        var i: i32 = 0
+        while i < NB {
+            let at: usize = i as% usize
+            var v: f32 = fmem.fmax(0.0, fmem.ld((*a).level, i) - left[at])
+            if (*a).chans == 2 {
+                // 24 dB of cross-talk between the channels
+                let r: f32 = fmem.fmax(right[at], left[at] - 4.0)
+                let l: f32 = fmem.fmax(left[at], r - 4.0)
+                v = 0.5 * (fmem.fmax(0.0, fmem.ld((*a).level, i) - l) + fmem.fmax(0.0, fmem.ld((*a).level, NB + i) - r))
+            }
+            fmem.st(out, i, v)
+            i = i + 1
+        }
+    }
+}
+
+// Steps of the boost and what one costs in 1/8 bits, for a band of `width` values.
+fn steps(v: f32, width: i32) -> i32 {
+    if width < 6 { return v as i32 }
+    if width > 48 { return (v * 8.0) as i32 }
+    return (v * (width as f32) / 6.0) as i32
+}
+
+fn steps_bits(count: i32, width: i32) -> i32 {
+    if width < 6 { return (count * width) << 3 }
+    if width > 48 { return ((count * width) << 3) / 8 }
+    return (count * 6) << 3
+}
+
+fn boost_choose(a: *mut BoostAsk, offsets: u64, importance: u64, weight: u64) -> Boost {
+    unsafe {
+        var floor: [f32; 21] = [0.0; 21]
+        var sig: [f32; 21] = [0.0; 21]
+        let fl: u64 = (&floor[0]) as u64
+        noise_floor(fl)
+        var b: Boost = Boost { bits: 0, depth: over_floor(a, fl, (&sig[0]) as u64) }
+        weigh((&sig[0]) as u64, b.depth, weight)
+        var i: i32 = 0
+        while i < NB {
+            fmem.sti(offsets, i, 0)
+            fmem.sti(importance, i, 13)
+            i = i + 1
+        }
+        if (*a).bytes < 30 + 5 * (*a).lm { return b }
+        excess(a, fl, (&sig[0]) as u64)
+        i = 0
+        while i < NB {
+            var v: f32 = sig[i as% usize]
+            fmem.sti(importance, i, fmem.round_down(0.5 + 13.0 * (math.powf(2.0, fmem.fmin(v, 4.0) as f64) as f32)))
+            if (*a).transient == 0 { v = 0.5 * v }
+            if i < 8 { v = 2.0 * v }
+            if i >= 12 { v = 0.5 * v }
+            sig[i as% usize] = fmem.fmin(v, 4.0)
+            i = i + 1
+        }
+        i = 0
+        while i < NB {
+            let width: i32 = ((*a).chans * (energy.eb(i + 1) - energy.eb(i))) << ((*a).lm as% u32)
+            let count: i32 = steps(sig[i as% usize], width)
+            let bits: i32 = steps_bits(count, width)
+            // A steady frame may not spend more than two thirds of its size on this.
+            let cap: i32 = 2 * (*a).bytes / 3
+            if (*a).transient == 0 && (b.bits + bits) >> 6 > cap {
+                fmem.sti(offsets, i, (cap << 6) - b.bits)
+                b.bits = cap << 6
+                return b
+            }
+            fmem.sti(offsets, i, count)
+            b.bits = b.bits + bits
+            i = i + 1
+        }
+        return b
+    }
+}
+
+// Sends the steps, and leaves in `offsets` the bits that were really granted. Returns their sum.
+fn boost_write(e: *mut opus.Ec, offsets: u64, cap: u64, total: i32, chans: i32, lm: i32) -> i32 {
+    var logp: i32 = 6
+    var spent: i32 = 0
+    var i: i32 = 0
+    while i < NB {
+        let width: i32 = (chans * (energy.eb(i + 1) - energy.eb(i))) << (lm as% u32)
+        let quantum: i32 = fmem.imin(width << 3, fmem.imax(48, width))
+        var p: i32 = logp
+        var got: i32 = 0
+        var j: i32 = 0
+        while opus.ec_tell_frac(e) + (p << 3) < total - spent && got < fmem.ldi(cap, i) {
+            if j >= fmem.ldi(offsets, i) {
+                range_enc.enc_bit_logp(e, 0, p)
+                break
+            }
+            range_enc.enc_bit_logp(e, 1, p)
+            got = got + quantum
+            spent = spent + quantum
+            p = 1
+            j = j + 1
+        }
+        if j > 0 { logp = fmem.imax(2, logp - 1) }
+        fmem.sti(offsets, i, got)
+        i = i + 1
+    }
+    return spent
+}

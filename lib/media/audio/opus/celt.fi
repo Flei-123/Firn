@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 import std.rt
 import media.audio.opus.opus
+import media.audio.opus.range_enc
 import media.audio.opus.celt_tables
 
-export { celt_get_pulses, celt_bits2pulses, celt_pulses2bits, celt_compute_allocation, celt_laplace_decode, celt_unquant_coarse, celt_unquant_fine, celt_unquant_finalise, celt_decode_pulses, CELT_NBANDS }
+export { laplace_freq1, celt_get_pulses, celt_bits2pulses, celt_pulses2bits, celt_compute_allocation, celt_laplace_decode, celt_unquant_coarse, celt_unquant_fine, celt_unquant_finalise, celt_decode_pulses, CELT_NBANDS }
 
 const CELT_NBANDS: i32 = 21
 const CELT_MAX_FINE_BITS: i32 = 8
@@ -300,8 +301,39 @@ fn log2_frac_table(i: i32) -> i32 {
     return t[i as% usize] as% i32
 }
 
+// The three choices the allocation leaves to the encoder. `last_coded` < 0: read them. Otherwise it is the number of
+// bands the last frame coded, and they are made here and written.
+fn code_stop(e: *mut opus.Ec, last_coded: i32, coded: i32, start: i32, j: i32, band_bits: i32, band_width: i32, LM: i32) -> i32 {
+    if last_coded < 0 { return opus.ec_bit_logp(e, 1) }
+    // Hysteresis: a band that was coded last time needs less to stay.
+    var depth: i32 = 0
+    if coded > 17 {
+        depth = 9
+        if j < last_coded { depth = 7 }
+    }
+    var stop: i32 = 0
+    if coded <= start + 2 || band_bits > (((depth * band_width) << LM) << CELT_BITRES) >> 4 { stop = 1 }
+    range_enc.enc_bit_logp(e, stop, 1)
+    return stop
+}
+
+fn code_intensity(e: *mut opus.Ec, last_coded: i32, wish: i32, start: i32, coded: i32) -> i32 {
+    let total: u32 = (coded + 1 - start) as% u32
+    if last_coded < 0 { return start + (opus.ec_uint(e, total) as% i32) }
+    let band: i32 = imin(wish, coded)
+    range_enc.enc_uint(e, (band - start) as% u32, total)
+    return band
+}
+
+fn code_dual(e: *mut opus.Ec, last_coded: i32, wish: i32) -> i32 {
+    if last_coded < 0 { return opus.ec_bit_logp(e, 1) }
+    range_enc.enc_bit_logp(e, wish, 1)
+    return wish
+}
+
 fn celt_compute_allocation(e: *mut opus.Ec, start: i32, end: i32, offsets: u64, cap: u64, alloc_trim: i32, intensity: *mut i32,
-    dual_stereo: *mut i32, total0: i32, balance_out: *mut i32, pulses: u64, ebits: u64, fine_priority: u64, C: i32, LM: i32) -> i32 {
+    dual_stereo: *mut i32, total0: i32, balance_out: *mut i32, pulses: u64, ebits: u64, fine_priority: u64, C: i32, LM: i32,
+    last_coded: i32) -> i32 {
     unsafe {
         var total: i32 = imax(total0, 0)
         var skip_start: i32 = start
@@ -449,7 +481,7 @@ fn celt_compute_allocation(e: *mut opus.Ec, start: i32, end: i32, offsets: u64, 
                 var band_bits: i32 = ld_i32(pulses, j) + percoeff * band_width + rem
                 var stop: i32 = 0
                 if band_bits >= imax(thresh[j as% usize], alloc_floor + (1 << CELT_BITRES)) {
-                    if opus.ec_bit_logp(e, 1) != 0 {
+                    if code_stop(e, last_coded, coded, start, j, band_bits, band_width, LM) != 0 {
                         stop = 1
                     } else {
                         psum = psum + (1 << CELT_BITRES)
@@ -473,7 +505,7 @@ fn celt_compute_allocation(e: *mut opus.Ec, start: i32, end: i32, offsets: u64, 
             }
         }
         if intensity_rsv > 0 {
-            *intensity = start + (opus.ec_uint(e, (coded + 1 - start) as% u32) as% i32)
+            *intensity = code_intensity(e, last_coded, *intensity, start, coded)
         } else {
             *intensity = 0
         }
@@ -482,7 +514,7 @@ fn celt_compute_allocation(e: *mut opus.Ec, start: i32, end: i32, offsets: u64, 
             dual_stereo_rsv = 0
         }
         if dual_stereo_rsv > 0 {
-            *dual_stereo = opus.ec_bit_logp(e, 1)
+            *dual_stereo = code_dual(e, last_coded, *dual_stereo)
         } else {
             *dual_stereo = 0
         }
