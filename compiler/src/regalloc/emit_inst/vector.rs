@@ -277,8 +277,7 @@ pub(super) fn emit_vector_to_scalar(
         }
         // TEMPO 15: one lane as an integer. `vec2reg.rs` makes lane 0
         // behind a `pshufd` (`movd`) and 16-bit lanes (`pextrw`), both
-        // SSE2; lanes 1-3 of `get_u32` are `pextrd` (SSE4.1), as on the
-        // base path. Straight into the target register when it has one.
+        // SSE2; the other lanes go through xmm0, as on the base path. Straight into the target register when it has one.
         crate::simd::SimdKind::GetU64 => {
             let d = i.dst.ok_or("internal error: get_u64 without target")?;
             let q = ra.v_reg(e, args[0], "xmm0");
@@ -290,11 +289,7 @@ pub(super) fn emit_vector_to_scalar(
                 Loc::Reg(r) => r,
                 Loc::Slot(_) => "rax",
             };
-            if imm == 0 {
-                e.line(&format!("movq {}, {}", t, q));
-            } else {
-                e.line(&format!("pextrq {}, {}, {}", t, q, imm));
-            }
+            crate::simd::emit_get_u64(e, t, &q, imm);
             if t == "rax" {
                 ra.store_dst(e, d, "rax");
             }
@@ -312,10 +307,8 @@ pub(super) fn emit_vector_to_scalar(
             };
             if *kind == crate::simd::SimdKind::GetU16 {
                 e.line(&format!("pextrw {}, {}, {}", rn(t, 32), q, imm));
-            } else if imm == 0 {
-                e.line(&format!("movd {}, {}", rn(t, 32), q));
             } else {
-                e.line(&format!("pextrd {}, {}, {}", rn(t, 32), q, imm));
+                crate::simd::emit_get_u32(e, &rn(t, 32), &q, imm);
             }
             if t == "rax" {
                 ra.store_dst(e, d, "rax");
