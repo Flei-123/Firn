@@ -1,0 +1,261 @@
+// lib/font/sfnt/sfntface.fi -- what every reader of an SFNT font file needs first: the table directory, the
+// metrics of head/hhea/maxp/hmtx and the character map. A `Font` struct embeds one `SfntFace`.
+import font.sfnt.sfntread
+import font.sfnt.sfntcmap
+
+export {
+    SfntFace, face_new, face_open, face_table, face_read_metrics, face_select_cmap,
+    face_glyph, face_advance, face_lsb,
+}
+
+const TAG_TTCF: u32 = 0x74746366
+const SFNT_TRUETYPE: u32 = 0x00010000
+const SFNT_APPLE: u32 = 0x74727565
+const SFNT_OTTO: u32 = 0x4F54544F
+
+struct SfntFace {
+    data: *mut u8,
+    len: usize,
+    dir: usize, // start of the table directory; not 0 only inside a collection
+    upem: u32,
+    num_glyphs: u32,
+    loca_long: usize,
+    ascent: i32,
+    descent: i32, // stored negative in the file, kept positive
+    line_gap: i32,
+    num_hmetrics: u32,
+    hmtx_off: usize,
+    hmtx_len: usize,
+    cmap_off: usize, // the chosen subtable, 0 = none
+    cmap_fmt: u32,
+}
+
+#[no_gc]
+fn face_new() -> SfntFace {
+    unsafe {
+        return SfntFace {
+            data: 0 as *mut u8,
+            len: 0,
+            dir: 0,
+            upem: 1000,
+            num_glyphs: 0,
+            loca_long: 0,
+            ascent: 800,
+            descent: 200,
+            line_gap: 0,
+            num_hmetrics: 0,
+            hmtx_off: 0,
+            hmtx_len: 0,
+            cmap_off: 0,
+            cmap_fmt: 0,
+        }
+    }
+}
+
+// Binds the bytes and returns the sfnt version, 0 for anything that is not a font. A `ttcf` collection is
+// refused unless the caller asks for its FIRST face: picking one silently can hide a configuration mistake,
+// which only a caller that chooses faces by coverage may ignore.
+#[no_gc]
+fn face_open(face: *mut SfntFace, data: *mut u8, len: usize, collections: bool) -> u32 {
+    unsafe {
+        *face = face_new()
+        (*face).data = data
+        (*face).len = len
+        if len < 12 {
+            return 0
+        }
+        var ver: u32 = sfntread.rd32(data, len, 0)
+        if ver == TAG_TTCF && collections {
+            let first: usize = sfntread.rd32(data, len, 12) as usize
+            if sfntread.rd32(data, len, 8) == 0 as u32 || first + 12 > len {
+                return 0
+            }
+            (*face).dir = first
+            ver = sfntread.rd32(data, len, first)
+        }
+        if ver != SFNT_TRUETYPE && ver != SFNT_APPLE && ver != SFNT_OTTO {
+            return 0
+        }
+        return ver
+    }
+}
+
+#[no_gc]
+fn tag_eq(face: *mut SfntFace, off: usize, a: u32, b: u32, c: u32, d: u32) -> bool {
+    unsafe {
+        let data: *mut u8 = (*face).data
+        let len: usize = (*face).len
+        return sfntread.rd8(data, len, off) == a && sfntread.rd8(data, len, off + 1) == b &&
+        sfntread.rd8(data, len, off + 2) == c && sfntread.rd8(data, len, off + 3) == d
+    }
+}
+
+// Table offsets count from the start of the file, also inside a collection.
+#[no_gc]
+fn face_table(face: *mut SfntFace, a: u32, b: u32, c: u32, d: u32,
+    off: *mut usize, len: *mut usize) -> bool {
+    unsafe {
+        let n: u32 = sfntread.rd16((*face).data, (*face).len, (*face).dir + 4)
+        var i: u32 = 0
+        while i < n {
+            let rec: usize = (*face).dir + 12 + (i as usize) * 16
+            if tag_eq(face, rec, a, b, c, d) {
+                let o: usize = sfntread.rd32((*face).data, (*face).len, rec + 8) as usize
+                if o >= (*face).len {
+                    return false
+                }
+                *off = o
+                *len = sfntread.rd32((*face).data, (*face).len, rec + 12) as usize
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// head, hhea, maxp and hmtx: false when one of them is missing.
+#[no_gc]
+fn face_read_metrics(face: *mut SfntFace) -> bool {
+    unsafe {
+        let data: *mut u8 = (*face).data
+        let len: usize = (*face).len
+        var o: usize = 0
+        var l: usize = 0
+        if !face_table(face, 104, 101, 97, 100, &o, &l) {
+            return false // head
+        }
+        (*face).upem = sfntread.rd16(data, len, o + 18)
+        if (*face).upem == 0 as u32 {
+            (*face).upem = 1000
+        }
+        (*face).loca_long = sfntread.rds16(data, len, o + 50) as usize
+        if !face_table(face, 104, 104, 101, 97, &o, &l) {
+            return false // hhea
+        }
+        (*face).ascent = sfntread.rds16(data, len, o + 4)
+        (*face).descent = 0 - sfntread.rds16(data, len, o + 6)
+        (*face).line_gap = sfntread.rds16(data, len, o + 8)
+        (*face).num_hmetrics = sfntread.rd16(data, len, o + 34)
+        if !face_table(face, 109, 97, 120, 112, &o, &l) {
+            return false // maxp
+        }
+        (*face).num_glyphs = sfntread.rd16(data, len, o + 4)
+        if !face_table(face, 104, 109, 116, 120, &o, &l) {
+            return false // hmtx
+        }
+        (*face).hmtx_off = o
+        (*face).hmtx_len = l
+        return true
+    }
+}
+
+// The full Unicode range first, the Basic Multilingual Plane second, the old trimmed tables (icon fonts carry
+// nothing else) third and a symbol or Macintosh table only if there is nothing better.
+#[no_gc]
+fn cmap_score(plat: u32, enc: u32, fmt: u32) -> u32 {
+    if plat == 3 as u32 && enc == 10 as u32 && fmt == 12 as u32 {
+        return 5
+    }
+    if plat == 0 as u32 && fmt == 12 as u32 {
+        return 4
+    }
+    if (plat == 0 as u32 || (plat == 3 as u32 && enc == 1 as u32)) && fmt == 4 as u32 {
+        return 3
+    }
+    if fmt == 6 as u32 &&
+        (plat == 0 as u32 || (plat == 3 as u32 && enc == 1 as u32) || (plat == 1 as u32 && enc == 0 as u32)) {
+        return 2
+    }
+    if (plat == 3 as u32 || plat == 1 as u32) && enc == 0 as u32 {
+        return 1
+    }
+    return 0
+}
+
+#[no_gc]
+fn face_select_cmap(face: *mut SfntFace) {
+    unsafe {
+        let data: *mut u8 = (*face).data
+        let len: usize = (*face).len
+        var cm: usize = 0
+        var l: usize = 0
+        if !face_table(face, 99, 109, 97, 112, &cm, &l) {
+            return
+        }
+        let n: u32 = sfntread.rd16(data, len, cm + 2)
+        var best_score: u32 = 0
+        var i: u32 = 0
+        while i < n {
+            let rec: usize = cm + 4 + (i as usize) * 8
+            let sub: usize = cm + sfntread.rd32(data, len, rec + 4) as usize
+            let fmt: u32 = sfntread.rd16(data, len, sub)
+            let score: u32 = cmap_score(sfntread.rd16(data, len, rec), sfntread.rd16(data, len, rec + 2), fmt)
+            if score > best_score {
+                best_score = score
+                (*face).cmap_off = sub
+                (*face).cmap_fmt = fmt
+            }
+            i = i + 1
+        }
+    }
+}
+
+// The glyph of a character through the chosen subtable (formats 0, 4, 6, 12), 0 = none.
+#[no_gc]
+fn face_glyph(face: *mut SfntFace, cp: u32) -> u32 {
+    unsafe {
+        let sub: usize = (*face).cmap_off
+        if sub == 0 {
+            return 0 as u32
+        }
+        let data: *mut u8 = (*face).data
+        let len: usize = (*face).len
+        let fmt: u32 = sfntread.rd16(data, len, sub)
+        if fmt == 4 as u32 {
+            return sfntcmap.cmap4(data, len, sub, cp)
+        }
+        if fmt == 12 as u32 {
+            return sfntcmap.cmap12(data, len, sub, cp)
+        }
+        if fmt == 6 as u32 {
+            let first: u32 = sfntread.rd16(data, len, sub + 6)
+            if cp < first || cp >= first + sfntread.rd16(data, len, sub + 8) {
+                return 0 as u32
+            }
+            return sfntread.rd16(data, len, sub + 10 + ((cp - first) as usize) * 2)
+        }
+        if fmt == 0 as u32 && cp <= 255 as u32 {
+            return sfntread.rd8(data, len, sub + 6 + cp as usize)
+        }
+        return 0 as u32
+    }
+}
+
+// The advance in font units as `hmtx` stores it. The last entry repeats for every glyph beyond
+// numberOfHMetrics (how a monospaced font stores one width).
+#[no_gc]
+fn face_advance(face: *mut SfntFace, gid: u32) -> i32 {
+    unsafe {
+        if (*face).num_hmetrics == 0 as u32 {
+            return 0
+        }
+        var g: u32 = gid
+        if g >= (*face).num_hmetrics {
+            g = (*face).num_hmetrics - 1
+        }
+        return sfntread.rd16((*face).data, (*face).len, (*face).hmtx_off + (g as usize) * 4) as i32
+    }
+}
+
+#[no_gc]
+fn face_lsb(face: *mut SfntFace, gid: u32) -> i32 {
+    unsafe {
+        if gid < (*face).num_hmetrics {
+            return sfntread.rds16((*face).data, (*face).len, (*face).hmtx_off + (gid as usize) * 4 + 2)
+        }
+        let base: usize = (*face).hmtx_off + ((*face).num_hmetrics as usize) * 4
+        let idx: usize = (gid - (*face).num_hmetrics) as usize
+        return sfntread.rds16((*face).data, (*face).len, base + idx * 2)
+    }
+}
