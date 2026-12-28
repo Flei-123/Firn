@@ -2225,6 +2225,8 @@ if [ ! -f "$EMOJI_TTF" ]; then EMOJI_TTF=""; echo "  SKIP emoji checks: no NotoC
 "$W/fallback" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf $EMOJI_TTF
 
 # Font numbers and css-fonts rules shared with Certus, and COLR glyphs with more than 32 layers.
+build cssmatch
+"$W/cssmatch"
 build cssfonts
 "$W/cssfonts"
 build colrlayers

@@ -24,6 +24,7 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 | colr, cbdt | colour glyphs |
 | facemetrics | one face at one size: ascent, descent, line gap, x-height, advance, field width (font.metrics, Certus) |
 | cssfonts | css-fonts-4 rules without a font file: family-name hash, weight ladder (Certus) |
+| cssmatch/ | CSS font selection over a caller-owned face set, see its README (Certus) |
 | emoji_data | GENERATED Unicode tables (tools/font/gen_emoji_data.py): emoji presentation, default ignorable |
 | colorface | colour face questions of text layout: is it colour, bitmap advance (Certus) |
 | platglyph, platmetrics | glyphs and metrics from the platform |
