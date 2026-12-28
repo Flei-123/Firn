@@ -10,6 +10,9 @@ Purpose: turns SVG octets into pixels. Also the shared SVG building blocks of Ce
 | svgsheet | `style` attribute, `<style>` element, cascade |
 | svgview | viewBox, preserveAspectRatio, viewport matrix |
 | svgref | lookup by `id`, ancestor test |
+| svglength | lengths with units and percentages |
+| svggradient, svggradread | gradient value and colour; reading the gradient elements |
+| svgshape | rect, circle, ellipse, line, polyline and path as outlines |
 | color, matrix, path, dash | paint values, transforms, path data, stroking |
 | fontsel | font choice of SVG text |
 | paint | tree walk and painter |

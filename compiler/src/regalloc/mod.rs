@@ -46,7 +46,7 @@
 //! instructions executed.
 //!
 //! The emission path stays **guarded**: constructs that it does not handle
-//! completely (`f64`, unknown block numbering …) make `emit_func_ra` return
+//! completely (`#[interrupt]`, unknown block numbering …) make `emit_func_ra` return
 //! `None`, so that `codegen_x86.rs` falls back to the base path that has
 //! proven itself.
 
@@ -71,6 +71,7 @@ mod emit_block;
 mod emit_func;
 mod emit_inst;
 mod frame;
+mod inline_asm;
 mod intervals;
 mod linear_scan;
 mod liveness;
@@ -99,6 +100,7 @@ use emit_block::*;
 use emit_func::*;
 use emit_inst::*;
 use frame::*;
+use inline_asm::*;
 use intervals::*;
 pub(crate) use linear_scan::*;
 pub(crate) use liveness::*;

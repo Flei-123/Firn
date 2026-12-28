@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/svg/svggradread.fi -- reads <linearGradient> / <radialGradient> with stops and href inheritance.
+
+import svg.matrix
+import svg.color
+import svg.svgxml
+import svg.svgnames
+import svg.svgsheet
+import svg.svgref
+import svg.svgview
+import svg.svglength
+import svg.svggradient
+
+export {
+    View, gradient_read,
+}
+
+// What percentages, `em` units and `currentColor` refer to at the element that uses the gradient.
+struct View {
+    width: f64,
+    height: f64,
+    font_size: f64,
+    current: u32,
+}
+
+#[no_gc]
+fn stops_read(v: *mut svggradient.Gradient, b: *mut svgxml.Tree, e: u32, size: f64, current: u32) {
+    unsafe {
+        var w_offset: [u8; 6] = "offset"
+        var w_color: [u8; 10] = "stop-color"
+        var w_opacity: [u8; 12] = "stop-opacity"
+        let pool: u64 = svgxml.tree_pool(b)
+        var k: u32 = svgxml.node_kind(b, e)
+        while k != svgxml.KEINER {
+            if svgxml.node_type(b, k) == svgxml.K_ELEM && svgnames.name_hash(b, k) == svgnames.N_STOP {
+                if (*v).count < svggradient.STOP_MAX {
+                    var a: usize = 0
+                    var n: usize = 0
+                    var o: f64 = 0.0
+                    if svgsheet.get_value(b, k, (&w_offset[0]) as u64, 6, &a, &n) {
+                        var ok: bool = false
+                        o = svglength.length_of(pool, a, n, 1.0, size, &ok)
+                        if !ok {
+                            o = 0.0
+                        }
+                    }
+                    if o < 0.0 {
+                        o = 0.0
+                    }
+                    if o > 1.0 {
+                        o = 1.0
+                    }
+                    // The stops must ascend; a smaller value is
+                    // raised to the previous one (SVG 1.1, 13.2.4).
+                    if (*v).count > 0 && o < (*v).stop_at[(*v).count - 1] {
+                        o = (*v).stop_at[(*v).count - 1]
+                    }
+                    var c: u32 = 4278190080 as u32
+                    if svgsheet.get_value(b, k, (&w_color[0]) as u64, 10, &a, &n) {
+                        var va: usize = 0
+                        var vn: usize = 0
+                        let kind: u32 = color.read_color(pool, a, n, &c, &va, &vn)
+                        if kind == color.F_AKTUELL {
+                            c = current
+                        } else if kind != color.F_COLOR {
+                            c = 4278190080 as u32
+                        }
+                    }
+                    var d: f64 = 1.0
+                    if svgsheet.get_value(b, k, (&w_opacity[0]) as u64, 12, &a, &n) {
+                        var ok2: bool = false
+                        d = color.read_coverage(pool, a, n, &ok2)
+                        if !ok2 {
+                            d = 1.0
+                        }
+                    }
+                    let al: f64 = (((c >> 24) & 255 as u32) as f64) * d
+                    var ai: u32 = 0 as u32
+                    if al > 0.0 {
+                        ai = (al + 0.5) as u32
+                        if ai > 255 as u32 {
+                            ai = 255 as u32
+                        }
+                    }
+                    (*v).stop_at[(*v).count] = o
+                    (*v).stop_color[(*v).count] = (ai << 24) | (c & 16777215 as u32)
+                    (*v).count = (*v).count + 1
+                }
+            }
+            k = svgxml.node_next(b, k)
+        }
+    }
+}
+
+// Read a gradient from an element. `depth` locks an `href` chain
+// that goes in a circle.
+#[no_gc]
+fn gradient_read(v: *mut svggradient.Gradient, b: *mut svgxml.Tree, e: u32, view: View, depth: usize) {
+    unsafe {
+        if e == svgxml.KEINER || depth > 8 {
+            return
+        }
+        let kind: u32 = svgnames.name_hash(b, e)
+        let radial: bool = kind == svgnames.N_RADGRAD
+        if kind != svgnames.N_LINGRAD && !radial {
+            return
+        }
+        (*v).defined = true
+        (*v).radial = radial
+        let pool: u64 = svgxml.tree_pool(b)
+        // First the reference: `href` inherits everything that does not stand here.
+        var hw: [u8; 4] = "href"
+        var ha: usize = 0
+        var hn: usize = 0
+        if svgxml.attr_value(b, e, (&hw[0]) as u64, 4, &ha, &hn) {
+            if hn > 1 && matrix.read_byte(pool, ha) == 35 {
+                let o: u32 = svgref.find_id(b, pool, ha + 1, hn - 1)
+                if o != svgxml.KEINER && o != e {
+                    gradient_read(v, b, o, view, depth + 1)
+                    (*v).radial = radial
+                }
+            }
+        }
+        var a: usize = 0
+        var n: usize = 0
+        var wgu: [u8; 13] = "gradientUnits"
+        if svgxml.attr_value(b, e, (&wgu[0]) as u64, 13, &a, &n) {
+            var wus: [u8; 14] = "userSpaceOnUse"
+            // Comparing only the first 13 characters is not enough; the length
+            // is checked along.
+            if n == 14 {
+                var equal: bool = true
+                var j: usize = 0
+                while j < 14 {
+                    if matrix.read_byte(pool, a + j)
+                    != matrix.read_byte((&wus[0]) as u64, j) {
+                        equal = false
+                        break
+                    }
+                    j = j + 1
+                }
+                if equal {
+                    (*v).unit_bbox = false
+                }
+            }
+        }
+        var wgt: [u8; 17] = "gradientTransform"
+        if svgxml.attr_value(b, e, (&wgt[0]) as u64, 17, &a, &n) {
+            (*v).transform = matrix.split_transform(pool + a as u64, n)
+        }
+        var wsm: [u8; 12] = "spreadMethod"
+        if svgxml.attr_value(b, e, (&wsm[0]) as u64, 12, &a, &n) {
+            if n >= 3 {
+                let c0: u32 = matrix.read_byte(pool, a)
+                if c0 == 114 {
+                    if n == 7 {
+                        (*v).spread = 1 // reflect
+                    } else {
+                        (*v).spread = 2 // repeat
+                    }
+                }
+            }
+        }
+        // The numbers. With `objectBoundingBox` they are shares, otherwise
+        // user coordinates; the percentage refers in both
+        // cases to 1 or to the viewport.
+        var ref_x: f64 = 1.0
+        var ref_y: f64 = 1.0
+        var ref_d: f64 = 1.0
+        if !(*v).unit_bbox {
+            ref_x = view.width
+            ref_y = view.height
+            ref_d = svgview.viewport_diagonal(view.width, view.height)
+        }
+        var w1: [u8; 2] = "x1"
+        var w2: [u8; 2] = "y1"
+        var w3: [u8; 2] = "x2"
+        var w4: [u8; 2] = "y2"
+        if svgxml.attr_value(b, e, (&w1[0]) as u64, 2, &a, &n) {
+            var ok: bool = false
+            (*v).x1 = svglength.length_of(pool, a, n, ref_x, view.font_size, &ok)
+        }
+        if svgxml.attr_value(b, e, (&w2[0]) as u64, 2, &a, &n) {
+            var ok: bool = false
+            (*v).y1 = svglength.length_of(pool, a, n, ref_y, view.font_size, &ok)
+        }
+        if svgxml.attr_value(b, e, (&w3[0]) as u64, 2, &a, &n) {
+            var ok: bool = false
+            (*v).x2 = svglength.length_of(pool, a, n, ref_x, view.font_size, &ok)
+        }
+        if svgxml.attr_value(b, e, (&w4[0]) as u64, 2, &a, &n) {
+            var ok: bool = false
+            (*v).y2 = svglength.length_of(pool, a, n, ref_y, view.font_size, &ok)
+        }
+        var wcx: [u8; 2] = "cx"
+        var wcy: [u8; 2] = "cy"
+        var wr: [u8; 1] = "r"
+        var wfx: [u8; 2] = "fx"
+        var wfy: [u8; 2] = "fy"
+        var has_focus: bool = false
+        if svgxml.attr_value(b, e, (&wcx[0]) as u64, 2, &a, &n) {
+            var ok: bool = false
+            (*v).cx = svglength.length_of(pool, a, n, ref_x, view.font_size, &ok)
+        }
+        if svgxml.attr_value(b, e, (&wcy[0]) as u64, 2, &a, &n) {
+            var ok: bool = false
+            (*v).cy = svglength.length_of(pool, a, n, ref_y, view.font_size, &ok)
+        }
+        if svgxml.attr_value(b, e, (&wr[0]) as u64, 1, &a, &n) {
+            var ok: bool = false
+            (*v).r = svglength.length_of(pool, a, n, ref_d, view.font_size, &ok)
+        }
+        if svgxml.attr_value(b, e, (&wfx[0]) as u64, 2, &a, &n) {
+            var ok: bool = false
+            (*v).fx = svglength.length_of(pool, a, n, ref_x, view.font_size, &ok)
+            has_focus = true
+        }
+        if svgxml.attr_value(b, e, (&wfy[0]) as u64, 2, &a, &n) {
+            var ok: bool = false
+            (*v).fy = svglength.length_of(pool, a, n, ref_y, view.font_size, &ok)
+            has_focus = true
+        }
+        if !has_focus {
+            // Without `fx`/`fy` the focal point lies in the middle.
+            (*v).fx = (*v).cx
+            (*v).fy = (*v).cy
+        }
+        // Eigene Stopps ueberschreiben geerbte.
+        var own: usize = 0
+        var k: u32 = svgxml.node_kind(b, e)
+        while k != svgxml.KEINER {
+            if svgnames.name_hash(b, k) == svgnames.N_STOP {
+                own = own + 1
+            }
+            k = svgxml.node_next(b, k)
+        }
+        if own > 0 {
+            (*v).count = 0
+            stops_read(v, b, e, view.font_size, view.current)
+        }
+    }
+}

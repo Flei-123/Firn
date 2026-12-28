@@ -171,6 +171,9 @@ pub(crate) struct Emitter {
     /// panic arms of the cold half (`panic_rt.rs`) read it: they are the code
     /// of exactly that source line, only moved behind the `ret`.
     pub(crate) here: crate::fir::Loc,
+    /// Templates of the inline assembler of the current function; the register path keeps them
+    /// away from its text passes (`regalloc/inline_asm.rs`).
+    pub(crate) asm_blocks: Vec<String>,
 }
 
 /// The inline chain travels as the DWARF discriminator: the passes over the
@@ -349,6 +352,7 @@ pub fn emit(m: &Module) -> Result<String, String> {
         debug_funcs: Vec::new(),
         xmm: Default::default(),
         last_loc: None,
+        asm_blocks: Vec::new(),
         here: crate::fir::Loc::NONE,
         vex: false,
     };

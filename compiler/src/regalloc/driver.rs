@@ -196,7 +196,8 @@ pub(super) fn emit_variant(f: &Func) -> Result<String, String> {
     tmp.flush_cold();
     // ROUND TK2: the value slots are 8..=value_slots*8 (compact_frame)
     let text = expand_save_markers(&tmp.out, a);
-    Ok(crate::flagreuse::run(&crate::superopt::run(&crate::phisink::strip_marks(&crate::fpomit::run(&crate::retsink::run(&crate::phisink::run(&crate::zextflow::run(&drop_redundant_zext(&descriptor_peephole(&text, a.value_slots))))))))))
+    let text = crate::flagreuse::run(&crate::superopt::run(&crate::phisink::strip_marks(&crate::fpomit::run(&crate::retsink::run(&crate::phisink::run(&crate::zextflow::run(&drop_redundant_zext(&descriptor_peephole(&text, a.value_slots)))))))));
+    Ok(expand_asm_blocks(text, &tmp.asm_blocks))
 }
 
 /// Is VARIABLE information being produced (`--no-opt`, see `dwarf.rs`)?
@@ -376,14 +377,12 @@ pub(super) fn unsupported_basic(f: &Func) -> Option<String> {
                         return Some(format!("syscall with {} arguments", args.len()));
                     }
                 }
-                // ROUND 52: inline assembler and MMIO go over the base
-                // path. Both bind fixed registers and are `volatile`; the
-                // allocation would have needed a special rule for that,
-                // and a special rule in the allocator is exactly the sort
-                // of code that produced the bug of round 40. Kernel code
-                // therefore runs without register allocation — slower, but
-                // provably right. Stated honestly in docs/ROUND52.md.
-                Op::Asm { .. } => return Some("Inline-Assembler".into()),
+                // A small helper with one asm line is inlined into the largest functions of a
+                // kernel; only templates that work on the frame itself still send them to the
+                // base path (`inline_asm.rs`).
+                Op::Asm { template, .. } if asm_needs_base_path(template) => {
+                    return Some("inline assembler on the frame".into())
+                }
                 // ROUND 82: of the vector instructions exactly the three with
                 // a SCALAR result get through here (`crc32`, `cpu_features`) —
                 // they touch no xmm register and need no cache. Everything
@@ -403,11 +402,6 @@ pub(super) fn unsupported_basic(f: &Func) -> Option<String> {
                     ) && !v128_ra_kind(*kind)
                     {
                         return Some("vector instruction".into());
-                    }
-                }
-                Op::MmioLoad { .. } | Op::MmioStore { .. } => {
-                    if !mmio_allocated() {
-                        return Some("MMIO access".into());
                     }
                 }
                 _ => {}

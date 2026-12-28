@@ -9,7 +9,7 @@ pinned toolchains of Certus and OrientOS keep seeing one API.
 | painter_core | `Painter` struct, life cycle, canvas, font, backend |
 | painter_faces | font slots, fallback chain, weight faces |
 | painter_helpers | clamping, UTF-8, `mit_alpha`, pixel spans |
-| painter_path | round-rectangle outlines into the rasteriser |
+| painter_path | round-rectangle and ring outlines into the rasteriser (also used by Certus) |
 | painter_window | raster window, clip cut, corner band |
 | painter_shapes | rectangles, lines, rounded boxes, rings |
 | painter_gradient | linear gradients, written in stretches of one colour (gate `gradrun`) |
