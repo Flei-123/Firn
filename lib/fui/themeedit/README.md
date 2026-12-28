@@ -8,18 +8,19 @@ It changes what programs look like only through `fui.themeio.themeact`.
 
 | File | Task |
 |---|---|
-| `themeedit.fi` | entry: builds the window, three columns or tabs |
-| `themeedit.fss`, `themeedit_look.fi` | the whole look in theme roles, and the card/row helpers |
+| `themeedit.page` | what stands where in the window (the only place interface is built) |
+| `themeedit_page.fi` | generated from the page (`tools/fui/pages.sh lib/fui/themeedit`); do not edit |
+| `themeedit.fss`, `themeedit_look.fi` | the whole look in theme roles |
+| `themeedit.fi` | entry: shows the page, binds the actions, follows the window size |
 | `themeedit_session.fi` | shared state, live preview, revert, status line |
 | `themeedit_draft.fi` | the theme being edited (no window) |
 | `themeedit_contrast.fi` | one text pair: ratio and correction (no window) |
 | `themeedit_problem.fi` | a refused theme as one translated sentence |
-| `themeedit_text.fi` | every shown word (`uistr.t`) |
+| `themeedit_text.fi` | every word the code shows (`uistr.t`) |
 | `themeedit_picture.fi` | thumbnail, swatch and text-pair pixels |
-| `themeedit_library.fi` | theme gallery (the whole card selects) |
-| `themeedit_preview.fi` | a small program on a gradient, under the theme's glass |
-| `themeedit_adjust.fi`, `themeedit_colors.fi` | the settings cards |
-| `themeedit_checks.fi` | contrast verdict with one-click correction, list of all pairs |
+| `themeedit_library.fi` | the rows of the theme gallery |
+| `themeedit_adjust.fi`, `themeedit_colors.fi` | what the settings show and do |
+| `themeedit_checks.fi` | contrast verdict with one-click correction, rows of all pairs |
 | `themeedit_commands.fi`, `themeedit_files.fi` | actions, import and export |
 
 Rules: nothing may move under the pointer when a message appears or a theme is
@@ -29,6 +30,7 @@ Tests (the two window-less ones need an empty `FUI_THEME_DIR`):
 
 - `tools/fui/themeedit_main.fi` -- model
 - `tools/fui/themeeditui_main.fi` -- keyboard, screen reader names, revert, every theme
+- `tools/fui/check_themeedit_page.sh` -- the page module is current and no module builds interface in code
 - `tools/fui/themeedit_live.py` -- real X server, next to a second program; finds the controls by name
   (`tools/fui/themeeditwhere_main.fi`)
 

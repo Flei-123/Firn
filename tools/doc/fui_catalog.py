@@ -133,7 +133,10 @@ def snippet(sections):
     out = [PREAMBLE]
     for index, section in enumerate(sections):
         out.append("fn section_%d(a: *mut app.App) {" % index)
-        out.extend("    " + statement for entry in section.entries for statement in entry.call.split("; "))
+        # Some calls pass raw pointers as placeholders, which firnc only accepts inside unsafe.
+        out.append("    unsafe {")
+        out.extend("        " + statement for entry in section.entries for statement in entry.call.split("; "))
+        out.append("    }")
         out.append("}")
     out.append("fn main() -> i32 {")
     out.append('    let a: *mut app.App = app.window("catalogue", 100, 100)')

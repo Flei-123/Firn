@@ -362,6 +362,10 @@ THE POINTER FOR A CONTROL OF THE PROGRAM'S OWN (r177): `f(ud, kind, x, y)` hears
 
 Plug `ud` in: the handlers hear every event BEFORE the focused text field (key, chr, ptr: true = taken) and `act` hears every activated node AFTER the program's own handler. `paint` runs last in every frame, above the page and its menus.
 
+### `fn set_ctl_popup(a: *mut App, popup: fn(u64, *mut usize) -> usize, reopen: fn(u64, usize, usize))`
+
+For rebuilds (app.rebuild_begin): `popup` names the node whose list is open, `reopen` opens it on the new node.
+
 ### `fn set_ctl_edit(a: *mut App, f: fn(u64, usize))`
 
 The plug also hears every text field AFTER its text changed by the user (typing, paste, cut): `f(ud, node)`. The program's own `on_edit` stays free.
@@ -392,11 +396,9 @@ Ring the text field `id` in the error colour (true) or not (false): the text in 
 
 Nobody has the keyboard any more.
 
-### `fn field_keep(a: *mut App, id: usize, out: *mut app_field_keep.Kept) -> bool`
+### `fn rebuild_begin(a: *mut App) -> *mut app_carry.Carry`
 
----- app_field_keep: a text field that survives `reset_content`
-
-### `fn field_restore(a: *mut App, id: usize, from: *mut app_field_keep.Kept)`
+### `fn rebuild_end(a: *mut App, c: *mut app_carry.Carry)`
 
 ### `fn quit(a: *mut App)`
 
@@ -553,8 +555,6 @@ The host says node `i` was activated (click, Enter, space).
 A window of `w` x `h` design points (at 96 dpi: pixels) titled `title`. Nothing is shown before `run`. Returns 0 only when there is no memory.
 
 ### `fn reset_content(a: *mut App)`
-
-Empties the window for a new build of its whole content. The same structure built again lands in the same node slots, so the keyboard focus stays where it was.
 
 ### `fn run(a: *mut App) -> i32`
 

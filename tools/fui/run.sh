@@ -200,6 +200,11 @@ FUI_THEME_DIR="$W/repaint-home" "$W/scenerepaint"
 # A review picture and the slider frame time: printed, without a limit.
 "$FIRNC" --opt-level=release-fast -o "$W/themeeditshot" tools/fui/themeeditshot_main.fi
 FUI_THEME_DIR="$W/editorui-home" "$W/themeeditshot" "$W" themeeditor 1180 760
+# a theme id that does not exist is an error, not a picture of another theme
+if FUI_THEME_DIR="$W/editorui-home" "$W/themeeditshot" "$W" unknown 1180 760 dark en 0 no-such-theme; then
+    echo "  themeeditshot accepted an unknown theme id"
+    exit 1
+fi
 "$FIRNC" --opt-level=release-fast -o "$W/themeeditframe" tools/fui/themeeditframe_main.fi
 FUI_THEME_DIR="$W/editorui-home" "$W/themeeditframe"
 bash tools/fui/check_theme_reader.sh
@@ -2213,6 +2218,13 @@ EMOJI_TTF=/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf
 if [ ! -f "$EMOJI_TTF" ]; then EMOJI_TTF=""; echo "  SKIP emoji checks: no NotoColorEmoji.ttf"; fi
 "$W/fallback" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf $EMOJI_TTF
 
+# Font numbers and css-fonts rules shared with Certus, and COLR glyphs with more than 32 layers.
+build cssfonts
+"$W/cssfonts"
+build colrlayers
+python3 tools/fui/colr_layers_font.py /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf "$W/colr40.ttf"
+"$W/colrlayers" "$W/colr40.ttf"
+
 # LCD subpixel text, opt-in (W18, r256).
 build lcd
 "$W/lcd" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
@@ -2229,6 +2241,7 @@ FIRNC="$FIRNC" bash tools/docview/run_cff.sh
 FIRNC="$FIRNC" bash tools/docview/run_faceinfo.sh
 FIRNC="$FIRNC" bash tools/docview/run_colorface.sh
 FIRNC="$FIRNC" bash tools/docview/run_layout.sh
+FIRNC="$FIRNC" bash tools/shaping/run.sh
 build synthbold
 "$W/synthbold" /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
 
@@ -2280,8 +2293,15 @@ mkdir -p "$W/pagedir"
 "$W/page" "$W/pagedir"
 build pagefield
 "$W/pagefield" "$W/pagedir"
+build pagecarry
+"$W/pagecarry"
+build pageprops
+"$W/pageprops"
+build pagetoolkit
+"$W/pagetoolkit"
 FIRNC="$FIRNC" bash tools/fui/pages.sh --check examples
 bash tools/fui/check_explorer_size.sh
+FIRNC="$FIRNC" bash tools/fui/check_themeedit_page.sh
 # a page program builds for the browser: nothing on the way from a page file to the window may reach for a file
 "$FIRNC" --opt-level=release-safe --target=wasm32-browser -o "$W/controls.wasm" examples/fui_controls/main.fi
 # the explorer example: both pages, then a saved stylesheet in the running window (SKIP without Xvfb)

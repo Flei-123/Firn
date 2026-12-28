@@ -36,13 +36,15 @@ ELSEWHERE = {
 }
 # Node fields that only steer layout or bookkeeping: their effect arrives in the box, style or widget that is hashed.
 NODE_NOT_PAINTED = {
-    "id", "cls", "ncls", "last", "nkids", "fb", "grid", "cell", "grow", "shrink", "basis", "min_main", "max_main",
+    "id", "ident", "cls", "ncls", "last", "nkids", "fb", "grid", "cell", "grow", "shrink", "basis", "min_main", "max_main",
     "align_self", "fix_w", "fix_h", "pw", "ph", "mw", "mh", "scroll_fit", "wrap", "avail", "avail_for", "lines", "res_p",
     "res_n", "bxf", "strict", "fill", "mg_l", "mg_t", "mg_r", "mg_b", "mn_w", "mx_w", "mx_wp", "mn_h", "mx_h", "asp_w",
     "asp_h", "nat_w", "nat_h", "minc", "sheet_l", "code_l",
     # a custom painter and its data: a node with one (has_dr) is painted again every time
     "dr", "du",
 }
+# Widget fields that are never drawn: `id` only routes events, and a rebuilt page numbers its nodes afresh
+WIDGET_NOT_PAINTED = {"id"}
 SIZES = {"bool": 1, "u8": 1, "i8": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4, "u64": 8, "i64": 8, "usize": 8, "f64": 8}
 
 
@@ -133,6 +135,8 @@ def find_problems(sources):
         covered.update(("Shape", name) for name in names[names.index("border_w"):])
     for struct in ("Style", "Override", "Decl", "Layout", "Widget", "Colors", "Shape"):
         for name, _ in declared[struct]:
+            if struct == "Widget" and name in WIDGET_NOT_PAINTED:
+                continue
             other = ELSEWHERE.get(struct, {}).get(name)
             if other and other[1] in sources[other[0]]:
                 continue

@@ -7,17 +7,19 @@
 //     pageapp.on(a, settings_page.ON_SAVE, save)           // fn save(a: *mut app.App); pageapp.value(a)
 //     pageapp.watch(a, "apps/demo/settings.page")          // saving the file changes the window
 import std.rt
+import fui.a11y
 import fui.app
+import fui.app.app_carry
 import fui.elapp
 import fui.elnode
 import fui.lay
-import fui.page.pagefields
 import fui.page.pagefiles
 import fui.page.pagehost
 import fui.page.pageimages
 import fui.page.pageview
 import fui.scene
 import fui.uiimage
+import fui.widget
 
 export { show, on, value, refresh, flush, watch, view, image }
 
@@ -32,7 +34,6 @@ struct Shown {
     arg: str,
     dirty: bool, // the page has to be built again, done between two events and never inside one
     files: pagefiles.Watched,
-    fields: pagefields.Fields,
     images: pageimages.Images,
 }
 
@@ -128,10 +129,14 @@ fn watch(a: *mut app.App, path: str) {
 fn tick(ud: u64, now: i64) -> bool {
     unsafe {
         let s: *mut Shown = ud as *mut Shown
-        if pagefiles.poll(&(*s).files, (*s).v, now) {
+        let reloaded: bool = pagefiles.poll(&(*s).files, (*s).v, now)
+        if reloaded {
             (*s).dirty = true
         }
-        return flush((*s).a)
+        let built: bool = flush((*s).a)
+        // true makes the host paint the whole window; a rebuild has already marked the content as changed, so that
+        // the painter can compare and repaint only what differs
+        return reloaded
     }
 }
 
@@ -148,14 +153,13 @@ fn wait(ud: u64, now: i64) -> i64 {
 fn build(s: *mut Shown) {
     unsafe {
         let a: *mut app.App = (*s).a
-        pagefields.keep(&(*s).fields, a)
-        app.reset_content(a)
+        let kept: *mut app_carry.Carry = app.rebuild_begin(a)
         let reset: fn(u64) = pageview.controls((*s).v).reset
         reset(a as u64)
         lay.page(a)
         var host: pagehost.Host = pagehost.Host { ud: s as u64, put: put, close: close }
         pageview.build((*s).v, &host)
-        pagefields.finish(&(*s).fields, a)
+        app.rebuild_end(a, kept)
         (*s).dirty = false
     }
 }
@@ -196,9 +200,7 @@ fn clicked(a: *mut app.App) {
 fn edited(a: *mut app.App, node: usize) {
     let s: *mut Shown = shown()
     unsafe {
-        if pagefields.has(&(*s).fields, node) {
-            fired(s, pageview.change_text((*s).v, node, app.text(a, node)))
-        }
+        fired(s, pageview.change_text((*s).v, node, app.text(a, node)))
     }
 }
 
@@ -213,6 +215,8 @@ fn put(ud: u64, e: *pagehost.Elem) -> usize {
         } else if kind == pagehost.E_BUTTON {
             id = elapp.button(a, "")
             if id != app.NONE && (*e).clickable { app.node_set_click(a, id, clicked) }
+        } else if kind == pagehost.E_PUSH {
+            id = app.button(a, (*e).text, clicked)
         } else if kind == pagehost.E_TEXT {
             id = app.label(a, (*e).text, 0)
         } else if kind == pagehost.E_SVG {
@@ -227,7 +231,9 @@ fn put(ud: u64, e: *pagehost.Elem) -> usize {
         } else if kind == pagehost.E_IMAGE {
             id = pageimages.place(&(*s).images, a, (*e).text)
         } else if kind == pagehost.E_ENTRY || kind == pagehost.E_SECRET {
-            id = pagefields.place(&(*s).fields, a, pagehost.state_key((*e).state), (*e).text, (*e).input, kind == pagehost.E_SECRET)
+            id = entry(a, e)
+        } else if kind == pagehost.E_SCROLL {
+            id = lay.scroll_v(a)
         } else if kind == pagehost.E_METER {
             id = meter(a, (*e).value)
         } else {
@@ -238,6 +244,52 @@ fn put(ud: u64, e: *pagehost.Elem) -> usize {
         elapp.classes(a, id, (*e).classes)
         if id == app.NONE {
             return pagehost.NO_NODE
+        }
+        let sc: *mut scene.Scene = app.app_scene(a)
+        scene.node_set_ident(sc, id, (*e).ident)
+        if kind == pagehost.E_SCROLL { identify_viewport(sc, id, (*e).ident) }
+        if (*e).decorated { properties(s, a, id, e) }
+        return id
+    }
+}
+
+// `scroll` hands out the column inside the viewport; the scroll position belongs to the viewport around it.
+fn identify_viewport(sc: *mut scene.Scene, column: usize, ident: u32) {
+    scene.node_set_ident(sc, scene.scene_parent(sc, column), ident)
+}
+
+fn properties(s: *mut Shown, a: *mut app.App, id: usize, e: *pagehost.Elem) {
+    unsafe {
+        if (*e).disabled {
+            widget.w_set_disabled(scene.node_widget(app.app_scene(a), id), true)
+        }
+        if (*e).full {
+            lay.fill_w(a, id)
+        }
+        if (*e).wrap {
+            lay.text_wrap(a, id)
+            if !(*e).centred { lay.text_start(a, id) }
+        }
+        if (*e).min_height > 0 {
+            lay.min_h(a, id, (*e).min_height)
+        }
+        if (*e).label.n > 0 {
+            a11y.a11y_set_name(app.ax(a), id, (*e).label.p as u64, (*e).label.n)
+        }
+        let finish: fn(u64, usize, *pagehost.Elem) = pageview.controls((*s).v).finish
+        finish(a as u64, id, e)
+    }
+}
+
+// A text field of fui.app; what was typed, the caret and the focus come back through app.rebuild_end.
+fn entry(a: *mut app.App, e: *pagehost.Elem) -> usize {
+    unsafe {
+        let id: usize = app.entry(a, (*e).text)
+        if id != app.NONE {
+            if (*e).kind == pagehost.E_SECRET {
+                app.set_secret(a, id, true)
+            }
+            app.set_text(a, id, (*e).input)
         }
         return id
     }

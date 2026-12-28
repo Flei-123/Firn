@@ -24,7 +24,7 @@ app.label | A line of text; long text wraps. Size 0 is the default. | let id: us
 app.button | A push button; the callback runs on click. | app.button(a, "Save", clicked)
 + app.node_set_click app.node_clear_click app.activated app.bind_action
 app.entry | A one line text field; the argument is the hint. | let name: usize = app.entry(a, "Your name")
-+ app.set_secret app.set_ime_next app.set_focus app.focus app.focused_field app.set_invalid app.text_caret app.set_text_caret app.drop_focus app.field_keep app.field_restore
++ app.set_secret app.set_ime_next app.set_focus app.focus app.focused_field app.set_invalid app.text_caret app.set_text_caret app.drop_focus app.rebuild_begin app.rebuild_end
 app.textarea | A text field with several lines. | let note: usize = app.textarea(a, "Notes", 4)
 + app.textarea_big app.textarea_auto app.area_height_pt app.area_set_metrics app.lines_of app.append_text
 
@@ -207,5 +207,5 @@ app.set_pump | Waits on your own file descriptor and runs a step: the way to do 
 # Used by the platform hosts (lib/@*/fui/apphost.fi), the test programs and controls built into the library.
 + app.app_attach app.app_paint app.app_key app.app_char app.app_press app.app_hook app.app_act app.app_done
 + app.app_host app.app_hooks app.app_entry_buf app.app_entry_box app.app_scene app.app_sheet app.app_ctx
-+ app.set_ctl app.set_ctl_edit app.ctl_ready app.ctl_data app.ax app.extra_wake_tick app.extra_wake_wait app.frame_wait_ms
++ app.set_ctl app.set_ctl_edit app.set_ctl_popup app.ctl_ready app.ctl_data app.ax app.extra_wake_tick app.extra_wake_wait app.frame_wait_ms
 + app.frame_phase app.frame_stats_on app.frame_stats_reset app.frame_stat app.refresh_hz app.rot_only_frames app.partial_frames app.repaint_shrink app.fit_stat

@@ -23,7 +23,8 @@ tools/doc/fui_controls.spec.
 | app_tables | per-node tables: click handler, text length, wrapped flag |
 | app_fields | which text slot has the focus or lies under a point |
 | app_field_flags | secret, keyboard "Next", focus, invalid |
-| `app_field_keep.fi` | a text field that survives `reset_content` |
+| `app_field_keep.fi` | the editor of one text field, taken out of the window and given to a new one |
+| `app_carry.fi` | `rebuild_begin` / `rebuild_end`: focus, hover, drag, fields, scroll position and open list survive a rebuild (`tools/fui/pagecarry_main.fi`) |
 | app_entry | creating text fields and text areas |
 | app_area | height of text areas, growing areas |
 | app_entry_draw | painting a text field |

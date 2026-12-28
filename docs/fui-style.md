@@ -29,7 +29,7 @@ button.primary { background: var(--accent); border-radius: 8px; transition: 120m
 - **Selectors**: widget kind (`button`, `label`, `card`, `toggle`, `box`, `text`, ...), `.class` (up to 4 per rule), `#id`, `*`, states `:hover :active :focus :disabled :selected`, one descendant part (`#a .b`, `.a .b`, `card button`), comma groups. Not supported (error, never ignored): `>`, `+`, `~`, attribute selectors, chains of three, `@` rules.
 - **Cascade**: the order of `sheet.fi`: id 10000, class and state 100, kind 1, ancestors count along, later rule wins a tie.
 - **Variables**: `--name: value;` (global, defined top to bottom) and `var(--name, fallback)`, expanded at load time.
-- **Values**: lengths in px (design points), `#rgb #rgba #rrggbb #rrggbbaa`, `rgb()`, `rgba()`, `transparent`, a few names, **theme roles** (`accent`, `surface`, `text`, `muted`, ... so a theme switch still restyles), `linear-gradient(<angle>|to <side>, c0, c1)` (two stops), times in `ms`/`s`, angles in `deg`.
+- **Values**: lengths in px (design points), `#rgb #rgba #rrggbb #rrggbbaa`, `rgb()`, `rgba()` (also `rgba(surface, 0.8)`: a name or theme role with its own alpha), `transparent`, a few names, **theme roles** (`accent`, `surface`, `text`, `muted`, ... so a theme switch still restyles), `linear-gradient(<angle>|to <side>, c0, c1)` (two stops), times in `ms`/`s`, angles in `deg`.
 - **Properties**: `background`, `color`, `border` / `border-color` / `border-width`, `border-radius`, `padding` / `padding-x` / `padding-y`, `opacity`, `box-shadow` (x is ignored: shadows are vertical), `glow` (extension: `<colour> [x% y% rx% ry% k%]`), `font-size`, `font-weight`, `font-style`, `font-family` (aliases registered with `fss_load.font_family`), `letter-spacing`, `line-height`, `text-align`, `text-shadow`, `width`, `height`, `transition` (`<time> [linear|ease|ease-in|ease-out|ease-in-out|spring]`), `transform` (`translate`, `scale`, `rotate`).
 - **Layout**: `display: flex | grid | block`, `flex-direction`, `flex-wrap`, `justify-content`, `align-items`, `align-self`, `gap` / `row-gap` / `column-gap`, `flex` / `flex-grow` / `flex-shrink`, `grid-template-columns` (px, `fr`, `auto`, `repeat(n, ..)`, up to 8), `grid-area: <row> / <column>`, `margin` and `padding` (1 to 4 values and per side), `min-width` / `max-width` / `min-height` / `max-height`, `overflow: visible | hidden`. The sheet wins over the program where it names a value; when the rule goes, the program's value is back (`tools/fui/sheetlayout_main.fi`).
 - **Glass**: `backdrop-filter`, see below.
@@ -86,10 +86,15 @@ pageapp.watch(a, "app.page")            // saving the file changes the window
 | line | means |
 |---|---|
 | `.a.b` | a box with classes; `.a.{name}` takes a class from a value, `.on?(flag)` adds it when true |
-| `"Text {value}"`, `~key` | a text; a message key of the catalog named by `messages "file.opmsg"` |
+| `"Text {value}"`, `~key` | a text; a message key of the catalog named by `messages "file.opmsg"`; `messages toolkit` takes fUi's own catalog (`fui.uistr`) in the current language |
 | `button`, `text`, `svg`, `photo`, `meter` | elements; their value follows the classes: `svg.sign ICON`, `photo asset("a.jpg")`, `meter 60` |
 | `entry`, `password` | a one-line text field on a text state: `entry name "hint"`; typing writes the state (and fires `@name`) |
 | `image` | pixels the program draws: `image "name"` shows what `pageapp.image(a, "name", img, w, h)` registered |
+| `scroll` | a column that scrolls on its own, with the lines below it as content (at most 8 per page) |
+| `progress` | a progress bar: `progress percent "name"` |
+| `segments` | a segmented switch on a text state: `segments state "name" "a" "b"` |
+| `name=value` | properties behind the values and before `@`: `disabled=cond`, `tooltip="text"`, `label="accessible name"`, `unit="px"` (slider, progress), `full=true` (as wide as its line), `wrap=true` (a text that breaks into lines; `wrap="center"` keeps it centred), `min_height=120` |
+| `push` | the standard button, with the theme's padding and density: `push "Save" @save`. `button` is a free box the stylesheet shapes |
 | `check`, `toggle`, `radio`, `slider`, `spin`, `select` | the standard controls: `check flag "label"`, `radio state "value" "label"`, `slider state 0 100 "name"`, `select state "name" "a" "b"` |
 | `@name(value)` | what a button or control does: an `on` name, or `set(state, value)` / `flip(state)` |
 | `if` / `else`, `each x in list`, `each i, x in [..]` | conditions and lists; `list name(fields) = []` is filled by the program |
@@ -103,13 +108,17 @@ pageapp.watch(a, "app.page")            // saving the file changes the window
 - **Live**: `watch` reads the page and its `use`d files again when they change. A file with a finding is reported and the window
   stays. Not covered: a new `state` or `on` gets its first value and no handler until the program is rebuilt; assets and message
   catalogs are read at build time.
-- **Keyboard and names**: only a button or a control takes `@`; its text is its accessible name.
+- **Keyboard and names**: only a button or a control takes `@`; its text is its accessible name. A clickable picture is a button around an `image`, named by `label=`.
 - **Without `fui.app`**: implement `pagehost.Host` (`put`, `close`), or use `pagebare` on a bare scene.
 - **Size**: the standard controls come with `pagewidgets`, which the generated module imports only when the page has one. A
   program that uses `pageview.create` itself calls `pagewidgets.install(v)`; the first control added by a live reload needs a
   rebuild.
-- **Text fields** are those of `fui.app` (selection, clipboard, input method, screen reader). A rebuild or a reload keeps
-  text, caret, selection, undo and focus: a field is found again by its state, so give two fields two states. At most 16.
+- **A rebuild keeps what the user holds**: focus, hover, a running transition, a dragged slider, an open drop-down, the
+  scroll position, and in text fields text, caret, selection, undo and input-method composition. An element is known by
+  what its line says (word, first value, action, fixed classes) among the equal lines beside it; a list row by its field
+  `id` or `key`, else by its first field. So give lists a field that names the row. A window built in code gets the same
+  with `app.rebuild_begin` / `app.rebuild_end` and `scene.node_set_ident`.
+- **Text fields** are those of `fui.app` (selection, clipboard, input method, screen reader). At most 16.
   The page app uses `app.on_edit`, so a program with a page must not set it itself.
 - **Limits**: one page per window, the page owns the window's content.
 
