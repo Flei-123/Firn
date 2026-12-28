@@ -222,15 +222,13 @@ impl Shift {
     }
 }
 
-const PREFIXES: [(&str, u8); 7] = [
-    ("fconst", 0),
-    ("panicmsg", 1),
-    ("mcpy_small", 2),
-    ("mcpy_big", 2),
-    ("mcpy_done", 2),
-    ("cpuid_done_", 3),
-    ("cpuid_no7_", 3),
-];
+const PREFIXES: [(&str, u8); 4] = [(".Lfconst", 0), (".Lpanicmsg", 1), (".Lcpuid_done_", 3), (".Lcpuid_no7_", 3)];
+
+/// The label `text` starts with, if its number counts through the program, and what it counts.
+fn counted_label(text: &str) -> Option<(&'static str, u8)> {
+    let copies = crate::memcpy_idiom::LABELS.into_iter().map(|label| (label, 2));
+    PREFIXES.into_iter().chain(copies).find(|(label, _)| text.starts_with(label))
+}
 
 /// Gives the numbers of one function their place in the whole program.
 fn relocate(from: Emitted, shift: &Shift) -> Emitted {
@@ -254,12 +252,9 @@ fn renumber(text: &str, shift: &Shift, resized: &mut Vec<(usize, usize)>) -> Str
     let mut last = 0usize;
     let mut from = 0usize;
     while let Some(p) = text[from..].find(".L") {
-        let at = from + p + 2;
-        from = at;
-        let rest = &text[at..];
-        let Some((prefix, kind)) = PREFIXES.iter().find(|(pre, _)| rest.starts_with(pre)) else {
-            continue;
-        };
+        let at = from + p;
+        from = at + 2;
+        let Some((prefix, kind)) = counted_label(&text[at..]) else { continue };
         let digits_at = at + prefix.len();
         let len = text[digits_at..].bytes().take_while(|b| b.is_ascii_digit()).count();
         if len == 0 {
@@ -380,5 +375,13 @@ mod tests {
         let moved = relocate(emitted, &shift);
         assert!(moved.text.contains(".Lpanicmsg1234") && moved.text.contains(".Lmcpy_big14:"));
         assert_eq!(moved.stack.lines(&moved.text), ["    call g", "    call h"]);
+    }
+
+    #[test]
+    fn counted_labels_are_renumbered_and_block_labels_are_not() {
+        let shift = Shift { pool: vec![7], msgs: vec![], sites: 5, cpuid: 30 };
+        let text = "jb .Lmcpy_elem1\n.Lmcpy_block0:\n.Lcpuid_no7_2:\naddsd xmm0, [rip+.Lfconst0]\njmp .Lmcpy_big__bb1\n";
+        let moved = renumber(text, &shift, &mut Vec::new());
+        assert_eq!(moved, "jb .Lmcpy_elem6\n.Lmcpy_block5:\n.Lcpuid_no7_32:\naddsd xmm0, [rip+.Lfconst7]\njmp .Lmcpy_big__bb1\n");
     }
 }

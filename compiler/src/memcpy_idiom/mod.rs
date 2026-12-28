@@ -57,5 +57,5 @@ mod emit;
 mod pattern;
 mod rewrite;
 
-pub(crate) use emit::{emit_copy_mem, emit_rep, sites_get, sites_set};
+pub(crate) use emit::{emit_copy_mem, emit_rep, sites_get, sites_set, LABELS};
 pub use rewrite::recognise;
