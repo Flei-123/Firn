@@ -29,6 +29,8 @@ Xvfb ":$DNUM" -screen 0 1280x800x24 >/dev/null 2>&1 &
 XV=$!
 sleep 1
 export DISPLAY=":$DNUM" WINEDEBUG=-all WINEPREFIX="${WINEPREFIX:-${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}/.wine-firn}"
+. tools/fui/wineboot.sh
+wine_boot || exit 1
 xdotool mousemove 400 300
 wine "$W/remote.exe" > "$W/out.log" 2>&1 &
 SRV=$!
