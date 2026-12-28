@@ -634,6 +634,10 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
     let mut settled = settled_after_full(&m.funcs);
     // Only now: before the first batch every parameter is stored in its slot.
     crate::nocapture::install(m);
+    // The first batch ran without the table: these go round once more.
+    for (s, f) in settled.iter_mut().zip(&m.funcs) {
+        *s = *s && !crate::nocapture::sharpens(f);
+    }
     stage.mark("first batch");
     // Round EINBETTEN -- the explicit will first. It holds on every level;
     // the size rule below only on `release-*`. If both run, the second pass

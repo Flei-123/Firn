@@ -49,6 +49,32 @@ pub fn install(m: &Module) {
     set((!off).then(|| Arc::new(solve(m))));
 }
 
+/// Does `f` pass the address of a local to a parameter that is not kept? Only
+/// such a function reads more out of the table than it could without it.
+pub fn sharpens(f: &Func) -> bool {
+    let captures = get();
+    let mut local = vec![false; f.val_types.len()];
+    // Block order is definition order for the address chains that matter; a miss
+    // only costs speed.
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        let from_local = match &i.op {
+            Op::Alloca { .. } => true,
+            Op::PtrAdd { base, .. } => local[*base as usize],
+            Op::Call { name, args } => {
+                if args.iter().enumerate().any(|(arg, v)| local[*v as usize] && !keeps(&captures, name, arg)) {
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        };
+        if let Some(d) = i.dst.filter(|_| from_local) {
+            local[d as usize] = true;
+        }
+    }
+    false
+}
+
 /// `params` of the caller are argument number `arg` of `callee`.
 struct Passed<'m> {
     callee: &'m str,

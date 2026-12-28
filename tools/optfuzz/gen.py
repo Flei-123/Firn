@@ -2,7 +2,8 @@
 """usage: gen.py <seed> ; prints one random Firn program that ends with a checksum of all it computed.
 
 Aimed at what the optimizer rewrites: counted loops over arrays that may be the same array, counters, updates
-`a[i] = x op a[i]`, products and remainders by constants, shifts, mixed widths, many parameters.
+`a[i] = x op a[i]`, neighbours `a[i - 1]`, records whose address is passed on, products and remainders by
+constants, shifts, mixed widths, many parameters.
 Checked operations may panic; the levels with checks have to agree on that as well.
 With FIRN_RA_MMIO=1 the programs also make volatile accesses through inline helpers. They are off
 otherwise, because one such access keeps a whole function away from the register allocator.
@@ -157,6 +158,38 @@ class Program:
                 f"    {name}k = {name}k + 1", f"    {name}i = {name}i + 1", "}",
                 f"z_u64 = z_u64 +% ({name}k as u64)"]
 
+    def neighbour_loop(self):
+        """What one step writes the next one reads: `a[i - 1]`, on some paths only, over equal arrays too (`loopcarry`)."""
+        self.fresh += 1
+        name, t = f"n{self.fresh}", self.r.choice(TYPES)
+        reach = 3
+        cell = lambda: f"(*{self.r.choice('pq')}_{t})[{name} {self.r.choice('+-')} {self.r.randrange(reach + 1)}]"
+        write = lambda: [f"{cell()} = {self.r.choice([cell(), self.leaf(t), self.expr(t, 1)])} {self.r.choice(WRAPPING)} {cell()}"]
+        body = [f"{self.r.choice('xyz')}_{t} = {cell()} {self.r.choice(WRAPPING)} {self.leaf(t)}"] if self.r.random() < 0.6 else []
+        for _ in range(self.r.randrange(1, 3)):
+            step = write()
+            body += [f"if {self.condition()} {{", "    " + step[0], "}"] if self.r.random() < 0.4 else step
+        if self.r.random() < 0.2:
+            body += self.block(0, 1)
+        out = [f"var {name}: usize = {self.r.randrange(reach, 7)}", f"while {name} < {self.r.randrange(5, CELLS - reach + 1)} {{"]
+        return out + ["    " + s for s in body + [f"{name} = {name} + {self.r.choice([1, 1, 1, 2])}"]] + ["}"]
+
+    def span_loop(self):
+        """A loop over a local record whose address went into a call that keeps it or does not (`nocapture`)."""
+        self.fresh += 1
+        s, i = f"s{self.fresh}", f"i{self.fresh}"
+        calls = [f"span_touch(&{s}, x_u64)", f"span_keep(&{s})", f"span_poke({self.leaf('u64')})", f"(*span_same(&{s})).len = 5"]
+        steps = [f"(*{s}.at)[{i}] = (*{s}.at)[{i}] +% {s}.last", f"{s}.last = {s}.last +% {self.leaf('u64')}",
+                 f"(*{self.r.choice('pq')}_u64)[{i}] = {s}.len", f"z_u64 = z_u64 *% 31 +% {s}.len"] + calls
+        out = [f"var {s}: Span = Span {{ at: {self.r.choice('pq')}_u64, len: {self.r.randrange(CELLS + 1)}, last: x_u64 }}"]
+        # Half of the time no call keeps the address: only then the fields may stay in registers.
+        kept = self.r.random() < 0.5
+        steps = steps if kept else steps[:5]
+        out += self.r.sample(calls, self.r.randrange(3)) if kept else calls[:1]
+        out += [f"var {i}: usize = 0", f"while ({i} as u64) < ({s}.len & 15) {{"]
+        out += ["    " + step for step in self.r.sample(steps, self.r.randrange(1, 5))]
+        return out + [f"    {i} = {i} + 1", "}", f"y_u64 = y_u64 ^ {s}.len ^ {s}.last", "KEPT = 0"]
+
     def block(self, depth, count):
         out = []
         for _ in range(count):
@@ -165,6 +198,10 @@ class Program:
                 out += self.compare_chain(depth)
             elif depth > 0 and pick > 0.94:
                 out += self.copy_loop()
+            elif depth > 0 and pick > 0.87:
+                out += self.neighbour_loop()
+            elif depth > 0 and pick > 0.83:
+                out += self.span_loop()
             elif depth > 0 and pick < 0.07:
                 out += self.split_loop(depth)
             elif depth > 0 and pick < 0.35:
@@ -224,9 +261,35 @@ fn io_store(p: *mut u64, v: u64) {
 """
 
 
+SPAN = f"""struct Span {{ at: *mut [u64; {CELLS}], len: u64, last: u64 }}
+static mut KEPT: usize = 0
+
+#[no_inline]
+fn span_touch(s: *mut Span, by: u64) {{
+    (*s).len = ((*s).len +% by) & 15
+}}
+
+#[no_inline]
+fn span_keep(s: *mut Span) {{
+    // Turned around, or the escape check refuses the program.
+    KEPT = (s as usize) ^ 1
+}}
+
+#[no_inline]
+fn span_same(s: *mut Span) -> *mut Span {{
+    return s
+}}
+
+#[no_inline]
+fn span_poke(v: u64) {{
+    if KEPT != 0 {{ (*((KEPT ^ 1) as *mut Span)).len = v & 15 }}
+}}
+"""
+
+
 def main():
     p = Program(int(sys.argv[1]))
-    lines = [PRINT, DEVICE_HELPERS] if p.devices else [PRINT]
+    lines = [PRINT, SPAN, DEVICE_HELPERS] if p.devices else [PRINT, SPAN]
     names = [f"f{k}" for k in range(p.r.randrange(1, 4))]
     for n in names:
         lines += p.function(n)
