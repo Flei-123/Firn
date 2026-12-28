@@ -16,8 +16,6 @@ NOT_IN_FREESERIF = ("telu", "knda", "khmr", "mymr")
 
 # (font file, word) -> why it differs from HarfBuzz
 KNOWN = {
-    ("NotoSansTelugu-Regular.ttf", "రాష్ట్రం"): "contextual GPOS (dist) is not read by font.gpos",
-    ("NotoSansTelugu-Regular.ttf", "కృష్ణ"): "contextual GPOS (dist) is not read by font.gpos",
     ("FreeSerif.ttf", "वर्णों"): "HarfBuzz leaves the anusvara after a reph unattached, the font's mkmk attaches it",
 }
 

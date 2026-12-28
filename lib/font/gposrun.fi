@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/gposrun.fi -- the distance adjustments of a glyph run (GPOS single, pair and contextual lookups),
+// applied lookup by lookup under each lookup's flags. The Indic `dist` features live here.
+// Mark attachment is font.gposmark.
+
+import font.gpos
+import font.gposmark
+import font.otcontext
+import font.otlayout
+import font.otsequence
+
+export {
+    gpos_run,
+}
+
+const EXTENSION: u32 = 9
+const SINGLE: u32 = 1
+const PAIR: u32 = 2
+const CONTEXT: u32 = 7
+const CHAIN_CONTEXT: u32 = 8
+const GLYPHS_MAX: usize = 256
+
+struct Run {
+    t: *mut otlayout.OtTable,
+    gdef: *mut otlayout.OtTable,
+    gids: *mut u32,
+    n: usize,
+    adv: *mut i32,
+    shift: *mut i32,
+    rise: *mut i32,
+    skip: [u8; 256],
+}
+
+#[no_gc]
+fn gid_at(r: *mut Run, i: usize) -> u32 {
+    unsafe {
+        return *(((*r).gids as u64 + (i * 4) as u64) as *mut u32)
+    }
+}
+
+#[no_gc]
+fn add(at: *mut i32, i: usize, v: i32) {
+    unsafe {
+        let p: *mut i32 = (at as u64 + (i * 4) as u64) as *mut i32
+        *p = *p + v
+    }
+}
+
+#[no_gc]
+fn lookup_kind(r: *mut Run, lk: usize) -> u32 {
+    var kind: u32 = 0
+    unsafe {
+        if otlayout.ot_subtable_count((*r).t, lk) > 0 {
+            otlayout.ot_subtable((*r).t, lk, 0, EXTENSION, &kind)
+        }
+    }
+    return kind
+}
+
+// A single or pair lookup at one position; the pair partner is the next glyph the flags let through.
+#[no_gc]
+fn apply_at(r: *mut Run, lk: usize, kind: u32, pos: usize) {
+    unsafe {
+        if pos >= (*r).n {
+            return
+        }
+        if kind == SINGLE {
+            var one: gpos.GposSingle = gpos.GposSingle { adv: 0, place: 0, rise: 0, nadv: 0, nplace: 0, adv_dev: [0; 4], place_dev: [0; 4] }
+            gpos.gpos_lookup_single((*r).t, lk, gid_at(r, pos), &one)
+            add((*r).adv, pos, one.adv)
+            add((*r).shift, pos, one.place)
+            add((*r).rise, pos, one.rise)
+            return
+        }
+        var next: usize = pos + 1
+        while next < (*r).n && gposmark.lookup_skips((*r).t, (*r).gdef, lk, gid_at(r, next)) {
+            next = next + 1
+        }
+        if kind == PAIR && next < (*r).n {
+            var pair: gpos.GposPair = gpos.GposPair { adv: 0, ndev: 0, dev: [0; 4] }
+            gpos.gpos_lookup_pair((*r).t, lk, gid_at(r, pos), gid_at(r, next), &pair)
+            add((*r).adv, pos, pair.adv)
+        }
+    }
+}
+
+// The nested lookups of the rule that matched.
+#[no_gc]
+fn apply_hit(r: *mut Run, hit: *mut otcontext.CtxHit) {
+    unsafe {
+        var j: usize = 0
+        while j < (*hit).n {
+            let lk: usize = otlayout.ot_lookup((*r).t, (*hit).lookup[j])
+            if lk != 0 {
+                apply_at(r, lk, lookup_kind(r, lk), (*hit).pos[j])
+            }
+            j = j + 1
+        }
+    }
+}
+
+#[no_gc]
+fn apply_lookup(r: *mut Run, lk: usize) {
+    let kind: u32 = lookup_kind(r, lk)
+    if kind != SINGLE && kind != PAIR && kind != CONTEXT && kind != CHAIN_CONTEXT {
+        return
+    }
+    unsafe {
+        var i: usize = 0
+        while i < (*r).n {
+            (*r).skip[i] = 0
+            if gposmark.lookup_skips((*r).t, (*r).gdef, lk, gid_at(r, i)) {
+                (*r).skip[i] = 1
+            }
+            i = i + 1
+        }
+        var q: otsequence.CtxSeq = otsequence.seq_positions((*r).gids as u64, (&(*r).skip[0]) as u64, (*r).n)
+        var hit: otcontext.CtxHit = otcontext.ctx_hit_none(0)
+        var at: usize = 0
+        while at < (*r).n {
+            var next: usize = at + 1
+            if (*r).skip[at] == 0 as u8 {
+                if kind == SINGLE || kind == PAIR {
+                    apply_at(r, lk, kind, at)
+                } else if otcontext.ctx_lookup((*r).t, lk, EXTENSION, kind == CHAIN_CONTEXT, &q, at, &hit) {
+                    apply_hit(r, &hit)
+                    next = hit.end
+                }
+            }
+            at = next
+        }
+    }
+}
+
+// Runs the lookups of `set` over `n` glyphs, adding to `adv`, `shift` and `rise` ([i32], n entries each).
+#[no_gc]
+fn gpos_run(t: *mut otlayout.OtTable, gdef: *mut otlayout.OtTable, set: *mut otlayout.OtLookups,
+    gids: *mut u32, n: usize, adv: *mut i32, shift: *mut i32, rise: *mut i32) {
+    if n > GLYPHS_MAX {
+        return
+    }
+    var r: Run = Run { t: t, gdef: gdef, gids: gids, n: n, adv: adv, shift: shift, rise: rise, skip: [0; 256] }
+    var i: usize = 0
+    unsafe {
+        while i < (*set).n {
+            let lk: usize = otlayout.ot_lookup(t, (*set).idx[i] as u32)
+            if lk != 0 {
+                apply_lookup(&r, lk)
+            }
+            i = i + 1
+        }
+    }
+}

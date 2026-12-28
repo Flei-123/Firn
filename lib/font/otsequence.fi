@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/otsequence.fi -- the glyph sequence that contextual rules (font.otcontext) walk. Plain data instead of
+// callbacks, because function values cannot be called from #[no_gc] code.
+//
+// A position holds one glyph, plus the EXTRA glyphs a multiple substitution put behind it. A UNIT
+// (`position * unit + k`, k = 0 the position itself) names one glyph; with `unit` 1 there are no extras.
+
+export {
+    UNIT, MAX_EXTRA, CtxExtras, CtxSeq, extras_none, extra_count, extra_first,
+    seq_positions, seq_next, seq_prev, seq_gid, seq_hidden,
+}
+
+import font.otlayout
+
+const UNIT: usize = 128
+const MAX_EXTRA: usize = 64
+const GDEF_MARK: u32 = 3
+
+// The extras, grouped by position in ascending order of k, the groups not sorted.
+struct CtxExtras {
+    n: usize,
+    pos: [u32; 64],
+    gid: [u32; 64],
+}
+
+struct CtxSeq {
+    gids: u64, // [u32], one per position
+    skip: u64, // [u8], non-zero hides the position
+    end: usize, // units are below this
+    unit: usize,
+    mark_cd: usize, // absolute offset of the GDEF classes if marks are hidden, else 0
+    extras: *mut CtxExtras, // null: none
+}
+
+#[no_gc]
+fn extras_none() -> CtxExtras {
+    return CtxExtras { n: 0, pos: [0; 64], gid: [0; 64] }
+}
+
+// A sequence of `n` positions without extras.
+#[no_gc]
+fn seq_positions(gids: u64, skip: u64, n: usize) -> CtxSeq {
+    return CtxSeq { gids: gids, skip: skip, end: n, unit: 1, mark_cd: 0, extras: 0 as u64 as *mut CtxExtras }
+}
+
+// Index of the first extra of `pos`, or the count if it has none.
+#[no_gc]
+fn extra_first(x: *mut CtxExtras, pos: usize) -> usize {
+    unsafe {
+        var i: usize = 0
+        while i < (*x).n && (*x).pos[i] != pos as u32 {
+            i = i + 1
+        }
+        return i
+    }
+}
+
+#[no_gc]
+fn extra_count(x: *mut CtxExtras, pos: usize) -> usize {
+    unsafe {
+        if x as u64 == 0 || (*x).n == 0 {
+            return 0
+        }
+        var i: usize = extra_first(x, pos)
+        var c: usize = 0
+        while i < (*x).n && (*x).pos[i] == pos as u32 {
+            c = c + 1
+            i = i + 1
+        }
+        return c
+    }
+}
+
+// The next unit (the first of the next position behind the last extra).
+#[no_gc]
+fn seq_next(q: *mut CtxSeq, u: usize) -> usize {
+    unsafe {
+        let pos: usize = u / (*q).unit
+        if (u % (*q).unit) < extra_count((*q).extras, pos) {
+            return u + 1
+        }
+        return (pos + 1) * (*q).unit
+    }
+}
+
+// The unit before `u` (u > 0): the last extra of the position before, if it has any.
+#[no_gc]
+fn seq_prev(q: *mut CtxSeq, u: usize) -> usize {
+    unsafe {
+        if u % (*q).unit > 0 {
+            return u - 1
+        }
+        let pos: usize = u / (*q).unit - 1
+        return pos * (*q).unit + extra_count((*q).extras, pos)
+    }
+}
+
+#[no_gc]
+fn seq_gid(q: *mut CtxSeq, u: usize) -> u32 {
+    unsafe {
+        let pos: usize = u / (*q).unit
+        let k: usize = u % (*q).unit
+        if k == 0 {
+            return *(((*q).gids + (pos * 4) as u64) as *mut u32)
+        }
+        if k > extra_count((*q).extras, pos) {
+            return 0
+        }
+        return (*(*q).extras).gid[extra_first((*q).extras, pos) + k - 1]
+    }
+}
+
+// Does the unit not count (absorbed into a ligature, or a hidden mark)? `t` is the font from its first octet on.
+#[no_gc]
+fn seq_hidden(q: *mut CtxSeq, t: *mut otlayout.OtTable, u: usize) -> bool {
+    unsafe {
+        if *(((*q).skip + (u / (*q).unit) as u64) as *mut u8) != 0 as u8 {
+            return true
+        }
+        return (*q).mark_cd != 0 && otlayout.ot_class(t, (*q).mark_cd, seq_gid(q, u)) == GDEF_MARK
+    }
+}

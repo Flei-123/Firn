@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/otcontext.fi -- the contextual subtables of OpenType layout (formats 1-3, plain and chaining). GSUB types
+// 5/6 and GPOS types 7/8 share this layout, so both match through here and apply the nested lookups themselves.
+//
+// The glyph sequence comes as font.otsequence data.
+
+import font.otlayout
+import font.otsequence
+
+export {
+    CtxRule, CtxHit, CTX_MAX_ACTIONS, ctx_hit_none, ctx_coverage_rule, ctx_lookup, ctx_forward, ctx_backward,
+}
+
+const CTX_MAX_ACTIONS: usize = 8
+const CTX_MAX_INPUT: usize = 16
+const MODE_GLYPHS: u32 = 1
+const MODE_CLASSES: u32 = 2
+const MODE_COVERAGES: u32 = 3
+
+// How the entries of a rule are read. Offsets of coverages count from `st`.
+struct CtxRule {
+    mode: u32,
+    st: usize,
+    cd_back: usize,
+    cd_input: usize,
+    cd_ahead: usize,
+}
+
+struct CtxHit {
+    hit: bool,
+    end: usize, // position behind the matched input
+    n: usize, // nested lookups to run
+    pos: [usize; 8],
+    lookup: [u32; 8],
+    input: [usize; 16],
+}
+
+#[no_gc]
+fn ctx_hit_none(at: usize) -> CtxHit {
+    return CtxHit { hit: false, end: at, n: 0, pos: [0; 8], lookup: [0; 8], input: [0; 16] }
+}
+
+#[no_gc]
+fn ctx_coverage_rule(st: usize) -> CtxRule {
+    return CtxRule { mode: MODE_COVERAGES, st: st, cd_back: 0, cd_input: 0, cd_ahead: 0 }
+}
+
+#[no_gc]
+fn u16at(t: *mut otlayout.OtTable, at: usize) -> usize {
+    return otlayout.ot_u16(t, at) as usize
+}
+
+// Does the entry `c` of the array `arr` (2 octets each) fit the glyph?
+#[no_gc]
+fn fits(t: *mut otlayout.OtTable, r: *mut CtxRule, arr: usize, c: usize, gid: u32, cd: usize) -> bool {
+    unsafe {
+        let v: u32 = otlayout.ot_u16(t, arr + c * 2)
+        if (*r).mode == MODE_GLYPHS {
+            return gid == v
+        }
+        if (*r).mode == MODE_CLASSES {
+            if cd == 0 {
+                return v == 0 as u32 // no ClassDef: everything is class 0
+            }
+            return otlayout.ot_class(t, cd, gid) == v
+        }
+        return otlayout.ot_coverage(t, (*r).st + v as usize, gid) >= 0
+    }
+}
+
+// `count` entries forward from `from`; `record` gets the matched positions, `end` the position behind the last.
+#[no_gc]
+fn ctx_forward(t: *mut otlayout.OtTable, q: *mut otsequence.CtxSeq, r: *mut CtxRule, from: usize, arr: usize, count: usize,
+    cd: usize, record: *mut usize, end: *mut usize) -> bool {
+    unsafe {
+        var pos: usize = from
+        var c: usize = 0
+        while c < count {
+            while pos < (*q).end && otsequence.seq_hidden(q, t, pos) {
+                pos = otsequence.seq_next(q, pos)
+            }
+            if pos >= (*q).end || !fits(t, r, arr, c, otsequence.seq_gid(q, pos), cd) {
+                return false
+            }
+            if record as u64 != 0 {
+                *((record as u64 + (c * 8) as u64) as *mut usize) = pos
+            }
+            pos = otsequence.seq_next(q, pos)
+            c = c + 1
+        }
+        *end = pos
+        return true
+    }
+}
+
+// `count` entries backward from before `at` (entry 0 is the nearest).
+#[no_gc]
+fn ctx_backward(t: *mut otlayout.OtTable, q: *mut otsequence.CtxSeq, r: *mut CtxRule, at: usize, arr: usize, count: usize,
+    cd: usize) -> bool {
+    unsafe {
+        var pos: usize = at
+        var c: usize = 0
+        while c < count {
+            var found: bool = false
+            while pos > 0 && !found {
+                pos = otsequence.seq_prev(q, pos)
+                found = !otsequence.seq_hidden(q, t, pos)
+            }
+            if !found || !fits(t, r, arr, c, otsequence.seq_gid(q, pos), cd) {
+                return false
+            }
+            c = c + 1
+        }
+        return true
+    }
+}
+
+// The parts of one rule: offsets of the arrays and their entry counts. `input` starts at the SECOND glyph.
+struct Parts {
+    back: usize,
+    nback: usize,
+    input: usize,
+    ninput: usize, // including the first glyph
+    ahead: usize,
+    nahead: usize,
+    records: usize,
+    nrecords: usize,
+}
+
+#[no_gc]
+fn match_parts(t: *mut otlayout.OtTable, q: *mut otsequence.CtxSeq, r: *mut CtxRule, at: usize, p: *mut Parts, out: *mut CtxHit) -> bool {
+    unsafe {
+        let ni: usize = (*p).ninput
+        if ni < 1 || ni > CTX_MAX_INPUT {
+            return false
+        }
+        (*out).input[0] = at
+        var end: usize = otsequence.seq_next(q, at)
+        if ni > 1 && !ctx_forward(t, q, r, end, (*p).input, ni - 1, (*r).cd_input, &(*out).input[1], &end) {
+            return false
+        }
+        if (*p).nback > 0 && !ctx_backward(t, q, r, at, (*p).back, (*p).nback, (*r).cd_back) {
+            return false
+        }
+        var behind: usize = 0
+        if (*p).nahead > 0 && !ctx_forward(t, q, r, end, (*p).ahead, (*p).nahead, (*r).cd_ahead, 0 as u64 as *mut usize, &behind) {
+            return false
+        }
+        var j: usize = 0
+        var na: usize = 0
+        while j < (*p).nrecords && na < CTX_MAX_ACTIONS {
+            let sq: usize = u16at(t, (*p).records + j * 4)
+            if sq < ni {
+                (*out).pos[na] = (*out).input[sq]
+                (*out).lookup[na] = otlayout.ot_u16(t, (*p).records + j * 4 + 2)
+                na = na + 1
+            }
+            j = j + 1
+        }
+        (*out).n = na
+        (*out).hit = true
+        (*out).end = end
+        return true
+    }
+}
+
+// A rule of format 1 or 2 at `at_rule`.
+#[no_gc]
+fn set_rule(t: *mut otlayout.OtTable, at_rule: usize, chain: bool) -> Parts {
+    var p: Parts = Parts { back: 0, nback: 0, input: 0, ninput: 0, ahead: 0, nahead: 0, records: 0, nrecords: 0 }
+    if !chain {
+        p.ninput = u16at(t, at_rule)
+        p.nrecords = u16at(t, at_rule + 2)
+        p.input = at_rule + 4
+        if p.ninput >= 1 {
+            p.records = p.input + (p.ninput - 1) * 2
+        }
+        return p
+    }
+    p.nback = u16at(t, at_rule)
+    p.back = at_rule + 2
+    var at: usize = p.back + p.nback * 2
+    p.ninput = u16at(t, at)
+    p.input = at + 2
+    if p.ninput < 1 {
+        return p
+    }
+    at = p.input + (p.ninput - 1) * 2
+    p.nahead = u16at(t, at)
+    p.ahead = at + 2
+    at = p.ahead + p.nahead * 2
+    p.nrecords = u16at(t, at)
+    p.records = at + 2
+    return p
+}
+
+// The rules of one set (format 1: per glyph, format 2: per class).
+#[no_gc]
+fn match_set(t: *mut otlayout.OtTable, q: *mut otsequence.CtxSeq, r: *mut CtxRule, at: usize, set: usize, chain: bool,
+    out: *mut CtxHit) -> bool {
+    let nr: usize = u16at(t, set)
+    var i: usize = 0
+    while i < nr {
+        var p: Parts = set_rule(t, set + u16at(t, set + 2 + i * 2), chain)
+        if match_parts(t, q, r, at, &p, out) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+#[no_gc]
+fn glyph_sets(t: *mut otlayout.OtTable, q: *mut otsequence.CtxSeq, st: usize, chain: bool, at: usize, first: u32,
+    out: *mut CtxHit) -> bool {
+    let ci: i32 = otlayout.ot_coverage(t, st + u16at(t, st + 2), first)
+    if ci < 0 || (ci as usize) >= u16at(t, st + 4) {
+        return false
+    }
+    var r: CtxRule = CtxRule { mode: MODE_GLYPHS, st: st, cd_back: 0, cd_input: 0, cd_ahead: 0 }
+    return match_set(t, q, &r, at, st + u16at(t, st + 6 + (ci as usize) * 2), chain, out)
+}
+
+// The offset `o` of a ClassDef in the subtable `st`; 0 stays 0.
+#[no_gc]
+fn class_def(st: usize, o: usize) -> usize {
+    if o == 0 {
+        return 0
+    }
+    return st + o
+}
+
+#[no_gc]
+fn class_sets(t: *mut otlayout.OtTable, q: *mut otsequence.CtxSeq, st: usize, chain: bool, at: usize, first: u32,
+    out: *mut CtxHit) -> bool {
+    if otlayout.ot_coverage(t, st + u16at(t, st + 2), first) < 0 {
+        return false
+    }
+    var r: CtxRule = CtxRule { mode: MODE_CLASSES, st: st, cd_back: 0, cd_input: 0, cd_ahead: 0 }
+    var count_at: usize = st + 6
+    if chain {
+        r.cd_back = class_def(st, u16at(t, st + 4))
+        r.cd_input = class_def(st, u16at(t, st + 6))
+        r.cd_ahead = class_def(st, u16at(t, st + 8))
+        count_at = st + 10
+    } else {
+        r.cd_input = class_def(st, u16at(t, st + 4))
+    }
+    var cls: usize = 0
+    if r.cd_input != 0 {
+        cls = otlayout.ot_class(t, r.cd_input, first) as usize
+    }
+    if cls >= u16at(t, count_at) {
+        return false
+    }
+    let so: usize = u16at(t, count_at + 2 + cls * 2)
+    return so != 0 && match_set(t, q, &r, at, st + so, chain, out)
+}
+
+#[no_gc]
+fn coverage_rule(t: *mut otlayout.OtTable, q: *mut otsequence.CtxSeq, st: usize, chain: bool, at: usize, first: u32,
+    out: *mut CtxHit) -> bool {
+    var p: Parts = Parts { back: 0, nback: 0, input: 0, ninput: 0, ahead: 0, nahead: 0, records: 0, nrecords: 0 }
+    var covers: usize = 0
+    if chain {
+        p.nback = u16at(t, st + 2)
+        p.back = st + 4
+        var a: usize = p.back + p.nback * 2
+        p.ninput = u16at(t, a)
+        covers = a + 2
+        a = covers + p.ninput * 2
+        p.nahead = u16at(t, a)
+        p.ahead = a + 2
+        a = p.ahead + p.nahead * 2
+        p.nrecords = u16at(t, a)
+        p.records = a + 2
+    } else {
+        p.ninput = u16at(t, st + 2)
+        p.nrecords = u16at(t, st + 4)
+        covers = st + 6
+        p.records = covers + p.ninput * 2
+    }
+    if p.ninput < 1 || otlayout.ot_coverage(t, st + u16at(t, covers), first) < 0 {
+        return false
+    }
+    p.input = covers + 2
+    var r: CtxRule = ctx_coverage_rule(st)
+    return match_parts(t, q, &r, at, &p, out)
+}
+
+// The first rule of the contextual lookup `lk` that fits at `at`. `ext_type` is the extension type of the table.
+#[no_gc]
+fn ctx_lookup(t: *mut otlayout.OtTable, lk: usize, ext_type: u32, chain: bool, q: *mut otsequence.CtxSeq, at: usize,
+    out: *mut CtxHit) -> bool {
+    unsafe {
+        *out = ctx_hit_none(at)
+        let first: u32 = otsequence.seq_gid(q, at)
+        let nsub: usize = otlayout.ot_subtable_count(t, lk)
+        var s: usize = 0
+        var done: bool = false
+        while s < nsub && !done {
+            var kind: u32 = 0
+            let st: usize = otlayout.ot_subtable(t, lk, s, ext_type, &kind)
+            let fmt: u32 = otlayout.ot_u16(t, st)
+            if fmt == MODE_GLYPHS {
+                done = glyph_sets(t, q, st, chain, at, first, out)
+            } else if fmt == MODE_CLASSES {
+                done = class_sets(t, q, st, chain, at, first, out)
+            } else if fmt == MODE_COVERAGES {
+                done = coverage_rule(t, q, st, chain, at, first, out)
+            }
+            s = s + 1
+        }
+        return done
+    }
+}

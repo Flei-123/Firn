@@ -3,7 +3,7 @@
 // mark attachment. A mark is what GDEF calls a mark, not what Unicode does: many vowel signs are spacing.
 
 import font.ttf
-import font.gpos
+import font.gposrun
 import font.gposmark
 import font.otlayout
 
@@ -16,7 +16,7 @@ const GDEF_MARK: u32 = 3
 struct Placement {
     t: otlayout.OtTable, // GPOS
     gdef: otlayout.OtTable,
-    adjust: gpos.GposKerning,
+    adjust: otlayout.OtLookups,
     attach: otlayout.OtLookups,
     has_gpos: bool,
     has_marks: bool,
@@ -26,7 +26,7 @@ struct Placement {
 #[no_gc]
 fn placement_new() -> Placement {
     return Placement {
-        t: otlayout.ot_table(0, 0, 0), gdef: otlayout.ot_table(0, 0, 0), adjust: gpos.gpos_none(),
+        t: otlayout.ot_table(0, 0, 0), gdef: otlayout.ot_table(0, 0, 0), adjust: otlayout.ot_lookups_none(),
         attach: otlayout.ot_lookups_none(), has_gpos: false, has_marks: false, zero_marks: false,
     }
 }
@@ -50,7 +50,7 @@ fn table_of(f: *mut ttf.Font, a: u32, b: u32, c: u32, d: u32, out: *mut otlayout
 fn placement_bind(p: *mut Placement, f: *mut ttf.Font, script: u32, zero_marks: bool) {
     unsafe {
         (*p).zero_marks = zero_marks
-        (*p).adjust = gpos.gpos_none()
+        (*p).adjust = otlayout.ot_lookups_none()
         (*p).has_marks = false
         table_of(f, 71, 68, 69, 70, &(*p).gdef) // GDEF
         (*p).has_gpos = table_of(f, 71, 80, 79, 83, &(*p).t) // GPOS
@@ -61,9 +61,7 @@ fn placement_bind(p: *mut Placement, f: *mut ttf.Font, script: u32, zero_marks: 
             otlayout.ot_tag(100, 105, 115, 116), otlayout.ot_tag(97, 98, 118, 109), // dist abvm
             otlayout.ot_tag(98, 108, 119, 109), otlayout.ot_tag(107, 101, 114, 110), // blwm kern
         ]
-        if otlayout.ot_collect(&(*p).t, otlayout.ot_script(&(*p).t, script), 0 as u32, 0, &tags[0], 4, 0, &(*p).adjust.lookups) {
-            (*p).adjust.has_single = 1
-        }
+        otlayout.ot_collect(&(*p).t, otlayout.ot_script(&(*p).t, script), 0 as u32, 0, &tags[0], 4, 0, &(*p).adjust)
         (*p).has_marks = gposmark.mark_select(&(*p).t, script, &(*p).attach)
     }
 }
@@ -82,29 +80,15 @@ fn is_mark(p: *mut Placement, gid: u32) -> bool {
     }
 }
 
-// The advance of a glyph with the adjustments that concern it and its neighbour; `shift` gets its own offset.
+// The advance a glyph has before the GPOS adjustments.
 #[no_gc]
-fn advance_of(p: *mut Placement, f: *mut ttf.Font, gid: u32, next: u32, shift: *mut i32) -> i32 {
+fn advance_of(p: *mut Placement, f: *mut ttf.Font, gid: u32) -> i32 {
     unsafe {
-        *shift = 0
-        var adv: i32 = ttf.font_advance(f, gid)
         if (*p).zero_marks && is_mark(p, gid) {
-            adv = 0
+            return 0
         }
-        if !(*p).has_gpos || (*p).adjust.lookups.n == 0 {
-            return adv
-        }
-        var one: gpos.GposSingle = gpos.GposSingle { adv: 0, place: 0, nadv: 0, nplace: 0, adv_dev: [0; 4], place_dev: [0; 4] }
-        gpos.gpos_single(&(*p).t, &(*p).adjust, gid, &one)
-        *shift = one.place
-        adv = adv + one.adv
-        if next != 0 {
-            var pair: gpos.GposPair = gpos.GposPair { adv: 0, ndev: 0, dev: [0; 4] }
-            gpos.gpos_pair(&(*p).t, &(*p).adjust, gid, next, &pair)
-            adv = adv + pair.adv
-        }
-        return adv
     }
+    return ttf.font_advance(f, gid)
 }
 
 struct Cursor {
@@ -139,21 +123,29 @@ fn attach(p: *mut Placement, c: *mut Cursor, gid: u32, x: *mut i32, y: *mut i32)
 fn placement_run(p: *mut Placement, f: *mut ttf.Font, gids: *mut u32, n: usize, xs: *mut i32, ys: *mut i32,
     lefts: *mut i32, advs: *mut i32) -> i32 {
     var c: Cursor = Cursor { pen: 0, base_x: 0, base_gid: 0, mark_x: 0, mark_y: 0, mark_gid: 0 }
+    var more: [i32; 256] = [0; 256]
+    var moved: [i32; 256] = [0; 256]
+    var raised: [i32; 256] = [0; 256]
+    unsafe {
+        if (*p).has_gpos && n <= 256 {
+            gposrun.gpos_run(&(*p).t, &(*p).gdef, &(*p).adjust, gids, n, &more[0], &moved[0], &raised[0])
+        }
+    }
     var i: usize = 0
     while i < n {
         unsafe {
             let at: u64 = (i * 4) as u64
             let gid: u32 = *((gids as u64 + at) as *mut u32)
-            var next: u32 = 0
-            if i + 1 < n {
-                next = *((gids as u64 + at + 4) as *mut u32)
-            }
-            var shift: i32 = 0
-            let adv: i32 = advance_of(p, f, gid, next, &shift)
-            var x: i32 = c.pen + shift
+            let adv: i32 = advance_of(p, f, gid) + more[i]
+            var x: i32 = c.pen
             var y: i32 = 0
             if is_mark(p, gid) {
                 attach(p, &c, gid, &x, &y)
+            }
+            // after the attachment: fonts adjust attached marks with later `dist` lookups
+            x = x + moved[i]
+            y = y + raised[i]
+            if is_mark(p, gid) {
                 c.mark_x = x
                 c.mark_y = y
                 c.mark_gid = gid
