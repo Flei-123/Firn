@@ -7,11 +7,11 @@ import std.rt
 
 export {
     startup, set_u32, set_u64, set_guid, get_u32, get_u64, video_type, bytes_sample, texture_sample, take_bytes,
-    Candidates, find, candidate, find_free, name_of, message, pack, pull,
-    PULL_ERROR, PULL_EMPTY, PULL_BYTES, PULL_NEW_TYPE,
+    Candidates, find, candidate, find_free, name_of, message, pack, pull, pull_sample, attach_device, texture_in,
+    PULL_ERROR, PULL_EMPTY, PULL_BYTES, PULL_SAMPLE, PULL_NEW_TYPE,
     FORMAT_H264, FORMAT_NV12, MT_SUBTYPE, MT_FRAME_SIZE, MT_AVG_BITRATE, MT_PROFILE, MT_KEY_SPACING, MT_STRIDE,
     MT_APERTURE, LOW_LATENCY, ASYNC, ASYNC_UNLOCK, CATEGORY_ENCODER, CATEGORY_DECODER, FIND_HARDWARE, FIND_SYNC,
-    MSG_FLUSH, MSG_SET_D3D_MANAGER, MSG_BEGIN, MSG_END, MSG_START_OF_STREAM, PROVIDES_SAMPLES,
+    MSG_FLUSH, MSG_BEGIN, MSG_END, MSG_START_OF_STREAM, PROVIDES_SAMPLES,
 }
 
 const FORMAT_H264: str = "34363248-0000-0010-8000-00AA00389B71"
@@ -37,6 +37,7 @@ const CATEGORY_ENCODER: str = "F79EAC7D-E545-4387-BDEE-D647D7BDE42A"
 const CATEGORY_DECODER: str = "D6C02D4B-6833-45B4-971A-05A4B04BAB91"
 const IID_TRANSFORM: str = "BF94C121-5B05-4E6F-8000-BA598961414D"
 const IID_TEXTURE2D: str = "6F15AAF2-D208-4E89-9AB4-489535D34F9C"
+const IID_DXGI_BUFFER: str = "E7174CFA-1C9E-48B1-8866-626226BFC258"
 const IID_2D_BUFFER: str = "7DC9D5F9-9ED9-44EC-9BBF-0600BB589FBB"
 
 const MF_VERSION: u64 = 131184
@@ -59,6 +60,7 @@ const PULL_ERROR: i32 = -1
 const PULL_EMPTY: i32 = 0
 const PULL_BYTES: i32 = 1
 const PULL_NEW_TYPE: i32 = 2 // the transform wants its output type set again
+const PULL_SAMPLE: i32 = 3
 
 // The answer of MFTEnumEx: `n` IMFActivate* at `list`.
 struct Candidates {
@@ -294,21 +296,81 @@ fn name_of(c: *mut Candidates, i: u32, out: *mut u8, cap: usize) {
 
 fn message(t: u64, msg: u64, param: u64) -> u64 { return com.m2(t, 23, msg, param) }
 
-// One ProcessOutput. `size` = the buffer to offer, 0 when the transform brings its own samples.
+// Makes `t` work on the graphics device `dev`. Must happen before the types are negotiated. Returns the
+// IMFDXGIDeviceManager* to release after the transform, 0 = refused.
+fn attach_device(t: u64, dev: u64) -> u64 {
+    unsafe {
+        var token: [u32; 1] = [0]
+        var manager: [u64; 1] = [0]
+        var v: [u64; 2] = [(&token[0]) as u64, (&manager[0]) as u64]
+        var r: u64 = plat("MFCreateDXGIDeviceManager", (&v[0]) as u64, 2)
+        if com.ok(r) {
+            r = com.m2(manager[0], 7, dev, token[0] as u64) // ResetDevice
+        }
+        if com.ok(r) {
+            r = message(t, MSG_SET_D3D_MANAGER, manager[0])
+        }
+        if !com.ok(r) {
+            fault.fail("transform refuses the graphics device", com.hresult(r))
+            com.release(manager[0])
+            return 0
+        }
+        return manager[0]
+    }
+}
+
+// The texture (ID3D11Texture2D*, to release) and the array slice a sample lies in; 0 = it lies in memory.
+fn texture_in(sample: u64, slice: *mut u32) -> u64 {
+    unsafe {
+        var b: [u64; 1] = [0]
+        if !com.ok(com.m2(sample, 40, 0, (&b[0]) as u64)) { // GetBufferByIndex
+            return 0
+        }
+        let surface: u64 = com.query(b[0], IID_DXGI_BUFFER)
+        com.release(b[0])
+        if surface == 0 {
+            return 0
+        }
+        var iid: [u8; 16] = [0; 16]
+        com.guid(IID_TEXTURE2D, (&iid[0]) as u64)
+        var tex: [u64; 1] = [0]
+        com.m2(surface, 3, (&iid[0]) as u64, (&tex[0]) as u64) // GetResource
+        com.m1(surface, 4, slice as u64) // GetSubresourceIndex
+        com.release(surface)
+        return tex[0]
+    }
+}
+
+// One ProcessOutput into memory: PULL_BYTES = `out` holds the octets.
 fn pull(t: u64, size: usize, out: *mut rt.Buf, key: *mut bool) -> i32 {
+    unsafe {
+        var sample: [u64; 1] = [0]
+        let got: i32 = pull_sample(t, size, &sample[0])
+        if got != PULL_SAMPLE {
+            return got
+        }
+        *key = get_u32(sample[0], CLEAN_POINT, 0) == 1
+        let filled: bool = take_bytes(sample[0], out) && rt.buf_len(out) > 0
+        com.release(sample[0])
+        return if filled { PULL_BYTES } else { PULL_EMPTY }
+    }
+}
+
+// One ProcessOutput. `size` = the buffer to offer, 0 when the transform brings its own samples.
+// PULL_SAMPLE = `out` is an IMFSample* to release.
+fn pull_sample(t: u64, size: usize, out: *mut u64) -> i32 {
     unsafe {
         // MFT_OUTPUT_DATA_BUFFER: stream id u32, pSample @8, status u32 @16, pEvents @24
         var db: [u64; 4] = [0, if size > 0 { bytes_sample(0, size) } else { 0 }, 0, 0]
         var status: [u32; 1] = [0]
         let r: u64 = com.m4(t, 25, 0, 1, (&db[0]) as u64, (&status[0]) as u64)
         com.release(db[3])
-        var got: i32 = PULL_EMPTY
         if com.ok(r) && db[1] != 0 {
-            *key = get_u32(db[1], CLEAN_POINT, 0) == 1
-            if take_bytes(db[1], out) && rt.buf_len(out) > 0 {
-                got = PULL_BYTES
-            }
-        } else if com.hresult(r) == E_STREAM_CHANGE {
+            *out = db[1]
+            return PULL_SAMPLE
+        }
+        var got: i32 = PULL_EMPTY
+        if com.hresult(r) == E_STREAM_CHANGE {
             got = PULL_NEW_TYPE
         } else if !com.ok(r) && com.hresult(r) != E_NEED_MORE_INPUT {
             fault.fail("ProcessOutput", com.hresult(r))

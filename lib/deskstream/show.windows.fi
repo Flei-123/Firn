@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/deskstream/show.windows.fi -- an NV12 texture into a window: scaled, with its shape kept, black around it.
+//
+// The window gets a flip-model swap chain: the picture goes to the screen without another copy, and a newer picture
+// replaces one that still waits for the screen, so nothing queues up.
+import deskstream.blit
+import deskstream.d3d
+import deskstream.fault
+import plat.com
+import std.rt
+
+export { Show, show_none, show_open, show_close, show_picture }
+
+const IID_DXGI_DEVICE1: str = "77DB970F-6276-48BA-BA28-070143B4392C"
+const IID_FACTORY2: str = "50C83A1C-E072-4C48-87B0-3630FA36A6D0"
+const IID_TEXTURE2D: str = "6F15AAF2-D208-4E89-9AB4-489535D34F9C"
+const USAGE_RENDER_TARGET: u32 = 32
+const BUFFERS: u32 = 3
+const EFFECT_FLIP_DISCARD: u32 = 4
+const ALPHA_IGNORE: u32 = 3
+const IGNORE_WINDOW_KEYS: u64 = 3 // no Alt+Enter: that key press belongs to the remote screen
+
+struct Show {
+    window: u64, // HWND
+    chain: u64, // IDXGISwapChain1*
+    w: u32, // size of the back buffer = client area
+    h: u32,
+    blitter: blit.Blitter,
+    target: u64, // view of the back buffer
+    pic_w: u32, // what the blitter was made for
+    pic_h: u32,
+    area: blit.Area, // where the picture lies in the window, for the pointer
+}
+
+fn show_none() -> Show {
+    return Show { window: 0, chain: 0, w: 0, h: 0, blitter: blit.blitter_none(), target: 0, pic_w: 0, pic_h: 0,
+        area: blit.Area { left: 0, top: 0, right: 0, bottom: 0 } }
+}
+
+fn drop_blitter(s: *mut Show) {
+    unsafe {
+        com.release((*s).target)
+        (*s).target = 0
+        blit.blitter_close(&(*s).blitter)
+        (*s).pic_w = 0
+        (*s).pic_h = 0
+    }
+}
+
+fn show_close(s: *mut Show) {
+    unsafe {
+        drop_blitter(s)
+        com.release((*s).chain)
+        *s = show_none()
+    }
+}
+
+// The factory that made the adapter of this device: a chain from another factory is refused.
+fn factory_of(g: *mut d3d.Gpu) -> u64 {
+    unsafe {
+        let device: u64 = com.query((*g).dev, IID_DXGI_DEVICE1)
+        com.m1(device, 12, 1) // SetMaximumFrameLatency
+        var adapter: [u64; 1] = [0]
+        com.m1(device, 7, (&adapter[0]) as u64) // GetAdapter
+        com.release(device)
+        var iid: [u8; 16] = [0; 16]
+        com.guid(IID_FACTORY2, (&iid[0]) as u64)
+        var factory: [u64; 1] = [0]
+        com.m2(adapter[0], 6, (&iid[0]) as u64, (&factory[0]) as u64) // GetParent
+        com.release(adapter[0])
+        return factory[0]
+    }
+}
+
+// Width and height of the client area, at least 1.
+fn client_size(window: u64, w: *mut u32, h: *mut u32) {
+    unsafe {
+        var r: [u32; 4] = [0; 4]
+        var v: [u64; 2] = [window, (&r[0]) as u64]
+        com.gate(com.proc("user32.dll", "GetClientRect"), (&v[0]) as u64, 2)
+        *w = if r[2] > 0 { r[2] } else { 1 }
+        *h = if r[3] > 0 { r[3] } else { 1 }
+    }
+}
+
+// `window` belongs to the caller; it can be a child window inside a larger program.
+fn show_open(s: *mut Show, g: *mut d3d.Gpu, window: u64) -> bool {
+    unsafe {
+        *s = show_none()
+        (*s).window = window
+        client_size(window, &(*s).w, &(*s).h)
+        let factory: u64 = factory_of(g)
+        // DXGI_SWAP_CHAIN_DESC1: size, format, no stereo, 1 sample, usage, buffers, scaling STRETCH, effect, alpha, flags
+        var desc: [u32; 12] = [(*s).w, (*s).h, d3d.FORMAT_BGRA, 0, 1, 0, USAGE_RENDER_TARGET, BUFFERS, 0,
+            EFFECT_FLIP_DISCARD, ALPHA_IGNORE, 0]
+        let r: u64 = com.m6(factory, 15, (*g).dev, window, (&desc[0]) as u64, 0, 0, (&(*s).chain) as u64)
+        com.m2(factory, 8, window, IGNORE_WINDOW_KEYS) // MakeWindowAssociation
+        com.release(factory)
+        return com.ok(r) || fault.fail("CreateSwapChainForHwnd", com.hresult(r))
+    }
+}
+
+fn follow_window(s: *mut Show) -> bool {
+    unsafe {
+        var w: [u32; 1] = [0]
+        var h: [u32; 1] = [0]
+        client_size((*s).window, &w[0], &h[0])
+        if w[0] == (*s).w && h[0] == (*s).h {
+            return true
+        }
+        drop_blitter(s) // ResizeBuffers fails while a view holds the back buffer
+        let r: u64 = com.m5((*s).chain, 13, 0, w[0] as u64, h[0] as u64, 0, 0) // ResizeBuffers
+        if !com.ok(r) {
+            return fault.fail("ResizeBuffers", com.hresult(r))
+        }
+        (*s).w = w[0]
+        (*s).h = h[0]
+        return true
+    }
+}
+
+// The largest area with the shape of w x h in the middle of the window.
+fn place(s: *mut Show, w: u32, h: u32) -> blit.Area {
+    unsafe {
+        let ww: u64 = (*s).w as u64
+        let wh: u64 = (*s).h as u64
+        let by_width: bool = ww * h as u64 <= wh * w as u64
+        let pw: u64 = if by_width { ww } else { wh * w as u64 / h as u64 }
+        let ph: u64 = if by_width { ww * h as u64 / w as u64 } else { wh }
+        let x: u64 = (ww - pw) / 2
+        let y: u64 = (wh - ph) / 2
+        return blit.Area { left: x as u32, top: y as u32, right: (x + pw) as u32, bottom: (y + ph) as u32 }
+    }
+}
+
+fn prepare(s: *mut Show, g: *mut d3d.Gpu, w: u32, h: u32) -> bool {
+    unsafe {
+        if (*s).target != 0 && (*s).pic_w == w && (*s).pic_h == h {
+            return true
+        }
+        drop_blitter(s)
+        let b: *mut blit.Blitter = &(*s).blitter
+        if !blit.blitter_open(b, g, w, h, (*s).w, (*s).h) {
+            return false
+        }
+        var iid: [u8; 16] = [0; 16]
+        com.guid(IID_TEXTURE2D, (&iid[0]) as u64)
+        var back: [u64; 1] = [0]
+        com.m3((*s).chain, 9, 0, (&iid[0]) as u64, (&back[0]) as u64) // GetBuffer; 0 is always the next one to draw
+        (*s).target = blit.output_view(b, back[0])
+        com.release(back[0])
+        (*s).area = place(s, w, h)
+        blit.set_colours(b, blit.COLOUR_STUDIO, blit.COLOUR_FULL)
+        blit.set_areas(b, blit.Area { left: 0, top: 0, right: w, bottom: h }, (*s).area,
+            blit.Area { left: 0, top: 0, right: (*s).w, bottom: (*s).h })
+        (*s).pic_w = w
+        (*s).pic_h = h
+        return (*s).target != 0
+    }
+}
+
+// Shows the w x h pixels at the top left of slice `slice`. Never waits for the screen.
+fn show_picture(s: *mut Show, g: *mut d3d.Gpu, tex: u64, slice: u32, w: u32, h: u32) -> bool {
+    unsafe {
+        if !follow_window(s) || !prepare(s, g, w, h) {
+            return false
+        }
+        let from: u64 = blit.input_view(&(*s).blitter, tex, slice)
+        let drawn: bool = from != 0 && blit.blit(&(*s).blitter, from, (*s).target)
+        com.release(from)
+        if !drawn {
+            return false
+        }
+        let r: u64 = com.m2((*s).chain, 8, 0, 0) // Present without waiting
+        return com.ok(r) || fault.fail("Present", com.hresult(r))
+    }
+}

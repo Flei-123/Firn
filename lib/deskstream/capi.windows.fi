@@ -7,10 +7,12 @@
 // Handles are opaque; one handle belongs to one thread at a time, different handles are independent. Pointers in the
 // answer structs stay valid until the next call with the same handle. New fields and functions are only added at the
 // end; VERSION grows when an existing one changes.
+import deskstream.blit
 import deskstream.fault
 import deskstream.h264dec
 import deskstream.host
 import deskstream.screens
+import deskstream.view
 import input.sendinput
 import media.video.convert
 import plat.com
@@ -41,6 +43,16 @@ struct DsCursor {
     x: i32, // desktop pixels
     y: i32,
     visible: u32,
+}
+
+struct DsArea {
+    x: u32, // the picture inside the window, pixels
+    y: u32,
+    w: u32,
+    h: u32,
+    stream_w: u32,
+    stream_h: u32,
+    on_card: u32, // 1 = decoded on the graphics card, 0 = by the processor
 }
 
 struct DsPicture {
@@ -157,7 +169,52 @@ fn ds_close(stream: u64) {
     }
 }
 
-// ---------------------------------------------------------------- H.264 -> picture
+// ---------------------------------------------------------------- H.264 -> window
+// Decodes on the graphics card and shows the pictures in `window` (HWND, any size, also a child window), shape kept,
+// black around it. 0 = failed. Open, push and close from one thread, which need not be the window's.
+#[export_c]
+fn ds_view_open(window: u64) -> u64 { return view.view_open(window) as u64 }
+
+// One access unit. 1 = a new picture is on its way to the screen, 0 = the decoder wants more, -1 = failed: go on with a
+// key frame.
+#[export_c]
+fn ds_view_push(v: u64, data: *u8, len: u64) -> i32 {
+    unsafe { return view.view_push(v as *mut view.View, data as u64, len as usize) }
+}
+
+// Shows the newest picture again, for a window that changed its size.
+#[export_c]
+fn ds_view_redraw(v: u64) -> i32 {
+    unsafe { return flag(view.view_redraw(v as *mut view.View)) }
+}
+
+// Where the picture lies in the window and how large the stream is, to turn pointer positions into screen positions.
+#[export_c]
+fn ds_view_area(v: u64, out: *mut DsArea) {
+    unsafe {
+        let p: *mut view.View = v as *mut view.View
+        let a: blit.Area = (*p).screen.area
+        *out = DsArea { x: a.left, y: a.top, w: a.right - a.left, h: a.bottom - a.top, stream_w: (*p).screen.pic_w,
+            stream_h: (*p).screen.pic_h, on_card: if (*(*p).decoder).texture != 0 { 1 } else { 0 } }
+    }
+}
+
+// Waits until the newest picture is finished on the graphics card; only for measuring.
+#[export_c]
+fn ds_view_finish(v: u64) -> i32 {
+    unsafe { return flag(view.view_finish(v as *mut view.View)) }
+}
+
+#[export_c]
+fn ds_view_close(v: u64) {
+    unsafe {
+        if v != 0 {
+            view.view_close(v as *mut view.View)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- H.264 -> memory
 #[export_c]
 fn ds_dec_open(w: u32, h: u32) -> u64 {
     unsafe {

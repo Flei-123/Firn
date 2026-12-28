@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/deskstream/blit.windows.fi -- the Direct3D 11 video processor: scale, convert colours and rotate in one step on the
+// graphics card, without a shader. The host uses it for BGRA -> NV12, the viewer for NV12 -> window.
+import deskstream.d3d
+import deskstream.fault
+import plat.com
+
+export {
+    Blitter, Area, blitter_none, blitter_open, blitter_close, set_colours, set_areas, set_rotation, input_view,
+    output_view, blit, COLOUR_FULL, COLOUR_STUDIO,
+}
+
+const IID_VIDEO_DEVICE: str = "10EC4D5B-975A-4689-B9E4-D0AAC30FE333"
+const IID_VIDEO_CONTEXT: str = "61F21C45-3C0E-4A74-9CEA-67100D9AD5E4"
+
+// D3D11_VIDEO_PROCESSOR_COLOR_SPACE, Nominal_Range in bits 4-5 (1 = 16..235, 2 = 0..255), bit 2 = 0: BT.601.
+// The desktop is full range RGB, an H.264 stream without VUI is read as BT.601 studio range.
+const COLOUR_FULL: u32 = 32
+const COLOUR_STUDIO: u32 = 16
+
+struct Blitter {
+    vdev: u64, // ID3D11VideoDevice*
+    vctx: u64, // ID3D11VideoContext*
+    formats: u64, // ID3D11VideoProcessorEnumerator*
+    proc: u64, // ID3D11VideoProcessor*
+}
+
+// A RECT; right and bottom are outside.
+struct Area {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+}
+
+fn blitter_none() -> Blitter { return Blitter { vdev: 0, vctx: 0, formats: 0, proc: 0 } }
+
+fn blitter_close(b: *mut Blitter) {
+    unsafe {
+        com.release((*b).proc)
+        com.release((*b).formats)
+        com.release((*b).vctx)
+        com.release((*b).vdev)
+        *b = blitter_none()
+    }
+}
+
+fn create(b: *mut Blitter, in_w: u32, in_h: u32, out_w: u32, out_h: u32) -> bool {
+    unsafe {
+        // D3D11_VIDEO_PROCESSOR_CONTENT_DESC: progressive, 60/1 in, size, 60/1 out, size, playback usage
+        var desc: [u32; 10] = [0, 60, 1, in_w, in_h, 60, 1, out_w, out_h, 0]
+        var r: u64 = com.m2((*b).vdev, 10, (&desc[0]) as u64, (&(*b).formats) as u64)
+        if !com.ok(r) {
+            return fault.fail("CreateVideoProcessorEnumerator", com.hresult(r))
+        }
+        r = com.m3((*b).vdev, 4, (*b).formats, 0, (&(*b).proc) as u64)
+        return com.ok(r) || fault.fail("CreateVideoProcessor", com.hresult(r))
+    }
+}
+
+// For pictures of in_w x in_h and targets of out_w x out_h.
+fn blitter_open(b: *mut Blitter, g: *mut d3d.Gpu, in_w: u32, in_h: u32, out_w: u32, out_h: u32) -> bool {
+    unsafe {
+        *b = blitter_none()
+        (*b).vdev = com.query((*g).dev, IID_VIDEO_DEVICE)
+        (*b).vctx = com.query((*g).ctx, IID_VIDEO_CONTEXT)
+        if (*b).vdev == 0 || (*b).vctx == 0 {
+            blitter_close(b)
+            return fault.fail("no video processor on this adapter", 0)
+        }
+        if !create(b, in_w, in_h, out_w, out_h) {
+            blitter_close(b)
+            return false
+        }
+        com.m3((*b).vctx, 27, (*b).proc, 0, 0) // SetStreamFrameFormat: progressive
+        com.m3((*b).vctx, 37, (*b).proc, 0, 0) // SetStreamAutoProcessingMode off: no driver "enhancements" on text
+        return true
+    }
+}
+
+fn set_colours(b: *mut Blitter, from: u32, to: u32) {
+    unsafe {
+        var a: [u32; 1] = [from]
+        var z: [u32; 1] = [to]
+        com.m3((*b).vctx, 28, (*b).proc, 0, (&a[0]) as u64) // SetStreamColorSpace
+        com.m2((*b).vctx, 15, (*b).proc, (&z[0]) as u64) // SetOutputColorSpace
+    }
+}
+
+// `from` of the picture goes to `to` of the target; the rest of `target` turns black.
+// Without explicit rectangles some drivers (Intel, measured on a Surface) fill the picture with one colour.
+fn set_areas(b: *mut Blitter, from: Area, to: Area, target: Area) {
+    unsafe {
+        var f: Area = from
+        var t: Area = to
+        var w: Area = target
+        com.m4((*b).vctx, 30, (*b).proc, 0, 1, (&f) as u64) // SetStreamSourceRect
+        com.m4((*b).vctx, 31, (*b).proc, 0, 1, (&t) as u64) // SetStreamDestRect
+        com.m3((*b).vctx, 13, (*b).proc, 1, (&w) as u64) // SetOutputTargetRect
+    }
+}
+
+// `rotation` is a DXGI_MODE_ROTATION.
+fn set_rotation(b: *mut Blitter, rotation: u32) {
+    unsafe {
+        if rotation > 1 {
+            com.m4((*b).vctx, 63, (*b).proc, 0, 1, (rotation - 1) as u64) // SetStreamRotation
+        }
+    }
+}
+
+// A view to read slice `slice` of a texture; 0 = failed.
+fn input_view(b: *mut Blitter, tex: u64, slice: u32) -> u64 {
+    unsafe {
+        var desc: [u32; 4] = [0, 1, 0, slice] // FourCC 0, dimension TEXTURE2D, mip slice, array slice
+        var view: [u64; 1] = [0]
+        let r: u64 = com.m4((*b).vdev, 8, tex, (*b).formats, (&desc[0]) as u64, (&view[0]) as u64)
+        if !com.ok(r) {
+            fault.fail("video processor input", com.hresult(r))
+        }
+        return view[0]
+    }
+}
+
+// A view to write a texture; 0 = failed.
+fn output_view(b: *mut Blitter, tex: u64) -> u64 {
+    unsafe {
+        var desc: [u32; 4] = [1, 0, 0, 0] // dimension TEXTURE2D, mip slice
+        var view: [u64; 1] = [0]
+        let r: u64 = com.m4((*b).vdev, 9, tex, (*b).formats, (&desc[0]) as u64, (&view[0]) as u64)
+        if !com.ok(r) {
+            fault.fail("video processor output", com.hresult(r))
+        }
+        return view[0]
+    }
+}
+
+fn blit(b: *mut Blitter, from: u64, to: u64) -> bool {
+    unsafe {
+        // D3D11_VIDEO_PROCESSOR_STREAM, 72 octets: Enable BOOL @0, pInputSurface @32, the rest 0
+        var stream: [u64; 9] = [1, 0, 0, 0, from, 0, 0, 0, 0]
+        let r: u64 = com.m5((*b).vctx, 53, (*b).proc, to, 0, 1, (&stream[0]) as u64)
+        return com.ok(r) || fault.fail("VideoProcessorBlt", com.hresult(r))
+    }
+}
