@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use std::time::Instant;
 
-use crate::heapstat;
+use crate::heap;
 
 /// **ROUND 82** — the wall clock per compiler phase (`--timings`).
 ///
@@ -25,7 +25,7 @@ impl Timings {
     pub(crate) fn new(on: bool) -> Timings {
         let now = Instant::now();
         if on {
-            heapstat::enable();
+            heap::enable();
         }
         Timings { on, start: now, last: now, rows: Vec::new(), heap: Vec::new() }
     }
@@ -38,7 +38,7 @@ impl Timings {
         let now = Instant::now();
         let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
         self.last = now;
-        self.heap.push((what, heapstat::live(), heapstat::take_peak()));
+        self.heap.push((what, heap::live(), heap::take_peak()));
         match self.rows.iter_mut().find(|r| r.0 == what) {
             Some(r) => r.1 += ms,
             None => self.rows.push((what, ms)),
@@ -59,6 +59,29 @@ impl Timings {
         eprintln!("heap after each phase (MB live / MB peak inside the phase)");
         for (name, live, peak) in &self.heap {
             eprintln!("  {:<18} {:8.1} {:8.1}", name, *live as f64 / 1048576.0, *peak as f64 / 1048576.0);
+        }
+    }
+}
+
+/// `FIRN_STAGE_TIMINGS=1`: the wall clock of the steps inside one phase, printed as they end.
+pub(crate) struct StageClock {
+    on: bool,
+    last: Instant,
+}
+
+impl StageClock {
+    pub(crate) fn new() -> StageClock {
+        StageClock { on: std::env::var_os("FIRN_STAGE_TIMINGS").is_some(), last: Instant::now() }
+    }
+
+    pub(crate) fn is_on(&self) -> bool {
+        self.on
+    }
+
+    pub(crate) fn mark(&mut self, name: &str) {
+        if self.on {
+            eprintln!("  stage {:<24} {:8.1} ms", name, self.last.elapsed().as_secs_f64() * 1000.0);
+            self.last = Instant::now();
         }
     }
 }

@@ -169,8 +169,7 @@ mod mono;
 mod monotone;
 mod mono_match;
 mod mem2reg;
-mod heapstat;
-mod heaptrim;
+mod heap;
 mod memcpy_idiom;
 mod switchform;
 mod memset;
@@ -406,7 +405,7 @@ struct Options {
 }
 
 #[global_allocator]
-static HEAP: heapstat::Counting = heapstat::Counting;
+static HEAP: heap::Counting = heap::Counting;
 
 fn usage() -> String {
     let c = config::compiler_name();
@@ -856,7 +855,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
 }
 
 fn main() {
-    heaptrim::setup();
+    heap::setup();
     brand_compat::apply_env_aliases();
     #[cfg(windows)]
     let _ = target::flag_set("x86_64-windows");
@@ -1281,7 +1280,7 @@ fn run(opts: &Options) -> i32 {
     }
     drop(info);
     drop(prog);
-    heaptrim::release_free_pages();
+    heap::release_free_pages();
     tm.mark("lower");
     if opts.stats {
         eprintln!(
@@ -1409,7 +1408,7 @@ fn back_end(job: BackEnd, mut module: fir::Module, mut tm: Timings) -> i32 {
             eprintln!("prune:      {} functions dropped after the optimizer", dropped);
         }
     }
-    heaptrim::release_free_pages();
+    heap::release_free_pages();
     tm.mark("prune");
 
     // --- Codegen ---
@@ -1426,6 +1425,7 @@ fn back_end(job: BackEnd, mut module: fir::Module, mut tm: Timings) -> i32 {
     // silently out of date). So the phis become copies ONCE, on FIR, and
     // every code generator below this line reads the same phi-free
     // instruction list it read before round 92.
+    let mut stage = timings::StageClock::new();
     if let Err(e) = phi::eliminate(&mut module) {
         driver_error!("{}", e);
         return 1;
@@ -1453,6 +1453,7 @@ fn back_end(job: BackEnd, mut module: fir::Module, mut tm: Timings) -> i32 {
         fncache::close();
         return emit_wasm(opts, &module, path, target_out_manifest, &mut tm, entry);
     }
+    stage.mark("phi");
     pgo::instrument::plan(&module);
     let emitted = match target::arch() {
         target::Arch::X86_64 => codegen_x86::emit(&module),
@@ -1468,8 +1469,11 @@ fn back_end(job: BackEnd, mut module: fir::Module, mut tm: Timings) -> i32 {
     };
 
     // The assembler works on the text alone and is the last memory peak.
+    stage.mark("emit");
     drop(module);
-    heaptrim::release_free_pages();
+    stage.mark("drop module");
+    heap::release_free_pages();
+    stage.mark("free pages");
     tm.mark("codegen");
     let mut slot = None;
     if let Some(CacheEntry { dir, key, note, .. }) = open_entry(entry) {
@@ -1481,10 +1485,13 @@ fn back_end(job: BackEnd, mut module: fir::Module, mut tm: Timings) -> i32 {
             note(key);
         }
     }
+    stage.mark("cache store");
     let link = buildcache::LinkInfo::capture();
     let status = finish(opts, path, target_out_manifest, Some(&asm), None, &link, slot.as_ref(), &mut tm);
     // The assembler is the last user of the function cache.
+    stage.mark("object and link");
     fncache::close();
+    stage.mark("function cache write");
     status
 }
 
@@ -1618,9 +1625,11 @@ fn make_object(
         assemble(asm_path, obj_path)?;
     }
     if let Some(s) = slot {
+        let mut stage = timings::StageClock::new();
         if objcache::save(s, obj_path) {
             buildcache::log("objsave");
         }
+        stage.mark("object cache");
     }
     Ok(())
 }
@@ -1723,7 +1732,12 @@ fn finish(
         write_pe(asm.unwrap_or(""), &asm_path, &staged_out, opts.keep_asm)
     } else {
         match make_object(asm, &mut object, &asm_path, &obj_path, slot, opts.keep_asm, tm) {
-            Ok(()) => link_executable(&obj_path, &staged_out, link),
+            Ok(()) => {
+                let mut stage = timings::StageClock::new();
+                let linked = link_executable(&obj_path, &staged_out, link);
+                stage.mark("ld");
+                linked
+            }
             Err(code) => Err(code),
         }
     };

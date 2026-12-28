@@ -601,7 +601,7 @@ pub fn optimize_with(m: &mut Module, cfg: &OptConfig) -> OptStats {
     let mut st = optimize_with_taken(m, cfg);
     crate::gtaken::set(None);
     if own {
-        let mut stage = StageClock::new();
+        let mut stage = crate::timings::StageClock::new();
         crate::own::fir::run(m);
         stage.mark("ownership fir");
     }
@@ -620,7 +620,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
     // r761: which functions are pure length getters (`vec_len`): the range
     // analysis reads a call of one as a load of the word it returns.
     crate::rangecheck::note_len_getters(m);
-    let mut stage = StageClock::new();
+    let mut stage = crate::timings::StageClock::new();
     // Clean up per function first, so that the size heuristic of the inliner
     // works on bodies that are already simplified.
     optimize_batch(&mut m.funcs, None, &mut st, cfg, &mut clk);
@@ -694,7 +694,7 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
             phi_check(f, "inline");
         }
         let redo = redo_after_inline(&settled, &inline_changed, m.funcs.len());
-        if stage.on {
+        if stage.is_on() {
             eprintln!("  redo {} of {} functions ({} inline-changed)", redo.as_ref().map(|r| r.len()).unwrap_or(m.funcs.len()), m.funcs.len(), inline_changed.len());
         }
         optimize_batch(&mut m.funcs, redo.as_deref(), &mut st, cfg, &mut clk);
@@ -936,24 +936,6 @@ fn redo_after_inline(settled: &[bool], changed: &[usize], nfuncs: usize) -> Opti
         redo[ci] = true;
     }
     Some(redo.iter().enumerate().filter(|(_, r)| **r).map(|(i, _)| i).collect())
-}
-
-pub(crate) struct StageClock {
-    on: bool,
-    last: std::time::Instant,
-}
-
-impl StageClock {
-    pub(crate) fn new() -> StageClock {
-        StageClock { on: std::env::var_os("FIRN_STAGE_TIMINGS").is_some(), last: std::time::Instant::now() }
-    }
-
-    pub(crate) fn mark(&mut self, name: &str) {
-        if self.on {
-            eprintln!("  stage {:<24} {:8.1} ms", name, self.last.elapsed().as_secs_f64() * 1000.0);
-            self.last = std::time::Instant::now();
-        }
-    }
 }
 
 static UNSETTLED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());

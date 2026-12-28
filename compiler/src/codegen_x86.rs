@@ -341,7 +341,7 @@ pub fn function_sections() -> bool {
 }
 
 pub fn emit(m: &Module) -> Result<String, String> {
-    let mut clk = crate::opt::StageClock::new();
+    let mut clk = crate::timings::StageClock::new();
     crate::fpool::reset();
     let mut e = Emitter {
         out: String::new(),
@@ -531,6 +531,7 @@ pub fn emit(m: &Module) -> Result<String, String> {
         e.out.push_str(&code);
         stack
     };
+    clk.mark("cg panic stack");
     if fsec {
         e.raw(".text");
     }
