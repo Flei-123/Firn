@@ -5,5 +5,5 @@ Ten typical tasks (`tasks.md`) that a model writes in Firn once, without compili
 How to measure a model:
 
 1. WITHOUT the reference: give the model `tasks.md` only, no tools, no file access; save each answer as `task<N>.fi`.
-2. WITH the reference: give the model `docs/FIRN-FOR-LLMS.md` in its context, then `tasks.md`.
+2. WITH the reference: give the model `lib/guide/language.md` in its context, then `tasks.md`.
 3. Run `grade.sh` on both directories; the success rate on the first attempt is `pass/10`. Repeat with several models and runs.
