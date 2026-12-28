@@ -1,43 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
 // Forward MDCT for 120, 240, 480 and 960 coefficients: fold and window, one complex FFT of a quarter of the
-// length, rotate. The FFT is a Stockham one (no bit reversal): its first stage is radix 4, from there on every
-// inner loop runs over a multiple of four values and uses four lanes.
+// length, rotate.
 import std.rt
 import std.math
-import std.lanes.vf4
+import media.audio.opusenc.fft
 import media.audio.opusenc.fmem
 
 export { Mdct, mdct_new, mdct_free, mdct_forward, mdct_window, OVERLAP }
 
 const OVERLAP: i32 = 120
-const MAX_FFT: i32 = 480
 const SIZES: i32 = 4
 const TRIG_MAX: i32 = 960
-// Upper bound over all sizes: every stage needs at most 2 * n values.
-const TWIDDLE_MAX: i32 = 4096
-const SCRATCH: i32 = 4 * MAX_FFT
 
 struct Mdct {
     mem: u64,
     window: u64,
-    trig: u64,   // SIZES tables of TRIG_MAX values
-    twiddle: u64, // SIZES tables of TWIDDLE_MAX values
+    trig: u64, // SIZES tables of TRIG_MAX values
+    twiddle: u64, // SIZES tables of fft.TWIDDLE_MAX values
     scratch: u64, // re, im, re2, im2
 }
 
-const TOTAL: i32 = OVERLAP + SIZES * (TRIG_MAX + TWIDDLE_MAX) + SCRATCH
-
-static RADIX: [u8; 20] = [
-    4, 4, 2, 3, 5,
-    4, 4, 3, 5, 0,
-    4, 2, 3, 5, 0,
-    4, 3, 5, 0, 0,
-]
-
-fn radix(shift: i32, stage: i32) -> i32 {
-    if stage > 4 { return 0 }
-    return RADIX[(shift * 5 + stage) as% usize] as% i32
-}
+const TOTAL: i32 = OVERLAP + SIZES * (TRIG_MAX + fft.TWIDDLE_MAX) + fft.SCRATCH
 
 fn mdct_window(m: *mut Mdct) -> u64 { unsafe { return (*m).window } }
 
@@ -45,12 +28,12 @@ fn mdct_new() -> Mdct {
     let mem: u64 = rt.heap_alloc((TOTAL * 4) as% usize)
     let trig: u64 = fmem.off(mem, OVERLAP)
     let twiddle: u64 = fmem.off(trig, SIZES * TRIG_MAX)
-    let m: Mdct = Mdct { mem: mem, window: mem, trig: trig, twiddle: twiddle, scratch: fmem.off(twiddle, SIZES * TWIDDLE_MAX) }
+    let m: Mdct = Mdct { mem: mem, window: mem, trig: trig, twiddle: twiddle, scratch: fmem.off(twiddle, SIZES * fft.TWIDDLE_MAX) }
     fill_window(mem)
     var s: i32 = 0
     while s < SIZES {
         fill_trig(fmem.off(trig, s * TRIG_MAX), 1920 >> s)
-        fill_twiddles(fmem.off(twiddle, s * TWIDDLE_MAX), s)
+        fft.fft_fill(fmem.off(twiddle, s * fft.TWIDDLE_MAX), s)
         s = s + 1
     }
     return m
@@ -74,259 +57,6 @@ fn fill_trig(p: u64, n: i32) {
     while i < n / 2 {
         fmem.st(p, i, math.cos(2.0 * math.PI() * ((i as f64) + 0.125) / (n as f64)) as f32)
         i = i + 1
-    }
-}
-
-fn fill_twiddles(p: u64, shift: i32) {
-    var n: i32 = MAX_FFT >> shift
-    var at: i32 = 0
-    var stage: i32 = 0
-    while radix(shift, stage) != 0 {
-        let r: i32 = radix(shift, stage)
-        var q: i32 = 0
-        while q < n / r {
-            var j: i32 = 1
-            while j < r {
-                let a: f64 = 0.0 - 2.0 * math.PI() * ((q * j) as f64) / (n as f64)
-                fmem.st(p, at, math.cos(a) as f32)
-                fmem.st(p, at + 1, math.sin(a) as f32)
-                at = at + 2
-                j = j + 1
-            }
-            q = q + 1
-        }
-        n = n / r
-        stage = stage + 1
-    }
-}
-
-struct Pass {
-    xr: u64, xi: u64,
-    yr: u64, yi: u64,
-    tw: u64,
-    m: i32,      // butterflies per twiddle set
-    stride: i32, // equal twiddles in a row
-}
-
-fn first_radix4(p: *mut Pass) {
-    unsafe {
-        let m: i32 = (*p).m
-        let xr: u64 = (*p).xr
-        let xi: u64 = (*p).xi
-        let yr: u64 = (*p).yr
-        let yi: u64 = (*p).yi
-        var q: i32 = 0
-        while q < m {
-            let ar: f32 = fmem.ld(xr, q) + fmem.ld(xr, q + 2 * m)
-            let ai: f32 = fmem.ld(xi, q) + fmem.ld(xi, q + 2 * m)
-            let br: f32 = fmem.ld(xr, q) - fmem.ld(xr, q + 2 * m)
-            let bi: f32 = fmem.ld(xi, q) - fmem.ld(xi, q + 2 * m)
-            let cr: f32 = fmem.ld(xr, q + m) + fmem.ld(xr, q + 3 * m)
-            let ci: f32 = fmem.ld(xi, q + m) + fmem.ld(xi, q + 3 * m)
-            let dr: f32 = fmem.ld(xr, q + m) - fmem.ld(xr, q + 3 * m)
-            let di: f32 = fmem.ld(xi, q + m) - fmem.ld(xi, q + 3 * m)
-            fmem.st(yr, 4 * q, ar + cr)
-            fmem.st(yi, 4 * q, ai + ci)
-            put_rotated(p, 4 * q + 1, br + di, bi - dr, 6 * q)
-            put_rotated(p, 4 * q + 2, ar - cr, ai - ci, 6 * q + 2)
-            put_rotated(p, 4 * q + 3, br - di, bi + dr, 6 * q + 4)
-            q = q + 1
-        }
-    }
-}
-
-fn put_rotated(p: *mut Pass, at: i32, re: f32, im: f32, w: i32) {
-    unsafe {
-        let c: f32 = fmem.ld((*p).tw, w)
-        let s: f32 = fmem.ld((*p).tw, w + 1)
-        fmem.st((*p).yr, at, re * c - im * s)
-        fmem.st((*p).yi, at, re * s + im * c)
-    }
-}
-
-// Four values of leg `j` times their twiddle.
-fn put4(p: *mut Pass, at: i32, re: vf4.f32x4, im: vf4.f32x4, w: i32) {
-    unsafe {
-        let c = vf4.splat(fmem.ld((*p).tw, w))
-        let s = vf4.splat(fmem.ld((*p).tw, w + 1))
-        vf4.store(fmem.off((*p).yr, at), re.mul(c).sub(im.mul(s)))
-        vf4.store(fmem.off((*p).yi, at), re.mul(s).add(im.mul(c)))
-    }
-}
-
-fn store4(p: *mut Pass, at: i32, re: vf4.f32x4, im: vf4.f32x4) {
-    unsafe {
-        vf4.store(fmem.off((*p).yr, at), re)
-        vf4.store(fmem.off((*p).yi, at), im)
-    }
-}
-
-fn re4(p: *mut Pass, at: i32) -> vf4.f32x4 { unsafe { return vf4.load(fmem.off((*p).xr, at)) } }
-fn im4(p: *mut Pass, at: i32) -> vf4.f32x4 { unsafe { return vf4.load(fmem.off((*p).xi, at)) } }
-
-fn radix2(p: *mut Pass, q: i32) {
-    unsafe {
-        let s: i32 = (*p).stride
-        let leg: i32 = s * (*p).m
-        var k: i32 = 0
-        while k < s {
-            let at: i32 = s * q + k
-            let ar = re4(p, at)
-            let ai = im4(p, at)
-            let br = re4(p, at + leg)
-            let bi = im4(p, at + leg)
-            store4(p, 2 * s * q + k, ar.add(br), ai.add(bi))
-            put4(p, 2 * s * q + s + k, ar.sub(br), ai.sub(bi), 2 * q)
-            k = k + 4
-        }
-    }
-}
-
-fn radix3(p: *mut Pass, q: i32) {
-    unsafe {
-        let s: i32 = (*p).stride
-        let leg: i32 = s * (*p).m
-        let half = vf4.splat(0.5 as f32)
-        let root = vf4.splat(0.86602540378 as f32)
-        var k: i32 = 0
-        while k < s {
-            let at: i32 = s * q + k
-            let to: i32 = 3 * s * q + k
-            let ar = re4(p, at)
-            let ai = im4(p, at)
-            let br = re4(p, at + leg)
-            let bi = im4(p, at + leg)
-            let cr = re4(p, at + 2 * leg)
-            let ci = im4(p, at + 2 * leg)
-            let tr = br.add(cr)
-            let ti = bi.add(ci)
-            let dr = br.sub(cr).mul(root)
-            let di = bi.sub(ci).mul(root)
-            let mr = ar.sub(tr.mul(half))
-            let mi = ai.sub(ti.mul(half))
-            store4(p, to, ar.add(tr), ai.add(ti))
-            put4(p, to + s, mr.add(di), mi.sub(dr), 4 * q)
-            put4(p, to + 2 * s, mr.sub(di), mi.add(dr), 4 * q + 2)
-            k = k + 4
-        }
-    }
-}
-
-fn radix4(p: *mut Pass, q: i32) {
-    unsafe {
-        let s: i32 = (*p).stride
-        let leg: i32 = s * (*p).m
-        var k: i32 = 0
-        while k < s {
-            let at: i32 = s * q + k
-            let to: i32 = 4 * s * q + k
-            let r0 = re4(p, at)
-            let i0 = im4(p, at)
-            let r1 = re4(p, at + leg)
-            let i1 = im4(p, at + leg)
-            let r2 = re4(p, at + 2 * leg)
-            let i2 = im4(p, at + 2 * leg)
-            let r3 = re4(p, at + 3 * leg)
-            let i3 = im4(p, at + 3 * leg)
-            let ar = r0.add(r2)
-            let ai = i0.add(i2)
-            let br = r0.sub(r2)
-            let bi = i0.sub(i2)
-            let cr = r1.add(r3)
-            let ci = i1.add(i3)
-            let dr = r1.sub(r3)
-            let di = i1.sub(i3)
-            store4(p, to, ar.add(cr), ai.add(ci))
-            put4(p, to + s, br.add(di), bi.sub(dr), 6 * q)
-            put4(p, to + 2 * s, ar.sub(cr), ai.sub(ci), 6 * q + 2)
-            put4(p, to + 3 * s, br.sub(di), bi.add(dr), 6 * q + 4)
-            k = k + 4
-        }
-    }
-}
-
-fn radix5(p: *mut Pass, q: i32) {
-    unsafe {
-        let s: i32 = (*p).stride
-        let leg: i32 = s * (*p).m
-        let c1 = vf4.splat(0.30901699437 as f32)
-        let c2 = vf4.splat(-0.80901699437 as f32)
-        let s1 = vf4.splat(0.95105651629 as f32)
-        let s2 = vf4.splat(0.58778525229 as f32)
-        var k: i32 = 0
-        while k < s {
-            let at: i32 = s * q + k
-            let to: i32 = 5 * s * q + k
-            let r0 = re4(p, at)
-            let i0 = im4(p, at)
-            let ar = re4(p, at + leg).add(re4(p, at + 4 * leg))
-            let ai = im4(p, at + leg).add(im4(p, at + 4 * leg))
-            let br = re4(p, at + leg).sub(re4(p, at + 4 * leg))
-            let bi = im4(p, at + leg).sub(im4(p, at + 4 * leg))
-            let cr = re4(p, at + 2 * leg).add(re4(p, at + 3 * leg))
-            let ci = im4(p, at + 2 * leg).add(im4(p, at + 3 * leg))
-            let dr = re4(p, at + 2 * leg).sub(re4(p, at + 3 * leg))
-            let di = im4(p, at + 2 * leg).sub(im4(p, at + 3 * leg))
-            store4(p, to, r0.add(ar).add(cr), i0.add(ai).add(ci))
-            let er = r0.add(ar.mul(c1)).add(cr.mul(c2))
-            let ei = i0.add(ai.mul(c1)).add(ci.mul(c2))
-            let fr = r0.add(ar.mul(c2)).add(cr.mul(c1))
-            let fi = i0.add(ai.mul(c2)).add(ci.mul(c1))
-            let gr = br.mul(s1).add(dr.mul(s2))
-            let gi = bi.mul(s1).add(di.mul(s2))
-            let hr = br.mul(s2).sub(dr.mul(s1))
-            let hi = bi.mul(s2).sub(di.mul(s1))
-            put4(p, to + s, er.add(gi), ei.sub(gr), 8 * q)
-            put4(p, to + 2 * s, fr.add(hi), fi.sub(hr), 8 * q + 2)
-            put4(p, to + 3 * s, fr.sub(hi), fi.add(hr), 8 * q + 4)
-            put4(p, to + 4 * s, er.sub(gi), ei.add(gr), 8 * q + 6)
-            k = k + 4
-        }
-    }
-}
-
-fn run_stage(p: *mut Pass, r: i32) {
-    unsafe {
-        if (*p).stride == 1 {
-            first_radix4(p)
-            return
-        }
-        var q: i32 = 0
-        while q < (*p).m {
-            if r == 2 { radix2(p, q) }
-            if r == 3 { radix3(p, q) }
-            if r == 4 { radix4(p, q) }
-            if r == 5 { radix5(p, q) }
-            q = q + 1
-        }
-    }
-}
-
-// Transforms the scratch pair; returns the address of the result (real part, imaginary part MAX_FFT behind it).
-fn fft(m: *mut Mdct, shift: i32) -> u64 {
-    unsafe {
-        let a: u64 = (*m).scratch
-        let b: u64 = fmem.off(a, 2 * MAX_FFT)
-        var p: Pass = Pass { xr: a, xi: fmem.off(a, MAX_FFT), yr: b, yi: fmem.off(b, MAX_FFT),
-            tw: fmem.off((*m).twiddle, shift * TWIDDLE_MAX), m: 0, stride: 1 }
-        var n: i32 = MAX_FFT >> shift
-        var stage: i32 = 0
-        while radix(shift, stage) != 0 {
-            let r: i32 = radix(shift, stage)
-            p.m = n / r
-            run_stage(&p, r)
-            p.tw = fmem.off(p.tw, 2 * (r - 1) * p.m)
-            p.stride = p.stride * r
-            n = n / r
-            let tr: u64 = p.xr
-            let ti: u64 = p.xi
-            p.xr = p.yr
-            p.xi = p.yi
-            p.yr = tr
-            p.yi = ti
-            stage = stage + 1
-        }
-        return p.xr
     }
 }
 
@@ -386,12 +116,12 @@ fn fold(f: *mut Fold, input: u64, window: u64) {
 // `input` holds N + OVERLAP samples (N = 960 >> shift), the N coefficients go to out[0], out[stride], ..
 fn mdct_forward(m: *mut Mdct, input: u64, out: u64, shift: i32, stride: i32) {
     unsafe {
-        let n4: i32 = MAX_FFT >> shift
+        let n4: i32 = fft.MAX_FFT >> shift
         let trig: u64 = fmem.off((*m).trig, shift * TRIG_MAX)
-        var f: Fold = Fold { trig: trig, re: (*m).scratch, im: fmem.off((*m).scratch, MAX_FFT), quarter: n4, gain: 1.0 / (n4 as f32) }
+        var f: Fold = Fold { trig: trig, re: (*m).scratch, im: fmem.off((*m).scratch, fft.MAX_FFT), quarter: n4, gain: 1.0 / (n4 as f32) }
         fold(&f, input, (*m).window)
-        let re: u64 = fft(m, shift)
-        let im: u64 = fmem.off(re, MAX_FFT)
+        let re: u64 = fft.fft_run((*m).scratch, fmem.off((*m).twiddle, shift * fft.TWIDDLE_MAX), shift)
+        let im: u64 = fmem.off(re, fft.MAX_FFT)
         var i: i32 = 0
         while i < n4 {
             let c: f32 = fmem.ld(trig, i)

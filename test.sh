@@ -2427,6 +2427,14 @@ else
     tail -12 "$WORK/deskstream.log" | sed 's/^/   /' || true
 fi
 
+echo "== 158. Opus encoder against libopus, the live sound programs build (tools/audio/opusenc/run.sh, docs/AUDIO.md) =="
+if FIRNC="$FIRNC" bash tools/audio/opusenc/run.sh > "$WORK/opusenc.log" 2>&1; then
+    ok
+    tail -1 "$WORK/opusenc.log" | sed 's/^/   /'
+else
+    bad "tools/audio/opusenc/run.sh failed (see .test-work/opusenc.log)"
+fi
+
 TOTAL=$((PASS + FAIL))
 echo
 if [ "$FAIL" -eq 0 ]; then

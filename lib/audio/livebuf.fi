@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: MPL-2.0
+// audio.livebuf -- sound that arrives unevenly (network) and has to come out evenly.
+//
+//     var l: livebuf.LiveBuf = livebuf.live_new(48000, 2)
+//     livebuf.live_push(&l, pcm, frames, at_us)   // network thread: S16 interleaved, `at_us` = sender's clock
+//     livebuf.live_pull(&l, out, frames)          // sound thread: always fills `frames`, never waits
+//     livebuf.live_free(&l)
+//
+// It starts with 80 ms in reserve and takes 40 ms more after every dropout, up to 240 ms. More than 70 ms above
+// that and it plays 1 % faster until it fits again; more than 400 ms (the line was stuck) and it jumps ahead.
+// A sender that stops during silence is fine: a gap of over 60 ms on its clock is no dropout.
+//
+// HONEST
+// L1  ONE pushing and ONE pulling thread (as audio.ring, which carries the samples).
+// L2  A hole is not filled with invented sound: the last value fades out, the next one fades in (2.5 ms each).
+// L3  The reserve never shrinks again; a line that stumbled once will do it again.
+import std.rt
+import audio.ring
+
+export { LiveBuf, live_new, live_free, live_push, live_pull, live_delay_ms, live_dropouts, live_jumps, live_cushion_ms }
+
+const START_CUSHION_MS: i64 = 80
+const CUSHION_STEP_MS: i64 = 40
+const MAX_CUSHION_MS: i64 = 240
+const SPARE_MS: i64 = 70
+const MAX_DELAY_MS: i64 = 400
+const SILENCE_GAP_US: i64 = 60000
+// 101 frames in, 100 out: after every hundredth frame the phase is 0 again and copying can go on untouched.
+const FAST_STEP: i32 = 101
+const PHASES: i32 = 100
+const FADES_PER_SECOND: i32 = 400
+const BLOCK: i32 = 512
+const CARRY: i32 = 3
+
+// Words both threads see. Each has exactly one writer.
+const W_CUSHION: usize = 0 // frames, written by push
+const W_DROPOUTS: usize = 1 // written by push
+const W_DRY: usize = 2 // times it ran empty, written by pull
+const W_JUMPS: usize = 3 // written by pull
+const WORDS: usize = 4
+
+struct LiveBuf {
+    ring: ring.Ring,
+    shared: u64,
+    rate: i64,
+    chans: i32,
+    // push
+    seen_dry: u64,
+    next_at_us: i64,
+    // pull
+    work: u64, // CARRY frames from before, then what was read
+    playing: bool,
+    waited: i64,
+    fast: bool,
+    phase: i32,
+    fade: i32, // frames of a fade
+    rising: i32, // left of the fade in
+    falling: i32, // left of the fade out of `last`
+    last: [i32; 2],
+}
+
+fn work_bytes(chans: i32) -> usize {
+    return ((BLOCK * FAST_STEP / PHASES + CARRY + 2) * chans * 2) as usize
+}
+
+fn live_new(rate: i32, chans: i32) -> LiveBuf {
+    let shared: u64 = rt.heap_alloc(WORDS * 8)
+    let work: u64 = rt.heap_alloc(work_bytes(chans))
+    rt.mem_set(shared, 0, WORDS * 8)
+    rt.mem_set(work, 0, work_bytes(chans))
+    rt.st64(shared, W_CUSHION, (START_CUSHION_MS * (rate as i64) / 1000) as u64)
+    return LiveBuf { ring: ring.ring_new(rate as usize, chans as u32), shared: shared, rate: rate as i64, chans: chans,
+        seen_dry: 0, next_at_us: 0, work: work, playing: false, waited: 0, fast: false, phase: 0,
+        fade: rate / FADES_PER_SECOND, rising: 0, falling: 0, last: [0, 0] }
+}
+
+fn live_free(l: *mut LiveBuf) {
+    unsafe {
+        if (*l).shared == 0 { return }
+        ring.ring_free(&(*l).ring)
+        rt.heap_free((*l).shared, WORDS * 8)
+        rt.heap_free((*l).work, work_bytes((*l).chans))
+        (*l).shared = 0
+    }
+}
+
+fn word(l: *mut LiveBuf, i: usize) -> i64 { unsafe { return rt.ld64((*l).shared, i) as i64 } }
+
+fn bump(l: *mut LiveBuf, i: usize) { unsafe { rt.st64((*l).shared, i, rt.ld64((*l).shared, i) + 1) } }
+
+fn frames_of(l: *mut LiveBuf, ms: i64) -> i64 { unsafe { return ms * (*l).rate / 1000 } }
+
+fn queued(l: *mut LiveBuf) -> i64 { unsafe { return ring.ring_avail(&(*l).ring) as i64 } }
+
+fn live_delay_ms(l: *mut LiveBuf) -> i64 { unsafe { return queued(l) * 1000 / (*l).rate } }
+fn live_cushion_ms(l: *mut LiveBuf) -> i64 { unsafe { return word(l, W_CUSHION) * 1000 / (*l).rate } }
+fn live_dropouts(l: *mut LiveBuf) -> i64 { return word(l, W_DROPOUTS) }
+fn live_jumps(l: *mut LiveBuf) -> i64 { return word(l, W_JUMPS) }
+
+// `at_us`: when the first frame was recorded. Returns how many frames fitted; the ring holds over a second.
+fn live_push(l: *mut LiveBuf, pcm: u64, frames: usize, at_us: i64) -> usize {
+    unsafe {
+        let dry: u64 = rt.ld64((*l).shared, W_DRY)
+        if dry != (*l).seen_dry {
+            (*l).seen_dry = dry
+            if at_us - (*l).next_at_us <= SILENCE_GAP_US {
+                bump(l, W_DROPOUTS)
+                let more: i64 = word(l, W_CUSHION) + frames_of(l, CUSHION_STEP_MS)
+                let most: i64 = frames_of(l, MAX_CUSHION_MS)
+                if more <= most { rt.st64((*l).shared, W_CUSHION, more as u64) }
+            }
+        }
+        (*l).next_at_us = at_us + (frames as i64) * 1000000 / (*l).rate
+        return ring.ring_write(&(*l).ring, pcm, frames)
+    }
+}
+
+fn sample(p: u64, i: i32) -> i32 { unsafe { return (*((p +% (i as% u64) *% 2) as *mut i16)) as i32 } }
+fn put(p: u64, i: i32, v: i32) {
+    var c: i32 = v
+    if c > 32767 { c = 32767 }
+    if c < -32768 { c = -32768 }
+    unsafe { *((p +% (i as% u64) *% 2) as *mut i16) = c as i16 }
+}
+
+// Between b and c, `t` hundredths of the way (Catmull-Rom).
+fn between(a: i32, b: i32, c: i32, d: i32, t: i32) -> i32 {
+    let x: f32 = (t as f32) * 0.01
+    let c1: f32 = ((c - a) as f32) * 0.5
+    let c2: f32 = (a as f32) - 2.5 * (b as f32) + 2.0 * (c as f32) - 0.5 * (d as f32)
+    let c3: f32 = 1.5 * ((b - c) as f32) + 0.5 * ((d - a) as f32)
+    return (((c3 * x + c2) * x + c1) * x + (b as f32)) as i32
+}
+
+// `n` frames (at most BLOCK) out of the work area; `used` new ones went into them.
+fn render(l: *mut LiveBuf, out: u64, n: i32, used: i32) {
+    unsafe {
+        let ch: i32 = (*l).chans
+        let w: u64 = (*l).work
+        if used == n && (*l).phase == 0 {
+            rt.mem_copy(out, w + (2 * ch) as u64, (n * ch * 2) as usize)
+        } else {
+            var at: i32 = (*l).phase
+            var k: i32 = 0
+            while k < n {
+                let i: i32 = (at / PHASES) * ch
+                var c: i32 = 0
+                while c < ch {
+                    put(out, k * ch + c, between(sample(w, i + c), sample(w, i + ch + c), sample(w, i + 2 * ch + c), sample(w, i + 3 * ch + c), at % PHASES))
+                    c = c + 1
+                }
+                at = at + FAST_STEP
+                k = k + 1
+            }
+            (*l).phase = ((*l).phase + n * FAST_STEP) % PHASES
+        }
+        var c: i32 = 0
+        while c < CARRY * ch {
+            put(w, c, sample(w, used * ch + c))
+            c = c + 1
+        }
+    }
+}
+
+// Closes a cut: what was last heard fades out under what comes next.
+fn smooth(l: *mut LiveBuf, out: u64, n: i32) {
+    unsafe {
+        let ch: i32 = (*l).chans
+        var k: i32 = 0
+        while k < n && ((*l).rising > 0 || (*l).falling > 0) {
+            var c: i32 = 0
+            while c < ch {
+                let v: i32 = sample(out, k * ch + c) * ((*l).fade - (*l).rising) / (*l).fade
+                put(out, k * ch + c, v + (*l).last[c as usize] * (*l).falling / (*l).fade)
+                c = c + 1
+            }
+            if (*l).rising > 0 { (*l).rising = (*l).rising - 1 }
+            if (*l).falling > 0 { (*l).falling = (*l).falling - 1 }
+            k = k + 1
+        }
+    }
+}
+
+fn remember(l: *mut LiveBuf, out: u64, n: i32) {
+    unsafe {
+        var c: i32 = 0
+        while c < (*l).chans && n > 0 && (*l).falling == 0 {
+            (*l).last[c as usize] = sample(out, (n - 1) * (*l).chans + c)
+            c = c + 1
+        }
+    }
+}
+
+fn cut(l: *mut LiveBuf) {
+    unsafe {
+        rt.mem_set((*l).work, 0, (CARRY * (*l).chans * 2) as usize)
+        (*l).phase = 0
+        (*l).fast = false
+        (*l).falling = (*l).fade
+        (*l).rising = (*l).fade
+    }
+}
+
+// Jumps ahead to the reserve.
+fn jump(l: *mut LiveBuf, frames: i64) {
+    unsafe {
+        var left: i64 = frames
+        while left > 0 {
+            var n: i64 = left
+            if n > BLOCK as i64 { n = BLOCK as i64 }
+            ring.ring_read(&(*l).ring, (*l).work, n as usize)
+            left = left - n
+        }
+        cut(l)
+        bump(l, W_JUMPS)
+    }
+}
+
+fn may_start(l: *mut LiveBuf, frames: usize) -> bool {
+    unsafe {
+        let have: i64 = queued(l)
+        if have == 0 { return false }
+        // Time counts as well: a short sound followed by silence would never fill the reserve.
+        (*l).waited = (*l).waited + frames as i64
+        return have >= word(l, W_CUSHION) || (*l).waited >= word(l, W_CUSHION)
+    }
+}
+
+fn choose_speed(l: *mut LiveBuf) {
+    unsafe {
+        let have: i64 = queued(l)
+        let cushion: i64 = word(l, W_CUSHION)
+        if have > frames_of(l, MAX_DELAY_MS) {
+            jump(l, have - cushion)
+            return
+        }
+        if have > cushion + frames_of(l, SPARE_MS) { (*l).fast = true }
+        if have <= cushion { (*l).fast = false }
+    }
+}
+
+// Ran empty: plays the rest and stops. Returns the frames it wrote.
+fn play_out(l: *mut LiveBuf, out: u64) -> i32 {
+    unsafe {
+        let ch: i32 = (*l).chans
+        let have: i32 = queued(l) as i32
+        (*l).phase = 0
+        ring.ring_read(&(*l).ring, (*l).work + (CARRY * ch * 2) as u64, have as usize)
+        render(l, out, have, have)
+        smooth(l, out, have)
+        remember(l, out, have)
+        cut(l)
+        (*l).playing = false
+        (*l).waited = 0
+        bump(l, W_DRY)
+        return have
+    }
+}
+
+fn pull_block(l: *mut LiveBuf, out: u64, n: i32) {
+    unsafe {
+        let ch: i32 = (*l).chans
+        if !(*l).playing && may_start(l, n as usize) {
+            (*l).playing = true
+            (*l).rising = (*l).fade
+        }
+        if (*l).playing { choose_speed(l) }
+        var used: i32 = n
+        if (*l).fast || (*l).phase != 0 { used = ((*l).phase + n * FAST_STEP) / PHASES }
+        var done: i32 = 0
+        if (*l).playing && queued(l) >= used as i64 {
+            ring.ring_read(&(*l).ring, (*l).work + (CARRY * ch * 2) as u64, used as usize)
+            render(l, out, n, used)
+        } else {
+            if (*l).playing { done = play_out(l, out) }
+            rt.mem_set(out + (done * ch * 2) as u64, 0, ((n - done) * ch * 2) as usize)
+        }
+        let rest: u64 = out + (done * ch * 2) as u64
+        smooth(l, rest, n - done)
+        remember(l, rest, n - done)
+    }
+}
+
+fn live_pull(l: *mut LiveBuf, out: u64, frames: usize) {
+    unsafe {
+        var done: usize = 0
+        while done < frames {
+            var n: usize = frames - done
+            if n > BLOCK as usize { n = BLOCK as usize }
+            pull_block(l, out + (done * (*l).chans as usize * 2) as u64, n as i32)
+            done = done + n
+        }
+    }
+}

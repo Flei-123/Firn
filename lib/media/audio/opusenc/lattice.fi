@@ -3,7 +3,7 @@
 import std.rt
 import std.math
 import std.lanes.vf4
-import std.lanes.vmask
+import std.simd
 import media.audio.opus.opus
 import media.audio.opus.range_enc
 import media.audio.opusenc.fmem
@@ -12,13 +12,14 @@ export { lattice_new, lattice_free, quant_pulses, haar, rotate_out }
 
 const ROWS: i32 = 16
 const COLS: i32 = 256
-const MAX_N: usize = 184
+const MAX_N: i32 = 184
+const TOTAL: i32 = ROWS * COLS + 3 * MAX_N // the table, then scratch for one search
 const SPREAD_NONE: i32 = 0
 
 // U(n, k): the number of ways to place up to k - 1 pulses, computed once. U is symmetric, so the smaller index
 // picks the row. Entries beyond 32 bits wrap; the bit allocation never asks for them.
 fn lattice_new() -> u64 {
-    let t: u64 = rt.heap_alloc((ROWS * COLS * 4) as% usize)
+    let t: u64 = rt.heap_alloc((TOTAL * 4) as% usize)
     var n: i32 = 0
     while n < ROWS {
         var k: i32 = 0
@@ -37,7 +38,7 @@ fn lattice_new() -> u64 {
     return t
 }
 
-fn lattice_free(t: u64) { rt.heap_free(t, (ROWS * COLS * 4) as% usize) }
+fn lattice_free(t: u64) { rt.heap_free(t, (TOTAL * 4) as% usize) }
 
 fn ways(t: u64, n: i32, k: i32) -> u32 {
     if n < k { return fmem.ldi(t, n * COLS + k) as% u32 }
@@ -129,8 +130,8 @@ fn rotate_out(x: u64, n: i32, blocks: i32, k: i32, spread: i32) {
 }
 
 struct Search {
-    x: u64,    // magnitudes, padded with zeros to a multiple of four
-    y2: u64,   // twice the pulses
+    x: u64, // magnitudes, padded with zeros to a multiple of four
+    y2: u64, // twice the pulses
     count: u64, // pulses
     n: i32,
     xy: f32,
@@ -171,34 +172,54 @@ fn project(s: *mut Search, k: i32) -> i32 {
 }
 
 // The position where one more pulse gives the largest (x.y)^2 / (y.y). Four lanes keep their own best.
+// `v128` instead of vf4 for the same reason as in fmem.dot: this is the innermost loop of the encoder.
 fn best_place(s: *mut Search) -> i32 {
     unsafe {
-        let xy = vf4.splat((*s).xy)
-        let yy = vf4.splat((*s).yy)
-        var num = vf4.splat(-1.0 as f32)
-        var den = vf4.splat(1.0 as f32)
-        var at = vf4.zero()
-        var here = vf4.zero()
-        let step = vf4.splat(4.0 as f32)
-        var i: i32 = 0
-        while i < (*s).n {
-            let r = xy.add(vf4.load(fmem.off((*s).x, i)))
-            let e = yy.add(vf4.load(fmem.off((*s).y2, i)))
-            let sq = r.mul(r)
-            let better = sq.mul(den).gt(num.mul(e))
-            num = vf4.select(better, sq, num)
-            den = vf4.select(better, e, den)
-            at = vf4.select(better, here, at)
-            here = here.add(step)
-            i = i + 4
+        let xy: v128 = simd.splat_f32((*s).xy)
+        let yy: v128 = simd.splat_f32((*s).yy)
+        let step: v128 = simd.splat_f32(4.0)
+        var num: v128 = simd.splat_f32(-1.0)
+        var den: v128 = simd.splat_f32(1.0)
+        var at: v128 = simd.splat_f32(0.0)
+        var here: v128 = at
+        var p: u64 = (*s).x
+        var q: u64 = (*s).y2
+        var left: i32 = (*s).n
+        while left > 0 {
+            let r: v128 = simd.add_f32(xy, simd.ld(p))
+            let e: v128 = simd.add_f32(yy, simd.ld(q))
+            let sq: v128 = simd.mul_f32(r, r)
+            let better: v128 = __v128_cmplt_f32(simd.mul_f32(num, e), simd.mul_f32(sq, den))
+            num = pick(better, sq, num)
+            den = pick(better, e, den)
+            at = pick(better, here, at)
+            here = simd.add_f32(here, step)
+            p = p +% 16
+            q = q +% 16
+            left = left - 4
         }
-        var pick: i32 = 0
+        return best_lane(num, den, at)
+    }
+}
+
+fn pick(mask: v128, a: v128, b: v128) -> v128 {
+    return __v128_xor(b, __v128_and(mask, __v128_xor(a, b)))
+}
+
+fn best_lane(num: v128, den: v128, at: v128) -> i32 {
+    unsafe {
+        var lanes: [f32; 12] = [0.0; 12]
+        let p: u64 = (&lanes[0]) as u64
+        simd.st(p, num)
+        simd.st(p +% 16, den)
+        simd.st(p +% 32, at)
+        var best: i32 = 0
         var lane: i32 = 1
         while lane < 4 {
-            if num.lane(lane) * den.lane(pick) > num.lane(pick) * den.lane(lane) { pick = lane }
+            if fmem.ld(p, lane) * fmem.ld(p, 4 + best) > fmem.ld(p, best) * fmem.ld(p, 4 + lane) { best = lane }
             lane = lane + 1
         }
-        return (at.lane(pick) as i32) + pick
+        return (fmem.ld(p, 8 + best) as i32) + best
     }
 }
 
@@ -221,16 +242,17 @@ fn quant_pulses(e: *mut opus.Ec, table: u64, x: u64, n: i32, k: i32, spread: i32
     unsafe {
         rotate_out(x, n, blocks, k, spread)
         // A lane past the end sees x = 0, y2 = huge: it never wins.
-        var mag: [f32; MAX_N] = [0.0; MAX_N]
-        var twice: [f32; MAX_N] = [0.0; MAX_N]
-        var count: [i32; MAX_N] = [0; MAX_N]
-        var s: Search = Search { x: (&mag[0]) as u64, y2: (&twice[0]) as u64, count: (&count[0]) as u64, n: n, xy: 0.0, yy: 0.0 }
+        let scratch: u64 = fmem.off(table, ROWS * COLS)
+        var s: Search = Search { x: scratch, y2: fmem.off(scratch, MAX_N), count: fmem.off(scratch, 2 * MAX_N), n: n, xy: 0.0, yy: 0.0 }
         var i: i32 = 0
         while i < n {
             fmem.st(s.x, i, fmem.fabs(fmem.ld(x, i)))
+            fmem.st(s.y2, i, 0.0)
+            fmem.sti(s.count, i, 0)
             i = i + 1
         }
         while (i & 3) != 0 {
+            fmem.st(s.x, i, 0.0)
             fmem.st(s.y2, i, 1000000000000.0)
             i = i + 1
         }

@@ -104,7 +104,8 @@ IMMDeviceEnumerator 3 EnumAudioEndpoints / 4 GetDefaultAudioEndpoint, IMMDeviceC
 `audio.dev` (dev.windows.fi) uses it by default and falls back to waveOut when it cannot be opened;
 `FIRN_WIN_AUDIO=waveout` forces waveOut.
 
-Tested under Wine 8.0 (winealsa -> ALSA file plugin -> raw file, no sound card), **real Windows: UNTESTED**.
+Tested under Wine 8.0 (winealsa -> ALSA file plugin -> raw file, no sound card), and since 28.12.2026 on Windows 11
+through `tools/audio/live` and `tools/audio/loopback`.
 
 | step | Wine 8.0 result |
 |---|---|
@@ -117,4 +118,24 @@ Tested under Wine 8.0 (winealsa -> ALSA file plugin -> raw file, no sound card),
 | no device (ALSA without PCM) | `LIST 0`, open stops at step 3 (no default endpoint, HRESULT 0x80070490 = E_NOTFOUND); clean NOSINK, no crash |
 
 Not covered: event mode (`AUDCLNT_STREAMFLAGS_EVENTCALLBACK`), exclusive mode, choosing a device, device change
-(IMMNotificationClient), float mix formats on real Windows (AUTOCONVERTPCM should hide them), latency numbers on a real driver.
+(IMMNotificationClient), latency numbers on a real driver.
+
+## Live sound (28.12.2026) -- `bash tools/audio/opusenc/run.sh`, `tests/7873_livebuf.fi`
+
+What one computer plays, on another one while it plays. Three parts that also work alone:
+
+| module | what |
+|---|---|
+| `audio.loopback` (Windows) | everything the computer plays, as f32 48 kHz stereo with time stamps |
+| `media.audio.livesound` | sender: samples to Opus packets of 20 ms; receiver: packets into the live buffer |
+| `audio.livebuf` | evens out an unsteady line: 80 ms in reserve, 40 ms more after each dropout up to 240, plays 1 % faster to catch up |
+
+The encoder below is `media.audio.opusenc.encoder` (CELT, 5/10/20 ms, one or two channels). libopus' decoder ends every packet
+in the encoder's range state in all 17 cases. The noise-to-mask ratio on music is within 0.5 dB of libopus 1.5 at its highest
+setting; on pure tones libopus is 2 dB better, with the noise of both more than 10 dB below what can be heard.
+
+`tools/audio/live` runs the whole way on one machine: tone, encoder, a line with up to 60 ms of delay and one stall of 150 ms,
+decoder, WASAPI, and loopback listens to the result. On FLEI-ONE (Windows 11): two dropouts while the reserve grew to 160 ms,
+none afterwards, no hole in 3001 windows, first sound after 122 ms; encoding and decoding take 0.29 ms per 20 ms packet.
+
+Limits: no concealment of lost packets (made for WebSocket/TCP), no speech mode (SILK), recording only on Windows.

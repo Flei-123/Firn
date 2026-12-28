@@ -10,7 +10,7 @@
 import std.rt
 import media.audio.opus.opus
 import media.audio.opus.range_enc
-import media.audio.opus.celt
+import media.audio.opus.celt_alloc
 import media.audio.opus.celt_side
 import media.audio.opusenc.boost
 import media.audio.opusenc.energy
@@ -47,16 +47,16 @@ struct OpusEnc {
     frame: i32,
     lm: i32,
     transform: mdct.Mdct,
-    pulses: u64,        // table of the pulse index
+    pulses: u64, // table of the pulse index
     mem: u64,
     input: u64,
     freq: u64,
     x: u64,
-    history: u64,       // for the pitch filter
-    pre: u64,           // its scratch
-    tail: u64,          // the filtered end of the last frame
-    old: [f32; 42],     // band levels as the decoder has them
-    miss: [f32; 42],   // and how far they are off
+    history: u64, // for the pitch filter
+    pre: u64, // its scratch
+    tail: u64, // the filtered end of the last frame
+    old: [f32; 42], // band levels as the decoder has them
+    miss: [f32; 42], // and how far they are off
     front: input.Front,
     comb: prefilter.Comb,
     spreader: spread.Spreader,
@@ -64,7 +64,7 @@ struct OpusEnc {
     intensity: i32,
     coded: i32,
     saving: f32,
-    attacks: i32,       // in a row
+    attacks: i32, // in a row
     range: u32,
 }
 
@@ -261,7 +261,7 @@ fn write_shape(s: *mut OpusEnc, e: *mut opus.Ec, k: *mut Look, p: *mut Plan) {
         if (*k).transient != 0 && (*s).lm >= 2 && bits >= ((*s).lm + 2) << 3 { repair = 8 }
         bits = bits - repair
         var balance: i32 = 0
-        let coded: i32 = celt.celt_compute_allocation(e, 0, NB, (&(*k).offsets[0]) as u64, (&(*k).cap[0]) as u64, (*p).trim, &(*s).intensity, &(*p).dual,
+        let coded: i32 = celt_alloc.celt_compute_allocation(e, 0, NB, (&(*k).offsets[0]) as u64, (&(*k).cap[0]) as u64, (*p).trim, &(*s).intensity, &(*p).dual,
             bits, &balance, (&(*p).pulses[0]) as u64, (&(*p).fine[0]) as u64, (&(*p).priority[0]) as u64, (*s).channels, (*s).lm, (*s).coded)
         if (*s).coded == 0 { (*s).coded = coded }
         (*s).coded = fmem.imin((*s).coded + 1, fmem.imax((*s).coded - 1, coded))
@@ -305,23 +305,50 @@ fn comparable_rate(s: *mut OpusEnc, bytes: i32) -> i32 {
     }
 }
 
-fn encode_celt(s: *mut OpusEnc, e: *mut opus.Ec, silent: i32) {
+// Silence flag and pitch filter. After the silence flag the packet counts as full, so nothing else gets written.
+fn write_opening(s: *mut OpusEnc, e: *mut opus.Ec, silent: i32) -> i32 {
     unsafe {
-        let chans: i32 = (*s).channels
         let room: i32 = (*e).storage
-        let average: i32 = (*s).rate.per_frame >> 6
-        let kbit: i32 = comparable_rate(s, room)
         range_enc.enc_bit_logp(e, silent, 15)
         if silent != 0 {
             range_enc.enc_shrink(e, 2)
             (*e).nbits_total = (*e).nbits_total + 16 - opus.ec_tell(e)
         }
         var filter: i32 = 0
-        if room > 12 * chans && silent == 0 { filter = 1 }
-        var comb: prefilter.CombChoice = prefilter.comb_run(&(*s).comb, (*s).input, (*s).tail, (*s).history, (*s).pre, (*s).frame, chans,
-            (*s).spreader.tapset, room, filter, mdct.mdct_window(&(*s).transform))
+        if room > 12 * (*s).channels && silent == 0 { filter = 1 }
+        var comb: prefilter.CombChoice = prefilter.comb_run(&(*s).comb, (*s).input, (*s).tail, (*s).history, (*s).pre, (*s).frame,
+            (*s).channels, (*s).spreader.tapset, room, filter, mdct.mdct_window(&(*s).transform))
         if silent == 0 { prefilter.comb_write(e, &comb) }
+        return comb.on
+    }
+}
 
+fn choose_boost(s: *mut OpusEnc, k: *mut Look, bytes: i32) -> boost.Boost {
+    unsafe {
+        var ask: boost.BoostAsk = boost.BoostAsk { level: (&(*k).level[0]) as u64, level_long: (&(*k).level_long[0]) as u64,
+            chans: (*s).channels, lm: (*s).lm, transient: (*k).transient, bytes: bytes }
+        return boost.boost_choose(&ask, (&(*k).offsets[0]) as u64, (&(*k).importance[0]) as u64, (&(*k).weight[0]) as u64)
+    }
+}
+
+// Coarse levels, resolution, spreading.
+fn write_outline(s: *mut OpusEnc, e: *mut opus.Ec, k: *mut Look, pitched: i32, average: i32, room: i32) {
+    unsafe {
+        let sel: i32 = choose_tf(s, k, average)
+        steady_levels(s, k)
+        energy.quant_coarse(e, (&(*k).level[0]) as u64, (&(*s).old[0]) as u64, (&(*s).miss[0]) as u64, (*e).storage * 8, (*s).channels, (*s).lm, room)
+        tf.tf_write(e, (&(*k).tf[0]) as u64, sel, (*k).transient, (*s).lm)
+        write_spread(s, e, k, pitched & (1 - (*k).transient), room)
+    }
+}
+
+fn encode_celt(s: *mut OpusEnc, e: *mut opus.Ec, silent: i32) {
+    unsafe {
+        let chans: i32 = (*s).channels
+        let room: i32 = (*e).storage
+        let average: i32 = (*s).rate.per_frame >> 6
+        let kbit: i32 = comparable_rate(s, room)
+        let pitched: i32 = write_opening(s, e, silent)
         var k: Look = Look { transient: 0, attack: transient.Attack { on: 0, strength: 0.0, chan: 0 }, energy: [0.0; 42], level: [0.0; 42],
             level_long: [0.0; 42], offsets: [0; 21], importance: [0; 21], weight: [0; 21], tf: [0; 21], cap: [0; 21] }
         var short_ok: i32 = 0
@@ -330,14 +357,8 @@ fn encode_celt(s: *mut OpusEnc, e: *mut opus.Ec, silent: i32) {
         if short_ok != 0 { range_enc.enc_bit_logp(e, k.transient, 3) }
         let louder: f32 = louder_than_usual(s, &k)
         energy.normalise((*s).freq, (*s).x, (&k.energy[0]) as u64, chans, (*s).lm)
-        var ask: boost.BoostAsk = boost.BoostAsk { level: (&k.level[0]) as u64, level_long: (&k.level_long[0]) as u64, chans: chans,
-            lm: (*s).lm, transient: k.transient, bytes: average }
-        let extra: boost.Boost = boost.boost_choose(&ask, (&k.offsets[0]) as u64, (&k.importance[0]) as u64, (&k.weight[0]) as u64)
-        let sel: i32 = choose_tf(s, &k, average)
-        steady_levels(s, &k)
-        energy.quant_coarse(e, (&k.level[0]) as u64, (&(*s).old[0]) as u64, (&(*s).miss[0]) as u64, (*e).storage * 8, chans, (*s).lm, room)
-        tf.tf_write(e, (&k.tf[0]) as u64, sel, k.transient, (*s).lm)
-        write_spread(s, e, &k, comb.on & (1 - k.transient), room)
+        let extra: boost.Boost = choose_boost(s, &k, average)
+        write_outline(s, e, &k, pitched, average, room)
         celt_side.init_caps((&k.cap[0]) as u64, (*s).lm, chans)
         let total: i32 = (*e).storage << 6
         let granted: i32 = boost.boost_write(e, (&k.offsets[0]) as u64, (&k.cap[0]) as u64, total, chans, (*s).lm)

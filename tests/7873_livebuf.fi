@@ -1,0 +1,155 @@
+// expect_exit: 0
+// SPDX-License-Identifier: MPL-2.0
+// audio.livebuf on a clock of its own: packets of 20 ms arrive as a script says, sound is pulled every 10 ms.
+import std.rt
+import std.math
+import audio.livebuf
+
+const RATE: i32 = 48000
+const PACKET: i32 = 960
+const PULL: i32 = 480
+// A 440 Hz tone at 8000 moves by at most 461 per sample, a 2.5 ms fade adds 67.
+const MAX_STEP: i32 = 620
+
+struct Line {
+    buf: livebuf.LiveBuf,
+    pcm: u64,
+    out: u64,
+    now: i64, // ms
+    sent: i64, // packets
+    last: i32,
+    step: i32, // largest jump between two samples
+    zeros: i32, // pulls that were silent
+}
+
+fn line_new() -> Line {
+    return Line { buf: livebuf.live_new(RATE, 2), pcm: rt.heap_alloc(8192), out: rt.heap_alloc(8192), now: 0, sent: 0, last: 0, step: 0, zeros: 0 }
+}
+
+fn put(p: u64, i: i32, v: i32) { unsafe { *((p + (i * 2) as u64) as *mut i16) = v as i16 } }
+fn get(p: u64, i: i32) -> i32 { unsafe { return (*((p + (i * 2) as u64) as *mut i16)) as i32 } }
+
+fn send(l: *mut Line) {
+    unsafe {
+        var i: i32 = 0
+        while i < PACKET {
+            let n: i64 = (*l).sent * (PACKET as i64) + i as i64
+            let v: i32 = (8000.0 * math.sin(2.0 * math.PI() * 440.0 * ((n % 48000) as f64) / 48000.0)) as i32
+            put((*l).pcm, 2 * i, v)
+            put((*l).pcm, 2 * i + 1, 0 - v)
+            i = i + 1
+        }
+        livebuf.live_push(&(*l).buf, (*l).pcm, PACKET as usize, (*l).sent * 20000)
+        (*l).sent = (*l).sent + 1
+    }
+}
+
+fn pull(l: *mut Line) {
+    unsafe {
+        livebuf.live_pull(&(*l).buf, (*l).out, PULL as usize)
+        var loud: bool = false
+        var i: i32 = 0
+        while i < PULL {
+            let v: i32 = get((*l).out, 2 * i)
+            if get((*l).out, 2 * i + 1) != 0 - v { (*l).step = 99999 } // the channels must stay together
+            var d: i32 = v - (*l).last
+            if d < 0 { d = 0 - d }
+            if d > (*l).step { (*l).step = d }
+            if v != 0 { loud = true }
+            (*l).last = v
+            i = i + 1
+        }
+        if !loud { (*l).zeros = (*l).zeros + 1 }
+        (*l).now = (*l).now + 10
+    }
+}
+
+// Runs for `ms`; packet k arrives when it is recorded plus `late(k)`, never before the one ahead of it.
+fn run(l: *mut Line, ms: i64, late: fn(i64) -> i64) {
+    unsafe {
+        let end: i64 = (*l).now + ms
+        while (*l).now < end {
+            while (*l).sent * 20 + 20 + late((*l).sent) <= (*l).now { send(l) }
+            pull(l)
+        }
+    }
+}
+
+fn even(k: i64) -> i64 { return 0 }
+fn shaky(k: i64) -> i64 { return (k * 37) % 70 }
+fn rough(k: i64) -> i64 {
+    if k % 50 == 49 { return 150 }
+    return (k * 13) % 30
+}
+// Everything recorded between 2.0 and 2.7 s arrives at 2.7 s.
+fn stuck(k: i64) -> i64 {
+    if k >= 100 && k < 135 { return (135 - k) * 20 }
+    return 0
+}
+
+fn check(name: str, ok: bool, l: *mut Line) -> i32 {
+    unsafe {
+        let b: *mut livebuf.LiveBuf = &(*l).buf
+        print(f"{name}: {livebuf.live_dropouts(b)} dropouts, {livebuf.live_jumps(b)} jumps, reserve {livebuf.live_cushion_ms(b)} ms, delay {livebuf.live_delay_ms(b)} ms, largest step {(*l).step}\n")
+        livebuf.live_free(b)
+        if ok && (*l).step <= MAX_STEP { return 0 }
+        print(f"FAIL {name}\n")
+        return 1
+    }
+}
+
+fn steady() -> i32 {
+    var l: Line = line_new()
+    run(&l, 10000, even)
+    let b: *mut livebuf.LiveBuf = &l.buf
+    return check("even", livebuf.live_dropouts(b) == 0 && livebuf.live_delay_ms(b) <= 100 && l.zeros <= 10, &l)
+}
+
+fn jitter() -> i32 {
+    var l: Line = line_new()
+    run(&l, 20000, shaky)
+    return check("shaky", livebuf.live_dropouts(&l.buf) == 0, &l)
+}
+
+fn learns() -> i32 {
+    var l: Line = line_new()
+    run(&l, 6000, rough)
+    let early: i64 = livebuf.live_dropouts(&l.buf)
+    run(&l, 20000, rough)
+    return check("rough", early >= 1 && livebuf.live_dropouts(&l.buf) == early && livebuf.live_cushion_ms(&l.buf) <= 200, &l)
+}
+
+fn catches_up() -> i32 {
+    var l: Line = line_new()
+    run(&l, 2750, stuck)
+    run(&l, 30000, stuck)
+    let b: *mut livebuf.LiveBuf = &l.buf
+    return check("stuck", livebuf.live_dropouts(b) == 1 && livebuf.live_jumps(b) == 1 && livebuf.live_delay_ms(b) <= 200, &l)
+}
+
+fn silence() -> i32 {
+    var l: Line = line_new()
+    run(&l, 1000, even)
+    // Three packets after two seconds without any: less than the reserve, still heard, not counted as a dropout.
+    var i: i32 = 0
+    while i < 200 {
+        pull(&l)
+        i = i + 1
+    }
+    l.sent = l.sent + 100
+    send(&l)
+    send(&l)
+    send(&l)
+    let before: i32 = l.zeros
+    i = 0
+    while i < 30 {
+        pull(&l)
+        i = i + 1
+    }
+    let heard: i32 = 30 - (l.zeros - before)
+    return check("silence", livebuf.live_dropouts(&l.buf) == 0 && heard >= 6 && heard <= 7, &l)
+}
+
+fn main() -> i32 {
+    return steady() + jitter() + learns() + catches_up() + silence()
+}
