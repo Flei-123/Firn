@@ -56,6 +56,10 @@ import svg.svgnames
 import svg.svgsheet
 import svg.svgview
 import svg.svgref
+import svg.svglength
+import svg.svggradient
+import svg.svggradread
+import svg.svgshape
 
 export {
     Painter, State,
@@ -81,8 +85,6 @@ const DEPTH_MAX: usize = 24
 
 const GLYPH_SCRATCH: usize = 1 << 20
 
-// At most this many colour stops in a gradient.
-const STOPP_MAX: usize = 32
 
 // The names as an FNV-1a hash. One comparison instead of a
 // string comparison per element -- with 3000 paths in a
@@ -407,81 +409,7 @@ fn painter_ink(m: *mut Painter) -> u64 {
 // `style` attribute beats the rule, the rule beats the
 // presentation attribute.
 
-// A LENGTH. `bezug` is the reference size for percentages.
-//
-// The conversions are those of CSS: 1pt = 4/3 px, 1pc = 16 px,
-// 1in = 96 px, 1cm = 96/2.54 px, 1mm = 96/25.4 px. `em` and `ex` depend
-// on the font size; `ex` is taken as half of it, which is
-// the usual approximation when the font reports no x-height.
-#[no_gc]
-fn length_of(p: u64, a: usize, n: usize, ref_node: f64, size: f64,
-    ok: *mut bool) -> f64 {
-    unsafe {
-        var i: usize = a
-        let end: usize = a + n
-        matrix.skip_empty(p, end, &i)
-        let v: f64 = matrix.number(p, end, &i, ok)
-        if !*ok {
-            return 0.0
-        }
-        matrix.skip_empty(p, end, &i)
-        if i >= end {
-            return v
-        }
-        let c0: u32 = matrix.read_byte(p, i)
-        if c0 == 37 {
-            return v * ref_node / 100.0
-        }
-        if i + 1 >= end {
-            return v
-        }
-        let c1: u32 = matrix.read_byte(p, i + 1)
-        if c0 == 112 && c1 == 120 {
-            return v
-        }
-        if c0 == 112 && c1 == 116 {
-            return v * 4.0 / 3.0
-        }
-        if c0 == 112 && c1 == 99 {
-            return v * 16.0
-        }
-        if c0 == 105 && c1 == 110 {
-            return v * 96.0
-        }
-        if c0 == 99 && c1 == 109 {
-            return v * 96.0 / 2.54
-        }
-        if c0 == 109 && c1 == 109 {
-            return v * 96.0 / 25.4
-        }
-        if c0 == 101 && c1 == 109 {
-            return v * size
-        }
-        if c0 == 101 && c1 == 120 {
-            return v * size / 2.0
-        }
-        return v
-    }
-}
 
-// An attribute as a length, with a default value.
-#[no_gc]
-fn attr_length(b: *mut svgxml.Tree, i: u32, w: u64, wn: usize, ref_node: f64,
-    z: *mut State, default: f64) -> f64 {
-    unsafe {
-        var a: usize = 0
-        var n: usize = 0
-        if !svgsheet.get_value(b, i, w, wn, &a, &n) {
-            return default
-        }
-        var ok: bool = false
-        let v: f64 = length_of(svgxml.tree_pool(b), a, n, ref_node, (*z).size, &ok)
-        if !ok {
-            return default
-        }
-        return v
-    }
-}
 
 // -------------------------------------------------------- The window
 
@@ -544,369 +472,22 @@ fn window(m: *mut Painter, x0: f64, y0: f64, x1: f64, y1: f64, wx: *mut i64,
 
 // ------------------------------------------------------------ Verlaeufe
 
-struct Gradient {
-    da: bool,
-    radial: bool,
-    // Die Zahlen im Verlaufssystem.
-    x1: f64,
-    y1: f64,
-    x2: f64,
-    y2: f64,
-    cx: f64,
-    cy: f64,
-    r: f64,
-    fx: f64,
-    fy: f64,
-    unit_bbox: bool, // gradientUnits = objectBoundingBox
-    gm: matrix.Mat, // gradientTransform
-    spreiz: u32, // 0 pad, 1 reflect, 2 repeat
-    off: [f64; 32],
-    col: [u32; 32],
-    n: usize,
-}
 
-#[no_gc]
-fn gradient_new() -> Gradient {
-    return Gradient {
-        da: false,
-        radial: false,
-        x1: 0.0,
-        y1: 0.0,
-        x2: 1.0,
-        y2: 0.0,
-        cx: 0.5,
-        cy: 0.5,
-        r: 0.5,
-        fx: 0.5,
-        fy: 0.5,
-        unit_bbox: true,
-        gm: matrix.mat_one(),
-        spreiz: 0,
-        off: [0.0; 32],
-        col: [0; 32],
-        n: 0,
-    }
-}
 
-#[no_gc]
-fn stops_read(v: *mut Gradient, b: *mut svgxml.Tree, e: u32, z: *mut State) {
-    unsafe {
-        var soff: [u8; 6] = "offset"
-        var scol: [u8; 10] = "stop-color"
-        var sop: [u8; 12] = "stop-opacity"
-        let pool: u64 = svgxml.tree_pool(b)
-        var k: u32 = svgxml.node_kind(b, e)
-        while k != svgxml.KEINER {
-            if svgxml.node_type(b, k) == svgxml.K_ELEM && svgnames.name_hash(b, k) == svgnames.N_STOP {
-                if (*v).n < STOPP_MAX {
-                    var a: usize = 0
-                    var n: usize = 0
-                    var o: f64 = 0.0
-                    if svgsheet.get_value(b, k, (&soff[0]) as u64, 6, &a, &n) {
-                        var ok: bool = false
-                        o = length_of(pool, a, n, 1.0, (*z).size, &ok)
-                        if !ok {
-                            o = 0.0
-                        }
-                    }
-                    if o < 0.0 {
-                        o = 0.0
-                    }
-                    if o > 1.0 {
-                        o = 1.0
-                    }
-                    // The stops must ascend; a smaller value is
-                    // raised to the previous one (SVG 1.1, 13.2.4).
-                    if (*v).n > 0 && o < (*v).off[(*v).n - 1] {
-                        o = (*v).off[(*v).n - 1]
-                    }
-                    var c: u32 = 4278190080 as u32
-                    if svgsheet.get_value(b, k, (&scol[0]) as u64, 10, &a, &n) {
-                        var va: usize = 0
-                        var vn: usize = 0
-                        let art: u32 = color.read_color(pool, a, n, &c, &va, &vn)
-                        if art == color.F_AKTUELL {
-                            c = (*z).aktuell
-                        } else if art != color.F_COLOR {
-                            c = 4278190080 as u32
-                        }
-                    }
-                    var d: f64 = 1.0
-                    if svgsheet.get_value(b, k, (&sop[0]) as u64, 12, &a, &n) {
-                        var ok2: bool = false
-                        d = color.read_coverage(pool, a, n, &ok2)
-                        if !ok2 {
-                            d = 1.0
-                        }
-                    }
-                    let al: f64 = (((c >> 24) & 255 as u32) as f64) * d
-                    var ai: u32 = 0 as u32
-                    if al > 0.0 {
-                        ai = (al + 0.5) as u32
-                        if ai > 255 as u32 {
-                            ai = 255 as u32
-                        }
-                    }
-                    (*v).off[(*v).n] = o
-                    (*v).col[(*v).n] = (ai << 24) | (c & 16777215 as u32)
-                    (*v).n = (*v).n + 1
-                }
-            }
-            k = svgxml.node_next(b, k)
-        }
-    }
-}
 
-// Read a gradient from an element. `tiefe` locks an `href` chain
-// that goes in a circle.
-#[no_gc]
-fn gradient_read(v: *mut Gradient, b: *mut svgxml.Tree, e: u32, z: *mut State,
-    depth: usize) {
-    unsafe {
-        if e == svgxml.KEINER || depth > 8 {
-            return
-        }
-        let art: u32 = svgnames.name_hash(b, e)
-        let radial: bool = art == svgnames.N_RADGRAD
-        if art != svgnames.N_LINGRAD && !radial {
-            return
-        }
-        (*v).da = true
-        (*v).radial = radial
-        let pool: u64 = svgxml.tree_pool(b)
-        // First the reference: `href` inherits everything that does not stand here.
-        var hw: [u8; 4] = "href"
-        var ha: usize = 0
-        var hn: usize = 0
-        if svgxml.attr_value(b, e, (&hw[0]) as u64, 4, &ha, &hn) {
-            if hn > 1 && matrix.read_byte(pool, ha) == 35 {
-                let o: u32 = svgref.find_id(b, pool, ha + 1, hn - 1)
-                if o != svgxml.KEINER && o != e {
-                    gradient_read(v, b, o, z, depth + 1)
-                    (*v).radial = radial
-                }
-            }
-        }
-        var a: usize = 0
-        var n: usize = 0
-        var wgu: [u8; 13] = "gradientUnits"
-        if svgxml.attr_value(b, e, (&wgu[0]) as u64, 13, &a, &n) {
-            var wus: [u8; 14] = "userSpaceOnUse"
-            // Comparing only the first 13 characters is not enough; the length
-            // is checked along.
-            if n == 14 {
-                var equal: bool = true
-                var j: usize = 0
-                while j < 14 {
-                    if matrix.read_byte(pool, a + j)
-                    != matrix.read_byte((&wus[0]) as u64, j) {
-                        equal = false
-                        break
-                    }
-                    j = j + 1
-                }
-                if equal {
-                    (*v).unit_bbox = false
-                }
-            }
-        }
-        var wgt: [u8; 17] = "gradientTransform"
-        if svgxml.attr_value(b, e, (&wgt[0]) as u64, 17, &a, &n) {
-            (*v).gm = matrix.split_transform(pool + a as u64, n)
-        }
-        var wsm: [u8; 12] = "spreadMethod"
-        if svgxml.attr_value(b, e, (&wsm[0]) as u64, 12, &a, &n) {
-            if n >= 3 {
-                let c0: u32 = matrix.read_byte(pool, a)
-                if c0 == 114 {
-                    if n == 7 {
-                        (*v).spreiz = 1 // reflect
-                    } else {
-                        (*v).spreiz = 2 // repeat
-                    }
-                }
-            }
-        }
-        // The numbers. With `objectBoundingBox` they are shares, otherwise
-        // user coordinates; the percentage refers in both
-        // cases to 1 or to the viewport.
-        var bez_x: f64 = 1.0
-        var bez_y: f64 = 1.0
-        var bez_d: f64 = 1.0
-        if !(*v).unit_bbox {
-            bez_x = (*z).vw
-            bez_y = (*z).vh
-            bez_d = svgview.viewport_diagonal((*z).vw, (*z).vh)
-        }
-        var w1: [u8; 2] = "x1"
-        var w2: [u8; 2] = "y1"
-        var w3: [u8; 2] = "x2"
-        var w4: [u8; 2] = "y2"
-        if svgxml.attr_value(b, e, (&w1[0]) as u64, 2, &a, &n) {
-            var ok: bool = false
-            (*v).x1 = length_of(pool, a, n, bez_x, (*z).size, &ok)
-        }
-        if svgxml.attr_value(b, e, (&w2[0]) as u64, 2, &a, &n) {
-            var ok: bool = false
-            (*v).y1 = length_of(pool, a, n, bez_y, (*z).size, &ok)
-        }
-        if svgxml.attr_value(b, e, (&w3[0]) as u64, 2, &a, &n) {
-            var ok: bool = false
-            (*v).x2 = length_of(pool, a, n, bez_x, (*z).size, &ok)
-        }
-        if svgxml.attr_value(b, e, (&w4[0]) as u64, 2, &a, &n) {
-            var ok: bool = false
-            (*v).y2 = length_of(pool, a, n, bez_y, (*z).size, &ok)
-        }
-        var wcx: [u8; 2] = "cx"
-        var wcy: [u8; 2] = "cy"
-        var wr: [u8; 1] = "r"
-        var wfx: [u8; 2] = "fx"
-        var wfy: [u8; 2] = "fy"
-        var hat_f: bool = false
-        if svgxml.attr_value(b, e, (&wcx[0]) as u64, 2, &a, &n) {
-            var ok: bool = false
-            (*v).cx = length_of(pool, a, n, bez_x, (*z).size, &ok)
-        }
-        if svgxml.attr_value(b, e, (&wcy[0]) as u64, 2, &a, &n) {
-            var ok: bool = false
-            (*v).cy = length_of(pool, a, n, bez_y, (*z).size, &ok)
-        }
-        if svgxml.attr_value(b, e, (&wr[0]) as u64, 1, &a, &n) {
-            var ok: bool = false
-            (*v).r = length_of(pool, a, n, bez_d, (*z).size, &ok)
-        }
-        if svgxml.attr_value(b, e, (&wfx[0]) as u64, 2, &a, &n) {
-            var ok: bool = false
-            (*v).fx = length_of(pool, a, n, bez_x, (*z).size, &ok)
-            hat_f = true
-        }
-        if svgxml.attr_value(b, e, (&wfy[0]) as u64, 2, &a, &n) {
-            var ok: bool = false
-            (*v).fy = length_of(pool, a, n, bez_y, (*z).size, &ok)
-            hat_f = true
-        }
-        if !hat_f {
-            // Without `fx`/`fy` the focal point lies in the middle.
-            (*v).fx = (*v).cx
-            (*v).fy = (*v).cy
-        }
-        // Eigene Stopps ueberschreiben geerbte.
-        var own: usize = 0
-        var k: u32 = svgxml.node_kind(b, e)
-        while k != svgxml.KEINER {
-            if svgnames.name_hash(b, k) == svgnames.N_STOP {
-                own = own + 1
-            }
-            k = svgxml.node_next(b, k)
-        }
-        if own > 0 {
-            (*v).n = 0
-            stops_read(v, b, e, z)
-        }
-    }
-}
 
-// The colour at the position `t`. Between two stops mixing is done in STRAIGHT
-// (not premultiplied) representation -- that is what SVG 1.1 demands,
-// and the difference is visible to the naked eye with a gradient to
-// `transparent`.
-#[no_gc]
-fn gradient_color(v: *mut Gradient, t_in: f64) -> u32 {
-    unsafe {
-        let n: usize = (*v).n
-        if n == 0 {
-            return 0 as u32
-        }
-        var t: f64 = t_in
-        if (*v).spreiz == 2 {
-            t = t - matrix.m_floor(t)
-        } else if (*v).spreiz == 1 {
-            var u: f64 = t - matrix.m_floor(t / 2.0) * 2.0
-            if u > 1.0 {
-                u = 2.0 - u
-            }
-            t = u
-        } else {
-            if t < 0.0 {
-                t = 0.0
-            }
-            if t > 1.0 {
-                t = 1.0
-            }
-        }
-        if n == 1 {
-            return (*v).col[0]
-        }
-        if t <= (*v).off[0] {
-            return (*v).col[0]
-        }
-        if t >= (*v).off[n - 1] {
-            return (*v).col[n - 1]
-        }
-        var i: usize = 1
-        while i < n {
-            if t <= (*v).off[i] {
-                let o0: f64 = (*v).off[i - 1]
-                let o1: f64 = (*v).off[i]
-                var f: f64 = 0.0
-                if o1 > o0 {
-                    f = (t - o0) / (o1 - o0)
-                }
-                let a: u32 = (*v).col[i - 1]
-                let bb: u32 = (*v).col[i]
-                return mix(a, bb, f)
-            }
-            i = i + 1
-        }
-        return (*v).col[n - 1]
-    }
-}
 
-#[no_gc]
-fn channel(a: u32, b: u32, sh: u32, f: f64) -> u32 {
-    let x: f64 = ((a >> sh) & 255 as u32) as f64
-    let y: f64 = ((b >> sh) & 255 as u32) as f64
-    var v: f64 = x + (y - x) * f
-    if v < 0.0 {
-        v = 0.0
-    }
-    if v > 255.0 {
-        v = 255.0
-    }
-    return (v + 0.5) as u32
-}
 
-#[no_gc]
-fn mix(a: u32, b: u32, f: f64) -> u32 {
-    return (channel(a, b, 24, f) << 24) | (channel(a, b, 16, f) << 16)
-    | (channel(a, b, 8, f) << 8) | channel(a, b, 0, f)
-}
 
 // ------------------------------------------------------- Filling and painting
 
-// Multiply a colour by an opacity.
-#[no_gc]
-fn with_coverage(col: u32, d: f64) -> u32 {
-    if d >= 1.0 {
-        return col
-    }
-    var a: f64 = (((col >> 24) & 255 as u32) as f64) * d
-    if a < 0.0 {
-        a = 0.0
-    }
-    if a > 255.0 {
-        a = 255.0
-    }
-    return (((a + 0.5) as u32) << 24) | (col & 16777215 as u32)
-}
 
 // THE ONE PLACE at which pixels are set. The rasteriser has already
 // calculated the opacity; here only the colour is added -- either
 // a fixed one or one from a gradient.
 #[no_gc]
 fn giesse(m: *mut Painter, wx: i64, wy: i64, w: usize, h: usize, col: u32,
-    v: *mut Gradient, gv: bool, gi: matrix.Mat) {
+    v: *mut svggradient.Gradient, gv: bool, gi: matrix.Mat) {
     unsafe {
         // THE LINE IN ONE PIECE. `raster_cov` checks per pixel the
         // bounds and calculates the index; with a long stroke the
@@ -928,20 +509,10 @@ fn giesse(m: *mut Painter, wx: i64, wy: i64, w: usize, h: usize, col: u32,
                         let sy: f64 = ((wy + yy as i64) as f64) + 0.5
                         let gx: f64 = matrix.mat_x(gi, sx, sy)
                         let gy: f64 = matrix.mat_y(gi, sx, sy)
-                        var t: f64 = 0.0
-                        if (*v).radial {
-                            t = radial_t(v, gx, gy)
-                        } else {
-                            let dx: f64 = (*v).x2 - (*v).x1
-                            let dy: f64 = (*v).y2 - (*v).y1
-                            let l2: f64 = dx * dx + dy * dy
-                            if l2 > 0.0 {
-                                t = ((gx - (*v).x1) * dx + (gy - (*v).y1) * dy) / l2
-                            }
-                        }
-                        c = gradient_color(v, t)
+                        let t: f64 = svggradient.gradient_t(v, gx, gy)
+                        c = svggradient.gradient_color(v, t)
                         // The opacity of the shape acts on the gradient colour.
-                        c = with_coverage(c, (((col >> 24) & 255 as u32) as f64)
+                        c = svggradient.with_coverage(c, (((col >> 24) & 255 as u32) as f64)
                             / 255.0)
                     }
                     if (c >> 24) != 0 as u32 {
@@ -961,45 +532,18 @@ fn giesse(m: *mut Painter, wx: i64, wy: i64, w: usize, h: usize, col: u32,
     }
 }
 
-// The value of a radial gradient at a point, with a focal point.
+
 #[no_gc]
-fn radial_t(v: *mut Gradient, gx: f64, gy: f64) -> f64 {
+fn gradient_view(z: *mut State) -> svggradread.View {
     unsafe {
-        let r: f64 = (*v).r
-        if r <= 0.0 {
-            return 1.0
-        }
-        var fx: f64 = (*v).fx
-        var fy: f64 = (*v).fy
-        // A focal point OUTSIDE the circle is not allowed; the
-        // specification pushes it to the edge.
-        let ddx: f64 = fx - (*v).cx
-        let ddy: f64 = fy - (*v).cy
-        let dd: f64 = matrix.m_sqrt(ddx * ddx + ddy * ddy)
-        if dd > r * 0.999 {
-            let s: f64 = r * 0.999 / dd
-            fx = (*v).cx + ddx * s
-            fy = (*v).cy + ddy * s
-        }
-        let dx: f64 = gx - fx
-        let dy: f64 = gy - fy
-        let a: f64 = dx * dx + dy * dy
-        if a <= 0.0 {
-            return 0.0
-        }
-        let ex: f64 = fx - (*v).cx
-        let ey: f64 = fy - (*v).cy
-        let bb: f64 = 2.0 * (dx * ex + dy * ey)
-        let cc: f64 = ex * ex + ey * ey - r * r
-        let disk: f64 = bb * bb - 4.0 * a * cc
-        if disk < 0.0 {
-            return 1.0
-        }
-        let s: f64 = (0.0 - bb + matrix.m_sqrt(disk)) / (2.0 * a)
-        if s <= 0.0 {
-            return 1.0
-        }
-        return 1.0 / s
+        return svggradread.View { width: (*z).vw, height: (*z).vh, font_size: (*z).size, current: (*z).aktuell }
+    }
+}
+
+#[no_gc]
+fn shape_view(z: *mut State) -> svgshape.View {
+    unsafe {
+        return svgshape.View { width: (*z).vw, height: (*z).vh, font_size: (*z).size }
     }
 }
 
@@ -1017,15 +561,15 @@ fn fill_path(m: *mut Painter, b: *mut svgxml.Tree, pf: *mut path.Path,
         if art == color.F_AKTUELL {
             farbwert = (*z).aktuell
         }
-        var v: Gradient = gradient_new()
+        var v: svggradient.Gradient = svggradient.gradient_new()
         var gv: bool = false
         var gi: matrix.Mat = matrix.mat_one()
         if art == color.F_REF {
             let e: u32 = svgref.find_id(b, svgxml.tree_pool(b), va, vn)
             if e != svgxml.KEINER {
-                gradient_read(&v, b, e, z, 0)
+                svggradread.gradient_read(&v, b, e, gradient_view(z), 0)
             }
-            if v.da && v.n > 0 {
+            if v.defined && v.count > 0 {
                 // The gradient system: user coordinates, then if need be the
                 // unit box of the shape, then `gradientTransform`.
                 var g: matrix.Mat = (*z).m
@@ -1038,14 +582,14 @@ fn fill_path(m: *mut Painter, b: *mut svgxml.Tree, pf: *mut path.Path,
                     g = matrix.mat_mal(g, matrix.mat_of_six(bw, 0.0, 0.0, bh,
                             bx0, by0))
                 }
-                g = matrix.mat_mal(g, v.gm)
+                g = matrix.mat_mal(g, v.transform)
                 var ok: bool = false
                 gi = matrix.mat_kehr(g, &ok)
                 if !ok {
                     return
                 }
                 gv = true
-            } else if v.da {
+            } else if v.defined {
                 // A gradient without stops colours nothing (SVG 1.1, 13.2.4).
                 return
             }
@@ -1074,7 +618,7 @@ fn fill_path(m: *mut Painter, b: *mut svgxml.Tree, pf: *mut path.Path,
         } else {
             raster.raster_finish(&(*m).ra)
         }
-        giesse(m, wx, wy, w, h, with_coverage(farbwert, deck), &v, gv, gi)
+        giesse(m, wx, wy, w, h, svggradient.with_coverage(farbwert, deck), &v, gv, gi)
     }
 }
 
@@ -1236,7 +780,7 @@ fn state_apply(b: *mut svgxml.Tree, i: u32, z: *mut State) {
         var wfs: [u8; 9] = "font-size"
         if svgsheet.get_value(b, i, (&wfs[0]) as u64, 9, &a, &n) {
             var ok: bool = false
-            let v: f64 = length_of(pool, a, n, (*z).size, (*z).size, &ok)
+            let v: f64 = svglength.length_of(pool, a, n, (*z).size, (*z).size, &ok)
             if ok && v > 0.0 {
                 (*z).size = v
             }
@@ -1254,7 +798,7 @@ fn state_apply(b: *mut svgxml.Tree, i: u32, z: *mut State) {
         var wsw: [u8; 12] = "stroke-width"
         if svgsheet.get_value(b, i, (&wsw[0]) as u64, 12, &a, &n) {
             var ok: bool = false
-            let v: f64 = length_of(pool, a, n, svgview.viewport_diagonal((*z).vw, (*z).vh),
+            let v: f64 = svglength.length_of(pool, a, n, svgview.viewport_diagonal((*z).vw, (*z).vh),
                 (*z).size, &ok)
             if ok && v >= 0.0 {
                 (*z).width = v
@@ -1300,7 +844,7 @@ fn state_apply(b: *mut svgxml.Tree, i: u32, z: *mut State) {
         var wdo: [u8; 19] = "stroke-dashoffset  "
         if svgsheet.get_value(b, i, (&wdo[0]) as u64, 17, &a, &n) {
             var ok: bool = false
-            let v: f64 = length_of(pool, a, n, (*z).vw, (*z).size, &ok)
+            let v: f64 = svglength.length_of(pool, a, n, (*z).vw, (*z).size, &ok)
             if ok {
                 (*z).offset = v
             }
@@ -1365,128 +909,11 @@ fn state_apply(b: *mut svgxml.Tree, i: u32, z: *mut State) {
 // a `line` with equal start and end is (it can have a round cap),
 // and a `circle` with `r="0"` again not.
 
-#[no_gc]
-fn form_rect(m: *mut Painter, b: *mut svgxml.Tree, i: u32, z: *mut State) {
-    unsafe {
-        var wx: [u8; 1] = "x"
-        var wy: [u8; 1] = "y"
-        var ww: [u8; 5] = "width"
-        var wh: [u8; 6] = "height"
-        var wrx: [u8; 2] = "rx"
-        var wry: [u8; 2] = "ry"
-        let x: f64 = attr_length(b, i, (&wx[0]) as u64, 1, (*z).vw, z, 0.0)
-        let y: f64 = attr_length(b, i, (&wy[0]) as u64, 1, (*z).vh, z, 0.0)
-        let w: f64 = attr_length(b, i, (&ww[0]) as u64, 5, (*z).vw, z, 0.0)
-        let h: f64 = attr_length(b, i, (&wh[0]) as u64, 6, (*z).vh, z, 0.0)
-        if w <= 0.0 || h <= 0.0 {
-            return
-        }
-        // If only one of `rx`/`ry` stands, it applies for both.
-        var rx: f64 = attr_length(b, i, (&wrx[0]) as u64, 2, (*z).vw, z, 0.0 - 1.0)
-        var ry: f64 = attr_length(b, i, (&wry[0]) as u64, 2, (*z).vh, z, 0.0 - 1.0)
-        if rx < 0.0 && ry < 0.0 {
-            rx = 0.0
-            ry = 0.0
-        } else if rx < 0.0 {
-            rx = ry
-        } else if ry < 0.0 {
-            ry = rx
-        }
-        path.path_round_rect(&(*m).p1, x, y, w, h, rx, ry)
-    }
-}
 
-#[no_gc]
-fn form_circle(m: *mut Painter, b: *mut svgxml.Tree, i: u32, z: *mut State) {
-    unsafe {
-        var wcx: [u8; 2] = "cx"
-        var wcy: [u8; 2] = "cy"
-        var wr: [u8; 1] = "r"
-        let cx: f64 = attr_length(b, i, (&wcx[0]) as u64, 2, (*z).vw, z, 0.0)
-        let cy: f64 = attr_length(b, i, (&wcy[0]) as u64, 2, (*z).vh, z, 0.0)
-        let r: f64 = attr_length(b, i, (&wr[0]) as u64, 1,
-            svgview.viewport_diagonal((*z).vw, (*z).vh), z, 0.0)
-        if r <= 0.0 {
-            return
-        }
-        path.path_circle(&(*m).p1, cx, cy, r)
-    }
-}
 
-#[no_gc]
-fn form_ellipse(m: *mut Painter, b: *mut svgxml.Tree, i: u32, z: *mut State) {
-    unsafe {
-        var wcx: [u8; 2] = "cx"
-        var wcy: [u8; 2] = "cy"
-        var wrx: [u8; 2] = "rx"
-        var wry: [u8; 2] = "ry"
-        let cx: f64 = attr_length(b, i, (&wcx[0]) as u64, 2, (*z).vw, z, 0.0)
-        let cy: f64 = attr_length(b, i, (&wcy[0]) as u64, 2, (*z).vh, z, 0.0)
-        var rx: f64 = attr_length(b, i, (&wrx[0]) as u64, 2, (*z).vw, z,
-            0.0 - 1.0)
-        var ry: f64 = attr_length(b, i, (&wry[0]) as u64, 2, (*z).vh, z,
-            0.0 - 1.0)
-        // `auto` or missing: the other radius applies (SVG 2); if both are missing,
-        // nothing is painted.
-        if rx < 0.0 && ry < 0.0 {
-            return
-        }
-        if rx < 0.0 {
-            rx = ry
-        }
-        if ry < 0.0 {
-            ry = rx
-        }
-        if rx <= 0.0 || ry <= 0.0 {
-            return
-        }
-        path.path_ellipse(&(*m).p1, cx, cy, rx, ry)
-    }
-}
 
-#[no_gc]
-fn form_line(m: *mut Painter, b: *mut svgxml.Tree, i: u32, z: *mut State) {
-    unsafe {
-        var w1: [u8; 2] = "x1"
-        var w2: [u8; 2] = "y1"
-        var w3: [u8; 2] = "x2"
-        var w4: [u8; 2] = "y2"
-        let x1: f64 = attr_length(b, i, (&w1[0]) as u64, 2, (*z).vw, z, 0.0)
-        let y1: f64 = attr_length(b, i, (&w2[0]) as u64, 2, (*z).vh, z, 0.0)
-        let x2: f64 = attr_length(b, i, (&w3[0]) as u64, 2, (*z).vw, z, 0.0)
-        let y2: f64 = attr_length(b, i, (&w4[0]) as u64, 2, (*z).vh, z, 0.0)
-        path.path_move(&(*m).p1, x1, y1)
-        path.path_line(&(*m).p1, x2, y2)
-    }
-}
 
-#[no_gc]
-fn form_poly(m: *mut Painter, b: *mut svgxml.Tree, i: u32, zu: bool) {
-    unsafe {
-        var wp: [u8; 6] = "points"
-        var a: usize = 0
-        var n: usize = 0
-        if !svgxml.attr_value(b, i, (&wp[0]) as u64, 6, &a, &n) {
-            return
-        }
-        let pool: u64 = svgxml.tree_pool(b)
-        let ok: bool = path.split_points(&(*m).p1, pool + a as u64, n, zu)
-    }
-}
 
-#[no_gc]
-fn form_path(m: *mut Painter, b: *mut svgxml.Tree, i: u32) {
-    unsafe {
-        var wd: [u8; 1] = "d"
-        var a: usize = 0
-        var n: usize = 0
-        if !svgsheet.get_value(b, i, (&wd[0]) as u64, 1, &a, &n) {
-            return
-        }
-        let pool: u64 = svgxml.tree_pool(b)
-        let ok: bool = path.split_d(&(*m).p1, pool + a as u64, n)
-    }
-}
 
 // ------------------------------------------------------------- The text
 //
@@ -1496,42 +923,6 @@ fn form_path(m: *mut Painter, b: *mut svgxml.Tree, i: u32) {
 // docs/ROUNDGRAFIK.md: `textPath`, `textLength`, lists of
 // coordinates per character, `rotate`.
 
-#[no_gc]
-fn utf8_next(p: u64, n: usize, i: *mut usize) -> u32 {
-    unsafe {
-        if *i >= n {
-            return 0
-        }
-        let c: u32 = matrix.read_byte(p, *i)
-        if c < 128 {
-            *i = *i + 1
-            return c
-        }
-        if c >= 240 && *i + 3 < n {
-            let v: u32 = ((c & 7) << 18)
-            | ((matrix.read_byte(p, *i + 1) & 63) << 12)
-            | ((matrix.read_byte(p, *i + 2) & 63) << 6)
-            | (matrix.read_byte(p, *i + 3) & 63)
-            *i = *i + 4
-            return v
-        }
-        if c >= 224 && *i + 2 < n {
-            let v: u32 = ((c & 15) << 12)
-            | ((matrix.read_byte(p, *i + 1) & 63) << 6)
-            | (matrix.read_byte(p, *i + 2) & 63)
-            *i = *i + 3
-            return v
-        }
-        if c >= 192 && *i + 1 < n {
-            let v: u32 = ((c & 31) << 6)
-            | (matrix.read_byte(p, *i + 1) & 63)
-            *i = *i + 2
-            return v
-        }
-        *i = *i + 1
-        return 65533
-    }
-}
 
 // The advance of a string. Without a font it is zero -- then
 // nothing is painted either, and that is visible, not silently wrong.
@@ -1548,7 +939,7 @@ fn text_width(m: *mut Painter, p: u64, a: usize, n: usize, size: f64)
         var br: f64 = 0.0
         var before: u32 = 0
         while i < end {
-            let cp: u32 = utf8_next(p, end, &i)
+            let cp: u32 = svgxml.utf8_next(p, end, &i)
             if cp == 0 {
                 break
             }
@@ -1666,7 +1057,7 @@ fn times_run(m: *mut Painter, b: *mut svgxml.Tree, p: u64, a: usize, n: usize,
         var before: u32 = 0
         var before_face: u32 = fontsel.PICK_NONE
         while i < end {
-            let cp: u32 = utf8_next(p, end, &i)
+            let cp: u32 = svgxml.utf8_next(p, end, &i)
             if cp == 0 {
                 break
             }
@@ -1691,8 +1082,8 @@ fn times_run(m: *mut Painter, b: *mut svgxml.Tree, p: u64, a: usize, n: usize,
         if (*z).f_art == color.F_AKTUELL {
             col = (*z).aktuell
         }
-        var vl: Gradient = gradient_new()
-        giesse(m, wx, wy, w, h, with_coverage(col, (*z).f_deck * (*z).deck), &vl,
+        var vl: svggradient.Gradient = svggradient.gradient_new()
+        giesse(m, wx, wy, w, h, svggradient.with_coverage(col, (*z).f_deck * (*z).deck), &vl,
             false, matrix.mat_one())
     }
 }
@@ -1716,13 +1107,13 @@ fn times_text_tree(m: *mut Painter, b: *mut svgxml.Tree, e: u32, z_in: State,
         var n: usize = 0
         // at depth 0 the pen already stands at `x`, moved by `text-anchor`
         if depth > 0 && svgxml.attr_value(b, e, (&wx[0]) as u64, 1, &a, &n) {
-            *feder = attr_length(b, e, (&wx[0]) as u64, 1, z.vw, &z, *feder)
+            *feder = svglength.attr_length(b, e, (&wx[0]) as u64, 1, z.vw, z.size, *feder)
         }
         if svgxml.attr_value(b, e, (&wy[0]) as u64, 1, &a, &n) {
-            gy = attr_length(b, e, (&wy[0]) as u64, 1, z.vh, &z, gy)
+            gy = svglength.attr_length(b, e, (&wy[0]) as u64, 1, z.vh, z.size, gy)
         }
-        *feder = *feder + attr_length(b, e, (&wdx[0]) as u64, 2, z.vw, &z, 0.0)
-        gy = gy + attr_length(b, e, (&wdy[0]) as u64, 2, z.vh, &z, 0.0)
+        *feder = *feder + svglength.attr_length(b, e, (&wdx[0]) as u64, 2, z.vw, z.size, 0.0)
+        gy = gy + svglength.attr_length(b, e, (&wdy[0]) as u64, 2, z.vh, z.size, 0.0)
         let pool: u64 = svgxml.tree_pool(b)
         var k: u32 = svgxml.node_kind(b, e)
         while k != svgxml.KEINER {
@@ -1745,8 +1136,8 @@ fn times_text(m: *mut Painter, b: *mut svgxml.Tree, e: u32, z: *mut State) {
         }
         var wx: [u8; 1] = "x"
         var wy: [u8; 1] = "y"
-        var x: f64 = attr_length(b, e, (&wx[0]) as u64, 1, (*z).vw, z, 0.0)
-        let y: f64 = attr_length(b, e, (&wy[0]) as u64, 1, (*z).vh, z, 0.0)
+        var x: f64 = svglength.attr_length(b, e, (&wx[0]) as u64, 1, (*z).vw, (*z).size, 0.0)
+        let y: f64 = svglength.attr_length(b, e, (&wy[0]) as u64, 1, (*z).vh, (*z).size, 0.0)
         if (*z).anchor != ANCHOR_START {
             let br: f64 = text_width_tree(m, b, e, (*z).size, 0)
             if (*z).anchor == ANCHOR_MID {
@@ -1955,10 +1346,10 @@ fn draw_core(m: *mut Painter, b: *mut svgxml.Tree, i: u32, z_in: State,
             var ww: [u8; 5] = "width"
             var wh: [u8; 6] = "height"
             state_apply(b, i, &z)
-            let ex: f64 = attr_length(b, i, (&wx[0]) as u64, 1, z.vw, &z, 0.0)
-            let ey: f64 = attr_length(b, i, (&wy[0]) as u64, 1, z.vh, &z, 0.0)
-            let ew: f64 = attr_length(b, i, (&ww[0]) as u64, 5, z.vw, &z, z.vw)
-            let eh: f64 = attr_length(b, i, (&wh[0]) as u64, 6, z.vh, &z, z.vh)
+            let ex: f64 = svglength.attr_length(b, i, (&wx[0]) as u64, 1, z.vw, z.size, 0.0)
+            let ey: f64 = svglength.attr_length(b, i, (&wy[0]) as u64, 1, z.vh, z.size, 0.0)
+            let ew: f64 = svglength.attr_length(b, i, (&ww[0]) as u64, 5, z.vw, z.size, z.vw)
+            let eh: f64 = svglength.attr_length(b, i, (&wh[0]) as u64, 6, z.vh, z.size, z.vh)
             draw_view(m, b, i, z, ex, ey, ew, eh, 0.0, 0.0, depth)
             return
         }
@@ -1990,8 +1381,8 @@ fn draw_core(m: *mut Painter, b: *mut svgxml.Tree, i: u32, z_in: State,
             var wy: [u8; 1] = "y"
             var ww: [u8; 5] = "width"
             var wh: [u8; 6] = "height"
-            let ux: f64 = attr_length(b, i, (&wx[0]) as u64, 1, z.vw, &z, 0.0)
-            let uy: f64 = attr_length(b, i, (&wy[0]) as u64, 1, z.vh, &z, 0.0)
+            let ux: f64 = svglength.attr_length(b, i, (&wx[0]) as u64, 1, z.vw, z.size, 0.0)
+            let uy: f64 = svglength.attr_length(b, i, (&wy[0]) as u64, 1, z.vh, z.size, 0.0)
             z.m = matrix.mat_mal(z.m, matrix.mat_verschiebe(ux, uy))
             (*m).used[(*m).n_used] = target
             (*m).n_used = (*m).n_used + 1
@@ -2001,11 +1392,11 @@ fn draw_core(m: *mut Painter, b: *mut svgxml.Tree, i: u32, z_in: State,
                 // `width`/`height`, otherwise 100 %.
                 var z2: State = z
                 state_apply(b, target, &z2)
-                var ew: f64 = attr_length(b, i, (&ww[0]) as u64, 5, z.vw, &z, z.vw)
-                var eh: f64 = attr_length(b, i, (&wh[0]) as u64, 6, z.vh, &z, z.vh)
+                var ew: f64 = svglength.attr_length(b, i, (&ww[0]) as u64, 5, z.vw, z.size, z.vw)
+                var eh: f64 = svglength.attr_length(b, i, (&wh[0]) as u64, 6, z.vh, z.size, z.vh)
                 if zh == svgnames.N_SVG {
-                    ew = attr_length(b, target, (&ww[0]) as u64, 5, z.vw, &z, ew)
-                    eh = attr_length(b, target, (&wh[0]) as u64, 6, z.vh, &z, eh)
+                    ew = svglength.attr_length(b, target, (&ww[0]) as u64, 5, z.vw, z.size, ew)
+                    eh = svglength.attr_length(b, target, (&wh[0]) as u64, 6, z.vh, z.size, eh)
                 }
                 draw_view(m, b, target, z2, 0.0, 0.0, ew, eh, 0.0, 0.0,
                     depth + 1)
@@ -2041,19 +1432,19 @@ fn draw_core(m: *mut Painter, b: *mut svgxml.Tree, i: u32, z_in: State,
         // From here on: a shape.
         path.path_empty(&(*m).p1)
         if h == svgnames.N_PATH {
-            form_path(m, b, i)
+            svgshape.shape_path(&(*m).p1, b, i)
         } else if h == svgnames.N_RECT {
-            form_rect(m, b, i, &z)
+            svgshape.shape_rect(&(*m).p1, b, i, shape_view(&z))
         } else if h == svgnames.N_CIRCLE {
-            form_circle(m, b, i, &z)
+            svgshape.shape_circle(&(*m).p1, b, i, shape_view(&z))
         } else if h == svgnames.N_ELLIPSE {
-            form_ellipse(m, b, i, &z)
+            svgshape.shape_ellipse(&(*m).p1, b, i, shape_view(&z))
         } else if h == svgnames.N_LINE {
-            form_line(m, b, i, &z)
+            svgshape.shape_line(&(*m).p1, b, i, shape_view(&z))
         } else if h == svgnames.N_POLYLINE {
-            form_poly(m, b, i, false)
+            svgshape.shape_poly(&(*m).p1, b, i, false)
         } else if h == svgnames.N_POLYGON {
-            form_poly(m, b, i, true)
+            svgshape.shape_poly(&(*m).p1, b, i, true)
         } else {
             // An unknown element paints nothing, but its children may
             // paint -- that is also how Chromium behaves with an element from
@@ -2099,7 +1490,7 @@ fn svg_size(b: *mut svgxml.Tree, bw: *mut f64, bh: *mut f64) -> bool {
             // A percentage here means "as large as the frame"; without a
             // frame only the viewBox remains.
             if matrix.read_byte(pool, a + n - 1) != 37 {
-                let v: f64 = length_of(pool, a, n, 0.0, 16.0, &ok)
+                let v: f64 = svglength.length_of(pool, a, n, 0.0, 16.0, &ok)
                 if ok && v > 0.0 {
                     w = v
                 }
@@ -2108,7 +1499,7 @@ fn svg_size(b: *mut svgxml.Tree, bw: *mut f64, bh: *mut f64) -> bool {
         if svgxml.attr_value(b, e, (&wh[0]) as u64, 6, &a, &n) {
             var ok: bool = false
             if matrix.read_byte(pool, a + n - 1) != 37 {
-                let v: f64 = length_of(pool, a, n, 0.0, 16.0, &ok)
+                let v: f64 = svglength.length_of(pool, a, n, 0.0, 16.0, &ok)
                 if ok && v > 0.0 {
                     h = v
                 }
