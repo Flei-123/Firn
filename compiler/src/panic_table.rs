@@ -113,7 +113,7 @@ pub(crate) fn buffer_size() -> usize {
 
 /// `<opening><file>:<line>:<col>` taken apart; `None` when the text has
 /// another shape or a number does not fit its field.
-fn split(text: &str) -> Option<(&str, &str, u32, u16)> {
+pub(crate) fn split(text: &str) -> Option<(&str, &str, u32, u16)> {
     let mut it = text.rsplitn(3, ':');
     let (col, line, rest) = (it.next()?, it.next()?, it.next()?);
     let at = rest.find(" at ")? + " at ".len();

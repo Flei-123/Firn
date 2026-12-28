@@ -152,6 +152,26 @@ pub(crate) fn install(s: &Snapshot) {
     SIGS.with(|e| *e.borrow_mut() = s.sigs.clone());
 }
 
+/// How the functions of the program and its libraries are called outside.
+pub(crate) struct Symbols {
+    pub(crate) externs: Vec<(String, String)>,
+    pub(crate) exported: Vec<(String, String)>,
+    pub(crate) libs: Vec<String>,
+}
+
+pub(crate) fn symbols() -> Symbols {
+    let pairs = |m: &RefCell<HashMap<String, String>>| m.borrow().iter().map(|(a, b)| (a.clone(), b.clone())).collect();
+    Symbols { externs: EXTERNS.with(pairs), exported: EXPORTED.with(pairs), libs: link_libs() }
+}
+
+/// Those of an earlier build of the program; they do not carry the C signatures
+/// a header or a shared object needs.
+pub(crate) fn restore_symbols(s: Symbols) {
+    EXTERNS.with(|e| *e.borrow_mut() = s.externs.into_iter().collect());
+    EXPORTED.with(|e| *e.borrow_mut() = s.exported.into_iter().collect());
+    LIBS.with(|e| *e.borrow_mut() = s.libs);
+}
+
 pub fn link_libs() -> Vec<String> {
     LIBS.with(|e| e.borrow().clone())
 }

@@ -4,8 +4,6 @@
 //! `panic_stack/`). The distance is only known after layout, so the encoded
 //! length starts at one octet and grows until the layout is stable.
 
-use crate::fx::HashMap;
-
 #[derive(Clone, Debug)]
 pub(crate) enum Uleb {
     Const(u64),
@@ -22,23 +20,24 @@ pub(crate) fn parse(text: &str) -> Result<Uleb, String> {
 }
 
 impl Uleb {
-    /// `labels` maps a name to (section, offset).
-    pub(crate) fn value<K>(&self, labels: &HashMap<K, (usize, u64)>) -> Result<u64, String>
-    where
-        K: std::borrow::Borrow<str> + std::hash::Hash + Eq,
-    {
+    /// `place` maps a label to (section, offset).
+    pub(crate) fn value(&self, place: impl Fn(&str) -> Option<(usize, u64)>) -> Result<u64, String> {
         match self {
             Uleb::Const(v) => Ok(*v),
             Uleb::Distance { to, from } => {
-                let at = |n: &String| labels.get(n.as_str()).copied().ok_or_else(|| format!("unknown label '{}'", n));
-                let ((ts, to), (fs, from)) = (at(to)?, at(from)?);
-                if ts != fs || to < from {
-                    return Err("'.uleb128 A - B' needs B before A in one section".to_string());
-                }
-                Ok(to - from)
+                let at = |n: &String| place(n).ok_or_else(|| format!("unknown label '{}'", n));
+                distance(at(to)?, at(from)?)
             }
         }
     }
+}
+
+/// The octets from one (section, offset) to another behind it.
+pub(crate) fn distance(to: (usize, u64), from: (usize, u64)) -> Result<u64, String> {
+    if to.0 != from.0 || to.1 < from.1 {
+        return Err("'.uleb128 A - B' needs B before A in one section".to_string());
+    }
+    Ok(to.1 - from.1)
 }
 
 pub(crate) fn len_of(mut v: u64) -> u8 {
@@ -74,11 +73,13 @@ mod tests {
 
     #[test]
     fn a_distance_needs_both_labels() {
-        let mut labels = HashMap::default();
-        labels.insert("a".to_string(), (0, 4));
-        labels.insert("b".to_string(), (0, 200));
-        assert_eq!(parse("b - a").unwrap().value(&labels), Ok(196));
-        assert!(parse("c - a").unwrap().value(&labels).is_err());
-        assert!(parse("a - b").unwrap().value(&labels).is_err());
+        let place = |name: &str| match name {
+            "a" => Some((0, 4)),
+            "b" => Some((0, 200)),
+            _ => None,
+        };
+        assert_eq!(parse("b - a").unwrap().value(place), Ok(196));
+        assert!(parse("c - a").unwrap().value(place).is_err());
+        assert!(parse("a - b").unwrap().value(place).is_err());
     }
 }

@@ -173,6 +173,25 @@ fn live_functions(m: &Module, alternatives: &[&HashMap<String, Func>]) -> Vec<bo
     reachable(m, alternatives, &named)
 }
 
+/// The same for a module that is put together from an earlier build
+/// (`rebuild/`): keeps what `lower_reach` would have lowered.
+pub(crate) fn before_optimizer(m: &mut Module, exists: impl Fn(&str) -> bool) -> Result<(), &'static str> {
+    let mut named = root_names();
+    let mut keep = reachable(m, &[], &named);
+    if m.funcs.iter().zip(&keep).any(|(f, k)| *k && crate::own::fir::wants_runtime(f)) {
+        let runtime = crate::own::fir::root_names();
+        let here: HashSet<&str> = m.funcs.iter().map(|f| f.name.as_str()).collect();
+        if runtime.iter().any(|r| exists(r) && !here.contains(r.as_str())) {
+            return Err("the change needs the ownership runtime");
+        }
+        named.extend(runtime);
+        keep = reachable(m, &[], &named);
+    }
+    let mut flags = keep.iter();
+    m.funcs.retain(|_| *flags.next().unwrap_or(&true));
+    Ok(())
+}
+
 fn retain_data(m: &Module, alternatives: &[&HashMap<String, Func>]) {
     let mut records: HashSet<&str> = HashSet::default();
     let mut statics: HashSet<&str> = HashSet::default();

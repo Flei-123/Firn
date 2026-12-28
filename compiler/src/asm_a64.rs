@@ -601,7 +601,7 @@ impl Asm {
             let mut changed = false;
             for piece in self.pieces.iter_mut().flatten() {
                 if let Piece::Uleb { value, len } = piece {
-                    let needed = crate::asm_uleb::len_of(value.value(&labels)?);
+                    let needed = crate::asm_uleb::len_of(value.value(|name| labels.get(name).copied())?);
                     if needed > *len {
                         *len = needed;
                         changed = true;
@@ -668,7 +668,7 @@ impl Asm {
                 match p {
                     Piece::Label { .. } => {}
                     Piece::Uleb { value, len } => {
-                        let v = value.value(&labels)?;
+                        let v = value.value(|name| labels.get(name).copied())?;
                         crate::asm_uleb::encode(v, len, &mut sections[sec].bytes);
                     }
                     Piece::Align { n } => {

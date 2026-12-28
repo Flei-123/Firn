@@ -46,6 +46,8 @@ struct Context {
 pub(super) struct Table<'a> {
     pub(super) strings: Strings,
     files: &'a [String],
+    /// String id per entry of `files`, once a site named it.
+    file_ids: Vec<Option<u64>>,
     records: String,
     contexts: Vec<Context>,
     context_ids: HashMap<Context, u64>,
@@ -66,6 +68,7 @@ impl<'a> Table<'a> {
         Table {
             strings: Strings::new(word_count),
             files,
+            file_ids: vec![None; files.len()],
             records: String::new(),
             contexts: Vec::new(),
             context_ids: HashMap::default(),
@@ -116,9 +119,9 @@ impl<'a> Table<'a> {
     }
 
     fn file_id(&mut self, file: u32) -> u64 {
-        let files = self.files;
-        let name = (file as usize).checked_sub(1).and_then(|k| files.get(k)).map_or("?", String::as_str);
-        self.strings.id(name)
+        let known = (file as usize).checked_sub(1).filter(|k| *k < self.files.len());
+        let Some(k) = known else { return self.strings.id("?") };
+        *self.file_ids[k].get_or_insert_with(|| self.strings.id(&self.files[k]))
     }
 
     /// The table index (1-based) of the chain `inl` of `owner`.

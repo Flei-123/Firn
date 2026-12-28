@@ -67,6 +67,7 @@
 use std::cell::RefCell;
 
 /// One global variable, ready to be written out.
+#[derive(Clone)]
 pub struct StaticInfo {
     /// Name after module mangling.
     pub name: String,
@@ -160,21 +161,33 @@ pub fn relocate(name: &str, relocs: Vec<(u64, String)>) {
 pub fn intern_text(bytes: &[u8]) -> String {
     TABLE.with(|t| {
         let mut t = t.borrow_mut();
-        if let Some(s) = t.iter().find(|s| s.text && s.bytes == bytes) {
-            return s.name.clone();
+        let mut name = text_name(bytes);
+        while let Some(s) = t.iter().find(|s| s.text && s.name == name) {
+            if s.bytes == bytes {
+                return name;
+            }
+            name.push('x');
         }
-        let n = t.iter().filter(|s| s.text).count();
-        let name = format!("text#{}", n);
-        t.push(StaticInfo {
-            name: name.clone(),
-            mutable: false,
-            bytes: bytes.to_vec(),
-            align: 1,
-            relocs: Vec::new(),
-            text: true,
-        });
+        t.push(StaticInfo { name: name.clone(), mutable: false, bytes: bytes.to_vec(), align: 1, relocs: Vec::new(), text: true });
         name
     })
+}
+
+/// The name follows from the octets and not from a running number: a literal
+/// that joins the program must not rename the others, because every function
+/// that mentions one would look changed to the function cache.
+fn text_name(bytes: &[u8]) -> String {
+    let mut h = crate::keyhash::KeyHasher::new();
+    h.push(bytes);
+    format!("text#{:016x}", h.value() as u64)
+}
+
+pub(crate) fn snapshot() -> Vec<StaticInfo> {
+    TABLE.with(|t| t.borrow().clone())
+}
+
+pub(crate) fn restore(entries: Vec<StaticInfo>) {
+    TABLE.with(|t| *t.borrow_mut() = entries);
 }
 
 /// Keeps only the entries `keep` names (`prune.rs`).
@@ -186,6 +199,15 @@ pub fn retain(keep: impl Fn(&str) -> bool) {
             t.iter().filter(|s| keep(&s.name)).flat_map(|s| s.relocs.iter().map(|(_, l)| l.clone())).collect();
         t.retain(|s| keep(&s.name) || targets.contains(&label_of(&s.name)));
     });
+}
+
+/// The labels the initial values point at.
+pub(crate) fn targets() -> crate::fx::HashSet<String> {
+    TABLE.with(|t| t.borrow().iter().flat_map(|s| s.relocs.iter().map(|(_, label)| label.clone())).collect())
+}
+
+pub(crate) fn retain_texts(keep: impl Fn(&str) -> bool) {
+    TABLE.with(|t| t.borrow_mut().retain(|s| !s.text || keep(&s.name)));
 }
 
 /// Is there anything to write out at all (declared statics OR literal
@@ -264,7 +286,9 @@ fn bytes_asm(out: &mut String, bytes: &[u8]) {
 }
 
 /// `.bss` / `.data` / `.rodata` for every `static` of this program, in
-/// declaration order. Identical text on x86-64 and on aarch64 — a data
+/// declaration order, then the texts by name: they are found in the order the
+/// functions are lowered in, which a build of the changed functions only does
+/// not know. Identical text on x86-64 and on aarch64 — a data
 /// section has no instructions in it, so there is nothing per-machine to
 /// decide here.
 pub fn data_asm() -> String {
@@ -274,7 +298,9 @@ pub fn data_asm() -> String {
         if t.is_empty() {
             return;
         }
-        for s in t.iter() {
+        let mut texts: Vec<&StaticInfo> = t.iter().filter(|s| s.text).collect();
+        texts.sort_by(|a, b| a.name.cmp(&b.name));
+        for s in t.iter().filter(|s| !s.text).chain(texts) {
             let zero = s.bytes.iter().all(|b| *b == 0) && s.relocs.is_empty();
             let section = if !s.mutable {
                 crate::target::rodata()

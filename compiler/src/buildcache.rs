@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use crate::cacheextras::{self, Extras};
+use crate::disk::Seen;
 use crate::keyhash::{digest_hex, KeyHasher};
-use crate::modules::SourceFile;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -250,16 +250,6 @@ fn push_manifests(h: &mut KeyHasher, manifests: &[String]) {
     }
 }
 
-pub fn key(args: &[String], files: &[SourceFile], manifests: &[String]) -> Option<String> {
-    let mut h = base_hasher(args)?;
-    for f in files {
-        push_field(&mut h, "path", f.path.display().to_string().as_bytes());
-        push_field(&mut h, "src", f.src.as_bytes());
-    }
-    push_manifests(&mut h, manifests);
-    Some(h.hex())
-}
-
 /// Names the function cache file of a build (`fncache/pack.rs`): everything but
 /// the sources, so that an edited program finds its functions again.
 pub fn function_key(args: &[String], manifests: &[String]) -> Option<String> {
@@ -276,14 +266,23 @@ pub fn resolve_key(args: &[String], manifests: &[String]) -> Option<String> {
     Some(h.hex())
 }
 
-/// The key of a check that `recheck/` answered: `resolve` is the `resolve_key`, `files` the
-/// paths and digests of all sources.
-pub(crate) fn edited_key<'a>(resolve: &str, files: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+/// Names the result of one program: `resolve` is the `resolve_key`, `seen` what the module
+/// search read and asked for. A full build and one that follows an edit get the same name, so
+/// that an edit taken back finds the result from before.
+pub(crate) fn program_key(resolve: &str, seen: &[Seen]) -> String {
     let mut h = KeyHasher::new();
-    push_field(&mut h, "edited", resolve.as_bytes());
-    for (path, digest) in files {
-        push_field(&mut h, "path", path.as_bytes());
-        push_field(&mut h, "digest", digest.as_bytes());
+    push_field(&mut h, "resolve", resolve.as_bytes());
+    for s in seen {
+        match s {
+            Seen::File { path, sha } => {
+                push_field(&mut h, "path", path.as_bytes());
+                push_field(&mut h, "digest", sha.as_bytes());
+            }
+            Seen::Probe { path, exists } => {
+                push_field(&mut h, "probe", path.as_bytes());
+                push_field(&mut h, "exists", &[u8::from(*exists)]);
+            }
+        }
     }
     h.hex()
 }
@@ -804,5 +803,17 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(key_args(&a), vec!["x.fi", "--emit=asm"]);
+    }
+
+    #[test]
+    fn a_program_is_named_by_texts_and_probes() {
+        let file = |sha: &str| Seen::File { path: "a.fi".into(), sha: sha.into() };
+        let probe = |exists| Seen::Probe { path: "b.fi".into(), exists };
+        let name = program_key("r", &[file("1"), probe(true)]);
+        assert_eq!(name, program_key("r", &[file("1"), probe(true)]));
+        for other in [program_key("r", &[file("2"), probe(true)]), program_key("r", &[file("1"), probe(false)]),
+                      program_key("s", &[file("1"), probe(true)])] {
+            assert_ne!(name, other);
+        }
     }
 }

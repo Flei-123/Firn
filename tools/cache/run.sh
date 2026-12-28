@@ -48,7 +48,7 @@ echo "== 2. import change = miss =="
 n=$(objects)
 sed -i 's/return 5/return 6/' util.fi
 "$FIRNC" main.fi -o changed 2> changed.log
-[ "$(ev changed.log)" = "cache: miss cache: store " ]; check "import change = miss" $?
+[ "$(ev changed.log)" = "cache: partial cache: store " ]; check "import change = partial build" $?
 [ "$(objects)" -eq $((n + 1)) ]; check "new entry added" $?
 "$FIRNC" --no-cache main.fi -o changed_plain 2> /dev/null
 cmp -s changed changed_plain; check "changed executable identical to uncached" $?

@@ -163,6 +163,16 @@ struct Par {
     loc: crate::fir::Loc,
 }
 
+/// `f` without phis; only a function that has some is copied.
+pub(crate) fn eliminated(f: &Func) -> Result<std::borrow::Cow<'_, Func>, String> {
+    if !f.has_phi() {
+        return Ok(std::borrow::Cow::Borrowed(f));
+    }
+    let mut own = f.clone();
+    eliminate_func(&mut own)?;
+    Ok(std::borrow::Cow::Owned(own))
+}
+
 pub(crate) fn eliminate_func(f: &mut Func) -> Result<(), String> {
     if !f.has_phi() {
         return Ok(());

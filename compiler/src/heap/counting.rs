@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-use std::alloc::{GlobalAlloc, Layout, System};
+//! Counts live and peak bytes on top of the pool (`--timings`).
+
+use super::pool::Pool;
+use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 pub struct Counting;
@@ -31,14 +34,14 @@ fn shrink(n: usize) {
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let p = System.alloc(l);
+        let p = Pool.alloc(l);
         if !p.is_null() && ON.load(Relaxed) {
             grow(l.size());
         }
         p
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        let p = System.alloc_zeroed(l);
+        let p = Pool.alloc_zeroed(l);
         if !p.is_null() && ON.load(Relaxed) {
             grow(l.size());
         }
@@ -48,10 +51,10 @@ unsafe impl GlobalAlloc for Counting {
         if ON.load(Relaxed) {
             shrink(l.size());
         }
-        System.dealloc(p, l)
+        Pool.dealloc(p, l)
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        let q = System.realloc(p, l, n);
+        let q = Pool.realloc(p, l, n);
         if !q.is_null() && ON.load(Relaxed) {
             if n >= l.size() {
                 grow(n - l.size());

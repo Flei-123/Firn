@@ -167,6 +167,50 @@ pub(crate) fn has_classes() -> bool {
     REG.with(|r| !r.borrow().classes.is_empty())
 }
 
+/// What the type table says about a class.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TypeRow {
+    pub(crate) name: String,
+    pub(crate) tid: u64,
+    pub(crate) base_tid: u64,
+    pub(crate) size: u64,
+    pub(crate) strong_offs: Vec<u64>,
+    pub(crate) weak_offs: Vec<u64>,
+}
+
+pub(crate) fn type_rows() -> Vec<TypeRow> {
+    let row = |c: &Class| TypeRow {
+        name: c.name.clone(),
+        tid: c.tid,
+        base_tid: c.base_tid,
+        size: c.size,
+        strong_offs: c.strong_offs.clone(),
+        weak_offs: c.weak_offs.clone(),
+    };
+    REG.with(|r| r.borrow().classes.iter().map(row).collect())
+}
+
+/// The classes of an earlier build of the program, as far as the back end needs them.
+pub(crate) fn restore_rows(rows: Vec<TypeRow>) {
+    let class = |r: TypeRow| Class {
+        name: r.name,
+        span: Span::none(),
+        base: None,
+        fields: Vec::new(),
+        struct_idx: usize::MAX,
+        weak_idx: usize::MAX,
+        tid: r.tid,
+        size: r.size,
+        strong_offs: r.strong_offs,
+        weak_offs: r.weak_offs,
+        base_tid: r.base_tid,
+        union_idx: usize::MAX,
+        done: true,
+    };
+    let classes = rows.into_iter().map(class).collect();
+    REG.with(|r| r.borrow_mut().classes = classes);
+}
+
 /// State of the class registry before a type check that may be thrown away.
 pub(crate) struct Snapshot(Registry);
 

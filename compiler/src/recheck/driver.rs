@@ -7,7 +7,8 @@ use super::plan::Plan;
 use super::session::{self, Found, Wants};
 use super::state::State;
 use crate::diag::{Diags, Span};
-use crate::frontend::{self, Stop};
+use crate::fir::Module;
+use crate::frontend::{self, Lowered, Stop};
 use crate::fx::HashMap;
 use crate::modules::SourceFile;
 use crate::package_world::World;
@@ -19,10 +20,13 @@ use std::path::{Path, PathBuf};
 /// A changed function deep in the program needs two or three rounds.
 const MOST_ROUNDS: usize = 16;
 
-/// The messages of a full check.
+/// The messages of a full check, and the functions the last run translated.
 pub(super) struct Answer {
     pub errors: Diags,
     pub warnings: Vec<(Span, String)>,
+    pub module: Option<Module>,
+    /// some of the instances the last full check made are perhaps no longer used
+    pub lost_instance: bool,
 }
 
 pub(super) struct Job<'a> {
@@ -36,7 +40,12 @@ pub(super) struct Job<'a> {
     pub texts: HashMap<u32, String>,
 }
 
-type Round = (Diags, Found, Wants);
+struct Round {
+    errors: Diags,
+    found: Found,
+    wants: Wants,
+    module: Option<Module>,
+}
 
 impl Job<'_> {
     pub fn new<'a>(opts: &'a Options, world: &'a World, path: &'a Path, state: &State) -> Job<'a> {
@@ -64,7 +73,7 @@ impl Job<'_> {
             return self.syntax_errors(plan);
         }
         for _ in 0..MOST_ROUNDS {
-            let (errors, found, wants) = self.round(plan, self.messages())?;
+            let Round { errors, found, wants, module } = self.round(plan, self.messages())?;
             if plan.grant(&wants)? || plan.spread(&found)? {
                 continue;
             }
@@ -76,7 +85,8 @@ impl Job<'_> {
                 Some(why) => Err(why),
                 None => {
                     let warnings = plan.warnings(&found, errors.has_errors())?;
-                    self.answer(errors, warnings)
+                    let answer = self.answer(errors, warnings)?;
+                    Ok(Answer { module, lost_instance: plan.lost_an_instance(&found), ..answer })
                 }
             };
         }
@@ -89,7 +99,7 @@ impl Job<'_> {
         for (&file, text) in &self.texts {
             crate::lexer::lex_file(text, file, &mut dg);
         }
-        let (errors, found, _) = self.round(plan, dg)?;
+        let Round { errors, found, .. } = self.round(plan, dg)?;
         match found.is_parsed || !errors.has_errors() {
             true => Err("the edited file cannot be cut into declarations"),
             false => self.answer(errors, found.warnings),
@@ -102,7 +112,7 @@ impl Job<'_> {
         let shows_runtime = errors.spans().chain(warnings.iter().map(|w| w.0)).any(is_there);
         match shows_runtime {
             true => Err("a message shows the embedded runtime"),
-            false => Ok(Answer { errors, warnings }),
+            false => Ok(Answer { errors, warnings, module: None, lost_instance: false }),
         }
     }
 
@@ -119,11 +129,15 @@ impl Job<'_> {
         let input = frontend::Input { opts: self.opts, files: &self.files, world: self.world, path: self.path };
         let front = frontend::run(&input, &mut dg, &mut Timings::new(false));
         let (found, wants) = session::end();
-        if let Err(Stop::Exit(_)) = front {
-            return Err("the front end stopped on its own");
-        }
-        // The process ends soon, so freeing the program only costs time.
-        std::mem::forget(front);
-        Ok((dg, found, wants))
+        let module = match front {
+            Ok(Lowered { prog, info, module }) => {
+                // The process ends soon, so freeing the program only costs time.
+                std::mem::forget((prog, info));
+                Some(module)
+            }
+            Err(Stop::Errors) => None,
+            Err(Stop::Exit(_)) => return Err("the front end stopped on its own"),
+        };
+        Ok(Round { errors: dg, found, wants, module })
     }
 }

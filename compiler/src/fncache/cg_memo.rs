@@ -97,23 +97,19 @@ impl Memo {
 /// `regalloc::frame_bytes` through the cache, for the frame budget of
 /// recursive callers. The allocation interns float constants, and the order of
 /// the pool shows in the output: the entry carries them and replays them.
-pub(crate) fn frame_bytes(f: &Func) -> u64 {
-    let Some(memo) = Memo::prepare(false) else { return crate::regalloc::frame_bytes(f) };
-    let value = memo.emit(b"frame", f, || {
+pub(crate) fn frame_bytes(f: &Func) -> Result<u64, String> {
+    let Some(memo) = Memo::prepare(false) else { return Ok(crate::regalloc::frame_bytes(f)) };
+    let (bytes, added) = memo.emit(b"frame", f, || {
+        let f = crate::phi::eliminated(f)?;
         let before = crate::fpool::take();
-        let bytes = crate::regalloc::frame_bytes(f);
+        let bytes = crate::regalloc::frame_bytes(&f);
         let added = crate::fpool::take();
         intern_all(&before);
         intern_all(&added);
         Ok((bytes, added))
-    });
-    match value {
-        Ok((bytes, added)) => {
-            intern_all(&added);
-            bytes
-        }
-        Err(_) => crate::regalloc::frame_bytes(f),
-    }
+    })?;
+    intern_all(&added);
+    Ok(bytes)
 }
 
 fn intern_all(constants: &[(u64, bool)]) {

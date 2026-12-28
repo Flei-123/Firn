@@ -9,7 +9,8 @@
 
 use crate::fir::{FTy, Func, Module, Op};
 use crate::fx::HashMap;
-use crate::inline::{forward_only, hot_after_embed, inline_one, inlinable, loop_blocks, CallGraph};
+use crate::inline::{forward_only, hot_after_embed, inlinable, loop_blocks, CallGraph};
+use crate::inline_session::Session;
 
 const LOOP_WEIGHT: f64 = 8.0;
 const HEAT_ROUNDS: usize = 6;
@@ -142,86 +143,88 @@ pub(crate) fn run(m: &mut Module, ctx: &mut HeatContext, changed: &mut Vec<usize
         if !eligible_caller(&m.funcs[ci]) {
             continue;
         }
-        let caller_rec = match ctx.self_rec[ci] {
-            Some(v) => v,
-            None => {
-                let v = ctx.cg.self_recursive(ci);
-                ctx.self_rec[ci] = Some(v);
-                v
-            }
-        };
+        let caller_rec = ctx.is_self_recursive(ci);
         if caller_rec && ctx.rec_mode < 2 {
             continue;
         }
-        let mut start_b = 0usize;
-        loop {
-            if sites >= ctx.max_sites || copied >= ctx.max_copied {
-                return HeatResult { sites, copied, threshold };
-            }
-            if !eligible_caller(&m.funcs[ci]) {
-                break;
-            }
-            let mut found: Option<(usize, usize, usize)> = None;
-            {
-                let caller = &m.funcs[ci];
-                'scan: for bi in start_b..caller.blocks.len() {
-                    let w = site_weight(&hot[ci], bi);
-                    for (ii, inst) in caller.blocks[bi].insts.iter().enumerate() {
-                        let gi = match call_target(m, ctx.idx, ci, inst) {
-                            Some(g) => g,
-                            None => continue,
-                        };
-                        let w = crate::pgo::weights::site_scale(w, inst.loc);
-                        if w == 0.0 {
-                            continue;
-                        }
-                        let cost = m.funcs[gi].inst_count().max(1);
-                        if heat[ci] * w / (cost as f64) < threshold {
-                            continue;
-                        }
-                        if ctx.cg.reaches(gi, ci) {
-                            continue;
-                        }
-                        let sr = match ctx.self_rec[gi] {
-                            Some(v) => v,
-                            None => {
-                                let v = ctx.cg.self_recursive(gi);
-                                ctx.self_rec[gi] = Some(v);
-                                v
-                            }
-                        };
-                        if sr {
-                            continue;
-                        }
-                        found = Some((bi, ii, gi));
-                        break 'scan;
-                    }
-                }
-            }
-            let (bi, ii, gi) = match found {
-                Some(s) => s,
-                None => break,
-            };
+        // Positions, not block numbers: see `Session`. `hot` goes by position too.
+        let mut start = 0usize;
+        let Some(mut session) = Session::open(&m.funcs[ci]) else { continue };
+        while sites < ctx.max_sites && copied < ctx.max_copied && session.insts() <= MAX_CALLER_INSTS {
+            let limit = Limit { heat: heat[ci], threshold };
+            let Some((at, ii, gi)) = next_site(m, ctx, ci, &session, start, &hot[ci], limit) else { break };
             copied += m.funcs[gi].inst_count();
             if caller_rec && !ctx.kept.contains_key(&m.funcs[ci].name) {
                 ctx.kept.insert(m.funcs[ci].name.clone(), m.funcs[ci].clone());
             }
             let callee_blocks = m.funcs[gi].blocks.len();
-            let incremental = forward_only(&m.funcs[gi]) && hot[ci].len() == m.funcs[ci].blocks.len();
-            let before = m.funcs[ci].blocks.len();
-            inline_one(m, ci, bi, ii, gi);
+            let incremental = forward_only(&m.funcs[gi]) && hot[ci].len() == session.order().len();
+            let added = session.embed(m, ci, at, ii, gi);
             changed.push(ci);
             sites += 1;
-            start_b = bi;
-            if incremental && m.funcs[ci].blocks.len() == before + callee_blocks + 1 {
-                hot[ci] = hot_after_embed(&hot[ci], bi, callee_blocks + 1);
+            start = at;
+            let by_position = |f: &Func| {
+                let on = loop_blocks(f);
+                session.order().iter().map(|&b| on[b as usize]).collect::<Vec<bool>>()
+            };
+            if incremental && added == callee_blocks + 1 {
+                hot[ci] = hot_after_embed(&hot[ci], at, added);
                 if verify {
-                    assert!(hot[ci] == loop_blocks(&m.funcs[ci]), "incremental hot mismatch in {}", m.funcs[ci].name);
+                    assert!(hot[ci] == by_position(&m.funcs[ci]), "incremental hot mismatch in {}", m.funcs[ci].name);
                 }
             } else {
-                hot[ci] = loop_blocks(&m.funcs[ci]);
+                hot[ci] = by_position(&m.funcs[ci]);
             }
+        }
+        session.close(&mut m.funcs[ci]);
+        if sites >= ctx.max_sites || copied >= ctx.max_copied {
+            break;
         }
     }
     HeatResult { sites, copied, threshold }
+}
+
+/// What a site must be worth.
+struct Limit {
+    /// of the caller
+    heat: f64,
+    threshold: f64,
+}
+
+/// The next site from position `start` on: (position, instruction, callee).
+fn next_site(
+    m: &Module,
+    ctx: &mut HeatContext,
+    ci: usize,
+    session: &Session,
+    start: usize,
+    hot: &[bool],
+    limit: Limit,
+) -> Option<(usize, usize, usize)> {
+    for (at, &bi) in session.order().iter().enumerate().skip(start) {
+        let w = site_weight(hot, at);
+        for (ii, inst) in m.funcs[ci].blocks[bi as usize].insts.iter().enumerate() {
+            let Some(gi) = call_target(m, ctx.idx, ci, inst) else { continue };
+            let w = crate::pgo::weights::site_scale(w, inst.loc);
+            let cost = m.funcs[gi].inst_count().max(1);
+            if w == 0.0 || limit.heat * w / (cost as f64) < limit.threshold || ctx.cg.reaches(gi, ci) {
+                continue;
+            }
+            if !ctx.is_self_recursive(gi) {
+                return Some((at, ii, gi));
+            }
+        }
+    }
+    None
+}
+
+impl HeatContext<'_> {
+    fn is_self_recursive(&mut self, func: usize) -> bool {
+        if let Some(known) = self.self_rec[func] {
+            return known;
+        }
+        let answer = self.cg.self_recursive(func);
+        self.self_rec[func] = Some(answer);
+        answer
+    }
 }

@@ -51,12 +51,14 @@
 
 use crate::asm_dwarf::{self, DebugParams, DebugSyms, LineEntry, SourceFile};
 use crate::x86enc::{self as E, Buf, Inst, Mem, Opnd};
+use crate::asm_uleb::Uleb;
 use crate::fx::{HashMap, HashSet};
 
 mod fold;
 mod frag;
 mod layout;
 mod par;
+mod relax;
 mod system;
 mod vector;
 pub(crate) use frag::storable;
@@ -146,7 +148,7 @@ enum Piece {
     /// A source position (`.loc`) taking effect at this place.
     Loc { file: u32, line: u32, col: u32 },
     /// `.uleb128`, `len` octets of it so far.
-    Uleb { value: crate::asm_uleb::Uleb, len: u8 },
+    Uleb { value: crate::asm_uleb::Uleb },
     /// A folded stretch of one function (`fold.rs`).
     Run(Box<fold::Run>),
 }
@@ -220,6 +222,18 @@ impl Asm {
 
     fn push(&mut self, p: Piece) {
         self.pieces[self.cur].push(p);
+    }
+
+    /// Bytes of a table; `reloc` is relative to them. Neighbours become one piece.
+    fn data(&mut self, new: &[u8], reloc: Option<PendReloc>) {
+        let list = &mut self.pieces[self.cur];
+        if let Some(Piece::Fixed { bytes, relocs }) = list.last_mut() {
+            let at = bytes.len();
+            bytes.extend_from_slice(new);
+            relocs.extend(reloc.map(|r| PendReloc { at: r.at + at, ..r }));
+        } else {
+            list.push(Piece::Fixed { bytes: new.to_vec(), relocs: reloc.into_iter().collect() });
+        }
     }
 
     fn err(&self, m: impl AsRef<str>) -> String {
@@ -405,18 +419,24 @@ impl Asm {
             ".zero" | ".space" | ".skip" => {
                 let n: usize = rest.split(',').next().unwrap_or("0").trim_ascii().parse()
                     .map_err(|_| self.err("size"))?;
-                self.push(Piece::Fixed { bytes: vec![0u8; n], relocs: Vec::new() });
+                self.data(&vec![0u8; n], None);
                 Ok(())
             }
             ".uleb128" => {
-                let value = crate::asm_uleb::parse(rest).map_err(|e| self.err(e))?;
-                self.push(Piece::Uleb { value, len: 1 });
+                match crate::asm_uleb::parse(rest).map_err(|e| self.err(e))? {
+                    Uleb::Const(v) => {
+                        let mut bytes = Vec::new();
+                        crate::asm_uleb::encode(v, crate::asm_uleb::len_of(v), &mut bytes);
+                        self.data(&bytes, None);
+                    }
+                    value => self.push(Piece::Uleb { value }),
+                }
                 Ok(())
             }
             ".rva" => {
                 let (name, addend) = split_addend(rest);
                 let reloc = PendReloc { at: 0, name, kind: R_RVA, addend };
-                self.push(Piece::Fixed { bytes: vec![0u8; 4], relocs: vec![reloc] });
+                self.data(&[0; 4], Some(reloc));
                 Ok(())
             }
             ".byte" | ".word" | ".short" | ".long" | ".int" | ".quad" => {
@@ -433,11 +453,7 @@ impl Asm {
                     }
                     match parse_int(item) {
                         Some(v) => {
-                            let b = (v as u64).to_le_bytes();
-                            self.push(Piece::Fixed {
-                                bytes: b[..w].to_vec(),
-                                relocs: Vec::new(),
-                            });
+                            self.data(&(v as u64).to_le_bytes()[..w], None);
                         }
                         None => {
                             // a symbol -- relocation of full width
@@ -447,10 +463,7 @@ impl Asm {
                                 4 => R_X86_64_32,
                                 _ => return Err(self.err("symbol in a field that is too narrow")),
                             };
-                            self.push(Piece::Fixed {
-                                bytes: vec![0u8; w],
-                                relocs: vec![PendReloc { at: 0, name, kind, addend: add }],
-                            });
+                            self.data(&[0; 8][..w], Some(PendReloc { at: 0, name, kind, addend: add }));
                         }
                     }
                 }
@@ -464,7 +477,7 @@ impl Asm {
                         out.push(0);
                     }
                 }
-                self.push(Piece::Fixed { bytes: out, relocs: Vec::new() });
+                self.data(&out, None);
                 Ok(())
             }
             other => Err(self.err(format!("unknown directive {}", other))),

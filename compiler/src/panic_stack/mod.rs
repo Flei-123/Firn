@@ -5,27 +5,27 @@
 //! and writes the table the unwinder in `panic_stack/README.md` reads. The hot path does
 //! not change by one octet.
 
-mod ranges;
 mod sites;
 mod table;
 
-use crate::fir::{Func, InlinedAt};
+use crate::fir::Func;
 use crate::fx::{HashMap, HashSet};
 use crate::target::Arch;
-use sites::{Function, Kind, Symbols};
+use sites::{Kind, Symbols};
+use std::fmt::Write as _;
+
+pub(crate) use sites::Function;
 
 /// The library's hook (`lib/std/rt.fi`): empty when no stack is printed.
 const TRACE_FN: &str = "rt__panic_trace";
 const ANCHOR: &str = ".Lstk_anchor";
 
-/// What the code generator knows about the functions in the text, by label.
-#[derive(Default)]
-pub(crate) struct Bodies(HashMap<String, (String, Vec<InlinedAt>)>);
-
-impl Bodies {
-    pub(crate) fn add(&mut self, f: &Func) {
-        self.0.insert(crate::codegen_x86::label(&f.name), (f.name.clone(), f.inlined.clone()));
-    }
+/// The assembler text of one function.
+pub(crate) struct Code<'a> {
+    pub(crate) func: &'a Func,
+    pub(crate) text: String,
+    /// What `read` found in it.
+    pub(crate) stack: Function,
 }
 
 /// A hosted program with checks prints a stack; a kernel, a `#[panic_handler]`
@@ -51,146 +51,132 @@ impl Stack {
     }
 }
 
-/// Rewrites `text` (all functions of the object, in one section) and returns
-/// the table, or `None` when this program has no panic to trace.
-pub(crate) fn apply(text: &mut String, bodies: &Bodies, arch: Arch) -> Option<Stack> {
-    let (rewritten, stack) = match if wanted() { trace(text, bodies, arch) } else { None } {
-        Some((rewritten, stack)) => (Some(rewritten), Some(stack)),
-        None => (None, None),
-    };
-    if let Some(rewritten) = rewritten {
-        *text = rewritten;
+/// Finds the sites in the text of `f`; nothing when no stack is printed.
+pub(crate) fn read(text: &str, f: &Func, arch: Arch) -> Function {
+    if !wanted() {
+        return Function::default();
     }
-    // COFF gets no line table: the positions were only meant for the table.
-    if crate::target::windows() {
-        *text = without_positions(text);
-    }
-    stack
-}
-
-fn without_positions(text: &str) -> String {
-    text.lines().filter(|l| !l.trim_start().starts_with(".loc ")).flat_map(|l| [l, "\n"]).collect()
-}
-
-fn trace(text: &str, bodies: &Bodies, arch: Arch) -> Option<(String, Stack)> {
-    let lines: Vec<&str> = text.lines().collect();
     let syms = Symbols {
         trace: crate::codegen_x86::label(TRACE_FN),
         thread_entry: crate::codegen_x86::label(crate::thread::ENTRY),
     };
-    let starts_function = |line: &str| line.trim().strip_suffix(':').is_some_and(|l| bodies.0.contains_key(l));
-    let ranges = ranges::split(&lines, starts_function);
-    let functions: Vec<Function> = ranges::map(&ranges, |r| {
-        sites::scan(&lines, r, arch, &syms, &|l| bodies.0.contains_key(l))
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-    let may_panic = may_panic(&functions)?;
+    sites::scan(text, &crate::codegen_x86::label(&f.name), arch, &syms)
+}
+
+/// Takes the functions back out of `out`: the text of `funcs[i]` ends at `ends[i]`.
+pub(crate) fn split<'a>(out: &mut String, start: usize, ends: &[usize], funcs: Vec<&'a Func>, arch: Arch) -> Vec<Code<'a>> {
+    let all = out.split_off(start);
+    let mut from = 0;
+    let cut = |(func, end): (&'a Func, &usize)| {
+        let text = all[from..end - start].to_string();
+        from = end - start;
+        Code { func, stack: read(&text, func, arch), text }
+    };
+    funcs.into_iter().zip(ends).map(cut).collect()
+}
+
+/// Writes the functions (all of the object, in one section) to `out` and
+/// returns the table, or `None` when this program has no panic to trace.
+pub(crate) fn write(out: &mut String, code: &[Code], arch: Arch) -> Option<Stack> {
+    let stack = if wanted() { trace(out, code, arch) } else { None };
+    if stack.is_none() {
+        // COFF gets no line table: the positions were only meant for the stack table.
+        let positions = !crate::target::windows();
+        code.iter().for_each(|c| copy(out, &c.text, positions));
+    }
+    stack
+}
+
+fn copy(out: &mut String, text: &str, positions: bool) {
+    if positions {
+        return out.push_str(text);
+    }
+    text.split_inclusive('\n').filter(|l| !l.trim_ascii_start().starts_with(".loc ")).for_each(|l| out.push_str(l));
+}
+
+fn trace(out: &mut String, code: &[Code], arch: Arch) -> Option<Stack> {
+    let may_panic = may_panic(code)?;
+    let positions = !crate::target::windows();
     let files = crate::dwarf::files();
     let mut table = table::Table::new(ANCHOR, &files, crate::panic_rt::words(true).len());
-    let mut edits: HashMap<usize, (Edit, String)> = HashMap::default();
-    for f in &functions {
-        let (name, inlined) = &bodies.0[&f.label];
-        let owner = table::Owner { name, frame: f.frame, inlined };
-        let recorded = f.sites.iter().filter(|s| is_recorded(&s.kind, &may_panic));
-        for (k, site) in recorded.enumerate() {
-            let label = format!(".Lstk{}", edits.len());
-            table.add(&label, site.pos, &owner, k == 0);
-            edits.insert(site.line, (Edit::of(&site.kind, f.frame), label));
+    let mut labels = 0;
+    for (index, c) in code.iter().enumerate() {
+        let (text, stack) = (&c.text, &c.stack);
+        let mut done = 0;
+        if index == 0 {
+            copy(out, &text[..stack.start], positions);
+            let _ = writeln!(out, "{}:", ANCHOR);
+            done = stack.start;
         }
+        let owner = table::Owner { name: &c.func.name, frame: stack.frame, inlined: &c.func.inlined };
+        let recorded = stack.sites.iter().filter(|s| is_recorded(&s.kind, &may_panic));
+        for (k, site) in recorded.enumerate() {
+            let label = format!(".Lstk{}", labels);
+            labels += 1;
+            table.add(&label, site.pos, &owner, k == 0);
+            copy(out, &text[done..site.from], positions);
+            write_site(out, &text[site.from..site.to], &site.kind, stack.frame, arch);
+            let _ = write!(out, "\n{}:", label);
+            done = site.to;
+        }
+        copy(out, &text[done..], positions);
     }
-    let first = functions.first().map(|f| format!("{}:", f.label))?;
-    let anchor = lines.iter().position(|l| l.trim() == first);
-    let rewritten =
-        ranges::map(&ranges, |r| rewrite(&lines, r, &edits, anchor, arch)).concat();
     let asm = table.asm();
-    Some((rewritten, Stack { strings: table.strings.list, table: asm }))
+    Some(Stack { strings: table.strings.list, table: asm })
 }
 
-/// The functions on a way to a panic; `None` when there is no panic at all.
-fn may_panic(functions: &[Function]) -> Option<HashSet<&str>> {
-    let has = |f: &Function, k: fn(&Kind) -> bool| f.sites.iter().any(|s| k(&s.kind));
-    if !functions.iter().any(|f| has(f, |k| matches!(k, Kind::Panic | Kind::Trace))) {
+/// The line of a recorded site; the branch of a failed check becomes a call.
+fn write_site(out: &mut String, line: &str, kind: &Kind, frame: u32, arch: Arch) {
+    let a64 = arch == Arch::Aarch64;
+    match kind {
+        Kind::Panic if a64 => {
+            // `bl` overwrites x30, the only return address of a frameless leaf.
+            if frame != 0 {
+                out.push_str("    mov x1, x30\n");
+            }
+            out.push_str(&line.replacen("b ", "bl ", 1));
+        }
+        Kind::Panic => out.push_str(&line.replacen("jmp ", "call ", 1)),
+        Kind::Trace if a64 => out.push_str("    bl .Lpanic_a64_trace"),
+        Kind::Trace => out.push_str("    call .Lpanic_trace"),
+        Kind::Direct(_) | Kind::Indirect => out.push_str(line),
+    }
+}
+
+/// The labels of the functions on a way to a panic; `None` when there is no
+/// panic at all.
+fn may_panic(code: &[Code]) -> Option<HashSet<String>> {
+    if !code.iter().any(|c| c.stack.sites.iter().any(|s| matches!(s.kind, Kind::Panic | Kind::Trace))) {
         return None;
     }
-    let mut set: HashSet<&str> = functions
-        .iter()
-        .filter(|f| has(f, |k| !matches!(k, Kind::Direct(_))))
-        .map(|f| f.label.as_str())
-        .collect();
-    loop {
-        let before = set.len();
-        for f in functions {
-            if f.sites.iter().any(|s| matches!(&s.kind, Kind::Direct(t) if set.contains(t.as_str()))) {
-                set.insert(&f.label);
+    let mut callers: HashMap<&str, Vec<usize>> = HashMap::default();
+    let mut found: Vec<usize> = Vec::new();
+    for (i, c) in code.iter().enumerate() {
+        for site in &c.stack.sites {
+            if let Kind::Direct(target) = &site.kind {
+                callers.entry(target).or_default().push(i);
             }
         }
-        if set.len() == before {
-            return Some(set);
+        if c.stack.sites.iter().any(|s| !matches!(s.kind, Kind::Direct(_))) {
+            found.push(i);
         }
     }
+    let mut set: HashSet<String> = HashSet::default();
+    while let Some(i) = found.pop() {
+        let label = crate::codegen_x86::label(&code[i].func.name);
+        if let Some(more) = callers.get(label.as_str()) {
+            if !set.contains(&label) {
+                found.extend(more);
+            }
+        }
+        set.insert(label);
+    }
+    Some(set)
 }
 
-fn is_recorded(kind: &Kind, may_panic: &HashSet<&str>) -> bool {
+fn is_recorded(kind: &Kind, may_panic: &HashSet<String>) -> bool {
     match kind {
         Kind::Direct(t) => may_panic.contains(t.as_str()),
         _ => true,
     }
-}
-
-/// How the line of a recorded site changes.
-enum Edit {
-    Keep,
-    Panic { frameless: bool },
-    Trace,
-}
-
-impl Edit {
-    fn of(kind: &Kind, frame: u32) -> Edit {
-        match kind {
-            Kind::Panic => Edit::Panic { frameless: frame != 0 },
-            Kind::Trace => Edit::Trace,
-            _ => Edit::Keep,
-        }
-    }
-}
-
-fn rewrite(
-    lines: &[&str],
-    range: std::ops::Range<usize>,
-    edits: &HashMap<usize, (Edit, String)>,
-    anchor: Option<usize>,
-    arch: Arch,
-) -> String {
-    let a64 = arch == Arch::Aarch64;
-    let mut out = String::new();
-    for (i, line) in lines.iter().enumerate().take(range.end).skip(range.start) {
-        if anchor == Some(i) {
-            out.push_str(ANCHOR);
-            out.push_str(":\n");
-        }
-        let Some((kind, label)) = edits.get(&i) else {
-            out.push_str(line);
-            out.push('\n');
-            continue;
-        };
-        match kind {
-            Edit::Keep => out.push_str(line),
-            Edit::Panic { frameless } if a64 => {
-                // `bl` overwrites x30, the only return address of a frameless leaf.
-                if *frameless {
-                    out.push_str("    mov x1, x30\n");
-                }
-                out.push_str(&line.replacen("b ", "bl ", 1));
-            }
-            Edit::Panic { .. } => out.push_str(&line.replacen("jmp ", "call ", 1)),
-            Edit::Trace if a64 => out.push_str("    bl .Lpanic_a64_trace"),
-            Edit::Trace => out.push_str("    call .Lpanic_trace"),
-        }
-        out.push('\n');
-        out.push_str(label);
-        out.push_str(":\n");
-    }
-    out
 }

@@ -34,7 +34,9 @@ fn cuts(text: &str) -> (Vec<Cut>, usize) {
     let tail = text.rfind("\n.globl ").map_or(text.len(), |p| p + 1);
     for line in text.split_inclusive('\n') {
         let s = line.trim_ascii_start();
-        if s.starts_with('.') {
+        // nearly every directive in code is a position or a local label
+        let common = s.starts_with(".loc ") || (section == SEC_TEXT && s.starts_with(".L"));
+        if s.starts_with('.') && !common {
             let mut words = s.split([' ', '\t', ',', '\n']).filter(|w| !w.is_empty());
             let first = words.next();
             match first {

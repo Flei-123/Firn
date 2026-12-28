@@ -8,7 +8,8 @@ Turns the text of `codegen_x86` into the bytes GNU `as` would write. Entry: `../
 | `par.rs` | cuts the text into functions (and the tail tables) and parses them on several threads |
 | `frag.rs` | one function as a function cache entry (`fncache/asm_memo.rs`); program wide label numbers counted per function |
 | `fold.rs` | settles the jumps inside a function and joins its pieces into position independent runs |
-| `layout.rs` | the pass over the whole text: relaxation, symbols, section bytes |
+| `relax.rs` | the length of every jump and distance and the place of every label |
+| `layout.rs` | the pass over the whole text: symbols, section bytes |
 | `system.rs` | privileged and system instructions of kernel code |
 | `vector.rs` | the VEX/EVEX instructions `lib/` writes by hand |
 

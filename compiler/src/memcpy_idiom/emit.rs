@@ -13,6 +13,10 @@ pub(crate) fn sites_set(n: usize) {
     SITES.with(|c| c.set(n));
 }
 
+/// The labels of one copy, each followed by its number; `parcodegen.rs` renumbers them.
+pub(crate) const LABELS: [&str; 6] =
+    [".Lmcpy_small", ".Lmcpy_big", ".Lmcpy_done", ".Lmcpy_dist", ".Lmcpy_block", ".Lmcpy_elem"];
+
 /// Emit the copy. `rdi` = dst, `rsi` = src, `rcx` = element count; `rax` is
 /// scratch (never the home of a value). `rep movs` has a start-up cost of a
 /// few dozen cycles, so a short copy (under 64 bytes) runs a plain loop with
@@ -53,9 +57,7 @@ pub(crate) fn emit_copy_mem(e: &mut crate::codegen_x86::Emitter, size: u64) {
 
 pub(crate) fn emit_rep(e: &mut crate::codegen_x86::Emitter, esz: u8) {
     let id = SITES.with(|c| c.replace(c.get() + 1));
-    let small = format!(".Lmcpy_small{}", id);
-    let big = format!(".Lmcpy_big{}", id);
-    let done = format!(".Lmcpy_done{}", id);
+    let [small, big, done, dist, block, elem] = LABELS.map(|label| format!("{label}{id}"));
     let (mov_reg, instr, step) = match esz {
         1 => ("al", "movsb", 1),
         4 => ("eax", "movsd", 4),
@@ -63,7 +65,7 @@ pub(crate) fn emit_rep(e: &mut crate::codegen_x86::Emitter, esz: u8) {
     };
     // The kernel profile has no SSE unit switched on.
     if !crate::prof::is_kernel() {
-        emit_disjoint_blocks(e, step, id, &done);
+        emit_disjoint_blocks(e, step, [&dist, &block, &elem, &done]);
     }
     e.line(&format!("cmp rcx, {}", 64 / step));
     e.line(&format!("jae {}", big));
@@ -93,9 +95,8 @@ const BLOCK_COPY_MAX: u64 = 256;
 
 /// Moving whole blocks reorders loads and stores, which equals the element by element copy only if the
 /// ranges do not overlap: that is tested at run time. Falls through when it does not apply.
-fn emit_disjoint_blocks(e: &mut crate::codegen_x86::Emitter, step: u64, id: usize, done: &str) {
-    let (positive, block, skip) =
-        (format!(".Lmcpy_dist{}", id), format!(".Lmcpy_block{}", id), format!(".Lmcpy_elem{}", id));
+fn emit_disjoint_blocks(e: &mut crate::codegen_x86::Emitter, step: u64, labels: [&str; 4]) {
+    let [positive, block, skip, done] = labels;
     e.line(&format!("cmp rcx, {}", 16 / step));
     e.line(&format!("jb {}", skip));
     e.line(&format!("cmp rcx, {}", BLOCK_COPY_MAX / step));

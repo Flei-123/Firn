@@ -7,6 +7,7 @@
 
 use super::edit::Full;
 use super::instance;
+use super::moves::{Moves, Start};
 use super::names::{self, Files};
 use super::session::{Found, FoundFunction, Partial, Topic, Wants, TOPICS};
 use super::split::Kind;
@@ -65,6 +66,10 @@ impl Plan {
         };
         plan.start()?;
         Ok(plan)
+    }
+
+    pub fn state(&self) -> &Rc<State> {
+        &self.view.state
     }
 
     /// The declarations that changed, and those that name one whose head did.
@@ -367,6 +372,55 @@ impl Plan {
             let now = used.get(state.function_name_of(f));
             f.callees.iter().chain(&f.uses).any(|&c| now.is_none_or(|now| !now.contains(state.function_name(c as usize))))
         })
+    }
+
+    /// Did an open function stop using an instance of a generic that nobody else is known to use?
+    pub fn lost_an_instance(&self, found: &Found) -> bool {
+        let state = &self.view.state;
+        let used: HashSet<&str> = found.functions.iter().filter(|f| f.open).flat_map(|f| used_by(found, f)).collect();
+        self.open.iter().chain(&self.gone).any(|&f| {
+            let f = &state.functions[f as usize];
+            f.callees.iter().chain(&f.uses).any(|&c| self.may_be_gone(c) && !used.contains(state.function_name(c as usize)))
+        })
+    }
+
+    /// What a build that keeps the translation of the other functions cannot follow.
+    pub fn builds(&self) -> Result<(), Full> {
+        for edit in self.view.edits.values() {
+            for (item, change) in edit.items.iter().zip(&edit.changes) {
+                match (item.kind, change) {
+                    (_, Change::New) => return Err("a declaration is new"),
+                    (Kind::Function | Kind::GenericFunction | Kind::Method, _) | (_, Change::None) => {}
+                    _ => return Err("a declaration other than a function changed"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_gone(&self, function: u32) -> bool {
+        self.gone.contains(&function)
+    }
+
+    pub fn is_edited(&self, file: u32) -> bool {
+        self.view.edits.contains_key(&file)
+    }
+
+    /// Where the declarations of the edited files were and are.
+    pub fn moves(&self) -> Moves {
+        let state = &self.view.state;
+        let of_file = |&file: &u32| {
+            let items = state.files[file as usize].items.iter().enumerate();
+            let now = |i: usize| Some(self.view.line(self.view.now(Place { file, item: i as u32 })?));
+            (file, items.map(|(i, item)| Start { line: item.line, col: item.col, now: now(i) }).collect())
+        };
+        Moves { files: self.view.edits.keys().map(of_file).collect() }
+    }
+
+    /// Where a line of the declaration `home` is now; `None` if it is gone.
+    pub fn line_in(&self, home: Place, line: u32) -> Option<u32> {
+        let now = self.view.line(self.view.now(home)?);
+        Some(now + (line - self.view.state.item(home).line))
     }
 
     /// An instance the run made because the last full one had it, although no unchanged function uses it.

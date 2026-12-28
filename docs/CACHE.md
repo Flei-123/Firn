@@ -14,7 +14,7 @@
 
 ## Key
 
-A 128-bit non-cryptographic hash (`keyhash.rs`, two chained 128-bit-multiply lanes, about 3 GB/s) over: the bytes of the running compiler binary, the working directory, the command line (without `-o` and `--no-cache`), every `FIRN*` environment variable (except the cache switches above), path and content of every source file the module resolver read (root plus all transitive imports), and the manifests of a `--package` build.
+A 128-bit non-cryptographic hash (`keyhash.rs`, two chained 128-bit-multiply lanes, about 3 GB/s) over: the build id of the running compiler binary (`compiler_id.rs`), the working directory, the command line (without `-o` and `--no-cache`), every `FIRN*` environment variable (except the cache switches above), every file the module search read (path and digest of the text) and every path it probed with the answer, and the manifests of a `--package` build. A full build and a partial one (below) use the same key: taking an edit back is a hit.
 
 ## What is stored
 
@@ -40,7 +40,7 @@ A check that passed is stored as `objects/<key>.check` (`check/verdict.rs`): the
 
 ## Resolve manifest (hit without reading the sources)
 
-The key needs the content of every module, and finding the modules means lexing them for their imports (60 % of a hit on a big program). So a second small entry `objects/<rkey>.rm` maps the build identity to the full key. `rkey` = hash of compiler binary, working directory, command line (without `-o`), `FIRN*` environment, package manifests. The entry lists everything module resolution touched: every source file read (path + content hash) and every path probed with its answer (exists / does not exist, `is_file` for the platform twins and the sysroot marker). On the next build the listed files are re-hashed and the probes repeated; if all still hold, resolution would give the same file list, so the stored full key is used and the front end is skipped. A new file that shadows an import changes a probe answer and is therefore a miss. A damaged `.rm` is a miss. Written after every successful store and after every full-key hit. Off with `--lock` / `--locked` (the lock check needs the file list). Applies to every target, not only WebAssembly.
+The key needs the content of every module, and finding the modules means lexing them for their imports (60 % of a hit on a big program). So a second small entry `objects/<rkey>.rm` maps the build identity to the full key. `rkey` = hash of compiler binary, working directory, command line (without `-o`), `FIRN*` environment, package manifests. The entry lists everything module resolution touched: every source file read (path + content hash) and every path probed with its answer (exists / does not exist, `is_file` for the platform twins and the sysroot marker). On the next build the listed files are re-hashed and the probes repeated; if all still hold, resolution would give the same file list, so the stored full key is used and the front end is skipped. If only texts changed, the key of the edited program follows from the new digests: a program built before is a hit, another one goes to the partial build. A new file that shadows an import changes a probe answer and is therefore a miss. A damaged `.rm` is a miss. Written after every successful store and after every full-key hit. Off with `--lock` / `--locked` (the lock check needs the file list). Applies to every target, not only WebAssembly.
 
 ## WebAssembly
 
@@ -66,16 +66,16 @@ hidden build inputs): its keys hold the functions themselves.
 | Layer | What is stored | Key besides the context |
 |---|---|---|
 | 1 `opt_memo.rs` | the body after `opt::optimize_func` and after the late chain (`opt_late.rs`), the statistics, the "did not settle" and `ivsr` marks | the FIR of the input body; for each name it calls or addresses: length getter offset, immutable static size, "address is taken" |
-| 2 `cg_memo.rs` | the x86-64 text of one function with its local float constants, panic messages and label counts (`parcodegen.rs` renumbers them when it puts the file together); the frame size asked for the recursion budget | the FIR after phi elimination; symbol name of every mentioned function, its source line; checked mode, collector, stack guard, panic handler |
+| 2 `cg_memo.rs` | the x86-64 text of one function with its local float constants, panic messages and label counts (`parcodegen.rs` renumbers them when it puts the file together), the sites for the stack table; the frame size asked for the recursion budget | the FIR (phis are resolved on a miss); symbol name of every mentioned function, its source line; checked mode, collector, stack guard, panic handler |
 | 3 `asm_memo.rs` | one function parsed, its own jumps settled, as runs of bytes with relocations, labels and line positions (`asm_x86/fold.rs`, `frag.rs`) | the assembler text of the function, program wide label numbers (panic messages, float pool, stack table) counted per function |
 
 The context is a digest of the compiler binary, working directory, command line (without `-o`), `FIRN*` environment,
 package manifests, `OptConfig`, target switches and profile. Why this is exact without a dependency graph: when callee G
 changes, only the callers that inlined G get a different body after inlining, so only their keys miss.
 
-Storage: one file `objects/<identity>.fnp` per build identity (`pack.rs`), read once and written once, through a temporary
-file and a rename. A build writes back only the entries it used or added, so it cannot grow; the size cap of the cache
-covers it. Every entry carries a checksum over key and payload: a damaged, truncated or foreign entry is a miss.
+Storage: one file `objects/<identity>.fnp` per build identity (`pack.rs`), read once. A build appends the entries it added
+in one write. When more than a quarter of the file was of no use to a build, that build writes it anew with the entries
+it used or added, through a temporary file and a rename; the size cap of the cache covers it. Every entry carries a checksum over key and payload: a damaged, truncated or foreign entry is a miss.
 
 Not memoized: the module level phases (inline, guard split, `promote` summary), layer 2 on the serial code generator
 (programs with fewer than 32 functions, Windows, aarch64), layer 3 outside the built-in x86-64 assembler, variable debug info in layer 2, and nothing at all with a
@@ -84,7 +84,7 @@ PGO profile or `FIRN_PASS_TIMINGS`.
 The integrated assembler parses function by function on several threads (`asm_x86/par.rs`, `FIRN_ASM_THREADS`, same bytes as
 serial). With it, an executable's text entry `<key>.fc` holds only the link state; the object next to it is all a hit needs.
 
-### Measured (24.12.2026, release-safe, seconds)
+### Measured without the partial build (24.12.2026, release-safe, seconds)
 
 Base compiler of wave 25 against this cache, same session on a shared 64 core host (load 23 to 63, so read the values
 as rough). "1 line" is the median of three builds after a one-line change.
@@ -95,12 +95,6 @@ as rough). "1 line" is the median of three builds after a one-line change.
 | `examples/fui/notes.fi` | 10.4 / 9.7 | 10.7 / 6.8 | 10.0 / 5.9 |
 | OrientOS `kernel/kmain.fi` | 152 / 98 | 92 / 53 | 111 / 60 |
 
-The goal of 1.5 s for one changed line is not reached. What is left with nearly every function hit (`--timings`):
-
-- `firnc1.fi`, 6.5 s before this wave: front end (lex, parse, mono, sema, lower) 2.1 s, assembler and linker 1.8 s,
-  module level optimizer phases and lookups 1.8 s, code generator 0.7 s. Below 1.5 s needs an incremental front end.
-- `kmain.fi`, 37 s with the external `as`, which alone took 20 s; the built-in assembler replaces it (see below).
-
 ### Back half with assembled functions (26.12.2026, release-safe)
 
 `--timings` phases of a one-line rebuild on a shared 64 core host (load about 40, so read the values as rough).
@@ -110,16 +104,43 @@ The goal of 1.5 s for one changed line is not reached. What is left with nearly 
 | `bin/firnc1.fi` (median of 5) | about 1.8 / 0.45 s (`ld` alone 0.04 s) | about 0.8 / 0.44 s |
 | OrientOS `kernel/kmain.fi` (2 builds) | 14 to 20 s with `as` / 2.4 to 3.6 s built in | |
 
-Not reached: 0.5 s for both together (about 0.9 s). What is left is serial work over the whole text (panic stack
-table, splitting, symbol and section pass), freeing the module, and rewriting the function cache pack.
 A cold kernel build is not faster with the built-in assembler (37.1 s either way).
 
 ### Switches and proof
 
-`--no-cache`, `FIRN_NO_CACHE`, `FIRN_CACHE_DIR`, `FIRN_CACHE_MAX_MB` stay valid. `FIRN_FNCACHE=0` switches both layers off,
+`--no-cache`, `FIRN_NO_CACHE`, `FIRN_CACHE_DIR`, `FIRN_CACHE_MAX_MB` stay valid. `FIRN_FNCACHE=0` switches all layers off,
 `FIRN_FNCACHE_VERIFY=1` recomputes on every hit and aborts on any difference, `FIRN_CACHE_LOG=1` prints
 `cache: fn opt hit=<n> miss=<m>` and the same for `cg` and `asm`.
 
 `bash tools/cache/run_fn.sh`: cold, one-line change, verify, asm and object output, aarch64, switches, damaged, truncated
 and foreign files, eight parallel builds; every output byte identical to `--no-cache`.
 `bash tools/cache/measure_fn.sh`: cold, unchanged and one-line change times of any program.
+
+## Partial build
+
+The function cache still needs the FIR of every function, so the front end ran over the whole program for one changed
+line. After a full build two more files stay behind: the state of `firnc check` (`objects/<key>.rc`, docs/CHECK.md) and
+the program as the front end left it (`objects/<key>.fir`). A build after an edit parses, checks and lowers the changed
+functions only and takes the others from there (`compiler/src/rebuild/README.md`). Where it cannot promise the program of
+`--no-cache` byte for byte, it says why (`FIRN_CACHE_LOG=1`: `cache: full build: <reason>`) and runs the full build:
+after a change of an import, a type, a constant, a new function, a closure. Only x86-64, optimized, `exe`, `asm` and
+kernel objects. `FIRN_REBUILD=0` switches it off.
+
+Names must not depend on what stands around a function: string constants are called after their content
+(`text#<hash>`, `statics.rs`), no longer by a running number.
+
+### Measured (28.12.2026, release-safe, seconds)
+
+One-line change, shared 64 core host at load 70 to 95, so read the values as rough; "before" is the table above.
+
+| Program | before | now |
+|---|---|---|
+| `examples/fui/notes.fi` | 5.9 | 1.0 to 1.9 |
+| `bin/firnc1.fi` | 6.1 | 2.1 to 2.5 |
+| OrientOS `kernel/kmain.fi` | 60 | 6.1 to 10.3 |
+
+What is left are the phases over the whole program: inliner and `promote` (firnc1: 0.8 s), label layout and object
+writing of the assembler (kernel: 1.6 s).
+
+Proof: `python3 tools/cache/random_builds.py <firnc>` (random edits against `--no-cache`, in `tools/check/run.sh`),
+`bash tools/cache/run_edits.sh`, `cargo test rebuild`.
