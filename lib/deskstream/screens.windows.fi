@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/deskstream/screens.windows.fi -- every screen that can be captured, over all graphics adapters.
+//
+// Virtual displays often hang on a second, software adapter, so the whole factory is walked. Order: the primary
+// screen first (its origin is 0,0), then from left to right; the index is what `open` takes.
+import deskstream.fault
+import plat.com
+import std.rt
+
+export { Screen, ScreenList, list, list_free, i32_at }
+
+const MAX_SCREENS: usize = 16
+const NAME_CAP: usize = 64
+const IID_FACTORY1: str = "770AAE78-F26F-4DBA-A829-253C83D1B387"
+const IID_OUTPUT1: str = "00CDDEA8-939B-4B83-A340-A685226666CC"
+const DISPLAY_DEVICE_SIZE: usize = 840
+
+struct Screen {
+    adapter: u64, // IDXGIAdapter1*, owned
+    output: u64, // IDXGIOutput1*, owned
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    name: [u8; 64], // what the display settings show, 0 terminated
+}
+
+struct ScreenList {
+    n: usize,
+    items: [Screen; 16],
+}
+
+fn i32_at(p: u64, i: usize) -> i32 {
+    let v: i64 = rt.ld32(p, i) as i64
+    return (if v > 2147483647 { v - 4294967296 } else { v }) as i32
+}
+
+fn wide_equal(a: u64, b: u64, n: usize) -> bool {
+    var i: usize = 0
+    while i < n {
+        let c: u16 = rt.ld16(a, i)
+        if c != rt.ld16(b, i) {
+            return false
+        }
+        if c == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// UTF-16 -> 0-terminated ASCII; everything else becomes '?'.
+fn ascii_from_wide(src: u64, out: *mut u8) {
+    unsafe {
+        var i: usize = 0
+        while i + 1 < NAME_CAP {
+            let c: u16 = rt.ld16(src, i)
+            if c == 0 {
+                break
+            }
+            *(out + i) = if c < 127 { c as u8 } else { 63 as u8 }
+            i = i + 1
+        }
+        *(out + i) = 0 as u8
+    }
+}
+
+fn display_device(device: u64, index: u64, dd: u64) -> bool {
+    unsafe {
+        rt.mem_set(dd, 0 as u8, DISPLAY_DEVICE_SIZE)
+        rt.st32(dd, 0, DISPLAY_DEVICE_SIZE as u32)
+        var v: [u64; 4] = [device, index, dd, 0]
+        let r: u64 = com.gate(com.proc("user32.dll", "EnumDisplayDevicesW"), (&v[0]) as u64, 4)
+        return (r & 4294967295) != 0
+    }
+}
+
+// "\\.\DISPLAY2" (UTF-16 at `device`) -> the monitor's name; falls back to the device name itself.
+fn friendly_name(device: u64, out: *mut u8) {
+    unsafe {
+        ascii_from_wide(device, out)
+        var card: [u64; 105] = [0; 105] // DISPLAY_DEVICEW: cb, DeviceName[32] @4, DeviceString[128] @68
+        var mon: [u64; 105] = [0; 105]
+        let c: u64 = (&card[0]) as u64
+        let m: u64 = (&mon[0]) as u64
+        var i: u64 = 0
+        while display_device(0, i, c) {
+            if wide_equal(c + 4, device, 32) {
+                if display_device(c + 4, 0, m) && rt.ld16(m + 68, 0) != 0 {
+                    ascii_from_wide(m + 68, out)
+                }
+                return
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Appends `out` (IDXGIOutput*, stays owned by the caller) when it is part of the desktop.
+fn add(l: *mut ScreenList, adapter: u64, out: u64) {
+    unsafe {
+        // DXGI_OUTPUT_DESC: DeviceName WCHAR[32], RECT @64, AttachedToDesktop BOOL @80
+        var desc: [u64; 12] = [0; 12]
+        let d: u64 = (&desc[0]) as u64
+        if !com.ok(com.m1(out, 7, d)) || rt.ld32(d, 20) == 0 {
+            return
+        }
+        let o1: u64 = com.query(out, IID_OUTPUT1)
+        if o1 == 0 {
+            return
+        }
+        com.m0(adapter, 1) // AddRef: the list keeps its own reference
+        let s: *mut Screen = &(*l).items[(*l).n]
+        (*s).adapter = adapter
+        (*s).output = o1
+        (*s).x = i32_at(d, 16)
+        (*s).y = i32_at(d, 17)
+        (*s).w = (i32_at(d, 18) - (*s).x) as u32
+        (*s).h = (i32_at(d, 19) - (*s).y) as u32
+        friendly_name(d, &(*s).name[0])
+        (*l).n = (*l).n + 1
+    }
+}
+
+fn add_outputs(l: *mut ScreenList, adapter: u64) {
+    unsafe {
+        var i: u64 = 0
+        while (*l).n < MAX_SCREENS {
+            var out: [u64; 1] = [0]
+            if !com.ok(com.m2(adapter, 7, i, (&out[0]) as u64)) { // EnumOutputs
+                return
+            }
+            add(l, adapter, out[0])
+            com.release(out[0])
+            i = i + 1
+        }
+    }
+}
+
+fn is_primary(s: *mut Screen) -> bool {
+    unsafe { return (*s).x == 0 && (*s).y == 0 }
+}
+
+fn before(a: *mut Screen, b: *mut Screen) -> bool {
+    unsafe {
+        if is_primary(a) != is_primary(b) {
+            return is_primary(a)
+        }
+        if (*a).x != (*b).x {
+            return (*a).x < (*b).x
+        }
+        return (*a).y < (*b).y
+    }
+}
+
+fn sort(l: *mut ScreenList) {
+    unsafe {
+        var i: usize = 1
+        while i < (*l).n {
+            var k: usize = i
+            while k > 0 && before(&(*l).items[k], &(*l).items[k - 1]) {
+                let t: Screen = (*l).items[k]
+                (*l).items[k] = (*l).items[k - 1]
+                (*l).items[k - 1] = t
+                k = k - 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Every screen there is right now; 0 = none or failed, see fault.text. Release with list_free.
+fn list() -> *mut ScreenList {
+    unsafe {
+        let l: *mut ScreenList = rt.heap_alloc(size_of[ScreenList]()) as *mut ScreenList
+        if l as u64 != 0 {
+            (*l).n = 0
+            if !fill(l) {
+                list_free(l)
+                return 0 as *mut ScreenList
+            }
+        }
+        return l
+    }
+}
+
+fn fill(l: *mut ScreenList) -> bool {
+    unsafe {
+        var iid: [u8; 16] = [0; 16]
+        com.guid(IID_FACTORY1, (&iid[0]) as u64)
+        var factory: [u64; 1] = [0]
+        var v: [u64; 2] = [(&iid[0]) as u64, (&factory[0]) as u64]
+        let r: u64 = com.gate(com.proc("dxgi.dll", "CreateDXGIFactory1"), (&v[0]) as u64, 2)
+        if !com.ok(r) {
+            return fault.fail("CreateDXGIFactory1", com.hresult(r))
+        }
+        var i: u64 = 0
+        while true {
+            var adapter: [u64; 1] = [0]
+            if !com.ok(com.m2(factory[0], 12, i, (&adapter[0]) as u64)) { // EnumAdapters1
+                break
+            }
+            add_outputs(l, adapter[0])
+            com.release(adapter[0])
+            i = i + 1
+        }
+        com.release(factory[0])
+        sort(l)
+        return (*l).n > 0 || fault.fail("no screen attached", 0)
+    }
+}
+
+fn list_free(l: *mut ScreenList) {
+    unsafe {
+        var i: usize = 0
+        while i < (*l).n {
+            com.release((*l).items[i].output)
+            com.release((*l).items[i].adapter)
+            i = i + 1
+        }
+        rt.heap_free(l as u64, size_of[ScreenList]())
+    }
+}

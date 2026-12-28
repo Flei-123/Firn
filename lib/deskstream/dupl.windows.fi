@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/deskstream/dupl.windows.fi -- the picture of one screen (DXGI desktop duplication).
+//
+// `next` copies what changed into a texture of the caller, graphics memory to graphics memory: the duplication
+// surface is only valid until the next call. Needs the interactive session (session 0 services get E_ACCESSDENIED).
+import deskstream.d3d
+import deskstream.fault
+import deskstream.screens
+import plat.com
+import std.rt
+
+export { Dupl, dupl_none, dupl_open, dupl_next, dupl_close, NEXT_LOST, NEXT_SAME, NEXT_FRAME, NEXT_RESET }
+
+const NEXT_LOST: i32 = -1 // the screen is gone (locked, switched off); call again later
+const NEXT_SAME: i32 = 0
+const NEXT_FRAME: i32 = 1
+const NEXT_RESET: i32 = 2 // size or device changed: rebuild everything that depends on `gpu`, `w`, `h`
+
+const WAIT_TIMEOUT: u32 = 2289696807 // DXGI_ERROR_WAIT_TIMEOUT
+const IID_TEXTURE2D: str = "6F15AAF2-D208-4E89-9AB4-489535D34F9C"
+const MOVE_RECT_WORDS: usize = 6 // DXGI_OUTDUPL_MOVE_RECT: POINT source, RECT destination
+const RECT_WORDS: usize = 4
+const RECT_BYTES: usize = 4096 // room for the rectangles of one frame; more than that = copy everything
+const MAX_COPIES: usize = 48 // above this many rectangles one full copy is cheaper
+
+struct Dupl {
+    gpu: d3d.Gpu,
+    dupl: u64, // IDXGIOutputDuplication*
+    screen: usize,
+    x: i32, // desktop position of the screen
+    y: i32,
+    w: u32, // size of the surface; the desktop size is swapped when rotated by 90 or 270 degrees
+    h: u32,
+    rotation: u32, // DXGI_MODE_ROTATION: 1 = none, 2 = 90, 3 = 180, 4 = 270 degrees
+    holding: bool,
+    primed: bool, // the caller's texture has a complete picture
+    cursor_x: i32, // desktop position of the pointer's tip
+    cursor_y: i32,
+    cursor_on: bool,
+    tip_x: i32, // the tip inside the pointer picture; the system reports the picture's corner
+    tip_y: i32,
+}
+
+fn dupl_none() -> Dupl {
+    return Dupl { gpu: d3d.gpu_none(), dupl: 0, screen: 0, x: 0, y: 0, w: 0, h: 0, rotation: 1, holding: false,
+        primed: false, cursor_x: 0, cursor_y: 0, cursor_on: false, tip_x: 0, tip_y: 0 }
+}
+
+fn start(d: *mut Dupl, s: *mut screens.Screen) -> bool {
+    unsafe {
+        if !d3d.gpu_open(&(*d).gpu, (*s).adapter) {
+            return false
+        }
+        var out: [u64; 1] = [0]
+        let r: u64 = com.m2((*s).output, 22, (*d).gpu.dev, (&out[0]) as u64) // DuplicateOutput
+        if !com.ok(r) {
+            d3d.gpu_close(&(*d).gpu)
+            return fault.fail("DuplicateOutput", com.hresult(r))
+        }
+        (*d).dupl = out[0]
+        // DXGI_OUTDUPL_DESC: DXGI_MODE_DESC (width, height, ...) and the rotation at 28
+        var desc: [u32; 9] = [0; 9]
+        com.m1(out[0], 7, (&desc[0]) as u64)
+        (*d).w = desc[0]
+        (*d).h = desc[1]
+        (*d).rotation = desc[7]
+        (*d).x = (*s).x
+        (*d).y = (*s).y
+        (*d).primed = false
+        return true
+    }
+}
+
+fn dupl_open(d: *mut Dupl, screen: usize) -> bool {
+    unsafe {
+        (*d).screen = screen
+        let l: *mut screens.ScreenList = screens.list()
+        if l as u64 == 0 {
+            return false
+        }
+        let done: bool = if screen < (*l).n { start(d, &(*l).items[screen]) } else { fault.fail("no such screen", 0) }
+        screens.list_free(l)
+        return done
+    }
+}
+
+fn dupl_close(d: *mut Dupl) {
+    unsafe {
+        drop_frame(d)
+        com.release((*d).dupl)
+        (*d).dupl = 0
+        d3d.gpu_close(&(*d).gpu)
+    }
+}
+
+fn drop_frame(d: *mut Dupl) {
+    unsafe {
+        if (*d).holding {
+            com.m0((*d).dupl, 14) // ReleaseFrame
+            (*d).holding = false
+        }
+    }
+}
+
+// After a resolution change, a UAC prompt, a session switch or a driver reset.
+fn reopen(d: *mut Dupl) -> i32 {
+    unsafe {
+        dupl_close(d)
+        return if dupl_open(d, (*d).screen) { NEXT_RESET } else { NEXT_LOST }
+    }
+}
+
+fn copy_rect(d: *mut Dupl, target: u64, tex: u64, rect: u64) {
+    unsafe {
+        // the driver keeps rectangles inside the surface, but a wrong box would be undefined behaviour
+        let l: u32 = rt.ld32(rect, 0)
+        let t: u32 = rt.ld32(rect, 1)
+        let r: u32 = rt.ld32(rect, 2)
+        let b: u32 = rt.ld32(rect, 3)
+        if l < r && t < b && r <= (*d).w && b <= (*d).h {
+            d3d.copy_box(&(*d).gpu, target, tex, l, t, r, b)
+        }
+    }
+}
+
+// Copies only the changed rectangles. false = unknown or too many: the caller copies everything.
+fn copy_changes(d: *mut Dupl, target: u64, tex: u64) -> bool {
+    unsafe {
+        var moves: [u64; 512] = [0; 512]
+        var dirty: [u64; 512] = [0; 512]
+        let mp: u64 = (&moves[0]) as u64
+        let dp: u64 = (&dirty[0]) as u64
+        var used: [u32; 2] = [0, 0]
+        if !com.ok(com.m3((*d).dupl, 10, RECT_BYTES as u64, mp, (&used[0]) as u64))
+        || !com.ok(com.m3((*d).dupl, 9, RECT_BYTES as u64, dp, (&used[1]) as u64)) {
+            return false
+        }
+        let nm: usize = used[0] as usize / (MOVE_RECT_WORDS * 4)
+        let nd: usize = used[1] as usize / (RECT_WORDS * 4)
+        if nm + nd == 0 || nm + nd > MAX_COPIES {
+            return false
+        }
+        var i: usize = 0
+        while i < nm {
+            copy_rect(d, target, tex, mp + (i * MOVE_RECT_WORDS * 4 + 8) as u64)
+            i = i + 1
+        }
+        i = 0
+        while i < nd {
+            copy_rect(d, target, tex, dp + (i * RECT_WORDS * 4) as u64)
+            i = i + 1
+        }
+        return true
+    }
+}
+
+// A new pointer picture comes with a change only; its size is announced in PointerShapeBufferSize.
+fn take_tip(d: *mut Dupl, size: u32) {
+    unsafe {
+        let shape: u64 = rt.heap_alloc(size as usize)
+        if shape == 0 {
+            return
+        }
+        var needed: [u32; 2] = [0, 0]
+        var info: [u32; 6] = [0; 6] // DXGI_OUTDUPL_POINTER_SHAPE_INFO: type, width, height, pitch, hot spot
+        if com.ok(com.m4((*d).dupl, 11, size as u64, shape, (&needed[0]) as u64, (&info[0]) as u64)) {
+            (*d).tip_x = info[4] as i32
+            (*d).tip_y = info[5] as i32
+        }
+        rt.heap_free(shape, size as usize)
+    }
+}
+
+fn take_cursor(d: *mut Dupl, info: u64) {
+    unsafe {
+        if rt.ld64(info, 1) == 0 { // LastMouseUpdateTime
+            return
+        }
+        if rt.ld32(info, 11) != 0 {
+            take_tip(d, rt.ld32(info, 11))
+        }
+        (*d).cursor_on = rt.ld32(info, 9) != 0
+        if (*d).cursor_on { // PointerPosition.Position @28 is only filled for a visible pointer
+            (*d).cursor_x = (*d).x + screens.i32_at(info, 7) + (*d).tip_x
+            (*d).cursor_y = (*d).y + screens.i32_at(info, 8) + (*d).tip_y
+        }
+    }
+}
+
+// Waits up to `timeout_ms` for a change and brings `target` (BGRA, w x h, on `gpu`) up to date.
+fn dupl_next(d: *mut Dupl, target: u64, timeout_ms: u32) -> i32 {
+    unsafe {
+        if (*d).dupl == 0 {
+            return reopen(d)
+        }
+        drop_frame(d)
+        var info: [u64; 6] = [0; 6] // DXGI_OUTDUPL_FRAME_INFO: LastPresentTime @0, LastMouseUpdateTime @8
+        var res: [u64; 1] = [0]
+        let r: u64 = com.m3((*d).dupl, 8, timeout_ms as u64, (&info[0]) as u64, (&res[0]) as u64)
+        if com.hresult(r) == WAIT_TIMEOUT {
+            return NEXT_SAME
+        }
+        if !com.ok(r) {
+            return reopen(d)
+        }
+        (*d).holding = true
+        take_cursor(d, (&info[0]) as u64)
+        if info[0] == 0 && (*d).primed { // only the pointer moved
+            com.release(res[0])
+            return NEXT_SAME
+        }
+        let tex: u64 = com.query(res[0], IID_TEXTURE2D)
+        com.release(res[0])
+        if !(*d).primed || !copy_changes(d, target, tex) {
+            d3d.copy(&(*d).gpu, target, tex)
+        }
+        com.release(tex)
+        (*d).primed = true
+        return NEXT_FRAME
+    }
+}

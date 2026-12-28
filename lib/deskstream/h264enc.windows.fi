@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/deskstream/h264enc.windows.fi -- H.264 encoder through Media Foundation (NVENC, Quick Sync, AMF, software).
+//
+// With a graphics device the encoder takes textures and no pixel crosses the bus. Without one, or when no hardware
+// encoder accepts the device, it takes NV12 octets from memory. Hardware encoders are asynchronous: they announce
+// "need input" and "have output" as events; `pump` turns them into the counters `need` and `have`.
+import deskstream.d3d
+import deskstream.fault
+import deskstream.mf
+import plat.com
+import plat.hrtimer
+import std.rt
+import std.time
+
+export {
+    Encoder, encoder_none, encoder_open, encoder_close, put_texture, put_bytes, poll, request_key, set_bitrate,
+    is_direct,
+}
+
+const NAME_CAP: usize = 64
+const KEY_SECONDS: u32 = 4
+const PROFILE_MAIN: u32 = 77
+const RATE_UNCONSTRAINED_VBR: u32 = 2
+const NAP_US: u64 = 300
+const NEED_TIMEOUT_US: u64 = 100000 // an encoder that takes nothing for this long is stuck
+
+const IID_EVENTS: str = "2CD0BD52-BCD5-4B89-B62C-EADC0C031E7D"
+const IID_CODEC_API: str = "901DB4C7-31CE-41A2-85DC-8FA0BF41B8DA"
+const API_REAL_TIME: str = "143A0FF6-A131-43DA-B81E-98FBB8EC378E"
+const API_RATE_CONTROL: str = "1C0608E9-370C-4710-8A58-CB6181C42423"
+const API_BITRATE: str = "F7222374-2144-4815-B550-A37F8E12EE52"
+const API_GOP: str = "95F31B26-95A4-41AA-9303-246A7FC6EEF1"
+const API_FORCE_KEY: str = "398C1B98-8353-475A-9EF2-8F265D260345"
+const VT_BOOL: u64 = 11
+const VT_UI4: u64 = 19
+const VARIANT_TRUE: u64 = 65535
+
+const EVENT_NO_WAIT: u64 = 1
+const EVENT_NEED_INPUT: u32 = 601
+const EVENT_HAVE_OUTPUT: u32 = 602
+
+struct Encoder {
+    mft: u64, // IMFTransform*
+    events: u64, // IMFMediaEventGenerator*, 0 = a synchronous transform
+    api: u64, // ICodecAPI*
+    manager: u64, // IMFDXGIDeviceManager*, 0 = input comes from memory
+    out_size: usize, // output buffer to offer, 0 = the transform brings its own
+    w: u32,
+    h: u32,
+    fps: u32,
+    need: i32,
+    have: i32,
+    inside: i32, // pictures put in whose octets have not come out yet
+    name: [u8; 64],
+}
+
+fn encoder_none() -> Encoder {
+    return Encoder { mft: 0, events: 0, api: 0, manager: 0, out_size: 0, w: 0, h: 0, fps: 0, need: 0, have: 0,
+        inside: 0, name: [0; 64] }
+}
+
+fn is_direct(e: *mut Encoder) -> bool {
+    unsafe { return (*e).manager != 0 }
+}
+
+fn encoder_close(e: *mut Encoder) {
+    unsafe {
+        if (*e).mft != 0 {
+            mf.message((*e).mft, mf.MSG_FLUSH, 0)
+            mf.message((*e).mft, mf.MSG_END, 0)
+        }
+        com.release((*e).api)
+        com.release((*e).events)
+        com.release((*e).mft)
+        com.release((*e).manager)
+        *e = encoder_none()
+    }
+}
+
+// ICodecAPI::SetValue. Errors are ignored by most callers: encoders support different properties.
+fn api_set(e: *mut Encoder, key: str, kind: u64, v: u64) -> bool {
+    unsafe {
+        var k: [u8; 16] = [0; 16]
+        com.guid(key, (&k[0]) as u64)
+        var variant: [u64; 3] = [kind, v, 0]
+        return com.ok(com.m2((*e).api, 9, (&k[0]) as u64, (&variant[0]) as u64))
+    }
+}
+
+fn request_key(e: *mut Encoder) { api_set(e, API_FORCE_KEY, VT_UI4, 1) }
+
+fn set_bitrate(e: *mut Encoder, bits: u32) -> bool { return api_set(e, API_BITRATE, VT_UI4, bits as u64) }
+
+// Hands the graphics device over. Must happen before the types are negotiated.
+fn attach_device(e: *mut Encoder, dev: u64) -> bool {
+    unsafe {
+        var token: [u32; 1] = [0]
+        var v: [u64; 2] = [(&token[0]) as u64, (&(*e).manager) as u64]
+        var r: u64 = com.gate(com.proc("mfplat.dll", "MFCreateDXGIDeviceManager"), (&v[0]) as u64, 2)
+        if com.ok(r) {
+            r = com.m2((*e).manager, 7, dev, token[0] as u64) // ResetDevice
+        }
+        if com.ok(r) {
+            r = mf.message((*e).mft, mf.MSG_SET_D3D_MANAGER, (*e).manager)
+        }
+        return com.ok(r) || fault.fail("encoder refuses the graphics device", com.hresult(r))
+    }
+}
+
+fn negotiate(e: *mut Encoder, bits: u32) -> bool {
+    unsafe {
+        let fps: u32 = (*e).fps
+        let out: u64 = mf.video_type(mf.FORMAT_H264, (*e).w, (*e).h, fps)
+        mf.set_u32(out, mf.MT_AVG_BITRATE, bits)
+        mf.set_u32(out, mf.MT_PROFILE, PROFILE_MAIN)
+        mf.set_u32(out, mf.MT_KEY_SPACING, fps * KEY_SECONDS)
+        var r: u64 = com.m3((*e).mft, 16, 0, out, 0) // SetOutputType, before the input type
+        com.release(out)
+        if !com.ok(r) {
+            return fault.fail("encoder output type", com.hresult(r))
+        }
+        let input: u64 = mf.video_type(mf.FORMAT_NV12, (*e).w, (*e).h, fps)
+        r = com.m3((*e).mft, 15, 0, input, 0)
+        com.release(input)
+        if !com.ok(r) {
+            return fault.fail("encoder input type", com.hresult(r))
+        }
+        var info: [u32; 3] = [0; 3] // MFT_OUTPUT_STREAM_INFO: flags, size, alignment
+        com.m2((*e).mft, 7, 0, (&info[0]) as u64)
+        if (info[0] & mf.PROVIDES_SAMPLES) == 0 {
+            (*e).out_size = if info[1] > (*e).w * (*e).h { info[1] } else { (*e).w * (*e).h } as usize
+        }
+        return true
+    }
+}
+
+fn configure(e: *mut Encoder, bits: u32) {
+    unsafe {
+        (*e).api = com.query((*e).mft, IID_CODEC_API)
+        api_set(e, mf.LOW_LATENCY, VT_BOOL, VARIANT_TRUE) // CODECAPI_AVLowLatencyMode is the same GUID
+        api_set(e, API_REAL_TIME, VT_BOOL, VARIANT_TRUE)
+        api_set(e, API_RATE_CONTROL, VT_UI4, RATE_UNCONSTRAINED_VBR as u64)
+        set_bitrate(e, bits)
+        api_set(e, API_GOP, VT_UI4, ((*e).fps * KEY_SECONDS) as u64)
+    }
+}
+
+// Brings the activated transform `mft` (taken over) into the streaming state.
+fn start(e: *mut Encoder, mft: u64, dev: u64, bits: u32) -> bool {
+    unsafe {
+        (*e).mft = mft
+        var attrs: [u64; 1] = [0]
+        if com.ok(com.m1(mft, 8, (&attrs[0]) as u64)) { // GetAttributes
+            mf.set_u32(attrs[0], mf.LOW_LATENCY, 1)
+            if mf.get_u32(attrs[0], mf.ASYNC, 0) == 1 {
+                mf.set_u32(attrs[0], mf.ASYNC_UNLOCK, 1)
+                (*e).events = com.query(mft, IID_EVENTS)
+            }
+            com.release(attrs[0])
+        }
+        if dev != 0 && !attach_device(e, dev) {
+            return false
+        }
+        configure(e, bits)
+        if !negotiate(e, bits) {
+            return false
+        }
+        mf.message(mft, mf.MSG_FLUSH, 0)
+        mf.message(mft, mf.MSG_BEGIN, 0)
+        let r: u64 = mf.message(mft, mf.MSG_START_OF_STREAM, 0)
+        return com.ok(r) || fault.fail("encoder start", com.hresult(r))
+    }
+}
+
+fn try_kind(e: *mut Encoder, flags: u64, dev: u64, w: u32, h: u32, fps: u32, bits: u32) -> bool {
+    unsafe {
+        var c: mf.Candidates = mf.find(mf.CATEGORY_ENCODER, flags, mf.FORMAT_NV12, mf.FORMAT_H264)
+        var done: bool = false
+        var i: u32 = 0
+        while i < c.n && !done {
+            *e = encoder_none()
+            (*e).w = w
+            (*e).h = h
+            (*e).fps = fps
+            let mft: u64 = mf.candidate(&c, i)
+            done = mft != 0 && start(e, mft, dev, bits)
+            if done {
+                mf.name_of(&c, i, &(*e).name[0], NAME_CAP)
+            } else {
+                encoder_close(e)
+            }
+            i = i + 1
+        }
+        mf.find_free(&c)
+        return done
+    }
+}
+
+// Opens the best encoder for w x h (even, at least 32): hardware fed from `dev` (ID3D11Device*, 0 = none), hardware
+// fed from memory, software. is_direct tells whether it takes put_texture or put_bytes.
+fn encoder_open(e: *mut Encoder, dev: u64, w: u32, h: u32, fps: u32, bits: u32) -> bool {
+    unsafe {
+        *e = encoder_none()
+        if !mf.startup() {
+            return false
+        }
+        if w < 32 || h < 32 || (w | h) % 2 != 0 || fps == 0 {
+            return fault.fail("encoder size or rate out of range", 0)
+        }
+        fault.fail("no H.264 encoder", 0) // stays when nothing is found; candidates write their own reason
+        return (dev != 0 && try_kind(e, mf.FIND_HARDWARE, dev, w, h, fps, bits))
+        || try_kind(e, mf.FIND_HARDWARE, 0, w, h, fps, bits) || try_kind(e, mf.FIND_SYNC, 0, w, h, fps, bits)
+    }
+}
+
+// Reads all waiting events of an asynchronous transform.
+fn pump(e: *mut Encoder) {
+    unsafe {
+        while (*e).events != 0 {
+            var ev: [u64; 1] = [0]
+            if !com.ok(com.m2((*e).events, 3, EVENT_NO_WAIT, (&ev[0]) as u64)) { // GetEvent
+                return
+            }
+            var kind: [u32; 1] = [0]
+            com.m1(ev[0], 33, (&kind[0]) as u64) // GetType
+            com.release(ev[0])
+            if kind[0] == EVENT_NEED_INPUT {
+                (*e).need = (*e).need + 1
+            } else if kind[0] == EVENT_HAVE_OUTPUT {
+                (*e).have = (*e).have + 1
+            }
+        }
+    }
+}
+
+fn wait_for_need(e: *mut Encoder) -> bool {
+    unsafe {
+        let until: u64 = time.micros() + NEED_TIMEOUT_US
+        pump(e)
+        while (*e).events != 0 && (*e).need <= 0 {
+            if time.micros() > until {
+                return fault.fail("encoder takes no more pictures", 0)
+            }
+            hrtimer.nap_us(NAP_US)
+            pump(e)
+        }
+        return true
+    }
+}
+
+// Takes over `sample`. `at_us` is the capture time: the rate control works on real distances between pictures.
+fn put(e: *mut Encoder, sample: u64, at_us: u64) -> bool {
+    unsafe {
+        if sample == 0 || !wait_for_need(e) {
+            com.release(sample)
+            return false
+        }
+        com.m1(sample, 36, at_us * 10) // SetSampleTime, 100 ns units
+        com.m1(sample, 38, (10000000 / (*e).fps) as u64) // SetSampleDuration
+        let r: u64 = com.m3((*e).mft, 24, 0, sample, 0) // ProcessInput
+        com.release(sample)
+        if !com.ok(r) {
+            return fault.fail("ProcessInput", com.hresult(r))
+        }
+        (*e).need = (*e).need - 1
+        (*e).inside = (*e).inside + 1
+        return true
+    }
+}
+
+// An NV12 texture of the device given to encoder_open.
+fn put_texture(e: *mut Encoder, tex: u64, at_us: u64) -> bool { return put(e, mf.texture_sample(tex), at_us) }
+
+// Packed NV12, w*h*3/2 octets.
+fn put_bytes(e: *mut Encoder, nv12: u64, at_us: u64) -> bool {
+    unsafe { return put(e, mf.bytes_sample(nv12, (*e).w as usize * (*e).h as usize * 3 / 2), at_us) }
+}
+
+fn accept_new_type(e: *mut Encoder) {
+    unsafe {
+        var t: [u64; 1] = [0]
+        if com.ok(com.m3((*e).mft, 14, 0, 0, (&t[0]) as u64)) { // GetOutputAvailableType
+            com.m3((*e).mft, 16, 0, t[0], 0)
+            com.release(t[0])
+        }
+    }
+}
+
+fn pull_one(e: *mut Encoder, out: *mut rt.Buf, key: *mut bool) -> i32 {
+    unsafe {
+        if (*e).events != 0 {
+            if (*e).have <= 0 {
+                return mf.PULL_EMPTY
+            }
+            (*e).have = (*e).have - 1
+        }
+        let r: i32 = mf.pull((*e).mft, (*e).out_size, out, key)
+        if r == mf.PULL_BYTES {
+            (*e).inside = (*e).inside - 1
+        } else if r == mf.PULL_NEW_TYPE {
+            accept_new_type(e)
+            return mf.PULL_EMPTY
+        }
+        return r
+    }
+}
+
+// The next finished access unit (Annex B) into `out`: 1 = one, 0 = none within `wait_us`, -1 = failed.
+fn poll(e: *mut Encoder, out: *mut rt.Buf, key: *mut bool, wait_us: u64) -> i32 {
+    unsafe {
+        let until: u64 = time.micros() + wait_us
+        while true {
+            pump(e)
+            let r: i32 = pull_one(e, out, key)
+            if r != mf.PULL_EMPTY || (*e).inside <= 0 || time.micros() >= until {
+                return r
+            }
+            hrtimer.nap_us(NAP_US)
+        }
+        return mf.PULL_EMPTY
+    }
+}

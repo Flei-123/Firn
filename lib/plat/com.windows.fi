@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/plat/com.windows.fi -- COM from Firn: load a function, call an interface method, GUIDs, HRESULTs.
+//
+//     import plat.com
+//
+//     let on: bool = com.begin()                             // CoInitializeEx, this thread
+//     var e: [u64; 1] = [0]
+//     com.create("BCDE0395-...", "A95664D2-...", &e[0])      // CoCreateInstance -> HRESULT
+//     let hr: u64 = com.m2(e[0], 4, a, b)                     // vtable slot 4 with two arguments
+//     com.release(e[0])
+//     if on { com.finish() }
+//
+// COM is plain function pointers: the first word of an object points at its vtable, slots 0..2 are
+// QueryInterface / AddRef / Release. A method call is `win64_call(vtable[slot], [this, args...])`, so no
+// import table and no compiler patch is needed. The slot numbers are those of the Windows SDK headers.
+import std.dynlib
+import std.rt
+
+export {
+    begin, finish, create, task_free, prop_clear, guid, proc, gate, invoke,
+    m0, m1, m2, m3, m4, m5, m6, ok, hresult, release, query,
+}
+
+#[allow_escape]
+extern fn win64_call(f: u64, argv: u64, n: u64) -> u64;
+
+const SLOT_QUERY: usize = 0
+const SLOT_RELEASE: usize = 2
+const CLSCTX_ALL: u64 = 23
+const E_POINTER: u64 = 2147500035
+
+static mut G_INIT: u64 = 0
+static mut G_UNINIT: u64 = 0
+static mut G_CREATE: u64 = 0
+static mut G_TASK_FREE: u64 = 0
+
+// The address of `name` in `dll`; 0 when either is missing. The library stays loaded.
+fn proc(dll: str, name: str) -> u64 { return dynlib.sym(dynlib.open(dll), name) }
+
+// Calls the Win64 function `f` with the `n` argument words at `argv`; E_POINTER when `f` is missing.
+fn gate(f: u64, argv: u64, n: u64) -> u64 {
+    if f == 0 {
+        return E_POINTER
+    }
+    unsafe { return win64_call(f, argv, n) }
+}
+
+// Method `slot` of `obj`; argv[0] must be `obj` itself. For more arguments than m6 takes.
+fn invoke(obj: u64, slot: usize, argv: u64, n: u64) -> u64 {
+    if obj == 0 {
+        return E_POINTER
+    }
+    return gate(rt.ld64(rt.ld64(obj, 0), slot), argv, n)
+}
+
+fn m0(obj: u64, slot: usize) -> u64 {
+    var v: [u64; 1] = [obj]
+    unsafe { return invoke(obj, slot, (&v[0]) as u64, 1) }
+}
+
+fn m1(obj: u64, slot: usize, a: u64) -> u64 {
+    var v: [u64; 2] = [obj, a]
+    unsafe { return invoke(obj, slot, (&v[0]) as u64, 2) }
+}
+
+fn m2(obj: u64, slot: usize, a: u64, b: u64) -> u64 {
+    var v: [u64; 3] = [obj, a, b]
+    unsafe { return invoke(obj, slot, (&v[0]) as u64, 3) }
+}
+
+fn m3(obj: u64, slot: usize, a: u64, b: u64, c: u64) -> u64 {
+    var v: [u64; 4] = [obj, a, b, c]
+    unsafe { return invoke(obj, slot, (&v[0]) as u64, 4) }
+}
+
+fn m4(obj: u64, slot: usize, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    var v: [u64; 5] = [obj, a, b, c, d]
+    unsafe { return invoke(obj, slot, (&v[0]) as u64, 5) }
+}
+
+fn m5(obj: u64, slot: usize, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    var v: [u64; 6] = [obj, a, b, c, d, e]
+    unsafe { return invoke(obj, slot, (&v[0]) as u64, 6) }
+}
+
+fn m6(obj: u64, slot: usize, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    var v: [u64; 7] = [obj, a, b, c, d, e, f]
+    unsafe { return invoke(obj, slot, (&v[0]) as u64, 7) }
+}
+
+// The 32 bits of an HRESULT; the upper half of the return register is undefined.
+fn hresult(r: u64) -> u32 { return (r & 4294967295) as u32 }
+
+// S_OK, S_FALSE and every other value with the top bit clear is success.
+fn ok(r: u64) -> bool { return (r & 2147483648) == 0 }
+
+fn release(obj: u64) {
+    if obj != 0 {
+        m0(obj, SLOT_RELEASE)
+    }
+}
+
+// QueryInterface; the caller releases the result. 0 = the object does not have this interface.
+fn query(obj: u64, iid: str) -> u64 {
+    unsafe {
+        var id: [u8; 16] = [0; 16]
+        guid(iid, (&id[0]) as u64)
+        var out: [u64; 1] = [0]
+        if !ok(m2(obj, SLOT_QUERY, (&id[0]) as u64, (&out[0]) as u64)) {
+            return 0
+        }
+        return out[0]
+    }
+}
+
+fn load_ole() -> bool {
+    if G_CREATE != 0 {
+        return true
+    }
+    G_INIT = proc("ole32.dll", "CoInitializeEx")
+    G_UNINIT = proc("ole32.dll", "CoUninitialize")
+    G_TASK_FREE = proc("ole32.dll", "CoTaskMemFree")
+    G_CREATE = proc("ole32.dll", "CoCreateInstance")
+    return G_INIT != 0 && G_UNINIT != 0 && G_CREATE != 0
+}
+
+// Enters the multithreaded apartment. true = balance it with finish(). false is no failure when the thread
+// already has a single threaded apartment (RPC_E_CHANGED_MODE): COM works there too.
+fn begin() -> bool {
+    if !load_ole() {
+        return false
+    }
+    var v: [u64; 2] = [0, 0]
+    unsafe { return ok(gate(G_INIT, (&v[0]) as u64, 2)) }
+}
+
+fn finish() {
+    var v: [u64; 1] = [0]
+    unsafe { gate(G_UNINIT, (&v[0]) as u64, 0) }
+}
+
+// CoCreateInstance(clsid, NULL, CLSCTX_ALL, iid, out); returns the HRESULT.
+fn create(clsid: str, iid: str, out: *mut u64) -> u64 {
+    if !load_ole() {
+        return E_POINTER
+    }
+    unsafe {
+        var c: [u8; 16] = [0; 16]
+        var i: [u8; 16] = [0; 16]
+        guid(clsid, (&c[0]) as u64)
+        guid(iid, (&i[0]) as u64)
+        var v: [u64; 5] = [(&c[0]) as u64, 0, CLSCTX_ALL, (&i[0]) as u64, out as u64]
+        return gate(G_CREATE, (&v[0]) as u64, 5)
+    }
+}
+
+// Frees memory a COM call handed over (CoTaskMemAlloc).
+fn task_free(p: u64) {
+    if p != 0 && load_ole() {
+        var v: [u64; 1] = [p]
+        unsafe { gate(G_TASK_FREE, (&v[0]) as u64, 1) }
+    }
+}
+
+// PropVariantClear: frees what a PROPVARIANT owns.
+fn prop_clear(p: u64) {
+    var v: [u64; 1] = [p]
+    unsafe { gate(proc("ole32.dll", "PropVariantClear"), (&v[0]) as u64, 1) }
+}
+
+fn hex_digit(c: u8) -> u32 {
+    if c >= 97 as u8 {
+        return (c - 87 as u8) as u32
+    }
+    if c >= 65 as u8 {
+        return (c - 55 as u8) as u32
+    }
+    return (c - 48 as u8) as u32
+}
+
+fn hex(s: str, at: usize, n: usize) -> u32 {
+    var v: u32 = 0
+    var i: usize = 0
+    while i < n {
+        v = (v << 4) | hex_digit(s.chars(at + i))
+        i = i + 1
+    }
+    return v
+}
+
+// "BCDE0395-E52F-467C-8E3D-C4579291692E" -> the 16 octets of a GUID struct (Data1..3 little endian).
+fn guid(s: str, out: u64) {
+    rt.st32(out, 0, hex(s, 0, 8))
+    rt.st16(out, 2, hex(s, 9, 4) as u16)
+    rt.st16(out, 3, hex(s, 14, 4) as u16)
+    rt.st8(out, 8, hex(s, 19, 2) as u8)
+    rt.st8(out, 9, hex(s, 21, 2) as u8)
+    var i: usize = 0
+    while i < 6 {
+        rt.st8(out, 10 + i, hex(s, 24 + i * 2, 2) as u8)
+        i = i + 1
+    }
+}

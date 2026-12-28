@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/deskstream/capi.windows.fi -- the C interface: root file of deskstream.dll (docs/DESKSTREAM.md).
+//
+//     firnc --shared --target=x86_64-windows --opt-level=release-fast --header=deskstream.h -o deskstream.dll
+//           lib/deskstream/capi.windows.fi
+//
+// Handles are opaque; one handle belongs to one thread at a time, different handles are independent. Pointers in the
+// answer structs stay valid until the next call with the same handle. New fields and functions are only added at the
+// end; VERSION grows when an existing one changes.
+import deskstream.fault
+import deskstream.h264dec
+import deskstream.host
+import deskstream.screens
+import input.sendinput
+import media.video.convert
+import plat.com
+import std.rt
+
+const VERSION: u32 = 1
+const FAILED: i32 = -1
+const BT601: i32 = 0
+
+struct DsScreen {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    name: [u8; 64],
+}
+
+struct DsUnit {
+    data: u64, // Annex B, address of `len` octets
+    len: u64,
+    w: u32,
+    h: u32,
+    key: u32,
+    latency_us: u32,
+}
+
+struct DsCursor {
+    x: i32, // desktop pixels
+    y: i32,
+    visible: u32,
+}
+
+struct DsPicture {
+    y: u64, // address of the luma plane
+    uv: u64, // address of the interleaved chroma plane
+    stride: u32,
+    w: u32,
+    h: u32,
+}
+
+#[export_c]
+fn ds_version() -> u32 { return VERSION }
+
+// The reason of the last failure (UTF-8, 0 terminated); returns its length.
+#[export_c]
+fn ds_error(out: *mut u8, cap: u32) -> u32 {
+    unsafe {
+        let t: str = fault.text()
+        if cap == 0 {
+            return t.length() as u32
+        }
+        let n: usize = if t.length() < cap as usize { t.length() } else { cap as usize - 1 }
+        rt.mem_copy(out as u64, t.p as u64, n)
+        *(out + n) = 0 as u8
+        return t.length() as u32
+    }
+}
+
+// Fills up to `cap` entries and returns how many screens there are; the position is the index for ds_open.
+#[export_c]
+fn ds_screens(out: *mut DsScreen, cap: u32) -> i32 {
+    unsafe {
+        com.begin()
+        let l: *mut screens.ScreenList = screens.list()
+        if l as u64 == 0 {
+            return FAILED
+        }
+        var i: usize = 0
+        while i < (*l).n && i < cap as usize {
+            let s: *mut screens.Screen = &(*l).items[i]
+            *(out + i) = DsScreen { x: (*s).x, y: (*s).y, w: (*s).w, h: (*s).h, name: (*s).name }
+            i = i + 1
+        }
+        let n: i32 = (*l).n as i32
+        screens.list_free(l)
+        return n
+    }
+}
+
+// ---------------------------------------------------------------- screen -> H.264
+// 0 = failed (ds_error). At most max_w x max_h, `fps` pictures and about `kbit` kbit per second.
+#[export_c]
+fn ds_open(screen: u32, max_w: u32, max_h: u32, fps: u32, kbit: u32) -> u64 {
+    unsafe {
+        if kbit > 1000000 {
+            fault.fail("bit rate out of range", 0)
+            return 0
+        }
+        return host.stream_open(screen as usize, max_w, max_h, fps, kbit * 1000) as u64
+    }
+}
+
+// 1 = `unit` is filled, 0 = nothing new within timeout_ms, -1 = no picture right now; keep calling.
+#[export_c]
+fn ds_next(stream: u64, timeout_ms: u32, unit: *mut DsUnit) -> i32 {
+    unsafe {
+        let s: *mut host.Stream = stream as *mut host.Stream
+        let r: i32 = host.stream_next(s, timeout_ms)
+        if r == 1 {
+            *unit = DsUnit { data: rt.buf_ptr(&(*s).unit), len: rt.buf_len(&(*s).unit) as u64, w: (*s).w, h: (*s).h,
+                key: if (*s).key { 1 } else { 0 }, latency_us: ((*s).latency_us & 2147483647) as u32 }
+        }
+        return r
+    }
+}
+
+// The next unit is a key frame, also while the screen stands still.
+#[export_c]
+fn ds_key(stream: u64) {
+    unsafe { host.stream_key(stream as *mut host.Stream) }
+}
+
+#[export_c]
+fn ds_bitrate(stream: u64, kbit: u32) -> i32 {
+    unsafe { return if host.stream_bitrate(stream as *mut host.Stream, kbit * 1000) { 1 } else { 0 } }
+}
+
+// The pointer is not part of the picture; the viewer draws it.
+#[export_c]
+fn ds_cursor(stream: u64, out: *mut DsCursor) {
+    unsafe {
+        let s: *mut host.Stream = stream as *mut host.Stream
+        *out = DsCursor { x: (*s).capture.cursor_x, y: (*s).capture.cursor_y,
+            visible: if (*s).capture.cursor_on { 1 } else { 0 } }
+    }
+}
+
+// The encoder's product name (UTF-8, 0 terminated, at least 64 octets); 1 = it reads the picture on the graphics card.
+#[export_c]
+fn ds_encoder(stream: u64, name: *mut u8) -> i32 {
+    unsafe {
+        let s: *mut host.Stream = stream as *mut host.Stream
+        rt.mem_copy(name as u64, (&(*s).encoder.name[0]) as u64, 64)
+        return if (*s).encoder.manager != 0 { 1 } else { 0 }
+    }
+}
+
+#[export_c]
+fn ds_close(stream: u64) {
+    unsafe {
+        if stream != 0 {
+            host.stream_close(stream as *mut host.Stream)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- H.264 -> picture
+#[export_c]
+fn ds_dec_open(w: u32, h: u32) -> u64 {
+    unsafe {
+        com.begin()
+        return h264dec.decoder_open(w, h) as u64
+    }
+}
+
+// 1 = `picture` is filled (NV12, BT.601 studio range), 0 = the decoder wants more units, -1 = failed.
+#[export_c]
+fn ds_dec_push(decoder: u64, data: *u8, len: u64, picture: *mut DsPicture) -> i32 {
+    unsafe {
+        let d: *mut h264dec.Decoder = decoder as *mut h264dec.Decoder
+        let r: i32 = h264dec.decode(d, data as u64, len as usize)
+        if r == 1 {
+            let base: u64 = rt.buf_ptr(&(*d).nv12)
+            *picture = DsPicture { y: base, uv: base + (*d).stride as u64 * (*d).rows as u64, stride: (*d).stride,
+                w: (*d).w, h: (*d).h }
+        }
+        return r
+    }
+}
+
+// The last picture as RGBA; `cap` octets at `out` must hold w * h * 4.
+#[export_c]
+fn ds_dec_rgba(decoder: u64, out: *mut u8, cap: u64) -> i32 {
+    unsafe {
+        let d: *mut h264dec.Decoder = decoder as *mut h264dec.Decoder
+        let luma: u64 = (*d).stride as u64 * (*d).rows as u64
+        if cap < (*d).w as u64 * (*d).h as u64 * 4 || (rt.buf_len(&(*d).nv12) as u64) < luma + luma / 2 {
+            return 0
+        }
+        let y: u64 = rt.buf_ptr(&(*d).nv12)
+        convert.nv12_to_rgba(y, y + luma, (*d).stride as usize, (*d).w as usize, (*d).h as usize, BT601, out as u64)
+        return 1
+    }
+}
+
+#[export_c]
+fn ds_dec_close(decoder: u64) {
+    unsafe {
+        if decoder != 0 {
+            h264dec.decoder_close(decoder as *mut h264dec.Decoder)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- input
+fn flag(done: bool) -> i32 { return if done { 1 } else { 0 } }
+
+// Desktop pixels over all screens; add the x, y of the DsScreen to a position inside its picture.
+#[export_c]
+fn ds_mouse_to(x: i32, y: i32) -> i32 { return flag(sendinput.move_to(x, y)) }
+
+#[export_c]
+fn ds_mouse_by(dx: i32, dy: i32) -> i32 { return flag(sendinput.rel(dx, dy, 0, 0)) }
+
+// 0 = left, 1 = right, 2 = middle
+#[export_c]
+fn ds_mouse_button(which: u32, down: u32) -> i32 { return flag(which < 3 && sendinput.button(272 + which, down != 0)) }
+
+#[export_c]
+fn ds_wheel(lines: i32, sideways: i32) -> i32 { return flag(sendinput.rel(0, 0, lines, sideways)) }
+
+// A Windows virtual-key code; extended = 1 for the arrows, the right Ctrl/Alt and the like.
+#[export_c]
+fn ds_key_press(vk: u32, extended: u32, down: u32) -> i32 { return flag(sendinput.key_vk(vk, extended != 0, down != 0)) }

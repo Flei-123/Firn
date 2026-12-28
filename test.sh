@@ -2418,6 +2418,15 @@ else
     tail -12 "$WORK/h264enc.log" | sed 's/^/   /' || true
 fi
 
+echo "== 157. deskstream.dll: builds, header compiles as C, exports and error texts under Wine (tools/deskstream/run.sh, docs/DESKSTREAM.md); WASAPI through plat.com (tools/audio/wasapi/run.sh) =="
+if FIRNC="$FIRNC" bash tools/deskstream/run.sh > "$WORK/deskstream.log" 2>&1 && FIRNC="$FIRNC" bash tools/audio/wasapi/run.sh >> "$WORK/deskstream.log" 2>&1; then
+    ok
+    grep -E '^(SKIP|abi ok|wasapi:)' "$WORK/deskstream.log" | sed 's/^/   /' || true
+else
+    bad "tools/deskstream/run.sh or tools/audio/wasapi/run.sh failed (see .test-work/deskstream.log)"
+    tail -12 "$WORK/deskstream.log" | sed 's/^/   /' || true
+fi
+
 TOTAL=$((PASS + FAIL))
 echo
 if [ "$FAIL" -eq 0 ]; then

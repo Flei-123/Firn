@@ -8,7 +8,9 @@
 //   KEYBDINPUT:    wVk u16 @8, wScan u16 @10, dwFlags u32 @12
 // The key codes coming in are Linux's (input.fi); `vk_of` maps them.
 
-export { open, close, error_text, rel, button, key, vk_of }
+import std.dynlib
+
+export { open, close, error_text, rel, move_to, button, key, key_vk, vk_of }
 
 extern fn SendInput(n: i64, inputs: u64, size: i64) -> i32;
 extern fn GetLastError() -> i32;
@@ -26,7 +28,15 @@ const MOUSEEVENTF_MIDDLEDOWN: u32 = 32
 const MOUSEEVENTF_MIDDLEUP: u32 = 64
 const MOUSEEVENTF_WHEEL: u32 = 2048
 const MOUSEEVENTF_HWHEEL: u32 = 4096
+const MOUSEEVENTF_VIRTUALDESK: u32 = 16384
+const MOUSEEVENTF_ABSOLUTE: u32 = 32768
 const WHEEL_DELTA: i32 = 120
+
+// GetSystemMetrics: the rectangle around all screens
+const SM_XVIRTUALSCREEN: u64 = 76
+const SM_YVIRTUALSCREEN: u64 = 77
+const SM_CXVIRTUALSCREEN: u64 = 78
+const SM_CYVIRTUALSCREEN: u64 = 79
 
 const KEYEVENTF_EXTENDEDKEY: u32 = 1
 const KEYEVENTF_KEYUP: u32 = 2
@@ -115,6 +125,31 @@ fn rel(dx: i32, dy: i32, wheel: i32, hwheel: i32) -> bool {
     return send(p, n as i64)
 }
 
+fn metric(which: u64) -> i64 {
+    let v: i64 = (dynlib.ci1(dynlib.sym(dynlib.open("user32.dll"), "GetSystemMetrics"), which) & 4294967295) as i64
+    return if v > 2147483647 { v - 4294967296 } else { v }
+}
+
+// Windows wants 0..65535 over the whole virtual desktop and rounds down when it goes back to pixels: round up here.
+fn normalized(at: i64, start: i64, size: i64) -> i32 {
+    if size <= 0 {
+        return 0
+    }
+    var d: i64 = at - start
+    d = if d < 0 { 0 } else if d >= size { size - 1 } else { d }
+    return ((d * 65536 + size - 1) / size) as i32
+}
+
+// Puts the pointer on the desktop pixel (x, y), over all screens.
+fn move_to(x: i32, y: i32) -> bool {
+    let nx: i32 = normalized(x as i64, metric(SM_XVIRTUALSCREEN), metric(SM_CXVIRTUALSCREEN))
+    let ny: i32 = normalized(y as i64, metric(SM_YVIRTUALSCREEN), metric(SM_CYVIRTUALSCREEN))
+    var b: [u8; 40] = [0; 40]
+    let p: *mut u8 = &b[0]
+    mouse(p, 0, nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
+    return send(p, 1)
+}
+
 // Linux BTN_LEFT 272, BTN_RIGHT 273, BTN_MIDDLE 274.
 fn button(code: u32, down: bool) -> bool {
     var f: u32 = 0
@@ -187,22 +222,21 @@ fn vk_of(code: u32) -> u32 {
 }
 
 fn key(code: u32, down: bool) -> bool {
+    let v: u32 = vk_of(code)
+    return v != 0 && key_vk(v & 255, (v & 256) != 0, down)
+}
+
+// A Windows virtual-key code; `extended` for the arrows, the right Ctrl/Alt and the like.
+fn key_vk(vk: u32, extended: bool, down: bool) -> bool {
     unsafe {
-        let v: u32 = vk_of(code)
-        if v == 0 {
-            return false
-        }
-        var f: u32 = 0
-        if (v & 256) != 0 {
-            f = f | KEYEVENTF_EXTENDEDKEY
-        }
+        var f: u32 = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 }
         if !down {
             f = f | KEYEVENTF_KEYUP
         }
         var b: [u8; 40] = [0; 40]
         let p: *mut u8 = &b[0]
         put32(p, 0, INPUT_KEYBOARD)
-        *(p + 8) = (v & 255) as u8
+        *(p + 8) = (vk & 255) as u8
         put32(p, 12, f)
         return send(p, 1)
     }

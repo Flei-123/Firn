@@ -57,14 +57,14 @@ try:
             check("open: step 0 (everything worked), buffer of >= 20 ms engine buffer", k.get("OPEN", "").split()[:1] == ["0"] and int(k.get("BUF", "0")) >= 882, r.stdout)
             check("latency reported (GetStreamLatency + padding) between 1 and 200 ms", 1000 <= int(k.get("LAT", "-1")) <= 200000, k.get("LAT"))
             check("drained", k.get("DRAINED", "").strip() == "1", r.stdout)
-    # through audio.sink / audio.dev: FIRN_WIN_AUDIO=wasapi, and the default (waveOut) unchanged
+    # through audio.sink / audio.dev: the default (WASAPI), and waveOut when it is asked for
     want = pattern(2)
     r, data = run("sink.exe", "2", "1152", FIRN_WIN_AUDIO="wasapi")
     check("audio.sink with FIRN_WIN_AUDIO=wasapi: pattern bit for bit", r.returncode == 0 and delivered(data, want), (r.returncode, r.stdout, len(data)))
     check("audio.sink with FIRN_WIN_AUDIO=wasapi: the program's CRC-32 is that of the delivered octets",
           r.stdout.split()[:2] == ["SINK", "88200"] and int(r.stdout.split()[2]) == __import__("zlib").crc32(want), r.stdout)
-    r, data = run("sink.exe", "2", "1152")
-    check("audio.sink default (waveOut) unchanged: pattern bit for bit, exact length", r.returncode == 0 and data == want, (r.returncode, len(data)))
+    r, data = run("sink.exe", "2", "1152", FIRN_WIN_AUDIO="waveout")
+    check("audio.sink with FIRN_WIN_AUDIO=waveout: pattern bit for bit, exact length", r.returncode == 0 and data == want, (r.returncode, len(data)))
     # no device: ALSA without any PCM
     set_conf(False)
     r, data = run("probe.exe", "1", "1152")

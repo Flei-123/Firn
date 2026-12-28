@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/deskstream/h264dec.windows.fi -- H.264 decoder through Media Foundation: access units in, NV12 in memory out.
+import deskstream.fault
+import deskstream.mf
+import plat.com
+import std.rt
+
+export { Decoder, decoder_open, decoder_close, decode }
+
+const MAX_TYPES: u64 = 32
+const E_NOT_ACCEPTING: u32 = 3222091445
+
+struct Decoder {
+    mft: u64, // IMFTransform*
+    out_size: usize, // output buffer to offer, 0 = the transform brings its own
+    w: u32, // visible picture
+    h: u32,
+    stride: u32, // octets per row of both planes
+    rows: u32, // luma rows stored; more than h (1088 for 1080), the chroma plane starts behind them
+    nv12: rt.Buf,
+}
+
+fn decoder_none() -> Decoder {
+    return Decoder { mft: 0, out_size: 0, w: 0, h: 0, stride: 0, rows: 0, nv12: rt.buf_new() }
+}
+
+fn decoder_close(d: *mut Decoder) {
+    unsafe {
+        if (*d).mft != 0 {
+            mf.message((*d).mft, mf.MSG_END, 0)
+        }
+        com.release((*d).mft)
+        rt.buf_free(&(*d).nv12)
+        rt.heap_free(d as u64, size_of[Decoder]())
+    }
+}
+
+fn is_nv12(t: u64) -> bool {
+    unsafe {
+        var key: [u8; 16] = [0; 16]
+        var want: [u8; 16] = [0; 16]
+        var got: [u8; 16] = [0; 16]
+        com.guid(mf.MT_SUBTYPE, (&key[0]) as u64)
+        com.guid(mf.FORMAT_NV12, (&want[0]) as u64)
+        com.m2(t, 10, (&key[0]) as u64, (&got[0]) as u64) // GetGUID
+        return rt.mem_eq((&want[0]) as u64, (&got[0]) as u64, 16)
+    }
+}
+
+// The visible part when the stream names it (MFVideoArea: two MFOffset, then width and height), else everything.
+fn read_visible(d: *mut Decoder, t: u64, w: u32, h: u32) {
+    unsafe {
+        var key: [u8; 16] = [0; 16]
+        com.guid(mf.MT_APERTURE, (&key[0]) as u64)
+        var area: [u32; 8] = [0; 8]
+        var n: [u32; 1] = [0]
+        let r: u64 = com.m4(t, 15, (&key[0]) as u64, (&area[0]) as u64, 32, (&n[0]) as u64) // GetBlob
+        let named: bool = com.ok(r) && n[0] >= 16 && area[2] >= 16 && area[3] >= 16 && area[2] <= w && area[3] <= h
+        (*d).w = if named { area[2] } else { w }
+        (*d).h = if named { area[3] } else { h }
+    }
+}
+
+fn read_geometry(d: *mut Decoder, t: u64) {
+    unsafe {
+        let size: u64 = mf.get_u64(t, mf.MT_FRAME_SIZE, 0)
+        let w: u32 = (size >> 32) as u32
+        (*d).rows = (size & 4294967295) as u32
+        let stride: u32 = mf.get_u32(t, mf.MT_STRIDE, w)
+        (*d).stride = if stride >= w && stride < 65536 { stride } else { w }
+        read_visible(d, t, w, (*d).rows)
+        var info: [u32; 3] = [0; 3]
+        com.m2((*d).mft, 7, 0, (&info[0]) as u64) // GetOutputStreamInfo
+        let least: usize = (*d).stride as usize * (*d).rows as usize * 2
+        let offered: usize = if info[1] as usize > least { info[1] as usize } else { least }
+        (*d).out_size = if (info[0] & mf.PROVIDES_SAMPLES) != 0 { 0 } else { offered }
+    }
+}
+
+// Picks the NV12 output type; again whenever the stream changes its size.
+fn pick_output(d: *mut Decoder) -> bool {
+    unsafe {
+        var i: u64 = 0
+        while i < MAX_TYPES {
+            var t: [u64; 1] = [0]
+            if !com.ok(com.m3((*d).mft, 14, 0, i, (&t[0]) as u64)) { // GetOutputAvailableType
+                break
+            }
+            if is_nv12(t[0]) {
+                let r: u64 = com.m3((*d).mft, 16, 0, t[0], 0) // SetOutputType
+                read_geometry(d, t[0])
+                com.release(t[0])
+                return com.ok(r) || fault.fail("decoder output type", com.hresult(r))
+            }
+            com.release(t[0])
+            i = i + 1
+        }
+        return fault.fail("decoder without NV12 output", 0)
+    }
+}
+
+fn start(d: *mut Decoder, mft: u64, w: u32, h: u32) -> bool {
+    unsafe {
+        (*d).mft = mft
+        var attrs: [u64; 1] = [0]
+        if com.ok(com.m1(mft, 8, (&attrs[0]) as u64)) { // GetAttributes
+            mf.set_u32(attrs[0], mf.LOW_LATENCY, 1)
+            com.release(attrs[0])
+        }
+        let input: u64 = mf.video_type(mf.FORMAT_H264, w, h, 30)
+        let r: u64 = com.m3(mft, 15, 0, input, 0)
+        com.release(input)
+        if !com.ok(r) {
+            return fault.fail("decoder input type", com.hresult(r))
+        }
+        if !pick_output(d) {
+            return false
+        }
+        mf.message(mft, mf.MSG_BEGIN, 0)
+        mf.message(mft, mf.MSG_START_OF_STREAM, 0)
+        return true
+    }
+}
+
+fn open_with(mft: u64, w: u32, h: u32) -> *mut Decoder {
+    unsafe {
+        let d: *mut Decoder = rt.heap_alloc(size_of[Decoder]()) as *mut Decoder
+        if d as u64 != 0 {
+            *d = decoder_none()
+            if !start(d, mft, w, h) {
+                decoder_close(d)
+                return 0 as *mut Decoder
+            }
+        }
+        return d
+    }
+}
+
+// `w` x `h` is only a hint for the first negotiation; the real size comes from the stream. 0 = failed.
+fn decoder_open(w: u32, h: u32) -> *mut Decoder {
+    unsafe {
+        var d: *mut Decoder = 0 as *mut Decoder
+        if !mf.startup() {
+            return d
+        }
+        var c: mf.Candidates = mf.find(mf.CATEGORY_DECODER, mf.FIND_SYNC, mf.FORMAT_H264, mf.FORMAT_NV12)
+        fault.fail("no H.264 decoder", 0)
+        var i: u32 = 0
+        while i < c.n && d as u64 == 0 {
+            let mft: u64 = mf.candidate(&c, i)
+            if mft != 0 {
+                d = open_with(mft, w, h)
+            }
+            i = i + 1
+        }
+        mf.find_free(&c)
+        return d
+    }
+}
+
+// Puts one access unit in. 1 = the newest picture is in `d.nv12`, 0 = the decoder wants more, -1 = failed.
+fn decode(d: *mut Decoder, p: u64, n: usize) -> i32 {
+    unsafe {
+        let sample: u64 = mf.bytes_sample(p, n)
+        let r: u64 = com.m3((*d).mft, 24, 0, sample, 0) // ProcessInput
+        com.release(sample)
+        if !com.ok(r) && com.hresult(r) != E_NOT_ACCEPTING {
+            fault.fail("decoder input", com.hresult(r))
+            return -1
+        }
+        var got: i32 = 0
+        var next: rt.Buf = rt.buf_new()
+        while true {
+            var key: bool = false
+            let k: i32 = mf.pull((*d).mft, (*d).out_size, &next, &key)
+            if k == mf.PULL_BYTES {
+                got = 1
+                rt.buf_swap(&(*d).nv12, &next)
+            } else if k == mf.PULL_NEW_TYPE {
+                if !pick_output(d) {
+                    got = -1
+                    break
+                }
+            } else {
+                got = if k == mf.PULL_ERROR { -1 } else { got }
+                break
+            }
+        }
+        rt.buf_free(&next)
+        return got
+    }
+}

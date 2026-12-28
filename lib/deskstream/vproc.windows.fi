@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/deskstream/vproc.windows.fi -- BGRA picture -> scaled NV12, all on the graphics card.
+//
+// The D3D11 video processor scales, converts the colours and rotates in one blit, so no shader is needed.
+// `source` is the texture the capture writes into; `convert` returns one of RING textures in turn, because a
+// hardware encoder still reads the previous picture while the next one is made.
+import deskstream.d3d
+import deskstream.fault
+import plat.com
+import std.rt
+
+export { Scaler, scaler_none, scaler_open, scaler_close, convert }
+
+const RING: usize = 3
+const IID_VIDEO_DEVICE: str = "10EC4D5B-975A-4689-B9E4-D0AAC30FE333"
+const IID_VIDEO_CONTEXT: str = "61F21C45-3C0E-4A74-9CEA-67100D9AD5E4"
+
+// D3D11_VIDEO_PROCESSOR_COLOR_SPACE, Nominal_Range in bits 4-5 (1 = 16..235, 2 = 0..255), bit 2 = 0: BT.601.
+// The desktop is full range RGB, an H.264 stream without VUI is read as BT.601 studio range.
+const COLOUR_FULL: u32 = 32
+const COLOUR_STUDIO: u32 = 16
+
+struct Scaler {
+    vdev: u64, // ID3D11VideoDevice*
+    vctx: u64, // ID3D11VideoContext*
+    formats: u64, // ID3D11VideoProcessorEnumerator*
+    proc: u64, // ID3D11VideoProcessor*
+    source: u64, // the BGRA texture to write the desktop into
+    source_view: u64,
+    ring: [u64; 3],
+    ring_view: [u64; 3],
+    at: usize,
+    out_w: u32,
+    out_h: u32,
+}
+
+fn scaler_none() -> Scaler {
+    return Scaler { vdev: 0, vctx: 0, formats: 0, proc: 0, source: 0, source_view: 0, ring: [0; 3], ring_view: [0; 3],
+        at: 0, out_w: 0, out_h: 0 }
+}
+
+fn scaler_close(s: *mut Scaler) {
+    unsafe {
+        var i: usize = 0
+        while i < RING {
+            com.release((*s).ring_view[i])
+            com.release((*s).ring[i])
+            i = i + 1
+        }
+        com.release((*s).source_view)
+        com.release((*s).source)
+        com.release((*s).proc)
+        com.release((*s).formats)
+        com.release((*s).vctx)
+        com.release((*s).vdev)
+        *s = scaler_none()
+    }
+}
+
+fn create_processor(s: *mut Scaler, in_w: u32, in_h: u32) -> bool {
+    unsafe {
+        // D3D11_VIDEO_PROCESSOR_CONTENT_DESC: progressive, 60/1 in, size, 60/1 out, size, playback usage
+        var desc: [u32; 10] = [0, 60, 1, in_w, in_h, 60, 1, (*s).out_w, (*s).out_h, 0]
+        var r: u64 = com.m2((*s).vdev, 10, (&desc[0]) as u64, (&(*s).formats) as u64)
+        if !com.ok(r) {
+            return fault.fail("CreateVideoProcessorEnumerator", com.hresult(r))
+        }
+        r = com.m3((*s).vdev, 4, (*s).formats, 0, (&(*s).proc) as u64)
+        return com.ok(r) || fault.fail("CreateVideoProcessor", com.hresult(r))
+    }
+}
+
+fn create_textures(s: *mut Scaler, g: *mut d3d.Gpu, in_w: u32, in_h: u32) -> bool {
+    unsafe {
+        let both: u32 = d3d.BIND_SHADER_RESOURCE | d3d.BIND_RENDER_TARGET
+        (*s).source = d3d.texture(g, in_w, in_h, d3d.FORMAT_BGRA, both)
+        // both view descriptions: {FourCC 0,} dimension TEXTURE2D = 1, mip slice 0 (, array slice 0)
+        var in_desc: [u32; 4] = [0, 1, 0, 0]
+        var out_desc: [u32; 4] = [1, 0, 0, 0]
+        var r: u64 = com.m4((*s).vdev, 8, (*s).source, (*s).formats, (&in_desc[0]) as u64, (&(*s).source_view) as u64)
+        var i: usize = 0
+        while i < RING && com.ok(r) {
+            (*s).ring[i] = d3d.texture(g, (*s).out_w, (*s).out_h, d3d.FORMAT_NV12, both)
+            r = com.m4((*s).vdev, 9, (*s).ring[i], (*s).formats, (&out_desc[0]) as u64, (&(*s).ring_view[i]) as u64)
+            i = i + 1
+        }
+        return com.ok(r) || fault.fail("video processor view", com.hresult(r))
+    }
+}
+
+// The settings that stay the same for every picture. `rotation` is a DXGI_MODE_ROTATION.
+fn configure(s: *mut Scaler, rotation: u32) {
+    unsafe {
+        let c: u64 = (*s).vctx
+        let p: u64 = (*s).proc
+        var full: [u32; 1] = [COLOUR_FULL]
+        var studio: [u32; 1] = [COLOUR_STUDIO]
+        com.m3(c, 27, p, 0, 0) // SetStreamFrameFormat: progressive
+        com.m3(c, 28, p, 0, (&full[0]) as u64) // SetStreamColorSpace
+        com.m2(c, 15, p, (&studio[0]) as u64) // SetOutputColorSpace
+        com.m3(c, 37, p, 0, 0) // SetStreamAutoProcessingMode off: no driver "enhancements" on text
+        // Without explicit rectangles some drivers (Intel, measured on a Surface) fill the picture with one colour.
+        var area: [u32; 4] = [0, 0, (*s).out_w, (*s).out_h]
+        com.m4(c, 31, p, 0, 1, (&area[0]) as u64) // SetStreamDestRect
+        com.m3(c, 13, p, 1, (&area[0]) as u64) // SetOutputTargetRect
+        if rotation > 1 {
+            com.m4(c, 63, p, 0, 1, (rotation - 1) as u64) // SetStreamRotation
+        }
+    }
+}
+
+// From in_w x in_h BGRA to out_w x out_h NV12 (both even).
+fn scaler_open(s: *mut Scaler, g: *mut d3d.Gpu, in_w: u32, in_h: u32, out_w: u32, out_h: u32, rotation: u32) -> bool {
+    unsafe {
+        *s = scaler_none()
+        (*s).out_w = out_w
+        (*s).out_h = out_h
+        (*s).vdev = com.query((*g).dev, IID_VIDEO_DEVICE)
+        (*s).vctx = com.query((*g).ctx, IID_VIDEO_CONTEXT)
+        if (*s).vdev == 0 || (*s).vctx == 0 {
+            scaler_close(s)
+            return fault.fail("no video processor on this adapter", 0)
+        }
+        if !create_processor(s, in_w, in_h) || !create_textures(s, g, in_w, in_h) {
+            scaler_close(s)
+            return false
+        }
+        configure(s, rotation)
+        return true
+    }
+}
+
+// Converts `source`; the result (an NV12 texture, owned by the scaler) is valid for RING - 1 more calls. 0 = failed.
+fn convert(s: *mut Scaler) -> u64 {
+    unsafe {
+        let i: usize = (*s).at
+        (*s).at = (i + 1) % RING
+        // D3D11_VIDEO_PROCESSOR_STREAM, 72 octets: Enable BOOL @0, pInputSurface @32, the rest 0
+        var stream: [u64; 9] = [1, 0, 0, 0, (*s).source_view, 0, 0, 0, 0]
+        let r: u64 = com.m5((*s).vctx, 53, (*s).proc, (*s).ring_view[i], 0, 1, (&stream[0]) as u64)
+        if !com.ok(r) {
+            fault.fail("VideoProcessorBlt", com.hresult(r))
+            return 0
+        }
+        return (*s).ring[i]
+    }
+}

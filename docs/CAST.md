@@ -29,6 +29,10 @@ Standard RTSP/1.0 + SDP over TCP, RTP/AVP over UDP (H.264, payload type 96), RTC
 - Link: Wi-Fi Direct P2P group; source listens on TCP 7236; RTSP messages M1 to M7 (OPTIONS, GET/SET_PARAMETER, `wfd_trigger_method: SETUP`, SETUP, PLAY); media RTP/UDP payload type 33 (MPEG-TS with H.264, PCR/PTS). `cast.rtsp`, `cast.mpegts`, `cast.rtp` cover the wire formats. Missing: WFD parameter handling (`wfd_video_formats`, `wfd_client_rtp_ports`, `wfd_presentation_URL`) and the M1 to M7 state machines.
 - HDCP/content protection: not supported (`wfd_content_protection: none`). Audio (LPCM/AAC) not implemented.
 
+## Sharing a Windows screen
+`lib/deskstream` (docs/DESKSTREAM.md) delivers the access units from the graphics card; `cast.rtp` can carry them. `h264enc` stays
+the encoder for systems without hardware support.
+
 ## Honest limits
 - C1 No sub-pixel motion and no deblocking: camera-like video needs more bits than with x264.
 - C3 Colour: BT.709 limited, signalled in the VUI; no gamma handling.

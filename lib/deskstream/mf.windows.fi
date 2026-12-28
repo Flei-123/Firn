@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/deskstream/mf.windows.fi -- what the H.264 encoder and decoder share of Media Foundation: attributes, media
+// types, samples, finding a transform (MFT) and pulling its output.
+import deskstream.fault
+import plat.com
+import std.rt
+
+export {
+    startup, set_u32, set_u64, set_guid, get_u32, get_u64, video_type, bytes_sample, texture_sample, take_bytes,
+    Candidates, find, candidate, find_free, name_of, message, pack, pull,
+    PULL_ERROR, PULL_EMPTY, PULL_BYTES, PULL_NEW_TYPE,
+    FORMAT_H264, FORMAT_NV12, MT_SUBTYPE, MT_FRAME_SIZE, MT_AVG_BITRATE, MT_PROFILE, MT_KEY_SPACING, MT_STRIDE,
+    MT_APERTURE, LOW_LATENCY, ASYNC, ASYNC_UNLOCK, CATEGORY_ENCODER, CATEGORY_DECODER, FIND_HARDWARE, FIND_SYNC,
+    MSG_FLUSH, MSG_SET_D3D_MANAGER, MSG_BEGIN, MSG_END, MSG_START_OF_STREAM, PROVIDES_SAMPLES,
+}
+
+const FORMAT_H264: str = "34363248-0000-0010-8000-00AA00389B71"
+const FORMAT_NV12: str = "3231564E-0000-0010-8000-00AA00389B71"
+const MAJOR_VIDEO: str = "73646976-0000-0010-8000-00AA00389B71"
+const MT_MAJOR: str = "48EBA18E-F8C9-4687-BF11-0A74C9F96A8F"
+const MT_SUBTYPE: str = "F7E34C9A-42E8-4714-B74B-CB29D72C35E5"
+const MT_FRAME_SIZE: str = "1652C33D-D6B2-4012-B834-72030849A37D"
+const MT_FRAME_RATE: str = "C459A2E8-3D2C-4E44-B132-FEE5156C7BB0"
+const MT_PIXEL_ASPECT: str = "C6376A1E-8D0A-4027-BE45-6D9A0AD39BB6"
+const MT_INTERLACE: str = "E2724BB8-E676-4806-B4B2-A8D6EFB44CCD"
+const MT_AVG_BITRATE: str = "20332624-FB0D-4D9E-BD0D-CBF6786C102E"
+const MT_PROFILE: str = "AD76A80B-2D5C-4E0B-B375-64E520137036"
+const MT_KEY_SPACING: str = "C16EB52B-73A1-476F-8D62-839D6A020652"
+const MT_STRIDE: str = "644B4E48-1E02-4516-B0EB-C01CA9D49AC6"
+const MT_APERTURE: str = "D7388766-18FE-48C6-A177-EE894867C8C4"
+const LOW_LATENCY: str = "9C27891A-ED7A-40E1-88E8-B22727A024EE"
+const ASYNC: str = "F81A699A-649A-497D-8C73-29F8FED6AD7A"
+const ASYNC_UNLOCK: str = "E5666D6B-3422-4EB6-A421-DA7DB1F8E207"
+const CLEAN_POINT: str = "9CDF01D8-A0F0-43BA-B077-EAA06CBD728A"
+const FRIENDLY_NAME: str = "314FFBAE-5B41-4C95-9C19-4E7D586FACE3"
+const CATEGORY_ENCODER: str = "F79EAC7D-E545-4387-BDEE-D647D7BDE42A"
+const CATEGORY_DECODER: str = "D6C02D4B-6833-45B4-971A-05A4B04BAB91"
+const IID_TRANSFORM: str = "BF94C121-5B05-4E6F-8000-BA598961414D"
+const IID_TEXTURE2D: str = "6F15AAF2-D208-4E89-9AB4-489535D34F9C"
+const IID_2D_BUFFER: str = "7DC9D5F9-9ED9-44EC-9BBF-0600BB589FBB"
+
+const MF_VERSION: u64 = 131184
+const STARTUP_NOSOCKET: u64 = 1
+const INTERLACE_PROGRESSIVE: u32 = 2
+const FIND_SYNC: u64 = 65 // MFT_ENUM_FLAG_SYNCMFT | SORTANDFILTER
+const FIND_HARDWARE: u64 = 68 // MFT_ENUM_FLAG_HARDWARE | SORTANDFILTER
+const PROVIDES_SAMPLES: u32 = 256 // MFT_OUTPUT_STREAM_PROVIDES_SAMPLES
+
+const MSG_FLUSH: u64 = 0
+const MSG_SET_D3D_MANAGER: u64 = 2
+const MSG_BEGIN: u64 = 268435456
+const MSG_END: u64 = 268435457
+const MSG_START_OF_STREAM: u64 = 268435459
+
+const E_NEED_MORE_INPUT: u32 = 3222105458
+const E_STREAM_CHANGE: u32 = 3222105441
+
+const PULL_ERROR: i32 = -1
+const PULL_EMPTY: i32 = 0
+const PULL_BYTES: i32 = 1
+const PULL_NEW_TYPE: i32 = 2 // the transform wants its output type set again
+
+// The answer of MFTEnumEx: `n` IMFActivate* at `list`.
+struct Candidates {
+    list: u64,
+    n: u32,
+}
+
+static mut G_STARTED: bool = false
+
+fn plat(name: str, argv: u64, n: u64) -> u64 { return com.gate(com.proc("mfplat.dll", name), argv, n) }
+
+// MFStartup once per process. False on Windows editions without the media feature pack.
+fn startup() -> bool {
+    if G_STARTED {
+        return true
+    }
+    unsafe {
+        var v: [u64; 2] = [MF_VERSION, STARTUP_NOSOCKET]
+        let r: u64 = plat("MFStartup", (&v[0]) as u64, 2)
+        G_STARTED = com.ok(r)
+        return G_STARTED || fault.fail("MFStartup", com.hresult(r))
+    }
+}
+
+// Media Foundation packs two 32-bit values (size, rate, ratio) into one u64.
+fn pack(a: u32, b: u32) -> u64 { return ((a as u64) << 32) | b as u64 }
+
+fn set_u32(attrs: u64, key: str, v: u32) -> u64 {
+    unsafe {
+        var k: [u8; 16] = [0; 16]
+        com.guid(key, (&k[0]) as u64)
+        return com.m2(attrs, 21, (&k[0]) as u64, v as u64)
+    }
+}
+
+fn set_u64(attrs: u64, key: str, v: u64) -> u64 {
+    unsafe {
+        var k: [u8; 16] = [0; 16]
+        com.guid(key, (&k[0]) as u64)
+        return com.m2(attrs, 22, (&k[0]) as u64, v)
+    }
+}
+
+fn set_guid(attrs: u64, key: str, v: str) -> u64 {
+    unsafe {
+        var k: [u8; 16] = [0; 16]
+        var g: [u8; 16] = [0; 16]
+        com.guid(key, (&k[0]) as u64)
+        com.guid(v, (&g[0]) as u64)
+        return com.m2(attrs, 24, (&k[0]) as u64, (&g[0]) as u64)
+    }
+}
+
+// The attribute, or `other` when it is not set.
+fn get_u32(attrs: u64, key: str, other: u32) -> u32 {
+    unsafe {
+        var k: [u8; 16] = [0; 16]
+        com.guid(key, (&k[0]) as u64)
+        var out: [u32; 1] = [0]
+        return if com.ok(com.m2(attrs, 7, (&k[0]) as u64, (&out[0]) as u64)) { out[0] } else { other }
+    }
+}
+
+fn get_u64(attrs: u64, key: str, other: u64) -> u64 {
+    unsafe {
+        var k: [u8; 16] = [0; 16]
+        com.guid(key, (&k[0]) as u64)
+        var out: [u64; 1] = [0]
+        return if com.ok(com.m2(attrs, 8, (&k[0]) as u64, (&out[0]) as u64)) { out[0] } else { other }
+    }
+}
+
+// An IMFMediaType for progressive video with square pixels; 0 = failed.
+fn video_type(format: str, w: u32, h: u32, fps: u32) -> u64 {
+    unsafe {
+        var t: [u64; 1] = [0]
+        var v: [u64; 1] = [(&t[0]) as u64]
+        if !com.ok(plat("MFCreateMediaType", (&v[0]) as u64, 1)) {
+            return 0
+        }
+        set_guid(t[0], MT_MAJOR, MAJOR_VIDEO)
+        set_guid(t[0], MT_SUBTYPE, format)
+        set_u64(t[0], MT_FRAME_SIZE, pack(w, h))
+        set_u64(t[0], MT_FRAME_RATE, pack(fps, 1))
+        set_u64(t[0], MT_PIXEL_ASPECT, pack(1, 1))
+        set_u32(t[0], MT_INTERLACE, INTERLACE_PROGRESSIVE)
+        return t[0]
+    }
+}
+
+// Wraps `buffer` (taken over) in an IMFSample.
+fn sample_of(buffer: u64) -> u64 {
+    unsafe {
+        var s: [u64; 1] = [0]
+        var v: [u64; 1] = [(&s[0]) as u64]
+        if buffer != 0 && com.ok(plat("MFCreateSample", (&v[0]) as u64, 1)) {
+            com.m1(s[0], 42, buffer) // AddBuffer
+        }
+        com.release(buffer)
+        return s[0]
+    }
+}
+
+// A sample with its own memory buffer of `n` octets, filled from `p` (0 = left empty for the transform to fill).
+fn bytes_sample(p: u64, n: usize) -> u64 {
+    unsafe {
+        var b: [u64; 1] = [0]
+        var v: [u64; 2] = [n as u64, (&b[0]) as u64]
+        if !com.ok(plat("MFCreateMemoryBuffer", (&v[0]) as u64, 2)) {
+            return 0
+        }
+        if p != 0 {
+            var at: [u64; 1] = [0]
+            if com.ok(com.m3(b[0], 3, (&at[0]) as u64, 0, 0)) { // Lock
+                rt.mem_copy(at[0], p, n)
+                com.m0(b[0], 4) // Unlock
+                com.m1(b[0], 6, n as u64) // SetCurrentLength
+            }
+        }
+        return sample_of(b[0])
+    }
+}
+
+// A sample around a texture: the encoder reads it in graphics memory.
+fn texture_sample(tex: u64) -> u64 {
+    unsafe {
+        var iid: [u8; 16] = [0; 16]
+        com.guid(IID_TEXTURE2D, (&iid[0]) as u64)
+        var b: [u64; 1] = [0]
+        var v: [u64; 5] = [(&iid[0]) as u64, tex, 0, 0, (&b[0]) as u64]
+        let r: u64 = plat("MFCreateDXGISurfaceBuffer", (&v[0]) as u64, 5)
+        if !com.ok(r) {
+            fault.fail("MFCreateDXGISurfaceBuffer", com.hresult(r))
+            return 0
+        }
+        // a surface buffer starts with length 0 and encoders drop empty buffers
+        let flat: u64 = com.query(b[0], IID_2D_BUFFER)
+        var len: [u32; 1] = [0]
+        if com.ok(com.m1(flat, 7, (&len[0]) as u64)) { // GetContiguousLength
+            com.m1(b[0], 6, len[0] as u64)
+        }
+        com.release(flat)
+        return sample_of(b[0])
+    }
+}
+
+// Copies the octets of `sample` into `out` (replacing what was there).
+fn take_bytes(sample: u64, out: *mut rt.Buf) -> bool {
+    unsafe {
+        rt.buf_clear(out)
+        var b: [u64; 1] = [0]
+        if !com.ok(com.m1(sample, 41, (&b[0]) as u64)) { // ConvertToContiguousBuffer
+            return false
+        }
+        var at: [u64; 1] = [0]
+        var n: [u32; 1] = [0]
+        let locked: bool = com.ok(com.m3(b[0], 3, (&at[0]) as u64, 0, (&n[0]) as u64))
+        if locked {
+            rt.buf_push_bytes(out, at[0], n[0] as usize)
+            com.m0(b[0], 4) // Unlock
+        }
+        com.release(b[0])
+        return locked
+    }
+}
+
+// The transforms of `category` that turn `from` into `to`, best first. Release with find_free.
+fn find(category: str, flags: u64, from: str, to: str) -> Candidates {
+    unsafe {
+        var c: Candidates = Candidates { list: 0, n: 0 }
+        var cat: [u8; 16] = [0; 16]
+        var in_info: [u8; 32] = [0; 32] // MFT_REGISTER_TYPE_INFO: major type, subtype
+        var out_info: [u8; 32] = [0; 32]
+        com.guid(category, (&cat[0]) as u64)
+        com.guid(MAJOR_VIDEO, (&in_info[0]) as u64)
+        com.guid(from, (&in_info[16]) as u64)
+        com.guid(MAJOR_VIDEO, (&out_info[0]) as u64)
+        com.guid(to, (&out_info[16]) as u64)
+        // Win64 passes the category GUID (16 octets by value) as a pointer to a copy
+        var v: [u64; 6] = [(&cat[0]) as u64, flags, (&in_info[0]) as u64, (&out_info[0]) as u64, (&c.list) as u64,
+            (&c.n) as u64]
+        plat("MFTEnumEx", (&v[0]) as u64, 6)
+        return c
+    }
+}
+
+// Candidate `i` as an IMFTransform*; 0 = it cannot be started here.
+fn candidate(c: *mut Candidates, i: u32) -> u64 {
+    unsafe {
+        var iid: [u8; 16] = [0; 16]
+        com.guid(IID_TRANSFORM, (&iid[0]) as u64)
+        var t: [u64; 1] = [0]
+        let r: u64 = com.m2(rt.ld64((*c).list, i as usize), 33, (&iid[0]) as u64, (&t[0]) as u64)
+        if !com.ok(r) {
+            fault.fail("ActivateObject", com.hresult(r))
+            return 0
+        }
+        return t[0]
+    }
+}
+
+fn find_free(c: *mut Candidates) {
+    unsafe {
+        var i: u32 = 0
+        while i < (*c).n {
+            com.release(rt.ld64((*c).list, i as usize))
+            i = i + 1
+        }
+        com.task_free((*c).list)
+        *c = Candidates { list: 0, n: 0 }
+    }
+}
+
+// The product name of candidate `i` ("NVIDIA H.264 Encoder MFT") as ASCII, 0 terminated, at most `cap` octets.
+fn name_of(c: *mut Candidates, i: u32, out: *mut u8, cap: usize) {
+    unsafe {
+        var key: [u8; 16] = [0; 16]
+        com.guid(FRIENDLY_NAME, (&key[0]) as u64)
+        var s: [u64; 1] = [0]
+        var n: [u32; 1] = [0]
+        let a: u64 = rt.ld64((*c).list, i as usize)
+        com.m3(a, 13, (&key[0]) as u64, (&s[0]) as u64, (&n[0]) as u64) // GetAllocatedString
+        var k: usize = 0
+        while k < n[0] as usize && k + 1 < cap {
+            let ch: u16 = rt.ld16(s[0], k)
+            *(out + k) = if ch < 127 { ch as u8 } else { 63 as u8 }
+            k = k + 1
+        }
+        *(out + k) = 0 as u8
+        com.task_free(s[0])
+    }
+}
+
+fn message(t: u64, msg: u64, param: u64) -> u64 { return com.m2(t, 23, msg, param) }
+
+// One ProcessOutput. `size` = the buffer to offer, 0 when the transform brings its own samples.
+fn pull(t: u64, size: usize, out: *mut rt.Buf, key: *mut bool) -> i32 {
+    unsafe {
+        // MFT_OUTPUT_DATA_BUFFER: stream id u32, pSample @8, status u32 @16, pEvents @24
+        var db: [u64; 4] = [0, if size > 0 { bytes_sample(0, size) } else { 0 }, 0, 0]
+        var status: [u32; 1] = [0]
+        let r: u64 = com.m4(t, 25, 0, 1, (&db[0]) as u64, (&status[0]) as u64)
+        com.release(db[3])
+        var got: i32 = PULL_EMPTY
+        if com.ok(r) && db[1] != 0 {
+            *key = get_u32(db[1], CLEAN_POINT, 0) == 1
+            if take_bytes(db[1], out) && rt.buf_len(out) > 0 {
+                got = PULL_BYTES
+            }
+        } else if com.hresult(r) == E_STREAM_CHANGE {
+            got = PULL_NEW_TYPE
+        } else if !com.ok(r) && com.hresult(r) != E_NEED_MORE_INPUT {
+            fault.fail("ProcessOutput", com.hresult(r))
+            got = PULL_ERROR
+        }
+        com.release(db[1])
+        return got
+    }
+}

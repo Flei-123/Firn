@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/deskstream/d3d.windows.fi -- the few Direct3D 11 calls the stream needs: device, 2D textures, copies, read back.
+import deskstream.fault
+import plat.com
+import std.rt
+
+export {
+    Gpu, gpu_none, gpu_open, gpu_close, texture, copy, copy_box, read_nv12,
+    FORMAT_BGRA, FORMAT_NV12, BIND_SHADER_RESOURCE, BIND_RENDER_TARGET,
+}
+
+const FORMAT_BGRA: u32 = 87 // DXGI_FORMAT_B8G8R8A8_UNORM
+const FORMAT_NV12: u32 = 103
+const BIND_SHADER_RESOURCE: u32 = 8
+const BIND_RENDER_TARGET: u32 = 32
+const USAGE_DEFAULT: u32 = 0
+const USAGE_STAGING: u32 = 3
+const CPU_ACCESS_READ: u32 = 131072
+const MAP_READ: u64 = 1
+
+const CREATE_BGRA_AND_VIDEO: u64 = 2080 // D3D11_CREATE_DEVICE_BGRA_SUPPORT | _VIDEO_SUPPORT
+const DRIVER_TYPE_UNKNOWN: u64 = 0 // required together with an explicit adapter
+const FEATURE_LEVEL_11_0: u32 = 45056
+const FEATURE_LEVEL_10_0: u32 = 40960
+const SDK_VERSION: u64 = 7
+const IID_MULTITHREAD: str = "9B7E4E00-342C-4106-A19F-4F2704F689F0"
+
+struct Gpu {
+    dev: u64, // ID3D11Device*
+    ctx: u64, // ID3D11DeviceContext* (immediate)
+}
+
+fn gpu_none() -> Gpu { return Gpu { dev: 0, ctx: 0 } }
+
+// A device on `adapter` (IDXGIAdapter1*) that can run the video processor.
+fn gpu_open(g: *mut Gpu, adapter: u64) -> bool {
+    unsafe {
+        var levels: [u32; 2] = [FEATURE_LEVEL_11_0, FEATURE_LEVEL_10_0]
+        var out: [u64; 2] = [0, 0]
+        var v: [u64; 10] = [adapter, DRIVER_TYPE_UNKNOWN, 0, CREATE_BGRA_AND_VIDEO, (&levels[0]) as u64, 2,
+            SDK_VERSION, (&out[0]) as u64, 0, (&out[1]) as u64]
+        let r: u64 = com.gate(com.proc("d3d11.dll", "D3D11CreateDevice"), (&v[0]) as u64, 10)
+        if !com.ok(r) || out[0] == 0 {
+            return fault.fail("D3D11CreateDevice", com.hresult(r))
+        }
+        (*g).dev = out[0]
+        (*g).ctx = out[1]
+        protect(out[1])
+        return true
+    }
+}
+
+// Media Foundation calls the driver from its own threads: without this the capture and the encoder race on the
+// immediate context (garbage pictures, driver crashes).
+fn protect(ctx: u64) {
+    let mt: u64 = com.query(ctx, IID_MULTITHREAD)
+    com.m1(mt, 5, 1) // SetMultithreadProtected
+    com.release(mt)
+}
+
+fn gpu_close(g: *mut Gpu) {
+    unsafe {
+        com.release((*g).ctx)
+        com.release((*g).dev)
+        *g = gpu_none()
+    }
+}
+
+fn texture_with(g: *mut Gpu, w: u32, h: u32, format: u32, usage: u32, bind: u32, cpu: u32) -> u64 {
+    unsafe {
+        // D3D11_TEXTURE2D_DESC: size, 1 mip, 1 slice, format, 1 sample, usage, bind, cpu access, misc
+        var desc: [u32; 11] = [w, h, 1, 1, format, 1, 0, usage, bind, cpu, 0]
+        var out: [u64; 1] = [0]
+        let r: u64 = com.m3((*g).dev, 5, (&desc[0]) as u64, 0, (&out[0]) as u64) // CreateTexture2D
+        if !com.ok(r) {
+            fault.fail("CreateTexture2D", com.hresult(r))
+            return 0
+        }
+        return out[0]
+    }
+}
+
+// A texture in graphics memory; 0 = failed.
+fn texture(g: *mut Gpu, w: u32, h: u32, format: u32, bind: u32) -> u64 {
+    return texture_with(g, w, h, format, USAGE_DEFAULT, bind, 0)
+}
+
+fn copy(g: *mut Gpu, dst: u64, src: u64) {
+    unsafe { com.m2((*g).ctx, 47, dst, src) } // CopyResource
+}
+
+// Copies the rectangle [l,r) x [t,b) to the same place of `dst`.
+fn copy_box(g: *mut Gpu, dst: u64, src: u64, l: u32, t: u32, r: u32, b: u32) {
+    unsafe {
+        var area: [u32; 6] = [l, t, 0, r, b, 1] // D3D11_BOX: left top front right bottom back
+        var v: [u64; 9] = [(*g).ctx, dst, 0, l as u64, t as u64, 0, src, 0, (&area[0]) as u64]
+        com.invoke((*g).ctx, 46, (&v[0]) as u64, 9) // CopySubresourceRegion
+    }
+}
+
+// Reads an NV12 texture into `out`, packed (stride = w): w*h luma octets, then w*h/2 of interleaved chroma.
+fn read_nv12(g: *mut Gpu, tex: u64, w: u32, h: u32, out: u64) -> bool {
+    unsafe {
+        let stage: u64 = texture_with(g, w, h, FORMAT_NV12, USAGE_STAGING, 0, CPU_ACCESS_READ)
+        if stage == 0 {
+            return false
+        }
+        copy(g, stage, tex)
+        var map: [u64; 2] = [0, 0] // D3D11_MAPPED_SUBRESOURCE: pData, RowPitch u32, DepthPitch u32
+        let r: u64 = com.m5((*g).ctx, 14, stage, 0, MAP_READ, 0, (&map[0]) as u64)
+        if !com.ok(r) {
+            com.release(stage)
+            return fault.fail("Map", com.hresult(r))
+        }
+        let pitch: u64 = map[1] & 4294967295
+        let rows: u64 = (h + h / 2) as u64
+        var y: u64 = 0
+        while y < rows {
+            rt.mem_copy(out + y * w as u64, map[0] + y * pitch, w as usize)
+            y = y + 1
+        }
+        com.m2((*g).ctx, 15, stage, 0) // Unmap
+        com.release(stage)
+        return true
+    }
+}

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import std.rt
+import std.simd
 
-export { yuv420_to_rgba }
+export { yuv420_to_rgba, nv12_to_rgba }
 
 fn clamp8(v: i32) -> u8 {
     if v < 0 {
@@ -43,6 +44,79 @@ fn yuv420_to_rgba(y: u64, u: u64, v: u64, stride_y: usize, stride_c: usize, w: u
         var x: usize = 0
         while x < w {
             var c: Chroma = chroma((rt.ld8(up, x / 2) as i32) - 128, (rt.ld8(vp, x / 2) as i32) - 128, matrix)
+            rt.st32(op, x, pixel(rt.ld8(yp, x), &c))
+            if x + 1 < w {
+                rt.st32(op, x + 1, pixel(rt.ld8(yp, x + 1), &c))
+            }
+            x = x + 2
+        }
+        row = row + 1
+    }
+}
+
+const WHITE_LUMA: i32 = 298 // 255/219 in 8.8 fixed point
+const BIAS: u32 = 4096 // keeps the sums positive: __v128_shr32 is a logical shift
+
+// The chroma factors of `chroma` and the constants of one row, four lanes each.
+struct Lanes { cr: v128, cgu: v128, cgv: v128, cb: v128, luma: v128, base: v128, bias: v128 }
+
+fn lanes(matrix: i32) -> Lanes {
+    // base = rounding + BIAS after the shift - the black level of 16
+    let base: u32 = 128 + (BIAS << 8) - (16 * WHITE_LUMA) as u32
+    let hd: bool = matrix == 1
+    return Lanes { cr: simd.splat_u32(if hd { 459 } else { 409 }), cgu: simd.splat_u32(if hd { 55 } else { 100 }),
+        cgv: simd.splat_u32(if hd { 136 } else { 208 }), cb: simd.splat_u32(if hd { 541 } else { 516 }),
+        luma: simd.splat_u32(WHITE_LUMA as u32), base: simd.splat_u32(base), bias: simd.splat_u32(BIAS | (BIAS << 16)) }
+}
+
+// Eight pixels of one colour: luma terms plus the chroma terms of four pairs, shifted, clamped to 0..255.
+fn channel(lo: v128, hi: v128, pairs: v128, bias: v128) -> v128 {
+    let a: v128 = __v128_shr32(__v128_add32(lo, __v128_unpacklo32(pairs, pairs)), 8)
+    let b: v128 = __v128_shr32(__v128_add32(hi, __v128_unpackhi32(pairs, pairs)), 8)
+    let words: v128 = __v128_sub16(__v128_packs32(a, b), bias)
+    return __v128_packus16(words, words)
+}
+
+// Same result as `pixel`, eight at a time; returns how many pixels are done (a multiple of 8).
+fn nv12_row(yp: u64, cp: u64, op: u64, w: usize, k: *Lanes) -> usize {
+    unsafe {
+        let zero: v128 = __v128_zero()
+        let low16: v128 = simd.splat_u32(65535)
+        let centre: v128 = simd.splat_u32(128)
+        let opaque: v128 = simd.splat_u32(4294967295)
+        var x: usize = 0
+        while x + 8 <= w {
+            let y: v128 = __v128_unpacklo8(__v128_from_u64(rt.ld64(yp + x as u64, 0), 0), zero)
+            let lo: v128 = __v128_add32(__v128_mullo32(__v128_unpacklo16(y, zero), (*k).luma), (*k).base)
+            let hi: v128 = __v128_add32(__v128_mullo32(__v128_unpackhi16(y, zero), (*k).luma), (*k).base)
+            let c: v128 = __v128_unpacklo8(__v128_from_u64(rt.ld64(cp + x as u64, 0), 0), zero)
+            let cu: v128 = __v128_sub32(__v128_and(c, low16), centre)
+            let cv: v128 = __v128_sub32(__v128_shr32(c, 16), centre)
+            let green: v128 = __v128_add32(__v128_mullo32(cu, (*k).cgu), __v128_mullo32(cv, (*k).cgv))
+            let r: v128 = channel(lo, hi, __v128_mullo32(cv, (*k).cr), (*k).bias)
+            let g: v128 = channel(lo, hi, __v128_sub32(zero, green), (*k).bias)
+            let b: v128 = channel(lo, hi, __v128_mullo32(cu, (*k).cb), (*k).bias)
+            let rg: v128 = __v128_unpacklo8(r, g)
+            let ba: v128 = __v128_unpacklo8(b, opaque)
+            simd.st(op + (x * 4) as u64, __v128_unpacklo16(rg, ba))
+            simd.st(op + (x * 4 + 16) as u64, __v128_unpackhi16(rg, ba))
+            x = x + 8
+        }
+        return x
+    }
+}
+
+// NV12: one luma plane and one plane of interleaved Cb, Cr at half size, both with `stride` octets per row.
+fn nv12_to_rgba(y: u64, uv: u64, stride: usize, w: usize, h: usize, matrix: i32, out: u64) {
+    var k: Lanes = lanes(matrix)
+    var row: usize = 0
+    while row < h {
+        let yp: u64 = y + (row * stride) as u64
+        let cp: u64 = uv + ((row / 2) * stride) as u64
+        let op: u64 = out + (row * w * 4) as u64
+        var x: usize = nv12_row(yp, cp, op, w, &k)
+        while x < w {
+            var c: Chroma = chroma((rt.ld8(cp, x) as i32) - 128, (rt.ld8(cp, x + 1) as i32) - 128, matrix)
             rt.st32(op, x, pixel(rt.ld8(yp, x), &c))
             if x + 1 < w {
                 rt.st32(op, x + 1, pixel(rt.ld8(yp, x + 1), &c))
