@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Reads the finished assembler text: the functions, how each keeps its frame,
+//! Reads the finished assembler text of one function: how it keeps its frame,
 //! and every place a panic can stand in or run through.
 
+use crate::fncache::wire::{wire_enum, wire_struct};
 use crate::target::Arch;
 
 /// Position of a site, as `.loc` (x86-64) or the call marker (AArch64) say it.
@@ -25,17 +26,44 @@ pub(super) enum Kind {
 }
 
 pub(super) struct Site {
-    pub(super) line: usize,
+    /// The line of the text, without its newline.
+    pub(super) from: usize,
+    pub(super) to: usize,
     pub(super) pos: Pos,
     pub(super) kind: Kind,
 }
 
-pub(super) struct Function {
-    pub(super) label: String,
+/// What the stack table needs from the text of one function.
+#[derive(Default)]
+pub(crate) struct Function {
+    /// Where the line of the label starts.
+    pub(super) start: usize,
     /// 0 = frame pointer chain; `n` = no frame, the return address is at
     /// `[sp + 8 * (n - 1)]` (AArch64: in the link register, `n` = 1).
     pub(super) frame: u32,
     pub(super) sites: Vec<Site>,
+}
+
+wire_struct!(Pos { file, line, inl });
+wire_enum!(Kind { 0 => Panic, 1 => Trace, 2 => Direct(target), 3 => Indirect });
+wire_struct!(Site { from, to, pos, kind });
+wire_struct!(Function { start, frame, sites });
+
+impl Function {
+    /// The text was changed: `moved` gives the new place of an old offset and
+    /// is asked in ascending order.
+    pub(crate) fn follow(&mut self, mut moved: impl FnMut(usize) -> usize) {
+        self.start = moved(self.start);
+        for site in &mut self.sites {
+            site.from = moved(site.from);
+            site.to = moved(site.to);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lines<'a>(&self, text: &'a str) -> Vec<&'a str> {
+        self.sites.iter().map(|s| &text[s.from..s.to]).collect()
+    }
 }
 
 pub(super) struct Symbols {
@@ -45,31 +73,26 @@ pub(super) struct Symbols {
     pub(super) thread_entry: String,
 }
 
-/// The functions that start in `range`; site lines are indices into `lines`.
-pub(super) fn scan(
-    lines: &[&str],
-    range: std::ops::Range<usize>,
-    arch: Arch,
-    syms: &Symbols,
-    is_function: &dyn Fn(&str) -> bool,
-) -> Vec<Function> {
-    let mut out: Vec<Function> = Vec::new();
+/// Reads the text of the function `label`.
+pub(super) fn scan(text: &str, label: &str, arch: Arch, syms: &Symbols) -> Function {
+    let mut f = Function::default();
     let mut pos = Pos::default();
-    for (i, line) in lines.iter().enumerate().take(range.end).skip(range.start) {
-        let t = line.trim();
-        if let Some(label) = t.strip_suffix(':').filter(|l| is_function(l)) {
+    let mut next = 0;
+    for line in text.split_inclusive('\n') {
+        let from = next;
+        next += line.len();
+        let t = line.trim_ascii();
+        if t.strip_suffix(':') == Some(label) {
             pos = Pos::default();
-            out.push(Function { label: label.to_string(), frame: frame_of(&lines[i + 1..], arch), sites: Vec::new() });
+            f = Function { start: from, frame: frame_of(&text[next..], arch), sites: Vec::new() };
         } else if let Some(rest) = t.strip_prefix(".loc ") {
             pos = parse_loc(rest);
         } else if let Some(kind) = classify(t, arch, syms) {
-            if let Some(f) = out.last_mut() {
-                let pos = marker(t).unwrap_or(pos);
-                f.sites.push(Site { line: i, pos, kind });
-            }
+            let to = from + line.trim_end_matches(['\n', '\r']).len();
+            f.sites.push(Site { from, to, pos: marker(t).unwrap_or(pos), kind });
         }
     }
-    out
+    f
 }
 
 /// `file line col [discriminator chain]`
@@ -88,11 +111,11 @@ fn marker(line: &str) -> Option<Pos> {
     Some(Pos { file: n.next()?, line: n.next()?, inl: n.next()? })
 }
 
-fn instructions<'a>(lines: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
-    lines.iter().map(|l| l.trim()).filter(|t| !(t.is_empty() || t.starts_with(".loc ") || t.starts_with('#') || t.starts_with("//")))
+fn instructions(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(str::trim_ascii).filter(|t| !(t.is_empty() || t.starts_with(".loc ") || t.starts_with('#') || t.starts_with("//")))
 }
 
-fn frame_of(body: &[&str], arch: Arch) -> u32 {
+fn frame_of(body: &str, arch: Arch) -> u32 {
     let mut code = instructions(body);
     let first = code.next().unwrap_or("");
     if arch == Arch::Aarch64 {
@@ -105,26 +128,31 @@ fn frame_of(body: &[&str], arch: Arch) -> u32 {
 }
 
 fn classify(t: &str, arch: Arch, syms: &Symbols) -> Option<Kind> {
-    let (call, jump) = if arch == Arch::Aarch64 { ("bl ", "b ") } else { ("call ", "jmp ") };
-    let entries = [crate::panic_rt::TRAMPOLINE, crate::panic_rt::TRAMPOLINE_INDEX];
-    let t = t.split(" #").next()?.split(" //").next()?.trim_end();
-    if t.strip_prefix(jump).is_some_and(|x| entries.contains(&x)) {
-        return Some(Kind::Panic);
+    let a64 = arch == Arch::Aarch64;
+    let (call, jump) = if a64 { ("bl ", "b ") } else { ("call ", "jmp ") };
+    if let Some(target) = t.strip_prefix(jump) {
+        let entries = [crate::panic_rt::TRAMPOLINE, crate::panic_rt::TRAMPOLINE_INDEX];
+        return entries.contains(&without_comment(target)).then_some(Kind::Panic);
     }
-    if arch == Arch::Aarch64 && t.starts_with("blr ") {
+    if a64 && t.starts_with("blr ") {
         return Some(Kind::Indirect);
     }
-    let target = t.strip_prefix(call)?;
+    let target = without_comment(t.strip_prefix(call)?);
     if target.starts_with(".L") || target == syms.thread_entry {
         return None;
     }
     if target == syms.trace {
         return Some(Kind::Trace);
     }
-    if arch != Arch::Aarch64 && (target.contains('[') || is_x86_register(target)) {
+    if !a64 && (target.contains('[') || is_x86_register(target)) {
         return Some(Kind::Indirect);
     }
     Some(Kind::Direct(target.to_string()))
+}
+
+fn without_comment(operand: &str) -> &str {
+    let end = [" #", " //"].iter().filter_map(|c| operand.find(c)).min().unwrap_or(operand.len());
+    operand[..end].trim_end()
 }
 
 fn is_x86_register(t: &str) -> bool {
@@ -143,22 +171,23 @@ mod tests {
 
     #[test]
     fn frames_and_sites_of_both_kinds_of_function() {
-        let asm = "f:\n    push rbp\n    mov rbp, rsp\n    .loc 1 4 2 discriminator 3\n    call g\n    jmp .Lpanic_index\n\
-                   g:\n    push rax\n    push rbx\n.Lg__bb0:\n    call rax\n    call .Llocal\n    call _F0.__thread_entry\n";
-        let lines: Vec<&str> = asm.lines().collect();
-        let fs = scan(&lines, 0..lines.len(), Arch::X86_64, &syms(), &|l| l == "f" || l == "g");
-        assert_eq!((fs[0].frame, fs[1].frame), (0, 3));
-        assert_eq!(fs[0].sites[0].kind, Kind::Direct("g".to_string()));
-        assert_eq!((&fs[0].sites[1].kind, fs[0].sites[1].pos), (&Kind::Panic, Pos { file: 1, line: 4, inl: 3 }));
-        assert_eq!(fs[1].sites.len(), 1);
-        assert_eq!(fs[1].sites[0].kind, Kind::Indirect);
+        let framed = "f:\n    push rbp\n    mov rbp, rsp\n    .loc 1 4 2 discriminator 3\n    call g\n    jmp .Lpanic_index\n";
+        let f = scan(framed, "f", Arch::X86_64, &syms());
+        assert_eq!((f.start, f.frame), (0, 0));
+        assert_eq!(f.sites[0].kind, Kind::Direct("g".to_string()));
+        assert_eq!(&framed[f.sites[0].from..f.sites[0].to], "    call g");
+        assert_eq!((&f.sites[1].kind, f.sites[1].pos), (&Kind::Panic, Pos { file: 1, line: 4, inl: 3 }));
+
+        let bare = ".globl g\ng:\n    push rax\n    push rbx\n.Lg__bb0:\n    call rax\n    call .Llocal\n    call _F0.__thread_entry\n";
+        let g = scan(bare, "g", Arch::X86_64, &syms());
+        assert_eq!((g.start, g.frame), (9, 3));
+        assert_eq!(g.sites.len(), 1);
+        assert_eq!(g.sites[0].kind, Kind::Indirect);
     }
 
     #[test]
     fn an_aarch64_call_carries_its_position() {
-        let asm = "f:\n    ret\n    blr x9 // @2 7 0\n";
-        let lines: Vec<&str> = asm.lines().collect();
-        let fs = scan(&lines, 0..lines.len(), Arch::Aarch64, &syms(), &|l| l == "f");
-        assert_eq!((fs[0].frame, fs[0].sites[0].pos), (1, Pos { file: 2, line: 7, inl: 0 }));
+        let f = scan("f:\n    ret\n    blr x9 // @2 7 0\n", "f", Arch::Aarch64, &syms());
+        assert_eq!((f.frame, f.sites[0].pos), (1, Pos { file: 2, line: 7, inl: 0 }));
     }
 }

@@ -31,6 +31,8 @@ const WORKER_STACK: usize = 128 << 20;
 
 pub(crate) struct Emitted {
     pub(crate) text: String,
+    /// The sites of the stack table in `text`.
+    pub(crate) stack: crate::panic_stack::Function,
     pub(crate) debug_funcs: Vec<FnInfo>,
 }
 
@@ -110,6 +112,12 @@ pub(crate) fn enabled(nfuncs: usize) -> bool {
         && (crate::parfn::threads_from("FIRN_CODEGEN_THREADS") > 1 || crate::fncache::is_open())
 }
 
+/// Does `emit_all` take functions that still have phis? With the function
+/// cache only the functions that changed need theirs resolved.
+pub(crate) fn resolves_phis(nfuncs: usize) -> bool {
+    enabled(nfuncs) && Memo::prepare(false).is_some()
+}
+
 fn run_ordered<T, R, F>(items: Vec<T>, order: &[usize], ctx: Option<&Ctx>, work: F) -> Vec<R>
 where
     T: Send,
@@ -177,22 +185,25 @@ wire_struct!(Effects { pool, msgs, index_used, sites, cpuid });
 impl Wire for Local {
     fn put(&self, out: &mut Vec<u8>) {
         self.emitted.text.put(out);
+        self.emitted.stack.put(out);
         self.fx.put(out);
     }
     fn get(r: &mut Reader) -> Option<Local> {
-        let text = String::get(r)?;
-        Some(Local { emitted: Emitted { text, debug_funcs: Vec::new() }, fx: Effects::get(r)? })
+        let (text, stack) = (Wire::get(r)?, Wire::get(r)?);
+        Some(Local { emitted: Emitted { text, stack, debug_funcs: Vec::new() }, fx: Effects::get(r)? })
     }
 }
 
 fn emit_one(f: &Func, fsec: bool) -> Result<Local, String> {
+    let f = &*crate::phi::eliminated(f)?;
     Effects::begin();
     let mut e = Emitter::fresh();
     if fsec {
         e.raw(&format!(".section .text.{},\"ax\",@progbits", codegen_x86::label(&f.name)));
     }
     codegen_x86::emit_func(&mut e, f)?;
-    Ok(Local { emitted: Emitted { text: e.out, debug_funcs: e.debug_funcs }, fx: Effects::collect() })
+    let stack = crate::panic_stack::read(&e.out, f, crate::target::Arch::X86_64);
+    Ok(Local { emitted: Emitted { text: e.out, stack, debug_funcs: e.debug_funcs }, fx: Effects::collect() })
 }
 
 struct Shift {
@@ -221,7 +232,24 @@ const PREFIXES: [(&str, u8); 7] = [
     ("cpuid_no7_", 3),
 ];
 
-fn relocate(text: &str, shift: &Shift) -> String {
+/// Gives the numbers of one function their place in the whole program.
+fn relocate(from: Emitted, shift: &Shift) -> Emitted {
+    let Emitted { text, mut stack, debug_funcs } = from;
+    // (old end, new end) of every number that changed its length
+    let mut resized: Vec<(usize, usize)> = Vec::new();
+    let text = renumber(&text, shift, &mut resized);
+    let (mut next, mut last) = (0, (0, 0));
+    stack.follow(|at| {
+        while resized.get(next).is_some_and(|r| r.0 <= at) {
+            last = resized[next];
+            next += 1;
+        }
+        at - last.0 + last.1
+    });
+    Emitted { text, stack, debug_funcs }
+}
+
+fn renumber(text: &str, shift: &Shift, resized: &mut Vec<(usize, usize)>) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 64);
     let mut last = 0usize;
     let mut from = 0usize;
@@ -246,8 +274,12 @@ fn relocate(text: &str, shift: &Shift) -> String {
         };
         let Some(new) = new else { continue };
         out.push_str(&text[last..digits_at]);
+        let start = out.len();
         out.push_str(&new.to_string());
         last = digits_at + len;
+        if out.len() - start != len {
+            resized.push((last, out.len()));
+        }
         from = last;
     }
     out.push_str(&text[last..]);
@@ -303,25 +335,22 @@ pub(crate) fn emit_all(funcs: &[&Func], fsec: bool, pre: Vec<Option<Effects>>) -
     crate::simd::labels_set(cpuid);
     let t_maps = clock.elapsed();
 
-    let mut pending: Vec<(usize, String, Shift)> = Vec::new();
-    let mut texts: Vec<Option<String>> = Vec::with_capacity(locals.len());
-    let mut debug: Vec<Vec<FnInfo>> = Vec::with_capacity(locals.len());
+    let mut done: Vec<Option<Emitted>> = Vec::with_capacity(locals.len());
+    let mut pending: Vec<(usize, Emitted, Shift)> = Vec::new();
     for (i, (l, s)) in locals.into_iter().zip(shifts).enumerate() {
-        debug.push(l.emitted.debug_funcs);
         if s.is_identity() {
-            texts.push(Some(l.emitted.text));
+            done.push(Some(l.emitted));
         } else {
-            texts.push(None);
-            pending.push((i, l.emitted.text, s));
+            done.push(None);
+            pending.push((i, l.emitted, s));
         }
     }
     if !pending.is_empty() {
         let mut order: Vec<usize> = (0..pending.len()).collect();
-        order.sort_by(|&a, &b| pending[b].1.len().cmp(&pending[a].1.len()).then(a.cmp(&b)));
-        let idx: Vec<usize> = pending.iter().map(|p| p.0).collect();
-        let done = run_ordered(pending, &order, None, |(_, text, shift)| relocate(&text, &shift));
-        for (i, t) in idx.into_iter().zip(done) {
-            texts[i] = Some(t);
+        order.sort_by(|&a, &b| pending[b].1.text.len().cmp(&pending[a].1.text.len()).then(a.cmp(&b)));
+        let moved = run_ordered(pending, &order, None, |(i, emitted, shift)| (i, relocate(emitted, &shift)));
+        for (i, emitted) in moved {
+            done[i] = Some(emitted);
         }
     }
     if timings {
@@ -332,9 +361,24 @@ pub(crate) fn emit_all(funcs: &[&Func], fsec: bool, pre: Vec<Option<Effects>>) -
             (clock.elapsed() - t_maps).as_secs_f64() * 1e3
         );
     }
-    Ok(texts
-        .into_iter()
-        .zip(debug)
-        .map(|(t, d)| Emitted { text: t.unwrap(), debug_funcs: d })
-        .collect())
+    Ok(done.into_iter().flatten().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fir::FTy;
+
+    #[test]
+    fn the_sites_of_the_stack_table_move_with_the_numbers() {
+        let text = "f:\n    push rbp\n    mov rbp, rsp\n    lea rdi, [rip+.Lpanicmsg0]\n    call g\n.Lmcpy_big9:\n    call h\n";
+        let f = Func::new("f", vec![], FTy::Void);
+        crate::checkmode::set_checked(true);
+        let stack = crate::panic_stack::read(text, &f, crate::target::Arch::X86_64);
+        let emitted = Emitted { text: text.to_string(), stack, debug_funcs: Vec::new() };
+        let shift = Shift { pool: vec![], msgs: vec![1234], sites: 5, cpuid: 0 };
+        let moved = relocate(emitted, &shift);
+        assert!(moved.text.contains(".Lpanicmsg1234") && moved.text.contains(".Lmcpy_big14:"));
+        assert_eq!(moved.stack.lines(&moved.text), ["    call g", "    call h"]);
+    }
 }

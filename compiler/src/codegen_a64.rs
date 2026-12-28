@@ -1110,15 +1110,17 @@ pub fn emit(m: &Module) -> Result<String, String> {
     // r845: which functions can never reach a safepoint (the register allocation may keep values in x25-x28 across
     // a call of them).
     regalloc_a64::compute_silent(m);
-    let code_start = e.out.len();
-    let mut stack_bodies = crate::panic_stack::Bodies::default();
+    let arch = crate::target::Arch::Aarch64;
+    let start = e.out.len();
+    let mut ends: Vec<usize> = Vec::with_capacity(m.funcs.len());
     for f in &m.funcs {
-        stack_bodies.add(f);
+        // into the common text: its length numbers the local labels
         emit_func(&mut e, f)?;
+        ends.push(e.out.len());
     }
-    let mut code = e.out.split_off(code_start);
-    let stack = crate::panic_stack::apply(&mut code, &stack_bodies, crate::target::Arch::Aarch64);
-    e.out.push_str(&code);
+    let code = crate::panic_stack::split(&mut e.out, start, &ends, m.funcs.iter().collect(), arch);
+    let stack = crate::panic_stack::write(&mut e.out, &code, arch);
+    drop(code);
     // The data blocks are machine independent (`.quad` labels and numbers);
     // only the alignment directive means something different in the two
     // ports of GNU as, and `target::align` answers that.

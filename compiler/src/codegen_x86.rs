@@ -478,41 +478,39 @@ pub fn emit(m: &Module) -> Result<String, String> {
         }
     }
     let mut counts = (0usize, 0usize, 0usize);
-    // Everything from here to the end of the functions is rewritten for the
-    // stack table (`panic_stack/`).
-    let code_start = e.out.len();
-    let mut stack_bodies = crate::panic_stack::Bodies::default();
+    let mut code: Vec<crate::panic_stack::Code>;
+    let mut chosen: Vec<Option<Func>> = (0..m.funcs.len()).map(|_| None).collect();
     if crate::parcodegen::enabled(m.funcs.len()) {
         let weights: Vec<usize> = tasks.iter().map(|(i, _, _)| crate::parfn::weight(&m.funcs[*i])).collect();
         let mut pre: Vec<Option<crate::parcodegen::Effects>> = (0..m.funcs.len()).map(|_| None).collect();
-        let mut chosen: Vec<Option<Func>> = (0..m.funcs.len()).map(|_| None).collect();
         let done = crate::parcodegen::map_owned(tasks, weights, |(i, orig, mid)| (i, pick_body(&m.funcs[i], orig, mid)));
         for ((i, pick), fx) in done {
             pre[i] = Some(fx);
-            chosen[i] = apply_pick(&m.funcs[i], pick, budget_dbg, &mut counts);
+            chosen[i] = apply_pick(&m.funcs[i], pick?, budget_dbg, &mut counts);
         }
         clk.mark("cg select bodies");
         let bodies: Vec<&Func> = m.funcs.iter().zip(&chosen).map(|(f, c)| c.as_ref().unwrap_or(f)).collect();
-        bodies.iter().for_each(|f| stack_bodies.add(f));
-        for out in crate::parcodegen::emit_all(&bodies, fsec, pre)? {
-            e.out.push_str(&out.text);
+        code = Vec::with_capacity(bodies.len());
+        for (func, out) in bodies.iter().zip(crate::parcodegen::emit_all(&bodies, fsec, pre)?) {
+            code.push(crate::panic_stack::Code { func, text: out.text, stack: out.stack });
             e.debug_funcs.extend(out.debug_funcs);
         }
     } else {
-        let mut pending: crate::fx::HashMap<usize, (Func, Option<Func>)> =
-            tasks.into_iter().map(|(i, orig, mid)| (i, (orig, mid))).collect();
+        let mut tasks = tasks.into_iter().peekable();
+        let start = e.out.len();
+        let mut ends: Vec<usize> = Vec::with_capacity(m.funcs.len());
         for (i, f) in m.funcs.iter().enumerate() {
             if fsec {
                 e.raw(&format!(".section .text.{},\"ax\",@progbits", label(&f.name)));
             }
-            let chosen = match pending.remove(&i) {
-                Some((orig, mid)) => apply_pick(f, pick_body(f, orig, mid), budget_dbg, &mut counts),
-                None => None,
-            };
-            let body = chosen.as_ref().unwrap_or(f);
-            stack_bodies.add(body);
-            emit_func(&mut e, body)?;
+            if let Some((_, orig, mid)) = tasks.next_if(|t| t.0 == i) {
+                chosen[i] = apply_pick(f, pick_body(f, orig, mid)?, budget_dbg, &mut counts);
+            }
+            emit_func(&mut e, chosen[i].as_ref().unwrap_or(f))?;
+            ends.push(e.out.len());
         }
+        let bodies = m.funcs.iter().zip(&chosen).map(|(f, c)| c.as_ref().unwrap_or(f)).collect();
+        code = crate::panic_stack::split(&mut e.out, start, &ends, bodies, crate::target::arch());
     }
     let (rec_in, rec_small, rec_out) = counts;
     clk.mark("cg functions");
@@ -524,13 +522,12 @@ pub fn emit(m: &Module) -> Result<String, String> {
     }
     // A table cannot reach into sections that `--gc-sections` may drop.
     let stack = if fsec {
+        code.iter().for_each(|c| e.out.push_str(&c.text));
         None
     } else {
-        let mut code = e.out.split_off(code_start);
-        let stack = crate::panic_stack::apply(&mut code, &stack_bodies, crate::target::arch());
-        e.out.push_str(&code);
-        stack
+        crate::panic_stack::write(&mut e.out, &code, crate::target::arch())
     };
+    drop(code);
     clk.mark("cg panic stack");
     if fsec {
         e.raw(".text");
@@ -662,17 +659,19 @@ fn apply_pick(f: &Func, pick: Pick, dbg: bool, counts: &mut (usize, usize, usize
     }
 }
 
-fn pick_body(f: &Func, orig: Func, mid: Option<Func>) -> Pick {
-    let fe = crate::fncache::cg_memo::frame_bytes(f);
-    let fk = crate::fncache::cg_memo::frame_bytes(&orig);
+fn pick_body(f: &Func, orig: Func, mid: Option<Func>) -> Result<Pick, String> {
+    use crate::fncache::cg_memo::frame_bytes;
+    let fe = frame_bytes(f)?;
+    let fk = frame_bytes(&orig)?;
     if crate::inline::rec_frame_within_budget(fe, fk) {
-        return Pick::Embedded;
+        return Ok(Pick::Embedded);
     }
-    let mid = mid.filter(|mid| crate::inline::rec_frame_within_budget(crate::fncache::cg_memo::frame_bytes(mid), fk));
-    match mid {
-        Some(mid) => Pick::Small(mid, fk, fe),
-        None => Pick::Original(orig, fk, fe),
+    if let Some(mid) = mid {
+        if crate::inline::rec_frame_within_budget(frame_bytes(&mid)?, fk) {
+            return Ok(Pick::Small(mid, fk, fe));
+        }
     }
+    Ok(Pick::Original(orig, fk, fe))
 }
 
 /// `Op::GcAddr` — address of the state block of the collector in `rax`.

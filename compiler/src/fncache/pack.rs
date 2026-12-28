@@ -5,9 +5,13 @@
 //! build asked for drop out by themselves. Layout after the magic, per entry:
 //! `payload length (u32) | checksum (u64) | key (16 bytes) | payload`; the
 //! checksum covers key and payload, so a flipped bit anywhere is a miss.
+//!
+//! A build that changes little appends its few entries; the last entry of a
+//! key counts. Once too much of the file is unused it is written anew.
 
 use crate::buildcache;
 use crate::fx::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -15,6 +19,8 @@ use std::sync::Mutex;
 const MAGIC: &[u8] = b"FIRNFN01\n";
 const HEAD: usize = 4 + 8;
 const KEY: usize = 16;
+/// One part in so many of the file may be dead before it is written anew.
+const DEAD_SHARE: usize = 4;
 
 struct Old {
     /// Range of `key | payload` in `data`.
@@ -29,15 +35,18 @@ pub(crate) struct Pack {
     path: PathBuf,
     data: Vec<u8>,
     old: HashMap<u128, Old>,
+    /// `false`: `data` ends in the middle of an entry.
+    whole: bool,
     fresh: Mutex<HashMap<u128, Vec<u8>>>,
 }
 
 /// Index of the entries of `data`. Parsing stops at the first entry that does
-/// not fit: the rest of a truncated file is simply a set of misses.
-fn index(data: &[u8]) -> HashMap<u128, Old> {
+/// not fit: the rest of a truncated file is simply a set of misses. The flag
+/// says whether that happened.
+fn index(data: &[u8]) -> (HashMap<u128, Old>, bool) {
     let mut old = HashMap::default();
     if !data.starts_with(MAGIC) {
-        return old;
+        return (old, false);
     }
     let mut at = MAGIC.len();
     while let Some(head) = data.get(at..at + HEAD) {
@@ -52,7 +61,7 @@ fn index(data: &[u8]) -> HashMap<u128, Old> {
         old.insert(u128::from_le_bytes(key), entry);
         at = end;
     }
-    old
+    (old, at == data.len())
 }
 
 fn append(out: &mut Vec<u8>, body: &[u8], sum: u64) {
@@ -65,8 +74,8 @@ impl Pack {
     pub(crate) fn load(dir: &Path, identity: &str) -> Pack {
         let path = buildcache::objects_dir(dir).join(format!("{}.fnp", identity));
         let data = std::fs::read(&path).unwrap_or_default();
-        let old = index(&data);
-        Pack { dir: dir.to_path_buf(), path, data, old, fresh: Mutex::new(HashMap::default()) }
+        let (old, whole) = index(&data);
+        Pack { dir: dir.to_path_buf(), path, data, old, whole, fresh: Mutex::new(HashMap::default()) }
     }
 
     pub(crate) fn get(&self, key: u128) -> Option<&[u8]> {
@@ -85,27 +94,46 @@ impl Pack {
         }
     }
 
-    /// Writes what this build used or added (atomically: parallel builds see a
-    /// whole pack or the previous one). Returns whether a file was written.
+    /// Writes what this build used or added. Returns whether a file was written.
     pub(crate) fn save(&self) -> bool {
         let Ok(fresh) = self.fresh.lock() else { return false };
-        let kept: Vec<&Old> = self.old.values().filter(|e| e.used.load(Ordering::Relaxed)).collect();
-        if fresh.is_empty() && kept.len() == self.old.len() {
-            buildcache::touch(&self.path);
-            return false;
+        let used: Vec<&Old> = self.old.values().filter(|e| e.used.load(Ordering::Relaxed)).collect();
+        let live: usize = used.iter().map(|e| HEAD + e.end - e.start).sum();
+        let mostly_live = (self.data.len() - live) * DEAD_SHARE <= self.data.len();
+        if self.whole && mostly_live {
+            if fresh.is_empty() {
+                buildcache::touch(&self.path);
+                return false;
+            }
+            if self.extend(&fresh) {
+                return true;
+            }
         }
         let mut out = MAGIC.to_vec();
-        for e in kept {
+        for e in used {
             append(&mut out, &self.data[e.start..e.end], e.sum);
         }
-        let mut body = Vec::new();
-        for (key, payload) in fresh.iter() {
-            body.clear();
-            body.extend_from_slice(&key.to_le_bytes());
-            body.extend_from_slice(payload);
-            append(&mut out, &body, buildcache::fast_sum(&body));
-        }
+        append_fresh(&mut out, &fresh);
+        // Parallel builds see a whole pack or the previous one.
         buildcache::write_atomic(&self.dir, &self.path, &out)
+    }
+
+    /// Appends in one write, so that entries of parallel builds do not mix.
+    fn extend(&self, fresh: &HashMap<u128, Vec<u8>>) -> bool {
+        let mut out = Vec::new();
+        append_fresh(&mut out, fresh);
+        let file = std::fs::OpenOptions::new().append(true).open(&self.path);
+        file.and_then(|mut f| f.write_all(&out)).is_ok()
+    }
+}
+
+fn append_fresh(out: &mut Vec<u8>, fresh: &HashMap<u128, Vec<u8>>) {
+    let mut body = Vec::new();
+    for (key, payload) in fresh {
+        body.clear();
+        body.extend_from_slice(&key.to_le_bytes());
+        body.extend_from_slice(payload);
+        append(out, &body, buildcache::fast_sum(&body));
     }
 }
 
@@ -144,6 +172,37 @@ mod tests {
         }
         std::fs::write(&file, &good[..good.len() - 1]).unwrap();
         assert_eq!(Pack::load(&dir, "id").get(1), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_small_change_is_appended_until_too_much_is_dead() {
+        let dir = tmpdir("append");
+        let p = Pack::load(&dir, "id");
+        for key in 0..16u128 {
+            p.put(key, vec![key as u8; 100]);
+        }
+        assert!(p.save());
+        let file = buildcache::objects_dir(&dir).join("id.fnp");
+        let size = || std::fs::metadata(&file).unwrap().len();
+        let full = size();
+
+        let build = |changed: u128, value: u8| {
+            let p = Pack::load(&dir, "id");
+            (0..16).filter(|k| *k != changed).for_each(|k| assert!(p.get(k).is_some()));
+            p.put(changed, vec![value; 100]);
+            assert!(p.save());
+        };
+        build(3, 77);
+        assert!(size() > full, "appended");
+        assert_eq!(Pack::load(&dir, "id").get(3), Some(&[77u8; 100][..]), "the last entry counts");
+        (0..12).for_each(|k| build(3, k));
+        assert!(size() < full * 3 / 2, "dead entries do not pile up: {} of {}", size(), full);
+
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &good[..good.len() - 1]).unwrap();
+        build(5, 9);
+        assert_eq!(Pack::load(&dir, "id").get(5), Some(&[9u8; 100][..]), "nothing goes behind a torn entry");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

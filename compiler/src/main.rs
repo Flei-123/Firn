@@ -1426,25 +1426,11 @@ fn back_end(job: BackEnd, mut module: fir::Module, mut tm: Timings) -> i32 {
     // every code generator below this line reads the same phi-free
     // instruction list it read before round 92.
     let mut stage = timings::StageClock::new();
-    if let Err(e) = phi::eliminate(&mut module) {
-        driver_error!("{}", e);
-        return 1;
-    }
-    // ROUND TK2 (r136): the same for the recursive callers kept for the frame
-    // budget (codegen_x86::emit chooses between the two bodies).
-    {
-        let mut kept = inline::rec_originals_take();
-        if let Err(e) = phi::eliminate_all(kept.values_mut()) {
+    if !(target::arch() == target::Arch::X86_64 && parcodegen::resolves_phis(module.funcs.len())) {
+        if let Err(e) = eliminate_phis(&mut module) {
             driver_error!("{}", e);
             return 1;
         }
-        inline::rec_originals_put(kept);
-        let mut small = inline::rec_small_take();
-        if let Err(e) = phi::eliminate_all(small.values_mut()) {
-            driver_error!("{}", e);
-            return 1;
-        }
-        inline::rec_small_put(small);
     }
     // ROUND WASM: the third target writes no assembler text. Its module is
     // finished in memory, so it leaves the pipeline here, before `as`/`ld`.
@@ -1527,6 +1513,19 @@ fn cache_hit(opts: &Options, path: &Path, target_out_manifest: &Option<PathBuf>,
     }
     let mut tm = Timings::new(false);
     Some(finish(opts, path, target_out_manifest.clone(), asm.as_deref(), object, &head.link, Some(&slot), &mut tm))
+}
+
+fn eliminate_phis(module: &mut fir::Module) -> Result<(), String> {
+    phi::eliminate(module)?;
+    // ROUND TK2 (r136): the same for the recursive callers kept for the frame
+    // budget (codegen_x86::emit chooses between the two bodies).
+    let mut kept = inline::rec_originals_take();
+    phi::eliminate_all(kept.values_mut())?;
+    inline::rec_originals_put(kept);
+    let mut small = inline::rec_small_take();
+    phi::eliminate_all(small.values_mut())?;
+    inline::rec_small_put(small);
+    Ok(())
 }
 
 /// `FIRN_PHASE_TIMINGS=1` measures like `--timings` but leaves the build cache on.
