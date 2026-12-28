@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/font/cssmatch/csspick.fi -- which face draws one character for a CSS font request.
+import font.emoji_data
+import font.cssmatch.cssreq
+import font.cssmatch.cssrank
+import font.cssmatch.cssalias
+
+export { pick_face, color_face, fallback_face }
+
+// Lowest code point with Emoji_Presentation=Yes: skips the table lookup for ordinary text.
+const FIRST_EMOJI: u32 = 0x231A
+// Faces at least this bold do not get synthetic bold.
+const BOLD_WEIGHT: u32 = 600
+
+// The pick for the chosen face `idx`: the index plus what has to be faked.
+#[no_gc]
+fn synth_bits(src: *mut cssreq.Source, q: *mut cssreq.Query, idx: u32) -> u32 {
+    let candidate: fn(u64, usize, *mut cssreq.Candidate) = (*src).candidate
+    var c: cssreq.Candidate = cssreq.Candidate { name: 0, generic: 0, weight: 0, italic: 0, ruled: 0, color: 0 }
+    candidate((*src).ctx, idx as usize, &c)
+    var out: u32 = idx
+    if (*q).italic != 0 as u32 && c.italic == 0 as u32 {
+        out = out | cssreq.SY_ITALIC
+    }
+    if (*q).weight >= BOLD_WEIGHT && c.weight < BOLD_WEIGHT {
+        out = out | cssreq.SY_BOLD
+    }
+    return out
+}
+
+// The first face with colour glyphs that carries `cp`, PICK_NONE when there is none.
+#[no_gc]
+fn color_face(src: *mut cssreq.Source, cp: u32) -> u32 {
+    let candidate: fn(u64, usize, *mut cssreq.Candidate) = (*src).candidate
+    let has_glyph: fn(u64, usize, u32) -> bool = (*src).has_glyph
+    var c: cssreq.Candidate = cssreq.Candidate { name: 0, generic: 0, weight: 0, italic: 0, ruled: 0, color: 0 }
+    var i: usize = 0
+    while i < (*src).count {
+        candidate((*src).ctx, i, &c)
+        if c.color != 0 as u32 && has_glyph((*src).ctx, i, cp) {
+            return i as u32
+        }
+        i = i + 1
+    }
+    return cssreq.PICK_NONE
+}
+
+// A page's list walked in order, keywords at their place; names that are not installed are skipped.
+#[no_gc]
+fn pick_listed(src: *mut cssreq.Source, q: *mut cssreq.Query, cp: u32) -> u32 {
+    var idx: u32 = cssreq.PICK_NONE
+    var k: usize = 0
+    while k < cssreq.REQ_FAMILIES && idx == cssreq.PICK_NONE {
+        let h: u32 = (*q).fam[k]
+        if h == 0 as u32 {
+            break
+        }
+        // codes of generic keywords lie below the family hash space
+        if h < 16 as u32 {
+            idx = cssalias.pick_keyword(src, q, h, cp)
+        } else {
+            idx = cssrank.best_in_family(src, q, cssalias.family_alias(h), false, cp)
+        }
+        k = k + 1
+    }
+    if idx == cssreq.PICK_NONE && (*q).generic != cssreq.FF_NONE {
+        // the generic the list ended with, in case it fell outside the kept entries
+        var code: u32 = cssreq.FAMC_SERIF
+        if (*q).generic == cssreq.FF_SANS {
+            code = cssreq.FAMC_SANS
+        } else if (*q).generic == cssreq.FF_MONO {
+            code = cssreq.FAMC_MONO
+        }
+        idx = cssalias.pick_keyword(src, q, code, cp)
+    }
+    if idx == cssreq.PICK_NONE {
+        // nothing in the list: Chromium's standard font
+        idx = cssalias.pick_keyword(src, q, cssreq.FAMC_SERIF, cp)
+    }
+    return idx
+}
+
+#[no_gc]
+fn pick_named(src: *mut cssreq.Source, q: *mut cssreq.Query, cp: u32) -> u32 {
+    var idx: u32 = cssreq.PICK_NONE
+    var k: usize = 0
+    while k < cssreq.REQ_FAMILIES && idx == cssreq.PICK_NONE {
+        if (*q).fam[k] != 0 as u32 {
+            idx = cssrank.best_in_family(src, q, (*q).fam[k], false, cp)
+        }
+        k = k + 1
+    }
+    if idx == cssreq.PICK_NONE && (*q).generic != cssreq.FF_NONE {
+        idx = cssrank.best_in_family(src, q, (*q).generic, true, cp)
+    }
+    return idx
+}
+
+#[no_gc]
+fn any_face(src: *mut cssreq.Source, cp: u32) -> u32 {
+    let has_glyph: fn(u64, usize, u32) -> bool = (*src).has_glyph
+    var i: usize = 0
+    while i < (*src).count {
+        if has_glyph((*src).ctx, i, cp) {
+            return i as u32
+        }
+        i = i + 1
+    }
+    return cssreq.PICK_NONE
+}
+
+// The face index for ordinary text: the list, then any face that has the character.
+#[no_gc]
+fn match_text(src: *mut cssreq.Source, q: *mut cssreq.Query, cp: u32) -> u32 {
+    if (*q).listed != 0 as u32 {
+        let listed: u32 = pick_listed(src, q, cp)
+        if listed != cssreq.PICK_NONE {
+            return listed
+        }
+    }
+    let named: u32 = pick_named(src, q, cp)
+    if named != cssreq.PICK_NONE {
+        return named
+    }
+    return any_face(src, cp)
+}
+
+// The pick for `cp` (0 = the primary face): a face index plus SY_* bits. PICK_NONE: no face of the set carries
+// the character; the caller may then ask the system for one and take `fallback_face` meanwhile.
+#[no_gc]
+fn pick_face(src: *mut cssreq.Source, q: *mut cssreq.Query, cp: u32) -> u32 {
+    // emoji presentation prefers a colour face even when the text face has a monochrome glyph (as Chromium
+    // does); colour glyphs are never slanted or emboldened
+    if cp >= FIRST_EMOJI && emoji_data.emoji_presentation(cp) {
+        let c: u32 = color_face(src, cp)
+        if c != cssreq.PICK_NONE {
+            return c
+        }
+    }
+    let idx: u32 = match_text(src, q, cp)
+    if idx == cssreq.PICK_NONE {
+        return idx
+    }
+    return synth_bits(src, q, idx)
+}
+
+// What draws `.notdef` for a character no face has: the requested generic, else the first face.
+#[no_gc]
+fn fallback_face(src: *mut cssreq.Source, q: *mut cssreq.Query) -> u32 {
+    var idx: u32 = cssrank.best_in_family(src, q, (*q).generic, true, 0)
+    if idx == cssreq.PICK_NONE {
+        idx = 0
+    }
+    return synth_bits(src, q, idx)
+}
