@@ -9,7 +9,7 @@ again (docs/CACHE.md, "Function cache").
 | `opt_memo.rs` | layer 1: memo of `opt::optimize_func` |
 | `cg_memo.rs` | layer 2: memo of the function emission of `parcodegen.rs` |
 | `asm_memo.rs` | layer 3: memo of the assembled form of one function (`asm_x86/frag.rs`) |
-| `pack.rs` | the file of one build identity: load, lookup, atomic write |
+| `pack.rs` | the file of one build identity: load, lookup, append or write anew |
 | `wire.rs`, `fir_codec.rs` | binary form of the FIR; the encoded function is also its key input |
 
 Entry points: `main.rs` (`fncache_open`, `fncache::close`), `opt.rs::optimize_func`, `parcodegen.rs::emit_all`, `asm_x86/par.rs`.

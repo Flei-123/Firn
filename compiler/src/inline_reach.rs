@@ -50,7 +50,7 @@ impl Reach {
     }
 
     /// `callee` was embedded into `caller`, with the calls it contains.
-    pub fn embedded(&mut self, m: &Module, caller: usize, callee: usize) {
+    pub fn embedded(&mut self, caller: usize, callee: usize) {
         let new = std::mem::take(&mut self.calls[callee]);
         let list = &mut self.calls[caller];
         for c in &new {
@@ -60,6 +60,10 @@ impl Reach {
             }
         }
         self.calls[callee] = new;
+    }
+
+    /// The body of `caller` is complete again after embeddings.
+    pub fn resized(&mut self, m: &Module, caller: usize) {
         self.sizes[caller] = m.funcs[caller].inst_count();
         self.can_embed[caller] = inlinable(&m.funcs[caller]);
     }

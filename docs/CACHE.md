@@ -66,16 +66,16 @@ hidden build inputs): its keys hold the functions themselves.
 | Layer | What is stored | Key besides the context |
 |---|---|---|
 | 1 `opt_memo.rs` | the body after `opt::optimize_func` and after the late chain (`opt_late.rs`), the statistics, the "did not settle" and `ivsr` marks | the FIR of the input body; for each name it calls or addresses: length getter offset, immutable static size, "address is taken" |
-| 2 `cg_memo.rs` | the x86-64 text of one function with its local float constants, panic messages and label counts (`parcodegen.rs` renumbers them when it puts the file together); the frame size asked for the recursion budget | the FIR after phi elimination; symbol name of every mentioned function, its source line; checked mode, collector, stack guard, panic handler |
+| 2 `cg_memo.rs` | the x86-64 text of one function with its local float constants, panic messages and label counts (`parcodegen.rs` renumbers them when it puts the file together), the sites for the stack table; the frame size asked for the recursion budget | the FIR (phis are resolved on a miss); symbol name of every mentioned function, its source line; checked mode, collector, stack guard, panic handler |
 | 3 `asm_memo.rs` | one function parsed, its own jumps settled, as runs of bytes with relocations, labels and line positions (`asm_x86/fold.rs`, `frag.rs`) | the assembler text of the function, program wide label numbers (panic messages, float pool, stack table) counted per function |
 
 The context is a digest of the compiler binary, working directory, command line (without `-o`), `FIRN*` environment,
 package manifests, `OptConfig`, target switches and profile. Why this is exact without a dependency graph: when callee G
 changes, only the callers that inlined G get a different body after inlining, so only their keys miss.
 
-Storage: one file `objects/<identity>.fnp` per build identity (`pack.rs`), read once and written once, through a temporary
-file and a rename. A build writes back only the entries it used or added, so it cannot grow; the size cap of the cache
-covers it. Every entry carries a checksum over key and payload: a damaged, truncated or foreign entry is a miss.
+Storage: one file `objects/<identity>.fnp` per build identity (`pack.rs`), read once. A build appends the entries it added
+in one write. When more than a quarter of the file was of no use to a build, that build writes it anew with the entries
+it used or added, through a temporary file and a rename; the size cap of the cache covers it. Every entry carries a checksum over key and payload: a damaged, truncated or foreign entry is a miss.
 
 Not memoized: the module level phases (inline, guard split, `promote` summary), layer 2 on the serial code generator
 (programs with fewer than 32 functions, Windows, aarch64), layer 3 outside the built-in x86-64 assembler, variable debug info in layer 2, and nothing at all with a

@@ -34,6 +34,7 @@
 use crate::fir::{FTy, Func, Inst, Module, Op, Term, Val};
 use crate::fx::{HashMap, HashSet};
 use crate::inline_reach::Reach;
+use crate::inline_session::Session;
 
 const MAX_CALLEE_INSTS: usize = 40;
 const MAX_CALLEE_BLOCKS: usize = 8;
@@ -422,13 +423,28 @@ impl ValMap {
     }
 }
 
-pub(crate) fn embed_body(caller: &mut Func, callee: &Func, bi: usize, mut ii: usize, mut pool: Option<&mut SlotPool>) {
+pub(crate) fn embed_body(caller: &mut Func, callee: &Func, bi: usize, ii: usize, pool: Option<&mut SlotPool>) {
+    // Round EINBETTEN: move the body right behind the calling block.
+    // Reason and measurement are at `reorder_blocks`.
+    let new_ids = embed_blocks(caller, callee, bi, ii, pool);
+    reorder_blocks(caller, bi, &new_ids);
+}
+
+/// Embeds the body with its blocks at the end; returns their numbers in the
+/// order in which they belong behind block `bi`.
+pub(crate) fn embed_blocks(
+    caller: &mut Func,
+    callee: &Func,
+    bi: usize,
+    mut ii: usize,
+    mut pool: Option<&mut SlotPool>,
+) -> Vec<u32> {
     let (args, dst, ret_ty, call_loc) = match &caller.blocks[bi].insts[ii] {
         // ROUND 94: the position of the CALL. Everything that belongs to the
         // call itself (the result travelling back) keeps it; everything that
         // belongs to the callee's body keeps the callee's own position.
         Inst { dst, ty, op: Op::Call { args, .. }, loc } => (args.clone(), *dst, *ty, *loc),
-        _ => return,
+        _ => return Vec::new(),
     };
 
     // 1. Create the result slot and the body allocas in the entry block.
@@ -597,9 +613,7 @@ pub(crate) fn embed_body(caller: &mut Func, callee: &Func, bi: usize, mut ii: us
         };
     }
 
-    // Round EINBETTEN: move the body right behind the calling block.
-    // Reason and measurement are at `reorder_blocks`.
-    reorder_blocks(f, bi, &new_ids);
+    new_ids
 }
 
 /// ROUND 92 -- `blockmap` is the callee's block numbering translated into
@@ -1433,28 +1447,9 @@ fn inline_by_size_with(
     // One tier per callee size, from just above the trivial leaves up: when
     // the growth guard stops the phase, it stops at a size boundary.
     let tiers: Vec<usize> = (MAX_TRIVIAL_INSTS + 1..=MAX_CALLEE_INSTS).collect();
-    let tier_threads = crate::parfn::threads();
-    let tier_parallel = std::env::var_os("FIRN_INLINE_PAR_TIERS").is_some() && tier_threads > 1 && nf >= 128 && cg.shareable() && !dbg && budget > 0 && max_growth > 0;
-    let cycle_flags: Vec<bool> = if tier_parallel { (0..nf).map(|i| cg.self_recursive(i)).collect() } else { Vec::new() };
     'tiers: for &tier in tiers.iter() {
         let at_start = n;
-        if tier_parallel {
-            let env = crate::inline_tier::TierEnv { tier, rec_mode, idx: &idx, self_rec: &cycle_flags, cg: &cg };
-            let mut st = crate::inline_tier::TierState {
-                n: &mut n,
-                grown: &mut grown,
-                budget,
-                max_growth,
-                changed: &mut *changed,
-                kept: &mut kept,
-            };
-            if crate::inline_tier::run_tier(m, &env, &mut st, tier_threads) {
-                per_tier.push(n - at_start);
-                stopped_by_growth = n < budget;
-                break 'tiers;
-            }
-        }
-        for ci in 0..(if tier_parallel { 0 } else { nf }) {
+        for ci in 0..nf {
             {
                 let c = &m.funcs[ci];
                 if c.constant_time || !c.secret.is_empty() {
@@ -1472,27 +1467,22 @@ fn inline_by_size_with(
             if caller_rec && (rec_mode == 0 || (rec_mode == 1 && tier > REC_CALLER_TIER)) {
                 continue;
             }
-            let mut start_b = 0usize;
+            // Positions, not block numbers: see `Session`.
+            let mut start = 0usize;
+            let mut session: Option<Session> = None;
             loop {
                 // the budget first: running out of it decides whether the heat phase follows
-                if n >= budget || grown >= max_growth {
-                    per_tier.push(n - at_start);
-                    stopped_by_growth = n < budget;
-                    break 'tiers;
-                }
-                if !reach.may_have_site(ci, tier) {
+                if n >= budget || grown >= max_growth || !reach.may_have_site(ci, tier) {
                     break;
                 }
                 let caller = &m.funcs[ci];
-                if caller.inst_count() > MAX_CALLER_INSTS {
-                    break;
+                if session.is_none() {
+                    session = Session::open(caller);
                 }
-                if caller.blocks.iter().enumerate().any(|(i, b)| b.id as usize != i) {
-                    break;
-                }
+                let Some(session) = session.as_mut().filter(|s| s.insts() <= MAX_CALLER_INSTS) else { break };
                 let mut site: Option<(usize, usize, usize)> = None;
-                'scan: for bi in start_b..caller.blocks.len() {
-                    for (ii, inst) in caller.blocks[bi].insts.iter().enumerate() {
+                'scan: for (at, &bi) in session.order().iter().enumerate().skip(start) {
+                    for (ii, inst) in caller.blocks[bi as usize].insts.iter().enumerate() {
                         let (name, args) = match &inst.op {
                             Op::Call { name, args } => (name, args),
                             _ => continue,
@@ -1540,12 +1530,12 @@ fn inline_by_size_with(
                         if sr {
                             continue;
                         }
-                        site = Some((bi, ii, gi));
+                        site = Some((at, ii, gi));
                         break 'scan;
                     }
                 }
                 match site {
-                    Some((bi, ii, gi)) => {
+                    Some((at, ii, gi)) => {
                         if dbg && std::env::var_os("FIRNC_INLINE_DEBUG").is_some() {
                             eprintln!(
                                 "inline: {} <- {} ({} insts, {} blocks, tier {})",
@@ -1562,11 +1552,11 @@ fn inline_by_size_with(
                         if caller_rec && rec_mode >= 2 && !kept.contains_key(&m.funcs[ci].name) {
                             kept.insert(m.funcs[ci].name.clone(), m.funcs[ci].clone());
                         }
-                        inline_one(m, ci, bi, ii, gi);
-                        reach.embedded(m, ci, gi);
+                        session.embed(m, ci, at, ii, gi);
+                        reach.embedded(ci, gi);
                         changed.push(ci);
                         n += 1;
-                        start_b = bi;
+                        start = at;
                     }
                     None => {
                         // mode 1 refuses by the body of the callee, which may change
@@ -1576,6 +1566,14 @@ fn inline_by_size_with(
                         break;
                     }
                 }
+            }
+            if session.is_some_and(|s| s.close(&mut m.funcs[ci])) {
+                reach.resized(m, ci);
+            }
+            if n >= budget || grown >= max_growth {
+                per_tier.push(n - at_start);
+                stopped_by_growth = n < budget;
+                break 'tiers;
             }
         }
         per_tier.push(n - at_start);
