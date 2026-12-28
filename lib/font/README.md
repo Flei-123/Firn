@@ -6,6 +6,7 @@ by `fui.painter`, `svg.paint` and everything else that draws text.
 | module | what it does |
 |---|---|
 | ttf, ttfcff | TrueType tables, cmap, kerning, glyph outlines into the rasteriser; `OTTO` outlines through `ttfcff` |
+| sfnt/ | bounds checked readers and cmap formats 4 / 12, shared with Certus |
 | faceinfo | face facts from OS/2 and head, through the readers of ttf only (Certus shares it) |
 | embolden | synthetic bold: grows a decoded outline |
 | outline_cells | the i32 cells of the outline scratch (ttf, embolden) |
