@@ -145,6 +145,7 @@ struct Ctx {
     len_getters: HashMap<String, i128>,
     touched: HashSet<String>,
     gtaken: Option<crate::gtaken::Taken>,
+    captures: Option<crate::nocapture::Captures>,
 }
 
 impl Ctx {
@@ -155,6 +156,7 @@ impl Ctx {
             len_getters: crate::rangecheck::len_getters_get(),
             touched: crate::ivsr::touched_get(),
             gtaken: crate::gtaken::get(),
+            captures: crate::nocapture::get(),
         }
     }
 
@@ -164,6 +166,7 @@ impl Ctx {
         crate::rangecheck::len_getters_set(self.len_getters.clone());
         crate::ivsr::touched_set(self.touched.clone());
         crate::gtaken::set(self.gtaken.clone());
+        crate::nocapture::set(self.captures.clone());
     }
 }
 

@@ -16,9 +16,10 @@
 //!   offset overlaps everything of that root;
 //! * two different `Alloca` roots, two different `Global` names, `Alloca` vs
 //!   `Global`: never alias;
-//! * `Alloca` vs `Sym`/`Global`: never alias while the alloca's address does
-//!   not escape (only used as the address of a load/store/copy or as the base
-//!   of `ptradd`; never stored, passed, cast, merged in a phi, returned);
+//! * `Alloca` vs `Sym`/`Global`: never alias while the alloca's address is not
+//!   captured (only used as the address of a load/store/copy, as the base of
+//!   `ptradd` or as an argument the callee does not keep, `nocapture.rs`;
+//!   never stored, cast, merged in a phi, returned);
 //! * everything else (Sym vs Sym with different roots, Sym vs Global) may alias.
 //!
 //! The pass walks the blocks in reverse post order and carries a table
@@ -27,8 +28,8 @@
 //! value; a load that finds its location (same size and type) is replaced by
 //! the recorded value, otherwise it is recorded. Anything with a memory effect
 //! the pass does not model (call, syscall, atomic, asm, barrier, copy into an
-//! unknown place, ...) clears the table except for non-escaping stack slots
-//! the operation cannot touch. Functions with secret values are skipped.
+//! unknown place, ...) clears the table except for stack slots that are neither
+//! captured nor an operand of the operation. Functions with secret values are skipped.
 //! Switch: `--no-pass=loadcse`.
 
 use crate::fir::{FTy, Func, Op, Term, Val};
@@ -62,7 +63,9 @@ const MAX_ENTRIES: usize = 48;
 
 pub(crate) struct Facts {
     loc: HashMap<Val, Loc>,
-    escaping: HashSet<Val>,
+    /// Slots another pointer may point to.
+    captured: HashSet<Val>,
+    captures: Option<crate::nocapture::Captures>,
     taken: Option<crate::gtaken::Taken>,
     noalias: crate::noalias::NoAlias,
 }
@@ -126,8 +129,8 @@ pub(crate) fn analyse(f: &Func) -> Facts {
             break;
         }
     }
-    // escape analysis for allocas
-    let mut escaping: HashSet<Val> = HashSet::default();
+    let captures = crate::nocapture::get();
+    let mut captured: HashSet<Val> = HashSet::default();
     let root_of = |v: &Val, loc: &HashMap<Val, Loc>| -> Option<Val> {
         match loc.get(v) {
             Some(Loc { root: Root::Alloca(a), .. }) => Some(*a),
@@ -141,21 +144,30 @@ pub(crate) fn analyse(f: &Func) -> Facts {
                 Op::Load { .. } | Op::Alloca { .. } | Op::Const(_) => {}
                 Op::Store { val, .. } => {
                     if let Some(a) = root_of(val, &loc) {
-                        escaping.insert(a);
+                        captured.insert(a);
                     }
                 }
                 Op::PtrAdd { off, .. } => {
                     if let Some(a) = root_of(off, &loc) {
-                        escaping.insert(a);
+                        captured.insert(a);
                     }
                 }
                 Op::CopyMem { .. } => {}
+                Op::Call { name, args } => {
+                    for (arg, v) in args.iter().enumerate() {
+                        if let Some(a) = root_of(v, &loc) {
+                            if crate::nocapture::keeps(&captures, name, arg) {
+                                captured.insert(a);
+                            }
+                        }
+                    }
+                }
                 other => {
                     buf.clear();
                     other.uses(&mut buf);
                     for v in &buf {
                         if let Some(a) = root_of(v, &loc) {
-                            escaping.insert(a);
+                            captured.insert(a);
                         }
                     }
                 }
@@ -164,23 +176,23 @@ pub(crate) fn analyse(f: &Func) -> Facts {
         match &b.term {
             Term::BrCond { cond, .. } => {
                 if let Some(a) = root_of(cond, &loc) {
-                    escaping.insert(a);
+                    captured.insert(a);
                 }
             }
             Term::Switch { val, .. } => {
                 if let Some(a) = root_of(val, &loc) {
-                    escaping.insert(a);
+                    captured.insert(a);
                 }
             }
             Term::Ret(Some(v)) => {
                 if let Some(a) = root_of(v, &loc) {
-                    escaping.insert(a);
+                    captured.insert(a);
                 }
             }
             _ => {}
         }
     }
-    Facts { loc, escaping, taken: crate::gtaken::get(), noalias: crate::noalias::analyse(f) }
+    Facts { loc, captured, captures, taken: crate::gtaken::get(), noalias: crate::noalias::analyse(f) }
 }
 
 fn is_defined_by_ptr_op(f: &Func, v: Val) -> bool {
@@ -214,14 +226,40 @@ impl Facts {
         match (a, b) {
             (Root::Alloca(x), Root::Alloca(y)) => x == y,
             (Root::Alloca(x), Root::Global(g)) | (Root::Global(g), Root::Alloca(x)) => {
-                self.escaping.contains(x) && self.is_taken(g)
+                self.captured.contains(x) && self.is_taken(g)
             }
-            (Root::Alloca(x), _) | (_, Root::Alloca(x)) => self.escaping.contains(x),
+            (Root::Alloca(x), _) | (_, Root::Alloca(x)) => self.captured.contains(x),
             (Root::Global(x), Root::Global(y)) => x == y,
             (Root::Global(g), Root::Sym(_)) | (Root::Sym(_), Root::Global(g)) => self.is_taken(g),
             (Root::Sym(x), Root::Sym(y)) => !self.noalias.disjoint(*x, *y),
             _ => true,
         }
+    }
+
+    /// May `op` (the instruction has the type `ty`) write memory of `e`?
+    pub(crate) fn may_write(&self, op: &Op, ty: FTy, e: &Entry) -> bool {
+        match op {
+            Op::Store { addr, .. } => self.overlaps(*addr, size_of(ty), e),
+            Op::CopyMem { dst, size, .. } => self.overlaps(*dst, *size, e),
+            op if !has_memory_effect(op) => false,
+            // Everything an outside party could reach.
+            op => match &e.root {
+                Root::Alloca(a) => self.captured.contains(a) || self.takes(op, *a),
+                _ => true,
+            },
+        }
+    }
+
+    fn overlaps(&self, addr: Val, size: u64, e: &Entry) -> bool {
+        let l = self.locate(addr);
+        self.may_alias(&l.root, l.off, size, e)
+    }
+
+    /// Is an address inside the slot `a` an operand of `op`?
+    fn takes(&self, op: &Op, a: Val) -> bool {
+        let mut operands: Vec<Val> = Vec::new();
+        op.uses(&mut operands);
+        operands.iter().any(|v| self.locate(*v).root == Root::Alloca(a))
     }
 
     fn is_taken(&self, name: &str) -> bool {
@@ -315,7 +353,7 @@ pub fn run(f: &mut Func) -> usize {
                 Op::Store { addr, val } => {
                     let l = facts.locate(*addr);
                     let sz = size_of(i.ty);
-                    tab.retain(|e| !facts.may_alias(&l.root, l.off, sz, e));
+                    tab.retain(|e| !facts.may_write(&i.op, i.ty, e));
                     if let Some(o) = l.off {
                         let float_or_vec = i.ty.is_float() || i.ty == FTy::V128;
                         let same_ty = f.val_types.get(*val as usize) == Some(&i.ty);
@@ -327,15 +365,10 @@ pub fn run(f: &mut Func) -> usize {
                         }
                     }
                 }
-                Op::CopyMem { dst, size, .. } => {
-                    let l = facts.locate(*dst);
-                    tab.retain(|e| !facts.may_alias(&l.root, l.off, *size, e));
-                }
-                op if !has_memory_effect(op) => {}
-                _ => {
-                    // unmodelled effect: everything an outside party could
-                    // touch is gone; non-escaping stack slots survive
-                    tab.retain(|e| matches!(&e.root, Root::Alloca(a) if !facts.escaping.contains(a)));
+                op => {
+                    if has_memory_effect(op) {
+                        tab.retain(|e| !facts.may_write(op, i.ty, e));
+                    }
                 }
             }
         }

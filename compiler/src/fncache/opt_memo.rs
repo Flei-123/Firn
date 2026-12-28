@@ -24,11 +24,17 @@ struct Entry {
 /// What the passes ask the program about the names in `f`.
 fn facts(f: &Func) -> Vec<u8> {
     let taken = crate::gtaken::get();
+    let captures = crate::nocapture::get();
     let mut out = Vec::new();
     crate::ivsr::touched_contains(&f.name).put(&mut out);
     for op in f.blocks.iter().flat_map(|b| b.insts.iter().map(|i| &i.op)) {
         match op {
-            Op::Call { name, .. } => crate::rangecheck::len_getter(name).put(&mut out),
+            Op::Call { name, args } => {
+                crate::rangecheck::len_getter(name).put(&mut out);
+                for arg in 0..args.len() {
+                    crate::nocapture::keeps(&captures, name, arg).put(&mut out);
+                }
+            }
             Op::GlobalAddr { name } => {
                 crate::statics::rodata_size(name).put(&mut out);
                 taken.as_ref().map(|t| t.contains(name)).put(&mut out);
