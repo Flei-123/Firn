@@ -31,7 +31,7 @@ import std.rt
 import std.math
 
 export {
-    Spv, spv_zero, spv_new, spv_free, spv_reset, spv_find_entry, spv_run, spv_find_location, spv_find_builtin,
+    Spv, spv_zero, spv_new, spv_new_storage, spv_find_binding, spv_free, spv_reset, spv_find_entry, spv_run, spv_find_location, spv_find_builtin,
     spv_mem_get, spv_mem_set, spv_mem_get_f32, spv_mem_set_f32, spv_instr_count, spv_id_bound, spv_killed,
     spv_killed_lane, spv_quad_enable, spv_lane, spv_run_quad, spv_tex_set, spv_tex_set_level, spv_tex_clear, spv_sampler_set,
     spv_sampler_border, SPV_FMT_RGBA8, SPV_FMT_RGBA32F, SPV_FILTER_NEAREST, SPV_FILTER_LINEAR, SPV_MIP_NONE, SPV_MIP_NEAREST,
@@ -107,12 +107,13 @@ struct Spv {
     tex: u64, // SPV_MAX_TEX texture slots (TEXW u64 words each)
     smp: u64, // SPV_MAX_TEX sampler slots (SMPW u32 words each)
     ls: u64, // lane states (LSW u32 words each)
+    rt_len: usize, // elements of every OpTypeRuntimeArray (spv_new_storage)
 }
 
 fn spv_zero() -> Spv {
     return Spv { code: 0, nwords: 0, bound: 0, op: 0, at: 0, ty: 0, voff: 0, sz: 0, vals: 0, nvals: 0, mem: 0, nmem: 0,
         stk_ret: 0, stk_res: 0, stk_lbl: 0, tmp: 0, err: 0, err_op: 0, killed: 0, steps: 0, ninstr: 0,
-        nl: 1, lane: 0, vbase: 0, mbase: 0, tex: 0, smp: 0, ls: 0 }
+        nl: 1, lane: 0, vbase: 0, mbase: 0, tex: 0, smp: 0, ls: 0, rt_len: 0 }
 }
 
 fn spv_instr_count(m: *mut Spv) -> usize {
@@ -387,6 +388,9 @@ fn tsize_raw(m: *mut Spv, t: u32) -> usize {
             }
             return safe_mul(m, cw(m, tget(m, (*m).at, lid) + 3) as usize, tsize(m, cw(m, a + 2)))
         }
+        if o == 29 {
+            return safe_mul(m, (*m).rt_len, tsize(m, cw(m, a + 2)))
+        }
         if o == 30 {
             let wc: usize = (cw(m, a) >> 16) as usize
             var s: usize = 0
@@ -422,6 +426,9 @@ fn tcount(m: *mut Spv, t: u32) -> usize {
         if o == 28 {
             return cw(m, tget(m, (*m).at, cw(m, a + 3)) + 3) as usize
         }
+        if o == 29 {
+            return (*m).rt_len
+        }
         if o == 30 {
             let wcs: usize = (cw(m, a) >> 16) as usize
             if wcs < 2 {
@@ -438,7 +445,7 @@ fn tchild(m: *mut Spv, t: u32, idx: usize) -> u32 {
     unsafe {
         let o: u32 = tget(m, (*m).op, t) as u32
         let a: usize = tget(m, (*m).at, t)
-        if o == 23 || o == 24 || o == 28 {
+        if o == 23 || o == 24 || o == 28 || o == 29 {
             return cw(m, a + 2)
         }
         if o == 30 {
@@ -453,7 +460,7 @@ fn tchild(m: *mut Spv, t: u32, idx: usize) -> u32 {
 fn toff(m: *mut Spv, t: u32, idx: usize) -> usize {
     unsafe {
         let o: u32 = tget(m, (*m).op, t) as u32
-        if o == 23 || o == 24 || o == 28 {
+        if o == 23 || o == 24 || o == 28 || o == 29 {
             return idx * tsize(m, tchild(m, t, 0))
         }
         if idx >= tcount(m, t) {
@@ -484,8 +491,14 @@ fn pointee(m: *mut Spv, ptr_type: u32) -> u32 {
 // ------------------------------------------------------------ loading
 
 fn spv_new(code: u64, nbytes: usize, m: *mut Spv) -> bool {
+    return spv_new_storage(code, nbytes, 0, m)
+}
+
+// Like spv_new for a module with storage buffers: every runtime array has `rt_len` elements (indexing past them is E_RANGE).
+fn spv_new_storage(code: u64, nbytes: usize, rt_len: usize, m: *mut Spv) -> bool {
     unsafe {
         *m = spv_zero()
+        (*m).rt_len = rt_len
         if nbytes < 20 || nbytes % 4 != 0 {
             fail(m, E_SHORT, 0)
             return false
@@ -709,6 +722,21 @@ fn init_variable(m: *mut Spv, var_id: u32, init: u32) {
     while k < n {
         memput(m, base + k, vget(m, init, k))
         k = k + 1
+    }
+}
+
+// word offset in memory of the variable with storage class `sc` and Binding `binding`; SPV_NONE = none
+fn spv_find_binding(m: *mut Spv, sc: u32, binding: u32) -> usize {
+    unsafe {
+        var id: usize = 1
+        while id < (*m).bound {
+            let v: u32 = id as u32
+            if tget(m, (*m).op, v) == 59 && cw(m, tget(m, (*m).at, v) + 3) == sc && binding_of(m, v) == binding {
+                return vget(m, v, 0) as usize
+            }
+            id = id + 1
+        }
+        return SPV_NONE
     }
 }
 
@@ -1139,6 +1167,24 @@ fn alu2(m: *mut Spv, o: u32, x: u32, y: u32) -> u32 {
     }
     fail(m, E_OP, o)
     return 0
+}
+
+fn octet(x: u32, i: u32, signed: bool) -> i32 {
+    let v: i32 = ((x >> (i * 8)) & 255) as i32
+    if signed && v > 127 {
+        return v - 256
+    }
+    return v
+}
+
+fn dot_packed(o: u32, a: u32, b: u32) -> u32 {
+    var s: i32 = 0
+    var i: u32 = 0
+    while i < 4 {
+        s = s + octet(a, i, o != 4451) * octet(b, i, o == 4450)
+        i = i + 1
+    }
+    return s as% u32
 }
 
 fn is_unary(o: u32) -> bool {
@@ -1805,6 +1851,11 @@ fn exec_value(m: *mut Spv, pc: usize, wc: usize, o: u32) {
                 vput(m, res, k, alu2(m, o, vget(m, a, k), vget(m, b, k)))
                 k = k + 1
             }
+            return
+        }
+        if o >= 4450 && o <= 4452 {
+            // SDot / UDot / SUDot of two words holding 4 packed octets each (PackedVectorFormat4x8Bit)
+            vput(m, res, 0, dot_packed(o, vget(m, cw(m, pc + 3), 0), vget(m, cw(m, pc + 4), 0)))
             return
         }
         if o == 142 || o == 143 {

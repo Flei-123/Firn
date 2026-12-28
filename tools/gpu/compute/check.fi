@@ -1,0 +1,153 @@
+// tools/gpu/compute/check.fi -- the kernels of lib/gpu/compute on the Vulkan device of this machine against the CPU, every result bit-equal.
+// Usage: check            run on the device (lavapipe counts); prints `ok` / `FAIL` lines, exit 0 = all good, 77 = no Vulkan device
+//        check dump DIR   only write DIR/saxpy.spv and DIR/ternary.spv (for spirv-val)
+import std.rt
+import std.io
+import gpu.vk_mem
+import gpu.vk_feat
+import gpu.compute.vk_compute
+import gpu.compute.saxpy_kernel
+import gpu.compute.ternary_mv
+import gpu.compute.ternary_ref
+
+const NO_DEVICE: i32 = 77
+
+fn report(ok: bool, what: str) -> i32 {
+    if ok {
+        io.fmt_print(f"ok   {what}\n")
+        return 0
+    }
+    io.fmt_print(f"FAIL {what}\n")
+    return 1
+}
+
+fn write_code(dir: u64, name: str, code: rt.Buf) -> bool {
+    var c: rt.Buf = code
+    var path: rt.Buf = rt.buf_new()
+    rt.buf_push_bytes(&path, dir, rt.c_length(dir))
+    unsafe { rt.buf_push_bytes(&path, name.p as u64, name.n) }
+    rt.buf_push(&path, 0 as u8)
+    let ok: bool = io.write_file(rt.buf_ptr(&path), rt.buf_ptr(&c), rt.buf_len(&c))
+    rt.buf_free(&path)
+    rt.buf_free(&c)
+    return ok
+}
+
+// ---- saxpy: random-looking floats, one element past n must stay untouched
+const SAXPY_N: usize = 1000003
+
+fn saxpy_x(i: usize) -> f32 { return (i as f32) * 0.37 - 3.0 }
+
+fn saxpy_y(i: usize) -> f32 { return 1.0 / ((i as f32) + 0.7) }
+
+fn check_saxpy(g: *mut vk_compute.Gpu) -> bool {
+    let n: usize = SAXPY_N + 1
+    let bytes: u64 = (n * 4) as u64
+    let host: u64 = rt.heap_alloc(n * 4)
+    var bufs: [vk_mem.Buf; 2] = [vk_compute.storage_new(g, bytes), vk_compute.storage_new(g, bytes)]
+    var i: usize = 0
+    while i < n {
+        rt.st32(host, i, __bits(saxpy_x(i)) as u32)
+        i = i + 1
+    }
+    var ok: bool = vk_compute.upload(g, &bufs[0], 0, host, bytes)
+    i = 0
+    while i < n {
+        rt.st32(host, i, __bits(saxpy_y(i)) as u32)
+        i = i + 1
+    }
+    ok = vk_compute.upload(g, &bufs[1], 0, host, bytes) && ok
+    var code: rt.Buf = saxpy_kernel.code()
+    var k: vk_compute.Kernel = vk_compute.kernel_new(g, rt.buf_ptr(&code), rt.buf_len(&code), 2, saxpy_kernel.PUSH_BYTES, 1)
+    var handles: [u64; 2] = [bufs[0].buf, bufs[1].buf]
+    var set: u64 = 0
+    unsafe { set = vk_compute.kernel_bind(g, &k, (&handles[0]) as u64, 2) }
+    let a: f32 = 1.7
+    var args: [u32; 2] = [__bits(a) as u32, SAXPY_N as u32]
+    let group: usize = saxpy_kernel.GROUP as usize
+    unsafe { ok = vk_compute.begin(g) && vk_compute.dispatch(g, &k, set, (&args[0]) as u64, ((n + group - 1) / group) as u64, 1, 1) && ok }
+    ok = vk_compute.finish(g) && vk_compute.download(g, &bufs[1], 0, host, bytes) && ok
+    i = 0
+    while i < n && ok {
+        var want: f32 = saxpy_y(i)
+        if i < SAXPY_N { want = a * saxpy_x(i) + want }
+        ok = rt.ld32(host, i) == (__bits(want) as u32)
+        i = i + 1
+    }
+    vk_compute.kernel_free(g, &k)
+    vk_compute.storage_free(g, &bufs[0])
+    vk_compute.storage_free(g, &bufs[1])
+    rt.buf_free(&code)
+    rt.heap_free(host, n * 4)
+    return ok
+}
+
+// ---- ternary matrix x vector
+const ROWS: usize = 1024
+const COLS: usize = 2048
+
+fn check_ternary(g: *mut vk_compute.Gpu) -> bool {
+    let w: u64 = rt.heap_alloc(ROWS * COLS)
+    let x: u64 = rt.heap_alloc(COLS)
+    ternary_ref.fill_weights(w, ROWS * COLS, 12345)
+    ternary_ref.fill_activations(x, COLS, 777)
+    let w_bytes: usize = ternary_mv.weight_words(ROWS, COLS) * 4
+    let x_bytes: usize = ternary_mv.activation_words(COLS) * 4
+    let packed: u64 = rt.heap_alloc(w_bytes)
+    var bufs: [vk_mem.Buf; 3] = [vk_compute.storage_new(g, w_bytes as u64), vk_compute.storage_new(g, x_bytes as u64), vk_compute.storage_new(g, (ROWS * 4) as u64)]
+    ternary_mv.pack_weights(w, ROWS, COLS, packed)
+    var ok: bool = vk_compute.upload(g, &bufs[0], 0, packed, w_bytes as u64)
+    ternary_mv.pack_activations(x, COLS, packed)
+    ok = vk_compute.upload(g, &bufs[1], 0, packed, x_bytes as u64) && ok
+    var code: rt.Buf = ternary_mv.code()
+    var k: vk_compute.Kernel = vk_compute.kernel_new(g, rt.buf_ptr(&code), rt.buf_len(&code), 3, ternary_mv.PUSH_BYTES, 1)
+    var handles: [u64; 3] = [bufs[0].buf, bufs[1].buf, bufs[2].buf]
+    var set: u64 = 0
+    unsafe { set = vk_compute.kernel_bind(g, &k, (&handles[0]) as u64, 3) }
+    let scale: f32 = 0.25
+    var args: [u32; 2] = [(COLS / 16) as u32, __bits(scale) as u32]
+    unsafe { ok = vk_compute.begin(g) && vk_compute.dispatch(g, &k, set, (&args[0]) as u64, (ROWS / (ternary_mv.GROUP as usize)) as u64, 1, 1) && ok }
+    ok = vk_compute.finish(g) && vk_compute.download(g, &bufs[2], 0, packed, (ROWS * 4) as u64) && ok
+    var r: usize = 0
+    while r < ROWS && ok {
+        ok = rt.ld32(packed, r) == (__bits((ternary_ref.plain_row(w, x, COLS, r) as f32) * scale) as u32)
+        r = r + 1
+    }
+    vk_compute.kernel_free(g, &k)
+    var i: usize = 0
+    while i < 3 {
+        vk_compute.storage_free(g, &bufs[i])
+        i = i + 1
+    }
+    rt.buf_free(&code)
+    rt.heap_free(w, ROWS * COLS)
+    rt.heap_free(x, COLS)
+    rt.heap_free(packed, w_bytes)
+    return ok
+}
+
+fn main(start: u64) -> i32 {
+    if rt.arg_count(start) >= 3 {
+        let dir: u64 = rt.arg_ptr(start, 2)
+        return report(write_code(dir, "/saxpy.spv", saxpy_kernel.code()) && write_code(dir, "/ternary.spv", ternary_mv.code()), "kernels written")
+    }
+    var g: vk_compute.Gpu = vk_compute.gpu_new()
+    if !vk_compute.gpu_open(&g, vk_feat.DOT_PRODUCT, true) {
+        io.fmt_print(f"no Vulkan device (step {g.v.step})\n")
+        return NO_DEVICE
+    }
+    io.print("device ")
+    io.print_c(g.v.name)
+    io.print("\n")
+    var bad: i32 = report(check_saxpy(&g), "saxpy: 1000003 floats bit-equal with the CPU")
+    if (g.v.have & vk_feat.DOT_PRODUCT) != 0 {
+        bad = bad + report(check_ternary(&g), "ternary 1024 x 2048: every row equals the CPU")
+    } else {
+        io.print_line("skip ternary: the device has no integer dot product")
+    }
+    var st: [u64; 4] = [0; 4]
+    vk_mem.mem_stats(&g.x, &st)
+    bad = bad + report(st[2] == 2 * vk_compute.STAGING_BYTES, "only the staging buffers are still allocated")
+    vk_compute.gpu_close(&g)
+    return bad
+}

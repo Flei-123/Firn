@@ -8,6 +8,8 @@ there; the tests need no tool). First step of "interpreter first, JIT later" fro
 | call | meaning |
 |---|---|
 | `spv_new(code_ptr, octets, &m) -> bool` | reads + validates the structure, copies the module, evaluates constants. On `false`: `m.err`, `m.err_op` |
+| `spv_new_storage(code_ptr, octets, rt_len, &m) -> bool` | the same for a module with storage buffers: every runtime array gets `rt_len` elements |
+| `spv_find_binding(&m, storage, binding)` | word offset of the variable with this Binding (12 StorageBuffer, 9 PushConstant without a decoration = binding 0) |
 | `spv_find_entry(&m, model) -> u32` | function id of the first `OpEntryPoint` of the model (0 Vertex, 4 Fragment, 5 GLCompute); 0 = none |
 | `spv_find_location(&m, storage, loc)` / `spv_find_builtin(&m, storage, builtin)` | word offset of an Input (1) / Output (3) / ... variable; `SPV_NONE` = not found. Built-ins inside a block struct (`gl_Position`) work |
 | `spv_mem_set/get(&m, base, k[, v])`, `spv_mem_set_f32/get_f32` | host side of the I/O: word `k` of the variable at `base` |
@@ -27,7 +29,7 @@ is allocated per run. Every access of a module is bounds checked: a damaged modu
 * Binary: header, instruction boundaries, id bound, types (bool, 32-bit int/float, vector, matrix, array, struct, pointer, function, void), constants (incl. `Spec*` with their default), composite constants, `OpConstantNull`, `OpUndef` (zero).
 * Memory: `OpVariable` (initialisers), `OpLoad`, `OpStore`, `OpAccessChain`/`InBounds` (constant and dynamic indices, range checked), `OpCopyMemory`.
 * Arithmetic: `IAdd ISub IMul UDiv SDiv UMod SRem SMod SNegate`, `FAdd FSub FMul FDiv FRem FMod FNegate`, shifts, `And Or Xor Not`, all integer / float (ordered + unordered) comparisons, logical ops, `Select`, `Any/All`, `IsNan/IsInf`, conversions (`ConvertFToS/U`, `SToF/UToF` saturating, `Bitcast`, `CopyObject`).
-* Vectors/matrices/composites: `CompositeConstruct/Extract/Insert`, `VectorShuffle`, `VectorExtractDynamic/InsertDynamic`, `VectorTimesScalar`, `MatrixTimesScalar`, `MatrixTimesVector`, `VectorTimesMatrix`, `MatrixTimesMatrix`, `Transpose`, `Dot`.
+* Vectors/matrices/composites: `CompositeConstruct/Extract/Insert`, `VectorShuffle`, `VectorExtractDynamic/InsertDynamic`, `VectorTimesScalar`, `MatrixTimesScalar`, `MatrixTimesVector`, `VectorTimesMatrix`, `MatrixTimesMatrix`, `Transpose`, `Dot`, packed `SDot/UDot/SUDot` (4x8 bit in a word).
 * Control flow: `Label`, `Branch`, `BranchConditional`, `Switch`, `Phi` (swap-safe), `LoopMerge/SelectionMerge` (ignored hints), `FunctionCall` with arguments and `ReturnValue` (no recursion), `Return`, `Kill`.
 * `GLSL.std.450`: Round RoundEven Trunc FAbs SAbs FSign SSign Floor Ceil Fract Sin Cos Tan Atan Atan2 Pow Exp Log Exp2 Log2 Sqrt InverseSqrt FMin/UMin/SMin FMax/UMax/SMax FClamp/UClamp/SClamp FMix Step SmoothStep Fma Length Distance Cross Normalize Reflect.
 
@@ -44,7 +46,7 @@ is allocated per run. Every access of a module is bounds checked: a damaged modu
 ## NOT supported (errors `E_OP` / `E_TYPE`, listed so nobody guesses)
 * Images other than 2D/float: 1D, 3D, Cube, Rect, Buffer, arrayed, multisampled, integer sampled types; `OpImageSampleDref*`, `OpImageGather`, `OpImageDrefGather`, `OpImageRead/Write`, storage images, `MinLod`, `Sample`, `ConstOffsets`, `OpImageQueryFormat/Order`; anisotropic filtering; sRGB decode; texel formats other than RGBA8 / RGBA32F; texture arrays only via `Binding + index` handles.
 * Subgroup / atomic / barrier ops (barriers are ignored), ray tracing. Quad derivatives only via `spv_run_quad` (always 4 lanes, no helper-lane masking of `OpKill`).
-* 16/64-bit scalars (`Int64`, `Float64`, `Float16`), `OpSpecConstantOp`, `OpRuntimeArray`, `OpPtrAccessChain`, `OpArrayLength`, physical storage buffers, `OpBitFieldInsert/Extract`, `OpBitCount`, `OpFwidth`...
+* 16/64-bit scalars (`Int64`, `Float64`, `Float16`), `OpSpecConstantOp`, `OpPtrAccessChain`, `OpArrayLength`, physical storage buffers, `OpBitFieldInsert/Extract`, `OpBitCount`, `OpFwidth`...
 * GLSL.std.450 not listed above (Asin Acos Sinh... Determinant MatrixInverse Frexp Ldexp, PackDouble2x32/UnpackDouble2x32, Interpolate*, FaceForward, Refract, NMin/NMax/NClamp).
 * `Offset`/`ArrayStride`/`Binding`/`DescriptorSet` decorations are ignored: uniform/storage buffers are plain variables set word by word, not a std140 byte image.
 * Transcendentals (`Sin Cos Exp Log Pow ...`) are f64 `std.math` rounded to f32: NOT the bits of a GPU, error < 1e-5 in the tests. `Fma` is not fused. `Dot` sums left to right.
