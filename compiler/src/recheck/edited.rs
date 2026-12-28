@@ -67,7 +67,7 @@ impl Edited<'_> {
             return Ok(Translation::Failed(crate::report(&errors)));
         }
         let module = module.ok_or("the front end gave no module")?;
-        Ok(Translation::Done(Renewed { module, key: self.key(plan.state()), plan, messages: errors, warnings }))
+        Ok(Translation::Done(Renewed { module, plan, messages: errors, warnings }))
     }
 
     /// The build goes on with what `translate` found.
@@ -163,7 +163,7 @@ impl Edited<'_> {
             return;
         }
         self.record_inputs(state);
-        let key = self.key(state);
+        let key = self.key();
         if crate::check::verdict::store(self.slot.dir, &key) {
             self.finished(&key);
         }
@@ -175,9 +175,8 @@ impl Edited<'_> {
         }
     }
 
-    fn key(&self, state: &State) -> String {
-        let digests = self.digests();
-        let files = state.files.iter().map(|f| (f.path.as_str(), digests.get(&f.path).map_or(f.digest.as_str(), |d| d.as_str())));
-        buildcache::edited_key(self.slot.key, files)
+    /// Names the edited program in the cache.
+    pub(crate) fn key(&self) -> String {
+        buildcache::program_key(self.slot.key, &self.seen)
     }
 }

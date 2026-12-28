@@ -77,7 +77,9 @@ FIRN_CACHE_PROOF=x "$FIRNC" $WA main.fi -o fenv.wasm 2> fenv.log
 echo "== 4. compiler binary =="
 mkdir -p bin
 cp "$FIRNC" bin/firnc
-printf 'x' >> bin/firnc
+# The linker's digest of the binary names the compiler (compiler_id.rs): 16 bytes of note head, then the digest.
+ID_AT=$(readelf -SW bin/firnc | awk '{ for (i = 1; i < NF; i++) if ($i == ".note.gnu.build-id") print $(i + 3) }')
+printf 'other id' | dd of=bin/firnc bs=1 seek=$((16#$ID_AT + 16)) conv=notrunc 2> /dev/null
 bin/firnc $WA main.fi -o c2.wasm 2> c2.log
 [ "$(ev c2.log)" = "cache: miss cache: store " ]; check "other compiler binary = miss" $?
 cmp -s c2.wasm cold.wasm; check "other binary, same module" $?

@@ -1040,34 +1040,16 @@ fn run(opts: &Options) -> i32 {
     let cache_dir = cache_dir_for(opts);
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
     let manifest_paths: Vec<String> = world.packages.iter().map(|p| p.manifestpfad.clone()).collect();
-    let resolve_key = match &cache_dir {
-        Some(_) if !opts.lock && !opts.locked => buildcache::resolve_key(&cli_args, &manifest_paths),
-        _ => None,
-    };
+    let program_id = cache_dir.as_ref().and_then(|_| buildcache::resolve_key(&cli_args, &manifest_paths));
+    let resolve_key = program_id.clone().filter(|_| !opts.lock && !opts.locked);
     if let (Some(dir), Some(rkey)) = (&cache_dir, &resolve_key) {
         let answer = match cachemanifest::lookup(dir, rkey) {
             Lookup::Same(key) => cache_hit(opts, path, &target_out_manifest, dir, &key),
             Lookup::Edited(seen) => {
                 let edited = recheck::Edited { slot: recheck::Slot { dir, key: rkey }, opts, world: &world, root: path, seen };
-                match opts.emit {
-                    Emit::Check if recheck::can_follow(opts) => edited.check(),
-                    _ if rebuild::can_follow(opts) => {
-                        let mut tm = Timings::new(phase_timings(opts));
-                        match rebuild::follow(&edited) {
-                            Some(rebuild::Outcome::Failed(code)) => Some(code),
-                            Some(rebuild::Outcome::Done(rebuild::Program { module, key })) => {
-                                tm.mark("partial front end");
-                                let note = |key: &str| edited.finished(key);
-                                let entry = Some(CacheEntry { dir, key: &key, note: &note, is_open: true });
-                                let out = target_out_manifest.clone();
-                                let back = BackEnd { opts, path, out, cli_args: &cli_args, manifest_paths: &manifest_paths, entry };
-                                Some(back_end(back, module, tm))
-                            }
-                            None => None,
-                        }
-                    }
-                    _ => None,
-                }
+                let out = target_out_manifest.clone();
+                let back = BackEnd { opts, path, out, cli_args: &cli_args, manifest_paths: &manifest_paths, entry: None };
+                after_edit(edited, dir, back)
             }
             _ => None,
         };
@@ -1149,10 +1131,7 @@ fn run(opts: &Options) -> i32 {
     if cache_dir.is_none() {
         buildcache::log("off");
     }
-    let cache_key = match &cache_dir {
-        Some(_) => buildcache::key(&cli_args, &files, &manifest_paths),
-        None => None,
-    };
+    let cache_key = program_id.as_deref().map(|id| buildcache::program_key(id, &disk::seen()));
     if let (Some(dir), Some(key)) = (&cache_dir, &cache_key) {
         if let Some(code) = cache_hit(opts, path, &target_out_manifest, dir, key) {
             if let Some(rkey) = &resolve_key {
@@ -1343,6 +1322,33 @@ fn open_entry(entry: Option<CacheEntry>) -> Option<CacheEntry> {
         buildcache::log("skip");
     }
     entry.filter(is_open)
+}
+
+/// Answers a build or check of a program that was built before and has other texts now.
+/// `None`: only a full build can tell.
+fn after_edit(edited: recheck::Edited, dir: &PathBuf, back: BackEnd) -> Option<i32> {
+    let opts = back.opts;
+    let key = edited.key();
+    if let Some(code) = cache_hit(opts, back.path, &back.out, dir, &key) {
+        edited.finished(&key);
+        return Some(code);
+    }
+    if opts.emit == Emit::Check {
+        return if recheck::can_follow(opts) { edited.check() } else { None };
+    }
+    if !rebuild::can_follow(opts) {
+        return None;
+    }
+    let mut tm = Timings::new(phase_timings(opts));
+    match rebuild::follow(&edited)? {
+        rebuild::Outcome::Failed(code) => Some(code),
+        rebuild::Outcome::Done(module) => {
+            tm.mark("partial front end");
+            let note = |key: &str| edited.finished(key);
+            let entry = Some(CacheEntry { dir, key: &key, note: &note, is_open: true });
+            Some(back_end(BackEnd { entry, ..back }, module, tm))
+        }
+    }
 }
 
 struct BackEnd<'a> {

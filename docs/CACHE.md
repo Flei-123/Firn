@@ -14,7 +14,7 @@
 
 ## Key
 
-A 128-bit non-cryptographic hash (`keyhash.rs`, two chained 128-bit-multiply lanes, about 3 GB/s) over: the bytes of the running compiler binary, the working directory, the command line (without `-o` and `--no-cache`), every `FIRN*` environment variable (except the cache switches above), path and content of every source file the module resolver read (root plus all transitive imports), and the manifests of a `--package` build.
+A 128-bit non-cryptographic hash (`keyhash.rs`, two chained 128-bit-multiply lanes, about 3 GB/s) over: the build id of the running compiler binary (`compiler_id.rs`), the working directory, the command line (without `-o` and `--no-cache`), every `FIRN*` environment variable (except the cache switches above), every file the module search read (path and digest of the text) and every path it probed with the answer, and the manifests of a `--package` build. A full build and a partial one (below) use the same key: taking an edit back is a hit.
 
 ## What is stored
 
@@ -40,7 +40,7 @@ A check that passed is stored as `objects/<key>.check` (`check/verdict.rs`): the
 
 ## Resolve manifest (hit without reading the sources)
 
-The key needs the content of every module, and finding the modules means lexing them for their imports (60 % of a hit on a big program). So a second small entry `objects/<rkey>.rm` maps the build identity to the full key. `rkey` = hash of compiler binary, working directory, command line (without `-o`), `FIRN*` environment, package manifests. The entry lists everything module resolution touched: every source file read (path + content hash) and every path probed with its answer (exists / does not exist, `is_file` for the platform twins and the sysroot marker). On the next build the listed files are re-hashed and the probes repeated; if all still hold, resolution would give the same file list, so the stored full key is used and the front end is skipped. A new file that shadows an import changes a probe answer and is therefore a miss. A damaged `.rm` is a miss. Written after every successful store and after every full-key hit. Off with `--lock` / `--locked` (the lock check needs the file list). Applies to every target, not only WebAssembly.
+The key needs the content of every module, and finding the modules means lexing them for their imports (60 % of a hit on a big program). So a second small entry `objects/<rkey>.rm` maps the build identity to the full key. `rkey` = hash of compiler binary, working directory, command line (without `-o`), `FIRN*` environment, package manifests. The entry lists everything module resolution touched: every source file read (path + content hash) and every path probed with its answer (exists / does not exist, `is_file` for the platform twins and the sysroot marker). On the next build the listed files are re-hashed and the probes repeated; if all still hold, resolution would give the same file list, so the stored full key is used and the front end is skipped. If only texts changed, the key of the edited program follows from the new digests: a program built before is a hit, another one goes to the partial build. A new file that shadows an import changes a probe answer and is therefore a miss. A damaged `.rm` is a miss. Written after every successful store and after every full-key hit. Off with `--lock` / `--locked` (the lock check needs the file list). Applies to every target, not only WebAssembly.
 
 ## WebAssembly
 

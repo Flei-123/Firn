@@ -17,8 +17,6 @@ pub(crate) enum Translation {
 
 pub(crate) struct Renewed {
     pub module: Module,
-    /// names the edited program in the cache
-    pub key: String,
     pub(super) plan: Plan,
     pub(super) messages: Diags,
     pub(super) warnings: Vec<Warning>,

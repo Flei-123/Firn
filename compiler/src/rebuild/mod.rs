@@ -13,17 +13,11 @@ use crate::recheck::{self, Edited, Slot, Translation};
 use crate::{buildcache, target, Emit, Options};
 use std::path::Path;
 
-/// What the front end of a full build would hand to the optimizer.
-pub(crate) struct Program {
-    pub module: Module,
-    /// names it in the cache
-    pub key: String,
-}
-
 pub(crate) enum Outcome {
     /// There were errors, they are printed; the exit code.
     Failed(i32),
-    Done(Program),
+    /// What the front end of a full build would hand to the optimizer.
+    Done(Module),
 }
 
 /// Shared objects, headers and foreign platforms need registries of the front
@@ -49,7 +43,7 @@ pub(crate) fn follow(edited: &Edited) -> Option<Outcome> {
             let kept = kept::load(&edited.slot).ok_or("there is no program of a full build")?;
             let module = merge::merge(kept, &mut renewed, edited.opts)?;
             edited.accept(&renewed);
-            Ok(Outcome::Done(Program { module, key: renewed.key }))
+            Ok(Outcome::Done(module))
         }
     });
     match translated {
