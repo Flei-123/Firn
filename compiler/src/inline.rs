@@ -232,11 +232,10 @@ pub(crate) fn hot_after_embed(hot: &[bool], bi: usize, new_blocks: usize) -> Vec
 pub(crate) fn loop_blocks(f: &Func) -> Vec<bool> {
     let n = f.blocks.len();
     let mut on = vec![false; n];
-    if n < 2 {
+    if !f.jumps_back() {
         return on;
     }
     let dt = crate::mem2reg::idoms(f);
-    let preds = dt.preds.clone();
     let dominates = |a: usize, b: usize| -> bool {
         let mut x = b;
         for _ in 0..=n {
@@ -258,7 +257,7 @@ pub(crate) fn loop_blocks(f: &Func) -> Vec<bool> {
         for s in blk.term.successors() {
             let h = s as usize;
             if h < n && dominates(h, b) {
-                for x in crate::licm::natural_loop(h, b, &preds) {
+                for x in crate::licm::natural_loop(h, b, &dt.preds) {
                     on[x] = true;
                 }
             }
@@ -401,6 +400,28 @@ fn inline_one_pooled(
     embed_body(caller, callee, bi, ii, pool);
 }
 
+/// Value ids of a callee -> ids in its caller. The ids are dense, so a list
+/// does it; an embedding looks up every operand of the body.
+struct ValMap(Vec<Option<Val>>);
+
+impl ValMap {
+    fn new(values: usize) -> ValMap {
+        ValMap(vec![None; values])
+    }
+
+    fn insert(&mut self, from: Val, to: Val) {
+        let at = from as usize;
+        if at >= self.0.len() {
+            self.0.resize(at + 1, None);
+        }
+        self.0[at] = Some(to);
+    }
+
+    fn get(&self, v: Val) -> Option<Val> {
+        self.0.get(v as usize).copied().flatten()
+    }
+}
+
 pub(crate) fn embed_body(caller: &mut Func, callee: &Func, bi: usize, mut ii: usize, mut pool: Option<&mut SlotPool>) {
     let (args, dst, ret_ty, call_loc) = match &caller.blocks[bi].insts[ii] {
         // ROUND 94: the position of the CALL. Everything that belongs to the
@@ -420,7 +441,7 @@ pub(crate) fn embed_body(caller: &mut Func, callee: &Func, bi: usize, mut ii: us
     } else {
         None
     };
-    let mut valmap: HashMap<Val, Val> = HashMap::default();
+    let mut valmap = ValMap::new(callee.val_types.len());
     for (k, a) in args.iter().enumerate() {
         valmap.insert(k as Val, *a);
     }
@@ -459,7 +480,7 @@ pub(crate) fn embed_body(caller: &mut Func, callee: &Func, bi: usize, mut ii: us
     for b in &callee.blocks {
         for i in &b.insts {
             if let Some(d) = i.dst {
-                if valmap.contains_key(&d) {
+                if valmap.get(d).is_some() {
                     continue;
                 }
                 let nv = f.val_types.len() as Val;
@@ -468,7 +489,7 @@ pub(crate) fn embed_body(caller: &mut Func, callee: &Func, bi: usize, mut ii: us
             }
         }
     }
-    let mv = |v: Val| -> Val { valmap.get(&v).copied().unwrap_or(v) };
+    let mv = |v: Val| -> Val { valmap.get(v).unwrap_or(v) };
 
     // 3. Create the blocks of the body + the continuation block.
     let mut blockmap: HashMap<u32, u32> = HashMap::default();
@@ -1547,7 +1568,13 @@ fn inline_by_size_with(
                         n += 1;
                         start_b = bi;
                     }
-                    None => break,
+                    None => {
+                        // mode 1 refuses by the body of the callee, which may change
+                        if rec_mode != 1 {
+                            reach.exhausted(ci, tier);
+                        }
+                        break;
+                    }
                 }
             }
         }

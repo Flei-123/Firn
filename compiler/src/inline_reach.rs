@@ -8,19 +8,27 @@
 use crate::fir::Module;
 use crate::inline::{inlinable, CallGraph};
 
+/// A function some caller calls; may be one it no longer does.
+struct Callee {
+    func: usize,
+    /// The caller was read and no call of it can be embedded, now or later:
+    /// the reasons (recursion, signature) do not change with the body.
+    refused: bool,
+}
+
 pub(crate) struct Reach {
     sizes: Vec<usize>,
     can_embed: Vec<bool>,
-    /// what each function calls; may name one it no longer does
-    calls: Vec<Vec<usize>>,
+    calls: Vec<Vec<Callee>>,
 }
 
 impl Reach {
     pub fn new(m: &Module, cg: &CallGraph) -> Reach {
+        let callees = |list: &Vec<usize>| list.iter().map(|&func| Callee { func, refused: false }).collect();
         Reach {
             sizes: m.funcs.iter().map(|f| f.inst_count()).collect(),
             can_embed: m.funcs.iter().map(inlinable).collect(),
-            calls: cg.callees().to_vec(),
+            calls: cg.callees().iter().map(callees).collect(),
         }
     }
 
@@ -31,15 +39,24 @@ impl Reach {
 
     /// `false`: no call of `caller` can be embedded in this tier.
     pub fn may_have_site(&self, caller: usize, tier: usize) -> bool {
-        self.calls[caller].iter().any(|&g| g != caller && self.fits(g, tier))
+        self.calls[caller].iter().any(|c| !c.refused && c.func != caller && self.fits(c.func, tier))
     }
 
-    /// `callee` was embedded into `caller`.
+    /// All of `caller` was read in this tier and it has no site (any more).
+    pub fn exhausted(&mut self, caller: usize, tier: usize) {
+        let mut list = std::mem::take(&mut self.calls[caller]);
+        list.iter_mut().filter(|c| self.fits(c.func, tier)).for_each(|c| c.refused = true);
+        self.calls[caller] = list;
+    }
+
+    /// `callee` was embedded into `caller`, with the calls it contains.
     pub fn embedded(&mut self, m: &Module, caller: usize, callee: usize) {
         let new = std::mem::take(&mut self.calls[callee]);
-        for g in &new {
-            if !self.calls[caller].contains(g) {
-                self.calls[caller].push(*g);
+        let list = &mut self.calls[caller];
+        for c in &new {
+            match list.iter_mut().find(|known| known.func == c.func) {
+                Some(known) => known.refused = false,
+                None => list.push(Callee { func: c.func, refused: false }),
             }
         }
         self.calls[callee] = new;

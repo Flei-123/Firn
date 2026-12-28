@@ -1102,6 +1102,12 @@ impl Func {
         self.blocks.iter().any(|b| b.has_phi())
     }
 
+    /// Without a jump to an earlier block (or itself) there is no loop, whatever
+    /// the order of the blocks.
+    pub fn jumps_back(&self) -> bool {
+        self.blocks.iter().any(|b| b.term.successors().iter().any(|&to| to <= b.id))
+    }
+
     /// Count of all instructions (for optimization tests).
     pub fn inst_count(&self) -> usize {
         self.blocks.iter().map(|b| b.insts.len()).sum()

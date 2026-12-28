@@ -770,11 +770,13 @@ pub(crate) fn nounmap_functions(m: &Module) -> HashSet<String> {
     let mut bad = vec![false; n];
     let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (fi, f) in m.funcs.iter().enumerate() {
-        let consts = const_defs(f);
+        // hardly any function has a system call
+        let mut consts = None;
         for b in &f.blocks {
             for i in &b.insts {
                 match &i.op {
                     Op::Syscall { args } => {
+                        let consts = consts.get_or_insert_with(|| const_defs(f));
                         if syscall_unmaps(args.first().and_then(|a| consts.get(a).copied())) {
                             bad[fi] = true;
                         }
@@ -1248,6 +1250,9 @@ fn scan(
     rejected: &mut HashSet<(usize, Cell)>,
     mut found: Option<&mut Vec<(usize, Vec<usize>)>>,
 ) -> bool {
+    if !f.jumps_back() {
+        return false;
+    }
     let check = found.is_some();
     let preds = crate::mem2reg::preds(f);
     let dom = crate::mem2reg::dominators(f);
