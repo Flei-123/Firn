@@ -565,6 +565,9 @@ build gsubctx
 # Caret, hit test, selection and wrapping in shaped Hindi and Arabic (tools/fui/shapedtext_main.fi).
 build shapedtext
 "$W/shapedtext"
+# Every complex script and a text field in one window (tools/fui/scriptshot_main.fi).
+build scriptshot
+"$W/scriptshot" --shot "$W/scriptshot.png" > /dev/null
 echo "== 18h. DIE PLATTFORMSCHICHT OHNE BILDSCHIRM (X11 + WIRT) =="
 # lib/window/x11.fi speaks the X11 protocol itself (no Xlib, no
 # xcb), lib/plat/fuiwirt.fi hands the events to lib/fui/control.fi.

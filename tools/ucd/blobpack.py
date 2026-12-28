@@ -25,7 +25,7 @@ def to_blob(text):
     consts = [line for line in lines[cut:] if line.startswith("const ")]
     blob = base64.b64encode(data).decode("ascii")
     out = head + consts + ["", 'const BLOB: str = "%s"' % blob, "",
-                          "fn load(p: *mut u8) {",
+                          "#[no_gc]", "fn load(p: *mut u8) {",
                           "    tableblob.unpack(p, BYTES, BLOB)", "}", ""]
     return "\n".join(out)
 
