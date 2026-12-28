@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/syllabic/lookups.fi -- GSUB features in the order a syllabic script asks for them.
+//
+// A plan is compiled once per face and script: each stage is the ascending list of lookups of one or more features.
+// Applying a stage touches only glyphs whose mask carries the stage bit.
+
+import font.ttf
+import font.gsub
+import font.gsublookup
+import font.otlayout
+import font.gposmark
+import fui.syllabic.glyphs
+
+export {
+    Plan, plan_new, plan_add, apply_stage, would_apply, PLAN_STAGES,
+}
+
+const PLAN_STAGES: usize = 16
+const PLAN_CAP: usize = 512
+const MULTI_CAP: usize = 8
+const CONTEXT_DEPTH: u32 = 3
+const LIGATURE_MAX: usize = 16
+const IGNORE_MARKS: u32 = 0x08 // lookup flag
+const GDEF_MARK: u32 = 3
+
+struct Plan {
+    idx: [u16; 512],
+    start: [u16; 17],
+    stages: usize,
+}
+
+// The things a stage needs from the face; the pointers live in the caller.
+struct Face {
+    f: *mut ttf.Font,
+    g: *mut gsub.Gsub,
+    t: otlayout.OtTable,
+    gdef: otlayout.OtTable,
+}
+
+export { Face }
+
+#[no_gc]
+fn plan_new() -> Plan {
+    return Plan { idx: [0; 512], start: [0; 17], stages: 0 }
+}
+
+// Appends one stage: the lookups of all `tags` of the script table, in lookup order.
+#[no_gc]
+fn plan_add(p: *mut Plan, t: *mut otlayout.OtTable, script: usize, tags: *mut u32, ntags: usize) {
+    unsafe {
+        if (*p).stages >= PLAN_STAGES {
+            return
+        }
+        var set: otlayout.OtLookups = otlayout.ot_lookups_none()
+        otlayout.ot_collect(t, script, 0 as u32, 0, tags, ntags, 0 as u32, &set)
+        var n: usize = (*p).start[(*p).stages] as usize
+        var i: usize = 0
+        while i < set.n && n < PLAN_CAP {
+            (*p).idx[n] = set.idx[i]
+            n = n + 1
+            i = i + 1
+        }
+        (*p).stages = (*p).stages + 1
+        (*p).start[(*p).stages] = n as u16
+    }
+}
+
+// Does the lookup look past this glyph? Only marks can be skipped.
+#[no_gc]
+fn skips(face: *mut Face, lk: usize, gid: u32) -> bool {
+    unsafe {
+        let head: usize = (*face).gdef.off
+        if head == 0 {
+            return false
+        }
+        let classes: u32 = otlayout.ot_u16(&(*face).gdef, head + 4)
+        if classes == 0 || otlayout.ot_class(&(*face).gdef, head + classes as usize, gid) != GDEF_MARK {
+            return false
+        }
+        if (otlayout.ot_u16(&(*face).t, lk + 2) & IGNORE_MARKS) != 0 as u32 {
+            return true
+        }
+        return !gposmark.lets_through(&(*face).t, &(*face).gdef, lk, gid)
+    }
+}
+
+// The glyphs from `at` on that may join a ligature, skipped marks left out; `map` holds their positions.
+#[no_gc]
+fn ligature_view(face: *mut Face, lk: usize, s: *mut glyphs.Syl, at: usize, bit: u16, view: *mut u32, map: *mut usize) -> usize {
+    var n: usize = 0
+    var i: usize = at
+    unsafe {
+        while i < (*s).n && n < LIGATURE_MAX && ((*s).mask[i] & bit) != 0 as u16 {
+            if i == at || !skips(face, lk, (*s).gid[i]) {
+                *((view as u64 + (n * 4) as u64) as *mut u32) = (*s).gid[i]
+                *((map as u64 + (n * 8) as u64) as *mut usize) = i
+                n = n + 1
+            }
+            i = i + 1
+        }
+    }
+    return n
+}
+
+#[no_gc]
+fn ligate(face: *mut Face, lk: usize, s: *mut glyphs.Syl, at: usize, bit: u16) -> bool {
+    var out: u32 = 0
+    var view: [u32; 16] = [0; 16]
+    var map: [usize; 16] = [0; 16]
+    unsafe {
+        let n: usize = ligature_view(face, lk, s, at, bit, &view[0], &map[0])
+        let used: usize = gsublookup.gsub_lk_ligature(&(*face).t, lk, &view[0], n, &out)
+        if used == 0 {
+            return false
+        }
+        var base: u8 = (*s).base[at]
+        var k: usize = used
+        while k > 1 {
+            k = k - 1
+            base = base | (*s).base[map[k]]
+            glyphs.syl_remove(s, map[k], 1)
+        }
+        (*s).gid[at] = out
+        (*s).base[at] = base
+        if used > 1 {
+            (*s).lig[at] = 1
+        }
+    }
+    return true
+}
+
+#[no_gc]
+fn multiply(face: *mut Face, lk: usize, s: *mut glyphs.Syl, at: usize) -> bool {
+    var out: [u32; 8] = [0; 8]
+    unsafe {
+        let n: usize = gsublookup.gsub_lk_multiple(&(*face).t, lk, (*s).gid[at], &out[0], MULTI_CAP)
+        if n == 0 {
+            return false
+        }
+        (*s).gid[at] = out[0]
+        var k: usize = 1
+        while k < n && glyphs.syl_insert(s, at + k - 1) {
+            (*s).gid[at + k] = out[k]
+            k = k + 1
+        }
+    }
+    return true
+}
+
+// Tells the context matcher which marks the lookup flags hide from it.
+#[no_gc]
+fn mark_skipped(face: *mut Face, li: u32, s: *mut glyphs.Syl) {
+    unsafe {
+        let lk: usize = otlayout.ot_lookup(&(*face).t, li)
+        var i: usize = 0
+        while i < (*s).n {
+            (*s).skip[i] = 0
+            if lk != 0 && skips(face, lk, (*s).gid[i]) {
+                (*s).skip[i] = 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+// Runs the nested lookups of a context rule that matched at `at`.
+#[no_gc]
+fn context(face: *mut Face, li: u32, s: *mut glyphs.Syl, at: usize, bit: u16, depth: u32) -> bool {
+    var pos: [usize; 8] = [0; 8]
+    var nested: [u32; 8] = [0; 8]
+    var n: usize = 0
+    unsafe {
+        mark_skipped(face, li, s)
+        gsub.gsub_x_reset((*face).g)
+        n = gsub.gsub_context_li((*face).f, (*face).g, li, (&(*s).gid[0]) as u64, (&(*s).skip[0]) as u64, (*s).n, at)
+        var j: usize = 0
+        while j < n && j < 8 {
+            pos[j] = gsub.gsub_act_pos((*face).g, j)
+            nested[j] = gsub.gsub_act_lookup((*face).g, j)
+            j = j + 1
+        }
+        var k: usize = 0
+        while k < n && k < 8 {
+            let before: usize = (*s).n
+            if pos[k] < (*s).n {
+                apply_at(face, nested[k], s, pos[k], bit, depth + 1)
+            }
+            // a ligature or multiple substitution shifts the positions behind it
+            var m: usize = k + 1
+            while m < n && m < 8 {
+                if pos[m] > pos[k] && pos[m] + (*s).n >= before {
+                    pos[m] = pos[m] + (*s).n - before
+                }
+                m = m + 1
+            }
+            k = k + 1
+        }
+    }
+    return n > 0
+}
+
+#[no_gc]
+fn apply_at(face: *mut Face, li: u32, s: *mut glyphs.Syl, at: usize, bit: u16, depth: u32) -> bool {
+    unsafe {
+        let lk: usize = otlayout.ot_lookup(&(*face).t, li)
+        if lk == 0 {
+            return false
+        }
+        let kind: u32 = gsublookup.gsub_lk_type(&(*face).t, lk)
+        if kind == gsublookup.GSUB_SINGLE {
+            let was: u32 = (*s).gid[at]
+            (*s).gid[at] = gsublookup.gsub_lk_single(&(*face).t, lk, was)
+            return (*s).gid[at] != was
+        }
+        if kind == gsublookup.GSUB_LIGATURE {
+            return ligate(face, lk, s, at, bit)
+        }
+        if kind == gsublookup.GSUB_MULTIPLE {
+            return multiply(face, lk, s, at)
+        }
+        if (kind == 5 as u32 || kind == 6 as u32) && depth < CONTEXT_DEPTH {
+            return context(face, li, s, at, bit, depth)
+        }
+    }
+    return false
+}
+
+#[no_gc]
+fn apply_lookup(face: *mut Face, li: u32, s: *mut glyphs.Syl, bit: u16) {
+    var i: usize = 0
+    unsafe {
+        while i < (*s).n {
+            if ((*s).mask[i] & bit) != 0 as u16 {
+                apply_at(face, li, s, i, bit, 0 as u32)
+            }
+            i = i + 1
+        }
+    }
+}
+
+#[no_gc]
+fn apply_stage(face: *mut Face, p: *mut Plan, stage: usize, s: *mut glyphs.Syl, bit: u16) {
+    unsafe {
+        if stage >= (*p).stages {
+            return
+        }
+        var i: usize = (*p).start[stage] as usize
+        while i < (*p).start[stage + 1] as usize {
+            apply_lookup(face, (*p).idx[i] as u32, s, bit)
+            i = i + 1
+        }
+    }
+}
+
+// The context matcher of font.gsub parks the buffer pointers in its struct for the duration of one call only.
+// Would the stage turn the pair into something else? (which consonants have a below-base or post-base form)
+#[allow_escape]
+#[no_gc]
+fn would_apply(face: *mut Face, p: *mut Plan, stage: usize, a: u32, b: u32) -> bool {
+    var probe: glyphs.Syl = glyphs.syl_new()
+    glyphs.syl_push(&probe, a, 0, 0xFFFF)
+    glyphs.syl_push(&probe, b, 0, 0xFFFF)
+    apply_stage(face, p, stage, &probe, 0xFFFF)
+    return probe.n != 2 || probe.gid[0] != a || probe.gid[1] != b
+}

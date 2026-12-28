@@ -12,4 +12,7 @@ fi
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 "$FIRNC" -o "$W/runshape" tools/shaping/runshape_main.fi > "$W/build.log" 2>&1 || { echo "  FAIL runshape_main build"; head -20 "$W/build.log"; exit 1; }
-python3 -I tools/shaping/runshape_cross.py "$W/runshape"
+# -B: no __pycache__ in the tree; the scripts import their neighbours, so no -I
+export PYTHONDONTWRITEBYTECODE=1
+python3 tools/shaping/runshape_cross.py "$W/runshape" || exit 1
+python3 tools/shaping/damaged.py "$W/runshape"

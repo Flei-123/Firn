@@ -7,6 +7,8 @@ import sys
 
 import uharfbuzz as hb
 
+import syllabic_cases
+
 DEJAVU = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 FREESERIF = "/usr/share/fonts/truetype/freefont/FreeSerif.ttf"
 
@@ -62,15 +64,18 @@ def ours(binary, path, script, rtl, word):
 
 def main():
     binary, failed, run = sys.argv[1], 0, 0
-    for path, script, rtl, word in CASES:
+    missing = set()
+    for path, script, rtl, word in CASES + list(syllabic_cases.cases()):
         if not os.path.exists(path):
-            print("SKIP (no font):", path)
+            if path not in missing:
+                print("SKIP (no font):", path)
+                missing.add(path)
             continue
         run += 1
         want, want_width = harfbuzz(path, rtl, word)
         got, got_width = ours(binary, path, script, rtl, word)
         # Mark order inside a cluster is free: compare the placed glyphs as a set.
-        if word in KNOWN:
+        if word in KNOWN or (os.path.basename(path), word) in syllabic_cases.KNOWN:
             continue
         if sorted(want) != sorted(got) or want_width != got_width:
             failed += 1
