@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/svg/svgsheet.fi -- CSS inside an SVG: the `style` attribute, the `<style>` element and the
+// cascade over the attribute. The registry holds ONE document: `sheet_collect` once per image.
+
+import svg.matrix
+import svg.svgxml
+import svg.svgnames
+
+export { style_value, sheet_collect, get_value }
+
+// A property from the `style` attribute. `style="fill:red;stroke:none"`
+#[no_gc]
+fn style_value(b: *mut svgxml.Tree, i: u32, w: u64, wn: usize, ra: *mut usize,
+    rn: *mut usize) -> bool {
+    unsafe {
+        var sa: usize = 0
+        var sn: usize = 0
+        var style_name: [u8; 5] = "style"
+        if !svgxml.attr_value(b, i, (&style_name[0]) as u64, 5, &sa, &sn) {
+            return false
+        }
+        return block_value(svgxml.tree_pool(b), sa, sn, w, wn, ra, rn)
+    }
+}
+
+// ONE PROPERTY FROM A DECLARATION BLOCK.
+//
+// Separate from
+// the question WHERE the block comes from: from the `style` attribute
+// of an element or from a rule of the `<style>` element in the
+// document (see `sheet_collect`). Both look the same --
+// `name: value; name: value`.
+#[no_gc]
+fn block_value(p: u64, ba: usize, bn: usize, w: u64, wn: usize,
+    ra: *mut usize, rn: *mut usize) -> bool {
+    unsafe {
+        let sa: usize = ba
+        let end: usize = ba + bn
+        var j: usize = sa
+        while j < end {
+            while j < end && (matrix.is_empty(matrix.read_byte(p, j))
+                || matrix.read_byte(p, j) == 59) {
+                j = j + 1
+            }
+            let name_from: usize = j
+            while j < end && matrix.read_byte(p, j) != 58
+            && matrix.read_byte(p, j) != 59 {
+                j = j + 1
+            }
+            var name_to: usize = j
+            while name_to > name_from && matrix.is_empty(matrix.read_byte(p, name_to - 1)) {
+                name_to = name_to - 1
+            }
+            if j >= end || matrix.read_byte(p, j) != 58 {
+                // No colon -- rubbish, skip to the next semicolon.
+                while j < end && matrix.read_byte(p, j) != 59 {
+                    j = j + 1
+                }
+                continue
+            }
+            j = j + 1
+            while j < end && matrix.is_empty(matrix.read_byte(p, j)) {
+                j = j + 1
+            }
+            let value_from: usize = j
+            while j < end && matrix.read_byte(p, j) != 59 {
+                j = j + 1
+            }
+            var value_to: usize = j
+            while value_to > value_from && matrix.is_empty(matrix.read_byte(p, value_to - 1)) {
+                value_to = value_to - 1
+            }
+            if name_to - name_from == wn {
+                var k: usize = 0
+                var equal: bool = true
+                while k < wn {
+                    if matrix.read_byte(p, name_from + k) != matrix.read_byte(w, k) {
+                        equal = false
+                        break
+                    }
+                    k = k + 1
+                }
+                if equal {
+                    *ra = value_from
+                    *rn = value_to - value_from
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
+const REG_MAX: usize = 128
+// selector kinds: 0 type, 1 class, 2 id, 3 `*`
+static mut G_REG_KIND: [u32; 128] = [0 as u32; 128]
+static mut G_REG_HASH: [u32; 128] = [0 as u32; 128]
+static mut G_REG_A: [usize; 128] = [0 as usize; 128]
+static mut G_REG_N: [usize; 128] = [0 as usize; 128]
+static mut G_REG_SPECIFICITY: [u32; 128] = [0 as u32; 128]
+static mut G_NREG: usize = 0
+
+#[no_gc]
+fn sheet_clear() {
+    G_NREG = 0
+}
+
+// A selector, already cut to size. `false` means: not
+// supported, the rule is left out.
+#[no_gc]
+fn selector_remember(p: u64, from_in: usize, to_in: usize, ba: usize,
+    bn: usize) {
+    var from: usize = from_in
+    var to: usize = to_in
+    while from < to && matrix.is_empty(matrix.read_byte(p, from)) {
+        from = from + 1
+    }
+    while to > from && matrix.is_empty(matrix.read_byte(p, to - 1)) {
+        to = to - 1
+    }
+    if to <= from || G_NREG >= REG_MAX {
+        return
+    }
+    // Everything that is more than ONE simple selector stays outside.
+    var k: usize = from
+    while k < to {
+        let c: u32 = matrix.read_byte(p, k)
+        if matrix.is_empty(c) || c == 62 || c == 43 || c == 126 || c == 58
+        || c == 91 || c == 40 {
+            return
+        }
+        if k > from && (c == 46 || c == 35) {
+            return
+        }
+        k = k + 1
+    }
+    let c0: u32 = matrix.read_byte(p, from)
+    var kind: u32 = 0
+    var specificity: u32 = 1
+    var na: usize = from
+    if c0 == 46 {
+        kind = 1
+        specificity = 10
+        na = from + 1
+    } else if c0 == 35 {
+        kind = 2
+        specificity = 100
+        na = from + 1
+    } else if c0 == 42 && to - from == 1 {
+        kind = 3
+        specificity = 0
+        na = from
+    }
+    if kind != 3 && to <= na {
+        return
+    }
+    let slot: usize = G_NREG
+    G_REG_KIND[slot] = kind
+    G_REG_HASH[slot] = svgnames.hash(p, na, to - na)
+    G_REG_A[slot] = ba
+    G_REG_N[slot] = bn
+    G_REG_SPECIFICITY[slot] = specificity
+    G_NREG = slot + 1
+}
+
+// The text of a `<style>` element: rule by rule.
+#[no_gc]
+fn sheet_read(p: u64, a: usize, n: usize) {
+    let end: usize = a + n
+    var j: usize = a
+    while j < end {
+        // Comments and whitespace away.
+        if matrix.read_byte(p, j) == 47 && j + 1 < end
+        && matrix.read_byte(p, j + 1) == 42 {
+            j = j + 2
+            while j + 1 < end && !(matrix.read_byte(p, j) == 42
+                && matrix.read_byte(p, j + 1) == 47) {
+                j = j + 1
+            }
+            j = j + 2
+            continue
+        }
+        if matrix.is_empty(matrix.read_byte(p, j)) {
+            j = j + 1
+            continue
+        }
+        // An `@` rule: skip to the semicolon or over its block.
+        if matrix.read_byte(p, j) == 64 {
+            var depth: usize = 0
+            while j < end {
+                let c2: u32 = matrix.read_byte(p, j)
+                if c2 == 123 {
+                    depth = depth + 1
+                } else if c2 == 125 {
+                    j = j + 1
+                    if depth <= 1 {
+                        break
+                    }
+                    depth = depth - 1
+                    continue
+                } else if c2 == 59 && depth == 0 {
+                    j = j + 1
+                    break
+                }
+                j = j + 1
+            }
+            continue
+        }
+        let selector_from: usize = j
+        while j < end && matrix.read_byte(p, j) != 123 {
+            j = j + 1
+        }
+        if j >= end {
+            return
+        }
+        let selector_to: usize = j
+        j = j + 1
+        let block_from: usize = j
+        while j < end && matrix.read_byte(p, j) != 125 {
+            j = j + 1
+        }
+        let block_to: usize = j
+        if j < end {
+            j = j + 1
+        }
+        // Split the selector list at the commas.
+        var t: usize = selector_from
+        var piece: usize = selector_from
+        while t <= selector_to {
+            if t == selector_to || matrix.read_byte(p, t) == 44 {
+                selector_remember(p, piece, t, block_from, block_to - block_from)
+                piece = t + 1
+            }
+            t = t + 1
+        }
+    }
+}
+
+// Collect all `<style>` elements of the tree. Once per image.
+#[no_gc]
+fn sheet_collect(b: *mut svgxml.Tree) {
+    sheet_clear()
+    let p: u64 = svgxml.tree_pool(b)
+    let n: usize = svgxml.node_count(b)
+    var i: usize = 0
+    while i < n {
+        let e: u32 = i as u32
+        if svgxml.node_type(b, e) == svgxml.K_ELEM && svgnames.name_hash(b, e)
+        == svgnames.N_STYLE {
+            var c: u32 = svgxml.node_kind(b, e)
+            while c != svgxml.KEINER {
+                if svgxml.node_type(b, c) == svgxml.K_TEXT {
+                    sheet_read(p, svgxml.node_text_a(b, c),
+                        svgxml.node_text_n(b, c))
+                }
+                c = svgxml.node_next(b, c)
+            }
+        }
+        i = i + 1
+    }
+}
+
+// Does rule `k` fit element `i`?
+#[no_gc]
+fn rule_fits(b: *mut svgxml.Tree, i: u32, k: usize) -> bool {
+    unsafe {
+        let kind: u32 = G_REG_KIND[k]
+        if kind == 3 {
+            return true
+        }
+        if kind == 0 {
+            return svgnames.name_hash(b, i) == G_REG_HASH[k]
+        }
+        let p: u64 = svgxml.tree_pool(b)
+        var a: usize = 0
+        var n: usize = 0
+        if kind == 2 {
+            var id_name: [u8; 2] = "id"
+            if !svgxml.attr_value(b, i, (&id_name[0]) as u64, 2, &a, &n) {
+                return false
+            }
+            return svgnames.hash(p, a, n) == G_REG_HASH[k]
+        }
+        var class_name: [u8; 5] = "class"
+        if !svgxml.attr_value(b, i, (&class_name[0]) as u64, 5, &a, &n) {
+            return false
+        }
+        let end: usize = a + n
+        var j: usize = a
+        while j < end {
+            while j < end && matrix.is_empty(matrix.read_byte(p, j)) {
+                j = j + 1
+            }
+            let from: usize = j
+            while j < end && !matrix.is_empty(matrix.read_byte(p, j)) {
+                j = j + 1
+            }
+            if j > from && svgnames.hash(p, from, j - from) == G_REG_HASH[k] {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+// The value from the style sheet -- the one with the highest precedence, at
+// a tie the later one.
+#[no_gc]
+fn sheet_value(b: *mut svgxml.Tree, i: u32, w: u64, wn: usize, ra: *mut usize,
+    rn: *mut usize) -> bool {
+    unsafe {
+        if G_NREG == 0 {
+            return false
+        }
+        let p: u64 = svgxml.tree_pool(b)
+        var found: bool = false
+        var best: u32 = 0
+        var k: usize = 0
+        while k < G_NREG {
+            var a: usize = 0
+            var n: usize = 0
+            if block_value(p, G_REG_A[k], G_REG_N[k], w, wn, &a, &n)
+            && rule_fits(b, i, k) {
+                if !found || G_REG_SPECIFICITY[k] >= best {
+                    best = G_REG_SPECIFICITY[k]
+                    *ra = a
+                    *rn = n
+                    found = true
+                }
+            }
+            k = k + 1
+        }
+        return found
+    }
+}
+
+// The value of a paint statement: first `style`, then the style sheet, then the
+// attribute (CSS 2.1, 6.4.4).
+#[no_gc]
+fn get_value(b: *mut svgxml.Tree, i: u32, w: u64, wn: usize, ra: *mut usize,
+    rn: *mut usize) -> bool {
+    if style_value(b, i, w, wn, ra, rn) {
+        return true
+    }
+    if sheet_value(b, i, w, wn, ra, rn) {
+        return true
+    }
+    return svgxml.attr_value(b, i, w, wn, ra, rn)
+}

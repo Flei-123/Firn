@@ -311,6 +311,8 @@ echo "== 10c. DAS PORTIERTE lib/svg IM FIRN-BAUM =="
 # accent colour -- Justin's addition of 13.09.2026.
 build uisvg
 "$W/uisvg"
+build svgmodules
+"$W/svgmodules"
 
 echo
 echo "== 10d. THE PICTURE ON THE WIDGET =="
