@@ -29,6 +29,7 @@ import std.rt
 import std.env
 import std.dynlib
 import gpu.vkplat
+import gpu.vk_feat
 
 export {
     Vk, Target, Pipe, Buf, Sc, vk_new, target_new_blank, pipe_blank, buf_blank, sc_blank,
@@ -137,6 +138,7 @@ const F_GET_SC_IMAGES: usize = 64
 const F_ACQUIRE: usize = 65
 const F_PRESENT: usize = 66
 const F_SURF_MODES: usize = 67
+const F_PHYS_FEATURES2: usize = 68
 const F_COUNT: usize = 72
 
 const SCRATCH: usize = 16384
@@ -170,6 +172,8 @@ struct Vk {
     last_res: u64, // last non-zero VkResult (low 32 bits) seen by submit / acquire / present; gpu.vk_life resets it
     inj_site: i32, // INJ_*: the next call at this site returns inj_res instead (tests: simulated DEVICE_LOST etc.)
     inj_res: u64,
+    want: u64, // gpu.vk_feat bits the caller wants (set before open; 0 = plain Vulkan 1.0 device)
+    have: u64, // the wanted bits that are switched on
 }
 
 struct Target {
@@ -230,7 +234,7 @@ struct Sc {
 fn vk_new() -> Vk {
     return Vk { ok: false, step: 0, lib: 0, gipa: 0, ft: 0, scratch: 0, top: 0, inst: 0, phys: 0, dev: 0, queue: 0, qfam: 0,
         pool: 0, cmd: 0, fence: 0, dev_type: 0, api_ver: 0, vendor: 0, name: 0, mprops: 0, ext_mask: 0, swapchain: false, validation: false,
-        plat: vkplat.plat_new(), cache: 0, last_res: 0, inj_site: 0, inj_res: 0 }
+        plat: vkplat.plat_new(), cache: 0, last_res: 0, inj_site: 0, inj_res: 0, want: 0, have: 0 }
 }
 
 fn target_new_blank() -> Target {
@@ -521,6 +525,9 @@ fn make_instance(v: *mut Vk, want_surface: bool) -> bool {
             w64(app, 32, cstr(v, "firn gpu.vk"))
             w32(app, 40, 1)
             w32(app, 44, 4194304) // VK_API_VERSION_1_0
+            if (*v).want != 0 {
+                w32(app, 44, vk_feat.API_1_3)
+            }
             let names: u64 = sa(v, 8 * 4)
             var cnt: u64 = 0
             var i: i32 = 0
@@ -630,6 +637,24 @@ fn pick_device(v: *mut Vk, allow_cpu: bool) -> bool {
     }
 }
 
+// The pNext chain that switches the wanted optional features on; 0 when nothing is wanted or the device is older than Vulkan 1.3.
+fn feature_chain(v: *mut Vk) -> u64 {
+    unsafe {
+        (*v).have = 0
+        if (*v).want == 0 || (*v).api_ver < vk_feat.API_1_3 {
+            return 0
+        }
+        if !isym(v, F_PHYS_FEATURES2, "vkGetPhysicalDeviceFeatures2") {
+            return 0
+        }
+        let p: u64 = sa(v, vk_feat.CHAIN_BYTES)
+        vk_feat.chain_make(p)
+        c(v, F_PHYS_FEATURES2, (*v).phys, p, 0, 0, 0, 0)
+        (*v).have = vk_feat.chain_keep(p, (*v).want)
+        return p
+    }
+}
+
 fn make_device(v: *mut Vk) -> bool {
     unsafe {
         (*v).top = 0
@@ -661,8 +686,10 @@ fn make_device(v: *mut Vk) -> bool {
             rt.st64(names, 0, cstr(v, "VK_KHR_swapchain"))
             cnt = 1
         }
+        let feats: u64 = feature_chain(v)
         let dci: u64 = sa(v, 72)
         w32(dci, 0, 3) // DEVICE_CREATE_INFO
+        w64(dci, 8, feats)
         w32(dci, 20, 1)
         w64(dci, 24, qci)
         w32(dci, 48, cnt)

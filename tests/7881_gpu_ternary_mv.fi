@@ -1,0 +1,57 @@
+// expect_exit: 0
+// tests/7881_gpu_ternary_mv.fi -- gpu.compute.ternary_mv: packed 2-bit weights x int8 activations, run by the SPIR-V interpreter, equals the
+// plain matrix product, including the extremes -128 / 127.
+import std.rt
+import gpu.spirv
+import gpu.compute.ternary_mv
+import gpu.compute.ternary_ref
+
+const ROWS: usize = 64
+const COLS: usize = 256
+const TOTAL: usize = 1024 // elements of every runtime array: the weights need 1024 words
+const STORAGE: u32 = 12
+
+fn main() -> i32 {
+    let w: u64 = rt.heap_alloc(ROWS * COLS)
+    let x: u64 = rt.heap_alloc(COLS)
+    let packed: u64 = rt.heap_alloc(TOTAL * 4)
+    ternary_ref.fill_weights(w, ROWS * COLS, 12345)
+    ternary_ref.fill_activations(x, COLS, 777)
+
+    var code: rt.Buf = ternary_mv.code()
+    var m: spirv.Spv = spirv.spv_zero()
+    if !spirv.spv_new_storage(rt.buf_ptr(&code), rt.buf_len(&code), TOTAL, &m) { return 1 }
+    ternary_mv.pack_weights(w, ROWS, COLS, packed)
+    fill(&m, 0, packed, ternary_mv.weight_words(ROWS, COLS))
+    ternary_mv.pack_activations(x, COLS, packed)
+    fill(&m, 1, packed, ternary_mv.activation_words(COLS))
+    let push: usize = spirv.spv_find_binding(&m, 9, 0)
+    spirv.spv_mem_set(&m, push, 0, (COLS / 16) as u32)
+    spirv.spv_mem_set_f32(&m, push, 1, 0.25)
+
+    let y: usize = spirv.spv_find_binding(&m, STORAGE, 2)
+    let id: usize = spirv.spv_find_builtin(&m, 1, 28)
+    let entry: u32 = spirv.spv_find_entry(&m, 5)
+    var i: usize = 0
+    while i < ROWS {
+        spirv.spv_mem_set(&m, id, 0, i as u32)
+        if !spirv.spv_run(&m, entry, 100000) { return 2 }
+        if spirv.spv_mem_get_f32(&m, y, i) != (ternary_ref.plain_row(w, x, COLS, i) as f32) * 0.25 { return 3 }
+        i = i + 1
+    }
+    spirv.spv_free(&m)
+    rt.buf_free(&code)
+    rt.heap_free(w, ROWS * COLS)
+    rt.heap_free(x, COLS)
+    rt.heap_free(packed, TOTAL * 4)
+    return 0
+}
+
+fn fill(m: *mut spirv.Spv, binding: u32, from: u64, n: usize) {
+    let base: usize = spirv.spv_find_binding(m, STORAGE, binding)
+    var i: usize = 0
+    while i < n {
+        spirv.spv_mem_set(m, base, i, rt.ld32(from, i))
+        i = i + 1
+    }
+}

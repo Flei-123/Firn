@@ -1,0 +1,530 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/gpu/compute/spvgen.fi -- gpu.compute.spvgen: writes compute kernels as SPIR-V from Firn code, no shader compiler (docs/GPU-COMPUTE.md).
+//
+//     var m: spvgen.Mod = spvgen.mod_new(64)                       // work group of 64 x 1 x 1
+//     let y: spvgen.Mem = spvgen.buffer(&m, 0, spvgen.F32)         // storage buffer, binding 0, an array of f32
+//     let a: u32 = spvgen.push(&m, 0, spvgen.F32)                  // word 0 of the push constants
+//     let i: u32 = spvgen.global_id(&m)
+//     spvgen.store(&m, y, i, spvgen.op2(&m, spvgen.FMUL, spvgen.F32, a, spvgen.load(&m, y, i)))
+//     let code: rt.Buf = spvgen.finish(&m)                         // frees m; give buf_ptr / buf_len to vk_compute.kernel_new
+//
+// Every value is a SPIR-V id (u32). Mutable variables (`local`, `get`, `set`) take the place of phi nodes, drivers turn them into registers.
+// Control flow is structured: loop_begin / loop_end, if_begin / if_end. The builder does not type check: run spirv-val on a new kernel
+// (tools/gpu/compute/run.sh does). Output: SPIR-V 1.3, Shader + StorageBuffer, entry point `main`.
+
+import std.rt
+import std.vec
+
+export {
+    Mod, Mem, Loop, Branch, mod_new, buffer, push, global_id, local_id, group_id, constant, constant_f32, op1, op2, exact, dot4, part, load, store, local, get,
+    set, loop_begin, loop_end, if_begin, if_end, finish, BOOL, U32, I32, F32, U32X4,
+    IADD, ISUB, IMUL, UDIV, UMOD, SHL, SHR, AND, OR, XOR, FADD, FSUB, FMUL, FDIV, ULT, UGE, IEQ, INE, FLT, BITCAST, S2F, U2F, DOT_SU, DOT_SS, DOT_UU,
+    MAX_PUSH_WORDS,
+}
+
+// Fixed ids: the header declares every scalar type up front, so no lookup is needed. Unused types are valid SPIR-V.
+const VOID: u32 = 1
+const BOOL: u32 = 2
+const U32: u32 = 3
+const I32: u32 = 4
+const F32: u32 = 5
+const U32X4: u32 = 6
+const UVEC3: u32 = 7
+const FN_VOID: u32 = 8
+const MAIN: u32 = 9
+const PTR_IN_UVEC3: u32 = 10
+const V_GLOBAL: u32 = 11
+const V_LOCAL: u32 = 12
+const V_GROUP: u32 = 13
+const PTR_PUSH_BLOCK: u32 = 14
+const PUSH_BLOCK: u32 = 15
+const PUSH_ARRAY: u32 = 16
+const V_PUSH: u32 = 17
+const PTR_PUSH_U32: u32 = 18
+const FIRST_LABEL: u32 = 19
+// Five ids per element type t (BOOL..U32X4), from TYPE_ROW + (t - BOOL) * 5: pointer Function, runtime array, block, pointer to block, pointer to element
+const TYPE_ROW: u32 = 20
+const ROW_FUNC: u32 = 0
+const ROW_ARRAY: u32 = 1
+const ROW_BLOCK: u32 = 2
+const ROW_PTR_BLOCK: u32 = 3
+const ROW_PTR_ELEM: u32 = 4
+const FIRST_FREE: u32 = 45
+
+const MAX_PUSH_WORDS: u32 = 32 // 128 octets, the Vulkan minimum of maxPushConstantsSize
+
+// Storage classes
+const SC_INPUT: u32 = 1
+const SC_FUNCTION: u32 = 7
+const SC_PUSH: u32 = 9
+const SC_STORAGE: u32 = 12
+
+// Two-operand operations (SPIR-V opcodes)
+const IADD: u32 = 128
+const FADD: u32 = 129
+const ISUB: u32 = 130
+const FSUB: u32 = 131
+const IMUL: u32 = 132
+const FMUL: u32 = 133
+const UDIV: u32 = 134
+const FDIV: u32 = 136
+const UMOD: u32 = 137
+const IEQ: u32 = 170
+const INE: u32 = 171
+const UGE: u32 = 174
+const ULT: u32 = 176
+const FLT: u32 = 184
+const SHR: u32 = 194
+const SHL: u32 = 196
+const OR: u32 = 197
+const XOR: u32 = 198
+const AND: u32 = 199
+// One-operand operations
+const S2F: u32 = 111
+const U2F: u32 = 112
+const BITCAST: u32 = 124
+// Dot products of 4 x 8 bit packed in one u32
+const DOT_SS: u32 = 4450
+const DOT_UU: u32 = 4451
+const DOT_SU: u32 = 4452 // first operand signed, second unsigned
+
+struct Mod {
+    group: u32, // invocations per work group (x)
+    next: u32, // next free id
+    dot: bool, // needs the integer dot product capability
+    nbufs: u32,
+    pushes: bool,
+    decor: vec.Vec[u32],
+    decls: vec.Vec[u32], // constants and buffer variables
+    locals: vec.Vec[u32], // OpVariable of the function, must open its first block
+    body: vec.Vec[u32],
+    ctypes: vec.Vec[u32], // constant table: type, bits, id
+    cbits: vec.Vec[u32],
+    cids: vec.Vec[u32],
+}
+
+struct Mem { id: u32, elem: u32 } // a storage buffer and its element type
+
+struct Loop { index: u32, head: u32, cont: u32, merge: u32, var_id: u32 }
+
+struct Branch { merge: u32 }
+
+fn mod_new(group: u32) -> Mod {
+    return Mod { group: group, next: FIRST_FREE, dot: false, nbufs: 0, pushes: false,
+        decor: vec.vec_new[u32](), decls: vec.vec_new[u32](), locals: vec.vec_new[u32](), body: vec.vec_new[u32](),
+        ctypes: vec.vec_new[u32](), cbits: vec.vec_new[u32](), cids: vec.vec_new[u32]() }
+}
+
+// ---- words -------------------------------------------------------------------------------------------------------------
+fn w(v: *mut vec.Vec[u32], x: u32) {
+    if !vec.vec_push[u32](v, x) {
+        rt.finish(70)
+    }
+}
+
+fn ins1(v: *mut vec.Vec[u32], op: u32, a: u32) {
+    w(v, (2 << 16) | op)
+    w(v, a)
+}
+
+fn ins2(v: *mut vec.Vec[u32], op: u32, a: u32, b: u32) {
+    w(v, (3 << 16) | op)
+    w(v, a)
+    w(v, b)
+}
+
+fn ins3(v: *mut vec.Vec[u32], op: u32, a: u32, b: u32, c: u32) {
+    w(v, (4 << 16) | op)
+    w(v, a)
+    w(v, b)
+    w(v, c)
+}
+
+fn ins4(v: *mut vec.Vec[u32], op: u32, a: u32, b: u32, c: u32, d: u32) {
+    w(v, (5 << 16) | op)
+    w(v, a)
+    w(v, b)
+    w(v, c)
+    w(v, d)
+}
+
+fn ins5(v: *mut vec.Vec[u32], op: u32, a: u32, b: u32, c: u32, d: u32, e: u32) {
+    w(v, (6 << 16) | op)
+    w(v, a)
+    w(v, b)
+    w(v, c)
+    w(v, d)
+    w(v, e)
+}
+
+fn fresh(m: *mut Mod) -> u32 {
+    unsafe {
+        let id: u32 = (*m).next
+        (*m).next = id + 1
+        return id
+    }
+}
+
+fn stride(elem: u32) -> u32 {
+    if elem == U32X4 { return 16 }
+    return 4
+}
+
+fn row(elem: u32, slot: u32) -> u32 {
+    return TYPE_ROW + (elem - BOOL) * 5 + slot
+}
+
+// ---- inputs ------------------------------------------------------------------------------------------------------------
+// Storage buffer `binding` (set 0) holding a tightly packed array of U32, I32, F32 or U32X4 (one wide load of four words).
+fn buffer(m: *mut Mod, binding: u32, elem: u32) -> Mem {
+    unsafe {
+        let id: u32 = fresh(m)
+        ins3(&(*m).decls, 59, row(elem, ROW_PTR_BLOCK), id, SC_STORAGE)
+        ins3(&(*m).decor, 71, id, 34, 0) // DescriptorSet 0
+        ins3(&(*m).decor, 71, id, 33, binding)
+        (*m).nbufs = (*m).nbufs + 1
+        return Mem { id: id, elem: elem }
+    }
+}
+
+// Word `at` of the push constants as a value of type `ty`.
+fn push(m: *mut Mod, at: u32, ty: u32) -> u32 {
+    unsafe {
+        (*m).pushes = true
+        let zero: u32 = constant(m, U32, 0)
+        let index: u32 = constant(m, U32, at)
+        let p: u32 = fresh(m)
+        ins5(&(*m).body, 65, PTR_PUSH_U32, p, V_PUSH, zero, index)
+        let word: u32 = fresh(m)
+        ins3(&(*m).body, 61, U32, word, p)
+        if ty == U32 {
+            return word
+        }
+        return op1(m, BITCAST, ty, word)
+    }
+}
+
+fn builtin_x(m: *mut Mod, var_id: u32) -> u32 {
+    unsafe {
+        let all: u32 = fresh(m)
+        ins3(&(*m).body, 61, UVEC3, all, var_id)
+        let x: u32 = fresh(m)
+        ins4(&(*m).body, 81, U32, x, all, 0)
+        return x
+    }
+}
+
+// x of the invocation in the whole dispatch / in its work group / of the work group
+fn global_id(m: *mut Mod) -> u32 { return builtin_x(m, V_GLOBAL) }
+
+fn local_id(m: *mut Mod) -> u32 { return builtin_x(m, V_LOCAL) }
+
+fn group_id(m: *mut Mod) -> u32 { return builtin_x(m, V_GROUP) }
+
+// The constant with these 32 bits; one id per (type, bits), as SPIR-V wants it.
+fn constant(m: *mut Mod, ty: u32, bits: u32) -> u32 {
+    unsafe {
+        var i: usize = 0
+        while i < vec.vec_len[u32](&(*m).cids) {
+            if vec.vec_at[u32](&(*m).ctypes, i) == ty && vec.vec_at[u32](&(*m).cbits, i) == bits {
+                return vec.vec_at[u32](&(*m).cids, i)
+            }
+            i = i + 1
+        }
+        let id: u32 = fresh(m)
+        ins3(&(*m).decls, 43, ty, id, bits)
+        w(&(*m).ctypes, ty)
+        w(&(*m).cbits, bits)
+        w(&(*m).cids, id)
+        return id
+    }
+}
+
+fn constant_f32(m: *mut Mod, x: f32) -> u32 {
+    return constant(m, F32, __bits(x) as u32)
+}
+
+// ---- values ------------------------------------------------------------------------------------------------------------
+fn op1(m: *mut Mod, op: u32, ty: u32, a: u32) -> u32 {
+    unsafe {
+        let id: u32 = fresh(m)
+        ins3(&(*m).body, op, ty, id, a)
+        return id
+    }
+}
+
+// `ty` is the result type: BOOL for comparisons.
+fn op2(m: *mut Mod, op: u32, ty: u32, a: u32, b: u32) -> u32 {
+    unsafe {
+        let id: u32 = fresh(m)
+        ins4(&(*m).body, op, ty, id, a, b)
+        return id
+    }
+}
+
+// The float result `id` is rounded on its own: the driver must not fuse it with the next operation (bit-equal with the CPU).
+fn exact(m: *mut Mod, id: u32) -> u32 {
+    unsafe {
+        ins2(&(*m).decor, 71, id, 42) // NoContraction
+        return id
+    }
+}
+
+// Sum of the four 8-bit products of two packed words. DOT_SS / DOT_SU give an I32, DOT_UU a U32. Needs gpu.vk_feat DOT_PRODUCT.
+fn dot4(m: *mut Mod, op: u32, a: u32, b: u32) -> u32 {
+    unsafe {
+        (*m).dot = true
+        let id: u32 = fresh(m)
+        var ty: u32 = I32
+        if op == DOT_UU {
+            ty = U32
+        }
+        ins5(&(*m).body, op, ty, id, a, b, 0) // PackedVectorFormat4x8Bit
+        return id
+    }
+}
+
+// Word i (0..3) of a U32X4 value.
+fn part(m: *mut Mod, v: u32, i: u32) -> u32 {
+    unsafe {
+        let id: u32 = fresh(m)
+        ins4(&(*m).body, 81, U32, id, v, i)
+        return id
+    }
+}
+
+fn element(m: *mut Mod, b: Mem, index: u32) -> u32 {
+    unsafe {
+        let zero: u32 = constant(m, U32, 0)
+        let p: u32 = fresh(m)
+        ins5(&(*m).body, 65, row(b.elem, ROW_PTR_ELEM), p, b.id, zero, index)
+        return p
+    }
+}
+
+fn load(m: *mut Mod, b: Mem, index: u32) -> u32 {
+    return op1(m, 61, b.elem, element(m, b, index))
+}
+
+fn store(m: *mut Mod, b: Mem, index: u32, value: u32) {
+    unsafe {
+        let p: u32 = element(m, b, index)
+        ins2(&(*m).body, 62, p, value)
+    }
+}
+
+// ---- mutable variables ---------------------------------------------------------------------------------------------------
+fn local(m: *mut Mod, ty: u32, initial: u32) -> u32 {
+    unsafe {
+        let id: u32 = fresh(m)
+        ins3(&(*m).locals, 59, row(ty, ROW_FUNC), id, SC_FUNCTION)
+        set(m, id, initial)
+        return id
+    }
+}
+
+fn get(m: *mut Mod, var_id: u32, ty: u32) -> u32 {
+    return op1(m, 61, ty, var_id)
+}
+
+fn set(m: *mut Mod, var_id: u32, value: u32) {
+    unsafe { ins2(&(*m).body, 62, var_id, value) }
+}
+
+// ---- control flow ----------------------------------------------------------------------------------------------------------
+// for index in 0..count (U32). Body = everything up to loop_end.
+fn loop_begin(m: *mut Mod, count: u32) -> Loop {
+    unsafe {
+        let v: u32 = local(m, U32, constant(m, U32, 0))
+        let head: u32 = fresh(m)
+        let test: u32 = fresh(m)
+        let body: u32 = fresh(m)
+        let cont: u32 = fresh(m)
+        let merge: u32 = fresh(m)
+        ins1(&(*m).body, 249, head)
+        ins1(&(*m).body, 248, head)
+        ins3(&(*m).body, 246, merge, cont, 0)
+        ins1(&(*m).body, 249, test)
+        ins1(&(*m).body, 248, test)
+        let index: u32 = get(m, v, U32)
+        ins3(&(*m).body, 250, op2(m, ULT, BOOL, index, count), body, merge)
+        ins1(&(*m).body, 248, body)
+        return Loop { index: index, head: head, cont: cont, merge: merge, var_id: v }
+    }
+}
+
+fn loop_end(m: *mut Mod, l: Loop) {
+    unsafe {
+        ins1(&(*m).body, 249, l.cont)
+        ins1(&(*m).body, 248, l.cont)
+        set(m, l.var_id, op2(m, IADD, U32, l.index, constant(m, U32, 1)))
+        ins1(&(*m).body, 249, l.head)
+        ins1(&(*m).body, 248, l.merge)
+    }
+}
+
+fn if_begin(m: *mut Mod, cond: u32) -> Branch {
+    unsafe {
+        let then: u32 = fresh(m)
+        let merge: u32 = fresh(m)
+        ins2(&(*m).body, 247, merge, 0)
+        ins3(&(*m).body, 250, cond, then, merge)
+        ins1(&(*m).body, 248, then)
+        return Branch { merge: merge }
+    }
+}
+
+fn if_end(m: *mut Mod, b: Branch) {
+    unsafe {
+        ins1(&(*m).body, 249, b.merge)
+        ins1(&(*m).body, 248, b.merge)
+    }
+}
+
+// ---- output ----------------------------------------------------------------------------------------------------------------
+fn text(v: *mut vec.Vec[u32], s: str) {
+    let n: usize = s.n
+    var i: usize = 0
+    while i <= n { // <= : the terminating zero gets its word even when n is a multiple of 4
+        var word: u32 = 0
+        var k: usize = 0
+        while k < 4 {
+            if i + k < n {
+                word = word | ((rt.ld8(s.p as u64, i + k) as u32) << ((k * 8) as u32))
+            }
+            k = k + 1
+        }
+        w(v, word)
+        i = i + 4
+    }
+}
+
+fn text_words(s: str) -> u32 {
+    return (s.n / 4 + 1) as u32
+}
+
+fn emit_head(m: *mut Mod, o: *mut vec.Vec[u32]) {
+    unsafe {
+        w(o, 0x07230203)
+        w(o, 0x00010300)
+        w(o, 0) // generator: none registered
+        w(o, (*m).next)
+        w(o, 0)
+        ins1(o, 17, 1) // Shader
+        if (*m).dot {
+            ins1(o, 17, 6019) // DotProduct
+            ins1(o, 17, 6018) // DotProductInput4x8BitPacked
+            w(o, ((1 + text_words("SPV_KHR_integer_dot_product")) << 16) | 10)
+            text(o, "SPV_KHR_integer_dot_product")
+        }
+        ins2(o, 14, 0, 1) // Logical, GLSL450
+        w(o, ((3 + text_words("main") + 3) << 16) | 15)
+        w(o, 5) // GLCompute
+        w(o, MAIN)
+        text(o, "main")
+        w(o, V_GLOBAL)
+        w(o, V_LOCAL)
+        w(o, V_GROUP)
+        ins5(o, 16, MAIN, 17, (*m).group, 1, 1) // LocalSize
+    }
+}
+
+fn emit_decorations(m: *mut Mod, o: *mut vec.Vec[u32]) {
+    unsafe {
+        ins3(o, 71, V_GLOBAL, 11, 28)
+        ins3(o, 71, V_LOCAL, 11, 27)
+        ins3(o, 71, V_GROUP, 11, 26)
+        ins3(o, 71, PUSH_ARRAY, 6, 4) // ArrayStride
+        ins2(o, 71, PUSH_BLOCK, 2) // Block
+        ins4(o, 72, PUSH_BLOCK, 0, 35, 0) // Offset
+        var t: u32 = U32
+        while t <= U32X4 {
+            ins3(o, 71, row(t, ROW_ARRAY), 6, stride(t)) // ArrayStride
+            ins2(o, 71, row(t, ROW_BLOCK), 2)
+            ins4(o, 72, row(t, ROW_BLOCK), 0, 35, 0)
+            t = t + 1
+        }
+        append(o, &(*m).decor)
+    }
+}
+
+fn emit_types(o: *mut vec.Vec[u32], push_len: u32) {
+    ins1(o, 19, VOID)
+    ins1(o, 20, BOOL)
+    ins3(o, 21, U32, 32, 0)
+    ins3(o, 21, I32, 32, 1)
+    ins2(o, 22, F32, 32)
+    ins3(o, 23, U32X4, U32, 4)
+    ins3(o, 23, UVEC3, U32, 3)
+    ins2(o, 33, FN_VOID, VOID)
+    ins3(o, 32, PTR_IN_UVEC3, SC_INPUT, UVEC3)
+    ins3(o, 43, U32, push_len, MAX_PUSH_WORDS)
+    ins3(o, 28, PUSH_ARRAY, U32, push_len)
+    ins2(o, 30, PUSH_BLOCK, PUSH_ARRAY)
+    ins3(o, 32, PTR_PUSH_BLOCK, SC_PUSH, PUSH_BLOCK)
+    ins3(o, 32, PTR_PUSH_U32, SC_PUSH, U32)
+    ins3(o, 32, row(BOOL, ROW_FUNC), SC_FUNCTION, BOOL)
+    var t: u32 = U32
+    while t <= U32X4 {
+        ins3(o, 32, row(t, ROW_FUNC), SC_FUNCTION, t)
+        ins2(o, 29, row(t, ROW_ARRAY), t)
+        ins2(o, 30, row(t, ROW_BLOCK), row(t, ROW_ARRAY))
+        ins3(o, 32, row(t, ROW_PTR_BLOCK), SC_STORAGE, row(t, ROW_BLOCK))
+        ins3(o, 32, row(t, ROW_PTR_ELEM), SC_STORAGE, t)
+        t = t + 1
+    }
+    ins3(o, 59, PTR_IN_UVEC3, V_GLOBAL, SC_INPUT)
+    ins3(o, 59, PTR_IN_UVEC3, V_LOCAL, SC_INPUT)
+    ins3(o, 59, PTR_IN_UVEC3, V_GROUP, SC_INPUT)
+}
+
+fn append(o: *mut vec.Vec[u32], from: *mut vec.Vec[u32]) {
+    var i: usize = 0
+    while i < vec.vec_len[u32](from) {
+        w(o, vec.vec_at[u32](from, i))
+        i = i + 1
+    }
+}
+
+fn mod_free(m: *mut Mod) {
+    unsafe {
+        vec.vec_free[u32](&(*m).decor)
+        vec.vec_free[u32](&(*m).decls)
+        vec.vec_free[u32](&(*m).locals)
+        vec.vec_free[u32](&(*m).body)
+        vec.vec_free[u32](&(*m).ctypes)
+        vec.vec_free[u32](&(*m).cbits)
+        vec.vec_free[u32](&(*m).cids)
+    }
+}
+
+// The module as octets (4 per word, little endian). The builder is used up; the caller frees the buffer (rt.buf_free).
+fn finish(m: *mut Mod) -> rt.Buf {
+    unsafe {
+        let push_len: u32 = fresh(m)
+        var o: vec.Vec[u32] = vec.vec_new[u32]()
+        emit_head(m, &o)
+        emit_decorations(m, &o)
+        emit_types(&o, push_len)
+        if (*m).pushes {
+            ins3(&o, 59, PTR_PUSH_BLOCK, V_PUSH, SC_PUSH)
+        }
+        append(&o, &(*m).decls)
+        ins4(&o, 54, VOID, MAIN, 0, FN_VOID)
+        ins1(&o, 248, FIRST_LABEL)
+        append(&o, &(*m).locals)
+        append(&o, &(*m).body)
+        w(&o, (1 << 16) | 253)
+        w(&o, (1 << 16) | 56)
+        mod_free(m)
+        var out: rt.Buf = rt.buf_new()
+        var i: usize = 0
+        while i < vec.vec_len[u32](&o) {
+            var word: u32 = vec.vec_at[u32](&o, i)
+            rt.buf_push_bytes(&out, (&word) as u64, 4)
+            i = i + 1
+        }
+        vec.vec_free[u32](&o)
+        return out
+    }
+}

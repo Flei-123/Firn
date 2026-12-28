@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/gpu/compute/ternary_mv.fi -- gpu.compute.ternary_mv: y = scale * (W x) with weights -1 / 0 / +1 in 2 bits and int8 activations.
+//
+// The weights are unpacked in registers with a shift and a mask per 4 weights, then one 4x8 bit dot product: a weight never exists as a byte in memory.
+//   code   = weight + 1 (0, 1, 2), so W x = sum(code * x) - sum(x); sum(x) travels in word 0 of the activation buffer
+//   word k = columns 16k..16k+15 of one row; column 16k + 4g + b sits at bit 8b + 2g, so (word >> 2g) & 0x03030303 is ready for the dot product
+//   order  = LANES rows interleaved: all lanes of a hardware thread group read neighbouring words, one wide memory access and no reduction step
+//
+// Buffers: 0 = weights (weight_words), 1 = activations (activation_words), 2 = y (rows f32). Push: word 0 = cols / 16, word 1 = scale (f32).
+// Dispatch rows / GROUP groups. rows must be a multiple of GROUP, cols of COL_STEP (pad with weight 0 / activation 0).
+// Needs gpu.vk_feat DOT_PRODUCT. |y / scale| stays exact below 2^24, that is up to 131072 columns.
+
+import std.rt
+import gpu.compute.spvgen
+
+export { GROUP, COL_STEP, PUSH_BYTES, code, weight_words, activation_words, pack_weights, pack_activations }
+
+const GROUP: u32 = 64
+const PUSH_BYTES: u64 = 8
+const COL_STEP: usize = 256 // PER_WORD * UNROLL
+const LANES: usize = 32
+const PER_WORD: usize = 16
+const HEAD_WORDS: usize = 4 // sum(x) and padding: the activations start on a 16 octet boundary
+const UNROLL: u32 = 16 // weight words per loop step. Fewer leave a small matrix waiting for memory (RTX 3060, 4096 x 4096: 4 -> 31 us, 16 -> 24 us)
+const FIELD_MASK: u32 = 0x03030303
+
+fn weight_words(rows: usize, cols: usize) -> usize {
+    return rows * (cols / PER_WORD)
+}
+
+fn activation_words(cols: usize) -> usize {
+    return HEAD_WORDS + cols / 4
+}
+
+// w: rows * cols octets (i8, row by row). out: weight_words u32.
+fn pack_weights(w: u64, rows: usize, cols: usize, out: u64) {
+    let words: usize = cols / PER_WORD
+    var r: usize = 0
+    while r < rows {
+        let base: usize = r / LANES * words * LANES + r % LANES
+        var k: usize = 0
+        while k < words {
+            rt.st32(out, base + k * LANES, pack_word(w + (r * cols + k * PER_WORD) as u64))
+            k = k + 1
+        }
+        r = r + 1
+    }
+}
+
+fn pack_word(w: u64) -> u32 {
+    var word: u32 = 0
+    var c: usize = 0
+    while c < PER_WORD {
+        let field: u32 = (rt.ld8(w, c) +% (1 as u8)) as u32
+        word = word | (field << (((c % 4) * 8 + c / 4 * 2) as u32))
+        c = c + 1
+    }
+    return word
+}
+
+// x: cols octets (i8). out: activation_words u32.
+fn pack_activations(x: u64, cols: usize, out: u64) {
+    var sum: i32 = 0
+    var c: usize = 0
+    while c < cols {
+        let v: i32 = rt.ld8(x, c) as i32
+        sum = sum + v
+        if v > 127 { sum = sum - 256 }
+        c = c + 1
+    }
+    rt.mem_set(out, 0 as u8, HEAD_WORDS * 4)
+    rt.st32(out, 0, sum as% u32)
+    rt.mem_copy(out + (HEAD_WORDS * 4) as u64, x, cols)
+}
+
+fn code() -> rt.Buf {
+    var m: spvgen.Mod = spvgen.mod_new(GROUP)
+    let weights: spvgen.Mem = spvgen.buffer(&m, 0, spvgen.U32)
+    let acts: spvgen.Mem = spvgen.buffer(&m, 1, spvgen.U32X4)
+    let y: spvgen.Mem = spvgen.buffer(&m, 2, spvgen.F32)
+    let words: u32 = spvgen.push(&m, 0, spvgen.U32)
+    let scale: u32 = spvgen.push(&m, 1, spvgen.F32)
+    let lanes: u32 = spvgen.constant(&m, spvgen.U32, LANES as u32)
+    let row: u32 = spvgen.global_id(&m)
+    let block: u32 = spvgen.op2(&m, spvgen.UDIV, spvgen.U32, row, lanes)
+    let lane: u32 = spvgen.op2(&m, spvgen.UMOD, spvgen.U32, row, lanes)
+    let first: u32 = add(&m, mul(&m, mul(&m, block, words), lanes), lane)
+    let sum: u32 = spvgen.local(&m, spvgen.I32, spvgen.constant(&m, spvgen.I32, 0))
+    let unroll: u32 = spvgen.constant(&m, spvgen.U32, UNROLL)
+    let steps: spvgen.Loop = spvgen.loop_begin(&m, spvgen.op2(&m, spvgen.UDIV, spvgen.U32, words, unroll))
+    let k0: u32 = mul(&m, steps.index, unroll)
+    var word: [u32; UNROLL as usize] = [0; UNROLL as usize]
+    var x: [u32; UNROLL as usize] = [0; UNROLL as usize]
+    var u: u32 = 0
+    while u < UNROLL { // all loads first: they are in flight together, the row does not wait for memory once per word
+        let k: u32 = add(&m, k0, spvgen.constant(&m, spvgen.U32, u))
+        word[u as usize] = spvgen.load(&m, weights, add(&m, first, mul(&m, k, lanes)))
+        x[u as usize] = spvgen.load(&m, acts, add(&m, k, spvgen.constant(&m, spvgen.U32, 1)))
+        u = u + 1
+    }
+    var total: u32 = spvgen.get(&m, sum, spvgen.I32)
+    u = 0
+    while u < UNROLL {
+        total = add_word(&m, total, word[u as usize], x[u as usize])
+        u = u + 1
+    }
+    spvgen.set(&m, sum, total)
+    spvgen.loop_end(&m, steps)
+    let x_sum: u32 = spvgen.op1(&m, spvgen.BITCAST, spvgen.I32, spvgen.part(&m, spvgen.load(&m, acts, spvgen.constant(&m, spvgen.U32, 0)), 0))
+    let exact: u32 = spvgen.op2(&m, spvgen.ISUB, spvgen.I32, spvgen.get(&m, sum, spvgen.I32), x_sum)
+    let result: u32 = spvgen.op2(&m, spvgen.FMUL, spvgen.F32, spvgen.op1(&m, spvgen.S2F, spvgen.F32, exact), scale)
+    spvgen.store(&m, y, row, result)
+    return spvgen.finish(&m)
+}
+
+// total + the 16 products of one weight word with its 16 activations
+fn add_word(m: *mut spvgen.Mod, start: u32, word: u32, x: u32) -> u32 {
+    var total: u32 = start
+    var g: u32 = 0
+    while g < 4 {
+        let sum: u32 = spvgen.dot4(m, spvgen.DOT_SU, spvgen.part(m, x, g), fields(m, word, g))
+        total = spvgen.op2(m, spvgen.IADD, spvgen.I32, total, sum)
+        g = g + 1
+    }
+    return total
+}
+
+fn add(m: *mut spvgen.Mod, a: u32, b: u32) -> u32 { return spvgen.op2(m, spvgen.IADD, spvgen.U32, a, b) }
+
+fn mul(m: *mut spvgen.Mod, a: u32, b: u32) -> u32 { return spvgen.op2(m, spvgen.IMUL, spvgen.U32, a, b) }
+
+// The four weight codes of group g as octets.
+fn fields(m: *mut spvgen.Mod, word: u32, g: u32) -> u32 {
+    let shifted: u32 = spvgen.op2(m, spvgen.SHR, spvgen.U32, word, spvgen.constant(m, spvgen.U32, g * 2))
+    return spvgen.op2(m, spvgen.AND, spvgen.U32, shifted, spvgen.constant(m, spvgen.U32, FIELD_MASK))
+}

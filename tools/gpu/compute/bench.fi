@@ -1,0 +1,92 @@
+// tools/gpu/compute/bench.fi -- speed of the ternary matrix x vector kernel on the Vulkan device of this machine.
+// Usage: bench ROWS COLS REPS      (ROWS a multiple of 64, COLS of 256; default 32768 8192 50)
+// One line per run: wall time of recording, submitting and waiting for REPS dispatches, as Gweights/s and as GB/s of weight memory. Pick a matrix bigger than the
+// GPU caches, otherwise the cache is measured.
+import std.rt
+import std.io
+import std.time
+import gpu.vk_mem
+import gpu.vk_feat
+import gpu.compute.vk_compute
+import gpu.compute.ternary_mv
+import gpu.compute.ternary_ref
+
+const RUNS: usize = 7
+
+fn arg_number(start: u64, i: usize, other: usize) -> usize {
+    if rt.arg_count(start) <= i { return other }
+    let p: u64 = rt.arg_ptr(start, i)
+    var n: usize = 0
+    var k: usize = 0
+    while k < rt.c_length(p) {
+        let c: u8 = rt.ld8(p, k)
+        if c < (48 as u8) || c > (57 as u8) { return other }
+        n = n * 10 + (c as usize - 48)
+        k = k + 1
+    }
+    return n
+}
+
+// Any 2-bit pattern costs the same, so random words do as weights.
+fn random_words(p: u64, n: usize) {
+    var seed: u32 = 1
+    var i: usize = 0
+    while i < n {
+        seed = seed *% 1664525 +% 1013904223
+        rt.st32(p, i, seed)
+        i = i + 1
+    }
+}
+
+fn main(start: u64) -> i32 {
+    let rows: usize = arg_number(start, 1, 32768)
+    let cols: usize = arg_number(start, 2, 8192)
+    let reps: usize = arg_number(start, 3, 50)
+    var g: vk_compute.Gpu = vk_compute.gpu_new()
+    if !vk_compute.gpu_open(&g, vk_feat.DOT_PRODUCT, true) || g.v.have != vk_feat.DOT_PRODUCT {
+        io.print_line("no Vulkan device with integer dot product")
+        return 77
+    }
+    io.print("device ")
+    io.print_c(g.v.name)
+    let w_bytes: usize = ternary_mv.weight_words(rows, cols) * 4
+    let x_bytes: usize = ternary_mv.activation_words(cols) * 4
+    io.fmt_print(f", {rows} x {cols}, {w_bytes / 1048576} MB weights, {reps} dispatches\n")
+    let host: u64 = rt.heap_alloc(w_bytes)
+    let x: u64 = rt.heap_alloc(cols)
+    var weights: vk_mem.Buf = vk_compute.storage_new(&g, w_bytes as u64)
+    var acts: vk_mem.Buf = vk_compute.storage_new(&g, x_bytes as u64)
+    var y: vk_mem.Buf = vk_compute.storage_new(&g, (rows * 4) as u64)
+    random_words(host, w_bytes / 4)
+    var ok: bool = vk_compute.upload(&g, &weights, 0, host, w_bytes as u64)
+    ternary_ref.fill_activations(x, cols, 777)
+    ternary_mv.pack_activations(x, cols, host)
+    ok = vk_compute.upload(&g, &acts, 0, host, x_bytes as u64) && ok
+    var code: rt.Buf = ternary_mv.code()
+    var k: vk_compute.Kernel = vk_compute.kernel_new(&g, rt.buf_ptr(&code), rt.buf_len(&code), 3, ternary_mv.PUSH_BYTES, 1)
+    var handles: [u64; 3] = [weights.buf, acts.buf, y.buf]
+    var args: [u32; 2] = [(cols / 16) as u32, 1065353216]
+    var set: u64 = 0
+    unsafe { set = vk_compute.kernel_bind(&g, &k, (&handles[0]) as u64, 3) }
+    var run: usize = 0
+    while run < RUNS && ok {
+        let t0: u64 = time.monotonic_ns()
+        ok = vk_compute.begin(&g)
+        var r: usize = 0
+        while r < reps && ok {
+            unsafe { ok = vk_compute.dispatch(&g, &k, set, (&args[0]) as u64, (rows / (ternary_mv.GROUP as usize)) as u64, 1, 1) }
+            vk_compute.barrier(&g)
+            r = r + 1
+        }
+        ok = vk_compute.finish(&g) && ok
+        let ns: u64 = time.monotonic_ns() - t0
+        let weights_done: u64 = (rows * cols * reps) as u64
+        let mweights: u64 = weights_done * 1000 / ns
+        io.fmt_print(f"run {run}: {ns / 1000 / reps as u64} us per product, {mweights / 1000}.{(mweights % 1000) / 100} Gweights/s, {mweights / 4000}.{(mweights / 400) % 10} GB/s\n")
+        run = run + 1
+    }
+    vk_compute.kernel_free(&g, &k)
+    vk_compute.gpu_close(&g)
+    if !ok { return 1 }
+    return 0
+}
