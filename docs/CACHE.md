@@ -142,5 +142,16 @@ One-line change, shared 64 core host at load 70 to 95, so read the values as rou
 What is left are the phases over the whole program: inliner and `promote` (firnc1: 0.8 s), label layout and object
 writing of the assembler (kernel: 1.6 s).
 
+### Measured (29.12.2026, release-safe, seconds, medians of 7 to 9 alternating one-line builds, load 10 to 36)
+
+origin/main `03031fde7`: `bin/firnc1.fi` 1.7 to 1.9, OrientOS `kernel/kmain.fi` 4.1 to 4.7 (built-in assembler,
+`--unsafe=off`). The goal of 1.5 is not reached. Serial parts of the kernel build: inliner 1.4, partial front end 0.7,
+assembler parse and layout 0.6, stack table 0.2 (0.04 with the reserved output buffer).
+
+Beware when comparing compiler builds: with the default release profile a change of three lines moved the CPU time of
+the compiler by 25 % (codegen units split differently). The same source gives the same binary, so measure an A/B with
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` on both sides. That setting, fat LTO and PGO were all no faster than the
+build of `03031fde7`.
+
 Proof: `python3 tools/cache/random_builds.py <firnc>` (random edits against `--no-cache`, in `tools/check/run.sh`),
 `bash tools/cache/run_edits.sh`, `cargo test rebuild`.
