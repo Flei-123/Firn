@@ -56,6 +56,8 @@ fn read_declaration(toks: &[Token], i: usize, out: &mut FileDecls) {
         // a method with type parameters is no free generic function
         TokKind::KwFn if generic && !is_method(toks, i + 2) => Some(Kind::GenericFn),
         TokKind::KwFn | TokKind::KwStruct | TokKind::KwConst | TokKind::KwStatic => None,
+        // An alias is this file's own name: without it a `gc class` elsewhere would capture the bare spelling.
+        TokKind::Ident(w) if w == "type" => None,
         _ => return,
     };
     let is_mutable = matches!(toks.get(i + 1).map(|t| &t.kind), Some(TokKind::KwMut)); // `static mut X`
