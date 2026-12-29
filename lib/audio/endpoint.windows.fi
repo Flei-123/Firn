@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/audio/endpoint.windows.fi -- the default sound output as a WASAPI shared mode stream: what playing (audio.wasapi)
+// and listening in (audio.loopback) have in common. The slot numbers are those of mmdeviceapi.h and audioclient.h.
+import plat.com
+import std.rt
+
+export {
+    Endpoint, endpoint_none, endpoint_open, endpoint_close, enumerator, default_id, SAMPLES_S16, SAMPLES_F32,
+    STEP_NONE, STEP_COM, STEP_ENUM, STEP_DEFAULT, STEP_ACTIVATE, STEP_FORMAT, STEP_INIT, STEP_SERVICE,
+}
+
+// where endpoint_open stopped
+const STEP_NONE: i32 = 0
+const STEP_COM: i32 = 1 // ole32 / CoInitializeEx / CoCreateInstance(MMDeviceEnumerator)
+const STEP_ENUM: i32 = 2
+const STEP_DEFAULT: i32 = 3 // no default render endpoint (no sound device)
+const STEP_ACTIVATE: i32 = 4
+const STEP_FORMAT: i32 = 5 // unsupported rate or channels
+const STEP_INIT: i32 = 6 // IAudioClient::Initialize
+const STEP_SERVICE: i32 = 7 // GetBufferSize / GetService
+
+const SAMPLES_S16: u32 = 1 // WAVE_FORMAT_PCM
+const SAMPLES_F32: u32 = 3 // WAVE_FORMAT_IEEE_FLOAT
+
+const CLSID_ENUMERATOR: str = "BCDE0395-E52F-467C-8E3D-C4579291692E"
+const IID_ENUMERATOR: str = "A95664D2-9614-4F35-A746-DE8DB63617E6"
+const IID_AUDIO_CLIENT: str = "1CB9AD4C-DBFA-4C32-B178-C2F568A703B2"
+const CLSCTX_ALL: u64 = 23
+const CONVERT_FORMAT: u64 = 2281701376 // AUTOCONVERTPCM | SRC_DEFAULT_QUALITY: the mixer converts to the device format
+const HNS_PER_MS: u64 = 10000
+
+struct Endpoint {
+    enumr: u64, // IMMDeviceEnumerator*
+    dev: u64, // IMMDevice*
+    client: u64, // IAudioClient*
+    service: u64, // IAudioRenderClient* or IAudioCaptureClient*
+    buf_frames: u32, // size of the engine buffer
+    com: bool, // CoInitializeEx succeeded (balance with CoUninitialize)
+    step: i32,
+    hr: u32,
+}
+
+fn endpoint_none() -> Endpoint {
+    return Endpoint { enumr: 0, dev: 0, client: 0, service: 0, buf_frames: 0, com: false, step: STEP_NONE, hr: 0 }
+}
+
+// Keeps `step` and `hr`: they say why the opening failed.
+fn endpoint_close(e: *mut Endpoint) {
+    unsafe {
+        com.release((*e).service)
+        com.release((*e).client)
+        com.release((*e).dev)
+        com.release((*e).enumr)
+        if (*e).com {
+            com.finish()
+        }
+        let step: i32 = (*e).step
+        let hr: u32 = (*e).hr
+        *e = endpoint_none()
+        (*e).step = step
+        (*e).hr = hr
+    }
+}
+
+fn failed(e: *mut Endpoint, step: i32, r: u64) -> bool {
+    unsafe {
+        (*e).step = step
+        (*e).hr = com.hresult(r)
+        return false
+    }
+}
+
+// Enters COM and creates the device enumerator.
+fn enumerator(e: *mut Endpoint) -> bool {
+    unsafe {
+        (*e).com = com.begin()
+        let r: u64 = com.create(CLSID_ENUMERATOR, IID_ENUMERATOR, &(*e).enumr)
+        return (com.ok(r) && (*e).enumr != 0) || failed(e, STEP_COM, r)
+    }
+}
+
+fn default_device(e: *mut Endpoint, out: *mut u64) -> u64 {
+    unsafe { return com.m3((*e).enumr, 4, 0, 0, out as u64) } // GetDefaultAudioEndpoint(eRender, eConsole)
+}
+
+// The id of the default output right now, FNV-1a over its UTF-16 text; 0 = there is none.
+fn default_id(e: *mut Endpoint) -> u64 {
+    unsafe {
+        var dev: [u64; 1] = [0]
+        if !com.ok(default_device(e, &dev[0])) || dev[0] == 0 {
+            return 0
+        }
+        var text: [u64; 1] = [0]
+        com.m1(dev[0], 5, (&text[0]) as u64) // GetId
+        com.release(dev[0])
+        var hash: u64 = 14695981039346656037
+        var i: usize = 0
+        while text[0] != 0 && rt.ld16(text[0], i) != 0 {
+            hash = (hash ^ rt.ld16(text[0], i) as u64) *% 1099511628211
+            i = i + 1
+        }
+        com.task_free(text[0])
+        return hash
+    }
+}
+
+fn activate(e: *mut Endpoint) -> bool {
+    unsafe {
+        var r: u64 = default_device(e, &(*e).dev)
+        if !com.ok(r) || (*e).dev == 0 {
+            return failed(e, STEP_DEFAULT, r)
+        }
+        var iid: [u8; 16] = [0; 16]
+        com.guid(IID_AUDIO_CLIENT, (&iid[0]) as u64)
+        r = com.m4((*e).dev, 3, (&iid[0]) as u64, CLSCTX_ALL, 0, (&(*e).client) as u64) // Activate
+        return (com.ok(r) && (*e).client != 0) || failed(e, STEP_ACTIVATE, r)
+    }
+}
+
+fn initialize(e: *mut Endpoint, samples: u32, rate: u32, channels: u32, buffer_ms: u32, flags: u64) -> bool {
+    unsafe {
+        let width: u32 = if samples == SAMPLES_F32 { 4 } else { 2 }
+        var format: [u16; 10] = [0; 10] // WAVEFORMATEX: tag, channels, rate, octets per second, block, bits, 0
+        let f: u64 = (&format[0]) as u64
+        rt.st16(f, 0, samples as u16)
+        rt.st16(f, 1, channels as u16)
+        rt.st32(f, 1, rate)
+        rt.st32(f, 2, rate * channels * width)
+        rt.st16(f, 6, (channels * width) as u16)
+        rt.st16(f, 7, (width * 8) as u16)
+        let r: u64 = com.m6((*e).client, 3, 0, CONVERT_FORMAT | flags, buffer_ms as u64 * HNS_PER_MS, 0, f, 0)
+        return com.ok(r) || failed(e, STEP_INIT, r)
+    }
+}
+
+fn get_service(e: *mut Endpoint, iid: str) -> bool {
+    unsafe {
+        var r: u64 = com.m1((*e).client, 4, (&(*e).buf_frames) as u64) // GetBufferSize
+        if !com.ok(r) || (*e).buf_frames == 0 {
+            return failed(e, STEP_SERVICE, r)
+        }
+        var id: [u8; 16] = [0; 16]
+        com.guid(iid, (&id[0]) as u64)
+        r = com.m2((*e).client, 14, (&id[0]) as u64, (&(*e).service) as u64) // GetService
+        return (com.ok(r) && (*e).service != 0) || failed(e, STEP_SERVICE, r)
+    }
+}
+
+// The default output, `samples` = SAMPLES_*, `service` = the IID of the interface that moves the samples.
+// `flags` are further AUDCLNT_STREAMFLAGS_*. After a failure everything is closed again; `step` and `hr` say why.
+fn endpoint_open(e: *mut Endpoint, samples: u32, rate: u32, channels: u32, buffer_ms: u32, flags: u64, service: str) -> bool {
+    unsafe {
+        *e = endpoint_none()
+        let done: bool = enumerator(e) && activate(e) && initialize(e, samples, rate, channels, buffer_ms, flags)
+        && get_service(e, service)
+        if !done {
+            endpoint_close(e)
+        }
+        return done
+    }
+}

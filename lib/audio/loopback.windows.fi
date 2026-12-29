@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/audio/loopback.windows.fi -- listens to what the computer plays (WASAPI loopback of the default output).
+//
+//     import audio.loopback
+//
+//     var l: loopback.Loopback = loopback.loopback_none()
+//     if loopback.loopback_open(&l, 48000) {
+//         while running { if loopback.loopback_read(&l, 100) > 0 { use(rt.buf_ptr(&l.pcm), l.frames, l.at_us) } }
+//     }
+//     loopback.loopback_close(&l)
+//
+// Two channels of f32 at any rate, whatever the device runs at. Windows delivers nothing while nothing plays, so a read
+// that times out means silence. When the user changes the default output (plugs in headphones) the next read follows.
+//
+// HONEST
+// L1  Everything the output plays, not one program. Exclusive mode and protected streams are silent here.
+// L2  Windows 10 1703 or later: older versions do not signal the event of a loopback stream.
+// L3  Open, read and close belong to one thread (its COM apartment).
+import audio.endpoint
+import plat.com
+import std.rt
+import std.time
+
+export { Loopback, loopback_none, loopback_open, loopback_read, loopback_close, CHANNELS }
+
+const CHANNELS: usize = 2
+const FRAME_OCTETS: usize = 8
+const BUFFER_MS: u32 = 100 // what Windows keeps for a reader that is late; it adds no delay
+const FLAG_LOOPBACK: u64 = 131072
+const FLAG_EVENT: u64 = 262144
+const PACKET_SILENT: u32 = 2
+const IID_CAPTURE: str = "C8ADBD64-E71E-48A0-A4DE-185C395CD317"
+const CHECK_DEVICE_US: u64 = 500000
+const REOPEN_NAP_MS: u64 = 200 // no output device at all: do not spin
+
+struct Loopback {
+    ep: endpoint.Endpoint,
+    event: u64, // HANDLE, set by Windows when there is something to read
+    rate: u32,
+    open: bool,
+    device: u64, // endpoint.default_id of the device that is open
+    checked_us: u64,
+    pcm: rt.Buf, // what the last read brought: f32, left and right in turn
+    frames: usize,
+    at_us: u64, // when its first frame is heard, on the clock of time.micros; a few ms ahead: it arrives before it sounds
+}
+
+fn loopback_none() -> Loopback {
+    return Loopback { ep: endpoint.endpoint_none(), event: 0, rate: 0, open: false, device: 0, checked_us: 0,
+        pcm: rt.buf_new(), frames: 0, at_us: 0 }
+}
+
+fn kernel(name: str, argv: u64, n: u64) -> u64 { return com.gate(com.proc("kernel32.dll", name), argv, n) }
+
+fn open_device(l: *mut Loopback) -> bool {
+    unsafe {
+        let e: *mut endpoint.Endpoint = &(*l).ep
+        if !endpoint.endpoint_open(e, endpoint.SAMPLES_F32, (*l).rate, CHANNELS as u32, BUFFER_MS,
+            FLAG_LOOPBACK | FLAG_EVENT, IID_CAPTURE) {
+            return false
+        }
+        com.m1((*e).client, 13, (*l).event) // SetEventHandle
+        (*l).device = endpoint.default_id(e)
+        (*l).checked_us = time.micros()
+        (*l).open = com.ok(com.m0((*e).client, 10)) // Start
+        return (*l).open
+    }
+}
+
+fn close_device(l: *mut Loopback) {
+    unsafe {
+        if (*l).open {
+            com.m0((*l).ep.client, 11) // Stop
+        }
+        endpoint.endpoint_close(&(*l).ep)
+        (*l).open = false
+    }
+}
+
+// False when there is no output device; `ep.step` and `ep.hr` say more.
+fn loopback_open(l: *mut Loopback, rate: u32) -> bool {
+    unsafe {
+        *l = loopback_none()
+        (*l).rate = rate
+        var v: [u64; 4] = [0, 0, 0, 0] // no security, automatic reset, not set, no name
+        (*l).event = kernel("CreateEventW", (&v[0]) as u64, 4)
+        if (*l).event != 0 && open_device(l) {
+            return true
+        }
+        loopback_close(l)
+        return false
+    }
+}
+
+fn loopback_close(l: *mut Loopback) {
+    unsafe {
+        close_device(l)
+        if (*l).event != 0 {
+            var v: [u64; 1] = [(*l).event]
+            kernel("CloseHandle", (&v[0]) as u64, 1)
+        }
+        rt.buf_free(&(*l).pcm)
+        let step: endpoint.Endpoint = (*l).ep
+        *l = loopback_none()
+        (*l).ep = step
+    }
+}
+
+// True while the open device is still the one the user hears.
+fn same_device(l: *mut Loopback) -> bool {
+    unsafe {
+        let now: u64 = time.micros()
+        if now - (*l).checked_us < CHECK_DEVICE_US {
+            return true
+        }
+        (*l).checked_us = now
+        return endpoint.default_id(&(*l).ep) == (*l).device
+    }
+}
+
+// Appends one packet to `pcm`: 1 = done, 0 = none there, -1 = the device is gone.
+fn take_packet(l: *mut Loopback) -> i32 {
+    unsafe {
+        let c: u64 = (*l).ep.service
+        var data: [u64; 1] = [0]
+        var info: [u32; 2] = [0, 0] // frames, flags
+        var qpc: [u64; 1] = [0] // 100 ns
+        let r: u64 = com.m5(c, 3, (&data[0]) as u64, (&info[0]) as u64, (&info[1]) as u64, 0, (&qpc[0]) as u64) // GetBuffer
+        if !com.ok(r) || info[0] == 0 {
+            return if com.ok(r) { 0 } else { -1 }
+        }
+        let n: usize = info[0] as usize * FRAME_OCTETS
+        let at: usize = rt.buf_len(&(*l).pcm)
+        if at == 0 {
+            (*l).at_us = qpc[0] / 10
+        }
+        if (info[1] & PACKET_SILENT) != 0 {
+            rt.buf_reserve_or_die(&(*l).pcm, at + n)
+            rt.mem_set(rt.buf_ptr(&(*l).pcm) + at as u64, 0 as u8, n)
+            rt.buf_set_len(&(*l).pcm, at + n)
+        } else {
+            rt.buf_push_bytes(&(*l).pcm, data[0], n)
+        }
+        com.m1(c, 4, info[0] as u64) // ReleaseBuffer
+        (*l).frames = (*l).frames + info[0] as usize
+        return 1
+    }
+}
+
+fn wait(l: *mut Loopback, timeout_ms: u32) {
+    unsafe {
+        var v: [u64; 2] = [(*l).event, timeout_ms as u64]
+        kernel("WaitForSingleObject", (&v[0]) as u64, 2)
+    }
+}
+
+// Everything played since the last read, at the latest after `timeout_ms`. Returns `frames`; 0 = silence or, for a
+// moment, a changing device.
+fn loopback_read(l: *mut Loopback, timeout_ms: u32) -> usize {
+    unsafe {
+        rt.buf_clear(&(*l).pcm)
+        (*l).frames = 0
+        if !(*l).open || !same_device(l) {
+            close_device(l)
+            if !open_device(l) {
+                close_device(l)
+                time.sleep_ms(REOPEN_NAP_MS)
+                return 0
+            }
+        }
+        var r: i32 = take_packet(l)
+        if r == 0 {
+            wait(l, timeout_ms)
+            r = take_packet(l)
+        }
+        while r == 1 {
+            r = take_packet(l)
+        }
+        if r < 0 {
+            close_device(l) // unplugged; the next read opens the new default device
+        }
+        return (*l).frames
+    }
+}

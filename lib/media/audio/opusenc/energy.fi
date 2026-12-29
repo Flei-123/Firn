@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: MPL-2.0
+// Band energies: measured, normalised out of the spectrum, and sent in three steps (coarse by prediction, fine,
+// and one last bit from what is left over). All levels are log2 of the amplitude, 1.0 = 6 dB.
+import std.math
+import media.audio.opus.opus
+import media.audio.opus.range_enc
+import media.audio.opus.celt
+import media.audio.opus.celt_tables
+import media.audio.opusenc.fmem
+
+export { band_energies, band_levels, normalise, quant_coarse, quant_fine, quant_final, eb, NB }
+
+const NB: i32 = 21
+const MAX_FINE_BITS: i32 = 8
+
+static SMALL_ICDF: [u8; 3] = [2, 1, 0]
+
+fn eb(i: i32) -> i32 { return celt_tables.celt_ebands(i as% usize) as% i32 }
+
+fn band_energies(freq: u64, out: u64, chans: i32, lm: i32) {
+    let n: i32 = 120 << (lm as% u32)
+    var i: i32 = 0
+    while i < NB {
+        var c: i32 = 0
+        while c < chans {
+            let from: i32 = c * n + (eb(i) << (lm as% u32))
+            let len: i32 = (eb(i + 1) - eb(i)) << (lm as% u32)
+            fmem.st(out, c * NB + i, math.sqrt32(0.000000000000000000000000001 + fmem.energy(fmem.off(freq, from), len)))
+            c = c + 1
+        }
+        i = i + 1
+    }
+}
+
+fn band_levels(energy: u64, out: u64, chans: i32) {
+    var i: i32 = 0
+    while i < NB {
+        let mean: f32 = (celt_tables.celt_emeans(i as% usize) as f32) / 16.0
+        var c: i32 = 0
+        while c < chans {
+            fmem.st(out, c * NB + i, (math.log2(fmem.ld(energy, c * NB + i) as f64) as f32) - mean)
+            c = c + 1
+        }
+        i = i + 1
+    }
+}
+
+fn normalise(freq: u64, x: u64, energy: u64, chans: i32, lm: i32) {
+    let n: i32 = 120 << (lm as% u32)
+    var c: i32 = 0
+    while c < chans {
+        var i: i32 = 0
+        while i < NB {
+            let from: i32 = c * n + (eb(i) << (lm as% u32))
+            let len: i32 = (eb(i + 1) - eb(i)) << (lm as% u32)
+            fmem.scale(fmem.off(x, from), fmem.off(freq, from), len, 1.0 / fmem.ld(energy, c * NB + i))
+            i = i + 1
+        }
+        c = c + 1
+    }
+}
+
+// Returns the value that was really written: the tail of the distribution is finite.
+fn write_laplace(e: *mut opus.Ec, value: i32, fs0: u32, decay: i32) -> i32 {
+    if value == 0 {
+        range_enc.enc_encode_bin(e, 0, fs0, 15)
+        return 0
+    }
+    var s: i32 = 0
+    if value < 0 { s = -1 }
+    let size: i32 = (value + s) ^ s
+    var fl: u32 = fs0
+    var fs: u32 = celt.laplace_freq1(fs0, decay)
+    var i: i32 = 1
+    while fs > 0 && i < size {
+        fs = fs * 2
+        fl = fl + fs + 2
+        fs = (fs * (decay as% u32)) >> 15
+        i = i + 1
+    }
+    var sent: i32 = value
+    if fs == 0 {
+        let steps: i32 = (((32768 - fl) as% i32) - s) >> 1
+        let more: i32 = fmem.imin(size - i, steps - 1)
+        fl = fl + ((2 * more + 1 + s) as% u32)
+        fs = 1
+        if fl >= 32768 { fs = 0 }
+        sent = (i + more + s) ^ s
+    } else {
+        fs = fs + 1
+        if s == 0 { fl = fl + fs }
+    }
+    range_enc.enc_encode_bin(e, fl, fl + fs, 15)
+    return sent
+}
+
+fn write_step(e: *mut opus.Ec, qi: i32, band: i32, model: i32, left: i32) -> i32 {
+    unsafe {
+        if left >= 15 {
+            let at: usize = (model + 2 * fmem.imin(band, 20)) as% usize
+            let p0: u32 = celt_tables.celt_prob(at) as% u32
+            let p1: u32 = celt_tables.celt_prob(at + 1) as% u32
+            return write_laplace(e, qi, p0 << 7, (p1 << 6) as% i32)
+        }
+        if left >= 2 {
+            let q: i32 = fmem.imax(-1, fmem.imin(qi, 1))
+            var sym: i32 = 2 * q
+            if q < 0 { sym = 1 }
+            range_enc.enc_icdf(e, sym, (&SMALL_ICDF[0]) as u64, 2)
+            return q
+        }
+        if left >= 1 {
+            let q: i32 = fmem.imin(0, qi)
+            range_enc.enc_bit_logp(e, 0 - fmem.imax(-1, q), 1)
+            return fmem.imax(-1, q)
+        }
+        return -1
+    }
+}
+
+struct Predict { coef: f32, beta: f32 }
+
+fn predictor(lm: i32, intra: i32) -> Predict {
+    if intra != 0 { return Predict { coef: 0.0, beta: 0.1499938965 } }
+    if lm == 0 { return Predict { coef: 0.8984375, beta: 0.9199981689 } }
+    if lm == 1 { return Predict { coef: 0.796875, beta: 0.6799926758 } }
+    if lm == 2 { return Predict { coef: 0.6484375, beta: 0.3699951172 } }
+    return Predict { coef: 0.5, beta: 0.2000122070 }
+}
+
+// One pass over all bands. `old` becomes what the decoder will have. Returns how far the bit budget bent it.
+fn coarse_pass(e: *mut opus.Ec, level: u64, old: u64, miss: u64, budget: i32, chans: i32, lm: i32, intra: i32, max_decay: f32) -> i32 {
+    unsafe {
+        let p: Predict = predictor(lm, intra)
+        let model: i32 = (lm * 2 + intra) * 42
+        if opus.ec_tell(e) + 3 <= budget { range_enc.enc_bit_logp(e, intra, 3) }
+        var prev: [f32; 2] = [0.0; 2]
+        var bent: i32 = 0
+        var i: i32 = 0
+        while i < NB {
+            var c: i32 = 0
+            while c < chans {
+                let x: f32 = fmem.ld(level, c * NB + i)
+                let last: f32 = fmem.ld(old, c * NB + i)
+                let base: f32 = p.coef * fmem.fmax(-9.0, last) + prev[c as% usize]
+                let f: f32 = x - base
+                var qi: i32 = fmem.round_down(0.5 + f)
+                let bound: f32 = fmem.fmax(-28.0, last) - max_decay
+                if qi < 0 && x < bound { qi = fmem.imin(0, qi + ((bound - x) as i32)) }
+                let wanted: i32 = qi
+                let left: i32 = budget - opus.ec_tell(e)
+                let spare: i32 = left - 3 * chans * (NB - i)
+                if i != 0 && spare < 24 { qi = fmem.imin(1, qi) }
+                if i != 0 && spare < 16 { qi = fmem.imax(-1, qi) }
+                qi = write_step(e, qi, i, model, left)
+                let q: f32 = qi as f32
+                fmem.st(miss, c * NB + i, f - q)
+                bent = bent + fmem.iabs(wanted - qi)
+                fmem.st(old, c * NB + i, base + q)
+                prev[c as% usize] = prev[c as% usize] + q - p.beta * q
+                c = c + 1
+            }
+            i = i + 1
+        }
+        return bent
+    }
+}
+
+// Tries both ways, with and without prediction from the last frame, and keeps the better one.
+fn quant_coarse(e: *mut opus.Ec, level: u64, old: u64, miss: u64, budget: i32, chans: i32, lm: i32, bytes: i32) {
+    unsafe {
+        let decay: f32 = fmem.fmin(16.0, 0.125 * (bytes as f32))
+        let n: i32 = chans * NB
+        if opus.ec_tell(e) + 3 > budget {
+            coarse_pass(e, level, old, miss, budget, chans, lm, 0, decay)
+            return
+        }
+        var old1: [f32; 42] = [0.0; 42]
+        var miss1: [f32; 42] = [0.0; 42]
+        var bits1: [u8; 256] = [0; 256]
+        let before: opus.Ec = *e
+        fmem.copy((&old1[0]) as u64, old, n)
+        let bent1: i32 = coarse_pass(e, level, (&old1[0]) as u64, (&miss1[0]) as u64, budget, chans, lm, 1, decay)
+        let after1: opus.Ec = *e
+        let cost1: i32 = opus.ec_tell_frac(e)
+        let at: u64 = before.buf +% (before.offs as% u64)
+        let len: usize = (after1.offs - before.offs) as% usize
+        bytes_copy((&bits1[0]) as u64, at, len)
+        *e = before
+        let bent2: i32 = coarse_pass(e, level, old, miss, budget, chans, lm, 0, decay)
+        if bent1 < bent2 || (bent1 == bent2 && opus.ec_tell_frac(e) > cost1) {
+            *e = after1
+            bytes_copy(at, (&bits1[0]) as u64, len)
+            fmem.copy(old, (&old1[0]) as u64, n)
+            fmem.copy(miss, (&miss1[0]) as u64, n)
+        }
+    }
+}
+
+fn bytes_copy(dst: u64, src: u64, n: usize) {
+    unsafe {
+        var i: usize = 0
+        while i < n {
+            *((dst + i as% u64) as *mut u8) = *((src + i as% u64) as *mut u8)
+            i = i + 1
+        }
+    }
+}
+
+fn settle(old: u64, miss: u64, at: i32, offset: f32) {
+    fmem.st(old, at, fmem.ld(old, at) + offset)
+    fmem.st(miss, at, fmem.ld(miss, at) - offset)
+}
+
+fn quant_fine(e: *mut opus.Ec, old: u64, miss: u64, fine: u64, chans: i32) {
+    var i: i32 = 0
+    while i < NB {
+        let bits: i32 = fmem.ldi(fine, i)
+        let steps: i32 = 1 << (fmem.imax(0, bits) as% u32)
+        var c: i32 = 0
+        while bits > 0 && c < chans {
+            let at: i32 = c * NB + i
+            let q: i32 = fmem.imax(0, fmem.imin(steps - 1, fmem.round_down((fmem.ld(miss, at) + 0.5) * (steps as f32))))
+            range_enc.enc_bits(e, q as% u32, bits)
+            settle(old, miss, at, ((q as f32) + 0.5) / (steps as f32) - 0.5)
+            c = c + 1
+        }
+        i = i + 1
+    }
+}
+
+fn quant_final(e: *mut opus.Ec, old: u64, miss: u64, fine: u64, priority: u64, spare: i32, chans: i32) {
+    var left: i32 = spare
+    var prio: i32 = 0
+    while prio < 2 {
+        var i: i32 = 0
+        while i < NB && left >= chans {
+            let bits: i32 = fmem.ldi(fine, i)
+            var c: i32 = 0
+            while bits < MAX_FINE_BITS && fmem.ldi(priority, i) == prio && c < chans {
+                let at: i32 = c * NB + i
+                var q: i32 = 1
+                if fmem.ld(miss, at) < 0.0 { q = 0 }
+                range_enc.enc_bits(e, q as% u32, 1)
+                settle(old, miss, at, ((q as f32) - 0.5) / ((2 << (bits as% u32)) as f32))
+                left = left - 1
+                c = c + 1
+            }
+            i = i + 1
+        }
+        prio = prio + 1
+    }
+}

@@ -37,7 +37,7 @@ VPID=$!
 "$FIRNC" ${WG_OPT:+--opt-level=$WG_OPT} -o "$W/firnmc-server" demos/firnmc-server/main.fi 2>"$W/err" || { echo "  FAIL  compile firnmc-server"; head -8 "$W/err"; exit 1; }
 mkfifo "$W/firn/in.fifo"
 (sleep 400 > "$W/firn/in.fifo" &)
-(cd "$W/firn" && setsid nohup "$W/firnmc-server" nogui --protocol "$PROTO" < in.fifo > out.log 2>&1 & echo $! > "$W/fpid")
+(cd "$W/firn" && exec setsid nohup "$W/firnmc-server" nogui --protocol "$PROTO" < in.fifo > out.log 2>&1 & echo $! > "$W/fpid")
 FPID=$(cat "$W/fpid")
 for _ in $(seq 1 180); do grep -q 'Done (' "$W/vanilla/server.out" 2>/dev/null && break; sleep 1; done
 grep -q 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server start"; tail -n 5 "$W/vanilla/server.out"; exit 1; }

@@ -24,7 +24,7 @@ mkdir -p "$W/rel"
 $FIRNC --opt-level=release-fast -o "$W/rel/firnmc-server-linux-x86_64" demos/firnmc-server/main.fi 2>"$W/err" || { echo "  FAIL  release build"; head -5 "$W/err"; exit 1; }
 (cd "$W/rel" && sha256sum firnmc-server-linux-x86_64 > SHA256SUMS)
 RPORT=$(free_port)
-(cd "$W/rel" && setsid nohup python3 -I -m http.server $RPORT --bind 127.0.0.1 >/dev/null 2>&1 & echo $! > "$W/http.pid")
+(cd "$W/rel" && exec setsid nohup python3 -I -m http.server $RPORT --bind 127.0.0.1 >/dev/null 2>&1 & echo $! > "$W/http.pid")
 PIDS="$PIDS $(cat $W/http.pid)"
 sleep 0.8
 

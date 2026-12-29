@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-# tools/libmvp/check_gif.py <gif_probe> <workdir> [more.gif ...] -- lib/gif
+# tools/libmvp/check_gif.py <gif_probe> <workdir> [more.gif|dir ...] -- lib/gif
 # against Pillow (libgif's role): the same RGBA octets for the first frame,
 # the same canvases for every later frame, the same delays and loop count,
 # on a generated corpus (every palette size, interlaced, transparent,
@@ -21,7 +21,7 @@
 #   * a GIF whose first frame has no transparent index becomes an RGB
 #     canvas in Pillow, so a later frame cannot make pixels transparent
 #     there (the corpus gives such files a transparent index in frame 0).
-import os, random, struct, subprocess, sys
+import glob, os, random, struct, subprocess, sys
 try:
     from PIL import Image, ImageDraw
 except ImportError:
@@ -191,7 +191,14 @@ hand("hand_part.gif", gif(30, 20, pal_n(8), [
 hand("hand_trail.gif", gif(w, h, pal_n(4), [dict(w=w, h=h, indices=idx, minbits=2)]) + b"junk after the trailer")
 hand("hand_comment.gif", gif(w, h, pal_n(4), [dict(w=w, h=h, indices=idx, minbits=2)])[:13 + 12] + b"\x21\xfe\x05hello\x00" + gif(w, h, pal_n(4), [dict(w=w, h=h, indices=idx, minbits=2)])[13 + 12:])
 
-files += [f for f in extra if os.path.exists(f)]
+for e in extra:
+    if os.path.isdir(e):
+        # by content, not by name: Modrinth serves WebP files called .gif
+        for f in sorted(glob.glob(os.path.join(e, "*"))):
+            try:
+                if open(f, "rb").read(6) in (b"GIF87a", b"GIF89a"): files.append(f)
+            except OSError: pass
+    elif os.path.exists(e): files.append(e)
 
 def norm(b):
     b = bytearray(b)

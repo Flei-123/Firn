@@ -67,7 +67,7 @@ python3 tools/libmvp/fuzz_img.py "$W/webp_probe" 150 tests/data/webp/ll_rgba.web
 ANIM=1 python3 tools/libmvp/fuzz_img.py "$W/webp_probe" 150 tests/data/webp/anim_ll.webp tests/data/webp/anim_lossy.webp || rc=1
 echo "-- lib/gif"
 mkdir -p "$W/gif"
-python3 tools/libmvp/check_gif.py "$W/gif_probe" "$W/gif" $(ls "$MODR"/*.gif 2> /dev/null) || rc=1
+python3 tools/libmvp/check_gif.py "$W/gif_probe" "$W/gif" "$MODR" || rc=1
 python3 tools/libmvp/fuzz_img.py "$W/gif_probe" 150 tests/data/gif/inter.gif tests/data/gif/transp.gif tests/data/gif/noise.gif tests/data/gif/s1x1.gif || rc=1
 ANIM=1 python3 tools/libmvp/fuzz_img.py "$W/gif_probe" 150 tests/data/gif/anim.gif tests/data/gif/disp.gif || rc=1
 echo "-- lib/zip"

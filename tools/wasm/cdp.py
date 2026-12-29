@@ -4,6 +4,7 @@
 Every browser check imports this module; tools/wasm/onedriver.sh turns red on a second copy.
 """
 import base64
+import copy
 import functools
 import http.server
 import io
@@ -72,7 +73,7 @@ class Browser:
         self.errors = []
         self.dialogs = []
         self.dialog_answer = True
-        port = free_port()
+        self.port = port = free_port()
         self.proc = subprocess.Popen(
             ["chromium", "--headless=new", "--no-sandbox", "--hide-scrollbars",
              "--force-color-profile=srgb", *(SOFTWARE_GL if gl else SOFTWARE_2D),
@@ -85,6 +86,10 @@ class Browser:
             self.call("DOM.enable")
             # the Browser.* twin is accepted on a page session but saves nothing
             self.call("Page.setDownloadBehavior", behavior="allow", downloadPath=download_dir)
+
+    def _targets(self):
+        with urllib.request.urlopen("http://127.0.0.1:%d/json" % self.port) as r:
+            return json.load(r)
 
     def _connect(self, port):
         for _ in range(STARTUP_TRIES):
@@ -99,6 +104,24 @@ class Browser:
             time.sleep(STARTUP_PAUSE)
         self.proc.terminate()
         raise SystemExit("cdp: chromium did not come up")
+
+    def new_window(self):
+        """A second page of the same browser (same origin storage), driven like this one."""
+        # Target.createTarget would give a headless window a profile (and storage) of its own;
+        # only a window the page opens itself shares this one
+        before = {t["id"] for t in self._targets()}
+        self.call("Runtime.evaluate", expression="window.open('about:blank', '_blank', 'popup')", userGesture=True)
+        fresh = []
+        if not self.wait_until(lambda: fresh.extend(
+                t for t in self._targets() if t["type"] == "page" and t["id"] not in before) or fresh):
+            raise SystemExit("cdp: the second window did not open")
+        other = copy.copy(self)
+        other.events, other.errors, other.dialogs = [], [], []
+        other.ws = websocket.create_connection(fresh[0]["webSocketDebuggerUrl"],
+                                               timeout=60, suppress_origin=True)
+        other.call("Page.enable")
+        other.call("Runtime.enable")
+        return other
 
     def call(self, method, **params):
         self.next_id += 1

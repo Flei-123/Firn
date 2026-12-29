@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MPL-2.0
+// Constrained variable bit rate: hard frames get more, easy ones less, a reservoir keeps the average and no frame
+// becomes larger than twice the average.
+import media.audio.opusenc.fmem
+import media.audio.opusenc.energy
+
+export { Rate, rate_new, rate_limit, rate_frame, FrameLook }
+
+const NB: i32 = 21
+
+struct Rate {
+    per_frame: i32, // 1/8 bits
+    bitrate: i32,
+    reservoir: i32,
+    drift: i32,
+    offset: i32,
+    count: i32,
+    loudness: f32, // running average of the spectrum
+}
+
+struct FrameLook {
+    chans: i32,
+    lm: i32,
+    coded: i32, // bands of the last frame
+    intensity: i32,
+    saving: f32, // from mid/side
+    boost: i32, // 1/8 bits
+    attack: f32,
+    depth: f32, // loudest band over the noise floor, in 6 dB
+    louder: f32, // than the running average
+    silent: i32,
+}
+
+fn rate_new(bitrate: i32, frame: i32) -> Rate {
+    return Rate { per_frame: (bitrate * (frame / 120) + 25) / 50, bitrate: bitrate, reservoir: 0, drift: 0, offset: 0, count: 0, loudness: 0.0 }
+}
+
+// The most octets this frame may use.
+fn rate_limit(r: *mut Rate, room: i32) -> i32 {
+    unsafe { return fmem.imin(room, fmem.imax(2, (2 * (*r).per_frame - (*r).reservoir) >> 6)) }
+}
+
+fn stereo_saving(k: *mut FrameLook, target: i32, coded: i32, bins: i32) -> i32 {
+    unsafe {
+        let bands: i32 = fmem.imin((*k).intensity, coded)
+        let free: f32 = ((energy.eb(bands) << ((*k).lm as% u32)) - bands) as f32
+        let most: f32 = 0.8 * free / (bins as f32) * (target as f32)
+        return fmem.fmin(most, (fmem.fmin(1.0, (*k).saving) - 0.1) * free * 8.0) as i32
+    }
+}
+
+fn wish(r: *mut Rate, k: *mut FrameLook, base: i32) -> i32 {
+    unsafe {
+        let lm: u32 = (*k).lm as% u32
+        var coded: i32 = (*k).coded
+        if coded == 0 { coded = NB }
+        var bins: i32 = energy.eb(coded) << lm
+        var t: i32 = base
+        if (*k).chans == 2 {
+            bins = bins + (energy.eb(fmem.imin((*k).intensity, coded)) << lm)
+            t = t - stereo_saving(k, t, coded, bins)
+        }
+        // 19 and 0.044 are what boost and attack come to on average.
+        t = t + (*k).boost - (19 << lm)
+        t = t + ((((*k).attack - 0.044) * (t as f32)) as i32)
+        let floor: i32 = (((((*k).chans * (energy.eb(NB - 2) << lm)) << 3) as f32) * (*k).depth) as i32
+        t = fmem.imin(t, fmem.imax(floor, t >> 2))
+        t = base + ((0.67 * ((t - base) as f32)) as i32)
+        if (*k).attack < 0.2 {
+            let amount: f32 = 0.0000031 * (fmem.imax(0, fmem.imin(32000, 96000 - (*r).bitrate)) as f32)
+            t = t + (((*k).louder * amount * (t as f32)) as i32)
+        }
+        return fmem.imin(2 * base, t)
+    }
+}
+
+// Octets of this frame. `tell`: 1/8 bits written so far, `boost`: 1/8 bits promised to single bands.
+fn rate_frame(r: *mut Rate, k: *mut FrameLook, tell: i32, boost: i32, room: i32) -> i32 {
+    unsafe {
+        let shorter: i32 = 3 - (*k).lm
+        let base: i32 = (*r).per_frame - ((40 * (*k).chans + 20) << 3) + ((*r).offset >> (shorter as% u32))
+        let target: i32 = wish(r, k, base) + tell
+        // Two octets of margin: neither side may run into its low-bits rules after the size is fixed.
+        let least: i32 = ((tell + boost + 63) >> 6) + 2
+        var bytes: i32 = fmem.imin(room, fmem.imax(least, (target + 32) >> 6))
+        var miss: i32 = target - (*r).per_frame
+        if (*k).silent != 0 {
+            bytes = 2
+            miss = 0
+        }
+        (*r).count = fmem.imin(980, (*r).count + 1)
+        let alpha: f32 = 1.0 / (((*r).count + 20) as f32)
+        (*r).reservoir = (*r).reservoir + (bytes << 6) - (*r).per_frame
+        (*r).drift = (*r).drift + ((alpha * ((miss * (1 << (shorter as% u32)) - (*r).offset - (*r).drift) as f32)) as i32)
+        (*r).offset = 0 - (*r).drift
+        if (*r).reservoir < 0 {
+            if (*k).silent == 0 { bytes = fmem.imin(room, bytes + (0 - (*r).reservoir) / 64) }
+            (*r).reservoir = 0
+        }
+        return bytes
+    }
+}

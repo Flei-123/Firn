@@ -152,5 +152,9 @@ sed -i '1s/1$/2/' reader.fi
 program
 check "a new expectation runs the program" [ "$SKIPPED" -eq 0 ]
 
+# A skipped section prints none of its report lines; a bare grep for them would end the whole stage.
+bare_greps() { grep -nE '^[[:space:]]*grep ' "$REPO/test.sh" | grep -vE '\|\| (true|:)'; }
+check "test.sh reads report lines with show_lines: $(bare_greps | head -3)" [ -z "$(bare_greps)" ]
+
 echo "testskip gate: $((checks - fails))/$checks checks passed"
 [ "$fails" -eq 0 ]

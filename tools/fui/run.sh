@@ -16,6 +16,8 @@ set -e
 cd "$(dirname "$0")/../.."
 export FIRNLIB="$(pwd)/lib"
 FIRNC="${FIRNC:-$(pwd)/compiler/target/release/firnc}"
+# the scripts this run calls (tools/dialog, ...) would else fall back to another tree's compiler
+export FIRNC
 # THE FREESTANDING TARGET, AND WHAT HAPPENS IF IT IS MISSING. Formerly there stood
 # here: if "x86_64-none" does not exist, then just without --target. That made
 # section 1 SILENTLY green on every compiler state without a freestanding target,
@@ -193,6 +195,15 @@ FUI_THEME_DIR="$W/editor-home" "$W/themeedit"
 "$FIRNC" --opt-level=release-fast -o "$W/themeeditui" tools/fui/themeeditui_main.fi
 mkdir -p "$W/editorui-home"
 FUI_THEME_DIR="$W/editorui-home" "$W/themeeditui"
+# Rows of app.list by keyboard and for a screen reader.
+build listkeys
+"$W/listkeys"
+# The saved theme on the web: two windows of one origin, apply, undo, reload, broken theme.
+if command -v chromium >/dev/null 2>&1; then
+    bash tools/fui/themeweb.sh
+else
+    echo "  SKIP: chromium missing -- the web theme is not run"
+fi
 # Partial repaint gives byte for byte the picture of a full repaint (with its own negative control).
 "$FIRNC" --opt-level=release-fast -o "$W/scenerepaint" tools/fui/scenerepaint_main.fi
 mkdir -p "$W/repaint-home"

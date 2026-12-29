@@ -14,7 +14,7 @@ printf 'level-type=minecraft:end\nlevel-seed=5\nlevel-name=gw\nworldgen-data=%s/
 start() {
     rm -f "$W/run/in.fifo"; mkfifo "$W/run/in.fifo"
     (sleep 60 > "$W/run/in.fifo" &)
-    (cd "$W/run" && setsid nohup "$W/firnmc-server" nogui --protocol 763 < in.fifo > out.log 2>&1 & echo $! > "$W/pid")
+    (cd "$W/run" && exec setsid nohup "$W/firnmc-server" nogui --protocol 763 < in.fifo > out.log 2>&1 & echo $! > "$W/pid")
     for _ in $(seq 1 100); do grep -q 'Done (' "$W/run/out.log" 2>/dev/null && break; sleep 0.1; done
     grep -q 'Done (' "$W/run/out.log" || { echo "  FAIL  server start"; tail -n 5 "$W/run/out.log"; exit 1; }
 }

@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/audio/live/main.fi -- the whole way of live sound on a real Windows: a faint 17 kHz tone is encoded, sent over a
+// line that shakes, decoded, played through WASAPI and recorded again with audio.loopback. Other sound may run.
+//
+//     live.exe
+import audio.livebuf
+import audio.loopback
+import audio.wasapi
+import media.audio.livesound
+import std.math
+import std.rt
+import std.time
+
+const RATE: usize = 48000
+const TONE_HZ: f64 = 17000.0
+const LEVEL: f64 = 0.01
+const BLOCK: usize = 480
+const WINDOW: usize = 240 // 5 ms, 85 turns of the tone
+const SLOTS: usize = 64 // packets on the line
+const WARM_UP_US: u64 = 5000000
+const RUN_US: u64 = 20000000
+
+struct Line {
+    data: u64,
+    len: [i32; 64],
+    due: [u64; 64],
+    at: [i64; 64],
+    head: usize,
+    tail: usize,
+    last_due: u64,
+}
+
+// Up to 60 ms late all the time, and once, in the third second, 150 ms.
+fn late_us(k: usize) -> u64 {
+    if k == 130 { return 150000 }
+    return ((k * 37) % 60) as u64 * 1000
+}
+
+fn put_on_line(l: *mut Line, s: *mut livesound.Sender) {
+    unsafe {
+        let slot: usize = (*l).head % SLOTS
+        let at: i64 = (*s).at_us
+        (*l).len[slot] = livesound.sender_packet(s, (*l).data + (slot * 1280) as u64)
+        (*l).at[slot] = at
+        var due: u64 = time.micros() + late_us((*l).head)
+        if due < (*l).last_due { due = (*l).last_due }
+        (*l).due[slot] = due
+        (*l).last_due = due
+        (*l).head = (*l).head + 1
+    }
+}
+
+fn take_off_line(l: *mut Line, r: *mut livesound.Receiver) {
+    unsafe {
+        while (*l).tail < (*l).head && (*l).due[(*l).tail % SLOTS] <= time.micros() {
+            let slot: usize = (*l).tail % SLOTS
+            livesound.receiver_packet(r, (*l).data + (slot * 1280) as u64, (*l).len[slot], (*l).at[slot])
+            (*l).tail = (*l).tail + 1
+        }
+    }
+}
+
+struct Ear {
+    re: f64,
+    im: f64,
+    have: usize,
+    phase: usize,
+    windows: u64,
+    holes: u64, // after the warm-up
+    first_us: u64, // when the tone was heard for the first time
+}
+
+fn hear(e: *mut Ear, l: *mut loopback.Loopback, started: u64) {
+    unsafe {
+        let n: usize = loopback.loopback_read(l, 0)
+        let p: u64 = rt.buf_ptr(&(*l).pcm)
+        var i: usize = 0
+        while i < n {
+            let v: f64 = (*((p + (i * 8) as u64) as *mut f32)) as f64
+            let a: f64 = 2.0 * math.PI() * TONE_HZ * ((*e).phase as f64) / (RATE as f64)
+            (*e).re = (*e).re + v * math.cos(a)
+            (*e).im = (*e).im + v * math.sin(a)
+            (*e).phase = ((*e).phase + 1) % RATE
+            (*e).have = (*e).have + 1
+            if (*e).have == WINDOW { close_window(e, (*l).at_us + i as u64 * 1000000 / RATE as u64, started) }
+            i = i + 1
+        }
+    }
+}
+
+fn close_window(e: *mut Ear, now: u64, started: u64) {
+    unsafe {
+        let level: f64 = 2.0 * math.sqrt((*e).re * (*e).re + (*e).im * (*e).im) / (WINDOW as f64)
+        let heard: bool = level > 0.4 * LEVEL
+        if heard && (*e).first_us == 0 { (*e).first_us = now }
+        if now > started + WARM_UP_US {
+            (*e).windows = (*e).windows + 1
+            if !heard { (*e).holes = (*e).holes + 1 }
+        }
+        (*e).re = 0.0
+        (*e).im = 0.0
+        (*e).have = 0
+    }
+}
+
+fn tone(out: u64, from: u64) {
+    unsafe {
+        var i: usize = 0
+        while i < BLOCK {
+            let v: f32 = (LEVEL * math.sin(2.0 * math.PI() * TONE_HZ * (((from + i as u64) % RATE as u64) as f64) / (RATE as f64))) as f32
+            *((out + (i * 8) as u64) as *mut f32) = v
+            *((out + (i * 8 + 4) as u64) as *mut f32) = v
+            i = i + 1
+        }
+    }
+}
+
+fn play(r: *mut livesound.Receiver, w: *mut wasapi.Wasapi, out: u64) {
+    unsafe {
+        var room: usize = wasapi.wasapi_writable(w)
+        if room > 2048 { room = 2048 }
+        if room == 0 { return }
+        livebuf.live_pull(&(*r).buf, out, room)
+        wasapi.wasapi_write(w, out, room)
+    }
+}
+
+fn main() -> i32 {
+    unsafe {
+        var w: wasapi.Wasapi = wasapi.wasapi_open("Firn live sound test", RATE as u32, 2, 20)
+        var ear: loopback.Loopback = loopback.loopback_none()
+        if !w.open || !loopback.loopback_open(&ear, RATE as u32) {
+            print("FAIL no sound device\n")
+            return 1
+        }
+        var s: livesound.Sender = livesound.sender_new(128000)
+        var r: livesound.Receiver = livesound.receiver_new()
+        var l: Line = Line { data: rt.heap_alloc(SLOTS * 1280), len: [0; 64], due: [0; 64], at: [0; 64], head: 0, tail: 0, last_due: 0 }
+        var e: Ear = Ear { re: 0.0, im: 0.0, have: 0, phase: 0, windows: 0, holes: 0, first_us: 0 }
+        let pcm: u64 = rt.heap_alloc(BLOCK * 8)
+        let out: u64 = rt.heap_alloc(2048 * 4)
+        let started: u64 = time.micros()
+        var made: u64 = 0
+        var busy: u64 = 0
+        var early: i64 = 0
+        while time.micros() - started < RUN_US {
+            while made * 1000000 / RATE as u64 + started + 10000 <= time.micros() {
+                tone(pcm, made)
+                let from: u64 = time.micros()
+                livesound.sender_take(&s, pcm, BLOCK, (started + made * 1000000 / RATE as u64) as i64)
+                if livesound.sender_ready(&s) { put_on_line(&l, &s) }
+                busy = busy + time.micros() - from
+                made = made + BLOCK as u64
+            }
+            let from: u64 = time.micros()
+            take_off_line(&l, &r)
+            busy = busy + time.micros() - from
+            play(&r, &w, out)
+            hear(&e, &ear, started)
+            if time.micros() - started < WARM_UP_US { early = livebuf.live_dropouts(&r.buf) }
+            time.sleep_ms(2)
+        }
+        let b: *mut livebuf.LiveBuf = &r.buf
+        let later: i64 = livebuf.live_dropouts(b) - early
+        print(f"dropouts {early} while learning, {later} after; jumps {livebuf.live_jumps(b)}; reserve {livebuf.live_cushion_ms(b)} ms\n")
+        print(f"holes {e.holes} of {e.windows} windows of 5 ms; first heard after {(e.first_us - started) / 1000} ms\n")
+        print(f"encode and decode: {busy / l.head as u64} us per 20 ms packet; damaged {r.damaged}\n")
+        livesound.sender_free(&s)
+        livesound.receiver_free(&r)
+        loopback.loopback_close(&ear)
+        wasapi.wasapi_close(&w)
+        if e.windows > 1000 && e.holes <= 1 && later == 0 && r.damaged == 0 && early <= 2 {
+            print("live sound ok\n")
+            return 0
+        }
+        print("FAIL live sound\n")
+        return 1
+    }
+}

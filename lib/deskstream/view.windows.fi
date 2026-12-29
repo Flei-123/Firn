@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/deskstream/view.windows.fi -- the other end of host: H.264 access units -> pictures in a window.
+//
+//     import deskstream.view
+//
+//     let v: *mut view.View = view.view_open(hwnd)          // 0 = failed
+//     if view.view_push(v, unit, n) < 0 { ask_for_key() }   // every access unit, in order
+//     view.view_redraw(v)                                   // the window changed its size and nothing new arrives
+//     view.view_close(v)
+//
+// Decoding, colours, scaling and showing stay on the graphics card. A card that cannot decode H.264 gets the pictures
+// from the software decoder and still does the rest. Open, push and close belong to one thread; it need not be the
+// thread of the window, so a busy program does not hold the picture up.
+import deskstream.d3d
+import deskstream.fault
+import deskstream.h264dec
+import deskstream.show
+import plat.com
+import std.rt
+
+export { View, view_open, view_push, view_redraw, view_close, view_finish }
+
+const FIRST_W: u32 = 1920 // only a hint; the stream decides
+const FIRST_H: u32 = 1080
+
+struct View {
+    gpu: d3d.Gpu,
+    decoder: *mut h264dec.Decoder,
+    screen: show.Show,
+    upload: u64, // NV12 texture for pictures the decoder left in memory
+    upload_w: u32,
+    upload_rows: u32,
+    filled: bool, // a picture has arrived
+}
+
+fn view_open(window: u64) -> *mut View {
+    unsafe {
+        let v: *mut View = rt.heap_alloc(size_of[View]()) as *mut View
+        if v as u64 != 0 {
+            *v = View { gpu: d3d.gpu_none(), decoder: 0 as *mut h264dec.Decoder, screen: show.show_none(), upload: 0,
+                upload_w: 0, upload_rows: 0, filled: false }
+            if !start(v, window) {
+                view_close(v)
+                return 0 as *mut View
+            }
+        }
+        return v
+    }
+}
+
+fn start(v: *mut View, window: u64) -> bool {
+    unsafe {
+        com.begin() // stays for the life of the thread: the program may use COM itself
+        if !d3d.gpu_open(&(*v).gpu, 0) || !show.show_open(&(*v).screen, &(*v).gpu, window) {
+            return false
+        }
+        (*v).decoder = h264dec.decoder_open_on((*v).gpu.dev, FIRST_W, FIRST_H)
+        if (*v).decoder as u64 == 0 {
+            (*v).decoder = h264dec.decoder_open(FIRST_W, FIRST_H)
+        }
+        return (*v).decoder as u64 != 0
+    }
+}
+
+fn view_close(v: *mut View) {
+    unsafe {
+        if (*v).decoder as u64 != 0 {
+            h264dec.decoder_close((*v).decoder)
+        }
+        com.release((*v).upload)
+        show.show_close(&(*v).screen)
+        d3d.gpu_close(&(*v).gpu)
+        rt.heap_free(v as u64, size_of[View]())
+    }
+}
+
+// The picture from memory as a texture; 0 = failed.
+fn uploaded(v: *mut View) -> u64 {
+    unsafe {
+        let d: *mut h264dec.Decoder = (*v).decoder
+        if (*v).upload == 0 || (*v).upload_w != (*d).stride || (*v).upload_rows != (*d).rows {
+            com.release((*v).upload)
+            (*v).upload = d3d.texture(&(*v).gpu, (*d).stride, (*d).rows, d3d.FORMAT_NV12,
+                d3d.BIND_SHADER_RESOURCE | d3d.BIND_RENDER_TARGET)
+            (*v).upload_w = (*d).stride
+            (*v).upload_rows = (*d).rows
+        }
+        if (*v).upload != 0 {
+            d3d.write_nv12(&(*v).gpu, (*v).upload, rt.buf_ptr(&(*d).nv12), (*d).stride)
+        }
+        return (*v).upload
+    }
+}
+
+// Shows the newest picture again.
+fn view_redraw(v: *mut View) -> bool {
+    unsafe {
+        let d: *mut h264dec.Decoder = (*v).decoder
+        if !(*v).filled {
+            return true
+        }
+        if (*d).texture != 0 {
+            return show.show_picture(&(*v).screen, &(*v).gpu, (*d).texture, (*d).slice, (*d).w, (*d).h)
+        }
+        let tex: u64 = uploaded(v)
+        return tex != 0 && show.show_picture(&(*v).screen, &(*v).gpu, tex, 0, (*d).w, (*d).h)
+    }
+}
+
+// One access unit. 1 = a new picture is on its way to the screen, 0 = the decoder wants more, -1 = failed (fault.text):
+// go on with a key frame.
+fn view_push(v: *mut View, p: u64, n: usize) -> i32 {
+    unsafe {
+        let r: i32 = h264dec.decode((*v).decoder, p, n)
+        if r != 1 {
+            return r
+        }
+        (*v).filled = true
+        return if view_redraw(v) { 1 } else { -1 }
+    }
+}
+
+// Waits until the picture is finished on the graphics card; only for measuring.
+fn view_finish(v: *mut View) -> bool {
+    unsafe { return d3d.finish(&(*v).gpu) }
+}

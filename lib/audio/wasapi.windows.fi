@@ -33,6 +33,7 @@
 // W4  No device-change handling (IMMNotificationClient): when the default device goes away `wasapi_write`
 //     returns false (AUDCLNT_E_DEVICE_INVALIDATED); reopen.
 // W5  Call from the thread that opened it (COM apartment of that thread); COINIT_MULTITHREADED.
+import audio.endpoint
 import plat.com
 import std.rt
 import std.time
@@ -40,79 +41,39 @@ import std.time
 export {
     Wasapi, wasapi_null, wasapi_open, wasapi_is_open, wasapi_writable, wasapi_write, wasapi_drain, wasapi_flush,
     wasapi_pause, wasapi_close, wasapi_list, wasapi_buffer_frames, wasapi_latency_us, wasapi_error_step, wasapi_hresult,
-    WS_NONE, WS_COM, WS_ENUM, WS_DEFAULT, WS_ACTIVATE, WS_FORMAT, WS_INIT, WS_SERVICE,
 }
 
-// where `wasapi_open` stopped (wasapi_error_step)
-const WS_NONE: i32 = 0
-const WS_COM: i32 = 1 // ole32 / CoInitializeEx / CoCreateInstance(MMDeviceEnumerator)
-const WS_ENUM: i32 = 2
-const WS_DEFAULT: i32 = 3 // no default render endpoint (no sound device)
-const WS_ACTIVATE: i32 = 4
-const WS_FORMAT: i32 = 5 // GetMixFormat / unsupported
-const WS_INIT: i32 = 6 // IAudioClient::Initialize
-const WS_SERVICE: i32 = 7 // GetBufferSize / IAudioRenderClient
+const IID_RENDER: str = "F294ACFC-3146-4483-A7BF-ADDCA7C260E2"
+const DEFAULT_BUFFER_MS: u32 = 40
 
 struct Wasapi {
-    enumr: u64, // IMMDeviceEnumerator*
-    dev: u64, // IMMDevice*
-    client: u64, // IAudioClient*
-    render: u64, // IAudioRenderClient*
-    buf_frames: u32, // size of the engine buffer
+    ep: endpoint.Endpoint, // ep.service is the IAudioRenderClient*
     rate: u32,
     channels: u32,
     started: bool, // IAudioClient::Start was called
     paused: bool,
     open: bool,
-    com: bool, // CoInitializeEx succeeded (balance with CoUninitialize)
-    step: i32,
-    hr: u32,
 }
 
 fn wasapi_null() -> Wasapi {
-    return Wasapi { enumr: 0, dev: 0, client: 0, render: 0, buf_frames: 0 as u32, rate: 0 as u32,
-        channels: 2 as u32, started: false, paused: false, open: false, com: false, step: WS_NONE, hr: 0 as u32 }
-}
-
-fn put16(p: *mut u8, i: usize, v: u32) {
-    unsafe { *((p as u64 + i as u64) as *mut u8) = (v & 255 as u32) as u8 }
-    unsafe { *((p as u64 + (i + 1) as u64) as *mut u8) = ((v >> 8) & 255 as u32) as u8 }
-}
-
-fn put32(p: *mut u8, i: usize, v: u32) {
-    put16(p, i, v & 65535 as u32)
-    put16(p, i + 2, v >> 16)
-}
-
-fn com_create_enumerator(w: *mut Wasapi) -> bool {
-    unsafe {
-        var out: [u64; 1] = [0]
-        let r: u64 = com.create("BCDE0395-E52F-467C-8E3D-C4579291692E", "A95664D2-9614-4F35-A746-DE8DB63617E6", &out[0])
-        (*w).hr = com.hresult(r)
-        if !com.ok(r) || out[0] == 0 {
-            (*w).step = WS_COM
-            return false
-        }
-        (*w).enumr = out[0]
-        return true
-    }
+    return Wasapi { ep: endpoint.endpoint_none(), rate: 0, channels: 2, started: false, paused: false, open: false }
 }
 
 fn wasapi_is_open(w: *mut Wasapi) -> bool {
     unsafe { return (*w).open }
 }
 
-// 0 = open worked, else the WS_* step that failed; with wasapi_hresult the HRESULT of that call.
+// 0 = open worked, else the endpoint.STEP_* that failed; with wasapi_hresult the HRESULT of that call.
 fn wasapi_error_step(w: *mut Wasapi) -> i32 {
-    unsafe { return (*w).step }
+    unsafe { return (*w).ep.step }
 }
 
 fn wasapi_hresult(w: *mut Wasapi) -> u32 {
-    unsafe { return (*w).hr }
+    unsafe { return (*w).ep.hr }
 }
 
 fn wasapi_buffer_frames(w: *mut Wasapi) -> usize {
-    unsafe { return (*w).buf_frames as usize }
+    unsafe { return (*w).ep.buf_frames as usize }
 }
 
 // Opens the default render device in shared mode: `rate` Hz, 1 or 2 channels, signed 16 bit,
@@ -122,84 +83,12 @@ fn wasapi_open(app: str, rate: u32, channels: u32, buffer_ms: u32) -> Wasapi {
         var w: Wasapi = wasapi_null()
         w.channels = channels
         w.rate = rate
-        if (channels != 1 as u32 && channels != 2 as u32) || rate < 8000 as u32 || rate > 192000 as u32 {
-            w.step = WS_FORMAT
+        if (channels != 1 && channels != 2) || rate < 8000 || rate > 192000 {
+            w.ep.step = endpoint.STEP_FORMAT
             return w
         }
-        w.com = com.begin()
-        if !com_create_enumerator(&w) {
-            wasapi_close(&w)
-            return w
-        }
-        // IMMDeviceEnumerator::GetDefaultAudioEndpoint(eRender = 0, eConsole = 0, &dev): slot 4
-        var pdev: [u64; 1] = [0]
-        var r: u64 = com.m3(w.enumr, 4, 0, 0, (&pdev[0]) as u64)
-        w.hr = com.hresult(r)
-        if !com.ok(r) || pdev[0] == 0 {
-            w.step = WS_DEFAULT
-            wasapi_close(&w)
-            return w
-        }
-        w.dev = pdev[0]
-        // IMMDevice::Activate(IID_IAudioClient, CLSCTX_ALL, NULL, &client): slot 3
-        var iidc: [u8; 16] = [0; 16]
-        com.guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2", (&iidc[0]) as u64)
-        var pcl: [u64; 1] = [0]
-        r = com.m4(w.dev, 3, (&iidc[0]) as u64, 23 as u64, 0, (&pcl[0]) as u64)
-        w.hr = com.hresult(r)
-        if !com.ok(r) || pcl[0] == 0 {
-            w.step = WS_ACTIVATE
-            wasapi_close(&w)
-            return w
-        }
-        w.client = pcl[0]
-        // WAVEFORMATEX: PCM, channels, rate, bytes per second, block align, 16 bit
-        var fmt: [u8; 18] = [0; 18]
-        put16(&fmt[0], 0, 1 as u32)
-        put16(&fmt[0], 2, channels)
-        put32(&fmt[0], 4, rate)
-        put32(&fmt[0], 8, rate * channels * 2 as u32)
-        put16(&fmt[0], 12, channels * 2 as u32)
-        put16(&fmt[0], 14, 16 as u32)
-        put16(&fmt[0], 16, 0 as u32)
-        var ms: u32 = buffer_ms
-        if ms == 0 as u32 {
-            ms = 40 as u32
-        }
-        // IAudioClient::Initialize(AUDCLNT_SHAREMODE_SHARED = 0, AUTOCONVERTPCM | SRC_DEFAULT_QUALITY,
-        //   hnsBufferDuration (100 ns units), hnsPeriodicity = 0, &fmt, NULL): slot 3
-        let flags: u64 = 2147483648 as u64 + 134217728 as u64
-        r = com.m6(w.client, 3, 0, flags, ms as u64 * 10000 as u64, 0, (&fmt[0]) as u64, 0)
-        w.hr = com.hresult(r)
-        if !com.ok(r) {
-            w.step = WS_INIT
-            wasapi_close(&w)
-            return w
-        }
-        // GetBufferSize(&frames): slot 4
-        var bf: [u32; 2] = [0 as u32; 2]
-        r = com.m1(w.client, 4, (&bf[0]) as u64)
-        if !com.ok(r) || bf[0] == 0 as u32 {
-            w.hr = com.hresult(r)
-            w.step = WS_SERVICE
-            wasapi_close(&w)
-            return w
-        }
-        w.buf_frames = bf[0]
-        // GetService(IID_IAudioRenderClient, &render): slot 14
-        var iidr: [u8; 16] = [0; 16]
-        com.guid("F294ACFC-3146-4483-A7BF-ADDCA7C260E2", (&iidr[0]) as u64)
-        var prc: [u64; 1] = [0]
-        r = com.m2(w.client, 14, (&iidr[0]) as u64, (&prc[0]) as u64)
-        w.hr = com.hresult(r)
-        if !com.ok(r) || prc[0] == 0 {
-            w.step = WS_SERVICE
-            wasapi_close(&w)
-            return w
-        }
-        w.render = prc[0]
-        w.step = WS_NONE
-        w.open = true
+        let ms: u32 = if buffer_ms == 0 { DEFAULT_BUFFER_MS } else { buffer_ms }
+        w.open = endpoint.endpoint_open(&w.ep, endpoint.SAMPLES_S16, rate, channels, ms, 0, IID_RENDER)
         return w
     }
 }
@@ -208,9 +97,9 @@ fn wasapi_open(app: str, rate: u32, channels: u32, buffer_ms: u32) -> Wasapi {
 fn padding(w: *mut Wasapi) -> i64 {
     unsafe {
         var pad: [u32; 2] = [0 as u32; 2]
-        let r: u64 = com.m1((*w).client, 6, (&pad[0]) as u64)
+        let r: u64 = com.m1((*w).ep.client, 6, (&pad[0]) as u64)
         if !com.ok(r) {
-            (*w).hr = com.hresult(r)
+            (*w).ep.hr = com.hresult(r)
             return -1
         }
         return pad[0] as i64
@@ -224,10 +113,10 @@ fn wasapi_writable(w: *mut Wasapi) -> usize {
             return 0
         }
         let p: i64 = padding(w)
-        if p < 0 || p >= (*w).buf_frames as i64 {
+        if p < 0 || p >= (*w).ep.buf_frames as i64 {
             return 0
         }
-        return ((*w).buf_frames as i64 - p) as usize
+        return ((*w).ep.buf_frames as i64 - p) as usize
     }
 }
 
@@ -237,9 +126,9 @@ fn start_if_needed(w: *mut Wasapi) -> bool {
             return true
         }
         // IAudioClient::Start: slot 10
-        let r: u64 = com.m0((*w).client, 10)
+        let r: u64 = com.m0((*w).ep.client, 10)
         if !com.ok(r) {
-            (*w).hr = com.hresult(r)
+            (*w).ep.hr = com.hresult(r)
             return false
         }
         (*w).started = true
@@ -264,7 +153,7 @@ fn wasapi_write(w: *mut Wasapi, p: u64, frames: usize) -> bool {
                 (*w).open = false
                 return false
             }
-            let avail: usize = ((*w).buf_frames as i64 - pad) as usize
+            let avail: usize = ((*w).ep.buf_frames as i64 - pad) as usize
             if avail == 0 {
                 // a full buffer plays: make sure it does
                 if !start_if_needed(w) {
@@ -286,16 +175,16 @@ fn wasapi_write(w: *mut Wasapi, p: u64, frames: usize) -> bool {
             }
             // IAudioRenderClient::GetBuffer(frames, &data): slot 3; ReleaseBuffer(frames, flags): slot 4
             var pd: [u64; 1] = [0]
-            let r: u64 = com.m2((*w).render, 3, n as u64, (&pd[0]) as u64)
+            let r: u64 = com.m2((*w).ep.service, 3, n as u64, (&pd[0]) as u64)
             if !com.ok(r) || pd[0] == 0 {
-                (*w).hr = com.hresult(r)
+                (*w).ep.hr = com.hresult(r)
                 (*w).open = false
                 return false
             }
             rt.mem_copy(pd[0], at, n * fb)
-            let r2: u64 = com.m2((*w).render, 4, n as u64, 0)
+            let r2: u64 = com.m2((*w).ep.service, 4, n as u64, 0)
             if !com.ok(r2) {
-                (*w).hr = com.hresult(r2)
+                (*w).ep.hr = com.hresult(r2)
                 (*w).open = false
                 return false
             }
@@ -347,8 +236,8 @@ fn wasapi_flush(w: *mut Wasapi) -> bool {
         if !(*w).open {
             return false
         }
-        com.m0((*w).client, 11)
-        let r: u64 = com.m0((*w).client, 12)
+        com.m0((*w).ep.client, 11)
+        let r: u64 = com.m0((*w).ep.client, 12)
         (*w).started = false
         return com.ok(r)
     }
@@ -362,7 +251,7 @@ fn wasapi_pause(w: *mut Wasapi, on: bool) -> bool {
         }
         if on {
             if (*w).started {
-                let r: u64 = com.m0((*w).client, 11)
+                let r: u64 = com.m0((*w).ep.client, 11)
                 (*w).started = false
                 (*w).paused = true
                 return com.ok(r)
@@ -383,7 +272,7 @@ fn wasapi_latency_us(w: *mut Wasapi) -> i64 {
             return -1
         }
         var lat: [u64; 1] = [0]
-        let r: u64 = com.m1((*w).client, 5, (&lat[0]) as u64)
+        let r: u64 = com.m1((*w).ep.client, 5, (&lat[0]) as u64)
         if !com.ok(r) {
             return -1
         }
@@ -398,21 +287,10 @@ fn wasapi_latency_us(w: *mut Wasapi) -> i64 {
 fn wasapi_close(w: *mut Wasapi) {
     unsafe {
         if (*w).started {
-            com.m0((*w).client, 11)
+            com.m0((*w).ep.client, 11) // Stop
             (*w).started = false
         }
-        com.release((*w).render)
-        com.release((*w).client)
-        com.release((*w).dev)
-        com.release((*w).enumr)
-        (*w).render = 0
-        (*w).client = 0
-        (*w).dev = 0
-        (*w).enumr = 0
-        if (*w).com {
-            com.finish()
-            (*w).com = false
-        }
+        endpoint.endpoint_close(&(*w).ep)
         (*w).open = false
     }
 }
@@ -422,14 +300,13 @@ fn wasapi_close(w: *mut Wasapi) {
 fn wasapi_list(out: *mut rt.Buf) -> i32 {
     unsafe {
         var w: Wasapi = wasapi_null()
-        w.com = com.begin()
-        if !com_create_enumerator(&w) {
+        if !endpoint.enumerator(&w.ep) {
             wasapi_close(&w)
             return -1
         }
         // EnumAudioEndpoints(eRender = 0, DEVICE_STATE_ACTIVE = 1, &collection): slot 3
         var pc: [u64; 1] = [0]
-        let r: u64 = com.m3(w.enumr, 3, 0, 1, (&pc[0]) as u64)
+        let r: u64 = com.m3(w.ep.enumr, 3, 0, 1, (&pc[0]) as u64)
         if !com.ok(r) || pc[0] == 0 {
             wasapi_close(&w)
             return -1

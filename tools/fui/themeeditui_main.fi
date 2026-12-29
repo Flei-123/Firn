@@ -5,6 +5,7 @@
 //
 // NEEDS an empty FUI_THEME_DIR: FUI_THEME_DIR=$(mktemp -d) themeeditui [picture dir]
 import std.rt
+import paint.canvas
 import fui.a11y
 import fui.app
 import fui.appctl
@@ -24,6 +25,9 @@ import themetest
 
 // guards "nothing is unnamed" against holding for an empty window
 const MIN_WIDGETS: usize = 25
+// far above the stops of the window: ends the round when Tab never wraps
+const TAB_STOPS_MAX: usize = 100
+const RING_BAND: i64 = 5
 const NAME_MUTED_PAIR: usize = 8
 const NAME_ACCENT_PAIR: usize = 11
 const SURFACE_PAIR: usize = 5
@@ -243,6 +247,118 @@ fn faint_and_corrected(r: *mut themeeditui_rig.Rig, pictures: str) {
     themetest.expect("every pair reads afterwards", all && window_agrees(r))
 }
 
+// The pixels of `node` and a band around it, taken relative to it so that scrolling
+// does not matter: without pointer movement only the ring differs with the focus.
+fn around(r: *mut themeeditui_rig.Rig, node: usize) -> u64 {
+    unsafe {
+        let sc: *mut scene.Scene = app.app_scene((*r).a)
+        let w: i64 = scene.node_w(sc, node) as i64
+        let h: i64 = scene.node_h(sc, node) as i64
+        let x0: i64 = scene.node_x(sc, node) as i64
+        let y0: i64 = scene.node_y(sc, node) as i64
+        var sum: u64 = 0
+        var dy: i64 = 0 - RING_BAND
+        while dy < h + RING_BAND {
+            var dx: i64 = 0 - RING_BAND
+            while dx < w + RING_BAND {
+                let x: i64 = x0 + dx
+                let y: i64 = y0 + dy
+                if x >= 0 && y >= 0 && x < (*r).w as i64 && y < (*r).h as i64 {
+                    sum = sum *% 31 +% canvas.canvas_get(&(*r).cv, x as usize, y as usize) as u64
+                }
+                dx = dx + 1
+            }
+            dy = dy + 1
+        }
+        return sum
+    }
+}
+
+static mut VISITED: [bool; 4096] = [false; 4096]
+
+fn visited(i: usize) -> bool {
+    unsafe { return i < 4096 && VISITED[i] }
+}
+
+// A segment of a choice is reached with the arrow keys from the one Tab stops on.
+fn sibling_visited(sc: *mut scene.Scene, node: usize) -> bool {
+    var c: usize = scene.scene_first_child(sc, scene.scene_parent(sc, node))
+    while c != scene.SCENE_NONE {
+        if visited(c) { return true }
+        c = scene.scene_next_sibling(sc, c)
+    }
+    return false
+}
+
+fn every_control_reached(r: *mut themeeditui_rig.Rig) -> bool {
+    unsafe {
+        let sc: *mut scene.Scene = app.app_scene((*r).a)
+        var i: usize = 0
+        while i < scene.scene_count(sc) {
+            if a11y.a11y_focusable(sc, i) && !a11y.a11y_hidden(sc, app.ax((*r).a), i)
+            && !visited(i) && !sibling_visited(sc, i) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn tab(r: *mut themeeditui_rig.Rig) -> usize {
+    themeeditui_rig.rig_key(r, fuiwirt.KEY_TAB)
+    unsafe { return app.focus((*r).a) }
+}
+
+// One full round of Tab: every control once, in reading order, each one visibly
+// focused (scrolled into view, ring painted).
+fn tab_round(r: *mut themeeditui_rig.Rig) {
+    var stops: usize = 0
+    var falls: usize = 0
+    var shown: bool = true
+    var ringed: bool = true
+    let first: usize = tab(r)
+    var node: usize = first
+    var wrapped: bool = false
+    while !wrapped && stops < TAB_STOPS_MAX && node < 4096 {
+        unsafe {
+            VISITED[node] = true
+            shown = shown && a11y.a11y_focus_visible(app.app_scene((*r).a), node)
+        }
+        let with_focus: u64 = around(r, node)
+        let next: usize = tab(r)
+        ringed = ringed && with_focus != around(r, node)
+        wrapped = next == first
+        // reading order: forward, except for the one step from the last control to the first
+        if next < node { falls = falls + 1 }
+        node = next
+        stops = stops + 1
+    }
+    themetest.expect("Tab goes through the window in reading order and wraps", wrapped && stops >= MIN_WIDGETS && falls == 1)
+    themetest.expect("Tab reaches every control", every_control_reached(r))
+    themetest.expect("every stop is in view", shown)
+    themetest.expect("every stop shows a focus ring", ringed)
+}
+
+// Does the screen reader's tree give every slider and bar a number?
+fn ranges_spoken(r: *mut themeeditui_rig.Rig) -> bool {
+    unsafe {
+        let sc: *mut scene.Scene = app.app_scene((*r).a)
+        let ax: *mut a11y.A11y = app.ax((*r).a)
+        var i: usize = 0
+        var n: usize = 0
+        while i < scene.scene_count(sc) {
+            let role: u32 = a11y.a11y_role(sc, ax, i)
+            if role == a11y.ROLE_SLIDER || role == a11y.ROLE_PROGRESSBAR {
+                if a11y.a11y_max(ax, i) <= a11y.a11y_min(ax, i) { return false }
+                n = n + 1
+            }
+            i = i + 1
+        }
+        return n >= 4
+    }
+}
+
 fn phone(pictures: str) {
     let r: *mut themeeditui_rig.Rig = themeeditui_rig.rig_open(true, 390, 800, 0)
     unsafe { themetest.expect("phone: every control has a name", r as u64 != 0 && a11y.a11y_unnamed(app.app_scene(r.a), app.ax(r.a)) == 0) }
@@ -267,6 +383,8 @@ fn main(start: u64) -> i32 {
     let r: *mut themeeditui_rig.Rig = themeeditui_rig.rig_open(true, 1180, 760, 0)
     unsafe { if r as u64 == 0 { return 9 } }
     names_and_look(r)
+    tab_round(r)
+    themetest.expect("sliders and bars report a range", ranges_spoken(r))
     choose_and_apply(r)
     edit_and_revert(r)
     stays_put(r)

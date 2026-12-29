@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/audio/loopback/main.fi -- audio.loopback on a real Windows: plays a faint 17 kHz tone and finds it again in what
+// the computer plays. Other sound may run meanwhile.
+//
+//     loopback.exe
+import audio.loopback
+import audio.wasapi
+import std.io
+import std.math
+import std.rt
+import std.time
+
+const RATE: u32 = 48000
+const SECONDS: usize = 3
+const TONE_HZ: f64 = 17000.0
+const LEVEL: f64 = 0.004
+const BLOCK: usize = 480
+const TAU: f64 = 6.283185307179586
+
+struct Listener {
+    l: loopback.Loopback,
+    heard: usize,
+    reads: usize,
+    ahead_us: i64, // sum over all reads: how long before it sounds the newest frame reaches the program
+    gap_us: u64, // longest hole between two reads by the time stamps
+    next_us: u64, // when the frame after the last one is due
+    re: f64,
+    im: f64,
+    peak: f64,
+}
+
+fn hear(s: *mut Listener) {
+    unsafe {
+        let n: usize = loopback.loopback_read(&(*s).l, 5)
+        if n == 0 {
+            return
+        }
+        let span: u64 = n as u64 * 1000000 / RATE as u64
+        let at: u64 = (*s).l.at_us
+        if (*s).next_us != 0 && at > (*s).next_us && at - (*s).next_us > (*s).gap_us {
+            (*s).gap_us = at - (*s).next_us
+        }
+        (*s).next_us = at + span
+        (*s).ahead_us = (*s).ahead_us + (at + span) as i64 - time.micros() as i64
+        (*s).reads = (*s).reads + 1
+        let p: u64 = rt.buf_ptr(&(*s).l.pcm)
+        var i: usize = 0
+        while i < n {
+            let v: f64 = (*((p + (i * 8) as u64) as *mut f32)) as f64
+            let a: f64 = TAU * TONE_HZ * ((*s).heard + i) as f64 / RATE as f64
+            (*s).re = (*s).re + v * math.cos(a)
+            (*s).im = (*s).im + v * math.sin(a)
+            (*s).peak = if math.fabs(v) > (*s).peak { math.fabs(v) } else { (*s).peak }
+            i = i + 1
+        }
+        (*s).heard = (*s).heard + n
+    }
+}
+
+fn play(w: *mut wasapi.Wasapi, played: *mut usize) {
+    unsafe {
+        while wasapi.wasapi_writable(w) >= BLOCK {
+            var pcm: [u16; 960] = [0; 960]
+            var i: usize = 0
+            while i < BLOCK {
+                let v: f64 = math.sin(TAU * TONE_HZ * (*played + i) as f64 / RATE as f64) * LEVEL * 32767.0
+                let s: u16 = ((v as i64) & 65535) as u16
+                pcm[i * 2] = s
+                pcm[i * 2 + 1] = s
+                i = i + 1
+            }
+            wasapi.wasapi_write(w, (&pcm[0]) as u64, BLOCK)
+            *played = *played + BLOCK
+        }
+    }
+}
+
+fn line(b: *mut rt.Buf, what: str, v: u64) {
+    unsafe { rt.buf_push_bytes(b, what.p as u64, what.n) }
+    rt.buf_push(b, 32 as u8)
+    rt.buf_push_dec_u64(b, v)
+    rt.buf_push(b, 10 as u8)
+}
+
+fn main() -> i32 {
+    unsafe {
+        var s: Listener = Listener { l: loopback.loopback_none(), heard: 0, reads: 0, ahead_us: 0, gap_us: 0, next_us: 0,
+            re: 0.0, im: 0.0, peak: 0.0 }
+        var b: rt.Buf = rt.buf_new()
+        if !loopback.loopback_open(&s.l, RATE) {
+            line(&b, "FAIL open, step", s.l.ep.step as u64)
+            line(&b, "hresult", s.l.ep.hr as u64)
+            io.print(rt.buf_str(&b))
+            return 1
+        }
+        var w: wasapi.Wasapi = wasapi.wasapi_open("loopback check", RATE, 2, 40)
+        var played: usize = 0
+        while played < RATE as usize * SECONDS {
+            play(&w, &played)
+            hear(&s)
+        }
+        wasapi.wasapi_close(&w)
+        loopback.loopback_close(&s.l)
+        let level: f64 = 2.0 * math.sqrt(s.re * s.re + s.im * s.im) / s.heard as f64
+        line(&b, "tone played, millionths:", (LEVEL * 1000000.0) as u64)
+        line(&b, "tone heard, millionths:", (level * 1000000.0) as u64)
+        line(&b, "loudest sample, millionths:", (s.peak * 1000000.0) as u64)
+        line(&b, "frames heard:", s.heard as u64)
+        line(&b, "frames played:", played as u64)
+        line(&b, "reads:", s.reads as u64)
+        let ahead: i64 = s.ahead_us / (if s.reads > 0 { s.reads as i64 } else { 1 })
+        line(&b, "arrives before it sounds, us:", if ahead > 0 { ahead as u64 } else { 0 })
+        line(&b, "arrives after it sounds, us:", if ahead < 0 { (0 - ahead) as u64 } else { 0 })
+        line(&b, "longest hole, us:", s.gap_us)
+        let good: bool = level > LEVEL * 0.7 && level < LEVEL * 1.3 && s.gap_us < 1000 && s.heard > played * 9 / 10
+        let verdict: str = if good { "loopback ok\n" } else { "FAIL loopback\n" }
+        rt.buf_push_bytes(&b, verdict.p as u64, verdict.n)
+        io.print(rt.buf_str(&b))
+        return if good { 0 } else { 1 }
+    }
+}

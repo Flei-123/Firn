@@ -744,6 +744,11 @@ self.onmessage = (ev) => {
     const vis = () => ev(x.firn_web_stream_event(...give('vis'), ...give(document.hidden ? '0' : '1')));
     document.addEventListener('visibilitychange', vis);
     if (document.hidden) vis();
+    // Another tab of this origin changed the theme store (name "store", data
+    // the key); the prefix is the one of lib/@web/fui/themeio/themeback.fi.
+    addEventListener('storage', (e) => {
+        if (!e.key || e.key.startsWith('fui.theme/')) ev(x.firn_web_stream_event(...give('store'), ...give(e.key || '')));
+    });
     // The window's focus (name "focus", "0" lost / "1" back -- a caret
     // stops blinking) and the system's wish for less motion (name "motion",
     // "1" = prefers-reduced-motion), the same way; each sent at once when

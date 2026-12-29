@@ -22,7 +22,7 @@ mkdir -p "$W/run"
 printf 'level-type=%s\nlevel-seed=%s\nworldgen-data=%s/tools/mcgen/worldgen/1.20.1\nworldgen-surface=%s\nworldgen-carvers=%s\nworldgen-features=%s\nview-distance=%s\nwhite-list=false\nserver-port=%s\n' "$LEVEL" "$SEED" "$ROOT" "$SURF" "$SURF" "$SURF" "$VIEW" "$PORT" > "$W/run/server.properties"
 mkfifo "$W/run/in.fifo"
 (sleep 600 > "$W/run/in.fifo" &)
-(cd "$W/run" && setsid nohup "$W/firnmc-server" nogui < in.fifo > out.log 2>&1 & echo $! > "$W/pid")
+(cd "$W/run" && exec setsid nohup "$W/firnmc-server" nogui < in.fifo > out.log 2>&1 & echo $! > "$W/pid")
 SRV=$(cat "$W/pid")
 for _ in $(seq 1 100); do grep -q 'Done (' "$W/run/out.log" 2>/dev/null && break; sleep 0.1; done
 grep -q 'Done (' "$W/run/out.log" || { echo "  FAIL  server start"; tail -5 "$W/run/out.log"; exit 1; }

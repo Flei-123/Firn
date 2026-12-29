@@ -23,7 +23,7 @@ json.dump([{"uuid": offline("PortalBot"), "name": "PortalBot", "level": 4, "bypa
 PY
 mkfifo "$W/run/in.fifo"
 (sleep 200 > "$W/run/in.fifo" &)
-(cd "$W/run" && setsid nohup "$W/firnmc-server" nogui --protocol "$PROTO" < in.fifo > out.log 2>&1 & echo $! > "$W/pid")
+(cd "$W/run" && exec setsid nohup "$W/firnmc-server" nogui --protocol "$PROTO" < in.fifo > out.log 2>&1 & echo $! > "$W/pid")
 for _ in $(seq 1 100); do grep -q 'Done (' "$W/run/out.log" 2>/dev/null && break; sleep 0.1; done
 grep -q 'Done (' "$W/run/out.log" || { echo "  FAIL  server start"; tail -n 5 "$W/run/out.log"; exit 1; }
 BOT=tools/mc/wgen/portal_bot.cjs; [ "$PROTO" = 777 ] && BOT=tools/mc/wgen/portal_bot777.cjs

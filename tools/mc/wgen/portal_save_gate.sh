@@ -43,7 +43,7 @@ rm -f "$W/firn/world/session.lock"
 printf 'level-name=world\nview-distance=3\ngamemode=creative\nwhite-list=false\nserver-port=%s\n' "$FPORT" > "$W/firn/server.properties"
 mkfifo "$W/firn/in.fifo"
 (sleep 120 > "$W/firn/in.fifo" &)
-(cd "$W/firn" && setsid nohup "$W/firnmc-server" nogui --protocol 763 < in.fifo > out.log 2>&1 & echo $! > "$W/fpid")
+(cd "$W/firn" && exec setsid nohup "$W/firnmc-server" nogui --protocol 763 < in.fifo > out.log 2>&1 & echo $! > "$W/fpid")
 FPID=$(cat "$W/fpid")
 for _ in $(seq 1 100); do grep -q 'Done (' "$W/firn/out.log" 2>/dev/null && break; sleep 0.2; done
 grep -q 'Done (' "$W/firn/out.log" || { echo "  FAIL  firn server start"; tail -n 5 "$W/firn/out.log"; exit 1; }
