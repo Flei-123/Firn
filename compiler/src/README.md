@@ -15,6 +15,7 @@ Stage 0 Firn compiler (`firnc`), implemented in Rust with zero external crates.
 - Text and `char`: `charlit.rs` + `chartype.rs` (character literals, casts), `holes.rs` (where a literal and an f-string hole end; lexer, parser and prelude ask here), `printany.rs` (`println` of any value), `textloop.rs` (`for c in text`, `lib/std/textiter.fi`). firnc1 twins: `lib/firnc1/{chartype,holes,printany,textloop,loopscan}.fi`. Gates: `tests/752*.fi`, `tests/neg/752*.fi`, `tools/langprobe/text.probe`.
 - Keys and small comfort: `opexpand.rs` (`a[i]`, `a[i] = v`, the `std.map` key intrinsics; rounds of `optresolve.rs`), `localfn.rs` (`fn` in `fn`, `_ = e`), `privacy.rs` (`priv`). Twins: `lib/firnc1/indexsugar.fi`, `localfn.fi`, `privacy.fi`. Gates: `tests/764*.fi`, `tests/neg/765*.fi`, `tools/langprobe/keys_and_operators.probe`.
 - Optimizer: `opt.rs` and focused pass modules (`mem2reg`, `inlining`, `blockorder/`, `superopt/`, `own/`).
+  - Zero cost chains: `closure_spec.rs` (known closures are called directly, before and after inlining), `inline_once.rs`, `threading.rs` + `jumpthread.rs` (known branches). Gate: `tools/chainperf/run.sh`.
   - Proofs for `bce`: `rangecheck.rs` with `constbound.rs`, `cmpfacts.rs`, `bitrange.rs`, `monotone.rs`, `tripbound.rs`; loop and function versions:
     `loopver.rs`, `signver.rs` on top of `region.rs`.
   - Vectoriser: `vectorize.rs` (which loops), `vectorize/ops.rs` (which operations), `vectorize/alias.rs` (memory

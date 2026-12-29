@@ -12,6 +12,11 @@ const MAX_ZERO_STORES: u64 = 32;
 /// The result has the shape of `Lower::lower_call`: an aggregate is written to
 /// `dest` (or a fresh slot), a scalar is returned as a value.
 pub(crate) fn lower(lo: &mut Lower, t: &Type, dest: Option<Val>) -> Option<Val> {
+    // no slot for an integer, `bool` or pointer: a store and a load of different widths
+    // would keep it alive
+    if let Some(ft) = scalar_fty_pub(t).filter(|ft| !matches!(ft, FTy::F32 | FTy::F64)) {
+        return Some(lo.constant(ft, 0));
+    }
     let size = lo.info.tcx.size_of(t).max(1);
     let align = lo.info.tcx.align_of(t).max(1);
     let addr = match dest {

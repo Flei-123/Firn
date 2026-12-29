@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `inline_once` -- a function with exactly ONE call site in the whole module, that site
+//! `inline_once` -- a function with exactly ONE live call site in the whole module, that site
 //! inside a loop of the caller, is embedded however big it is (within `MAX_BODY_*`): the
 //! call, the frame setup and the register saves are paid per iteration for nothing, and
 //! the function itself disappears from the output. Not for exported functions, functions
 //! whose address is taken, method table targets, recursive ones, bodies with inline asm.
 //! Switch: `FIRN_NO_INLINE_ONCE=1`.
 
-use crate::fir::{Module, Op, Term};
+use crate::fir::{Func, Module, Op, Term};
 use crate::fx::HashMap;
 use crate::inline::{allowed_at_all, inline_one, loop_blocks, name_index};
 use crate::inline_graph::CallGraph;
@@ -14,6 +14,15 @@ use crate::inline_graph::CallGraph;
 const MAX_BODY_INSTS: usize = 160;
 const MAX_BODY_BLOCKS: usize = 24;
 const MAX_CALLER_INSTS: usize = 12000;
+
+/// Where each function is called from, as far as the pruned module will still call it.
+struct Sites {
+    calls: Vec<u32>,
+    /// one calling function; the only one where `calls` is 1
+    home: Vec<usize>,
+    /// must stay callable by name or address
+    pinned: Vec<bool>,
+}
 
 fn find_call(m: &Module, ci: usize, name: &str) -> Option<(usize, usize)> {
     for (bi, b) in m.funcs[ci].blocks.iter().enumerate() {
@@ -28,6 +37,19 @@ fn find_call(m: &Module, ci: usize, name: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// The embedded result travels through a slot; several returns of one value (the result
+/// pointer of an aggregate) cost nothing, distinct values would need a join.
+fn one_result(f: &Func) -> bool {
+    let mut values = f.blocks.iter().filter_map(|b| match b.term {
+        Term::Ret(v) => Some(v),
+        _ => None,
+    });
+    match values.next() {
+        Some(first) => values.all(|v| v == first),
+        None => false,
+    }
+}
+
 fn body_ok(m: &Module, g: usize) -> bool {
     let f = &m.funcs[g];
     if !allowed_at_all(f) || f.inline_hint == Some(false) {
@@ -36,8 +58,7 @@ fn body_ok(m: &Module, g: usize) -> bool {
     if f.inst_count() > MAX_BODY_INSTS || f.blocks.len() > MAX_BODY_BLOCKS {
         return false;
     }
-    let rets = f.blocks.iter().filter(|b| matches!(b.term, Term::Ret(_))).count();
-    if f.ret != crate::fir::FTy::Void && rets != 1 {
+    if f.ret != crate::fir::FTy::Void && !one_result(f) {
         return false;
     }
     !f.blocks.iter().any(|b| {
@@ -47,55 +68,85 @@ fn body_ok(m: &Module, g: usize) -> bool {
     })
 }
 
+fn pin_roots(m: &Module, idx: &HashMap<String, usize>, pinned: &mut [bool]) {
+    for (i, f) in m.funcs.iter().enumerate() {
+        if f.interrupt || crate::prune::is_entry(&f.name) {
+            pinned[i] = true;
+        }
+    }
+    let named = crate::prune::root_names().into_iter().chain(crate::own::fir::root_names());
+    for s in named.chain([crate::thread::ENTRY.to_string()]) {
+        if let Some(&i) = idx.get(s.as_str()) {
+            pinned[i] = true;
+        }
+    }
+}
+
+fn survey(m: &Module, idx: &HashMap<String, usize>) -> Sites {
+    let n = m.funcs.len();
+    let labels: HashMap<String, usize> =
+        m.funcs.iter().enumerate().map(|(i, f)| (crate::codegen_x86::label(&f.name), i)).collect();
+    let mut sites = Sites { calls: vec![0; n], home: vec![usize::MAX; n], pinned: vec![false; n] };
+    pin_roots(m, idx, &mut sites.pinned);
+    // calls out of dead code (a wrapper nobody uses) vanish with it and must not count
+    let live = crate::prune::reachable_functions(m);
+    for (ci, f) in m.funcs.iter().enumerate().filter(|(ci, _)| live[*ci]) {
+        for i in f.blocks.iter().flat_map(|b| &b.insts) {
+            match &i.op {
+                Op::Call { name, .. } => {
+                    if let Some(&g) = idx.get(name.as_str()) {
+                        sites.calls[g] += 1;
+                        sites.home[g] = ci;
+                    }
+                }
+                Op::FnRef { name } => {
+                    if let Some(&g) = idx.get(name.as_str()) {
+                        sites.pinned[g] = true;
+                    }
+                }
+                Op::Asm { template, .. } => crate::prune::idents(template, |s| {
+                    if let Some(&g) = labels.get(s) {
+                        sites.pinned[g] = true;
+                    }
+                }),
+                _ => {}
+            }
+        }
+    }
+    sites
+}
+
+/// Embeds `g` at its call site in `ci` if that site is on a loop.
+fn try_embed(m: &mut Module, ci: usize, g: usize) -> bool {
+    let name = m.funcs[g].name.clone();
+    let Some((bi, ii)) = find_call(m, ci, &name) else { return false };
+    let caller = &m.funcs[ci];
+    if caller.constant_time
+        || !caller.secret.is_empty()
+        || caller.inst_count() + m.funcs[g].inst_count() > MAX_CALLER_INSTS
+        || caller.blocks.iter().enumerate().any(|(k, b)| b.id as usize != k)
+    {
+        return false;
+    }
+    let inst = &caller.blocks[bi].insts[ii];
+    let Op::Call { args, .. } = &inst.op else { return false };
+    if args.len() != m.funcs[g].params.len() || (inst.dst.is_some() && m.funcs[g].ret == crate::fir::FTy::Void) {
+        return false;
+    }
+    if !loop_blocks(caller)[bi] {
+        return false;
+    }
+    inline_one(m, ci, bi, ii, g);
+    true
+}
+
 pub fn run(m: &mut Module) -> Vec<usize> {
     if std::env::var_os("FIRN_NO_INLINE_ONCE").is_some() || crate::target::shared() || crate::prof::is_kernel() {
         return Vec::new();
     }
     let n = m.funcs.len();
     let idx = name_index(m);
-    let labels: HashMap<String, usize> =
-        m.funcs.iter().enumerate().map(|(i, f)| (crate::codegen_x86::label(&f.name), i)).collect();
-    let mut calls = vec![0u32; n];
-    let mut home = vec![usize::MAX; n];
-    let mut pinned = vec![false; n];
-    for (i, f) in m.funcs.iter().enumerate() {
-        if f.interrupt || crate::prune::is_entry(&f.name) {
-            pinned[i] = true;
-        }
-    }
-    for s in crate::prune::root_names().into_iter().chain(crate::own::fir::root_names()) {
-        if let Some(&i) = idx.get(s.as_str()) {
-            pinned[i] = true;
-        }
-    }
-    if let Some(&i) = idx.get(crate::thread::ENTRY) {
-        pinned[i] = true;
-    }
-    for (ci, f) in m.funcs.iter().enumerate() {
-        for b in &f.blocks {
-            for i in &b.insts {
-                match &i.op {
-                    Op::Call { name, .. } => {
-                        if let Some(&g) = idx.get(name.as_str()) {
-                            calls[g] += 1;
-                            home[g] = ci;
-                        }
-                    }
-                    Op::FnRef { name } => {
-                        if let Some(&g) = idx.get(name.as_str()) {
-                            pinned[g] = true;
-                        }
-                    }
-                    Op::Asm { template, .. } => crate::prune::idents(template, |s| {
-                        if let Some(&g) = labels.get(s) {
-                            pinned[g] = true;
-                        }
-                    }),
-                    _ => {}
-                }
-            }
-        }
-    }
+    let Sites { calls, mut home, pinned } = survey(m, &idx);
     let mut cands: Vec<usize> = (0..n)
         .filter(|&g| calls[g] == 1 && !pinned[g] && home[g] != g && body_ok(m, g))
         .collect();
@@ -105,43 +156,24 @@ pub fn run(m: &mut Module) -> Vec<usize> {
     cands.sort_by_key(|&g| m.funcs[g].inst_count());
     let cg = CallGraph::new(m, &idx);
     let mut changed: Vec<usize> = Vec::new();
-    for g in cands {
-        let ci = home[g];
-        if ci == usize::MAX || ci == g || cg.calls_back(g, ci) || cg.self_recursive(ci) {
-            continue;
-        }
-        let name = m.funcs[g].name.clone();
-        let (bi, ii) = match find_call(m, ci, &name) {
-            Some(x) => x,
-            None => continue,
-        };
-        if m.funcs[ci].constant_time
-            || !m.funcs[ci].secret.is_empty()
-            || m.funcs[ci].inst_count() + m.funcs[g].inst_count() > MAX_CALLER_INSTS
-            || m.funcs[ci].blocks.iter().enumerate().any(|(k, b)| b.id as usize != k)
-        {
-            continue;
-        }
-        match &m.funcs[ci].blocks[bi].insts[ii] {
-            crate::fir::Inst { dst, op: Op::Call { args, .. }, .. } => {
-                if args.len() != m.funcs[g].params.len()
-                    || (dst.is_some() && m.funcs[g].ret == crate::fir::FTy::Void)
-                {
-                    continue;
-                }
+    // Again after every success: a callee whose only caller has just moved into a loop
+    // (a chain of single calls, the callee smaller than its caller) qualifies only then.
+    loop {
+        let before = cands.len();
+        cands.retain(|&g| {
+            let ci = home[g];
+            if ci == usize::MAX || ci == g || cg.calls_back(g, ci) || cg.self_recursive(ci) || !try_embed(m, ci, g) {
+                return true;
             }
-            _ => continue,
-        }
-        if !loop_blocks(&m.funcs[ci])[bi] {
-            continue;
-        }
-        inline_one(m, ci, bi, ii, g);
-        for h in 0..n {
-            if home[h] == g {
-                home[h] = ci;
+            for h in home.iter_mut().filter(|h| **h == g) {
+                *h = ci;
             }
+            changed.push(ci);
+            false
+        });
+        if cands.len() == before {
+            break;
         }
-        changed.push(ci);
     }
     changed.sort();
     changed.dedup();
