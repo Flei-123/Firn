@@ -32,6 +32,8 @@ export DISPLAY=":$DNUM" WINEDEBUG=-all WINEPREFIX="${WINEPREFIX:-${HOME:-$(geten
 . tools/fui/wineboot.sh
 wine_boot || exit 1
 xdotool mousemove 400 300
+# The reader below may run before the background shell has created the file.
+: > "$W/out.log"
 wine "$W/remote.exe" > "$W/out.log" 2>&1 &
 SRV=$!
 python3 - "$W/out.log" "$PORT" <<'PY'
