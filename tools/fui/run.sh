@@ -1123,6 +1123,8 @@ if command -v chromium >/dev/null 2>&1; then
 else
     echo "  chromium missing -- skipped"
 fi
+echo "== 18p5c2. THE WEB BUILDS STAY WITHIN THEIR SIZE BUDGET (tools/wasm/sizegate.sh) =="
+FIRNC="$FIRNC" bash tools/wasm/sizegate.sh || exit 1
 echo "== 18p5d. THE APPS IN THE BROWSER, OPERATED (tools/wasm/inputgate.sh): input, context menus, services =="
 bash tools/wasm/onedriver.sh || exit 1
 if command -v chromium >/dev/null 2>&1; then

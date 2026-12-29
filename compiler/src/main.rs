@@ -321,6 +321,7 @@ mod wasm_cfg;
 mod wasm_enc;
 mod wasm_locals;
 mod wasm_outline;
+mod wasm_panic;
 mod wasm_rt;
 mod wasm_threads;
 mod so_thunk;

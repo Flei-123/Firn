@@ -13,7 +13,7 @@
 //! | `__firn_clock_gettime` | `clock_gettime(2)`, on the host's nanosecond clock |
 //! | `__firn_nanosleep` | `nanosleep(2)`, on the host's sleep |
 //! | `__firn_futex` | `futex(2)` with the semantics of a process with ONE thread |
-//! | `__firn_panic` + `__firn_dec` | the panic trampoline of `panic_rt.rs`: the same two writes, the same text, exit code 101 |
+//! | `__firn_panic` + `__firn_dec` (`wasm_panic.rs`) | the panic trampoline of `panic_rt.rs`: the same two writes, the same text, exit code 101 |
 //! | `__firn_stack_overflow` | the `SIGSEGV` of a native stack overflow |
 //!
 //! ## The memory allocator, and why it is this simple
@@ -34,6 +34,7 @@
 //! for large pieces rarely and manage the small ones themselves.
 
 use crate::wasm_enc::{self as w, Ins, VT};
+use crate::wasm_panic;
 use crate::wasm_threads::{self, CTRL_ALLOC_LOCK, CTRL_FREE_LIST, CTRL_HEAP_TOP};
 
 pub struct Env {
@@ -60,6 +61,8 @@ pub struct Env {
     pub lit_idx: u32,
     pub lit_len: u32,
     pub lit_close: u32,
+    /// String table of the panic sites (`wasm_panic.rs`).
+    pub panic_strings: u32,
     pub msg_overflow: (u32, u32),
     pub msg_futex: (u32, u32),
     pub gc_init: Option<u32>,
@@ -86,11 +89,11 @@ pub struct Env {
 /// it -- a stack overflow ends the same way here.
 const EXIT_SEGV: i32 = 139;
 /// Exit code of the checked arithmetic (`panic_rt.rs`).
-const EXIT_PANIC: i32 = 101;
+pub(crate) const EXIT_PANIC: i32 = 101;
 /// Exit code of a failure of the runtime itself (as `__gc_abort`).
 const EXIT_RUNTIME: i32 = 70;
 
-fn push(wm: &mut w::Module, want: u32, params: &[VT], results: &[VT], locals: &[VT], body: Vec<Ins>, sym: &str) -> Result<(), String> {
+pub(crate) fn push(wm: &mut w::Module, want: u32, params: &[VT], results: &[VT], locals: &[VT], body: Vec<Ins>, sym: &str) -> Result<(), String> {
     let at = wm.func_index(wm.funcs.len());
     if at != want {
         return Err(format!("internal error: wasm32 runtime '{}' at index {} instead of {}", sym, at, want));
@@ -107,8 +110,8 @@ pub fn build(wm: &mut w::Module, e: &Env) -> Result<(), String> {
     clock(wm, e)?;
     nanosleep(wm, e)?;
     futex(wm, e)?;
-    panic(wm, e)?;
-    dec(wm, e)?;
+    wasm_panic::panic(wm, e)?;
+    wasm_panic::dec(wm, e)?;
     overflow(wm, e)?;
     if let (Some(f), Some(g_tp)) = (e.arch_prctl, e.g_tp) {
         wasm_threads::arch_prctl(wm, f, g_tp)?;
@@ -129,7 +132,7 @@ use w::{
     I64_SUB,
 };
 
-fn n(x: w::Num) -> Ins {
+pub(crate) fn n(x: w::Num) -> Ins {
     Ins::Num(x)
 }
 
@@ -441,111 +444,6 @@ fn futex(wm: &mut w::Module, e: &Env) -> Result<(), String> {
     b.push(End);
     b.push(I64Const(-38));
     push(wm, e.futex, &[VT::I64, VT::I64, VT::I64], &[VT::I64], &[], b, "__firn_futex")
-}
-
-/// The panic of the checked arithmetic -- `panic_rt.rs::trampoline_asm`,
-/// the same two writes to file descriptor 2:
-///
-/// ```text
-/// <message>               (first write)
-///  (a=<N> b=<M>)\n        (second write; " (index=<N> len=<M>)" for an index)
-/// ```
-///
-/// then exit code 101. With a `#[panic_handler]` the handler gets the five
-/// values of `panic_rt::HANDLER_SIG` instead, and exit code 101 follows if
-/// it comes back.
-///
-/// Params: 0 entry (1 = index form), 1 msg, 2 len, 3 a, 4 b, 5 code,
-/// 6 unsigned. Local 7: the write position.
-fn panic(wm: &mut w::Module, e: &Env) -> Result<(), String> {
-    use Ins::*;
-    let mut b = Vec::new();
-    if let Some(h) = e.handler {
-        b.extend([LocalGet(1), n(I64_EXTEND_I32_U), LocalGet(2), n(I64_EXTEND_I32_U), LocalGet(3), LocalGet(4), LocalGet(5), Call(h)]);
-        if e.handler_ret.is_some() {
-            b.push(Drop);
-        }
-        b.extend([I32Const(EXIT_PANIC), Call(e.h_exit), Unreachable]);
-    } else {
-        let lit = |b: &mut Vec<Ins>, at: u32, len: i32| {
-            b.extend([LocalGet(7), I32Const(at as i32), I32Const(len), MemoryCopy, LocalGet(7), I32Const(len), n(I32_ADD), LocalSet(7)]);
-        };
-        b.extend([I32Const(2), LocalGet(1), LocalGet(2), Call(e.h_write), Drop]);
-        b.extend([I32Const(e.buf as i32), LocalSet(7)]);
-        b.extend([LocalGet(0), If]);
-        lit(&mut b, e.lit_idx, 8);
-        b.push(Else);
-        lit(&mut b, e.lit_a, 4);
-        b.push(End);
-        b.extend([LocalGet(7), LocalGet(3), LocalGet(6), Call(e.dec), LocalSet(7)]);
-        b.extend([LocalGet(0), If]);
-        lit(&mut b, e.lit_len, 5);
-        b.push(Else);
-        lit(&mut b, e.lit_b, 3);
-        b.push(End);
-        b.extend([LocalGet(7), LocalGet(4), LocalGet(6), Call(e.dec), LocalSet(7)]);
-        lit(&mut b, e.lit_close, 2);
-        b.extend([I32Const(2), I32Const(e.buf as i32), LocalGet(7), I32Const(e.buf as i32), n(I32_SUB), Call(e.h_write), Drop]);
-        b.extend([I32Const(EXIT_PANIC), Call(e.h_exit), Unreachable]);
-    }
-    push(
-        wm,
-        e.panic,
-        &[VT::I32, VT::I32, VT::I32, VT::I64, VT::I64, VT::I64, VT::I32],
-        &[],
-        &[VT::I32],
-        b,
-        "__firn_panic",
-    )
-}
-
-/// The decimal text of `v` at `pos` -> the position behind it. Signed
-/// unless `unsigned` is set; `-MIN` stays MIN as a bit pattern and is then
-/// read unsigned -- `9223372036854775808`, the same trick as
-/// `.Lpanic_i64_dec`.
-///
-/// Params: 0 pos, 1 v, 2 unsigned. Locals: 3 lo, 4 hi, 5 t.
-fn dec(wm: &mut w::Module, e: &Env) -> Result<(), String> {
-    use Ins::*;
-    let mut b = Vec::new();
-    b.extend([LocalGet(2), n(I32_EQZ), If]);
-    b.extend([LocalGet(1), I64Const(0), n(I64_LT_S), If]);
-    b.extend([LocalGet(0), I32Const(45), Store(I32_STORE8, 0)]);
-    b.extend([LocalGet(0), I32Const(1), n(I32_ADD), LocalSet(0)]);
-    b.extend([I64Const(0), LocalGet(1), n(I64_SUB), LocalSet(1)]);
-    b.extend([End, End]);
-    b.extend([LocalGet(1), n(I64_EQZ), If]);
-    b.extend([LocalGet(0), I32Const(48), Store(I32_STORE8, 0)]);
-    b.extend([LocalGet(0), I32Const(1), n(I32_ADD), Return]);
-    b.push(End);
-    b.extend([LocalGet(0), LocalSet(3)]);
-    b.push(Loop);
-    b.extend([
-        LocalGet(0),
-        LocalGet(1),
-        I64Const(10),
-        n(I64_REM_U),
-        n(I32_WRAP_I64),
-        I32Const(48),
-        n(I32_ADD),
-        Store(I32_STORE8, 0),
-    ]);
-    b.extend([LocalGet(0), I32Const(1), n(I32_ADD), LocalSet(0)]);
-    b.extend([LocalGet(1), I64Const(10), n(I64_DIV_U), LocalTee(1), n(I64_EQZ), n(I32_EQZ), BrIf(0)]);
-    b.push(End);
-    // the digits came out backwards: reverse [lo, hi]
-    b.extend([LocalGet(0), I32Const(1), n(I32_SUB), LocalSet(4)]);
-    b.extend([Block, Loop]);
-    b.extend([LocalGet(3), LocalGet(4), n(I32_GE_U), BrIf(1)]);
-    b.extend([LocalGet(3), Load(I32_LOAD8_U, 0), LocalSet(5)]);
-    b.extend([LocalGet(3), LocalGet(4), Load(I32_LOAD8_U, 0), Store(I32_STORE8, 0)]);
-    b.extend([LocalGet(4), LocalGet(5), Store(I32_STORE8, 0)]);
-    b.extend([LocalGet(3), I32Const(1), n(I32_ADD), LocalSet(3)]);
-    b.extend([LocalGet(4), I32Const(1), n(I32_SUB), LocalSet(4)]);
-    b.push(Br(0));
-    b.extend([End, End]);
-    b.push(LocalGet(0));
-    push(wm, e.dec, &[VT::I32, VT::I64, VT::I32], &[VT::I32], &[VT::I32; 3], b, "__firn_dec")
 }
 
 /// The end of a program whose shadow stack ran out.
