@@ -2,6 +2,8 @@
 const net = require('net')
 const zlib = require('zlib')
 
+const { ServerClock } = require('../botlib/server_clock.cjs')
+const clock = new ServerClock()
 const [host, portArg] = process.argv.slice(2)
 const port = parseInt(portArg, 10)
 const PROTOCOL = 777
@@ -119,7 +121,7 @@ function onPosition(body) {
   if (!started) {
     started = true
     tickTimer = setInterval(() => send(C2S.tickEnd, Buffer.alloc(0)), 50)
-    setTimeout(run, 4000)
+    run()
   }
 }
 
@@ -151,35 +153,41 @@ const ACTIONS = {
     for (const x of [10, 11]) frame.push([x, 149, 0], [x, 153, 0])
     for (const x of [9, 12]) for (const y of [150, 151, 152]) frame.push([x, y, 0])
     for (const [x, y, z] of frame) { place(x, y, z); await sleep(60) }
-    await sleep(500)
+    await clock.seconds(1)
   },
   async ignite() {
     send(C2S.heldItem, i16(1))
     await sleep(300)
     place(10, 150, 0)
-    await sleep(1000)
+    await clock.seconds(1)
   },
   async enter() {
     move(10.5, 150, 0.5)
-    await sleep(3500)
+    await clock.seconds(3)
   },
   async leave() {
     const there = pos
     move(there.x, there.y, there.z + 3)
-    await sleep(1500)
+    await clock.seconds(1)
     move(there.x, there.y, there.z)
-    await sleep(3500)
+    await clock.seconds(3)
   },
 }
 
-function run() {
-  cmds.forEach((cmd, i) => setTimeout(() => {
-    mark = { cmd, packets: [] }
-    out.marks.push(mark)
-    if (cmd.startsWith('raw:')) { ACTIONS[cmd.slice(4)]().catch((e) => out.errors.push(String(e))); return }
-    send(C2S.chatCommand, str(cmd))
-  }, i * 7000))
-  setTimeout(finish, cmds.length * 7000 + 3000)
+const SETTLE_S = 3
+async function step(cmd) {
+  mark = { cmd: cmd, packets: [] }
+  out.marks.push(mark)
+  if (cmd.startsWith('raw:')) await ACTIONS[cmd.slice(4)]()
+  else send(C2S.chatCommand, str(cmd))
+  await clock.seconds(SETTLE_S)
+}
+async function run() {
+  try {
+    await clock.seconds(SETTLE_S)
+    for (const cmd of cmds) await step(cmd)
+  } catch (e) { out.errors.push(String(e)) }
+  finish()
 }
 
 function describe(id, body) {
@@ -200,6 +208,7 @@ function onPlay(id, body) {
   let d = describe(id, body)
   if (d && (id === S2C.login || id === S2C.respawn)) d += ' ' + JSON.stringify({ hashedSeed: lastSeed })
   if (d) mark.packets.push(d)
+  if (NAMES[id] === 'update_time') clock.beat()
   if (id === S2C.keepAlive) send(C2S.keepAlive, body.subarray(0, 8))
   else if (id === S2C.position) onPosition(body)
   else if (id === S2C.disconnect) out.errors.push('disconnect ' + body.toString('hex'))
@@ -265,4 +274,4 @@ sock.on('data', (d) => {
 })
 sock.on('error', (e) => { out.errors.push('socket ' + e.message); finish() })
 sock.on('close', finish)
-setTimeout(finish, 110000)
+setTimeout(() => { out.errors.push('bot gave up'); finish() }, 900000)

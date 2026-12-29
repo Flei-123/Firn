@@ -13,7 +13,7 @@ mkdir -p "$W/run"
 printf 'level-type=minecraft:end\nlevel-seed=5\nlevel-name=gw\nworldgen-data=%s/tools/mcgen/worldgen/1.20.1\nview-distance=6\nwhite-list=false\nserver-port=%s\n' "$ROOT" "$PORT" > "$W/run/server.properties"
 start() {
     rm -f "$W/run/in.fifo"; mkfifo "$W/run/in.fifo"
-    (sleep 60 > "$W/run/in.fifo" &)
+    exec 4<>"$W/run/in.fifo"
     (cd "$W/run" && exec setsid nohup "$W/firnmc-server" nogui --protocol 763 < in.fifo > out.log 2>&1 & echo $! > "$W/pid")
     for _ in $(seq 1 100); do grep -q 'Done (' "$W/run/out.log" 2>/dev/null && break; sleep 0.1; done
     grep -q 'Done (' "$W/run/out.log" || { echo "  FAIL  server start"; tail -n 5 "$W/run/out.log"; exit 1; }

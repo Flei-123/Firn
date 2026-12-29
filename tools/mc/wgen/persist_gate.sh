@@ -21,7 +21,7 @@ printf 'level-type=%s\nlevel-seed=%s\nlevel-name=gw\nworldgen-data=%s/tools/mcge
 start_server() {
     rm -f "$W/run/in.fifo" "$W/run/out.log"
     mkfifo "$W/run/in.fifo"
-    (sleep 120 > "$W/run/in.fifo" &)
+    exec 4<>"$W/run/in.fifo"
     (cd "$W/run" && exec setsid nohup "$W/firnmc-server" nogui --protocol "$PROTO" < in.fifo > out.log 2>&1 & echo $! > "$W/pid")
     for _ in $(seq 1 100); do grep -q 'Done (' "$W/run/out.log" 2>/dev/null && break; sleep 0.1; done
     grep -q 'Done (' "$W/run/out.log" || { echo "  FAIL  server start"; tail -5 "$W/run/out.log"; exit 1; }

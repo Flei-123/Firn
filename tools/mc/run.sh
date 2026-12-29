@@ -50,6 +50,7 @@ run_libs() {
     local index=-1 script lib
     if [ -z "$ONLY" ] && [ "$SHARD_K" -eq 0 ]; then
         check_format
+        node tools/mc/botlib/server_clock_test.cjs || { echo "  FAIL  botlib/server_clock_test"; ERR=$((ERR+1)); }
         bash tools/mc/testmc.sh || ERR=$((ERR+1))
     fi
     for script in tools/mc/*/run.sh; do

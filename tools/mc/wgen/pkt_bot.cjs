@@ -3,6 +3,8 @@ const path = require('path')
 const root = process.env.MCBOT_MODULES || '/root/firn/tools/mcserver/node_modules'
 const mc = require(path.join(root, 'minecraft-protocol'))
 const mcData = require(path.join(root, 'minecraft-data'))('1.20.1')
+const { ServerClock } = require('../botlib/server_clock.cjs')
+const clock = new ServerClock()
 const [host, portArg] = process.argv.slice(2)
 const out = { marks: [], errors: [] }
 let mark = { cmd: 'join', packets: [] }
@@ -44,13 +46,14 @@ function show(name, data) {
   return name + ' ' + JSON.stringify(o)
 }
 let pos = { x: 0, y: 0, z: 0 }
+client.on('update_time', () => clock.beat())
 client.on('packet', (data, meta) => {
   if (meta.state !== 'play' || SKIP.has(meta.name)) return
   if (meta.name === 'position') {
     pos = { x: data.x, y: data.y, z: data.z }
     client.write('teleport_confirm', { teleportId: data.teleportId })
     client.write('position_look', { x: data.x, y: data.y, z: data.z, yaw: 0, pitch: 0, onGround: true })
-    if (!out.started) { out.started = true; setTimeout(run, 4000) }
+    if (!out.started) { out.started = true; run() }
   }
   mark.packets.push(show(meta.name, data))
 })
@@ -78,38 +81,44 @@ const ACTIONS = {
     for (const x of [10, 11]) frame.push([x, 149, 0], [x, 153, 0])
     for (const x of [9, 12]) for (const y of [150, 151, 152]) frame.push([x, y, 0])
     for (const [x, y, z] of frame) { place(x, y - 1, z, 1); await sleep(60) }
-    await sleep(500)
+    await clock.seconds(1)
   },
   async ignite() {
     client.write('held_item_slot', { slotId: 1 })
     await sleep(300)
     place(10, 149, 0, 1)
-    await sleep(1000)
+    await clock.seconds(1)
   },
   async enter() {
     move(10.5, 150, 0.5)
-    await sleep(3500)
+    await clock.seconds(3)
   },
   async leave() {
     const there = pos
     move(there.x, there.y, there.z + 3)
-    await sleep(1500)
+    await clock.seconds(1)
     move(there.x, there.y, there.z)
-    await sleep(3500)
+    await clock.seconds(3)
   },
 }
-function run() {
-  cmds.forEach((c, i) => setTimeout(() => {
-    mark = { cmd: c, packets: [] }
-    out.marks.push(mark)
-    if (c.startsWith('raw:')) { ACTIONS[c.slice(4)]().catch((e) => out.errors.push(String(e))); return }
-    client.write('chat_command', { command: c, timestamp: BigInt(Date.now()), salt: 0n, argumentSignatures: [], messageCount: 0, acknowledged: Buffer.alloc(3) })
-  }, i * 7000))
-  setTimeout(finish, cmds.length * 7000 + 3000)
+const SETTLE_S = 3
+async function step(c) {
+  mark = { cmd: c, packets: [] }
+  out.marks.push(mark)
+  if (c.startsWith('raw:')) await ACTIONS[c.slice(4)]()
+  else client.write('chat_command', { command: c, timestamp: BigInt(Date.now()), salt: 0n, argumentSignatures: [], messageCount: 0, acknowledged: Buffer.alloc(3) })
+  await clock.seconds(SETTLE_S)
+}
+async function run() {
+  try {
+    await clock.seconds(SETTLE_S)
+    for (const c of cmds) await step(c)
+  } catch (e) { out.errors.push(String(e)) }
+  finish()
 }
 function finish() {
   console.log(JSON.stringify(out))
   try { client.end('bye') } catch (e) {}
   setTimeout(() => process.exit(0), 300)
 }
-setTimeout(finish, 90000)
+setTimeout(() => { out.errors.push('bot gave up'); finish() }, 900000)
