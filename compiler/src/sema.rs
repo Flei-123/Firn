@@ -4435,6 +4435,7 @@ mod tests {
             tcx: TypeCtx::new(),
             fns: crate::fntable::FnTable::default(),
             consts: HashMap::default(),
+            struct_consts: Vec::new(),
             const_texts: HashMap::default(),
             statics: HashMap::default(),
             expr_types: vec![Type::Error; first.expr_count as usize],
