@@ -36,9 +36,9 @@ if (v.errors.length || f.errors.length) { console.log('errors', JSON.stringify(v
 const n = Math.max(v.marks.length, f.marks.length)
 for (let i = 0; i < n; i++) {
   const vm = v.marks[i], fm = f.marks[i]
-  if (vm && !/^(join|execute in|raw:enter|raw:leave)/.test(vm.cmd)) continue
+  if (vm && !/^(join|execute in|raw:enter|raw:leave|raw:end)/.test(vm.cmd)) continue
   if (!vm || !fm) { console.log('mark count differs'); bad++; break }
-  const loose = vm.cmd.startsWith('raw:') || vm.cmd === 'join'
+  const loose = (vm.cmd.startsWith('raw:') && !vm.cmd.startsWith('raw:end')) || vm.cmd === 'join'
   const ambient = vm.cmd === 'join'
   const a = norm(vm.packets, loose, ambient), b = norm(fm.packets, loose, ambient)
   const same = JSON.stringify(a) === JSON.stringify(b)

@@ -7,7 +7,7 @@ const clock = new ServerClock()
 const [host, portArg] = process.argv.slice(2)
 const port = parseInt(portArg, 10)
 const PROTOCOL = 777
-const C2S = { teleportConfirm: 0, chatCommand: 7, tickEnd: 13, keepAlive: 28, positionLook: 31, heldItem: 54, creativeSlot: 57, blockPlace: 66 }
+const C2S = { teleportConfirm: 0, chatCommand: 7, clientCommand: 12, tickEnd: 13, keepAlive: 28, positionLook: 31, heldItem: 54, creativeSlot: 57, blockPlace: 66 }
 const OBSIDIAN = 394
 const FLINT = 1005
 const S2C = { mapChunk: 46, login: 50, position: 73, respawn: 84, keepAlive: 45, disconnect: 0x1d }
@@ -172,6 +172,24 @@ const ACTIONS = {
     move(there.x, there.y, there.z)
     await clock.seconds(3)
   },
+  async endenter() {
+    send(C2S.chatCommand, str('setblock 20 150 20 minecraft:end_portal'))
+    await clock.seconds(1)
+    move(20.5, 150, 20.5)
+    await clock.seconds(3)
+  },
+  async endwin() {
+    send(C2S.chatCommand, str('setblock 100 50 0 minecraft:end_portal'))
+    await clock.seconds(1)
+    move(100.5, 50, 0.5)
+    await clock.seconds(1)
+    move(100.6, 50, 0.5)
+    await clock.seconds(3)
+  },
+  async endrespawn() {
+    send(C2S.clientCommand, varint(0))
+    await clock.seconds(3)
+  },
 }
 
 const SETTLE_S = 3
@@ -194,6 +212,7 @@ function describe(id, body) {
   const name = NAMES[id] || ('id' + id)
   if (SKIP.has(name)) return null
   if (id === S2C.position) return 'position'
+  if (name === 'game_state_change') return 'game_state_change ' + body[0] + ' ' + body.readFloatBE(1)
   if (id === S2C.respawn) return 'respawn ' + body.toString('latin1').match(/minecraft:[a-z_]+/g).slice(0, 2).join(' ')
   if (id === S2C.login) return 'login'
   if (name === 'difficulty') return 'difficulty ' + JSON.stringify({ difficulty: body[0], difficultyLocked: body[1] !== 0 })
