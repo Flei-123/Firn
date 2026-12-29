@@ -64,8 +64,8 @@ pub fn methods(decl: &Decl, fields: &[(String, String)], structs: &[&str]) -> St
         inits.push(format!("{field}: {}", converted(at, ty, &kind)));
     }
     format!(
-        "fn from_json(source: str) -> {result} {{ var doc = {READER}.reader_new(); defer {READER}.reader_free(&doc); \
-let root: u32 = try {READER}.parse(&doc, source); let value = try {name}.from_json_node(&doc, root); return value }} \
+        "fn from_json(source: str) -> {result} {{ var reader = {READER}.reader_new(); defer {READER}.reader_free(&reader); \
+let root: u32 = try {READER}.parse(&reader, source); let value = try {name}.from_json_node(&reader, root); return value }} \
 fn from_json_node(r: *{READER}.Reader, node: u32) -> {result} {{ {body}return {name} {{ {} }} }} ",
         inits.join(", ")
     )

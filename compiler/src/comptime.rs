@@ -40,7 +40,7 @@
 //! statements executed and `MAX_DEPTH` nested calls. Both end with a clear
 //! message.
 
-use crate::ast::{BinOp, Block, Expr, ExprKind, FnDecl, Program, Stmt, UnOp};
+use crate::ast::{BinOp, Block, Expr, ExprKind, FnDecl, Program, Stmt};
 use crate::diag::Span;
 use crate::types::Type;
 use crate::fx::HashMap;

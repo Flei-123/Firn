@@ -35,7 +35,7 @@ pub(crate) enum Shape {
     Bool,
     Int(Type),
     Float(bool),
-    Arr(Box<Shape>, u64),
+    Arr(Box<Shape>),
 }
 
 pub(crate) fn shape_of(t: &TypeExpr) -> Shape {
@@ -46,7 +46,7 @@ pub(crate) fn shape_of(t: &TypeExpr) -> Shape {
             Some(ty) if ty.is_float() => Shape::Float(ty == Type::F32),
             _ => Shape::Any,
         },
-        TypeExpr::Array { elem, len, .. } => Shape::Arr(Box::new(shape_of(elem)), *len),
+        TypeExpr::Array { elem, .. } => Shape::Arr(Box::new(shape_of(elem))),
         _ => Shape::Any,
     }
 }
@@ -55,7 +55,7 @@ pub(crate) fn coerce(v: Value, shape: &Shape) -> Value {
     match (v, shape) {
         (Value::Int(x), Shape::Int(t)) => Value::Int(crate::sema::comptime_wrap(x, t)),
         (Value::Int(x), Shape::Bool) => Value::Int((x != 0) as i128),
-        (Value::Arr(items), Shape::Arr(inner, _)) => {
+        (Value::Arr(items), Shape::Arr(inner)) => {
             Value::Arr(items.into_iter().map(|it| coerce(it, inner)).collect())
         }
         (Value::Float(x, _), Shape::Float(single)) => crate::comptime_scalar::float(x, *single),
@@ -121,7 +121,7 @@ pub(crate) fn follow_mut<'v>(
         cur = match cur {
             Value::Arr(items) => {
                 shape = match shape {
-                    Shape::Arr(inner, _) => *inner,
+                    Shape::Arr(inner) => *inner,
                     _ => Shape::Any,
                 };
                 &mut items[at]
