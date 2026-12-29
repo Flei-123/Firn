@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MPL-2.0
+// The reading side of `derive(Json)`: what a generated `from_json` calls. A
+// module of its own so that the other derives do not load the JSON parser.
+import std.io
+import std.json
+import std.str as span
+
+export { JsonReadError, Reader, reader_new, reader_free, parse, object, signed, unsigned, float, boolean, text,
+    member }
+
+error JsonReadError {
+    BadSyntax,
+    MissingField,
+    WrongType,
+    OutOfRange,
+}
+
+struct Reader {
+    doc: json.Json,
+}
+
+fn reader_new() -> Reader {
+    return Reader { doc: json.json_new() }
+}
+
+fn reader_free(r: *mut Reader) {
+    unsafe { json.json_free(&(*r).doc) }
+}
+
+fn parse(r: *mut Reader, source: str) -> JsonReadError!u32 {
+    unsafe {
+        let ok: bool = json.json_parse(&(*r).doc, source.p as u64, source.n) catch false
+        if !ok { return JsonReadError::BadSyntax }
+        return json.json_root(&(*r).doc)
+    }
+}
+
+fn object(r: *mut Reader, node: u32) -> JsonReadError!u32 {
+    unsafe {
+        if json.json_kind(&(*r).doc, node) != json.JSON_OBJECT { return JsonReadError::WrongType }
+        return node
+    }
+}
+
+fn member(r: *mut Reader, node: u32, key: str) -> JsonReadError!u32 {
+    unsafe {
+        let found: u32 = json.json_get(&(*r).doc, node, key.p as u64, key.n)
+        if found == json.JSON_NONE { return JsonReadError::MissingField }
+        return found
+    }
+}
+
+fn integer(r: *mut Reader, node: u32, key: str) -> JsonReadError!i64 {
+    let at: u32 = try member(r, node, key)
+    unsafe {
+        if json.json_kind(&(*r).doc, at) != json.JSON_NUMBER { return JsonReadError::WrongType }
+        // Numbers beyond i64 are kept as floats by the parser: refused here
+        // rather than rounded.
+        if !json.json_is_int(&(*r).doc, at) { return JsonReadError::WrongType }
+        return json.json_int(&(*r).doc, at)
+    }
+}
+
+// `bits` is the width of the field, so the cast in the generated code is exact.
+fn signed(r: *mut Reader, node: u32, key: str, bits: u32) -> JsonReadError!i64 {
+    let v: i64 = try integer(r, node, key)
+    if bits < 64 {
+        let limit: i64 = 1 << ((bits - 1) as i64)
+        if v < 0 - limit || v >= limit { return JsonReadError::OutOfRange }
+    }
+    return v
+}
+
+fn unsigned(r: *mut Reader, node: u32, key: str, bits: u32) -> JsonReadError!u64 {
+    let v: i64 = try integer(r, node, key)
+    if v < 0 { return JsonReadError::OutOfRange }
+    if bits < 64 && v >= (1 << (bits as i64)) { return JsonReadError::OutOfRange }
+    return v as u64
+}
+
+fn float(r: *mut Reader, node: u32, key: str) -> JsonReadError!f64 {
+    let at: u32 = try member(r, node, key)
+    unsafe {
+        if json.json_kind(&(*r).doc, at) != json.JSON_NUMBER { return JsonReadError::WrongType }
+        return json.json_number(&(*r).doc, at)
+    }
+}
+
+fn boolean(r: *mut Reader, node: u32, key: str) -> JsonReadError!bool {
+    let at: u32 = try member(r, node, key)
+    unsafe {
+        let kind: u8 = json.json_kind(&(*r).doc, at)
+        if kind != json.JSON_TRUE && kind != json.JSON_FALSE { return JsonReadError::WrongType }
+        return kind == json.JSON_TRUE
+    }
+}
+
+// The result is a copy: the document is freed when `from_json` returns.
+fn text(r: *mut Reader, node: u32, key: str) -> JsonReadError!str {
+    let at: u32 = try member(r, node, key)
+    unsafe {
+        if json.json_kind(&(*r).doc, at) != json.JSON_STRING { return JsonReadError::WrongType }
+        let s: span.Span = json.json_string(&(*r).doc, at)
+        return io.fmt_string(io.fmt_text(io.fmt_new(), s.p as u64, s.n))
+    }
+}

@@ -4,7 +4,7 @@ Stage 0 Firn compiler (`firnc`), implemented in Rust with zero external crates.
 
 ## Entry points
 - `main.rs`: CLI driver (`parse_args`, module resolution, build cache, native/WASM emission).
-- Frontend: `lexer.rs`, `token_cache.rs` (one lex per module and compilation), `parser.rs`, `modules.rs`, `module_names.rs`, `sema.rs`, `lower.rs`.
+- Frontend: `lexer.rs`, `token_cache.rs` (one lex per module and compilation), `parser.rs`, `modules.rs`, `module_names.rs`, `sema.rs`, `lower.rs`. Token passes behind the lexer: `macros/` (`macro`), `reflect.rs` (`comptime for` over `fields_of[T]`).
 - Sugar: `struct_lit.rs` (literal shorthand, `..base`), `foreach.rs` (`for x in ..`), `coalesce.rs` + `optresolve.rs` (`??`, `?.`, `??=`: parsed as markers, rewritten once types are known; firnc1 twin `lib/firnc1/optsugar.fi`). Gates: `tests/700*.fi`, `tests/neg/`.
 - Interfaces and generics: `iface.rs` (registry, `impl I for T`, `dyn I`), `iface_default.rs` (default bodies), `iface_generic.rs`
   (contract of generic interface methods), `generic_method.rs` (solves them per call), `sema_generic.rs` + `mono.rs` (templates and instances).
