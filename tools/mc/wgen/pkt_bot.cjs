@@ -4,7 +4,9 @@ const root = process.env.MCBOT_MODULES || '/root/firn/tools/mcserver/node_module
 const mc = require(path.join(root, 'minecraft-protocol'))
 const mcData = require(path.join(root, 'minecraft-data'))('1.20.1')
 const { ServerClock } = require('../botlib/server_clock.cjs')
+const { Arrivals } = require('../botlib/arrivals.cjs')
 const clock = new ServerClock()
+const arrivals = new Arrivals(clock)
 const [host, portArg] = process.argv.slice(2)
 const out = { marks: [], errors: [] }
 let mark = { cmd: 'join', packets: [] }
@@ -49,7 +51,9 @@ let pos = { x: 0, y: 0, z: 0 }
 client.on('update_time', () => clock.beat())
 client.on('packet', (data, meta) => {
   if (meta.state !== 'play' || SKIP.has(meta.name)) return
+  if (meta.name === 'respawn') arrivals.respawn()
   if (meta.name === 'position') {
+    arrivals.position()
     pos = { x: data.x, y: data.y, z: data.z }
     client.write('teleport_confirm', { teleportId: data.teleportId })
     client.write('position_look', { x: data.x, y: data.y, z: data.z, yaw: 0, pitch: 0, onGround: true })
@@ -90,15 +94,13 @@ const ACTIONS = {
     await clock.seconds(1)
   },
   async enter() {
-    move(10.5, 150, 0.5)
-    await clock.seconds(3)
+    await arrivals.after(() => move(10.5, 150, 0.5))
   },
   async leave() {
     const there = pos
     move(there.x, there.y, there.z + 3)
     await clock.seconds(1)
-    move(there.x, there.y, there.z)
-    await clock.seconds(3)
+    await arrivals.after(() => move(there.x, there.y, there.z))
   },
 }
 const SETTLE_S = 3

@@ -14,6 +14,8 @@ function norm(packets, loose, ambient) {
     const name = p.split(' ')[0]
     if (IGNORE.has(name) || (ambient && name === 'world_event')) continue
     if (ambient && name === 'entity_status' && ++statuses > 1) continue
+    // a lagging vanilla server repeats a teleport it has not seen confirmed for 20 ticks
+    if (!loose && name === 'position' && res.includes(p)) continue
     res.push(p.replace(/"entityId":\d+/, '"entityId":0').replace(/^spawn_position .*/, 'spawn_position'))
   }
   const merged = []
