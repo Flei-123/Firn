@@ -3138,6 +3138,11 @@ Moving the only owning field out of a local without a `drop` (`return o.val`) en
 an `Option` with a move-only payload end their receiver the same way.
 
 
+## Compute kernels (`#[compute(N)]`, `--emit=spirv`) — firnc0 only
+
+`firnc --emit=spirv` translates the one `#[compute(N)]` function of a program to a SPIR-V compute shader. The attribute changes
+nothing in a native build. Signature, subset and the differences to the CPU: `compiler/src/spirv/README.md`.
+
 ## Contracts (`requires`, `ensures`, `#[no_panic]`) — firnc0 only
 
 ```

@@ -10,7 +10,12 @@ See the head of `vk_compute.fi`. Order: `gpu_open` -> `storage_new` / `upload` -
 Optional device features (`gpu.vk_feat`: integer dot product, int8, half float, 8/16-bit storage) are requested with `gpu_open`; `g.v.have` says
 what the device granted. They need Vulkan 1.3. A device opened without features stays a plain Vulkan 1.0 device, as the renderers use it.
 
-## Writing a kernel
+## Kernels from Firn functions
+`firnc --emit=spirv kernel.fi -o kernel.spv` turns a `#[compute(N)]` function into the same kind of module `kernel_new` takes; the
+function also runs on the CPU. Subset and signature: `compiler/src/spirv/README.md`. `spvgen` below stays for what the subset
+lacks (integer dot product, wide loads).
+
+## Writing a kernel with the builder
 `spvgen.fi` builds SPIR-V 1.3 directly (see `saxpy_kernel.fi`, 15 lines). Rules:
 - every value is an id; mutable values are `local` / `get` / `set`; control flow is `loop_begin` / `loop_end` and `if_begin` / `if_end`
 - types: U32, I32, F32, BOOL, U32X4 (wide loads). Buffers are arrays of one of them, push constants are 32-bit words
@@ -18,7 +23,7 @@ what the device granted. They need Vulkan 1.3. A device opened without features 
 - the builder does not type check. Add the kernel to `tools/gpu/compute/check.fi`, its `run.sh` runs spirv-val
 - without a GPU: `gpu.spirv` (docs/SPIRV.md) runs a kernel one invocation at a time, `spv_new_storage` gives the buffers a length
 
-Not there yet: translating Firn functions into kernels in the compiler, shared memory and barriers inside a work group, subgroup operations,
+Not there yet: shared memory and barriers inside a work group, subgroup operations,
 8/16-bit types in the builder, cooperative matrices.
 
 ## Ternary matrix x vector

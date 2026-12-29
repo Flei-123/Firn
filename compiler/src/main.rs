@@ -260,6 +260,7 @@ mod pe_image;
 mod regalloc;
 mod regalloc_a64;
 mod sema;
+mod spirv;
 mod simd;
 mod simd_a64;
 mod sizeof;
@@ -344,6 +345,8 @@ enum Emit {
     Comptime,
     /// `check`: the front end of a build, no output
     Check,
+    /// the `#[compute]` function as a SPIR-V module (`spirv/`)
+    Spirv,
 }
 
 struct Options {
@@ -431,6 +434,7 @@ fn usage() -> String {
          --emit=layout      memory layout and calling convention (canonical)\n  \
          --emit=types       AST with the type at every expression (canonical)\n  \
          --emit=ast         AST as debug text (troubleshooting)\n  \
+         --emit=spirv       the #[compute(N)] function as a Vulkan compute shader\n  \
          --lsp              language server over standard input/output\n  \
          --diag=text|json   diagnostics as text (default) or one JSON object per line\n  \
          -c, --object       only assemble: ELF object file, no ld\n  \
@@ -803,6 +807,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                         "layout" => Emit::LayoutCanon,
                         "types" => Emit::TypesCanon,
                         "ast" => Emit::Ast,
+                        "spirv" => Emit::Spirv,
                         other => return Err(format!("unknown output target '{}'", other)),
                     };
                 } else if let Some(p) = a.strip_prefix("-o") {
