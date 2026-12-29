@@ -49,6 +49,10 @@ for i in $(seq 1 180); do grep -q 'Done (' "$W/server.log" 2>/dev/null && break;
 grep -q 'Done (' "$W/server.log" || { tail -10 "$W/server.log"; fail "server did not start"; }
 for gr in "doDaylightCycle false" "doMobSpawning false" "doWeatherCycle false" "fallDamage false"; do echo "gamerule $gr" >&3; done
 echo "time set day" >&3
+# Join next to the tp targets: a lagging vanilla server can judge the first move after a tp against the position before it
+# and logs "moved too quickly" for jumps over 10 blocks.
+echo "gamerule spawnRadius 0" >&3
+echo "setworldspawn 3 -55 0" >&3
 DN=$(bash tools/mc/pick_display.sh 90 100)
 Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
 sleep 2
