@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/@web/fui/themeio/themeback.fi -- lib/fui/themeio/themeback.fi over the
+// browser's localStorage: one theme store per origin, shared by all its tabs.
+//
+// The page ABI has only get and set, so an index key lists the theme files and an
+// empty value means "removed". A change made by ANOTHER tab arrives as the "store"
+// event (demos/webdemo/firn.js); the writing tab gets none, hence the revision.
+import std.rt
+import plat.web
+
+export {
+    back_read, back_write, back_remove, back_exists, back_list, back_external_change,
+    BackWatch, watch_new, watch_set, watch_poll, watch_on, watch_close,
+}
+
+// demos/webdemo/firn.js filters storage events by this prefix.
+static PREFIX: str = "fui.theme/"
+const INDEX_KEY: str = "index"
+const THEMES_PREFIX: str = "themes/"
+const INDEX_MAX: usize = 8192
+
+static mut G_REV: u64 = 0
+
+struct BackWatch {
+    seen: u64,
+}
+
+fn push_str(b: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) }
+}
+
+fn full_key(key: str, out: *mut rt.Buf) {
+    push_str(out, PREFIX)
+    push_str(out, key)
+}
+
+// The raw stored bytes; `cap` bytes at most (more were cut off by the page).
+fn get_raw(key: str, cap: usize, out: *mut rt.Buf) -> usize {
+    var k: rt.Buf = rt.buf_new()
+    full_key(key, &k)
+    let p: u64 = rt.heap_alloc(cap)
+    let n: usize = web.web_store_get(rt.buf_ptr(&k), rt.buf_len(&k), p, cap)
+    rt.buf_push_bytes(out, p, n)
+    rt.heap_free(p, cap)
+    rt.buf_free(&k)
+    return n
+}
+
+fn set_raw(key: str, p: u64, n: usize) {
+    var k: rt.Buf = rt.buf_new()
+    full_key(key, &k)
+    web.web_store_set(rt.buf_ptr(&k), rt.buf_len(&k), p, n)
+    rt.buf_free(&k)
+}
+
+fn back_read(key: str, max: usize, out: *mut rt.Buf) -> bool {
+    var value: rt.Buf = rt.buf_new()
+    let n: usize = get_raw(key, max + 1, &value)
+    // an empty "active" is a real value ("no theme"); an empty theme file is a removed one
+    let ok: bool = n <= max && (n > 0 || !is_theme_key(key))
+    if ok { rt.buf_push_bytes(out, rt.buf_ptr(&value), n) }
+    rt.buf_free(&value)
+    return ok
+}
+
+fn is_theme_key(key: str) -> bool {
+    return starts_with(key, THEMES_PREFIX)
+}
+
+fn starts_with(s: str, pre: str) -> bool {
+    if s.n < pre.n { return false }
+    var i: usize = 0
+    while i < pre.n {
+        if s.chars(i) != pre.chars(i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// The page swallows a failed write (private mode, quota), so it is read back.
+fn stored(key: str, p: u64, n: usize) -> bool {
+    var back: rt.Buf = rt.buf_new()
+    let got: usize = get_raw(key, n + 1, &back)
+    let same: bool = got == n && (n == 0 || rt.mem_eq(rt.buf_ptr(&back), p, n))
+    rt.buf_free(&back)
+    return same
+}
+
+fn back_write(key: str, p: u64, n: usize) -> bool {
+    set_raw(key, p, n)
+    if !stored(key, p, n) { return false }
+    if is_theme_key(key) && !index_add(key) { return false }
+    G_REV = G_REV + 1
+    return true
+}
+
+fn back_remove(key: str) -> bool {
+    if !back_exists(key) { return false }
+    set_raw(key, 0 as u64, 0)
+    G_REV = G_REV + 1
+    return true
+}
+
+fn back_exists(key: str) -> bool {
+    var one: rt.Buf = rt.buf_new()
+    let yes: bool = get_raw(key, 1, &one) > 0
+    rt.buf_free(&one)
+    return yes
+}
+
+// True when the line `name` is in the `n` bytes of index at `p`.
+fn has_line(p: u64, n: usize, name: str) -> bool {
+    var a: usize = 0
+    var i: usize = 0
+    while i < n {
+        if rt.ld8(p, i) == 10 as u8 {
+            if i - a == name.n && rt.mem_eq(p + a as u64, name.p as u64, name.n) { return true }
+            a = i + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn index_add(key: str) -> bool {
+    let name: str = str { p: (key.p as u64 + THEMES_PREFIX.n as u64) as *u8, n: key.n - THEMES_PREFIX.n }
+    var index: rt.Buf = rt.buf_new()
+    let n: usize = get_raw(INDEX_KEY, INDEX_MAX, &index)
+    var ok: bool = has_line(rt.buf_ptr(&index), n, name)
+    if !ok && n + name.n + 1 < INDEX_MAX {
+        push_str(&index, name)
+        rt.buf_push(&index, 10 as u8)
+        set_raw(INDEX_KEY, rt.buf_ptr(&index), rt.buf_len(&index))
+        ok = stored(INDEX_KEY, rt.buf_ptr(&index), rt.buf_len(&index))
+    }
+    rt.buf_free(&index)
+    return ok
+}
+
+fn list_if_present(name: str, out: *mut rt.Buf) {
+    var key: rt.Buf = rt.buf_new()
+    push_str(&key, THEMES_PREFIX)
+    push_str(&key, name)
+    if back_exists(str { p: rt.buf_data(&key), n: rt.buf_len(&key) }) {
+        push_str(out, name)
+        rt.buf_push(out, 10 as u8)
+    }
+    rt.buf_free(&key)
+}
+
+fn back_list(out: *mut rt.Buf) {
+    var index: rt.Buf = rt.buf_new()
+    let n: usize = get_raw(INDEX_KEY, INDEX_MAX, &index)
+    var a: usize = 0
+    var i: usize = 0
+    while i < n {
+        if rt.ld8(rt.buf_ptr(&index), i) == 10 as u8 {
+            list_if_present(str { p: (rt.buf_ptr(&index) + a as u64) as *u8, n: i - a }, out)
+            a = i + 1
+        }
+        i = i + 1
+    }
+    rt.buf_free(&index)
+}
+
+fn back_external_change() {
+    G_REV = G_REV + 1
+}
+
+fn watch_new() -> BackWatch {
+    return BackWatch { seen: 0 }
+}
+
+fn watch_set(w: *mut BackWatch, theme_key: str) {
+    unsafe { (*w).seen = G_REV }
+}
+
+fn watch_poll(w: *mut BackWatch, now_ms: i64) -> bool {
+    unsafe {
+        if (*w).seen == G_REV { return false }
+        (*w).seen = G_REV
+        return true
+    }
+}
+
+// Changes arrive as events, the loop needs no timer for them.
+fn watch_on(w: *mut BackWatch) -> bool {
+    return false
+}
+
+fn watch_close(w: *mut BackWatch) {
+}

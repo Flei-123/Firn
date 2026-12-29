@@ -22,6 +22,7 @@ It changes what programs look like only through `fui.themeio.themeact`.
 | `themeedit_adjust.fi`, `themeedit_colors.fi` | what the settings show and do |
 | `themeedit_checks.fi` | contrast verdict with one-click correction, rows of all pairs |
 | `themeedit_commands.fi`, `themeedit_files.fi` | actions, import and export |
+| `themeedit_pick.fi` | choosing the file; `lib/@android` (and `@windows`) use the system picker |
 
 Rules: nothing may move under the pointer when a message appears or a theme is
 added; the editor is painted by the theme it edits, so it uses theme roles only.
