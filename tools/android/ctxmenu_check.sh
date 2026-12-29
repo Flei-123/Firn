@@ -28,9 +28,10 @@ line() { $ADB logcat -d -s firn:I 2>/dev/null | grep ' ctx open=' | tail -1; }
 field() { line | grep -o " $1=[0-9]*" | cut -d= -f2; }
 text_now() { line | sed -n 's/.* text=\[\(.*\)\] say=.*/\1/p'; }
 said() { line | sed -n 's/.* say=\[\(.*\)\].*/\1/p'; }
-# waits until the newest state line satisfies the condition (at most 8 s)
+# waits until the newest state line satisfies the condition; generous, a loaded emulator delivers input late
 until_state() {
-    for _ in $(seq 40); do
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
         eval "$1" && return 0
         sleep 0.2
     done
@@ -41,9 +42,10 @@ check() {
     if until_state "$2"; then echo "$1: OK"; else echo "$1: FAIL ($(line | grep -o 'ctx .*'))"; FAILED=$((FAILED + 1)); fi
 }
 shot() { $ADB exec-out screencap -p >"$SHOTS/$1.png"; }
-key() { $ADB shell input keyevent "$@"; }
-tap() { $ADB shell input tap "$1" "$2"; }
-hold() { $ADB shell input swipe "$1" "$2" "$1" "$2" 900; }
+# a system dialog of the overloaded emulator covers the app and swallows input: clear it before every gesture
+key() { dismiss_anr || true; $ADB shell input keyevent "$@"; }
+tap() { dismiss_anr || true; $ADB shell input tap "$1" "$2"; }
+hold() { dismiss_anr || true; $ADB shell input swipe "$1" "$2" "$1" "$2" 900; }
 # A right click of a real mouse (a virtual device through uinput). Its cursor starts in the middle of the screen.
 right_click() {
     {
@@ -64,6 +66,8 @@ ROW_X=540
 ROW_Y=1300
 FIELD_X=200
 FIELD_Y=163
+KEYBOARD_MIN=400
+LOW_ROW_Y=1470
 
 $ADB logcat -c
 $ADB shell am start -n $PKG/android.app.NativeActivity >/dev/null
@@ -73,6 +77,7 @@ for _ in $(seq 10); do
     tap $ROW_X $ROW_Y
     until_state '[ "$(field clicks)" -ge 1 ]' && break
 done
+FULL_BOTTOM=$(field bottom)
 check "a tap is a click" '[ "$(field clicks)" -ge 1 ]'
 C=$(field clicks)
 
@@ -113,7 +118,14 @@ $ADB shell input keycombination KEYCODE_SHIFT_LEFT KEYCODE_F10
 check "Shift+F10 opens it too" '[ "$(field open)" = 1 ]'
 key KEYCODE_ESCAPE
 
-tap $FIELD_X $FIELD_Y
+keyboard_shown() { $ADB shell dumpsys input_method | grep -q mInputShown=true; }
+# input sent while the keyboard is still starting gets lost, and the case above it would test no keyboard at all
+open_keyboard() {
+    tap $FIELD_X $FIELD_Y
+    check "the soft keyboard comes up" keyboard_shown
+    sleep 2
+}
+open_keyboard
 $ADB shell input text hello
 check "typing reaches the field" '[ "$(text_now)" = hello ]'
 # picks the entry whose announcement starts with $1
@@ -139,17 +151,24 @@ until_state '[ "$(field open)" = 1 ]' || true
 choose Copy || true
 check "Copy leaves the text" '[ "$(text_now)" = hello ] && [ "$(field open)" = 0 ]'
 
-# A row just above the soft keyboard (its top edge is near y=1500): the menu has to flip up, and a tap on
-# its entry, now above the finger, has to reach it.
-tap $FIELD_X $FIELD_Y
-until_state '$ADB shell dumpsys input_method | grep -q mInputShown=true' || true
+# A row just above the soft keyboard (its top edge is near y=1500). The press takes the focus from the field, so
+# the keyboard may already be gone when the menu is placed: then the menu belongs below the finger, else above
+# it. Either way a tap on its entry has to reach it. (The flip itself is held headless in ctxpress_main.fi.)
+open_keyboard
+# the system reports the keyboard as shown before the app has its new visible edge; the placement needs that edge
+check "the app knows where the keyboard begins" '[ "$(field bottom)" -gt 0 ] && [ "$(field bottom)" -lt "$((FULL_BOTTOM - KEYBOARD_MIN))" ]'
 R=$(field runs)
-hold $ROW_X 1470
+hold $ROW_X $LOW_ROW_Y
 check "a long press above the keyboard opens" '[ "$(field open)" = 1 ]'
 shot 4-above-keyboard
-# the keyboard leaves with the field's focus; the menu stays where it was placed
-until_state '$ADB shell dumpsys input_method | grep -q mInputShown=false' || true
-tap $((ROW_X + 80)) 1420
-check "the menu lies above the keyboard" '[ "$(field runs)" -gt "$R" ]'
+if [ "$(field opened)" -lt "$((FULL_BOTTOM - KEYBOARD_MIN))" ]; then
+    echo "  (placed with the keyboard up: above the finger)"
+    ENTRY_Y=$((LOW_ROW_Y - 50))
+else
+    echo "  (the keyboard had left: below the finger)"
+    ENTRY_Y=$((LOW_ROW_Y + 70))
+fi
+tap $((ROW_X + 80)) $ENTRY_Y
+check "the entry takes a tap where the menu was placed" '[ "$(field runs)" -gt "$R" ]'
 echo "CTXMENU ANDROID: $((TOTAL - FAILED))/$TOTAL cases hold"
 exit "$((FAILED > 0))"

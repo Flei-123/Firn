@@ -5,6 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 . tools/android/emulator.sh
+. tools/android/dismiss_anr.sh
 emu_available || { echo "THEME ANDROID: no emulator -- not testable"; exit 77; }
 PKG=org.firn.themefollow
 W=$(mktemp -d "${TMPDIR:-/tmp}/themeandroid.XXXXXX")
@@ -31,15 +32,26 @@ ground() {
     $ADB exec-out screencap -p >"$SHOTS/$1.png"
     python3 -I -c 'import sys; from PIL import Image; print("%02x%02x%02x" % Image.open(sys.argv[1]).convert("RGB").getpixel((1000, 1800)))' "$SHOTS/$1.png"
 }
+app_focused() { $ADB shell dumpsys window | grep -q "mCurrentFocus=.* $PKG/"; }
+painted() { app_focused && [ "$(ground starting)" != $SPLASH ]; }
+# a loaded emulator can drop a start: ask again, and never type into whatever else is on the screen
 launch() {
     $ADB shell am force-stop $PKG
-    $ADB shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
-    for _ in $(seq 60); do
-        sleep 2
-        [ "$(ground starting)" = $SPLASH ] || break
+    local try poll
+    for try in 1 2 3; do
+        $ADB shell am start -n $PKG/org.firn.FirnMain >/dev/null 2>&1
+        for poll in $(seq 30); do
+            sleep 2
+            dismiss_anr || true
+            if painted; then
+                rm -f "$SHOTS/starting.png"
+                sleep 3
+                return 0
+            fi
+        done
     done
-    rm -f "$SHOTS/starting.png"
-    sleep 3
+    echo "THEME ANDROID: the app never came to the front"
+    exit 1
 }
 press() {
     for _ in $(seq "$1"); do $ADB shell input keyevent KEYCODE_TAB; done
