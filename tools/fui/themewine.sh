@@ -15,7 +15,9 @@ trap 'wineserver -k >/dev/null 2>&1 || true; kill "${XPID:-}" 2>/dev/null || tru
 . tools/fui/wineboot.sh
 
 "$FIRNC" --target=x86_64-windows -o "$W/themestore.exe" tools/fui/themestore_main.fi
-"$FIRNC" --target=x86_64-windows -o "$W/themeapply.exe" tools/fui/themeapply_main.fi
+# built from a copy: next to it in tools/fui, window/backend.fi would pick X11 over Win32
+cp tools/fui/themeapply_main.fi "$W/"
+"$FIRNC" --target=x86_64-windows -o "$W/themeapply.exe" "$W/themeapply_main.fi"
 start_xvfb "$W" 800x600x24
 wine_boot
 FUI_THEME_DIR="Z:$W/store" WINEPATH= timeout 300 wine "$W/themestore.exe" | tr -d '\r' | tail -1 | tee "$W/store.txt"
@@ -43,21 +45,32 @@ launch() {
     xdotool windowfocus "$WIN" >/dev/null 2>&1 || true
 }
 quit() { wineserver -k >/dev/null 2>&1 || true; sleep 2; }
-press() {
-    for _ in $(seq "$1"); do xdotool key Tab; sleep 0.3; done
-    xdotool key Return
-    sleep 3
+# clicks, not Tab: a cold Wine under load drops or repeats injected keys (keyboard use has its own tests)
+click() { xdotool mousemove --window "$WIN" 210 "$1" click 1; }
+# polls until the window's ground is (or, with "not", is no longer) the given colour; prints the last one
+settled() {
+    local seen=""
+    for _ in $(seq 40); do
+        seen=$(ground "$1")
+        if [ "$3" = not ]; then [ "$seen" = "$2" ] || break; else [ "$seen" != "$2" ] || break; fi
+        sleep 0.5
+    done
+    echo "$seen"
 }
+NORD_Y=150
+UNDO_Y=246
 
 launch
 PLAIN=$(ground win-1-plain)
-press 1
-THEMED=$(ground win-2-nord)
+click $NORD_Y
+THEMED=$(settled win-2-nord "$PLAIN" not)
 check "apply repaints the window:" "$([ "$THEMED" != "$PLAIN" ] && echo changed || echo same)" changed
 quit
 launch
 check "a restart keeps the theme:" "$(ground win-3-nord-restart)" "$THEMED"
-press 3
-check "undo restores the look:" "$(ground win-4-undone)" "$PLAIN"
-check "the default folder is %APPDATA%\\fui:" "$(find "$WINEPREFIX/drive_c/users" -path '*AppData/Roaming/fui/previous' -exec cat {} +)" nord
+click $UNDO_Y
+check "undo restores the look:" "$(settled win-4-undone "$PLAIN" is)" "$PLAIN"
+STORE=$(find "$WINEPREFIX/drive_c/users" -type d -path '*AppData/Roaming/fui')
+check "the default folder is %APPDATA%\\fui:" "$(cat "$STORE/previous")" nord
+check "no half-written file is left:" "$(find "$STORE" -name '*.tmp-*' | wc -l)" 0
 exit $FAILED
