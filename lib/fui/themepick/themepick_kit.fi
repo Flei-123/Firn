@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/themepick/themepick_kit.fi -- the theme chooser as a section of a kit screen app
+// (fui.screen): a grid of themes with their pictures, Import and Back to standard. The program
+// calls `draw` while it paints and hands on presses and keys; `tick` belongs in its timer
+// (screen.set_timer).
+import std.rt
+import fui.editor
+import fui.kit
+import fui.painter
+import fui.render
+import fui.screenax
+import fui.style
+import fui.theme
+import fui.uiimage
+import fui.widget
+import fui.themepick.themepick_catalog
+import fui.themepick.themepick_file
+import fui.themepick.themepick_picture
+import fui.themepick.themepick_text
+
+export { themepick_draw, themepick_press, themepick_key, themepick_focused, themepick_blur, themepick_tick, themepick_wait_ms }
+
+// what can be pressed: the two buttons, then one card per theme
+const IMPORT: usize = 0
+const USE_DEFAULT: usize = 1
+const FIRST_CARD: usize = 2
+const TARGETS: usize = 26 // FIRST_CARD + themepick_catalog.SLOTS
+const NONE: usize = 4294967295
+const POLL_MS: i64 = 100
+
+static mut RECT: [f64; 104] = [0.0; 104] // x, y, w, h per target, from the last draw
+static mut SHOWN: usize = 0 // targets of the last draw
+static mut FOCUS: usize = 4294967295
+static mut LOADED: bool = false
+static mut DARK: bool = false
+
+fn view(b: *mut rt.Buf) -> str {
+    return str { p: rt.buf_data(b), n: rt.buf_len(b) }
+}
+
+fn keep_rect(i: usize, x: f64, y: f64, w: f64, h: f64) {
+    unsafe {
+        RECT[i * 4] = x
+        RECT[i * 4 + 1] = y
+        RECT[i * 4 + 2] = w
+        RECT[i * 4 + 3] = h
+    }
+}
+
+fn state_of(i: usize, x: f64, y: f64, w: f64, h: f64, px: f64, py: f64) -> u32 {
+    var st: u32 = 0 as u32
+    if px >= x && px < x + w && py >= y && py < y + h { st = st | kit.ST_HOVER }
+    unsafe { if FOCUS == i { st = st | kit.ST_FOCUS } }
+    return st
+}
+
+fn button(c: *mut render.Ctx, i: usize, x: f64, y: f64, label: str, kind: u32, px: f64, py: f64) -> f64 {
+    let w: f64 = kit.button_width(c, label, kit.ICON_NONE)
+    let h: f64 = kit.button_height(c)
+    keep_rect(i, x, y, w, h)
+    kit.button_draw(c, x, y, w, h, label, kit.ICON_NONE, kind, state_of(i, x, y, w, h, px, py))
+    return w
+}
+
+// The card of theme `k`: its picture over a button with its name, marked when in use.
+fn card(c: *mut render.Ctx, k: usize, x: f64, y: f64, w: f64, ph: f64, px: f64, py: f64) {
+    let h: f64 = ph + kit.button_height(c)
+    keep_rect(FIRST_CARD + k, x, y, w, h)
+    let pic: *mut uiimage.Image = themepick_picture.picture_image(themepick_catalog.catalog_picture(k))
+    uiimage.image_draw(render.ctx_painter(c), pic, x, y, w, ph, uiimage.FIT_CONTAIN, 0 as u32)
+    var label: rt.Buf = rt.buf_new()
+    let name: str = themepick_catalog.catalog_name(k)
+    unsafe { rt.buf_push_bytes(&label, name.p as u64, name.n) }
+    var kind: u32 = kit.BTN_SECONDARY
+    if themepick_catalog.catalog_active(k) {
+        kind = kit.BTN_PRIMARY
+        let on: str = themepick_text.tr_active()
+        unsafe {
+            rt.buf_push_bytes(&label, " · ".p as u64, 4)
+            rt.buf_push_bytes(&label, on.p as u64, on.n)
+        }
+    }
+    kit.button_draw(c, x, y + ph, w, kit.button_height(c), view(&label), kit.ICON_NONE, kind,
+        state_of(FIRST_CARD + k, x, y, w, h, px, py))
+    rt.buf_free(&label)
+}
+
+fn load(dark: bool) {
+    unsafe {
+        if LOADED && DARK == dark { return }
+        LOADED = true
+        DARK = dark
+        themepick_catalog.catalog_reload(dark)
+    }
+}
+
+// Draws the section at (x, y), `w` wide; returns its height.
+fn themepick_draw(c: *mut render.Ctx, x: f64, y: f64, w: f64, px: f64, py: f64) -> f64 {
+    load(theme.theme_is_dark(kit.theme_of(c)))
+    let gap: f64 = kit.ln(c, 12)
+    let bar: f64 = kit.button_height(c)
+    var bx: f64 = x
+    bx = bx + button(c, IMPORT, bx, y, themepick_text.tr_import(), kit.BTN_SECONDARY, px, py) + gap
+    let used: f64 = button(c, USE_DEFAULT, bx, y, themepick_text.tr_use_default(), kit.BTN_GHOST, px, py)
+    let count: usize = themepick_catalog.catalog_count()
+    var cols: usize = ((w + gap) / (kit.ln(c, 140) + gap)) as usize
+    if cols == 0 { cols = 1 }
+    let cw: f64 = (w - gap * (cols - 1) as f64) / cols as f64
+    let ph: f64 = kit.ln(c, 62)
+    let step: f64 = ph + bar + gap
+    var k: usize = 0
+    while k < count {
+        card(c, k, x + (cw + gap) * (k % cols) as f64, y + bar + gap + step * (k / cols) as f64, cw, ph, px, py)
+        k = k + 1
+    }
+    unsafe { SHOWN = FIRST_CARD + count }
+    var h: f64 = bar + gap + step * ((count + cols - 1) / cols) as f64
+    if rt.buf_len(themepick_catalog.catalog_message()) > 0 {
+        kit.draw_label(c, x, y + h, bar, kit.ln(c, 14), 400, kit.tokc(c, style.TOK_TEXT), view(themepick_catalog.catalog_message()), w)
+        screenax.note(widget.KIND_LABEL, 0 as u32, view(themepick_catalog.catalog_message()), x, y + h, w, bar, 0)
+        h = h + bar
+    }
+    return h
+}
+
+fn imported(read: bool, path: str, text: *mut rt.Buf) {
+    var id: rt.Buf = rt.buf_new()
+    rt.buf_clear(themepick_catalog.catalog_message())
+    if themepick_catalog.catalog_import(read, path, text, &id, themepick_catalog.catalog_message()) {
+        unsafe { LOADED = false }
+    }
+    rt.buf_free(&id)
+}
+
+fn activate(i: usize) {
+    if i == IMPORT {
+        themepick_file.pick_import(themepick_text.tr_import(), themepick_text.tr_import_filter(), imported)
+        return
+    }
+    rt.buf_clear(themepick_catalog.catalog_message())
+    if i == USE_DEFAULT {
+        let ok: bool = themepick_catalog.catalog_use_default(themepick_catalog.catalog_message())
+    } else {
+        let done: bool = themepick_catalog.catalog_apply(i - FIRST_CARD, themepick_catalog.catalog_message())
+    }
+}
+
+// true = the press was on the section.
+fn themepick_press(x: f64, y: f64) -> bool {
+    var i: usize = 0
+    unsafe {
+        while i < SHOWN && i < TARGETS {
+            let rx: f64 = RECT[i * 4]
+            let ry: f64 = RECT[i * 4 + 1]
+            if x >= rx && x < rx + RECT[i * 4 + 2] && y >= ry && y < ry + RECT[i * 4 + 3] {
+                FOCUS = NONE
+                activate(i)
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+fn themepick_focused() -> bool { unsafe { return FOCUS != NONE } }
+fn themepick_blur() { unsafe { FOCUS = NONE } }
+
+// Tab and the arrows walk the buttons and cards, Return chooses. false = not used; Tab past the
+// last card gives the focus up, so the program can take it on.
+fn themepick_key(key: u32) -> bool {
+    unsafe {
+        if SHOWN == 0 { return false }
+        if key == editor.KEY_TAB || key == editor.KEY_RIGHT || key == editor.KEY_DOWN {
+            if FOCUS == NONE {
+                FOCUS = 0
+            } else if FOCUS + 1 < SHOWN {
+                FOCUS = FOCUS + 1
+            } else if key == editor.KEY_TAB {
+                FOCUS = NONE
+                return false
+            }
+            return true
+        }
+        if FOCUS == NONE { return false }
+        if key == editor.KEY_LEFT || key == editor.KEY_UP {
+            if FOCUS > 0 { FOCUS = FOCUS - 1 }
+            return true
+        }
+        if key == editor.KEY_ENTER {
+            activate(FOCUS)
+            return true
+        }
+        return false
+    }
+}
+
+// From the program's timer: collects the file a picker still owes. true = paint again.
+fn themepick_tick() -> bool { return themepick_file.pick_poll() }
+
+fn themepick_wait_ms() -> i64 {
+    if themepick_file.pick_waiting() { return POLL_MS }
+    return 0 - 1
+}

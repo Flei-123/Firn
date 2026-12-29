@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/fui/themepick/themepick_catalog.fi -- the themes a person can choose from, with a picture of
+// each, and what can be done with them. It has no window: the chooser views and the theme editor
+// show this list. Every change goes through fui.themeio.themeact.
+import std.rt
+import fui.theme
+import fui.themeart
+import fui.themefile
+import fui.themeio.themeact
+import fui.themeio.themedoc
+import fui.themeio.themeresolve
+import fui.themepick.themepick_picture
+import fui.themepick.themepick_problem
+import fui.themepick.themepick_text
+
+export {
+    catalog_reload, catalog_count, catalog_total, catalog_id, catalog_name, catalog_own, catalog_active,
+    catalog_picture, catalog_index, catalog_message, catalog_apply, catalog_use_default, catalog_import, SLOTS,
+}
+
+const SLOTS: usize = 24
+const ID_CAP: usize = 48
+const NAME_CAP: usize = 96
+const THUMB_W: usize = 100
+const THUMB_H: usize = 62
+// the picture is painted at twice its size, so it stays sharp on a dense screen
+const THUMB_DENSITY: usize = 2
+const NEWLINE: u8 = 10
+
+struct Slot {
+    id: [u8; 48],
+    id_n: usize,
+    name: [u8; 96],
+    name_n: usize,
+    own: bool,
+    picture: *mut themepick_picture.Picture,
+}
+
+static mut SLOT: u64 = 0 // SLOTS records, made on first use
+static mut USED: usize = 0
+static mut TOTAL: usize = 0
+static mut ACTIVE: [u8; 48] = [0 as u8; 48]
+static mut ACTIVE_N: usize = 0
+static mut MESSAGE: u64 = 0 // the sentence the chooser views show, made on first use
+
+fn slot(k: usize) -> *mut Slot {
+    unsafe { return (SLOT + (k * size_of[Slot]()) as u64) as *mut Slot }
+}
+
+fn make_slots() -> bool {
+    unsafe {
+        if SLOT != 0 { return true }
+        let p: u64 = rt.heap_alloc(SLOTS * size_of[Slot]())
+        if p == 0 { return false }
+        SLOT = p
+        var k: usize = 0
+        while k < SLOTS {
+            (*slot(k)).picture = themepick_picture.picture_new(THUMB_W * THUMB_DENSITY, THUMB_H * THUMB_DENSITY)
+            k = k + 1
+        }
+        return true
+    }
+}
+
+fn catalog_message() -> *mut rt.Buf {
+    unsafe {
+        if MESSAGE == 0 {
+            // room for the three words of an rt.Buf
+            let p: *mut rt.Buf = rt.heap_alloc(64) as *mut rt.Buf
+            *p = rt.buf_new()
+            MESSAGE = p as u64
+        }
+        return MESSAGE as *mut rt.Buf
+    }
+}
+
+fn catalog_count() -> usize { unsafe { return USED } }
+// More than `catalog_count` when the folder holds more themes than are listed.
+fn catalog_total() -> usize { unsafe { return TOTAL } }
+fn catalog_id(k: usize) -> str { unsafe { return str { p: (&(*slot(k)).id[0]) as *u8, n: (*slot(k)).id_n } } }
+fn catalog_name(k: usize) -> str { unsafe { return str { p: (&(*slot(k)).name[0]) as *u8, n: (*slot(k)).name_n } } }
+fn catalog_own(k: usize) -> bool { unsafe { return (*slot(k)).own } }
+fn catalog_picture(k: usize) -> *mut themepick_picture.Picture { unsafe { return (*slot(k)).picture } }
+
+fn same(a: str, b: str) -> bool {
+    if a.n != b.n { return false }
+    var i: usize = 0
+    while i < a.n {
+        unsafe { if rt.ld8(a.p as u64, i) != rt.ld8(b.p as u64, i) { return false } }
+        i = i + 1
+    }
+    return true
+}
+
+// Is entry `k` the theme in use?
+fn catalog_active(k: usize) -> bool {
+    unsafe { return same(catalog_id(k), str { p: (&ACTIVE[0]) as *u8, n: ACTIVE_N }) }
+}
+
+// The entry with this id, `catalog_count()` when there is none.
+fn catalog_index(id: str) -> usize {
+    var k: usize = 0
+    while k < catalog_count() && !same(catalog_id(k), id) {
+        k = k + 1
+    }
+    return k
+}
+
+fn read_active() {
+    var active: rt.Buf = rt.buf_new()
+    themeact.act_active(&active)
+    var n: usize = 0
+    while n < rt.buf_len(&active) && n < ID_CAP && rt.ld8(rt.buf_ptr(&active), n) != NEWLINE {
+        unsafe { ACTIVE[n] = rt.ld8(rt.buf_ptr(&active), n) }
+        n = n + 1
+    }
+    unsafe { ACTIVE_N = n }
+    rt.buf_free(&active)
+}
+
+fn keep_name(k: usize, name: str) {
+    let s: *mut Slot = slot(k)
+    unsafe {
+        var n: usize = name.n
+        if n > NAME_CAP { n = NAME_CAP }
+        rt.mem_copy((&(*s).name[0]) as u64, name.p as u64, n)
+        (*s).name_n = n
+    }
+}
+
+// Name and picture of entry `k`, from the stored theme. A damaged one keeps its id as the name.
+// keep_name copies the bytes; the checker only sees the length of a str into the frame being stored.
+#[allow_escape]
+fn fill(k: usize, dark: bool) {
+    var doc: themedoc.Doc = themedoc.doc_new()
+    var why: themedoc.Problem = themedoc.problem_new()
+    var t: theme.Theme = theme.theme_new(dark)
+    keep_name(k, catalog_id(k))
+    unsafe { (*slot(k)).own = themeact.act_is_own(catalog_id(k)) }
+    if themeact.act_load(catalog_id(k), &doc, &why) {
+        var art: themeart.Art = themeart.art_new()
+        let painted: bool = themeresolve.paint(&doc, &t, &art, dark)
+        unsafe {
+            let i: usize = themedoc.doc_find(&doc, themedoc.LAYER_TOP, "name".p as u64, 4)
+            if i != themedoc.ENTRY_MAX && themedoc.doc_value_len(&doc, i) > 0 {
+                keep_name(k, str { p: themedoc.doc_value(&doc, i) as *u8, n: themedoc.doc_value_len(&doc, i) })
+            }
+        }
+    }
+    themepick_picture.picture_thumbnail(catalog_picture(k), &t)
+}
+
+fn take_id(p: u64, n: usize, dark: bool) {
+    unsafe {
+        if n == 0 || n > ID_CAP || USED >= SLOTS { return }
+        let s: *mut Slot = slot(USED)
+        rt.mem_copy((&(*s).id[0]) as u64, p, n)
+        (*s).id_n = n
+        fill(USED, dark)
+        USED = USED + 1
+    }
+}
+
+// Reads the folder again. `dark` is the variant the pictures show.
+fn catalog_reload(dark: bool) {
+    if !make_slots() { return }
+    var ids: rt.Buf = rt.buf_new()
+    themeact.act_list(&ids)
+    var start: usize = 0
+    var total: usize = 0
+    var i: usize = 0
+    unsafe { USED = 0 }
+    while i < rt.buf_len(&ids) {
+        if rt.ld8(rt.buf_ptr(&ids), i) == NEWLINE {
+            take_id(rt.buf_ptr(&ids) + start as u64, i - start, dark)
+            total = total + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    unsafe { TOTAL = total }
+    rt.buf_free(&ids)
+    read_active()
+}
+
+fn push(b: *mut rt.Buf, s: str) {
+    unsafe { rt.buf_push_bytes(b, s.p as u64, s.n) }
+}
+
+fn refused(prefix: str, why: *mut themefile.ThemeFile, message: *mut rt.Buf) {
+    push(message, prefix)
+    push(message, " ")
+    themepick_problem.problem_sentence(why, message)
+}
+
+// "" = the built-in look. `message` receives the sentence to show.
+fn apply(id: str, message: *mut rt.Buf) -> bool {
+    var why: themefile.ThemeFile = themefile.themefile_new()
+    let ok: bool = themeact.act_apply(id, &why)
+    if ok {
+        push(message, themepick_text.tr_applied())
+    } else {
+        refused(themepick_text.tr_apply_failed(), &why, message)
+    }
+    read_active()
+    return ok
+}
+
+fn catalog_apply(k: usize, message: *mut rt.Buf) -> bool {
+    if k >= catalog_count() { return false }
+    return apply(catalog_id(k), message)
+}
+
+fn catalog_use_default(message: *mut rt.Buf) -> bool { return apply("", message) }
+
+fn name_start(path: str) -> usize {
+    var at: usize = 0
+    var i: usize = 0
+    while i < path.n {
+        unsafe { if rt.ld8(path.p as u64, i) == 47 as u8 { at = i + 1 } }
+        i = i + 1
+    }
+    return at
+}
+
+fn stem_of(path: str) -> str {
+    let a: usize = name_start(path)
+    var b: usize = path.n
+    var i: usize = a
+    while i < path.n {
+        unsafe { if rt.ld8(path.p as u64, i) == 46 as u8 && i > a { b = i } }
+        i = i + 1
+    }
+    unsafe { return str { p: (path.p as u64 + a as u64) as *u8, n: b - a } }
+}
+
+fn folder_of(path: str) -> str {
+    let a: usize = name_start(path)
+    if a < 2 { return "." }
+    return str { p: path.p, n: a - 1 }
+}
+
+// The callback of a picker: checks and stores the file. It does not apply it. `id_out` receives the
+// new theme's id, `message` the sentence to show; a refused file changes nothing.
+fn catalog_import(read: bool, path: str, text: *mut rt.Buf, id_out: *mut rt.Buf, message: *mut rt.Buf) -> bool {
+    if !read {
+        push(message, themepick_text.tr_import_failed())
+        return false
+    }
+    var why: themefile.ThemeFile = themefile.themefile_new()
+    var ok: bool = false
+    unsafe { ok = themeact.act_import(rt.buf_ptr(text), rt.buf_len(text), stem_of(path), folder_of(path), id_out, &why) }
+    if ok {
+        push(message, themepick_text.tr_imported())
+    } else {
+        refused(themepick_text.tr_import_failed(), &why, message)
+    }
+    return ok
+}
