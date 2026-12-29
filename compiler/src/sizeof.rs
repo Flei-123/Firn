@@ -51,7 +51,9 @@ const P_HASGC: &str = "has_gc$";
 /// collector runtime is part of the program); otherwise they vanish.
 const P_TRACK: &str = "gc_track$";
 const P_UNTRACK: &str = "gc_untrack$";
-const PREFIXES: [&str; 4] = [P_SIZE, P_HASGC, P_TRACK, P_UNTRACK];
+/// `zero_of[T]()` -- the all-zero bytes of `T` (lowered in `zero_of.rs`).
+const P_ZERO: &str = "zero_of$";
+const PREFIXES: [&str; 5] = [P_SIZE, P_HASGC, P_TRACK, P_UNTRACK, P_ZERO];
 
 /// Is `name` one of the reserved intrinsic call names of this module?
 pub(crate) fn is_intrinsic(name: &str) -> bool {
@@ -70,6 +72,8 @@ thread_local! {
     /// `*mut u8`) which `size_of[T]()` met inside a template. The call name
     /// can only carry a name, so it carries `#<index>` into this list.
     static TYPES: RefCell<Vec<TypeExpr>> = RefCell::new(Vec::new());
+    /// `zero_of$` call name -> the resolved type. Filled like `VALUES`.
+    static ZEROED: RefCell<HashMap<String, Type>> = RefCell::new(HashMap::default());
 }
 
 /// `size_of[Point]()` carries its type inside the call name, so the module pass
@@ -92,6 +96,7 @@ pub(crate) fn requalify(name: &str, span: Span, qualify: impl FnOnce(&mut TypeEx
 pub(crate) fn hook_reset() {
     VALUES.with(|w| w.borrow_mut().clear());
     TYPES.with(|w| w.borrow_mut().clear());
+    ZEROED.with(|w| w.borrow_mut().clear());
 }
 
 /// Round TUPLES: the call name for `size_of[T]()` with `T` bound to a type
@@ -113,6 +118,7 @@ pub(crate) fn hook_primary(p: &mut Parser) -> Option<Expr> {
         TokKind::Ident(n) if n == "has_gc" => (P_HASGC, 0),
         TokKind::Ident(n) if n == "gc_track" => (P_TRACK, 2),
         TokKind::Ident(n) if n == "gc_untrack" => (P_UNTRACK, 1),
+        TokKind::Ident(n) if n == "zero_of" => (P_ZERO, 0),
         _ => return None,
     };
     if !matches!(p.toks.get(p.pos + 1).map(|t| &t.kind), Some(TokKind::LBracket)) {
@@ -314,6 +320,12 @@ pub(crate) fn hook_call(
         ck.dg.error(span, format!("'{}[void]' is not meaningful", what));
         return Some(Type::Error);
     }
+    if prefix == P_ZERO {
+        // a zeroed `&T` or `fn` value would be a null that safe code may follow
+        ck.require_unsafe(span, "taking the zero value of a type");
+        ZEROED.with(|w| w.borrow_mut().insert(name.to_string(), t.clone()));
+        return Some(t);
+    }
     if prefix == P_SIZE {
         let size = ck.tcx.size_of(&t) as i128;
         VALUES.with(|w| w.borrow_mut().insert(name.to_string(), size));
@@ -345,9 +357,13 @@ pub(crate) fn lower_hook(
     lo: &mut crate::lower::Lower,
     name: &str,
     args: &[Expr],
-    _span: Span,
+    dest: Option<crate::fir::Val>,
 ) -> Option<Option<Option<crate::fir::Val>>> {
     let prefix = prefix_of(name)?;
+    if prefix == P_ZERO {
+        let t = zero_type(name)?;
+        return Some(Some(crate::zero_of::lower(lo, &t, dest)));
+    }
     let packed = VALUES.with(|w| w.borrow().get(name).copied()).unwrap_or(0);
     let flag = if prefix == P_SIZE { packed } else { packed & 1 };
     let rast = if prefix == P_TRACK { packed >> 8 } else { 0 };
@@ -379,6 +395,11 @@ pub(crate) fn lower_hook(
         );
     }
     Some(Some(None))
+}
+
+/// The type behind a `zero_of$` call name, once the type checker has seen it.
+pub(crate) fn zero_type(name: &str) -> Option<Type> {
+    ZEROED.with(|w| w.borrow().get(name).cloned())
 }
 
 /// The size determined by the type checker — for lowering.

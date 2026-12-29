@@ -264,6 +264,7 @@ mod spirv;
 mod simd;
 mod simd_a64;
 mod sizeof;
+mod zero_of;
 mod split;
 mod in_scan;
 mod membership;

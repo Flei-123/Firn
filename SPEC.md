@@ -2459,6 +2459,12 @@ type 'T'* as soon as the template is instantiated.
 be computed, and so there is no growing `Vec[T]`
 (`docs/SELF_HOSTING.md` 4, item 2).
 
+`zero_of[T]()` (built the same way) is the value of `T` whose bytes are all zero:
+0, `false`, 0.0, the empty `str`, a struct of those. It is written with plain
+stores (no allocation) and needs `unsafe`, because a zeroed `&T` or `fn` value
+would be a null that safe code may follow. `Option` uses it for the unused
+payload of `None`.
+
 #### 14.1.comptime -- evaluation at compile time (round 12)
 
 `compiler/src/comptime.rs` **runs your own functions at compile time** -- with

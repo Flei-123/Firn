@@ -3656,6 +3656,9 @@ constants declared before it, and '+ - * /'"
                 if crate::sizeof::value(name).is_some() || name.starts_with("size_of$") {
                     return Some(Type::Usize);
                 }
+                if let Some(t) = crate::sizeof::zero_type(name) {
+                    return Some(t);
+                }
                 // r169: `has_gc[T]()` is a `bool`, `gc_track`/`gc_untrack` are `void`
                 if name.starts_with("has_gc$") {
                     return Some(Type::Bool);
