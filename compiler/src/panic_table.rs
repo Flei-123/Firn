@@ -124,13 +124,13 @@ pub(crate) fn split(text: &str) -> Option<(&str, &str, u32, u16)> {
 
 /// Distinct texts in the order of first use.
 #[derive(Default)]
-struct Pool<'a> {
-    texts: Vec<&'a str>,
+pub(crate) struct Pool<'a> {
+    pub(crate) texts: Vec<&'a str>,
     index: crate::fx::HashMap<&'a str, usize>,
 }
 
 impl<'a> Pool<'a> {
-    fn id(&mut self, s: &'a str) -> u16 {
+    pub(crate) fn id(&mut self, s: &'a str) -> u16 {
         let next = self.texts.len();
         let id = *self.index.entry(s).or_insert(next);
         if id == next {
