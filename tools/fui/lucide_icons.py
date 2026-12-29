@@ -72,6 +72,8 @@ WANTED = [
     # a camera app (examples/firncam)
     "zap", "zap-off", "timer", "timer-off", "grid-3x3", "switch-camera", "camera", "sliders-horizontal", "aperture", "video", "scan", "circle", "flashlight",
     "volume-2", "volume-x",
+    # a job or a player that is on hold
+    "pause",
 ]
 
 
@@ -256,21 +258,23 @@ def main():
     w("")
     w("// The id of a Lucide name, -1 when this set does not carry it.")
     w("fn lucide_find(p: u64, n: usize) -> i64 {")
-    w("    var i: i64 = 0")
-    w("    while i < LUCIDE_N {")
-    w("        let s: str = lucide_name(i)")
-    w("        if s.n == n {")
-    w("            var k: usize = 0")
-    w("            while k < n && *((s.p as u64 + k as u64) as *mut u8) == *((p + k as u64) as *mut u8) {")
-    w("                k = k + 1")
+    w("    unsafe {")
+    w("        var i: i64 = 0")
+    w("        while i < LUCIDE_N {")
+    w("            let s: str = lucide_name(i)")
+    w("            if s.n == n {")
+    w("                var k: usize = 0")
+    w("                while k < n && *((s.p as u64 + k as u64) as *mut u8) == *((p + k as u64) as *mut u8) {")
+    w("                    k = k + 1")
+    w("                }")
+    w("                if k == n {")
+    w("                    return i")
+    w("                }")
     w("            }")
-    w("            if k == n {")
-    w("                return i")
-    w("            }")
+    w("            i = i + 1")
     w("        }")
-    w("        i = i + 1")
+    w("        return 0 - 1")
     w("    }")
-    w("    return 0 - 1")
     w("}")
     sys.stdout.write("\n".join(out) + "\n")
 
