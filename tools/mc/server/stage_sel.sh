@@ -9,9 +9,9 @@ export CMD_LANG="$W/en_us.json"
 REPORTS=${MC_REPORTS:-/root/.w5/rep-1.20.1/out/reports}
 DB=""
 for lvl in DeclNo Op2; do
-    node "$TOOLS/cmd_capture.cjs" 127.0.0.1 $VPORT $lvl "$W/sel_decl_v_$lvl.json" 5 &
+    node "$TOOLS/cmd_capture.cjs" 127.0.0.1 $VPORT $lvl "$W/sel_decl_v_$lvl.json" &
     DB="$DB $!"
-    node "$TOOLS/cmd_capture.cjs" 127.0.0.1 $SEL_PORT $lvl "$W/sel_decl_f_$lvl.json" 5 &
+    node "$TOOLS/cmd_capture.cjs" 127.0.0.1 $SEL_PORT $lvl "$W/sel_decl_f_$lvl.json" &
     DB="$DB $!"
 done
 wait $DB

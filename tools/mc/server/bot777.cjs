@@ -5,6 +5,8 @@ const fs = require('fs')
 const [host, portArg, name, scriptPath, outPath, langPath] = process.argv.slice(2)
 const port = parseInt(portArg, 10)
 const PROTOCOL = 777
+const { FIRST_FENCE_ID } = require('../botlib/fence.cjs')
+let awaitedTxn = -1
 const ID = {
   cfgKeepAliveIn: 4, cfgKeepAliveOut: 4, cfgFinishIn: 3, cfgFinishOut: 3, cfgKnownIn: 15, cfgKnownOut: 7, cfgDisconnect: 2,
   keepAliveIn: 45, keepAliveOut: 28, positionIn: 73, teleportConfirm: 0, commands: 16, systemChat: 124, suggestions: 15,
@@ -167,18 +169,22 @@ function sendCommand(text) {
 }
 
 function nextLine(i) {
-  if (i >= lines.length) return setTimeout(finish, 600)
+  if (i >= lines.length) return finish()
   const line = lines[i]
   if (line.startsWith('?')) {
     const text = line.slice(1)
     current = { tab: text, txn: i + 1 }
-    send(ID.suggestOut, Buffer.concat([varint(i + 1), str(text)]))
+    // vanilla drops a pending completion request when a newer one arrives: wait for this answer itself
+    awaitedTxn = i + 1
+    send(ID.suggestOut, Buffer.concat([varint(awaitedTxn), str(text)]))
   } else {
     current = { line, out: [] }
     result.cmds.push(current)
     sendCommand(line)
+    // same rule as botlib/fence.cjs: the answer to this request closes the output of the command
+    awaitedTxn = FIRST_FENCE_ID + i
+    send(ID.suggestOut, Buffer.concat([varint(awaitedTxn), str('/')]))
   }
-  setTimeout(() => nextLine(i + 1), 450)
 }
 
 function onPlay(id, body) {
@@ -217,7 +223,8 @@ function onPlay(id, body) {
       matches.push(c.string())
       if (c.u8()) readAnonNbt(c)
     }
-    result.tabs.push({ txn, start, length, matches })
+    if (txn < FIRST_FENCE_ID) result.tabs.push({ txn, start, length, matches })
+    if (txn === awaitedTxn) nextLine(txn < FIRST_FENCE_ID ? txn : txn - FIRST_FENCE_ID + 1)
   } else if (id === ID.blockEntity) {
     const c = new Cur(body)
     const v = c.i64()

@@ -2,12 +2,12 @@
 # sourced by run.sh: stage I, chat commands (tp, gamemode, time, say, error cases) and declare_commands against the real vanilla server
 REPORTS=${MC_REPORTS:-/root/.w5/rep-1.20.1/out/reports}
 CMD_PORT=$(free_port)
-"$W/mcsrv" --port "$CMD_PORT" --ticks ${MCS_CMD_TICKS:-1300} > "$W/cmd_f.out" 2>&1 &
+"$W/mcsrv" --port "$CMD_PORT" --ticks ${MCS_CMD_TICKS:-24000} > "$W/cmd_f.out" 2>&1 &
 CF=$!
 sleep 1
-node "$TOOLS/cmd_capture.cjs" 127.0.0.1 $VPORT CmdVan "$W/decl_v.json" 5 &
+node "$TOOLS/cmd_capture.cjs" 127.0.0.1 $VPORT CmdVan "$W/decl_v.json" &
 C1=$!
-node "$TOOLS/cmd_capture.cjs" 127.0.0.1 $CMD_PORT CmdFirn "$W/decl_f.json" 5 &
+node "$TOOLS/cmd_capture.cjs" 127.0.0.1 $CMD_PORT CmdFirn "$W/decl_f.json" &
 C2=$!
 wait $C1 $C2
 if python3 -I "$TOOLS/cmd_tree_cmp.py" "$W/decl_v.json" "$W/decl_f.json" "$REPORTS/registries.json" gamemode,say,teleport,time,tp > "$W/decl_cmp.out" 2>&1; then
@@ -42,7 +42,7 @@ if [ -s "$W/cmd_v.json" ] && [ -s "$W/cmd_f.json" ]; then
 else
     echo "  FAIL  commands: a bot produced no output"; head -3 "$W/cmd_bot_v.err" "$W/cmd_bot_f.err"; touch "$W/failed"
 fi
-wait $CF
+kill $CF 2>/dev/null
 if [ -z "${MCS_NO_SEL:-}" ]; then
     source "$TOOLS/stage_sel.sh"
 fi
