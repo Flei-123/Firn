@@ -13,8 +13,10 @@ const OSXSAVE_AND_AVX: u32 = 1 << 27 | 1 << 28;
 const XMM_AND_YMM_STATE: u32 = 1 << 1 | 1 << 2;
 
 pub(crate) fn runtime_asm() -> String {
+    // The emitter may still stand in a data section (tables of closures, interfaces or statics).
     format!(
-        "{PROBE}:
+        ".text
+{PROBE}:
     push rbx
     xor eax, eax
     xor ecx, ecx
@@ -46,4 +48,12 @@ pub(crate) fn runtime_asm() -> String {
     .zero 1
 .text"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_probe_is_code_wherever_the_emitter_stands() {
+        assert!(super::runtime_asm().starts_with(".text\n"));
+    }
 }
