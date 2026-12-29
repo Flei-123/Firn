@@ -23,6 +23,7 @@ Stage 0 Firn compiler (`firnc`), implemented in Rust with zero external crates.
   - x86-64: `codegen_x86.rs`, `asm_x86.rs`, `x86enc.rs`; register allocator + register emission path in `regalloc/` (see its README).
   - aarch64: `codegen_a64.rs`, `asm_a64.rs`, `a64enc.rs`, checked arithmetic in `a64checked.rs`; operand folding in `a64fold/`, register allocation in
     `regalloc_a64/`, block order in `a64layout.rs`, passes over the finished text in `a64text/`.
+  - SPIR-V compute kernels (`--emit=spirv`, from the typed syntax tree): `spirv/` (see its README).
   - WebAssembly (`--target=wasm32-browser`): `codegen_wasm.rs`, `wasm_enc.rs`, `wasm_rt.rs`, `wasm_threads.rs`, `wasm_cfg.rs`, `wasm_locals.rs`, `wasm_outline.rs`.
 
 ## Related tests & docs
