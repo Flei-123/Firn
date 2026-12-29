@@ -16,6 +16,8 @@ export {
     rs_row_bytes, rs_find, rs_column, rs_remove_rows_not_in,
 }
 
+const VAL_BYTES: usize = 40
+
 struct RowSet {
     data: rt.Buf,
     offs: rt.Buf, // per row: offset u64, length u64
@@ -94,51 +96,65 @@ fn rs_column(r: *mut RowSet, i: usize, col: usize) -> DbError!rc.Val {
     return rc.rec_column(p, len, col)
 }
 
-fn key_compare(r: *mut RowSet, a: usize, b: usize, keys: *mut SortKey, nkeys: usize) -> DbError!i64 {
+// Decodes the key columns of every row once, `nkeys` values per row. Parsing the
+// records inside the comparison costs more than the comparisons themselves.
+fn decode_keys(r: *mut RowSet, keys: *mut SortKey, nkeys: usize, out: *mut rc.Val) -> DbError!bool {
     unsafe {
-        var ap: u64 = 0
-        var al: usize = 0
-        var bp: u64 = 0
-        var bl: usize = 0
-        rs_row_bytes(r, a, &ap, &al)
-        rs_row_bytes(r, b, &bp, &bl)
+        var i: usize = 0
+        while i < (*r).n {
+            var k: usize = 0
+            while k < nkeys {
+                *(out + (i * nkeys + k)) = try rs_column(r, i, (*(keys + k)).col)
+                k = k + 1
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+// Compares two rows given their decoded key values.
+fn key_compare(a: *mut rc.Val, b: *mut rc.Val, keys: *mut SortKey, nkeys: usize) -> i64 {
+    unsafe {
         var k: usize = 0
         while k < nkeys {
-            let key: *mut SortKey = keys + k
-            let x: rc.Val = try rc.rec_column(ap, al, (*key).col)
-            let y: rc.Val = try rc.rec_column(bp, bl, (*key).col)
-            if x.t == 0 || y.t == 0 {
-                if x.t == 0 && y.t == 0 {
-                    k = k + 1
-                    continue
-                }
-                var ord: i64 = 1
-                if x.t == 0 {
-                    ord = -1
-                }
-                if (*key).nulls == 1 {
-                    return ord
-                }
-                if (*key).nulls == 2 {
-                    return 0 - ord
-                }
-                if (*key).desc {
-                    return 0 - ord
-                }
-                return ord
-            }
-            var xx: rc.Val = x
-            var yy: rc.Val = y
-            let c: i64 = vl.sql_compare(&xx, &yy, (*key).coll)
+            let c: i64 = column_compare(a + k, b + k, keys + k)
             if c != 0 {
-                if (*key).desc {
-                    return 0 - c
-                }
                 return c
             }
             k = k + 1
         }
         return 0
+    }
+}
+
+fn column_compare(x: *mut rc.Val, y: *mut rc.Val, key: *mut SortKey) -> i64 {
+    unsafe {
+        var c: i64 = 0
+        if (*x).t == 0 || (*y).t == 0 {
+            if (*x).t == 0 && (*y).t == 0 {
+                return 0
+            }
+            c = 1
+            if (*x).t == 0 {
+                c = -1
+            }
+            // an explicit NULLS FIRST / LAST wins over the direction
+            if (*key).nulls == 1 {
+                return c
+            }
+            if (*key).nulls == 2 {
+                return 0 - c
+            }
+        } else {
+            var xx: rc.Val = *x
+            var yy: rc.Val = *y
+            c = vl.sql_compare(&xx, &yy, (*key).coll)
+        }
+        if (*key).desc {
+            return 0 - c
+        }
+        return c
     }
 }
 
@@ -149,6 +165,13 @@ fn rs_sort(r: *mut RowSet, keys: *mut SortKey, nkeys: usize) -> DbError!bool {
         if n < 2 || nkeys == 0 {
             return true
         }
+        var cache: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&cache)
+        if !rt.buf_reserve(&cache, n * nkeys * VAL_BYTES) {
+            return dberr.fail(DbError::NoMemory, "out of memory while sorting")
+        }
+        let vals: *mut rc.Val = rt.buf_ptr(&cache) as *mut rc.Val
+        try decode_keys(r, keys, nkeys, vals)
         // sort an index array, then rebuild the offsets
         var idx: rt.Buf = rt.buf_new()
         var tmp: rt.Buf = rt.buf_new()
@@ -181,7 +204,7 @@ fn rs_sort(r: *mut RowSet, keys: *mut SortKey, nkeys: usize) -> DbError!bool {
                 while a < mid && b < hi {
                     let ra: usize = rt.ld32(src, a) as usize
                     let rb: usize = rt.ld32(src, b) as usize
-                    let c: i64 = try key_compare(r, ra, rb, keys, nkeys)
+                    let c: i64 = key_compare(vals + ra * nkeys, vals + rb * nkeys, keys, nkeys)
                     if c <= 0 {
                         rt.st32(dst, o, ra as u32)
                         a = a + 1

@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/revscan.fi -- cursor steps of a backward walk (ORDER BY ... DESC, plan.fi).
+//
+// The first step lands on the last entry not above the upper bound, later steps go
+// left; the walk ends below the lower bound.
+
+import db.dberr
+import db.record as rc
+import db.btree as bx
+
+export { rowid_step_back, index_step_back }
+
+// The last entry before what a seek for the first too-large entry found.
+fn before_seek(bt: *mut bx.Bt, cur: *mut bx.Cursor, found: bool) -> DbError!bool {
+    if found {
+        return try bx.bt_prev(bt, cur)
+    }
+    return try bx.bt_last(bt, cur)
+}
+
+// `lo` and `hi` are inclusive (the planner has already normalised open bounds).
+fn rowid_step_back(bt: *mut bx.Bt, cur: *mut bx.Cursor, fresh: bool, lo: i64, hi: i64) -> DbError!bool {
+    var ok: bool = false
+    if fresh {
+        let above: bool = try bx.bt_table_seek(bt, cur, hi, bx.SEEK_GT)
+        ok = try before_seek(bt, cur, above)
+    } else {
+        ok = try bx.bt_prev(bt, cur)
+    }
+    if !ok {
+        return false
+    }
+    let rowid: i64 = try bx.bt_rowid(bt, cur)
+    return rowid >= lo
+}
+
+// A bound with n == 0 is open. `lo_open` / `hi_open` exclude entries equal to the bound.
+fn index_step_back(bt: *mut bx.Bt, cur: *mut bx.Cursor, fresh: bool, lo: *mut rc.UKey, lo_open: bool,
+    hi: *mut rc.UKey, hi_open: bool) -> DbError!bool {
+    unsafe {
+        var ok: bool = false
+        if !fresh {
+            ok = try bx.bt_prev(bt, cur)
+        } else if (*hi).n == 0 {
+            ok = try bx.bt_last(bt, cur)
+        } else {
+            var mode: i64 = bx.SEEK_GT
+            if hi_open {
+                mode = bx.SEEK_GE
+            }
+            let above: bool = try bx.bt_index_seek(bt, cur, hi, mode)
+            ok = try before_seek(bt, cur, above)
+        }
+        if !ok || (*lo).n == 0 {
+            return ok
+        }
+        let ip: bx.Payload = try bx.bt_payload(bt, cur)
+        let c: i64 = try rc.rec_compare_key(ip.p, ip.n, lo)
+        return c > 0 || (c == 0 && !lo_open)
+    }
+}

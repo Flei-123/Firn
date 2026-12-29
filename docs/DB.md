@@ -90,6 +90,13 @@ NoSuchColumn, Exists, Range, Sql`), and `last_error_message()` has SQLite's word
 
 ## Benchmarks
 
+Update 29.12. (r1113), ratio lib/db : SQLite, median of 3 alternating runs on a loaded host,
+two such series: 1,000,000 inserts 1.5-1.6 x (before: 7.6 x), 100,000 inserts 1.6-1.8 x,
+`CREATE INDEX` on 1,000,000 rows 2.4-4.2 x (before: 10.4 x), `DELETE` of 33,000 rows
+5.3-5.5 x, `ORDER BY b, id LIMIT 100000` 5-6 x (before: 272 x, it sorted). Index builds sort
+their keys first and append (`idxbuild.fi`); `ORDER BY` streams from the rowid or an index
+where possible (`ordscan.fi`). The table below is the older measurement.
+
 Measured on this server (20 cores, load about 12 from other work, so absolute numbers are noisy;
 the **ratio** is what matters). Both columns do the same work through prepared statements: Firn
 `release-fast` build of `tools/db/bench.fi`, and `tools/db/bench_sqlite.c` against the system
@@ -118,9 +125,9 @@ Reading it honestly:
 
 - **Where it is close**: commits (fsync dominates), single lookups by rowid, grouping.
 - **Where it is far**: index range reads (55 x), scans (12 to 18 x), `UPDATE`/`DELETE` with an index (12 x). Inserts were made 2 to 4 x faster (r1065): the INSERT executor is built once per prepared statement and reused while the schema is unchanged, a fresh automatic rowid is not probed, the balancer sizes cells without a full parse and moves cell lists in bulk, integer keys compare without building values. About 31,000 instructions per insert now (was 67,000); the 100,000-row and 1,000,000-row rows above were measured at low and moderate host load, the others are from the older run.
-- The `ORDER BY` row compares unlike things: SQLite reads the index `s_b` in order; lib/db's planner does not use an index to avoid a sort.
+- The `ORDER BY` row of the table predates the ordered scan (see the update above).
 - Typical use stays comfortable: a launcher's cache of a few thousand rows is a few hundred milliseconds even when it is rebuilt, and an interactive query touches few pages. The results are identical to SQLite's (`check` line of the benchmark: the same aggregates); the files have the same size within 7 %.
-- Open items for speed are in the roadmap: inlining of the B-tree primitives, a cached cursor path for sequential inserts, a planner that uses an index for `ORDER BY`.
+- Open items for speed are in the roadmap: inlining of the B-tree primitives, a cached cursor path for sequential inserts.
 
 ## Tests
 
