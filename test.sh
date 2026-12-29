@@ -276,12 +276,15 @@ FAIL=0
 FAILED=""
 
 ok()  { PASS=$((PASS + 1)); }
+# Report lines of a section. No match is not a failure: a section skipped by testskip has no such
+# lines, and under set -e with pipefail a bare grep would end the stage and its other sections.
+show_lines() { grep "$@" || true; }
 bad() { FAIL=$((FAIL + 1)); FAILED="$FAILED\n  $1"; echo "  FAIL  $1"; }
 run_mc_part() {
     local part=$1
     if MC_PART="$part" MC_SHARD="${TEST_SHARD_INDEX:-0}/${TEST_SHARD_COUNT:-1}" bash tools/mc/run.sh > "$WORK/mc-$part.log" 2>&1; then
         ok
-        grep -E '^(RESULT|mc tests)' "$WORK/mc-$part.log" | sed 's/^/ /'
+        show_lines -E '^(RESULT|mc tests)' "$WORK/mc-$part.log" | sed 's/^/ /'
     else
         bad "tools/mc/run.sh $part failed (see .test-work/mc-$part.log)"
         grep -E 'FAIL|RESULT' "$WORK/mc-$part.log" | head -10 | sed 's/^/   /' || true
@@ -953,7 +956,7 @@ echo "== 38. a Minecraft client gets into the world (tools/mcserver/run.sh, ROUN
 MC_FAST=${MC_FAST:-0} bash tools/mcserver/run.sh > "$WORK/mcserver.log" 2>&1 && MCRC=0 || MCRC=$?
 if [ "$MCRC" -eq 0 ]; then
     ok
-    grep -E '^  [a-z-]+: +(ping: version|OK |the UUID|dribbled|nmp: login|OK nmp|flood:|play: chunk verified|config: Registry|SKIPPED|ping :|login:  *[0-9]|soak:|counter-check )' \
+    show_lines -E '^  [a-z-]+: +(ping: version|OK |the UUID|dribbled|nmp: login|OK nmp|flood:|play: chunk verified|config: Registry|SKIPPED|ping :|login:  *[0-9]|soak:|counter-check )' \
         "$WORK/mcserver.log" | sed 's/^/ /'
 else
     bad "tools/mcserver/run.sh failed (see .test-work/mcserver.log)"
@@ -1025,7 +1028,7 @@ echo "== 41. the standard library of round 81 (tools/stdlib81/run.sh) =="
 bash tools/stdlib81/run.sh > "$WORK/stdlib81.log" 2>&1 && STDRC=0 || STDRC=$?
 if [ "$STDRC" -eq 0 ]; then
     ok
-    grep -E '^  (FNV-1a|hash vectors|release-fast [0-9]|probe chain|soak |counter-check |level [0-9]|y_ |n_ |i_ |json.tool|json.load|error position|python/openssl|getrandom|testdata/|sha1 |sha256 |aes |cfb8 )' \
+    show_lines -E '^  (FNV-1a|hash vectors|release-fast [0-9]|probe chain|soak |counter-check |level [0-9]|y_ |n_ |i_ |json.tool|json.load|error position|python/openssl|getrandom|testdata/|sha1 |sha256 |aes |cfb8 )' \
         "$WORK/stdlib81.log" | sed 's/^/ /'
     grep -E '^NIST TOTAL' "$WORK/stdlib81.log" | head -1 | sed 's/^/   /' || true
     grep -E '^  RESULT ok \(' "$WORK/stdlib81.log" | head -1 | sed 's/^/   deflate /' || true
@@ -1059,7 +1062,7 @@ echo "== 42. the speed of round 82 (tools/bench82/run.sh) =="
 bash tools/bench82/run.sh > "$WORK/bench82.log" 2>&1 && B82RC=0 || B82RC=$?
 if [ "$B82RC" -eq 0 ]; then
     ok
-    grep -E '^  (SHA-256|AES-128-CBC|AES-CBC dec|AES-128-CFB8|DEFLATE|inflate|FIPS|processor|total:)' \
+    show_lines -E '^  (SHA-256|AES-128-CBC|AES-CBC dec|AES-128-CFB8|DEFLATE|inflate|FIPS|processor|total:)' \
         "$WORK/bench82.log" | sed 's/^/ /'
 else
     bad "tools/bench82/run.sh failed (see .test-work/bench82.log)"
@@ -1104,7 +1107,7 @@ for stage in "" "--no-opt"; do
     A64_SHARD=$A64_SHARD bash tools/aarch64/run.sh $stage > "$WORK/a64_run.$tag.log" 2>&1 && rc=0 || rc=$?
     if [ "$rc" -eq 0 ]; then
         ok
-        grep -E '^(  (build stage|SAME|DIFFERENT|NOT SUPPORTED|ENVIRONMENT|x86 already|RESULT)|SKIP)' \
+        show_lines -E '^(  (build stage|SAME|DIFFERENT|NOT SUPPORTED|ENVIRONMENT|x86 already|RESULT)|SKIP)' \
             "$WORK/a64_run.$tag.log" | sed 's/^/ /'
     else
         A64_RC=1
@@ -1128,10 +1131,10 @@ echo "== 65. FREESTANDING TARGETS: no operating system underneath (ROUND ARM-FRE
 bash tools/freestanding/none.sh > "$WORK/none.log" 2>&1 && NRC=0 || NRC=$?
 if [ "$NRC" -eq 0 ]; then
     ok
-    grep -E '^(FREESTANDING TARGETS|SKIP)' "$WORK/none.log" | sed 's/^/ /'
+    show_lines -E '^(FREESTANDING TARGETS|SKIP)' "$WORK/none.log" | sed 's/^/ /'
 else
     bad "tools/freestanding/none.sh failed (see .test-work/none.log)"
-    grep -E '^  FAIL' "$WORK/none.log" | head -10 | sed 's/^/   /'
+    show_lines -E '^  FAIL' "$WORK/none.log" | head -10 | sed 's/^/   /'
 fi
 
 echo "== 66. the two system call tables agree (ROUND ARM-FREESTANDING) =="
@@ -1142,10 +1145,10 @@ echo "== 66. the two system call tables agree (ROUND ARM-FREESTANDING) =="
 bash tools/aarch64/syscall_table.sh > "$WORK/systab.log" 2>&1 && SRC0=0 || SRC0=$?
 if [ "$SRC0" -eq 0 ]; then
     ok
-    grep -E '^(SYSCALL TABLES|  \(firnc1)' "$WORK/systab.log" | sed 's/^/ /'
+    show_lines -E '^(SYSCALL TABLES|  \(firnc1)' "$WORK/systab.log" | sed 's/^/ /'
 else
     bad "tools/aarch64/syscall_table.sh failed (see .test-work/systab.log)"
-    grep -E '^  FAIL' "$WORK/systab.log" | head -10 | sed 's/^/   /'
+    show_lines -E '^  FAIL' "$WORK/systab.log" | head -10 | sed 's/^/   /'
 fi
 
 echo "== 44. checked integer arithmetic (tools/checked/run.sh, ROUND 72) =="
@@ -1229,7 +1232,7 @@ fi
 
 echo "== 48. the four build levels agree (tools/optlevels/run.sh, ROUND 90) =="
 bash tools/optlevels/run.sh > "$WORK/optlevels.log" 2>&1 && OLRC=0 || OLRC=$?
-grep -E '^  (firnc0|firnc1|overflow|exact)' "$WORK/optlevels.log" | sed 's/^/ /'
+show_lines -E '^  (firnc0|firnc1|overflow|exact)' "$WORK/optlevels.log" | sed 's/^/ /'
 if [ "$OLRC" -eq 0 ]; then
     ok
 else
@@ -1244,7 +1247,7 @@ echo "== 51. the same package on two machines (tools/repro/two_machines.sh, ROUN
 # path of the compiler binary -- and, if qemu-x86_64 is installed, the CPU
 # implementation. Measured on BOTH compilers, plus the lock file.
 bash tools/repro/two_machines.sh > "$WORK/twomachines.log" 2>&1 && TMRC=0 || TMRC=$?
-grep -E '^   (sources|binary|assembly|firn\.lock|the program)' "$WORK/twomachines.log" \
+show_lines -E '^   (sources|binary|assembly|firn\.lock|the program)' "$WORK/twomachines.log" \
     | cut -c1-110 | sed 's/^/ /'
 if [ "$TMRC" -eq 0 ]; then
     ok
@@ -1255,7 +1258,7 @@ fi
 
 echo "== 52. phi nodes: the loop counter leaves the frame (tools/phi/run.sh, ROUND 92) =="
 bash tools/phi/run.sh > "$WORK/phi.log" 2>&1 && PHRC=0 || PHRC=$?
-grep -E '^  (@sum_to|without the pass|sum_to|rotate|swap_n|frame|aarch64|four levels|firnc1)' "$WORK/phi.log" | sed 's/^/ /'
+show_lines -E '^  (@sum_to|without the pass|sum_to|rotate|swap_n|frame|aarch64|four levels|firnc1)' "$WORK/phi.log" | sed 's/^/ /'
 if [ "$PHRC" -eq 0 ]; then
     ok
 else
@@ -1335,8 +1338,8 @@ fi
 # this one was assigned 55 and takes it whether or not those land.
 echo "== 55. a TCP/IP stack of its own, measured against Linux (tools/k3net/run.sh, ROUND K3) =="
 bash tools/k3net/run.sh > "$WORK/k3net.log" 2>&1 && K3RC=0 || K3RC=$?
-grep -E '^        (throughput|rtt|md5|retransmissions|out-of-order|sent |symbols|udp_back|body:)' "$WORK/k3net.log" | sed 's/^ */ /'
-grep -E '^K3NET: ' "$WORK/k3net.log" | sed 's/^/ /'
+show_lines -E '^        (throughput|rtt|md5|retransmissions|out-of-order|sent |symbols|udp_back|body:)' "$WORK/k3net.log" | sed 's/^ */ /'
+show_lines -E '^K3NET: ' "$WORK/k3net.log" | sed 's/^/ /'
 if [ "$K3RC" -eq 0 ]; then
     ok
 else
@@ -1361,7 +1364,7 @@ echo "== 54. the Unicode table out of the UCD and the endurance run of the colle
 #     long series and of the rescan A/B in tools/gc_soak/longrun/.
 UCDRC=0
 bash tools/ucd/build.sh --verify > "$WORK/ucd_build.log" 2>&1 || UCDRC=$?
-grep -E '^   (the table at run time|level [123]|case mappings|identical|Unicode version|the generated source)' \
+show_lines -E '^   (the table at run time|level [123]|case mappings|identical|Unicode version|the generated source)' \
     "$WORK/ucd_build.log" | cut -c1-110 | sed 's/^/ /'
 if [ "$UCDRC" -eq 0 ]; then
     FIRNLIB="$(pwd)/lib" compiler/target/release/firnc tools/ucd/probe_tables.fi \
@@ -1375,12 +1378,12 @@ SOAKRC=0
 SOAK_SEC=${TEST_SOAK_SEC:-90} SOAK_LEAK_SEC=${TEST_SOAK_LEAK_SEC:-30} \
     SOAK_SAMPLE_MS=1000 SOAK_MIN_MS=1000000000 \
     bash tools/gc_soak/run.sh > "$WORK/gc_soak.log" 2>&1 || SOAKRC=$?
-grep -E '^   (PASSED|FAILED|Counter-check|Overhead)|^     (duration|rounds|heap/live 2nd|pause per window|PASSED|FAILED)|^     throughput' \
+show_lines -E '^   (PASSED|FAILED|Counter-check|Overhead)|^     (duration|rounds|heap/live 2nd|pause per window|PASSED|FAILED)|^     throughput' \
     "$WORK/gc_soak.log" | cut -c1-110 | sed 's/^/ /'
 GCCRC=0
 bash tools/gc_certus/run.sh > "$WORK/gc_certus.log" 2>&1 || GCCRC=$?
 bash tools/gc_meas/check.sh >> "$WORK/gc_certus.log" 2>&1 || GCCRC=$?
-grep -E '^   (gc_certus|FAIL|COMPILE-FAIL)' "$WORK/gc_certus.log" | cut -c1-110 | sed 's/^/ /'
+show_lines -E '^   (gc_certus|FAIL|COMPILE-FAIL)' "$WORK/gc_certus.log" | cut -c1-110 | sed 's/^/ /'
 if [ "$UCDRC" -eq 0 ] && [ "$SOAKRC" -eq 0 ] && [ "$GCCRC" -eq 0 ]; then
     ok
 else
@@ -1391,7 +1394,7 @@ echo "== 59. the official html5lib tests, the DOM and the style tree (tools/domb
 # The number 59 is fixed for this round; 53 to 58 belong to the rounds that
 # were running next to it.
 bash tools/domb1/run.sh > "$WORK/domb1.log" 2>&1 && B1RC=0 || B1RC=$?
-grep -E '^   (tree construction|DOM and style)|^B1: ' "$WORK/domb1.log" | sed 's/^/ /'
+show_lines -E '^   (tree construction|DOM and style)|^B1: ' "$WORK/domb1.log" | sed 's/^/ /'
 if [ "$B1RC" -eq 0 ]; then
     ok
 else
@@ -1420,9 +1423,9 @@ echo "== 61. LAYOUT against the official Web Platform Tests (tools/layoutb2/run.
 # Only the intrinsic widths survive a reflow -- they are the one thing the
 # window width cannot change.
 bash tools/layoutb2/run.sh > "$WORK/layoutb2.log" 2>&1 && B2RC=0 || B2RC=$?
-grep -E '^   (b2|vertical|grid|script|all but script|corpus B2|reflow) ' \
+show_lines -E '^   (b2|vertical|grid|script|all but script|corpus B2|reflow) ' \
     "$WORK/layoutb2.log" | sed 's/^/ /'
-grep -E '^REFLOW: |^B2 OK: ' "$WORK/layoutb2.log" | sed 's/^/ /'
+show_lines -E '^REFLOW: |^B2 OK: ' "$WORK/layoutb2.log" | sed 's/^/ /'
 if [ "$B2RC" -eq 0 ]; then
     ok
 else
@@ -1459,9 +1462,9 @@ echo "== 62. PAINTING against the official reference tests (tools/paintb3/run.sh
 # That is the lesson of round K7B in the kernel, where a screen was 87 per
 # cent correct and every single letter was missing.
 bash tools/paintb3/run.sh > "$WORK/paintb3.log" 2>&1 && B3RC=0 || B3RC=$?
-grep -E '^   (font |metrics |glyphs drawn|encoder |decoder |corpus |passed |vacuous |failed |reference tests|glyphs: |time/page|1\. ink|2\. shrink|the same with)' \
+show_lines -E '^   (font |metrics |glyphs drawn|encoder |decoder |corpus |passed |vacuous |failed |reference tests|glyphs: |time/page|1\. ink|2\. shrink|the same with)' \
     "$WORK/paintb3.log" | sed 's/^/ /'
-grep -E '^(B3 OK|CASES|PNG|TEXTFIT): ' "$WORK/paintb3.log" | sed 's/^/ /'
+show_lines -E '^(B3 OK|CASES|PNG|TEXTFIT): ' "$WORK/paintb3.log" | sed 's/^/ /'
 if [ "$B3RC" -eq 0 ]; then
     ok
 else
@@ -1504,9 +1507,9 @@ echo "== 63. THE PAGE COMES ALIVE: scripts, invalidation and HTTP (ROUND B4) =="
 #   * `https://` is REFUSED, by name, twice -- typed in and reached
 #     through a redirect. TLS is not in this round and is not faked.
 bash tools/liveb4/run.sh > "$WORK/liveb4.log" 2>&1 && B4RC=0 || B4RC=$?
-grep -E '^   (url |http dates|Set-Cookie|Cookie header|http rules|persistent|jar / cache|keep-alive|script order|counter-check|own cases|document:|elements styled|nodes visited|boxes laid|microseconds|layout walls|boxes whose|files |subtests|wpt_|own_|http_|narrow_|layout after)' \
+show_lines -E '^   (url |http dates|Set-Cookie|Cookie header|http rules|persistent|jar / cache|keep-alive|script order|counter-check|own cases|document:|elements styled|nodes visited|boxes laid|microseconds|layout walls|boxes whose|files |subtests|wpt_|own_|http_|narrow_|layout after)' \
     "$WORK/liveb4.log" | sed 's/^/ /'
-grep -E '^(B4 OK|B4-WPT|URL OK|COOKIE OK|HTTP OK|SCRIPTS OK|CASES OK|INVALIDATE OK): ' \
+show_lines -E '^(B4 OK|B4-WPT|URL OK|COOKIE OK|HTTP OK|SCRIPTS OK|CASES OK|INVALIDATE OK): ' \
     "$WORK/liveb4.log" | sed 's/^/ /'
 if [ "$B4RC" -eq 0 ]; then
     ok
@@ -1537,7 +1540,7 @@ echo "== 65. the libraries OpenPlan asked for, against other implementations (to
 # archives, and poppler/pypdf for text, fonts, links, bookmarks, layers and
 # the rendered pixels of a PDF.
 bash tools/libmvp/run.sh > "$WORK/libmvp.log" 2>&1 && LMRC=0 || LMRC=$?
-grep -E '^(time|zip|pdf|regex|i18n|jpeg|png|webp|gif|fuzz|print|clipboard|twowin):|^LIBMVP' "$WORK/libmvp.log" | sed 's/^/ /'
+show_lines -E '^(time|zip|pdf|regex|i18n|jpeg|png|webp|gif|fuzz|print|clipboard|twowin):|^LIBMVP' "$WORK/libmvp.log" | sed 's/^/ /'
 if [ "$LMRC" -eq 0 ]; then
     ok
 else
@@ -1549,7 +1552,7 @@ echo "== 66. TLS 1.3 client AND server, ECDSA signing (tools/tls/run.sh, round N
 # Against Python's cryptography, openssl s_server/s_client, curl and
 # Python's ssl -- with the refusals counted as counter-checks.
 bash tools/tls/run.sh > "$WORK/tls.log" 2>&1 && TLSRC=0 || TLSRC=$?
-grep -E '^(CRYPTO|CERT|TLS|P256|TLS SERVER) ' "$WORK/tls.log" | sed 's/^/   /'
+show_lines -E '^(CRYPTO|CERT|TLS|P256|TLS SERVER) ' "$WORK/tls.log" | sed 's/^/   /'
 if [ "$TLSRC" -eq 0 ]; then
     ok
 else
@@ -1559,7 +1562,7 @@ fi
 
 echo "== 67. HTTP/1.1 server, WebSocket (Autobahn), SSE, pairing (tools/http/run.sh, round NET-REMOTE) =="
 bash tools/http/run.sh > "$WORK/http.log" 2>&1 && HTRC=0 || HTRC=$?
-grep -E '^(HTTP|WS CLIENT|AUTOBAHN) |Autobahn' "$WORK/http.log" | sed 's/^/   /'
+show_lines -E '^(HTTP|WS CLIENT|AUTOBAHN) |Autobahn' "$WORK/http.log" | sed 's/^/   /'
 if [ "$HTRC" -eq 0 ]; then
     ok
 else
@@ -1569,9 +1572,9 @@ fi
 
 echo "== 68. input (uinput in a VM with the real kernel) and examples/phone_remote end to end (round NET-REMOTE) =="
 bash tools/input/run.sh > "$WORK/input.log" 2>&1 && INRC=0 || INRC=$?
-grep -E '^(INPUT|SKIP)|events compared' "$WORK/input.log" | sed 's/^/   /'
+show_lines -E '^(INPUT|SKIP)|events compared' "$WORK/input.log" | sed 's/^/   /'
 bash tools/phone_remote/run.sh > "$WORK/phone_remote.log" 2>&1 && PRRC2=0 || PRRC2=$?
-grep -E 'PHONE REMOTE|SKIP|builds' "$WORK/phone_remote.log" | sed 's/^/   /'
+show_lines -E 'PHONE REMOTE|SKIP|builds' "$WORK/phone_remote.log" | sed 's/^/   /'
 if [ "$INRC" -eq 0 ] && [ "$PRRC2" -eq 0 ]; then
     ok
 else
@@ -1682,7 +1685,7 @@ echo "== 75. DNS resolver and https by name (tools/dns/run.sh, round DNS) =="
 # name, other CA) and against piston-meta.mojang.com / api.modrinth.com; then
 # the Windows build under Wine. tests/2090 and tests/2091 are in section 3.
 bash tools/dns/run.sh > "$WORK/dns.log" 2>&1 && DNRC=0 || DNRC=$?
-grep -E '^DNS |SKIP' "$WORK/dns.log" | sed 's/^/   /'
+show_lines -E '^DNS |SKIP' "$WORK/dns.log" | sed 's/^/   /'
 if [ "$DNRC" -eq 0 ]; then
     ok
 else
@@ -1694,7 +1697,7 @@ echo "== 75b. authoritative DNS server (tools/dnsd/run.sh, lib/net/dnsd*.fi) =="
 # tests/5070 (wire format) and tests/5071 (real sockets) are in section 3. Here: the finished
 # program in three build stages, raw UDP/TCP octets decoded by check.py and by dig.
 if bash tools/dnsd/run.sh > "$WORK/dnsd.log" 2>&1; then
-    grep -E '^DNSD ' "$WORK/dnsd.log" | head -1 | sed 's/^/   /'
+    show_lines -E '^DNSD ' "$WORK/dnsd.log" | head -1 | sed 's/^/   /'
     ok
 else
     bad "tools/dnsd/run.sh failed (see .test-work/dnsd.log)"
@@ -1770,10 +1773,10 @@ if [ "${PACK_WINE:-0}" = "1" ]; then
 fi
 if [ "$PKRC" -eq 0 ]; then
     ok
-    grep -E '^(pack checks:|windows.sh:|SKIP)' "$WORK"/pack*.log | sed 's/^/   /'
+    show_lines -E '^(pack checks:|windows.sh:|SKIP)' "$WORK"/pack*.log | sed 's/^/   /'
 else
     bad "tools/pack/test failed (see .test-work/pack*.log)"
-    grep -E 'FAIL' "$WORK"/pack*.log | head -12 | sed 's/^/   /'
+    show_lines -E 'FAIL' "$WORK"/pack*.log | head -12 | sed 's/^/   /'
 fi
 
 echo "== 79. UI extras: QR codes against qrcodegen / python-qrcode / ZXing-C++, and the human texts against ICU (tools/qr/, tools/uiextras/) =="
@@ -1790,10 +1793,10 @@ sh tools/qr/run.sh > "$WORK/qr_run.log" 2>&1 || UXRC=1
 sh tools/uiextras/run.sh > "$WORK/uiextras_run.log" 2>&1 || UXRC=1
 if [ "$UXRC" -eq 0 ]; then
     ok
-    grep -E '^(cases|human:|total|QR PASSED|UIEXTRAS PASSED|  SKIP)' "$WORK/qr_run.log" "$WORK/uiextras_run.log" | sed 's/^/   /'
+    show_lines -E '^(cases|human:|total|QR PASSED|UIEXTRAS PASSED|  SKIP)' "$WORK/qr_run.log" "$WORK/uiextras_run.log" | sed 's/^/   /'
 else
     bad "tools/qr or tools/uiextras failed (see .test-work/qr_run.log, uiextras_run.log)"
-    grep -E 'FAIL|DIFF|Traceback|Error' "$WORK/qr_run.log" "$WORK/uiextras_run.log" | head -12 | sed 's/^/   /'
+    show_lines -E 'FAIL|DIFF|Traceback|Error' "$WORK/qr_run.log" "$WORK/uiextras_run.log" | head -12 | sed 's/^/   /'
 fi
 
 echo "== 80. downloads and sign-in: net.download, auth.jose/oauth/msa, appkit.fleitec_login (tools/download/, tools/oauth/) =="
@@ -1807,7 +1810,7 @@ echo "== 80. downloads and sign-in: net.download, auth.jose/oauth/msa, appkit.fl
 #                          (+ the real hosts with bogus credentials when there is a route); Wine
 bash tools/download/run.sh > "$WORK/download.log" 2>&1 && DLRC=0 || DLRC=$?
 bash tools/oauth/run.sh > "$WORK/oauth.log" 2>&1 && OARC=0 || OARC=$?
-grep -E 'passed|SKIP|windows' "$WORK/download.log" "$WORK/oauth.log" | sed 's/^[^:]*://; s/^/   /'
+show_lines -E 'passed|SKIP|windows' "$WORK/download.log" "$WORK/oauth.log" | sed 's/^[^:]*://; s/^/   /'
 if [ "$DLRC" -eq 0 ] && [ "$OARC" -eq 0 ]; then
     ok
 else
@@ -1825,10 +1828,10 @@ echo "== 81. compression: zstd, xz/LZMA2, Brotli, bzip2, LZ4, gzip against libzs
 bash tools/compress/run.sh > "$WORK/compress.log" 2>&1 && CMPRC=0 || CMPRC=$?
 if [ "$CMPRC" -eq 0 ]; then
     ok
-    grep -E '^(checks:|http checks:|   SKIP)' "$WORK/compress.log" | sed 's/^/   /'
+    show_lines -E '^(checks:|http checks:|   SKIP)' "$WORK/compress.log" | sed 's/^/   /'
 else
     bad "tools/compress/run.sh failed (see .test-work/compress.log)"
-    grep -E 'FAIL|Traceback|Error' "$WORK/compress.log" | head -12 | sed 's/^/   /'
+    show_lines -E 'FAIL|Traceback|Error' "$WORK/compress.log" | head -12 | sed 's/^/   /'
 fi
 
 echo "== 82. the embedded database against SQLite (tools/db/run.sh, lib/db, docs/DB.md) =="
@@ -1837,7 +1840,7 @@ echo "== 82. the embedded database against SQLite (tools/db/run.sh, lib/db, docs
 # 1,500 random statements, a process killed at every commit event, SQLite and lib/db processes on one file, 1,500
 # damaged files; then the same programs on x86_64-windows under Wine. tools/db/winkit.sh packs it for a real Windows PC.
 bash tools/db/run.sh > "$WORK/db.log" 2>&1 && DBRC=0 || DBRC=$?
-grep -E 'differences|ALL OK|damaged files|SKIP|crash points|kills' "$WORK/db.log" | sed 's/^/   /' | head -20
+show_lines -E 'differences|ALL OK|damaged files|SKIP|crash points|kills' "$WORK/db.log" | sed 's/^/   /' | head -20
 if [ "$DBRC" -eq 0 ]; then
     ok
 else
@@ -1862,10 +1865,10 @@ else
 fi
 if [ "$DKRC" -eq 0 ]; then
     ok
-    grep -E '^(  SKIP|desktop:)' "$WORK/desktop.log" | sed 's/^/   /'
+    show_lines -E '^(  SKIP|desktop:)' "$WORK/desktop.log" | sed 's/^/   /'
 else
     bad "tools/desktop/run.sh failed (see .test-work/desktop.log)"
-    grep -E 'FAIL' "$WORK/desktop.log" | head -12 | sed 's/^/   /'
+    show_lines -E 'FAIL' "$WORK/desktop.log" | head -12 | sed 's/^/   /'
 fi
 
 echo "== 100. the block cache of rt.heap_alloc, counted at the kernel's door (tools/rtcache/run.sh, OpenPlan r66) =="
@@ -1876,10 +1879,10 @@ echo "== 100. the block cache of rt.heap_alloc, counted at the kernel's door (to
 bash tools/rtcache/run.sh > "$WORK/rtcache.log" 2>&1 && RCRC=0 || RCRC=$?
 if [ "$RCRC" -eq 0 ]; then
     ok
-    grep -E '^   ' "$WORK/rtcache.log" | sed 's/^/ /'
+    show_lines -E '^   ' "$WORK/rtcache.log" | sed 's/^/ /'
 else
     bad "tools/rtcache/run.sh failed (see .test-work/rtcache.log)"
-    grep -E 'FAIL|error' "$WORK/rtcache.log" | head -8 | sed 's/^/   /'
+    show_lines -E 'FAIL|error' "$WORK/rtcache.log" | head -8 | sed 's/^/   /'
 fi
 
 echo "== 101. std.testkit end to end: firnc --test over assertions, script style, assert in main (tools/testkit/run.sh, r311) =="
@@ -1905,7 +1908,7 @@ echo "== 113. std.csv against Python's csv module, and a fuzz run (tools/csv_cro
 bash tools/csv_cross/run.sh > "$WORK/csv_cross.log" 2>&1 && CSVRC=0 || CSVRC=$?
 if [ "$CSVRC" -eq 0 ]; then
     ok
-    grep -E '^csv_cross:|counter-check' "$WORK/csv_cross.log" | sed 's/^/   /'
+    show_lines -E '^csv_cross:|counter-check' "$WORK/csv_cross.log" | sed 's/^/   /'
 else
     bad "tools/csv_cross/run.sh failed (see .test-work/csv_cross.log)"
     grep -E 'FAIL|DIFF|differ' "$WORK/csv_cross.log" | head -12 | sed 's/^/   /' || true
@@ -1920,7 +1923,7 @@ echo "== 102. std.fsx against Python and cp: 500 random trees, 150 files, 6000 p
 bash tools/fsx_cross/run.sh > "$WORK/fsx_cross.log" 2>&1 && FXRC=0 || FXRC=$?
 if [ "$FXRC" -eq 0 ]; then
     ok
-    grep -E '^(selftest|trees|files|paths|fnmatch|fsx_cross: seed)' "$WORK/fsx_cross.log" | sed 's/^/   /'
+    show_lines -E '^(selftest|trees|files|paths|fnmatch|fsx_cross: seed)' "$WORK/fsx_cross.log" | sed 's/^/   /'
 else
     bad "tools/fsx_cross/run.sh failed (see .test-work/fsx_cross.log)"
     grep -E 'MISMATCH|FAIL|Traceback' "$WORK/fsx_cross.log" | head -10 | sed 's/^/   /' || true
@@ -1935,7 +1938,7 @@ echo "== 114. std.glob against Python's glob and fnmatch modules (tools/glob_cro
 bash tools/glob_cross/run.sh > "$WORK/glob_cross.log" 2>&1 && GLRC=0 || GLRC=$?
 if [ "$GLRC" -eq 0 ]; then
     ok
-    grep -E '^glob_cross:|counter-check' "$WORK/glob_cross.log" | sed 's/^/   /'
+    show_lines -E '^glob_cross:|counter-check' "$WORK/glob_cross.log" | sed 's/^/   /'
 else
     bad "tools/glob_cross/run.sh failed (see .test-work/glob_cross.log)"
     grep -E 'FAIL|DIFF|differ' "$WORK/glob_cross.log" | head -12 | sed 's/^/   /' || true
@@ -1949,10 +1952,10 @@ echo "== 115. std.stats against Python (tools/stats_cross/run.sh, SKRIPT-LIBS r3
 FIRNC="$FIRNC" bash tools/stats_cross/run.sh > "$WORK/stats_cross.log" 2>&1 && SCRC=0 || SCRC=$?
 if [ "$SCRC" -eq 0 ]; then
     ok
-    grep -E '^  (max ulp overall|percentile vs|cases above|compared values|histogram:)' "$WORK/stats_cross.log" | sed 's/^/ /'
+    show_lines -E '^  (max ulp overall|percentile vs|cases above|compared values|histogram:)' "$WORK/stats_cross.log" | sed 's/^/ /'
 else
     bad "tools/stats_cross/run.sh failed (see .test-work/stats_cross.log)"
-    grep -E 'FAIL|mismatch|MISMATCH' "$WORK/stats_cross.log" | head -8 | sed 's/^/   /'
+    show_lines -E 'FAIL|mismatch|MISMATCH' "$WORK/stats_cross.log" | head -8 | sed 's/^/   /'
 fi
 
 echo "== 116. json_write_opts against Python's json.dumps (tools/jsonsort_cross/run.sh, SKRIPT-LIBS r315) =="
@@ -1963,10 +1966,10 @@ echo "== 116. json_write_opts against Python's json.dumps (tools/jsonsort_cross/
 FIRNC="$FIRNC" bash tools/jsonsort_cross/run.sh > "$WORK/jsonsort_cross.log" 2>&1 && JSRC=0 || JSRC=$?
 if [ "$JSRC" -eq 0 ]; then
     ok
-    grep -E '^  (jsonsort cross-check|content|mismatches|writer fuzz \[release-fast\])' "$WORK/jsonsort_cross.log" | sed 's/^/ /'
+    show_lines -E '^  (jsonsort cross-check|content|mismatches|writer fuzz \[release-fast\])' "$WORK/jsonsort_cross.log" | sed 's/^/ /'
 else
     bad "tools/jsonsort_cross/run.sh failed (see .test-work/jsonsort_cross.log)"
-    grep -E 'FAIL|MISMATCH' "$WORK/jsonsort_cross.log" | head -8 | sed 's/^/   /'
+    show_lines -E 'FAIL|MISMATCH' "$WORK/jsonsort_cross.log" | head -8 | sed 's/^/   /'
 fi
 
 echo "== 117. firn-run: scripts with a #! line, the executable cache (tools/script_port/test_firn_run.sh, r316) =="
@@ -1990,7 +1993,7 @@ echo "== 119. tuples in BOTH compilers (tools/tuples/run.sh, GAPS B5) =="
 FIRNC="$FIRNC" bash tools/tuples/run.sh > "$WORK/tuples.log" 2>&1 && TURC=0 || TURC=$?
 if [ "$TURC" -eq 0 ]; then
     ok
-    grep -E '^  tuples: ' "$WORK/tuples.log" | sed 's/^/ /'
+    show_lines -E '^  tuples: ' "$WORK/tuples.log" | sed 's/^/ /'
 else
     bad "tools/tuples/run.sh failed (see .test-work/tuples.log)"
     grep -E 'DIFFERENT|WRONG|FAILED' "$WORK/tuples.log" | head -12 | sed 's/^/   /' || true
@@ -2003,7 +2006,7 @@ echo "== 118. type aliases in BOTH compilers (tools/typealias/run.sh, GAPS B14) 
 FIRNC="$FIRNC" bash tools/typealias/run.sh > "$WORK/typealias.log" 2>&1 && TARC=0 || TARC=$?
 if [ "$TARC" -eq 0 ]; then
     ok
-    grep -E '^  typealias: ' "$WORK/typealias.log" | sed 's/^/ /'
+    show_lines -E '^  typealias: ' "$WORK/typealias.log" | sed 's/^/ /'
 else
     bad "tools/typealias/run.sh failed (see .test-work/typealias.log)"
     grep -E 'DIFFERENT|WRONG|FAILED' "$WORK/typealias.log" | head -12 | sed 's/^/   /' || true
@@ -2018,7 +2021,7 @@ echo "== 111. regex lookaround against Python's re, and the measured worst case 
 FIRNC="$FIRNC" bash tools/regex_look/run.sh > "$WORK/regex_look.log" 2>&1 && RLRC=0 || RLRC=$?
 if [ "$RLRC" -eq 0 ]; then
     ok
-    grep -E '^  regex: ' "$WORK/regex_look.log" | sed 's/^/ /'
+    show_lines -E '^  regex: ' "$WORK/regex_look.log" | sed 's/^/ /'
 else
     bad "tools/regex_look/run.sh failed (see .test-work/regex_look.log)"
     grep -E 'FAIL|DIFF|TOO FAST' "$WORK/regex_look.log" | head -12 | sed 's/^/   /' || true
@@ -2034,7 +2037,7 @@ echo "== 110. std.xml against Python's expat / xml.etree, mutated documents and 
 FIRNC="$FIRNC" bash tools/xml_cross/run.sh > "$WORK/xml_cross.log" 2>&1 && XMRC=0 || XMRC=$?
 if [ "$XMRC" -eq 0 ]; then
     ok
-    grep -E '^  xml: ' "$WORK/xml_cross.log" | sed 's/^/ /'
+    show_lines -E '^  xml: ' "$WORK/xml_cross.log" | sed 's/^/ /'
 else
     bad "tools/xml_cross/run.sh failed (see .test-work/xml_cross.log)"
     grep -E 'FAIL|differs|DIFF' "$WORK/xml_cross.log" | head -12 | sed 's/^/   /' || true
@@ -2047,7 +2050,7 @@ echo "== 118. std.dynlib: dlopen/dlsym on Linux, LoadLibrary + the Win64 call ga
 FIRNC="$FIRNC" bash tools/ffi/run.sh > "$WORK/ffi.log" 2>&1 && FFRC=0 || FFRC=$?
 if [ "$FFRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)' "$WORK/ffi.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)' "$WORK/ffi.log" | sed 's/^/ /'
 else
     bad "tools/ffi/run.sh failed (see .test-work/ffi.log)"
     grep -E 'FAIL' "$WORK/ffi.log" | head -12 | sed 's/^/   /' || true
@@ -2060,7 +2063,7 @@ echo "== 119. OpenGL 3.3 voxel back end (lib/gpu/gl_mc.fi) against the CPU raste
 FIRNC="$FIRNC" bash tools/gpu/run.sh > "$WORK/gpu.log" 2>&1 && GPRC=0 || GPRC=$?
 if [ "$GPRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)|metric' "$WORK/gpu.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)|metric' "$WORK/gpu.log" | sed 's/^/ /'
 else
     bad "tools/gpu/run.sh failed (see .test-work/gpu.log)"
     grep -E 'FAIL|scene .*FAIL' "$WORK/gpu.log" | head -12 | sed 's/^/   /' || true
@@ -2071,7 +2074,7 @@ echo "== 126. Vulkan 1.0 layer (lib/gpu/vk.fi): loader via dynlib, offscreen tri
 FIRNC="$FIRNC" bash tools/gpu/vk/run.sh > "$WORK/vk.log" 2>&1 && VKRC=0 || VKRC=$?
 if [ "$VKRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)|metric' "$WORK/vk.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)|metric' "$WORK/vk.log" | sed 's/^/ /'
 else
     bad "tools/gpu/vk/run.sh failed (see .test-work/vk.log)"
     grep -E 'FAIL' "$WORK/vk.log" | head -12 | sed 's/^/   /' || true
@@ -2081,7 +2084,7 @@ echo "== 126b. Vulkan compute kernels written from Firn (tools/gpu/compute/run.s
 FIRNC="$FIRNC" bash tools/gpu/compute/run.sh > "$WORK/gpu_compute.log" 2>&1 && VCRC=0 || VCRC=$?
 if [ "$VCRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)' "$WORK/gpu_compute.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)' "$WORK/gpu_compute.log" | sed 's/^/ /'
 else
     bad "tools/gpu/compute/run.sh failed (see .test-work/gpu_compute.log)"
     grep -E 'FAIL|error' "$WORK/gpu_compute.log" | head -12 | sed 's/^/   /' || true
@@ -2093,7 +2096,7 @@ echo "== 128. fUi window host over a GL window: present hook (lib/plat/fuiwin.fi
 FIRNC="$FIRNC" bash tools/gpu/fuigl/run.sh > "$WORK/fuigl.log" 2>&1 && FGRC=0 || FGRC=$?
 if [ "$FGRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)|metric' "$WORK/fuigl.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)|metric' "$WORK/fuigl.log" | sed 's/^/ /'
 else
     bad "tools/gpu/fuigl/run.sh failed (see .test-work/fuigl.log)"
     grep -E 'FAIL' "$WORK/fuigl.log" | head -12 | sed 's/^/   /' || true
@@ -2103,7 +2106,7 @@ echo "== 129. EWMH under a real window manager (openbox on Xvfb): _NET_WM_STATE_
 FIRNC="$FIRNC" bash tools/gpu/win/wm_run.sh > "$WORK/wmprobe.log" 2>&1 && WMRC=0 || WMRC=$?
 if [ "$WMRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)|window manager' "$WORK/wmprobe.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)|window manager' "$WORK/wmprobe.log" | sed 's/^/ /'
 else
     bad "tools/gpu/win/wm_run.sh failed (see .test-work/wmprobe.log)"
     grep -E 'FAIL' "$WORK/wmprobe.log" | head -12 | sed 's/^/   /' || true
@@ -2114,7 +2117,7 @@ echo "== 131. WebGL2 back end (lib/gpu/glweb.fi) in headless Chromium: same mc_b
 FIRNC="$FIRNC" bash tools/gpu/web/run.sh > "$WORK/webgl2.log" 2>&1 && WGRC=0 || WGRC=$?
 if [ "$WGRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)|RESULT|canvas vs native' "$WORK/webgl2.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)|RESULT|canvas vs native' "$WORK/webgl2.log" | sed 's/^/ /'
 else
     bad "tools/gpu/web/run.sh failed (see .test-work/webgl2.log)"
     grep -E 'FAIL' "$WORK/webgl2.log" | head -12 | sed 's/^/   /' || true
@@ -2125,7 +2128,7 @@ echo "== 133. WebGL2 scene layer (lib/gpu/glweb_scene.fi: sky, tint, entity inst
 FIRNC="$FIRNC" bash tools/gpu/web/run_scene.sh > "$WORK/webgl2scene.log" 2>&1 && WSRC=0 || WSRC=$?
 if [ "$WSRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)|RESULT|canvas vs native' "$WORK/webgl2scene.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)|RESULT|canvas vs native' "$WORK/webgl2scene.log" | sed 's/^/ /'
 else
     bad "tools/gpu/web/run_scene.sh failed (see .test-work/webgl2scene.log)"
     grep -E 'FAIL' "$WORK/webgl2scene.log" | head -12 | sed 's/^/   /' || true
@@ -2136,7 +2139,7 @@ echo "== 132. GL scene layer (lib/gpu/gl_scene.fi: sky, tint, entity instancing 
 FIRNC="$FIRNC" bash tools/gpu/mc/run.sh > "$WORK/glscene.log" 2>&1 && GSRC=0 || GSRC=$?
 if [ "$GSRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)' "$WORK/glscene.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)' "$WORK/glscene.log" | sed 's/^/ /'
 else
     bad "tools/gpu/mc/run.sh failed (see .test-work/glscene.log)"
     grep -E 'FAIL' "$WORK/glscene.log" | head -12 | sed 's/^/   /' || true
@@ -2146,7 +2149,7 @@ echo "== 134. Graphics stack way E: Firn .so with C ABI (dlopen from C + ctypes)
 FIRNC="$FIRNC" bash tools/stack_e/run.sh > "$WORK/stack_e.log" 2>&1 && SERC=0 || SERC=$?
 if [ "$SERC" -eq 0 ]; then
     ok
-    grep -E '^(ok|C host|Python host|known gap|metric|  metric)' "$WORK/stack_e.log" | sort -u | head -12 | sed 's/^/ /'
+    show_lines -E '^(ok|C host|Python host|known gap|metric|  metric)' "$WORK/stack_e.log" | sort -u | head -12 | sed 's/^/ /'
 else
     bad "tools/stack_e/run.sh failed (see .test-work/stack_e.log)"
     grep -E 'FAIL' "$WORK/stack_e.log" | head -12 | sed 's/^/   /' || true
@@ -2156,7 +2159,7 @@ echo "== 135. Font fallback chain + CBDT/CBLC bitmap emoji + grapheme clusters (
 FIRNC="$FIRNC" bash tools/fontfb/run.sh > "$WORK/fontfb.log" 2>&1 && FFRC=0 || FFRC=$?
 if [ "$FFRC" -eq 0 ]; then
     ok
-    grep -E '^(RESULT|  (A|B|C|D|E|GraphemeBreakTest|random))' "$WORK/fontfb.log" | head -14 | sed 's/^/ /'
+    show_lines -E '^(RESULT|  (A|B|C|D|E|GraphemeBreakTest|random))' "$WORK/fontfb.log" | head -14 | sed 's/^/ /'
     grep -E 'SKIP' "$WORK/fontfb.log" | head -3 | sed 's/^/ /' || true
 else
     bad "tools/fontfb/run.sh failed (see .test-work/fontfb.log)"
@@ -2169,7 +2172,7 @@ echo "== 125. GL 3.3 core window: X11 (EGL on the Firn window's XID + GLX fallba
 FIRNC="$FIRNC" bash tools/gpu/win/run.sh > "$WORK/glwindow.log" 2>&1 && GWRC=0 || GWRC=$?
 if [ "$GWRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)|metric' "$WORK/glwindow.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)|metric' "$WORK/glwindow.log" | sed 's/^/ /'
 else
     bad "tools/gpu/win/run.sh failed (see .test-work/glwindow.log)"
     grep -E 'FAIL' "$WORK/glwindow.log" | head -12 | sed 's/^/   /' || true
@@ -2180,7 +2183,7 @@ echo "== 127. lib/input gamepads (evdev/joydev/XInput, SDL mapping, deadzone, ho
 FIRNC="$FIRNC" bash tools/input/pad_run.sh > "$WORK/pad.log" 2>&1 && PADRC=0 || PADRC=$?
 if [ "$PADRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)' "$WORK/pad.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)' "$WORK/pad.log" | sed 's/^/ /'
 else
     bad "tools/input/pad_run.sh failed (see .test-work/pad.log)"
     grep -E 'FAIL' "$WORK/pad.log" | head -12 | sed 's/^/   /' || true
@@ -2190,7 +2193,7 @@ echo "== 130. lib/input text input / IME: pre-edit + commit events, dead keys + 
 FIRNC="$FIRNC" bash tools/input/text_run.sh > "$WORK/textinput.log" 2>&1 && TXTRC=0 || TXTRC=$?
 if [ "$TXTRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)' "$WORK/textinput.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)' "$WORK/textinput.log" | sed 's/^/ /'
 else
     bad "tools/input/text_run.sh failed (see .test-work/textinput.log)"
     grep -E 'FAIL' "$WORK/textinput.log" | head -12 | sed 's/^/   /' || true
@@ -2200,7 +2203,7 @@ echo "== 137. Net: async.loop EV_RDHUP/EV_ET vs Python select.epoll/poll, IPv6 D
 FIRNC="$FIRNC" bash tools/net/gate_run.sh > "$WORK/net137.log" 2>&1 && N137RC=0 || N137RC=$?
 if [ "$N137RC" -eq 0 ]; then
     ok
-    grep -E '^ +(ok|SKIP)' "$WORK/net137.log" | sed 's/^/ /'
+    show_lines -E '^ +(ok|SKIP)' "$WORK/net137.log" | sed 's/^/ /'
 else
     bad "tools/net/gate_run.sh failed (see .test-work/net137.log)"
     grep -E 'FAIL' "$WORK/net137.log" | head -12 | sed 's/^/   /' || true
@@ -2210,7 +2213,7 @@ echo "== 136. fUi window text input through the platform input method (apphost w
 FIRNC="$FIRNC" bash tools/input/apphost_run.sh > "$WORK/apphost_ime.log" 2>&1 && AIMRC=0 || AIMRC=$?
 if [ "$AIMRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)' "$WORK/apphost_ime.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)' "$WORK/apphost_ime.log" | sed 's/^/ /'
 else
     bad "tools/input/apphost_run.sh failed (see .test-work/apphost_ime.log)"
     grep -E 'FAIL' "$WORK/apphost_ime.log" | head -12 | sed 's/^/   /' || true
@@ -2220,7 +2223,7 @@ echo "== 124. lib/input: raw keys / mouse state machine, relative mouse grab (X1
 FIRNC="$FIRNC" bash tools/input/read_run.sh > "$WORK/rawinput.log" 2>&1 && RAWINRC=0 || RAWINRC=$?
 if [ "$RAWINRC" -eq 0 ]; then
     ok
-    grep -E '^ *(ok|SKIP)' "$WORK/rawinput.log" | sed 's/^/ /'
+    show_lines -E '^ *(ok|SKIP)' "$WORK/rawinput.log" | sed 's/^/ /'
 else
     bad "tools/input/read_run.sh failed (see .test-work/rawinput.log)"
     grep -E 'FAIL' "$WORK/rawinput.log" | head -12 | sed 's/^/   /' || true
@@ -2232,7 +2235,7 @@ echo "== 122. lib/gpu building blocks: gl_ext/gl_prog/gl_tex/gl_fbo/gl_query on 
 FIRNC="$FIRNC" bash tools/gpu/ext/run.sh > "$WORK/gpuext.log" 2>&1 && GXRC=0 || GXRC=$?
 if [ "$GXRC" -eq 0 ]; then
     ok
-    grep -E '^   (ok|SKIP)|metric' "$WORK/gpuext.log" | sed 's/^/ /'
+    show_lines -E '^   (ok|SKIP)|metric' "$WORK/gpuext.log" | sed 's/^/ /'
 else
     bad "tools/gpu/ext/run.sh failed (see .test-work/gpuext.log)"
     grep -E 'FAIL' "$WORK/gpuext.log" | head -12 | sed 's/^/   /' || true
@@ -2243,7 +2246,7 @@ echo "== 121. mc_audio: Minecraft listener/sources/blocks/categories/packets on 
 FIRNC="$FIRNC" bash tools/mc/audio/run.sh > "$WORK/mcaudio.log" 2>&1 && MARC=0 || MARC=$?
 if [ "$MARC" -eq 0 ]; then
     ok
-    grep -E 'cases:|RESULT' "$WORK/mcaudio.log" | sed 's/^/ /'
+    show_lines -E 'cases:|RESULT' "$WORK/mcaudio.log" | sed 's/^/ /'
 else
     bad "tools/mc/audio/run.sh failed (see .test-work/mcaudio.log)"
     grep -E 'FAIL' "$WORK/mcaudio.log" | head -12 | sed 's/^/   /' || true
@@ -2270,7 +2273,7 @@ echo "== 138. x86-64 frame layout: callee-saved save slots 8-aligned in every fu
 FIRNC="$FIRNC" bash tools/frame/check.sh > "$WORK/frame138.log" 2>&1 && F138RC=0 || F138RC=$?
 if [ "$F138RC" -eq 0 ]; then
     ok
-    grep -E '^ +ok' "$WORK/frame138.log" | sed 's/^/ /'
+    show_lines -E '^ +ok' "$WORK/frame138.log" | sed 's/^/ /'
 else
     bad "tools/frame/check.sh failed (see .test-work/frame138.log)"
     grep -E 'FAIL|BAD|crash' "$WORK/frame138.log" | head -12 | sed 's/^/   /' || true
@@ -2297,7 +2300,7 @@ echo "== 140. TOCTOU: no compiler-invented loads on attacker-writable memory (sn
 FIRNC="$FIRNC" bash tools/toctou/check.sh > "$WORK/toctou140.log" 2>&1 && F140RC=0 || F140RC=$?
 if [ "$F140RC" -eq 0 ]; then
     ok
-    grep -E '^ +ok' "$WORK/toctou140.log" | sed 's/^/ /'
+    show_lines -E '^ +ok' "$WORK/toctou140.log" | sed 's/^/ /'
 else
     bad "tools/toctou/check.sh failed (see .test-work/toctou140.log)"
     grep -E 'FAIL' "$WORK/toctou140.log" | head -12 | sed 's/^/   /' || true
@@ -2308,7 +2311,7 @@ echo "== 141. WebGL2 context loss + restore in headless Chromium (WEBGL_lose_con
 FIRNC="$FIRNC" bash tools/gpu/web/run_loss.sh > "$WORK/webglloss141.log" 2>&1 && F141RC=0 || F141RC=$?
 if [ "$F141RC" -eq 0 ]; then
     ok
-    grep -E 'SKIP|RESULT' "$WORK/webglloss141.log" | sed 's/^/ /'
+    show_lines -E 'SKIP|RESULT' "$WORK/webglloss141.log" | sed 's/^/ /'
 else
     bad "tools/gpu/web/run_loss.sh failed (see .test-work/webglloss141.log)"
     grep -E 'FAIL' "$WORK/webglloss141.log" | head -12 | sed 's/^/   /' || true
@@ -2319,7 +2322,7 @@ echo "== 148. differential test firnc0 against firnc1 (419 generated programs: e
 FIRNC="$FIRNC" bash tools/diff_c0c1.sh > "$WORK/diff148.log" 2>&1 && F148RC=0 || F148RC=$?
 if [ "$F148RC" -eq 0 ]; then
     ok
-    grep -E '^(programs|DEVIATIONS|UNSUPPORTED)' "$WORK/diff148.log" | sed 's/^/ /'
+    show_lines -E '^(programs|DEVIATIONS|UNSUPPORTED)' "$WORK/diff148.log" | sed 's/^/ /'
 else
     bad "tools/diff_c0c1.sh failed (see .test-work/diff148.log)"
     grep -E '^DEVIATION' "$WORK/diff148.log" | head -12 | sed 's/^/   /' || true
