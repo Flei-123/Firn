@@ -18,7 +18,9 @@
 // HONEST NOTES
 //   S1 The join is a nested loop; an index or the rowid is used where a WHERE or ON
 //      condition allows (plan.fi); nothing reorders the tables.
-//   S2 ORDER BY always sorts (no use of an index for the order); GROUP BY sorts.
+//   S2 ORDER BY over a single table streams if the rowid or an index gives the order
+//      (ordscan.fi; a full scan switches to an index only with LIMIT), else it sorts.
+//      Joins, DISTINCT, aggregates and compounds always sort; GROUP BY sorts.
 //   S3 With GROUP BY or aggregates, a plain column in the select list takes its
 //      value from the FIRST row of the group (SQLite: an arbitrary row).
 //   S4 Output order without ORDER BY is the order of the scan (rowid or index order);
@@ -36,10 +38,12 @@ import db.sqlast as ax
 import db.expr as ex
 import db.rowset as rs
 import db.plan as pl
+import db.ordscan
 
 export {
     SelIter, sel_new, sel_free, sel_setup, sel_start, sel_next, sel_close, sel_ncols, sel_name,
     compile_subs, resolve_stmt, sub_hook_addr, resolve_full, sel_nout, sel_col_type_hint, sel_fixed_new, sel_fixed_add_name, sel_fixed_row, sel_col_aff,
+    sel_sorts,
 }
 
 struct Acc {
@@ -953,9 +957,29 @@ fn setup_core(it: *mut SelIter, node: i32, parent: *mut ex.Scope, tail: bool) ->
         }
         // ---- ON / USING / WHERE conjuncts per level and the access paths
         try plan_joins(it, sel)
-        (*it).materialise = (*it).has_agg || (*it).distinct || (*it).nokeys > 0
+        let ordered: bool = scan_gives_order(it)
+        (*it).materialise = (*it).has_agg || (*it).distinct || ((*it).nokeys > 0 && !ordered)
         (*it).set_up = true
         return true
+    }
+}
+
+// Materialised with sort keys: the rows are sorted before the first one is returned.
+fn sel_sorts(it: *mut SelIter) -> bool {
+    unsafe {
+        return (*it).nokeys > 0 && ((*it).materialise || (*it).ncore > 0)
+    }
+}
+
+// A plain query over one table can stream in ORDER BY order if its scan yields it.
+fn scan_gives_order(it: *mut SelIter) -> bool {
+    unsafe {
+        if (*it).nsrc != 1 || (*it).has_agg || (*it).distinct {
+            return false
+        }
+        var ob: ordscan.OrderBy = ordscan.OrderBy { ast: (*it).ast, res: rt.buf_ptr(&(*it).res) as *mut i32,
+            keys: rt.buf_ptr(&(*it).okeys) as *mut rs.SortKey, nkeys: (*it).nokeys }
+        return ordscan.order_from_scan(&(*(*it).db).schema, &(*it).src[0], &ob, (*it).limit_n >= 0)
     }
 }
 

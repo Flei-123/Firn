@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/idxbuild.fi -- fills a new index tree from its table.
+//
+// The keys are collected and sorted first and inserted in index order: inserting
+// in table order touches a random leaf per row and thrashes the page cache.
+
+import std.rt
+import db.dberr
+import db.record as rc
+import db.rowset as rs
+import db.dbcore as dc
+import db.btree as bx
+import db.expr as ex
+import db.constraintmsg as cm
+
+export { IndexSpec, build_index }
+
+// the indexed columns plus the rowid that ends every entry
+const MAX_KEY: usize = 33
+
+struct IndexSpec {
+    cols: *mut i32, // column numbers of the table, below zero for the rowid
+    ncols: usize,
+    desc: u64, // one bit per column
+    unique: bool,
+    root: u32,
+}
+
+// Number of leading table columns a row has to be decoded to.
+fn wanted_columns(t: *mut dc.Table, spec: *mut IndexSpec) -> usize {
+    unsafe {
+        var want: usize = 1
+        var i: usize = 0
+        while i < (*spec).ncols {
+            let c: i32 = *((*spec).cols + i)
+            if c >= 0 && ((c + 1) as usize) > want {
+                want = (c + 1) as usize
+            }
+            i = i + 1
+        }
+        if (*t).rowid_col >= 0 && ((*t).rowid_col as usize) >= want {
+            want = ((*t).rowid_col as usize) + 1
+        }
+        if want > (*t).ncols {
+            return (*t).ncols
+        }
+        return want
+    }
+}
+
+// Columns added after a row was written are missing from its record.
+fn apply_defaults(db: *mut dc.Db, t: *mut dc.Table, vals: *mut rc.Val, got: usize, want: usize) {
+    unsafe {
+        var j: usize = got
+        while j < want {
+            let col: *mut dc.Column = ((*t).cols as *mut dc.Column) + j
+            if (*col).dflt >= 0 {
+                var es: ex.Scope = ex.scope_new()
+                var cx: ex.Ctx = ex.ctx_new(db, &(*db).schema.ast, &(*db).temp)
+                cx.scope = &es
+                let dv: DbError!rc.Val = ex.eval(&cx, (*col).dflt)
+                *(vals + j) = dv catch rc.val_null()
+            }
+            j = j + 1
+        }
+    }
+}
+
+fn add_key(db: *mut dc.Db, t: *mut dc.Table, spec: *mut IndexSpec, cur: *mut bx.Cursor, vals: *mut rc.Val,
+    keys: *mut rs.RowSet) -> DbError!bool {
+    unsafe {
+        let want: usize = wanted_columns(t, spec)
+        let rowid: i64 = try bx.bt_rowid(&(*db).bt, cur)
+        let pl: bx.Payload = try bx.bt_payload(&(*db).bt, cur)
+        var i: usize = 0
+        while i < want {
+            *(vals + i) = rc.val_null()
+            i = i + 1
+        }
+        let got: usize = try rc.rec_decode(pl.p, pl.n, vals, want)
+        apply_defaults(db, t, vals, got, want)
+        if (*t).rowid_col >= 0 {
+            *(vals + ((*t).rowid_col as usize)) = rc.val_int(rowid)
+        }
+        var key: [rc.Val; 33] = [rc.val_null(); 33]
+        var k: usize = 0
+        while k < (*spec).ncols {
+            let c: i32 = *((*spec).cols + k)
+            if c < 0 {
+                key[k] = rc.val_int(rowid)
+            } else {
+                key[k] = *(vals + (c as usize))
+            }
+            k = k + 1
+        }
+        key[(*spec).ncols] = rc.val_int(rowid)
+        return try rs.rs_add(keys, (&key[0 as usize]) as *mut rc.Val, (*spec).ncols + 1)
+    }
+}
+
+fn collect_keys(db: *mut dc.Db, t: *mut dc.Table, spec: *mut IndexSpec, keys: *mut rs.RowSet) -> DbError!bool {
+    unsafe {
+        var vbuf: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&vbuf)
+        rt.buf_reserve(&vbuf, ((*t).ncols + 2) * 40)
+        let vals: *mut rc.Val = (rt.buf_ptr(&vbuf)) as *mut rc.Val
+        var cur: bx.Cursor = bx.cur_new((*t).root, false)
+        var ok: bool = try bx.bt_first(&(*db).bt, &cur)
+        while ok {
+            try add_key(db, t, spec, &cur, vals, keys)
+            ok = try bx.bt_next(&(*db).bt, &cur)
+        }
+        return true
+    }
+}
+
+// The order of the index tree: NULL first, then by value, descending columns reversed.
+fn sort_keys(spec: *mut IndexSpec, keys: *mut rs.RowSet) -> DbError!bool {
+    unsafe {
+        var order: [rs.SortKey; 33] = [rs.SortKey { col: 0, desc: false, nulls: 0, coll: 0 }; 33]
+        var i: usize = 0
+        while i <= (*spec).ncols {
+            order[i] = rs.SortKey { col: i, desc: (((*spec).desc >> (i as u64)) & 1) == 1, nulls: 0, coll: 0 }
+            i = i + 1
+        }
+        return try rs.rs_sort(keys, (&order[0 as usize]) as *mut rs.SortKey, (*spec).ncols + 1)
+    }
+}
+
+// True if the two entries agree in every indexed column and none of those is NULL.
+fn same_unique_key(a: *mut rc.Val, b: *mut rc.Val, ncols: usize) -> bool {
+    unsafe {
+        var i: usize = 0
+        while i < ncols {
+            if (*(a + i)).t == 0 || rc.val_compare(a + i, b + i) != 0 {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn insert_keys(db: *mut dc.Db, t: *mut dc.Table, spec: *mut IndexSpec, keys: *mut rs.RowSet) -> DbError!bool {
+    unsafe {
+        let width: usize = (*spec).ncols + 1
+        var key: [rc.Val; 33] = [rc.val_null(); 33]
+        var prev: [rc.Val; 33] = [rc.val_null(); 33]
+        let kv: *mut rc.Val = (&key[0 as usize]) as *mut rc.Val
+        let pv: *mut rc.Val = (&prev[0 as usize]) as *mut rc.Val
+        var rec: rt.Buf = rt.buf_new()
+        defer rt.buf_free(&rec)
+        var i: usize = 0
+        while i < rs.rs_count(keys) {
+            try rs.rs_get(keys, i, kv, MAX_KEY)
+            if (*spec).unique && i > 0 && same_unique_key(pv, kv, (*spec).ncols) {
+                return dberr.fail(DbError::Constraint, cm.unique_message(t, (*spec).cols, (*spec).ncols))
+            }
+            rt.buf_clear(&rec)
+            rc.rec_encode(kv, width, &rec)
+            try bx.bt_index_append(&(*db).bt, (*spec).root, rt.buf_ptr(&rec), rt.buf_len(&rec))
+            var k: usize = 0
+            while k < width {
+                prev[k] = key[k]
+                k = k + 1
+            }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn build_index(db: *mut dc.Db, t: *mut dc.Table, spec: *mut IndexSpec) -> DbError!bool {
+    var keys: rs.RowSet = rs.rs_new()
+    defer rs.rs_free(&keys)
+    try collect_keys(db, t, spec, &keys)
+    try sort_keys(spec, &keys)
+    return try insert_keys(db, t, spec, &keys)
+}

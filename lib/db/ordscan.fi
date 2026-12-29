@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/db/ordscan.fi -- can the access path deliver ORDER BY without sorting?
+//
+// The rowid orders a table walk; an index orders by its columns (after the ones an
+// equality already fixes) and then by rowid. Either may be walked backwards, but
+// every ORDER BY term has to ask for the same walking direction.
+
+import std.rt
+import db.dbcore as dc
+import db.sqlast as ax
+import db.rowset as rs
+import db.plan as pl
+
+export { OrderBy, order_from_scan }
+
+const ROWID: i32 = -1
+const NOT_A_COLUMN: i32 = -2
+const WALK_UNKNOWN: i32 = -1
+const WALK_FORWARD: i32 = 0
+const WALK_BACKWARD: i32 = 1
+const MAX_TERMS: usize = 16
+
+struct OrderBy {
+    ast: *mut ax.Ast,
+    res: *mut i32, // the expression node of every output column
+    keys: *mut rs.SortKey,
+    nkeys: usize,
+}
+
+// The table column an ORDER BY term names (ROWID for the rowid and its alias).
+fn term_column(s: *mut pl.Source, t: *mut dc.Table, ob: *mut OrderBy, k: usize) -> i32 {
+    unsafe {
+        let key: *mut rs.SortKey = (*ob).keys + k
+        let nd: *mut ax.Node = ax.ast_n((*ob).ast, *((*ob).res + (*key).col))
+        if (*nd).kind != ax.N_COL || (*nd).b != 0 || (*nd).d != 0 || (*key).coll != 0 {
+            return NOT_A_COLUMN
+        }
+        let c: i32 = (*nd).c
+        if c < 0 || c == (*s).rowid_col {
+            return ROWID
+        }
+        let col: *mut dc.Column = ((*t).cols as *mut dc.Column) + (c as usize)
+        if (*col).coll != 0 {
+            return NOT_A_COLUMN
+        }
+        return c
+    }
+}
+
+// Folds one term into the walking direction; false if it cannot be served. An entry
+// column stored descending is read descending by a forward walk, NULLs last.
+fn match_direction(key: *mut rs.SortKey, stored_desc: bool, nullable: bool, walk: *mut i32) -> bool {
+    unsafe {
+        var need: i32 = WALK_FORWARD
+        if (*key).desc != stored_desc {
+            need = WALK_BACKWARD
+        }
+        if *walk != WALK_UNKNOWN && *walk != need {
+            return false
+        }
+        *walk = need
+        // only the default placement comes out of a tree: first ascending, last descending
+        var natural: i32 = 1
+        if (*key).desc {
+            natural = 2
+        }
+        return !nullable || (*key).nulls == 0 || (*key).nulls == natural
+    }
+}
+
+fn index_position(ix: *mut dc.Index, col: i32, rowid_col: i32, from: usize, to: usize) -> bool {
+    unsafe {
+        var i: usize = from
+        while i < to {
+            var c: i32 = (*ix).cols[i]
+            if c == rowid_col {
+                c = ROWID
+            }
+            if c == col {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+// The walking direction with which `ix` (first `n_eq` columns fixed) yields the order,
+// WALK_UNKNOWN if it cannot.
+fn index_walk(s: *mut pl.Source, t: *mut dc.Table, ix: *mut dc.Index, n_eq: usize, ob: *mut OrderBy) -> i32 {
+    unsafe {
+        var walk: i32 = WALK_UNKNOWN
+        var at: usize = n_eq
+        var k: usize = 0
+        while k < (*ob).nkeys {
+            let col: i32 = term_column(s, t, ob, k)
+            let key: *mut rs.SortKey = (*ob).keys + k
+            k = k + 1
+            if col == NOT_A_COLUMN {
+                return WALK_UNKNOWN
+            }
+            if index_position(ix, col, (*s).rowid_col, 0, n_eq) {
+                // constant over the whole walk
+            } else if at < (*ix).ncols && index_position(ix, col, (*s).rowid_col, at, at + 1) {
+                let stored_desc: bool = (((*ix).desc >> (at as u64)) & 1) == 1
+                if !match_direction(key, stored_desc, col != ROWID, &walk) {
+                    return WALK_UNKNOWN
+                }
+                at = at + 1
+                if col == ROWID {
+                    break
+                }
+            } else if col == ROWID && at == (*ix).ncols {
+                if !match_direction(key, false, false, &walk) {
+                    return WALK_UNKNOWN
+                }
+                // the rowid is unique: later terms cannot change the order
+                break
+            } else {
+                return WALK_UNKNOWN
+            }
+        }
+        if walk == WALK_UNKNOWN {
+            return WALK_FORWARD
+        }
+        return walk
+    }
+}
+
+fn rowid_walk(s: *mut pl.Source, t: *mut dc.Table, ob: *mut OrderBy) -> i32 {
+    unsafe {
+        var walk: i32 = WALK_UNKNOWN
+        if term_column(s, t, ob, 0) != ROWID || !match_direction((*ob).keys, false, false, &walk) {
+            return WALK_UNKNOWN
+        }
+        return walk
+    }
+}
+
+// Without a usable WHERE: an index that is in the requested order.
+fn switch_to_index(sc: *mut dc.Schema, s: *mut pl.Source, t: *mut dc.Table, ob: *mut OrderBy) -> bool {
+    unsafe {
+        var k: usize = 0
+        while k < dc.schema_index_count(sc) {
+            let ix: *mut dc.Index = dc.index_at(sc, k)
+            if (*ix).table == (*s).tbl && !(*ix).bad {
+                let walk: i32 = index_walk(s, t, ix, 0, ob)
+                if walk != WALK_UNKNOWN {
+                    (*s).mode = pl.SCAN_INDEX
+                    (*s).index = k as i32
+                    (*s).reverse = walk == WALK_BACKWARD
+                    return true
+                }
+            }
+            k = k + 1
+        }
+        return false
+    }
+}
+
+// Adjusts the planned path of the only FROM item so that it yields rows in ORDER BY
+// order. `limited`: the query has a LIMIT, which makes walking a whole index instead
+// of sorting worthwhile. False: the caller has to sort.
+fn order_from_scan(sc: *mut dc.Schema, s: *mut pl.Source, ob: *mut OrderBy, limited: bool) -> bool {
+    unsafe {
+        if (*s).tbl < 0 || (*s).mode == pl.SCAN_SUB || (*ob).nkeys == 0 || (*ob).nkeys > MAX_TERMS {
+            return false
+        }
+        if (*s).mode == pl.SCAN_ROWID_EQ || (*s).mode == pl.SCAN_NONE {
+            return true // at most one row
+        }
+        let t: *mut dc.Table = dc.table_at(sc, (*s).tbl as usize)
+        var walk: i32 = WALK_UNKNOWN
+        if (*s).mode == pl.SCAN_INDEX {
+            walk = index_walk(s, t, dc.index_at(sc, (*s).index as usize), (*s).n_eq, ob)
+        } else {
+            walk = rowid_walk(s, t, ob)
+        }
+        if walk != WALK_UNKNOWN {
+            (*s).reverse = walk == WALK_BACKWARD
+            return true
+        }
+        if (*s).mode == pl.SCAN_FULL && limited {
+            return switch_to_index(sc, s, t, ob)
+        }
+        return false
+    }
+}

@@ -5,7 +5,8 @@
 #   parser      70 statements accepted/refused like SQLite's parser          check_parse.py
 #   expressions 22,000 constant expressions, bit for bit                     check_expr.py
 #   B-trees     table and index trees edited by lib/db, read by SQLite       check_bt.py, check_idx.py
-#   SELECT      106 queries (joins, aggregates, sub-selects, compound ...)   check_select.py
+#   SELECT      joins, aggregates, sub-selects, compound, ordered scans      check_select.py
+#   ORDER BY    indexed column or rowid with LIMIT streams, no sort          order_probe.fi
 #   DML/DDL     INSERT/UPDATE/DELETE/ALTER/DROP/upsert/transactions, 1,500
 #               random statements, files read by SQLite both ways            check_dml.py
 #   crashes     kill -9 / SIGKILL at every commit event, recovery by SQLite
@@ -30,7 +31,7 @@ if [ -n "${DB_TARGET:-}" ] && [ -z "${RUNNER:-}" ]; then
     case "$DB_TARGET" in aarch64-*) RUNNER=qemu-aarch64 ;; esac
 fi
 export RUNNER
-for t in sql_probe parse_probe expr_probe bt_probe; do
+for t in sql_probe parse_probe expr_probe bt_probe order_probe; do
     "${FIRNC}" $DBFLAGS -o "$W/$t" "tools/db/$t.fi" > "$W/$t.log" 2>&1 || { echo "  FAIL $t does not build"; grep -v RWX "$W/$t.log" | head -5; rc=1; }
 done
 [ $rc -eq 0 ] || exit 1
@@ -51,6 +52,7 @@ run "expressions" 3 python3 tools/db/check_expr.py "$W/expr_probe"
 run "table B-tree" 1 python3 tools/db/check_bt.py "$W/bt_probe"
 run "index B-tree" 1 python3 tools/db/check_idx.py "$W/bt_probe"
 run "SELECT" 3 python3 tools/db/check_select.py "$W/sql_probe"
+run "ORDER BY without a sort" 1 ${RUNNER:-} "$W/order_probe" "$W/order.db"
 run "DML, DDL, transactions" 8 python3 tools/db/check_dml.py "$W/sql_probe"
 run "crashes" 8 python3 tools/db/check_crash.py "$W/sql_probe"
 run "locks" 12 python3 tools/db/check_lock.py "$W/sql_probe"
