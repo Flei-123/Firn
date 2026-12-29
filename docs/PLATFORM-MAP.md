@@ -63,6 +63,7 @@ Format: `area | entry file | purpose | call`. Import path = file path without `l
 - `audio/player.fi` | playback | `player.play_mp3("App", ptr, len, 80)`; `audio/mixer.fi`, `audio/synth.fi`, `audio/hub.fi`, `ton/`
 - `media/audio/` (wav flac mp3 ogg_vorbis opus aac), `media/video/vidsource.fi` (h264 vp8 vp9 av1), `media/mp4.fi`, `media/webm.fi`, `media/demux.fi`, `av1/` | decoders (docs/FORMATS.md, VIEWERS.md)
 - `scene3d/` (docs/SCENE3D.md), `gpu/` (GL/Vulkan), `paint/`, `font/` | 3D, GPU, 2D paint, fonts
+- `gpu/compute/` (docs/GPU-COMPUTE.md) | compute on any GPU through Vulkan: `vk_compute.fi` runs kernels, `spvgen.fi` writes them as SPIR-V
 
 ## Documents
 - `pdf/pdf.fi` | PDF writer | `pdf.pdf_new(&out, pdf.pdf_options_default())`, `pdf_page_begin`

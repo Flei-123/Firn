@@ -120,6 +120,11 @@ fn chain(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &mut PassClock) 
         }
         clk.add2("loopver", t, changed);
     }
+    if cfg.runs("loopcarry") && !f.constant_time && f.secret.is_empty() {
+        let t = std::time::Instant::now();
+        let n = carry_loops(f, st, cfg, clk);
+        clk.add2("loopcarry", t, n > 0);
+    }
     if cfg.runs("unroll") {
         let t = std::time::Instant::now();
         let n = crate::unroll::run_partial(f);
@@ -150,6 +155,27 @@ fn chain(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &mut PassClock) 
         phi_check(f, p.name);
         clk.add2(p.name, t, n > 0);
     }
+}
+
+/// A loop is rotated only where that lets a load go.
+fn carry_loops(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &mut PassClock) -> usize {
+    let mut n = crate::loopcarry::run(f);
+    let heads = crate::loopcarry::wants_rotation(f);
+    if !heads.is_empty() {
+        let mut g = f.clone();
+        crate::promote::rotate_loops(&mut g, &heads, &Default::default());
+        optimize_func(&mut g, st, cfg, clk);
+        let more = crate::loopcarry::run(&mut g);
+        if more > 0 && g.verify_phis().is_ok() {
+            *f = g;
+            n += more;
+        }
+    }
+    if n > 0 {
+        phi_check(f, "loopcarry");
+        optimize_func(f, st, cfg, clk);
+    }
+    n
 }
 
 fn cached_chain(f: &mut Func, st: &mut OptStats, cfg: &OptConfig, clk: &mut PassClock) {

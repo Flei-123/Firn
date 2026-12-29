@@ -3,10 +3,6 @@
 
 use super::*;
 
-pub(crate) fn mmio_allocated() -> bool {
-    std::env::var_os("FIRN_RA_MMIO").is_some_and(|v| v == "1")
-}
-
 pub(super) fn emit_mmio_load(e: &mut Emitter, ra: &Ra, i: &Inst, addr: Val) -> Result<(), String> {
     let d = i.dst.ok_or("internal error: mmio_load without target")?;
     ra.load_full(e, "rcx", addr);

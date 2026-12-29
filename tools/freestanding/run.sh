@@ -221,12 +221,12 @@ else
     bad "volatile.fi: firnc1 does not compile it"
 fi
 
-echo "== 7. MMIO in the register-allocating path (FIRN_RA_MMIO=1): one mov per access, order kept =="
+echo "== 7. MMIO in the register-allocating path: one mov per access, order kept =="
 RAV=tools/freestanding/mmiora.fi
 RAWANT="mov dword ptr [rcx], eax|mov dword ptr [rcx], eax|mov eax, dword ptr [rcx]|mov eax, dword ptr [rcx]|mov eax, dword ptr [rcx]|mov byte ptr [rcx], al|movzx eax, byte ptr [rcx]|mov word ptr [rcx], ax|movzx eax, word ptr [rcx]|mov qword ptr [rcx], rax|mov rax, qword ptr [rcx]"
 for stage in "" "--opt-level=release-safe" "--opt-level=dev-fast"; do
     name=${stage:---release-fast}
-    FIRN_RA_MMIO=1 FIRN_RA_STATS=1 "$FIRNC" --no-cache $stage --emit=asm "$RAV" -o "$TMPD/ra.s" 2> "$TMPD/ra.err" \
+    FIRN_RA_STATS=1 "$FIRNC" --no-cache $stage --emit=asm "$RAV" -o "$TMPD/ra.s" 2> "$TMPD/ra.err" \
         || { bad "mmiora.fi $name: does not compile"; continue; }
     grep -q '^RA main ' "$TMPD/ra.err" && ok "mmiora.fi $name: main is register-allocated" \
         || bad "mmiora.fi $name: main fell back to the base path"
@@ -234,12 +234,26 @@ for stage in "" "--opt-level=release-safe" "--opt-level=dev-fast"; do
         | grep -F '[rcx]' | sed 's/^[[:space:]]*//' | paste -sd'|')
     [ "$got" = "$RAWANT" ] && ok "mmiora.fi $name: 11 accesses, one mov each, in source order" \
         || bad "mmiora.fi $name: accesses differ: $got"
-    FIRN_RA_MMIO=1 "$FIRNC" --no-cache $stage -o "$TMPD/ra" "$RAV" 2>/dev/null && "$TMPD/ra" >/dev/null 2>&1
+    "$FIRNC" --no-cache $stage -o "$TMPD/ra" "$RAV" 2>/dev/null && "$TMPD/ra" >/dev/null 2>&1
     [ "$?" = 19 ] && ok "mmiora.fi $name: runs, yields 19" || bad "mmiora.fi $name: wrong return value"
 done
-FIRN_RA_STATS=1 "$FIRNC" --no-cache --emit=asm "$RAV" -o "$TMPD/ra.s" 2> "$TMPD/ra.err"
-grep -q '^RA-BASE main reason=MMIO access' "$TMPD/ra.err" && ok "mmiora.fi without FIRN_RA_MMIO: base path (default unchanged)" \
-    || bad "mmiora.fi without FIRN_RA_MMIO: not on the base path"
+
+echo "== 8. inline assembler keeps the register allocation, except on the frame =="
+cat > "$TMPD/asmra.fi" <<'FI'
+profile kernel
+#[no_inline]
+fn ticks(a: u64) -> u64 {
+    unsafe { return asm("rdtsc\nshl rdx, 32\nor rax, rdx", out("rax")) +% a }
+}
+#[no_inline]
+fn jump(target: u64) -> u64 {
+    unsafe { return asm("call rax", out("rax"), in("rax") target) }
+}
+fn entry(a: u64) -> u64 { return ticks(a) +% jump(a) }
+FI
+FIRN_RA_STATS=1 "$FIRNC" --no-cache --emit=asm "$TMPD/asmra.fi" -o "$TMPD/asmra.s" 2> "$TMPD/asmra.err"
+grep -q '^RA ticks ' "$TMPD/asmra.err" && ok "asm on operands only: register-allocated" || bad "asm on operands only: fell back to the base path"
+grep -q '^RA-BASE jump ' "$TMPD/asmra.err" && ok "asm that calls: base path" || bad "asm that calls: not on the base path"
 
 echo
 echo "FREESTANDING: $pass passed, $fail failed"

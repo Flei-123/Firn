@@ -2,10 +2,11 @@
 """usage: gen.py <seed> ; prints one random Firn program that ends with a checksum of all it computed.
 
 Aimed at what the optimizer rewrites: counted loops over arrays that may be the same array, counters, updates
-`a[i] = x op a[i]`, products and remainders by constants, shifts, mixed widths, many parameters.
+`a[i] = x op a[i]`, neighbours `a[i - 1]`, records whose address is passed on, products and remainders by
+constants, shifts, mixed widths, many parameters.
 Checked operations may panic; the levels with checks have to agree on that as well.
-With FIRN_RA_MMIO=1 the programs also make volatile accesses through inline helpers. They are off
-otherwise, because one such access keeps a whole function away from the register allocator.
+Every second program also makes volatile accesses and, on x86-64, runs inline assembler through inline
+helpers. The templates write registers they do not declare, as kernel sources do.
 """
 import os
 import random
@@ -22,7 +23,8 @@ class Program:
         self.r = random.Random(seed)
         self.counters = []
         self.fresh = 0
-        self.devices = os.environ.get("FIRN_RA_MMIO") == "1"
+        self.devices = seed % 2 == 0
+        self.asm = self.devices and os.environ.get("TARGET", "x86_64-linux").startswith("x86_64")
 
     def signed(self, t):
         return t[0] == "i"
@@ -75,7 +77,9 @@ class Program:
         return f"{self.expr(t, 1)} {self.r.choice(['<', '<=', '>', '>=', '==', '!='])} {right}"
 
     def assignment(self):
-        if self.devices and self.r.random() < 0.2:
+        if self.asm and self.r.random() < 0.15:
+            return self.asm_block()
+        if self.devices and self.r.random() < 0.15:
             return self.device_access()
         t = self.r.choice(TYPES)
         if self.r.random() < 0.5:
@@ -90,6 +94,19 @@ class Program:
         if self.r.random() < 0.5:
             return [f"io_store({cell}, {self.expr('u64', 1)})"]
         return [f"{self.r.choice('xyz')}_u64 = io_load({cell})"]
+
+    def asm_block(self):
+        target, a, b = f"{self.r.choice('xyz')}_u64", self.expr("u64", 1), self.leaf("u64")
+        cell = f"(&(*{self.r.choice('pq')}_u64)[{self.index()}]) as u64"
+        return [self.r.choice([
+            f"{target} = asm_mix({a}, {b})",
+            f"{target} = asm_wide({a}, {b})",
+            f"{target} = asm_sum({a})",
+            f"{target} = asm_three({a}, {b})",
+            f"{target} = asm_vector({a})",
+            f"asm_store({cell}, {a})",
+            "asm_burn()",
+        ])]
 
     def loop(self, depth):
         self.fresh += 1
@@ -157,6 +174,38 @@ class Program:
                 f"    {name}k = {name}k + 1", f"    {name}i = {name}i + 1", "}",
                 f"z_u64 = z_u64 +% ({name}k as u64)"]
 
+    def neighbour_loop(self):
+        """What one step writes the next one reads: `a[i - 1]`, on some paths only, over equal arrays too (`loopcarry`)."""
+        self.fresh += 1
+        name, t = f"n{self.fresh}", self.r.choice(TYPES)
+        reach = 3
+        cell = lambda: f"(*{self.r.choice('pq')}_{t})[{name} {self.r.choice('+-')} {self.r.randrange(reach + 1)}]"
+        write = lambda: [f"{cell()} = {self.r.choice([cell(), self.leaf(t), self.expr(t, 1)])} {self.r.choice(WRAPPING)} {cell()}"]
+        body = [f"{self.r.choice('xyz')}_{t} = {cell()} {self.r.choice(WRAPPING)} {self.leaf(t)}"] if self.r.random() < 0.6 else []
+        for _ in range(self.r.randrange(1, 3)):
+            step = write()
+            body += [f"if {self.condition()} {{", "    " + step[0], "}"] if self.r.random() < 0.4 else step
+        if self.r.random() < 0.2:
+            body += self.block(0, 1)
+        out = [f"var {name}: usize = {self.r.randrange(reach, 7)}", f"while {name} < {self.r.randrange(5, CELLS - reach + 1)} {{"]
+        return out + ["    " + s for s in body + [f"{name} = {name} + {self.r.choice([1, 1, 1, 2])}"]] + ["}"]
+
+    def span_loop(self):
+        """A loop over a local record whose address went into a call that keeps it or does not (`nocapture`)."""
+        self.fresh += 1
+        s, i = f"s{self.fresh}", f"i{self.fresh}"
+        calls = [f"span_touch(&{s}, x_u64)", f"span_keep(&{s})", f"span_poke({self.leaf('u64')})", f"(*span_same(&{s})).len = 5"]
+        steps = [f"(*{s}.at)[{i}] = (*{s}.at)[{i}] +% {s}.last", f"{s}.last = {s}.last +% {self.leaf('u64')}",
+                 f"(*{self.r.choice('pq')}_u64)[{i}] = {s}.len", f"z_u64 = z_u64 *% 31 +% {s}.len"] + calls
+        out = [f"var {s}: Span = Span {{ at: {self.r.choice('pq')}_u64, len: {self.r.randrange(CELLS + 1)}, last: x_u64 }}"]
+        # Half of the time no call keeps the address: only then the fields may stay in registers.
+        kept = self.r.random() < 0.5
+        steps = steps if kept else steps[:5]
+        out += self.r.sample(calls, self.r.randrange(3)) if kept else calls[:1]
+        out += [f"var {i}: usize = 0", f"while ({i} as u64) < ({s}.len & 15) {{"]
+        out += ["    " + step for step in self.r.sample(steps, self.r.randrange(1, 5))]
+        return out + [f"    {i} = {i} + 1", "}", f"y_u64 = y_u64 ^ {s}.len ^ {s}.last", "KEPT = 0"]
+
     def block(self, depth, count):
         out = []
         for _ in range(count):
@@ -165,6 +214,10 @@ class Program:
                 out += self.compare_chain(depth)
             elif depth > 0 and pick > 0.94:
                 out += self.copy_loop()
+            elif depth > 0 and pick > 0.87:
+                out += self.neighbour_loop()
+            elif depth > 0 and pick > 0.83:
+                out += self.span_loop()
             elif depth > 0 and pick < 0.07:
                 out += self.split_loop(depth)
             elif depth > 0 and pick < 0.35:
@@ -223,10 +276,78 @@ fn io_store(p: *mut u64, v: u64) {
 }
 """
 
+ASM_HELPERS = r"""#[inline]
+fn asm_mix(a: u64, b: u64) -> u64 {
+    return asm("mov r8, rdi\nxor r8, rsi\nmov r9d, 5\nlea rax, [r8+r9]", out("rax"), in("rdi") a, in("rsi") b)
+}
+
+#[inline]
+fn asm_wide(a: u64, b: u64) -> u64 {
+    var lo: u64 = 0
+    var hi: u64 = 0
+    asm("mul rcx", out("rax") & lo, out("rdx") & hi, in("rax") a, in("rcx") b)
+    return lo ^ (hi *% 3)
+}
+
+#[inline]
+fn asm_sum(n: u64) -> u64 {
+    return asm("xor eax, eax\n1:\nadd rax, rcx\ndec rcx\njnz 1b", out("rax"), in("rcx") (n & 7) + 1)
+}
+
+#[inline]
+fn asm_three(a: u64, b: u64) -> u64 {
+    var x: u64 = 0
+    var y: u64 = 0
+    let z: u64 = asm("mov r10, rsi\nnot r10\nmov r11, rdi\nneg r11\nmov rdx, 9", out("rdx"), in("rsi") a, in("rdi") b, out("r10") & x, out("r11") & y)
+    return (x ^ y) +% z
+}
+
+#[inline]
+fn asm_vector(a: u64) -> u64 {
+    return asm("movq xmm4, rdi\nmovq xmm15, xmm4\nmovq rax, xmm15", out("rax"), in("rdi") a)
+}
+
+#[inline]
+fn asm_store(at: u64, v: u64) {
+    asm("mov qword ptr [rdi], rsi", in("rdi") at, in("rsi") v, clobber("memory"))
+}
+
+#[inline]
+fn asm_burn() {
+    asm("mov edx, 1; mov esi, 2; mov edi, 3\nmov r8, 4\nmov r9, 5\nmov r10, 6\nmov r11, 7\nmov ecx, 8\nmov eax, 9")
+}
+"""
+
+
+SPAN = f"""struct Span {{ at: *mut [u64; {CELLS}], len: u64, last: u64 }}
+static mut KEPT: usize = 0
+
+#[no_inline]
+fn span_touch(s: *mut Span, by: u64) {{
+    (*s).len = ((*s).len +% by) & 15
+}}
+
+#[no_inline]
+fn span_keep(s: *mut Span) {{
+    // Turned around, or the escape check refuses the program.
+    KEPT = (s as usize) ^ 1
+}}
+
+#[no_inline]
+fn span_same(s: *mut Span) -> *mut Span {{
+    return s
+}}
+
+#[no_inline]
+fn span_poke(v: u64) {{
+    if KEPT != 0 {{ (*((KEPT ^ 1) as *mut Span)).len = v & 15 }}
+}}
+"""
+
 
 def main():
     p = Program(int(sys.argv[1]))
-    lines = [PRINT, DEVICE_HELPERS] if p.devices else [PRINT]
+    lines = [PRINT, SPAN] + [DEVICE_HELPERS] * p.devices + [ASM_HELPERS] * p.asm
     names = [f"f{k}" for k in range(p.r.randrange(1, 4))]
     for n in names:
         lines += p.function(n)

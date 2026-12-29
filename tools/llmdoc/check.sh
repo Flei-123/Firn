@@ -4,7 +4,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."
 export FIRNLIB=$PWD/lib
 FIRNC=${FIRNC:-compiler/target/release/firnc}
-DOC=${1:-docs/FIRN-FOR-LLMS.md}
+DOC=${1:-lib/guide/language.md}
 OPT_LEVEL=${LLMDOC_OPT:-release-safe}
 RUN_TIMEOUT=20
 W=$(mktemp -d "${TMPDIR:-/tmp}/firn-llmdoc.XXXXXX")

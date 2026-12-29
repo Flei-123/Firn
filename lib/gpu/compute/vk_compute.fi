@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/gpu/compute/vk_compute.fi -- gpu.compute.vk_compute: compute kernels on Vulkan (docs/GPU-COMPUTE.md). Built on the graphics layers: vk.fi
+// (instance, device, queue), vk_mem.fi (suballocated buffers), vk_desc.fi (layouts, sets), vk_frame.fi (command buffer, fence).
+//
+//     var g: vk_compute.Gpu = vk_compute.gpu_new()
+//     if !vk_compute.gpu_open(&g, vk_feat.DOT_PRODUCT, true) { ... }      // wanted features (g.v.have = granted), CPU device allowed
+//     var a: vk_mem.Buf = vk_compute.storage_new(&g, bytes)
+//     vk_compute.upload(&g, &a, 0, host_ptr, bytes)
+//     var k: vk_compute.Kernel = vk_compute.kernel_new(&g, spirv_ptr, spirv_bytes, 1, 8, 4)   // 1 buffer, 8 push octets, up to 4 sets
+//     let set: u64 = vk_compute.kernel_bind(&g, &k, (&handles[0]) as u64, 1)               // handles[0] = a.buf
+//     vk_compute.begin(&g)
+//     vk_compute.dispatch(&g, &k, set, push_ptr, groups_x, 1, 1)
+//     vk_compute.barrier(&g)                                              // the next dispatch sees what this one wrote
+//     vk_compute.finish(&g)                                               // submits and waits for the fence
+//     vk_compute.download(&g, &a, 0, host_ptr, bytes)
+//
+// A kernel sees its buffers as storage buffers, set 0, binding = position in the bind call. THREADS: main thread only (like vk.fi).
+
+import std.rt
+import gpu.vk
+import gpu.vk_mem
+import gpu.vk_desc
+import gpu.vk_frame
+
+export {
+    Gpu, Kernel, gpu_new, gpu_open, gpu_close, storage_new, storage_free, upload, download, kernel_new, kernel_bind, kernel_free, begin, dispatch,
+    barrier, finish, STAGING_BYTES,
+}
+
+const STAGING_BYTES: u64 = 16777216 // one transfer step; bigger uploads / downloads loop
+const STAGE_COMPUTE: u64 = 0x20 // VK_SHADER_STAGE_COMPUTE_BIT
+const BIND_COMPUTE: u64 = 1 // VK_PIPELINE_BIND_POINT_COMPUTE
+const DESC_STORAGE: u64 = 7 // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+const MAX_BUFFERS: usize = 16
+const WHOLE_SIZE: u64 = 0xFFFFFFFFFFFFFFFF
+
+struct Gpu {
+    ok: bool,
+    v: vk.Vk,
+    x: vk_mem.X,
+    f: vk_frame.Frames,
+    cmd: u64, // recording command buffer, 0 = none
+    up: vk_mem.Buf, // host -> device staging
+    down: vk_mem.Buf, // device -> host staging (cached memory: reading write-combined memory is slow)
+}
+
+struct Kernel {
+    ok: bool,
+    pipe: u64,
+    playout: u64,
+    module: u64,
+    d: vk_desc.Desc,
+    nbufs: usize,
+    push: u64, // push constant octets
+    used: usize, // descriptor sets handed out
+}
+
+fn gpu_new() -> Gpu {
+    return Gpu { ok: false, v: vk.vk_new(), x: vk_mem.x_new(), f: frames_none(), cmd: 0, up: vk_mem.buf_none(), down: vk_mem.buf_none() }
+}
+
+fn frames_none() -> vk_frame.Frames {
+    return vk_frame.Frames { ok: false, pool: 0, n: 0, w: 0, icmd: 0, ifence: 0, serial: 0, done: 0, tpending: false }
+}
+
+// want = gpu.vk_feat bits; unsupported ones are missing in g.v.have, the caller decides. false: g.v.step tells why (vk.STEP_*).
+fn gpu_open(g: *mut Gpu, want: u64, allow_cpu: bool) -> bool {
+    unsafe {
+        (*g).v.want = want
+        if !vk.open(&(*g).v, false, allow_cpu) || !vk_mem.x_open(&(*g).x, &(*g).v) {
+            return false
+        }
+        (*g).f = vk_frame.frames_new(&(*g).x, 1)
+        (*g).up = vk_mem.buf_make(&(*g).x, STAGING_BYTES, vk_mem.U_SRC, vk_mem.MEM_STAGING)
+        (*g).down = vk_mem.buf_make(&(*g).x, STAGING_BYTES, vk_mem.U_DST, vk_mem.MEM_READBACK)
+        (*g).ok = (*g).f.ok && (*g).up.ok && (*g).down.ok
+        return (*g).ok
+    }
+}
+
+fn gpu_close(g: *mut Gpu) {
+    unsafe {
+        if (*g).x.ok {
+            vk_mem.x_idle(&(*g).x)
+            storage_free(g, &(*g).up)
+            storage_free(g, &(*g).down)
+            vk_frame.frames_free(&(*g).x, &(*g).f)
+            vk_mem.x_close(&(*g).x)
+        }
+        vk.close(&(*g).v)
+        (*g).ok = false
+    }
+}
+
+// ---- buffers ---------------------------------------------------------------------------------------------------------
+fn storage_new(g: *mut Gpu, bytes: u64) -> vk_mem.Buf {
+    unsafe {
+        if bytes == 0 || bytes > (*g).x.max_ssbo {
+            return vk_mem.buf_none()
+        }
+        return vk_mem.buf_make(&(*g).x, bytes, vk_mem.U_STORAGE | vk_mem.U_SRC | vk_mem.U_DST, vk_mem.MEM_DEVICE)
+    }
+}
+
+fn storage_free(g: *mut Gpu, b: *mut vk_mem.Buf) {
+    unsafe {
+        if (*b).ok {
+            vk_mem.buf_free(&(*g).x, b)
+        }
+    }
+}
+
+fn copy_range(g: *mut Gpu, src: u64, src_off: u64, dst: u64, dst_off: u64, n: u64) {
+    unsafe {
+        (*g).x.top = 0
+        let region: u64 = vk_mem.xsa(&(*g).x, 24)
+        vk_mem.w64(region, 0, src_off)
+        vk_mem.w64(region, 8, dst_off)
+        vk_mem.w64(region, 16, n)
+        vk_mem.cx(&(*g).x, vk_mem.X_CMD_COPY_BUF, (*g).cmd, src, dst, 1, region, 0, 0, 0, 0, 0)
+    }
+}
+
+fn step_size(left: u64) -> u64 {
+    if left > STAGING_BYTES {
+        return STAGING_BYTES
+    }
+    return left
+}
+
+fn in_range(b: *mut vk_mem.Buf, off: u64, n: u64) -> bool {
+    unsafe {
+        return (*b).ok && off <= (*b).size && n <= (*b).size - off
+    }
+}
+
+// Copies n octets of host memory into the buffer and waits until they are there.
+fn upload(g: *mut Gpu, b: *mut vk_mem.Buf, off: u64, src: u64, n: u64) -> bool {
+    unsafe {
+        if !in_range(b, off, n) {
+            return false
+        }
+        var done: u64 = 0
+        while done < n {
+            let part: u64 = step_size(n - done)
+            rt.mem_copy((*g).up.ptr, src + done, part as usize)
+            if !begin(g) {
+                return false
+            }
+            copy_range(g, (*g).up.buf, 0, (*b).buf, off + done, part)
+            if !finish(g) {
+                return false
+            }
+            done = done + part
+        }
+        return true
+    }
+}
+
+fn download(g: *mut Gpu, b: *mut vk_mem.Buf, off: u64, dst: u64, n: u64) -> bool {
+    unsafe {
+        if !in_range(b, off, n) {
+            return false
+        }
+        var done: u64 = 0
+        while done < n {
+            let part: u64 = step_size(n - done)
+            if !begin(g) {
+                return false
+            }
+            copy_range(g, (*b).buf, off + done, (*g).down.buf, 0, part)
+            vk_frame.mem_barrier(&(*g).x, (*g).cmd, vk_frame.ST_TRANSFER, vk_frame.ST_HOST, vk_frame.AC_TRANSFER_WRITE, vk_frame.AC_HOST_READ)
+            if !finish(g) {
+                return false
+            }
+            rt.mem_copy(dst + done, (*g).down.ptr, part as usize)
+            done = done + part
+        }
+        return true
+    }
+}
+
+// ---- kernels ---------------------------------------------------------------------------------------------------------
+fn kernel_none() -> Kernel {
+    return Kernel { ok: false, pipe: 0, playout: 0, module: 0, d: vk_desc.desc_none(), nbufs: 0, push: 0, used: 0 }
+}
+
+fn layout_make(x: *mut vk_mem.X, nbufs: usize) -> u64 {
+    unsafe {
+        (*x).top = 0
+        let binds: u64 = vk_mem.xsa(x, nbufs * 24)
+        var i: usize = 0
+        while i < nbufs {
+            vk_mem.w32(binds, i * 24, i as u64)
+            vk_mem.w32(binds, i * 24 + 4, DESC_STORAGE)
+            vk_mem.w32(binds, i * 24 + 8, 1)
+            vk_mem.w32(binds, i * 24 + 12, STAGE_COMPUTE)
+            i = i + 1
+        }
+        let li: u64 = vk_mem.xsa(x, 32)
+        vk_mem.w32(li, 0, 32) // DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+        vk_mem.w32(li, 20, nbufs as u64)
+        vk_mem.w64(li, 24, binds)
+        let out: u64 = vk_mem.xsa(x, 8)
+        if !vk_mem.good(vk_mem.cx(x, vk_mem.X_CREATE_DSL, (*x).dev, li, 0, out, 0, 0, 0, 0, 0, 0)) {
+            return 0
+        }
+        return vk_mem.r64(out, 0)
+    }
+}
+
+fn pool_make(x: *mut vk_mem.X, nbufs: usize, nsets: usize) -> u64 {
+    unsafe {
+        (*x).top = 0
+        let size: u64 = vk_mem.xsa(x, 8)
+        vk_mem.w32(size, 0, DESC_STORAGE)
+        vk_mem.w32(size, 4, (nbufs * nsets) as u64)
+        let pi: u64 = vk_mem.xsa(x, 40)
+        vk_mem.w32(pi, 0, 33) // DESCRIPTOR_POOL_CREATE_INFO
+        vk_mem.w32(pi, 20, nsets as u64)
+        vk_mem.w32(pi, 24, 1)
+        vk_mem.w64(pi, 32, size)
+        let out: u64 = vk_mem.xsa(x, 8)
+        if !vk_mem.good(vk_mem.cx(x, vk_mem.X_CREATE_DPOOL, (*x).dev, pi, 0, out, 0, 0, 0, 0, 0, 0)) {
+            return 0
+        }
+        return vk_mem.r64(out, 0)
+    }
+}
+
+fn pipe_make(x: *mut vk_mem.X, module: u64, playout: u64) -> u64 {
+    unsafe {
+        (*x).top = 0
+        let ci: u64 = vk_mem.xsa(x, 96)
+        vk_mem.w32(ci, 0, 29) // COMPUTE_PIPELINE_CREATE_INFO, the shader stage struct is embedded at 24
+        vk_mem.w32(ci, 24, 18) // PIPELINE_SHADER_STAGE_CREATE_INFO
+        vk_mem.w32(ci, 44, STAGE_COMPUTE)
+        vk_mem.w64(ci, 48, module)
+        vk_mem.w64(ci, 56, vk_mem.xcstr(x, "main"))
+        vk_mem.w64(ci, 72, playout)
+        vk_mem.w32(ci, 88, 0xFFFFFFFF) // basePipelineIndex -1
+        let out: u64 = vk_mem.xsa(x, 8)
+        if !vk_mem.good(vk_mem.cx(x, vk_mem.X_CREATE_CPIPE, (*x).dev, 0, 1, ci, 0, out, 0, 0, 0, 0)) {
+            return 0
+        }
+        return vk_mem.r64(out, 0)
+    }
+}
+
+// SPIR-V with one GLCompute entry point `main`. nbufs storage buffers (bindings 0..n-1), push_bytes of push constants, at most max_sets binds.
+fn kernel_new(g: *mut Gpu, code: u64, code_bytes: usize, nbufs: usize, push_bytes: u64, max_sets: usize) -> Kernel {
+    unsafe {
+        var k: Kernel = kernel_none()
+        let x: *mut vk_mem.X = &(*g).x
+        if nbufs == 0 || nbufs > MAX_BUFFERS || max_sets == 0 || push_bytes > (*x).max_push {
+            return k
+        }
+        k.nbufs = nbufs
+        k.push = push_bytes
+        k.module = vk_desc.shader_module(x, code, code_bytes)
+        k.d.dsl = layout_make(x, nbufs)
+        k.d.pool = pool_make(x, nbufs, max_sets)
+        k.d.sets = rt.heap_alloc(max_sets * 8)
+        k.d.nsets = max_sets
+        k.d.ok = k.d.dsl != 0 && k.d.pool != 0 && k.d.sets != 0
+        if k.module != 0 && k.d.ok {
+            k.playout = vk_desc.playout_push(x, k.d.dsl, STAGE_COMPUTE, push_bytes)
+        }
+        if k.playout != 0 {
+            k.pipe = pipe_make(x, k.module, k.playout)
+        }
+        k.ok = k.pipe != 0
+        if !k.ok {
+            kernel_free(g, &k)
+        }
+        return k
+    }
+}
+
+fn kernel_free(g: *mut Gpu, k: *mut Kernel) {
+    unsafe {
+        let x: *mut vk_mem.X = &(*g).x
+        if (*k).pipe != 0 {
+            vk_mem.cx(x, vk_mem.X_DESTROY_PIPE, (*x).dev, (*k).pipe, 0, 0, 0, 0, 0, 0, 0, 0)
+        }
+        if (*k).playout != 0 {
+            vk_mem.cx(x, vk_mem.X_DESTROY_PLAYOUT, (*x).dev, (*k).playout, 0, 0, 0, 0, 0, 0, 0, 0)
+        }
+        if (*k).module != 0 {
+            vk_mem.cx(x, vk_mem.X_DESTROY_SHADER, (*x).dev, (*k).module, 0, 0, 0, 0, 0, 0, 0, 0)
+        }
+        vk_desc.desc_free(x, &(*k).d)
+        *k = kernel_none()
+    }
+}
+
+// A descriptor set for n buffers, `handles` = pointer to their Buf.buf values (u64 each). Valid until kernel_free; 0 = wrong count, dead
+// buffer or all max_sets are used.
+fn kernel_bind(g: *mut Gpu, k: *mut Kernel, handles: u64, n: usize) -> u64 {
+    unsafe {
+        let x: *mut vk_mem.X = &(*g).x
+        if !(*k).ok || n != (*k).nbufs || (*k).used >= (*k).d.nsets {
+            return 0
+        }
+        (*x).top = 0
+        let lay: u64 = vk_mem.xsa(x, 8)
+        vk_mem.w64(lay, 0, (*k).d.dsl)
+        let ai: u64 = vk_mem.xsa(x, 40)
+        vk_mem.w32(ai, 0, 34) // DESCRIPTOR_SET_ALLOCATE_INFO
+        vk_mem.w64(ai, 16, (*k).d.pool)
+        vk_mem.w32(ai, 24, 1)
+        vk_mem.w64(ai, 32, lay)
+        let writes: u64 = vk_mem.xsa(x, n * 64)
+        let infos: u64 = vk_mem.xsa(x, n * 24)
+        var i: usize = 0
+        while i < n {
+            let handle: u64 = rt.ld64(handles, i)
+            if handle == 0 {
+                return 0
+            }
+            vk_mem.w64(infos, i * 24, handle)
+            vk_mem.w64(infos, i * 24 + 16, WHOLE_SIZE)
+            i = i + 1
+        }
+        let slot: u64 = (*k).d.sets + ((*k).used * 8) as u64
+        if !vk_mem.good(vk_mem.cx(x, vk_mem.X_ALLOC_DSETS, (*x).dev, ai, slot, 0, 0, 0, 0, 0, 0, 0)) {
+            return 0
+        }
+        (*k).used = (*k).used + 1
+        let set: u64 = vk_mem.r64(slot, 0)
+        i = 0
+        while i < n {
+            let w: u64 = writes + (i * 64) as u64
+            vk_mem.w32(w, 0, 35) // WRITE_DESCRIPTOR_SET
+            vk_mem.w64(w, 16, set)
+            vk_mem.w32(w, 24, i as u64)
+            vk_mem.w32(w, 32, 1)
+            vk_mem.w32(w, 36, DESC_STORAGE)
+            vk_mem.w64(w, 48, infos + (i * 24) as u64)
+            i = i + 1
+        }
+        vk_mem.cx(x, vk_mem.X_UPDATE_DSETS, (*x).dev, n as u64, writes, 0, 0, 0, 0, 0, 0, 0)
+        return set
+    }
+}
+
+// ---- recording -------------------------------------------------------------------------------------------------------
+fn begin(g: *mut Gpu) -> bool {
+    unsafe {
+        (*g).cmd = vk_frame.imm_begin(&(*g).x, &(*g).f)
+        return (*g).cmd != 0
+    }
+}
+
+// push = pointer to the kernel's push constants (ignored for a kernel without any).
+fn dispatch(g: *mut Gpu, k: *mut Kernel, set: u64, push: u64, gx: u64, gy: u64, gz: u64) -> bool {
+    unsafe {
+        let x: *mut vk_mem.X = &(*g).x
+        if (*g).cmd == 0 || !(*k).ok || set == 0 {
+            return false
+        }
+        (*x).top = 0
+        let sets: u64 = vk_mem.xsa(x, 8)
+        vk_mem.w64(sets, 0, set)
+        vk_mem.cx(x, vk_mem.X_CMD_BIND_PIPE, (*g).cmd, BIND_COMPUTE, (*k).pipe, 0, 0, 0, 0, 0, 0, 0)
+        vk_mem.cx(x, vk_mem.X_CMD_BIND_DS, (*g).cmd, BIND_COMPUTE, (*k).playout, 0, 1, sets, 0, 0, 0, 0)
+        if (*k).push != 0 {
+            vk_mem.cx(x, vk_mem.X_CMD_PUSH, (*g).cmd, (*k).playout, STAGE_COMPUTE, 0, (*k).push, push, 0, 0, 0, 0)
+        }
+        vk_mem.cx(x, vk_mem.X_CMD_DISPATCH, (*g).cmd, gx, gy, gz, 0, 0, 0, 0, 0, 0)
+        return true
+    }
+}
+
+// Everything recorded so far is finished and visible to the dispatches after it.
+fn barrier(g: *mut Gpu) {
+    unsafe {
+        vk_frame.mem_barrier(&(*g).x, (*g).cmd, vk_frame.ST_COMPUTE, vk_frame.ST_COMPUTE, vk_frame.AC_SHADER_WRITE,
+            vk_frame.AC_SHADER_READ | vk_frame.AC_SHADER_WRITE)
+    }
+}
+
+// Submits what was recorded and waits for it. Shader writes are visible to a later upload / download / dispatch.
+fn finish(g: *mut Gpu) -> bool {
+    unsafe {
+        if (*g).cmd == 0 {
+            return false
+        }
+        vk_frame.mem_barrier(&(*g).x, (*g).cmd, vk_frame.ST_COMPUTE | vk_frame.ST_TRANSFER, vk_frame.ST_COMPUTE | vk_frame.ST_TRANSFER,
+            vk_frame.AC_SHADER_WRITE | vk_frame.AC_TRANSFER_WRITE,
+            vk_frame.AC_SHADER_READ | vk_frame.AC_SHADER_WRITE | vk_frame.AC_TRANSFER_READ | vk_frame.AC_TRANSFER_WRITE)
+        (*g).cmd = 0
+        return vk_frame.imm_submit(&(*g).x, &(*g).f)
+    }
+}

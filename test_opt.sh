@@ -258,6 +258,28 @@ else
     bad "licm: im Vorkopf ist keine Multiplikation angekommen"
 fi
 
+# ------------------------------------------------------------------ (g) ---
+# Loads that have to leave the loop. File | function | loads allowed once
+# `br bb1` has entered it (`loopcarry`, `nocapture`).
+LOOP_LOADS="
+tests/opt/loop_carry.fi|running_sum|0|bb1
+tests/opt/nocapture_span.fi|fill|1|bb1
+"
+
+echo "== Loads left in the loop =="
+while IFS='|' read -r FILE FN MAX BLOCK; do
+    [ -n "$FILE" ] || continue
+    fir="$WORK/$(basename "$FILE" .fi).loop.fir"
+    "$FIRNC" $LVL --emit=fir-opt "$FILE" > "$fir"
+    loop=$(fn_body "$fir" "$FN" | awk -v b="$BLOCK:" '$0 == b { f = 1 } f && /^bb[0-9]+:$/ && $0 != b { exit } f')
+    n=$(grep -c '= load\.' <<< "$loop" || true)
+    if [ -n "$loop" ] && [ "$n" -le "$MAX" ]; then
+        ok "$FILE: $n load(s) in the loop of $FN (allowed: $MAX)"
+    else
+        bad "$FILE: $n load(s) in the loop of $FN (allowed: $MAX)"
+    fi
+done <<< "$LOOP_LOADS"
+
 TOTAL=$((PASS + FAIL))
 echo
 if [ "$FAIL" -eq 0 ]; then

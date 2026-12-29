@@ -79,13 +79,10 @@ impl Scan<'_> {
                     return None;
                 }
             }
-            // A call destroys all caller-saved registers; the cell
-            // value then sits only in the frame, not in the
-            // register. (Failure picture: bin/layoutdump.fi crashed
-            // in `intern_find` with t=0.)
-            if matches!(nj.op, Op::Call { .. } | Op::CallIndirect { .. } | Op::Syscall { .. } | Op::ThreadSpawn { .. })
-                && !CALLEE_SAVED.contains(&rc)
-            {
+            // An instruction that destroys the cell register; the cell
+            // value then sits only in the frame. (Failure picture:
+            // bin/layoutdump.fi crashed in `intern_find` with t=0.)
+            if inst_clobbers(nj) & reg_bit(rc) != 0 {
                 return None;
             }
             if matches!(nj.op, Op::Store { addr: a2, .. } if a2 == addr) {

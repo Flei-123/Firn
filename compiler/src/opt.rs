@@ -273,6 +273,12 @@ pub const PASSES: &[PassInfo] = &[
         what: "a counting copy loop (u8/u32/u64 elements) becomes one forward block copy, native targets (see docs/LOOP-IDIOMS.md)",
     },
     PassInfo {
+        name: "loopcarry",
+        scope: Scope::Func,
+        debug_preserving: false,
+        what: "a value one iteration leaves in memory for the next one stays in a register (`a[i - 1]`); late pass",
+    },
+    PassInfo {
         name: "loopver",
         scope: Scope::Func,
         debug_preserving: true,
@@ -600,6 +606,7 @@ pub fn optimize_with(m: &mut Module, cfg: &OptConfig) -> OptStats {
     crate::gtaken::install(m);
     let mut st = optimize_with_taken(m, cfg);
     crate::gtaken::set(None);
+    crate::nocapture::set(None);
     if own {
         let mut stage = crate::timings::StageClock::new();
         crate::own::fir::run(m);
@@ -625,6 +632,12 @@ fn optimize_with_taken(m: &mut Module, cfg: &OptConfig) -> OptStats {
     // works on bodies that are already simplified.
     optimize_batch(&mut m.funcs, None, &mut st, cfg, &mut clk);
     let mut settled = settled_after_full(&m.funcs);
+    // Only now: before the first batch every parameter is stored in its slot.
+    crate::nocapture::install(m);
+    // The first batch ran without the table: these go round once more.
+    for (s, f) in settled.iter_mut().zip(&m.funcs) {
+        *s = *s && !crate::nocapture::sharpens(f);
+    }
     stage.mark("first batch");
     // Round EINBETTEN -- the explicit will first. It holds on every level;
     // the size rule below only on `release-*`. If both run, the second pass

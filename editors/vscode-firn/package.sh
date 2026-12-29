@@ -6,7 +6,7 @@ STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 cp -r "$HERE"/. "$STAGE"/
 mkdir -p "$STAGE/docs"
-cp "$HERE/../../docs/FIRN-FOR-LLMS.md" "$STAGE/docs/FIRN-FOR-LLMS.md"
+cp "$HERE/../../lib/guide/language.md" "$STAGE/docs/FIRN-FOR-LLMS.md"
 # The debug adapter (tools/dap) without its test.
 mkdir -p "$STAGE/dap"
 cp "$HERE"/../../tools/dap/{adapter,dap_server,gdb_session,mi_parser,protocol}.py "$STAGE/dap/"

@@ -56,7 +56,7 @@ firnc -o hello hello.fi      # or build an executable
 
 * [The Firn Book](docs/BOOK/README.md): tutorial (Hello to errors, libraries, building, "Coming from C#") and cookbook (JSON, files, HTTP server, threads). Every example is compiled by the test suite.
 * [SPEC.md](SPEC.md): the language reference.
-* [docs/FIRN-FOR-LLMS.md](docs/FIRN-FOR-LLMS.md): a compact reference for AI assistants, every example checked by the compiler.
+* [lib/guide/language.md](lib/guide/language.md): a compact reference for AI assistants, every example checked by the compiler.
 * `docs/LIBS.md`: index of every library module (generate with `bash tools/gen_libs_index.sh`).
 
 ## Targets

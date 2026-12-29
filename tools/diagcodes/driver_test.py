@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`firn mcp`, `firn explain` and `firn fix` through the built driver.
+"""`firn mcp`, `firn explain`, `firn guide` and `firn fix` through the built driver.
 
 usage: driver_test.py FIRN FIRNC
 """
@@ -57,7 +57,7 @@ def test_protocol(client):
           hello["serverInfo"]["name"] == "firn" and "tools" in hello["capabilities"], hello)
     client.send('{"jsonrpc":"2.0","method":"notifications/initialized"}')
     tools = client.ask("tools/list")["result"]["tools"]
-    check("four tools", [t["name"] for t in tools] == ["check", "run", "explain", "doc"], tools)
+    check("the tools", [t["name"] for t in tools] == ["check", "run", "explain", "doc", "guide"], tools)
     check("unknown method is refused", client.ask("nope")["error"]["code"] == -32601)
     client.send("this is not json")
     check("parse error", json.loads(client.server.stdout.readline())["error"]["code"] == -32700)
@@ -81,6 +81,11 @@ def test_tools(client):
     text, failed = client.tool("doc", module="std.pystr")
     check("doc lists exported functions", not failed and "fn rfind" in text, text)
     check("doc stays inside the library", client.tool("doc", module="../secret")[1])
+    text, failed = client.tool("guide")
+    check("guide lists the sections", not failed and "6.2  Enums and match" in text, text)
+    text, failed = client.tool("guide", topic="6.2")
+    check("guide prints one section", not failed and text.startswith("### 6.2 ") and "### 6.3" not in text, text)
+    check("guide knows no such topic", client.tool("guide", topic="zzqqy")[1])
 
 
 def test_commands(firn, env, scratch):
@@ -96,6 +101,20 @@ def test_commands(firn, env, scratch):
     check("explain prints the page", page.returncode == 0 and page.stdout.startswith("# F0301"), page)
 
 
+def guide(firn, env, *topic):
+    return subprocess.run([firn, "guide", *topic], capture_output=True, text=True, env=env)
+
+
+def test_guide(firn, env):
+    closures = guide(firn, env, "Closures").stdout
+    check("guide finds a section by a word and prints its subsections once",
+          closures.startswith("## 5. ") and closures.count("### 5.1 ") == 1 and "## 6." not in closures, closures)
+    hits = guide(firn, env, "opt_some").stdout
+    check("guide falls back to the text", "9.3  Option" in hits and "\n    " in hits, hits)
+    unknown = guide(firn, env, "zzqqy")
+    check("guide refuses an unknown topic", unknown.returncode == 1 and "zzqqy" in unknown.stderr, unknown)
+
+
 def main():
     firn, firnc = (str(pathlib.Path(a).resolve()) for a in sys.argv[1:3])
     env = dict(os.environ, FIRNC=firnc, FIRNLIB=str(ROOT / "lib"))
@@ -109,6 +128,7 @@ def main():
         client.server.kill()
     with tempfile.TemporaryDirectory() as scratch:
         test_commands(firn, env, scratch)
+    test_guide(firn, env)
     print("driver: %d failure(s)" % len(failures))
     return 1 if failures else 0
 

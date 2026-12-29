@@ -1,6 +1,6 @@
 # tools/llmdoc
 
-Compiles every code block of `docs/FIRN-FOR-LLMS.md` (the Firn reference for AI assistants) with the current compiler.
+Compiles every code block of `lib/guide/language.md` (the Firn reference for AI assistants) with the current compiler.
 
 - `check.sh [DOC.md]`: entry point; `FIRNC` selects the compiler, `LLMDOC_OPT` the opt level (default `release-safe`). Run by `test.sh` section 152.
 - `extract.py`: splits a Markdown file into cases.

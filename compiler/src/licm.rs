@@ -21,9 +21,10 @@
 //!
 //! An instruction moves to the **preheader** once all of this holds:
 //!
-//! * It is **pure**: `const`, `bin`, `cmp`, `un`, `cast`, `ptradd`. No
-//!   `load` (not provable without alias analysis), no `store`, `call`,
-//!   `syscall`, `copymem`, `alloca`, `gcaddr`.
+//! * It is **pure**: `const`, `bin`, `cmp`, `un`, `cast`, `ptradd`, or a
+//!   `load` of a stack slot or immutable static that nothing in the loop
+//!   writes. No other `load`, no `store`, `call`, `syscall`, `copymem`,
+//!   `alloca`, `gcaddr`.
 //! * It **cannot trap**: `div`/`rem` are excluded, because a division by
 //!   zero raises a CPU exception. Hoisting would raise it even when the
 //!   loop never runs. Shifts are allowed: a width too large is undefined
@@ -54,6 +55,7 @@
 
 use crate::fir::{BinOp, Func, Inst, Op, Term, Val};
 use crate::fx::{HashMap, HashSet};
+use crate::loadcse::{has_memory_effect, Entry, Facts, Root};
 
 /// Hoists loop invariant instructions into the preheader. Yields the count.
 pub(crate) fn hoist_loop_invariants(f: &mut Func) -> usize {
@@ -107,7 +109,8 @@ pub(crate) fn hoist_loop_invariants(f: &mut Func) -> usize {
     loops.sort_by_key(|(_, body)| body.len());
     // addresses in `.rodata`: they do not change when code moves
     let mut ro: Option<HashMap<Val, u64>> = None;
-    let mut facts: Option<crate::loadcse::Facts> = None;
+    let mut facts: Option<Facts> = None;
+    let has_stack_slots = f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, Op::Alloca { .. }));
 
     for (head, body) in loops {
         let preheader = match preheader_of(f, head, &body, &preds) {
@@ -117,11 +120,12 @@ pub(crate) fn hoist_loop_invariants(f: &mut Func) -> usize {
         if ro.is_none() {
             ro = Some(rodata_addrs(f));
         }
-        if facts.is_none() && loop_is_read_only(f, &body) {
-            facts = Some(crate::loadcse::analyse(f));
-        }
-        let stack = if loop_is_read_only(f, &body) { facts.as_ref() } else { None };
-        moved += hoist_out(f, head, &body, preheader, ro.as_ref().unwrap(), stack);
+        let stack = if has_stack_slots && loads_memory(f, &body) {
+            stack_loads(f, &body, facts.get_or_insert_with(|| crate::loadcse::analyse(f)))
+        } else {
+            HashSet::default()
+        };
+        moved += hoist_out(f, head, &body, preheader, ro.as_ref().unwrap(), &stack);
     }
     moved
 }
@@ -242,18 +246,27 @@ fn rodata_load(op: &Op, ty: crate::fir::FTy, ro: &HashMap<Val, u64>) -> bool {
     }
 }
 
-fn loop_is_read_only(f: &Func, body: &HashSet<usize>) -> bool {
-    body.iter().all(|&b| {
-        f.blocks[b].insts.iter().all(|i| matches!(i.op, Op::Load { .. }) || !crate::loadcse::has_memory_effect(&i.op))
-    })
+fn loads_memory(f: &Func, body: &HashSet<usize>) -> bool {
+    body.iter().any(|&b| f.blocks[b].insts.iter().any(|i| matches!(i.op, Op::Load { .. })))
 }
 
-fn stack_load(op: &Op, facts: Option<&crate::loadcse::Facts>) -> bool {
-    let (Op::Load { addr }, Some(facts)) = (op, facts) else {
-        return false;
-    };
-    let loc = facts.locate(*addr);
-    matches!(loc.root, crate::loadcse::Root::Alloca(_)) && loc.off.is_some()
+/// The loads of a stack slot that nothing in the loop writes. The slot always
+/// exists, so its load may run even when the loop does not.
+fn stack_loads(f: &Func, body: &HashSet<usize>, facts: &Facts) -> HashSet<Val> {
+    let insts = || body.iter().flat_map(|&b| &f.blocks[b].insts);
+    let writers: Vec<&Inst> = insts().filter(|i| has_memory_effect(&i.op) && !matches!(i.op, Op::Load { .. })).collect();
+    insts()
+        .filter_map(|i| Some((i.dst?, stack_entry(i, facts)?)))
+        .filter(|(_, slot)| !writers.iter().any(|w| facts.may_write(&w.op, w.ty, slot)))
+        .map(|(dst, _)| dst)
+        .collect()
+}
+
+fn stack_entry(i: &Inst, facts: &Facts) -> Option<Entry> {
+    let Op::Load { addr } = i.op else { return None };
+    let l = facts.locate(addr);
+    let slot = matches!(l.root, Root::Alloca(_));
+    slot.then_some(Entry { root: l.root, off: l.off?, size: i.ty.bytes(), ty: i.ty, val: i.dst? })
 }
 
 /// May this instruction be moved at all? (purity + trap freedom)
@@ -305,7 +318,7 @@ fn hoist_out(
     body: &HashSet<usize>,
     preheader: usize,
     ro: &HashMap<Val, u64>,
-    stack: Option<&crate::loadcse::Facts>,
+    stack: &HashSet<Val>,
 ) -> usize {
     let mut moved = 0;
     let mut buf: Vec<Val> = Vec::new();
@@ -324,7 +337,7 @@ fn hoist_out(
         let mut hit: Option<(usize, usize)> = None;
         'search: for &b in &order {
             for (ix, i) in f.blocks[b].insts.iter().enumerate() {
-                if !hoistable_op(&i.op) && !rodata_load(&i.op, i.ty, ro) && !stack_load(&i.op, stack) {
+                if !hoistable_op(&i.op) && !rodata_load(&i.op, i.ty, ro) && !i.dst.is_some_and(|d| stack.contains(&d)) {
                     continue;
                 }
                 let d = match i.dst {

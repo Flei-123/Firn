@@ -2077,6 +2077,16 @@ else
     grep -E 'FAIL' "$WORK/vk.log" | head -12 | sed 's/^/   /' || true
 fi
 
+echo "== 126b. Vulkan compute kernels written from Firn (tools/gpu/compute/run.sh, docs/GPU-COMPUTE.md) =="
+FIRNC="$FIRNC" bash tools/gpu/compute/run.sh > "$WORK/gpu_compute.log" 2>&1 && VCRC=0 || VCRC=$?
+if [ "$VCRC" -eq 0 ]; then
+    ok
+    grep -E '^   (ok|SKIP)' "$WORK/gpu_compute.log" | sed 's/^/ /'
+else
+    bad "tools/gpu/compute/run.sh failed (see .test-work/gpu_compute.log)"
+    grep -E 'FAIL|error' "$WORK/gpu_compute.log" | head -12 | sed 's/^/   /' || true
+fi
+
 echo "== 128. fUi window host over a GL window: present hook (lib/plat/fuiwin.fi) + lib/plat/fuiwingl.fi, X11 EGL/GLX and WGL (Wine) against the PutImage path (tools/gpu/fuigl/run.sh, docs/GPU.md) =="
 # Xvfb + Mesa llvmpipe: the X server's picture of the GL path equals the CPU path (PSNR >= 34, byte equal in practice), also after a resize;
 # a failing GL hook falls back to the CPU path; repaint time of both paths. A missing libEGL / Xvfb / xwd is SKIP. Only Mesa is proven.
