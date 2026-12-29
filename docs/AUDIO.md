@@ -120,7 +120,7 @@ through `tools/audio/live` and `tools/audio/loopback`.
 Not covered: event mode (`AUDCLNT_STREAMFLAGS_EVENTCALLBACK`), exclusive mode, choosing a device, device change
 (IMMNotificationClient), latency numbers on a real driver.
 
-## Live sound (28.12.2026) -- `bash tools/audio/opusenc/run.sh`, `tests/7873_livebuf.fi`
+## Live sound (28.12.2026) -- `bash tools/audio/opusenc/run.sh`, `tests/7882_livebuf.fi`
 
 What one computer plays, on another one while it plays. Three parts that also work alone:
 
