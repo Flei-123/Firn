@@ -11,17 +11,14 @@ D="$(mktemp -d)"
 trap 'kill "$DPID" 2>/dev/null; kill "$APID" 2>/dev/null; rm -rf "$D"' EXIT
 DPID=""; APID=""
 FIRNLIB="$PWD/lib" "$FIRNC" --opt-level=dev -o "$D/atspiset" tools/fui/atspiset_main.fi || { echo "atspiset: build failed"; exit 1; }
-dbus-daemon --session --nofork --address="unix:path=$D/bus" --print-pid=3 3>"$D/pid" >/dev/null 2>&1 &
-i=0
-while [ ! -S "$D/bus" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-DPID="$(cat "$D/pid" 2>/dev/null)"
-[ -S "$D/bus" ] || { echo "atspiset: private bus did not start"; exit 77; }
-FUI_ATSPI_ADDR="unix:path=$D/bus" "$D/atspiset" >"$D/app.log" 2>&1 &
+. tools/fui/dbus.sh
+start_private_bus "$D" || { echo "atspiset: private bus did not start"; exit 1; }
+FUI_ATSPI_ADDR="$BUS" "$D/atspiset" >"$D/app.log" 2>&1 &
 APID=$!
 i=0
 while ! grep -q "ATSPI READY" "$D/app.log" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
 grep -q "ATSPI READY" "$D/app.log" || { echo "atspiset: the program did not come up"; cat "$D/app.log"; exit 1; }
-python3 -I tools/fui/atspiset_test.py "unix:path=$D/bus"
+python3 -I tools/fui/atspiset_test.py "$BUS"
 R=$?
 wait "$APID"
 A=$?

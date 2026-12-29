@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: MPL-2.0
+// tools/fui/ctxpress_main.fi -- THE CONTEXT MENU BY FINGER, PEN AND CONTEXT BUTTON, without a window:
+// pointer records go into the host of a real fui.app, as the platforms send them.
+//
+//     firnc -o /tmp/ctxpress tools/fui/ctxpress_main.fi && /tmp/ctxpress
+//
+// The last line is CTXPRESS PASSED or CTXPRESS FAILED.
+import std.rt
+import std.io
+import fui.app
+import fui.app.app_fields
+import fui.action
+import fui.ctxmenu
+import fui.control
+import fui.editor
+import fui.textbuf
+import fui.event
+import fui.safearea
+import fui.scene
+import fui.painter
+import paint.canvas
+import font.metrics
+import plat.sysfont
+import plat.fuiwirt
+import window.pointers
+
+const WIDTH: usize = 420
+const HEIGHT: usize = 360
+const HELD_MS: i64 = 900
+const FINGER: u32 = 2
+
+static mut FAILED: usize = 0
+static mut CLICKS: usize = 0
+static mut RUNS: usize = 0
+static mut ACT: usize = 0
+static mut NOW: i64 = 1000
+
+fn check(ok: bool, what: str) {
+    if ok {
+        io.print("  ok    ")
+    } else {
+        io.print("  FAIL  ")
+        unsafe { FAILED = FAILED + 1 }
+    }
+    io.print_line(what)
+}
+
+fn clicked(a: *mut app.App) { unsafe { CLICKS = CLICKS + 1 } }
+
+fn run_entry(ud: u64, cx: *mut action.ActCtx) { unsafe { RUNS = RUNS + 1 } }
+
+fn entries(ud: u64, pc: *mut ctxmenu.ProviderCtx) {
+    unsafe { let e: usize = ctxmenu.pc_add(pc, ACT) }
+}
+
+unsafe fn attach(a: *mut app.App) -> bool {
+    var cv: *mut canvas.Canvas = rt.heap_alloc(4096) as *mut canvas.Canvas
+    let z: *mut painter.Painter = rt.heap_alloc(65536) as *mut painter.Painter
+    let fs: *mut metrics.FontSet = rt.heap_alloc(4096) as *mut metrics.FontSet
+    if !sysfont.sysfont_load(fs) { return false }
+    unsafe {
+        *cv = canvas.canvas_new()
+        *z = painter.painter_new()
+        if !canvas.canvas_init(cv, WIDTH, HEIGHT) || !painter.painter_init(z, cv, WIDTH, HEIGHT) { return false }
+    }
+    painter.painter_set_font(z, fs as u64)
+    app.app_attach(a as u64, z)
+    fuiwirt.host_bind(app.app_host(a))
+    return true
+}
+
+fn frame(a: *mut app.App) {
+    unsafe {
+        app.app_paint(a as u64, WIDTH, HEIGHT)
+        fuiwirt.host_painted(app.app_host(a))
+        let c: u32 = fuiwirt.host_after_layout(app.app_host(a))
+    }
+}
+
+fn advance(a: *mut app.App, ms: i64) {
+    unsafe {
+        NOW = NOW + ms
+        fuiwirt.host_tick(app.app_host(a), NOW)
+    }
+    frame(a)
+}
+
+fn pointer(a: *mut app.App, kind: u32, x: f64, y: f64) {
+    unsafe {
+        let c: u32 = fuiwirt.host_pointer_p(app.app_host(a), kind, 7 as u32, FINGER, true, x, y, 0.5, NOW)
+    }
+}
+
+fn menu_open(a: *mut app.App) -> bool { return fuiwirt.host_popup_open(app.app_host(a)) }
+
+fn close_menu(a: *mut app.App) {
+    let c: u32 = fuiwirt.host_key(app.app_host(a), fuiwirt.KEY_ESCAPE, 0 as u32)
+    frame(a)
+}
+
+fn mid_x(a: *mut app.App, n: usize) -> f64 {
+    let sc: *mut scene.Scene = app.app_scene(a)
+    return scene.node_x(sc, n) + scene.node_w(sc, n) / 2.0
+}
+
+fn mid_y(a: *mut app.App, n: usize) -> f64 {
+    let sc: *mut scene.Scene = app.app_scene(a)
+    return scene.node_y(sc, n) + scene.node_h(sc, n) / 2.0
+}
+
+fn hold(a: *mut app.App, n: usize) {
+    pointer(a, fuiwirt.PE_DOWN, mid_x(a, n), mid_y(a, n))
+    advance(a, HELD_MS)
+}
+
+fn lift(a: *mut app.App, n: usize) {
+    pointer(a, fuiwirt.PE_UP, mid_x(a, n), mid_y(a, n))
+    // what the platform host does after an event: hand the activated node on
+    let i: usize = fuiwirt.host_take_activated(app.app_host(a))
+    if i != fuiwirt.KEINER {
+        unsafe { app.app_act(a as u64, i) }
+    }
+    advance(a, 20)
+}
+
+fn long_press_on_button(a: *mut app.App, b: usize) {
+    hold(a, b)
+    check(menu_open(a), "a held finger opens the menu")
+    check(control.panel_pressed(fuiwirt.host_panel(app.app_host(a))) == control.NOBODY, "nothing under the finger stays pressed")
+    lift(a, b)
+    check(menu_open(a), "lifting the finger leaves the menu open")
+    unsafe { check(CLICKS == 0, "the button under the finger is not clicked") }
+    close_menu(a)
+    check(!menu_open(a), "Escape closes it")
+    pointer(a, fuiwirt.PE_DOWN, mid_x(a, b), mid_y(a, b))
+    advance(a, 40)
+    lift(a, b)
+    unsafe { check(CLICKS == 1 && !menu_open(a), "a short tap afterwards is a plain click") }
+}
+
+fn moving_finger(a: *mut app.App, b: usize) {
+    pointer(a, fuiwirt.PE_DOWN, mid_x(a, b), mid_y(a, b))
+    advance(a, 100)
+    pointer(a, fuiwirt.PE_MOVE, mid_x(a, b), mid_y(a, b) + 60.0)
+    advance(a, HELD_MS)
+    check(!menu_open(a), "a finger that moves first never opens a menu")
+    pointer(a, fuiwirt.PE_UP, mid_x(a, b), mid_y(a, b) + 60.0)
+    advance(a, 20)
+}
+
+fn long_press_on_field(a: *mut app.App, f: usize) {
+    var typed: str = "hello world"
+    var i: usize = 0
+    let c: u32 = fuiwirt.host_key(app.app_host(a), fuiwirt.KEY_TAB, 0 as u32)
+    while i < typed.n {
+        unsafe { let used: bool = app.app_char(a as u64, rt.ld8(typed.p as u64, i) as u32, 0 as u32) }
+        i = i + 1
+    }
+    frame(a)
+    let sc: *mut scene.Scene = app.app_scene(a)
+    pointer(a, fuiwirt.PE_DOWN, scene.node_x(sc, f) + 24.0, mid_y(a, f))
+    advance(a, HELD_MS)
+    check(menu_open(a), "a held finger in a text field opens the edit menu")
+    unsafe {
+        let t: *mut textbuf.TextBuf = editor.editor_buf(&(*a).ed[app_fields.slot_of(a, f)])
+        check(textbuf.tb_sel_a(t) == 0 && textbuf.tb_sel_b(t) == 5, "the word under the finger is selected")
+    }
+    pointer(a, fuiwirt.PE_UP, scene.node_x(sc, f) + 24.0, mid_y(a, f))
+    advance(a, 20)
+    close_menu(a)
+}
+
+// A mouse reports its context button as part of the record (window.pointers).
+fn context_button(a: *mut app.App, b: usize) {
+    var q: pointers.Pointers = pointers.pointers_new()
+    var p: pointers.Pointer = pointers.ptr_blank()
+    pointers.pointers_enable(&q, true)
+    pointers.pointers_set_context_button(&q, true)
+    pointers.pointers_single(&q, pointers.PK_DOWN, 3 as u32, pointers.PTR_MOUSE, 5.0, 5.0, 1)
+    check(pointers.pointers_next(&q, &p) && p.secondary == 1 as u32, "a context-button press is marked")
+    pointers.pointers_set_context_button(&q, false)
+    pointers.pointers_single(&q, pointers.PK_UP, 3 as u32, pointers.PTR_MOUSE, 5.0, 5.0, 2)
+    check(pointers.pointers_next(&q, &p) && p.secondary == 1 as u32, "and so is its release")
+    pointers.pointers_single(&q, pointers.PK_DOWN, 4 as u32, pointers.PTR_TOUCH, 5.0, 5.0, 3)
+    check(pointers.pointers_next(&q, &p) && p.secondary == 0 as u32, "a finger has no context button")
+}
+
+// Asked for behind the keyboard, the entry must lie above it: a press there runs it.
+fn kept_clear_of_the_bars(a: *mut app.App, b: usize) {
+    let keyboard: f64 = 200.0
+    let edge: f64 = HEIGHT as f64 - keyboard
+    safearea.set(0.0, 0.0, 0.0, keyboard)
+    frame(a)
+    let w: *mut fuiwirt.Host = app.app_host(a)
+    let c: u32 = fuiwirt.host_context(w, action.SRC_API, b, 40.0, 300.0, 300.0)
+    frame(a)
+    check(menu_open(a), "a request behind the keyboard opens")
+    let c2: u32 = fuiwirt.host_pointer_down(w, 60.0, edge - 24.0, fuiwirt.BTN_LEFT)
+    frame(a)
+    unsafe { check(RUNS == 1, "its entry lies above the keyboard") }
+    safearea.set(0.0, 0.0, 0.0, 0.0)
+}
+
+fn main() -> i32 {
+    let a: *mut app.App = app.window("Context press", WIDTH, HEIGHT)
+    unsafe { if a as u64 == 0 { return 9 } }
+    let f: usize = app.entry(a, "Name")
+    let b: usize = app.button(a, "Hold me", clicked)
+    app.end(a)
+    app.std_edit(a)
+    unsafe { if !attach(a) { return 8 } }
+    unsafe { ACT = action.act_add(app.actions(a), "demo-do", "Do it", run_entry, 0) }
+    let on: bool = app.on_context(a, b, entries)
+    frame(a)
+    long_press_on_button(a, b)
+    moving_finger(a, b)
+    long_press_on_field(a, f)
+    context_button(a, b)
+    kept_clear_of_the_bars(a, b)
+    unsafe {
+        if FAILED == 0 {
+            io.print_line("CTXPRESS PASSED")
+            return 0
+        }
+    }
+    io.print_line("CTXPRESS FAILED")
+    return 1
+}
