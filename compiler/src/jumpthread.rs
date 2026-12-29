@@ -15,7 +15,7 @@
 
 use crate::fir::{BlockId, FTy, Func, Inst, Op, Term, Val};
 use crate::fx::{HashMap, HashSet};
-use crate::mem2reg::{dominators, is_untouchable, preds, promote_allocas};
+use crate::mem2reg::{is_untouchable, preds, promote_allocas};
 
 /// Threaded edges per function and call; a bound against graphs that keep offering one.
 const MAX_EDGES: usize = 256;
@@ -29,8 +29,6 @@ struct Phi {
 struct Join {
     block: usize,
     phis: Vec<Phi>,
-    then_bb: BlockId,
-    else_bb: BlockId,
     /// predecessor and the arm it is known to take
     edges: Vec<(BlockId, BlockId)>,
 }
@@ -62,15 +60,30 @@ fn find(f: &Func) -> Option<Join> {
         })
         .collect();
     let preds = preds(f);
-    let dom = dominators(f);
-    (1..f.blocks.len()).find_map(|j| {
-        // a second way into a loop body would leave no single loop header
-        let loop_header = preds[j].iter().any(|&p| dom.has(p, j));
-        if loop_header {
-            return None;
+    let reachable = reachable_without(f, None);
+    // a second way into a loop body would leave no single loop header
+    let mut joins = (1..f.blocks.len()).filter_map(|j| join_at(f, j, &constants));
+    joins.find(|join| !is_loop_header(f, &preds, &reachable, join.block))
+}
+
+/// Which blocks does the entry reach on paths that avoid `without`?
+fn reachable_without(f: &Func, without: Option<usize>) -> Vec<bool> {
+    let mut seen = vec![false; f.blocks.len()];
+    let mut stack = vec![0];
+    while let Some(b) = stack.pop() {
+        if Some(b) == without || std::mem::replace(&mut seen[b], true) {
+            continue;
         }
-        join_at(f, j, &constants)
-    })
+        f.blocks[b].term.for_each_succ(|s| stack.push(s as usize));
+    }
+    seen
+}
+
+/// Is one of the predecessors of `j` only reached through `j`? Not asked of `mem2reg`'s
+/// dominators: with dead blocks around they name too few.
+fn is_loop_header(f: &Func, preds: &[Vec<usize>], reachable: &[bool], j: usize) -> bool {
+    let outside = reachable_without(f, Some(j));
+    preds[j].iter().any(|&p| reachable[p] && !outside[p])
 }
 
 fn join_at(f: &Func, j: usize, constants: &HashMap<Val, bool>) -> Option<Join> {
@@ -98,7 +111,7 @@ fn join_at(f: &Func, j: usize, constants: &HashMap<Val, bool>) -> Option<Join> {
     if edges.is_empty() || read_by_untouchable(f, &phis) {
         return None;
     }
-    Some(Join { block: j, phis, then_bb, else_bb, edges })
+    Some(Join { block: j, phis, edges })
 }
 
 fn read_by_untouchable(f: &Func, phis: &[Phi]) -> bool {
@@ -113,7 +126,7 @@ fn read_by_untouchable(f: &Func, phis: &[Phi]) -> bool {
 fn escaping(f: &Func, join: &Join) -> HashSet<Val> {
     let own: HashSet<Val> = join.phis.iter().map(|p| p.dst).collect();
     let mut used = Vec::new();
-    for (bi, b) in f.blocks.iter().enumerate().filter(|(bi, _)| *bi != join.block) {
+    for (_, b) in f.blocks.iter().enumerate().filter(|(bi, _)| *bi != join.block) {
         for i in &b.insts {
             match &i.op {
                 // the entry for the edge out of the join itself stays as it is
@@ -261,7 +274,6 @@ fn apply(f: &mut Func, join: &Join) {
         }
     }
     for &(pred, target) in &join.edges {
-        debug_assert!(target == join.then_bb || target == join.else_bb);
         bypass(f, join, &cells, pred, target);
     }
     drop_edges(&mut f.blocks[join.block].insts, &join.edges);

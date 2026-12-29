@@ -6,7 +6,7 @@
 //! whose address is taken, method table targets, recursive ones, bodies with inline asm.
 //! Switch: `FIRN_NO_INLINE_ONCE=1`.
 
-use crate::fir::{Func, Module, Op, Term};
+use crate::fir::{Func, Module, Op, Term, Val};
 use crate::fx::HashMap;
 use crate::inline::{allowed_at_all, inline_one, loop_blocks, name_index};
 use crate::inline_graph::CallGraph;
@@ -37,28 +37,60 @@ fn find_call(m: &Module, ci: usize, name: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// The embedded result travels through a slot; several returns of one value (the result
-/// pointer of an aggregate) cost nothing, distinct values would need a join.
-fn one_result(f: &Func) -> bool {
-    let mut values = f.blocks.iter().filter_map(|b| match b.term {
+fn returns(f: &Func) -> impl Iterator<Item = Option<Val>> + '_ {
+    f.blocks.iter().filter_map(|b| match b.term {
         Term::Ret(v) => Some(v),
         _ => None,
-    });
-    match values.next() {
-        Some(first) => values.all(|v| v == first),
-        None => false,
+    })
+}
+
+fn instructions(f: &Func) -> impl Iterator<Item = &crate::fir::Inst> {
+    f.blocks.iter().flat_map(|b| &b.insts)
+}
+
+/// Functions that can end up in the collector through direct calls.
+fn reaching_collector(m: &Module, idx: &HashMap<String, usize>) -> Vec<bool> {
+    let mut reaches: Vec<bool> =
+        m.funcs.iter().map(|f| instructions(f).any(|i| matches!(i.op, Op::GcAddr { .. }))).collect();
+    loop {
+        let mut grew = false;
+        for (i, f) in m.funcs.iter().enumerate() {
+            if reaches[i] {
+                continue;
+            }
+            reaches[i] = instructions(f).any(|inst| match &inst.op {
+                Op::Call { name, .. } => idx.get(name.as_str()).is_some_and(|&g| reaches[g]),
+                _ => false,
+            });
+            grew |= reaches[i];
+        }
+        if !grew {
+            return reaches;
+        }
     }
 }
 
-fn body_ok(m: &Module, g: usize) -> bool {
-    let f = &m.funcs[g];
+/// The embedded result travels through a slot. Several returns of one value (the result
+/// pointer of an aggregate) cost nothing, but such a body must not reach the collector: its
+/// pointers would stay in the caller's frame, where the conservative scan takes them for live.
+fn result_ok(f: &Func, collects: bool) -> bool {
+    if f.ret == crate::fir::FTy::Void {
+        return true;
+    }
+    let mut values = returns(f);
+    let Some(first) = values.next() else { return false };
+    let mut more = values.peekable();
+    more.peek().is_none() || (!collects && more.all(|v| v == first))
+}
+
+fn body_ok(f: &Func, collects: bool) -> bool {
     if !allowed_at_all(f) || f.inline_hint == Some(false) {
         return false;
     }
     if f.inst_count() > MAX_BODY_INSTS || f.blocks.len() > MAX_BODY_BLOCKS {
         return false;
     }
-    if f.ret != crate::fir::FTy::Void && !one_result(f) {
+    if !result_ok(f, collects) {
         return false;
     }
     !f.blocks.iter().any(|b| {
@@ -147,8 +179,9 @@ pub fn run(m: &mut Module) -> Vec<usize> {
     let n = m.funcs.len();
     let idx = name_index(m);
     let Sites { calls, mut home, pinned } = survey(m, &idx);
+    let collects = reaching_collector(m, &idx);
     let mut cands: Vec<usize> = (0..n)
-        .filter(|&g| calls[g] == 1 && !pinned[g] && home[g] != g && body_ok(m, g))
+        .filter(|&g| calls[g] == 1 && !pinned[g] && home[g] != g && body_ok(&m.funcs[g], collects[g]))
         .collect();
     if cands.is_empty() {
         return Vec::new();

@@ -39,3 +39,23 @@ fn a_constant_time_function_keeps_its_jumps() {
     f.constant_time = true;
     assert_eq!(run(&mut f), 0);
 }
+
+#[test]
+fn a_loop_header_stays_even_beside_dead_blocks() {
+    let (mut f, [_, _, _, j, t, _]) = flag_join();
+    // `t -> latch -> j` closes a loop; the dead block also jumps into it
+    let latch = f.add_block();
+    let dead = f.add_block();
+    f.blocks[t as usize].term = Term::Br(latch);
+    f.set_term(latch, Term::Br(j));
+    f.set_term(dead, Term::Br(latch));
+    let again = f.push(latch, FTy::Bool, Op::Const(1));
+    for inst in &mut f.blocks[j as usize].insts {
+        let dst = inst.dst.unwrap_or_default();
+        let value = if inst.ty == FTy::Bool { again } else { dst };
+        if let Op::Phi { incoming } = &mut inst.op {
+            incoming.push((latch, value));
+        }
+    }
+    assert_eq!(run(&mut f), 0);
+}
