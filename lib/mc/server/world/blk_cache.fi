@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/world/blk_cache.fi -- block states of the loaded columns (u16 per cell, same index as sv_world.Column.blocks).
+// 256 sets with 4 ways: a 16x16 chunk area maps to distinct sets, so one player window never evicts itself.
+
+import std.rt
+
+export { BlockCache, cache_new, cache_free, cache_find, cache_store, cache_count }
+
+const SET_SIDE: i32 = 16
+const SETS: usize = 256
+const WAYS: usize = 4
+const SLOTS: usize = 1024
+const KEY_BIAS: i32 = 1073741824
+
+struct BlockCache {
+    keys: u64,
+    cols: u64,
+    stamps: u64,
+    clock: u64,
+    col_bytes: usize,
+    last_key: u64,
+    last_col: u64,
+}
+
+fn key_of(cx: i32, cz: i32) -> u64 {
+    return (((cx + KEY_BIAS) as u64) << 32 as u64) | ((cz + KEY_BIAS) as u64)
+}
+
+fn set_of(cx: i32, cz: i32) -> usize {
+    return (((cx & (SET_SIDE - 1)) * SET_SIDE + (cz & (SET_SIDE - 1))) as usize) * WAYS
+}
+
+fn cache_new(col_bytes: usize) -> BlockCache {
+    let c: BlockCache = BlockCache { keys: rt.heap_alloc(SLOTS * 8), cols: rt.heap_alloc(SLOTS * 8), stamps: rt.heap_alloc(SLOTS * 8),
+        clock: 0, col_bytes: col_bytes, last_key: 0, last_col: 0 }
+    rt.mem_set(c.keys, 0 as u8, SLOTS * 8)
+    rt.mem_set(c.cols, 0 as u8, SLOTS * 8)
+    rt.mem_set(c.stamps, 0 as u8, SLOTS * 8)
+    return c
+}
+
+fn cache_free(c: *mut BlockCache) {
+    unsafe {
+        var i: usize = 0
+        while i < SLOTS {
+            let p: u64 = rt.ld64((*c).cols, i)
+            if p != 0 as u64 { rt.heap_free(p, (*c).col_bytes) }
+            i = i + 1
+        }
+        rt.heap_free((*c).keys, SLOTS * 8)
+        rt.heap_free((*c).cols, SLOTS * 8)
+        rt.heap_free((*c).stamps, SLOTS * 8)
+    }
+}
+
+fn cache_count(c: *mut BlockCache) -> usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < SLOTS {
+        unsafe { if rt.ld64((*c).keys, i) != 0 as u64 { n = n + 1 } }
+        i = i + 1
+    }
+    return n
+}
+
+fn slot_find(c: *mut BlockCache, set: usize, key: u64) -> i32 {
+    var w: usize = 0
+    while w < WAYS {
+        unsafe { if rt.ld64((*c).keys, set + w) == key { return (set + w) as i32 } }
+        w = w + 1
+    }
+    return 0 - 1
+}
+
+fn slot_oldest(c: *mut BlockCache, set: usize) -> usize {
+    unsafe {
+        var best: usize = set
+        var w: usize = 1
+        while w < WAYS {
+            if rt.ld64((*c).stamps, set + w) < rt.ld64((*c).stamps, best) { best = set + w }
+            w = w + 1
+        }
+        return best
+    }
+}
+
+fn touch(c: *mut BlockCache, slot: usize, key: u64) -> u64 {
+    unsafe {
+        (*c).clock = (*c).clock + 1
+        rt.st64((*c).stamps, slot, (*c).clock)
+        (*c).last_key = key
+        (*c).last_col = rt.ld64((*c).cols, slot)
+        return (*c).last_col
+    }
+}
+
+fn cache_find(c: *mut BlockCache, cx: i32, cz: i32) -> u64 {
+    unsafe {
+        let key: u64 = key_of(cx, cz)
+        if (*c).last_key == key { return (*c).last_col }
+        let slot: i32 = slot_find(c, set_of(cx, cz), key)
+        if slot < 0 { return 0 as u64 }
+        return touch(c, slot as usize, key)
+    }
+}
+
+fn cache_store(c: *mut BlockCache, cx: i32, cz: i32, blocks: u64) -> u64 {
+    unsafe {
+        let key: u64 = key_of(cx, cz)
+        let set: usize = set_of(cx, cz)
+        let found: i32 = slot_find(c, set, key)
+        var slot: usize = 0
+        if found >= 0 { slot = found as usize } else { slot = slot_oldest(c, set) }
+        if rt.ld64((*c).cols, slot) == 0 as u64 { rt.st64((*c).cols, slot, rt.heap_alloc((*c).col_bytes)) }
+        rt.st64((*c).keys, slot, key)
+        let p: u64 = touch(c, slot, key)
+        rt.mem_copy(p, blocks, (*c).col_bytes)
+        return p
+    }
+}

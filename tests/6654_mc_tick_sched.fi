@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MPL-2.0
+// expect_exit: 0
+// Scheduled ticks: run order, one pending tick per position and kind, collected before they run; checked against a naive model.
+
+import std.io
+import mc.server.tick.tick_sched as ts
+
+const MODEL_MAX: usize = 4096
+
+struct ModelTick {
+    used: bool,
+    due: i64,
+    order: i64,
+    x: i32,
+    z: i32,
+    kind: i32,
+}
+
+static mut model: [ModelTick; 4096] = [ModelTick { used: false, due: 0, order: 0, x: 0, z: 0, kind: 0 }; 4096]
+
+fn fail(name: str) -> i32 {
+    io.print("FAIL ")
+    io.print_line(name)
+    return 1
+}
+
+fn order_test() -> bool {
+    var s: ts.Sched = ts.sched_new()
+    ts.sched_add(&s, 1, 64, 1, 5, 2, 0)
+    ts.sched_add(&s, 0 - 30000000, 0 - 64, 29999999, 5, 1, 0)
+    ts.sched_add(&s, 3, 319, 3, 5, 1, 0 - 3)
+    let twice: bool = ts.sched_add(&s, 3, 319, 3, 5, 9, 0)
+    var t: ts.Tick = ts.Tick { x: 0, y: 0, z: 0, kind: 0 }
+    ts.sched_begin(&s)
+    let waits: bool = ts.sched_this_tick(&s, 0 - 30000000, 0 - 64, 29999999, 5) && !ts.sched_pending(&s, 0 - 30000000, 0 - 64, 29999999, 5)
+    let a: bool = ts.sched_next(&s, &t) && t.x == 3 && t.y == 319 && t.kind == 5
+    ts.sched_add(&s, 9, 9, 9, 1, 0, 0)
+    let b: bool = ts.sched_next(&s, &t) && t.x == 0 - 30000000 && t.y == 0 - 64 && t.z == 29999999
+    let c: bool = !ts.sched_next(&s, &t)
+    ts.sched_begin(&s)
+    let d: bool = ts.sched_next(&s, &t) && t.x == 9
+    let e: bool = ts.sched_next(&s, &t) && t.x == 1 && !ts.sched_next(&s, &t)
+    ts.sched_free(&s)
+    return !twice && waits && a && b && c && d && e
+}
+
+fn next_random(state: *mut u64) -> i32 {
+    unsafe {
+        *state = *state *% 6364136223846793005 as u64 +% 1442695040888963407 as u64
+        return ((*state >> 40 as u64) & 8191 as u64) as i32
+    }
+}
+
+fn model_find(x: i32, z: i32, kind: i32) -> i32 {
+    var i: usize = 0
+    while i < MODEL_MAX {
+        unsafe { if model[i].used && model[i].x == x && model[i].z == z && model[i].kind == kind { return i as i32 } }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+fn model_add(x: i32, z: i32, kind: i32, due: i64, order: i64) {
+    var i: usize = 0
+    unsafe {
+        while model[i].used { i = i + 1 }
+        model[i] = ModelTick { used: true, due: due, order: order, x: x, z: z, kind: kind }
+    }
+}
+
+fn model_pop(now: i64) -> i32 {
+    unsafe {
+        var best: i32 = 0 - 1
+        var i: usize = 0
+        while i < MODEL_MAX {
+            if model[i].used && model[i].due <= now {
+                if best < 0 || model[i].due < model[best as usize].due || (model[i].due == model[best as usize].due && model[i].order < model[best as usize].order) { best = i as i32 }
+            }
+            i = i + 1
+        }
+        return best
+    }
+}
+
+fn model_test() -> bool {
+    var s: ts.Sched = ts.sched_new()
+    var rng: u64 = 42
+    var now: i64 = 0
+    var seq: i64 = 0
+    var ran: i32 = 0
+    while now < 400 {
+        var k: i32 = 0
+        while k < 12 {
+            let x: i32 = next_random(&rng) % 24 - 12
+            let z: i32 = next_random(&rng) % 24 - 12
+            let kind: i32 = next_random(&rng) % 3
+            let delay: i32 = 1 + next_random(&rng) % 40
+            let prio: i32 = next_random(&rng) % 7 - 3
+            let fresh: bool = model_find(x, z, kind) < 0
+            if fresh { model_add(x, z, kind, now + delay as i64, (prio as i64) * 1000000 + seq) }
+            if ts.sched_pending(&s, x, 70, z, kind) == fresh { return false }
+            if ts.sched_add(&s, x, 70, z, kind, delay, prio) != fresh { return false }
+            if fresh { seq = seq + 1 }
+            k = k + 1
+        }
+        now = now + 1
+        ts.sched_begin(&s)
+        var t: ts.Tick = ts.Tick { x: 0, y: 0, z: 0, kind: 0 }
+        while ts.sched_next(&s, &t) {
+            let m: i32 = model_pop(now)
+            if m < 0 { return false }
+            unsafe {
+                if model[m as usize].x != t.x || model[m as usize].z != t.z || model[m as usize].kind != t.kind || t.y != 70 { return false }
+                model[m as usize].used = false
+            }
+            ran = ran + 1
+        }
+        if model_pop(now) >= 0 { return false }
+    }
+    ts.sched_free(&s)
+    return ran > 2000
+}
+
+fn main() -> i32 {
+    if !order_test() { return fail("order") }
+    if !model_test() { return fail("model") }
+    io.print_line("ok")
+    return 0
+}

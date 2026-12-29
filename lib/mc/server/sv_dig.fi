@@ -10,8 +10,7 @@ import mc.mc_registry
 import mc.server.sv_state
 import mc.server.sv_ver
 import mc.server.sv_send
-import mc.server.sv_edits
-import mc.server.sv_world
+import mc.server.sv_blocks
 import mc.server.ent.ent_drop
 import mc.server.inv.sv_inv
 import mc.server.inv.sv_inv_click
@@ -22,7 +21,7 @@ import mc.server.rs.rs_core
 import mc.server.rs.rs_dir
 import std.math
 
-export { dig_handle, world_peek, pos_unpack, apply_raw, apply_change, replaceable }
+export { dig_handle, pos_unpack, apply_raw, apply_change, replaceable }
 
 const STATUS_START: i32 = 0
 const STATUS_CANCEL: i32 = 1
@@ -44,28 +43,6 @@ fn pos_unpack(v: i64, x: *mut i32, y: *mut i32, z: *mut i32) {
     unsafe { *x = rx as i32 }
     unsafe { *y = ry as i32 }
     unsafe { *z = rz as i32 }
-}
-
-fn in_height(srv: *mut sv_state.Server, y: i32) -> bool {
-    unsafe { return y >= (*srv).world.min_y && y < (*srv).world.min_y + (*srv).world.height }
-}
-
-fn world_peek(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> i32 {
-    unsafe {
-        if !in_height(srv, y) { return 0 - 1 }
-        var v: i32 = 0
-        if sv_edits.edits_get(&(*srv).edits, x, y, z, &v) { return v }
-        let cx: i32 = x >> 4
-        let cz: i32 = z >> 4
-        if !(*srv).peek_ok || (*srv).peek_cx != cx || (*srv).peek_cz != cz {
-            if !sv_world.world_fill(&(*srv).world, cx, cz, &(*srv).peek) { return 0 - 1 }
-            (*srv).peek_ok = true
-            (*srv).peek_cx = cx
-            (*srv).peek_cz = cz
-        }
-        let idx: usize = (((y - (*srv).world.min_y) as usize) * 16 + ((z & 15) as usize)) * 16 + ((x & 15) as usize)
-        return rt.ld16((*srv).peek.blocks, idx) as i32
-    }
 }
 
 fn in_reach(s: *mut sv_state.Session, x: i32, y: i32, z: i32) -> bool {
@@ -104,7 +81,7 @@ fn send_ack(srv: *mut sv_state.Server, s: *mut sv_state.Session, seq: i32) {
 }
 
 fn apply_raw(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, state: i32) {
-    unsafe { sv_edits.edits_set(&(*srv).edits, x, y, z, state) }
+    sv_blocks.block_put(srv, x, y, z, state)
     broadcast_change(srv, x, y, z, state)
 }
 
@@ -182,14 +159,14 @@ fn handle_dig(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body
         if status > STATUS_FINISH { return }
         let creative: bool = (*srv).cfg.game_mode == 1
         let breaks: bool = (creative && status == STATUS_START) || (!creative && status == STATUS_FINISH)
-        if breaks && in_height(srv, y) && in_reach(s, x, y, z) {
-            let old: i32 = world_peek(srv, x, y, z)
+        if breaks && sv_blocks.block_in_height(srv, y) && in_reach(s, x, y, z) {
+            let old: i32 = sv_blocks.block_get(srv, x, y, z)
             if old > 0 {
                 apply_change(srv, x, y, z, 0)
                 ent_drop.drop_block(srv, x, y, z, old)
             }
-        } else if in_height(srv, y) {
-            let cur: i32 = world_peek(srv, x, y, z)
+        } else if sv_blocks.block_in_height(srv, y) {
+            let cur: i32 = sv_blocks.block_get(srv, x, y, z)
             if cur >= 0 { send_change(srv, s, x, y, z, cur) }
         }
         send_ack(srv, s, seq)
@@ -266,11 +243,11 @@ fn handle_place(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, bo
         let ty: i32 = y + dy
         let tz: i32 = z + dz
         var reg: mc_registry.Registry = (*srv).ver.registry_of()
-        if (*srv).rs.enabled && hand == HAND_MAIN && in_height(srv, y) && rs_core.rs_use(&(*srv).rs, x, y, z) {
+        if (*srv).rs.enabled && hand == HAND_MAIN && sv_blocks.block_in_height(srv, y) && rs_core.rs_use(&(*srv).rs, x, y, z) {
             send_ack(srv, s, seq)
             return
         }
-        if hand == HAND_MAIN && held_item_is(&reg, s, "flint_and_steel") && in_height(srv, ty) && in_reach(s, tx, ty, tz) && face >= 0 && face <= 5 {
+        if hand == HAND_MAIN && held_item_is(&reg, s, "flint_and_steel") && sv_blocks.block_in_height(srv, ty) && in_reach(s, tx, ty, tz) && face >= 0 && face <= 5 {
             let ignite: fn(*mut sv_state.Server, *mut sv_state.Session, i32, i32, i32) -> bool = (*sv_state.srv_root(srv)).ignite
             if ignite(srv, s, tx, ty, tz) {
                 send_ack(srv, s, seq)
@@ -282,16 +259,16 @@ fn handle_place(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, bo
             (*srv).rs.look = look_dir(s)
             state = rs_core.rs_place_state(&(*srv).rs, state, face, horizontal_dir(s), tx, ty, tz)
         }
-        if hand == HAND_MAIN && state > 0 && in_height(srv, ty) && in_reach(s, tx, ty, tz) && face >= 0 && face <= 5 {
-            let cur: i32 = world_peek(srv, tx, ty, tz)
+        if hand == HAND_MAIN && state > 0 && sv_blocks.block_in_height(srv, ty) && in_reach(s, tx, ty, tz) && face >= 0 && face <= 5 {
+            let cur: i32 = sv_blocks.block_get(srv, tx, ty, tz)
             if cur >= 0 && replaceable(&reg, cur) {
                 apply_change(srv, tx, ty, tz, state)
                 send_ack(srv, s, seq)
                 return
             }
         }
-        if in_height(srv, ty) {
-            let cur: i32 = world_peek(srv, tx, ty, tz)
+        if sv_blocks.block_in_height(srv, ty) {
+            let cur: i32 = sv_blocks.block_get(srv, tx, ty, tz)
             if cur >= 0 { send_change(srv, s, tx, ty, tz, cur) }
         }
         send_ack(srv, s, seq)
