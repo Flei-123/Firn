@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MPL-2.0
+// firnc1.reflect: `comptime for f in fields_of[T]() { .. }`, one copy of the
+// body per field of `T` (compiler/src/reflect.rs). Runs after the macros, so
+// `T` has to be declared in the same file.
+import rt
+import vec
+import intern
+import macrotok
+import macrodecl
+import macrosplice
+
+export { rf_walk }
+
+// `comptime for f in fields_of [ T ] ( ) {` up to the opening brace.
+const HEADER_LEN: usize = 10
+const NONE: usize = 18446744073709551615
+
+struct Field {
+    var_nr: u32,
+    name: u32,
+}
+
+fn kind_at(t: *mut macrotok.Toks, i: usize) -> u32 {
+    if i >= macrotok.tk_len(t) { return macrotok.K_SEMI }
+    return macrotok.tk_kind(t, i)
+}
+
+fn is_word(c: *mut macrodecl.Mc, t: *mut macrotok.Toks, at: usize, word: str) -> bool {
+    unsafe {
+        if kind_at(t, at) != macrotok.K_IDENT { return false }
+        return intern.intern_equal((*c).names, macrotok.tk_nr(t, at), word.p as u64, word.n)
+    }
+}
+
+fn starts_loop(t: *mut macrotok.Toks, at: usize) -> bool {
+    return kind_at(t, at) == macrotok.K_KWCOMPTIME && kind_at(t, at + 1) == macrotok.K_KWFOR
+}
+
+// The closing brace of the loop that starts at `at`, or NONE when the header
+// does not have the one supported form.
+fn loop_end(c: *mut macrodecl.Mc, t: *mut macrotok.Toks, at: usize) -> usize {
+    if kind_at(t, at + 2) != macrotok.K_IDENT || kind_at(t, at + 3) != macrotok.K_KWIN { return NONE }
+    if !is_word(c, t, at + 4, "fields_of") || kind_at(t, at + 6) != macrotok.K_IDENT { return NONE }
+    if kind_at(t, at + 5) != macrotok.K_LBRACKET || kind_at(t, at + 7) != macrotok.K_RBRACKET { return NONE }
+    if kind_at(t, at + 8) != macrotok.K_LPAREN || kind_at(t, at + 9) != macrotok.K_RPAREN { return NONE }
+    if kind_at(t, at + HEADER_LEN) != macrotok.K_LBRACE { return NONE }
+    let close: usize = macrotok.tk_closing(t, at + HEADER_LEN)
+    if close >= macrotok.tk_len(t) { return NONE }
+    return close
+}
+
+fn rf_walk(c: *mut macrodecl.Mc, file: *mut macrotok.Toks, input: *mut macrotok.Toks, out: *mut macrotok.Toks) {
+    var at: usize = 0
+    while at < macrotok.tk_len(input) {
+        if !starts_loop(input, at) {
+            macrotok.tk_push(out, input, at)
+            at = at + 1
+            continue
+        }
+        let close: usize = loop_end(c, input, at)
+        if close == NONE {
+            macrodecl.mc_put(c, "comptime for has the form 'comptime for f in fields_of[T]() { .. }'")
+            macrodecl.mc_say(c, input, at)
+            // The keyword is dropped, what follows reads as an ordinary loop.
+            at = at + 1
+            continue
+        }
+        unroll(c, file, input, at, out)
+        at = close + 1
+    }
+}
+
+fn unroll(c: *mut macrodecl.Mc, file: *mut macrotok.Toks, t: *mut macrotok.Toks, at: usize,
+    out: *mut macrotok.Toks) {
+    var names: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&names)
+    let type_nr: u32 = macrotok.tk_nr(t, at + 6)
+    if !fields(file, type_nr, &names) {
+        unknown_struct(c, t, at + 6)
+        return
+    }
+    let close: usize = macrotok.tk_closing(t, at + HEADER_LEN)
+    for i in 0..vec_len[u32](&names) {
+        let field: Field = Field { var_nr: macrotok.tk_nr(t, at + 2), name: vec_at[u32](&names, i) }
+        var copy: macrotok.Toks = macrotok.tk_new()
+        for k in (at + HEADER_LEN)..(close + 1) {
+            macrotok.tk_push(&copy, t, k)
+        }
+        var resolved: macrotok.Toks = macrotok.tk_new()
+        resolve(c, &copy, &field, &resolved)
+        rf_walk(c, file, &resolved, out)
+        macrotok.tk_free(&resolved)
+        macrotok.tk_free(&copy)
+    }
+}
+
+fn unknown_struct(c: *mut macrodecl.Mc, t: *mut macrotok.Toks, at: usize) {
+    let nr: u32 = macrotok.tk_nr(t, at)
+    macrodecl.mc_put(c, "fields_of[")
+    macrodecl.mc_name_put(c, nr)
+    macrodecl.mc_put(c, "]: no struct '")
+    macrodecl.mc_name_put(c, nr)
+    macrodecl.mc_put(c, "' is declared in this file")
+    macrodecl.mc_say(c, t, at)
+}
+
+// The field names of `struct type_nr { .. }` in declaration order.
+fn fields(t: *mut macrotok.Toks, type_nr: u32, out: *mut Vec[u32]) -> bool {
+    var at: usize = 0
+    while at < macrotok.tk_len(t) && !(macrotok.tk_kind(t, at) == macrotok.K_KWSTRUCT
+        && kind_at(t, at + 1) == macrotok.K_IDENT && macrotok.tk_nr(t, at + 1) == type_nr) {
+        at = at + 1
+    }
+    while at < macrotok.tk_len(t) && macrotok.tk_kind(t, at) != macrotok.K_LBRACE {
+        at = at + 1
+    }
+    if at >= macrotok.tk_len(t) { return false }
+    let close: usize = macrotok.tk_closing(t, at)
+    var depth: i64 = 0
+    while at < close {
+        let k: u32 = macrotok.tk_kind(t, at)
+        if k == macrotok.K_LPAREN || k == macrotok.K_LBRACKET || k == macrotok.K_LBRACE { depth = depth + 1 }
+        if k == macrotok.K_RPAREN || k == macrotok.K_RBRACKET || k == macrotok.K_RBRACE { depth = depth - 1 }
+        // Depth 1 is the struct's own brace, or the token that opened it.
+        if depth == 1 && k == macrotok.K_IDENT && kind_at(t, at + 1) == macrotok.K_COLON {
+            vec_push[u32](out, macrotok.tk_nr(t, at))
+        }
+        at = at + 1
+    }
+    return true
+}
+
+fn is_var(t: *mut macrotok.Toks, at: usize, f: *mut Field) -> bool {
+    unsafe { return kind_at(t, at) == macrotok.K_IDENT && macrotok.tk_nr(t, at) == (*f).var_nr }
+}
+
+// The body with the loop variable resolved to the field.
+fn resolve(c: *mut macrodecl.Mc, body: *mut macrotok.Toks, f: *mut Field, out: *mut macrotok.Toks) {
+    var at: usize = 0
+    while at < macrotok.tk_len(body) {
+        let k: u32 = macrotok.tk_kind(body, at)
+        let after_dot: bool = at > 0 && kind_at(body, at - 1) == macrotok.K_DOT
+        if k == macrotok.K_DOT && kind_at(body, at + 1) == macrotok.K_LPAREN && is_var(body, at + 2, f)
+        && kind_at(body, at + 3) == macrotok.K_RPAREN {
+            macrotok.tk_push(out, body, at)
+            macrotok.tk_push(out, body, at + 2)
+            unsafe { vec_set[u32](&(*out).nr, macrotok.tk_len(out) - 1, (*f).name) }
+            at = at + 4
+        } else if is_var(body, at, f) && !after_dot {
+            at = at + name_use(c, body, at, f, out)
+        } else {
+            macrotok.tk_push(out, body, at)
+            if k == macrotok.K_FSTR { in_fstring(c, body, at, f, out) }
+            at = at + 1
+        }
+    }
+}
+
+// `f.name` becomes a text literal; returns how many tokens were used up.
+fn name_use(c: *mut macrodecl.Mc, body: *mut macrotok.Toks, at: usize, f: *mut Field,
+    out: *mut macrotok.Toks) -> usize {
+    var used: usize = 3
+    if kind_at(body, at + 1) != macrotok.K_DOT || !is_word(c, body, at + 2, "name") {
+        only_two_uses(c, body, at, f)
+        used = 1
+    }
+    // Also after the error, so that the parser does not report a hole.
+    macrotok.tk_synth(out, macrotok.K_STR, body, at)
+    var text: rt.Buf = rt.buf_new()
+    unsafe { put_name(c, &text, (*f).name) }
+    let index: u32 = new_literal(c, &text, macrotok.L_STR)
+    unsafe { vec_set[u32](&(*out).nr, macrotok.tk_len(out) - 1, index) }
+    rt.buf_free(&text)
+    return used
+}
+
+fn only_two_uses(c: *mut macrodecl.Mc, t: *mut macrotok.Toks, at: usize, f: *mut Field) {
+    unsafe {
+        let var_nr: u32 = (*f).var_nr
+        macrodecl.mc_put(c, "'")
+        macrodecl.mc_name_put(c, var_nr)
+        macrodecl.mc_put(c, "' is a field: only '")
+        macrodecl.mc_name_put(c, var_nr)
+        macrodecl.mc_put(c, ".name' and 'value.(")
+        macrodecl.mc_name_put(c, var_nr)
+        macrodecl.mc_put(c, ")' are available")
+        macrodecl.mc_say(c, t, at)
+    }
+}
+
+fn put_name(c: *mut macrodecl.Mc, out: *mut rt.Buf, nr: u32) {
+    unsafe { rt.buf_push_bytes(out, intern.intern_ptr((*c).names, nr), intern.intern_length((*c).names, nr)) }
+}
+
+fn new_literal(c: *mut macrodecl.Mc, text: *mut rt.Buf, kind: u32) -> u32 {
+    unsafe {
+        let index: usize = vec_len[u32]((*c).lit_off)
+        vec_push[u32]((*c).lit_off, rt.buf_len((*c).lit) as u32)
+        vec_push[u32]((*c).lit_len, rt.buf_len(text) as u32)
+        vec_push[u32]((*c).lit_kind, kind)
+        rt.buf_push_bytes((*c).lit, rt.buf_ptr(text), rt.buf_len(text))
+        return index as u32
+    }
+}
+
+fn matches_at(p: u64, n: usize, at: usize, word: u64, len: usize) -> bool {
+    if at + len > n { return false }
+    for i in 0..len {
+        if macrosplice.byte_at(p, n, at + i) != macrosplice.byte_at(word, len, i) { return false }
+    }
+    return true
+}
+
+// The holes of an f-string: `{f.name}` becomes plain text, `.(f)` the field.
+fn in_fstring(c: *mut macrodecl.Mc, body: *mut macrotok.Toks, at: usize, f: *mut Field,
+    out: *mut macrotok.Toks) {
+    unsafe {
+        let k: usize = macrotok.tk_nr(body, at) as usize
+        var text: rt.Buf = rt.buf_new()
+        var made: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&text, rt.buf_ptr((*c).lit) +% vec_at[u32]((*c).lit_off, k) as u64,
+            vec_at[u32]((*c).lit_len, k) as usize)
+        if !rewrite_holes(c, &text, f, &made) { only_two_uses(c, body, at, f) }
+        let index: u32 = new_literal(c, &made, vec_at[u32]((*c).lit_kind, k))
+        vec_set[u32](&(*out).nr, macrotok.tk_len(out) - 1, index)
+        rt.buf_free(&text)
+        rt.buf_free(&made)
+    }
+}
+
+// False when a hole still uses the variable in another way.
+fn rewrite_holes(c: *mut macrodecl.Mc, text: *mut rt.Buf, f: *mut Field, out: *mut rt.Buf) -> bool {
+    var whole: rt.Buf = rt.buf_new()
+    var member: rt.Buf = rt.buf_new()
+    defer rt.buf_free(&whole)
+    defer rt.buf_free(&member)
+    unsafe {
+        rt.buf_push(&whole, 123 as u8)
+        put_name(c, &whole, (*f).var_nr)
+        rt.buf_push_bytes(&whole, ".name}".p as u64, 6)
+        rt.buf_push_bytes(&member, ".(".p as u64, 2)
+        put_name(c, &member, (*f).var_nr)
+        rt.buf_push(&member, 41 as u8)
+    }
+    let p: u64 = rt.buf_ptr(text)
+    let n: usize = rt.buf_len(text)
+    var depth: usize = 0
+    var clean: bool = true
+    var i: usize = 0
+    while i < n {
+        let doubled: bool = macrosplice.byte_at(p, n, i + 1) == 123 as u8
+        if depth == 0 && !doubled && matches_at(p, n, i, rt.buf_ptr(&whole), rt.buf_len(&whole)) {
+            unsafe { put_name(c, out, (*f).name) }
+            i = i + rt.buf_len(&whole)
+        } else if depth > 0 && matches_at(p, n, i, rt.buf_ptr(&member), rt.buf_len(&member)) {
+            rt.buf_push(out, 46 as u8)
+            unsafe { put_name(c, out, (*f).name) }
+            i = i + rt.buf_len(&member)
+        } else {
+            var e: usize = macrosplice.brace_step(p, n, i, &depth)
+            if depth > 0 && macrosplice.hole_word(p, n, i) > i {
+                e = macrosplice.hole_word(p, n, i)
+                unsafe {
+                    if intern.intern_find((*c).names, p +% i as u64, e - i) == (*f).var_nr as i64 { clean = false }
+                }
+            }
+            rt.buf_push_bytes(out, p +% i as u64, e - i)
+            i = e
+        }
+    }
+    return clean
+}

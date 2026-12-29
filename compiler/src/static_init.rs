@@ -61,6 +61,11 @@ impl Checker<'_> {
             return Some(self.static_str(e, ty, out));
         }
         let Type::Struct(i) = ty else { return None };
+        // Plain data comes out of the 'const fn' evaluator. Forwarding below is
+        // only for what it cannot hold: texts and empty containers.
+        if let Some(done) = self.static_computed(e, ty, out) {
+            return Some(done);
+        }
         let literal = self.constant_constructor(e);
         match literal {
             Some(lit) => Some(self.static_bytes(&lit, ty, out)),
@@ -70,6 +75,17 @@ impl Checker<'_> {
             ))),
             None => None,
         }
+    }
+
+    fn static_computed(&mut self, e: &Expr, ty: &Type, out: &mut Image) -> Option<Outcome> {
+        if !matches!(e.kind, ExprKind::Call(..)) || self.holds_str(ty) {
+            return None;
+        }
+        let value = self.run_constant(e).ok()?;
+        let mut bytes = Vec::new();
+        crate::comptime_value::encode(&value, ty, &self.tcx, e.span, &mut bytes).ok()?;
+        out.bytes.extend_from_slice(&bytes);
+        Some(Ok(()))
     }
 
     /// The octets live in `.rodata` like those of a literal; the static holds

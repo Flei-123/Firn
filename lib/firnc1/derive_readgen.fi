@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MPL-2.0
+// `derive(Json)`, reading side: the text of `from_json` for a non-generic
+// struct whose fields can all be read back (compiler/src/derive/read.rs).
+import vec
+import derive_decl
+import derive_emit
+
+export { dv_is_readable, dv_fields_readable, dv_read_methods }
+
+const C_NONE: u32 = 0
+const C_SIGNED: u32 = 1
+const C_UNSIGNED: u32 = 2
+const C_FLOAT: u32 = 3
+const C_BOOL: u32 = 4
+const C_TEXT: u32 = 5
+const C_NESTED: u32 = 6
+
+fn eq(dc: *mut derive_decl.Dc, s: usize, e: usize, lit: str) -> bool {
+    unsafe { return derive_decl.dv_eq_lit((*dc).src, s, e, lit) }
+}
+
+// `(*dc).readable` holds the name ranges of the structs that get a `from_json`.
+fn dv_is_readable(dc: *mut derive_decl.Dc, s: usize, e: usize) -> bool {
+    unsafe {
+        var k: usize = 0
+        while k < vec_len[usize](&(*dc).readable) {
+            let a: usize = vec_at[usize](&(*dc).readable, k)
+            let b: usize = vec_at[usize](&(*dc).readable, k + 1)
+            if b - a == e - s && same_text((*dc).src, a, s, e - s) { return true }
+            k = k + 2
+        }
+        return false
+    }
+}
+
+fn same_text(src: u64, a: usize, b: usize, n: usize) -> bool {
+    for i in 0..n {
+        if derive_decl.dv_at(src, a + i) != derive_decl.dv_at(src, b + i) { return false }
+    }
+    return true
+}
+
+// The class of a field type; `bits` is the width of the integer classes.
+fn class_of(dc: *mut derive_decl.Dc, s: usize, e: usize, bits: *mut usize) -> u32 {
+    unsafe { *bits = 64 }
+    if eq(dc, s, e, "i64") || eq(dc, s, e, "isize") { return C_SIGNED }
+    if eq(dc, s, e, "u64") || eq(dc, s, e, "usize") { return C_UNSIGNED }
+    if eq(dc, s, e, "f32") || eq(dc, s, e, "f64") { return C_FLOAT }
+    if eq(dc, s, e, "bool") { return C_BOOL }
+    if eq(dc, s, e, "str") { return C_TEXT }
+    unsafe { *bits = 8 }
+    if eq(dc, s, e, "i8") { return C_SIGNED }
+    if eq(dc, s, e, "u8") { return C_UNSIGNED }
+    unsafe { *bits = 16 }
+    if eq(dc, s, e, "i16") { return C_SIGNED }
+    if eq(dc, s, e, "u16") { return C_UNSIGNED }
+    unsafe { *bits = 32 }
+    if eq(dc, s, e, "i32") { return C_SIGNED }
+    if eq(dc, s, e, "u32") { return C_UNSIGNED }
+    if dv_is_readable(dc, s, e) { return C_NESTED }
+    return C_NONE
+}
+
+// All fields of the parsed struct can be read with the current set.
+fn dv_fields_readable(dc: *mut derive_decl.Dc) -> bool {
+    var bits: usize = 0
+    var k: usize = 0
+    while k < derive_emit.dv_nfields(dc) {
+        if class_of(dc, derive_emit.dv_field_ty_s(dc, k), derive_emit.dv_field_ty_e(dc, k), &bits) == C_NONE {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+fn put_name(dc: *mut derive_decl.Dc) {
+    unsafe { derive_decl.dv_put_range(dc, (*dc).name_s, (*dc).name_e) }
+}
+
+fn put_field(dc: *mut derive_decl.Dc, k: usize) {
+    var v: derive_decl.Val = derive_decl.Val { kind: 0, s: 0, e: 0 }
+    derive_emit.dv_field_val(dc, k, derive_decl.KIND_SELF, &v)
+    derive_decl.dv_put_range(dc, v.s, v.e)
+}
+
+fn put_signature(dc: *mut derive_decl.Dc) {
+    derive_decl.dv_put(dc, " -> derive_read.JsonReadError!")
+    put_name(dc)
+    derive_decl.dv_put(dc, " { ")
+}
+
+fn dv_read_methods(dc: *mut derive_decl.Dc) {
+    derive_decl.dv_put(dc, "fn from_json(source: str)")
+    put_signature(dc)
+    derive_decl.dv_put(dc, "var doc = derive_read.reader_new(); defer derive_read.reader_free(&doc); ")
+    derive_decl.dv_put(dc, "let root: u32 = try derive_read.parse(&doc, source); let value = try ")
+    put_name(dc)
+    derive_decl.dv_put(dc, ".from_json_node(&doc, root); return value } ")
+    derive_decl.dv_put(dc, "fn from_json_node(r: *derive_read.Reader, node: u32)")
+    put_signature(dc)
+    derive_decl.dv_put(dc, "let top: u32 = try derive_read.object(r, node); ")
+    var k: usize = 0
+    while k < derive_emit.dv_nfields(dc) {
+        read_field(dc, k)
+        k = k + 1
+    }
+    derive_decl.dv_put(dc, "return ")
+    put_name(dc)
+    derive_decl.dv_put(dc, " { ")
+    put_inits(dc)
+    derive_decl.dv_put(dc, " } } ")
+}
+
+fn read_field(dc: *mut derive_decl.Dc, k: usize) {
+    let s: usize = derive_emit.dv_field_ty_s(dc, k)
+    let e: usize = derive_emit.dv_field_ty_e(dc, k)
+    var bits: usize = 0
+    let class: u32 = class_of(dc, s, e, &bits)
+    if class == C_NESTED {
+        derive_decl.dv_put(dc, "let m")
+        derive_decl.dv_put_num(dc, k)
+        derive_decl.dv_put(dc, ": u32 = try derive_read.member(r, top, \"")
+        put_field(dc, k)
+        derive_decl.dv_put(dc, "\"); let v")
+        derive_decl.dv_put_num(dc, k)
+        derive_decl.dv_put(dc, " = try ")
+        derive_decl.dv_put_range(dc, s, e)
+        derive_decl.dv_put(dc, ".from_json_node(r, m")
+        derive_decl.dv_put_num(dc, k)
+        derive_decl.dv_put(dc, "); ")
+        return
+    }
+    derive_decl.dv_put(dc, "let v")
+    derive_decl.dv_put_num(dc, k)
+    derive_decl.dv_put(dc, " = try derive_read.")
+    put_reader(dc, class)
+    derive_decl.dv_put(dc, "(r, top, \"")
+    put_field(dc, k)
+    derive_decl.dv_put(dc, "\"")
+    if class == C_SIGNED || class == C_UNSIGNED {
+        derive_decl.dv_put(dc, ", ")
+        derive_decl.dv_put_num(dc, bits)
+    }
+    derive_decl.dv_put(dc, "); ")
+}
+
+fn put_reader(dc: *mut derive_decl.Dc, class: u32) {
+    if class == C_SIGNED { derive_decl.dv_put(dc, "signed") }
+    if class == C_UNSIGNED { derive_decl.dv_put(dc, "unsigned") }
+    if class == C_FLOAT { derive_decl.dv_put(dc, "float") }
+    if class == C_BOOL { derive_decl.dv_put(dc, "boolean") }
+    if class == C_TEXT { derive_decl.dv_put(dc, "text") }
+}
+
+// The reader hands out the widest type of each class.
+fn put_inits(dc: *mut derive_decl.Dc) {
+    var k: usize = 0
+    while k < derive_emit.dv_nfields(dc) {
+        let s: usize = derive_emit.dv_field_ty_s(dc, k)
+        let e: usize = derive_emit.dv_field_ty_e(dc, k)
+        var bits: usize = 0
+        let class: u32 = class_of(dc, s, e, &bits)
+        if k > 0 { derive_decl.dv_put(dc, ", ") }
+        put_field(dc, k)
+        derive_decl.dv_put(dc, ": v")
+        derive_decl.dv_put_num(dc, k)
+        let number: bool = class == C_SIGNED || class == C_UNSIGNED || class == C_FLOAT
+        if number && !eq(dc, s, e, "i64") && !eq(dc, s, e, "u64") && !eq(dc, s, e, "f64") {
+            derive_decl.dv_put(dc, " as ")
+            derive_decl.dv_put_range(dc, s, e)
+        }
+        k = k + 1
+    }
+}

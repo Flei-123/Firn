@@ -2,7 +2,7 @@
 //! **`comptime`** — evaluation at compile time.
 //!
 //! INTERFACE (fixed):
-//!   `pub(crate) fn call_on(...) -> Result<i128, (Span, String)>`
+//!   `Execution::evaluate(&mut self, e) -> Result<Value, (Span, String)>`
 //!
 //! ## What for
 //!
@@ -29,9 +29,10 @@
 //!
 //! ## What deliberately does NOT work
 //!
-//! Pointers, arrays, structs, `syscall`, floating point, GC allocation. All of
-//! that would need memory at compile time; that arrives with `emit`. An
-//! attempt ends with a message plus source position, not with wrong code.
+//! Pointers, `syscall`, GC allocation. All of that would need memory at
+//! compile time; that arrives with `emit`. An attempt ends with a message
+//! plus source position, not with wrong code. Numbers (also floating point),
+//! arrays and structs are values here.
 //!
 //! ## Limits that get honoured
 //!
@@ -43,7 +44,8 @@ use crate::ast::{BinOp, Block, Expr, ExprKind, FnDecl, Program, Stmt, UnOp};
 use crate::diag::Span;
 use crate::types::Type;
 use crate::fx::HashMap;
-use crate::comptime_value::{coerce, elem_shape, follow, follow_mut, shape_of, to_int, Shape, Value, MAX_ARRAY_LEN};
+use crate::comptime_scalar::{binary, cast, float, unary};
+use crate::comptime_value::{coerce, shape_of, to_int, Field, Shape, Value, MAX_ARRAY_LEN};
 
 /// Upper bound of statements executed per `comptime` evaluation.
 const MAX_STEPS: u64 = 2_000_000;
@@ -61,6 +63,8 @@ type Env = Vec<HashMap<String, Slot>>;
 
 #[path = "comptime_match.rs"]
 mod matching;
+#[path = "comptime_place.rs"]
+mod place;
 
 /// Result of one executed statement.
 enum Flow {
@@ -107,15 +111,10 @@ impl<'a> Execution<'a> {
         }
     }
 
-    pub(crate) fn call_on(
-        &mut self,
-        name: &str,
-        args: &[i128],
-        span: Span,
-        depth: u32,
-    ) -> Result<i128, Error> {
-        let values: Vec<Value> = args.iter().map(|a| Value::Int(*a)).collect();
-        to_int(self.call_value(name, &values, span, depth)?, span)
+    /// The value of an initialiser expression outside of any function.
+    pub(crate) fn evaluate(&mut self, e: &Expr) -> Result<Value, Error> {
+        let mut env: Env = vec![HashMap::default()];
+        self.value(e, &mut env, 0)
     }
 
     pub(crate) fn call_value(
@@ -217,13 +216,14 @@ impl<'a> Execution<'a> {
                 Ok(Flow::Next)
             }
             Stmt::AssignOp { target, op, value, span } => {
-                let rhs = self.expr(value, env, depth)?;
-                self.update(target, env, depth, *span, |old| compute(*op, old, rhs, *span))?;
+                let rhs = self.value(value, env, depth)?;
+                self.store(target, env, depth, *span, |old| binary(*op, old.clone(), rhs, *span))?;
                 Ok(Flow::Next)
             }
             Stmt::Step { target, up, span } => {
                 let delta = if *up { 1 } else { -1 };
-                self.update(target, env, depth, *span, |old| Ok(old + delta))?;
+                let (op, at) = (BinOp::Add, *span);
+                self.store(target, env, depth, at, |old| binary(op, old.clone(), Value::Int(delta), at))?;
                 Ok(Flow::Next)
             }
             Stmt::Assign { target, value, span } => {
@@ -237,7 +237,7 @@ impl<'a> Execution<'a> {
                         return Ok(self.run_match(&info, env, depth)?.0);
                     }
                 }
-                self.expr(e, env, depth)?;
+                self.value(e, env, depth)?;
                 Ok(Flow::Next)
             }
             Stmt::Block(b) => self.block(b, env, depth),
@@ -384,7 +384,6 @@ impl<'a> Execution<'a> {
         match &e.kind {
             ExprKind::Int(v) => Ok(*v),
             ExprKind::Bool(b) => Ok(if *b { 1 } else { 0 }),
-            ExprKind::Float(..) => no("floating point is not yet possible at compile time"),
             ExprKind::Ident(n) => {
                 for level in env.iter().rev() {
                     if let Some(slot) = level.get(n) {
@@ -392,58 +391,19 @@ impl<'a> Execution<'a> {
                     }
                 }
                 match self.consts.get(n) {
-                    // ROUND FIRN-LUECKEN: a float constant is a BIT PATTERN in
-                    // that table. Compile time execution has no floating point
-                    // (see the arm above), so it does not get one through the
-                    // back door either.
-                    Some((t, _)) if t.is_float() => Err((
-                        e.span,
-                        format!(
-                            "comptime: '{}' is a floating point constant, and floating \
-point is not yet possible at compile time",
-                            n
-                        ),
-                    )),
+                    // A float constant is a BIT PATTERN in that table.
+                    Some((t, _)) if t.is_float() => to_int(self.value(e, env, depth)?, e.span),
                     Some((_, v)) => Ok(*v),
                     None => Err((e.span, format!("comptime: '{}' is not known here", n))),
                 }
             }
-            ExprKind::Unary(op, inner) => {
-                let v = self.expr(inner, env, depth)?;
-                match op {
-                    UnOp::Neg => Ok(-v),
-                    UnOp::Not => Ok(if v == 0 { 1 } else { 0 }),
-                    UnOp::BitNot => Ok(!v),
-                    _ => no("pointer operations do not exist at compile time"),
-                }
-            }
-            ExprKind::Binary(op, l, r) => {
-                let a = self.expr(l, env, depth)?;
-                // Keep the short circuit: `false && f()` does not call `f`.
-                if matches!(op, BinOp::LAnd) && a == 0 {
-                    return Ok(0);
-                }
-                if matches!(op, BinOp::LOr) && a != 0 {
-                    return Ok(1);
-                }
-                let b = self.expr(r, env, depth)?;
-                compute(*op, a, b, e.span)
-            }
-            ExprKind::Index(..) => to_int(self.read_index(e, env, depth)?, e.span),
-            ExprKind::Cast(inner, te) => {
-                let v = self.expr(inner, env, depth)?;
-                match shape_of(te) {
-                    Shape::Int(t) => return Ok(crate::sema::comptime_wrap(v, &t)),
-                    Shape::Bool => return Ok((v != 0) as i128),
-                    _ => {}
-                }
-                let target = self
-                    .expr_types
-                    .get(e.id as usize)
-                    .cloned()
-                    .unwrap_or(Type::I64);
-                Ok(crate::sema::comptime_wrap(v, &target))
-            }
+            ExprKind::Float(..)
+            | ExprKind::FloatF32(_)
+            | ExprKind::Unary(..)
+            | ExprKind::Binary(..)
+            | ExprKind::Cast(..)
+            | ExprKind::Index(..)
+            | ExprKind::Field(..) => to_int(self.value(e, env, depth)?, e.span),
             ExprKind::Call(name, args, _) => {
                 if let Some(info) = matching::match_of(name) {
                     return to_int(self.match_value(&info, env, depth)?, e.span);
@@ -528,9 +488,34 @@ point is not yet possible at compile time",
                         return Ok(slot.value.clone());
                     }
                 }
-                Ok(Value::Int(self.expr(e, env, depth)?))
+                match self.consts.get(n) {
+                    Some((Type::F64, bits)) => Ok(float(f64::from_bits(*bits as u64), false)),
+                    Some((Type::F32, bits)) => Ok(float(f32::from_bits(*bits as u32) as f64, true)),
+                    _ => Ok(Value::Int(self.expr(e, env, depth)?)),
+                }
             }
-            ExprKind::Index(..) => self.read_index(e, env, depth),
+            ExprKind::Float(bits, _) => Ok(float(f64::from_bits(*bits), false)),
+            ExprKind::FloatF32(bits) => Ok(float(f32::from_bits(*bits) as f64, true)),
+            ExprKind::Unary(op, inner) => unary(*op, self.value(inner, env, depth)?, e.span),
+            ExprKind::Binary(op, l, r) => {
+                let a = self.value(l, env, depth)?;
+                // Keep the short circuit: `false && f()` does not call `f`.
+                if matches!(op, BinOp::LAnd) && to_int(a.clone(), e.span)? == 0 {
+                    return Ok(Value::Int(0));
+                }
+                if matches!(op, BinOp::LOr) && to_int(a.clone(), e.span)? != 0 {
+                    return Ok(Value::Int(1));
+                }
+                let b = self.value(r, env, depth)?;
+                binary(*op, a, b, e.span)
+            }
+            ExprKind::Cast(inner, te) => {
+                let v = self.value(inner, env, depth)?;
+                let target = self.expr_types.get(e.id as usize).cloned().unwrap_or(Type::I64);
+                cast(v, te, &target, e.span)
+            }
+            ExprKind::StructLit(name, fields, _) => self.struct_value(name, fields, env, depth),
+            ExprKind::Index(..) | ExprKind::Field(..) => self.read_place(e, env, depth),
             ExprKind::Call(name, args, _) if self.prog.funcs.iter().any(|f| f.name == *name) => {
                 let mut values = Vec::with_capacity(args.len());
                 for a in args {
@@ -542,81 +527,28 @@ point is not yet possible at compile time",
         }
     }
 
-    fn index_path<'e>(
+    fn struct_value(
         &mut self,
-        e: &'e Expr,
+        name: &str,
+        given: &[(String, Expr, Span)],
         env: &mut Env,
         depth: u32,
-    ) -> Result<(&'e Expr, Vec<i128>), Error> {
-        let mut exprs: Vec<&Expr> = Vec::new();
-        let mut cur = e;
-        while let ExprKind::Index(base, idx) = &cur.kind {
-            exprs.push(idx);
-            cur = base;
+    ) -> Result<Value, Error> {
+        let prog = self.prog;
+        let decl = prog.structs.iter().find(|s| s.name == name);
+        let mut fields = Vec::with_capacity(given.len());
+        for (field, init, _) in given {
+            let shape = decl
+                .and_then(|d| d.fields.iter().find(|f| f.0 == *field))
+                .map_or(Shape::Any, |f| shape_of(&f.1));
+            let value = coerce(self.value(init, env, depth)?, &shape);
+            fields.push(Field { name: field.clone(), shape, value });
         }
-        exprs.reverse();
-        let mut path = Vec::with_capacity(exprs.len());
-        for ie in exprs {
-            path.push(self.expr(ie, env, depth)?);
-        }
-        Ok((cur, path))
-    }
-
-    fn read_index(&mut self, e: &Expr, env: &mut Env, depth: u32) -> Result<Value, Error> {
-        let (root, path) = self.index_path(e, env, depth)?;
-        if let ExprKind::Ident(n) = &root.kind {
-            for level in env.iter().rev() {
-                if let Some(slot) = level.get(n) {
-                    return follow(&slot.value, &path, e.span).cloned();
-                }
-            }
-        }
-        let base = self.value(root, env, depth)?;
-        follow(&base, &path, e.span).cloned()
-    }
-
-    fn store(
-        &mut self,
-        target: &Expr,
-        env: &mut Env,
-        depth: u32,
-        span: Span,
-        make: impl FnOnce(&Value) -> Result<Value, Error>,
-    ) -> Result<(), Error> {
-        let (root, path) = self.index_path(target, env, depth)?;
-        let ExprKind::Ident(name) = &root.kind else {
-            return Err((
-                span,
-                "comptime: only assignments to a local variable or an element of one (no field, no pointer)".to_string(),
-            ));
-        };
-        for level in env.iter_mut().rev() {
-            if let Some(slot) = level.get_mut(name) {
-                let shape = elem_shape(&slot.shape, path.len());
-                let cell = follow_mut(&mut slot.value, &path, span)?;
-                let new = make(cell)?;
-                *cell = coerce(new, &shape);
-                return Ok(());
-            }
-        }
-        Err((span, format!("comptime: '{}' is not a local variable", name)))
-    }
-
-    fn update(
-        &mut self,
-        target: &Expr,
-        env: &mut Env,
-        depth: u32,
-        span: Span,
-        change: impl FnOnce(i128) -> Result<i128, Error>,
-    ) -> Result<(), Error> {
-        self.store(target, env, depth, span, |old| {
-            Ok(Value::Int(change(to_int(old.clone(), span)?)?))
-        })
+        Ok(Value::Struct(fields))
     }
 }
 
-fn compute(op: BinOp, a: i128, b: i128, span: Span) -> Result<i128, Error> {
+pub(crate) fn compute(op: BinOp, a: i128, b: i128, span: Span) -> Result<i128, Error> {
     let bit = |x: bool| if x { 1 } else { 0 };
     Ok(match op {
         BinOp::Add => a + b,

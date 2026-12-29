@@ -5,6 +5,7 @@ import derive_decl
 import derive_emit
 import derive_enum
 import derive_json
+import derive_readgen
 
 const NO_DERIVE: i32 = 0
 const EXPANDED: i32 = 1
@@ -65,7 +66,12 @@ fn dv_method(dc: *mut derive_decl.Dc, one: u32) {
             if one == derive_emit.D_JSON { derive_json.dv_e_json(dc) }
         } else {
             derive_emit.dv_struct_method(dc, one)
-            if one == derive_emit.D_JSON { derive_json.dv_s_json(dc) }
+            if one == derive_emit.D_JSON {
+                derive_json.dv_s_json(dc)
+                if derive_readgen.dv_is_readable(dc, (*dc).name_s, (*dc).name_e) {
+                    derive_readgen.dv_read_methods(dc)
+                }
+            }
         }
     }
 }
@@ -93,13 +99,103 @@ fn dv_generate(dc: *mut derive_decl.Dc, order: *mut Vec[u32]) -> bool {
     }
 }
 
-fn dv_has_import(src: u64, n: usize) -> bool {
+// `std.derive` must not count as imported because `std.derive_read` is.
+fn dv_has_import(src: u64, n: usize, text: str) -> bool {
     var i: usize = 0
     while i < n {
-        if derive_decl.dv_starts(src, n, i, "import std.derive") { return true }
+        if derive_decl.dv_starts(src, n, i, text) {
+            let e: usize = i + text.n
+            if e >= n || !derive_decl.dv_is_word(derive_decl.dv_at(src, e)) { return true }
+        }
         i = i + 1
     }
     return false
+}
+
+// The next line from `i` on that starts with a derive attribute, or `n`.
+fn dv_next_attr(src: u64, n: usize, i0: usize) -> usize {
+    var i: usize = i0
+    while i < n {
+        var le: usize = i
+        while le < n && derive_decl.dv_at(src, le) != 10 { le = le + 1 }
+        var lead: usize = i
+        while lead < le && (derive_decl.dv_at(src, lead) == 32 || derive_decl.dv_at(src, lead) == 9) { lead = lead + 1 }
+        if derive_decl.dv_starts(src, le, lead, "#[derive(") { return lead }
+        i = le + 1
+    }
+    return n
+}
+
+// Parses the declaration at `attr` if it is a plain struct with `Json`. A
+// broken one is skipped here: the expansion reports it.
+fn dv_json_struct(dc: *mut derive_decl.Dc, attr: usize) -> bool {
+    var order: Vec[u32] = vec_new[u32]()
+    defer vec_free[u32](&order)
+    var attr_end: usize = 0
+    derive_decl.dv_reset(dc)
+    var ok: bool = dv_names(dc, attr, &order, &attr_end) && derive_decl.dv_parse(dc, attr, attr_end)
+    var json: bool = false
+    for i in 0 as usize..vec_len[u32](&order) {
+        if vec_at[u32](&order, i) == derive_emit.D_JSON { json = true }
+    }
+    unsafe {
+        rt.buf_clear(&(*dc).err)
+        return ok && json && !(*dc).is_enum && vec_len[usize](&(*dc).gens) == 0
+    }
+}
+
+// A struct may only nest other structs of the set, so the set shrinks until it
+// is closed: first all candidates, then drop what cannot be read.
+fn dv_find_readable(dc: *mut derive_decl.Dc) {
+    unsafe {
+        var attrs: Vec[usize] = vec_new[usize]()
+        defer vec_free[usize](&attrs)
+        var at: usize = dv_next_attr((*dc).src, (*dc).n, 0)
+        while at < (*dc).n {
+            if dv_json_struct(dc, at) {
+                vec_push[usize](&attrs, at)
+                vec_push[usize](&(*dc).readable, (*dc).name_s)
+                vec_push[usize](&(*dc).readable, (*dc).name_e)
+            }
+            at = dv_next_attr((*dc).src, (*dc).n, at + 1)
+        }
+        var changed: bool = true
+        while changed {
+            changed = false
+            var keep: Vec[usize] = vec_new[usize]()
+            for i in 0 as usize..vec_len[usize](&attrs) {
+                let a: usize = vec_at[usize](&attrs, i)
+                if dv_json_struct(dc, a) && dv_is_listed(dc) {
+                    if derive_readgen.dv_fields_readable(dc) {
+                        vec_push[usize](&keep, (*dc).name_s)
+                        vec_push[usize](&keep, (*dc).name_e)
+                    } else {
+                        changed = true
+                    }
+                }
+            }
+            vec_clear[usize](&(*dc).readable)
+            for i in 0 as usize..vec_len[usize](&keep) {
+                vec_push[usize](&(*dc).readable, vec_at[usize](&keep, i))
+            }
+            vec_free[usize](&keep)
+        }
+    }
+}
+
+fn dv_is_listed(dc: *mut derive_decl.Dc) -> bool {
+    unsafe { return derive_readgen.dv_is_readable(dc, (*dc).name_s, (*dc).name_e) }
+}
+
+fn dv_put_imports(dc: *mut derive_decl.Dc) {
+    unsafe {
+        let src: u64 = (*dc).src
+        let n: usize = (*dc).n
+        if !dv_has_import(src, n, "import std.derive") { derive_decl.dv_put(dc, "import std.derive; ") }
+        if vec_len[usize](&(*dc).readable) > 0 && !dv_has_import(src, n, "import std.derive_read") {
+            derive_decl.dv_put(dc, "import std.derive_read; ")
+        }
+    }
 }
 
 fn dv_one(dc: *mut derive_decl.Dc, attr: usize, cursor: *mut usize, import_done: *mut bool) -> bool {
@@ -119,7 +215,7 @@ fn dv_one(dc: *mut derive_decl.Dc, attr: usize, cursor: *mut usize, import_done:
         }
         derive_decl.dv_put_range(dc, attr_end, (*dc).end)
         if !(*import_done) {
-            derive_decl.dv_put(dc, "import std.derive; ")
+            dv_put_imports(dc)
             *import_done = true
         }
         *cursor = (*dc).end
@@ -134,22 +230,17 @@ fn dv_one(dc: *mut derive_decl.Dc, attr: usize, cursor: *mut usize, import_done:
 fn dv_run(dc: *mut derive_decl.Dc, src: u64, n: usize) -> i32 {
     unsafe { (*dc).src = src }
     unsafe { (*dc).n = n }
-    var i: usize = 0
+    if dv_next_attr(src, n, 0) >= n { return NO_DERIVE }
+    dv_find_readable(dc)
     var cursor: usize = 0
-    var import_done: bool = dv_has_import(src, n)
-    var found: bool = false
-    while i < n {
-        var le: usize = i
+    var import_done: bool = false
+    var at: usize = dv_next_attr(src, n, 0)
+    while at < n {
+        if !dv_one(dc, at, &cursor, &import_done) { return FAILED }
+        var le: usize = at
         while le < n && derive_decl.dv_at(src, le) != 10 { le = le + 1 }
-        var lead: usize = i
-        while lead < le && (derive_decl.dv_at(src, lead) == 32 || derive_decl.dv_at(src, lead) == 9) { lead = lead + 1 }
-        if derive_decl.dv_starts(src, le, lead, "#[derive(") {
-            found = true
-            if !dv_one(dc, lead, &cursor, &import_done) { return FAILED }
-        }
-        i = le + 1
+        at = dv_next_attr(src, n, le + 1)
     }
-    if !found { return NO_DERIVE }
     unsafe { rt.buf_push_bytes(&(*dc).out, src +% cursor as u64, n - cursor) }
     return EXPANDED
 }

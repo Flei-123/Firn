@@ -15,9 +15,6 @@ pub(crate) fn check(prog: &Program, dg: &mut Diags) {
             ExprKind::Unary(UnOp::AddrOf | UnOp::InoutOf | UnOp::Deref, _) => {
                 dg.error(e.span, format!("'const fn {}' must not use pointers", f.name));
             }
-            ExprKind::Float(..) => {
-                dg.error(e.span, format!("'const fn {}' must not use floating point yet", f.name));
-            }
             _ => {}
         });
     }

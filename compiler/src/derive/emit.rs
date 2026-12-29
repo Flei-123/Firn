@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::decl::{Body, Decl};
-use super::{emit_enum, expr};
+use super::{emit_enum, expr, read};
 
-pub fn generate(decl: &Decl, names: &[String]) -> Result<String, String> {
+/// `readable` names the structs of the file that get a `from_json`.
+pub fn generate(decl: &Decl, names: &[String], readable: &[&str]) -> Result<String, String> {
     let has = |n: &str| names.iter().any(|x| x == n);
     if has("Default") && (!decl.generics.is_empty() || matches!(decl.body, Body::Enum(_))) {
         return Err("derive(Default) works on non-generic structs only".to_string());
@@ -13,7 +14,12 @@ pub fn generate(decl: &Decl, names: &[String]) -> Result<String, String> {
         match &decl.body {
             Body::Struct(fields) => match n.as_str() {
                 "Default" => frees.push_str(&struct_default(decl, fields)?),
-                _ => methods.push_str(&struct_method(n, decl, fields)),
+                _ => {
+                    methods.push_str(&struct_method(n, decl, fields));
+                    if n == "Json" && readable.contains(&decl.name.as_str()) {
+                        methods.push_str(&read::methods(decl, fields, readable));
+                    }
+                }
             },
             Body::Enum(variants) => methods.push_str(&emit_enum::method(n, decl, variants)),
         }
