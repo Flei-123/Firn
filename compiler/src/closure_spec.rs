@@ -29,8 +29,7 @@ struct Pass {
 
 /// Runs on cleaned up bodies (values in SSA form). Returns the changed and new functions.
 pub(crate) fn run(m: &mut Module) -> Vec<usize> {
-    let index = m.funcs.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
-    let mut pass = Pass { index, known: HashMap::default(), grown: 0 };
+    let mut pass = Pass::new(m);
     let mut changed = Vec::new();
     let mut i = 0;
     // a copy is appended and gets its own turn: it may hand the closure on
@@ -43,7 +42,25 @@ pub(crate) fn run(m: &mut Module) -> Vec<usize> {
     changed
 }
 
+/// Direct calls only, no copies: inlining puts a record next to the loop that calls it.
+pub(crate) fn devirtualize(m: &mut Module) -> Vec<usize> {
+    let pass = Pass::new(m);
+    let mut changed = Vec::new();
+    for fi in 0..m.funcs.len() {
+        let records = pass.records(&m.funcs[fi]);
+        if !records.is_empty() && pass.call_directly(m, fi, &records) {
+            changed.push(fi);
+        }
+    }
+    changed
+}
+
 impl Pass {
+    fn new(m: &Module) -> Pass {
+        let index = m.funcs.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
+        Pass { index, known: HashMap::default(), grown: 0 }
+    }
+
     fn function(&mut self, m: &mut Module, fi: usize) -> bool {
         let records = self.records(&m.funcs[fi]);
         if records.is_empty() {

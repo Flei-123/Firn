@@ -1591,7 +1591,7 @@ impl<'a> Lower<'a> {
         }
         // HOOK sizeof: `size_of[T]()` is a constant — at run time nothing of
         // it is left (sizeof.rs)
-        if let Some(r) = crate::sizeof::lower_hook(self, name, args, span) {
+        if let Some(r) = crate::sizeof::lower_hook(self, name, args, dest) {
             return r;
         }
         // HOOK kern: inline assembler and MMIO (core.rs, round 52)

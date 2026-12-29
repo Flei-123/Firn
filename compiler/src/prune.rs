@@ -173,6 +173,13 @@ fn live_functions(m: &Module, alternatives: &[&HashMap<String, Func>]) -> Vec<bo
     reachable(m, alternatives, &named)
 }
 
+/// One flag per function: does anything the program starts from still reach it?
+pub(crate) fn reachable_functions(m: &Module) -> Vec<bool> {
+    let mut named = root_names();
+    named.extend(crate::own::fir::root_names());
+    reachable(m, &[], &named)
+}
+
 /// The same for a module that is put together from an earlier build
 /// (`rebuild/`): keeps what `lower_reach` would have lowered.
 pub(crate) fn before_optimizer(m: &mut Module, exists: impl Fn(&str) -> bool) -> Result<(), &'static str> {
