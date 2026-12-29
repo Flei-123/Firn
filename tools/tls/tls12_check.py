@@ -766,7 +766,11 @@ def part_e():
     for host, verdict in (("expired.badssl.com", "EXPIRED"), ("wrong.host.badssl.com", "NAME"),
                           ("self-signed.badssl.com", "UNKNOWN_ISSUER"),
                           ("untrusted-root.badssl.com", "UNKNOWN_ISSUER")):
-        got = real(host)
+        # Io means the connection broke before the certificate came, so there is no verdict yet: ask again
+        for _ in range(5):
+            got = real(host)
+            if "ERRIo" not in got:
+                break
         ok("E COUNTER: %s is refused at the certificate (%s)" % (host, verdict),
            got.get("ERRCertificate") == "" and got.get("VERIFY") == verdict, str(got))
     for host, port in (("tls-v1-0.badssl.com", 1010), ("tls-v1-1.badssl.com", 1011)):

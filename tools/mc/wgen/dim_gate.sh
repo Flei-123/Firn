@@ -22,7 +22,7 @@ def offline(name):
 json.dump([{"uuid": offline("DimBot"), "name": "DimBot", "level": 4, "bypassesPlayerLimit": False}], open(sys.argv[1], "w"))
 PY
 mkfifo "$W/run/in.fifo"
-(sleep 200 > "$W/run/in.fifo" &)
+exec 4<>"$W/run/in.fifo"
 (cd "$W/run" && exec setsid nohup "$W/firnmc-server" nogui --protocol "$PROTO" < in.fifo > out.log 2>&1 & echo $! > "$W/pid")
 for _ in $(seq 1 100); do grep -q 'Done (' "$W/run/out.log" 2>/dev/null && break; sleep 0.1; done
 grep -q 'Done (' "$W/run/out.log" || { echo "  FAIL  server start"; tail -n 5 "$W/run/out.log"; exit 1; }

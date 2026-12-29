@@ -522,7 +522,7 @@ fn rotate_one(f: &mut Func, l: &LoopInfo, preds: &[Vec<usize>], guard: bool) -> 
     }
     for v in &need {
         let t = f.val_ty(*v);
-        if matches!(t, FTy::Void | FTy::V128) {
+        if t == FTy::Void || t.is_vector() {
             return false;
         }
     }
@@ -1316,7 +1316,7 @@ fn scan(
                     Some(x) => x,
                     None => continue,
                 };
-                if matches!(i.ty, FTy::V128 | FTy::Void) {
+                if i.ty == FTy::Void || i.ty.is_vector() {
                     continue;
                 }
                 let off = match off {

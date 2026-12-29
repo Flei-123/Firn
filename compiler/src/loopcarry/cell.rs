@@ -22,7 +22,7 @@ pub(super) struct Merge {
 
 /// Floats stay out, as in `loadcse`.
 pub(super) fn fits(ty: FTy) -> bool {
-    !ty.is_float() && !matches!(ty, FTy::V128 | FTy::Void)
+    !ty.is_float() && ty != FTy::Void && !ty.is_vector()
 }
 
 pub(super) struct Cell<'a> {

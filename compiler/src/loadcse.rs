@@ -355,7 +355,7 @@ pub fn run(f: &mut Func) -> usize {
                     let sz = size_of(i.ty);
                     tab.retain(|e| !facts.may_write(&i.op, i.ty, e));
                     if let Some(o) = l.off {
-                        let float_or_vec = i.ty.is_float() || i.ty == FTy::V128;
+                        let float_or_vec = i.ty.is_float() || i.ty.is_vector();
                         let same_ty = f.val_types.get(*val as usize) == Some(&i.ty);
                         if !float_or_vec && same_ty {
                             if tab.len() >= MAX_ENTRIES {

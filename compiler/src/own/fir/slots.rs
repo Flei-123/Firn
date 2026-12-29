@@ -17,7 +17,7 @@ pub(crate) struct Access {
 }
 
 fn fits(off: i64, ty: FTy) -> bool {
-    ty != FTy::V128 && ty != FTy::Void && ty.bytes() <= 8 && off >= 0 && (off % 8) as u64 + ty.bytes() <= 8
+    !ty.is_vector() && ty != FTy::Void && ty.bytes() <= 8 && off >= 0 && (off % 8) as u64 + ty.bytes() <= 8
 }
 
 impl Slots {

@@ -10,7 +10,7 @@ use crate::simd::SimdKind;
 
 wire_enum!(FTy {
     0 => I8, 1 => I16, 2 => I32, 3 => I64, 4 => U8, 5 => U16, 6 => U32, 7 => U64,
-    8 => Bool, 9 => F64, 10 => F32, 11 => V128, 12 => Ptr, 13 => Void,
+    8 => Bool, 9 => F64, 10 => F32, 11 => V128, 12 => Ptr, 13 => Void, 14 => V256,
 });
 
 wire_enum!(BinOp {
@@ -41,7 +41,8 @@ wire_enum!(SimdKind {
     74 => Shr32, 75 => Shl64, 76 => Shr64, 77 => Blend16, 78 => AesEnc, 79 => AesEncLast,
     80 => AesDec, 81 => AesDecLast, 82 => AesImc, 83 => AesKeyGenAssist, 84 => Sha256Rnds2,
     85 => Sha256Msg1, 86 => Sha256Msg2, 87 => Pclmul, 88 => Crc32U8, 89 => Crc32U64,
-    90 => CpuFeatures,
+    90 => CpuFeatures, 91 => LoadWide, 92 => StoreWide, 93 => LowU64, 94 => Half,
+    95 => MoveMaskF64, 96 => HasAvx2, 97 => ZeroUpper, 98 => Join,
 });
 
 wire_enum!(Op {

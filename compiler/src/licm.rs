@@ -53,7 +53,7 @@
 //! afterwards in the body of the outer one and moves on in the next
 //! round. In `matmul` `r * n` reaches the head of the `cc` loop that way.
 
-use crate::fir::{BinOp, Func, Inst, Op, Term, Val};
+use crate::fir::{BinOp, FTy, Func, Inst, Op, Term, Val};
 use crate::fx::{HashMap, HashSet};
 use crate::loadcse::{has_memory_effect, Entry, Facts, Root};
 
@@ -270,7 +270,8 @@ fn stack_entry(i: &Inst, facts: &Facts) -> Option<Entry> {
 }
 
 /// May this instruction be moved at all? (purity + trap freedom)
-fn hoistable_op(op: &Op) -> bool {
+fn hoistable_op(i: &Inst) -> bool {
+    let op = &i.op;
     if crate::mem2reg::is_untouchable(op) {
         return false;
     }
@@ -289,7 +290,9 @@ fn hoistable_op(op: &Op) -> bool {
         // are masked). The shuffles of loop invariant constants in `synth`
         // were recomputed in every pass.
         Op::GlobalAddr { .. } | Op::FnRef { .. } | Op::VtabAddr { .. } => true,
-        Op::Simd { kind, .. } => kind.is_pure(),
+        // A wide value must not get in front of its loop's AVX2 test, nor stay alive over the
+        // `ZeroUpper` of another one.
+        Op::Simd { kind, .. } => kind.is_pure() && i.ty != FTy::V256,
         _ => false,
     }
 }
@@ -337,7 +340,7 @@ fn hoist_out(
         let mut hit: Option<(usize, usize)> = None;
         'search: for &b in &order {
             for (ix, i) in f.blocks[b].insts.iter().enumerate() {
-                if !hoistable_op(&i.op) && !rodata_load(&i.op, i.ty, ro) && !i.dst.is_some_and(|d| stack.contains(&d)) {
+                if !hoistable_op(i) && !rodata_load(&i.op, i.ty, ro) && !i.dst.is_some_and(|d| stack.contains(&d)) {
                     continue;
                 }
                 let d = match i.dst {

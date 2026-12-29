@@ -274,7 +274,7 @@ fetched in the panic arm.
 
 ## 24.12.2026: checked loops vectorise
 
-A loop with checked `+ -` on lanes or a checked sum becomes a vector loop (`vectorize_guard.rs`). The vector
+A loop with checked `+ -` on lanes or a checked sum becomes a vector loop (`vectorize/guard.rs`). The vector
 loop never panics. It proves that no iteration it covers would have panicked and leaves the rest to the
 scalar loop, which keeps every check, so the panic happens at the same place with the same message.
 

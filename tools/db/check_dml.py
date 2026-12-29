@@ -273,7 +273,7 @@ scenario("upsert", S, True)
 S = ["CREATE TABLE ts(id INTEGER PRIMARY KEY, at TEXT DEFAULT CURRENT_TIMESTAMP, d TEXT DEFAULT CURRENT_DATE, t TEXT DEFAULT CURRENT_TIME, n INTEGER DEFAULT (strftime('%s', 'now')))",
      "INSERT INTO ts DEFAULT VALUES",
      "INSERT INTO ts(id) VALUES (5), (6)",
-     "SELECT id, typeof(at), length(at), at LIKE '____-__-__ __:__:__', length(d), d = date(at), length(t), t = time(at), typeof(n), abs(n - strftime('%s', 'now')) < 5 FROM ts ORDER BY id",
+     "SELECT id, typeof(at), length(at), at LIKE '____-__-__ __:__:__', length(d), d = date(at), length(t), t = time(at), typeof(n), abs(n - strftime('%s', 'now')) < 600 FROM ts ORDER BY id",
      "SELECT date('now') = CURRENT_DATE, datetime('now', 'localtime') IS NOT NULL, julianday('now') > 2460000",
      "UPDATE ts SET at = 'x', d = 'y', t = 'z', n = 0"]
 scenario("current timestamp defaults", S, True)

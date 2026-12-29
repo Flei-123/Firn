@@ -397,6 +397,7 @@ pub(super) fn save_line(r: &str, off: u64, t: FTy, hin: bool) -> String {
         match t {
             FTy::F32 => format!("dword ptr [rbp-{}]", off),
             FTy::V128 => format!("xmmword ptr [rbp-{}]", off),
+            FTy::V256 => format!("ymmword ptr [rbp-{}]", off),
             _ => format!("qword ptr [rbp-{}]", off),
         }
     } else {
@@ -406,11 +407,14 @@ pub(super) fn save_line(r: &str, off: u64, t: FTy, hin: bool) -> String {
         match t {
             FTy::F32 => "movss",
             FTy::V128 => "movaps",
+            FTy::V256 => "vmovdqu",
             _ => "movsd",
         }
     } else {
         "mov"
     };
+    let whole = r.replacen('x', "y", 1);
+    let r = if t == FTy::V256 { whole.as_str() } else { r };
     if hin {
         format!("{} {}, {}", op, m, r)
     } else {

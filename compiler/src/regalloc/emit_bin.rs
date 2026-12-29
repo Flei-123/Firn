@@ -53,7 +53,7 @@ pub(super) fn add_over_rax(ra: &Ra, a: Val, b: Val) -> bool {
 /// (`immediate_consts`), so it is reinterpreted when written
 /// -- `0xFFFFFFFF` becomes `-1`, and that is the same number modulo 2^32.
 pub(super) fn lea_possible(ra: &Ra, op: BinOp, ty: FTy, a: Val, b: Val, d: Val) -> bool {
-    if ty.is_float() || ty == FTy::V128 || !matches!(ra.a.loc(d), Loc::Reg(_)) {
+    if ty.is_float() || ty.is_vector() || !matches!(ra.a.loc(d), Loc::Reg(_)) {
         return false;
     }
     let is_reg = |v: Val| ra.a.imm(v).is_none() && matches!(ra.a.place(v), Loc::Reg(_));
@@ -171,7 +171,9 @@ pub(super) fn emit_bin_mem(
             Some(mm) => mm.clone(),
             None => ra.fpo(b, single),
         };
-        if is_xmm(&ob) && ob == w {
+        // `x op x` in place reads both operands before it writes, nothing to save.
+        let same_place = ob == ra.fpo(a, single);
+        if is_xmm(&ob) && ob == w && !same_place {
             e.line(&format!("movaps xmm1, {}", ob));
             ob = "xmm1".to_string();
         }

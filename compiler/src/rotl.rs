@@ -30,7 +30,7 @@ impl Tables {
                     None => continue,
                 };
                 match &i.op {
-                    Op::Const(c) if !i.ty.is_float() && i.ty != FTy::V128 => {
+                    Op::Const(c) if !i.ty.is_float() && !i.ty.is_vector() => {
                         consts.insert(d, *c);
                     }
                     Op::Bin(op, a, b2) => {

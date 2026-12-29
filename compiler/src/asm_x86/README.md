@@ -12,7 +12,7 @@ Turns the text of `codegen_x86` into the bytes GNU `as` would write. Entry: `../
 | `relax.rs` | the length of every jump and distance and the place of every label |
 | `layout.rs` | the pass over the whole text: symbols, section bytes |
 | `system.rs` | privileged and system instructions of kernel code |
-| `vector.rs` | the VEX/EVEX instructions `lib/` writes by hand |
+| `vector.rs` | the VEX/EVEX instructions `lib/` writes by hand and those of the wide loops (`wide/`) |
 
 `FIRN_ASM_THREADS=1` takes the serial path without folding or cache: it is the reference the others must equal.
 

@@ -36,7 +36,8 @@ FIRNC="$ROOT/compiler/target/release/firnc"
 SRC=tools/phi/loops.fi
 # The measured functions must stay functions: release-fast inlines all of them
 # into main, and a count over a missing body is 0 with and without the pass.
-MEASURE=(--opt-level=release-fast --no-pass=inline)
+# A vectorised loop is longer than the scalar one by design and would hide what `mem2reg` does.
+MEASURE=(--opt-level=release-fast --no-pass=inline --no-pass=vectorize)
 TMPD=$(mktemp -d)
 trap 'rm -rf "$TMPD"' EXIT
 

@@ -31,18 +31,19 @@ mkfifo "$W/vanilla/in"; exec 3<>"$W/vanilla/in"
 VPID=$!
 for _ in $(seq 1 240); do grep -q 'Done (' "$W/vanilla/server.out" 2>/dev/null && break; sleep 1; done
 grep -q 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server start"; tail -n 5 "$W/vanilla/server.out"; exit 1; }
-PORTAL_WAIT_MS=20000 FRAME_X=10 node tools/mc/wgen/portal_bot.cjs 127.0.0.1 "$VPORT" > "$W/bot1.json" 2>"$W/bot1.err"
+FRAME_X=10 node tools/mc/wgen/portal_bot.cjs 127.0.0.1 "$VPORT" > "$W/bot1.json" 2>"$W/bot1.err"
 echo "save-all flush" >&3
-sleep 3
 echo stop >&3
-for _ in $(seq 1 60); do kill -0 "$VPID" 2>/dev/null || break; sleep 1; done
+# the world is only complete once the server has exited: copying it earlier loses the portal
+for _ in $(seq 1 300); do kill -0 "$VPID" 2>/dev/null || break; sleep 1; done
+kill -0 "$VPID" 2>/dev/null && { echo "  FAIL  vanilla server did not stop"; tail -n 5 "$W/vanilla/server.out"; exit 1; }
 VPID=""
 ls "$W/vanilla/world/DIM-1/region" > "$W/regions.txt" 2>&1
 cp -r "$W/vanilla/world" "$W/firn/world"
 rm -f "$W/firn/world/session.lock"
 printf 'level-name=world\nview-distance=3\ngamemode=creative\nwhite-list=false\nserver-port=%s\n' "$FPORT" > "$W/firn/server.properties"
 mkfifo "$W/firn/in.fifo"
-(sleep 120 > "$W/firn/in.fifo" &)
+exec 4<>"$W/firn/in.fifo"
 (cd "$W/firn" && exec setsid nohup "$W/firnmc-server" nogui --protocol 763 < in.fifo > out.log 2>&1 & echo $! > "$W/fpid")
 FPID=$(cat "$W/fpid")
 for _ in $(seq 1 100); do grep -q 'Done (' "$W/firn/out.log" 2>/dev/null && break; sleep 0.2; done

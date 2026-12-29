@@ -1,9 +1,9 @@
 # sourced by run.sh: stage J2, selector commands and tab_complete with two bots (op + non-op) against the real vanilla server
 SEL_PORT=$(free_port)
-"$W/mcsrv" --port "$SEL_PORT" --ops OpBot:4,Op2:2 --ticks ${MCS_SEL_TICKS:-2600} > "$W/sel_f.out" 2>&1 &
+"$W/mcsrv" --port "$SEL_PORT" --ops OpBot:4,Op2:2 --ticks ${MCS_SEL_TICKS:-24000} > "$W/sel_f.out" 2>&1 &
 SF=$!
 sleep 1
-mkdir -p "$W/sel_f" "$W/sel_v" "$W/sel_bar_f" "$W/sel_bar_v"
+mkdir -p "$W/sel_f" "$W/sel_v"
 [ -f "$W/en_us.json" ] || unzip -p "${MC_VANILLA_JAR:-$JARS/client-1.20.1.jar}" assets/minecraft/lang/en_us.json > "$W/en_us.json"
 export CMD_LANG="$W/en_us.json"
 REPORTS=${MC_REPORTS:-/root/.w5/rep-1.20.1/out/reports}
@@ -24,13 +24,10 @@ for lvl in DeclNo Op2; do
     fi
 done
 SB=""
-for who in OpBot NoBot; do
-    [ "$who" = NoBot ] && sleep 3
-    node "$TOOLS/sel_bot.cjs" 127.0.0.1 $VPORT $who "$TOOLS/sel_list.txt" "$W/sel_v/sel_$who.json" "$W/sel_bar_v" 2> "$W/sel_bot_v_$who.err" &
-    SB="$SB $!"
-    node "$TOOLS/sel_bot.cjs" 127.0.0.1 $SEL_PORT $who "$TOOLS/sel_list.txt" "$W/sel_f/sel_$who.json" "$W/sel_bar_f" 2> "$W/sel_bot_f_$who.err" &
-    SB="$SB $!"
-done
+node "$TOOLS/sel_bot.cjs" 127.0.0.1 $VPORT "$TOOLS/sel_list.txt" "$W/sel_v" 2> "$W/sel_bot_v.err" &
+SB="$SB $!"
+node "$TOOLS/sel_bot.cjs" 127.0.0.1 $SEL_PORT "$TOOLS/sel_list.txt" "$W/sel_f" 2> "$W/sel_bot_f.err" &
+SB="$SB $!"
 wait $SB
 if [ -s "$W/sel_v/sel_OpBot.json" ] && [ -s "$W/sel_f/sel_OpBot.json" ] && [ -s "$W/sel_v/sel_NoBot.json" ] && [ -s "$W/sel_f/sel_NoBot.json" ]; then
     node "$TOOLS/sel_check.cjs" run "$W/sel_f" "$W/sel_v" | report

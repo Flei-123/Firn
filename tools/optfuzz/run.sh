@@ -21,7 +21,7 @@ outcome() { # <level option> : what the program printed, its panic message and i
 
 bad=0 panics=0
 for ((seed = FIRST; seed < FIRST + COUNT; seed++)); do
-    python3 -I tools/optfuzz/gen.py "$seed" > "$D/p.fi" || exit 2
+    python3 -I "tools/optfuzz/${GEN:-gen}.py" "$seed" > "$D/p.fi" || exit 2
     want=$(outcome --no-opt | tr -d '\0')
     # Four equal build failures would otherwise count as agreement.
     [[ $want == "no build"* ]] && { echo "NO BUILD seed=$seed: $want"; exit 2; }

@@ -240,7 +240,7 @@ fn class(t: FTy) -> Option<VT> {
                 None
             }
         }
-        FTy::Void => None,
+        FTy::V256 | FTy::Void => None,
     }
 }
 
@@ -1206,6 +1206,34 @@ fn single_consts(f: &Func) -> HashMap<Val, i128> {
     out
 }
 
+/// Values that never hold a heap address: stack slots, constants, addresses of globals and
+/// functions, and offsets inside those. Phi elimination gives one value several definitions
+/// (null on one path, an object on the other), so EVERY definition has to qualify.
+fn never_heap_address(f: &Func) -> Vec<bool> {
+    let insts = || f.blocks.iter().flat_map(|b| &b.insts);
+    let mut fixed = vec![false; f.val_types.len()];
+    for d in insts().filter_map(|i| i.dst) {
+        fixed[d as usize] = true;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in insts() {
+            let Some(d) = i.dst else { continue };
+            let keeps = match &i.op {
+                Op::Alloca { .. } | Op::Const(_) | Op::GlobalAddr { .. } | Op::FnRef { .. } | Op::VtabAddr { .. } => true,
+                Op::PtrAdd { base, .. } => fixed[*base as usize],
+                _ => false,
+            };
+            if fixed[d as usize] && !keeps {
+                fixed[d as usize] = false;
+                changed = true;
+            }
+        }
+    }
+    fixed
+}
+
 /// Round OPT-GENERAL -- which values become expression trees.
 ///
 /// A value used exactly once, in the same block, by an instruction whose
@@ -1701,34 +1729,7 @@ impl<'a> Fx<'a> {
         // global/function/vtable address. Spilling them is pure code size: a
         // function with N allocas live over its whole body spilled N per call
         // (quadratic; one 260-call palette setup alone was 660 KB of module).
-        let mut statics = vec![false; n];
-        for b in &f.blocks {
-            for i in &b.insts {
-                if let Some(d) = i.dst {
-                    if matches!(
-                        i.op,
-                        Op::Alloca { .. } | Op::Const(_) | Op::GlobalAddr { .. } | Op::FnRef { .. } | Op::VtabAddr { .. }
-                    ) {
-                        statics[d as usize] = true;
-                    }
-                }
-            }
-        }
-        // an address inside such a slot or global (ptradd of a static base) is as static
-        let mut grew = true;
-        while grew {
-            grew = false;
-            for b in &f.blocks {
-                for i in &b.insts {
-                    if let (Some(d), Op::PtrAdd { base, .. }) = (i.dst, &i.op) {
-                        if statics[*base as usize] && !statics[d as usize] {
-                            statics[d as usize] = true;
-                            grew = true;
-                        }
-                    }
-                }
-            }
-        }
+        let statics = never_heap_address(f);
         let mut idx = vec![usize::MAX; n];
         let mut cands: Vec<Val> = Vec::new();
         for v in 0..n {
@@ -4053,5 +4054,21 @@ mod tests {
         assert_eq!(&img.secs[0][..], b"Handle\0abx\ty\0");
         assert_eq!(img.labels["b"], (0, 7));
         assert_eq!(img.labels["c"], (0, 9));
+    }
+
+    /// Null on one path and an object on the other: phi elimination defines the value twice, and
+    /// the collector has to see it. An offset into a stack slot stays out of the root set.
+    #[test]
+    fn a_pointer_that_is_null_on_one_path_is_a_root() {
+        let mut f = Func::new("f", vec![FTy::Ptr], FTy::Void);
+        let merged = f.push(0, FTy::Ptr, Op::Const(0));
+        f.blocks[0].insts.push(Inst::new(Some(merged), FTy::Ptr, Op::Copy { src: 0 }));
+        let slot = f.push(0, FTy::Ptr, Op::Alloca { size: 8, align: 8 });
+        let off = f.push(0, FTy::I64, Op::Const(4));
+        let inside = f.push(0, FTy::Ptr, Op::PtrAdd { base: slot, off });
+        let field = f.push(0, FTy::Ptr, Op::PtrAdd { base: merged, off });
+        let fixed = never_heap_address(&f);
+        assert!(!fixed[0] && !fixed[merged as usize] && !fixed[field as usize]);
+        assert!(fixed[slot as usize] && fixed[inside as usize]);
     }
 }

@@ -120,7 +120,7 @@ impl Scan<'_> {
             // operand, `imul` register form, shifts and rotates (`shift.rs`).
             (Op::Bin(op, a, b), Some(p))
                 if !i.ty.is_float()
-                    && i.ty != FTy::V128
+                    && !i.ty.is_vector()
                     && i.ty.bits() >= 32
                     && std::env::var_os("FIRN_NO_COAL_INT").is_none()
                     && match op {
@@ -159,8 +159,8 @@ impl Scan<'_> {
                 if !i.ty.is_float()
                     && !from.is_float()
                     && i.ty != FTy::Bool
-                    && i.ty != FTy::V128
-                    && *from != FTy::V128
+                    && !i.ty.is_vector()
+                    && !from.is_vector()
                     && !self.alloc.imms.contains_key(src)
                     && std::env::var_os("FIRN_NO_COALESCE_INT").is_none() =>
             {

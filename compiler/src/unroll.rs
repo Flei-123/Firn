@@ -303,7 +303,7 @@ fn find(f: &Func, partial: bool) -> Option<Plan> {
             Op::Cmp { op, ty, a, b } => (op, ty, a, b),
             _ => continue,
         };
-        if cty.is_float() || cty == FTy::Ptr || cty == FTy::V128 || cty == FTy::Bool {
+        if cty.is_float() || cty == FTy::Ptr || cty.is_vector() || cty == FTy::Bool {
             continue;
         }
         // which side is the counter?

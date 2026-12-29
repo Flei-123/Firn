@@ -188,7 +188,7 @@ pub enum SimdKind {
     MinF32,
     MaxF32,
     DivF32,
-    /// Two `f64` lanes; no intrinsics of their own, `vectorize_ops.rs` makes them.
+    /// Two `f64` lanes; no intrinsics of their own, `vectorize/ops.rs` makes them.
     AddF64,
     SubF64,
     MulF64,
@@ -252,13 +252,41 @@ pub enum SimdKind {
     Crc32U8,
     Crc32U64,
     CpuFeatures,
+    // --- the wide loops of the vectorizer (`wide/`), no intrinsics ------
+    //
+    // Their own kinds for memory, so that a pass that counts on sixteen octets behind `Load` and
+    // `Store` treats these as an access it does not know.
+    LoadWide,
+    StoreWide,
+    /// The low 64 bits of a `V256`, the rest zero.
+    LowU64,
+    /// One half (`imm`) of a `V256` as a `V128`.
+    Half,
+    /// A `V256` from its low and its high half.
+    Join,
+    /// One bit per 64-bit lane: its top bit.
+    MoveMaskF64,
+    /// Whether processor and system carry AVX2 (`Bool`), found out once at the start.
+    HasAvx2,
+    /// Clears the upper halves of the vector registers: SSE code behind a wide loop would
+    /// otherwise wait for them. No `V256` may be live here.
+    ZeroUpper,
 }
 
 impl SimdKind {
     /// Pure = no memory touched, removable when unused, mergeable by CSE.
-    /// Exactly two of them are not.
     pub fn is_pure(self) -> bool {
-        !matches!(self, SimdKind::Load | SimdKind::Store | SimdKind::Store64)
+        !self.loads() && !self.stores() && self != SimdKind::ZeroUpper
+    }
+
+    /// `args[0]` is an address that is only read from.
+    pub(crate) fn loads(self) -> bool {
+        matches!(self, SimdKind::Load | SimdKind::LoadWide)
+    }
+
+    /// `args[0]` is an address that is only written to, `args[1]` the value.
+    pub(crate) fn stores(self) -> bool {
+        matches!(self, SimdKind::Store | SimdKind::Store64 | SimdKind::StoreWide)
     }
 }
 
@@ -1316,10 +1344,14 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
         SimdKind::RcpF32 => un_src(e, fr, "rcpps", need(dst)?, args[0], None),
         SimdKind::RsqrtF32 => un_src(e, fr, "rsqrtps", need(dst)?, args[0], None),
         SimdKind::ShufF32 => bin_imm(e, fr, "shufps", need(dst)?, args[0], args[1], imm),
-        SimdKind::MoveMaskF32 | SimdKind::MoveMask8 => {
+        SimdKind::MoveMaskF32 | SimdKind::MoveMaskF64 | SimdKind::MoveMask8 => {
             let d = need(dst)?;
             let ra = xget(e, fr, args[0]);
-            let m = if kind == SimdKind::MoveMask8 { "pmovmskb" } else { "movmskps" };
+            let m = match kind {
+                SimdKind::MoveMask8 => "pmovmskb",
+                SimdKind::MoveMaskF64 => "movmskpd",
+                _ => "movmskps",
+            };
             e.line(&format!("{} eax, {}", m, ra));
             store_dst(e, fr, d, "rax");
         }
@@ -1394,6 +1426,13 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
             emit_cpuid(e);
             store_dst(e, fr, d, "rax");
         }
+        SimdKind::LoadWide
+        | SimdKind::StoreWide
+        | SimdKind::LowU64
+        | SimdKind::Half
+        | SimdKind::Join
+        | SimdKind::HasAvx2
+        | SimdKind::ZeroUpper => return Err("internal error: a wide instruction outside of wide/".into()),
     }
     Ok(())
 }

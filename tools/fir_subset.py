@@ -16,6 +16,12 @@ def mask_type_ids(body):
     return body
 
 
+def number_texts(body):
+    # firnc0 names a static text by its content hash, firnc1 by lowering order: compare by first use.
+    names = {}
+    return re.sub(r"@text#[0-9a-f]+", lambda m: names.setdefault(m.group(0), f"@text#{len(names)}"), body)
+
+
 def blocks(path):
     out = {}
     name = None
@@ -27,7 +33,7 @@ def blocks(path):
         elif name is not None:
             cur.append(line)
             if line == "}":
-                out[name] = mask_type_ids("\n".join(cur))
+                out[name] = number_texts(mask_type_ids("\n".join(cur)))
                 name = None
     return out
 

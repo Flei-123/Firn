@@ -24,6 +24,8 @@ pub(super) fn layout(f: &Func, extra_slots: u64) -> (Frame, Vec<(&'static str, u
         // of sixteen therefore suffices.
         if f.val_types.get(idx) == Some(&FTy::V128) {
             cursor = align_up(cursor + 16, 16);
+        } else if f.val_types.get(idx) == Some(&FTy::V256) {
+            cursor += 32;
         } else {
             cursor += 8;
         }
@@ -183,7 +185,7 @@ pub(super) fn compact_frame(
     keys.sort_unstable();
     for off in keys {
         let members = groups.remove(&off).unwrap_or_default();
-        if members.iter().any(|v| f.val_ty(*v) == FTy::V128) {
+        if members.iter().any(|v| f.val_ty(*v).is_vector()) {
             wide.push((members, off));
             continue;
         }
@@ -206,7 +208,7 @@ pub(super) fn compact_frame(
         }
     }
     for (off, v) in &owned {
-        if f.val_ty(*v) == FTy::V128 {
+        if f.val_ty(*v).is_vector() {
             wide.push((vec![*v], *off));
         } else {
             private.push((vec![*v], *off));
@@ -252,8 +254,9 @@ pub(super) fn compact_frame(
     }
     let mut wide_cursor = 0u64;
     let mut wide_off: HashMap<u64, u64> = HashMap::default();
-    for (_members, old) in &wide {
-        wide_cursor = align_up(wide_cursor + 16, 16);
+    for (members, old) in &wide {
+        let size = members.iter().map(|v| f.val_ty(*v).bytes()).max().unwrap_or(16);
+        wide_cursor = align_up(wide_cursor + size, 16);
         wide_off.insert(*old, wide_cursor);
     }
     let wide_words = wide_cursor / 8;

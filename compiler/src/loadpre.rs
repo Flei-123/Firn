@@ -41,7 +41,7 @@ fn candidates(f: &Func, bi: usize, facts: &Facts) -> Vec<Cand> {
                     (Root::Global(n), Some(0)) => (n.clone(), 0),
                     _ => continue,
                 };
-                if i.ty.is_float() || i.ty == FTy::V128 || i.dst.is_none() {
+                if i.ty.is_float() || i.ty.is_vector() || i.dst.is_none() {
                     continue;
                 }
                 let size = (i.ty.bits() / 8).max(1) as u64;

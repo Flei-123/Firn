@@ -3,28 +3,38 @@
 minecraft-data blockCollisionShapes for EVERY state of the modelled families (s11: panes, bars, anvils, cauldrons, hoppers, farmland, dirt path, soul sand, mud, honey), as 1/32 voxel sets (union of boxes).
 Prints 'ok <family> <n>' lines, 'MISSING' for states of the families that got no shape, 'DIFF' lines; exit 1 on any difference.
 Informational: block names with a partial (non-cube) shape that mc_shapes does not model."""
-import json, sys
+import functools, json, sys
 dump, d = sys.argv[1], sys.argv[2]
 cs = json.load(open(d + "/blockCollisionShapes.json"))
 bl = json.load(open(d + "/blocks.json"))
 shapes = cs["shapes"]
 
-_vc = {}
-def vox(boxes):
-    key = tuple(tuple(b) for b in boxes)
-    if key not in _vc:
-        _vc[key] = vox_(boxes)
-    return _vc[key]
+# A shape is one integer with a bit per 1/32 voxel: 64 KiB at most. A set of tuples took megabytes per
+# shape, and a broken dump with huge coordinates filled the memory of the whole machine.
+LOW, SIDE = -16, 80
 
+def vox(boxes):
+    return vox_(tuple(tuple(b) for b in boxes))
+
+@functools.lru_cache(maxsize=1024)
 def vox_(boxes):
-    s = set()
+    mask = 0
     for b in boxes:
-        x0, y0, z0, x1, y1, z1 = [round(c * 32) for c in b]
+        x0, y0, z0, x1, y1, z1 = [round(c * 32) - LOW for c in b]
+        if not all(0 <= v <= SIDE for v in (x0, y0, z0, x1, y1, z1)):
+            sys.exit("DIFF box outside the voxel grid: %r" % (b,))
+        if x1 <= x0 or y1 <= y0 or z1 <= z0:
+            continue
+        row = ((1 << (z1 - z0)) - 1) << z0
+        plane = 0
+        for y in range(y0, y1):
+            plane |= row << (y * SIDE)
         for x in range(x0, x1):
-            for y in range(y0, y1):
-                for z in range(z0, z1):
-                    s.add((x, y, z))
-    return s
+            mask |= plane << (x * SIDE * SIDE)
+    return mask
+
+def voxels(mask):
+    return bin(mask).count("1")
 
 got = {}
 for line in open(dump):
@@ -33,6 +43,9 @@ for line in open(dump):
         continue
     st, code, nb = int(t[1]), int(t[2]), int(t[3])
     nums = list(map(int, t[4:]))
+    # A wrong box count would otherwise build boxes until the memory of the machine is full.
+    if len(nums) != nb * 6:
+        sys.exit("DIFF state %d: %d boxes announced, %d numbers follow" % (st, nb, len(nums)))
     got[st] = (code, [tuple(c / 32 for c in nums[i * 6:i * 6 + 6]) for i in range(nb)])
 
 fams = [("fence", lambda n: n.endswith("_fence")), ("fence_gate", lambda n: n.endswith("_fence_gate")),
@@ -83,11 +96,11 @@ for b in bl:
                 cnt[fam] = cnt.get(fam, 0) + 1
             continue
         code, boxes = got[st]
-        have = vox(boxes) if code != 65535 else set()
+        have = vox(boxes) if code != 65535 else 0
         if have != exp:
             bad += 1
             if bad < 30:
-                print("DIFF", fam, name, st, "code", code, "missing", len(exp - have), "extra", len(have - exp))
+                print("DIFF", fam, name, st, "code", code, "missing", voxels(exp & ~have), "extra", voxels(have & ~exp))
         else:
             cnt[fam] = cnt.get(fam, 0) + 1
 for f, n in cnt.items():

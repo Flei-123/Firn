@@ -101,10 +101,7 @@ pub(super) fn fp_taugt(f: &Func) -> Vec<bool> {
                 // TEMPO 15: `GetU32`/`GetU16` read their vector from the
                 // xmm register (`movd`/`pextrw`); their result is an
                 // integer and gets NO `ok` here.
-                Op::Simd { kind, .. } => {
-                    v128_ra_kind(*kind)
-                        || matches!(kind, crate::simd::SimdKind::GetU32 | crate::simd::SimdKind::GetU16 | crate::simd::SimdKind::GetU64)
-                }
+                Op::Simd { kind, .. } => v128_ra_kind(*kind) || vector_to_scalar(*kind),
                 _ => false,
             };
             if !use_ok {

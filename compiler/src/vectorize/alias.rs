@@ -4,7 +4,7 @@
 
 use crate::fir::{BinOp, CmpOp, FTy, Op, Val};
 use crate::vectorize::Plan;
-use crate::vectorize_build::Em;
+use crate::vectorize::build::Em;
 
 enum Cnd {
     Le(Val, Val),
@@ -23,8 +23,8 @@ fn any_of(em: &mut Em, alts: &[Cnd]) {
             em.branch(cond, ok, nx);
             em.cur = nx;
         } else {
-            let h = em.h;
-            em.branch(cond, ok, h);
+            let fail = em.fail;
+            em.branch(cond, ok, fail);
         }
     }
     em.cur = ok;

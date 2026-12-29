@@ -851,6 +851,14 @@ pub(crate) fn emit(e: &mut Emitter, fr: &Frame, i: &Inst) -> Result<(), String> 
             emit_cpu_features(e);
             store_dst(e, fr, d, A);
         }
+        SimdKind::MoveMaskF64
+        | SimdKind::LoadWide
+        | SimdKind::StoreWide
+        | SimdKind::LowU64
+        | SimdKind::Half
+        | SimdKind::Join
+        | SimdKind::HasAvx2
+        | SimdKind::ZeroUpper => return Err("internal error: an x86 instruction on aarch64".into()),
     }
     Ok(())
 }
