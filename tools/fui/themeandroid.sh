@@ -5,6 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 . tools/android/emulator.sh
+emu_available || { echo "THEME ANDROID: no emulator -- not testable"; exit 77; }
 PKG=org.firn.themefollow
 W=$(mktemp -d "${TMPDIR:-/tmp}/themeandroid.XXXXXX")
 SHOTS=${1:-$W/shots}

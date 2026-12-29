@@ -9,6 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 . tools/android/emulator.sh
 . tools/android/dismiss_anr.sh
+emu_available || { echo "CTXMENU ANDROID: no emulator -- not testable"; exit 77; }
 PKG=org.firn.ctxmenutest
 W=$(mktemp -d "${TMPDIR:-/tmp}/ctxandroid.XXXXXX")
 SHOTS=${1:-$W/shots}

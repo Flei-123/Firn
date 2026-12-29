@@ -41,6 +41,16 @@ build() {
     "$FIRNC" --opt-level=dev -o "$W/$1" "tools/fui/$1_main.fi"
 }
 
+# A gate that needs something the machine may lack (emulator, Wine, private D-Bus):
+# exit 77 = not testable, anything else but 0 fails the run.
+gate_or_skip() {
+    gate_rc=0
+    gate_log="$W/$(basename "$1" .sh).log"
+    FIRNC="$FIRNC" bash "$1" >"$gate_log" 2>&1 || gate_rc=$?
+    tail -n 4 "$gate_log"
+    if [ "$gate_rc" != 0 ] && [ "$gate_rc" != 77 ]; then echo "$1 FAILED ($gate_rc)"; exit 1; fi
+}
+
 echo "== 0. ONE FOCUS RING GEOMETRY: CALLERS GIVE THE BODY =="
 sh tools/fui/check_focus_ring.sh
 mkdir -p "$W/ringprobe/lib/fui"
@@ -204,6 +214,13 @@ if command -v chromium >/dev/null 2>&1; then
 else
     echo "  SKIP: chromium missing -- the web theme is not run"
 fi
+# The theme chooser that apps embed (lib/fui/themepick).
+build themepick
+mkdir -p "$W/themepick-home"
+FUI_THEME_DIR="$W/themepick-home" "$W/themepick"
+# The saved theme on Windows and Android.
+gate_or_skip tools/fui/themewine.sh
+gate_or_skip tools/fui/themeandroid.sh
 # Partial repaint gives byte for byte the picture of a full repaint (with its own negative control).
 "$FIRNC" --opt-level=release-fast -o "$W/scenerepaint" tools/fui/scenerepaint_main.fi
 mkdir -p "$W/repaint-home"
@@ -889,6 +906,10 @@ echo "== 18p7. CONTEXT MENUS (lib/fui/action.fi, ctxmenu.fi, menuview.fi, ctxstd
 #               optimised, like tempo)
 build ctxmenu
 "$W/ctxmenu"
+# Long press and the mouse context button through the window host, then on a device.
+build ctxpress
+"$W/ctxpress"
+gate_or_skip tools/android/ctxmenu_check.sh
 build menuview
 "$W/menuview"
 "$FIRNC" --opt-level=release-fast -o "$W/menuview_fast" tools/fui/menuview_main.fi
@@ -1036,7 +1057,7 @@ build screenax
 "$W/screenax"
 build screenaxbench
 "$W/screenaxbench"
-FIRNC="$FIRNC" sh tools/fui/screenax.sh; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 77 ] || exit 1
+gate_or_skip tools/fui/screenax.sh
 "$FIRNC" --opt-level=dev -o "$W/fuiapp_chat" examples/fui_apps/chat/main.fi
 for th in light dark; do
     "$W/fuiapp_chat" --theme $th --shot "$W/chat-$th.png"
@@ -1306,14 +1327,8 @@ grep -q "FONTPICK choice=mono loaded=1 " "$W/fontpick.out" || { echo "fontpick: 
 grep -q "FONTPICK choice=inter loaded=0 .* files=0" "$W/fontpick.out" || { echo "fontpick: missing web fonts not reported"; exit 1; }
 # W10: the AT-SPI bridge on a private dbus-daemon, headless and in a real window (own Xvfb);
 # exit 77 = prerequisites missing (not testable), anything else but 0 fails the run
-rc=0
-FIRNC="$FIRNC" sh tools/fui/atspi.sh >"$W/atspi.log" 2>&1 || rc=$?
-tail -n 4 "$W/atspi.log"
-if [ "$rc" != 0 ] && [ "$rc" != 77 ]; then echo "atspi FAILED ($rc)"; exit 1; fi
-rc=0
-FIRNC="$FIRNC" sh tools/fui/atspiset.sh >"$W/atspiset.log" 2>&1 || rc=$?
-tail -n 3 "$W/atspiset.log"
-if [ "$rc" != 0 ] && [ "$rc" != 77 ]; then echo "atspiset FAILED ($rc)"; exit 1; fi
+gate_or_skip tools/fui/atspi.sh
+gate_or_skip tools/fui/atspiset.sh
 # W23-c: the UIA COM glue (Windows-only program), cross-built and run under Wine; skipped without Wine
 if [ -x /usr/lib/wine/wine64 ]; then
     rc=0
@@ -1323,10 +1338,7 @@ if [ -x /usr/lib/wine/wine64 ]; then
     FIRNC="$FIRNC" sh tools/fui/uiatextcom.sh >"$W/uiatextcom.log" 2>&1 || rc=$?
     tail -n 2 "$W/uiatextcom.log"
     if [ "$rc" != 0 ]; then echo "uiatextcom FAILED ($rc)"; exit 1; fi
-    rc=0
-    FIRNC="$FIRNC" bash tools/fui/appwin_wine.sh >"$W/appwin_wine.log" 2>&1 || rc=$?
-    tail -n 3 "$W/appwin_wine.log"
-    if [ "$rc" != 0 ] && [ "$rc" != 77 ]; then echo "appwin_wine FAILED ($rc)"; exit 1; fi
+    gate_or_skip tools/fui/appwin_wine.sh
 else
     echo "  uiacom: wine missing, skipped"
 fi

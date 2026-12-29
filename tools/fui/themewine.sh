@@ -10,6 +10,8 @@ W=$(mktemp -d "${TMPDIR:-/tmp}/themewine.XXXXXX")
 SHOTS=${1:-$W/shots}
 mkdir -p "$SHOTS" "$W/store"
 export WINEPREFIX="$W/prefix" WINEDEBUG=-all
+[ -x /usr/lib/wine/wine64 ] && command -v Xvfb >/dev/null && command -v xdotool >/dev/null ||
+    { echo "THEME WINDOWS: no Wine, Xvfb or xdotool -- not testable"; exit 77; }
 trap 'wineserver -k >/dev/null 2>&1 || true; kill "${XPID:-}" 2>/dev/null || true; rm -rf "$W"' EXIT
 . tools/fui/xvfb.sh
 . tools/fui/wineboot.sh

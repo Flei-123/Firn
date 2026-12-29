@@ -12,18 +12,15 @@ D="$(mktemp -d)"
 trap 'kill "$DPID" 2>/dev/null; kill "$APID" 2>/dev/null; kill "$XPID" 2>/dev/null; rm -rf "$D"' EXIT
 DPID=""; APID=""; XPID=""
 FIRNLIB="$PWD/lib" "$FIRNC" --opt-level=dev -o "$D/atspi" tools/fui/atspi_main.fi || { echo "atspi: build failed"; exit 1; }
-dbus-daemon --session --nofork --address="unix:path=$D/bus" --print-pid=3 3>"$D/pid" >/dev/null 2>&1 &
-i=0
-while [ ! -S "$D/bus" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-DPID="$(cat "$D/pid" 2>/dev/null)"
-[ -S "$D/bus" ] || { echo "atspi: private bus did not start"; exit 77; }
-FUI_ATSPI_ADDR="unix:path=$D/bus" FUI_ATSPI_JSON="$D/tree.json" "$D/atspi" >"$D/app.log" 2>&1 &
+. tools/fui/dbus.sh
+start_private_bus "$D" || { echo "atspi: private bus did not start"; exit 1; }
+FUI_ATSPI_ADDR="$BUS" FUI_ATSPI_JSON="$D/tree.json" "$D/atspi" >"$D/app.log" 2>&1 &
 APID=$!
 i=0
 while ! grep -q "ATSPI READY" "$D/app.log" 2>/dev/null && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
 grep -q "ATSPI READY" "$D/app.log" || { echo "atspi: the program did not come up"; cat "$D/app.log"; exit 1; }
 head -n 1 "$D/app.log"
-python3 -I tools/fui/atspi_test.py "unix:path=$D/bus" "$D/tree.json"
+python3 -I tools/fui/atspi_test.py "$BUS" "$D/tree.json"
 R=$?
 wait "$APID" 2>/dev/null
 tail -n 2 "$D/app.log"
@@ -34,13 +31,13 @@ command -v Xvfb >/dev/null 2>&1 || { echo "atspi: no Xvfb -- the live window pha
 FIRNLIB="$PWD/lib" "$FIRNC" --opt-level=dev -o "$D/atspilive" tools/fui/atspilive_main.fi || { echo "atspi: live build failed"; exit 1; }
 . tools/fui/xvfb.sh
 start_xvfb "$D" 1280x800x24 || { echo "atspi: Xvfb did not start -- live phase not testable"; exit 0; }
-FUI_ATSPI="unix:path=$D/bus" "$D/atspilive" >"$D/live.log" 2>&1 &
+FUI_ATSPI="$BUS" "$D/atspilive" >"$D/live.log" 2>&1 &
 APID=$!
 i=0
 while ! grep -q "ATSPI LIVE" "$D/live.log" 2>/dev/null && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done
 sleep 1
 echo "-- live window ($(head -n 1 "$D/live.log"))"
-python3 -I tools/fui/atspi_test.py "unix:path=$D/bus" "$D/tree.json" --live
+python3 -I tools/fui/atspi_test.py "$BUS" "$D/tree.json" --live
 R=$?
 i=0
 while kill -0 "$APID" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
