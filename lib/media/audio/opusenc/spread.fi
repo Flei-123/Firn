@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MPL-2.0
+// How strongly pulses are spread (0 none .. 3 aggressive), from how noise-like the spectrum is; and the shape of the
+// pitch filter, from how noise-like it is at the top.
+import std.lanes.vf4
+import media.audio.opusenc.fmem
+import media.audio.opusenc.energy
+
+export { Spreader, spreader_new, spread_choose }
+
+const NB: i32 = 21
+
+struct Spreader {
+    choice: i32,
+    average: i32,
+    top_average: i32,
+    tapset: i32,
+}
+
+fn spreader_new() -> Spreader { return Spreader { choice: 2, average: 256, top_average: 0, tapset: 0 } }
+
+struct Small { a: i32, b: i32, c: i32 }
+
+// How many of the values are below a half, a quarter and an eighth of the average magnitude.
+fn count_small(x: u64, n: i32) -> Small {
+    let one = vf4.splat(1.0 as f32)
+    let size = vf4.splat(n as f32)
+    let ta = vf4.splat(0.25 as f32)
+    let tb = vf4.splat(0.0625 as f32)
+    let tc = vf4.splat(0.015625 as f32)
+    let none = vf4.zero()
+    var a = vf4.zero()
+    var b = vf4.zero()
+    var c = vf4.zero()
+    var i: i32 = 0
+    while i < n {
+        let v = vf4.load(fmem.off(x, i))
+        let e = v.mul(v).mul(size)
+        a = a.add(vf4.select(e.lt(ta), one, none))
+        b = b.add(vf4.select(e.lt(tb), one, none))
+        c = c.add(vf4.select(e.lt(tc), one, none))
+        i = i + 4
+    }
+    return Small { a: a.hsum() as i32, b: b.hsum() as i32, c: c.hsum() as i32 }
+}
+
+fn at_least_half(v: i32, n: i32) -> i32 {
+    if 2 * v >= n { return 1 }
+    return 0
+}
+
+fn update_tapset(s: *mut Spreader, top: i32) {
+    unsafe {
+        (*s).top_average = ((*s).top_average + top) >> 1
+        var v: i32 = (*s).top_average
+        if (*s).tapset == 2 { v = v + 4 }
+        if (*s).tapset == 0 { v = v - 4 }
+        (*s).tapset = 0
+        if v > 18 { (*s).tapset = 1 }
+        if v > 22 { (*s).tapset = 2 }
+    }
+}
+
+fn spread_choose(s: *mut Spreader, x: u64, chans: i32, lm: i32, weight: u64, with_tapset: i32) {
+    unsafe {
+        let frame: i32 = 120 << (lm as% u32)
+        if (energy.eb(NB) - energy.eb(NB - 1)) << (lm as% u32) <= 8 {
+            (*s).choice = 0
+            return
+        }
+        var sum: i32 = 0
+        var total: i32 = 0
+        var top: i32 = 0
+        var c: i32 = 0
+        while c < chans {
+            var i: i32 = 0
+            while i < NB {
+                let n: i32 = (energy.eb(i + 1) - energy.eb(i)) << (lm as% u32)
+                if n > 8 {
+                    let k: Small = count_small(fmem.off(x, c * frame + (energy.eb(i) << (lm as% u32))), n)
+                    if i > NB - 4 { top = top + 32 * (k.b + k.a) / n }
+                    let w: i32 = fmem.ldi(weight, i)
+                    sum = sum + w * (at_least_half(k.a, n) + at_least_half(k.b, n) + at_least_half(k.c, n))
+                    total = total + w
+                }
+                i = i + 1
+            }
+            c = c + 1
+        }
+        if with_tapset != 0 { update_tapset(s, top / (chans * 4)) }
+        (*s).average = ((sum << 8) / total + (*s).average) >> 1
+        let v: i32 = (3 * (*s).average + ((3 - (*s).choice) << 7) + 64 + 2) >> 2
+        var pick: i32 = 0
+        if v < 384 { pick = 1 }
+        if v < 256 { pick = 2 }
+        if v < 80 { pick = 3 }
+        (*s).choice = pick
+    }
+}

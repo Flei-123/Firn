@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MPL-2.0
+// Finds the pitch of a frame: whiten and halve the rate, correlate on a quarter of the rate, refine on half of it,
+// then check whether a fraction of the found period explains the signal just as well.
+import std.math
+import media.audio.opusenc.fmem
+
+export { Pitch, pitch_downsample, pitch_search, remove_doubling, MAX_PERIOD, MIN_PERIOD }
+
+const MAX_PERIOD: i32 = 1024
+const MIN_PERIOD: i32 = 15
+
+static SECOND_CHECK: [u8; 16] = [0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2]
+
+fn halve(out: u64, input: u64, n: i32, add: i32) {
+    var i: i32 = 0
+    while i < n {
+        var v: f32 = 0.25 * fmem.ld(input, 2 * i + 1) + 0.5 * fmem.ld(input, 2 * i)
+        if i > 0 { v = v + 0.25 * fmem.ld(input, 2 * i - 1) }
+        if add != 0 { v = v + fmem.ld(out, i) }
+        fmem.st(out, i, v)
+        i = i + 1
+    }
+}
+
+// Levinson-Durbin for four coefficients.
+fn lpc4(ac: u64, lpc: u64) {
+    var power: f32 = fmem.ld(ac, 0)
+    let floor: f32 = 0.001 * power
+    fmem.clear(lpc, 4)
+    if power <= 0.0000000001 { return }
+    var i: i32 = 0
+    while i < 4 {
+        var rr: f32 = fmem.ld(ac, i + 1)
+        var j: i32 = 0
+        while j < i {
+            rr = rr + fmem.ld(lpc, j) * fmem.ld(ac, i - j)
+            j = j + 1
+        }
+        let r: f32 = 0.0 - rr / power
+        fmem.st(lpc, i, r)
+        j = 0
+        while j < (i + 1) >> 1 {
+            let a: f32 = fmem.ld(lpc, j)
+            let b: f32 = fmem.ld(lpc, i - 1 - j)
+            fmem.st(lpc, j, a + r * b)
+            fmem.st(lpc, i - 1 - j, b + r * a)
+            j = j + 1
+        }
+        power = power - r * r * power
+        if power <= floor { return }
+        i = i + 1
+    }
+}
+
+fn whiten(x: u64, n: i32) {
+    unsafe {
+        var ac: [f32; 5] = [0.0; 5]
+        var lpc: [f32; 4] = [0.0; 4]
+        var i: i32 = 0
+        while i < 5 {
+            let lag: f32 = 0.008 * (i as f32)
+            let r: f32 = fmem.dot(fmem.off(x, i), x, n - i)
+            ac[i as% usize] = r - r * lag * lag
+            i = i + 1
+        }
+        ac[0] = ac[0] * 1.0001
+        lpc4((&ac[0]) as u64, (&lpc[0]) as u64)
+        var damp: f32 = 1.0
+        i = 0
+        while i < 4 {
+            damp = damp * 0.9
+            lpc[i as% usize] = lpc[i as% usize] * damp
+            i = i + 1
+        }
+        let c0: f32 = lpc[0] + 0.8
+        let c1: f32 = lpc[1] + 0.8 * lpc[0]
+        let c2: f32 = lpc[2] + 0.8 * lpc[1]
+        let c3: f32 = lpc[3] + 0.8 * lpc[2]
+        let c4: f32 = 0.8 * lpc[3]
+        // From the end, so that the filter reads what it has not written yet.
+        i = n - 1
+        while i >= 5 {
+            fmem.st(x, i, fmem.ld(x, i) + c0 * fmem.ld(x, i - 1) + c1 * fmem.ld(x, i - 2) + c2 * fmem.ld(x, i - 3) + c3 * fmem.ld(x, i - 4) + c4 * fmem.ld(x, i - 5))
+            i = i - 1
+        }
+        fmem.st(x, 4, fmem.ld(x, 4) + c0 * fmem.ld(x, 3) + c1 * fmem.ld(x, 2) + c2 * fmem.ld(x, 1) + c3 * fmem.ld(x, 0))
+        fmem.st(x, 3, fmem.ld(x, 3) + c0 * fmem.ld(x, 2) + c1 * fmem.ld(x, 1) + c2 * fmem.ld(x, 0))
+        fmem.st(x, 2, fmem.ld(x, 2) + c0 * fmem.ld(x, 1) + c1 * fmem.ld(x, 0))
+        fmem.st(x, 1, fmem.ld(x, 1) + c0 * fmem.ld(x, 0))
+    }
+}
+
+// Mixes `chans` signals of `len` samples, `gap` values apart, to len / 2 whitened ones.
+fn pitch_downsample(input: u64, gap: i32, out: u64, len: i32, chans: i32) {
+    halve(out, input, len >> 1, 0)
+    if chans == 2 { halve(out, fmem.off(input, gap), len >> 1, 1) }
+    whiten(out, len >> 1)
+}
+
+struct Best { first: i32, second: i32 }
+
+fn best_two(xcorr: u64, y: u64, len: i32, lags: i32) -> Best {
+    var b: Best = Best { first: 0, second: 1 }
+    var num0: f32 = -1.0
+    var num1: f32 = -1.0
+    var den0: f32 = 0.0
+    var den1: f32 = 0.0
+    var power: f32 = 1.0 + fmem.energy(y, len)
+    var i: i32 = 0
+    while i < lags {
+        let c: f32 = fmem.ld(xcorr, i) * 0.000000000001
+        let num: f32 = c * c
+        if c > 0.0 && num * den1 > num1 * power {
+            if num * den0 > num0 * power {
+                num1 = num0
+                den1 = den0
+                b.second = b.first
+                num0 = num
+                den0 = power
+                b.first = i
+            } else {
+                num1 = num
+                den1 = power
+                b.second = i
+            }
+        }
+        let gone: f32 = fmem.ld(y, i)
+        let come: f32 = fmem.ld(y, i + len)
+        power = fmem.fmax(1.0, power + come * come - gone * gone)
+        i = i + 1
+    }
+    return b
+}
+
+fn lean(before: f32, at: f32, after: f32) -> i32 {
+    if after - before > 0.7 * (at - before) { return 1 }
+    if before - after > 0.7 * (at - after) { return -1 }
+    return 0
+}
+
+fn take_every_second(out: u64, input: u64, n: i32) {
+    var i: i32 = 0
+    while i < n {
+        fmem.st(out, i, fmem.ld(input, 2 * i))
+        i = i + 1
+    }
+}
+
+fn pitch_search(x: u64, y: u64, len: i32, lags: i32) -> i32 {
+    unsafe {
+        var x4: [f32; 240] = [0.0; 240]
+        var y4: [f32; 512] = [0.0; 512]
+        var xcorr: [f32; 512] = [0.0; 512]
+        let xc: u64 = (&xcorr[0]) as u64
+        take_every_second((&x4[0]) as u64, x, len >> 2)
+        take_every_second((&y4[0]) as u64, y, (len + lags) >> 2)
+        var i: i32 = 0
+        while i < lags >> 2 {
+            fmem.st(xc, i, fmem.dot((&x4[0]) as u64, fmem.off((&y4[0]) as u64, i), len >> 2))
+            i = i + 1
+        }
+        let coarse: Best = best_two(xc, (&y4[0]) as u64, len >> 2, lags >> 2)
+        i = 0
+        while i < lags >> 1 {
+            var v: f32 = 0.0
+            if fmem.iabs(i - 2 * coarse.first) <= 2 || fmem.iabs(i - 2 * coarse.second) <= 2 {
+                v = fmem.fmax(-1.0, fmem.dot(x, fmem.off(y, i), len >> 1))
+            }
+            fmem.st(xc, i, v)
+            i = i + 1
+        }
+        let at: i32 = best_two(xc, y, len >> 1, lags >> 1).first
+        if at <= 0 || at >= (lags >> 1) - 1 { return 2 * at }
+        return 2 * at - lean(fmem.ld(xc, at - 1), fmem.ld(xc, at), fmem.ld(xc, at + 1))
+    }
+}
+
+fn pitch_gain(xy: f32, xx: f32, yy: f32) -> f32 {
+    return xy / math.sqrt32(1.0 + xx * yy)
+}
+
+// Energy of the N samples that start i before x, for every i.
+fn lagged_energy(x: u64, n: i32, out: u64, count: i32) {
+    var yy: f32 = fmem.energy(x, n)
+    fmem.st(out, 0, yy)
+    var i: i32 = 1
+    while i <= count {
+        let come: f32 = fmem.ld(x, 0 - i)
+        let gone: f32 = fmem.ld(x, n - i)
+        yy = yy + come * come - gone * gone
+        fmem.st(out, i, fmem.fmax(0.0, yy))
+        i = i + 1
+    }
+}
+
+fn threshold(t1: i32, min_period: i32, g0: f32, cont: f32) -> f32 {
+    // Very short periods win too easily, short-term correlation looks like them.
+    if t1 < 3 * min_period { return fmem.fmax(0.4, 0.85 * g0 - cont) }
+    return fmem.fmax(0.3, 0.7 * g0 - cont)
+}
+
+struct Pitch { period: i32, gain: f32 }
+
+fn remove_doubling(buf: u64, len: i32, period: i32, prev_period: i32, prev_gain: f32) -> Pitch {
+    unsafe {
+        let max: i32 = MAX_PERIOD / 2
+        let min: i32 = MIN_PERIOD / 2
+        let n: i32 = len / 2
+        let x: u64 = fmem.off(buf, max)
+        let t0: i32 = fmem.imin(period / 2, max - 1)
+        var yy: [f32; 513] = [0.0; 513]
+        lagged_energy(x, n, (&yy[0]) as u64, max)
+        let xx: f32 = yy[0]
+        var best_xy: f32 = fmem.dot(x, fmem.off(x, 0 - t0), n)
+        var best_yy: f32 = yy[t0 as% usize]
+        let g0: f32 = pitch_gain(best_xy, xx, best_yy)
+        var g: f32 = g0
+        var t: i32 = t0
+        var k: i32 = 2
+        while k <= 15 {
+            let t1: i32 = (2 * t0 + k) / (2 * k)
+            if t1 < min { break }
+            var t1b: i32 = (2 * (SECOND_CHECK[k as% usize] as% i32) * t0 + k) / (2 * k)
+            if k == 2 {
+                t1b = t0 + t1
+                if t1b > max { t1b = t0 }
+            }
+            let xy: f32 = 0.5 * (fmem.dot(x, fmem.off(x, 0 - t1), n) + fmem.dot(x, fmem.off(x, 0 - t1b), n))
+            let y2: f32 = 0.5 * (yy[t1 as% usize] + yy[t1b as% usize])
+            let g1: f32 = pitch_gain(xy, xx, y2)
+            var cont: f32 = 0.0
+            let away: i32 = fmem.iabs(t1 - prev_period / 2)
+            if away <= 1 { cont = prev_gain } else if away <= 2 && 5 * k * k < t0 { cont = 0.5 * prev_gain }
+            if g1 > threshold(t1, min, g0, cont) {
+                best_xy = xy
+                best_yy = y2
+                t = t1
+                g = g1
+            }
+            k = k + 1
+        }
+        best_xy = fmem.fmax(0.0, best_xy)
+        var pg: f32 = 1.0
+        if best_yy > best_xy { pg = best_xy / (best_yy + 1.0) }
+        let before: f32 = fmem.dot(x, fmem.off(x, 0 - (t - 1)), n)
+        let at: f32 = fmem.dot(x, fmem.off(x, 0 - t), n)
+        let after: f32 = fmem.dot(x, fmem.off(x, 0 - (t + 1)), n)
+        return Pitch { period: fmem.imax(MIN_PERIOD, 2 * t + lean(before, at, after)), gain: fmem.fmin(pg, g) }
+    }
+}

@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// media.audio.livesound -- the sound of one computer on another one, live: Opus packets of 20 ms, 48 kHz stereo.
+//
+//     var s: livesound.Sender = livesound.sender_new(128000)
+//     loop:  got = livesound.sender_take(&s, pcm, frames, at_us)   // f32, as audio.loopback delivers it
+//            if livesound.sender_ready(&s) { n = livesound.sender_packet(&s, out)  .. send out[0..n] with s.at_us }
+//            (repeat with the frames that `got` left over)
+//
+//     var r: livesound.Receiver = livesound.receiver_new()
+//     livesound.receiver_packet(&r, packet, n, at_us)              // network thread
+//     livebuf.live_pull(&r.buf, out, frames)                       // sound thread, S16
+//
+// HONEST
+// S1  Made for a transport that keeps order and loses nothing (WebSocket, TCP). A damaged packet becomes 20 ms of
+//     silence, there is no concealment.
+// S2  The sender adds 20 ms (the packet) and 2.5 ms (the overlap), the receiver its reserve, see audio.livebuf.
+import std.rt
+import audio.livebuf
+import media.audio.opus.opus_dec
+import media.audio.opusenc.encoder
+
+export {
+    Sender, sender_new, sender_free, sender_take, sender_ready, sender_flush, sender_packet, MAX_PACKET,
+    Receiver, receiver_new, receiver_free, receiver_packet,
+}
+
+const RATE: i32 = 48000
+const CHANS: i32 = 2
+const FRAME: usize = 960
+const MAX_PACKET: i32 = encoder.MAX_PACKET
+const FRAME_BYTES: usize = 8 // two f32
+const MAX_DECODED: i32 = 5760 // 120 ms, the longest packet Opus knows
+// Time stamps of a running stream wobble by less than this; more is a pause.
+const PAUSE_US: i64 = 5000
+
+struct Sender {
+    enc: encoder.OpusEnc,
+    pending: u64,
+    have: usize, // frames
+    at_us: i64, // when the first pending frame was recorded
+}
+
+fn sender_new(bitrate: i32) -> Sender {
+    return Sender { enc: encoder.opus_enc_open(CHANS, FRAME as i32, bitrate), pending: rt.heap_alloc(FRAME * FRAME_BYTES), have: 0, at_us: 0 }
+}
+
+fn sender_free(s: *mut Sender) {
+    unsafe {
+        if (*s).pending == 0 { return }
+        encoder.opus_enc_close(&(*s).enc)
+        rt.heap_free((*s).pending, FRAME * FRAME_BYTES)
+        (*s).pending = 0
+    }
+}
+
+fn sender_ready(s: *mut Sender) -> bool { unsafe { return (*s).have == FRAME } }
+
+// Fills the packet with silence: call it when the source has gone quiet, so that the end is not kept back.
+fn sender_flush(s: *mut Sender) {
+    unsafe {
+        if (*s).have == 0 { return }
+        rt.mem_set((*s).pending + ((*s).have * FRAME_BYTES) as u64, 0, (FRAME - (*s).have) * FRAME_BYTES)
+        (*s).have = FRAME
+    }
+}
+
+// Takes up to one packet's worth; returns how many frames. 0 = a packet is waiting in sender_packet.
+fn sender_take(s: *mut Sender, pcm: u64, frames: usize, at_us: i64) -> usize {
+    unsafe {
+        if (*s).have == FRAME { return 0 }
+        let due: i64 = (*s).at_us + (*s).have as i64 * 1000000 / RATE as i64
+        if (*s).have > 0 && at_us - due > PAUSE_US {
+            sender_flush(s)
+            return 0
+        }
+        if (*s).have == 0 { (*s).at_us = at_us }
+        var n: usize = FRAME - (*s).have
+        if frames < n { n = frames }
+        rt.mem_copy((*s).pending + ((*s).have * FRAME_BYTES) as u64, pcm, n * FRAME_BYTES)
+        (*s).have = (*s).have + n
+        return n
+    }
+}
+
+// Encodes the waiting packet into `out` (MAX_PACKET octets of room). Negative: encoder.ENC_E_*.
+fn sender_packet(s: *mut Sender, out: u64) -> i32 {
+    unsafe {
+        (*s).have = 0
+        return encoder.opus_encode(&(*s).enc, (*s).pending, out, MAX_PACKET)
+    }
+}
+
+struct Receiver {
+    dec: opus_dec.OpusDec,
+    buf: livebuf.LiveBuf,
+    pcm: u64,
+    damaged: u64, // packets
+}
+
+fn receiver_new() -> Receiver {
+    return Receiver { dec: opus_dec.opus_dec_new(CHANS), buf: livebuf.live_new(RATE, CHANS), pcm: rt.heap_alloc((MAX_DECODED * CHANS * 2) as usize), damaged: 0 }
+}
+
+fn receiver_free(r: *mut Receiver) {
+    unsafe {
+        if (*r).pcm == 0 { return }
+        opus_dec.opus_dec_free(&(*r).dec)
+        livebuf.live_free(&(*r).buf)
+        rt.heap_free((*r).pcm, (MAX_DECODED * CHANS * 2) as usize)
+        (*r).pcm = 0
+    }
+}
+
+fn receiver_packet(r: *mut Receiver, data: u64, len: i32, at_us: i64) -> bool {
+    unsafe {
+        var frames: i32 = opus_dec.opus_decode(&(*r).dec, data, len, (*r).pcm, MAX_DECODED)
+        let good: bool = frames > 0
+        if !good {
+            (*r).damaged = (*r).damaged + 1
+            frames = FRAME as i32
+            rt.mem_set((*r).pcm, 0, (frames * CHANS * 2) as usize)
+        }
+        livebuf.live_push(&(*r).buf, (*r).pcm, frames as usize, at_us)
+        return good
+    }
+}

@@ -35,8 +35,23 @@ ds_close(s);
 
 ## Viewer
 
-`ds_dec_open`, `ds_dec_push` (NV12: `y`, `uv`, `stride`, `w`, `h`), `ds_dec_rgba`, `ds_dec_close`. Colours are BT.601 studio
+```c
+uint64_t v = ds_view_open((uint64_t)hwnd);        // any window or child window; 0 = ds_error
+if (ds_view_push(v, unit, len) < 0) ask_for_key();
+ds_view_redraw(v);                                // on WM_SIZE, while nothing new arrives
+ds_view_close(v);
+```
+
+Decoding (DXVA), colours, scaling and showing stay on the graphics card. The picture keeps its shape; `ds_view_area` says
+where it is, to translate the mouse. Firn programs import `deskstream.view`. A newer picture replaces one that still waits
+for the screen, so nothing queues up. A card that cannot decode H.264 gets the pictures from the software decoder.
+
+For pictures in memory: `ds_dec_open`, `ds_dec_push` (NV12: `y`, `uv`, `stride`, `w`, `h`), `ds_dec_rgba`, `ds_dec_close`. Colours are BT.601 studio
 range. The size given to `ds_dec_open` is a hint; the stream decides.
+
+## Sound
+
+`audio.loopback`, `media.audio.livesound` and `audio.livebuf`: see [AUDIO.md](AUDIO.md), "Live sound".
 
 ## Input
 
@@ -68,9 +83,18 @@ Windows 11, RTX 3060, 28.12.2026, a CUDA training running beside it:
 |---|---|---|
 | units per second | 60.1 | 56.3 |
 | changed picture to finished unit | median 3.75 ms, p95 4.8 ms | median 4.7 ms, p95 6.9 ms |
-| decode to memory | median 3.8 ms | median 8.6 ms |
+| decode to memory (`ds_dec_*`, not the viewer) | median 3.8 ms | median 8.6 ms |
 | NV12 to RGBA (CPU, one thread) | 2.2 ms | 4.5 ms |
 | mean difference to the screen | 2.0 of 255 | 4.9 of 255 |
+
+The viewer, `viewer.exe CLIP FPS W H report.txt` with a clip from `tools/deskstream/clip.py`, same machine (one unit in
+until the graphics card has finished the picture in the window):
+
+| | 3840x2160, 60 fps | 2560x1440, 60 fps |
+|---|---|---|
+| unit to finished picture | median 6.85 ms, p95 11.2 ms | median 4.62 ms |
+| pictures per second | 60.2; 140 without a limit | 60 |
+| CPU | 15 % of one core | |
 
 `tools/deskstream/codec.fi` checks the way through memory (1280x720 NV12 octets in, unit out, decoded again); it needs no
 desktop. Same machine: 90 of 90 pictures, 2.4 ms from memory to unit, mean luma difference 0.03 of 255.
@@ -79,6 +103,6 @@ desktop. Same machine: 90 of 90 pictures, 2.4 ms from memory to unit, mean luma 
 
 * D1 Measured on one real machine (NVIDIA). Intel, AMD, rotated screens and the software encoder are written but not run.
 * D2 Windows only. Linux, macOS and Android need their own `host`; the C interface stays the same.
-* D3 The decoder works in memory: no DXVA, no texture output. At 2560x1440 that is the slowest step.
-* D4 No sound, no pointer picture (only its position), no HEVC or AV1, no packet loss recovery: the transport is the caller's.
+* D3 `ds_dec_*` copies every picture to memory, the slowest step at 2560x1440. To show pictures use `ds_view_*`.
+* D4 The DLL has no sound (the Firn modules above do), no pointer picture (only its position), no HEVC or AV1, no packet loss recovery: the transport is the caller's.
 * D5 Adapters without a video processor (basic display driver) cannot stream; there is no GDI fallback.

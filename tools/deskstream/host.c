@@ -28,6 +28,8 @@ typedef int32_t ds_dec_push_t(uint64_t, const uint8_t *, uint64_t, DsPicture *);
 typedef int32_t ds_dec_rgba_t(uint64_t, uint8_t *, uint64_t);
 typedef void ds_dec_close_t(uint64_t);
 typedef int32_t ds_mouse_to_t(int32_t, int32_t);
+typedef uint64_t ds_view_open_t(uint64_t);
+typedef void ds_view_close_t(uint64_t);
 
 static FILE *out;
 static volatile LONG painting = 1;
@@ -115,7 +117,7 @@ static double compare_with_screen(const uint8_t *rgba, int w, int h, const DsScr
 static int check_abi(HMODULE dll) {
     NEED(ds_version) NEED(ds_error) NEED(ds_screens) NEED(ds_open) NEED(ds_next) NEED(ds_key) NEED(ds_bitrate)
     NEED(ds_cursor) NEED(ds_encoder) NEED(ds_close) NEED(ds_dec_open) NEED(ds_dec_push) NEED(ds_dec_rgba)
-    NEED(ds_dec_close) NEED(ds_mouse_to)
+    NEED(ds_dec_close) NEED(ds_mouse_to) NEED(ds_view_open) NEED(ds_view_close)
     uint8_t text[200] = "";
     int bad = ds_version() != 1;
     bad |= ds_open(0, 1920, 1080, 0, 1000) != 0; // frame rate 0
@@ -127,8 +129,12 @@ static int check_abi(HMODULE dll) {
     fprintf(out, "error text: %s\n", text);
     DsScreen list[16];
     fprintf(out, "screens: %d\n", ds_screens(list, 16));
+    bad |= ds_view_open(0) != 0; // no window
+    ds_error(text, sizeof text);
+    fprintf(out, "error text: %s\n", text);
     ds_close(0);
     ds_dec_close(0);
+    ds_view_close(0);
     fprintf(out, bad ? "FAIL abi\n" : "abi ok\n");
     return bad;
 }

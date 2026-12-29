@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/deskstream/h264dec.windows.fi -- H.264 decoder through Media Foundation: access units in, NV12 in memory out.
+// lib/deskstream/h264dec.windows.fi -- H.264 decoder through Media Foundation: access units in, NV12 pictures out.
+//
+// decoder_open leaves the pictures in memory. decoder_open_on decodes on a graphics card (DXVA) and leaves them there as
+// textures, which is several times faster at 4K; when the card cannot do it the pictures arrive in memory as well.
 import deskstream.fault
 import deskstream.mf
 import plat.com
 import std.rt
 
-export { Decoder, decoder_open, decoder_close, decode }
+export { Decoder, decoder_open, decoder_open_on, decoder_close, decode }
 
 const MAX_TYPES: u64 = 32
 const E_NOT_ACCEPTING: u32 = 3222091445
 
 struct Decoder {
     mft: u64, // IMFTransform*
+    manager: u64, // IMFDXGIDeviceManager*, 0 = decodes into memory
+    sample: u64, // IMFSample* that owns `texture`: the decoder reuses the texture once this is released
+    texture: u64, // ID3D11Texture2D* with the newest picture, 0 = it is in `nv12`
+    slice: u32, // its place in the texture array
     out_size: usize, // output buffer to offer, 0 = the transform brings its own
     w: u32, // visible picture
     h: u32,
@@ -21,15 +28,26 @@ struct Decoder {
 }
 
 fn decoder_none() -> Decoder {
-    return Decoder { mft: 0, out_size: 0, w: 0, h: 0, stride: 0, rows: 0, nv12: rt.buf_new() }
+    return Decoder { mft: 0, manager: 0, sample: 0, texture: 0, slice: 0, out_size: 0, w: 0, h: 0, stride: 0, rows: 0, nv12: rt.buf_new() }
+}
+
+fn drop_texture(d: *mut Decoder) {
+    unsafe {
+        com.release((*d).texture)
+        com.release((*d).sample)
+        (*d).texture = 0
+        (*d).sample = 0
+    }
 }
 
 fn decoder_close(d: *mut Decoder) {
     unsafe {
+        drop_texture(d)
         if (*d).mft != 0 {
             mf.message((*d).mft, mf.MSG_END, 0)
         }
         com.release((*d).mft)
+        com.release((*d).manager)
         rt.buf_free(&(*d).nv12)
         rt.heap_free(d as u64, size_of[Decoder]())
     }
@@ -99,13 +117,19 @@ fn pick_output(d: *mut Decoder) -> bool {
     }
 }
 
-fn start(d: *mut Decoder, mft: u64, w: u32, h: u32) -> bool {
+fn start(d: *mut Decoder, mft: u64, dev: u64, w: u32, h: u32) -> bool {
     unsafe {
         (*d).mft = mft
         var attrs: [u64; 1] = [0]
         if com.ok(com.m1(mft, 8, (&attrs[0]) as u64)) { // GetAttributes
             mf.set_u32(attrs[0], mf.LOW_LATENCY, 1)
             com.release(attrs[0])
+        }
+        if dev != 0 {
+            (*d).manager = mf.attach_device(mft, dev)
+            if (*d).manager == 0 {
+                return false
+            }
         }
         let input: u64 = mf.video_type(mf.FORMAT_H264, w, h, 30)
         let r: u64 = com.m3(mft, 15, 0, input, 0)
@@ -122,12 +146,12 @@ fn start(d: *mut Decoder, mft: u64, w: u32, h: u32) -> bool {
     }
 }
 
-fn open_with(mft: u64, w: u32, h: u32) -> *mut Decoder {
+fn open_with(mft: u64, dev: u64, w: u32, h: u32) -> *mut Decoder {
     unsafe {
         let d: *mut Decoder = rt.heap_alloc(size_of[Decoder]()) as *mut Decoder
         if d as u64 != 0 {
             *d = decoder_none()
-            if !start(d, mft, w, h) {
+            if !start(d, mft, dev, w, h) {
                 decoder_close(d)
                 return 0 as *mut Decoder
             }
@@ -137,7 +161,12 @@ fn open_with(mft: u64, w: u32, h: u32) -> *mut Decoder {
 }
 
 // `w` x `h` is only a hint for the first negotiation; the real size comes from the stream. 0 = failed.
-fn decoder_open(w: u32, h: u32) -> *mut Decoder {
+fn decoder_open(w: u32, h: u32) -> *mut Decoder { return open_first(0, w, h) }
+
+// The same on the graphics device `dev` (ID3D11Device* with multithread protection). 0 = this card does not decode H.264.
+fn decoder_open_on(dev: u64, w: u32, h: u32) -> *mut Decoder { return open_first(dev, w, h) }
+
+fn open_first(dev: u64, w: u32, h: u32) -> *mut Decoder {
     unsafe {
         var d: *mut Decoder = 0 as *mut Decoder
         if !mf.startup() {
@@ -149,7 +178,7 @@ fn decoder_open(w: u32, h: u32) -> *mut Decoder {
         while i < c.n && d as u64 == 0 {
             let mft: u64 = mf.candidate(&c, i)
             if mft != 0 {
-                d = open_with(mft, w, h)
+                d = open_with(mft, dev, w, h)
             }
             i = i + 1
         }
@@ -158,7 +187,46 @@ fn decoder_open(w: u32, h: u32) -> *mut Decoder {
     }
 }
 
-// Puts one access unit in. 1 = the newest picture is in `d.nv12`, 0 = the decoder wants more, -1 = failed.
+// Keeps the picture of `sample` (taken over): as a texture when the graphics card decoded it, else as octets.
+fn keep(d: *mut Decoder, sample: u64) -> bool {
+    unsafe {
+        drop_texture(d)
+        if (*d).manager != 0 {
+            (*d).texture = mf.texture_in(sample, &(*d).slice)
+        }
+        if (*d).texture != 0 {
+            (*d).sample = sample
+            return true
+        }
+        let filled: bool = mf.take_bytes(sample, &(*d).nv12) && rt.buf_len(&(*d).nv12) > 0
+        com.release(sample)
+        return filled
+    }
+}
+
+// Takes everything the transform has finished; only the newest picture is kept.
+fn drain(d: *mut Decoder) -> i32 {
+    unsafe {
+        var got: i32 = 0
+        while true {
+            var sample: [u64; 1] = [0]
+            let k: i32 = mf.pull_sample((*d).mft, (*d).out_size, &sample[0])
+            if k == mf.PULL_SAMPLE {
+                got = if keep(d, sample[0]) { 1 } else { got }
+            } else if k == mf.PULL_NEW_TYPE {
+                if !pick_output(d) {
+                    return -1
+                }
+            } else {
+                return if k == mf.PULL_ERROR { -1 } else { got }
+            }
+        }
+        return got
+    }
+}
+
+// Puts one access unit in. 1 = the newest picture is in `texture` or, when that is 0, in `nv12`; 0 = the decoder wants
+// more, -1 = failed. The picture stays valid until the next call.
 fn decode(d: *mut Decoder, p: u64, n: usize) -> i32 {
     unsafe {
         let sample: u64 = mf.bytes_sample(p, n)
@@ -168,25 +236,6 @@ fn decode(d: *mut Decoder, p: u64, n: usize) -> i32 {
             fault.fail("decoder input", com.hresult(r))
             return -1
         }
-        var got: i32 = 0
-        var next: rt.Buf = rt.buf_new()
-        while true {
-            var key: bool = false
-            let k: i32 = mf.pull((*d).mft, (*d).out_size, &next, &key)
-            if k == mf.PULL_BYTES {
-                got = 1
-                rt.buf_swap(&(*d).nv12, &next)
-            } else if k == mf.PULL_NEW_TYPE {
-                if !pick_output(d) {
-                    got = -1
-                    break
-                }
-            } else {
-                got = if k == mf.PULL_ERROR { -1 } else { got }
-                break
-            }
-        }
-        rt.buf_free(&next)
-        return got
+        return drain(d)
     }
 }

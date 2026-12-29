@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MPL-2.0
+// What the two channels have in common, and the frame-wide choices that follow from it.
+import std.math
+import std.lanes.vf4
+import media.audio.opusenc.fmem
+import media.audio.opusenc.energy
+
+export { split_angle, to_mid_side, to_one, prefer_dual, intensity_start, choose_trim, Trim }
+
+const NB: i32 = 21
+
+// Angle of (side, mid) or of (second half, first half): 0 .. 16384 for 0 .. 90 degrees.
+fn split_angle(x: u64, y: u64, channels: i32, n: i32) -> i32 {
+    let xx: f32 = fmem.energy(x, n)
+    let yy: f32 = fmem.energy(y, n)
+    var mid: f32 = xx
+    var side: f32 = yy
+    if channels != 0 {
+        let xy: f32 = 2.0 * fmem.dot(x, y, n)
+        mid = fmem.fmax(0.0, xx + yy + xy)
+        side = fmem.fmax(0.0, xx + yy - xy)
+    }
+    let a: f64 = math.atan2(math.sqrt32(side + 0.000000000000001) as f64, math.sqrt32(mid + 0.000000000000001) as f64)
+    return fmem.round_down((0.5 + 16384.0 * a * 2.0 / math.PI()) as f32)
+}
+
+fn to_mid_side(x: u64, y: u64, n: i32) {
+    let root = vf4.splat(0.70710678 as f32)
+    var i: i32 = 0
+    while i + 4 <= n {
+        let l = vf4.load(fmem.off(x, i)).mul(root)
+        let r = vf4.load(fmem.off(y, i)).mul(root)
+        vf4.store(fmem.off(x, i), l.add(r))
+        vf4.store(fmem.off(y, i), r.sub(l))
+        i = i + 4
+    }
+    while i < n {
+        let l: f32 = 0.70710678 * fmem.ld(x, i)
+        let r: f32 = 0.70710678 * fmem.ld(y, i)
+        fmem.st(x, i, l + r)
+        fmem.st(y, i, r - l)
+        i = i + 1
+    }
+}
+
+// Both channels into x, weighted by their energy.
+fn to_one(x: u64, y: u64, n: i32, left: f32, right: f32) {
+    let norm: f32 = 0.000000000000001 + math.sqrt32(0.000000000000001 + left * left + right * right)
+    let a: f32 = left / norm
+    let b: f32 = right / norm
+    var i: i32 = 0
+    while i < n {
+        fmem.st(x, i, a * fmem.ld(x, i) + b * fmem.ld(y, i))
+        i = i + 1
+    }
+}
+
+// 1 when left/right is sparser than mid/side in the lower 13 bands.
+fn prefer_dual(x: u64, y: u64, lm: i32) -> i32 {
+    let n: i32 = energy.eb(13) << (lm as% u32)
+    var lr = vf4.zero()
+    var ms = vf4.zero()
+    var i: i32 = 0
+    while i + 4 <= n {
+        let l = vf4.load(fmem.off(x, i))
+        let r = vf4.load(fmem.off(y, i))
+        lr = lr.add(l.abs()).add(r.abs())
+        ms = ms.add(l.add(r).abs()).add(l.sub(r).abs())
+        i = i + 4
+    }
+    var thetas: i32 = 13
+    if lm <= 1 { thetas = 5 }
+    let bins: f32 = (2 * n) as f32
+    if (bins + (thetas as f32)) * 0.707107 * ms.hsum() > bins * lr.hsum() { return 1 }
+    return 0
+}
+
+static INTENSITY_FROM: [u8; 21] = [1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 36, 44, 50, 56, 62, 67, 72, 79, 88, 106, 134]
+static INTENSITY_SLACK: [u8; 21] = [1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 3, 3, 4, 5, 6, 8, 8]
+
+// First band that is sent as one signal, by rate in kbit/s, with hysteresis around the last choice.
+fn intensity_start(kbit: i32, prev: i32) -> i32 {
+    var i: i32 = 0
+    while i < 21 && kbit >= (INTENSITY_FROM[i as% usize] as% i32) { i = i + 1 }
+    if i > prev {
+        let p: usize = prev as% usize
+        if kbit < (INTENSITY_FROM[p] as% i32) + (INTENSITY_SLACK[p] as% i32) { return prev }
+    }
+    if i < prev {
+        let p: usize = (prev - 1) as% usize
+        if kbit > (INTENSITY_FROM[p] as% i32) - (INTENSITY_SLACK[p] as% i32) { return prev }
+    }
+    return i
+}
+
+struct Trim {
+    index: i32,
+    saving: f32, // what mid/side saves, for the bit rate
+}
+
+fn band_match(x: u64, y: u64, i: i32, lm: i32) -> f32 {
+    let from: i32 = energy.eb(i) << (lm as% u32)
+    return fmem.dot(fmem.off(x, from), fmem.off(y, from), (energy.eb(i + 1) - energy.eb(i)) << (lm as% u32))
+}
+
+fn log2_gap(c: f32) -> f32 { return math.log2((1.001 - c * c) as f64) as f32 }
+
+fn tilt(level: u64, chans: i32) -> f32 {
+    var sum: f32 = 0.0
+    var i: i32 = 0
+    while i < NB - 1 {
+        var v: f32 = fmem.ld(level, i)
+        if chans == 2 { v = v + fmem.ld(level, NB + i) }
+        sum = sum + v * ((2 + 2 * i - NB) as f32)
+        i = i + 1
+    }
+    return sum / ((chans * (NB - 1)) as f32)
+}
+
+// Shifts bits between low and high bands: 5 = neutral, less = more for the high ones.
+fn choose_trim(x: u64, y: u64, level: u64, chans: i32, lm: i32, saving0: f32, attack: f32, intensity: i32, rate: i32) -> Trim {
+    var t: Trim = Trim { index: 5, saving: saving0 }
+    var v: f32 = 5.0
+    if rate < 64000 { v = 4.0 } else if rate < 80000 { v = 4.0 + (((rate - 64000) >> 10) as f32) / 16.0 }
+    if chans == 2 {
+        var sum: f32 = 0.0
+        var i: i32 = 0
+        while i < 8 {
+            sum = sum + band_match(x, y, i, lm)
+            i = i + 1
+        }
+        sum = fmem.fmin(1.0, fmem.fabs(sum / 8.0))
+        var low: f32 = sum
+        while i < intensity {
+            low = fmem.fmin(low, fmem.fabs(band_match(x, y, i, lm)))
+            i = i + 1
+        }
+        let gap: f32 = log2_gap(sum)
+        v = v + fmem.fmax(-4.0, 0.75 * gap)
+        t.saving = fmem.fmin(saving0 + 0.25, -0.5 * fmem.fmax(0.5 * gap, log2_gap(low)))
+    }
+    v = v - fmem.fmax(-2.0, fmem.fmin(2.0, (tilt(level, chans) + 1.0) / 6.0)) - 2.0 * attack
+    t.index = fmem.imax(0, fmem.imin(10, fmem.round_down(0.5 + v)))
+    return t
+}

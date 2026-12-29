@@ -29,7 +29,7 @@ Picture limit in the Firn decoders: 16,777,216 pixels by default, checked before
 | VP8 / VP9 | none (plan only: `docs/VP9-OPUS-PLAN-1610.md`) | no | no | - | - | - |
 | AV1 (video) | only the intra frame path used by AVIF | still pictures only | no | - | see AVIF | Certus `lib/paint/av1*.fi`; another worker builds a Firn AV1 lib |
 | HEVC / H.265 | none | no | no | - | licence note below | - |
-| Opus | Ogg Opus, CELT (bit-exact against libopus), SILK, hybrid, redundancy | yes | no | - | `tools/media/opus_test.sh`, celt / silk bit-exact checks | Certus `lib/media/opus*.fi`, `celt*.fi`, `silk*.fi` (`w-r146silk`) |
+| Opus | Ogg Opus, CELT (bit-exact against libopus), SILK, hybrid, redundancy | yes | CELT, 5/10/20 ms packets (`media/audio/opusenc`), no Ogg writer | - | `tools/media/audio_cross.py`, `tools/audio/opusenc/run.sh` | Certus `lib/media/opus*.fi`, `celt*.fi`, `silk*.fi` (`w-r146silk`) |
 | AAC-LC | no SBR / PS / LTP | yes | no | - | `tools/media/aac_test.sh` | Certus `lib/media/aac.fi` |
 | MP3 | - | yes | no | - | `tools/media/mp3_test.sh` | Certus `lib/media/mp3.fi`; Firn `lib/ton/mp3.fi` |
 | Vorbis, FLAC | - | yes | no | - | `vorbis_main.fi`, `flac_check.py` | Certus `lib/media/vorbis.fi`, `flac.fi` |

@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MPL-2.0
+// The writing half of the Opus range coder (RFC 6716, section 5.1). It shares `opus.Ec` with the reader,
+// so `ec_tell` and `ec_tell_frac` count the same way on both sides.
+//
+// `rem` is the last octet held back for a carry (-1 = none yet), `ext` the octets of 255 waiting behind it.
+import media.audio.opus.opus
+
+export { enc_init, enc_encode, enc_encode_bin, enc_bit_logp, enc_icdf, enc_uint, enc_bits, enc_shrink, enc_done, enc_ilog }
+
+const CODE_TOP: u32 = 0x80000000
+const CODE_BOT: u32 = 0x00800000
+const CODE_SHIFT: u32 = 23
+const LOW_MASK: u32 = 0x7FFFFFFF
+
+fn put(p: u64, i: i32, v: u32) {
+    unsafe { *((p +% (i as% u64)) as *mut u8) = v as% u8 }
+}
+
+fn get(p: u64, i: i32) -> u8 {
+    unsafe { return *((p +% (i as% u64)) as *mut u8) }
+}
+
+fn write_front(e: *mut opus.Ec, v: u32) {
+    unsafe {
+        if (*e).offs + (*e).end_offs >= (*e).storage {
+            (*e).err = 1
+            return
+        }
+        put((*e).buf, (*e).offs, v)
+        (*e).offs = (*e).offs + 1
+    }
+}
+
+fn write_back(e: *mut opus.Ec, v: u32) {
+    unsafe {
+        if (*e).offs + (*e).end_offs >= (*e).storage {
+            (*e).err = 1
+            return
+        }
+        (*e).end_offs = (*e).end_offs + 1
+        put((*e).buf, (*e).storage - (*e).end_offs, v)
+    }
+}
+
+// A symbol of 255 may still turn into 0 by a carry from below, so it is only counted until the next one decides.
+fn carry_out(e: *mut opus.Ec, c: u32) {
+    unsafe {
+        if c == 255 {
+            (*e).ext = (*e).ext + 1
+            return
+        }
+        let carry: u32 = c >> 8
+        if (*e).rem >= 0 { write_front(e, ((*e).rem as% u32) + carry) }
+        while (*e).ext > 0 {
+            write_front(e, 255 + carry)
+            (*e).ext = (*e).ext - 1
+        }
+        (*e).rem = (c & 255) as% i32
+    }
+}
+
+fn normalize(e: *mut opus.Ec) {
+    unsafe {
+        while (*e).rng <= CODE_BOT {
+            carry_out(e, (*e).val >> CODE_SHIFT)
+            (*e).val = ((*e).val << 8) & LOW_MASK
+            (*e).rng = (*e).rng << 8
+            (*e).nbits_total = (*e).nbits_total + 8
+        }
+    }
+}
+
+fn enc_init(e: *mut opus.Ec, buf: u64, size: i32) {
+    unsafe {
+        *e = opus.ec_new()
+        (*e).buf = buf
+        (*e).storage = size
+        (*e).nbits_total = 33
+        (*e).rng = CODE_TOP
+        (*e).rem = 0 - 1
+    }
+}
+
+// The interval [fl, fh) of `total`, `r` = range per unit.
+fn narrow(e: *mut opus.Ec, r: u32, fl: u32, fh: u32, total: u32) {
+    unsafe {
+        if fl > 0 {
+            (*e).val = (*e).val +% ((*e).rng -% r *% (total -% fl))
+            (*e).rng = r *% (fh -% fl)
+        } else {
+            (*e).rng = (*e).rng -% r *% (total -% fh)
+        }
+    }
+    normalize(e)
+}
+
+fn enc_encode(e: *mut opus.Ec, fl: u32, fh: u32, ft: u32) {
+    unsafe { narrow(e, (*e).rng / ft, fl, fh, ft) }
+}
+
+fn enc_encode_bin(e: *mut opus.Ec, fl: u32, fh: u32, bits: u32) {
+    unsafe { narrow(e, (*e).rng >> bits, fl, fh, (1 as% u32) << bits) }
+}
+
+fn enc_bit_logp(e: *mut opus.Ec, bit: i32, logp: i32) {
+    unsafe {
+        let s: u32 = (*e).rng >> (logp as% u32)
+        let r: u32 = (*e).rng - s
+        if bit != 0 {
+            (*e).val = (*e).val +% r
+            (*e).rng = s
+        } else {
+            (*e).rng = r
+        }
+    }
+    normalize(e)
+}
+
+fn enc_icdf(e: *mut opus.Ec, s: i32, icdf: u64, ftb: i32) {
+    unsafe {
+        let r: u32 = (*e).rng >> (ftb as% u32)
+        let low: u32 = get(icdf, s) as% u32
+        if s > 0 {
+            let high: u32 = get(icdf, s - 1) as% u32
+            (*e).val = (*e).val +% ((*e).rng -% r *% high)
+            (*e).rng = r *% (high -% low)
+        } else {
+            (*e).rng = (*e).rng -% r *% low
+        }
+    }
+    normalize(e)
+}
+
+fn enc_ilog(v: u32) -> i32 {
+    var n: i32 = 0
+    var x: u32 = v
+    while x != 0 {
+        n = n + 1
+        x = x >> 1
+    }
+    return n
+}
+
+fn enc_uint(e: *mut opus.Ec, v: u32, total: u32) {
+    let top: u32 = total - 1
+    let bits: i32 = enc_ilog(top) - 8
+    if bits > 0 {
+        let sh: u32 = bits as% u32
+        let high: u32 = v >> sh
+        enc_encode(e, high, high + 1, (top >> sh) + 1)
+        enc_bits(e, v & (((1 as% u32) << sh) - 1), bits)
+        return
+    }
+    enc_encode(e, v, v + 1, total)
+}
+
+// Raw bits grow from the back of the buffer.
+fn enc_bits(e: *mut opus.Ec, v: u32, bits: i32) {
+    unsafe {
+        var window: u32 = (*e).end_window
+        var used: i32 = (*e).nend_bits
+        if used + bits > 32 {
+            while used >= 8 {
+                write_back(e, window & 255)
+                window = window >> 8
+                used = used - 8
+            }
+        }
+        (*e).end_window = window | (v << (used as% u32))
+        (*e).nend_bits = used + bits
+        (*e).nbits_total = (*e).nbits_total + bits
+    }
+}
+
+fn enc_shrink(e: *mut opus.Ec, size: i32) {
+    unsafe {
+        let from: i32 = (*e).storage - (*e).end_offs
+        let to: i32 = size - (*e).end_offs
+        var i: i32 = 0
+        while i < (*e).end_offs {
+            put((*e).buf, to + i, get((*e).buf, from + i) as% u32)
+            i = i + 1
+        }
+        (*e).storage = size
+    }
+}
+
+fn flush_range(e: *mut opus.Ec) -> i32 {
+    unsafe {
+        var left: i32 = 32 - enc_ilog((*e).rng)
+        var mask: u32 = LOW_MASK >> (left as% u32)
+        var end: u32 = ((*e).val +% mask) & (0xFFFFFFFF ^ mask)
+        if (end | mask) >= (*e).val +% (*e).rng {
+            left = left + 1
+            mask = mask >> 1
+            end = ((*e).val +% mask) & (0xFFFFFFFF ^ mask)
+        }
+        while left > 0 {
+            carry_out(e, end >> CODE_SHIFT)
+            end = (end << 8) & LOW_MASK
+            left = left - 8
+        }
+        if (*e).rem >= 0 || (*e).ext > 0 { carry_out(e, 0) }
+        return 0 - left
+    }
+}
+
+// Flushes both ends. The rest between them becomes zeros, the last raw bits share an octet with the range data.
+fn enc_done(e: *mut opus.Ec) {
+    let spare: i32 = flush_range(e)
+    unsafe {
+        var window: u32 = (*e).end_window
+        var used: i32 = (*e).nend_bits
+        while used >= 8 {
+            write_back(e, window & 255)
+            window = window >> 8
+            used = used - 8
+        }
+        if (*e).err != 0 { return }
+        var i: i32 = (*e).offs
+        while i < (*e).storage - (*e).end_offs {
+            put((*e).buf, i, 0)
+            i = i + 1
+        }
+        if used <= 0 { return }
+        if (*e).end_offs >= (*e).storage {
+            (*e).err = 1
+            return
+        }
+        if (*e).offs + (*e).end_offs >= (*e).storage && spare < used {
+            window = window & (((1 as% u32) << (spare as% u32)) - 1)
+            (*e).err = 1
+        }
+        let at: i32 = (*e).storage - (*e).end_offs - 1
+        put((*e).buf, at, (get((*e).buf, at) as% u32) | window)
+    }
+}
