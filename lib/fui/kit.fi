@@ -65,6 +65,7 @@
 // (arrows, chevrons) are not flipped, and the tree of kita11y has no geometry and is not yet
 // connected to AT-SPI / UIA.
 import std.rt
+import fui.toastwin
 import fui.theme
 import fui.style
 import fui.painter
@@ -118,7 +119,7 @@ export {
     grid_bar_drag, grid_bar_release,
     grid_touch_pan, grid_touch_fling, grid_touch_tap,
     // toasts
-    Toast, Toasts, toasts_new, toast_push, toast_dismiss, toasts_tick,
+    Toast, Toasts, toasts_new, toasts_float, toasts_focus, toast_push, toast_dismiss, toasts_tick,
     toast_push_titled, toasts_active, toasts_count, toasts_draw, toasts_hit, toasts_geometry, toast_parts,
     TK_INFO, TK_SUCCESS, TK_WARNING, TK_ERROR,
     TOAST_PART_BODY, TOAST_PART_ACTION, TOAST_PART_CLOSE,
@@ -2004,6 +2005,11 @@ struct Toast {
 struct Toasts {
     t: [Toast; 4],
     next_id: u32,
+    // *mut popwin.PopWin: each toast then gets a window of its own, 0 = painted into the page
+    pop: u64,
+    // the control of a toast that has the keyboard focus (toasts_focus), id 0 = none
+    focus_id: u32,
+    focus_part: u32,
 }
 
 fn toast_blank() -> Toast {
@@ -2013,7 +2019,22 @@ fn toast_blank() -> Toast {
 }
 
 fn toasts_new() -> Toasts {
-    return Toasts { t: [toast_blank(); 4], next_id: 1 as u32 }
+    return Toasts { t: [toast_blank(); 4], next_id: 1 as u32, pop: 0, focus_id: 0 as u32, focus_part: 0 as u32 }
+}
+
+// Hand over the host's popup windows (fuiwirt.host_popwin) before drawing: the
+// toasts may then reach outside the program's window.
+fn toasts_float(q: *mut Toasts, popwins: u64) {
+    unsafe { (*q).pop = popwins }
+}
+
+// Ring the action or the close button of toast `id`; it is painted with the card,
+// so it lands in the toast's own window too.
+fn toasts_focus(q: *mut Toasts, id: u32, part: u32) {
+    unsafe {
+        (*q).focus_id = id
+        (*q).focus_part = part
+    }
 }
 
 // Copy at most `cap` octets of s, cut on a character boundary.
@@ -2117,6 +2138,7 @@ fn toasts_tick(q: *mut Toasts, now_ms: i64) -> bool {
                 }
                 if (*q).t[i].closing != 0 && now_ms - (*q).t[i].closing >= TOAST_FADE_OUT {
                     (*q).t[i].alive = false
+                    toastwin.close((*q).pop, i)
                 } else {
                     any = true
                 }
@@ -2197,9 +2219,18 @@ fn toasts_geometry(c: *mut render.Ctx, q: *mut Toasts, win_w: f64, win_h: f64, s
         }
         let gap: f64 = ln(c, 8)
         let margin: f64 = ln(c, 16)
+        // In the page the window limits the toast; with a window of its own only the
+        // screen does, and the anchor stays on screen when the window does not.
+        var lim: [f64; 4] = [0.0, 0.0, win_w, win_h]
+        var right: f64 = win_w
+        var bottom: f64 = win_h
+        if toastwin.limits((*q).pop, &lim) {
+            if lim[2] < right { right = lim[2] }
+            if lim[3] < bottom { bottom = lim[3] }
+        }
         var tw: f64 = ln(c, 380)
-        if tw > win_w - 2.0 * margin {
-            tw = win_w - 2.0 * margin
+        if tw > lim[2] - lim[0] - 2.0 * margin {
+            tw = lim[2] - lim[0] - 2.0 * margin
         }
         var stack: f64 = 0.0
         var i: usize = 0
@@ -2215,8 +2246,9 @@ fn toasts_geometry(c: *mut render.Ctx, q: *mut Toasts, win_w: f64, win_h: f64, s
         let th: f64 = toast_height(c, &(*q).t[slot])
         *w = tw
         *h = th
-        *x = win_w - margin - tw
-        *y = win_h - margin - th - stack
+        *x = right - margin - tw
+        if *x < lim[0] { *x = lim[0] }
+        *y = bottom - margin - th - stack
         return true
     }
 }
@@ -2289,9 +2321,99 @@ fn toast_two_lines(c: *mut render.Ctx, left: f64, right: f64, y: f64, h: f64, ti
     }
 }
 
-fn toasts_draw(c: *mut render.Ctx, q: *mut Toasts, win_w: f64, win_h: f64, now_ms: i64) {
+// The card of one toast with its top left corner at (x, yy).
+// `ring` is the TOAST_PART_* with the keyboard focus, 0 = none.
+fn toast_card(c: *mut render.Ctx, t: *mut Toast, x: f64, yy: f64, w: f64, h: f64, a: u32, ring: u32) {
     unsafe {
         let z: *mut painter.Painter = render.ctx_painter(c)
+        // FLUENT: overlay radius 8, elevation 2 (menu / flyout level)
+        let r: f64 = ln(c, (*theme.theme_shape(theme_of(c))).r_panel)
+        // the shadow, then the card
+        let ok2: bool = render.draw_elevation_faded(c, x, yy, w, h, r, 2, a)
+        painter.round_rect(z, x, yy, w, h, r, with_alpha(tokc(c, style.TOK_SURFACE_RAISED), a))
+        painter.round_ring(z, x, yy, w, h, r, ln(c, 1), with_alpha(tokc(c, style.TOK_BORDER), a))
+        let isz: f64 = ln(c, 20)
+        sym(c, toast_icon((*t).kind), rx(x + ln(c, 12), isz, x, w), yy + (h - isz) / 2.0, isz, with_alpha(toast_color(c, (*t).kind), a))
+        var ax: f64 = 0.0
+        var aw: f64 = 0.0
+        var cx: f64 = 0.0
+        var cd: f64 = 0.0
+        toast_parts(c, t, x, yy, w, h, &ax, &aw, &cx, &cd)
+        var right: f64 = cx - ln(c, 8)
+        if (*t).an > 0 {
+            right = ax - ln(c, 8)
+            let act: str = str { p: (&(*t).action[0]) as *mut u8, n: (*t).an }
+            draw_label(c, ax + ln(c, 8), yy, h, ln(c, 14), 700,
+                with_alpha(accent_on(c, style.TOK_SURFACE_RAISED), a), act, aw - ln(c, 16))
+        }
+        let tx: str = str { p: (&(*t).text[0]) as *mut u8, n: (*t).n }
+        let tt: str = str { p: (&(*t).title[0]) as *mut u8, n: (*t).tn }
+        if (*t).tn > 0 {
+            var tl: f64 = x + ln(c, 12) + isz + ln(c, 12)
+            var tr2: f64 = right
+            if kit_rtl() {
+                tl = cx + cd + ln(c, 8)
+                if (*t).an > 0 {
+                    tl = ax + aw + ln(c, 8)
+                }
+                tr2 = x + w - ln(c, 12) - isz - ln(c, 12)
+            }
+            toast_two_lines(c, tl, tr2, yy, h, tt, tx, a)
+        } else if kit_rtl() {
+            // the text between the controls on the left and the symbol on the right
+            var left: f64 = cx + cd + ln(c, 8)
+            if (*t).an > 0 {
+                left = ax + aw + ln(c, 8)
+            }
+            let tr: f64 = x + w - ln(c, 12) - isz - ln(c, 12)
+            label_in(c, left, yy, h, ln(c, 14), 400, with_alpha(tokc(c, style.TOK_TEXT), a), tx, tr - left)
+        } else {
+            let tx0: f64 = x + ln(c, 12) + isz + ln(c, 12)
+            draw_label(c, tx0, yy, h, ln(c, 14), 400, with_alpha(tokc(c, style.TOK_TEXT), a), tx, right - tx0)
+        }
+        let xs: f64 = ln(c, 16)
+        sym(c, lucide.X, cx + (cd - xs) / 2.0, yy + (h - xs) / 2.0, xs, with_alpha(tokc(c, style.TOK_TEXT_MUTED), a))
+        if ring != 0 as u32 && (*t).closing == 0 {
+            let bh: f64 = ln(c, 30)
+            if ring == TOAST_PART_ACTION {
+                focus_ring(c, ax, yy + (h - bh) / 2.0, aw, bh, ln(c, 6), style.TOK_SURFACE_RAISED)
+            } else {
+                focus_ring(c, cx, yy + (h - cd) / 2.0, cd, cd, ln(c, 6), style.TOK_SURFACE_RAISED)
+            }
+        }
+    }
+}
+
+// The cursor over one toast, in window pixels.
+fn toast_zones(c: *mut render.Ctx, t: *mut Toast, x: f64, y: f64, w: f64, h: f64) {
+    unsafe {
+        var ax: f64 = 0.0
+        var aw: f64 = 0.0
+        var cx: f64 = 0.0
+        var cd: f64 = 0.0
+        toast_parts(c, t, x, y, w, h, &ax, &aw, &cx, &cd)
+        cursorreq.zone(x, y, w, h, cursorreq.CURSOR_DEFAULT)
+        if (*t).an > 0 {
+            cursorreq.zone(ax, y, aw, h, cursorreq.CURSOR_POINTER)
+        }
+        cursorreq.zone(cx, y, cd, h, cursorreq.CURSOR_POINTER)
+    }
+}
+
+// Close every toast window and paint into the page from here on.
+fn toasts_unfloat(q: *mut Toasts) {
+    unsafe {
+        var i: usize = 0
+        while i < TOAST_MAX {
+            toastwin.close((*q).pop, i)
+            i = i + 1
+        }
+        (*q).pop = 0
+    }
+}
+
+fn toasts_draw(c: *mut render.Ctx, q: *mut Toasts, win_w: f64, win_h: f64, now_ms: i64) {
+    unsafe {
         var slot: usize = 0
         while slot < TOAST_MAX {
             var x: f64 = 0.0
@@ -2311,58 +2433,21 @@ fn toasts_draw(c: *mut render.Ctx, q: *mut Toasts, win_w: f64, win_h: f64, now_m
                     rise = ln(c, 8) * (1.0 - ((now_ms - (*t).born) as f64) / (TOAST_FADE_IN as f64))
                 }
                 let yy: f64 = y + rise
-                // FLUENT: overlay radius 8, elevation 2 (menu / flyout level)
-                let r: f64 = ln(c, (*theme.theme_shape(theme_of(c))).r_panel)
-                // the shadow, then the card
-                let ok2: bool = render.draw_elevation_faded(c, x, yy, w, h, r, 2, a)
-                painter.round_rect(z, x, yy, w, h, r, with_alpha(tokc(c, style.TOK_SURFACE_RAISED), a))
-                painter.round_ring(z, x, yy, w, h, r, ln(c, 1), with_alpha(tokc(c, style.TOK_BORDER), a))
-                let isz: f64 = ln(c, 20)
-                sym(c, toast_icon((*t).kind), rx(x + ln(c, 12), isz, x, w), yy + (h - isz) / 2.0, isz, with_alpha(toast_color(c, (*t).kind), a))
-                var ax: f64 = 0.0
-                var aw: f64 = 0.0
-                var cx: f64 = 0.0
-                var cd: f64 = 0.0
-                toast_parts(c, t, x, yy, w, h, &ax, &aw, &cx, &cd)
-                cursorreq.zone(x, yy, w, h, cursorreq.CURSOR_DEFAULT)
-                if (*t).an > 0 {
-                    cursorreq.zone(ax, yy, aw, h, cursorreq.CURSOR_POINTER)
-                }
-                cursorreq.zone(cx, yy, cd, h, cursorreq.CURSOR_POINTER)
-                var right: f64 = cx - ln(c, 8)
-                if (*t).an > 0 {
-                    right = ax - ln(c, 8)
-                    let act: str = str { p: (&(*t).action[0]) as *mut u8, n: (*t).an }
-                    draw_label(c, ax + ln(c, 8), yy, h, ln(c, 14), 700,
-                        with_alpha(accent_on(c, style.TOK_SURFACE_RAISED), a), act, aw - ln(c, 16))
-                }
-                let tx: str = str { p: (&(*t).text[0]) as *mut u8, n: (*t).n }
-                let tt: str = str { p: (&(*t).title[0]) as *mut u8, n: (*t).tn }
-                if (*t).tn > 0 {
-                    var tl: f64 = x + ln(c, 12) + isz + ln(c, 12)
-                    var tr2: f64 = right
-                    if kit_rtl() {
-                        tl = cx + cd + ln(c, 8)
-                        if (*t).an > 0 {
-                            tl = ax + aw + ln(c, 8)
-                        }
-                        tr2 = x + w - ln(c, 12) - isz - ln(c, 12)
-                    }
-                    toast_two_lines(c, tl, tr2, yy, h, tt, tx, a)
-                } else if kit_rtl() {
-                    // the text between the controls on the left and the symbol on the right
-                    var left: f64 = cx + cd + ln(c, 8)
-                    if (*t).an > 0 {
-                        left = ax + aw + ln(c, 8)
-                    }
-                    let tr: f64 = x + w - ln(c, 12) - isz - ln(c, 12)
-                    label_in(c, left, yy, h, ln(c, 14), 400, with_alpha(tokc(c, style.TOK_TEXT), a), tx, tr - left)
+                var ring: u32 = 0 as u32
+                if (*q).focus_id == (*t).id { ring = (*q).focus_part }
+                let own: *mut render.Ctx = toastwin.show((*q).pop, slot, x, yy, w, h)
+                if own as u64 != 0 {
+                    toast_card(own, t, 0.0, 0.0, w, h, a, ring)
+                    toastwin.present((*q).pop, slot)
+                } else if (*q).pop != 0 {
+                    // the platform refused: the whole stack goes back into the page
+                    toasts_unfloat(q)
+                    slot = 0
+                    continue
                 } else {
-                    let tx0: f64 = x + ln(c, 12) + isz + ln(c, 12)
-                    draw_label(c, tx0, yy, h, ln(c, 14), 400, with_alpha(tokc(c, style.TOK_TEXT), a), tx, right - tx0)
+                    toast_card(c, t, x, yy, w, h, a, ring)
                 }
-                let xs: f64 = ln(c, 16)
-                sym(c, lucide.X, cx + (cd - xs) / 2.0, yy + (h - xs) / 2.0, xs, with_alpha(tokc(c, style.TOK_TEXT_MUTED), a))
+                toast_zones(c, t, x, yy, w, h)
             }
             slot = slot + 1
         }
