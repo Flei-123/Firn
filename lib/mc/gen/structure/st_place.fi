@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_place.fi -- which chunks may start a structure of a set (vanilla 1.20.1 StructurePlacement).
+import mc.gen.mg_random
+import mc.gen.mg_wgen
+import mc.gen.structure.st_set
+
+export { is_structure_chunk, spread_chunk, floor_div }
+
+// Vanilla mixes this constant into legacy_type_2 instead of the set's own salt.
+const LEGACY_TYPE2_SALT: i32 = 10387320
+
+fn floor_div(a: i32, b: i32) -> i32 {
+    var q: i32 = a / b
+    if (a % b != 0) && ((a < 0) != (b < 0)) { q = q - 1 }
+    return q
+}
+
+fn spread_offset(r: *mut mg_random.Rng, range: i32, triangular: bool) -> i32 {
+    if !triangular { return mg_random.rng_next_int_bound(r, range) }
+    let a: i32 = mg_random.rng_next_int_bound(r, range)
+    let b: i32 = mg_random.rng_next_int_bound(r, range)
+    return (a + b) / 2
+}
+
+// The single candidate chunk of the spacing cell that contains (cx, cz).
+fn spread_chunk(s: *st_set.StructureSet, seed: i64, cx: i32, cz: i32, out_x: *mut i32, out_z: *mut i32) {
+    unsafe {
+        let gx: i32 = floor_div(cx, (*s).spacing)
+        let gz: i32 = floor_div(cz, (*s).spacing)
+        var r: mg_random.Rng = mg_random.rng_legacy(0)
+        mg_wgen.set_large_feature_with_salt(&r, seed, gx, gz, (*s).salt)
+        let range: i32 = (*s).spacing - (*s).separation
+        let ox: i32 = spread_offset(&r, range, (*s).triangular)
+        let oz: i32 = spread_offset(&r, range, (*s).triangular)
+        *out_x = gx * (*s).spacing + ox
+        *out_z = gz * (*s).spacing + oz
+    }
+}
+
+#[allow_fp]
+fn passes_frequency(s: *st_set.StructureSet, seed: i64, cx: i32, cz: i32) -> bool {
+    unsafe {
+        var r: mg_random.Rng = mg_random.rng_legacy(0)
+        if (*s).reduction == st_set.REDUCE_TYPE1 {
+            let hx: i32 = cx >> 4
+            let hz: i32 = cz >> 4
+            mg_random.rng_set_seed(&r, ((hx ^ (hz << 4)) as i64) ^ seed)
+            mg_random.rng_next_int(&r)
+            return mg_random.rng_next_int_bound(&r, (1.0f / (*s).frequency) as i32) == 0
+        }
+        if (*s).reduction == st_set.REDUCE_TYPE2 {
+            mg_wgen.set_large_feature_with_salt(&r, seed, cx, cz, LEGACY_TYPE2_SALT)
+            return mg_random.rng_next_float(&r) < (*s).frequency
+        }
+        if (*s).reduction == st_set.REDUCE_TYPE3 {
+            mg_wgen.set_large_feature_seed(&r, seed, cx, cz)
+            return mg_random.rng_next_double(&r) < ((*s).frequency as f64)
+        }
+        return true
+    }
+}
+
+// Candidate cell and frequency only: exclusion zones are checked against this to avoid recursion.
+fn is_base_chunk(s: *st_set.StructureSet, seed: i64, cx: i32, cz: i32) -> bool {
+    unsafe {
+        var px: i32 = 0
+        var pz: i32 = 0
+        spread_chunk(s, seed, cx, cz, &px, &pz)
+        if px != cx || pz != cz { return false }
+        return passes_frequency(s, seed, cx, cz)
+    }
+}
+
+fn is_excluded(t: *st_set.SetTable, s: *st_set.StructureSet, seed: i64, cx: i32, cz: i32) -> bool {
+    unsafe {
+        if (*s).exclude_set == st_set.NO_SET { return false }
+        let other: *st_set.StructureSet = &(*t).sets[(*s).exclude_set as usize]
+        let range: i32 = (*s).exclude_range
+        var x: i32 = cx - range
+        while x <= cx + range {
+            var z: i32 = cz - range
+            while z <= cz + range {
+                if is_base_chunk(other, seed, x, z) { return true }
+                z = z + 1
+            }
+            x = x + 1
+        }
+        return false
+    }
+}
+
+// Concentric-ring sets (strongholds) need a biome search and always answer false here.
+fn is_structure_chunk(t: *st_set.SetTable, set: usize, seed: i64, cx: i32, cz: i32) -> bool {
+    unsafe {
+        let s: *st_set.StructureSet = &(*t).sets[set]
+        if (*s).kind != st_set.KIND_SPREAD { return false }
+        if !is_base_chunk(s, seed, cx, cz) { return false }
+        return !is_excluded(t, s, seed, cx, cz)
+    }
+}

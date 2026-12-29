@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_load.fi -- loads <data_root>/structure_set/*.json (extracted from the user's game jar).
+import std.rt
+import std.json
+import std.jsonstr
+import mc.gen.wgdf_load
+import mc.gen.structure.st_set
+
+export { load_sets }
+
+const SET_NAMES: str = "ancient_cities buried_treasures desert_pyramids end_cities igloos jungle_temples mineshafts nether_complexes nether_fossils ocean_monuments ocean_ruins pillager_outposts ruined_portals shipwrecks strongholds swamp_huts trail_ruins villages woodland_mansions"
+
+fn name_part(start: usize, end: usize) -> str {
+    unsafe { return str { p: ((SET_NAMES.p as u64) + (start as u64)) as *u8, n: end - start } }
+}
+
+fn set_name_at(index: usize) -> str {
+    var start: usize = 0
+    var seen: usize = 0
+    var i: usize = 0
+    while i <= SET_NAMES.n {
+        var boundary: bool = i == SET_NAMES.n
+        if !boundary { unsafe { boundary = rt.ld8(SET_NAMES.p as u64, i) == (32 as u8) } }
+        if boundary {
+            if seen == index { return name_part(start, i) }
+            seen = seen + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn bare(s: str) -> str {
+    var i: usize = 0
+    while i < s.n {
+        unsafe {
+            if rt.ld8(s.p as u64, i) == (58 as u8) { return str { p: ((s.p as u64) + (i as u64) + 1) as *u8, n: s.n - i - 1 } }
+        }
+        i = i + 1
+    }
+    return s
+}
+
+fn set_index(name: str) -> i32 {
+    var i: usize = 0
+    while set_name_at(i).n > 0 {
+        if set_name_at(i) == name { return i as i32 }
+        i = i + 1
+    }
+    return st_set.NO_SET
+}
+
+fn copy_name(dst: *mut [u8; 40], len: *mut usize, name: str) -> bool {
+    if name.n == 0 || name.n > st_set.NAME_CAP { return false }
+    unsafe {
+        rt.mem_copy(dst as u64, name.p as u64, name.n)
+        *len = name.n
+    }
+    return true
+}
+
+fn int_field(d: *mut json.Json, obj: u32, key: str, fallback: i32) -> i32 {
+    unsafe {
+        let j: u32 = jsonstr.get(d, obj, key)
+        if j == 4294967295 { return fallback }
+        return json.json_int(d, j) as i32
+    }
+}
+
+fn reduction_of(name: str) -> i32 {
+    if name == "legacy_type_1" { return st_set.REDUCE_TYPE1 }
+    if name == "legacy_type_2" { return st_set.REDUCE_TYPE2 }
+    if name == "legacy_type_3" { return st_set.REDUCE_TYPE3 }
+    return st_set.REDUCE_NONE
+}
+
+#[allow_fp]
+fn load_frequency(d: *mut json.Json, p: u32, s: *mut st_set.StructureSet) -> bool {
+    unsafe {
+        (*s).reduction = st_set.REDUCE_NONE
+        (*s).frequency = 1.0f
+        let j: u32 = jsonstr.get(d, p, "frequency")
+        if j == 4294967295 { return true }
+        (*s).frequency = json.json_number(d, j) as f32
+        let method: u32 = jsonstr.get(d, p, "frequency_reduction_method")
+        if method != 4294967295 { (*s).reduction = reduction_of(jsonstr.string(d, method)) }
+        // The "default" reducer is used by no vanilla set, so it is rejected instead of guessed.
+        return (*s).reduction != st_set.REDUCE_NONE || (*s).frequency >= 1.0f
+    }
+}
+
+fn load_exclusion(d: *mut json.Json, p: u32, s: *mut st_set.StructureSet) -> bool {
+    unsafe {
+        (*s).exclude_set = st_set.NO_SET
+        let zone: u32 = jsonstr.get(d, p, "exclusion_zone")
+        if zone == 4294967295 { return true }
+        (*s).exclude_set = set_index(bare(jsonstr.string(d, jsonstr.get(d, zone, "other_set"))))
+        (*s).exclude_range = int_field(d, zone, "chunk_count", 0)
+        return (*s).exclude_set != st_set.NO_SET
+    }
+}
+
+fn load_placement(d: *mut json.Json, p: u32, s: *mut st_set.StructureSet) -> bool {
+    unsafe {
+        let kind: str = bare(jsonstr.string(d, jsonstr.get(d, p, "type")))
+        (*s).kind = st_set.KIND_SPREAD
+        if kind == "concentric_rings" { (*s).kind = st_set.KIND_RINGS }
+        if kind != "concentric_rings" && kind != "random_spread" { return false }
+        (*s).salt = int_field(d, p, "salt", 0)
+        (*s).spacing = int_field(d, p, "spacing", 1)
+        (*s).separation = int_field(d, p, "separation", 0)
+        let spread: u32 = jsonstr.get(d, p, "spread_type")
+        (*s).triangular = false
+        if spread != 4294967295 { (*s).triangular = jsonstr.string(d, spread) == "triangular" }
+        if (*s).spacing <= (*s).separation { return false }
+        return load_frequency(d, p, s) && load_exclusion(d, p, s)
+    }
+}
+
+fn load_entries(d: *mut json.Json, list: u32, s: *mut st_set.StructureSet) -> bool {
+    unsafe {
+        let n: usize = json.json_count(d, list)
+        if n == 0 || n > st_set.MAX_ENTRIES { return false }
+        var i: usize = 0
+        while i < n {
+            let e: u32 = json.json_child_at(d, list, i)
+            let name: str = bare(jsonstr.string(d, jsonstr.get(d, e, "structure")))
+            if !copy_name(&(*s).entries[i], &(*s).entry_len[i], name) { return false }
+            (*s).weight[i] = int_field(d, e, "weight", 1)
+            i = i + 1
+        }
+        (*s).n_entries = n
+        return true
+    }
+}
+
+#[allow_escape]
+fn load_set(data_root: str, name: str, s: *mut st_set.StructureSet) -> bool {
+    unsafe {
+        var raw: rt.Buf = rt.buf_new()
+        var doc: json.Json = json.json_new()
+        var ok: bool = wgdf_load.read_doc(data_root, "structure_set", name, &raw, &doc)
+        if ok {
+            let root: u32 = json.json_root(&doc)
+            ok = copy_name(&(*s).name, &(*s).name_len, name)
+            ok = ok && load_placement(&doc, jsonstr.get(&doc, root, "placement"), s)
+            ok = ok && load_entries(&doc, jsonstr.get(&doc, root, "structures"), s)
+        }
+        json.json_free(&doc)
+        rt.buf_free(&raw)
+        return ok
+    }
+}
+
+// False if any vanilla set is missing or malformed; the table is then unusable.
+fn load_sets(data_root: str, t: *mut st_set.SetTable) -> bool {
+    unsafe {
+        (*t).n = 0
+        var i: usize = 0
+        while set_name_at(i).n > 0 {
+            if i >= st_set.MAX_SETS || !load_set(data_root, set_name_at(i), &(*t).sets[i]) { return false }
+            i = i + 1
+            (*t).n = i
+        }
+        return true
+    }
+}
