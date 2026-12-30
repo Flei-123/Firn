@@ -5,6 +5,8 @@
 # its own: Firn owns and others read, others own and Firn reads, TARGETS,
 # a program's own MIME type, losing the ownership (SelectionClear).
 import os, shutil, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 probe = sys.argv[1]
 if not shutil.which("Xvfb"):
     print("  skip: no Xvfb"); sys.exit(0)
@@ -12,18 +14,9 @@ try:
     import tkinter
 except ImportError:
     print("  skip: no tkinter"); sys.exit(0)
-disp = None
-for n in range(140, 160):
-    if not os.path.exists("/tmp/.X11-unix/X%d" % n):
-        disp = n; break
-xvfb = subprocess.Popen(["Xvfb", ":%d" % disp, "-screen", "0", "640x480x24", "-nolisten", "tcp"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+xvfb, disp = xserver.start(640, 480)
 env = dict(os.environ, DISPLAY=":%d" % disp)
 os.environ["DISPLAY"] = ":%d" % disp
-for _ in range(50):
-    if os.path.exists("/tmp/.X11-unix/X%d" % disp): break
-    time.sleep(0.1)
-time.sleep(0.3)
 bad = 0
 def fail(m):
     global bad

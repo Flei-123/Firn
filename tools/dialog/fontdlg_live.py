@@ -21,6 +21,8 @@ machine is hard-coded: the window may be scaled). Checked, on pixels and on the 
 Without Xvfb / xdotool / xwd / PIL / python-xlib / fontTools the checks SKIP (exit 0).
 """
 import os, shutil, subprocess, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 if len(sys.argv) < 2:
     print("usage: fontdlg_live.py <fontdlg_live_main> [dir-for-pngs]")
@@ -66,14 +68,8 @@ if gen.returncode != 0:
     shutil.rmtree(TD, ignore_errors=True)
     sys.exit(1)
 
-NUM = 40 + (os.getpid() % 50)
+xvfb, NUM = xserver.start(1024, 768, options=("-dpi", "96",))
 DISP = ":%d" % NUM
-xvfb = subprocess.Popen(["Xvfb", DISP, "-screen", "0", "1024x768x24", "-dpi", "96"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-for _ in range(50):
-    if os.path.exists("/tmp/.X11-unix/X%d" % NUM):
-        break
-    time.sleep(0.1)
 ENV = dict(os.environ, DISPLAY=DISP, FUI_FONT_DIRS=FONTS)
 ENV.pop("WAYLAND_DISPLAY", None)
 ENV.pop("CERTUS_THEME", None)

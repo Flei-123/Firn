@@ -12,6 +12,8 @@ size and the layout constants of the dialog (design points; the same numbers as 
 xwd / python-xlib / PIL every check SKIPs. Proof pictures go to [pngdir].
 """
 import os, shutil, subprocess, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 if len(sys.argv) < 2:
     print("usage: filedlg_live.py <filedlg_live_main> [pngdir]")
@@ -52,20 +54,19 @@ import random
 import secrets
 AUTH = os.path.join(td, "xauth")
 open(AUTH, "w").close()
-NUM = 0
-for _try in range(200):
-    n = random.randint(3000, 9000)
-    if not os.path.exists("/tmp/.X11-unix/X%d" % n) and not os.path.exists("/tmp/.X%d-lock" % n):
-        NUM = n
-        break
+import secrets
+COOKIE = secrets.token_hex(16)
+
+
+def authorize(display):
+    subprocess.run(["xauth", "-f", AUTH, "add", display, ".", COOKIE], check=True, capture_output=True)
+
+
+# WHY twice: the server takes the cookie from the file at start, clients look it up by display number
+authorize(":0")
+xvfb, NUM = xserver.start(1280, 900, options=("-dpi", "96", "-auth", AUTH))
 DISP = ":%d" % NUM
-subprocess.run(["xauth", "-f", AUTH, "add", DISP, ".", secrets.token_hex(16)], check=True, capture_output=True)
-xvfb = subprocess.Popen(["Xvfb", DISP, "-screen", "0", "1280x900x24", "-dpi", "96", "-auth", AUTH, "-nolisten", "tcp"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-for _ in range(80):
-    if os.path.exists("/tmp/.X11-unix/X%d" % NUM):
-        break
-    time.sleep(0.1)
+authorize(DISP)
 ENV = dict(os.environ, DISPLAY=DISP, XAUTHORITY=AUTH)
 os.environ.update(DISPLAY=DISP, XAUTHORITY=AUTH)   # for python-xlib
 ENV.pop("WAYLAND_DISPLAY", None)

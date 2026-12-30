@@ -12,6 +12,8 @@ PIXELS and RESULTS: the start colour on both halves of the preview, hover, focus
 a drag in the field (also out of the window), the lightness bar, typing into Hex and Red, a field that holds
 no colour (error ring), Esc, Enter, OK with the mouse, "Add to custom colours" and what the next run reads back
 from the store, and the dark theme. Pictures of the key states go to <proof folder>.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 Without Xvfb / xdotool / xwd / PIL the run SKIPs (exit 0).
 """
@@ -47,14 +49,8 @@ def check(name, cond, extra=""):
 
 
 td = tempfile.mkdtemp(prefix="colordlg-live-")
-NUM = 60 + (os.getpid() % 100)
+xvfb, NUM = xserver.start(1024, 768)
 DISP = ":%d" % NUM
-xvfb = subprocess.Popen(["Xvfb", DISP, "-screen", "0", "1024x768x24"], stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL)
-for _ in range(60):
-    if os.path.exists("/tmp/.X11-unix/X%d" % NUM):
-        break
-    time.sleep(0.1)
 HOME = os.path.join(td, "home")
 os.makedirs(HOME)
 BASE_ENV = dict(os.environ, DISPLAY=DISP, HOME=HOME)

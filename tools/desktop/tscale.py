@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MPL-2.0
 # tools/desktop/tscale.py -- shared helpers of the desktop checks (r580).
 #   T(seconds)      a timeout scaled by the machine load (1.0 .. 4.0); override: FIRN_TIME_SCALE=<float>
-#   free_display()  an X display number nobody uses (random start: parallel runs rarely collide)
 #   scratch_dir()   a private scratch directory under $TMPDIR (or the system temp dir), created fresh
-import os, random, tempfile
+import os, tempfile
 
 
 def _scale():
@@ -26,15 +25,6 @@ SCALE = _scale()
 
 def T(seconds):
     return seconds * SCALE
-
-
-def free_display(lo=250, hi=400):
-    nums = list(range(lo, hi))
-    random.shuffle(nums)
-    for n in nums:
-        if not os.path.exists("/tmp/.X11-unix/X%d" % n) and not os.path.exists("/tmp/.X%d-lock" % n):
-            return n
-    return None
 
 
 def scratch_dir(prefix):

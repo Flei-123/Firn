@@ -5,11 +5,11 @@ import shutil
 import subprocess
 import sys
 import time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REQUIRED_TOOLS = ("Xvfb", "xdotool", "xwd", "xclip")
-DISPLAY_FIRST = 140
-DISPLAY_LAST = 200
 KEY_DELAY_MS = 25
 IDLE_QUIET_S = 0.2
 IDLE_TIMEOUT_S = 15.0
@@ -20,28 +20,11 @@ def missing_tools():
     return [t for t in REQUIRED_TOOLS if shutil.which(t) is None]
 
 
-def free_display():
-    for n in range(DISPLAY_FIRST, DISPLAY_LAST):
-        if not os.path.exists("/tmp/.X11-unix/X%d" % n) and not os.path.exists("/tmp/.X%d-lock" % n):
-            return n
-    raise SystemExit("no free display")
-
-
 class Server:
     def __init__(self, width, height, *options):
-        self.n = free_display()
+        self.proc, self.n = xserver.start(width, height, options=("-noreset", *options))
         self.env = dict(os.environ, DISPLAY=":%d" % self.n)
         self.env.pop("XAUTHORITY", None)
-        self.proc = subprocess.Popen(
-            ["Xvfb", ":%d" % self.n, "-screen", "0", "%dx%dx24" % (width, height), "-nolisten", "tcp", "-noreset", *options],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(100):
-            if os.path.exists("/tmp/.X11-unix/X%d" % self.n):
-                break
-            time.sleep(0.05)
-        time.sleep(0.3)
-        if self.proc.poll() is not None:
-            raise SystemExit("Xvfb :%d did not start" % self.n)
         self.helpers = []
 
     def run(self, *args):

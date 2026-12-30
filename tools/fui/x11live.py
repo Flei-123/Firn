@@ -20,6 +20,8 @@
 # a missing X server is no error of the demo. Every other deviation:
 # "WRONG" and return 1.
 import os, shutil, socket, struct, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # also under python3 -I
+import xserver  # noqa: E402
 
 PROG = sys.argv[1]
 BELEG = sys.argv[2]
@@ -50,33 +52,13 @@ for werk in ("Xvfb", "xdotool", "xwd", "xwininfo", "xrdb"):
         sys.exit(0)
 
 
-def free_display():
-    for n in range(140, 200):
-        if not os.path.exists("/tmp/.X11-unix/X%d" % n) and \
-           not os.path.exists("/tmp/.X%d-lock" % n):
-            return n
-    raise SystemExit("keine freie Anzeige")
-
-
 class Server:
     def __init__(self, width, height, dpi):
-        self.n = free_display()
-        self.env = dict(os.environ, DISPLAY=":%d" % self.n)
-        self.env.pop("XAUTHORITY", None)
         # -noreset: otherwise Xvfb resets everything when the last program
         # leaves, also RESOURCE_MANAGER (Xft.dpi).
-        self.p = subprocess.Popen(["Xvfb", ":%d" % self.n, "-screen", "0",
-                                   "%dx%dx24" % (width, height), "-dpi",
-                                   str(dpi), "-nolisten", "tcp", "-noreset"],
-                                  stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL)
-        for _ in range(100):
-            if os.path.exists("/tmp/.X11-unix/X%d" % self.n):
-                break
-            time.sleep(0.05)
-        time.sleep(0.3)
-        if self.p.poll() is not None:
-            raise SystemExit("Xvfb :%d startete nicht" % self.n)
+        self.p, self.n = xserver.start(width, height, options=("-dpi", str(dpi), "-noreset"))
+        self.env = dict(os.environ, DISPLAY=":%d" % self.n)
+        self.env.pop("XAUTHORITY", None)
 
     def run(self, *a, **kw):
         return subprocess.run(list(a), env=self.env, capture_output=True,
