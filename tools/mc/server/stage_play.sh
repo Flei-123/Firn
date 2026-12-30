@@ -5,7 +5,7 @@ $FIRNC --opt-level=dev-fast -o "$W/mcplay" demos/mcplay/main.fi 2>"$W/err" || { 
 DN=$(bash tools/mc/pick_display.sh 90 100)
 Xvfb :$DN -screen 0 1024x600x24 > "$W/xvfb.log" 2>&1 &
 XVPID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN MCPLAY_PROTOCOL=763 MC_VANILLA_JAR=${MC_VANILLA_JAR:-$JARS/client-1.20.1.jar}
 cat > "$W/pix.py" <<'PY'
 import sys

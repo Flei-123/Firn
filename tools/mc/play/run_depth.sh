@@ -51,7 +51,7 @@ for gr in "doDaylightCycle false" "doMobSpawning false" "doWeatherCycle false" "
 echo "time set day" >&3
 DN=$(bash tools/mc/pick_display.sh 90 100)
 Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 ERR=0
 NSHOT=0

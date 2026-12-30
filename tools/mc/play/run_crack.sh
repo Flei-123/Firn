@@ -53,7 +53,7 @@ for gr in "doDaylightCycle false" "doMobSpawning false" "doWeatherCycle false"; 
 echo "time set day" >&3
 DN=$(bash tools/mc/pick_display.sh 90 100)
 Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 if [ "${CRACK_WINE:-0}" = 1 ]; then export WINEPREFIX="$W/wp" WINEDEBUG=-all WINEARCH=win64; wine wineboot -i >/dev/null 2>&1; fi
 export MC_VANILLA_JAR=${MC_VANILLA_JAR:-/root/.w5/jars/client-$MCV.jar}
@@ -62,7 +62,7 @@ ERR=0
 BOT_PID=""
 BDN=$(bash tools/mc/pick_display.sh 200 100)
 Xvfb :$BDN -screen 0 640x400x24 >"$W/xvfb2.log" 2>&1 & XV2_PID=$!
-sleep 1
+bash tools/mc/wait_display.sh $BDN
 wj() { local i; for i in $(seq 1 1800); do grep -q "$1 joined the game" "$W/server.log" 2>/dev/null && return 0; sleep 0.1; done; echo "  WARN  $1 did not join"; return 1; }
 prog() { grep -o "progress .*" "$W/$1.out" 2>/dev/null | tail -1 | grep -o " $2=[^ ]*" | cut -d= -f2; }
 wait_ticks() { local t0 t; t0=$(prog "$1" ticks); t0=${t0:-0}; for i in $(seq 1 $(( ${3:-180} * 10 ))); do t=$(prog "$1" ticks); [ "${t:-0}" -ge $(( t0 + $2 )) ] && return 0; kill -0 "$PP" 2>/dev/null || return 1; sleep 0.1; done; echo "  WARN  wait_ticks $2 timeout"; return 1; }

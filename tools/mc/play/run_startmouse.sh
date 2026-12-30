@@ -15,7 +15,7 @@ for t in Xvfb xdotool; do command -v $t >/dev/null || fail "missing tool: $t"; d
 $FIRNC --no-opt -o "$W/mcplay" demos/mcplay/main.fi 2>"$W/err" || { head -10 "$W/err"; fail "demos/mcplay does not compile"; }
 N=120; while [ -e "/tmp/.X$N-lock" ] && [ $N -lt 160 ]; do N=$((N+1)); done
 Xvfb ":$N" -screen 0 800x600x24 >/dev/null 2>&1 & XV_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $N
 export DISPLAY=":$N"
 printf 'host=10.0.0.5\nport=25565\nname=Steve\nserver=10.0.0.5:25565\nserver=192.168.1.20:25599\nserver=172.16.0.9:30000\n' > "$W/cfg"
 MCPLAY_CONFIG="$W/cfg" MCPLAY_LOG=- timeout 60 "$W/mcplay" > "$W/run.log" 2>&1 & MP_PID=$!

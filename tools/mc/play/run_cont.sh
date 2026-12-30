@@ -23,6 +23,7 @@ mkdir -p "$W/srv"
 MCCLIENT_JAR_CACHE=${MCCLIENT_JAR_CACHE:-/root/.w5/jars} bash tools/mcclient/fetch_server.sh "$W/srv" "$MCV" || fail "server download"
 echo "eula=true" > "$W/srv/eula.txt"
 PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+# sync-chunk-writes=false: a synchronous write per chunk stalls the server for tens of seconds on a busy disk
 cat > "$W/srv/server.properties" <<PROPS
 server-ip=127.0.0.1
 server-port=$PORT
@@ -39,6 +40,7 @@ spawn-animals=false
 spawn-npcs=false
 enable-rcon=false
 enable-query=false
+sync-chunk-writes=false
 PROPS
 mkfifo "$W/in"; exec 3<>"$W/in"
 ( cd "$W/srv" && exec "$JAVA" -Xmx1G -Xms256M -jar server.jar nogui < "$W/in" > "$W/server.log" 2>&1 ) &
@@ -50,7 +52,7 @@ for gr in "doDaylightCycle false" "doMobSpawning false"; do echo "gamerule $gr" 
 echo "time set day" >&3
 DN=$(bash tools/mc/pick_display.sh 120 70)
 Xvfb :$DN -screen 0 1024x600x24 >"$W/xvfb.log" 2>&1 & XV_PID=$!
-sleep 2
+bash tools/mc/wait_display.sh $DN
 export DISPLAY=:$DN
 ERR=0
 # one mcplay run per scenario (MCPLAY_SNEAK_TEST): $1 = player, $2 = block to set next to the player, $3 = force sneaking (0/1), $4 = output file.
