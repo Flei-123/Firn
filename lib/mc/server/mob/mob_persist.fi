@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/mob_persist.fi -- the mobs of a dimension as fixed size records of the entity file (caller: ent/ent_persist.fi).
+
+import std.rt
+import mc.server.ent.ent_codec as codec
+import mc.server.ent.ent_table
+import mc.server.mob.mob_rec
+import mc.server.mob.mob_registry
+import mc.server.mob.mob_spawn
+import mc.server.mob.mob_species
+import mc.server.mob.mob_world
+import mc.server.sv_state
+
+export { mobs_changed, mobs_count, mobs_write, mobs_read, MOB_WORDS }
+
+// Record layout: 0-3 species name, 4-6 position, 7 yaw and head yaw, 8 health, 9 age and love, 10 fire and air, 11 flags and
+// persistence, 12 variant and state, 13 timer and fall distance, 14-15 uuid, 16-17 owner.
+const MOB_WORDS: usize = 18
+const NAME_WORDS: usize = 4
+const NAME_BYTES: usize = 32
+const POS_SCALE: f64 = 4096.0
+const FINE_SCALE: f64 = 1024.0
+
+fn alive(e: *mut ent_table.Entity) -> bool {
+    unsafe { return (*e).used && !(*e).dead && mob_rec.is_mob(e) && (*mob_rec.mob_of(e)).health > 0.0f }
+}
+
+fn mobs_count(srv: *mut sv_state.Server) -> usize {
+    var n: usize = 0
+    var i: usize = 0
+    while i < ent_table.TABLE_CAP {
+        unsafe { if alive(ent_table.table_at(&(*srv).ents, i)) { n = n + 1 } }
+        i = i + 1
+    }
+    return n
+}
+
+// Mobs move and age all the time: the file is stale while there are any, or were any when it was written.
+fn mobs_changed(srv: *mut sv_state.Server) -> bool {
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    unsafe {
+        if w as u64 == 0 as u64 { return false }
+        return (*w).saved > 0 || mobs_count(srv) > 0
+    }
+}
+
+fn put_name(out: u64, at: usize, name: str) {
+    rt.mem_set(out + (at * 8) as u64, 0 as u8, NAME_BYTES)
+    var n: usize = name.n
+    if n > NAME_BYTES { n = NAME_BYTES }
+    rt.mem_copy(out + (at * 8) as u64, name.p as u64, n)
+}
+
+fn get_name(p: u64, at: usize) -> str {
+    let start: u64 = p + (at * 8) as u64
+    var n: usize = 0
+    while n < NAME_BYTES && rt.ld8(start, n) != 0 as u8 { n = n + 1 }
+    unsafe { return str { p: start as *mut u8, n: n } }
+}
+
+fn put(out: u64, at: usize, e: *mut ent_table.Entity) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        put_name(out, at, (*mob_world.species_of(e)).name)
+        let a: usize = at + NAME_WORDS
+        rt.st64(out, a, codec.enc_fixed((*e).x, POS_SCALE))
+        rt.st64(out, a + 1, codec.enc_fixed((*e).y, POS_SCALE))
+        rt.st64(out, a + 2, codec.enc_fixed((*e).z, POS_SCALE))
+        rt.st64(out, a + 3, codec.pack(((*e).yaw as f64 * FINE_SCALE) as i32, ((*e).head_yaw as f64 * FINE_SCALE) as i32))
+        rt.st64(out, a + 4, codec.enc_fixed((*m).health as f64, FINE_SCALE))
+        rt.st64(out, a + 5, codec.pack((*m).grow_age, (*m).love))
+        rt.st64(out, a + 6, codec.pack((*m).fire_ticks, (*m).air))
+        var persistent: i32 = 0
+        if (*m).persistent { persistent = 1 }
+        rt.st64(out, a + 7, codec.pack((*m).flags & mob_rec.FLAG_LEFT_HANDED, persistent))
+        rt.st64(out, a + 8, codec.pack((*m).variant, (*m).state))
+        rt.st64(out, a + 9, codec.pack((*m).timer, ((*m).fall_distance as f64 * FINE_SCALE) as i32))
+        rt.st64(out, a + 10, (*e).uuid_hi)
+        rt.st64(out, a + 11, (*e).uuid_lo)
+        rt.st64(out, a + 12, (*m).owner_hi)
+        rt.st64(out, a + 13, (*m).owner_lo)
+    }
+}
+
+// Writes `count` records (from mobs_count) from word `at` on.
+fn mobs_write(srv: *mut sv_state.Server, out: u64, at: usize, count: usize) {
+    var n: usize = 0
+    var i: usize = 0
+    while i < ent_table.TABLE_CAP && n < count {
+        unsafe {
+            let e: *mut ent_table.Entity = ent_table.table_at(&(*srv).ents, i)
+            if alive(e) {
+                put(out, at + n * MOB_WORDS, e)
+                n = n + 1
+            }
+        }
+        i = i + 1
+    }
+    let w: *mut mob_world.MobWorld = mob_world.world_of(srv)
+    unsafe { if w as u64 != 0 as u64 { (*w).saved = count } }
+}
+
+fn restore(e: *mut ent_table.Entity, p: u64, a: usize) {
+    unsafe {
+        let m: *mut mob_rec.Mob = mob_rec.mob_of(e)
+        (*e).head_yaw = (codec.unpack_low(rt.ld64(p, a + 3)) as f64 / FINE_SCALE) as f32
+        (*e).sent_head = (*e).head_yaw
+        (*m).body_yaw = (*e).yaw
+        (*m).health = codec.dec_fixed(rt.ld64(p, a + 4), FINE_SCALE) as f32
+        mob_spawn.set_age(e, codec.unpack_high(rt.ld64(p, a + 5)))
+        (*m).love = codec.unpack_low(rt.ld64(p, a + 5))
+        (*m).fire_ticks = codec.unpack_high(rt.ld64(p, a + 6))
+        (*m).air = codec.unpack_low(rt.ld64(p, a + 6))
+        (*m).flags = codec.unpack_high(rt.ld64(p, a + 7))
+        (*m).persistent = codec.unpack_low(rt.ld64(p, a + 7)) != 0
+        (*m).variant = codec.unpack_high(rt.ld64(p, a + 8))
+        (*m).state = codec.unpack_low(rt.ld64(p, a + 8))
+        (*m).timer = codec.unpack_high(rt.ld64(p, a + 9))
+        (*m).fall_distance = (codec.unpack_low(rt.ld64(p, a + 9)) as f64 / FINE_SCALE) as f32
+        (*e).uuid_hi = rt.ld64(p, a + 10)
+        (*e).uuid_lo = rt.ld64(p, a + 11)
+        (*m).owner_hi = rt.ld64(p, a + 12)
+        (*m).owner_lo = rt.ld64(p, a + 13)
+    }
+}
+
+// Species this build does not have are dropped.
+fn mobs_read(srv: *mut sv_state.Server, p: u64, at: usize, count: usize) {
+    mob_registry.mobs_ensure(srv)
+    var i: usize = 0
+    while i < count {
+        let start: usize = at + i * MOB_WORDS
+        let a: usize = start + NAME_WORDS
+        let yaw: f32 = (codec.unpack_high(rt.ld64(p, a + 3)) as f64 / FINE_SCALE) as f32
+        let e: *mut ent_table.Entity = mob_spawn.mob_named(srv, get_name(p, start), codec.dec_fixed(rt.ld64(p, a), POS_SCALE),
+            codec.dec_fixed(rt.ld64(p, a + 1), POS_SCALE), codec.dec_fixed(rt.ld64(p, a + 2), POS_SCALE), yaw)
+        if e as u64 != 0 as u64 { restore(e, p, a) }
+        i = i + 1
+    }
+}

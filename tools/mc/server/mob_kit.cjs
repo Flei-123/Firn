@@ -5,7 +5,8 @@ const root = process.env.MCBOT_MODULES || '/root/firn/tools/mcserver/node_module
 const mc = require(path.join(root, 'minecraft-protocol'))
 
 const VERSION = '1.20.1'
-const KEY = { flags: 0, item: 8, health: 9, baby: 16 }
+// `wool` means something on a sheep only: colour and the shorn bit.
+const KEY = { flags: 0, item: 8, health: 9, baby: 16, wool: 17 }
 const FLAG_ON_FIRE = 1
 const TICK_MS = 50
 const TICKS_PER_BEAT = 20
@@ -23,6 +24,7 @@ function tracker(client, data, state) {
   const meta = (e, m) => {
     if (m.key === KEY.health) { push('health', e.id, m.value); e.health = m.value }
     else if (m.key === KEY.baby && m.value === true) e.baby = true
+    else if (m.key === KEY.wool && typeof m.value === 'number') e.wool = m.value
     else if (m.key === KEY.item && m.value && m.value.present && !e.item) {
       e.item = { name: data.items[m.value.itemId].name, count: m.value.itemCount }
       push('item', e.id, { ...e.item, x: e.x, z: e.z })
@@ -40,7 +42,11 @@ function tracker(client, data, state) {
       entities.set(d.entityId, { id: d.entityId, type: d.type, x: d.x, y: d.y, z: d.z, born: now(), gone: false })
     },
     spawn_entity_experience_orb: (d) => push('orb', d.entityId, d.count),
-    entity_metadata: (d) => { const e = entities.get(d.entityId); if (e) for (const m of d.metadata) meta(e, m) },
+    entity_metadata: (d) => {
+      const e = entities.get(d.entityId)
+      if (!e) return
+      for (const m of d.metadata) meta(e, m)
+    },
     entity_status: (d) => push('status', d.entityId, d.entityStatus),
     entity_velocity: (d) => push('velocity', d.entityId, d.velocity || { x: d.velocityX, y: d.velocityY, z: d.velocityZ }),
     entity_destroy: (d) => { for (const id of d.entityIds) { const e = entities.get(id); if (e) e.gone = true } },
