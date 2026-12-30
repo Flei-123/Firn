@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/item/disk.fi -- one item in the 1.20.1 save format {Slot, id, Count, tag}, as player data and block entities hold it.
+
+import std.rt
+import std.bytes
+import std.nbt
+import mc.mc_nbt
+import mc.mc_registry
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.item.durability
+import mc.server.item.nbt_tag
+import mc.server.item.stack
+
+export { write_item, read_item }
+
+const NAMESPACE: str = "minecraft:"
+
+// Components of 777 have no 1.20.1 form, so only the damage of such a stack is written.
+fn disk_tag_of(srv: *mut sv_state.Server, it: stack.Stack) -> i32 {
+    unsafe {
+        if (*sv_ver.adapter_of(srv)).items.tag_is_nbt { return it.tag }
+        return 0
+    }
+}
+
+fn write_tag(srv: *mut sv_state.Server, b: *mut bytes.Bytes, it: stack.Stack, name: u64, n: usize) {
+    unsafe {
+        var joined: bytes.Bytes = bytes.bytes_new()
+        let wears: bool = durability.max_damage(name, n) > 0
+        nbt_tag.tag_join(&(*sv_state.srv_root(srv)).tags, disk_tag_of(srv, it), it.damage, wears || it.damage > 0, &joined)
+        let len: usize = bytes.bytes_len(&joined)
+        if len > nbt_tag.TAG_HEADER {
+            bytes.put_u8(b, nbt.TAG_COMPOUND)
+            bytes.put_u16(b, 3 as u16)
+            bytes.put_raw(b, "tag".p as u64, 3)
+            bytes.put_raw(b, bytes.bytes_ptr(&joined) + nbt_tag.TAG_HEADER as u64, len - nbt_tag.TAG_HEADER)
+        }
+        bytes.bytes_free(&joined)
+    }
+}
+
+// Writes the entries of one compound and its end; `slot` below -128 leaves the "Slot" entry out.
+fn write_item(srv: *mut sv_state.Server, b: *mut bytes.Bytes, slot: i32, it: stack.Stack) {
+    unsafe {
+        var reg: mc_registry.Registry = (*srv).ver.registry_of()
+        var l: usize = 0
+        let p: u64 = mc_registry.reg_item_name(&reg, it.item, &l)
+        var full: rt.Buf = rt.buf_new()
+        rt.buf_push_bytes(&full, NAMESPACE.p as u64, NAMESPACE.n)
+        rt.buf_push_bytes(&full, p, l)
+        if slot >= 0 - 128 { nbt.nbt_byte(b, "Slot".p as u64, 4, slot as i8) }
+        nbt.nbt_string(b, "id".p as u64, 2, full.ptr, full.len)
+        nbt.nbt_byte(b, "Count".p as u64, 5, it.count as i8)
+        write_tag(srv, b, it, p, l)
+        nbt.nbt_end(b)
+        rt.buf_free(&full)
+    }
+}
+
+fn item_id(srv: *mut sv_state.Server, d: *mut mc_nbt.Doc, node: u32) -> i32 {
+    var l: usize = 0
+    var p: u64 = mc_nbt.nbt_str(d, mc_nbt.nbt_get(d, node, "id".p as u64, 2), &l)
+    if l > NAMESPACE.n && rt.mem_eq(p, NAMESPACE.p as u64, NAMESPACE.n) {
+        p = p + NAMESPACE.n as u64
+        l = l - NAMESPACE.n
+    }
+    unsafe {
+        var reg: mc_registry.Registry = (*srv).ver.registry_of()
+        return mc_registry.reg_item_by_name(&reg, p, l)
+    }
+}
+
+// The pool tag of the "tag" compound under `node`; only 763 processes can use it.
+fn read_tag(srv: *mut sv_state.Server, d: *mut mc_nbt.Doc, node: u32, damage: *mut i32) -> i32 {
+    var wire: bytes.Bytes = bytes.bytes_new()
+    bytes.put_u8(&wire, nbt.TAG_COMPOUND)
+    bytes.put_u16(&wire, 0 as u16)
+    mc_nbt.doc_write_node(d, node, &wire)
+    var tag: i32 = 0
+    unsafe { tag = nbt_tag.tag_split(&(*sv_state.srv_root(srv)).tags, &wire, damage) }
+    bytes.bytes_free(&wire)
+    unsafe { if !(*sv_ver.adapter_of(srv)).items.tag_is_nbt { return 0 } }
+    return tag
+}
+
+// The stack of one compound of the save format; `slot` receives its "Slot" entry (0 without one).
+fn read_item(srv: *mut sv_state.Server, d: *mut mc_nbt.Doc, node: u32, slot: *mut i32) -> stack.Stack {
+    let at: u32 = mc_nbt.nbt_get(d, node, "Slot".p as u64, 4)
+    var index: i32 = 0
+    if at != 0 as u32 { index = mc_nbt.nbt_i64(d, at) as i32 }
+    unsafe { *slot = index }
+    let count: u32 = mc_nbt.nbt_get(d, node, "Count".p as u64, 5)
+    if count == 0 as u32 || mc_nbt.nbt_get(d, node, "id".p as u64, 2) == 0 as u32 { return stack.none() }
+    var it: stack.Stack = stack.of(item_id(srv, d, node), mc_nbt.nbt_i64(d, count) as i32)
+    let tag: u32 = mc_nbt.nbt_get(d, node, "tag".p as u64, 3)
+    if tag != 0 as u32 && !stack.is_none(it) { it.tag = read_tag(srv, d, tag, &it.damage) }
+    return it
+}

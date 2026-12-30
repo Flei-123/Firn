@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/bk_growth.fi -- plants that grow as a chain (vines, kelp), seagrass and the conduit.
+
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.block.place.pl_ctx
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_watch
+
+export { growth_bind }
+
+// Heads start with a random age below this.
+const HEAD_AGES: i32 = 25
+const FLAGS_SEND: i32 = 2
+
+struct Chain {
+    head: i32,
+    body: i32,
+    dir: i32,
+}
+
+fn chain_of(rs: *mut rs_core.Rs, state: i32) -> Chain {
+    let f: i32 = bk_query.family(rs, state)
+    if f == mc_bfamily.FAM_CAVE_VINES || f == mc_bfamily.FAM_CAVE_VINES_PLANT {
+        return Chain { head: mc_bfamily.FAM_CAVE_VINES, body: mc_bfamily.FAM_CAVE_VINES_PLANT, dir: rs_dir.DOWN }
+    }
+    if f == mc_bfamily.FAM_WEEPING_VINES || f == mc_bfamily.FAM_WEEPING_VINES_PLANT {
+        return Chain { head: mc_bfamily.FAM_WEEPING_VINES, body: mc_bfamily.FAM_WEEPING_VINES_PLANT, dir: rs_dir.DOWN }
+    }
+    if f == mc_bfamily.FAM_TWISTING_VINES || f == mc_bfamily.FAM_TWISTING_VINES_PLANT {
+        return Chain { head: mc_bfamily.FAM_TWISTING_VINES, body: mc_bfamily.FAM_TWISTING_VINES_PLANT, dir: rs_dir.UP }
+    }
+    return Chain { head: mc_bfamily.FAM_KELP, body: mc_bfamily.FAM_KELP_PLANT, dir: rs_dir.UP }
+}
+
+fn chain_held(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    let c: Chain = chain_of(rs, state)
+    let root: i32 = bk_query.state_at(rs, x, y - rs_dir.dir_dy(c.dir), z)
+    if c.head == mc_bfamily.FAM_KELP && bk_query.is_named(rs, root, "magma_block") { return false }
+    let f: i32 = bk_query.family(rs, root)
+    return f == c.head || f == c.body || bk_query.sturdy(rs, root, c.dir)
+}
+
+// Placing onto the far end of a chain makes a body; anywhere else a new head of random age.
+fn place_head(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    let chain: Chain = chain_of(rs, state)
+    unsafe {
+        let next: i32 = bk_query.family_at(rs, (*c).x, (*c).y + rs_dir.dir_dy(chain.dir), (*c).z)
+        if next == chain.head || next == chain.body { return body_state(rs, chain) }
+    }
+    return bk_query.with_int(rs, state, "age", rs_core.rs_random(rs, HEAD_AGES))
+}
+
+// Without the next piece the end of the chain grows a head again.
+fn shape_body(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    let chain: Chain = chain_of(rs, state)
+    if d != chain.dir { return }
+    let next: i32 = bk_query.family_at(rs, x, y + rs_dir.dir_dy(d), z)
+    if next == chain.head || next == chain.body { return }
+    let head: i32 = family_state(rs, chain.head)
+    if head >= 0 { rs_core.rs_set(rs, x, y, z, bk_query.with_int(rs, head, "age", rs_core.rs_random(rs, HEAD_AGES)), FLAGS_SEND) }
+}
+
+fn body_state(rs: *mut rs_core.Rs, chain: Chain) -> i32 { return family_state(rs, chain.body) }
+
+// Default state of the one block of the family.
+fn family_state(rs: *mut rs_core.Rs, family: i32) -> i32 {
+    unsafe {
+        var b: i32 = 0
+        while b < (*rs).nblocks as i32 {
+            let s: i32 = rs_core.block_default_state(rs, b)
+            if bk_query.family(rs, s) == family { return s }
+            b += 1
+        }
+        return 0 - 1
+    }
+}
+
+fn place_kelp(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe { if !bk_query.water_full_at(rs, (*c).x, (*c).y, (*c).z) { return 0 - 1 } }
+    return place_head(rs, state, c)
+}
+
+fn place_seagrass(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe { if !bk_query.water_full_at(rs, (*c).x, (*c).y, (*c).z) { return 0 - 1 } }
+    return state
+}
+
+fn seagrass_held(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    let n: i32 = bk_query.state_at(rs, x, y - 1, z)
+    return bk_query.sturdy(rs, n, rs_dir.UP) && !bk_query.is_named(rs, n, "magma_block")
+}
+
+// The conduit is waterlogged only in a full water cell.
+fn place_conduit(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe { return bk_query.with_flag(rs, state, "waterlogged", bk_query.water_full_at(rs, (*c).x, (*c).y, (*c).z)) }
+}
+
+// A head placed on the far end turns the old head into a body.
+fn shape_head(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    let chain: Chain = chain_of(rs, state)
+    if d != chain.dir { return }
+    let next: i32 = bk_query.family_at(rs, x, y + rs_dir.dir_dy(d), z)
+    if next != chain.head && next != chain.body { return }
+    let body: i32 = body_state(rs, chain)
+    if body >= 0 { rs_core.rs_set(rs, x, y, z, body, FLAGS_SEND) }
+}
+
+fn chain_comp(watch: fn(*mut rs_core.Rs, i32) -> i32) -> rs_core.Comp {
+    var c: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    c.survives = chain_held
+    c.watch = watch
+    c.break_delay = 1
+    return c
+}
+
+// `watch` names the side of the root: above for plants that hang down.
+fn register_chain(rs: *mut rs_core.Rs, head: i32, body: i32, place: fn(*mut rs_core.Rs, i32, *mut pl_ctx.PlaceCtx) -> i32,
+    watch: fn(*mut rs_core.Rs, i32) -> i32) {
+    var tip: rs_core.Comp = chain_comp(watch)
+    tip.place_state = place
+    tip.shape = shape_head
+    rs_core.rs_register_family(rs, head, tip)
+    var stalk: rs_core.Comp = chain_comp(watch)
+    stalk.shape = shape_body
+    rs_core.rs_register_family(rs, body, stalk)
+}
+
+fn growth_bind(rs: *mut rs_core.Rs) {
+    register_chain(rs, mc_bfamily.FAM_CAVE_VINES, mc_bfamily.FAM_CAVE_VINES_PLANT, place_head, rs_watch.watch_up)
+    register_chain(rs, mc_bfamily.FAM_WEEPING_VINES, mc_bfamily.FAM_WEEPING_VINES_PLANT, place_head, rs_watch.watch_up)
+    register_chain(rs, mc_bfamily.FAM_TWISTING_VINES, mc_bfamily.FAM_TWISTING_VINES_PLANT, place_head, rs_watch.watch_down)
+    register_chain(rs, mc_bfamily.FAM_KELP, mc_bfamily.FAM_KELP_PLANT, place_kelp, rs_watch.watch_down)
+    var grass: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    grass.place_state = place_seagrass
+    grass.survives = seagrass_held
+    grass.watch = rs_watch.watch_any
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_SEAGRASS, grass)
+    var conduit: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    conduit.place_state = place_conduit
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_CONDUIT, conduit)
+}

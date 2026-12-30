@@ -22,4 +22,8 @@ SRC=tools/mcgen/blockdata
 "$JDK25/bin/javac" -nowarn -cp "$CP" -d "$W/c" "$SRC/BlockDump.java" "$SRC/v$PROTOCOL/BlockApi.java"
 (cd "$W" && "$JDK25/bin/java" -cp "$W/c:$CP" BlockDump > dump.txt 2> err.txt) || { tail -20 "$W/err.txt"; exit 1; }
 if [ -n "${KEEP_DUMP:-}" ]; then cp "$W/dump.txt" "$KEEP_DUMP"; fi
-python3 "$SRC/gen_blockdata.py" "$W/dump.txt" "$PROTOCOL" "${2:-lib/mc/v$PROTOCOL/mc_bdata_v$PROTOCOL.fi}"
+# The tag files live in the version jar of the bundle, not in the remapped jar.
+unzip -qo "$(find "$W/j/META-INF/versions" -name '*.jar')" 'data/minecraft/tags/*' -d "$W/data"
+TAGS="$W/data/data/minecraft/tags/blocks"
+[ -d "$TAGS" ] || TAGS="$W/data/data/minecraft/tags/block"
+python3 -I "$SRC/gen_blockdata.py" "$W/dump.txt" "$TAGS" "$PROTOCOL" "${2:-lib/mc/v$PROTOCOL/mc_bdata_v$PROTOCOL.fi}" lib/mc/mc_bfamily.fi

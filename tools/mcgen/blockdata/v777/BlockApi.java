@@ -5,12 +5,18 @@ import java.io.InputStreamReader;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.item.HoneycombItem;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.FlowerPotBlock;
 import net.minecraft.world.level.block.LiquidBlockContainer;
+import net.minecraft.world.level.block.WeatheringCopper;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.pathfinder.PathComputationType;
@@ -65,5 +71,19 @@ final class BlockApi {
             if (s.isPathfindable(t)) out |= 1 << t.ordinal();
         }
         return out;
+    }
+
+    /** Stripped, next copper stage, waxed, shovel path, potted: in the column order of the dump. */
+    static List<Map<?, ?>> blockTables() throws Exception {
+        // Stripping, shovel paths and composting moved into item data in this version: those columns stay empty.
+        return List.of(Map.of(),
+            (Map<?, ?>) BlockDump.constant(WeatheringCopper.class, "NEXT_BY_BLOCK", null),
+            (Map<?, ?>) BlockDump.constant(HoneycombItem.class, "WAXABLES", null),
+            Map.of(),
+            (Map<?, ?>) BlockDump.constant(FlowerPotBlock.class, "POTTED_BY_CONTENT", null));
+    }
+
+    static float compostChance(Item item) {
+        return -1.0F;
     }
 }

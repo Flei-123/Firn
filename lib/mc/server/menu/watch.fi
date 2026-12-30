@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/menu/watch.fi -- the per tick look at open windows (vanilla stillValid + broadcastChanges): close what is gone or
+// too far, resend what changed without a click, move the progress arrows.
+
+import mc.mc_registry
+import mc.server.sv_state
+import mc.server.sv_ver
+import mc.server.sv_blocks
+import mc.server.menu.menu_state
+import mc.server.menu.open
+import mc.server.menu.sync
+import mc.server.be.be_store
+import mc.server.be.chest_pair
+
+export { menu_phase }
+
+const REACH_SQ: f64 = 64.0
+// Lit left, lit total, cooked, cook total.
+const FURNACE_PROPERTIES: i32 = 4
+
+fn block_of(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) -> i32 {
+    if !sv_blocks.block_in_height(srv, y) { return 0 - 1 }
+    let state: i32 = sv_blocks.block_get(srv, x, y, z)
+    if state < 0 { return 0 - 1 }
+    unsafe {
+        var reg: mc_registry.Registry = (*srv).ver.registry_of()
+        return mc_registry.reg_block_of_state(&reg, state)
+    }
+}
+
+fn still_valid(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> bool {
+    unsafe {
+        let dx: f64 = (*s).win.x as f64 + 0.5 - (*s).x
+        let dy: f64 = (*s).win.y as f64 + 0.5 - (*s).y
+        let dz: f64 = (*s).win.z as f64 + 0.5 - (*s).z
+        if dx * dx + dy * dy + dz * dz > REACH_SQ || block_of(srv, (*s).win.x, (*s).win.y, (*s).win.z) != (*s).win.block { return false }
+        if (*s).win.kind != menu_state.KIND_GENERIC_9X6 { return true }
+        var px: i32 = 0
+        var pz: i32 = 0
+        return chest_pair.partner(srv, (*s).win.x, (*s).win.z, (*s).win.y, &px, &pz)
+    }
+}
+
+// Sum of the change counters of the records the window shows.
+fn shown_version(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> u32 {
+    var sum: u32 = 0 as u32
+    unsafe {
+        let r: *mut be_store.Record = be_store.find(&(*srv).bes, (*s).win.x, (*s).win.y, (*s).win.z)
+        if r as u64 != 0 as u64 { sum = (*r).version }
+        var px: i32 = 0
+        var pz: i32 = 0
+        if (*s).win.kind == menu_state.KIND_GENERIC_9X6 && chest_pair.partner(srv, (*s).win.x, (*s).win.z, (*s).win.y, &px, &pz) {
+            let o: *mut be_store.Record = be_store.find(&(*srv).bes, px, (*s).win.y, pz)
+            if o as u64 != 0 as u64 { sum = sum +% (*o).version }
+        }
+    }
+    return sum
+}
+
+fn is_cooking(kind: i32) -> bool {
+    return kind == menu_state.KIND_FURNACE || kind == menu_state.KIND_BLAST_FURNACE || kind == menu_state.KIND_SMOKER
+}
+
+fn send_properties(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    unsafe {
+        if !is_cooking((*s).win.kind) { return }
+        let r: *mut be_store.Record = be_store.find(&(*srv).bes, (*s).win.x, (*s).win.y, (*s).win.z)
+        if r as u64 == 0 as u64 { return }
+        let send: fn(u64, u64, i32, i32, i32) = (*sv_ver.adapter_of(srv)).menus.property
+        var i: i32 = 0
+        while i < FURNACE_PROPERTIES {
+            if (*r).data[i as usize] != (*s).win.shown[i as usize] {
+                (*s).win.shown[i as usize] = (*r).data[i as usize]
+                send(srv as u64, s as u64, (*s).win.id, i, (*r).data[i as usize])
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn look_at(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    if !still_valid(srv, s) {
+        unsafe {
+            let shut: fn(u64, u64, i32) = (*sv_ver.adapter_of(srv)).menus.close
+            shut(srv as u64, s as u64, (*s).win.id)
+        }
+        open.close(srv, s)
+        return
+    }
+    let version: u32 = shown_version(srv, s)
+    unsafe {
+        if version != (*s).win.seen {
+            (*s).win.seen = version
+            sync.push_all(srv, s)
+        }
+    }
+    send_properties(srv, s)
+}
+
+fn menu_phase(ctx: u64) {
+    unsafe {
+        let srv: *mut sv_state.Server = ctx as *mut sv_state.Server
+        var i: usize = 0
+        while i < sv_state.MAX_SESSIONS {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+            if sv_state.session_in(srv, s) && (*s).win.id != menu_state.WINDOW_PLAYER { look_at(srv, s) }
+            i = i + 1
+        }
+    }
+}

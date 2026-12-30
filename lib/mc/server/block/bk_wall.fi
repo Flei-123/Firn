@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/bk_wall.fi -- walls: which sides connect, whether an arm is low or tall and whether the post stands.
+
+import mc.mc_bdata
+import mc.mc_bfamily
+import mc.server.block.bk_connect
+import mc.server.block.bk_query
+import mc.server.block.place.pl_ctx
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+
+export { wall_bind }
+
+// Test areas on the bottom face of the block above, in sixteenths: x0 z0 x1 z1.
+struct Area {
+    x0: i32,
+    z0: i32,
+    x1: i32,
+    z1: i32,
+}
+
+fn area_of(d: i32) -> Area {
+    if d == rs_dir.NORTH { return Area { x0: 7, z0: 0, x1: 9, z1: 9 } }
+    if d == rs_dir.SOUTH { return Area { x0: 7, z0: 7, x1: 9, z1: 16 } }
+    if d == rs_dir.WEST { return Area { x0: 0, z0: 7, x1: 9, z1: 9 } }
+    if d == rs_dir.EAST { return Area { x0: 7, z0: 7, x1: 16, z1: 9 } }
+    return Area { x0: 7, z0: 7, x1: 9, z1: 9 }
+}
+
+fn bottom_covers(rs: *mut rs_core.Rs, state: i32, px: f64, pz: f64) -> bool {
+    unsafe {
+        let shape: i32 = mc_bdata.bd_shape(&(*rs).facts, state)
+        var i: i32 = 0
+        while i < mc_bdata.bd_box_count(&(*rs).facts, shape) {
+            let b: mc_bdata.Box = mc_bdata.bd_box(&(*rs).facts, shape, i)
+            if b.y0 <= 0.0 && px > b.x0 && px < b.x1 && pz > b.z0 && pz < b.z1 { return true }
+            i += 1
+        }
+        return false
+    }
+}
+
+// Every half sixteenth of the area lies under the shape of `above`.
+fn covered(rs: *mut rs_core.Rs, above: i32, a: Area) -> bool {
+    if above <= 0 { return false }
+    var x: i32 = a.x0 * 2
+    while x < a.x1 * 2 {
+        var z: i32 = a.z0 * 2
+        while z < a.z1 * 2 {
+            if !bottom_covers(rs, above, ((x as f64) + 0.5) / 32.0, ((z as f64) + 0.5) / 32.0) { return false }
+            z += 1
+        }
+        x += 1
+    }
+    return true
+}
+
+fn connects(rs: *mut rs_core.Rs, n: i32, toward: i32) -> bool {
+    if bk_query.tagged(rs, n, mc_bfamily.TAG_WALLS) || bk_query.family(rs, n) == mc_bfamily.FAM_IRON_BARS { return true }
+    if !bk_connect.connect_exception(rs, n) && bk_query.sturdy(rs, n, toward) { return true }
+    return bk_connect.gate_connects(rs, n, toward)
+}
+
+fn has_side(rs: *mut rs_core.Rs, state: i32, d: i32) -> bool { return !bk_query.prop_is(rs, state, rs_dir.dir_name(d), "none") }
+
+// Post rule of vanilla: corners, ends and lone walls have one, straight runs only under something that sits on the middle.
+fn raises_post(rs: *mut rs_core.Rs, state: i32, above: i32) -> bool {
+    if bk_query.family(rs, above) == mc_bfamily.FAM_WALL && bk_query.flag_of(rs, above, "up") { return true }
+    let n: bool = has_side(rs, state, rs_dir.NORTH)
+    let s: bool = has_side(rs, state, rs_dir.SOUTH)
+    let w: bool = has_side(rs, state, rs_dir.WEST)
+    let e: bool = has_side(rs, state, rs_dir.EAST)
+    if (!n && !s && !w && !e) || n != s || w != e { return true }
+    let tall_ns: bool = bk_query.prop_is(rs, state, "north", "tall") && bk_query.prop_is(rs, state, "south", "tall")
+    let tall_ew: bool = bk_query.prop_is(rs, state, "east", "tall") && bk_query.prop_is(rs, state, "west", "tall")
+    if tall_ns || tall_ew { return false }
+    return bk_query.tagged(rs, above, mc_bfamily.TAG_WALL_POST_OVERRIDE) || covered(rs, above, area_of(rs_dir.UP))
+}
+
+// Arms from the connection flags, their height and the post from the block above.
+fn finish(rs: *mut rs_core.Rs, state: i32, linked: [bool; 4], above: i32) -> i32 {
+    var s: i32 = state
+    var i: i32 = 0
+    while i < 4 {
+        let d: i32 = rs_dir.NORTH + i
+        var height: str = "none"
+        if linked[i as usize] {
+            height = "low"
+            if covered(rs, above, area_of(d)) { height = "tall" }
+        }
+        s = bk_query.with_text(rs, s, rs_dir.dir_name(d), height)
+        i += 1
+    }
+    return bk_query.with_flag(rs, s, "up", raises_post(rs, s, above))
+}
+
+fn linked_at(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, d: i32) -> bool {
+    return connects(rs, bk_query.state_at(rs, bk_query.side_x(x, d), y, bk_query.side_z(z, d)), rs_dir.dir_opposite(d))
+}
+
+fn place(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        let linked: [bool; 4] = [linked_at(rs, (*c).x, (*c).y, (*c).z, rs_dir.NORTH), linked_at(rs, (*c).x, (*c).y, (*c).z, rs_dir.SOUTH),
+            linked_at(rs, (*c).x, (*c).y, (*c).z, rs_dir.WEST), linked_at(rs, (*c).x, (*c).y, (*c).z, rs_dir.EAST)]
+        return finish(rs, state, linked, bk_query.state_at(rs, (*c).x, (*c).y + 1, (*c).z))
+    }
+}
+
+fn shape(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    if d == rs_dir.DOWN { return }
+    var linked: [bool; 4] = [has_side(rs, state, rs_dir.NORTH), has_side(rs, state, rs_dir.SOUTH), has_side(rs, state, rs_dir.WEST),
+        has_side(rs, state, rs_dir.EAST)]
+    if rs_dir.dir_horizontal(d) { linked[(d - rs_dir.NORTH) as usize] = linked_at(rs, x, y, z, d) }
+    let s: i32 = finish(rs, state, linked, bk_query.state_at(rs, x, y + 1, z))
+    if s != state { rs_core.rs_set(rs, x, y, z, s, 2) }
+}
+
+fn wall_bind(rs: *mut rs_core.Rs) {
+    var c: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    c.place_state = place
+    c.shape = shape
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_WALL, c)
+}

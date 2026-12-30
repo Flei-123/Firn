@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/be/furnace.fi -- furnace, blast furnace and smoker, one tick at a time (vanilla 1.20.1 AbstractFurnaceBlockEntity.serverTick).
+// Slots: 0 input, 1 fuel, 2 output. data: 0 lit left, 1 lit total, 2 cook progress, 3 cook total, 4 experience (thousandths), 5 input item.
+
+import mc.mc_registry
+import mc.server.sv_state
+import mc.server.sv_blocks
+import mc.server.sv_block_sync
+import mc.server.rs.rs_state
+import mc.server.inv.sv_inv
+import mc.server.item.equip
+import mc.server.item.fuel
+import mc.server.item.stack
+import mc.server.recipes.machine
+import mc.server.be.be_kind
+import mc.server.be.be_store
+import mc.server.be.be_access
+
+export { furnace_tick, input_changed, recipe_kind, take_experience, INPUT, FUEL, OUTPUT, LIT_LEFT, LIT_TOTAL, COOKED, COOK_TOTAL }
+
+const INPUT: i32 = 0
+const FUEL: i32 = 1
+const OUTPUT: i32 = 2
+const LIT_LEFT: i32 = 0
+const LIT_TOTAL: i32 = 1
+const COOKED: i32 = 2
+const COOK_TOTAL: i32 = 3
+const EXPERIENCE: i32 = 4
+const INPUT_SEEN: i32 = 5
+const COOL_STEP: i32 = 2
+const DEFAULT_COOK: i32 = 200
+
+fn recipe_kind(what: i32) -> u8 {
+    if what == be_kind.BE_BLAST_FURNACE { return machine.BLAST }
+    if what == be_kind.BE_SMOKER { return machine.SMOKE }
+    return machine.SMELT
+}
+
+// A new input item restarts the progress and sets the time of its recipe.
+fn input_changed(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    unsafe {
+        let item: i32 = (*r).items[0].item
+        if item == (*r).data[5] && (*r).data[3] > 0 { return }
+        let recipe: machine.Cooked = machine.cook_of(srv, recipe_kind((*r).kind), item)
+        (*r).data[5] = item
+        (*r).data[2] = 0
+        var ticks: i32 = recipe.ticks
+        if ticks <= 0 { ticks = DEFAULT_COOK }
+        (*r).data[3] = ticks
+    }
+}
+
+// Experience of the finished recipes, handed out when the output is taken.
+fn take_experience(r: *mut be_store.Record) -> i32 {
+    unsafe {
+        let v: i32 = (*r).data[4]
+        (*r).data[4] = 0
+        return v
+    }
+}
+
+fn result_fits(srv: *mut sv_state.Server, r: *mut be_store.Record, recipe: machine.Cooked) -> bool {
+    if recipe.item <= 0 { return false }
+    unsafe {
+        let out: stack.Stack = (*r).items[2]
+        if stack.is_none(out) { return true }
+        return out.item == recipe.item && out.damage == 0 && out.tag == 0 && out.count < sv_inv.stack_max(srv, out.item)
+    }
+}
+
+fn item_named(srv: *mut sv_state.Server, name: str) -> i32 {
+    unsafe {
+        var reg: mc_registry.Registry = (*srv).ver.registry_of()
+        return mc_registry.reg_item_by_name(&reg, name.p as u64, name.n)
+    }
+}
+
+// Uses up one fuel item and starts the flame; a lava bucket leaves its bucket.
+fn light_up(srv: *mut sv_state.Server, r: *mut be_store.Record) -> bool {
+    unsafe {
+        let burning: stack.Stack = (*r).items[1]
+        var ticks: i32 = fuel.burn_ticks(srv, burning.item)
+        if (*r).kind != be_kind.BE_FURNACE { ticks = ticks / 2 }
+        if ticks <= 0 { return false }
+        (*r).data[0] = ticks
+        (*r).data[1] = ticks
+        if equip.item_is(srv, burning.item, "lava_bucket") {
+            (*r).items[1] = stack.of(item_named(srv, "bucket"), 1)
+        } else {
+            (*r).items[1] = stack.with_count(burning, burning.count - 1)
+        }
+        return true
+    }
+}
+
+fn finish(srv: *mut sv_state.Server, r: *mut be_store.Record, recipe: machine.Cooked) {
+    unsafe {
+        let out: stack.Stack = (*r).items[2]
+        if stack.is_none(out) { (*r).items[2] = stack.of(recipe.item, 1) } else { (*r).items[2] = stack.with_count(out, out.count + 1) }
+        let burnt: stack.Stack = (*r).items[1]
+        if equip.item_is(srv, (*r).items[0].item, "wet_sponge") && equip.item_is(srv, burnt.item, "bucket") {
+            (*r).items[1] = stack.of(item_named(srv, "water_bucket"), 1)
+        }
+        (*r).items[0] = stack.with_count((*r).items[0], (*r).items[0].count - 1)
+        (*r).data[4] = (*r).data[4] + recipe.number
+    }
+}
+
+// One step while something is (or can be set) on fire. True when slots changed.
+fn burn_step(srv: *mut sv_state.Server, r: *mut be_store.Record) -> bool {
+    unsafe {
+        let recipe: machine.Cooked = machine.cook_of(srv, recipe_kind((*r).kind), (*r).items[0].item)
+        let fits: bool = !stack.is_none((*r).items[0]) && result_fits(srv, r, recipe)
+        var changed: bool = false
+        if (*r).data[0] <= 0 && fits { changed = light_up(srv, r) }
+        if (*r).data[0] > 0 && fits {
+            (*r).data[2] = (*r).data[2] + 1
+            if (*r).data[2] >= (*r).data[3] {
+                (*r).data[2] = 0
+                finish(srv, r, recipe)
+                changed = true
+            }
+        } else {
+            (*r).data[2] = 0
+        }
+        return changed
+    }
+}
+
+fn set_lit(srv: *mut sv_state.Server, r: *mut be_store.Record, lit: bool) {
+    unsafe {
+        var reg: mc_registry.Registry = (*srv).ver.registry_of()
+        let state: i32 = sv_blocks.block_get(srv, (*r).x, (*r).y, (*r).z)
+        sv_block_sync.sync_apply(srv, (*r).x, (*r).y, (*r).z, rs_state.sset_bool(&reg, state, "lit", lit))
+    }
+}
+
+fn furnace_tick(srv: *mut sv_state.Server, r: *mut be_store.Record) {
+    unsafe {
+        let was_lit: bool = (*r).data[0] > 0
+        let idle: bool = !was_lit && (*r).data[2] <= 0 && (stack.is_none((*r).items[0]) || stack.is_none((*r).items[1]))
+        if idle { return }
+        input_changed(srv, r)
+        if was_lit { (*r).data[0] = (*r).data[0] - 1 }
+        var changed: bool = false
+        if (*r).data[0] > 0 || (!stack.is_none((*r).items[1]) && !stack.is_none((*r).items[0])) {
+            changed = burn_step(srv, r)
+        } else if (*r).data[2] > 0 {
+            var back: i32 = (*r).data[2] - COOL_STEP
+            if back < 0 { back = 0 }
+            (*r).data[2] = back
+        }
+        let lit: bool = (*r).data[0] > 0
+        if lit != was_lit && be_access.kind_at(srv, (*r).x, (*r).y, (*r).z) == (*r).kind { set_lit(srv, r, lit) }
+        if changed { be_access.touch(r) }
+    }
+}

@@ -1,19 +1,78 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/server/v763/sv_slot_v763.fi -- client item slot of protocol 763 (present flag, item id, count byte).
+// lib/mc/server/v763/sv_slot_v763.fi -- item stacks of protocol 763: present flag, item id, count byte, NBT tag.
 
 import std.rt
 import std.bytes
+import mc.mc_encode
+import mc.mc_registry
+import mc.server.sv_state
+import mc.server.item.codec
+import mc.server.item.durability
+import mc.server.item.nbt_tag
+import mc.server.item.stack
 
-export { read_slot }
+export { item_codec, put_slot }
 
-fn read_slot(b: *mut bytes.Bytes, item: *mut i32, count: *mut i32) {
+fn server_of(srv: u64) -> *mut sv_state.Server {
+    unsafe { return sv_state.srv_root(srv as *mut sv_state.Server) }
+}
+
+fn read_slot(srv: u64, b: *mut bytes.Bytes) -> stack.Stack {
     unsafe {
-        *item = 0
-        *count = 0
-        if (*b).len == 0 || rt.ld8((*b).data, 0) == 0 as u8 { return }
+        if (*b).len == 0 || rt.ld8((*b).data, 0) == 0 as u8 { return stack.none() }
         (*b).pos = 1
-        *item = bytes.get_varint(b) catch 0
-        let cb: u8 = bytes.get_u8(b) catch 1 as u8
-        *count = cb as i32
+        var st: stack.Stack = stack.none()
+        st.item = bytes.get_varint(b) catch 0
+        let count: u8 = bytes.get_u8(b) catch 0 as u8
+        st.count = count as i32
+        st.tag = nbt_tag.tag_split(&(*server_of(srv)).tags, b, &st.damage)
+        if stack.is_none(st) { return stack.none() }
+        return st
     }
+}
+
+// Vanilla keeps "Damage" (also 0) on every item that can wear.
+fn wears(srv: u64, item: i32) -> bool {
+    unsafe {
+        var reg: mc_registry.Registry = (*server_of(srv)).ver.registry_of()
+        var n: usize = 0
+        let p: u64 = mc_registry.reg_item_name(&reg, item, &n)
+        return p != 0 as u64 && durability.max_damage(p, n) > 0
+    }
+}
+
+fn put_tag(srv: u64, v: *mut rt.Buf, path: str, st: stack.Stack) {
+    var tag: bytes.Bytes = bytes.bytes_new()
+    unsafe { nbt_tag.tag_join(&(*server_of(srv)).tags, st.tag, st.damage, st.damage > 0 || wears(srv, st.item), &tag) }
+    mc_encode.vals_hex(v, path, bytes.bytes_ptr(&tag), bytes.bytes_len(&tag))
+    bytes.bytes_free(&tag)
+}
+
+fn key(k: *mut rt.Buf, base: usize, name: str) -> str {
+    rt.buf_set_len(k, base)
+    unsafe { rt.buf_push_bytes(k, name.p as u64, name.n) }
+    return rt.buf_str(k)
+}
+
+fn put_slot(srv: u64, v: *mut rt.Buf, prefix: str, st: stack.Stack) {
+    var k: rt.Buf = rt.buf_new()
+    unsafe { rt.buf_push_bytes(&k, prefix.p as u64, prefix.n) }
+    let base: usize = rt.buf_len(&k)
+    if stack.is_none(st) {
+        mc_encode.vals_bool(v, key(&k, base, ".present"), false)
+    } else {
+        mc_encode.vals_bool(v, key(&k, base, ".present"), true)
+        mc_encode.vals_i64(v, key(&k, base, ".itemId"), st.item as i64)
+        mc_encode.vals_i64(v, key(&k, base, ".itemCount"), st.count as i64)
+        put_tag(srv, v, key(&k, base, ".nbtData"), st)
+    }
+    rt.buf_free(&k)
+}
+
+fn enchant_level(srv: u64, st: stack.Stack, name: str) -> i32 {
+    unsafe { return nbt_tag.tag_enchant_level(&(*server_of(srv)).tags, st.tag, name) }
+}
+
+fn item_codec() -> codec.ItemCodec {
+    return codec.ItemCodec { read: read_slot, put: put_slot, enchant_level: enchant_level, tag_is_nbt: true }
 }

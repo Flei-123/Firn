@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/bk_terrain.fi -- blocks whose state reflects their surroundings: snowy dirt, leaves, huge mushrooms,
+// note blocks, campfires, scaffolding.
+
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.block.place.pl_ctx
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+
+export { terrain_bind, scaffold_distance, SCAFFOLD_LIMIT }
+
+const LEAF_LIMIT: i32 = 7
+const SCAFFOLD_LIMIT: i32 = 7
+
+fn snowy(rs: *mut rs_core.Rs, state: i32, above: i32) -> i32 {
+    return bk_query.with_flag(rs, state, "snowy", bk_query.tagged(rs, above, mc_bfamily.TAG_SNOW))
+}
+
+fn place_snowy(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe { return snowy(rs, state, bk_query.state_at(rs, (*c).x, (*c).y + 1, (*c).z)) }
+}
+
+fn shape_snowy(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    if d != rs_dir.UP { return }
+    let s: i32 = snowy(rs, state, bk_query.state_at(rs, x, y + 1, z))
+    if s != state { rs_core.rs_set(rs, x, y, z, s, 2) }
+}
+
+// Steps to the nearest log through leaves, capped at LEAF_LIMIT.
+fn leaf_distance(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> i32 {
+    var best: i32 = LEAF_LIMIT
+    var d: i32 = 0
+    while d < 6 {
+        let n: i32 = bk_query.state_at(rs, bk_query.side_x(x, d), bk_query.side_y(y, d), bk_query.side_z(z, d))
+        var at: i32 = LEAF_LIMIT
+        if bk_query.tagged(rs, n, mc_bfamily.TAG_LOGS) {
+            at = 0
+        } else if is_leaves(rs, n) {
+            at = bk_query.int_of(rs, n, "distance")
+        }
+        if at + 1 < best { best = at + 1 }
+        d += 1
+    }
+    return best
+}
+
+fn is_leaves(rs: *mut rs_core.Rs, state: i32) -> bool {
+    let f: i32 = bk_query.family(rs, state)
+    return f == mc_bfamily.FAM_LEAVES || f == mc_bfamily.FAM_MANGROVE_LEAVES
+}
+
+fn place_leaves(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        let s: i32 = bk_query.with_flag(rs, state, "persistent", true)
+        return bk_query.with_int(rs, s, "distance", leaf_distance(rs, (*c).x, (*c).y, (*c).z))
+    }
+}
+
+fn same_at(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, d: i32, state: i32) -> bool {
+    return rs_core.rs_same_block(rs, bk_query.state_at(rs, bk_query.side_x(x, d), bk_query.side_y(y, d), bk_query.side_z(z, d)), state)
+}
+
+fn due(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    rs_core.rs_schedule(rs, x, y, z, rs_core.rs_kind_of_state(rs, state), 1, rs_core.PRIO_NORMAL)
+}
+
+fn shape_leaves(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    if leaf_distance(rs, x, y, z) != bk_query.int_of(rs, state, "distance") { due(rs, x, y, z, state) }
+}
+
+fn tick_leaves(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    let next: i32 = bk_query.with_int(rs, state, "distance", leaf_distance(rs, x, y, z))
+    if next != state { rs_core.rs_set(rs, x, y, z, next, 3) }
+}
+
+fn shape_scaffold(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) { due(rs, x, y, z, state) }
+
+// Vanilla ScaffoldingBlock.tick: too far from a support it falls, or breaks when it had one a moment ago.
+fn tick_scaffold(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    let steps: i32 = scaffold_distance(rs, x, y, z)
+    let hanging: bool = steps > 0 && bk_query.family_at(rs, x, y - 1, z) != mc_bfamily.FAM_SCAFFOLDING
+    let next: i32 = bk_query.with_flag(rs, bk_query.with_int(rs, state, "distance", steps), "bottom", hanging)
+    if steps < SCAFFOLD_LIMIT {
+        if next != state { rs_core.rs_set(rs, x, y, z, next, 3) }
+    } else if bk_query.int_of(rs, state, "distance") == SCAFFOLD_LIMIT {
+        rs_core.rs_set(rs, x, y, z, 0, 3)
+        unsafe { (*rs).fall((*rs).ctx, x, y, z, next) }
+    } else {
+        rs_core.rs_break(rs, x, y, z, true)
+    }
+}
+
+// A huge mushroom block shows skin only where no other one of its kind touches it.
+fn place_cap(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    var s: i32 = state
+    var d: i32 = 0
+    while d < 6 {
+        unsafe { s = bk_query.with_flag(rs, s, rs_dir.dir_name(d), !same_at(rs, (*c).x, (*c).y, (*c).z, d, state)) }
+        d += 1
+    }
+    return s
+}
+
+fn shape_cap(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    if !same_at(rs, x, y, z, d, state) { return }
+    let s: i32 = bk_query.with_flag(rs, state, rs_dir.dir_name(d), false)
+    if s != state { rs_core.rs_set(rs, x, y, z, s, 2) }
+}
+
+fn place_campfire(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        let wet: bool = bk_query.water_source_at(rs, (*c).x, (*c).y, (*c).z)
+        var s: i32 = bk_query.with_flag(rs, state, "signal_fire", bk_query.named_at(rs, (*c).x, (*c).y - 1, (*c).z, "hay_block"))
+        s = bk_query.with_flag(rs, s, "lit", !wet)
+        return bk_query.with_dir(rs, s, "facing", pl_ctx.ctx_horizontal(c))
+    }
+}
+
+fn shape_campfire(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    if d != rs_dir.DOWN { return }
+    let s: i32 = bk_query.with_flag(rs, state, "signal_fire", bk_query.named_at(rs, x, y - 1, z, "hay_block"))
+    if s != state { rs_core.rs_set(rs, x, y, z, s, 2) }
+}
+
+// Steps from the supporting column, SCAFFOLD_LIMIT when unsupported.
+fn scaffold_distance(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> i32 {
+    let below: i32 = bk_query.state_at(rs, x, y - 1, z)
+    var best: i32 = SCAFFOLD_LIMIT
+    if bk_query.family(rs, below) == mc_bfamily.FAM_SCAFFOLDING {
+        best = bk_query.int_of(rs, below, "distance")
+    } else if bk_query.sturdy(rs, below, rs_dir.UP) {
+        return 0
+    }
+    var d: i32 = rs_dir.NORTH
+    while d < 6 {
+        let n: i32 = bk_query.state_at(rs, bk_query.side_x(x, d), y, bk_query.side_z(z, d))
+        if bk_query.family(rs, n) == mc_bfamily.FAM_SCAFFOLDING {
+            let via: i32 = bk_query.int_of(rs, n, "distance") + 1
+            if via < best { best = via }
+        }
+        d += 1
+    }
+    return best
+}
+
+fn place_scaffold(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        let steps: i32 = scaffold_distance(rs, (*c).x, (*c).y, (*c).z)
+        let hanging: bool = steps > 0 && bk_query.family_at(rs, (*c).x, (*c).y - 1, (*c).z) != mc_bfamily.FAM_SCAFFOLDING
+        let s: i32 = bk_query.with_int(rs, state, "distance", steps)
+        return bk_query.with_flag(rs, s, "bottom", hanging)
+    }
+}
+
+fn scaffold_held(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return scaffold_distance(rs, x, y, z) < SCAFFOLD_LIMIT
+}
+
+fn replace_scaffold(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe { if bk_query.block_of(rs, state) == (*c).item_block { return rs_core.REPLACE_YES } }
+    return rs_core.REPLACE_NO
+}
+
+fn register(rs: *mut rs_core.Rs, family: i32, place: fn(*mut rs_core.Rs, i32, *mut pl_ctx.PlaceCtx) -> i32,
+    shape: fn(*mut rs_core.Rs, i32, i32, i32, i32, i32)) -> i32 {
+    var c: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    c.conductor = true
+    c.place_state = place
+    c.shape = shape
+    return rs_core.rs_register_family(rs, family, c)
+}
+
+fn keep_shape(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {}
+
+fn terrain_bind(rs: *mut rs_core.Rs) {
+    let dirt: i32 = register(rs, mc_bfamily.FAM_SNOWY_DIRT, place_snowy, shape_snowy)
+    rs_core.rs_family_alias(rs, mc_bfamily.FAM_GRASS, dirt)
+    rs_core.rs_family_alias(rs, mc_bfamily.FAM_MYCELIUM, dirt)
+    register(rs, mc_bfamily.FAM_HUGE_MUSHROOM, place_cap, shape_cap)
+    var leaves: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    leaves.place_state = place_leaves
+    leaves.shape = shape_leaves
+    leaves.tick = tick_leaves
+    let kind: i32 = rs_core.rs_register_family(rs, mc_bfamily.FAM_LEAVES, leaves)
+    rs_core.rs_family_alias(rs, mc_bfamily.FAM_MANGROVE_LEAVES, kind)
+    var fire: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    fire.place_state = place_campfire
+    fire.shape = shape_campfire
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_CAMPFIRE, fire)
+    var scaffold: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    scaffold.place_state = place_scaffold
+    scaffold.survives = scaffold_held
+    scaffold.replaceable = replace_scaffold
+    scaffold.shape = shape_scaffold
+    scaffold.tick = tick_scaffold
+    rs_core.rs_register_family(rs, mc_bfamily.FAM_SCAFFOLDING, scaffold)
+}

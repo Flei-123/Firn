@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/block/bk_support.fi -- the common "what holds me" rules (vanilla canSurvive), used by several families.
+
+import mc.mc_bfamily
+import mc.server.block.bk_query
+import mc.server.block.place.pl_ctx
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_watch
+
+export {
+    on_center, on_rigid, on_rigid_or_center, on_solid, on_something, on_sturdy, on_dust_ground, against_facing_sturdy,
+    against_facing_solid, under_sturdy, under_center, light_at, survive_bind,
+}
+
+const LIGHT_MAX: i32 = 15
+const LAMP_SCAN: i32 = 7
+
+fn below(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> i32 { return bk_query.state_at(rs, x, y - 1, z) }
+
+fn on_center(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return bk_query.sturdy_center(rs, below(rs, x, y, z), rs_dir.UP)
+}
+
+fn on_rigid(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool { return bk_query.sturdy_rigid(rs, below(rs, x, y, z)) }
+
+fn on_rigid_or_center(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return on_rigid(rs, x, y, z, state) || on_center(rs, x, y, z, state)
+}
+
+fn on_solid(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool { return bk_query.is_solid(rs, below(rs, x, y, z)) }
+
+fn on_something(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool { return !bk_query.is_air(rs, below(rs, x, y, z)) }
+
+fn on_sturdy(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return bk_query.sturdy(rs, below(rs, x, y, z), rs_dir.UP)
+}
+
+fn on_dust_ground(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return on_sturdy(rs, x, y, z, state) || bk_query.family(rs, below(rs, x, y, z)) == mc_bfamily.FAM_HOPPER
+}
+
+// The block behind a wall attachment.
+fn behind(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> i32 {
+    let d: i32 = rs_dir.dir_opposite(bk_query.facing_of(rs, state))
+    return bk_query.state_at(rs, bk_query.side_x(x, d), bk_query.side_y(y, d), bk_query.side_z(z, d))
+}
+
+fn against_facing_sturdy(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return bk_query.sturdy(rs, behind(rs, x, y, z, state), bk_query.facing_of(rs, state))
+}
+
+fn against_facing_solid(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return bk_query.is_solid(rs, behind(rs, x, y, z, state))
+}
+
+fn under_sturdy(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return bk_query.sturdy(rs, bk_query.state_at(rs, x, y + 1, z), rs_dir.DOWN)
+}
+
+fn under_center(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return bk_query.sturdy_center(rs, bk_query.state_at(rs, x, y + 1, z), rs_dir.DOWN)
+}
+
+// Sky light straight down: the server keeps no light engine, so sideways spread of the sky is not counted.
+fn sky_at(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        var level: i32 = LIGHT_MAX
+        var h: i32 = y + 1
+        while level > 0 && h < (*rs).max_y {
+            let s: i32 = bk_query.state_at(rs, x, h, z)
+            if s > 0 { level -= bk_query.light_block(rs, s) }
+            h += 1
+        }
+        if level < 0 { return 0 }
+        return level
+    }
+}
+
+// Light of nearby lamps and torches by taxi distance, ignoring walls between.
+fn lamp_at(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32) -> i32 {
+    var best: i32 = 0
+    var dx: i32 = 0 - LAMP_SCAN
+    while dx <= LAMP_SCAN {
+        var dy: i32 = 0 - LAMP_SCAN
+        while dy <= LAMP_SCAN {
+            var dz: i32 = 0 - LAMP_SCAN
+            while dz <= LAMP_SCAN {
+                let v: i32 = bk_query.emission(rs, bk_query.state_at(rs, x + dx, y + dy, z + dz)) - abs(dx) - abs(dy) - abs(dz)
+                if v > best { best = v }
+                dz += 1
+            }
+            dy += 1
+        }
+        dx += 1
+    }
+    return best
+}
+
+fn abs(v: i32) -> i32 {
+    if v < 0 { return 0 - v }
+    return v
+}
+
+// Vanilla getRawBrightness, approximated; the lamp search only runs when the sky alone is not enough.
+fn light_at(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, enough: i32) -> i32 {
+    let sky: i32 = sky_at(rs, x, y, z)
+    if sky >= enough { return sky }
+    let lamp: i32 = lamp_at(rs, x, y, z)
+    if lamp > sky { return lamp }
+    return sky
+}
+
+fn register(rs: *mut rs_core.Rs, family: i32, survives: fn(*mut rs_core.Rs, i32, i32, i32, i32) -> bool,
+    watch: fn(*mut rs_core.Rs, i32) -> i32) -> i32 {
+    var c: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    c.survives = survives
+    c.watch = watch
+    return rs_core.rs_register_family(rs, family, c)
+}
+
+// Families that have no other behaviour at placement than needing something to hold them.
+fn survive_bind(rs: *mut rs_core.Rs) {
+    register(rs, mc_bfamily.FAM_CARPET, on_something, rs_watch.watch_any)
+    let solid: i32 = register(rs, mc_bfamily.FAM_CAKE, on_solid, rs_watch.watch_down)
+    rs_core.rs_family_alias(rs, mc_bfamily.FAM_CANDLE_CAKE, solid)
+    let plate: i32 = register(rs, mc_bfamily.FAM_PRESSURE_PLATE, on_rigid_or_center, rs_watch.watch_down)
+    rs_core.rs_family_alias(rs, mc_bfamily.FAM_WEIGHTED_PRESSURE_PLATE, plate)
+    var tilled: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    tilled.survives = path_ground
+    tilled.place_state = place_tilled
+    tilled.shape = shape_tilled
+    tilled.tick = smother
+    let kind: i32 = rs_core.rs_register_family(rs, mc_bfamily.FAM_DIRT_PATH, tilled)
+    rs_core.rs_family_alias(rs, mc_bfamily.FAM_FARM, kind)
+    register(rs, mc_bfamily.FAM_SPORE_BLOSSOM, blossom_ceiling, rs_watch.watch_up)
+    register(rs, mc_bfamily.FAM_FROGSPAWN, on_still_water, rs_watch.watch_any)
+}
+
+fn shape_tilled(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    if d != rs_dir.UP || path_ground(rs, x, y, z, state) { return }
+    rs_core.rs_schedule(rs, x, y, z, rs_core.rs_kind_of_state(rs, state), 1, rs_core.PRIO_NORMAL)
+}
+
+fn smother(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) {
+    if !path_ground(rs, x, y, z, state) { rs_core.rs_set(rs, x, y, z, bk_query.default_of(rs, "dirt"), 3) }
+}
+
+// Farmland or a path placed under a block is dirt right away.
+fn place_tilled(rs: *mut rs_core.Rs, state: i32, c: *mut pl_ctx.PlaceCtx) -> i32 {
+    unsafe {
+        if path_ground(rs, (*c).x, (*c).y, (*c).z, state) { return state }
+        return bk_query.default_of(rs, "dirt")
+    }
+}
+
+// Farmland and paths give way to a solid block on top.
+fn path_ground(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    let above: i32 = bk_query.state_at(rs, x, y + 1, z)
+    let f: i32 = bk_query.family(rs, above)
+    return !bk_query.is_solid(rs, above) || f == mc_bfamily.FAM_FENCE_GATE || f == mc_bfamily.FAM_MOVING_PISTON
+}
+
+fn blossom_ceiling(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return under_center(rs, x, y, z, state) && !bk_query.water_at(rs, x, y, z)
+}
+
+fn on_still_water(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32) -> bool {
+    return bk_query.water_source_at(rs, x, y - 1, z) && !bk_query.water_at(rs, x, y, z)
+}
