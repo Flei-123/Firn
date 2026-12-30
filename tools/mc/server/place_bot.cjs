@@ -34,7 +34,8 @@ class PlaceBot {
     if (name === 'login') this.eid = d.entityId
     else if (name === 'position') this.teleported(d)
     else if (name === 'acknowledge_player_digging') { if (this.waiting && d.sequenceId >= this.waiting.seq) this.waiting.done() }
-    else if (name === 'spawn_entity' && d.type === ITEM_ENTITY) this.drops.set(d.entityId, { x: d.x, z: d.z, item: null })
+    // Only the first sighting counts: an item seen again later has slid away from where it dropped.
+    else if (name === 'spawn_entity' && d.type === ITEM_ENTITY && !this.drops.has(d.entityId)) this.drops.set(d.entityId, { x: d.x, z: d.z, item: null })
     else if (name === 'entity_metadata') this.stackSeen(d)
     else if (name === 'block_change') this.record(d.location.x, d.location.y, d.location.z, d.type)
     else if (name === 'multi_block_change') this.recordSection(d)
