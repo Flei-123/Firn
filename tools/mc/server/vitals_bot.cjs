@@ -6,6 +6,8 @@ const mc = require(path.join(root, 'minecraft-protocol'))
 
 const NAME = 'VitBot'
 const JOIN_SETTLE_MS = 4000
+const SETTLE_POLLS = 600
+const TICKS_PER_BEAT = 20
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -49,6 +51,12 @@ function recorder(client, data, res) {
       else if (res.chatLog) res.chatLog.push(d.content)
     },
     respawn: () => rec('respawn', {}),
+    explosion: (d) => {
+      if (!res.probes) return
+      const center = [d.x, d.y, d.z].map(Math.floor)
+      const gone = (p) => d.affectedBlockOffsets.some((o) => [o.x, o.y, o.z].every((v, i) => center[i] + v === p[i]))
+      rec('blast', { radius: d.radius, broke: Object.keys(res.probes).filter((name) => gone(res.probes[name])) })
+    },
     entity_effect: (d) => { if (d.entityId === me) rec('effect', { id: d.effectId, amplifier: d.amplifier, duration: d.duration, flags: d.hideParticles }) },
     remove_entity_effect: (d) => { if (d.entityId === me) rec('effectEnd', { id: d.effectId }) },
     // Modifier order and ids are the server's business; the resulting walking speed is what a player feels.
@@ -62,7 +70,7 @@ function recorder(client, data, res) {
     // What a death leaves behind: how many item entities appear and what the orbs are worth together.
     spawn_entity: (d) => { if (res.watchDrops && d.type === data.entitiesByName.item.id) rec('item', {}) },
     spawn_entity_experience_orb: (d) => { if (res.watchDrops) rec('orb', { value: d.count }) },
-    update_time: (d) => { res.time = signed64(d.time) },
+    update_time: (d) => { res.time = signed64(d.time); res.beats++ },
     animation: (d) => { if (d.entityId === me) rec('anim', { animation: d.animation }) },
     game_state_change: (d) => rec('state', { reason: d.reason, value: d.gameMode }),
     entity_metadata: (d) => {
@@ -104,6 +112,10 @@ function api(client, data, res) {
       const frozen = res.time < 0
       if (res.current) res.current.events.push({ k: 'clock', t: Date.now() - res.t0, frozen, morning: Math.abs(res.time) % 24000 < 1000 })
     },
+    // Names blocks (relative to the last rebase) whose fate the next explosion reports.
+    probe(named) {
+      res.probes = named && Object.fromEntries(Object.entries(named).map(([name, [x, y, z]]) => [name, Object.values(block(x, y, z))]))
+    },
     // Block coordinates relative to where the bot stands now.
     rebase() { res.base = { x: Math.floor(res.pos.x), y: Math.floor(res.pos.y), z: Math.floor(res.pos.z) } },
     at(x, y, z) { const p = block(x, y, z); return `${p.x} ${p.y} ${p.z}` },
@@ -113,7 +125,13 @@ function api(client, data, res) {
       const near = Math.abs(res.pos.x - p.x - 0.5) <= reach && Math.abs(res.pos.z - p.z - 0.5) <= reach
       if (res.current) res.current.events.push({ k: 'near', t: Date.now() - res.t0, name, near })
     },
-    async mark(name) { res.current = { name, events: [] }; res.sections.push(res.current) },
+    // Both servers send the time every 20 ticks, so counting those waits server time, however much a loaded server lags.
+    async ticks(count) {
+      const want = res.beats + Math.ceil(count / TICKS_PER_BEAT) + 1
+      for (let i = 0; i < SETTLE_POLLS && res.beats < want; i++) await sleep(50)
+    },
+    // A scenario that turns `settle` on keeps every answer in the section that asked for it.
+    async mark(name) { if (res.settle) await bot.ticks(TICKS_PER_BEAT); res.current = { name, events: [] }; res.sections.push(res.current) },
     async move(x, y, z, onGround = true, after = 100) {
       res.pos = at(x, y, z)
       client.write('position', { ...res.pos, onGround })
@@ -141,7 +159,11 @@ function api(client, data, res) {
       await sleep(150)
     },
     async action(id) { client.write('entity_action', { entityId: res.me(), actionId: id, jumpBoost: 0 }); await sleep(50) },
-    async respawn() { client.write('client_command', { actionId: 0 }); await sleep(1500) },
+    async respawn() {
+      client.write('client_command', { actionId: 0 })
+      await sleep(1500)
+      if (res.settle) await bot.ticks(TICKS_PER_BEAT)
+    },
     // A death and respawn is the one reset both servers have: full health, no fire, no air debt.
     async reset() {
       await bot.mark('reset')
@@ -157,7 +179,7 @@ function api(client, data, res) {
 function run(scenario, limitMs) {
   const [host, portArg] = process.argv.slice(2)
   const data = require(path.join(root, 'minecraft-data'))('1.20.1')
-  const res = { chatLog: [], sections: [], errors: [], kicked: null, t0: 0, base: null, pos: null }
+  const res = { chatLog: [], sections: [], errors: [], kicked: null, beats: 0, settle: false, t0: 0, base: null, pos: null }
   res.server = { host, port: parseInt(portArg, 10) }
   const client = mc.createClient({ ...res.server, username: NAME, auth: 'offline', version: '1.20.1', hideErrors: true })
   let started = false

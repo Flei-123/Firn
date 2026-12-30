@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tools/mc/server/vitals_run.sh [damage|hazard|hunger|death|dig|world] -- the player's body against vanilla 1.20.1: the same bot runs on both servers and what each
+# tools/mc/server/vitals_run.sh [damage|hazard|hunger|death|dig|world|blast] -- the player's body against vanilla 1.20.1: the same bot runs on both servers and what each
 # tells it (health, damage, death, effects, sounds, ...) is compared per scenario. VITALS_KEEP=<dir> keeps the recordings.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
@@ -11,7 +11,7 @@ JAVA=${MC_JAVA:-java}
 TOOLS="$REPO/tools/mc/server"
 STAGE=${1:-damage}
 BOT="$TOOLS/bot_$STAGE.cjs"
-[ -f "$BOT" ] || { echo "usage: vitals_run.sh [damage|hazard|hunger|death|dig|world]"; exit 2; }
+[ -f "$BOT" ] || { echo "usage: vitals_run.sh [damage|hazard|hunger|death|dig|world|blast]"; exit 2; }
 W=$(mktemp -d)
 VPID=""; FPID=""
 cleanup() { exec 3>&- 2>/dev/null; for p in $VPID $FPID; do kill "$p" 2>/dev/null; done; sleep 1; for p in $VPID $FPID; do kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
@@ -53,7 +53,7 @@ sleep 2
 node "$BOT" 127.0.0.1 "$VPORT" > "$W/vanilla.json" 2>"$W/vbot.err" &
 VBOT=$!
 # Op only once the player is known, else vanilla ops a differently spelled offline id.
-for i in $(seq 1 60); do grep -q 'VitBot joined' "$W/vanilla/server.out" && break; sleep 0.5; done
+for i in $(seq 1 360); do grep -q 'VitBot joined' "$W/vanilla/server.out" && break; sleep 0.5; done
 echo "op VitBot" >&3
 node "$BOT" 127.0.0.1 "$FPORT" > "$W/firn.json" 2>"$W/fbot.err"
 wait $VBOT

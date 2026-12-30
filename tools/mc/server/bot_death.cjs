@@ -32,6 +32,7 @@ async function dieAway(b, name) {
   await b.mark(name)
   b.watch('watchDrops', true)
   await b.cmd(`damage ${NAME} 1000 minecraft:generic_kill`, 1500)
+  await b.ticks(20)
   b.watch('watchDrops', false)
   await b.respawn()
   await b.cmd('gamemode survival')
@@ -80,6 +81,7 @@ async function bed(b) {
 }
 
 run(async (b) => {
+  b.watch('settle', true)
   await b.cmd('gamerule spawnRadius 0')
   await b.cmd('gamerule keepInventory false')
   await b.cmd('gamerule doImmediateRespawn false')
@@ -93,4 +95,4 @@ run(async (b) => {
   await b.cmd('gamerule keepInventory false')
   await b.cmd(`clear ${NAME}`)
   await bed(b)
-}, 150000)
+}, 200000)

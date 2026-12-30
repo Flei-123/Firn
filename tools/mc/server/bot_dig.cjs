@@ -47,6 +47,7 @@ async function giveUp(b) {
 }
 
 run(async (b) => {
+  b.watch('settle', true)
   await b.observer('VitEye')
   await b.reset()
   b.rebase()
@@ -58,4 +59,4 @@ run(async (b) => {
   await dig(b, 'obsidian hopeless', 'obsidian', 'wooden_pickaxe', 1000, 1000)
   await b.cmd(`setblock ${b.at(2, 0, 0)} air`)
   await dig(b, 'plant at once', 'dandelion', null, 0, 2000)
-}, 90000)
+}, 180000)

@@ -25,6 +25,11 @@ function byKind(section) {
   if (section.name === 'collect' && out.xp) out.xp = [out.xp[out.xp.length - 1]]
   // How far cracks got depends on tick phases; where they started and ended does not.
   if (out.crack) out.crack = [out.crack[0], { stage: out.crack[out.crack.length - 1].stage < 0 ? -1 : 'growing' }]
+  // TNT lit by a block hops in a random direction: that it hurts counts, not by how much.
+  if (section.name.startsWith('lit ')) {
+    delete out.health
+    delete out.velocity
+  }
   if (out.air) out.air = [{ air: Math.min(...out.air.map((a) => a.air)) }, out.air[out.air.length - 1]]
   return out
 }
@@ -36,7 +41,7 @@ function same(a, b, kind) {
   if (kind === 'velocity' && gravityOnly(a) && gravityOnly(b)) return true
   return Object.keys({ ...a, ...b }).every((key) => {
     if (typeof a[key] === 'number' && typeof b[key] === 'number') return Math.abs(a[key] - b[key]) <= (TOLERANCE[key] || 0)
-    return a[key] === b[key]
+    return JSON.stringify(a[key]) === JSON.stringify(b[key])
   })
 }
 

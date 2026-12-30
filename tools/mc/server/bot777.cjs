@@ -1,6 +1,7 @@
 const net = require('net')
 const zlib = require('zlib')
 const fs = require('fs')
+const { createVitals } = require('./bot777_vitals.cjs')
 
 const [host, portArg, name, scriptPath, outPath, langPath] = process.argv.slice(2)
 const port = parseInt(portArg, 10)
@@ -166,9 +167,13 @@ function sendCommand(text) {
   send(ID.chatCommandSigned, Buffer.concat([str(text), i64(Date.now()), i64(0), varint(0), varint(0), Buffer.alloc(3), Buffer.from([0])]))
 }
 
+const vitals = createVitals({ send, varint, readVarint, result })
+
 function nextLine(i) {
   if (i >= lines.length) return setTimeout(finish, 600)
   const line = lines[i]
+  const pause = vitals.directive(line)
+  if (pause !== null) return setTimeout(() => nextLine(i + 1), pause)
   if (line.startsWith('?')) {
     const text = line.slice(1)
     current = { tab: text, txn: i + 1 }
@@ -182,6 +187,7 @@ function nextLine(i) {
 }
 
 function onPlay(id, body) {
+  vitals.record(id, body)
   if (id === ID.keepAliveIn) send(ID.keepAliveOut, body.subarray(0, 8))
   else if (id === ID.positionIn) {
     if (process.env.BOT_DEBUG) console.error('pos', body.toString('hex'))
