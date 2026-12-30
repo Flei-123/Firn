@@ -58,8 +58,18 @@ function api(bot) {
       await sleep(400)
     },
     async dig(x, y, z) {
-      wire.dig(at(x, y, z), ++bot.seq)
+      wire.dig(at(x, y, z), ++bot.seq, 0)
       await sleep(600)
+    },
+    async mine(x, y, z, millis) {
+      wire.dig(at(x, y, z), ++bot.seq, 0)
+      await sleep(millis)
+      wire.dig(at(x, y, z), ++bot.seq, 2)
+      await sleep(700)
+    },
+    async command(text) {
+      wire.command(text)
+      await sleep(400)
     },
     async close() {
       wire.closeWindow(w.id)

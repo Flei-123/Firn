@@ -25,7 +25,7 @@ const IN = {
   keepAlive: 45, openWindow: 60, ping: 62, position: 73, sectionUpdate: 86, cursorItem: 98, entityData: 101,
 }
 const OUT = {
-  teleportConfirm: 0, chunkBatchReceived: 11, tickEnd: 13, click: 18, closeWindow: 19, keepAlive: 28, playerAction: 41, playerLoaded: 44,
+  teleportConfirm: 0, chatCommand: 7, chunkBatchReceived: 11, tickEnd: 13, click: 18, closeWindow: 19, keepAlive: 28, playerAction: 41, playerLoaded: 44,
   pong: 45, heldSlot: 54, creativeSlot: 57, useItemOn: 66,
 }
 const CONFIG_REGISTRY_DATA = 7
@@ -172,7 +172,8 @@ function wireOf(bot, enchantmentIds) {
     give: (slot, item, count, tag) => send(OUT.creativeSlot, i16(slot), slotBytes(item, count, tag, enchantmentIds)),
     hold: (slot) => send(OUT.heldSlot, i16(slot)),
     use: (pos, face, sequence) => send(OUT.useItemOn, varint(0), packPos(pos), varint(face), f32(0.5), f32(0.5), f32(0.5), Buffer.from([0, 0]), varint(sequence)),
-    dig: (pos, sequence) => send(OUT.playerAction, varint(0), packPos(pos), Buffer.from([1]), varint(sequence)),
+    dig: (pos, sequence, status) => send(OUT.playerAction, varint(status), packPos(pos), Buffer.from([1]), varint(sequence)),
+    command: (text) => send(OUT.chatCommand, str(text)),
     closeWindow: (windowId) => send(OUT.closeWindow, varint(windowId)),
   }
 }

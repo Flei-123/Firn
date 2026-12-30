@@ -108,7 +108,8 @@ function wireOf(c) {
     give: (slot, item, count, tag) => c.write('set_creative_slot', { slot, item: slotOf(item, count, tag) }),
     hold: (slotId) => c.write('held_item_slot', { slotId }),
     use: (location, direction, sequence) => c.write('block_place', { hand: 0, location, direction, cursorX: 0.5, cursorY: 0.5, cursorZ: 0.5, insideBlock: false, sequence }),
-    dig: (location, sequence) => c.write('block_dig', { status: 0, location, face: 1, sequence }),
+    dig: (location, sequence, status) => c.write('block_dig', { status, location, face: 1, sequence }),
+    command: (command) => c.write('chat_command', { command, timestamp: BigInt(Date.now()), salt: 0n, argumentSignatures: [], messageCount: 0, acknowledged: Buffer.alloc(3) }),
     closeWindow: (windowId) => c.write('close_window', { windowId }),
   }
 }

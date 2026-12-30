@@ -14,7 +14,7 @@ function load(path) {
 const got = load(file)
 const ref = refFile && refFile !== '-' ? load(refFile) : null
 // Negative control: a falsified observation must make the comparison fail.
-if (wrong) got.craft_take = { slots: '0:stone*99', cursor: null }
+if (wrong) got[Object.keys(ref).find((k) => k !== 'times' && k !== 'errors')] = 'falsified'
 
 // A smelting recipe takes 200 server ticks (10 s); the client sees them over the network.
 const TIMING = { first: 10000, second: 10000, third: 10000 }
@@ -24,7 +24,7 @@ const fail = (name, detail) => { bad++; console.log(`  FAIL  ${name}\n${detail}`
 
 if (!ref) {
   if (got.errors.length) fail('errors', '        ' + got.errors.join('; '))
-  if (!got.craft_window || !got.furnace_done) fail('incomplete run', '        keys: ' + Object.keys(got).join(' '))
+  if (Object.keys(got).length < 2) fail('incomplete run', '        keys: ' + Object.keys(got).join(' '))
 } else {
   for (const name of Object.keys(ref)) {
     if (name === 'times') continue

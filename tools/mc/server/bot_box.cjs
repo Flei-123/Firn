@@ -4,6 +4,7 @@
 const { api, sleep } = require('./box_api.cjs')
 const { startBot } = require(`./box_wire${process.env.BOX_PROTOCOL || '763'}.cjs`)
 const s = require('./box_scenarios.cjs')
+const { drops } = require('./box_drops.cjs')
 
 const only = process.env.BOX_ONLY ? process.env.BOX_ONLY.split(',') : null
 
@@ -18,6 +19,7 @@ async function main() {
   await run('breaking', () => s.breaking(a, bot, out))
   await run('others', () => s.others(a, out))
   await run('furnace', () => s.furnace(a, bot, out))
+  await run('drops', () => drops(a, bot, out))
   await sleep(200)
   out.errors = bot.w.errors
   console.log(JSON.stringify(out, null, 1))

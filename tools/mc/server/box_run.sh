@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/mc/server/box_run.sh -- containers of the Firn server against the REAL vanilla server of the same protocol with the same node bot: crafting table,
-# chest, double chest, breaking, other boxes, furnace with tick timing.
-# Env: BOX_PROTOCOL=763|777  BOX_ONLY=crafting,chest,breaking,others,furnace  BOX_KEEP=<dir>
+# chest, double chest, breaking, other boxes, furnace with tick timing, survival mining drops.
+# Env: BOX_PROTOCOL=763|777  BOX_ONLY=crafting,chest,breaking,others,furnace,drops  BOX_KEEP=<dir>
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
@@ -39,10 +39,13 @@ spawn-animals=false
 spawn-npcs=false
 generate-structures=false
 gamemode=creative
-force-gamemode=true
 PROPS
 cp "$W/vanilla/server.properties" "$W/firn/server.properties"
 echo "eula=true" > "$W/vanilla/eula.txt"
+# The mining cases switch the game mode, so the vanilla server must know the bot as an operator.
+python3 -I -c 'import hashlib,uuid,json
+b=bytearray(hashlib.md5(b"OfflinePlayer:BoxBot").digest());b[6]=(b[6]&15)|0x30;b[8]=(b[8]&0x3f)|0x80
+print(json.dumps([{"uuid":str(uuid.UUID(bytes=bytes(b))),"name":"BoxBot","level":4,"bypassesPlayerLimit":False}]))' > "$W/vanilla/ops.json"
 mkfifo "$W/vanilla/in" "$W/firn/in"; exec 3<>"$W/vanilla/in" 4<>"$W/firn/in"
 ( cd "$W/vanilla" && exec "$JAVA" -Xmx1G -jar "$JAR" --nogui < "$W/vanilla/in" > server.out 2>&1 ) &
 VPID=$!
@@ -50,7 +53,7 @@ $FIRNC -o "$W/mcsrv" $MAIN 2>"$W/err" || { echo "  FAIL  compile $MAIN"; head -5
 for i in $(seq 1 120); do grep -aq 'Done (' "$W/vanilla/server.out" 2>/dev/null && break; sleep 1; done
 grep -aq 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did not start"; exit 1; }
 if [ $BOX_PROTOCOL = 763 ]; then
-  "$W/mcsrv" --port "$FPORT" --mode 1 --ticks 6000 > "$W/f.out" 2>&1 &
+  "$W/mcsrv" --port "$FPORT" --mode 1 --ticks 12000 > "$W/f.out" 2>&1 &
 else
   ( cd "$W/firn" && exec "$W/mcsrv" nogui --protocol 777 --port "$FPORT" < "$W/firn/in" > "$W/f.out" 2>&1 ) &
 fi
