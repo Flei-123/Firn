@@ -74,6 +74,15 @@ async function lit(b) {
   await b.reset()
 }
 
+async function redstone(b) {
+  b.rebase()
+  await b.cmd(`setblock ${b.at(3, 0, 0)} tnt`, 100)
+  await b.mark('lit by redstone')
+  await b.cmd(`setblock ${b.at(3, 0, 1)} redstone_block`, 0)
+  await b.ticks(FUSE_TICKS)
+  await b.reset()
+}
+
 async function creative(b) {
   await b.cmd('gamemode creative')
   await b.mark('creative player')
@@ -91,6 +100,7 @@ run(async (b) => {
   await chain(b)
   await crater(b)
   await lit(b)
+  await redstone(b)
   await anchor(b)
   await creative(b)
 }, 200000)
