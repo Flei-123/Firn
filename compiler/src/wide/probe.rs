@@ -43,10 +43,11 @@ pub(crate) fn runtime_asm() -> String {
 .Lavx2_done:
     pop rbx
     ret
-.section .bss,\"aw\",@nobits
+{bss}
 {AVX2_CELL}:
     .zero 1
-.text"
+.text",
+        bss = crate::target::bss()
     )
 }
 
@@ -55,5 +56,14 @@ mod tests {
     #[test]
     fn the_probe_is_code_wherever_the_emitter_stands() {
         assert!(super::runtime_asm().starts_with(".text\n"));
+    }
+
+    #[test]
+    fn the_probe_of_a_windows_build_has_no_elf_section_syntax() {
+        crate::target::flag_set("x86_64-windows").unwrap();
+        let asm = super::runtime_asm();
+        crate::target::reset();
+        assert!(asm.contains(".section .bss,\"bw\""), "{asm}");
+        assert!(!asm.contains("@nobits"), "{asm}");
     }
 }

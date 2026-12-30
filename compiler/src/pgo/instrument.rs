@@ -157,7 +157,7 @@ pub fn emit_runtime(e: &mut Emitter) {
     e.raw(&format!("    .asciz \"{}\"", ascii(path.as_bytes())));
     e.raw(&format!("{}:", DESC));
     e.raw(&format!("    .ascii \"{}\"", ascii(desc.as_bytes())));
-    e.raw(".section .bss,\"aw\",@nobits");
+    e.raw(crate::target::bss());
     e.raw("    .p2align 3");
     e.raw(&format!("{}:", COUNTERS));
     e.raw(&format!("    .zero {}", ncnt * 8));
