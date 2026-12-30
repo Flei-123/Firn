@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
-// lib/mc/server/sv_dig.fi -- block interaction of a player: dig, place, creative slots, held slot; changes go into the edit overlay and to all players.
+// lib/mc/server/sv_dig.fi -- block interaction of a player: dig, place, creative slots, held slot.
 
 import std.rt
 import std.bytes
-import mc.mc_encode
 import mc.mc_sem
 import mc.mc_version
+import mc.mc_bdata
 import mc.mc_registry
 import mc.server.sv_state
 import mc.server.sv_ver
 import mc.server.sv_send
 import mc.server.sv_blocks
-import mc.server.ent.ent_drop
+import mc.server.sv_block_sync
+import mc.server.fluid.fl_block
+import mc.server.use.use_hand
+import mc.server.use.use_item
 import mc.server.inv.sv_inv
 import mc.server.inv.sv_inv_click
 import mc.server.inv.sv_inv_craft
@@ -21,7 +24,7 @@ import mc.server.rs.rs_core
 import mc.server.rs.rs_dir
 import std.math
 
-export { dig_handle, pos_unpack, apply_raw, apply_change, replaceable }
+export { dig_handle, pos_unpack }
 
 const STATUS_START: i32 = 0
 const STATUS_CANCEL: i32 = 1
@@ -51,47 +54,6 @@ fn in_reach(s: *mut sv_state.Session, x: i32, y: i32, z: i32) -> bool {
         let dy: f64 = (y as f64) + 0.5 - ((*s).y + EYE_HEIGHT)
         let dz: f64 = (z as f64) + 0.5 - (*s).z
         return dx * dx + dy * dy + dz * dz <= REACH_SQ
-    }
-}
-
-fn send_change(srv: *mut sv_state.Server, o: *mut sv_state.Session, x: i32, y: i32, z: i32, state: i32) {
-    var v: rt.Buf = rt.buf_new()
-    mc_encode.vals_i64(&v, "location.x", x as i64)
-    mc_encode.vals_i64(&v, "location.y", y as i64)
-    mc_encode.vals_i64(&v, "location.z", z as i64)
-    mc_encode.vals_i64(&v, "type", state as i64)
-    sv_send.send_vals(srv, o, mc_version.ST_PLAY, mc_sem.SEM_PLAY_S2C_BLOCK_CHANGE, &v)
-    rt.buf_free(&v)
-}
-
-fn broadcast_change(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, state: i32) {
-    var i: usize = 0
-    while i < sv_state.MAX_SESSIONS {
-        let o: *mut sv_state.Session = sv_state.session_at(srv, i)
-        unsafe { if (*o).used && (*o).joined && !(*o).closing && (*o).dim == (*srv).dim_kind { send_change(srv, o, x, y, z, state) } }
-        i = i + 1
-    }
-}
-
-fn send_ack(srv: *mut sv_state.Server, s: *mut sv_state.Session, seq: i32) {
-    var v: rt.Buf = rt.buf_new()
-    mc_encode.vals_i64(&v, "sequenceId", seq as i64)
-    sv_send.send_vals(srv, s, mc_version.ST_PLAY, mc_sem.SEM_PLAY_S2C_ACK_BLOCK_CHANGE, &v)
-    rt.buf_free(&v)
-}
-
-fn apply_raw(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, state: i32) {
-    sv_blocks.block_put(srv, x, y, z, state)
-    broadcast_change(srv, x, y, z, state)
-}
-
-fn apply_change(srv: *mut sv_state.Server, x: i32, y: i32, z: i32, state: i32) {
-    unsafe {
-        if (*srv).rs.enabled {
-            rs_core.rs_set(&(*srv).rs, x, y, z, state, 3)
-        } else {
-            apply_raw(srv, x, y, z, state)
-        }
     }
 }
 
@@ -157,31 +119,18 @@ fn handle_dig(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body
         if !field_position(srv, id, body, &x, &y, &z) { return }
         sv_send.field_varint(srv, mc_version.ST_PLAY, id, "sequence", body, &seq)
         if status > STATUS_FINISH { return }
-        let creative: bool = (*srv).cfg.game_mode == 1
+        let creative: bool = (*s).gamemode == sv_ver.GM_CREATIVE
         let breaks: bool = (creative && status == STATUS_START) || (!creative && status == STATUS_FINISH)
         if breaks && sv_blocks.block_in_height(srv, y) && in_reach(s, x, y, z) {
             let old: i32 = sv_blocks.block_get(srv, x, y, z)
             if old > 0 {
-                apply_change(srv, x, y, z, 0)
-                ent_drop.drop_block(srv, x, y, z, old)
+                rs_core.rs_break(&(*srv).rs, x, y, z, !creative)
             }
-        } else if sv_blocks.block_in_height(srv, y) {
-            let cur: i32 = sv_blocks.block_get(srv, x, y, z)
-            if cur >= 0 { send_change(srv, s, x, y, z, cur) }
+        } else {
+            sv_block_sync.sync_resend(srv, s, x, y, z)
         }
-        send_ack(srv, s, seq)
+        sv_block_sync.sync_ack(srv, s, seq)
     }
-}
-
-fn name_in(reg: *mut mc_registry.Registry, state: i32, want: str) -> bool {
-    var l: usize = 0
-    let p: u64 = mc_registry.reg_block_name(reg, mc_registry.reg_block_of_state(reg, state), &l)
-    unsafe { return l == want.n && rt.mem_eq(p, want.p as u64, l) }
-}
-
-fn replaceable(reg: *mut mc_registry.Registry, state: i32) -> bool {
-    if state == 0 { return true }
-    return name_in(reg, state, "water") || name_in(reg, state, "lava") || name_in(reg, state, "cave_air") || name_in(reg, state, "void_air") || name_in(reg, state, "grass") || name_in(reg, state, "tall_grass")
 }
 
 fn face_offset(face: i32, dx: *mut i32, dy: *mut i32, dz: *mut i32) {
@@ -244,13 +193,13 @@ fn handle_place(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, bo
         let tz: i32 = z + dz
         var reg: mc_registry.Registry = (*srv).ver.registry_of()
         if (*srv).rs.enabled && hand == HAND_MAIN && sv_blocks.block_in_height(srv, y) && rs_core.rs_use(&(*srv).rs, x, y, z) {
-            send_ack(srv, s, seq)
+            sv_block_sync.sync_ack(srv, s, seq)
             return
         }
         if hand == HAND_MAIN && held_item_is(&reg, s, "flint_and_steel") && sv_blocks.block_in_height(srv, ty) && in_reach(s, tx, ty, tz) && face >= 0 && face <= 5 {
             let ignite: fn(*mut sv_state.Server, *mut sv_state.Session, i32, i32, i32) -> bool = (*sv_state.srv_root(srv)).ignite
             if ignite(srv, s, tx, ty, tz) {
-                send_ack(srv, s, seq)
+                sv_block_sync.sync_ack(srv, s, seq)
                 return
             }
         }
@@ -261,23 +210,21 @@ fn handle_place(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, bo
         }
         if hand == HAND_MAIN && state > 0 && sv_blocks.block_in_height(srv, ty) && in_reach(s, tx, ty, tz) && face >= 0 && face <= 5 {
             let cur: i32 = sv_blocks.block_get(srv, tx, ty, tz)
-            if cur >= 0 && replaceable(&reg, cur) {
-                apply_change(srv, tx, ty, tz, state)
-                send_ack(srv, s, seq)
+            if cur >= 0 && mc_bdata.bd_has(&(*srv).rs.facts, cur, mc_bdata.BF_REPLACEABLE) {
+                sv_block_sync.sync_apply(srv, tx, ty, tz, fl_block.fluid_enters(&(*srv).rs, state, cur))
+                use_hand.hand_consume(srv, s, use_hand.hand_slot(s, hand), 1)
+                sv_block_sync.sync_ack(srv, s, seq)
                 return
             }
         }
-        if sv_blocks.block_in_height(srv, ty) {
-            let cur: i32 = sv_blocks.block_get(srv, tx, ty, tz)
-            if cur >= 0 { send_change(srv, s, tx, ty, tz, cur) }
-        }
-        send_ack(srv, s, seq)
+        sv_block_sync.sync_resend(srv, s, tx, ty, tz)
+        sv_block_sync.sync_ack(srv, s, seq)
     }
 }
 
 fn handle_creative_slot(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body: *mut bytes.Bytes) {
     unsafe {
-        if (*s).gamemode != 1 { return }
+        if (*s).gamemode != sv_ver.GM_CREATIVE { return }
         var slot: i32 = 0
         if !field_short(srv, id, "slot", body, &slot) { return }
         if slot < sv_inv.CRAFT_FIRST || slot >= sv_inv.SLOTS { return }
@@ -307,6 +254,8 @@ fn dig_handle(srv: *mut sv_state.Server, s: *mut sv_state.Session, id: i32, body
         handle_creative_slot(srv, s, id, body)
     } else if sv_send.sem_is(srv, id, mc_sem.SEM_PLAY_C2S_HELD_ITEM_SLOT) {
         handle_held(srv, s, id, body)
+    } else if sv_send.sem_is(srv, id, mc_sem.SEM_PLAY_C2S_USE_ITEM) {
+        use_item.handle_use(srv, s, id, body)
     } else if sv_inv_click.click_handle(srv, s, id, body) {
         return true
     } else if sv_inv_close.close_handle(srv, s, id, body) {
