@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/gpu/vk_dmabuf.fi -- gpu.vk_dmabuf: a dma-buf of another device or process as a Vulkan buffer (Linux).
+// Needs vk.has_dmabuf(&v). A buffer, not an image: only linear layouts, addressed by the caller through pitch and offset.
+//
+//     var d: vk_dmabuf.Import = vk_dmabuf.import_buffer(&x, &v, fd, bytes, vk_mem.U_DST)
+//     ... vkCmdCopyBuffer into d.buf ...
+//     vk_dmabuf.release(&x, &d)
+//
+// THREADS: main thread only (like vk.fi). On success Vulkan owns `fd`; on failure the caller still does.
+
+import std.dynlib
+import gpu.vk
+import gpu.vk_mem
+
+export { Import, none, import_buffer, release }
+
+const HANDLE_DMA_BUF: u64 = 0x200
+
+struct Import {
+    ok: bool,
+    buf: u64,
+    mem: u64,
+    size: u64,
+}
+
+fn none() -> Import {
+    return Import { ok: false, buf: 0, mem: 0, size: 0 }
+}
+
+// memory types the driver accepts for this descriptor, 0 = not importable
+fn fd_type_bits(x: *mut vk_mem.X, v: *mut vk.Vk, fd: u64) -> u64 {
+    unsafe {
+        var a: [u64; 2] = [0; 2]
+        a[0] = (*v).inst
+        a[1] = vk_mem.xcstr(x, "vkGetMemoryFdPropertiesKHR")
+        let f: u64 = dynlib.callx((*v).gipa, "ii", (&a[0]) as u64, false)
+        if f == 0 {
+            return 0
+        }
+        let props: u64 = vk_mem.xsa(x, 24)
+        vk_mem.w32(props, 0, 1000074001) // MEMORY_FD_PROPERTIES_KHR
+        var p: [u64; 4] = [0; 4]
+        p[0] = (*x).dev
+        p[1] = HANDLE_DMA_BUF
+        p[2] = fd
+        p[3] = props
+        if !vk_mem.good(dynlib.callx(f, "iiii", (&p[0]) as u64, false)) {
+            return 0
+        }
+        return vk_mem.r32(props, 16)
+    }
+}
+
+fn make_buffer(x: *mut vk_mem.X, size: u64, usage: u64) -> u64 {
+    unsafe {
+        let external: u64 = vk_mem.xsa(x, 24)
+        vk_mem.w32(external, 0, 1000072000) // EXTERNAL_MEMORY_BUFFER_CREATE_INFO
+        vk_mem.w32(external, 16, HANDLE_DMA_BUF)
+        let info: u64 = vk_mem.xsa(x, 56)
+        vk_mem.w32(info, 0, 12) // BUFFER_CREATE_INFO
+        vk_mem.w64(info, 8, external)
+        vk_mem.w64(info, 24, size)
+        vk_mem.w32(info, 32, usage)
+        let out: u64 = vk_mem.xsa(x, 8)
+        if !vk_mem.good(vk_mem.cx(x, vk_mem.X_CREATE_BUFFER, (*x).dev, info, 0, out, 0, 0, 0, 0, 0, 0)) {
+            return 0
+        }
+        return vk_mem.r64(out, 0)
+    }
+}
+
+// dedicated allocation: some drivers accept a foreign buffer in no other form
+fn import_memory(x: *mut vk_mem.X, buf: u64, fd: u64, size: u64, mtype: u64) -> u64 {
+    unsafe {
+        let dedicated: u64 = vk_mem.xsa(x, 32)
+        vk_mem.w32(dedicated, 0, 1000127001) // MEMORY_DEDICATED_ALLOCATE_INFO
+        vk_mem.w64(dedicated, 24, buf)
+        let source: u64 = vk_mem.xsa(x, 24)
+        vk_mem.w32(source, 0, 1000074000) // IMPORT_MEMORY_FD_INFO_KHR
+        vk_mem.w64(source, 8, dedicated)
+        vk_mem.w32(source, 16, HANDLE_DMA_BUF)
+        vk_mem.w32(source, 20, fd)
+        let info: u64 = vk_mem.xsa(x, 32)
+        vk_mem.w32(info, 0, 5) // MEMORY_ALLOCATE_INFO
+        vk_mem.w64(info, 8, source)
+        vk_mem.w64(info, 16, size)
+        vk_mem.w32(info, 24, mtype)
+        let out: u64 = vk_mem.xsa(x, 8)
+        if !vk_mem.good(vk_mem.cx(x, vk_mem.X_ALLOC_MEM, (*x).dev, info, 0, out, 0, 0, 0, 0, 0, 0)) {
+            return 0
+        }
+        return vk_mem.r64(out, 0)
+    }
+}
+
+fn lowest_bit(bits: u64) -> u64 {
+    var i: u64 = 0
+    while i < 32 && ((bits >> i) & 1) == 0 {
+        i = i + 1
+    }
+    return i
+}
+
+fn import_buffer(x: *mut vk_mem.X, v: *mut vk.Vk, fd: u64, size: u64, usage: u64) -> Import {
+    unsafe {
+        var d: Import = none()
+        if !vk.has_dmabuf(v) || size == 0 {
+            return d
+        }
+        (*x).top = 0
+        let fd_bits: u64 = fd_type_bits(x, v, fd)
+        if fd_bits == 0 {
+            return d
+        }
+        d.buf = make_buffer(x, size, usage)
+        if d.buf == 0 {
+            return d
+        }
+        let req: u64 = vk_mem.xsa(x, 24)
+        vk_mem.cx(x, vk_mem.X_BUF_REQ, (*x).dev, d.buf, req, 0, 0, 0, 0, 0, 0, 0)
+        let bits: u64 = fd_bits & vk_mem.r32(req, 16)
+        if bits != 0 && vk_mem.r64(req, 0) <= size {
+            d.mem = import_memory(x, d.buf, fd, size, lowest_bit(bits))
+        }
+        d.ok = d.mem != 0 && vk_mem.good(vk_mem.cx(x, vk_mem.X_BIND_BUF, (*x).dev, d.buf, d.mem, 0, 0, 0, 0, 0, 0, 0))
+        if !d.ok {
+            release(x, &d)
+            return d
+        }
+        d.size = size
+        return d
+    }
+}
+
+fn release(x: *mut vk_mem.X, d: *mut Import) {
+    unsafe {
+        if (*d).buf != 0 {
+            vk_mem.cx(x, vk_mem.X_DESTROY_BUFFER, (*x).dev, (*d).buf, 0, 0, 0, 0, 0, 0, 0, 0)
+        }
+        if (*d).mem != 0 {
+            vk_mem.cx(x, vk_mem.X_FREE_MEM, (*x).dev, (*d).mem, 0, 0, 0, 0, 0, 0, 0, 0)
+        }
+        (*d).ok = false
+        (*d).buf = 0
+        (*d).mem = 0
+    }
+}
