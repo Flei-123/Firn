@@ -14,14 +14,15 @@ Vanilla 1.20.1 structures: which chunks start one, how its pieces are assembled,
 4. Blocks: `st_apply` runs per decoration step, `st_stamp` writes a piece, `st_process` and `st_proc` are the
    template processors, `st_state` and `st_text` hold block states and their rotations.
 
-`st_chunks` is what `mc.gen.wgdf_gen` calls (`gen_open_structures`, `gen_chunk_loot`, `gen_loot_table`).
+`st_chunks` is what `mc.gen.wgdf_gen` calls. A server opens it with `gen_open_structures` and reads the chests and
+residents of a chunk with `gen_chunk_contents` / `gen_content_name` (`mc.server.sv_gen`, `ent/ent_worldgen.fi`).
 
 ## Limits
 
 - Only the five villages and the pillager outpost start; other structure types end the weighted draw.
 - Beardifier and placement run in the feature pipeline, so a world needs features to show structures.
 - The `capped` processor, position predicates and block entity modifiers are not supported.
-- Template entities (villagers, golems, cats) are loaded but not offered to the caller.
+- Residents of a kind the server has no mob for (villagers, golems, cats) are named in its log and not spawned.
 
 ## Data and gates
 
@@ -30,3 +31,4 @@ The data is extracted from the user's own jar (`tools/mc/wgen/extract_struct_dat
 - `tools/mc/wgen/structure_gate.sh`: which chunks may start a structure.
 - `tools/mc/wgen/start_gate.sh`: starts, pieces, junctions and ring positions.
 - `tools/mc/wgen/village_gate.sh`: generated village chunks block by block.
+- `tools/mc/wgen/village_server_gate.sh`: the same village as the server delivers it, with its chests, against the real server.
