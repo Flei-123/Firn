@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/be/be_blocks.fi -- what the container blocks do in the world: spill when removed, join into double chests,
+// trapped chest power and barrel lid while somebody looks inside.
+
+import mc.mc_registry
+import mc.server.sv_state
+import mc.server.sv_blocks
+import mc.server.rs.rs_core
+import mc.server.rs.rs_dir
+import mc.server.rs.rs_state
+import mc.server.menu.viewers
+import mc.server.be.be_kind
+import mc.server.be.be_store
+import mc.server.be.chest_pair
+import mc.server.be.drops
+import mc.server.be.be_access
+
+export { be_bind, viewers_changed }
+
+fn srv_of(rs: *mut rs_core.Rs) -> *mut sv_state.Server {
+    unsafe { return (*rs).ctx as *mut sv_state.Server }
+}
+
+fn removed(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, old: i32) {
+    if rs_core.rs_same_block(rs, old, rs_core.rs_get(rs, x, y, z)) { return }
+    let srv: *mut sv_state.Server = srv_of(rs)
+    unsafe {
+        let r: *mut be_store.Record = be_access.stored(srv, x, y, z, be_access.kind_of_state(srv, old))
+        if r as u64 == 0 as u64 { return }
+        drops.spill(srv, r)
+        be_store.remove(&(*srv).bes, x, y, z)
+    }
+}
+
+fn faces_outward(rs: *mut rs_core.Rs, state: i32, hdir: i32) -> i32 {
+    unsafe { return rs_state.sset_dir(&(*rs).reg, state, "facing", rs_dir.dir_opposite(hdir)) }
+}
+
+// A single chest of the same kind and facing next to the position in direction `d`.
+fn can_join(rs: *mut rs_core.Rs, state: i32, d: i32, x: i32, y: i32, z: i32) -> bool {
+    let other: i32 = rs_core.rs_get(rs, x + rs_dir.dir_dx(d), y, z + rs_dir.dir_dz(d))
+    if other <= 0 || !rs_core.rs_same_block(rs, state, other) { return false }
+    unsafe {
+        return chest_pair.type_of(&(*rs).reg, other) == chest_pair.TYPE_SINGLE && chest_pair.facing_of(&(*rs).reg, other) == chest_pair.facing_of(&(*rs).reg, state)
+    }
+}
+
+fn chest_place_state(rs: *mut rs_core.Rs, state: i32, face: i32, hdir: i32, x: i32, y: i32, z: i32) -> i32 {
+    var s: i32 = faces_outward(rs, state, hdir)
+    let facing: i32 = rs_dir.dir_opposite(hdir)
+    var what: i32 = chest_pair.TYPE_SINGLE
+    if can_join(rs, s, rs_dir.dir_cw(facing), x, y, z) { what = chest_pair.TYPE_LEFT } else if can_join(rs, s, rs_dir.dir_ccw(facing), x, y, z) { what = chest_pair.TYPE_RIGHT }
+    unsafe { return chest_pair.set_type(&(*rs).reg, s, what) }
+}
+
+// The neighbour in direction `d` changed: take the other half when it points at us, drop the pairing when it left.
+fn chest_shape(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, d: i32) {
+    if d == rs_dir.UP || d == rs_dir.DOWN { return }
+    let other: i32 = rs_core.rs_get(rs, x + rs_dir.dir_dx(d), y, z + rs_dir.dir_dz(d))
+    unsafe {
+        let mine: i32 = chest_pair.type_of(&(*rs).reg, state)
+        let same: bool = other > 0 && rs_core.rs_same_block(rs, state, other)
+        if mine == chest_pair.TYPE_SINGLE {
+            if !same || chest_pair.type_of(&(*rs).reg, other) == chest_pair.TYPE_SINGLE { return }
+            if chest_pair.facing_of(&(*rs).reg, other) != chest_pair.facing_of(&(*rs).reg, state) { return }
+            if chest_pair.partner_dir(&(*rs).reg, other) != rs_dir.dir_opposite(d) { return }
+            var theirs: i32 = chest_pair.TYPE_LEFT
+            if chest_pair.type_of(&(*rs).reg, other) == chest_pair.TYPE_LEFT { theirs = chest_pair.TYPE_RIGHT }
+            rs_core.rs_set(rs, x, y, z, chest_pair.set_type(&(*rs).reg, state, theirs), 2)
+        } else if chest_pair.partner_dir(&(*rs).reg, state) == d && !same {
+            rs_core.rs_set(rs, x, y, z, chest_pair.set_type(&(*rs).reg, state, chest_pair.TYPE_SINGLE), 2)
+        }
+    }
+}
+
+fn outward_place_state(rs: *mut rs_core.Rs, state: i32, face: i32, hdir: i32, x: i32, y: i32, z: i32) -> i32 {
+    return faces_outward(rs, state, hdir)
+}
+
+fn trapped_signal(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, dir: i32) -> i32 {
+    let n: i32 = viewers.viewers_at(srv_of(rs), x, y, z)
+    if n > 15 { return 15 }
+    return n
+}
+
+// Strong power goes only into the block below.
+fn trapped_direct(rs: *mut rs_core.Rs, x: i32, y: i32, z: i32, state: i32, dir: i32) -> i32 {
+    if dir != rs_dir.UP { return 0 }
+    return trapped_signal(rs, x, y, z, state, dir)
+}
+
+fn chest_comp() -> rs_core.Comp {
+    var c: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    c.removed = removed
+    c.place_state = chest_place_state
+    c.shape = chest_shape
+    return c
+}
+
+fn box_comp(facing: bool) -> rs_core.Comp {
+    var c: rs_core.Comp = rs_core.comp_default(rs_core.TAG_OTHER)
+    c.removed = removed
+    if facing { c.place_state = outward_place_state }
+    return c
+}
+
+fn be_bind(rs: *mut rs_core.Rs) {
+    rs_core.rs_register(rs, "chest", chest_comp())
+    var trapped: rs_core.Comp = chest_comp()
+    trapped.source = true
+    trapped.signal = trapped_signal
+    trapped.direct = trapped_direct
+    rs_core.rs_register(rs, "trapped_chest", trapped)
+    let furnaces: i32 = rs_core.rs_register(rs, "furnace", box_comp(true))
+    rs_core.rs_alias(rs, "blast_furnace", furnaces)
+    rs_core.rs_alias(rs, "smoker", furnaces)
+    let plain: i32 = rs_core.rs_register(rs, "barrel", box_comp(false))
+    rs_core.rs_alias(rs, "hopper", plain)
+    rs_core.rs_alias(rs, "dispenser", plain)
+    rs_core.rs_alias(rs, "dropper", plain)
+    rs_core.rs_alias(rs, "brewing_stand", plain)
+    rs_core.rs_alias_suffix(rs, "shulker_box", plain)
+}
+
+fn viewers_changed(srv: *mut sv_state.Server, x: i32, y: i32, z: i32) {
+    unsafe {
+        let state: i32 = sv_blocks.block_get(srv, x, y, z)
+        if state <= 0 { return }
+        let block: i32 = mc_registry.reg_block_of_state(&(*srv).rs.reg, state)
+        if block == rs_state.block_named(&(*srv).rs.reg, "barrel") {
+            let open: bool = viewers.viewers_at(srv, x, y, z) > 0
+            rs_core.rs_set(&(*srv).rs, x, y, z, rs_state.sset_bool(&(*srv).rs.reg, state, "open", open), 3)
+        }
+        if block == rs_state.block_named(&(*srv).rs.reg, "trapped_chest") {
+            rs_core.rs_update_at(&(*srv).rs, x, y, z)
+            rs_core.rs_update_at(&(*srv).rs, x, y - 1, z)
+        }
+    }
+}

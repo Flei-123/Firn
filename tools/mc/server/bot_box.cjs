@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: MPL-2.0
+// Container bot of tools/mc/server/box_run.sh: prints what it saw as JSON.
+'use strict'
+const { startBot, api, sleep } = require('./box_bot_common.cjs')
+const s = require('./box_scenarios.cjs')
+
+const only = process.env.BOX_ONLY ? process.env.BOX_ONLY.split(',') : null
+
+async function main() {
+  const bot = await startBot('BoxBot')
+  const a = api(bot)
+  const out = {}
+  const run = async (name, f) => { if (!only || only.includes(name)) await f() }
+  await s.prepare(a)
+  await run('crafting', () => s.crafting(a, out))
+  await run('chest', () => s.chest(a, out))
+  await run('breaking', () => s.breaking(a, bot, out))
+  await run('others', () => s.others(a, out))
+  await run('furnace', () => s.furnace(a, bot, out))
+  await sleep(200)
+  out.errors = bot.w.errors
+  console.log(JSON.stringify(out, null, 1))
+  process.exit(0)
+}
+
+main().catch((e) => { console.error(e); process.exit(1) })

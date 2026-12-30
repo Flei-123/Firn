@@ -1,0 +1,11 @@
+# be
+
+Block entities with slots: position -> record (`be_kind.fi`: which blocks, `be_store.fi`: the records, one store per dimension in
+`sv_state.Server.bes`, `be_access.fi`: the record behind a block).
+
+- `record_nbt.fi`: 1.20.1 block entity compound, used by `be_persist.fi` and by saved world chunks.
+- `be_persist.fi`: `<world dir>/firn_be.nbt`, written with the world save.
+- `drops.fi`: contents spill when the block goes away.
+- `be_tick.fi`, `furnace.fi`: the per tick work.
+
+Callers: `menu/` (windows), `sv_block_kinds.fi` (block hooks), `sv_persist.fi` (save). Gates: `tools/mc/server/box_run.sh`.
