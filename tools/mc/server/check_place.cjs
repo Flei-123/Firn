@@ -10,13 +10,28 @@ const load = (f) => JSON.parse(fs.readFileSync(f, 'utf8'))
 
 const normal = (state) => state.replace(RANDOM_AGE, '$1[age=*')
 
-// Loot that is a matter of chance.
-const CHANCE_DROPS = [[/leaves$/, /./], [/(grass|fern)$/, /^wheat_seeds$/], [/_vines$/, /_vines$/], [/^chorus_plant$/, /^chorus_fruit$/]]
+// Loot vanilla rolls dice for, [case item, drop]: not compared cell by cell but by how often it drops over all cases.
+const ROLLED_DROPS = [[/leaves$/, /./], [/(grass|fern)$/, /^wheat_seeds$/], [/_vines$/, /_vines$/], [/^chorus_plant$/, /^chorus_fruit$/],
+  [/^dead_bush$/, /^stick$/], [/^(pumpkin|melon)_seeds$/, /_seeds$/]]
+// Two runs with the same odds differ by more than this many standard deviations practically never.
+const SPREAD_LIMIT = 4
+
+const isRolled = (item, drop) => ROLLED_DROPS.some(([i, d]) => i.test(item) && d.test(drop))
 
 function dropText(result) {
-  const chance = CHANCE_DROPS.filter(([item]) => item.test(result.item)).map(([, drop]) => drop)
-  const drops = (result.drops || []).filter((d) => !chance.some((pattern) => pattern.test(d)))
+  const drops = (result.drops || []).filter((d) => !isRolled(result.item, d))
   return drops.length ? ` drops:${drops.join(',')}` : ''
+}
+
+// How many cases of each rule had such a drop.
+const rolledCounts = (results) => ROLLED_DROPS.map(([item, drop]) => results.filter((r) => item.test(r.item) && (r.drops || []).some((d) => drop.test(d))).length)
+
+function rolledOutOfRange(results, reference) {
+  const want = rolledCounts(reference)
+  return rolledCounts(results).flatMap((got, i) => {
+    const limit = SPREAD_LIMIT * Math.sqrt(got + want[i]) + 1
+    return Math.abs(got - want[i]) > limit ? [`${ROLLED_DROPS[i].join(' ')}: ${got} cases, vanilla ${want[i]}`] : []
+  })
 }
 
 function cellText(result) {
@@ -37,6 +52,7 @@ if (!run.results.length || placed < run.results.length * MIN_PLACED) fail(`only 
 if (refFile && refFile !== '-') {
   const ref = load(refFile)
   if (ref.results.length !== run.results.length) fail('case lists differ')
+  for (const text of rolledOutOfRange(run.results, ref.results)) fail('rolled drops out of range: ' + text)
   const wrong = []
   ref.results.forEach((r, i) => {
     const got = cellText(run.results[i])
