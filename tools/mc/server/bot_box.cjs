@@ -19,7 +19,8 @@ async function main() {
   await run('breaking', () => s.breaking(a, bot, out))
   await run('others', () => s.others(a, out))
   await run('furnace', () => s.furnace(a, bot, out))
-  await run('drops', () => drops(a, bot, out))
+  // Vanilla 26.3 does not accept the bot's survival digging, so 777 has no oracle for drops.
+  if ((process.env.BOX_PROTOCOL || '763') === '763') await run('drops', () => drops(a, bot, out))
   await sleep(200)
   out.errors = bot.w.errors
   console.log(JSON.stringify(out, null, 1))

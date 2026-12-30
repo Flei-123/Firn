@@ -5,6 +5,9 @@ const { sleep } = require('./box_api.cjs')
 
 const BLOCK_SLOT = 36
 const TOOL_SLOT = 37
+// A spot no other scenario of the gate builds on.
+const SPOT = [2, 0, 1]
+const ATTEMPTS = 4
 const silk = { enchantments: [['silk_touch', 1]] }
 
 // [block, tool (null = bare hand), tool tag, milliseconds vanilla needs at least]
@@ -23,18 +26,23 @@ async function mine(a, bot, [block, tool, tag, wait]) {
   await a.give(BLOCK_SLOT, block, 1)
   await a.give(TOOL_SLOT, tool, 1, tag || undefined)
   await a.hold(BLOCK_SLOT)
-  await a.use(2, -1, 0)
+  await a.use(SPOT[0], SPOT[1] - 1, SPOT[2])
   // A loaded server reports the block late. Only its name is compared: the state properties are placement's business.
-  for (let i = 0; i < 50 && !a.block(2, 0, 0).startsWith(block); i++) await sleep(100)
-  const placed = a.block(2, 0, 0).split('[')[0]
+  for (let i = 0; i < 50 && !a.block(...SPOT).startsWith(block); i++) await sleep(100)
+  const placed = a.block(...SPOT).split('[')[0]
+  // Both servers missing the same placement would compare equal, so it is an error of its own.
+  if (placed !== block) bot.w.errors.push(`${block} was not placed, the spot holds ${placed}`)
   await a.command('gamemode survival')
   await a.hold(TOOL_SLOT)
   bot.w.drops.clear()
-  await a.mine(2, 0, 0, wait)
-  for (let i = 0; i < 50 && a.block(2, 0, 0) !== 'air'; i++) await sleep(100)
+  // A lagging vanilla server counts fewer ticks than the wall clock and keeps the block: dig again, holding longer.
+  for (let attempt = 1; attempt <= ATTEMPTS && a.block(...SPOT) !== 'air'; attempt++) {
+    await a.mine(...SPOT, wait * attempt)
+    for (let i = 0; i < 50 && a.block(...SPOT) !== 'air'; i++) await sleep(100)
+  }
   await sleep(500)
   const drops = [...bot.w.drops.values()].map((d) => `${d.name}*${d.n}`).sort().join(' ')
-  const seen = { placed, after: a.block(2, 0, 0), drops }
+  const seen = { placed, after: a.block(...SPOT), drops }
   await a.command('gamemode creative')
   // Let the player's surroundings settle so no drop of this case is counted in the next one.
   await sleep(300)
