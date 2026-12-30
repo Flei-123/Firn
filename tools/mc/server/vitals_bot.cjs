@@ -47,6 +47,14 @@ function recorder(client, data, res) {
     respawn: () => rec('respawn', {}),
     entity_effect: (d) => { if (d.entityId === me) rec('effect', { id: d.effectId, amplifier: d.amplifier, duration: d.duration, flags: d.hideParticles }) },
     remove_entity_effect: (d) => { if (d.entityId === me) rec('effectEnd', { id: d.effectId }) },
+    // Modifier order and ids are the server's business; the resulting walking speed is what a player feels.
+    entity_update_attributes: (d) => {
+      if (d.entityId !== me || !res.watchSpeed) return
+      for (const p of d.properties) if ((p.name || p.key) === 'minecraft:generic.movement_speed') {
+        const speed = p.modifiers.reduce((v, m) => v * (1 + m.amount), p.value)
+        rec('speed', { speed: Math.round(speed * 1e5) / 1e5 })
+      }
+    },
     game_state_change: (d) => rec('state', { reason: d.reason, value: d.gameMode }),
     entity_metadata: (d) => {
       if (d.entityId !== me) return
@@ -57,7 +65,8 @@ function recorder(client, data, res) {
     block_change: (d) => res.watchBlocks && rec('block', { x: d.location.x - Math.floor(res.pos.x), y: d.location.y - Math.floor(res.pos.y), z: d.location.z - Math.floor(res.pos.z), state: d.type }),
     block_break_animation: (d) => rec('crack', { stage: d.destroyStage }),
     sound_effect: (d) => {
-      const name = d.sound.data ? d.sound.data.soundName : (soundNames[d.sound.soundId - 1] || {}).name
+      // soundId is the 0 based registry id, the name table counts from 1.
+      const name = d.sound.data ? d.sound.data.soundName : (soundNames[d.sound.soundId + 1] || {}).name
       if (name && name.includes('player')) rec('sound', { name: name.replace('minecraft:', '') })
     },
   }
@@ -72,6 +81,7 @@ function api(client, data, res) {
   const bot = {
     sleep,
     async cmd(text, after = 300) { client.chat('/' + text); await sleep(after) },
+    watch(flag, on) { res[flag] = on },
     async mark(name) { res.current = { name, events: [] }; res.sections.push(res.current) },
     async move(x, y, z, onGround = true, after = 100) {
       res.pos = at(x, y, z)

@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/vitals/effects/effects.fi -- giving, removing and running status effects (vanilla LivingEntity.tickEffects and MobEffect).
+
+import mc.server.sv_state
+import mc.server.ent.ent_table
+import mc.server.vitals.hunger
+import mc.server.vitals.damage
+import mc.server.vitals.damage_kind
+import mc.server.vitals.effects.effect_state
+import mc.server.vitals.effects.effect_fx
+
+export { apply, remove, clear, tick, is_instant, INFINITE }
+
+const INFINITE: i32 = 0 - 1
+// The client's countdown is refreshed this often.
+const RESEND_TICKS: i32 = 600
+const ABSORPTION_PER_LEVEL: i32 = 4
+const HUNGER_EXHAUSTION: f32 = 0.005f
+const REGENERATION_INTERVAL: i32 = 50
+const POISON_INTERVAL: i32 = 25
+const WITHER_INTERVAL: i32 = 40
+
+fn is_instant(effect: i32) -> bool {
+    return effect == effect_state.INSTANT_HEALTH || effect == effect_state.INSTANT_DAMAGE || effect == effect_state.SATURATION
+}
+
+fn changes_speed(effect: i32) -> bool { return effect == effect_state.SPEED || effect == effect_state.SLOWNESS }
+
+fn add_absorption(s: *mut sv_state.Session, levels: i32) {
+    unsafe {
+        var left: f32 = (*s).vit.absorption + (ABSORPTION_PER_LEVEL * levels) as f32
+        if left < 0.0f { left = 0.0f }
+        (*s).vit.absorption = left
+    }
+}
+
+// A stronger level always wins, an equal one only when it lasts longer.
+fn outranks(s: *mut sv_state.Session, effect: i32, level: i32, ticks: i32) -> bool {
+    unsafe {
+        let have: i32 = effect_state.level(&(*s).vit, effect)
+        if have == 0 || level > have { return true }
+        let left: i32 = (*s).vit.effect_ticks[effect as usize]
+        return level == have && left != INFINITE && (ticks == INFINITE || ticks > left)
+    }
+}
+
+// False when the player already has something at least as good. `flags` are the packet's show bits.
+fn apply(srv: *mut sv_state.Server, s: *mut sv_state.Session, effect: i32, ticks: i32, amplifier: i32, flags: i32) -> bool {
+    if ticks == 0 || !outranks(s, effect, amplifier + 1, ticks) { return false }
+    unsafe {
+        let before: i32 = effect_state.level(&(*s).vit, effect)
+        (*s).vit.effect_ticks[effect as usize] = ticks
+        (*s).vit.effect_level[effect as usize] = amplifier + 1
+        if effect == effect_state.ABSORPTION { add_absorption(s, amplifier + 1 - before) }
+    }
+    effect_fx.send_effect(srv, s, effect, amplifier, ticks, flags)
+    if changes_speed(effect) { effect_fx.send_speed(srv, s) }
+    return true
+}
+
+fn remove(srv: *mut sv_state.Server, s: *mut sv_state.Session, effect: i32) -> bool {
+    unsafe {
+        let level: i32 = effect_state.level(&(*s).vit, effect)
+        if level == 0 { return false }
+        (*s).vit.effect_ticks[effect as usize] = 0
+        if effect == effect_state.ABSORPTION { add_absorption(s, 0 - level) }
+    }
+    effect_fx.send_removal(srv, s, effect)
+    if changes_speed(effect) { effect_fx.send_speed(srv, s) }
+    return true
+}
+
+// Number of effects taken away (a milk bucket, /effect clear).
+fn clear(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> i32 {
+    var removed: i32 = 0
+    var effect: i32 = effect_state.SPEED
+    while effect <= effect_state.DARKNESS {
+        if remove(srv, s, effect) { removed = removed + 1 }
+        effect = effect + 1
+    }
+    return removed
+}
+
+fn due(left: i32, base: i32, level: i32) -> bool {
+    let interval: i32 = base >> (level - 1)
+    return interval == 0 || left % interval == 0
+}
+
+fn hurt(srv: *mut sv_state.Server, s: *mut sv_state.Session, kind: i32, amount: f32) {
+    damage.hurt_player(srv, s, kind, amount, 0 as u64 as *mut ent_table.Entity)
+}
+
+// What one tick of an effect does; `left` is the remaining duration that paces it.
+fn act(srv: *mut sv_state.Server, s: *mut sv_state.Session, effect: i32, level: i32, left: i32) {
+    if effect == effect_state.REGENERATION {
+        if due(left, REGENERATION_INTERVAL, level) { hunger.heal(s, 1.0f) }
+    } else if effect == effect_state.POISON {
+        unsafe { if due(left, POISON_INTERVAL, level) && (*s).health > 1.0f { hurt(srv, s, damage_kind.MAGIC, 1.0f) } }
+    } else if effect == effect_state.WITHER {
+        if due(left, WITHER_INTERVAL, level) { hurt(srv, s, damage_kind.WITHER, 1.0f) }
+    } else if effect == effect_state.HUNGER {
+        hunger.add_exhaustion(s, HUNGER_EXHAUSTION * level as f32)
+    } else if effect == effect_state.SATURATION {
+        hunger.eat(s, level, 1.0f)
+    } else if effect == effect_state.INSTANT_HEALTH {
+        hunger.heal(s, (4 << (level - 1)) as f32)
+    } else if effect == effect_state.INSTANT_DAMAGE {
+        hurt(srv, s, damage_kind.MAGIC, (6 << (level - 1)) as f32)
+    }
+}
+
+fn run_one(srv: *mut sv_state.Server, s: *mut sv_state.Session, effect: i32) {
+    unsafe {
+        let left: i32 = (*s).vit.effect_ticks[effect as usize]
+        if left == 0 { return }
+        var pace: i32 = left
+        if left == INFINITE { pace = (*s).vit.age }
+        act(srv, s, effect, (*s).vit.effect_level[effect as usize], pace)
+        // The effect may have killed the player or been replaced while acting.
+        if (*s).vit.effect_ticks[effect as usize] != left || left == INFINITE { return }
+        if left == 1 {
+            remove(srv, s, effect)
+            return
+        }
+        (*s).vit.effect_ticks[effect as usize] = left - 1
+        if (left - 1) % RESEND_TICKS == 0 { effect_fx.send_effect(srv, s, effect, (*s).vit.effect_level[effect as usize] - 1, left - 1, effect_fx.FLAGS_SHOWN) }
+    }
+}
+
+fn tick(srv: *mut sv_state.Server, s: *mut sv_state.Session) {
+    unsafe { (*s).vit.age = (*s).vit.age + 1 }
+    var effect: i32 = effect_state.SPEED
+    while effect <= effect_state.DARKNESS {
+        if damage.is_alive(s) { run_one(srv, s, effect) }
+        effect = effect + 1
+    }
+}
