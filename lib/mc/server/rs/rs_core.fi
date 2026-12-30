@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/rs/rs_core.fi -- the block engine: kinds and their callbacks, block writes, neighbour and shape updates, ticks.
 
 import std.rt
 import mc.mc_bdata
@@ -12,7 +13,7 @@ export {
     PRIO_EXTREMELY_HIGH, PRIO_VERY_HIGH, PRIO_HIGH, PRIO_NORMAL,
     comp_default, rs_new, rs_free, rs_register, rs_kind_of_state, rs_tag_of_state, rs_get, rs_set,
     rs_update_at, rs_update_except, rs_notify, rs_is_conductor, rs_schedule, rs_schedule_fluid, rs_random, rs_unit, rs_block_at, rs_facts_open, rs_break, rs_alias_suffix, rs_block_name_ends, rs_block_without_suffix, rs_pending, rs_will_tick_this_tick,
-    rs_run_ticks, rs_signal, rs_direct_signal, rs_direct_signal_to, rs_best_neighbor_signal, rs_has_neighbor_signal,
+    rs_run_ticks,
     rs_comp_at, rs_alias, rs_shape_update, rs_use, rs_same_block, block_default_state, rs_register_family, rs_family_alias,
     REPLACE_DEFAULT, REPLACE_NO, REPLACE_YES, AuxEntry, MAX_AUX,
 }
@@ -65,6 +66,9 @@ struct Comp {
     // Vanilla setPlacedBy: the second half of doors, beds and tall plants.
     placed_by: fn(*mut Rs, i32, i32, i32, i32),
     shape: fn(*mut Rs, i32, i32, i32, i32, i32),
+    // Which neighbour changes make the state look again whether it survives (rs_watch), and vanilla's delay before it breaks.
+    watch: fn(*mut Rs, i32) -> i32,
+    break_delay: i32,
     random_tick: fn(*mut Rs, i32, i32, i32, i32),
 }
 
@@ -114,6 +118,7 @@ fn nop_place(rs: *mut Rs, s: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return s }
 fn nop_survives(rs: *mut Rs, x: i32, y: i32, z: i32, s: i32) -> bool { return true }
 fn nop_replaceable(rs: *mut Rs, s: i32, c: *mut pl_ctx.PlaceCtx) -> i32 { return REPLACE_DEFAULT }
 fn nop_shape(rs: *mut Rs, x: i32, y: i32, z: i32, s: i32, d: i32) {}
+fn nop_watch(rs: *mut Rs, s: i32) -> i32 { return 0 }
 fn nop_shapes(rs: *mut Rs, x: i32, y: i32, z: i32) {}
 fn nop_get(ctx: u64, x: i32, y: i32, z: i32) -> i32 { return 0 }
 fn nop_set(ctx: u64, x: i32, y: i32, z: i32, s: i32) {}
@@ -123,7 +128,7 @@ fn nop_event(ctx: u64, id: i32, x: i32, y: i32, z: i32, data: i32) {}
 fn comp_default(tag: i32) -> Comp {
     return Comp { tag: tag, conductor: false, source: false, neighbor_changed: nop_cb, tick: nop_cb, signal: nop_sig, direct: nop_sig,
         use_block: nop_use, placed: nop_cb, removed: nop_cb, place_state: nop_place, survives: nop_survives,
-        replaceable: nop_replaceable, placed_by: nop_cb, shape: nop_shape, random_tick: nop_cb }
+        replaceable: nop_replaceable, placed_by: nop_cb, shape: nop_shape, watch: nop_watch, break_delay: 0, random_tick: nop_cb }
 }
 
 fn rs_new(reg: mc_registry.Registry) -> Rs {
@@ -307,6 +312,28 @@ fn rs_update_except(rs: *mut Rs, x: i32, y: i32, z: i32, skip: i32) {
     }
 }
 
+fn held(rs: *mut Rs, x: i32, y: i32, z: i32, state: i32, k: i32) -> bool {
+    unsafe {
+        let f: fn(*mut Rs, i32, i32, i32, i32) -> bool = (*rs).comps[k as usize].survives
+        return f(rs, x, y, z, state)
+    }
+}
+
+// A block whose support changed: breaks now (true) or schedules the tick that breaks it.
+fn broke_unheld(rs: *mut Rs, x: i32, y: i32, z: i32, state: i32, k: i32, from: i32) -> bool {
+    unsafe {
+        let watch: fn(*mut Rs, i32) -> i32 = (*rs).comps[k as usize].watch
+        if (watch(rs, state) & (1 << from)) == 0 || held(rs, x, y, z, state, k) { return false }
+        let delay: i32 = (*rs).comps[k as usize].break_delay
+        if delay > 0 {
+            rs_schedule(rs, x, y, z, k, delay, PRIO_NORMAL)
+            return false
+        }
+        rs_break(rs, x, y, z, true)
+        return true
+    }
+}
+
 fn rs_shape_update(rs: *mut Rs, x: i32, y: i32, z: i32) {
     unsafe {
         var i: i32 = 0
@@ -323,9 +350,10 @@ fn rs_shape_update(rs: *mut Rs, x: i32, y: i32, z: i32) {
             let nz: i32 = z + rs_dir.dir_dz(d)
             let s: i32 = rs_get(rs, nx, ny, nz)
             let k: i32 = rs_kind_of_state(rs, s)
-            if k >= 0 {
+            let from: i32 = rs_dir.dir_opposite(d)
+            if k >= 0 && !broke_unheld(rs, nx, ny, nz, s, k, from) {
                 let f: fn(*mut Rs, i32, i32, i32, i32, i32) = (*rs).comps[k as usize].shape
-                f(rs, nx, ny, nz, s, rs_dir.dir_opposite(d))
+                f(rs, nx, ny, nz, s, from)
             }
             let wet: fn(*mut Rs, i32, i32, i32, i32, i32) = (*rs).fluid_shape
             wet(rs, nx, ny, nz, s, rs_dir.dir_opposite(d))
@@ -392,16 +420,24 @@ fn run_fluid_ticks(rs: *mut Rs) {
     }
 }
 
+fn run_tick(rs: *mut Rs, t: *mut tick_sched.Tick, state: i32) {
+    unsafe {
+        if (*rs).comps[(*t).kind as usize].break_delay > 0 && !held(rs, (*t).x, (*t).y, (*t).z, state, (*t).kind) {
+            rs_break(rs, (*t).x, (*t).y, (*t).z, true)
+            return
+        }
+        let f: fn(*mut Rs, i32, i32, i32, i32) = (*rs).comps[(*t).kind as usize].tick
+        f(rs, (*t).x, (*t).y, (*t).z, state)
+    }
+}
+
 fn rs_run_ticks(rs: *mut Rs) {
     unsafe {
         var t: tick_sched.Tick = tick_sched.Tick { x: 0, y: 0, z: 0, kind: 0 }
         tick_sched.sched_begin(&(*rs).sched)
         while tick_sched.sched_next(&(*rs).sched, &t) {
             let s: i32 = rs_get(rs, t.x, t.y, t.z)
-            if rs_kind_of_state(rs, s) == t.kind {
-                let f: fn(*mut Rs, i32, i32, i32, i32) = (*rs).comps[t.kind as usize].tick
-                f(rs, t.x, t.y, t.z, s)
-            }
+            if rs_kind_of_state(rs, s) == t.kind { run_tick(rs, &t, s) }
         }
         run_fluid_ticks(rs)
     }
@@ -417,65 +453,6 @@ fn rs_break(rs: *mut Rs, x: i32, y: i32, z: i32, drops: bool) {
         let leave: fn(*mut Rs, i32) -> i32 = (*rs).fluid_left
         rs_set(rs, x, y, z, leave(rs, s), 3)
     }
-}
-
-fn rs_direct_signal(rs: *mut Rs, x: i32, y: i32, z: i32, dir: i32) -> i32 {
-    unsafe {
-        let s: i32 = rs_get(rs, x, y, z)
-        let k: i32 = rs_kind_of_state(rs, s)
-        if k < 0 { return 0 }
-        let f: fn(*mut Rs, i32, i32, i32, i32, i32) -> i32 = (*rs).comps[k as usize].direct
-        return f(rs, x, y, z, s, dir)
-    }
-}
-
-fn rs_direct_signal_to(rs: *mut Rs, x: i32, y: i32, z: i32) -> i32 {
-    var m: i32 = 0
-    var d: i32 = 0
-    while d < 6 && m < 15 {
-        let v: i32 = rs_direct_signal(rs, x + rs_dir.dir_dx(d), y + rs_dir.dir_dy(d), z + rs_dir.dir_dz(d), d)
-        if v > m { m = v }
-        d = d + 1
-    }
-    return m
-}
-
-fn rs_signal(rs: *mut Rs, x: i32, y: i32, z: i32, dir: i32) -> i32 {
-    unsafe {
-        let s: i32 = rs_get(rs, x, y, z)
-        let k: i32 = rs_kind_of_state(rs, s)
-        var i: i32 = 0
-        if k >= 0 {
-            let f: fn(*mut Rs, i32, i32, i32, i32, i32) -> i32 = (*rs).comps[k as usize].signal
-            i = f(rs, x, y, z, s, dir)
-        }
-        if rs_is_conductor(rs, s) {
-            let j: i32 = rs_direct_signal_to(rs, x, y, z)
-            if j > i { i = j }
-        }
-        return i
-    }
-}
-
-fn rs_best_neighbor_signal(rs: *mut Rs, x: i32, y: i32, z: i32) -> i32 {
-    var m: i32 = 0
-    var d: i32 = 0
-    while d < 6 {
-        let v: i32 = rs_signal(rs, x + rs_dir.dir_dx(d), y + rs_dir.dir_dy(d), z + rs_dir.dir_dz(d), d)
-        if v >= 15 { return 15 }
-        if v > m { m = v }
-        d = d + 1
-    }
-    return m
-}
-
-fn rs_has_neighbor_signal(rs: *mut Rs, x: i32, y: i32, z: i32) -> bool {
-    var d: i32 = 0
-    while d < 6 {
-        if rs_signal(rs, x + rs_dir.dir_dx(d), y + rs_dir.dir_dy(d), z + rs_dir.dir_dz(d), d) > 0 { return true }
-        d = d + 1
-    }
-    return false
 }
 
 fn rs_use(rs: *mut Rs, x: i32, y: i32, z: i32) -> bool {

@@ -10,8 +10,18 @@ const load = (f) => JSON.parse(fs.readFileSync(f, 'utf8'))
 
 const normal = (state) => state.replace(RANDOM_AGE, '$1[age=*')
 
-function cellText(states) {
-  return Object.keys(states).sort().map((k) => `${k}:${normal(states[k])}`).join(' ')
+// Loot that is a matter of chance.
+const CHANCE_DROPS = [[/leaves$/, /./], [/(grass|fern)$/, /^wheat_seeds$/]]
+
+function dropText(result) {
+  const chance = CHANCE_DROPS.filter(([item]) => item.test(result.item)).map(([, drop]) => drop)
+  const drops = (result.drops || []).filter((d) => !chance.some((pattern) => pattern.test(d)))
+  return drops.length ? ` drops:${drops.join(',')}` : ''
+}
+
+function cellText(result) {
+  const states = result ? result.states : {}
+  return Object.keys(states).sort().map((k) => `${k}:${normal(states[k])}`).join(' ') + (result ? dropText(result) : '')
 }
 
 const [file, refFile, mode] = process.argv.slice(2)
@@ -20,7 +30,8 @@ let bad = 0
 const fail = (text) => { bad++; console.log('  FAIL  ' + text) }
 
 if (run.errors.length) fail('bot errors: ' + run.errors.slice(0, 3).join(' | '))
-const placed = run.results.filter((r) => Object.keys(r.states).length > 0).length
+const changed = (r) => Object.keys(r.states).length > 0 || (r.drops || []).length > 0
+const placed = run.results.filter(changed).length
 if (!run.results.length || placed < run.results.length * MIN_PLACED) fail(`only ${placed} of ${run.results.length} cases changed blocks`)
 
 if (refFile && refFile !== '-') {
@@ -28,8 +39,8 @@ if (refFile && refFile !== '-') {
   if (ref.results.length !== run.results.length) fail('case lists differ')
   const wrong = []
   ref.results.forEach((r, i) => {
-    const got = cellText(run.results[i] ? run.results[i].states : {})
-    const want = cellText(r.states)
+    const got = cellText(run.results[i])
+    const want = cellText(r)
     if (got !== want) wrong.push({ r, got, want })
   })
   if (wrong.length) {
@@ -44,7 +55,7 @@ if (refFile && refFile !== '-') {
   const copy = JSON.parse(JSON.stringify(run.results))
   const victim = copy.find((r) => Object.keys(r.states).length > 0)
   if (victim) victim.states[Object.keys(victim.states)[0]] = 'bedrock'
-  if (copy.some((r, i) => cellText(r.states) !== cellText(run.results[i].states))) fail('falsified state detected')
+  if (copy.some((r, i) => cellText(r) !== cellText(run.results[i]))) fail('falsified state detected')
 } else if (!bad) {
   console.log(`  ok    ${run.results.length} cases, ${placed} changed blocks`)
 }

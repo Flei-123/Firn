@@ -9,11 +9,15 @@ const { describe } = require('./rs_bot_common.cjs')
 // A loaded server can take seconds per tick.
 const SYNC_TIMEOUT_MS = 120000
 const MAX_HOP = 8
+const ITEM_ENTITY = data.entitiesByName.item.id
+// Metadata index of the stack an item entity carries.
+const ITEM_STACK_KEY = 8
 
 class PlaceBot {
   constructor(host, port, username, errors) {
     this.errors = errors
     this.world = new Map()
+    this.drops = new Map()
     this.here = null
     this.seq = 0
     this.eid = 0
@@ -30,6 +34,8 @@ class PlaceBot {
     if (name === 'login') this.eid = d.entityId
     else if (name === 'position') this.teleported(d)
     else if (name === 'acknowledge_player_digging') { if (this.waiting && d.sequenceId >= this.waiting.seq) this.waiting.done() }
+    else if (name === 'spawn_entity' && d.type === ITEM_ENTITY) this.drops.set(d.entityId, { x: d.x, z: d.z, item: null })
+    else if (name === 'entity_metadata') this.stackSeen(d)
     else if (name === 'block_change') this.record(d.location.x, d.location.y, d.location.z, d.type)
     else if (name === 'multi_block_change') this.recordSection(d)
   }
@@ -41,6 +47,13 @@ class PlaceBot {
     this.here = { x: d.x, y: d.y, z: d.z }
     this.client.write('abilities', { flags: 2 })
     this.onJoin(this.here)
+  }
+
+  stackSeen(d) {
+    const drop = this.drops.get(d.entityId)
+    if (!drop) return
+    const stack = d.metadata.find((m) => m.key === ITEM_STACK_KEY)
+    if (stack && stack.value.itemId !== undefined) drop.item = data.items[stack.value.itemId].name
   }
 
   record(x, y, z, state) { this.world.set(`${x},${y},${z}`, describe(state)) }
@@ -89,6 +102,8 @@ class PlaceBot {
       this.hold(2, step.item)
       await this.turn(0, 90)
       this.client.write('use_item', { hand: 0, sequence: ++this.seq })
+    } else if (step.kind === 'wait') {
+      for (let i = 0; i < step.ticks; i++) await this.tick()
     } else {
       this.client.write('entity_action', { entityId: this.eid, actionId: step.on ? 0 : 1, jumpBoost: 0 })
     }

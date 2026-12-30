@@ -4,7 +4,8 @@
 const path = require('path')
 const root = process.env.MCBOT_MODULES || '/root/firn/tools/mcserver/node_modules'
 const data = require(path.join(root, 'minecraft-data'))('1.20.1')
-const { buildCases } = require('./place_cases.cjs')
+// The "support" gate walks the same grid with its own cases.
+const { buildCases } = require(process.env.PLACE_CASES || './place_cases.cjs')
 const { PlaceBot } = require('./place_bot.cjs')
 
 const SPACING = 4
@@ -39,6 +40,16 @@ function untouched(y, state) {
   return state === 'air'
 }
 
+// What dropped inside the cell, as sorted "item" names.
+function dropsOf(bot, i) {
+  const cell = cellOf(i)
+  const names = []
+  for (const drop of bot.drops.values()) {
+    if (drop.item && drop.x >= cell.x - 1 && drop.x < cell.x + 3 && drop.z >= cell.z - 1 && drop.z < cell.z + 3) names.push(drop.item)
+  }
+  return [...new Set(names)].sort()
+}
+
 function statesOf(world, i) {
   const cell = cellOf(i)
   const out = {}
@@ -66,7 +77,7 @@ async function playCase(bot, i) {
 async function playRun(bot, from, to, results) {
   for (let i = from; i < to; i++) await playCase(bot, i)
   for (let i = 0; i < SETTLE_TICKS; i++) await bot.tick()
-  for (let i = from; i < to; i++) results[i] = { item: cases[i].item, scene: cases[i].scene, cell: cellOf(i), states: statesOf(bot.world, i) }
+  for (let i = from; i < to; i++) results[i] = { item: cases[i].item, scene: cases[i].scene, cell: cellOf(i), states: statesOf(bot.world, i), drops: dropsOf(bot, i) }
 }
 
 async function run() {
