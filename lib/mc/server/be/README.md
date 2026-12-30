@@ -7,5 +7,7 @@ Block entities with slots: position -> record (`be_kind.fi`: which blocks, `be_s
 - `be_persist.fi`: `<world dir>/firn_be.nbt`, written with the world save.
 - `drops.fi`: contents spill when the block goes away.
 - `be_tick.fi`, `furnace.fi`: the per tick work.
+- `fill_level.fi`: comparator output of a container; offered to `rs/`, which does not read it yet.
 
-Callers: `menu/` (windows), `sv_block_kinds.fi` (block hooks), `sv_persist.fi` (save). Gates: `tools/mc/server/box_run.sh`.
+Callers: `menu/` (windows), `sv_block_kinds.fi` (block hooks), `sv_persist.fi` (save). Gates: `tools/mc/server/box_run.sh`,
+`tools/mc/server/box_persist_run.sh` (restart).

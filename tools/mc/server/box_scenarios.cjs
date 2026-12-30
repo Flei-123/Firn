@@ -119,8 +119,15 @@ async function others(a, out) {
   }
 }
 
+// Whether the player picked up spilled stacks of the broken box is down to chance, so later scenarios start from a fresh inventory.
+async function restock(a) {
+  for (let slot = 9; slot <= 45; slot++) await a.give(slot, null, 0)
+  await prepare(a)
+}
+
 // Furnace window: 0 input, 1 fuel, 2 output, 3..29 main, 30..38 hotbar.
 async function furnace(a, bot, out) {
+  await restock(a)
   await a.give(10, 'iron_ore', 3)
   await a.give(11, 'coal', 4)
   await place(a, 'furnace', -2, 0)

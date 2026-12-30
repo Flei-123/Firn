@@ -36,6 +36,7 @@ enforce-secure-profile=false
 white-list=false
 enforce-whitelist=false
 spawn-monsters=false
+difficulty=peaceful
 spawn-animals=false
 spawn-npcs=false
 generate-structures=false
@@ -43,16 +44,19 @@ gamemode=creative
 PROPS
 cp "$W/vanilla/server.properties" "$W/firn/server.properties"
 echo "eula=true" > "$W/vanilla/eula.txt"
-# The mining cases switch the game mode, so the vanilla server must know the bot as an operator.
+# The mining cases switch the game mode, so both servers must know the bot as an operator.
 python3 -I -c 'import hashlib,uuid,json
 b=bytearray(hashlib.md5(b"OfflinePlayer:BoxBot").digest());b[6]=(b[6]&15)|0x30;b[8]=(b[8]&0x3f)|0x80
 print(json.dumps([{"uuid":str(uuid.UUID(bytes=bytes(b))),"name":"BoxBot","level":4,"bypassesPlayerLimit":False}]))' > "$W/vanilla/ops.json"
+cp "$W/vanilla/ops.json" "$W/firn/ops.json"
 mkfifo "$W/vanilla/in" "$W/firn/in"; exec 3<>"$W/vanilla/in" 4<>"$W/firn/in"
 ( cd "$W/vanilla" && exec "$JAVA" -Xmx1G -jar "$JAR" --nogui < "$W/vanilla/in" > server.out 2>&1 ) &
 VPID=$!
 $FIRNC -o "$W/mcsrv" $MAIN 2>"$W/err" || { echo "  FAIL  compile $MAIN"; head -5 "$W/err"; exit 1; }
 for i in $(seq 1 120); do grep -aq 'Done (' "$W/vanilla/server.out" 2>/dev/null && break; sleep 1; done
 grep -aq 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did not start"; exit 1; }
+node "$BOT" 127.0.0.1 "$VPORT" > "$W/vanilla.json" 2>"$W/vbot.err"
+# Started only now: the tick limit of the Firn server must not run out while vanilla is still busy.
 if [ $BOX_PROTOCOL = 763 ]; then
   "$W/mcsrv" --port "$FPORT" --mode 1 --ticks 12000 > "$W/f.out" 2>&1 &
 else
@@ -60,8 +64,8 @@ else
 fi
 FPID=$!
 sleep 2
-node "$BOT" 127.0.0.1 "$VPORT" > "$W/vanilla.json" 2>"$W/vbot.err"
 node "$BOT" 127.0.0.1 "$FPORT" > "$W/firn.json" 2>"$W/fbot.err"
+[ $BOX_PROTOCOL = 777 ] && [ -z "${BOX_BOT:-}" ] && echo "  note  survival drops are not compared on 777"
 echo "vanilla:"; node "$TOOLS/check_box.cjs" "$W/vanilla.json" || ERR=1
 echo "firn vs vanilla:"; node "$TOOLS/check_box.cjs" "$W/firn.json" "$W/vanilla.json" || ERR=1
 echo "negative control (wrong expectation must fail):"
