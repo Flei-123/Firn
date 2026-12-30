@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/prop/shrink.fi -- makes a failing choice sequence as small as it can.
+//
+// "Smaller" is shortlex: fewer choices, else lower ones. The oracle only takes
+// a candidate over into `best` when it still fails AND is smaller, so every
+// pass terminates.
+import std.vec
+
+export { Search, prop_smaller, prop_minimize }
+
+struct Search {
+    best: Vec[u64], // the smallest failing choices so far
+    body: fn(), // one input: generate, then call
+    attempt: fn(u64, u64) -> bool, // (search, *Vec[u64] candidate)
+    signature: u64, // which failure is being shrunk
+    seed: u64,
+    runs: u64,
+    deadline: i64, // monotonic microseconds
+}
+
+// Distance between two elements the pair passes look across.
+const REACH: usize = 8
+
+fn prop_smaller(a: *mut Vec[u64], b: *mut Vec[u64]) -> bool {
+    unsafe {
+        if (*a).len() != (*b).len() {
+            return (*a).len() < (*b).len()
+        }
+        var i: usize = 0
+        while i < (*a).len() {
+            if (*a)[i] != (*b)[i] {
+                return (*a)[i] < (*b)[i]
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+fn try_candidate(s: *mut Search, candidate: *mut Vec[u64]) -> bool {
+    unsafe {
+        let attempt: fn(u64, u64) -> bool = (*s).attempt
+        return attempt(s as u64, candidate as u64)
+    }
+}
+
+fn size_of(s: *mut Search) -> usize {
+    unsafe {
+        return (*s).best.len()
+    }
+}
+
+fn at(s: *mut Search, i: usize) -> u64 {
+    unsafe {
+        return (*s).best[i]
+    }
+}
+
+// `best` without the `count` choices from `start` on.
+fn without(s: *mut Search, start: usize, count: usize) -> Vec[u64] {
+    var out: Vec[u64] = vec_new[u64]()
+    var i: usize = 0
+    while i < size_of(s) {
+        if i < start || i >= start + count {
+            vec_push[u64](&out, at(s, i))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// `best` with the choices at `i` and `j` replaced.
+fn with_two(s: *mut Search, i: usize, a: u64, j: usize, b: u64) -> Vec[u64] {
+    var out: Vec[u64] = without(s, 0, 0)
+    vec_set[u64](&out, i, a)
+    vec_set[u64](&out, j, b)
+    return out
+}
+
+fn try_pair(s: *mut Search, i: usize, a: u64, j: usize, b: u64) -> bool {
+    var candidate: Vec[u64] = with_two(s, i, a, j, b)
+    let better: bool = try_candidate(s, &candidate)
+    vec_free[u64](&candidate)
+    return better
+}
+
+fn delete_blocks(s: *mut Search, count: usize) -> bool {
+    var progress: bool = false
+    var end: usize = size_of(s)
+    while end >= count {
+        var candidate: Vec[u64] = without(s, end - count, count)
+        if try_candidate(s, &candidate) {
+            progress = true
+            if end > size_of(s) {
+                end = size_of(s)
+            }
+        } else {
+            end = end - 1
+        }
+        vec_free[u64](&candidate)
+    }
+    return progress
+}
+
+fn zero_blocks(s: *mut Search, count: usize) -> bool {
+    var progress: bool = false
+    var start: usize = 0
+    while start + count <= size_of(s) {
+        var candidate: Vec[u64] = without(s, 0, 0)
+        var i: usize = start
+        while i < start + count {
+            vec_set[u64](&candidate, i, 0)
+            i = i + 1
+        }
+        if try_candidate(s, &candidate) {
+            progress = true
+        }
+        vec_free[u64](&candidate)
+        start = start + count
+    }
+    return progress
+}
+
+// Binary search for the lowest value of the choice at `i` (and at `j`, when the
+// two are equal and only fail together) that still fails.
+fn lower(s: *mut Search, i: usize, j: usize) -> bool {
+    let start: u64 = at(s, i)
+    if start == 0 {
+        return false
+    }
+    if try_pair(s, i, 0, j, 0) {
+        return true
+    }
+    var passes: u64 = 0
+    var fails: u64 = start
+    while passes + 1 < fails && i < size_of(s) && j < size_of(s) {
+        let middle: u64 = passes + (fails - passes) / 2
+        if try_pair(s, i, middle, j, middle) {
+            fails = middle
+        } else {
+            passes = middle
+        }
+    }
+    return fails < start
+}
+
+fn lower_each(s: *mut Search) -> bool {
+    var progress: bool = false
+    var i: usize = 0
+    while i < size_of(s) {
+        if lower(s, i, i) {
+            progress = true
+        }
+        i = i + 1
+    }
+    return progress
+}
+
+// Two choices a failure ties together (equal values, a sum) cannot be lowered
+// one by one: lower equal ones together, move all or all but one into the other.
+// The generator clamps what grows past its range.
+fn join_pair(s: *mut Search, i: usize, j: usize) -> bool {
+    let a: u64 = at(s, i)
+    let b: u64 = at(s, j)
+    if a == 0 {
+        return false
+    }
+    if a == b {
+        return lower(s, i, j)
+    }
+    if b > 18446744073709551615 - a {
+        return false
+    }
+    return try_pair(s, i, 0, j, a + b) || (a > 1 && try_pair(s, i, 1, j, a + b - 1)) ||
+    shift(s, i, j)
+}
+
+// Binary search for the most that can move from `i` to `j`: a failing sum is
+// minimal only when the second value is as large as its range allows.
+fn shift(s: *mut Search, i: usize, j: usize) -> bool {
+    let a: u64 = at(s, i)
+    let b: u64 = at(s, j)
+    var moved: u64 = 0
+    var too_far: u64 = a
+    while moved + 1 < too_far && j < size_of(s) {
+        let middle: u64 = moved + (too_far - moved) / 2
+        if try_pair(s, i, a - middle, j, b + middle) {
+            moved = middle
+        } else {
+            too_far = middle
+        }
+    }
+    return moved > 0
+}
+
+fn join_pairs(s: *mut Search) -> bool {
+    var progress: bool = false
+    var i: usize = 0
+    while i < size_of(s) {
+        var j: usize = i + 1
+        while j <= i + REACH && j < size_of(s) {
+            if join_pair(s, i, j) {
+                progress = true
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return progress
+}
+
+fn delete_pass(s: *mut Search) -> bool {
+    var progress: bool = false
+    var count: usize = 32
+    while count > 8 {
+        progress = delete_blocks(s, count) || progress
+        count = count / 2
+    }
+    while count > 0 {
+        progress = delete_blocks(s, count) || progress
+        count = count - 1
+    }
+    return progress
+}
+
+// Runs every pass until none finds anything smaller.
+fn prop_minimize(s: *mut Search) {
+    var progress: bool = true
+    while progress {
+        progress = delete_pass(s)
+        progress = zero_blocks(s, 8) || progress
+        progress = zero_blocks(s, 4) || progress
+        progress = zero_blocks(s, 2) || progress
+        progress = lower_each(s) || progress
+        progress = join_pairs(s) || progress
+    }
+}

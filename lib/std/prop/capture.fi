@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/prop/capture.fi -- what a failing child said, and which failure it is.
+import std.io
+import std.rt
+import std.hash
+
+export { prop_capture, prop_reason, prop_signature, prop_add, prop_text_at }
+
+const SYS_READ: i64 = 0
+const SIGNAL_ALARM: u64 = 14
+const OUTPUT_CAP: usize = 8192
+
+static mut output: [u8; 8192] = [0 as u8; 8192]
+static mut output_len: usize = 0
+
+fn output_address() -> u64 {
+    return (&output[0]) as u64
+}
+
+// Keeps the first OUTPUT_CAP bytes of a child and drains the rest so the child never blocks.
+#[allow_escape]
+fn prop_capture(fd: i64) {
+    var scrap: [u8; 512] = [0 as u8; 512]
+    output_len = 0
+    while true {
+        var at: u64 = output_address() + output_len as u64
+        var space: usize = OUTPUT_CAP - output_len
+        if space == 0 {
+            at = (&scrap[0]) as u64
+            space = 512
+        }
+        let n: i64 = syscall(SYS_READ, fd, at as i64, space as i64, 0, 0, 0)
+        if n <= 0 {
+            return
+        }
+        if output_len < OUTPUT_CAP {
+            output_len = output_len + n as usize
+        }
+    }
+}
+
+fn prop_add(f: io.Fmt, s: str) -> io.Fmt {
+    return io.fmt_text(f, s.p as u64, s.n)
+}
+
+// ----------------------------------------------------------------- the reason
+fn byte_at(i: usize) -> u8 {
+    return rt.ld8(output_address(), i)
+}
+
+fn line_end(start: usize) -> usize {
+    var i: usize = start
+    while i < output_len && byte_at(i) != 10 {
+        i = i + 1
+    }
+    return i
+}
+
+fn starts_with(start: usize, end: usize, word: str) -> bool {
+    if end - start < word.n {
+        return false
+    }
+    return rt.mem_eq(output_address() + start as u64, word.p as u64, word.n)
+}
+
+fn prop_text_at(p: u64, n: usize) -> str {
+    return io.fmt_string(io.fmt_text(io.fmt_new(), p, n))
+}
+
+// The panic or assert line of the output, else the last line that is no frame
+// of the call stack; empty when the child said nothing.
+fn failure_line() -> str {
+    var start: usize = 0
+    var last_start: usize = 0
+    var last_end: usize = 0
+    while start < output_len {
+        let end: usize = line_end(start)
+        if starts_with(start, end, "panic") || starts_with(start, end, "assert") ||
+        starts_with(start, end, "fail") {
+            return prop_text_at(output_address() + start as u64, end - start)
+        }
+        if end > start && !starts_with(start, end, "  at ") {
+            last_start = start
+            last_end = end
+        }
+        start = end + 1
+    }
+    return prop_text_at(output_address() + last_start as u64, last_end - last_start)
+}
+
+fn prop_reason(status: u64) -> str {
+    let signal: u64 = status & 127
+    if signal == SIGNAL_ALARM {
+        return "time limit exceeded"
+    }
+    let line: str = failure_line()
+    if line.n > 0 {
+        return line
+    }
+    if signal != 0 {
+        return io.fmt_string(io.fmt_u64(prop_add(io.fmt_new(), "killed by signal "), signal))
+    }
+    return io.fmt_string(io.fmt_u64(prop_add(io.fmt_new(), "exit code "), status >> 8))
+}
+
+// The end of the word that starts at `start`: panics list values behind the place.
+fn word_end(line: str, start: usize) -> usize {
+    var i: usize = start
+    while i < line.n && rt.ld8(line.p as u64, i) != 32 {
+        i = i + 1
+    }
+    return i
+}
+
+// Where the " at file:line:col" of a message begins, else its length.
+fn location_at(line: str) -> usize {
+    var i: usize = line.n
+    while i >= 4 {
+        i = i - 1
+        if rt.mem_eq(line.p as u64 + (i - 3) as u64, " at ".p as u64, 4) {
+            return i - 3
+        }
+    }
+    return line.n
+}
+
+// Which failure this is: the message without its numbers and quoted values,
+// plus the place. Shrinking must not wander off to a different bug.
+fn prop_signature(status: u64) -> u64 {
+    let line: str = prop_reason(status)
+    let place: usize = location_at(line)
+    var h: u64 = hash.hash_mix64(status)
+    var quoted: bool = false
+    var i: usize = 0
+    while i < place {
+        let c: u8 = rt.ld8(line.p as u64, i)
+        if c == 34 {
+            quoted = !quoted
+        } else if !quoted && c != 45 && (c < 48 || c > 57) {
+            h = hash.fnv1a64_more(h, line.p as u64 + i as u64, 1)
+        }
+        i = i + 1
+    }
+    if place == line.n {
+        return h
+    }
+    let start: usize = place + 4
+    return hash.fnv1a64_more(h, line.p as u64 + start as u64, word_end(line, start) - start)
+}

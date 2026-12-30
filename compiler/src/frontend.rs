@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::ast::{ExprId, FnDecl, Program};
+use crate::ast::{ExprId, Program};
 use crate::diag::Diags;
 use crate::fir::Module;
 use crate::fx::HashMap;
@@ -139,10 +139,10 @@ fn append(prog: &mut Program, dg: &mut Diags, name: &str, text: &str) {
 /// ROUND 94: `--test` -- the runner becomes the entry point: the runtime half
 /// (`lib/test/runner.fi`, embedded) plus one `main` that names every `#[test]` function.
 fn add_test_runner(input: &Input, prog: &mut Program, dg: &mut Diags) -> Step<()> {
-    let found = crate::testrun::tests_of(prog);
-    if found.is_empty() {
-        driver_error!("no '#[test]' function in '{}' -- nothing to run", input.path.display());
-        return Err(Stop::Exit(2));
+    let settings = &input.opts.property;
+    // A program tested through its contracts keeps its own `main` out of the test binary.
+    if settings.contracts {
+        prog.funcs.retain(|f| f.name != "main");
     }
     if let Some(m) = prog.funcs.iter().find(|f| f.name == "main") {
         // Two entry points would be a linker error a hundred lines further down, with no mention
@@ -153,16 +153,35 @@ fn add_test_runner(input: &Input, prog: &mut Program, dg: &mut Diags) -> Step<()
         );
         return Err(Stop::Errors);
     }
-    // Only cases with the right signature: the type checker reports a wrong one, and a call to it
-    // would be a SECOND error about generated text the programmer never wrote.
-    let callable = |f: &&FnDecl| f.params.is_empty() && f.ret.is_none() && f.foreign().is_none();
-    let cases: Vec<&FnDecl> = found.into_iter().filter(callable).collect();
-    let names: Vec<String> = cases.iter().map(|c| dg.file_name(c.span.file).to_string()).collect();
-    let text = crate::testrun::harness(&cases, &names, input.opts.test_format, input.opts.test_limit);
-    let count = cases.len();
+    // Only cases with the right signature reach the runner: the type checker reports a wrong one,
+    // and a call to it would be a SECOND error about generated text the programmer never wrote.
+    let request = crate::proptest::Request {
+        settings,
+        path: input.path,
+        user_files: crate::userfiles::ids(input.files, input.world),
+        limit: input.opts.test_limit,
+    };
+    let has_tests = !crate::testrun::tests_of(prog).is_empty();
+    let plan = match crate::proptest::plan(&request, prog, dg) {
+        Ok(plan) => plan,
+        Err(message) => {
+            driver_error!("{}", message);
+            return Err(Stop::Exit(2));
+        }
+    };
+    stop_on_errors(dg)?;
+    if !has_tests && plan.cases.is_empty() && plan.skipped == 0 {
+        let what = if settings.contracts { "'#[test]' function or contract" } else { "'#[test]' function" };
+        driver_error!("no {} in '{}' -- nothing to run", what, input.path.display());
+        return Err(Stop::Exit(2));
+    }
+    let names: Vec<String> = plan.cases.iter().map(|c| dg.file_name(c.span.file).to_string()).collect();
+    let format = input.opts.test_format;
+    let mut text = crate::testrun::harness(&plan.cases, &names, format, input.opts.test_limit, &plan.setup);
+    text.push_str(&plan.source);
     append(prog, dg, "<test runner>", &text);
     if input.opts.stats {
-        eprintln!("test: {} cases", count);
+        eprintln!("test: {} cases", plan.cases.len());
     }
     Ok(())
 }
