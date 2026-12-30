@@ -47,7 +47,8 @@ thread_local! {
 /// Is there anything to analyse in this program?
 pub(crate) fn are_used() -> bool {
     // `assumes` alone must not count: std carries it, so every program would be analysed.
-    STATE.with(|s| s.borrow().clauses.values().any(|c| !c.trusted))
+    // `--require-needs` counts: a partial check leaves bodies, and with them clauses, out.
+    require::is_required() || STATE.with(|s| s.borrow().clauses.values().any(|c| !c.trusted))
 }
 
 /// Has this function to be lowered even if nothing calls it?

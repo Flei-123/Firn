@@ -18,13 +18,17 @@ pub(crate) fn require() {
     REQUIRED.with(|r| r.set(true));
 }
 
+pub(super) fn is_required() -> bool {
+    REQUIRED.with(Cell::get)
+}
+
 pub(crate) fn set_own_files(ids: impl IntoIterator<Item = u32>) {
     OWN_FILES.with(|f| *f.borrow_mut() = ids.into_iter().collect());
 }
 
 /// `prog` is the parsed program of the one file `file`.
 pub(crate) fn exported(prog: &Program, file: u32, dg: &mut Diags) {
-    if !REQUIRED.with(Cell::get) || !OWN_FILES.with(|f| f.borrow().contains(&file)) {
+    if !is_required() || !OWN_FILES.with(|f| f.borrow().contains(&file)) {
         return;
     }
     let templates = crate::sema_generic::fn_templates_the_file(file);

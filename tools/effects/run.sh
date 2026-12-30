@@ -75,6 +75,23 @@ refused_alike "$D/app.fi" "exported function 'load' has no" --require-needs
 grep -qF "exported function 'pick' has no" "$D/c0" || red "--require-needs misses generic functions"
 grep -qE "function '(kept|private_one)'" "$D/c0" && red "--require-needs asks too much"
 
+# An edit that changes the set of a callee must reach the unchanged caller.
+mkdir "$D/edit"
+printf 'fn work(x: i64) -> i64 { return x + 1 }\n' > "$D/edit/helper.fi"
+printf 'import helper\n\nfn f() -> i64 needs nothing { return helper.work(1) }\n\nfn main() -> i32 { return 0 }\n' > "$D/edit/main.fi"
+recheck() { (cd "$D/edit" && FIRN_CACHE_DIR="$D/cache" "$FIRNC" check main.fi > "$D/msg" 2>&1); }
+recheck && recheck || red "the program does not pass before the edit"
+printf 'import std.io\n\nfn work(x: i64) -> i64 {\n    io.print_line("x")\n    return x + 1\n}\n' > "$D/edit/helper.fi"
+recheck && red "a warm check misses the changed set of a callee"
+grep -qF 'also touches `console`' "$D/msg" || red "the warm check does not name the new resource"
+
+# And the other way round: the state of a program without clauses must not lose
+# the `assumes` of std once a clause appears.
+printf 'import std.env\n\nfn home() -> str { return env.get("HOME") }\n\nfn main() -> i32 { return 0 }\n' > "$D/edit/main.fi"
+recheck && recheck || red "a program without clauses does not pass"
+sed -i 's/-> str {/-> str needs env {/' "$D/edit/main.fi"
+recheck || { red "a clause added to a warm program is judged wrongly"; head -8 "$D/msg"; }
+
 "$FIRNC" --diag=json tests/neg/7930_effects_fs.fi -o "$D/out" > "$D/json" 2>&1
 grep -qF '"text":"needs fs"' "$D/json" || red "--diag=json carries no edit"
 
