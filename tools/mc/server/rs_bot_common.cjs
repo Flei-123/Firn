@@ -67,21 +67,57 @@ function startBot(scenario, opts) {
     const slots = {}
     const steps = []
     const actions = []
+    const here = { x: res.pos.x, y: res.pos.y, z: res.pos.z }
+    const planned = { ...here }
+    const step = (f, after) => steps.push({ f, after: after || 250 })
+    const hold = (n) => {
+      if (!(n in slots)) { slots[n] = Object.keys(slots).length; give(36 + slots[n], n) }
+      return slots[n]
+    }
     const api = {
       put(n, x, y, z, face) {
-        if (!(n in slots)) { slots[n] = Object.keys(slots).length; give(36 + slots[n], n) }
-        steps.push(() => held(slots[n]))
-        steps.push(() => place(x, y, z, face))
+        const slot = hold(n)
+        step(() => held(slot))
+        step(() => place(x, y, z, face))
       },
-      look(yaw, pitch) { steps.push(() => look(yaw, pitch)) },
+      look(yaw, pitch) { step(() => look(yaw, pitch)) },
+      wait(ms) { step(() => {}, ms) },
+      mark(name) { step(() => res.marks.push({ name, t: Date.now() - t0 }), 1) },
+      // Vanilla refuses more than ten blocks per movement packet.
+      moveTo(x, y, z) {
+        const to = { x: res.base.x + x + 0.5, y: res.base.y + y, z: res.base.z + z + 0.5 }
+        const from = { ...planned }
+        const hops = Math.max(1, Math.ceil(Math.hypot(to.x - from.x, to.y - from.y, to.z - from.z) / 6))
+        for (let i = 1; i <= hops; i++) {
+          step(() => {
+            for (const k of ['x', 'y', 'z']) here[k] = from[k] + (to[k] - from[k]) * i / hops
+            client.write('position', { ...here, onGround: true })
+          }, 100)
+        }
+        Object.assign(planned, to)
+        step(() => {})
+      },
+      dig(x, y, z) { step(() => client.write('block_dig', { status: 0, location: { x: res.base.x + x, y: res.base.y + y, z: res.base.z + z }, face: 1, sequence: ++seq })) },
+      // Right click with an item while looking at a point relative to the base block.
+      use(n, x, y, z) {
+        const slot = hold(n)
+        step(() => held(slot), 100)
+        step(() => {
+          const d = [res.base.x + x - here.x, res.base.y + y - here.y - 1.62, res.base.z + z - here.z]
+          const yaw = Math.atan2(-d[0], d[2]) * 180 / Math.PI
+          const pitch = -Math.atan2(d[1], Math.hypot(d[0], d[2])) * 180 / Math.PI
+          client.write('position_look', { ...here, yaw, pitch, onGround: true })
+        }, 100)
+        step(() => client.write('use_item', { hand: 0, sequence: ++seq }))
+      },
       act(markName, n, x, y, z) {
-        if (!(n in slots)) { slots[n] = Object.keys(slots).length; give(36 + slots[n], n) }
-        actions.push(() => { res.marks.push({ name: markName, t: Date.now() - t0 }); held(slots[n]); place(x, y, z, 1) })
+        const slot = hold(n)
+        actions.push(() => { res.marks.push({ name: markName, t: Date.now() - t0 }); held(slot); place(x, y, z, 1) })
       },
     }
     scenario(api)
     let at = 300
-    steps.forEach((f) => { setTimeout(f, at); at += 250 })
+    steps.forEach(({ f, after }) => { setTimeout(f, at); at += after })
     at += 1000
     actions.forEach((f) => { setTimeout(f, at); at += gap })
     setTimeout(finish, at + 500)

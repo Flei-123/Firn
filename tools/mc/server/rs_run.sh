@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# tools/mc/server/rs_run.sh [stage1|stage2] -- redstone vs vanilla 1.20.1: creative bot builds circuits and operates them; block_change sequences and tick timing compared. stage1: lever/wire/lamp/repeater/torch; stage2: buttons/observer/comparator/redstone block.
+# tools/mc/server/rs_run.sh [stage1|stage2|fluid] -- block behaviour vs vanilla 1.20.1: creative bot builds circuits or pours fluids; block_change sequences and tick timing compared. stage1: lever/wire/lamp/repeater/torch; stage2: buttons/observer/comparator/redstone block; fluid: water and lava (spread, slopes, sources, waterlogging, hardening, draining).
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+FIRNC=${FIRNC:-$(ls -d /root/.firn/versions/*/bin/firnc | sort -V | tail -1)}
 export FIRNLIB="$REPO/lib"
 JARS=${MC_JARS:-/root/.w5/jars}
 TOOLS="$REPO/tools/mc/server"
 STAGE=${1:-stage1}
-case "$STAGE" in stage1) BOT=bot_rs.cjs; CHECK=check_rs.cjs ;; stage2) BOT=bot_rs2.cjs; CHECK=check_rs2.cjs ;; *) echo "usage: rs_run.sh [stage1|stage2]"; exit 2 ;; esac
+case "$STAGE" in stage1) BOT=bot_rs.cjs; CHECK=check_rs.cjs ;; stage2) BOT=bot_rs2.cjs; CHECK=check_rs2.cjs ;;
+fluid) BOT=bot_fluid.cjs; CHECK=check_fluid.cjs ;; *) echo "usage: rs_run.sh [stage1|stage2|fluid]"; exit 2 ;; esac
 W=$(mktemp -d)
 VPID=""; FPID=""
 cleanup() { exec 3>&- 2>/dev/null; for p in $VPID $FPID; do kill "$p" 2>/dev/null; done; sleep 1; for p in $VPID $FPID; do kill -9 "$p" 2>/dev/null; done; rm -rf "$W"; }
