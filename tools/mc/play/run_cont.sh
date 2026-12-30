@@ -43,7 +43,7 @@ PROPS
 mkfifo "$W/in"; exec 3<>"$W/in"
 ( cd "$W/srv" && exec "$JAVA" -Xmx1G -Xms256M -jar server.jar nogui < "$W/in" > "$W/server.log" 2>&1 ) &
 SRV_PID=$!
-for i in $(seq 1 180); do grep -q 'Done (' "$W/server.log" 2>/dev/null && break; kill -0 "$SRV_PID" 2>/dev/null || break; sleep 1; done
+for i in $(seq 1 600); do grep -q 'Done (' "$W/server.log" 2>/dev/null && break; kill -0 "$SRV_PID" 2>/dev/null || break; sleep 1; done
 grep -q 'Done (' "$W/server.log" || { tail -10 "$W/server.log"; fail "server did not start"; }
 sleep "${RUN_INV_WARMUP:-0}" # a cold 1.21.11 / 26.1 server answers the first login late
 for gr in "doDaylightCycle false" "doMobSpawning false"; do echo "gamerule $gr" >&3; done
@@ -54,16 +54,18 @@ sleep 2
 export DISPLAY=:$DN
 ERR=0
 # one mcplay run per scenario (MCPLAY_SNEAK_TEST): $1 = player, $2 = block to set next to the player, $3 = force sneaking (0/1), $4 = output file.
-# The script waits for the given stone, right clicks the top face of the block and prints one `sneaktest` line.
+# The script waits for the given stone, right clicks the top face of the block, prints one `sneaktest` line and quits.
+# The stone is given after the blocks are set: a player who holds it has them. CONT_RUN_S only bounds a stuck run.
 run_case() {
-    MCPLAY_AUDIO=0 MCPLAY_CREATIVE=0 MCPLAY_SNEAK_TEST=1 MCPLAY_FORCE_SNEAK=$3 MCPLAY_RUN_S=${CONT_RUN_S:-30} MCPLAY_VIEW=$VIEW MCPLAY_FPS=30 MCPLAY_W=640 MCPLAY_H=360 \
+    MCPLAY_AUDIO=0 MCPLAY_CREATIVE=0 MCPLAY_SNEAK_TEST=1 MCPLAY_FORCE_SNEAK=$3 MCPLAY_RUN_S=${CONT_RUN_S:-150} MCPLAY_VIEW=$VIEW MCPLAY_FPS=30 MCPLAY_W=640 MCPLAY_H=360 \
         timeout 170 "$W/mcplay" 127.0.0.1 "$PORT" "$1" > "$4" 2>&1 &
     PP=$!
     for i in $(seq 1 90); do grep -q "$1 joined the game" "$W/server.log" 2>/dev/null && break; sleep 1; done # r217: wait for the join, not a blind sleep
     sleep 3
-    echo "gamemode survival $1" >&3; echo "give $1 stone 32" >&3
+    echo "gamemode survival $1" >&3
     echo "execute at $1 run setblock ~1 ~ ~ minecraft:$2" >&3
     [ -z "${5:-}" ] || echo "execute at $1 run setblock ~2 ~ ~ minecraft:$5" >&3
+    echo "give $1 stone 32" >&3
     sleep 1
     echo "execute at $1 run item replace block ~1 ~ ~ container.0 with minecraft:dirt 3" >&3
     wait $PP
