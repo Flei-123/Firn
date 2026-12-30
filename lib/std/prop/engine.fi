@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/std/prop/engine.fi -- runs one property: many inputs, then shrinking.
+//
+// Every input runs in a child of its own (`fork`), so a panic, a segfault or a
+// hang ends that input and not the search. The child records its choices in
+// memory shared with this parent.
+import std.io
+import std.rt
+import std.rng
+import std.hash
+import std.vec
+import std.prop.source
+import std.prop.capture
+import std.prop.shrink
+
+export { prop_config, prop_run }
+
+const SYS_WRITE: i64 = 1
+const SYS_CLOSE: i64 = 3
+const SYS_MMAP: i64 = 9
+const SYS_DUP2: i64 = 33
+const SYS_ALARM: i64 = 37
+const SYS_FORK: i64 = 57
+const SYS_WAIT4: i64 = 61
+const SYS_CLOCK: i64 = 228
+const SYS_EXIT_GROUP: i64 = 231
+const SYS_PIPE2: i64 = 293
+const PROT_READ_WRITE: i64 = 3
+const MAP_SHARED_ANONYMOUS: i64 = 33
+const PANIC_EXIT: i64 = 101
+
+const ATTEMPTS_PER_CASE: u64 = 10 // room for inputs `requires` rejects
+const SHRINK_MAX_RUNS: u64 = 4000
+const SHRINK_MAX_MICROS: i64 = 30000000
+
+static mut cfg_seed: u64 = 1
+static mut cfg_cases: u64 = 100
+static mut cfg_limit: u64 = 30
+static mut region: u64 = 0
+
+fn prop_config(seed: u64, cases: u64, limit: u64) {
+    cfg_seed = seed
+    cfg_cases = cases
+    cfg_limit = limit
+}
+
+// ------------------------------------------------------------------ one input
+struct Input {
+    body: fn(),
+    words: u64, // choices to replay
+    count: u64,
+    replay: bool,
+    seed: u64,
+    show: bool,
+}
+
+#[allow_escape]
+fn run_in_child(input: *Input) {
+    unsafe {
+        var generator: rng.Rng = rng.new((*input).seed)
+        source.prop_source_begin((&generator) as u64, (*input).words, (*input).count,
+            (*input).replay, (*input).show)
+        let body: fn() = (*input).body
+        body()
+    }
+    syscall(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0)
+}
+
+// The wait status of the child that ran `input`.
+fn execute(input: *Input) -> u64 {
+    source.prop_source_reset(region)
+    var fds: [i32; 2] = [0 as i32; 2]
+    if syscall(SYS_PIPE2, (&fds[0]) as i64, 0, 0, 0, 0, 0) != 0 {
+        die("property tests: cannot open the channel to the child process")
+    }
+    let child: i64 = syscall(SYS_FORK, 0, 0, 0, 0, 0, 0)
+    if child < 0 {
+        die("property tests: cannot fork, every input needs a process of its own")
+    }
+    if child == 0 {
+        syscall(SYS_CLOSE, fds[0] as i64, 0, 0, 0, 0, 0)
+        syscall(SYS_DUP2, fds[1] as i64, 1, 0, 0, 0, 0)
+        syscall(SYS_DUP2, fds[1] as i64, 2, 0, 0, 0, 0)
+        syscall(SYS_CLOSE, fds[1] as i64, 0, 0, 0, 0, 0)
+        syscall(SYS_ALARM, cfg_limit as i64, 0, 0, 0, 0, 0)
+        run_in_child(input)
+    }
+    syscall(SYS_CLOSE, fds[1] as i64, 0, 0, 0, 0, 0)
+    capture.prop_capture(fds[0] as i64)
+    syscall(SYS_CLOSE, fds[0] as i64, 0, 0, 0, 0, 0)
+    var status: i32 = 0
+    syscall(SYS_WAIT4, child, (&status) as i64, 0, 0, 0, 0)
+    return (status as u32 & 65535) as u64
+}
+
+fn recorded_choices() -> Vec[u64] {
+    var out: Vec[u64] = vec_new[u64]()
+    var i: u64 = 0
+    while i < source.prop_drawn() {
+        vec_push[u64](&out, source.prop_choice(i))
+        i = i + 1
+    }
+    return out
+}
+
+// ------------------------------------------------------------------ reporting
+fn die(message: str) {
+    syscall(SYS_WRITE, 2, message.p as i64, message.n as i64, 0, 0, 0)
+    syscall(SYS_WRITE, 2, "\n".p as i64, 1, 0, 0, 0)
+    syscall(SYS_EXIT_GROUP, PANIC_EXIT, 0, 0, 0, 0, 0)
+}
+
+// A replay reads zeros past the end, so trailing ones are not written.
+fn add_choices(f: io.Fmt, choices: *mut Vec[u64]) -> io.Fmt {
+    var out: io.Fmt = f
+    var i: usize = 0
+    unsafe {
+        var count: usize = (*choices).len()
+        while count > 0 && (*choices)[count - 1] == 0 {
+            count = count - 1
+        }
+        while i < count {
+            if i > 0 {
+                out = capture.prop_add(out, ".")
+            }
+            out = io.fmt_u64(out, (*choices)[i])
+            i = i + 1
+        }
+    }
+    return out
+}
+
+struct Failure {
+    name: str,
+    command: str, // `firnc --test <file>`
+    attempt: u64, // which random input failed first; 0 for a replay
+    runs: u64,
+}
+
+// One line, the reason last: the runner reports the first line of a failed
+// case and reads the position from its end.
+fn report(failure: &Failure, choices: *mut Vec[u64], status: u64) {
+    var f: io.Fmt = capture.prop_add(io.fmt_new(), "property failed: ")
+    f = io.fmt_text(f, source.prop_shown_ptr(), source.prop_shown_len())
+    if failure.attempt > 0 {
+        f = capture.prop_add(f, " | seed ")
+        f = io.fmt_u64(f, cfg_seed)
+        f = capture.prop_add(f, ", input ")
+        f = io.fmt_u64(f, failure.attempt)
+        f = capture.prop_add(f, ", shrunk in ")
+        f = io.fmt_u64(f, failure.runs)
+        f = capture.prop_add(f, " runs")
+    }
+    f = capture.prop_add(f, " | replay: ")
+    f = capture.prop_add(f, failure.command)
+    f = capture.prop_add(f, " --test-replay=")
+    f = capture.prop_add(f, failure.name)
+    f = capture.prop_add(f, ":")
+    f = add_choices(f, choices)
+    f = capture.prop_add(f, " | ")
+    f = capture.prop_add(f, capture.prop_reason(status))
+    die(io.fmt_string(f))
+}
+
+// ------------------------------------------------------------------ shrinking
+fn now_micros() -> i64 {
+    var time: [i64; 2] = [0 as i64; 2]
+    syscall(SYS_CLOCK, 1, (&time[0]) as i64, 0, 0, 0, 0)
+    return time[0] * 1000000 + time[1] / 1000
+}
+
+fn replay_input(body: fn(), choices: *mut Vec[u64], show: bool) -> Input {
+    unsafe {
+        return Input { body: body, words: vec_ptr[u64](choices), count: (*choices).len() as u64,
+            replay: true, seed: 0, show: show }
+    }
+}
+
+fn failed(status: u64) -> bool {
+    return status != 0 && !source.prop_rejected()
+}
+
+// The shrinker's oracle: keeps `candidate` when it shows the same failure with
+// a smaller sequence of choices.
+fn attempt(search_address: u64, candidate_address: u64) -> bool {
+    unsafe {
+        let search: *mut shrink.Search = search_address as *mut shrink.Search
+        if (*search).runs >= SHRINK_MAX_RUNS || now_micros() > (*search).deadline {
+            return false
+        }
+        (*search).runs = (*search).runs + 1
+        var input: Input = replay_input((*search).body, candidate_address as *mut Vec[u64], false)
+        let status: u64 = execute(&input)
+        if !failed(status) || capture.prop_signature(status) != (*search).signature {
+            return false
+        }
+        var used: Vec[u64] = recorded_choices()
+        if !shrink.prop_smaller(&used, &(*search).best) {
+            vec_free[u64](&used)
+            return false
+        }
+        vec_free[u64](&(*search).best)
+        (*search).best = used
+        return true
+    }
+}
+
+// Runs the minimal input once more, this time describing it, and ends the test.
+fn show_and_report(body: fn(), failure: &Failure, choices: *mut Vec[u64]) {
+    var input: Input = replay_input(body, choices, true)
+    let status: u64 = execute(&input)
+    if failed(status) {
+        report(failure, choices, status)
+    }
+}
+
+#[allow_escape]
+fn shrink_failure(body: fn(), failure: *mut Failure, status: u64) {
+    var search: shrink.Search = shrink.Search { best: recorded_choices(), body: body,
+        attempt: attempt, signature: capture.prop_signature(status), seed: cfg_seed, runs: 0,
+        deadline: now_micros() + SHRINK_MAX_MICROS }
+    shrink.prop_minimize(&search)
+    unsafe {
+        (*failure).runs = search.runs
+        show_and_report(body, &(*failure), &search.best)
+    }
+    die("property failed, but not again on the same input: the code under test is not deterministic")
+}
+
+// ----------------------------------------------------------------- the search
+fn search_random(name: str, body: fn(), command: str) {
+    let base: u64 = hash.hash_mix64(hash.hash_mix64(cfg_seed) ^ hash.fnv1a64(name.p as u64, name.n))
+    var accepted: u64 = 0
+    var tried: u64 = 0
+    while accepted < cfg_cases && tried < cfg_cases * ATTEMPTS_PER_CASE {
+        var input: Input = Input { body: body, words: 0, count: 0, replay: false,
+            seed: hash.hash_mix64(base +% tried), show: false }
+        let status: u64 = execute(&input)
+        tried = tried + 1
+        if failed(status) {
+            var failure: Failure = Failure { name: name, command: command, attempt: tried, runs: 0 }
+            shrink_failure(body, &failure, status)
+        }
+        if !source.prop_rejected() {
+            accepted = accepted + 1
+        }
+    }
+    if accepted == 0 {
+        die("property gave up: `requires` rejected every generated input, nothing was tested")
+    }
+}
+
+// "0.101.3" back into choices.
+fn parse_choices(text: str) -> Vec[u64] {
+    var out: Vec[u64] = vec_new[u64]()
+    var value: u64 = 0
+    var digits: usize = 0
+    var i: usize = 0
+    while i < text.n {
+        let c: u8 = rt.ld8(text.p as u64, i)
+        if c >= 48 && c <= 57 {
+            value = value *% 10 +% (c - 48) as u64
+            digits = digits + 1
+        } else {
+            vec_push[u64](&out, value)
+            value = 0
+            digits = 0
+        }
+        i = i + 1
+    }
+    if digits > 0 {
+        vec_push[u64](&out, value)
+    }
+    return out
+}
+
+fn run_replay(name: str, body: fn(), command: str, choices: str) {
+    var words: Vec[u64] = parse_choices(choices)
+    var failure: Failure = Failure { name: name, command: command, attempt: 0, runs: 0 }
+    show_and_report(body, &failure, &words)
+    vec_free[u64](&words)
+}
+
+fn map_shared() {
+    if region == 0 {
+        let at: i64 = syscall(SYS_MMAP, 0, source.prop_source_bytes() as i64, PROT_READ_WRITE,
+            MAP_SHARED_ANONYMOUS, 0 - 1, 0)
+        if at < 0 {
+            die("property tests: cannot map shared memory")
+        }
+        region = at as u64
+    }
+}
+
+// Entry of a property test. `replay` is empty, or "=" and the choices of one
+// input. Returns when the property held; otherwise the process panics.
+fn prop_run(name: str, body: fn(), command: str, replay: str) {
+    // the runner's time limit is for one test; here it applies to every input
+    syscall(SYS_ALARM, 0, 0, 0, 0, 0, 0)
+    map_shared()
+    if replay.n > 0 {
+        run_replay(name, body, command, capture.prop_text_at(replay.p as u64 + 1, replay.n - 1))
+    } else {
+        search_random(name, body, command)
+    }
+}

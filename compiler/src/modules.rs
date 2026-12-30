@@ -361,8 +361,9 @@ pub fn resolve(root: &Path, world: &World) -> Result<Vec<SourceFile>, Error> {
     if crate::prelude::walks_sequences(user_sources) {
         implicit.push(crate::textloop::MODULE);
     }
-    for module in implicit {
-        if let Some(p) = std_module_path(&["std".to_string(), module.to_string()]) {
+    let wanted = implicit.into_iter().map(|m| vec!["std".to_string(), m.to_string()]);
+    for parts in wanted.chain(crate::proptest::runtime_imports(&out)) {
+        if let Some(p) = std_module_path(&parts) {
             queue.push(Waiting { path: p, span: Span::none() });
         }
     }

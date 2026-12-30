@@ -26,6 +26,8 @@ use crate::diag::Diags;
 use crate::fx::{HashMap, HashSet};
 use crate::sema::TypeInfo;
 
+pub(crate) use desugar::{clauses_of, is_clause, pure_without_clauses};
+
 /// Intrinsic call that stands for one run-time check.
 pub(crate) const CHECK: &str = "__contract_check";
 /// What `result` of an `ensures` is renamed to.

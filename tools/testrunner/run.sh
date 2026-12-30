@@ -204,10 +204,10 @@ fn takes_something(x: i32) -> i32 {
 }
 EOF
 "$FIRNC" --test -o "$TMPD/badsig" "$TMPD/badsig.fi" > "$TMPD/badsig.out" 2>&1
-if [ $? -ne 0 ] && grep -q "takes no parameters and returns nothing" "$TMPD/badsig.out"; then
+if [ $? -ne 0 ] && grep -q "returns nothing" "$TMPD/badsig.out"; then
     ok
 else
-    bad "a test with parameters is not refused"
+    bad "a test with a return value is not refused"
 fi
 # 7d. a deliberately wrong expectation has to strike
 has_not "$TMPD/mixed.json" '"name":"adds_up","status":"fail"' "the counter-check strikes"
