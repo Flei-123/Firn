@@ -22,7 +22,9 @@ async function drowning(b) {
   await clear(b)
 }
 
+// Burning hits every 20 ticks and so do the time packets: a settled mark would always fall on the same side of a hit.
 async function burning(b) {
+  b.watch('settle', false)
   await stand(b, 'fire', [['~ ~ ~', 'fire']], 1800)
   await b.mark('burns on')
   await b.cmd('setblock ~ ~ ~ air', 50)
@@ -30,6 +32,7 @@ async function burning(b) {
   await b.mark('put out')
   await b.cmd('setblock ~ ~ ~ water', 50)
   await b.sleep(1500)
+  b.watch('settle', true)
   await clear(b)
 }
 
@@ -44,6 +47,7 @@ async function berries(b) {
 }
 
 run(async (b) => {
+  b.watch('settle', true)
   await b.cmd('gamerule naturalRegeneration false')
   await b.cmd('gamerule doFireTick false')
   await b.reset()
@@ -60,10 +64,11 @@ run(async (b) => {
   await stand(b, 'campfire', [['~ ~ ~', 'campfire']], 1300)
   await clear(b)
   await berries(b)
-  // 140 ticks to freeze through plus one 40 tick interval: exactly one hit.
+  // 140 ticks to freeze through, then a hit on the next 40th tick: waits long enough for at least one.
   await stand(b, 'powder snow', [['~ ~ ~', 'powder_snow']], 8800)
+  await b.ticks(200)
   await clear(b)
   await b.mark('void')
   await b.cmd(`tp ${NAME} ~ -200 ~`, 1300)
   await b.reset()
-}, 140000)
+}, 280000)

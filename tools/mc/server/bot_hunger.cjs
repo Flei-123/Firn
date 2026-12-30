@@ -108,6 +108,7 @@ async function starving(b) {
 }
 
 run(async (b) => {
+  b.watch('settle', true)
   await b.cmd('gamerule naturalRegeneration false')
   await b.reset()
   await meals(b)
@@ -121,4 +122,4 @@ run(async (b) => {
   await speeds(b)
   await healing(b)
   await starving(b)
-}, 180000)
+}, 360000)

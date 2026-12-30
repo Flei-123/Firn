@@ -170,7 +170,8 @@ function api(client, data, res) {
       await bot.cmd(`damage ${NAME} 1000 minecraft:generic_kill`, 800)
       await bot.respawn()
       await bot.cmd('gamemode survival')
-      await sleep(3500)
+      // The spawn shield lasts 60 ticks of the server, however long those take.
+      await bot.ticks(60)
     },
   }
   return bot

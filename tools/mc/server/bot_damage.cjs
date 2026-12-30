@@ -48,6 +48,7 @@ async function deadly(b) {
 }
 
 run(async (b) => {
+  b.watch('settle', true)
   await setup(b)
   await invulnerability(b)
   await b.reset()
@@ -60,4 +61,4 @@ run(async (b) => {
   await fallOnto(b, 'slime_block', 13)
   await b.reset()
   await deadly(b)
-}, 100000)
+}, 200000)

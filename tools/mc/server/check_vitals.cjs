@@ -19,6 +19,10 @@ function byKind(section) {
   if (out.xp) out.xp = out.xp.filter((v, i) => i === 0 || JSON.stringify(v) !== JSON.stringify(out.xp[i - 1]))
   // Weather fades over 100 ticks; where each level ends up is what counts.
   if (out.state) out.state = out.state.filter((v, i) => (v.reason !== 7 && v.reason !== 8) || !out.state.slice(i + 1).some((w) => w.reason === v.reason))
+  // Freeze hits fall on every 40th tick of the server, so one or two fit into the wait; the first one is what counts.
+  if (section.name === 'powder snow') for (const kind of ['damage', 'velocity', 'health']) if (out[kind]) out[kind].length = 1
+  // Vanilla keeps effects in a hash map: several ending at once do so in any order.
+  if (out.effectEnd) out.effectEnd.sort((a, b) => a.id - b.id)
   // Orbs appear in any order; only their values matter.
   if (out.orb) out.orb.sort((a, b) => a.value - b.value)
   // Collecting happens in whatever order the orbs arrive; the end state counts.
@@ -30,7 +34,11 @@ function byKind(section) {
     delete out.health
     delete out.velocity
   }
-  if (out.air) out.air = [{ air: Math.min(...out.air.map((a) => a.air)) }, out.air[out.air.length - 1]]
+  // How far the lungs have refilled by the end depends on the ticks a server ran: how low they got and that they recover count.
+  if (out.air) {
+    const low = Math.min(...out.air.map((a) => a.air))
+    out.air = [{ air: low }, { refilled: out.air[out.air.length - 1].air > low }]
+  }
   return out
 }
 
