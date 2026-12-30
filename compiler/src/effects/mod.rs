@@ -5,22 +5,25 @@
 //! `prepare` (before the type check) takes the clauses off the functions.
 //! `check` (after lowering) computes the real sets over the call graph of the
 //! raw FIR and refuses a function that declares too little. A program without
-//! clauses is not analysed at all.
+//! a `needs` clause is not analysed at all.
 
 mod origin;
 pub(crate) mod parse;
 mod primitives;
 mod report;
+mod require;
 pub(crate) mod set;
 mod solve;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use crate::ast::{Expr, ExprKind, FnDecl, Program, Stmt};
 use crate::diag::{Diags, Span};
 use crate::fir::{Loc, Module};
 use crate::fx::{HashMap, HashSet};
 use set::Set;
+
+pub(crate) use require::{exported, require, set_own_files};
 
 /// A `needs` (checked) or `assumes` (trusted) clause of one function.
 #[derive(Clone, Copy)]
@@ -39,17 +42,12 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
-    static REQUIRED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// `--require-needs`: exported functions of the project must carry a clause.
-pub(crate) fn require() {
-    REQUIRED.with(|r| r.set(true));
 }
 
 /// Is there anything to analyse in this program?
 pub(crate) fn are_used() -> bool {
-    REQUIRED.with(Cell::get) || STATE.with(|s| !s.borrow().clauses.is_empty())
+    // `assumes` alone must not count: std carries it, so every program would be analysed.
+    STATE.with(|s| s.borrow().clauses.values().any(|c| !c.trusted))
 }
 
 /// Has this function to be lowered even if nothing calls it?

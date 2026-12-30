@@ -55,7 +55,14 @@ that leads there.
 
 ## `--require-needs`
 
-Not implemented yet.
+Off by default. With the flag, every function named in an `export { .. }` list of
+the project's own files must carry `needs` or `assumes`; libraries and
+dependency packages are not asked. A project that wants it for good passes the
+flag in its build script. Start with `needs nothing`: the compiler then names
+what is missing and how it gets there.
+
+A file without an export list exports nothing in this sense, and methods are not
+covered.
 
 ## Limits
 

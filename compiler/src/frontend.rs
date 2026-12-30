@@ -49,6 +49,7 @@ fn stop_on_errors(dg: &Diags) -> Step<()> {
 pub(crate) fn run(input: &Input, dg: &mut Diags, tm: &mut Timings) -> Step<Lowered> {
     let user_files = crate::userfiles::ids(input.files, input.world);
     crate::race::set_user_files(user_files.clone());
+    crate::effects::set_own_files(user_files.iter().copied());
     crate::unsafety::set_user_files(user_files);
     let mut prog = crate::modules::build_program(input.files, dg).ok_or(Stop::Errors)?;
     tm.mark("lex+parse");
