@@ -14,15 +14,13 @@ function norm(packets, loose, ambient) {
     const name = p.split(' ')[0]
     if (IGNORE.has(name) || (ambient && name === 'world_event')) continue
     if (ambient && name === 'entity_status' && ++statuses > 1) continue
-    // a lagging vanilla server repeats a teleport it has not seen confirmed for 20 ticks
-    if (!loose && name === 'position' && res.includes(p)) continue
     res.push(p.replace(/"entityId":\d+/, '"entityId":0').replace(/^spawn_position .*/, 'spawn_position'))
   }
   const merged = []
   for (const p of res) {
     const name = p.split(' ')[0]
     const last = merged[merged.length - 1]
-    if (last && last.name === name && (name === 'set_slot' || name === 'position' || name === 'window_items')) { last.n++; continue }
+    if (last && last.name === name && (name === 'set_slot' || name === 'window_items')) { last.n++; continue }
     merged.push({ name, text: p, n: 1 })
   }
   return merged.map((m) => (m.name === 'set_slot' || m.name === 'window_items' ? 'inventory' : m.text))
@@ -42,6 +40,18 @@ function dropViewBounce(packets) {
   }
   return packets.filter((_, i) => !drop.has(i))
 }
+// Vanilla checks a move sent before its next tick against the position from before a teleport, rejects it
+// ("moved too quickly") and repeats the same position packet; whether that happens depends on timing.
+// Applied to the vanilla stream only, so a doubled position from Firn still fails.
+function dropRejectedMoveRepeats(packets) {
+  const seen = new Set()
+  return packets.filter((p) => {
+    if (!p.startsWith('position ')) return true
+    if (seen.has(p)) return false
+    seen.add(p)
+    return true
+  })
+}
 function chunkRuns(packets) {
   const names = packets.map((p) => p.split(' ')[0])
   return names.filter((n) => n === 'map_chunk').length
@@ -59,7 +69,7 @@ for (let i = 0; i < n; i++) {
   const loose = (vm.cmd.startsWith('raw:') && !vm.cmd.startsWith('raw:end')) || vm.cmd === 'join' || vm.cmd === 'raw:endrespawn'
   const ambient = vm.cmd === 'join'
   const clean = (packets) => (vm.cmd.startsWith('raw:end') ? dropViewBounce(norm(packets, loose, ambient)) : norm(packets, loose, ambient))
-  const a = clean(vm.packets), b = clean(fm.packets)
+  const a = clean(dropRejectedMoveRepeats(vm.packets)), b = clean(fm.packets)
   const same = JSON.stringify(a) === JSON.stringify(b)
   console.log(`${same ? '  ok   ' : '  DIFF '} ${vm.cmd}  (vanilla ${a.length}, firn ${b.length}, chunks ${chunkRuns(vm.packets)}/${chunkRuns(fm.packets)})`)
   if (!same || process.env.ORDER_VERBOSE) {

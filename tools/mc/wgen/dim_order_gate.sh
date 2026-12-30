@@ -13,7 +13,7 @@ BOT=tools/mc/wgen/pkt_bot.cjs
 if [ "$PROTO" = 777 ]; then JAVA=/root/tools/jdk25/bin/java; JAR="$JARS/server-26.3.jar"; BOT=tools/mc/wgen/pkt_bot777.cjs; fi
 W=$(mktemp -d)
 VPID=""; FPID=""
-cleanup() { exec 3>&- 2>/dev/null; for p in $VPID $FPID; do kill "$p" 2>/dev/null; done; sleep 1; for p in $VPID $FPID; do kill -9 "$p" 2>/dev/null; done; [ -n "${ORDER_KEEP:-}" ] && mkdir -p "$ORDER_KEEP" && cp "$W"/*.json "$W"/*.log "$W"/*.err "$ORDER_KEEP"/ 2>/dev/null; rm -rf "$W"; }
+cleanup() { exec 3>&- 2>/dev/null; for p in $VPID $FPID; do kill "$p" 2>/dev/null; done; sleep 1; for p in $VPID $FPID; do kill -9 "$p" 2>/dev/null; done; [ -n "${ORDER_KEEP:-}" ] && mkdir -p "$ORDER_KEEP" && cp "$W"/*.json "$W"/*.log "$W"/*.err "$ORDER_KEEP"/ 2>/dev/null; [ -n "${ORDER_KEEP:-}" ] && cp "$W/vanilla/server.out" "$ORDER_KEEP/vanilla_server.log" 2>/dev/null; rm -rf "$W"; }
 trap cleanup EXIT
 free_port() { python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
 VPORT=$(free_port); FPORT=$(free_port)

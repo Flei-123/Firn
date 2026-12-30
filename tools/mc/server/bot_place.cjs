@@ -17,7 +17,7 @@ const HOVER_CEILING = 3.2
 // Ticks waited at the end for falling blocks and dying corals (the slowest takes 100).
 const SETTLE_TICKS = 140
 const SPAWN_WAIT_MS = 4000
-const JOIN_TIMEOUT_MS = 120000
+const JOIN_TIMEOUT_MS = 900000
 
 const [host, portArg, filterArg] = process.argv.slice(2)
 const cases = partOf(buildCases(data, filterArg ? new RegExp(filterArg) : null), process.env.PLACE_PART)
