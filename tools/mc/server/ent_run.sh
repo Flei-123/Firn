@@ -4,7 +4,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
-FIRNC=${FIRNC:-/root/firn/compiler/target/release/firnc}
+FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
 export FIRNLIB="$REPO/lib"
 JARS=${MC_JARS:-/root/.w5/jars}
 TOOLS="$REPO/tools/mc/server"
@@ -38,7 +38,7 @@ VPID=$!
 $FIRNC -o "$W/mcsrv" demos/mcsrv/main.fi 2>"$W/err" || { echo "  FAIL  compile mcsrv"; head -5 "$W/err"; exit 1; }
 for i in $(seq 1 120); do grep -q 'Done (' "$W/vanilla/server.out" 2>/dev/null && break; sleep 1; done
 grep -q 'Done (' "$W/vanilla/server.out" || { echo "  FAIL  vanilla server did not start"; exit 1; }
-"$W/mcsrv" --port "$FPORT" --mode 0 --ticks 1200 > "$W/f.out" 2>&1 &
+"$W/mcsrv" --port "$FPORT" --mode 0 --ticks 2400 > "$W/f.out" 2>&1 &
 FPID=$!
 sleep 2
 node "$TOOLS/bot_ent.cjs" 127.0.0.1 "$VPORT" > "$W/vanilla.json" 2>"$W/vbot.err"

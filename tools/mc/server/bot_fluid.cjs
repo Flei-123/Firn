@@ -50,7 +50,26 @@ function lavaMeetsWater(b) {
   b.wait(FLOOD_MS)
 }
 
+// Sand on a torch-free pillar whose foot is taken away, gravel onto the ground, powder into water.
+function gravity(b) {
+  b.moveTo(-30, 0, 0)
+  for (let y = -1; y < 3; y++) b.put('stone', -27, y, 0, 1)
+  b.put('sand', -27, 3, 0, 1)
+  b.put('gravel', -27, 4, 0, 1)
+  b.mark('gravity')
+  b.dig(-27, 3, 0)
+  b.wait(1500)
+  b.dig(-27, 2, 0)
+  b.wait(1500)
+  b.mark('powder')
+  b.use('water_bucket', -26.5, 0, 3.5)
+  b.wait(1500)
+  b.put('white_concrete_powder', -28, -1, 3, 1)
+  b.wait(1000)
+}
+
 startBot((b) => {
+  gravity(b)
   spreadAndDrain(b)
   slopeAndFall(b)
   sourceBetween(b)

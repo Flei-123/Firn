@@ -6,7 +6,7 @@ const load = (f) => JSON.parse(fs.readFileSync(f, 'utf8'))
 const a = load(aFile)
 const b = bFile && bFile !== '-' ? load(bFile) : null
 const TICK_MS = 50
-const MIN_EVENTS = { spread: 80, drain: 80, slope: 4, fall: 20, source: 3, lava: 10, harden: 20 }
+const MIN_EVENTS = { spread: 80, drain: 80, slope: 4, fall: 20, source: 3, lava: 10, harden: 20, gravity: 4, powder: 30 }
 let bad = 0
 const fail = (m) => { console.log('  FAIL  ' + m); bad++ }
 const ok = (m) => console.log('  ok    ' + m)

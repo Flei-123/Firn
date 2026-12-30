@@ -5,7 +5,7 @@
 # Env: FIRNC, MC_VIEW (3), PROTO (777). Prints `RESULT mc-server-ent-v777: ok`.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-FIRNC=${FIRNC:-compiler/target/release/firnc}
+FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
 [ -x "$FIRNC" ] || FIRNC=/root/firn/compiler/target/release/firnc
 export FIRNLIB="$(pwd)/lib"
 PROTO=${PROTO:-777}

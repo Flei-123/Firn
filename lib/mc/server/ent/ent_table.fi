@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/ent_table.fi -- the entities of a dimension and the packets a version sends for them; behaviour per kind is in ent_kind.fi.
 
 import std.rt
 import mc.mc_registry
 
 export {
     Entity, Table, WireOps, table_new, table_free, table_at, table_alloc, table_release, table_find_eid, table_count, rng_next, rng_unit,
-    wire_ops_none, KIND_NONE, KIND_PLAYER, KIND_ITEM, KIND_CRYSTAL, TABLE_CAP, OWNER_NONE,
+    wire_ops_none, KIND_NONE, KIND_PLAYER, KIND_ITEM, KIND_CRYSTAL, KIND_FALLING, TABLE_CAP, OWNER_NONE,
 }
 
 const TABLE_CAP: usize = 2048
@@ -13,6 +14,7 @@ const KIND_NONE: i32 = 0
 const KIND_PLAYER: i32 = 1
 const KIND_ITEM: i32 = 2
 const KIND_CRYSTAL: i32 = 3
+const KIND_FALLING: i32 = 4
 const OWNER_NONE: i32 = 0 - 1
 
 struct Entity {
@@ -43,6 +45,25 @@ struct Entity {
     sent_yaw: f32,
     sent_pitch: f32,
     sent_ground: bool,
+    // Ticks since the entity is tracked, and since its last full position packet.
+    ticks: i32,
+    since_teleport: i32,
+    sent_vx: f64,
+    sent_vy: f64,
+    sent_vz: f64,
+    width: f64,
+    height: f64,
+    head_yaw: f32,
+    sent_head: f32,
+    water_depth: f64,
+    lava_depth: f64,
+    // Send position and velocity now instead of at the next interval.
+    impulse: bool,
+    meta_dirty: bool,
+    // The number the spawn packet carries: block state of a falling block, owner of a projectile.
+    object_data: i32,
+    // Kind-specific record; its kind frees it in `released`.
+    data: u64,
     dead: bool,
     show_bottom: bool,
     beam_set: bool,
@@ -63,7 +84,8 @@ struct WireOps {
     inv_cursor: fn(u64, u64, i32, i32),
     inv_all: fn(u64, u64),
     velocity: fn(u64, u64, *mut Entity),
-    metadata: fn(u64, u64, *mut Entity),
+    // eid and the MetaList of ent_meta
+    metadata: fn(u64, u64, i32, u64),
     collect: fn(u64, u64, i32, i32, i32),
     player_add: fn(u64, u64, u64, *mut Entity),
     player_remove: fn(u64, u64, *mut Entity),
@@ -75,9 +97,7 @@ struct Table {
     n: usize,
     reg: mc_registry.Registry,
     ops: WireOps,
-    item_type: i32,
-    player_type: i32,
-    crystal_type: i32,
+    kinds: u64,
     rng: u64,
     loot: fn(*mut mc_registry.Registry, i32) -> i32,
 }
@@ -87,37 +107,28 @@ fn nop_move(a: u64, b: u64, e: *mut Entity, dx: i32, dy: i32, dz: i32) {}
 fn nop_slot(a: u64, b: u64, slot: i32, item: i32, n: i32) {}
 fn nop_cursor(a: u64, b: u64, item: i32, n: i32) {}
 fn nop_destroy(a: u64, b: u64, eid: i32) {}
+fn nop_meta(a: u64, b: u64, eid: i32, list: u64) {}
 fn nop_all(a: u64, b: u64) {}
 fn nop_collect(a: u64, b: u64, c: i32, d: i32, n: i32) {}
 fn nop_player_add(a: u64, b: u64, c: u64, e: *mut Entity) {}
 
 fn wire_ops_none() -> WireOps {
     return WireOps { spawn: nop_spawn, destroy: nop_destroy, teleport: nop_spawn, rel_move: nop_move, rel_move_look: nop_move, head: nop_spawn, inv_slot: nop_slot, inv_cursor: nop_cursor, inv_all: nop_all, velocity: nop_spawn,
-        metadata: nop_spawn, collect: nop_collect, player_add: nop_player_add, player_remove: nop_spawn }
+        metadata: nop_meta, collect: nop_collect, player_add: nop_player_add, player_remove: nop_spawn }
 }
 
 fn entity_empty() -> Entity {
     return Entity { used: false, eid: 0, kind: 0, type_id: 0, owner: OWNER_NONE, uuid_hi: 0, uuid_lo: 0, x: 0.0, y: 0.0,
         z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, yaw: 0.0f, pitch: 0.0f, on_ground: false, age: 0, pickup_delay: 0,
         item: 0, count: 0, track: 0 as u32, sent_x: 0.0, sent_y: 0.0, sent_z: 0.0, sent_yaw: 0.0f, sent_pitch: 0.0f,
-        sent_ground: false, dead: false, show_bottom: true, beam_set: false, invulnerable: false, beam_x: 0, beam_y: 0, beam_z: 0 }
+        sent_ground: false, ticks: 0, since_teleport: 0, sent_vx: 0.0, sent_vy: 0.0, sent_vz: 0.0, width: 0.0, height: 0.0, head_yaw: 0.0f, sent_head: 0.0f, water_depth: 0.0, lava_depth: 0.0,
+        impulse: false, meta_dirty: false, object_data: 0, data: 0, dead: false, show_bottom: true, beam_set: false, invulnerable: false, beam_x: 0, beam_y: 0, beam_z: 0 }
 }
 
 fn loot_same_name(reg: *mut mc_registry.Registry, block: i32) -> i32 {
     var l: usize = 0
     let p: u64 = mc_registry.reg_block_name(reg, block, &l)
     return mc_registry.reg_item_by_name(reg, p, l)
-}
-
-fn type_of_name(reg: *mut mc_registry.Registry, want: str) -> i32 {
-    var i: i32 = 0
-    while i < mc_registry.reg_entity_count(reg) {
-        var l: usize = 0
-        let p: u64 = mc_registry.reg_entity_name(reg, i, &l)
-        unsafe { if l == want.n && rt.mem_eq(p, want.p as u64, l) { return mc_registry.reg_entity_id(reg, i) } }
-        i = i + 1
-    }
-    return 0 - 1
 }
 
 fn table_new(reg: mc_registry.Registry) -> Table {
@@ -130,11 +141,7 @@ fn table_new(reg: mc_registry.Registry) -> Table {
             *((base + (i * stride) as u64) as *mut Entity) = entity_empty()
             i = i + 1
         }
-        var r: mc_registry.Registry = reg
-        let it: i32 = type_of_name(&r, "item")
-        let pt: i32 = type_of_name(&r, "player")
-        let ct: i32 = type_of_name(&r, "end_crystal")
-        return Table { base: base, stride: stride, n: 0, reg: reg, ops: wire_ops_none(), item_type: it, player_type: pt, crystal_type: ct, rng: 88172645463325252 as u64, loot: loot_same_name }
+        return Table { base: base, stride: stride, n: 0, reg: reg, ops: wire_ops_none(), kinds: 0, rng: 88172645463325252 as u64, loot: loot_same_name }
     }
 }
 

@@ -3,7 +3,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
-FIRNC=${FIRNC:-$(ls -d /root/.firn/versions/*/bin/firnc | sort -V | tail -1)}
+FIRNC=${FIRNC:-$(bash tools/mc/firnc.sh)}
 export FIRNLIB="$REPO/lib"
 JARS=${MC_JARS:-/root/.w5/jars}
 TOOLS="$REPO/tools/mc/server"

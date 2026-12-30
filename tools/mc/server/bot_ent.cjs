@@ -88,7 +88,8 @@ const seesDigger = () => res.obs.named.some((n) => n.eid === res.dig.eid) && res
 waitFor(() => res.obs.pos && res.dig.pos && res.dig.eid !== null && seesDigger(), 20000, () => {
   setTimeout(() => {
     const p = res.dig.pos
-    const bx = Math.floor(p.x) + 1
+    // Out of pickup range, so the item always gets to rest first.
+    const bx = Math.floor(p.x) + 3
     const by = Math.floor(p.y) - 1
     const bz = Math.floor(p.z)
     res.target = { x: bx, y: by, z: bz }

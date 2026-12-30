@@ -1,53 +1,44 @@
 // SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/ent/ent_track.fi -- which player sees which entity, and the packets that keep them in step.
 
 import std.math
 import mc.server.sv_state
 import mc.server.ent.ent_table
-import mc.server.ent.ent_crystal
+import mc.server.ent.ent_kind
+import mc.server.ent.ent_meta
 
 export { track_update, track_viewer_clear, track_release, track_collect, track_range_blocks, enc_pos, enc_angle }
 
-const RANGE_ITEM_CHUNKS: i32 = 6
-const RANGE_PLAYER_CHUNKS: i32 = 32
-const INTERVAL_ITEM: i32 = 20
-const INTERVAL_PLAYER: i32 = 2
 const POS_SCALE: f64 = 4096.0
 const MOVE_LIMIT: i64 = 32767
+const REPEAT_TICKS: i32 = 60
+const TELEPORT_TICKS: i32 = 400
+// 7.62939453125e-6 blocks squared in 1/4096 blocks.
+const MOVED_SQ: i64 = 128
+const VELOCITY_SQ: f64 = 0.0000001
 
 fn enc_pos(v: f64) -> i64 { return math.floor(v * POS_SCALE + 0.5) as i64 }
 
 fn enc_angle(v: f32) -> i32 { return (math.floor((v as f64) * 256.0 / 360.0) as i64 & 255 as i64) as i32 }
 
-fn track_range_blocks(srv: *mut sv_state.Server, s: *mut sv_state.Session, kind: i32) -> f64 {
+fn track_range_blocks(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity) -> f64 {
     unsafe {
-        var chunks: i32 = RANGE_ITEM_CHUNKS
-        if kind == ent_table.KIND_PLAYER { chunks = RANGE_PLAYER_CHUNKS }
-        if kind == ent_table.KIND_CRYSTAL { chunks = ent_crystal.CRYSTAL_RANGE_CHUNKS }
         var cap: i32 = ((*s).view - 1) * 16
         if cap < 16 { cap = 16 }
-        var r: i32 = chunks * 16
-        if cap < r { r = cap }
+        let r: i32 = (*ent_kind.kind_of(&(*srv).ents, e)).range_chunks * 16
+        if cap < r { return cap as f64 }
         return r as f64
     }
 }
 
-fn interval_of(kind: i32) -> i32 {
-    if kind == ent_table.KIND_PLAYER { return INTERVAL_PLAYER }
-    return INTERVAL_ITEM
-}
-
 fn in_range(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity) -> bool {
     unsafe {
-        let r: f64 = track_range_blocks(srv, s, (*e).kind)
+        let r: f64 = track_range_blocks(srv, s, e)
         return math.fabs((*s).x - (*e).x) <= r && math.fabs((*s).z - (*e).z) <= r
     }
 }
 
 fn bit_of(slot: usize) -> u32 { return (1 as u32) << (slot as u32) }
-
-fn viewer_ok(srv: *mut sv_state.Server, s: *mut sv_state.Session) -> bool {
-    unsafe { return (*s).used && (*s).joined && !(*s).closing && (*s).dim == (*srv).dim_kind }
-}
 
 fn send_destroy(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity) {
     unsafe {
@@ -61,6 +52,17 @@ fn send_destroy(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent
     }
 }
 
+fn send_meta(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity) {
+    unsafe {
+        var m: ent_meta.MetaList = ent_meta.meta_new()
+        let fill: fn(*mut ent_table.Entity, *mut ent_meta.MetaList) = (*ent_kind.kind_of(&(*srv).ents, e)).meta
+        fill(e, &m)
+        if m.n == 0 { return }
+        let md: fn(u64, u64, i32, u64) = (*srv).ents.ops.metadata
+        md(srv as u64, s as u64, (*e).eid, (&m) as u64)
+    }
+}
+
 fn send_spawn(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_table.Entity) {
     unsafe {
         let t: *mut ent_table.Table = &(*srv).ents
@@ -70,80 +72,134 @@ fn send_spawn(srv: *mut sv_state.Server, s: *mut sv_state.Session, e: *mut ent_t
         }
         let sp: fn(u64, u64, *mut ent_table.Entity) = (*t).ops.spawn
         sp(srv as u64, s as u64, e)
-        let has_meta: bool = (*e).kind == ent_table.KIND_ITEM || ((*e).kind == ent_table.KIND_CRYSTAL && ((*e).beam_set || !(*e).show_bottom))
-        if has_meta {
-            let md: fn(u64, u64, *mut ent_table.Entity) = (*t).ops.metadata
-            md(srv as u64, s as u64, e)
+        send_meta(srv, s, e)
+        if (*ent_kind.kind_of(t, e)).has_head {
+            let h: fn(u64, u64, *mut ent_table.Entity) = (*t).ops.head
+            h(srv as u64, s as u64, e)
         }
     }
 }
 
-fn send_motion(srv: *mut sv_state.Server, e: *mut ent_table.Entity, dx: i32, dy: i32, dz: i32, moved: bool, turned: bool, forced: bool) {
+fn to_viewers(srv: *mut sv_state.Server, e: *mut ent_table.Entity, send: fn(u64, u64, *mut ent_table.Entity)) {
     unsafe {
-        let t: *mut ent_table.Table = &(*srv).ents
         var i: usize = 0
         while i < sv_state.MAX_SESSIONS {
             let s: *mut sv_state.Session = sv_state.session_at(srv, i)
-            if viewer_ok(srv, s) && ((*e).track & bit_of(i)) != 0 as u32 {
-                if forced {
-                    let f: fn(u64, u64, *mut ent_table.Entity) = (*t).ops.teleport
-                    f(srv as u64, s as u64, e)
-                } else if moved && turned {
-                    let f: fn(u64, u64, *mut ent_table.Entity, i32, i32, i32) = (*t).ops.rel_move_look
-                    f(srv as u64, s as u64, e, dx, dy, dz)
-                } else if moved {
-                    let f: fn(u64, u64, *mut ent_table.Entity, i32, i32, i32) = (*t).ops.rel_move
-                    f(srv as u64, s as u64, e, dx, dy, dz)
-                } else if turned {
-                    let f: fn(u64, u64, *mut ent_table.Entity, i32, i32, i32) = (*t).ops.rel_move_look
-                    f(srv as u64, s as u64, e, 0, 0, 0)
-                }
-                if turned && (*e).kind == ent_table.KIND_PLAYER {
-                    let h: fn(u64, u64, *mut ent_table.Entity) = (*t).ops.head
-                    h(srv as u64, s as u64, e)
-                }
-            }
+            if sv_state.session_in(srv, s) && ((*e).track & bit_of(i)) != 0 as u32 { send(srv as u64, s as u64, e) }
             i = i + 1
         }
     }
 }
 
-fn sync_motion(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+// What changed since the last packet; dx/dy/dz in 1/4096 blocks.
+struct Change {
+    dx: i64,
+    dy: i64,
+    dz: i64,
+    moved: bool,
+    turned: bool,
+    full: bool,
+}
+
+fn change_of(e: *mut ent_table.Entity) -> Change {
     unsafe {
-        let landed: bool = (*e).on_ground != (*e).sent_ground && (*e).kind == ent_table.KIND_ITEM
-        if ((*e).age + (*e).eid) % interval_of((*e).kind) != 0 && !landed { return }
-        (*e).sent_ground = (*e).on_ground
-        let nx: i64 = enc_pos((*e).x)
-        let ny: i64 = enc_pos((*e).y)
-        let nz: i64 = enc_pos((*e).z)
-        let ox: i64 = enc_pos((*e).sent_x)
-        let oy: i64 = enc_pos((*e).sent_y)
-        let oz: i64 = enc_pos((*e).sent_z)
-        let dx: i64 = nx - ox
-        let dy: i64 = ny - oy
-        let dz: i64 = nz - oz
-        let moved: bool = dx != 0 || dy != 0 || dz != 0
-        let turned: bool = enc_angle((*e).yaw) != enc_angle((*e).sent_yaw) || enc_angle((*e).pitch) != enc_angle((*e).sent_pitch)
-        let big: bool = math.abs(dx) > MOVE_LIMIT || math.abs(dy) > MOVE_LIMIT || math.abs(dz) > MOVE_LIMIT
-        if !moved && !turned { return }
-        var sdx: i32 = 0
-        var sdy: i32 = 0
-        var sdz: i32 = 0
-        if !big {
-            sdx = dx as i32
-            sdy = dy as i32
-            sdz = dz as i32
+        let dx: i64 = enc_pos((*e).x) - enc_pos((*e).sent_x)
+        let dy: i64 = enc_pos((*e).y) - enc_pos((*e).sent_y)
+        let dz: i64 = enc_pos((*e).z) - enc_pos((*e).sent_z)
+        let far: bool = math.abs(dx) > MOVE_LIMIT || math.abs(dy) > MOVE_LIMIT || math.abs(dz) > MOVE_LIMIT
+        return Change { dx: dx, dy: dy, dz: dz, moved: dx * dx + dy * dy + dz * dz >= MOVED_SQ || (*e).ticks % REPEAT_TICKS == 0,
+            turned: enc_angle((*e).yaw) != enc_angle((*e).sent_yaw) || enc_angle((*e).pitch) != enc_angle((*e).sent_pitch),
+            full: far || (*e).since_teleport > TELEPORT_TICKS || (*e).sent_ground != (*e).on_ground }
+    }
+}
+
+fn send_change(srv: *mut sv_state.Server, e: *mut ent_table.Entity, c: *mut Change) {
+    unsafe {
+        let ops: *mut ent_table.WireOps = &(*srv).ents.ops
+        if (*c).full {
+            to_viewers(srv, e, (*ops).teleport)
+            return
         }
-        send_motion(srv, e, sdx, sdy, sdz, moved, turned, big)
-        if moved {
+        if !(*c).moved && !(*c).turned { return }
+        var send: fn(u64, u64, *mut ent_table.Entity, i32, i32, i32) = (*ops).rel_move
+        if (*c).turned { send = (*ops).rel_move_look }
+        var i: usize = 0
+        while i < sv_state.MAX_SESSIONS {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+            if sv_state.session_in(srv, s) && ((*e).track & bit_of(i)) != 0 as u32 { send(srv as u64, s as u64, e, (*c).dx as i32, (*c).dy as i32, (*c).dz as i32) }
+            i = i + 1
+        }
+    }
+}
+
+fn sync_position(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        var c: Change = change_of(e)
+        (*e).since_teleport = (*e).since_teleport + 1
+        if (*e).ticks > 0 { send_change(srv, e, &c) }
+        if c.full {
+            (*e).since_teleport = 0
+            (*e).sent_ground = (*e).on_ground
+        }
+        if c.moved || c.full {
             (*e).sent_x = (*e).x
             (*e).sent_y = (*e).y
             (*e).sent_z = (*e).z
         }
-        if turned {
+        if c.turned || c.full {
             (*e).sent_yaw = (*e).yaw
             (*e).sent_pitch = (*e).pitch
         }
+    }
+}
+
+fn sync_velocity(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let dx: f64 = (*e).vx - (*e).sent_vx
+        let dy: f64 = (*e).vy - (*e).sent_vy
+        let dz: f64 = (*e).vz - (*e).sent_vz
+        let d: f64 = dx * dx + dy * dy + dz * dz
+        let stopped: bool = (*e).vx == 0.0 && (*e).vy == 0.0 && (*e).vz == 0.0
+        if d <= VELOCITY_SQ && !(d > 0.0 && stopped) { return }
+        (*e).sent_vx = (*e).vx
+        (*e).sent_vy = (*e).vy
+        (*e).sent_vz = (*e).vz
+        to_viewers(srv, e, (*srv).ents.ops.velocity)
+    }
+}
+
+fn sync_head(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        if enc_angle((*e).head_yaw) == enc_angle((*e).sent_head) { return }
+        (*e).sent_head = (*e).head_yaw
+        to_viewers(srv, e, (*srv).ents.ops.head)
+    }
+}
+
+fn sync_meta(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        (*e).meta_dirty = false
+        var i: usize = 0
+        while i < sv_state.MAX_SESSIONS {
+            let s: *mut sv_state.Session = sv_state.session_at(srv, i)
+            if sv_state.session_in(srv, s) && ((*e).track & bit_of(i)) != 0 as u32 { send_meta(srv, s, e) }
+            i = i + 1
+        }
+    }
+}
+
+// Vanilla ServerEntity.sendChanges.
+fn sync_motion(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
+    unsafe {
+        let k: *mut ent_kind.EntKind = ent_kind.kind_of(&(*srv).ents, e)
+        if (*e).ticks % (*k).interval == 0 || (*e).impulse || (*e).meta_dirty {
+            sync_position(srv, e)
+            if ((*k).sends_velocity || (*e).impulse) && (*e).ticks > 0 { sync_velocity(srv, e) }
+            if (*e).meta_dirty { sync_meta(srv, e) }
+            if (*k).has_head { sync_head(srv, e) }
+            (*e).impulse = false
+        }
+        (*e).ticks = (*e).ticks + 1
     }
 }
 
@@ -170,7 +226,7 @@ fn track_update(srv: *mut sv_state.Server) {
                 while j < sv_state.MAX_SESSIONS {
                     let s: *mut sv_state.Session = sv_state.session_at(srv, j)
                     let has: bool = ((*e).track & bit_of(j)) != 0 as u32
-                    if viewer_ok(srv, s) && (*e).owner != j as i32 {
+                    if sv_state.session_in(srv, s) && (*e).owner != j as i32 {
                         let near: bool = in_range(srv, s, e) && !(*e).dead
                         if near && !has {
                             send_spawn(srv, s, e)
@@ -179,7 +235,7 @@ fn track_update(srv: *mut sv_state.Server) {
                             send_destroy(srv, s, e)
                             (*e).track = (*e).track & (bit_of(j) ^ 4294967295 as u32)
                         }
-                    } else if has && !viewer_ok(srv, s) {
+                    } else if has && !sv_state.session_in(srv, s) {
                         (*e).track = (*e).track & (bit_of(j) ^ 4294967295 as u32)
                     }
                     j = j + 1
@@ -195,10 +251,14 @@ fn track_release(srv: *mut sv_state.Server, e: *mut ent_table.Entity) {
     var i: usize = 0
     while i < sv_state.MAX_SESSIONS {
         let s: *mut sv_state.Session = sv_state.session_at(srv, i)
-        unsafe { if viewer_ok(srv, s) && ((*e).track & bit_of(i)) != 0 as u32 { send_destroy(srv, s, e) } }
+        unsafe { if sv_state.session_in(srv, s) && ((*e).track & bit_of(i)) != 0 as u32 { send_destroy(srv, s, e) } }
         i = i + 1
     }
-    unsafe { ent_table.table_release(&(*srv).ents, e) }
+    unsafe {
+        let released: fn(*mut ent_table.Entity) = (*ent_kind.kind_of(&(*srv).ents, e)).released
+        released(e)
+        ent_table.table_release(&(*srv).ents, e)
+    }
 }
 
 fn track_collect(srv: *mut sv_state.Server, e: *mut ent_table.Entity, collector: *mut sv_state.Session, n: i32) {
@@ -208,7 +268,7 @@ fn track_collect(srv: *mut sv_state.Server, e: *mut ent_table.Entity, collector:
         var i: usize = 0
         while i < sv_state.MAX_SESSIONS {
             let s: *mut sv_state.Session = sv_state.session_at(srv, i)
-            if viewer_ok(srv, s) && (((*e).track & bit_of(i)) != 0 as u32 || s as u64 == collector as u64) {
+            if sv_state.session_in(srv, s) && (((*e).track & bit_of(i)) != 0 as u32 || s as u64 == collector as u64) {
                 f(srv as u64, s as u64, (*e).eid, (*collector).eid, n)
             }
             i = i + 1
