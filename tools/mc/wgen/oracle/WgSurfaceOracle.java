@@ -68,6 +68,8 @@ public class WgSurfaceOracle {
         Climate.ParameterList<ResourceKey<Biome>> chunkList;
         boolean carve;
         net.minecraft.world.level.biome.TheEndBiomeSource endSrc;
+        // The density structures add while filling a chunk; null = a world without structures.
+        Function<ChunkPos, Object> beardifier;
 
         ResourceKey<Biome> keyAt(int qx, int qy, int qz) {
             if (endSrc != null) return endSrc.getNoiseBiome(qx, qy, qz, sampler).unwrapKey().get();
@@ -126,7 +128,7 @@ public class WgSurfaceOracle {
             for (Constructor<?> c : NoiseChunk.class.getDeclaredConstructors()) if (c.getParameterCount() == 9) ctor = c;
             ctor.setAccessible(true);
             Class<?> bm2 = Class.forName("net.minecraft.world.level.levelgen.DensityFunctions$BeardifierMarker");
-            Object beard = bm2.getField("INSTANCE").get(null);
+            Object beard = beardifier == null ? bm2.getField("INSTANCE").get(null) : beardifier.apply(new ChunkPos(cx, cz));
             int cw = ngs.noiseSettings().getCellWidth();
             NoiseChunk nc = (NoiseChunk) ctor.newInstance(16 / cw, rs, cx * 16, cz * 16, ngs.noiseSettings(), beard, ngs, picker, Blender.empty());
             fill(chunk, nc, ngs, cx, cz);
@@ -155,9 +157,7 @@ public class WgSurfaceOracle {
         }
     }
 
-    static void run(String[] a) throws Exception {
-        PrintStream out = new PrintStream(new java.io.FileOutputStream(a[0]));
-        String dim = a[1];
+    static Env env(String dim) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         Env e = new Env();
@@ -181,6 +181,14 @@ public class WgSurfaceOracle {
         e.biomeReg = new MappedRegistry<>(Registries.BIOME, Lifecycle.stable());
         e.biomeReg.register(Biomes.PLAINS, e.plains.value(), Lifecycle.stable());
         if (dim.equals("end")) e.endSrc = net.minecraft.world.level.biome.TheEndBiomeSource.create(prov.lookupOrThrow(Registries.BIOME));
+        return e;
+    }
+
+    static void run(String[] a) throws Exception {
+        PrintStream out = new PrintStream(new java.io.FileOutputStream(a[0]));
+        String dim = a[1];
+        Env e = env(dim);
+        NoiseGeneratorSettings ngs = e.ngs;
         e.carve = System.getProperty("wg.carve") != null || System.getProperty("wg.features") != null;
         String features = System.getProperty("wg.features");
         for (int i = 2; i < a.length; i++) {
@@ -278,29 +286,7 @@ public class WgSurfaceOracle {
                 int run = 0;
                 for (int y = minY + height - 1; y >= minY; y--) {
                     BlockState st = chunk.getSection(chunk.getSectionIndex(y)).getBlockState(lx, y & 15, lz);
-                    String n = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getPath();
-                    if (n.equals("bee_nest")) n = "air";
-                    boolean waterlogged = st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED) && st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED);
-                    if (st.getBlock() instanceof net.minecraft.world.level.block.ChorusPlantBlock || st.getBlock() instanceof net.minecraft.world.level.block.ChorusFlowerBlock || st.getBlock() instanceof net.minecraft.world.level.block.IronBarsBlock) {
-                        java.util.TreeMap<String, String> props = new java.util.TreeMap<>();
-                        BlockState dflt = st.getBlock().defaultBlockState();
-                        for (java.util.Map.Entry<net.minecraft.world.level.block.state.properties.Property<?>, Comparable<?>> pe : st.getValues().entrySet()) if (!pe.getValue().equals(dflt.getValue(pe.getKey()))) props.put(pe.getKey().getName(), String.valueOf(pe.getValue()));
-                        StringBuilder ps = new StringBuilder("[");
-                        for (java.util.Map.Entry<String, String> pe : props.entrySet()) ps.append(ps.length() > 1 ? "," : "").append(pe.getKey()).append("=").append(pe.getValue());
-                        if (!props.isEmpty()) n += ps.append("]");
-                    } else if (st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DISTANCE)) {
-                        n += "[distance=" + st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.DISTANCE) + (waterlogged ? ",waterlogged=true" : "") + "]";
-                    } else if (st.getBlock() instanceof net.minecraft.world.level.block.HugeMushroomBlock) {
-                        n += "[" + (st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOWN) ? "1" : "0") + (st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.EAST) ? "1" : "0") + (st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.NORTH) ? "1" : "0") + (st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.SOUTH) ? "1" : "0") + (st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.UP) ? "1" : "0") + (st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WEST) ? "1" : "0") + "]";
-                    } else if (st.getBlock() instanceof net.minecraft.world.level.block.BambooStalkBlock) {
-                        n += "[leaves=" + st.getValue(net.minecraft.world.level.block.BambooStalkBlock.LEAVES).getSerializedName() + ",stage=" + st.getValue(net.minecraft.world.level.block.BambooStalkBlock.STAGE) + "]";
-                    } else if (st.is(net.minecraft.tags.BlockTags.LOGS) && st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.AXIS)) {
-                        n += "[axis=" + st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.AXIS).getSerializedName() + "]";
-                    } else if (st.getBlock() instanceof net.minecraft.world.level.block.PinkPetalsBlock) {
-                        n += "[facing=" + st.getValue(net.minecraft.world.level.block.PinkPetalsBlock.FACING).getSerializedName() + ",flower_amount=" + st.getValue(net.minecraft.world.level.block.PinkPetalsBlock.AMOUNT) + "]";
-                    } else if (waterlogged) {
-                        n += "[waterlogged=true]";
-                    }
+                    String n = describe(st);
                     if (n.equals(last)) {
                         run++;
                     } else {
@@ -313,5 +299,36 @@ public class WgSurfaceOracle {
                 out.println(sb);
             }
         }
+    }
+
+    // The reduced block name Firn's terrain and feature blocks are compared by.
+    static String describe(BlockState st) {
+        String n = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getPath();
+        if (n.equals("bee_nest")) n = "air";
+        if (st.getBlock() instanceof net.minecraft.world.level.block.SweetBerryBushBlock && st.getValue(net.minecraft.world.level.block.SweetBerryBushBlock.AGE) > 0) {
+            n += "[age=" + st.getValue(net.minecraft.world.level.block.SweetBerryBushBlock.AGE) + "]";
+        }
+        boolean waterlogged = st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED) && st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED);
+        if (st.getBlock() instanceof net.minecraft.world.level.block.ChorusPlantBlock || st.getBlock() instanceof net.minecraft.world.level.block.ChorusFlowerBlock || st.getBlock() instanceof net.minecraft.world.level.block.IronBarsBlock) {
+            java.util.TreeMap<String, String> props = new java.util.TreeMap<>();
+            BlockState dflt = st.getBlock().defaultBlockState();
+            for (java.util.Map.Entry<net.minecraft.world.level.block.state.properties.Property<?>, Comparable<?>> pe : st.getValues().entrySet()) if (!pe.getValue().equals(dflt.getValue(pe.getKey()))) props.put(pe.getKey().getName(), String.valueOf(pe.getValue()));
+            StringBuilder ps = new StringBuilder("[");
+            for (java.util.Map.Entry<String, String> pe : props.entrySet()) ps.append(ps.length() > 1 ? "," : "").append(pe.getKey()).append("=").append(pe.getValue());
+            if (!props.isEmpty()) n += ps.append("]");
+        } else if (st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DISTANCE)) {
+            n += "[distance=" + st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.DISTANCE) + (waterlogged ? ",waterlogged=true" : "") + "]";
+        } else if (st.getBlock() instanceof net.minecraft.world.level.block.HugeMushroomBlock) {
+            n += "[" + (st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOWN) ? "1" : "0") + (st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.EAST) ? "1" : "0") + (st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.NORTH) ? "1" : "0") + (st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.SOUTH) ? "1" : "0") + (st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.UP) ? "1" : "0") + (st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WEST) ? "1" : "0") + "]";
+        } else if (st.getBlock() instanceof net.minecraft.world.level.block.BambooStalkBlock) {
+            n += "[leaves=" + st.getValue(net.minecraft.world.level.block.BambooStalkBlock.LEAVES).getSerializedName() + ",stage=" + st.getValue(net.minecraft.world.level.block.BambooStalkBlock.STAGE) + "]";
+        } else if (st.is(net.minecraft.tags.BlockTags.LOGS) && st.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.AXIS)) {
+            n += "[axis=" + st.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.AXIS).getSerializedName() + "]";
+        } else if (st.getBlock() instanceof net.minecraft.world.level.block.PinkPetalsBlock) {
+            n += "[facing=" + st.getValue(net.minecraft.world.level.block.PinkPetalsBlock.FACING).getSerializedName() + ",flower_amount=" + st.getValue(net.minecraft.world.level.block.PinkPetalsBlock.AMOUNT) + "]";
+        } else if (waterlogged) {
+            n += "[waterlogged=true]";
+        }
+        return n;
     }
 }

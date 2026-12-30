@@ -1,0 +1,288 @@
+package net.minecraft.world.level.levelgen;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.function.Predicate;
+import net.minecraft.commands.arguments.blocks.BlockStateParser;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.StructureManager;
+import net.minecraft.world.level.WorldGenLevel;
+import net.minecraft.world.level.block.entity.RandomizableContainerBlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
+import net.minecraft.world.level.chunk.ProtoChunk;
+import net.minecraft.world.level.chunk.UpgradeData;
+import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece;
+import net.minecraft.world.level.levelgen.structure.Structure;
+import net.minecraft.world.level.levelgen.structure.StructureStart;
+
+/**
+ * usage: WgStructureBlockOracle &lt;village_probe dump&gt; &lt;terrain|full&gt; -- builds every dumped chunk with vanilla terrain,
+ * beardifier, structure placement and the features Firn has, and compares it block by block.
+ * Blocks a structure wrote must have the identical block state; the rest is compared like the feature gate.
+ */
+public class WgStructureBlockOracle {
+    static final Set<String> SUPPORTED = Set.of(
+            "pillager_outpost", "village_desert", "village_plains", "village_savanna", "village_snowy", "village_taiga");
+    static final int REFERENCE_RADIUS = 8;
+
+    record Dump(long seed, int cx, int cz, List<String> columns, Set<String> loot, List<String> entities) {}
+
+    static final class Totals {
+        int chunks;
+        long blocks;
+        long structureBlocks;
+        long relaxed;
+        long wrong;
+        int containers;
+        int wrongContainers;
+        int entities;
+        int wrongEntities;
+        // Differences per "chunk kind vanilla>firn", to tell one cause from another.
+        final Map<String, Integer> kinds = new TreeMap<>();
+    }
+
+    /** Vanilla starts and references of one seed. */
+    static final class World {
+        final WgVanilla vanilla;
+        final long seed;
+        final ChunkGeneratorStructureState state;
+        final Map<ChunkPos, List<StructureStart>> starts = new HashMap<>();
+        final StructureManager manager;
+
+        World(WgVanilla vanilla, long seed) {
+            this.vanilla = vanilla;
+            this.seed = seed;
+            state = vanilla.structureState(vanilla.randomState(seed), seed);
+            manager = new StructureManager(null, new WorldOptions(seed, true, false), null) {
+                @Override
+                public List<StructureStart> startsForStructure(ChunkPos at, Predicate<Structure> wanted) {
+                    return references(at, wanted);
+                }
+            };
+        }
+
+        List<StructureStart> startsAt(ChunkPos at) {
+            return starts.computeIfAbsent(at, pos -> {
+                var chunk = new ProtoChunk(pos, UpgradeData.EMPTY, vanilla.height,
+                        vanilla.access.registryOrThrow(Registries.BIOME), null);
+                vanilla.generator.createStructures(vanilla.access, state,
+                        WgVanilla.structureManager(seed), chunk, vanilla.templates);
+                var registry = vanilla.access.registryOrThrow(Registries.STRUCTURE);
+                var found = new ArrayList<StructureStart>();
+                for (var entry : chunk.getAllStarts().entrySet()) {
+                    String name = registry.getKey(entry.getKey()).getPath();
+                    if (entry.getValue().isValid() && SUPPORTED.contains(name)) found.add(entry.getValue());
+                }
+                return found;
+            });
+        }
+
+        List<StructureStart> references(ChunkPos at, Predicate<Structure> wanted) {
+            var out = new ArrayList<StructureStart>();
+            for (int x = at.x - REFERENCE_RADIUS; x <= at.x + REFERENCE_RADIUS; x++) {
+                for (int z = at.z - REFERENCE_RADIUS; z <= at.z + REFERENCE_RADIUS; z++) {
+                    for (StructureStart start : startsAt(new ChunkPos(x, z))) {
+                        if (!wanted.test(start.getStructure())) continue;
+                        if (start.getBoundingBox().intersects(at.getMinBlockX(), at.getMinBlockZ(),
+                                at.getMaxBlockX(), at.getMaxBlockZ())) out.add(start);
+                    }
+                }
+            }
+            return out;
+        }
+
+        /** The structure half of ChunkGenerator.applyBiomeDecoration for one step. */
+        void place(int step, WorldgenRandom rnd, long decorationSeed, ChunkPos at, WgFeatures.Region region,
+                WorldGenLevel level, NoiseBasedChunkGenerator generator) {
+            var area = new BoundingBox(at.getMinBlockX(), region.minY + 1, at.getMinBlockZ(),
+                    at.getMaxBlockX(), region.minY + region.height - 1, at.getMaxBlockZ());
+            var ofStep = vanilla.access.registryOrThrow(Registries.STRUCTURE).stream()
+                    .filter(s -> s.step().ordinal() == step).toList();
+            for (int index = 0; index < ofStep.size(); index++) {
+                Structure structure = ofStep.get(index);
+                rnd.setFeatureSeed(decorationSeed, index, step);
+                for (StructureStart start : references(at, s -> s == structure)) {
+                    region.placingStructure = true;
+                    start.placeInChunk(level, manager, generator, rnd, area, at);
+                    region.placingStructure = false;
+                }
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        List<Dump> dumps = read(Path.of(args[0]));
+        boolean terrain = args[1].equals("terrain");
+        WgVanilla vanilla = new WgVanilla();
+        // Keeps the full vanilla block tags the line above bound.
+        WgCarve.tagsBound = true;
+        WgFeatures.registries = vanilla.access;
+        WgSurfaceOracle.Env env = WgSurfaceOracle.env("overworld");
+        env.carve = true;
+        Totals totals = new Totals();
+        World world = null;
+        Set<String> seen = new TreeSet<>();
+        for (Dump dump : dumps) {
+            if (world == null || world.seed != dump.seed) world = new World(vanilla, dump.seed);
+            final World w = world;
+            env.reset(dump.seed);
+            env.beardifier = at -> Beardifier.forStructuresInChunk(w.manager, at);
+            // Terrain stage: beardifier, surface and carvers only, to separate the two halves of a difference.
+            WgFeatures.hook = terrain ? (step, rnd, seed, chunk, region, level, gen) -> {} : w::place;
+            WgFeatures.run(env, null, "overworld", terrain ? "none" : "dir", dump.cx, dump.cz);
+            ChunkPos at = new ChunkPos(dump.cx, dump.cz);
+            for (StructureStart start : w.references(at, s -> true)) seen.add(describe(vanilla, dump.seed, start));
+            compare(dump, WgFeatures.last, totals);
+            compareLoot(dump, WgFeatures.last, totals);
+            if (!terrain) compareEntities(dump, w, totals);
+        }
+        seen.forEach(System.out::println);
+        totals.kinds.entrySet().stream().sorted(Map.Entry.<String, Integer>comparingByValue().reversed()).limit(30)
+                .forEach(e -> System.out.println("KIND " + e.getValue() + " " + e.getKey()));
+        System.out.println("chunks " + totals.chunks + " blocks " + totals.blocks + " structure_blocks "
+                + totals.structureBlocks + " reduced_name_matches " + totals.relaxed + " wrong " + totals.wrong
+                + " containers " + totals.containers + " wrong_containers " + totals.wrongContainers
+                + " entities " + totals.entities + " wrong_entities " + totals.wrongEntities);
+        System.exit(totals.wrong == 0 && totals.wrongContainers == 0 && totals.wrongEntities == 0 && totals.chunks > 0 ? 0 : 1);
+    }
+
+    static String describe(WgVanilla vanilla, long seed, StructureStart start) {
+        var registry = vanilla.access.registryOrThrow(Registries.STRUCTURE);
+        var first = (PoolElementStructurePiece) start.getPieces().get(0);
+        ResourceLocation name = registry.getKey(start.getStructure());
+        return "start " + seed + " " + name.getPath() + " " + start.getChunkPos().x + " " + start.getChunkPos().z
+                + " " + first.getElement();
+    }
+
+    static List<Dump> read(Path file) throws Exception {
+        List<Dump> dumps = new ArrayList<>();
+        Dump current = null;
+        for (String line : Files.readAllLines(file)) {
+            String[] p = line.split(" ");
+            if (p[0].equals("chunk")) {
+                current = new Dump(Long.parseLong(p[1]), Integer.parseInt(p[2]), Integer.parseInt(p[3]),
+                        new ArrayList<>(), new TreeSet<>(), new ArrayList<>());
+                dumps.add(current);
+            } else if (p[0].equals("loot")) {
+                current.loot.add(line.substring(5));
+            } else if (p[0].equals("entity")) {
+                current.entities.add(line.substring(7));
+            } else if (current != null) {
+                current.columns.add(line);
+            }
+        }
+        return dumps;
+    }
+
+    static final Map<String, BlockState> PARSED = new HashMap<>();
+
+    static BlockState parse(String name) {
+        return PARSED.computeIfAbsent(name, n -> {
+            try {
+                return BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK.asLookup(), n, false).blockState();
+            } catch (com.mojang.brigadier.exceptions.CommandSyntaxException e) {
+                return null;
+            }
+        });
+    }
+
+    static String reduce(String name) {
+        if (name.startsWith("bee_nest")) return "air";
+        if (name.startsWith("vine[")) return "vine";
+        if (name.startsWith("cocoa[")) return "cocoa";
+        return name;
+    }
+
+    static void compare(Dump dump, WgFeatures.Region region, Totals totals) {
+        ProtoChunk chunk = (ProtoChunk) region.chunk(dump.cx, dump.cz);
+        totals.chunks++;
+        if (dump.columns.size() != 256) throw new IllegalStateException("incomplete dump " + dump.cx + " " + dump.cz);
+        for (String column : dump.columns) {
+            String[] p = column.split(" ");
+            int lx = Integer.parseInt(p[0]);
+            int lz = Integer.parseInt(p[1]);
+            int y = region.minY + region.height - 1;
+            for (int i = 2; i < p.length; i++) {
+                int star = p[i].lastIndexOf('*');
+                String name = p[i].substring(0, star);
+                for (int run = Integer.parseInt(p[i].substring(star + 1)); run > 0; run--, y--) {
+                    compareBlock(dump, region, chunk, new BlockPos(dump.cx * 16 + lx, y, dump.cz * 16 + lz), name, totals);
+                }
+            }
+        }
+    }
+
+    static void compareBlock(Dump dump, WgFeatures.Region region, ProtoChunk chunk, BlockPos pos, String name,
+            Totals totals) {
+        BlockState want = chunk.getBlockState(pos);
+        boolean structure = region.structureCells.contains(pos);
+        totals.blocks++;
+        if (structure) totals.structureBlocks++;
+        if (want == parse(name)) return;
+        if (!structure && WgSurfaceOracle.describe(want).equals(reduce(name))) {
+            totals.relaxed++;
+            return;
+        }
+        String kind = dump.cx + "," + dump.cz + (structure ? " structure " : " other ")
+                + BuiltInRegistries.BLOCK.getKey(want.getBlock()).getPath() + ">" + name;
+        totals.kinds.merge(kind, 1, Integer::sum);
+        if (totals.wrong++ < 30) {
+            System.out.println("WRONG " + dump.seed + " " + pos.getX() + " " + pos.getY() + " " + pos.getZ()
+                    + (structure ? " structure" : " other") + " vanilla=" + BlockStateParser.serialize(want)
+                    + " firn=" + name);
+        }
+    }
+
+    static void compareLoot(Dump dump, WgFeatures.Region region, Totals totals) {
+        Set<String> want = new TreeSet<>();
+        for (var entry : region.blockEntities.entrySet()) {
+            BlockPos pos = entry.getKey();
+            if (pos.getX() >> 4 != dump.cx || pos.getZ() >> 4 != dump.cz) continue;
+            if (!(entry.getValue() instanceof RandomizableContainerBlockEntity box)) continue;
+            var tag = box.saveWithoutMetadata();
+            if (!tag.contains("LootTable")) continue;
+            want.add(pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + tag.getLong("LootTableSeed") + " "
+                    + new ResourceLocation(tag.getString("LootTable")).getPath());
+        }
+        Set<String> got = new TreeSet<>();
+        for (String line : dump.loot) if (line.split(" ").length == 5) got.add(line);
+        totals.containers += want.size();
+        if (want.equals(got)) return;
+        totals.wrongContainers++;
+        System.out.println("WRONG loot " + dump.cx + " " + dump.cz + " vanilla=" + want + " firn=" + got);
+    }
+
+    /** What StructureTemplate.placeEntities would create in the chunk, without creating the entities. */
+    static void compareEntities(Dump dump, World world, Totals totals) throws Exception {
+        ChunkPos at = new ChunkPos(dump.cx, dump.cz);
+        var want = new ArrayList<String>();
+        for (StructureStart start : world.references(at, s -> true)) {
+            for (var piece : start.getPieces()) {
+                var box = piece.getBoundingBox();
+                if (!box.intersects(at.getMinBlockX(), at.getMinBlockZ(), at.getMaxBlockX(), at.getMaxBlockZ())) continue;
+                var jigsaw = (PoolElementStructurePiece) piece;
+                WgTemplateEntities.add(world.vanilla, jigsaw.getElement(), jigsaw.getPosition(), jigsaw.getRotation(), at, want);
+            }
+        }
+        var got = new ArrayList<>(dump.entities);
+        want.sort(null);
+        got.sort(null);
+        totals.entities += want.size();
+        if (want.equals(got)) return;
+        totals.wrongEntities++;
+        System.out.println("WRONG entities " + dump.cx + " " + dump.cz + " vanilla=" + want + " firn=" + got);
+    }
+}

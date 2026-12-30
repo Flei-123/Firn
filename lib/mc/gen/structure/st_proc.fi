@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_proc.fi -- processor lists (rule, block_rot, protected_blocks) and their loading.
+import std.rt
+import mc.gen.wgdf_graph
+import mc.gen.wgtag
+import mc.gen.wgdf_load
+import mc.gen.structure.st_names
+import mc.gen.structure.st_json
+import mc.gen.structure.st_state
+import mc.gen.structure.st_text
+
+export {
+    Pred, Rule, Proc, ProcList, ProcSet, proc_set_new, proc_set_free, proc_load, proc_inline, proc_at, rule_at,
+    PRED_ALWAYS, PRED_BLOCK, PRED_STATE, PRED_RANDOM_BLOCK, PRED_RANDOM_STATE, PRED_TAG,
+    PROC_RULE, PROC_ROT, PROC_PROTECTED, NO_LIST,
+}
+
+const MAX_LISTS: usize = 64
+const MAX_PROCS: usize = 8
+const NO_LIST: i32 = 0 - 1
+const PRED_ALWAYS: u8 = 0
+const PRED_BLOCK: u8 = 1
+const PRED_STATE: u8 = 2
+const PRED_RANDOM_BLOCK: u8 = 3
+const PRED_RANDOM_STATE: u8 = 4
+const PRED_TAG: u8 = 5
+const PROC_RULE: u8 = 1
+const PROC_ROT: u8 = 2
+const PROC_PROTECTED: u8 = 3
+
+struct Pred {
+    kind: u8,
+    name: i32,
+    state: i32,
+    prob: f32,
+    tag: u64,
+}
+
+struct Rule {
+    input: Pred,
+    loc: Pred,
+    out: i32,
+}
+
+struct Proc {
+    kind: u8,
+    nrules: usize,
+    rules: u64,
+    integrity: f32,
+    tag: u64,
+}
+
+struct ProcList {
+    name: i32,
+    n: usize,
+    p: [Proc; 8],
+}
+
+struct ProcSet {
+    n: usize,
+    l: [ProcList; 64],
+}
+
+fn proc_set_new() -> *mut ProcSet {
+    let s: *mut ProcSet = rt.heap_alloc(wgdf_graph.wg_size_of[ProcSet]()) as *mut ProcSet
+    rt.mem_set(s as u64, 0 as u8, wgdf_graph.wg_size_of[ProcSet]())
+    return s
+}
+
+fn tag_release(tag: u64) {
+    if tag != 0 { wgtag.set_free(tag as *mut wgtag.NameSet) }
+}
+
+fn proc_release(p: *Proc) {
+    unsafe {
+        var i: usize = 0
+        while i < (*p).nrules {
+            let r: *Rule = rule_at(p, i)
+            tag_release((*r).input.tag)
+            tag_release((*r).loc.tag)
+            i = i + 1
+        }
+        if (*p).nrules > 0 { rt.heap_free((*p).rules, (*p).nrules * wgdf_graph.wg_size_of[Rule]()) }
+        tag_release((*p).tag)
+    }
+}
+
+fn proc_set_free(s: *mut ProcSet) {
+    unsafe {
+        var i: usize = 0
+        while i < (*s).n {
+            var k: usize = 0
+            while k < (*s).l[i].n {
+                proc_release(&(*s).l[i].p[k])
+                k = k + 1
+            }
+            i = i + 1
+        }
+        rt.heap_free(s as u64, wgdf_graph.wg_size_of[ProcSet]())
+    }
+}
+
+fn proc_at(s: *ProcSet, list: i32) -> *ProcList {
+    unsafe { return &(*s).l[list as usize] }
+}
+
+fn rule_at(p: *Proc, i: usize) -> *mut Rule {
+    unsafe { return ((*p).rules + ((i * wgdf_graph.wg_size_of[Rule]()) as u64)) as *mut Rule }
+}
+
+// "#minecraft:doors" and "minecraft:doors" both name the tag.
+fn tag_load(root: str, text: str) -> u64 {
+    var name: str = text
+    if name.n > 0 && st_text.str_find(name, 35 as u8, 0) == 0 { name = st_text.str_range(name, 1, name.n) }
+    let set: *mut wgtag.NameSet = wgtag.set_new()
+    wgtag.tag_collect(root, wgdf_load.strip_ns(name), set, 0)
+    return set as u64
+}
+
+#[allow_fp]
+// Interning copies the text, so the local buffer does not escape.
+#[allow_escape]
+fn pred_load(doc: *mut st_json.Doc, obj: u32, root: str, st: *mut st_state.States, names: *mut st_names.Names, out: *mut Pred) -> bool {
+    unsafe {
+        *out = Pred { kind: PRED_ALWAYS, name: st_names.NO_NAME, state: st_state.NO_STATE, prob: 1.0f, tag: 0 }
+        let kind: str = st_json.bare_field(doc, obj, "predicate_type")
+        (*out).prob = st_json.float_field(doc, obj, "probability", 1.0f)
+        if kind == "always_true" { return true }
+        if kind == "block_match" || kind == "random_block_match" {
+            if kind == "block_match" { (*out).kind = PRED_BLOCK } else { (*out).kind = PRED_RANDOM_BLOCK }
+            (*out).name = st_names.intern(names, st_json.bare_field(doc, obj, "block"))
+            return true
+        }
+        if kind == "blockstate_match" || kind == "random_blockstate_match" {
+            if kind == "blockstate_match" { (*out).kind = PRED_STATE } else { (*out).kind = PRED_RANDOM_STATE }
+            var text: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
+            st_json.state_text(doc, st_json.field(doc, obj, "block_state"), &text)
+            (*out).state = st_state.state_intern(st, st_text.text_str(&text))
+            return (*out).state != st_state.NO_STATE
+        }
+        if kind == "tag_match" {
+            (*out).kind = PRED_TAG
+            (*out).tag = tag_load(root, st_json.text_field(doc, obj, "tag"))
+            return true
+        }
+        return false
+    }
+}
+
+// Interning copies the text, so the local buffer does not escape.
+#[allow_escape]
+fn rules_load(doc: *mut st_json.Doc, obj: u32, root: str, st: *mut st_state.States, names: *mut st_names.Names, p: *mut Proc) -> bool {
+    unsafe {
+        let list: u32 = st_json.field(doc, obj, "rules")
+        (*p).nrules = st_json.count(doc, list)
+        if (*p).nrules == 0 { return true }
+        (*p).rules = rt.heap_alloc((*p).nrules * wgdf_graph.wg_size_of[Rule]())
+        rt.mem_set((*p).rules, 0 as u8, (*p).nrules * wgdf_graph.wg_size_of[Rule]())
+        var i: usize = 0
+        while i < (*p).nrules {
+            let r: u32 = st_json.item(doc, list, i)
+            // Position predicates and block entity modifiers belong to structures that are not ported yet.
+            if st_json.field(doc, r, "position_predicate") != st_json.NONE { return false }
+            if st_json.field(doc, r, "block_entity_modifier") != st_json.NONE { return false }
+            let out: *mut Rule = rule_at(p, i)
+            if !pred_load(doc, st_json.field(doc, r, "input_predicate"), root, st, names, &(*out).input) { return false }
+            if !pred_load(doc, st_json.field(doc, r, "location_predicate"), root, st, names, &(*out).loc) { return false }
+            var text: st_text.Text = st_text.Text { b: [0; 192], n: 0 }
+            st_json.state_text(doc, st_json.field(doc, r, "output_state"), &text)
+            (*out).out = st_state.state_intern(st, st_text.text_str(&text))
+            if (*out).out == st_state.NO_STATE { return false }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+#[allow_fp]
+fn proc_read(doc: *mut st_json.Doc, obj: u32, root: str, st: *mut st_state.States, names: *mut st_names.Names, p: *mut Proc) -> bool {
+    unsafe {
+        let kind: str = st_json.bare_field(doc, obj, "processor_type")
+        if kind == "rule" {
+            (*p).kind = PROC_RULE
+            return rules_load(doc, obj, root, st, names, p)
+        }
+        if kind == "block_rot" {
+            (*p).kind = PROC_ROT
+            (*p).integrity = st_json.float_field(doc, obj, "integrity", 1.0f)
+            let tag: str = st_json.text_field(doc, obj, "rottable_blocks")
+            if tag.n > 0 { (*p).tag = tag_load(root, tag) }
+            return true
+        }
+        if kind == "protected_blocks" {
+            (*p).kind = PROC_PROTECTED
+            (*p).tag = tag_load(root, st_json.text_field(doc, obj, "value"))
+            return true
+        }
+        return false
+    }
+}
+
+fn list_read(doc: *mut st_json.Doc, array: u32, root: str, st: *mut st_state.States, names: *mut st_names.Names, out: *mut ProcList) -> bool {
+    unsafe {
+        (*out).n = st_json.count(doc, array)
+        if (*out).n > MAX_PROCS { return false }
+        var i: usize = 0
+        while i < (*out).n {
+            if !proc_read(doc, st_json.item(doc, array, i), root, st, names, &(*out).p[i]) { return false }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+// A list written inline in a pool element. Negative result: unsupported.
+fn proc_inline(s: *mut ProcSet, doc: *mut st_json.Doc, obj: u32, root: str, st: *mut st_state.States, names: *mut st_names.Names) -> i32 {
+    unsafe {
+        let array: u32 = st_json.field(doc, obj, "processors")
+        if st_json.count(doc, array) == 0 { return NO_LIST }
+        if (*s).n >= MAX_LISTS { return NO_LIST }
+        (*s).l[(*s).n].name = st_names.NO_NAME
+        if !list_read(doc, array, root, st, names, &(*s).l[(*s).n]) { return NO_LIST - 1 }
+        (*s).n = (*s).n + 1
+        return ((*s).n as i32) - 1
+    }
+}
+
+// The named list processor_list/<name>.json, loaded once. NO_LIST when empty, below NO_LIST when unsupported.
+fn proc_load(s: *mut ProcSet, root: str, name: str, st: *mut st_state.States, names: *mut st_names.Names) -> i32 {
+    unsafe {
+        let id: i32 = st_names.intern(names, name)
+        var i: usize = 0
+        while i < (*s).n {
+            if (*s).l[i].name == id { return i as i32 }
+            i = i + 1
+        }
+        var doc: st_json.Doc = st_json.doc_blank()
+        var result: i32 = NO_LIST - 1
+        if st_json.doc_open(root, "processor_list", name, &doc) {
+            result = proc_inline(s, &doc, st_json.top(&doc), root, st, names)
+            if result >= 0 { (*s).l[result as usize].name = id }
+        }
+        st_json.doc_close(&doc)
+        return result
+    }
+}

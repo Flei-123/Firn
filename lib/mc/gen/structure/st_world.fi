@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_world.fi -- what structure starts ask the noise terrain: base heights and biomes.
+// Heights come from the bare density (no beardifier, no surface rules), like vanilla getBaseHeight.
+import std.rt
+import mc.gen.wgdf_graph
+import mc.gen.wgdf_eval
+import mc.gen.wgdf_fill
+import mc.gen.wgdf_fluid
+import mc.gen.wgbio_source
+
+export { World, world_new, world_free, world_height, world_biome, world_biome_from, world_biome_name, HEIGHT_SURFACE, HEIGHT_FLOOR }
+
+const HEIGHT_SURFACE: i32 = 0
+const HEIGHT_FLOOR: i32 = 1
+const CELLS: usize = 4096
+
+struct Cell {
+    valid: bool,
+    x: i32,
+    z: i32,
+    surface: [i32; 64],
+    floor: [i32; 64],
+}
+
+struct World {
+    g: *mut wgdf_graph.WgGraph,
+    ns: *mut wgdf_eval.WgNoises,
+    bio: *mut wgbio_source.BioSource,
+    root: i32,
+    buf: u64,
+    cells: u64,
+}
+
+fn chunk_bytes(g: *wgdf_graph.WgGraph) -> usize {
+    unsafe { return ((*g).height as usize) * 256 }
+}
+
+fn world_new(g: *mut wgdf_graph.WgGraph, bio: *mut wgbio_source.BioSource, root: i32, seed: i64) -> *mut World {
+    unsafe {
+        let w: *mut World = rt.heap_alloc(wgdf_graph.wg_size_of[World]()) as *mut World
+        (*w).g = g
+        (*w).bio = bio
+        (*w).root = root
+        (*w).ns = wgdf_eval.noises_alloc()
+        wgdf_eval.noises_build(g, (*w).ns, seed)
+        (*w).buf = rt.heap_alloc(chunk_bytes(g))
+        (*w).cells = rt.heap_alloc(CELLS * wgdf_graph.wg_size_of[Cell]())
+        rt.mem_set((*w).cells, 0 as u8, CELLS * wgdf_graph.wg_size_of[Cell]())
+        return w
+    }
+}
+
+fn world_free(w: *mut World) {
+    unsafe {
+        rt.heap_free((*w).buf, chunk_bytes((*w).g))
+        rt.heap_free((*w).cells, CELLS * wgdf_graph.wg_size_of[Cell]())
+        rt.heap_free((*w).ns as u64, wgdf_eval.NOISES_BYTES)
+        rt.heap_free(w as u64, wgdf_graph.wg_size_of[World]())
+    }
+}
+
+fn column_scan(w: *World, lx: i32, lz: i32, kind: i32) -> i32 {
+    unsafe {
+        var y: i32 = (*(*w).g).height - 1
+        while y >= 0 {
+            let st: u8 = rt.ld8((*w).buf, (((y * 16 + lz) * 16 + lx) as usize))
+            var hit: bool = st != wgdf_fluid.STATE_AIR
+            if kind == HEIGHT_FLOOR { hit = hit && st != wgdf_fluid.STATE_WATER && st != wgdf_fluid.STATE_LAVA }
+            if hit { return (*(*w).g).min_y + y + 1 }
+            y = y - 1
+        }
+        return (*(*w).g).min_y
+    }
+}
+
+// Fills one noise cell column (cw x cw blocks) and remembers its heights.
+fn cell_load(w: *mut World, cell: *mut Cell, ix: i32, iz: i32, cw: i32) {
+    unsafe {
+        let x: i32 = ix * cw
+        let z: i32 = iz * cw
+        let cx: i32 = x >> 4
+        let cz: i32 = z >> 4
+        wgdf_fill.fill_part((*w).g, (*w).ns, (*w).root, cx, cz, x & 15, z & 15, cw, true, (*w).buf as *mut u8)
+        var dz: i32 = 0
+        while dz < cw {
+            var dx: i32 = 0
+            while dx < cw {
+                (*cell).surface[(dz * cw + dx) as usize] = column_scan(w, (x & 15) + dx, (z & 15) + dz, HEIGHT_SURFACE)
+                (*cell).floor[(dz * cw + dx) as usize] = column_scan(w, (x & 15) + dx, (z & 15) + dz, HEIGHT_FLOOR)
+                dx = dx + 1
+            }
+            dz = dz + 1
+        }
+        (*cell).valid = true
+        (*cell).x = ix
+        (*cell).z = iz
+    }
+}
+
+// First free y above the topmost block that counts for `kind`.
+fn world_height(w: *mut World, x: i32, z: i32, kind: i32) -> i32 {
+    unsafe {
+        let cw: i32 = (*(*w).g).size_h * 4
+        let ix: i32 = wgdf_eval.floor_div(x, cw)
+        let iz: i32 = wgdf_eval.floor_div(z, cw)
+        let slot: usize = (((ix & 63) * 64) + (iz & 63)) as usize
+        let cell: *mut Cell = ((*w).cells + ((slot * wgdf_graph.wg_size_of[Cell]()) as u64)) as *mut Cell
+        if !(*cell).valid || (*cell).x != ix || (*cell).z != iz { cell_load(w, cell, ix, iz, cw) }
+        let at: usize = ((z - iz * cw) * cw + (x - ix * cw)) as usize
+        if kind == HEIGHT_FLOOR { return (*cell).floor[at] }
+        return (*cell).surface[at]
+    }
+}
+
+fn world_biome(w: *mut World, qx: i32, qy: i32, qz: i32) -> usize {
+    unsafe { return wgbio_source.bio_sample((*w).bio, (*w).g, (*w).ns, qx, qy, qz) }
+}
+
+// As world_biome, carrying the previous tree hit like vanilla's per thread cache: it decides ties.
+fn world_biome_from(w: *mut World, qx: i32, qy: i32, qz: i32, last: *mut i32) -> usize {
+    unsafe { return wgbio_source.bio_sample_from((*w).bio, (*w).g, (*w).ns, qx, qy, qz, last) }
+}
+
+fn world_biome_name(w: *World, idx: usize) -> str {
+    unsafe { return wgbio_source.bio_name((*w).bio, idx) }
+}

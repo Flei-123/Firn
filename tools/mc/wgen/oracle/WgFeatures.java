@@ -19,18 +19,34 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.UpgradeData;
+import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.Climate;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.GenerationStep;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.EntityBlock;
 import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.ChunkStatus;
+import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.levelgen.feature.OreFeature;
 import net.minecraft.world.level.levelgen.feature.ScatteredOreFeature;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 
 public class WgFeatures {
+    /** Runs before the features of a decoration step of chunk (nx, nz), as ChunkGenerator does for structures. */
+    interface StepHook {
+        void place(int step, WorldgenRandom rnd, long decorationSeed, ChunkPos chunk, Region region, WorldGenLevel level, NoiseBasedChunkGenerator gen);
+    }
+
+    static StepHook hook;
+    // Template placement looks block states up through the level.
+    static net.minecraft.core.RegistryAccess registries;
+    static Region last;
     static long key(int x, int z) {
         return ((long) x << 32) ^ (z & 0xffffffffL);
     }
@@ -47,17 +63,39 @@ public class WgFeatures {
         RandomSource rnd = new XoroshiroRandomSource(0L);
         boolean setOn;
         String setFile;
+        // Non-null with structures: containers need their block entity to draw the loot seed.
+        Map<BlockPos, BlockEntity> blockEntities;
+        // Positions a structure wrote and no feature overwrote since.
+        Set<BlockPos> structureCells = new java.util.HashSet<>();
+        boolean placingStructure;
+        ChunkAccess empty;
 
         void set(BlockPos p, BlockState st) {
+            if (placingStructure) structureCells.add(p.immutable());
+            else structureCells.remove(p);
+            if (blockEntities != null) blockEntities.remove(p);
             ChunkAccess c = chunk(p.getX() >> 4, p.getZ() >> 4);
             c.setBlockState(p, st, false);
-            for (java.util.Map.Entry<Heightmap.Types, Heightmap> en : c.getHeightmaps()) en.getValue().update(p.getX() & 15, p.getY(), p.getZ() & 15, st);
+            for (java.util.Map.Entry<Heightmap.Types, Heightmap> en : c.getHeightmaps()) {
+                // Vanilla leaves the worldgen heightmaps as the carvers left them; ores and paths read them.
+                boolean frozen = en.getKey() == Heightmap.Types.WORLD_SURFACE_WG || en.getKey() == Heightmap.Types.OCEAN_FLOOR_WG;
+                if (!frozen) en.getValue().update(p.getX() & 15, p.getY(), p.getZ() & 15, st);
+            }
         }
 
         ChunkAccess chunk(int x, int z) {
             WgSurfaceOracle.Built b = grid.get(key(x, z));
+            // Processors read every template position, also ones outside the grid that they will not place.
+            if (b == null && placingStructure) return empty;
             if (b == null) throw new IllegalStateException("chunk outside grid " + x + "," + z);
             return b.chunk;
+        }
+
+        BlockEntity blockEntity(BlockPos p) {
+            if (blockEntities == null) return null;
+            BlockState st = chunk(p.getX() >> 4, p.getZ() >> 4).getBlockState(p);
+            if (!(st.getBlock() instanceof EntityBlock owner)) return null;
+            return blockEntities.computeIfAbsent(p.immutable(), at -> owner.newBlockEntity(at, st));
         }
 
         boolean canWrite(BlockPos p) {
@@ -83,6 +121,8 @@ public class WgFeatures {
                     }
                     break;
                 case "getSeed": return r.seed;
+                case "registryAccess": return registries;
+                case "enabledFeatures": return net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS;
                 case "getBiomeManager": return r.bm;
                 case "ensureCanWrite": return r.canWrite((BlockPos) args[0]);
                 case "getBlockState": {
@@ -121,13 +161,19 @@ public class WgFeatures {
                     BlockPos p = (BlockPos) args[0];
                     return ((java.util.function.Predicate<net.minecraft.world.level.material.FluidState>) args[1]).test(r.chunk(p.getX() >> 4, p.getZ() >> 4).getBlockState(p).getFluidState());
                 }
-                case "getBlockEntity": return args.length == 2 ? java.util.Optional.empty() : null;
+                case "getBlockEntity": {
+                    if (args.length == 2) return java.util.Optional.empty();
+                    return r.blockEntity((BlockPos) args[0]);
+                }
                 case "scheduleTick": return null;
                 case "blockUpdated": return null;
                 case "levelEvent": return null;
                 case "gameEvent": return null;
                 case "setCurrentlyGenerating": return null;
-                case "getLevel": return fakeLevel();
+                case "getLevel":
+                    // Template placement skips an entity it cannot create; mobs do not change any block.
+                    if (r.placingStructure) throw new IllegalStateException("no entities");
+                    return fakeLevel();
                 case "addFreshEntity": return true;
                 case "getRandom": return r.rnd;
                 case "getBrightness": return 0;
@@ -203,12 +249,17 @@ public class WgFeatures {
         int minY = e.ngs.noiseSettings().minY();
         int height = e.ngs.noiseSettings().height();
         Region r = new Region();
+        last = r;
+        if (hook != null) r.blockEntities = new HashMap<>();
         r.grid = new HashMap<>();
         r.seed = e.seed;
+        r.empty = new ProtoChunk(new ChunkPos(0, 0), UpgradeData.EMPTY, LevelHeightAccessor.create(minY, height), e.biomeReg, null);
         r.minY = minY;
         r.height = height;
         for (int dx = -2; dx <= 2; dx++)
             for (int dz = -2; dz <= 2; dz++) r.grid.put(key(cx + dx, cz + dz), e.build(cx + dx, cz + dz));
+        // Decoration runs on carved chunks: their setBlockState no longer touches the worldgen heightmaps.
+        for (WgSurfaceOracle.Built b : r.grid.values()) ((ProtoChunk) b.chunk).setStatus(ChunkStatus.CARVERS);
         int fillMinY = minY >> 2;
         int fillMaxY = fillMinY + (height >> 2);
         BiomeManager.NoiseBiomeSource nbs = (qx, qy, qz) -> {
@@ -221,9 +272,9 @@ public class WgFeatures {
         r.bm = new BiomeManager(nbs, BiomeManager.obfuscateSeed(e.seed));
         WorldGenLevel level = level(r);
         boolean oresOnly = filter.equals("ore");
-        boolean dirOnly = filter.equals("dir");
+        boolean dirOnly = filter.equals("dir") || filter.equals("none");
         Set<String> allowed = new java.util.HashSet<>();
-        if (dirOnly) {
+        if (filter.equals("dir")) {
             String d = System.getProperty("wg.ftdir");
             String[] fl = new java.io.File(d).list();
             if (fl != null) for (String f : fl) if (f.endsWith(".json")) allowed.add(f.substring(0, f.length() - 5));
@@ -263,7 +314,9 @@ public class WgFeatures {
                 for (int ax = -1; ax <= 1; ax++)
                     for (int az = -1; az <= 1; az++)
                         for (ResourceKey<Biome> k : r.grid.get(key(nx + ax, nz + az)).memo.values()) set.add(e.biomeOf(k));
-                for (int j = 0; j < steps.size(); j++) {
+                for (int j = 0; j < Math.max(steps.size(), GenerationStep.Decoration.values().length); j++) {
+                    if (hook != null) hook.place(j, rnd, l, new ChunkPos(nx, nz), r, level, gen);
+                    if (j >= steps.size()) continue;
                     java.util.TreeSet<Integer> idx = new java.util.TreeSet<>();
                     java.util.function.ToIntFunction<PlacedFeature> mapping = (java.util.function.ToIntFunction<PlacedFeature>) indexM.invoke(steps.get(j));
                     for (Holder<Biome> b : set) {
@@ -309,6 +362,6 @@ public class WgFeatures {
             }
         }
         for (String f : failed) System.err.println("FAILED " + f);
-        WgSurfaceOracle.dump(out, r.grid.get(key(cx, cz)).chunk, e.seed, cx, cz, minY, height);
+        if (out != null) WgSurfaceOracle.dump(out, r.grid.get(key(cx, cz)).chunk, e.seed, cx, cz, minY, height);
     }
 }
