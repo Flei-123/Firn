@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/server/mob/path/path_eval.fi -- where a walker can go from a cell (vanilla 1.20.1 WalkNodeEvaluator).
+
+import std.math
+import mc.server.ent.ent_move
+import mc.server.mob.mob_blocks
+import mc.server.mob.path.path_blocks
+import mc.server.mob.path.path_nodes as pn
+import mc.server.mob.path.path_types as pt
+import mc.server.mob.path.path_world as pw
+
+export { Walker, Eval, neighbors, start_node, walker_type, NEIGHBOR_CAP }
+
+const NEIGHBOR_CAP: usize = 8
+const JUMP_HEIGHT: f64 = 1.125
+const FLOOR_MARGIN: f64 = 0.001
+const CEILING_MARGIN: f64 = 0.002
+
+// The body that wants to move.
+struct Walker {
+    x: f64,
+    y: f64,
+    z: f64,
+    width: f64,
+    height: f64,
+    step: f64,
+    max_fall: i32,
+    on_ground: bool,
+    in_water: bool,
+    can_float: bool,
+    can_open_doors: bool,
+    can_pass_doors: bool,
+    over_fences: bool,
+    malus: pt.Malus,
+}
+
+struct Eval {
+    world: *mut pw.PathWorld,
+    walker: *mut Walker,
+    pool: *mut pn.Pool,
+}
+
+fn floor_i(v: f64) -> i32 { return math.floor(v) as i32 }
+
+fn malus(ev: *mut Eval, kind: i32) -> f32 {
+    unsafe { return pt.malus_of(&(*(*ev).walker).malus, kind) }
+}
+
+// Doors and rails read differently depending on who asks and from where.
+fn seen_as(ev: *mut Eval, kind: i32) -> i32 {
+    unsafe {
+        let a: *mut Walker = (*ev).walker
+        if kind == pt.PT_DOOR_WOOD_CLOSED && (*a).can_open_doors && (*a).can_pass_doors { return pt.PT_WALKABLE_DOOR }
+        if kind == pt.PT_DOOR_OPEN && !(*a).can_pass_doors { return pt.PT_BLOCKED }
+        if kind == pt.PT_RAIL && !on_rail(ev) { return pt.PT_UNPASSABLE_RAIL }
+        return kind
+    }
+}
+
+fn on_rail(ev: *mut Eval) -> bool {
+    unsafe {
+        let w: *mut pw.PathWorld = (*ev).world
+        let x: i32 = floor_i((*(*ev).walker).x)
+        let y: i32 = floor_i((*(*ev).walker).y)
+        let z: i32 = floor_i((*(*ev).walker).z)
+        let here: u32 = pw.pw_class(w, pw.pw_state(w, x, y, z))
+        let below: u32 = pw.pw_class(w, pw.pw_state(w, x, y - 1, z))
+        return ((here | below) & mob_blocks.CL_RAIL) != 0 as u32
+    }
+}
+
+// The type a whole body standing at this cell gets: a fence anywhere wins, then anything forbidden, else the dearest.
+fn walker_type(ev: *mut Eval, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        let a: *mut Walker = (*ev).walker
+        let wide: i32 = floor_i((*a).width + 1.0)
+        let tall: i32 = floor_i((*a).height + 1.0)
+        var found: u32 = 0 as u32
+        var origin: i32 = pt.PT_BLOCKED
+        var i: i32 = 0
+        while i < wide * tall * wide {
+            let kind: i32 = seen_as(ev, path_blocks.cell_type((*ev).world, x + i / (tall * wide), y + i / wide % tall, z + i % wide))
+            if i == 0 { origin = kind }
+            found = found | (1 as u32 << kind as u32)
+            i = i + 1
+        }
+        return pick_type(ev, found, origin, wide)
+    }
+}
+
+fn has(set: u32, kind: i32) -> bool { return (set & (1 as u32 << kind as u32)) != 0 as u32 }
+
+fn pick_type(ev: *mut Eval, found: u32, origin: i32, wide: i32) -> i32 {
+    if has(found, pt.PT_FENCE) { return pt.PT_FENCE }
+    if has(found, pt.PT_UNPASSABLE_RAIL) { return pt.PT_UNPASSABLE_RAIL }
+    var best: i32 = pt.PT_BLOCKED
+    var kind: i32 = 0
+    while kind < pt.PT_COUNT as i32 {
+        if has(found, kind) {
+            if malus(ev, kind) < 0.0f { return kind }
+            if malus(ev, kind) >= malus(ev, best) { best = kind }
+        }
+        kind = kind + 1
+    }
+    if origin == pt.PT_OPEN && malus(ev, best) == 0.0f && wide <= 1 { return pt.PT_OPEN }
+    return best
+}
+
+fn node_with(ev: *mut Eval, x: i32, y: i32, z: i32, kind: i32, cost: f32) -> i32 {
+    unsafe {
+        let i: i32 = pn.pool_get((*ev).pool, x, y, z)
+        if i == pn.NONE { return i }
+        let n: *mut pn.Node = pn.pool_at((*ev).pool, i)
+        (*n).kind = kind
+        if cost > (*n).cost { (*n).cost = cost }
+        return i
+    }
+}
+
+fn blocked_node(ev: *mut Eval, x: i32, y: i32, z: i32) -> i32 {
+    unsafe {
+        let i: i32 = pn.pool_get((*ev).pool, x, y, z)
+        if i == pn.NONE { return i }
+        (*pn.pool_at((*ev).pool, i)).kind = pt.PT_BLOCKED
+        (*pn.pool_at((*ev).pool, i)).cost = 0.0f - 1.0f
+        return i
+    }
+}
+
+fn floor_level(ev: *mut Eval, x: i32, y: i32, z: i32) -> f64 {
+    unsafe {
+        let w: *mut pw.PathWorld = (*ev).world
+        if (*(*ev).walker).can_float && pw.pw_water(w, pw.pw_state(w, x, y, z)) { return y as f64 + 0.5 }
+        return pw.pw_floor(w, x, y, z)
+    }
+}
+
+fn body_box(a: *mut Walker) -> ent_move.Aabb {
+    unsafe { return ent_move.aabb_at((*a).x, (*a).y, (*a).z, (*a).width, (*a).height) }
+}
+
+// Sweeps the body toward the node; a fence or closed door in the way refuses it.
+fn reachable(ev: *mut Eval, node: i32) -> bool {
+    unsafe {
+        let a: *mut Walker = (*ev).walker
+        let n: *mut pn.Node = pn.pool_at((*ev).pool, node)
+        var b: ent_move.Aabb = body_box(a)
+        let d: [f64; 3] = [(*n).x as f64 - (*a).x + (*a).width / 2.0, (*n).y as f64 - (*a).y + (*a).height / 2.0,
+            (*n).z as f64 - (*a).z + (*a).width / 2.0]
+        let size: f64 = (2.0 * (*a).width + (*a).height) / 3.0
+        let steps: i32 = math.ceil(math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / size) as i32
+        let part: f64 = (1.0f / (steps as f32)) as f64
+        var i: i32 = 1
+        while i <= steps {
+            b = ent_move.aabb_shift(b, [d[0] * part, d[1] * part, d[2] * part])
+            if !pw.pw_box_free((*ev).world, b) { return false }
+            i = i + 1
+        }
+        return true
+    }
+}
+
+fn partial(kind: i32) -> bool { return kind == pt.PT_FENCE || kind == pt.PT_DOOR_WOOD_CLOSED || kind == pt.PT_DOOR_IRON_CLOSED }
+
+struct Ask {
+    x: i32,
+    y: i32,
+    z: i32,
+    // Blocks it may still climb, the floor it comes from, the step direction and the type it comes from.
+    up: i32,
+    floor: f64,
+    dx: i32,
+    dz: i32,
+    from: i32,
+}
+
+fn may_climb(ev: *mut Eval, kind: i32) -> bool {
+    unsafe {
+        if kind == pt.PT_FENCE && !(*(*ev).walker).over_fences { return false }
+        return kind != pt.PT_UNPASSABLE_RAIL && kind != pt.PT_TRAPDOOR && kind != pt.PT_POWDER_SNOW
+    }
+}
+
+// Jumping onto the block: the head must fit above where the body takes off.
+fn climbed(ev: *mut Eval, q: Ask) -> i32 {
+    unsafe {
+        let a: *mut Walker = (*ev).walker
+        let node: i32 = accepted(ev, Ask { x: q.x, y: q.y + 1, z: q.z, up: q.up - 1, floor: q.floor, dx: q.dx, dz: q.dz, from: q.from })
+        if node == pn.NONE { return node }
+        let n: *mut pn.Node = pn.pool_at((*ev).pool, node)
+        if ((*n).kind != pt.PT_OPEN && (*n).kind != pt.PT_WALKABLE) || (*a).width >= 1.0 { return node }
+        let fx: f64 = (q.x - q.dx) as f64 + 0.5
+        let fz: f64 = (q.z - q.dz) as f64 + 0.5
+        let half: f64 = (*a).width / 2.0
+        let low: f64 = floor_level(ev, floor_i(fx), q.y + 1, floor_i(fz)) + FLOOR_MARGIN
+        let high: f64 = (*a).height + floor_level(ev, (*n).x, (*n).y, (*n).z) - CEILING_MARGIN
+        if !pw.pw_box_free((*ev).world, ent_move.Aabb { lo: [fx - half, low, fz - half], hi: [fx + half, high, fz + half] }) { return pn.NONE }
+        return node
+    }
+}
+
+// Non floating walkers sink to the bottom of the water they stand in.
+fn sunk(ev: *mut Eval, q: Ask, node: i32) -> i32 {
+    unsafe {
+        var y: i32 = q.y
+        var out: i32 = node
+        while y > (*(*ev).world).min_y {
+            y = y - 1
+            let kind: i32 = walker_type(ev, q.x, y, q.z)
+            if kind != pt.PT_WATER { return out }
+            out = node_with(ev, q.x, y, q.z, kind, malus(ev, kind))
+        }
+        return out
+    }
+}
+
+struct Fall {
+    node: i32,
+    kind: i32,
+    // The fall itself decided: nothing else applies.
+    done: bool,
+}
+
+// Down from open air to the first floor, but not further than the walker dares.
+fn dropped(ev: *mut Eval, q: Ask, node: i32) -> Fall {
+    unsafe {
+        var y: i32 = q.y
+        var count: i32 = 0
+        var kind: i32 = pt.PT_OPEN
+        while kind == pt.PT_OPEN {
+            y = y - 1
+            if y < (*(*ev).world).min_y { return Fall { node: blocked_node(ev, q.x, q.y, q.z), kind: kind, done: true } }
+            if count >= (*(*ev).walker).max_fall { return Fall { node: blocked_node(ev, q.x, y, q.z), kind: kind, done: true } }
+            count = count + 1
+            kind = walker_type(ev, q.x, y, q.z)
+            let cost: f32 = malus(ev, kind)
+            if kind != pt.PT_OPEN && cost >= 0.0f { return Fall { node: node_with(ev, q.x, y, q.z, kind, cost), kind: kind, done: false } }
+            if cost < 0.0f { return Fall { node: blocked_node(ev, q.x, y, q.z), kind: kind, done: true } }
+        }
+        return Fall { node: node, kind: kind, done: false }
+    }
+}
+
+fn open_node(ev: *mut Eval, node: i32, x: i32, y: i32, z: i32, kind: i32) -> i32 {
+    unsafe {
+        if !partial(kind) || node != pn.NONE { return node }
+        let i: i32 = pn.pool_get((*ev).pool, x, y, z)
+        if i == pn.NONE { return i }
+        let n: *mut pn.Node = pn.pool_at((*ev).pool, i)
+        (*n).closed = true
+        (*n).kind = kind
+        (*n).cost = 0.0f - 1.0f
+        return i
+    }
+}
+
+fn unusable(ev: *mut Eval, node: i32) -> bool {
+    unsafe { return node == pn.NONE || (*pn.pool_at((*ev).pool, node)).cost < 0.0f }
+}
+
+fn accepted(ev: *mut Eval, q: Ask) -> i32 {
+    unsafe {
+        let a: *mut Walker = (*ev).walker
+        if floor_level(ev, q.x, q.y, q.z) - q.floor > math.fmax(JUMP_HEIGHT, (*a).step) { return pn.NONE }
+        var kind: i32 = walker_type(ev, q.x, q.y, q.z)
+        var node: i32 = pn.NONE
+        if malus(ev, kind) >= 0.0f { node = node_with(ev, q.x, q.y, q.z, kind, malus(ev, kind)) }
+        if partial(q.from) && !unusable(ev, node) && !reachable(ev, node) { node = pn.NONE }
+        if kind == pt.PT_WALKABLE { return node }
+        if unusable(ev, node) && q.up > 0 && may_climb(ev, kind) { node = climbed(ev, q) }
+        if kind == pt.PT_WATER && !(*a).can_float {
+            if walker_type(ev, q.x, q.y - 1, q.z) != pt.PT_WATER { return node }
+            node = sunk(ev, q, node)
+        }
+        var y: i32 = q.y
+        if kind == pt.PT_OPEN {
+            let fall: Fall = dropped(ev, q, node)
+            if fall.done { return fall.node }
+            node = fall.node
+            kind = fall.kind
+            if node != pn.NONE { y = (*pn.pool_at((*ev).pool, node)).y }
+        }
+        return open_node(ev, node, q.x, y, q.z, kind)
+    }
+}
+
+fn valid(ev: *mut Eval, node: i32, from: i32) -> bool {
+    unsafe {
+        if node == pn.NONE { return false }
+        let n: *mut pn.Node = pn.pool_at((*ev).pool, node)
+        return !(*n).closed && ((*n).cost >= 0.0f || (*pn.pool_at((*ev).pool, from)).cost < 0.0f)
+    }
+}
+
+// A diagonal step needs both sides free enough to pass the corner.
+fn diagonal_ok(ev: *mut Eval, from: i32, a: i32, b: i32, d: i32) -> bool {
+    unsafe {
+        if a == pn.NONE || b == pn.NONE || d == pn.NONE { return false }
+        let p: *mut pn.Pool = (*ev).pool
+        let f: *mut pn.Node = pn.pool_at(p, from)
+        let na: *mut pn.Node = pn.pool_at(p, a)
+        let nb: *mut pn.Node = pn.pool_at(p, b)
+        let nd: *mut pn.Node = pn.pool_at(p, d)
+        if (*nd).closed || (*nb).y > (*f).y || (*na).y > (*f).y { return false }
+        if (*na).kind == pt.PT_WALKABLE_DOOR || (*nb).kind == pt.PT_WALKABLE_DOOR || (*nd).kind == pt.PT_WALKABLE_DOOR { return false }
+        let slim: bool = (*nb).kind == pt.PT_FENCE && (*na).kind == pt.PT_FENCE && (*(*ev).walker).width < 0.5
+        return (*nd).cost >= 0.0f && ((*nb).y < (*f).y || (*nb).cost >= 0.0f || slim) && ((*na).y < (*f).y || (*na).cost >= 0.0f || slim)
+    }
+}
+
+// Fills `out` (NEIGHBOR_CAP entries) with the cells reachable in one step; returns how many.
+fn neighbors(ev: *mut Eval, from: i32, out: *mut i32) -> usize {
+    unsafe {
+        let f: *mut pn.Node = pn.pool_at((*ev).pool, from)
+        let x: i32 = (*f).x
+        let y: i32 = (*f).y
+        let z: i32 = (*f).z
+        let here: i32 = walker_type(ev, x, y, z)
+        var up: i32 = 0
+        if malus(ev, walker_type(ev, x, y + 1, z)) >= 0.0f && here != pt.PT_STICKY_HONEY {
+            up = floor_i(math.fmax(1.0, (*(*ev).walker).step))
+        }
+        let floor: f64 = floor_level(ev, x, y, z)
+        var side: [i32; 4] = [pn.NONE; 4]
+        var n: usize = 0
+        // South, west, east, north.
+        let dx: [i32; 4] = [0, 0 - 1, 1, 0]
+        let dz: [i32; 4] = [1, 0, 0, 0 - 1]
+        var i: usize = 0
+        while i < 4 {
+            side[i] = accepted(ev, Ask { x: x + dx[i], y: y, z: z + dz[i], up: up, floor: floor, dx: dx[i], dz: dz[i], from: here })
+            if valid(ev, side[i], from) {
+                *((out as u64 + (n * 4) as u64) as *mut i32) = side[i]
+                n = n + 1
+            }
+            i = i + 1
+        }
+        return diagonals(ev, from, Ask { x: x, y: y, z: z, up: up, floor: floor, dx: 0, dz: 0, from: here }, &side, out, n)
+    }
+}
+
+fn diagonals(ev: *mut Eval, from: i32, q: Ask, side: *mut [i32; 4], out: *mut i32, have: usize) -> usize {
+    unsafe {
+        // Northwest, northeast, southwest, southeast, each with the two sides it cuts between.
+        let dx: [i32; 4] = [0 - 1, 1, 0 - 1, 1]
+        let dz: [i32; 4] = [0 - 1, 0 - 1, 1, 1]
+        let first: [usize; 4] = [1, 2, 1, 2]
+        let second: [usize; 4] = [3, 3, 0, 0]
+        var n: usize = have
+        var i: usize = 0
+        while i < 4 {
+            let d: i32 = accepted(ev, Ask { x: q.x + dx[i], y: q.y, z: q.z + dz[i], up: q.up, floor: q.floor, dx: 0, dz: dz[i], from: q.from })
+            if diagonal_ok(ev, from, (*side)[first[i]], (*side)[second[i]], d) {
+                *((out as u64 + (n * 4) as u64) as *mut i32) = d
+                n = n + 1
+            }
+            i = i + 1
+        }
+        return n
+    }
+}
+
+fn can_start(ev: *mut Eval, x: i32, y: i32, z: i32) -> bool {
+    let kind: i32 = walker_type(ev, x, y, z)
+    return kind != pt.PT_OPEN && malus(ev, kind) >= 0.0f
+}
+
+fn start_height(ev: *mut Eval) -> i32 {
+    unsafe {
+        let a: *mut Walker = (*ev).walker
+        let w: *mut pw.PathWorld = (*ev).world
+        let x: i32 = floor_i((*a).x)
+        let z: i32 = floor_i((*a).z)
+        var y: i32 = floor_i((*a).y)
+        if (*a).can_float && (*a).in_water {
+            while pw.pw_water(w, pw.pw_state(w, x, y, z)) { y = y + 1 }
+            return y - 1
+        }
+        if (*a).on_ground { return floor_i((*a).y + 0.5) }
+        while y > (*w).min_y && (pw.pw_is_air(w, pw.pw_state(w, x, y, z)) || pw.pw_passable_land(w, pw.pw_state(w, x, y, z))) { y = y - 1 }
+        return y + 1
+    }
+}
+
+// The cell the search begins in; a walker overhanging an edge starts from the corner that carries it.
+fn start_node(ev: *mut Eval) -> i32 {
+    unsafe {
+        let a: *mut Walker = (*ev).walker
+        let y: i32 = start_height(ev)
+        var x: i32 = floor_i((*a).x)
+        var z: i32 = floor_i((*a).z)
+        if !can_start(ev, x, y, z) {
+            let half: f64 = (*a).width / 2.0
+            let cx: [i32; 4] = [floor_i((*a).x - half), floor_i((*a).x - half), floor_i((*a).x + half), floor_i((*a).x + half)]
+            let cz: [i32; 4] = [floor_i((*a).z - half), floor_i((*a).z + half), floor_i((*a).z - half), floor_i((*a).z + half)]
+            var i: usize = 0
+            while i < 4 {
+                if can_start(ev, cx[i], y, cz[i]) {
+                    x = cx[i]
+                    z = cz[i]
+                    i = 4
+                } else {
+                    i = i + 1
+                }
+            }
+        }
+        let kind: i32 = walker_type(ev, x, y, z)
+        let node: i32 = pn.pool_get((*ev).pool, x, y, z)
+        (*pn.pool_at((*ev).pool, node)).kind = kind
+        (*pn.pool_at((*ev).pool, node)).cost = malus(ev, kind)
+        return node
+    }
+}

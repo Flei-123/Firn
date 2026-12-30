@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/mc_mobdata.fi -- reads the entity type facts of one game version (tools/mcgen/mobdata): size, tracking, attributes, metadata keys.
+
+import std.rt
+
+export {
+    MobData, md_open, md_free, md_ok, md_count, md_find, md_fact, md_attr, md_meta_key, md_meta_type,
+    FACT_CATEGORY, FACT_WIDTH, FACT_HEIGHT, FACT_EYE, FACT_RANGE, FACT_INTERVAL, FACT_VELOCITY, FACT_FIRE_IMMUNE,
+    CAT_MONSTER, CAT_CREATURE, CAT_AMBIENT, CAT_AXOLOTLS, CAT_UNDERGROUND_WATER, CAT_WATER_CREATURE, CAT_WATER_AMBIENT, CAT_MISC,
+    CAT_COUNT, FIXED_ONE,
+}
+
+// Lengths and attribute values are stored as integers in this scale.
+const FIXED_ONE: f64 = 10000.0
+
+const FACT_CATEGORY: usize = 0
+const FACT_WIDTH: usize = 1
+const FACT_HEIGHT: usize = 2
+const FACT_EYE: usize = 3
+const FACT_RANGE: usize = 4
+const FACT_INTERVAL: usize = 5
+const FACT_VELOCITY: usize = 6
+const FACT_FIRE_IMMUNE: usize = 7
+
+// Order of vanilla MobCategory.
+const CAT_MONSTER: i64 = 0
+const CAT_CREATURE: i64 = 1
+const CAT_AMBIENT: i64 = 2
+const CAT_AXOLOTLS: i64 = 3
+const CAT_UNDERGROUND_WATER: i64 = 4
+const CAT_WATER_CREATURE: i64 = 5
+const CAT_WATER_AMBIENT: i64 = 6
+const CAT_MISC: i64 = 7
+const CAT_COUNT: usize = 8
+
+const TYPE_CAP: usize = 256
+const SPACE: u8 = 32
+const NEWLINE: u8 = 10
+const TAG_TYPE: u8 = 69
+const TAG_ATTR: u8 = 65
+const TAG_META: u8 = 77
+
+struct MobData {
+    blob: u64,
+    size: usize,
+    count: usize,
+    // Offset of each "E" line.
+    lines: u64,
+}
+
+struct Token {
+    at: usize,
+    len: usize,
+}
+
+fn md_open(text: str) -> MobData {
+    var d: MobData = MobData { blob: text.p as u64, size: text.n, count: 0, lines: rt.heap_alloc(TYPE_CAP * 8) }
+    var at: usize = 0
+    while at < d.size && d.count < TYPE_CAP {
+        if rt.ld8(d.blob, at) == TAG_TYPE {
+            rt.st64(d.lines, d.count, at as u64)
+            d.count = d.count + 1
+        }
+        at = next_line(&d, at)
+    }
+    return d
+}
+
+fn md_free(d: *mut MobData) {
+    unsafe {
+        if (*d).lines != 0 as u64 { rt.heap_free((*d).lines, TYPE_CAP * 8) }
+        (*d).lines = 0
+        (*d).count = 0
+    }
+}
+
+fn md_ok(d: *mut MobData) -> bool { unsafe { return (*d).count > 0 } }
+
+fn md_count(d: *mut MobData) -> usize { unsafe { return (*d).count } }
+
+fn next_line(d: *mut MobData, at: usize) -> usize {
+    unsafe {
+        var i: usize = at
+        while i < (*d).size && rt.ld8((*d).blob, i) != NEWLINE { i = i + 1 }
+        return i + 1
+    }
+}
+
+// The n-th space separated word of the line that starts at `line`; empty past the end.
+fn word(d: *mut MobData, line: usize, n: usize) -> Token {
+    unsafe {
+        var at: usize = line
+        var seen: usize = 0
+        while at < (*d).size && rt.ld8((*d).blob, at) != NEWLINE {
+            var end: usize = at
+            while end < (*d).size && rt.ld8((*d).blob, end) != SPACE && rt.ld8((*d).blob, end) != NEWLINE { end = end + 1 }
+            if seen == n { return Token { at: at, len: end - at } }
+            seen = seen + 1
+            if end >= (*d).size || rt.ld8((*d).blob, end) == NEWLINE { break }
+            at = end + 1
+        }
+        return Token { at: 0, len: 0 }
+    }
+}
+
+fn word_is(d: *mut MobData, t: Token, want: str) -> bool {
+    unsafe { return t.len == want.n && rt.mem_eq((*d).blob + t.at as u64, want.p as u64, t.len) }
+}
+
+fn word_number(d: *mut MobData, t: Token) -> i64 {
+    unsafe {
+        var v: i64 = 0
+        var i: usize = 0
+        var sign: i64 = 1
+        if t.len > 0 && rt.ld8((*d).blob, t.at) == 45 as u8 {
+            sign = 0 - 1
+            i = 1
+        }
+        while i < t.len {
+            v = v * 10 + (rt.ld8((*d).blob, t.at + i) - 48 as u8) as i64
+            i = i + 1
+        }
+        return v * sign
+    }
+}
+
+fn category_of(d: *mut MobData, t: Token) -> i64 {
+    if word_is(d, t, "monster") { return CAT_MONSTER }
+    if word_is(d, t, "creature") { return CAT_CREATURE }
+    if word_is(d, t, "ambient") { return CAT_AMBIENT }
+    if word_is(d, t, "axolotls") { return CAT_AXOLOTLS }
+    if word_is(d, t, "underground_water_creature") { return CAT_UNDERGROUND_WATER }
+    if word_is(d, t, "water_creature") { return CAT_WATER_CREATURE }
+    if word_is(d, t, "water_ambient") { return CAT_WATER_AMBIENT }
+    return CAT_MISC
+}
+
+fn line_of(d: *mut MobData, type_index: i32) -> usize {
+    unsafe { return rt.ld64((*d).lines, type_index as usize) as usize }
+}
+
+// Index of an entity type by name, -1 when the version does not have it.
+fn md_find(d: *mut MobData, name: str) -> i32 {
+    var i: usize = 0
+    while i < md_count(d) {
+        if word_is(d, word(d, line_of(d, i as i32), 1), name) { return i as i32 }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+fn md_fact(d: *mut MobData, type_index: i32, fact: usize) -> i64 {
+    if type_index < 0 || type_index as usize >= md_count(d) { return 0 }
+    let t: Token = word(d, line_of(d, type_index), 2 + fact)
+    if fact == FACT_CATEGORY { return category_of(d, t) }
+    return word_number(d, t)
+}
+
+// Offset of the line "<tag> <key> ..." of a type, or 0 (the blob starts with a type line).
+fn member(d: *mut MobData, type_index: i32, tag: u8, key: str) -> usize {
+    unsafe {
+        if type_index < 0 || type_index as usize >= (*d).count { return 0 }
+        var at: usize = next_line(d, line_of(d, type_index))
+        while at < (*d).size && rt.ld8((*d).blob, at) != TAG_TYPE {
+            if rt.ld8((*d).blob, at) == tag && word_is(d, word(d, at, 1), key) { return at }
+            at = next_line(d, at)
+        }
+        return 0
+    }
+}
+
+// Default value of an attribute ("max_health", ...), `fallback` when the type does not have it.
+fn md_attr(d: *mut MobData, type_index: i32, name: str, fallback: f64) -> f64 {
+    let at: usize = member(d, type_index, TAG_ATTR, name)
+    if at == 0 { return fallback }
+    return (word_number(d, word(d, at, 2)) as f64) / FIXED_ONE
+}
+
+// Synced data key of a field (Mojang name of the accessor), -1 when the type does not have it.
+fn md_meta_key(d: *mut MobData, type_index: i32, field: str) -> i32 {
+    let at: usize = member(d, type_index, TAG_META, field)
+    if at == 0 { return 0 - 1 }
+    return word_number(d, word(d, at, 2)) as i32
+}
+
+fn md_meta_type(d: *mut MobData, type_index: i32, field: str) -> i32 {
+    let at: usize = member(d, type_index, TAG_META, field)
+    if at == 0 { return 0 - 1 }
+    return word_number(d, word(d, at, 3)) as i32
+}
