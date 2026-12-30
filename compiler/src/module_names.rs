@@ -21,6 +21,16 @@ pub(crate) fn std_io_call(member: &str) -> String {
     format!("{}.{}", STD_IO_ALIAS, member)
 }
 
+/// Position of every internal name, so that a lookup does not walk all modules
+/// (quadratic with thousands of files). The first one wins, as a search would.
+pub(crate) fn positions(names: &[String]) -> HashMap<&str, usize> {
+    let mut at = HashMap::default();
+    for (i, name) in names.iter().enumerate() {
+        at.entry(name.as_str()).or_insert(i);
+    }
+    at
+}
+
 /// Unique internal name per file, index-aligned with `files`.
 ///
 /// Library files claim their file stem first (the compiler hard-codes names

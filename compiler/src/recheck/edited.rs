@@ -16,6 +16,7 @@ use crate::diag::Diags;
 use crate::disk::Seen;
 use crate::fx::{HashMap, HashSet};
 use crate::keyhash::digest_hex;
+use crate::modules::LibraryDirs;
 use crate::package_world::{self, World};
 use crate::userfiles::is_runtime;
 use crate::{buildcache, Options};
@@ -43,6 +44,8 @@ impl Edited<'_> {
                 }
                 self.store(plan.state());
                 buildcache::log("partial check");
+                // The process ends now, so freeing the plan and its state only costs time.
+                std::mem::forget(plan);
                 Some(0)
             }
             Err(why) => {
@@ -92,9 +95,10 @@ impl Edited<'_> {
         let mut demands: Vec<HashSet<String>> = state.files.iter().map(|f| f.demands.iter().cloned().collect()).collect();
         let all = |demands: &[HashSet<String>]| demands.iter().flatten().cloned().collect::<HashSet<String>>();
         let before = all(&demands);
+        let libraries = LibraryDirs::find();
         for (file, text) in self.edited_files(&state)? {
             let edit = self.edit(&state, file, &text)?;
-            let is_library = crate::modules::is_library_file(Path::new(&state.files[file as usize].path));
+            let is_library = libraries.holds(Path::new(&state.files[file as usize].path));
             let now = crate::demands::of(&text, &edit.toks, file == 0, is_library);
             demands[file as usize] = now.into_iter().map(str::to_string).collect();
             edits.insert(file, edit);
@@ -104,7 +108,9 @@ impl Edited<'_> {
             return Err("the edit makes the compiler load other modules");
         }
         let mut plan = Plan::new(state.clone(), edits)?;
-        Ok((job.run(&mut plan)?, plan))
+        let answer = job.run(&mut plan)?;
+        buildcache::log(&format!("rechecked {} functions", plan.open_count()));
+        Ok((answer, plan))
     }
 
     /// Number and text of the files that are not as in the last full check. That one can be older

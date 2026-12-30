@@ -16,7 +16,7 @@ use crate::callgraph::groups_of;
 use crate::diag::{Diags, Span};
 use crate::fx::{HashMap, HashSet};
 use crate::lexer::Token;
-use crate::modules::SourceFile;
+use crate::modules::{LibraryDirs, SourceFile};
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -217,11 +217,12 @@ pub(super) fn build(files: &[SourceFile], found: Found, inputs: &str) -> Option<
     if numbers.len() != files.len() {
         return None;
     }
+    let libraries = LibraryDirs::find();
     let mut words = Words::default();
     let mut body = Writer::default();
     body.length(files.len());
     for (file, (toks, items)) in files.iter().zip(&cut) {
-        write_file(file, &numbers, toks, items, &mut words, &mut body)?;
+        write_file(file, libraries.holds(&file.path), &numbers, toks, items, &mut words, &mut body)?;
     }
     warnings::write(&found, |span| homes.start_of(span), &mut body)?;
     write_functions(found, &homes, &mut words, &mut body);
@@ -251,6 +252,7 @@ fn file_numbers(files: &[SourceFile]) -> HashMap<PathBuf, u32> {
 
 fn write_file(
     file: &SourceFile,
+    is_library: bool,
     numbers: &HashMap<PathBuf, u32>,
     toks: &[Token],
     items: &[Item],
@@ -259,7 +261,7 @@ fn write_file(
 ) -> Option<()> {
     out.text(&file.path.display().to_string());
     out.text(&crate::keyhash::digest_hex(file.src.as_bytes()));
-    let demands = crate::demands::of(&file.src, toks, file.id == 0, crate::modules::is_library_file(&file.path));
+    let demands = crate::demands::of(&file.src, toks, file.id == 0, is_library);
     out.length(demands.len());
     demands.iter().for_each(|d| out.text(d));
     out.length(file.imports.len());

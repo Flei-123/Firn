@@ -116,6 +116,30 @@ Effort estimates are judgement, not measurements.
 
 Rows 1, 2 and 4 would bring Firn `release-safe` from 4 silent cases to 1 (`double_free`).
 
+## After one changed line, up to 1 million lines (2026-12-30)
+
+Harness: [`tools/compare/languages/scale/`](../../tools/compare/languages/scale/README.md). The same program
+(4,501 files, 94,700 functions, about 1,045,000 lines) after one changed line in the last package; Firn
+`f984cdc25`, Blood 0.0.26, server load 60-95, so the wall times are rough.
+
+| 35,000 lines | check | dev build | release build |
+|---|---|---|---|
+| Firn | 0.05 s | 1.7 s | 0.54 s |
+| Blood | 0.27 s | 2.1 s | 4.4 s |
+| Rust | 0.45 s | 1.5 s | 1.5 s |
+
+| 1,045,000 lines | check | dev build | release build |
+|---|---|---|---|
+| Firn | 4.7 s | 18 s | 10 s |
+| Blood | 1.4 s | 112 s | 30 s |
+| Rust | 4.7 s | 10 s | not measured |
+
+The Firn times of the large program above are mostly waits for the disk. CPU work, counted with callgrind,
+before and after the changes of 2026-12-30: check after one line on the large program 905 -> 777 million
+instructions (about 0.5 s of CPU); release build after one line on the 35,000 line program 1,139 -> 1,050 million.
+The goal of a build under 3 s on 1 million lines is **not reached**: optimizer, inliner and the front end that
+follows an edit still walk the whole program.
+
 ## Not measured
 
 Rattle (nothing run); firnc1; Firn contracts on the branch; program memory; AArch64 and Windows;

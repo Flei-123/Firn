@@ -97,7 +97,8 @@ fn imports_of(view: &View, file: u32) -> Option<HashMap<String, u32>> {
         let words: Vec<&str> = toks.iter().filter_map(|t| if let TokKind::Ident(w) = &t.kind { Some(w.as_str()) } else { None }).collect();
         let renamed = toks.iter().any(|t| t.kind == TokKind::KwAs);
         let path = &words[..words.len() - usize::from(renamed)];
-        let target = targets.iter().find(|(name, _)| *name == path.join("."));
+        let path = path.join(".");
+        let target = targets.iter().find(|(name, _)| *name == path);
         if let (Some(alias), Some((_, target))) = (words.last(), target) {
             out.insert(alias.to_string(), *target);
         }

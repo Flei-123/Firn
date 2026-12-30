@@ -9,11 +9,15 @@ use std::time::{Duration, SystemTime};
 
 const MAGIC: &str = "FIRNCACHE1";
 const OBJECT_MAGIC: &str = "FIRNOBJECT1";
-const DEFAULT_MAX_MB: u64 = 512;
+// One build of a program of a million lines leaves about 430 MB behind (state, kept program,
+// function cache); a smaller limit let one profile throw out the state of the other.
+const DEFAULT_MAX_MB: u64 = 2048;
 const STALE_TMP: Duration = Duration::from_secs(3600);
-// Switches that change how the cache works, never what the compiler writes.
-const EXCLUDED_ENV: [&str; 6] = [
-    "FIRN_CACHE_DIR", "FIRN_CACHE_MAX_MB", "FIRN_NO_CACHE", "FIRN_CACHE_LOG", "FIRN_FNCACHE", "FIRN_FNCACHE_VERIFY",
+// Switches that change how the cache works, never what the compiler writes. `FIRNC` is not
+// read by the compiler at all: scripts name the compiler to run with it.
+const EXCLUDED_ENV: [&str; 7] = [
+    "FIRNC", "FIRN_CACHE_DIR", "FIRN_CACHE_MAX_MB", "FIRN_NO_CACHE", "FIRN_CACHE_LOG", "FIRN_FNCACHE",
+    "FIRN_FNCACHE_VERIFY",
 ];
 
 static TAINT: AtomicBool = AtomicBool::new(false);

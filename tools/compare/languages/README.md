@@ -20,3 +20,4 @@ program it produces runs as `nobody` in a container without network or host dire
 - `harness/` runs inside the container. New language: add a class in `toolchains.py`
   and a generator in `project.py`.
 - `run.py` starts the containers, `report.py` renders the tables.
+- `scale/` check and build times after one changed line, up to 1 million lines (own README).
