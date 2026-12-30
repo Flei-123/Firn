@@ -1472,11 +1472,11 @@ done
 echo "  all tools/fui/*_main.fi, demos/*/main.fi and examples/*/main.fi compile  OK"
 # W37: programs in their OWN folder (tools/fui/<name>/main.fi). Directly under tools/fui a Windows build would pick up
 # tools/fui/window/backend.fi (X11) instead of the Win32 backend -- so the Windows-capable ones live in a subfolder.
-for f in tools/fui/uialive/main.fi tools/fui/gpuhost/main.fi tools/fui/popwinlive/main.fi; do
+for f in tools/fui/uialive/main.fi tools/fui/gpuhost/main.fi tools/fui/popwinlive/main.fi tools/fui/toastlive/main.fi; do
     "$FIRNC" --opt-level=dev -o "$W/baupruefung" "$f" >/dev/null
     "$FIRNC" --opt-level=dev --target=x86_64-windows -o "$W/baupruefung.exe" "$f" >/dev/null
 done
-echo "  tools/fui/uialive, gpuhost and popwinlive (Linux + Windows) compile  OK"
+echo "  tools/fui/uialive, gpuhost, popwinlive and toastlive (Linux + Windows) compile  OK"
 missing_any=0
 for f in tools/fui/*_main.fi demos/fuidemo/main.fi; do
     n=$(basename "$f" _main.fi)
@@ -2140,6 +2140,11 @@ build popwin
 python3 tools/fui/popwinlive.py "$W/popwinlive_app" "$W/popwinlive"
 "$FIRNC" --opt-level=release-safe --target=x86_64-windows -o "$W/popwinlive_app.exe" tools/fui/popwinlive/main.fi
 python3 tools/fui/popwinlive.py "$W/popwinlive_app.exe" "$W/popwinlive_wine"
+# r172: toasts that reach outside a small window, on both back ends
+"$FIRNC" --opt-level=release-safe -o "$W/toastlive_app" tools/fui/toastlive/main.fi
+python3 tools/fui/toastlive.py "$W/toastlive_app" "$W/toastlive"
+"$FIRNC" --opt-level=release-safe --target=x86_64-windows -o "$W/toastlive_app.exe" tools/fui/toastlive/main.fi
+python3 tools/fui/toastlive.py "$W/toastlive_app.exe" "$W/toastlive_wine"
 
 echo
 echo "== 18q3. fui.app VIRTUAL LIST (app.vlist_new, r631) =="
