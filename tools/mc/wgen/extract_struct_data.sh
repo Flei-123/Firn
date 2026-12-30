@@ -23,7 +23,10 @@ cp -r "$SRC/structures" "$OUT/structures"
 cp -r "$SRC/tags/worldgen/biome" "$OUT/tags/worldgen/biome"
 # The generator data already holds picked features and block tags; only the missing ones are added.
 cp -rn "$SRC/tags/blocks/." "$OUT/tags/blocks/"
-for dir in placed_feature configured_feature; do
-    mkdir -p "$OUT/$dir"
-    cp -rn "$SRC/worldgen/$dir/." "$OUT/$dir/"
-done
+mkdir -p "$OUT/configured_feature" "$OUT/placed_feature"
+cp -rn "$SRC/worldgen/configured_feature/." "$OUT/configured_feature/"
+# Only the features template pools run: a placed_feature file of a biome feature would switch that feature on.
+grep -rhoE '"feature": "minecraft:[a-z0-9_]+"' "$OUT/template_pool" | sed -E 's/.*minecraft:([a-z0-9_]+)"/\1/' | sort -u |
+    while read -r name; do
+        cp -n "$SRC/worldgen/placed_feature/$name.json" "$OUT/placed_feature/"
+    done

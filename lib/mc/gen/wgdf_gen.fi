@@ -27,8 +27,10 @@ import mc.gen.wgdf_slots
 import mc.gen.wgft_run
 import mc.gen.wgft_crystal
 import mc.gen.structure.st_ctx
+import mc.gen.structure.st_chunks
+import mc.gen.structure.st_stamp
 
-export { WgGen, gen_end_crystal, gen_thread_work, gen_open, gen_chunk, gen_close, gen_default_block, gen_min_y, gen_height, gen_bio_count, gen_bio_name, gen_surface_count, gen_surface_name, gen_surface_code, gen_code_name, gen_open_structures, gen_structures }
+export { WgGen, gen_end_crystal, gen_thread_work, gen_open, gen_chunk, gen_close, gen_default_block, gen_min_y, gen_height, gen_bio_count, gen_bio_name, gen_surface_count, gen_surface_name, gen_surface_code, gen_code_name, gen_open_structures, gen_structures, gen_chunk_loot, gen_loot_table }
 
 const MAX_THREADS: usize = 8
 const CACHE_SLOTS: usize = 1024
@@ -173,14 +175,22 @@ fn open_world(data_root: str, dim: str, seed: i64, surface: bool, carvers: bool,
         // Before the feature tables: structures register the block states those tables classify.
         (*gen).st = 0
         if structures && (*gen).sdef != (0 as *mut wgsr_def.SrDef) {
-            (*gen).st = st_ctx.struct_open(data_root, g, (*gen).sdef, (*gen).bio, root, seed, true) as u64
+            (*gen).st = st_ctx.struct_open(data_root, g, (*gen).sdef, (*gen).bio, root, seed, true, CACHE_SLOTS) as u64
         }
         (*gen).ft = 0 as *mut wgft_def.FtDef
         if features && (*gen).cv != (0 as *mut wgcv_def.CvDef) {
-            (*gen).ft = wgft_load.ft_load(data_root, dim, (*gen).sdef, (*gen).bio, (*g).min_y, (*g).height, (*(*gen).sdef).zoom_seed)
+            var extra: [str; 32] = [""; 32]
+            var nextra: usize = 0
+            if (*gen).st != 0 { nextra = st_ctx.struct_feature_names(gen_structures(gen), &extra) }
+            (*gen).ft = wgft_load.ft_load(data_root, dim, (*gen).sdef, (*gen).bio, (*g).min_y, (*g).height, (*(*gen).sdef).zoom_seed, &extra, nextra)
         }
         if (*gen).ft != (0 as *mut wgft_def.FtDef) { features_alloc(gen) }
         (*gen).pool = jobs.create((threads - 1) as u64)
+        // A world asked to have structures must not come up without them because one file was unreadable.
+        if structures && ((*gen).st == 0 || (features && (*gen).ft == (0 as *mut wgft_def.FtDef))) {
+            gen_close(gen)
+            return 0 as *mut WgGen
+        }
         return gen
     }
 }
@@ -241,10 +251,20 @@ fn gen_code_name(gen: *mut WgGen, code: u16) -> str {
     unsafe { return wgsr_def.code_name_of((*gen).sdef, code as i32) }
 }
 
+fn prepare_structures(gen: *mut WgGen, rows: i32) {
+    unsafe {
+        let tx: i32 = (*gen).job.tx
+        let tz: i32 = (*gen).job.tz
+        st_chunks.prepare(gen_structures(gen), tx - FEATURE_MARGIN, tz - FEATURE_MARGIN, tx + TILE_W + FEATURE_MARGIN, tz + rows + FEATURE_MARGIN)
+    }
+}
+
 fn terrain_chunk(gen: *mut WgGen, worker: usize, cx: i32, cz: i32, dst: u64, bio_buf: u64) {
     unsafe {
         let ns: *mut wgdf_eval.WgNoises = (*gen).ns[worker] as *mut wgdf_eval.WgNoises
+        (*ns).beard = st_chunks.beard_of(gen_structures(gen), cx, cz)
         wgdf_fill.fill_chunk((*gen).g, ns, (*gen).root, cx, cz, true, dst as *mut u8)
+        (*ns).beard = 0
         if (*gen).bio != (0 as *mut wgbio_source.BioSource) {
             wgbio_source.bio_fill_chunk((*gen).bio, (*gen).g, ns, cx, cz, bio_buf as *mut u8)
         }
@@ -308,8 +328,9 @@ fn decorate_body(ctx: u64, lo: u64, hi: u64) {
                 }
                 dz = dz + 1
             }
-            wgft_run.decorate(r, (*gen).seed, cx, cz)
             let slot: usize = (*gen).out_slot[i as usize]
+            let st: *mut st_ctx.StructCtx = gen_structures(gen)
+            wgft_run.decorate(r, (*gen).seed, cx, cz, st_chunks.tile_of(st), st_chunks.loot_list(st, slot))
             let mid: u64 = (*r).blocks + ((12 as u64) * ((*gen).cache_bytes as u64))
             rt.mem_copy((*gen).cache + ((slot * (*gen).cache_bytes) as u64), mid, (*gen).cache_bytes)
             let ts: usize = wgdf_slots.slots_find(&(*gen).tmap, cx, cz) as usize
@@ -363,6 +384,7 @@ fn run_tile(gen: *mut WgGen, rows: i32) {
         if (*gen).aqs != 0 {
             wgdf_aqshare.share_reset((*gen).aqs as *mut wgdf_aqshare.AqShare, (*gen).job.tx, (*gen).job.tz)
         }
+        prepare_structures(gen, rows)
         if (*gen).ft == (0 as *mut wgft_def.FtDef) {
             jobs.parallel_for(&(*gen).pool, 0 as u64, (*gen).threads as u64, 1 as u64, tile_body, (&(*gen).job) as u64)
             return
@@ -438,4 +460,19 @@ fn gen_thread_work(kind: u64, arg: u64) -> u64 {
 
 fn gen_end_crystal(gen: *mut WgGen, cx: i32, cz: i32, out: *mut wgft_crystal.CrystalSpawn) -> bool {
     unsafe { return wgft_crystal.crystal_for_chunk((*gen).ft, (*gen).seed, cx, cz, out) }
+}
+
+// Containers structures placed in a chunk that gen_chunk just returned; returns how many were copied.
+fn gen_chunk_loot(gen: *mut WgGen, cx: i32, cz: i32, out: *mut st_stamp.LootList) -> usize {
+    unsafe {
+        (*out).n = 0
+        let slot: i32 = wgdf_slots.slots_find(&(*gen).omap, cx, cz)
+        if slot < 0 { return 0 }
+        return st_chunks.loot_copy(gen_structures(gen), slot as usize, out)
+    }
+}
+
+// The loot table id of a st_stamp.Loot, "" for a container without one.
+fn gen_loot_table(gen: *mut WgGen, id: i32) -> str {
+    return st_chunks.table_name(gen_structures(gen), id)
 }

@@ -10,7 +10,8 @@ SEEDS=${START_SEEDS:-"5 11 42 -7 123456789012"}
 struct_probe start_probe
 struct_data
 struct_oracle WgVanilla WgStartOracle
-"$JDK25/bin/java" -cp "$CP" WgStartOracle "$W/ref.txt" "$RANGE" 1 $SEEDS >"$W/jlog" 2>&1
+# In the work dir: vanilla writes its logs into the current one.
+(cd "$W" && "$JDK25/bin/java" -cp "$CP" WgStartOracle "$W/ref.txt" "$RANGE" 1 $SEEDS >"$W/jlog" 2>&1)
 grep -q '^start' "$W/ref.txt" || { echo "  FAIL  oracle produced no starts"; tail -15 "$W/jlog"; exit 1; }
 "$W/start_probe" "$W/data" "$RANGE" 1 $SEEDS >"$W/got.txt" || { echo "  FAIL  run start_probe"; head -3 "$W/got.txt"; exit 1; }
 if ! cmp -s "$W/ref.txt" "$W/got.txt"; then

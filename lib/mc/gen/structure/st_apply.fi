@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_apply.fi -- what one tile of chunks needs from structures: references, beardifiers, pieces.
+// st_prepare_* runs single threaded before the terrain and decoration jobs; those only read.
+import std.rt
+import mc.gen.wgdf_graph
+import mc.gen.mg_random
+import mc.gen.mg_wgen
+import mc.gen.wgft_region
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_def
+import mc.gen.structure.st_pool
+import mc.gen.structure.st_piece
+import mc.gen.structure.st_start
+import mc.gen.structure.st_beard
+import mc.gen.structure.st_stamp
+
+export { Tile, tile_new, tile_free, tile_reset, tile_prepare, tile_beard, tile_place_step, STEP_COUNT }
+
+const MAX_CHUNKS: usize = 128
+const MAX_REFS: usize = 16
+const BEARD_REACH: i32 = 12
+const STEP_COUNT: i32 = 11
+
+struct Chunk {
+    x: i32,
+    z: i32,
+    n: usize,
+    refs: [u64; 16],
+    beard: u64,
+    bearded: bool,
+}
+
+struct Tile {
+    lib: *mut st_pool.Lib,
+    defs: *st_def.Defs,
+    starts: *mut st_start.Starts,
+    kernel: *[f32; 13824],
+    seed: i64,
+    n: usize,
+    chunks: [Chunk; 128],
+}
+
+fn tile_new(lib: *mut st_pool.Lib, defs: *st_def.Defs, starts: *mut st_start.Starts, kernel: *[f32; 13824], seed: i64) -> *mut Tile {
+    unsafe {
+        let t: *mut Tile = rt.heap_alloc(wgdf_graph.wg_size_of[Tile]()) as *mut Tile
+        rt.mem_set(t as u64, 0 as u8, wgdf_graph.wg_size_of[Tile]())
+        (*t).lib = lib
+        (*t).defs = defs
+        (*t).starts = starts
+        (*t).kernel = kernel
+        (*t).seed = seed
+        return t
+    }
+}
+
+fn tile_free(t: *mut Tile) {
+    unsafe {
+        var i: usize = 0
+        while i < MAX_CHUNKS {
+            if (*t).chunks[i].beard != 0 { st_beard.beard_free((*t).chunks[i].beard as *mut st_beard.Beard) }
+            i = i + 1
+        }
+        rt.heap_free(t as u64, wgdf_graph.wg_size_of[Tile]())
+    }
+}
+
+fn tile_reset(t: *mut Tile) {
+    unsafe {
+        st_start.starts_trim((*t).starts)
+        (*t).n = 0
+    }
+}
+
+fn find_chunk(t: *Tile, x: i32, z: i32) -> *Chunk {
+    unsafe {
+        var i: usize = 0
+        while i < (*t).n {
+            if (*t).chunks[i].x == x && (*t).chunks[i].z == z { return &(*t).chunks[i] }
+            i = i + 1
+        }
+        return 0 as *Chunk
+    }
+}
+
+fn beard_piece(b: *mut st_beard.Beard, l: *st_pool.Lib, p: *st_piece.Piece, adjust: i32, near: *st_rot.Box) {
+    unsafe {
+        if !st_rot.box_intersects(&(*p).box, near) { return }
+        if !(*st_pool.element_at(l, (*p).element)).terrain { st_beard.beard_add_rigid(b, (*p).box, adjust, (*p).ground_delta) }
+        var i: usize = 0
+        while i < (*p).njunc {
+            let j: st_piece.Junction = *st_piece.junction_at(p, i)
+            if j.x > (*near).x0 && j.z > (*near).z0 && j.x < (*near).x1 && j.z < (*near).z1 { st_beard.beard_add_junction(b, j) }
+            i = i + 1
+        }
+    }
+}
+
+fn beard_collect(t: *Tile, c: *mut Chunk) {
+    unsafe {
+        if (*c).beard == 0 { (*c).beard = st_beard.beard_new((*t).kernel) as u64 }
+        let b: *mut st_beard.Beard = (*c).beard as *mut st_beard.Beard
+        st_beard.beard_reset(b)
+        let near: st_rot.Box = st_rot.Box {
+            x0: (*c).x * 16 - BEARD_REACH, y0: 0 - 1000000, z0: (*c).z * 16 - BEARD_REACH,
+            x1: (*c).x * 16 + 15 + BEARD_REACH, y1: 1000000, z1: (*c).z * 16 + 15 + BEARD_REACH,
+        }
+        var i: usize = 0
+        while i < (*c).n {
+            let st: *st_start.Start = (*c).refs[i] as *st_start.Start
+            let adjust: i32 = (*st_def.def_at((*t).defs, (*st).def)).terrain
+            var k: usize = 0
+            while adjust != st_def.TERRAIN_NONE && k < (*st).pieces.n {
+                beard_piece(b, (*t).lib, st_piece.piece_at(&(*st).pieces, k), adjust, &near)
+                k = k + 1
+            }
+            i = i + 1
+        }
+        (*c).bearded = !st_beard.beard_is_empty(b)
+    }
+}
+
+fn tile_prepare(t: *mut Tile, cx: i32, cz: i32) {
+    unsafe {
+        if (*t).n >= MAX_CHUNKS || find_chunk(t, cx, cz) != (0 as *Chunk) { return }
+        let c: *mut Chunk = &(*t).chunks[(*t).n]
+        (*c).x = cx
+        (*c).z = cz
+        (*c).n = st_start.starts_references((*t).starts, cx, cz, &(*c).refs)
+        beard_collect(t, c)
+        (*t).n = (*t).n + 1
+    }
+}
+
+// The beardifier of a prepared chunk, 0 when no structure shapes its terrain.
+fn tile_beard(t: *Tile, cx: i32, cz: i32) -> u64 {
+    unsafe {
+        let c: *Chunk = find_chunk(t, cx, cz)
+        if c == (0 as *Chunk) || !(*c).bearded { return 0 }
+        return (*c).beard
+    }
+}
+
+fn place_start(s: *st_stamp.Stamp, st: *st_start.Start) {
+    unsafe {
+        let r: *wgft_region.Region = (*s).region
+        let area: st_rot.Box = st_rot.Box { x0: (*r).nx * 16, y0: 0 - 1000000, z0: (*r).nz * 16, x1: (*r).nx * 16 + 15, y1: 1000000, z1: (*r).nz * 16 + 15 }
+        var k: usize = 0
+        while k < (*st).pieces.n {
+            let p: *st_piece.Piece = st_piece.piece_at(&(*st).pieces, k)
+            if st_rot.box_intersects(&(*p).box, &area) { st_stamp.stamp_piece(s, p) }
+            k = k + 1
+        }
+    }
+}
+
+// Places the structures of decoration step `step` into the chunk the region is decorating.
+fn tile_place_step(t: *Tile, r: *mut wgft_region.Region, rng: *mut mg_random.Rng, decoration_seed: i64, step: i32, loot: *mut st_stamp.LootList) {
+    unsafe {
+        let c: *Chunk = find_chunk(t, (*r).nx, (*r).nz)
+        if c == (0 as *Chunk) || (*c).n == 0 { return }
+        var s: st_stamp.Stamp = st_stamp.Stamp { lib: (*t).lib, region: r, rng: rng, seed: (*t).seed, loot: loot }
+        var def: usize = 0
+        while def < (*(*t).defs).n {
+            if (*st_def.def_at((*t).defs, def)).step == step {
+                var seeded: bool = false
+                var i: usize = 0
+                while i < (*c).n {
+                    let st: *st_start.Start = (*c).refs[i] as *st_start.Start
+                    if (*st).def == def {
+                        if !seeded { mg_wgen.set_feature_seed(rng, decoration_seed, st_def.step_count_before((*t).defs, def), step) }
+                        seeded = true
+                        place_start(&s, st)
+                    }
+                    i = i + 1
+                }
+            }
+            def = def + 1
+        }
+    }
+}

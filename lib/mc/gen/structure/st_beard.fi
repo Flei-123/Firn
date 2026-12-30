@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MPL-2.0
+// lib/mc/gen/structure/st_beard.fi -- vanilla Beardifier: density added around structure pieces (terrain_adaptation).
+import std.rt
+import std.math
+import mc.gen.wgdf_graph
+import mc.gen.structure.st_rot
+import mc.gen.structure.st_def
+import mc.gen.structure.st_piece
+
+export {
+    Beard, beard_kernel_new, beard_kernel_free, beard_new, beard_free, beard_reset, beard_add_rigid, beard_add_junction,
+    beard_is_empty, beard_compute,
+}
+
+const KERNEL_SIZE: usize = 13824
+// Kernel radius; pieces further than this from a chunk add nothing to it.
+const REACH: i32 = 12
+const MAX_RIGIDS: usize = 512
+const MAX_JUNCTIONS: usize = 2048
+
+struct Rigid {
+    box: st_rot.Box,
+    adjust: i32,
+    delta: i32,
+}
+
+struct Beard {
+    kernel: *[f32; 13824],
+    nr: usize,
+    rigids: [Rigid; 512],
+    nj: usize,
+    junctions: [st_piece.Junction; 2048],
+}
+
+#[allow_fp]
+fn kernel_value(x: i32, y: i32, z: i32) -> f32 {
+    let dy: f64 = (y as f64) + 0.5
+    let d: f64 = (x as f64) * (x as f64) + dy * dy + (z as f64) * (z as f64)
+    return math.exp((0.0 - d) / 16.0) as f32
+}
+
+fn beard_kernel_new() -> *mut [f32; 13824] {
+    unsafe {
+        let k: *mut [f32; 13824] = rt.heap_alloc(KERNEL_SIZE * 4) as *mut [f32; 13824]
+        var i: usize = 0
+        while i < KERNEL_SIZE {
+            let z: i32 = (i / 576) as i32
+            let x: i32 = ((i / 24) % 24) as i32
+            let y: i32 = (i % 24) as i32
+            (*k)[i] = kernel_value(x - REACH, y - REACH, z - REACH)
+            i = i + 1
+        }
+        return k
+    }
+}
+
+fn beard_kernel_free(k: *mut [f32; 13824]) { rt.heap_free(k as u64, KERNEL_SIZE * 4) }
+
+fn beard_new(kernel: *[f32; 13824]) -> *mut Beard {
+    unsafe {
+        let b: *mut Beard = rt.heap_alloc(wgdf_graph.wg_size_of[Beard]()) as *mut Beard
+        (*b).kernel = kernel
+        (*b).nr = 0
+        (*b).nj = 0
+        return b
+    }
+}
+
+fn beard_free(b: *mut Beard) { rt.heap_free(b as u64, wgdf_graph.wg_size_of[Beard]()) }
+
+fn beard_reset(b: *mut Beard) {
+    unsafe {
+        (*b).nr = 0
+        (*b).nj = 0
+    }
+}
+
+fn beard_add_rigid(b: *mut Beard, box: st_rot.Box, adjust: i32, delta: i32) {
+    unsafe {
+        if (*b).nr >= MAX_RIGIDS { return }
+        (*b).rigids[(*b).nr] = Rigid { box: box, adjust: adjust, delta: delta }
+        (*b).nr = (*b).nr + 1
+    }
+}
+
+fn beard_add_junction(b: *mut Beard, j: st_piece.Junction) {
+    unsafe {
+        if (*b).nj >= MAX_JUNCTIONS { return }
+        (*b).junctions[(*b).nj] = j
+        (*b).nj = (*b).nj + 1
+    }
+}
+
+fn beard_is_empty(b: *Beard) -> bool {
+    unsafe { return (*b).nr == 0 && (*b).nj == 0 }
+}
+
+#[allow_fp]
+fn inv_sqrt(d: f64) -> f64 {
+    // Mth.fastInvSqrt, bit for bit: the terrain must match to the last ulp.
+    let half: f64 = 0.5 * d
+    let guess: f64 = math.math_f64((6910469410427058090 as u64) - (math.math_bits(d) >> (1 as u64)))
+    return guess * (1.5 - half * guess * guess)
+}
+
+#[allow_fp]
+fn beard_contribution(b: *Beard, dx: i32, dy: i32, dz: i32, height: i32) -> f64 {
+    let ix: i32 = dx + REACH
+    let iy: i32 = dy + REACH
+    let iz: i32 = dz + REACH
+    if ix < 0 || ix >= 24 || iy < 0 || iy >= 24 || iz < 0 || iz >= 24 { return 0.0 }
+    let lift: f64 = (height as f64) + 0.5
+    let dist: f64 = (dx as f64) * (dx as f64) + lift * lift + (dz as f64) * (dz as f64)
+    let pull: f64 = (0.0 - lift) * inv_sqrt(dist / 2.0) / 2.0
+    unsafe { return pull * ((*(*b).kernel)[(iz * 576 + ix * 24 + iy) as usize] as f64) }
+}
+
+#[allow_fp]
+fn bury_contribution(dx: i32, dy: i32, dz: i32) -> f64 {
+    let half_y: f64 = (dy as f64) / 2.0
+    let len: f64 = math.sqrt((dx as f64) * (dx as f64) + half_y * half_y + (dz as f64) * (dz as f64))
+    let t: f64 = len / 6.0
+    if t > 1.0 { return 0.0 }
+    return 1.0 - t
+}
+
+fn max_of(a: i32, b: i32) -> i32 {
+    if a > b { return a }
+    return b
+}
+
+#[allow_fp]
+fn rigid_contribution(b: *Beard, r: *Rigid, x: i32, y: i32, z: i32) -> f64 {
+    unsafe {
+        let box: st_rot.Box = (*r).box
+        let dx: i32 = max_of(0, max_of(box.x0 - x, x - box.x1))
+        let dz: i32 = max_of(0, max_of(box.z0 - z, z - box.z1))
+        let ground: i32 = box.y0 + (*r).delta
+        let height: i32 = y - ground
+        var dy: i32 = height
+        if (*r).adjust == st_def.TERRAIN_BEARD_BOX { dy = max_of(0, max_of(ground - y, y - box.y1)) }
+        if (*r).adjust == st_def.TERRAIN_BURY { return bury_contribution(dx, dy, dz) }
+        return beard_contribution(b, dx, dy, dz, height) * 0.8
+    }
+}
+
+#[allow_fp]
+fn beard_compute(b: *Beard, x: i32, y: i32, z: i32) -> f64 {
+    unsafe {
+        var sum: f64 = 0.0
+        var i: usize = 0
+        while i < (*b).nr {
+            sum = sum + rigid_contribution(b, &(*b).rigids[i], x, y, z)
+            i = i + 1
+        }
+        i = 0
+        while i < (*b).nj {
+            let j: st_piece.Junction = (*b).junctions[i]
+            sum = sum + beard_contribution(b, x - j.x, y - j.ground, z - j.z, y - j.ground) * 0.4
+            i = i + 1
+        }
+        return sum
+    }
+}

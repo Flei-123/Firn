@@ -1,3 +1,5 @@
+package net.minecraft.world.level.levelgen;
+
 import java.nio.file.Files;
 import java.util.Collection;
 import java.util.List;
@@ -27,21 +29,17 @@ import net.minecraft.world.level.StructureManager;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterLists;
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
-import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
-import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
-import net.minecraft.world.level.levelgen.RandomState;
-import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager;
 import net.minecraft.world.level.storage.LevelStorageSource;
 
 /** The vanilla 1.20.1 overworld as the server builds it: registries loaded from the data pack, tags bound. */
-final class WgVanilla {
-    final RegistryAccess.Frozen access;
-    final NoiseBasedChunkGenerator generator;
-    final StructureTemplateManager templates;
-    final LevelHeightAccessor height = LevelHeightAccessor.create(-64, 384);
+public final class WgVanilla {
+    public final RegistryAccess.Frozen access;
+    public final NoiseBasedChunkGenerator generator;
+    public final StructureTemplateManager templates;
+    public final LevelHeightAccessor height = LevelHeightAccessor.create(-64, 384);
 
-    WgVanilla() throws Exception {
+    public WgVanilla() throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         var source = ServerPacksSource.class.getDeclaredMethod("createVanillaPackSource");
@@ -69,16 +67,16 @@ final class WgVanilla {
                 e -> TagKey.create(registry.key(), e.getKey()), e -> List.copyOf(e.getValue()))));
     }
 
-    RandomState randomState(long seed) {
+    public RandomState randomState(long seed) {
         var settings = generator.generatorSettings().value();
         return RandomState.create(settings, access.lookupOrThrow(Registries.NOISE), seed);
     }
 
-    ChunkGeneratorStructureState structureState(RandomState random, long seed) {
+    public ChunkGeneratorStructureState structureState(RandomState random, long seed) {
         return generator.createState(access.lookupOrThrow(Registries.STRUCTURE_SET), random, seed);
     }
 
-    static StructureManager structureManager(long seed) {
+    public static StructureManager structureManager(long seed) {
         return new StructureManager(null, new WorldOptions(seed, true, false), null);
     }
 }
