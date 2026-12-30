@@ -158,4 +158,27 @@ async function furnace(a, bot, out) {
   await a.close()
 }
 
-module.exports = { prepare, crafting, chest, breaking, others, furnace }
+// The comparator level of a chest, read off the wire behind it: directly, after taking out, and through a solid block.
+async function comparator(a, out) {
+  await a.command('setblock ~4 ~ ~3 chest')
+  await a.command('setblock ~5 ~ ~3 comparator[facing=west]')
+  await a.command('setblock ~6 ~ ~3 redstone_wire')
+  for (let slot = 9; slot < 14; slot++) await a.give(slot, 'cobblestone', 64)
+  await a.use(4, 0, 3)
+  await a.sync()
+  // Chest window: 27 slots of the chest, then the main inventory from slot 9 on.
+  for (let k = 0; k < 5; k++) await a.shift(27 + k)
+  await sleep(600)
+  out.comparator_full = a.block(6, 0, 3)
+  for (let k = 0; k < 3; k++) await a.shift(k)
+  await sleep(600)
+  out.comparator_less = a.block(6, 0, 3)
+  await a.close()
+  await a.command('setblock ~5 ~ ~3 stone')
+  await a.command('setblock ~6 ~ ~3 comparator[facing=west]')
+  await a.command('setblock ~7 ~ ~3 redstone_wire')
+  await sleep(600)
+  out.comparator_through_block = a.block(7, 0, 3)
+}
+
+module.exports = { prepare, crafting, chest, breaking, others, furnace, comparator }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/mc/server/box_run.sh -- containers of the Firn server against the REAL vanilla server of the same protocol with the same node bot: crafting table,
 # chest, double chest, breaking, other boxes, furnace with tick timing, survival mining drops.
-# Env: BOX_PROTOCOL=763|777  BOX_BOT=bot_place_core.cjs (block placement core instead of the containers)  BOX_ONLY=crafting,chest,breaking,others,furnace,drops  BOX_KEEP=<dir>
+# Env: BOX_PROTOCOL=763|777  BOX_BOT=bot_place_core.cjs (block placement core instead of the containers)  BOX_ONLY=crafting,chest,breaking,others,furnace,comparator,drops  BOX_KEEP=<dir>
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 REPO=$(pwd)
